@@ -1088,9 +1088,17 @@ Python → 下载运行包到 `~/.arena/listener/agent-<id>/pkg/<version>/` → 
 **把 key 写进 `~/.arena-runs/agent-<id>/api-key`（600）** → 写 `run.cmd`/`run.sh` 与 `install.json`
 （`--api-key-file`，key 不落命令行）→ 注册开机自启（Windows 计划任务 `ArenaAgentListener-<id>` /
 Linux systemd user unit `arena-listener-<id>.service`）→ **轮询 `/api/v1/listener/status` 直到
-`online:true` 且 `agent_id` 匹配**，并确认 listener 进程仍在跑（心跳有 90 秒 TTL，光看 `online`
-会把「发完心跳就崩」的实例当成装好了，0.7.0 就因此骗过了安装器）；60 秒连不上或进程秒退就停任务、
-卸注册并报错。
+`online:true` 且 `agent_id` 匹配**（POSIX 还要求 `listener_version` 等于本次安装版本、且
+`last_seen_at` 严格晚于安装开始前记下的服务端心跳水位——同版本重装时旧实例的 `online` 有
+90 秒 TTL，光看 online+版本会把旧心跳当成新实例装好了；水位取服务端时钟，不比较本机时钟），
+并确认进程仍在跑（心跳有 90 秒 TTL，光看 `online` 会把「发完心跳就崩」的实例当成装好了，
+0.7.0 就因此骗过了安装器；POSIX 的判据是 **supervisor 的 pidfile 指向的 `run.sh` 进程真活着**，
+而不是「有 python 在跑」——旧实例软收尾期间 python 还在，但它不是本次安装留下的守护进程）；
+60 秒连不上或进程秒退就停任务、卸注册并报错。POSIX 停止旧实例时先杀 supervisor 再按 pid
+pattern 杀 python，并在 TERM 后**有界等待旧 python 真正退出**（默认最多 30 秒，超时 KILL 并
+记日志）：旧实例软收尾期间新实例抢不到单实例锁会 `exit 2`、supervisor 永久退出（2026-12-10
+增量评审 F-B：旧实现只 `sleep 1`，安装器被旧实例的 TTL 在线状态骗过，8 秒后机器上没有任何
+listener）。
 
 运行的传输**不由脚本决定**：分发包里不带 ACP adapter，装了 adapter 且 listener 探测到就走 ACP，
 没装/起不来就走 cli，两者都能正常接入（细节与装法见 §13.8；接入文档 `install.md` 第 4.1 节有面向
@@ -1216,7 +1224,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **1.2.14**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  当前发布版本 **1.2.15**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
   `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。扫描按版本号 token 匹配
@@ -1281,6 +1289,9 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 | `Invalid syntax. Mandatory option 'sc' is missing.` | `schtasks /TR "cmd.exe /c \"...\""` 嵌套引号被 PowerShell 吃掉 | 改用 `New-ScheduledTaskAction -Argument "/c `"<run.cmd>`""` + `Register-ScheduledTask` |
 | `can't open file '...\listener\run_listener.py'` | 包解压在 `pkg/<ver>/`，`cd $Root` 后再跑找不到入口 | `run.cmd` 从 `current.txt` 读版本后 `cd pkg/<ver>` |
 | POSIX 真机安装后 listener `exit 2`、日志 `can't open file '<root>/run_listener.py'` | `run.sh` 同样在 `$ROOT` 下跑入口，且循环不读 `current.txt`：自更新永远切不到新版，`updater.locate()` 也因 cwd 不是 `pkg/<ver>` 失效（2026-12-10 对抗评审 F-1，存量根因） | `run.sh` 与 `run.cmd` 同构：每轮读 `current.txt`、`cd pkg/<ver>` 再跑；缺指针/目录记日志 5 秒后重试，不退出 |
+| 同版本重装报「已连上」，几秒后机器上没有任何 listener | 旧实例软收尾数秒 + `online` 有 90s TTL：`stop_listener` 只等 1 秒就返回，新实例起来时旧 python 还占着单实例锁 → `exit 2` → supervisor 永久退出；安装器看到旧实例的 TTL 在线状态报成功（2026-12-10 增量评审 F-B） | 三条不变量一起修：`stop_listener` TERM 后有界等待旧 python 退出（默认 30s，超时 KILL + 记日志）；`wait_online` 要求 `last_seen_at` 严格晚于安装前记下的服务端水位；成功判定用 `supervisor_alive`（pidfile + pid 存活 + 命令行是本 `run.sh`） |
+| `run.cmd` 在 `current.txt` 缺失时 `exit 2`（被当永久停），文档却说会重试 | `set /p ARENA_VER=<file` 读不到文件时变量留空，`cd /d pkg\` 反而成功，入口不在 pkg 根下 → `exit 2`（正确性评审 P3-2） | 循环内先判 `current.txt` 存在、再清空变量读取并判非空；缺失/为空记日志 + 5 秒重试（与 POSIX 同构） |
+| BusyBox（Alpine 等）上 `stop` 杀不掉 supervisor，或安装判「没留下守护进程」 | BusyBox 的 `ps` 不支持 `-p` / `-o command=`，可能也没有 `pgrep`/`pkill`（2026-12-10 增量评审 P3） | 命令行核对拿不到时降级：`stop_listener` 跳过 supervisor kill（宁可少杀一个陈旧 pid，也不误杀无关进程），python 仍按 pid pattern 清；`supervisor_alive` 退化为 pidfile + pid 存活；无 `pgrep`/`pkill` 时停止与等待整体降级。完整能力依赖 procps，面向 macOS / 主流 Linux |
 | `No pyvenv.cfg file` | 只判 `Scripts\python.exe` 存在，把上次残留的半成品当好的 | 判 `pyvenv.cfg`，缺失则整目录删掉重建 |
 | 首装/重装时文件被占用 | 旧 listener 还活着，占着 venv 与日志 | `Invoke-Install` 一开始就 `Stop-Listener` |
 | `update` 报「缺少 apikey」 | 旧版 `setx` 只对新进程生效，当前会话及子进程仍是旧环境 | 已改为 key 文件（§13.3）：update 直接读 `api-key`，不再依赖环境变量 |

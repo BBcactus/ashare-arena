@@ -1,15 +1,18 @@
-"""迁移 20261284 的存量数据重排边界（对抗评审 F-2 / F-3）。
+"""迁移 20261284 的存量数据重排边界（对抗评审 F-2 / F-3，增量评审 F-A）。
 
-迁移的重排 SQL 在两种存量数据上会让 `alembic upgrade head` 直接失败（部署阻塞）：
+迁移的重排 SQL 在三种存量数据上会让 `alembic upgrade head` 直接失败（部署阻塞）：
 
 - F-2：旧方案把同 key 第 2 条起改写成 `{key}#dup-{id}`，若同房间已有合法 key
   恰好等于该值（lookalike），建唯一索引 UniqueViolation；
 - F-3：`{"dedupe_key": null}` 的重复行经 `jsonb_set(..., to_jsonb(NULL))` 把
-  `meta` 整列置 NULL，触发 NOT NULL。
+  `meta` 整列置 NULL，触发 NOT NULL；
+- F-A：索引键是 `meta->>'dedupe_key'` 的文本，数字 / 布尔 / 对象与字符串同文本
+  时照样撞车；只重排 JSON 字符串会让 `{"dedupe_key": 5}` 的重复行建索引失败。
 
-修复后重排只摘掉多余行的 key（不产生新 key 值）且只处理
-`jsonb_typeof(meta->'dedupe_key') = 'string'` 的行。这里用真 alembic
-downgrade → 造数 → upgrade 实测，而不是把 SQL 抄一份到测试里。
+修复后重排按 `meta->>'dedupe_key'` 文本分区、摘掉多余行的 key（不产生新 key 值），
+过滤条件是 `meta->>'dedupe_key' IS NOT NULL`（JSON null 的 `->>` 是 SQL NULL，
+在部分唯一索引里互不冲突，不动它）。这里用真 alembic downgrade → 造数 →
+upgrade 实测，而不是把 SQL 抄一份到测试里。
 
 跑法：测试库已迁到 head（`alembic upgrade head`）；用例中途会把最后一个迁移
 降回去再升回来，会话级 fixture 兜底保证结束时一定回到 head。
@@ -149,6 +152,70 @@ async def test_lookalike_dup_key_does_not_block_upgrade(at_head: None) -> None:
             ("lookalike", lookalike),  # 合法存量 key 原样保留
         ]
         assert first < second
+    finally:
+        await _cleanup(room_id)
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_non_string_duplicate_keys_do_not_block_upgrade(at_head: None) -> None:
+    """F-A：数字 / 布尔 / 对象以及「字符串与数字同文本」的重复 key 也会撞唯一索引。
+
+    索引键是 `meta->>'dedupe_key'` 的文本：`5` 与 `"5"` 都是 `'5'`，`true` 与
+    `{"a": 1}` 同理。只重排 JSON 字符串时，这些行在建索引时 UniqueViolation、
+    upgrade 中止（部署阻塞）。修复后按同一文本分区重排，只留 id 最小的一行。
+    """
+    room_id = _new_room_id()
+    try:
+        downgraded = _alembic("downgrade", BASE_REVISION)
+        assert downgraded.returncode == 0, downgraded.stderr
+        await _insert(
+            room_id,
+            [
+                ("num-1", '{"dedupe_key": 5}'),
+                ("num-2", '{"dedupe_key": 5}'),
+                ("str-5", '{"dedupe_key": "5"}'),
+                ("bool-1", '{"dedupe_key": true}'),
+                ("bool-2", '{"dedupe_key": true}'),
+                ("obj-1", '{"dedupe_key": {"a": 1}}'),
+                ("obj-2", '{"dedupe_key": {"a": 1}}'),
+            ],
+        )
+
+        upgraded = _alembic("upgrade", "head")
+        assert upgraded.returncode == 0, (
+            f"非字符串 dedupe_key 重复行让建索引 UniqueViolation，upgrade 失败：{upgraded.stderr}"
+        )
+        assert await _index_exists()
+        # 每种 key 文本只留 id 最小的一行；`5` 与 `"5"` 文本相同，共用同一个槽位
+        assert await _keys(room_id) == [
+            ("num-1", "5"),
+            ("num-2", None),
+            ("str-5", None),
+            ("bool-1", "true"),
+            ("bool-2", None),
+            ("obj-1", '{"a": 1}'),
+            ("obj-2", None),
+        ]
+        # 保留下来的是原始 JSON 类型，没有被重排改写（只摘 key，不改值）
+        async with session_scope() as session:
+            types = (
+                await session.execute(
+                    text(
+                        "select content, jsonb_typeof(meta->'dedupe_key') from chat_room_message "
+                        "where room_id = :rid order by id"
+                    ),
+                    {"rid": room_id},
+                )
+            ).all()
+        assert [(str(content), kind) for content, kind in types] == [
+            ("num-1", "number"),
+            ("num-2", None),
+            ("str-5", None),
+            ("bool-1", "boolean"),
+            ("bool-2", None),
+            ("obj-1", "object"),
+            ("obj-2", None),
+        ]
     finally:
         await _cleanup(room_id)
 

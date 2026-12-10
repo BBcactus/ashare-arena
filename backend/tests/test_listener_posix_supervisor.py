@@ -1,4 +1,4 @@
-"""POSIX 安装脚本的守护循环（审计 P1-2 / P2-1 / 复审 F-1 / F-5）。
+"""POSIX 安装脚本的守护循环与安装成功判定（审计 P1-2 / P2-1 / 复审 F-1 / F-5 / F-B）。
 
 分发侧 `install.sh`（`app/agent/listener/install_scripts.py` 的 `SH`）以前用
 `exec` 启动单个 python：没有 systemd 的 macOS 上，自更新（75）或崩溃一次就永久
@@ -11,14 +11,21 @@
 - supervisor 自己的 PID 落 pidfile；`stop_listener` 先杀 supervisor 再杀 python，
   否则杀掉 python 后循环 5 秒内又拉起来（stop 等于没停）。
 
+复审 F-B（同版本重装假成功）的三条不变量：
+
+1. `wait_online` 要求 `last_seen_at` 严格晚于安装开始前记下的服务端水位——旧实例
+   的 online 有 90 秒 TTL，光看 online+版本无法区分新旧实例；
+2. `stop_listener` 在 TERM 后有界等待旧 python 真正退出（默认 30 秒），超时 KILL；
+3. 安装成功要求 `supervisor_alive`：pidfile 存在、pid 存活、命令行是本 run.sh。
+
 本文件两部分：
 
 1. 单元断言：从 `SH` 模板里抽出真实函数，渲染出 run.sh / systemd 单元，断言
    循环与退出码语义、`RestartPreventExitStatus`、stop 的先后顺序；
 2. sh 级集成：真跑生成的 run.sh —— 真实布局（真 python + `pkg/<ver>/run_listener.py`）
    从 current.txt 起入口并在 75 后切版本；stub python 验 75 重启、77 停、
-   `stop_listener` 后 6 秒内没有新进程；`listener_alive` / `wait_online` 的空窗与
-   版本口径。不联网、不装 listener。
+   `stop_listener` 后 6 秒内没有新进程；同版本重装等旧 python 软收尾 8 秒后成功、
+   stale online + 崩溃循环必须判失败、TERM 被忽略时超时 KILL。不联网、不装 listener。
 """
 from __future__ import annotations
 
@@ -88,11 +95,15 @@ def _write_harness(tmp_path: Path) -> Path:
         _extract_function(name)
         for name in (
             "listener_pid_pattern",
+            "listener_python_alive",
             "stop_listener",
             "write_run_script",
-            "listener_alive",
+            "supervisor_alive",
             "json_agent_id",
             "json_listener_version",
+            "json_last_seen_at",
+            "json_heartbeat_after",
+            "status_last_seen",
             "wait_online",
         )
     )
@@ -207,6 +218,10 @@ def test_stop_listener_kills_supervisor_before_python() -> None:
     assert supervisor_kill < python_kill, "必须先停守护循环，再杀 python（否则会被重新拉起）"
     # 陈旧 pid 不能误杀：kill 之前要核对命令行确实是本 run.sh；-ww 防 ps 截断
     assert 'ps -p "$supervisor_pid" -ww -o command=' in body
+    # 复审 F-B：TERM 后必须等旧 python 真正退出（软收尾可能数秒），不能只 sleep 1
+    assert "listener_python_alive" in body
+    assert "STOP_WAIT_SECONDS" in body
+    assert 'pkill -9 -f "$(listener_pid_pattern)"' in body, "超时必须 KILL 兜底"
 
 
 # ---------------------------------------------------------------- sh 级集成
@@ -335,7 +350,7 @@ def test_run_script_waits_for_current_txt_instead_of_exiting(tmp_path: Path) -> 
     assert (root / "real.count").read_text(encoding="utf-8").strip() == "1"
 
 
-# ------------------------------------------------- 存活/在线判定（复审 F-5）
+# ------------------------------------------------- 存活/在线判定（复审 F-5 / F-B）
 
 
 def _sh_call(env_file: Path, snippet: str, *, env: dict[str, str] | None = None):
@@ -345,59 +360,337 @@ def _sh_call(env_file: Path, snippet: str, *, env: dict[str, str] | None = None)
         check=False,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=120,
     )
 
 
+def _curl_stub(tmp_path: Path) -> tuple[Path, Path]:
+    """把 curl 换成本地文件读取：status 响应的「服务端」由测试直接改写。"""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl = bin_dir / "curl"
+    curl.write_text('#!/bin/sh\ncat "$CURL_RESPONSE_FILE"\n', encoding="utf-8")
+    curl.chmod(0o755)
+    status = tmp_path / "status.json"
+    return bin_dir, status
+
+
+def _status_json(version: str, last_seen: str | None, *, online: bool = True) -> str:
+    seen = "null" if last_seen is None else f'"{last_seen}"'
+    return (
+        f'{{"data": {{"online": {"true" if online else "false"}, '
+        f'"agent_id": "{AGENT_ID}", "listener_version": "{version}", '
+        f'"last_seen_at": {seen}}}}}'
+    )
+
+
+T0 = "2026-12-10T00:00:00+08:00"
+T1 = "2026-12-10T00:01:00+08:00"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX install script")
-def test_listener_alive_counts_live_supervisor_without_python(tmp_path: Path) -> None:
-    """5 秒重拉空窗（python 不在）里 supervisor 活着就算 alive，不能误判死（复审 F-5）。"""
+def test_supervisor_alive_requires_pidfile_pointing_at_run_script(tmp_path: Path) -> None:
+    """安装成功判定必须落在「supervisor 真活着」（复审 F-B），不是「有 python 在跑」。"""
     env_file = _write_harness(tmp_path)
     root = tmp_path / "listener"
     dummy = root / "run.sh"
-    dummy.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+    dummy.write_text("#!/bin/sh\nsleep 60\n", encoding="utf-8")
     proc = subprocess.Popen(["sh", str(dummy)], start_new_session=True)
     try:
         (root / "run.pid").write_text(str(proc.pid), encoding="utf-8")
-        out = _sh_call(env_file, 'listener_alive; echo "rc=$?"')
-        assert "rc=0" in out.stdout, f"supervisor 活着时应判 alive：{out.stdout}{out.stderr}"
+        out = _sh_call(env_file, 'supervisor_alive; echo "rc=$?"')
+        assert "rc=0" in out.stdout, f"supervisor 活着应判成功：{out.stdout}{out.stderr}"
     finally:
         os.killpg(proc.pid, 9)
         proc.wait(timeout=10)
-    out = _sh_call(env_file, 'listener_alive; echo "rc=$?"')
-    assert "rc=1" in out.stdout, f"supervisor 已死且没有 python 时应判死：{out.stdout}{out.stderr}"
+
+    # pidfile 指向一个恰好存活、但不是本 run.sh 的进程（陈旧 pid 复用）：不能认
+    unrelated = subprocess.Popen(["sh", "-c", "sleep 60"], start_new_session=True)
+    try:
+        (root / "run.pid").write_text(str(unrelated.pid), encoding="utf-8")
+        out = _sh_call(env_file, 'supervisor_alive; echo "rc=$?"')
+        assert "rc=1" in out.stdout, f"无关进程不能当成 supervisor：{out.stdout}{out.stderr}"
+    finally:
+        os.killpg(unrelated.pid, 9)
+        unrelated.wait(timeout=10)
+
+    (root / "run.pid").unlink()
+    out = _sh_call(env_file, 'supervisor_alive; echo "rc=$?"')
+    assert "rc=1" in out.stdout, f"没有 pidfile 应判失败：{out.stdout}{out.stderr}"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX install script")
 def test_wait_online_requires_matching_listener_version(tmp_path: Path) -> None:
     """在线状态有 90s TTL：版本对不上不能算「新版本连上了」（对齐 Windows，复审 F-5）。"""
     env_file = _write_harness(tmp_path)
+    bin_dir, status = _curl_stub(tmp_path)
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CURL_RESPONSE_FILE": str(status)}
+    # sleep 换空操作：wait_online 的 20 次轮询不真等 60 秒
+    driver = 'sleep() { :; }\nwait_online 1.2.13; echo "rc=$?"'
+
+    status.write_text(_status_json("1.2.12", T0), encoding="utf-8")
+    out = _sh_call(env_file, driver, env=env)
+    assert "rc=1" in out.stdout, f"旧版本在线不能算装好：{out.stdout}{out.stderr}"
+
+    status.write_text(_status_json("1.2.13", T0), encoding="utf-8")
+    out = _sh_call(env_file, driver, env=env)
+    assert "rc=0" in out.stdout, f"版本一致应判在线：{out.stdout}{out.stderr}"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX install script")
+def test_wait_online_requires_heartbeat_newer_than_install_baseline(tmp_path: Path) -> None:
+    """同版本重装：旧实例的 online+版本都「对」，只有 last_seen_at 前进才算新实例（F-B）。"""
+    env_file = _write_harness(tmp_path)
+    bin_dir, status = _curl_stub(tmp_path)
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CURL_RESPONSE_FILE": str(status)}
+    driver = f'sleep() {{ :; }}\nwait_online 1.0.0 "{T0}"; echo "rc=$?"'
+
+    # 旧实例的心跳（等于安装前水位）：online=true、版本相同，也不能算成功
+    status.write_text(_status_json("1.0.0", T0), encoding="utf-8")
+    out = _sh_call(env_file, driver, env=env)
+    assert "rc=1" in out.stdout, (
+        f"心跳没有前进（旧实例的 TTL 在线）不能算装好：{out.stdout}{out.stderr}"
+    )
+
+    # 心跳停在安装前（时钟回拨/更旧）：同样不算
+    status.write_text(_status_json("1.0.0", "2026-12-09T23:59:00+08:00"), encoding="utf-8")
+    out = _sh_call(env_file, driver, env=env)
+    assert "rc=1" in out.stdout, f"心跳早于水位不能算成功：{out.stdout}{out.stderr}"
+
+    # 新心跳严格晚于水位：成功
+    status.write_text(_status_json("1.0.0", T1), encoding="utf-8")
+    out = _sh_call(env_file, driver, env=env)
+    assert "rc=0" in out.stdout, f"心跳前进应判在线：{out.stdout}{out.stderr}"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX install script")
+def test_wait_online_first_install_has_no_baseline(tmp_path: Path) -> None:
+    """首次安装没有水位：要求「存在一条心跳」，从没心跳过（null）仍判失败（F-B）。"""
+    env_file = _write_harness(tmp_path)
+    bin_dir, status = _curl_stub(tmp_path)
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CURL_RESPONSE_FILE": str(status)}
+    driver = 'sleep() { :; }\nwait_online 1.0.0 ""; echo "rc=$?"'
+
+    status.write_text(_status_json("1.0.0", None), encoding="utf-8")
+    out = _sh_call(env_file, driver, env=env)
+    assert "rc=1" in out.stdout, f"从没心跳过不能算在线：{out.stdout}{out.stderr}"
+
+    status.write_text(_status_json("1.0.0", T1), encoding="utf-8")
+    out = _sh_call(env_file, driver, env=env)
+    assert "rc=0" in out.stdout, f"首条心跳应判在线：{out.stdout}{out.stderr}"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX install script")
+def test_wait_online_cross_version_upgrade_still_succeeds(tmp_path: Path) -> None:
+    """跨版本升级不能因水位检查回归（F-5）：新版本 + 新心跳 → 成功。"""
+    env_file = _write_harness(tmp_path)
+    bin_dir, status = _curl_stub(tmp_path)
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CURL_RESPONSE_FILE": str(status)}
+    driver = f'sleep() {{ :; }}\nwait_online 2.0.0 "{T0}"; echo "rc=$?"'
+
+    # 旧实例仍在 TTL 内（1.0.0 + 旧心跳）：版本不符，不能算
+    status.write_text(_status_json("1.0.0", T0), encoding="utf-8")
+    out = _sh_call(env_file, driver, env=env)
+    assert "rc=1" in out.stdout, f"旧版本在线不能算升级成功：{out.stdout}{out.stderr}"
+
+    status.write_text(_status_json("2.0.0", T1), encoding="utf-8")
+    out = _sh_call(env_file, driver, env=env)
+    assert "rc=0" in out.stdout, f"新版本 + 新心跳应判成功：{out.stdout}{out.stderr}"
+
+
+# ------------------------------------------- 同版本重装 / 崩溃循环（复审 F-B 集成）
+
+
+#: 软收尾 stub python：第 1 次启动 = 旧实例（TERM 后软收尾 8 秒才退出）；
+#: 第 2 次起 = 新实例（启动即写一条新心跳到 status 文件，然后长驻）。
+SOFT_WRAP_STUB = r'''#!/bin/sh
+n=$(cat "$FB_COUNT" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$FB_COUNT"
+if [ "$n" -eq 1 ]; then
+  trap 'sleep 8; exit 0' TERM
+else
+  printf '{"data": {"online": true, "agent_id": "%s", "listener_version": "%s", "last_seen_at": "%s"}}' \
+    "$FB_AGENT_ID" "$FB_VERSION" "$FB_NEW_SEEN" > "$FB_STATUS_FILE"
+  trap 'exit 0' TERM
+fi
+while :; do sleep 1; done
+'''
+
+
+def _install_soft_wrap_stub(root: Path) -> None:
+    stub = root / "venv" / "bin" / "python"
+    stub.unlink()
+    stub.write_text(SOFT_WRAP_STUB, encoding="utf-8")
+    stub.chmod(0o755)
+
+
+def _fb_env(root: Path, tmp_path: Path, *, version: str, new_seen: str) -> dict[str, str]:
+    return {
+        "FB_COUNT": str(root / "fb.count"),
+        "FB_STATUS_FILE": str(tmp_path / "status.json"),
+        "FB_AGENT_ID": AGENT_ID,
+        "FB_VERSION": version,
+        "FB_NEW_SEEN": new_seen,
+    }
+
+
+def _wait_count(path: Path, at_least: int, *, timeout: float = 15) -> bool:
+    def hit() -> bool:
+        try:
+            return int(path.read_text(encoding="utf-8").strip() or 0) >= at_least
+        except (OSError, ValueError):
+            return False
+
+    return _wait_for(hit, timeout=timeout)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX run script")
+def test_same_version_reinstall_waits_old_soft_wrap_then_succeeds(tmp_path: Path) -> None:
+    """同版本重装，旧 python 软收尾 8 秒（复审 F-B 的原始复现口径）。
+
+    旧行为：`stop_listener` 只 `sleep 1` 就返回，新 supervisor 起来时旧进程还占着
+    单实例锁 → exit 2 → 永久退出；安装器看到旧实例 TTL 内的 online+同版本就报成功，
+    8 秒后机器上没有任何 listener。修复后：stop 有界等待旧进程真正退出 → 新
+    supervisor 写新心跳 → wait_online 要求心跳严格晚于安装前水位 → 成功。
+    """
+    env_file = _write_harness(tmp_path)
     root = tmp_path / "listener"
+    _install_soft_wrap_stub(root)
+    (tmp_path / "status.json").write_text(_status_json("1.0.0", T0), encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl = bin_dir / "curl"
+    curl.write_text('#!/bin/sh\ncat "$FB_STATUS_FILE"\n', encoding="utf-8")
+    curl.chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        **_fb_env(root, tmp_path, version="1.0.0", new_seen=T1),
+    }
+    old = subprocess.Popen(
+        ["sh", str(root / "run.sh")],
+        env={**os.environ, **env},
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert _wait_count(root / "fb.count", 1), "旧实例没起来"
+        driver = (
+            "baseline=$(status_last_seen)\n"
+            't0=$(date +%s)\n'
+            "stop_listener\n"
+            't1=$(date +%s)\n'
+            'if listener_python_alive; then echo "old_python_alive=1"; else echo "old_python_alive=0"; fi\n'
+            'nohup "$RUN_SCRIPT" >/dev/null 2>&1 &\n'
+            'wait_online 1.0.0 "$baseline"; echo "online_rc=$?"\n'
+            'supervisor_alive; echo "supervisor_rc=$?"\n'
+            'echo "stop_seconds=$((t1 - t0))"\n'
+            'echo "baseline=$baseline"'
+        )
+        out = _sh_call(env_file, driver, env=env)
+        assert f"baseline={T0}" in out.stdout, f"水位没读到旧心跳：{out.stdout}{out.stderr}"
+        assert "stop_seconds=" in out.stdout
+        stop_seconds = int(re.search(r"stop_seconds=(\d+)", out.stdout).group(1))
+        assert stop_seconds >= 7, (
+            f"stop 必须等旧 python 软收尾退出（实测 {stop_seconds}s，旧实现只等 1s）："
+            f"{out.stdout}{out.stderr}"
+        )
+        assert "old_python_alive=0" in out.stdout, f"stop 返回时旧 python 还活着：{out.stdout}"
+        assert "online_rc=0" in out.stdout, f"新心跳应判在线：{out.stdout}{out.stderr}"
+        assert "supervisor_rc=0" in out.stdout, f"新 supervisor 应活着：{out.stdout}{out.stderr}"
+        assert old.poll() is not None, "旧 supervisor 应已退出"
+        assert old.returncode == 0, f"旧 supervisor 应以 0 退出：{old.returncode}"
+    finally:
+        if old.poll() is None:
+            os.killpg(old.pid, 9)
+        _stop(env_file)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX run script")
+def test_stale_online_with_crashing_new_python_is_not_success(tmp_path: Path) -> None:
+    """旧实例心跳还在 TTL 内、新 python 一直崩溃（没有新心跳）：必须判失败（F-B）。
+
+    旧行为：`wait_online` 只看 online+版本 → 旧实例的 stale 心跳让安装报成功，
+    实际新 supervisor 在崩溃循环里。修复后：`last_seen_at` 没前进 → rc=1。
+    同时确认 supervisor 本身活着（`supervisor_alive` rc=0）——这正是「只看有没有
+    进程」会误判成功的反证。
+    """
+    env_file = _write_harness(tmp_path)
+    root = tmp_path / "listener"
+    status = tmp_path / "status.json"
+    status.write_text(_status_json("1.0.0", T0), encoding="utf-8")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     curl = bin_dir / "curl"
     curl.write_text('#!/bin/sh\ncat "$CURL_RESPONSE_FILE"\n', encoding="utf-8")
     curl.chmod(0o755)
-    response = root / "status.json"
-    response.write_text(
-        f'{{"data": {{"online": true, "agent_id": "{AGENT_ID}", '
-        f'"listener_version": "1.2.12"}}}}',
+    env = _stub_env(root, [])  # 空计划 → stub python 每次都以 1 崩溃，永不写心跳
+    env.update(PATH=f"{bin_dir}:{os.environ['PATH']}", CURL_RESPONSE_FILE=str(status))
+    proc = subprocess.Popen(
+        ["sh", str(root / "run.sh")],
+        env={**os.environ, **env},
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert _wait_count(root / "stub.count", 1), "崩溃循环没起来"
+        driver = (
+            f'sleep() {{ :; }}\nwait_online 1.0.0 "{T0}"; echo "online_rc=$?"\n'
+            'supervisor_alive; echo "supervisor_rc=$?"'
+        )
+        out = _sh_call(env_file, driver, env=env)
+        assert "online_rc=1" in out.stdout, (
+            f"没有新心跳（stale online）必须判失败，不能报成功：{out.stdout}{out.stderr}"
+        )
+        assert "supervisor_rc=0" in out.stdout, (
+            f"supervisor 在崩溃循环里活着——「看进程」口径会误判成功：{out.stdout}{out.stderr}"
+        )
+    finally:
+        try:
+            _stop(env_file)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, 9)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX run script")
+def test_stop_listener_kills_when_python_ignores_term(tmp_path: Path) -> None:
+    """旧 python 忽略 TERM：有界等待超时后必须 KILL 并记日志（复审 F-B）。"""
+    env_file = _write_harness(tmp_path)
+    root = tmp_path / "listener"
+    stub = root / "venv" / "bin" / "python"
+    stub.unlink()
+    stub.write_text(
+        "#!/bin/sh\ntrap '' TERM\necho 1 > \"$STUB_COUNT\"\nwhile :; do sleep 1; done\n",
         encoding="utf-8",
     )
-    env = {
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "CURL_RESPONSE_FILE": str(response),
-    }
-    # sleep 换空操作：wait_online 的 20 次轮询不真等 60 秒
-    driver = 'sleep() { :; }\nwait_online 1.2.13; echo "rc=$?"'
-
-    out = _sh_call(env_file, driver, env=env)
-    assert "rc=1" in out.stdout, f"旧版本在线不能算装好：{out.stdout}{out.stderr}"
-
-    response.write_text(
-        f'{{"data": {{"online": true, "agent_id": "{AGENT_ID}", '
-        f'"listener_version": "1.2.13"}}}}',
-        encoding="utf-8",
+    stub.chmod(0o755)
+    env = _stub_env(root, [])
+    proc = subprocess.Popen(
+        ["sh", str(root / "run.sh")],
+        env={**os.environ, **env},
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
-    out = _sh_call(env_file, driver, env=env)
-    assert "rc=0" in out.stdout, f"版本一致应判在线：{out.stdout}{out.stderr}"
+    try:
+        assert _wait_count(root / "stub.count", 1), "stub 没起来"
+        driver = (
+            "STOP_WAIT_SECONDS=2\n"
+            't0=$(date +%s)\n'
+            "stop_listener\n"
+            't1=$(date +%s)\n'
+            'listener_python_alive; echo "alive_rc=$?"\n'
+            'echo "stop_seconds=$((t1 - t0))"'
+        )
+        out = _sh_call(env_file, driver, env=env)
+        assert "alive_rc=1" in out.stdout, f"超时 KILL 后不应再有 python：{out.stdout}{out.stderr}"
+        stop_seconds = int(re.search(r"stop_seconds=(\d+)", out.stdout).group(1))
+        assert stop_seconds >= 2, f"应等满 STOP_WAIT_SECONDS 再 KILL：{out.stdout}"
+        log = (root / "listener.log").read_text(encoding="utf-8")
+        assert "强制 KILL" in log, f"超时 KILL 必须记日志：{log}"
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, 9)

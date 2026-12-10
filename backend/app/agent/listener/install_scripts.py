@@ -297,7 +297,21 @@ function Write-RunScript {
         # 守护循环：自更新（75）和崩溃（非 0）都要拉起来，计划任务的 RestartCount 对普通进程
         # 退出不生效，把重试放在这里才跨机器一致。0 正常停、2 已有实例、77 凭据/文件问题 才真停。
         ":loop",
+        # current.txt 缺失/为空时不能直接 `set /p`：ARENA_VER 留空后 `cd /d pkg\` 反而成功，
+        # 入口不在 pkg 根下 → exit 2 被当永久停（正确性评审 P3-2）。与 POSIX 循环同构：
+        # 记日志、5 秒重试。先清空变量，避免上一轮的版本号残留骗过空文件检查。
+        "if not exist `"$Root\current.txt`" (",
+        "  echo [%DATE% %TIME%] 找不到 $Root\current.txt，5 秒后重试 >> `"$LogFile`"",
+        "  timeout /t 5 /nobreak >nul",
+        "  goto loop",
+        ")",
+        "set `"ARENA_VER=`"",
         "set /p ARENA_VER=<`"$Root\current.txt`"",
+        "if not defined ARENA_VER (",
+        "  echo [%DATE% %TIME%] $Root\current.txt 为空，5 秒后重试 >> `"$LogFile`"",
+        "  timeout /t 5 /nobreak >nul",
+        "  goto loop",
+        ")",
         "cd /d `"$PkgRoot\%ARENA_VER%`" || (timeout /t 5 /nobreak >nul & goto loop)",
         # key 文件被删/没落盘时立刻停：绝不退回共享环境变量（那可能是另一个 agent 的 key）
         "if not exist `"$KeyFile`" (",
@@ -596,6 +610,14 @@ remote_version() {
   curl -fsSL "$BASE_URL/api/v1/listener/version" | sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' | head -1
 }
 
+status_last_seen() {
+  # 安装开始前记一次服务端心跳水位（复审 F-B）：同版本重装时旧实例的 online 有
+  # 90 秒 TTL，只看 online+版本无法区分「旧实例还没下线」和「新实例已连上」。
+  # 拿不到（离线 / 从没心跳过）就输出空串，wait_online 按「首次心跳」口径处理。
+  response=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/listener/status" 2>/dev/null) || response=""
+  printf '%s' "$response" | json_last_seen_at
+}
+
 json_agent_id() {
   "$PYTHON" -c 'import json, sys, uuid
 try:
@@ -616,6 +638,39 @@ try:
     print((payload.get("data") or {}).get("listener_version") or "")
 except (AttributeError, ValueError):
     print("")'
+}
+
+json_last_seen_at() {
+  "$PYTHON" -c 'import json, sys
+try:
+    payload = json.load(sys.stdin)
+    print((payload.get("data") or {}).get("last_seen_at") or "")
+except (AttributeError, ValueError):
+    print("")'
+}
+
+json_heartbeat_after() {
+  # stdin 是 status 响应，$1 是安装开始前记下的心跳水位（空 = 之前从没心跳过）。
+  # 输出 1/0。last_seen_at 是服务端时钟，绝不拿本机时钟比较（复审 F-B）。
+  "$PYTHON" -c 'import json, sys
+from datetime import datetime
+
+baseline = sys.argv[1]
+try:
+    payload = json.load(sys.stdin)
+    value = (payload.get("data") or {}).get("last_seen_at") or ""
+except (AttributeError, ValueError):
+    value = ""
+if not value:
+    print("0")
+elif not baseline:
+    print("1")
+else:
+    try:
+        parse = lambda text: datetime.fromisoformat(text.replace("Z", "+00:00"))
+        print("1" if parse(value) > parse(baseline) else "0")
+    except (TypeError, ValueError):
+        print("1" if value > baseline else "0")' "$1"
 }
 
 installed_agent_ids() {
@@ -687,6 +742,13 @@ listener_pid_pattern() {
   printf '%s' "run_listener.py .*--agent-id \"?$AGENT_ID([ \"']|$)"
 }
 
+listener_python_alive() {
+  # 只认本 agent 的 python（同一台机器可能装着多个 agent）。pgrep 缺失（BusyBox）时
+  # 无法观测，直接判「不在」：stop 的有界等待不空转，代价是这类系统上等待退化为立即返回。
+  command -v pgrep >/dev/null 2>&1 || return 1
+  pgrep -f "$(listener_pid_pattern)" >/dev/null 2>&1
+}
+
 stop_listener() {
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user stop "$UNIT_NAME" 2>/dev/null || true
@@ -699,8 +761,12 @@ stop_listener() {
     supervisor_pid=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null || true)
     if [ -n "$supervisor_pid" ] && kill -0 "$supervisor_pid" 2>/dev/null; then
       # `-ww` 不能省：ps 默认按终端宽度截断命令行，安装目录长一点就匹配不上，
-      # supervisor 杀不掉、循环照常重拉（sh 级测试实测踩到）
-      case "$(ps -p "$supervisor_pid" -ww -o command= 2>/dev/null || true)" in
+      # supervisor 杀不掉、循环照常重拉（sh 级测试实测踩到）。
+      # ps 不支持 -p / -o command（BusyBox）时拿不到命令行：核对不了就跳过这次 kill
+      # （复审 P3：宁可少杀一个陈旧 pid，也不误杀无关进程），python 仍按 pid pattern 清。
+      ps_command=$(ps -p "$supervisor_pid" -ww -o command= 2>/dev/null || true)
+      case "$ps_command" in
+        "") echo "$(date '+%Y-%m-%d %H:%M:%S') ps 不支持 -p/-o command=，跳过 supervisor 命令行核对与 kill（复审 P3）" >> "$LOG_FILE" 2>&1 ;;
         *"$RUN_SCRIPT"*) kill "$supervisor_pid" 2>/dev/null || true ;;
       esac
     fi
@@ -708,6 +774,21 @@ stop_listener() {
   fi
   # 只杀本 agent 的进程：老脚本的 `pkill -f run_listener.py` 会误杀同机别的 agent
   pkill -f "$(listener_pid_pattern)" 2>/dev/null || true
+  # 旧实例收到 TERM 后要等活跃 run 软收尾（可能数秒）才退出；只 sleep 1 就让新实例
+  # 去抢单实例锁，旧进程还占着 → 新实例 exit 2 → supervisor 永久退出，而安装器看到
+  # 旧实例还在 TTL 内的在线状态就报成功（复审 F-B）。有界等待旧 python 真正退出，
+  # 超时 KILL 并记日志。默认最多 30 秒，sh 级测试用 STOP_WAIT_SECONDS 调小。
+  stop_wait="${STOP_WAIT_SECONDS:-30}"
+  waited=0
+  while [ "$waited" -lt "$stop_wait" ]; do
+    if ! listener_python_alive; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  echo "$(date '+%Y-%m-%d %H:%M:%S') 旧 listener 在 ${stop_wait}s 内未退出，强制 KILL（复审 F-B）" >> "$LOG_FILE" 2>&1
+  pkill -9 -f "$(listener_pid_pattern)" 2>/dev/null || true
   sleep 1
 }
 
@@ -746,20 +827,26 @@ assert_package_imports() {
   fi
 }
 
-listener_alive() {
-  # 守护循环 5 秒重拉空窗里 python 会短暂消失（审计复审 F-5）：supervisor 还活着就
-  # 算活，否则更新/重装时 wait_online 一过、listener_alive 恰好落在空窗就会把健康
-  # 安装误判为死并回滚。pidfile 的 PID 先核对命令行，陈旧 pid 不误判。
-  if [ -f "$SUPERVISOR_PID_FILE" ]; then
-    supervisor_pid=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null || true)
-    if [ -n "$supervisor_pid" ] && kill -0 "$supervisor_pid" 2>/dev/null; then
-      case "$(ps -p "$supervisor_pid" -ww -o command= 2>/dev/null || true)" in
-        *"$RUN_SCRIPT"*) return 0 ;;
-      esac
-    fi
+supervisor_alive() {
+  # 安装成功必须留下可自恢复的 supervisor（复审 F-B）：pidfile 存在、pid 存活，且
+  # 命令行确实是本 run.sh。只要求「有 python 在跑」会被仍在软收尾的旧 python 骗过，
+  # 而 supervisor 已经死掉的「在线」撑不过下一次唤醒。
+  [ -f "$SUPERVISOR_PID_FILE" ] || return 1
+  supervisor_pid=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null || true)
+  [ -n "$supervisor_pid" ] || return 1
+  kill -0 "$supervisor_pid" 2>/dev/null || return 1
+  ps_command=$(ps -p "$supervisor_pid" -ww -o command= 2>/dev/null || true)
+  if [ -z "$ps_command" ]; then
+    # ps 不支持 -p / -o command（BusyBox）时核对不了命令行，降级为「pidfile + pid 存活」。
+    # 取舍（复审 P3）：证据比 procps 平台弱，但不会把能用的 BusyBox 安装误判成失败；
+    # ps 可用时仍严格匹配 run.sh 路径。
+    kill -0 "$supervisor_pid" 2>/dev/null
+    return $?
   fi
-  command -v pgrep >/dev/null 2>&1 || return 0
-  pgrep -f "$(listener_pid_pattern)" >/dev/null 2>&1
+  case "$ps_command" in
+    *"$RUN_SCRIPT"*) return 0 ;;
+  esac
+  return 1
 }
 
 write_run_script() {
@@ -815,15 +902,19 @@ EOF
 }
 
 wait_online() {
-  # 必须同时满足版本（对齐 Windows Wait-Online）：上一个实例的在线状态有 90 秒 TTL，
-  # 只看 online 会把旧实例当成新版本连上了，更新/重装后误回滚健康安装（审计复审 F-5）。
+  # 必须同时满足（复审 F-B）：online、agent 匹配、版本匹配（F-5：旧实例的在线状态
+  # 有 90 秒 TTL，只看 online 会把旧实例当成新版本连上了），且 last_seen_at 严格晚于
+  # 安装开始前的水位 —— 同版本重装时旧实例的心跳能让 online+版本都「通过」，只有
+  # 服务端心跳前进才能证明这是本次安装拉起来的实例（不比较本机时钟）。
   expect="$1"
+  after="${2:-}"
   i=0
   while [ "$i" -lt 20 ]; do
     response=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/listener/status" 2>/dev/null) || response=""
     if printf '%s' "$response" | grep -q '"online": *true' && \
        [ "$(printf '%s' "$response" | json_agent_id)" = "$AGENT_ID" ] && \
-       [ "$(printf '%s' "$response" | json_listener_version)" = "$expect" ]; then
+       [ "$(printf '%s' "$response" | json_listener_version)" = "$expect" ] && \
+       [ "$(printf '%s' "$response" | json_heartbeat_after "$after")" = "1" ]; then
       return 0
     fi
     sleep 3; i=$((i + 1))
@@ -848,7 +939,13 @@ do_install() {
   section "自检"; assert_package_imports "$PKG_ROOT/$pkg_version"
   section "自启"
   write_key_file
-  mkdir -p "$WORK_DIR"; stop_listener; write_run_script
+  mkdir -p "$WORK_DIR"
+  # 安装前先记服务端心跳水位（复审 F-B）：旧实例的 online 有 90 秒 TTL，同版本重装时
+  # 光看 online+版本会把旧实例的心跳当成新实例装好了。last_seen_at 是服务端时钟，
+  # 不比较本机时钟。
+  baseline_last_seen="$(status_last_seen)"
+  stop_listener
+  write_run_script
   if command -v systemctl >/dev/null 2>&1; then
     mkdir -p "$UNIT_DIR"
     cat > "$UNIT" <<EOF
@@ -876,10 +973,10 @@ EOF
     nohup "$RUN_SCRIPT" >/dev/null 2>&1 &
   fi
   section "验证"
-  if wait_online "$pkg_version"; then
-    if ! listener_alive; then
+  if wait_online "$pkg_version" "$baseline_last_seen"; then
+    if ! supervisor_alive; then
       stop_listener
-      say "进程起来后立刻退出了，已回滚。日志：$LOG_FILE" "Red"; tail -20 "$LOG_FILE" 2>/dev/null || true
+      say "进程起来后立刻退出了（没留下守护进程），已回滚。日志：$LOG_FILE" "Red"; tail -20 "$LOG_FILE" 2>/dev/null || true
       exit 1
     fi
     say "已连上服务端（agent $AGENT_ID）"

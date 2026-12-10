@@ -11,6 +11,25 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #294 增量评审修复（item 89：F-B 同版本重装假成功 + F-A 非字符串 key + P3 可移植性，2026-12-10）
+
+- **背景**：PR #294 经第三轮增量评审（对抗 + 正确性）：P0=0、P1=0、P2=1（F-B）、P3=1（F-A）；上轮 F-1/F-2/F-3/P3-4/P3-6 的主修复均验证成立。本片修 F-B、F-A，并收两条 P3（run.cmd `current.txt` 一致性、BusyBox `ps`/`pgrep` 依赖）。
+- **F-B（P2）同版本重装假成功 → 静默离线**：旧实例收到 TERM 后要软收尾数秒才退出，`stop_listener` 只 `sleep 1` 就返回；新 supervisor 起来时旧 python 还占着单实例锁 → 新实例 `exit 2` → supervisor 永久退出。安装器 `wait_online` 只看 `online`+版本，旧实例的在线状态有 90 秒 TTL → 报「已连上」，8 秒后机器上没有任何 listener。按**三条不变量**修（不只修一个场景）：
+  1. **成功必须证明本次安装之后有新的心跳**：`do_install` 在停止旧实例前读一次 `/listener/status` 的 `last_seen_at` 作水位；`wait_online` 要求 `online` + agent + 版本 + **`last_seen_at` 严格晚于水位**（服务端时钟，不比较本机时钟；首次安装水位为空 → 要求存在一条心跳）。
+  2. **旧实例先真正停止再启动新的**：`stop_listener` 在 TERM 后**有界等待**旧 python 退出（默认最多 30 秒轮询，`STOP_WAIT_SECONDS` 可调），超时 `pkill -9` 并记日志「强制 KILL」；返回时保证没有本 agent 的 listener python。
+  3. **成功必须留下可自恢复的 supervisor**：新增 `supervisor_alive`（pidfile 存在 + pid 存活 + `ps -p ... -ww -o command=` 匹配 `run.sh` 路径），`do_install` 用它替代原 `listener_alive`（「supervisor 或 python 任一活着」会被软收尾中的旧 python 骗过）；原 `listener_alive` 删除。systemd 路径不受影响（`systemctl stop` 本身等待退出）；Windows 安装器本轮不动。
+- **F-A（P3）迁移对非字符串 dedupe_key 仍撞车**：索引键 `meta->>'dedupe_key'` 对数字/布尔/对象同样产出文本——两行 `{"dedupe_key": 5}`（或 `"5"` 与 `5` 混排）在只重排 `jsonb_typeof = 'string'` 时建索引 UniqueViolation、upgrade 中止。重排改为覆盖 `meta->>'dedupe_key' IS NOT NULL` 的**全部**行、按同一文本分区，只留 id 最小一行；JSON null 的 `->>` 是 SQL NULL（在部分唯一索引里互不冲突），仍原样保留。旧注释「非字符串值不进唯一性冲突」是错的，同步改正。
+- **P3-2 run.cmd `current.txt` 一致性**：文档说两个循环缺指针都会重试，实际 `set /p` 读不到文件时 `ARENA_VER` 留空 → `cd /d pkg\` 反而成功 → 入口不在 pkg 根下 → `exit 2` 被当永久停。`run.cmd` 循环内补「不存在 → 记日志 + 5 秒重试」「先清空变量再读、为空 → 记日志 + 5 秒重试」，与 POSIX 同构；文档说法随之成立。
+- **P3 BusyBox 可移植性**：`ps -p` / `-o command=` / `pgrep` 在 BusyBox 上不可用。降级口径：命令行核对拿不到时 `stop_listener` 跳过 supervisor kill（宁可少杀一个陈旧 pid，也不误杀无关进程），python 仍按 pid pattern 清；`supervisor_alive` 退化为 pidfile + pid 存活；无 `pgrep`/`pkill` 时停止与等待整体降级。完整能力依赖 procps（macOS / 主流 Linux），已写进 `docs/agent-listener.md` §15.1 坑表。
+- **红→绿**：
+  - F-B 场景 1（旧 python 软收尾 8 秒的同版本重装）：基线 `cb8f39f2` 探针 `stop_seconds=1` 且 `python_alive_after_stop=1`；修复后 sh 级用例 `stop_seconds>=7`、`old_python_alive=0`、新 supervisor 存活、`wait_online rc=0`。
+  - F-B 场景 2（stale online + 新 python 崩溃循环）：基线 `wait_online 1.0.0 <stale T0>` `rc=0`（假成功）；修复后 `rc=1`，同一时刻 `supervisor_alive rc=0`（证明「只看有没有进程」会误判成功）。
+  - F-B 场景 3（跨版本升级不回归 F-5）：旧版本在线 `rc=1`、新版本 + 新心跳 `rc=0`；首次安装水位为空时要求存在心跳（null → `rc=1`）。
+  - F-B 超时兜底：python 忽略 TERM 时等满 `STOP_WAIT_SECONDS` 后 `pkill -9`，日志含「强制 KILL」。
+  - F-A：新迁移用例在基线迁移上 `UniqueViolationError: could not create unique index "ux_chat_room_message_dedupe"`（`{"dedupe_key": 5}` 重复）；修复后 3 个迁移用例全绿（数字/布尔/对象/混合同文本 + lookalike + JSON null）。
+- **验证**：`ruff check app tests` All checks passed；全量 `pytest tests -q -rs`（临时库 `ashare_arena_item89c`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6172 passed / 66 skipped / 0 failed**（209.15s）；`scripts.alembic_roundtrip_smoke` 全链 **398 步通过**；定向 `alembic downgrade 20261283_auction_settlement_id → upgrade head` 通过；`alembic heads` 单头 `20261284_room_message_dedupe`；`alembic check` 漂移清单与基线一致（`fact_indicator_daily_*` 分区表 + `oms_auction_settlement` 存量债，本片未新增，`chat_room_message` 无漂移）；`check_docs.py` 0 error 0 warning；`check_listener_version_bump` 1.2.12 → 1.2.15 [OK]；`check_changelog_monotonic` 绿（基线 503 段 → 504 段）。
+- **未做 / 已知**：Windows 安装器的 Wait-Online 未加 `last_seen_at` 水位（本轮范围外，POSIX 已修）；BusyBox 为降级行为、未真机验证；`ps -ww` / `-o command=` 的 macOS 可用性仍未真机验证；迁移摘掉的多余行 key 不可逆（downgrade 只删索引）。
+
 ### ✅ 已落地：PR #294 两路评审修复（item 89 复审：F-1 + F-2~F-6 + P3-2/P3-4/P3-6，2026-12-10）
 
 - **背景**：PR #294（item 89）经对抗评审（`/tmp/review-294-adversarial.md`：P1=1 F-1 + P3×5 F-2..F-6）与正确性评审（P2=1 同 F-2 + P3×6，其中 P3-2/P3-4/P3-6 本片一并修）。本片修 F-1、F-2..F-6 与 P3-2/P3-4/P3-6；观察项与可移植性提示记为已知。

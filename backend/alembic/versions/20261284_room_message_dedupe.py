@@ -12,10 +12,14 @@
 （对抗评审 F-2：同房间已有 `X#dup-2` 时再改写出一条 `X#dup-2`，建索引直接
 UniqueViolation、部署阻塞），摘 key 不产生任何新 key 值。
 
-只重排 `jsonb_typeof(meta->'dedupe_key') = 'string'` 的行：`{"dedupe_key": null}`
+重排覆盖 `meta->>'dedupe_key' IS NOT NULL` 的**全部**行（不只是 JSON 字符串）：
+数字 / 布尔 / 对象经 `->>` 取出来同样是文本，照样进唯一索引、照样会撞车（增量
+评审 F-A：两行 `{"dedupe_key": 5}` 或 `"5"` 与 `5` 混排，只重排字符串时建索引
+UniqueViolation、upgrade 中止）。JSON null 是唯一的例外：`{"dedupe_key": null}`
 （手工 / 第三方数据）在 `meta->>` 里是 SQL NULL，旧写法 `jsonb_set(..., to_jsonb(NULL))`
 会把整行 meta 置 NULL 触发 NOT NULL（对抗评审 F-3）；JSON null 在部分唯一索引里
-本来就是互不冲突的 NULL，不需要也不应该动。
+本来就是互不冲突的 NULL，不需要也不应该动，所以按 `meta->>'dedupe_key' IS NOT NULL`
+过滤（而不是 `meta ? 'dedupe_key'`，后者会把 JSON null 也捞进来）。
 
 部署窗口（对抗评审 F-4）：迁移先跑重排 UPDATE（ROW EXCLUSIVE，不挡插入）再
 CREATE UNIQUE INDEX（ACCESS EXCLUSIVE）。升级期间**旧代码**若并发写入同 key 重复行，
@@ -44,7 +48,9 @@ depends_on = None
 INDEX_NAME = "ux_chat_room_message_dedupe"
 
 #: 同 `(room_id, dedupe_key)` 只留 id 最小的一行占槽位，其余行摘掉 key。
-#: `jsonb_typeof = 'string'` 过滤 JSON null / 非字符串值（它们不进唯一性冲突）。
+#: 分区键与唯一索引键完全一致（`meta->>'dedupe_key'` 文本）：数字 / 布尔 / 对象与
+#: 字符串只要文本相同就落在同一分区，因此不会漏掉任何会撞索引的行；JSON null 的
+#: `->>` 是 SQL NULL，不进分区（它在部分唯一索引里本来就不冲突）。
 REKEY_SQL = """
 WITH ranked AS (
     SELECT id,
@@ -53,7 +59,7 @@ WITH ranked AS (
                ORDER BY id
            ) AS rn
       FROM chat_room_message
-     WHERE jsonb_typeof(meta -> 'dedupe_key') = 'string'
+     WHERE meta ->> 'dedupe_key' IS NOT NULL
 )
 UPDATE chat_room_message m
    SET meta = m.meta - 'dedupe_key'
