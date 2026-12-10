@@ -27,6 +27,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 写策略 / 做历史回测 | [backtest-baseline](backtest-baseline.md) | [backtest-engine](backtest-engine.md) → [testing](testing.md) §四 → [time-semantics](time-semantics.md) |
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
 | 做选股 / 形态筛选 | [pattern-screening](pattern-screening.md) | [glossary](glossary.md) → [data-model](data-model.md) kline 节 → [testing](testing.md) |
+| 改板块水位 / 判板块热度（自身历史基线） | [sector-water-bowl](design/sector-water-bowl.md) | [glossary](glossary.md) 板块水位 → [data-model](data-model.md) 板块节 → [api-reference](api-reference.md) 行情接口 |
 | 让 agent 盘中被动收到突破（盘中全市场扫描） | [live-market-screen](design/live-market-screen.md) | [pattern-screening](pattern-screening.md) → [collection-schedule](collection-schedule.md) → [event-catalog](event-catalog.md) |
 | 改 token 计量 / 预算闸 | [cost-budget](cost-budget.md) | [agent-listener](agent-listener.md) 计量与单 run 闸 → [event-catalog](event-catalog.md) 的 `budget.*` → [data-model](data-model.md) run_record |
 | 查某个事件怎样产生、投给谁、为什么没有唤醒 | [事件订阅、投递与消费](event-subscription-flow.md) | [事件类型目录](event-catalog.md) → [唤醒流转](agent-wake-flow.md) → [站内信分发](notification.md) |
@@ -70,6 +71,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [data-source-adapter](data-source-adapter.md) | 接入自己的数据源：六步 / 字段契约 / 降级链 / 验证 |
 | [data-source-inventory](data-source-inventory.md) | 240+ 端点 / schema / 9 条坑 |
 | [collection-schedule](collection-schedule.md) | 采集进程 / 时间轴 / 锁与租约 |
+| [sector-water-bowl](design/sector-water-bowl.md) | 板块水位「碗模型」调研与设计（draft）：现状盘点（share 横截面热度 / crowd 5 日自身比 / rank_pct 语义漂移 / 四个死列）/ 资金度量选 share 自身比而非 f62 绝对净额 / 均值比而非 z-score / 0 水位=1.0 / 30·60 可做 220 数据不足 / 验证 IC（行业涨停率 0.055 优于 crowd 0.036，概念无效，小碗交互不显著）/ S0 口径修复→S1 读侧现算→S2 选股→S3 220 日 |
 | [data-bootstrap](data-bootstrap.md) | 历史数据回补：数据从哪来 / 初次部署 / 日常增量 / 单位约定 |
 | [pattern-screening](pattern-screening.md) | 选股形态筛选：条件注册表 / 口径 / REST / 防未来函数 / 全市场实测 |
 | [relative-strength](relative-strength.md) | 个股相对强度 RS：窗口/锚点/基准（一级行业等权或指数）/超额公式 / 分位与位次 / 接口与实测耗时 |
