@@ -133,27 +133,31 @@ def test_run_sync_hands_source_kline_port_to_sync_index_kline(monkeypatch) -> No
     assert captured["port"] is not container.kline_port
 
 
-def test_container_exposes_unwrapped_source_ports() -> None:
-    """读优先端口还在（读接口用），但每个都有一个不读本库的源端口配对。"""
+async def test_container_exposes_unwrapped_source_ports() -> None:
+    """读优先端口还在（读接口用），但每个都有一个不读本库的源端口配对。
 
-    async def run() -> None:
-        container = MarketDataContainer(
-            Settings(source_routing_mode="legacy", em_edge_enabled=False)
-        )
-        await container.start()
-        try:
-            assert isinstance(container.kline_port, LockedFirstKline)
-            assert not isinstance(container.source_kline_port, LockedFirstKline)
-            # 源端口统一套 SwitchablePort（后台可切源）：legacy 侧仍是裸主源同对象
-            assert container.source_snapshot_port._legacy is container.primary
-            # P5.5 批量专用端口：legacy 下同样是裸主源，由 sync_runner 交用例前补记源代理
-            assert container.source_minute_port._legacy is container.primary
-            assert container.source_overseas_port._legacy is container.primary
-            assert container.source_emotion is not container.get_emotion
-        finally:
-            await container.stop()
-
-    asyncio.run(run())
+    **必须是 async（会话循环）**：`container.start()` 里 `_load_health()` 会经
+    `session_scope()` 读源健康快照与目录启用状态，用的是全局 engine 的连接池。
+    同步 `asyncio.run(...)` 在临时循环里建连，循环关掉后连接退回池中，后面的真库
+    用例把它取出就炸 `RuntimeError: Event loop is closed`（实测本文件跑完 →
+    `test_token_budget_admin_db.py` 首个用例 setup ERROR）。与 pyproject 的
+    「测试统一会话循环」约定保持一致。
+    """
+    container = MarketDataContainer(
+        Settings(source_routing_mode="legacy", em_edge_enabled=False)
+    )
+    await container.start()
+    try:
+        assert isinstance(container.kline_port, LockedFirstKline)
+        assert not isinstance(container.source_kline_port, LockedFirstKline)
+        # 源端口统一套 SwitchablePort（后台可切源）：legacy 侧仍是裸主源同对象
+        assert container.source_snapshot_port._legacy is container.primary
+        # P5.5 批量专用端口：legacy 下同样是裸主源，由 sync_runner 交用例前补记源代理
+        assert container.source_minute_port._legacy is container.primary
+        assert container.source_overseas_port._legacy is container.primary
+        assert container.source_emotion is not container.get_emotion
+    finally:
+        await container.stop()
 
 
 def test_sync_index_kline_writes_todays_bar_even_when_db_only_has_old_ones() -> None:

@@ -818,9 +818,14 @@ async def test_liquidation_rereads_account_under_lock_when_orm_instance_held() -
 # ------------------------------------- 竞价结算（评审二轮）：同会话跨 per-order commit
 
 CODE2 = "600001"
-AUCTION_PLACE_NOW = datetime(2026, 11, 19, 9, 16, 0, tzinfo=CN_TZ)
-AUCTION_QUOTE_AS_OF = datetime(2026, 11, 19, 9, 24, 30, tzinfo=CN_TZ)
-AUCTION_SETTLE_NOW = datetime(2026, 11, 19, 9, 25, 10, tzinfo=CN_TZ)
+#: 与 `test_trading_auction_settlement_db.py` 同理：本用例要的是「没有
+#: `auction_daily` 快照 → live quote 兜底」，必须避开真库采集窗口（2026-11-09 起）。
+#: 用 2026-11-19 会按真库快照 10.72 结算，10.00 的买限价不成交，两只票只剩一只
+#: 触发账户读，用例卡在 `reached.wait()` 超时假红。
+AUCTION_DAY = date(2010, 11, 18)
+AUCTION_PLACE_NOW = datetime(2010, 11, 18, 9, 16, 0, tzinfo=CN_TZ)
+AUCTION_QUOTE_AS_OF = datetime(2010, 11, 18, 9, 24, 30, tzinfo=CN_TZ)
+AUCTION_SETTLE_NOW = datetime(2010, 11, 18, 9, 25, 10, tzinfo=CN_TZ)
 
 
 class _AuctionMarket(FakeMarket):
@@ -937,4 +942,4 @@ async def test_auction_settle_second_order_rereads_account_under_lock() -> None:
             security_inserted=security_inserted,
             extra_security_codes=(CODE2,) if code2_inserted else (),
         )
-        await _cleanup_settlements((CODE, CODE2))
+        await _cleanup_settlements((CODE, CODE2), trade_date=AUCTION_DAY)
