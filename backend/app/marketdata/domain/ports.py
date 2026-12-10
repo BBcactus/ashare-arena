@@ -23,6 +23,7 @@ from app.marketdata.domain.models import (
     LhbDetail,
     LhbSeatEvent,
     LhbSeatStatsRow,
+    LiveScreenQuoteBatch,
     MinuteBar,
     News,
     NewsItem,
@@ -575,3 +576,17 @@ class RelativeStrengthPort(Protocol):
     async def sector_member_codes(self, board_code: str) -> list[str]:
         """板块成分股代码（含概念板块）；板块不存在 → 空列表。"""
         ...
+
+
+@runtime_checkable
+class LiveScreenQuotePort(Protocol):
+    """盘中全市场选股扫描的批量快照（东财 `ulist.np/get`，S1）。
+
+    `volume` 必须是**股**（上游 `f5` 手 ×100）；`volume_ratio` 是量比 multiple，
+    缺值留 `None`（不放行 C2）。单批失败重试后仍失败只计数，由调用方记 gap；
+    一批都没拿到才抛 `DataUnavailable`。
+    """
+
+    async def get_live_screen_quotes(
+        self, codes: Sequence[str]
+    ) -> LiveScreenQuoteBatch: ...

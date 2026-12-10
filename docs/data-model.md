@@ -2416,6 +2416,42 @@ PRIMARY KEY (trade_date, code)
 >
 > **查询只读本表**：`screen_query` 的 P1 字段一律读物化列，不做查询时窗口扫描；当日没跑物化时返回 `indicator.not_ready`（跑 `python -m scripts.backfill_indicators --apply` 或等 15:32 调度）。
 
+### screen_live_hit（盘中选股命中事实，S1，设计见 docs/design/live-market-screen.md）
+```
+trade_date        date NOT NULL             -- 命中交易日
+pattern           text NOT NULL             -- 形态 key，v1 只有 box_breakout_20
+code              text NOT NULL             -- 6 位代码
+name              text NOT NULL
+price             numeric(10,3) NOT NULL    -- 最近一拍的现价
+change_pct        numeric(7,4)             -- 涨跌幅 RATIO（0.0350 = 3.5%），不存百分数
+volume_ratio      numeric(7,4)             -- 量比（f10 原样，multiple），缺失为 NULL（不放行 C2）
+volume            bigint                   -- 成交量（股，f5 手 ×100）
+amount            numeric(18,2)            -- 成交额（元）
+box_high          numeric(10,3) NOT NULL   -- 20 根已完成日线的箱体上沿
+box_low           numeric(10,3)            -- 箱体下沿
+box_amp           numeric(7,4)             -- (box_high-box_low)/box_low，RATIO
+break_pct         numeric(7,4)             -- (price-box_high)/box_high，RATIO
+is_st             boolean NOT NULL DEFAULT false
+first_seen_at     timestamptz NOT NULL      -- 当日首拍命中时间（冲突更新不动）
+last_seen_at      timestamptz NOT NULL      -- 最近一拍命中时间（每拍覆盖）
+hit_count         int NOT NULL DEFAULT 1    -- 当日命中拍数（冲突时 +1）
+max_break_pct     numeric(7,4)              -- 当日最大突破幅度（取大）
+max_volume_ratio  numeric(7,4)              -- 当日最大量比（取大）
+as_of             timestamptz NOT NULL      -- 行情快照时点（f124）
+ingested_at       timestamptz NOT NULL      -- 落库时点
+event_published_at timestamptz              -- 突破事件投递成功时间；NULL = 待补发
+PRIMARY KEY (trade_date, pattern, code)
+INDEX ix_screen_live_hit_board (trade_date, pattern, first_seen_at DESC)
+```
+
+> **形态**：一条 row 是「某日某形态某票被扫到」的事实，不是信号流水。同日同票重复命中走 `INSERT … ON CONFLICT (trade_date, pattern, code) DO UPDATE`：只更新最近一拍字段（`last_seen_at/price/change_pct/volume_ratio/volume/amount/as_of/ingested_at`），`first_seen_at` 不动、`hit_count + 1`、`max_break_pct/max_volume_ratio` 取大；`event_published_at` 不被后一拍清掉。
+>
+> **箱体口径**：与 `fact_indicator_daily` 的 `box_high_20/box_low_20/box_amp_20` **同定义**（`T-20..T-1` 的 20 根已完成日线，不含扫描日），但盘中现算自 `kline_daily` 的 `GROUP BY code … HAVING count(*)=20`——上市不足 20 根、长期停牌缺根的票直接不进截面，不拿不足 20 根的半截箱体凑数。
+>
+> **单位（硬约束）**：`change_pct/box_amp/break_pct` 都是 ratio（0.2 = 20%），列宽 `numeric(7,4)`；f5 是手、落库 ×100 成股；f6 是元。`volume_ratio` 缺失留 NULL，求值侧不得当 0 或 1 放行。
+>
+> **事件补发**：先落表、再发 `market.box_breakout`、成功后回写 `event_published_at`（S2 接线）；`event_published_at IS NULL` 的行是补发依据。保留期 30 天，由 S2 的清理任务按 `trade_date` 删除。
+
 ## 9. 策略（strategy，Role 授权对象 / Playbook 打法模板）
 
 > Role 与 Playbook 是**模板/授权对象**，不是运行态；但 agent 与账户的接线**已落地**（item 275 / 账户规则片）：`agent.role` 是运行时交易闸门（`trading` 读取角色的 `kind` / `capabilities` / `trading_enabled`），`agent.playbook_id` 是 agent 的**主打法**（单值，账户未设 `capital_account.playbook_id` 时回退到它，参与 prompt 与下单白名单校验），账户侧 `capital_account.rules` 的 `mandate` / `allowed_playbooks` / `allowed_boards` / `forbidden` 是**该账户**的执行边界（下单闸门按目标账户读，见 `backend/app/trading/application/orders.py:432-488`）。角色上的 mandate / 打法 / 禁买是**开户模板**：`role_name` 建户时回填账户规则，改角色不会自动改存量账户。语义见 `docs/agent-cycle-and-arena.md` §二、`docs/design/account-level-config.md`。

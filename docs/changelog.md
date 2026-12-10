@@ -11,6 +11,26 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：盘中全市场选股扫描 S1——行情批量取数 + 命中落库 + S0 探针（2026-12-10）
+
+- **背景**：设计 `docs/design/live-market-screen.md` 要把「全市场扫描」从事后回看改成盘中主动发现。原口径只能读 `fact_indicator_daily` 的 `box_*_20`，而它是 T 日 15:32 才物化的、窗口到 T-1，盘中没有当日箱体可用；`screen_query` 也只回答「给定条件的截面」，不适合每 5 秒全市场扫。本片（S1）只做数据底座：批量拉全市场快照、现算 20 日箱体、把命中事实落一张表，并把 S0 的四项可行性验证写成一次性探针脚本（不在本片跑真实链路）。
+- **修法**：
+  1. **marketdata**：`domain/models.py` 新增 `LiveScreenQuote`（code/name/price/change_pct/prev_close/volume/amount/volume_ratio/as_of）与 `LiveScreenQuoteBatch`（rows/requested/failed_batches/empty_codes/as_of_stats），不动 `ValuationRow`/`FlowTick`；`domain/ports.py` 新增 `LiveScreenQuotePort`；`infrastructure/eastmoney.py` 新增 `get_live_screen_quotes(codes)`，照抄 `get_valuations` 的批/重试/失败批/空码结构（同一 `_get_json`、同一 host 令牌桶、`endpoint="ulist.np/get"` 打点），字段串 `f2,f3,f5,f6,f10,f12,f14,f18,f124`，`parse_live_screen_row` 把 f5 手 ×100 存股、f10 原样、f3 百分数 ÷100 存 ratio（4 位）、f124→as_of；`application/get_live_screen_quotes.py` 新增薄用例 `GetLiveScreenQuotes`（返回 batch，不平铺成 ToolResult——内部用例不是 MCP 工具）。
+  2. **analysis domain**：`domain/live_screen.py` 新增 `LiveScreenHistoryRow`/`LiveScreenHistory`（20 根已完成日线箱体）与 `LiveScreenHit`（`screen_live_hit` 一行事实），纯 dataclass、零框架依赖。
+  3. **analysis infrastructure**：`infrastructure/live_screen_store.py` 新增 `SqlLiveScreenStore`。`load(prev_trade_dates)` 一条 `kline_daily` 的 `GROUP BY code` 聚合 `max(high)/min(low)/count(*)`，`WHERE trade_date BETWEEN 前第 20 个交易日 AND 前一交易日`、`HAVING count(*) = 20`（上市不足/长期停牌缺根的票整只丢弃，不拿半截箱体凑数），再联 `securities` 补 `name/is_st`，跨域只读用 `table()` 最小列投影；`upsert` 走 `INSERT … ON CONFLICT (trade_date, pattern, code) DO UPDATE`，只更新最近一拍字段、`first_seen_at` 与 `event_published_at` 不动、`hit_count + 1`、`max_*` 取大；`list_unpublished` / `mark_published` 是事件补发依据。会话边界归调用方，store 不 commit。
+  4. **迁移**：`20261285_screen_live_hit` 建表（PK `(trade_date, pattern, code)` + `ix_screen_live_hit_board (trade_date, pattern, first_seen_at DESC)`），`down_revision = 20261284_room_message_dedupe`。
+  5. **S0 探针**：`backend/scripts/probe_screen_live.py`（一次性、只读库、不进业务模块），做设计 §7 的四件事：① 100 只批验 f5/f10 同时返回并用 `f6/(f5×100×price)` 校验手→股换算；② 全市场 ≈56 批 × 连续 3 拍量墙钟与失败批；③ 默认阈值（量比 ≥1.5 / 振幅 3%–25% / 成交额 ≥1000 万 / 非 ST）求值记命中数与 `box_amp` 分布；④ 抽查 20 只 × 最近 3 个物化日对拍重算箱体与 `fact_indicator_daily`。参数 `--until HH:MM --interval 秒 --out 路径`，结果落 `data/raw/screen_live_probe/`。
+  6. **文档**：`docs/data-model.md` §8 新增 `screen_live_hit` 表（字段/单位/冲突更新/事件补发/30 天保留）。
+- **验证**：
+  - `pytest -m "not env_data" -q`（测试库 `ashare_arena_test`）**6257 passed / 46 skipped / 32 deselected / 0 failed**（119.18s）。新增 `tests/test_screen_live.py` 覆盖：20 根窗口聚合 + `HAVING count=20` 丢弃次新（19 根）、f5 手→股 ×100、f10 缺失为 `None` 且 C2 判据不放行、upsert 幂等（同日同票二次写入仍 1 行、`hit_count=2`、`first_seen_at` 不变、`max_*` 取大、`event_published_at` 不被清）、`list_unpublished`/`mark_published` 往返。
+  - **真库对拍**（只读，`ashare_arena_uuid_v1`，`-k recomputed_box`）：最近 20 个物化交易日 × 每日抽样 50 只，重算 `box_high/box_low/box_amp` 与 `fact_indicator_daily` 物化值全等（价格容差 1e-4、振幅容差 1e-6）→ **1 passed**。
+  - 迁移：测试库 `alembic upgrade head` → `downgrade -1` → `upgrade head` 往返通过；`alembic current` = `20261285_screen_live_hit (head)`；表 22 列/PK/索引与设计 §5.1 逐项一致。
+  - `ruff check` 改动 Python 文件 All checks passed；`mypy` 改动文件 0 新增错误（全量 4 条中 3 条为既有：`app/shared/net/edge.py:431`、`eastmoney.py:310`/`:1133`）。
+  - `python scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿。
+  - `scripts/probe_screen_live.py` `py_compile` 通过、`--help` 可独立运行；**未跑真实链路**（按任务要求留到交易时段由自动化执行）。
+- **剩余风险**：①S0 所述东财可达性/时延/命中量级仍需在交易时段实测，探针结果要回贴设计文档；②事件 `market.box_breakout`、`ScanLiveScreen` 用例、调度与 30 天清理在本片未接线（S2），表会随命中累积但暂无人清理；③`get_live_screen_quotes` 复用估值限流桶，盘中高频扫描与估值任务同时跑时可能互相排队，S2 装配时需按实际时延决定间隔；④停牌缺根的票被 `HAVING count=20` 整只排除，属设计选择（避免拿陈旧箱体判断突破），不是数据丢失。
+
+
 ### ✅ 已落地：held 下单彻底放开——每日笔数上限与 auto_level 档位退役（item 480，2026-12-10）
 
 - **背景**：item 478 把 held 与 owner 指令的挂单权放开后，held 还剩两道专属闸：每日自主笔数 `max_held_orders_per_day`（默认 10）与 `auto_level` 档位（L0 全拒 / L1 买入要 `confirmed=true`）。owner 定稿：「**我要的就是 agent 能赌，不做任何限制，跟人一样，人也会犯错，允许犯错**」。本片把这两道删掉，held 与 full 完全同权，只保留 owner 本人也受的约束。

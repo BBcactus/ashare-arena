@@ -915,6 +915,56 @@ class ValuationBatch:
 
 
 @dataclass(frozen=True, slots=True)
+class LiveScreenQuote:
+    """盘中全市场选股扫描的一只个股快照（东财 ulist，S1）。
+
+    - `price` / `prev_close` 单位元；`change_pct` 是 ratio（0.2 = +20%），不是百分数；
+    - `volume` 单位**股**（上游 `f5` 是手，适配器已 ×100）；`amount` 单位元；
+    - `volume_ratio` 是量比 multiple（2.0 = 2 倍），缺值留 `None`（缺 f10 不放行 C2）；
+    - `as_of` 是上游 `f124` 快照时点，拿不到才回落采集时刻。
+    """
+
+    code: str
+    name: str
+    price: PRICE
+    change_pct: RATIO | None = None
+    prev_close: PRICE | None = None
+    volume: int | None = None
+    amount: AMOUNT | None = None
+    volume_ratio: RATIO | None = None
+    as_of: datetime | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "name": self.name,
+            "price": str(self.price),
+            "change_pct": None if self.change_pct is None else str(self.change_pct),
+            "prev_close": None if self.prev_close is None else str(self.prev_close),
+            "volume": self.volume,
+            "amount": None if self.amount is None else str(self.amount),
+            "volume_ratio": None if self.volume_ratio is None else str(self.volume_ratio),
+            "as_of": None if self.as_of is None else self.as_of.isoformat(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class LiveScreenQuoteBatch:
+    """一次全市场盘中扫描快照的批量采集结果。
+
+    `failed_batches` 是重试后仍失败的批次数；上游正常不返回（停牌/退市）的代码
+    在 `empty_codes`。`as_of_stats` 是每个成功批次里最大的 `f124`，供调用方判断
+    快照是否整体陈旧（`screen_live.stale_snapshot`）。
+    """
+
+    rows: tuple[LiveScreenQuote, ...] = ()
+    requested: int = 0
+    failed_batches: int = 0
+    empty_codes: tuple[str, ...] = ()
+    as_of_stats: tuple[datetime, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class FlowTick:
     """一只个股在某一拍的资金流四件事（盘中 `ulist` f62 / f6 / f3 / f2）。
 

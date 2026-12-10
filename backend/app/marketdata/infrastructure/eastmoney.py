@@ -32,6 +32,8 @@ from app.marketdata.domain.models import (
     Kline,
     LhbDetail,
     LhbSeat,
+    LiveScreenQuote,
+    LiveScreenQuoteBatch,
     MarginTradeRow,
     MarketFlowTickBatch,
     MinuteBar,
@@ -133,6 +135,10 @@ VALUATION_BATCH_SIZE = 100
 VALUATION_RETRY_DELAYS: tuple[float, ...] = (5.0, 30.0, 120.0)
 #: 连续这么多批重试后仍失败就停手：上游整段不可用时，不能把 60 批 × 155s 全等完。
 VALUATION_MAX_CONSECUTIVE_FAILURES = 3
+# 盘中选股扫描（S1，live-market-screen §4.2）：f2 现价 / f3 涨跌幅% / f5 成交量(手) /
+# f6 成交额(元) / f10 量比 / f12 代码 / f14 名称 / f18 昨收 / f124 快照时点。与
+# `ULIST_FIELDS` 的区别是多要 f10（量比）；f5 是手，解析时 ×100 换成股。
+LIVE_SCREEN_FIELDS = "f2,f3,f5,f6,f10,f12,f14,f18,f124"
 QUOTE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
 KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 # 日线回补只要主列 + 涨跌幅：f58 是**振幅**，f59 才是涨跌幅（11-23 实测），别取错。
@@ -697,6 +703,136 @@ class EastmoneyAdapter:
             failed_codes=failed_codes,
             # 去重：同一代码可能先空壳、后面批次又返回（不该发生，防御上游乱序）
             empty_codes=tuple(dict.fromkeys(code for code in empty_codes if code not in rows)),
+        )
+
+    async def get_live_screen_quotes(
+        self,
+        codes: Sequence[str],
+        *,
+        batch_size: int = VALUATION_BATCH_SIZE,
+        retry_delays: tuple[float, ...] = VALUATION_RETRY_DELAYS,
+    ) -> LiveScreenQuoteBatch:
+        """盘中全市场选股扫描的批量快照（`ulist.np/get`，S1）。
+
+        口径（live-market-screen §4.2）：
+
+        - `f5` 成交量是**手**，这里 ×100 存**股**（S0 用 `f6/(f5×100×price)` 对 VWAP 校验）；
+        - `f10` 量比是 multiple（2.0 = 2 倍），原样保留；缺值留 `None`（不放行 C2）；
+        - `f3` 是百分数，解析成 ratio；`f124` 是快照时点，缺失才回落采集时刻；
+        - 无价（停牌/退市，`f2` 为 `"-"`）的行不返回，代码进 `empty_codes`。
+
+        失败语义照 `get_valuations`：单批按 `retry_delays`（默认 5s/30s/2min）重试，
+        重试后仍失败的批只计 `failed_batches`（由用例记 gap）；连续多批失败时提前
+        收手；**一批都没拿到**才抛 `DataUnavailable`。
+        """
+        wanted = list(dict.fromkeys(normalize_code(c) for c in codes if str(c).strip()))
+        if not wanted:
+            return LiveScreenQuoteBatch(rows=(), requested=0)
+        chunks = [
+            wanted[start : start + batch_size] for start in range(0, len(wanted), batch_size)
+        ]
+        rows: dict[str, LiveScreenQuote] = {}
+        empty_codes: list[str] = []
+        as_of_stats: list[datetime] = []
+        pending = list(chunks)
+        consecutive_failures = 0
+
+        for attempt in range(len(retry_delays) + 1):
+            if attempt:
+                delay = retry_delays[attempt - 1]
+                if delay:
+                    await asyncio.sleep(delay)
+            retry_chunks: list[list[str]] = []
+            successes = 0
+            for index, chunk in enumerate(pending):
+                try:
+                    payload = await self._get_json(
+                        f"{self._base}/api/qt/ulist.np/get",
+                        {
+                            "ut": PUSH2_UT,
+                            "fltt": "2",
+                            "invt": "2",
+                            "fields": LIVE_SCREEN_FIELDS,
+                            "secids": ",".join(secid_for_code(c) for c in chunk),
+                        },
+                        endpoint="ulist.np/get",
+                    )
+                except DataUnavailable:
+                    retry_chunks.append(chunk)
+                    consecutive_failures += 1
+                    if (
+                        consecutive_failures >= VALUATION_MAX_CONSECUTIVE_FAILURES
+                        and not successes
+                    ):
+                        # 上游整段不可用：剩下的批次不再逐轮等退避，直接交给调用方记 gap。
+                        retry_chunks.extend(pending[index + 1 :])
+                        pending = retry_chunks
+                        return self._live_screen_batch(
+                            rows,
+                            requested=len(wanted),
+                            empty_codes=empty_codes,
+                            failed_chunks=pending,
+                            as_of_stats=as_of_stats,
+                        )
+                    continue
+                successes += 1
+                consecutive_failures = 0
+                diff = (((payload or {}).get("data") or {}).get("diff")) or []
+                if isinstance(diff, dict):
+                    diff = list(diff.values())
+                returned: set[str] = set()
+                ingested = now_utc()
+                batch_as_of: list[datetime] = []
+                for item in diff:
+                    raw_code = str(item.get("f12") or "").strip()
+                    quote = parse_live_screen_row(item, ingested_at=ingested)
+                    if quote is None:
+                        if raw_code:
+                            empty_codes.append(normalize_code(raw_code))
+                        continue
+                    returned.add(quote.code)
+                    rows[quote.code] = quote
+                    upstream_as_of = _epoch_to_cn(item.get("f124"))
+                    if upstream_as_of is not None:
+                        batch_as_of.append(upstream_as_of)
+                if batch_as_of:
+                    as_of_stats.append(max(batch_as_of))
+                # 成功批次里没返回的代码是退市/停牌（实测 500 只里 6 只），不再重试。
+                missing = [c for c in chunk if c not in returned]
+                if missing:
+                    empty_codes.extend(missing)
+            pending = retry_chunks
+            if not pending:
+                break
+
+        if not rows and pending:
+            raise DataUnavailable("盘中选股快照批量取数整批缺失")
+        return self._live_screen_batch(
+            rows,
+            requested=len(wanted),
+            empty_codes=empty_codes,
+            failed_chunks=pending,
+            as_of_stats=as_of_stats,
+        )
+
+    def _live_screen_batch(
+        self,
+        rows: dict[str, LiveScreenQuote],
+        *,
+        requested: int,
+        empty_codes: list[str],
+        failed_chunks: list[list[str]],
+        as_of_stats: list[datetime],
+    ) -> LiveScreenQuoteBatch:
+        return LiveScreenQuoteBatch(
+            rows=tuple(rows.values()),
+            requested=requested,
+            failed_batches=len(failed_chunks),
+            # 去重：同一代码可能先空壳、后面批次又返回（防御上游乱序）
+            empty_codes=tuple(
+                dict.fromkeys(code for code in empty_codes if code not in rows)
+            ),
+            as_of_stats=tuple(as_of_stats),
         )
 
     async def get_market_flow_ticks(self, codes: list[str]) -> MarketFlowTickBatch:
@@ -2461,6 +2597,49 @@ def parse_valuation_row(
         volume_ratio=volume_ratio,
         total_cap=total_cap,
         float_cap=float_cap,
+        as_of=_epoch_to_cn(data.get("f124")) or ingested_at,
+    )
+
+
+def parse_live_screen_row(
+    data: dict[str, Any], *, ingested_at: datetime
+) -> LiveScreenQuote | None:
+    """解析 `ulist.np/get` 的一行盘中选股快照（S1，字段见 `LIVE_SCREEN_FIELDS`）。
+
+    口径：
+    - `f5` 是**手**，×100 存股；缺了留 `None`（不当 0）；
+    - `f3` 是百分数，÷100 存 ratio（4 位精度，与 `numeric(7,4)` 对齐）；缺失时
+      用 `f2/f18 - 1` 兜底，两者都缺才是 `None`；
+    - `f10` 是量比 multiple，`<= 0` 视为缺失（缺 f10 不放行 C2）；
+    - 无代码 / 无价（停牌、退市）→ `None`（调用方把代码记进 `empty_codes`）。
+    """
+    raw_code = str(data.get("f12") or "").strip()
+    if not raw_code.isdigit():
+        return None
+    price = _dec(data.get("f2"))
+    if price is None or price <= 0:
+        return None
+    prev_close = _dec(data.get("f18"))
+    change_pct = _percent_to_ratio(data.get("f3"))
+    if change_pct is not None:
+        change_pct = change_pct.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    elif prev_close is not None and prev_close > 0:
+        change_pct = ((price / prev_close) - 1).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_UP
+        )
+    volume_ratio = _dec(data.get("f10"))
+    if volume_ratio is not None and volume_ratio <= 0:
+        volume_ratio = None
+    volume_hands = _int(data.get("f5"))
+    return LiveScreenQuote(
+        code=normalize_code(raw_code),
+        name=str(data.get("f14") or "").strip(),
+        price=price,
+        change_pct=change_pct,
+        prev_close=prev_close,
+        volume=None if volume_hands is None else volume_hands * 100,
+        amount=_dec(data.get("f6")),
+        volume_ratio=volume_ratio,
         as_of=_epoch_to_cn(data.get("f124")) or ingested_at,
     )
 
