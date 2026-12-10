@@ -24,7 +24,6 @@ import {
 import { changeClass, formatPrice, formatRatioPct, toNumber } from "@/lib/format";
 import {
   boardLabel,
-  conditionText,
   currentSort,
   emptyReasonText,
   formatConditionValue,
@@ -288,7 +287,8 @@ function Evidence({ item, fields }: { item: ScreenItem; fields: Map<string, Scre
 
 function MiniCondition({ leaf, fields }: { leaf: ScreenMatchedLeaf; fields: Map<string, ScreenFieldSpec> }) {
   const spec = fields.get(leaf.field);
-  const text = conditionText(spec, { field: leaf.field, op: leaf.op, value: leaf.expected });
+  // 引擎的 `text` 已经按人读口径拼好（含「字段 ≥ 字段 × 系数」），这里不再用 expected 重拼。
+  const text = leaf.text;
   const actual = formatConditionValue(spec, leaf.actual);
   return (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">

@@ -399,6 +399,35 @@ async def test_permissions_are_404_not_403(env: Env) -> None:
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_parsed_condition_view_keeps_field_reference(env: Env) -> None:
+    """agent 回传 `close ≥ ma5` 这类条件时，视图要保留 expr，前端才能原样重建。"""
+    created = await _create(env)
+    request_id = created["request_id"]
+    response = await _submit(
+        env,
+        request_id,
+        {
+            "status": "parsed",
+            "query": {
+                "where": {
+                    "and": [
+                        {"field": "close", "op": ">=", "expr": "ma5"},
+                        {"field": "volume", "op": "<=", "expr": "vol_ma5", "value": 0.6},
+                    ]
+                }
+            },
+            "unparsed": [],
+            "confidence": 0.8,
+        },
+    )
+    first, second = _data(response)["fact"]["conditions"]
+    assert (first["field"], first["expr"], first["value"]) == ("close", "ma5", 1.0)
+    assert first["text"] == "收盘价 ≥ 5日均线"
+    assert (second["expr"], second["value"]) == ("vol_ma5", 0.6)
+    assert second["text"] == "成交量 ≤ 5日均量 × 0.6"
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 @pytest.mark.parametrize(
     ("body", "code"),
     [

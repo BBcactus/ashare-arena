@@ -25,6 +25,9 @@
 - `as_of` 用 `to_beijing_iso`。
 - 工具描述按 `docs/tool-descriptions.md` 的七段模板写：**描述 = prompt**，agent 只看描述决定怎么用。
 - 文档从代码生成，改工具顺手改描述。
+- 选股 DSL（`screen_query`/`screen_explain`）的语法口径只在 `docs/mcp-tools.md` 与
+  `docs/design/stock-screener-design.md` §5.2：`expr` 是**右值字段引用**（不是自由表达式），
+  `value` 是右值系数；`box_days_*` 可带 `amp_cap`。改这些时同步那两份，别在这里另写一份。
 
 ## 交易 6 工具
 

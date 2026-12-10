@@ -57,6 +57,8 @@ export interface ScreenFieldParams {
   } | null;
   multiple?: boolean;
   enum?: string[] | null;
+  /** `box_days_*` 的默认振幅上限（0–1）；条件行可用 `amp_cap` 覆盖。 */
+  amp_cap?: number | null;
 }
 
 export interface ScreenFieldSource {
@@ -104,11 +106,15 @@ export const SCREEN_OPS = [
 
 export type ScreenOp = (typeof SCREEN_OPS)[number] | string;
 
-/** 一条人读条件；`text/label/category` 由 agent 回调带回，前端以 `field/op/value` 重建 `where`。 */
+/** 一条人读条件；`text/label/category` 由 agent 回调带回，前端以 `field/op/value[/expr]` 重建 `where`。 */
 export interface ScreenCondition {
   field: string;
   op: ScreenOp;
   value: unknown;
+  /** 右值字段引用（字段对字段比较）；给了它，`value` 是右值系数，缺省 1。 */
+  expr?: string | null;
+  /** 箱体天数的自定义振幅上限（0–1）；只有 `box_days_*` 支持。 */
+  amp_cap?: number | null;
   text?: string | null;
   label?: string | null;
   category?: string | null;
@@ -119,6 +125,8 @@ export interface ScreenLeaf {
   field: string;
   op: ScreenOp;
   value: unknown;
+  expr?: string;
+  amp_cap?: number;
 }
 
 export type ScreenNode =

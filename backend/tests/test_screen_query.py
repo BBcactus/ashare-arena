@@ -79,6 +79,7 @@ class FakeMarket(ScreenMarketPort):
         }
         self.loaded: list[tuple[date, bool]] = []
         self.sectors: list[SectorScope | None] = []
+        self.box_days_caps: list[dict[str, float] | None] = []
 
     async def resolve_trade_date(self, requested: date | None) -> date | None:
         return self.resolved
@@ -89,9 +90,11 @@ class FakeMarket(ScreenMarketPort):
         *,
         is_exact_date: bool,
         sector: SectorScope | None = None,
+        box_days_caps: dict[str, float] | None = None,
     ) -> ScreenUniverse | None:
         self.loaded.append((trade_date, is_exact_date))
         self.sectors.append(sector)
+        self.box_days_caps.append(box_days_caps)
         if self.resolved is None:
             return None
         return ScreenUniverse(
@@ -364,6 +367,66 @@ async def test_explain_counts_and_near_miss() -> None:
     assert near_miss["600002"]["failed_condition"] == 1  # 只差涨幅
     assert near_miss["600003"]["failed_condition"] == 0  # 只差量比
     assert fact["suggested_relaxations"]
+
+
+# ---------------------------------------------------------------------------
+# 字段对字段比较（expr）与箱体振幅上限（amp_cap）
+# ---------------------------------------------------------------------------
+
+
+async def test_field_against_field_filters_and_reports_operands() -> None:
+    market = FakeMarket(
+        [
+            _row("600001", close=10.5, ma5=10.0, volume=600.0, vol_ma5=1000.0),
+            _row("600002", close=9.9, ma5=10.0, volume=700.0, vol_ma5=1000.0),
+            _row("600003", close=10.0, ma5=None, volume=500.0, vol_ma5=1000.0),
+        ]
+    )
+    fact = await _execute(
+        market,
+        {
+            "where": {
+                "and": [
+                    {"field": "close", "op": ">=", "expr": "ma5"},
+                    {"field": "volume", "op": "<=", "expr": "vol_ma5", "value": 0.6},
+                ]
+            }
+        },
+    )
+    assert [item["code"] for item in fact["items"]] == ["600001"]
+    matched = fact["items"][0]["matched"]
+    assert [(row["expected"], row["actual"]) for row in matched] == [(10.0, 10.5), (600.0, 600.0)]
+
+    # 右值缺失：不命中但进 missing（不是静默当 False）
+    explained = await _explain(
+        market,
+        {
+            "where": {
+                "and": [
+                    {"field": "close", "op": ">=", "expr": "ma5"},
+                    {"field": "volume", "op": "<=", "expr": "vol_ma5", "value": 0.6},
+                ]
+            }
+        },
+    )
+    assert explained["universe_count"] == 3
+    # 600003 的 ma5 是 null：不计通过，也不进 near_miss（有缺失的条件不算「只差一条」）
+    assert [row["passed"] for row in explained["per_condition"]] == [1, 2]
+    assert explained["near_miss"] == []
+
+
+async def test_box_days_amp_cap_is_forwarded_to_loader() -> None:
+    market = FakeMarket([_row("600001", **{"box_days_20#amp_cap=0.12": 4})])
+    fact = await _execute(
+        market,
+        {"where": {"field": "box_days_20", "op": ">=", "value": 3, "amp_cap": 0.12}},
+    )
+    assert market.box_days_caps == [{"box_days_20": 0.12}]
+    assert [item["code"] for item in fact["items"]] == ["600001"]
+    # 默认口径不传 cap：仍用物化值
+    market = FakeMarket([_row("600001", box_days_20=2)])
+    await _execute(market, {"where": {"field": "box_days_20", "op": ">=", "value": 3}})
+    assert market.box_days_caps == [None]
 
 
 # ---------------------------------------------------------------------------

@@ -367,7 +367,7 @@ flowchart LR
 | 工具 | 描述必须包含 | Schema 约束 |
 |---|---|---|
 | `screen_fields` | 「选股字段目录的唯一事实来源；先查它，不要猜字段名；`phase=P2` / `available=false` 不要用；返回每项的 `ops/params/unit`」 | `category?`、`phase?` 枚举 `P0/P1/P2` |
-| `screen_query` | 「全市场结构化选股；先 `screen_fields` 拿字段名；`where` 支持 and/or/not、阈值/区间/多选/包含；`expr` 支持 `ma/avg/max/min/std/sum/change` 与 `rank_pct`；比例字段用小数（0.05=5%），量比/PE 用倍数；空值不命中、会在 `missing` 标出」 | `query` 对象；`op` 枚举；`limit` 1..200；`window` 1..250；`field` 为 string（不枚举，指向 `screen_fields`） |
+| `screen_query` | 「全市场结构化选股；先 `screen_fields` 拿字段名；`where` 支持 and/or/not、阈值/区间/多选/包含；字段对字段用 `expr` 当右值（`{"field":"close","op":">=","expr":"ma5"}`，`value` 为右值系数），`box_days_*` 可带 `amp_cap`；比例字段用小数（0.05=5%）；空值不命中、会在 `missing` 标出」 | `query` 对象；`op` 枚举；`limit` 1..200；`window` 1..250；`field` 为 string（不枚举，指向 `screen_fields`） |
 | `screen_explain` | 「查为什么没筛出来：每条条件通过数、`near_miss`、可放宽建议」 | 同 `screen_query` |
 | `screen_result_submit` | 「链路 A 专用：把一句话解析成结构化条件回传；不要用聊天正文回复；`status=rejected` 必须给 `unparsed`」 | `request_id`、`status` 枚举、`query?`、`conditions[]`、`unparsed[]`、`confidence?`、`note?` |
 
@@ -715,7 +715,9 @@ CREATE TABLE dim_corporate_action (
       {"field": "volume_ratio", "op": ">=", "value": 2},
       {"field": "change_pct_1d", "op": "<", "value": 0.05},
       {"field": "sector_change_pct_max", "op": "<", "value": 0.02},
-      {"expr": "volume / avg(volume, 20)", "op": ">=", "value": 2.5}
+      {"field": "close", "op": ">=", "expr": "ma5"},
+      {"field": "volume", "op": "<=", "expr": "vol_ma20", "value": 0.6},
+      {"field": "box_days_20", "op": ">=", "value": 3, "amp_cap": 0.12}
     ],
     "or": [],
     "not": []
@@ -731,7 +733,14 @@ CREATE TABLE dim_corporate_action (
 语法约束：
 
 - `where` 是节点树：`{"and": [node...]}` / `{"or": [node...]}` / `{"not": [node...]}` / 单个 condition。**深度 ≤ 8**，节点总数 ≤ 200。
-- condition 二选一：`{field, op, value}` 或 `{expr, op, value}`；同一条不能既有 `field` 又有 `expr`（422 `screen.condition.ambiguous`）。
+- condition 必须给 `field`（左值）；`expr` 是**可选的右值字段引用**，不是自由表达式：`{"field": "close", "op": ">=", "expr": "ma5"}` 读作「收盘价 ≥ MA5」，`{"field": "volume", "op": "<=", "expr": "vol_ma5", "value": 0.6}` 读作「成交量 ≤ 5日均量 × 0.6」（`value` 是右值系数，缺省 1，必须 > 0）。
+  - 右值必须是 `FIELD_SPECS` 里已登记的**数值型**字段（窗口字段 `ma5`/`vol_ma5`/`box_high_20`… 与物化指标都行）；枚举/字符串/布尔/时间字段不能做右值。
+  - 只做**同一行**比较（同一只票、同一扫描日），不跨行、不跨票。
+  - `expr` 只允许 `= != > >= < <=`（`between`/`in`/`contains` 仍走常量右值）。
+  - 右值字段不存在 → 422 `screen.invalid_field`；不是数值字段 → 422 `screen.invalid_field`；系数非正数 → 422 `screen.type_mismatch`。
+  - **自由表达式仍未开放**：只有 `expr` 没有 `field`（如 `{"expr": "volume / avg(volume, 20)"}`）→ 422 `screen.expr.invalid`，不引入 eval。
+- `amp_cap` 是 `box_days_{n}` 的可选参数（0–1，默认 0.15，即字段目录 `params.amp_cap`）：`{"field": "box_days_20", "op": ">=", "value": 3, "amp_cap": 0.12}` 表示「按振幅 <12% 数箱体天数 ≥ 3」。只在该字段声明了 `params.amp_cap` 时可带（否则 422 `screen.invalid_field`），且不能与 `expr` 同时出现（422 `screen.condition.ambiguous`）。
+  - 非默认上限按**当日日线 + 前 N 根 bar 现算**（`kline_daily`），不改物化表；默认上限仍读 `fact_indicator_daily.box_days_*`。求值结果只存在内存里，不写回。
 - `field` 必须在 `FIELD_SPECS` 且 `queryable=true`；`op` 必须在字段 `ops` 里；`value` 类型必须匹配；多选必须 `multiple=true`。
 - `between` 的 `value` 是 `[low, high]`，闭区间；`low > high` → 422。
 - `in/not_in` 的 `value` 是数组，长度 1–200；`contains` 的 `value` 是字符串，长度 1–64。
@@ -749,8 +758,8 @@ CREATE TABLE dim_corporate_action (
 | `screen.field_unavailable` | 字段已登记但当前阶段/数据未就绪（`available=false`，如 P2 或依赖表当天为空） |
 | `screen.invalid_op` | 算子不在字段 `ops` 里 |
 | `screen.type_mismatch` | 值类型/枚举值不匹配 |
-| `screen.condition.ambiguous` | 同时给 `field` 和 `expr` |
-| `screen.expr.invalid` | 表达式语法错/未知函数 |
+| `screen.condition.ambiguous` | `expr` 与 `amp_cap` 同时出现，或左值为空 |
+| `screen.expr.invalid` | 只有 `expr` 没有 `field`（自由表达式未开放）、`expr` 引用左值字段自身 |
 | `screen.window.out_of_range` | N 不在字段声明的 `1..max_window` |
 | `screen.where.too_large` | 深度/节点数超限 |
 | `screen.limit.out_of_range` | `limit/offset` 越界 |
@@ -758,6 +767,8 @@ CREATE TABLE dim_corporate_action (
 | `screen.trade_date.not_trading` | 指定日非交易日且不允许回落（默认允许并回退） |
 
 ### 5.3 派生表达式求值语义
+
+> 本节描述的是**自由表达式**（`expr` 作为左值）的目标语义，仍未实现；当前已开放的是 §5.2 的「右值字段引用」，两者不是同一件事。
 
 - 窗口锚点：`trade_date` 当日为 `t0`；`x(N)` 取 `[t0-(N-1), t0]` 的 N 根 bar。`change(x,N)` 取 `t0` 与 `t0-N`，需要 N+1 根。
 - 股票停牌/无 bar：窗口内缺 bar 时，聚合函数返回 null（**不跳过缺口拼窗口**）；`missing` 标 `expr.insufficient_history` 并带 `required`/`actual` 根数。
@@ -1340,6 +1351,8 @@ flowchart TD
 > **S8 落地记录（2026-12-10）**：已按 §8.2 做「配置驱动指标注册表 + 时序/排名求值 + 物化 `fact_indicator_daily` + screen 集成」，45→87 字段，`scripts/bench_screen.py` 实测 5931 只 / 10 条件 / P95 1527ms。两处与本表原验收口径的差异：① 本片未开放 `expr`（自由表达式），因此「放量突破箱体上沿」这类**字段对字段比较**只能写成近似条件，`screen_dsl` 的函数式表达式仍待后续片；② 验收写「250 日窗口 P95 ≤3s」，注册表窗口当前到 60 日，250 日窗口未注册（`indicator.window_not_registered`）。详见 `docs/changelog.md` S8 段。
 
 > **S9 落地记录（2026-12-10）**：已按 §8.2 把「个股所属板块的行情」做成 `screen_query` 的普通字段。① 5 个字段 `sector_change_pct` / `sector_zt_count` / `sector_main_net` / `sector_crowd` / `sector_rank` 是 `sector_agg` 类型注册项，默认取**命中概念里当日涨幅最高**的板块（找发酵），查询级参数 `sector_kind`+`sector_name` 可锁定；显式名字不存在回 `indicator.sector_ambiguous`。② 成分按扫描日快照（`sector_member_snapshot` 中 ≤ trade_date 的最新一批）算，无快照才回落当前名单并在 `missing` 标 `sector.membership_as_of_today`；pytest 覆盖「加入板块前不命中」。③ `sector_crowd` 读侧用 `sector_daily.share / 近 5 日均值` 现算（上游 `crowd` 列恒 NULL）、`sector_zt_count` 用 `zt_pool ∩ 成分` 现算（`sector_daily.zt_count` 恒 NULL）、`sector_main_net` 取 `sector_flow_daily`。④ 迁移从原计划的 `20261283_screen_join_idx` 收成 `20261282_sector_member_code_idx`（`sector_daily`/`sector_flow_daily` 的日期索引早已存在）。⑤ `bench_screen.py --sector` 实测 5931 只 / 11 条件 / P95 1794.9ms；000888 复算见 changelog。⑥ 本片未做 S10 与 `rank_{field}_in_sector`（留 S12）。
+
+> **S11 落地记录（2026-12-10，item 479）**：补 select 表达缺口。「贴近 MA5 / 缩量 ≤ vol_ma5×0.6 / 突破箱顶」这类**字段对字段**条件已可写：`{"field":"close","op":">=","expr":"ma5"}`、`{"field":"volume","op":"<=","expr":"vol_ma5","value":0.6}`（`value`=右值系数）。① 右值白名单=`FIELD_SPECS` 里的数值型字段（含窗口与物化指标），不支持跨行/跨票、不支持自由表达式（只有 `expr` 没有 `field` 仍回 `screen.expr.invalid`），无 eval。② `box_days_{20,60}` 支持 `amp_cap`（0–1，默认 0.15）：非默认上限在查询时按 `kline_daily` 现算（与物化共用 `_compute`），按需多回看 n+1 根 bar，不写回 `fact_indicator_daily`；字段目录 `params.amp_cap` 同步默认值。③ 条件 `text` 改全中文（`收盘价 ≥ 5日均线`、`成交量 ≤ 5日均量 × 0.6`、`20日箱体天数 ≥ 3（振幅上限 12%）`），agent 回调 `conditions[]` 带 `expr`/`amp_cap`，前端重建 `where` 时原样带回。④ **未做**：量能离散度 `vol_std_{n}`/`vol_cv_{n}`——需要给 `fact_indicator_daily` 加列并回填 60 个交易日（本片约束「新列先 spike」），定义与剩余原因见 changelog；另 S9 的板块默认「涨幅最高的概念」仍可能误杀多概念股，`sector_kind`/`sector_name` 只支持锁定单个板块，逐板块判据留后续片。
 
 > **S10 落地记录（2026-12-10）**：已按 §8.2 把「个股近 N 日龙虎榜」做成 `screen_query` 的普通字段。① 12 个字段：`lhb_net_amt_{5,10,20}d`、`lhb_inst_net_{5,10,20}d`、`lhb_active_net_{5,10,20}d`、`lhb_on_board_days_{5,10,20}`，独立 `source_kind="lhb_agg"`，不新增指标引擎类型、不物化（读侧按窗口一次聚合）。② 口径按日只取 `is_primary=true` 一条记录（多原因记录金额不同，求和不成立；实测 002086@2026-11-06 primary 496,527.22 vs 另一记录 98,336,683.15），同日多条只算上榜 1 天；机构/游资净额从 `lhb_seat` 前五席位去重求和，与 `dragon_tiger_get` 同口径。③ 未用 `lhb_stock_stat.inst_net_amt`：真库对拍发现部分日期是旧算法写的（002086@2026-12-08 买卖两榜机构行重复计），后者的 stale 问题不在本片修。④ 同时修 `lhb_stats.seat_type` 大小写：历史行 `INST/NORTH/NORMAL` 与新行小写并存，此前历史区间机构/北向净额误返回 null。⑤ 无迁移（`lhb_record`/`lhb_seat` 的 `(code, trade_date)` 索引已存在）。⑥ 真库对拍 000555/002086 与席位逐日手算一致；本片未做 `rank_{field}_in_sector`、事件类字段（留 S12）。
 

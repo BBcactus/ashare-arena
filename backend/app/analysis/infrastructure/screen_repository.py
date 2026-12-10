@@ -20,7 +20,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import date
 from typing import Any
 
@@ -29,12 +30,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.screen_query import ScreenUniverse, SectorScope
 from app.analysis.domain.indicators import (
+    INDICATOR_BY_NAME,
     MATERIALIZED_SPECS,
+    Bar,
     compute_cross_ranks,
+    compute_indicators,
     rank_values,
 )
+from app.analysis.domain.screen_dsl import override_key
 from app.analysis.domain.screen_fields import (
     DYNAMIC_SECTOR_KEYWORDS,
+    FIELD_BY_NAME,
     LHB_FIELD_SPECS,
     LHB_WINDOWS,
 )
@@ -222,6 +228,37 @@ def _ratio(numerator: float | None, denominator: float | None) -> float | None:
     return numerator / denominator
 
 
+def _box_days_lookback(caps: Mapping[str, float] | None) -> int:
+    """自定义箱体振幅要多回看的交易日数（箱体窗口 + 扫描日）。"""
+    if not caps:
+        return 0
+    windows = [FIELD_BY_NAME[field].window or 0 for field in caps if field in FIELD_BY_NAME]
+    return max(windows, default=0) + 1
+
+
+def _bar_series(bars: Sequence[Any]) -> list[Bar] | None:
+    """日线行 → 指标注册表要的 `Bar` 列表；任一根缺价量就整段不可算（返回 None）。"""
+    series: list[Bar] = []
+    for bar in bars:
+        high = _as_float(bar.high)
+        low = _as_float(bar.low)
+        close = _as_float(bar.close)
+        volume = _as_float(bar.volume)
+        if high is None or low is None or close is None or volume is None:
+            return None
+        series.append(Bar(bar.trade_date, high, low, close, volume))
+    return series
+
+
+def _box_days_with_cap(field: str, amp_cap: float, bars: list[Bar]) -> int | None:
+    """按自定义振幅上限重算箱体天数（与物化用同一份 `_compute`，口径不分叉）。"""
+    spec = INDICATOR_BY_NAME.get(field)
+    if spec is None or "amp_cap" not in spec.params or not bars:
+        return None
+    capped = replace(spec, params={**spec.params, "amp_cap": amp_cap})
+    return _as_int(compute_indicators(bars, specs=[capped]).get(field))
+
+
 def _clock(value: Any) -> Any:
     if value is None:
         return None
@@ -252,7 +289,9 @@ class SqlScreenMarket:
         *,
         is_exact_date: bool,
         sector: SectorScope | None = None,
+        box_days_caps: Mapping[str, float] | None = None,
     ) -> ScreenUniverse | None:
+        lookback = _MIN_LOOKBACK + _box_days_lookback(box_days_caps)
         dates = list(
             (
                 await self._session.execute(
@@ -260,7 +299,7 @@ class SqlScreenMarket:
                     .distinct()
                     .where(_KLINE.c.trade_date <= trade_date)
                     .order_by(_KLINE.c.trade_date.desc())
-                    .limit(max(_MIN_LOOKBACK, _LHB_MAX_WINDOW))
+                    .limit(max(lookback, _LHB_MAX_WINDOW))
                 )
             )
             .scalars()
@@ -269,7 +308,7 @@ class SqlScreenMarket:
         if not dates or dates[0] != trade_date:
             return None
         lhb_dates = dates[:_LHB_MAX_WINDOW]
-        window_start = dates[min(_MIN_LOOKBACK, len(dates)) - 1]
+        window_start = dates[min(lookback, len(dates)) - 1]
 
         securities = (
             await self._session.execute(
@@ -486,6 +525,7 @@ class SqlScreenMarket:
                 concepts=tuple(concepts.get(security.code, ())),
                 indicator=indicators.get(security.code),
                 lhb=lhb,
+                box_days_caps=box_days_caps,
             )
             for security in securities
         ]
@@ -795,6 +835,7 @@ class SqlScreenMarket:
         concepts: tuple[str, ...],
         indicator: Any = None,
         lhb: _LhbAggregate | None = None,
+        box_days_caps: Mapping[str, float] | None = None,
     ) -> dict[str, Any]:
         close = _as_float(bars[-1].close) if bars else None
         bars_by_date = {bar.trade_date: bar for bar in bars}
@@ -902,6 +943,20 @@ class SqlScreenMarket:
         for spec in MATERIALIZED_SPECS:
             raw = getattr(indicator, spec.id) if indicator is not None else None
             row[spec.id] = _as_int(raw) if spec.dtype == "int" else _as_float(raw)
+        # 非默认振幅口径的箱体天数：条件里带 amp_cap 时，用当日日线现算（不落库）。
+        # 物化的只覆盖默认 15%，自定义上限必须查询时算，否则只能改表跑回填。
+        if box_days_caps:
+            history = (
+                _bar_series(bars)
+                if index is not None and index == len(bars) - 1
+                else None
+            )
+            for field, amp_cap in box_days_caps.items():
+                row[override_key(field, amp_cap)] = (
+                    None
+                    if history is None
+                    else _box_days_with_cap(field, amp_cap, history)
+                )
         # P1 龙虎榜窗口聚合：窗口不完整 / 全市场缺日 / 席位口径未知 → null。
         lhb_row = lhb.values(security.code) if lhb is not None else {}
         for lhb_spec in LHB_FIELD_SPECS:

@@ -23,10 +23,12 @@ import {
   conditionIssue,
   editableNumber,
   enumValueFromLabel,
+  EXPR_OPS,
   fieldUnavailableReason,
   formatConditionValue,
   numberFromEditable,
   OP_LABEL,
+  trimNumber,
   unitSuffix,
 } from "@/lib/screen-conditions";
 import { fieldMetaLabel } from "@/lib/screen-catalog";
@@ -108,15 +110,22 @@ export function ConditionEditor({
             <OpPicker
               spec={spec}
               value={condition.op}
+              ops={condition.expr ? EXPR_OPS : undefined}
               disabled={disabled}
               onChange={(op) => onChange(index, { ...condition, op })}
             />
             <ValueEditor
               spec={spec}
               condition={condition}
+              fields={fields}
               disabled={disabled}
               onChange={(value) => onChange(index, { ...condition, value })}
             />
+            {condition.amp_cap !== null && condition.amp_cap !== undefined ? (
+              <span className="text-xs text-muted-foreground">
+                振幅上限 {trimNumber(condition.amp_cap * 100)}%
+              </span>
+            ) : null}
             {!readOnly && onMove && conditions.length > 1 ? (
               <span className="flex items-center">
                 <Button
@@ -165,15 +174,18 @@ export function ConditionEditor({
 function OpPicker({
   spec,
   value,
+  ops: opsOverride,
   disabled,
   onChange,
 }: {
   spec: ScreenFieldSpec | undefined;
   value: string;
+  /** 字段对字段比较只允许有序比较；不传时用目录里该字段的算子。 */
+  ops?: readonly string[];
   disabled: boolean;
   onChange: (op: string) => void;
 }) {
-  const ops = spec?.ops ?? [];
+  const ops = opsOverride ?? spec?.ops ?? [];
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -196,14 +208,26 @@ function OpPicker({
 function ValueEditor({
   spec,
   condition,
+  fields,
   disabled,
   onChange,
 }: {
   spec: ScreenFieldSpec | undefined;
   condition: ScreenCondition;
+  fields: Map<string, ScreenFieldSpec>;
   disabled: boolean;
   onChange: (value: unknown) => void;
 }) {
+  if (condition.expr) {
+    const rhsLabel = fields.get(condition.expr)?.label ?? condition.expr;
+    const multiplier = Number(condition.value ?? 1);
+    return (
+      <span className="tabular-nums text-muted-foreground">
+        {rhsLabel}
+        {Number.isFinite(multiplier) && multiplier !== 1 ? ` × ${trimNumber(multiplier)}` : ""}
+      </span>
+    );
+  }
   if (!spec || disabled) {
     return <span className="tabular-nums text-muted-foreground">{formatConditionValue(spec, condition.value)}</span>;
   }

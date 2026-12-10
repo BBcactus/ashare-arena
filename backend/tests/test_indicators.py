@@ -1,11 +1,13 @@
 """S8 指标层：窗口口径、空值安全、截面排名、字段解析（需求文档 §5/§9）。"""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, timedelta
 
 import pytest
 
 from app.analysis.domain.indicators import (
+    INDICATOR_BY_NAME,
     Bar,
     build_indicator_rows,
     compute_cross_ranks,
@@ -90,6 +92,18 @@ def test_box_days_counts_consecutive_calm_window() -> None:
     candles.append((10.2, 10.0, 10.1, 1000.0))
     values = compute_indicators(_bars(candles))
     assert values["box_days_20"] == 10
+
+
+def test_box_days_custom_amp_cap_uses_same_rule() -> None:
+    # 振幅 5.8% 的段：默认 15% 上限算满 20 天；收紧到 3% 只认最后 10 根（2%）。
+    candles = [(10.5, 9.9, 10.0, 1000.0)] * 10 + [(10.2, 10.0, 10.1, 1000.0)] * 11
+    bars = _bars(candles)
+    assert compute_indicators(bars)["box_days_20"] == 20
+    tight = replace(
+        INDICATOR_BY_NAME["box_days_20"],
+        params={"amp_cap": 0.03},
+    )
+    assert compute_indicators(bars, specs=[tight])["box_days_20"] == 10
 
 
 # ---------------------------------------------------------------------------

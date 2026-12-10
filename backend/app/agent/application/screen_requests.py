@@ -150,13 +150,19 @@ class SubmitOutcome:
 
 
 def _condition_view(parsed: ParsedQuery) -> list[dict[str, Any]]:
-    """把 DSL 叶子条件投影成前端可编辑视图（category/label 来自字段注册表）。"""
+    """把 DSL 叶子条件投影成前端可编辑视图（category/label 来自字段注册表）。
+
+    `expr` 是右值字段名（字段对字段比较）；带 expr 时 `value` 是系数（默认 1），
+    前端据此重建 where，不会把「收盘价 ≥ 5 日均线」退化成常量比较。
+    """
     return [
         {
             "text": condition.text,
             "field": condition.field,
             "op": condition.op,
+            **({"expr": condition.rhs.name} if condition.rhs is not None else {}),
             "value": condition.value,
+            **({"amp_cap": condition.amp_cap} if condition.amp_cap is not None else {}),
             "category": condition.spec.category,
             "label": condition.spec.label,
         }

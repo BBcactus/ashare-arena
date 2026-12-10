@@ -307,7 +307,13 @@ DSL 形状（`query` 的内容）：
 - `where` 节点只有两种形状：`{"and"|"or"|"not": [节点…]}` 与 `{"field", "op", "value"}`；
   深度 ≤8、节点 ≤200。`op` 取 `= != > >= < <= in not_in between contains`，
   `between` 的 value 是 `[low, high]` 闭区间且要求 low ≤ high；`in/not_in` 是 1..200 项的数组。
-  `expr`（派生表达式，如 `close/prev_close-1`）**P0 不支持**，传了回 `screen.expr.invalid`。
+- **字段对字段（`expr`）**：右值字段引用，如 `{"field":"close","op":">=","expr":"ma5"}`；
+  带 `value` 即右值系数（`{"field":"volume","op":"<=","expr":"vol_ma5","value":0.6}`）。
+  只比同一行、右值须为数值字段、算子限 `= != > >= < <=`；右值非法 → `screen.invalid_field`，
+  只有 `expr` 无 `field` → `screen.expr.invalid`（无自由表达式/eval）。
+- **箱体振幅上限（`amp_cap`）**：`box_days_*` 可带 `amp_cap`（0–1，默认 0.15），如
+  `{"field":"box_days_20","op":">=","value":3,"amp_cap":0.12}`；非默认值按日线现算不写回物化表，
+  其它字段带它回 `screen.invalid_field`。
 - **空值语义是三值逻辑**：字段为 `null`（停牌/当日无数据/该表当日没采）时任何算子都不命中，
   包括 `not_in` 和 `not`；命中的个股会在 `items[].missing` 里列出哪些字段是空的，不要当 0。
   `concept` 是多值字段：`in` = 任一概念命中，`not_in` = 所有概念都不命中，`contains` = 任一概念名包含。
@@ -343,10 +349,11 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 | 短语 | 条件 |
 |---|---|
-| 放量突破箱体上沿 | `volume_ratio >= 2` **且** `close > box_high_20`（`box_high_20` 是前 20 根，不含当日）⚠ 字段对字段比较要等 `expr`，当前可写成 `box_amp_20 < 0.15` + `vol_mult_20 >= 2` 的近似 |
+| 放量突破箱体上沿 | `{"field":"close","op":">","expr":"box_high_20"}` **且** `volume_ratio >= 2` |
 | 20 日均量 2.5~5 倍 | `{"field":"vol_mult_20","op":"between","value":[2.5,5]}` |
-| 横盘 20 天（振幅 <15%） | `box_amp_20 < 0.15` **且** `box_days_20 >= 20` |
-| 缩量回踩 MA5 | `close` 贴近 `ma5`（±2%）**且** `volume <= vol_ma5 * 0.6`（同上，需 `expr`） |
+| 横盘 20 天（自定义振幅 12%） | `{"field":"box_days_20","op":">=","value":20,"amp_cap":0.12}` |
+| 缩量回踩 MA5 | `{"field":"close","op":"<=","expr":"ma5","value":1.02}` **且** `{"field":"volume","op":"<=","expr":"vol_ma5","value":0.6}` |
+| 站上 5 日线 | `{"field":"close","op":">=","expr":"ma5"}` |
 | 20 日涨幅 > 10% 且量能排名前 100 | `change_pct_20d > 0.10` **且** `rank_vol_mult_20 <= 100` |
 | 所属概念弱于 2% | `{"field":"sector_change_pct","op":"<","value":0.02}`（默认取涨幅最高的概念；锁具体板块传 `sector_kind`/`sector_name`） |
 | 龙虎榜机构进场 | `{"field":"lhb_inst_net_20d","op":">","value":0}` **且** `{"field":"lhb_on_board_days_20","op":">=","value":1}` |
