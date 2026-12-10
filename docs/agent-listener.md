@@ -89,7 +89,7 @@ sequenceDiagram
 
     Note over CLI,PLT: ③ agent 运行——看 → 记 → 排(→ 限量下单)
     CLI->>PLT: 调 MCP 工具(读行情 / 写笔记 / 排计划)
-    PLT->>PLT: 风控前置(access=held: 仅连续竞价 + 每日 N 笔内可下单)
+    PLT->>PLT: 风控前置(access=held: 交易时段 + 每日 N 笔内可下单，与 full 同权)
     PLT-->>CLI: 返回 {fact,gap,evidence,as_of}
 
     alt 下单(held 限量自主 / owner full 不限笔数)
@@ -150,7 +150,7 @@ sequenceDiagram
 | 唤醒来源 | 权限级别 | 能做什么 |
 |---|---|---|
 | owner 显式指令 | **full** | 按 mandate 全权（可下单，仍受风控前置拦截；**不受**每日自主笔数限制） |
-| 平台自动事件（pulse/plan 失效/agenda 到期） | **held** | 看 + 记 + 排，**连续竞价内可限量自主下单**（受 mandate 三档 + `agent.max_held_orders_per_day`，默认 10 笔/日）；集合竞价与非交易时段下单被拒 |
+| 平台自动事件（pulse/plan 失效/agenda 到期） | **held** | 看 + 记 + 排，**交易时段内（含开盘/收盘集合竞价与午休收单排队）与 `full` 同权挂单**，限量（受 mandate 三档 + `agent.max_held_orders_per_day`，默认 10 笔/日）；撤单锁 09:20–09:25 / 14:57–15:00 与盘前/收盘后/非交易日下单被拒 |
 | 风控告警 / 计划失效 | **held** | 同上（此时最该做的是 `order.cancel` 撤单降风险），撤单任何时段都不受限 |
 
 - `auto_level`（L0 只建议 / L1 只读 / L2 可写）是 agent 的**常设授权**；唤醒来源是**当次授权**。两者取交集：`held` 来源下即使 L2 也仍受时段 + 每日笔数闸。
@@ -333,7 +333,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 |---|---|
 | `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{agent-<id>}.lock`，与启动目录、apikey 都无关**（跟着 `--workdir` 走会挡不住换目录双跑；跟着 apikey 指纹走会挡不住重装换 key 双跑，见 §13.6 坑 4）。`agent_id` 未知时先解析身份再抢锁 |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
-| `prompt.py` | 分段 prompt（system 12 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工作区与长期记忆 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / owner 持久指令）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4）。群聊轮另加条件静态段 `room`（房间名 + 成员 + @ 唤醒规则 + 群聊规则，紧跟 `owner`；payload 无 `room_id` 时不出现），room 指纹进 `rebuild_key`（`docs/design/agent-room-event-hub.md` §3.3） |
+| `prompt.py` | 分段 prompt（system 12 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工作区与长期记忆 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / owner 持久指令）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价与 09:15–09:20、09:25–09:30 两段可挂可撤窗口内限量自主（带 N）+ 不可撤竞价锁与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4）。群聊轮另加条件静态段 `room`（房间名 + 成员 + @ 唤醒规则 + 群聊规则，紧跟 `owner`；payload 无 `room_id` 时不出现），room 指纹进 `rebuild_key`（`docs/design/agent-room-event-hub.md` §3.3） |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
 | `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key-file ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key --workdir ~/.arena-runs` |
 
@@ -343,7 +343,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 
 - 认领时服务端按**事件 origin** 定 `access` 落 `run_record`（`human:*` / `owner` → `full`，其余 → `held`），`ClaimWakes` 内完成，规则在 `shared/events/domain/models.py:access_for_origin`；
 - Listener 把 `X-Arena-Session: {session_id}` 直接写进 CLI 的 MCP server 配置头（`listener/runner.py` 的 `mcpServers.headers`、ACP `transport.py` 的 headers）；stdio 调试传输用 `--session` 显式传，不读环境变量；
-- 后端 `trading` 下单前置（`app/shared/events/infrastructure/access.py:access_of_session`）回查该会话的 `access`：`held` 仅在连续竞价（09:30–11:30 / 13:00–14:57）内可下单，且受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数约束；集合竞价 `403 risk.held_auction_forbidden`、非交易时段 `403 risk.held_session_forbidden`、超额度 `403 risk.held_order_quota_exceeded`；**撤单任何时候都不拦**（风控告警下的止损手段）。
+- 后端 `trading` 下单前置（`app/shared/events/infrastructure/access.py:access_of_session`）回查该会话的 `access`：`held` 与 `full` 同权挂单，凡是能挂单的时段都能下（item 478 二期），且受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数约束；只有非交易时段（盘前 <09:15 / 收盘 >=15:00 / 非交易日）`403 risk.held_session_forbidden`、超额度 `403 risk.held_order_quota_exceeded`。撤单对所有人一样受交易所撤单锁约束（09:20–09:25 / 14:57–15:00 拒，其余时段可撤）。
 
 **与本文档仍有差距**（后续补）：
 
@@ -1225,7 +1225,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **1.2.16**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  当前发布版本 **1.2.17**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
   `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。扫描按版本号 token 匹配

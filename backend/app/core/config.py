@@ -320,7 +320,8 @@ class Settings(BaseSettings):
     default_max_daily_loss_pct: float = 0.03
     default_max_trades_per_day: int = 5
     # 平台唤醒（held）会话每个交易日可自主下单的笔数上限；owner 指令不受此限
-    # （item 129：连续竞价可自主，受 mandate 三档 + 本项两道闸）
+    # （item 129：连续竞价可自主，受 mandate 三档 + 本项两道闸；item 478 二期起 held
+    #   与 full 同权挂单，交易时段内都能下，本项成为两者唯一的日额度差别）
     default_max_held_orders_per_day: int = 10
 
     # 管理后台（identity 领域扩展，docs/admin-console.md §1）

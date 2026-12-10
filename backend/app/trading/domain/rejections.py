@@ -39,8 +39,9 @@ _MARKET_CODES = frozenset(
 )
 
 #: 平台层拒单码前缀（mandate / 熔断 / 会话降权）
-#: `risk.held_` 覆盖 held 会话三道闸：held_session_forbidden（非交易时段）/
-#: held_auction_forbidden（集合竞价）/ held_order_quota_exceeded（每日自主笔数）
+#: `risk.held_` 覆盖 held 会话两道闸：held_session_forbidden（非交易时段）/
+#: held_order_quota_exceeded（每日自主笔数）。竞价窗口禁单码（held_auction_forbidden）
+#: 已随 item 478 二期退役——held 与 full 同权挂单。
 _PLATFORM_PREFIXES = (
     "risk.mandate.",
     "risk.breaker.",

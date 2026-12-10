@@ -521,7 +521,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 资讯批次从 `/wakes/claim` 返回 `event_payload={count,events:[...]}`，每项保留新闻载荷、事件 ID 和发布时间，按发布时间排序。用本轮的 `session_id` 调一次 `/agent/wake/done` 即完成整批，响应的 `acknowledged_event_ids` 列出本批成员。重复回执幂等，运行中新增资讯归下一批。
 
-**会话权限头**：listener 唤起 agent CLI 时把 `X-Arena-Session: {session_id}` 直接写进 CLI 的 MCP 配置头（stdio 调试传输用 `--session` 显式传，不读环境变量），CLI 经 MCP / REST 调用带 `X-Arena-Session` 头。后端下单前置回查该会话 `run_record.access`：`held`（平台自动唤醒）**连续竞价内可限量自主下单**（受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数），集合竞价与非交易时段 `403`，撤单任何时候都不拦。边界表见 `risk-control.md` §五·补二。
+**会话权限头**：listener 唤起 agent CLI 时把 `X-Arena-Session: {session_id}` 直接写进 CLI 的 MCP 配置头（stdio 调试传输用 `--session` 显式传，不读环境变量），CLI 经 MCP / REST 调用带 `X-Arena-Session` 头。后端下单前置回查该会话 `run_record.access`：`held`（平台自动唤醒）**在连续竞价与 09:15–09:20、09:25–09:30 两段可挂可撤竞价窗口内可限量自主下单**（受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数），不可撤竞价锁（09:20–09:25 / 14:57–15:00）与非交易时段 `403`，撤单任何时候都不拦。边界表见 `risk-control.md` §五·补二。
 
 **不带该头时按身份判（fail-closed）**：`full` 只给 owner 身份——用户 JWT（`Authorization: Bearer <user token>` + 可选 `X-Arena-Agent`）或本地 dev 无凭证兜底；**apikey 认证的 agent 请求一律按 `held`**。原先是「没有会话头就是 full」，agent 拿 apikey 直连 REST、省掉 `X-Arena-Session` 即可绕过每日自主额度，N 形同虚设；身份是凭证带出来的，不能靠省略请求头给自己提权。会话头存在但查不到 run（已回收/伪造）也按 `held`。
 
@@ -605,7 +605,7 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 不再套「下一个 A 股交易日」；`interval` / `matcher` 与交易日历无关，字段恒为 `true`。
 前端如需自行解释 `next_run` 必须先看这个字段，不要无条件按 A 股日历推。
 
-巡检每 `pulse_interval_seconds`（默认 300s）在连续竞价时段自动跑：**持仓止损止盈**（浮亏 ≤ -7% → `risk.stop_loss` P0，浮盈 ≥ +10% → `risk.take_profit` P1）、**涨停池** → `market.limit_up`、**炸板池** → `market.break_board`（P1）、**板块涨幅 ≥ 3%** → `market.sector_surge`（一轮最多 3 个，按主力净流入取前）。事件 `origin=rule` → 被唤醒会话 `access=held`（连续竞价内可限量自主下单，受 mandate + 每日笔数；竞价与非交易时段不能下单）。同一天同一标的同一类异动只投一次（`dedupe_key=pulse:{type}:{date}:{code}`），P1/P2 同类事件在队列里自动合并成一条待认领唤醒，P0 不合并。
+巡检每 `pulse_interval_seconds`（默认 300s）在连续竞价时段自动跑：**持仓止损止盈**（浮亏 ≤ -7% → `risk.stop_loss` P0，浮盈 ≥ +10% → `risk.take_profit` P1）、**涨停池** → `market.limit_up`、**炸板池** → `market.break_board`（P1）、**板块涨幅 ≥ 3%** → `market.sector_surge`（一轮最多 3 个，按主力净流入取前）。事件 `origin=rule` → 被唤醒会话 `access=held`（连续竞价与 09:15–09:20、09:25–09:30 两段可挂可撤窗口内可限量自主下单，受 mandate + 每日笔数；不可撤竞价锁与非交易时段不能下单）。同一天同一标的同一类异动只投一次（`dedupe_key=pulse:{type}:{date}:{code}`），P1/P2 同类事件在队列里自动合并成一条待认领唤醒，P0 不合并。
 
 ### 持仓/交易（trading，前端「我的→持仓」）
 
@@ -669,10 +669,9 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 | `risk.breaker.daily_loss` | platform | **该账户**当日已熔断，只许平仓；`detail` 带 `account_id/account_name/resume`。账户所有者自助解除 `POST /my/accounts/{account_id}/breaker/clear`（item 385），owner 也可走 `POST /risk/breakers/{id}/clear` |
 | `risk.breaker.anomaly_pause` | platform | 当日已异常暂停（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔），只许平仓，人工解除同一入口 |
 | `risk.protection_unavailable` | platform | 触发引擎连续 >2 个撮合周期没成功（`GET /risk/protection` 的 `stale=true`），armed 的止损/止盈不再可信，**带 `protect` 的新 BUY** 被拒；不带 `protect` 的 BUY 与所有 SELL 不受影响（`detail` 给 `last_ok_at/last_ok_age_seconds/stale_threshold_seconds/engine_state/last_error`）。非交易时段与 `protection_enabled=false` 不触发 |
-| `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）在非交易时段下单（`detail.phase` 给当时时段） |
+| `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）在非交易时段下单（盘前 <09:15 / 收盘 >=15:00 / 非交易日，`detail.phase` 给当时时段）。held 与 `full` 同权挂单，竞价窗口不再拒（item 478 二期）；`risk.held_auction_forbidden` 已退役 |
 | `order.session_closed` | market | 统一交易窗口闸（item 88 P1-3）：盘前（<09:15）/ 收盘后（>=15:00）/ 非交易日不接受申报，`detail` 给 `phase/trade_date/as_of`。午休 11:30–13:00 与收盘竞价 14:57–15:00 **收单排队不拒**（午休单入队、13:00 起参与连续竞价；收盘竞价单本片不撮合，15:05 日终废单）；排队阶段行情新鲜度闸放宽——用最近可得行情作参考价（`detail.quote_age` 给年龄，成功回执 `evidence` 也带），涨跌停/价格笼子仍按 `prev_close` 与最新价校验（PR #292 评审 P1-1）；`matcher_force_session` 演示开关开着时不拦 |
 | `order.cancel_closed` | market | 撤单窗口闸（item 88 P1-3）：盘前 / 收盘后 / 非交易日暂停受理，`detail` 给 `phase/trade_date/as_of`；午休可撤（**立即生效，不排队**）。集合竞价锁定期另有两码：`order.auction_cancel_locked`（09:20–09:25）/ `order.closing_auction_cancel_locked`（14:57–15:00） |
-| `risk.held_auction_forbidden` | platform | held 会话在集合竞价（09:15–09:25 / 14:57–15:00）下单——价格未定，不自主 |
 | `risk.held_order_quota_exceeded` | platform | held 会话今日自主下单已达 `agent.max_held_orders_per_day`（消息带「今日已用 N/M」，`detail` 给 `used/quota/day`） |
 | `contest.not_started` | platform | 比赛账户所属比赛未开赛（`applying`/`published`/`draft`），报名期锁定开仓；`detail` 给 `contest_id/contest/status/phase/start_date` |
 | `contest.finished` / `contest.cancelled` | platform | 比赛已进入 `settling`/`finished`/`archived` 或已取消，账户不再放行开仓；平仓与撤单不受限 |

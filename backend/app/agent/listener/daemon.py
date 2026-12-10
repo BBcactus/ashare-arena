@@ -762,7 +762,8 @@ class Listener:
         preset = self.config.cli
         await self.client.say(
             f"listener 已连接（cli={preset}），在线后每 30s 心跳；"
-            "平台事件会把我唤醒，权限 held（只看/记/排），owner 指令才是 full。"
+            "平台事件会把我唤醒，权限 held（与 owner 指令同权挂单，按额度限量），"
+            "owner 指令才是 full。"
         )
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text("1", encoding="utf-8")

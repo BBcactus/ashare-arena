@@ -136,10 +136,10 @@ server = ArenaMCPServer(
         "做判断前 memory_search 查自己以前记过的结论（风控口径、踩过的坑）。\n"
         "下单纪律：account_query → position_query → order_place → 成交看 order_query(kind=trades)；"
         "撤单后 order_query(kind=orders) 看终态。一轮里不要重复调同一个读工具，同一 as_of 结果不变。\n"
-        "被平台事件唤醒时权限是 held：owner 已开启「自动执行」时，连续竞价（09:30–11:30 / 13:00–14:57）"
-        "里可以限量自主下单（今日上限见 agent_whoami 的 max_held_orders_per_day），并受 mandate 三档约束；"
-        "没开则下单拒 risk.autoexec_disabled（不要重试，让 owner 去 agent 详情打开）；"
-        "held 在集合竞价窗口不自主下单。owner 直接指令（full）在竞价窗口可以下："
+        "被平台事件唤醒时权限是 held：owner 已开启「自动执行」时，与 owner 指令同权挂单——"
+        "凡是能挂单的时段都能限量自主下单（今日上限见 agent_whoami 的 max_held_orders_per_day），"
+        "并受 mandate 三档约束；没开则下单拒 risk.autoexec_disabled"
+        "（不要重试，让 owner 去 agent 详情打开）。竞价窗口口径对所有会话一致："
         "09:15–09:20 可挂可撤；09:20–09:25 可挂**不可撤**；09:25 以开盘价一次性撮合；"
         "09:25–09:30 可挂可撤但不撮合（平台暂存，9:30 统一参与连续竞价）；"
         "14:57–15:00 收盘竞价暂不撮合、不可撤。撤单受撤单锁限制（09:20–09:25 与 14:57–15:00 不可撤），"
@@ -200,11 +200,9 @@ CODE_HINT: dict[str, str] = {
     "risk.price_out_of_cage": "price 改到当日跌停价与涨停价之间（quote_get 的 limit_up/limit_down）",
     "risk.insufficient_cash": "先 account_query 看 available_cash；减 qty 或等卖出资金到账",
     "risk.insufficient_position": "先 position_query 看 sellable_qty；T+1 当天买入不可卖",
-    "risk.held_session_forbidden": "现在不在连续竞价时段（09:30–11:30 / 13:00–14:57）"
-    "或不是交易日；held 会话只在连续竞价能自主下单；撤单也看时段：竞价锁定期与"
-    "盘前/收盘后/非交易日不受理，午休可撤",
-    "risk.held_auction_forbidden": "集合竞价窗口 held 会话不自主下单（价格未定）；"
-    "要参与竞价请让 owner 用直接指令（full），09:20–09:25 不可撤，等 09:30 后连续竞价也可",
+    "risk.held_session_forbidden": "现在不可下单（盘前 09:15 前 / 收盘 15:00 后）或不是交易日；"
+    "held 会话与 owner 指令同权，凡是能挂单的时段（含开盘竞价 09:15–09:30、午休收单排队、"
+    "收盘竞价 14:57–15:00）都能自主下单；撤单另看撤单锁（09:20–09:25 / 14:57–15:00）",
     "risk.held_order_quota_exceeded": "今日自主下单笔数已达上限（消息里有 已用/上限）；"
     "剩下的机会留给 owner 指令，不要重试",
     "risk.autoexec_disabled": "owner 没开这个 agent 的「自动执行」，平台唤醒不代下单；"
@@ -524,11 +522,12 @@ async def position_query(
 
 @server.tool(
     description="下单（入队，不是成交）。买入须 reason（≤200字，进审计）；L1 买入要 "
-    "confirmed=true，L0 一律拒。held（平台唤醒）会话只在连续竞价可自主下单，受 mandate 与每日"
-    "自主笔数上限约束；竞价窗口与非交易时段 held 拒（owner 直接指令 full 可下）。"
+    "confirmed=true，L0 一律拒。held（平台唤醒）会话与 owner 指令同权挂单：凡是能挂单的时段"
+    "（含开盘竞价 09:15–09:30、午休收单排队、收盘竞价 14:57–15:00）都能自主下单，"
+    "受 mandate 与每日自主笔数上限约束；09:20–09:25 与 14:57–15:00 不可撤（交易所规则，对所有人一致）。"
     "竞价窗口口径：09:15–09:20 可挂可撤；09:20–09:25 可挂不可撤；09:25 以开盘价一次性撮合，"
-    "成交价=开盘价、不是你的限价；09:25–09:30 下的单平台暂存、09:30 统一参与连续竞价；"
-    "14:57–15:00 收盘竞价暂不撮合。qty 整手（主板/创业/北交 100 倍数，"
+    "成交价=开盘价、不是你的限价；09:25–09:30 可挂可撤、平台暂存，09:30 统一参与连续竞价；"
+    "14:57–15:00 收盘竞价可挂不可撤、暂不撮合。qty 整手（主板/创业/北交 100 倍数，"
     "科创 200 起），price 在涨跌停内。**多账户必须显式传 account_id**：不传只在你有"
     "个人默认账户时兜底到它，比赛账户永远不会被自动兜底（没有个人户会返回 "
     "account.required）；先用不带 id 的 account_query 看账户清单再下单。"

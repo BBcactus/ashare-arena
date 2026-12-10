@@ -58,7 +58,9 @@ README = """# Arena Listener v{version}
 key 只从 `--api-key-file` 或 `--api-key` 来，**不接受环境变量**；本包要求 listener ≥ 1.2.0
 （运行包就是当前版本，直接用 `install.ps1` / `install.sh` 装或 `-Action update` 升级即可）。
 
-权限：owner 指令 = full（可下单，仍受 mandate/熔断约束）；平台事件 = held（只能看/记/排/撤单）。
+权限：owner 指令 = full（可下单，仍受 mandate/熔断约束）；平台事件 = held（与 full 同权挂单：
+凡是能挂单的时段都能限量下单，含开盘/收盘竞价；只在盘前/收盘后/非交易日不能下，且撤单同样受
+交易所撤单锁约束）。
 """
 
 # tzdata 不是可选依赖：`app/shared/kernel/time.py` 在 import 时就 `ZoneInfo("Asia/Shanghai")`，

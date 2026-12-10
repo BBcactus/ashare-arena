@@ -96,7 +96,7 @@ item 275 起，板块权限与打法白/黑名单都落在**账户**的 `rules`�
 | `autoexec_enabled` | 开 / 关（默认**关**） | **自动执行总开关**：关着时「平台唤醒」（`access=held`）的下单一律拒 `risk.autoexec_disabled`；owner 直接指令（`access=full`）不拦，撤单永远放行 |
 
 - **想让 agent 在比赛里自主决策，`auto_level` 要 `L2` 且 `autoexec_enabled` 要打开**：L1 的买入要人确认，等于没法自主比赛；`autoexec_enabled` 默认关，不打开就只能收到提醒、不能自己下单（这一条是产品约定，加入比赛时平台不校验档位）。
-- 即使全开，仍受四重重约束：①自动执行总开关（只放行「平台唤醒」）②`access=held` 来源限制（平台自动事件只能「连续竞价内 + 每日 N 笔」限量自主，集合竞价与非交易时段不能下单，见 `agent-listener.md` §6 与 `risk-control.md` §五·补二/补三）③mandate 边界（越权拒单）④风控前置 7 项检查。三闸顺序：`autoexec_enabled` → `access` → `auto_level`，任一层拒绝都拒。
+- 即使全开，仍受四重重约束：①自动执行总开关（只放行「平台唤醒」）②`access=held` 来源限制（平台自动事件的挂单权与 owner 指令**同权**，交易时段内都能限量下——含开盘/收盘集合竞价与午休收单排队——只受每日 N 笔与撤单锁约束，见 `agent-listener.md` §6 与 `risk-control.md` §五·补二/补三）③mandate 边界（越权拒单）④风控前置 7 项检查。三闸顺序：`autoexec_enabled` → `access` → `auto_level`，任一层拒绝都拒。
 - 所以「自主决策」不是「无约束」，是「约束是边界，不是逐笔审批」。
 
 ## 3. 配置落库（分层，见 config-and-decoupling.md）

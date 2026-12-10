@@ -16,10 +16,13 @@
 - 14:57–15:00 收盘集合竞价：可挂、不可撤、不撮合（本片不做收盘竞价撮合，D6=A）；
 - 其余（盘前 / 收盘后）：不可挂、不可撤、不撮合。
 
-`held`（平台唤醒的自主单）只在连续竞价可下（D2=A）；竞价窗口的委托只能由
-owner 显式指令（full）产生。
+`held`（平台唤醒的自主单）与 owner 直接指令（full）**同权挂单**：所有 `can_place=True`
+的阶段（含三张开盘竞价窗口、午休收单排队、收盘竞价）都能下；撤单锁
+（09:20–09:25 / 14:57–15:00）对所有会话一致，是交易所规则，不是对 held 的限制
+（item 478 owner 改判：「不做任何限制，跟人一样，人也会犯错」）。held 的差别只剩
+额度（mandate 三档 + 每日自主笔数），不在时段上。
 
-本函数只看墙钟，不看交易日历；节假日/周末由调用方（matcher、held 闸门）
+本函数只看墙钟，不看交易日历；节假日/周末由调用方（matcher、下单闸门）
 先用 `TradingCalendarPort` 判断——行情和账务都不是「按星期」决定的。
 """
 from __future__ import annotations
@@ -52,6 +55,8 @@ class OrderWindow:
 
     phase: MarketPhase
     can_place: bool
+    #: held 的挂单权（item 478 二期后恒等于 `can_place`：held 与 full 同权下所有可挂时段）；
+    #: 保留独立字段是为了「哪天要重新收紧」时只改这一处，不用在调用方散开特判。
     can_place_held: bool
     can_cancel: bool
     can_match: bool
@@ -82,20 +87,21 @@ def order_window(now: datetime) -> OrderWindow:
     phase = market_phase(now)
     match phase:
         case MarketPhase.CALL_AUCTION_OPEN:
-            # 可挂可撤：09:15 后的撤单是真实可行的（交易所 09:20 才锁）
+            # 可挂可撤：09:15 后的撤单是真实可行的（交易所 09:20 才锁）。
             return OrderWindow(
                 phase=phase,
                 can_place=True,
-                can_place_held=False,
+                can_place_held=True,
                 can_cancel=True,
                 can_match=False,
                 opening_auction=True,
             )
         case MarketPhase.CALL_AUCTION_LOCKED:
+            # 撤单锁：能挂但撤不掉。挂单权 held 与 full 一样有；撤单锁是交易所规则。
             return OrderWindow(
                 phase=phase,
                 can_place=True,
-                can_place_held=False,
+                can_place_held=True,
                 can_cancel=False,
                 can_match=False,
                 opening_auction=True,
@@ -107,7 +113,7 @@ def order_window(now: datetime) -> OrderWindow:
             return OrderWindow(
                 phase=phase,
                 can_place=True,
-                can_place_held=False,
+                can_place_held=True,
                 can_cancel=True,
                 can_match=False,
                 opening_auction=True,
@@ -127,16 +133,17 @@ def order_window(now: datetime) -> OrderWindow:
             return OrderWindow(
                 phase=phase,
                 can_place=True,
-                can_place_held=False,
+                can_place_held=True,
                 can_cancel=True,
                 can_match=False,
             )
         case MarketPhase.CLOSING_AUCTION:
             # 收盘集合竞价：交易所接受申报、不接受撤单；本片不撮合（D6=A）。
+            # 挂单权 held 与 full 一样有；不可撤是交易所规则，对人一样。
             return OrderWindow(
                 phase=phase,
                 can_place=True,
-                can_place_held=False,
+                can_place_held=True,
                 can_cancel=False,
                 can_match=False,
                 close_cancel_locked=True,

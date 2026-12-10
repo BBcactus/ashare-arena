@@ -149,16 +149,19 @@ def _settle(repo: AuctionRepo, market: FakeMarket, settings: Settings):
     ("hh", "mm", "ss", "phase", "place", "held", "cancel", "match", "open_lock", "close_lock"),
     [
         (9, 14, 59, "pre_market", False, False, False, False, False, False),
-        (9, 15, 0, "call_auction_open", True, False, True, False, False, False),
-        (9, 19, 59, "call_auction_open", True, False, True, False, False, False),
-        (9, 20, 0, "call_auction_locked", True, False, False, False, True, False),
-        (9, 24, 59, "call_auction_locked", True, False, False, False, True, False),
-        (9, 25, 0, "auction_settled", True, False, True, False, False, False),
-        (9, 29, 59, "auction_settled", True, False, True, False, False, False),
+        # item 478 二期：held 与 full 同权挂单，held 列恒等于 place 列；
+        # can_cancel 仍守交易所撤单锁（09:20–09:25 / 14:57–15:00）。
+        (9, 15, 0, "call_auction_open", True, True, True, False, False, False),
+        (9, 15, 30, "call_auction_open", True, True, True, False, False, False),
+        (9, 19, 59, "call_auction_open", True, True, True, False, False, False),
+        (9, 20, 0, "call_auction_locked", True, True, False, False, True, False),
+        (9, 24, 59, "call_auction_locked", True, True, False, False, True, False),
+        (9, 25, 0, "auction_settled", True, True, True, False, False, False),
+        (9, 29, 59, "auction_settled", True, True, True, False, False, False),
         (9, 30, 0, "morning", True, True, True, True, False, False),
-        (11, 30, 0, "lunch_break", True, False, True, False, False, False),
+        (11, 30, 0, "lunch_break", True, True, True, False, False, False),
         (14, 56, 59, "afternoon", True, True, True, True, False, False),
-        (14, 57, 0, "closing_auction", True, False, False, False, False, True),
+        (14, 57, 0, "closing_auction", True, True, False, False, False, True),
         (15, 0, 0, "closed", False, False, False, False, False, False),
     ],
 )
@@ -196,6 +199,44 @@ async def test_place_order_in_auction_tolerates_zero_price_and_stale_date() -> N
     order = next(iter(repo.orders.values()))
     assert order.auction_pending is True
     assert order.status.value == "submitted"
+
+
+@pytest.mark.asyncio
+async def test_held_order_placed_in_open_auction_settles_at_open_price() -> None:
+    """item 478：09:16 放开 held 后，埋伏单必须照样进 09:25 结算（放开 ≠ 漏撮合）。"""
+    repo = AuctionRepo()
+    _account(repo)
+    repo.auction_prices[(TODAY, "600000")] = Decimal("10.50")
+    now = _at(9, 16)
+    market = AuctionMarket(
+        replace(_quote(), price=Decimal("0.00"), trade_date=date(2026, 11, 18), as_of=now)
+    )
+
+    await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(
+            code="600000",
+            side="buy",
+            price=Decimal("10.60"),
+            qty=100,
+            session_access="held",
+            session_id="run-held-1",
+            held_order_quota=10,
+        ),
+        now=now,
+    )
+    order = next(iter(repo.orders.values()))
+    assert order.auction_pending is True
+
+    summary = await _settle(repo, AuctionMarket(_quote()), _settings())
+
+    assert summary.filled_orders == 1
+    assert repo.trades[0].price == Decimal("10.50")
+    assert repo.trades[0].match_type == "open_auction"
+    assert order.status.value == "filled"
+    assert order.auction_pending is False
 
 
 @pytest.mark.asyncio

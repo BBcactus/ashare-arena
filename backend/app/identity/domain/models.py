@@ -40,7 +40,9 @@ class AutoLevel(StrEnum):
 
 class AccessLevel(StrEnum):
     """当次授权：owner 指令 full（可下单，不受每日自主笔数限制）/
-    平台事件 held（连续竞价内可限量自主下单，集合竞价与非交易时段不可，见 item 129）。"""
+    平台事件 held（与 full 同权挂单：凡是能挂单的时段都能限量自主下单；
+    只有盘前/收盘后/非交易日不能下，撤单同样受交易所撤单锁约束；
+    见 item 129 / item 478）。"""
 
     FULL = "full"
     HELD = "held"

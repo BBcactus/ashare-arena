@@ -2,7 +2,9 @@
 
 owner 裁决：「交易时段内限量自主：受 mandate + 每日 N 单约束」。这组测试证明两道闸都在生效：
 
-- 时段闸（`trading.application.session_window`）：连续竞价可下，集合竞价/非交易时段不可；
+- 时段闸（`trading.application.session_window`）：held 与 owner 指令**同权挂单**，凡是
+  `can_place=True` 的时段都能下（含 09:15–09:20 / 09:20–09:25 / 09:25–09:30 开盘竞价、
+  午休收单排队、14:57–15:00 收盘竞价）；只有盘前/收盘后/非交易日拒（item 478 二期）；
 - 额度闸：mandate 三档（这里用日亏熔断代表）+ 每日自主笔数 N（`agent.max_held_orders_per_day`）。
 
 撤单不是例外：交易所的集合竞价撤单锁定期（09:20–09:25 / 14:57–15:00）一律拒，
@@ -21,7 +23,6 @@ from app.shared.kernel.errors import Conflict, Forbidden
 from app.shared.kernel.time import CN_TZ
 from app.trading.application.orders import PlaceOrderCommand, cancel_order, place_order
 from app.trading.application.session_window import (
-    CODE_HELD_AUCTION_FORBIDDEN,
     CODE_HELD_QUOTA_EXCEEDED,
     CODE_HELD_SESSION_FORBIDDEN,
 )
@@ -76,22 +77,59 @@ async def test_held_can_place_in_continuous_session(hh: int, mm: int) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("hh", "mm"), [(9, 16), (9, 20), (9, 26), (14, 58)])
-async def test_held_blocked_in_call_auction(hh: int, mm: int) -> None:
-    """竞价时段（9:16 / 9:20 / 9:26 暂存 / 14:58）：held 一律拒，且不消耗额度。
+@pytest.mark.parametrize(
+    ("hh", "mm", "auction_pending"),
+    [
+        (9, 16, True),   # 09:15–09:20 可挂可撤
+        (9, 22, True),   # 09:20–09:25 可挂不可撤（交易所规则，不是 held 的限制）
+        (9, 27, True),   # 09:25–09:30 券商暂存，09:30 转连续竞价
+        (11, 31, False), # 午休收单排队
+        (14, 58, False), # 收盘竞价 14:57–15:00
+    ],
+)
+async def test_held_can_place_wherever_full_can(
+    hh: int, mm: int, auction_pending: bool
+) -> None:
+    """item 478 二期：held 与 full 同权挂单，凡是能挂单的时段都能下。
 
-    09:25–09:30 平台按「券商暂存」收单，但价格已定、成交仍要等 9:30 连续竞价；
-    held 只在连续竞价放行（D2=A）。
+    owner 原话「不做任何限制，跟人一样」——09:20–09:25 与 14:57–15:00 能挂不能撤是
+    交易所撤单锁（对人一样），不是对 held 的额外限制；`risk.held_auction_forbidden` 退役。
     """
     repo, _ = _setup()
     now = _at(hh, mm)
-    with pytest.raises(Forbidden) as excinfo:
-        await place_order(repo, _market(now), _settings(), _held(quota=10), now=now)
+    await place_order(repo, _market(now), _settings(), _held(quota=10), now=now)
 
-    assert excinfo.value.code == CODE_HELD_AUCTION_FORBIDDEN
-    assert not repo.orders
-    rejected = [a for a in repo.audits if a.action == "place_order" and a.result == "rejected"]
-    assert rejected[-1].detail["scope"] == "platform"
+    order = next(iter(repo.orders.values()))
+    assert order.auction_pending is auction_pending
+    assert order.status.value == "submitted"
+    success = [a for a in repo.audits if a.action == "place_order" and a.result == "success"]
+    assert success[-1].detail["access"] == "held"
+
+    # 同一时刻 owner 指令也能下：证明放宽的是「时段」，不是把闸门整段删掉。
+    owner_repo, _ = _setup()
+    await place_order(
+        owner_repo, _market(now), _settings(), _owner(_held(quota=10)), now=now
+    )
+    assert len(owner_repo.orders) == 1
+
+
+@pytest.mark.asyncio
+async def test_held_auction_order_can_be_cancelled_before_lock() -> None:
+    """可撤的边界仍在：09:16 挂错，09:19（锁前）撤掉必须成功。"""
+    repo, _ = _setup()
+    placed_at = _at(9, 16)
+    await place_order(repo, _market(placed_at), _settings(), _held(quota=10), now=placed_at)
+    order = next(iter(repo.orders.values()))
+
+    await cancel_order(
+        repo,
+        _settings(),
+        order.id,
+        reason="挂错撤单",
+        agent_id=None,
+        now=_at(9, 19),
+    )
+    assert repo.orders[order.id].status.value == "cancelled"
 
 
 @pytest.mark.asyncio

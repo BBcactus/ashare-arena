@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：held 会话与 owner 指令同权挂单，`risk.held_auction_forbidden` 退役（item 478，2026-12-10）
+
+- **背景**：item 129 的裁决是「held（平台唤醒）在集合竞价全程禁单」（`risk.held_auction_forbidden`，D2=A）。item 478 第一次只放开 09:15–09:20 与 09:25–09:30 两段「可挂可撤」窗口；owner 随即改判并定稿：「**我要的就是 agent 能赌，不做任何限制，跟人一样，人也会犯错，允许犯错**」。最终口径：held 与 `full` 同权挂单，差别只剩额度（每日 N 笔 + mandate）；撤单锁是交易所规则，对所有人一致。
+- **修法**：
+  1. `backend/app/trading/domain/session.py` `order_window`：所有 `can_place=True` 的 phase（含 `CALL_AUCTION_OPEN` / `CALL_AUCTION_LOCKED` / `AUCTION_SETTLED` / `LUNCH_BREAK` / `CLOSING_AUCTION`）`can_place_held=True`；盘前/收盘后仍 False。`can_place_held` 恒等于 `can_place`，保留字段以便将来收紧时单点改。
+  2. `backend/app/trading/application/session_window.py`：**删除** `CODE_HELD_AUCTION_FORBIDDEN` 与竞价分支，只剩「非交易日 + 非交易时段」一条闸（`risk.held_session_forbidden`）；`ensure_held_window` 签名不变，`CODE_HELD_QUOTA_EXCEEDED` 保留。
+  3. `backend/app/trading/domain/rejections.py` 注释从「三道闸」改「两道闸」，注明竞价码退役。
+  4. 文案（agent 感知点）：`mcp_server.py`（server instructions / `CODE_HINT` 删 `risk.held_auction_forbidden` 条目 / `order_place` description）、`listener/prompt.py`（主动段 + `_situation` held 分支 + resume 增量）、`listener/bundle.py` / `daemon.py` 权限行、`identity/api/SKILL.md`、`identity/api/install_docs.py`、`identity/domain/models.py`；listener `__version__` 1.2.16 → 1.2.17（文案要下发到用户机器才能生效，`check_listener_version_bump` 也要求）。
+  5. 文档：`risk-control.md` §五·补二边界表按「交易时段 / 非交易时段 / 撤单」重写，`api-reference.md`（错误码表：`risk.held_session_forbidden` 收窄到非交易时段、删 `risk.held_auction_forbidden` 行）、`agent-listener.md`（时序图、权限表、陷阱表）、`agent-onboarding.md`、`agent-wake-flow.md`、`tool-descriptions.md`。
+- **未改撮合**：09:15–09:25 下的单本来就 `auction_pending=True`，由 `SettleOpenAuction` 在 09:25 按开盘价一次性撮合；09:25–09:30 的单 submitted_at ≥ 09:25 不参与 09:25 结算，由 `clear_auction_pending` 在 09:30 兜底转连续竞价；14:57–15:00 收盘竞价单不撮合，15:05 日终废单。
+- **验证**：`pytest -m "not env_data" -q` 见下方门禁段；边界表把 09:20 / 09:24 / 11:30 / 14:57 的 `can_place_held` 改 True，`test_held_can_place_wherever_full_can` 覆盖 09:16 / 09:22 / 09:27 / 11:31 / 14:58 五个点并对照同一时刻 owner 指令也能下，`test_held_auction_order_can_be_cancelled_before_lock` 守住锁前可撤；`test_held_order_placed_in_open_auction_settles_at_open_price` 证明 09:16 held 埋伏单在 09:25 以开盘价 10.50 成交（`match_type=open_auction`）；`prompt_golden.json` 按新文案重生成（6 case full/resume + sha256）。
+- **剩余风险**：①held 单在 09:25 / 15:00 的成交价由集合竞价统一价决定，agent 视角是「下单即赌开盘价」（prompt 已写明）；②09:20–09:25 与 14:57–15:00 挂了不能撤，agent 判断失误只能等集合竞价定价——这是 owner 明确接受的「允许犯错」；③埋伏单照常吃每日自主笔数额度。
 ### ✅ 已落地：选股表达缺口 —— `expr` 字段对字段 + `amp_cap` + 中文回显（item 479，2026-12-10）
 
 - **背景**：agent 特朗普的选股能力评估列出三类表达缺口：①写不出「贴近 MA5 / 缩量 ≤ vol_ma5×0.6 / 突破箱顶」（`expr` 占位未实现）；②`box_days_*` 的振幅上限是内部常量 0.15、不能按自定义振幅数；③没有量能离散度字段。回填已就绪（`fact_indicator_daily` 60 交易日 / 33.4 万行，最新 2026-12-09，`vol_mult_20` 当日非空 5575 行），本片只做表达层。
