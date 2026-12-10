@@ -223,7 +223,6 @@ async def test_held_order_placed_in_open_auction_settles_at_open_price() -> None
             qty=100,
             session_access="held",
             session_id="run-held-1",
-            held_order_quota=10,
         ),
         now=now,
     )

@@ -104,9 +104,10 @@ sequenceDiagram
 
 1. **账户规则**（`account_rules.check_account_rules`，只拦 BUY）：板块 `risk.mandate.board` →
    禁买 `risk.mandate.forbidden` → 打法白名单 `risk.mandate.playbook`；
-2. **每日自主笔数**（held 会话 `risk.held_order_quota_exceeded`）；
-3. **mandate 四档**（`account.rules.mandate`：单票 / 总仓 / 日亏 / 笔数）；
-4. **熔断**（当日已置位只许平仓）。
+2. **mandate 四档**（`account.rules.mandate`：单票 / 总仓 / 日亏 / 笔数；对 held 与 full 一视同仁）；
+3. **熔断**（当日已置位只许平仓）。
+
+> item 480 删除了 held 专属的「每日自主笔数」闸，账务链路只剩账户自己的 mandate 笔数。
 
 规则来源与 fail-closed 口径见 `risk-control.md` §三；卖出永远跳过第 1 步，避免规则收紧把已有仓位
 锁成裸仓。脚本单（无 agent / 无打法）在账户配了打法白名单时同样会被拒——白名单对「没有打法」的

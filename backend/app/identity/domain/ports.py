@@ -38,7 +38,6 @@ class IdentityRepositoryPort(Protocol):
         max_trades_per_day: int,
         auto_level: str,
         memory_namespace: str,
-        max_held_orders_per_day: int = 10,
         playbook_id: int | None = None,
         owner_user_id: UUID | None = None,
     ) -> Agent: ...
@@ -82,13 +81,11 @@ class IdentityRepositoryPort(Protocol):
         playbook_id: int | None = None,
         clear_playbook: bool = False,
         autoexec_enabled: bool | None = None,
-        max_held_orders_per_day: int | None = None,
     ) -> Agent | None:
         """改展示信息 / mandate / 打法绑定（`None` = 不动该项）。
 
         `playbook_id=None` 语义是「不动」；要解绑请传 `clear_playbook=True`。
         `autoexec_enabled=None` 也是「不动」（布尔开关没有「清空」语义）。
-        `max_held_orders_per_day=None` 同理（held 会话每日自主笔数上限，0..50，0 表示不限）。
 
         写入主打法时，实现方必须顺手删掉同 id 的附加关联（主不能同时是附加）。
         """

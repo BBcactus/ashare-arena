@@ -165,7 +165,7 @@ def test_step_five_covers_automation_boundaries() -> None:
     assert "### 5.4 自动化交易" in text
     assert "### 5.5 收尾" in text
     assert "risk.autoexec_disabled" in text
-    assert "autoexec_enabled" in text and "max_held_orders_per_day" in text
+    assert "autoexec_enabled" in text and "没有额外额度" in text
     assert "都是 **ratio**" in text and "`0.03` 就是 3%" in text
     assert "原生 OCO" in text
     assert "BUY** 可以带 `protect`" in text

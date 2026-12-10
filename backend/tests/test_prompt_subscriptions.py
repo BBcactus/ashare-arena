@@ -65,9 +65,7 @@ BASELINE: dict[str, Any] = {
     "mandate.max_gross_pct": "0.90",
     "mandate.max_daily_loss_pct": "0.05",
     "mandate.max_trades_per_day": 20,
-    "max_held_orders_per_day": 3,
     "autoexec_enabled": True,
-    "auto_level": "auto_all",
     "owner_user_id": 1,
     "capabilities": None,
 }
@@ -134,7 +132,6 @@ def test_role_change_requires_rebuild() -> None:
     [
         ("playbook", "swing"),
         ("additional_playbooks", ["news"]),
-        ("max_held_orders_per_day", 9),
         ("autoexec_enabled", False),
     ],
 )

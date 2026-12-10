@@ -2,7 +2,8 @@
 
 owner 的裁决（2026-11-24，item 129）：「交易时段内限量自主：受 mandate + 每日 N 单约束」。
 item 478 又两次改判：先放开两段可挂可撤的竞价窗口，再明确「不做任何限制，跟人一样，
-人也会犯错，允许犯错」——**held 与 owner 直接指令（full）同权挂单**：凡是
+人也会犯错，允许犯错」；item 480 把每日 N 单也去掉——**held 与 owner 直接指令（full）
+完全同权挂单**：凡是
 `order_window.can_place=True` 的阶段（连续竞价、09:15–09:20 / 09:20–09:25 /
 09:25–09:30 三张开盘竞价窗口、午休收单排队、14:57–15:00 收盘竞价）都能下。
 撤单锁（09:20–09:25 / 14:57–15:00）是交易所规则，对所有人一致，不在这里拦。
@@ -12,8 +13,8 @@ item 478 又两次改判：先放开两段可挂可撤的竞价窗口，再明�
 
 **撤单不在这个闸门里**：撤单受 `order_window` 的撤单锁约束，见 `orders.cancel_order`。
 
-这里只管「时段」，不管「额度」——额度（mandate 三档 + 每日自主笔数）在
-`orders.place_order` 里按账户 / agent 分别校验，两道闸是并列的，不是二选一。
+这里只管「时段」——仓位 / 亏损上限（mandate）在 `orders.place_order` 里按账户校验，
+两道闸是并列的，不是二选一。每日自主笔数闸随 item 480 退役。
 """
 from __future__ import annotations
 
@@ -26,8 +27,6 @@ from app.trading.domain.session import order_window
 
 #: held 在非交易时段下单（含非交易日、盘前、收盘后）
 CODE_HELD_SESSION_FORBIDDEN = "risk.held_session_forbidden"
-#: held 当日自主下单笔数达到上限（`agent.max_held_orders_per_day`）
-CODE_HELD_QUOTA_EXCEEDED = "risk.held_order_quota_exceeded"
 
 
 def held_order_blocked_reason(now: datetime) -> tuple[str, str] | None:

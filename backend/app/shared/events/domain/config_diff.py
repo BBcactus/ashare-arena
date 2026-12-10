@@ -76,10 +76,7 @@ CONFIG_FIELDS: dict[str, ConfigField] = {
     "subscriptions.where": ConfigField("订阅过滤"),
     "subscriptions.priority": ConfigField("订阅优先级"),
     "budget": ConfigField("唤醒预算"),
-    "max_held_orders_per_day": ConfigField("自主下单额度"),
     "autoexec_enabled": ConfigField("自动执行"),
-    "auto_level": ConfigField("操作档位"),
-    "can_write": ConfigField("可写权限"),
     "watch_count": ConfigField("盯盘数量"),
 }
 

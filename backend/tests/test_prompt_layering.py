@@ -59,7 +59,6 @@ def _ctx(**overrides) -> WakeContext:
         "event_type": "market.limit_up_pool",
         "event_payload": {"batch_id": "turn-run-12"},
         "mandate": MANDATE,
-        "max_held_orders_per_day": 5,
         "now_text": "2026-11-25 09:40 (Asia/Shanghai)",
         "brief": BRIEF,
         "style": "激进短线",
@@ -146,7 +145,6 @@ def test_brief_and_playbook_text_change_does_not_force_rebuild() -> None:
         horizon="3-5 天",
         allowed_playbooks=[],
         forbidden=[],
-        max_held_orders_per_day=1,
         prompt_profile={"playbooks": {"market.limit_up_pool": "## 这一轮怎么打\n\n新文案"}},
     )
 
@@ -221,8 +219,6 @@ def _full_ctx(**overrides) -> WakeContext:
         "playbook_name": "趋势",
         "additional_playbooks": ["低吸"],
         "autoexec_enabled": False,
-        "auto_level": "confirm",
-        "can_write": False,
         "watch_count": 3,
     }
     base.update(overrides)

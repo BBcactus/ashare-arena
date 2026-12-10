@@ -473,15 +473,6 @@ class TradingRepository(Protocol):
         """
         ...
 
-    async def count_held_orders_since(self, actor_id: str, since: datetime) -> int:
-        """统计某 agent `[since, ∞)` 内「平台唤醒自主下单」的已入队笔数（每日自主笔数闸）。
-
-        `actor_id` 与下单审计 `actor_id` 同一口径（agent 下单记 `str(agent_id)`）。
-        计数器口径见 `shared.audit.store.count_held_orders`：数的是 `place_order` 成功审计，
-        不是 `oms_order`（订单表没有 origin/access 列）。
-        """
-        ...
-
     # ---- agent 交易规则（片 B）：规则归 agent 自己，下单前按 `enabled` 逐条判 ----
 
     async def list_rules_by_agent(

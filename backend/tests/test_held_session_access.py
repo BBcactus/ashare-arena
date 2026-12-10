@@ -1,8 +1,8 @@
 """下单授权的 fail-closed 判定：谁能置 full、会话头什么时候才作数。
 
-背景一（item 129）：给 held 会话加了「每日 N 笔」额度，但此前 REST 的判据是「没有
-`X-Arena-Session` 头 = full」。agent 拿 apikey 直连 REST（绕开 MCP 的会话头注入）
-就回到 full，N 形同虚设——所以改成：
+背景一（item 129，item 480 已退役额度）：此前 REST 的判据是「没有 `X-Arena-Session`
+头 = full」。agent 拿 apikey 直连 REST（绕开 MCP 的会话头注入）就回到 full，held 的
+`autoexec_enabled` 总开关形同虚设——所以改成：
 
 - 有会话头：按 run 的 origin 授权（`human:*` = full，平台事件 = held）；
 - 没有会话头：**只有 owner 身份**（用户 JWT / 本地 dev）是 full，**apikey 一律 held**。
@@ -30,30 +30,27 @@ from app.identity.domain.models import AgentIdentity
 from app.shared.events.domain.models import AccessLevel
 from app.shared.events.infrastructure import access as access_module
 from app.shared.events.infrastructure.access import access_of_session
-from app.shared.kernel.errors import Forbidden
 from app.shared.kernel.time import CN_TZ
 from app.trading.api import routes as trading_routes
 from app.trading.application.orders import PlaceOrderCommand, place_order
-from app.trading.application.session_window import CODE_HELD_QUOTA_EXCEEDED
 from tests.identity_fixtures import agent_uuid
 from tests.test_trading_order_flow import FakeMarket, _quote, _settings, _setup
 
 AGENT_ID = agent_uuid(1)
 
 class _Agent:
-    """只用到三个字段：id（会话归属校验）+ apikey 标记 + 每日自主额度。"""
+    """只用到 id：会话归属校验。"""
 
-    def __init__(self, quota: int, agent_id: UUID = AGENT_ID) -> None:
+    def __init__(self, agent_id: UUID = AGENT_ID) -> None:
         self.id = agent_id
-        self.max_held_orders_per_day = quota
 
 
 def _identity(
-    *, api_key_id: int | None, user_id: int | None = None, quota: int = 3, agent_id: UUID = AGENT_ID
+    *, api_key_id: int | None, user_id: int | None = None, agent_id: UUID = AGENT_ID
 ):
     return AgentIdentity(
         principal=None,  # type: ignore[arg-type]  # 只验证授权判定，不碰 principal
-        agent=_Agent(quota, agent_id),  # type: ignore[arg-type]
+        agent=_Agent(agent_id),  # type: ignore[arg-type]
         api_key_id=api_key_id,
         user_id=user_id,
     )
@@ -230,13 +227,13 @@ async def test_foreign_session_degrades_to_held_end_to_end(run_db) -> None:
 
 
 @pytest.mark.asyncio
-async def test_apikey_without_header_exhausts_quota_while_owner_does_not() -> None:
-    """端到端：同一条链路（_session_access → place_order），apikey 无头会被 N 拦住。"""
+async def test_apikey_without_header_is_held_but_has_no_quota() -> None:
+    """端到端：apikey 无会话头仍按 held 走，但没有每日笔数额度（item 480）。"""
     repo, _ = _setup()
     now = _at(10, 0)
     market = FakeMarket(replace(_quote(), as_of=now))
-    agent = _identity(api_key_id=7, quota=1)
-    owner = _identity(api_key_id=None, user_id=42, quota=1)
+    agent = _identity(api_key_id=7)
+    owner = _identity(api_key_id=None, user_id=42)
 
     async def place(identity: AgentIdentity) -> None:
         access, session_id = await trading_routes._session_access(_request(), identity)
@@ -247,15 +244,10 @@ async def test_apikey_without_header_exhausts_quota_while_owner_does_not() -> No
             qty=100,
             session_access=access.value,
             session_id=session_id or None,
-            held_order_quota=identity.agent.max_held_orders_per_day,
         )
         await place_order(repo, market, _settings(), cmd, now=now)
 
-    await place(agent)  # 第 1 笔用掉当日自主额度
-    with pytest.raises(Forbidden) as excinfo:
-        await place(agent)  # 第 2 笔：apikey 没有会话头也算 held，超 N 被拒
-    assert excinfo.value.code == CODE_HELD_QUOTA_EXCEEDED
-    assert "1/1" in excinfo.value.message
-
-    await place(owner)  # owner 身份不受 N 约束
-    assert len(repo.orders) == 2
+    for _ in range(3):
+        await place(agent)
+    await place(owner)
+    assert len(repo.orders) == 4

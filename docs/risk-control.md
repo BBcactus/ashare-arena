@@ -305,57 +305,43 @@ agent 上做）。其中 `autoexec_enabled` 是例外：它是 `agent` 表的一
 
 ---
 
-## 五·补、auto_level 授权档位（已落地）
+## 五·补、auto_level 授权档位（已退役，item 480）
 
-| 档位 | 语义 | 下单结果 |
-|---|---|---|
-| L2 全自动 | 记 + 排 + 执行，风控前置照旧 | 直接放行 |
-| L1 半自动 | 记 + 排，开仓需人确认 | 买需 `confirmed=true`，否则 `risk.auto_level.needs_confirm`；**卖出放行**（半自动也能止损离场） |
-| L0 只读 | 只能看 + 记 | 买卖都拒 `risk.auto_level.readonly` |
+2026-12-10 owner 定稿：「我要的就是 agent 能赌，不做任何限制，跟人一样，人也会犯错，允许犯错」。
+下单不再读 `auto_level`：`confirm` 参数、`check_auto_level`、`risk.auto_level.*` 拒单码一并删除，
+agent 与 owner 指令同权，只有账户 mandate（单票/总仓/日亏/笔数）这层人和 agent 都受的约束。
 
-- 拒单码归 **platform** 层（`scope_of` 前缀 `risk.auto_level.`）。
-- `place_order` 关口位置：kill_switch 之后、数量/行情校验之前（档位不对不必看行情）。
-- 不传档位（`None`/空：脚本、巡检、内部路径）不设关卡；**给了脏值按 L0 拒**。
-- REST：`POST /api/v1/order` 支持 `confirmed`；MCP `order_place` 同名参数可透传。
+- 历史语义（仅存档）：L2 直接放行 / L1 买入需 `confirmed=true` / L0 全拒；REST `POST /order`
+  与 MCP `order_place` 曾有 `confirmed` 参数。现已无此参数。
+- `auto_level` 字段仍留在身份与后台展示（房间 `reach`、agent 列表），但**不参与任何下单裁决**。
 
 ## 五·补二、held 会话的边界（2026-11-24 落地，item 129）
 
-owner 裁决：「**交易时段内限量自主：受 mandate + 每日 N 单约束**」。所以 `access` 从
-「origin 单向决定能不能下单」变成「**origin 定档 + 时段定能不能下 + 额度定还能下几笔**」。
+owner 裁决（2026-12-10，item 480 定稿）：「**交易时段内自主，只受账户 mandate 约束**」。
+`access` 只决定「这次唤醒是谁触发的、要不要过 autoexec 总开关」，不再有每日笔数或授权档位。
 
 | 会话 | 交易时段（09:15–15:00，含开盘/收盘集合竞价与午休收单排队） | 非交易时段 | 撤单 |
 |---|---|---|---|
-| `held`（平台唤醒） | **可下单**，受 mandate 三档 + 每日自主笔数 N（与 `full` 同权挂单，**撤单锁对它一样生效**） | 拒 `risk.held_session_forbidden`（盘前 09:15 前 / 收盘 15:00 后 / 非交易日） | 交易所撤单锁 09:20–09:25 / 14:57–15:00 拒，其余时段可 |
+| `held`（平台唤醒） | **可下单**，只受 mandate 三档（与 `full` 完全同权，**撤单锁对它一样生效**） | 拒 `risk.held_session_forbidden`（盘前 09:15 前 / 收盘 15:00 后 / 非交易日） | 交易所撤单锁 09:20–09:25 / 14:57–15:00 拒，其余时段可 |
 | `full`（owner 指令） | 可 | 可（仍过 mandate 与行情新鲜度） | 同上 |
 
 - **held 与 full 同权挂单**（item 478 二期，2026-12-10 owner 定稿）：「我要的就是 agent 能赌，
   不做任何限制，跟人一样，人也会犯错，允许犯错」。所以 `can_place_held` 恒等于 `can_place`，
   `risk.held_auction_forbidden` 与 `held_order_blocked_reason` 里的竞价分支**已删除**——
-  held 与人的差别只剩额度（每日 N 笔 + mandate），不再是时段。二期之前的中间态（只放开
-  09:15–09:20 与 09:25–09:30 两段）已作废。
+  时段上 held 与 full 已无差别。item 480 又把每日 N 笔与 auto_level 档位删掉，至此 held
+  与 owner 指令的差别只剩「autoexec 总开关」这一道 owner 可关的开关。
 - **撤单锁仍对人一样生效**：09:20–09:25（开盘锁）与 14:57–15:00（收盘竞价）`can_cancel=False`，
   `order.auction_cancel_locked` / `order.closing_auction_cancel_locked` 对所有会话一视同仁。
   agent 在这两段能挂不能撤，挂了就等 09:25 / 15:00 的集合竞价定价——这是它自己要承担的风险。
 - **竞价窗口的成交价是集合竞价价**：09:15–09:25 挂的单由 `SettleOpenAuction` 在 09:25 按真实
   开盘价一次性撮合，成交价不是 agent 的限价（限价只是拦截线）；14:57–15:00 收盘竞价同理。
   agent 需自行理解「下单即赌开盘价」。
-- **两道闸并列，顺序固定**：kill_switch → 时段闸（`trading.application.session_window`，只剩
-  「非交易时段」一条）→ auto_level → 行情/涨跌停/资金/持仓 → **每日自主笔数 N** → mandate 三档。
-  时段闸最前面的原因是它不依赖任何数字（不必拉行情）；N 在资金/持仓之后是因为「钱不够」比
-  「额度不够」更该先说。
-- **N 只在 held 上生效**：`agent.max_held_orders_per_day`，默认 10，`0` = 完全不许自主下单
-  （建 agent 时仍收 `0` 兼容老调用；**改额度时区间是 1..50**，「不许自主下单」改由
-  `autoexec_enabled=false` 表达，见五·补三）。口径是「今日已成功入队、且
-  `audit_log.detail.access='held'` 的委托笔数」——
-  **未成交也算一笔**（它已经占住 mandate 笔数并冻结了资金，额度是「下单机会」不是「成交次数」；
-  拒单不入库故天然不计，撤单也不退额度）。计数在 `shared/audit/store.py::count_held_orders`，
-  不新增订单表、不给 `oms_order` 加 origin 列。
-- **N 的入口（item 138）**：`PATCH /api/v1/my/agents/{id}` 的 `max_held_orders_per_day`
-  （owner 改自己名下，别人的 id 404）。body 层 `1..50` 越界直接 422（错误里带着边界值），
-  用例层 `UpdateAgentProfile` 再校一遍（`agent.held_quota_invalid`，消息写清「要禁止自主下单
-  请关 autoexec_enabled」——非 HTTP 调用方也能拿到同一句话）。写入落 `audit_log`，
-  `action=my.agent.update`，`detail.max_held_orders_per_day={before, after}`：配额改小会让
-  agent 当天突然不能下单，事后要能追到是谁改的、从几改成几。
+- **闸门顺序固定**：kill_switch → autoexec（held 专属总开关，见五·补三）→ 时段闸
+  （`trading.application.session_window`，只剩「非交易时段」一条）→ 行情/涨跌停/资金/持仓
+  → mandate 三档。时段闸靠前是因为它不依赖任何数字（不必拉行情）。
+- **每日自主笔数已删除**（item 480）：`max_held_orders_per_day` 配置、字段、计数
+  （`count_held_orders_since`）与 `risk.held_order_quota_exceeded` 全部退役，不再有「还能下几笔」
+  这一层。想收紧某个 agent 的平台自动执行，用 `autoexec_enabled=false`，不要靠额度。
 - **谁有资格是 full（fail-closed）**：`X-Arena-Session` 回查 run 的 origin 决定 `full`/`held`；
   **没有会话头时只有 owner 身份算 `full`**——用户 JWT，或本地 dev 无凭证兜底。agent 的
   apikey 一律按 `held`。曾经的写法「没有会话头就是 full」等于让 agent 省掉一个请求头就把
@@ -370,11 +356,10 @@ owner 裁决：「**交易时段内限量自主：受 mandate + 每日 N 单约�
   warning 日志（`session_id` / `session_agent_id` / `caller_agent_id`）。
   对称先例：`POST /api/v1/wakes/done` 的 `wake.not_owned`（那边是写操作，直接 403）。
 - **审计可追**：每笔下单的 `audit_log.detail.access` 记 `held`/`full` + `session_id`，
-  事后能分清「平台唤醒后自己下的」与「owner 让我下的」。这两个键同时是 N 的统计口径。
-- **前端**：agent 设置抽屉「边界」卡片末行是「今日已用 已用/上限」+ 数字输入框（就地改，
-  保存后直接用 PATCH 回包的数字回填，不再二次请求；越界在本地就提示 1–50）。
-- MCP 侧三个新码都进 `CODE_HINT`（时段 / 竞价 / 额度各给一条「下一步」），
-  Listener 的 prompt 也在当次授权段写明时段与 N（`agent/listener/prompt.py`）。
+  事后能分清「平台唤醒后自己下的」与「owner 让我下的」。
+- **前端**：agent 设置抽屉「边界」卡片只剩「自动执行」开关，每日额度输入框已删除。
+- MCP 侧 `CODE_HINT` 保留时段与 `risk.autoexec_disabled` 两条「下一步」，额度码已删；
+  Listener 的 prompt 在当次授权段写明「与 owner 同权、只受 mandate」（`agent/listener/prompt.py`）。
 
 ## 五·补三、`autoexec_enabled` 自动执行总开关（2026-11-24 落地，item 136）
 
@@ -384,11 +369,11 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
 | 层 | 取值 | 作用 | 拒绝码 |
 |---|---|---|---|
 | ① `autoexec_enabled`（总开关，最外层） | 开 / 关（默认关） | 关：`access=held` 的平台下单直接拒；`full` 与撤单放行 | `risk.autoexec_disabled` |
-| ② `access`（唤醒来源） | `held` / `full` | 平台自动事件只能限量自主；owner 指令不受限 | `risk.held_*` 或放行 |
-| ③ `auto_level`（授权档位） | L0 / L1 / L2 | L0 全拒；L1 买入要 `confirmed=true`；L2 放行 | `risk.auto_level.*` |
+| ② `access`（唤醒来源） | `held` / `full` | 只决定要不要过①；两者下单同权，仍受交易时段与 mandate | `risk.held_session_forbidden`（仅时段） |
 
-**三闸顺序：① → ② → ③；任一层拒绝都拒。** 紧急停止（`kill_switch`）在①之前：事故态下
-任何下单都先被停掉，报 `risk.kill_switch` 比报「没开自动执行」更接近真相。
+**闸门顺序：kill_switch → ① → 时段闸 → 行情/资金/持仓 → mandate；任一层拒绝都拒。**
+紧急停止（`kill_switch`）在最前面：事故态下任何下单都先被停掉，报 `risk.kill_switch`
+比报「没开自动执行」更接近真相。`auto_level` 档位（item 480 删除）已不在链上。
 
 - **什么叫「平台触发」**：`access=held`，即事件/节律/议程/风控告警唤醒后的自主下单
   （`shared/events/domain/models.py::access_for_origin`，只有 `human:*` / `owner` 是 `full`）。
@@ -401,7 +386,7 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
 - **写入口**：`PATCH /api/v1/admin/agents/{id}/mandate`（管理员，`risk:mandate:write`）与
   `PATCH /api/v1/my/agents/{id}`（owner 改自己名下，别人的 id 一律 404）。两处都写 `audit_log`，
   detail 里带 old/new；前端 agent 详情「边界」卡片有「自动执行」Switch。
-- **前端文案把后果写死**：开 =「平台可在唤醒中按其打法下单（仍受 L1/L2 档位与风控额度约束）」；
+- **前端文案把后果写死**：开 =「平台可在唤醒中按其打法下单（仍受账户 mandate 约束）」；
   关 =「平台只提醒不下单；你手动让它动手仍可执行」。
 
 ## 五·补四、比赛账户交易闸门（2026-11-30 落地，item 361）

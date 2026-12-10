@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：held 下单彻底放开——每日笔数上限与 auto_level 档位退役（item 480，2026-12-10）
+
+- **背景**：item 478 把 held 与 owner 指令的挂单权放开后，held 还剩两道专属闸：每日自主笔数 `max_held_orders_per_day`（默认 10）与 `auto_level` 档位（L0 全拒 / L1 买入要 `confirmed=true`）。owner 定稿：「**我要的就是 agent 能赌，不做任何限制，跟人一样，人也会犯错，允许犯错**」。本片把这两道删掉，held 与 full 完全同权，只保留 owner 本人也受的约束。
+- **修法**：
+  1. **下单链路**：`backend/app/trading/application/orders.py` 删除 `PlaceOrderCommand.confirmed/auto_level/held_order_quota`、`check_auto_level(...)` 调用、`if held:` 的 `count_held_orders_since` + 额度拒单块（mandate 段自己的账户锁保留）；`trading/domain/auto_level.py` 整文件删除；`rejections.py` 的 `_PLATFORM_PREFIXES` 去掉 `risk.auto_level.`；`session_window.py` 删 `CODE_HELD_QUOTA_EXCEEDED`。
+  2. **配置与身份字段**：删 `Settings.default_max_held_orders_per_day`；`Agent.max_held_orders_per_day`、建/改 agent 参数、`PATCH /my/agents/{id}` 字段、`/agent/me` 输出、config-diff 白名单、审计 `count_held_orders` 与交易仓储 `count_held_orders_since` 一并删除；`agent_whoami` 不再返回该字段。DB 列保留但代码不再读写（本片不改 schema）。`auto_level` 字段保留为身份/房间 reach/后台展示，不再参与任何下单裁决。
+  3. **文案（agent 感知点）**：`mcp_server.py` 的 server instructions / `order_place` description / `CODE_HINT` / `agent_whoami` description 改为「与 owner 同权，只受账户 mandate；held 另过 `autoexec_enabled` 总开关」；`listener/prompt.py` 的 `WakeContext`、配置行、held situation、resume 增量删额度与档位；`identity/api/SKILL.md`、`install_docs.py`、`identity/application/tasks.py` 同步；listener `__version__` 1.2.17 → 1.2.18。
+  4. **前端**：agent 设置抽屉删除「每日已用/上限」输入框与 `HeldQuotaField`；`MyAgent`/`UpdateMyAgentInput` 删两个字段；chat header 的 `auto_level` 展示保留。
+  5. **测试**：删 `test_auto_level.py` / `test_held_quota_entry.py`；`test_held_session_orders.py` 新增「连下 12 笔 held + 1 笔 owner 全部受理」（证明无每日笔数），并保留 `test_daily_loss_gate_applies_to_held_too` 证明账户 mandate 照旧拦截；`test_held_session_access.py` 改为 apikey 无会话头连下多笔；交易流程用例改用 `risk.mandate.trades` 覆盖拒单事件；`prompt_golden.json` 按新文案重生成。
+- **保留不动**：mandate 四档（单票/总仓/日亏/笔数，账户级，owner 自己也受）、`autoexec_enabled` 总开关（owner 仍可关掉某个 agent 的平台自动执行）、交易时段闸（盘前 09:15 前 / 收盘 15:00 后 / 非交易日）、交易所撤单锁（09:20–09:25 / 14:57–15:00）。
+- **验证**：`pytest -m "not env_data" -q`（测试库 `ashare_arena_test`）**6263 passed / 30 skipped / 31 deselected / 0 failed**（165.87s）；`ruff check` 改动 Python 文件 All checks passed；`mypy` 改动文件 0 新增错误（全量 326 条均为既有，涉及 `listener/acp/transport.py`、`install_docs.py:540`、`prompt.py:2093+` 等未改代码）；`alembic current` = `20261284_room_message_dedupe (head)`；`scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿；`check_listener_version_bump` 1.2.17 → 1.2.18 [OK]；前端 `npm run typecheck` 与 `npm run build` 通过。
+- **剩余风险**：①`agent.max_held_orders_per_day` DB 列仍在（不新增迁移），未来 autogenerate 会提议 drop，需与「不改 schema」约定一起处理；②老客户端若仍传 `confirmed`，body 模型不再接收、会被忽略（不会 422），行为是「确认与否都放行」；③`auto_level` 仍是身份字段，后台/房间 reach 仍展示，容易被误读成下单授权——文档已标注「仅展示」。
+
 ### ✅ 已落地：held 会话与 owner 指令同权挂单，`risk.held_auction_forbidden` 退役（item 478，2026-12-10）
 
 - **背景**：item 129 的裁决是「held（平台唤醒）在集合竞价全程禁单」（`risk.held_auction_forbidden`，D2=A）。item 478 第一次只放开 09:15–09:20 与 09:25–09:30 两段「可挂可撤」窗口；owner 随即改判并定稿：「**我要的就是 agent 能赌，不做任何限制，跟人一样，人也会犯错，允许犯错**」。最终口径：held 与 `full` 同权挂单，差别只剩额度（每日 N 笔 + mandate）；撤单锁是交易所规则，对所有人一致。

@@ -130,7 +130,6 @@ async def prompt_identity(session: AsyncSession, identity: AgentIdentity) -> dic
             ),
         },
         "memory_namespace": agent.memory_namespace,
-        "max_held_orders_per_day": agent.max_held_orders_per_day,
         "mandate": mandate_payload,
         # ---- 角色闸门（item 111 / S2，只加字段，不改老键语义）
         "role_kind": gate.kind if gate is not None else "trading",

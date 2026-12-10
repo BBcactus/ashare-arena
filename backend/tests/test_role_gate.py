@@ -2,7 +2,7 @@
 
 钉住四件事：
 
-1. **用例层最外层拒开仓**：非交易角色即使 owner full（auto_level=L2 + access=full）
+1. **用例层最外层拒开仓**：非交易角色即使 owner full（access=full）
    下单，也返回 `role.trading_disabled`；平仓与撤单不受限（不留裸仓）。
 2. **工具全可见**：`tools/list` 不再按角色能力过滤（也不再去读 `/agent/me`），
    非交易角色同样看到 `order_*` 与角色/打法配置工具——「看得见」不是「放得开」，
@@ -84,7 +84,6 @@ def _cmd(*, agent_id: UUID = AGENT_ID, side: str = "buy", **overrides) -> PlaceO
         price=Decimal("10.00"),
         qty=100,
         agent_id=agent_id,
-        auto_level="L2",
         session_access="full",
         reason="test",
     )
@@ -105,7 +104,7 @@ def _repo(gate: RoleTradingGate | None):
 
 @pytest.mark.asyncio
 async def test_non_trading_role_buy_rejected_even_owner_full():
-    """owner full（auto_level=L2 + access=full）也不能让研究角色开仓。"""
+    """owner full（access=full）也不能让研究角色开仓。"""
     repo, market = _repo(RESEARCH_GATE)
 
     with pytest.raises(Forbidden) as exc:
