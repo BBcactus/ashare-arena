@@ -323,6 +323,8 @@ class SyncRepository(Protocol):
     ) -> tuple[int, int]:
         """只 `trade_date` 整日先删后插；明细里其余交易日按 (trade_date, trade_id) 精确替换，不整日删。
 
+        顺带日的记录段是纯 upsert、席位段只删本批没有的 `(side, rank)`：同内容重放不推进
+        `ingested_at`（`lhb_primary_published_at` 的发布时刻），内容变化才更新并前进。
         本批没有目标日明细时跳过整日删并记 `no_target_rows` warning；`SyncLhb` 对派生层
         `replace_lhb_derived` 用同一守卫（跳过重写、保留既有派生行）。
         """

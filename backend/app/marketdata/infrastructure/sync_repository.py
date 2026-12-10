@@ -1254,10 +1254,13 @@ class SqlSyncRepository:
         **删除口径**：`trade_date` 是本批**完整覆盖**的交易日（`SyncLhb` 用
         `get_lhb_detail(target)` 按日取数，所以只有它有这个保证），整日 DELETE 再插——
         整日删才能带走上游已下榜的旧行。明细里其余交易日是上游混入 / 重试带出的零散记录，
-        本批并不覆盖它们那一天，因此只按本批出现的 `(trade_date, trade_id)` 精确删再 upsert，
-        **不整日删除**。宁可为顺带日留下少量过期行，也不能静默删掉那些日子库里既有的榜单行。
-        口径与派生层 `replace_lhb_derived` 一致，见 `docs/collection-schedule.md`、
-        `docs/roadmap.md` 三·六。
+        本批并不覆盖它们那一天，因此只按本批出现的 `(trade_date, trade_id)` 替换：
+        记录段纯 upsert（业务列相同零更新），席位段只删**本批没有的** `(side, rank)`，
+        **不整日删除**。同内容重放不推进 `ingested_at`——它是 `lhb_primary_published_at`
+        的发布时刻，被重放推后会让已纳入的历史日再次判 stale、白白整行重算（item 82）；
+        内容真的变化才更新并前进。宁可为顺带日留下少量过期行，也不能静默删掉那些日子
+        库里既有的榜单行。口径与派生层 `replace_lhb_derived` 一致，见
+        `docs/collection-schedule.md`、`docs/roadmap.md` 三·六。
 
         **目标日守卫**：只有本批确实包含目标日的明细，才整日删目标日。批次里没有任何
         目标日明细（全顺带日 / 空批）说明输入异常（上游混源、重试或调用方传错日期）——
@@ -1284,6 +1287,20 @@ class SqlSyncRepository:
                 if detail.trade_date != trade_date
             }
         )
+        # 顺带日每个主键在本批带了哪些 (side, rank)：席位段据此只删「本批没有的名次」。
+        # 口径与写入段一致（`buy` / `sell` 各自从 1 起按列表顺序编号）。
+        stray_seat_ranks: dict[tuple[date, str], list[tuple[str, int]]] = {
+            key: [] for key in stray_keys
+        }
+        for detail in details:
+            if detail.trade_date == trade_date:
+                continue
+            ranks = stray_seat_ranks[(detail.trade_date, _lhb_record_key(detail))]
+            for side, side_seats in (
+                ("buy", detail.seats_buy),
+                ("sell", detail.seats_sell),
+            ):
+                ranks.extend((side, rank) for rank in range(1, len(side_seats) + 1))
         # 目标日守卫：只有本批确实包含目标日明细才整日删。没有目标日行的批次（全顺带日 /
         # 空批）不是「完整覆盖」，整日删会清空目标日且没有一行补回来——跳过并点名。
         # 判据与用例层 `SyncLhb` 共用 `target_day_details`，两层不能各自解释。
@@ -1304,23 +1321,37 @@ class SqlSyncRepository:
                 "保留库里既有行；请核对上游返回与调用方传入的 trade_date",
                 trade_date,
             )
-        # 按主键精确删顺带日（分块，避免单条语句参数超限，与下面的分块写同一理由）。
-        # 每条 DELETE 前后都校验事务身份（与 `replace_sector_members`、`_write_lhb_rows`
-        # 同款）：兄弟协程在两条语句之间回滚并 autobegin 新事务时，不校验就会把剩余删除
-        # 与整批 INSERT 写进新事务，破坏先删后插的原子性。
+        # 顺带日不再「按主键整条先删后插」（item 82：同内容重放也会把 ingested_at 推到
+        # 本批时刻，把已纳入的历史日再次判 stale——发布时刻语义见 `_write_lhb_rows`）。
+        # 记录段改为纯 upsert（业务列相同零更新）；席位段只删**本批没有的**
+        # `(side, rank)`，本批存在的席位同样走条件 upsert。本批某键一条席位都没有时，
+        # 按原「先删后插」语义清空该键既有席位（上游席位报表为空 = 该记录没有席位，
+        # 不是「本批没带、请保留旧值」）。
+        #
+        # 分块（避免单条语句参数超限，与下面的分块写同一理由）；每条 DELETE 前后都校验
+        # 事务身份（与 `replace_sector_members`、`_write_lhb_rows` 同款）：兄弟协程在
+        # 两条语句之间回滚并 autobegin 新事务时，不校验就会把剩余删除与整批 INSERT
+        # 写进新事务，破坏写入的原子性。
         for chunk in _chunks(stray_keys):
             transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
-            await self._session.execute(
-                delete(LhbRecord).where(
-                    tuple_(LhbRecord.trade_date, LhbRecord.trade_id).in_(chunk)
-                )
+            batch_seat_keys = [
+                (day, trade_id, side, rank)
+                for day, trade_id in chunk
+                for side, rank in stray_seat_ranks[(day, trade_id)]
+            ]
+            statement = delete(LhbSeatRow).where(
+                tuple_(LhbSeatRow.trade_date, LhbSeatRow.trade_id).in_(chunk)
             )
-            transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
-            await self._session.execute(
-                delete(LhbSeatRow).where(
-                    tuple_(LhbSeatRow.trade_date, LhbSeatRow.trade_id).in_(chunk)
+            if batch_seat_keys:
+                statement = statement.where(
+                    tuple_(
+                        LhbSeatRow.trade_date,
+                        LhbSeatRow.trade_id,
+                        LhbSeatRow.side,
+                        LhbSeatRow.rank,
+                    ).not_in(batch_seat_keys)
                 )
-            )
+            await self._session.execute(statement)
             transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
         if stray_keys:
             counts: dict[date, int] = defaultdict(int)
@@ -1328,7 +1359,8 @@ class SqlSyncRepository:
                 counts[day] += 1
             logger.warning(
                 "lhb：本批混入非目标交易日（%s）的明细，raw 层只按 (trade_date, trade_id) "
-                "精确替换这些行、未整日删除，避免带走这些日期库里既有的榜单行；"
+                "精确替换这些行（记录 upsert、席位只删本批没有的名次）、未整日删除，"
+                "避免带走这些日期库里既有的榜单行；"
                 "它们当日未被本批覆盖的部分可能是过期数据，要等各自交易日的完整同步才刷新",
                 "、".join(f"{day}：{count} 条" for day, count in sorted(counts.items())),
             )
@@ -1384,9 +1416,10 @@ class SqlSyncRepository:
         # 共享 session 与调用方同源，兄弟协程在 chunk 之间回滚时会把事务换掉；若不在写
         # 下一块前发现并抛错，就会往新事务里插半批（records 写了一半、seats 写进另一
         # 事务），破坏先删后插的原子性。
-        # 两段写，与上面的两段删一一对应：目标日刚被整日删空，普通 INSERT 就够（单日正常
-        # 链路只走这一段，逐字段等价于基线）；顺带日只删了本批的主键，改成 ON CONFLICT DO
-        # UPDATE，让并发写撞同一主键时不至于整批失败，且本批那些键以本批的值为准。
+        # 两段写，与上面的删除范围一一对应：目标日刚被整日删空，普通 INSERT 就够（单日
+        # 正常链路只走这一段，逐字段等价于基线）；顺带日不再预先删除整行，纯
+        # `ON CONFLICT DO UPDATE`——业务列相同零更新（重放同内容不推进 `ingested_at`），
+        # 内容变化才覆盖；并发写撞同一主键也不至于整批失败。
         await self._write_lhb_rows(
             LhbRecord,
             [row for row in records if row["trade_date"] == trade_date],

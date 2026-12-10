@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-08
+updated: 2026-12-10
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -681,7 +681,9 @@ P1 常见短语 → 条件（窗口口径见上）：
 - `records` / `seats`：本批写入的龙虎榜明细行数 / 席位行数（raw `lhb_record` / `lhb_seat`）。
   **2026-12-04 P8 起删除面收窄**：只有目标交易日整日先删后插，批次里混入的其它交易日按
   `(trade_date, trade_id)` 精确替换、不整日删；批次不含目标日明细时跳过目标日整日删
-  （`no_target_rows`，正常生产不可达的守卫）。`records`/`seats` 仍是本批全量计数，不按日拆。
+  （`no_target_rows`，正常生产不可达的守卫）。**item 82 起顺带日的记录段是纯 upsert
+  （业务列相同零更新）、席位段只删本批没有的 `(side, rank)`：同内容重放不推进
+  `ingested_at`（发布时刻），内容变化才前进**。`records`/`seats` 仍是本批全量计数，不按日拆。
 - `stats`：目标日**个股统计行数**（`lhb_stock_stat`，= 写入前的个股统计条数）。
 - `orgs`：目标日**营业部/席位统计行数**（`lhb_org`）。
 - `market`：**本批是否为目标日写出全市场统计行（`lhb_market_stat`）的 0/1 标记**：

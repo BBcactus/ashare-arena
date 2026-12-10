@@ -13,6 +13,11 @@ P8 复审补的守卫：批次里**没有任何目标日（`trade_date` 参数�
 
 「到底删了什么」只有落到真库才看得出来：假 session 记不住「库里原本有、本批没有」的行，
 所以这里用真 `AsyncSession` + 2099 年探针日期（与真实行情永不撞日），用例结束清理。
+
+item 82（F5 残余）补的一层：顺带日不再「按主键精确 DELETE + INSERT」，而是记录段纯
+upsert、席位段只删「本批没有的 (side, rank)」。同内容重放不得推进 `ingested_at`（它是
+`lhb_primary_published_at` 的发布时刻，被重放推后会让已纳入的历史日再次判 stale），
+内容真的变化才前进；席位增删只动变化的行。以下四条真库用例锁这组语义。
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ STRAY = date(2099, 1, 7)  # 上游混进来的顺带交易日
 CODE = "600000"
 PROBE_DAYS = (TARGET, STRAY)
 NOW = datetime(2099, 1, 6, 17, 0, tzinfo=UTC)
+LATER = datetime(2099, 1, 7, 9, 0, tzinfo=UTC)  # 重放批次的更晚入库时刻
 
 
 def _seat(name: str) -> LhbSeat:
@@ -45,8 +51,13 @@ def _seat(name: str) -> LhbSeat:
 
 
 def _detail(
-    trade_id: str, *, day: date = TARGET, name: str = "本批新行", seats: str = ""
+    trade_id: str,
+    *,
+    day: date = TARGET,
+    name: str = "本批新行",
+    seats: str | tuple[str, ...] = "",
 ) -> LhbDetail:
+    seat_names = (seats,) if isinstance(seats, str) and seats else tuple(seats)
     return LhbDetail(
         code=CODE,
         name=name,
@@ -62,7 +73,7 @@ def _detail(
         as_of=NOW,
         ingested_at=NOW,
         trade_id=trade_id,
-        seats_buy=() if not seats else (_seat(seats),),
+        seats_buy=tuple(_seat(seat_name) for seat_name in seat_names),
     )
 
 
@@ -153,12 +164,43 @@ async def _snapshot() -> tuple[dict, dict]:
     )
 
 
-async def _replace(details, target: date = TARGET) -> tuple[int, int]:
+async def _replace(
+    details, target: date = TARGET, *, ingested_at: datetime = NOW
+) -> tuple[int, int]:
     async with session_scope() as session:
         repo = SqlSyncRepository(session)
-        written = await repo.replace_lhb(target, details, ingested_at=NOW)
+        written = await repo.replace_lhb(target, details, ingested_at=ingested_at)
         await repo.commit()
     return written
+
+
+async def _ingested() -> tuple[dict, dict]:
+    """探针日期的 `ingested_at` 快照，键与 `_snapshot` 同各自表主键。"""
+    async with session_scope() as session:
+        records = (
+            await session.execute(
+                select(
+                    orm.LhbRecord.trade_date,
+                    orm.LhbRecord.trade_id,
+                    orm.LhbRecord.ingested_at,
+                ).where(orm.LhbRecord.trade_date.in_(PROBE_DAYS))
+            )
+        ).all()
+        seats = (
+            await session.execute(
+                select(
+                    orm.LhbSeat.trade_date,
+                    orm.LhbSeat.trade_id,
+                    orm.LhbSeat.side,
+                    orm.LhbSeat.rank,
+                    orm.LhbSeat.ingested_at,
+                ).where(orm.LhbSeat.trade_date.in_(PROBE_DAYS))
+            )
+        ).all()
+    return (
+        {(day, tid): ts for day, tid, ts in records},
+        {(day, tid, side, rank): ts for day, tid, side, rank, ts in seats},
+    )
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
@@ -543,5 +585,138 @@ async def test_stray_trade_date_is_logged_as_warning(caplog: pytest.LogCaptureFi
         assert any(
             f"{STRAY.isoformat()}：2 条" in message for message in messages
         ), f"未找到点名顺带日期与行数的 warning，实际日志：{messages}"
+    finally:
+        await _cleanup()
+
+
+# --------------------------------------------------------------------------- #
+# item 82（F5 残余）：顺带日同内容重放不推进 ingested_at
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_day_same_content_replay_keeps_ingested_at():
+    """顺带日同内容重放：行数 / 内容 / `ingested_at` 全部不变（item 82 真红用例）。
+
+    故障注入点：修复前顺带日走「按主键精确 DELETE + INSERT」，重放同内容也会把
+    `lhb_record` / `lhb_seat` 的 `ingested_at` 重写成本批次的 LATER——primary 行的
+    `max(ingested_at)`（`lhb_primary_published_at`，发布时刻）被推后，20:30 补扫
+    会把已重算过的历史日再次判 stale、白白整行重算。本用例对两表断言 NOW，修复前红。
+    """
+    await _require_db()
+    await _cleanup()
+    detail = _detail("S1", day=STRAY, name="顺带日行", seats="顺带日席位")
+    try:
+        first_written = await _replace([detail], ingested_at=NOW)
+        records_first, seats_first = await _snapshot()
+        ingested_first = await _ingested()
+        assert ingested_first == (
+            {(STRAY, "S1"): NOW},
+            {(STRAY, "S1", "buy", 1): NOW},
+        )
+
+        second_written = await _replace([detail], ingested_at=LATER)
+
+        assert second_written == first_written == (1, 1)
+        # 行数与内容都不变。
+        assert (await _snapshot()) == (records_first, seats_first)
+        # 同内容重放：ingested_at 不得推进（发布时刻不前移）。
+        assert await _ingested() == ingested_first, "同内容重放推进了顺带日的 ingested_at"
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_day_content_change_replay_updates_rows_and_advances_ingested_at():
+    """顺带日内容变化重放：行被更新且 `ingested_at` 前进（stale 判定依据）。
+
+    与同内容重放相对：业务列真的变化时发布时刻必须前移，20:30 补扫才会重评。
+    修复前的「先删后插」同样满足本断言——这是防「修过头」的锁（若 upsert 的
+    `IS DISTINCT FROM` 守卫写反/写成零更新，本用例红）。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _replace(
+            [_detail("S1", day=STRAY, name="旧行", seats="旧席位")], ingested_at=NOW
+        )
+
+        await _replace(
+            [_detail("S1", day=STRAY, name="新行", seats="新席位")], ingested_at=LATER
+        )
+
+        records, seats = await _snapshot()
+        assert records == {(STRAY, "S1"): "新行"}
+        assert seats == {(STRAY, "S1", "buy", 1): "新席位"}
+        assert await _ingested() == (
+            {(STRAY, "S1"): LATER},
+            {(STRAY, "S1", "buy", 1): LATER},
+        )
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_day_new_seat_inserted_without_touching_existing_rows():
+    """席位本批新增：新席位以本批时刻插入；既有记录 / 席位内容没变 → 时间戳不前进。
+
+    故障注入点：修复前整键先删后插，既有的 rank1 席位（内容没变）也被重写，
+    `ingested_at` 被推到 LATER——本用例在 rank1 时间戳上红。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _replace(
+            [_detail("S1", day=STRAY, name="顺带日行", seats=("席位一",))],
+            ingested_at=NOW,
+        )
+
+        written = await _replace(
+            [_detail("S1", day=STRAY, name="顺带日行", seats=("席位一", "席位二"))],
+            ingested_at=LATER,
+        )
+
+        assert written == (1, 2)
+        records, seats = await _snapshot()
+        assert records == {(STRAY, "S1"): "顺带日行"}
+        assert seats == {
+            (STRAY, "S1", "buy", 1): "席位一",
+            (STRAY, "S1", "buy", 2): "席位二",
+        }
+        assert await _ingested() == (
+            {(STRAY, "S1"): NOW},
+            {(STRAY, "S1", "buy", 1): NOW, (STRAY, "S1", "buy", 2): LATER},
+        )
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_day_removed_seat_deleted_and_kept_rows_untouched():
+    """席位本批缺失：库里 rank2 被删；rank1 内容没变 → `ingested_at` 不前进。
+
+    故障注入点：修复前整键先删后插，rank1 也被重写、时间戳推到 LATER——本用例红。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _replace(
+            [_detail("S1", day=STRAY, name="顺带日行", seats=("席位一", "席位二"))],
+            ingested_at=NOW,
+        )
+
+        written = await _replace(
+            [_detail("S1", day=STRAY, name="顺带日行", seats=("席位一",))],
+            ingested_at=LATER,
+        )
+
+        assert written == (1, 1)
+        records, seats = await _snapshot()
+        assert records == {(STRAY, "S1"): "顺带日行"}
+        assert seats == {(STRAY, "S1", "buy", 1): "席位一"}
+        assert await _ingested() == (
+            {(STRAY, "S1"): NOW},
+            {(STRAY, "S1", "buy", 1): NOW},
+        )
     finally:
         await _cleanup()
