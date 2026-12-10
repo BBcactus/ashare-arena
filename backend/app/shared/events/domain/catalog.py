@@ -422,6 +422,20 @@ P0_SUBSCRIPTIONS: tuple[str, ...] = tuple(
 # agent 不能自建的 schedule tick（防自激，见 security.md §四）
 SCHEDULE_TYPES = frozenset(t for t in EVENT_SEVERITY if t.startswith("schedule."))
 
+#: agent 自建触发事件的类型与每日上限（防自激，见 `docs/security.md` §四）。
+#: 配额在发布层（`application/publish.py`）生效——换端点调 `POST /events` 不能绕过。
+SELF_TRIGGER_TYPE = "agent.self_trigger"
+MAX_SELF_TRIGGERS_PER_DAY = 3
+
+
+def self_trigger_quota_key(origin: str, day_iso: str) -> str:
+    """自触发每日配额的锁 key（advisory lock 按 origin + 上海自然日）。
+
+    发布层（`PublishEvent`）与专用端点（`CreateSelfTrigger`）用同一个 key，
+    并发下「计数 → 插入」串行执行（item 92 P2-1）。
+    """
+    return f"publish-quota:self-trigger:{origin}:{day_iso}"
+
 # **不可退订**的事件类型（item 273-S2a）：`agent.config_changed` 是「平台改了你的配置」
 # 的唯一通知渠道。退掉它，agent 会一直按 system prompt 里的旧快照（旧角色/旧额度/旧打法）
 # 行动，而且自己永远不知道。两条写入口（owner 整条替换 / agent 部分更新）与角色预设都要

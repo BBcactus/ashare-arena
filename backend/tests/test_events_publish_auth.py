@@ -13,6 +13,9 @@
   不落审计；
 - 同 `dedupe_key` 重复发布不新建事件（响应 `deduped=true`、审计 `detail.created=false`），
   响应 `origin` 仍是**本次调用方**的推导值，不回显首次发布者的 origin。
+- item 92 起 dedupe_key 按身份命名空间隔离（agent → `agent:{id}:`、服务 → `service:`，
+  owner 不变），跨凭证不能互相占用；生产者白名单/限流/severity=0 的用例见
+  `tests/test_event_publish_producers_db.py`。
 """
 from __future__ import annotations
 
@@ -115,16 +118,25 @@ async def agent(api_client: AsyncClient) -> AsyncIterator[AgentFixture]:
         await _drop(created)
 
 
-def _body(agent: AgentFixture, *, origin: str | None) -> dict:
-    """`agent.self_trigger` 带 payload.agent_id → 只投给这个临时 agent。
+def _body(
+    agent: AgentFixture,
+    *,
+    origin: str | None,
+    type_: str = "agent.self_trigger",
+    subject_type: str = "agent",
+    subject_id: str | None = None,
+) -> dict:
+    """默认发 `agent.self_trigger`（agent 白名单内），payload.agent_id 指向临时 agent。
 
     临时 agent 没有 `wake_policy` 行，发布不会入队；也避开通知白名单，
-    测试只留一条 event 事实，teardown 好清。
+    测试只留一条 event 事实，teardown 好清。item 92 起 agent 的 dedupe_key 落库时
+    带 `agent:{id}:` 前缀（见 `EventPublisher.scoped_dedupe_key`），本文件用
+    `_scoped_key` 断言落库键。
     """
     body = {
-        "type": "agent.self_trigger",
-        "subject_type": "agent",
-        "subject_id": str(agent.agent_id),
+        "type": type_,
+        "subject_type": subject_type,
+        "subject_id": subject_id or str(agent.agent_id),
         "payload": {"agent_id": str(agent.agent_id), "reason": "item86 test"},
         "dedupe_key": f"{DEDUPE_PREFIX}{uuid.uuid4().hex}",
         "trace_id": f"{DEDUPE_PREFIX}trace-{uuid.uuid4().hex}",
@@ -133,6 +145,11 @@ def _body(agent: AgentFixture, *, origin: str | None) -> dict:
     if origin is not None:
         body["origin"] = origin
     return body
+
+
+def _scoped_key(agent: AgentFixture, raw: str) -> str:
+    """agent 通道的去重键命名空间（item 92）。"""
+    return f"agent:{agent.agent_id}:{raw}"
 
 
 async def _stored_origin(dedupe_key: str) -> str | None:
@@ -213,7 +230,10 @@ async def test_agent_publish_succeeds_with_derived_origin(
 
     assert response.status_code == 200, response.text
     assert response.json()["data"]["origin"] == f"agent:{agent.agent_id}"
-    assert await _stored_origin(body["dedupe_key"]) == f"agent:{agent.agent_id}"
+    assert (
+        await _stored_origin(_scoped_key(agent, body["dedupe_key"]))
+        == f"agent:{agent.agent_id}"
+    )
 
 
 async def test_successful_publish_writes_audit_row(
@@ -257,18 +277,21 @@ async def test_agent_cannot_forge_human_origin(
 
     assert response.status_code == 200, response.text
     assert response.json()["data"]["origin"] == f"agent:{agent.agent_id}"
-    assert await _stored_origin(body["dedupe_key"]) == f"agent:{agent.agent_id}"
+    assert (
+        await _stored_origin(_scoped_key(agent, body["dedupe_key"]))
+        == f"agent:{agent.agent_id}"
+    )
 
 
-async def test_dedupe_hit_marks_created_false_and_returns_publisher_origin(
-    api_client: AsyncClient, agent: AgentFixture, monkeypatch
+async def test_same_publisher_dedupe_hit_marks_created_false(
+    api_client: AsyncClient, agent: AgentFixture
 ) -> None:
-    """同 dedupe_key 重复发布：事件不新建，响应 origin 仍是本次调用方的推导值。
+    """同一调用方同 dedupe_key 重复发布：事件不新建，审计 detail.created=false。
 
-    第二次用 owner key 发同一个 key（跨凭证才会暴露「回显首次发布者 origin」的
-    缺陷）：`event` 行归首次的 agent，但响应里的 origin 描述的是本次调用方。
+    item 92 起 dedupe_key 按身份命名空间隔离（agent → `agent:{id}:` 前缀），
+    跨凭证不再互相去重——agent 无法预占 owner 的 `directive:*` 键；这条用例只
+    验证同一发布者自己的幂等语义。
     """
-    monkeypatch.setattr(settings, "zt_owner_key", OWNER_KEY)
     body = _body(agent, origin=None)
 
     first = await api_client.post(
@@ -279,24 +302,27 @@ async def test_dedupe_hit_marks_created_false_and_returns_publisher_origin(
 
     second_body = dict(body, trace_id=f"{DEDUPE_PREFIX}trace-{uuid.uuid4().hex}")
     second = await api_client.post(
-        "/api/v1/events", json=second_body, headers={"X-ZT-Key": OWNER_KEY}
+        "/api/v1/events", json=second_body, headers=_key_headers(agent)
     )
 
     assert second.status_code == 200, second.text
     data = second.json()["data"]
     assert data["deduped"] is True
     assert data["event_id"] == first.json()["data"]["event_id"]
-    assert data["origin"] == OWNER_ORIGIN
+    assert data["origin"] == f"agent:{agent.agent_id}"
     rows = await _audit_rows(second_body["trace_id"])
     assert len(rows) == 1
     row = rows[0]
-    assert row["actor_type"] == "owner"
-    assert row["actor_id"] == "owner:main"
+    assert row["actor_type"] == "agent"
+    assert row["actor_id"] == str(agent.agent_id)
     assert row["detail"]["created"] is False
     assert row["detail"]["event_id"] == data["event_id"]
-    assert row["detail"]["origin"] == OWNER_ORIGIN
-    # 事件事实本身不变：落库 origin 仍是首次发布者，响应不改变已发生的事实。
-    assert await _stored_origin(body["dedupe_key"]) == f"agent:{agent.agent_id}"
+    assert row["detail"]["origin"] == f"agent:{agent.agent_id}"
+    # 事件事实本身不变：落库 origin 仍是首次发布者。
+    assert (
+        await _stored_origin(_scoped_key(agent, body["dedupe_key"]))
+        == f"agent:{agent.agent_id}"
+    )
 
 
 # ------------------------------------------------------------- owner：人工来源
@@ -306,7 +332,13 @@ async def test_owner_key_publishes_with_human_origin(
     api_client: AsyncClient, agent: AgentFixture, monkeypatch
 ) -> None:
     monkeypatch.setattr(settings, "zt_owner_key", OWNER_KEY)
-    body = _body(agent, origin="agent:forged")
+    body = _body(
+        agent,
+        origin="agent:forged",
+        type_="human.directive",
+        subject_type="chat_message",
+        subject_id=f"{DEDUPE_PREFIX}msg",
+    )
 
     response = await api_client.post(
         "/api/v1/events", json=body, headers={"X-ZT-Key": OWNER_KEY}

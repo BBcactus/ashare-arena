@@ -79,6 +79,26 @@ class FakeStore(RecordingSubscriptionSkips):
         self.by_dedupe[record.dedupe_key] = record
         return record, True
 
+    async def lock_publish_quota(self, *, key: str) -> None:
+        # 内存 Fake 不跑并发：真实仓储用事务级 advisory lock 串行化配额判定
+        return None
+
+    async def count_events(
+        self,
+        *,
+        types: Sequence[str] | None = None,
+        origin: str | None = None,
+        since: datetime | None = None,
+    ) -> int:
+        rows = self.events
+        if types:
+            rows = [e for e in rows if e.type in types]
+        if origin:
+            rows = [e for e in rows if e.origin == origin]
+        if since:
+            rows = [e for e in rows if e.created_at >= since]
+        return len(rows)
+
     async def list_policies(
         self, *, agent_ids: Sequence[int] | None = None
     ) -> list[WakePolicyRecord]:

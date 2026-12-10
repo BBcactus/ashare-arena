@@ -93,7 +93,7 @@ stateDiagram-v2
 | 丢失收尾，run 一直 running | 启用调度器时 `wake-reap` 每 60 秒扫描。声明 `run_liveness` 的 listener 超过 90 秒未给该 run 报活即可回收（尚无心跳从 `started_at` 算）。所有 run 都受类型硬上限约束（§1.5）。回收将该次 run 标为 `timeout`、保存原因，原 wake 在前 3 次分别等待 5、30、120 秒再可领，第 4 次进 `dead`。 |
 | 遗留 claimed 行 | `ReapStaleClaims` 对租约超 120 秒或无 claimed_at、且无 running run 的行回队，回减一次 attempts。普通 claim 在同一个事务里完成 claimed 和开 run。 |
 | Agent 已物理消失 | `ReapOrphanWakes` 以 Agent 行是否存在判孤儿，清理关联队列、订阅、运行账。软删除行仍存在时不满足这个判据。 |
-| 人工处理 | `POST /wakes/reap?timeout_seconds=N` 可覆盖回收阈值。管理端 `/admin/events/dead-letters/{wake_id}/requeue` 或 `/discard` 分别将死信原行清零次数后再投，或保留原行、标为 `discarded` 并记审计。 |
+| 人工处理 | `POST /wakes/reap?timeout_seconds=N` 可覆盖回收阈值（item 92 起需 owner key `X-ZT-Key` 或服务间 token `X-Arena-Service-Token`）。管理端 `/admin/events/dead-letters/{wake_id}/requeue` 或 `/discard` 分别将死信原行清零次数后再投，或保留原行、标为 `discarded` 并记审计。 |
 | `FailWake` | 这个用例能记 `run_record.state=failed` 并退避重试，当前仅有直接测试调用。生产的自动重投入口是超时回收。 |
 
 管理端还可以 `POST /admin/events/{event_id}/replay`。它保留原事件，按现有策略调用 `match_subscription`，对命中的 Agent 新建或复位队列项。资讯已有在途唤醒时返回 `already_pending`，已终结的关联批次可整体复位。重放跳过普通发布的账户/主角受众计算、发布预算、冷却和新批次组装。重放后的认领仍走常规预算检查。

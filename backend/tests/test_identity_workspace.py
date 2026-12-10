@@ -290,6 +290,10 @@ class FakeEventStore:
         self.events.append(record)
         return record, True
 
+    async def lock_publish_quota(self, *, key: str) -> None:
+        # 内存 Fake 不跑并发：真实仓储用事务级 advisory lock 串行化配额判定
+        return None
+
     async def count_events(
         self,
         *,

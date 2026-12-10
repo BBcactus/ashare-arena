@@ -6,12 +6,15 @@
 """
 from __future__ import annotations
 
+import logging
+import secrets
 from dataclasses import dataclass
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, Request
 
+from app.core.auth_config import is_dev_env
 from app.core.config import settings
 from app.identity.application.agents import APIKEY_PREFIX, Authenticate
 from app.identity.application.users import UserContext, load_user, pick_owned_agent
@@ -20,6 +23,18 @@ from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Forbidden, NotFound, Unauthorized
 from app.shared.kernel.jwt import decode_token
+
+logger = logging.getLogger(__name__)
+
+
+def _token_matches(provided: str, expected: str) -> bool:
+    """常量时间比较 token，避免按字节时序侧信道（审计 P3）。
+
+    `compare_digest` 对非 ASCII str 会抛 TypeError；统一按 UTF-8 字节比较。
+    """
+    if not expected:
+        return False
+    return secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 def extract_key(request: Request) -> str:
@@ -35,7 +50,15 @@ async def authenticate_key(key: str) -> AgentIdentity | None:
 
 
 async def dev_identity() -> AgentIdentity:
-    """dev 兜底：取 `dev_principal_id` 对应 agent，否则取第一个 agent。"""
+    """dev 兜底：取 `dev_principal_id` 对应 agent，否则取第一个 agent。
+
+    只在显式 dev 环境（`APP_ENV=dev/test/local`）可用（item 92）：非 dev 环境即使
+    `api_auth_required` 被误配成 false，也不能让匿名请求变成某个真实 agent。
+    """
+    if not is_dev_env(settings.app_env):
+        raise Unauthorized(
+            "缺少 apikey（非 dev 环境不提供匿名兜底）", code="auth.missing_credential"
+        )
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         agent = (await repo.get_agent_by_principal(settings.dev_principal_id)
@@ -52,6 +75,8 @@ async def dev_identity() -> AgentIdentity:
 
 
 AGENT_HEADER = "X-Arena-Agent"
+#: 服务间事件发布 token 的 header（item 92）；与 agent apikey / owner key 分开。
+SERVICE_TOKEN_HEADER = "X-Arena-Service-Token"
 
 
 def _looks_like_jwt(token: str) -> bool:
@@ -97,14 +122,41 @@ async def require_agent(request: Request) -> AgentIdentity:
 
 
 async def require_owner(request: Request) -> str:
-    """需要 owner 通道（管理 agent / 签发 apikey）。返回 actor_id。"""
+    """需要 owner 通道（管理 agent / 签发 apikey）。返回 actor_id。
+
+    `owner:dev` 兜底只在显式 dev 环境且未配置 `ZT_OWNER_KEY` 时启用（item 92，
+    审计 P2-4）：否则匿名就能用 owner 通道建 agent、签 apikey。非 dev 环境没有
+    owner key 直接 403（启动期还会由 `auth_config` 拒绝弱配置启动）。
+    """
     if not settings.zt_owner_key:
-        if settings.api_auth_required:
-            raise Forbidden("未配置 ZT_OWNER_KEY，owner 写接口已关闭")
+        if settings.api_auth_required or not is_dev_env(settings.app_env):
+            raise Forbidden(
+                "未配置 ZT_OWNER_KEY，owner 写接口已关闭",
+                code="auth.owner_key_unconfigured",
+            )
+        _warn_dev_owner_once()
         return "owner:dev"
-    if request.headers.get("x-zt-key", "") != settings.zt_owner_key:
-        raise Forbidden("owner key 无效")
+    provided = request.headers.get("x-zt-key", "")
+    if not _token_matches(provided, settings.zt_owner_key):
+        raise Forbidden("owner key 无效", code="auth.owner_key_invalid")
     return "owner:main"
+
+
+_dev_owner_warned = False
+
+
+def _warn_dev_owner_once() -> None:
+    """dev owner 兜底是「谁都能调」的便利：进程内留一条 warning（写操作本身都会以
+    `owner:dev` 落审计，审计链上可追）。只提示一次，避免每次请求刷日志。"""
+    global _dev_owner_warned
+    if _dev_owner_warned:
+        return
+    _dev_owner_warned = True
+    logger.warning(
+        "owner:dev 兜底已启用（APP_ENV=%s，未配置 ZT_OWNER_KEY）："
+        "所有 owner 写接口无需凭证，仅限本地开发",
+        settings.app_env,
+    )
 
 
 AgentIdentityDep = Annotated[AgentIdentity, Depends(require_agent)]
@@ -143,31 +195,63 @@ _OWNER_EVENT_ORIGIN = f"human:{_OWNER_ACTOR}"
 
 @dataclass(frozen=True, slots=True)
 class EventPublisher:
-    """`POST /api/v1/events` 的调用方身份（item 86）。
+    """`POST /api/v1/events` 的调用方身份（item 86 / item 92）。
 
     `origin` **只由凭证推导**，请求体自报的一律不认：agent 只能写自己的
     `agent:{id}`，owner key 写人工来源 `human:owner:main`。事件来源决定被唤醒会话的
     授权级别（`human:` 前缀 = full，见 `shared/events/domain/models.py`），所以
     「谁能拼出 origin」就是权限边界，不能交给调用方。
+
+    服务间 token（item 92）是受信基础设施：origin 由事件类型在目录里的生产者推导
+    （`shared/events/domain/producer.py::service_origin_for`），同样不来自请求体。
     """
 
-    kind: Literal["agent", "owner"]
+    kind: Literal["agent", "owner", "service"]
     origin: str
     agent_id: UUID | None = None
 
     @property
     def actor_id(self) -> str:
-        """审计操作者 id：agent 用自身 UUID，owner 用 `require_owner` 的 actor 口径。"""
-        return str(self.agent_id) if self.agent_id is not None else _OWNER_ACTOR
+        """审计操作者 id：agent 用自身 UUID，owner/service 用固定 actor 口径。"""
+        if self.agent_id is not None:
+            return str(self.agent_id)
+        return _OWNER_ACTOR if self.kind == "owner" else "service"
+
+    @property
+    def actor_type(self) -> str:
+        """`audit_log.actor_type` 的取值：受 `ck_audit_log_actor_type` 约束
+        （owner/agent/system/admin），服务间 token 归到 system（actor_id=service）。"""
+        return "system" if self.kind == "service" else self.kind
+
+    def scoped_dedupe_key(self, raw: str | None) -> str:
+        """把去重键收进调用方自己的命名空间（item 92，审计 P0-1 派生项）。
+
+        `dedupe_key` 决定「后续同 key 事件是否被静默抑制」。agent 若能写
+        `directive:{message.id}`，就能预占 owner 真实指令的槽位让它永远投不出去。
+        agent → `agent:{id}:`、服务 → `service:`，owner 不加前缀（`directive:*`
+        等既有键不变）。跨身份因此不可能互相占用。
+
+        注意这是**单向门**：owner 是最高信任主体，它的键不进命名空间，理论上仍能
+        写出与 agent 前缀同形的键（`agent:{other}:...`）——但 agent 的键永远会被
+        再包一层自己的前缀，压不到别人；信任方向与 owner 的权限一致（评审 P3）。
+        """
+        key = (raw or "").strip()
+        if not key:
+            return ""
+        if self.kind == "agent":
+            return f"agent:{self.agent_id}:{key}"
+        if self.kind == "service":
+            return f"service:{key}"
+        return key
 
 
 async def require_event_publisher(request: Request) -> EventPublisher:
-    """写事件通道的严格凭证：agent apikey 或 owner key，匿名一律 401。
+    """写事件通道的严格凭证：agent apikey、owner key 或服务间 token，匿名一律 401。
 
     与 `require_agent` 的区别：**不读 `api_auth_required`、不回落到 dev 主体**。
     读接口的本地 dev 便利不能扩到写通道——否则任何能发 HTTP 的进程都能以 `human:`
-    来源发布指令（审计 P0-1）。两种凭证同时出现时 owner key 优先；owner key 校验
-    失败直接 403，不静默降级成 agent，避免「拿着错 key 以为自己是 owner」。
+    来源发布指令（审计 P0-1）。owner key 优先于服务 token；各类凭证校验失败都是
+    403/401，不静默降级成另一种身份，避免「拿着错 key 以为自己是 owner」。
     """
     owner_key = request.headers.get("x-zt-key", "").strip()
     if owner_key:
@@ -176,10 +260,23 @@ async def require_event_publisher(request: Request) -> EventPublisher:
                 "owner 通道未配置（ZT_OWNER_KEY），写事件请使用 agent apikey",
                 code="auth.owner_key_unconfigured",
             )
-        if owner_key != settings.zt_owner_key:
+        if not _token_matches(owner_key, settings.zt_owner_key):
             raise Forbidden("owner key 无效", code="auth.owner_key_invalid")
         # 与 `require_owner` 的 actor 口径一致；`human:` 前缀 = owner 当次授权 full。
         return EventPublisher(kind="owner", origin=_OWNER_EVENT_ORIGIN)
+
+    service_token = request.headers.get(SERVICE_TOKEN_HEADER, "").strip()
+    if service_token:
+        if not settings.arena_service_token:
+            raise Unauthorized(
+                "服务间 token 未配置（ARENA_SERVICE_TOKEN），写事件请使用 agent apikey",
+                code="auth.service_token_unconfigured",
+            )
+        if not _token_matches(service_token, settings.arena_service_token):
+            raise Forbidden("服务间 token 无效", code="auth.service_token_invalid")
+        # origin 不在这里定：服务身份按事件类型的目录生产者推导（见
+        # `shared/events/domain/producer.py`），请求体里的 origin 只做一致性校验。
+        return EventPublisher(kind="service", origin="")
 
     key = extract_key(request)
     if not key:
@@ -285,3 +382,66 @@ async def require_agent_scope(request: Request, agent_id: UUID) -> AgentScope:
 
 
 AgentScopeDep = Annotated[AgentScope, Depends(require_agent_scope)]
+
+
+# ---------------------------------------------------------------- 唤醒运维通道（item 92）
+
+
+@dataclass(frozen=True, slots=True)
+class WakeReader:
+    """`GET /wakes` 的读侧身份：`agent_id is None` = owner（可查任意 agent），
+    否则只能看该 agent 自己的队列。"""
+
+    agent_id: UUID | None
+
+
+async def require_wakes_reader(request: Request) -> WakeReader:
+    """唤醒队列读权限：owner key → 任意；agent apikey / 用户 JWT / dev → 只看自己。
+
+    审计 P2-5：原路由没有任何身份依赖，匿名可读全平台唤醒队列（谁何时会被叫醒、
+    载荷是什么）。读接口保留 dev 兜底（`require_agent` 自己按环境判定）。
+    """
+    if request.headers.get("x-zt-key", "").strip():
+        await require_owner(request)
+        return WakeReader(agent_id=None)
+    identity = await require_agent(request)
+    return WakeReader(agent_id=identity.agent.id)
+
+
+WakeReaderDep = Annotated[WakeReader, Depends(require_wakes_reader)]
+
+
+async def require_owner_or_service(request: Request) -> str:
+    """运维通道（`POST /wakes/reap`）：owner key 或服务间 token，agent apikey 403。
+
+    dev 环境保留无凭证兜底（本机排障）；非 dev 环境缺凭证直接 401。调度器的 60s
+    回收是进程内直接调用用例，不经这条 HTTP 路由，不受影响。
+    """
+    if request.headers.get("x-zt-key", "").strip():
+        return await require_owner(request)
+    service_token = request.headers.get(SERVICE_TOKEN_HEADER, "").strip()
+    if service_token:
+        if not settings.arena_service_token:
+            raise Unauthorized(
+                "服务间 token 未配置（ARENA_SERVICE_TOKEN）",
+                code="auth.service_token_unconfigured",
+            )
+        if not _token_matches(service_token, settings.arena_service_token):
+            raise Forbidden("服务间 token 无效", code="auth.service_token_invalid")
+        return "service"
+    if extract_key(request):
+        # 带了凭证但不是这条通道接受的类型（典型：agent apikey）：认证已成立，
+        # 只是没权限 → 403，避免调用方误以为「忘带凭证」。
+        raise Forbidden(
+            "该接口只接受 owner key（X-ZT-Key）或服务间 token（X-Arena-Service-Token）",
+            code="auth.forbidden",
+        )
+    if settings.api_auth_required or not is_dev_env(settings.app_env):
+        raise Unauthorized(
+            "缺少凭证：owner key（X-ZT-Key）或服务间 token（X-Arena-Service-Token）",
+            code="auth.missing_credential",
+        )
+    return await require_owner(request)
+
+
+OwnerOrServiceDep = Annotated[str, Depends(require_owner_or_service)]

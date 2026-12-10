@@ -124,6 +124,7 @@ class EventStorePort(Protocol):
         until: datetime | None = None,
         after_id: int | None = None,
         viewer_agent_id: UUID | None = None,
+        viewer_room_ids: Sequence[int] | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[EventRecord]:
@@ -132,6 +133,9 @@ class EventStorePort(Protocol):
         `viewer_agent_id` 是「谁在读」：带它时只返回这个 agent 有资格看到的事件
         （subject 是别的 agent、或 payload.agent_id 是别人的，都过滤掉）。过滤放在
         SQL 里做，`limit/offset` 的分页语义才不会被事后裁剪打乱。
+
+        `viewer_room_ids` 是读者所在房间（item 92 P2-2）：`subject_type='room'` 的
+        事件只返回这些房间的；不传按「不在任何房间」处理（房间事件全部隐藏）。
 
         `since`（含）与 `after_id`（`id > after_id`）是增量拉取的两个入口：给 `after_id`
         不会因时钟偏差漏事件，给 `since` 不用先知道 id。两个同时给是**交集**。
@@ -144,6 +148,17 @@ class EventStorePort(Protocol):
         self, trace_id: str, limit: int = 100
     ) -> list[EventRecord]:
         """同一条业务链路上的事件（`trace_id` 相同），详情面板画上下游用。"""
+
+    async def lock_publish_quota(self, *, key: str) -> None:
+        """把同一 key 的「计数 → 插入」串行化到本事务结束（item 92 P2-1）。
+
+        PostgreSQL 用事务级 advisory lock 实现，**跨进程/多 worker 生效**：并发请求
+        在 `count_events` 前阻塞到前一个事务提交，配额（3 条/日）与来源限流
+        （N 条/分钟）因此是硬上限，而不是 check-then-insert 的软提示。
+
+        内存 Fake 可以不实现——`PublishEvent` 只在 `agent.self_trigger` 配额路径
+        调用它，Fake 用例不测并发；真实仓储必须实现。
+        """
 
     async def count_events(
         self,

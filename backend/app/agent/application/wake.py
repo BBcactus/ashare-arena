@@ -26,7 +26,13 @@ from app.agent.domain.agenda_origin import (
 )
 from app.agent.domain.models import AgendaKind, AgendaStatus
 from app.agent.domain.ports import AgentRepositoryPort
-from app.shared.events.domain.catalog import SCHEDULE_TYPES, severity_of
+from app.shared.events.domain.catalog import (
+    MAX_SELF_TRIGGERS_PER_DAY,
+    SCHEDULE_TYPES,
+    SELF_TRIGGER_TYPE,
+    self_trigger_quota_key,
+    severity_of,
+)
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import InvalidArgument, RateLimited
@@ -34,9 +40,9 @@ from app.shared.kernel.time import CN_TZ, now_utc, to_beijing_iso
 
 logger = logging.getLogger(__name__)
 
-# 自激防护：agent 每天最多自建 3 条触发事件（`security.md` §四）
-MAX_SELF_TRIGGERS_PER_DAY = 3
-SELF_TRIGGER_TYPE = "agent.self_trigger"
+# 自激防护：agent 每天最多自建 3 条触发事件（`security.md` §四）。
+# 常量放 catalog 是因为发布层（`shared/events/application/publish.py`）也要用——
+# shared 不能反向 import agent 域。
 
 
 def _day_start(moment: datetime) -> datetime:
@@ -126,8 +132,14 @@ class CreateSelfTrigger:
     ) -> dict:
         now = now or now_utc()
         since = _day_start(now)
+        origin = f"agent:{agent_id}"
+        # 专用端点的预检也拿同一把锁（item 92 P2-1）：并发的第 4 个请求在这里就拿到
+        # 真实 used（而不是都读到 0 再被发布层逐个拒绝），`remaining_today` 才准。
+        await self.events.lock_publish_quota(
+            key=self_trigger_quota_key(origin, since.date().isoformat())
+        )
         used = await self.events.count_events(
-            types=[SELF_TRIGGER_TYPE], origin=f"agent:{agent_id}", since=since
+            types=[SELF_TRIGGER_TYPE], origin=origin, since=since
         )
         if used >= MAX_SELF_TRIGGERS_PER_DAY:
             raise RateLimited(
@@ -143,7 +155,7 @@ class CreateSelfTrigger:
                 subject_id=subject_id,
                 payload=dict(payload) | {"reason": reason},
                 dedupe_key=f"{SELF_TRIGGER_TYPE}:{agent_id}:{uuid.uuid4().hex}",
-                origin=f"agent:{agent_id}",
+                origin=origin,
                 severity=2,
                 as_of=now,
             ),

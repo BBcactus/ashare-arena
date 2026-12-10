@@ -18,10 +18,14 @@ code_anchor: [backend/app/shared/security]
 - **配对码（pairing code）**：一次性、24h 过期，仅用于「首次接入换 apikey」（见 `agent-bridge.md` §1.1）。配对码不是长效凭证。
 - **apikey**：长效日常调用凭证。签发时生成 `apikey` 明文只出现一次，库存 sha256 hash，明文丢了只能重签。
 - **session 绑定**：每次唤醒开一次性 session（`principal_session`），跑完 revoke。**身份只来自 session 绑定，不来自请求体**——工具永远不看请求里的 `agent_id` 参数，只认 `session_id → principal`。
-- **owner 通道**：owner 用 `X-ZT-Key` 头。`ZT_OWNER_KEY` 未配置时，所有写接口返回 503（不降级成无鉴权）。
+- **owner 通道**：owner 用 `X-ZT-Key` 头。`ZT_OWNER_KEY` 未配置时，所有 owner 写接口返回 403 `auth.owner_key_unconfigured`（不降级成无鉴权）；**唯一例外是显式 dev 环境**（`APP_ENV=dev/test/local`）的 `owner:dev` 兜底——仅限本地开发，每次进程首次使用会打 warning，写操作照常以 `owner:dev` 落审计（item 92，审计 P2-4）。
+- **服务间通道**：内部服务发布事件 / 触发唤醒回收用 `X-Arena-Service-Token`（配置项 `ARENA_SERVICE_TOKEN`，为空即关闭，不落日志）。它只能发目录标为 rule/scheduler/trading/system 产出的内部事件类型，`origin` 由目录推导；不等于 owner，也不等于 agent。
+- **启动期校验**：非 dev 环境启动时校验 `API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（非出厂默认、≥32 字节）、`ZT_OWNER_KEY`（≥16 字节），弱配置抛 `InsecureAuthConfig` **拒绝启动**（`app/core/auth_config.py`）；dev 环境放行但把弱配置打进启动日志。
 - **用户通道（JWT）**：前端用户用账号密码 `POST /auth/login` 换 JWT，之后 `Authorization: Bearer <token>` 访问 `/auth/me`、`/my/*`。口令只存 `pbkdf2_sha256$240000$salt$hash`（`identity/domain/password.py`），迭代数随哈希存储，将来调高不用强制改密；JWT 用 HS256、`sub`=principal_id、`typ=user`，**不放权限**（改权限立即生效）。密钥 `USER_JWT_SECRET` 默认值仅供 dev，生产必须换（≥32 字节）。
 - **前端登录态**：token 存 localStorage（`ashare.user.auth`，zustand `auth-storage`，**只存 token**），`api.ts` 统一注入 `Authorization`；401 自动清态 → 路由守卫 `RequireUser` 送回 `/login`。四个交互页（对话/自选/大赛/我的）需登录，行情页保持公开。`X-Arena-Agent` 不再有「全局选中值」兜底（item 157）：需要 agent 作用域的请求由调用方按**数据归属**显式传 `agentId`（`api.ts` 的 `ApiOptions`），省略即不带，后端按登录用户身份解析——这样「界面停在哪个 agent」不会悄悄改变请求打到谁家。
-- **双路不互替**：用户 JWT 不能用来越权调 agent 接口（`typ` 校验 + `/agent/*` 只认 apikey）；agent apikey 也不能当用户 token 用。**用户发消息入口**（`POST /chat/messages`、`POST /messages`）只认用户 JWT（`X-Arena-Agent` 选 agent）或 dev 兜底，agent apikey 一律 403 `auth.forbidden`——这两条路由会投 `human.directive` 并把被唤醒会话授成 `access=full`，凭证类型就是权限边界，agent 不能替自己伪造 owner 指令（item 91，审计 P0-1）；agent 的回复/回灌走 `POST /chat/messages/agent`，不受影响。
+- **双路不互替**：用户 JWT 不能用来越权调 agent 接口（`typ` 校验 + `/agent/*` 只认 apikey）；agent apikey 也不能当用户 token 用。**用户发消息入口**（`POST /chat/messages`、`POST /messages`）只认用户 JWT（`X-Arena-Agent` 选 agent）或 dev 兜底，agent apikey 一律 403 `auth.forbidden`——这两条路由会投 `human.directive` 并把被唤醒会话授成 `access=full`，凭证类型就是权限边界，agent 不能替自己伪造 owner 指令（item 91，审计 P0-1）；agent 的回复/回灌走 `POST /chat/messages/agent`，不受影响，但该端点也只接受 `role=agent/system`，`role=user` → 403 `chat.role_forbidden`。**会话控制入口**（`PUT /chat/acp-reuse`、`POST /chat/commands`、`POST /turns/{id}/cancel`）同样只认人的凭证（item 92）：agent apikey 403，审计 `actor_type=owner` 与凭证类型一致。
+- **事件写通道**（`POST /api/v1/events`）：必须显式凭证（agent apikey / owner key / 服务间 token），匿名 401 且与 `api_auth_required` 无关；`origin` 由凭证（及事件目录的生产者）推导，请求体自报不落库（服务身份不一致直接 403）。**生产者白名单**：agent 只能发目录标为 agent 产出的 `agent.*`、owner 只能发 `human.*`、服务只能发内部类别；`dedupe_key` 按身份命名空间隔离（agent → `agent:{id}:`、服务 → `service:`），跨身份不能预占；agent 自报 `severity` 不得高于目录级别（小于目录值、含 0 → 403 `event.severity_forbidden`，数字越小越急），agent 来源按分钟限流（默认 120，按近 60 秒已落库事件数、dedupe 命中不计数）。详见 `event-catalog.md` 与 `standards/api-contract.md`。**发布配额与限流的原子性**：`agent.self_trigger` 每日 3 条与 agent 来源 120/min 都在事务级 advisory lock 内先计数后插入，并发/多 worker 下不会超限（item 92 P2-1）。
+- **唤醒运维通道**（`GET /wakes`、`POST /wakes/reap`）：唤醒队列读按身份收敛（agent 只看自己，owner key 可查任意）；回收只接受 owner key 或服务间 token（item 92，审计 P2-5）。
 
 > **实现现状（2026-11-20，切片 O）**：注册（`/auth/register`，`USER_REGISTRATION_OPEN=true` 时可自助；关掉后只有 owner 能开户）、登录、`/auth/me`、`/my/agents`（严格 1:n 归属，取他人 agent 一律 404 防枚举）。已落地代码 `identity/api/user_routes.py`、`identity/application/users.py`、`shared/kernel/jwt.py`、`identity/domain/password.py`；库表 `user_account` + `agent.owner_user_id`（迁移 `d13db1c29a3b`）。**缺口**：无找回密码 / 无邮箱验证 / 无刷新 token（过期即重新登录）/ 无登录失败限流（防暴破留待四闸门）。
 
@@ -44,9 +48,10 @@ code_anchor: [backend/app/shared/security]
 
 1. **回灌防护**：`origin=agent:<id>` 的事件在 60 秒内不回灌给同 agent（`agent-bridge.md` 容错契约）。
 2. **幂等去重**：事件的 `dedupe_key` 唯一约束，同 key 只投递一次。
-3. **自触发限额**：agent 每天最多自建 3 个 `trigger` 事件（`trigger.agent_self_trigger_per_day`）。
+3. **自触发限额**：agent 每天最多自建 3 条 `agent.self_trigger`（`MAX_SELF_TRIGGERS_PER_DAY`）。配额在**发布层**（`PublishEvent`）生效——专用端点与通用 `POST /events` 同一条闸，换端点/换 severity 都不能绕过（item 92，审计 P2-6）。
 4. **预算上限**：`wake_per_hour / wake_per_day / token_per_day` 超限只投 P0，防止一个 agent 刷屏或刷 token。
 5. **agent 不能自建 `schedule.tick`**、不能改自己的 wake_policy——否则能无限自唤醒。
+6. **进程内发布是受信面**：调度/采集/撮合/通知等领域在进程内直接调 `PublishEvent`，不经过 HTTP 白名单与限流；对外只暴露 `POST /api/v1/events` 这一条 HTTP 写通道（另有管理端独立 RBAC 发布接口）。
 
 ## 五、apikey 生命周期
 

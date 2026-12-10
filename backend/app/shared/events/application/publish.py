@@ -28,8 +28,11 @@ from app.shared.events.application.wake_signal import notify_wake_queued
 from app.shared.events.domain.admin import GATE_SCOPED_OUT
 from app.shared.events.domain.budget import BudgetLimits, day_start, quiet_until
 from app.shared.events.domain.catalog import (
+    MAX_SELF_TRIGGERS_PER_DAY,
     SCHEDULE_TYPES,
+    SELF_TRIGGER_TYPE,
     is_registered,
+    self_trigger_quota_key,
     severity_of,
 )
 from app.shared.events.domain.market_feed import MARKET_FEED, feed_settings, session_window
@@ -51,7 +54,7 @@ from app.shared.events.domain.priority import (
     wake_priority,
 )
 from app.shared.events.domain.quiet_news import QUIET_HOURS_SKIP_REASON
-from app.shared.kernel.errors import Forbidden, InvalidArgument
+from app.shared.kernel.errors import Forbidden, InvalidArgument, RateLimited
 from app.shared.kernel.time import now_utc
 from app.shared.kernel.uuid_values import optional_uuid
 
@@ -250,6 +253,24 @@ class PublishEvent:
         # agent 不能自建 schedule tick（否则可无限自唤醒）
         if event.type in SCHEDULE_TYPES and event.origin.startswith("agent:"):
             raise Forbidden("agent 不能自建 schedule 事件（防自激）")
+        # 自建触发配额在**发布层**生效（item 92）：专用端点 `/events/self-trigger`
+        # 与通用 `POST /events` 走同一个 PublishEvent，换端点/换 severity 都不能绕过。
+        # 并发下 count → insert 是竞态（审计 P2-1）：先拿事务级 advisory lock 把同一
+        # agent 当天的配额判定串行化，锁持有到本次插入提交（跨进程生效）。
+        if event.type == SELF_TRIGGER_TYPE and event.origin.startswith("agent:"):
+            await self.store.lock_publish_quota(
+                key=self_trigger_quota_key(
+                    event.origin, day_start(now).date().isoformat()
+                )
+            )
+            used = await self.store.count_events(
+                types=[SELF_TRIGGER_TYPE], origin=event.origin, since=day_start(now)
+            )
+            if used >= MAX_SELF_TRIGGERS_PER_DAY:
+                raise RateLimited(
+                    f"自建触发事件每天限 {MAX_SELF_TRIGGERS_PER_DAY} 条（防自激）",
+                    detail={"used": used, "limit": MAX_SELF_TRIGGERS_PER_DAY},
+                )
 
         record, created = await self.store.append(
             NewEvent(

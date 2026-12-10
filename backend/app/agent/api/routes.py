@@ -124,7 +124,7 @@ from app.shared.events.infrastructure.directory import SqlAgentDirectory
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, DomainError, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ok as _tool_ok
 from app.shared.kernel.schemas import AwareDateTime
@@ -1074,7 +1074,16 @@ def stream_chat_messages(
 
 @router.post("/chat/messages/agent")
 async def append_agent_message(body: AgentReplyBody, identity: AgentIdentityDep):
-    """agent 侧回灌（listener / CLI 用）：也可发 role=system 的系统提示。"""
+    """agent 侧回灌（listener / CLI 用）：可发 role=agent / system，**不能发 user**。
+
+    `role=user` 会让前端把这句话渲染成用户自己发的消息（审计 item 92）：agent 只能
+    代表自己说话，用户气泡只能由 `/chat/messages`（人的凭证）产生。
+    """
+    if body.role is ChatRole.USER:
+        raise Forbidden(
+            "agent 回灌不能用 role=user（用户消息只接受人的凭证）",
+            code="chat.role_forbidden",
+        )
     async with session_scope() as session:
         fact = await AppendAgentReply(SqlAgentRepository(session)).execute(
             agent_id=identity.agent.id,
@@ -1599,8 +1608,13 @@ async def get_acp_reuse(identity: AgentIdentityDep):
 
 
 @router.put("/chat/acp-reuse")
-async def set_acp_reuse(body: AcpReuseBody, identity: AgentIdentityDep):
-    """关掉只改下一轮行为，**不清**已存会话；重开还能接上。"""
+async def set_acp_reuse(body: AcpReuseBody, identity: OwnerIdentityDep):
+    """关掉只改下一轮行为，**不清**已存会话；重开还能接上。
+
+    只认人的凭证（用户 JWT / dev 兜底，item 92）：agent apikey 能改这个开关等于
+    替 owner 做会话级决策，审计却记 `actor_type=owner`。读接口 `GET /chat/acp-reuse`
+    仍是 agent 通道（listener 也要读）。
+    """
     async with session_scope() as session:
         agent_id = identity.agent.id
         fact = await SetAcpReuse(SqlConversationRepository(session)).execute(
@@ -1655,11 +1669,14 @@ async def request_session_rotate(body: SessionRotateBody, identity: AgentIdentit
 
 
 @router.post("/chat/commands")
-async def run_chat_command(body: ChatCommandBody, identity: AgentIdentityDep):
+async def run_chat_command(body: ChatCommandBody, identity: OwnerIdentityDep):
     """chat 原生指令（`/new`、`/resume`）。
 
     指令在这里解析成会话操作，**绝不落成 chat_message 也不透传给 CLI**：
     claude 与 codex 的斜杠命令集不同，透传会让同一个入口行为不一致。
+
+    只认人的凭证（item 92）：这是用户在会话面板里的操作，agent apikey 不能替 owner
+    清/切会话（审计记 `actor_type=owner`，凭证类型必须对得上）。
     """
     command = parse_chat_command(body.text)
     if command.kind == "unknown":
@@ -1811,8 +1828,12 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
 
 
 @router.post("/turns/{batch_id}/cancel")
-async def cancel_turn(batch_id: str, identity: AgentIdentityDep):
-    """用户中断当前轮：写 `cancel` 事件，listener 轮询到后杀 CLI 并落 error 终态。"""
+async def cancel_turn(batch_id: str, identity: OwnerIdentityDep):
+    """用户中断当前轮：写 `cancel` 事件，listener 轮询到后杀 CLI 并落 error 终态。
+
+    只认人的凭证（item 92）：「中断」是用户的动作，agent 不该能中断自己的轮次来
+    逃避审计；listener 用同一路径的 `GET` 轮询，不受影响。
+    """
     async with session_scope() as session:
         agent_id = identity.agent.id
         fact = await RequestTurnCancel(SqlConversationRepository(session)).execute(

@@ -456,7 +456,7 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `as_of` | `as_of` | `string` | **业务时点**（数据是什么时候的） |
 | `created_at` | `created_at` | `string` | **入库时点**。与 `as_of` 不是一回事，见 [time](time.md) |
 
-**`POST /api/v1/events` 的写通道（item 86）**：必须显式凭证——agent apikey（`Authorization: Bearer zt_...`）或 owner key（`X-ZT-Key`）；匿名一律 401，**与 `api_auth_required` 无关**（读接口的 dev 回落不扩到写通道）。`origin` 由服务端按凭证推导：agent → `agent:{id}`，owner key → `human:owner:main`；请求体的 `origin` 保留字段但被忽略（仅在与推导值不同时打 warning）。响应新增 `origin`（推导结果），其余字段不变。
+**`POST /api/v1/events` 的写通道（item 86 / item 92）**：必须显式凭证——agent apikey（`Authorization: Bearer zt_...`）、owner key（`X-ZT-Key`）或服务间 token（`X-Arena-Service-Token`，`ARENA_SERVICE_TOKEN`，未配置即关闭）；匿名一律 401，**与 `api_auth_required` 无关**（读接口的 dev 回落不扩到写通道）。生产者白名单：agent 只能发目录标为 agent 产出的 `agent.*`（403 `event.type_forbidden`）、owner 只能发 `human.*`、服务只能发 rule/scheduler/trading/system 产出的内部类型且 `origin` 与目录一致（不一致 403 `event.origin_forbidden`）。`origin` 由服务端按凭证/目录推导，请求体的 `origin` 保留字段但被忽略（agent/owner 与推导值不同时打 warning）。`dedupe_key` 服务端按身份加命名空间前缀（agent → `agent:{id}:`、服务 → `service:`，owner 不变），响应里的 `dedupe_key` 是落库后的有效键；agent 自报高于目录的级别（`severity` 小于目录值，含 0）→ 403 `event.severity_forbidden`；agent 来源限流（`AGENT_EVENT_PUBLISH_RATE_PER_MIN`，默认 120/分钟，按近 60 秒已落库事件数计、dedupe 命中不计数）→ 429。**配额与限流在事务级 advisory lock 内「计数→插入」**，并发请求不会击穿上限。响应新增 `origin`（推导结果），其余字段不变。
 
 ### 3.17 其它常用实体
 
