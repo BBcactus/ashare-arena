@@ -56,7 +56,7 @@ export function relaxationHints(
     if (!universe || condition.passed >= universe) continue;
     const spec = fieldMap.get(condition.field);
     const leaf = leafForCondition(leaves, condition);
-    const text = leaf && spec ? conditionText(spec, leaf) : localizeRelaxation(condition.text, fieldMap.values());
+    const text = leaf && spec ? conditionText(spec, leaf, fieldMap) : localizeRelaxation(condition.text, fieldMap.values());
     hints.push(
       `放宽 ${spec?.label ?? condition.field}：当前 ${text} 只通过 ${condition.passed}/${universe}`,
     );

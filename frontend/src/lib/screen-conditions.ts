@@ -34,6 +34,9 @@ export const OP_LABEL: Record<string, string> = {
   contains: "包含",
 };
 
+/** 字段对字段比较（`expr`）只支持有序比较，与引擎 `_EXPR_OPS` 一致。 */
+export const EXPR_OPS: readonly string[] = ["=", "!=", ">", ">=", "<", "<="];
+
 /** 交易板块：`screen` 字段目录的 `board` 枚举（北交所在引擎里叫 `bj`，不是 securities.board）。 */
 export const BOARD_LABEL: Record<string, string> = {
   main: "主板",
@@ -88,7 +91,7 @@ function abbreviate(raw: number, unit: "yuan" | "shares"): string {
 }
 
 /** 展示用数字：最多 4 位小数，去掉尾随 0。 */
-function trimNumber(value: number): string {
+export function trimNumber(value: number): string {
   if (!Number.isFinite(value)) return "—";
   return String(Number(value.toFixed(4)));
 }
@@ -164,15 +167,32 @@ export function formatConditionValue(
   return spec?.unit === "ratio" ? `${scaled}${suffix}` : `${scaled} ${suffix}`;
 }
 
-/** 条件的人读文本：`量比 ≥ 2 倍`（字段 label 优先取目录，目录没这个字段时退回回调里的 label）。 */
+/** 箱体振幅上限的人读后缀（0.12 → `（振幅上限 12%）`）。 */
+function ampCapText(ampCap: number | null | undefined): string {
+  if (ampCap === null || ampCap === undefined) return "";
+  return `（振幅上限 ${trimNumber(ampCap * 100)}%）`;
+}
+
+/**
+ * 条件的人读文本：`量比 ≥ 2 倍`、`收盘价 ≥ 5日均线`、`成交量 ≤ 5日均量 × 0.6`。
+ * 字段 label 优先取目录，目录里没有时退回回调里的 label；右值字段从 `fields` 查。
+ */
 export function conditionText(
   spec: ScreenFieldSpec | undefined,
   condition: ScreenCondition,
+  fields?: Map<string, ScreenFieldSpec>,
 ): string {
   const label = spec?.label ?? condition.label ?? condition.field;
   const op = condition.op ?? "=";
   const opText = OP_LABEL[op] ?? op;
-  return `${label} ${opText} ${formatConditionValue(spec, condition.value)}`;
+  if (condition.expr) {
+    const rhsLabel = fields?.get(condition.expr)?.label ?? condition.expr;
+    const multiplier = Number(condition.value ?? 1);
+    const factor =
+      Number.isFinite(multiplier) && multiplier !== 1 ? ` × ${trimNumber(multiplier)}` : "";
+    return `${label} ${opText} ${rhsLabel}${factor}${ampCapText(condition.amp_cap)}`;
+  }
+  return `${label} ${opText} ${formatConditionValue(spec, condition.value)}${ampCapText(condition.amp_cap)}`;
 }
 
 /** 字段能否被选来组条件：`null` = 可选；否则是人读原因（P2 未上线、不可筛选）。 */
@@ -190,6 +210,21 @@ export function conditionIssue(
 ): string | null {
   if (!spec) return `目录里没有字段 ${condition.field}`;
   if (fieldUnavailableReason(spec) !== null) return `${spec.label} 暂不可筛选`;
+  if (condition.expr) {
+    if (!EXPR_OPS.includes(condition.op)) {
+      return `${spec.label} 与字段比较只支持 ${EXPR_OPS.join(" ")}`;
+    }
+    if (typeof condition.expr !== "string" || !condition.expr) return `${spec.label} 的右值字段无效`;
+    const multiplier = Number(condition.value ?? 1);
+    if (!Number.isFinite(multiplier) || multiplier <= 0) {
+      return `${spec.label} 的右值系数必须大于 0`;
+    }
+    return ampCapIssue(spec, condition);
+  }
+  if (condition.amp_cap !== null && condition.amp_cap !== undefined) {
+    const capIssue = ampCapIssue(spec, condition);
+    if (capIssue) return capIssue;
+  }
   if (!spec.ops.includes(condition.op)) return `${spec.label} 不支持算子 ${condition.op}`;
   const value = condition.value;
   if (value === null || value === undefined) return `${spec.label} 缺少参数`;
@@ -213,12 +248,28 @@ export function conditionIssue(
   return null;
 }
 
-/** 条件 → 叶子（去掉了人读字段，只留 DSL 允许的三个键）。 */
+/** 振幅上限只有 `box_days_*` 支持；目录里的 `params.amp_cap` 是默认值。 */
+function ampCapIssue(spec: ScreenFieldSpec, condition: ScreenCondition): string | null {
+  const cap = condition.amp_cap;
+  if (cap === null || cap === undefined) return null;
+  if (spec.params?.amp_cap === undefined) return `${spec.label} 不支持振幅上限`;
+  if (!Number.isFinite(cap) || cap <= 0 || cap > 1) return `${spec.label} 的振幅上限要在 0–100% 之间`;
+  return null;
+}
+
+/** 条件 → 叶子（去掉人读字段，只留 DSL 允许的键；expr/amp_cap 原样带回去）。 */
 export function conditionsToLeaves(conditions: ScreenCondition[]): ScreenLeaf[] {
   return conditions.map((condition) => ({
     field: condition.field,
     op: condition.op,
-    value: condition.value,
+    // 字段对字段时 value 是系数（引擎缺省 1），空值不能当 null 发过去。
+    value: condition.expr && (condition.value === null || condition.value === undefined)
+      ? 1
+      : condition.value,
+    ...(condition.expr ? { expr: condition.expr } : {}),
+    ...(condition.amp_cap !== null && condition.amp_cap !== undefined
+      ? { amp_cap: condition.amp_cap }
+      : {}),
   }));
 }
 

@@ -14,6 +14,7 @@ DSL 是前端与 agent 共用的结构化查询语言（docs/design/stock-screen
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from typing import Any, Final, NoReturn
@@ -49,9 +50,26 @@ _QUERY_KEYS: Final = frozenset(
         "sector_name",
     }
 )
-_CONDITION_KEYS: Final = frozenset({"field", "expr", "op", "value"})
+_CONDITION_KEYS: Final = frozenset({"field", "expr", "op", "value", "amp_cap"})
 _DIRECTIONS: Final = frozenset({"asc", "desc"})
 _NUMERIC_TYPES: Final = frozenset({"number", "ratio", "money", "int"})
+#: `expr`（右值字段引用）只支持两值比较；between/in/contains 没有「另一个字段」语义。
+_EXPR_OPS: Final = frozenset({"=", "!=", ">", ">=", "<", "<="})
+#: 条件回显：算子用符号，字段用目录里的中文 label（稳定、与前端同一套词）。
+_OP_TEXT: Final = {
+    "=": "=",
+    "!=": "≠",
+    ">": ">",
+    ">=": "≥",
+    "<": "<",
+    "<=": "≤",
+    "between": "介于",
+    "in": "属于",
+    "not_in": "不属于",
+    "contains": "包含",
+}
+#: 查询时可覆写参数的字段（目前只有盒体天数的振幅上限）。
+_OVERRIDABLE_PARAMS: Final = frozenset({"amp_cap"})
 
 
 # ---------------------------------------------------------------------------
@@ -61,7 +79,13 @@ _NUMERIC_TYPES: Final = frozenset({"number", "ratio", "money", "int"})
 
 @dataclass(frozen=True, slots=True)
 class Condition:
-    """一个叶子条件。`text` 是稳定的人读渲染（回显与 explain 都用它）。"""
+    """一个叶子条件。`text` 是稳定的人读渲染（回显与 explain 都用它）。
+
+    三种右值形态：
+    - 常量：`value` 直接是期望值；
+    - 常量 × 字段（`expr`）：`value` 是系数（缺省 1），右值取同一行的 `rhs` 字段；
+    - 参数覆写（`amp_cap`）：右值仍是常量，但左值按覆写参数现算（`values_key`）。
+    """
 
     field: str
     op: str
@@ -69,6 +93,29 @@ class Condition:
     text: str
     spec: FieldSpec
     index: int
+    #: `expr` 解析出的右值字段（数值型、单值）；为 None 表示常量比较。
+    rhs: FieldSpec | None = None
+    #: `expr` 的右值系数：`实际右值 = rhs 行值 × multiplier`。
+    multiplier: float = 1.0
+    #: 覆写物化指标的计算参数（目前只有 `box_days_*` 的 `amp_cap`）。
+    amp_cap: float | None = None
+
+    @property
+    def values_key(self) -> str:
+        """求值时左值从 row 的哪个键取：默认是字段名，带参数覆写时是合成键。"""
+        if self.amp_cap is None:
+            return self.field
+        return override_key(self.field, self.amp_cap)
+
+    @property
+    def fields(self) -> set[str]:
+        """本条件用到的全部字段（含右值字段），供装载与可用性校验。"""
+        return {self.field} if self.rhs is None else {self.field, self.rhs.name}
+
+
+def override_key(field: str, amp_cap: float) -> str:
+    """参数覆写值在 row 里的键（读适配器按同一函数写入，避免两处拼字符串）。"""
+    return f"{field}#amp_cap={amp_cap:g}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +147,10 @@ class ParsedQuery:
 
     @property
     def used_fields(self) -> set[str]:
-        return {condition.field for condition in self.conditions}
+        used: set[str] = set()
+        for condition in self.conditions:
+            used |= condition.fields
+        return used
 
 
 # ---------------------------------------------------------------------------
@@ -257,34 +307,20 @@ def _parse_condition(raw: dict[str, Any], state: _ParseState) -> Condition:
             f"条件里有未知键：{', '.join(sorted(unknown))}",
             expected=sorted(_CONDITION_KEYS),
         )
-    has_field = "field" in raw
-    has_expr = "expr" in raw
-    if has_field and has_expr:
-        _fail(
-            "screen.condition.ambiguous",
-            "条件里 field 与 expr 只能二选一",
-            expected=["field", "expr"],
-        )
-    if has_expr:
-        _fail(
-            "screen.expr.invalid",
-            "自由表达式（expr）尚未开放；S8 已把常用窗口/排名指标登记为字段"
-            "（ma5、vol_mult_20、box_days_20、rank_vol_mult_20…），"
-            "先用 screen_fields(phase='P1') 查字段名",
-            expected=sorted(FIELD_BY_NAME),
-        )
-    if not has_field:
-        _fail(
-            "screen.condition.ambiguous",
-            "条件缺少 field",
-            expected=sorted(FIELD_BY_NAME),
-        )
-
     name = raw.get("field")
-    if not isinstance(name, str) or not name:
+    if "field" in raw and (not isinstance(name, str) or not name):
         _fail(
             "screen.invalid_field",
             "field 必须是非空字符串",
+            expected=sorted(FIELD_BY_NAME),
+        )
+    if not isinstance(name, str) or not name:
+        # `expr` 是右值字段引用，不能单独成条件（三值比较必须有左值）。
+        _fail(
+            "screen.expr.invalid",
+            "条件缺少 field；expr 是右值字段引用，"
+            '形如 {"field": "close", "op": ">=", "expr": "ma5"}，'
+            "不支持自由表达式（不引入 eval）",
             expected=sorted(FIELD_BY_NAME),
         )
     spec = resolve_field(name)
@@ -295,23 +331,31 @@ def _parse_condition(raw: dict[str, Any], state: _ParseState) -> Condition:
             expected=sorted(FIELD_BY_NAME),
         )
 
+    rhs, multiplier = _parse_rhs(spec, raw)
+    allowed_ops = _EXPR_OPS if rhs is not None else spec.ops
     op = raw.get("op")
-    if not isinstance(op, str) or op not in spec.ops:
+    if not isinstance(op, str) or op not in allowed_ops:
         _fail(
             "screen.invalid_op",
-            f"字段 {name}（{spec.type}）不支持算子 {op!r}",
+            f"字段 {name}（{spec.type}）不支持算子 {op!r}"
+            + ("；expr 只支持 = != > >= < <=" if rhs is not None else ""),
             field=name,
-            expected=list(spec.ops),
+            expected=list(allowed_ops),
         )
 
-    if "value" not in raw:
-        _fail(
-            "screen.type_mismatch",
-            f"字段 {name} 的条件缺少 value",
-            field=name,
-            expected=spec.type,
-        )
-    value = _coerce_value(spec, op, raw["value"])
+    if rhs is None:
+        if "value" not in raw:
+            _fail(
+                "screen.type_mismatch",
+                f"字段 {name} 的条件缺少 value",
+                field=name,
+                expected=spec.type,
+            )
+        value = _coerce_value(spec, op, raw["value"])
+    else:
+        value = multiplier
+
+    amp_cap = _parse_amp_cap(spec, raw)
 
     state.nodes += 1
     if state.nodes > MAX_NODES:
@@ -325,12 +369,126 @@ def _parse_condition(raw: dict[str, Any], state: _ParseState) -> Condition:
         field=spec.name,
         op=op,
         value=value,
-        text=_render_condition(spec.name, op, value),
+        text=_render_condition(spec, op, value, rhs=rhs, amp_cap=amp_cap),
         spec=spec,
         index=len(state.conditions),
+        rhs=rhs,
+        multiplier=multiplier,
+        amp_cap=amp_cap,
     )
     state.conditions.append(condition)
     return condition
+
+
+def _parse_rhs(spec: FieldSpec, raw: dict[str, Any]) -> tuple[FieldSpec | None, float]:
+    """解析 `expr`（右值字段引用）与系数 `value`；未给 expr 返回 (None, 1.0)。"""
+    if "expr" not in raw:
+        return None, 1.0
+    if "amp_cap" in raw:
+        _fail(
+            "screen.condition.ambiguous",
+            "amp_cap 只能和常量 value 一起用，不能与 expr 同时出现",
+            field=spec.name,
+            expected=["value", "amp_cap"],
+        )
+    if spec.type not in _NUMERIC_TYPES:
+        _fail(
+            "screen.invalid_field",
+            f"expr 需要左侧字段是数值型；{spec.name} 是 {spec.type}",
+            field=spec.name,
+            expected=sorted(_NUMERIC_TYPES),
+        )
+    expr = raw["expr"]
+    if not isinstance(expr, str) or not expr:
+        _fail(
+            "screen.invalid_field",
+            "expr 必须是右值字段名（非空字符串），不支持自由表达式",
+            field=spec.name,
+            expected=sorted(FIELD_BY_NAME),
+        )
+    if expr == spec.name:
+        _fail(
+            "screen.expr.invalid",
+            f"expr 右值不能是左侧字段自身（{spec.name}）",
+            field=spec.name,
+        )
+    try:
+        rhs = resolve_field(expr)
+    except InvalidArgument as exc:
+        # 窗口越界/未注册对调用方都是「这个右值不存在」，统一报 invalid_field。
+        _fail(
+            "screen.invalid_field",
+            f"expr 右值字段不可用：{exc.message}",
+            field=expr,
+            expected=sorted(FIELD_BY_NAME),
+        )
+    if rhs is None:
+        _fail(
+            "screen.invalid_field",
+            f"expr 引用了未知字段 {expr}；先调 screen_fields(phase='P1') 查字段名",
+            field=expr,
+            expected=sorted(FIELD_BY_NAME),
+        )
+    if rhs.type not in _NUMERIC_TYPES:
+        _fail(
+            "screen.invalid_field",
+            f"expr 只能引用数值型字段；{rhs.name} 是 {rhs.type}",
+            field=expr,
+            expected=sorted(_NUMERIC_TYPES),
+        )
+    return rhs, _parse_multiplier(spec, raw.get("value", 1.0))
+
+
+def _parse_multiplier(spec: FieldSpec, raw: Any) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        _fail(
+            "screen.type_mismatch",
+            f"expr 的 value 是右值系数（数字，缺省 1）；{spec.name} 收到 {raw!r}",
+            field=spec.name,
+            expected="positive number",
+        )
+    multiplier = float(raw)
+    if not math.isfinite(multiplier) or multiplier <= 0:
+        _fail(
+            "screen.type_mismatch",
+            f"expr 的系数必须 > 0 且有限；{spec.name} 收到 {raw!r}",
+            field=spec.name,
+            expected="positive number",
+        )
+    return multiplier
+
+
+def _parse_amp_cap(spec: FieldSpec, raw: dict[str, Any]) -> float | None:
+    """`amp_cap`：按自定义振幅上限现算 `box_days_*`（默认口径仍是物化的 15%）。"""
+    if "amp_cap" not in raw:
+        return None
+    if not (set(spec.params or ()) & _OVERRIDABLE_PARAMS):
+        supported = sorted(
+            name for name, item in FIELD_BY_NAME.items() if set(item.params or ()) & _OVERRIDABLE_PARAMS
+        )
+        _fail(
+            "screen.invalid_field",
+            f"字段 {spec.name} 不支持 amp_cap；只有 {', '.join(supported)} 可用",
+            field=spec.name,
+            expected=supported,
+        )
+    cap = raw["amp_cap"]
+    if isinstance(cap, bool) or not isinstance(cap, (int, float)):
+        _fail(
+            "screen.type_mismatch",
+            f"{spec.name} 的 amp_cap 必须是 (0, 1] 的小数（0.12 = 12%）",
+            field=spec.name,
+            expected="number",
+        )
+    value = float(cap)
+    if not math.isfinite(value) or not 0 < value <= 1:
+        _fail(
+            "screen.type_mismatch",
+            f"{spec.name} 的 amp_cap 必须在 (0, 1] 之间（0.12 = 12%），收到 {cap!r}",
+            field=spec.name,
+            expected=[0, 1],
+        )
+    return value
 
 
 def _coerce_value(spec: FieldSpec, op: str, raw: Any) -> Any:
@@ -586,15 +744,33 @@ def _parse_offset(raw: Any, limit: int) -> int:
     return raw
 
 
-def _render_condition(name: str, op: str, value: Any) -> str:
+def _render_condition(
+    spec: FieldSpec,
+    op: str,
+    value: Any,
+    *,
+    rhs: FieldSpec | None = None,
+    amp_cap: float | None = None,
+) -> str:
+    """稳定中文回显：字段名换成目录 label，算子换符号（前端用同一套词）。"""
+    label = spec.label or spec.name
+    if rhs is not None:
+        right = rhs.label or rhs.name
+        if value != 1.0:  # 系数 1 不显示：`收盘价 ≥ 5日均线` 比 `× 1` 好读
+            right = f"{right} × {_fmt(value)}"
+        return f"{label} {_OP_TEXT[op]} {right}"
     if op == "between":
         low, high = value
-        return f"{name} between [{_fmt(low)}, {_fmt(high)}]"
-    if op in ("in", "not_in"):
-        return f"{name} {op} [{', '.join(_fmt(item) for item in value)}]"
-    if op == "contains":
-        return f'{name} contains "{value}"'
-    return f"{name} {op} {_fmt(value)}"
+        text = f"{label} {_OP_TEXT[op]} [{_fmt(low)}, {_fmt(high)}]"
+    elif op in ("in", "not_in"):
+        text = f"{label} {_OP_TEXT[op]} [{', '.join(_fmt(item) for item in value)}]"
+    elif op == "contains":
+        text = f'{label} {_OP_TEXT[op]} "{value}"'
+    else:
+        text = f"{label} {_OP_TEXT[op]} {_fmt(value)}"
+    if amp_cap is not None:
+        text += f"（振幅上限 {amp_cap * 100:g}%）"
+    return text
 
 
 def _fmt(value: Any) -> str:
@@ -643,8 +819,24 @@ def evaluate(node: Node, values: Values) -> bool | None:
 
 
 def match_condition(condition: Condition, values: Values) -> bool | None:
-    actual = values.get(condition.field)
-    return compare(actual, condition.op, condition.value)
+    actual, expected = resolve_operands(condition, values)
+    if condition.rhs is not None and expected is None:
+        return None  # 右值字段当天没值：无法判定，不算不命中
+    return compare(actual, condition.op, expected)
+
+
+def resolve_operands(condition: Condition, values: Values) -> tuple[Any, Any]:
+    """取出 (左值, 右值)：左值可能来自参数覆写，右值可能来自同一行的另一字段。
+
+    explain 的 `actual`/`expected` 与求值共用这一处，避免两边口径漂移。
+    """
+    actual = values.get(condition.values_key)
+    if condition.rhs is None:
+        return actual, condition.value
+    right = values.get(condition.rhs.name)
+    if right is None:
+        return actual, None
+    return actual, float(right) * condition.multiplier
 
 
 def compare(actual: Any, op: str, expected: Any) -> bool | None:

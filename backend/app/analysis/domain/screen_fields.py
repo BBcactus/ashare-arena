@@ -177,6 +177,8 @@ class FieldSpec:
     source_tables: tuple[str, ...] = ()
     indicator_type: str = ""
     source_kind: str = "column"
+    #: 指标注册表里的参数（如 box_days 的 amp_cap）；目录里原样暴露，供前端/agent 改写。
+    params: dict[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.type not in _TYPES:
@@ -212,6 +214,8 @@ class FieldSpec:
             params["multiple"] = True
         if self.enum:
             params["enum"] = list(self.enum)
+        for key, value in self.params.items():
+            params.setdefault(key, value)
         source: dict[str, object] = {
             "kind": self.source_kind,
             "table": self.source_table,
@@ -426,6 +430,7 @@ def _indicator_field(spec: IndicatorSpec) -> FieldSpec:
         source_tables=spec.source_tables,
         indicator_type=spec.type,
         source_kind=source_kind,
+        params=dict(spec.params),
     )
 
 

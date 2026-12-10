@@ -98,6 +98,64 @@ test("条件文本：板块枚举与布尔值走人读标签", () => {
   );
 });
 
+test("字段对字段条件：右值取目录 label，系数与振幅上限进文本", () => {
+  const fields = new Map<string, ScreenFieldSpec>([
+    ["close", spec({ name: "close", label: "收盘价", unit: "yuan", type: "money" })],
+    ["ma5", spec({ name: "ma5", label: "5日均线", unit: "yuan", type: "money", ops: ["=", "!=", ">", ">=", "<", "<="] })],
+    ["volume", spec({ name: "volume", label: "成交量", unit: "shares", type: "int" })],
+    ["vol_ma5", spec({ name: "vol_ma5", label: "5日均量", unit: "shares", type: "int" })],
+    ["box_days_20", spec({ name: "box_days_20", label: "20日箱体天数", unit: "days", type: "int", params: { amp_cap: 0.15 } })],
+  ]);
+  const closeSpec = fields.get("close");
+  assert.equal(
+    conditionText(closeSpec, { field: "close", op: ">=", value: 1, expr: "ma5" }, fields),
+    "收盘价 ≥ 5日均线",
+  );
+  assert.equal(
+    conditionText(fields.get("volume"), { field: "volume", op: "<=", value: 0.6, expr: "vol_ma5" }, fields),
+    "成交量 ≤ 5日均量 × 0.6",
+  );
+  assert.equal(
+    conditionText(fields.get("box_days_20"), { field: "box_days_20", op: ">=", value: 3, amp_cap: 0.12 }),
+    "20日箱体天数 ≥ 3 天（振幅上限 12%）",
+  );
+  assert.deepEqual(
+    conditionsToWhere([
+      { field: "close", op: ">=", value: 1, expr: "ma5" },
+      { field: "box_days_20", op: ">=", value: 3, amp_cap: 0.12 },
+    ]),
+    {
+      and: [
+        { field: "close", op: ">=", value: 1, expr: "ma5" },
+        { field: "box_days_20", op: ">=", value: 3, amp_cap: 0.12 },
+      ],
+    },
+  );
+});
+
+test("字段对字段条件校验：算子、系数、振幅上限", () => {
+  const closeSpec = spec({ name: "close", label: "收盘价", unit: "yuan", type: "money" });
+  const boxSpec = spec({ name: "box_days_20", label: "20日箱体天数", type: "int", unit: "days", params: { amp_cap: 0.15 } });
+  assert.equal(conditionIssue(closeSpec, { field: "close", op: ">=", value: 1, expr: "ma5" }), null);
+  assert.match(
+    conditionIssue(closeSpec, { field: "close", op: "between", value: [1, 2], expr: "ma5" }) ?? "",
+    /只支持/,
+  );
+  assert.match(
+    conditionIssue(closeSpec, { field: "close", op: ">=", value: 0, expr: "ma5" }) ?? "",
+    /系数必须大于 0/,
+  );
+  assert.equal(conditionIssue(boxSpec, { field: "box_days_20", op: ">=", value: 3, amp_cap: 0.12 }), null);
+  assert.match(
+    conditionIssue(boxSpec, { field: "box_days_20", op: ">=", value: 3, amp_cap: 1.2 }) ?? "",
+    /0–100%/,
+  );
+  assert.match(
+    conditionIssue(closeSpec, { field: "close", op: ">=", value: 3, amp_cap: 0.12 }) ?? "",
+    /不支持振幅上限/,
+  );
+});
+
 test("where 重建：只保留 field/op/value，AND 包一层", () => {
   const conditions: ScreenCondition[] = [
     { field: "volume_ratio", op: ">=", value: 2, text: "量比大于2" },

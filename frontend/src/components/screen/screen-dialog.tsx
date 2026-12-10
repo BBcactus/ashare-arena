@@ -186,8 +186,8 @@ export function ScreenDialog({
     const query = buildScreenQuery(base, conditions, groupLogic, usesSector ? sectorKind : undefined);
     const title =
       mode === "ask"
-        ? question.trim() || conditions.map((condition) => conditionText(fieldMap.get(condition.field), condition)).join(" · ")
-        : conditions.map((condition) => conditionText(fieldMap.get(condition.field), condition)).join(" · ");
+        ? question.trim() || conditions.map((condition) => conditionText(fieldMap.get(condition.field), condition, fieldMap)).join(" · ")
+        : conditions.map((condition) => conditionText(fieldMap.get(condition.field), condition, fieldMap)).join(" · ");
     onSaved({
       mode,
       title,

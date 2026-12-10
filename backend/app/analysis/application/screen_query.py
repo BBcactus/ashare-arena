@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, time
 from typing import Any, Protocol
@@ -23,6 +24,7 @@ from app.analysis.domain.screen_dsl import (
     evaluate,
     match_condition,
     parse,
+    resolve_operands,
     sort_items,
 )
 from app.analysis.domain.screen_fields import (
@@ -93,8 +95,14 @@ class ScreenMarketPort(Protocol):
         *,
         is_exact_date: bool,
         sector: SectorScope | None = None,
+        box_days_caps: Mapping[str, float] | None = None,
     ) -> ScreenUniverse | None:
-        """装齐当日横截面；当日无任何日线时返回 None。"""
+        """装齐当日横截面；当日无任何日线时返回 None。
+
+        `box_days_caps`：字段名 → 自定义振幅上限。带这个参数时，读适配器要按
+        更长的回看窗口装载日线并在行里写 `override_key(field, cap)` 的值；
+        缺省（None）仍只读物化的默认口径。
+        """
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +193,7 @@ class ScreenQuery:
             resolved,
             is_exact_date=parsed.trade_date is None or parsed.trade_date == resolved,
             sector=_sector_scope(parsed),
+            box_days_caps=_box_days_caps(parsed),
         )
         if universe is None:
             raise _no_data(resolved)
@@ -213,7 +222,11 @@ class ScreenQuery:
         p1_display = tuple(name for name in display if name in WINDOW_FIELD_NAMES)
         lhb_used = tuple(
             name
-            for name in {*display, *(condition.field for condition in parsed.conditions)}
+            for name in {
+                *display,
+                *(condition.field for condition in parsed.conditions),
+                *(condition.rhs.name for condition in parsed.conditions if condition.rhs),
+            }
             if name in LHB_FIELD_NAMES
         )
         snapshot = snapshot_as_of(run.universe.trade_date, KLINE_READY).isoformat()
@@ -249,12 +262,13 @@ class ScreenQuery:
                     "text": leaf.condition.text,
                     "field": leaf.condition.field,
                     "op": leaf.condition.op,
-                    "expected": _out(leaf.condition.value),
-                    "actual": _out(row.get(leaf.condition.field)),
+                    "expected": _out(expected),
+                    "actual": _out(actual),
                     "passed": True,
                 }
                 for leaf in leaves
                 if leaf.result is True
+                for actual, expected in [resolve_operands(leaf.condition, row)]
             ]
             items.append(item)
         return items
@@ -371,13 +385,14 @@ def _near_miss(run: _Run) -> list[dict[str, Any]]:
         if len(failed) != 1 or uncertain:
             continue
         leaf = failed[0]
+        actual, _expected = resolve_operands(leaf.condition, row)
         rows.append(
             {
                 "code": row.get("code"),
                 "name": row.get("name"),
                 "failed_condition": leaf.condition.index,
                 "text": leaf.condition.text,
-                "actual": _out(row.get(leaf.condition.field)),
+                "actual": _out(actual),
             }
         )
     rows.sort(key=lambda item: str(item["code"]))
@@ -420,6 +435,16 @@ def _sector_scope(parsed: ParsedQuery) -> SectorScope | None:
     if not _needs_sector(parsed):
         return None
     return SectorScope(kind=parsed.sector_kind, name=parsed.sector_name)
+
+
+def _box_days_caps(parsed: ParsedQuery) -> dict[str, float] | None:
+    """条件里写了 amp_cap 的字段 → 自定义振幅上限（缺省不传，仍读物化值）。"""
+    caps = {
+        condition.field: condition.amp_cap
+        for condition in parsed.conditions
+        if condition.amp_cap is not None
+    }
+    return caps or None
 
 
 def _indicator_meta(name: str, row: Values, snapshot: str) -> dict[str, Any]:

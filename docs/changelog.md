@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：选股表达缺口 —— `expr` 字段对字段 + `amp_cap` + 中文回显（item 479，2026-12-10）
+
+- **背景**：agent 特朗普的选股能力评估列出三类表达缺口：①写不出「贴近 MA5 / 缩量 ≤ vol_ma5×0.6 / 突破箱顶」（`expr` 占位未实现）；②`box_days_*` 的振幅上限是内部常量 0.15、不能按自定义振幅数；③没有量能离散度字段。回填已就绪（`fact_indicator_daily` 60 交易日 / 33.4 万行，最新 2026-12-09，`vol_mult_20` 当日非空 5575 行），本片只做表达层。
+- **修法**：
+  1. **`expr` = 右值字段引用**（不是自由表达式）：`{"field":"close","op":">=","expr":"ma5"}`、`{"field":"volume","op":"<=","expr":"vol_ma5","value":0.6}`（`value` 是右值系数，缺省 1、必须 > 0）。右值走 `resolve_field` + `FieldSpec` 白名单，只取同一行，不跨行/跨票；算子限 `= != > >= < <=`；右值不存在或非数值 → `screen.invalid_field`，只有 `expr` 没有 `field` → `screen.expr.invalid`。求值新增 `resolve_operands`（`match_condition`、`_items`、`_near_miss` 共用），右值 null 时条件为 null 而非不命中。无 eval、无任意表达式解析。
+  2. **`box_days_{20,60}` 的 `amp_cap`**：条件可带 `amp_cap ∈ (0,1]`（缺省 0.15），与 `expr` 互斥、只允许注册表 `params` 里有 `amp_cap` 的字段。非默认上限**查询时现算**：`ScreenMarketPort.load` 新增 `box_days_caps`，仓储按需把回看窗口从 6 个交易日扩到 `6 + (n+1)`，只用 `kline_daily` 现算、不写回物化表；行键 `box_days_20#amp_cap=0.1` 避免与物化值混用；当日无 bar（停牌）不现算。
+  3. **回显**：条件 `text` 改全中文（`收盘价 ≥ 5日均线`、`成交量 ≤ 5日均量 × 0.6`、`20日箱体天数 ≥ 3（振幅上限 12%）`、`交易板块 属于 [main, gem]`），`screen_result_submit` 的 `conditions[]` 带 `expr`/`amp_cap`，前端 `conditionsToLeaves` 原样带回 `where`。
+  4. **前端**：`ScreenCondition`/`ScreenLeaf` 增 `expr`/`amp_cap`；条件编辑器对 expr 行只读展示「5日均线 × 0.6」并禁用非比较算子，amp_cap 行显示「振幅上限 12%」；放宽建议与结果表格沿用引擎 `text`。
+- **验证**：`ruff check` 改动 11 文件 All checks passed；`mypy` 改动文件 0 新增（4 条既存错误在 `shared/events/application/publish.py:341/342/500`、`identity/application/presence.py:169`）；后端全量 `pytest -m "not env_data" -q`（临时库 `ashare_arena_test`）**6262 passed / 0 failed / 43 skipped**（变基到 origin/develop 后 140.48s 复跑；首轮 6261 passed + 1 failed 是 `test_skill_package` 的 `tools-screen.md` 超 10KB，选股章节压缩后复跑全绿）；`alembic heads` 与测试库 `current` 同为 `20261284_room_message_dedupe`；`scripts/check_docs.py` 0 error 0 warning；前端 `npm test` 404 pass / 0 fail、`npm run typecheck`、`npm run build` 通过。新增用例：expr 命中/空值/非法右值/系数、amp_cap 覆写与边界、仓储按 amp_cap 现算、agent 条件视图保真。
+- **未做 / 已知风险**：
+  - **量能离散度 `vol_std_{n}` / `vol_cv_{n}` 未落地**。定义：`vol_std_{n}` = 扫描日含当日的 n 日成交量总体标准差（`statistics.pstdev`，单位股，`window_stat`/`agg=std`），`vol_cv_{n}` = `vol_std_{n}/vol_ma{n}`（无量纲，判断温和放量 vs 突兀放量）。原因：要进 `fact_indicator_daily` 就得加列 + 迁移 + 回填 60 个交易日，本片约束「新列先 spike 再定」；若只查时现算，必须把每票回看从 6 天拉到 n+1 天（5600 票 × 60 天），会破 P95 预算。空列上线则筛选静默全不命中，故不做半套。
+  - `expr` 右值仅数值型字段：时间/枚举/字符串字段不能当右值；不支持跨行（如 `close > close[5]`）与跨票（如 `close > sector_ma5`）；比例与股数不校验单位，混比会得空结果——由 agent 自己选对字段。
+  - `amp_cap` 现算每票多算一次箱体、回看窗口变长（60 日上限 → 67 个交易日），未跑 `bench_screen.py` 量化 P95 影响；若变慢，后续应把自定义上限做成独立物化族或缓存。
+  - 板块默认仍取「涨幅最高的概念」，多概念股可能被某一冷概念拉低而误杀（S9 的 `sector_kind`/`sector_name` 只能锁定单个板块，逐板块判据留后续片）。
 ### ✅ 已落地：develop 全量红收口（真库竞价快照 / `.env` 污染用例 / `screen_request` 标签 / 会话循环连接池，2026-12-10）
 
 - **背景**：develop 全量 `pytest -m "not env_data"` 在开发库上 5 红（3 条竞价结算真库用例 + 1 条行情时效 + 1 条中文标签）。逐条定位后确认**没有一条是竞价/时段业务回归**——`b63e2523` 的时段闸门、`e545d254` 的主键迁移都正确；红的是「用例假设了空库或默认配置」，另一条是跨文件的事件循环污染。

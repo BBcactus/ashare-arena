@@ -358,6 +358,18 @@ async def test_screen_assembles_real_columns(market_rows: None) -> None:
     assert item["missing"] == []
 
 
+async def test_box_days_amp_cap_recomputed_from_kline(market_rows: None) -> None:
+    """自定义振幅上限按当日日线现算：A 振幅 12.2%（0.10 下不算），B 振幅 6.1%（算）。"""
+    async with session_scope() as session:
+        universe = await SqlScreenMarket(session).load(
+            TODAY, is_exact_date=True, box_days_caps={"box_days_20": 0.10}
+        )
+    assert universe is not None
+    values = {row["code"]: row["box_days_20#amp_cap=0.1"] for row in universe.rows}
+    assert values[A] == 0
+    assert values[B] == 20
+
+
 async def test_st_history_overrides_securities_flag(market_rows: None) -> None:
     async with session_scope() as session:
         result = await ScreenQuery(SqlScreenMarket(session)).execute(

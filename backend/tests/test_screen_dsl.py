@@ -11,6 +11,7 @@ from app.analysis.domain.screen_dsl import (
     MAX_IN_VALUES,
     compare,
     evaluate,
+    match_condition,
     parse,
     sort_items,
 )
@@ -113,9 +114,9 @@ def test_parse_accepts_nested_groups_and_renders_text() -> None:
         }
     )
     assert [c.text for c in parsed.conditions] == [
-        "volume_ratio >= 2",
-        "board in [main, gem]",
-        "is_st = true",
+        "量比 ≥ 2",
+        "交易板块 属于 [main, gem]",
+        "是否 ST = true",
     ]
     assert parsed.used_fields == {"volume_ratio", "board", "is_st"}
     assert parsed.limit == 20 and parsed.offset == 20
@@ -143,17 +144,107 @@ def test_parse_rejects_wrong_value_type() -> None:
     )
 
 
-def test_parse_rejects_expr_in_p0() -> None:
+def test_parse_accepts_field_against_field() -> None:
+    parsed = parse(
+        {
+            "where": {
+                "and": [
+                    {"field": "close", "op": ">=", "expr": "ma5"},
+                    {"field": "volume", "op": "<=", "expr": "vol_ma5", "value": 0.6},
+                ]
+            }
+        }
+    )
+    first, second = parsed.conditions
+    assert (first.field, first.op, first.rhs.name, first.value) == ("close", ">=", "ma5", 1.0)
+    assert first.text == "收盘价 ≥ 5日均线"
+    assert (second.rhs.name, second.value) == ("vol_ma5", 0.6)
+    assert second.text == "成交量 ≤ 5日均量 × 0.6"
+    assert parsed.used_fields == {"close", "ma5", "volume", "vol_ma5"}
+
+
+def test_field_against_field_uses_row_value() -> None:
+    condition = parse({"where": {"field": "close", "op": ">=", "expr": "ma5"}}).conditions[0]
+    assert match_condition(condition, {"close": 10.5, "ma5": 10.0}) is True
+    assert match_condition(condition, {"close": 9.9, "ma5": 10.0}) is False
+    # 右值缺失：无法判定 → None（不是 False，进 missing 而不是静默不命中）
+    assert match_condition(condition, {"close": 10.5, "ma5": None}) is None
+    assert match_condition(condition, {"close": None, "ma5": 10.0}) is None
+
+    shrunk = parse(
+        {"where": {"field": "volume", "op": "<=", "expr": "vol_ma5", "value": 0.6}}
+    ).conditions[0]
+    assert match_condition(shrunk, {"volume": 600.0, "vol_ma5": 1000.0}) is True
+    assert match_condition(shrunk, {"volume": 700.0, "vol_ma5": 1000.0}) is False
+
+
+def test_parse_rejects_expr_as_left_side() -> None:
     assert _error_code({"where": {"expr": "close / prev_close - 1", "op": ">", "value": 0.05}}) == (
         "screen.expr.invalid"
     )
 
 
-def test_parse_rejects_both_field_and_expr() -> None:
+def test_parse_rejects_free_expression_as_rhs() -> None:
+    # expr 是右值字段名，不是自由表达式：允许 field+expr 并存，但右值必须是目录字段。
     payload = {
         "where": {"field": "close", "expr": "close * 2", "op": ">", "value": 1},
     }
-    assert _error_code(payload) == "screen.condition.ambiguous"
+    assert _error_code(payload) == "screen.invalid_field"
+
+
+def test_expr_rejects_unknown_or_non_numeric_field() -> None:
+    unknown = {"where": {"field": "close", "op": ">", "expr": "ma999"}}
+    assert _error_code(unknown) == "screen.invalid_field"
+    non_numeric = {"where": {"field": "close", "op": ">", "expr": "name"}}
+    assert _error_code(non_numeric) == "screen.invalid_field"
+
+
+def test_expr_rejects_unordered_op_and_bad_multiplier() -> None:
+    assert (
+        _error_code({"where": {"field": "close", "op": "between", "expr": "ma5"}})
+        == "screen.invalid_op"
+    )
+    assert (
+        _error_code({"where": {"field": "board", "op": "=", "expr": "industry"}})
+        == "screen.invalid_field"
+    )
+    assert (
+        _error_code({"where": {"field": "volume", "op": "<=", "expr": "vol_ma5", "value": 0}})
+        == "screen.type_mismatch"
+    )
+    assert (
+        _error_code({"where": {"field": "volume", "op": "<=", "expr": "vol_ma5", "value": True}})
+        == "screen.type_mismatch"
+    )
+
+
+def test_box_days_amp_cap_override() -> None:
+    parsed = parse(
+        {"where": {"field": "box_days_20", "op": ">=", "value": 3, "amp_cap": 0.12}}
+    )
+    condition = parsed.conditions[0]
+    assert condition.amp_cap == 0.12
+    assert condition.values_key == "box_days_20#amp_cap=0.12"
+    assert condition.text == "20日箱体天数 ≥ 3（振幅上限 12%）"
+    assert match_condition(condition, {"box_days_20#amp_cap=0.12": 4}) is True
+    # 只认覆写键：物化的默认口径值不能冒充自定义上限的结果
+    assert match_condition(condition, {"box_days_20": 4}) is None
+
+    field = FIELD_BY_NAME["box_days_20"]
+    assert field.to_dict()["params"]["amp_cap"] == 0.15
+
+
+def test_amp_cap_only_on_box_days_and_bounds() -> None:
+    assert (
+        _error_code({"where": {"field": "close", "op": ">", "value": 1, "amp_cap": 0.1}})
+        == "screen.invalid_field"
+    )
+    assert (
+        _error_code({"where": {"field": "box_days_20", "op": ">=", "value": 3, "amp_cap": 0}})
+        == "screen.type_mismatch"
+    )
+    both = {"where": {"field": "box_days_20", "op": ">=", "expr": "ma5", "amp_cap": 0.1}}
+    assert _error_code(both) == "screen.condition.ambiguous"
 
 
 def test_parse_rejects_between_low_above_high() -> None:

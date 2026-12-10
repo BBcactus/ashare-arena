@@ -136,7 +136,7 @@ export function ScreenTab({ mode, agents }: { mode: "ask" | "manual"; agents: My
                 );
                 const title =
                   conditions
-                    .map((condition) => conditionText(fieldMap.get(condition.field), condition))
+                    .map((condition) => conditionText(fieldMap.get(condition.field), condition, fieldMap))
                     .join(" · ") || "手工条件";
                 updateGroup(group.id, { conditions, query, logic, title });
                 setEditingId(null);
@@ -149,7 +149,7 @@ export function ScreenTab({ mode, agents }: { mode: "ask" | "manual"; agents: My
                   key={`${condition.field}-${index}`}
                   className="rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground"
                 >
-                  {conditionText(fieldMap.get(condition.field), condition)}
+                  {conditionText(fieldMap.get(condition.field), condition, fieldMap)}
                 </span>
               ))}
             </div>
