@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #294 增量评审收口（item 89：F-C 水位读取时机与失败语义，2026-12-10）
+
+- **背景**：第二轮增量两路评审 P0/P1/P2=0，只剩同一条 P3（正确性评审 F-B 水位窗口 / 对抗评审 F-C），两条独立复现路径：①水位读在 `stop_listener` **之前**，旧实例软收尾期间的在途心跳同样「严格晚于水位」，新 python 崩溃循环时 `wait_online` + `supervisor_alive` 一起误判成功；②水位请求瞬时失败退化为「首装」口径（任意心跳通过），重装时旧心跳被当新心跳。
+- **修法**：
+  1. 水位改到 `stop_listener` 返回之后、启动新 supervisor 之前读取（`read_baseline_last_seen`）——旧进程已确认退出，之后任何严格晚于水位的心跳只可能来自新实例。
+  2. 重装场景（本机有 `install.json` 或刚才有实例在跑，判定在 stop 之前做）读水位失败必须重试（3 次）；仍失败中止安装，不退化为「任意心跳通过」；只有首装允许空水位。`status_last_seen` / `json_last_seen_at` 改为可区分「服务端确认没有心跳」与「请求/解析失败」。
+  3. sh 级用例两条复现路径各一：a) 旧实例在软收尾窗口落一条在途心跳、新 python 从未心跳 → 必须失败（`supervisor_alive` 同时为 0 活，证明「看进程」会误判）；b) 水位请求瞬时失败 + 旧心跳存在 → 重试取到旧心跳后判失败，持续失败时重装中止、首装空水位不回归。
+- **红→绿**：
+  - 基线 `5b08a624` 旧 SH 真跑探针：路径 a `a_baseline=T0`（在途心跳 T1 越过水位）、`a_online_rc=0`；路径 b `b_baseline=[]`（退化为空水位）、`b_online_rc=0`——两条均假成功。
+  - 修复后：`test_old_heartbeat_during_stop_does_not_mask_crashing_new_python` → `baseline=T1`、`online_rc=1`、`supervisor_rc=0`；`test_watermark_request_failure_on_reinstall_does_not_degrade_to_any_heartbeat` → 重试后 `baseline=T0`、`online_rc=1`，持续失败 `reinstall_rc=1`、首装 `empty=yes` 且首条心跳 `online_rc=0`；模板顺序断言 `stop_listener < read_baseline_last_seen < 启动新 supervisor`。
+- **验证**：`ruff check app tests` All checks passed；全量 `pytest tests -q -rs`（临时库 `ashare_arena_item89d`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6175 passed / 66 skipped / 0 failed**（236.54s）；`scripts.alembic_roundtrip_smoke` 全链 **398 步通过**；`alembic heads` 单头 `20261284_room_message_dedupe`；`check_docs.py` 0 error 0 warning；`check_listener_version_bump` 1.2.12 → 1.2.16 [OK]；`check_changelog_monotonic` 绿（基线 501 段 → 505 段）。
+- **未做 / 已知**：Windows 安装器的 Wait-Online 仍未加 `last_seen_at` 水位（本轮范围外，POSIX 已修）；stop 确认进程退出与状态读取之间仍存在毫秒级的在途请求窗口（按评审口径接受：进程已确认退出，读后到达的旧心跳请求属极小概率）；BusyBox 为降级行为、`ps -ww` 的 macOS 可用性未真机验证；迁移摘掉的多余行 key 不可逆（downgrade 只删索引）。
+
 ### ✅ 已落地：PR #294 增量评审修复（item 89：F-B 同版本重装假成功 + F-A 非字符串 key + P3 可移植性，2026-12-10）
 
 - **背景**：PR #294 经第三轮增量评审（对抗 + 正确性）：P0=0、P1=0、P2=1（F-B）、P3=1（F-A）；上轮 F-1/F-2/F-3/P3-4/P3-6 的主修复均验证成立。本片修 F-B、F-A，并收两条 P3（run.cmd `current.txt` 一致性、BusyBox `ps`/`pgrep` 依赖）。

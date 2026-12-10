@@ -18,6 +18,13 @@
 2. `stop_listener` 在 TERM 后有界等待旧 python 真正退出（默认 30 秒），超时 KILL；
 3. 安装成功要求 `supervisor_alive`：pidfile 存在、pid 存活、命令行是本 run.sh。
 
+增量评审 F-C（水位读取时机与失败语义）：
+
+- 水位在 `stop_listener` **之后**读（旧实例已确认退出，之后的心跳只可能来自新实例；
+  读在 stop 之前时，软收尾期间的在途心跳会越过水位、掩盖新实例的崩溃循环）；
+- 重装场景（有 install.json / 刚才有实例在跑）读水位失败必须重试，仍失败中止安装，
+  不退化为「任意心跳通过」；只有首装允许空水位（「存在心跳」口径）。
+
 本文件两部分：
 
 1. 单元断言：从 `SH` 模板里抽出真实函数，渲染出 run.sh / systemd 单元，断言
@@ -104,6 +111,7 @@ def _write_harness(tmp_path: Path) -> Path:
             "json_last_seen_at",
             "json_heartbeat_after",
             "status_last_seen",
+            "read_baseline_last_seen",
             "wait_online",
         )
     )
@@ -577,11 +585,11 @@ def test_same_version_reinstall_waits_old_soft_wrap_then_succeeds(tmp_path: Path
     try:
         assert _wait_count(root / "fb.count", 1), "旧实例没起来"
         driver = (
-            "baseline=$(status_last_seen)\n"
             't0=$(date +%s)\n'
             "stop_listener\n"
             't1=$(date +%s)\n'
             'if listener_python_alive; then echo "old_python_alive=1"; else echo "old_python_alive=0"; fi\n'
+            'baseline=$(read_baseline_last_seen 1)\n'
             'nohup "$RUN_SCRIPT" >/dev/null 2>&1 &\n'
             'wait_online 1.0.0 "$baseline"; echo "online_rc=$?"\n'
             'supervisor_alive; echo "supervisor_rc=$?"\n'
@@ -694,3 +702,196 @@ def test_stop_listener_kills_when_python_ignores_term(tmp_path: Path) -> None:
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, 9)
+
+
+# ------------------------------------- 水位读取时机与失败语义（增量评审 F-C）
+
+
+def _install_custom_stub(root: Path, text: str) -> None:
+    stub = root / "venv" / "bin" / "python"
+    stub.unlink()
+    stub.write_text(text, encoding="utf-8")
+    stub.chmod(0o755)
+
+
+#: F-C 路径 a：旧实例（第 1 次启动）TERM 后先落一条「在途心跳」（T1）再软收尾 8 秒；
+#: 新实例（第 2 次起）启动即崩（exit 1），永不写心跳。
+ADVANCE_THEN_CRASH_STUB = r'''#!/bin/sh
+write_status() {
+  printf '{"data": {"online": true, "agent_id": "%s", "listener_version": "%s", "last_seen_at": "%s"}}' \
+    "$FC_AGENT_ID" "$FC_VERSION" "$1" > "$FC_STATUS_FILE"
+}
+n=$(cat "$FC_COUNT" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$FC_COUNT"
+if [ "$n" -eq 1 ]; then
+  trap 'write_status "$FC_ADVANCED_SEEN"; sleep 8; exit 0' TERM
+  while :; do sleep 1; done
+else
+  exit 1
+fi
+'''
+
+
+def _flaky_curl_stub(tmp_path: Path) -> Path:
+    """前 N 次调用失败（exit 22）的 curl：模拟水位请求瞬时不可用。"""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl = bin_dir / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        'n=$(cat "$CURL_COUNT" 2>/dev/null || echo 0)\n'
+        "n=$((n + 1))\n"
+        'echo "$n" > "$CURL_COUNT"\n'
+        'if [ "$n" -le "${CURL_FAIL_TIMES:-1}" ]; then exit 22; fi\n'
+        'cat "$CURL_RESPONSE_FILE"\n',
+        encoding="utf-8",
+    )
+    curl.chmod(0o755)
+    return bin_dir
+
+
+def test_do_install_reads_watermark_after_stopping_old_listener() -> None:
+    """F-C：水位必须在 stop_listener 之后、新 supervisor 启动之前读。"""
+    body = _extract_function("do_install")
+    stop_at = body.index("stop_listener")
+    read_at = body.index('read_baseline_last_seen "$reinstall"')
+    assert stop_at < read_at, "水位不能读在 stop 之前（软收尾在途心跳会越过水位）"
+    start_at = min(
+        body.index('nohup "$RUN_SCRIPT"'),
+        body.index('systemctl --user enable --now "$UNIT_NAME"'),
+    )
+    assert read_at < start_at, "水位必须在新 supervisor 启动之前读"
+    assert 'read_baseline_last_seen "$reinstall")" || {' in body, "读水位失败必须中止安装"
+    # 重装判定要在 stop 之前做（stop 之后进程已死，判不出「刚才有实例在跑」）
+    assert body.index("reinstall=1") < stop_at
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX run script")
+def test_old_heartbeat_during_stop_does_not_mask_crashing_new_python(tmp_path: Path) -> None:
+    """F-C 路径 a：旧实例软收尾期间的在途心跳不能让崩溃的新实例假成功。
+
+    旧实现水位读在 stop 之前：在途心跳（T1）「严格晚于水位」（T0），新 python 从未
+    心跳也会被 wait_online 判成功。水位改到 stop 之后读，T1 已计入水位 → 必须失败。
+    """
+    env_file = _write_harness(tmp_path)
+    root = tmp_path / "listener"
+    _install_custom_stub(root, ADVANCE_THEN_CRASH_STUB)
+    bin_dir, status = _curl_stub(tmp_path)
+    status.write_text(_status_json("1.0.0", T0), encoding="utf-8")
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "CURL_RESPONSE_FILE": str(status),
+        "FC_COUNT": str(root / "fc.count"),
+        "FC_STATUS_FILE": str(status),
+        "FC_AGENT_ID": AGENT_ID,
+        "FC_VERSION": "1.0.0",
+        "FC_ADVANCED_SEEN": T1,
+    }
+    old = subprocess.Popen(
+        ["sh", str(root / "run.sh")],
+        env={**os.environ, **env},
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert _wait_count(root / "fc.count", 1), "旧实例没起来"
+        driver = (
+            "stop_listener\n"
+            'baseline=$(read_baseline_last_seen 1); echo "baseline=$baseline"\n'
+            'nohup "$RUN_SCRIPT" >/dev/null 2>&1 &\n'
+            "sleep() { :; }\n"
+            'wait_online 1.0.0 "$baseline"; echo "online_rc=$?"\n'
+            'supervisor_alive; echo "supervisor_rc=$?"'
+        )
+        out = _sh_call(env_file, driver, env=env)
+        assert f"baseline={T1}" in out.stdout, (
+            f"在途心跳必须在 stop 之后计入水位：{out.stdout}{out.stderr}"
+        )
+        assert "online_rc=1" in out.stdout, (
+            f"新 python 从未心跳，旧在途心跳不能让它假成功：{out.stdout}{out.stderr}"
+        )
+        assert "supervisor_rc=0" in out.stdout, (
+            f"崩溃循环里 supervisor 活着——「看进程」口径会误判成功：{out.stdout}{out.stderr}"
+        )
+        assert old.poll() is not None, "旧 supervisor 应已退出"
+    finally:
+        if old.poll() is None:
+            os.killpg(old.pid, 9)
+        _stop(env_file)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX install script")
+def test_watermark_request_failure_on_reinstall_does_not_degrade_to_any_heartbeat(
+    tmp_path: Path,
+) -> None:
+    """F-C 路径 b：重装时水位请求瞬时失败必须重试，不能退化成「任意心跳通过」。
+
+    旧实现读失败输出空串（首装口径）：wait_online 会把旧心跳 T0 当成新心跳 → 假成功。
+    修复后重试取到 T0 作水位；新实例从未心跳时判失败。重试仍失败则中止安装（返回 1）；
+    只有首装允许空水位。
+    """
+    env_file = _write_harness(tmp_path)
+    bin_dir = _flaky_curl_stub(tmp_path)
+    status = tmp_path / "status.json"
+    status.write_text(_status_json("1.0.0", T0), encoding="utf-8")
+    count_file = tmp_path / "curl.count"
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "CURL_RESPONSE_FILE": str(status),
+        "CURL_COUNT": str(count_file),
+        "CURL_FAIL_TIMES": "1",
+    }
+    driver = (
+        'if baseline=$(read_baseline_last_seen 1); then echo "read_rc=0 baseline=$baseline"; '
+        'else echo "read_rc=1"; fi\n'
+        "sleep() { :; }\n"
+        'wait_online 1.0.0 "$baseline"; echo "online_rc=$?"'
+    )
+    out = _sh_call(env_file, driver, env=env)
+    assert "read_rc=0" in out.stdout, f"瞬时失败应重试成功：{out.stdout}{out.stderr}"
+    assert f"baseline={T0}" in out.stdout, (
+        f"重试后水位必须取到旧心跳，而不是退化为空：{out.stdout}{out.stderr}"
+    )
+    assert int(count_file.read_text(encoding="utf-8")) >= 2, "必须发生过重试"
+    assert "online_rc=1" in out.stdout, (
+        f"旧心跳不能让「新实例从未心跳」假成功：{out.stdout}{out.stderr}"
+    )
+
+    # 一直失败：重装必须中止（读水位返回 1），首装才允许空水位
+    count_file.unlink()
+    env["CURL_FAIL_TIMES"] = "99"
+    out = _sh_call(
+        env_file,
+        'if baseline=$(read_baseline_last_seen 1); then echo "reinstall_rc=0"; '
+        'else echo "reinstall_rc=1"; fi\n'
+        'if baseline=$(read_baseline_last_seen 0); then echo "first_install_rc=0 empty=${baseline:-yes}"; '
+        'else echo "first_install_rc=1"; fi',
+        env=env,
+    )
+    assert "reinstall_rc=1" in out.stdout, (
+        f"重装读不到水位必须判安装失败，不能退化为任意心跳：{out.stdout}{out.stderr}"
+    )
+    assert "first_install_rc=0 empty=yes" in out.stdout, (
+        f"首装问不到状态时允许空水位：{out.stdout}{out.stderr}"
+    )
+
+    # 首装瞬时失败 → 空水位；新实例写出新心跳后 wait_online 成功（首装口径不回归）
+    count_file.unlink()
+    env["CURL_FAIL_TIMES"] = "1"
+    status.write_text(_status_json("1.0.0", T0), encoding="utf-8")
+    out = _sh_call(
+        env_file,
+        'if baseline=$(read_baseline_last_seen 0); then echo "first_read_rc=0 empty=${baseline:-yes}"; '
+        'else echo "first_read_rc=1"; fi',
+        env=env,
+    )
+    assert "first_read_rc=0 empty=yes" in out.stdout, f"首装空水位：{out.stdout}{out.stderr}"
+    status.write_text(_status_json("1.0.0", T1), encoding="utf-8")
+    out = _sh_call(
+        env_file,
+        'sleep() { :; }\nwait_online 1.0.0 ""; echo "online_rc=$?"',
+        env=env,
+    )
+    assert "online_rc=0" in out.stdout, f"首条心跳应判成功：{out.stdout}{out.stderr}"

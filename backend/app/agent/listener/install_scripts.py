@@ -611,11 +611,38 @@ remote_version() {
 }
 
 status_last_seen() {
-  # 安装开始前记一次服务端心跳水位（复审 F-B）：同版本重装时旧实例的 online 有
-  # 90 秒 TTL，只看 online+版本无法区分「旧实例还没下线」和「新实例已连上」。
-  # 拿不到（离线 / 从没心跳过）就输出空串，wait_online 按「首次心跳」口径处理。
-  response=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/listener/status" 2>/dev/null) || response=""
+  # 成功时输出服务端记的 last_seen_at（JSON null / 缺字段 → 空串）并返回 0；
+  # 请求或解析失败返回 1——调用方必须能区分「服务端说没有心跳」和「没问到」，
+  # 否则重装时一次瞬时失败会退化成「任意心跳通过」（复审 F-C）。
+  response=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/listener/status" 2>/dev/null) || return 1
   printf '%s' "$response" | json_last_seen_at
+}
+
+read_baseline_last_seen() {
+  # 心跳水位。必须在 stop_listener 返回之后调用（复审 F-C）：旧实例已确认退出，
+  # 之后任何严格晚于水位的心跳只可能来自新实例；反之若水位读在 stop 之前，旧实例
+  # 软收尾期间的在途心跳也会「严格晚于水位」，新 python 崩溃循环会被误判成功。
+  # $1 = 1 表示重装（本机有 install.json 或刚才有实例在跑）：此时服务端可能存着旧
+  # 心跳，读水位失败必须重试，重试仍失败返回 1 由调用方中止安装——不允许退化为
+  # 「任意心跳通过」（旧心跳会被当新心跳）。$1 = 0 首装：问不到也不存在会被误认的
+  # 旧心跳，允许空水位（「存在一条心跳」口径）。
+  reinstall="$1"
+  attempts=0
+  while :; do
+    if baseline_seen=$(status_last_seen); then
+      printf '%s' "$baseline_seen"
+      return 0
+    fi
+    if [ "$reinstall" != "1" ]; then
+      printf '%s' ""
+      return 0
+    fi
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 3 ]; then
+      return 1
+    fi
+    sleep 2
+  done
 }
 
 json_agent_id() {
@@ -641,12 +668,17 @@ except (AttributeError, ValueError):
 }
 
 json_last_seen_at() {
+  # 输出 last_seen_at（JSON null / 缺字段 → 空串）。响应不是合法 status JSON 时
+  # 退出 1，让 status_last_seen 能与「服务端确认没有心跳」区分开（复审 F-C）。
   "$PYTHON" -c 'import json, sys
 try:
     payload = json.load(sys.stdin)
-    print((payload.get("data") or {}).get("last_seen_at") or "")
-except (AttributeError, ValueError):
-    print("")'
+except ValueError:
+    sys.exit(1)
+data = payload.get("data") if isinstance(payload, dict) else None
+if not isinstance(data, dict):
+    sys.exit(1)
+print(data.get("last_seen_at") or "")'
 }
 
 json_heartbeat_after() {
@@ -940,11 +972,21 @@ do_install() {
   section "自启"
   write_key_file
   mkdir -p "$WORK_DIR"
-  # 安装前先记服务端心跳水位（复审 F-B）：旧实例的 online 有 90 秒 TTL，同版本重装时
-  # 光看 online+版本会把旧实例的心跳当成新实例装好了。last_seen_at 是服务端时钟，
-  # 不比较本机时钟。
-  baseline_last_seen="$(status_last_seen)"
+  # 重装判定必须在 stop 之前做：本机有安装记录 / 刚才就有实例在跑，服务端就可能
+  # 存着旧心跳，读水位失败时不能退化为「任意心跳通过」（复审 F-C）。
+  reinstall=0
+  if [ -f "$INSTALL_FILE" ] || [ -f "$SUPERVISOR_PID_FILE" ] || listener_python_alive; then
+    reinstall=1
+  fi
+  # 先停旧实例并确认退出，再读心跳水位（复审 F-C）：旧实例软收尾期间可能再发一次
+  # 心跳，水位若读在 stop 之前，这条在途心跳会「严格晚于水位」，新实例崩溃循环也会
+  # 被 wait_online + supervisor_alive 一起误判成功。stop 之后旧进程已确认退出，之后
+  # 任何严格晚于水位的心跳只可能来自新实例。last_seen_at 是服务端时钟，不比较本机时钟。
   stop_listener
+  baseline_last_seen="$(read_baseline_last_seen "$reinstall")" || {
+    say "读不到服务端心跳水位（重装场景不能退化为「任意心跳通过」，避免把旧心跳当新心跳）；现有 listener 已停止，重跑安装即可。日志：$LOG_FILE" "Red"
+    exit 1
+  }
   write_run_script
   if command -v systemctl >/dev/null 2>&1; then
     mkdir -p "$UNIT_DIR"
