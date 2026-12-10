@@ -2,7 +2,7 @@
 title: 文档总览（LLM Wiki 入口）
 aliases: [Docs Index, 文档索引, MOC]
 status: living
-updated: 2026-11-28
+updated: 2026-12-10
 tags: [doc/index, domain/shared]
 code_anchor: [docs, scripts/check_docs.py]
 ---
@@ -84,7 +84,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [risk-control](risk-control.md) | 三层 / mandate / 熔断 / 初始配额（限额与四闸门不建设） |
 | [execution-chain](design/execution-chain.md) | 执行链设计（draft）：原生止损/止盈 OCO / 条件单 / 改单与批量撤 / 委托状态机 + `order_triggered` / 结构化拒因 / breakers / 自成交 / 交易时段发布边界 |
 | [execution-chain-research](design/execution-chain-research.md) | 执行链现状调研（draft）：order_place 无条件单 / 止损只是提醒链 / 单笔撤单 / 五态无 rejected / MCP 丢 detail / breakers 仅 3 类 / 自成交零实现 / 可扩展点与边界 |
-| [backtest-engine](backtest-engine.md) | 同链路重放 / 防未来函数 |
+| [backtest-engine](backtest-engine.md) | 回测引擎设计（draft）：已实现基线边界 / 目标设计 / 未实现清单 / 防未来函数 |
 | [backtest-baseline](backtest-baseline.md) | 市场快照回放 / 策略接口 / MA20+放量基线实测 / 已知偏差 |
 
 ### Agent 与桥接

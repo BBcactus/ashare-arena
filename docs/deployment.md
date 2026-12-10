@@ -2,7 +2,7 @@
 title: 部署运维
 aliases: [Deployment, 部署]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-10
 tags: [doc/guide, domain/ops]
 code_anchor: []
 ---
@@ -48,7 +48,7 @@ redis:7（队列 wake_queue / 缓存 / 租约）
 >
 > **迁移**：`cd backend && alembic upgrade head`。迁移集中在 `backend/alembic`，URL 由 `alembic/env.py` 从 `settings.database_url` 读（只装 asyncpg，走异步引擎），迁移文件里不出现凭据。两处坑：`alembic.ini` 必须保持纯 ASCII（Windows 中文 locale 是 GBK，非 ASCII 注释会让它 `UnicodeDecodeError`）；新增领域模型后要登记进 `app/shared/infra/db.py` 的 `import_all_models()`，否则 autogenerate 会漏表。
 >
-> **历史数据回填**：仓库不附带历史数据，由本项目自己的采集器从东财回补——`cd backend && python -m scripts.bootstrap_history`（用法与耗时见 `docs/data-bootstrap.md`）。5900 只、3 年约 1–2 小时，可中断可重跑（默认只补 `amount` 的空洞、不覆盖已有 OHLC，见 `docs/data-model.md` 的 `kline_daily.amount`）；日常增量靠每日 15:10 的 `kline-daily` 定时任务。历史导入口径四条要点：主价格存源侧 `raw_*` **不复权原价**、源侧前复权落 `adj_*`（算成 0/负数的行留 NULL，如 600000 2000-01-04 原价 25.57 → 前复权 -2.08）、`volume` 由「手」×100 转「股」、`change_pct` 由百分数 ÷100 转小数。源侧 `hfq_*`（后复权）与 `raw_*` 的日收益对不上，不可信，不用。**已回填结果**：`kline_daily` **18,376,756 行 / 一行不丢**（1990-12-19..2026-11-19，5,926 只，与源库全量一致）、`index_kline` 29,572、`securities` 5,927、`zt_pool` 1,425、`zb_pool` 708、`dt_pool` 592、`sector_daily` 159,541、`auction_daily` 43,671、`news` 15,909（`news` 比勘察时多 32 行是源库仍在实时采集）。已知 gap 保持原样不编数：`adj_*` 为 NULL 共 859,308 行 = 源侧前复权退化成 0/负数 809,153 行 + 最近 9 个交易日（2026-11-09..11-19）源侧没算前复权 50,155 行；`change_pct` 为 NULL 340 行（源侧缺值且原价序列前后差 >50% 疑似除权跳空，或源侧报 >2000% 却与原价序列自相矛盾，共 279 行被判为废数）；另有 45 行保留 >2000% 的极值，是 90 年代无涨跌幅限制的新股上市首日真值；`auction_daily.match_ratio` 少数 >1 是停牌股竞价量超前一交易日全天成交额所致。
+> **历史数据回填**：仓库不附带历史数据，由本项目自己的采集器从东财回补——`cd backend && python -m scripts.bootstrap_history`（用法与耗时见 `docs/data-bootstrap.md`）。5900 只、3 年约 1–2 小时，可中断可重跑（默认只补 `amount` 的空洞、不覆盖已有 OHLC，见 `docs/data-model.md` 的 `kline_daily.amount`）；日常增量靠每日 15:10 的 `kline-daily` 定时任务。历史导入口径四条要点：主价格存源侧 `raw_*` **不复权原价**、源侧前复权落 `adj_*`（算成 0/负数的行留 NULL，如 600000 2000-01-04 原价 25.57 → 前复权 -2.08）、`volume` 由「手」×100 转「股」、`change_pct` 由百分数 ÷100 转小数。源侧 `hfq_*`（后复权）与 `raw_*` 的日收益对不上，不可信，不用。**已回填结果（2026-11-19 历史快照；当前开发库的数据版本见 [backtest-baseline](backtest-baseline.md) §零「数据版本」）**：`kline_daily` **18,376,756 行 / 一行不丢**（1990-12-19..2026-11-19，5,926 只，与源库全量一致）、`index_kline` 29,572、`securities` 5,927、`zt_pool` 1,425、`zb_pool` 708、`dt_pool` 592、`sector_daily` 159,541、`auction_daily` 43,671、`news` 15,909（`news` 比勘察时多 32 行是源库仍在实时采集）。已知 gap 保持原样不编数：`adj_*` 为 NULL 共 859,308 行 = 源侧前复权退化成 0/负数 809,153 行 + 最近 9 个交易日（2026-11-09..11-19）源侧没算前复权 50,155 行；`change_pct` 为 NULL 340 行（源侧缺值且原价序列前后差 >50% 疑似除权跳空，或源侧报 >2000% 却与原价序列自相矛盾，共 279 行被判为废数）；另有 45 行保留 >2000% 的极值，是 90 年代无涨跌幅限制的新股上市首日真值；`auction_daily.match_ratio` 少数 >1 是停牌股竞价量超前一交易日全天成交额所致。
 
 ## 二·补、公网域名与反向代理
 
@@ -123,11 +123,11 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
 | 阶段 | 内容 |
 |---|---|
 | lint | ruff + mypy |
-| test | pytest（unit + integration），回测对拍单独 job |
+| test | pytest（unit + integration），回测对拍单独 job（目标态，尚未接线） |
 | build | docker build 各服务镜像 |
 | deploy | staging 自动、prod 手动审批（双人复核） |
 
-- 回测对拍 job 是**发布闸门**：对拍不过 = 撮合/账务逻辑有回归，禁止部署。
+- 回测对拍 job 是**发布闸门**（目标态，当前 CI 尚未接线，见 [backtest-engine](backtest-engine.md) §九）：对拍不过 = 撮合/账务逻辑有回归，禁止部署。
 
 ## 五、密钥管理
 
@@ -171,6 +171,6 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
 
 1. **dev/staging 永远不开 autoexec**，实盘开关是独立的、有审计的（`agent.autoexec_enabled`，按 agent 改，默认关）。
 2. **单实例进程靠锁保证**，不能靠「我觉得只会起一个」。
-3. **回测对拍是发布闸门**，对拍不过禁止部署。
+3. **回测对拍是发布闸门**（目标态，当前 CI 尚未接线），对拍不过禁止部署。
 4. **raw jsonl 和 PG 一起备份**，可重放的根基不能丢。
 5. **密钥只存 hash、secrets 不入库、owner key 轮换**。

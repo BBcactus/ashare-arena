@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-09
+updated: 2026-12-10
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -137,7 +137,7 @@ PK(code, trade_date)                 -- 时序大表用自然复合主键，见 
 > **为什么主存原价**：前复权价每次分红送转都会整体重算，历史数据会「变」，不可审计不可重放；
 > 而且累计分红多的老票前复权会被算成 0 或负数（600000 2000-01-04：原价 25.57 → 前复权 -2.08）。
 > 所以主列存不复权原价，前复权只作为派生列给回测/长周期指标用；退化行 `adj_*` 落 NULL。
-> 回测取价规则：有 `adj_close` 用 `adj_close`，为 NULL 时该段必须显式降级（写 gap），不许静默拼接。
+> 回测取价规则（目标口径，当前回测基线尚未接入、仍用不复权原价，见 [backtest-baseline](backtest-baseline.md) §五）：有 `adj_close` 用 `adj_close`，为 NULL 时该段必须显式降级（写 gap），不许静默拼接。
 
 > **成交量单位契约（item 181，2026-11-20 事故）**
 > `volume` 全库统一**存「股」**：东财 `f5` 给的是「手」（1 手 = 100 股），所有适配器入库前

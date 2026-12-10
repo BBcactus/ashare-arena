@@ -2,7 +2,7 @@
 title: 主动循环与赛制
 aliases: [Agent Cycle, Arena, 创建订阅唤醒]
 status: stable
-updated: 2026-11-19
+updated: 2026-12-10
 tags: [doc/reference, domain/agent, domain/competition]
 code_anchor: [backend/app/agent]
 ---
@@ -88,7 +88,7 @@ claims:
 as_of: 2026-11-12 15:10
 ```
 
-> reflect 铁律：**用重放链路回顾**（当天 10:30 的视角），不用事后数据马后炮（"我当时就该知道会涨"是无效复盘）。结论落到 `confidence` + `evidence`，供策略进化时引用。
+> reflect 铁律：**用当时可得的视角回顾**，不用事后数据马后炮（"我当时就该知道会涨"是无效复盘）——当前没有可用的重放链路，`schedule.reflect` 的 payload 也不带成绩；平台 15:45 另投 `schedule.trading_review`（成绩包由 `TradingReviewPort` 聚合实盘成交/权益/持仓）。结论落到 `confidence` + `evidence`，供策略进化时引用。
 
 ## 二、策略三件套：Role / Playbook / Plan
 

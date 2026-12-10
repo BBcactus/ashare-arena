@@ -2,7 +2,7 @@
 title: 架构设计
 aliases: [Architecture, 架构]
 status: stable
-updated: 2026-11-25
+updated: 2026-12-10
 tags: [doc/reference, domain/shared]
 code_anchor: [backend/app]
 ---
@@ -162,7 +162,7 @@ Claude Code / Claude Desktop / Codex
         │
   认证中间件 ──► 校验 apikey ──► 解析出 agent ──► 注入请求上下文
         │                                        │
-        └──► 工具：查行情/查持仓/下单/撤单/订阅/回测/读信号  ◄─ 绑定的账户
+        └──► 工具：查行情/查持仓/下单/撤单/订阅/读信号  ◄─ 绑定的账户
 ```
 
 - 认证落在 `identity` 领域：apikey 签发/吊销、agent 注册、配额（限流/成本）。
