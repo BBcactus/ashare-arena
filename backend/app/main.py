@@ -91,6 +91,7 @@ from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.marketdata.api.routes import router as market_router
 from app.marketdata.application.collect_auction import CollectAuction
+from app.marketdata.application.collect_auction_process import CollectAuctionProcess
 from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SECONDS
 from app.marketdata.application.collect_news import CollectNews
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
@@ -161,7 +162,7 @@ from app.shared.infra.db import session_scope
 from app.shared.infra.logging import install_cooldown_summary
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
-from app.shared.kernel.time import is_continuous_trading, now_cn
+from app.shared.kernel.time import is_continuous_trading, is_open_auction, now_cn
 from app.shared.net.loop_errors import install_loop_exception_handler
 from app.strategy.api.routes import router as strategy_router
 from app.strategy.infrastructure.seed import seed_presets
@@ -262,6 +263,39 @@ def register_t1_roll_job(scheduler: DataScheduler, trading, marketdata) -> None:
         return {"results": results}
 
     scheduler.add_daily_job("t1-roll", time(9, 15), _roll_t1_job)
+
+
+def register_auction_process_job(scheduler: DataScheduler, marketdata, settings) -> None:
+    """注册竞价**过程**逐帧采集（S3）：交易日 09:15–09:25，每 `interval_seconds` 一帧。
+
+    闸门放在 `due` 里：窗口外连 DB session 都不开，一天 99% 的 tick 零成本。用例内部
+    还有同一道闸门（手工补采/测试直调时也要生效），不是重复而是两层各自独立成立。
+    抽成模块级函数是为了装配测试能直接断言「jobs 含 auction-process + 时段闸门生效」
+    （沿用 `register_t1_roll_job` 的写法）。
+
+    `auction_process_enabled` 默认 False（先 shadow 观察一周），关掉时**不注册**任务，
+    所以管理端任务列表里也不会出现一个永远 skipped 的条目。
+    """
+
+    async def _collect_auction_process() -> dict:
+        async with session_scope() as session:
+            return (
+                await CollectAuctionProcess(
+                    marketdata.auction_process_source,
+                    SqlSyncRepository(session),
+                    gap_recorder=marketdata.gap_recorder,
+                    max_symbols=settings.auction_process_max_symbols,
+                ).execute()
+            ).to_payload()
+
+    if not settings.auction_process_enabled:
+        return
+    scheduler.add_interval_job(
+        "auction-process",
+        settings.auction_process_interval_seconds,
+        _collect_auction_process,
+        due=lambda moment: is_open_auction(moment) and is_trading_day(moment.date()),
+    )
 
 
 @asynccontextmanager
@@ -822,6 +856,9 @@ async def lifespan(app: FastAPI):
 
     if settings.auction_enabled:
         scheduler.add_daily_job("auction-snapshot", time(9, 25, 5), _collect_auction)
+
+    # 集合竞价**过程**逐帧采集（S3），注册见 `register_auction_process_job`。
+    register_auction_process_job(scheduler, marketdata, settings)
 
     # 09:25 开盘集合竞价结算：把 09:15–09:25 的竞价池委托按开盘价一次性撮合。
     # 排在 auction-snapshot 之后（先落 auction_daily 再做结算，开盘价优先取库里的值）。
