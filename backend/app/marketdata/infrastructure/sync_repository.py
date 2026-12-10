@@ -4167,6 +4167,11 @@ class SqlSyncRepository:
         ]
 
     # ------------------------------------------------------------------ 搜索与指数快照
+    async def stock_name(self, code: str) -> str | None:
+        """单只股票名称（读 `securities` 主数据）；查不到返回 None，不用代码冒充。"""
+        stmt = select(Security.name).where(Security.code == normalize_code(code))
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
     async def search_securities(self, q: str, limit: int = 20) -> list[dict]:
         """代码/名称/全拼/首字母模糊搜索，精确代码与首字母前缀优先。"""
         kw = (q or "").strip().lower()

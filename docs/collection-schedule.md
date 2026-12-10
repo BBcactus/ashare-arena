@@ -53,6 +53,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |
 | 16:36 | `sector-flow-tick-purge` 清理 5 天前的盘中逐只资金流快照（保留期 `SECTOR_FLOW_TICK_RETENTION_DAYS`，默认 5；重跑幂等） | `sector_flow_tick` |
 | 交易日每分钟窗口结束 | `market-minute` 按 Agent 订阅间隔生成，覆盖 09:15–09:25、09:30–11:30、13:00–15:00，按选中的模块共享采集 | `event` / `wake_queue` |
+| 竞价过程 09:15–09:25（交易日，每 `AUCTION_PROCESS_INTERVAL_SECONDS` 默认 20s） | `auction-process` 竞价**逐帧**采集（S2–S3）：闸门放在 `due` 里（`is_open_auction` + 交易日），窗口外连 DB session 都不开；`AUCTION_PROCESS_ENABLED` 默认关，关掉时**不注册**任务（管理端不会出现永远 skipped 的条目）。读侧见 `auction_process_get` / `GET /market/auction/process`，与 09:25 定盘快照 `auction_daily`（`auction_get`）分工 | `auction_frame` |
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
 | 连续竞价每 2 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 逐只快照落库 + 内存聚合） | `sector_flow_tick`（一拍约 5570 行，一天约 67 万行） |
 
