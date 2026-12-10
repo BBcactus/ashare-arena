@@ -2,7 +2,7 @@
 title: 时间语义
 aliases: [Time Semantics, 时间]
 status: stable
-updated: 2026-11-23
+updated: 2026-12-10
 tags: [doc/reference, domain/shared, domain/time]
 code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_days.py]
 ---
@@ -148,9 +148,9 @@ code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_d
 
 给定"2026-11-12 10:30"，能从 **raw 镜像**重建该时刻 agent 看到的**全部**数据。
 
-- raw 镜像不覆盖（每次抓取保留），供回测/复盘/审计共用一条链路。
-- 回测 = 用历史数据 + 时点上下文重放 agent 当时的"视角"。
-- 复盘 = 用重放链路解释 agent 当时为什么这么判断（而不是用事后数据马后炮）。
+- raw 镜像不覆盖（每次抓取保留），目标是供回测/复盘/审计共用一条重放链路（**未实现**）。
+- 回测 = 用历史数据 + 时点上下文重放决策视角：当前策略回测只重建快照所需数据（不复用 raw 镜像），另有贴板排队只读回放脚本；完整视角重建未实现。
+- 复盘 = 用重放链路解释 agent 当时为什么这么判断（而不是用事后数据马后炮）：当前复盘是对实盘成交/权益/持仓的只读聚合（`TradingReviewPort`），不经过回测重放链路；目标态未实现。
 
 ## 5. 落库约定
 

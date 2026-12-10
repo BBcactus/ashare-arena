@@ -2,7 +2,7 @@
 title: 架构设计
 aliases: [Architecture, 架构]
 status: stable
-updated: 2026-11-25
+updated: 2026-12-10
 tags: [doc/reference, domain/shared]
 code_anchor: [backend/app]
 ---

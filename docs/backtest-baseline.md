@@ -21,16 +21,17 @@ code_anchor: [backend/app/strategy/domain/backtest.py, backend/app/strategy/appl
 
 | 已有 | 位置 | 结论 |
 |---|---|---|
-| 回测**引擎设计** | [backtest-engine](backtest-engine.md) | **设计稿（draft）**：同链路重放 / 五档撮合 / Role+Playbook 输入 / 完整评估指标都是目标，大部分未实现；本文是当前唯一可跑的简化实现 |
+| 回测**引擎设计** | [backtest-engine](backtest-engine.md) | **设计稿（draft）**：同链路重放 / 五档撮合 / Role+Playbook 输入 / 完整评估指标都是目标，大部分未实现；策略侧可运行的简化实现是本文，撮合侧另有贴板排队只读回放（见 backtest-engine §三） |
 | 测试规范里的对拍要求 | [testing](testing.md) §四 | 同上，只有要求 |
-| 交易日历 | `app/shared/infra/calendar.py` `TradingCalendar` | **直接复用**（`from_dates` / `shift` / `latest_on_or_before`） |
+| 交易日历 | `app/shared/infra/calendar.py` `TradingCalendar` | **直接复用**（`from_dates` / `shift` / `trade_index_since`） |
 | 涨停价 / 费用 / ST 判定 | `app/shared/kernel/trading_rules.py` | **直接复用**（`limit_prices` / `calc_fee` / `is_st`），不另写一套 |
 | 复权与除权 | `kline_daily` 的 `adj_*` / `hfq_*` 派生列 | **不可用**：窗口内 `adj_close` / `hfq_close` 均 **111,441/111,441 为 NULL（100%）**。回测只用不复权原价（见「已知偏差」） |
-| 打板回测「366 笔 / 胜率 55.7% / 累计 +118% / 盈亏比 1.98」 | 仓库内**找不到** | 全仓 grep 不到 366 / 55.7 / +118% / 1.98，`git log -S` 也没有；该组数字来自**项目前身的一次观测**，本仓库无实现、不可复现，不能当基线。要可复现的数字，跑本文基线：`backend/scripts/backtest_baseline.py`（口径见 §一，实测结果见 §四，运行方式见 §六） |
+| 打板回测「366 笔 / 胜率 55.7% / 累计 +118% / 盈亏比 1.98」 | 仓库内**找不到** | 代码与提交历史里 grep 不到产生这组数字的实现，`git log -S` 也没有；该组数字来自**项目前身的一次观测**，本仓库无实现、不可复现，不能当基线。要可复现的数字，跑本文基线：`backend/scripts/backtest_baseline.py`（口径见 §一，实测结果见 §四，运行方式见 §六） |
 
-结论：**没有可复用的「同链路」回测代码，只有设计稿**。已实现的回测只有本文这条基线：
+结论：**没有可复用的「同链路」回测代码，只有设计稿**。已实现的**策略回测**只有本文这条基线：
 「快照回放 + 策略接口 + 一条 MA20 放量策略」，涨停价、费用、日历这些正确口径接到
-`shared/kernel`，不复制第二份。
+`shared/kernel`，不复制第二份；撮合侧的贴板排队回放另有 `backend/scripts/backtest_limit_queue.py`
+（复用 `plan_order_fills`，不经过订单/风控/账务，不产生策略收益曲线）。
 
 ### 数据版本（2026-12-10 实测，只读 SQL）
 
@@ -46,7 +47,7 @@ code_anchor: [backend/app/strategy/domain/backtest.py, backend/app/strategy/appl
 | `index_kline` | 67,285 | 1990-12-19 .. 2026-12-09 | 仅用于交易日历 |
 
 - 2026-11-20 全市场 5,572 只票：Σ`volume` = **107,678,575,700 股**，Σ`amount` = 1,431,124,262,541.29 元——正常量级；旧版本记录的事故值 1.08e9 股在当前库**不存在**，本次窗口 `unreliable_volume` 为 0。
-- 当前脚本**没有**数据覆盖率 preflight（不要声称有）：覆盖不足时只逐日写 gap，且只有 `zt_pool` / `emotion_daily` 写（`sector_daily` / universe / 执行价缺失不写）。缺口未补齐前，结果只能当「管道连通性证明」，**不可当尺子**。
+- 当前脚本**没有**数据覆盖率 preflight（不要声称有）：覆盖不足时只逐日写 gap，缺失类只有 `zt_pool` / `emotion_daily` 写（`sector_daily` / universe / 执行价缺失不写；量能异常另写独立 gap）。缺口未补齐前，结果只能当「管道连通性证明」，**不可当尺子**。
 
 ## 一、分层与职责
 
@@ -73,7 +74,7 @@ app/strategy/domain/backtest.py          Bar / MarketSnapshot / Strategy / Ma20V
 | `universe` | `securities` | 全市场代码 → **当前**名称（涨停幅度与 ST 判定要用） |
 | `zt_pool` | `zt_pool` | T 日 15:05 后最终口径（连板高度 `limit_days` 直接取自这里） |
 | `emotion` | `emotion_daily` | T 日收盘后计算（涨停/炸板/跌停家数、连板高度、情绪） |
-| `sectors` | `sector_daily`（`kind='industry'`） | 按成交额份额取前 10 个一级行业 |
+| `sectors` | `sector_daily`（`kind='industry'`） | 按成交额份额取前 10 个行业板块（不筛层级） |
 | `unreliable_volume` | 由 `bars` 派生 | VWAP 偏离前 5 日中位数 5 倍以上的票 |
 | `gaps` | 由缺失派生 | 涨停池/情绪缺失、量能口径异常，**逐条写清，不填 0**；板块/universe/执行价缺失**不写**（已知缺口） |
 
@@ -109,8 +110,8 @@ app/strategy/domain/backtest.py          Bar / MarketSnapshot / Strategy / Ma20V
 - `test_snapshot_rejects_unordered_bars`：倒序序列 → `InvalidArgument`；
 - `test_validate_rejects_future_date`：喂晚于行情最后一天的日期 → `FutureDataError`；
 - `test_validate_rejects_non_trading_day` / `test_validate_rejects_empty_calendar`；
-- `test_strategy_signature_only_takes_snapshot`：`inspect.signature` 断言参数恰好是 `["self", "snapshot"]`
-  ——**以后谁给策略加个 `session` 或 `opens` 参数，这条会红**。
+- `test_strategy_signature_only_takes_snapshot`：`inspect.signature` 断言**基线策略** `Ma20VolumeBreakout.select` 的参数恰好是 `["self", "snapshot"]`
+  ——以后谁给基线策略加 `session` 或 `opens` 参数，这条会红；新增策略需在 §七 第 4 条自行补同样的签名测试。
 
 ## 四、基线：站上 MA20 + 放量
 
@@ -149,7 +150,7 @@ OHLCV + 涨停价，任何一天都能算、结论可逐笔人工核对；打板
 11-12 +0.53, 11-13 −6.43, 11-16 −3.51, 11-17 −1.62, 11-18 −2.04, 11-19 +2.90, 11-20 +6.45,
 11-23 −3.54, 11-24 +2.46`（%）。
 
-跳过 **0 条**（`skips={}`）。数据缺口 **40 条**（20 个交易日 × 涨停池/情绪各 1 条，§零）。
+跳过 **0 条**（`skips={}`；跳过原因包括停牌、成交价非正、T+1 开盘涨停、窗口末端无法结算，本次均为 0）。数据缺口 **40 条**（20 个交易日 × 涨停池/情绪各 1 条，§零）。
 `--start/--end` 只约束**信号日**：本次结算卖出最晚到 2026-11-26，落在信号窗口之外。
 
 ### 怎么读这个数字
@@ -180,7 +181,7 @@ agent 自设规则，也不模拟滑点、成交量占比、五档排队与跌�
   不在池里，历史截面缺「后来退市」的样本。
 - 名称/ST 用**当前**快照回放历史（名称 lookahead）：2026 年才戴帽的票会被当 ST 剔除，
   当时是 ST、现在摘帽的票会按正常票参与，ST 过滤与涨跌幅都会错判。
-- 基准是全市场等权、未扣费，比策略口径乐观约 0.1%，因此「日均超额 −0.25%」对策略偏**有利**。
+- 基准是全市场等权、未扣费，且会剔除 T+2 无开盘价（停牌/退市）的票——基准自身也有幸存者偏差；未扣费又比策略口径乐观约 0.1%，因此「日均超额 −0.25%」对策略偏**有利**。
 
 **偏悲观 / 口径偏差（结果可能被低估）**
 
@@ -201,6 +202,8 @@ agent 自设规则，也不模拟滑点、成交量占比、五档排队与跌�
   （已知缺口，[backtest-engine](backtest-engine.md) §九）。
 - 2026-11-20 的成交量：当前库 Σ`volume` = 1.0768e11 股（正常量级），旧版文档记录的
   1.08e9 股事故值已不存在；本次窗口无 `unreliable_volume`。
+- **量能异常检测有盲区**：基线取前 5 个交易日 VWAP 中位数，连续 ≥4 天同向异常会污染基线，
+  当天不再被标记 `unreliable_volume`（审计 P2-5，当前未修）。
 - **没有覆盖率 preflight**：覆盖不足时只逐日写 gap，结果不可当尺子。
 
 ## 六、怎么跑
@@ -260,10 +263,10 @@ class MyStrategy:
 
 与 [backtest-engine](backtest-engine.md) §九 是**同一份缺口清单**，不维护两套。与基线直接相关的：
 
-- 五档快照撮合、滑点、成交量占比、涨跌停封单/排队模拟；
+- 策略回测接五档撮合、滑点、成交量占比（撮合侧贴板排队/封单已有只读回放 `backtest_limit_queue.py`，但策略回测未消费其结果）；
 - 除权修正（等 `adj_*` 列回补完整后接上复权价）；
 - 组合层：仓位 / 资金曲线 / 多策略并行 / 样本外分段；
-- 回放与「实盘同链路」的对拍（现在只对拍了规则口径，没对拍撮合）；
+- 回测与实盘同链路的对拍：规则是同一份 `shared/kernel` 代码 + 黄金值单测，不是两套实现对拍；撮合侧只有 `backtest_limit_queue.py` 的排队模型只读回放，没有「回测 vs 实盘成交」对拍；
 - 接入 MCP 工具与前端页面（本次刻意不做，先脚本）；
 - Role（mandate）+ Playbook（`sizing_pct` / `stop_loss_pct` / `take_profit_pct` / `entry_window` / `exit`）
   作为回测输入，任意 Playbook 可回测；
@@ -271,3 +274,4 @@ class MyStrategy:
 - 年化 / 夏普 / 盈亏比 / 爆仓率 / 样本内外指标；
 - 数据覆盖率 preflight；`sector_daily` / universe / 执行价缺失也写 gap；
 - 历史 as-of 证券主数据（名称 / ST / 上市状态）与按日期生效的涨跌停、费用规则。
+- 量能异常检测盲区：基线取前 5 日中位数，连续 ≥4 天同向异常会污染基线导致漏检（审计 P2-5）；需加长基线/横截面校验。
