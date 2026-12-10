@@ -31,6 +31,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy import func, select, text
 
+from app.core.config import Settings
 from app.marketdata.infrastructure.models import Security as SecurityRow
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict
@@ -75,6 +76,13 @@ AFTER_CLOSE = datetime(2026, 11, 19, 15, 1, tzinfo=CN_TZ)
 SATURDAY = datetime(2026, 11, 21, 10, 0, tzinfo=CN_TZ)
 #: 100 股 @10.00 的冻结 = 1000.00 + 最低佣金 5.00 + 过户费 0.01
 FROZEN = Decimal("1005.01")
+#: 竞价结算用例专用交易日：`auction_daily` 只存当日采集快照（真库 2026-11-09 起），
+#: 用 2026-11-19 会命中真库真实快照（600000=10.72），10.00 的买限价不跨越开盘价、
+#: 委托不会在 09:25 被作废，用例只在空测试库上绿。2010-11-18 是周四且在
+#: holidays.json（2025–2027）之外，按交易日历是交易日。
+AUCTION_DAY = date(2010, 11, 18)
+ARCHIVED_PLACE_NOW = datetime(2010, 11, 18, 9, 16, tzinfo=CN_TZ)
+ARCHIVED_SETTLE_NOW = datetime(2010, 11, 18, 9, 25, 10, tzinfo=CN_TZ)
 
 
 # ---------------------------------------------------------------- 种子 / 清理
@@ -210,6 +218,7 @@ async def _cleanup(
     principal_id: UUID,
     *,
     security_inserted: bool,
+    settlement_trade_date: date = TODAY,
 ) -> None:
     async with session_scope() as session:
         for table in (
@@ -248,9 +257,13 @@ async def _cleanup(
         )
         # 竞价结算台账（唯一键 trade_date+code）与测试 principal 也要清，
         # 否则同一临时库重跑会命中「已结算」短路、principal 行残留。
+        # 只清本用例交易日：真库里同一代码可能有真实结算台账，按 code 全删会误伤。
         await session.execute(
-            text("delete from oms_auction_settlement where code = :code"),
-            {"code": CODE},
+            text(
+                "delete from oms_auction_settlement"
+                " where code = :code and trade_date = :d"
+            ),
+            {"code": CODE, "d": settlement_trade_date},
         )
         await session.execute(
             text("delete from principal where id = :pid"), {"pid": principal_id}
@@ -291,12 +304,13 @@ async def _place(
     *,
     now: datetime = NOW,
     market: FakeMarket | None = None,
+    settings: Settings | None = None,
 ):
     async with session_scope() as session:
         return await place_order(
             SqlTradingRepository(session),
             market or FakeMarket(_quote(), _book()),
-            _settings(),
+            settings or _settings(),
             PlaceOrderCommand(code=CODE, side="buy", price=Decimal("10.00"), qty=100),
             principal_id=principal_id,
             now=now,
@@ -547,8 +561,8 @@ async def test_auction_settle_skips_archived_account() -> None:
     security_inserted = await _seed_security()
     account_id = await _seed_account(principal_id)
     try:
-        market = FakeMarket(replace(_quote(), as_of=AUCTION_UNLOCK), _book())
-        placed = await _place(principal_id, now=AUCTION_UNLOCK, market=market)
+        market = FakeMarket(replace(_quote(), as_of=ARCHIVED_PLACE_NOW), _book())
+        placed = await _place(principal_id, now=ARCHIVED_PLACE_NOW, market=market)
         assert placed.ok, placed
         order_id = placed.fact["id"]
         assert placed.fact["auction_pending"] is True
@@ -563,9 +577,9 @@ async def test_auction_settle_skips_archived_account() -> None:
         async with session_scope() as session:
             summary = await SettleOpenAuction(
                 SqlTradingRepository(session),
-                _AuctionMarket(Decimal("10.00"), AUCTION_SETTLE),
+                _AuctionMarket(Decimal("10.00"), ARCHIVED_SETTLE_NOW),
                 _settings(),
-            ).execute(now=AUCTION_SETTLE)
+            ).execute(now=ARCHIVED_SETTLE_NOW)
 
         assert summary.filled_orders == 0
         assert summary.skipped == 1
@@ -590,7 +604,7 @@ async def test_auction_settle_skips_archived_account() -> None:
                         "auction_price from oms_auction_settlement "
                         "where trade_date = :d and code = :code"
                     ),
-                    {"d": TODAY, "code": CODE},
+                    {"d": AUCTION_DAY, "code": CODE},
                 )
             ).one_or_none()
             settled_event = (
@@ -614,7 +628,12 @@ async def test_auction_settle_skips_archived_account() -> None:
         assert settled_event["filled_orders"] == 0
         assert settled_event["code"] == CODE
     finally:
-        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+        await _cleanup(
+            account_id,
+            principal_id,
+            security_inserted=security_inserted,
+            settlement_trade_date=AUCTION_DAY,
+        )
 
 
 # ---------------------------------------------------------------- P1-3 交易窗口闸门
@@ -693,8 +712,14 @@ async def test_place_in_continuous_session_rejects_stale_quote() -> None:
         market = FakeMarket(
             replace(_quote(), as_of=NOW - timedelta(minutes=5)), _book()
         )
+        # `_settings()` 会读部署 `.env`：本地开发常把 RISK_QUOTE_MAX_AGE_SECONDS 放宽到
+        # 数小时（模拟盘要能拿隔夜行情下单），那样 5 分钟前的行情按配置就不算过期，
+        # 本用例在开发库上假红、在 CI 默认值下假绿。这里钉住默认 60s 口径。
+        settings = _settings().model_copy(
+            update={"risk_quote_max_age_seconds": 60.0}
+        )
         with pytest.raises(Conflict) as exc:
-            await _place(principal_id, now=NOW, market=market)
+            await _place(principal_id, now=NOW, market=market, settings=settings)
         assert exc.value.code == "quote.stale"
         account = await _account_row(account_id)
         assert account.frozen_cash == Decimal("0.00")

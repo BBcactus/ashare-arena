@@ -38,10 +38,15 @@ from tests.test_trading_order_flow import FakeMarket, _book, _quote, _settings
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 CODE = "600000"
-TODAY = date(2026, 11, 19)
-AUCTION_PLACE_NOW = datetime(2026, 11, 19, 9, 16, 0, tzinfo=CN_TZ)
-AUCTION_QUOTE_AS_OF = datetime(2026, 11, 19, 9, 24, 30, tzinfo=CN_TZ)
-AUCTION_SETTLE_NOW = datetime(2026, 11, 19, 9, 25, 10, tzinfo=CN_TZ)
+#: 本用例验的是「`auction_daily` 没有该日快照时用 live quote 兜底」这条路径。
+#: `auction_daily` 是当日采集快照表（真库范围 2026-11-09 起），所以必须用采集
+#: 范围之外的交易日：用 2026-11-19 会命中真库真实快照（600000=10.72），注入的
+#: 10.00 限价买不到，用例在开发库上假红、在空测试库上假绿。2010-11-18 是周四，
+#: 不在 `holidays.json`（2025–2027）里，按交易日历是交易日。
+TODAY = date(2010, 11, 18)
+AUCTION_PLACE_NOW = datetime(2010, 11, 18, 9, 16, 0, tzinfo=CN_TZ)
+AUCTION_QUOTE_AS_OF = datetime(2010, 11, 18, 9, 24, 30, tzinfo=CN_TZ)
+AUCTION_SETTLE_NOW = datetime(2010, 11, 18, 9, 25, 10, tzinfo=CN_TZ)
 
 
 class _AuctionMarket(FakeMarket):
@@ -124,4 +129,4 @@ async def test_auction_settle_lands_trade_and_settlement_row() -> None:
             assert events[0].payload["filled_orders"] == 1
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
-        await _cleanup_settlements((CODE,))
+        await _cleanup_settlements((CODE,), trade_date=TODAY)

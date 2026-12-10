@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：develop 全量红收口（真库竞价快照 / `.env` 污染用例 / `screen_request` 标签 / 会话循环连接池，2026-12-10）
+
+- **背景**：develop 全量 `pytest -m "not env_data"` 在开发库上 5 红（3 条竞价结算真库用例 + 1 条行情时效 + 1 条中文标签）。逐条定位后确认**没有一条是竞价/时段业务回归**——`b63e2523` 的时段闸门、`e545d254` 的主键迁移都正确；红的是「用例假设了空库或默认配置」，另一条是跨文件的事件循环污染。
+- **根因与修法**：
+  1. **竞价结算 3 例**（`tests/test_trading_auction_settlement_db.py::test_auction_settle_lands_trade_and_settlement_row`、`tests/test_trading_order_atomicity_db.py::test_auction_settle_second_order_rereads_account_under_lock`、`tests/test_trading_p1_item88_db.py::test_auction_settle_skips_archived_account`）：`SettleOpenAuction._resolve_open_price` 优先读 `auction_daily`（生产语义），开发库对 2026-11-19 的 600000 有真实快照 `10.720`，用例注入的 10.00 买限价不跨越开盘价 → `filled_orders=0, skipped=1`。用例日期改到 **2010-11-18**（周四、`auction_daily` 无行、`holidays.json` 2025–2027 之外按交易日历仍是交易日），回到 quote 兜底路径；台账清理改为按 `(trade_date, code)` 精确删，不再误删同代码的真实台账。不动真库数据、不 skip。
+  2. **行情时效**（`tests/test_trading_p1_item88_db.py::test_place_in_continuous_session_rejects_stale_quote`）：`Settings` 用 `env_file=".env"`，主 checkout 的开发 `.env` 把 `RISK_QUOTE_MAX_AGE_SECONDS` 放宽到 43200（12h，模拟盘要能用隔夜行情下单），5 分钟前的行情按配置就不算过期，于是该用例只在空 `backend/.env` 的 worktree 绿。用例改为 `model_copy(update={"risk_quote_max_age_seconds": 60.0})` 钉住默认口径——放宽是产品可调项，用例守的是「默认 60s 下连续竞价拒绝旧行情」。
+  3. **中文标签**（`tests/test_labels_inventory.py::test_event_subject_labels_cover_real_database`）：`app/agent/application/screen_requests.py` 发 `agent.screen_result` 时 `subject_type="screen_request"`，前端 `EVENT_SUBJECT_LABEL` 没有这个值；真库当时恰好有该行就红、清掉后「单跑转绿」正是抖动的来源。补进 `frontend/src/lib/labels.ts` 的 `EventSubjectType` 与 `EVENT_SUBJECT_LABEL`（「选股请求」）。
+  4. **全量里新暴露的第 6 红**（`tests/test_token_budget_admin_db.py::test_agent_cost_view_shows_measured_unmeasured_and_remaining` setup `RuntimeError: Event loop is closed`）：`tests/test_sync_source_ports.py::test_container_exposes_unwrapped_source_ports` 是同步用例却用 `asyncio.run` 跑 `container.start()`，其中 `_load_health()` 经 `session_scope()` 在临时循环里建连、循环关闭后连接退回**全局连接池**；后面的真库用例在会话循环里取出这个死连接就炸。改成 `async def`（会话循环），与 `pyproject.toml` 的「测试统一会话循环」约定一致。
+- **验证**（真实退出码，worktree 用主 checkout 的 venv，`DATABASE_URL` 取主 checkout `.env`）：`pytest -m "not env_data" -q` → **6265 passed / 29 skipped / 0 failed / 0 error**（156.11s，日志 `backend/full_pytest.log`）；`ruff check app tests` → All checks passed；前端 `npm run typecheck` 与 `npm run build` 通过；`alembic current == heads == 20261284_room_message_dedupe`；`scripts/check_docs.py` 0 error 0 warning；`scripts.check_changelog_monotonic` 通过。红→绿对照：修复前同一条命令 `3 failed + 4 errors`（`test_room_dedupe_race_db` 四例因共享开发库缺 `ux_chat_room_message_dedupe` 先报缺口，跑一次 `alembic upgrade head` 后消失）；`test_sync_source_ports.py + test_token_budget_admin_db.py` 组合修复前 `1 error`、修复后 `16 passed`。
+- **未做 / 已知**：共享开发库要先 `alembic upgrade head`（head 已到 `20261284_room_message_dedupe`），否则 `test_room_dedupe_race_db.py` 四例会报缺索引——环境前置，不是代码问题；`_settings()` 仍会读 `.env`，其它可能被 `.env` 改写的阈值（如 `auction_quote_max_age_seconds`）暂无用例覆盖，将来若被放宽需同样钉住；本轮未改任何业务代码（`git diff` 只有 4 个测试文件 + 1 个前端标签文件 + 本文档）。
+
 ### ✅ 已落地：PR #294 增量评审收口（item 89：F-C 水位读取时机与失败语义，2026-12-10）
 
 - **背景**：第二轮增量两路评审 P0/P1/P2=0，只剩同一条 P3（正确性评审 F-B 水位窗口 / 对抗评审 F-C），两条独立复现路径：①水位读在 `stop_listener` **之前**，旧实例软收尾期间的在途心跳同样「严格晚于水位」，新 python 崩溃循环时 `wait_online` + `supervisor_alive` 一起误判成功；②水位请求瞬时失败退化为「首装」口径（任意心跳通过），重装时旧心跳被当新心跳。
