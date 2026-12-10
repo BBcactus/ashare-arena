@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S4 竞价过程帧保留策略 + `auction_process` gap 数据点可见（2026-12-10）
+
+- **背景**：`docs/design/auction-process-capture.md` §4.5 与 §6 的 S4 行。`auction_frame` 一天约 30 帧 × 5500 只 ≈ 16.5 万行、25–40MB，不清理按 ≈10GB/年 线性膨胀；设计稿定「保留 30 个交易日 ≈1.2GB 峰值」。S3（626c3897）已写 `market_data_gap(data_point="auction_process")`，本片只补清理与可见性，**不动 S3 采集、不动 `auction_daily` 链路、未 bump listener**（没改 `app/agent/listener/**`）。
+- **清理**：新增 `marketdata/application/purge_auction_frames.py` `PurgeAuctionFrames.execute(*, today=None)`，口径与 `intraday-purge` / `sector-flow-tick-purge` 完全一致——`cutoff = (today or trade_date_of(now_cn())) - timedelta(days=retention_days)`，`delete_auction_frames_before(cutoff)` 只删 `trade_date < cutoff`，边界日保留；返回 `{retention_days, cutoff, deleted}` 供调度器写 `task_run`。不捕异常、`CancelledError` 继续抛（调度器靠它记 error）。`retention_days < 1` 直接 `ValueError`（否则会把当天帧也删掉）。
+- **为什么是自然日不是交易日**：设计稿 §4.5 原文就是「`trade_date < today - 30` 幂等」，与两个既有 purge 用例同口径；30 自然日 ≈20 个交易日，要严格按 30 交易日保留把 `AUCTION_FRAME_RETENTION_DAYS` 调到 42 即可，代码不改。这是**已知偏差，不是疏忽**，两种口径都在 `data-model.md` 与 `collection-schedule.md` 写清。
+- **注册**：`main.py` 新增 `auction-frame-purge` @ **04:12**（紧跟 04:10 的 `agent-context-cleanup`，放在同一段盘前清理窗口里、与 04:20 的 `gap-purge` 错开，避开采集与盘中）。配置项 `config.auction_frame_retention_days=30`，紧邻 `auction_process_*` 三项。端口/仓储：`SyncRepository.delete_auction_frames_before(cutoff)`（`ports.py`）+ `SqlSyncRepository` 实现（`delete(AuctionFrameRow).where(...trade_date < cutoff)` + rowcount）+ `TemplateAdapter` stub（`test_datasource_registry` 要求 Port 每个方法在 template 有占位，漏了会红）。
+- **gap 可见性（结论：零改动）**：`market_data_gap` 是通用 `(trade_date, data_point, code, source)` 表，没有数据点白名单，S3 写的 `auction_process` 行天然落进 `SqlDataHealthRepository.open_source_gaps()`；`admin_datasource_routes.admin_source_gaps(data_point=...)` 只是后置过滤 `row["data_point"]`。`grep -rn "data_point" frontend/src` 只有 `admin-api.ts` 的类型/query 拼装与 `AdminDataHealthPage.tsx` 的直接渲染，**没有硬编码数据点下拉枚举**，所以本片前端一行未改。
+- **验证**：`tests/test_purge_auction_frames.py` 5 条（默认 30 天、边界日保留 / 更早删除、重跑删 0 行且照常 commit、`CancelledError` 传播且不 commit、`retention_days=0` 抛 `ValueError`）；`tests/test_admin_data_health.py::test_auction_process_gap_is_visible_and_filterable` 1 条——SQLite 里同时写 `auction_process`（整帧失败形状，空 code/source）与 `index` 两条未解决 gap，`open_source_gaps` 两条都在，直接调路由体后 `data_point="auction_process"` 只剩该条。全量 `pytest -m "not env_data"` → **6220 passed / 29 skipped**；`ruff check`（改动 6 文件）0；`mypy` 新增两文件 0 err；`alembic current == heads`（本片无新迁移）；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` OK。
+- **未做 / 风险**：① 长期摘要表 `auction_frame_daily`（设计稿 S6/P2）没建，30 天前的竞价过程**删掉就没了**，只剩 `auction_daily` 的 09:25 定盘点——要复盘更早的竞价过程得先上 S6；② 清理按自然日回推，30 自然日实际只留 ≈20 个交易日（见上，可配）；③ 除单测外只在**测试库**真跑过一次同一条 SQL（插 3 行：70 天前 / 正好 30 天前 / 今天 → 删 1 行、边界日与今天保留，重跑删 0 行），**未在生产库上跑过**（首次上线后看 `task_run` 的 `deleted` 是否为预期量级）；④ 全量跑时 `tests/test_upstream_ratelimit.py::test_concurrent_50_requests_capped_at_configured_rate` 曾失败一次（并发限速计时抖动），单独复跑与随后全量均绿，与本片无关。
+
 ### ✅ 已落地：S3 竞价过程采集用例 + interval job + 配置项（默认关闭，2026-12-10）
 
 - **背景**：`docs/design/auction-process-capture.md` §6 的 S3 行；S1 的 `auction_frame` 表（迁移 `20261281`）与 S2 的源端口/新浪+腾讯适配器已就绪，本片只把采集接进调度。**现有 `CollectAuction`（09:25–09:31 快照）一行未动**，两张表两个时点并存：`auction_daily` 只有 09:25 一个点，`auction_frame` 记 09:15–09:25 的逐帧虚拟匹配状态。

@@ -30,8 +30,8 @@ from app.identity.api import admin_deps
 from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.kernel.errors import Forbidden, Unauthorized
-from app.shared.kernel.time import CN_TZ
-from app.system.api import admin_data_health_routes
+from app.shared.kernel.time import CN_TZ, now_cn
+from app.system.api import admin_data_health_routes, admin_datasource_routes
 from app.system.application.data_health import GetDataHealth
 from app.system.domain.data_health import (
     DAY_DROP_RATIO,
@@ -1004,6 +1004,59 @@ async def test_open_source_gaps_looks_back_recent_trading_days(db):
     assert any("采集缺口" in item.message for item in report.anomalies)
     by_point = {g.data_point: g for g in report.source_gaps}
     assert by_point["index"].attempts == 2
+
+
+async def test_auction_process_gap_is_visible_and_filterable(db):
+    """S4：`auction_process` 不需要额外注册数据点枚举——写进 gap 表就能在管理端看到。
+
+    覆盖 `GET /admin/datasources/gaps?data_point=auction_process` 的两段：
+    仓储 `open_source_gaps` 原样返回该点，路由按 `data_point` 过滤后只剩该点。
+    """
+    metadata, session = db
+    gap = metadata.tables["market_data_gap"]
+    today = now_cn().date()
+    at = datetime.now(CN_TZ)
+    session.execute(
+        gap.insert(),
+        [
+            # 整帧失败写下的缺口（S3 `CollectAuctionProcess._record_gap` 的形状）→ 报
+            {"trade_date": today, "data_point": "auction_process", "code": "",
+             "source": "", "error_type": "timeout", "attempts": 2,
+             "first_seen_at": at, "last_seen_at": at, "resolved_at": None},
+            # 同时存在别家缺口，验证过滤只留下 auction_process
+            {"trade_date": today, "data_point": "index", "code": "sh",
+             "source": "eastmoney", "error_type": "empty", "attempts": 1,
+             "first_seen_at": at, "last_seen_at": at, "resolved_at": None},
+        ],
+    )
+    session.commit()
+
+    store = SqlDataHealthRepository(_SyncSession(session))
+    gaps = await store.open_source_gaps(since=today - timedelta(days=7), until=today)
+    assert {(g.data_point, g.error_type) for g in gaps} == {
+        ("auction_process", "timeout"),
+        ("index", "empty"),
+    }
+
+    payload = await admin_datasource_routes.admin_source_gaps(
+        _admin=None,  # type: ignore[arg-type]  # 路由体不读管理员对象，只做会话与过滤
+        session=_SyncSession(session),  # type: ignore[arg-type]
+        data_point="auction_process",
+    )
+
+    assert payload["data"]["count"] == 1
+    assert payload["data"]["gaps"] == [
+        {
+            "trade_date": today.isoformat(),
+            "data_point": "auction_process",
+            "code": "",
+            "source": "",
+            "error_type": "timeout",
+            "attempts": 2,
+            "first_seen_at": payload["data"]["gaps"][0]["first_seen_at"],
+            "last_seen_at": payload["data"]["gaps"][0]["last_seen_at"],
+        }
+    ]
 
 
 # ---------------------------------------------------------------------------

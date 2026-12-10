@@ -228,6 +228,10 @@ class Settings(BaseSettings):
     # 0 = 全市场（源适配器按 `securities.status='active'` 自解析）；>0 只采前 N 只，
     # 仅用于限流调试/压测，不要在生产靠它限制采集范围。
     auction_process_max_symbols: int = 0
+    # 竞价过程帧（auction_frame）保留期（设计稿 §4.5「30 个交易日 ≈1.2GB 峰值」）：
+    # 每天 04:12 由 `auction-frame-purge` 删 `trade_date < 今天 − N 自然日` 的行。
+    # 30 自然日 ≈ 20 个交易日；要严格按 30 交易日保留，调到 42。
+    auction_frame_retention_days: int = 30
     # 开盘集合竞价结算（09:25:10）：把 09:15–09:25 的竞价单按真实开盘价一次性撮合。
     # 关掉后竞价单会留到 09:30 由 matcher 兜底清标记、转连续竞价。
     auction_settle_enabled: bool = True
