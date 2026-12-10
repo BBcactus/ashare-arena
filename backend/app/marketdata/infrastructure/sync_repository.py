@@ -170,6 +170,44 @@ def _chunks[T](rows: list[T], size: int = _CHUNK):
         yield rows[start : start + size]
 
 
+# 顺带日席位差量 DELETE 的两组 tuple IN 会在 PG 里展开成宽 OR：绑定槽与表达式项都
+# 随「记录数 × (1 + 席位数)」增长。按绑定数上限与 tuple 数量上限（解析栈）各留一半预算，
+# 逐块反推每块能放多少记录——_CHUNK=1000 只适用于 INSERT，套在 4 列 NOT IN 上会炸。
+_LHB_DELETE_TUPLE_BUDGET = 1000
+_LHB_DELETE_BIND_BUDGET = _MAX_BIND_PARAMS // 2
+
+
+def _chunks_lhb_stray_keys(
+    keys: list[tuple[date, str]], seat_ranks: dict[tuple[date, str], list[tuple[str, int]]]
+):
+    """按「IN 2 槽/键 + NOT IN 4 槽/席位」动态分块，保证每条 DELETE 不撞参数/解析栈上限。
+
+    tuple 表达式展开后的项数也要设上限：即使绑定槽没到 32767，1000×10 的 4 列
+    `NOT IN` 已能让 PG 报 `stack depth limit exceeded`（评审 PR #303 P1 真库复现）。
+    这里把绑定数与 tuple 数都压到半预算，席位数变化时每块记录数自动收缩。
+    """
+    start = 0
+    while start < len(keys):
+        slots = 0
+        tuples = 0
+        end = start
+        while end < len(keys):
+            key = keys[end]
+            n_seats = len(seat_ranks[key])
+            key_slots = 2 + 4 * n_seats  # IN 的 2 列 + NOT IN 的 4 列 × 席位数
+            key_tuples = 1 + n_seats  # IN 的 1 个 tuple + NOT IN 的 N 个 tuple
+            if end > start and (
+                slots + key_slots > _LHB_DELETE_BIND_BUDGET
+                or tuples + key_tuples > _LHB_DELETE_TUPLE_BUDGET
+            ):
+                break
+            slots += key_slots
+            tuples += key_tuples
+            end += 1
+        yield keys[start:end]
+        start = end
+
+
 def _dedupe_by(seq: Sequence, key, *, label: str) -> list:
     """按目标表冲突键去重（保留第一条），跨 chunk 之前就做。
 
@@ -1328,31 +1366,35 @@ class SqlSyncRepository:
         # 按原「先删后插」语义清空该键既有席位（上游席位报表为空 = 该记录没有席位，
         # 不是「本批没带、请保留旧值」）。
         #
-        # 分块（避免单条语句参数超限，与下面的分块写同一理由）；每条 DELETE 前后都校验
-        # 事务身份（与 `replace_sector_members`、`_write_lhb_rows` 同款）：兄弟协程在
-        # 两条语句之间回滚并 autobegin 新事务时，不校验就会把剩余删除与整批 INSERT
-        # 写进新事务，破坏写入的原子性。
-        for chunk in _chunks(stray_keys):
-            transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
-            batch_seat_keys = [
-                (day, trade_id, side, rank)
-                for day, trade_id in chunk
-                for side, rank in stray_seat_ranks[(day, trade_id)]
-            ]
-            statement = delete(LhbSeatRow).where(
-                tuple_(LhbSeatRow.trade_date, LhbSeatRow.trade_id).in_(chunk)
-            )
-            if batch_seat_keys:
-                statement = statement.where(
-                    tuple_(
-                        LhbSeatRow.trade_date,
-                        LhbSeatRow.trade_id,
-                        LhbSeatRow.side,
-                        LhbSeatRow.rank,
-                    ).not_in(batch_seat_keys)
+        # 两层分块：外层 `_chunks` 仍按 `_CHUNK` 记录键切（与旧删除段一致，事务身份断言
+        # 的粒度不变）；内层 `_chunks_lhb_stray_keys` 再按「绑定槽 + tuple 预算」细分——
+        # 席位差量 DELETE 的 2 列 IN 与 4 列 NOT IN 都随席位数放大，固定 _CHUNK=1000
+        # 会撞 PG 参数/解析栈上限（评审 PR #303 P1：1000×8 报参数超限、1000×10 报栈溢出）。
+        # 每条 DELETE 前后都校验事务身份（与 `replace_sector_members`、`_write_lhb_rows`
+        # 同款）：兄弟协程在两条语句之间回滚并 autobegin 新事务时，不校验就会把剩余删除
+        # 与整批 INSERT 写进新事务，破坏写入的原子性。
+        for keys_chunk in _chunks(stray_keys):
+            for chunk in _chunks_lhb_stray_keys(keys_chunk, stray_seat_ranks):
+                transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
+                batch_seat_keys = [
+                    (day, trade_id, side, rank)
+                    for day, trade_id in chunk
+                    for side, rank in stray_seat_ranks[(day, trade_id)]
+                ]
+                statement = delete(LhbSeatRow).where(
+                    tuple_(LhbSeatRow.trade_date, LhbSeatRow.trade_id).in_(chunk)
                 )
-            await self._session.execute(statement)
-            transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
+                if batch_seat_keys:
+                    statement = statement.where(
+                        tuple_(
+                            LhbSeatRow.trade_date,
+                            LhbSeatRow.trade_id,
+                            LhbSeatRow.side,
+                            LhbSeatRow.rank,
+                        ).not_in(batch_seat_keys)
+                    )
+                await self._session.execute(statement)
+                transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
         if stray_keys:
             counts: dict[date, int] = defaultdict(int)
             for day, _trade_id in stray_keys:
@@ -1469,11 +1511,16 @@ class SqlSyncRepository:
         `conflict_columns` 给出主键列时走 `ON CONFLICT DO UPDATE`（顺带日期：只以本批出现
         的键覆盖旧行）；为 None 时是普通 INSERT（目标日期：整日刚删过，本就不该冲突）。
 
-        冲突更新的 `WHERE` 只在**业务列**（本批插入列中除冲突键与 ``ingested_at`` 外的
-        任一列）``IS DISTINCT FROM`` 现有值时才生效：重放同内容撞主键时整行（含
-        ``ingested_at``）保持原值，不推进发布时刻（``lhb_primary_published_at`` 取
+        冲突更新的 `WHERE` 只在**业务列**（本批插入列中除冲突键、``ingested_at`` 与来源标记
+        ``source`` 外的任一列）``IS DISTINCT FROM`` 现有值时才生效：重放同内容撞主键时整行
+        （含 ``ingested_at``）保持原值，不推进发布时刻（``lhb_primary_published_at`` 取
         primary 行的 ``max(ingested_at)``，被重放推进会让已纳入过的历史日再次判 stale、
         被 20:30 补扫整行重写）；内容真的变化才更新并推进 ``ingested_at``。
+
+        ``source`` 是来源标记、不是内容：同内容重放即使命中了另一个数据源（eastmoney vs
+        备源）也不推进发布时刻——评分不读 ``source``，换源不代表数据变了，推进只会多一次
+        无意义重算；此时既有行的 ``source`` 也保持首次写入值（来源变更本身不刷新行）。
+        业务列真的变化时 ``source`` 仍随整行一起刷新。
         """
         for chunk in _chunks(rows):
             self._assert_transaction_unchanged(transaction, label="lhb")
@@ -1482,7 +1529,8 @@ class SqlSyncRepository:
                 business_columns = [
                     col
                     for col in chunk[0]
-                    if col not in conflict_columns and col != "ingested_at"
+                    if col not in conflict_columns
+                    and col not in ("ingested_at", "source")
                 ]
                 stmt = stmt.on_conflict_do_update(
                     index_elements=list(conflict_columns),
