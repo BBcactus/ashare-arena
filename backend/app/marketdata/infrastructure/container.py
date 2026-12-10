@@ -28,6 +28,7 @@ from app.marketdata.application.board_history import (
 from app.marketdata.application.breadth import GetMarketBreadth
 from app.marketdata.application.collect_daily_kline import CollectDailyKline
 from app.marketdata.application.emotion import GetEmotion
+from app.marketdata.application.get_auction_process import GetAuctionProcess
 from app.marketdata.application.get_index_minute import GetIndexMinuteBars
 from app.marketdata.application.get_indexes import ListIndexes
 from app.marketdata.application.get_minute import GetMinuteBars
@@ -781,6 +782,10 @@ class MarketDataContainer:
         self.get_news_stats = GetNewsStats(market_repo_scope)
         self.get_auction = GetAuction(market_repo_scope)
         self.get_auction_board = GetAuctionBoard(market_repo_scope, self.listing)
+        # 竞价过程帧：间隔与采集侧同一个配置，expected_frames 才能和采集频率对齐。
+        self.get_auction_process = GetAuctionProcess(
+            market_repo_scope, interval_seconds=s.auction_process_interval_seconds
+        )
         self.search_market = SearchMarket(market_repo_scope, self.quote_port)
         self.resolve_code = ResolveCode(market_repo_scope, self.quote_port)
         # 指数实时报价：顶栏（6 个）与行情页（14 个）共用一份 10s 进程级缓存，

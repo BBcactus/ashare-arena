@@ -44,7 +44,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-09 选股引擎 S3：screen_fields / screen_query / screen_explain：90 → 93
 #: （MCP 只转 REST /api/v1/analysis/screen/*，不直连数据库）。
 #: 2026-12-09 选股 S4：screen_result_submit（human.screen_request 的唯一回传通道）：93 → 94。
-EXPECTED_TOOL_COUNT = 94
+#: 2026-12-10 竞价过程 S5：auction_process_get（读 auction_frame 帧序列）：94 → 95。
+EXPECTED_TOOL_COUNT = 95
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -71,6 +72,7 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "emotion_get": ("GET", "/api/v1/market/emotion"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
     "auction_get": ("GET", "/api/v1/market/auction"),
+    "auction_process_get": ("GET", "/api/v1/market/auction/process"),
     "sector_water_get": ("GET", "/api/v1/market/sector-water"),
     "ranking_get": ("GET", "/api/v1/market/ranking"),
     "index_snapshot_get": ("GET", "/api/v1/market/index-snapshot"),
@@ -132,6 +134,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "sector_speed_get": {"code": "BK0475"},
     "stock_get": {"code": "600519"},
     "relative_strength_get": {"code": "600519"},
+    "auction_process_get": {"code": "600519"},
     "sector_members_get": {"code": "BK0475"},
     "sector_profile_get": {"code": "BK0475"},
     "sector_flow_history_get": {"code": "BK0475"},
@@ -227,7 +230,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 94
+    assert EXPECTED_TOOL_COUNT == 95
 
 
 async def test_all_new_tools_registered() -> None:
@@ -298,6 +301,22 @@ async def test_default_params(calls: _Recorder) -> None:
     assert calls.calls[-1]["params"] == {"limit": 50, "page": 1}
     await mcp_server.auction_get(page=3, page_size=100)
     assert calls.calls[-1]["params"] == {"limit": 50, "page": 3, "page_size": 100}
+    await mcp_server.auction_process_get(code="600519")
+    assert calls.calls[-1]["params"] == {"code": "600519", "limit": 200}
+    await mcp_server.auction_process_get(
+        code="600519",
+        trade_date=date(2026, 12, 10),
+        start_time="09:16",
+        end_time="09:24",
+        limit=50,
+    )
+    assert calls.calls[-1]["params"] == {
+        "code": "600519",
+        "limit": 50,
+        "trade_date": "2026-12-10",
+        "start_time": "09:16",
+        "end_time": "09:24",
+    }
     await mcp_server.sector_water_get()
     assert calls.calls[-1]["params"] == {"kind": "industry", "limit": 8}
     await mcp_server.ranking_get()

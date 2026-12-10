@@ -1546,6 +1546,43 @@ async def auction_get(
 
 
 @server.tool(
+    description="个股竞价过程（09:15–09:25 逐帧虚拟匹配）：给 code 一次拿到该票的帧序列 + 摘要。"
+    "何时用：owner 问「600000 今天竞价过程/竞价怎么走的」，直接 auction_process_get(code=\"600000\")；"
+    "定盘快照（开盘价/竞价量额）用 auction_get，这个看过程——09:20 前后价格跳变、量堆叠、是否摸过涨停。"
+    "参数：code 必填；trade_date 省略=今天（非交易日回最近交易日）；"
+    "start_time/end_time 默认 09:15/09:25（HH:MM 或 HH:MM:SS）；limit 默认 200、上限 600。"
+    "返回：fact.code/name/trade_date/frame_count/expected_frames/"
+    "frames[]（t 为北京时间 HH:MM:SS，含虚拟匹配价/量/额、未匹配量/方向、买卖一档、昨收、涨跌幅）/"
+    "summary（first_price/last_price/high/low/jump_at_0920{before,after,delta_pct}/"
+    "peak_volume/touched_limit_up）。"
+    "失败/缺口：gap 说明该日该票无帧（auction_process.empty:<code>）、缺 X 帧、"
+    "limit 截断，或未匹配量源端不可得（字段为 null，不估算）。"
+)
+async def auction_process_get(
+    code: Annotated[str, Field(description="单票 6 位代码，必填")],
+    trade_date: TradeDate = None,
+    start_time: Annotated[
+        str | None, Field(description="起始时刻 HH:MM，默认 09:15")
+    ] = None,
+    end_time: Annotated[str | None, Field(description="结束时刻 HH:MM，默认 09:25")] = None,
+    limit: Annotated[
+        int, Field(description="帧数上限，默认 200，上限 600", ge=1, le=600)
+    ] = 200,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"code": code, "limit": limit}
+    if trade_date:
+        params["trade_date"] = trade_date.isoformat()
+    if start_time:
+        params["start_time"] = start_time
+    if end_time:
+        params["end_time"] = end_time
+    try:
+        return await _request("GET", "/api/v1/market/auction/process", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="板块水位：今日成交额占比、60 日分位（rankPct）、拥挤度、占比变化。"
     "何时用：判断板块在高位还是低位、钱是不是在往这里集中。"
     "读法：rankPct≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。"

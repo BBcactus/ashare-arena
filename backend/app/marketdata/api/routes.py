@@ -51,6 +51,8 @@ IndexGranularityQuery = Annotated[str, Query(pattern="^(1|5)$")]
 IndexCountQuery = Annotated[int, Query(ge=1, le=1000)]
 #: 涨速窗口（秒）：与 application/get_speed.py 的上下限保持一致。
 WindowQuery = Annotated[int, Query(ge=30, le=600)]
+#: 竞价过程时段边界：HH:MM 或 HH:MM:SS；时分秒范围由用例 `time.fromisoformat` 校验。
+ClockQuery = Annotated[str, Query(pattern=r"^\d{1,2}:\d{2}(:\d{2})?$")]
 
 
 def _container(request: Request) -> MarketDataContainer:
@@ -729,5 +731,29 @@ async def get_auction(
         page=page,
         page_size=page_size or limit or 50,
         code=code,
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/auction/process")
+async def get_auction_process(
+    request: Request,
+    code: Annotated[str, Query(min_length=1, max_length=12, description="单票代码，必填")],
+    trade_date: DateQuery = None,
+    start_time: ClockQuery | None = None,
+    end_time: ClockQuery | None = None,
+    limit: Annotated[int, Query(ge=1, le=600, description="帧数上限，默认 200")] = 200,
+):
+    """单票竞价过程帧（09:15–09:25 逐帧虚拟匹配）+ 现算摘要。
+
+    与 `/auction`（09:25 定盘快照）分工：本接口看过程（价格跳变、撤单、量堆叠），
+    数据来自本地 `auction_frame`；`unmatched_volume` 源端拿不到时为 null 并写 gap。
+    """
+    result = await _container(request).get_auction_process.execute(
+        code,
+        trade_date=trade_date,
+        start_time=start_time,
+        end_time=end_time,
+        limit=limit,
     )
     return api_ok(result.to_dict())

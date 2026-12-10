@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S5 竞价过程查询 REST + MCP `auction_process_get`（2026-12-10）
+
+- **背景**：`docs/design/auction-process-capture.md` §4.6 与 §8.2 的 S5 行。S1–S4（`auction_frame` 表 / 新浪+腾讯源 / 09:15–09:25 逐帧采集 / 30 天清理）已合 `develop`，但数据只落库、没有读出口；本片补 REST + MCP，让 agent 与前端能按票读过程，**不动采集、清理与 `auction_daily` 链路，未 bump listener**。
+- **用例** `backend/app/marketdata/application/get_auction_process.py`：`GetAuctionProcess(repo_scope, *, interval_seconds)`，`execute(code, *, trade_date=None, start_time=None, end_time=None, limit=200, now=None)`。一票一序列；`trade_date` 省略=今天，非交易日按 `latest_trading_day` 回最近交易日；时段默认 09:15–09:25，`HH:MM`/`HH:MM:SS` 都收，`end <= start` 直接 `InvalidArgument`；`limit` 1–600（多取 1 帧判截断，返回仍是 limit 帧）。`t` 由 `to_cn(captured_at)` 格式化为北京 `HH:MM:SS`。`summary` 全部现算：`first/last/high/low`、`jump_at_0920`（09:20 前最后一帧 vs 之后第一帧，delta_pct 6 位）、`peak_volume`、`touched_limit_up`（`limit_prices(prev_close, code, name).up`，无昨收/无涨跌幅规则时返回 `null` 不猜）。`expected_frames` = 时段秒数 ÷ 采集间隔（20s → 30），少帧写「缺 X 帧」；`limit` 截断单独写 gap 且 summary 只覆盖已返回帧；`unmatched_volume/unmatched_side` 源端不可得时保持 `null` + gap，**不估算**。无帧走 `missing("auction_process.empty:<code>")`（非交易日额外注明），不是「0 帧摘要」。
+- **REST** `backend/app/marketdata/api/routes.py`：`GET /api/v1/market/auction/process`，`code` 必填（1–12 字符，`normalize_code` 再规整），`trade_date`/`start_time`/`end_time`/`limit` 可选，返回与 MCP 同四段信封；未知查询参数仍由 `reject_unknown_query_params` 拒（422）。
+- **MCP** `backend/app/agent/api/mcp_server.py`：`auction_process_get` 紧接 `auction_get` 注册，description 直接给「owner 问 600000 今天竞价过程 → 一次调用」的路径，并写明与 `auction_get`（09:25 定盘快照）的分工；参数用 `Annotated[..., Field(ge=, le=)]`，失败经 `_gap` 转 gap。
+- **仓储**：`SqlSyncRepository.stock_name(code)` 单票取名（`select(Security.name)`），供 `fact.name`；不改 `AuctionFrameRepositoryPort`，只读复用 S1 的 `search_frames`。容器新增 `get_auction_process`，`interval_seconds` 取 `settings.auction_process_interval_seconds`——与采集侧同一配置，`expected_frames` 才不会和实际帧率脱节。
+- **文档**：`docs/mcp-tools.md` §三 行情表加 `auction_process_get`（#95）、§三之一 补参数边界与 gap 语义、§八 行情 16→17 / 总数 94→95（账户 server 合计 97）；`docs/api-reference.md` 加路由行；`docs/collection-schedule.md` 周期任务表补 09:15–09:25 `auction-process` 行（与已有 04:12 `auction-frame-purge` 并列）；`docs/glossary.md` 新增「竞价过程帧」并与「竞价快照」区分；`docs/data-model.md` 的 `auction_frame` 已在 S1 落地，无需重复补。技能包 references 由构建期从 docs 现取，不用手抄。
+- **验证**：`tests/test_get_auction_process.py` 11 条全绿（frames/summary 手算对拍、空帧 gap、limit 截断、null 不估算、非交易日回最近交易日、非法参数、REST 同信封与 422）；`tests/test_mcp_tools_inventory.py` **170 passed**（工具数 95、编号连续、docs 表与注册名双向一致、新工具透传 REST 路径）；`ruff check`（改动 7 文件）0；`mypy` 新增用例文件 0 err（全量 mypy 仍有 16 条历史 error 在 `lhb_stats.py`/`sync.py`，与本片无关）；`check_docs.py` **0 error 0 warning**；`check_changelog_monotonic` OK（origin/develop 与 HEAD 均 504 段）。
+- **未做 / 风险**：① 本机没有可用测试库凭据（PG 5432 对 `postgres`/`ashare_arena_app` 均 `InvalidPasswordError`，仓库也没有 `.env`），**全量 `pytest -m "not env_data"` 与 `alembic current == heads` 未跑成**；本片 diff 不含迁移文件，单测用假仓储 + 临时 `ARENA_TEST_DATABASE_URL`（不建连接）绕过 conftest 生产库拦截。② 未在真库/真实盘中端到端验证过一次查询；首次上线后建议拿当天 `auction_frame` 抽查 `expected_frames` 与实际帧数。③ `auction_process_enabled` 仍默认关，关着时没有新帧可查（读接口会诚实回 `auction_process.empty`）。④ 前端未接（设计稿归 S6/P2），长期摘要表 `auction_frame_daily` 也未建。
+
+
 ### ✅ 已落地：S4 竞价过程帧保留策略 + `auction_process` gap 数据点可见（2026-12-10）
 
 - **背景**：`docs/design/auction-process-capture.md` §4.5 与 §6 的 S4 行。`auction_frame` 一天约 30 帧 × 5500 只 ≈ 16.5 万行、25–40MB，不清理按 ≈10GB/年 线性膨胀；设计稿定「保留 30 个交易日 ≈1.2GB 峰值」。S3（626c3897）已写 `market_data_gap(data_point="auction_process")`，本片只补清理与可见性，**不动 S3 采集、不动 `auction_daily` 链路、未 bump listener**（没改 `app/agent/listener/**`）。
