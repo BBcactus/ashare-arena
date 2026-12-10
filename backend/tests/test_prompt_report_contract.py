@@ -128,7 +128,6 @@ def _wake_context() -> WakeContext:
         event_type="market.limit_up_pool",
         event_payload={"event_id": 98765},
         mandate={"max_position_pct": 0.2},
-        max_held_orders_per_day=5,
         now_text="2026-11-25 09:40 (Asia/Shanghai)",
     )
 

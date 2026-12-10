@@ -69,7 +69,8 @@ class WakeOutcome(StrEnum):
 class AccessLevel(StrEnum):
     """一次唤醒的授权级别（`docs/agent-listener.md` §6）。
 
-    来源是当次授权，`auto_level` 是常设授权，两者取交集；held 来源即使 L2 也不能开仓。
+    来源是当次授权：`held` = 平台唤醒，`full` = owner 指令。item 478/480 起两者下单同权，
+    区别只在 `held` 要过 `autoexec_enabled` 总开关（见 `trading/application/autoexec_gate.py`）。
     """
 
     FULL = "full"

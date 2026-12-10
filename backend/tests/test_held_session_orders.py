@@ -1,11 +1,12 @@
-"""held（平台唤醒）会话限量自主下单（item 129）。
+"""held（平台唤醒）会话自主下单（item 129 / item 480）。
 
-owner 裁决：「交易时段内限量自主：受 mandate + 每日 N 单约束」。这组测试证明两道闸都在生效：
+owner 裁决（2026-12-10）：「agent 能赌，不做任何限制，跟人一样」。held 与 owner 指令
+**完全同权**，没有每日笔数、也没有授权档位；这组测试证明剩下的闸仍在生效：
 
-- 时段闸（`trading.application.session_window`）：held 与 owner 指令**同权挂单**，凡是
-  `can_place=True` 的时段都能下（含 09:15–09:20 / 09:20–09:25 / 09:25–09:30 开盘竞价、
-  午休收单排队、14:57–15:00 收盘竞价）；只有盘前/收盘后/非交易日拒（item 478 二期）；
-- 额度闸：mandate 三档（这里用日亏熔断代表）+ 每日自主笔数 N（`agent.max_held_orders_per_day`）。
+- 时段闸（`trading.application.session_window`）：凡是 `can_place=True` 的时段都能下
+  （含 09:15–09:20 / 09:20–09:25 / 09:25–09:30 开盘竞价、午休收单排队、
+  14:57–15:00 收盘竞价）；只有盘前/收盘后/非交易日拒（item 478 二期）；
+- 账户闸：mandate 三档（这里用日亏熔断代表）对 held 照常生效。
 
 撤单不是例外：交易所的集合竞价撤单锁定期（09:20–09:25 / 14:57–15:00）一律拒，
 盘前 09:15 前、收盘 15:00 后也拒（item 88 P1-3：`order.cancel_closed`）；
@@ -22,10 +23,7 @@ import pytest
 from app.shared.kernel.errors import Conflict, Forbidden
 from app.shared.kernel.time import CN_TZ
 from app.trading.application.orders import PlaceOrderCommand, cancel_order, place_order
-from app.trading.application.session_window import (
-    CODE_HELD_QUOTA_EXCEEDED,
-    CODE_HELD_SESSION_FORBIDDEN,
-)
+from app.trading.application.session_window import CODE_HELD_SESSION_FORBIDDEN
 from app.trading.domain.mandate import CODE_DAILY_LOSS
 from tests.identity_fixtures import account_uuid
 from tests.test_trading_order_flow import FakeMarket, _quote, _settings, _setup
@@ -42,9 +40,7 @@ def _market(now: datetime) -> FakeMarket:
     return FakeMarket(replace(_quote(), as_of=now))
 
 
-def _held(
-    qty: int = 100, *, quota: int | None = None, price: str = "10.00"
-) -> PlaceOrderCommand:
+def _held(qty: int = 100, *, price: str = "10.00") -> PlaceOrderCommand:
     return PlaceOrderCommand(
         code="600000",
         side="buy",
@@ -52,7 +48,6 @@ def _held(
         qty=qty,
         session_access="held",
         session_id="run-held-1",
-        held_order_quota=quota,
     )
 
 
@@ -67,7 +62,7 @@ async def test_held_can_place_in_continuous_session(hh: int, mm: int) -> None:
     """连续竞价（9:31 / 14:30）：held 可下单，且审计标出「平台唤醒后自己下的」。"""
     repo, _ = _setup()
     now = _at(hh, mm)
-    await place_order(repo, _market(now), _settings(), _held(quota=10), now=now)
+    await place_order(repo, _market(now), _settings(), _held(), now=now)
 
     assert len(repo.orders) == 1
     assert repo.commits == 1
@@ -97,7 +92,7 @@ async def test_held_can_place_wherever_full_can(
     """
     repo, _ = _setup()
     now = _at(hh, mm)
-    await place_order(repo, _market(now), _settings(), _held(quota=10), now=now)
+    await place_order(repo, _market(now), _settings(), _held(), now=now)
 
     order = next(iter(repo.orders.values()))
     assert order.auction_pending is auction_pending
@@ -108,7 +103,7 @@ async def test_held_can_place_wherever_full_can(
     # 同一时刻 owner 指令也能下：证明放宽的是「时段」，不是把闸门整段删掉。
     owner_repo, _ = _setup()
     await place_order(
-        owner_repo, _market(now), _settings(), _owner(_held(quota=10)), now=now
+        owner_repo, _market(now), _settings(), _owner(_held()), now=now
     )
     assert len(owner_repo.orders) == 1
 
@@ -118,7 +113,7 @@ async def test_held_auction_order_can_be_cancelled_before_lock() -> None:
     """可撤的边界仍在：09:16 挂错，09:19（锁前）撤掉必须成功。"""
     repo, _ = _setup()
     placed_at = _at(9, 16)
-    await place_order(repo, _market(placed_at), _settings(), _held(quota=10), now=placed_at)
+    await place_order(repo, _market(placed_at), _settings(), _held(), now=placed_at)
     order = next(iter(repo.orders.values()))
 
     await cancel_order(
@@ -138,36 +133,31 @@ async def test_held_blocked_after_close() -> None:
     repo, _ = _setup()
     now = _at(15, 30)
     with pytest.raises(Forbidden) as excinfo:
-        await place_order(repo, _market(now), _settings(), _held(quota=10), now=now)
+        await place_order(repo, _market(now), _settings(), _held(), now=now)
 
     assert excinfo.value.code == CODE_HELD_SESSION_FORBIDDEN
     assert not repo.orders
 
 
 @pytest.mark.asyncio
-async def test_held_quota_blocks_after_n_and_owner_orders_are_free() -> None:
-    """N=2：前 2 笔过、第 3 笔拒（消息带 2/2）；owner 指令不受 N 约束也不计入 N。"""
+async def test_held_has_no_daily_quota() -> None:
+    """item 480：held 不再有每日笔数上限，下满旧默认的 10 笔后仍能继续。"""
     repo, _ = _setup()
+    # 账户自身 mandate 的每日笔数上限照旧（人也有）；这里放宽它，单独验 item 480 的额度退役。
+    account = repo.accounts[account_uuid(1)]
+    account.rules = replace(
+        account.rules,
+        mandate=replace(account.rules.mandate, max_trades_per_day=100),
+    )
     now = _at(10, 0)
     market = _market(now)
 
-    for _ in range(2):
-        await place_order(repo, market, _settings(), _held(quota=2), now=now)
+    for _ in range(12):
+        await place_order(repo, market, _settings(), _held(), now=now)
+    await place_order(repo, market, _settings(), _owner(_held()), now=now)
 
-    with pytest.raises(Forbidden) as excinfo:
-        await place_order(repo, market, _settings(), _held(quota=2), now=now)
-    assert excinfo.value.code == CODE_HELD_QUOTA_EXCEEDED
-    assert "2/2" in excinfo.value.message
-    assert excinfo.value.detail["used"] == 2
-    assert excinfo.value.detail["quota"] == 2
-
-    # owner 显式指令照旧：不受 N 约束，也不把自己的单算进 held 计数
-    await place_order(repo, market, _settings(), _owner(_held(quota=2)), now=now)
-    assert len(repo.orders) == 3
-    # 第 4 笔 held 仍然被 N 拦住（owner 那笔没抬高 held 计数）
-    with pytest.raises(Forbidden) as excinfo:
-        await place_order(repo, market, _settings(), _held(quota=2), now=now)
-    assert excinfo.value.code == CODE_HELD_QUOTA_EXCEEDED
+    assert len(repo.orders) == 13
+    assert all(o.status.value == "submitted" for o in repo.orders.values())
 
 
 @pytest.mark.asyncio
@@ -185,7 +175,7 @@ async def test_cancel_blocked_in_auction_locks(
     """交易所撤单锁定期（09:20–09:25 / 14:57–15:00）一律拒，held 也不例外。"""
     repo, _ = _setup()
     placed_at = _at(10, 0)
-    await place_order(repo, _market(placed_at), _settings(), _held(quota=10), now=placed_at)
+    await place_order(repo, _market(placed_at), _settings(), _held(), now=placed_at)
     order = next(iter(repo.orders.values()))
 
     with pytest.raises(Conflict) as excinfo:
@@ -207,7 +197,7 @@ async def test_cancel_allowed_outside_auction_locks(hh: int, mm: int) -> None:
     """锁定期外（09:25 定价后、午休排队）撤单照常——held 下的单也能撤。"""
     repo, _ = _setup()
     placed_at = _at(10, 0)
-    await place_order(repo, _market(placed_at), _settings(), _held(quota=10), now=placed_at)
+    await place_order(repo, _market(placed_at), _settings(), _held(), now=placed_at)
     order = next(iter(repo.orders.values()))
 
     await cancel_order(
@@ -226,7 +216,7 @@ async def test_cancel_rejected_after_close() -> None:
     """15:00 收盘后撤单关闭（item 88 P1-3：order.cancel_closed），委托保持原状。"""
     repo, _ = _setup()
     placed_at = _at(10, 0)
-    await place_order(repo, _market(placed_at), _settings(), _held(quota=10), now=placed_at)
+    await place_order(repo, _market(placed_at), _settings(), _held(), now=placed_at)
     order = next(iter(repo.orders.values()))
 
     with pytest.raises(Conflict) as excinfo:
@@ -239,7 +229,7 @@ async def test_cancel_rejected_after_close() -> None:
 
 @pytest.mark.asyncio
 async def test_daily_loss_gate_applies_to_held_too() -> None:
-    """两道闸并列：过了时段闸与 N 闸，mandate 日亏熔断照样拦住 held 并置位熔断。"""
+    """时段闸之外，账户 mandate 的日亏熔断照样拦住 held 并置位熔断。"""
     repo, _ = _setup(cash="96000.00")
     account = repo.accounts[account_uuid(1)]
     account.day_start_equity = Decimal("100000.00")
@@ -247,16 +237,9 @@ async def test_daily_loss_gate_applies_to_held_too() -> None:
 
     now = _at(10, 0)
     with pytest.raises(Forbidden) as excinfo:
-        await place_order(repo, _market(now), _settings(), _held(quota=10), now=now)
+        await place_order(repo, _market(now), _settings(), _held(), now=now)
 
     assert excinfo.value.code == CODE_DAILY_LOSS
     assert len(repo.breakers) == 1  # 触及即熔断
     assert not repo.orders
 
-@pytest.mark.asyncio
-async def test_zero_held_quota_allows_multiple_orders() -> None:
-    repo, _ = _setup()
-    now = _at(10, 0)
-    for _ in range(3):
-        await place_order(repo, _market(now), _settings(), _held(quota=0), now=now)
-    assert len(repo.orders) == 3

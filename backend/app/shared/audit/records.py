@@ -5,9 +5,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 #: 下单审计 `detail` 里的会话授权标记键：「这单是谁的指令」。
-#: `held` = 平台唤醒后 agent 自主下的（计入每日自主笔数）；`full` = owner 显式指令。
-#: 订单表没有 origin/access 列，所以配额统计（见 `shared.audit.store.count_held_orders`）
-#: 与事后复盘都以这条标记为口径。
+#: `held` = 平台唤醒后 agent 自主下的；`full` = owner 显式指令。
+#: 订单表没有 origin/access 列，事后复盘以这条标记为口径（item 480 起不再用于配额）。
 ORDER_ACCESS_KEY = "access"
 HELD_ACCESS = "held"
 FULL_ACCESS = "full"

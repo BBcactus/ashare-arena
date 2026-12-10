@@ -66,8 +66,8 @@ class Agent(Base):
         PCT, nullable=False, server_default=text("0.03")
     )
     max_trades_per_day: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("5"))
-    # 平台唤醒（held）会话每日自主下单上限；owner 指令不受此限（item 129）。
-    # server_default 让存量 agent 迁移即得默认值 10，不需要数据回填。
+    # 已退役（item 480）：held 每日自主笔数闸删除，代码不再读写本列。
+    # 列保留只因本片不改 schema；server_default 让存量行保持原值、新行照常插入。
     max_held_orders_per_day: Mapped[int] = mapped_column(
         ID, nullable=False, server_default=text("10")
     )

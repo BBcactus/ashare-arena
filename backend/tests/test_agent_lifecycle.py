@@ -117,7 +117,6 @@ class FakeIdentityRepo:
         role: str | None = None,
         mandate: Mandate | None = None,
         autoexec_enabled: bool | None = None,
-        max_held_orders_per_day: int | None = None,
     ) -> Agent | None:
         agent = self.agents.get(agent_id)
         if agent is None:
@@ -131,11 +130,6 @@ class FakeIdentityRepo:
                 agent.autoexec_enabled
                 if autoexec_enabled is None
                 else autoexec_enabled
-            ),
-            max_held_orders_per_day=(
-                agent.max_held_orders_per_day
-                if max_held_orders_per_day is None
-                else max_held_orders_per_day
             ),
         )
         self.agents[agent_id] = agent

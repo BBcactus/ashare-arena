@@ -77,7 +77,6 @@ def _agent(row: AgentRow) -> Agent:
         auto_level=AutoLevel(row.auto_level),
         autoexec_enabled=bool(row.autoexec_enabled),
         memory_namespace=row.memory_namespace,
-        max_held_orders_per_day=int(row.max_held_orders_per_day),
         engine=AgentEngine.parse(row.engine),
         engine_bound_at=row.engine_bound_at,
         owner_user_id=row.owner_user_id,
@@ -377,7 +376,6 @@ class SqlIdentityRepository:
         max_trades_per_day: int,
         auto_level: str,
         memory_namespace: str,
-        max_held_orders_per_day: int = 10,
         playbook_id: int | None = None,
         owner_user_id: UUID | None = None,
     ) -> Agent:
@@ -389,7 +387,6 @@ class SqlIdentityRepository:
             max_gross_pct=max_gross_pct,
             max_daily_loss_pct=max_daily_loss_pct,
             max_trades_per_day=max_trades_per_day,
-            max_held_orders_per_day=max_held_orders_per_day,
             auto_level=auto_level,
             memory_namespace=memory_namespace,
             playbook_id=playbook_id,
@@ -537,7 +534,6 @@ class SqlIdentityRepository:
         playbook_id: int | None = None,
         clear_playbook: bool = False,
         autoexec_enabled: bool | None = None,
-        max_held_orders_per_day: int | None = None,
     ) -> Agent | None:
         values: dict[str, object] = {}
         if name is not None:
@@ -546,8 +542,6 @@ class SqlIdentityRepository:
             values["role"] = role
         if autoexec_enabled is not None:
             values["autoexec_enabled"] = bool(autoexec_enabled)
-        if max_held_orders_per_day is not None:
-            values["max_held_orders_per_day"] = int(max_held_orders_per_day)
         if playbook_id is not None:
             values["playbook_id"] = playbook_id
         elif clear_playbook:

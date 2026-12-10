@@ -23,7 +23,8 @@ code_anchor: []
 >
 > **已落地（item 136，2026-11-24）**：这不是环境变量，而是 `agent.autoexec_enabled` 列（建表默认 `false`）。
 > 关着时**平台唤醒（`access=held`）的下单一律拒** `risk.autoexec_disabled`；owner 直接指令（`access=full`）
-> 仍可执行，**撤单永远放行**。三闸顺序 `autoexec_enabled → access → auto_level`，任一层拒绝都拒。
+> 仍可执行，**撤单永远放行**。闸门顺序 `kill_switch → autoexec_enabled → 交易时段 → mandate`；
+> `auto_level` 档位已退役（item 480），不再参与下单裁决。
 > 改开关走 `PATCH /api/v1/admin/agents/{id}/mandate`（管理员）或 `PATCH /api/v1/my/agents/{id}`（owner 改自己名下），
 > 两处都写 `audit_log`（detail 带 old/new）。dev/staging 的全平台默认关，由 owner 按 agent 决定是否打开。
 

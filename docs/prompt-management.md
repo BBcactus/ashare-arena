@@ -39,7 +39,7 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 | 两个拼装函数：全量 `build_prompt`、续用 `build_resume_prompt` | `backend/app/agent/listener/prompt.py:321`、`backend/app/agent/listener/prompt.py:283` |
 | 调用与落盘：每轮先拼两份，写 `prompt.md`（重试时 `prompt.retry{n}.md`），**只有两份不同时**才额外写 `prompt.full.md` | `backend/app/agent/listener/daemon.py:1120-1140` |
 | 落盘目录 `<workdir>/agent-<id>/runs/<session>/`（`session` 里的 `:` 换成 `-`） | `backend/app/agent/listener/daemon.py:861-862` |
-| prompt 的输入事实：`WakeContext`（agent 名/mandate/会话号/origin/access/事件类型与 payload/每日自主额度/角色闸门） | `backend/app/agent/listener/prompt.py:70-90` |
+| prompt 的输入事实：`WakeContext`（agent 名/mandate/会话号/origin/access/事件类型与 payload/角色闸门；item 480 起无每日自主额度） | `backend/app/agent/listener/prompt.py:70-90` |
 | 唤醒来源与授权由平台给：`POST /wakes/claim` 返回 `origin/access/session_id/run_id/event_payload/run_limits` | `backend/app/shared/events/api/routes.py:423` |
 | 服务端只知道「这一轮跑过」：`run_record`（agent/session/state/outcome/token/origin/access/时间） | `backend/app/shared/events/infrastructure/models.py:94` |
 | 会话轮换（item 203）会在全量 prompt 后面**再挂一段交接摘要**（`## 交接摘要（上一会话已轮换…）`），它**不由 `build_prompt` 生成** | `backend/app/agent/listener/daemon.py:1104-1125`、`backend/app/agent/listener/acp/session_reuse.py:336` |

@@ -124,7 +124,6 @@ class PlaceOrderBody(BaseModel):
         description="绑定的账户 id（多账户必须显式；不传只在有个人默认账户时兜底到它，"
         "比赛账户永远不会被自动兜底）",
     )
-    confirmed: bool = Field(False, description="L1 半自动档的显式确认")
     protect: ProtectBody | None = Field(
         None, description="买入后服务端原生止损/止盈（OCO）；卖单不可绑定"
     )
@@ -325,11 +324,8 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
         idempotency_key=body.idempotency_key,
         agent_id=identity.agent.id,
         account_id=body.account_id,
-        confirmed=body.confirmed,
-        auto_level=identity.agent.auto_level,
         session_access=access.value,
         session_id=session_id or None,
-        held_order_quota=identity.agent.max_held_orders_per_day,
         protect=(
             body.protect.model_dump(exclude_none=True) if body.protect is not None else None
         ),

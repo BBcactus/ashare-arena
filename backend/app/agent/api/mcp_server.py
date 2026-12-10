@@ -136,14 +136,13 @@ server = ArenaMCPServer(
         "做判断前 memory_search 查自己以前记过的结论（风控口径、踩过的坑）。\n"
         "下单纪律：account_query → position_query → order_place → 成交看 order_query(kind=trades)；"
         "撤单后 order_query(kind=orders) 看终态。一轮里不要重复调同一个读工具，同一 as_of 结果不变。\n"
-        "被平台事件唤醒时权限是 held：owner 已开启「自动执行」时，与 owner 指令同权挂单——"
-        "凡是能挂单的时段都能限量自主下单（今日上限见 agent_whoami 的 max_held_orders_per_day），"
-        "并受 mandate 三档约束；没开则下单拒 risk.autoexec_disabled"
-        "（不要重试，让 owner 去 agent 详情打开）。竞价窗口口径对所有会话一致："
+        "被平台事件唤醒时权限是 held：owner 已开启「自动执行」时，与 owner 指令同权下单——"
+        "凡是能挂单的时段都能自主下单，只受账户 mandate（仓位/亏损）约束；没开则下单拒 "
+        "risk.autoexec_disabled（不要重试，让 owner 去 agent 详情打开）。竞价窗口口径对所有会话一致："
         "09:15–09:20 可挂可撤；09:20–09:25 可挂**不可撤**；09:25 以开盘价一次性撮合；"
         "09:25–09:30 可挂可撤但不撮合（平台暂存，9:30 统一参与连续竞价）；"
         "14:57–15:00 收盘竞价暂不撮合、不可撤。撤单受撤单锁限制（09:20–09:25 与 14:57–15:00 不可撤），"
-        "其余时段可撤。owner 直接指令（full）不受总开关与每日自主笔数限制。\n"
+        "其余时段可撤。owner 直接指令（full）不受总开关限制；两类会话都没有额外的每日笔数或授权档位限制。\n"
         "比赛/角色/打法/派活（contest_* / role_* / playbook_* / task_assign）对你全部可见、"
         "直接可用（目标账户的硬边界见 account_query(account_id).fact.rules）："
         "contest_list 看赛 → contest_me 看报名 → contest_join，role_list/playbook_get 读，"
@@ -203,8 +202,6 @@ CODE_HINT: dict[str, str] = {
     "risk.held_session_forbidden": "现在不可下单（盘前 09:15 前 / 收盘 15:00 后）或不是交易日；"
     "held 会话与 owner 指令同权，凡是能挂单的时段（含开盘竞价 09:15–09:30、午休收单排队、"
     "收盘竞价 14:57–15:00）都能自主下单；撤单另看撤单锁（09:20–09:25 / 14:57–15:00）",
-    "risk.held_order_quota_exceeded": "今日自主下单笔数已达上限（消息里有 已用/上限）；"
-    "剩下的机会留给 owner 指令，不要重试",
     "risk.autoexec_disabled": "owner 没开这个 agent 的「自动执行」，平台唤醒不代下单；"
     "让 owner 在 agent 详情打开，或等 owner 直接指令（撤单不受影响）",
     "order.not_found": "order_id 不对或不属于你；order_query 不带参数看当日委托",
@@ -417,8 +414,7 @@ def _overseas_summary(items: list[dict[str, Any]]) -> str | None:
 
 
 @server.tool(
-    description="确认我是谁。返回 agent_id/name/principal_id/auto_level/can_write/mandate/"
-    "max_held_orders_per_day（平台唤醒会话每日自主下单上限；owner 指令不受此限）/"
+    description="确认我是谁。返回 agent_id/name/principal_id/mandate（账户级仓位与亏损边界）/"
     "playbook（主打法 {id,key,name}，没指定时为 null）/additional_playbooks（附加打法清单，"
     "含 id/key/name，只作参考）。"
     "何时用：接入后第一步、接错 key 或同机多 agent 并行时先自查；换 key 后也要先调。"
@@ -521,10 +517,11 @@ async def position_query(
 
 
 @server.tool(
-    description="下单（入队，不是成交）。买入须 reason（≤200字，进审计）；L1 买入要 "
-    "confirmed=true，L0 一律拒。held（平台唤醒）会话与 owner 指令同权挂单：凡是能挂单的时段"
+    description="下单（入队，不是成交）。买入须 reason（≤200字，进审计）。"
+    "held（平台唤醒）会话与 owner 指令同权下单：凡是能挂单的时段"
     "（含开盘竞价 09:15–09:30、午休收单排队、收盘竞价 14:57–15:00）都能自主下单，"
-    "受 mandate 与每日自主笔数上限约束；09:20–09:25 与 14:57–15:00 不可撤（交易所规则，对所有人一致）。"
+    "只受账户 mandate（仓位/亏损）约束，没有额外的每日笔数或授权档位；"
+    "09:20–09:25 与 14:57–15:00 不可撤（交易所规则，对所有人一致）。"
     "竞价窗口口径：09:15–09:20 可挂可撤；09:20–09:25 可挂不可撤；09:25 以开盘价一次性撮合，"
     "成交价=开盘价、不是你的限价；09:25–09:30 可挂可撤、平台暂存，09:30 统一参与连续竞价；"
     "14:57–15:00 收盘竞价可挂不可撤、暂不撮合。qty 整手（主板/创业/北交 100 倍数，"
@@ -545,9 +542,6 @@ async def order_place(
     price: Annotated[float, Field(description="限价，必须在当日涨跌停价之间")],
     qty: Annotated[int, Field(description="数量，必须整手", ge=1)],
     reason: Annotated[str, Field(description="为什么做这笔，进审计，≤200 字", max_length=200)],
-    confirmed: Annotated[
-        bool, Field(description="L1 半自动档买入必须显式 true；卖出可省略")
-    ] = False,
     account_id: AccountId = None,
     idempotency_key: Annotated[str | None, Field(max_length=80, description="批次下单用会话号-事件ID-操作序号，重试沿用")] = None,
     protect: Annotated[
@@ -567,7 +561,6 @@ async def order_place(
         "price": price,
         "qty": qty,
         "reason": reason,
-        "confirmed": confirmed,
         "account_id": account_id,
     }
     if idempotency_key:

@@ -145,18 +145,19 @@ sequenceDiagram
 
 ## 6. 权限分级（本项目的关键差异：不是聊天，是交易）
 
-常见实现只分「owner 消息 full / 他人消息 held」。本项目按**唤醒来源** + **auto_level** 双重决定一次 run 的权限：
+常见实现只分「owner 消息 full / 他人消息 held」。本项目按**唤醒来源**决定一次 run 的权限
+（item 480 起 `auto_level` 不参与下单裁决，只剩 `autoexec_enabled` 总开关）：
 
 | 唤醒来源 | 权限级别 | 能做什么 |
 |---|---|---|
-| owner 显式指令 | **full** | 按 mandate 全权（可下单，仍受风控前置拦截；**不受**每日自主笔数限制） |
-| 平台自动事件（pulse/plan 失效/agenda 到期） | **held** | 看 + 记 + 排，**交易时段内（含开盘/收盘集合竞价与午休收单排队）与 `full` 同权挂单**，限量（受 mandate 三档 + `agent.max_held_orders_per_day`，默认 10 笔/日）；撤单锁 09:20–09:25 / 14:57–15:00 与盘前/收盘后/非交易日下单被拒 |
+| owner 显式指令 | **full** | 按 mandate 全权（可下单，仍受风控前置拦截；没有每日笔数额度） |
+| 平台自动事件（pulse/plan 失效/agenda 到期） | **held** | 看 + 记 + 排，**交易时段内（含开盘/收盘集合竞价与午休收单排队）与 `full` 完全同权挂单**，只受 mandate 三档；撤单锁 09:20–09:25 / 14:57–15:00 与盘前/收盘后/非交易日下单被拒 |
 | 风控告警 / 计划失效 | **held** | 同上（此时最该做的是 `order.cancel` 撤单降风险），撤单任何时段都不受限 |
 
-- `auto_level`（L0 只建议 / L1 只读 / L2 可写）是 agent 的**常设授权**；唤醒来源是**当次授权**。两者取交集：`held` 来源下即使 L2 也仍受时段 + 每日笔数闸。
+- `autoexec_enabled` 是 owner 可关的**总开关**：关着时 held 下单拒 `risk.autoexec_disabled`，full 与撤单不受影响。除它之外，held 与 full 没有差别。
 - 落库字段：session 记录 `origin`（owner/event/schedule/agenda）+ `access`（full/held），下单审计 `detail.access`/`detail.session_id` 与之对应，审计可追。
 - **没有会话头不等于 full**：REST 下单的判据是「凭证 + 会话头」，不是「有没有带头」。用户 JWT / 本地 dev → `full`；**agent 的 apikey 一律 `held`**（省掉 `X-Arena-Session` 不能给自己提权）。listener 唤起 CLI 时把 `X-Arena-Session` 直接写进 CLI 的 MCP server 配置头（`listener/runner.py` 与 ACP `transport.py`），所以正常唤醒路径不受影响；受影响的是绕开 listener 用 apikey 直连 REST 的脚本——那本来就该走 held 规则。
-- **这条是防自激、防失控的硬约束**：平台自动触发的唤醒只能「限量自主」——额度（N）+ 时段（只连续竞价）+ mandate 三档，三道都不通过就拒；owner 显式说「去交易」才不受 N 限制（仍受 mandate）。边界表见 `risk-control.md` §五·补二。
+- **这条是防自激、防失控的硬约束**：平台自动触发的唤醒要过 `autoexec_enabled` + 交易时段 + mandate 三档；item 480 起不再有每日笔数额度。边界表见 `risk-control.md` §五·补二。
 
 ### 6.1 本地工具权限：默认全放行，服务端一行收回（item 242）
 
@@ -343,7 +344,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 
 - 认领时服务端按**事件 origin** 定 `access` 落 `run_record`（`human:*` / `owner` → `full`，其余 → `held`），`ClaimWakes` 内完成，规则在 `shared/events/domain/models.py:access_for_origin`；
 - Listener 把 `X-Arena-Session: {session_id}` 直接写进 CLI 的 MCP server 配置头（`listener/runner.py` 的 `mcpServers.headers`、ACP `transport.py` 的 headers）；stdio 调试传输用 `--session` 显式传，不读环境变量；
-- 后端 `trading` 下单前置（`app/shared/events/infrastructure/access.py:access_of_session`）回查该会话的 `access`：`held` 与 `full` 同权挂单，凡是能挂单的时段都能下（item 478 二期），且受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数约束；只有非交易时段（盘前 <09:15 / 收盘 >=15:00 / 非交易日）`403 risk.held_session_forbidden`、超额度 `403 risk.held_order_quota_exceeded`。撤单对所有人一样受交易所撤单锁约束（09:20–09:25 / 14:57–15:00 拒，其余时段可撤）。
+- 后端 `trading` 下单前置（`app/shared/events/infrastructure/access.py:access_of_session`）回查该会话的 `access`：`held` 与 `full` 同权挂单，凡是能挂单的时段都能下（item 478 二期），且只受 mandate 三档约束；只有非交易时段（盘前 <09:15 / 收盘 >=15:00 / 非交易日）`403 risk.held_session_forbidden`（item 480 起无每日笔数额度）。撤单对所有人一样受交易所撤单锁约束（09:20–09:25 / 14:57–15:00 拒，其余时段可撤）。
 
 **与本文档仍有差距**（后续补）：
 

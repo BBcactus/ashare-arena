@@ -151,7 +151,6 @@ def _render_trading_discipline(root: Path | None) -> str:
     for heading in (
         "二、下单前置 7 项",
         "三、账户 mandate",
-        "五·补、auto_level 授权档位",
         "五·补五、agent 自设交易规则（2026-12-05 落地，片 B）",
         "七、风控四道关",
         "八、防跑偏铁律",

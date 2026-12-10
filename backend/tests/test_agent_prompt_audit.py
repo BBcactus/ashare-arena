@@ -67,7 +67,6 @@ def _ctx(**overrides) -> WakeContext:
         "event_type": "market.limit_up_pool",
         "event_payload": {"batch_id": "turn-run-12", "message_id": 88},
         "mandate": MANDATE,
-        "max_held_orders_per_day": 5,
         "now_text": "2026-11-25 09:40 (Asia/Shanghai)",
     }
     base.update(overrides)
@@ -117,7 +116,6 @@ CASES = {
                 ]
             },
             mandate={},
-            max_held_orders_per_day=None,
         ),
         {},
         {},

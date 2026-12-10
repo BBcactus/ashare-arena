@@ -36,7 +36,6 @@ def _ctx(**overrides) -> WakeContext:
         "event_type": "market.limit_up",
         "event_payload": {"code": "600001"},
         "mandate": {"max_position_pct": 0.2},
-        "max_held_orders_per_day": 5,
         "now_text": "2026-11-26 10:30:00",
     }
     base.update(overrides)

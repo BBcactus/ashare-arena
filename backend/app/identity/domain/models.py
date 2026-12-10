@@ -28,9 +28,10 @@ class AgentStatus(StrEnum):
 
 
 class AutoLevel(StrEnum):
-    """常设授权（口径见 docs/risk-control.md §五·补）：
+    """历史授权档位（L0 只读 / L1 半自动 / L2 全自动）。
 
-    L0 只读（下单全拒）/ L1 半自动（买入需显式确认，卖出放行）/ L2 全自动。
+    item 480 起不再参与下单裁决——held 与 owner 指令同权，agent 一律全自动；
+    字段保留只给房间可达性/后台展示用，改它不会再限制下单。
     """
 
     L0 = "L0"
@@ -39,10 +40,10 @@ class AutoLevel(StrEnum):
 
 
 class AccessLevel(StrEnum):
-    """当次授权：owner 指令 full（可下单，不受每日自主笔数限制）/
-    平台事件 held（与 full 同权挂单：凡是能挂单的时段都能限量自主下单；
-    只有盘前/收盘后/非交易日不能下，撤单同样受交易所撤单锁约束；
-    见 item 129 / item 478）。"""
+    """当次授权：owner 指令 full / 平台事件 held。
+
+    item 480 起两者同权下单：凡是能挂单的时段都能下，只受账户 mandate 约束；
+    撤单同样受交易所撤单锁约束（见 item 129 / 478 / 480）。"""
 
     FULL = "full"
     HELD = "held"
@@ -122,9 +123,6 @@ class Agent:
     auto_level: AutoLevel
     autoexec_enabled: bool
     memory_namespace: str
-    #: 平台唤醒（held）会话每个交易日可自主下单的笔数上限；owner 指令不受此限。
-    #: 与 mandate 的 max_trades_per_day 是两道并列的闸（见 docs/risk-control.md）。
-    max_held_orders_per_day: int = 10
     engine: AgentEngine | None = None  # 绑定的执行端；None=未绑定
     engine_bound_at: datetime | None = None
     owner_user_id: UUID | None = None  # 归属用户（principal kind=user）；NULL=平台公共 agent

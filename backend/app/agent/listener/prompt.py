@@ -11,7 +11,7 @@
 7. **你能做什么**：能力清单（交易 / 本机 / 出网）+ 技能包入口
 8. **你能用什么工具**：MCP 工具名与返回结构（**不写授权**，授权在动态段）
 9. **你的订阅**：订阅模式 / 过滤 / 优先级快照
-10. **当前配置**：角色 / 打法 / mandate / 额度 / 自动执行 / 盯盘
+10. **当前配置**：角色 / 打法 / mandate / 自动执行 / 盯盘
 11. **收尾**：`wake_done` 契约
 
 动态段（`DYNAMIC_SECTION_KEYS`）跟用户消息走：`situation` / `owner_notes` / 续用轮的
@@ -103,7 +103,7 @@ PLATFORM_SECTION = """\
 - 交易时段对齐真实 A 股：09:15–09:20 可挂可撤；09:20–09:25 可挂**不可撤**；09:25 以开盘价一次性撮合；
   09:25–09:30 可挂可撤但不撮合（平台暂存，9:30 统一参与连续竞价）；09:30–11:30 与 13:00–14:57 连续竞价；
   14:57–15:00 收盘竞价暂不撮合、不可撤；其余时间不能下单。
-- 你的每一次下单都受 mandate 与当次授权约束，越权会被风控直接拒单。
+- 你的每一次下单都受账户 mandate 约束，越权会被风控直接拒单。
 - 账户不止一个时，下单/撤单/查持仓/查委托都显式传 `account_id`：不传只兜底到你的个人默认账户，
   比赛账户**永远不会**被自动兜底（没有个人账户时返回 `account.required`）。可用账户见「账户」段的清单。
 - 行情、账户、成交都以工具返回为准；拿不到数据看 `gap`，不要当 0，也不要凭记忆推算。"""
@@ -581,8 +581,6 @@ class WakeContext:
     event_payload: dict[str, Any] = field(default_factory=dict)
     event_receipts: bool = False
     mandate: dict[str, Any] = field(default_factory=dict)
-    #: 平台唤醒会话每日自主下单上限（`agent.max_held_orders_per_day`；None=不知道，不写进 prompt）
-    max_held_orders_per_day: int | None = None
     now_text: str = ""
     #: 角色闸门（item 111 / S2）：来自 `/api/v1/agent/me` 的 role_kind/trading_enabled/
     #: capabilities/output_contract。默认值 = 老服务端没回这些字段时的「交易角色」语义。
@@ -652,10 +650,9 @@ class WakeContext:
     role: str = ""
     playbook_name: str = ""
     additional_playbooks: list[str] = field(default_factory=list)
-    #: 自动执行与操作档位（owner 侧开关；`None` = 老服务端没回，不写进 prompt）
+    #: 自动执行总开关（owner 侧；`None` = 老服务端没回，不写进 prompt）。
+    #: item 480 起不再有 auto_level 档位，held 与 owner 指令同权。
     autoexec_enabled: bool | None = None
-    auto_level: str = ""
-    can_write: bool | None = None
     #: 当前盯盘条数（`watchlist_get` 的 count）；`None` = 不知道，不写数量
     watch_count: int | None = None
     #: 唤醒预算（`/agent/me` 的 budget）；空 = 按平台默认
@@ -695,7 +692,6 @@ def wake_context(
         event_payload=item.get("event_payload") or {},
         event_receipts=item.get("event_receipts") is True,
         mandate=me.get("mandate") or {},
-        max_held_orders_per_day=me.get("max_held_orders_per_day"),
         now_text=now_text,
         role_kind=str(me.get("role_kind") or "trading"),
         trading_enabled=bool(me.get("trading_enabled", True)),
@@ -737,8 +733,6 @@ def wake_context(
             if isinstance(ref, dict) and ref.get("name")
         ],
         autoexec_enabled=me.get("autoexec_enabled"),
-        auto_level=str(me.get("auto_level") or ""),
-        can_write=me.get("can_write"),
         watch_count=env.get("watch_count"),
         wake_budget=me.get("budget") or {},
         session_label=session_label,
@@ -985,13 +979,13 @@ def _capabilities(ctx: WakeContext) -> str:
             "`order_query(kind=\"triggers\")` 看状态）。其余止损和失效仍是你写的判断线，条件到了"
             "由你决定执行。等一个时点就在议程里写清到时要回答什么，只想到点叫醒就排下一次唤醒；"
             "动手前把设想写进计划（触发 / 仓位 / 止损 / 失效）。owner 开了「自动执行」时，平台"
-            "事件唤醒与 owner 指令同权挂单（凡是能挂单的时段都能按额度自主下单，"
+            "事件唤醒与 owner 指令同权挂单（凡是能挂单的时段都能按账户 mandate 自主下单，"
             "含开盘竞价与收盘竞价；09:20–09:25 与 14:57–15:00 能挂不能撤）"
             "（总开关在 owner 手上）；被拒就提醒 owner，不要重试。"
         ),
     ]
     if is_trader(ctx):
-        lines.append("- 交易：可下单，受 mandate 与当次授权约束。")
+        lines.append("- 交易：可下单，受账户 mandate（仓位/亏损）约束。")
     else:
         lines.append("- 交易：只读，不能下单（工具全可见，能不能开仓由角色闸门判）。")
     lines.append(
@@ -1392,7 +1386,7 @@ def _budget_text(budget: Mapping[str, Any] | None) -> str:
 
 
 def _config_lines(ctx: WakeContext) -> str:
-    """当前配置段（system）：角色 / 打法 / mandate / 额度 / 自动执行 / 盯盘。
+    """当前配置段（system）：角色 / 打法 / mandate / 自动执行 / 盯盘。
 
     这一段是**会话创建时的快照**：之后配置变更走 `agent.config_changed` 通知，
     权限与额度以平台实际校验为准（§3.5）。
@@ -1408,16 +1402,10 @@ def _config_lines(ctx: WakeContext) -> str:
     lines.append("- " + "；".join(items))
     if ctx.mandate:
         lines.append(_mandate_text(ctx.mandate))
-    quota = ctx.max_held_orders_per_day
-    quota_text = "按平台默认" if quota is None else "不限制" if quota == 0 else f"{quota} 笔"
-    lines.append(f"- 额度：每日最多自主下单 {quota_text}；唤醒预算：{_budget_text(ctx.wake_budget)}")
-    if ctx.autoexec_enabled is not None or ctx.auto_level:
-        autoexec = (
-            "未知" if ctx.autoexec_enabled is None else ("开" if ctx.autoexec_enabled else "关")
-        )
-        level = ctx.auto_level or "未知"
-        writable = "" if ctx.can_write is None else f"；可写：{'是' if ctx.can_write else '否'}"
-        lines.append(f"- 自动执行：{autoexec}；操作档位：{level}{writable}")
+    lines.append(f"- 唤醒预算：{_budget_text(ctx.wake_budget)}")
+    if ctx.autoexec_enabled is not None:
+        autoexec = "未知" if ctx.autoexec_enabled is None else ("开" if ctx.autoexec_enabled else "关")
+        lines.append(f"- 自动执行：{autoexec}")
     if ctx.watch_count is not None:
         lines.append(f"- 盯盘：{ctx.watch_count} 个（明细用 `watchlist_get` 查）")
     lines.append(
@@ -1841,7 +1829,7 @@ def _auction_settled_lines(payload: dict[str, Any]) -> list[str]:
 #: 全量 prompt 走 `_situation`、续用 prompt 走 `build_resume_sections`——两条路都得带上，
 #: 否则续用轮里 agent 会照旧去撞 `risk.autoexec_disabled`（Codex review on #67）。
 HELD_AUTOEXEC_LIMIT = (
-    "**本次 held 额外限制**：`order_place` 只在 owner 开了「自动执行」时才放行；"
+    "**本次 held 说明**：`order_place` 只在 owner 开了「自动执行」时才放行；"
     "没开会被拒 `risk.autoexec_disabled`，这种情况只能提醒 owner，不要重试。"
 )
 
@@ -2438,16 +2426,11 @@ def _situation(ctx: WakeContext) -> str:
             "下单请求一律会被拒（`role.trading_disabled`）。"
         )
     elif ctx.access == "held":
-        quota = ctx.max_held_orders_per_day
-        quota_text = (
-            "每日自主下单上限以服务端返回为准" if quota is None else "今日自主下单笔数不限制" if quota == 0 else f"今天最多自主下 {quota} 笔"
-        )
         lines.append(
-            "**当次授权：held（限额自主）**\n"
+            "**当次授权：held（与 owner 同权）**\n"
             "这次是平台自动触发的唤醒。**你和 owner 的直接指令同权挂单**：凡是能挂单的时段"
             "（连续竞价 + 开盘竞价 09:15–09:30 + 午休收单排队 + 收盘竞价 14:57–15:00）都可以"
-            f"自主下单，{quota_text}，并且照样受 mandate 三档约束；超限返回 "
-            "`risk.held_order_quota_exceeded`（消息里有已用/上限），别重试。\n"
+            "自主下单，只受账户 mandate（仓位/亏损）约束，没有每日笔数或授权档位限制。\n"
             "09:20–09:25（开盘竞价撤单锁）与 14:57–15:00（收盘竞价）能挂不能撤——这是交易所"
             "对所有人的规则，挂了就等 09:25 / 15:00 的集合竞价定价，成交价是集合竞价价、"
             "不是你的限价。09:15–09:20 的埋伏单在 09:25 按开盘价一次性撮合。"
@@ -2873,11 +2856,10 @@ def build_resume_sections(
         delta_lines.append("")
         delta_lines.append(memory_index.strip())
     if ctx.access == "held":
-        quota = ctx.max_held_orders_per_day
-        quota_text = "额度以服务端为准" if quota is None else "今日自主下单笔数不限制" if quota == 0 else f"今日最多自主下 {quota} 笔"
         delta_lines.append(
             "- **当次授权：held**（与 owner 指令同权挂单：凡是能挂单的时段都能下，"
-            f"含开盘竞价 09:15–09:30 与收盘竞价 14:57–15:00，{quota_text}，受 mandate 约束；"
+            "含开盘竞价 09:15–09:30 与收盘竞价 14:57–15:00，只受账户 mandate 约束，"
+            "没有每日笔数或授权档位限制；"
             "09:20–09:25 与 14:57–15:00 能挂不能撤、撤单会被拒；盘前/收盘后不可下单）"
         )
         # 续用轮也要带上授权限制：上一轮的静态段里没有它（S1a 已把它从 tools 挪走）。

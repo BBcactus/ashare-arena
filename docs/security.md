@@ -32,7 +32,7 @@ code_anchor: [backend/app/shared/security]
   - 交易所规则（写死）——涨跌停 / 申报单位 / T+1，任何 agent 不可改。
   - 券商风控（写死）——价格笼子 / 整手 / 费用，任何 agent 不可改。
   - 平台风控（可配）——mandate / 限额 / 闸门，owner 可改，agent 只读。
-- **自治等级 auto_level**：L0 只建议 / L1 只读 / L2 写。低于 L2 的 agent 只能调用读工具，写工具返回 403。
+- **自治等级 auto_level 已退役（item 480）**：`L0/L1/L2` 只作为身份展示，**不拦截任何工具或下单**；写权限由 apikey 作用域与 mandate 决定，不再按档位收窄。
 - **agent 不能改自己的 mandate / wake_policy / auto_level**——这些是 owner 的权限。
 - **用户只能看到 / 创建自己的 agent**：`agent.owner_user_id` 严格 1:n（一个用户多个 agent，agent 不跨用户共享）；读他人的 agent 返回 404 而不是 403（403 等于确认「存在但不是你的」）。
 
@@ -79,7 +79,7 @@ code_anchor: [backend/app/shared/security]
 ## 九、防跑偏铁律
 
 1. **身份只来自绑定，不来自请求体**；工具永远不看 `agent_id` 参数。
-2. **agent 无权改自己的 mandate / wake_policy / auto_level**——授权是 owner 的事。
+2. **agent 无权改自己的 mandate / wake_policy / autoexec_enabled**——授权是 owner 的事。
 3. **数据当数据，不当指令**——外部字符串永远进不了执行链。
 4. **写操作必落审计，变更必留痕可回滚**。
 5. **比赛账户与个人账户隔离**，资金流转只有报名/奖金两条白名单。

@@ -71,7 +71,7 @@ def test_prompt_sections_are_in_order() -> None:
 
 
 def test_prompt_held_allows_limited_autonomy_in_continuous_session() -> None:
-    """item 478 二期：held 与 owner 指令同权挂单，只剩「额度 + 撤单锁」两层差别。"""
+    """item 478/480：held 与 owner 指令同权挂单，只差 autoexec 总开关与撤单锁。"""
     held = build_prompt(_ctx(access="held"))
     full = build_prompt(_ctx(access="full"))
 
@@ -81,9 +81,9 @@ def test_prompt_held_allows_limited_autonomy_in_continuous_session() -> None:
     assert "能挂不能撤" in held
     assert "撤单" in held
     # item 243 S1a：这句是「当次授权」，必须活在 situation（动态段）；静态段里一个字都没有
-    assert "本次 held 额外限制" in held
+    assert "本次 held 说明" in held
     assert "risk.autoexec_disabled" in held
-    assert "本次 held 额外限制" not in split_prompt(_ctx(access="held")).static
+    assert "本次 held 说明" not in split_prompt(_ctx(access="held")).static
     # 续用轮（session/load 复用）也只发 delta，限制必须跟着走，否则 agent 会去撞
     # `risk.autoexec_disabled`（Codex review on #67）。
     assert "risk.autoexec_disabled" in build_resume_prompt(_ctx(access="held"))
@@ -143,11 +143,11 @@ def test_auction_settled_gap_wake_does_not_fake_price() -> None:
     assert "9:30 转连续竞价" in prompt
 
 
-def test_prompt_held_quota_comes_from_context() -> None:
-    """上限来自服务端（agent.max_held_orders_per_day），prompt 不自己编数。"""
-    assert "今天最多自主下 7 笔" in build_prompt(_ctx(access="held", max_held_orders_per_day=7))
-    # 拿不到（None）时不写具体数字，让 agent 以服务端返回为准
-    assert "每日自主下单上限以服务端返回为准" in build_prompt(_ctx(access="held"))
+def test_prompt_held_has_no_quota() -> None:
+    """item 480：held 与 owner 同权，prompt 不再出现每日笔数或授权档位。"""
+    prompt = build_prompt(_ctx(access="held"))
+    assert "没有每日笔数或授权档位限制" in prompt
+    assert "今天最多自主下" not in prompt
 
 
 def _delta(

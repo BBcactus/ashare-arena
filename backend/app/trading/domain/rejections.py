@@ -39,13 +39,12 @@ _MARKET_CODES = frozenset(
 )
 
 #: 平台层拒单码前缀（mandate / 熔断 / 会话降权）
-#: `risk.held_` 覆盖 held 会话两道闸：held_session_forbidden（非交易时段）/
-#: held_order_quota_exceeded（每日自主笔数）。竞价窗口禁单码（held_auction_forbidden）
-#: 已随 item 478 二期退役——held 与 full 同权挂单。
+#: `risk.held_` 覆盖 held 非交易时段闸（held_session_forbidden）。竞价窗口禁单码
+#: （held_auction_forbidden，item 478）与每日自主笔数码（held_order_quota_exceeded，
+#: item 480）均已退役；auto_level 档位闸同批退役。
 _PLATFORM_PREFIXES = (
     "risk.mandate.",
     "risk.breaker.",
-    "risk.auto_level.",
     "risk.frozen",
     "risk.held_",
     # §5.12 风险第 1 行：触发引擎 stale，平台自身保护不可用——不是市场/券商问题

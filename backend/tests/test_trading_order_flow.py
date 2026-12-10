@@ -271,21 +271,6 @@ class FakeRepo:
             and (until is None or o.submitted_at < until)
         )
 
-    async def count_held_orders_since(self, actor_id: str, since) -> int:
-        """口径同 shared.audit.store：数 place_order 成功审计里 detail.access=held 的行。
-
-        假仓储不记 `created_at`（AuditRecord 没有这个字段，真实行由 DB 默认值给），
-        所以这里忽略 `since`——测试里所有委托都在同一天，跨日边界由 SQL 层负责。
-        """
-        return sum(
-            1
-            for a in self.audits
-            if a.action == "place_order"
-            and a.result == "success"
-            and a.actor_id == actor_id
-            and (a.detail or {}).get("access") == "held"
-        )
-
     # ---- agent 交易规则（片 B）：假仓储按 agent 存取，enabled_only 过滤同 SQL ----
 
     async def list_rules_by_agent(self, agent_id: UUID, *, enabled_only: bool = True):
@@ -587,23 +572,28 @@ async def test_reject_when_cash_insufficient_and_audit_rejected():
 async def test_reject_emits_order_rejected_event_with_scope():
     """拒单不入队，但必须进事件流：agent 才能被叫醒/在 event_list 里看到原因。"""
     repo, market = _setup()
+    account = repo.accounts[PERSONAL_ACCOUNT_ID]
+    account.rules = replace(
+        account.rules,
+        mandate=replace(account.rules.mandate, max_trades_per_day=0),
+    )
     with pytest.raises(Forbidden) as exc:
         await place_order(
             repo,
             market,
             _settings(),
             PlaceOrderCommand(
-                code="600000", side="buy", price=Decimal("10.00"), qty=100, auto_level="L0"
+                code="600000", side="buy", price=Decimal("10.00"), qty=100
             ),
             now=NOW,
         )
-    assert exc.value.code == "risk.auto_level.readonly"
+    assert exc.value.code == "risk.mandate.trades"
     assert repo.orders == {}
     (event,) = repo.events
     assert event.type == "trading.order_rejected"
     assert event.severity == 1
     assert event.subject_type == "stock" and event.subject_id == "600000"
-    assert event.payload["reason_code"] == "risk.auto_level.readonly"
+    assert event.payload["reason_code"] == "risk.mandate.trades"
     assert event.payload["scope"] == "platform"
     assert event.payload["code"] == "600000"
     assert event.dedupe_key == f"reject:{PERSONAL_ACCOUNT_ID}:{NOW.isoformat()}:600000"
@@ -983,21 +973,6 @@ async def test_mandate_unpriced_position_fails_closed():
     assert excinfo.value.code == CODE_UNPRICED
     assert excinfo.value.detail["codes"] == ["600000"]
 
-
-@pytest.mark.asyncio
-async def test_auto_level_blocks_order_before_market_lookup() -> None:
-    """L0 只读档直接拒单（拒单码归 platform 层）。"""
-    repo, market = _setup("100000.00")
-    cmd = PlaceOrderCommand(
-        code="600000", side="buy", price=Decimal("10.00"), qty=100, auto_level="L0"
-    )
-    with pytest.raises(Forbidden) as exc:
-        await place_order(repo, market, _settings(), cmd, now=NOW)
-    assert exc.value.code == "risk.auto_level.readonly"
-    from app.trading.domain.rejections import RejectionScope, scope_of
-
-    assert scope_of(exc.value.code) is RejectionScope.PLATFORM
-    assert not repo.orders
 
 
 async def test_mandate_defaults_used_when_not_configured():

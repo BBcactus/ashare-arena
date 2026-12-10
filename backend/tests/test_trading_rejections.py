@@ -36,7 +36,6 @@ def test_mandate_and_breaker_are_platform_scope() -> None:
         "risk.mandate.forbidden",
         "risk.breaker.daily_loss",
         "risk.held_session_forbidden",
-        "risk.held_order_quota_exceeded",
     ):
         assert scope_of(code) is RejectionScope.PLATFORM, code
 

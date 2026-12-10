@@ -59,10 +59,9 @@ from app.trading.application.protection import (
     cancel as cancel_trigger_legs,
 )
 from app.trading.application.rules import check_agent_rules
-from app.trading.application.session_window import CODE_HELD_QUOTA_EXCEEDED, ensure_held_window
+from app.trading.application.session_window import ensure_held_window
 from app.trading.domain.account_rules import check_account_rules
 from app.trading.domain.anomaly import CODE_ANOMALY_PAUSE
-from app.trading.domain.auto_level import check_auto_level
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER
 from app.trading.domain.mandate import (
     CODE_DAILY_LOSS,
@@ -105,15 +104,11 @@ class PlaceOrderCommand:
     idempotency_key: str | None = None
     agent_id: UUID | None = None
     account_id: UUID | None = None
-    confirmed: bool = False        # L1 半自动档的显式确认
-    auto_level: str | None = None  # 当次授权档位（api 从身份取）
     # 当次会话授权（api 从 `X-Arena-Session` 回查）：held = 平台唤醒后自主，full = owner 指令。
-    # held 多两道闸：非交易时段拒（session_window）+ 每日自主笔数上限；full 不受 N 约束。
-    # 挂单权与 full 同权：所有 can_place 时段都能下（item 478 二期，owner「跟人一样」）。
+    # held 与 full 同权挂单（item 478 / item 480）：只剩非交易时段闸与 autoexec 总开关，
+    # 不再有每日笔数或 auto_level 档位限制。
     session_access: str = FULL_ACCESS
     session_id: str | None = None
-    # agent 上的每日自主下单上限（`agent.max_held_orders_per_day`）；None 走 settings 兜底
-    held_order_quota: int | None = None
     # 执行链 §4.2：归因与排序。`risk_trigger` = 保护子单，跳过交易类闸门（§3.3）。
     origin: str = "agent"
     priority: int = 100
@@ -559,7 +554,7 @@ async def place_order(
         # 保护子单同样被 kill_switch 拦（§3.3 闸门矩阵里唯一的全拦项）。
         await ensure_not_killed(repo)
         # 自动执行总开关（item 136）：平台唤醒（held）且 agent 没开 autoexec 时，
-        # 连 L0/L1/L2 与时段/额度都不用看，直接拒；owner 指令（full）不拦。
+        # 连时段与 mandate 都不用看，直接拒；owner 指令（full）不拦。
         # 撤单不经过 place_order，因此「撤单永远放行」天然成立。
         if held and cmd.agent_id is not None:
             ensure_autoexec_allowed(
@@ -570,10 +565,8 @@ async def place_order(
             )
         if held:
             # 平台唤醒的会话：与 owner 直接指令同权挂单（含三张竞价窗口、午休排队、
-            # 收盘竞价），只剩「非交易时段」这一道（item 478 二期）。
+            # 收盘竞价），只剩「非交易时段」这一道（item 478 二期 / item 480）。
             ensure_held_window(now)
-        if not risk_trigger:
-            check_auto_level(cmd.auto_level, side=cmd.side, confirmed=cmd.confirmed)
 
         # ---- 统一交易窗口闸门（item 88 P1-3）----
         # 口径（docs/trading-rules-reference.md §1）：盘前（<09:15）、收盘（>=15:00）、
@@ -782,32 +775,6 @@ async def place_order(
                     detail=violation.to_detail(),
                 )
 
-        # ---- 每日自主下单笔数（只数 held；owner 指令不受 N 约束） ----
-        # 位置在资金/持仓之后：先给「钱不够」这种具体理由，再谈额度。
-        # 口径见 TradingRepository.count_held_orders_since：成功入队的 held 委托，
-        # 未成交也算（它已占 mandate 额度、已冻结资金）。
-        if held:
-            # count-then-insert，必须和 mandate 笔数一样先锁账户
-            if not await repo.try_lock_account(account.id):
-                raise Conflict(
-                    "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
-                )
-            quota = (
-                cmd.held_order_quota
-                if cmd.held_order_quota is not None
-                else settings.default_max_held_orders_per_day
-            )
-            used = await repo.count_held_orders_since(
-                actor_id, combine_cn(today, time.min)
-            )
-            if quota > 0 and used >= quota:
-                raise Forbidden(
-                    f"平台唤醒的自主下单已达今日上限（今日已用 {used}/{quota} 笔）；"
-                    "剩余交易需 owner 显式指令",
-                    code=CODE_HELD_QUOTA_EXCEEDED,
-                    detail={"used": used, "quota": quota, "day": today.isoformat()},
-                )
-
         # ---- mandate 前置风控（只拦买入；越权不是 bug 是特性） ----
         if side is Side.BUY and not risk_trigger:
             # 先锁账户：笔数是 count-then-insert，不加锁两笔并发会一起看到 4 笔都放行
@@ -1009,8 +976,8 @@ async def place_order(
                 "qty": cmd.qty,
                 "est_fee": str(est_fee),
                 "frozen_cash": str(account.frozen_cash),
-                # 来源标记：held = 平台唤醒后自己下的（每日自主笔数按它统计，见
-                # shared.audit.store.count_held_orders）；full = owner 指令
+                # 来源标记：held = 平台唤醒后自己下的；full = owner 指令。
+                # 只用于事后复盘/归因，不再参与任何额度计算（item 480）。
                 ORDER_ACCESS_KEY: access_value,
                 "session_id": cmd.session_id,
             },

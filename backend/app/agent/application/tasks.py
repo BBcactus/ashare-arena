@@ -12,7 +12,7 @@
 3. **权限不随任务走**：这里只写任务与事件，不碰 `run_record.access`，也不改目标
    agent 的 mandate / autoexec。任务通知的 origin 是 `agent:{id}`，发布层给出的会话
    授权仍是 `held`（见 `shared/events/domain/models.py::access_for_origin`）——被派活的
-   agent 下单仍要过自己的 autoexec / access / auto_level 三闸。
+   agent 下单仍要过 autoexec 总开关、交易时段与账户 mandate。
 """
 from __future__ import annotations
 

@@ -3,16 +3,16 @@
 owner 的裁决（2026-11-24）：`autoexec_enabled=false`（建表默认值）时，
 **一切「平台触发」的下单请求一律拒绝**；撤单永远放行，owner 本人会话（access=full）不拦。
 
-这是比 `access` / `auto_level` 更外层的前置闸：
+这是 held 会话唯一的前置总开关（item 480 起没有 auto_level 档位与每日笔数额度）：
 
-    autoexec_enabled（总开关）→ access（held/full）→ auto_level（L0/L1/L2）
+    autoexec_enabled（总开关）→ access（held/full）→ 交易时段 → 账户 mandate
 
 - `held` = 平台唤醒后自主（event/schedule/agenda/风控告警）；
 - `full` = owner 显式指令（用户 JWT、本地 dev），不受本闸限制——
   「关掉自动执行」不等于「owner 不能让 agent 动手」。
 
 读开关的值由调用方从仓储取（`TradingRepository.agent_autoexec_enabled`），
-本模块只做纯判断，方便单测覆盖三闸的先后关系。
+本模块只做纯判断，方便单测覆盖闸门先后关系。
 """
 from __future__ import annotations
 

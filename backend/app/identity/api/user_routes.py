@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import contextlib
-from datetime import datetime, time
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -87,7 +87,6 @@ from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.agent_purge.sql_store import SqlAgentPurge
 from app.shared.audit.records import AuditRecord
-from app.shared.audit.store import count_held_orders
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -101,7 +100,7 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from app.shared.kernel.query import reject_unknown_query_params
-from app.shared.kernel.time import combine_cn, now_cn, now_utc, to_beijing_iso, trade_date_of
+from app.shared.kernel.time import now_utc, to_beijing_iso
 from app.trading.application import rules as rules_uc
 from app.trading.infrastructure.sql_repository import trading_repo_scope
 
@@ -333,19 +332,11 @@ async def get_my_agent(user: UserDep, agent_id: UUID):
         summary = await GetAgentHistorySummary(
             SqlAgentHistoryRepository(session)
         ).execute(agent.id)
-        # 今日自主下单已用笔数（口径见 shared.audit.store.count_held_orders）；
-        # 只在详情页算，列表页跳过（列表里 N 次查询不值当）
-        held_orders_today = await count_held_orders(
-            session,
-            actor_id=str(agent.id),
-            since=combine_cn(trade_date_of(now_cn()), time.min),
-        )
         # 出网开关（片 D）：每个 agent 一行配置（scope=agent id），缺行=开。
         # 写入口是下面的 `PUT /my/agents/{id}/web-access`。
         allow_web = await is_web_allowed(session, agent.id)
     payload = agent_payload(agent)
     payload.update(presence.get(agent.id, {"online": False, "last_seen_at": None}))
-    payload["held_orders_today"] = held_orders_today
     payload["allow_web"] = allow_web
     payload["history_summary"] = {
         "total": summary.total,
@@ -773,12 +764,6 @@ class UpdateMyAgentBody(BaseModel):
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
     max_trades_per_day: int | None = Field(None, ge=0)
-    # 平台唤醒（held）会话每日自主下单上限（item 129 的闸，item 138 补的入口）。
-    # 口径：当天 held **成功受理**（已入队，含未成交）的笔数，撤单不计、拒单不计。
-    # 0 表示不限制笔数；禁止自主下单仍由 autoexec_enabled=false 表达。
-    max_held_orders_per_day: int | None = Field(
-        None, ge=0, le=50, description="held 会话每日自主下单上限（0 表示不限制，1..50 笔，撤单不计）"
-    )
     # 自动执行总开关（item 136）：false 时平台唤醒（held）不再代 agent 下单；
     # owner 直接指令仍可执行。撤单永远放行。
     autoexec_enabled: bool | None = None
@@ -815,13 +800,6 @@ async def update_my_agent(user: UserDep, agent_id: UUID, body: UpdateMyAgentBody
             detail["autoexec_enabled"] = {
                 "before": before.autoexec_enabled,
                 "after": agent.autoexec_enabled,
-            }
-        if "max_held_orders_per_day" in changes:
-            # 谁（actor_id=username）什么时候（审计 created_at）把 N 从几改成几——配额是
-            # 限权字段，改小可能导致 agent 当天「突然不能下单」，事后要能追到是人改的。
-            detail["max_held_orders_per_day"] = {
-                "before": before.max_held_orders_per_day,
-                "after": agent.max_held_orders_per_day,
             }
         mandate_fields = {
             "max_position_pct",
