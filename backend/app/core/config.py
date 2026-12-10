@@ -219,6 +219,15 @@ class Settings(BaseSettings):
     quiet_news_digest_max_items: int = 10
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
+    # 集合竞价**过程**多帧采集（auction_frame，S3）：09:15–09:25 按 20 秒节律抓全市场
+    # 虚拟匹配价/量，落 `auction_frame`（与 auction_daily 并存，不被 matcher/风控读）。
+    # 默认关：先 shadow 观察一周再开（设计稿 §5.2）。间隔**不要改成 3s/30s**——
+    # 调度器 tick 20s，30s 实际会退化成 40s；3s 会让一帧（全市场 ≈45 个请求）自激堆积。
+    auction_process_enabled: bool = False
+    auction_process_interval_seconds: float = 20.0
+    # 0 = 全市场（源适配器按 `securities.status='active'` 自解析）；>0 只采前 N 只，
+    # 仅用于限流调试/压测，不要在生产靠它限制采集范围。
+    auction_process_max_symbols: int = 0
     # 开盘集合竞价结算（09:25:10）：把 09:15–09:25 的竞价单按真实开盘价一次性撮合。
     # 关掉后竞价单会留到 09:30 由 matcher 兜底清标记、转连续竞价。
     auction_settle_enabled: bool = True
