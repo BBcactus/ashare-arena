@@ -33,6 +33,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.marketdata.application.sector_flow_local import share_crowd
 from app.marketdata.domain.models import (
     AuctionFrame,
     AuctionTick,
@@ -3059,7 +3060,7 @@ class SqlSyncRepository:
             share = float(row.share or 0)
             flow = flows.get(row.board_code)
             past = history.get(row.board_code) or []
-            base = sum(past) / len(past) if past else None
+            crowd = share_crowd(share, past)
             boards.append(
                 {
                     "board_code": row.board_code,
@@ -3068,7 +3069,7 @@ class SqlSyncRepository:
                     "trade_date": day,
                     "amount": row.amount,
                     "share": round(share, 4),
-                    "crowd": round(share / base, 3) if base else None,
+                    "crowd": float(crowd) if crowd is not None else None,
                     "change_pct": flow.change_pct if flow else None,
                     "turnover_pct": None,
                     "up_count": row.up_count,
@@ -3391,14 +3392,14 @@ class SqlSyncRepository:
                 for day in days[1:]
                 if day in by_board[row.board_code]["shares"]
             ]
-            base = sum(history) / len(history) if history else None
             share = float(row.share or 0)
+            crowd = share_crowd(share, history)
             boards.append(
                 {
                     "board_code": row.board_code,
                     "board_name": row.board_name,
                     "share": round(share, 4),
-                    "crowd": round(share / base, 3) if base else None,
+                    "crowd": float(crowd) if crowd is not None else None,
                     "amount": row.amount,
                     "up_count": row.up_count,
                     "down_count": row.down_count,

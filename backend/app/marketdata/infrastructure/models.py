@@ -324,7 +324,16 @@ class ZtReason(Base):
 
 
 class SectorDaily(Base):
-    """板块水位（行业/概念/申万四口径）。crowd = share / 5日均值。"""
+    """板块水位（行业/概念/申万四口径）。
+
+    口径（读侧现算，见 `sector_flow_local.share_crowd`）：
+    - `crowd` = 当日 share ÷ **前 5 个已收盘交易日** share 均值（不含当天）；
+    - `rank_pct` = 当日 share 在**同 kind 板块横截面**中的名次（1=最高），
+      不是「自身 60 日分位」；
+    - `share_delta` / `main_net` / `zt_count` / `crowd` / `rank_pct` 这几列上游
+      从不写值（恒 NULL），板块榜与选股都在读侧现算；是否回补落库是待决项
+      （见 `docs/design/sector-water-bowl.md` S0）。
+    """
 
     __tablename__ = "sector_daily"
     source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
@@ -345,8 +354,8 @@ class SectorDaily(Base):
     board_name: Mapped[str] = mapped_column(TEXT, nullable=False)
     amount: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 板块成交额（元）
     share: Mapped[Decimal | None] = mapped_column(RATIO)  # 成交额占同 kind 比
-    rank_pct: Mapped[Decimal | None] = mapped_column(RATIO)  # 60 日分位
-    crowd: Mapped[Decimal | None] = mapped_column(RATIO)
+    rank_pct: Mapped[Decimal | None] = mapped_column(RATIO)  # 当日 share 横截面名次（1=最高）
+    crowd: Mapped[Decimal | None] = mapped_column(RATIO)  # share / 前 5 个已收盘交易日均值
     share_delta: Mapped[Decimal | None] = mapped_column(RATIO)
     # 板块榜行情列：涨跌家数与当日涨停数
     up_count: Mapped[int | None] = mapped_column(Integer)

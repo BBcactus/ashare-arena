@@ -291,8 +291,8 @@ kind            text        -- industry/concept/sw
 trade_date      date
 amount          Decimal(18,2) -- 板块成交额（item 139 起采集写入）
 share           Decimal(7,4)  -- 板块成交额占同 kind 比
-rank_pct        Decimal(7,4)  -- 60日分位
-crowd           Decimal(7,4)  -- share/5日均值
+rank_pct        Decimal(7,4)  -- 当日 share 的同 kind 横截面名次归一化（1=最高；不是自身 60 日分位）
+crowd           Decimal(7,4)  -- share / 前 5 个已收盘交易日 share 均值（不含当天；不足 5 日为空）
 share_delta     Decimal(7,4)
 up_count        int         -- 上涨家数（东财 f104；item 139 起写入，历史 NULL=未采集）
 down_count      int         -- 下跌家数（东财 f105；同上）

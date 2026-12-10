@@ -45,7 +45,11 @@ from app.analysis.domain.screen_fields import (
     LHB_WINDOWS,
 )
 from app.analysis.infrastructure.indicator_table import FACT_INDICATOR as _FACT_INDICATOR
-from app.marketdata.application.sector_flow_local import aggregate_sector_flow
+from app.marketdata.application.sector_flow_local import (
+    WATER_HISTORY_DAYS,
+    aggregate_sector_flow,
+    share_ratio,
+)
 from app.marketdata.domain.models import FlowTick
 from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, TEXT, TZ
 from app.shared.kernel.errors import InvalidArgument
@@ -57,8 +61,10 @@ from app.shared.kernel.trading_rules import board_of, limit_pct, normalize_code
 _MIN_LOOKBACK = 6
 # 涨跌幅比较容差：Numeric(7,4) 落库四舍五入后与理论涨跌停比例可能差一点。
 _LIMIT_TOL = 0.0005
-# 板块拥挤度 = 当日成交占比 / 近 N 日均值；与采集口径（sector_daily.crowd）一致。
-_CROWD_WINDOW = 5
+# 板块拥挤度 = 当日成交占比 / 前 5 个已收盘交易日成交占比均值；口径常量在
+# `sector_flow_local.WATER_HISTORY_DAYS`（收盘/盘中/选股共用同一个）。
+# 板块自身水位 = 当日成交占比 / 前 30 个已收盘交易日成交占比均值（S 板块水位片）。
+_SHARE_BASELINE_DAYS = 30
 
 _KLINE = table(
     "kline_daily",
@@ -679,6 +685,7 @@ class SqlScreenMarket:
                 "sector_zt_count": item["zt_count"],
                 "sector_main_net": item["main_net"],
                 "sector_crowd": item["crowd"],
+                "sector_water_30": item["water_30"],
                 "sector_rank": item["rank"],
                 "_sector_kind": sector.kind,
                 "_sector_name": board_name,
@@ -803,7 +810,7 @@ class SqlScreenMarket:
                     if item["source"] is None:
                         item["source"] = "sector_daily"
                 item["crowd"] = _as_float(row.crowd)
-            await self._fill_crowd_from_share(trade_date, kind, slot)
+            await self._fill_share_baselines(trade_date, kind, slot)
 
         for board_code, rank in rank_values(
             {
@@ -871,24 +878,33 @@ class SqlScreenMarket:
             item["main_net"] = _as_float(aggregate.main_net)
             item["source"] = "tick"
 
-    async def _fill_crowd_from_share(
+    async def _fill_share_baselines(
         self, trade_date: date, kind: str, slot: Callable[[str], dict[str, Any]]
     ) -> None:
-        """`sector_daily.crowd` 上游恒 NULL，按 share / 近 5 日均值现算同一口径。"""
+        """`sector_daily` 的 crowd / 自身 30 日水位上游恒 NULL，读侧按 share 现算。
+
+        全项目唯一口径（`sector_flow_local.share_ratio`，crowd 只是 window=5 的特例），两条硬约束：
+        - **历史不含当天**：当天的实时 share 不能进分母，否则比值恒等于 1；
+        - **不足窗口给 None**：crowd 要 5 个、`water_30` 要 30 个已收盘交易日，
+          缺就当缺（不拿更短窗口凑数，也不把缺数据当 0）。
+
+        一次查询同时算两个窗口：`dates` 取最近 30 个已收盘交易日，
+        前 5 个算 crowd，全部 30 个算 water_30。
+        """
         dates = list(
             (
                 await self._session.execute(
                     select(_SECTOR_DAILY.c.trade_date)
                     .distinct()
-                    .where(_SECTOR_DAILY.c.trade_date <= trade_date)
+                    .where(_SECTOR_DAILY.c.trade_date < trade_date)
                     .order_by(_SECTOR_DAILY.c.trade_date.desc())
-                    .limit(_CROWD_WINDOW)
+                    .limit(_SHARE_BASELINE_DAYS)
                 )
             )
             .scalars()
             .all()
         )
-        if len(dates) < _CROWD_WINDOW or dates[0] != trade_date:
+        if not dates:
             return
         shares: dict[str, dict[date, float]] = {}
         for row in (
@@ -905,7 +921,7 @@ class SqlScreenMarket:
                     )
                 )
                 .where(
-                    _SECTOR_DAILY.c.trade_date.in_(dates),
+                    _SECTOR_DAILY.c.trade_date.in_([trade_date, *dates]),
                     _SECTOR_META.c.kind == kind,
                 )
             )
@@ -914,12 +930,22 @@ class SqlScreenMarket:
             if share is not None:
                 shares.setdefault(row.board_code, {})[row.trade_date] = share
         for board_code, by_date in shares.items():
-            if len(by_date) < _CROWD_WINDOW:
-                continue
-            mean = sum(by_date.values()) / _CROWD_WINDOW
             today_share = by_date.get(trade_date)
-            if mean > 0 and today_share is not None:
-                slot(board_code)["crowd"] = today_share / mean
+            item = slot(board_code)
+            crowd = share_ratio(
+                today_share,
+                [by_date[day] for day in dates[:WATER_HISTORY_DAYS] if day in by_date],
+                window=WATER_HISTORY_DAYS,
+            )
+            if crowd is not None:
+                item["crowd"] = float(crowd)
+            water_30 = share_ratio(
+                today_share,
+                [by_date[day] for day in dates[:_SHARE_BASELINE_DAYS] if day in by_date],
+                window=_SHARE_BASELINE_DAYS,
+            )
+            if water_30 is not None:
+                item["water_30"] = float(water_30)
 
     def _build_row(
         self,
@@ -1074,6 +1100,8 @@ def _board_metrics() -> dict[str, Any]:
         "zt_count": None,
         "main_net": None,
         "crowd": None,
+        # 当日 share ÷ 前 30 个已收盘交易日 share 均值（板块自身水位基线）。
+        "water_30": None,
         "rank": None,
         # 涨幅/主力净额的来源：sector_flow_daily（收盘定格）/ tick（盘中现算）/ None。
         "source": None,
@@ -1103,6 +1131,7 @@ def _sector_blanks(kind: str) -> dict[str, Any]:
         "sector_zt_count": None,
         "sector_main_net": None,
         "sector_crowd": None,
+        "sector_water_30": None,
         "sector_rank": None,
         "_sector_kind": kind,
         "_sector_name": None,

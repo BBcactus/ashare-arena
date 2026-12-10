@@ -1575,9 +1575,10 @@ async def auction_process_get(
 
 
 @server.tool(
-    description="板块水位：今日成交额占比、60 日分位（rankPct）、拥挤度、占比变化。"
-    "何时用：判断板块在高位还是低位、钱是不是在往这里集中。"
-    "读法：rankPct≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。"
+    description="板块水位：今日成交额占比、横截面名次（rankPct，同 kind 板块内 1=最高）、拥挤度。"
+    "何时用：判断板块热度在横截面上靠前还是靠后、钱是不是在往这里集中。"
+    "读法：rankPct 是**当日 share 的横截面名次**（同 kind 板块内 1=最高），必须配合涨跌幅——"
+    "名次靠前+上涨是主线，名次靠前+下跌是退潮。"
     "参数：kind=industry/concept（默认 industry）；**选股/找主线优先 kind=concept**（行业只是归类）；"
     "limit 默认 8、上限 60。"
     "返回：fact.kind/boards[]（name/amount_share/rank_pct/change_pct/crowd 等，以库为准）。"

@@ -1017,6 +1017,60 @@ class SectorWaterRow:
         return payload
 
 
+def _window_mean(history: Sequence[Decimal | float], window: int) -> Decimal | None:
+    """前 `window` 个已收盘交易日 share 的算术均值；不足窗口或均值 <= 0 返回 None。"""
+    values = tuple(history)[:window]
+    if len(values) < window:
+        return None
+    base = sum((Decimal(str(value)) for value in values), Decimal(0)) / Decimal(window)
+    return base if base > 0 else None
+
+
+def crowd_base(history: Sequence[Decimal | float]) -> Decimal | None:
+    """crowd 分母：**前 `WATER_HISTORY_DAYS` 个已收盘交易日** share 的算术均值。
+
+    全项目唯一口径（收盘 `sector_water` / `sector_board_rows` 与盘中
+    `live_sector_water` 共用），三条硬约束：
+    - **历史不含当天**：盘中当天的实时 share 不能进分母，否则 crowd 恒等于 1；
+    - **不足 `WATER_HISTORY_DAYS` 个已收盘交易日返回 None**：不拿更短窗口凑数，
+      也不把「缺数据」当 0（缺就当缺，由调用方给 gap）；
+    - **分母 <= 0 返回 None**：除零不产生 inf。
+
+    `history` 按「由近到远」传，只取前 `WATER_HISTORY_DAYS` 个；超出部分忽略。
+    """
+    return _window_mean(history, WATER_HISTORY_DAYS)
+
+
+def share_ratio(
+    share: Decimal | float | None,
+    history: Sequence[Decimal | float],
+    *,
+    window: int,
+) -> Decimal | None:
+    """`share ÷ 前 window 个已收盘交易日 share 均值`，精度 `WATER_CROWD_QUANT`。
+
+    `crowd`（window=5）与「自身 30 日水位」（window=30，字段 `sector_water_30`）
+    用的是同一个函数，只是窗口不同——两者都是「自身历史基线比」，别各写一套。
+
+    当日 share 或历史基线任一缺失都返回 None（不编造）。返回值是 `Decimal`，
+    调用方按自己的序列化需要转 `float`。
+    """
+    base = _window_mean(history, window)
+    if share is None or base is None:
+        return None
+    return (Decimal(str(share)) / base).quantize(
+        WATER_CROWD_QUANT, rounding=ROUND_HALF_UP
+    )
+
+
+def share_crowd(
+    share: Decimal | float | None,
+    history: Sequence[Decimal | float],
+) -> Decimal | None:
+    """拥挤度 `crowd = 当日 share ÷ 前 5 个已收盘交易日均值`（`share_ratio` 的 5 日窗口）。"""
+    return share_ratio(share, history, window=WATER_HISTORY_DAYS)
+
+
 def live_sector_water(
     *,
     amounts: Mapping[str, Decimal],
@@ -1070,14 +1124,8 @@ def live_sector_water(
             gap = GAP_WATER_NO_AMOUNT
 
         shares = tuple(history.get(board_code) or ())
-        base: Decimal | None = None
-        if len(shares) >= WATER_HISTORY_DAYS:
-            base = sum(shares, Decimal(0)) / Decimal(len(shares))
-        crowd = (
-            (share / base).quantize(WATER_CROWD_QUANT, rounding=ROUND_HALF_UP)
-            if share is not None and base is not None and base > 0
-            else None
-        )
+        base = crowd_base(shares)
+        crowd = share_crowd(share, shares)
         rows.append(
             SectorWaterRow(
                 board_code=board_code,

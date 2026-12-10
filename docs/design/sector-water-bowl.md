@@ -360,6 +360,8 @@ crowd5+share_ratio_30（等权秩和）    ret_next   113  -0.0339 -2.20 -0.0087
 
 ### 5.1 S0：先修口径债（0.2d，无迁移、无行为变化）
 
+> **状态：已落地（2026-12-10）**。四行改法全部实现，见 `docs/changelog.md` 顶部「板块水位 S0 口径债修复 + `sector_water_30` 落地」。与本文的偏差一处：`crowd` 统一口径选的是「**前 5 个已收盘交易日、不含当天**」，比本文写的「去掉『必须恰好 5 天』差异」更严——不足 5 个已收盘日一律给 `None`，因为拿更短窗口凑数会让 crowd 在不同板块间不可比。死列「是否回补落库」仍是待决项。
+
 | 修什么 | 位置 | 改法 |
 |---|---|---|
 | `rank_pct` 文案 | `docs/glossary.md:45`、`mcp_server.py:1577-1598`、`frontend/src/lib/types.ts:1035-1040` | 一律改成「当日成交额份额的**横截面名次**（1=最高）」，删掉「60 日分位/占比变化」；`share_delta` 从文档与描述里删掉（从未实现） |
@@ -386,6 +388,7 @@ crowd5+share_ratio_30（等权秩和）    ret_next   113  -0.0339 -2.20 -0.0087
 
 ### 5.3 S2：选股接入（0.5d，可选、默认不进 DSL）
 
+> **状态：已落地（2026-12-10）**。字段名 `sector_water_30`，实现方式与本文略有出入：没有单加 `_fill_baseline_ratio`，而是把 `_fill_crowd_from_share` 重写成 `_fill_share_baselines`——一次查询（最近 30 个已收盘交易日）同时算 crowd(前 5) 与 water_30(前 30)，两者共用 `sector_flow_local.share_ratio`，避免再出现「两套实现」。**「默认不进 DSL 白名单」这条没有对应机制**：字段只要注册进 `indicators.py` 就可被 `screen_query` 查到，没有白名单开关；若观察期后要收回，得先加白名单机制（属新增设计，不在本片）。
 - `screen_repository._fill_crowd_from_share` 旁加 `_fill_baseline_ratio`（同一个 5 日数据窗口换成 30 日），字段名 `sector_water_30`，进 `indicators.py` 的字段目录但**默认不进 DSL 白名单**（先用一周观察 agent 是否真的用）。
 - 选股结果 `sector_crowd` 保留；新增字段只在 `fact` 里出现，不改变现有排序/命中。
 

@@ -22,8 +22,11 @@ from app.marketdata.application.sector_flow_local import (
     GAP_WATER_DYNAMIC,
     GAP_WATER_HISTORY,
     WATER_HISTORY_DAYS,
+    crowd_base,
     live_capture_usable,
     live_sector_water,
+    share_crowd,
+    share_ratio,
 )
 from app.shared.kernel.time import CN_TZ
 
@@ -287,3 +290,43 @@ async def test_water_missing_when_no_data_at_all() -> None:
 
     assert result.ok is False
     assert result.gap == "sector_water.empty"
+
+
+# ---------------------------------------------------------------------------
+# 统一口径：crowd_base / share_crowd（全项目唯一实现，收盘/盘中/选股共用）
+# ---------------------------------------------------------------------------
+
+
+def test_crowd_base_requires_full_closing_window() -> None:
+    """不足 5 个已收盘交易日给 None，不拿更短窗口凑数。"""
+    assert crowd_base([]) is None
+    assert crowd_base([Decimal("0.01")] * (WATER_HISTORY_DAYS - 1)) is None
+    assert crowd_base([Decimal("0.01")] * WATER_HISTORY_DAYS) == Decimal("0.01")
+    # 多给的天数被忽略：只取前 5 个（由近到远），不是全窗口均值
+    assert crowd_base([Decimal("0.02")] * 5 + [Decimal(9)]) == Decimal("0.02")
+
+
+def test_crowd_base_rejects_non_positive_denominator() -> None:
+    """分母 <= 0 返回 None（除零不产生 inf）。"""
+    assert crowd_base([Decimal(0)] * WATER_HISTORY_DAYS) is None
+    assert crowd_base([Decimal("0.01")] * 4 + [Decimal("-0.05")]) is None
+
+
+def test_share_crowd_matches_window_and_quantizes() -> None:
+    """crowd = 当日 share / 前 5 个已收盘交易日均值，量化到 0.001。"""
+    history = [Decimal("0.01")] * WATER_HISTORY_DAYS
+    assert share_crowd(Decimal("0.02"), history) == Decimal("2.000")
+    # 当日 share 缺失 → None（不编造）
+    assert share_crowd(None, history) is None
+    # 历史不足 → None
+    assert share_crowd(Decimal("0.02"), [Decimal("0.01")] * 4) is None
+
+
+def test_share_ratio_30_day_baseline() -> None:
+    """板块自身水位用同一函数、window=30：25 天 0.002 + 5 天 0.01，当日 0.02 → 6.0。"""
+    history = [Decimal("0.01")] * 5 + [Decimal("0.002")] * 25
+    assert share_ratio(Decimal("0.02"), history, window=30) == Decimal("6.000")
+    # 30 日窗口不足（只有 5 天已收盘）→ None，不拿更短窗口凑数
+    assert share_ratio(Decimal("0.02"), [Decimal("0.01")] * 5, window=30) is None
+    # crowd 是 window=5 的特例：同一份历史取前 5 天 → 2.0（与 6.0 不同窗，别混）
+    assert share_crowd(Decimal("0.02"), history) == Decimal("2.000")

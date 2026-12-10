@@ -1032,7 +1032,7 @@ export interface AuctionBoardFact {
   rows: AuctionRow[];
 }
 
-/** 板块榜行（本地库；share 为同 kind 成交额占比 0..1，rank_pct 为占比分位）。 */
+/** 板块榜行（本地库；share 为同 kind 成交额占比 0..1，rank_pct 为当日 share 的横截面名次归一化）。 */
 export interface SectorBoardRow {
   board_code: string;
   board_name: string;

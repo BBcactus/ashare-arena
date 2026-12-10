@@ -882,3 +882,16 @@ def test_screen_tool_descriptions_are_self_explanatory() -> None:
     fields_text = tools["screen_fields"].description or ""
     assert "ratio" in fields_text and "0.05" in fields_text
 
+
+def test_sector_water_description_uses_cross_section_semantics() -> None:
+    """S0 口径债：rankPct 是**当日 share 的横截面名次**，不是「自身 60 日分位」。
+
+    文案漂移会让 agent 把横截面名次当成时间序列分位（正在生效的误导），
+    这里守死——改描述必须同步设计文档 `docs/design/sector-water-bowl.md` §5.1。
+    """
+    tools = {tool.name: tool for tool in mcp_server.server._tool_manager.list_tools()}
+    text = tools["sector_water_get"].description or ""
+    assert "横截面名次" in text
+    assert "60 日分位" not in text
+    assert "占比变化" not in text  # share_delta 从未实现，别在描述里给 agent 画饼
+

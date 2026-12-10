@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：板块水位 S0 口径债修复 + `sector_water_30` 落地（2026-12-10）
+
+- **背景**：碗模型调研（上一段）查出「板块水位」四处口径债，且唯一稳定增量 `share_ratio_30` 只在设计文档里、选股拿不到。本片**只动读侧**：不碰采集、不改 `sector_flow_daily` / `sector_daily` 写入、不改 MCP `sector_water` 返回结构。
+- **修法**：
+  1. **rank_pct 语义对齐**：实现是「当日 share 在同 kind 板块里的横截面名次」（`1 - index/(total-1)`），文档/MCP 却写「自身 60 日分位」。按设计文档 §5.1 统一到实现：`docs/glossary.md`、`docs/data-model.md`、`docs/reuse-and-build.md`、`frontend/src/lib/types.ts` 注释、`mcp_server.sector_water_get` description 一律改成「横截面名次（1=最高）」，删掉「60 日分位」与从未实现的「占比变化」。
+  2. **crowd 三套实现收成一处**：`sector_flow_local.py` 新增纯函数 `_window_mean(history, window)` / `crowd_base(history)` / `share_ratio(share, history, *, window)` / `share_crowd(share, history)`（= `share_ratio(window=5)`）。`SqlSyncRepository.sector_board_rows`、`SqlSyncRepository.sector_water`、`SqlScreenMarket._fill_share_baselines`（原 `_fill_crowd_from_share`）、`live_sector_water` 全部改调它。口径统一为**前 5 个已收盘交易日、不含当天、不足 5 天给 None**（原 `sector_board_rows`/`sector_water` 不要求满窗，选股口径含当天）。
+  3. **五列落库欠账只统一读侧**：`sector_daily` 的 `rank_pct/crowd/share_delta/main_net/zt_count` 从未写值（174,873 行全空），全部继续读侧现算；`SectorDaily` 模型 docstring 写明「上游恒 NULL、是否回补落库是待决项」。**本片不补历史、不加迁移写回**（动真实数据是红线）。
+  4. **`sector_water_30` 字段**：`indicators.py` 注册 `sector_water_30`（`type=sector_agg`，`sector_daily` 聚合，`window_days=30`），`screen_repository._fill_share_baselines` 一次查询同时算 crowd(前 5) 与 `water_30`(前 30)，`_load_sector` 透出 `sector_water_30`，`_sector_blanks` 补 null。description 写死三条限定：**情绪/涨停方向、仅行业板块有效（概念 IC≈0.009 是噪声）、对次日板块涨跌是负 IC（均值回归），不要当追涨或择时信号**。
+- **验证**：
+  - `pytest -m "not env_data"`（测试库 `ashare_arena_test`）**6266 passed / 46 skipped / 32 deselected**（137s）；唯一红是 `test_argument_guard.py::test_rest_still_accepts_declared_alias`——该用例要读数据源目录，空测试库没种子，换 dev 库 46 passed，与本片无关。
+  - 新增用例：`test_sector_water_live.py` 4 个 helper 单测（满窗/非正分母/量化/30 日窗不足给 None）、`test_screen_repository.py` 扩到 31 天 fixture（crowd 2.0、`water_30` 6.0）+ `test_sector_readers_share_one_crowd_implementation`（`sector_water` 与 `sector_board_rows` 两入口 crowd 相等、rank_pct 1.0/0.0）、`test_mcp_tools_inventory.py` 守 MCP 描述不再出现「60 日分位 / 占比变化」。
+  - **真库对拍**（只读 `ashare_arena_uuid_v1`，12-10 行业板块 496 个）：手算 `share_ratio_30 = share(12-10) ÷ 前 30 个已收盘日 share 均值` 与读侧实现 **0 处不一致**；489 个板块有值，7 个（新上市、历史不足 30 日）给 None 不凑数。样例 BK1559 银行 today 0.0002 / mean30 0.00002333 → 8.571。
+  - `ruff check` 改动文件 All checks passed；`mypy` 改动文件 29 error 与 HEAD 基线**同数**（0 新增）；`python scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿。
+- **剩余风险 / 未做**：①`share_ratio_30` 只是「板块自身热度」指标，IC 样本 144–150 天单一行情段，不是稳定 alpha；②`rank_pct` 的横截面名次仍依赖 `sector_meta` 的板块全集，动态板块进出会改变分母；③五列是否回补落库、`share_delta` 要不要真实现，仍待 owner 裁决；④未做碗模型归一化（被数据否定）、未碰 z-score、未动前端行为。
+
 ### ✅ 已落地：板块水位「碗模型」调研与设计（2026-12-10）
 
 - **背景**：owner 认为缩量行情里资金不会流到每个板块，不同板块是「大小不同的碗」，需要以板块**自身历史**为基线（30/60/220 日）的「0 水位」，而不是现在偏横向热度的 share。本片只做调研/设计/数据验证，**不写生产代码、不改现有 share/crowd/rank_pct 口径、不动采集与 MCP 返回结构**。

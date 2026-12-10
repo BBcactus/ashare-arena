@@ -35,6 +35,7 @@ from app.marketdata.infrastructure.models import (
     ZbPool,
     ZtPool,
 )
+from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import InvalidArgument
 
@@ -472,7 +473,19 @@ BOARD_B = "880102"  # 概念乙：C 从 SNAP_NEW 起才加入
 BOARD_DYN = "880103"  # 昨日涨停（动态板块）
 BOARD_IND = "801020"
 _SECTOR_BOARDS = (BOARD_A, BOARD_B, BOARD_DYN, BOARD_IND)
-_CROWD_DAYS = [SECTOR_TODAY - timedelta(days=offset) for offset in range(4, -1, -1)]
+# 拥挤度 / 自身 30 日水位窗口：今日 + 前 30 个已收盘交易日（共 31 个自然日）。
+# 前 25 天 share=0.002、紧邻的 5 天 0.01、当日 0.02：
+#   crowd    = 0.02 / 0.01 = 2.0
+#   water_30 = 0.02 / ((25*0.002 + 5*0.01) / 30) = 6.0
+_CROWD_DAYS = [SECTOR_TODAY - timedelta(days=offset) for offset in range(30, -1, -1)]
+
+
+def _sector_share(day: date) -> Decimal:
+    if day == SECTOR_TODAY:
+        return Decimal("0.02")
+    if day >= SECTOR_TODAY - timedelta(days=5):
+        return Decimal("0.01")
+    return Decimal("0.002")
 
 
 @pytest.fixture
@@ -551,14 +564,14 @@ async def _insert_sector(session) -> None:
                     (BOARD_IND, Decimal("0.020")),
                 )
             ],
-            # 拥挤度：概念甲 share 前四天 0.01、当日 0.02 → crowd = 0.02 / 0.012 = 5/3
+            # 拥挤度：前 5 天 0.01、当日 0.02 → crowd = 2.0；前 30 天均值 0.1/30 → water_30 = 6.0
             *[
                 SectorDaily(
                     board_code=BOARD_A,
                     kind="concept",
                     trade_date=day,
                     board_name="概念甲",
-                    share=Decimal("0.02") if day == SECTOR_TODAY else Decimal("0.01"),
+                    share=_sector_share(day),
                 )
                 for day in _CROWD_DAYS
             ],
@@ -656,8 +669,95 @@ async def test_sector_pick_uses_highest_change_board(sector_rows: None) -> None:
         values, _fallback = await market._load_sector(
             SECTOR_TODAY, SectorScope(name="概念甲"), existing
         )
-    assert values[C]["sector_crowd"] == pytest.approx(5 / 3)
+    assert values[C]["sector_crowd"] == pytest.approx(2.0)
+    assert values[C]["sector_water_30"] == pytest.approx(6.0)
     assert values[C]["sector_rank"] is not None
+
+
+#: 申万 kind 的两块自造板块：只用来对拍「多个读入口的 crowd 口径是否一致」。
+SW_HI = "880201"
+SW_LO = "880202"
+
+
+async def _seed_sw_boards(session) -> None:
+    days = [SECTOR_TODAY - timedelta(days=offset) for offset in range(5, -1, -1)]
+    session.add_all(
+        [
+            SectorMeta(board_code=code, board_name=f"申万{code}", kind="sw")
+            for code in (SW_HI, SW_LO)
+        ]
+    )
+    await session.flush()
+    session.add_all(
+        [
+            SectorDaily(
+                board_code=code,
+                kind="sw",
+                trade_date=day,
+                board_name=f"申万{code}",
+                # 前 5 天 0.01 / 当日 0.02（HI），前 5 天 0.005 / 当日 0.01（LO）→ crowd 都是 2.0
+                share=(
+                    Decimal("0.02")
+                    if code == SW_HI and day == SECTOR_TODAY
+                    else Decimal("0.01")
+                    if code == SW_HI
+                    else Decimal("0.01")
+                    if day == SECTOR_TODAY
+                    else Decimal("0.005")
+                ),
+            )
+            for code in (SW_HI, SW_LO)
+            for day in days
+        ]
+    )
+    session.add_all(
+        [
+            SectorFlowDaily(
+                board_code=code,
+                trade_date=SECTOR_TODAY,
+                change_pct=Decimal("0.01"),
+                source="test",
+            )
+            for code in (SW_HI, SW_LO)
+        ]
+    )
+
+
+async def _cleanup_sw_boards(session) -> None:
+    codes = (SW_HI, SW_LO)
+    await session.execute(delete(SectorFlowDaily).where(SectorFlowDaily.board_code.in_(codes)))
+    await session.execute(delete(SectorDaily).where(SectorDaily.board_code.in_(codes)))
+    await session.execute(delete(SectorMeta).where(SectorMeta.board_code.in_(codes)))
+
+
+async def test_sector_readers_share_one_crowd_implementation() -> None:
+    """板块榜 / 收盘水位两入口的 crowd 必须相等（同一份 `share_crowd`），rank_pct 是横截面名次。"""
+    async with session_scope() as session:
+        latest = await session.scalar(select(func.max(SectorDaily.trade_date)))
+        if latest is not None and latest > SECTOR_TODAY:
+            pytest.skip("测试库里已有更新的板块水位数据，跨日断言会失真")
+        await _seed_sw_boards(session)
+    try:
+        async with session_scope() as session:
+            repo = SqlSyncRepository(session)
+            water = {
+                row["board_code"]: row
+                for row in (await repo.sector_water(kind="sw"))["boards"]
+            }
+            rows = {
+                row["board_code"]: row
+                for row in (await repo.sector_board_rows(kind="sw"))["boards"]
+            }
+        assert water[SW_HI]["crowd"] == pytest.approx(2.0)
+        assert rows[SW_HI]["crowd"] == pytest.approx(2.0)
+        assert water[SW_LO]["crowd"] == pytest.approx(2.0)
+        assert rows[SW_LO]["crowd"] == pytest.approx(2.0)
+        # rank_pct 是当日 share 的横截面名次归一化（1=最高），不是「自身 60 日分位」
+        assert rows[SW_HI]["rank"] == 1 and rows[SW_HI]["rank_pct"] == pytest.approx(1.0)
+        assert rows[SW_LO]["rank"] == 2 and rows[SW_LO]["rank_pct"] == pytest.approx(0.0)
+    finally:
+        async with session_scope() as session:
+            await _cleanup_sw_boards(session)
 
 
 async def test_sector_name_locks_specific_board(sector_rows: None) -> None:

@@ -310,7 +310,22 @@ _SECTOR_AGG_CONFIGS: Final[tuple[dict[str, Any], ...]] = (
         dtype="ratio", unit="multiple", min_bars=0, null_policy=NULL_SECTOR_MISSING,
         source=_SECTOR_AGG_REQUIRED_TABLES, category="sector",
         params={"kind_default": "concept", "window_days": 5},
-        description="板块成交额占比 ÷ 近 5 日均值（>1 放量）；口径同 sector_daily.crowd",
+        description=(
+            "板块成交额占比 ÷ 前 5 个已收盘交易日占比均值（>1 放量；不含当天，"
+            "不足 5 日为空）；口径同 sector_daily.crowd"
+        ),
+    ),
+    _cfg(
+        "sector_water_30", "板块自身水位（30日）", "sector_agg", "sector.water_30", None,
+        dtype="ratio", unit="multiple", min_bars=0, null_policy=NULL_SECTOR_MISSING,
+        source=_SECTOR_AGG_REQUIRED_TABLES, category="sector",
+        params={"kind_default": "concept", "window_days": 30},
+        description=(
+            "所属板块当日成交额占比 ÷ 前 30 个已收盘交易日占比均值（1=回到自身常态，"
+            ">1 放量）。限定：①情绪/涨停方向，不是价格水位；②仅行业板块有效"
+            "（概念板块 IC≈0.009，噪声）；③对次日板块涨跌是**负** IC（均值回归），"
+            "不要当追涨或择时信号"
+        ),
     ),
     _cfg(
         "sector_rank", "板块涨幅排名", "sector_agg", "sector.rank", None,
