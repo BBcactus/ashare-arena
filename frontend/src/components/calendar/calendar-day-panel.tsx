@@ -10,6 +10,8 @@ interface CalendarDayPanelProps {
   day: CalendarDay | null;
   /** 并集视图下要标出条目属于哪个 agent；单 agent 视图里不必重复。 */
   showAgent: boolean;
+  /** 宽屏把日记挪到左栏（月历下面），这里只给窄屏留一份。 */
+  noteMovedToLeft?: boolean;
 }
 
 /**
@@ -18,7 +20,11 @@ interface CalendarDayPanelProps {
  * 计划 / 日记 / 日程在前，量大的唤醒垫底且默认折叠；每张卡只铺前几条，
  * 长文在卡内截成「标题 + 摘要」，全文进弹窗（见 `calendar-entry-card.tsx`）。
  */
-export function CalendarDayPanel({ day, showAgent }: CalendarDayPanelProps) {
+export function CalendarDayPanel({
+  day,
+  showAgent,
+  noteMovedToLeft,
+}: CalendarDayPanelProps) {
   if (!day) {
     return (
       <Card>
@@ -65,12 +71,16 @@ export function CalendarDayPanel({ day, showAgent }: CalendarDayPanelProps) {
           </CardContent>
         </Card>
       ) : (
-        <div className="grid gap-3 md:grid-cols-2">
+        // lg 起右栏最宽 ~520px：两列会把长文本挤成窄条，单列铺满。
+        <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-1">
           {groups.map((group) => (
             <CalendarEntryCard
               key={`${day.date}:${group.key}`}
               group={group}
               showAgent={showAgent}
+              className={
+                noteMovedToLeft && group.key === "note" ? "lg:hidden" : undefined
+              }
             />
           ))}
         </div>

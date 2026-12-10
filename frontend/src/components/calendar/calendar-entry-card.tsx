@@ -14,7 +14,11 @@ import { Link } from "react-router-dom";
 
 import type { CalendarEntry } from "@/lib/calendar-api";
 import type { CalendarCardGroup, CalendarCardKey } from "@/lib/calendar-cards";
-import { summarizeEntryText, truncateText } from "@/lib/calendar-cards";
+import {
+  SUMMARY_MAX,
+  summarizeEntryText,
+  truncateText,
+} from "@/lib/calendar-cards";
 import {
   agendaIdOf,
   isOwnerEntry,
@@ -123,12 +127,18 @@ const CARD_META: Record<CalendarCardKey, CardMeta> = {
 interface CalendarEntryCardProps {
   group: CalendarCardGroup;
   showAgent: boolean;
+  /** 卡片挪出右栏（如宽屏下的日记）时，标题后面补一句日期，免得看不出是哪天。 */
+  headingSuffix?: string;
+  /** 外边距 / 断点显隐等，由调用方决定。 */
+  className?: string;
 }
 
 /** 一类条目一张卡：标题 + 图标 + 计数，默认只看前几条，长文进弹窗。 */
 export function CalendarEntryCard({
   group,
   showAgent,
+  headingSuffix,
+  className,
 }: CalendarEntryCardProps) {
   const meta = CARD_META[group.key];
   const Icon = meta.icon;
@@ -154,11 +164,23 @@ export function CalendarEntryCard({
   );
 
   return (
-    <Card className={cn("flex flex-col", meta.wide && "md:col-span-2")}>
+    <Card
+      className={cn(
+        "flex flex-col",
+        // 内容区到 1200px 封顶，右栏最宽也就 ~520px：lg 起一律单列，别把正文挤成窄条。
+        meta.wide && "md:col-span-2 lg:col-span-1",
+        className,
+      )}
+    >
       <CardHeaderRow>
         <CardTitle className="flex min-w-0 items-center gap-2 text-sm">
           <Icon className={cn("size-4 shrink-0", meta.iconClass)} />
           {meta.label}
+          {headingSuffix ? (
+            <span className="text-[11px] font-normal tabular-nums text-muted-foreground">
+              {headingSuffix}
+            </span>
+          ) : null}
         </CardTitle>
         <Badge
           variant="secondary"
@@ -378,6 +400,13 @@ function EntryItem({
 }) {
   const text = summarizeEntryText(entry.title);
   const status = statusText(entry);
+  /** 日记的标题是短主题、正文在 body 里：列表里标题一行 + 正文开头两行截断，全文点开看。 */
+  const noteBody =
+    entry.kind === "note" && entry.body && entry.body !== entry.title
+      ? entry.body
+      : null;
+  const summary = noteBody ? truncateText(noteBody, SUMMARY_MAX) : text.summary;
+  const hasMore = noteBody ? noteBody.length > SUMMARY_MAX : text.hasMore;
   const openProps = {
     role: "button" as const,
     tabIndex: 0,
@@ -422,12 +451,17 @@ function EntryItem({
         {formatBeijingTime(entry.at)}
       </span>
       <div className="min-w-0 flex-1">
-        <p className="break-words text-sm font-medium leading-snug">
+        <p
+          className={cn(
+            "text-sm font-medium leading-snug",
+            noteBody ? "truncate" : "break-words",
+          )}
+        >
           {text.headline || "（无标题）"}
         </p>
-        {text.summary ? (
+        {summary ? (
           <p className="mt-0.5 line-clamp-2 break-words text-xs leading-relaxed text-muted-foreground">
-            {text.summary}
+            {summary}
           </p>
         ) : null}
         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
@@ -448,7 +482,7 @@ function EntryItem({
               {entry.agent_name}
             </Link>
           ) : null}
-          {text.hasMore ? (
+          {hasMore ? (
             <Button
               type="button"
               variant="link"

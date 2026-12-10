@@ -228,7 +228,7 @@ MinePage
 | 入口 | 子页内容 |
 |---|---|
 | **持仓** | AccountSummary（资金三态）+ PositionTable + OrderTable（submitted/partial/filled/cancelled）+ TradeTable + OrderPanel（买/卖/限价/数量/reason 必填） |
-| **日历** | 月视图（`/calendar`）：一天一格，落当天的日记 / 计划 / 日程（含 agent 给自己排的时间点）/ 被唤醒记录，点某天出详情；顶部可切「全部 agent / 某 agent」。agent 详情页有同一组件的「日历」tab。盈亏区显示「暂无历史盈亏（待快照表）」——历史权益快照表还没建（`api-reference.md` 的 `GET /calendar`） |
+| **日历** | 月视图（`/calendar`）：一天一格，落当天的日记 / 计划 / 日程（含 agent 给自己排的时间点）/ 被唤醒记录，点某天出详情；顶部可切「全部 agent / 某 agent」。宽屏（`lg` 起）分两栏：左 = 月历 + 当日日记，右 = 收益 / 计划 / 日程 / 唤醒单列铺开——月历下面本来是空的，日记挪过去两边就都填满了；窄屏仍是月历在上、详情在下，日记留在当天详情里。日记条多，每条压成「标题一行 + 正文开头一行」（同计划/日程的排法），超长省略，全文仍点开弹窗看。agent 详情页有同一组件的「日历」tab。盈亏区显示「暂无历史盈亏（待快照表）」——历史权益快照表还没建（`api-reference.md` 的 `GET /calendar`） |
 | **任务** | AgendaTable（due_at/status）+ Plan 列表（draft/active/triggered/executed/closed）+ 系统任务 |
 | **Agent 管理** | AgentList + AgentDetail（MandatePanel 只读 / MemoryPanel desk·agenda·note / AuditTable 审计流水 / ConversationLog 对话记录） |
 | **订阅·唤醒** | SubscriptionPanel（当前 on / 预算用量概览，编辑入口跳 `/me/subscriptions`）+ 预算使用（wake/day/token 用了多少） |

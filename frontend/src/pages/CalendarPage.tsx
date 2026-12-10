@@ -7,11 +7,13 @@ import { useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
 import { CalendarDayPanel } from "@/components/calendar/calendar-day-panel";
+import { CalendarEntryCard } from "@/components/calendar/calendar-entry-card";
 import { CalendarMonth } from "@/components/calendar/calendar-month";
 import { OwnerEntryDialog } from "@/components/calendar/owner-entry-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { groupCalendarEntries } from "@/lib/calendar-cards";
 import {
   monthLabel,
   monthOf,
@@ -58,6 +60,12 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
     days.find((day) => day.date === today) ??
     days[0] ??
     null;
+  // 日记在宽屏挪到左栏；窄屏仍在右栏的当天详情里（见 CalendarDayPanel 的 noteMovedToLeft）。
+  const noteGroup =
+    groupCalendarEntries(selectedDay?.entries ?? []).find(
+      (group) => group.key === "note",
+    ) ?? null;
+  const showAgent = !fixed && agentFilter === null;
 
   return (
     <div className="space-y-4">
@@ -180,36 +188,50 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
       </div>
 
       <div className="grid gap-3 lg:grid-cols-[minmax(0,560px)_minmax(0,1fr)] lg:items-start 2xl:grid-cols-[minmax(0,640px)_minmax(0,1fr)]">
-        <Card>
-          <CardContent>
-            {calendar.isLoading ? (
-              <Skeleton className="h-80 w-full" />
-            ) : calendar.error ? (
-              <p className="p-4 text-sm text-destructive">
-                {(calendar.error as Error).message}
-              </p>
-            ) : (
-              <CalendarMonth
-                month={month}
-                days={days}
-                selected={selectedDay?.date ?? null}
-                today={today}
-                onSelect={setSelected}
-                showPnl={showPnl}
-                pnlMode={pnlMode}
+        {/* 左栏：月历 + 日记。月历撑不满一屏，日记放这儿正好把空出来的下半截用掉。 */}
+        <div className="min-w-0 space-y-3">
+          <Card>
+            <CardContent>
+              {calendar.isLoading ? (
+                <Skeleton className="h-80 w-full" />
+              ) : calendar.error ? (
+                <p className="p-4 text-sm text-destructive">
+                  {(calendar.error as Error).message}
+                </p>
+              ) : (
+                <CalendarMonth
+                  month={month}
+                  days={days}
+                  selected={selectedDay?.date ?? null}
+                  today={today}
+                  onSelect={setSelected}
+                  showPnl={showPnl}
+                  pnlMode={pnlMode}
+                />
+              )}
+            </CardContent>
+          </Card>
+
+          {noteGroup ? (
+            <div className="hidden lg:block">
+              <CalendarEntryCard
+                key={`${selectedDay?.date}:note`}
+                group={noteGroup}
+                showAgent={showAgent}
+                headingSuffix={selectedDay?.date}
               />
-            )}
-          </CardContent>
-        </Card>
+            </div>
+          ) : null}
+        </div>
 
         <div className="min-w-0">
           {calendar.isLoading ? (
             <div className="space-y-3">
               <Skeleton className="h-12 w-full" />
-              <div className="grid gap-3 md:grid-cols-2">
+              <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-1">
                 <Skeleton className="h-40 w-full" />
                 <Skeleton className="h-40 w-full" />
-                <Skeleton className="h-24 w-full md:col-span-2" />
+                <Skeleton className="h-24 w-full md:col-span-2 lg:col-span-1" />
               </div>
             </div>
           ) : (
@@ -223,7 +245,8 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
               ) : null}
               <CalendarDayPanel
                 day={selectedDay}
-                showAgent={!fixed && agentFilter === null}
+                showAgent={showAgent}
+                noteMovedToLeft={Boolean(noteGroup)}
               />
             </div>
           )}
