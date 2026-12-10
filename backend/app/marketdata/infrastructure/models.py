@@ -333,8 +333,9 @@ class SectorDaily(Base):
     - `share_delta` = 当日 share − 上一已收盘交易日 share；缺前一日为 NULL；
     - `main_net` / `zt_count` 来自 `sector_flow_daily` / `zt_pool`∩成分。
     2026-12-10 起这五列由 `SqlSyncRepository.refresh_sector_daily_metrics` 在采集
-    任务里落库、历史行由 `scripts.backfill_sector_daily_metrics` 回填；读侧仍保留
-    现算作为事实来源（暂不直接读列）。
+    任务里落库、历史行由 `scripts.backfill_sector_daily_metrics` 回填。读侧历史
+    已收盘交易日**直接读列**；当天行在 15:25 刷新前五列仍为 NULL，盘中读路径按
+    同一口径现算（或 `sector_flow_tick` 回落），不把 NULL 当 0。
     """
 
     __tablename__ = "sector_daily"

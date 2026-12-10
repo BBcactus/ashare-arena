@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：板块读侧历史交易日改读 `sector_daily` 五列（item 486 续，2026-12-10）
+
+- **背景**：item 486 已把 `rank_pct / crowd / share_delta / main_net / zt_count` 写进 `sector_daily` 并回填 174,873 行，但读侧仍每查一次就按 `share` 现算一遍。本片把**历史已收盘交易日**切到读列；当天行 15:25 才刷新，盘中继续保持现算 / `sector_flow_tick` 回落，不读 NULL 当 0。
+- **改动**（只动读侧）：
+  1. `SqlSyncRepository.sector_board_rows`：`crowd` 列优先、NULL 回落 `share_crowd`；`rank_pct` 直接读列，列为 NULL（盘中未刷新 / 只有 catalog 行）才按位置回落；榜单排序改为 `share desc → amount desc → board_code asc`，与写路径 tie-break 对齐，避免并列组内行顺序与读到的 `rank_pct` 打架。
+  2. `SqlSyncRepository.sector_water`：`crowd` 列优先、NULL 回落 `share_crowd`。该入口只服务收盘/历史（`GetSectorWater` 盘中走 `live_sector_water`），盘中现算一行未动。
+  3. `SqlScreenMarket._fill_share_baselines`：`crowd` 列优先、NULL 回落 `share_ratio(window=5)`；`water_30` 未落列，照旧现算（本片明确不动）。
+  4. **不切**的两处，理由写进代码注释：`screen` 的 `sector_rank` 是 `change_pct` 名次而非 share 名次；`sector_zt_count` 是 `zt_pool ∩ 当日 PIT 成分`，而写路径 `sector_limit_up_counts` 用当前 `sector_member` 名单，切列会让历史扫描混进今天才有的成分（未来函数）。
+- **对拍**（只读 `ashare_arena_uuid_v1`，12-10 及 12-09 / 12-08 / 12-07 / 12-04，行业 + 概念）：
+  - 5,310 个板块日：`crowd` / `rank_pct` / `share_delta` / `main_net` 列值 vs 现算 **0 差异**；`zt_count` 列 vs 当前 `sector_limit_up_counts` **0 差异**（5,310 行全非空）。
+  - 读侧入口 `sector_board_rows`（industry 496 / concept 567）与 `sector_water`（各 8 行）返回的 `crowd` / `rank_pct` 与库列 **0 不一致**。
+  - 12-10 收盘后列已刷新，属历史读列；盘中回落由单测覆盖（见下）。
+- **测试**：全量 `pytest -m "not env_data"`（测试库 `ashare_arena_test`）**6286 passed / 46 skipped / 32 deselected / 0 failed**（138.44s）。新增 `test_sector_board_rows_read_materialized_columns`（列值与现算不同以证明读列）与 `test_sector_board_rows_compute_when_columns_null`（整日 NULL → crowd 2.0、rank_pct 1.0/0.0 回落）；`test_screen_repository` 的 crowd 用例改为「HI 读列 3.0、LO 列 NULL 回落 2.0」，盘中 tick 回落 / PIT / 同日 daily 优先用例全绿。
+- **门禁**：`ruff check` 改动文件 All checks passed；`mypy app` **552 error（HEAD 基线 557，−5，改动文件 0 新增）**；`python scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿。
+- **剩余风险 / 未做**：①当天盘中 `sector_daily` 五列为 NULL，`sector_board_rows` 的 `crowd/rank_pct` 仍按现算返回，属预期；②部分历史日若列未回填会按位置回落，可能与同榜已读列值在并列组内不一致（正常回填完成后不存在）；③未动写路径 / 采集 / MCP / 前端 / `sector_water_30` / `live_sector_water`。
+
 ### ✅ 已落地：LHB 顺带日删除分块与大负载回归（PR #303 评审修复轮，item 82，2026-12-10）
 
 - **背景**：PR #303 正确性评审 P1：item 82 首版把席位差量 DELETE 按固定 `_CHUNK=1000` 分组，一条语句同时带 `(trade_date, trade_id) IN (chunk)`（2 槽/键）与 `(trade_date, trade_id, side, rank) NOT IN (batch_seat_keys)`（4 槽/席位）。1000 keys × 8 席位即超 asyncpg 32767 参数上限（`InterfaceError`），×10 席位触发 PG 解析栈上限（`DBAPIError: stack depth limit exceeded`）；基线（按主键删）同负载可过，是明确的行为退化。此前「约 2.1 万参数」的论证只算了 INSERT 侧。

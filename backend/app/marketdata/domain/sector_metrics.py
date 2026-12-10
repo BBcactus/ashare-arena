@@ -4,7 +4,8 @@
 `scripts.backfill_sector_daily_metrics` 共用这里，避免同名列出现两套算法。
 `crowd` 不在此重复实现：直接复用
 `app.marketdata.application.sector_flow_local.share_crowd`（前 5 个已收盘交易日、
-不含当天、不足 5 个给 None），与读侧现算同源。
+不含当天、不足 5 个给 None）。读侧历史交易日已改为直接读列，仅在当天列未刷新
+（NULL）时用同一口径现算回落，因此这里的公式必须与读侧回落路径保持一致。
 """
 from __future__ import annotations
 
@@ -21,16 +22,14 @@ def rank_pct_series(
     total_boards: int | None = None,
     tie_breakers: Mapping[str, Decimal | None] | None = None,
 ) -> dict[str, Decimal]:
-    """当日 share 的同 kind 横截面归一化名次，公式与读侧一致。
+    """当日 share 的同 kind 横截面归一化名次，公式与读侧回落路径一致。
 
-    读侧 `sector_board_rows` 的口径：按 share 降序（`share or 0`），
-    `rank_pct = round(1 - index / (total - 1), 4)`，index 从 0 起，`total <= 1` 时 1.0。
-
-    并列处理：读侧是 Python 稳定排序，同 share 的先后完全取决于查询返回顺序——
-    同一交易日的两次查询（甚至 UPDATE 前后）顺序都可能不同，因此**无法逐板块复现**。
-    写路径改用确定性 tie-break：先比未舍入的 `amount` 降序（`share = amount/total`，
+    读侧 `sector_board_rows` 历史交易日直接读本列；只有当天盘中列未刷新时才按
+    `share desc → amount desc → board_code asc` 排序现算
+    `rank_pct = round(1 - index / (total - 1), 4)`（index 从 0 起，`total <= 1` 时 1.0）。
+    写路径与读侧回落共用同一 tie-break：先比未舍入的 `amount` 降序（`share = amount/total`，
     amount 比 4 位小数的 share 精确，且不会改变任何非并列板块的名次），再比
-    `board_code` 升序。并列板块之间只是名次互换（share 相同），文档里已注明。
+    `board_code` 升序。并列板块在写库与读侧回落之间逐板块一致。
 
     `total_boards` 是横截面板块总数：读侧会把 `sector_meta` 里当日无快照的板块追加到
     末尾并计入分母，调用方应传「当日有行的板块 ∪ 同 kind 板块清单」的并集大小。

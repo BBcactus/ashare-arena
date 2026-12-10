@@ -695,7 +695,9 @@ async def _seed_sw_boards(session) -> None:
                 kind="sw",
                 trade_date=day,
                 board_name=f"申万{code}",
-                # 前 5 天 0.01 / 当日 0.02（HI），前 5 天 0.005 / 当日 0.01（LO）→ crowd 都是 2.0
+                # 前 5 天 0.01 / 当日 0.02（HI），前 5 天 0.005 / 当日 0.01（LO）→ 现算 crowd 都是 2.0。
+                # HI 的 crowd 列写 3.0（故意与现算不同）证明读列优先；LO 的列保持 NULL，
+                # 覆盖「当天列未刷新时回落现算」。
                 share=(
                     Decimal("0.02")
                     if code == SW_HI and day == SECTOR_TODAY
@@ -704,6 +706,18 @@ async def _seed_sw_boards(session) -> None:
                     else Decimal("0.01")
                     if day == SECTOR_TODAY
                     else Decimal("0.005")
+                ),
+                crowd=(
+                    Decimal("3.0")
+                    if code == SW_HI and day == SECTOR_TODAY
+                    else None
+                ),
+                rank_pct=(
+                    Decimal("1.0")
+                    if code == SW_HI and day == SECTOR_TODAY
+                    else Decimal("0.0")
+                    if code == SW_LO and day == SECTOR_TODAY
+                    else None
                 ),
             )
             for code in (SW_HI, SW_LO)
@@ -730,8 +744,11 @@ async def _cleanup_sw_boards(session) -> None:
     await session.execute(delete(SectorMeta).where(SectorMeta.board_code.in_(codes)))
 
 
-async def test_sector_readers_share_one_crowd_implementation() -> None:
-    """板块榜 / 收盘水位两入口的 crowd 必须相等（同一份 `share_crowd`），rank_pct 是横截面名次。"""
+async def test_sector_readers_prefer_crowd_column_with_compute_fallback() -> None:
+    """历史已收盘日读 `sector_daily.crowd` 列；列 NULL（盘中未刷新）才回落现算。
+
+    `sector_water` / `sector_board_rows` 两个入口行为必须一致；rank_pct 是横截面名次。
+    """
     async with session_scope() as session:
         latest = await session.scalar(select(func.max(SectorDaily.trade_date)))
         if latest is not None and latest > SECTOR_TODAY:
@@ -748,8 +765,9 @@ async def test_sector_readers_share_one_crowd_implementation() -> None:
                 row["board_code"]: row
                 for row in (await repo.sector_board_rows(kind="sw"))["boards"]
             }
-        assert water[SW_HI]["crowd"] == pytest.approx(2.0)
-        assert rows[SW_HI]["crowd"] == pytest.approx(2.0)
+        # HI 读列（3.0，与现算 2.0 不同）；LO 列 NULL → 回落现算 2.0
+        assert water[SW_HI]["crowd"] == pytest.approx(3.0)
+        assert rows[SW_HI]["crowd"] == pytest.approx(3.0)
         assert water[SW_LO]["crowd"] == pytest.approx(2.0)
         assert rows[SW_LO]["crowd"] == pytest.approx(2.0)
         # rank_pct 是当日 share 的横截面名次归一化（1=最高），不是「自身 60 日分位」

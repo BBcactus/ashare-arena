@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from contextlib import asynccontextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -567,6 +567,8 @@ def _sector_day(trade_date: date, code: str, *, share: str = "0.05"):
         kind="industry",
         amount=Decimal(9000000000),
         share=Decimal(share),
+        crowd=None,
+        rank_pct=None,
         up_count=10,
         down_count=5,
         zt_count=1,
@@ -638,3 +640,44 @@ async def test_sector_catalog_is_not_cut_to_daily_snapshot_coverage():
     assert rows["BK0001"]["zt_count"] == 2
     assert rows["BK0002"]["zt_count"] == 0
     assert rows["BK0002"]["share"] is None and rows["BK0002"]["amount"] is None
+
+
+async def test_sector_board_rows_read_materialized_columns() -> None:
+    """历史已收盘日直接读 `sector_daily.crowd/rank_pct`，不再按 share 现算。"""
+    from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+
+    day = date(2026, 12, 9)
+    hi = _sector_day(day, "BK0001", share="0.02")
+    hi.crowd = Decimal("3.0")  # 与 share 现算值不同，证明读的是列
+    hi.rank_pct = Decimal("1.0")
+    lo = _sector_day(day, "BK0002", share="0.01")
+    lo.crowd = Decimal("2.5")
+    lo.rank_pct = Decimal("0.0")
+    session = _StubSession([[hi, lo], day, [], [], False])
+    payload = await SqlSyncRepository(session).sector_board_rows(kind="industry")
+
+    rows = {row["board_code"]: row for row in payload["boards"]}
+    assert rows["BK0001"]["crowd"] == pytest.approx(3.0)
+    assert rows["BK0002"]["crowd"] == pytest.approx(2.5)
+    assert rows["BK0001"]["rank_pct"] == pytest.approx(1.0)
+    assert rows["BK0002"]["rank_pct"] == pytest.approx(0.0)
+
+
+async def test_sector_board_rows_compute_when_columns_null() -> None:
+    """当天盘中五列尚未刷新（NULL）时，crowd/rank_pct 必须回落现算。"""
+    from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+
+    latest = date(2026, 12, 9)
+    days = [latest - timedelta(days=offset) for offset in range(6)]
+    rows = []
+    for day in days:
+        rows.append(_sector_day(day, "BK0001", share="0.02" if day == latest else "0.01"))
+        rows.append(_sector_day(day, "BK0002", share="0.01" if day == latest else "0.005"))
+    session = _StubSession([rows, latest, [], [], False])
+    payload = await SqlSyncRepository(session).sector_board_rows(kind="industry")
+
+    by_code = {row["board_code"]: row for row in payload["boards"]}
+    assert by_code["BK0001"]["crowd"] == pytest.approx(2.0)
+    assert by_code["BK0002"]["crowd"] == pytest.approx(2.0)
+    assert by_code["BK0001"]["rank"] == 1 and by_code["BK0001"]["rank_pct"] == pytest.approx(1.0)
+    assert by_code["BK0002"]["rank"] == 2 and by_code["BK0002"]["rank_pct"] == pytest.approx(0.0)

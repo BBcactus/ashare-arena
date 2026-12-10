@@ -545,7 +545,7 @@ class SqlSyncRepository:
     ) -> dict[str, int]:
         """重算某交易日 `sector_daily` 的五列派生值（幂等，只 UPDATE 这五列）。
 
-        口径与读侧现算对齐，详见 `docs/data-model.md` §sector_daily：
+        口径与读侧回落路径对齐，详见 `docs/data-model.md` §sector_daily：
         - `rank_pct`：当日 share 的同 kind 横截面归一化名次；分母含 `sector_meta` 中
           当日没有快照的板块（读侧会把它们追加到榜单末尾），不足 2 个板块时给 1.0。
           share 是 4 位小数、并列很多；并列时按 amount 降序、board_code 升序做确定性
@@ -3225,6 +3225,10 @@ class SqlSyncRepository:
         会把 11-20 的涨跌幅/主力净额标成 11-23（混日假数据，见 docs/data-audit-2026-11-23.md S3）。
         规则：取两张表**都有数据的最新共同交易日**——宁可整行旧一天，也不新旧混拼；
         找不到共同交易日就返回空 + `gap`，让前端显式提示，而不是拼一行出来。
+
+        `crowd` / `rank_pct` 自 item 486 起已落 `sector_daily`：历史已收盘交易日直接
+        读列；列是 NULL（当天盘中尚未跑 15:25 刷新）才按同一口径现算回落。
+        `zt_count` 同样列优先，NULL 时回落「当前成分 ∩ 涨停池」。
         """
         rows = (
             (
@@ -3279,14 +3283,18 @@ class SqlSyncRepository:
             .all()
         ) if latest_boards else []
         flows = {row.board_code: row for row in flow_rows}
-        boards = []
+        boards: list[dict[str, Any]] = []
         for row in rows:
             if row.trade_date != day:
                 continue
             share = float(row.share or 0)
             flow = flows.get(row.board_code)
-            past = history.get(row.board_code) or []
-            crowd = share_crowd(share, past)
+            # 历史已收盘交易日直接读列；仅当列为 NULL（当天盘中未刷新）时按同一
+            # 口径现算回落，保证盘中仍能出数。
+            crowd = float(row.crowd) if row.crowd is not None else None
+            if crowd is None:
+                computed = share_crowd(share, history.get(row.board_code) or [])
+                crowd = float(computed) if computed is not None else None
             boards.append(
                 {
                     "board_code": row.board_code,
@@ -3295,7 +3303,7 @@ class SqlSyncRepository:
                     "trade_date": day,
                     "amount": row.amount,
                     "share": round(share, 4),
-                    "crowd": float(crowd) if crowd is not None else None,
+                    "crowd": crowd,
                     "change_pct": flow.change_pct if flow else None,
                     "turnover_pct": None,
                     "up_count": row.up_count,
@@ -3303,9 +3311,18 @@ class SqlSyncRepository:
                     "main_net": flow.main_net if flow else None,
                     "flow_missing": flow is None,
                     "zt_count": row.zt_count,
+                    "rank_pct": float(row.rank_pct) if row.rank_pct is not None else None,
                 }
             )
-        boards.sort(key=lambda item: item["share"], reverse=True)
+        # share 同值时按 amount 降序、board_code 升序，与写路径 `rank_pct` 的确定性
+        # tie-break 对齐（否则并列组内行顺序与读到的 rank_pct 会互相打架）。
+        boards.sort(
+            key=lambda item: (
+                -item["share"],
+                -(float(item["amount"]) if item["amount"] is not None else 0.0),
+                item["board_code"],
+            )
+        )
         present = {row["board_code"] for row in boards}
         for meta in catalog:
             if meta.board_code in present:
@@ -3316,16 +3333,19 @@ class SqlSyncRepository:
                 "kind": kind, "trade_date": day, "share": None, "amount": None,
                 "crowd": None, "change_pct": flow.change_pct if flow else None,
                 "main_net": flow.main_net if flow else None, "flow_missing": flow is None,
-                "zt_count": None, "snapshot_missing": True,
+                "zt_count": None, "snapshot_missing": True, "rank_pct": None,
             })
         limits = await self.sector_limit_up_counts(list(codes), day)
         for item in boards:
             if item["zt_count"] is None:
                 item["zt_count"] = limits.get(item["board_code"])
+        # 当日列已刷新的板块保留库里的 rank_pct；列为 NULL（当天盘中未刷新、
+        # 或该板块当日没有快照只有 catalog 行）才按位置现算回落，保持整榜都有值。
         total = len(boards)
         for index, item in enumerate(boards):
             item["rank"] = index + 1
-            item["rank_pct"] = round(1 - index / (total - 1), 4) if total > 1 else 1.0
+            if item["rank_pct"] is None:
+                item["rank_pct"] = round(1 - index / (total - 1), 4) if total > 1 else 1.0
         return {"kind": kind, "trade_date": day.isoformat(), "boards": boards,
                 "coverage": {"total": len(boards), "quoted": len(present), "missing": len(boards) - len(present)}}
 
@@ -3581,6 +3601,9 @@ class SqlSyncRepository:
         两步 SQL 取「最近 6 个交易日」：先 `distinct trade_date desc limit 6`，
         再只捞这 6 天的行。旧写法把该 kind 的全部历史行（实测 6.9 万行）拉进 Python
         再挑 6 天，ORM 物化就要 1 秒以上（item 158）。
+
+        `crowd` 历史已收盘交易日直接读 `sector_daily.crowd`（item 486 落库）；
+        列为 NULL（当天盘中未刷新）才按同一口径现算回落。
         """
         days = (
             await self._session.execute(
@@ -3609,7 +3632,7 @@ class SqlSyncRepository:
             if row.trade_date in days and row.share is not None:
                 by_board.setdefault(row.board_code, {"name": row.board_name, "shares": {}})
                 by_board[row.board_code]["shares"][row.trade_date] = float(row.share)
-        boards = []
+        boards: list[dict[str, Any]] = []
         for row in rows:
             if row.trade_date != latest or row.board_code not in by_board:
                 continue
@@ -3619,13 +3642,16 @@ class SqlSyncRepository:
                 if day in by_board[row.board_code]["shares"]
             ]
             share = float(row.share or 0)
-            crowd = share_crowd(share, history)
+            crowd = float(row.crowd) if row.crowd is not None else None
+            if crowd is None:
+                computed = share_crowd(share, history)
+                crowd = float(computed) if computed is not None else None
             boards.append(
                 {
                     "board_code": row.board_code,
                     "board_name": row.board_name,
                     "share": round(share, 4),
-                    "crowd": float(crowd) if crowd is not None else None,
+                    "crowd": crowd,
                     "amount": row.amount,
                     "up_count": row.up_count,
                     "down_count": row.down_count,

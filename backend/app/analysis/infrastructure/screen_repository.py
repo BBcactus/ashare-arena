@@ -654,7 +654,9 @@ class SqlScreenMarket:
         for member in membership:
             boards_by_code.setdefault(member.code, set()).add(member.board_code)
 
-        # 涨停家数 = zt_pool ∩ 当日成分现算（sector_daily.zt_count 上游恒 NULL）。
+        # 涨停家数 = zt_pool ∩ 当日 **PIT 成分**现算。`sector_daily.zt_count` 虽然
+        # 已落库，但写路径按「当前 `sector_member` 名单」计数；历史扫描日的 PIT 名单
+        # 可能不同，直接读列会让历史结果混进今天才有的成分（未来函数），故不切列。
         if "zt_pool" in existing:
             zt_codes = set(
                 (
@@ -743,6 +745,9 @@ class SqlScreenMarket:
         当天该表还没有这个 kind 的行（15:40 前查「今天」）时，整批回落到
         `sector_flow_tick` 现算（`source=tick`）。按**日期**二选一，同一板块不会
         半截收盘值 + 半截盘中值混用。
+
+        `crowd` 历史交易日直接读 `sector_daily.crowd`（item 486 落库），当天盘中
+        列未刷新时由 `_fill_share_baselines` 按同一口径现算回落。
         """
         metrics: dict[str, dict[str, Any]] = {}
 
@@ -881,15 +886,17 @@ class SqlScreenMarket:
     async def _fill_share_baselines(
         self, trade_date: date, kind: str, slot: Callable[[str], dict[str, Any]]
     ) -> None:
-        """`sector_daily` 的 crowd / 自身 30 日水位上游恒 NULL，读侧按 share 现算。
+        """`sector_daily` 的 crowd 已落列，`water_30` 仍按 share 现算。
 
         全项目唯一口径（`sector_flow_local.share_ratio`，crowd 只是 window=5 的特例），两条硬约束：
         - **历史不含当天**：当天的实时 share 不能进分母，否则比值恒等于 1；
         - **不足窗口给 None**：crowd 要 5 个、`water_30` 要 30 个已收盘交易日，
           缺就当缺（不拿更短窗口凑数，也不把缺数据当 0）。
 
-        一次查询同时算两个窗口：`dates` 取最近 30 个已收盘交易日，
-        前 5 个算 crowd，全部 30 个算 water_30。
+        item 486 起 `sector_daily.crowd` 已回填：历史已收盘交易日直接读列；只有列是
+        NULL（当天盘中尚未跑 15:25 刷新）才现算回落。`water_30` 未落列，照旧现算。
+        一次查询同时取两个窗口：`dates` 取最近 30 个已收盘交易日，
+        前 5 个只用于 crowd 回落，全部 30 个算 water_30。
         """
         dates = list(
             (
@@ -932,13 +939,16 @@ class SqlScreenMarket:
         for board_code, by_date in shares.items():
             today_share = by_date.get(trade_date)
             item = slot(board_code)
-            crowd = share_ratio(
-                today_share,
-                [by_date[day] for day in dates[:WATER_HISTORY_DAYS] if day in by_date],
-                window=WATER_HISTORY_DAYS,
-            )
-            if crowd is not None:
-                item["crowd"] = float(crowd)
+            # crowd 列优先：历史已收盘交易日直接读库；NULL 说明当天盘中未刷新，
+            # 按同一口径现算回落。
+            if item.get("crowd") is None:
+                crowd = share_ratio(
+                    today_share,
+                    [by_date[day] for day in dates[:WATER_HISTORY_DAYS] if day in by_date],
+                    window=WATER_HISTORY_DAYS,
+                )
+                if crowd is not None:
+                    item["crowd"] = float(crowd)
             water_30 = share_ratio(
                 today_share,
                 [by_date[day] for day in dates[:_SHARE_BASELINE_DAYS] if day in by_date],

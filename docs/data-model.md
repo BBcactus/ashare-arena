@@ -307,10 +307,12 @@ UNIQUE(board_code, kind, trade_date)
 > 2026-12-10（本片）起，`rank_pct/crowd/share_delta/main_net/zt_count` 改由
 > `SqlSyncRepository.refresh_sector_daily_metrics` 在写路径落库（sector 任务 15:25 先算
 > rank/crowd/share_delta，sector-flow 任务 15:40 再补 main_net），历史行由
-> `scripts/backfill_sector_daily_metrics` 回填。读侧现算逻辑本片不动，仍是事实来源。
-> `rank_pct` 的 share 只有 4 位小数、并列很多；读侧并列顺序取决于查询返回顺序（不稳定），
-> 写路径用 **amount 降序 → board_code 升序** 做确定性 tie-break。非并列板块与读侧逐板一致；
-> 并列板块名次只在同 share 组内互换。`crowd` 复用 `share_crowd`（三位小数）。
+> `scripts/backfill_sector_daily_metrics` 回填。读侧同日切为**历史已收盘交易日直接读列**；
+> 当天行在 15:25 刷新前五列为 NULL，盘中读路径按同一口径现算（`sector_flow_tick` 回落不变），
+> 不把 NULL 当 0。
+> `rank_pct` 的 share 只有 4 位小数、并列很多；写路径与读侧回落共用
+> **amount 降序 → board_code 升序** 做确定性 tie-break，读列的历史交易日逐板块一致。
+> `crowd` 复用 `share_crowd`（三位小数）。
 >
 > **`share` 分母口径（item 270 核实）**：`total = Σ 该 kind 全部板块的 amount`，与 ztlab 的
 > 「板块成交额 ÷ 所有行业板块成交额之和」一致；**不是**全市场个股成交额总和（11-27 实测全市场

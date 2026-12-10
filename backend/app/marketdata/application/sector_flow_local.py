@@ -1029,8 +1029,8 @@ def _window_mean(history: Sequence[Decimal | float], window: int) -> Decimal | N
 def crowd_base(history: Sequence[Decimal | float]) -> Decimal | None:
     """crowd 分母：**前 `WATER_HISTORY_DAYS` 个已收盘交易日** share 的算术均值。
 
-    全项目唯一口径（收盘 `sector_water` / `sector_board_rows` 与盘中
-    `live_sector_water` 共用），三条硬约束：
+    全项目唯一口径（收盘 `sector_water` / `sector_board_rows` 的 NULL 回落与盘中
+    `live_sector_water` 共用；历史交易日已直接读 `sector_daily.crowd`），三条硬约束：
     - **历史不含当天**：盘中当天的实时 share 不能进分母，否则 crowd 恒等于 1；
     - **不足 `WATER_HISTORY_DAYS` 个已收盘交易日返回 None**：不拿更短窗口凑数，
       也不把「缺数据」当 0（缺就当缺，由调用方给 gap）；
