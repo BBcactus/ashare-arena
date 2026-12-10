@@ -123,11 +123,11 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
 | 阶段 | 内容 |
 |---|---|
 | lint | ruff + mypy |
-| test | pytest（unit + integration），回测对拍单独 job |
+| test | pytest（unit + integration），回测对拍单独 job（目标态，尚未接线） |
 | build | docker build 各服务镜像 |
 | deploy | staging 自动、prod 手动审批（双人复核） |
 
-- 回测对拍 job 是**发布闸门**：对拍不过 = 撮合/账务逻辑有回归，禁止部署。
+- 回测对拍 job 是**发布闸门**（目标态，当前 CI 尚未接线，见 [backtest-engine](backtest-engine.md) §九）：对拍不过 = 撮合/账务逻辑有回归，禁止部署。
 
 ## 五、密钥管理
 
@@ -171,6 +171,6 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
 
 1. **dev/staging 永远不开 autoexec**，实盘开关是独立的、有审计的（`agent.autoexec_enabled`，按 agent 改，默认关）。
 2. **单实例进程靠锁保证**，不能靠「我觉得只会起一个」。
-3. **回测对拍是发布闸门**，对拍不过禁止部署。
+3. **回测对拍是发布闸门**（目标态，当前 CI 尚未接线），对拍不过禁止部署。
 4. **raw jsonl 和 PG 一起备份**，可重放的根基不能丢。
 5. **密钥只存 hash、secrets 不入库、owner key 轮换**。

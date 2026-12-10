@@ -68,7 +68,7 @@ code_anchor: [backend/app/shared/security]
 
 - `audit_log` append-only：只 insert、不改、不删。字段 `actor_type / actor_id / action / subject / trace_id / result / detail(jsonb)`。
 - agent 的**每个写操作**都落审计：下单（含 reason）、撤单、改 desk、建 plan、建事件……读操作不落（量大），但 `trace_id` 贯穿全链路可回溯。
-- 审计是回放的基础：`backtest-engine.md` §八 用 audit_log 回放 agent 的每次决策。
+- 审计是回放的基础：`backtest-engine.md` §八 的目标设计是用 audit_log 回放 agent 的每次决策（未实现，当前回测不读 audit_log）。
 
 ## 八、账户隔离
 

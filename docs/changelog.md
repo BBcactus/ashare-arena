@@ -154,6 +154,18 @@ code_anchor: []
 - **验证**：`tests/test_auction_process_source.py` 40 条全绿——回放 `tests/fixtures/auction_probe_20261210/` 的 10 帧（091800/092200/092400/092503/092506 × 两源，600000/000001/688981），断言 match_price/match_volume/bid1/ask1/prev_close/source_ts 与 `report.csv` 一致；单位断言（新浪 748700 股不 ×100、腾讯 7487 手 → 748700 股）；差集断言（6≠7 时 match_price 必须 NULL、现价 0 不当匹配价、静默段不出帧）；MockTransport 验 120/50 分批 + GBK + Referer + 空响应抛 `DataUnavailable`；目录优先序与探活注册。全量 `pytest -m "not env_data"`、`ruff`、`mypy`（新增文件 0 err，container 存量 126 条未新增）通过。
 - **未做 / 风险**：① 竞价窗口外 `match_price` 恒 NULL（窗口内判定没做时段闸门，S3 采集链路负责只在 09:15–09:25 调用）；② 腾讯量以手取整，688 等高价票与新浪差 ≤50 股（688981 实测 34700 vs 34667），落库前不舍入对齐，查询侧按星等容差看；③ V6「帧表开盘价 vs `auction_daily.auction_price`」的逐票对拍需要落库数据，留 S3 验收；④ 830799（北交所）两源源时间戳都不前进，属个股流动性问题，采集侧按「帧缺失不写 gap」处理（S3）。
 
+### ✅ 已落地：回测文档对齐实现（item 90，2026-12-10）
+
+- **背景**：只读审计（P1-1/P1-2/P1-3）发现三类问题：① `docs/backtest-engine.md` 以 stable 宣称「与实盘共用撮合/风控/账务」「五档快照逐档吃单」「任意 Playbook 可回测」「输入 = Role + Playbook」，实际回测是独立的纯函数回放器（`Strategy.select → BuyIntent`，固定 T+1 开盘买 / T+2 开盘卖，不 import `trading` 任何模块）；② `docs/backtest-baseline.md` 的基线数字与数据事实在当前数仓上不可复现；③ 回测结果被当作实盘可成交收益引用（不校验整手/板块白名单/mandate/资金/自设规则）。方向由 owner 定：**修文档对齐实现，不改回测代码与行为**。
+- **backtest-engine.md（status: stable → draft）**：新增「已实现 vs 未实现」对照表（每行带代码锚点）；把同链路、五档撮合、Role/Playbook 输入、完整评估指标、覆盖率 preflight 全部明确标 ❌ 未实现；保留未来函数清单；新增 §九「结果边界与统一缺口清单」，写明回测结果不代表实盘可成交收益、不复权价格与涨跌停/费用口径不随历史日期变化。
+- **backtest-baseline.md**：按 2026-12-10 只读实测重写 §四 基线表——100 笔 / 胜率 42.00% / 平均净收益 −0.915% / 累计 −17.711% / 最大回撤 −23.990% / 等权基准 −13.049% / `skips={}`；新增「数据版本」小节（`kline_daily` 10,812,022 行 2016-12-02..2026-12-09，窗口 111,441 行、`adj_close`/`hfq_close` 均 100% NULL；`zt_pool`/`emotion_daily` 2026-11-30 起、`sector_daily` 2026-12-01 起且窗口内均 0 行；`securities` 5,932 行、`is_st=196`）；删除不可复现断言（11-24 `limit_up=54`、11-20 成交量 1.08e9 事故值、`adj_close` 约 46% NULL、27 条测试）；测试条数更正为 29 条（`pytest --collect-only`）；写明数字绑定数仓版本、脚本无覆盖率 preflight、覆盖不足只能当管道连通性证明。
+- **全仓口径同步**：`README` / `roadmap` / `testing` / `trading-rules-reference` / `data-model` / `security` / `architecture` / `deployment` 中「同链路重放」「回测排队成交」「回测对拍发布闸门」「回测取价用 adj_close」等表述改为现状口径或标注目标态；`trading-rules-reference` 明确排队模型属于实盘模拟撮合、当前回测基线不接。
+- **验证**：
+  - 只读复跑 `backend/.venv/bin/python -m scripts.backtest_baseline --start 2026-10-28 --end 2026-11-24 --trades 0 --json /tmp/bt-doc-align.json` → `笔数 100 / 胜率 42.00% / 平均收益 -0.915% / 累计 -17.711% / 最大回撤 -23.990% / 等权基准 -13.049% / skips={}`（20 个交易日、40 条 gap）。
+  - 只读 SQL（见 backtest-baseline §零）核对表行数与覆盖区间；`pytest tests/test_strategy_backtest.py --collect-only -q` → 29 tests collected。
+  - `python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → 通过。
+- **未做 / 风险**：本次纯文档，不改回测实现、执行行为与测试断言；审计其余 P2（名称/ST lookahead、T+2 停牌整笔剔除、量能异常 5 日窗口、基准量纲混用、缺失数据不写 gap 等）仍在代码侧，已如实登记进两篇文档的「已知偏差 / 统一缺口清单」，待后续实现项处理。
+
 ### ✅ 已落地：item 88 交易时段闸门 + T+1 解锁 + 归档收口 —— 两路评审补强（PR #292 跟进，2026-12-10）
 
 - **背景**：PR #292 经两路独立评审（正确性 / 对抗），五项能力在常规路径被确认成立，但有 1 条 P1 与 4 条 P2 需在本 PR 内补掉、P3 顺手修。本段只记录这轮补强；原 item 88 五项见下一段。
