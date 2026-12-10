@@ -360,7 +360,7 @@ crowd5+share_ratio_30（等权秩和）    ret_next   113  -0.0339 -2.20 -0.0087
 
 ### 5.1 S0：先修口径债（0.2d，无迁移、无行为变化）
 
-> **状态：已落地（2026-12-10）**。四行改法全部实现，见 `docs/changelog.md` 顶部「板块水位 S0 口径债修复 + `sector_water_30` 落地」。与本文的偏差一处：`crowd` 统一口径选的是「**前 5 个已收盘交易日、不含当天**」，比本文写的「去掉『必须恰好 5 天』差异」更严——不足 5 个已收盘日一律给 `None`，因为拿更短窗口凑数会让 crowd 在不同板块间不可比。死列「是否回补落库」仍是待决项。
+> **状态：已落地（2026-12-10）**。四行改法全部实现，见 `docs/changelog.md` 顶部「板块水位 S0 口径债修复 + `sector_water_30` 落地」。与本文的偏差一处：`crowd` 统一口径选的是「**前 5 个已收盘交易日、不含当天**」，比本文写的「去掉『必须恰好 5 天』差异」更严——不足 5 个已收盘日一律给 `None`，因为拿更短窗口凑数会让 crowd 在不同板块间不可比。死列「是否回补落库」已由 owner 授权、在本文件 §5.6 落地（写路径 + 历史回填）。
 
 | 修什么 | 位置 | 改法 |
 |---|---|---|
@@ -401,9 +401,25 @@ crowd5+share_ratio_30（等权秩和）    ret_next   113  -0.0339 -2.20 -0.0087
 
 - 不改 `sector_flow_tick` / `sector_daily` 采集与调度；
 - 不改 MCP `sector_water` 现有字段结构与含义；
-- 不把 f62 写进 `sector_daily`，不做「主力净额水位」；
+- 不把 f62 做成「主力净额水位」新指标；§5.6 只把 f62 填进 `sector_daily` 已有的 `main_net` 列，供读侧直接取，不新增排名/基线字段；
 - 不做「小碗加权」评分；
 - 不动前端现有水位卡片文案以外的布局。
+
+### 5.6 S4：五列落库 + `share_delta`（2026-12-10，已落地）
+
+> owner 授权在共享开发库回填历史行。本片只把值写进库，**不改读侧现算**；读侧是否改读列是后续优化。
+
+- **写路径**：`SqlSyncRepository.refresh_sector_daily_metrics(trade_date, kinds=...)`，在 `sync_runner` 的 sector/sector-flow 块后调用。sector 任务（15:25）先写 `rank_pct/crowd/share_delta/zt_count`；sector-flow 任务（15:40）再补 `main_net`。重复执行幂等（同一输入 UPDATE 同值）。
+- **口径**：
+  - `rank_pct` = 当日 share 在同 kind 横截面中的名次归一化：`round(1 - index/(total-1), 4)`，`total` = 当日有快照板块 ∪ `sector_meta` 同 kind 板块数；不足 2 个板块时 1.0。
+  - `crowd` = `share_crowd(share, 前 5 个已收盘交易日 share)`（复用读侧 helper，三位小数；不足 5 天 `None`）。
+  - `share_delta` = 当日 share − `previous_trading_day(trade_date)` 的 share；上一交易日无行或 share 为空时 `None`（不跨日偷算、不补 0）。
+  - `main_net` = 同日 `sector_flow_daily.main_net`（f62）；无资金流行时 `None`。
+  - `zt_count` = 当日 `zt_pool` ∩ 板块当前成分；**当日无 zt_pool 数据时保持 `None`**（不是 0）。
+- **并列处理**：`share` 只存 4 位小数，12-10 industry 496 行有 44 个并列组、460 行在并列组内（最大 58 行）。读侧 `sector_board_rows` 只按 share 稳定排序，并列名次取决于查询返回顺序，且同一日不同查询/UPDATE 后顺序都会变，**逐板块复现并列名次不可行**。写路径改用 `share desc → amount desc → board_code asc` 确定性 tie-break（amount 是 share 舍入前的真实排序依据）。
+- **已回填**：`scripts/backfill_sector_daily_metrics`，2026-04-17..2026-12-10 共 160 个交易日、174,873 行；非空行数：rank_pct 174,873 / crowd 162,317 / share_delta 171,923 / main_net 143,878 / zt_count 40,946；重复执行 delta 全 0。
+- **对拍协议**：非并列板块落库值必须与读侧逐板相等；并列板块只要求名次落在同 share 组内（名次多重集相同）。12-10 industry 496 / concept 567 全部满足；crowd/main_net/share_delta/zt_count 另用独立 SQL 对拍，0 差异。
+- **明确不做**：不改读侧现算、不改 MCP/前端、不动 `sector_flow_daily` 采集、不新增列。
 
 ---
 

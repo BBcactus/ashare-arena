@@ -96,6 +96,9 @@ def _run(monkeypatch: pytest.MonkeyPatch, container: _FakeContainer) -> dict[str
             captured["local_range"] = (start, end)
             return {"rows": 0, "gaps": []}
 
+        async def refresh_sector_daily_metrics(self, trade_date, *, kinds=None):
+            return {}
+
         async def commit(self):
             pass
 
@@ -396,6 +399,9 @@ def test_no_backup_task_failure_records_gap(
         async def rebuild_sector_daily_local(self, start, end, *, ingested_at, apply=True):
             captured["local_range"] = (start, end)
             return {"rows": 0, "gaps": []}
+
+        async def refresh_sector_daily_metrics(self, trade_date, *, kinds=None):
+            return {}
 
         async def commit(self):
             pass

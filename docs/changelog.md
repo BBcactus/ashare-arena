@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：`sector_daily` 五列落库 + `share_delta` 实现与历史回填（2026-12-10）
+
+- **背景**：`sector_daily` 174,873 行的 `rank_pct / crowd / share_delta / main_net / zt_count` 从未写值（全 NULL），读侧三套现算；上一片把口径统一后，owner 授权把值写进库并回填历史。本片**不改读侧现算**，读侧改读列是后续优化。
+- **写路径**：
+  1. 新增 `backend/app/marketdata/domain/sector_metrics.py`：`rank_pct_series`（`1 - index/(total-1)`；`share desc → amount desc → board_code asc` 确定性 tie-break）、`share_delta`（`share − 上一已收盘交易日 share`，任一缺失为 None）。
+  2. `SqlSyncRepository.refresh_sector_daily_metrics(trade_date, kinds=...)`：按 kind 取最近 6 个日期，算 `rank_pct/crowd/share_delta/main_net/zt_count`，Core Table executemany UPDATE；`crowd` 复用 `share_crowd`，`zt_count` 复用 `sector_limit_up_counts`，无 `zt_pool` 当日数据保持 None（不写 0）。
+  3. `sync_runner` 在 sector / sector-flow 块后调用：15:25 先写 rank/crowd/share_delta/zt_count，15:40 再补 `main_net`；重复执行幂等。
+- **回填**：新增 `backend/scripts/backfill_sector_daily_metrics.py`（`--apply` 才写，默认 dry-run，逐日事务提交）。共享开发库 2026-04-17..12-10 共 160 个交易日、174,873 行：`rank_pct` 174,873、`crowd` 162,317、`share_delta` 171,923、`main_net` 143,878、`zt_count` 40,946 非空；第二次执行 delta 全 0。
+- **对拍**：12-10 industry 496 / concept 567 板块，读侧 `sector_board_rows` vs 落库：非并列板块 rank_pct 全部相等，crowd/main_net/share_delta/zt_count 0 差异；并列板块（share 4 位小数，industry 460/496 行在并列组内）名次只在同 share 组内互换，属读侧顺序不稳定、无法逐板块复现，已在设计文档写明协议。10-15（无 zt_pool）`zt_count` 全 NULL、`main_net` 与 `sector_flow_daily` 0 差异。
+- **验证**：新增 `tests/test_sector_daily_metrics.py` 11 个用例（rank 公式/tie-break、share_delta 缺侧与量化、五列写路径、幂等、无 zt_pool NULL、回填幂等）全绿。门禁：`pytest -m "not env_data"`（测试库 `ashare_arena_test`）**6277 passed / 46 skipped / 32 deselected / 1 failed**；唯一红是 `test_argument_guard.py::test_rest_still_accepts_declared_alias`（空测试库缺数据源目录种子，换 dev 库 46 passed，与本片无关，item 485 已记录同一现象）。`ruff check` 改动文件 All checks passed；`mypy` 改动文件 140 error 与 HEAD 基线**同数**（0 新增）；`python scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿。
+- **剩余风险 / 未做**：①读侧仍现算，未改成直接读列（后续片）；②早期无 5 日历史的板块 `crowd` 为 None、首个交易日 `share_delta` 为 None，属预期；③并列名次的读侧顺序依赖 DB 返回顺序，本片只保证同 share 组内一致，不保证逐板块复现；④未改 MCP/前端/`sector_water_30`/`sector_flow_daily` 采集。
+
 ### ✅ 已落地：板块水位 S0 口径债修复 + `sector_water_30` 落地（2026-12-10）
 
 - **背景**：碗模型调研（上一段）查出「板块水位」四处口径债，且唯一稳定增量 `share_ratio_30` 只在设计文档里、选股拿不到。本片**只动读侧**：不碰采集、不改 `sector_flow_daily` / `sector_daily` 写入、不改 MCP `sector_water` 返回结构。

@@ -326,13 +326,15 @@ class ZtReason(Base):
 class SectorDaily(Base):
     """板块水位（行业/概念/申万四口径）。
 
-    口径（读侧现算，见 `sector_flow_local.share_crowd`）：
+    口径（读侧现算与写路径落库共用 `sector_flow_local.share_crowd`）：
     - `crowd` = 当日 share ÷ **前 5 个已收盘交易日** share 均值（不含当天）；
     - `rank_pct` = 当日 share 在**同 kind 板块横截面**中的名次（1=最高），
       不是「自身 60 日分位」；
-    - `share_delta` / `main_net` / `zt_count` / `crowd` / `rank_pct` 这几列上游
-      从不写值（恒 NULL），板块榜与选股都在读侧现算；是否回补落库是待决项
-      （见 `docs/design/sector-water-bowl.md` S0）。
+    - `share_delta` = 当日 share − 上一已收盘交易日 share；缺前一日为 NULL；
+    - `main_net` / `zt_count` 来自 `sector_flow_daily` / `zt_pool`∩成分。
+    2026-12-10 起这五列由 `SqlSyncRepository.refresh_sector_daily_metrics` 在采集
+    任务里落库、历史行由 `scripts.backfill_sector_daily_metrics` 回填；读侧仍保留
+    现算作为事实来源（暂不直接读列）。
     """
 
     __tablename__ = "sector_daily"
@@ -356,12 +358,12 @@ class SectorDaily(Base):
     share: Mapped[Decimal | None] = mapped_column(RATIO)  # 成交额占同 kind 比
     rank_pct: Mapped[Decimal | None] = mapped_column(RATIO)  # 当日 share 横截面名次（1=最高）
     crowd: Mapped[Decimal | None] = mapped_column(RATIO)  # share / 前 5 个已收盘交易日均值
-    share_delta: Mapped[Decimal | None] = mapped_column(RATIO)
+    share_delta: Mapped[Decimal | None] = mapped_column(RATIO)  # share − 上一已收盘交易日 share
     # 板块榜行情列：涨跌家数与当日涨停数
     up_count: Mapped[int | None] = mapped_column(Integer)
     down_count: Mapped[int | None] = mapped_column(Integer)
-    main_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
-    zt_count: Mapped[int | None] = mapped_column(Integer)
+    main_net: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 同日 sector_flow_daily f62
+    zt_count: Mapped[int | None] = mapped_column(Integer)  # 当日 zt_pool ∩ 成分；无池数据为 NULL
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

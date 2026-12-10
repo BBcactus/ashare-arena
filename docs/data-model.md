@@ -293,20 +293,29 @@ amount          Decimal(18,2) -- 板块成交额（item 139 起采集写入）
 share           Decimal(7,4)  -- 板块成交额占同 kind 比
 rank_pct        Decimal(7,4)  -- 当日 share 的同 kind 横截面名次归一化（1=最高；不是自身 60 日分位）
 crowd           Decimal(7,4)  -- share / 前 5 个已收盘交易日 share 均值（不含当天；不足 5 日为空）
-share_delta     Decimal(7,4)
+share_delta     Decimal(7,4)  -- 当日 share − 上一已收盘交易日 share（环比；上一交易日缺行或 share 为空时为空）
 up_count        int         -- 上涨家数（东财 f104；item 139 起写入，历史 NULL=未采集）
 down_count      int         -- 下跌家数（东财 f105；同上）
-zt_count        int         -- 板块涨停家数；上游 clist 不提供，当前恒为 NULL（不为 0）
+main_net        Decimal(18,2) -- 同日 sector_flow_daily 主力净额（f62；本片起落库）
+zt_count        int         -- 板块涨停家数；当日 zt_pool 有数据时按「当前成分 ∩ 涨停池」写入，无涨停池数据为空（不为 0）
 UNIQUE(board_code, kind, trade_date)
 ```
 > 2026-11-24（item 139）前 `upsert_sector_daily` 只写名称/占比/`ingested_at`，`amount` 与
 > `up_count`/`down_count` 全历史 NULL，板块榜只能显示「—」。上游 clist 只有涨/跌/平家数，
 > **没有板块涨停家数**，`zt_count` 不要用 `up_count` 冒充。
 >
+> 2026-12-10（本片）起，`rank_pct/crowd/share_delta/main_net/zt_count` 改由
+> `SqlSyncRepository.refresh_sector_daily_metrics` 在写路径落库（sector 任务 15:25 先算
+> rank/crowd/share_delta，sector-flow 任务 15:40 再补 main_net），历史行由
+> `scripts/backfill_sector_daily_metrics` 回填。读侧现算逻辑本片不动，仍是事实来源。
+> `rank_pct` 的 share 只有 4 位小数、并列很多；读侧并列顺序取决于查询返回顺序（不稳定），
+> 写路径用 **amount 降序 → board_code 升序** 做确定性 tie-break。非并列板块与读侧逐板一致；
+> 并列板块名次只在同 share 组内互换。`crowd` 复用 `share_crowd`（三位小数）。
+>
 > **`share` 分母口径（item 270 核实）**：`total = Σ 该 kind 全部板块的 amount`，与 ztlab 的
 > 「板块成交额 ÷ 所有行业板块成交额之和」一致；**不是**全市场个股成交额总和（11-27 实测全市场
 > 2.02 万亿 vs 行业板块之和 6.05 万亿，差 3 倍——板块 amount 是成分股加总，个股在同多个板块里重复计）。
-> `crowd = share ÷ 近 5 个交易日 share 均值`，历史不足 5 日不给值。
+> `crowd = share ÷ 前 5 个已收盘交易日 share 均值（不含当天）`，历史不足 5 日不给值。
 > 盘中实时水位（`sector_water_get`）用同一分母口径，见 `sector_flow_tick`。
 
 ### sector_flow_daily（板块资金流日线，回溯用）

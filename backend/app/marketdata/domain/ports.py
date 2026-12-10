@@ -250,6 +250,10 @@ class SyncRepository(Protocol):
         self, trade_date, kind, sectors, *, ingested_at, source: str | None = None
     ) -> int: ...
 
+    async def refresh_sector_daily_metrics(
+        self, trade_date: date, *, kinds: Sequence[str] | None = None
+    ) -> dict[str, int]: ...
+
     async def upsert_index_kline(
         self, index, bars, *, ingested_at, source: str | None = None
     ) -> int: ...

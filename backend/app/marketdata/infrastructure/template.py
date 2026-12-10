@@ -393,6 +393,15 @@ class TemplateAdapter:
         """写板块日快照。返回写入行数；口径同 `upsert_pools`。"""
         raise _todo("upsert_sector_daily")
 
+    async def refresh_sector_daily_metrics(
+        self, trade_date: date, *, kinds: Sequence[str] | None = None
+    ) -> dict[str, int]:
+        """回填板块日派生列（rank_pct/crowd/share_delta/main_net/zt_count）。
+
+        返回 `{kind: 更新行数}`；幂等。只读源适配器不落库，采集任务会改用配置的库源。
+        """
+        raise _todo("refresh_sector_daily_metrics")
+
     async def upsert_index_kline(
         self, index: str, bars: Sequence, *, ingested_at: datetime
     ) -> int:

@@ -44,7 +44,7 @@ code_anchor: []
 |---|---|
 | 240+ 个 REST 端点抓取逻辑 | 从 `requests` 适配到 `httpx.AsyncClient`，其余逻辑照搬 |
 | 数据表 schema | 迁到本项目 Alembic 迁移 |
-| 板块水位算法（share / rank_pct 横截面名次 / crowd 前 5 日均值 / share_delta） | 照搬（口径见 glossary「板块水位」） |
+| 板块水位算法（share / rank_pct 横截面名次 / crowd 前 5 日均值 / share_delta = 当日 − 上一已收盘交易日） | 照搬（口径见 glossary「板块水位」） |
 | 涨停判定阈值（主板 9.7 / 创业科创 19.5 / 北交 29.5） | 照搬 |
 | 连板数（窗口函数 grp + row_number()-1） | 照搬，注意那个 -1 |
 | 情绪态 / 题材归因 / 封单曲线 | 照搬 |

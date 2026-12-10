@@ -57,7 +57,9 @@ from app.marketdata.domain.models import (
     margin_amounts_look_yuan,
     target_day_details,
 )
+from app.marketdata.domain.sector_metrics import rank_pct_series, share_delta
 from app.marketdata.domain.sentiment import normalize_premium_ratio
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.marketdata.domain.turnover import turnover_rate
 from app.marketdata.domain.volume_unit import is_volume_unit_suspect
 from app.marketdata.infrastructure.models import (
@@ -117,6 +119,9 @@ from app.shared.kernel.trading_rules import normalize_code
 logger = logging.getLogger(__name__)
 
 _POOL_TABLES = {"zt": ZtPool, "zb": ZbPool, "dt": DtPool}
+
+#: `sector_daily` 的全部 kind（sw1/sw2 只在申万口径回补任务里出现）。
+_SECTOR_DAILY_KINDS: tuple[str, ...] = ("industry", "concept", "sw1", "sw2")
 
 # 资讯全量检索上限（库里 ~1.8 万行，去重后才能算准 total；见 GetNews）
 NEWS_SEARCH_MAX_ROWS = 20000
@@ -493,6 +498,146 @@ class SqlSyncRepository:
             )
         await self._upsert_sector_meta(kind, unique_sectors, ingested_at=ingested_at)
         return len(rows)
+
+    async def refresh_sector_daily_metrics(
+        self,
+        trade_date: date,
+        *,
+        kinds: Sequence[str] | None = None,
+    ) -> dict[str, int]:
+        """重算某交易日 `sector_daily` 的五列派生值（幂等，只 UPDATE 这五列）。
+
+        口径与读侧现算对齐，详见 `docs/data-model.md` §sector_daily：
+        - `rank_pct`：当日 share 的同 kind 横截面归一化名次；分母含 `sector_meta` 中
+          当日没有快照的板块（读侧会把它们追加到榜单末尾），不足 2 个板块时给 1.0。
+          share 是 4 位小数、并列很多；并列时按 amount 降序、board_code 升序做确定性
+          tie-break（读侧只按 share 稳定排序，并列顺序依赖查询返回顺序，无法逐板块复现）。
+        - `crowd`：share ÷ 前 5 个「`sector_daily` 已有数据」的交易日均值（不含当天，
+          不足 5 个给 NULL）；复用 `share_crowd`，与读侧同源。
+        - `share_delta`：share − **上一交易日**（交易日历）share；上一交易日该板块没有行
+          （或 share 为空）给 NULL，不跨日、不补 0。
+        - `main_net`：同日 `sector_flow_daily.main_net`；没有资金流行保持 NULL。
+        - `zt_count`：仅在当日 `zt_pool` 已有数据时，按「当前成分 ∩ 涨停池」计数；
+          没有涨停池数据保持 NULL，不把「未采集」写成 0。
+
+        返回 `{kind: 实际更新行数}`。调用方负责 commit。
+        """
+        stats: dict[str, int] = {}
+        previous_day = previous_trading_day(trade_date)
+        for kind in kinds or _SECTOR_DAILY_KINDS:
+            recent_dates = list(
+                (
+                    await self._session.execute(
+                        select(SectorDaily.trade_date)
+                        .where(
+                            SectorDaily.kind == kind,
+                            SectorDaily.trade_date <= trade_date,
+                        )
+                        .distinct()
+                        .order_by(SectorDaily.trade_date.desc())
+                        .limit(6)
+                    )
+                ).scalars()
+            )
+            if trade_date not in recent_dates:
+                stats[kind] = 0
+                continue
+            # crowd 的窗口与读侧一致：只认 sector_daily 已有数据的最近 5 日。
+            history_dates = [day for day in recent_dates if day < trade_date][:5]
+            history_date_set = set(history_dates)
+            query_dates = sorted(
+                {trade_date, previous_day, *history_dates}, reverse=True
+            )
+            rows = (
+                await self._session.execute(
+                    select(
+                        SectorDaily.board_code,
+                        SectorDaily.trade_date,
+                        SectorDaily.share,
+                        SectorDaily.amount,
+                    )
+                    .where(
+                        SectorDaily.kind == kind,
+                        SectorDaily.trade_date.in_(query_dates),
+                    )
+                    .order_by(SectorDaily.trade_date.desc())
+                )
+            ).all()
+            target_shares: dict[str, Decimal | None] = {}
+            target_amounts: dict[str, Decimal | None] = {}
+            previous_shares: dict[str, Decimal] = {}
+            histories: dict[str, list[Decimal]] = defaultdict(list)
+            for code, day, share, amount in rows:
+                if day == trade_date:
+                    target_shares[code] = share
+                    target_amounts[code] = amount
+                if day == previous_day and share is not None:
+                    previous_shares[code] = share
+                if day in history_date_set and share is not None:
+                    histories[code].append(share)
+            if not target_shares:
+                stats[kind] = 0
+                continue
+
+            codes = list(target_shares)
+            catalog_codes = set(
+                (
+                    await self._session.execute(
+                        select(SectorMeta.board_code).where(SectorMeta.kind == kind)
+                    )
+                ).scalars()
+            )
+            ranks = rank_pct_series(
+                target_shares,
+                total_boards=len(set(codes) | catalog_codes),
+                tie_breakers=target_amounts,
+            )
+            flow_rows = (
+                await self._session.execute(
+                    select(
+                        SectorFlowDaily.board_code,
+                        SectorFlowDaily.main_net,
+                    ).where(
+                        SectorFlowDaily.trade_date == trade_date,
+                        SectorFlowDaily.board_code.in_(codes),
+                    )
+                )
+            ).all()
+            main_nets = {code: main_net for code, main_net in flow_rows}
+            limit_up_counts = await self.sector_limit_up_counts(codes, trade_date)
+
+            params = [
+                {
+                    "b_board_code": code,
+                    "b_kind": kind,
+                    "b_trade_date": trade_date,
+                    "v_rank_pct": ranks.get(code),
+                    "v_crowd": share_crowd(share, histories.get(code, [])),
+                    "v_share_delta": share_delta(share, previous_shares.get(code)),
+                    "v_main_net": main_nets.get(code),
+                    "v_zt_count": limit_up_counts.get(code),
+                }
+                for code, share in target_shares.items()
+            ]
+            # 用 Core Table 做 executemany：ORM 实体的批量 UPDATE 会走
+            # 「按主键逐行」路径，要求参数里带主键列，这里参数名是自定义 bindparam。
+            table = cast(Table, SectorDaily.__table__)
+            stmt = (
+                table.update()
+                .where(table.c.board_code == bindparam("b_board_code"))
+                .where(table.c.kind == bindparam("b_kind"))
+                .where(table.c.trade_date == bindparam("b_trade_date"))
+                .values(
+                    rank_pct=bindparam("v_rank_pct"),
+                    crowd=bindparam("v_crowd"),
+                    share_delta=bindparam("v_share_delta"),
+                    main_net=bindparam("v_main_net"),
+                    zt_count=bindparam("v_zt_count"),
+                )
+            )
+            await self._session.execute(stmt, params)
+            stats[kind] = len(params)
+        return stats
 
     async def _upsert_sector_meta(
         self, kind: str, sectors: Sequence[SectorFlow], *, ingested_at: datetime

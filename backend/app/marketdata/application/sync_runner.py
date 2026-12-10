@@ -308,6 +308,13 @@ async def run_sync(
                     board_codes=boards, trade_date=trade_date
                 ),
             ))
+        if "sector" in what or "sector-flow" in what:
+            # 五列派生值依赖三张表：sector_daily（15:25）、sector_flow_daily（15:40）、
+            # zt_pool（15:05）。两个任务各自跑完都刷一次（幂等）：
+            # sector 先填 rank_pct/crowd/share_delta，sector-flow 再补 main_net。
+            metrics_day = trade_date or moment.date()
+            metrics = await repo.refresh_sector_daily_metrics(metrics_day)
+            logger.info("sector_daily 派生列刷新：%s %s", metrics_day, metrics)
         if "members" in what:
             tasks.append((
                 "members",
