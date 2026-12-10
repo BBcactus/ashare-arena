@@ -325,8 +325,10 @@ class SyncRepository(Protocol):
 
         顺带日的记录段是纯 upsert、席位段只删本批没有的 `(side, rank)`：同内容重放不推进
         `ingested_at`（`lhb_primary_published_at` 的发布时刻），内容变化才更新并前进。
-        本批没有目标日明细时跳过整日删并记 `no_target_rows` warning；`SyncLhb` 对派生层
-        `replace_lhb_derived` 用同一守卫（跳过重写、保留既有派生行）。
+        来源标记 `source` 不参与内容判等：仅换源但内容相同不推进、既有行保持首次写入值，
+        内容真的变化时 source 随整行刷新。本批没有目标日明细时跳过整日删并记
+        `no_target_rows` warning；`SyncLhb` 对派生层 `replace_lhb_derived` 用同一守卫
+        （跳过重写、保留既有派生行）。
         """
         ...
 

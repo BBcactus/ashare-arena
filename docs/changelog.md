@@ -15,12 +15,12 @@ code_anchor: []
 
 - **背景**：PR #303 正确性评审 P1：item 82 首版把席位差量 DELETE 按固定 `_CHUNK=1000` 分组，一条语句同时带 `(trade_date, trade_id) IN (chunk)`（2 槽/键）与 `(trade_date, trade_id, side, rank) NOT IN (batch_seat_keys)`（4 槽/席位）。1000 keys × 8 席位即超 asyncpg 32767 参数上限（`InterfaceError`），×10 席位触发 PG 解析栈上限（`DBAPIError: stack depth limit exceeded`）；基线（按主键删）同负载可过，是明确的行为退化。此前「约 2.1 万参数」的论证只算了 INSERT 侧。
 - **修法**：
-  1. 新增 `_chunks_lhb_stray_keys`：外层仍用 `_chunks` 按 `_CHUNK` 切键（保留事务身份断言的粒度），内层按「绑定槽预算 `_MAX_BIND_PARAMS/2` + tuple 数量预算 1000」逐键反推分块——`IN` 每键 2 槽/1 tuple、`NOT IN` 每席位 4 槽/1 tuple；1000×10 被拆成约 25 个小块，绑定数与表达式项都压到预算内。
+  1. 新增 `_chunks_lhb_stray_keys`：外层仍用 `_chunks` 按 `_CHUNK` 切键（键分块口径与旧删除段一致，事务身份断言在每条 DELETE 前后照旧执行），内层按「绑定槽预算 `_MAX_BIND_PARAMS/2` + tuple 数量预算 1000」逐键反推分块——`IN` 每键 2 槽/1 tuple、`NOT IN` 每席位 4 槽/1 tuple；1000×10 按席位实测拆成 12–15 块，绑定数与表达式项都压到预算内。
   2. `_write_lhb_rows` 的内容判等把来源标记 `source` 排除出业务列（评审 P3-1）：同内容重放即使命中另一个源也不推进 `ingested_at`（评分不读 source，换源不代表数据变了），既有行 source 保持首次写入值；业务列真的变化时 source 仍随整行刷新。
   3. 并发同键无 advisory lock 属既有单进程假设下的边界（roadmap ⓔ 已登记 15:35/20:30 竞争）：新 upsert 消除了旧实现的撞主键异常，但两批并发仍可能交错删除席位名次、终态取决于提交顺序；本 PR 不改行为，登记为已知项（评审 P3-2）。
 - **测试**：`tests/test_lhb_replace_delete_scope.py` 新增 2 条真库用例：`test_large_stray_batch_with_ten_seats_per_key_writes_all_rows`（1200 keys × 10 席位，断言 1200 / 12000 行跨分块落库、首尾行内容与入库时刻正确）与 `test_stray_day_source_change_with_identical_content_keeps_ingested_at`（仅换源不推进、source 保持首值；内容变化时 source 随行刷新）。
-- **红→绿**：两条新用例在原 head `0bd65fe5` 上均红——大负载用例报 `stack depth limit exceeded`（1000×10），source 用例的第二次重放把 `ingested_at` 推到 LATER；修复后同命令 `2 passed`。全 LHB 锁定套件 120 passed / 1 skipped。
-- **验证**：`ruff check app tests` All checks passed；全量 `pytest tests -q -rs`（临时库 `ashare_arena_lhb82fix`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6264 passed / 66 skipped / 0 failed**（242.75s）；`alembic heads` 单头 `20261284_room_message_dedupe`；`scripts.alembic_roundtrip_smoke` 398 步通过；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿（见 PR #303 更新后的描述）。
+- **红→绿**：两条新用例在原 head `0bd65fe5` 上均红——大负载用例报 `stack depth limit exceeded`（1000×10），source 用例的第二次重放把 `ingested_at` 推到 LATER；修复后同命令 `2 passed`。全 LHB 锁定套件 121 passed / 1 skipped（rebase 到含 develop 新用例的基线后复跑）。
+- **验证**：`ruff check app tests` All checks passed；全量 `pytest tests -q -rs`（临时库 `ashare_arena_lhb82fix`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6264 passed / 66 skipped / 0 failed**（242.75s）；rebase 后复跑：`alembic heads` 单头 `20261285_screen_live_hit`；`scripts.alembic_roundtrip_smoke` 401 步通过；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿（见 PR #303 更新后的描述）。
 
 ### ✅ 已落地：LHB 顺带日重放不推进 `ingested_at`（item 82，2026-12-10）
 
