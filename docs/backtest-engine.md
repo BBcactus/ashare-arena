@@ -50,7 +50,7 @@ code_anchor: [backend/app/strategy/domain/backtest.py, backend/app/strategy/appl
 | 整手 / 板块白名单 / 可用资金 / mandate / 自设规则校验 | ❌ 未实现 | `simulate_trade` 用 `notional ÷ 买价` 得**小数股**；不调 `validate_buy_qty` / `check_mandate` / `evaluate_rules` |
 | 年化 / 夏普 / 信息比率 / 盈亏比 / 爆仓率 / 样本内外 | ❌ 未实现 | `summary()` 无这些键（§五） |
 | 复权价回测与除权修正 | ❌ 未实现 | `Bar` 是**不复权原价**；窗口内 `adj_close` / `hfq_close` 100% NULL（见 baseline §零） |
-| 数据覆盖率 preflight | ❌ 未实现 | 只有 `zt_pool` / `emotion_daily` 逐日写 gap；`sector_daily` / universe / 执行价缺失不记 gap |
+| 数据覆盖率 preflight | ❌ 未实现 | 缺失类只有 `zt_pool` / `emotion_daily` 逐日写 gap（量能异常另写独立 gap）；`sector_daily` / universe / 执行价缺失不记 gap |
 
 **业界分层对照**（说明目标职责怎么分，不代表都已落地）：
 
@@ -181,8 +181,10 @@ code_anchor: [backend/app/strategy/domain/backtest.py, backend/app/strategy/appl
 
 - **目标（❌ 未实现）**：回测（历史区间）、复盘（今日重放）、审计（`audit_log` 回放 agent 每次决策）
   共用同一条重放链路。
-- **现状**：策略回测有自己的快照构造（§二）；复盘（盘后 reflect）走实盘成交/权益/持仓的只读聚合
-  （`TradingReviewPort`），**不经过**回测重放链路；`audit_log` 回放未实现。
+- **现状**：策略回测有自己的快照构造（§二）；盘后复盘走两条独立路径——① 平台 15:45 定时任务
+  （日终权益快照 15:40 落定后）投递 `schedule.trading_review`，成绩包由 `TradingReviewPort`
+  对实盘成交/权益/持仓只读聚合产生；② `schedule.reflect`（15:10）只是 agent 自排的复盘时点，
+  payload 无成绩。两者都**不经过**回测重放链路；`audit_log` 回放未实现。
 
 ## 九、结果边界与统一缺口清单（必读）
 
@@ -191,8 +193,10 @@ code_anchor: [backend/app/strategy/domain/backtest.py, backend/app/strategy/appl
 当前**策略回测**不校验任何账户级/规则级约束，因此它给出的收益不是「实盘能拿到的收益」：
 
 - **不校验整手**（科创板 200 股起、主板 100 股整数倍）、**板块白名单**（实盘默认只允许主板）、
-  **可用资金**、**mandate**（单票 20%、总仓 60%（角色开户模板）/ 100%（账户默认））、**agent 自设规则**——
-  回测可以买创业板/科创板/北交所、可以一天满仓 5 只，实盘默认账户会直接拒单。
+  **可用资金**、**mandate**（单票 20%、总仓 60%（角色开户模板）/ 100%（账户默认）、每日 5 笔）、
+  **agent 自设规则**——回测可以买创业板/科创板/北交所（实盘默认账户 `allowed_boards={main}` 直接拒单）、
+  可以按小数股下单（实盘整手校验直接拒单）；单票/总仓/每日笔数是否超限取决于账户权益与名义本金，
+  回测不判断。
 - **成交假设乐观**：按开盘价全额成交，无滑点、无成交量占比、无五档排队；T+1 开盘涨停的票直接跳过
   （不模拟开板后成交）。卖出永远假设 T+2 开盘可成交：T+2 停牌会把整笔从统计中剔除（相当于假设没买过），
   T+2 跌停也照开盘价卖出——两者都会低估尾部风险。

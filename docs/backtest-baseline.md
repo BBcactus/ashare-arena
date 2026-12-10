@@ -26,7 +26,7 @@ code_anchor: [backend/app/strategy/domain/backtest.py, backend/app/strategy/appl
 | 交易日历 | `app/shared/infra/calendar.py` `TradingCalendar` | **直接复用**（`from_dates` / `shift` / `trade_index_since`） |
 | 涨停价 / 费用 / ST 判定 | `app/shared/kernel/trading_rules.py` | **直接复用**（`limit_prices` / `calc_fee` / `is_st`），不另写一套 |
 | 复权与除权 | `kline_daily` 的 `adj_*` / `hfq_*` 派生列 | **不可用**：窗口内 `adj_close` / `hfq_close` 均 **111,441/111,441 为 NULL（100%）**。回测只用不复权原价（见「已知偏差」） |
-| 打板回测「366 笔 / 胜率 55.7% / 累计 +118% / 盈亏比 1.98」 | 仓库内**找不到** | 代码与提交历史里 grep 不到产生这组数字的实现，`git log -S` 也没有；该组数字来自**项目前身的一次观测**，本仓库无实现、不可复现，不能当基线。要可复现的数字，跑本文基线：`backend/scripts/backtest_baseline.py`（口径见 §一，实测结果见 §四，运行方式见 §六） |
+| 打板回测「366 笔 / 胜率 55.7% / 累计 +118% / 盈亏比 1.98」 | 仓库内**找不到** | 在代码与提交历史里找不到产生这组数字的实现：`git log -S'55.7'` / `-S'+118%'` 只命中引用或清理这组数字的文档提交（如 item 182 的清理），没有回测实现；该组数字来自**项目前身的一次观测**，本仓库无实现、不可复现，不能当基线。要可复现的数字，跑本文基线：`backend/scripts/backtest_baseline.py`（口径见 §一，实测结果见 §四，运行方式见 §六） |
 
 结论：**没有可复用的「同链路」回测代码，只有设计稿**。已实现的**策略回测**只有本文这条基线：
 「快照回放 + 策略接口 + 一条 MA20 放量策略」，涨停价、费用、日历这些正确口径接到
@@ -111,7 +111,7 @@ app/strategy/domain/backtest.py          Bar / MarketSnapshot / Strategy / Ma20V
 - `test_validate_rejects_future_date`：喂晚于行情最后一天的日期 → `FutureDataError`；
 - `test_validate_rejects_non_trading_day` / `test_validate_rejects_empty_calendar`；
 - `test_strategy_signature_only_takes_snapshot`：`inspect.signature` 断言**基线策略** `Ma20VolumeBreakout.select` 的参数恰好是 `["self", "snapshot"]`
-  ——以后谁给基线策略加 `session` 或 `opens` 参数，这条会红；新增策略需在 §七 第 4 条自行补同样的签名测试。
+  ——以后谁给基线策略加 `session` 或 `opens` 参数，这条会红；新增策略的签名测试要求见 §七 第 4 条。
 
 ## 四、基线：站上 MA20 + 放量
 
@@ -253,7 +253,8 @@ class MyStrategy:
 2. 在 `scripts/backtest_baseline.py` 的 `STRATEGIES` 里登记：`"my_strategy": MyStrategy`
    （工厂统一按 `top_n=` 调用，策略类需要接受这个关键字参数）。
 3. 跑 `--strategy my_strategy`，并**在同一窗口、同一执行假设下**对比 §四 的基线数字。
-4. 新增策略必须在 `tests/test_strategy_backtest.py` 补：选股正例、至少两条过滤反例；
+4. 新增策略必须在 `tests/test_strategy_backtest.py` 补：选股正例、至少两条过滤反例、
+   一条签名测试（`inspect.signature` 断言 `select` 只接 `snapshot`）；
    如果策略引入了新的时点口径（比如盘中数据），必须补一条「未来数据会报错」的用例。
 
 **不要**在策略里读数据库、读 `ReplayData.opens`、或用 `datetime.now()` 推日期——这三件事都会

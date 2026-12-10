@@ -24,7 +24,8 @@ code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_d
 | 收盘集合竞价 | 14:57–15:00 | 收盘价 15:00 定 |
 | 收盘 | **15:00** | 当日结束 |
 | 涨停池最终版 | **15:05** | 东财此刻才给当日完整涨停名单 |
-| 复盘 | **15:10** | agent 做 reflect 的时刻 |
+| 复盘（reflect） | **15:10** | agent 自排 reflect 的时刻（payload 无成绩） |
+| 复盘成绩包 | **15:45** | 平台投 `schedule.trading_review`（日终权益快照 15:40 落定后，带当日成绩） |
 | 龙虎榜 | **盘后当晚（通常 19:20 后）** | 当日龙虎榜陆续公布 |
 | 研究块 | **20:00** | agent 做 research 的时刻 |
 
@@ -150,7 +151,7 @@ code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_d
 
 - raw 镜像不覆盖（每次抓取保留），目标是供回测/复盘/审计共用一条重放链路（**未实现**）。
 - 回测 = 用历史数据 + 时点上下文重放决策视角：当前策略回测只重建快照所需数据（不复用 raw 镜像），另有贴板排队只读回放脚本；完整视角重建未实现。
-- 复盘 = 用重放链路解释 agent 当时为什么这么判断（而不是用事后数据马后炮）：当前复盘是对实盘成交/权益/持仓的只读聚合（`TradingReviewPort`），不经过回测重放链路；目标态未实现。
+- 复盘 = 用重放链路解释 agent 当时为什么这么判断（而不是用事后数据马后炮）：当前复盘不使用重放链路——`schedule.reflect`（15:10）是 agent 自排时点、payload 无成绩；平台 15:45 另投 `schedule.trading_review`，成绩包由 `TradingReviewPort` 对实盘成交/权益/持仓只读聚合产生；目标态未实现。
 
 ## 5. 落库约定
 
