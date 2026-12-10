@@ -13,7 +13,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import delete, func, select
 
-from app.analysis.application.screen_query import ScreenQuery, SectorScope
+from app.analysis.application.screen_query import ScreenQuery, SectorScope, _indicator_meta
 from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.marketdata.infrastructure.models import (
     FactValuation,
@@ -24,6 +24,7 @@ from app.marketdata.infrastructure.models import (
     LhbStockStat,
     SectorDaily,
     SectorFlowDaily,
+    SectorFlowTick,
     SectorMember,
     SectorMemberSnapshot,
     SectorMemberSnapshotBatch,
@@ -723,3 +724,223 @@ async def test_missing_snapshot_falls_back_to_current_roster(sector_rows: None) 
     # 早期日期没有任何快照 → 用当前名单，并显式标记 fallback
     assert fallback is True
     assert values[C]["_sector_name"] == "概念甲"  # 当日无行情 → 取 board_code 最小的
+
+
+# ---------------------------------------------------------------------------
+# S10 板块行情的盘中回落：sector_flow_daily 未定格时用 sector_flow_tick 现算
+# ---------------------------------------------------------------------------
+
+TICK_TODAY = date(2019, 1, 5)
+TICK_SNAP = date(2019, 1, 4)
+TICK_AT = datetime(2019, 1, 5, 14, 30, tzinfo=_CN)
+T1, T2, T3, T4, T5, T6 = ("600961", "600962", "600963", "600964", "600965", "600966")
+TBOARD = "880201"  # 概念「算力」：T1/T2/T3/T6（T3 停牌、T6 退市，都没有 tick）
+TBOARD2 = "880202"  # 概念「机器人」：T1/T4
+TBOARD_DYN = "880203"  # 昨日涨停（动态板块）：T1
+TBOARD_SUP = "880204"  # 停牌板块：只有 T3，必然算不出值
+_TICK_BOARDS = (TBOARD, TBOARD2, TBOARD_DYN, TBOARD_SUP)
+_TICK_CODES = (T1, T2, T3, T4, T5, T6)
+
+
+@pytest.fixture
+async def tick_sector_rows() -> AsyncIterator[None]:
+    """盘中时间线：TICK_SNAP 有收盘定格，TICK_TODAY 只有 tick。"""
+    async with session_scope() as session:
+        await _insert_tick_sector(session)
+    try:
+        yield
+    finally:
+        async with session_scope() as session:
+            await _cleanup_tick_sector(session)
+
+
+async def _insert_tick_sector(session) -> None:
+    snap_as_of = datetime(2019, 1, 4, 16, 0, tzinfo=_CN)
+    session.add_all(
+        [
+            SectorMeta(board_code=TBOARD, board_name="算力", kind="concept"),
+            SectorMeta(board_code=TBOARD2, board_name="机器人", kind="concept"),
+            SectorMeta(board_code=TBOARD_DYN, board_name="昨日涨停", kind="concept"),
+            SectorMeta(board_code=TBOARD_SUP, board_name="停牌板块", kind="concept"),
+            # 当前名单故意与快照不同：T4 已换板到算力、T5 当日新进——PIT 下都不该算。
+            SectorMember(board_code=TBOARD, code=T4),
+            SectorMember(board_code=TBOARD, code=T5),
+            SectorMember(board_code=TBOARD2, code=T5),
+            *[
+                SectorMemberSnapshotBatch(
+                    board_code=board,
+                    snapshot_date=TICK_SNAP,
+                    board_name=name,
+                    kind="concept",
+                    member_count=count,
+                    expected_boards=len(_TICK_BOARDS),
+                    as_of=snap_as_of,
+                    ingested_at=snap_as_of,
+                    source="test",
+                )
+                for board, name, count in (
+                    (TBOARD, "算力", 4),
+                    (TBOARD2, "机器人", 2),
+                    (TBOARD_DYN, "昨日涨停", 1),
+                    (TBOARD_SUP, "停牌板块", 1),
+                )
+            ],
+            # T3 停牌、T6 已退市：快照里有、tick 里没有，聚合时不计入也不拖累均值。
+            # 盘中最后一拍：T5 有 tick 但不在快照里，不得贡献算力板块。
+            *[
+                SectorFlowTick(
+                    captured_at=TICK_AT,
+                    code=code,
+                    trade_date=TICK_TODAY,
+                    change_pct=change,
+                    main_net=Decimal(main_net),
+                )
+                for code, change, main_net in (
+                    (T1, Decimal("0.02"), 1_000_000),
+                    (T2, Decimal("0.04"), 2_000_000),
+                    (T4, Decimal("-0.01"), -500_000),
+                    (T5, Decimal("0.05"), 9_000_000),
+                )
+            ],
+            # 同日更早的收盘定格日（TICK_SNAP）：有 daily 时 tick 一律不用。
+            *[
+                SectorFlowTick(
+                    captured_at=datetime(2019, 1, 4, 14, 30, tzinfo=_CN),
+                    code=code,
+                    trade_date=TICK_SNAP,
+                    change_pct=Decimal("0.50"),
+                    main_net=Decimal(50_000_000),
+                )
+                for code in (T1, T2)
+            ],
+            *[
+                SectorFlowDaily(
+                    board_code=board,
+                    trade_date=TICK_SNAP,
+                    change_pct=change,
+                    main_net=Decimal(main_net),
+                    source="test",
+                )
+                for board, change, main_net in (
+                    (TBOARD, Decimal("0.10"), 9_000_000_000),
+                    (TBOARD2, Decimal("0.08"), 8_000_000_000),
+                )
+            ],
+        ]
+    )
+    await session.flush()
+    # 快照行有到 batch 的复合外键，必须等 batch 落库后再插。
+    session.add_all(
+        [
+            SectorMemberSnapshot(
+                board_code=board,
+                snapshot_date=TICK_SNAP,
+                code=code,
+                as_of=snap_as_of,
+                ingested_at=snap_as_of,
+            )
+            for board, codes in (
+                (TBOARD, (T1, T2, T3, T6)),
+                (TBOARD2, (T1, T4)),
+                (TBOARD_DYN, (T1,)),
+                (TBOARD_SUP, (T3,)),
+            )
+            for code in codes
+        ]
+    )
+    await session.flush()
+
+
+async def _cleanup_tick_sector(session) -> None:
+    await session.execute(
+        delete(SectorFlowTick).where(SectorFlowTick.code.in_(_TICK_CODES))
+    )
+    await session.execute(
+        delete(SectorFlowDaily).where(SectorFlowDaily.board_code.in_(_TICK_BOARDS))
+    )
+    await session.execute(
+        delete(SectorMemberSnapshot).where(
+            SectorMemberSnapshot.board_code.in_(_TICK_BOARDS)
+        )
+    )
+    await session.execute(
+        delete(SectorMemberSnapshotBatch).where(
+            SectorMemberSnapshotBatch.board_code.in_(_TICK_BOARDS)
+        )
+    )
+    await session.execute(
+        delete(SectorMember).where(SectorMember.board_code.in_(_TICK_BOARDS))
+    )
+    await session.execute(
+        delete(SectorMeta).where(SectorMeta.board_code.in_(_TICK_BOARDS))
+    )
+
+
+async def test_sector_falls_back_to_tick_when_daily_missing(
+    tick_sector_rows: None,
+) -> None:
+    """TICK_TODAY 没有 sector_flow_daily：涨幅/主力净额按当日最后一拍 tick 现算。"""
+    async with session_scope() as session:
+        market = SqlScreenMarket(session)
+        existing = await market._existing_tables()
+        values, fallback = await market._load_sector(
+            TICK_TODAY, SectorScope(name="算力"), existing
+        )
+    assert fallback is False
+    # 等权均值只算有 tick 的 T1/T2（T3 停牌、T6 退市不拖累）：(0.02 + 0.04) / 2
+    assert values[T1]["sector_change_pct"] == pytest.approx(0.03)
+    assert values[T1]["sector_main_net"] == pytest.approx(3_000_000.0)
+    assert values[T1]["_sector_source"] == "tick"
+    assert values[T3]["sector_change_pct"] == pytest.approx(0.03)
+    # 当日新进（T5 有 tick 但不在 PIT 快照）不得混进板块
+    assert values.get(T5) is None
+    # T4 快照里在机器人、当前名单已换到算力：PIT 下不属算力
+    assert values.get(T4) is None
+    # 用户可见的来源标注
+    meta = _indicator_meta("sector_change_pct", values[T1], TICK_AT.isoformat())
+    assert meta["source"] == "tick"
+
+
+async def test_sector_tick_uses_pit_membership_for_dynamic_board(
+    tick_sector_rows: None,
+) -> None:
+    """PIT 快照下动态板块成分与当日一致，可以正常现算（不按当前名单整块丢弃）。"""
+    async with session_scope() as session:
+        market = SqlScreenMarket(session)
+        existing = await market._existing_tables()
+        values, _ = await market._load_sector(
+            TICK_TODAY, SectorScope(name="昨日涨停"), existing
+        )
+    assert values[T1]["sector_change_pct"] == pytest.approx(0.02)
+    assert values[T1]["_sector_dynamic"] is True
+    assert values[T1]["_sector_source"] == "tick"
+
+
+async def test_sector_tick_without_quotes_stays_null(tick_sector_rows: None) -> None:
+    """板块成分全没有 tick（停牌）：保持 null，不补 0。"""
+    async with session_scope() as session:
+        market = SqlScreenMarket(session)
+        existing = await market._existing_tables()
+        values, _ = await market._load_sector(
+            TICK_TODAY, SectorScope(name="停牌板块"), existing
+        )
+    assert values[T3]["sector_change_pct"] is None
+    assert values[T3]["sector_main_net"] is None
+    assert values[T3]["_sector_source"] is None
+
+
+async def test_sector_daily_wins_over_tick_same_day(tick_sector_rows: None) -> None:
+    """同一交易日有收盘定格就整批用 daily；没有 daily 的板块也不混入 tick。"""
+    async with session_scope() as session:
+        market = SqlScreenMarket(session)
+        existing = await market._existing_tables()
+        daily, _ = await market._load_sector(
+            TICK_SNAP, SectorScope(name="算力"), existing
+        )
+        tick_only, _ = await market._load_sector(
+            TICK_SNAP, SectorScope(name="昨日涨停"), existing
+        )
+    assert daily[T1]["sector_change_pct"] == pytest.approx(0.10)
+    assert daily[T1]["_sector_source"] == "sector_flow_daily"
+    assert tick_only[T1]["sector_change_pct"] is None
+    assert tick_only[T1]["_sector_source"] is None

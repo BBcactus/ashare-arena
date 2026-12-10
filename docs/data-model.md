@@ -325,6 +325,16 @@ PK(board_code, trade_date)
 
 > 与 `sector_daily` 的区别：`sector_daily` 是「当日快照 + 占比/水位」口径，只能从当天开始攒；
 > `sector_flow_daily` 来自 `fflow/daykline`，可按板块回补最近 90 天。
+>
+> **盘中读回落（选股 `sector_agg`）**：本表由 15:40 收盘任务写入，之前查「今天」没有行。
+> `analysis` 的选股读适配器（`SqlScreenMarket._sector_board_metrics`）在同一交易日**本表零行**时，
+> 回落到当日最后一拍 `sector_flow_tick` 现算：成分取 `sector_member_snapshot` 的 PIT 快照，
+> 板块涨跌幅 = 成分股 f3 **等权均值**、主力净额 = Σ f62，复用
+> `marketdata/application/sector_flow_local.aggregate_sector_flow` 的聚合口径（缺 tick 的
+> 停牌/退市成分不计入，不补 0）。字段来源标注在选股返回的
+> `indicators.<field>.source`：`sector_flow_daily`（收盘定格）或 `tick`（盘中现算）。
+> 同日只取其一，不混用；动态板块（如「昨日涨停」）的成分同样按快照，准确性受快照新鲜度约束
+> （12-10 对拍：564/566 个概念板块与收盘定格中位差 3e-5，动态板块因快照停在 12-07 出现离群）。
 
 ### sector_member（板块成分股）
 

@@ -211,6 +211,7 @@ def aggregate_sector_flow(
     board_kinds: Mapping[str, str],
     ticks: Mapping[str, FlowTick],
     universe: Sequence[str] | None = None,
+    pit_members: bool = False,
 ) -> dict[str, SectorFlowAggregate]:
     """Σ成分股 → 每个板块一行。纯函数：同一份 ticks 可以同时算行业与概念。
 
@@ -220,6 +221,10 @@ def aggregate_sector_flow(
     `universe` 是「当天有行情的 A 股代码」（交易日 `kline_daily` 全市场）。给了它，
     覆盖率的分母就只算这些可交易的成分股——`sector_member` 里混着 B 股（900xxx/200xxx）
     和停牌股，它们本来就没有资金流，不该把「板块没算全」的黑锅算在采集中断头上。
+
+    `pit_members=True` 表示 `members` 已经是当日时点（PIT）成分，而不是当前名单：
+    此时动态板块（由昨日涨停反推）的成分与当日一致，可以正常聚合，不按
+    `is_dynamic_board` 整块丢弃。默认 False 保持当前名单下的旧行为。
     """
     tradeable = set(universe) if universe is not None else None
     out: dict[str, SectorFlowAggregate] = {}
@@ -231,7 +236,7 @@ def aggregate_sector_flow(
                 board_code=board_code, kind=kind, name=name, gap_fields=(GAP_NO_MEMBERS,)
             )
             continue
-        if is_dynamic_board(name):
+        if is_dynamic_board(name) and not pit_members:
             out[board_code] = SectorFlowAggregate(
                 board_code=board_code,
                 kind=kind,

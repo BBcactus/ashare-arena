@@ -45,6 +45,8 @@ from app.analysis.domain.screen_fields import (
     LHB_WINDOWS,
 )
 from app.analysis.infrastructure.indicator_table import FACT_INDICATOR as _FACT_INDICATOR
+from app.marketdata.application.sector_flow_local import aggregate_sector_flow
+from app.marketdata.domain.models import FlowTick
 from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, TEXT, TZ
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.lhb import INVESTOR_CATEGORY_SEAT_CODES
@@ -191,6 +193,16 @@ _SECTOR_SNAPSHOT = table(
     column("snapshot_date", Date),
     column("code", TEXT),
 )
+#: 盘中逐只资金流快照（`sector-flow-live` 每 5 分钟一拍）；`sector_flow_daily`
+#: 15:40 才定格，之前查「今天」用它现算板块涨幅/主力净额。
+_SECTOR_TICK = table(
+    "sector_flow_tick",
+    column("captured_at", TZ),
+    column("code", TEXT),
+    column("trade_date", Date),
+    column("change_pct", RATIO),
+    column("main_net", AMOUNT),
+)
 #: 可选数据源的表名探测：迁移没升到位的库缺表时按「数据源未接入」降级，
 #: 不把 `relation ... does not exist` 抛成 500（字段目录里对应字段直接不可用）。
 _PG_CLASS = table("pg_class", column("relname", TEXT))
@@ -206,6 +218,7 @@ _OPTIONAL_TABLES: tuple[str, ...] = (
     "sector_meta",
     "sector_daily",
     "sector_flow_daily",
+    "sector_flow_tick",
     "sector_member_snapshot",
     "fact_indicator_daily",
     "lhb_record",
@@ -623,7 +636,14 @@ class SqlScreenMarket:
             return {}, False
 
         membership, fallback = await self._sector_membership(trade_date, boards, existing)
-        metrics = await self._sector_board_metrics(trade_date, sector.kind, existing)
+        metrics = await self._sector_board_metrics(
+            trade_date,
+            sector.kind,
+            existing,
+            board_names=names,
+            membership=membership,
+            membership_fallback=fallback,
+        )
         boards_by_code: dict[str, set[str]] = {}
         for member in membership:
             boards_by_code.setdefault(member.code, set()).add(member.board_code)
@@ -663,6 +683,7 @@ class SqlScreenMarket:
                 "_sector_kind": sector.kind,
                 "_sector_name": board_name,
                 "_sector_dynamic": _is_dynamic_sector(board_name),
+                "_sector_source": item["source"],
             }
         return values, fallback
 
@@ -700,14 +721,28 @@ class SqlScreenMarket:
         return list(rows), True
 
     async def _sector_board_metrics(
-        self, trade_date: date, kind: str, existing: set[str]
+        self,
+        trade_date: date,
+        kind: str,
+        existing: set[str],
+        *,
+        board_names: Mapping[str, str],
+        membership: Sequence[Any],
+        membership_fallback: bool,
     ) -> dict[str, dict[str, Any]]:
-        """同 kind 全部板块当日的行情：涨幅 / 主力净额 / 拥挤度 / 涨幅名次。"""
+        """同 kind 全部板块当日的行情：涨幅 / 主力净额 / 拥挤度 / 涨幅名次。
+
+        涨幅/主力净额优先 `sector_flow_daily`（15:40 收盘定格，`source=sector_flow_daily`）；
+        当天该表还没有这个 kind 的行（15:40 前查「今天」）时，整批回落到
+        `sector_flow_tick` 现算（`source=tick`）。按**日期**二选一，同一板块不会
+        半截收盘值 + 半截盘中值混用。
+        """
         metrics: dict[str, dict[str, Any]] = {}
 
         def slot(board_code: str) -> dict[str, Any]:
             return metrics.setdefault(board_code, _board_metrics())
 
+        daily_rows = 0
         if "sector_flow_daily" in existing:
             for row in (
                 await self._session.execute(
@@ -728,9 +763,20 @@ class SqlScreenMarket:
                     )
                 )
             ).all():
+                daily_rows += 1
                 item = slot(row.board_code)
                 item["change_pct"] = _as_float(row.change_pct)
                 item["main_net"] = _as_float(row.main_net)
+                item["source"] = "sector_flow_daily"
+        if not daily_rows and "sector_flow_tick" in existing:
+            await self._fill_sector_metrics_from_ticks(
+                trade_date,
+                kind,
+                board_names,
+                membership,
+                membership_fallback,
+                slot,
+            )
         if "sector_daily" in existing:
             for row in (
                 await self._session.execute(
@@ -754,6 +800,8 @@ class SqlScreenMarket:
                 item = slot(row.board_code)
                 if item["main_net"] is None:
                     item["main_net"] = _as_float(row.main_net)
+                    if item["source"] is None:
+                        item["source"] = "sector_daily"
                 item["crowd"] = _as_float(row.crowd)
             await self._fill_crowd_from_share(trade_date, kind, slot)
 
@@ -766,6 +814,62 @@ class SqlScreenMarket:
         ).items():
             metrics[board_code]["rank"] = rank
         return metrics
+
+    async def _fill_sector_metrics_from_ticks(
+        self,
+        trade_date: date,
+        kind: str,
+        board_names: Mapping[str, str],
+        membership: Sequence[Any],
+        membership_fallback: bool,
+        slot: Callable[[str], dict[str, Any]],
+    ) -> None:
+        """用当日最后一拍 `sector_flow_tick` 现算板块涨幅/主力净额（盘中回落）。
+
+        口径不另起一套：直接复用 `aggregate_sector_flow`（成分股 f3 等权均值、
+        f62 求和、缺数据不计入）。成分用 `_sector_membership` 的 PIT 快照——
+        当日新进/退出的成分不会串味；快照都不存在、只能回落当前名单时不信任
+        动态板块（`pit_members=False`），与采集侧口径一致。
+        """
+        captured_at = await self._session.scalar(
+            select(func.max(_SECTOR_TICK.c.captured_at)).where(
+                _SECTOR_TICK.c.trade_date == trade_date
+            )
+        )
+        if captured_at is None:
+            return
+        rows = (
+            await self._session.execute(
+                select(
+                    _SECTOR_TICK.c.code,
+                    _SECTOR_TICK.c.change_pct,
+                    _SECTOR_TICK.c.main_net,
+                ).where(_SECTOR_TICK.c.captured_at == captured_at)
+            )
+        ).all()
+        if not rows:
+            return
+        ticks = {
+            row.code: FlowTick(change_pct=row.change_pct, main_net=row.main_net)
+            for row in rows
+        }
+        members: dict[str, list[str]] = {}
+        for member in membership:
+            members.setdefault(member.board_code, []).append(member.code)
+        aggregates = aggregate_sector_flow(
+            members=members,
+            board_names=board_names,
+            board_kinds={board_code: kind for board_code in members},
+            ticks=ticks,
+            pit_members=not membership_fallback,
+        )
+        for board_code, aggregate in aggregates.items():
+            if aggregate.change_pct is None and aggregate.main_net is None:
+                continue
+            item = slot(board_code)
+            item["change_pct"] = _as_float(aggregate.change_pct)
+            item["main_net"] = _as_float(aggregate.main_net)
+            item["source"] = "tick"
 
     async def _fill_crowd_from_share(
         self, trade_date: date, kind: str, slot: Callable[[str], dict[str, Any]]
@@ -971,6 +1075,8 @@ def _board_metrics() -> dict[str, Any]:
         "main_net": None,
         "crowd": None,
         "rank": None,
+        # 涨幅/主力净额的来源：sector_flow_daily（收盘定格）/ tick（盘中现算）/ None。
+        "source": None,
     }
 
 
@@ -1001,6 +1107,7 @@ def _sector_blanks(kind: str) -> dict[str, Any]:
         "_sector_kind": kind,
         "_sector_name": None,
         "_sector_dynamic": False,
+        "_sector_source": None,
     }
 class _LhbAggregate:
     """近 N 日龙虎榜的按票聚合（构造一次，`values(code)` 取该票所有窗口字段）。

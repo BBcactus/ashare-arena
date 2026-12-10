@@ -459,6 +459,9 @@ def _indicator_meta(name: str, row: Values, snapshot: str) -> dict[str, Any]:
         meta["sector_kind"] = row.get("_sector_kind")
         meta["sector_name"] = row.get("_sector_name")
         meta["dynamic"] = bool(row.get("_sector_dynamic"))
+        # 涨幅/主力净额的来源：收盘定格 sector_flow_daily 或盘中现算 tick。
+        if name in ("sector_change_pct", "sector_main_net", "sector_rank"):
+            meta["source"] = row.get("_sector_source")
     return meta
 
 

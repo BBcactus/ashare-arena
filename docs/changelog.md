@@ -23,6 +23,20 @@ code_anchor: []
 - **交付**：`docs/design/sector-water-bowl.md`（现状表 + 指标定义与五项关键决策 + 原始 IC/分层/切分/交互输出 + S0 口径修复→S1 读侧现算→S2 选股→S3 220 日分片）；一次性脚本 `backend/scripts/spike_sector_water_bowl.py`（`inventory` / `predict --kind industry|concept`，只读 asyncpg，不进业务模块）；`docs/README.md` 索引一行。
 - **验证**：脚本对真库（`ashare_arena_uuid_v1`，只读）跑 industry（71,424 行 / 496 板块 / 144 天）与 concept（85,050 行 / 567 板块 / 150 天），涨停标签 40 个交易日；`python scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿。
 - **剩余风险 / 未做**：样本仅 144–150 天且单一行情段（含 11-27 的 420 家涨停极端值），IC 只证明方向不是噪声，不是稳定 alpha；220 日窗口数据不足（`sector_daily` 154 天）未验证；涨停标签走**当前**成分（非 PIT，快照仅 3 天），概念板块一只涨停股会摊进 20–45 个板块，这也是概念侧失效的直接嫌疑；`sector_daily` 早期 6 个日期只有 1 行。碗模型新指标未落地，等本设计定稿后另派实现片。
+### ✅ 已落地：选股 sector_agg 盘中回落——sector_flow_daily 缺失时用 sector_flow_tick 现算（2026-12-10）
+
+- **背景**：选股 `sector_change_pct` / `sector_main_net` 只读 `sector_flow_daily`，而这张表由 15:40 收盘任务写入；15:40 之前查「今天」整列静默为 null（`null_policy=sector_missing`），数据没坏，是时点问题。盘中唯一的板块资金流来源是每 5 分钟一拍的 `sector_flow_tick`。
+- **修法**：
+  1. **读适配器**：`backend/app/analysis/infrastructure/screen_repository.py` 新增 `sector_flow_tick` 最小列投影并加入可选表探测；`_sector_board_metrics` 仍优先 `sector_flow_daily`（收盘定格），**同一交易日该表零行**时调 `_fill_sector_metrics_from_ticks`：取当日 `max(captured_at)` 那一拍的 f3/f62，按 `sector_member_snapshot` 的 PIT 成分现算。
+  2. **复用聚合口径**：直接调用 `marketdata/application/sector_flow_local.aggregate_sector_flow`（等权均值涨跌幅、Σ 主力净额、缺 tick 的停牌/退市成分不计入）。该函数新增 keyword-only `pit_members: bool = False`：PIT 快照已按扫描日截取时传 True，动态板块（「昨日涨停」等）不再整块丢弃；默认 False 保持原有「当前名单 + 动态板块不算」行为，`live_sector_water` 等既有调用不受影响。
+  3. **来源标注**：`_load_sector` 返回值新增内部键 `_sector_source`（`sector_flow_daily` / `tick` / null），`screen_query._indicator_meta` 对 `sector_change_pct` / `sector_main_net` / `sector_rank` 透出为 `indicators.<field>.source`；同日只取其一（daily 有行就不看 tick），不混口径。字段名/类型不变，只多标注。
+  4. **文档**：`docs/data-model.md` 的 `sector_flow_daily` 段补回落口径、动态板块快照新鲜度约束与对拍结论。
+- **验证**：
+  - `pytest tests/test_screen_repository.py tests/test_screen_query.py tests/test_screen_dsl.py tests/test_sector_flow_local.py -q`（测试库 `ashare_arena_test`）**121 passed**；全量 `pytest -m "not env_data"` **6261 passed / 46 skipped / 32 deselected**（136s）。新增 4 个真表集成用例：tick 回落出数（T3 停牌 / T6 退市不进均值、T5 当日新进不混入）、`source=tick` 与 `_indicator_meta` 标注、PIT 下动态板块可算、全停牌板块保持 null 不补 0、同日 daily 优先且 tick 不混用。
+  - **真库对拍**（只读 `ashare_arena_uuid_v1`，12-10 最后一拍 15:01 vs 15:40 收盘定格）：566 个概念板块可比，`change_pct` 中位差 **3.1e-05**、p90 **2.64e-04**、97.7% 板块差 ≤0.005；main_net 多数完全一致。离群 2 个均为动态板块（「昨日首板」「昨日打二板以上表现」）：tick 0.0247/-0.0023 vs daily 0.0422/0.0414，原因是 `sector_member_snapshot` 最新只到 12-07（12-08/12-09 快照缺失）而动态板块成分每日重算，且上游该板块成员口径与 `zt_pool.limit_days` 不能完全复现；如实记录，不改上游。
+  - `ruff check` 改动文件 All checks passed；`mypy` 改动文件 0 新增错误；`python scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿。
+- **剩余风险**：①盘中回落依赖 `sector_member_snapshot` 的新鲜度，动态板块在快照停更日会偏（已写入 data-model）；②`source` 只对涨幅/净额/名次三个字段透出，`sector_crowd` / `sector_zt_count` 仍来自收盘口径，盘中为 null 属预期；③本片只改 read-side，未回填/改动 `sector_flow_daily` 与 `sector_daily` 的采集。
+
 
 ### ✅ 已落地：盘中全市场选股扫描 S1——行情批量取数 + 命中落库 + S0 探针（2026-12-10）
 
