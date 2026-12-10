@@ -300,7 +300,18 @@ class ChatRoomMessage(Base):
     """房间消息（append-only）：user / agent / system 三方共用一个流。"""
 
     __tablename__ = "chat_room_message"
-    __table_args__ = (Index("ix_chat_room_message_room", "room_id", "id"),)
+    __table_args__ = (
+        Index("ix_chat_room_message_room", "room_id", "id"),
+        # 去重幂等的最终防线（审计 P1-1）：应用层 check-then-insert 在并发下会重复落库，
+        # 同 (room_id, dedupe_key) 只允许一条；`append_message` 撞索引时回查返回旧消息
+        Index(
+            "ux_chat_room_message_dedupe",
+            "room_id",
+            text("(meta ->> 'dedupe_key')"),
+            unique=True,
+            postgresql_where=text("meta ? 'dedupe_key'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     room_id: Mapped[int] = mapped_column(ID, nullable=False)

@@ -522,6 +522,9 @@ class RoomMessage:
     recalled_reason: str | None = None
     #: 附件（仓储按 message_id 批量取回）
     attachments: list[RoomAttachment] = field(default_factory=list)
+    #: 瞬态标记（不落库、不进 payload）：本次 `append_message` 是否命中去重、返回的是旧消息。
+    #: 用例层据此判断「副作用（事件 / touch_room / 附件）是否已在真正插入的那次发生」。
+    deduped: bool = False
 
     def to_payload(self) -> dict:
         return {

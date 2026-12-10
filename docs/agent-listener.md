@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-05
+updated: 2026-12-10
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -533,7 +533,8 @@ python -m app.agent.listener.installer uninstall --agent-id d51d9b8e-4a3b-4733-9
 | 平台 | 启动器 | 注册位置 |
 |---|---|---|
 | Windows | 计划任务 `ArenaAgentListener-<id>`（登录触发、XML 注册隐藏窗口、不需管理员；见 §19） | 任务计划程序 |
-| Linux/macOS | `systemd --user` 单元 `arena-listener-<id>.service`（`Restart=always`） | `~/.config/systemd/user/` |
+| Linux（有 `systemctl`） | `systemd --user` 单元 `arena-listener-<id>.service`（`Restart=always` + `RestartPreventExitStatus=0 2 77`） | `~/.config/systemd/user/` |
+| macOS（无 systemd） | `run.sh` 自带的守护循环（0/2/77 停，其余含 75 自更新 5 秒后重拉；`nohup` 常驻，不注册系统服务） | — |
 | 临时/调试 | `--cli echo` 前台跑，不注册任何东西 | — |
 
 key 在 `~/.arena-runs/agent-<id>/api-key`（见 13.3），会话记录落在 `~/.arena-runs/agent-<id>/`。
@@ -995,9 +996,11 @@ schtask `ArenaAgentListener-<id>`（`/SC ONLOGON`）只负责「开机启动一�
 立刻返回（`ERROR: Input redirection is not supported`），等于没有等待——退避形同虚设，反而变成
 快速重启风暴。`ping -n N 127.0.0.1` 在无控制台时照常阻塞约 N-1 秒，是 cmd 里唯一可靠的 sleep。
 
-**Linux/macOS 不加这层**：POSIX 分支仍是 `exec python ...`，守护交给
-`systemd --user` 的 `Restart=on-failure` / `RestartSec=10`。两层重启叠加会变成
-「退避窗口里被 systemd 立刻拉起」，白算退避。
+**Linux（仓库内安装器）不加这层**：`installer.py` 的 POSIX 分支仍是 `exec python ...`，守护交给
+`systemd --user` 的 `Restart=on-failure` / `RestartSec=10`，并用 `RestartPreventExitStatus=0 2 77`
+保证「人停 / 已有实例 / 凭据失效」不会被 systemd 反复拉起。两层重启叠加会变成
+「退避窗口里被 systemd 立刻拉起」，白算退避。**macOS 不走这个安装器**（它要求 `systemctl`）：
+分发侧 `install.sh` 生成的 `run.sh` 自带守护循环（与 Windows `run.cmd` 同口径），见 §15。
 
 **它救不了什么**：整机宕机、CLI 侧长期 401、apikey 被删（后者按 77 故意不重启，避免刷日志）。
 这些只能靠平台侧检测 + 站内信（§12.1）。
@@ -1085,9 +1088,18 @@ Python → 下载运行包到 `~/.arena/listener/agent-<id>/pkg/<version>/` → 
 **把 key 写进 `~/.arena-runs/agent-<id>/api-key`（600）** → 写 `run.cmd`/`run.sh` 与 `install.json`
 （`--api-key-file`，key 不落命令行）→ 注册开机自启（Windows 计划任务 `ArenaAgentListener-<id>` /
 Linux systemd user unit `arena-listener-<id>.service`）→ **轮询 `/api/v1/listener/status` 直到
-`online:true` 且 `agent_id` 匹配**，并确认 listener 进程仍在跑（心跳有 90 秒 TTL，光看 `online`
-会把「发完心跳就崩」的实例当成装好了，0.7.0 就因此骗过了安装器）；60 秒连不上或进程秒退就停任务、
-卸注册并报错。
+`online:true` 且 `agent_id` 匹配**（POSIX 还要求 `listener_version` 等于本次安装版本、且
+`last_seen_at` 严格晚于**停止旧实例并确认退出之后**记下的服务端心跳水位——水位若读在 stop
+之前，旧实例软收尾期间的在途心跳会越过水位、掩盖新实例的崩溃循环；重装时水位读不到会重试，
+仍失败则中止安装，不退化为「任意心跳通过」；水位取服务端时钟，不比较本机时钟），
+并确认进程仍在跑（心跳有 90 秒 TTL，光看 `online` 会把「发完心跳就崩」的实例当成装好了，
+0.7.0 就因此骗过了安装器；POSIX 的判据是 **supervisor 的 pidfile 指向的 `run.sh` 进程真活着**，
+而不是「有 python 在跑」——旧实例软收尾期间 python 还在，但它不是本次安装留下的守护进程）；
+60 秒连不上或进程秒退就停任务、卸注册并报错。POSIX 停止旧实例时先杀 supervisor 再按 pid
+pattern 杀 python，并在 TERM 后**有界等待旧 python 真正退出**（默认最多 30 秒，超时 KILL 并
+记日志）：旧实例软收尾期间新实例抢不到单实例锁会 `exit 2`、supervisor 永久退出（2026-12-10
+增量评审 F-B：旧实现只 `sleep 1`，安装器被旧实例的 TTL 在线状态骗过，8 秒后机器上没有任何
+listener）。
 
 运行的传输**不由脚本决定**：分发包里不带 ACP adapter，装了 adapter 且 listener 探测到就走 ACP，
 没装/起不来就走 cli，两者都能正常接入（细节与装法见 §13.8；接入文档 `install.md` 第 4.1 节有面向
@@ -1213,7 +1225,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **1.2.3**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  当前发布版本 **1.2.16**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
   `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。扫描按版本号 token 匹配
@@ -1238,10 +1250,26 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
   进程内不做自我替换：先让旧进程干净退出，新进程从新目录启动，失败也能靠旧目录回滚（只改回指针）。
   - 只在**空闲**时切：处理唤醒中（`_busy`）或正在收尾时不动，下一轮心跳再试；失败冷却 10 分钟。
   - 关掉：`--no-auto-update` 或 `ARENA_NO_AUTO_UPDATE=1`。
-  - 退出码约定：`0` 正常停止、`2` 已有实例（锁被占）、`75` 自更新重启、`77` 凭据被吊销或读不到 key 文件（永久停）。
+  - **退出码契约**（启动器 / systemd 按它决定拉不拉；三种启动器同一口径）：
+    - `0` 正常停止（SIGINT/SIGTERM、收到停止信号）——人停的，不重拉；
+    - `2` 已有实例在跑（单实例锁被占）——再拉也只会抢锁失败，不重拉；
+    - `75` 自更新：运行包已切到新版本，退出等启动器拉起新版——**必须重拉**；
+    - `77` 永久停：apikey 文件缺失/读不到、apikey 失效或被吊销（`/agent/me` 返回
+      401/403，`daemon.py` 捕获后直接映射 77）、apikey 归属的 agent 与 `--agent-id`
+      不一致（`IdentityMismatchError`，同为配置对不上、重试无意义）、agent 已退役——
+      重试无意义，等用户重新安装 / 换 key；
+    - 其余非零（崩溃 / 网络 / 5xx）——临时故障，重拉：POSIX `run.sh` 与 Windows
+      `run.cmd` 的守护循环 5 秒后重试，systemd 单元 `Restart=always` + `RestartSec=10`。
+    落地位置：`run.cmd` / `run.sh` 循环显式判断 `0|2|77` 停、其余重拉；systemd 单元
+    `RestartPreventExitStatus=0 2 77` 与之对齐。
 - **谁来拉起新进程**：Windows 用 `run.cmd` 里的守护循环（计划任务的 `RestartCount` 对普通进程退出
-  不生效）；macOS/Linux 用 systemd `Restart=always`。循环**每一轮都重读 `current.txt`**，这是自更新能
-  真正生效的关键（`cd` 写在循环外，同一个 cmd 进程会一直跑安装时那一版——实测踩过）。
+  不生效）；Linux 有 `systemctl` 时用 systemd 单元（`Restart=always` + `RestartPreventExitStatus=0 2 77`）；
+  macOS 没有 systemd，由 `run.sh` 自己的守护循环兜底（0/2/77 停，其余含 75 每 5 秒重拉）。
+  两个循环**每一轮都重读 `current.txt` 并 `cd` 进 `pkg/<version>`**，再执行版本目录里的
+  `run_listener.py`——入口只在版本目录里，在 `$ROOT` 下跑会 `exit 2`（can't open file，
+  而 2 又是「永久停」），自更新也只改 `current.txt`；`cd` 写在循环外或循环不读指针，同一
+  进程就会永远跑安装时那一版（2026-12-10 对抗评审 F-1 实测：POSIX 侧原先正是如此，已按
+  `run.cmd` 同构修复）。`current.txt` 缺失/为空时记日志并 5 秒后重试，**不退出**。
 - 老 listener 兼容：心跳 body 可选，没带 version 的按「未知版本」处理，不会因此被判为可更新而误催。
 - **技能包同步（skill_sync）**：`skill_sync.py` 正常换装是「旧目录改名 `.prev` → 临时目录改名正式名」。
   Windows 上目标目录里任一文件被别的进程打开（杀软扫描 / 编辑器 / 正在跑的子进程）时改名会报
@@ -1261,6 +1289,11 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 | 首次安装就中断在 `schtasks` | `$ErrorActionPreference="Stop"` 把「查不到任务」的 stderr 当致命错 | 改 `Continue`，关键处显式 `throw` |
 | `Invalid syntax. Mandatory option 'sc' is missing.` | `schtasks /TR "cmd.exe /c \"...\""` 嵌套引号被 PowerShell 吃掉 | 改用 `New-ScheduledTaskAction -Argument "/c `"<run.cmd>`""` + `Register-ScheduledTask` |
 | `can't open file '...\listener\run_listener.py'` | 包解压在 `pkg/<ver>/`，`cd $Root` 后再跑找不到入口 | `run.cmd` 从 `current.txt` 读版本后 `cd pkg/<ver>` |
+| POSIX 真机安装后 listener `exit 2`、日志 `can't open file '<root>/run_listener.py'` | `run.sh` 同样在 `$ROOT` 下跑入口，且循环不读 `current.txt`：自更新永远切不到新版，`updater.locate()` 也因 cwd 不是 `pkg/<ver>` 失效（2026-12-10 对抗评审 F-1，存量根因） | `run.sh` 与 `run.cmd` 同构：每轮读 `current.txt`、`cd pkg/<ver>` 再跑；缺指针/目录记日志 5 秒后重试，不退出 |
+| 同版本重装报「已连上」，几秒后机器上没有任何 listener | 旧实例软收尾数秒 + `online` 有 90s TTL：`stop_listener` 只等 1 秒就返回，新实例起来时旧 python 还占着单实例锁 → `exit 2` → supervisor 永久退出；安装器看到旧实例的 TTL 在线状态报成功（2026-12-10 增量评审 F-B） | 三条不变量一起修：`stop_listener` TERM 后有界等待旧 python 退出（默认 30s，超时 KILL + 记日志）；`wait_online` 要求 `last_seen_at` 严格晚于服务端心跳水位（读取时机与失败语义见下一行 F-C）；成功判定用 `supervisor_alive`（pidfile + pid 存活 + 命令行是本 `run.sh`） |
+| 同版本重装仍报成功，但新实例根本没心跳（F-B 修复后的残留窗口） | 水位读在 `stop_listener` **之前**：旧实例软收尾期间的在途心跳同样「严格晚于水位」；水位请求瞬时失败还会退化成「任意心跳通过」（2026-12-10 增量评审 F-C） | 水位改到 `stop_listener` 返回之后、启动新 supervisor 之前读；重装场景（有 `install.json` 或刚才有实例在跑）读水位失败重试 3 次、仍失败中止安装；只有首装允许空水位（「存在心跳」口径） |
+| `run.cmd` 在 `current.txt` 缺失时 `exit 2`（被当永久停），文档却说会重试 | `set /p ARENA_VER=<file` 读不到文件时变量留空，`cd /d pkg\` 反而成功，入口不在 pkg 根下 → `exit 2`（正确性评审 P3-2） | 循环内先判 `current.txt` 存在、再清空变量读取并判非空；缺失/为空记日志 + 5 秒重试（与 POSIX 同构） |
+| BusyBox（Alpine 等）上 `stop` 杀不掉 supervisor，或安装判「没留下守护进程」 | BusyBox 的 `ps` 不支持 `-p` / `-o command=`，可能也没有 `pgrep`/`pkill`（2026-12-10 增量评审 P3） | 命令行核对拿不到时降级：`stop_listener` 跳过 supervisor kill（宁可少杀一个陈旧 pid，也不误杀无关进程），python 仍按 pid pattern 清；`supervisor_alive` 退化为 pidfile + pid 存活；无 `pgrep`/`pkill` 时停止与等待整体降级。完整能力依赖 procps，面向 macOS / 主流 Linux |
 | `No pyvenv.cfg file` | 只判 `Scripts\python.exe` 存在，把上次残留的半成品当好的 | 判 `pyvenv.cfg`，缺失则整目录删掉重建 |
 | 首装/重装时文件被占用 | 旧 listener 还活着，占着 venv 与日志 | `Invoke-Install` 一开始就 `Stop-Listener` |
 | `update` 报「缺少 apikey」 | 旧版 `setx` 只对新进程生效，当前会话及子进程仍是旧环境 | 已改为 key 文件（§13.3）：update 直接读 `api-key`，不再依赖环境变量 |

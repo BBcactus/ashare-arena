@@ -253,7 +253,8 @@ class FakeRoomRepo:
                 room_id=room_id, dedupe_key=dedupe_key
             )
             if existing is not None:
-                return existing
+                # 与 SQL 实现同口径：命中返回旧消息并标记 deduped（用例据此跳过副作用）
+                return replace(existing, deduped=True)
         payload = dict(meta or {})
         if batch_id:
             payload["batch_id"] = batch_id

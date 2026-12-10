@@ -217,7 +217,8 @@ def test_install_sh_inlines_base_url_and_systemd() -> None:
     assert "wait_online" in script
     # 启动前 import 自检 + 心跳后进程存活确认
     assert "assert_package_imports" in script
-    assert "listener_alive" in script
+    assert "supervisor_alive" in script
+    assert "listener_python_alive" in script
     # key 落盘到 agent workdir，不再是共享环境变量
     assert 'KEY_FILE="$WORK_DIR/api-key"' in script
     assert "--api-key-file" in script
@@ -579,3 +580,18 @@ def test_run_script_rereads_version_inside_the_loop() -> None:
     # 守护循环只对 0/2/77 收手，75（自更新）要走重试（模板里引号是反引号转义的，按片段断言）
     # 三处：0 正常停、2 已有实例、77 凭据吊销；75（自更新）不在此列，落到 timeout 重试
     assert script.count("goto :done") == 3
+
+
+def test_run_cmd_retries_when_current_txt_missing_or_empty() -> None:
+    """正确性评审 P3-2：current.txt 缺失时 `set /p` 会把 ARENA_VER 留空，`cd` 到 pkg
+    根目录反而成功，入口不在那儿 → exit 2 被当永久停。必须与 POSIX 循环同构：
+    记日志、5 秒重试，而不是掉进「永久停」分支。"""
+    script = render_install_ps1("https://arena.example.com")
+    loop_at = script.index(":loop")
+    guard_at = script.index('if not exist `"$Root\\current.txt`" (')
+    read_at = script.index("set /p ARENA_VER=<")
+    assert loop_at < guard_at < read_at, "缺失检查必须在循环内、set /p 之前"
+    assert "if not defined ARENA_VER (" in script, "空文件（变量未定义）也要重试"
+    # 先清空变量：否则上一轮残留的版本号会骗过空文件检查，跑向已删掉的目录
+    assert 'set `"ARENA_VER=`"' in script
+    assert script.count("goto loop") >= 3, "缺失 / 为空 / 目录不存在三条路径都要回到循环"

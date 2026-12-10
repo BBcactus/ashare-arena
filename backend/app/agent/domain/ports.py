@@ -556,7 +556,12 @@ class RoomRepositoryPort(Protocol):
         reply_to_id: int | None = None,
         mentions: list[UUID] | None = None,
     ) -> RoomMessage:
-        """写一条房间消息；`dedupe_key` 命中已有消息时直接返回旧的那条（幂等）。"""
+        """写一条房间消息；`dedupe_key` 命中已有消息时直接返回旧的那条（幂等）。
+
+        并发下由 `(room_id, meta->>'dedupe_key')` 部分唯一索引兜底：插入撞索引时
+        回查并返回已有消息。返回值的 `deduped=True` 表示**本次没有新建**——调用方
+        不得再执行事件发布 / `touch_room` / 附件挂载等副作用（那次已经发生过）。
+        """
         ...
 
     async def touch_room(

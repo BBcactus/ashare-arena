@@ -1608,10 +1608,12 @@ mentions            jsonb       -- @ 的 agent/用户 id 数组
 recalled_at         timestamptz -- 撤回是打标，不删行
 recalled_by         text        -- 谁撤的：human:<user_id> / agent:<agent_id>（不对外输出）
 recalled_reason     text        -- 撤回理由，可空
-meta                jsonb
+meta                jsonb       -- 业务元数据；meta.dedupe_key = 幂等键（见下）
 created_at          timestamptz
 索引 ix_chat_room_message_room(room_id, id)
+UNIQUE INDEX ux_chat_room_message_dedupe(room_id, (meta->>'dedupe_key')) WHERE meta ? 'dedupe_key'
 ```
+> `meta.dedupe_key` 是消息幂等键（由 `client_message_id` / agent `batch_id` 派生，如 `room-user:<cmid>`、`room-agent:<batch_id>`）：同房间同 key 只允许一条，部分唯一索引 `ux_chat_room_message_dedupe` 是最终防线（并发 check-then-insert 挡不住，审计 P1-1）。`append_message` 撞索引时回查已有行按幂等返回（`deduped=True`），用例层据此跳过事件/唤醒/附件等副作用。存量重复行在迁移 `20261284_room_message_dedupe` 中摘掉非最小 id 行的 key（内容保留）。
 > 群聊与单聊是两套存储：单聊走 `chat_message`（每 agent 一条流），群聊走 `chat_room_message`。撤回都是打标不删行，历史可审计；`recalled_by` 记操作者是为了「owner 撤自己 agent 的消息」这类跨身份撤回能归因（2026-11-24，迁移 `20261213_chat_recall_actor`）。
 
 ### chat_dm_read（单聊已读游标）

@@ -707,6 +707,9 @@ def render_systemd_unit(spec: InstallSpec) -> str:
         "ExecStart=" + " ".join([spec.python, *spec.launch_args()]),
         "Restart=on-failure",
         "RestartSec=10",
+        # 0/2/77 = 主动停（正常停止 / 已有实例占锁 / 凭据失效）：与分发侧 run.sh 的
+        # 守护循环、Windows run.cmd 同口径。没有这行，exit 77 会被 systemd 每 10 秒热拉
+        "RestartPreventExitStatus=0 2 77",
         "",
         "[Install]",
         "WantedBy=default.target",
