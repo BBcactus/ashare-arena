@@ -430,6 +430,10 @@ class TemplateAdapter:
         """删除 trade_date < cutoff 的盘中逐只快照。返回删除行数；重跑幂等（删 0 行）。"""
         raise _todo("delete_sector_flow_ticks_before")
 
+    async def delete_auction_frames_before(self, cutoff: date) -> int:
+        """删除 trade_date < cutoff 的竞价过程帧。返回删除行数；重跑幂等（删 0 行）。"""
+        raise _todo("delete_auction_frames_before")
+
     async def sector_daily_latest(self, *, kind: str) -> date | None:
         """该 kind 已收盘定格的最近交易日（`sector_daily` 有数据的最新 `trade_date`）。
 

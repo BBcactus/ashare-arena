@@ -96,6 +96,7 @@ from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SEC
 from app.marketdata.application.collect_news import CollectNews
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.application.market_feed import publish_market_slot
+from app.marketdata.application.purge_auction_frames import PurgeAuctionFrames
 from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
 from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTicks
 from app.marketdata.application.sector_history import RebuildLocalSectorHistory
@@ -634,6 +635,20 @@ async def lifespan(app: FastAPI):
             ).to_dict()
 
     scheduler.add_daily_job("agent-context-cleanup", time(4, 10), _purge_agent_context)
+
+    # 竞价过程帧保留期（S4，设计稿 §4.5）：一天 25–40MB，只留最近 30 个自然日
+    # （≈20 个交易日，`AUCTION_FRAME_RETENTION_DAYS` 可调）。挂在 04:10 上下文清理旁边，
+    # 避开采集与盘中；按 trade_date 删，重跑删 0 行。
+    async def _purge_auction_frames() -> dict:
+        async with session_scope() as session:
+            return (
+                await PurgeAuctionFrames(
+                    SqlSyncRepository(session),
+                    retention_days=settings.auction_frame_retention_days,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job("auction-frame-purge", time(4, 12), _purge_auction_frames)
 
     async def _purge_market_gaps() -> dict:
         """P3.3：只清「已解决且超过保留天数」的缺口行，未解决行永不自动删。"""

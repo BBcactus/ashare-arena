@@ -23,6 +23,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 时点 | 任务 | 落库表 |
 |---|---|---|
 | 04:10 | `agent-context-cleanup` 清理 30 天前的 `run_prompt` 正文与 `tool_result` 大字段（保留期 `AGENT_CONTEXT_RETENTION_DAYS`；`AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认开，只统计不改数；只清大字段**不删行**，重跑幂等） | `run_prompt` / `agent_conversation_events` |
+| 04:12 | `auction-frame-purge` 删竞价过程帧旧行（保留期 `AUCTION_FRAME_RETENTION_DAYS`，默认 30 **自然日**；只删 `trade_date < 今天 − N 天`、边界日保留，重跑幂等） | `auction_frame` |
 | 08:30 | `security-status` 盘前 ST 刷新（东财风险警示板 `fs=m:0+f:4,m:1+f:4`，约 1–2 页；命中置 `is_st=true`，完整列表才清 false；写入 ST 历史区间） | `securities` / `dim_stock_status_history` |
 | 09:15 | `t1-roll` T+1 解锁（交易日 09:15 起首次，`oms_roll` 按 (账户, 交易日) 幂等；`qty_available = qty_total − 当日买入数量`，必须在 09:25 竞价结算之前完成，否则 09:30 首次 roll 会把竞价买入误判成 `t1.missed` 整账户跳过） | `oms_roll` / `oms_position` |
 | 10:00 / 11:00 / 14:30 / 15:00 | `seal` 封单快照 | `seal_snapshot` |

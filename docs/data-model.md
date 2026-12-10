@@ -426,6 +426,11 @@ INDEX ix_auction_frame_date_time (trade_date, captured_at)
 
 > **缺口口径**：拿不到的字段一律 NULL，不写 0（`unmatched_volume` / `unmatched_side`
 > 推不出就留空）。`change_pct` 是比例，与 `Quote` / `auction_daily` 同口径。
+>
+> **保留期（S4，2026-12-10）**：一天约 30 帧 × 5500 只，25–40MB；04:12 的
+> `auction-frame-purge` 删 `trade_date < 今天 − AUCTION_FRAME_RETENTION_DAYS`（默认 30
+> **自然日** ≈20 个交易日，设计稿 §4.5 的「30 交易日 ≈1.2GB 峰值」；要严格按交易日
+> 保留调到 42）。只删行、边界日保留，重跑幂等。
 
 ### index_meta（指数元数据）
 ```

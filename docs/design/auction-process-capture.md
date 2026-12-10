@@ -402,7 +402,7 @@ python scripts\probe_auction_process.py --report data\raw\auction_probe\20261210
 | **S1** | 迁移 `auction_frame` + ORM + 仓储 upsert/search + 单元测试（幂等/脏行/单位） | S0 | 迁移可升降级；`pytest -m "not env_data"` 绿 |
 | **S2 ✅** | `AuctionProcessSourcePort` + `SinaAuctionProcessAdapter` + `TencentAuctionProcessAdapter` + `DataCapability.AUCTION_PROCESS` 注册（能力级优先序 新浪 10 → 腾讯 20） | S1 | 回放 `tests/fixtures/auction_probe_20261210/` 的 10 帧（不联网），见 `tests/test_auction_process_source.py` |
 | **S3 ✅** | `CollectAuctionProcess` 用例（闸门/预算/gap/幂等）+ `main.py` 注册 interval job + 配置项（默认关闭） | S2 | 非交易日/窗口外 skipped；窗口内随 `SCHEDULER_*` 开关可控。落点：`application/collect_auction_process.py` + `main.py`（`auction-process`，`due=is_open_auction and is_trading_day`）+ `config.auction_process_enabled/…_interval_seconds/…_max_symbols`；用例测 `tests/test_collect_auction_process.py`（内存仓储模拟 S1 upsert 语义），⚠️ 09:25:00 起 `is_open_auction` 为假 → 定盘瞬间那一帧不采（`auction_daily` 09:25:05 兜住开盘价） |
-| **S4** | 保留策略（30 天清理）+ `market_data_gap` 数据点登记 + 管理端数据健康可见 | S3 | 清理幂等；gap 在 `GET /admin/datasources/gaps?data_point=auction_process` 能看到 |
+| **S4 ✅** | 保留策略（30 天清理）+ `market_data_gap` 数据点登记 + 管理端数据健康可见 | S3 | 清理幂等；gap 在 `GET /admin/datasources/gaps?data_point=auction_process` 能看到。落点：`application/purge_auction_frames.py` + `main.py`（`auction-frame-purge` 04:12）+ `config.auction_frame_retention_days`；gap 侧**无需登记数据点**（`market_data_gap` 是通用表，S3 已写，管理端 `?data_point=` 直接过滤；前端无硬编码枚举） |
 | **S5** | REST `GET /api/v1/market/auction/process` + MCP `auction_process_get` + 四处注册表 + 文档同步（`mcp-tools.md`/`data-model.md`/`glossary.md`/`collection-schedule.md`/`changelog.md`） | S3 | `python scripts/check_docs.py` 0 error；工具数 86 一致 |
 | **S6（P2）** | 重点票 3 秒五档（`auction_frame_book`）+ `auction_frame_daily` 摘要 + 前端折线 | S5 | 由产品拍板 |
 

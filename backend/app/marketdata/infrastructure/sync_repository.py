@@ -3607,6 +3607,12 @@ class SqlSyncRepository:
         result = await self._session.execute(stmt)
         return int(result.rowcount or 0)
 
+    async def delete_auction_frames_before(self, cutoff: date) -> int:
+        # 保留期清理（S4）：只删 `trade_date < cutoff` 的行，边界日保留；重跑删 0 行。
+        stmt = delete(AuctionFrameRow).where(AuctionFrameRow.trade_date < cutoff)
+        result = await self._session.execute(stmt)
+        return int(result.rowcount or 0)
+
     async def recent_news(self, *, limit: int = 30, source: str | None = None) -> list[dict]:
         stmt = select(News).order_by(News.published_at.desc()).limit(limit)
         if source:
