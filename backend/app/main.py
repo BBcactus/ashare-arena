@@ -77,6 +77,7 @@ from app.competition.application.contest_autonomy import (
 from app.competition.application.contests import ScanContestBusts
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.core.auth_config import validate_auth_settings
 from app.core.config import settings
 from app.core.middleware import TraceMiddleware
 from app.identity.api.admin_admin_routes import router as admin_admin_router
@@ -305,6 +306,10 @@ async def lifespan(app: FastAPI):
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # 鉴权配置先于一切副作用校验（item 92）：非 dev 环境的弱配置直接拒绝启动，
+    # 不能等到匿名请求用 dev 兜底建出 agent/签出 apikey 才发现。
+    for warning in validate_auth_settings(settings):
+        logger.warning("鉴权配置（dev 模式）：%s", warning)
     install_cooldown_summary()
     # Windows Proactor 在远端 reset keep-alive 连接时会把 ConnectionResetError
     # 打到事件循环默认 handler，刷一屏 ERROR 栈；只降级这一类，其余异常原样交回。

@@ -602,6 +602,7 @@ class SqlEventStore:
         until: datetime | None = None,
         after_id: int | None = None,
         viewer_agent_id: UUID | None = None,
+        viewer_room_ids: Sequence[int] | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[EventRecord]:
@@ -622,11 +623,21 @@ class SqlEventStore:
             # agent 只该看到「与自己有关」的事件（`docs/agent-bridge.md` §4）：
             # subject 是别的 agent、或 payload.agent_id 是别人的，都不返回。
             # `payload->>'agent_id'` 对 int / 数字字符串都返回同一个文本，两边都覆盖到。
+            # 房间事件（subject_type='room'）带聊天全文：只放行读者所在房间
+            # （item 92 P2-2），成员集为空时不返回任何房间事件。
             mine = str(viewer_agent_id)
+            room_ids = [str(room_id) for room_id in (viewer_room_ids or ())]
             stmt = stmt.where(
                 or_(
-                    Event.subject_type != "agent",
-                    Event.subject_id == mine,
+                    and_(Event.subject_type == "agent", Event.subject_id == mine),
+                    and_(
+                        Event.subject_type == "room",
+                        Event.subject_id.in_(room_ids),
+                    ),
+                    and_(
+                        Event.subject_type != "agent",
+                        Event.subject_type != "room",
+                    ),
                 ),
                 or_(
                     Event.payload["agent_id"].astext.is_(None),
@@ -639,7 +650,12 @@ class SqlEventStore:
             return records
         # SQL 已在库里过滤（分页不能被别人的事件占满），这里再按领域口径过一遍：
         # 规则只有 `visible_to_agent` 一份，SQL 是它的索引化实现，漏写条件时也不会串号。
-        return [record for record in records if visible_to_agent(record, viewer_agent_id)]
+        room_ids = frozenset(viewer_room_ids or ())
+        return [
+            record
+            for record in records
+            if visible_to_agent(record, viewer_agent_id, room_ids=room_ids)
+        ]
 
     async def list_events_by_ids(self, ids: Sequence[int]) -> list[EventRecord]:
         if not ids:
@@ -718,6 +734,16 @@ class SqlEventStore:
         return total, [_event(r) for r in rows]
 
     # ------------------------------------------------------------------ 订阅
+    async def lock_publish_quota(self, *, key: str) -> None:
+        """发布配额/限流的「计数 → 插入」串行化（item 92 P2-1）。
+
+        事务级 advisory lock：锁持有到本次事务提交，并发请求的计数一定能看到前一个
+        请求已提交的事件行；多进程/多 worker 共享同一把 DB 锁。
+        """
+        await self.session.execute(select(func.pg_advisory_xact_lock(
+            func.hashtextextended(key, 0)
+        )))
+
     async def lock_subscription_edit(self, agent_id: UUID) -> None:
         # 首次订阅还没有行可以 FOR UPDATE。所有订阅编辑入口共用同一事务锁。
         await self.session.execute(select(func.pg_advisory_xact_lock(

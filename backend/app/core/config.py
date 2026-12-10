@@ -16,7 +16,10 @@ class Settings(BaseSettings):
 
     # 服务
     app_name: str = "ashare-arena"
-    app_env: str = "dev"
+    #: 运行环境。**没有默认 dev**（item 92 P2-3）：未设置时启动校验按非 dev 处理、
+    #: 弱配置拒绝启动——生产漏配 APP_ENV 不能静默获得 dev 兜底。本地/CI 必须显式
+    #: 设 `dev`（或 `test`/`local`），生产设 `prod`。
+    app_env: str = ""
     host: str = "0.0.0.0"
     port: int = 8700
     log_level: str = "info"
@@ -288,8 +291,16 @@ class Settings(BaseSettings):
     room_mentions_per_hour: int = 20
 
     # 身份接入（切片 D）
-    api_auth_required: bool = False  # 默认关：本地开发免鉴权（dev_principal_id 兜底）
-    zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 503
+    #: 读接口是否强制凭证。默认关 = 本地开发匿名兜底（仅 `APP_ENV=dev/test/local`
+    #: 生效；非 dev 环境启动时由 `app/core/auth_config.py` 校验，弱配置拒绝启动）。
+    api_auth_required: bool = False
+    zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 403
+    #: 服务间事件发布 token（item 92）：内部服务走 `POST /api/v1/events` 时用
+    #: `X-Arena-Service-Token`。为空 = 服务通道关闭；不落日志、没有默认值。
+    arena_service_token: str = ""
+    #: agent 发布事件的来源限流（同一 `agent:{id}` origin 每分钟最多 N 条；0 = 不限）。
+    #: owner/服务 token 是受信通道，不按这条限。
+    agent_event_publish_rate_per_min: int = 120
     pairing_code_ttl_hours: int = 24
     apikey_ttl_days: int = 365
 

@@ -358,8 +358,8 @@ async def test_non_streaming_agent_message_cannot_be_chunked_or_finished(
 async def test_agent_channel_forged_streamable_user_or_system_message_rejected(
     api_client: AsyncClient, fixture: Fixture, monkeypatch, role: str
 ) -> None:
-    """`POST /chat/messages/agent` 可自带 role/meta：role=user/system + streaming=true
-    也不可被 chunk/finish（去掉 role 谓词这条必须红）。"""
+    """伪造 user/system 的流式消息：role=user 在发布口直接 403（item 92），
+    role=system 仍可落库但 chunk/finish 必须 404（去掉 role 谓词这条必须红）。"""
     monkeypatch.setattr(settings, "api_auth_required", True)
 
     forged = await api_client.post(
@@ -367,6 +367,10 @@ async def test_agent_channel_forged_streamable_user_or_system_message_rejected(
         json={"content": "fake", "role": role, "meta": {"streaming": True, "seq": 0}},
         headers=_key_headers(fixture),
     )
+    if role == "user":
+        assert forged.status_code == 403, forged.text
+        assert forged.json()["data"]["code"] == "chat.role_forbidden"
+        return
     assert forged.status_code == 200, forged.text
     message_id = forged.json()["data"]["fact"]["id"]
     assert forged.json()["data"]["fact"]["role"] == role

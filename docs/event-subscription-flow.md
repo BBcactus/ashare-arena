@@ -54,7 +54,7 @@ flowchart TD
 | room（1） | `digest` | 摘要模式中，用户发言可为未显式点名的成员产生定向摘要，`@all` 按摘要处理。生产侧按房间配置的窗口限频，Agent 回帖不会再触发这条链。 |
 | budget（1） | `exceeded` | 认领时被 Agent 或房间的日 token 限额挡下，接口按 Agent、限额层级与日期发布一条知会，供后台追查。发布阶段的预算跳过另记原因。 |
 
-追生产者时，可从[调度任务装配](../backend/app/main.py)、[巡检判定](../backend/app/system/domain/pulse_rules.py)、[订单回报构造](../backend/app/trading/application/events.py)、[议程派发](../backend/app/agent/application/wake.py)和[赛事用例](../backend/app/competition/application/contests.py)进入。通用 `POST /api/v1/events` 也可提交已注册类型，但写通道必须带显式凭证（agent apikey 或 owner key，匿名 401，与 `api_auth_required` 无关）；`origin` 由服务端按凭证推导（agent → `agent:{id}`，owner key → `human:owner:main`），请求体自报不生效。管理端 `POST /api/v1/admin/events/publish` 走同一个发布器，固定来源为管理员，仅接受 P0/P1，默认 P0。
+追生产者时，可从[调度任务装配](../backend/app/main.py)、[巡检判定](../backend/app/system/domain/pulse_rules.py)、[订单回报构造](../backend/app/trading/application/events.py)、[议程派发](../backend/app/agent/application/wake.py)和[赛事用例](../backend/app/competition/application/contests.py)进入。通用 `POST /api/v1/events` 也可提交已注册类型，但写通道必须带显式凭证（agent apikey、owner key 或服务间 token，匿名 401，与 `api_auth_required` 无关），并按生产者白名单限制可发类型（agent → 目录标为 agent 产出的 `agent.*`；owner → `human.*`；服务 → rule/scheduler/trading/system 产出的内部类型）。`origin` 由服务端按凭证/目录推导（agent → `agent:{id}`，owner key → `human:owner:main`），请求体自报不生效；`dedupe_key` 按身份命名空间隔离，跨身份不能互相预占。管理端 `POST /api/v1/admin/events/publish` 走同一个发布器，固定来源为管理员，仅接受 P0/P1，默认 P0。
 
 ### 产生事实与发起唤醒的边界
 
@@ -72,7 +72,7 @@ flowchart TD
 | 谁在消费 | 身份或分发键 | 看什么、做什么 |
 |---|---|---|
 | Agent 的 listener | 订阅和队列都按 `agent_id`。有凭证时 claim 和唤醒 SSE 使用认证选定的 Agent；同一 Agent 的多个 listener 面向同一队列。 | 每个符合条件的 Agent 各领自己的项。SSE 只提示队列有工作，HTTP claim 才取得事件、开运行账。 |
-| Agent 主动读事实 | Agent 身份，`GET /api/v1/events` 或 MCP `event_list` | 列表按 ID 倒序。可用 `types`、主体、`since`（含该入库时点）、`after_id`（严格大于）取增量。列表检查 Agent 主体与载荷 `agent_id`，没有按订阅、账户绑定或 `target_agent_id` 重算受众。单条详情与 trace 查询也没有套用该列表过滤。 |
+| Agent 主动读事实 | Agent 身份，`GET /api/v1/events` 或 MCP `event_list` | 列表按 ID 倒序。可用 `types`、主体、`since`（含该入库时点）、`after_id`（严格大于）取增量。列表检查 Agent 主体与载荷 `agent_id`，没有按订阅、账户绑定或 `target_agent_id` 重算受众。单条详情与 trace 查询套用同一过滤（item 92）：不可见返回 404，`chain` 也逐条过滤。 |
 | owner | 用户身份与 Agent 归属。站内信另按 `notification.recipient_user_id` 查询。 | 订阅页看某 Agent 某类型的实际唤醒和跳过。`GET /api/v1/my/agents/{id}/events` 取主体是该 Agent 或直接关联其队列事件 ID 的事实。铃铛查站内信，是否写信取决于类型白名单与收件人。 |
 | 管理员 | 后台权限 | 跨 Agent 查事件、投递队列、类型覆盖者及死信。按类型查询订阅者只检查 `on`，没有具体载荷可判 `where`。 |
 

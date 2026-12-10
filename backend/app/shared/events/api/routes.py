@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -19,7 +19,13 @@ from pydantic import BaseModel, Field
 
 from app.agent.application.prompt_claim import freeze_prompt_claim
 from app.core.config import settings
-from app.identity.api.deps import AgentIdentityDep, EventPublisherDep, extract_key
+from app.identity.api.deps import (
+    AgentIdentityDep,
+    EventPublisherDep,
+    OwnerOrServiceDep,
+    WakeReaderDep,
+    extract_key,
+)
 from app.identity.application.presence import (
     listener_capability_gap,
     note_claim_listener,
@@ -49,18 +55,25 @@ from app.shared.events.domain.budget import (
     BudgetLimits,
     day_start,
 )
+from app.shared.events.domain.catalog import is_registered, severity_of
 from app.shared.events.domain.models import NewEvent, RunState, WakeOutcome
 from app.shared.events.domain.ports import EventStorePort
+from app.shared.events.domain.producer import (
+    agent_may_publish,
+    owner_may_publish,
+    service_origin_for,
+)
 from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.events.domain.turn_batch import turn_batch_for_wake
 from app.shared.events.domain.usage import TokenUsage
+from app.shared.events.domain.visibility import visible_to_agent
 from app.shared.events.infrastructure.batch_delivery import record_results
-from app.shared.events.infrastructure.directory import SqlAccountAudience
+from app.shared.events.infrastructure.directory import SqlAccountAudience, SqlRoomAudience
 from app.shared.events.infrastructure.models import WakeQueue
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound, RateLimited
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import jsonable
 from app.shared.kernel.schemas import AwareDateTime
@@ -106,9 +119,11 @@ class PublishEventBody(BaseModel):
     subject_id: str
     payload: dict[str, Any] = Field(default_factory=dict)
     dedupe_key: str | None = Field(None, max_length=200)
-    #: 已废弃：origin 由写通道凭证推导（agent → `agent:{id}`；owner key →
+    #: 已废弃（agent/owner）：origin 由写通道凭证推导（agent → `agent:{id}`；owner key →
     #: `human:owner:main`）。字段保留只为兼容旧调用方；传了也不落库，与推导值不同
     #: 时打 warning 留痕。origin 决定被唤醒会话的授权级别，不能由调用方自报（item 86）。
+    #: 服务间 token 例外：origin 由事件类型在目录里的生产者推导，自报只用于一致性校验
+    #: （不一致 → 403 `event.origin_forbidden`）。
     origin: str | None = Field(
         None,
         description="已废弃：由服务端按凭证推导（agent → agent:{id}；owner → human:owner:main）",
@@ -170,32 +185,102 @@ class WakeDoneBody(BaseModel):
 
 @router.post("/events")
 async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
-    """发布事件（写通道，item 86）：必须显式凭证，origin 由凭证推导。
+    """发布事件（写通道，item 86 / item 92）：必须显式凭证，origin 与类型都受控。
 
     匿名一律 401，**与 `api_auth_required` 无关**——读接口的 dev 回落不扩到写通道。
-    agent apikey → `agent:{id}`；owner key → `human:owner:main`。请求体里的 `origin`
-    只用来发现伪造尝试（打 warning），不参与落库。同 `dedupe_key` 重复发布不新建事件
-    （响应 `deduped=true`、审计 `detail.created=false`），响应 `origin` 仍是本次调用方
-    的推导值；审计 `detail.created` 标记本次是否真的新建。
+    凭证决定能发什么：
+
+    - agent apikey → 只能发目录标为 agent 产出的 `agent.*`，origin 固定
+      `agent:{id}`，dedupe_key 自动加 `agent:{id}:` 前缀；
+    - owner key → 只能发 `human.*`，origin 固定 `human:owner:main`，dedupe_key 不加前缀；
+    - 服务间 token → 只能发内部服务类别（rule/scheduler/trading/system）的类型，
+      origin 由目录推导、请求体只做一致性校验，dedupe_key 加 `service:` 前缀。
+
+    请求体里的 `origin` 不参与落库（agent/owner 与推导值不同打 warning；服务身份
+    不一致直接 403）。agent 不能自报 `severity=0`（会绕过唤醒预算/静默/冷却）。
+    同一调用方同 `dedupe_key` 重复发布不新建事件；跨身份去重键互不可见。
     """
-    if body.origin is not None and body.origin != publisher.origin:
+    event_type = body.type
+    # 未注册类型先给 422（与 item 86 的契约一致）：白名单只回答「能不能发」，
+    # 「这个类型存不存在」在目录层回答，错误码不能混。
+    if not is_registered(event_type):
+        raise InvalidArgument(
+            f"未注册的事件类型 {event_type}，先在 docs/event-catalog.md 登记",
+            detail={"type": event_type},
+        )
+    if publisher.kind == "agent":
+        if not agent_may_publish(event_type):
+            raise Forbidden(
+                f"agent 不能发布事件类型 {event_type}：只允许 agent.* 里标为 agent 产出的类型",
+                code="event.type_forbidden",
+            )
+        origin = publisher.origin
+    elif publisher.kind == "owner":
+        if not owner_may_publish(event_type):
+            raise Forbidden(
+                f"owner 通道不能发布事件类型 {event_type}：只允许 human.*",
+                code="event.type_forbidden",
+            )
+        origin = publisher.origin
+    else:  # service
+        derived = service_origin_for(event_type)
+        if derived is None:
+            raise Forbidden(
+                f"服务间通道不能发布事件类型 {event_type}：只允许内部服务产出的类型",
+                code="event.type_forbidden",
+            )
+        if body.origin is not None and body.origin != derived:
+            raise Forbidden(
+                f"事件类型 {event_type} 的生产者固定为 {derived!r}，与请求体 origin "
+                f"{body.origin!r} 不一致",
+                code="event.origin_forbidden",
+            )
+        origin = derived
+    if body.origin is not None and publisher.kind != "service" and body.origin != origin:
         logger.warning(
             "POST /events 忽略调用方自报 origin=%r，按凭证推导为 %r（kind=%s）",
             body.origin,
-            publisher.origin,
+            origin,
             publisher.kind,
         )
+    # 事件级别只允许「不高于目录」：severity 数字越小越急，agent 自报更小的值等于
+    # 把 P2 抬成 P1/P0（P0 会跳过唤醒预算 / 静默 / 冷却三闸，审计 P2-6 / P2-1 派生）。
+    if publisher.kind == "agent" and body.severity is not None:
+        catalog_severity = severity_of(event_type)
+        if body.severity < catalog_severity:
+            raise Forbidden(
+                f"{event_type} 的目录级别是 P{catalog_severity}，agent 不能自报更高优先级"
+                "（severity=0 会跳过预算/静默/冷却三闸）",
+                code="event.severity_forbidden",
+            )
+    dedupe_key = publisher.scoped_dedupe_key(body.dedupe_key)
     async with session_scope() as session:
+        store = SqlEventStore(session)
+        # 来源限流（item 92）：只按 agent 自己的 origin 计（owner/服务是受信通道）。
+        # 并发下 count → insert 同样是竞态（审计 P2-1）：先拿事务级 advisory lock，
+        # 把同一 origin 的「计数 → 插入」串行化到本次提交（跨进程生效）。
+        rate_limit = settings.agent_event_publish_rate_per_min
+        if publisher.kind == "agent" and rate_limit > 0:
+            now = now_utc()
+            await store.lock_publish_quota(key=f"publish-quota:rate:{origin}")
+            used = await store.count_events(
+                origin=origin, since=now - timedelta(minutes=1)
+            )
+            if used >= rate_limit:
+                raise RateLimited(
+                    f"事件发布过快：每分钟最多 {rate_limit} 条",
+                    detail={"used": used, "limit": rate_limit},
+                )
         receipt = await PublishEvent(
-            SqlEventStore(session), audience=SqlAccountAudience(session)
+            store, audience=SqlAccountAudience(session)
         ).execute(
             NewEvent(
-                type=body.type,
+                type=event_type,
                 subject_type=body.subject_type,
                 subject_id=body.subject_id,
                 payload=body.payload,
-                dedupe_key=body.dedupe_key or "",
-                origin=publisher.origin,
+                dedupe_key=dedupe_key,
+                origin=origin,
                 # 不传就按事件类型查目录定级（risk.* 是 P0），别把 P0 降成 P2
                 severity=body.severity,
                 trace_id=body.trace_id,
@@ -207,7 +292,7 @@ async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
         await audit_record(
             session,
             AuditRecord(
-                actor_type=publisher.kind,
+                actor_type=publisher.actor_type,
                 actor_id=publisher.actor_id,
                 action="event.publish",
                 subject_type=body.subject_type,
@@ -216,8 +301,8 @@ async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
                 result="success",
                 detail={
                     "event_id": receipt.event.id,
-                    "type": body.type,
-                    "origin": publisher.origin,
+                    "type": event_type,
+                    "origin": origin,
                     # 去重命中时事件不新建：与 admin 发布审计同口径，调用方可据此区分
                     # 「真的产生了事件」和「被已有 dedupe_key 幂等吸收」。
                     "created": receipt.created,
@@ -232,7 +317,7 @@ async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
             "dedupe_key": receipt.event.dedupe_key,
             # origin 描述「本次调用方是谁」而非事件归属：去重命中时 event 行属于首次
             # 发布者，回显它的 origin 会让本次调用方看到别人的身份。
-            "origin": publisher.origin,
+            "origin": origin,
             "deduped": not receipt.created,
             "woken_agents": receipt.woken_agents,
             "batched_agents": receipt.batched_agents,
@@ -256,11 +341,13 @@ async def list_events(
 
     带 agent 身份时只看得到**与自己有关**的事件：别的 agent 的事件（subject 是它 /
     payload 里点名它）一律不返回。这是投递收敛在「读」侧的对应项，不能把别人的事件串进来。
+    `subject_type='room'` 的事件（房间聊天全文）只返回读者所在房间的（item 92 P2-2）。
 
     `since` / `after_id` 是增量入口（S4 起 prompt 不再贴最近事件，agent 用它们拉自上次
     唤醒以来的新增）；两个同时给是交集。
     """
     async with session_scope() as session:
+        room_ids = await SqlRoomAudience(session).room_ids_for_agent(identity.agent.id)
         rows = await SqlEventStore(session).list_events(
             types=types,
             subject_type=subject_type,
@@ -268,6 +355,7 @@ async def list_events(
             since=since,
             after_id=after_id,
             viewer_agent_id=identity.agent.id,
+            viewer_room_ids=room_ids,
             limit=limit,
             offset=offset,
         )
@@ -304,6 +392,12 @@ async def get_event_detail(
     """单条事件详情 + 同 `trace_id` 的上下游链路（活动流详情面板用）。
 
     只读：事件是 append-only 事实，详情面板不允许改任何东西。
+
+    可见性与 `GET /events` 列表同口径（`visible_to_agent`，item 92 / 审计 P1-3）：
+    subject 是别的 agent、或 payload.agent_id 点名别人的事件，单条详情同样不可见，
+    返回 404 不泄露存在性；同一 trace 的 chain 也逐条过滤，不能借链路把别人的
+    事件带出来。`subject_type='room'` 的事件只对房间成员可见（item 92 P2-2），
+    房间成员集与会话一致。
     """
 
     def _payload(record) -> dict[str, Any]:
@@ -322,14 +416,22 @@ async def get_event_detail(
 
     async with session_scope() as session:
         store = SqlEventStore(session)
+        room_ids = await SqlRoomAudience(session).room_ids_for_agent(identity.agent.id)
         event = await store.get_event(event_id)
-        if event is None:
+        if event is None or not visible_to_agent(
+            event, identity.agent.id, room_ids=room_ids
+        ):
             raise NotFound(f"事件 {event_id} 不存在")
         chain = (
             await store.list_events_by_trace(event.trace_id, limit=trace_limit)
             if event.trace_id
             else [event]
         )
+        chain = [
+            item
+            for item in chain
+            if visible_to_agent(item, identity.agent.id, room_ids=room_ids)
+        ]
     return api_ok(
         {
             "event": _payload(event),
@@ -683,10 +785,21 @@ async def claim_wakes(
 
 @router.get("/wakes")
 async def list_wakes(
+    reader: WakeReaderDep,
     agent_id: Annotated[UUID | None, Query()] = None,
     status: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ):
+    """唤醒队列查看（item 92，审计 P2-5）。
+
+    owner key（`X-ZT-Key`）可查任意 agent；agent apikey / 用户 JWT / dev 兜底只能看
+    自己的队列——显式查别人的 `agent_id` 返回 404（与 `require_agent_scope` 同口径，
+    不泄露存在性）。原实现无任何身份依赖，匿名可读全平台唤醒队列。
+    """
+    if reader.agent_id is not None:
+        if agent_id is not None and agent_id != reader.agent_id:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        agent_id = reader.agent_id
     async with session_scope() as session:
         rows = await SqlEventStore(session).list_wakes(
             agent_id=agent_id, status=status, limit=limit
@@ -807,9 +920,14 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
 
 @router.post("/wakes/reap")
 async def reap_timeouts(
+    actor: OwnerOrServiceDep,
     timeout_seconds: Annotated[int | None, Query(ge=1)] = None,
 ):
     """存活判定代关 + 超租约认领回收 + 孤儿行清理：供调度器/运维手动触发（幂等）。
+
+    只接受 owner key 或服务间 token（item 92，审计 P2-5）：这条路由会代关正在跑的
+    run 并把唤醒回队，原实现匿名就能触发。60 秒调度任务进程内直接调用用例，不经
+    这里，不受影响；dev 环境保留无凭证兜底（本机排障）。
 
     `timeout_seconds` 不传 = 按 listener 心跳活性收（活着不杀、心跳停了 90 秒后收），
     再按任务类型的分档上限兜底（agent_wake / model_call / task_run，配置见

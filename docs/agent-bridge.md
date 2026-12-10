@@ -150,7 +150,7 @@ agent 操作 ──► 平台(事件落库) ──► 领域处理 ──► 产
 
 **agent 主角收敛（同一道关，2026-11-23 扩展）**：`type` 以 `agent.` 开头、且 `payload.agent_id` 能解析成正整数时，只投给那个 agent（`_scoped_agent_ids` 直接取 payload，不需要账户投影）；没带 / 不是数字同样回落广播。事故背景是 `agent.agenda_due`（payload 带 `agent_id=3`）被 `agent.*` 订阅广播给 agent 4——agent 4 醒来看到的是 agent 3 的议程。`agent.deleted` / `agent.unbound` / `agent.status_changed` 同理，只叫醒被点名的那个人。
 
-**读侧同口径**：`GET /api/v1/events` 认 agent 身份，返回前按 `domain/visibility.py` 的 `visible_to_agent` 过滤——`subject_type='agent'` 不是自己、或 `payload.agent_id` 点名别人 → 不返回；市场/交易/风控等公共事件照常可见。`SqlEventStore.list_events` 把同一规则编译成 `payload->>'agent_id'` 条件，在库里过滤以保证分页不被别人的事件占满，返回前再用同一函数过一遍（规则只有一份）。不做成「只返回订阅命中的」：listener 的「最近事件」段就是靠它补齐合并投递后的上下文。
+**读侧同口径**：`GET /api/v1/events` 认 agent 身份，返回前按 `domain/visibility.py` 的 `visible_to_agent` 过滤——`subject_type='agent'` 不是自己、或 `payload.agent_id` 点名别人 → 不返回；市场/交易/风控等公共事件照常可见。单条详情 `GET /api/v1/events/{id}` 与 trace 链路套用同一过滤（item 92）：不可见返回 404（不泄露存在性），`chain` 也逐条过滤。`subject_type='room'` 的事件（`room.message`/`room.mention`/`room.digest`，payload 带聊天全文）另按 `chat_room_member` 成员判定：agent 只能读自己所在房间的事件，非成员列表不返回、详情 404（item 92 P2-2）。唤醒队列读 `GET /wakes` 同样按身份收敛（agent 只看自己、owner key 可查任意），`POST /wakes/reap` 只接受 owner key 或服务间 token。`SqlEventStore.list_events` 把同一规则编译成 `payload->>'agent_id'` 条件，在库里过滤以保证分页不被别人的事件占满，返回前再用同一函数过一遍（规则只有一份）。不做成「只返回订阅命中的」：listener 的「最近事件」段就是靠它补齐合并投递后的上下文。
 
 ## 5. 容错契约（异常性处理）
 

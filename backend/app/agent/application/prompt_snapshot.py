@@ -35,6 +35,7 @@ from app.identity.infrastructure.agent_environment import (
     prompt_environment_signature,
 )
 from app.marketdata.domain.trading_days import market_session
+from app.shared.events.infrastructure.directory import SqlRoomAudience
 from app.shared.events.infrastructure.models import RunRecord
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.kernel.errors import Conflict, Forbidden, NotFound
@@ -117,7 +118,11 @@ async def issue_prompt(
         hashlib.sha256(owner_notes.encode()).hexdigest()[:12] if owner_notes.strip() else ""
     )
     ctx = replace(ctx, registered_tools=descriptions, notes_hash=notes_hash)
-    events = await SqlEventStore(session).list_events(viewer_agent_id=agent.id, limit=10)
+    events = await SqlEventStore(session).list_events(
+        viewer_agent_id=agent.id,
+        viewer_room_ids=await SqlRoomAudience(session).room_ids_for_agent(agent.id),
+        limit=10,
+    )
     ids = [event.id for event in events]
     delta = EventDelta(
         len(ids),

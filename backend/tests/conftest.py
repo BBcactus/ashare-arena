@@ -24,6 +24,11 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
+# 测试一律按显式 dev 环境跑（item 92 P2-3）：`APP_ENV` 没有默认 dev，未设置时启动
+# 校验 fail-closed；`settings` 单例在首次 import 时读环境变量，所以必须在这之前设。
+# CI 用 `APP_ENV=test`（同为 dev 类环境）则保持现值。
+os.environ.setdefault("APP_ENV", "dev")
+
 # 整个测试会话共用一个事件循环 + 一份容器：`app.shared.infra.db` 的全局 async
 # engine 把连接池绑在创建它的事件循环上，换 loop 会报 "Event loop is closed" /
 # "attached to a different loop"。用 session 级循环，多个模块的用例才能共用真库。
