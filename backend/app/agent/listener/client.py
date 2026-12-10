@@ -264,6 +264,16 @@ class ArenaClient:
         response.raise_for_status()
         return dict(self._unwrap(response.json()).get("fact") or {})
 
+    async def delete_memory_file(self, agent_id: str, *, path: str) -> dict[str, Any]:
+        """删一份服务端快照（幂等）；失败抛给调用方，不影响本轮其余文件。"""
+        response = await self._shared().delete(
+            self._url(f"/agents/{agent_id}/memory/files"),
+            params={"path": path},
+            headers=self._headers,
+        )
+        response.raise_for_status()
+        return dict(self._unwrap(response.json()).get("fact") or {})
+
     async def chat_messages(self, limit: int = 8) -> list[dict[str, Any]]:
         """读最近几条会话消息（升序）；拿不到返回空列表。
 

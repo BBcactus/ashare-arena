@@ -45,7 +45,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: （MCP 只转 REST /api/v1/analysis/screen/*，不直连数据库）。
 #: 2026-12-09 选股 S4：screen_result_submit（human.screen_request 的唯一回传通道）：93 → 94。
 #: 2026-12-10 竞价过程 S5：auction_process_get（读 auction_frame 帧序列）：94 → 95。
-EXPECTED_TOOL_COUNT = 95
+#: 2026-12-11 记忆删除传播：memory_file_delete（删服务端快照，幂等）：95 → 96。
+EXPECTED_TOOL_COUNT = 96
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -113,6 +114,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "agent_config_request": ("POST", "/api/v1/agent/config-requests"),
     # 自主进化 Phase 3 片 C：检索自己的主题记忆（只读）
     "memory_search": ("GET", "/api/v1/agents/{agent_id}/memory/search"),
+    # 记忆删除传播：删自己的一份服务端快照（幂等；本地文件不动）
+    "memory_file_delete": ("DELETE", "/api/v1/agents/{agent_id}/memory/files"),
     # 审计缺口 #14：板块概况 + 板块资金历史（#11 指数 K 线/分时复用 kline_get/minute_get）
     "sector_profile_get": ("GET", "/api/v1/market/sector/{sector_code}/profile"),
     "sector_flow_history_get": ("GET", "/api/v1/market/sector/{sector_code}/flow-history"),
@@ -163,6 +166,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         "reason": "研究角色需要开仓权限",
     },
     "memory_search": {"q": "风控"},
+    "memory_file_delete": {"path": "memory/2026-11-30-结论.md"},
     # 片 B：agent 自设交易规则
     "rule_add": {"rule_type": "max_position_pct", "params": {"max_pct": 20}, "note": "单票别押太重"},
     "rule_remove": {"rule_id": 1},
@@ -230,7 +234,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 95
+    assert EXPECTED_TOOL_COUNT == 96
 
 
 async def test_all_new_tools_registered() -> None:

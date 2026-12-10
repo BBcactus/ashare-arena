@@ -6,6 +6,8 @@ agent 在 workdir 里直接读写 `AGENTS.md`、`SOUL.md`、`MEMORY.md` 与主�
    `version` 更高，才原子写（`os.replace`）。本地有新改动但还没上传时**绝不覆盖**。
 2. **轮末上传**：扫上述根文件与 `memory/**/*.md`，带 `base_version` 上传；409 时把
    服务端版本另存成 `*.server.md`，本地版本保留，并在下一轮 prompt 里告诉 agent。
+   以前同步过、现在本地已经没有的路径，同一次轮末**推给服务端删除**——不删的话下次
+   唤醒 `sync_from_server` 又会把原文补回来，agent 的「归档」永远做不完。
 3. **索引**：把 `MEMORY.md` 的标题 + 每节首行压成 ≤2KB 的索引放进 prompt，全文让
    agent 用 Read 打开——prompt 里永远不塞全文。
 
@@ -52,12 +54,16 @@ _MEMORY_SYNC_OFF = frozenset({"0", "off", "false", "no", "disabled"})
 
 
 class MemoryFileClient(Protocol):
-    """listener 需要的两个平台能力（`ArenaClient` 实现；测试用假客户端）。"""
+    """listener 需要的三个平台能力（`ArenaClient` 实现；测试用假客户端）。"""
 
     async def memory_files(self, agent_id: str) -> list[dict[str, Any]] | None: ...
 
     async def upload_memory_file(
         self, agent_id: str, *, path: str, content: str, base_version: int
+    ) -> dict[str, Any]: ...
+
+    async def delete_memory_file(
+        self, agent_id: str, *, path: str
     ) -> dict[str, Any]: ...
 
 
@@ -68,6 +74,7 @@ class MemorySyncResult:
     index: str = ""
     synced: list[str] = field(default_factory=list)
     uploaded: list[str] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
     oversized: list[str] = field(default_factory=list)
     error: str = ""
@@ -366,7 +373,11 @@ async def sync_from_server(
 async def upload_to_server(
     client: MemoryFileClient, agent_id: str, agent_dir: Path
 ) -> MemorySyncResult:
-    """轮末上传本地改动；409 时保存服务端副本并记下冲突（不再自动重试同一条）。"""
+    """轮末上传本地改动；409 时保存服务端副本并记下冲突（不再自动重试同一条）。
+
+    上传完再把「以前同步过、现在本地已删/已归档」的路径推给服务端删除（`_propagate_deletions`），
+    否则下次唤醒会把原文补回来。
+    """
     result = MemorySyncResult()
     files, oversized = scan_local_memory(agent_dir)
     result.oversized = oversized
@@ -427,4 +438,67 @@ async def upload_to_server(
         dirty = True
     if dirty:
         save_meta(agent_dir, meta)
+    if not result.error:
+        await _propagate_deletions(client, agent_id, agent_dir, files, meta, result)
     return result
+
+
+async def _propagate_deletions(
+    client: MemoryFileClient,
+    agent_id: str,
+    agent_dir: Path,
+    present: dict[str, str],
+    meta: dict[str, Any],
+    result: MemorySyncResult,
+) -> None:
+    """把「同步过、现在本地已经没有」的路径推给服务端删除（幂等）。
+
+    「删了」的判据只有一条：`.arena-meta.json` 记过这份快照，而本轮扫描本地没有它。
+    防护（任何一条命中都不删）：
+    - 本地一份记忆都没有：workdir 没挂载/换机器时会扫空，宁可这轮不动；
+    - 路径本身还在（目录、符号链接、超限被扫描跳过、读不了的普通文件）；
+    - `memory/` 整个目录不见了：分不清「挪到别处继续用」还是「挂载丢了」，留人工；
+    - 冲突没解除且 `*.server.md` 还在：服务端那份是对方的版本，不能按删除处理；
+    - 某次删除请求失败：记 `error` 并停手，剩下的下轮再推（meta 未动，可重试）。
+
+    刚被 `sync_from_server` 补回的文件其实一定在 `present` 里（补回时已经原子写进本地），
+    所以不会误判成删除；只有 agent 在补回后**又删了一次**才会走到这里，那正是要传播的
+    删除意图（否则「补回→归档→补回」会无限循环）。
+    """
+    if not present:
+        if meta["files"]:
+            logger.warning(
+                "本地没有任何记忆文件，跳过删除传播（workdir=%s）；确认要清空请显式删除",
+                agent_dir,
+            )
+        return
+    memory_dir = agent_dir / MEMORY_DIR_PREFIX.rstrip("/")
+    dirty = False
+    for path in sorted(meta["files"]):
+        if path in present or _validated_memory_path(path) is None:
+            continue
+        if (agent_dir / path).exists():
+            continue
+        if path.startswith(MEMORY_DIR_PREFIX) and not memory_dir.is_dir():
+            logger.warning("memory/ 目录不存在，跳过删除 %s（避免误判挂载丢失）", path)
+            continue
+        conflict = meta["conflicts"].get(path)
+        if isinstance(conflict, dict):
+            copy_rel = str(conflict.get("server_copy") or server_copy_path(path))
+            if (agent_dir / copy_rel).is_file():
+                result.conflicts.append(path)
+                continue
+        try:
+            fact = await client.delete_memory_file(agent_id, path=path)
+        except Exception as exc:  # noqa: BLE001 - 删除失败不能影响本轮收尾
+            result.error = f"删除记忆快照 {path} 失败：{exc}"
+            logger.warning("删除记忆快照失败 path=%s err=%s", path, exc)
+            break
+        meta["files"].pop(path, None)
+        meta["conflicts"].pop(path, None)
+        result.deleted.append(path)
+        dirty = True
+        if not (fact or {}).get("deleted", True):
+            logger.info("记忆快照 %s 服务端本来就没有（幂等）", path)
+    if dirty:
+        save_meta(agent_dir, meta)

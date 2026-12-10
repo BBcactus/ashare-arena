@@ -10,7 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from app.agent.application.memory_files import ListMemoryFiles, ReadMemoryFile, WriteMemoryFile
+from app.agent.application.memory_files import (
+    DeleteMemoryFile,
+    ListMemoryFiles,
+    ReadMemoryFile,
+    WriteMemoryFile,
+)
 from app.agent.domain.memory_files import (
     MAX_MEMORY_FILE_BYTES,
     MAX_MEMORY_TOTAL_BYTES,
@@ -28,6 +33,7 @@ from app.agent.listener.memory_files import (
     load_meta,
     memory_sync_enabled,
     pending_conflicts,
+    save_meta,
     scan_local_memory,
     server_copy_path,
     sync_from_server,
@@ -48,12 +54,18 @@ AGENT_ID = agent_uuid(7)
 
 
 class FakeClient:
-    """只实现 listener 需要的两个能力；上传成功即 `version+1`。"""
+    """只实现 listener 需要的三个能力；上传成功即 `version+1`，删除幂等。"""
 
     def __init__(self, listing: list[dict] | None = None) -> None:
         self.listing = listing
         self.uploaded: list[dict] = []
+        self.deleted: list[str] = []
         self.conflicts: dict[str, MemoryFileConflict] = {}
+        self.delete_error: Exception | None = None
+        #: 服务端现存快照（path → item），删除测试用它断言「行真的没了」。
+        self.server: dict[str, dict] = {
+            str(item["path"]): dict(item) for item in (listing or [])
+        }
 
     async def memory_files(self, agent_id: int) -> list[dict] | None:
         assert agent_id == AGENT_ID
@@ -67,16 +79,26 @@ class FakeClient:
         if conflict is not None:
             raise conflict
         self.uploaded.append({"path": path, "content": content, "base_version": base_version})
-        return {
+        fact = {
             "path": path,
             "version": base_version + 1,
             "sha256": sha256_of(content),
             "size": byte_size(content),
         }
+        self.server[path] = {**fact, "content": content}
+        return fact
+
+    async def delete_memory_file(self, agent_id: int, *, path: str) -> dict:
+        assert agent_id == AGENT_ID
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.deleted.append(path)
+        existed = self.server.pop(path, None) is not None
+        return {"path": path, "deleted": existed}
 
 
 class FakeRepo:
-    """内存版仓储：只实现用例用到的三个方法，语义与 SQL 实现一致。"""
+    """内存版仓储：只实现用例用到的方法，语义与 SQL 实现一致。"""
 
     def __init__(self, files: dict[str, MemoryFile] | None = None) -> None:
         self.files = dict(files or {})
@@ -94,6 +116,13 @@ class FakeRepo:
 
     async def memory_files_size(self, agent_id: int, *, exclude_path: str | None = None) -> int:
         return sum(f.size for p, f in self.files.items() if p != exclude_path)
+
+    async def delete_memory_file(self, agent_id: int, path: str) -> bool:
+        file = self.files.get(path)
+        if file is None or file.agent_id != agent_id:
+            return False
+        del self.files[path]
+        return True
 
     async def write_memory_file(
         self,
@@ -675,3 +704,249 @@ def test_agents_template_refresh_leaves_soul_and_memory_alone(
     assert (tmp_path / "SOUL.md").read_text(encoding="utf-8") == soul
     assert (tmp_path / "MEMORY.md").read_text(encoding="utf-8") == memory
     assert "## 记忆整理" in (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+
+
+# --------------------------------------------------- 删除传播（item 92 后续片）
+#
+# 背景：以前同步是「只增不删」——agent 把 `memory/x.md` 挪进 `memory/archive/`，
+# 下轮唤醒 `sync_from_server` 发现根路径缺文件又把原文写回，归档永远做不完。
+# 现在轮末把「meta 记过、本地已不存在」的路径推给服务端删除。
+
+
+class _BridgeClient:
+    """listener 的 client 接口接到服务端用例上：三处协同在同一条链路里跑。"""
+
+    def __init__(self, repo: FakeRepo) -> None:
+        self.repo = repo
+        self.deleted_calls: list[str] = []
+
+    async def memory_files(self, agent_id: int) -> list[dict] | None:
+        fact = await ListMemoryFiles(self.repo).execute(agent_id)
+        return list(fact["items"])
+
+    async def upload_memory_file(
+        self, agent_id: int, *, path: str, content: str, base_version: int
+    ) -> dict:
+        try:
+            return await WriteMemoryFile(self.repo).execute(
+                agent_id=agent_id, path=path, content=content, base_version=base_version
+            )
+        except Conflict as exc:
+            current = exc.detail.get("current") or {}
+            raise MemoryFileConflict(exc.message, current=current) from exc
+
+    async def delete_memory_file(self, agent_id: int, *, path: str) -> dict:
+        self.deleted_calls.append(path)
+        return await DeleteMemoryFile(self.repo).execute(agent_id=agent_id, path=path)
+
+
+async def test_delete_snapshot_use_case_is_idempotent() -> None:
+    repo = FakeRepo({"memory/a.md": _repo_file("memory/a.md", "A")})
+    first = await DeleteMemoryFile(repo).execute(agent_id=AGENT_ID, path="memory/a.md")
+    assert first == {"path": "memory/a.md", "deleted": True}
+    assert "memory/a.md" not in repo.files
+    assert repo.committed
+    second = await DeleteMemoryFile(repo).execute(agent_id=AGENT_ID, path="memory/a.md")
+    assert second["deleted"] is False
+
+
+async def test_delete_snapshot_rejects_invalid_path() -> None:
+    with pytest.raises(InvalidArgument):
+        await DeleteMemoryFile(FakeRepo()).execute(agent_id=AGENT_ID, path="../MEMORY.md")
+
+
+async def test_archive_move_propagates_deletion_and_next_sync_keeps_it_gone(
+    tmp_path: Path,
+) -> None:
+    """删本地 → 服务端行消失 → 下轮 sync 不再补回（端到端三处协同）。"""
+    repo = FakeRepo(
+        {
+            "MEMORY.md": _repo_file("MEMORY.md", "# 索引\n- [[candidates]]\n", 3),
+            "memory/candidates-2026-11-30.md": _repo_file(
+                "memory/candidates-2026-11-30.md", "# 候选\n31.7KB 的正文\n", 5
+            ),
+        }
+    )
+    client = _BridgeClient(repo)
+
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    await upload_to_server(client, AGENT_ID, tmp_path)
+    src = tmp_path / "memory/candidates-2026-11-30.md"
+    assert src.is_file()
+
+    # agent 归档：根路径挪进 memory/archive/
+    dst = tmp_path / "memory/archive/candidates-2026-11-30.md"
+    dst.parent.mkdir(parents=True)
+    src.rename(dst)
+
+    result = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert result.deleted == ["memory/candidates-2026-11-30.md"]
+    assert client.deleted_calls == ["memory/candidates-2026-11-30.md"]
+    assert "memory/candidates-2026-11-30.md" not in repo.files  # 服务端行真的没了
+    assert "memory/archive/candidates-2026-11-30.md" in repo.files  # 归档副本已上传
+
+    # 下一轮唤醒：服务端没有根路径了，不会再把 31.7KB 原文补回来
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert not src.exists()
+    assert dst.is_file()
+    meta = load_meta(tmp_path)
+    assert "memory/candidates-2026-11-30.md" not in meta["files"]
+
+
+async def test_plain_delete_also_propagates(tmp_path: Path) -> None:
+    repo = FakeRepo(
+        {
+            "MEMORY.md": _repo_file("MEMORY.md", "# 索引\n", 1),
+            "memory/old.md": _repo_file("memory/old.md", "旧结论\n", 2),
+        }
+    )
+    client = _BridgeClient(repo)
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    (tmp_path / "memory/old.md").unlink()
+
+    result = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert result.deleted == ["memory/old.md"]
+    assert "memory/old.md" not in repo.files
+
+
+async def test_new_server_file_not_yet_pulled_is_not_deleted(tmp_path: Path) -> None:
+    """竞态：服务端新文件还没下发（meta 里没有），本地缺它不是「删除」。"""
+    (tmp_path / "MEMORY.md").write_text("# 索引\n", encoding="utf-8")
+    client = FakeClient([_server_item("memory/new.md", "刚在别的机器写的\n", 1)])
+
+    result = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert result.deleted == []
+    assert client.deleted == []
+    assert "memory/new.md" in client.server
+
+
+async def test_deletion_skipped_when_local_memory_is_empty(tmp_path: Path) -> None:
+    """workdir 没挂载/换机器会扫空：一份本地记忆都没有时，不把服务端清空。"""
+    repo = FakeRepo(
+        {
+            "MEMORY.md": _repo_file("MEMORY.md", "# 索引\n", 1),
+            "memory/a.md": _repo_file("memory/a.md", "A\n", 1),
+        }
+    )
+    client = _BridgeClient(repo)
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    (tmp_path / "MEMORY.md").unlink()
+    (tmp_path / "memory/a.md").unlink()
+
+    result = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert result.deleted == []
+    assert client.deleted_calls == []
+    assert set(repo.files) == {"MEMORY.md", "memory/a.md"}
+
+
+async def test_deletion_skipped_when_memory_dir_missing(tmp_path: Path) -> None:
+    """`memory/` 整个目录不见了：分不清是挪走还是挂载丢了，不自动删。"""
+    repo = FakeRepo(
+        {
+            "MEMORY.md": _repo_file("MEMORY.md", "# 索引\n", 1),
+            "memory/a.md": _repo_file("memory/a.md", "A\n", 1),
+        }
+    )
+    client = _BridgeClient(repo)
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    (tmp_path / "memory/a.md").unlink()
+    (tmp_path / "memory").rmdir()
+
+    result = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert result.deleted == []
+    assert "memory/a.md" in repo.files
+
+
+async def test_deletion_skipped_when_local_file_exists_but_is_oversized(
+    tmp_path: Path,
+) -> None:
+    """本地文件还在（只是超限被扫描跳过）：不是删除，交给 agent 自己拆。"""
+    repo = FakeRepo(
+        {
+            "MEMORY.md": _repo_file("MEMORY.md", "# 索引\n", 1),
+            "memory/a.md": _repo_file("memory/a.md", "A\n", 1),
+        }
+    )
+    client = _BridgeClient(repo)
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    (tmp_path / "memory/a.md").write_bytes(b"x" * (MAX_MEMORY_FILE_BYTES + 1))
+
+    result = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert result.deleted == []
+    assert "memory/a.md" in repo.files
+    assert "memory/a.md" in result.oversized
+
+
+async def test_deletion_skipped_when_conflict_copy_still_present(tmp_path: Path) -> None:
+    """冲突没解除：服务端那份是对方的版本，不能按「本地删了」处理。"""
+    path = "memory/a.md"
+    (tmp_path / "MEMORY.md").write_text("# 索引\n", encoding="utf-8")
+    copy = tmp_path / server_copy_path(path)
+    copy.parent.mkdir(parents=True)
+    copy.write_text("服务端版本\n", encoding="utf-8")
+    save_meta(
+        tmp_path,
+        {
+            "version": 1,
+            "files": {path: {"version": 2, "sha256": "stale"}},
+            "conflicts": {
+                path: {
+                    "at": "2026-12-10T00:00:00+00:00",
+                    "server_version": 2,
+                    "local_sha": "stale",
+                    "server_copy": server_copy_path(path),
+                }
+            },
+            "templates": {},
+        },
+    )
+    client = FakeClient([_server_item(path, "服务端版本\n", 2)])
+
+    result = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert result.deleted == []
+    assert client.deleted == []
+    assert path in result.conflicts
+    assert path in load_meta(tmp_path)["files"]
+
+
+async def test_delete_failure_keeps_meta_and_retries_next_round(tmp_path: Path) -> None:
+    repo = FakeRepo(
+        {
+            "MEMORY.md": _repo_file("MEMORY.md", "# 索引\n", 1),
+            "memory/a.md": _repo_file("memory/a.md", "A\n", 1),
+        }
+    )
+    client = _BridgeClient(repo)
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    (tmp_path / "memory/a.md").unlink()
+    client.delete_memory_file = _boom  # type: ignore[method-assign]
+
+    result = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert result.deleted == []
+    assert "删除记忆快照" in result.error
+    assert "memory/a.md" in load_meta(tmp_path)["files"]  # meta 未动，下轮可重试
+
+    del client.delete_memory_file  # 恢复实例方法（回到类上的实现）
+    retried = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert retried.deleted == ["memory/a.md"]
+    assert "memory/a.md" not in repo.files
+
+
+async def _boom(agent_id: int, *, path: str) -> dict:
+    raise RuntimeError("server down")
+
+
+async def test_already_gone_server_row_is_idempotent(tmp_path: Path) -> None:
+    """服务端行已被别处删掉：`deleted=false` 仍算成功，meta 清掉、不再每轮重试。"""
+    listing = [_server_item("memory/a.md", "A\n", 1)]
+    client = FakeClient(listing)
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    # 本地还有别的记忆文件，避免落到「本地扫空」的保护分支
+    (tmp_path / "MEMORY.md").write_text("# 索引\n", encoding="utf-8")
+    client.server.pop("memory/a.md", None)
+    (tmp_path / "memory/a.md").unlink()
+
+    result = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert result.deleted == ["memory/a.md"]
+    assert result.error == ""
+    assert "memory/a.md" not in load_meta(tmp_path)["files"]

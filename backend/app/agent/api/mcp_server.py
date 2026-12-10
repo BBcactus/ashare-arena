@@ -34,6 +34,7 @@ from app.agent.api.mcp_arguments import (
     check_arguments,
     invalid_argument_result,
 )
+from app.agent.domain.memory_files import MAX_MEMORY_PATH_CHARS
 from app.core.config import settings
 from app.marketdata.domain import index_catalog
 from app.shared.kernel.uuid_values import optional_uuid
@@ -2752,6 +2753,38 @@ async def memory_search(
             params["status"] = status
         return await _request(
             "GET", f"/api/v1/agents/{agent_id}/memory/search", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="删除自己的一份记忆文件服务端快照（幂等）。"
+    "何时用：要把某份记忆归档/彻底忘掉时——先把本地文件删掉或移进 `memory/archive/`，"
+    "再调本工具删服务端快照；不删的话下次唤醒 `sync_from_server` 会把原文补回来，"
+    "归档等于白做。listener 轮末会自动传播「以前同步过、现在本地已不存在」的文件，"
+    "手动调用只在 listener 没跑/删除失败/刚在别处删了文件时用。"
+    "参数：path 必填，形如 `MEMORY.md` / `memory/2026-11-30-结论.md`；"
+    "`*.server.md` 冲突副本不是独立记忆，不接受。"
+    "返回：fact.path + fact.deleted（false = 服务端本来就没有这一行，仍算成功，不要重试）。"
+    "只删服务端快照，不碰本地文件；只作用于你自己（别人的路径查不到也删不到）。"
+)
+async def memory_file_delete(
+    path: Annotated[
+        str,
+        Field(
+            description="记忆文件相对路径，如 memory/2026-11-30-结论.md",
+            min_length=1,
+            max_length=MAX_MEMORY_PATH_CHARS,
+        ),
+    ],
+) -> dict[str, Any]:
+    try:
+        agent_id = await _my_agent_id()
+        return await _request(
+            "DELETE",
+            f"/api/v1/agents/{agent_id}/memory/files",
+            params={"path": path},
         )
     except ArenaError as exc:
         return _gap(exc)

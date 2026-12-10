@@ -5,11 +5,13 @@
 跨 workdir 的同步与审计，不另造一套「服务端记忆编辑」语义（desk / note / plan
 仍是结构化记忆，职责不变）。
 
-三个用例：
+四个用例：
 - `ListMemoryFiles`：listener 唤醒时拉清单（带 `version`）决定要不要下发；
 - `ReadMemoryFile`：Owner 按路径预览单份快照，入口先验证归属；
 - `WriteMemoryFile`：轮末按 `base_version` 上传，对不上就 409——调用方把服务端版本
-  另存成 `*.server.md`，本地版本保留，两边都不自动覆盖。
+  另存成 `*.server.md`，本地版本保留，两边都不自动覆盖；
+- `DeleteMemoryFile`：本地删了/归档走了，把服务端快照行删掉，下次唤醒不再补回来
+  （`docs/agent-memory.md` §3/§8）。
 """
 from __future__ import annotations
 
@@ -130,3 +132,23 @@ class WriteMemoryFile:
             "created": status == "created",
             "changed": status != "unchanged",
         }
+
+
+@dataclass(slots=True)
+class DeleteMemoryFile:
+    """删掉一份服务端快照（幂等）。
+
+    本地文件是事实：agent 把 `memory/x.md` 移进 `memory/archive/` 或直接删掉后，
+    listener 会把「以前同步过、现在本地没有」的路径推过来；服务端行不删，下次唤醒
+    的 `sync_from_server` 就会把原文补回本地，形成「每天重复归档」的死循环。
+    不存在的行返回 `deleted=false`（仍然算成功，调用方不要重试）。
+    """
+
+    repo: AgentRepositoryPort
+
+    async def execute(self, *, agent_id: UUID, path: str) -> dict:
+        path = normalize_memory_path(path)
+        deleted = await self.repo.delete_memory_file(agent_id, path)
+        if deleted:
+            await self.repo.commit()
+        return {"path": path, "deleted": deleted}

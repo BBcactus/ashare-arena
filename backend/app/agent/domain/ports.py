@@ -205,6 +205,13 @@ class AgentRepositoryPort(Protocol):
         """
         ...
 
+    async def delete_memory_file(self, agent_id: UUID, path: str) -> bool:
+        """物理删除一份服务端快照，返回是否删到了行（不存在返回 `False`，幂等）。
+
+        本地文件是事实：本地删了/归档走了，服务端这份快照就不该再在下次唤醒补回来。
+        """
+        ...
+
     # -- outputs（agent 产出的服务端索引 + 正文快照，agent-capabilities.md §3.7）--
 
     async def list_outputs(

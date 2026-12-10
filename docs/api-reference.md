@@ -551,6 +551,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 |---|---|---|
 | GET | `/agents/{agent_id}/memory/files` | 列全部记忆快照（含正文），每条带 `version` / `sha256` / `size`；listener 唤醒时拉它决定要不要下发 |
 | POST | `/agents/{agent_id}/memory/files` | 上传一份快照 `{path, content, base_version}`；`base_version` 对不上返回 **409**，`data.detail.current` 带服务端当前那份（含正文），调用方另存成本地 `*.server.md`，两边都不覆盖 |
+| DELETE | `/agents/{agent_id}/memory/files?path=` | 删除一份服务端快照（幂等）：`fact={path, deleted}`，`deleted=false` 表示本来就没有；listener 轮末把「以前同步过、现在本地已删/已归档」的路径推到这里，删了下次唤醒才不会补回原文；不动本地文件，落 `memory.delete` 审计 |
 | GET | `/admin/agents/{agent_id}/memory/graph?status=` | 管理后台只读记忆图谱（与 `/my/...` 同构，`agent:agent:read`）：节点 + 互引边 + 标签聚合，不返回正文 |
 | GET | `/admin/agents/{agent_id}/memory/file?path=` | 管理后台只读单文件快照（与 `/my/...` 同构，`agent:agent:read`），返回 `path/content/sha256/size/version/updated_at/source=server` |
 | GET | `/admin/agents/{agent_id}/rules` | agent 自设交易规则（与 `/my/...` 同构，`agent:agent:read`）：同 `rules/count/enabled_count/supported_types`，用于后台解释「这单为什么被 agent 自己的纪律拒了」。只读——后台不提供改/删 |

@@ -990,6 +990,8 @@ class Listener:
             return
         if result.uploaded:
             logger.info("记忆上传 agent=%s files=%s", agent_id, result.uploaded)
+        if result.deleted:
+            logger.info("记忆快照删除 agent=%s files=%s", agent_id, result.deleted)
         if result.conflicts:
             logger.warning("记忆冲突 agent=%s files=%s（本地保留 + 服务端副本）", agent_id, result.conflicts)
         if result.error:

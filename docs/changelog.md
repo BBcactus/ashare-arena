@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：记忆文件删除传播——删本地/归档不再被服务端补回（2026-12-11）
+
+- **背景**：记忆文件同步是「只增不删」——`sync_from_server` 只在「服务端有、本地缺失」时把快照写回，轮末 `upload_to_server` 没有删除通道。agent 把 `memory/candidates-2026-11-30.md` 挪进 `memory/archive/` 后，下一轮唤醒发现根路径副本缺失，又把 31.7KB 原文原子写回，于是每天重复归档、永远删不掉（临时 workaround 是把根路径改成 598B 指针文件，文件名本身消不掉）。
+- **服务端**：`AgentRepositoryPort` 新增 `delete_memory_file(agent_id, path) -> bool`；`SqlAgentRepository` 用 `DELETE ... RETURNING path` 物理删行（表无软删列），重复删返回 `False`；用例 `DeleteMemoryFile` 走 `normalize_memory_path` + 提交；新增 `DELETE /agents/{agent_id}/memory/files?path=`（`_require_own_agent`，幂等，`fact={path,deleted}`），落 `memory.delete` 审计（`shared/audit/actions.py`）。
+- **listener**：`upload_to_server` 末尾新增 `_propagate_deletions`——对 `.arena-meta.json` 记过、本轮 `scan_local_memory` 没有、路径本身也不存在的项，逐条调服务端 DELETE 并清 meta；`MemorySyncResult` 加 `deleted`，`MemoryFileClient` Protocol 加删除方法，`daemon._flush_memory` 记 info 日志。`__version__` 1.2.18 → 1.2.19。
+- **防误删**：本地一份记忆都没扫到（workdir 未挂载/换机器）、`memory/` 整目录消失、路径本身仍在（超限文件/目录/链接都算「还在」）、冲突副本还在、删除请求失败（保留 meta 下轮重试）——都不算删除；「移进 `memory/archive/`」因为根路径已不存在，正常识别为对原路径的删除。**不**把「本轮刚被补回」的路径排除：补回已原子落盘，之后 agent 再删就是它的真实意图，排除反而造成「补回→归档→补回」死循环。
+- **MCP**：新增第 46 个工具 `memory_file_delete(path)`（REST 转 DELETE），agent 归档后可显式清掉服务端快照，不再需要指针 workaround；工具总数 95 → 96（账户 server 合计 98）。
+- **文档**：`docs/agent-memory.md` §3/§4/§8 与时序图改写（§8「删除没有传播」缺口关闭，留下「整目录消失需显式删」边界）、`docs/mcp-tools.md`（工具表插 46、编号 46..95 顺延 +1、交易日历改编号 91、§八 自省 5→6 / 总数 95→96 / 合计 97→98、§七点五 90→96）、`docs/api-reference.md` 加 DELETE 路由行。
+- **验证**（2026-12-11，本 worktree；venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`，`DATABASE_URL` 指向 `ashare_arena_test`）：全量 `pytest tests -q -m "not env_data"` → **6392 passed / 46 skipped / 32 deselected / 0 failed**（141s）；`tests/test_memory_files.py` **68 passed**（新增 11 条：archive 移动端到端、直接删除传播、未拉取的新服务端文件不删、本地全空跳过、`memory/` 目录消失跳过、超限文件不删、冲突副本在跳过、删除失败保留 meta 重试、服务端已删的幂等、use case 幂等/非法路径）；新增真库契约 `tests/test_memory_delete_db.py` **2 passed**（`DELETE ... RETURNING` 真删行 + 幂等 + 用例提交）；`test_mcp_tools_inventory.py` **173 passed**；`test_skill_package.py` **17 passed**（`references/memory-flow.md` 仍 ≤10KB）；`ruff check` 改动文件 → `All checks passed!`；`check_docs.py` → 0 error / 0 warning；mypy 改动 6 模块 143 → 143（HEAD 基线 143，新增的 `Result.rowcount` attr-defined 已改 RETURNING 消除）；listener 版本 bump 门禁绿。
+- **残余（不做）**：不清理存量服务端脏数据（真实 agent 的指针文件/重复快照需 owner/管理员手动删）；旧 listener（<1.2.19）不兜底，删除只在两端都升级后传播。
+
 ### ✅ 已落地：PR #304 两路评审 P2 收口——配额原子化 / 房间事件可见性 / APP_ENV fail-closed（item 92 补丁，2026-12-10）
 
 - **背景**：两路独立评审（正确性 + 对抗）均 P0/P1=0，但对抗评审用真 app 复现了 3 条 P2：①每日 3 条 `agent.self_trigger` 与 120/min 来源限流都是 check-then-insert，10 并发建 10 条；②`room.message`/`room.mention`/`room.digest` 的 `subject_type=room` 且 payload 无 `agent_id`，任何 agent 列表+详情可读别人房间全文（存量）；③`APP_ENV` 缺省按 dev 处理，生产漏配即静默关闭启动门禁（fail-open）。

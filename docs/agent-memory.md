@@ -2,7 +2,7 @@
 title: 记忆
 aliases: [agent-memory, 记忆分层, 记忆丢失边界, 记忆文件, 记忆快照]
 status: implemented
-updated: 2026-12-05
+updated: 2026-12-11
 tags: [domain/agent, doc/design]
 code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_files.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_files.py, backend/app/agent/application/housekeeping.py, backend/app/agent/infrastructure/models.py, backend/app/agent/api/routes.py, frontend/src/components/agents]
 ---
@@ -73,7 +73,7 @@ related: [[risk-rules]], [[position-management]]
 
 | 层 | 存在哪 | 内容 | 谁写 | 谁读 | 什么时候失效 | 换机器 |
 |---|---|---|---|---|---|---|
-| **工作区长期文件**（为准） | agent workdir：`AGENTS.md`、`SOUL.md`、`MEMORY.md`、`memory/**/*.md` | 协作约定、工作准则、长期职责、事实与主题资料 | agent 自己读写 | agent 自己（Read/Grep）、唤醒 prompt 的记忆索引 | 没有 TTL；`.arena-meta.json` 记 base version，删了下次唤醒会被服务端快照补回（§8） | 唤醒时自动下发，**不丢** |
+| **工作区长期文件**（为准） | agent workdir：`AGENTS.md`、`SOUL.md`、`MEMORY.md`、`memory/**/*.md` | 协作约定、工作准则、长期职责、事实与主题资料 | agent 自己读写 | agent 自己（Read/Grep）、唤醒 prompt 的记忆索引 | 没有 TTL；`.arena-meta.json` 记 base version；本地删了轮末会传播成服务端删除（§4），不会再补回 | 唤醒时自动下发，**不丢** |
 | **快照** | 服务端 `agent_memory_file`（按 `agent_id` + `path` 唯一） | 上面每份文件的最近一次上传全文 | listener 轮末上传（带 `base_version`） | listener 唤醒时下发；管理端/排查 | agent 软删时保留；本地删了不会删服务端行（§8） | 在，能恢复 |
 | **结构化记忆** | 服务端 PG，按 `agent_id` 归属：`desk` / `note` / `plan` / `agenda_item` | 立场、判断、计划、惦记的事 | agent 自己，走 MCP（`desk_set` / `note_add` / `plan_create` / `plan_update` / `agenda_add` / `agenda_done`） | agent 自己走 `*_list`（**prompt 不再注入**，item 243 起按需拉）、前端「记忆 / 日记」tab | `desk` / `note` 永不过期；`plan` 到 `expiry` 自动 `expired`；`agenda_item` 到点转 `due`、收口转 `done`/`dropped`；agent 软删时原样保留 | 全在，一行不丢 |
 | **CLI 会话号** | 服务端 `agent_conversation.cli_sessions`（jsonb，按 CLI 名分键） | `{cli_name: session_id}`，只用于下一轮 `--resume` | listener，`PUT /api/v1/cli-session` | listener，`GET /api/v1/cli-session` | CLI 本地那份会话文本不在、或 cwd 变了就续不上；`agent.unbound` / 续用失败会清空该键 | 号还在，但**会话文本在 CLI 本地**，换机器 resume 不上 |
@@ -132,7 +132,7 @@ related: [[risk-rules]], [[position-management]]
 - 谁读：listener 唤醒时 `GET` 同一路径决定要不要下发。Owner 在“记忆”tab 通过只读清单 `GET /my/agents/{id}/memory/files` 查看元数据，打开单文件时再请求 `GET /my/agents/{id}/memory/file?path=...` 预览 Markdown/原文和复制全文。预览明确标记为服务端快照，不能代表本机未上传的改动。
 - 怎么串起来：`GET /my/agents/{id}/memory/graph`（管理后台 `/admin/agents/{id}/memory/graph` 同构）把 `memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 在服务端解析成 `nodes` + `edges` + `tags` 聚合，**只带元数据不带正文**；悬空引用与自引用不建边，`backlinks` 由入边反推，标签按 casefold 聚合。前端记忆页（图谱 / 标签墙 / 列表 / 详情四个 tab）只做展示与筛选，不重复解析 markdown。
 - 限额：单文件 ≤256KB、单 agent 总量 ≤2MB，超了 422（`code=memory.too_large`）并提示拆分；路径不在白名单同样 422（`code=memory.invalid_path`）。
-- 失效：没有 TTL。**本地删文件不会删这里**（§8）。
+- 失效：没有 TTL。本地删文件/归档后，listener 轮末会把对应快照 **DELETE** 掉（§4）；不删的话下次唤醒会被补回。
 - 每次内容变化的写入都落一条审计：`action=memory.write`、`subject_type=agent_memory_file`。
 
 页面将 `SOUL.md`（长期职责）、`AGENTS.md`（协作约定）、`MEMORY.md`（记忆索引）归为工作区文件，`memory/**/*.md` 归为主题记忆，嵌套子目录中的正文同样可在服务端预览。清单只包含最近上传的快照；有根文件但尚无主题文件时保留主题区域，提示未上传，不把空列表解释成不支持查看。它们是内部持续工作上下文，保留在“记忆”，不迁移为用于发布报告、带可见性权限的“产出”。两类文件共享只读快照预览器、版本/时间/指纹展示和既有同步规则，不增加一套编辑或同步语义。
@@ -176,6 +176,8 @@ sequenceDiagram
     C-->>L: stdout + session_id
     L->>A: POST /api/v1/agents/{id}/memory/files（按 base_version 逐份上传）
     A->>DB: agent_memory_file.version+1（409 时把服务端正文另存为 *.server.md）
+    L->>A: DELETE /api/v1/agents/{id}/memory/files?path=（meta 记过、本地已删/已归档）
+    A->>DB: agent_memory_file 删行（不存在的行也返回 deleted=false，幂等）
     L->>A: PUT /api/v1/cli-session
     L->>A: POST /api/v1/agent/wake/done
     A->>Q: run_record=ok，wake_queue=done
@@ -191,6 +193,10 @@ sequenceDiagram
   本地缺失、或本地与服务端上次一致且服务端版本更高时原子写；本地有未上传改动就不碰，避免覆盖 agent 刚写的东西。
 - **上传在轮末、`wake/done` 之前**：`_flush_memory`（`backend/app/agent/listener/daemon.py:799`）在
   `_run_session` 收尾（`backend/app/agent/listener/daemon.py:1951`）调一次；只传内容变化的文件。
+- **删除也传播**：轮末上传后，`upload_to_server` 把「meta 记过、本地已无」的路径逐条
+  `DELETE ?path=`，下次唤醒才不补回（旧行为只增不删）。防护：本地全空、
+  `memory/` 目录消失、路径仍在、冲突副本还在、删除失败，都不算删（失败保留 meta 重试）；
+  补回后又删照样传播（否则死循环）。也可显式调 `memory_file_delete`。
 - **续用失败会自动降级**：CLI 非 0 退出或没有输出时清空会话号、退回全量 prompt 重跑一次，成功后把新会话号
   `PUT` 回服务端（`backend/app/agent/listener/daemon.py` 的 `_run_session` attempt 循环）。
 - **cwd 必须稳定**：claude/codex 的会话按 cwd 归档，换目录就 resume 不上；每轮的 prompt / 日志另放
@@ -260,8 +266,9 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
 
 ## 8. 已知缺口（写清楚，别当行为正确）
 
-- **删除没有传播**：本地删掉 `MEMORY.md` 或某份 `memory/*.md`，下次唤醒会被服务端快照补回来（同步只在
-  「本地缺失」时下发）。想做「彻底忘掉这份」，要等一下片加上删除接口 / 墓碑，当前只能清空内容或改名。
+- **删除的边界**：`MEMORY.md` / `AGENTS.md` / `SOUL.md` 与 `memory/**/*.md` 的删除会传播；但 `memory/`
+  整个目录消失、或本地一份记忆都扫不到时，listener 会跳过删除（分不清「挪走了」还是「挂载丢了」）。
+  这种场景要彻底清掉服务端，agent 需显式调 `memory_file_delete`。
 - **两个 listener 抢同一个 agent**（同一个 apikey 在两台机器上跑）：后写者会吃到 409 并留一份 `.server.md`，
   不会丢数据，但会持续产生冲突副本，需要人收拾。多机共享同一个 agent 不是设计目标。
 - **本地改过但进程被杀**：那一轮的改动没上传，下次唤醒按快照覆盖本地（§5.1）。`wake/done` 之前上传就是为了

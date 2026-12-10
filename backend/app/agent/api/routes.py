@@ -35,7 +35,11 @@ from app.agent.application.chat import (
     SendDirective,
 )
 from app.agent.application.content_guard import ensure_plain_text
-from app.agent.application.memory_files import ListMemoryFiles, WriteMemoryFile
+from app.agent.application.memory_files import (
+    DeleteMemoryFile,
+    ListMemoryFiles,
+    WriteMemoryFile,
+)
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.outputs import (
     DEFAULT_OUTPUT_LIMIT,
@@ -1217,7 +1221,8 @@ async def remove_watchlist(
 #
 # 本地文件为准、服务端存快照（`docs/agent-memory.md` §3）。listener 唤醒时 GET 清单
 # 按 version 下发，轮末 POST 带 `base_version` 上传；对不上就 409，调用方把服务端
-# 版本另存成 `*.server.md`，本地版本保留——两边都不自动覆盖。
+# 版本另存成 `*.server.md`，本地版本保留——两边都不自动覆盖。本地删掉/归档走的文件，
+# 轮末 DELETE 把服务端快照行删掉，否则下次唤醒会补回来。
 
 
 class MemoryFileBody(BaseModel):
@@ -1312,6 +1317,38 @@ async def write_memory_file(
         )
         await session.commit()
     return ok(fact=fact, evidence="agent_memory_file 已快照（本地文件未受影响）")
+
+
+@router.delete("/agents/{agent_id}/memory/files")
+async def delete_memory_file(
+    agent_id: UUID,
+    identity: AgentIdentityDep,
+    path: Annotated[str, Query(min_length=1, max_length=MAX_MEMORY_PATH_CHARS)],
+):
+    """删除一份服务端快照（幂等）。
+
+    listener 轮末把「以前同步过、现在本地已删/已归档」的路径推过来；删了之后下次唤醒
+    的 `sync_from_server` 不会再把原文补回本地。`deleted=false` 表示服务端本来就没有。
+    """
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        fact = await DeleteMemoryFile(SqlAgentRepository(session)).execute(
+            agent_id=agent_id, path=path
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="memory.delete",
+                subject_type="agent_memory_file",
+                subject_id=fact["path"],
+                result="success",
+                detail={"path": fact["path"], "deleted": fact["deleted"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_memory_file 快照已删除（本地文件未受影响）")
 
 
 # -------------------------------------------------------------- outputs

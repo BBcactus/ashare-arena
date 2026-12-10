@@ -743,6 +743,23 @@ class SqlAgentRepository:
         await self.session.flush()
         return _memory_file(row), "updated"
 
+    async def delete_memory_file(self, agent_id: UUID, path: str) -> bool:
+        """物理删行（表里没有软删列，快照删掉就是删掉）；重复删返回 `False`。
+
+        用 `DELETE ... RETURNING` 判「删没删到」：比先查后删少一次竞态，也不依赖
+        `rowcount` 在 `Result` 上的类型。
+        """
+        deleted = (
+            await self.session.execute(
+                delete(MemoryFileRow)
+                .where(
+                    MemoryFileRow.agent_id == agent_id, MemoryFileRow.path == path
+                )
+                .returning(MemoryFileRow.path)
+            )
+        ).scalar_one_or_none()
+        return deleted is not None
+
     # -- outputs ----------------------------------------------------------
 
     async def list_outputs(
