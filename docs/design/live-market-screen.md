@@ -182,7 +182,7 @@ HAVING count(*) = 20                                   -- 挡掉上市不足 20 
 | as_of | 逐页 `f124` → `timestamptz`；缺失才回落采集时刻，并记 gap | `parse_valuation_row` 同口径 |
 | 重试 | 页级失败按 `retry_delays`（默认 5s/30s/2min）重试；一轮零成功提前收手；失败页数进 `failed_batches`，整批拿不到抛 `DataUnavailable` | `get_live_screen_quotes` |
 
-**`f5`/`f10` 结论（S0 实测已确认）**：同一 clist 页里同时返回。2026-12-11 生产同款传输实测 100 只抽样（79 只有价）f5/f10 非空率均 100%，`f6/(f5×100×price)` 落在 0.965–1.020，手→股换算正确。**注意**：clist 与 ulist 一样会被「坏 CDN 边缘」断连，生产必须走 `PinnedNetworkBackend`（`container.py` 装配）；`scripts/probe_screen_live.py` 自己建裸 client 且 `install_edge=False`，在该环境下会整段失败，不能据此判断端点不可用。
+**`f5`/`f10` 结论（S0 实测已确认）**：同一 clist 页里同时返回。2026-12-11 生产同款传输实测 100 只抽样（79 只有价）f5/f10 非空率均 100%，`f6/(f5×100×price)` 落在 0.965–1.020，手→股换算正确。**注意**：clist 与 ulist 一样会被「坏 CDN 边缘」断连，生产必须走 `PinnedNetworkBackend`（`container.py` 装配）；`scripts/probe_screen_live.py` 已在 2026-12-11 改为 `install_edge=True`（脚本跑默认 asyncio 循环，socket 补丁生效），裸 DNS 直连的断连不再被误判成端点不可用。
 
 ### 4.3 新适配器与用例形状（不动现有集合）
 

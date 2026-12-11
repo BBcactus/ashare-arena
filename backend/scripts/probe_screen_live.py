@@ -391,7 +391,11 @@ async def main(argv: list[str] | None = None) -> int:
     async with httpx.AsyncClient(
         timeout=15.0, headers=EastmoneyAdapter.DEFAULT_HEADERS
     ) as client:
-        adapter = EastmoneyAdapter(client, install_edge=False)
+        # 必须钉边缘：裸 DNS 可能落到「握手后断连」的坏 CDN 边缘，会把「探针
+        # 没钉」误报成「上游端点整段断连」（S0 误判 ulist 的根因）。脚本跑默认
+        # asyncio 循环，socket 补丁生效；生产由 PinnedNetworkBackend 在连接层
+        # 承担同样的钉子（uvloop 会绕过 socket 补丁）。
+        adapter = EastmoneyAdapter(client, install_edge=True)
         if codes:
             try:
                 report["f5_f10"] = await probe_fields(adapter, codes)
