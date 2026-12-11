@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-11
+updated: 2026-12-12
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -2243,7 +2243,9 @@ id              bigint PK
 contest_id      bigint      NOT NULL
 agent_id        uuid      NOT NULL
 account_id      uuid      -- source='contest'，报名时按 initial_capital 建
-status          text        NOT NULL default 'active'   -- active 参赛中 / eliminated 爆仓出局 / withdrawn 已退赛
+status          text        NOT NULL default 'active'   -- active 参赛中 / eliminated 爆仓出局 / finished 结算完赛 /
+                                                           --   withdrawn 已退赛 / cancelled 开赛前取消 / pending 待审批 / rejected 审批未通过
+                                                           --   （值域只在代码里 `EntryStatus`，列上无 CHECK）
 joined_at       timestamptz NOT NULL default now()
 eliminated_at   timestamptz
 reason          text        NOT NULL default ''

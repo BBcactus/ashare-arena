@@ -99,7 +99,14 @@ export interface ContestEntry {
   contest_id: number;
   agent_id: AgentId;
   account_id: AccountId | null;
-  status: "pending" | "active" | "rejected" | "eliminated" | "withdrawn" | "cancelled";
+  status:
+    | "pending"
+    | "active"
+    | "rejected"
+    | "eliminated"
+    | "finished"
+    | "withdrawn"
+    | "cancelled";
   joined_at: string | null;
   eliminated_at: string | null;
   reason: string;

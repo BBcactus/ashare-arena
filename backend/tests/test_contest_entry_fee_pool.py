@@ -484,10 +484,10 @@ async def test_join_charges_fee_from_pool_not_contest_account(seeded: Seeded) ->
         # 池子扣掉「初始资金 + 报名费」，可用归零；总额同减，自检不变式
         # `total - available == Σ 未归档账户 initial_capital` 仍成立
         assert await _pool_state(seeded.owner_principal_id) == (INITIAL, Decimal("0.00"))
-        # 两笔本金流水：分配 initial、报名费 fee
+        # 两笔本金流水：先扣报名费、再分配 initial（审计 P2-02 调序：扣费在动本金之前）
         assert await _transfers(seeded.owner_principal_id) == [
-            ("allocate", INITIAL, f"contest:{contest_id}:capital"),
             ("fee", FEE, f"contest:{contest_id}:entry"),
+            ("allocate", INITIAL, f"contest:{contest_id}:capital"),
         ]
     finally:
         await _drop([contest_id], None)
@@ -548,8 +548,8 @@ async def test_cancel_entry_before_start_returns_fee_and_capital_to_pool(
         assert await _account_archived(contest_id) is not None
         assert await _bindings((await _entry(contest_id))[1]) == 0
         assert await _transfers(seeded.owner_principal_id) == [
-            ("allocate", INITIAL, f"contest:{contest_id}:capital"),
             ("fee", FEE, f"contest:{contest_id}:entry"),
+            ("allocate", INITIAL, f"contest:{contest_id}:capital"),
             ("refund", FEE, f"contest:{contest_id}:entry:refund"),
             ("refund", INITIAL, "归档退回本金池"),
         ]
@@ -582,8 +582,8 @@ async def test_cancel_entry_twice_does_not_double_refund(seeded: Seeded) -> None
         assert released is not None
         assert released.refunded == Decimal("0.00")
         assert [row[0] for row in await _transfers(seeded.owner_principal_id)] == [
-            "allocate",
             "fee",
+            "allocate",
             "refund",
             "refund",
         ]
@@ -629,8 +629,8 @@ async def test_withdraw_after_start_returns_market_value_and_keeps_fee(
         )
         assert await _account_archived(contest_id) is not None
         assert [row[0] for row in await _transfers(seeded.owner_principal_id)] == [
-            "allocate",
             "fee",
+            "allocate",
             "refund",
         ]
         assert (await _entry(contest_id))[0] == EntryStatus.WITHDRAWN.value
@@ -756,8 +756,8 @@ async def test_cancel_contest_releases_account_of_withdrawn_entry(seeded: Seeded
         assert await _bindings(account_id) == 0
         assert await _pool_state(seeded.owner_principal_id) == (POOL - FEE, INITIAL)
         assert [row[0] for row in await _transfers(seeded.owner_principal_id)] == [
-            "allocate",
             "fee",
+            "allocate",
             "refund",
         ]
         # 报名状态保持 withdrawn，不被整场取消覆盖成 cancelled

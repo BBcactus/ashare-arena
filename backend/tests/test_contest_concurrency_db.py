@@ -268,7 +268,8 @@ async def test_join_lock_blocks_settle_until_commit_and_settle_sees_entry(
         # 结算看到了已提交的报名：按冻结快照发奖，而不是空赛结算。
         assert [item["agent_id"] for item in result["paid"]] == [seeded.agent_id]
         entries = await _entries(contest_id)
-        assert entries[seeded.agent_id][0] == "active"
+        # 结算看到了这条报名并发奖；赛后报名置 finished 终态（审计 P2-11），不是 active。
+        assert entries[seeded.agent_id][0] == "finished"
         assert await _contest_status(contest_id) == "finished"
     finally:
         await _drop([contest_id], seeded)

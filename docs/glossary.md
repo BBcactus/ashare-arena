@@ -2,7 +2,7 @@
 title: 术语表
 aliases: [Glossary, 术语]
 status: stable
-updated: 2026-12-11
+updated: 2026-12-12
 tags: [doc/reference, domain/shared]
 code_anchor: []
 ---
@@ -104,7 +104,7 @@ code_anchor: []
 | **Plan** | 一等公民交易计划（plan_id/thesis/evidence/triggers/sizing/stop/invalidations/expiry/status），状态机 `draft→active→triggered→executed→closed`，否决触发 `plan.invalidated` |
 | **mandate** | **资金账户**的授权字段（仓位上限 / 日亏熔断 / 每日笔数），比例基数一律是账户权益；同一 agent 多账户各自一份，下单读**下单账户**的 `rules.mandate`。`agent.mandate` 四列只是开户模板，运行时不读（仅在该 agent 无任何账户绑定时回退）；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
 | **板块权限** | 资金账户的 `rules.allowed_boards`（`main/gem/star/bse`）：允许**买入**的板块，默认 `{main}`，**未配按主板 fail-closed**（不回退全放开）；卖出永远放行，越权拒单 `risk.mandate.board` |
-| **赛制账户规则（contest account_rules）** | 比赛里的 `contest.params.account_rules` 块：字段与资金账户 `rules` **完全同构**（`mandate` 四档 / `allowed_boards` / `allowed_playbooks` / `forbidden`），校验复用 `AccountRules`（`backend/app/competition/domain/contest_params.py`）。报名建比赛账户时**整块快照**成该账户的 `rules`，之后各账户互不影响；已有报名后禁止再改（`409 contest.has_entries`）。旧平铺键（`allow_boards` / `forbidden` / 四档）只是兼容镜像：读时自动升级，写时统一落新结构 |
+| **赛制账户规则（contest account_rules）** | 比赛里的 `contest.params.account_rules` 块：字段与资金账户 `rules` **完全同构**（`mandate` 四档 / `allowed_boards` / `allowed_playbooks` / `forbidden`），校验复用 `AccountRules`（`backend/app/competition/domain/contest_params.py`）。报名建比赛账户时**整块快照**成该账户的 `rules`，之后各账户互不影响；已有报名后禁止再改（`409 contest.has_entries`）。旧平铺键（`allow_boards` / `allowed_playbooks` / `forbidden` / 四档）只是兼容镜像：读时自动升级，写时统一落新结构；建赛/改赛只认白名单键（未知顶层键 422 `contest.params_unknown`，评审 P3-5） |
 | **打法白名单** | 资金账户的 `rules.allowed_playbooks`（playbook key 数组）：空数组 = 不限；非空时下单与绑定主打法/附加打法都必须命中，越权拒单 `risk.mandate.playbook`。`rules.forbidden` 是同口径的黑名单 |
 | **账户主打法** | 资金账户的 `playbook_id`（item 275 D2）：该账户下单与 prompt 使用的打法；为空回退 **agent 主打法**（`agent.playbook_id`）。与**打法白名单**冲突时以白名单为准——设置时必须在名单内，存量被收紧后下单拒 `risk.mandate.playbook` 但不自动清空 |
 | **生效打法（effective playbook）** | 某账户此刻**真正生效**的主打法与来源，唯一解析 `effective_playbook_fields`（`backend/app/trading/application/portfolio.py:75-97`）：账户 `playbook_id` 非空 → 来源 `account`（打法行已删时 `playbook_key=null`，来源仍是 `account`）；否则 agent 有可解析主打法 → `agent_fallback`；两者都无 → `playbook_id` / `playbook_key` / `playbook_source` 全 `null`。`playbook_source` 只有 `account` / `agent_fallback` / `null` 三取值，`/my/accounts`（列表与详情）、`/portfolio/account(s)`、`agent_whoami.account_playbook` 共用这一口径；读路径不抛错（悬空由**下单闸门** fail-closed 拒单） |

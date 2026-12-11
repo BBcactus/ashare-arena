@@ -576,8 +576,10 @@ async def test_retry_after_failed_entry_charges_fee_again(seeded_fee: Seeded) ->
         prize_pool = await _contest_prize_pool(contest_id)
         assert prize_pool == FEE
         rows = await _transfers(seeded.owner_principal_id)
-        assert [row[0] for row in rows] == ["allocate", "fee", "refund", "fee"]
-        assert [row[1] for row in rows] == [INITIAL, FEE, FEE, FEE]
+        # 顺序：先扣费、再注资（审计 P2-02 调序）；entry 写失败退报名费；
+        # 重试只补扣报名费（注资按账户幂等命中，不重复动钱）。
+        assert [row[0] for row in rows] == ["fee", "allocate", "refund", "fee"]
+        assert [row[1] for row in rows] == [FEE, INITIAL, FEE, FEE]
         # 流水净额（fee − refund）必须等于奖金池：不能出现「钱退了、奖金池还在」。
         net = sum(
             row[1] if row[0] == "fee" else -row[1] if row[0] == "refund" else Decimal(0)

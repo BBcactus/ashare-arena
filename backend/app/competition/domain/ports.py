@@ -221,6 +221,10 @@ class TradingAccountPort(Protocol):
         `rules_spec` 是赛制派生的账户规则（四档 / 板块 / 禁买），建户时落成快照。
         `name` 是建议的显示名（item 378 的 `{赛事名}·{起}-{止}`）；adapter 在同 agent
         同赛事重复建户时自行补「第N期」后缀，实现方不得覆盖已有账户的名字。
+
+        (contest, agent) 只允许**一行**比赛账户（`uq_capital_account_contest_agent` 含已归档
+        行）：账户已被收口归档时不再新建，抛 `contest.account_archived`（409），不把唯一索引
+        冲突以 500 的形式抛给调用方（评审 P2-A）。
         """
         ...
 
@@ -238,13 +242,20 @@ class TradingAccountPort(Protocol):
         breakdown: str = "",
         initial_capital: Decimal | None = None,
         entry_fee: Decimal | None = None,
+        contest_id: int | None = None,
+        agent_id: UUID | None = None,
     ) -> None:
-        """校验用户本金池可用 ≥ required，不足抛 `contest.insufficient_funds`。
+        """校验用户本金池可用 ≥ 本次报名**还需要**的资金，不足抛 `contest.insufficient_funds`。
 
-        `required` 的口径是「初始资金 + 报名费」——报名一次性把钱从池子扣走：
+        首次报名的口径是「初始资金 + 报名费」——报名一次性把钱从池子扣走：
         `initial_capital` 分配进比赛账户、`entry_fee` 直接进奖金池。
         `breakdown` / `initial_capital` / `entry_fee` 只用于把两者金额写进错误提示
         与 `detail`（用户要知道差的是哪一项）。
+
+        给了 `contest_id` + `agent_id` 时按**重试**验资（评审 P2-D）：已经注进本场
+        比赛账户的本金、已经净扣的报名费不再要求用户重复出资，只验差额——否则
+        entry 写失败后的重试会被二次验资挡死（本金锁在同一 (contest, agent) 账户里，
+        再验一遍等于要求用户拿两份初始资金）。
         """
 
     async def allocate_capital(
