@@ -19,6 +19,11 @@ code_anchor: []
 - **auto_level 退役展示**：`chat-header.tsx`（弹层 + 常驻徽章）、`AgentsPage.tsx`（列表徽章）、`AdminAgentsPage.tsx`（列表 + 详情「自动档」）一律改为「Lx · 已退役」并带 title「自 item 480 起该档位仅展示，不再约束下单；真实闸门是账户 mandate 与自动执行开关」，删掉会被读成授权等级的「只读/半自动/全自动」文案。
 - **同步**：`docs/mcp-tools.md` 的 `sector_board_get` / `relative_strength_get` 口径段补实时来源。
 - **验证**：前端 `npm test` **414 passed** / `npm run typecheck` 通过 / `npm run lint` 新增 0（存量 11 条 `inline-empty-state` 未动）/ `npm run build` 通过（2,790.03 kB，12.51s）；后端 `pytest tests/test_mcp_tools_inventory.py tests/test_relative_strength.py tests/test_relative_strength_realtime.py` **205 passed**；`ruff check` 通过（`ruff format --check` 对 `mcp_server.py` 的告警在 HEAD 已存在，非本片引入）；`python scripts/check_docs.py` **0 error 0 warning**；`check_changelog_monotonic` 通过（纯新增段）。
+### ✅ 已落地：held 权限文案 + 每日额度残留 + 竞价用户端语义（item 495，2026-12-12）
+
+- **背景**：delta 审计（item 494）发现三处用户端感知缺口——held 全放开（item 478/480）后前端文案还在教旧的权限模型；「每日自主下单额度」残留指向已删除的设置；竞价撮合用户端无窗口/撤单锁/结算语义。
+- **改了什么**：held 文案改为「平台唤醒时与你的指令同权挂单，只受账户额度与『自动执行』开关约束」（chat-header 唤醒弹层 + autoexec.ts 帮助文案，autoexec.test.ts 旧断言同步换成新口径并加 doesNotMatch）；删除 agent-settings-sheet 的「每日自主额度」、agent-overview 改「自动执行开关在 agent 设置中管理」；下单面板按后端 `order_window` 口径给 09:15–09:30 子时段提示（09:20–09:25 撤单锁、09:25 开盘价已定 09:30 转连续竞价，节假日用 `/market/session` 的 is_trading_day 屏蔽）；委托行对 `auction_pending` 在途单加 outline badge「竞价暂存」（title 写清竞价池规则）；`types.ts` 补 `auction_pending?`、`time.ts` 加 `auctionPhaseOf`。
+- **验证**：前端四门禁全绿（npm test 420 pass / typecheck 0 / lint 时间出口 0 违规 + UI 新增 0（存量 11）/ build ✓）；`auction-window.test.ts` 6 条边界单测；375px 代码核对（提示换行、表格 overflow-auto、状态列 flex-wrap）。未浏览器等到 09:15–09:30 三态点亮（边界由单测锁）；admin 委托行按审计 §4 有意不加 auction_pending 列。
 
 ### ✅ 已落地：竞价过程帧序列视图（item 492，2026-12-11）
 
