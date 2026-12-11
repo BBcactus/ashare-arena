@@ -713,8 +713,7 @@ class OrderMatcher:
             summary.filled_trades += 1
 
         if order.filled_qty >= order.qty:
-            order.status = OrderStatus.FILLED
-            order.filled_at = now
+            order.enter_terminal(OrderStatus.FILLED, at=now)
         elif order.filled_qty > 0:
             order.status = OrderStatus.PARTIAL
 
@@ -800,8 +799,7 @@ async def terminate_archived_order(
             position.frozen_qty = max(0, position.frozen_qty - order.remaining_qty)
             await repo.save_position(position)
     reason = "账户已归档，委托作废"
-    order.status = OrderStatus.CANCELLED
-    order.cancelled_at = now
+    order.enter_terminal(OrderStatus.CANCELLED, at=now)
     order.reason = f"{order.reason} | {reason}" if order.reason else reason
     await repo.save_order(order)
     event = order_event(order, as_of=now, reason=reason)

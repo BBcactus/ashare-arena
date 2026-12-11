@@ -48,7 +48,10 @@ api → application → domain ← infrastructure
    在无 DB 下 import 迁移，import 应用代码会拉 `result.all()` 直接炸。回填用纯 SQL，
    或把纯函数**复制进迁移文件**（见 `docs/changelog.md` 20261120 事故）。
 4. **必须单头**。多头上线 `alembic upgrade head` 直接报错。
-5. 改迁移后跑 `alembic upgrade head` + `python -m scripts.alembic_roundtrip_smoke`（降级腿）。
+5. **revision id ≤32 字符**：`alembic_version.version_num` 是 `varchar(32)`，超长要到
+   `alembic upgrade head` 写版本号时才炸 `StringDataRightTruncation`（20261286、20261287
+   各踩一次，如 `20261287_auction_pending_terminal` 33 字符）。文件名可长，`revision` 要短。
+6. 改迁移后跑 `alembic upgrade head` + `python -m scripts.alembic_roundtrip_smoke`（降级腿）。
 
 ## 数据/时间口径
 

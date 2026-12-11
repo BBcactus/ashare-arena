@@ -937,6 +937,14 @@ class SqlTradingRepository:
         return _order(row) if row else None
 
     async def save_order(self, order: Order) -> None:
+        """整行回写委托的账务与状态列（无乐观锁/版本比对）。
+
+        **调用方契约**：必须已持有该委托的行锁（`get_order_for_update`），并在锁内
+        完成状态迁移后再落库——`auction_pending` 按对象原样回写（终态迁移走
+        `Order.enter_terminal` 时已一并清零），锁外用陈旧对象整行回写会覆盖并发
+        成交/撤单（item 85 的 P0 教训）。本方法不做防御性兜底：业务规则不进
+        infrastructure，静默强改字段会掩盖调用方错误（PR #309 评审 adv P3-5）。
+        """
         row = await self.session.get(OmsOrder, order.id)
         if row is None:
             raise LookupError(f"委托不存在: {order.id}")

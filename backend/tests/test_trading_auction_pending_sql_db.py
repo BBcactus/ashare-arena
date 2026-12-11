@@ -39,8 +39,12 @@ EXPLAIN 取证）。行为上两种写法行集相同（列 `NOT NULL DEFAULT fa
 clear 只有下界，跑当天会把共享库里其它用例的当日竞价行一并清掉）。即便如此，
 默认 conftest 仍禁止指向生产库，不要为本文件放行 `ARENA_TEST_ALLOW_PROD_DB`。
 
-已知债务（不在本文件的契约内）：撤单/日终废单转终态时不清 `auction_pending`，
-终态行会保留 true（`miss_status` 用例有意锁定清理边界，并注释指向该存量项）。
+**边界 vs 缺口**（Orca 跟踪项 107）：`clear_auction_pending` 只清在途行
+（`status IN ('submitted','partial')`）是**有意的清理边界**；「终态行带着
+`auction_pending=true`」本身是**缺口形态**（基线终态转换不清标记），应用路径已由
+`Order.enter_terminal` 保证不再产出、历史行由迁移 `20261287_auction_pending_fix`
+回填。本文件用裸 SQL 造这种行只钉边界（clear 不许越界），缺口的红→绿在
+`tests/test_trading_auction_pending_terminal_db.py`。
 """
 from __future__ import annotations
 
@@ -437,10 +441,11 @@ async def test_list_and_clear_boundaries_and_order_on_real_db() -> None:
             status="submitted", submitted_at=DAY + timedelta(hours=9, minutes=17),
             auction_pending=False,
         )
-        # 终态 + true：不在清理范围（status 过滤是清理的业务边界）。
-        # 已知债务（Orca 跟踪项 107）：撤单/日终废单转终态时不清标记，本断言有意
-        # 锁定现状边界；处理该债务时连同这里一起改。
-        miss_status = await _insert_order(
+        # 终态 + true 是**历史存量污染**的形态（修复前终态转换不清标记，Orca 跟踪
+        # 项 107）：当前应用路径按不变式 `auction_pending ⇒ 在途` 已不会产出（终态
+        # 统一走 `Order.enter_terminal`），历史行由迁移 `20261287_auction_pending_fix`
+        # 回填；这里用裸 SQL 造它，只为钉住 clear 的**清理边界**，不是缺口用例。
+        terminal_polluted = await _insert_order(
             session, account_id=aid, code="600017",
             status="filled", submitted_at=DAY + timedelta(hours=9, minutes=18),
             auction_pending=True,
@@ -462,13 +467,13 @@ async def test_list_and_clear_boundaries_and_order_on_real_db() -> None:
             "ORDER BY submitted_at, id 的实际顺序不符"
         )
         assert not {o.id for o in orders} & {
-            at_before, before_since, late, miss_flag, miss_status
+            at_before, before_since, late, miss_flag, terminal_polluted
         }, "before 边界（严格 <）、since 之前、false、终态都不应命中"
 
         cleared = await repo.clear_auction_pending(since=SINCE)
         # 精确数：清理无上界，本用例 since(含) 之后在途且 true 的恰 7 行
         # （hit_late / hit_early / at_since / at_before / tie_a / tie_b / late）；
-        # before_since 在下界外、miss_status 终态、miss_flag 已 false，都不计入。
+        # before_since 在下界外、terminal_polluted 终态、miss_flag 已 false，都不计入。
         assert cleared == 7, f"清理行数应精确为 7，实际 {cleared}"
 
         flags: dict[int, bool] = dict(
@@ -481,7 +486,7 @@ async def test_list_and_clear_boundaries_and_order_on_real_db() -> None:
                     {
                         "ids": [
                             hit_early, hit_late, at_since, at_before, tie_a,
-                            tie_b, late, before_since, miss_flag, miss_status,
+                            tie_b, late, before_since, miss_flag, terminal_polluted,
                         ]
                     },
                 )
@@ -491,4 +496,10 @@ async def test_list_and_clear_boundaries_and_order_on_real_db() -> None:
             assert flags[cleared_id] is False, f"在途竞价单 {cleared_id} 应被清理"
         assert flags[before_since] is True, "早于 since 的行不应被清理（下界）"
         assert flags[miss_flag] is False, "本来就是 false 的行保持 false"
-        assert flags[miss_status] is True, "终态行不在清理范围（见 Orca 跟踪项 107）"
+        # **清理边界**，不是「终态该行保持 true」的行为承诺：`clear_auction_pending`
+        # 只兜底在途竞价单（`status IN ('submitted','partial')`），不越界改终态行——
+        # 否则终态转换漏清标记会被它悄悄抹平，缺口用例（应用路径不该产出这种行）
+        # 就没人守了。不变式 `auction_pending ⇒ 在途` 由 `Order.enter_terminal` 与
+        # 历史回填迁移 `20261287_auction_pending_fix` 保证，缺口的红→绿用例见
+        # `tests/test_trading_auction_pending_terminal_db.py`（Orca 跟踪项 107）。
+        assert flags[terminal_polluted] is True, "兜底清理越界改了终态行（边界已破）"

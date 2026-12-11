@@ -2,7 +2,7 @@
 title: 撮合引擎
 aliases: [Trading Engine, 撮合]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -48,6 +48,18 @@ stateDiagram-v2
   （买解冻 `frozen_remaining()`、卖解冻 `position.frozen_qty`），只把状态和 `expired_at` 写成本态，
   事件是 `trading.order_expired`（P2），agent 能区分「被日终作废」和「被撤单」。
   对 `expired` 再撤单返回 `order.expired` 拒绝码。
+- **不变式**：`auction_pending=true ⇒ status 在途`（`submitted` / `partial`，Orca 跟踪项 107）。
+  `auction_pending` 是「09:15–09:30 挂单，等 09:25 按开盘价一次性撮合」的竞价池标记
+  （部分索引 `ix_oms_order_auction_pending`、09:30 matcher 兜底都按它选单），终态行留着它
+  会让回执自相矛盾（`status=cancelled` 却 `auction_pending=true`）、索引持续吃终态行。
+  因此**进终态只有一个入口**：`Order.enter_terminal()` 在同一动作里置状态 + 盖终态时间戳
+  （`filled_at`/`cancelled_at`/`expired_at`）+ 清 `auction_pending`，覆盖撤单、日终废单、
+  收口撤单、归档作废、成交五条转换；只接受**在途来源**（终态→终态抛
+  `order.status_not_open`，不覆盖时间戳、不产出矛盾行；未来新增终态没补时间戳分支抛
+  `order.terminal_status_unhandled`），不许再散写 `order.status = OrderStatus.X`
+  （守卫用例 `backend/tests/test_trading_auction_pending_terminal.py`）。
+  历史污染行由迁移 `20261287_auction_pending_fix` 一次性回填；
+  `clear_auction_pending` 只兜底**在途**行，不越界改终态行——那是清理边界，不是靠它补漏。
 
 ## 三、下单时序（前置风控）
 
@@ -477,5 +489,5 @@ sequenceDiagram
 10. **均价含费用**：`cost = (旧成本×旧量 + 价格×量 + 费用) / 新量`，费用摊进成本。
 11. **单笔失败不拖垮整轮**：撮合每单独立 try/except，一单挂了记日志继续下一单。
 12. **成交要写四张表**（同一事务）：`oms_trade` + `oms_position` + `oms_ledger`×2 + `capital_account.cash`，缺一即账实不符。
-13. **集合竞价暂未实现**（本引擎只做连续竞价五档撮合）：真实开盘价/收盘价由集合竞价（最大成交量原则）产生，不是 09:30/15:00 连续竞价价。撮合引擎要留 `call_auction()` 钩子；首版若在 09:25/15:00 用首笔连续竞价价近似，必须标 `is_auction_approx=true`，不得静默冒充真实开盘/收盘价。
+13. **开盘集合竞价已实现，收盘集合竞价未实现**：09:15–09:30 的委托先进竞价池（`auction_pending`），09:25 由 `SettleOpenAuction` 按真实开盘价一次性撮合（`match_type=open_auction`，见 §二与 `docs/design/auction-matching-research.md`）；**收盘集合竞价（14:57–15:00）确实未实现**——该时段只锁撤单、不撮合，也不会拿 15:00 的连续竞价价冒充收盘价。将来实现收盘竞价须按最大成交量原则定价，若用近似价必须标 `is_auction_approx=true`，不得静默冒充真实收盘价。
 14. **临时停牌暂未实现**：无涨跌幅限制股票（新股前 5 日等）盘中 30%/60% 触发停牌 10 分钟。首版只做涨跌停正常交易，撮合闸门留 `halted(code, ts)` 钩子。

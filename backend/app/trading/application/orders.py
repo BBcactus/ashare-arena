@@ -1173,8 +1173,7 @@ async def cancel_order(
             position.frozen_qty = max(0, position.frozen_qty - remaining)
             await repo.save_position(position)
 
-    order.status = OrderStatus.CANCELLED
-    order.cancelled_at = now
+    order.enter_terminal(OrderStatus.CANCELLED, at=now)
     if reason:
         order.reason = f"{order.reason} | 撤单：{reason}" if order.reason else f"撤单：{reason}"
     await repo.save_order(order)
@@ -1365,8 +1364,7 @@ async def expire_open_orders(
                     position.frozen_qty = max(0, position.frozen_qty - remaining)
                     await repo.save_position(position)
 
-            fresh.status = OrderStatus.EXPIRED
-            fresh.expired_at = now
+            fresh.enter_terminal(OrderStatus.EXPIRED, at=now)
             fresh.reason = (
                 f"{fresh.reason} | {reason}" if fresh.reason else reason
             )
