@@ -1032,6 +1032,49 @@ export interface AuctionBoardFact {
   rows: AuctionRow[];
 }
 
+/** 五档一档：`[价, 量]`；两端都缺时后端给 null。 */
+export type AuctionProcessLevel = [price: string | null, volume: number | null] | null;
+
+/** 竞价过程一帧（09:15–09:25 逐帧虚拟匹配；价格/金额是 Decimal 字符串）。 */
+export interface AuctionProcessFrame {
+  t: string | null;
+  match_price: string | null;
+  match_volume: number | null;
+  match_amount: string | null;
+  unmatched_volume: number | null;
+  unmatched_side: "bid" | "ask" | null;
+  bid1: AuctionProcessLevel;
+  ask1: AuctionProcessLevel;
+  prev_close: string | null;
+  change_pct: string | null;
+}
+
+export interface AuctionProcessJump {
+  before: string | null;
+  after: string | null;
+  delta_pct: string | null;
+}
+
+export interface AuctionProcessSummary {
+  first_price: string | null;
+  last_price: string | null;
+  high: string | null;
+  low: string | null;
+  jump_at_0920: AuctionProcessJump;
+  peak_volume: number | null;
+  touched_limit_up: boolean | null;
+}
+
+export interface AuctionProcessFact {
+  code: string;
+  name: string | null;
+  trade_date: string;
+  frame_count: number;
+  expected_frames: number;
+  frames: AuctionProcessFrame[];
+  summary: AuctionProcessSummary;
+}
+
 /** 板块榜行（本地库；share 为同 kind 成交额占比 0..1，rank_pct 为当日 share 的横截面名次归一化）。 */
 export interface SectorBoardRow {
   board_code: string;

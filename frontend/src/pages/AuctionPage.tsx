@@ -1,9 +1,11 @@
 import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { Activity } from "lucide-react"
 import { useEffect, useState } from "react"
 import { useNavigate, useSearchParams } from "react-router-dom"
 
+import { AuctionProcessSheet } from "@/components/market/auction-process-sheet";
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
@@ -54,6 +56,7 @@ export function AuctionPage() {
   const [keyword, setKeyword] = useState(params.get("q") ?? "")
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(100)
+  const [processCode, setProcessCode] = useState<string | null>(null)
 
   // 排序/筛选/搜索写回 URL，刷新与分享不丢
   useEffect(() => {
@@ -237,10 +240,23 @@ export function AuctionPage() {
                     { label: "占昨额%", value: formatRatioPct(row.match_ratio, 1, false), className: "text-muted-foreground" },
                     { label: "涨停价", value: formatPrice(row.limit_up), className: "text-muted-foreground" },
                   ],
+                  actions: (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        setProcessCode(row.code)
+                      }}
+                    >
+                      <Activity />
+                      竞价过程
+                    </Button>
+                  ),
                 }))}
               />
               <div className="hidden overflow-x-auto sm:block">
-                <Table className="min-w-[720px]">
+                <Table className="min-w-[780px]">
                   <TableHeader>
                     <TableRow>
                       <TableHead className="w-14">#</TableHead>
@@ -250,6 +266,7 @@ export function AuctionPage() {
                       <TableHead className="text-right tabular-nums">竞价额</TableHead>
                       <TableHead className="text-right tabular-nums">占昨额%</TableHead>
                       <TableHead className="text-right tabular-nums">涨停价</TableHead>
+                      <TableHead className="text-right">过程</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -280,6 +297,20 @@ export function AuctionPage() {
                           <TableCell className="tabular-nums text-right text-muted-foreground">
                             {formatPrice(row.limit_up)}
                           </TableCell>
+                          <TableCell className="text-right">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2"
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                setProcessCode(row.code)
+                              }}
+                            >
+                              <Activity className="size-3.5" />
+                              过程
+                            </Button>
+                          </TableCell>
                         </TableRow>
                       )
                     })}
@@ -300,6 +331,14 @@ export function AuctionPage() {
           />
         </CardContent>
       </Card>
+
+      <AuctionProcessSheet
+        code={processCode}
+        tradeDate={fact?.trade_date ?? null}
+        onOpenChange={(open) => {
+          if (!open) setProcessCode(null)
+        }}
+      />
     </div>
   )
 }

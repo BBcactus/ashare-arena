@@ -32,6 +32,7 @@ import type {
   LhbProfilesFact,
   LhbSeatsFact,
   AuctionBoardFact,
+  AuctionProcessFact,
   PoolFact,
   SealFact,
   SectorBoardFact,
@@ -278,6 +279,26 @@ export function useAuctionBoard(
       }),
     refetchInterval: live ? 30000 : false,
     staleTime: 15_000,
+  });
+}
+
+/**
+ * 单票竞价过程帧（09:15–09:25）：盘中 15s 刷新，盘后/历史日只取一次。
+ * `tradeDate` 省略 = 最新交易日；`code` 为空时不发请求。
+ */
+export function useAuctionProcess(code: string | null, tradeDate?: string | null) {
+  const live = useMarketLive();
+  return useQuery({
+    queryKey: ["market", "auction-process", code ?? "", tradeDate ?? "latest"],
+    queryFn: () =>
+      apiGet<ToolResult<AuctionProcessFact>>("/market/auction/process", {
+        code: code ?? "",
+        trade_date: tradeDate || undefined,
+        limit: 200,
+      }),
+    enabled: Boolean(code),
+    refetchInterval: live ? 15000 : false,
+    staleTime: live ? 10_000 : 60_000,
   });
 }
 
