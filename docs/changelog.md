@@ -11,7 +11,24 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：竞价池查询谓词对齐部分索引——裸列写法（Orca 跟踪项 106，2026-12-11）
+
+- **编号说明**：「Orca 跟踪项 106」是 Orca 评审跟踪列表的编号（来源：PR #307 对抗性评审 P3-3 的转派任务），**不是**主人项目任务编号——项目自己的 item 106 是 2026-11-24 的前端标准统一条目（见本文件底部），按编号 grep 时注意区分。
+- **背景**：PR #307 对抗性评审 P3-3（Orca 跟踪项 106）指出 `ix_oms_order_auction_pending` 对生产查询不可用：迁移 20261279 建的部分索引谓词是**裸布尔列**（`CREATE INDEX ... ON oms_order (submitted_at) WHERE auction_pending`），而 `SqlTradingRepository.list_auction_pending_orders` / `clear_auction_pending` 用 `.is_(True)`，SQLAlchemy 对 PG 渲染 `auction_pending IS true`。PG16 用部分索引要求查询谓词能由索引谓词**表达式级证明**蕴含，`IS true` 证不出与裸列等价——索引白建。存量问题（迁移与查询都早于 #307），本项关闭。
+- **取证**（全新临时库 `arena_fix106_a`，PG16.15，`alembic upgrade head` 后按真实结构造 `oms_order` 330,950 行——330,000 false / 950 true（其中 900 在查询窗口），ANALYZE；SQL 文本直接从仓储方法编译捕获，`EXPLAIN (ANALYZE, BUFFERS)`）：
+  - SELECT（生产原文，`IS true`）：走 `Index Scan using ix_oms_order_status_submitted` + heap `Filter: (auction_pending IS TRUE)`，cost 618；`SET enable_seqscan=off` 后**仍不选**该部分索引——谓词证明失败是结构性问题，不是代价估算。谓词改裸列或 `= true`（常量折叠后与裸列同形）：`Index Scan using ix_oms_order_auction_pending`，cost 12，actual 900 行、Incremental Sort 吃到索引预排序。
+  - UPDATE（生产原文，`IS true`）：`Bitmap Index Scan on ix_oms_order_status_submitted` 读 32,495 行、heap `Rows Removed by Filter: 30,000`（扫描子树 Buffers 571）；裸列：`Bitmap Index Scan on ix_oms_order_auction_pending` 只读 950 行（扫描子树 Buffers 22），cost 282 vs 5,828。这条 UPDATE 是 matcher **每轮**（盘中约每 3 秒）的 09:30 兜底清理（`matching.py` R14），修复前每轮扫当日全部在途委托再逐行滤。**实发文本差异**（PR #308 评审 P3-2）：裸列谓词无法被 ORM evaluator 求值，`synchronize_session='auto'` 静默降级 fetch，asyncpg **实发** UPDATE 会带 `RETURNING oms_order.id`（`.is_(True)` 旧写法不带）；上述 EXPLAIN 基于编译文本，评审已复核带 `RETURNING` 的实发语句同样命中部分索引。防回归守卫自评审收口起直接判定实发文本。
+- **改法**：两处谓词改裸列 `OmsOrder.auction_pending`，**无迁移**（索引不动，查询写法对齐索引谓词文本，评审建议①）。等价性证明：列 `boolean NOT NULL DEFAULT false`（库上 `attnotnull=true` 实测），NULL 分支不存在；WHERE 语境下裸列 ≡ `IS true` ≡ `= true`，全表与「+status+时间窗」的生产组合谓词两种写法行集对称差均为 0。
+- **防回归**（PR #308 评审 P3-1/P3-2 加固后）：`backend/tests/test_trading_auction_pending_sql_db.py` 共 15 条。守卫判定**实际执行的语句文本**（engine 的 `before_cursor_execute` 捕获；裸列 UPDATE 实发带 `RETURNING`，与 ORM 语句对象的编译文本不同；方法每多执行一条语句即红，避免守卫对错的语句空转），并对 WHERE 区间做 **token 级**检查而非相邻子串——`auction_pending` 必须处于裸布尔谓词位置：任意合取位置、表别名、包一层括号不误红；`IS true` / `IS NOT FALSE` / `= true` / `true = col` / `CASE` / `NOT col` 全挡住。checker 自身由 12 条合成用例钉住「挡什么 / 不误红什么」及 `= true` 的失败文案（事实口径：**只有 `IS true` 这类不能折叠成裸列的写法丢部分索引**，`= true` 会被常量折叠、与裸列同 plan，被挡是因为契约要求与索引谓词逐字一致的规范形，不是因为它丢索引）。行为用例（真库、全程未提交事务、结束回滚）精确断言：`cleared` 精确 = 7、半开窗口两个边界（`since` 相等命中、`before` 相等不命中、早于 `since` 不清理）、`ORDER BY submitted_at,id` 全序（造「时间晚但 id 小」与同刻两行做 id 兜底）。行集在两种写法下相同，功能测试抓不住回退，只能守 SQL 文本。
+- **影响面**：全仓按 `auction_pending` 做 SQL 过滤的只有这两条方法（09:25 `SettleOpenAuction` 与 09:30 matcher 兜底共用）；结算的锁内复检是 ORM 属性读（`fresh.auction_pending`），**撤单/日终废单不碰该标记**（终态行残留 true 是存量 P2，已另立 Orca 跟踪项 107，不在本片）。**同类写法登记未修，共 6 处**（按谓词点计）：`clear_default_binding` 1 处 + `channel_repository` 5 处（`outbound_binding` / `notification_binding` / `enabled_external_binding` / `deactivate_outbound` / `active_user_bindings_count`）。其中 **4 处**改裸列后能命中各自的部分索引（`clear_default_binding` 对 `uq_agent_account_binding_default`；channel 带 `direction` 谓词的三处对 `ux_channel_binding_active_outbound`）；另 **2 处**（`enabled_external_binding`、`active_user_bindings_count`）查询本身缺 `direction` 条件，即使改裸列也命中不了部分索引——那是查询设计问题，不是写法问题。两表行数小、查询带更强等值条件，代价有限。债务已登记 `docs/roadmap.md` 缺口表 #26，另片处理。
+- **验证**（PR #308 两轮；临时库 `arena_fix106_a`（取证）与 `arena_fix106_b` / `arena_fix106c`（两轮全量），`DATABASE_URL`/`ARENA_TEST_DATABASE_URL` 同指、去代理、跑完 DROP）：
+  - 首轮全量 `pytest tests -q` **6473 passed / 70 skipped / 0 failed**（256.78s；6470 基线 + 当时 3 条新用例）。评审收口（测试/文档加固后）复跑全量：**6485 passed / 70 skipped / 0 failed**（231.83s；6470 基线 + 本文件 15 条）；本文件 15 条全绿。
+  - **变异证据**：把两处谓词临时改回 `.is_(True)`，两条执行路径守卫实测 **2 failed / 13 passed**（行为用例仍绿——两种写法行集相同，坐实「只有守卫能抓回退」）；还原后 15 passed。`= true` / `IS NOT FALSE` / `true = col` / `CASE` / `NOT` 由 checker 合成用例覆盖。
+  - `ruff check app tests` 通过；`mypy` 对改动文件无新增错误（`sql_repository.py` 存量 4 条与基线一致）；`python -m alembic check` `No new upgrade operations detected.`（本片无迁移）；`check_docs.py` 0 error 0 warning；`check_holidays.py` 0 error（2027 预估 warning 存量）；`check_changelog_monotonic` 通过（已合并的 Orca 跟踪项 101 / 105 段只在**正文**加编号说明、标题未动——append-only 段落单调门禁把标题改名判成丢段）；listener 版本门禁跳过（未改 listener 包）。修复后生产 SQL EXPLAIN：SELECT/UPDATE 均命中 `ix_oms_order_auction_pending`（同上「取证」裸列两行）。
+
 ### ✅ 已落地：`alembic check` 零漂移——schema-metadata 对齐（item 101，2026-12-11）
+
+> 编号说明（2026-12-11 补）：本条目的「item 101」指 **Orca 跟踪项 101**（PR #307 评审转派的跟踪编号），与主人项目任务编号体系并行、互不相关；本文件未标「Orca」的其余「item NNN」均为主人编号。标题保持原样是 append-only 段落单调门禁的要求（改标题会被判「段落被改名」）。
 
 - **背景**：全新库 `alembic upgrade head` 后 `alembic check` 报 **11 个操作 / 4 组漂移**（基线 `develop` 37a6babb 实测）。都不是运行时缺陷，而是「库对象存在、metadata 没登记或与库不一致」，让门禁常红、失去发现新漂移的作用：① `screen_live_hit` + `ix_screen_live_hit_board`（迁移 20261285 建表，ORM 无模型）；② `fact_indicator_daily` 父表 + `_2024..2027` / `_default` 5 张分区子表，6 条 `remove_table`；③ `ix_oms_order_auction_pending`：库上索引列是 `submitted_at`、模型写 `auction_pending`（remove+add）；④ `oms_auction_settlement.auction_price` 精度：模型 `PRICE(10,3)`、库 `numeric(12,3)`（任务口径三项之外的第四组，roadmap #20⑥ 已登记；不清零就达不到「零漂移」目标，同片处理）。
 - **改法**：
@@ -93,6 +110,8 @@ code_anchor: []
 - **已知项**：盘中快照过期（`sector-flow-live` 未跑 / 落库失败）或午休/收盘后窗口内无新鲜拍时，仍回退到「最近同日」日频行并标 `stale`——这是兜底不是 bug，note 会说明「不是今天」。
 
 ### ✅ 已落地：选股请求 pending 上限的并发保证——advisory lock 串行化「计数 + 插入」（item 105，2026-12-11）
+
+> 编号说明（2026-12-11 补）：本条目的「item 105」指 **Orca 跟踪项 105**（PR #306 评审转派的跟踪编号）。主人编号也有「item 105 第二片（2026-11-23，打法私有化）」条目，两者无关；标题保持原样是 append-only 段落单调门禁的要求。
 
 - **背景**：PR #305 对抗性评审 R1（`/tmp/review-305-adversarial.md`）：`CreateScreenRequest` 的 `count_pending → add` 是无锁 check-then-insert。同一 user+agent 20 个并发、不同 `client_request_id` → 20 个全部 200、落 20 行 `pending`（上限 5），每个各发 1 条 `human.screen_request` 事件 / 唤醒，限流只在串行请求下生效（#305 已明确为既有问题，另立 item 105）。
 - **改法（事务层串行化，非内存锁）**：`ScreenRequestRepositoryPort` 新增 `lock_pending_quota(agent_id)`，SQL 实现用 `pg_advisory_xact_lock(hashtextextended('screen-pending:' || agent_id, 0))`（与 item 92 的 `lock_publish_quota`、#304 自触发配额同做法）。`CreateScreenRequest` 在 agent 归属/active 校验之后、`count_pending` 之前拿锁；锁按 agent 划分、持有到本事务提交（创建路径的 `PublishEvent` 在事务内 commit，插入与事件一起落库后才释放），等锁的后来者拿到锁时其计数一定能看到前一个已提交的 pending 行。锁 key 由 `pending_quota_lock_key()` 统一生成，应用层与仓储不各拼一份。
