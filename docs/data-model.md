@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -2437,6 +2437,8 @@ PRIMARY KEY (trade_date, code)
 > **null 语义（硬约束）**：数据不足 `min_bars`、当日无 bar（停牌/未上市）→ 对应列为 NULL，查询侧进 `missing`，**不当 0**；`box_days_*` 是计数指标，只有「窗口内没有满足条件的连续段」才是 0。截面排名（`rank_*` / `pct_rank_*`）不落库，查询时按当日全市场算。
 >
 > **查询只读本表**：`screen_query` 的 P1 字段一律读物化列，不做查询时窗口扫描；当日没跑物化时返回 `indicator.not_ready`（跑 `python -m scripts.backfill_indicators --apply` 或等 15:32 调度）。
+>
+> **alembic 对齐（item 101）**：分区**父表**已登记进 `Base.metadata`（`backend/app/analysis/infrastructure/indicator_table.py` 的 Core `Table`，列由注册表生成、与迁移 `20261210_indicator_daily` 逐列对齐：可空性 / PK `(trade_date, code)` / `postgresql_partition_by`）。`fact_indicator_daily_2024..2027` / `_default` 是 `PARTITION OF` 的派生物，**不进 metadata**；`alembic check` 的 diff 阶段由 `backend/alembic/env.py` 从 `pg_inherits` + `pg_class.relispartition` 反射出实际子表清单、经 `set_partition_child_tables()` 注入 `include_object` 豁免——**按库里的分区事实判定，不按表名前缀一刀切**（同名前缀但非分区的表照常参与 diff）。只跳子表、父表仍参与 diff：注册表加列忘记写迁移时照样报 `add_column`。同片一并登记的还有 `screen_live_hit`（ORM 模型 `ScreenLiveHitRow`，读写仍走 `live_screen_store.py` 的 Core 投影）。
 
 ### screen_live_hit（盘中选股命中事实，S1，设计见 docs/design/live-market-screen.md）
 ```

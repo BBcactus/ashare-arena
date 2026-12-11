@@ -11,6 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：`alembic check` 零漂移——schema-metadata 对齐（item 101，2026-12-11）
+
+- **背景**：全新库 `alembic upgrade head` 后 `alembic check` 报 **11 个操作 / 4 组漂移**（基线 `develop` 37a6babb 实测）。都不是运行时缺陷，而是「库对象存在、metadata 没登记或与库不一致」，让门禁常红、失去发现新漂移的作用：① `screen_live_hit` + `ix_screen_live_hit_board`（迁移 20261285 建表，ORM 无模型）；② `fact_indicator_daily` 父表 + `_2024..2027` / `_default` 5 张分区子表，6 条 `remove_table`；③ `ix_oms_order_auction_pending`：库上索引列是 `submitted_at`、模型写 `auction_pending`（remove+add）；④ `oms_auction_settlement.auction_price` 精度：模型 `PRICE(10,3)`、库 `numeric(12,3)`（任务口径三项之外的第四组，roadmap #20⑥ 已登记；不清零就达不到「零漂移」目标，同片处理）。
+- **改法**：
+  1. **`screen_live_hit`**：按迁移 20261285 的真实 DDL 在 `analysis/infrastructure/models.py` 登记 ORM 模型 `ScreenLiveHitRow`——列类型/可空性/默认值、PK `(trade_date, pattern, code)`、索引 `ix_screen_live_hit_board (trade_date, pattern, first_seen_at DESC)` 与库逐项一致；读写仍走 `live_screen_store.py` 的 Core 投影，未顺手重构。
+  2. **`fact_indicator_daily`**：把 `indicator_table.py` 的 Core 定义从独立 `table()` 改为挂 `Base.metadata` 的 `Table`（可空性 / PK / `postgresql_partition_by` 与迁移 20261210 对齐），由 `analysis/infrastructure/models.py` import 一次完成注册。分区子表（含分区索引）不进 metadata：`alembic/env.py` 在 diff 前从 `pg_inherits` + `pg_class.relispartition` 反射当前 schema 的**真实**子表清单，经 `autogenerate_filters.set_partition_child_tables()` 注入 `include_object` 豁免。不按表名前缀猜（同名前缀但非分区的表照常参与 diff）；只跳子表、父表仍参与 diff（注册表加列忘记写迁移会报 `add_column`）。选「登记父表 + 过滤子表」而不是整族过滤：父表是代码真实读写的表（物化写 + 查询读），留在 metadata 才能发现注册表与迁移之间的漂移。
+  3. **`ix_oms_order_auction_pending`**：模型索引列对齐库的 `submitted_at`（迁移 20261279 是有意为之：查询按 `submitted_at` 区间过滤并按其排序，布尔列做索引列没有选择性；库是部署事实），不写索引重建迁移。
+  4. **`auction_price`**：模型对齐库与 `docs/data-model.md` 的 `numeric(12,3)`（比 `PRICE` 更宽、无数据损失；不为收窄精度写重建表迁移）。
+- **实现细节（env.py 事务坑）**：SQLAlchemy 2.x 的 `execute` 会 autobegin。反射查询后若不收掉自己开的事务，alembic 会判定连接处于「外部事务」、`begin_transaction()` 返回 nullcontext，迁移 20261264 的 `autocommit_block()` 断言 `_transaction is not None` 直接失败（实测）。env.py 只在「查询前无事务」时 rollback 自己开的只读事务，调用方自带事务不碰。
+- **契约同步**：`docs/data-model.md`（fact_indicator_daily 的 alembic 对齐口径）、`docs/testing.md`（分区子表豁免规则）、`docs/roadmap.md`（#20⑥ 存量漂移清零）、本 changelog。**无新迁移、无表结构变化**（本片不动迁移链；rebase 后当前 develop 头部是 S2 的 `20261286_box_breakout_subs`，与本片无关）。
+- **验证**（2026-12-11；基线红用 `arena_fix101_baseline`，修复后门禁在 rebase 到 develop `285e0d07` 后的 `arena_fix101_rebase` 上复跑，`DATABASE_URL` / `ARENA_TEST_DATABASE_URL` 同指、去代理，跑完 DROP）：
+  - 基线红（同流程、修复前代码）：`alembic check` 报 11 ops——6×`remove_table`（`fact_indicator_daily` 父表 + 5 子表）、`remove_table screen_live_hit`、`remove_index ix_screen_live_hit_board`、`remove_index` + `add_index ix_oms_order_auction_pending`、`modify_type oms_auction_settlement.auction_price`（12,3 → 10,3）。
+  - 修复后：重建全新库 → `alembic upgrade head`（单头 `20261286_box_breakout_subs`）→ `alembic check` 连续两次 `No new upgrade operations detected.`（exit 0，幂等）。
+  - 全量 `pytest tests -q`（同临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6470 passed / 70 skipped / 0 failed**（228.04s；本片新增 6 条 metadata/过滤器契约用例。与 rebase 前 6422 的差 +48 全部来自 develop 在 `37a6babb`→`285e0d07` 之间新增的 S3/RS/S2/sector-board 用例：clean develop 基线收集 6534 条，本片分支收集 6540 = 6534 + 6）。
+  - `ruff check app tests` All checks passed；`scripts.alembic_roundtrip_smoke` 全链 **404 步通过**（含降级腿，env.py 的外部连接 + search_path 隔离路径实测；比 rebase 前 401 步多 3 步 = S2 的 `20261286` 迁移）；`check-migration.py` 134 个迁移 0 新增、单头 `20261286_box_breakout_subs`；`check-layering.py` 5 条「新增」在 clean `origin/develop` 的 detached worktree 上逐条复现（基线漂移，与本片无关）；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 通过；listener 版本门禁跳过（未改 listener 包）。
+- **已知 / 未做**：`alembic upgrade head --sql` 离线生成仍失败——迁移 `20261120_e96689f307e0` import 应用代码（`check-migration.py` 的 1 条存量 baseline，非本片引入）。autogenerate 不比对分区策略（`postgresql_partition_by`）与 PK 变更，这两类漂移本就不在 `alembic check` 覆盖范围内，沿用既有边界。
+
 ### ✅ 已落地：S3 盘中选股可见性——读用例 + REST `/screen/live` + 选股页「盘中突破」视图（2026-12-11）
 
 - **背景**：S1 建了 `screen_live_hit` 与 clist 批量适配器，S2 建了 `box_breakout_20` 扫描用例、`market.box_breakout` 事件与 `screen-live` 调度。S3 之前这张表**只进不出**：前端没有任何入口能看到盘中命中，agent 之外的人完全不知道扫描跑出了什么。本片只加读路径，不碰采集与扫描链路、不动事件订阅。

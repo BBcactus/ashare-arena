@@ -79,6 +79,11 @@ EXPECTED_TABLES = {
     "market_intraday",
     # analysis（龙头候选池：涨停池打分派生表，覆盖式写入）
     "candidates",
+    # analysis（P1 指标物化表的分区父表：列由注册表生成，子表由 env.py 按
+    # pg_inherits 过滤、不进 metadata；见 app/analysis/infrastructure/indicator_table.py）
+    "fact_indicator_daily",
+    # analysis（盘中选股命中事实，S1；读写仍走 live_screen_store 的 Core 投影）
+    "screen_live_hit",
     # strategy（Role 授权对象 + Playbook 打法模板）
     "playbook",
     "role",
@@ -171,6 +176,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "run_prompt",
     # 一句话选股请求（业务状态表，不是行情时序）
     "screen_request",
+    # 指标物化派生表的「入库时刻」是 computed_at（物化批跑时刻），不是采集口径
+    "fact_indicator_daily",
     # 比赛模板是配置态（管理员维护），不是行情时序
     "contest_prompt_preset",
     # 源目录与源级健康是配置态/运行态（updated_at 即采集时点），不是行情时序
@@ -337,4 +344,28 @@ def test_wake_queue_dedupes_event_per_agent() -> None:
         if constraint.__class__.__name__ == "UniqueConstraint"
     }
     assert ("agent_id", "event_id") in uniques, "同一事件不能对同一 agent 重复入队"
+
+
+def test_screen_live_hit_matches_migration_ddl() -> None:
+    """item 101：metadata 与迁移 20261285 的 DDL 对齐，`alembic check` 才不报 remove。"""
+    table = Base.metadata.tables["screen_live_hit"]
+    assert tuple(c.name for c in table.primary_key.columns) == (
+        "trade_date",
+        "pattern",
+        "code",
+    )
+    assert "ix_screen_live_hit_board" in {index.name for index in table.indexes}
+    assert table.c.is_st.nullable is False
+    assert table.c.hit_count.nullable is False
+    assert table.c.event_published_at.nullable is True
+
+
+def test_fact_indicator_daily_parent_registered() -> None:
+    """item 101：分区父表进 metadata；子表由 env.py 按 pg_inherits 过滤。"""
+    table = Base.metadata.tables["fact_indicator_daily"]
+    assert tuple(c.name for c in table.primary_key.columns) == ("trade_date", "code")
+    assert table.c.trade_date.nullable is False
+    assert table.c.ma5.nullable is True
+    # 列由注册表生成，注册一个指标不迁移就会在这里/ alembic check 里暴露。
+    assert "ma5" in table.c and "box_days_60" in table.c
 
