@@ -66,6 +66,18 @@ class FakeRepo:
         rows = [row for row in self.boards if row["kind"] == kind]
         return {"kind": kind, "trade_date": "2026-11-20", "boards": rows}
 
+    async def sector_daily_latest(self, *, kind: str) -> date | None:
+        # 假数据是历史日，盘中 live 路径不该触发；返回 None 让用例回退到日频读列。
+        return None
+
+    async def latest_sector_flow_capture(self, *, trade_date: date) -> None:
+        return None
+
+    async def sector_board_live_rows(
+        self, *, kind: str = "industry", today: date, captured_at, days: int = 6
+    ) -> dict:
+        raise AssertionError("历史数据不应走盘中 live 路径")
+
     async def sector_pool_rows(self, *, kind: str = "industry", limit: int = 10) -> dict:
         return self.pool
 
@@ -140,6 +152,66 @@ async def test_zt_sort_counts_zero_and_missing_and_refreshes_rank():
 async def test_board_fuzzy_search_accepts_partial_name_pinyin_and_code(keyword):
     result = await GetSectorBoard(scope_factory(FakeRepo())).execute(q=keyword)
     assert [row["board_code"] for row in result.fact["boards"]] == ["BK1036"]
+
+
+class LiveFakeRepo(FakeRepo):
+    """盘中：日频表只到昨天，今天走 sector_flow_tick 快照现算。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.live_captured_at = None
+
+    async def sector_daily_latest(self, *, kind: str) -> date | None:
+        return date(2026, 12, 10)  # 昨天（今天还没收盘定格）
+
+    async def latest_sector_flow_capture(self, *, trade_date: date):
+        return self.live_captured_at
+
+    async def sector_board_live_rows(
+        self, *, kind: str = "industry", today: date, captured_at, days: int = 6
+    ) -> dict:
+        rows = [dict(row, trade_date=today) for row in self.boards]
+        return {
+            "kind": kind,
+            "trade_date": today.isoformat(),
+            "boards": rows,
+            "coverage": {"total": len(rows), "quoted": len(rows), "missing": 0},
+        }
+
+
+async def test_board_intraday_uses_live_tick_snapshot() -> None:
+    """盘中当天：数据日=今天、不 stale、as_of 是那一拍的采集时点。"""
+    from datetime import datetime as _dt
+
+    from app.shared.kernel.time import CN_TZ
+
+    repo = LiveFakeRepo()
+    now = _dt(2026, 12, 11, 10, 0, tzinfo=CN_TZ)
+    repo.live_captured_at = _dt(2026, 12, 11, 9, 59, tzinfo=CN_TZ)
+    result = await GetSectorBoard(scope_factory(repo)).execute(kind="industry", now=now)
+
+    assert result.fact["trade_date"] == "2026-12-11"
+    assert result.fact["stale"] is False
+    assert result.fact["data_source"] == "sector_flow_tick"
+    assert result.fact["source"] == "local"
+    assert result.as_of == repo.live_captured_at
+    assert not any("不是今天" in note for note in result.fact["notes"])
+
+
+async def test_board_intraday_falls_back_when_snapshot_stale() -> None:
+    """盘中快照过期（sector-flow-live 没跑）：回退到日频「同日」行并标 stale。"""
+    from datetime import datetime as _dt
+
+    from app.shared.kernel.time import CN_TZ
+
+    repo = LiveFakeRepo()
+    now = _dt(2026, 12, 11, 10, 0, tzinfo=CN_TZ)
+    repo.live_captured_at = _dt(2026, 12, 11, 8, 0, tzinfo=CN_TZ)  # 2 小时前，过期
+    result = await GetSectorBoard(scope_factory(repo)).execute(kind="industry", now=now)
+
+    assert result.fact["trade_date"] == "2026-11-20"  # 走 sector_board_rows 的假数据
+    assert result.fact["stale"] is True
+    assert any("不是今天" in note for note in result.fact["notes"])
 
 
 async def test_pool_returns_both_sides() -> None:

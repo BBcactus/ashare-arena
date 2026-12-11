@@ -145,6 +145,18 @@ class _BoardRepo:
     async def sector_board_rows(self, *, kind: str = "industry", days: int = 6) -> dict:
         return self.payload
 
+    async def sector_daily_latest(self, *, kind: str) -> date | None:
+        # 这组用例都是历史日：不给今天快照，回退到日频读列（「不混日」行为不变）。
+        return None
+
+    async def latest_sector_flow_capture(self, *, trade_date: date) -> None:
+        return None
+
+    async def sector_board_live_rows(
+        self, *, kind: str = "industry", today: date, captured_at, days: int = 6
+    ) -> dict:
+        raise AssertionError("历史数据不应走盘中 live 路径")
+
     async def sector_profile_rows(self, board_code: str, *, days: int = 60) -> dict | None:
         return self.profile
 

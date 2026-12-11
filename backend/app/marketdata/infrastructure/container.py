@@ -775,7 +775,10 @@ class MarketDataContainer:
             market_repo_scope,
             live_max_age_seconds=max(s.sector_live_interval_seconds * 2, 240.0),
         )
-        self.get_sector_board = GetSectorBoard(market_repo_scope)
+        self.get_sector_board = GetSectorBoard(
+            market_repo_scope,
+            live_max_age_seconds=max(s.sector_live_interval_seconds * 2, 240.0),
+        )
         self.get_sector_pool = GetSectorPool(market_repo_scope)
         self.get_sector_profile = GetSectorProfile(market_repo_scope)
         self.get_news = GetNews(market_repo_scope)
