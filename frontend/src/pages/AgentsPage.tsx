@@ -33,11 +33,13 @@ const STATUS_FILTERS: { value: MyAgentFilter; label: string }[] = [
   { value: "deleted", label: "已删除" },
 ];
 
-const AUTO_LEVEL_LABEL: Record<string, string> = {
-  L0: "L0 只读",
-  L1: "L1 半自动",
-  L2: "L2 全自动",
-};
+/**
+ * 自动档位自 item 480 起已退役：L0/L1/L2 仍随账户返回，但只作历史展示，
+ * 不再约束下单（真实闸门是账户 mandate 与自动执行开关）。徽章带这句 title，
+ * 避免被读成「还能靠档位限制交易」。
+ */
+const AUTO_LEVEL_RETIRED_HINT =
+  "自 item 480 起该档位仅展示，不再约束下单；真实闸门是账户 mandate 与自动执行开关";
 
 /** 列表页的状态开关：乐观切换，失败自动回滚（图标按钮，卡上不多一行字）。 */
 function StatusToggle({ agent }: { agent: MyAgent }) {
@@ -109,8 +111,12 @@ function AgentRow({
                   {AGENT_DELETED_LABEL}
                 </Badge>
               ) : null}
-              <Badge variant="outline" className="text-[10px] font-normal">
-                {AUTO_LEVEL_LABEL[agent.auto_level] ?? agent.auto_level}
+              <Badge
+                variant="outline"
+                className="text-[10px] font-normal"
+                title={AUTO_LEVEL_RETIRED_HINT}
+              >
+                {agent.auto_level}·已退役
               </Badge>
               <Badge variant="outline" className="text-[10px] font-normal">
                 {engineLabel(agent.engine)}

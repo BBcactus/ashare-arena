@@ -114,6 +114,10 @@ const LIFECYCLE_CLASS: Record<AgentStatus, string> = {
   disabled: "text-destructive",
 };
 
+/** 自动档位自 item 480 起已退役：仍返回 L0/L1/L2，但只作历史展示，不再约束下单。 */
+const AUTO_LEVEL_RETIRED_HINT =
+  "自 item 480 起该档位仅展示，不再约束下单；真实闸门是账户 mandate 与自动执行开关";
+
 function StatusBadge({ value }: { value: string }) {
   return (
     <Badge
@@ -400,7 +404,12 @@ function AgentTable({
                   </Badge>
                 ) : null}
               </div>
-              <div className="mt-1 text-xs text-muted-foreground">{agent.auto_level}</div>
+              <div
+                className="mt-1 text-xs text-muted-foreground"
+                title={AUTO_LEVEL_RETIRED_HINT}
+              >
+                {agent.auto_level} · 已退役
+              </div>
             </TableCell>
             <TableCell label="资产 / 今日盈亏" className="whitespace-nowrap text-right tabular-nums">
               {agent.account ? formatAmount(agent.account.equity) : "—"}
@@ -473,7 +482,14 @@ function OverviewTab({
             }
           />
           <Field label="执行端" value={detail.engine ?? "未绑定"} />
-          <Field label="自动档" value={detail.auto_level} />
+          <Field
+            label="自动档"
+            value={
+              <span title={AUTO_LEVEL_RETIRED_HINT}>
+                {detail.auto_level}（已退役）
+              </span>
+            }
+          />
           <Field label="生命周期" value={<StatusBadge value={detail.status} />} />
           <Field label="在赛" value={detail.contest?.name ?? "—"} />
         </div>
