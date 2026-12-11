@@ -13,6 +13,7 @@ import {
   nodesForTag,
   sortNodesForList,
   statusLabel,
+  uniqueGraphNodes,
   type AgentMemoryGraph,
   type MemoryGraphNode,
 } from "./memory-graph.ts";
@@ -117,4 +118,23 @@ test("graphSummary：统计孤立主题（degree 0），空图全 0", () => {
     tags: [{ tag: "risk", slugs: ["a", "b"] }],
   };
   assert.deepEqual(graphSummary(data), { nodes: 2, edges: 2, tags: 1, orphans: 1 });
+});
+
+test("uniqueGraphNodes：同 slug 只留第一个，并丢掉悬空边", () => {
+  const data = graph([
+    node({ slug: "risk-rules", degree: 1 }),
+    node({ slug: "risk-rules", path: "memory/archive/risk-rules.md" }),
+    node({ slug: "position" }),
+  ]);
+  data.edges = [
+    { source: "risk-rules", target: "position" },
+    { source: "ghost", target: "position" },
+  ];
+  const result = uniqueGraphNodes(data);
+  assert.deepEqual(
+    result.nodes.map((item) => item.slug),
+    ["risk-rules", "position"],
+  );
+  assert.equal(result.nodes[0].path, "memory/risk-rules.md");
+  assert.deepEqual(result.edges, [{ source: "risk-rules", target: "position" }]);
 });

@@ -27,8 +27,9 @@ from __future__ import annotations
 import json
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision: str = "20261214_role_preset_subs"
 down_revision: str | None = "20261213_agent_held_quota"
@@ -57,6 +58,7 @@ PRESET_ROLE_SUBSCRIPTIONS: dict[str, list[str]] = {
     ],
     "趋势跟随": [
         "market.sector_surge",
+        "market.box_breakout",
         "market.limit_up",
         "market.limit_down",
         "risk.take_profit",
@@ -166,7 +168,7 @@ PRESET_PLAYBOOK_SUBSCRIPTIONS: dict[str, list[str]] = {
     "shouyin": ["market.limit_down", "market.watch_hit"],
     "shouban": ["market.limit_up", "market.sector_surge"],
     "ma5_pullback": ["market.watch_hit", "risk.take_profit"],
-    "trend_follow": ["market.sector_surge", "risk.take_profit"],
+    "trend_follow": ["market.sector_surge", "market.box_breakout", "risk.take_profit"],
     "low_absorb": ["market.limit_down", "market.watch_hit"],
     "sector_rotate": ["market.sector_surge", "market.news_flash"],
 }

@@ -794,7 +794,13 @@ PRESET_ROLE_SUBSCRIPTIONS: dict[str, list[str]] = {
         "trading.order_filled",
         "risk.take_profit",
     ],
-    "趋势跟随": ["market.sector_surge", "market.limit_up", "market.limit_down", "risk.take_profit"],
+    "趋势跟随": [
+        "market.sector_surge",
+        "market.box_breakout",
+        "market.limit_up",
+        "market.limit_down",
+        "risk.take_profit",
+    ],
     # ---- 11 个游资
     "章盟主": ["market.limit_up", "market.sector_surge", "market.zt_pool_final", "market.lhb_publish"],
     "陈小群": ["market.limit_up", "market.limit_down", "market.sector_surge", "market.zt_pool_final"],
@@ -835,7 +841,7 @@ PRESET_PLAYBOOK_SUBSCRIPTIONS: dict[str, list[str]] = {
     "shouyin": ["market.limit_down", "market.watch_hit"],
     "shouban": ["market.limit_up", "market.sector_surge"],
     "ma5_pullback": ["market.watch_hit", "risk.take_profit"],
-    "trend_follow": ["market.sector_surge", "risk.take_profit"],
+    "trend_follow": ["market.sector_surge", "market.box_breakout", "risk.take_profit"],
     "low_absorb": ["market.limit_down", "market.watch_hit"],
     "sector_rotate": ["market.sector_surge", "market.news_flash"],
 }

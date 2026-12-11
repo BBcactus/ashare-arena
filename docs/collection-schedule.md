@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -52,10 +52,12 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
 | 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |
 | 16:36 | `sector-flow-tick-purge` 清理 5 天前的盘中逐只资金流快照（保留期 `SECTOR_FLOW_TICK_RETENTION_DAYS`，默认 5；重跑幂等） | `sector_flow_tick` |
+| 16:38 | `screen-live-purge` 清理 30 天前的盘中箱体突破命中（保留期 `SCREEN_LIVE_HIT_RETENTION_DAYS`，默认 30；按 `trade_date` 精确删除超期行，重跑幂等） | `screen_live_hit` |
 | 交易日每分钟窗口结束 | `market-minute` 按 Agent 订阅间隔生成，覆盖 09:15–09:25、09:30–11:30、13:00–15:00，按选中的模块共享采集 | `event` / `wake_queue` |
 | 竞价过程 09:15–09:25（交易日，每 `AUCTION_PROCESS_INTERVAL_SECONDS` 默认 20s） | `auction-process` 竞价**逐帧**采集（S2–S3）：闸门放在 `due` 里（`is_open_auction` + 交易日），窗口外连 DB session 都不开；`AUCTION_PROCESS_ENABLED` 默认关，关掉时**不注册**任务（管理端不会出现永远 skipped 的条目）。读侧见 `auction_process_get` / `GET /market/auction/process`，与 09:25 定盘快照 `auction_daily`（`auction_get`）分工 | `auction_frame` |
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
 | 连续竞价每 2 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 逐只快照落库 + 内存聚合） | `sector_flow_tick`（一拍约 5570 行，一天约 67 万行） |
+| 连续竞价 09:35 后每 3 分钟（09:35–11:30 / 13:00–14:57） | `screen-live` 盘中箱体突破扫描：全市场 `clist` 分页取快照 → 20 根已完成日线现算箱体 → 命中 upsert `screen_live_hit` 并只对新命中发 `market.box_breakout`；间隔走 `collection.screen_live.interval_seconds`（默认 180，60–600），阈值走 `SCREEN_LIVE_*` env | `screen_live_hit` / `event` |
 
 > **item 243 S5（2026-11-26）**：新增 `agent-context-cleanup`（04:10，排在采集与盘中之前）。它沿用
 > `add_daily_job`，**只在交易日跑**——长假期间不跑不影响结果，下一个交易日补跑即可（扫描谓词按

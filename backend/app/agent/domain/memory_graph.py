@@ -98,12 +98,49 @@ def extract_memory_links(body: str) -> tuple[str, ...]:
     return tuple(links)
 
 
+def _is_preferred(candidate: MemoryDocument, current: MemoryDocument) -> bool:
+    """同 slug 时谁代表这个主题：正本优先于归档副本，再比 updated，最后比 path。"""
+    candidate_archived = "/archive/" in candidate.path
+    current_archived = "/archive/" in current.path
+    if candidate_archived != current_archived:
+        return not candidate_archived
+    candidate_updated = candidate.updated or ""
+    current_updated = current.updated or ""
+    if candidate_updated != current_updated:
+        return candidate_updated > current_updated
+    return candidate.path < current.path
+
+
+def _dedupe_by_slug(documents: Sequence[MemoryDocument]) -> list[MemoryDocument]:
+    """同名主题只留一份（保持原顺序）。
+
+    `slug` 是文件名去扩展名，`memory/x.md` 与 `memory/archive/x.md` 会撞成同一个
+    slug；图谱拿 slug 当节点 id，重复节点会让前端图的节点数组比数据条数少一条，
+    ECharts 布局时对 `undefined` 写 `dataIndex` 直接抛 TypeError，整页白屏。
+    """
+    kept: dict[str, MemoryDocument] = {}
+    for doc in documents:
+        current = kept.get(doc.slug)
+        if current is None or _is_preferred(doc, current):
+            kept[doc.slug] = doc
+    seen: set[str] = set()
+    ordered: list[MemoryDocument] = []
+    for doc in documents:
+        if kept.get(doc.slug) is not doc or doc.slug in seen:
+            continue
+        seen.add(doc.slug)
+        ordered.append(doc)
+    return ordered
+
+
 def build_memory_graph(
     documents: Sequence[MemoryDocument], *, status: str | None = None
 ) -> MemoryGraph:
     """把主题记忆组成图谱；`status` 过滤只影响节点集合，两端都在集合内的边才保留。"""
     wanted = _parse_graph_status(status)
     selected = [doc for doc in documents if wanted is None or doc.status == wanted]
+    # 同名主题只留一份：`memory/x.md` 与 `memory/archive/x.md` 是同一个 slug。
+    selected = _dedupe_by_slug(selected)
     by_slug = {doc.slug: doc for doc in selected}
     outgoing: dict[str, tuple[str, ...]] = {}
     edges: list[MemoryGraphEdge] = []

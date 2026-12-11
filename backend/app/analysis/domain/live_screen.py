@@ -31,10 +31,15 @@ class LiveScreenHistoryRow:
 
 @dataclass(frozen=True, slots=True)
 class LiveScreenHistory:
-    """一次扫描的箱体截面。`trade_dates` 是所用 20 个交易日（升序）。"""
+    """一次扫描的箱体截面。`trade_dates` 是所用 20 个交易日（升序）。
+
+    `short_bars` 是窗口内 bar 不足 20 根、因此没进 `rows` 的票数（次新/长期
+    停牌）。它只用于上报 gap，不参与求值——缺数据不当 0。
+    """
 
     rows: tuple[LiveScreenHistoryRow, ...] = ()
     trade_dates: tuple[date, ...] = ()
+    short_bars: int = 0
 
     def by_code(self) -> dict[str, LiveScreenHistoryRow]:
         return {row.code: row for row in self.rows}

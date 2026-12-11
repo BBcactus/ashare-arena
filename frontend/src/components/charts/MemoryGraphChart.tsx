@@ -2,7 +2,11 @@ import { useEffect, useRef } from "react";
 import * as echarts from "echarts";
 import type { EChartsOption } from "echarts";
 
-import type { AgentMemoryGraph, MemoryStatus } from "@/lib/memory-graph";
+import {
+  type AgentMemoryGraph,
+  type MemoryStatus,
+  uniqueGraphNodes,
+} from "@/lib/memory-graph";
 import { MEMORY_STATUS_COLORS, chartTokens } from "./chart-theme";
 
 interface MemoryGraphChartProps {
@@ -38,7 +42,9 @@ function tooltipHtml(params: unknown, graph: AgentMemoryGraph): string {
 
 function buildOption(graph: AgentMemoryGraph, activeSlug: string | null): EChartsOption {
   const tokens = chartTokens();
-  const titles = new Map(graph.nodes.map((node) => [node.slug, node.title]));
+  // 节点 id 撞车会让 ECharts 的 graph 布局抛 TypeError 白屏，先按 slug 收敛。
+  const { nodes, edges } = uniqueGraphNodes(graph);
+  const titles = new Map(nodes.map((node) => [node.slug, node.title]));
   return {
     // 力导向每帧重排，动画只会让「点开的是哪个」难对上；交互热区随数据变化。
     animation: false,
@@ -52,8 +58,8 @@ function buildOption(graph: AgentMemoryGraph, activeSlug: string | null): EChart
         layout: "force",
         roam: true,
         draggable: true,
-        // 节点 id 用 slug（唯一），显示名走 title——主题名可能重名，slug 不会。
-        data: graph.nodes.map((node) => ({
+        // 节点 id 用 slug（同名主题已在上游收敛），显示名走 title——主题名可能重名。
+        data: nodes.map((node) => ({
           id: node.slug,
           name: node.slug,
           symbolSize: symbolSize(node.degree),
@@ -63,7 +69,7 @@ function buildOption(graph: AgentMemoryGraph, activeSlug: string | null): EChart
             borderWidth: node.slug === activeSlug ? 3 : 0,
           },
         })),
-        links: graph.edges.map((edge) => ({
+        links: edges.map((edge) => ({
           source: edge.source,
           target: edge.target,
         })),
