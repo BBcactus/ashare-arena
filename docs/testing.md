@@ -261,6 +261,9 @@ cd backend && .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke --to-r
   `pg_class.relispartition` 反射出**当前库里真实存在的**分区子表，经
   `set_partition_child_tables()` 注入 `autogenerate_include_object` 豁免；
   不按表名前缀猜，父表本身仍参与 diff（父表漏登记照样报漂移，不掩盖普通表）。
+  **可接受边界**：分区子表的局部索引等子表级对象按设计不进 diff——PG 禁止子表
+  独有的列变更（分区列形状恒等于父表），这类对象没有独立演进空间；父表与普通表
+  的漂移不受影响。
   实现：`backend/app/shared/infra/autogenerate_filters.py`，单测
   `backend/tests/test_autogenerate_filters.py`。
 - 本地复现：`cd backend && python -m alembic check`（需要 `DATABASE_URL` 指向已 upgrade 到 head 的库）。

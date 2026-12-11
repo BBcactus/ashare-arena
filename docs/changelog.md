@@ -24,7 +24,7 @@ code_anchor: []
 - **验证**（2026-12-11，临时库 `arena_fix101_verify`，`DATABASE_URL` / `ARENA_TEST_DATABASE_URL` 同指、去代理）：
   - 基线红（同流程、修复前代码）：`alembic check` 报 11 ops——6×`remove_table`（`fact_indicator_daily` 父表 + 5 子表）、`remove_table screen_live_hit`、`remove_index ix_screen_live_hit_board`、`remove_index` + `add_index ix_oms_order_auction_pending`、`modify_type oms_auction_settlement.auction_price`（12,3 → 10,3）。
   - 修复后：重建全新库 → `alembic upgrade head` → `alembic check` 连续两次 `No new upgrade operations detected.`（exit 0，幂等）。
-  - 全量 `pytest tests -q`（同临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6422 passed / 70 skipped / 0 failed**（256.72s；新增 5 条 metadata/过滤器契约用例）。
+  - 全量 `pytest tests -q`（同临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6422 passed / 70 skipped / 0 failed**（256.72s；新增 6 条 metadata/过滤器契约用例）。
   - `ruff check app tests` All checks passed；`scripts.alembic_roundtrip_smoke` 全链 **401 步通过**（含降级腿，env.py 的外部连接 + search_path 隔离路径实测）；`check-migration.py` 133 个迁移 0 新增、单头 `20261285_screen_live_hit`；`check-layering.py` 5 条「新增」在 clean `origin/develop` 的 detached worktree 上逐条复现（基线漂移，与本片无关）；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 通过；listener 版本门禁跳过（未改 listener 包）。
 - **已知 / 未做**：`alembic upgrade head --sql` 离线生成仍失败——迁移 `20261120_e96689f307e0` import 应用代码（`check-migration.py` 的 1 条存量 baseline，非本片引入）。autogenerate 不比对分区策略（`postgresql_partition_by`）与 PK 变更，这两类漂移本就不在 `alembic check` 覆盖范围内，沿用既有边界。
 
