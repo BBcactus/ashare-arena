@@ -127,9 +127,12 @@ class OmsOrder(Base):
         Index("ix_oms_order_queue_order", "status", "priority", "submitted_at", "id"),
         Index("ix_oms_order_parent_trigger", "parent_trigger_id"),
         # 开盘竞价待结算单：09:25 结算与 09:30 兜底清理都按这个部分索引扫。
+        # 索引列对齐库（迁移 20261279 建的是 `(submitted_at) WHERE auction_pending`）：
+        # 查询按 `submitted_at` 区间过滤并按其排序，布尔列本身做索引列没有选择性；
+        # 库是部署事实，模型跟库走，不为索引重建写迁移。
         Index(
             "ix_oms_order_auction_pending",
-            "auction_pending",
+            "submitted_at",
             postgresql_where=text("auction_pending"),
         ),
     )
@@ -347,7 +350,10 @@ class OmsAuctionSettlement(Base):
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     trade_date: Mapped[date] = mapped_column(Date, nullable=False)
     code: Mapped[str] = mapped_column(TEXT, nullable=False)
-    auction_price: Mapped[Decimal | None] = mapped_column(PRICE)
+    # 精度对齐库与 docs/data-model.md（迁移 20261279 建的是 numeric(12,3)，
+    # 见 item 101）：比项目统一价格口径 PRICE(10,3) 更宽，只会更安全；
+    # 保持模型跟库走，避免为收窄精度写一条重建表的迁移。
+    auction_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
     status: Mapped[str] = mapped_column(TEXT, nullable=False)  # settled | gap
     source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     filled_orders: Mapped[int] = mapped_column(

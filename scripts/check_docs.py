@@ -153,15 +153,16 @@ def code_tables() -> set[str]:
 
 
 def core_tables() -> set[str]:
-    """Core 投影表（`table("name", ...)`）也算「代码里存在」。
+    """Core 表定义（`table("name", ...)` / `Table("name", ...)`）也算「代码里存在」。
 
     物化大表刻意不建 ORM 类（读写都用最小列投影，见
     `backend/app/analysis/infrastructure/indicator_table.py`），没有 `__tablename__`。
+    两种写法都要认：轻量投影常用 `table()`，登记进 `Base.metadata` 的是 `Table()`。
     只用于「文档声明的表是否存在」这个方向；反向的「代码表没写进字典」仍按 ORM 判定，
     避免把 `pg_class` 这类系统表投影报成缺文档。
     """
     found: set[str] = set()
-    pattern = re.compile(r'\btable\(\s*"([a-z][a-z0-9_]*)"')
+    pattern = re.compile(r'\b(?:table|Table)\(\s*"([a-z][a-z0-9_]*)"')
     for py in (ROOT / "backend" / "app").rglob("*.py"):
         found |= set(pattern.findall(py.read_text(encoding="utf-8", errors="ignore")))
     return found

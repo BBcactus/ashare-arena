@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -255,6 +255,14 @@ cd backend && .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke --to-r
   规则只认 `_bak_` 中缀，`backup_orders` 这类正常表照常参与 diff。
 - **备份表留到 owner 决定删时**：写一条显式迁移 `op.drop_table(...)`，并在同一条 PR 里删掉/收窄
   豁免规则。不要为了让它从 `alembic check` 消失而「补模型声明」，也不要在迁移里删数据。
+- **分区子表豁免（item 101）**：声明式分区（`CREATE TABLE ... PARTITION OF`）的子表
+  （如 `fact_indicator_daily_2024..2027` / `_default` 及其分区索引）列形状永远跟随父表，
+  metadata 只登记父表、子表不登记。`env.py` 在 diff 前从 `pg_inherits` +
+  `pg_class.relispartition` 反射出**当前库里真实存在的**分区子表，经
+  `set_partition_child_tables()` 注入 `autogenerate_include_object` 豁免；
+  不按表名前缀猜，父表本身仍参与 diff（父表漏登记照样报漂移，不掩盖普通表）。
+  实现：`backend/app/shared/infra/autogenerate_filters.py`，单测
+  `backend/tests/test_autogenerate_filters.py`。
 - 本地复现：`cd backend && python -m alembic check`（需要 `DATABASE_URL` 指向已 upgrade 到 head 的库）。
 
 ### listener 版本 bump 门禁（改了包必须 bump）
