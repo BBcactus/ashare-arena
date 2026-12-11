@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #310 增量复评收口——`--apply-no-entry` 护栏 + 三条延后债进 roadmap（item 108 评审，2026-12-12）
+
+- **背景**：PR #310 的增量复评（`/tmp/review-310-increment.md`）P0/P1/P2=0，7 条 P3。合并前只处理三条：P3-1 护栏、P3-6 延后债登记、P3-4/5 计数与文案，外加 P3-7 文档；P3-2/P3-3 归入登记项。
+- **P3-1 `--apply-no-entry` 必须与 `--apply` 同用**：`diagnose()` 原来的只读条件是 `not apply and not apply_no_entry`，单独给 `--apply-no-entry` 会**隐式进入写模式**，把 orphan_contest / terminal_contest / inactive_entry 三类也一并收口——只想复核 no_entry 的操作员会误收其它账户。现在守卫在任何 DB 连接之前拒绝执行（返回 2 并提示需与 `--apply` 同用）；用例 `test_apply_no_entry_without_apply_is_refused` 断言返回非 0、`apply_fixes` 零调用（monkeypatch 引擎工厂，证明连读库路径都没进），在增量修复前的 head（原 `bf70d154`，本轮按 P3-4 修正 commit 计数后已改写）上红在 `AssertionError: 单独 --apply-no-entry 不应进入读库/写库路径`。
+- **P3-6 延后债进 roadmap（不撞号）**：`docs/roadmap.md` 缺口表新开 **#28**（取消赛事「先退费、后 release/清池」顺序不一致，adv P2-4）、**#29**（管理员归档/解档入口缺赛事闸门：ACTIVE+归档账户仍 -100% 爆仓、`RestoreAccount` 缺 `is_contest` 闸门、解档后重试验资把已回流的 ALLOCATE 仍算作已注资——adv P2-5 / 审计 P2-12 / 增量 P3-2）、**#30**（管理端账户规则端点能改比赛账户规则、无 entry 时改 `initial_capital` 后重试与旧注资额静默偏离——评审 P3-6 / 增量 P3-3）。本文件与 PR 里的「item 109」统一改称 **Orca 跟踪项 109**（项目 item 109 是 2026-11-23 的日权益快照，直接写 item 109 会撞号）。
+- **P3-4 / P3-5 计数与文案**：`bf70d154` 的 commit message 里红绿计数按实测改正为 **9 failed / 13 passed**、**28 passed**（amend 后 force-with-lease 推送）；PR 正文的 `[warn]` 文案与实际输出统一为「之后重试报名会得 `409 contest.account_archived`」。
+- **P3-7 api-reference**：join 409 `contest.insufficient_funds` 的 `detail` 说明补 `already_funded` / `fee_paid`（命中已有出资时才出现），并写明**重试验资**下 `required` 是「本次还差」的差额语义，不是整笔。
+- **验证**（2026-12-12，本片 head 上；临时库 `arena_fix108_r3` 全新 `alembic upgrade head`）：`tests/test_diagnose_contest_accounts.py` **7 passed**（含新护栏用例，同一用例在增量修复前红在「不应进入读库/写库路径」）；全量 `pytest tests -q` **6547 passed / 70 skipped / 0 failed**（243.58s）；`ruff check app tests` 与改动脚本 All checks passed；`scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 544 段 → 547 段（新增 3 段、一段不少）；`check-migration.py` 135 个迁移 0 新增、单头 `20261287_auction_pending_fix`；`alembic check` 零漂移。本轮未改前端与 listener，前端与 listener 门禁沿用上一轮的通过结论。
+
 ### ✅ 已落地：PR #310 评审收口——重试验资补差 / `no_entry` 只报告 / 结算收 PENDING / 回执真状态 / 参数键白名单（item 108 评审，2026-12-12）
 
 - **背景**：PR #310 的两路评审（`/tmp/review-310-correctness.md` 正确性、`/tmp/review-310-adversarial.md` 对抗性）P0=0 / P1=0，但四条 P2 与四条选定 P3 必须在本片收口。这一轮的共性是**修复「上一片自己造出的新洞」**：P2-02 调序只证明了「失败会退费」，没证明「重试真能走完」；诊断脚本把「可被重试复用」的账户当成「可回收」；P2-07 的补偿结算回执抄了理想态。
@@ -23,7 +32,7 @@ code_anchor: []
 - **P2-C 回执报库内真实状态**：ARCHIVED 补偿结算的 `status` 过去写死 `"finished"`（库里仍是 `archived`，调用方据此以为状态被翻回）。改为 `stored.status.value`，首次结算与重放两条返回路径同口径。
 - **P3-5 参数键白名单 + 顶层 `allowed_playbooks`**：`contest_params.PARAM_KEYS = DEFAULT_PARAMS ∪ RULE_FLAT_KEYS ∪ {account_rules}`，`validate_contest_params` 在 `CreateContest` / `UpdateContest` 两个写入口拒绝未知**顶层**键（`422 contest.params_unknown`，`detail.unknown/allowed`，`mandate` 带「四档请写在 account_rules.mandate 里」的纠错提示）。过去 `params={"mandate": …}` 返回 200 并把无效键落库。同时把顶层 `allowed_playbooks` 补进 `RULE_FLAT_KEYS`：读（平铺别名）、写（`apply_contest_params` 顶层回落）、镜像（`normalize_contest_params` 由块重算）三条路都通，并因在 `RULE_FLAT_KEYS` 内自动进 `_LOCKED_RULE_KEYS`——已有报名时 PATCH 它返回 `409 contest.has_entries`。只校验顶层、只在写入口校验：存量老行仍能按 `normalize_contest_params` 读出来，不会因为历史脏键整场 500。
 - **P3-6 / P3-7 / P3-8**：上一段的两处用例数字按实测改正（Fake 11→**12** 条、`test_contest_entry_fee_pool.py` 四处→**五**处）；MCP `contest_me` 描述补 `rejected`（枚举此前少一态）；崩溃窗口「扣了费、没账户没 entry」不单开诊断类——脚本按账户出发扫不到纯流水形态，改为把**自愈路径**写进脚本 docstring 与 `docs/contest-config.md`：重试验资按差额、扣费按业务键净额，重试即收敛；确认不再重试的滞留按 `capital_transfer.dedupe_key = contest:{id}:entry:{agent}:*` 人工追（`--apply-no-entry` 不适用于这种无账户形态）。
-- **不做（登记 item 109）**：取消赛事「先退费再 release 奖金池」的顺序不一致（adv P2-4）、ACTIVE 报名 + 已归档账户仍 -100% 爆仓与管理员归档入口缺赛事闸门（adv P2-5 / 审计 P2-12）、管理端账户规则接口能改比赛账户规则（评审 P3-6）。
+- **不做（登记 `docs/roadmap.md` #28–#30，Orca 跟踪项 109）**：取消赛事「先退费再 release 奖金池」的顺序不一致（adv P2-4，#28）、ACTIVE 报名 + 已归档账户仍 -100% 爆仓与管理员归档/解档入口缺赛事闸门（adv P2-5 / 审计 P2-12 / 增量 P3-2，#29）、管理端账户规则接口能改比赛账户规则与无 entry 改初始资金的重试偏离（评审 P3-6 / 增量 P3-3，#30）。
 - **用例（先红后绿；基线 = 本片头 `ad809e54` 的 `git archive` 副本 + overlay 四个测试文件，app/scripts 保持基线）**：**9 failed / 13 passed**——
   - P2-C：`assert 'finished' == 'archived'`（回执写死）；
   - P2-B ×2：`EntryStatus.PENDING_APPROVAL is EntryStatus.CANCELLED` 断言失败（结算/重放后报名仍 pending）；

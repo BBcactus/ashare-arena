@@ -10,7 +10,9 @@
     .venv/Scripts/python.exe -m scripts.diagnose_contest_accounts             # 只读
     .venv/Scripts/python.exe -m scripts.diagnose_contest_accounts --apply     # 真收口
     .venv/Scripts/python.exe -m scripts.diagnose_contest_accounts --apply --apply-no-entry
-        # 连 no_entry（无报名、未交易、有本金）一起收口；会挡住该 agent 重试报名
+        # 连 no_entry（无报名、未交易、有本金）一起收口；会挡住该 agent 重试报名。
+        # `--apply-no-entry` 只扩大 `--apply` 的范围，**必须与 `--apply` 同时给**；
+        # 单独使用会被拒绝（评审 P3-1：不能让它隐式进入写模式）
 
 分类（`FIXABLE` 的才受 `--apply` 影响）：
 
@@ -362,6 +364,15 @@ async def apply_fixes(
 
 
 async def diagnose(*, apply: bool, apply_no_entry: bool = False) -> int:
+    if apply_no_entry and not apply:
+        # 只扩大范围、不单独开启写模式（评审 P3-1）：过去单独给 `--apply-no-entry`
+        # 会走进写路径，把 orphan_contest / terminal_contest / inactive_entry 三类
+        # 也一并收口——一个只想看 no_entry 的操作员随手带上这个旗标就会误收账户。
+        print(
+            "拒绝执行：--apply-no-entry 只把 no_entry 并入收口范围，"
+            "必须与 --apply 同时使用（只读请两个都不加）。"
+        )
+        return 2
     engine = create_async_engine(settings.database_url)
     try:
         async with engine.connect() as conn:
@@ -370,7 +381,7 @@ async def diagnose(*, apply: bool, apply_no_entry: bool = False) -> int:
         await engine.dispose()
 
     print(render_report(rows, include_no_entry=apply_no_entry))
-    if not apply and not apply_no_entry:
+    if not apply:
         fixable = len(fixable_rows(rows))
         print(f"\n只读模式：{fixable} 个可修复账户。确认无误后加 --apply 执行收口。")
         return 0
@@ -386,7 +397,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--apply-no-entry",
         action="store_true",
-        help="连 no_entry（无报名、未交易、有本金）一起收口；会挡住该 agent 重试报名",
+        help="把 no_entry（无报名、未交易、有本金）并入 --apply 的收口范围；"
+        "必须与 --apply 同时使用（单独给会被拒绝）",
     )
     args = parser.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8")

@@ -115,3 +115,40 @@ def test_default_fixable_set_excludes_no_entry() -> None:
     rows = [orphan, inactive, stale]
     assert fixable_rows(rows) == [orphan, inactive]
     assert fixable_rows(rows, include_no_entry=True) == [orphan, inactive, stale]
+
+
+async def test_apply_no_entry_without_apply_is_refused(monkeypatch) -> None:
+    """单独给 `--apply-no-entry` 拒绝执行，且三个常规可修类一个都不收（评审 P3-1）。
+
+    过去 `diagnose()` 的只读条件是 `not apply and not apply_no_entry`，只带
+    `--apply-no-entry` 会直接进写路径，把 orphan_contest / terminal_contest /
+    inactive_entry 也一并 release——想只看 no_entry 的操作员会误收其它账户。
+    """
+    from scripts import diagnose_contest_accounts as diag
+
+    rows = [
+        _row(contest_status=None),          # orphan_contest（可被 --apply 收口）
+        _row(contest_status="cancelled"),   # terminal_contest
+        _row(entry_status="cancelled"),     # inactive_entry
+        _row(),                             # no_entry（opt-in 才收口）
+    ]
+    assert {classify(row) for row in rows} == {
+        "orphan_contest", "terminal_contest", "inactive_entry", "no_entry",
+    }
+
+    released: list[bool] = []
+
+    async def fake_apply_fixes(rows, *, include_no_entry=False):
+        released.append(include_no_entry)
+        return 0
+
+    def fail_engine(url):  # pragma: no cover - 走到这里测试就失败了
+        raise AssertionError("单独 --apply-no-entry 不应进入读库/写库路径")
+
+    monkeypatch.setattr(diag, "apply_fixes", fake_apply_fixes)
+    monkeypatch.setattr(diag, "create_async_engine", fail_engine)
+
+    code = await diag.diagnose(apply=False, apply_no_entry=True)
+
+    assert code == 2
+    assert released == []  # 一个账户都没收（尤其那三个常规可修类）
