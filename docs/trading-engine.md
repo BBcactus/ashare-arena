@@ -2,7 +2,7 @@
 title: 撮合引擎
 aliases: [Trading Engine, 撮合]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -48,6 +48,16 @@ stateDiagram-v2
   （买解冻 `frozen_remaining()`、卖解冻 `position.frozen_qty`），只把状态和 `expired_at` 写成本态，
   事件是 `trading.order_expired`（P2），agent 能区分「被日终作废」和「被撤单」。
   对 `expired` 再撤单返回 `order.expired` 拒绝码。
+- **不变式**：`auction_pending=true ⇒ status 在途`（`submitted` / `partial`，Orca 跟踪项 107）。
+  `auction_pending` 是「09:15–09:30 挂单，等 09:25 按开盘价一次性撮合」的竞价池标记
+  （部分索引 `ix_oms_order_auction_pending`、09:30 matcher 兜底都按它选单），终态行留着它
+  会让回执自相矛盾（`status=cancelled` 却 `auction_pending=true`）、索引持续吃终态行。
+  因此**进终态只有一个入口**：`Order.enter_terminal()` 在同一动作里置状态 + 盖终态时间戳
+  （`filled_at`/`cancelled_at`/`expired_at`）+ 清 `auction_pending`，覆盖撤单、日终废单、
+  收口撤单、归档作废、成交五条转换；不许再散写 `order.status = OrderStatus.X`
+  （守卫用例 `backend/tests/test_trading_auction_pending_terminal.py`）。
+  历史污染行由迁移 `20261287_auction_pending_fix` 一次性回填；
+  `clear_auction_pending` 只兜底**在途**行，不越界改终态行——那是清理边界，不是靠它补漏。
 
 ## 三、下单时序（前置风控）
 

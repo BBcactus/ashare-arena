@@ -246,8 +246,7 @@ class LiquidateAccountAtMarket:
                         )
                         await self.repo.save_position(position)
                 reason = f"{self.note or '账户收口'}：撤在途委托"
-                current.status = OrderStatus.CANCELLED
-                current.cancelled_at = at
+                current.enter_terminal(OrderStatus.CANCELLED, at=at)
                 current.reason = (
                     f"{current.reason} | {reason}" if current.reason else reason
                 )

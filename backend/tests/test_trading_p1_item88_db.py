@@ -587,6 +587,8 @@ async def test_auction_settle_skips_archived_account() -> None:
         account = await _account_row(account_id)
         assert order.status == "cancelled"
         assert "归档" in order.reason
+        # 终态 = 退出竞价池（Orca 跟踪项 107）：归档作废与撤单同一入口，标记不得残留
+        assert order.auction_pending is False
         assert account.frozen_cash == Decimal("0.00"), "作废必须解冻，否则钱锁死在归档户"
         assert account.cash == Decimal("100000.00")
         async with session_scope() as session:

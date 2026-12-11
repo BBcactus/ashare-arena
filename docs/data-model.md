@@ -2033,6 +2033,7 @@ parent_trigger_id bigint NULL      -- 本单由哪条触发单下出（PR-2）
 replaces_order_id bigint NULL      -- 改单场景：被替换的原委托（PR-2）
 priority        int         -- 撮合优先级，默认 100；保护子单 10 / 条件子单 50（PR-2）
 auction_pending bool        -- 09:15–09:30 下的 full 单：09:25 由开盘竞价结算撮合，09:30 兜底清标记
+                            -- 不变式 true ⇒ status ∈ (submitted, partial)：终态行恒 false
 ```
 
 > `origin/priority` 迁移时先加 nullable 列、按 `agent_id` 回填后再 `SET DEFAULT`；

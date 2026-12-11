@@ -315,16 +315,22 @@ class TradingRepository(Protocol):
     async def list_auction_pending_orders(
         self, *, since: datetime, before: datetime
     ) -> list[Order]:
-        """`auction_pending=true`、未成交、提交时间在 `[since, before)` 的委托。
+        """`auction_pending=true` 且**在途**（`submitted`/`partial`）、提交时间在
+        `[since, before)` 的委托。
 
         09:25 结算用 `before=09:25:00`：之后提交的单属于「券商暂存」，不参与本次
         开盘价撮合，09:30 直接转连续竞价。
         """
 
     async def clear_auction_pending(self, *, since: datetime) -> int:
-        """把 `since` 之后提交的 `auction_pending=true` 全部清掉，返回清除行数。
+        """把 `since` 之后提交的**在途**（`submitted`/`partial`）竞价单标记清掉，
+        返回清除行数。
 
         09:30 matcher 兜底用：结算漏跑 / 开盘价 gap 时，竞价单不能永远卡在 pending。
+        终态行**不在清理范围**（`status` 过滤是有意的清理边界）：不变式
+        `auction_pending=true ⇒ status 在途` 由 `Order.enter_terminal` 在终态转换时
+        保证，历史污染行由迁移 `20261287_auction_pending_fix` 回填——兜底清理
+        不越界改终态行，否则终态转换漏清标记会被它悄悄抹平（Orca 跟踪项 107）。
         """
 
     async def get_auction_snapshot(

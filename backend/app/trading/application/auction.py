@@ -346,8 +346,9 @@ class SettleOpenAuction:
                 # 归档账户不参与任何撮合（PR #292 对抗评审 P2-1）：归档闸门正常会
                 # 挡住「有在途委托的账户」，这里兜底两类可达路径——闸门上线前的
                 # 历史残留，以及「闸门通过 → 并发落竞价单 → 归档提交」的竞态。
-                # 与 matcher 同一套账务：解冻 → cancelled → 事件，不产生成交。
-                fresh.auction_pending = False
+                # 与 matcher 同一套账务：解冻 → cancelled → 事件，不产生成交；
+                # 终态转换（含退出竞价池）统一由 `terminate_archived_order` →
+                # `Order.enter_terminal` 收口，这里不再单独清 `auction_pending`。
                 await terminate_archived_order(
                     self._repo,
                     fresh,

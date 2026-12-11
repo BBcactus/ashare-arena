@@ -178,7 +178,9 @@ class OmsOrder(Base):
     parent_trigger_id: Mapped[int | None] = mapped_column(BigInteger)
     replaces_order_id: Mapped[int | None] = mapped_column(BigInteger)
     priority: Mapped[int | None] = mapped_column(Integer, server_default=text("100"))
-    # 开盘集合竞价挂单：09:25 结算前为 true；结算未成交 / 09:30 兜底后置 false
+    # 开盘集合竞价挂单：09:15–09:30 下单为 true，09:25 结算未成交 / 09:30 兜底后置
+    # false。不变式：`true ⇒ status 在途`——终态转换经 `Order.enter_terminal` 一并
+    # 清零（Orca 跟踪项 107），历史污染行由迁移 `20261287_auction_pending_fix` 回填。
     auction_pending: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
