@@ -114,6 +114,29 @@ export function sortNodesForList(nodes: MemoryGraphNode[]): MemoryGraphNode[] {
   );
 }
 
+/** 按 slug 收敛节点，并丢掉两端不在节点表里的边。
+ *
+ * 后端已经按 slug 去重；这里再兜一层：ECharts 的 graph 系列按节点 `id` 建表，
+ * 重复 id 会让内部节点数组比数据条数少一条，布局阶段对 `undefined` 写 `dataIndex`
+ * 直接抛 TypeError，整个记忆页白屏。宁可少画一个点，也不要整页挂掉。
+ */
+export function uniqueGraphNodes(graph: AgentMemoryGraph): {
+  nodes: MemoryGraphNode[];
+  edges: MemoryGraphEdge[];
+} {
+  const nodes: MemoryGraphNode[] = [];
+  const seen = new Set<string>();
+  for (const node of graph.nodes) {
+    if (seen.has(node.slug)) continue;
+    seen.add(node.slug);
+    nodes.push(node);
+  }
+  const edges = graph.edges.filter(
+    (edge) => seen.has(edge.source) && seen.has(edge.target),
+  );
+  return { nodes, edges };
+}
+
 /** 图例上的计数：节点 / 边 / 标签，以及没有任何互引的孤立主题。 */
 export function graphSummary(graph: AgentMemoryGraph | undefined): {
   nodes: number;

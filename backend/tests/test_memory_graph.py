@@ -359,3 +359,33 @@ async def test_admin_route_404s_for_unknown_agent_and_returns_graph(
         "tags": [],
         "status": "active",
     }
+
+
+# ---------------------------------------------------------------- 同名主题去重
+
+
+def test_same_slug_from_archive_copy_collapses_into_one_node() -> None:
+    """`memory/x.md` 与 `memory/archive/x.md` 同 slug：只出一个节点，边仍认这个名字。"""
+    graph = _graph(
+        _doc("memory/risk-rules.md", body="见 [[position]]"),
+        _doc("memory/archive/risk-rules.md", body="旧版本"),
+        _doc("memory/position.md"),
+    )
+    assert [node.slug for node in graph.nodes] == ["risk-rules", "position"]
+    # 保留的是正本（非 archive 路径）
+    assert graph.nodes[0].path == "memory/risk-rules.md"
+    assert [(edge.source, edge.target) for edge in graph.edges] == [
+        ("risk-rules", "position")
+    ]
+
+
+def test_same_slug_prefers_updated_when_both_are_archived() -> None:
+    """都在 archive/ 下时比 updated；updated 相同再按 path 字典序，保证确定性。"""
+    older = build_memory_document(
+        "memory/archive/a/risk-rules.md", "---\nupdated: 2026-12-01\n---\n# 旧版本\n"
+    )
+    newer = build_memory_document(
+        "memory/archive/b/risk-rules.md", "---\nupdated: 2026-12-09\n---\n# 新版本\n"
+    )
+    graph = _graph(older, newer)
+    assert [node.path for node in graph.nodes] == ["memory/archive/b/risk-rules.md"]
