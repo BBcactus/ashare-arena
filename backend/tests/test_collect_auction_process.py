@@ -451,8 +451,12 @@ class _RecordingScheduler:
         self.jobs.append({"name": name, "seconds": seconds, "run": run, "due": due})
 
 
-def test_job_registered_only_when_enabled() -> None:
-    """默认关闭（shadow）：关着就不注册，任务列表里不留一个永远 skipped 的条目。"""
+def test_job_always_registered_switch_lives_in_admin_config() -> None:
+    """item 497：去掉 env 硬门——任务无条件注册，跑不跑由后台开关决定。
+
+    `auction_process_enabled` 已删除；默认关（shadow）由注册表 `enabled=False` 表达，
+    管理员在「数据接口」页打开后即时生效。
+    """
     from types import SimpleNamespace
 
     from app.main import register_auction_process_job
@@ -463,13 +467,15 @@ def test_job_registered_only_when_enabled() -> None:
     register_auction_process_job(
         scheduler,
         marketdata,
-        SimpleNamespace(auction_process_enabled=False, auction_process_interval_seconds=20.0),
+        SimpleNamespace(auction_process_interval_seconds=20.0),
     )
-    assert scheduler.jobs == []
+
+    assert [job["name"] for job in scheduler.jobs] == ["auction-process"]
+    assert scheduler.jobs[0]["seconds"] == 20.0
 
 
 def test_job_registered_at_20s_with_auction_window_gate() -> None:
-    """开启后：interval=配置值，`due` 只在交易日 09:15–09:25 放行。"""
+    """interval=配置值，`due` 只在交易日 09:15–09:25 放行。"""
     from types import SimpleNamespace
 
     from app.main import register_auction_process_job
@@ -480,7 +486,7 @@ def test_job_registered_at_20s_with_auction_window_gate() -> None:
     register_auction_process_job(
         scheduler,
         marketdata,
-        SimpleNamespace(auction_process_enabled=True, auction_process_interval_seconds=20.0),
+        SimpleNamespace(auction_process_interval_seconds=20.0),
     )
 
     assert len(scheduler.jobs) == 1

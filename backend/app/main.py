@@ -280,8 +280,9 @@ def register_auction_process_job(scheduler: DataScheduler, marketdata, settings)
     抽成模块级函数是为了装配测试能直接断言「jobs 含 auction-process + 时段闸门生效」
     （沿用 `register_t1_roll_job` 的写法）。
 
-    `auction_process_enabled` 默认 False（先 shadow 观察一周），关掉时**不注册**任务，
-    所以管理端任务列表里也不会出现一个永远 skipped 的条目。
+    **开关在后台**（item 497）：这里无条件注册，跑不跑由 `DataScheduler` 读
+    `collection.auction_process.enabled` 决定（默认关 = 先 shadow 观察）。管理员在
+    「数据接口」页打开/暂停即时生效，不需要改 env、不需要重启。
     """
 
     async def _collect_auction_process() -> dict:
@@ -295,8 +296,6 @@ def register_auction_process_job(scheduler: DataScheduler, marketdata, settings)
                 ).execute()
             ).to_payload()
 
-    if not settings.auction_process_enabled:
-        return
     scheduler.add_interval_job(
         "auction-process",
         settings.auction_process_interval_seconds,

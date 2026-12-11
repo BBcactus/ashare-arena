@@ -238,9 +238,11 @@ class Settings(BaseSettings):
     auction_enabled: bool = True
     # 集合竞价**过程**多帧采集（auction_frame，S3）：09:15–09:25 按 20 秒节律抓全市场
     # 虚拟匹配价/量，落 `auction_frame`（与 auction_daily 并存，不被 matcher/风控读）。
-    # 默认关：先 shadow 观察一周再开（设计稿 §5.2）。间隔**不要改成 3s/30s**——
-    # 调度器 tick 20s，30s 实际会退化成 40s；3s 会让一帧（全市场 ≈45 个请求）自激堆积。
-    auction_process_enabled: bool = False
+    # **开关与间隔在后台**「数据接口」页（`collection.auction_process.enabled` /
+    # `interval_seconds`，默认关 = 先 shadow 观察一周，设计稿 §5.2）：改配置即时生效，
+    # 不用改 env 重启。这里的 `interval_seconds` 只是**注册默认值**，同时给读侧
+    # `GetAuctionProcess.expected_frames` 用。间隔**不要改成 3s/30s**——调度器 tick 20s，
+    # 30s 实际会退化成 40s；3s 会让一帧（全市场 ≈45 个请求）自激堆积。
     auction_process_interval_seconds: float = 20.0
     # 0 = 全市场（源适配器按 `securities.status='active'` 自解析）；>0 只采前 N 只，
     # 仅用于限流调试/压测，不要在生产靠它限制采集范围。

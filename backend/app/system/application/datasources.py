@@ -123,7 +123,9 @@ class CollectionSwitch:
         spec = endpoint_for_job(job_name)
         if spec is None:
             return True
-        return bool(self._params.get(spec.id, {}).get(PARAM_ENABLED, True))
+        # 未配置时回退注册表默认（`auction_process` 等 shadow 端点默认关），
+        # 不能写死 True，否则「默认关」在 admin 页上永远开不了也看不出来。
+        return bool(self._params.get(spec.id, {}).get(PARAM_ENABLED, spec.enabled))
 
     def job_interval(self, job_name: str, default: float) -> float:
         spec = endpoint_for_job(job_name)

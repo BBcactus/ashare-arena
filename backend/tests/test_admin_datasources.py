@@ -179,8 +179,8 @@ def test_registry_covers_every_scheduled_collection() -> None:
     """调度器里注册的采集任务必须都能在注册表里找到（否则后台漏管）。"""
     scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
     scheduled = {job.name for job in scheduler._jobs}
-    # 代码里唯一没进 _build_jobs 的两个采集任务（在 main.py 按 env 注册）
-    scheduled |= {"quote-snapshot", "news-collect"}
+    # 采集任务在 main.py 按注册表开关注册（不在 `_build_jobs` 里），照样要后台可管
+    scheduled |= {"quote-snapshot", "news-collect", "auction-process"}
 
     missing = [name for name in sorted(scheduled) if endpoint_for_job(name) is None]
     assert missing == [], f"注册表缺少调度任务：{missing}"
@@ -585,6 +585,67 @@ def test_scheduler_skips_disabled_endpoint() -> None:
 
     asyncio.run(_scenario())
     assert calls == ["pools"]
+
+
+def test_auction_process_endpoint_defaults_off_and_bounded() -> None:
+    """item 497：竞价过程帧进注册表，默认关（shadow），间隔限 10–300s。
+
+    开关从 env (`auction_process_enabled`) 挪到 `collection.auction_process.enabled`，
+    所以「默认关」必须在注册表里，不能靠 env 不注册任务。
+    """
+    spec = endpoint("auction_process")
+    assert spec.job_names == ("auction-process",)
+    assert spec.defaults()["enabled"] is False
+    assert spec.defaults()["interval_seconds"] == 20.0
+    assert (spec.min_interval_seconds, spec.max_interval_seconds) == (10.0, 300.0)
+    assert "09:15–09:25" in spec.note
+
+    # 未配置时开关回退注册表默认——写死 True 会让后台的「关」形同虚设
+    assert CollectionSwitch().job_enabled("auction-process") is False
+    assert CollectionSwitch().job_enabled("quote-snapshot") is True
+
+
+def test_scheduler_runs_auction_process_only_after_admin_enables_it() -> None:
+    """默认关时窗口内也不跑；后台打开后下一个 tick 就按配置间隔跑。"""
+    switch = CollectionSwitch()
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        is_enabled=switch.job_enabled,
+        interval_of=switch.job_interval,
+    )
+    scheduler._jobs = []
+    calls: list[str] = []
+
+    async def _job() -> dict[str, Any]:
+        calls.append("auction-process")
+        return {"frames": 1}
+
+    scheduler.add_interval_job(
+        "auction-process",
+        20.0,
+        _job,
+        due=lambda moment: time(9, 15) <= moment.time() < time(9, 25),
+    )
+
+    async def _scenario() -> None:
+        # 09:20 在竞价窗口内，但后台没开 → 不跑
+        assert await scheduler.tick(now=_at(9, 20)) == []
+        await asyncio.sleep(0.01)
+        assert calls == []
+
+        # 管理员在「数据接口」页打开（顺便把间隔调到 60s）
+        switch.apply("auction_process", {"enabled": True, "interval_seconds": 60})
+        assert scheduler.status()["interval_jobs"][0]["seconds"] == 60
+        assert await scheduler.tick(now=_at(9, 20)) == ["auction-process"]
+        await asyncio.sleep(0.01)
+
+        # 冷却期（配置 60s）内不重跑
+        assert await scheduler.tick(now=_at(9, 21)) == []
+        await asyncio.sleep(0.01)
+
+    asyncio.run(_scenario())
+    assert calls == ["auction-process"]
 
 
 def test_scheduler_uses_configured_interval() -> None:

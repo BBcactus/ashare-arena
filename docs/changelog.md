@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-11
+updated: 2026-12-12
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,20 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：竞价过程采集开关迁到 admin「数据接口」页（item 497，2026-12-12）
+
+- **背景**：竞价过程逐帧采集（`auction-process`，09:15–09:25 落 `auction_frame`）此前靠 env 开关 `AUCTION_PROCESS_ENABLED`（默认 `false`），要开就得改 `backend/.env` + 重启。owner 指令：「部分配置改到 admin 页，不要改 env，不方便」——采集开关属运营参数，应页面上即时生效。
+- **改了什么**（复用采集配置系统，**无新迁移**）：
+  - `system/domain/datasource.py`：`EndpointSpec` 新增 `enabled: bool = True` 字段（调度端点的默认开关），`defaults()` 用它填 `PARAM_ENABLED`（原来是写死 True）；`ENDPOINTS` 新增 `auction_process` 一条——`enabled=False`（先 shadow 观察）、`interval_seconds=20.0`、`min/max = 10/300`（10s 对齐调度器 tick 与上游限流，300s 是「别把竞价窗口采成一天两帧」的上界）、`job_names=("auction-process",)`、`note` 写明「09:15–09:25 竞价过程逐帧采集，只交易时段（窗口闸门在用例内）」。
+  - **id 用下划线 `auction_process` 而非连字符**：配置键正则 `^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+$`（`system/domain/config.py`）不允许 `-`，用连字符会生成非法键 `collection.auction-process.enabled`（admin 保存 422）。job 名仍是 `auction-process`（与 `main.py` 注册名、`endpoint_for_job` 对齐）。
+  - `system/application/datasources.py`：`CollectionSwitch.job_enabled` 未配置时回退 `spec.enabled`（原回退写死 True——那样默认关的端点会被当成开，后台「关」形同虚设）。
+  - `main.py`：`register_auction_process_job` 删掉 `if not settings.auction_process_enabled: return` 硬门，**无条件注册** interval job；跑不跑由 `DataScheduler` 在运行时读 `collection.auction_process.enabled` 决定（装配链的 `is_enabled`/`interval_of` 本就接 `CollectionSwitch`，本片只是把该端点纳入同一条链）。
+  - `core/config.py`：删 `auction_process_enabled`；`auction_process_interval_seconds` 保留（注册默认值 + 读侧 `GetAuctionProcess.expected_frames`）、`auction_process_max_symbols` 仍走 env（高级参数，不进 admin）。
+  - `system/infrastructure/datasource_probe.py`：补 `probe="auction_process"` 的探活实现——竞价过程一帧 = 全市场约 45 个请求，探活只做按代码窄探 2 只（`600519`/`300750`），拿不到能力级适配器时如实说明跳过，不跑整帧。
+- **admin 页不用改**：`/admin/datasources` 遍历注册表渲染，新端点自动出现（`ListDatasources` + `build_item` 给出默认值 / 可编辑项 / 上下限 / 配置键），页面上打开或暂停即时生效。
+- **验证**：定向 `pytest tests/test_admin_datasources.py tests/test_datasource_registry.py tests/test_scheduler.py tests/test_system_datasource_probe.py tests/test_collect_auction_process.py -q` → **160 passed**；新增用例覆盖「注册表存在该端点 + `defaults()["enabled"] is False` + 间隔上下限 10–300」「未配置时 `job_enabled` 为 False（默认关）」「`DataScheduler` 默认关时竞价窗口内 tick 不跑 → `switch.apply` 打开后下一个 tick 就按新 interval（60s）跑、冷却期内不重跑」；装配用例改为断言**无条件注册**（不再依赖 env 开关）。`ruff check` 全绿；`mypy` 改动文件 0 新增错误（仓库既有基线 490 条，均在未改动行）；`python scripts/check_docs.py` **0 error 0 warning**；全量 `pytest -m "not env_data"` → **6498 passed, 46 skipped, 32 deselected, 0 failed**（132s，测试库 `ashare_arena_test` 先 `alembic upgrade head`）。
+- **剩余 / 风险**：① 读侧 `GetAuctionProcess.expected_frames` 仍用 `settings.auction_process_interval_seconds`（`marketdata/infrastructure/container.py:791`）算「应有帧数」——admin 把间隔改成非 20s 后覆盖率 gap 仍按 20s 算（本片允许范围不含 marketdata 容器，登记为债）；② `screen-live` 同类 env 门（`main.py` 的 `settings.screen_live_enabled`）**未一并解耦**，本次只做 owner 点名的 auction-process；③ 已收盘，开关的「关→开」只在单测里验证到调度器层面，真实盘中出帧要等下一个交易日 09:15–09:25 窗口。
 
 ### ✅ 已落地：竞价过程帧序列视图（item 492，2026-12-11）
 

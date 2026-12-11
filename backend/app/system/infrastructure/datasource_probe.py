@@ -46,6 +46,8 @@ class MarketProbeTarget(Protocol):
     sina_kline: Any
     wscn_news: Any
     auction_source: Any
+    #: 竞价**过程**能力级适配器（新浪）：探活只用它做按代码窄探，不走整帧。
+    sina_auction_process: Any
     news_sources: list[Any]
 
 
@@ -111,6 +113,23 @@ class MarketDatasourceProber:
             return f"竞价快照 {_count(rows)} 条（样例 {codes}）"
         rows = await fetch()
         return f"竞价快照 {_count(rows)} 条（源站整市场一次拉取）"
+
+    async def _probe_auction_process(
+        self, market: MarketProbeTarget, today: date
+    ) -> str:
+        # 竞价过程一帧 = 全市场 ≈45 个请求（20 秒级），探活只验证「源通 + 能解析」，
+        # 不能为了运维点一下按钮跑整帧。能力级适配器（新浪）接受 codes，就窄探 2 只；
+        # 插件换了源、拿不到能力级实例时如实说明跳过原因，不假装连通。
+        fetch = getattr(
+            getattr(market, "sina_auction_process", None),
+            "fetch_auction_process",
+            None,
+        )
+        if fetch is None or not _accepts_codes(fetch):
+            return "竞价过程源不支持按代码窄探（整帧约 45 个请求，探活跳过）"
+        codes = "/".join(AUCTION_PROBE_CODES)
+        rows = await fetch(codes=list(AUCTION_PROBE_CODES))
+        return f"竞价过程帧 {_count(rows)} 条（样例 {codes}）"
 
     async def _probe_quotes(self, market: MarketProbeTarget, today: date) -> str:
         quotes = await market.eastmoney.get_quotes(list(PROBE_CODES))

@@ -114,6 +114,9 @@ class EndpointSpec:
     at_editable: bool = True
     url: str | None = None
     interval_seconds: float | None = None
+    #: 调度端点的默认开关（`collection.<id>.enabled` 未配置时用它）。默认 False 表示
+    #: 「先 shadow，管理员在「数据接口」页打开才跑」，不是没实现——后台开关即时生效。
+    enabled: bool = True
     timeout_ms: int = 15_000
     max_retries: int = 2
     job_names: tuple[str, ...] = ()
@@ -149,7 +152,7 @@ class EndpointSpec:
             PARAM_DEGRADATION: [],
         }
         if self.schedule != SCHEDULE_ON_DEMAND:
-            values[PARAM_ENABLED] = True
+            values[PARAM_ENABLED] = self.enabled
         if self.schedule == SCHEDULE_INTERVAL:
             values[PARAM_INTERVAL] = self.interval_seconds
         if self.schedule == SCHEDULE_DAILY and self.at_editable and self.at is not None:
@@ -600,6 +603,28 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         max_interval_seconds=600.0,
         job_names=("screen-live",),
         note="只在连续竞价 09:35 后跑（用例自己跳过）；间隔 60–600 秒，一天约 80 拍",
+    ),
+    EndpointSpec(
+        id="auction_process",
+        source="sina",
+        kind="竞价过程帧（09:15–09:25）",
+        description="逐帧虚拟匹配价/量 + 五档，落 auction_frame（与 09:25 定盘快照 auction_daily 分工）",
+        schedule=SCHEDULE_INTERVAL,
+        probe="auction_process",
+        capability=DataCapability.AUCTION_PROCESS,
+        url="https://hq.sinajs.cn/list=",
+        interval_seconds=20.0,
+        # 下限 10s 对齐调度器 tick（20s）与上游限流：3s 会让一帧（全市场约 45 个请求）
+        # 自激堆积，30s 会退化成 40s（docs/collection-schedule.md §五）
+        min_interval_seconds=10.0,
+        max_interval_seconds=300.0,
+        # 默认关：先 shadow 观察一周，管理员在「数据接口」页打开才跑（item 497）
+        enabled=False,
+        job_names=("auction-process",),
+        note=(
+            "09:15–09:25 竞价过程逐帧采集，只交易时段（窗口闸门在用例内）；"
+            "默认关，在「数据接口」页打开即时生效，不需要改 env / 重启"
+        ),
     ),
     EndpointSpec(
         id="quote",

@@ -1,7 +1,10 @@
 """管理后台手动探活：竞价端点按源能力分派（窄探 vs 整市场）。
 
-只覆盖 `MarketDatasourceProber._probe_auction` 一条口径：
-`fetch_auction` 接受 `codes` 就只打样例 2 只，不接受就保持整市场一次拉取。
+覆盖 `MarketDatasourceProber` 的两条竞价口径：
+- `_probe_auction`（09:25 定盘快照）：`fetch_auction` 接受 `codes` 就只打样例 2 只，
+  不接受就保持整市场一次拉取。
+- `_probe_auction_process`（09:15–09:25 逐帧，item 497 起进注册表）：一帧是全市场
+  约 45 个请求，探活**绝不**跑整帧——能窄探就窄探 2 只，拿不到能力级适配器就明说跳过。
 其余端点探活的形状由 `tests/test_admin_datasources.py` 的 FakeProber 覆盖。
 """
 from __future__ import annotations
@@ -30,6 +33,13 @@ def _line_for(code: str) -> str:
 class _Market:
     def __init__(self, auction_source: Any) -> None:
         self.auction_source = auction_source
+
+
+class _ProcessMarket:
+    """竞价**过程**的能力级适配器挂在 `sina_auction_process`（容器里的独立实例）。"""
+
+    def __init__(self, process_source: Any) -> None:
+        self.sina_auction_process = process_source
 
 
 @pytest.mark.asyncio
@@ -110,3 +120,35 @@ async def test_probe_auction_behind_star_args_facade_stays_full_market() -> None
 
     assert seen == [None]
     assert sample == "竞价快照 1 条（源站整市场一次拉取）"
+
+
+@pytest.mark.asyncio
+async def test_probe_auction_process_narrows_to_two_symbols() -> None:
+    """竞价过程探活只打样例 2 只，不跑整帧（整帧约 45 个请求）。"""
+    seen: list[list[str]] = []
+
+    class _ProcessSource:
+        async def fetch_auction_process(
+            self, codes: list[str] | None = None
+        ) -> list[object]:
+            seen.append(list(codes or []))
+            return [object(), object()]
+
+    market = cast(Any, _ProcessMarket(_ProcessSource()))
+    prober = MarketDatasourceProber(market)
+
+    sample = await prober._probe_auction_process(market, date(2026, 12, 2))
+
+    assert seen == [["600519", "300750"]]
+    assert sample == "竞价过程帧 2 条（样例 600519/300750）"
+
+
+@pytest.mark.asyncio
+async def test_probe_auction_process_skips_when_source_cannot_narrow() -> None:
+    """拿不到能力级适配器（插件换源）时不跑整帧，如实说明跳过原因。"""
+    market = cast(Any, _ProcessMarket(None))
+    prober = MarketDatasourceProber(market)
+
+    sample = await prober._probe_auction_process(market, date(2026, 12, 2))
+
+    assert "探活跳过" in sample
