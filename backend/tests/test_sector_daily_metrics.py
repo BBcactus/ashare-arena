@@ -2,7 +2,16 @@
 
 纯函数用例不依赖数据库；写路径与回填用例用探针板块代码，结束后清理，
 需要 `ARENA_TEST_DATABASE_URL` 指向测试库（没有环境变量时整套 skip）。
+
+写路径按「交易日 + kind」整批重算，不是按板块重算，共享开发库里真实的
+industry 行会被一起扫到。因此这里用**专属探针 kind + 未来日期**隔离：
+
+- 换 kind 而不是换日期：`rank_pct` 的分母是 `sector_meta` 里同 kind 的全部板块，
+  `sector_meta` 与日期无关，只有专属 kind 才能把分母锁死在探针板块上；
+- 用未来日期：`zt_count` 的 NULL 语义取决于「当日全库有没有 zt_pool 数据」，
+  挑共享库肯定没采集过的日期，才验得到「没有涨停池 → NULL，不写 0」。
 """
+
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
@@ -26,15 +35,21 @@ from scripts.backfill_sector_daily_metrics import backfill
 LOOP_SCOPE = "session"
 NOW = datetime(2026, 11, 2, 16, 0, tzinfo=UTC)
 
-# 2026-11-02（周一）的上一交易日是 2026-10-30（周五）。
-TARGET = date(2026, 11, 2)
-PREVIOUS = date(2026, 10, 30)
+# 专属探针 kind：生产只写 industry/concept/sw1/sw2，这里用一个不会与真实采集
+# 撞车的值，把 refresh 的横截面（sector_daily/sector_meta）锁在探针数据上。
+KIND = "sdm_probe"
+
+# 选未来交易日，共享开发库里肯定没有这些日期的采集数据（含 zt_pool）。
+# 2029-12-31（周一）的上一交易日是 2029-12-28（周五）；2027 起没有休市表，
+# `previous_trading_day` 按「周一至周五」兜底，结果确定。
+TARGET = date(2029, 12, 31)
+PREVIOUS = date(2029, 12, 28)
 HISTORY = [
-    date(2026, 10, 26),
-    date(2026, 10, 27),
-    date(2026, 10, 28),
-    date(2026, 10, 29),
-    date(2026, 10, 30),
+    date(2029, 12, 24),
+    date(2029, 12, 25),
+    date(2029, 12, 26),
+    date(2029, 12, 27),
+    date(2029, 12, 28),
 ]
 BOARD_A = "BKTST_SDM_A"
 BOARD_B = "BKTST_SDM_B"
@@ -132,7 +147,7 @@ def _daily(code: str, day: date, share: str, amount: str) -> SectorDaily:
     return SectorDaily(
         board_code=code,
         board_name=f"探针{code}",
-        kind="industry",
+        kind=KIND,
         trade_date=day,
         share=Decimal(share),
         amount=Decimal(amount),
@@ -145,7 +160,7 @@ async def _seed() -> None:
     async with session_scope() as session:
         session.add_all(
             [
-                SectorMeta(board_code=code, board_name=f"探针{code}", kind="industry")
+                SectorMeta(board_code=code, board_name=f"探针{code}", kind=KIND)
                 for code in BOARDS
             ]
         )
@@ -203,7 +218,7 @@ async def _daily_rows() -> dict[str, SectorDaily]:
         rows = (
             await session.execute(
                 select(SectorDaily).where(
-                    SectorDaily.kind == "industry",
+                    SectorDaily.kind == KIND,
                     SectorDaily.trade_date == TARGET,
                     SectorDaily.board_code.in_(BOARDS),
                 )
@@ -215,7 +230,7 @@ async def _daily_rows() -> dict[str, SectorDaily]:
 async def _refresh(day: date = TARGET) -> dict[str, int]:
     async with session_scope() as session:
         repo = SqlSyncRepository(session)
-        stats = await repo.refresh_sector_daily_metrics(day, kinds=["industry"])
+        stats = await repo.refresh_sector_daily_metrics(day, kinds=[KIND])
         await session.commit()
         return stats
 
@@ -226,7 +241,7 @@ async def test_refresh_writes_five_columns_with_read_side_semantics():
     await _cleanup()
     try:
         await _seed()
-        assert await _refresh() == {"industry": 3}
+        assert await _refresh() == {KIND: 3}
 
         rows = await _daily_rows()
         a, b, c = rows[BOARD_A], rows[BOARD_B], rows[BOARD_C]
@@ -294,15 +309,15 @@ async def test_refresh_keeps_zt_count_null_without_zt_pool():
     await _cleanup()
     try:
         await _seed()
-        # 10-29 没有 zt_pool 数据：zt_count 必须是 NULL，不能写 0。
-        await _refresh(date(2026, 10, 29))
+        # HISTORY[3]（未来日期）全库都没有 zt_pool 数据：zt_count 必须是 NULL，不能写 0。
+        await _refresh(HISTORY[3])
         async with session_scope() as session:
             rows = (
                 await session.execute(
                     select(SectorDaily.board_code, SectorDaily.zt_count, SectorDaily.main_net)
                     .where(
-                        SectorDaily.kind == "industry",
-                        SectorDaily.trade_date == date(2026, 10, 29),
+                        SectorDaily.kind == KIND,
+                        SectorDaily.trade_date == HISTORY[3],
                         SectorDaily.board_code.in_(BOARDS),
                     )
                 )
@@ -319,7 +334,7 @@ async def test_refresh_empty_day_updates_nothing():
     await _require_db()
     await _cleanup()
     try:
-        assert await _refresh(date(2020, 1, 2)) == {"industry": 0}
+        assert await _refresh(date(2030, 2, 1)) == {KIND: 0}
     finally:
         await _cleanup()
 
@@ -330,7 +345,7 @@ async def test_backfill_is_idempotent_and_reports_counts():
     await _cleanup()
     try:
         await _seed()
-        first = await backfill(apply=True, start=TARGET, end=TARGET, kinds=("industry",))
+        first = await backfill(apply=True, start=TARGET, end=TARGET, kinds=(KIND,))
         assert first["rows_updated"] == 3
         assert first["delta"]["rank_pct"] == 3
         assert first["delta"]["crowd"] == 2
@@ -348,7 +363,7 @@ async def test_backfill_is_idempotent_and_reports_counts():
             )
             for code, row in (await _daily_rows()).items()
         }
-        second = await backfill(apply=True, start=TARGET, end=TARGET, kinds=("industry",))
+        second = await backfill(apply=True, start=TARGET, end=TARGET, kinds=(KIND,))
         assert second["rows_updated"] == 3
         after = {
             code: (
