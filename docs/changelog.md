@@ -11,6 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：相对强度 RS 盘中实时化——`close_T` 换实时价、指数基准换实时点位（item 490，2026-12-11）
+
+- **背景**：`DbRelativeStrengthAdapter` 的交易日锚是 `day = max(kline_daily.trade_date)`，而 `kline_daily` 15:10 才落当天，所以盘中整条 RS 链路（单票 + 榜单 + MCP `relative_strength_get`）一直停在上一交易日收盘：盘中问「今天谁跑赢」拿到的是昨天的答案。
+- **改法（只动读路径，不落库、不加采集任务、无迁移）**：
+  - `domain/relative_strength.py`：`WindowCloses` 加 `stale`（该股无可用实时价、按最后一根日线算），`WindowClosesSnapshot` 加 `realtime` / `as_of`（截面来源与时点）。
+  - `infrastructure/db_relative_strength.py`：`market_window_closes` / `index_window_closes` 先判 `realtime_session_day(moment, market_day)`——今天 ≥ 库内最新日线、是交易日、墙钟在连续竞价（09:30–11:30 / 13:00–14:57）才走实时。个股实时价复用 S1 的东财 `get_live_screen_quotes`（clist/get 全市场分页，禁止 N+1），进程内 10s TTL + single-flight 缓存，单票与榜单共享一份截面；**整批通过**才用（`failed_batches==0`、报价时点当天且与墙钟相差 ≤180s、当日截面覆盖率 ≥80%），否则整条链路回退日线。锚点把「今天」补进交易日历再前移一位（`calendar[w]` → `[today,*calendar][w]`），窗口仍是 `window` 个交易日；锚点日永远取历史日线。指数基准复用 `IndexQuoteCache`（10s TTL / 120s 宽限）的六个基准实时点位（hs300/sh/sz/cyb/kc50/bj50），拿不到就单个基准回退 `index_kline`。
+  - `application/relative_strength.py`：实时截面里无实时价的停牌股 `stale=true`，**不参与**板块等权（否则一个停牌样本把行业基准带偏）、分位与位次，榜单里沉底且不计入 `valid_count`/`population`；`fact` 对单票与榜单都加 `realtime`，榜单 `items[]` 每项加 `stale`；实时时 `as_of` 用报价时点（不是 15:00 收盘），盘后仍走原 `max(收盘, ingested_at)`。notes/gap 文案区分「盘中实时口径」与「日线口径」，停牌 gap 说清是「无可用实时价」还是「当日无成交」。
+  - `infrastructure/container.py`：RS 装配移到 `index_quotes` 之后，注入东财实时批量与指数实时；东财不是主源时不注入（宁可保持日线口径，也不逐只打上游）。
+- **为什么整批回退而不是逐只混用**：分位/位次是同一截面的相对量，上游只回一小撮时缺的票会被误判成停牌、分位分母就错了；宁可整批上一交易日，也不拼残缺截面。停牌（上游明确无价）是另一回事：留在截面里标 `stale`，但不进分位。
+- **契约同步**：`docs/relative-strength.md`（§2.1 盘中实时口径：启用三条、实时/回退对照、universe 边界）、`docs/api-reference.md`（两行 RS 加 `realtime`/`stale` 与盘中说明）、`docs/mcp-tools.md`（工具返回字段与 `realtime` 读法）。接口路径/参数不变，新增字段全部向后兼容。
+- **验证**（2026-12-11，本 worktree，venv 取主 checkout）：
+  - 新增 `backend/tests/test_relative_strength_realtime.py`（8 个用例）：盘中/午休/收盘/周六/库内日线更晚的 clock 判定；报价整批新鲜度（页级失败、超 180s、隔夜、时钟回拨的未来时点全拒）；`overlay_live_closes` 与覆盖率；应用层实时截面（A `close 120`、`stock_return 0.2000`、`as_of=2026-12-11T10:01:00+08:00`、`realtime=true`；B 停牌 `stale`、`rank/pct=null`、板块基准只算 A `0.2/sample 1`；榜单 `universe 2/valid 1/missing 1` 且 B 沉底）与适配器级（80% 覆盖走实时、锚点从 `calendar[20]` 前移到 `calendar[19]`；收盘后不调实时源、锚点不动）。`pytest tests/test_relative_strength*.py` → **29 passed, 3 skipped**（env_data 契约用例因测试库空跳过）。
+  - 真库只读对拍（`ashare_arena_uuid_v1`，clock=2026-12-11 15:20，T=2026-12-11 已落库）：6 只票接口 vs 手算 `close_T/close_anchor-1 − hs300 区间收益` 全部一致到 4 位小数（最大差 8e-5，来自 RATIO 4 位输出舍入）：600519 `0.0742` vs `0.074205`、000001 `0.0023` vs `0.002321`、300750 `-0.1321` vs `-0.132095`、688981 `0.0798` vs `0.079836`、601318 `0.0217` vs `0.021769`、000651 `-0.0055` vs `-0.005420`；hs300 基准 `4016.950/4016.290-1 = 0.000164` 与接口 `0.0002` 一致。榜单 `realtime=false`、`trade_date=2026-12-11`、`as_of=15:10:03+08:00`、`universe 5579 / valid 5573 / missing 6`——**盘后数值与改动前的日线口径一致**。
+  - `ruff check`（改动文件）All checks passed；`mypy` 三个 marketdata 文件 `Success: no issues found`；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 通过；无新迁移；未改 listener（无需 bump）。
+  - 全量 `pytest -m "not env_data"`（测试库 `ashare_arena_test`，`ARENA_TEST_ALLOW_EMPTY_DB=1`）：**6427 passed / 46 skipped / 32 deselected / 0 failed**（166s）。
+- **已知项**：① 盘中实时 universe 仍是「上一交易日有日线」的票，今天复牌但 T-1 无日线的票要等明天进榜（单票会回退自己最后一根日线并 `stale`）；② 全市场 clist 冷请求约 1–3s（进程内 10s 缓存，命中后百毫秒级）；③ 本机 15:16 已收盘，实时链路只有单测覆盖（注入 clock + 假源），真上游盘中行为待下一个交易日观察；④ 实时价是不复权现价，除权日盘中 RS 会短暂失真，收盘后日线口径自愈。
+
 ### ✅ 已落地：板块榜 `/sector-board` 盘中实时化——当天行走 `sector_flow_tick` 现算（2026-12-11）
 
 - **背景**：`GET /api/v1/market/sector-board?kind=concept` 盘中返回 `trade_date=2026-12-10`、`stale=true`、note「板块榜取最近同日（水位+资金流）交易日 2026-12-10，不是今天」，而 `/sector-flow`、`/sector-water` 已返回当天 12-11 实时数据。根因：`sector_board_rows`（`sync_repository.py`）读 `sector_daily`（水位，15:25/15:40 写）+ `sector_flow_daily`（资金流，15:40 写）两张日频收盘表，取「两张表都有数据的最新共同交易日」；盘中两表都只到上一交易日，于是整榜回退到昨天。这是 11-23 审计（`eba12eb9` S3 混日拼行）引入的「同日」规则，不是 item 484-487 的回归。

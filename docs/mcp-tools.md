@@ -182,11 +182,12 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
-| 88 | `relative_strength_get` | **code?（省略=榜单）**, window=20, benchmark=hs300, sector?, direction=desc, page=1, page_size=50 | 单票：code/name/window/trade_date/anchor_date/close/anchor_close/stock_return/benchmark/benchmark_label/benchmark_return/benchmark_sample/benchmark_missing/sector_code/sector_name/rs/rs_percentile/rank/population/stale；榜单：items[]（code/name/sector_code/sector_name/close/anchor_close/stock_return/benchmark_return/rs/rs_percentile/rank）+ universe_count/valid_count/missing_count/direction + pagination/truncated/page_note |
+| 88 | `relative_strength_get` | **code?（省略=榜单）**, window=20, benchmark=hs300, sector?, direction=desc, page=1, page_size=50 | 单票：code/name/window/trade_date/anchor_date/close/anchor_close/stock_return/benchmark/benchmark_label/benchmark_return/benchmark_sample/benchmark_missing/sector_code/sector_name/rs/rs_percentile/rank/population/stale/realtime；榜单：items[]（code/name/sector_code/sector_name/close/anchor_close/stock_return/benchmark_return/rs/rs_percentile/rank/stale）+ universe_count/valid_count/missing_count/direction/realtime + pagination/truncated/page_note |
 
 §三之四的参数边界：
 - `relative_strength_get`：`rs` 是**百分点差**（`stock_return − benchmark_return`，0.098 = 跑赢 9.80 个百分点），不是涨幅比例；`stock_return`/`benchmark_return` 是 ratio（0.0768 = +7.68%）。`window` 是**交易日数** 1–250，常用 20/60；`benchmark=hs300`（默认）/`sh`/`sz`/`cyb`/`kc50`/`bj50`/`sector`（所属行业成分等权）。`sector=BKxxxx` 指定板块基准时，单票必须属于该板块否则 422。
 - 分位/位次相对**当次响应里的全市场有效样本**：`rs_percentile` 0–1（0.9377 = 跑赢 93.77%），`rank` 降序名次（1=最强），`population` 有效样本数。停牌股按自己最后一根日线算，`stale=true` 且 `rank`/`rs_percentile=null`，**不参与排名**，不是 0。
+- `realtime=true` 表示连续竞价内的实时截面：`close` 是实时价、`as_of` 是报价时点、`trade_date` 是当天；收盘后/实时源不可用时为 `false`（`close` 是本地库最新交易日收盘）。判断「这个 RS 是不是今天的」看 `realtime` 与 `as_of`，别只看 `trade_date`。
 - `rs=null` + `gap` 是窗口内日线不足（`relative_strength.insufficient_history`）、无行业归属（`relative_strength.no_benchmark`）或本地无日线（`relative_strength.no_data`）；榜单无可比样本是 `relative_strength.empty`。都别当 0 或「跑输」。
 - 榜单 `valid_count/missing_count/universe_count` 说明样本底盘；`page_size` 默认 50、上限 200，服务端分页，`count==pagination.total==universe_count`，别拿单页当全市场。
 ## 三之五、板块概况与资金历史（审计缺口 #14）

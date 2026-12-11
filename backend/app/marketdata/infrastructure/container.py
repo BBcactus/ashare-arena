@@ -724,10 +724,6 @@ class MarketDataContainer:
         )
         # 成分关系读 sector_member、行情读 kline_daily：一次查询取全板块，不打上游
         self.get_sector_members = GetSectorMembers(market_repo_scope)
-        # 相对强度：只读本地库（kline_daily + sector_member + index_kline），一次截面出全市场
-        relative_strength_port = DbRelativeStrengthAdapter(session_scope)
-        self.get_relative_strength = GetRelativeStrength(relative_strength_port)
-        self.get_relative_strength_ranking = GetRelativeStrengthRanking(relative_strength_port)
         # 板块资金流历史是逐日终值：只读库（15:40 采集），库空报缺口，不再现场打 daykline
         self.get_sector_flow_history = GetSectorFlowHistory(self.db_snapshot)
         self.get_lhb_detail = GetLhbDetail(
@@ -822,6 +818,16 @@ class MarketDataContainer:
             self.calendar,
             self.index_quotes.get if self.index_quotes is not None else None,
         )
+        # 相对强度：盘后读日线截面；盘中连续竞价且实时源新鲜时，close_T 换实时价、
+        # 指数基准换实时点位（盘后/不可用原样回退日线，见 docs/relative-strength.md）。
+        # 个股实时源固定东财 clist 全市场批量：换主源时宁可保持日线口径，也不逐只打上游。
+        relative_strength_port = DbRelativeStrengthAdapter(
+            session_scope,
+            live_quotes=getattr(self.eastmoney, "get_live_screen_quotes", None),
+            live_index_quotes=(self.index_quotes.get if self.index_quotes is not None else None),
+        )
+        self.get_relative_strength = GetRelativeStrength(relative_strength_port)
+        self.get_relative_strength_ranking = GetRelativeStrengthRanking(relative_strength_port)
         # 指数分时：只读上游、不落库；外盘走同一入口返回 gap。
         self.get_index_minute = GetIndexMinuteBars(
             self.primary, self.kline_port, market_repo_scope, self.calendar

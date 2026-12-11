@@ -2,9 +2,9 @@
 title: 个股相对强度 RS
 aliases: [RS, 相对强度, Relative Strength, 相对强度榜]
 status: living
-updated: 2026-11-24
+updated: 2026-12-11
 tags: [doc/reference, domain/marketdata]
-code_anchor: [backend/app/marketdata/domain/relative_strength.py, backend/app/marketdata/application/relative_strength.py, backend/app/marketdata/infrastructure/db_relative_strength.py, backend/app/marketdata/api/routes.py, backend/app/agent/api/mcp_server.py, backend/tests/test_relative_strength.py, frontend/src/pages/RelativeStrengthPage.tsx, frontend/src/components/market/relative-strength-card.tsx]
+code_anchor: [backend/app/marketdata/domain/relative_strength.py, backend/app/marketdata/application/relative_strength.py, backend/app/marketdata/infrastructure/db_relative_strength.py, backend/app/marketdata/api/routes.py, backend/app/agent/api/mcp_server.py, backend/tests/test_relative_strength.py, backend/tests/test_relative_strength_realtime.py, frontend/src/pages/RelativeStrengthPage.tsx, frontend/src/components/market/relative-strength-card.tsx]
 ---
 
 # 个股相对强度 RS
@@ -35,6 +35,39 @@ RS 把「个股涨了多少」换成「相对它所在板块 / 大盘多涨了�
 板块（申万一级/二级/三级）。默认取**成分股最多的那个**（= 一级行业）；并列取 `board_code` 升序。
 理由：最细一级可能只有 1–2 只成分，拿它当基准会退化成「自己跟自己比」，RS 恒等于 0。
 
+### 2.1 盘中实时口径（item 490）
+
+盘后/非交易时段**完全沿用上面的日线口径**；只有同时满足下面三条时才切实时截面：
+
+1. 墙钟在**连续竞价**内（09:30–11:30 / 13:00–14:57），且当天是交易日；
+2. 个股实时源（东财 `clist/get` 全市场批量，复用 `get_live_screen_quotes`）整批可用：
+   `failed_batches == 0`、报价时点落在当天且不超过 3 分钟、当日截面覆盖率 ≥ 80%；
+3. `kline_daily` 的最新交易日 ≤ 今天（库里的日线比墙钟还新说明在补数/时钟回拨，不做实时）。
+
+实时截面下：
+
+| 项 | 实时 | 回退 |
+|---|---|---|
+| `close_T` | 最近一次实时价；`trade_date` = 今天 | 无实时价（停牌/上游未返回）→ 该股用最后一根日线，`stale=true` |
+| 锚点 | 交易日历把**今天补进去**再往前数 `window` 个交易日（比日线锚点前移一天，保证窗口仍是 `window` 天） | 锚点日永远是历史日线，不掺实时价 |
+| 指数基准 | 六个基准的实时点位（`hs300/sh/sz/cyb/kc50/bj50`，走 `IndexQuoteCache` 10s 缓存，失败时最多用 120s 宽限旧值） | 指数实时点位拿不到 → 该基准回退 `index_kline`（个股分位/位次不受影响，`realtime` 仍按个股截面） |
+| 板块基准 | 成分股里**有实时价**的成员等权；`stale` 成员不参与平均（样本不足不摊 0） | — |
+| 分位/位次 | 只在**非 stale** 的实时票上算一次截面；stale 票 `rank`/`rs_percentile=null` | 日线截面算法不变 |
+| `as_of` | 全市场报价里最晚的 `as_of`（不是 15:00 收盘时刻） | `max(交易日 15:00, 最后入库时刻)`，与原来一致 |
+| `fact.realtime` | `true` | `false` |
+
+实现上，`WindowClosesSnapshot.realtime/as_of` 标记截面来源，`WindowCloses.stale` 标记单只票是否
+回退了日线。榜单 `fact.items[]` 每项带 `stale`，`valid_count` / `population` **不含** stale 票
+（它们进 `missing_count` 并沉底）。
+
+**为什么整批回退而不是逐只混用**：分位与位次是「同一个截面」的相对量。页级失败或上游只回
+一小撮时，缺的票会被误判成停牌，分位分母就错了——所以宁可整批用上一交易日日线，也不拼一个
+残缺的实时截面。停牌股（上游明确无价）是另一回事：它们留在截面里标 `stale`，但不进分位。
+
+**已知边界**：实时截面的 universe 仍是「上一交易日有日线」的票；今天复牌、但 T-1 没有日线的
+股票，要等明天日线落库后才进榜单（单票查询会回退它自己的最后一根日线并标 `stale`）。
+实时价是**不复权**的现价，与日线口径一致；除权日盘中 RS 会短暂失真，收盘后日线口径自愈。
+
 ## 3. 接口
 
 | 方法 | 路径 | 说明 |
@@ -61,17 +94,21 @@ RS 把「个股涨了多少」换成「相对它所在板块 / 大盘多涨了�
   "benchmark_return": "-0.0212", "benchmark_sample": null, "benchmark_missing": null,
   "sector_code": null, "sector_name": null,
   "rs": "0.0980", "rs_percentile": "0.9377", "rank": 348, "population": 5570,
-  "stale": false, "benchmark_trade_date": "2026-11-24", "benchmark_anchor_date": "2026-10-27"
+  "stale": false, "realtime": false,
+  "benchmark_trade_date": "2026-11-24", "benchmark_anchor_date": "2026-10-27"
 }
 ```
+
+盘中实时请求里 `realtime=true`、`trade_date` 是当天、`as_of` 是报价时点；无实时价的停牌股
+`stale=true` 且 `rank`/`rs_percentile=null`（见 §2.1）。
 
 `benchmark=sector` 时 `sector_code`/`sector_name` 有值，且 `benchmark_sample`（参与平均的成分数）
 与 `benchmark_missing`（成员里窗口内没有收益的只数）说明基准的样本底盘——样本很小（<5）时
 RS 的参考价值要打折，agent 自己判断。
 
 榜单 `fact` 另有：`universe_count`（参与排名的票数）/`valid_count`（有 RS 的票数）/
-`missing_count`（无 RS 沉底）/`direction`/`count`/`pagination`/`truncated`/`page_note`。
-`count == pagination.total == universe_count`。
+`missing_count`（无 RS 或实时截面里 stale 的票数）/`direction`/`realtime`/`count`/`pagination`/
+`truncated`/`page_note`。`count == pagination.total == universe_count`。
 
 ## 3.1 谁在用：前端两面 + agent 工具
 
@@ -87,7 +124,7 @@ RS 的参考价值要打折，agent 自己判断。
 
 | 情况 | 表现 | gap 前缀 |
 |---|---|---|
-| 停牌 / 当日没成交 | 不在当日截面 → 用**它自己最后一根日线**当 T 反推窗口；`stale=true`，`rank`/`rs_percentile` 为 `null`（不给它和今天的票抢名次） | `relative_strength.stale` |
+| 停牌 / 当日没成交 | 日线截面：不在当日截面 → 用**它自己最后一根日线**当 T 反推窗口；实时截面：留在截面里但 `stale=true`、按最后一根日线算收益；两种都 `rank`/`rs_percentile=null` | `relative_strength.stale` |
 | 新股 / 上市不足窗口 | `rs=null`，`anchor_close=null` | `relative_strength.insufficient_history` |
 | 无行业归属（非 A 股、退市、`sector_member` 未覆盖） | `benchmark=sector` 时 `benchmark_return=null`、`rs=null`；换指数基准仍可用 | `relative_strength.no_benchmark` |
 | 本地没有该票日线 | `fact=null` | `relative_strength.no_data` |
@@ -102,9 +139,12 @@ RS 的参考价值要打折，agent 自己判断。
 - `kline_daily`（全市场日线，原价）：当日截面 + 锚点收盘；
 - `index_kline`（6 个指数日线）：指数基准，同时是**交易日历**来源；
 - `sector_member` + `sector_meta`：行业归属（`kind='industry'`）与板块成分；
-- `securities`：名称、板块属性。
+- `securities`：名称、板块属性；
+- 盘中实时（可选）：东财 `clist/get` 全市场批量报价（`get_live_screen_quotes`，进程内 10s
+  缓存 + single-flight）+ 六个指数的实时点位（`IndexQuoteCache`）。两者都不可用时整条链路
+  原样走上面的日线读法，不写库。
 
-只读，不采数据、不写库，不需要迁移。
+只读，不采数据、不写库，不需要迁移；实时源也只是**读**上游，不落 `kline_daily`/`index_kline`。
 
 ## 6. 性能（2026-11-24 实测，5576 只票 / 两档窗口）
 
@@ -143,6 +183,10 @@ left join a0 using (code) left join a1 using (code) join securities s on s.code 
   120s 不返回（全表扫描）。
 - **不要**用 `where trade_date >= 锚点 group by code + array_agg`：34 万行聚合 ≈ 400ms，比上面慢 3–10 倍。
 
+盘中实时路径额外多一次上游全市场批量报价（clist 分页，约 1–3s，视网络），进程内 10s TTL
+缓存让同一时间窗内的单票 + 榜单共享一份；命中缓存时只多一次锚点前移的 SQL，热库仍在百毫秒级。
+锚点前移不增加查询复杂度（只是 `:a0…` 的日期各早一天）。
+
 ## 7. 已知局限（不改就是不改）
 
 - **不复权**：窗口内除权的票（送转、分红）收益会被低估或高估。`kline_daily` 有 `adj_*`/`hfq_*`
@@ -162,7 +206,9 @@ left join a0 using (code) left join a1 using (code) join securities s on s.code 
 - 用例：`backend/app/marketdata/application/relative_strength.py`（`GetRelativeStrength` / `GetRelativeStrengthRanking`）
 - 仓储：`backend/app/marketdata/infrastructure/db_relative_strength.py`（实现 `RelativeStrengthPort`）
 - 路由：`backend/app/marketdata/api/routes.py`（`/relative-strength-ranking` 必须定义在 `/relative-strength/{code}` 之前）
-- 测试：`backend/tests/test_relative_strength.py`（口径单测 + 假 port 边界 + 真库接口契约）
+- 测试：`backend/tests/test_relative_strength.py`（口径单测 + 假 port 边界 + 真库接口契约）、
+  `backend/tests/test_relative_strength_realtime.py`（盘中实时：clock 判定 / 报价陈旧与跨日拒绝 /
+  stale 覆盖 / 锚点前移 / 盘后回退日线）
 
 相关：[glossary](glossary.md) · [api-reference](api-reference.md) · [data-model](data-model.md) ·
 [time-semantics](time-semantics.md)（交易日历） · [tool-descriptions](tool-descriptions.md)（若将来做成 MCP 工具，描述按七段模板写）

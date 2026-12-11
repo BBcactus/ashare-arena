@@ -12,18 +12,24 @@ SQL** 出数（`trade_date` 截面 + 每个锚点日 `coalesce(当日收盘, 之
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from datetime import date
+from datetime import date, datetime, timedelta
+from time import monotonic
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.marketdata.domain.index_catalog import find_index
+from app.marketdata.domain.models import IndexQuote, LiveScreenQuote, LiveScreenQuoteBatch
 from app.marketdata.domain.relative_strength import (
     WindowCloses,
     WindowClosesSnapshot,
     normalize_windows,
 )
+from app.marketdata.domain.trading_days import is_trading_day
 from app.marketdata.infrastructure.models import (
     IndexKline,
     IndexMeta,
@@ -33,36 +39,123 @@ from app.marketdata.infrastructure.models import (
     Security,
 )
 from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.time import is_continuous_trading, now_cn, to_cn
 
-RepoScope = Callable[[], AbstractAsyncContextManager[object]]
+logger = logging.getLogger(__name__)
+
+RepoScope = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+LiveQuoteFetcher = Callable[[Sequence[str]], Awaitable[LiveScreenQuoteBatch]]
+LiveIndexQuoteFetcher = Callable[[Sequence[str]], Awaitable[Mapping[str, IndexQuote]]]
 #: 交易日历的锚（上证指数日线，与 A 股交易日一一对应）。
 CALENDAR_INDEX = "sh"
+#: 实时报价最多允许多旧：上游冻结/断线时宁可回退上一交易日，也不把旧价冒充实时。
+REALTIME_MAX_AGE = timedelta(seconds=180)
+#: 实时截面要求的最低报价覆盖率。页级失败已单独拒绝；这里防的是上游只回一小撮。
+REALTIME_MIN_COVERAGE = 0.8
+#: 全市场 clist 批量报价的进程内缓存 TTL（秒）：单票与榜单会并发打同一份截面。
+REALTIME_QUOTE_TTL = 10.0
 
 
 class DbRelativeStrengthAdapter:
     """`RelativeStrengthPort` 的读库实现（只读，不开写事务）。"""
 
-    def __init__(self, scope: RepoScope) -> None:
+    def __init__(
+        self,
+        scope: RepoScope,
+        *,
+        live_quotes: LiveQuoteFetcher | None = None,
+        live_index_quotes: LiveIndexQuoteFetcher | None = None,
+        clock: Callable[[], datetime] = now_cn,
+        quote_ttl: float = REALTIME_QUOTE_TTL,
+    ) -> None:
         self._scope = scope
+        self._live_quotes = live_quotes
+        self._live_index_quotes = live_index_quotes
+        self._clock = clock
+        self._quote_ttl = quote_ttl
+        self._quote_cache: tuple[float, LiveScreenQuoteBatch] | None = None
+        self._quote_lock = asyncio.Lock()
 
     async def market_window_closes(self, windows: Sequence[int]) -> WindowClosesSnapshot:
         wanted = normalize_windows(windows)
+        moment = to_cn(self._clock())
         async with self._scope() as session:
             day = await session.scalar(select(func.max(KlineDaily.trade_date)))
             if day is None:
                 raise DataUnavailable("本地库还没有日线，算不了相对强度（等 kline 采集）")
-            anchors = _anchors_of(await _calendar(session, day, max(wanted) + 1), wanted)
-            if not anchors:
-                raise DataUnavailable(
-                    f"本地库交易日历不足，回看不到第 {max(wanted)} 个交易日"
+            calendar = await _calendar(session, day, max(wanted) + 2)
+        anchors = _anchors_of(calendar, wanted)
+        if not anchors:
+            raise DataUnavailable(f"本地库交易日历不足，回看不到第 {max(wanted)} 个交易日")
+
+        # 盘中：先拿实时价，再决定截面日期。锚点要跟着往前挪一天（见 _live_calendar），
+        # 否则 close_T 换成今天的实时价、锚点却还停在上一天，窗口会少一个交易日。
+        live_day = realtime_session_day(moment, day)
+        quotes: dict[str, LiveScreenQuote] | None = None
+        quote_as_of: datetime | None = None
+        if live_day is not None:
+            async with self._scope() as session:
+                codes = list(await session.scalars(select(Security.code)))
+            batch = await self._live_quote_batch(codes)
+            quote_as_of = realtime_quote_as_of(batch, moment, live_day) if batch else None
+            if quote_as_of is not None and batch is not None:
+                quotes = {row.code: row for row in batch.rows}
+                anchors = _anchors_of(_live_calendar(calendar, live_day), wanted)
+
+        rows = await self._market_rows(day, anchors, wanted)
+        if quotes is not None and quote_as_of is not None and live_day is not None:
+            coverage = quote_coverage(rows, quotes)
+            if coverage >= REALTIME_MIN_COVERAGE:
+                return WindowClosesSnapshot(
+                    trade_date=live_day,
+                    anchors=anchors,
+                    rows=overlay_live_closes(rows, quotes, live_day, moment),
+                    realtime=True,
+                    as_of=quote_as_of,
                 )
+            logger.info(
+                "RS 实时报价覆盖率 %.1f%% < %.0f%%，回退日线截面",
+                coverage * 100,
+                REALTIME_MIN_COVERAGE * 100,
+            )
+            # 覆盖率不足说明上游只回了一小撮，不能拿它算分位；按日线锚点重取一次。
+            anchors = _anchors_of(calendar, wanted)
+            rows = await self._market_rows(day, anchors, wanted)
+        return WindowClosesSnapshot(trade_date=day, anchors=anchors, rows=rows)
+
+    async def _market_rows(
+        self, day: date, anchors: dict[int, date], wanted: Sequence[int]
+    ) -> list[WindowCloses]:
+        async with self._scope() as session:
             rows = await _fetch_market_closes(session, day, anchors)
             if not rows:
                 raise DataUnavailable(f"本地库没有 {day.isoformat()} 的日线截面")
-        return WindowClosesSnapshot(
-            trade_date=day,
-            anchors=anchors,
-            rows=[_row_of(row, tuple(anchors)) for row in rows],
+        return [_row_of(row, tuple(anchors)) for row in rows]
+
+    async def _live_quote_batch(self, codes: Sequence[str]) -> LiveScreenQuoteBatch | None:
+        """全市场实时报价：进程内 10s 缓存 + single-flight，失败返回 None（回退日线）。"""
+        if self._live_quotes is None:
+            return None
+        if self._cache_fresh():
+            assert self._quote_cache is not None
+            return self._quote_cache[1]
+        async with self._quote_lock:
+            if self._cache_fresh():
+                assert self._quote_cache is not None
+                return self._quote_cache[1]
+            try:
+                batch = await self._live_quotes(codes)
+            except Exception as exc:  # noqa: BLE001 - 实时源失败只降级，不让读接口 500
+                logger.warning("RS 实时报价获取失败，回退日线：%s", exc)
+                return None
+            self._quote_cache = (monotonic(), batch)
+            return batch
+
+    def _cache_fresh(self) -> bool:
+        return (
+            self._quote_ttl > 0
+            and self._quote_cache is not None
+            and monotonic() - self._quote_cache[0] < self._quote_ttl
         )
 
     async def stock_window_closes(
@@ -111,6 +204,7 @@ class DbRelativeStrengthAdapter:
         self, code: str, windows: Sequence[int]
     ) -> WindowClosesSnapshot | None:
         wanted = normalize_windows(windows)
+        moment = to_cn(self._clock())
         async with self._scope() as session:
             meta = (
                 await session.execute(
@@ -122,9 +216,15 @@ class DbRelativeStrengthAdapter:
             market_day = await session.scalar(select(func.max(KlineDaily.trade_date)))
             if market_day is None:
                 raise DataUnavailable("本地库还没有日线，算不了相对强度（等 kline 采集）")
-            anchors = _anchors_of(
-                await _calendar(session, market_day, max(wanted) + 1), wanted
-            )
+            calendar = await _calendar(session, market_day, max(wanted) + 2)
+        live_day = realtime_session_day(moment, market_day)
+        quote = (
+            await self._live_index_quote(code, moment, live_day) if live_day is not None else None
+        )
+        anchors = _anchors_of(
+            _live_calendar(calendar, live_day) if quote is not None else calendar, wanted
+        )
+        async with self._scope() as session:
             row = (
                 await session.execute(
                     text(_index_closes_sql(anchors)),
@@ -133,6 +233,27 @@ class DbRelativeStrengthAdapter:
             ).first()
         if row is None or row.close_now is None:
             return None
+        if quote is not None:
+            quote_as_of = to_cn(quote.as_of)
+            return WindowClosesSnapshot(
+                trade_date=quote_as_of.date(),
+                anchors=anchors,
+                rows=[
+                    WindowCloses(
+                        code=meta.code,
+                        name=meta.name,
+                        close_now=quote.price,
+                        trade_date=quote_as_of.date(),
+                        ingested_at=quote.ingested_at,
+                        closes={
+                            window: getattr(row, f"close_{i}", None)
+                            for i, window in enumerate(anchors)
+                        },
+                    )
+                ],
+                realtime=True,
+                as_of=quote_as_of,
+            )
         return WindowClosesSnapshot(
             trade_date=row.trade_date,
             anchors=anchors,
@@ -150,6 +271,28 @@ class DbRelativeStrengthAdapter:
                 )
             ],
         )
+
+    async def _live_index_quote(
+        self, code: str, moment: datetime, live_day: date | None
+    ) -> IndexQuote | None:
+        """指数基准的实时点位；拿不到/不新鲜返回 None（调用方回退 index_kline）。"""
+        if self._live_index_quotes is None or live_day is None:
+            return None
+        defn = find_index(code)
+        if defn is None:
+            return None
+        try:
+            quotes = await self._live_index_quotes([defn.secid])
+        except Exception as exc:  # noqa: BLE001 - 实时源失败只降级，不让读接口 500
+            logger.warning("RS 指数实时报价获取失败（%s），回退日线：%s", code, exc)
+            return None
+        quote = quotes.get(defn.secid)
+        if quote is None or quote.price is None or quote.price <= 0:
+            return None
+        as_of = to_cn(quote.as_of)
+        if as_of.date() != live_day or not _fresh_enough(as_of, moment):
+            return None
+        return quote
 
     async def industry_memberships(self) -> list[dict[str, str]]:
         async with self._scope() as session:
@@ -199,6 +342,87 @@ class DbRelativeStrengthAdapter:
 def _anchors_of(calendar: Sequence[date], windows: Sequence[int]) -> dict[int, date]:
     """`calendar` 是「最新日 → 更早」的降序交易日；日历不够长时该窗口直接不收。"""
     return {w: calendar[w] for w in windows if w < len(calendar)}
+
+
+def realtime_session_day(moment: datetime, market_day: date) -> date | None:
+    """盘中实时截面的「今天」；不在连续竞价/非交易日/库里的日线更晚 → None（日线口径）。"""
+    today = moment.date()
+    if today < market_day:
+        return None
+    if not is_trading_day(today) or not is_continuous_trading(moment):
+        return None
+    return today
+
+
+def _live_calendar(calendar: Sequence[date], live_day: date | None) -> Sequence[date]:
+    """把当天补进交易日历：`calendar` 是「≤ 上一交易日」的降序日期。"""
+    if live_day is None or not calendar or calendar[0] >= live_day:
+        return calendar
+    return [live_day, *calendar]
+
+
+def _fresh_enough(as_of: datetime, moment: datetime) -> bool:
+    """报价时点与墙钟相差不超过 TTL；未来时点（本机时钟回拨）同样不算新鲜。"""
+    return abs(moment - as_of) <= REALTIME_MAX_AGE
+
+
+def realtime_quote_as_of(
+    batch: LiveScreenQuoteBatch, moment: datetime, live_day: date
+) -> datetime | None:
+    """整批报价能否当实时截面：页级失败 / 时点不在当天 / 超过 TTL → None（回退日线）。"""
+    if batch.failed_batches > 0 or not batch.rows:
+        return None
+    stamps = [to_cn(row.as_of) for row in batch.rows if row.as_of is not None]
+    if not stamps:
+        return None
+    as_of = max(stamps)
+    if not _fresh_enough(as_of, moment) or as_of.date() != live_day:
+        return None
+    return as_of
+
+
+def quote_coverage(rows: Sequence[WindowCloses], quotes: Mapping[str, LiveScreenQuote]) -> float:
+    """当日截面里拿到有效实时价的比例。"""
+    if not rows:
+        return 0.0
+    hit = sum(1 for row in rows if (quote := quotes.get(row.code)) is not None and quote.price > 0)
+    return hit / len(rows)
+
+
+def overlay_live_closes(
+    rows: Sequence[WindowCloses],
+    quotes: Mapping[str, LiveScreenQuote],
+    live_day: date,
+    moment: datetime,
+) -> list[WindowCloses]:
+    """`close_T` 换成实时价；没有实时价的停牌股保留最后一根日线并标 `stale`。"""
+    out: list[WindowCloses] = []
+    for row in rows:
+        quote = quotes.get(row.code)
+        if quote is None or quote.price <= 0:
+            out.append(
+                WindowCloses(
+                    code=row.code,
+                    name=row.name,
+                    close_now=row.close_now,
+                    trade_date=row.trade_date,
+                    ingested_at=row.ingested_at,
+                    closes=row.closes,
+                    stale=True,
+                )
+            )
+            continue
+        out.append(
+            WindowCloses(
+                code=row.code,
+                name=row.name,
+                close_now=quote.price,
+                trade_date=live_day,
+                ingested_at=to_cn(quote.as_of) if quote.as_of is not None else moment,
+                closes=row.closes,
+            )
+        )
+    return out
 
 
 def _anchor_params(anchors: dict[int, date]) -> dict[str, date]:
