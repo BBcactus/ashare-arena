@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：能力体现 delta 审计（item 494，2026-12-11）
+
+- **背景**：`docs/design/capability-perception-audit.md`（item 448，12-07）之后又落了一批后端能力，用户端/admin/agent 三面感知点没有同步核对；本次只审 12-06 之后新增/大改的能力，不重做全量。
+- **产出**：`docs/design/capability-perception-audit-delta.md`（draft）——10 个能力的用户端 / admin / agent 三面现状表 + 缺口清单（P0→P3）+ 有意不做项。明确缺口 3 项：held 全放开后的用户端权限文案仍是「平台事件唤醒时不可下单 / 受 L1/L2 档位约束」（事实错误，P0）、「每日自主额度」残留文案（P1）、竞价撮合无用户端窗口/撤单锁/结算提示且委托行不显示 `auction_pending`（P1）；部分缺口 6 项：退役 `auto_level` 的用户端/admin 展示、RS 与板块榜盘中实时标识未接 UI、两处 MCP docstring 未写实时口径（另有 admin 一句话选股观测 1 项标可选，P2–P3）；有意不做 5 项（记忆删除入口、`sector_water_30` 独立面、admin 命中明细等），竞价帧前端与竞价 skill 路由已由 item 492/493 覆盖。
+- **验证**：纯文档，未改 backend/frontend；`python scripts/check_docs.py` → **0 error 0 warning**；`python -m scripts.check_changelog_monotonic` 通过。浏览器未逐页验证，P2/P3 的落点留给补齐片按 `docs/standards/` 再定。
+
+### ✅ 已落地：竞价过程工具进 skill 路由（item 493，2026-12-11）
+
+- **背景**：`auction_process_get`（读 `auction_frame` 个股竞价过程帧）在 S5 已注册（MCP 工具 #96，docstring 有「何时用」），但技能包的 `TOOL_REF_ROUTES` 没登记它——生成的 `tools-index.md`「我要做 X → 读哪份」里没有入口，agent 通过 skill 索引学不到这个工具。属「MCP 做完了、agent 侧感知点漏了」。
+- **改了什么**：`backend/app/identity/application/skill_package.py` 的 `TOOL_REF_ROUTES` 里 `tools-market-notes.md`（行情参数边界）那行——代表工具列加 `auction_process_get`；「何时读」写明分工：`auction_process_get`=看 09:15–09:25 逐帧虚拟匹配过程（09:20 前后价格跳变/撤单/量堆叠），`auction_get`=看 09:25 定盘快照（开盘价/竞价量额）。选 notes 而非 `tools-market.md` 的依据：该工具的参数边界与 gap 语义本来就落在 `docs/mcp-tools.md` §三之一，而 notes 的 reference 正由构建期从该章节现切，路由与正文同源。
+- **文档**：`docs/mcp-tools.md` §三之一 的 `auction_process_get` 条目补 `auction_process.empty:<code>` gap 口径（无帧时注明非交易日/未采集/已过保留期/源端未返回，**不是 0**）并更新 frontmatter 日期；工具表 #96、§八 96 个总数、`docs/api-reference.md` 路由行 S5 均已登记，核对无缺，未重复改动。
+- **listener prompt 核对（未改）**：`backend/app/agent/listener/prompt.py` 的工具段从服务端 `catalog` 全量渲染（`_TOOL_GROUPS` 只决定排列分组，未登记的工具进「其它」），`auction_process_get` 已自动出现在清单里；prompt 不逐条列行情工具、竞价时段引导只讲下单权限，`mcp_server.py` docstring 已承担「何时用」，故不动 listener 包（无需 bump `__version__`）。`_ALL_TOOLS` 兜底集仍不含它，只影响离线无 catalog 的本地渲染，生产走服务端 catalog。
+- **验证**（2026-12-11，本 worktree，venv 用主 checkout，`ARENA_TEST_DATABASE_URL` 指 `ashare_arena_test`）：`pytest tests/test_skill_package.py tests/test_mcp_tools_inventory.py -q` → **190 passed**（含 10KB 单份 reference 预算、路由文件存在性、tools-index 不残留旧口径）；`ruff check app/identity/application/skill_package.py` All checks passed；`mypy` 同文件 Success 0 issues；`python scripts/check_docs.py` **0 error 0 warning**；`python -m scripts.check_changelog_monotonic` 通过。
+
 ### ✅ 已落地：订单进终态即退出竞价池——`auction_pending` 不再残留（Orca 跟踪项 107，2026-12-11）
 
 - **背景**：PR #308 对抗性评审 P2-1 指出的存量缺陷（Orca 跟踪项 107）：委托走终态时只写 `status` 与时间戳，**不清 `auction_pending`**，而 `save_order` 原样回写该列（`sql_repository.py:963`），`clear_auction_pending` 又只管在途行 → **终态行永久 `auction_pending=true`**。两条后果：① 回执自相矛盾——`Order.to_payload()` 把 `status=cancelled` 与 `auction_pending=true` 一起发给 agent（MCP `order_query` / REST `/my/orders`），agent 读到「已撤但还在竞价池」；② 部分索引 `ix_oms_order_auction_pending` 持续收终态行，选择性只降不升（与 item 106 同一条索引）。撮合与结算一律按 `status` 过滤，所以不影响账务正确性——属 agent 回执语义与索引卫生问题。

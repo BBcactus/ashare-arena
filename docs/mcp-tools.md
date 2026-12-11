@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -141,7 +141,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `sector_water_get`：`kind` 只有 `industry`（默认）/`concept`，选股优先 `concept`；`limit` 1–60。`rank_pct`≥80 高位、≤20 低位，要配涨跌幅读。盘中 `source=local`/`as_of`=最新一拍；`crowd` 历史不足给 null+`crowd_gap`，动态板块在 `falling[]` 标 `sector_water.dynamic_members`；无新鲜快照回落最近收盘定格 + `live_gap`；收盘后切回 `sector_daily`（15:25）。全部读本地库。
 - `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。
 - `auction_get`：`limit` 1–200 默认 50（旧语义=每页条数），`page` 翻页，`page_size` 给了就覆盖 `limit`；给 `code` 只查该票（忽略分页），返回顶层 `open_price` 与行内 `open_price` 别名。`count`/`pagination.total` 是当日全部竞价记录。数据只在 09:25 采集一次并落 `auction_daily`：**窗口外读当日已落库结果**（不抓连续竞价价），该日/该票无记录走 `gap`，不是截断成 0。09:25 后这里的 `auction_price`/`open_price` 就是当日开盘价，看盘中现价用 `quote_get`。
-- `auction_process_get`：`code` 必填（一票一序列，不回全市场）；`trade_date` 省略=今天（非交易日回最近交易日）；`start_time`/`end_time` 默认 09:15/09:25（`HH:MM` 或 `HH:MM:SS`，`end_time` 必须晚于 `start_time`）；`limit` 1–600 默认 200。`expected_frames`=时段长度÷采集间隔（20s → 30 帧），`frame_count` 少于此值写「缺 X 帧」；被 `limit` 截断时单独说明，且 `summary` 只覆盖已返回帧。`unmatched_volume`/`unmatched_side` 源端不可得时为 `null` + `gap`，**不估算**。`auction_get` 仍是 09:25 定盘快照，两者分工不同：开盘价/竞价量额看 `auction_get`，过程（09:20 前后跳变、峰值量、是否摸涨停）看本工具。
+- `auction_process_get`：`code` 必填（一票一序列，不回全市场）；`trade_date` 省略=今天（非交易日回最近交易日）；`start_time`/`end_time` 默认 09:15/09:25（`HH:MM` 或 `HH:MM:SS`，`end_time` 必须晚于 `start_time`）；`limit` 1–600 默认 200。`expected_frames`=时段长度÷采集间隔（20s → 30 帧），`frame_count` 少于此值写「缺 X 帧」；该日该票无帧走 gap `auction_process.empty:<code>`，并注明原因（非交易日/未采集/已过保留期/源端未返回，**不是 0**）；被 `limit` 截断时单独说明，且 `summary` 只覆盖已返回帧。`unmatched_volume`/`unmatched_side` 源端不可得时为 `null` + `gap`，**不估算**。`auction_get` 仍是 09:25 定盘快照，两者分工不同：开盘价/竞价量额看 `auction_get`，过程（09:20 前后跳变、峰值量、是否摸涨停）看本工具。
 - `news_get`：`limit` 1–100 默认 20（每页条数），`page` ≥1 可翻页；`q` 是关键词（标题/正文/题材命中任一），用来主动查某题材或个股的消息面。`count`/`total` 是去重后的总条数。`items[].url` 是原文链接（拿不到为 `null`）；`items[].severity` 是平台分级 0=P0/1=P1/2=P2，**只表示提醒强度不代表对错**，重大判断仍看原文。`scan_truncated=true` 表示库大到顶到本地 6 万条扫描上限（此时 total 只是下界）；2026-11-24 前上限 2 万、真库 20296 行已实际少算 296 条。
 - `overseas_get`：**收盘/日线级**外盘（道指/纳指100/标普500/恒生/日经225/德国DAX/英国富时100，有 VIX 才给）。
   盘前看隔夜方向用，**不用它定价 A 股**（外盘只取方向、不取点位；盘中实时点位不保证，也不要拿它替代竞价强度与 A 股指数这两个 gate）。
