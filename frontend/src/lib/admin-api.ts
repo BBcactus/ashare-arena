@@ -2615,6 +2615,8 @@ export interface AdminRepairSpec {
 
 export interface AdminDataHealthTable {
   table: string;
+  /** 表的中文说明（来自后端 `TABLE_LABELS`，与 docs/data-model.md 对齐）。 */
+  label: string | null;
   date_column: string;
   /** 该表总行数（不是最新一天的行数）。 */
   rows: number;

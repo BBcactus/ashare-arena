@@ -13,6 +13,15 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Protocol
 
+#: `ToolResult.extra["gap_kind"]` 的取值：预期内的跳过，不是数据缺口。
+#:
+#: 例：`float-shares` 里待上市/申购中的新股（上游有、尚无上市日，本来就不该入库）、
+#: `security-status` 里不在 `securities` 主表的非 A 股代码、上市日与上游冲突需人工核对。
+#: 这些每天都会出现、且重试也不会变；当成 `all_sources_failed` 落 `market_data_gap`
+#: 会逐日累积成永远无法 resolve 的异常（item 500）。采集器负责标出来，
+#: `_record_gaps` 据此不写缺口，并把历史上同类未解决行合上。
+EXPECTED_SKIP_GAP_KIND = "expected_skip"
+
 #: 允许的 error_type 取值（写库前归一，避免同一类错误出现多个叫法）。
 GAP_ERROR_TYPES = frozenset(
     {

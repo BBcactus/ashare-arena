@@ -15,6 +15,7 @@ import logging
 from datetime import date
 
 from app.marketdata.application.sync_stock_status_history import SyncStockStatusHistory
+from app.marketdata.domain.gap import EXPECTED_SKIP_GAP_KIND
 from app.marketdata.domain.models import StockStatusObservation
 from app.marketdata.domain.ports import SecurityMasterPort, SyncRepository
 from app.shared.kernel.errors import DataUnavailable
@@ -100,6 +101,16 @@ class SyncSecurities:
         if coverage < MIN_COVERAGE:
             gaps.append(f"流通股本只落到 {result.float_updated}/{len(rows)} 只（{coverage:.1%}）")
 
+        # 缺口分两类，别混成一个 `all_sources_failed`：
+        # - 覆盖不足是真实失败（本周该重试），记 `insufficient_rows`（warn）；
+        # - 待上市新股 / 上市日冲突是上游常态，重试不会变，标 expected_skip，
+        #   `_record_gaps` 不落缺口（item 500：否则每天新增一条永远 resolve 不掉的异常）。
+        extra: dict[str, str] = {}
+        if coverage < MIN_COVERAGE:
+            extra["error_type"] = "insufficient_rows"
+        elif gaps:
+            extra["gap_kind"] = EXPECTED_SKIP_GAP_KIND
+
         # 直接构造 ToolResult：`ok()` 不接受 gap，传进去会掉进 extra 里静默丢掉（踩过）
         return ToolResult(
             fact={
@@ -140,4 +151,5 @@ class SyncSecurities:
                 "上市日只补 NULL，已有非空值不覆盖；拿不到不用 kline/今天顶替"
             ),
             as_of=ingested_at,
+            extra=extra,
         )

@@ -468,6 +468,7 @@ export function AdminDataHealthPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>表名</TableHead>
+                  <TableHead>说明</TableHead>
                   <TableHead>日期列</TableHead>
                   <TableHead className="text-right tabular-nums">行数</TableHead>
                   <TableHead>最后数据日</TableHead>
@@ -493,6 +494,9 @@ export function AdminDataHealthPage() {
                         )}
                       >
                         {table.table}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                        {table.label ?? "—"}
                       </TableCell>
                       <TableCell className="font-mono text-[11px] text-muted-foreground">
                         {table.date_column}

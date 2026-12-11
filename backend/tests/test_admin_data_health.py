@@ -363,6 +363,39 @@ async def test_orphans_are_counted(db):
     assert any("oms_position 有 1 行" in message for message in messages)
 
 
+async def test_archived_orphan_accounts_are_not_counted(db):
+    """归档只写 `archived_at`；看板必须过滤掉，否则归档按钮永远清不掉异常。"""
+    metadata, session = db
+    tables = metadata.tables
+    session.execute(tables["principal"].insert(), [{"id": 1}])
+    session.execute(
+        tables["capital_account"].insert(),
+        [
+            {
+                "id": 1,
+                "principal_id": 99,
+                "cash": Decimal("0.00"),
+                "archived_at": None,
+            },
+            {
+                "id": 2,
+                "principal_id": 98,
+                "cash": Decimal("0.00"),
+                "archived_at": datetime(2026, 11, 30, 15, 0, tzinfo=CN_TZ),
+            },
+        ],
+    )
+    session.commit()
+
+    report = await _run(session)
+
+    assert report.orphans["capital_account"] == 1
+    messages = [item.message for item in report.anomalies]
+    assert any("capital_account #1 " in message for message in messages)
+    assert not any("capital_account #2 " in message for message in messages)
+    assert not any("另有 1 个孤儿账户未列出" in message for message in messages)
+
+
 # ---------------------------------------------------------------------------
 # 7. 只读：跑完各表行数不变
 # ---------------------------------------------------------------------------

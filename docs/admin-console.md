@@ -293,12 +293,12 @@ POST /api/v1/admin/auth/login  {username, password}
 
 | 功能 | 说明 |
 |---|---|
-| 新鲜度 | 23 张有业务日期的表：行数 / 最后数据日 / 最近交易日 / **落后交易日数**（用 `TradingCalendarPort`，不是自然日） |
+| 新鲜度 | 26 张有业务日期的表：表名 + 中文说明（`TABLE_LABELS`，缺说明显示 `—`）/ 行数 / 最后数据日 / 最近交易日 / **落后交易日数**（用 `TradingCalendarPort`，不是自然日） |
 | 状态 | `ok` 正常 / `stale` 落后 / `empty` 无数据 / `dirty` 脏数据（最后一天不是交易日）/ `incomplete` 不完整 / `waiting` 等上游发布（龙虎榜 20:00 仍没有才转异常） |
 | 完整性 | `kline_daily`≈`securities` 行数、`index_kline`=`index_meta` 行数、`sector_daily` 取近 5 个交易日中位数为基线；**低于基线 85%** 判 `incomplete` |
-| 孤儿 | `principal`（无 user_account/agent 引用）、`capital_account` / `user_capital` 的 `principal_id`、`wake_policy.agent_id`、`oms_position.code`——全部 `NOT EXISTS` |
+| 孤儿 | `principal`（无 user_account/agent 引用）、`capital_account` / `user_capital` 的 `principal_id`、`wake_policy.agent_id`、`oms_position.code`——全部 `NOT EXISTS`；`capital_account` 统计与列表**排除已归档**（`archived_at IS NULL`），归档后该条不再出现 |
 | 异常清单 | 把三类结果翻成中文单句，`fail` 在前、`warn` 次之；页面用 Badge 标红/黄 |
-| 采集缺口 | 卡「采集缺口（近 7 日）」：`GET /admin/datasources/gaps` 的未解决 `market_data_gap`，按交易日 / 数据点 + 代码 / 来源 / 错误类型 / 尝试次数 / 最近一次展示；`all_sources_failed` 标红，来源为空说明全部候选源都失败。空态写「近 7 日没有未解决的采集缺口」，**不当 0 条为新数据正常**（2026-12-07） |
+| 采集缺口 | 卡「采集缺口（近 7 日）」：`GET /admin/datasources/gaps` 的未解决 `market_data_gap`，按交易日 / 数据点 + 代码 / 来源 / 错误类型 / 尝试次数 / 最近一次展示；`all_sources_failed` 标红，来源为空说明全部候选源都失败。空态写「近 7 日没有未解决的采集缺口」，**不当 0 条为新数据正常**（2026-12-07）。**预期跳过不落缺口**：待上市新股、非 A 股代码、上市日冲突等由采集器标 `gap_kind=expected_skip`，`_record_gaps` 只 resolve 不新增（2026-12-12） |
 
 **口径**：
 
@@ -365,6 +365,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - 预览要能看清：归档哪一条、名下现金 / 冻结 / 未平仓持仓、有效账户数 `before → after`、删除行数恒为 0。
 - 四种情况拒绝：已归档 / `principal` 还在（不是孤儿，归档会误伤真实账户）/ 有未平仓持仓 / 有非零冻结资金。前两条是「别误伤」，后两条是「别动一个还在交易的账户」。
 - 前端只在 `capital_account` 孤儿异常行上给「归档该账户」按钮，二次确认里逐项列上面这些事实；服务端重新算一遍守卫，不信任前端传的预览。
+- **归档即出列（2026-12-12，item 500）**：孤儿统计与异常明细只取 `archived_at IS NULL`。归档后再体检，这条不再计入 `orphans.capital_account`、不再出现在异常清单，按钮随行消失；想恢复仍可直接把 `archived_at` 置空（行没删）。
 
 > **已落地（2026-11-23）**：`backend/app/system/domain/data_health.py`（表清单 + 判定 + 文案）、`infrastructure/data_health_repository.py`（一条 `UNION ALL` 查 23 张表）、`application/data_health.py`（`GetDataHealth`）、`api/admin_data_health_routes.py`、`frontend/src/pages/admin/AdminDataHealthPage.tsx`。真库实测一次抓出五类问题：`kline_daily` 等停在 11-19（落后 1 个交易日）、`sector_daily` 11-20 只有 996/1205 行、`zt_pool` 等 5 张表 11-21（周六）有数据、`principal` 67 行中 60 行无引用、`capital_account #1` 的 principal 不存在却挂 997,849.98 元。
 

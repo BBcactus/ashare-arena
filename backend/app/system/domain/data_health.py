@@ -375,6 +375,38 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
     TRADE_DATE_TABLES + INGESTED_AT_TABLES + US_DATE_TABLES
 )
 
+#: 表名 → 中文说明，给数据健康看板的人读列用（与 `docs/data-model.md` 的标题对齐）。
+#: 表名本身是库内标识、不能翻译；说明只做展示，不参与任何判定。
+#: 新增表时这里必须补一条：`tests/test_data_health_repair.py` 会钉住覆盖率。
+TABLE_LABELS: dict[str, str] = {
+    "kline_daily": "个股日线",
+    "index_kline": "指数日线",
+    "zt_pool": "涨停池",
+    "zb_pool": "炸板池",
+    "dt_pool": "跌停池",
+    "emotion_daily": "每日情绪指标",
+    "sector_daily": "板块水位",
+    "sector_flow_daily": "板块资金流日线",
+    "theme_daily": "每日题材榜",
+    "lhb_record": "龙虎榜明细",
+    "lhb_stock_stat": "龙虎榜个股统计",
+    "auction_daily": "集合竞价",
+    "seal_snapshot": "封单快照",
+    "market_intraday": "日内情绪快照",
+    "pool_flow": "板块资金流（涨停池口径）",
+    "zt_reason": "涨停原因",
+    "stock_flow": "个股资金流",
+    "candidates": "龙头候选池",
+    "margin_trade_daily": "两融余额日频",
+    "fact_valuation": "日频估值",
+    "news": "资讯",
+    "sector_member": "板块成分股",
+    "sector_meta": "板块元数据",
+    "securities": "证券主数据",
+    "dim_stock_status_history": "历史 ST 状态",
+    "overseas_kline": "海外指数日线",
+}
+
 
 # ---------------------------------------------------------------- 可修性判定
 # 看板不只诊断，还要回答「这张表怎么补、补不了为什么」（图 71 的闭环）。
@@ -696,6 +728,7 @@ class TableFreshness:
         repair = REPAIR_BY_TABLE.get(self.table)
         return {
             "table": self.table,
+            "label": TABLE_LABELS.get(self.table),
             "date_column": self.date_column,
             "rows": self.rows,
             "latest": _iso(self.latest),
@@ -1385,6 +1418,7 @@ __all__ = [
     "SCHEDULE_STATUS_SEVERITY",
     "SECTOR_FLOW_REPAIR",
     "STATUS_SEVERITY",
+    "TABLE_LABELS",
     "TABLE_SPECS",
     "TRADE_DATE_TABLES",
     "UNREPAIRABLE_REASON",

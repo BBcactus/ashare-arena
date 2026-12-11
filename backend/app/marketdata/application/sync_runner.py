@@ -44,6 +44,7 @@ from app.marketdata.application.sync_securities import SyncSecurities
 from app.marketdata.application.sync_security_status import SyncSecurityStatus
 from app.marketdata.application.sync_stock_status_history import SyncStockStatusHistory
 from app.marketdata.domain import index_catalog
+from app.marketdata.domain.gap import EXPECTED_SKIP_GAP_KIND
 from app.marketdata.domain.source_health import current_source
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.provenance import HealthTaggedPort, SourceTaggedPort
@@ -460,6 +461,19 @@ async def _record_gaps(
     for name, result in tasks:
         try:
             written_days = _written_dates(result.fact)
+            if _is_expected_skip(result):
+                # 预期内的跳过不是缺口：不写 market_data_gap，并把目标日/已写日的
+                # 历史未解决行合上（item 500：否则每天一条、永远 resolve 不掉）。
+                for resolved_day in sorted({day, *written_days}):
+                    await recorder.resolve(
+                        trade_date=resolved_day, data_point=name, now=moment
+                    )
+                logger.info(
+                    "采集缺口：%s 本轮只有预期内跳过（%s），不记缺口",
+                    name,
+                    result.gap,
+                )
+                continue
             # 只要实际写入了日期就 resolve，**不依赖 result.ok**：margin 部分行被单位
             # 守卫拒绝时仍会带 gap（ok=False），但 valid 行已经落库。旧实现只在 ok 时
             # resolve，已写日期的旧缺口会一直留到窗口外才再被看见。
@@ -562,6 +576,14 @@ def _structured_error_type(result: ToolResult) -> str | None:
         return None
     value = raw.get("error_type")
     return value if isinstance(value, str) and value else None
+
+
+def _is_expected_skip(result: ToolResult) -> bool:
+    """采集器是否把本轮 gap 标成了「预期内跳过、不是缺口」。"""
+    raw = getattr(result, "extra", None)
+    if not isinstance(raw, dict):
+        return False
+    return raw.get("gap_kind") == EXPECTED_SKIP_GAP_KIND
 
 
 def _written_dates(fact: object) -> list[date]:

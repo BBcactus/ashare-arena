@@ -25,6 +25,7 @@ from app.system.domain.data_health import (
     ORPHAN_REPAIR,
     REPAIR_BY_TABLE,
     SCHEDULE_REPAIR,
+    TABLE_LABELS,
     TABLE_SPECS,
     UNREPAIRABLE_REASON,
     Anomaly,
@@ -164,6 +165,13 @@ def test_repair_verdicts_do_not_leak_unknown_tables() -> None:
     known = {spec.table for spec in TABLE_SPECS}
     assert set(REPAIR_BY_TABLE) <= known
     assert set(UNREPAIRABLE_REASON) <= known
+
+
+def test_every_table_has_a_chinese_label() -> None:
+    """看板表名旁的中文说明不能漏；也不能给不存在的表留说明。"""
+    known = {spec.table for spec in TABLE_SPECS}
+    assert set(TABLE_LABELS) == known
+    assert all(label.strip() for label in TABLE_LABELS.values())
 
 
 def test_table_payload_carries_exactly_one_verdict() -> None:

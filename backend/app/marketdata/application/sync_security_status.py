@@ -13,6 +13,7 @@ import logging
 from datetime import date
 
 from app.marketdata.application.sync_stock_status_history import SyncStockStatusHistory
+from app.marketdata.domain.gap import EXPECTED_SKIP_GAP_KIND
 from app.marketdata.domain.ports import SecurityStatusPort, SyncRepository
 from app.marketdata.domain.source_health import current_source
 from app.shared.kernel.errors import DataUnavailable
@@ -78,6 +79,14 @@ class SyncSecurityStatus:
             logger.info(
                 "盘前 ST 复位 %s 只（列表完整），名称待 15:06 全量刷新", result.st_cleared
             )
+        # 列表被截断是真实的上游失败（只置 true 不清 false），记 `insufficient_rows`；
+        # 只是「不在 securities 主表」则不是缺口——这些代码（B 股/北交等）本来就不在
+        # A 股股票池里，每天都会出现。标 expected_skip，`_record_gaps` 不落缺口。
+        extra: dict[str, str] = {}
+        if not snapshot.complete:
+            extra["error_type"] = "insufficient_rows"
+        elif gaps:
+            extra["gap_kind"] = EXPECTED_SKIP_GAP_KIND
         return ToolResult(
             fact={
                 "trade_date": target.isoformat(),
@@ -98,4 +107,5 @@ class SyncSecurityStatus:
             gap="；".join(gaps) or None,
             evidence=f"{EVIDENCE}；source={current_source() or 'eastmoney'}",
             as_of=ingested_at,
+            extra=extra,
         )

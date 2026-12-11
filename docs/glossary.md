@@ -71,6 +71,7 @@ code_anchor: []
 | **来源标记** | 采集结果行上的 `source` 列（P3）：这一行**实际**由哪个源提供。实时行情由路由/降级链路记源，调度采集由用例显式传源，本地派生行写 `derived`；拿不到就是 NULL，不回填、不猜。工具 `evidence` 里追加 `source=<name>` | provenance、数据来源 |
 | **采集缺口** | `market_data_gap` 一行（P3）：某个**调度数据点**在某交易日失败或返回空结果，且没有可用源补上。带 `data_point` / `code` / `source` / `error_type` / `attempts`，成功回填后置 `resolved_at`。只记调度采集，不记 agent 的单次读失败 | 缺口行、gap |
 | **全源不可用** | `AllSourcesUnavailable`（P3）：一个能力下所有候选源都失败（或都被冷却/禁用）时抛出，文案带能力、已尝试源与最后成功时间；上层转成可读 `gap`，不把「拿不到」当 0 | all_sources_failed、全部源失败 |
+| **预期跳过** | 采集器明确知道「这批数据本来就不该有」的情况（待上市/申购中新股、非 A 股主表代码、上市日冲突等）。`ToolResult.extra["gap_kind"]="expected_skip"` 时 `_record_gaps` 只 resolve 既有缺口、不新增缺口行；文案仍随结果返回给调用方，不当成全源失败 | expected_skip、gap_kind |
 | **无等价源** | `SourceNotApplicable`（P3）：该源**本来就不提供**这个数据点（如新浪只有 6 个指数、腾讯不支持冷门指数）。这是「不适用」不是「失败」，不记源健康失败、不参与冷却 | 不适用、源限制 |
 
 ## 二、时段语义（time-semantics）

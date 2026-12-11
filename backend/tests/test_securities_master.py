@@ -335,6 +335,11 @@ async def test_pending_listing_is_normal_and_not_partial() -> None:
 
     assert result.fact["partial"] is False
     assert result.gap is not None and "待上市" in result.gap
+    # 预期内跳过：标出来，让 `_record_gaps` 不把它落成每天一条的异常。
+    from app.marketdata.domain.gap import EXPECTED_SKIP_GAP_KIND
+
+    assert result.extra["gap_kind"] == EXPECTED_SKIP_GAP_KIND
+    assert "error_type" not in result.extra
 
 
 async def test_float_coverage_shortfall_is_partial() -> None:
@@ -347,6 +352,8 @@ async def test_float_coverage_shortfall_is_partial() -> None:
 
     assert result.fact["partial"] is True
     assert result.gap is not None and "流通股本" in result.gap
+    # 真实失败按行数不足记（warn），不要兜底成全源失败（fail）。
+    assert result.extra["error_type"] == "insufficient_rows"
 
 
 async def test_sync_securities_reports_conflict_without_overwriting() -> None:

@@ -410,9 +410,10 @@ class _StatusPort:
 
 
 class _StatusRepo:
-    def __init__(self) -> None:
+    def __init__(self, skipped_unknown: tuple[str, ...] = ()) -> None:
         self.calls: list[tuple] = []
         self.commits = 0
+        self._skipped_unknown = skipped_unknown
 
     async def sync_security_status(self, rows, *, complete, as_of_date, ingested_at):
         from app.marketdata.domain.models import SecurityStatusSyncResult
@@ -423,6 +424,7 @@ class _StatusRepo:
             complete=complete,
             updated=1,
             st_set_true=1,
+            skipped_unknown=self._skipped_unknown,
             observations=(StockStatusObservation(rows[0].code, rows[0].name, rows[0].is_st),),
         )
 
@@ -445,8 +447,27 @@ async def test_sync_security_status_reports_incomplete_list_and_commits_once() -
     assert result.fact["complete"] is False
     assert result.fact["st_set_true"] == 1
     assert result.gap is not None and "不完整" in result.gap
+    # 列表被截断是真实失败：不能落成全源失败，按行数不足记（warn）。
+    assert result.extra["error_type"] == "insufficient_rows"
     assert repo.calls[0][1] is False
     assert repo.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_security_status_marks_non_universe_codes_as_expected_skip() -> None:
+    """178 只不在 securities 主表是常态，不是缺口；标 expected_skip 不落库。"""
+    from app.marketdata.domain.gap import EXPECTED_SKIP_GAP_KIND
+
+    rows = (_master("600040", name="ST甲", is_st=True),)
+    repo = _StatusRepo(skipped_unknown=("200056", "430037"))
+    result = await SyncSecurityStatus(
+        _StatusPort(SecurityStatusSnapshot(rows=rows, complete=True)),
+        repo,
+    ).execute(trade_date=date(2026, 12, 9))
+
+    assert result.gap is not None and "不在 securities" in result.gap
+    assert result.extra["gap_kind"] == EXPECTED_SKIP_GAP_KIND
+    assert "error_type" not in result.extra
 
 
 @pytest.mark.asyncio

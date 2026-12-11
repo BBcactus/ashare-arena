@@ -291,7 +291,9 @@ def investor_category_seat_statement(lookback: int, *, until: date) -> Select:
 _PRINCIPAL = health_table("principal", "id")
 _USER_ACCOUNT = health_table("user_account", "principal_id")
 _AGENT = health_table("agent", "id", "principal_id")
-_CAPITAL_ACCOUNT = health_table("capital_account", "id", "principal_id", "cash")
+_CAPITAL_ACCOUNT = health_table(
+    "capital_account", "id", "principal_id", "cash", "archived_at"
+)
 _USER_CAPITAL = health_table("user_capital", "id", "principal_id")
 _WAKE_POLICY = health_table("wake_policy", "agent_id")
 _OMS_POSITION = health_table("oms_position", "code")
@@ -344,10 +346,15 @@ def principal_total_statement() -> Select:
 
 
 def capital_account_orphan_statement() -> Select:
+    # 已归档的孤儿账户不再计入：归档动作只写 `archived_at`（不删行），如果这里不过滤，
+    # 管理员每点一次「归档」都只是把同一批账户再标一次，异常和按钮永远挂在那儿。
     return (
         select(func.count())
         .select_from(_CAPITAL_ACCOUNT)
-        .where(_CAPITAL_ACCOUNT_MISSING_PRINCIPAL)
+        .where(
+            _CAPITAL_ACCOUNT_MISSING_PRINCIPAL,
+            _CAPITAL_ACCOUNT.c.archived_at.is_(None),
+        )
     )
 
 
@@ -359,7 +366,10 @@ def capital_account_orphan_rows_statement(limit: int) -> Select:
             _CAPITAL_ACCOUNT.c.cash,
         )
         .select_from(_CAPITAL_ACCOUNT)
-        .where(_CAPITAL_ACCOUNT_MISSING_PRINCIPAL)
+        .where(
+            _CAPITAL_ACCOUNT_MISSING_PRINCIPAL,
+            _CAPITAL_ACCOUNT.c.archived_at.is_(None),
+        )
         .order_by(_CAPITAL_ACCOUNT.c.id)
         .limit(limit)
     )

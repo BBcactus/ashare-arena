@@ -300,6 +300,34 @@ class _RecordingRecorder:
         return True
 
 
+async def test_record_gaps_does_not_persist_expected_skip() -> None:
+    """预期内跳过（待上市新股/非 A 股代码）不落缺口，并把当天旧缺口合上。
+
+    否则每天新增一条 `all_sources_failed`，又没有任何成功日能 resolve 它，
+    数据健康页会逐日堆到 owner 清不掉（item 500）。
+    """
+    from app.marketdata.domain.gap import EXPECTED_SKIP_GAP_KIND
+    from app.shared.kernel.result import ToolResult
+
+    recorder = _RecordingRecorder()
+    container = type("C", (), {"gap_recorder": recorder})()
+
+    today = date(2026, 12, 11)
+    result = ToolResult(
+        fact={"trade_date": today.isoformat(), "coverage": 0.999},
+        gap="3 只上游有、库内没有且没上市日（待上市/申购中）：301639, 688815, 920097",
+        as_of=PROBE_MOMENT,
+        extra={"gap_kind": EXPECTED_SKIP_GAP_KIND},
+    )
+
+    await sync_runner._record_gaps(
+        container, [("float-shares", result)], today, PROBE_MOMENT
+    )
+
+    assert recorder.recorded == []
+    assert recorder.resolved == [(today, "float-shares")]
+
+
 async def test_margin_backfill_resolves_gaps_of_older_dates() -> None:
     """12-02 补回 11-30 / 12-01 后，这两天的 margin 缺口也要 resolve，不能只合上今天。"""
     from app.shared.kernel.result import ok
