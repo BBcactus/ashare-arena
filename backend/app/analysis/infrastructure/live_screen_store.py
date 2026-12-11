@@ -19,7 +19,7 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
-from sqlalchemy import Boolean, Date, Integer, column, func, select, table
+from sqlalchemy import Boolean, Date, Integer, column, delete, func, select, table
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -84,6 +84,13 @@ class SqlLiveScreenStore:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def latest_trade_date(self) -> date | None:
+        """`kline_daily` 全市场最新交易日；`!= 上一交易日` 说明 T-1 还没定格。"""
+        latest = await self._session.scalar(
+            select(func.max(_KLINE.c.trade_date))
+        )
+        return cast("date | None", latest)
+
     async def load(self, prev_trade_dates: Sequence[date]) -> LiveScreenHistory:
         """按 20 个已完成交易日算箱体；窗口不足 20 天是调用方 bug，直接拒绝。
 
@@ -135,7 +142,24 @@ class SqlLiveScreenStore:
                     bars=int(bars),
                 )
             )
-        return LiveScreenHistory(rows=tuple(history), trade_dates=tuple(dates))
+        short = await self._session.scalar(
+            select(func.count())
+            .select_from(
+                select(_KLINE.c.code)
+                .select_from(
+                    _KLINE.join(_SECURITIES, _KLINE.c.code == _SECURITIES.c.code)
+                )
+                .where(_KLINE.c.trade_date.between(dates[0], dates[-1]))
+                .group_by(_KLINE.c.code)
+                .having(func.count() < BOX_BARS)
+                .subquery()
+            )
+        )
+        return LiveScreenHistory(
+            rows=tuple(history),
+            trade_dates=tuple(dates),
+            short_bars=int(short or 0),
+        )
 
     async def upsert(self, row: LiveScreenHit) -> None:
         """写一条命中事实；同日同票二次写入不增行（`hit_count + 1`、`max_*` 取大）。
@@ -220,6 +244,16 @@ class SqlLiveScreenStore:
             )
         ).mappings()
         return [_hit_from_mapping(dict(row)) for row in rows]
+
+    async def purge_before(self, cutoff: date) -> int:
+        """删除 `trade_date < cutoff` 的命中行；返回删除行数（重跑幂等）。"""
+        result = cast(
+            "CursorResult[Any]",
+            await self._session.execute(
+                delete(_SCREEN_LIVE_HIT).where(_SCREEN_LIVE_HIT.c.trade_date < cutoff)
+            ),
+        )
+        return int(result.rowcount or 0)
 
     async def mark_published(
         self,

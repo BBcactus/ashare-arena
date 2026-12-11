@@ -181,6 +181,20 @@ class Settings(BaseSettings):
     # 盘中逐只资金流快照（sector_flow_tick）保留期：2 分钟一拍、一天约 120 拍 ≈ 67 万行，
     # 只服务「当天 + 最近几个交易日」的实时水位与对拍，16:36 清掉更早的
     sector_flow_tick_retention_days: int = 5
+    # 盘中全市场箱体突破扫描（S2，docs/design/live-market-screen.md §6）：
+    # 默认 3 分钟一拍，只在连续竞价 09:35–11:30 / 13:00–14:57 跑；间隔可由数据源页
+    # `collection.screen_live.interval_seconds` 热更（60–600）。阈值走 env，不进数据源页。
+    screen_live_enabled: bool = True
+    screen_live_interval_seconds: float = 180.0
+    # 首拍时刻：开盘 5 分钟内量比样本太少，09:35 前整拍跳过
+    screen_live_start: str = "09:35"
+    screen_live_vol_ratio_min: float = 1.5
+    screen_live_box_amp_min: float = 0.03
+    screen_live_box_amp_max: float = 0.25
+    screen_live_amount_min: float = 10_000_000.0
+    screen_live_include_st: bool = False
+    # 命中行保留期：一天约 80 拍，只服务当天与最近对拍；16:38 清掉更早的
+    screen_live_hit_retention_days: int = 30
     # watch 评估（agent 观察池命中涨跌停 → market.watch_hit 定向唤醒 owner）
     watch_eval_enabled: bool = True
     watch_eval_interval_seconds: float = 30.0

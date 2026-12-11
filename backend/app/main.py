@@ -18,6 +18,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import date, time, timedelta
+from decimal import Decimal
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -62,7 +63,11 @@ from app.agent.infrastructure.watch_subjects import (
     MarketWatchIndexAdapter,
 )
 from app.analysis.api.routes import router as analysis_router
+from app.analysis.application.purge_screen_live_hits import PurgeScreenLiveHits
+from app.analysis.application.scan_live_screen import ScanLiveScreen
 from app.analysis.application.scoring import RefreshCandidates, rescore_candidates_after_lhb
+from app.analysis.domain.live_patterns import LiveThresholds
+from app.analysis.infrastructure.live_screen_store import SqlLiveScreenStore
 from app.analysis.infrastructure.repository import (
     SqlCandidateRepository,
     SqlCandidateSource,
@@ -624,6 +629,17 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_daily_job("sector-flow-tick-purge", time(16, 36), _purge_sector_flow_ticks)
 
+    # 盘中命中行保留期（S2）：一天约 80 拍，只留最近 `screen_live_hit_retention_days`
+    # 天；按 trade_date 整段删，重跑幂等。排在 sector-flow-tick-purge 之后。
+    async def _purge_screen_live_hits() -> dict:
+        async with session_scope() as session:
+            return await PurgeScreenLiveHits(
+                SqlLiveScreenStore(session),
+                retention_days=settings.screen_live_hit_retention_days,
+            ).execute()
+
+    scheduler.add_daily_job("screen-live-purge", time(16, 38), _purge_screen_live_hits)
+
     # Agent 上下文保留期（item 243 S5）：run_prompt 正文与 tool_result 大字段超期后
     # 置空/截断，元数据全留；**不删行**。排在凌晨 04:10，避开采集与盘中。
     # `AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认 true：只统计命中行数并写审计，不改数据。
@@ -720,6 +736,44 @@ async def lifespan(app: FastAPI):
             marketdata.poll_sector_flow.NAME,
             settings.sector_live_interval_seconds,
             _poll_sector_flow,
+        )
+
+    # 盘中全市场箱体突破扫描（S2，docs/design/live-market-screen.md）：
+    # 20 根已完成日线现算箱体 + clist 全市场快照 → screen_live_hit → market.box_breakout。
+    # 时段/覆盖率/stale 判断都在用例里，这里只管 session、阈值与发布器装配。
+    screen_live_thresholds = LiveThresholds(
+        vol_ratio_min=Decimal(str(settings.screen_live_vol_ratio_min)),
+        box_amp_min=Decimal(str(settings.screen_live_box_amp_min)),
+        box_amp_max=Decimal(str(settings.screen_live_box_amp_max)),
+        amount_min=Decimal(str(settings.screen_live_amount_min)),
+        include_st=settings.screen_live_include_st,
+    )
+    screen_live_start = time.fromisoformat(settings.screen_live_start)
+
+    async def _scan_live_screen() -> dict:
+        quotes = marketdata.get_live_screen_quotes
+        if quotes is None:
+            return {"skipped": "screen_quote_unavailable"}
+        interval = datasource_switch.job_interval(
+            "screen-live", settings.screen_live_interval_seconds
+        )
+        async with session_scope() as session:
+            store = SqlLiveScreenStore(session)
+            scanner = ScanLiveScreen(
+                store,
+                quotes,
+                store,
+                PublishEvent(SqlEventStore(session)),
+                marketdata.calendar,
+                thresholds=screen_live_thresholds,
+                start=screen_live_start,
+                interval_seconds=interval,
+            )
+            return (await scanner.execute()).to_dict()
+
+    if settings.screen_live_enabled and marketdata.get_live_screen_quotes is not None:
+        scheduler.add_interval_job(
+            "screen-live", settings.screen_live_interval_seconds, _scan_live_screen
         )
 
     # 影子对拍：15:40 上游 sector_flow_daily 落库后跑一次，本地收盘值 vs 上游逐板块比，

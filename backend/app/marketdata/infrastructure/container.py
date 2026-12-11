@@ -31,6 +31,7 @@ from app.marketdata.application.emotion import GetEmotion
 from app.marketdata.application.get_auction_process import GetAuctionProcess
 from app.marketdata.application.get_index_minute import GetIndexMinuteBars
 from app.marketdata.application.get_indexes import ListIndexes
+from app.marketdata.application.get_live_screen_quotes import GetLiveScreenQuotes
 from app.marketdata.application.get_minute import GetMinuteBars
 from app.marketdata.application.get_overseas import GetOverseas
 from app.marketdata.application.get_profile import GetStockProfile
@@ -255,6 +256,8 @@ class MarketDataContainer:
         # 板块资金本地实时（盘中 Σ成分股 → 内存快照 / 收盘影子对拍）
         self.sector_live: LocalSectorFlowAdapter | None = None
         self.poll_sector_flow: PollSectorFlow | None = None
+        # 盘中全市场箱体突破扫描（S2）：clist 全市场快照，由 analysis 用例调用
+        self.get_live_screen_quotes: GetLiveScreenQuotes | None = None
         self.reconcile_sector_flow: ReconcileSectorFlow | None = None
 
         # 能力级路由（P2）：健康存储始终存在（legacy 也照常写），路由器只在
@@ -712,6 +715,9 @@ class MarketDataContainer:
             self.sector_live, interval_seconds=s.sector_live_interval_seconds
         )
         self.reconcile_sector_flow = ReconcileSectorFlow(self.sector_live)
+        # 只有东财实现 clist 全市场快照；换主源时不装配（调度侧不注册该 job）
+        if hasattr(self.primary, "get_live_screen_quotes"):
+            self.get_live_screen_quotes = GetLiveScreenQuotes(self.primary)
         # 全市场涨跌家数：复用 sector_live 的全市场逐只快照 + 三池只数（60s 进程内缓存）
         self.get_market_breadth = GetMarketBreadth(
             self.sector_live,

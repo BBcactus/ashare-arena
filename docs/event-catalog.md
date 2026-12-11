@@ -2,14 +2,14 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py]
 ---
 
 # 事件类型目录（Event Catalog）
 
-> 当前工作树在 `EVENT_SEVERITY` 登记了 **63 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
+> 当前工作树在 `EVENT_SEVERITY` 登记了 **64 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
 
 此前审计按当时的 58 类统计，随后迁移清除了 9 个旧类型的显式订阅；历史审计与现行注册表应按对应版本查阅。[目录清理迁移](../backend/alembic/versions/20261246_catclean01_event_catalog_cleanup.py)
 
@@ -25,7 +25,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 ## 事件清单
 
-### market（8 类）
+### market（10 类）
 
 盘中 `pulse` 默认每 300 秒一轮，在交易日连续竞价时段运行，也可人工触发。它读取持仓、涨停池、炸板池和行业资金流。观察池和新闻采集有各自的周期任务。[巡检入口](../backend/app/system/application/pulse.py) · [巡检规则](../backend/app/system/domain/pulse_rules.py) · [观察条件评估](../backend/app/agent/application/watch_evaluator.py) · [资讯发布](../backend/app/marketdata/application/collect_news.py)
 
@@ -36,6 +36,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `market.limit_down` | 跌停 | P1 | **仅登记**。巡检没有从跌停池生成此类型；观察标的跌停可能产生下行的 `market.watch_hit` | 由显式发布者提供 | 订阅者 | 由显式发布者指定 |
 | `market.watch_hit` | 观察池命中 | P1 | `watch-evaluate` 默认每 30 秒评估用户自选与 Agent 观察池的有效条目。条件全满足时发 `custom`；个股空条件使用客观涨跌停 | `watch_item_id, agent_id, target_agent_id, code, subject_kind, trigger, price, change_pct, metrics, conditions, as_of, triggered_at` | 定向至条目所属 Agent | `watch_hit:{agent}:{watch_item}:{code}:{day}:{trigger}` |
 | `market.sector_surge` | 板块异动 | P1 | 行业涨幅 ≥ 3%，按主力净流入降序，每轮最多 3 个 | `sector_code, sector_name, change_pct, net_inflow, trade_date` | 订阅者 | `pulse:market.sector_surge:{day}:{sector_code}` |
+| `market.box_breakout` | 箱体突破 | P1 | `screen-live` 默认每 180 秒一拍（连续竞价 09:35–11:30 / 13:00–14:57）：现价严格高于最近 20 根已完成日线的最高价，量比 ≥ 1.5、箱体振幅 3%–25%、成交额 ≥ 1000 万、非 ST | `pattern, code, name, price, change_pct, volume_ratio, amount, box_high, box_amp, break_pct, trade_date, as_of` | 订阅者 | `screen:{pattern}:{day}:{code}` |
 | `market.lhb_publish` | 龙虎榜公布 | P2 | **仅登记**。`lhb` 作业盘后轮询并落行情表，未找到落库后发布此事件的调用 | 由显式发布者提供 | 订阅者 | 由显式发布者指定 |
 | `market.zt_pool_final` | 涨停池定版 | P2 | **仅登记**。`pools` 作业默认 15:05 落三池快照，未找到定版后发布此事件的调用 | 由显式发布者提供 | 订阅者 | 由显式发布者指定 |
 | `market.minute` | 实时行情 | P2 | 交易日竞价、上午、下午按每 Agent 的分钟周期触发 | `target_agent_id, modules`，每组有独立数据时点 | 显式订阅者 | `market-minute:{agent_id}:{slot}` |

@@ -38,6 +38,8 @@ EVENT_SEVERITY: dict[str, int] = {
     # 观察池标的触及涨跌停：定向给 watch 的 owner（watch 评估器产出）
     "market.watch_hit": int(Severity.P1),
     "market.sector_surge": int(Severity.P1),
+    # 盘中全市场箱体突破：定时扫描拍产出，P1 广播（每票当日只发一次，dedupe 收敛）
+    "market.box_breakout": int(Severity.P1),
     "market.lhb_publish": int(Severity.P2),
     "market.zt_pool_final": int(Severity.P2),
     "market.minute": int(Severity.P2),
@@ -176,6 +178,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "market.limit_down": EventLabel("跌停", "标的封上跌停板（跌停池新增）"),
     "market.watch_hit": EventLabel("观察池命中", "观察池 / 自选里的标的命中涨跌停或自定义阈值"),
     "market.sector_surge": EventLabel("板块异动", "板块水位排名或成交占比出现异动"),
+    "market.box_breakout": EventLabel(
+        "箱体突破", "盘中现价突破 20 日箱体上沿（扫描拍命中，同日同票只发一次）"
+    ),
     "market.lhb_publish": EventLabel(
         "龙虎榜公布", "盘后东财陆续发布当日龙虎榜并落库（通常 19:20 后才稳定）"
     ),
@@ -328,6 +333,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "market.limit_down": "rule",
     "market.watch_hit": "rule",
     "market.sector_surge": "rule",
+    "market.box_breakout": "scheduler",
     "market.lhb_publish": "scheduler",
     "market.zt_pool_final": "scheduler",
     "market.minute": "scheduler",

@@ -11,6 +11,25 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S2 盘中箱体突破扫描——分析用例 + `market.box_breakout` 事件 + 调度（2026-12-11）
+
+- **背景**：S1 已交付数据链路（clist 全市场分页适配器、`LiveScreenQuoteBatch`、`GetLiveScreenQuotes`、`SqlLiveScreenStore` 现算箱体 + `screen_live_hit` 迁移）。S2 之前没有任何组件在读这套数据：没有形态注册表、没有扫描用例、没有事件、没有调度，表只进不出。
+- **新增分析域（纯逻辑，不碰采集链路）**：
+  - `app/analysis/domain/live_patterns.py`：`LiveScreenRow` / `LiveThresholds` / `LivePatternSpec` / `evaluate_box_breakout_20` / `LIVE_PATTERN_SPECS`。C1–C7 逐条实现（价格严格大于箱顶、量比 ≥1.5、箱体振幅 3%–25%、成交额 ≥1000 万、非 ST、价 >0）；缺值一律不放行（缺量比跳过 C2 记 gap，不按 0 处理）。**不复用** `patterns._build_registry()`，避免盘中半日 bar 污染全站日线口径；箱体定义与 `indicators.py:box_high_20` 同源（max/min over T-20..T-1）。
+  - `app/analysis/application/scan_live_screen.py`：`ScanLiveScreen(history, quotes, store, events, calendar, ...)`。一拍：闸门（非连续竞价 / 09:35 前 / 非交易日 / 日历不可用）→ 20 个已完成交易日窗口（不足 → `calendar_short`）→ `latest_trade_date() != prev` → `prev_bar_stale` 整拍跳过 → `load()` 现算箱体 → `quotes.execute(codes)` → 快照过期整拍跳过 → 求值 → 逐条 upsert → 补发未发布事件 → 组 `coverage` + `gaps`。所有跳过都是 `ran=False` + `skipped=...`，不打上游、不写表、不发事件。
+  - 事件只发新命中：`list_unpublished` 取 `event_published_at IS NULL` 的行，`PublishEvent.execute(commit=False)` 返回 `created=True` 才 `mark_published`；发布失败（异常或 `created=False`）保留未发布状态，下一拍继续补发，dedupe key `screen:{pattern}:{day}:{code}` 保证事件中枢不重复入队。
+  - `app/analysis/application/purge_screen_live_hits.py`：按 `trade_date` 删 30 天前命中（`SCREEN_LIVE_HIT_RETENTION_DAYS`）。
+- **存储/装配**：`SqlLiveScreenStore` 补 `latest_trade_date()`、`purge_before()`、`load()` 返回 `short_bars`（窗口不足 20 根的票，只报 gap 不静默）；`LiveScreenHistory` 加 `short_bars` 字段。`main.py` 注册 `screen-live` interval job（默认 180s，受 `collection.screen_live.interval_seconds` 热更）与 16:38 `screen-live-purge`；`MarketDataContainer` 暴露 `get_live_screen_quotes`；`EndpointSpec(id="screen_live", schedule=interval, job_names=("screen-live",), probe="quotes", 60–600s)` 进数据源页；`Settings` 加 9 个 `SCREEN_LIVE_*`。
+- **事件契约**：`market.box_breakout`（P1、origin scheduler、subject stock/code）注册进 `catalog.py` 三映射、`docs/event-catalog.md`（63→64 类）、`frontend/src/lib/event-catalog.ts`（label/description 与后端逐字一致）。预设订阅同步：`趋势跟随` 角色 + `trend_follow` 打法各加一条；老库靠迁移 `20261286_box_breakout_subs` 幂等补（seed 是 `ON CONFLICT DO NOTHING`，不会自己补）。
+- **踩到的坑**：`alembic_version.version_num` 是 `varchar(32)`，最初的 revision id `20261286_box_breakout_preset_subs`（35 字符）在 `alembic upgrade head` 时直接 `value too long`。**迁移 revision id 必须 ≤32 字符**（文件里已有历史迁移全部满足，这是首次踩到）。已改为 `20261286_box_breakout_subs` 并在真实库上验证升级。
+- **验证**（2026-12-11，本 worktree，venv 用主 checkout；测试库 `ashare_arena_test`）：
+  - 单测 `backend/tests/test_scan_live_screen.py` 16 passed：C1 严格大于、C2–C6 边界、缺值不放行、一拍 upsert+发事件+dedupe key、第二拍不重发、`created=False` 保留待补发、六种跳过（非竞价 / 09:35 前 / 非交易日 / T-1 未定格 / 上游整批失败 / 日历不足 / 快照 stale）。
+  - 真库对拍 `python -m scripts.verify_screen_live_s2`（新增脚本，只读库 + 实时快照）：窗口 2026-11-13–2026-12-10、5549 只历史、5547 条快照、`short_bars=32`；S0 探针内存求值与 S2 正式用例 **81 命中 / 81 命中，集合与 price/box_high/break_pct 0 差异**。对拍时发现：盘后 `kline_daily` 已写入当日 bar，窗口若含当日则 C1 永假（脚本已排除当日；正式用例靠 `prev_trade_day` 天然排除）。
+  - 全量 `pytest -m 'not env_data'` **6435 passed / 46 skipped / 32 deselected / 0 failed**（147.87s）；`ruff check`（changed files）All checks passed；`mypy` 新增模块 0 error（全仓既有 504 条基线噪声与本片无关）；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 通过；`alembic heads` 单头 `20261286_box_breakout_subs`（`test_migrations.py::test_single_head` 的硬编码头已按新迁移更新）。
+- **契约同步**：`docs/event-catalog.md`、`docs/collection-schedule.md`（16:38 清理行 + 09:35 后每 3 分钟扫描行）、`docs/glossary.md`（箱体突破 / 箱体上沿 / 箱体下沿 / 箱体振幅 / 盘中扫描拍 / 量比）。表结构沿用 S1 迁移，无新增 DDL。
+- **已知项**：① 扫描只在连续竞价跑，14:57–15:00 与盘后不扫；收盘后 `kline_daily` 若已含当日 bar，`prev_bar_stale` 语义会让用例跳过（符合预期，不是 bug）。② `screen-live` 与 `sector-flow-live` 共用东财 host 令牌桶，56 批约 2.8s，占空比 <2%。③ S3（REST / 前端视图 / MCP `screen_live_get`）未做，仍按设计留在 roadmap。
+
+
 ### ✅ 已落地：板块榜 `/sector-board` 盘中实时化——当天行走 `sector_flow_tick` 现算（2026-12-11）
 
 - **背景**：`GET /api/v1/market/sector-board?kind=concept` 盘中返回 `trade_date=2026-12-10`、`stale=true`、note「板块榜取最近同日（水位+资金流）交易日 2026-12-10，不是今天」，而 `/sector-flow`、`/sector-water` 已返回当天 12-11 实时数据。根因：`sector_board_rows`（`sync_repository.py`）读 `sector_daily`（水位，15:25/15:40 写）+ `sector_flow_daily`（资金流，15:40 写）两张日频收盘表，取「两张表都有数据的最新共同交易日」；盘中两表都只到上一交易日，于是整榜回退到昨天。这是 11-23 审计（`eba12eb9` S3 混日拼行）引入的「同日」规则，不是 item 484-487 的回归。
