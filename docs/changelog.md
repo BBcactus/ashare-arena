@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：竞价过程帧序列视图（item 492，2026-12-11）
+
+- **背景**：竞价过程后端已就绪（`auction_frame` 采集 + `GET /api/v1/market/auction/process` + MCP `auction_process_get`），但前端只有「集合竞价」09:25 定盘快照 board，没有竞价过程帧序列视图——「后端做了前端没同步」的缺口（delta 审计前 owner 点名发现）。
+- **改了什么**：竞价页（`/market/auction`）每行新增「竞价过程」入口 + 右侧抽屉（`auction-process-sheet.tsx`），展示单票 09:15–09:25 的虚拟匹配价折线、匹配量柱、09:20 撤单锁分隔、summary 指标卡与 gap 黄条；补 lib 展示模型 `auction-process.ts`、queries/types、9 条单测。
+- **验证**：前端四门禁全绿（npm test 414 pass / typecheck 0 / lint 新增 0 / build ✓）；375px 与 672px 用 29 帧/空帧/带 gap 三种 mock 实拍核对无破版；后端契约与前端类型核对一致（Decimal 走 jsonable 成字符串、fact 含 code/name、limit≤600）。
+- **剩余**：`auction_process_enabled=False`（采集 shadow 未开）→ `auction_frame` 表空，真接口未联调，等 owner 拍板开采集后验证。
+
 ### ✅ 已落地：能力体现 delta 审计（item 494，2026-12-11）
 
 - **背景**：`docs/design/capability-perception-audit.md`（item 448，12-07）之后又落了一批后端能力，用户端/admin/agent 三面感知点没有同步核对；本次只审 12-06 之后新增/大改的能力，不重做全量。
