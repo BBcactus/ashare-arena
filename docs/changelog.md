@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：板块榜 `/sector-board` 盘中实时化——当天行走 `sector_flow_tick` 现算（2026-12-11）
+
+- **背景**：`GET /api/v1/market/sector-board?kind=concept` 盘中返回 `trade_date=2026-12-10`、`stale=true`、note「板块榜取最近同日（水位+资金流）交易日 2026-12-10，不是今天」，而 `/sector-flow`、`/sector-water` 已返回当天 12-11 实时数据。根因：`sector_board_rows`（`sync_repository.py`）读 `sector_daily`（水位，15:25/15:40 写）+ `sector_flow_daily`（资金流，15:40 写）两张日频收盘表，取「两张表都有数据的最新共同交易日」；盘中两表都只到上一交易日，于是整榜回退到昨天。这是 11-23 审计（`eba12eb9` S3 混日拼行）引入的「同日」规则，不是 item 484-487 的回归。
+- **改法**：`GetSectorBoard` 加 `clock=now_cn` 与 `live_max_age_seconds`（容器传 `max(sector_live_interval_seconds*2, 240)`，与 `GetSectorWater` 同口径）。`execute` 先 `sector_daily_latest(kind)`：今天已落库走原「同日」日频读列（行为不变）；未落库则 `latest_sector_flow_capture(today)` + `live_capture_usable` 判新鲜，新鲜就走新仓储方法 `sector_board_live_rows(kind, today, captured_at)` 从 `sector_flow_tick` 现算当天行，否则回退日频读列并保留 `stale` + 「不是今天」note。
+- **当天行口径（与 `/sector-water` 一致）**：`amount`/`main_net` = Σ成分股、`change_pct` = 算术平均、`up_count`/`down_count` = 涨/跌成分股计数（SQL 在库内聚合，读路径不依赖内存缓存）；`share` = 板块成交额 ÷ 同 kind 板块成交额（`WATER_SHARE_QUANT`）；`crowd` = `share_crowd(share, 近 5 个已收盘日 share 均值)`；`rank_pct` 用 `rank_pct_series(当日 share, tie_breakers=当日 amount)` 现算，与写路径 tie-break 一致；`zt_count` 用 `sector_limit_up_counts(codes, 今天)` 回落。动态板块（`is_dynamic_board`）不给 share/crowd、只进分母，以 `snapshot_missing=true` 保留（/sector-water 同样排除它们）。
+- **不混日**：当天行 `trade_date=今天`、`stale=false`、`data_source="sector_flow_tick"`、`source="local"`、`as_of` 是那一拍的 `captured_at`，不带「不是今天」的 note；历史日仍整行取「两张日频表共同的最新交易日」。
+- **契约同步**：`docs/api-reference.md`（`/sector-board` 盘中/收盘两套数据源与 `data_source`/`captured_at` 字段）。无表结构变更、无迁移。
+- **验证**（2026-12-11，本 worktree，venv 用主 checkout）：
+  - 真库只读对拍（`ashare_arena_uuid_v1`，`now=2026-12-11 13:52`，tick 快照 13:51:29）：`/sector-board?kind=concept` 当天行 `trade_date=2026-12-11`、`stale=false`、`source=local`、`as_of=13:51:29+08:00`、567 行（493 有值 + 74 动态板块 snapshot_missing）；与 `/sector-water` 逐板块 `share`/`crowd` **493/493 完全一致**（74 差异全是 water 侧 `water_missing` 的动态板块，符合口径）；`main_net`/`amount` 与 `sector_flow_tick` 原始聚合 **0 差异**；历史日 `sector_board_rows(kind=concept)` 仍返回 `trade_date=2026-12-10`、567 行（未变）。
+  - 全量 `pytest -m 'not env_data'`（测试库 `ashare_arena_test`）**6410 passed / 46 skipped / 0 failed**（144.91s）；`ruff check`（changed files）All checks passed；`mypy` 新行 0 error；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 通过；无新迁移（`git status` 无 untracked 迁移文件）。
+- **已知项**：盘中快照过期（`sector-flow-live` 未跑 / 落库失败）或午休/收盘后窗口内无新鲜拍时，仍回退到「最近同日」日频行并标 `stale`——这是兜底不是 bug，note 会说明「不是今天」。
+
 ### ✅ 已落地：选股请求 pending 上限的并发保证——advisory lock 串行化「计数 + 插入」（item 105，2026-12-11）
 
 - **背景**：PR #305 对抗性评审 R1（`/tmp/review-305-adversarial.md`）：`CreateScreenRequest` 的 `count_pending → add` 是无锁 check-then-insert。同一 user+agent 20 个并发、不同 `client_request_id` → 20 个全部 200、落 20 行 `pending`（上限 5），每个各发 1 条 `human.screen_request` 事件 / 唤醒，限流只在串行请求下生效（#305 已明确为既有问题，另立 item 105）。

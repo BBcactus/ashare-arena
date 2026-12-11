@@ -12,7 +12,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
 from sqlalchemy import (
@@ -33,7 +33,11 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.marketdata.application.sector_flow_local import share_crowd
+from app.marketdata.application.sector_flow_local import (
+    WATER_SHARE_QUANT,
+    is_dynamic_board,
+    share_crowd,
+)
 from app.marketdata.domain.models import (
     AuctionFrame,
     AuctionTick,
@@ -3348,6 +3352,155 @@ class SqlSyncRepository:
                 item["rank_pct"] = round(1 - index / (total - 1), 4) if total > 1 else 1.0
         return {"kind": kind, "trade_date": day.isoformat(), "boards": boards,
                 "coverage": {"total": len(boards), "quoted": len(present), "missing": len(boards) - len(present)}}
+
+    async def sector_board_live_rows(
+        self, *, kind: str = "industry", today: date, captured_at: datetime, days: int = 6
+    ) -> dict:
+        """板块榜**盘中当天行**：从 `sector_flow_tick` 现算，不等 15:25/15:40 的日频表。
+
+        返回值与 `sector_board_rows` 同形，只是 `trade_date` 是 `today`、当天行的
+        `share` / `crowd` / `change_pct` / `main_net` / `up_count` / `down_count`
+        直接来自这一拍的成分 tick（Σ成交额、算术平均涨跌幅、Σ主力净额）。`crowd`
+        分母只取 `today` **之前**最近 `days-1` 个已收盘交易日的 `sector_daily.share`
+        （不含当天，否则恒等于 1），与收盘 `sector_water` 共用 `share_crowd`。
+        `rank_pct` 按当日 share 名次现算，tie-break（amount desc → board_code asc）
+        与写路径 `rank_pct_series` 一致。
+
+        **动态板块**（「昨日连板」这类成分每天重算的）与 `/sector-water` / `/sector-flow`
+        同口径：只进 share 分母，自己不给值（由 catalog 回落成 `snapshot_missing`），
+        避免盘中硬算一个收盘对不上的数。历史交易日仍由 `sector_board_rows` 读日频列，
+        两个方法不会拼在同一 `trade_date` 下（「不混日」）。
+        """
+        names, kinds = await self.sector_names_kinds()
+        aggregates = (
+            await self._session.execute(
+                select(
+                    SectorMember.board_code,
+                    func.sum(SectorFlowTick.amount).label("amount"),
+                    func.sum(SectorFlowTick.main_net).label("main_net"),
+                    func.avg(SectorFlowTick.change_pct).label("change_pct"),
+                    func.count().filter(SectorFlowTick.change_pct > 0).label("up_count"),
+                    func.count().filter(SectorFlowTick.change_pct < 0).label("down_count"),
+                )
+                .join(SectorFlowTick, SectorFlowTick.code == SectorMember.code)
+                .where(
+                    SectorFlowTick.captured_at == captured_at,
+                    SectorFlowTick.trade_date == today,
+                )
+                .group_by(SectorMember.board_code)
+            )
+        ).all()
+        scoped = {
+            str(code): {
+                "amount": amount,
+                "main_net": main_net,
+                "change_pct": change_pct,
+                "up_count": up_count,
+                "down_count": down_count,
+            }
+            for code, amount, main_net, change_pct, up_count, down_count in aggregates
+            if kinds.get(str(code)) == kind
+        }
+        # share 分母 = 同 kind 全部板块（含动态板块）成交额之和，与收盘写入口径逐字对齐；
+        # 少算动态板块会让概念板块 share 整体虚高 20%+（见 live_sector_water）。
+        denominator = sum(
+            (row["amount"] for row in scoped.values() if row["amount"] is not None),
+            Decimal(0),
+        )
+        history = await self.sector_share_history(
+            kind=kind, before=today, days=max(days - 1, 1)
+        )
+        catalog = (
+            (await self._session.execute(select(SectorMeta).where(SectorMeta.kind == kind)))
+            .scalars()
+            .all()
+        )
+        boards: list[dict[str, Any]] = []
+        for code, row in scoped.items():
+            name = names.get(code) or code
+            if is_dynamic_board(name):
+                # 动态板块只进分母；下面 catalog 回落成 snapshot_missing，不给水位。
+                continue
+            amount = row["amount"]
+            share = (
+                (amount / denominator).quantize(WATER_SHARE_QUANT, rounding=ROUND_HALF_UP)
+                if amount is not None and denominator > 0
+                else None
+            )
+            crowd = share_crowd(share, history.get(code) or [])
+            boards.append(
+                {
+                    "board_code": code,
+                    "board_name": name,
+                    "kind": kind,
+                    "trade_date": today,
+                    "amount": amount,
+                    "share": round(float(share), 4) if share is not None else None,
+                    "crowd": float(crowd) if crowd is not None else None,
+                    "change_pct": row["change_pct"],
+                    "turnover_pct": None,
+                    "up_count": int(row["up_count"] or 0),
+                    "down_count": int(row["down_count"] or 0),
+                    "main_net": row["main_net"],
+                    "flow_missing": row["main_net"] is None,
+                    "zt_count": None,
+                    "rank_pct": None,
+                    "snapshot_missing": share is None,
+                }
+            )
+        # 与写路径 / 读侧回落同一 tie-break：share 有值在前、amount 降序、board_code 升序。
+        boards.sort(
+            key=lambda item: (
+                item["share"] is None,
+                -(item["share"] or 0.0),
+                -(float(item["amount"]) if item["amount"] is not None else 0.0),
+                item["board_code"],
+            )
+        )
+        present = {item["board_code"] for item in boards if item["share"] is not None}
+        existing = {item["board_code"] for item in boards}
+        for meta in catalog:
+            if meta.board_code in existing:
+                continue
+            existing.add(meta.board_code)
+            boards.append(
+                {
+                    "board_code": meta.board_code,
+                    "board_name": meta.board_name,
+                    "kind": kind,
+                    "trade_date": today,
+                    "share": None,
+                    "amount": None,
+                    "crowd": None,
+                    "change_pct": None,
+                    "main_net": None,
+                    "flow_missing": True,
+                    "zt_count": None,
+                    "snapshot_missing": True,
+                    "rank_pct": None,
+                }
+            )
+        limits = await self.sector_limit_up_counts(
+            [item["board_code"] for item in boards], today
+        )
+        for item in boards:
+            if item["zt_count"] is None:
+                item["zt_count"] = limits.get(item["board_code"])
+        total = len(boards)
+        for index, item in enumerate(boards):
+            item["rank"] = index + 1
+            if item["rank_pct"] is None:
+                item["rank_pct"] = round(1 - index / (total - 1), 4) if total > 1 else 1.0
+        return {
+            "kind": kind,
+            "trade_date": today.isoformat(),
+            "boards": boards,
+            "coverage": {
+                "total": total,
+                "quoted": len(present),
+                "missing": total - len(present),
+            },
+        }
 
     async def sector_limit_up_counts(self, codes: list[str], day: date) -> dict[str, int]:
         """同日涨停池与本地成分关系相交；无涨停池数据时保留缺失。"""
