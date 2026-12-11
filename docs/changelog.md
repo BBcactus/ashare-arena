@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：选股请求 pending 上限的并发保证——advisory lock 串行化「计数 + 插入」（item 105，2026-12-11）
+
+- **背景**：PR #305 对抗性评审 R1（`/tmp/review-305-adversarial.md`）：`CreateScreenRequest` 的 `count_pending → add` 是无锁 check-then-insert。同一 user+agent 20 个并发、不同 `client_request_id` → 20 个全部 200、落 20 行 `pending`（上限 5），每个各发 1 条 `human.screen_request` 事件 / 唤醒，限流只在串行请求下生效（#305 已明确为既有问题，另立 item 105）。
+- **改法（事务层串行化，非内存锁）**：`ScreenRequestRepositoryPort` 新增 `lock_pending_quota(agent_id)`，SQL 实现用 `pg_advisory_xact_lock(hashtextextended('screen-pending:' || agent_id, 0))`（与 item 92 的 `lock_publish_quota`、#304 自触发配额同做法）。`CreateScreenRequest` 在 agent 归属/active 校验之后、`count_pending` 之前拿锁；锁按 agent 划分、持有到本事务提交（创建路径的 `PublishEvent` 在事务内 commit，插入与事件一起落库后才释放），等锁的后来者拿到锁时其计数一定能看到前一个已提交的 pending 行。锁 key 由 `pending_quota_lock_key()` 统一生成，应用层与仓储不各拼一份。
+- **锁后幂等重查**：并发同 key 的赢家可能在等锁期间提交；拿到锁后、限流判定前重查 `(user_id, client_request_id)`，命中即 `deduped=true` 返回原请求——已存在的请求即便把 pending 顶到上限也返回原请求，不让串行化把重试误判成 429。进锁前的快路径回查保留；`add()` 的唯一索引兜底保留（覆盖同 key 不同 agent 的并发）。
+- **为什么不选其它方案**：① 进程内锁 / 应用单例在多 worker 部署下不生效；② 单条 `INSERT ... SELECT count(*) < 5` 在 READ COMMITTED 下仍会各自读到旧计数；③ 行锁需要先有行（首次创建无行可锁）。advisory lock 在 PG 侧跨进程生效，且与既有配额实现同构。锁粒度到 agent：不同 agent 的创建互不阻塞；同一 agent 的创建本就受「同时 pending ≤ 5」约束，串行化成本可忽略。过期扫描 `expire_pending` 仍是无锁的单条条件 UPDATE（行锁裁决），不受本锁影响；创建侧计数口径（按 `status='pending'`，不看是否已过期）未变。
+- **语义保持**：超限仍是 429 `screen.too_many_pending`，响应结构与 `detail{pending,max_pending}` 不变；幂等回查在限流之前（进锁前 + 锁后各一次）；12 路同 key 并发仍恰好 1 行 / 1 事件 / 1 唤醒（#305 P2-2 回归）；过期与状态机路径未改；无迁移（advisory lock 不需要表结构）。
+- **契约同步**：`docs/api-reference.md`（并发下上限同样成立）、`docs/design/stock-screener-design.md` §6.4（锁口径）。
+- **红→绿**（临时库 `arena_fix105_conch`，`DATABASE_URL` / `ARENA_TEST_DATABASE_URL` 同指、去代理；用例先写在基线 `bcb7bd05` 上跑红）：
+  - `test_concurrent_create_distinct_keys_respects_pending_limit`（20 并发不同 key）：基线 `AssertionError: 20 并发落库 20 条（上限 5）`；修复后 5×200 + 15×429 `screen.too_many_pending`，库内 `pending=5`，事件 / 唤醒 / 创建审计各 5（总数=落库数）。
+  - `test_concurrent_same_key_at_pending_limit_is_still_deduped`（已有 4 条 pending，12 并发同 key）：基线迟到请求被 429（`pending=5`）；修复后 12/12 200、同一 `request_id`、恰好 1 次 `deduped=false`、该 key 库内 1 行、事件 / 唤醒各 1。
+  - #305 P2-2 的 `test_concurrent_create_same_client_request_id_is_idempotent`（12 并发同 key）保持绿；两条新用例连跑 3 轮无 flake。
+- **验证**（2026-12-11，本 worktree，venv 用主 checkout）：全量 `pytest tests -q`（临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6416 passed / 70 skipped / 0 failed**（254.60s，较基线 +2 条新增用例）；受影响文件 `test_screen_request_race_db.py` 10 passed、`test_screen_requests_db.py` + `test_screen_request_events.py` 17 passed；`ruff check app tests` All checks passed；`check_docs.py` 0 error 0 warning；`check-migration.py` 133 个迁移 0 新增、单头；`check_changelog_monotonic` 通过；listener 版本门禁跳过（未改 listener 包）。`check-layering.py` 的 5 条「新增」违规在 clean `origin/develop` 上同样命中（基线漂移，与本片无关）。
+- **已知项**：锁与 `add()` 的幂等回查同样依赖 PostgreSQL 默认 READ COMMITTED（事务隔离级别改到 REPEATABLE READ 及以上时锁后重查看不到赢家行，`add()` docstring 的既有告警同样适用）；同一 agent 的创建路径从「并发插入」变为「按锁排队」，单请求多等一次前序事务（含事件发布）的提交，属可接受成本。
+
 ### ✅ 已落地：agent 审计 P2 三条——screen_request 并发/状态机 + 房间回帖 batch 归属（2026-12-11）
 
 - **背景**：agent 核心域审计（`/tmp/audit-agent.md`，基线 develop `84ab7a6e`）P2-2 / P2-3 / P2-4 三条并发与状态机缺口：并发创建选股请求撞唯一索引 500；迟到结果可覆盖 `expired` 行、并发过期扫描重复处理；房间回帖可用他人 `batch_id` 抢注去重槽位并让真正 agent 的回复被静默丢弃。

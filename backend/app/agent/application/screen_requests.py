@@ -44,6 +44,15 @@ STATUS_REJECTED = "rejected"
 STATUS_EXPIRED = "expired"
 STATUS_FAILED = "failed"
 
+
+def pending_quota_lock_key(agent_id: UUID) -> str:
+    """同一 agent 的 pending 配额锁 key（item 105）。
+
+    应用层与 SQL 仓储共用同一个 key，避免两处各拼一份字符串后漂移
+    （与 item 92 的 `self_trigger_quota_key` 同思路）。
+    """
+    return f"screen-pending:{agent_id}"
+
 REQUEST_STATUSES = (
     STATUS_PENDING,
     STATUS_PARSED,
@@ -132,6 +141,15 @@ class ScreenRequestRepositoryPort(Protocol):
         status: str | None,
         limit: int,
     ) -> list[ScreenRequestRecord]: ...
+
+    async def lock_pending_quota(self, *, agent_id: UUID) -> None:
+        """串行化同一 agent 的「pending 计数 → 插入」（item 105，事务级 advisory lock）。
+
+        调用方必须在同一事务内先调用本方法、再 `count_pending`、再 `add`：锁持有到
+        事务提交/回滚，并发创建者会阻塞到前一个事务结束，其计数才能看到前一个已
+        提交的 pending 行。实现方不得退化成进程内锁（多 worker 下不生效）。
+        """
+        ...
 
     async def count_pending(self, *, user_id: UUID, agent_id: UUID) -> int: ...
 
@@ -237,7 +255,8 @@ class CreateScreenRequest:
     """用户发起一句话选股：落 `pending` + 发 `human.screen_request`（P0、定向）。
 
     幂等口径：同一 `(user_id, client_request_id)` 重复提交返回原请求
-    （`deduped=true`），不重复发事件。限流：每用户每 agent 同时 pending ≤5。
+    （`deduped=true`），不重复发事件。限流：每用户每 agent 同时 pending ≤5，
+    「计数 + 插入」由事务级 advisory lock 按 agent 串行化（item 105）。
     """
 
     def __init__(
@@ -278,17 +297,11 @@ class CreateScreenRequest:
                 code="screen.client_request_id_invalid",
             )
         client_key = (client_request_id or "").strip() or None
-        if client_key is not None:
-            existing = await self.requests.get_by_client_id(
-                user_id=user_id, client_request_id=client_key
-            )
-            if existing is not None:
-                return RequestOutcome(
-                    fact=await _view(
-                        existing, agents=self.agents, requests=self.requests, now=now
-                    ),
-                    deduped=True,
-                )
+        existing = await self._existing_by_client_key(
+            user_id=user_id, client_request_id=client_key, now=now
+        )
+        if existing is not None:
+            return existing
 
         agent = await self.agents.get_agent(agent_id)
         if (
@@ -302,6 +315,19 @@ class CreateScreenRequest:
             raise InvalidArgument(
                 "agent 当前不是 active，不能接收选股请求", code="agent.not_active"
             )
+
+        # item 105：`count_pending` → `add` 是 check-then-insert，并发下每个请求都
+        # 可能数到旧值、一起越过上限（PR #305 评审 R1 实测 20/20 落库）。用事务级
+        # advisory lock 把同一 agent 的创建串行化：锁持有到本事务提交，后来者的
+        # count 一定能看到前一个已提交的 pending 行（与 item 92 的发布配额同做法）。
+        await self.requests.lock_pending_quota(agent_id=agent_id)
+        existing = await self._existing_by_client_key(
+            user_id=user_id, client_request_id=client_key, now=now
+        )
+        if existing is not None:
+            # 等锁期间并发同 key 的赢家可能已提交：幂等回执必须先于限流判定——
+            # 已存在的请求即便把 pending 顶到上限，重试也返回原请求（§6.4）。
+            return existing
 
         pending = await self.requests.count_pending(user_id=user_id, agent_id=agent_id)
         if pending >= MAX_PENDING_PER_AGENT:
@@ -380,6 +406,28 @@ class CreateScreenRequest:
         return RequestOutcome(
             fact=await _view(row, agents=self.agents, requests=self.requests, now=now),
             deduped=False,
+        )
+
+    async def _existing_by_client_key(
+        self, *, user_id: UUID, client_request_id: str | None, now: datetime
+    ) -> RequestOutcome | None:
+        """幂等回查：同一 `(user_id, client_request_id)` 已存在则返回原请求回执。
+
+        在限流判定之前调用两次：进锁前走快路径，拿锁后再查一次兜住并发同 key 的
+        赢家（它已在本次等锁期间提交）。
+        """
+        if client_request_id is None:
+            return None
+        existing = await self.requests.get_by_client_id(
+            user_id=user_id, client_request_id=client_request_id
+        )
+        if existing is None:
+            return None
+        return RequestOutcome(
+            fact=await _view(
+                existing, agents=self.agents, requests=self.requests, now=now
+            ),
+            deduped=True,
         )
 
 
@@ -713,4 +761,5 @@ __all__ = [
     "RetryScreenRequest",
     "ScreenRequestRecord",
     "SubmitScreenResult",
+    "pending_quota_lock_key",
 ]

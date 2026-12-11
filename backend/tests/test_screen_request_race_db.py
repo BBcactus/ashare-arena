@@ -33,6 +33,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
 from app.agent.application.screen_requests import (
+    MAX_PENDING_PER_AGENT,
     ExpireScreenRequests,
     SubmitScreenResult,
 )
@@ -53,6 +54,8 @@ BASE_PRINCIPAL = 99421100
 ACTOR = "test-screen-race-db"
 #: 审计原文用的「≥10 并发」。
 CONCURRENCY = 12
+#: item 105 复现用的并发数（PR #305 评审 R1 实测 20 个全部落库）。
+LIMIT_CONCURRENCY = 20
 
 _INSERT_PENDING_SQL = text(
     "insert into screen_request "
@@ -632,3 +635,144 @@ async def test_submit_expired_pending_writes_exactly_one_expire_audit(env: Env) 
         rid=str(request_id),
     )
     assert audits == 1, f"扫描路径与提交路径重复写审计（{audits} 条）"
+
+
+# ---------------------------------------------------------------- item 105：pending 上限并发
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_concurrent_create_distinct_keys_respects_pending_limit(env: Env) -> None:
+    """20 并发不同幂等键（同一 user+agent）：pending 上限仍是 5，副作用数与落库数一致。
+
+    基线（bcb7bd05）：`count_pending` → `add` 之间无锁，20 个请求各自数到旧值后一起
+    插入（PR #305 评审 R1 实测 20/20 落库），`MAX_PENDING_PER_AGENT` 只在串行时生效。
+    修复后「计数 + 插入」由事务级 advisory lock 串行化：前 5 个 200，其余 429。
+    """
+    keys = [
+        f"limit-{index}-{uuid.uuid4().hex[:8]}" for index in range(LIMIT_CONCURRENCY)
+    ]
+    responses = await asyncio.gather(
+        *(
+            env.client.post(
+                "/api/v1/screen/requests",
+                json={
+                    "agent_id": str(env.agent_id),
+                    "question": f"并发限流 {index}",
+                    "client_request_id": key,
+                },
+            )
+            for index, key in enumerate(keys)
+        )
+    )
+
+    statuses = [response.status_code for response in responses]
+    assert set(statuses) <= {200, 429}, f"并发创建出现意外状态码：{statuses}"
+    created = [
+        response.json()["data"] for response in responses if response.status_code == 200
+    ]
+    limited = [
+        response.json()["data"] for response in responses if response.status_code == 429
+    ]
+    assert len(created) == MAX_PENDING_PER_AGENT, (
+        f"20 并发落库 {len(created)} 条（上限 {MAX_PENDING_PER_AGENT}）："
+        f"{[data['fact']['request_id'] for data in created]}"
+    )
+    assert len(limited) == LIMIT_CONCURRENCY - MAX_PENDING_PER_AGENT
+    assert {data["code"] for data in limited} == {"screen.too_many_pending"}
+    assert all(
+        data["detail"]["max_pending"] == MAX_PENDING_PER_AGENT for data in limited
+    )
+
+    pending = await _scalar(
+        "select count(*) from screen_request "
+        "where user_id = :uid and agent_id = :aid and status = 'pending'",
+        uid=OWNER_ID,
+        aid=env.agent_id,
+    )
+    assert pending == MAX_PENDING_PER_AGENT, f"库内 pending={pending}，上限失守"
+
+    request_ids = [data["fact"]["request_id"] for data in created]
+    event_keys = [f"screen-request:{request_id}" for request_id in request_ids]
+    events = await _scalar(
+        "select count(*) from event where dedupe_key = any(:keys)", keys=event_keys
+    )
+    assert events == len(request_ids), (
+        f"事件数 {events} 与落库数 {len(request_ids)} 不一致（每次创建恰好 1 条）"
+    )
+    wakes = await _scalar(
+        "select count(*) from wake_queue where agent_id = :aid and event_id in "
+        "(select id from event where dedupe_key = any(:keys))",
+        aid=env.agent_id,
+        keys=event_keys,
+    )
+    assert wakes == len(request_ids), (
+        f"唤醒数 {wakes} 与落库数 {len(request_ids)} 不一致（每次创建恰好唤醒一次）"
+    )
+    audits = await _scalar(
+        "select count(*) from audit_log where action = 'screen.request.create' "
+        "and subject_id = any(:rids)",
+        rids=request_ids,
+    )
+    assert audits == len(request_ids), (
+        f"创建审计数 {audits} 与落库数 {len(request_ids)} 不一致"
+    )
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_concurrent_same_key_at_pending_limit_is_still_deduped(env: Env) -> None:
+    """pending 已 4 条时 12 并发同 key：幂等回执优先于限流，不能把重试判成 429。
+
+    这条锁死修复的边界：串行化后后来者会先数到赢家刚提交的那条（pending=5），
+    必须在限流判定之前重查幂等键——已存在的请求无论如何都返回原请求（§6.4）。
+    """
+    for index in range(MAX_PENDING_PER_AGENT - 1):
+        await _insert_pending(
+            agent_id=env.agent_id,
+            question=f"限流占位 {index}",
+            expires_at=now_utc() + timedelta(minutes=10),
+        )
+    client_request_id = f"limit-same-{uuid.uuid4().hex[:8]}"
+    body = {
+        "agent_id": str(env.agent_id),
+        "question": "满额时重试同一句话选股",
+        "client_request_id": client_request_id,
+    }
+    responses = await asyncio.gather(
+        *(env.client.post("/api/v1/screen/requests", json=body) for _ in range(CONCURRENCY))
+    )
+
+    failures = [
+        response.json() for response in responses if response.status_code != 200
+    ]
+    assert not failures, f"已满额时同 key 并发重试被拒（幂等回执应优先于限流）：{failures[:3]}"
+    datas = [response.json()["data"] for response in responses]
+    request_ids = {data["fact"]["request_id"] for data in datas}
+    assert len(request_ids) == 1, f"同一幂等键返回了不同请求：{request_ids}"
+    assert sum(1 for data in datas if data["deduped"] is False) == 1
+
+    request_id = next(iter(request_ids))
+    rows = await _scalar(
+        "select count(*) from screen_request where user_id = :uid "
+        "and client_request_id = :key",
+        uid=OWNER_ID,
+        key=client_request_id,
+    )
+    assert rows == 1
+    pending = await _scalar(
+        "select count(*) from screen_request "
+        "where user_id = :uid and agent_id = :aid and status = 'pending'",
+        uid=OWNER_ID,
+        aid=env.agent_id,
+    )
+    assert pending == MAX_PENDING_PER_AGENT, f"并发重试多落了行：pending={pending}"
+    events = await _scalar(
+        "select count(*) from event where dedupe_key = :key",
+        key=f"screen-request:{request_id}",
+    )
+    assert events == 1
+    wakes = await _scalar(
+        "select count(*) from wake_queue where event_id in "
+        "(select id from event where dedupe_key = :key)",
+        key=f"screen-request:{request_id}",
+    )
+    assert wakes == 1
