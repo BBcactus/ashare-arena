@@ -40,7 +40,13 @@ from app.core.config import settings
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.domain.ports import AgentDirectoryPort
-from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound, RateLimited
+from app.shared.kernel.errors import (
+    DomainError,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+    RateLimited,
+)
 from app.shared.kernel.time import to_beijing_iso
 from app.shared.kernel.uuid_values import optional_uuid
 
@@ -204,9 +210,9 @@ def digest_window(now: datetime, window_seconds: int = DIGEST_WINDOW_SECONDS) ->
 def room_digest_batch_id(room_id: int, agent_id: UUID, window: int) -> str:
     """digest 唤醒的 batch_id：同一 agent 在同一房间同一 10 分钟桶里只有一个。
 
-    agent 回灌时把它原样带回来，`AppendRoomAgentReply` 用 `room-agent:{batch_id}`
-    幂等——所以「同 agent 对同 thread 10 分钟内最多回复 1 次」是数据库约束保证的，
-    不靠提示词。
+    agent 回灌时把它原样带回来，`AppendRoomAgentReply` 用
+    `room-agent:{agent_id}:{batch_id}` 幂等——所以「同 agent 对同 thread 10 分钟内
+    最多回复 1 次」是数据库约束保证的，不靠提示词。
     """
     return f"room{room_id}-digest{window}-{agent_id}"
 
@@ -228,23 +234,51 @@ MENTION_BATCH_PREFIX = "mention"
 DIGEST_BATCH_PREFIX = "digest"
 
 
+#: 房间号来自 `chat_room.id`（bigint）：解析时按 int64 上界挡掉溢出值。
+_MAX_ROOM_ID = 2**63 - 1
+
+
 def _split_room_batch_id(batch_id: str) -> tuple[int, str, UUID] | None:
     """把 `room{room_id}-{middle}-{agent_id}` 拆成 `(room_id, middle, agent_id)`。
 
     房间号只取开头的数字、agent_id 只取末尾 UUID，中间整段原样返回（可能自带 `-`）。
     `parse_room_batch_id` 与回复引用解析共用这一个拆解口径，避免两处漂移。
+    房号必须是 ASCII 十进制（评审 F3）：全角/上标等 Unicode「数字」也能过
+    `isdigit()`，但 `int()` 要么抛 `ValueError`（上标 → 500）要么悄悄变成另一个房号
+    （全角）；超长/超 int64 的数字头同样按非法 batch 处理，不让它进 DB 查询。
     """
     raw = (batch_id or "").strip()
     if not raw.startswith(ROOM_BATCH_PREFIX):
         return None
     rest = raw[len(ROOM_BATCH_PREFIX) :]
     head, sep, tail = rest.partition("-")
-    if not sep or not head.isdigit():
+    if not sep or not head.isascii() or not head.isdigit():
+        return None
+    if len(head) > 19:
+        return None
+    room_id = int(head)
+    if room_id > _MAX_ROOM_ID:
         return None
     agent_part = optional_uuid(tail[-36:])
     if len(tail) < 37 or tail[-37] != "-" or agent_part is None:
         return None
-    return int(head), tail[:-37], agent_part
+    return room_id, tail[:-37], agent_part
+
+
+def normalize_room_batch_id(batch_id: str) -> str:
+    """batch 的规范形式（评审 F4）：去首尾空白；群聊格式重建为 `room{房号}-{中间段}-{小写 UUID}`。
+
+    归属校验与去重键共用这一份规范化结果：同一轮唤醒 batch 的合法变体（UUID 大小写、
+    前后空白）落到同一个去重槽位，「同轮重试只留一条」不被字符串变体破坏。
+    解析不出的 batch（非群聊格式）只做 strip —— 仍由 `(agent_id, batch)` 去重键跨 agent
+    隔离，不改变旧行为。
+    """
+    raw = (batch_id or "").strip()
+    parsed = _split_room_batch_id(raw)
+    if parsed is None:
+        return raw
+    room_id, middle, agent_id = parsed
+    return f"{ROOM_BATCH_PREFIX}{room_id}-{middle}-{agent_id}"
 
 
 def parse_room_batch_id(batch_id: str) -> tuple[int, UUID] | None:
@@ -1042,7 +1076,23 @@ class AppendRoomAgentReply:
             raise NotFound("房间不存在", code="room.not_found")
         if agent_id not in room.agent_ids:
             raise NotFound("房间不存在", code="room.not_found")
-        dedupe_key = f"room-agent:{batch_id}" if batch_id else None
+        # batch_id 规范化（评审 F4）：strip + UUID 小写后的串同时用于归属校验和去重键，
+        # 同一轮 batch 的合法变体（UUID 大小写 / 前后空白）不会自破幂等。
+        if batch_id:
+            batch_id = normalize_room_batch_id(batch_id) or None
+        # batch_id 是平台按「房间 + 唤醒目标 agent」生成的，内嵌的 agent UUID 就是
+        # 它唯一的主人（审计 P2-4）：拿别人的 batch 回灌既会占住对方的去重槽位，
+        # 又能引用他人的源消息。归属不符必须拒绝，不能静默接受。
+        parsed_batch = _split_room_batch_id(batch_id) if batch_id else None
+        if parsed_batch is not None and parsed_batch[2] != agent_id:
+            raise Forbidden(
+                "batch_id 属于其他 agent，不能替他人回灌",
+                code="room.batch_id_agent_mismatch",
+                detail={"batch_id": batch_id},
+            )
+        # 去重键由服务端用规范化后的 `(agent_id, batch_id)` 生成：即使 batch 解析不出
+        # 归属（非群聊格式），不同 agent 也永远落在不同槽位，跨 agent 不可抢注。
+        dedupe_key = f"room-agent:{agent_id}:{batch_id}" if batch_id else None
         # 同一轮重复回灌（listener 重试）只留一条
         if dedupe_key:
             existing = await self.repo.find_message_by_dedupe(

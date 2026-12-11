@@ -355,7 +355,11 @@ class AppendTurnEvents:
         parsed = parse_room_batch_id(batch_id)
         if not text or parsed is None or self.rooms is None:
             return None, None, None
-        room_id, _agent = parsed
+        room_id, batch_agent_id = parsed
+        if batch_agent_id != agent_id:
+            # batch 内嵌归属不是本轮 agent（审计 P2-4）：按「不是群聊轮」处理，
+            # 退回单聊物化。既不能借他人 batch 写进房间，也不能让整轮写回报错。
+            return None, None, None
         room = await self.rooms.get_room(room_id=room_id)
         if room is None or room.archived_at is not None or agent_id not in room.agent_ids:
             return None, None, None

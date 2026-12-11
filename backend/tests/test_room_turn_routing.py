@@ -8,8 +8,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from app.agent.application.rooms import (
     AppendRoomAgentReply,
+    normalize_room_batch_id,
     parse_room_batch_id,
     room_batch_id,
     room_batch_source,
@@ -17,6 +20,7 @@ from app.agent.application.rooms import (
 )
 from app.agent.application.turns import AppendTurnEvents
 from app.agent.domain.models import ConversationEventKind, RoomSender
+from app.shared.kernel.errors import Forbidden
 from tests.identity_fixtures import agent_uuid
 from tests.test_rooms import FakeRoomRepo
 from tests.test_turn_stream import FakeChatRepo, FakeConversationRepo
@@ -33,6 +37,24 @@ def test_parse_room_batch_id() -> None:
     assert parse_room_batch_id("room-abc") is None
     assert parse_room_batch_id("room3-abc") is None
     assert parse_room_batch_id("") is None
+    # 评审 F3：非 ASCII 十进制房号与超长/超 int64 数字头都按非法 batch 处理——
+    # 上标 `²` 能过 isdigit() 但 int() 抛 ValueError（线上 500），全角会悄悄解析成别的房号。
+    agent = agent_uuid(7)
+    assert parse_room_batch_id(f"room²-c1-{agent}") is None
+    assert parse_room_batch_id(f"room１２３-c1-{agent}") is None
+    assert parse_room_batch_id(f"room{'9' * 30}-c1-{agent}") is None
+    assert parse_room_batch_id(f"room9999999999999999999-c1-{agent}") is None  # > int64
+
+
+def test_normalize_room_batch_id() -> None:
+    """评审 F4：同一轮 batch 的合法变体（空白 / UUID 大小写）归一到同一去重槽位。"""
+    agent = agent_uuid(7)
+    canonical = room_batch_id(5, agent, "c1")
+    assert normalize_room_batch_id(f"  {canonical}  ") == canonical
+    assert normalize_room_batch_id(f"room5-c1-{str(agent).upper()}") == canonical
+    # 非群聊 / 非法 batch 只 strip，不猜结构（去重键仍按 `(agent_id, batch)` 隔离）。
+    assert normalize_room_batch_id(" turn-c1 ") == "turn-c1"
+    assert normalize_room_batch_id(f"room²-c1-{agent}") == f"room²-c1-{agent}"
 
 
 def test_room_batch_source() -> None:
@@ -202,6 +224,40 @@ async def test_group_turn_falls_back_to_dm_when_room_dissolved() -> None:
 
     assert rooms.messages == []
     assert [m.content for m in chat.chat] == ["我看好银行"]
+
+
+async def test_agent_cannot_reply_with_peer_agents_batch() -> None:
+    """审计 P2-4：batch 内嵌的 agent 不是调用者 → 403，不落消息、不占去重槽位。"""
+    rooms = FakeRoomRepo()
+    alpha, beta = agent_uuid(1), agent_uuid(2)
+    room = await rooms.create_room(owner_user_id=7, name="早盘", agent_ids=[alpha, beta])
+    batch_for_alpha = room_batch_id(room.id, alpha, "c1")
+
+    with pytest.raises(Forbidden) as excinfo:
+        await AppendRoomAgentReply(rooms).execute(  # type: ignore[arg-type]
+            room_id=room.id, agent_id=beta, content="替 alpha 回复", batch_id=batch_for_alpha
+        )
+    assert excinfo.value.code == "room.batch_id_agent_mismatch"
+    assert rooms.messages == []
+
+
+async def test_group_turn_with_peer_agents_batch_falls_back_to_dm() -> None:
+    """审计 P2-4：轮次携带他人的 batch → 按「不是群聊轮」退回单聊，不能写进房间。"""
+    rooms = FakeRoomRepo()
+    conversations = FakeConversationRepo()
+    chat = FakeChatRepo()
+    alpha, beta = agent_uuid(1), agent_uuid(2)
+    room = await rooms.create_room(owner_user_id=7, name="早盘", agent_ids=[alpha, beta])
+
+    fact = await AppendTurnEvents(conversations, chat, rooms).execute(  # type: ignore[arg-type]
+        agent_id=beta,
+        batch_id=room_batch_id(room.id, alpha, "c1"),
+        events=[(DONE, {"text": "我看好银行"}, "e1")],
+    )
+
+    assert rooms.messages == []
+    assert [m.content for m in chat.chat] == ["我看好银行"]
+    assert "room_id" not in fact["message"]
 
 
 async def test_agent_reply_quotes_the_user_message_it_was_mentioned_in() -> None:

@@ -240,7 +240,7 @@ code_anchor: [backend/app]
 | GET | `/rooms/attachments/{attachment_id}` | 下载附件（JWT，校验「附件→消息→房间→房主」）；返回原始字节 + `Content-Disposition`，不存在 404 `room.attachment_not_found` |
 | POST | `/rooms/{room_id}/read` | 已读 `{last_read_id}`；游标只前进，幂等，返回 `{room_id, owner_last_read_seq, unread:0}` |
 | POST | `/rooms/{room_id}/messages/{message_id}/recall` | 撤回**自己发的 / 自己名下 agent 发的** 2 分钟内的消息 → `{message_id, recalled_at}`；超时 400 `room.recall_expired`，别人的 / 别人名下 agent 的 / 系统的 404 `room.message_not_found`；已撤回再撤幂等成功（返回首次 `recalled_at`）。正文保留，读侧渲染「已撤回」 |
-| POST | `/agent/rooms/{room_id}/messages` | **agent 凭证**：listener 一轮结束回灌 `{content(≤4000), batch_id}`；同 `batch_id` 幂等。非本房 agent → 404 `room.not_found` |
+| POST | `/agent/rooms/{room_id}/messages` | **agent 凭证**：listener 一轮结束回灌 `{content(≤4000), batch_id}`；同 `(agent_id, batch_id)` 幂等（去重键 `room-agent:{agent_id}:{batch_id}`）。非本房 agent → 404 `room.not_found`；batch 内嵌 agent 不是调用者 → 403 `room.batch_id_agent_mismatch` |
 | POST | `/agent/rooms/{room_id}/messages/{message_id}/recall` | **agent 凭证**撤回自己发在房间里的消息（2 分钟；held 也允许，纠错不是下单）→ `{message_id, recalled_at}`；非本房 / 非本人消息 404 `room.not_found` / `room.message_not_found`，超时 400 `room.recall_expired` |
 | GET | `/agent/inbox` | DM 摘要：`{items:[{agent_id, last_message:{id,role,content,created_at,recalled}|null, unread}], count, total_unread}`；`recalled=true` 时前端显示「该消息已撤回」，不计未读 |
 
