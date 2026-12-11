@@ -82,11 +82,16 @@ export interface RelativeStrengthFact {
   population: number;
   /** 停牌股按自己最后交易日算，不参与分位/位次。 */
   stale: boolean;
+  /**
+   * 盘中实时口径（item 490）：连续竞价内用实时价替换收盘价（`as_of` 为报价时点）；
+   * 盘后/停牌回退日线。`false` 时展示应写「截至收盘」。
+   */
+  realtime: boolean;
   benchmark_trade_date?: string | null;
   benchmark_anchor_date?: string | null;
 }
 
-/** 榜单一行（字段比单票少，没有 trade_date/stale）。 */
+/** 榜单一行（字段比单票少，没有 trade_date；`stale` 表示停牌/缺当日行情）。 */
 export interface RelativeStrengthRankingItem {
   code: string;
   name: string | null;
@@ -99,6 +104,8 @@ export interface RelativeStrengthRankingItem {
   rs: string | null;
   rs_percentile: string | null;
   rank: number | null;
+  /** 停牌/缺当日行情：排名沉底（后端已排序），前端标灰。 */
+  stale: boolean;
 }
 
 export interface RelativeStrengthRankingFact {
@@ -115,6 +122,8 @@ export interface RelativeStrengthRankingFact {
   population: number;
   direction: "asc" | "desc";
   items: RelativeStrengthRankingItem[];
+  /** 盘中实时口径（item 490）：连续竞价内按实时价重算，`as_of` 为报价时点。 */
+  realtime: boolean;
   count?: number;
   pagination?: PaginationMeta;
   truncated?: boolean;
@@ -1106,6 +1115,17 @@ export interface SectorBoardFact {
   boards: SectorBoardRow[];
   coverage?: { total: number; quoted: number; missing: number } | null;
   notes?: string[];
+  /** 数据日不是今天（历史回看/上游日频落后）。当天实时行恒为 false。 */
+  stale?: boolean;
+  /**
+   * 数据来源：`sector_flow_tick` 表示当天行从盘中资金流快照现算（实时），
+   * 其它值/缺省为日频落库。响应时点在 `ToolResult.as_of`，实时行对应 `captured_at`。
+   */
+  data_source?: string | null;
+  /** 采集口径：`local`（本地快照）/ `upstream`（上游直连）。 */
+  source?: string | null;
+  /** 实时行的报价采集时点（`data_source=sector_flow_tick` 时有值）。 */
+  captured_at?: string | null;
 }
 
 export interface SectorPoolRow {

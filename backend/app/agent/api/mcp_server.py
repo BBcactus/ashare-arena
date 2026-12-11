@@ -1656,10 +1656,12 @@ async def stock_get(
     "sector=BKxxxx 指定板块基准（个股必须属于该板块，否则 422）；"
     "榜单另支持 direction=desc（强→弱，默认）/asc、page、page_size（默认 50，上限 200）。"
     "返回：单票 fact 含 rs/rs_percentile（0–1）/rank/population/stock_return/benchmark_return/"
-    "benchmark_label/sector_code/sector_name/stale；榜单 fact.items[] 同结构 + "
+    "benchmark_label/sector_code/sector_name/stale/realtime；榜单 fact.items[] 同结构 + "
     "valid_count/missing_count/universe_count + pagination。"
     "**rs 与两个 return 都是 ratio（0.05=+5 个百分点）**；stale=true 表示停牌股按自己最后交易日算，"
-    "此时 rank/rs_percentile 为 null；rs=null 是窗口内日线不足或无行业归属，不是 0。"
+    "此时 rank/rs_percentile 为 null；realtime=true 表示**连续竞价内用实时价替换收盘价**"
+    "（响应 as_of=报价时点），盘后/停牌回退日线（realtime=false，即「截至收盘」）；"
+    "rs=null 是窗口内日线不足或无行业归属，不是 0。"
     "失败：gap=relative_strength.insufficient_history 表示本地交易日历不足该窗口，换小 window；"
     "gap=relative_strength.no_data 表示该股无日线；gap=relative_strength.empty 表示该口径没有可比样本。"
 )
@@ -1769,8 +1771,10 @@ async def index_snapshot_get() -> dict[str, Any]:
     "q 按名称/拼音过滤；sort=share（默认，成交额占比）/change（涨跌幅）/zt（涨停数）；"
     "page 默认 1；page_size 默认 50、上限 200。"
     "返回：fact.boards[] + fact.count（该 kind 板块总数，行业约 496/概念约 500）+ pagination；"
-    "行内 flow_missing=true 表示该板块当日无资金流（change_pct/main_net 为 null，**不是 0**），"
-    "fact.stale=true 表示数据日不是今天。"
+    "行内 flow_missing=true 表示该板块当日无资金流（change_pct/main_net 为 null，**不是 0**）。"
+    "来源：**当天行从 sector_flow_tick 现算（盘中实时，data_source=sector_flow_tick、"
+    "source=local、captured_at 为报价时点、响应 as_of 与之一致）**，历史日读日频落库；"
+    "fact.stale=true 表示数据日不是今天（历史回看/上游日频落后），stale=false 且 trade_date=今天即盘中实时。"
     "失败：gap 表示行业/概念日表还没数据；空 boards 表示 q 没匹配到，不是板块消失。"
 )
 async def sector_board_get(

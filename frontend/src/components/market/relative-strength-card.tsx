@@ -15,6 +15,7 @@ import {
   toNumber,
 } from "@/lib/format";
 import { useRelativeStrength } from "@/lib/queries";
+import { formatBeijingTime } from "@/lib/time";
 import type { RelativeStrengthBenchmark } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -117,6 +118,14 @@ export function RelativeStrengthCard({ code }: { code: string }) {
                 <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                   <span>{fact.benchmark_label}</span>
                   <span>{fact.window} 个交易日</span>
+                  {fact.realtime ? (
+                    <Badge
+                      variant="outline"
+                      title={`连续竞价内按实时价重算，报价时点 ${formatBeijingTime(data?.as_of)}`}
+                    >
+                      盘中实时
+                    </Badge>
+                  ) : null}
                   {fact.stale ? (
                     <Badge variant="outline" title={`按 ${fact.trade_date} 收盘`}>
                       停牌
@@ -155,7 +164,10 @@ export function RelativeStrengthCard({ code }: { code: string }) {
               <Metric label="所属行业" value={fact.sector_name ?? "—"} />
             </div>
             <p className="text-[11px] text-muted-foreground">
-              截至 {fact.trade_date} · 分位/位次相对全市场 {fact.population} 只有效样本
+              {fact.realtime
+                ? `盘中实时（截至 ${formatBeijingTime(data?.as_of)}）`
+                : `截至 ${fact.trade_date} 收盘`}
+              {" · "}分位/位次相对全市场 {fact.population} 只有效样本
             </p>
           </>
         )}

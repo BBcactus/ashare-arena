@@ -7,12 +7,14 @@ import {
   RS_WINDOWS,
   formatRelativeStrength,
 } from "@/components/market/relative-strength-card";
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeaderRow, CardTitle } from "@/components/ui/card";
 import { DataTable, type DataColumn } from "@/components/ui/data-table";
 import { Pagination } from "@/components/ui/pagination";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { changeClass, formatRatioPct } from "@/lib/format";
 import { useRelativeStrengthRanking } from "@/lib/queries";
+import { formatBeijingTime } from "@/lib/time";
 import type {
   RelativeStrengthBenchmark,
   RelativeStrengthRankingItem,
@@ -46,7 +48,22 @@ const COLUMNS: DataColumn<RelativeStrengthRankingItem>[] = [
     label: "名称",
     width: 110,
     sortable: false,
-    render: (row) => row.name ?? "—",
+    render: (row) => (
+      <span className="inline-flex items-center gap-1.5">
+        <span className={cn(row.stale && "text-muted-foreground")}>
+          {row.name ?? "—"}
+        </span>
+        {row.stale ? (
+          <Badge
+            variant="outline"
+            className="border-border/70 px-1 py-0 font-normal leading-4 text-muted-foreground"
+            title="停牌或缺当日行情，按最后交易日计算，不参与分位/位次"
+          >
+            停牌
+          </Badge>
+        ) : null}
+      </span>
+    ),
   },
   {
     key: "rs",
@@ -166,8 +183,10 @@ export function RelativeStrengthPage() {
             />
             {fact ? (
               <span className="ml-auto text-xs text-muted-foreground">
-                截至 {fact.trade_date} · 有效 {fact.valid_count}/
-                {fact.universe_count} 只
+                {fact.realtime
+                  ? `盘中实时（截至 ${formatBeijingTime(data?.as_of)}）`
+                  : `截至 ${fact.trade_date} 收盘`}{" "}
+                · 有效 {fact.valid_count}/{fact.universe_count} 只
               </span>
             ) : null}
           </div>

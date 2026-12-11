@@ -7,12 +7,14 @@ import { PoolRows, SectorRankList, SortSwitch } from "@/components/market/sector
 import { SectorDetail } from "@/components/market/sector-detail";
 import { SectorFlowSource } from "@/components/market/sector-flow-source";
 
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { SearchInput } from "@/components/ui/search-input";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useSectorBoard, useSectorFlowEnds, useSectorProfile } from "@/lib/queries";
 import { isUpstreamValueRow, rowValueHint } from "@/lib/sector-flow";
+import { beijingToday, formatBeijingTime } from "@/lib/time";
 import type { SectorBoardRow, SectorFlowFact, SectorFlowItem } from "@/lib/types";
 
 const KINDS = [
@@ -72,6 +74,11 @@ export function SectorsPage() {
   const flowQuery = useSectorFlowEnds(kind, 6);
   const fact = boardQuery.data?.fact;
   const rows = fact?.boards ?? [];
+  // 当天行从盘中资金流快照现算（`data_source=sector_flow_tick`）；老后端没有来源字段时，
+  // 用「非 stale 且数据日是今天」兜底，两者都不满足按日频落库展示。
+  const boardRealtime =
+    fact?.data_source === "sector_flow_tick" ||
+    (fact?.stale === false && fact?.trade_date === beijingToday());
   const selectedCode = board ?? rows[0]?.board_code ?? null;
   const profileQuery = useSectorProfile(selectedCode);
   const flowFact = flowQuery.fact;
@@ -158,7 +165,16 @@ export function SectorsPage() {
           <CardHeader>
             <CardTitle className="flex items-center justify-between text-sm">
               <span>板块榜</span>
-              <span className="text-[10px] font-normal text-muted-foreground">
+              <span className="flex items-center gap-1.5 text-[10px] font-normal text-muted-foreground">
+                {boardRealtime ? (
+                  <Badge
+                    variant="outline"
+                    className="border-border/70 px-1 py-0 font-normal leading-4"
+                    title={`当天行从 sector_flow_tick 现算，报价时点 ${formatBeijingTime(boardQuery.data?.as_of)}`}
+                  >
+                    盘中实时
+                  </Badge>
+                ) : null}
                 {fact?.trade_date ?? "—"} · 共 {fact?.pagination?.total ?? fact?.count ?? 0} 个
               </span>
             </CardTitle>

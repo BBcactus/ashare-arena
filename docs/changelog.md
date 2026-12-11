@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：能力体现 delta 审计 P2+P3 补齐——实时标识 + 退役档位 + agent 描述（item 496，2026-12-11）
+
+- **背景**：item 494 的 delta 审计列出 6 项「一面有入口但不完整」的部分缺口。RS 相对强度与板块榜已盘中实时化（item 490 / be808ca5），但前端类型与 UI 没把「实时」透出来；`auto_level` 自 item 480 起已退役，展示却仍像可用档位限制交易；两处 MCP docstring 仍只写 `stale`、未写实时来源。
+- **RS 实时标识**：`frontend/src/lib/types.ts` 的 `RelativeStrengthFact`/`RelativeStrengthRankingFact` 补 `realtime`，`RelativeStrengthRankingItem` 补 `stale`（并改掉「字段比单票少」的错误注释）；`RelativeStrengthPage` 页头按 `realtime` 显示「盘中实时（截至 HH:MM）」或「截至 {trade_date} 收盘」，停牌行标灰 + 「停牌」徽章（后端已沉底）；`RelativeStrengthCard` 补「盘中实时」徽章与页脚口径。`relative_strength_get` docstring 补 `realtime` 口径（连续竞价内实时价替换收盘价、盘后/停牌回退日线）。
+- **板块榜实时标识**：`SectorBoardFact` 补 `data_source`/`source`/`stale`/`captured_at`（`as_of` 仍在 `ToolResult` 顶层，UI 读 `query.data.as_of`）；`SectorsPage` 当 `data_source=sector_flow_tick` 或「非 stale 且数据日=今天」时在板块榜标题显示「盘中实时」徽章。`sector_board_get` docstring 补来源口径（当天行从 `sector_flow_tick` 现算、`source=local`、`captured_at` 为报价时点；历史日读日频落库）。
+- **auto_level 退役展示**：`chat-header.tsx`（弹层 + 常驻徽章）、`AgentsPage.tsx`（列表徽章）、`AdminAgentsPage.tsx`（列表 + 详情「自动档」）一律改为「Lx · 已退役」并带 title「自 item 480 起该档位仅展示，不再约束下单；真实闸门是账户 mandate 与自动执行开关」，删掉会被读成授权等级的「只读/半自动/全自动」文案。
+- **同步**：`docs/mcp-tools.md` 的 `sector_board_get` / `relative_strength_get` 口径段补实时来源。
+- **验证**：前端 `npm test` **414 passed** / `npm run typecheck` 通过 / `npm run lint` 新增 0（存量 11 条 `inline-empty-state` 未动）/ `npm run build` 通过（2,790.03 kB，12.51s）；后端 `pytest tests/test_mcp_tools_inventory.py tests/test_relative_strength.py tests/test_relative_strength_realtime.py` **205 passed**；`ruff check` 通过（`ruff format --check` 对 `mcp_server.py` 的告警在 HEAD 已存在，非本片引入）；`python scripts/check_docs.py` **0 error 0 warning**；`check_changelog_monotonic` 通过（纯新增段）。
+
 ### ✅ 已落地：竞价过程帧序列视图（item 492，2026-12-11）
 
 - **背景**：竞价过程后端已就绪（`auction_frame` 采集 + `GET /api/v1/market/auction/process` + MCP `auction_process_get`），但前端只有「集合竞价」09:25 定盘快照 board，没有竞价过程帧序列视图——「后端做了前端没同步」的缺口（delta 审计前 owner 点名发现）。

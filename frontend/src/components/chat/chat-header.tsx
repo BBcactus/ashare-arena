@@ -19,11 +19,13 @@ const STATUS_LABEL: Record<AgentMe["status"], string> = {
   disabled: "停用",
 };
 
-const LEVEL_HINT: Record<AgentMe["auto_level"], string> = {
-  L0: "只读",
-  L1: "半自动",
-  L2: "全自动",
-};
+/**
+ * 自动档位自 item 480 起已退役：L0/L1/L2 仍随账户返回，但只作历史展示，
+ * 不再约束下单（真实闸门是账户 mandate 与自动执行开关）。徽章带这句 title，
+ * 避免被读成「还能靠档位限制交易」。
+ */
+const AUTO_LEVEL_RETIRED_HINT =
+  "自 item 480 起该档位仅展示，不再约束下单；真实闸门是账户 mandate 与自动执行开关";
 
 /**
  * 对话页头：agent 身份 + 关键状态。
@@ -53,8 +55,12 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm font-semibold">{me.name}</span>
-                <Badge variant="outline" className="text-[10px]">
-                  {me.auto_level} · {LEVEL_HINT[me.auto_level]}
+                <Badge
+                  variant="outline"
+                  className="text-[10px]"
+                  title={AUTO_LEVEL_RETIRED_HINT}
+                >
+                  {me.auto_level} · 已退役
                 </Badge>
               </div>
               <p className="text-muted-foreground">
@@ -105,7 +111,9 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
               />
               {online ? "在线" : "离线"}
             </Badge>
-            <Badge variant="outline">{me.auto_level}</Badge>
+            <Badge variant="outline" title={AUTO_LEVEL_RETIRED_HINT}>
+              {me.auto_level} · 已退役
+            </Badge>
             {me.skill_outdated ? (
               <span
                 className="text-[11px] text-amber-600"
