@@ -13,18 +13,34 @@
 「新增一条终态转换却忘了清标记」在功能测试里通常看不出来（撮合/结算都以 status
 过滤，flag 漏清只污染回执与索引），所以直接守写法——`app/` 里不许再出现裸的
 `<obj>.status = OrderStatus.<终态>`，必须走 `enter_terminal`。基线代码实测 5 处红。
+
+**守卫是尽力而为，不是证明**（PR #309 评审 P3-5 / adv P3-2）：AST 只匹配
+`Name('OrderStatus').<终态>` 与三个字符串字面量，不覆盖 import 别名
+（`import OrderStatus as OS`）、`.value` 链、经变量/参数中转的赋值、`setattr`；
+扫描面只有 `backend/app`（`scripts/` / `alembic/` 靠人工 grep，本片查过干净）。
+字符串字面量那一支对**任意对象**的 `.status` 生效，未来别的表出现
+`.status = "cancelled"` 会误报，届时改名或放宽。漏网写法靠评审 + 人工 grep 补，
+别把全绿当成「不可能再有裸写」。
+
+契约（PR #309 评审 P3-1/P3-2）：`enter_terminal` 只接受**在途来源**（submitted /
+partial），终态→终态抛 `order.status_not_open`（不覆盖时间戳、不产出「status=filled
+且 cancelled_at 有值」这类矛盾行）；未来新增的终态若没定义时间戳口径，抛
+`order.terminal_status_unhandled`，不允许静默落成 `expired_at`。5 个生产调用方
+（撤单 / 日终废单 / 收口撤单 / 归档作废 / 成交）都在行锁内先验在途，本片只加契约
+兜底、不改调用语义。
 """
 from __future__ import annotations
 
 import ast
 import pathlib
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import cast
 from uuid import uuid4
 
 import pytest
 
-from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.models import Order, OrderStatus
@@ -96,6 +112,73 @@ def test_terminal_payload_is_never_self_contradictory() -> None:
         assert payload["auction_pending"] is False, (
             f"agent 收到 status={payload['status']} 却 auction_pending=true 是自相矛盾的回执"
         )
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        # 同一终态重复调用：会把时间戳覆盖成更晚的值
+        (OrderStatus.CANCELLED, OrderStatus.CANCELLED),
+        (OrderStatus.EXPIRED, OrderStatus.EXPIRED),
+        # 换终态调用：会产出「status=filled 且 cancelled_at 有值」这类矛盾行
+        (OrderStatus.CANCELLED, OrderStatus.FILLED),
+        (OrderStatus.FILLED, OrderStatus.EXPIRED),
+        (OrderStatus.EXPIRED, OrderStatus.CANCELLED),
+    ],
+)
+def test_enter_terminal_rejects_terminal_source(
+    source: OrderStatus, target: OrderStatus
+) -> None:
+    """终态→终态是调用方契约破坏（评审 P3-1），必须拒绝而不是静默改状态。"""
+    order = _order()
+    order.enter_terminal(source, at=AT)
+
+    with pytest.raises(Conflict) as excinfo:
+        order.enter_terminal(target, at=AT + timedelta(minutes=5))
+
+    assert excinfo.value.code == "order.status_not_open"
+    assert order.status is source, "被拒后源终态不能变"
+
+
+def test_terminal_to_terminal_rejection_keeps_row_consistent() -> None:
+    """换终态被拒后对象保持单一口径：只有一个终态时间戳，回执不矛盾。"""
+    order = _order()
+    order.enter_terminal(OrderStatus.CANCELLED, at=AT)
+
+    with pytest.raises(Conflict):
+        order.enter_terminal(OrderStatus.FILLED, at=AT + timedelta(minutes=5))
+
+    assert order.status is OrderStatus.CANCELLED
+    assert order.cancelled_at == AT, "已撤时间不能被后一次调用覆盖"
+    assert order.filled_at is None and order.expired_at is None, (
+        "status=cancelled 却有 filled_at 就是矛盾行（评审 P3-1 的换终态场景）"
+    )
+    assert order.auction_pending is False
+    payload = order.to_payload()
+    assert payload["status"] == "cancelled" and payload["auction_pending"] is False
+
+
+class _FutureTerminal:
+    """模拟未来新增的第四种终态：`is_terminal` 放行，但方法还没有它的分支。"""
+
+    is_terminal = True
+
+    def __str__(self) -> str:
+        return "future_terminal"
+
+
+def test_enter_terminal_rejects_unhandled_terminal_status() -> None:
+    """未知终态必须显式报错，不许静默盖 `expired_at`（评审 P3-2）。"""
+    order = _order()
+
+    with pytest.raises(InvalidArgument) as excinfo:
+        order.enter_terminal(cast(OrderStatus, _FutureTerminal()), at=AT)
+
+    assert excinfo.value.code == "order.terminal_status_unhandled"
+    # 校验先于任何字段写入：报错时对象必须一个字段都没动
+    assert order.status is OrderStatus.SUBMITTED
+    assert order.auction_pending is True
+    assert order.filled_at is None and order.cancelled_at is None and order.expired_at is None
 
 
 def _bare_terminal_assignments() -> list[str]:

@@ -325,9 +325,9 @@ class Order:
         return money(self.frozen_target(self.filled_qty))
 
     def enter_terminal(self, status: OrderStatus, *, at: datetime) -> None:
-        """把委托推进终态：置状态 + 盖对应的终态时间戳 + 退出竞价池。
+        """把委托从**在途**推进到终态：置状态 + 盖对应终态时间戳 + 退出竞价池。
 
-        不变式（Orca 跟踪项 107）：**`auction_pending=true ⇒ status 在途**
+        不变式（Orca 跟踪项 107）：**`auction_pending=true ⇒ status 在途`**
         （submitted / partial）。竞价池（部分索引 `ix_oms_order_auction_pending`、
         09:25 结算入口）只收在途委托；终态行留着标记，agent 就会收到
         「已撤但还在竞价池」这种自相矛盾的回执，索引也持续吃终态行、选择性只降不升。
@@ -335,21 +335,38 @@ class Order:
         「终态转换只有一个入口」来守——别在调用处散写 `order.status = OrderStatus.X`
         （守卫见 `tests/test_trading_auction_pending_terminal.py`）。
 
-        非终态直接抛错：`partial` 之后还要继续吃单，它的 `auction_pending` 是业务状态
-        （09:25 结算按它选单），静默清掉等于把竞价单踢出池子。
+        来源契约：只接受**在途**来源。终态→终态抛 `order.status_not_open`——
+        重复调用不得把终态时间戳覆盖成更晚的值，换终态不得产出「status=filled
+        且 cancelled_at 有值」这类矛盾行。调用方仍须在账户锁 + 行锁内先复检在途，
+        这里只是契约兜底，不承担并发控制（PR #309 评审 P3-1）。
+
+        目标契约：非终态直接抛错——`partial` 之后还要继续吃单，它的
+        `auction_pending` 是业务状态（09:25 结算按它选单），静默清掉等于把竞价单
+        踢出池子。未来新增终态必须先在这里补时间戳口径，否则抛
+        `order.terminal_status_unhandled`，不允许静默落成 `expired_at`（评审 P3-2）。
         """
         if not status.is_terminal:
             raise InvalidArgument(
                 f"终态转换只接受 filled / cancelled / expired，收到 {status}",
                 code="order.status_not_terminal",
             )
-        self.status = status
+        if not self.status.is_open:
+            raise Conflict(
+                f"只有在途委托（submitted / partial）能进终态，当前 {self.status}",
+                code="order.status_not_open",
+            )
         if status is OrderStatus.FILLED:
             self.filled_at = at
         elif status is OrderStatus.CANCELLED:
             self.cancelled_at = at
-        else:
+        elif status is OrderStatus.EXPIRED:
             self.expired_at = at
+        else:  # 三个已知终态都没命中：在写任何字段之前显式报错，不许静默盖 expired_at
+            raise InvalidArgument(
+                f"终态 {status} 没有定义时间戳口径，enter_terminal 缺对应分支",
+                code="order.terminal_status_unhandled",
+            )
+        self.status = status
         self.auction_pending = False
 
     def to_payload(self) -> dict:

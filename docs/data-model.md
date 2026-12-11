@@ -2046,6 +2046,12 @@ auction_pending bool        -- 09:15–09:30 下的 full 单：09:25 由开盘�
 > `expired` = 收盘废单：A 股委托当日有效，收盘后未成交部分自动失效（不是撤单），
 > 与撤单走同一套解冻账务，事件 `trading.order_expired`。
 
+> `auction_pending` 的 `true ⇒ status ∈ (submitted, partial)` 不变式由领域入口
+> `Order.enter_terminal`（终态迁移统一清标记）+ 静态守卫 + 迁移 `20261287_auction_pending_fix`
+> 回填三层保证。**不加 DB 级 `CHECK (NOT auction_pending OR status IN ('submitted','partial'))`**
+> （PR #309 评审 P3-6 维持不做）：约束表达不了「终态时间戳与状态配套」，上线还要处理回填期
+> 违例；DB 约束只算加固可选项，不是不变式的唯一防线。
+
 ### oms_order_trigger（触发单：保护 / 条件单的意图，PR-2 建表）
 ```
 id                bigint PK

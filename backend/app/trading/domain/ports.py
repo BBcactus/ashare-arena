@@ -300,7 +300,8 @@ class TradingRepository(Protocol):
 
     async def find_order_by_idempotency(self, key: str) -> Order | None: ...
 
-    async def save_order(self, order: Order) -> None: ...
+    async def save_order(self, order: Order) -> None:
+        """整行回写委托（无乐观锁）。调用方必须已持有行锁、在锁内完成状态迁移。"""
 
     async def list_orders(
         self,
