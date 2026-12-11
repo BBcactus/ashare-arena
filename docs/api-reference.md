@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -434,7 +434,8 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 > `conditions[]` 是给人读的条件（`text` 原话 + `field`/`op`/`value` 结构化），前端改参数后要**重新组装
 > `where`** 再查询，不直接改 agent 返回的 `query`。`status=pending` 超过 `expires_at`（发起 +10 分钟）
 > 由 `screen-request-expire` 定时任务转 `expired`；`agent_online` 来自 listener 心跳（90s TTL）。
-> 每用户每 agent 未决请求上限 5（超出 429 `screen.too_many_pending`），`request_id` 不存在 404
+> 每用户每 agent 未决请求上限 5（超出 429 `screen.too_many_pending`；并发创建同样成立，
+> 计数与插入由数据库事务锁按 agent 串行化），`request_id` 不存在 404
 > `screen.request_not_found`。字段目录（`/analysis/screen/fields`）是条件编辑器的唯一来源，前端不硬编码字段。
 
 ### 自选（watchlist，前端「自选」栏）

@@ -2,7 +2,7 @@
 title: 通用条件选股引擎设计（v1）
 aliases: [选股引擎设计, stock-screener-design, 条件选股, screen engine]
 status: draft
-updated: 2026-12-09
+updated: 2026-12-11
 tags: [doc/design, domain/analysis, domain/marketdata, domain/agent, domain/frontend]
 code_anchor: [docs/design/stock-screener-gap-analysis.md, backend/app/analysis, backend/app/marketdata, backend/app/agent/api/mcp_server.py, frontend/src/pages/WatchlistPage.tsx]
 ---
@@ -1115,7 +1115,7 @@ CREATE INDEX ix_screen_request_pending
 
 - `POST /screen/requests` 时 `expires_at = now + 10 分钟`；`screen-request-expire` 每 5 分钟把 `pending` 且过期的置 `expired`（不删行，保留审计）。
 - 同一 `(user_id, client_request_id)` 重复提交返回原请求（`deduped=true`），不重复发事件。
-- 每用户每 agent 同时 `pending` ≤ 5 条；超限 429 `screen.too_many_pending`。
+- 每用户每 agent 同时 `pending` ≤ 5 条；超限 429 `screen.too_many_pending`。并发创建由事务级 advisory lock 按 agent 串行化「计数 → 插入」，多 worker 下上限同样成立（item 105）。
 
 ### 6.5 REST + MCP 回调契约
 

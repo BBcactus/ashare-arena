@@ -17,6 +17,7 @@ from app.agent.application.screen_requests import (
     STATUS_EXPIRED,
     STATUS_PENDING,
     ScreenRequestRecord,
+    pending_quota_lock_key,
 )
 from app.agent.infrastructure.models import ScreenRequest
 from app.shared.audit.records import AuditRecord
@@ -234,6 +235,22 @@ class SqlScreenRequestRepository:
             )
         ).scalars()
         return [_record(row) for row in rows]
+
+    async def lock_pending_quota(self, *, agent_id: UUID) -> None:
+        """item 105：同一 agent 的「pending 计数 → 插入」串行化。
+
+        `pg_advisory_xact_lock` 是数据库级事务锁（多 worker / 多进程共享），持有到
+        本事务提交或回滚；并发创建者在锁上排队，等锁期间的后继事务提交后才轮到它
+        计数，因此一定能看到前一个已提交的 pending 行。锁 key 按 agent 划分，不同
+        agent 的创建互不阻塞（与 item 92 `lock_publish_quota` 同做法）。
+        """
+        await self.session.execute(
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtextextended(pending_quota_lock_key(agent_id), 0)
+                )
+            )
+        )
 
     async def count_pending(self, *, user_id: UUID, agent_id: UUID) -> int:
         return int(
