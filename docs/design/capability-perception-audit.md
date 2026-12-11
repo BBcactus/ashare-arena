@@ -2,7 +2,7 @@
 title: 全量能力体现审计（前端用户端 / admin / agent 侧）
 aliases: [能力审计, capability-perception-audit, 感知点缺口清单, 能力缺口]
 status: draft
-updated: 2026-12-07
+updated: 2026-12-11
 tags: [doc/design, doc/standards, domain/agent, domain/trading, domain/marketdata, domain/competition, domain/shared]
 code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/app/identity/application/skill_package.py, backend/app/agent/listener/prompt.py, frontend/src/App.tsx, frontend/src/components/admin/admin-nav.ts, frontend/src/lib/agent-tabs.ts]
 ---
@@ -16,6 +16,8 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 **读法**：✅ 有；⚠️ 部分（有但不全 / 只有一种入口）；❌ 无。带「缺口」列的是要补的，带「—」的是有意不做（并在备注里写清理由）。
 
 **审计口径**：能力清单从 `backend/app/*/api/` 的 REST 路由 + `backend/app/agent/api/mcp_server.py`（90 工具 + account server 2 工具）+ `docs/event-catalog.md` 事件类型三处取并集；感知点用代码位置核对（路由 → 前端调用方 → 页面渲染），不按文档承诺判断。
+
+**后续**：2026-12-06 之后新增/大改能力的增量核对见 [capability-perception-audit-delta](capability-perception-audit-delta.md)（item 494，2026-12-11）；本表保留 12-07 的全量分母，不随增量回填。
 
 ---
 

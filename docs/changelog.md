@@ -11,6 +11,12 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：能力体现 delta 审计（item 494，2026-12-11）
+
+- **背景**：`docs/design/capability-perception-audit.md`（item 448，12-07）之后又落了一批后端能力，用户端/admin/agent 三面感知点没有同步核对；本次只审 12-06 之后新增/大改的能力，不重做全量。
+- **产出**：`docs/design/capability-perception-audit-delta.md`（draft）——10 个能力的用户端 / admin / agent 三面现状表 + 缺口清单（P0→P3）+ 有意不做项。明确缺口 3 项：held 全放开后的用户端权限文案仍是「平台事件唤醒时不可下单 / 受 L1/L2 档位约束」（事实错误，P0）、「每日自主额度」残留文案（P1）、竞价撮合无用户端窗口/撤单锁/结算提示且委托行不显示 `auction_pending`（P1）；部分缺口 6 项：退役 `auto_level` 的用户端/admin 展示、RS 与板块榜盘中实时标识未接 UI、两处 MCP docstring 未写实时口径（另有 admin 一句话选股观测 1 项标可选，P2–P3）；有意不做 5 项（记忆删除入口、`sector_water_30` 独立面、admin 命中明细等），竞价帧前端与竞价 skill 路由已由 item 492/493 覆盖。
+- **验证**：纯文档，未改 backend/frontend；`python scripts/check_docs.py` → **0 error 0 warning**；`python -m scripts.check_changelog_monotonic` 通过。浏览器未逐页验证，P2/P3 的落点留给补齐片按 `docs/standards/` 再定。
+
 ### ✅ 已落地：竞价过程工具进 skill 路由（item 493，2026-12-11）
 
 - **背景**：`auction_process_get`（读 `auction_frame` 个股竞价过程帧）在 S5 已注册（MCP 工具 #96，docstring 有「何时用」），但技能包的 `TOOL_REF_ROUTES` 没登记它——生成的 `tools-index.md`「我要做 X → 读哪份」里没有入口，agent 通过 skill 索引学不到这个工具。属「MCP 做完了、agent 侧感知点漏了」。
