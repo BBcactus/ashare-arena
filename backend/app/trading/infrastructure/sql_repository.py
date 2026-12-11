@@ -995,7 +995,11 @@ class SqlTradingRepository:
             await self.session.execute(
                 select(OmsOrder)
                 .where(
-                    OmsOrder.auction_pending.is_(True),
+                    # 裸列写法与部分索引 `ix_oms_order_auction_pending` 的谓词
+                    # （`WHERE auction_pending`）逐字一致，PG 才会走该索引；
+                    # `.is_(True)` 渲染成 `IS true`，谓词蕴含证明失败（item 106 实测）。
+                    # 列 `NOT NULL DEFAULT false`（迁移 20261279），两种写法行集等价。
+                    OmsOrder.auction_pending,
                     OmsOrder.status.in_(["submitted", "partial"]),
                     OmsOrder.submitted_at >= since,
                     OmsOrder.submitted_at < before,
@@ -1009,7 +1013,8 @@ class SqlTradingRepository:
         result = await self.session.execute(
             update(OmsOrder)
             .where(
-                OmsOrder.auction_pending.is_(True),
+                # 同 `list_auction_pending_orders`：裸列才命中部分索引（item 106）。
+                OmsOrder.auction_pending,
                 OmsOrder.status.in_(["submitted", "partial"]),
                 OmsOrder.submitted_at >= since,
             )

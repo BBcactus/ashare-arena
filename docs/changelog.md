@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：竞价池查询谓词对齐部分索引——裸列写法（item 106，2026-12-11）
+
+- **背景**：PR #307 对抗性评审 P3-3（item 106）指出 `ix_oms_order_auction_pending` 对生产查询不可用：迁移 20261279 建的部分索引谓词是**裸布尔列**（`CREATE INDEX ... ON oms_order (submitted_at) WHERE auction_pending`），而 `SqlTradingRepository.list_auction_pending_orders` / `clear_auction_pending` 用 `.is_(True)`，SQLAlchemy 对 PG 渲染 `auction_pending IS true`。PG16 用部分索引要求查询谓词能由索引谓词**表达式级证明**蕴含，`IS true` 证不出与裸列等价——索引白建。存量问题（迁移与查询都早于 #307），本 item 关闭。
+- **取证**（全新临时库 `arena_fix106_a`，PG16.15，`alembic upgrade head` 后按真实结构造 `oms_order` 330,950 行——330,000 false / 950 true（其中 900 在查询窗口），ANALYZE；SQL 文本直接从仓储方法编译捕获，`EXPLAIN (ANALYZE, BUFFERS)`）：
+  - SELECT（生产原文，`IS true`）：走 `Index Scan using ix_oms_order_status_submitted` + heap `Filter: (auction_pending IS TRUE)`，cost 618；`SET enable_seqscan=off` 后**仍不选**该部分索引——谓词证明失败是结构性问题，不是代价估算。谓词改裸列或 `= true`（常量折叠后与裸列同形）：`Index Scan using ix_oms_order_auction_pending`，cost 12，actual 900 行、Incremental Sort 吃到索引预排序。
+  - UPDATE（生产原文，`IS true`）：`Bitmap Index Scan on ix_oms_order_status_submitted` 读 32,495 行、heap `Rows Removed by Filter: 30,000`（扫描子树 Buffers 571）；裸列：`Bitmap Index Scan on ix_oms_order_auction_pending` 只读 950 行（扫描子树 Buffers 22），cost 282 vs 5,828。这条 UPDATE 是 matcher **每轮**（盘中约每 3 秒）的 09:30 兜底清理（`matching.py` R14），修复前每轮扫当日全部在途委托再逐行滤。
+- **改法**：两处谓词改裸列 `OmsOrder.auction_pending`，**无迁移**（索引不动，查询写法对齐索引谓词文本，评审建议①）。等价性证明：列 `boolean NOT NULL DEFAULT false`（库上 `attnotnull=true` 实测），NULL 分支不存在；WHERE 语境下裸列 ≡ `IS true` ≡ `= true`，全表与「+status+时间窗」的生产组合谓词两种写法行集对称差均为 0。
+- **防回归**：`backend/tests/test_trading_auction_pending_sql_db.py` 3 条——2 条守**渲染文本**（回退 `.is_(True)`/`= true` 即红；基线代码实测 2 failed / 1 passed。行集在两种写法下相同，功能测试抓不住这个回退，只能守 SQL 文本）；1 条真库（临时账户自造行、2099 远期日期隔离，不误清共享库其它用例的当日竞价单）验命中行集（false/终态/09:25 后排除）、`ORDER BY submitted_at,id` 时序与 `clear_auction_pending` 清理边界（无上界、终态行不动）。
+- **影响面**：全仓按 `auction_pending` 做 SQL 过滤的只有这两条方法（09:25 `SettleOpenAuction` 与 09:30 matcher 兜底共用）；撤单/结算的锁内复检是 ORM 属性读写（PK 更新），不经该索引。**同类写法登记未修**：`clear_default_binding` 的 `is_default.is_(True)`（对 `uq_agent_account_binding_default`）、`channel_repository` 5 处 `enabled/notify.is_(True)`（对 `ux_channel_binding_active_*`）同样吃不到各自的部分索引——两表行数小且查询带更强的等值条件，代价有限，另片处理。
+- **验证**：全量 `pytest tests -q`（临时库 `arena_fix106_b`，`DATABASE_URL`/`ARENA_TEST_DATABASE_URL` 同指、去代理、跑完 DROP）**6473 passed / 70 skipped / 0 failed**（256.78s；6470 基线 + 本片 3 条新用例，19 warning 为存量类别）；`ruff check app tests` 通过；`mypy` 对改动文件无新增错误（`sql_repository.py` 存量 4 条与基线一致）；`python -m alembic check` `No new upgrade operations detected.`（本片无迁移）；`scripts.alembic_roundtrip_smoke` 全链 **404 步通过**（与基线持平）；`check_docs.py` 0 error 0 warning；`check_holidays.py` 0 error（2027 预估 warning 存量）；`check_changelog_monotonic` 通过；listener 版本门禁跳过（未改 listener 包）。修复后生产 SQL 复跑 EXPLAIN：SELECT/UPDATE 均命中 `ix_oms_order_auction_pending`（同上「取证」裸列两行）。
+
 ### ✅ 已落地：`alembic check` 零漂移——schema-metadata 对齐（item 101，2026-12-11）
 
 - **背景**：全新库 `alembic upgrade head` 后 `alembic check` 报 **11 个操作 / 4 组漂移**（基线 `develop` 37a6babb 实测）。都不是运行时缺陷，而是「库对象存在、metadata 没登记或与库不一致」，让门禁常红、失去发现新漂移的作用：① `screen_live_hit` + `ix_screen_live_hit_board`（迁移 20261285 建表，ORM 无模型）；② `fact_indicator_daily` 父表 + `_2024..2027` / `_default` 5 张分区子表，6 条 `remove_table`；③ `ix_oms_order_auction_pending`：库上索引列是 `submitted_at`、模型写 `auction_pending`（remove+add）；④ `oms_auction_settlement.auction_price` 精度：模型 `PRICE(10,3)`、库 `numeric(12,3)`（任务口径三项之外的第四组，roadmap #20⑥ 已登记；不清零就达不到「零漂移」目标，同片处理）。
