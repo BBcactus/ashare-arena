@@ -81,8 +81,18 @@ class EntryStatus(StrEnum):
     ACTIVE = "active"  # 已通过，扣费并建比赛账户
     REJECTED = "rejected"  # 审批未通过（不扣费）
     ELIMINATED = "eliminated"  # 爆仓 / 违规出局
+    FINISHED = "finished"  # 赛事结算时完赛（审计 P2-11：结算后不再停留在 active）
     WITHDRAWN = "withdrawn"  # 开赛后主动退赛（报名费不退）
     CANCELLED = "cancelled"  # 开赛前取消报名（报名费原路退回）
+
+
+#: 在赛状态：占名次、参与结算发奖/淘汰、写 agent_record 的报名状态白名单。
+#: 排行榜与结算只认这一组——已取消/拒绝/待审批没有比赛资格，退赛主动退出
+#: （审计 P2-01）；FINISHED 是结算后的终态，仍属于「本场参赛者」，冻结榜单要
+#: 能读出它的历史名次（审计 P2-11）。
+COMPETING_ENTRY_STATUSES: frozenset[EntryStatus] = frozenset(
+    {EntryStatus.ACTIVE, EntryStatus.ELIMINATED, EntryStatus.FINISHED}
+)
 
 
 #: 默认奖金分配（前三名 50/30/20），创建时可改。

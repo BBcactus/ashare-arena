@@ -2835,7 +2835,8 @@ async def contest_get(
 
 
 @server.tool(
-    description="我的报名状态。返回 status=active/eliminated/withdrawn/cancelled；"
+    description="我的报名状态。返回 status=pending/active/eliminated/finished/withdrawn/cancelled"
+    "（finished=赛事已结算完赛，比赛账户已归档、不能再交易）；"
     "没报名时 status=null（不是报错）。何时用：报名后确认、决定取消或退赛前。"
     "返回：fact.contest_id/agent_id/status/account_id/joined_at/reason。"
     "失败：contest.not_found 先 contest_list；其余按 gap 处理。"

@@ -15,7 +15,11 @@
 - `orphan_contest`   fixable：`contest_id` 指向的赛事行已不存在（历史测试/删赛残留）；
 - `terminal_contest` fixable：赛事 cancelled/finished/archived 或已结算，账户未归档；
 - `inactive_entry`   fixable：报名已 withdrawn/eliminated/cancelled/rejected，账户未归档；
-- `orphan_entry`     只报告：赛事还在进行，但找不到报名关系（可能是数据被误删，需人工确认）；
+- `no_entry`         fixable：赛事进行中、没有报名关系，且账户**有本金滞留、没有交易
+  痕迹**（无成交、无持仓、现金 == 占用本金 > 0）——报名扣费/建户中途异常留下的
+  「注资没落地成报名」账户（审计 P2-02），回收只是把本金退回池子，不动任何交易事实；
+- `orphan_entry`     只报告：赛事进行中、没有报名关系但**有交易痕迹**（可能是报名行
+  被误删，需人工确认），或空账户（重试报名会复用同一行，收口反而会挡住重试）；
 - `ended_unsettled`  只报告：赛期已过但管理员还没结算，等 `SettleContest`，本脚本不动；
 - `ok`               正常在用。
 
@@ -52,13 +56,14 @@ ZERO = Decimal("0.00")
 
 TERMINAL_CONTEST_STATUSES = frozenset({"cancelled", "finished", "archived"})
 INACTIVE_ENTRY_STATUSES = frozenset({"withdrawn", "eliminated", "cancelled", "rejected"})
-FIXABLE = frozenset({"orphan_contest", "terminal_contest", "inactive_entry"})
+FIXABLE = frozenset({"orphan_contest", "terminal_contest", "inactive_entry", "no_entry"})
 
 STATUS_LABELS = {
     "orphan_contest": "赛事行不存在（账户成孤儿）",
     "terminal_contest": "赛事已结束/取消/结算，账户仍 active",
     "inactive_entry": "报名已退出，账户仍 active",
-    "orphan_entry": "赛事进行中但没有报名关系（需人工确认）",
+    "no_entry": "无报名且未交易过（报名失败的本金滞留）",
+    "orphan_entry": "赛事进行中但没有报名关系（有交易痕迹或空账户，需人工确认）",
     "ended_unsettled": "赛期已过但未结算（等管理员结算）",
     "ok": "正常在用",
 }
@@ -84,6 +89,8 @@ ACCOUNT_SQL = text(
            ce.status AS entry_status,
            (SELECT count(*) FROM oms_position p
              WHERE p.account_id = ca.id AND p.qty_total > 0) AS position_count,
+           (SELECT count(*) FROM oms_trade t
+             WHERE t.account_id = ca.id) AS trade_count,
            (SELECT coalesce(sum(p.qty_total * p.last_price), 0) FROM oms_position p
              WHERE p.account_id = ca.id AND p.qty_total > 0) AS position_value,
            (SELECT coalesce(sum(p.qty_total * p.cost_price), 0) FROM oms_position p
@@ -120,6 +127,7 @@ class ContestAccountRow:
     cash: Decimal
     frozen_cash: Decimal
     position_count: int
+    trade_count: int
     position_value: Decimal
     position_cost: Decimal
     active_bindings: int
@@ -159,7 +167,14 @@ def classify(row: ContestAccountRow) -> str:
     if row.contest_status in TERMINAL_CONTEST_STATUSES or row.settled_at is not None:
         return "terminal_contest"
     if row.entry_status is None:
-        return "orphan_entry"
+        # 报名关系缺失且没有任何交易痕迹、账上还压着本金 = 报名失败留下的注资账户
+        # （可回收）；空账户或钱被动过 = 可能报名行被误删/重试待复用，只报告。
+        untouched = (
+            row.trade_count == 0
+            and row.position_count == 0
+            and row.cash == row.occupied_capital
+        )
+        return "no_entry" if untouched and row.occupied_capital > 0 else "orphan_entry"
     if row.entry_status in INACTIVE_ENTRY_STATUSES:
         return "inactive_entry"
     if row.end_date is not None and row.end_date < trade_date_of(now_cn()):
@@ -182,6 +197,7 @@ def _row_from_mapping(row: dict) -> ContestAccountRow:
         cash=Decimal(row["cash"] or 0),
         frozen_cash=Decimal(row["frozen_cash"] or 0),
         position_count=int(row["position_count"] or 0),
+        trade_count=int(row["trade_count"] or 0),
         position_value=Decimal(row["position_value"] or 0),
         position_cost=Decimal(row["position_cost"] or 0),
         active_bindings=int(row["active_bindings"] or 0),
@@ -213,7 +229,7 @@ def render_report(rows: list[ContestAccountRow]) -> str:
         f"比赛账户对账（只读） 未归档账户 {len(rows)} 个，池账占用本金合计 {_money(total_occupied)}"
     )
     for code in ("orphan_contest", "terminal_contest", "inactive_entry",
-                 "orphan_entry", "ended_unsettled", "ok"):
+                 "no_entry", "orphan_entry", "ended_unsettled", "ok"):
         bucket = grouped.get(code, [])
         if not bucket:
             continue
@@ -225,7 +241,7 @@ def render_report(rows: list[ContestAccountRow]) -> str:
         )
 
     for code in ("orphan_contest", "terminal_contest", "inactive_entry",
-                 "orphan_entry", "ended_unsettled", "ok"):
+                 "no_entry", "orphan_entry", "ended_unsettled", "ok"):
         for row in grouped.get(code, []):
             contest = (
                 f"contest={row.contest_id}({row.contest_status or 'missing'})"
@@ -251,7 +267,12 @@ def render_report(rows: list[ContestAccountRow]) -> str:
             elif code == "ended_unsettled":
                 lines.append("    建议：管理员执行 SettleContest；本脚本不动，避免影响发奖资格")
             elif code == "orphan_entry":
-                lines.append("    建议：先确认报名行为什么缺失；--apply 跳过此类")
+                if row.occupied_capital == 0 and row.cash == 0 and row.position_count == 0:
+                    lines.append(
+                        "    建议：空账户，报名重试会复用同一行；收口会挡住重试，--apply 跳过此类"
+                    )
+                else:
+                    lines.append("    建议：先确认报名行为什么缺失；--apply 跳过此类")
     return "\n".join(lines)
 
 

@@ -2,7 +2,7 @@
 title: 比赛赛制参数化
 aliases: [Contest Config, 赛制]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-12
 tags: [doc/spec, domain/competition]
 code_anchor: [backend/app/competition]
 ---
@@ -142,6 +142,10 @@ draft → published → applying → running → settling → finished → archi
   前端是「进入下一状态」单按钮，不提供回退。目标 `cancelled` 与 `/cancel` 走同一条
   `CancelContest`，不存在「只改状态不退钱」的旁路（审计 P1-05）；状态流转对 `contest`
   行加 `FOR UPDATE`，不会覆盖已结算的 `finished`（审计 P1-04）。
+- `finished` / `archived` 要求 `settled_at` 非空（审计 P2-07）：未结算就归档的话，结算入口的
+  phase 闸门会永久 409，奖金与本金再没有出口。违反返回 `409 contest.not_settled`；后台在未结算
+  时不提供「进入已结束/已归档」按钮。**存量**「已归档但未结算」的赛事仍可调用结算做补偿
+  （补发奖、收口账户、写 `settled_at`），状态保持 `archived` 不翻回 `finished`。
 - 每次流转发 `contest.status_changed`（P2，dedupe `contest:{id}:status:{target}`）；
   取消另发 `contest.cancelled`。
 
@@ -155,6 +159,11 @@ draft → published → applying → running → settling → finished → archi
   `max_trades_per_day 0~100`、`bust_threshold -1~0`、`forbidden` 必须是非空字符串列表、
   `allowed_boards` 每一项必须是 `main/gem/star/bse`。
 - `UpdateContest` 先构造候选对象跑不变量、通过后才写回，校验失败不会留下半改状态。
+- **已有报名后账户规则一律锁死**（审计 P2-03）：账户规则是报名时的快照，已建户后任何会改动
+  `AccountRules` 的 PATCH（四档 / 板块 / **禁买 `forbidden`** / 打法白名单，平铺键与
+  `account_rules` 块都算）都会让同赛 agent 规则分叉，返回 `409 contest.has_entries`；
+  与账户规则无关的参数（爆仓线、token 预算等）照常可改。判定不靠手写的键清单：
+  `apply_contest_params` 之后比较前后 `AccountRules`，规则变了就拒绝。
 
 ### 4.3 审批制报名（已落地）
 
@@ -214,6 +223,12 @@ draft → published → applying → running → settling → finished → archi
   验资，再从**用户本金池**扣 `entry_fee`（`capital_transfer.kind='fee'`，备注 `contest:{id}:entry`），
   **不进比赛账户**——比赛账户起手现金就是完整的 `initial_capital`，不会一开局就带着报名费的负收益
   （item 371，owner 2026-11-30）。池子不够直接 `409 contest.insufficient_funds`，既不建 entry 也不加奖金池。
+- **顺序：先扣报名费，再建比赛账户并注资**（审计 P2-02）。旧顺序「先注资、后扣费」在扣费失败时会把
+  `initial_capital` 留在一个**没有报名**的比赛账户里——结算/取消/对账都按 entries 找账户，这笔钱没人收。
+  调序后扣费失败发生在动本金之前；扣费之后的任一步失败（建户、注资）都把报名费按业务键原路退回。
+  失败时**不**收口已建/已注资的账户：`uq_capital_account_contest_agent` 只允许 (contest, agent) 一个
+  比赛账户（含已归档），归档后重试建户会撞唯一索引、注资幂等键又按账户命中，重试会拿到 0 现金账户。
+  entry 写失败时账户留给重试复用；进程崩溃留下的「注资了却没有报名」的账户由对账脚本的 `no_entry` 类兜底。
 - 结算 `POST /api/v1/contests/{id}/settle`（owner 通道，审计 `contest.settle`）：
   **排名与收益只读赛末冻结快照** `leaderboard_snapshot`（15:10 收盘作业写入；取
   `trade_date <= end_date` 的最后一个快照交易日），不按结算时点的实时行情重估——
@@ -225,7 +240,8 @@ draft → published → applying → running → settling → finished → archi
   在册报名没有任何冻结快照时结算失败（`409 settlement.snapshot_missing`），绝不回落到
   实时行情；单条报名缺快照/缺账户时该行不赋名次与奖金、不写战绩行，只记 gap（审计 P1-03）。
 - 前置：只允许在赛末结算（`phase in (settling, finished)`，即 `today > end_date`）；赛期中调用返回
-  `409 contest.not_finished`，避免提前把 `settled_at` 焊死、奖金再也发不出去。
+  `409 contest.not_finished`，避免提前把 `settled_at` 焊死、奖金再也发不出去。存量
+  「已归档但未结算」（P2-07 修复前可写入）也放行做补偿，状态保持 `archived`。
 - 结算权与并发：结算入口对 `contest` 行 `SELECT ... FOR UPDATE` 原子领取；报名/审批/取消
   共用同一把行锁（报名在最终 commit 前二次校验 `settled_at IS NULL` 且 phase 允许），
   结算看不到「锁释放后才提交」的报名，报名也看不到「已落库的 `settled_at`」（审计 P1-04）。
@@ -235,6 +251,15 @@ draft → published → applying → running → settling → finished → archi
   历史行顺手修回 `finished`。
   首次结算完成时写 `settled_at`、赛事置 `finished`，并投 `contest.eliminated`（P0，逐人）
   与 `contest.finished`（P1）事件，dedupe 为 `elim:{contest}:{agent}` / `contest:{contest}:finished`。
+- **排名与战绩只认在赛状态**（审计 P2-01）：`entry.status in (active, eliminated, finished)` 才占名次、
+  参与发奖、写 `agent_record`。已取消 / 拒绝 / 待审批 / 退赛的报名在实时榜单与冻结榜单里都不出行——
+  取消后账户已归档（净值 0），过去会被当成 -100% 爆仓排进榜尾。
+- **结算后报名置终态**（审计 P2-11）：`active → finished`（爆仓保持 `eliminated`），缺赛末快照的
+  `active` 也置 `finished`；`GetMyEntry` / MCP `contest_me` 因此能区分「还在比赛」与「已完赛」。
+  冻结榜单仍读出 `finished` 选手的赛末名次。重放结算（`already_settled`）时顺手把残留的 `active`
+  补成 `finished`（开发库 contest 1063 / entry 942 形态）。
+- **取消赛事时** `pending` 报名置 `cancelled`（审计 P2-11）并写理由：它从没被接受过（没扣费、没账户），
+  不能永远停在「待审批」；已退赛 / 淘汰保留原终态，只补账户收口。
   同一事务写单场战绩 `agent_record`（`UNIQUE(contest_id, agent_id)`，`win_rate`/`bust_rate` 单场 0/1），
   无快照的报名不写行。
   资金侧 dedupe：奖金 `contest:{id}:prize:{agent}`（`oms_ledger.dedupe_key`）、报名费按业务键
@@ -260,7 +285,9 @@ draft → published → applying → running → settling → finished → archi
 - 对账兜底：`backend/scripts/diagnose_contest_accounts.py` 只读列出「赛事已结束/已取消/
   赛期已过/赛事行已删，但比赛账户仍 active」的账户及其池账占用本金，`--apply` 才调用
   `release_contest_account` 收口（需 owner 授权）；`ended_unsettled`（赛期已过但未结算）
-  只报告、不动账户，避免影响发奖资格。
+  只报告、不动账户，避免影响发奖资格。`no_entry`（审计 P2-02）：赛事进行中、没有报名关系、
+  没有交易痕迹且账上压着本金的账户（报名中途失败/崩溃留下的注资），可 `--apply` 收口回池；
+  有交易痕迹或空账户的仍归 `orphan_entry` 只报告。
 - 仍未做：`max_entries` 限制、`invite` 邀请码流程、违规处置（`violation_policy`）。
 
 ## 爆仓巡检（已落地）

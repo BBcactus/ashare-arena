@@ -130,6 +130,7 @@ export type EntryState =
   | "active"
   | "rejected"
   | "eliminated"
+  | "finished"
   | "withdrawn"
   | "cancelled";
 /**
@@ -525,6 +526,7 @@ export const ENTRY_STATUS_LABEL: Record<EntryState, string> = {
   active: "参赛中",
   rejected: "审核未通过",
   eliminated: "已淘汰",
+  finished: "已完赛",
   withdrawn: "已退赛",
   cancelled: "已取消报名",
 };

@@ -42,6 +42,7 @@ import {
   recommendedPromptPresetKey,
   withOptionalPromptText,
 } from "@/lib/admin-contest-prompts";
+import { nextTransition } from "@/lib/admin-contest-transition";
 import { beijingToday } from "@/lib/time";
 import {
   approveAdminEntry,
@@ -759,15 +760,6 @@ function EntriesCard({ contestId }: { contestId: number }) {
   );
 }
 
-const NEXT_STATUS: Partial<Record<ContestStatus, ContestStatus>> = {
-  draft: "published",
-  published: "applying",
-  applying: "running",
-  running: "settling",
-  settling: "finished",
-  finished: "archived",
-};
-
 export function AdminContestsPage() {
   const qc = useQueryClient();
   const list = useQuery({
@@ -783,6 +775,7 @@ export function AdminContestsPage() {
   const items = list.data?.items ?? [];
   const selected =
     items.find((contest) => contest.id === selectedId) ?? items[0] ?? null;
+  const nextStatus = selected ? nextTransition(selected.status, selected.settled_at) : null;
 
   const cancel = useMutation({
     mutationFn: () => cancelAdminContest(selected!.id, reason.trim()),
@@ -880,14 +873,14 @@ export function AdminContestsPage() {
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {NEXT_STATUS[selected.status] ? (
+                    {nextStatus ? (
                       <Button
                         size="sm"
                         variant="secondary"
                         disabled={advance.isPending}
-                        onClick={() => advance.mutate(NEXT_STATUS[selected.status]!)}
+                        onClick={() => advance.mutate(nextStatus)}
                       >
-                        进入{STATUS_LABEL[NEXT_STATUS[selected.status]!]}
+                        进入{STATUS_LABEL[nextStatus]}
                       </Button>
                     ) : null}
                     <EditContestDialog key={selected.id} contest={selected} />
