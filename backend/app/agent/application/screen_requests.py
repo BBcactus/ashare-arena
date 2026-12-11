@@ -113,7 +113,12 @@ class ScreenRequestRepositoryPort(Protocol):
         """状态机条件更新：仅 `pending` 行可迁移；返回 `None` 表示已被并发迁移。"""
         ...
 
-    async def mark_expired(self, request_id: UUID) -> None: ...
+    async def mark_expired(self, request_id: UUID) -> bool:
+        """把 `pending` 行条件迁移到 `expired`；返回是否由本次调用完成迁移。
+
+        `False` 表示行已被并发提交 / 扫描迁移，调用方必须重读行状态再答复。
+        """
+        ...
 
     async def set_event_refs(
         self, request_id: UUID, *, event_id: int | None, wake_id: int | None
@@ -563,9 +568,18 @@ class SubmitScreenResult:
             row.status == STATUS_PENDING and row.expires_at <= now
         ):
             if row.status == STATUS_PENDING:
-                # 先把「已过期」落到库里，再拒绝：过期是服务端写的事实，不因拒绝而回滚。
-                await self.requests.mark_expired(request_id)
+                # 先把「已过期」落到库里再答复：过期是服务端写的事实，不因拒绝而回滚。
+                # 条件迁移返回 False 说明读→写之间被并发抢先迁移（评审 F1）——行已是
+                # parsed/failed，此时仍回「已过期」就与库内事实矛盾，按最新行重新答复。
+                migrated = await self.requests.mark_expired(request_id)
                 await self.requests.commit()
+                if not migrated:
+                    latest = await self.requests.get(request_id)
+                    if latest is None:
+                        raise NotFound(
+                            "选股请求不存在", code="screen.request_not_found"
+                        )
+                    return self._terminal_reply(latest, result)
             raise Conflict("选股请求已过期，请让用户重试", code="screen.request_expired")
 
         trace = trace_id or ensure_trace_id()

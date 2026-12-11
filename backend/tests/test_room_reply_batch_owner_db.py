@@ -159,3 +159,55 @@ async def test_agent_cannot_squat_another_agents_reply_batch(env: Env) -> None:
     assert str(sender_id) == str(env.agent_b)
     # 去重键由服务端按 (agent_id, batch_id) 生成：跨 agent 天然不同槽位。
     assert dedupe_key == f"room-agent:{env.agent_b}:{batch_for_b}"
+
+
+async def _message_count(room_id: int) -> int:
+    async with session_scope() as session:
+        return int(
+            await session.scalar(
+                text("select count(*) from chat_room_message where room_id = :rid"),
+                {"rid": room_id},
+            )
+        )
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_batch_id_variants_are_idempotent(env: Env) -> None:
+    """F4：同一轮 batch 的合法变体（UUID 大小写 / 前后空白）命中去重，只落一条。"""
+    batch = room_batch_id(env.room_id, env.agent_a, "c-f4")
+    env.holder["agent_id"] = env.agent_a
+
+    first = await env.reply(content="第一次回复", batch_id=batch)
+    assert first.status_code == 200, first.json()
+    first_fact = first.json()["data"]["fact"]
+    assert first_fact["deduped"] is False
+    message_id = first_fact["message"]["id"]
+
+    variants = (
+        f"room{env.room_id}-c-f4-{str(env.agent_a).upper()}",  # UUID 大写
+        f"  {batch}  ",  # 前后空白
+    )
+    for variant in variants:
+        response = await env.reply(content="变体重试", batch_id=variant)
+        assert response.status_code == 200, response.json()
+        fact = response.json()["data"]["fact"]
+        assert fact["deduped"] is True, f"同轮 batch 的变体未被去重：{variant!r}"
+        assert fact["message"]["id"] == message_id
+    assert await _message_count(env.room_id) == 1, "变体重试重复落库"
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_non_room_batch_heads_do_not_error(env: Env) -> None:
+    """F3：上标 / 全角 / 超长「数字」房号按非法 batch 处理，不能 int() 崩成 500。"""
+    env.holder["agent_id"] = env.agent_a
+    batches = (
+        f"room²-c1-{env.agent_a}",  # 上标 2：isdigit() 为真，int() 抛 ValueError
+        f"room１２３-c1-{env.agent_a}",  # 全角数字：int() 会接受，不能当房号
+        f"room{'9' * 30}-c1-{env.agent_a}",  # 超长数字头：超出 bigint 范围
+    )
+    for index, batch_id in enumerate(batches):
+        response = await env.reply(content=f"非法 batch {index}", batch_id=batch_id)
+        assert response.status_code == 200, (batch_id, response.json())
+        fact = response.json()["data"]["fact"]
+        assert fact["deduped"] is False
+    assert await _message_count(env.room_id) == len(batches)

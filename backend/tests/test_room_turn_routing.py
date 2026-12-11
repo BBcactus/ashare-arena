@@ -12,6 +12,7 @@ import pytest
 
 from app.agent.application.rooms import (
     AppendRoomAgentReply,
+    normalize_room_batch_id,
     parse_room_batch_id,
     room_batch_id,
     room_batch_source,
@@ -36,6 +37,24 @@ def test_parse_room_batch_id() -> None:
     assert parse_room_batch_id("room-abc") is None
     assert parse_room_batch_id("room3-abc") is None
     assert parse_room_batch_id("") is None
+    # 评审 F3：非 ASCII 十进制房号与超长/超 int64 数字头都按非法 batch 处理——
+    # 上标 `²` 能过 isdigit() 但 int() 抛 ValueError（线上 500），全角会悄悄解析成别的房号。
+    agent = agent_uuid(7)
+    assert parse_room_batch_id(f"room²-c1-{agent}") is None
+    assert parse_room_batch_id(f"room１２３-c1-{agent}") is None
+    assert parse_room_batch_id(f"room{'9' * 30}-c1-{agent}") is None
+    assert parse_room_batch_id(f"room9999999999999999999-c1-{agent}") is None  # > int64
+
+
+def test_normalize_room_batch_id() -> None:
+    """评审 F4：同一轮 batch 的合法变体（空白 / UUID 大小写）归一到同一去重槽位。"""
+    agent = agent_uuid(7)
+    canonical = room_batch_id(5, agent, "c1")
+    assert normalize_room_batch_id(f"  {canonical}  ") == canonical
+    assert normalize_room_batch_id(f"room5-c1-{str(agent).upper()}") == canonical
+    # 非群聊 / 非法 batch 只 strip，不猜结构（去重键仍按 `(agent_id, batch)` 隔离）。
+    assert normalize_room_batch_id(" turn-c1 ") == "turn-c1"
+    assert normalize_room_batch_id(f"room²-c1-{agent}") == f"room²-c1-{agent}"
 
 
 def test_room_batch_source() -> None:

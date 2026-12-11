@@ -25,7 +25,26 @@ code_anchor: []
   - P2-3c `test_concurrent_expire_scans_process_each_row_once`（3 轮 × 2 行 × 双路并发扫描）：基线两路各处理同一批行（`[2, 2]`，每行 2 条过期审计）；修复后每轮合计 2 行、每行恰好 1 条审计。
   - P2-4 `test_agent_cannot_squat_another_agents_reply_batch`（REST 真链路）：基线 A 拿 B 的 batch 抢先回灌 200 且落库，B 随后合法回灌被判 `deduped=true` 丢弃；修复后 A 403 `room.batch_id_agent_mismatch` 且无消息，B 200 / `deduped=false` 落库，去重键 `room-agent:{B}:{batch}`。补充 `test_agent_cannot_reply_with_peer_agents_batch` 与 `test_group_turn_with_peer_agents_batch_falls_back_to_dm` 覆盖用例层与 turns 回退；`test_room_dedupe_race_db` 的期望键按新契约更新（同一 agent 同 batch 并发仍只落一条，断言未放宽）。
 - **验证**（2026-12-11，本 worktree，venv 用主 checkout）：全量 `pytest tests -q`（临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6407 passed / 70 skipped / 0 failed**（232s）；`ruff check app tests` All checks passed；`check_docs.py` 0 error 0 warning；`check_migration.py` 0 新增、单头；`check_changelog_monotonic` 通过。
-- **已知项**：① 升级窗口内旧服务端写入的 `room-agent:{batch_id}` 旧键与新键不互通——同 batch 在升级期间重投可能多落一条（一次性，不改历史行）；② `expire_pending` 的状态迁移与审计同事务，进程崩溃整批回滚、下轮重来（行仍是 pending，不会半更新）；③ `check-layering.py` 的 5 条「新增」违规在 clean `origin/develop` 上同样命中（基线漂移，本片不白名单化）。
+- **已知项**：① 升级窗口内去重键新旧不互通，两个方向都要知道：**新服务端在线时**，同一 batch 若先被**旧**服务端回灌过（旧键 `room-agent:{batch_id}` 不含调用者），新服务端算出的键不同 → 同轮重试会多落一条（一次性，不改历史行）；**反过来（反向碰撞）**，旧服务端在线期间，房内成员可以先回灌一条 `batch_id` 为 `{他人uuid}:{他人batch}` 的消息——旧服务端拼出的键 `room-agent:{他人uuid}:{他人batch}` 恰好等于升级后的新键——该 agent 升级后的合法回复会被判命中去重、静默丢弃（旧版本全下线后这条预埋路径不可再触发，但已预埋的行需要人工清理）。② `expire_pending` / `mark_expired` 的状态迁移与审计同事务，进程崩溃整批回滚、下轮重来（行仍是 pending，不会半更新）。③ `check-layering.py` 的 5 条「新增」违规在 clean `origin/develop` 上同样命中（基线漂移，本片不白名单化）。
+
+#### 第三轮评审 P3 收口（同一 PR，2026-12-11）
+
+- **背景**：两路独立评审（correctness + adversarial）对 P2-2/P2-3/P2-4 的验收 P0/P1/P2 = 0（correctness 复跑 base 8 红 / head 37 绿 / 全量 6407；adversarial 24 条攻击用例未打穿，50 并发同 key 的行/事件/唤醒/审计各恰 1），提出四条值得本片修掉的 P3。
+- **F1 过期预检与并发 parsed 矛盾**：`SubmitScreenResult` 的过期预检改为「条件迁移 + 按结果答复」——`mark_expired` 返回是否真正迁移（`bool`，port 签名同步），`False` 说明读→写之间已被并发提交抢先置 `parsed/failed`，此时重读行走 `_terminal_reply`（与 `update_result` 落空同模式），不再谎报 409 `screen.request_expired`。
+- **F2 提交路径的过期迁移缺审计**：`mark_expired` 用 `UPDATE ... WHERE status='pending' RETURNING agent_id`，真正迁移时同事务写与 `expire_pending` 完全相同的 `screen.request.expire` 审计；因为迁移本身是条件的，重复调用（提交路径与扫描路径谁先到）都只留恰好 1 条。
+- **F3 非十进制房号 → `int()` 崩溃 500**：`_split_room_batch_id` 要求房号 `isascii() and isdigit()`、长度 ≤19 且不超 int64，上标 `²`（过 `isdigit()` 但 `int()` 抛 `ValueError`）、全角数字、超长数字头一律按「非群聊 batch」返回 `None`。
+- **F4 batch 变体自破幂等**：新增 `normalize_room_batch_id()`（strip + 群聊格式重建为小写 UUID），归属校验与去重键共用同一规范化结果；同轮重试的 UUID 大小写 / 前后空白变体落同一去重槽位，第二次 `deduped=true`。
+- **F7 隔离级别依赖**：`add()` docstring 写明幂等回查兜底依赖 READ COMMITTED（改 REPEATABLE READ 及以上须换 `INSERT ... ON CONFLICT DO NOTHING` + 独立查询）。
+- **P3-2 测试清理收窄**：`test_screen_request_race_db.py` 的 teardown 从全局 `dedupe_key like 'screen-%'` / `action like 'screen.%'` 改为本 fixture 的 `request_id` / `agent_id` 精确删除，不再误伤别的用例的残留。
+- **红→绿**（临时库 `arena_fix305_round3`，旧 head `2255880a` 上先跑红）：
+  - F1a `test_expired_precheck_defers_to_concurrent_winner_same_content`：旧 head `AssertionError: 库内已是 failed，过期预检不能仍回 409 expired：screen.request_expired`；修复后 `deduped=true`、`status=failed`。
+  - F1b `test_expired_precheck_defers_to_concurrent_winner_different_content`：旧 head `'screen.request_expired' != 'screen.request_already_parsed'`；修复后按库内事实回 `already_parsed`。
+  - F1c `test_submit_path_race_miss_defers_to_committed_winner`：`update_result` 落空后的重读在旧 head 已正确（该用例作为回归护栏保留，不新增 refresh 契约）。
+  - F2 `test_submit_expired_pending_writes_exactly_one_expire_audit`：旧 head「提交路径的过期迁移必须写恰好 1 条过期审计（实际 0）」；修复后恰好 1 条，且扫描路径再跑也不补写第二条。
+  - F3 `test_non_room_batch_heads_do_not_error`：旧 head `ValueError: invalid literal for int() with base 10: '²'` → `app.main` unhandled error 500；修复后三种非法房号均按非法 batch 处理、正常落库。另加解析单测（上标/全角/超长/超 int64 → `None`）。
+  - F4 `test_batch_id_variants_are_idempotent`：旧 head「同轮 batch 的变体未被去重」（第二次 200 / `deduped=false` / 落 2 行）；修复后大小写与空白变体第二次 `deduped=true`、房内恰好 1 条。另加 `normalize_room_batch_id` 单测。
+- **第三轮验证**（临时库 `arena_fix305_round3`）：全量 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6414 passed / 70 skipped / 0 failed**（232s，较第二轮 +7 条）；受影响 11 个用例文件定向 **134 passed**；`ruff check app tests` All checks passed；`check_docs.py` 0 error 0 warning；`check_migration.py` 0 新增、单头；`check_changelog_monotonic` 通过。
+- **明确不做**（评审已认可）：R1（`MAX_PENDING_PER_AGENT` 的 check-then-insert，20 并发落 20 条）是既有问题，另立 item 105；F8（batch 内嵌 room 与路径 room 不校验）、F9（同 key 不同 payload 语义）属契约/产品决策；F6（宽 catch `IntegrityError`）API 不可达。
 
 ### ✅ 已落地：记忆文件删除传播——删本地/归档不再被服务端补回（2026-12-11）
 

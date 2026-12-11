@@ -130,19 +130,45 @@ async def env() -> AsyncIterator[Env]:
     finally:
         app.dependency_overrides.pop(require_agent, None)
         app.dependency_overrides.pop(require_user, None)
+        # 只清本 fixture 的 agent / request 关联行（评审 P3-2）：按 `screen-%` 全局删
+        # 会误伤其它用例的残留，也让并行/重排执行时互相耦合。
         async with session_scope() as session:
-            await session.execute(
-                text(
-                    "delete from wake_queue where event_id in "
-                    "(select id from event where dedupe_key like 'screen-%')"
+            request_ids = (
+                await session.execute(
+                    text(
+                        "select request_id::text from screen_request "
+                        "where agent_id = :agent"
+                    ),
+                    {"agent": agent_id},
                 )
-            )
-            await session.execute(
-                text("delete from event where dedupe_key like 'screen-%'")
-            )
-            await session.execute(
-                text("delete from audit_log where action like 'screen.%'")
-            )
+            ).scalars().all()
+            event_keys = [
+                key
+                for request_id in request_ids
+                for key in (
+                    f"screen-request:{request_id}",
+                    f"screen-result:{request_id}",
+                )
+            ]
+            if event_keys:
+                await session.execute(
+                    text(
+                        "delete from wake_queue where event_id in "
+                        "(select id from event where dedupe_key = any(:keys))"
+                    ),
+                    {"keys": event_keys},
+                )
+                await session.execute(
+                    text("delete from event where dedupe_key = any(:keys)"),
+                    {"keys": event_keys},
+                )
+                await session.execute(
+                    text(
+                        "delete from audit_log where action like 'screen.%' "
+                        "and subject_id = any(:rids)"
+                    ),
+                    {"rids": request_ids},
+                )
             await session.execute(
                 text("delete from screen_request where agent_id = :agent"),
                 {"agent": agent_id},
@@ -424,3 +450,185 @@ async def test_concurrent_expire_scans_process_each_row_once(env: Env) -> None:
     assert all(count == 1 for count in counts_by_id.values()), (
         f"同一行被重复处理（P2-3 基线：两路扫描各处理一次）：{counts_by_id}"
     )
+
+
+# ---------------------------------------------------------------- 评审 P3：F1 / F2
+
+
+class _ConcurrentWinnerRepository(SqlScreenRequestRepository):
+    """模拟 F1：提交方 L 进入过期预检时，并发提交 W 已把行改成 parsed 并提交。"""
+
+    race_hook: Callable[[], Awaitable[None]] | None = None
+
+    async def mark_expired(self, request_id: uuid.UUID):
+        hook, self.race_hook = self.race_hook, None
+        if hook is not None:
+            await hook()
+        return await super().mark_expired(request_id)
+
+
+def _winner_parsed(note: str) -> dict[str, Any]:
+    """并发赢家 W 落库的结果签名（与失败态提交的结构逐键一致）。"""
+    return {
+        "status": "failed",
+        "query": None,
+        "conditions": [],
+        "unparsed": [],
+        "confidence": None,
+        "note": note,
+        "responded_at": "2026-12-11T09:00:00+08:00",
+    }
+
+
+async def _submit_into_expired_precheck(
+    env: Env, *, winner_note: str, loser_note: str
+) -> tuple[Any, uuid.UUID]:
+    """行已过期待预检；预检的 mark_expired 之前，另一事务提交了失败态结果。"""
+    request_id = await _insert_pending(
+        agent_id=env.agent_id,
+        question="过期预检撞并发提交",
+        expires_at=now_utc() - timedelta(minutes=1),
+    )
+
+    async def winner_commit() -> None:
+        async with session_scope() as other:
+            await SqlScreenRequestRepository(other).update_result(
+                request_id,
+                status="failed",
+                parsed=_winner_parsed(winner_note),
+                parse_error=None,
+            )
+            await other.commit()
+
+    async with session_scope() as session:
+        repo = _ConcurrentWinnerRepository(session)
+        repo.race_hook = winner_commit
+        use_case = SubmitScreenResult(
+            repo, publish=PublishEvent(SqlEventStore(session))
+        )
+        try:
+            return (
+                await use_case.execute(
+                    agent_id=env.agent_id,
+                    request_id=request_id,
+                    status="failed",
+                    note=loser_note,
+                ),
+                request_id,
+            )
+        except Conflict as exc:
+            return exc, request_id
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_expired_precheck_defers_to_concurrent_winner_same_content(env: Env) -> None:
+    """F1：预检想写 expired 时行已被并发提交成 failed（同内容）→ 幂等回执，不谎报过期。"""
+    outcome, _request_id = await _submit_into_expired_precheck(
+        env, winner_note="并发赢家", loser_note="并发赢家"
+    )
+    assert not isinstance(outcome, Conflict), (
+        f"库内已是 failed，过期预检不能仍回 409 expired：{outcome.code}"
+    )
+    assert outcome.deduped is True
+    assert outcome.fact["status"] == "failed"
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_expired_precheck_defers_to_concurrent_winner_different_content(
+    env: Env,
+) -> None:
+    """F1：并发赢家内容不同 → 409 `already_parsed`（库内事实），不是 409 expired。"""
+    outcome, _request_id = await _submit_into_expired_precheck(
+        env, winner_note="赢家的结果", loser_note="迟到者的结果"
+    )
+    assert isinstance(outcome, Conflict), "不同内容应冲突，而不是静默成功"
+    assert outcome.code == "screen.request_already_parsed"
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_submit_path_race_miss_defers_to_committed_winner(env: Env) -> None:
+    """F1 同族：条件更新落空后的重读必须拿到库内最新行（绕过 identity map旧值）。"""
+    winner_result = _winner_parsed("赢家的结果")
+    request_id = await _insert_pending(
+        agent_id=env.agent_id,
+        question="并发同内容提交",
+        expires_at=now_utc() + timedelta(minutes=10),
+    )
+
+    async def winner_commit() -> None:
+        async with session_scope() as other:
+            await SqlScreenRequestRepository(other).update_result(
+                request_id,
+                status="failed",
+                parsed=winner_result,
+                parse_error=None,
+            )
+            await other.commit()
+
+    outcome: Any
+    async with session_scope() as session:
+        repo = _ScannerRaceRepository(session)
+        repo.race_hook = winner_commit
+        use_case = SubmitScreenResult(
+            repo, publish=PublishEvent(SqlEventStore(session))
+        )
+        try:
+            # 与赢家同内容 → 应幂等回执
+            outcome = await use_case.execute(
+                agent_id=env.agent_id,
+                request_id=request_id,
+                status="failed",
+                note="赢家的结果",
+            )
+        except Conflict as exc:
+            outcome = exc
+    assert not isinstance(outcome, Conflict), (
+        f"库内已是 failed（同内容），落空重读不能回 {outcome.code}"
+    )
+    assert outcome.deduped is True
+    assert outcome.fact["status"] == "failed"
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_submit_expired_pending_writes_exactly_one_expire_audit(env: Env) -> None:
+    """F2：提交路径把 pending 置 expired 时，与扫描路径写同样的过期审计且只写一次。"""
+    request_id = await _insert_pending(
+        agent_id=env.agent_id,
+        question="提交路径过期也要审计",
+        expires_at=now_utc() - timedelta(minutes=1),
+    )
+
+    async with session_scope() as session:
+        use_case = SubmitScreenResult(
+            SqlScreenRequestRepository(session),
+            publish=PublishEvent(SqlEventStore(session)),
+        )
+        with pytest.raises(Conflict) as excinfo:
+            await use_case.execute(
+                agent_id=env.agent_id,
+                request_id=request_id,
+                status="rejected",
+                unparsed=["看不懂"],
+            )
+    assert excinfo.value.code == "screen.request_expired"
+
+    row = await _first_row(
+        "select status from screen_request where request_id = :rid", rid=request_id
+    )
+    assert row[0] == "expired"
+    audits = await _scalar(
+        "select count(*) from audit_log where action = 'screen.request.expire' "
+        "and subject_id = :rid",
+        rid=str(request_id),
+    )
+    assert audits == 1, f"提交路径的过期迁移必须写恰好 1 条过期审计（实际 {audits}）"
+
+    # 扫描路径随后再跑：行已 expired，不允许补写第二条审计。
+    async with session_scope() as session:
+        await ExpireScreenRequests(SqlScreenRequestRepository(session)).execute()
+    audits = await _scalar(
+        "select count(*) from audit_log where action = 'screen.request.expire' "
+        "and subject_id = :rid",
+        rid=str(request_id),
+    )
+    assert audits == 1, f"扫描路径与提交路径重复写审计（{audits} 条）"

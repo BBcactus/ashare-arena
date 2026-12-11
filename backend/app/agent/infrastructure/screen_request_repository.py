@@ -100,6 +100,10 @@ class SqlScreenRequestRepository:
         两个并发请求会同时查不到；`ux_screen_request_client` 是最终裁判。带幂等键时
         用 SAVEPOINT 包住 flush——撞索引只回滚这一条插入，回查赢家行按幂等返回，
         外层事务（事件发布 / 审计）不会被污染。
+
+        回查兜底依赖 PostgreSQL 默认的 READ COMMITTED：冲突解除后的新 SELECT 才能
+        看到赢家已提交的行。若将来把事务隔离级别调到 REPEATABLE READ 及以上，这里
+        必须改成 `INSERT ... ON CONFLICT DO NOTHING` + 独立查询（评审 F7）。
         """
         row = ScreenRequest(
             request_id=request_id,
@@ -164,16 +168,39 @@ class SqlScreenRequestRepository:
         assert record is not None  # 刚更新过的行必然存在
         return record
 
-    async def mark_expired(self, request_id: UUID) -> None:
-        await self.session.execute(
-            update(ScreenRequest)
-            .where(
-                ScreenRequest.request_id == request_id,
-                ScreenRequest.status == STATUS_PENDING,
+    async def mark_expired(self, request_id: UUID) -> bool:
+        """提交路径的 pending → expired 条件迁移（扫描路径走 `expire_pending`）。
+
+        - 返回是否由本次调用完成迁移（`False` = 已被并发提交/扫描迁移，调用方应重读）；
+        - 真正迁移时同事务写与扫描路径相同的 `screen.request.expire` 审计（评审 F2）：
+          同一条状态迁移无论哪条路径先到都恰好留一条审计，重复调用不会重复写。
+        """
+        agent_id = (
+            await self.session.execute(
+                update(ScreenRequest)
+                .where(
+                    ScreenRequest.request_id == request_id,
+                    ScreenRequest.status == STATUS_PENDING,
+                )
+                .values(status=STATUS_EXPIRED, updated_at=func.now())
+                .returning(ScreenRequest.agent_id)
             )
-            .values(status=STATUS_EXPIRED, updated_at=func.now())
-        )
+        ).scalar_one_or_none()
+        if agent_id is not None:
+            await audit_record(
+                self.session,
+                AuditRecord(
+                    actor_type="system",
+                    actor_id="screen-request-expire",
+                    action="screen.request.expire",
+                    subject_type="screen_request",
+                    subject_id=str(request_id),
+                    result="success",
+                    detail={"agent_id": str(agent_id)},
+                ),
+            )
         await self.session.flush()
+        return agent_id is not None
 
     async def set_event_refs(
         self, request_id: UUID, *, event_id: int | None, wake_id: int | None
