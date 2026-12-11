@@ -40,7 +40,13 @@ from app.core.config import settings
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.domain.ports import AgentDirectoryPort
-from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound, RateLimited
+from app.shared.kernel.errors import (
+    DomainError,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+    RateLimited,
+)
 from app.shared.kernel.time import to_beijing_iso
 from app.shared.kernel.uuid_values import optional_uuid
 
@@ -204,9 +210,9 @@ def digest_window(now: datetime, window_seconds: int = DIGEST_WINDOW_SECONDS) ->
 def room_digest_batch_id(room_id: int, agent_id: UUID, window: int) -> str:
     """digest 唤醒的 batch_id：同一 agent 在同一房间同一 10 分钟桶里只有一个。
 
-    agent 回灌时把它原样带回来，`AppendRoomAgentReply` 用 `room-agent:{batch_id}`
-    幂等——所以「同 agent 对同 thread 10 分钟内最多回复 1 次」是数据库约束保证的，
-    不靠提示词。
+    agent 回灌时把它原样带回来，`AppendRoomAgentReply` 用
+    `room-agent:{agent_id}:{batch_id}` 幂等——所以「同 agent 对同 thread 10 分钟内
+    最多回复 1 次」是数据库约束保证的，不靠提示词。
     """
     return f"room{room_id}-digest{window}-{agent_id}"
 
@@ -1042,7 +1048,19 @@ class AppendRoomAgentReply:
             raise NotFound("房间不存在", code="room.not_found")
         if agent_id not in room.agent_ids:
             raise NotFound("房间不存在", code="room.not_found")
-        dedupe_key = f"room-agent:{batch_id}" if batch_id else None
+        # batch_id 是平台按「房间 + 唤醒目标 agent」生成的，内嵌的 agent UUID 就是
+        # 它唯一的主人（审计 P2-4）：拿别人的 batch 回灌既会占住对方的去重槽位，
+        # 又能引用他人的源消息。归属不符必须拒绝，不能静默接受。
+        parsed_batch = _split_room_batch_id(batch_id) if batch_id else None
+        if parsed_batch is not None and parsed_batch[2] != agent_id:
+            raise Forbidden(
+                "batch_id 属于其他 agent，不能替他人回灌",
+                code="room.batch_id_agent_mismatch",
+                detail={"batch_id": batch_id},
+            )
+        # 去重键由服务端用 `(agent_id, batch_id)` 生成：即使 batch 解析不出归属
+        # （非群聊格式），不同 agent 也永远落在不同槽位，跨 agent 不可抢注。
+        dedupe_key = f"room-agent:{agent_id}:{batch_id}" if batch_id else None
         # 同一轮重复回灌（listener 重试）只留一条
         if dedupe_key:
             existing = await self.repo.find_message_by_dedupe(

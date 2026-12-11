@@ -291,7 +291,7 @@ POST /agent/rooms/{room_id}/messages/{mid}/recall
 | **4** | **room 唤醒是全权限** | `access_for_origin` 命中 `human:` 前缀 → `full`（`shared/events/domain/models.py:80-88`） | 单用户可控；跨用户前必须先收口 |
 | **5** | **mention 模式没有 noop 通道** | `AppendRoomNoop` 依赖 digest 窗口（`rooms.py:834`）；mention 模式 @ 必回 | 两级过滤的判断层在 mention 模式下不存在，@ 了就必须说话 |
 | **6** | **群聊轮不合并离线指令** | `_merge_directives` 对 `payload.room_id` 直接返回（`daemon.py:1059-1061`） | 用户连发 N 条 = N 次唤醒，成本与延迟都高 |
-| **7** | **回复物化双写** | daemon `room_reply`（`daemon.py:2425-2431`）+ turns `_append_room_reply`（`turns.py:316`）都写，靠 `dedupe_key=room-agent:{batch_id}` 幂等 | 当前不重复，但两条路径语义要统一，否则改一处漏一处 |
+| **7** | **回复物化双写** | daemon `room_reply`（`daemon.py:2425-2431`）+ turns `_append_room_reply`（`turns.py:316`）都写，靠 `dedupe_key=room-agent:{agent_id}:{batch_id}` 幂等 | 当前不重复，但两条路径语义要统一，否则改一处漏一处 |
 | **8** | **前端 3 秒轮询** | `frontend/src/lib/room-queries.ts` | 多 agent 同时说话时延迟明显，无 SSE |
 | **9** | **room 唤醒复用旧 session，无独立 room session** | owner 2026-12-03 实测：@alpha 唤醒后在旧 session 续用 | room 轮与 DM 共 session 排队阻塞；独立 session 是 room_system_prompt 的前提（§3.3）。**2026-12-04 已修**：会话按 room 线分键（`acp:<cli>:room:{id}`），见 §3.3「Phase 1 落地（独立 room session）」；墙钟串行仍留 §2 阶段 2（agent-concurrency） |
 

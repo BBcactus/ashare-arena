@@ -1634,7 +1634,7 @@ created_at          timestamptz
 索引 ix_chat_room_message_room(room_id, id)
 UNIQUE INDEX ux_chat_room_message_dedupe(room_id, (meta->>'dedupe_key')) WHERE meta ? 'dedupe_key'
 ```
-> `meta.dedupe_key` 是消息幂等键（由 `client_message_id` / agent `batch_id` 派生，如 `room-user:<cmid>`、`room-agent:<batch_id>`）：同房间同 key 只允许一条，部分唯一索引 `ux_chat_room_message_dedupe` 是最终防线（并发 check-then-insert 挡不住，审计 P1-1）。`append_message` 撞索引时回查已有行按幂等返回（`deduped=True`），用例层据此跳过事件/唤醒/附件等副作用。存量重复行在迁移 `20261284_room_message_dedupe` 中摘掉非最小 id 行的 key（内容保留）。
+> `meta.dedupe_key` 是消息幂等键（由 `client_message_id` / agent `batch_id` 派生，如 `room-user:<cmid>`、`room-agent:{agent_id}:{batch_id}`）：同房间同 key 只允许一条，部分唯一索引 `ux_chat_room_message_dedupe` 是最终防线（并发 check-then-insert 挡不住，审计 P1-1）。agent 回灌键带调用者身份，跨 agent 不可抢注；batch 内嵌 agent 与调用者不符直接 403（审计 P2-4）。`append_message` 撞索引时回查已有行按幂等返回（`deduped=True`），用例层据此跳过事件/唤醒/附件等副作用。存量重复行在迁移 `20261284_room_message_dedupe` 中摘掉非最小 id 行的 key（内容保留）。
 > 群聊与单聊是两套存储：单聊走 `chat_message`（每 agent 一条流），群聊走 `chat_room_message`。撤回都是打标不删行，历史可审计；`recalled_by` 记操作者是为了「owner 撤自己 agent 的消息」这类跨身份撤回能归因（2026-11-24，迁移 `20261213_chat_recall_actor`）。
 
 ### chat_dm_read（单聊已读游标）
@@ -1695,6 +1695,7 @@ expires_at        timestamptz     -- POST 时 now()+10min
 检查 status ∈ 五态
 ```
 > `expired` 只能服务端写：`screen-request-expire` 每 5 分钟把 `pending` 且过 `expires_at` 的行置 `expired`（不删行）。agent 只能提交 `parsed/rejected/failed`；`rejected` 必须带 `unparsed` 原文（否则 422），`parsed` 允许部分未识别。回传成功后发 `agent.screen_result`（P2，`wake_agents=False`），前端轮询本表而不是 `event_delivery`。
+> 状态机单向（`pending → parsed/rejected/failed/expired`）：提交结果与过期扫描都是条件更新（`WHERE status='pending'` + rowcount / `RETURNING`），迟到结果读到 `expired` 返回 409，绝不覆盖（审计 P2-3）。并发提交同一 `client_request_id` 由 `ux_screen_request_client` 裁决：撞索引的一方回查赢家行、按幂等返回原请求（`deduped=true`，不重复发事件，审计 P2-2）。
 
 ### chat_room_attachment / dm_attachment（附件）
 

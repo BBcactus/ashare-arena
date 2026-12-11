@@ -408,6 +408,7 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 | `chat.message_not_found` | 404 | 单聊消息不存在 / 不是自己的（含别人名下 agent 的、系统的） |
 | `chat.recall_expired` | 400 | 单聊消息超过 2 分钟 |
 | `room.reply_not_found` | 400 | 引用消息不存在 / 已撤回 |
+| `room.batch_id_agent_mismatch` | 403 | agent 回灌时 `batch_id` 内嵌的 agent UUID 不是调用者本人（防抢注他人去重槽位、借他人源消息） |
 | `room.attachment_too_large` | 413 | 超单文件/总量限制 |
 | `room.attachment_type_denied` | 415 | 类型不在白名单 |
 | `chat.content_control_chars` | 400 | 正文含控制字符或不可见字符（如 PowerShell 把反引号转义成 `\x1b`）。稳定错误码在响应的 `data.code`，`data.detail` 为 `{index, codepoint}`（首个命中的字符位置与码位）；前端据此提示用户改掉转义写法后重发 |

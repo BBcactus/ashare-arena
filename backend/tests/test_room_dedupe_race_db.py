@@ -230,7 +230,9 @@ async def test_concurrent_append_room_agent_reply_same_batch_id(db_ready: None) 
 
     try:
         facts = await asyncio.gather(*(reply_once() for _ in range(CONCURRENCY)))
-        dedupe_key = f"room-agent:{batch_id}"
+        # 去重键带调用者身份（审计 P2-4）：`(agent_id, batch_id)` 才是完整槽位，
+        # 跨 agent 不可抢注；同一 agent 同 batch 的并发仍必须只落一条。
+        dedupe_key = f"room-agent:{agent}:{batch_id}"
         rows = await _rows_with_key(room_id, dedupe_key)
         assert len(rows) == 1, f"重复落库：{rows}"
         created = [fact for fact in facts if not fact["deduped"]]

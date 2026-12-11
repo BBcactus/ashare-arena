@@ -10,6 +10,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import BigInteger, Column, DateTime, Uuid, desc, func, select, table, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.application.screen_requests import (
@@ -92,7 +93,14 @@ class SqlScreenRequestRepository:
         client_request_id: str | None,
         expires_at: datetime,
         trace_id: str,
-    ) -> ScreenRequestRecord:
+    ) -> tuple[ScreenRequestRecord, bool]:
+        """插入请求行；`(行投影, 是否真正新建)`。
+
+        并发兜底（审计 P2-2）：上面用例层的 `get_by_client_id` 是 check-then-insert，
+        两个并发请求会同时查不到；`ux_screen_request_client` 是最终裁判。带幂等键时
+        用 SAVEPOINT 包住 flush——撞索引只回滚这一条插入，回查赢家行按幂等返回，
+        外层事务（事件发布 / 审计）不会被污染。
+        """
         row = ScreenRequest(
             request_id=request_id,
             user_id=user_id,
@@ -102,9 +110,23 @@ class SqlScreenRequestRepository:
             status=STATUS_PENDING,
             expires_at=expires_at,
         )
-        self.session.add(row)
-        await self.session.flush()
-        return _record(row)
+        if client_request_id is None:
+            self.session.add(row)
+            await self.session.flush()
+            return _record(row), True
+        try:
+            async with self.session.begin_nested():
+                self.session.add(row)
+        except IntegrityError:
+            if row in self.session:
+                self.session.expunge(row)
+            existing = await self.get_by_client_id(
+                user_id=user_id, client_request_id=client_request_id
+            )
+            if existing is None:
+                raise
+            return existing, False
+        return _record(row), True
 
     async def update_result(
         self,
@@ -113,13 +135,31 @@ class SqlScreenRequestRepository:
         status: str,
         parsed: dict,
         parse_error: dict | None,
-    ) -> ScreenRequestRecord:
-        await self.session.execute(
-            update(ScreenRequest)
-            .where(ScreenRequest.request_id == request_id)
-            .values(status=status, parsed=parsed, parse_error=parse_error, updated_at=func.now())
-        )
+    ) -> ScreenRequestRecord | None:
+        """pending → parsed/rejected/failed 的条件更新（状态机单向，审计 P2-3）。
+
+        返回 `None` 表示行已不在 `pending`（被并发的提交或过期扫描迁移）；调用方
+        应重读行状态后按「已过期 / 已有结果」答复，而不是覆盖别人的终态。
+        """
+        updated = (
+            await self.session.execute(
+                update(ScreenRequest)
+                .where(
+                    ScreenRequest.request_id == request_id,
+                    ScreenRequest.status == STATUS_PENDING,
+                )
+                .values(
+                    status=status,
+                    parsed=parsed,
+                    parse_error=parse_error,
+                    updated_at=func.now(),
+                )
+                .returning(ScreenRequest.request_id)
+            )
+        ).scalar_one_or_none()
         await self.session.flush()
+        if updated is None:
+            return None
         record = await self.get(request_id)
         assert record is not None  # 刚更新过的行必然存在
         return record
@@ -184,24 +224,21 @@ class SqlScreenRequestRepository:
         )
 
     async def expire_pending(self, now: datetime) -> int:
-        rows = list(
-            (
-                await self.session.execute(
-                    select(ScreenRequest).where(
-                        ScreenRequest.status == STATUS_PENDING,
-                        ScreenRequest.expires_at <= now,
-                    )
+        """单条条件更新完成过期迁移（审计 P2-3）：`RETURNING` 让「谁处理了哪些行」
+        由数据库裁决。两路扫描并发时，后到的事务在行锁释放后重判 `status='pending'`，
+        看不到已被置 expired 的行——每行只会被处理（与审计）一次。"""
+        rows = (
+            await self.session.execute(
+                update(ScreenRequest)
+                .where(
+                    ScreenRequest.status == STATUS_PENDING,
+                    ScreenRequest.expires_at <= now,
                 )
-            ).scalars()
-        )
-        if not rows:
-            return 0
-        await self.session.execute(
-            update(ScreenRequest)
-            .where(ScreenRequest.id.in_([row.id for row in rows]))
-            .values(status=STATUS_EXPIRED, updated_at=func.now())
-        )
-        for row in rows:
+                .values(status=STATUS_EXPIRED, updated_at=func.now())
+                .returning(ScreenRequest.request_id, ScreenRequest.agent_id)
+            )
+        ).all()
+        for request_id, agent_id in rows:
             await audit_record(
                 self.session,
                 AuditRecord(
@@ -209,9 +246,9 @@ class SqlScreenRequestRepository:
                     actor_id="screen-request-expire",
                     action="screen.request.expire",
                     subject_type="screen_request",
-                    subject_id=str(row.request_id),
+                    subject_id=str(request_id),
                     result="success",
-                    detail={"agent_id": str(row.agent_id)},
+                    detail={"agent_id": str(agent_id)},
                 ),
             )
         await self.session.flush()

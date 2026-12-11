@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,22 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：agent 审计 P2 三条——screen_request 并发/状态机 + 房间回帖 batch 归属（2026-12-11）
+
+- **背景**：agent 核心域审计（`/tmp/audit-agent.md`，基线 develop `84ab7a6e`）P2-2 / P2-3 / P2-4 三条并发与状态机缺口：并发创建选股请求撞唯一索引 500；迟到结果可覆盖 `expired` 行、并发过期扫描重复处理；房间回帖可用他人 `batch_id` 抢注去重槽位并让真正 agent 的回复被静默丢弃。
+- **P2-2（并发创建 500）**：`app/agent/application/screen_requests.py` 的 check-then-insert 之外补数据库裁决——`SqlScreenRequestRepository.add()` 带幂等键时用 SAVEPOINT 包住 INSERT，撞 `ux_screen_request_client` 后回查赢家行、返回 `(行, created=False)`；用例按 `deduped=true` 回执，不再发事件 / 入唤醒队列 / 写创建审计，外层事务不被污染。`add` 的 port 签名改为 `-> tuple[ScreenRequestRecord, bool]`。
+- **P2-3（状态机与过期扫描竞态）**：`update_result` 改条件更新（`WHERE status='pending'` + `RETURNING`，落空返回 `None`），用例重读最新状态后按统一终态口径答复（同内容幂等回执 / 不同内容 409 / `expired` 409），迟到结果不覆盖；`expire_pending` 改单条 `UPDATE ... WHERE status='pending' AND expires_at <= now RETURNING`，并发扫描靠行锁重判谓词，每行只迁移与审计一次。状态迁移收敛为单向 `pending → parsed/rejected/failed/expired`。
+- **P2-4（房间回帖 batch 抢注）**：`AppendRoomAgentReply` 校验 `batch_id` 内嵌 agent UUID 与调用者一致，不符 403 `room.batch_id_agent_mismatch`（不落消息）；去重键由服务端按 `(agent_id, batch_id)` 生成 `room-agent:{agent_id}:{batch_id}`，非群聊格式的 batch 也跨 agent 隔离；turns 回灌路径（`_append_room_reply`）遇到他人 batch 按「不是群聊轮」退回单聊物化（既写不进房间，也不让整轮写回报错）。
+- **契约同步**：`docs/data-model.md`（状态机条件更新 + dedupe 键口径）、`docs/api-reference.md`（幂等口径 + 403）、`docs/agent-lifecycle.md`、`docs/chat-ui.md`（错误码表）、`docs/design/agent-room-event-hub.md`。无表结构变更、无迁移。
+- **红→绿**（临时库 `ashare_arena_item103`，`DATABASE_URL` / `ARENA_TEST_DATABASE_URL` 同指、去代理；先写用例在基线上跑红再修）：
+  - P2-2 `test_concurrent_create_same_client_request_id_is_idempotent`（12 并发同 key）：基线 `asyncpg.exceptions.UniqueViolationError: ... ux_screen_request_client`（未捕获 → 500）；修复后 12 个请求全 200、同一 `request_id`、库中恰好 1 行、1 条 `human.screen_request` 事件、1 条唤醒入队。
+  - P2-3a `test_update_result_does_not_overwrite_expired_row`：基线返回行并把 `expired` 改写为 `parsed`；修复后返回 `None`，状态与 `parsed` 均不变。
+  - P2-3b `test_late_result_after_concurrent_expiry_is_rejected`（另一事务先提交过期再落结果）：基线 `DID NOT RAISE`（覆盖成功并产事件）；修复后 409 `screen.request_expired`，无 `agent.screen_result` 事件、无「提交成功」审计。
+  - P2-3c `test_concurrent_expire_scans_process_each_row_once`（3 轮 × 2 行 × 双路并发扫描）：基线两路各处理同一批行（`[2, 2]`，每行 2 条过期审计）；修复后每轮合计 2 行、每行恰好 1 条审计。
+  - P2-4 `test_agent_cannot_squat_another_agents_reply_batch`（REST 真链路）：基线 A 拿 B 的 batch 抢先回灌 200 且落库，B 随后合法回灌被判 `deduped=true` 丢弃；修复后 A 403 `room.batch_id_agent_mismatch` 且无消息，B 200 / `deduped=false` 落库，去重键 `room-agent:{B}:{batch}`。补充 `test_agent_cannot_reply_with_peer_agents_batch` 与 `test_group_turn_with_peer_agents_batch_falls_back_to_dm` 覆盖用例层与 turns 回退；`test_room_dedupe_race_db` 的期望键按新契约更新（同一 agent 同 batch 并发仍只落一条，断言未放宽）。
+- **验证**（2026-12-11，本 worktree，venv 用主 checkout）：全量 `pytest tests -q`（临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6407 passed / 70 skipped / 0 failed**（232s）；`ruff check app tests` All checks passed；`check_docs.py` 0 error 0 warning；`check_migration.py` 0 新增、单头；`check_changelog_monotonic` 通过。
+- **已知项**：① 升级窗口内旧服务端写入的 `room-agent:{batch_id}` 旧键与新键不互通——同 batch 在升级期间重投可能多落一条（一次性，不改历史行）；② `expire_pending` 的状态迁移与审计同事务，进程崩溃整批回滚、下轮重来（行仍是 pending，不会半更新）；③ `check-layering.py` 的 5 条「新增」违规在 clean `origin/develop` 上同样命中（基线漂移，本片不白名单化）。
 
 ### ✅ 已落地：记忆文件删除传播——删本地/归档不再被服务端补回（2026-12-11）
 

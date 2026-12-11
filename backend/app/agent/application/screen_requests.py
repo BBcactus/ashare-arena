@@ -94,7 +94,13 @@ class ScreenRequestRepositoryPort(Protocol):
         client_request_id: str | None,
         expires_at: datetime,
         trace_id: str,
-    ) -> ScreenRequestRecord: ...
+    ) -> tuple[ScreenRequestRecord, bool]:
+        """插入请求行；返回 `(行投影, 是否真正新建)`。
+
+        带幂等键时并发插入同一 key 必须幂等：唯一索引冲突时返回已存在的行且
+        `created=False`，调用方据此走 `deduped` 回执、不重复发事件。
+        """
+        ...
 
     async def update_result(
         self,
@@ -103,7 +109,9 @@ class ScreenRequestRepositoryPort(Protocol):
         status: str,
         parsed: dict[str, Any],
         parse_error: dict[str, Any] | None,
-    ) -> ScreenRequestRecord: ...
+    ) -> ScreenRequestRecord | None:
+        """状态机条件更新：仅 `pending` 行可迁移；返回 `None` 表示已被并发迁移。"""
+        ...
 
     async def mark_expired(self, request_id: UUID) -> None: ...
 
@@ -301,7 +309,7 @@ class CreateScreenRequest:
         request_id = uuid.uuid4()
         trace = trace_id or ensure_trace_id()
         expires_at = now + SCREEN_REQUEST_TTL
-        row = await self.requests.add(
+        row, created = await self.requests.add(
             request_id=request_id,
             user_id=user_id,
             agent_id=agent_id,
@@ -310,6 +318,13 @@ class CreateScreenRequest:
             expires_at=expires_at,
             trace_id=trace,
         )
+        if not created:
+            # 并发下另一个事务先插入成功（审计 P2-2）：唯一索引判我们输，按幂等回执。
+            # 事件 / 唤醒 / 审计都已由赢家那一次完成，这里不再产生任何副作用。
+            return RequestOutcome(
+                fact=await _view(row, agents=self.agents, requests=self.requests, now=now),
+                deduped=True,
+            )
         receipt = await self.publish.execute(
             NewEvent(
                 type="human.screen_request",
@@ -542,17 +557,7 @@ class SubmitScreenResult:
             )
 
         if row.status in AGENT_SUBMIT_STATUSES:
-            stored = _stored_signature(row.parsed)
-            candidate = _signature(result)
-            if stored is not None and stored == candidate:
-                return SubmitOutcome(
-                    fact=self._fact(row, result, deduped=True), deduped=True
-                )
-            raise Conflict(
-                "该选股请求已有结果，内容不同不再接受",
-                code="screen.request_already_parsed",
-                detail={"status": row.status},
-            )
+            return self._terminal_reply(row, result)
 
         if row.status == STATUS_EXPIRED or (
             row.status == STATUS_PENDING and row.expires_at <= now
@@ -574,6 +579,14 @@ class SubmitScreenResult:
                 else {"status": status, "note": text_note, "unparsed": fragments}
             ),
         )
+        if updated is None:
+            # 条件更新落空（审计 P2-3）：读到检查完到写入之间，行被并发迁移到终态
+            # （另一个提交赢了，或过期扫描先落库）。按最新状态答复——同内容幂等回执、
+            # 不同内容 / 已过期冲突；绝不把 expired 覆盖回 parsed/failed。
+            latest = await self.requests.get(request_id)
+            if latest is None:
+                raise NotFound("选股请求不存在", code="screen.request_not_found")
+            return self._terminal_reply(latest, result)
         event_status = "success" if status == STATUS_PARSED else status
         receipt = await self.publish.execute(
             NewEvent(
@@ -618,6 +631,29 @@ class SubmitScreenResult:
         return SubmitOutcome(
             fact=self._fact(updated, result, deduped=False), deduped=False
         )
+
+    def _terminal_reply(
+        self, row: ScreenRequestRecord, result: dict[str, Any]
+    ) -> SubmitOutcome:
+        """已终态行的统一答复口径（串行检查与并发落空共用一套）：
+
+        - 内容完全相同 → 幂等回执 `deduped=true`；
+        - 内容不同 → 409 `screen.request_already_parsed`；
+        - `expired` → 409 `screen.request_expired`（迟到结果不覆盖）。
+        """
+        if row.status in AGENT_SUBMIT_STATUSES:
+            stored = _stored_signature(row.parsed)
+            candidate = _signature(result)
+            if stored is not None and stored == candidate:
+                return SubmitOutcome(
+                    fact=self._fact(row, result, deduped=True), deduped=True
+                )
+            raise Conflict(
+                "该选股请求已有结果，内容不同不再接受",
+                code="screen.request_already_parsed",
+                detail={"status": row.status},
+            )
+        raise Conflict("选股请求已过期，请让用户重试", code="screen.request_expired")
 
     @staticmethod
     def _fact(
