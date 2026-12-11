@@ -183,8 +183,12 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     (
         "tools-market-notes.md",
         "行情参数边界",
-        "查行情工具的参数上下限、分页/截断口径、别名与 gap 语义时",
-        "`kline_get` `minute_get` `pool_get` `auction_get` `news_get` 的参数边界",
+        (
+            "查行情工具的参数上下限、分页/截断口径、别名与 gap 语义时；"
+            "竞价过程看 `auction_process_get`（09:15–09:25 逐帧虚拟匹配：09:20 前后价格跳变/撤单/量堆叠），"
+            "09:25 定盘快照（开盘价、竞价量额）才是 `auction_get`"
+        ),
+        "`kline_get` `minute_get` `pool_get` `auction_get` `auction_process_get` `news_get` 的参数边界",
     ),
     (
         "tools-market-extra.md",

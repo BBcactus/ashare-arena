@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：竞价过程工具进 skill 路由（item 493，2026-12-11）
+
+- **背景**：`auction_process_get`（读 `auction_frame` 个股竞价过程帧）在 S5 已注册（MCP 工具 #96，docstring 有「何时用」），但技能包的 `TOOL_REF_ROUTES` 没登记它——生成的 `tools-index.md`「我要做 X → 读哪份」里没有入口，agent 通过 skill 索引学不到这个工具。属「MCP 做完了、agent 侧感知点漏了」。
+- **改了什么**：`backend/app/identity/application/skill_package.py` 的 `TOOL_REF_ROUTES` 里 `tools-market-notes.md`（行情参数边界）那行——代表工具列加 `auction_process_get`；「何时读」写明分工：`auction_process_get`=看 09:15–09:25 逐帧虚拟匹配过程（09:20 前后价格跳变/撤单/量堆叠），`auction_get`=看 09:25 定盘快照（开盘价/竞价量额）。选 notes 而非 `tools-market.md` 的依据：该工具的参数边界与 gap 语义本来就落在 `docs/mcp-tools.md` §三之一，而 notes 的 reference 正由构建期从该章节现切，路由与正文同源。
+- **文档**：`docs/mcp-tools.md` §三之一 的 `auction_process_get` 条目补 `auction_process.empty:<code>` gap 口径（无帧时注明非交易日/未采集/已过保留期/源端未返回，**不是 0**）并更新 frontmatter 日期；工具表 #96、§八 96 个总数、`docs/api-reference.md` 路由行 S5 均已登记，核对无缺，未重复改动。
+- **listener prompt 核对（未改）**：`backend/app/agent/listener/prompt.py` 的工具段从服务端 `catalog` 全量渲染（`_TOOL_GROUPS` 只决定排列分组，未登记的工具进「其它」），`auction_process_get` 已自动出现在清单里；prompt 不逐条列行情工具、竞价时段引导只讲下单权限，`mcp_server.py` docstring 已承担「何时用」，故不动 listener 包（无需 bump `__version__`）。`_ALL_TOOLS` 兜底集仍不含它，只影响离线无 catalog 的本地渲染，生产走服务端 catalog。
+- **验证**（2026-12-11，本 worktree，venv 用主 checkout，`ARENA_TEST_DATABASE_URL` 指 `ashare_arena_test`）：`pytest tests/test_skill_package.py tests/test_mcp_tools_inventory.py -q` → **190 passed**（含 10KB 单份 reference 预算、路由文件存在性、tools-index 不残留旧口径）；`ruff check app/identity/application/skill_package.py` All checks passed；`mypy` 同文件 Success 0 issues；`python scripts/check_docs.py` **0 error 0 warning**；`python -m scripts.check_changelog_monotonic` 通过。
+
 ### ✅ 已落地：订单进终态即退出竞价池——`auction_pending` 不再残留（Orca 跟踪项 107，2026-12-11）
 
 - **背景**：PR #308 对抗性评审 P2-1 指出的存量缺陷（Orca 跟踪项 107）：委托走终态时只写 `status` 与时间戳，**不清 `auction_pending`**，而 `save_order` 原样回写该列（`sql_repository.py:963`），`clear_auction_pending` 又只管在途行 → **终态行永久 `auction_pending=true`**。两条后果：① 回执自相矛盾——`Order.to_payload()` 把 `status=cancelled` 与 `auction_pending=true` 一起发给 agent（MCP `order_query` / REST `/my/orders`），agent 读到「已撤但还在竞价池」；② 部分索引 `ix_oms_order_auction_pending` 持续收终态行，选择性只降不升（与 item 106 同一条索引）。撮合与结算一律按 `status` 过滤，所以不影响账务正确性——属 agent 回执语义与索引卫生问题。
