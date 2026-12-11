@@ -20,12 +20,12 @@ code_anchor: []
   3. **`ix_oms_order_auction_pending`**：模型索引列对齐库的 `submitted_at`（迁移 20261279 是有意为之：查询按 `submitted_at` 区间过滤并按其排序，布尔列做索引列没有选择性；库是部署事实），不写索引重建迁移。
   4. **`auction_price`**：模型对齐库与 `docs/data-model.md` 的 `numeric(12,3)`（比 `PRICE` 更宽、无数据损失；不为收窄精度写重建表迁移）。
 - **实现细节（env.py 事务坑）**：SQLAlchemy 2.x 的 `execute` 会 autobegin。反射查询后若不收掉自己开的事务，alembic 会判定连接处于「外部事务」、`begin_transaction()` 返回 nullcontext，迁移 20261264 的 `autocommit_block()` 断言 `_transaction is not None` 直接失败（实测）。env.py 只在「查询前无事务」时 rollback 自己开的只读事务，调用方自带事务不碰。
-- **契约同步**：`docs/data-model.md`（fact_indicator_daily 的 alembic 对齐口径）、`docs/testing.md`（分区子表豁免规则）、`docs/roadmap.md`（#20⑥ 存量漂移清零）、本 changelog。**无迁移**（head 仍 `20261285_screen_live_hit`）、无表结构变化。
-- **验证**（2026-12-11，临时库 `arena_fix101_verify`，`DATABASE_URL` / `ARENA_TEST_DATABASE_URL` 同指、去代理）：
+- **契约同步**：`docs/data-model.md`（fact_indicator_daily 的 alembic 对齐口径）、`docs/testing.md`（分区子表豁免规则）、`docs/roadmap.md`（#20⑥ 存量漂移清零）、本 changelog。**无新迁移、无表结构变化**（本片不动迁移链；rebase 后当前 develop 头部是 S2 的 `20261286_box_breakout_subs`，与本片无关）。
+- **验证**（2026-12-11；基线红用 `arena_fix101_baseline`，修复后门禁在 rebase 到 develop `285e0d07` 后的 `arena_fix101_rebase` 上复跑，`DATABASE_URL` / `ARENA_TEST_DATABASE_URL` 同指、去代理，跑完 DROP）：
   - 基线红（同流程、修复前代码）：`alembic check` 报 11 ops——6×`remove_table`（`fact_indicator_daily` 父表 + 5 子表）、`remove_table screen_live_hit`、`remove_index ix_screen_live_hit_board`、`remove_index` + `add_index ix_oms_order_auction_pending`、`modify_type oms_auction_settlement.auction_price`（12,3 → 10,3）。
-  - 修复后：重建全新库 → `alembic upgrade head` → `alembic check` 连续两次 `No new upgrade operations detected.`（exit 0，幂等）。
-  - 全量 `pytest tests -q`（同临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6422 passed / 70 skipped / 0 failed**（256.72s；新增 6 条 metadata/过滤器契约用例）。
-  - `ruff check app tests` All checks passed；`scripts.alembic_roundtrip_smoke` 全链 **401 步通过**（含降级腿，env.py 的外部连接 + search_path 隔离路径实测）；`check-migration.py` 133 个迁移 0 新增、单头 `20261285_screen_live_hit`；`check-layering.py` 5 条「新增」在 clean `origin/develop` 的 detached worktree 上逐条复现（基线漂移，与本片无关）；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 通过；listener 版本门禁跳过（未改 listener 包）。
+  - 修复后：重建全新库 → `alembic upgrade head`（单头 `20261286_box_breakout_subs`）→ `alembic check` 连续两次 `No new upgrade operations detected.`（exit 0，幂等）。
+  - 全量 `pytest tests -q`（同临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6470 passed / 70 skipped / 0 failed**（228.04s；本片新增 6 条 metadata/过滤器契约用例。与 rebase 前 6422 的差 +48 全部来自 develop 在 `37a6babb`→`285e0d07` 之间新增的 S3/RS/S2/sector-board 用例：clean develop 基线收集 6534 条，本片分支收集 6540 = 6534 + 6）。
+  - `ruff check app tests` All checks passed；`scripts.alembic_roundtrip_smoke` 全链 **404 步通过**（含降级腿，env.py 的外部连接 + search_path 隔离路径实测；比 rebase 前 401 步多 3 步 = S2 的 `20261286` 迁移）；`check-migration.py` 134 个迁移 0 新增、单头 `20261286_box_breakout_subs`；`check-layering.py` 5 条「新增」在 clean `origin/develop` 的 detached worktree 上逐条复现（基线漂移，与本片无关）；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 通过；listener 版本门禁跳过（未改 listener 包）。
 - **已知 / 未做**：`alembic upgrade head --sql` 离线生成仍失败——迁移 `20261120_e96689f307e0` import 应用代码（`check-migration.py` 的 1 条存量 baseline，非本片引入）。autogenerate 不比对分区策略（`postgresql_partition_by`）与 PK 变更，这两类漂移本就不在 `alembic check` 覆盖范围内，沿用既有边界。
 
 ### ✅ 已落地：S3 盘中选股可见性——读用例 + REST `/screen/live` + 选股页「盘中突破」视图（2026-12-11）
