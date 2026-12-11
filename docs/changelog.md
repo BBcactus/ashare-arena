@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,15 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：盘中选股批量快照从 `ulist.np/get` 换到 `clist/get`（S1-fix，2026-12-11）
+
+- **背景**：S0 spike（item 482）实测 `ulist.np/get` 间歇性整段 `Server disconnected`：3 拍 `failed_batches` 60/60、18/60、17/60，墙钟 35–41s，scan1 全挂。`clist/get` 是 `sector-flow-live` 每 2 分钟的生产路径，稳定可用。
+- **改法**：`backend/app/marketdata/infrastructure/eastmoney.py` 的 `get_live_screen_quotes` 改为 `clist/get` 全市场分页——`fs=ALL_A_SHARE_FS`（沪深主板/创业/科创/北交）、`fid=f12`、`po=0`、`pz=min(batch_size,100)`；首页取 `total` 定页数（`LIVE_SCREEN_MAX_PAGES=200` 上限），其余页 `LIVE_SCREEN_PAGE_CONCURRENCY=8` 并发。页级失败按 `retry_delays` 重试、一轮零成功提前收手，失败页数进 `failed_batches`（由用例记 gap）；无失败页时 `total` 必须与去重行数一致（不重不漏），首页缺 `total` 直接 `DataUnavailable`；整批拿不到才抛「整批缺失」。字段解析完全复用 `parse_live_screen_row`（f5 手×100、f10 原样、f3→ratio、无价行进 `empty_codes`），`LiveScreenQuoteBatch` / `GetLiveScreenQuotes` / probe CLI 签名未变。
+- **f124 / f18 / f14 核实**：clist 同页返回 f18/f124（100/100 非空），as_of 取逐页 f124 最大值；f14 在 Python 层是正确的 UTF-8 中文（codepoints 0x5e73…），Windows 控制台乱码只是终端显示，未加 GBK 解码。
+- **验证**（2026-12-11 10:03，交易时段）：生产同款 `PinnedNetworkBackend` 传输下 3 拍全市场——universe 5932、请求 60 页、`elapsed 0.454/0.484/0.459s`、`rows 5579`、`failed_batches 0/0/0`、`empty_codes 353`（停牌/无价）；100 只抽样 79 只有价行 f5/f10 非空率 **1.0/1.0**，`f6/(f5×100×price)` 0.9648–1.0202（79/79 在 0.9–1.3）。单测新增 `tests/test_live_screen_paging.py` 9 条（分页/过滤/页失败/重试恢复/整批不可用/零成功提前收手/total 不一致/停牌入 empty），相关 5 文件 54 passed 1 skipped；全量 `pytest -m "not env_data"` 6401 passed / 46 skipped / 32 deselected（142.66s）；ruff 改动文件 All checks passed；mypy 改动文件新增行 0 error（余 3 条为未改动旧行）。
+- **探针注意**：`scripts/probe_screen_live.py` 自建裸 `httpx.AsyncClient` 且 `install_edge=False`，在当前网络（裸 DNS 落到坏边缘 43.137.75.211）下 clist 也整段 `Server disconnected`，`fix_verify.json` 因此是失败结果；改用生产同款 `PinnedNetworkBackend` 后全部正常。这是探针非生产路径，不是 clist 端点不可用，probe CLI 未改。
+- **残余**：probe 脚本本身仍绕开钉边缘（下次交易时段补跑完整 3 拍时需注意）；clist 与 ulist 共享同一 CDN 风险，生产必须保持 `PinnedNetworkBackend` 装配。
 
 ### ✅ 已落地：记忆文件删除传播——删本地/归档不再被服务端补回（2026-12-11）
 

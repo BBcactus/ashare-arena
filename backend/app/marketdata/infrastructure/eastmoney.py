@@ -138,7 +138,14 @@ VALUATION_MAX_CONSECUTIVE_FAILURES = 3
 # 盘中选股扫描（S1，live-market-screen §4.2）：f2 现价 / f3 涨跌幅% / f5 成交量(手) /
 # f6 成交额(元) / f10 量比 / f12 代码 / f14 名称 / f18 昨收 / f124 快照时点。与
 # `ULIST_FIELDS` 的区别是多要 f10（量比）；f5 是手，解析时 ×100 换成股。
+# S1-fix（S0 spike）：批量取数从 `ulist.np/get`（间歇整段断连）改为 `clist/get`
+# 全市场分页——clist 是 sector-flow-live 每 2 分钟在跑的稳定路径，同样返回
+# f18/f124（2026-12-11 实测 100/100 行非空）。
 LIVE_SCREEN_FIELDS = "f2,f3,f5,f6,f10,f12,f14,f18,f124"
+#: `clist/get` 分页并发上限：60 页串行要 ~20s，超出一拍预算；并发 8 实测 ~2s。
+LIVE_SCREEN_PAGE_CONCURRENCY = 8
+#: 翻页兜底上限：全市场 A 股 ~6000 只 ≈ 60 页，200 页足够；只防上游 total 乱跳。
+LIVE_SCREEN_MAX_PAGES = 200
 QUOTE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
 KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 # 日线回补只要主列 + 涨跌幅：f58 是**振幅**，f59 才是涨跌幅（11-23 实测），别取错。
@@ -712,108 +719,193 @@ class EastmoneyAdapter:
         batch_size: int = VALUATION_BATCH_SIZE,
         retry_delays: tuple[float, ...] = VALUATION_RETRY_DELAYS,
     ) -> LiveScreenQuoteBatch:
-        """盘中全市场选股扫描的批量快照（`ulist.np/get`，S1）。
+        """盘中全市场选股扫描的批量快照（`clist/get` 全市场分页，S1-fix）。
 
-        口径（live-market-screen §4.2）：
+        S0 spike：`ulist.np/get` 按 secids 批量时约 30% 的批整段 `Server
+        disconnected`。`clist/get` 是 `sector-flow-live` 每 2 分钟在跑的路径，
+        改为按 `fs` 筛全市场、`f12` 升序固定顺序翻页（排序字段必须稳定，否则
+        盘中股票会跨页漂移，漏票/重票）。`batch_size` 保留为页大小（上游硬
+        上限 100）；页与页之间并发 `LIVE_SCREEN_PAGE_CONCURRENCY`。
+
+        口径（live-market-screen §4.2，与 S1 一致）：
 
         - `f5` 成交量是**手**，这里 ×100 存**股**（S0 用 `f6/(f5×100×price)` 对 VWAP 校验）；
         - `f10` 量比是 multiple（2.0 = 2 倍），原样保留；缺值留 `None`（不放行 C2）；
-        - `f3` 是百分数，解析成 ratio；`f124` 是快照时点，缺失才回落采集时刻；
+        - `f3` 是百分数，解析成 ratio；`f124` 是快照时点（clist 同样返回），缺失
+          才回落采集时刻；
         - 无价（停牌/退市，`f2` 为 `"-"`）的行不返回，代码进 `empty_codes`。
 
-        失败语义照 `get_valuations`：单批按 `retry_delays`（默认 5s/30s/2min）重试，
-        重试后仍失败的批只计 `failed_batches`（由用例记 gap）；连续多批失败时提前
-        收手；**一批都没拿到**才抛 `DataUnavailable`。
+        失败语义照 S1：页级失败按 `retry_delays`（默认 5s/30s/2min）重试，重试后
+        仍失败的页只计 `failed_batches`（由用例记 gap）；一轮重试里零成功说明
+        上游整段不可用，提前收手；**一页都没拿到**才抛 `DataUnavailable`。
+        有页失败时，未被 success 页覆盖的代码不放进 `empty_codes`——它们可能只是
+        在失败页上，不能当成上游「确实不返回」。
         """
         wanted = list(dict.fromkeys(normalize_code(c) for c in codes if str(c).strip()))
         if not wanted:
             return LiveScreenQuoteBatch(rows=(), requested=0)
-        chunks = [
-            wanted[start : start + batch_size] for start in range(0, len(wanted), batch_size)
-        ]
-        rows: dict[str, LiveScreenQuote] = {}
+        wanted_set = set(wanted)
+        page_size = max(1, min(batch_size, RANKING_PAGE_SIZE))
+
+        quotes: dict[str, LiveScreenQuote] = {}
+        seen_codes: set[str] = set()
         empty_codes: list[str] = []
         as_of_stats: list[datetime] = []
-        pending = list(chunks)
-        consecutive_failures = 0
+        failed_pages: list[int] = []
+        total: int | None = None
 
-        for attempt in range(len(retry_delays) + 1):
+        pending: list[int] = [1]
+        attempt = 0
+        semaphore = asyncio.Semaphore(LIVE_SCREEN_PAGE_CONCURRENCY)
+
+        async def _one(pn: int) -> dict[str, Any] | None:
+            async with semaphore:
+                return await self._fetch_live_screen_page(pn, page_size)
+
+        while pending:
             if attempt:
+                if attempt - 1 >= len(retry_delays):
+                    failed_pages.extend(pending)
+                    break
                 delay = retry_delays[attempt - 1]
                 if delay:
                     await asyncio.sleep(delay)
-            retry_chunks: list[list[str]] = []
+
+            outcomes = await asyncio.gather(*(_one(pn) for pn in pending))
             successes = 0
-            for index, chunk in enumerate(pending):
-                try:
-                    payload = await self._get_json(
-                        f"{self._base}/api/qt/ulist.np/get",
-                        {
-                            "ut": PUSH2_UT,
-                            "fltt": "2",
-                            "invt": "2",
-                            "fields": LIVE_SCREEN_FIELDS,
-                            "secids": ",".join(secid_for_code(c) for c in chunk),
-                        },
-                        endpoint="ulist.np/get",
-                    )
-                except DataUnavailable:
-                    retry_chunks.append(chunk)
-                    consecutive_failures += 1
-                    if (
-                        consecutive_failures >= VALUATION_MAX_CONSECUTIVE_FAILURES
-                        and not successes
-                    ):
-                        # 上游整段不可用：剩下的批次不再逐轮等退避，直接交给调用方记 gap。
-                        retry_chunks.extend(pending[index + 1 :])
-                        pending = retry_chunks
-                        return self._live_screen_batch(
-                            rows,
-                            requested=len(wanted),
-                            empty_codes=empty_codes,
-                            failed_chunks=pending,
-                            as_of_stats=as_of_stats,
-                        )
+            next_pending: list[int] = []
+            for pn, payload in zip(pending, outcomes):
+                if payload is None:
+                    next_pending.append(pn)
                     continue
                 successes += 1
-                consecutive_failures = 0
-                diff = (((payload or {}).get("data") or {}).get("diff")) or []
-                if isinstance(diff, dict):
-                    diff = list(diff.values())
-                returned: set[str] = set()
-                ingested = now_utc()
-                batch_as_of: list[datetime] = []
-                for item in diff:
-                    raw_code = str(item.get("f12") or "").strip()
-                    quote = parse_live_screen_row(item, ingested_at=ingested)
-                    if quote is None:
-                        if raw_code:
-                            empty_codes.append(normalize_code(raw_code))
-                        continue
-                    returned.add(quote.code)
-                    rows[quote.code] = quote
-                    upstream_as_of = _epoch_to_cn(item.get("f124"))
-                    if upstream_as_of is not None:
-                        batch_as_of.append(upstream_as_of)
-                if batch_as_of:
-                    as_of_stats.append(max(batch_as_of))
-                # 成功批次里没返回的代码是退市/停牌（实测 500 只里 6 只），不再重试。
-                missing = [c for c in chunk if c not in returned]
-                if missing:
-                    empty_codes.extend(missing)
-            pending = retry_chunks
-            if not pending:
-                break
+                page_total = self._consume_live_screen_page(
+                    payload,
+                    quotes=quotes,
+                    seen_codes=seen_codes,
+                    empty_codes=empty_codes,
+                    as_of_stats=as_of_stats,
+                )
+                if total is None:
+                    total = page_total
 
-        if not rows and pending:
+            if successes and pending == [1] and total is not None:
+                # 首页拿到 total：把剩余页补进本轮（并发），失败的下轮再重试。
+                pages = -(-total // page_size) if total > 0 else 1
+                if pages > LIVE_SCREEN_MAX_PAGES:
+                    raise DataUnavailable(
+                        f"盘中选股快照分页超过上限（total={total}，page_size={page_size}）"
+                    )
+                rest = list(range(2, pages + 1))
+                outcomes = await asyncio.gather(*(_one(pn) for pn in rest))
+                for pn, payload in zip(rest, outcomes):
+                    if payload is None:
+                        next_pending.append(pn)
+                        continue
+                    successes += 1
+                    self._consume_live_screen_page(
+                        payload,
+                        quotes=quotes,
+                        seen_codes=seen_codes,
+                        empty_codes=empty_codes,
+                        as_of_stats=as_of_stats,
+                    )
+            elif successes and pending == [1] and total is None:
+                # 没有 total 就不知道要翻几页；宁可报 gap，也不静默只交第一页。
+                raise DataUnavailable(
+                    "盘中选股快照首页缺少 total，无法确认全市场分页"
+                )
+
+            if not next_pending:
+                break
+            if attempt > 0 and not successes:
+                # 上游整段不可用：不能再把 60 页 × 155s 全等完，直接交给调用方记 gap。
+                failed_pages.extend(next_pending)
+                break
+            pending = next_pending
+            attempt += 1
+
+        # 全市场不重不漏：没有页级失败时，上游 total 必须与去重后的行数一致。
+        if total is not None and not failed_pages and len(seen_codes) < total:
+            raise DataUnavailable(
+                f"盘中选股快照分页不完整（已取 {len(seen_codes)}/{total}，page_size={page_size}）"
+            )
+
+        if not quotes and failed_pages:
             raise DataUnavailable("盘中选股快照批量取数整批缺失")
+        # 没有页级失败时，requested 里上游确实没返回的代码（已退市/不在 fs 内）
+        # 记 empty_codes；有失败页时无法区分「不在市」与「没取到」，不误报。
+        if not failed_pages:
+            empty_codes.extend(code for code in wanted if code not in seen_codes)
+        # 全市场分页会带回调用方没要的代码，empty_codes 只保留 requested 内的。
+        empty_codes = [code for code in empty_codes if code in wanted_set]
+        rows = {
+            code: quote for code, quote in quotes.items() if code in wanted_set
+        }
         return self._live_screen_batch(
             rows,
             requested=len(wanted),
             empty_codes=empty_codes,
-            failed_chunks=pending,
+            failed_batches=len(failed_pages),
             as_of_stats=as_of_stats,
         )
+
+    def _consume_live_screen_page(
+        self,
+        payload: dict[str, Any],
+        *,
+        quotes: dict[str, LiveScreenQuote],
+        seen_codes: set[str],
+        empty_codes: list[str],
+        as_of_stats: list[datetime],
+    ) -> int | None:
+        """解析一页 `clist/get` 快照，返回上游 `total`（首页用来定页数）。"""
+        data = (payload or {}).get("data") or {}
+        diff = data.get("diff") or []
+        if isinstance(diff, dict):  # 有的接口返回 { "0": {...} }
+            diff = list(diff.values())
+        ingested = now_utc()
+        batch_as_of: list[datetime] = []
+        for item in diff:
+            raw_code = str(item.get("f12") or "").strip()
+            if not raw_code.isdigit() or len(raw_code) > 6:
+                continue
+            seen_codes.add(normalize_code(raw_code))
+            quote = parse_live_screen_row(item, ingested_at=ingested)
+            if quote is None:
+                empty_codes.append(normalize_code(raw_code))
+                continue
+            quotes[quote.code] = quote
+            upstream_as_of = _epoch_to_cn(item.get("f124"))
+            if upstream_as_of is not None:
+                batch_as_of.append(upstream_as_of)
+        if batch_as_of:
+            as_of_stats.append(max(batch_as_of))
+        return _int(data.get("total"))
+
+    async def _fetch_live_screen_page(
+        self, pn: int, page_size: int
+    ) -> dict[str, Any] | None:
+        """`clist/get` 一页全市场快照；失败返回 `None`（由调用方记 failed 页）。"""
+        try:
+            return await self._get_json(
+                f"{self._base}/api/qt/clist/get",
+                {
+                    "pn": str(pn),
+                    "pz": str(page_size),
+                    "po": "0",
+                    "np": "1",
+                    "fltt": "2",
+                    "invt": "2",
+                    # 按代码升序：固定顺序才翻得动页，盘中按涨跌幅排序会跨页漂移。
+                    "fid": "f12",
+                    "fs": ALL_A_SHARE_FS,
+                    "fields": LIVE_SCREEN_FIELDS,
+                },
+                endpoint="clist/get/live-screen",
+            )
+        except DataUnavailable:
+            return None
 
     def _live_screen_batch(
         self,
@@ -821,13 +913,13 @@ class EastmoneyAdapter:
         *,
         requested: int,
         empty_codes: list[str],
-        failed_chunks: list[list[str]],
+        failed_batches: int,
         as_of_stats: list[datetime],
     ) -> LiveScreenQuoteBatch:
         return LiveScreenQuoteBatch(
             rows=tuple(rows.values()),
             requested=requested,
-            failed_batches=len(failed_chunks),
+            failed_batches=failed_batches,
             # 去重：同一代码可能先空壳、后面批次又返回（防御上游乱序）
             empty_codes=tuple(
                 dict.fromkeys(code for code in empty_codes if code not in rows)
@@ -2604,7 +2696,8 @@ def parse_valuation_row(
 def parse_live_screen_row(
     data: dict[str, Any], *, ingested_at: datetime
 ) -> LiveScreenQuote | None:
-    """解析 `ulist.np/get` 的一行盘中选股快照（S1，字段见 `LIVE_SCREEN_FIELDS`）。
+    """解析 `clist/get` / `ulist.np/get` 的一行盘中选股快照（S1，字段见
+    `LIVE_SCREEN_FIELDS`；两个端点字段编号一致）。
 
     口径：
     - `f5` 是**手**，×100 存股；缺了留 `None`（不当 0）；
