@@ -280,9 +280,9 @@ POST /api/v1/admin/auth/login  {username, password}
 
 > **已落地（2026-11-22，基础版）**：`/admin/datasources` 页面 + `GET/PUT /api/v1/admin/datasources*`（`backend/app/system/domain/datasource.py` 注册表、`application/datasources.py` 五个用例、`api/admin_datasource_routes.py`、`frontend/src/pages/admin/AdminDatasourcesPage.tsx`）。
 >
-> - **端点清单是代码注册表**（32 项：21 个 daily + 5 个周期 + 6 个按需，2026-12-12 核），不建表、不加迁移：它描述的是「采集架构里真实存在的端点」，不是运营数据。可调参数（`enabled/interval_seconds/timeout_ms/max_retries/degradation`）才落 `config` 表 `collection.*`，复用配置中心的乐观锁 / 审计 / 回滚。**新增端点只加一条 `EndpointSpec` 就自动出现在页面上**（`ListDatasources` 遍历注册表、`build_item` 给出默认值 / 可编辑项 / 上下限），前端不用改。
+> - **端点清单是代码注册表**（35 项：22 个 daily + 7 个周期 + 6 个按需，2026-12-12 核），不建表、不加迁移：它描述的是「采集架构里真实存在的端点」，不是运营数据。可调参数（`enabled/interval_seconds/timeout_ms/max_retries/degradation`）才落 `config` 表 `collection.*`，复用配置中心的乐观锁 / 审计 / 回滚。**新增端点只加一条 `EndpointSpec` 就自动出现在页面上**（`ListDatasources` 遍历注册表、`build_item` 给出默认值 / 可编辑项 / 上下限），前端不用改。
 > - **时点不可改**：盘后任务时点是交易所规则（涨停池 15:05；龙虎榜盘后当晚陆续发布，17:00 起每 5 分钟轮询到 20:00）与 `collection-schedule.md` 铁律，改动它属于改文档而不是改参数，所以注册表里只暴露为非可调字段。
-> - **暂停 = 跳过**：`DataScheduler` 看 `collection.<端点>.enabled`（启动时灌一次，改配置后立即生效）；未配置时**回退注册表 `EndpointSpec.enabled`**（默认 True，`auction_process` 默认 False = 先 shadow）。env var 对多数采集仍是总闸（env 关掉的任务不会注册，页面显示「未注册」而不是伪造成可跑）；**`auction-process` 例外**：item 497 起没有 env 门，无条件注册、开关只看后台配置，页面打开/暂停即时生效，不需要改 env 重启。
+> - **暂停 = 跳过**：`DataScheduler` 看 `collection.<端点>.enabled`（启动时灌一次，改配置后立即生效）；未配置时**回退注册表 `EndpointSpec.enabled`**（默认 True，`auction_process` 默认 False = 先 shadow）。env var 对多数采集仍是总闸（env 关掉的任务不会注册，页面显示「未注册」而不是伪造成可跑）；**`auction-process`（item 497）、`screen-live`（item 498）、`pulse` / `sector-flow-live` / `sector-flow-recon`（item 499）例外**：都没有 env 门，无条件注册、开关只看后台配置，页面打开/暂停即时生效，不需要改 env 重启。
 > - **健康看板是基础版**：只记「最近一次」result / error / 耗时 / 最近成功（`DataScheduler.health()`，内存级、进程重启归零）。成功率、P95、限流命中率需要全链路打点 + 时序存储，属优化阶段，本轮明确不做。
 > - **探活不写库**：`POST /{id}/probe` 只调一次上游适配器校验连通与格式，返回延迟与样例，落审计（`action=datasource.probe`）但不落业务表、不推进游标；手动触发（`action=datasource.run`）复用调度器同名任务，未到时点直接 409 说明原因。
 > - **页面交互（2026-11-22 反馈修复）**：一行一端点，单元格 nowrap + 溢出省略（`title` 悬浮看全）；点行（或 Enter / Space）开「端点详情」弹窗，展示功能模块 / 数据源 / 时点 / 任务 / 降级链 / 参数三态（生效 · 覆盖 · 默认）/ 最近一次 / 配置键。「功能模块」列取注册表 `kind`（中文端点功能名）；**上游接口 url 注册表没提供**，要展示需在 `EndpointSpec` 补 `url` 字段后由 `build_item` 带出。

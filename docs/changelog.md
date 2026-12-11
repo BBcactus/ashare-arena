@@ -11,6 +11,24 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：剩余三个采集任务 env 门收口（pulse / sector-flow-live / sector-flow-recon，item 499，2026-12-12）
+
+- **背景**：item 497/498 把 `auction_process`、`screen-live` 从 env 硬门迁到 admin「数据接口」页后，item 498 报告里登记还有 3 个采集任务仍是各自的 env 门（`sector-flow-live` / `sector-live` / `pulse`），owner 口径「不要改 env，不方便」——本片一并收掉。
+- **三个 env 门各自怎么解**（`main.py`）：
+  - `pulse`：删 `if settings.pulse_enabled:`，`scheduler.add_interval_job("pulse", settings.pulse_interval_seconds, _pulse)` 无条件注册。
+  - `sector-flow-live`：删 `if settings.sector_live_enabled:`，只留容器守卫 `if marketdata.poll_sector_flow is not None:`（没有资金流 adapter 就没什么可采），开关由 `DataScheduler` 每 tick 读 `collection.sector_flow_live.enabled` 决定。
+  - `sector-flow-recon`：删同一把 `settings.sector_live_enabled`，只留 `if marketdata.reconcile_sector_flow is not None:` 守卫，`add_daily_job("sector-flow-recon", time(15, 45), ...)` 无条件注册。
+- **注册表新增 3 个端点**（`system/domain/datasource.py`）：
+  - `pulse`（`SCHEDULE_INTERVAL`）：`enabled=True`（迁前 env 默认 True、一直在跑，去门若默认关会被静默迁没）、`interval_seconds=300.0`、`min/max=60/3600`（一拍要读持仓风控/涨停/炸板/板块快照，60s 以下会把上游和库打满）、`probe="pool"`、`job_names=("pulse",)`。
+  - `sector_flow_live`（`SCHEDULE_INTERVAL`）：`enabled=True`（同上）、`interval_seconds=120.0`、`min/max=30/3600`（用例内 `max(interval, 30)` 兜底，30s 以下全市场 56 批请求会自激堆积）、`probe="flows"`、`job_names=("sector-flow-live",)`。
+  - `sector_flow_recon`（`_daily`）：`enabled=True`（同上，16:36 清理前一直在写对拍摘要）、`at=15:45`、`at_min=15:40`（上游 `sector-flow` 15:40 才落 `sector_flow_daily`，早于 15:40 会把「还没落库」误判成缺口）、`probe="sector_flow_history"`、`job_names=("sector-flow-recon",)`。
+  - **id 用下划线**（`pulse` / `sector_flow_live` / `sector_flow_recon`），job 名用连字符——与 item 497 同因（配置键正则 `^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+$` 不允许 `-`）。
+- **`core/config.py` 删字段**：删 `pulse_enabled`、`sector_live_enabled`；保留 `pulse_interval_seconds` / `sector_live_interval_seconds` 作注册默认间隔（与 item 497/498 同形：删开关、留默认值）。
+- **`.env.example`**：删 `PULSE_ENABLED`，补 `SECTOR_LIVE_INTERVAL_SECONDS=120` 注释指向 admin 页。
+- **interval 是否纳入**：三个端点本来就已走 `DataScheduler.interval_of` → `CollectionSwitch.job_interval`（item 497 起装配链已是共享的），本片只是补上 `EndpointSpec.interval_seconds` + 上下限，让后台能改；`sector-flow-recon` 是 daily 任务，无 interval，走 `collection.sector_flow_recon.at`（`at_min=15:40`）。
+- **验证**：定向 `pytest tests/test_admin_datasources.py -q` → **36 passed**；新增 3 条用例锁住「三端点存在 + `defaults()["enabled"] is True` + 间隔上下限」「`sector_flow_recon` 是 daily、`at=15:45`、`at_min=15:40`、无 interval」「调度器默认开→关→只开回 pulse 时按 `collection.<id>.enabled` 停手/恢复」（间隔注册成 0，冷却永不到点，跳过的唯一原因只能是开关；真实间隔值由 `defaults()` 断言锁）。`ruff check` 改动文件全绿；`mypy` 改动文件新增行 0 错误；全量 `pytest -m "not env_data"`（`ARENA_TEST_ALLOW_EMPTY_DB=1`）→ **6506 passed, 46 skipped, 32 deselected, 0 failed**；`python scripts/check_docs.py` **0 error 0 warning**；`check_changelog_monotonic` 通过。无新迁移。
+- **剩余 / 风险**：① `PollSectorFlow` 内部的 `_interval`（收尾轮判定）与 `LocalSectorFlowAdapter.max_age_seconds` 仍在容器装配时从 `settings.sector_live_interval_seconds` 取值，后台改间隔后这两处不会热更（只影响「收盘后收尾轮」与「快照过期判定」，不影响主采集节奏）——与 item 498 登记的 `expected_frames` 债同源，留待后续按需接 provider；② 已收盘，三个开关的「关→开」只在调度器层面单测验证，真实盘中出帧要等下一个交易日连续竞价；③ 全仓 grep 已确认 `pulse_enabled` / `sector_live_enabled` 除本片文档的历史说明外无残留引用。
+
 ### ✅ 已落地：竞价/选股采集配置收口债——expected_frames 跟随 admin 间隔 + screen-live 去 env 门（item 498，2026-12-12）
 
 - **背景**：item 497 把 `auction_process` 采集开关迁到 admin「数据接口」页后，登记了两条同类债（读侧期望帧数仍按 env 间隔算、`screen-live` 仍是 env 硬门），owner 拍板一起收。

@@ -182,7 +182,14 @@ def test_registry_covers_every_scheduled_collection() -> None:
     scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
     scheduled = {job.name for job in scheduler._jobs}
     # 采集任务在 main.py 按注册表开关注册（不在 `_build_jobs` 里），照样要后台可管
-    scheduled |= {"quote-snapshot", "news-collect", "auction-process"}
+    scheduled |= {
+        "quote-snapshot",
+        "news-collect",
+        "auction-process",
+        "pulse",
+        "sector-flow-live",
+        "sector-flow-recon",
+    }
 
     missing = [name for name in sorted(scheduled) if endpoint_for_job(name) is None]
     assert missing == [], f"注册表缺少调度任务：{missing}"
@@ -740,6 +747,109 @@ def test_scheduler_runs_screen_live_until_admin_disables_it() -> None:
 
     asyncio.run(_scenario())
     assert calls == ["screen-live"]
+
+
+def test_pulse_and_sector_live_endpoints_default_on_after_env_gate_removed() -> None:
+    """item 499：pulse / sector-flow-live 去掉 env 硬门，默认仍开。
+
+    迁 admin 前两者靠 env 默认 True 一直在跑；去门那一刻如果注册表默认关，
+    盘中巡检与实时资金流会被静默迁没。开关真相只在 `collection.<id>.enabled`。
+    """
+    pulse = endpoint("pulse")
+    assert pulse.job_names == ("pulse",)
+    assert pulse.defaults()["enabled"] is True
+    assert pulse.defaults()["interval_seconds"] == 300.0
+    assert (pulse.min_interval_seconds, pulse.max_interval_seconds) == (60.0, 3_600.0)
+
+    live = endpoint("sector_flow_live")
+    assert live.job_names == ("sector-flow-live",)
+    assert live.defaults()["enabled"] is True
+    assert live.defaults()["interval_seconds"] == 120.0
+    assert (live.min_interval_seconds, live.max_interval_seconds) == (30.0, 3_600.0)
+
+    # 未配置时开关回退注册表默认——写死 True 会让后台的「关」形同虚设
+    switch = CollectionSwitch()
+    assert switch.job_enabled("pulse") is True
+    assert switch.job_enabled("sector-flow-live") is True
+    switch.apply("pulse", {"enabled": False})
+    switch.apply("sector_flow_live", {"enabled": False})
+    assert switch.job_enabled("pulse") is False
+    assert switch.job_enabled("sector-flow-live") is False
+
+    # env 字段已删、main.py 不再读它们：谁把门写回去就该红
+    assert not hasattr(settings, "pulse_enabled")
+    assert not hasattr(settings, "sector_live_enabled")
+    main_source = (Path(__file__).resolve().parents[1] / "app" / "main.py").read_text(
+        encoding="utf-8"
+    )
+    assert "pulse_enabled" not in main_source
+    assert "sector_live_enabled" not in main_source
+
+
+def test_sector_flow_recon_endpoint_defaults_on_and_after_upstream() -> None:
+    """item 499：sector-flow-recon 进注册表，默认开，且不早于上游 15:40。
+
+    它是 daily 任务（没有 interval）；`at_min=15:40` 防止管理员把对拍排到
+    `sector_flow_daily` 落库之前，把「上游当天还没落库」误判成对拍缺口。
+    """
+    spec = endpoint("sector_flow_recon")
+    assert spec.job_names == ("sector-flow-recon",)
+    assert spec.defaults()["enabled"] is True
+    assert spec.at == time(15, 45)
+    assert spec.at_min == time(15, 40)
+    assert "interval_seconds" not in spec.defaults()
+
+    switch = CollectionSwitch()
+    assert switch.job_enabled("sector-flow-recon") is True
+    switch.apply("sector_flow_recon", {"enabled": False})
+    assert switch.job_enabled("sector-flow-recon") is False
+
+
+def test_scheduler_gates_pulse_and_sector_live_by_admin_toggle() -> None:
+    """默认开（等价于迁移前的 env True）；后台关掉后下一个 tick 就停手，开回来再跑。"""
+    switch = CollectionSwitch()
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        is_enabled=switch.job_enabled,
+        interval_of=switch.job_interval,
+    )
+    scheduler._jobs = []
+    calls: list[str] = []
+
+    async def _pulse() -> dict[str, Any]:
+        calls.append("pulse")
+        return {"counts": {}}
+
+    async def _live() -> dict[str, Any]:
+        calls.append("sector-flow-live")
+        return {"boards": 0}
+
+    # 间隔注册成 0：冷却按 monotonic 计时、测试里永远不会「到点」，所以凡是被跳过
+    # 的唯一原因就只能是后台 `collection.<id>.enabled`（真实间隔值由上面两条断言锁）。
+    scheduler.add_interval_job("pulse", 0.0, _pulse)
+    scheduler.add_interval_job("sector-flow-live", 0.0, _live)
+
+    async def _scenario() -> None:
+        # 默认开：一拍两个都跑
+        assert await scheduler.tick(now=_at(10, 0)) == ["pulse", "sector-flow-live"]
+        await asyncio.sleep(0.01)
+        assert sorted(calls) == ["pulse", "sector-flow-live"]
+
+        # 后台把两个都关掉：下一个 tick 立刻停手
+        switch.apply("pulse", {"enabled": False})
+        switch.apply("sector_flow_live", {"enabled": False})
+        assert await scheduler.tick(now=_at(10, 1)) == []
+        await asyncio.sleep(0.01)
+
+        # 只开回 pulse：只有 pulse 跑
+        switch.apply("pulse", {"enabled": True})
+        assert await scheduler.tick(now=_at(10, 2)) == ["pulse"]
+        await asyncio.sleep(0.01)
+
+    asyncio.run(_scenario())
+    assert calls.count("pulse") == 2
+    assert calls.count("sector-flow-live") == 1
 
 
 def test_scheduler_uses_configured_interval() -> None:

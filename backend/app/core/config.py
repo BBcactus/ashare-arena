@@ -170,13 +170,16 @@ class Settings(BaseSettings):
     # 当天打满 4 次仍能手动重跑；false = 当天已达上限时手动触发也返回 409（与自动 gate 一致）。
     # 手动尝试无论真假都计入当天账本（重启恢复的 `attempt_times_since` 不按 trigger 过滤）。
     weekly_manual_bypass_cap: bool = True
-    # 盘中巡检（pulse）：涨停/炸板/板块异动/持仓止损止盈 → 事件
-    pulse_enabled: bool = True
+    # 盘中巡检（pulse）：涨停/炸板/板块异动/持仓止损止盈 → 事件。
+    # **开关与间隔在后台「数据接口」页**（`collection.pulse.enabled` 默认开 /
+    # `interval_seconds` 60–3600），改配置即时生效，不用改 env 重启（item 499）；
+    # 这里只留注册默认间隔。
     pulse_interval_seconds: float = 300.0
     # 板块资金本地实时（Σ成分股个股资金流 → 内存快照 + 逐只快照落 sector_flow_tick）：
     # 盘中 2 分钟一拍（owner 2026-11-27 定，5 → 2），只覆盖 09:30–11:30 / 13:00–15:00 + 15:00 后一轮收尾。
     # 与 pulse 各占自己的 interval job 名（sector-flow-live），互不影响。
-    sector_live_enabled: bool = True
+    # **开关与间隔在后台「数据接口」页**（`collection.sector_flow_live.enabled` 默认开 /
+    # `interval_seconds` 30–3600，item 499）；这里只留注册默认间隔。
     sector_live_interval_seconds: float = 120.0
     # 盘中逐只资金流快照（sector_flow_tick）保留期：2 分钟一拍、一天约 120 拍 ≈ 67 万行，
     # 只服务「当天 + 最近几个交易日」的实时水位与对拍，16:36 清掉更早的

@@ -671,7 +671,7 @@ harness 自带（约 2.6 万 token，含工具 schema）
 1. **情境增量** `situation`：唤醒来源、触发事件、时间、当次授权、行情快照（状态）、记忆索引。
    其中时间/授权/触发事件每轮必发；快照是状态，不做 diff。
 2. **行情流增量** `market_stream`：自上次唤醒以来的行情流条目。来源是 `market.*` 事件 +
-   `agent.proactive_glance`（`pulse_enabled` / `proactive_glance_enabled`，`core/config.py:92-112`），
+   `agent.proactive_glance`（`collection.pulse.enabled` / `proactive_glance_enabled`，`core/config.py:92-112`），
    按时间窗合并。没有越过阈值的条目时，块内写一行「本轮没有越过阈值的行情流」或整块省略。
 3. **事件增量** `event_delta`：自上次唤醒新增条数 + 按域计数（trading 成交/撤单等）+ `event_list` 入口。
    不摊 payload。
@@ -776,7 +776,7 @@ owner 把「快照 diff」列为可能的增量项，结论：**不做**。
   「常驻行情流」缓冲已有落库（`market_intraday` / `sector_flow_tick`），从这里取增量；
   **本片不新建行情流表**。
 - 只报「新越阈值」的条目，不重复快照里的全量状态。
-- 实时行情流关闭（`pulse_enabled=false` 且无 `proactive_glance`）时整块不出现。
+- 实时行情流关闭（`collection.pulse.enabled=false` 且无 `proactive_glance`）时整块不出现。
 - 行情流不等于事件：`market_stream` 是「盘面变化」，`event_delta` 是「事件中枢新增」；
   同一条 `market.watch_hit` 可以在两边都出现一次（一个是行情、一个是事件），但渲染要写清来源。
 

@@ -444,6 +444,25 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         job_names=("sector-flow",),
     ),
     _daily(
+        "sector_flow_recon",
+        "eastmoney",
+        "板块资金流对拍",
+        time(15, 45),
+        "sector_flow_history",
+        capability=DataCapability.SECTOR_FLOW,
+        description="本地 Σ成分股 vs 上游板块资金流逐板块比，结果写 sector_flow_recon（只读不改值）",
+        url="https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
+        # 必须晚于上游 `sector-flow`（15:40 落 sector_flow_daily）；早于 15:40 会把
+        # 「上游当天还没落库」误判成对拍缺口
+        at_min=time(15, 40),
+        job_names=("sector-flow-recon",),
+        note=(
+            "影子对拍：上游 15:40 落库后跑一次，本地收盘值 vs 上游逐板块比，留 5 天；"
+            "默认开（迁 admin 前 env `SECTOR_LIVE_ENABLED=True`），"
+            "在「数据接口」页关掉即时生效，不需要改 env / 重启（item 499）"
+        ),
+    ),
+    _daily(
         "members",
         "eastmoney",
         "板块成分股",
@@ -627,6 +646,51 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         note=(
             "09:15–09:25 竞价过程逐帧采集，只交易时段（窗口闸门在用例内）；"
             "默认关，在「数据接口」页打开即时生效，不需要改 env / 重启"
+        ),
+    ),
+    EndpointSpec(
+        id="pulse",
+        source="eastmoney",
+        kind="盘中巡检（涨停/炸板/板块异动/止损止盈）",
+        description="连续竞价时段每 N 秒扫一遍持仓风控 + 涨停/炸板池 + 板块异动，命中发事件",
+        schedule=SCHEDULE_INTERVAL,
+        probe="pool",
+        capability=DataCapability.QUOTE,
+        url="https://push2ex.eastmoney.com/getTopicZTPool",
+        interval_seconds=300.0,
+        # 一拍要读多个源（持仓风控 / 涨停 / 炸板 / 板块快照），60s 以下会把上游和库
+        # 一起打满；1 小时是「只在整点看一眼」的退让上限
+        min_interval_seconds=60.0,
+        max_interval_seconds=3_600.0,
+        # 默认开：迁 admin 前是 env `PULSE_ENABLED=True` 硬门（一直真在跑），
+        # 收口后默认值必须落在这里，否则去 env 门那一刻巡检会被静默关掉（item 499）。
+        enabled=True,
+        job_names=("pulse",),
+        note=(
+            "只在连续竞价时段真的跑（用例自己跳过）；间隔 60–3600 秒；"
+            "在「数据接口」页关掉即时生效，不需要改 env / 重启"
+        ),
+    ),
+    EndpointSpec(
+        id="sector_flow_live",
+        source="eastmoney",
+        kind="板块资金流本地实时（逐只快照）",
+        description="盘中每 N 秒抓一次全市场个股资金流 → 逐只落 sector_flow_tick + 板块聚合放内存",
+        schedule=SCHEDULE_INTERVAL,
+        probe="flows",
+        capability=DataCapability.SECTOR_FLOW,
+        url="https://push2.eastmoney.com/api/qt/clist/get",
+        interval_seconds=120.0,
+        # 用例内 `max(interval, 30)` 兜底：全市场约 56 批×100 只，30s 以下请求会自激堆积
+        min_interval_seconds=30.0,
+        max_interval_seconds=3_600.0,
+        # 默认开：迁 admin 前是 env `SECTOR_LIVE_ENABLED=True` 硬门（一直真在跑），
+        # 收口后默认值必须落在这里，否则去 env 门那一刻实时资金流会被静默关掉（item 499）。
+        enabled=True,
+        job_names=("sector-flow-live",),
+        note=(
+            "只在连续竞价 09:30–11:30 / 13:00–15:00 + 15:00 后一轮收尾（用例自己跳过）；"
+            "间隔 30–3600 秒；在「数据接口」页关掉即时生效，不需要改 env / 重启"
         ),
     ),
     EndpointSpec(

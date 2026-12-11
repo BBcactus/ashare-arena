@@ -40,7 +40,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
 | 15:35 | `candidate-score` 龙头候选池打分（analysis，读涨停池/情绪/资金流/题材，覆盖写） | `candidates` |
 | 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |
-| 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要） | `sector_flow_recon` |
+| 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要）；开关走 `collection.sector_flow_recon.enabled`（默认开），时点走 `collection.sector_flow_recon.at`（`at_min=15:40`，不能早于上游落库） | `sector_flow_recon` |
 | 16:00（**每周一次，本周未成功时补跑**） | `members` 板块成分股 | `sector_member` |
 | 17:00–20:00（每 5 分钟） | `lhb` 龙虎榜 + 席位 + 派生统计（当天落库即停） | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
 | 20:30 | `candidate-rescore` 候选池龙虎榜重评分（analysis）：**已发布判据 = 存在 primary 行**（与评分侧一致，任意行不算）。当日已发布才覆盖重算；并**补扫最近 3 个已发布 LHB 交易日**（`LHB_BACKFILL_WINDOW_DAYS`，窗口只数有 primary 行的日期，不含当天）——该日已发布、且候选 `scored_at` 早于该日 primary 的 `max(ingested_at)`（= 15:35 首评时榜单还没纳入）才覆盖重算，已纳入过的（fresh）不动；晚到日（如 2026-12-01 的榜 12-02 12:46 才落库）由次日晚间任务自动补分，**今天未发布不挡补扫**。**补扫用该交易日 15:35 计划首评时点的 as-of 概念成分快照**（`LHB_BACKFILL_ANCHOR_TIME`；`sector_member_snapshot` 里 `as_of <= combine_cn(交易日, 15:35)` 的最近一份完整快照；完整性 = 同 kind 下 batch 行 `expected_boards` 一致且板块数 = 该值），以 `concept_as_of` 传给 `RefreshCandidates`——禁止用当前成分倒填历史日（否则跨成分周更会把概念维静默改写）。**稳定锚点：锚点固定为交易日的 15:35，不随候选写库时刻（`scored_at`）漂移，重复补扫幂等**（旧锚点用候选写库时刻，第二次补扫会选到「首评 → 第一次补扫」间新归档的周更快照、再次改写历史日概念维）；`scored_at_before` 只作报告字段、不再参与快照选择，但仍参与新鲜度判据 `scored_at_before >= published_at`。**已登记边界**：首评因停机实际晚于 16:00 的周更快照时，该日仍按 15:35 近似选快照（会选到更早的一份）。**锚点时点与配置需手工同步**：若通过管理端修改 `candidate-score` 时点，需同步调整 `LHB_BACKFILL_ANCHOR_TIME`（当前无自动联动）。逐日 outcome（任务结果的 `days[]`，必带 `scope/outcome/reason/scored_at_before/scored_at_after/lhb_published_at`，重算日另带 `scored/saved`）：`refreshed/landed`（今天已发布重算）、`refreshed/stale`（补扫日晚到重算）、`skipped/unpublished`（无 primary 行，不重写）、`skipped/fresh`（已纳入过）、`skipped/never_scored`（该日从未评分：**保持跳过**——无首评基线，补建等于新建历史候选行（含非概念维的整体口径），避免无基线补建；补建走 data_repair/人工另行处理）、`skipped/no_snapshot`（无该交易日 15:35 计划首评时点前的完整成分快照，不拿当前成分倒填）、`gap/gap`（数据未就绪一行未写，日志点名 gap 文案，不进 `refreshed`）、`error/error`（该日异常按日隔离，`error` 字段带类型与消息，其余日继续、整体 `partial=true`，不阻塞其余日子、不触发整任务 20s 重试）；**全盘失败可见性**：本轮至少尝试一个日、且所有尝试日（`refreshed`/`gap`/`error`）都是 `error` 时，结果加顶层 `failure`——调度器据此把 task_run 记 error 并置 `_done`（不 20s 重跑），混合成功/失败只记 `partial`。更晚到（超出窗口）走人工 `scripts.backfill_candidates_ratio`——**默认当前成分；需要保持原概念维时传 `--concept-as-of <snapshot_date>`**（脚本逐目标日校验快照 `as_of` 不晚于该日 15:35 计划首评时点，未来快照直接拒绝；`system.data_repair` 的 candidates 重算无此参数，仅适合重建派生值） | `candidates` |
@@ -56,7 +56,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 交易日每分钟窗口结束 | `market-minute` 按 Agent 订阅间隔生成，覆盖 09:15–09:25、09:30–11:30、13:00–15:00，按选中的模块共享采集 | `event` / `wake_queue` |
 | 竞价过程 09:15–09:25（交易日，每 `collection.auction_process.interval_seconds` 默认 20s，限 10–300s） | `auction-process` 竞价**逐帧**采集（S2–S3）：闸门放在 `due` 里（`is_open_auction` + 交易日），窗口外连 DB session 都不开。**开关在后台「数据接口」页**（`collection.auction_process.enabled`，默认关 = 先 shadow 观察）：任务**无条件注册**，跑不跑由配置在运行时决定，页面打开/暂停即时生效，不需要改 env、不需要重启（item 497 起；此前是 `AUCTION_PROCESS_ENABLED` env 门 + 关掉不注册）。读侧见 `auction_process_get` / `GET /market/auction/process`，与 09:25 定盘快照 `auction_daily`（`auction_get`）分工 | `auction_frame` |
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
-| 连续竞价每 2 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 逐只快照落库 + 内存聚合） | `sector_flow_tick`（一拍约 5570 行，一天约 67 万行） |
+| 连续竞价每 2 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 逐只快照落库 + 内存聚合）；开关走 `collection.sector_flow_live.enabled`（默认开），间隔走 `collection.sector_flow_live.interval_seconds`（默认 120，30–3600） | `sector_flow_tick`（一拍约 5570 行，一天约 67 万行） |
 | 连续竞价 09:35 后每 3 分钟（09:35–11:30 / 13:00–14:57） | `screen-live` 盘中箱体突破扫描：全市场 `clist` 分页取快照 → 20 根已完成日线现算箱体 → 命中 upsert `screen_live_hit` 并只对新命中发 `market.box_breakout`；开关走 `collection.screen_live.enabled`（默认开），间隔走 `collection.screen_live.interval_seconds`（默认 180，60–600），阈值走 `SCREEN_LIVE_*` env | `screen_live_hit` / `event` |
 
 > **item 243 S5（2026-11-26）**：新增 `agent-context-cleanup`（04:10，排在采集与盘中之前）。它沿用
@@ -87,9 +87,11 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > **item 170（2026-11-24）**：`flows` 的 universe 从「三池 ∪ 持仓」（11-23 实测 199 只）改成**当日 `kline_daily` 全体代码**
 > （实测 5570 只，56 批 × 100，2.8s），否则板块聚合只有 3.5% 的成分股有资金流；盘中另有 `sector-flow-live` 每 2 分钟
 > 抓一次全市场 `f62`（累计主力净额）+ `f6`（成交额）+ `f3`（涨跌）+ `f2`（最新价），只放内存，收盘 15:45 用 `sector-flow-recon` 与上游 `sector_flow_daily`
-> 逐板块对拍并留 5 天记录。三个新任务的开关与间隔：`SECTOR_LIVE_ENABLED`（默认 true）、`SECTOR_LIVE_INTERVAL_SECONDS`
-> （默认 300）；`sector-flow-recon` 随 `SECTOR_LIVE_ENABLED` 一起注册。它们与 `pulse`（默认 300s）各占自己的
-> interval job 名，互不抢占。
+> 逐板块对拍并留 5 天记录。三个新任务（`sector-flow-live` / `sector-flow-recon` / `pulse`）的开关与间隔在后台
+> 「数据接口」页（`collection.<id>.enabled` 默认开 / `interval_seconds`，item 499 起不再走 env 门）：
+> `sector-flow-live` 默认 120s（限 30–3600）、`pulse` 默认 300s（限 60–3600）、`sector-flow-recon` 是 daily 任务
+> （15:45，`at_min=15:40`）。此前是 `SECTOR_LIVE_ENABLED` / `PULSE_ENABLED` env 门，现已删除；页面改开关即时生效，
+> 不需要改 env、不需要重启。它们各占自己的 interval job 名，互不抢占。
 >
 > **item 270（2026-11-27）**：`sector-flow-live` 抓到的逐只值不再只放内存——每次采集（约 5570 只）批量写
 > `sector_flow_tick`（主键 `(captured_at, code)`，同一拍重跑幂等），盘中板块水位 `/market/sector-water` 与
@@ -138,7 +140,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > 10 个交易日没刷新说明任务停了）。
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）、`WEEKLY_MANUAL_BYPASS_CAP`（默认 true；周更任务手动触发的每日上限语义见上）。
-- **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑（**例外：`auction-process`（item 497）与 `screen-live`（item 498）已解耦**——两者都无条件注册，开关只在后台 `collection.auction_process.enabled`（默认关，先 shadow）/ `collection.screen_live.enabled`（默认开，迁前 env 就是 True），改配置即时生效、不用重启；`auction-process` 的读侧 `expected_frames` 也跟随后台间隔算，不再按 env 的 20s）。时点默认值是代码事实（交易所规则 + 文档铁律），但后台页面可通过 `collection.<端点>.at` 在铁律窗口（`at_min`/`at_max`）内调整；数据健康守卫按生效时点判定，不会误报。
+- **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑（**例外：`auction-process`（item 497）、`screen-live`（item 498）、`pulse` / `sector-flow-live` / `sector-flow-recon`（item 499）已解耦**——它们都无条件注册，开关只在后台 `collection.<id>.enabled`（`auction_process` 默认关 = 先 shadow；`screen_live` / `pulse` / `sector_flow_live` / `sector_flow_recon` 默认开，迁前 env 就是 True），改配置即时生效、不用重启；`auction-process` 的读侧 `expected_frames` 也跟随后台间隔算，不再按 env 的 20s）。时点默认值是代码事实（交易所规则 + 文档铁律），但后台页面可通过 `collection.<端点>.at` 在铁律窗口（`at_min`/`at_max`）内调整；数据健康守卫按生效时点判定，不会误报。
 - 状态：`GET /api/v1/system/schedule`（任务表、今日已跑、在跑）；手动补跑 `POST /api/v1/system/schedule/run`。
   启动时 `_ensure_week_history` 完成之前，周更任务在该接口里报 `weekly_history_ready=false`、
   `weekly_attempts=null`、`next_run=null`（页面显示「—」而不是拿空账本算出一个错误时点）；
