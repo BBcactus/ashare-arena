@@ -31,7 +31,7 @@ code_anchor: [docs/collection-schedule.md, docs/pattern-screening.md, docs/event
 | 事实 | 位置 | 对设计的含义 |
 |---|---|---|
 | `DataScheduler` 每 20s 扫任务表，采集并发上限 2；interval 间隔可被数据源页覆盖 | `backend/app/system/application/scheduler.py:313`、`:382`（`add_interval_job`）、`:524-527`（`_effective_interval`）；`backend/app/main.py:399-403` | 新扫描直接挂 interval job，频率不用另造一套配置 |
-| `sector-flow-live` 每 2 分钟全市场 `ulist` 56 批（≈5570 只），只取 `f62/f6/f3/f2`，落 `sector_flow_tick` | `backend/app/marketdata/application/sector_flow_local.py:460`、`eastmoney.py:144`、`models.py:470` | 批量路径已验证；但**它不取 f5/f10**，所以扫描不能只读它（§4.4） |
+| `sector-flow-live` 每 2 分钟全市场 `clist` 分页（≈5570 只），只取 `f62/f6/f3/f2`，落 `sector_flow_tick` | `backend/app/marketdata/application/sector_flow_local.py:460`、`eastmoney.py:144`、`models.py:470` | 批量路径已验证；但**它不取 f5/f10**，所以扫描不能只读它（§4.4） |
 | 竞价探活曾从全市场收窄到 1-2 只，因风控 | `a937c2f7` | 一切新增上游访问必须批量 + 限速 + 可关 |
 | `box_*` 字段已物化 60 个交易日，日任务 15:32；窗口是 `bars[-n-1:-1]`（含 t-1、不含 t） | `backend/app/analysis/domain/indicators.py:15-16`、`:421-429`、`scheduler.py:1173` | 物化行不能直接用于盘中（差一根，§4.1）；但它的**定义**就是 live 侧的唯一口径，S1 用它对拍 |
 | `screen_query` / `/analysis/patterns` 读 `kline_daily` 最大 `trade_date` | `backend/app/analysis/infrastructure/screen_repository.py:274-278`、`pattern_screen.py` | 盘中最大日期 = 上一交易日 → 今日突破必然漏检 |
@@ -169,25 +169,26 @@ HAVING count(*) = 20                                   -- 挡掉上市不足 20 
 **备选（否）**：`fact_indicator_daily(T-1)` + 昨日 `high/low` 合并（本文初稿写法）。21 根窗口、漏报，见上。否决。
 **备选（否）**：把 `box_high_21` 之类的新指标加进 `indicators.py` 物化。要多存一列并多跑一次全量回填，为了 intraday 的一个中间量污染日线口径；等真有必要再说。
 
-### 4.2 今日价量：一次全市场 `ulist` 批量快照
+### 4.2 今日价量：一次全市场 `clist` 分页快照
 
 | 项 | 取值 | 依据 |
 |---|---|---|
-| 上游 | `https://push2.eastmoney.com/api/qt/ulist.np/get` | 与 `sector-flow-live` / `get_valuations` 同一个接口 |
-| 字段 | `f2` 现价、`f3` 涨跌幅%、`f5` 成交量(手)、`f6` 成交额(元)、`f10` 量比、`f12` 代码、`f14` 名称、`f18` 昨收、`f124` 快照时间 | `ULIST_FIELDS`(:115) 已含 f2/f3/f5/f6/f12/f14/f18/f124；`VALUATION_FIELDS`(:129) 已含 f10 |
-| 批大小 | 100 只/批，串行 | `get_market_flow_ticks`(:702-747)、`VALUATION_BATCH_SIZE=100` |
-| 规模 | ≈5570 只 / 56 批 / 约 2.8s（item 170 实测） | `docs/collection-schedule.md` |
-| 单位 | `f5` 手 → **×100 存股**；`f6` 元；`f10` multiple | `eastmoney.py:2172` 注释 |
-| as_of | 每批 `f124` → `timestamptz`；缺失才回落采集时刻，并记 gap | `parse_valuation_row` 同口径 |
-| 重试 | 单批失败 5s/30s/2min 重试（复用 `VALUATION_RETRY_DELAYS=(5,30,120)`）；连续 3 批失败提前收手 | `eastmoney.py:131-135` |
+| 上游 | `https://push2.eastmoney.com/api/qt/clist/get` | S1-fix（2026-12-11）从 `ulist.np/get` 切换：ulist 约 30% 批整段 `Server disconnected`（S0 3 拍 failed_batches 60/60、18/60、17/60，墙钟 35–41s）；clist 是 `sector-flow-live` 每 2 分钟的生产路径 |
+| 筛选 | `fs=ALL_A_SHARE_FS`（沪深主板/创业/科创/北交），`fid=f12`、`po=0`、`ut=PUSH2_UT` | `eastmoney.py` 的 `ALL_A_SHARE_FS` / `PUSH2_UT`，与 sector flow 同口径 |
+| 分页 | `pz=100` 硬上限（`RANKING_PAGE_SIZE=100`）；首页取 `total` 定页数，其余页 8 并发（`LIVE_SCREEN_PAGE_CONCURRENCY=8`）；无失败页时 total 必须与去重行数一致 | 全市场 5932 只 ≈ 60 页 |
+| 字段 | `f2` 现价、`f3` 涨跌幅%、`f5` 成交量(手)、`f6` 成交额(元)、`f10` 量比、`f12` 代码、`f14` 名称、`f18` 昨收、`f124` 快照时间 | clist 同样返回 f18/f124（2026-12-11 实测 100/100 非空） |
+| 规模 | ≈5570 只有价 / 60 页；3 拍实测 0.45–0.48s（并发 8） | 2026-12-11 生产同款 `PinnedNetworkBackend` 实测 |
+| 单位 | `f5` 手 → **×100 存股**；`f6` 元；`f10` multiple | `parse_live_screen_row` |
+| as_of | 逐页 `f124` → `timestamptz`；缺失才回落采集时刻，并记 gap | `parse_valuation_row` 同口径 |
+| 重试 | 页级失败按 `retry_delays`（默认 5s/30s/2min）重试；一轮零成功提前收手；失败页数进 `failed_batches`，整批拿不到抛 `DataUnavailable` | `get_live_screen_quotes` |
 
-**`f5` 结论**：能。`get_quotes → _fetch_quotes_ulist` 用的就是含 f5 的 `ULIST_FIELDS`，只是 `FlowTick` 没要这个字段；我们的新方法在同一请求里把 `f5` 加进字段列表即可，**不新增请求数**。f10 与 f5 是否能在同一字段串里同时返回，S0 用 5 只代码实测确认（预期可以——两者都是 ulist 标准字段）。若极端情况下 f10 不返回：退化为「`f6/f2` 估当日量」，但那会失去时间归一，**不建议**，宁可先不发 C2 条件（把条件降为 C1+C3+…）并明确标 gap。
+**`f5`/`f10` 结论（S0 实测已确认）**：同一 clist 页里同时返回。2026-12-11 生产同款传输实测 100 只抽样（79 只有价）f5/f10 非空率均 100%，`f6/(f5×100×price)` 落在 0.965–1.020，手→股换算正确。**注意**：clist 与 ulist 一样会被「坏 CDN 边缘」断连，生产必须走 `PinnedNetworkBackend`（`container.py` 装配）；`scripts/probe_screen_live.py` 已在 2026-12-11 改为 `install_edge=True`（脚本跑默认 asyncio 循环，socket 补丁生效），裸 DNS 直连的断连不再被误判成端点不可用。
 
 ### 4.3 新适配器与用例形状（不动现有集合）
 
 - `marketdata/domain/models.py`：新增 `LiveScreenQuote`（code/name/price/change_pct/prev_close/volume/amount/volume_ratio/as_of）与 `LiveScreenQuoteBatch`（rows/requested/failed_batches/empty_codes/as_of_stats）——**不改** `ValuationRow` / `FlowTick`。
 - `marketdata/domain/ports.py`：`LiveScreenQuotePort.get_live_screen_quotes(codes) -> LiveScreenQuoteBatch`。
-- `marketdata/infrastructure/eastmoney.py`：`get_live_screen_quotes(codes)`，实现照抄 `get_valuations` 的重试/缺口结构（同一 `_get_json` → 同一 host 令牌桶、同一 `endpoint="ulist.np/get"` 打点）。
+- `marketdata/infrastructure/eastmoney.py`：`get_live_screen_quotes(codes)`，走 `clist/get` 全市场分页（首页 `total` → 其余页 8 并发；页级失败进 `failed_batches`，整批拿不到抛 `DataUnavailable`），复用同一 `_get_json` → 同一 host 令牌桶、同一 `endpoint="clist/get/live-screen"` 打点。
 - `marketdata/application/get_live_screen_quotes.py`：`GetLiveScreenQuotes`（薄封装，返回 batch，不平铺成 `ToolResult`——它是内部用例，不是 MCP 工具）。
 - `analysis/application/scan_live_screen.py`：`ScanLiveScreen` 用例，依赖三个 port：
   - `LiveScreenHistoryPort.load(prev_trade_dates) -> LiveScreenHistory`（codes + `box_high/box_low/box_amp`，实现 `analysis/infrastructure/live_screen_store.py`：一条 `kline_daily` 的 `GROUP BY code` 聚合 + `securities` 补 `name/is_st`，跨域只读用 `table()` 投影，不 import 对端 ORM）；
@@ -410,7 +411,7 @@ screen_live_hit_retention_days: int = 30
 
 ## 9. 风险与未决
 
-1. **ulist 整段断连**（既有注释明确记录）：靠分批重试 + 覆盖率 gap + 整拍跳过兜底；若 S0 失败率高，方案整体推迟（不硬上）。
+1. **东财批量快照整段断连**：ulist 已实测约 30% 批 `Server disconnected`，S1-fix 改用 clist 分页（2026-12-11）；clist 同样依赖「钉边缘」——生产走 `PinnedNetworkBackend`，裸 DNS / 探针直连会整段失败。页级失败进 `failed_batches`，整批拿不到才抛 `DataUnavailable`，由用例记 gap。
 2. **量比在早盘不稳**：09:35 起跑 + 1.5 阈值；S0 记录 09:35/10:00/13:30 三段的命中分布，阈值可能按时段微调（v1 不做分段阈值）。
 3. **箱体振幅阈值与真实分布**：0.25 是先验值，S0 用命中样本校准；改阈值不改代码（env）。
 4. **事件量与唤醒预算**：同一只票每天只发一次，量级应接近 `market.limit_up`；S2 上线后第一周看 `task_run` 命中数与 agent 唤醒数，超预期就把默认 severity 降至 P2（需 owner 决策，改一行映射）。
