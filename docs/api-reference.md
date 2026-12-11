@@ -418,6 +418,23 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 
 > 参数名、算子、单位与空值语义见 [mcp-tools](mcp-tools.md) §三之八；`ratio` 一律小数（`0.05` = 5%），字段为 `null` 时任何条件都不命中并记进 `items[].missing`。错误码统一 `screen.*`（HTTP 422，走 `data.code`）。MCP 的 `screen_query`/`screen_explain`/`screen_fields` 只转这三个端点。
 
+### 盘中选股（analysis，只读，S3）
+
+盘中每 3 秒扫一次的**实时快照**，与上面 `screen_query` 的盘后日线口径不同（见 [pattern-screening](pattern-screening.md) §盘中 vs 盘后口径）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/analysis/screen/live?trade_date=&pattern=box_breakout_20&limit=200` | 盘中箱体突破命中。`pattern` 目前只有 `box_breakout_20`（未知值 422 `analysis.invalid_argument`）；`trade_date` 缺省取该形态**最近一个有命中的交易日**（非交易日 / 今日未扫描都回退到它，不会返回空列表冒充「今天没突破」）；`limit` 默认 200、上限 200 |
+
+> 返回 `{trade_date, pattern, as_of, hits[], coverage{requested,history_short,failed_batches,price_missing}}`。
+> `trade_date` / `as_of` 在完全没有扫描记录时为 `null`；`as_of` 是这一拍**行情快照**的时间（不是 `now()`，
+> 也不是交易日），`hits[].as_of` 同理。`hits[]` 每条含 `code/name/price/change_pct/volume_ratio/volume/amount/box_high/box_low/box_amp/break_pct/is_st/first_seen_at/last_seen_at/hit_count/max_break_pct/max_volume_ratio`，
+> 数值字段落 JSON 字符串（`ratio` 小数：`break_pct=0.05` 表示突破 5%）；`volume` 单位是**股**。
+> `coverage` 四个计数来自该日 `screen-live` 任务的执行结果，**缺数据不当 0**（没采到给 `null`）：
+> `history_short`（20 日不足 20 根被跳过）、`failed_batches`（行情批次失败）、`price_missing`（现价缺失/停牌）。
+> 数据源是 `screen_live_hit` 表（只读，保留 30 天）。**没有对应 MCP 工具**——agent 由 `market.box_breakout`
+> 事件唤醒，查历史走 `screen_query`。
+
 ### 一句话选股（screen requests，用户侧发起 + agent 侧回调）
 
 用户说一句人话 → 选一个**已绑定 agent** → 平台发事件 `human.screen_request` → agent 解析成 DSL 回填 →

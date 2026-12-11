@@ -292,6 +292,10 @@ CREATE INDEX ix_screen_live_hit_board
 - MCP：**v1 不加工具**。agent 已被事件唤醒，需要历史时 `screen_query` 能查昨日定格；新增 MCP 工具要同步 `docs/mcp-tools.md` 的工具总数门禁，等真实需求再加（写进 roadmap 缺口，不口头承诺）。
 - 前端：选股页加「今日盘中突破」视图（shadcn Table + Badge，不写说明书式小字），列：代码/名称/现价/涨跌幅/量比/箱体上沿/突破幅度/首见时间/命中次数。
 
+**S3 落地（2026-12-11）**：读用例 `GetLiveScreenHits`（`analysis/application/get_live_screen_hits.py`）+ `SqlLiveScreenStore.latest_hit_date/list_hits/scan_coverage` + `LiveScreenView/LiveScreenCoverage`（domain）+ 路由 `GET /analysis/screen/live`；前端 `LiveBreakoutTab`（`/watchlist` 第四 tab「盘中突破」）+ `lib/live-screen-queries.ts`。`coverage` 四字段取自 `task_run`（`task_name='screen-live'`）最近一次 `ok` 执行的 `result.coverage`，没采到给 `null` 不填 0。
+
+**后续缺口（不实现）**：MCP `screen_live_get` —— 查「某交易日盘中谁突破过」。v1 不加：agent 已被 `market.box_breakout` 唤醒拿到清单，历史回查用 `screen_query` 的日线重算即可。等出现「agent 需要主动回查盘中快照」的真实需求再加，届时同步 `docs/mcp-tools.md` 工具总数门禁。
+
 ---
 
 ## 6. 决策 4：频率与节流

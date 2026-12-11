@@ -2,9 +2,9 @@
 title: 选股形态筛选
 aliases: [Pattern Screening, 形态筛选, 选股条件, 技术选股]
 status: stable
-updated: 2026-11-24
+updated: 2026-12-11
 tags: [doc/reference, domain/analysis]
-code_anchor: [backend/app/analysis/domain/patterns.py, backend/app/analysis/application/pattern_screen.py, backend/app/analysis/infrastructure/pattern_repository.py, backend/app/analysis/api/routes.py]
+code_anchor: [backend/app/analysis/domain/patterns.py, backend/app/analysis/domain/live_screen.py, backend/app/analysis/application/pattern_screen.py, backend/app/analysis/application/get_live_screen_hits.py, backend/app/analysis/infrastructure/pattern_repository.py, backend/app/analysis/infrastructure/live_screen_store.py, backend/app/analysis/api/routes.py]
 ---
 
 # 选股形态筛选（analysis，只读）
@@ -195,3 +195,35 @@ ASGI 端到端（含 FastAPI 校验、分页与 JSON 序列化）0.80–2.62s；
   `min_limit_days=2`；不要新增同义条件名。
 - **性能**：全市场窗口装内存适合按需筛选；批量历史扫描应下沉 SQL/列存，不能靠调大
   `page_size` 或窗口硬扛。
+
+## 9. 盘中 vs 盘后口径
+
+同一个「箱体突破」形态，有两条互不替代的读路径。**它们的数据源、时间语义和用途都不同，
+不要互相串用**：
+
+| | 盘后（本文 §2–§7） | 盘中（S3，`live-market-screen`） |
+|---|---|---|
+| 入口 | `GET /analysis/patterns`、`POST /analysis/screen/query` | `GET /analysis/screen/live` |
+| 数据源 | `kline_daily` 不复权日线（当日 15:30 定格） | `screen_live_hit`（每 3 秒一拍写下的快照） |
+| 时间语义 | `as_of` = 所筛交易日的 15:30 | `as_of` = **这一拍行情**的时刻（09:35 起） |
+| 交易日 | 缺省取库内最新日线日 | 缺省取该形态最近一个有命中的交易日 |
+| 价格 | 收盘价 | 扫描时的现价（盘中会变） |
+| 「突破」判定 | 条件谓词（`volume_breakout` 等）按日线组合 | `box_breakout_20`：20 日箱体上沿 + 量比门槛，逐拍判定 |
+| 用途 | 复盘、历史筛选、回测 | 唤醒 agent 看当天谁刚突破 |
+
+关键差异：
+
+1. **盘中命中是「事件」不是「状态」**。`screen_live_hit` 一行记录的是「这只票在这一拍
+   突破了」，`hit_count` 是当天被扫到几次、`first_seen_at`/`last_seen_at` 是首末次。
+   盘后 `screen_query` 返回的是「这个交易日的日线满不满足条件」。两者对同一只票可能
+   一天内先命中、收盘又跌回箱体——那时盘中视图有它、盘后视图没有，这是对的。
+2. **盘中不完整，必须带覆盖率**。实时快照会因停牌、行情批次失败、次新不足 20 日而
+   **跳过**某些票，所以 `screen_live_hit` 的「没出现」不等于「没突破」。读接口返回的
+   `coverage{requested,history_short,failed_batches,price_missing}` 就是这份缺口的
+   显式记录，**缺数据不当 0**（[time-semantics](time-semantics.md) §三对齐）。
+3. **盘中不重算历史**。S1 采集回填的是 `screen_live_hit` 的**当天**滚动快照，保留 30 天；
+   要查更早的交易日，用盘后 `screen_query` 的日线重算，不要指望 `screen/live` 给历史。
+4. **不给 MCP 工具**。agent 已经被 `market.box_breakout` 事件唤醒并拿到命中清单，
+   再开一个 `screen_live_get` 只是把同一份数据重复暴露；**后续缺口**：若将来需要
+   agent 主动回查「某天盘中谁突破了」，再评估加 `screen_live_get`（见
+   [live-market-screen](design/live-market-screen.md) §5.4 缺口表）。

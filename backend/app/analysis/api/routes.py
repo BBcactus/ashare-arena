@@ -3,8 +3,10 @@
 `/api/v1/analysis/candidates` 是打分结果的唯一出口：agent 研判、前端展示都读它，
 不在这里重算（重算走 `RefreshCandidates` 用例，盘后由调度/手动触发）。
 
-`/screen/*` 是 S3 选股引擎的 REST 出口；agent 侧 MCP 工具只转这三个端点，
+`/screen/*` 是选股引擎的 REST 出口；agent 侧 MCP 工具只转其中三个端点，
 不直连数据库（见 docs/design/stock-screener-design.md §2.2）。
+另有一个**盘中**读端点 `GET /screen/live`（S3，`docs/design/live-market-screen.md §5.4`），
+只读 `screen_live_hit`，不对应 MCP 工具。
 """
 from __future__ import annotations
 
@@ -13,6 +15,12 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Body, Depends, Path, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analysis.application.get_live_screen_hits import (
+    DEFAULT_LIMIT,
+    DEFAULT_PATTERN,
+    MAX_LIMIT,
+    GetLiveScreenHits,
+)
 from app.analysis.application.pattern_screen import (
     ScreenPatterns,
     ScreenRequest,
@@ -23,6 +31,7 @@ from app.analysis.application.scoring import (
 )
 from app.analysis.application.screen_query import ScreenQuery, fields_catalog
 from app.analysis.domain.patterns import PatternOptions
+from app.analysis.infrastructure.live_screen_store import SqlLiveScreenStore
 from app.analysis.infrastructure.pattern_repository import SqlPatternMarket
 from app.analysis.infrastructure.repository import SqlCandidateRepository
 from app.analysis.infrastructure.screen_repository import SqlScreenMarket
@@ -64,6 +73,11 @@ _CategoryQuery = Annotated[
     str | None, Query(pattern="^(quote|flow|valuation|sector|profile)$")
 ]
 _PhaseQuery = Annotated[str | None, Query(pattern="^(P0|P1|P2)$")]
+_LivePatternQuery = Annotated[
+    str,
+    Query(description="盘中形态名，目前只有 box_breakout_20"),
+]
+_LiveLimitQuery = Annotated[int, Query(ge=1, le=MAX_LIMIT)]
 
 
 def _repository(session: AsyncSession) -> SqlCandidateRepository:
@@ -178,4 +192,26 @@ async def screen_fields(
     构造查询前先读它，不要凭记忆猜字段名；`ratio` 一律小数（0.05 = 5%）。
     """
     result = fields_catalog(category=category, phase=phase)
+    return api_ok(result.to_dict())
+
+
+@router.get("/screen/live")
+async def screen_live(
+    session: _SessionDep,
+    trade_date: _DateQuery = None,
+    pattern: _LivePatternQuery = DEFAULT_PATTERN,
+    limit: _LiveLimitQuery = DEFAULT_LIMIT,
+):
+    """今日盘中箱体突破命中（S2 扫描落库的实时快照，非盘后定格）。
+
+    `trade_date` 缺省取该形态最近一个扫描日（非交易日 / 盘中首拍前回退上一扫描日）。
+    `hits[]` 是命中行的最近一拍快照；`coverage` 是那拍扫描的覆盖率（缺口计数，
+    不是命中数），拿不到时为 `null`，不当 0。口径见 `docs/pattern-screening.md`
+    的「盘中 vs 盘后」一节。
+    """
+    result = await GetLiveScreenHits(SqlLiveScreenStore(session)).execute(
+        trade_date=trade_date,
+        pattern=pattern,
+        limit=limit,
+    )
     return api_ok(result.to_dict())

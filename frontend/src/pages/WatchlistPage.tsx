@@ -12,6 +12,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AddWatchForm } from "@/components/watchlist/add-watch-form";
 import { WatchTable } from "@/components/watchlist/watch-table";
 import { ScreenTab } from "@/components/screen/screen-tab";
+import { LiveBreakoutTab } from "@/components/screen/live-breakout-tab";
 import { ErrorState } from "@/components/market/data-state";
 import { useMyWatchlist, useWatchQuotes } from "@/lib/agent-queries";
 import { useMyAgents } from "@/lib/user-queries";
@@ -49,10 +50,19 @@ export function WatchlistPage() {
     <div className="space-y-4">
       <PageHeader title="自选" />
       <Tabs defaultValue="watch" className="space-y-4">
-        <TabsList className="grid w-full grid-cols-3">
-          <TabsTrigger value="watch">自选</TabsTrigger>
-          <TabsTrigger value="ask">一句话选股</TabsTrigger>
-          <TabsTrigger value="manual">指标选股</TabsTrigger>
+        <TabsList className="grid w-full grid-cols-4">
+          <TabsTrigger className="px-2 text-xs sm:px-3 sm:text-sm" value="watch">
+            自选
+          </TabsTrigger>
+          <TabsTrigger className="px-2 text-xs sm:px-3 sm:text-sm" value="ask">
+            一句话选股
+          </TabsTrigger>
+          <TabsTrigger className="px-2 text-xs sm:px-3 sm:text-sm" value="manual">
+            指标选股
+          </TabsTrigger>
+          <TabsTrigger className="px-2 text-xs sm:px-3 sm:text-sm" value="live">
+            盘中突破
+          </TabsTrigger>
         </TabsList>
         <TabsContent value="watch">
           <Card>
@@ -111,6 +121,9 @@ export function WatchlistPage() {
         </TabsContent>
         <TabsContent value="manual">
           <ScreenTab mode="manual" agents={agents} />
+        </TabsContent>
+        <TabsContent value="live">
+          <LiveBreakoutTab />
         </TabsContent>
       </Tabs>
     </div>

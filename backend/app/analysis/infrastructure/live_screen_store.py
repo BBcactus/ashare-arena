@@ -20,11 +20,12 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
 from sqlalchemy import Boolean, Date, Integer, column, delete, func, select, table
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.domain.live_screen import (
+    LiveScreenCoverage,
     LiveScreenHistory,
     LiveScreenHistoryRow,
     LiveScreenHit,
@@ -71,11 +72,27 @@ _SCREEN_LIVE_HIT = table(
     column("ingested_at", TZ),
     column("event_published_at", TZ),
 )
+#: 跨域只读投影：`task_run` 归 system 域，S3 读路径只取 `result.coverage` 与本域
+#: 「哪一天扫过」的事实。不 import 对方 ORM（见 `tests/test_analysis_import_hygiene.py`）。
+_TASK_RUN = table(
+    "task_run",
+    column("task_name", TEXT),
+    column("status", TEXT),
+    column("started_at", TZ),
+    column("result", JSONB),
+    # 测试/运维补数据时用得到（`trigger` 是 NOT NULL 且无 server default）。
+    column("trigger", TEXT),
+)
 
 #: 箱体窗口固定 20 根已完成日线（`box_high_20` 的定义，见 indicators.py）。
 BOX_BARS = 20
 #: 与 `fact_indicator_daily.box_amp_20` 的 `numeric(14,6)` 精度对齐：对拍时可比。
 _BOX_AMP_QUANT = Decimal("0.000001")
+#: 扫描任务的调度名（`main._scan_live_screen` 的 `add_interval_job` 名）。覆盖率只从
+#: 该任务的 `task_run.result.coverage` 读——`screen_live_hit` 本身不存覆盖率。
+TASK_NAME = "screen-live"
+#: 报告日按北京时间切（`started_at` 存 UTC 的 timestamptz）。
+_CN_TZ_NAME = "Asia/Shanghai"
 
 
 class SqlLiveScreenStore:
@@ -90,6 +107,61 @@ class SqlLiveScreenStore:
             select(func.max(_KLINE.c.trade_date))
         )
         return cast("date | None", latest)
+
+    async def latest_hit_date(self, pattern: str) -> date | None:
+        """该形态最近一个「有命中落库」的交易日（S3 默认日回退用）。
+
+        为什么不用「今天」或日历上一交易日：非交易日、盘中首拍之前（09:35 前）都
+        没有当日数据，回退到最近一个扫描日才能让「今日盘中突破」视图不空转。
+        当日扫过但 0 命中是唯一例外——那时退到上一扫描日，属于可接受的取舍。
+        """
+        latest = await self._session.scalar(
+            select(func.max(_SCREEN_LIVE_HIT.c.trade_date)).where(
+                _SCREEN_LIVE_HIT.c.pattern == pattern
+            )
+        )
+        return cast("date | None", latest)
+
+    async def list_hits(
+        self, trade_date: date, pattern: str, *, limit: int = 200
+    ) -> list[LiveScreenHit]:
+        """某日某形态的命中行；`first_seen_at DESC` 与 `ix_screen_live_hit_board` 同序。"""
+        rows = (
+            await self._session.execute(
+                select(_SCREEN_LIVE_HIT)
+                .where(
+                    _SCREEN_LIVE_HIT.c.trade_date == trade_date,
+                    _SCREEN_LIVE_HIT.c.pattern == pattern,
+                )
+                .order_by(
+                    _SCREEN_LIVE_HIT.c.first_seen_at.desc(),
+                    _SCREEN_LIVE_HIT.c.code,
+                )
+                .limit(limit)
+            )
+        ).mappings()
+        return [_hit_from_mapping(dict(row)) for row in rows]
+
+    async def scan_coverage(self, trade_date: date) -> LiveScreenCoverage | None:
+        """该交易日最近一次成功扫描的覆盖率；没有任务行 / 结果里没 coverage 时返回 None。
+
+        `task_name` 固定 `screen-live`（一个任务扫全部形态），所以不按 `pattern` 过滤。
+        任务行可能被清理，缺了就返回 None，不拿 0 冒充。
+        """
+        cn_date = func.timezone(
+            _CN_TZ_NAME, _TASK_RUN.c.started_at
+        ).cast(Date)
+        result = await self._session.scalar(
+            select(_TASK_RUN.c.result)
+            .where(
+                _TASK_RUN.c.task_name == TASK_NAME,
+                _TASK_RUN.c.status == "ok",
+                cn_date == trade_date,
+            )
+            .order_by(_TASK_RUN.c.started_at.desc())
+            .limit(1)
+        )
+        return _coverage_from_result(result)
 
     async def load(self, prev_trade_dates: Sequence[date]) -> LiveScreenHistory:
         """按 20 个已完成交易日算箱体；窗口不足 20 天是调用方 bug，直接拒绝。
@@ -281,6 +353,32 @@ class SqlLiveScreenStore:
             ),
         )
         return int(result.rowcount or 0)
+
+
+def _coverage_from_result(result: object) -> LiveScreenCoverage | None:
+    """从 `task_run.result` 里挑出 `coverage` 的四个字段（S2 写入的是 `ScanCoverage.to_payload()`）。
+
+    任务行清理 / 旧版本没写 coverage 时返回 None；字段缺失或类型不对也置 None，
+    **不**把「没采到」当 0。
+    """
+    if not isinstance(result, dict):
+        return None
+    coverage = result.get("coverage")
+    if not isinstance(coverage, dict):
+        return None
+
+    def _count(key: str) -> int | None:
+        value = coverage.get(key)
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return None
+        return int(value)
+
+    return LiveScreenCoverage(
+        requested=_count("requested"),
+        history_short=_count("history_short"),
+        failed_batches=_count("failed_batches"),
+        price_missing=_count("price_missing"),
+    )
 
 
 def _hit_from_mapping(row: Mapping[str, object]) -> LiveScreenHit:
