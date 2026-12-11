@@ -10,6 +10,15 @@
 
 场景二（验资后被抽干）：验资通过、扣费成功后本金池已不够注资 → 注资失败。修复后
 报名费按业务键原路退回（净额幂等），没有报名、没有本金滞留；补足池子后重试成功。
+
+场景三（评审 P2-D，**本 PR 的关键补全**）：扣费 + 注资都成功、`create_entry` 失败
+（崩溃窗口）。账户与注资留在原地等重试（`uq_capital_account_contest_agent` 只允许
+(contest, agent) 一行，归档就再也建不出来），报名费退回。重试必须**只补报名费**：
+验资若再按「初始资金 + 报名费」整笔要求，池子就不够，10 万本金永久滞留。
+
+场景四（评审 P2-A 配套）：运维用 `--apply-no-entry` 显式收口了那个崩溃窗口账户，
+agent 之后再重试——唯一索引含已归档行，建不出第二个账户，应该是
+`409 contest.account_archived`，不是原始 `IntegrityError`（500）。
 """
 
 from __future__ import annotations
@@ -71,6 +80,20 @@ class _PoolDrainedAfterCheck(TradingAccountAdapter):
 
     async def ensure_pool_funds(self, principal_id, required, **kwargs) -> None:
         return None
+
+
+class _EntryWriteFailsOnce(SqlContestRepository):
+    """首次 `create_entry` 抛错（模拟 entry 写库失败/进程崩溃窗口）。"""
+
+    def __init__(self, session) -> None:
+        super().__init__(session)
+        self.fail_next = True
+
+    async def create_entry(self, entry):
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("模拟 entry 写入失败")
+        return await super().create_entry(entry)
 
 
 async def _accounts(
@@ -177,6 +200,90 @@ async def test_join_topup_failure_refunds_fee_and_keeps_no_capital() -> None:
         )
         kinds = [row[0] for row in await _transfers(seeded.owner_principal_id)]
         assert kinds == ["fee", "refund", "fee", "allocate"]
+    finally:
+        await _drop([contest_id], None)
+        await _drop([], seeded)
+
+
+async def test_join_retry_after_entry_write_failure_needs_only_the_fee() -> None:
+    """崩溃窗口后重试只补报名费，本金不再要求第二份（评审 P2-D）。
+
+    池子恰好 = 初始资金 + 报名费：第一次报名注资 10 万后池子只剩报名费，entry 写
+    失败、报名费退回。验资若仍按整笔要求（10.2 万），重试必然 insufficient——账户
+    又不能归档（唯一索引），10 万就永远锁在没有报名的比赛账户里。
+    """
+    seeded = await _seed_agent(pool_available=POOL)
+    contest_id = await _create_contest(started=False)
+    try:
+        with pytest.raises(RuntimeError, match="模拟 entry 写入失败"):
+            async with session_scope() as session:
+                await JoinContest(
+                    _EntryWriteFailsOnce(session), SqlAgentDirectory(), _trading()
+                ).execute(contest_id=contest_id, agent_id=seeded.agent_id)
+
+        # 崩溃窗口形态：账户已注资、没有报名、报名费已按业务键退回
+        assert await _entry(contest_id) is None
+        accounts = await _accounts(contest_id)
+        assert len(accounts) == 1
+        account_id, initial_capital, cash, archived_at = accounts[0]
+        assert (initial_capital, cash) == (INITIAL, INITIAL)
+        assert archived_at is None
+        assert await _pool_state(seeded.owner_principal_id) == (POOL, FEE)
+        kinds = [row[0] for row in await _transfers(seeded.owner_principal_id)]
+        assert kinds == ["fee", "allocate", "refund"]
+
+        # 重试：可用只剩报名费；真库重试验资只补差额，注资按业务键命中幂等
+        joined = await _join(contest_id, seeded.agent_id, _trading())
+        assert joined["status"] == "active"
+        assert joined["account_id"] == account_id
+        accounts = await _accounts(contest_id)
+        assert len(accounts) == 1  # 复用同一行，不撞 uq_capital_account_contest_agent
+        _, initial_capital, cash, _ = accounts[0]
+        assert (initial_capital, cash) == (INITIAL, INITIAL)
+        assert await _pool_state(seeded.owner_principal_id) == (
+            POOL - FEE,
+            Decimal("0.00"),
+        )
+        # 没有第二条 allocate：注资按 dedupe_key 命中，钱只动过一次
+        kinds = [row[0] for row in await _transfers(seeded.owner_principal_id)]
+        assert kinds == ["fee", "allocate", "refund", "fee"]
+    finally:
+        await _drop([contest_id], None)
+        await _drop([], seeded)
+
+
+async def test_join_after_operator_archived_retry_account_is_clean_conflict() -> None:
+    """`--apply-no-entry` 收口后再重试：409 `contest.account_archived`，不是 500（评审 P2-A）。
+
+    这个场景是运维显式选择了「该 agent 不会再报名」的代价，但代价应该是可解释的领域冲突：
+    唯一索引 `uq_capital_account_contest_agent` 含已归档行，(contest, agent) 再也建不出
+    第二个比赛账户，adapter 把 IntegrityError 翻成稳定错误码。
+    """
+    seeded = await _seed_agent(pool_available=POOL)
+    contest_id = await _create_contest(started=False)
+    try:
+        with pytest.raises(RuntimeError, match="模拟 entry 写入失败"):
+            async with session_scope() as session:
+                await JoinContest(
+                    _EntryWriteFailsOnce(session), SqlAgentDirectory(), _trading()
+                ).execute(contest_id=contest_id, agent_id=seeded.agent_id)
+        account_id = (await _accounts(contest_id))[0][0]
+
+        # 运维显式收口（脚本 --apply-no-entry 走的就是 release_contest_account）
+        released = await _trading().release_contest_account(
+            account_id,
+            note=f"reconcile:contest:{contest_id}:release",
+            dedupe_prefix=f"reconcile:contest:{contest_id}:{seeded.agent_id}",
+        )
+        assert released is not None
+        pool_after_archive = await _pool_state(seeded.owner_principal_id)
+
+        with pytest.raises(Conflict) as caught:
+            await _join(contest_id, seeded.agent_id, _trading())
+        assert caught.value.code == "contest.account_archived"
+        # 失败的重试不动钱：报名费扣了又按业务键退回，池子回到收口后的状态
+        assert await _pool_state(seeded.owner_principal_id) == pool_after_archive
+        assert await _entry(contest_id) is None
     finally:
         await _drop([contest_id], None)
         await _drop([], seeded)

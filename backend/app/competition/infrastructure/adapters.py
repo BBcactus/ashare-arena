@@ -133,23 +133,37 @@ class TradingAccountAdapter:
                     await self._ensure_binding(repo, existing.id, agent_id)
                     await repo.commit()
                     return existing.id
-                account = await repo.add_account(
-                    Account(
-                        id=None,
-                        principal_id=principal_id,
-                        initial_capital=initial_capital,
-                        cash=initial_capital,
-                        # 比赛资金只在赛内流转：可提现恒 0
-                        withdrawable_cash=Decimal("0.00"),
-                        source="contest",
-                        contest_id=contest_id,
-                        owner_agent_id=agent_id,
-                        name=await self._contest_account_name(repo, contest_id, agent_id, name),
-                        rules=build_account_rules(explicit=rules_spec),
+                try:
+                    account = await repo.add_account(
+                        Account(
+                            id=None,
+                            principal_id=principal_id,
+                            initial_capital=initial_capital,
+                            cash=initial_capital,
+                            # 比赛资金只在赛内流转：可提现恒 0
+                            withdrawable_cash=Decimal("0.00"),
+                            source="contest",
+                            contest_id=contest_id,
+                            owner_agent_id=agent_id,
+                            name=await self._contest_account_name(
+                                repo, contest_id, agent_id, name
+                            ),
+                            rules=build_account_rules(explicit=rules_spec),
+                        )
                     )
-                )
-                await self._ensure_binding(repo, account.id, agent_id)
-                await repo.commit()
+                    await self._ensure_binding(repo, account.id, agent_id)
+                    await repo.commit()
+                except IntegrityError as exc:
+                    # `uq_capital_account_contest_agent` 含已归档行：该 (contest, agent)
+                    # 唯一一行比赛账户已被收口（运维 --apply-no-entry / 退赛后想重报同一场）。
+                    # 这不是并发重试能解决的，转成稳定的领域冲突，别把 500 抛给调用方。
+                    await repo.rollback()
+                    if "uq_capital_account_contest_agent" in str(exc.orig):
+                        raise Conflict(
+                            "该 agent 在本场的比赛账户已归档，无法重新报名本场",
+                            code="contest.account_archived",
+                        ) from exc
+                    raise
                 if account.id is None:  # pragma: no cover - add_account 必回填主键
                     raise RuntimeError("账户创建失败")
                 return account.id
@@ -192,32 +206,107 @@ class TradingAccountAdapter:
         breakdown: str = "",
         initial_capital: Decimal | None = None,
         entry_fee: Decimal | None = None,
+        contest_id: int | None = None,
+        agent_id: UUID | None = None,
     ) -> None:
         """报名验资：本金池要同时覆盖「初始资金 + 报名费」。
 
         `breakdown` 只影响给人看的提示（例如「初始资金 100000.00 + 报名费
         2000.00」）；`initial_capital` / `entry_fee` 同时进 `detail`，前端和
         agent 不用自己拆 `required`。
+
+        带 `contest_id` + `agent_id` 时按**重试**口径验资（评审 P2-D）：已经注进
+        本场比赛账户的本金与已经净扣的报名费不再要求用户重复出资。判据用流水
+        而不是账户余额——后续 `allocate_capital` / `charge_pool_fee` 的幂等都按
+        同一业务键命中，验资要和它们看到同一份事实；同一 (contest, agent) 的并发
+        报名由调用方持有的赛事行锁串行化（`get_contest_for_update`）。
         """
         async with trading_repo_scope() as repo:
             pool = await EnsureUserCapital(repo).execute(principal_id)
-            if pool.available_capital < required:
+            needed = required
+            funded = ZERO
+            fee_paid = ZERO
+            if (
+                contest_id is not None
+                and agent_id is not None
+                and initial_capital is not None
+            ):
+                funded, fee_paid = await self._contest_retry_credit(
+                    repo,
+                    principal_id,
+                    contest_id=contest_id,
+                    agent_id=agent_id,
+                    initial_capital=initial_capital,
+                    entry_fee=entry_fee or ZERO,
+                )
+                needed = max(ZERO, initial_capital - funded) + max(
+                    ZERO, (entry_fee or ZERO) - fee_paid
+                )
+            if pool.available_capital < needed:
                 parts = breakdown or "初始资金 + 报名费"
+                if needed != required:
+                    parts = f"重试补差（已注资 {funded}、已扣报名费 {fee_paid}）：{parts}"
                 detail: dict[str, Any] = {
                     "available_capital": str(pool.available_capital),
-                    "required": str(required),
+                    "required": str(needed),
                 }
                 if initial_capital is not None:
                     detail["initial_capital"] = str(initial_capital)
                 if entry_fee is not None:
                     detail["entry_fee"] = str(entry_fee)
+                if funded > 0:
+                    detail["already_funded"] = str(funded)
+                if fee_paid > 0:
+                    detail["fee_paid"] = str(fee_paid)
                 raise Conflict(
                     f"本金池可用 {pool.available_capital}，不足以覆盖报名所需 "
-                    f"{required}（{parts}）",
+                    f"{needed}（{parts}）",
                     code="contest.insufficient_funds",
                     detail=detail,
                 )
             await repo.commit()
+
+    @staticmethod
+    async def _contest_retry_credit(
+        repo,
+        principal_id: UUID,
+        *,
+        contest_id: int,
+        agent_id: UUID,
+        initial_capital: Decimal,
+        entry_fee: Decimal,
+    ) -> tuple[Decimal, Decimal]:
+        """重试验资时不再要求重复出资的两部分：(已注资本金, 已净扣报名费)。
+
+        - 注资：`contest:{id}:capital:{agent}` 业务键下已提交的 ALLOCATE 流水——
+          存在即代表 `allocate_capital` 重试会命中幂等、不再动钱；
+        - 报名费：与 `_move_pool_fee` 同一净额口径（FEE 正 / REFUND 负），只把
+          还留在奖金池里的那部分算作已付。
+        两项都封顶到本次应缴金额，改过赛制参数也不会算出负数缺口。
+        """
+        allocations = await repo.list_capital_transfers_by_dedupe_prefix(
+            principal_id, [f"contest:{contest_id}:capital:{agent_id}"]
+        )
+        funded = min(
+            sum(
+                (row.amount for row in allocations if row.kind is CapitalTransferKind.ALLOCATE),
+                ZERO,
+            ),
+            initial_capital,
+        )
+        fee_rows = await repo.list_capital_transfers_by_dedupe_prefix(
+            principal_id,
+            _fee_ledger_prefixes(f"contest:{contest_id}:entry:{agent_id}"),
+        )
+        net = sum(
+            (
+                row.amount if row.kind is CapitalTransferKind.FEE else -row.amount
+                for row in fee_rows
+                if row.kind in (CapitalTransferKind.FEE, CapitalTransferKind.REFUND)
+            ),
+            ZERO,
+        )
+        return funded, min(max(net, ZERO), entry_fee)
 
     async def allocate_capital(
         self,

@@ -17,6 +17,7 @@ from app.competition.domain.contest_params import (
     RULE_FLAT_KEYS,
     apply_contest_params,
     contest_account_rules,
+    validate_contest_params,
 )
 from app.competition.domain.contest_prompt import (
     CONTEST_PROMPT_VERSION,
@@ -139,6 +140,9 @@ class CreateContest:
         end = end_date or (start_date + timedelta(days=DURATION_DAYS[dur]))
         merged = dict(DEFAULT_PARAMS)
         if params:
+            # 认识的键才落库（评审 P3-5）：不认识的顶层键过去会原样存进去，
+            # 读侧按 account_rules 取值 → 静默无效的配置留在库里骗后来者。
+            validate_contest_params(params)
             merged.update(params)
         # 管理员传了自定义提示词（如从预设模板选一份改过）就用它，不再渲染模板；
         # 传了空串 = 明确的非法输入，不静默退回模板。
@@ -217,6 +221,8 @@ class UpdateContest:
         entries = await self.repo.count_entries(contest_id)
         if entries and (entry_fee is not None or initial_capital is not None):
             raise Conflict("已有报名，不能再改报名费/初始资金", code="contest.has_entries")
+        if params:
+            validate_contest_params(params)
         # 账户规则走 `AccountRules` 上的局部更新：直接 `dict.update` 会被旧的
         # `account_rules` 块盖回去（块优先于平铺键），PATCH 静默无效。
         merged = apply_contest_params(contest.params, params) if params else dict(contest.params)
@@ -512,13 +518,14 @@ async def _fund_contest_account(
     找账户，这笔钱没人收。调序后扣费失败发生在建户之前，不存在滞留窗口；扣费之后的
     任一步失败都把报名费按业务键原路退回（净额幂等，与 `JoinContest` 的失败补偿同一套）。
 
-    失败时**不**收口已建/已注资的账户：`uq_capital_account_contest_agent` 只允许
-    (contest, agent) 一个比赛账户（含已归档），归档后重试建户会撞唯一索引，而注资
-    幂等键 `contest:{id}:capital:{agent}` 又会命中旧流水——重试会拿一个 0 现金账户
-    「免费参赛」。entry 创建失败时账户留给重试复用（现有用例
-    `test_join_refunds_entry_fee_when_entry_write_fails` 钉住的语义）；进程崩溃留下的
-    「注资了却没有报名」的账户由 `scripts/diagnose_contest_accounts.py` 的 `no_entry`
-    类兜底收口。
+    失败时**不**收口已建/已注资的账户（评审 P2-A）：`uq_capital_account_contest_agent`
+    只允许 (contest, agent) 一个比赛账户（含已归档），归档后重试建户会撞唯一索引，
+    该 agent 就永久无法再报名本场。entry 创建失败/进程崩溃后账户留给重试复用，
+    重试**能真的走完**：验资按重试口径只补差额（`ensure_pool_funds` 的
+    `contest_id`/`agent_id`，评审 P2-D），报名费按业务键净额幂等、注资按业务键
+    命中旧流水——两者都不再要求用户重复出资。`scripts/diagnose_contest_accounts.py`
+    把这种形态报告为 `no_entry`（默认不收口）；确认不再报名时才用
+    `--apply-no-entry` 收口，且要接受「该 agent 之后无法重试报名」的代价。
     """
     principal_id = await trading.user_principal(agent.agent_id)
     fee = contest.entry_fee
@@ -528,13 +535,16 @@ async def _fund_contest_account(
             "该 agent 没有归属用户本金池，无法报名",
             code="contest.insufficient_funds",
         )
-    # 验资口径：本金池要同时覆盖「分配进比赛账户的初始资金」与「报名费」
+    # 验资口径：本金池要同时覆盖「分配进比赛账户的初始资金」与「报名费」；
+    # 重试（同一 contest+agent）只验差额——已注资/已净扣的部分不重复要求（评审 P2-D）。
     await trading.ensure_pool_funds(
         principal_id,
         required,
         breakdown=f"初始资金 {contest.initial_capital} + 报名费 {fee}",
         initial_capital=contest.initial_capital,
         entry_fee=fee,
+        contest_id=contest.id,
+        agent_id=agent.agent_id,
     )
     charged = False
     try:
@@ -1579,6 +1589,31 @@ class GetLeaderboard:
         )
 
 
+async def _close_entries_after_settlement(
+    repo: ContestRepositoryPort, entries: list[ContestEntry]
+) -> None:
+    """结算后把报名收成终态（审计 P2-11 / 评审 P2-B）。
+
+    - ACTIVE → `finished`（已淘汰保持 `eliminated`，缺赛末快照的也置 finished：
+      比赛确实结束了，缺数据只影响战绩行，不影响参赛关系）；
+    - PENDING → `cancelled`：审批制报名只在报名期可被批准，开赛后永远无法再批，
+      结算时与取消赛事同口径收掉，`GetMyEntry` 不会对已结束赛事还返回「待审批」。
+
+    首次结算与重放（`already_settled`）都走这里：历史行里残留的 active/pending
+    在下次重放时补终态。
+    """
+    for entry in entries:
+        if entry.status is EntryStatus.ACTIVE:
+            entry.status = EntryStatus.FINISHED
+            entry.reason = "赛事已结算"
+        elif entry.status is EntryStatus.PENDING_APPROVAL:
+            entry.status = EntryStatus.CANCELLED
+            entry.reason = "赛事已结束，未获批准"
+        else:
+            continue
+        await repo.save_entry(entry)
+
+
 def _empty_record_summary(agent_id: UUID) -> dict:
     """无战绩时的零值汇总（不报错，见 proposal-agent-record §2.2）。"""
     return {
@@ -1692,8 +1727,9 @@ class SettleContest:
     已淘汰者不复活（审计 P1-02）：发奖与战绩只认报名状态与冻结快照，不按结算时点
     净值重新判爆仓；`bust_rate` 由 `entry.status` 推导。
 
-    结算后 ACTIVE 报名置 `finished`（审计 P2-11）：参赛关系真的结束了，`GetMyEntry`
-    与前端/MCP 不能再把它显示成「还在比赛」。
+    结算后 ACTIVE 报名置 `finished`、PENDING 报名置 `cancelled`（审计 P2-11 / 评审
+    P2-B）：参赛关系真的结束了，`GetMyEntry` 与前端/MCP 不能再把它显示成「还在比赛」
+    或「待审批」。
     """
 
     def __init__(
@@ -1843,14 +1879,8 @@ class SettleContest:
             )
         await self.repo.save_agent_records(records)
 
-        # 4) 报名终态（审计 P2-11）：结算后不再有「还在比赛」的 ACTIVE 报名。
-        #    爆仓保持 eliminated；缺快照的 ACTIVE 也置 finished——比赛确实结束了，
-        #    缺数据只影响战绩行，不影响参赛关系。
-        for entry in entries:
-            if entry.status is EntryStatus.ACTIVE:
-                entry.status = EntryStatus.FINISHED
-                entry.reason = "赛事已结算"
-                await self.repo.save_entry(entry)
+        # 4) 报名终态（审计 P2-11 / 评审 P2-B）：ACTIVE→finished、PENDING→cancelled。
+        await _close_entries_after_settlement(self.repo, entries)
 
         # 5) 赛后归档比赛账户（硬隔离收口）：撤在途委托、持仓按最新价折现、撤绑定、
         #    现金全额回流本金池。取「全部报名」而不是榜单——榜单跳过 WITHDRAWN，
@@ -1893,7 +1923,9 @@ class SettleContest:
         await self.repo.commit()
         return {
             "contest_id": contest_id,
-            "status": ContestStatus.FINISHED.value,
+            # 回执报库内真实状态（评审 P2-C）：存量 ARCHIVED 的补偿结算保持 archived，
+            # 不能告诉调用方 finished。
+            "status": stored.status.value,
             "paid": paid,
             "eliminated": eliminated,
             "released": released,
@@ -1915,13 +1947,10 @@ class SettleContest:
         assert contest_id is not None  # 从库里读出的赛事必有主键
         entries = await self.repo.list_entries(contest_id)
         gaps: list[str] = []
-        # 历史半途数据里残留的 ACTIVE 报名（开发库 contest 1063 / entry 942 形态）：
-        # 已结算就不该再显示「还在比赛」，补终态（审计 P2-11）。只补状态，不动战绩。
-        for entry in entries:
-            if entry.status is EntryStatus.ACTIVE:
-                entry.status = EntryStatus.FINISHED
-                entry.reason = "赛事已结算"
-                await self.repo.save_entry(entry)
+        # 历史半途数据里残留的 ACTIVE / PENDING 报名（开发库 contest 1063 / entry 942
+        # 形态）：已结算就不该再显示「还在比赛/待审批」，补终态（审计 P2-11 / 评审 P2-B）。
+        # 只补状态，不动战绩。
+        await _close_entries_after_settlement(self.repo, entries)
         released = await self._release_all(contest_id, entries, gaps)
         # 只修「结算写了一半」的非终态（历史半途数据）。FINISHED/ARCHIVED/CANCELLED
         # 是结算之后的合法终态：重放结算不能把已归档赛事翻回 finished（评审 P2-02）。

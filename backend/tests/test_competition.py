@@ -232,6 +232,8 @@ class FakeTrading:
         # 用户本金池：默认 100 万，按用户 principal 记
         self.pools: dict[int, Decimal] = {}
         self.allocated: list[tuple[int, int, Decimal]] = []
+        #: 业务键 → 已注资金额（重试验资的差额口径，评审 P2-D）
+        self.allocated_by_key: dict[str, Decimal] = {}
         # item 371：报名费从本金池扣 / 退回池（不经过比赛账户）
         self.pool_fees: list[tuple[int, Decimal, str]] = []
         self.pool_refunds: list[tuple[int, Decimal, str]] = []
@@ -254,12 +256,36 @@ class FakeTrading:
         breakdown: str = "",
         initial_capital=None,
         entry_fee=None,
+        contest_id=None,
+        agent_id=None,
     ) -> None:
         available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
-        if available < required:
+        # 与真 adapter 同口径的重试验资（评审 P2-D）：已注资本金、已净扣报名费
+        # 不重复要求用户出资——重试命中幂等键时本来就不会再动钱。
+        needed = required
+        if contest_id is not None and agent_id is not None and initial_capital is not None:
+            funded = min(
+                self.allocated_by_key.get(
+                    f"contest:{contest_id}:capital:{agent_id}", Decimal("0.00")
+                ),
+                initial_capital,
+            )
+            fee_paid = min(
+                max(
+                    self.pool_fee_net.get(
+                        f"contest:{contest_id}:entry:{agent_id}", Decimal("0.00")
+                    ),
+                    Decimal("0.00"),
+                ),
+                entry_fee or Decimal("0.00"),
+            )
+            needed = max(Decimal("0.00"), initial_capital - funded) + max(
+                Decimal("0.00"), (entry_fee or Decimal("0.00")) - fee_paid
+            )
+        if available < needed:
             parts = breakdown or "初始资金 + 报名费"
             raise Conflict(
-                f"本金池可用 {available}，不足以覆盖报名所需 {required}（{parts}）",
+                f"本金池可用 {available}，不足以覆盖报名所需 {needed}（{parts}）",
                 code="contest.insufficient_funds",
             )
 
@@ -285,6 +311,10 @@ class FakeTrading:
         self.allocated.append((principal_id, account_id, amount))
         if dedupe_key:
             self._seen.add(dedupe_key)
+            # 重试验资用：业务键 → 已注资金额（评审 P2-D）
+            self.allocated_by_key[dedupe_key] = (
+                self.allocated_by_key.get(dedupe_key, Decimal("0.00")) + amount
+            )
 
     async def charge_pool_fee(
         self,

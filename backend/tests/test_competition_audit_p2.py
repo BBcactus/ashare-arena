@@ -12,6 +12,9 @@
    允许结算补偿（不回退管理员终态）；
 5. P2-11 结算把 ACTIVE 报名置 `finished`；取消赛事把 PENDING 报名置 `cancelled`；
    冻结榜单仍能读出已完赛选手的名次。
+
+评审 PR #310 的补丁用例在同一文件末尾（`P2-B` 结算收 PENDING、`P2-C` 结算回执按库内
+状态、`P2-D` 重试验资只补差额、`P3-5` 参数键白名单与顶层 `allowed_playbooks` 锁键）。
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ from app.competition.domain.models import (
     EntryStatus,
 )
 from app.competition.domain.ports import AccountSnapshot
-from app.shared.kernel.errors import Conflict
+from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import now_cn
 from tests.test_competition import (
     FakeContestRepo,
@@ -334,6 +337,8 @@ async def test_settle_compensates_legacy_archived_contest() -> None:
     result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
 
     assert result["already_settled"] is False
+    # 回执报库内真实状态，不写死 finished（评审 P2-C）
+    assert result["status"] == ContestStatus.ARCHIVED.value
     assert [item["agent_id"] for item in result["paid"]] == [1]
     assert repo.contests[cid].settled_at is not None
     # 管理员按下的归档终态不被结算回退
@@ -418,3 +423,172 @@ async def test_cancel_contest_cancels_pending_entries() -> None:
 
 def _days(count: int) -> timedelta:
     return timedelta(days=count)
+
+
+# -------------------------------------------------- PR #310 评审补丁（P2-B/C/D、P3-5）
+
+
+class EntryWriteFailsRepo(FakeContestRepo):
+    """entry 写库失败一次（模拟崩溃窗口：钱已动、报名行没落）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_next = True
+
+    async def create_entry(self, entry):
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("模拟 entry 写入失败")
+        return await super().create_entry(entry)
+
+
+async def test_settle_cancels_pending_entries() -> None:
+    """审批制残留的 PENDING 报名随结算收口为 cancelled（评审 P2-B）。
+
+    开赛后 `ApproveEntry` 永远不可能再来批它，结算不处理就会永远显示「待审批」，
+    与取消赛事（P2-11）自相矛盾。
+    """
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(
+        repo,
+        eligibility=Eligibility.APPROVAL,
+        start_date=_today_cn() + _days(2),
+        entry_fee=Decimal("0.00"),
+    )
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(
+        contest_id=cid, agent_id=1
+    )
+    end = _today_cn() - _days(1)
+    repo.contests[cid].start_date = end - _days(1)
+    repo.contests[cid].end_date = end
+
+    result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+
+    entry = next(iter(repo.entries.values()))
+    assert entry.status is EntryStatus.CANCELLED
+    assert "未获批准" in entry.reason
+    mine = await GetMyEntry(repo).execute(contest_id=cid, agent_id=1)
+    assert mine["status"] == EntryStatus.CANCELLED.value
+    assert trading.archived == []  # 待审批没建过户，也就没什么可收口
+    # 正常结算的回执与库内状态一致（评审 P2-C）
+    assert result["status"] == ContestStatus.FINISHED.value
+
+
+async def test_settle_replay_cancels_lingering_pending_entry() -> None:
+    """重放结算也要收掉 PENDING：存量「已结算但报名还挂着待审批」要有出口。"""
+    repo = FakeContestRepo()
+    created = await _make_contest(
+        repo,
+        eligibility=Eligibility.APPROVAL,
+        start_date=_today_cn() + _days(2),
+        entry_fee=Decimal("0.00"),
+    )
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), FakeTrading()).execute(
+        contest_id=cid, agent_id=1
+    )
+    contest = repo.contests[cid]
+    contest.status = ContestStatus.FINISHED
+    contest.settled_at = now_cn()
+
+    result = await SettleContest(repo, FakeDirectory(), FakeTrading()).execute(
+        contest_id=cid
+    )
+
+    assert result["already_settled"] is True
+    entry = next(iter(repo.entries.values()))
+    assert entry.status is EntryStatus.CANCELLED
+
+
+async def test_join_retry_after_entry_write_failure_needs_only_the_fee() -> None:
+    """entry 写失败后重试只补报名费（评审 P2-D）：已注进本场账户的本金不重复验资。
+
+    现金只给「初始资金 + 报名费」刚好：第一次报名把 10 万注进账户、entry 写失败、
+    报名费退回池子；此时池里只剩 2000。验资若不认「已注资」就会要求再来 10.2 万，
+    重试永久失败，那 10 万永远锁在没有报名的账户里。
+    """
+    repo = EntryWriteFailsRepo()
+    trading = FakeTrading()
+    trading.pools[11] = INITIAL + Decimal("2000.00")
+    created = await _make_contest(repo, entry_fee=Decimal("2000.00"))
+    cid = created["id"]
+    join = JoinContest(repo, FakeDirectory(), trading)
+
+    with pytest.raises(RuntimeError):
+        await join.execute(contest_id=cid, agent_id=1)
+
+    # 崩溃窗口：账户已注资、没有报名、报名费已退回
+    assert repo.entries == {}
+    assert trading.allocated == [(11, 111, INITIAL)]
+    assert trading.pools[11] == Decimal("2000.00")
+    assert repo.contests[cid].prize_pool == Decimal("0.00")
+
+    joined = await join.execute(contest_id=cid, agent_id=1)
+
+    assert joined["status"] == EntryStatus.ACTIVE.value
+    assert joined["account_id"] == 111  # 复用同一行账户（唯一索引只允许一行）
+    assert len(trading.allocated) == 1  # 注资命中幂等键，没有第二次动钱
+    assert trading.cash[111] == INITIAL
+    assert trading.pools[11] == Decimal("0.00")
+    assert repo.contests[cid].prize_pool == Decimal("2000.00")
+
+
+# ---------------------------------------------------------------- P3-5
+
+
+async def test_create_contest_rejects_unknown_param_keys() -> None:
+    """不认识的顶层参数键直接 422（评审 P3-5）：过去原样落库、读侧静默无效。"""
+    repo = FakeContestRepo()
+    with pytest.raises(InvalidArgument) as caught:
+        await _make_contest(
+            repo, params={"mandate": {"max_position_pct": 0.5}}
+        )
+    assert caught.value.code == "contest.params_unknown"
+    assert caught.value.detail["unknown"] == ["mandate"]
+    assert repo.contests == {}  # 不落库，也就不存在「配了没生效」的行
+
+    with pytest.raises(InvalidArgument):
+        await _make_contest(repo, params={"allowed_playbook": ["龙头首板"]})  # 单复数写错
+
+
+async def test_update_contest_rejects_unknown_param_keys() -> None:
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)
+    cid = created["id"]
+    before = dict(repo.contests[cid].params)
+
+    with pytest.raises(InvalidArgument) as caught:
+        await UpdateContest(repo).execute(
+            contest_id=cid, params={"bust_threshold": -0.5, "mandate": {}}
+        )
+    assert caught.value.code == "contest.params_unknown"
+    assert repo.contests[cid].params == before
+
+
+async def test_top_level_allowed_playbooks_is_effective_and_locked() -> None:
+    """顶层 `allowed_playbooks` 是真规则键：赛前生效（含镜像），建户后按锁定键 409。
+
+    评审 P3-5：这个键以前只认 `account_rules` 块里的写法，PATCH 顶层同名键返回 200
+    却什么都不改，而且不在锁定键集合里——建户后照样能改，规则就此分叉。
+    """
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo)
+    cid = created["id"]
+
+    changed = await UpdateContest(repo).execute(
+        contest_id=cid, params={"allowed_playbooks": ["龙头首板"]}
+    )
+    rules = changed["params"]["account_rules"]
+    assert rules["allowed_playbooks"] == ["龙头首板"]
+    assert changed["params"]["allowed_playbooks"] == ["龙头首板"]  # 平铺镜像同步
+
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    with pytest.raises(Conflict) as caught:
+        await UpdateContest(repo).execute(
+            contest_id=cid, params={"allowed_playbooks": []}
+        )
+    assert caught.value.code == "contest.has_entries"
+    assert "allowed_playbooks" in caught.value.detail["locked"]

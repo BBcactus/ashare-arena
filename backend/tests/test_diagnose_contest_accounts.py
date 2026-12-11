@@ -1,13 +1,13 @@
-"""比赛账户对账脚本的分类纯函数（item 108 P2-02 的运维侧兜底）。
+"""比赛账户对账脚本的分类纯函数（item 108 P2-02 / 评审 P2-A 的收口口径）。
 
 `scripts/diagnose_contest_accounts.py` 是「报名/结算没收口干净」的最后一道人工出口。
-审计 P2-02 的形态——报名扣费失败后留下的**无 entry、刚注资**的比赛账户——过去只被
-归到 `orphan_entry`（只报告不修），运维要手工判断很久。现在把它单列一类并允许
-`--apply` 收口：没有报名关系、没有成交与持仓、现金等于占用本金 = 注资没落地成报名，
-回收只是把钱退回本金池，不会动到任何交易事实。
+审计 P2-02 的形态——报名失败后留下的**无 entry、刚注资**的比赛账户——被单列为
+`no_entry`，但**默认只报告**（评审 P2-A）：这个形态同时可能是「entry 写失败后留待
+重试复用」的账户，收口会归档 (contest, agent) 唯一的比赛账户，重试报名被
+`409 contest.account_archived` 拒绝。真正收口要显式 `--apply-no-entry`。
 
-有成交痕迹的「无报名账户」仍按 `orphan_entry` 只报告：那种行更可能是报名被误删，
-需要人工确认，不能让对账脚本替管理员决定。
+有交易痕迹或账上已无钱的「无报名账户」按 `orphan_entry` 只报告：前者更像报名行
+被误删，后者没有可回收的资金。
 """
 
 from __future__ import annotations
@@ -17,7 +17,13 @@ from datetime import date, datetime
 from decimal import Decimal
 from uuid import uuid4
 
-from scripts.diagnose_contest_accounts import FIXABLE, ContestAccountRow, classify
+from scripts.diagnose_contest_accounts import (
+    FIXABLE,
+    OPT_IN_FIXABLE,
+    ContestAccountRow,
+    classify,
+    fixable_rows,
+)
 
 INITIAL = Decimal("100000.00")
 #: 基线行结构（没有 `trade_count` 字段时按现有字段构造）：红要红在分类结果上，
@@ -57,11 +63,14 @@ def _row(**overrides) -> ContestAccountRow:
     )
 
 
-def test_funded_account_without_entry_is_fixable() -> None:
-    """P2-02 形态：注资成功但报名没建成 → 无 entry、未交易过，可 --apply 收口。"""
+def test_funded_account_without_entry_is_report_only() -> None:
+    """P2-02 形态归 no_entry，但默认不收口：它也可能是重试复用行（评审 P2-A）。"""
     row = _row()
     assert classify(row) == "no_entry"
-    assert "no_entry" in FIXABLE
+    assert "no_entry" not in FIXABLE
+    assert "no_entry" in OPT_IN_FIXABLE
+    assert fixable_rows([row]) == []
+    assert fixable_rows([row], include_no_entry=True) == [row]
 
 
 def test_account_without_entry_but_traded_stays_report_only() -> None:
@@ -78,7 +87,7 @@ def test_account_without_entry_but_traded_stays_report_only() -> None:
 
 
 def test_empty_account_without_entry_stays_report_only() -> None:
-    """空账户（0 本金 0 现金）是报名重试的复用行，收口会挡住重试，只报告。"""
+    """空账户（0 本金 0 现金）没有可回收资金，只报告。"""
     empty = _row(initial_capital=Decimal("0.00"), cash=Decimal("0.00"))
     assert classify(empty) == "orphan_entry"
     assert "orphan_entry" not in FIXABLE
@@ -95,3 +104,14 @@ def test_terminal_contest_takes_precedence_over_no_entry() -> None:
 def test_active_entry_account_is_ok() -> None:
     """正常在赛的账户不受影响。"""
     assert classify(_row(entry_status="active")) == "ok"
+
+
+def test_default_fixable_set_excludes_no_entry() -> None:
+    """`--apply` 只收三类常规可修复；no_entry 必须显式 opt-in。"""
+    assert FIXABLE == {"orphan_contest", "terminal_contest", "inactive_entry"}
+    orphan = _row(contest_status=None)
+    inactive = _row(entry_status="cancelled")
+    stale = _row()
+    rows = [orphan, inactive, stale]
+    assert fixable_rows(rows) == [orphan, inactive]
+    assert fixable_rows(rows, include_no_entry=True) == [orphan, inactive, stale]

@@ -9,23 +9,33 @@
 
     .venv/Scripts/python.exe -m scripts.diagnose_contest_accounts             # 只读
     .venv/Scripts/python.exe -m scripts.diagnose_contest_accounts --apply     # 真收口
+    .venv/Scripts/python.exe -m scripts.diagnose_contest_accounts --apply --apply-no-entry
+        # 连 no_entry（无报名、未交易、有本金）一起收口；会挡住该 agent 重试报名
 
-分类（fixable 的才受 `--apply` 影响）：
+分类（`FIXABLE` 的才受 `--apply` 影响）：
 
 - `orphan_contest`   fixable：`contest_id` 指向的赛事行已不存在（历史测试/删赛残留）；
 - `terminal_contest` fixable：赛事 cancelled/finished/archived 或已结算，账户未归档；
 - `inactive_entry`   fixable：报名已 withdrawn/eliminated/cancelled/rejected，账户未归档；
-- `no_entry`         fixable：赛事进行中、没有报名关系，且账户**有本金滞留、没有交易
-  痕迹**（无成交、无持仓、现金 == 占用本金 > 0）——报名扣费/建户中途异常留下的
-  「注资没落地成报名」账户（审计 P2-02），回收只是把本金退回池子，不动任何交易事实；
-- `orphan_entry`     只报告：赛事进行中、没有报名关系但**有交易痕迹**（可能是报名行
-  被误删，需人工确认），或空账户（重试报名会复用同一行，收口反而会挡住重试）；
+- `no_entry`         **只报告（默认）**：赛事进行中、没有报名关系，账户没有交易痕迹
+  （无成交、无持仓、现金 == 占用本金 > 0）。这个形态**无法区分**两种情况：
+  ① 报名失败/进程崩溃留下的「注资了却没有报名」；② entry 写失败后**留待重试复用**的
+  账户（重试靠同一行账户 + 注资幂等键完成，见 `_fund_contest_account`）。收口会归档
+  (contest, agent) 唯一的比赛账户，之后重试建户撞 `uq_capital_account_contest_agent`，
+  该 agent 之后重试报名只会被 `ensure_account` 以 409 `contest.account_archived` 拒绝（评审 P2-A）。确认不会再报名时才加 `--apply-no-entry`；
+- `orphan_entry`     只报告：赛事进行中、没有报名关系但账户**有交易痕迹**（可能是报名行
+  被误删，需人工确认）；或账户里已经没有钱；
 - `ended_unsettled`  只报告：赛期已过但管理员还没结算，等 `SettleContest`，本脚本不动；
 - `ok`               正常在用。
 
 `--apply` 对 fixable 行调用 `TradingAccountAdapter.release_contest_account`，逐持仓
 折算用真实行情（无行情时用持仓快照价）。释放本身幂等（archive 对已归档账户直接返回），
 失败行会逐条列出，不影响其它账户。**先只读核对，再 `--apply`。**
+
+不在本脚本范围：只有报名费流水、没有账户/没有 entry 的「费用滞留」（扣费已提交、
+建户未发生的崩溃窗口）。`_fund_contest_account` 的验资按重试口径只补差额、
+`charge_pool_fee` 按业务键净额幂等，所以**重试会自愈**；不再重试的滞留只能按
+`capital_transfer.dedupe_key = contest:{id}:entry:{agent}:*` 人工追。
 
 口径与 `app/trading/application/capital.py::refund_archived_account` 一致：占用本金
 按账户 `initial_capital`（池账里「已扣」的部分）统计；退回池子的金额 = 可用现金 +
@@ -56,14 +66,18 @@ ZERO = Decimal("0.00")
 
 TERMINAL_CONTEST_STATUSES = frozenset({"cancelled", "finished", "archived"})
 INACTIVE_ENTRY_STATUSES = frozenset({"withdrawn", "eliminated", "cancelled", "rejected"})
-FIXABLE = frozenset({"orphan_contest", "terminal_contest", "inactive_entry", "no_entry"})
+#: `--apply` 默认收口的分类。`no_entry` 不在此列：它也可能是「留待重试复用」的
+#: 账户，收口会挡住重试（评审 P2-A），只在显式 `--apply-no-entry` 时处理。
+FIXABLE = frozenset({"orphan_contest", "terminal_contest", "inactive_entry"})
+#: 仅 `--apply-no-entry` 才收口的分类。
+OPT_IN_FIXABLE = frozenset({"no_entry"})
 
 STATUS_LABELS = {
     "orphan_contest": "赛事行不存在（账户成孤儿）",
     "terminal_contest": "赛事已结束/取消/结算，账户仍 active",
     "inactive_entry": "报名已退出，账户仍 active",
-    "no_entry": "无报名且未交易过（报名失败的本金滞留）",
-    "orphan_entry": "赛事进行中但没有报名关系（有交易痕迹或空账户，需人工确认）",
+    "no_entry": "无报名且未交易过（可能是失败滞留，也可能是重试复用行）",
+    "orphan_entry": "赛事进行中但没有报名关系（有交易痕迹或账上已无钱，需人工确认）",
     "ended_unsettled": "赛期已过但未结算（等管理员结算）",
     "ok": "正常在用",
 }
@@ -160,6 +174,14 @@ class ContestAccountRow:
         return "(无归属用户)"
 
 
+def fixable_rows(
+    rows: list[ContestAccountRow], *, include_no_entry: bool = False
+) -> list[ContestAccountRow]:
+    """`--apply` 会处理的账户：默认只收 `FIXABLE`，`no_entry` 需显式 opt-in。"""
+    codes = FIXABLE | (OPT_IN_FIXABLE if include_no_entry else frozenset())
+    return [row for row in rows if classify(row) in codes]
+
+
 def classify(row: ContestAccountRow) -> str:
     """按账户/赛事/报名的当前状态给出对账分类（纯函数）。"""
     if row.contest_id is None or row.contest_status is None:
@@ -218,7 +240,7 @@ def _money(value: Decimal) -> str:
     return f"{value.quantize(Decimal('0.01')):,.2f}"
 
 
-def render_report(rows: list[ContestAccountRow]) -> str:
+def render_report(rows: list[ContestAccountRow], *, include_no_entry: bool = False) -> str:
     grouped: dict[str, list[ContestAccountRow]] = {}
     for row in rows:
         grouped.setdefault(classify(row), []).append(row)
@@ -234,7 +256,12 @@ def render_report(rows: list[ContestAccountRow]) -> str:
         if not bucket:
             continue
         occupied = sum((row.occupied_capital for row in bucket), ZERO)
-        fixable = "可 --apply" if code in FIXABLE else "只报告"
+        if code in FIXABLE:
+            fixable = "可 --apply"
+        elif code in OPT_IN_FIXABLE:
+            fixable = "可 --apply，但会挡住重试" if include_no_entry else "只报告（--apply-no-entry 才收口）"
+        else:
+            fixable = "只报告"
         lines.append(
             f"  {code:<16} {len(bucket):>3} 个  占用 {_money(occupied):>15}  ({fixable}) "
             f"{STATUS_LABELS[code]}"
@@ -264,6 +291,15 @@ def render_report(rows: list[ContestAccountRow]) -> str:
                     f"    建议：release_contest_account 收口，预计回池 {_money(row.expected_refund)}"
                     f"（现金+快照市值，实际以回执为准）"
                 )
+            elif code in OPT_IN_FIXABLE:
+                lines.append(
+                    f"    预计回池 {_money(row.expected_refund)}（现金+快照市值）。可这是"
+                    f"(contest, agent) 唯一的比赛账户：收口后该 agent 重试报名会得到"
+                    f" 409 contest.account_archived。"
+                )
+                lines.append(
+                    "    建议：先让 agent 重试报名（会复用本账户并自愈）；确认不再报名才 --apply-no-entry"
+                )
             elif code == "ended_unsettled":
                 lines.append("    建议：管理员执行 SettleContest；本脚本不动，避免影响发奖资格")
             elif code == "orphan_entry":
@@ -276,13 +312,15 @@ def render_report(rows: list[ContestAccountRow]) -> str:
     return "\n".join(lines)
 
 
-async def apply_fixes(rows: list[ContestAccountRow]) -> int:
+async def apply_fixes(
+    rows: list[ContestAccountRow], *, include_no_entry: bool = False
+) -> int:
     # 延迟导入：只读模式不初始化行情容器/数据源，也不做任何交易域装配。
     from app.competition.infrastructure.adapters import TradingAccountAdapter
     from app.marketdata.infrastructure.container import MarketDataContainer
     from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
 
-    fixable = [row for row in rows if classify(row) in FIXABLE]
+    fixable = fixable_rows(rows, include_no_entry=include_no_entry)
     if not fixable:
         print("没有可修复的账户。")
         return 0
@@ -295,6 +333,12 @@ async def apply_fixes(rows: list[ContestAccountRow]) -> int:
         fixed = 0
         for row in fixable:
             contest_tag = row.contest_id if row.contest_id is not None else "orphan"
+            if classify(row) in OPT_IN_FIXABLE:
+                print(
+                    f"[warn] account={row.account_id} contest={contest_tag} "
+                    f"agent={row.agent_id}: 收口 no_entry 账户会归档该 (contest, agent) "
+                    f"唯一的比赛账户，之后重试报名会得 409 contest.account_archived"
+                )
             release = await trading.release_contest_account(
                 row.account_id,
                 note=f"reconcile:contest:{contest_tag}:release",
@@ -317,7 +361,7 @@ async def apply_fixes(rows: list[ContestAccountRow]) -> int:
         await container.stop()
 
 
-async def diagnose(*, apply: bool) -> int:
+async def diagnose(*, apply: bool, apply_no_entry: bool = False) -> int:
     engine = create_async_engine(settings.database_url)
     try:
         async with engine.connect() as conn:
@@ -325,23 +369,28 @@ async def diagnose(*, apply: bool) -> int:
     finally:
         await engine.dispose()
 
-    print(render_report(rows))
-    if not apply:
-        fixable = sum(1 for row in rows if classify(row) in FIXABLE)
+    print(render_report(rows, include_no_entry=apply_no_entry))
+    if not apply and not apply_no_entry:
+        fixable = len(fixable_rows(rows))
         print(f"\n只读模式：{fixable} 个可修复账户。确认无误后加 --apply 执行收口。")
         return 0
 
     print("\n执行收口：")
-    await apply_fixes(rows)
+    await apply_fixes(rows, include_no_entry=apply_no_entry)
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="比赛账户对账（默认只读）")
     parser.add_argument("--apply", action="store_true", help="对可修复账户执行收口归档")
+    parser.add_argument(
+        "--apply-no-entry",
+        action="store_true",
+        help="连 no_entry（无报名、未交易、有本金）一起收口；会挡住该 agent 重试报名",
+    )
     args = parser.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8")
-    return asyncio.run(diagnose(apply=args.apply))
+    return asyncio.run(diagnose(apply=args.apply, apply_no_entry=args.apply_no_entry))
 
 
 if __name__ == "__main__":

@@ -2835,8 +2835,8 @@ async def contest_get(
 
 
 @server.tool(
-    description="我的报名状态。返回 status=pending/active/eliminated/finished/withdrawn/cancelled"
-    "（finished=赛事已结算完赛，比赛账户已归档、不能再交易）；"
+    description="我的报名状态。返回 status=pending/active/eliminated/finished/withdrawn/cancelled/rejected"
+    "（finished=赛事已结算完赛，比赛账户已归档、不能再交易；rejected=审批被拒，可换其它比赛）；"
     "没报名时 status=null（不是报错）。何时用：报名后确认、决定取消或退赛前。"
     "返回：fact.contest_id/agent_id/status/account_id/joined_at/reason。"
     "失败：contest.not_found 先 contest_list；其余按 gap 处理。"
@@ -2855,7 +2855,7 @@ async def contest_me(
     "审批制：返回 status=pending，不扣费不建账户，等管理员在后台通过（会收到 contest.entry_approved）。"
     "何时用：确认赛期与费用后；报名期结束前。pending 或 active 都可 contest_cancel（active 全额退）。"
     "返回：fact.entry_id/status/account_id（pending 时 account_id=null）。"
-    "失败：contest.insufficient_funds 先 account_query；重复报名 409 不要重试。"
+    "失败：contest.insufficient_funds 先 account_query；重复报名 409 不要重试；contest.account_archived 说明本场账户已被平台收口，只能等下一场。"
 )
 async def contest_join(
     contest_id: Annotated[int, Field(description="比赛 id（整数）", ge=1)],
