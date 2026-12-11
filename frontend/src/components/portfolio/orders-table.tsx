@@ -106,9 +106,19 @@ export function OrdersTable({
                   ) : null}
                 </TableCell>
                 <TableCell>
-                  <Badge variant={STATUS_VARIANT[order.status]}>
-                    {STATUS_LABEL[order.status]}
-                  </Badge>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Badge variant={STATUS_VARIANT[order.status]}>
+                      {STATUS_LABEL[order.status]}
+                    </Badge>
+                    {open && order.auction_pending ? (
+                      <Badge
+                        variant="outline"
+                        title="竞价窗口（09:15–09:30）的委托先进竞价池：09:25 按开盘价一次性撮合；09:25–09:30 暂存，09:30 起参与连续竞价"
+                      >
+                        竞价暂存
+                      </Badge>
+                    ) : null}
+                  </div>
                 </TableCell>
                 <TableCell className="text-right tabular-nums">
                   {open ? (

@@ -16,9 +16,11 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useMarketSession } from "@/lib/market-index-api";
 import { useAccount, usePlaceOrder } from "@/lib/trading-queries";
 import type { TradeScope } from "@/lib/account-scope";
 import type { OrderSide } from "@/lib/types";
+import { auctionPhaseOf, type AuctionPhase } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 interface OrderPanelProps {
@@ -51,15 +53,34 @@ function HintIcon({ label, content }: { label: string; content: string }) {
   );
 }
 
+/** 开盘集合竞价窗口口径：与后端 `order_window` / MCP 竞价说明同一口径。 */
+const AUCTION_HINT: Record<AuctionPhase, string> = {
+  open: "集合竞价 09:15–09:20：可挂可撤，09:25 按开盘价一次性撮合",
+  locked: "集合竞价撤单锁 09:20–09:25：可挂不可撤，09:25 按开盘价一次性撮合",
+  settled: "开盘价已定（09:25）；现在可挂可撤，09:30 起参与连续竞价",
+};
+
 /** 下单面板：限价单（限价是拦截线，不是成交价）。 */
 export function OrderPanel({ preset, scope }: OrderPanelProps) {
   const account = useAccount(scope);
   const place = usePlaceOrder(scope);
+  const session = useMarketSession();
+  const [now, setNow] = useState(() => new Date());
   const [side, setSide] = useState<OrderSide>("buy");
   const [code, setCode] = useState("");
   const [price, setPrice] = useState("");
   const [qty, setQty] = useState("");
   const [message, setMessage] = useState<string | null>(null);
+
+  // 竞价子时段按墙钟推进；15s 一次，跨 09:20 / 09:25 / 09:30 边界后提示能及时切换。
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // 后端 order_window 只看墙钟，节假日由交易日历闸门拒单；这里同样不提示竞价窗口。
+  const auction =
+    session.data?.fact?.is_trading_day === false ? null : auctionPhaseOf(now);
 
   useEffect(() => {
     if (!preset) return;
@@ -121,6 +142,11 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
           <CardTitle>下单</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
+          {auction ? (
+            <p className="rounded-md bg-muted px-2.5 py-1.5 text-xs text-muted-foreground">
+              {AUCTION_HINT[auction]}
+            </p>
+          ) : null}
           <div className="grid grid-cols-2 gap-2">
             <Button
               variant={side === "buy" ? "default" : "outline"}

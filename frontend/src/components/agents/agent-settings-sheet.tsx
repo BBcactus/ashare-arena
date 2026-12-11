@@ -51,8 +51,7 @@ export function AgentSettingsSheet({
             {agent.name} · 设置
           </SheetTitle>
           <SheetDescription className="sr-only">
-            启停用、自动执行、每日自主额度、运行预算、web
-            访问、改名字与角色、接入与危险操作
+            启停用、自动执行、运行预算、web 访问、改名字与角色、接入与危险操作
           </SheetDescription>
         </SheetHeader>
 

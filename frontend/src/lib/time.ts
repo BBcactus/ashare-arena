@@ -190,3 +190,27 @@ export function isMarketLive(now: Date = new Date()): boolean {
   const minutes = Number(parts.hour) * 60 + Number(parts.minute);
   return minutes >= MARKET_LIVE_START_MINUTES && minutes < MARKET_LIVE_END_MINUTES;
 }
+
+/** 开盘集合竞价的三个子时段，边界与后端 `trading/domain/session.order_window` 逐字对齐。 */
+export type AuctionPhase = "open" | "locked" | "settled";
+
+/**
+ * 北京时间此刻处于开盘集合竞价的哪个子时段（09:15–09:30），否则 `null`。
+ *
+ * - `open` 09:15–09:20：可挂可撤；
+ * - `locked` 09:20–09:25：可挂不可撤（交易所撤单锁）；
+ * - `settled` 09:25–09:30：开盘价已定，可挂可撤、09:30 起才参与连续竞价。
+ *
+ * 只看墙钟不看交易日历，与后端同口径；节假日是否开市由调用方用
+ * `GET /market/session` 的 `is_trading_day` 兜住。
+ */
+export function auctionPhaseOf(now: Date = new Date()): AuctionPhase | null {
+  const parts = beijingParts(now.toISOString());
+  if (!parts) return null;
+  const minutes = Number(parts.hour) * 60 + Number(parts.minute);
+  if (minutes < 9 * 60 + 15) return null;
+  if (minutes < 9 * 60 + 20) return "open";
+  if (minutes < 9 * 60 + 25) return "locked";
+  if (minutes < 9 * 60 + 30) return "settled";
+  return null;
+}

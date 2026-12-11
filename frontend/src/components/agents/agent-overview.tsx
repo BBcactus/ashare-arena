@@ -263,7 +263,7 @@ function AccountsCard({
         )}
 
         <p className="border-t pt-2 text-[11px] text-muted-foreground">
-          仓位边界和允许打法按账户设置；每日自主下单额度在 agent 设置中管理。
+          仓位边界和允许打法按账户设置；自动执行开关在 agent 设置中管理。
         </p>
       </CardContent>
     </Card>

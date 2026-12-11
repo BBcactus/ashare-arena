@@ -603,6 +603,11 @@ export interface OrderItem {
   filled_at: string | null;
   cancelled_at: string | null;
   expired_at: string | null;
+  /**
+   * 09:15–09:30 提交的委托先进竞价池：09:25 按开盘价一次性撮合，
+   * 09:25–09:30 的暂存到 09:30 转连续竞价（后端 `Order.to_payload()` 同名字段）。
+   */
+  auction_pending?: boolean;
 }
 
 export interface TradeItem {

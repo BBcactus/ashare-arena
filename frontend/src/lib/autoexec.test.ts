@@ -2,7 +2,8 @@
  * 自动执行开关的文案断言（Node 原生 `node:test` + type stripping）。
  *
  * 跑法：`cd frontend && node --test src/lib/autoexec.test.ts`
- * 这两句是 owner 拍的语义：开=平台可代下单但仍受档位/额度；关=只提醒，手动指令仍可执行。
+ * 语义（item 478/480 后）：开=平台唤醒与 owner 同权下单，只受账户 mandate 约束，
+ * 没有授权档位；关=只提醒，手动指令仍可执行。
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -14,9 +15,10 @@ import {
   autoexecHelpText,
 } from "./autoexec.ts";
 
-test("开：平台可代下单，但写明仍受档位与额度约束", () => {
+test("开：平台唤醒与 owner 同权下单，只受账户额度约束", () => {
   assert.equal(autoexecHelpText(true), AUTOEXEC_ON_HELP);
-  assert.match(autoexecHelpText(true), /仍受 L1\/L2 档位与风控额度约束/);
+  assert.match(autoexecHelpText(true), /与你的指令同权，只受账户额度约束/);
+  assert.doesNotMatch(autoexecHelpText(true), /L1\/L2|档位|每日/);
 });
 
 test("关：只提醒不下单，但手动指令仍可执行", () => {

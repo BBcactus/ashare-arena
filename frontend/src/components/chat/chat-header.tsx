@@ -77,7 +77,7 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
                 </dd>
               </dl>
               <p className="text-[10px] text-muted-foreground">
-                下单权限：平台事件唤醒时不可下单
+                平台唤醒时与你的指令同权挂单，只受上方额度与「自动执行」开关约束
               </p>
               {me.dev_mode ? (
                 <Badge variant="outline" className="text-[10px]">
