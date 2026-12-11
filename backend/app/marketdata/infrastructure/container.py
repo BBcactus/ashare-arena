@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -183,8 +184,18 @@ def _fold_quote(ports: list[Any]) -> Any:
 
 
 class MarketDataContainer:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        auction_process_interval: Callable[[], float] | None = None,
+    ) -> None:
         self._settings = settings
+        # 竞价过程帧的**运行时**采集间隔（后台「数据接口」页 `collection.auction_process.
+        # interval_seconds`）。注册默认值在 settings 里，但管理员可热更；读侧
+        # `GetAuctionProcess.expected_frames` 必须跟着同一份配置算，否则覆盖率 gap 算错。
+        # 具体来源由 main 注入（采集开关在 system 域，marketdata 不反向 import）。
+        self._auction_process_interval = auction_process_interval
         # 路由模式可以在后台运行时切换（legacy ⇄ routed），读路径两套实现都装配，
         # 由 SwitchablePort 逐次择一；启动默认值先取 env，main 起来后再用 config 覆盖。
         self.routing_switch = RoutingModeSwitch(
@@ -789,7 +800,9 @@ class MarketDataContainer:
         self.get_auction_board = GetAuctionBoard(market_repo_scope, self.listing)
         # 竞价过程帧：间隔与采集侧同一个配置，expected_frames 才能和采集频率对齐。
         self.get_auction_process = GetAuctionProcess(
-            market_repo_scope, interval_seconds=s.auction_process_interval_seconds
+            market_repo_scope,
+            interval_seconds=s.auction_process_interval_seconds,
+            interval_provider=self._auction_process_interval,
         )
         self.search_market = SearchMarket(market_repo_scope, self.quote_port)
         self.resolve_code = ResolveCode(market_repo_scope, self.quote_port)

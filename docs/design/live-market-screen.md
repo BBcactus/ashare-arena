@@ -194,7 +194,7 @@ HAVING count(*) = 20                                   -- 挡掉上市不足 20 
   - `LiveScreenHistoryPort.load(prev_trade_dates) -> LiveScreenHistory`（codes + `box_high/box_low/box_amp`，实现 `analysis/infrastructure/live_screen_store.py`：一条 `kline_daily` 的 `GROUP BY code` 聚合 + `securities` 补 `name/is_st`，跨域只读用 `table()` 投影，不 import 对端 ORM）；
   - `LiveScreenQuotePort`（analysis 侧 Protocol，签名与 marketdata 用例一致，装配时注入 `GetLiveScreenQuotes`）；
   - `LiveHitStore.upsert(...)` + `list_unpublished(trade_date, pattern)` + `mark_published(...)`。
-- 装配：`backend/app/main.py`，与 `_poll_sector_flow` 同一形状；`if settings.screen_live_enabled: scheduler.add_interval_job("screen-live", settings.screen_live_interval_seconds, _scan_live_screen)`。analysis 用例不直接打 HTTP（与 `screen_repository` 一致：analysis 只读事实），上游调用全部由 marketdata 用例承担。
+- 装配：`backend/app/main.py`，与 `_poll_sector_flow` 同一形状；`if marketdata.get_live_screen_quotes is not None: scheduler.add_interval_job("screen-live", settings.screen_live_interval_seconds, _scan_live_screen)`（item 498 起**不再有 `settings.screen_live_enabled` env 门**：开关只在后台 `collection.screen_live.enabled`，默认开，与迁移前的 env True 等价；`settings` 里的间隔只是注册默认值，冷却与前拍间隔都走 `CollectionSwitch.job_interval`）。analysis 用例不直接打 HTTP（与 `screen_repository` 一致：analysis 只读事实），上游调用全部由 marketdata 用例承担。
 
 ### 4.4 不采用的数据路径（写清理由，避免以后重推）
 
@@ -322,9 +322,10 @@ CREATE INDEX ix_screen_live_hit_board
 
 ### 6.3 阈值配置（env，不进数据源页）
 
+> 开关与间隔不在这里：`screen_live_enabled` 已在 item 498 删除，跑不跑看后台 `collection.screen_live.enabled`（注册表默认开），间隔看 `collection.screen_live.interval_seconds`。下面的 `screen_live_interval_seconds` 只是注册默认值。
+
 ```python
 # backend/app/core/config.py（S2）
-screen_live_enabled: bool = True
 screen_live_interval_seconds: float = 180.0
 screen_live_start: str = "09:35"
 screen_live_vol_ratio_min: float = 1.5

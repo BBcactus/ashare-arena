@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：竞价/选股采集配置收口债——expected_frames 跟随 admin 间隔 + screen-live 去 env 门（item 498，2026-12-12）
+
+- **背景**：item 497 把 `auction_process` 采集开关迁到 admin「数据接口」页后，登记了两条同类债（读侧期望帧数仍按 env 间隔算、`screen-live` 仍是 env 硬门），owner 拍板一起收。
+- **债 1：读侧 `expected_frames` 跟随后台间隔**（`marketdata/application/get_auction_process.py` + `marketdata/infrastructure/container.py` + `main.py`）。选了「注入运行时 provider」而不是「按实际帧间距反推」：缺帧时真实间距会翻倍，反推出来的期望值跟着缩，覆盖率 gap 变成自我实现、失去检测能力。
+  - `GetAuctionProcess.__init__` 新增 `interval_provider: Callable[[], float] | None`，`_current_interval()` 每次查询现取（后台改完下一次读就是新值，不重启）；provider 为 None、抛 `TypeError/ValueError`、返回非正数时回退注册默认 `interval_seconds`——配置表脏值不该把读接口打成 500。
+  - `MarketDataContainer.__init__` 新增关键字 `auction_process_interval: Callable[[], float] | None`，`start()` 里把它作为 `interval_provider` 传给用例；`main.py` 把 `datasource_switch` 的读取提到容器之前，注入 `lambda: datasource_switch.job_interval("auction-process", settings.auction_process_interval_seconds)`——与采集侧 `DataScheduler.interval_of` 读的是同一份 `collection.auction_process.interval_seconds`。
+  - 契约不变：`expected_frames` 字段照旧，只是值按生效间隔算；`settings.auction_process_interval_seconds` 降级为「注册默认值 + 后台没配过时的回退」。
+- **债 2：`screen-live` 去 env 门**（`main.py` + `core/config.py` + `system/domain/datasource.py`）。
+  - `main.py` 注册改为 `if marketdata.get_live_screen_quotes is not None:`（只留容器守卫），开关由 `DataScheduler` 每 tick 读 `collection.screen_live.enabled`（`CollectionSwitch.job_enabled`）决定。
+  - `core/config.py` 删 `screen_live_enabled`（与 item 497 删 `auction_process_enabled` 同形），阈值仍走 `SCREEN_LIVE_*` env。
+  - **默认开**：迁前 env 默认 `True`，选股扫描是一直真在跑的，所以 `ENDPOINTS` 的 `screen_live` 显式写 `enabled=True` 并注释理由——去门时若沿用注册表默认（True）也一样，但显式写出防以后有人误把它当 shadow 端点改成默认关。
+  - 间隔本来就已走 admin（`collection.screen_live.interval_seconds`，默认 180、60–600），本次无需再动。
+- **验证**：定向 `pytest tests/test_get_auction_process.py tests/test_admin_datasources.py -q` → **46 passed**；新增用例锁住「provider 改 20s→60s 后期望帧数 30→10、gap 文案跟新间隔」「provider 返回 0.0 / 抛异常回退默认 20s」「容器装配的读用例取到 admin 间隔 60→120 热更」「`screen_live` 端点 `defaults()["enabled"] is True`、`CollectionSwitch` 关掉后为 False、`settings` 不再有 `screen_live_enabled`、`main.py` 源码不再出现该名」「调度器：`collection.screen_live.enabled` 关→tick 不跑，开→跑，再关→冷却过后仍不跑」。`ruff check` 改动文件全绿；`mypy` 改动文件新增行 0 错误（仓库既有基线未动）；全量 `pytest -m "not env_data"`（`ARENA_TEST_ALLOW_EMPTY_DB=1`，测试库 `ashare_arena_test`）→ **6503 passed, 46 skipped, 32 deselected, 0 failed**（145.56s，比 item 497 基线 +5 = 新增用例）；`python scripts/check_docs.py` **0 error 0 warning**；`check_changelog_monotonic` 通过。无新迁移。
+- **剩余 / 风险**：① `sector-flow-live` / `sector-live` / `pulse` 仍有各自的 env 门（`settings.sector_live_enabled`、`settings.pulse_enabled`），未纳入本次收口，同类债仍在；② 读侧回退默认仍是 env 的 20s，若后台从没配过该端点，读侧与采集侧仍同源（都走 `job_interval` 回退），口径一致，但值为环境相关；③ 已收盘，`screen-live` 开关的「关→开」只在调度器层面单测验证，真实盘中出帧要等下一个交易日连续竞价。
+
 ### ✅ 已落地：竞价过程采集开关迁到 admin「数据接口」页（item 497，2026-12-12）
 
 - **背景**：竞价过程逐帧采集（`auction-process`，09:15–09:25 落 `auction_frame`）此前靠 env 开关 `AUCTION_PROCESS_ENABLED`（默认 `false`），要开就得改 `backend/.env` + 重启。owner 指令：「部分配置改到 admin 页，不要改 env，不方便」——采集开关属运营参数，应页面上即时生效。

@@ -57,7 +57,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 竞价过程 09:15–09:25（交易日，每 `collection.auction_process.interval_seconds` 默认 20s，限 10–300s） | `auction-process` 竞价**逐帧**采集（S2–S3）：闸门放在 `due` 里（`is_open_auction` + 交易日），窗口外连 DB session 都不开。**开关在后台「数据接口」页**（`collection.auction_process.enabled`，默认关 = 先 shadow 观察）：任务**无条件注册**，跑不跑由配置在运行时决定，页面打开/暂停即时生效，不需要改 env、不需要重启（item 497 起；此前是 `AUCTION_PROCESS_ENABLED` env 门 + 关掉不注册）。读侧见 `auction_process_get` / `GET /market/auction/process`，与 09:25 定盘快照 `auction_daily`（`auction_get`）分工 | `auction_frame` |
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
 | 连续竞价每 2 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 逐只快照落库 + 内存聚合） | `sector_flow_tick`（一拍约 5570 行，一天约 67 万行） |
-| 连续竞价 09:35 后每 3 分钟（09:35–11:30 / 13:00–14:57） | `screen-live` 盘中箱体突破扫描：全市场 `clist` 分页取快照 → 20 根已完成日线现算箱体 → 命中 upsert `screen_live_hit` 并只对新命中发 `market.box_breakout`；间隔走 `collection.screen_live.interval_seconds`（默认 180，60–600），阈值走 `SCREEN_LIVE_*` env | `screen_live_hit` / `event` |
+| 连续竞价 09:35 后每 3 分钟（09:35–11:30 / 13:00–14:57） | `screen-live` 盘中箱体突破扫描：全市场 `clist` 分页取快照 → 20 根已完成日线现算箱体 → 命中 upsert `screen_live_hit` 并只对新命中发 `market.box_breakout`；开关走 `collection.screen_live.enabled`（默认开），间隔走 `collection.screen_live.interval_seconds`（默认 180，60–600），阈值走 `SCREEN_LIVE_*` env | `screen_live_hit` / `event` |
 
 > **item 243 S5（2026-11-26）**：新增 `agent-context-cleanup`（04:10，排在采集与盘中之前）。它沿用
 > `add_daily_job`，**只在交易日跑**——长假期间不跑不影响结果，下一个交易日补跑即可（扫描谓词按
@@ -138,7 +138,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > 10 个交易日没刷新说明任务停了）。
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）、`WEEKLY_MANUAL_BYPASS_CAP`（默认 true；周更任务手动触发的每日上限语义见上）。
-- **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑（**例外：`auction-process` 已在 item 497 解耦**——它无条件注册、`enabled` 默认 False，开关只在后台 `collection.auction_process.enabled`，改配置即时生效；`screen-live` 仍是 env 门）。时点默认值是代码事实（交易所规则 + 文档铁律），但后台页面可通过 `collection.<端点>.at` 在铁律窗口（`at_min`/`at_max`）内调整；数据健康守卫按生效时点判定，不会误报。
+- **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑（**例外：`auction-process`（item 497）与 `screen-live`（item 498）已解耦**——两者都无条件注册，开关只在后台 `collection.auction_process.enabled`（默认关，先 shadow）/ `collection.screen_live.enabled`（默认开，迁前 env 就是 True），改配置即时生效、不用重启；`auction-process` 的读侧 `expected_frames` 也跟随后台间隔算，不再按 env 的 20s）。时点默认值是代码事实（交易所规则 + 文档铁律），但后台页面可通过 `collection.<端点>.at` 在铁律窗口（`at_min`/`at_max`）内调整；数据健康守卫按生效时点判定，不会误报。
 - 状态：`GET /api/v1/system/schedule`（任务表、今日已跑、在跑）；手动补跑 `POST /api/v1/system/schedule/run`。
   启动时 `_ensure_week_history` 完成之前，周更任务在该接口里报 `weekly_history_ready=false`、
   `weekly_attempts=null`、`next_run=null`（页面显示「—」而不是拿空账本算出一个错误时点）；

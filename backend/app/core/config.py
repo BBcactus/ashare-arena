@@ -182,9 +182,9 @@ class Settings(BaseSettings):
     # 只服务「当天 + 最近几个交易日」的实时水位与对拍，16:36 清掉更早的
     sector_flow_tick_retention_days: int = 5
     # 盘中全市场箱体突破扫描（S2，docs/design/live-market-screen.md §6）：
-    # 默认 3 分钟一拍，只在连续竞价 09:35–11:30 / 13:00–14:57 跑；间隔可由数据源页
-    # `collection.screen_live.interval_seconds` 热更（60–600）。阈值走 env，不进数据源页。
-    screen_live_enabled: bool = True
+    # 默认 3 分钟一拍，只在连续竞价 09:35–11:30 / 13:00–14:57 跑。**开关与间隔在后台**
+    # 「数据接口」页（`collection.screen_live.enabled` 默认开 / `interval_seconds` 60–600），
+    # 改配置即时生效，不用改 env 重启（item 498）；阈值仍走 env，不进数据源页。
     screen_live_interval_seconds: float = 180.0
     # 首拍时刻：开盘 5 分钟内量比样本太少，09:35 前整拍跳过
     screen_live_start: str = "09:35"
@@ -240,8 +240,9 @@ class Settings(BaseSettings):
     # 虚拟匹配价/量，落 `auction_frame`（与 auction_daily 并存，不被 matcher/风控读）。
     # **开关与间隔在后台**「数据接口」页（`collection.auction_process.enabled` /
     # `interval_seconds`，默认关 = 先 shadow 观察一周，设计稿 §5.2）：改配置即时生效，
-    # 不用改 env 重启。这里的 `interval_seconds` 只是**注册默认值**，同时给读侧
-    # `GetAuctionProcess.expected_frames` 用。间隔**不要改成 3s/30s**——调度器 tick 20s，
+    # 不用改 env 重启。这里的 `interval_seconds` 只是**注册默认值**，读侧
+    # `GetAuctionProcess.expected_frames` 用的是后台那份（item 498 后由 main 注入），
+    # 只有后台没配过时才退回这个值。间隔**不要改成 3s/30s**——调度器 tick 20s，
     # 30s 实际会退化成 40s；3s 会让一帧（全市场 ≈45 个请求）自激堆积。
     auction_process_interval_seconds: float = 20.0
     # 0 = 全市场（源适配器按 `securities.status='active'` 自解析）；>0 只采前 N 只，

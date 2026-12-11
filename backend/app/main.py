@@ -369,14 +369,20 @@ async def lifespan(app: FastAPI):
     # 出网总闸（片 D）：已下放到每个 agent（`config` 表 scope=<agent id>，缺行=开），
     # 启动时不需要再补全局默认行；存量逐 agent 的初始值由迁移
     # `20261273_agent_web_scope` 从原全局行一次性拷过去。
-    marketdata = MarketDataContainer(settings)
+    # 后台「数据接口」页的开关与间隔：启动时从 config 表灌一次，改配置后由 PUT 立即生效。
+    # 先于行情容器加载：竞价过程的读侧 `expected_frames` 要跟着同一份间隔算（item 498）。
+    datasource_switch = await _load_datasource_switch()
+    app.state.datasource_switch = datasource_switch
+    marketdata = MarketDataContainer(
+        settings,
+        auction_process_interval=lambda: datasource_switch.job_interval(
+            "auction-process", settings.auction_process_interval_seconds
+        ),
+    )
     await marketdata.start()
     # 路由模式：后台切换过的值（config 表）优先，没写过就用 env 默认。
     marketdata.set_routing_mode(await _load_routing_mode(settings))
     app.state.marketdata = marketdata
-    # 后台「数据接口」页的开关与间隔：启动时从 config 表灌一次，改配置后由 PUT 立即生效
-    datasource_switch = await _load_datasource_switch()
-    app.state.datasource_switch = datasource_switch
     # 后台「任务管理」页的暂停开关（task.<slug>.enabled），与采集端点开关是「与」关系
     task_switch = await _load_task_switch()
     app.state.task_switch = task_switch
@@ -770,7 +776,9 @@ async def lifespan(app: FastAPI):
             )
             return (await scanner.execute()).to_dict()
 
-    if settings.screen_live_enabled and marketdata.get_live_screen_quotes is not None:
+    # 开关在后台「数据接口」页（`collection.screen_live.enabled`，默认开，item 498）：
+    # 这里只保留容器守卫（没有全市场快照源就没什么可扫），跑不跑由 DataScheduler 判。
+    if marketdata.get_live_screen_quotes is not None:
         scheduler.add_interval_job(
             "screen-live", settings.screen_live_interval_seconds, _scan_live_screen
         )

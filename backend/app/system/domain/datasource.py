@@ -601,6 +601,9 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         interval_seconds=180.0,
         min_interval_seconds=60.0,
         max_interval_seconds=600.0,
+        # 默认开：迁 admin 前是 env `SCREEN_LIVE_ENABLED=True` 硬门（一直真在跑），
+        # 收口后默认值必须落在这里，否则去 env 门那一刻选股扫描会被静默关掉（item 498）。
+        enabled=True,
         job_names=("screen-live",),
         note="只在连续竞价 09:35 后跑（用例自己跳过）；间隔 60–600 秒，一天约 80 拍",
     ),

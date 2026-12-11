@@ -301,7 +301,7 @@ auction_process_get(
 
 - **一票一序列**，不返回全市场（全市场过程用「先 `auction_get` 排序筛票，再逐票取过程」两步，避免一次回 17 万帧）。
 - **agent 一句话可达**：owner 说「600000 今天竞价过程」→ agent 只需一次 `auction_process_get(code="600000")`，摘要直接给结论（首帧/末帧/峰值/09:20 跳变），细节在 `frames`。
-- `expected_frames` 由时段长度 ÷ 配置间隔算出，`frame_count < expected_frames` 时 `gap` 里给「缺 X 帧」，让 agent 知道数据完整度，而不是把缺帧当「没有变化」。
+- `expected_frames` 由时段长度 ÷ **采集间隔**算出（item 498 起取后台 `collection.auction_process.interval_seconds`，未配过才回退 env `AUCTION_PROCESS_INTERVAL_SECONDS`；与采集侧同一份值，改配置即时生效），`frame_count < expected_frames` 时 `gap` 里给「缺 X 帧」，让 agent 知道数据完整度，而不是把缺帧当「没有变化」。
 - `summary.jump_at_0920` 是最有分析价值的一项：09:20 撤单窗口关闭前后的价格跳变 = 撤单诱多/真实抢筹的分界。
 - `frames` 里的 `t` 用 `captured_at` 的北京时间 `HH:MM:SS`，不要给 UTC ISO（`docs/standards/time.md` 口径）。
 - **不改** `auction_get` 的语义：它仍是「09:25 定盘快照」，`docs/mcp-tools.md:108` 的描述不动，新增工具在 §三「行情类」表末尾追加一行。

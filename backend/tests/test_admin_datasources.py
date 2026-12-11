@@ -12,11 +12,13 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import date, datetime, time
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from app.core.config import settings
+from app.core.config import Settings, settings
+from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.audit.records import AuditRecord
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
@@ -646,6 +648,98 @@ def test_scheduler_runs_auction_process_only_after_admin_enables_it() -> None:
 
     asyncio.run(_scenario())
     assert calls == ["auction-process"]
+
+
+def test_auction_process_read_side_uses_admin_interval() -> None:
+    """item 498：读侧 `expected_frames` 与采集侧同一份间隔（后台热更，不用重启）。
+
+    采集按 `collection.auction_process.interval_seconds` 跑、读侧按 env 的 20s 算，
+    管理员把间隔改成 60s 后「应有 30 帧实际 10 帧」会一直是假的缺帧 gap。
+    读用例在 `container.start()` 里装配，所以这里启动一个无网络容器只为拿它。
+    """
+
+    async def _scenario() -> None:
+        switch = CollectionSwitch()
+        switch.apply("auction_process", {"enabled": True, "interval_seconds": 60})
+        container = MarketDataContainer(
+            Settings(em_edge_enabled=False),
+            auction_process_interval=lambda: switch.job_interval(
+                "auction-process", settings.auction_process_interval_seconds
+            ),
+        )
+        await container.start()
+        try:
+            use_case = container.get_auction_process
+            assert use_case._current_interval() == 60.0
+            # 后台再改一次间隔：同一个用例对象下一次查询就按新值算，不需要重启
+            switch.apply("auction_process", {"interval_seconds": 120})
+            assert use_case._current_interval() == 120.0
+        finally:
+            await container.stop()
+
+    asyncio.run(_scenario())
+
+
+def test_screen_live_endpoint_defaults_on_after_env_gate_removed() -> None:
+    """item 498：screen-live 去掉 `settings.screen_live_enabled` 硬门，默认仍开。
+
+    迁 admin 前它靠 env 默认 True 一直在跑；去门那一刻如果注册表默认关，
+    选股扫描会被静默迁没。开关真相只在 `collection.screen_live.enabled`。
+    """
+    spec = endpoint("screen_live")
+    assert spec.job_names == ("screen-live",)
+    assert spec.defaults()["enabled"] is True
+    assert spec.defaults()["interval_seconds"] == 180.0
+    assert (spec.min_interval_seconds, spec.max_interval_seconds) == (60.0, 600.0)
+
+    switch = CollectionSwitch()
+    assert switch.job_enabled("screen-live") is True
+    switch.apply("screen_live", {"enabled": False})
+    assert switch.job_enabled("screen-live") is False
+
+    # env 字段已删、main.py 不再读它：谁把门写回去就该红
+    assert not hasattr(settings, "screen_live_enabled")
+    main_source = (Path(__file__).resolve().parents[1] / "app" / "main.py").read_text(
+        encoding="utf-8"
+    )
+    assert "screen_live_enabled" not in main_source
+
+
+def test_scheduler_runs_screen_live_until_admin_disables_it() -> None:
+    """默认开（等价于迁移前的 env True）；管理员关掉后下一个 tick 就停手。"""
+    switch = CollectionSwitch()
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        is_enabled=switch.job_enabled,
+        interval_of=switch.job_interval,
+    )
+    scheduler._jobs = []
+    calls: list[str] = []
+
+    async def _job() -> dict[str, Any]:
+        calls.append("screen-live")
+        return {"hits": 0}
+
+    scheduler.add_interval_job("screen-live", 180.0, _job)
+
+    async def _scenario() -> None:
+        switch.apply("screen_live", {"enabled": False})
+        assert await scheduler.tick(now=_at(9, 59)) == []
+        await asyncio.sleep(0.01)
+        assert calls == []
+
+        switch.apply("screen_live", {"enabled": True})
+        assert await scheduler.tick(now=_at(10, 0)) == ["screen-live"]
+        await asyncio.sleep(0.01)
+
+        # 冷却期（180s）早过：10:10 仍然跳过的唯一原因就是后台关了
+        switch.apply("screen_live", {"enabled": False})
+        assert await scheduler.tick(now=_at(10, 10)) == []
+        await asyncio.sleep(0.01)
+
+    asyncio.run(_scenario())
+    assert calls == ["screen-live"]
 
 
 def test_scheduler_uses_configured_interval() -> None:

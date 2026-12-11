@@ -8,8 +8,10 @@
 口径（docs/design/auction-process-capture.md §3.2 / §4.6）：
 - 帧时间 `t` 一律北京时间 `HH:MM:SS`；库里 `captured_at` 是 timestamptz，
   asyncpg 读回 UTC-aware，必须 `to_cn()` 再格式化。
-- `expected_frames` = 查询时段长度 ÷ 采集间隔（`AUCTION_PROCESS_INTERVAL_SECONDS`），
-  与实际帧数比较；少帧写 `gap`「缺 X 帧」，不把缺口当正常。
+- `expected_frames` = 查询时段长度 ÷ 采集间隔，与实际帧数比较；少帧写 `gap`「缺 X 帧」，
+  不把缺口当正常。采集间隔取**运行时**值（`interval_provider`，后台「数据接口」页的
+  `collection.auction_process.interval_seconds`），不是启动时读死的 `settings` 值——
+  item 497 之后开关与间隔都在后台调，读侧按 env 的 20s 算会和管理员改过的间隔对不上。
 - `unmatched_volume` / `unmatched_side` 源端拿不到时保持 NULL 并在 `gap` 说明，
   **不估算**；`bid1` / `ask1` 缺价也保持 NULL。
 - `summary` 全部由本次返回的帧现算：first/last/high/low、09:20 前后跳变、
@@ -34,6 +36,7 @@ from app.shared.kernel.time import combine_cn, now_cn, to_cn, trade_date_of
 from app.shared.kernel.trading_rules import limit_prices, normalize_code
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
+IntervalProvider = Callable[[], float]
 
 DEFAULT_START_TIME = time(9, 15)
 DEFAULT_END_TIME = time(9, 25)
@@ -53,11 +56,35 @@ EVIDENCE = (
 class GetAuctionProcess:
     """单票某交易日的竞价过程帧 + 现算摘要。"""
 
-    def __init__(self, repo_scope: RepoScope, *, interval_seconds: float = 20.0) -> None:
+    def __init__(
+        self,
+        repo_scope: RepoScope,
+        *,
+        interval_seconds: float = 20.0,
+        interval_provider: IntervalProvider | None = None,
+    ) -> None:
         if interval_seconds <= 0:
             raise ValueError(f"auction_process_interval_seconds 必须为正数：{interval_seconds}")
         self._repo_scope = repo_scope
+        # `interval_seconds` 是注册默认值（`settings.auction_process_interval_seconds`）；
+        # `interval_provider` 是运行时真值，由 main 注入后台采集开关的同一份配置，
+        # 每次 execute 取一次快照 → 管理员改完间隔下一次查询就按新值算覆盖率。
         self._interval = float(interval_seconds)
+        self._interval_provider = interval_provider
+
+    def _current_interval(self) -> float:
+        """当前采集间隔（秒）；provider 缺省/取不到/非正数时退回注册默认值。
+
+        配置表被手写脏值不该让读接口 500：这里只影响「应有几帧」的对照基准，
+        退回注册默认仍比报错有用。
+        """
+        if self._interval_provider is None:
+            return self._interval
+        try:
+            value = float(self._interval_provider())
+        except (TypeError, ValueError):
+            return self._interval
+        return value if value > 0 else self._interval
 
     async def execute(
         self,
@@ -103,7 +130,8 @@ class GetAuctionProcess:
 
         truncated = len(rows) > limit
         frames = rows[:limit]
-        expected = _expected_frames(start, end, self._interval)
+        interval = self._current_interval()
+        expected = _expected_frames(start, end, interval)
         as_of = frames[-1]["captured_at"]
 
         fact = {
@@ -125,7 +153,7 @@ class GetAuctionProcess:
             miss = expected - len(frames)
             if miss > 0:
                 gaps.append(
-                    f"缺 {miss} 帧（{start:%H:%M}–{end:%H:%M} 按 {self._interval:g}s 间隔"
+                    f"缺 {miss} 帧（{start:%H:%M}–{end:%H:%M} 按 {interval:g}s 间隔"
                     f"应有 {expected} 帧，实际 {len(frames)}）"
                 )
         blank = sum(1 for row in frames if row.get("unmatched_volume") is None)

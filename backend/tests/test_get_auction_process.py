@@ -140,6 +140,42 @@ def test_frames_and_summary_arithmetic() -> None:
     assert repo.searches[-1]["code"] == "600000"
 
 
+def test_expected_frames_follow_runtime_interval_provider() -> None:
+    """item 498：期望帧数按运行时采集间隔算（后台热更即生效），不是启动时读死的 env 值。"""
+    repo = _Repo(_frames())
+    current = {"seconds": 20.0}
+    use_case = GetAuctionProcess(_scope(repo), interval_provider=lambda: current["seconds"])
+
+    first = asyncio.run(use_case.execute("600000", trade_date=DAY))
+    assert first.fact is not None and first.fact["expected_frames"] == 30
+
+    # 管理员在「数据接口」页把间隔改成 60s：下一次查询就按 60s 算（10 分钟 / 60s）
+    current["seconds"] = 60.0
+    second = asyncio.run(use_case.execute("600000", trade_date=DAY))
+    assert second.fact is not None and second.fact["expected_frames"] == 10
+    assert second.gap is not None
+    assert "按 60s 间隔应有 10 帧，实际 4" in second.gap
+
+
+def test_expected_frames_fall_back_to_registered_default_on_bad_provider() -> None:
+    """provider 取到脏值（0 / 非数）只影响对照基准，退回注册默认，不让读接口报 500。"""
+    repo = _Repo(_frames())
+
+    def _zero() -> float:
+        return 0.0
+
+    def _broken() -> float:
+        raise TypeError("配置表手写脏值")
+
+    for provider in (_zero, _broken):
+        result = asyncio.run(
+            GetAuctionProcess(_scope(repo), interval_provider=provider).execute(
+                "600000", trade_date=DAY
+            )
+        )
+        assert result.fact is not None and result.fact["expected_frames"] == 30
+
+
 def test_empty_frames_reports_gap_not_zero() -> None:
     repo = _Repo([])
     result = asyncio.run(
