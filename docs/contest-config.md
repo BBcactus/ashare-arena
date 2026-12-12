@@ -429,12 +429,19 @@ draft → published → applying → running → settling → finished → archi
 
 | 出口 | 标记 | 说明 |
 |---|---|---|
-| 净值快照（`TradingAccountPort.snapshot` / `snapshots_bulk`） | 持仓行 `stale` + 账户级 `stale_codes` + gap `{code}:quote.missing` | 两条路径**逐字段同口径**（有跨路径一致性护栏），行情端口整体报错另记 `quote.unavailable` |
-| 排行榜 `GET /contests/{id}/leaderboard`（含 MCP `contest_leaderboard`） | `items[].stale` / `items[].stale_codes` / `items[].positions_detail[].stale`，`fact.gaps` 含代码 | 实时榜与赛末冻结榜同一组字段 |
-| 每日名次快照 `leaderboard_snapshot` | 新增列 `stale_codes`（jsonb，默认 `[]`，迁移 `20261289`） | 结算与冻结榜只读这张表，痕迹不落库就追不回 |
+| 净值快照（`TradingAccountPort.snapshot` / `snapshots_bulk`） | 持仓行 `stale` + 账户级 `stale_codes` + gap `{code}:quote.missing` | 两条路径**逐字段同口径**（有跨路径一致性护栏）；**行情端口整体报错只记顶层 `quote.unavailable`、不写 `stale_codes`**（源故障≠停牌，见下「两种缺口怎么区分」） |
+| 排行榜 `GET /contests/{id}/leaderboard`（含 MCP `contest_leaderboard`） | `items[].stale` / `items[].stale_codes` / `items[].positions_detail[].stale`，`fact.gaps` 含代码 | 实时榜与赛末冻结榜同一组字段；但**盘中 `stale_codes` 与 `positions_detail` 同受可见性闸门约束**（别人持仓只给数量不给标的），盘中只回 `stale` 布尔，收盘/定格后才回代码；`fact.gaps` 始终带代码（运维对账出口，不随榜单可见性裁剪） |
+| 每日名次快照 `leaderboard_snapshot` | 新增列 `stale_codes`（jsonb，默认 `[]`，迁移 `20261289`） | 结算与冻结榜只读这张表，痕迹不落库就追不回；**只存单票无行情形态**，整体源故障不入此列 |
 | 收盘作业回执（`ContestSessionClose`） | `gaps` 含代码；`contest.session_close` 事件带 `stale` / `stale_codes` | agent 盘后复盘能看出当日净值是降级的 |
 | 结算回执（`SettleContest`） | `gaps` 含代码；`paid[]` / `eliminated[]` 各带 `stale` / `stale_codes`；`contest.eliminated` 事件同带 | 奖金与出局依据可核对 |
 | 爆仓巡检（`ScanContestBusts`） | `gaps` 含代码；`eliminated[]` 带 `stale` / `stale_codes`；事件带 `equity` / `return_pct` | 巡检原先**完全丢弃**快照 gaps，现已接上 |
+
+**两种缺口怎么区分（P2 评审定案）**：`quote.unavailable` 与 `{code}:quote.missing` **互斥**——
+前者是**行情端口整体失败**（一次源故障，重跑即可，整户每只票都拿不到价，但不代表任何一只停牌），
+后者是**源正常返回、但这一只没行**（停牌/退市/源里没有）。整体故障时**不把持仓代码写进
+`stale_codes`、也不发逐票 `quote.missing` gap**，只在顶层记一条 `quote.unavailable`；否则一次
+源抖动会把整户持仓永久标成「停牌」，事后与真停牌无法区分。两条快照路径（逐账户 / 批量）与
+收盘落库、结算重放、爆仓巡检**统一遵守此规则**。
 
 **不变的东西（这是本片的核心约束，不是副作用）**：名次排序键、`return_pct`、奖金档位、
 爆仓线 `bust_threshold` 的判定**一律照旧按这份估值计算**，不因为 `stale=true` 而加重或减轻。
@@ -450,9 +457,10 @@ draft → published → applying → running → settling → finished → archi
 
 标记只是把问题递到人面前，处置要人做：
 
-1. **先看是哪种**：`stale` 不等于停牌。行情端口整体报错走的是 `quote.unavailable`（源故障，
-   重跑即可）；只有单只票缺行才是「停牌 / 退市 / 源里没有」，`docs/data-source-inventory.md`
-   的坑表里有各源的行为差异。
+1. **先看是哪种**：`stale` 不等于停牌。行情端口整体报错走的是**顶层** `quote.unavailable`
+   （源故障，重跑即可，不会有任何 `stale_codes` 或 `{code}:quote.missing`）；只有单只票缺行
+   才是「停牌 / 退市 / 源里没有」，此时才有 `stale_codes` 与 `{code}:quote.missing`。
+   `docs/data-source-inventory.md` 的坑表里有各源的行为差异。
 2. **停牌（合理，不处理）**：赛期内正常现象，按 `last_price` 估值继续比赛，无需干预。
    复牌后下一次收盘作业自然回到实时价，历史快照保留当时的 `stale_codes` 作为口径说明。
 3. **退市 / 长期无行情（要人工确认）**：`last_price` 会一路冻结到结算，等于让一个不再交易的

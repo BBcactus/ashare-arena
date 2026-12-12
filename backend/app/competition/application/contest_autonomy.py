@@ -28,6 +28,7 @@ from app.competition.domain.models import (
     ContestRankRecord,
     ContestStatus,
     EntryStatus,
+    canonical_stale_codes,
 )
 from app.competition.domain.ports import (
     AgentDirectoryPort,
@@ -172,6 +173,8 @@ class ContestSessionOpen:
                     "agent_id": agent_id,
                     "return_pct": record.return_pct,
                     "equity": record.equity,
+                    # 昨日快照里存的降级代码（审计 P2-15）：盘前事件据此提醒 owner。
+                    "stale_codes": canonical_stale_codes(record.stale_codes),
                     "_seq": seq_by_agent.get(agent_id, 0),
                 }
                 for agent_id, record in baseline.items()
@@ -199,6 +202,10 @@ class ContestSessionOpen:
                         "equity": str(row["equity"]) if row else None,
                         "gap_to_prev": row["gap_to_prev"] if row else None,
                         "gap_to_next": row["gap_to_next"] if row else None,
+                        # 昨日净值里有停牌价时，盘前就得让 agent 知道（审计 P2-15）：
+                        # 数据就在 baseline 快照的 stale_codes 里，过去漏标。
+                        "stale": bool(row.get("stale_codes")) if row else False,
+                        "stale_codes": list(row.get("stale_codes", ())) if row else [],
                         "first_day": row is None,
                         "schedule_hint": (
                             "今天开盘前：先看昨日名次与差距，判断今天是否调仓；"
@@ -395,6 +402,9 @@ class ContestSessionClose:
                                 "equity": str(row["equity"]),
                                 "gap_to_prev": row["gap_to_prev"],
                                 "gap_to_next": row["gap_to_next"],
+                                # 名次变了，但净值的降级来源不变（审计 P2-15）：随事件带出。
+                                "stale": bool(row.get("stale_codes")),
+                                "stale_codes": list(row.get("stale_codes", ())),
                                 "threshold": rank_threshold,
                             },
                             dedupe_key=f"contest:{contest.id}:rank_moved:{entry.agent_id}:{today.isoformat()}",

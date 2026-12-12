@@ -1753,7 +1753,14 @@ class GetLeaderboard:
                     # 估值降级标记（审计 P2-15）：净值里含「无行情、按 last_price 计」的票。
                     # 只标记，不改名次/奖金/爆仓判定；逐票明细里另有同名的 stale。
                     "stale": snapshot.stale,
-                    "stale_codes": list(snapshot.stale_codes),
+                    # 盘中只给「是否降级」（布尔，不暴露标的）；收盘后或赛事定格后才给代码，
+                    # 与 positions_detail 同一可见性闸门（审计 P2-15：不能借 stale_codes
+                    # 绕过 item 375「盘中别人持仓只给数量、不给标的」的抄作业防护）。
+                    "stale_codes": (
+                        list(snapshot.stale_codes)
+                        if visibility.others_positions_visible
+                        else []
+                    ),
                     # 盘中为 None：数量能看，标的不能看（抄作业）。
                     "positions_detail": (
                         [item.to_payload() for item in snapshot.positions_detail]
@@ -1860,6 +1867,8 @@ class GetLeaderboard:
             # 冻结榜的降级痕迹来自快照随行存的 `stale_codes`（审计 P2-15）：结算后账户已
             # 归档清零，不能重估，只能读当时落库的那份。gap 文本与实时榜逐持仓降级同口径。
             stale_codes = canonical_stale_codes(record.stale_codes)
+            # 出口去重：多个账户持有同一只停牌票时，逐行 append 会让同一 gap 出现 N 次，
+            # agent 按 gap 计数就会把一次源故障读成 N 次（审计 P2-15）。
             gaps.extend(quote_missing_gaps(stale_codes))
             rows.append(
                 {
@@ -1901,7 +1910,9 @@ class GetLeaderboard:
                 "count": len(rows),
                 "visibility": contest_visibility(contest, moment).to_payload(),
                 "updated_at": as_of.isoformat(),
-                "gaps": gaps,
+                # 出口去重（审计 P2-15）：多个账户持同一只停牌票时逐行 append 会让同一
+                # gap 出现 N 次，按 gap 计数消费的 agent 会把一次故障读成 N 次。
+                "gaps": list(dict.fromkeys(gaps)),
             },
             evidence=(
                 "赛末冻结快照（leaderboard_snapshot，15:10 收盘作业写入）："
@@ -2204,8 +2215,10 @@ class SettleContest:
         # 回执 gaps 与逐人明细，供对账与人工确认（停牌合理、退市/长期无行情要人看）。
         # **判定口径完全不变**：名次、奖金、爆仓线一律照旧按这份净值算。
         stale_by_agent: dict[UUID, tuple[str, ...]] = {}
-        for agent_id, record in frozen_at_final.items():
-            codes = canonical_stale_codes(record.stale_codes)
+        for agent_id, stale_record in frozen_at_final.items():
+            # 变量名不复用 `record`：下方发奖/战绩循环里 `record = frozen.get(...)` 是
+            # `ContestRankRecord | None`，同名会让 mypy 把两处绑成同一类型（P2 评审）。
+            codes = canonical_stale_codes(stale_record.stale_codes)
             if codes:
                 stale_by_agent[agent_id] = codes
                 gaps.extend(quote_missing_gaps(codes))
@@ -2567,6 +2580,7 @@ class ScanContestBusts:
             "scanned_contests": scanned,
             "unsettled_total": len(candidates),
             "eliminated": eliminated,
-            "gaps": gaps,
+            # 出口去重：同场多人持同一只停牌票时，逐账户 snapshot.gaps 会重复同一条。
+            "gaps": list(dict.fromkeys(gaps)),
             "as_of": to_beijing_iso(at),
         }

@@ -739,15 +739,20 @@ class TradingAccountAdapter:
         detail: list[PositionSnapshot] = []
         codes = [p.code for p in positions]
         quotes = {}
+        quote_outage = False
         if codes:
             try:
                 quotes = await self.market.quotes(codes)
             except Exception:  # noqa: BLE001 - 行情失败降级到快照价，不阻断排行榜
+                # 整体故障 ≠ 单只票停牌：只记顶层 gap，绝不把每只票写进 stale_codes。
+                # 持久化的 stale_codes 只表示「源正常返回但这一只没行」，供人工确认流程区分。
+                quote_outage = True
                 gaps.append("quote.unavailable")
         for position in positions:
             quote = quotes.get(position.code)
             price = quote.price if quote is not None else position.last_price
-            stale = quote is None
+            # 整体故障时拿不到价是源故障，不是这只票的停牌证据；不标 stale、不记逐票 gap。
+            stale = quote is None and not quote_outage
             if stale:
                 gaps.append(quote_missing_gap(position.code))
                 stale_codes.append(position.code)
@@ -838,7 +843,9 @@ class TradingAccountAdapter:
             for position in positions:
                 quote = account_quotes.get(position.code)
                 price = quote.price if quote is not None else position.last_price
-                stale = quote is None
+                # 与逐账户 snapshot() 同口径：整体故障只记顶层 quote.unavailable，
+                # 不把代码写进持久化的 stale_codes（那列只表示单只票停牌/退市形态）。
+                stale = quote is None and not quote_outage
                 if stale:
                     gaps.append(quote_missing_gap(position.code))
                     stale_codes.append(position.code)

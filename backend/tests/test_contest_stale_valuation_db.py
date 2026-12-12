@@ -20,7 +20,7 @@ A 股模拟盘赛期短、停牌常见，按 0 计会把人误杀出局，所以
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -35,7 +35,7 @@ from app.competition.application.contests import (
 from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.shared.infra.db import session_scope
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import CN_TZ, now_cn
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
     _create_contest,
@@ -203,15 +203,20 @@ async def test_leaderboard_marks_stale_row_without_moving_ranks() -> None:
         stale_code = _code(2)
         missing = {stale_code}
         market = _SparseQuotes(missing)
+        # 显式注入一个**交易日盘中**时刻（2026-11-30 10:00，与 item 375 的可见性用例同款）：
+        # 不能用默认 `now_cn()`（非交易日/收盘后跑用例会变成「可见」，掩盖盘中闸门）。
+        intraday = datetime(2026, 11, 30, 10, 0, tzinfo=CN_TZ)
         async with session_scope() as session:
             result = await GetLeaderboard(
                 SqlContestRepository(session), SqlAgentDirectory(), _trading(market)
-            ).execute(contest_id=contest_id, limit=200)
+            ).execute(contest_id=contest_id, limit=200, now=intraday)
         rows = {row["agent_name"]: row for row in result.fact["items"]}
         # 停牌户：仍按 last_price 估值排在中间，不出局、不掉到榜尾当 0。
         stale_row = rows[f"{tag}.a.2"]
         assert stale_row["stale"] is True, "行级 stale 标记缺失"
-        assert stale_row["stale_codes"] == [stale_code], "行级 stale_codes 缺失"
+        # 盘中（显式注入 10:00）别人持仓只给数量、不给标的：stale_codes 同样隐藏，
+        # 只留布尔标记 —— 否则可借 stale_codes 绕过 item 375 的抄作业防护（P2-15 评审）。
+        assert stale_row["stale_codes"] == [], "盘中不应暴露别人持仓代码"
         assert Decimal(stale_row["equity"]) == STALE_EQUITY
         assert stale_row["bust"] is False, "停牌不该被当成爆仓"
         # 有行情的两户不受影响。
@@ -253,6 +258,9 @@ async def test_leaderboard_positions_detail_marks_stale_after_close() -> None:
         assert row["positions_detail"] is not None, "用例前提：收盘后应下发持仓明细"
         assert row["positions_detail"][0]["stale"] is True
         assert Decimal(row["positions_detail"][0]["last_price"]) == Decimal("10.00")
+        # 收盘后标的可见，stale_codes 随之可见（盘中隐藏的那份，见 test_leaderboard_marks_...）。
+        assert row["stale"] is True
+        assert row["stale_codes"] == [_code(1)]
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
@@ -327,9 +335,11 @@ async def test_settlement_reports_stale_codes_and_frozen_row_shows_them() -> Non
                 SqlContestRepository(session), SqlAgentDirectory(), _trading(_SparseQuotes(set()))
             ).execute(contest_id=contest_id)
         assert f"{missing}:quote.missing" in receipt["gaps"], "结算 gaps 看不到被降级的代码"
+        # 停牌户名次 2 就在发奖档位内，必须真发一笔——否则下面的 for 会空转（P3 评审）。
         stale_paid = [item for item in receipt["paid"] if item["agent_id"] == seeded[1]["agent_id"]]
-        for item in stale_paid:
-            assert item["stale_codes"] == [missing]
+        assert len(stale_paid) == 1, f"停牌户应恰有一笔奖金，实际 {receipt['paid']}"
+        assert stale_paid[0]["stale"] is True
+        assert stale_paid[0]["stale_codes"] == [missing]
 
         async with session_scope() as session:
             frozen = await GetLeaderboard(

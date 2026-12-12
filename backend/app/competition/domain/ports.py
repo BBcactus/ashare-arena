@@ -77,6 +77,10 @@ class AccountSnapshot:
     #: 本次估值里**无行情、按持仓 `last_price` 计**的代码（竞赛审计 P2-15）。
     #: 与 `gaps` 里的 `{code}:quote.missing` 同源；账户级标记从这里取，不再靠解析 gap 文本。
     #: 定案口径：停牌/退市继续按 `last_price` 估值（按 0 计会误伤），但必须显式可追溯。
+    #: **只表示单只票无行情**：行情端口整体故障走顶层 `quote.unavailable`，不写进这里
+    #: （否则事后与停牌/退市无法区分，违背 contest-config 人工确认流程第 1 步）。
+    #: 注意与 marketdata 的 `sector_flow.local.stale_codes`（int，沿用上一拍的**只数**）
+    #: 同名不同义——两处无 import 关系、字段也不在同一响应里，但别混用；本字段是代码列表。
     stale_codes: tuple[str, ...] = ()
     #: 账户是否已归档（`archived_at` 非空）。收口后的比赛账户会被清零（cash=0、
     #: initial_capital=0），读路径必须据此识别「账户已归档但报名仍 ACTIVE」的两段

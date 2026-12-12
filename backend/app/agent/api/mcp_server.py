@@ -2915,9 +2915,11 @@ async def contest_withdraw(
     "已结算/已结束/已取消的赛事读赛末冻结快照（leaderboard_snapshot）：名次/收益/净值定格，"
     "不再随行情变化；没有快照的报名不占名次、不给奖金（rank/prize 为 null），已淘汰者不因账户回升复活。"
     "**估值口径**：持仓停牌/退市/源里无行情时**仍按该票最近一次价（last_price）计价、不按 0 计**"
-    "（赛期短、停牌常见，按 0 会误杀），但会在该行标 `stale=true`、列出 `stale_codes`，并在 "
-    "fact.gaps 里记 `{code}:quote.missing`；`positions_detail[].stale` 指到具体哪只票。"
-    "看到 stale 行**不要当成净值真跌**——先核对那只票是停牌还是已退市（退市/长期无行情需人工处理）。"
+    "（赛期短、停牌常见，按 0 会误杀），但会在该行标 `stale=true`，并在 fact.gaps 里记 "
+    "`{code}:quote.missing`；`stale_codes` / `positions_detail` 与别人持仓标的同受可见性闸门"
+    "（盘中只回 stale 布尔与数量、收盘后才回代码与明细）。看到 stale 行**不要当成净值真跌**——"
+    "先核对那只票是停牌还是已退市（退市/长期无行情需人工处理）。整段行情源故障只记 "
+    "`quote.unavailable`、不会把持仓标成停牌。"
     "失败：空榜单表示还没有有效账户快照，不是没选手。"
 )
 async def contest_leaderboard(
