@@ -42,6 +42,7 @@ from app.trading.domain.models import (
     AccountBinding,
     LedgerEntry,
     LedgerType,
+    QuoteView,
     money,
 )
 from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
@@ -775,12 +776,15 @@ class TradingAccountAdapter:
     async def snapshots_bulk(
         self, account_ids: list[UUID], *, now: datetime | None = None
     ) -> dict[UUID, AccountSnapshot | None]:
-        """批量净值快照（排行榜 / 结算，审计 P2-10）：一次会话 + 一次行情，取代逐账户 snapshot()。
+        """批量净值快照（排行榜 / 结算，审计 P2-10）：happy path 一次会话 + 一次行情请求。
 
         与 snapshot() 逐账户同口径：缺行情的票降级 `last_price` 并记 `{code}:quote.missing`；
-        整批行情请求抛异常时，有持仓的账户记 `quote.unavailable`（再逐票记 missing）。
-        账户不存在的 id → None（与 snapshot() 返回 None 一致）。所有持仓代码去重后一次请求，
-        所以行情调用次数与账户数无关。
+        账户不存在的 id → None。
+
+        **行情故障域按账户隔离（PR #313 对抗评审 P1-1）**：先一次性批量请求全部代码；
+        整批抛错时**退化为逐账户请求**，只有本账户自己的代码集确实拿不到价，才把该账户
+        降级到 `last_price` 并记 `quote.unavailable`——一个账户持有的毒码/停牌票不会再让
+        整榜 200 人一起降级（旧逐账户路径本来就是这个爆炸半径，这里保持等价）。
         """
         ids = list(dict.fromkeys(account_ids))
         if not ids:
@@ -790,16 +794,15 @@ class TradingAccountAdapter:
             accounts = await repo.get_accounts_bulk(ids)
             positions_by_account = await repo.list_positions_bulk(ids)
             trades_by_account = await repo.count_trades_bulk(ids, trade_date_of(moment))
-        codes = sorted(
-            {p.code for plist in positions_by_account.values() for p in plist}
-        )
-        quotes: dict[str, object] = {}
-        quote_failed = False
+        codes = sorted({p.code for plist in positions_by_account.values() for p in plist})
+        # happy path：一次端口调用覆盖全部代码。失败时下面逐账户兜底，把故障域收窄回单账户。
+        bulk_quotes: dict[str, QuoteView] | None = None
+        bulk_failed = False
         if codes:
             try:
-                quotes = await self.market.quotes(codes)
+                bulk_quotes = await self.market.quotes(codes)
             except Exception:  # noqa: BLE001 - 行情失败降级到快照价，不阻断排行榜
-                quote_failed = True
+                bulk_failed = True
         out: dict[UUID, AccountSnapshot | None] = {}
         for account_id in ids:
             account = accounts.get(account_id)
@@ -808,12 +811,23 @@ class TradingAccountAdapter:
                 continue
             positions = positions_by_account.get(account_id, [])
             gaps: list[str] = []
-            if quote_failed and positions:
+            account_quotes: dict[str, QuoteView] = bulk_quotes or {}
+            quote_outage = False
+            if bulk_failed and positions:
+                # 整批失败：只按本账户的代码集重试，拿到价的账户不受其它账户毒码牵连。
+                try:
+                    account_quotes = await self.market.quotes(
+                        sorted({p.code for p in positions})
+                    )
+                except Exception:  # noqa: BLE001 - 只有本账户拿不到价才降级
+                    account_quotes = {}
+                    quote_outage = True
+            if quote_outage:
                 gaps.append("quote.unavailable")
             market_value = Decimal("0.00")
             detail: list[PositionSnapshot] = []
             for position in positions:
-                quote = quotes.get(position.code)
+                quote = account_quotes.get(position.code)
                 price = quote.price if quote is not None else position.last_price
                 if quote is None:
                     gaps.append(f"{position.code}:quote.missing")
@@ -863,7 +877,10 @@ class TradingAccountAdapter:
         async with trading_repo_scope() as repo:
             accounts = await repo.get_accounts_bulk(ids)
         # 与 account_archived 同口径：账户不存在 → False。
-        return {account_id: bool(accounts.get(account_id) and accounts[account_id].archived) for account_id in ids}
+        return {
+            account_id: bool(accounts.get(account_id) and accounts[account_id].archived)
+            for account_id in ids
+        }
 
     async def entry_fee_totals(self, contest_id: int) -> tuple[Decimal, Decimal]:
         """本场报名费流水合计 (charged, refunded)，结算前校验奖金池与实收净额一致用（P2-1）。"""

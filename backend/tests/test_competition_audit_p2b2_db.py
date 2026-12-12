@@ -257,6 +257,19 @@ async def _prize_ledger(contest_id: int) -> list[tuple[uuid.UUID, Decimal]]:
 async def _cleanup(tag: str, contest_ids: list[int]) -> None:
     """按 tag / contest_id 反向清库：战绩 → 快照 → 报名 → 事件 → 账户/流水/持仓 → agent → principal。"""
     async with session_scope() as session:
+        # 兜底：本 tag 命名的赛事即使没被 id 追踪（造数中途异常、误创建）也一并收掉，
+        # 否则会污染 list_contests 之类对「running 集合」做精确断言的既有用例。
+        named_ids = list(
+            (
+                await session.execute(
+                    text("SELECT id FROM contest WHERE name LIKE :like"),
+                    {"like": f"{tag}%"},
+                )
+            )
+            .scalars()
+            .all()
+        )
+        contest_ids = list(dict.fromkeys([*contest_ids, *(int(cid) for cid in named_ids)]))
         principal_ids = list(
             (
                 await session.execute(
@@ -422,6 +435,45 @@ class _CountingQuotes:
         }
 
 
+class _PoisonQuotes:
+    """按批次内容选择性失败的行情源（PR #313 对抗评审 P1-1 的攻击形态）。
+
+    请求里含 `poison` 就整批抛错（模拟上游按 50 只分批、任一批失败即整调用抛），
+    否则正常返回实时价——用来验证批量快照的故障域仍收在单账户内、没扩成整榜降级。
+    """
+
+    def __init__(self, poison: str, price: str = "11.00") -> None:
+        self.poison = poison
+        self.calls: list[list[str]] = []
+        self._price = Decimal(price)
+
+    async def quotes(self, codes: list[str]):
+        from datetime import datetime
+
+        from app.marketdata.domain.models import Quote
+
+        self.calls.append(list(codes))
+        if self.poison in codes:
+            raise RuntimeError(f"quote source failed on batch containing {self.poison}")
+        now = datetime.now()
+        return {
+            code: Quote(
+                code=code,
+                name=code,
+                price=self._price,
+                change_pct=Decimal(0),
+                prev_close=self._price,
+                limit_up=None,
+                limit_down=None,
+                volume=0,
+                amount=Decimal(0),
+                as_of=now,
+                ingested_at=now,
+            )
+            for code in codes
+        }
+
+
 # ---------------------------------------------------------------- P2-09
 
 
@@ -483,7 +535,10 @@ async def test_settlement_writes_records_for_all_beyond_200() -> None:
 
 
 async def test_prize_split_longer_than_board_is_rejected() -> None:
-    """prize_split 档位数超过排行榜可见上限（200）→ 建赛/改赛 422。"""
+    """prize_split 档位数超过接口可返回上限（200）→ 建赛/改赛 422；空列表 → 明确 422。
+
+    口径：200 是排行榜接口 `limit` 的上限（默认 50、前端不传），不是「当前 UI 只看 200」。
+    """
     tag = f"i109b2v-{uuid.uuid4().hex[:8]}"
     contest_id = 0
     today = now_cn().date()
@@ -500,6 +555,18 @@ async def test_prize_split_longer_than_board_is_rejected() -> None:
                 )
             assert exc.value.code == "contest.prize_split_too_long"
 
+        # 空列表是明确的非法输入（0 档），建赛/改赛都给 `contest.prize_split_empty`，
+        # 不再「建赛静默换默认三档、改赛报比例错」两套口径（评审 P3-4）。
+        async with session_scope() as session:
+            with pytest.raises(InvalidArgument) as empty_create:
+                await CreateContest(SqlContestRepository(session)).execute(
+                    name=f"{tag} 空奖档赛",
+                    start_date=today,
+                    duration=Duration.SPRINT_30,
+                    prize_split=[],
+                )
+            assert empty_create.value.code == "contest.prize_split_empty"
+
         # 合法建赛（默认三档，未开赛）后再改赛越界，也应 422。
         async with session_scope() as session:
             created = await CreateContest(SqlContestRepository(session)).execute(
@@ -515,6 +582,122 @@ async def test_prize_split_longer_than_board_is_rejected() -> None:
                     contest_id=contest_id, prize_split=too_long
                 )
             assert exc2.value.code == "contest.prize_split_too_long"
+        async with session_scope() as session:
+            with pytest.raises(InvalidArgument) as empty_update:
+                await UpdateContest(SqlContestRepository(session)).execute(
+                    contest_id=contest_id, prize_split=[]
+                )
+            assert empty_update.value.code == "contest.prize_split_empty"
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def _create_legacy_contest(
+    tag: str, tiers: int, *, prize_pool: Decimal = Decimal("0.00"), started: bool = False
+) -> int:
+    """直造一个「存量 >200 档」赛事（绕过建赛校验，模拟新约束上线前已存在）。
+
+    started=False → 未开赛（APPLYING，赛期在未来，用于改赛校验矩阵）；
+    started=True → 已开赛在跑（RUNNING，赛期在过去，可 `_end_contest` 推成可结算）。
+    """
+    today = now_cn().date()
+    if started:
+        start_date, end_date = today - timedelta(days=10), today + timedelta(days=20)
+    else:
+        start_date, end_date = today + timedelta(days=5), today + timedelta(days=35)
+    legacy = Contest(
+        id=None,
+        name=f"{tag} 存量超档赛",
+        start_date=start_date,
+        end_date=end_date,
+        duration=Duration.SPRINT_30,
+        status=ContestStatus.RUNNING if started else ContestStatus.APPLYING,
+        initial_capital=Decimal("100000.00"),
+        prize_pool=prize_pool,
+        prize_split=[round(1.0 / tiers, 6)] * tiers,
+    )
+    async with session_scope() as session:
+        created = await SqlContestRepository(session).create_contest(legacy)
+        await session.commit()
+    assert created.id is not None
+    return created.id
+
+
+async def test_legacy_prize_split_is_editable_grandfathered() -> None:
+    """存量 >200 档赛事不再被新校验锁死（PR #313 评审 P2-1 核心）。
+
+    旧实现无条件校验存量值：改名被 422、缩短又撞开赛锁定，无出口。修后：不传 prize_split
+    时任何编辑放行；维持/缩短奖档放行（grandfather）；只有再增长才 422。
+    """
+    tag = f"i109b2lg-{uuid.uuid4().hex[:8]}"
+    contest_id = 0
+    try:
+        contest_id = await _create_legacy_contest(tag, 250)
+        # 只改名：不校验存量奖档 → 成功（旧实现这里 422）。
+        async with session_scope() as session:
+            renamed = await UpdateContest(SqlContestRepository(session)).execute(
+                contest_id=contest_id, name=f"{tag} 改名成功"
+            )
+        assert renamed["name"] == f"{tag} 改名成功"
+        # 维持 250 档（不增长）：grandfather 放行。
+        async with session_scope() as session:
+            same = await UpdateContest(SqlContestRepository(session)).execute(
+                contest_id=contest_id, prize_split=[round(1.0 / 250, 6)] * 250
+            )
+        assert len(same["prize_split"]) == 250
+        # 再增长（260 档）：拦。
+        async with session_scope() as session:
+            with pytest.raises(InvalidArgument) as grow:
+                await UpdateContest(SqlContestRepository(session)).execute(
+                    contest_id=contest_id, prize_split=[round(1.0 / 260, 6)] * 260
+                )
+            assert grow.value.code == "contest.prize_split_too_long"
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_legacy_250_tier_settlement_pays_all_and_flags_beyond_board() -> None:
+    """存量 250 档赛事结算口径与校验一致：按实际档位给 250 名都发奖（含 201~250），
+    同时记 `settlement.prize_tiers_beyond_board:250` gap 让「榜上取不到的名次也发了钱」可见。
+
+    PR #313 评审 P2-1：不能一边对存量 grandfather 放行、一边对 201~250 发奖却零提示。
+    """
+    tag = f"i109b2ls-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id = await _create_legacy_contest(
+            tag, 250, prize_pool=Decimal("6000.00"), started=True
+        )
+        seeded = await _seed_agents(tag, 250)
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        # 已开赛存量超档赛事改名：不传 prize_split 就不校验存量值 → 成功（旧实现这里 422 死锁）。
+        async with session_scope() as session:
+            renamed = await UpdateContest(SqlContestRepository(session)).execute(
+                contest_id=contest_id, name=f"{tag} 开赛后改名"
+            )
+        assert renamed["name"] == f"{tag} 开赛后改名"
+        await _end_contest(contest_id)
+        final_day = now_cn().date() - timedelta(days=1)
+        for row in seeded:
+            idx = row["idx"]  # 1..250
+            ret = Decimal("0.30") - Decimal(idx - 1) * Decimal("0.001")  # 全部为正，不爆仓
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=final_day,
+                rank=idx,
+                return_pct=str(ret),
+                equity=str((Decimal(100000) * (Decimal(1) + ret)).quantize(Decimal("0.01"))),
+            )
+        async with session_scope() as session:
+            result = await SettleContest(
+                SqlContestRepository(session), SqlAgentDirectory(), _trading(_CountingQuotes())
+            ).execute(contest_id=contest_id)
+        assert "settlement.prize_tiers_beyond_board:250" in result["gaps"]
+        assert len(await _records(contest_id)) == 250
+        ledger = await _prize_ledger(contest_id)
+        assert len(ledger) == 250, "250 档奖档应对 250 名都发奖（含 201~250）"
+        assert sum((amt for _aid, amt in ledger), Decimal(0)) == Decimal("6000.00")
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
@@ -523,24 +706,33 @@ async def test_prize_split_longer_than_board_is_rejected() -> None:
 
 
 async def _count_selects(fn) -> tuple[int, int]:
-    """跑一次 fn()，返回（本次会话内 SELECT 语句数, market.quotes 调用数）。
+    """跑一次 fn()，返回（本次会话内读查询语句数, market.quotes 调用数）。
 
-    用 SQLAlchemy engine 的 before_cursor_execute 计数，只数 SELECT（不含建连/BEGIN 等），
-    与行情源调用计数一起断言「O(1)」——榜越大，若仍是 N+1 则计数会随人数增长。
+    用 SQLAlchemy engine 的 before_cursor_execute 计数。**CTE（`WITH`）与前导 `/ * * /`
+    注释也算读查询**（PR #313 评审 P3-1：旧实现只看 `select` 开头，改成 CTE 或带注释的
+    读语句会从护栏下漏过去）；与行情源调用计数一起断言「O(1)」——榜越大，若仍是 N+1
+    则计数会随人数增长。
     """
     engine = get_engine().sync_engine
-    counter = {"select": 0}
+    counter = {"reads": 0}
 
     def _listen(conn, cursor, statement, *args, **kwargs):
-        if statement.lstrip().lower().startswith("select"):
-            counter["select"] += 1
+        sql = statement.lstrip()
+        while sql.startswith("/*"):
+            end = sql.find("*/")
+            if end < 0:
+                break
+            sql = sql[end + 2 :].lstrip()
+        low = sql.lower()
+        if low.startswith(("select", "with")):
+            counter["reads"] += 1
 
     event.listen(engine, "before_cursor_execute", _listen)
     try:
         quotes = await fn()
     finally:
         event.remove(engine, "before_cursor_execute", _listen)
-    return counter["select"], quotes
+    return counter["reads"], quotes
 
 
 async def test_leaderboard_query_count_is_constant() -> None:
@@ -582,6 +774,75 @@ async def test_leaderboard_query_count_is_constant() -> None:
     finally:
         for tag, cid in tags:
             await _cleanup(tag, [cid] if cid else [])
+
+
+# ------------------------------------------------ P1-1：行情故障域按账户隔离
+
+
+async def test_snapshots_bulk_isolates_quote_failure_per_account() -> None:
+    """PR #313 对抗 P1-1：一个账户的毒码只降级持有它的账户，其余账户保留真实报价。
+
+    旧批量实现整批抛错会把所有有持仓的账户一起降到 `last_price`；这里用「批次含毒码就
+    整批抛错」的假源复现攻击，断言只有毒户降级、正常户拿实时价。
+    """
+    tag = f"i109b2iso-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 3)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"))
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        # idx 1→600001、2→600002(毒)、3→600003；持仓 last_price=10.00（seeder 固定）。
+        poison = f"{600000 + 2:06d}"
+        market = _PoisonQuotes(poison, price="11.00")
+        snaps = await TradingAccountAdapter(settings, market).snapshots_bulk(
+            [accounts[1], accounts[2], accounts[3]]
+        )
+        for idx in (1, 3):
+            snap = snaps[accounts[idx]]
+            assert snap is not None
+            assert "quote.unavailable" not in snap.gaps, f"idx{idx} 正常户不应被降级"
+            assert snap.positions_detail[0].last_price == Decimal("11.00")
+        poisoned = snaps[accounts[2]]
+        assert poisoned is not None
+        assert "quote.unavailable" in poisoned.gaps
+        assert poisoned.positions_detail[0].last_price == Decimal("10.00")  # 降级到 last_price
+        # 整批先失败一次、再逐账户重试；毒户那次同样失败。
+        assert [poison] in market.calls
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_leaderboard_quote_failure_stays_per_account() -> None:
+    """PR #313 对抗 P1-1 护栏（故障域形态）：混合账户 + 毒码 → 只有毒户 stale，
+    其他账户名次/净值不受影响。旧实现会让整榜降级，此断言即红。"""
+    tag = f"i109b2blast-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 3)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        poison = f"{600000 + 2:06d}"
+        market = _PoisonQuotes(poison, price="11.00")
+        async with session_scope() as session:
+            result = await GetLeaderboard(
+                SqlContestRepository(session), SqlAgentDirectory(), _trading(market)
+            ).execute(contest_id=contest_id, limit=200)
+        rows = result.fact["items"]
+        by_name = {row["agent_name"]: row for row in rows}
+        # 现价 11 → 市值 1100、净值 101100；毒户降级 last_price 10 → 净值 101000。
+        for idx in (1, 3):
+            row = by_name[f"{tag}.a.{idx}"]
+            assert Decimal(row["equity"]) == Decimal("101100.00"), f"idx{idx} 净值被毒户牵连"
+        poisoned_row = by_name[f"{tag}.a.2"]
+        assert Decimal(poisoned_row["equity"]) == Decimal("101000.00")
+        # 故障域恰好一个账户：整榜只出现一次 quote.unavailable。
+        assert result.fact["gaps"].count("quote.unavailable") == 1
+        # 正常户收益更高、毒品户更低（名次随之变化，但不互相牵连）。
+        assert Decimal(by_name[f"{tag}.a.1"]["return_pct"]) > Decimal(
+            poisoned_row["return_pct"]
+        )
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
 
 
 # ------------------------------------------------ P3-ii：结算两条零覆盖分支

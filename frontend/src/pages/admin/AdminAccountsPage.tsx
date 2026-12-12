@@ -51,7 +51,7 @@ import {
   type AdminAccount,
 } from "@/lib/admin-api";
 import { formatAmount } from "@/lib/format";
-import { adminContestAccountLocked } from "@/lib/account-status";
+import { adminContestAccountLocked, isContestAccount } from "@/lib/account-status";
 import { BOARD_LABEL } from "@/lib/trade-rule-format";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { cn } from "@/lib/utils";
@@ -66,7 +66,7 @@ const FILTERS: { value: Filter; label: string }[] = [
 ];
 
 function accountKind(account: AdminAccount) {
-  return account.contest_id !== null ? "比赛" : "个人";
+  return isContestAccount(account) ? "比赛" : "个人";
 }
 
 /** 板块列表压成一行：全开/全禁比列四个更好读，部分放开才逐项列。 */
@@ -171,8 +171,8 @@ export function AdminAccountsPage() {
     if (key && ![account.name, account.account_id, owners.get(account.principal_id) ?? "", ...account.bound_agent_ids].some((value) => value.toLowerCase().includes(key))) return false;
     if (filter === "archived") return account.archived;
     if (account.archived) return false;
-    if (filter === "contest") return account.contest_id !== null;
-    if (filter === "personal") return account.contest_id === null;
+    if (filter === "contest") return isContestAccount(account);
+    if (filter === "personal") return !isContestAccount(account);
     return true;
   });
 

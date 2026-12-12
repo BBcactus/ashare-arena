@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #313 评审收口——行情故障域按账户隔离 / prize_split 存量 grandfather / mypy 清零（Orca 跟踪项 109，2026-12-12）
+
+- **来源**：`/tmp/review-313-adversarial.md`（P1=1、P2=3、P3=7）与 `/tmp/review-313-correctness.md`（P2=1、P3=4），基线 PR #313 head `c84fd9a8`。**无迁移**。
+- **P1-1 批量行情故障域被放大（必修）**：旧 `snapshots_bulk` 一次请求全部持仓代码，任一批抛错就把**所有有持仓账户**降级 `last_price` + `quote.unavailable`，一个账户的毒码/停牌票会改写整榜名次（实测：不持毒码的账户也被降级）。修：happy path 仍单次端口调用；**整批抛错时退化为逐账户请求**，只有本账户自己的代码集确实拿不到价才降级——与旧逐账户路径同爆炸半径。红→绿：`test_snapshots_bulk_isolates_quote_failure_per_account`（毒户 stale、正常户实时价）、`test_leaderboard_quote_failure_stays_per_account`（毒户净值 101000、正常户 101100 不被牵连，整榜仅一次 `quote.unavailable`）；两条在旧代码上均红。护栏 `_count_selects` 同时补 CTE / 前导注释计数（评审 P3-1 盲区），并把清单页身份缺失的账户排除出行情批次（P3-7）。
+- **P2-1 存量 >200 档 prize_split 改赛死锁（两路一致，必修）**：旧校验在 `UpdateContest` 无条件校验**存量值** → 已开赛超档赛事「只改名 422、缩短又撞费用锁定」，无出口；而结算照发 201~250 奖金、gaps 为空。修：`_validate_prize_split` 增加 `existing_tiers`——**不传 `prize_split` 不校验；维持/缩短放行（grandfather）；只有再增长才 422**；结算侧对 `len(prize_split) > MAX_LEADERBOARD_ROWS` 的存量赛事记 `settlement.prize_tiers_beyond_board:{档位数}` gap + 告警（发奖行为不变、只是可见）。红→绿：`test_legacy_prize_split_is_editable_grandfathered`（未开赛：改名/维持 250 通过、增长 260 仍 422）、`test_legacy_250_tier_settlement_pays_all_and_flags_beyond_board`（已开赛：开赛后改名成功、结算 250 条战绩 + **250 笔奖金**含 201~250、gap 出现）。
+- **P2-2 校验理由与展示口径不符**：200 是排行榜 `limit` **上限**、默认 50、前端不传 limit；旧注释/文档写成「榜面 200 行」不自洽。修：`contest-config` / `api-reference` / 校验注释全部改为「接口单次可返回的名次上限（200），默认 50」，并写明存量 >200 档结算发奖 + gap 的口径。
+- **P2-3 新增 mypy 错误**：`snapshots_bulk` 的 `quotes: dict[str, object]` 改为 `dict[str, QuoteView]`（不再关类型检查）；`SettleContest` 的 `competing_all` 用 `for+if` 收窄成 `dict[UUID, UUID]`。mypy 三文件 156→**151**（= base 基线，0 新增）。PR 验证表补 mypy 一行。
+- **P3 顺带**：`prize_split=[]` 两路统一为 `422 contest.prize_split_empty`（不再建赛静默换默认、改赛报比例错，P3-4）；取消补投把 `emit` 返回值透到回执 `cancel_event_backfilled`（P3-6）；`snapshots_bulk`/ports 文案改「一次端口调用（上游按源分批）」而非「一次行情」（P3-3）；前端 `isContestAccount` 统一判据，管理页 `accountKind`/筛选与按钮禁用同口径（correctness P3-2）。**登记 roadmap #33**：underfunded gap 带金额 + 结算重放复算（P3-2）、结算长事务串行提示（P3-5）。
+- **验证**（临时库 `arena_fix313_main` 全新 `alembic upgrade head`，去代理）：见 PR body 红→绿与全量门禁数字。
+
 ### ✅ 已落地：竞赛审计 P2 第二批 B2——结算全量排名 / 排行榜 O(1) 批量 / #312 增量 P3 小修（Orca 跟踪项 109，2026-12-12）
 
 - **来源**：`/tmp/audit-competition.md` P2-09/P2-10 与 `/tmp/review-312-increment.md` 的 P3-i/ii/iv/v。基线 `origin/develop`（含 #310/#311/#312）。**无迁移**，不改 #311 并列/精度规则与 #312 两段收口语义，不碰 P2-15 估值规则。
