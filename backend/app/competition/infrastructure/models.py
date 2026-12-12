@@ -125,4 +125,10 @@ class LeaderboardSnapshot(Base):
     # 迁移：20261288_board_rank_precision。
     return_pct: Mapped[Decimal] = mapped_column(Numeric(9, 6), nullable=False)
     equity: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    #: 当日**无行情、按持仓 `last_price` 估值**的代码（竞赛审计 P2-15）。
+    #: 结算与冻结榜只读这张表，降级痕迹必须随行落库，否则事后追不回「净值里含停牌价」。
+    #: 迁移：20261289_board_rank_stale_codes；空数组 = 全部按实时行情估值。
+    stale_codes: Mapped[list[str]] = mapped_column(
+        JSONB(), nullable=False, server_default=text("'[]'::jsonb")
+    )
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

@@ -2275,19 +2275,25 @@ status          text        -- pending 待审 / approved 通过 / rejected 拒�
 ### leaderboard_snapshot（每日排行快照，item 377）
 > ✅ 已落地（迁移 `20261258_leaderboard_snapshot`）。`contest.rank_moved` 的基线：收盘作业
 > 算完当日名次后逐人落一行，下次对比取同一 agent `max(id)` 最近一行；首日无基线不发名次变化。
+> 列精度见迁移 `20261288_board_rank_precision`（与 `domain/ranking.py` 排序键逐位对齐）；
+> `stale_codes` 见迁移 `20261289_board_rank_stale_codes`（竞赛审计 P2-15 估值降级痕迹）。
 ```
 id              bigint PK
 contest_id      bigint        NOT NULL
 agent_id        uuid          NOT NULL
 trade_date      date          NOT NULL
 rank            int           NOT NULL        -- 当日名次（return_pct 降序，1 起）
-return_pct      Decimal(7,4)  NOT NULL        -- (equity-base)/base，与排行榜同口径
-equity          Decimal(18,2) NOT NULL        -- 当日收盘估值
+return_pct      Decimal(9,6)  NOT NULL        -- (equity-base)/base，与排行榜同口径
+equity          Decimal(18,4) NOT NULL        -- 当日收盘估值
+stale_codes     jsonb         NOT NULL default '[]'  -- 当日无行情、按持仓 last_price 估值的代码（P2-15）
 created_at      timestamptz   NOT NULL default now()
 UNIQUE(contest_id, agent_id, trade_date)  -- uq_leaderboard_snapshot_day
 INDEX ix_leaderboard_snapshot_agent (agent_id)
 INDEX ix_leaderboard_snapshot_contest_day (contest_id, trade_date)
 ```
+> `stale_codes` 只作**标记**：净值 `equity` 与收益率 `return_pct` 照旧按 `last_price` 计算，
+> 名次、奖金档位、爆仓线判定全都不受影响（定案口径见 `contest-config.md`「估值口径」）。
+> 结算与冻结榜只读这张表，所以降级痕迹必须随行存下来才追得回来。
 
 ### violation（违规记录）
 > ❌ **规划中，未建表**：违规处置目前走 `risk_breaker` + 审计流水。

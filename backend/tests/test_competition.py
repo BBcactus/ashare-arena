@@ -969,6 +969,8 @@ async def test_leaderboard_exposes_positions_detail_after_close() -> None:
             "cost_price": "10.00",
             "last_price": "12.00",
             "market_value": "12000.00",
+            # 该持仓有行情（快照未标降级），明细里的 stale 为 False（审计 P2-15）。
+            "stale": False,
         }
     ]
 
@@ -1170,7 +1172,17 @@ async def test_scan_marks_bust_and_emits_once() -> None:
     out = await ScanContestBusts(repo, FakeDirectory(), trading).execute()
 
     assert out["scanned_contests"] == 1
-    assert out["eliminated"] == [{"contest_id": cid, "agent_id": 2, "return_pct": "-0.950000"}]
+    # 回执带估值降级字段（审计 P2-15）：本例持仓有行情，故 stale=False，但键必须在，
+    # 让「爆仓依据的净值是否含停牌价」在结果里可核对。
+    assert out["eliminated"] == [
+        {
+            "contest_id": cid,
+            "agent_id": 2,
+            "return_pct": "-0.950000",
+            "stale": False,
+            "stale_codes": [],
+        }
+    ]
     entry2 = await repo.get_entry(cid, 2)
     assert entry2 is not None and entry2.status is EntryStatus.ELIMINATED
     assert entry2.reason == "bust:-0.950000"

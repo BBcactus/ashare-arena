@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import timedelta
 from decimal import Decimal
@@ -170,14 +171,25 @@ async def _insert_entries_accounts(
 
 
 async def _write_snapshot(
-    contest_id: int, agent_id: uuid.UUID, *, trade_date, rank: int, return_pct: str, equity: str
+    contest_id: int,
+    agent_id: uuid.UUID,
+    *,
+    trade_date,
+    rank: int,
+    return_pct: str,
+    equity: str,
+    stale_codes: list[str] | None = None,
 ) -> None:
+    """写一行名次快照；`stale_codes` 是当日按 `last_price` 降序估值的代码（审计 P2-15）。
+
+    不传时交给列默认（空数组），保持既有调用点不变。
+    """
     async with session_scope() as session:
         await session.execute(
             text(
                 "INSERT INTO leaderboard_snapshot "
-                "(contest_id, agent_id, trade_date, rank, return_pct, equity) "
-                "VALUES (:cid, :aid, :day, :rank, :ret, :equity)"
+                "(contest_id, agent_id, trade_date, rank, return_pct, equity, stale_codes) "
+                "VALUES (:cid, :aid, :day, :rank, :ret, :equity, CAST(:stale AS jsonb))"
             ),
             {
                 "cid": contest_id,
@@ -186,6 +198,7 @@ async def _write_snapshot(
                 "rank": rank,
                 "ret": Decimal(return_pct),
                 "equity": Decimal(equity),
+                "stale": json.dumps(list(stale_codes or [])),
             },
         )
         await session.commit()

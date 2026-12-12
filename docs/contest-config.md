@@ -418,6 +418,64 @@ draft → published → applying → running → settling → finished → archi
   `converted == 各持仓折算额之和`，不等记 `liquidate.converted_mismatch` 并告警。
 - **未结清费用滞留**（`no_entry` 之外的形态）仍不在对账脚本扫描范围，按流水业务键人工追（见上）。
 
+## 估值口径：停牌 / 退市 / 无行情（Orca 跟踪项 109 / 审计 P2-15，2026-12-12）
+
+**定案**：持仓代码当日拿不到实时行情时，**继续按该持仓的 `last_price`（最近一次成交价）估值**，
+不按 0 计。理由：A 股模拟盘赛期短（7～365 天）、停牌是常态而非异常，一只票停牌十天就按 0 计
+会把整账户净值打穿爆仓线、把没做错任何人的人踢出局——这是**误伤**，不是风控。
+
+但「静默降级」同样有害：agent 与管理端会拿一个含停牌价的净值去验证策略假设、算相对收益，
+事后完全看不出这笔钱是按几天前的价格算的。所以规则是**降级照旧、必须留痕**：
+
+| 出口 | 标记 | 说明 |
+|---|---|---|
+| 净值快照（`TradingAccountPort.snapshot` / `snapshots_bulk`） | 持仓行 `stale` + 账户级 `stale_codes` + gap `{code}:quote.missing` | 两条路径**逐字段同口径**（有跨路径一致性护栏），行情端口整体报错另记 `quote.unavailable` |
+| 排行榜 `GET /contests/{id}/leaderboard`（含 MCP `contest_leaderboard`） | `items[].stale` / `items[].stale_codes` / `items[].positions_detail[].stale`，`fact.gaps` 含代码 | 实时榜与赛末冻结榜同一组字段 |
+| 每日名次快照 `leaderboard_snapshot` | 新增列 `stale_codes`（jsonb，默认 `[]`，迁移 `20261289`） | 结算与冻结榜只读这张表，痕迹不落库就追不回 |
+| 收盘作业回执（`ContestSessionClose`） | `gaps` 含代码；`contest.session_close` 事件带 `stale` / `stale_codes` | agent 盘后复盘能看出当日净值是降级的 |
+| 结算回执（`SettleContest`） | `gaps` 含代码；`paid[]` / `eliminated[]` 各带 `stale` / `stale_codes`；`contest.eliminated` 事件同带 | 奖金与出局依据可核对 |
+| 爆仓巡检（`ScanContestBusts`） | `gaps` 含代码；`eliminated[]` 带 `stale` / `stale_codes`；事件带 `equity` / `return_pct` | 巡检原先**完全丢弃**快照 gaps，现已接上 |
+
+**不变的东西（这是本片的核心约束，不是副作用）**：名次排序键、`return_pct`、奖金档位、
+爆仓线 `bust_threshold` 的判定**一律照旧按这份估值计算**，不因为 `stale=true` 而加重或减轻。
+标记只回答「这个数可不可信」，不回答「这个人排第几」。停牌户既不因缺行情被记 0 出局，
+也不因被标记而获得任何豁免。
+
+**术语区分（别和 `snapshot.stale` 混）**：结算侧早就有 gap `agent:{id}.snapshot.stale`，
+含义是「该报名的**最后一条名次快照不在赛末冻结日**」（PR #312 评审 P2-3），说的是**快照过期**；
+本片的 `stale` / `stale_codes` 说的是**单只票当日无行情、估值降级到 last_price**。两者不同层、
+不同因，各自独立出现在 gaps 里，消费方不要按前缀合并。
+
+### 人工确认流程
+
+标记只是把问题递到人面前，处置要人做：
+
+1. **先看是哪种**：`stale` 不等于停牌。行情端口整体报错走的是 `quote.unavailable`（源故障，
+   重跑即可）；只有单只票缺行才是「停牌 / 退市 / 源里没有」，`docs/data-source-inventory.md`
+   的坑表里有各源的行为差异。
+2. **停牌（合理，不处理）**：赛期内正常现象，按 `last_price` 估值继续比赛，无需干预。
+   复牌后下一次收盘作业自然回到实时价，历史快照保留当时的 `stale_codes` 作为口径说明。
+3. **退市 / 长期无行情（要人工确认）**：`last_price` 会一路冻结到结算，等于让一个不再交易的
+   代码按退市前的价格占住净值与名次。确认已退市或长期停牌（跨过多日）时，由管理员按
+   `docs/risk-control.md` / 账户处置流程人工介入（裁定该票按何价折入、或直接终止该报名），
+   **平台不自动改价、不自动出局**——这一步是判断，归人不归工具。
+4. **对账线索**：`leaderboard_snapshot.stale_codes` + `contest.session_close` /
+   `contest.eliminated` 事件 + 结算回执 `gaps` 三处互相印证；结算按冻结快照重放，所以只要
+   那天的快照在，任何时候都能回答「这笔奖金依据的净值含哪几只停牌价」。
+
+### 已知边界（未做，登记 roadmap）
+
+- 退市/长期停牌**没有自动处置**，只有标记 + 人工确认（上一条）；平台侧不做「停牌 N 日强制折价」
+  这类规则，因为折价率本身就是需要人拍板的赛制参数。
+- 收盘作业 `ContestSessionClose` 仍**逐账户**取快照（每人一次 `snapshot()` + 一次行情），
+  未走 `snapshots_bulk`；本片的批量/逐账户一致性护栏保证两条路径标记相同，但没改这个作业的
+  查询量级（改它属 P2-10 续集，另片）。
+- **已结算的重放（`already_settled=true`）不再报降级代码**：补偿收口分支只归档漏网账户、
+  补发 `contest.finished`，不重读冻结快照，因此那条回执的 `gaps` 里没有 `{code}:quote.missing`。
+  首次结算的回执已把痕迹落进事件与快照，重放要对账请读 `leaderboard_snapshot.stale_codes`
+  或首结算的 `contest.eliminated` 事件；与 roadmap #33 记的「underfunded gap 重放不重报」同一类。
+- 前端尚未渲染 stale 徽标（后端字段已就绪，属独立 UI 片）。
+
 ## 爆仓巡检（已落地）
 
 - `ScanContestBusts` 挂调度器 `contest-bust-scan`：每交易日 **15:35** 跑一次（`add_daily_job`，

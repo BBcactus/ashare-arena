@@ -16,6 +16,7 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError
 
 from app.competition.domain.account_name import with_period
+from app.competition.domain.models import canonical_stale_codes, quote_missing_gap
 from app.competition.domain.ports import (
     AccountSnapshot,
     AgentBrief,
@@ -733,6 +734,7 @@ class TradingAccountAdapter:
             positions = await repo.list_positions(account_id)
             trades = await repo.count_trades(account_id, trade_date_of(moment))
         gaps: list[str] = []
+        stale_codes: list[str] = []
         market_value = Decimal("0.00")
         detail: list[PositionSnapshot] = []
         codes = [p.code for p in positions]
@@ -745,8 +747,10 @@ class TradingAccountAdapter:
         for position in positions:
             quote = quotes.get(position.code)
             price = quote.price if quote is not None else position.last_price
-            if quote is None:
-                gaps.append(f"{position.code}:quote.missing")
+            stale = quote is None
+            if stale:
+                gaps.append(quote_missing_gap(position.code))
+                stale_codes.append(position.code)
             value = (price * position.qty_total).quantize(Decimal("0.01"))
             market_value += value
             detail.append(
@@ -757,6 +761,7 @@ class TradingAccountAdapter:
                     cost_price=position.cost_price,
                     last_price=price,
                     market_value=value,
+                    stale=stale,
                 )
             )
         cash = account.cash
@@ -770,6 +775,7 @@ class TradingAccountAdapter:
             trades=trades,
             positions_detail=tuple(detail),
             gaps=tuple(gaps),
+            stale_codes=canonical_stale_codes(stale_codes),
             archived=account.archived,
         )
 
@@ -778,8 +784,10 @@ class TradingAccountAdapter:
     ) -> dict[UUID, AccountSnapshot | None]:
         """批量净值快照（排行榜 / 结算，审计 P2-10）：happy path 一次会话 + 一次行情请求。
 
-        与 snapshot() 逐账户同口径：缺行情的票降级 `last_price` 并记 `{code}:quote.missing`；
-        账户不存在的 id → None。
+        与 snapshot() 逐账户**同口径**（竞赛审计 P2-15 把这条对齐写死成回归护栏
+        `test_bulk_and_per_account_stale_markers_agree`）：缺行情的票降级 `last_price` 估值，
+        同时记 `{code}:quote.missing` gap、在该持仓行标 `stale=True`、在账户上收进
+        `stale_codes`；账户不存在的 id → None。
 
         **行情故障域按账户隔离（PR #313 对抗评审 P1-1）**：先一次性批量请求全部代码；
         整批抛错时**退化为逐账户请求**，只有本账户自己的代码集确实拿不到价，才把该账户
@@ -811,6 +819,7 @@ class TradingAccountAdapter:
                 continue
             positions = positions_by_account.get(account_id, [])
             gaps: list[str] = []
+            stale_codes: list[str] = []
             account_quotes: dict[str, QuoteView] = bulk_quotes or {}
             quote_outage = False
             if bulk_failed and positions:
@@ -829,8 +838,10 @@ class TradingAccountAdapter:
             for position in positions:
                 quote = account_quotes.get(position.code)
                 price = quote.price if quote is not None else position.last_price
-                if quote is None:
-                    gaps.append(f"{position.code}:quote.missing")
+                stale = quote is None
+                if stale:
+                    gaps.append(quote_missing_gap(position.code))
+                    stale_codes.append(position.code)
                 value = (price * position.qty_total).quantize(Decimal("0.01"))
                 market_value += value
                 detail.append(
@@ -841,6 +852,7 @@ class TradingAccountAdapter:
                         cost_price=position.cost_price,
                         last_price=price,
                         market_value=value,
+                        stale=stale,
                     )
                 )
             cash = account.cash
@@ -854,6 +866,7 @@ class TradingAccountAdapter:
                 trades=trades_by_account.get(account_id, 0),
                 positions_detail=tuple(detail),
                 gaps=tuple(gaps),
+                stale_codes=canonical_stale_codes(stale_codes),
                 archived=account.archived,
             )
         return out

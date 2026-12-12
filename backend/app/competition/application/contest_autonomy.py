@@ -290,6 +290,8 @@ class ContestSessionClose:
                     "account_id": entry.account_id,
                     "equity": snapshot.equity,
                     "return_pct": _return_pct(contest, snapshot.equity, base),
+                    # 降级估值代码（审计 P2-15）：随快照落库、随事件下发，判定口径不变。
+                    "stale_codes": snapshot.stale_codes,
                     # 并列第三键（评审 P3-2）：入场 entry id，名次不依赖输入顺序。
                     "_seq": entry.id or 0,
                 }
@@ -352,6 +354,10 @@ class ContestSessionClose:
                         "equity": str(row["equity"]),
                         "gap_to_prev": row["gap_to_prev"],
                         "gap_to_next": row["gap_to_next"],
+                        # 收盘复盘要看得见「今天这个净值是按停牌前的最近价算的」，
+                        # 否则 agent 会拿一个降级净值去验证自己的假设（审计 P2-15）。
+                        "stale": bool(row["stale_codes"]),
+                        "stale_codes": list(row["stale_codes"]),
                         "schedule_hint": (
                             "收盘后：写一条复盘 note（今天为什么这么做、假设验没验证），"
                             "再排明天的研究议程。"
@@ -437,6 +443,9 @@ class ContestSessionClose:
                     rank=row["rank"],
                     return_pct=row["return_pct"],
                     equity=row["equity"],
+                    # 当日无行情、按 last_price 估值的代码随行落库（审计 P2-15）：
+                    # 结算与冻结榜只读这张表，不存下来事后就追不回「净值里含停牌价」。
+                    stale_codes=row["stale_codes"],
                 )
             )
 

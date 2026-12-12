@@ -41,6 +41,8 @@ from app.competition.domain.models import (
     Duration,
     Eligibility,
     EntryStatus,
+    canonical_stale_codes,
+    quote_missing_gaps,
 )
 from app.competition.domain.ports import (
     AgentBrief,
@@ -1703,6 +1705,9 @@ class GetLeaderboard:
                         "positions": None,
                         "positions_detail": None,
                         "bust": False,
+                        # 无净值可估 → 谈不上降级估值，但行结构与其它行保持一致。
+                        "stale": False,
+                        "stale_codes": [],
                         "_seq": entry.id if entry.id is not None else 0,
                     }
                 )
@@ -1720,6 +1725,9 @@ class GetLeaderboard:
                         "positions": None,
                         "positions_detail": None,
                         "bust": False,
+                        # 无净值可估 → 谈不上降级估值，但行结构与其它行保持一致。
+                        "stale": False,
+                        "stale_codes": [],
                         "_seq": entry.id if entry.id is not None else 0,
                     }
                 )
@@ -1742,6 +1750,10 @@ class GetLeaderboard:
                     "market_value": str(snapshot.market_value),
                     "return_pct": str(return_pct),
                     "positions": snapshot.positions,
+                    # 估值降级标记（审计 P2-15）：净值里含「无行情、按 last_price 计」的票。
+                    # 只标记，不改名次/奖金/爆仓判定；逐票明细里另有同名的 stale。
+                    "stale": snapshot.stale,
+                    "stale_codes": list(snapshot.stale_codes),
                     # 盘中为 None：数量能看，标的不能看（抄作业）。
                     "positions_detail": (
                         [item.to_payload() for item in snapshot.positions_detail]
@@ -1834,6 +1846,9 @@ class GetLeaderboard:
                         "positions_detail": None,
                         "trades_today": None,
                         "bust": entry.status is EntryStatus.ELIMINATED,
+                        # 无快照 → 无净值可追溯，行结构仍与其它行一致。
+                        "stale": False,
+                        "stale_codes": [],
                         "rank": None,
                         "prize": None,
                     }
@@ -1842,6 +1857,10 @@ class GetLeaderboard:
             return_pct = record.return_pct.quantize(Decimal("0.000001"))
             eliminated = entry.status is EntryStatus.ELIMINATED or return_pct <= threshold
             rank = ranks.get(entry.agent_id)
+            # 冻结榜的降级痕迹来自快照随行存的 `stale_codes`（审计 P2-15）：结算后账户已
+            # 归档清零，不能重估，只能读当时落库的那份。gap 文本与实时榜逐持仓降级同口径。
+            stale_codes = canonical_stale_codes(record.stale_codes)
+            gaps.extend(quote_missing_gaps(stale_codes))
             rows.append(
                 {
                     "agent_id": entry.agent_id,
@@ -1859,6 +1878,8 @@ class GetLeaderboard:
                     "positions": None,
                     "positions_detail": None,
                     "trades_today": None,
+                    "stale": bool(stale_codes),
+                    "stale_codes": list(stale_codes),
                     "bust": eliminated,
                     "rank": rank,
                     "prize": (
@@ -2178,6 +2199,17 @@ class SettleContest:
         }
         ranks, _ = _frozen_ranks(competing, frozen_at_final)
 
+        # 估值降级痕迹（审计 P2-15）：结算只读冻结快照、不按实时行情重估，所以「这个净值
+        # 里有几只票是按停牌前 last_price 算的」只能取快照随行存下的 `stale_codes`。这里摊进
+        # 回执 gaps 与逐人明细，供对账与人工确认（停牌合理、退市/长期无行情要人看）。
+        # **判定口径完全不变**：名次、奖金、爆仓线一律照旧按这份净值算。
+        stale_by_agent: dict[UUID, tuple[str, ...]] = {}
+        for agent_id, record in frozen_at_final.items():
+            codes = canonical_stale_codes(record.stale_codes)
+            if codes:
+                stale_by_agent[agent_id] = codes
+                gaps.extend(quote_missing_gaps(codes))
+
         threshold = _bust_threshold(stored)
         paid: list[dict] = []
         eliminated: list[dict] = []
@@ -2197,7 +2229,14 @@ class SettleContest:
             entry.eliminated_at = at
             entry.reason = "爆仓线（bust_threshold）"
             await self.repo.save_entry(entry)
-            eliminated.append({"agent_id": entry.agent_id, "reason": entry.reason})
+            eliminated.append(
+                {
+                    "agent_id": entry.agent_id,
+                    "reason": entry.reason,
+                    "stale": entry.agent_id in stale_by_agent,
+                    "stale_codes": list(stale_by_agent.get(entry.agent_id, ())),
+                }
+            )
 
         # 2) 发奖：只给「合格在册 + 冻结名次 + 未爆仓」的报名；奖金进个人账户
         #    （比赛账户赛后归档，钱留在里面等于拿不到）。名次用冻结名次（含归档者占位）。
@@ -2231,7 +2270,14 @@ class SettleContest:
                 dedupe_key=f"contest:{contest_id}:prize:{entry.agent_id}",
                 ledger_type="contest_prize",
             ):
-                paid.append({"agent_id": entry.agent_id, "prize": str(prize)})
+                paid.append(
+                    {
+                        "agent_id": entry.agent_id,
+                        "prize": str(prize),
+                        "stale": entry.agent_id in stale_by_agent,
+                        "stale_codes": list(stale_by_agent.get(entry.agent_id, ())),
+                    }
+                )
             else:
                 gaps.append(f"agent:{entry.agent_id}.account.missing")
 
@@ -2307,6 +2353,10 @@ class SettleContest:
                         "contest_id": contest_id,
                         "agent_id": item["agent_id"],
                         "reason": item["reason"],
+                        # 出局依据的净值含无行情降级估值时带出代码（审计 P2-15）：
+                        # owner 收到 P0 通知能立刻判断「是被停牌价冤枉的还是真爆仓」。
+                        "stale": item["stale"],
+                        "stale_codes": item["stale_codes"],
                     },
                     dedupe_key=f"elim:{contest_id}:{item['agent_id']}",
                     origin="rule",
@@ -2470,6 +2520,10 @@ class ScanContestBusts:
                     # 不淘汰、不发事件，只记 gap；否则一次误归档就让在册选手永久背爆仓战绩。
                     gaps.append(f"agent:{entry.agent_id}.account.archived")
                     continue
+                # 估值降级痕迹（审计 P2-15）：巡检逐账户走 snapshot()，与排行榜批量路径
+                # 同口径。**判定口径不变**（仍按 last_price 估出来的净值触线），只是把
+                # 「这个净值含停牌价」落进 gaps / 回执 / 事件，供事后人工确认。
+                gaps.extend(snapshot.gaps)
                 return_pct, bust = _bust_metrics(contest, snapshot)
                 if not bust:
                     continue
@@ -2488,6 +2542,9 @@ class ScanContestBusts:
                             "agent_id": entry.agent_id,
                             "reason": reason,
                             "equity": str(snapshot.equity),
+                            "return_pct": str(return_pct),
+                            "stale": snapshot.stale,
+                            "stale_codes": list(snapshot.stale_codes),
                         },
                         dedupe_key=f"elim:{contest.id}:{entry.agent_id}",
                         origin="rule",
@@ -2499,6 +2556,8 @@ class ScanContestBusts:
                         "contest_id": contest.id,
                         "agent_id": entry.agent_id,
                         "return_pct": str(return_pct),
+                        "stale": snapshot.stale,
+                        "stale_codes": list(snapshot.stale_codes),
                     }
                 )
 

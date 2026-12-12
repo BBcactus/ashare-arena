@@ -20,6 +20,7 @@ from app.competition.domain.models import (
     Duration,
     Eligibility,
     EntryStatus,
+    canonical_stale_codes,
 )
 from app.competition.domain.ports import ContestAnnouncement
 from app.competition.infrastructure.models import AgentRecordRow, LeaderboardSnapshot
@@ -425,6 +426,11 @@ class SqlContestRepository:
                         "rank": record.rank,
                         "return_pct": record.return_pct,
                         "equity": record.equity,
+                        # 当日无行情、按 last_price 估值的代码（审计 P2-15）：结算与冻结榜
+                        # 只读这张表，降级痕迹必须随行落库才追得回来。
+                        "stale_codes": list(
+                            canonical_stale_codes(record.stale_codes)
+                        ),
                     }
                     for record in records
                 ]
@@ -465,6 +471,8 @@ class SqlContestRepository:
                 rank=row.rank,
                 return_pct=Decimal(str(row.return_pct)),
                 equity=Decimal(str(row.equity)),
+                # 读回随行存下的降级代码（审计 P2-15），规范形态见 canonical_stale_codes。
+                stale_codes=canonical_stale_codes(row.stale_codes or []),
             )
             for row in rows
         }
@@ -502,6 +510,8 @@ class SqlContestRepository:
                 rank=row.rank,
                 return_pct=Decimal(str(row.return_pct)),
                 equity=Decimal(str(row.equity)),
+                # 读回随行存下的降级代码（审计 P2-15），规范形态见 canonical_stale_codes。
+                stale_codes=canonical_stale_codes(row.stale_codes or []),
             )
         return latest
 

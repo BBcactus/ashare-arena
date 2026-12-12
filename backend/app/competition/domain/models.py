@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -27,6 +28,34 @@ CONTEST_RANK_MOVED_EVENT = "contest.rank_moved"
 CONTEST_SESSION_OPEN_EVENT = "contest.session_open"
 CONTEST_SESSION_CLOSE_EVENT = "contest.session_close"
 CONTEST_RIVAL_ACTION_EVENT = "contest.rival_action"
+
+
+def canonical_stale_codes(codes: Iterable[str]) -> tuple[str, ...]:
+    """降级代码的规范形态：去重 + 按代码升序。
+
+    写侧（逐持仓降级）与读侧（快照读回）都走这里，保证同一份事实无论在榜单实时算、
+    还是次日从冻结快照读回，`stale_codes` 与由它拼出的 gaps 都逐字节相同。
+    """
+    return tuple(sorted({str(code) for code in codes}))
+
+
+def quote_missing_gap(code: str) -> str:
+    """「该代码当日无行情、估值已降级到持仓 `last_price`」的 gap 口径（竞赛审计 P2-15）。
+
+    写入侧（`TradingAccountAdapter.snapshot` / `snapshots_bulk` 逐持仓降级）与读回侧
+    （冻结榜、结算回执从 `leaderboard_snapshot.stale_codes` 还原）共用此一处，防止
+    同一事实两种字面量。**只是标记**：不改名次、不改奖金、不改爆仓阈值判定。
+    """
+    return f"{code}:quote.missing"
+
+
+def quote_missing_gaps(codes: Iterable[str]) -> list[str]:
+    """把一组降级代码还原成 gap 文本（口径见 `canonical_stale_codes` / `quote_missing_gap`）。
+
+    读回侧（冻结榜、结算回执）从 `leaderboard_snapshot.stale_codes` 取到的只是代码，
+    要拼成与写入侧逐持仓降级完全同款的 `{code}:quote.missing` 才不会被下游当成两类缺口。
+    """
+    return [quote_missing_gap(code) for code in canonical_stale_codes(codes)]
 
 #: 参赛即需订阅的赛事事件源（item 377）：与生命周期订阅同一策略——只补这几条定向事件，
 #: 不订排行榜（排名天天变，订阅了就是给自己刷唤醒）。
@@ -342,8 +371,8 @@ class AgentRecordSummary:
 class ContestRankRecord:
     """每日名次快照（item 377）：`contest.rank_moved` 的对比基线。
 
-    只存三个 derived 值（名次/收益率/净值），不存持仓与成交明细；明细由排行榜接口
-    实时算。首日无基线，所以首日不发名次变化事件。
+    只存三个 derived 值（名次/收益率/净值）+ 当日降级代码（`stale_codes`），不存持仓与
+    成交明细；明细由排行榜接口实时算。首日无基线，所以首日不发名次变化事件。
     """
 
     contest_id: int
@@ -352,3 +381,6 @@ class ContestRankRecord:
     rank: int
     return_pct: Decimal
     equity: Decimal
+    #: 当日**无行情、按持仓 `last_price` 估值**的代码（竞赛审计 P2-15）。
+    #: 结算与冻结榜只读这份快照，降级痕迹必须随行存下来才能事后追溯。
+    stale_codes: tuple[str, ...] = ()
