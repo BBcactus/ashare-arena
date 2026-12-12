@@ -42,6 +42,9 @@ class PositionSnapshot:
     cost_price: Decimal
     last_price: Decimal
     market_value: Decimal
+    #: 该持仓本次**没有实时行情**，`last_price` 取的是库里记的最近价（停牌/退市/源里没有）。
+    #: 只是标记，不改估值口径（竞赛审计 P2-15，见 docs/contest-config.md「估值口径」）。
+    stale: bool = False
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -51,6 +54,7 @@ class PositionSnapshot:
             "cost_price": str(self.cost_price),
             "last_price": str(self.last_price),
             "market_value": str(self.market_value),
+            "stale": self.stale,
         }
 
 
@@ -70,10 +74,23 @@ class AccountSnapshot:
     #: 判定在 application 层（`competition.domain.visibility`），adapter 负责填。
     positions_detail: tuple[PositionSnapshot, ...] = ()
     gaps: tuple[str, ...] = ()
+    #: 本次估值里**无行情、按持仓 `last_price` 计**的代码（竞赛审计 P2-15）。
+    #: 与 `gaps` 里的 `{code}:quote.missing` 同源；账户级标记从这里取，不再靠解析 gap 文本。
+    #: 定案口径：停牌/退市继续按 `last_price` 估值（按 0 计会误伤），但必须显式可追溯。
+    #: **只表示单只票无行情**：行情端口整体故障走顶层 `quote.unavailable`，不写进这里
+    #: （否则事后与停牌/退市无法区分，违背 contest-config 人工确认流程第 1 步）。
+    #: 注意与 marketdata 的 `sector_flow.local.stale_codes`（int，沿用上一拍的**只数**）
+    #: 同名不同义——两处无 import 关系、字段也不在同一响应里，但别混用；本字段是代码列表。
+    stale_codes: tuple[str, ...] = ()
     #: 账户是否已归档（`archived_at` 非空）。收口后的比赛账户会被清零（cash=0、
     #: initial_capital=0），读路径必须据此识别「账户已归档但报名仍 ACTIVE」的两段
     #: 收口不一致形态，不能把清零后的净值当成 -100% 爆仓（审计 P2-12 / PR #310 评审 P2-5）。
     archived: bool = False
+
+    @property
+    def stale(self) -> bool:
+        """本账户净值是否含无行情降级估值（行级标记，判定口径见 docs/contest-config.md）。"""
+        return bool(self.stale_codes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,7 +358,13 @@ class TradingAccountPort(Protocol):
     async def snapshot(
         self, account_id: UUID, *, now: datetime | None = None
     ) -> AccountSnapshot | None:
-        """账户净值快照；`now` 可注入（今日成交笔数按它的交易日算，测试用固定时刻）。"""
+        """账户净值快照；`now` 可注入（今日成交笔数按它的交易日算，测试用固定时刻）。
+
+        估值口径（竞赛审计 P2-15，定案见 docs/contest-config.md）：某只持仓**没有实时行情**
+        （停牌 / 退市 / 源里没有）时继续按持仓 `last_price` 计价**而不是按 0 计**，同时把
+        该持仓行标 `stale=True`、代码收进 `stale_codes`、记 `{code}:quote.missing` gap。
+        `snapshots_bulk()` 必须与此逐字段同口径（有跨路径一致性护栏）。
+        """
         ...
 
     async def snapshots_bulk(
@@ -352,7 +375,8 @@ class TradingAccountPort(Protocol):
         把逐账户 `snapshot()` 的 N 次建仓会话压成**一次会话**，行情改为对所有持仓代码
         发起**一次端口调用**（`MarketReadPort.quotes`；上游内部仍可能按 50 只/来源分批、
         失败再退化单只，所以不是 1 个 HTTP 请求，见 PR #313 评审 P3-3）。与 `snapshot()`
-        逐账户同口径（缺行情降级 `last_price`、gap 记 `{code}:quote.missing`）；整批行情
+        逐账户同口径（缺行情降级 `last_price`、gap 记 `{code}:quote.missing`，行级 `stale`
+        与账户级 `stale_codes` 一并给出，P2-15）；整批行情
         调用抛错时退化为逐账户请求，只降级本账户拿不到价的账户（故障域按账户隔离，P1-1）。
         账户不存在的 id 映射到 None，与 `snapshot()` 返回 None 一致。
         """

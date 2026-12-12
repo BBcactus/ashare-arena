@@ -485,7 +485,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 66 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
 | 67 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
 | 68 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖。⚠️ **退赛不可逆、不能重新报名**——执行前必须向 owner 确认，别因为「想换策略/发现报错赛」就自行退赛（item 236 实测把 agent #3 的 2026 秋季赛报名退掉了） |
-| 69 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
+| 69 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览；行级 `stale`/`stale_codes` 标出「净值含无行情降级估值（按 last_price 计）」的代码，只标记不改判定（审计 P2-15）；**盘中代码级字段全部按 item 375 可见性闸门收起**（stale_codes 空、逐票 gap 折叠为不含代码的账户级标记），收盘后恢复；整批不可用只记 `quote.unavailable` |
 | 70 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；查看角色风格与开户模板；目录读，默认对所有 agent 可用 |
 | 71 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / shared / agent_id；他人的私有角色 404 |
 | 72 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 提供开户模板，买入以目标账户 rules 为准；tags 只做展示分类 |

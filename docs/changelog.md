@@ -11,6 +11,38 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #314 增量复评收口——整批空返回值=源故障 / 盘中代码级字段全收起 / 出口去重补全（Orca 跟踪项 109，2026-12-12）
+
+- **来源**：`/tmp/review-314-increment.md`（base `987e39ac`，对象 `24e0e64e..c31a3843` 增量）。评审报 P0/P1=0、**P2=2**、P3=3。**无新增迁移**（复用 `20261289`）。
+- **P2-1 判据选错层**：互斥规则原挂在「端口抛异常」上，但生产 `MarketDataMarketAdapter.quotes()` 有三条**不抛错就返回整批空**的通道——默认开启的 `QuoteIdentityGuard` 整批拒光（上游串号/昨收对不上时设计内降级）、逐行过滤 `price<=0/prev_close<=0`、行情端口未配置——整户持仓照样被写进 `leaderboard_snapshot.stale_codes` 永久落库，且连顶层 `quote.unavailable` 都没有。**修**：判据从「抛没抛错」改为**代码集覆盖**——本账户请求的整批代码零可用行 = 源故障（含抛错与不抛错的整批空），只记顶层 gap；部分缺失才逐票标 stale。逐账户 / 批量两条路径都在各账户自己的代码集上判断（批量里其它账户有价不改变本账户判据），收盘落库、结算重放、爆仓巡检五处出口统一继承。**代价（登记 roadmap #34）**：单持仓账户、或全部持仓同日无行情时「真停牌」与「源故障」在 `QuotePort` 返回值上不可区分，统一记源故障、丢该次 stale 标记（估值仍按 last_price）；根治需端口显式表达「源说没有的代码」，属交易/市场数据层改造。
+- **P2-2 盘中归属还原**：上一轮只堵了 `stale_codes`，代码仍从 `fact.gaps` 的 `{code}:quote.missing` 出去，配合本 PR 新增的行级 `stale` 布尔可拼出「谁的哪个代码」（评审探针实测）。**修**：盘中**所有代码级字段**同受 item 375 闸门——`stale_codes=[]`、`positions_detail=null`、逐票 gap 折叠成不含代码的 `agent:{id}.quote.missing`，只留行级 `stale` 布尔；收盘/定格后全部恢复。测试 219/231 行自相矛盾（同一次盘中调用一个断言为空、一个断言含代码）一并修正，并新增「盘中整份响应不出现任何持仓代码」的硬断言。
+- **P3-1**：实时榜与收盘 summary 的 gaps 补 `dict.fromkeys` 去重（一次源故障不再按账户重复 N 次；`quote.unavailable` 重复计数有专门断言）。**P3-2**：`test_session_close_..._summary_dedupes` 原用例每户唯一代码、去重断言天然空转（基线绿）——改为两户同码 + 各补一只健康持仓，证明能变红。**P3-3**：榜单接口无查看者概念，盘中自己的那一行也拿不到代码（按 item 375 一致处理），自己的降级代码走 `/portfolio/position`，已写进 api-reference / MCP 描述 / roadmap #34。
+- **红→绿**（`git archive c31a3843` + overlay 新测试文件，同一临时库）：**12 failed**（7 条非抛错 outage——含真实 `QuoteIdentityGuard` 整批拒、全过滤、端口未配置、批量/收盘/巡检形态 + 单持仓反向缺口契约；2 条盘中泄露；3 条去重），修复后三文件 **28 passed**。新增非抛错用例用**真实 `MarketDataMarketAdapter` + 真实护栏**，不是自造 `{}` fake。
+- **文档**：`contest-config.md`「两种缺口怎么区分」重写为代码集覆盖判据 + 非抛错通道 + 反向缺口/部分降级代价；出口表补盘中折叠与去重；`api-reference.md` 榜单行、`mcp-tools.md` 与 MCP `contest_leaderboard` 描述同步（盘中任何代码级字段不可见、自己走 portfolio）；`roadmap.md` #34 补登记本轮四项残余（反向缺口、部分降级、端口契约、无查看者概念）。
+- **验证**（临时库 `arena_fix314r2_*` 全新 `alembic upgrade head`、两个 DATABASE_URL 同指、结束 DROP、去代理）：见 PR body 红→绿与全量门禁数字。
+
+### ✅ 已落地：PR #314 收口——行情整体故障不再误标停牌 + 评估 P3 顺带修（Orca 跟踪项 109，2026-12-12）
+
+- **来源**：PR #314 两路评审。correctness P2=1（整体故障误标停牌）；另 2 项 P3 建议修。**无新增迁移**（复用 `20261289_board_rank_stale_codes`）。
+- **P2（必修）行情源整体故障被永久误标为停牌/退市**：`quote.unavailable`（行情端口整体抛错）时，两条快照路径都仍走「`quote is None` → 写 `{code}:quote.missing` + 写进 `stale_codes`」，把整户每只票落库成「停牌」——新列只存代码数组、不含原因，事后与真停牌**无法区分**，与 contest-config 人工确认流程第 1 步相反。**修法（定案：不改列）**：`quote.unavailable` 是**源故障**，只在顶层记一条 gap；`{code}:quote.missing` + `stale_codes` 只表示**单只票没有行情行**（停牌/退市/源里没有），两者**互斥**。两条路径（逐账户 / 批量）、收盘落库、结算重放、爆仓巡检统一遵守。**为什么加列不如互斥**：加 `stale_reason` 会让同一「整体故障」在列里既有代码又有原因、仍需读侧二次判定「该不该当成停牌」，反而把「源故障 ≠ 持仓事实」这个区分推给每个消费方；互斥后列本身语义单一（「这些代码今天确实没行情行」），整体故障天然不进列，读侧无需分叉。红→绿：真库 `tests/test_contest_quote_outage_db.py` 6 条，基线 4 红（整体故障写出每票 stale/gap）+ 2 绿（反向护栏：单票仍标、重放可区分）。
+- **P3 顺带修**：① 冻结榜与爆仓巡检 gaps 出口 `dict.fromkeys` 去重（多人持同一停牌票时不再重复 N 次，agent 按 gap 计数不会把一次故障读成 N 次）；② `contest.session_open` / `contest.rank_moved` 事件补 `stale` / `stale_codes`（昨日快照数据已在手，过去漏标）；③ 结算用例把空转的 `for item in stale_paid` 收紧成「必有 1 笔 + stale 断言」；④ **盘中 `stale_codes` 越过可见性闸门**：实时榜 `positions_detail` 盘中为 `null`（别人持仓标的不可看），但 `stale_codes` 曾盘中直接回代码——会借它泄露别人持仓标的（绕过 item 375 抄作业防护）。修：盘中 `stale_codes` 与 `positions_detail` 同受 `others_positions_visible` 约束，只回 `stale` 布尔，收盘/定格后才回代码；`fact.gaps` 始终带代码（运维对账出口，不随榜单裁剪）；⑤ `contests.py` 3 条新 mypy（`stale_by_agent` 循环变量 `record` 与下游 `record = frozen.get(...)` 同名致 `ContestRankRecord | None` 赋值冲突）——循环变量改名 `stale_record`，回到 base 0 新增；⑥ `stale_codes` 与 marketdata `sector_flow.local.stale_codes`（int，沿用上一拍的**只数**）同名不同义——两处无 import、不在同一响应，于 `ports.py` 注释与文档写明区别（不改 marketdata，blast radius 不划算）。
+- **红→绿**：`tests/test_contest_review_p3_db.py` 4 条（冻结榜去重、session_open 标记、session_close summary 去重、rank_moved 标记），去重条目在基线红（`assert gaps.count == 1` 得 0/2）；合计新增/更新后 `test_contest_stale_valuation_db.py` 8 条、`test_contest_quote_outage_db.py` 6 条、`test_contest_review_p3_db.py` 4 条全绿。
+- **文档**：`contest-config.md` 出口表补「整体故障只记 quote.unavailable、不写 stale_codes」+ 新增「两种缺口怎么区分」段、人工确认流程第 1 步重写；`api-reference.md` 榜单行补盘中可见性约束与「整体故障不写 stale_codes」；`event-catalog.md` `session_open`/`rank_moved` payload 补 stale 字段；`ports.py` 注释写 `stale_codes` 与 sector_flow 同名不同义。
+- **未做（保持 roadmap #34 已知限制）**：已结算重放 `already_settled=true` 分支不重报 stale（补偿收口不重读冻结快照，与 #33 underfunded 重放不重报同类）；`ContestSessionClose` 仍逐账户取快照（改量级属 P2-10 续集）；前端未加 stale 徽标。
+- **验证**（临时库 `arena_fix314_*` 全新 `alembic upgrade head`、两个 DATABASE_URL 同指、结束 DROP、去代理）：见 PR body 红→绿与全量门禁数字。
+
+### ✅ 已落地：竞赛 P2-15 估值标记——停牌/退市按 last_price 继续估值但显式留痕（Orca 跟踪项 109 收尾，2026-12-12）
+
+- **来源**：`/tmp/audit-competition.md` P2-15。基线 `origin/develop`（含 #311/#312/#313）。#313 当时明确「估值规则 P2-15 另等主人决策，未动」，本片落这个决策。**含一条迁移** `20261289_board_rank_stale_codes`（`leaderboard_snapshot` 加 `stale_codes jsonb NOT NULL DEFAULT '[]'`，单头、带 downgrade、常量默认值不改写整表）。
+- **定案口径**：持仓代码停牌 / 退市 / 源里无行情时**继续按持仓 `last_price` 估值，不按 0 计**（A 股模拟盘赛期短、停牌常见，按 0 会把没做错的人打穿爆仓线误伤）——但必须**显式标记而非静默**。名次排序键、`return_pct`、奖金档位、`bust_threshold` 判定**一律不变**，本片只补可追溯性。
+- **补的是「标记」不是「gap」**：`{code}:quote.missing` gap 与 `last_price` 降级 #313 前就有，缺的是行级结构化字段与下游透传——调用方（前端、agent、对账）此前只能自己解析 gap 字符串，且**结算与冻结榜事后完全追不回**（结算是读 `leaderboard_snapshot` 重放的，不看实时行情，降级痕迹不落库就永久丢失）。
+- **改了什么**：① domain——`PositionSnapshot.stale`（持仓行）、`AccountSnapshot.stale_codes` + `stale` 属性（账户）、`ContestRankRecord.stale_codes`（快照），gap 文本口径收敛到 `domain/models.py` 的 `quote_missing_gap` / `quote_missing_gaps` / `canonical_stale_codes`（写侧与读侧共用一处，防字面量漂移）；② adapter——`snapshot()` 与 `snapshots_bulk()` 两条路径同时写行级 `stale` 与账户级 `stale_codes`（**逐字段同口径**）；③ 排行榜——live 与 frozen 两条路径行级透出 `stale` / `stale_codes`，`positions_detail[].stale` 指到具体票，frozen 从 `stale_codes` 还原 `{code}:quote.missing` 进 `gaps`；④ 收盘作业——`ContestRankRecord` 随行落 `stale_codes`，`contest.session_close` 事件带 `stale`/`stale_codes`（盘后复盘别把停牌价当策略失效）；⑤ 结算——`gaps` 含代码、`paid[]`/`eliminated[]` 各带 `stale`/`stale_codes`、`contest.eliminated` 事件同带；⑥ 爆仓巡检——**旧路径把 `snapshot.gaps` 整个丢弃**，现接进回执，eliminated 行与事件带降级代码，事件另补结构化 `return_pct`；⑦ MCP `contest_leaderboard` 描述补估值口径与「看到 stale 先核对停牌还是退市，别当净值真跌」。
+- **红→绿**（真库 `tests/test_contest_stale_valuation_db.py`，8 条，基线全红、修复全绿）：逐账户 stale 标记、有行情账户不受标记、**批量与逐账户逐字段一致**（`test_bulk_and_per_account_stale_markers_agree`）、排行榜行级标记且名次不位移（停牌户按 last_price 排中间、不出局、不掉榜尾当 0）、收盘后持仓明细带 stale、收盘作业落 `leaderboard_snapshot.stale_codes`、结算 gaps + 冻结榜行级都能看到代码、爆仓巡检**仍按 last_price 判**（断净值 `1000.00` / 收益率 `-0.990000`，非按 0 计的 `0` / `-1.000000`）且结果与事件带出代码。红点逐条为「缺 `stale` 字段 / gaps 丢代码」，非用例写错；`test_leaderboard_query_count_is_constant` 与 #313 两条故障域用例保持绿（批量结构与 P1-1 隔离语义未动）。
+- **术语区分**：结算侧早有 gap `agent:{id}.snapshot.stale`（快照不在冻结日，PR #312 P2-3），与本片的行级 `stale`（单只票当日无行情、估值降级）**不同层不同因**，已在文档写明、不按前缀合并。
+- **文档**：`contest-config.md` 新增「估值口径：停牌 / 退市 / 无行情」整节（含出口对照表、**人工确认流程**：停牌合理不处理 / 退市或长期无行情须管理员人工裁定、平台不自动改价不自动出局、已知边界）；`data-model.md` 补 `stale_codes` 列并**顺带修掉 #313 遗留的精度漂移**（该表文档块仍写 `Decimal(7,4)`/`Decimal(18,2)`，实际已是 `numeric(9,6)`/`numeric(18,4)`）；`api-reference.md` 榜单与结算两行、`event-catalog.md` `contest.eliminated` / `contest.session_close` 两行、`roadmap.md`。
+- **未做**：退市/长期停牌无自动处置（只标记 + 人工确认，折价率本身是需人拍板的赛制参数）；`ContestSessionClose` 仍逐账户取快照（未走 `snapshots_bulk`，一致性护栏已保证两条路径标记相同，改查询量级属 P2-10 续集）；前端未加 stale 徽标（后端字段已就绪，加渲染另片）。
+- **验证**（临时库 `arena_fix109p15_*` 全新 `alembic upgrade head`、两个 DATABASE_URL 同指、结束 DROP、去代理）：见 PR body 红→绿与全量门禁数字。
+
 ### ✅ 已落地：PR #313 评审收口——行情故障域按账户隔离 / prize_split 存量 grandfather / mypy 清零（Orca 跟踪项 109，2026-12-12）
 
 - **来源**：`/tmp/review-313-adversarial.md`（P1=1、P2=3、P3=7）与 `/tmp/review-313-correctness.md`（P2=1、P3=4），基线 PR #313 head `c84fd9a8`。**无迁移**。

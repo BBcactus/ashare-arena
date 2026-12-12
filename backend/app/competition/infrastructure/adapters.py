@@ -16,6 +16,7 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError
 
 from app.competition.domain.account_name import with_period
+from app.competition.domain.models import canonical_stale_codes, quote_missing_gap
 from app.competition.domain.ports import (
     AccountSnapshot,
     AgentBrief,
@@ -733,20 +734,36 @@ class TradingAccountAdapter:
             positions = await repo.list_positions(account_id)
             trades = await repo.count_trades(account_id, trade_date_of(moment))
         gaps: list[str] = []
+        stale_codes: list[str] = []
         market_value = Decimal("0.00")
         detail: list[PositionSnapshot] = []
         codes = [p.code for p in positions]
         quotes = {}
+        quote_outage = False
         if codes:
             try:
                 quotes = await self.market.quotes(codes)
             except Exception:  # noqa: BLE001 - 行情失败降级到快照价，不阻断排行榜
-                gaps.append("quote.unavailable")
+                quote_outage = True
+            else:
+                # 非抛错的整批空结果同样是源故障（P2-1 增量复评）：生产
+                # `MarketDataMarketAdapter.quotes()` 的身份护栏整批拒光、逐行过滤
+                # `price<=0`、端口未配置三条通道都**静默返回 `{}`**。请求了非空代码集
+                # 却一行可用行情都没拿到，不是「全部持仓停牌」的证据。按**代码集覆盖**
+                # 判断（不是「返回非空」）：只回了不相干代码同样等于本账户零可用行。
+                quote_outage = not any(code in quotes for code in codes)
+        if quote_outage:
+            # 整体故障 ≠ 单只票停牌：只记顶层 gap，绝不把每只票写进 stale_codes。
+            # 持久化的 stale_codes 只表示「源正常返回但这一只没行」，供人工确认流程区分。
+            gaps.append("quote.unavailable")
         for position in positions:
             quote = quotes.get(position.code)
             price = quote.price if quote is not None else position.last_price
-            if quote is None:
-                gaps.append(f"{position.code}:quote.missing")
+            # 整体故障时拿不到价是源故障，不是这只票的停牌证据；不标 stale、不记逐票 gap。
+            stale = quote is None and not quote_outage
+            if stale:
+                gaps.append(quote_missing_gap(position.code))
+                stale_codes.append(position.code)
             value = (price * position.qty_total).quantize(Decimal("0.01"))
             market_value += value
             detail.append(
@@ -757,6 +774,7 @@ class TradingAccountAdapter:
                     cost_price=position.cost_price,
                     last_price=price,
                     market_value=value,
+                    stale=stale,
                 )
             )
         cash = account.cash
@@ -770,6 +788,7 @@ class TradingAccountAdapter:
             trades=trades,
             positions_detail=tuple(detail),
             gaps=tuple(gaps),
+            stale_codes=canonical_stale_codes(stale_codes),
             archived=account.archived,
         )
 
@@ -778,8 +797,10 @@ class TradingAccountAdapter:
     ) -> dict[UUID, AccountSnapshot | None]:
         """批量净值快照（排行榜 / 结算，审计 P2-10）：happy path 一次会话 + 一次行情请求。
 
-        与 snapshot() 逐账户同口径：缺行情的票降级 `last_price` 并记 `{code}:quote.missing`；
-        账户不存在的 id → None。
+        与 snapshot() 逐账户**同口径**（竞赛审计 P2-15 把这条对齐写死成回归护栏
+        `test_bulk_and_per_account_stale_markers_agree`）：缺行情的票降级 `last_price` 估值，
+        同时记 `{code}:quote.missing` gap、在该持仓行标 `stale=True`、在账户上收进
+        `stale_codes`；账户不存在的 id → None。
 
         **行情故障域按账户隔离（PR #313 对抗评审 P1-1）**：先一次性批量请求全部代码；
         整批抛错时**退化为逐账户请求**，只有本账户自己的代码集确实拿不到价，才把该账户
@@ -803,6 +824,10 @@ class TradingAccountAdapter:
                 bulk_quotes = await self.market.quotes(codes)
             except Exception:  # noqa: BLE001 - 行情失败降级到快照价，不阻断排行榜
                 bulk_failed = True
+            else:
+                # 非抛错的整批空结果同样是源故障（P2-1 增量复评）：退化为逐账户请求，
+                # 把故障域收窄回单账户（#313 语义不变）。
+                bulk_failed = not bulk_quotes
         out: dict[UUID, AccountSnapshot | None] = {}
         for account_id in ids:
             account = accounts.get(account_id)
@@ -811,6 +836,7 @@ class TradingAccountAdapter:
                 continue
             positions = positions_by_account.get(account_id, [])
             gaps: list[str] = []
+            stale_codes: list[str] = []
             account_quotes: dict[str, QuoteView] = bulk_quotes or {}
             quote_outage = False
             if bulk_failed and positions:
@@ -822,6 +848,11 @@ class TradingAccountAdapter:
                 except Exception:  # noqa: BLE001 - 只有本账户拿不到价才降级
                     account_quotes = {}
                     quote_outage = True
+            if positions and not any(p.code in account_quotes for p in positions):
+                # 本账户请求的整批代码零可用行 → 源故障（与 snapshot() 逐字段同口径）。
+                # 批量里其它账户拿得到价不改变本账户的判据：这是「本账户整批不可用」。
+                # 非抛错的空结果（护栏整批拒光 / 全被过滤 / 端口未配置）也在这里收口。
+                quote_outage = True
             if quote_outage:
                 gaps.append("quote.unavailable")
             market_value = Decimal("0.00")
@@ -829,8 +860,12 @@ class TradingAccountAdapter:
             for position in positions:
                 quote = account_quotes.get(position.code)
                 price = quote.price if quote is not None else position.last_price
-                if quote is None:
-                    gaps.append(f"{position.code}:quote.missing")
+                # 与逐账户 snapshot() 同口径：整体故障只记顶层 quote.unavailable，
+                # 不把代码写进持久化的 stale_codes（那列只表示单只票停牌/退市形态）。
+                stale = quote is None and not quote_outage
+                if stale:
+                    gaps.append(quote_missing_gap(position.code))
+                    stale_codes.append(position.code)
                 value = (price * position.qty_total).quantize(Decimal("0.01"))
                 market_value += value
                 detail.append(
@@ -841,6 +876,7 @@ class TradingAccountAdapter:
                         cost_price=position.cost_price,
                         last_price=price,
                         market_value=value,
+                        stale=stale,
                     )
                 )
             cash = account.cash
@@ -854,6 +890,7 @@ class TradingAccountAdapter:
                 trades=trades_by_account.get(account_id, 0),
                 positions_detail=tuple(detail),
                 gaps=tuple(gaps),
+                stale_codes=canonical_stale_codes(stale_codes),
                 archived=account.archived,
             )
         return out
