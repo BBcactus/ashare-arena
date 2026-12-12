@@ -460,6 +460,19 @@ class SqlTradingRepository:
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _account(row) if row else None
 
+    async def get_accounts_bulk(self, account_ids: list[UUID]) -> dict[UUID, Account]:
+        """一次按 id 批量取账户（排行榜快照用，审计 P2-10）：把 N 次 get_account 压成 1 次。
+
+        不存在于结果里的 id 表示账户缺失，调用方按「无账户」处理，与 get_account 返回
+        None 同口径。
+        """
+        ids = list(dict.fromkeys(account_ids))
+        if not ids:
+            return {}
+        stmt = select(CapitalAccount).where(CapitalAccount.id.in_(ids))
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return {row.id: _account(row) for row in rows}
+
     async def get_account_for_update(self, account_id: UUID) -> Account | None:
         """锁内重读账户：直接读列值（`SELECT ... FOR UPDATE`），绕过 session 身份映射。
 
@@ -824,6 +837,25 @@ class SqlTradingRepository:
             )
         ).scalars().all()
         return [_position(row) for row in rows]
+
+    async def list_positions_bulk(self, account_ids: list[UUID]) -> dict[UUID, list[Position]]:
+        """一次按 account_id 批量取持仓（排行榜快照用，审计 P2-10）：N 次 list_positions → 1 次。
+
+        与单账户版同口径：只取 `qty_total > 0`、按 code 排序；无持仓的账户返回空列表。
+        """
+        ids = list(dict.fromkeys(account_ids))
+        if not ids:
+            return {}
+        stmt = (
+            select(OmsPosition)
+            .where(OmsPosition.account_id.in_(ids), OmsPosition.qty_total > 0)
+            .order_by(OmsPosition.account_id, OmsPosition.code)
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        out: dict[UUID, list[Position]] = {account_id: [] for account_id in ids}
+        for row in rows:
+            out.setdefault(row.account_id, []).append(_position(row))
+        return out
 
     async def list_position_trades(self, account_id: UUID, codes: list[str]) -> list[Trade]:
         if not codes:
@@ -1594,6 +1626,30 @@ class SqlTradingRepository:
         if before is not None:
             stmt = stmt.where(OmsTrade.traded_at < to_utc(before))
         return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def count_trades_bulk(
+        self, account_ids: list[UUID], trade_date: date
+    ) -> dict[UUID, int]:
+        """一次按账户分组数当日成交笔数（排行榜快照用，审计 P2-10）：N 次 count_trades → 1 次。
+
+        与 count_trades 同一时间窗（北京自然日），无成交的账户返回 0。
+        """
+        ids = list(dict.fromkeys(account_ids))
+        if not ids:
+            return {}
+        start = to_utc(combine_cn(trade_date, time.min))
+        end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
+        stmt = (
+            select(OmsTrade.account_id, func.count(OmsTrade.id))
+            .where(
+                OmsTrade.account_id.in_(ids),
+                OmsTrade.traded_at >= start,
+                OmsTrade.traded_at < end,
+            )
+            .group_by(OmsTrade.account_id)
+        )
+        counts = dict((await self.session.execute(stmt)).all())
+        return {account_id: int(counts.get(account_id, 0)) for account_id in ids}
 
     async def buy_qty_by_code(
         self, account_id: UUID, trade_date: date

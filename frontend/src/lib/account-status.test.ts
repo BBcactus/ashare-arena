@@ -44,6 +44,9 @@ test("管理端归档/恢复/改规则对比赛账户禁用", () => {
   assert.equal(adminContestAccountLocked({ contest_id: 12 }), true);
   assert.equal(adminContestAccountLocked({ contest_id: null }), false);
   assert.equal(adminContestAccountLocked({ contest_id: null, is_contest: true }), true);
+  // 评审 P3-v：legacy 行 source='contest' 但没有 contest_id，也要判为比赛户、禁用按钮。
+  assert.equal(adminContestAccountLocked({ contest_id: null, source: "contest" }), true);
+  assert.equal(adminContestAccountLocked({ source: "personal" }), false);
 });
 
 test("归档入口：持仓全部卖出前禁用，比赛户始终由系统归档", () => {

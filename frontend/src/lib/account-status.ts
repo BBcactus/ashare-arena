@@ -101,13 +101,23 @@ export function accountArchiveBlockReason(account: {
   return null;
 }
 
-/** 管理端「归档/恢复/改规则」对比赛账户一律禁用：赛制与收口统一管理，
- *  后端同口径拒绝（`account.contest_locked` / `account.contest_rules`，roadmap #29/#30）。 */
+/** 管理端「归档/恢复/改规则/删除」对比赛账户一律禁用：赛制与收口统一管理，
+ *  后端同口径拒绝（`account.contest_locked` / `account.contest_rules`，roadmap #29/#30）。
+ *
+ *  判据与后端 `_is_contest_account` 逐字对齐：`contest_id` 非空 **或** `source==='contest'`。
+ *  `ensure_account` 兜底路径仍会造出 `source='contest'` 但没有 `contest_id` 的行
+ *  （PR #312 评审 P3-v）——只看 `contest_id` 会让这种 legacy 行的按钮亮着，点了吃 409，
+ *  所以这里一并看 `source`。 */
 export function adminContestAccountLocked(account: {
   contest_id?: number | null;
   is_contest?: boolean;
+  source?: string;
 }): boolean {
-  return account.is_contest === true || (account.contest_id ?? null) !== null;
+  return (
+    account.is_contest === true ||
+    (account.contest_id ?? null) !== null ||
+    account.source === "contest"
+  );
 }
 export function accountDailyPnlTotal(
   accounts: { today_pnl?: number | null; position_count?: number }[],

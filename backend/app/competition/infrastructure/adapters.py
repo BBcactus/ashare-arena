@@ -772,6 +772,78 @@ class TradingAccountAdapter:
             archived=account.archived,
         )
 
+    async def snapshots_bulk(
+        self, account_ids: list[UUID], *, now: datetime | None = None
+    ) -> dict[UUID, AccountSnapshot | None]:
+        """批量净值快照（排行榜 / 结算，审计 P2-10）：一次会话 + 一次行情，取代逐账户 snapshot()。
+
+        与 snapshot() 逐账户同口径：缺行情的票降级 `last_price` 并记 `{code}:quote.missing`；
+        整批行情请求抛异常时，有持仓的账户记 `quote.unavailable`（再逐票记 missing）。
+        账户不存在的 id → None（与 snapshot() 返回 None 一致）。所有持仓代码去重后一次请求，
+        所以行情调用次数与账户数无关。
+        """
+        ids = list(dict.fromkeys(account_ids))
+        if not ids:
+            return {}
+        moment = now or now_cn()
+        async with trading_repo_scope() as repo:
+            accounts = await repo.get_accounts_bulk(ids)
+            positions_by_account = await repo.list_positions_bulk(ids)
+            trades_by_account = await repo.count_trades_bulk(ids, trade_date_of(moment))
+        codes = sorted(
+            {p.code for plist in positions_by_account.values() for p in plist}
+        )
+        quotes: dict[str, object] = {}
+        quote_failed = False
+        if codes:
+            try:
+                quotes = await self.market.quotes(codes)
+            except Exception:  # noqa: BLE001 - 行情失败降级到快照价，不阻断排行榜
+                quote_failed = True
+        out: dict[UUID, AccountSnapshot | None] = {}
+        for account_id in ids:
+            account = accounts.get(account_id)
+            if account is None:
+                out[account_id] = None
+                continue
+            positions = positions_by_account.get(account_id, [])
+            gaps: list[str] = []
+            if quote_failed and positions:
+                gaps.append("quote.unavailable")
+            market_value = Decimal("0.00")
+            detail: list[PositionSnapshot] = []
+            for position in positions:
+                quote = quotes.get(position.code)
+                price = quote.price if quote is not None else position.last_price
+                if quote is None:
+                    gaps.append(f"{position.code}:quote.missing")
+                value = (price * position.qty_total).quantize(Decimal("0.01"))
+                market_value += value
+                detail.append(
+                    PositionSnapshot(
+                        code=position.code,
+                        name=quote.name if quote is not None else None,
+                        qty=position.qty_total,
+                        cost_price=position.cost_price,
+                        last_price=price,
+                        market_value=value,
+                    )
+                )
+            cash = account.cash
+            out[account_id] = AccountSnapshot(
+                account_id=account_id,
+                initial_capital=account.initial_capital,
+                cash=cash,
+                market_value=market_value.quantize(Decimal("0.01")),
+                equity=(cash + market_value).quantize(Decimal("0.01")),
+                positions=len(positions),
+                trades=trades_by_account.get(account_id, 0),
+                positions_detail=tuple(detail),
+                gaps=tuple(gaps),
+                archived=account.archived,
+            )
+        return out
+
     async def sum_turnover(self, account_id: UUID, trade_date: date) -> Decimal:
         """当日成交额合计（item 377）：比赛对手大额调仓信号。"""
         async with trading_repo_scope() as repo:
@@ -782,6 +854,16 @@ class TradingAccountAdapter:
         async with trading_repo_scope() as repo:
             account = await repo.get_account(account_id)
         return account is not None and account.archived
+
+    async def accounts_archived(self, account_ids: list[UUID]) -> dict[UUID, bool]:
+        """批量判断归档态（结算异常识别，审计 P2-10）：N 次 account_archived → 1 次。"""
+        ids = list(dict.fromkeys(account_ids))
+        if not ids:
+            return {}
+        async with trading_repo_scope() as repo:
+            accounts = await repo.get_accounts_bulk(ids)
+        # 与 account_archived 同口径：账户不存在 → False。
+        return {account_id: bool(accounts.get(account_id) and accounts[account_id].archived) for account_id in ids}
 
     async def entry_fee_totals(self, contest_id: int) -> tuple[Decimal, Decimal]:
         """本场报名费流水合计 (charged, refunded)，结算前校验奖金池与实收净额一致用（P2-1）。"""

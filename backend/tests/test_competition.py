@@ -252,6 +252,10 @@ class FakeDirectory:
     async def agent(self, agent_id: int) -> AgentBrief | None:
         return self.agents.get(agent_id)
 
+    async def get_many(self, agent_ids: list[int]) -> dict[int, AgentBrief]:
+        # 与真 adapter 同口径：只返回查得到的 agent，缺失的不在结果里（调用方按 None 处理）。
+        return {aid: self.agents[aid] for aid in dict.fromkeys(agent_ids) if aid in self.agents}
+
 
 class FakeTrading:
     def __init__(self, snapshots: dict[int, AccountSnapshot] | None = None) -> None:
@@ -279,6 +283,7 @@ class FakeTrading:
         self.names: list[str] = []
         # item 375：榜单把注入的 now 传给快照（今日成交笔数按同一时点算）
         self.snapshot_calls: list[tuple[int, Any]] = []
+        self.snapshot_bulk_calls: list[list[int]] = []
 
     async def user_principal(self, agent_id: int) -> int | None:
         return 10 + agent_id
@@ -508,6 +513,17 @@ class FakeTrading:
         # 与真 adapter 同口径：只看账户是否被收口归档（release 记录），不看快照标记——
         # 快照写着 archived、账户其实没归档的形态不算（PR #312 评审 P3-7）。
         return account_id in self.archived
+
+    async def snapshots_bulk(
+        self, account_ids: list[int], *, now=None
+    ) -> dict[int, AccountSnapshot | None]:
+        # 批量净值（审计 P2-10）：委托到单账户 snapshot，既复用同一份快照数据、也让
+        # snapshot_calls 记账不变（老用例断言注入的 now 一路传到快照）。
+        self.snapshot_bulk_calls.append(list(dict.fromkeys(account_ids)))
+        return {aid: await self.snapshot(aid, now=now) for aid in dict.fromkeys(account_ids)}
+
+    async def accounts_archived(self, account_ids: list[int]) -> dict[int, bool]:
+        return {aid: (aid in self.archived) for aid in dict.fromkeys(account_ids)}
 
     async def entry_fee_totals(self, contest_id: int) -> tuple[Decimal, Decimal]:
         # 报名费流水合计：本片用例都是单场，直接汇总假实现的扣费/退款记录。
