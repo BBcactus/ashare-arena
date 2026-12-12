@@ -148,6 +148,22 @@ draft → published → applying → running → settling → finished → archi
   （补发奖、收口账户、写 `settled_at`），状态保持 `archived` 不翻回 `finished`。
 - 每次流转发 `contest.status_changed`（P2，dedupe `contest:{id}:status:{target}`）；
   取消另发 `contest.cancelled`。
+- **赛期推进定时作业**（Orca 跟踪项 109）：`contest-phase-advance` 每交易日 **09:05**
+  跑一次（`trading_day_only=False`：赛期是自然日，周末开赛也要下发提示词），在盘前
+  `contest-session-open`（09:15）之前。候选是**全部未结算且在生命周期内**的赛事
+  （与 P2-08 同一 SQL 过滤，不受「最新 200 场」窗口限制）；每次顺向推进最多一步：
+  `applying → running`（到 `start_date`）/ `running → settling`（过 `end_date`）。
+  开赛走的是 `TransitionContest` 同一条路径——日期闸门、空白提示词 422、
+  `contest.status_changed` 与 `AnnounceContest`（`contest.announced`）与管理员手动
+  开赛同 dedupe，重复跑不重发；**结算仍走管理员手工 `SettleContest`**，作业只把
+  库内 status 推到 `settling`，不冻结排名、不发奖。整场赛期已过却仍停在 `applying`
+  的赛事不自动补开赛（补发一份无意义的通知），留痕 `skipped` 交管理员取消/处置；
+  空白提示词的赛事按 422 拒绝并留痕，保持「已开赛 ⇒ 赛制完整」。
+- **列表过滤口径**（Orca 跟踪项 109）：`GET /contests?status=` / `GET /admin/contests?status=`
+  与应用层按 `Contest.phase(today)` 推导的展示状态同口径。过期未推进的赛事
+  （库内 `applying`、显示 `running`）可被 `status=running` 查到；每项另带
+  `stored_status`（库内真实状态），后台「进入下一状态」按钮按它算目标，
+  不按展示相位直接发 `settling`（409 `contest.invalid_transition` 的根因）。
 
 ### 4.2 赛制参数编辑（已落地）
 
@@ -269,6 +285,15 @@ draft → published → applying → running → settling → finished → archi
   历史行顺手修回 `finished`。
   首次结算完成时写 `settled_at`、赛事置 `finished`，并投 `contest.eliminated`（P0，逐人）
   与 `contest.finished`（P1）事件，dedupe 为 `elim:{contest}:{agent}` / `contest:{contest}:finished`。
+- **排名并列规则（Orca 跟踪项 109）**：收益率按 `0.000001` 量化后**完全相同**时，
+  依次按 **净值（equity）降 → 入场（entry）id 升** 定名次（二级指标 tie-break，
+  主人拍板；不是同名次、不分享奖金）。奖金 `prize_for(rank)` 只认 tie-break 后的
+  名次——先报名但净值低的人不再靠稳定排序白拿第一名那份。三条读/写路径同规则：
+  实时榜（`GetLeaderboard`）、冻结榜（结算后读 `leaderboard_snapshot`）、结算发奖与
+  `agent_record`（`_frozen_ranks`）；每日 15:10 快照写入（`ContestSessionClose`）也按
+  同一键排，`leaderboard_snapshot.rank` 与结算重排名不会说出两套话。冻结快照不存
+  现金（cash 为 null），所以 cash 不参与 tie-break——否则榜单预览与结算是两套名次。
+  净值/收益率都相同的极端情况回落到入场 id，顺序确定、可复现。
 - **排名与战绩只认在赛状态**（审计 P2-01）：`entry.status in (active, eliminated, finished)` 才占名次、
   参与发奖、写 `agent_record`。已取消 / 拒绝 / 待审批 / 退赛的报名在实时榜单与冻结榜单里都不出行——
   取消后账户已归档（净值 0），过去会被当成 -100% 爆仓排进榜尾。
@@ -319,6 +344,14 @@ draft → published → applying → running → settling → finished → archi
 
 - `ScanContestBusts` 挂调度器 `contest-bust-scan`：每交易日 **15:35** 跑一次（`add_daily_job`，
   交易日闸门由调度器负责），只扫 `phase == running` 且未结算的比赛。
+- **候选集无 200 场窗口（Orca 跟踪项 109）**：作业走 `repo.list_unsettled_contests()`——
+  SQL 层过滤 `settled_at IS NULL AND status IN (applying, running, settling)`，按 id 升序
+  取**全部**未结算赛事；Python 侧只用 `Contest.phase(today)` 收窄到 `running`，日期规则
+  不复制进 SQL。盘前 `contest-session-open` / 盘后 `contest-session-close` 同一候选集。
+  旧实现 `list_contests(limit=200, order id desc)` 会把早期创建的长期赛挤出窗口，
+  此后静默收不到爆仓扫描/盘前名次/盘后复盘；现在回执带 `scanned_contests`（本轮相位
+  为 running 的场数）与 `unsettled_total`（未结算候选总数，盘前/盘后为同名对账字段），
+  两者之差即未到期/已过赛期的赛事数，可上调度页面对账。
 - 判定与榜单同一口径：`return_pct <= bust_threshold`（默认 -90%）；无账户/无快照记 gap，**不淘汰**。
 - 动作只有「标出局 + 发事件」：`status=eliminated`、`reason=bust:{return_pct}`、
   投 `contest.eliminated`（P0，dedupe `elim:{contest}:{agent}`）。

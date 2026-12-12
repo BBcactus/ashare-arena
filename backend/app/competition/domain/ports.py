@@ -126,6 +126,17 @@ class ContestRepositoryPort(Protocol):
     async def list_contests(
         self, status: ContestStatus | str | None = None, limit: int = 50
     ) -> list[Contest]: ...
+
+    async def list_unsettled_contests(self) -> list[Contest]:
+        """未结算且仍处在生命周期内（applying/running/settling）的全部赛事，按 id 升序。
+
+        定时作业（爆仓巡检、盘前/盘后事件源、赛期推进）的候选集（审计 P2-08）：
+        过去按「最新 200 场」截窗，长期赛事会被新赛挤出、静默停摆。SQL 只过滤
+        `settled_at IS NULL` + 库内 status；`phase == running` 的收窄留在应用层用
+        `Contest.phase` 判，日期推导规则不在 SQL 里复制第二份。
+        """
+        ...
+
     async def save_contest(self, contest: Contest) -> None: ...
 
     async def create_entry(self, entry: ContestEntry) -> ContestEntry: ...

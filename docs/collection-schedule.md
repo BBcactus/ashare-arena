@@ -25,6 +25,8 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 04:10 | `agent-context-cleanup` 清理 30 天前的 `run_prompt` 正文与 `tool_result` 大字段（保留期 `AGENT_CONTEXT_RETENTION_DAYS`；`AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认开，只统计不改数；只清大字段**不删行**，重跑幂等） | `run_prompt` / `agent_conversation_events` |
 | 04:12 | `auction-frame-purge` 删竞价过程帧旧行（保留期 `AUCTION_FRAME_RETENTION_DAYS`，默认 30 **自然日**；只删 `trade_date < 今天 − N 天`、边界日保留，重跑幂等） | `auction_frame` |
 | 08:30 | `security-status` 盘前 ST 刷新（东财风险警示板 `fs=m:0+f:4,m:1+f:4`，约 1–2 页；命中置 `is_st=true`，完整列表才清 false；写入 ST 历史区间） | `securities` / `dim_stock_status_history` |
+| 09:05（**含非交易日**） | `contest-phase-advance` 赛期推进（competition，Orca 跟踪项 109）：全部未结算赛事（无「最新 200 场」截窗）顺向推进最多一步 `applying→running`（到 `start_date`）/ `running→settling`（过 `end_date`）；开赛复用 `TransitionContest`，发 `contest.status_changed` 并给已报名者下发一条 `contest.announced`（dedupe 与手动开赛同一键）；空白提示词 / 整期已过的赛事跳过并记 `skipped`，结算仍需管理员手工触发 | `contest` / `event` / `wake_policy` |
+| 09:15 | `contest-session-open` 盘前赛事事件源：昨日名次/收益 + 今日日程，覆盖全部未结算赛事（无 200 场截窗），回执带 `running_total` / `unsettled_total` 对账 | `event` / `wake_queue` / `leaderboard_snapshot`（读） |
 | 09:15 | `t1-roll` T+1 解锁（交易日 09:15 起首次，`oms_roll` 按 (账户, 交易日) 幂等；`qty_available = qty_total − 当日买入数量`，必须在 09:25 竞价结算之前完成，否则 09:30 首次 roll 会把竞价买入误判成 `t1.missed` 整账户跳过） | `oms_roll` / `oms_position` |
 | 10:00 / 11:00 / 14:30 / 15:00 | `seal` 封单快照 | `seal_snapshot` |
 | 15:05 | `pools` 涨停/炸板/跌停池 | `zt_pool` / `zb_pool` / `dt_pool` |
@@ -37,6 +39,8 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:18 | `valuation-daily` 日频估值/量比/市值（全市场 `ulist` 56 批，universe=当日 `kline_daily`；覆盖率 <95% 记 `insufficient_rows` 缺口、<80% 记 `all_sources_failed`） | `fact_valuation` |
 | 15:20 / 15:21 | `flows` 个股资金流（**全市场**：当日 `kline_daily` 全体代码）/ `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
+| 15:10 | `contest-session-close` 盘后赛事事件源：今日名次/收益 + 名次变化 + 对手调仓，落当日 `leaderboard_snapshot`（与结算 tie-break 同规则）；覆盖全部未结算赛事，回执带对账字段 | `leaderboard_snapshot` / `event` / `wake_queue` |
+| 15:35 | `contest-bust-scan` 爆仓巡检：全部未结算赛事中 `phase == running` 的都扫（无 200 场截窗），按榜单同口径标出局并发 `contest.eliminated`，回执带 `scanned_contests` / `unsettled_total` | `contest_entry` / `event` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
 | 15:35 | `candidate-score` 龙头候选池打分（analysis，读涨停池/情绪/资金流/题材，覆盖写） | `candidates` |
 | 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |

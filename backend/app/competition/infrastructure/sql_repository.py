@@ -178,6 +178,32 @@ class SqlContestRepository:
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_contest(row) for row in rows]
 
+    #: 未结算作业候选的库内状态集合（审计 P2-08）：draft/published 还没进赛期，
+    #: finished/archived/cancelled 是终态，作业都不碰；settling 留在集合里——
+    #: 「已结算」以 `settled_at` 为准，不靠状态。
+    _UNSETTLED_STATUSES = (
+        ContestStatus.APPLYING.value,
+        ContestStatus.RUNNING.value,
+        ContestStatus.SETTLING.value,
+    )
+
+    async def list_unsettled_contests(self) -> list[Contest]:
+        """全部「未结算且在生命周期内」的赛事（`idx ix_contest_status_start` 走 status）。
+
+        不加 limit：未结算赛事由结算/取消收敛，天然是小集合；过去的「最新 200 场」
+        截窗让更早创建的长期赛事静默漏跑（审计 P2-08）。
+        """
+        stmt = (
+            select(ContestRow)
+            .where(
+                ContestRow.settled_at.is_(None),
+                ContestRow.status.in_(self._UNSETTLED_STATUSES),
+            )
+            .order_by(ContestRow.id.asc())
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_contest(row) for row in rows]
+
     async def save_contest(self, contest: Contest) -> None:
         if contest.id is None:
             return

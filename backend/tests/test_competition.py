@@ -135,7 +135,16 @@ class FakeContestRepo:
         if status is not None:
             raw = status.value if isinstance(status, ContestStatus) else str(status)
             rows = [row for row in rows if row.status.value == raw]
+        # 与 SQL 实现同口径（审计 P2-08）：id 倒序 + limit。Fake 若按插入顺序截断，
+        # 「长期赛事被最新赛事挤出窗口」这类缺陷在 Fake 用例里就暴露不出来。
+        rows = sorted(rows, key=lambda row: -(row.id or 0))
         return rows[:limit]
+
+    async def list_unsettled_contests(self) -> list[Contest]:
+        """与 SQL 实现同口径：未结算且生命周期内，id 升序、无窗口截断。"""
+        live = {ContestStatus.APPLYING, ContestStatus.RUNNING, ContestStatus.SETTLING}
+        rows = [row for row in self.contests.values() if row.settled_at is None and row.status in live]
+        return sorted(rows, key=lambda row: row.id or 0)
 
     async def save_contest(self, contest: Contest) -> None:
         if contest.id is not None:

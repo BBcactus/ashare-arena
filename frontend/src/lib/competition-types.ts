@@ -54,6 +54,8 @@ export interface Contest {
   id: number;
   name: string;
   status: ContestStatus;
+  /** 库内状态（Orca 跟踪项 109）：`status` 是日期推导的展示相位，按钮按本字段流转。 */
+  stored_status?: ContestStatus;
   duration: ContestDuration;
   start_date: string;
   end_date: string;

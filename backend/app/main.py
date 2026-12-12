@@ -79,7 +79,7 @@ from app.competition.application.contest_autonomy import (
     ContestSessionClose,
     ContestSessionOpen,
 )
-from app.competition.application.contests import ScanContestBusts
+from app.competition.application.contests import AdvanceContestPhases, ScanContestBusts
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.auth_config import validate_auth_settings
@@ -1059,6 +1059,25 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_daily_job("contest-session-open", time(9, 15), _contest_session_open)
     scheduler.add_daily_job("contest-session-close", time(15, 10), _contest_session_close)
+
+    # 赛期推进（审计 P2-06）：库内 status 跟日期走（applying→running、running→settling），
+    # 发 contest.status_changed 并给已报名者下发 contest.announced——复用管理员手动开赛
+    # 的 TransitionContest 同一条路径，dedupe 保证与手动流转互不重发。
+    # 09:05 跑在 09:15 盘前事件源之前：今天开赛的赛事先补齐通知再喂昨日名次。
+    # `trading_day_only=False`：赛期是自然日，周六开赛的赛事也要周六下发提示词。
+    async def _advance_contest_phases() -> dict:
+        async with session_scope() as session:
+            return await AdvanceContestPhases(
+                SqlContestRepository(session),
+                TradingAccountAdapter(settings, trading.market),
+            ).execute()
+
+    scheduler.add_daily_job(
+        "contest-phase-advance",
+        time(9, 5),
+        _advance_contest_phases,
+        trading_day_only=False,
+    )
 
     # 龙头候选池：涨停池 15:05、情绪 15:07、资金流 15:20、题材 15:21 就绪后打分（覆盖式，可重算）
     async def _refresh_candidates() -> dict:
