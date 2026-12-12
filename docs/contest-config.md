@@ -156,11 +156,20 @@ draft → published → applying → running → settling → finished → archi
   开赛走的是 `TransitionContest` 同一条路径——日期闸门、空白提示词 422、
   `contest.status_changed` 与 `AnnounceContest`（`contest.announced`）与管理员手动
   开赛同 dedupe，重复跑不重发；**结算仍走管理员手工 `SettleContest`**，作业只把
-  库内 status 推到 `settling`，不冻结排名、不发奖。整场赛期已过却仍停在 `applying`
+  库内 status 推到 `settling`，不冻结排名、不发奖。**每场一个 SAVEPOINT**（评审 P2-2）：
+  单场在「已写状态、未提交」之间失败时整体回滚到该场之前，不会被下一场的提交带出
+  「库内已开赛 + `status_changed` 已投 + announce 0」的假账；`Conflict`/`InvalidArgument`
+  记 `skipped` 后继续，其他异常回滚该场并掀掉作业。整场赛期已过却仍停在 `applying`
   的赛事不自动补开赛（补发一份无意义的通知），留痕 `skipped` 交管理员取消/处置；
-  空白提示词的赛事按 422 拒绝并留痕，保持「已开赛 ⇒ 赛制完整」。
+  管理员提前开赛（库内 `running`、赛期未到）同样留痕但**原因分开写**，不会被误导成
+  「错过赛期」；空白提示词的赛事按 422 拒绝并留痕，保持「已开赛 ⇒ 赛制完整」。
+  首次启用的存量补齐事件量见 `docs/collection-schedule.md` 的 09:05 行（部署前先数
+  待推进赛事，避免唤醒风暴）。
 - **列表过滤口径**（Orca 跟踪项 109）：`GET /contests?status=` / `GET /admin/contests?status=`
-  与应用层按 `Contest.phase(today)` 推导的展示状态同口径。过期未推进的赛事
+  与应用层按 `Contest.phase(today)` 推导的展示状态同口径。**候选不先截窗**（评审 P1）：
+  日期推导相位（applying/running/settling）的候选是全部未结算赛事（无 limit），
+  人工态相位（draft/published/cancelled/archived/finished）走 SQL `status=` 过滤取
+  最新一页——>200 场时 `status=finished` 等查询不再静默返回空表。过期未推进的赛事
   （库内 `applying`、显示 `running`）可被 `status=running` 查到；每项另带
   `stored_status`（库内真实状态），后台「进入下一状态」按钮按它算目标，
   不按展示相位直接发 `settling`（409 `contest.invalid_transition` 的根因）。
@@ -285,15 +294,22 @@ draft → published → applying → running → settling → finished → archi
   历史行顺手修回 `finished`。
   首次结算完成时写 `settled_at`、赛事置 `finished`，并投 `contest.eliminated`（P0，逐人）
   与 `contest.finished`（P1）事件，dedupe 为 `elim:{contest}:{agent}` / `contest:{contest}:finished`。
-- **排名并列规则（Orca 跟踪项 109）**：收益率按 `0.000001` 量化后**完全相同**时，
-  依次按 **净值（equity）降 → 入场（entry）id 升** 定名次（二级指标 tie-break，
-  主人拍板；不是同名次、不分享奖金）。奖金 `prize_for(rank)` 只认 tie-break 后的
-  名次——先报名但净值低的人不再靠稳定排序白拿第一名那份。三条读/写路径同规则：
-  实时榜（`GetLeaderboard`）、冻结榜（结算后读 `leaderboard_snapshot`）、结算发奖与
-  `agent_record`（`_frozen_ranks`）；每日 15:10 快照写入（`ContestSessionClose`）也按
-  同一键排，`leaderboard_snapshot.rank` 与结算重排名不会说出两套话。冻结快照不存
-  现金（cash 为 null），所以 cash 不参与 tie-break——否则榜单预览与结算是两套名次。
-  净值/收益率都相同的极端情况回落到入场 id，顺序确定、可复现。
+- **排名并列规则（Orca 跟踪项 109，含评审 P2-1 精度收口）**：收益率按 `0.000001`
+  （6 位）量化后**完全相同**时，依次按 **净值（equity，4 位）降 → 入场（entry）id 升**
+  定名次（二级指标 tie-break，主人拍板；不是同名次、不分享奖金）。奖金 `prize_for(rank)`
+  只认 tie-break 后的名次——先报名但净值低的人不再靠稳定排序白拿第一名那份。
+  **数据与写路径同规则**：实时榜（`GetLeaderboard`）、冻结榜（结算后读
+  `leaderboard_snapshot`）、结算发奖与 `agent_record`（`_frozen_ranks`）、每日 15:10
+  快照写入（`ContestSessionClose`）四处共用同一个排序键（`competition/domain/ranking.py`
+  的 `contest_rank_key`，入场 id 是显式第三键，不靠排序稳定性）。`leaderboard_snapshot`
+  的列精度（`return_pct numeric(9,6)` / `equity numeric(18,4)`，迁移
+  `20261288_board_rank_precision`）与排序键量化步长逐位对齐——写入时排名与结算读回
+  重排名同一精度，不会再出现「按 6 位排、读回 4 位重排」把第一名奖金发给另一个人的两套话。
+  冻结快照不存现金（cash 为 null），所以 cash 不参与 tie-break——否则榜单预览与结算是
+  两套名次。收益率/净值都相同的极端情况回落到入场 id，顺序确定、可复现。
+  **追溯说明**：规则变更前已写入的 `leaderboard_snapshot` 行原样保留（不回填、不重算），
+  「已定格但未结算」的赛事在结算/冻结榜读数时按新键重排名，名次可能与赛期当时实时榜不同；
+  已结算赛事的 `agent_record` 是幂等锚点（`settled_at` 非空即短路），不会被追溯改写。
 - **排名与战绩只认在赛状态**（审计 P2-01）：`entry.status in (active, eliminated, finished)` 才占名次、
   参与发奖、写 `agent_record`。已取消 / 拒绝 / 待审批 / 退赛的报名在实时榜单与冻结榜单里都不出行——
   取消后账户已归档（净值 0），过去会被当成 -100% 爆仓排进榜尾。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -172,6 +173,16 @@ class ContestRepositoryPort(Protocol):
 
     async def emit(self, event: NewEvent) -> bool: ...
     async def commit(self) -> None: ...
+
+    def savepoint(self) -> AbstractAsyncContextManager[None]:
+        """单场事务隔离（评审 P2-2）：块内异常整体回滚到进入点，保留外层事务。
+
+        定时作业逐场复用同一 session；某场在「已写状态、尚未提交」之间抛异常时，
+        不隔离的脏写会被下一场的 autoflush/commit 带进库——库内已开赛、
+        `status_changed` 已投、`announce` 却没有，回执还报「跳过」。实现用
+        SAVEPOINT（`session.begin_nested()`）即可，提交语义不变。
+        """
+        ...
 
     async def ensure_wake_subscription(self, agent_id: UUID, event_type: str) -> None:
         """确保该 agent 的唤醒订阅覆盖 `event_type`（参赛即订阅，只加不删）。

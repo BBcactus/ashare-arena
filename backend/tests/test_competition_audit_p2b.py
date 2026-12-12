@@ -30,6 +30,7 @@ from app.competition.application.contest_autonomy import (
 )
 from app.competition.application.contests import (
     AdvanceContestPhases,
+    AnnounceContest,
     GetLeaderboard,
     JoinContest,
     ListContests,
@@ -44,6 +45,7 @@ from app.competition.domain.models import (
     EntryStatus,
 )
 from app.competition.domain.ports import AccountSnapshot
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import now_cn
 from tests.test_competition import (
     FakeContestRepo,
@@ -78,9 +80,13 @@ def _account_snapshot(account_id: int, *, equity: Decimal) -> AccountSnapshot:
 
 
 async def _two_tied_entries(
-    repo: FakeContestRepo, trading: FakeTrading, *, join_order: tuple[int, int]
+    repo: FakeContestRepo,
+    trading: FakeTrading,
+    *,
+    join_order: tuple[int, int],
+    higher: int = 2,
 ) -> int:
-    """两人按 `join_order` 报名；agent 2 净值更高。
+    """两人按 `join_order` 报名；`higher` 指定的 agent 净值更高。
 
     108000.00 与 108000.004 按 0.000001 量化后收益率同为 0.080000——并列成立，
     名次必须看二级指标（净值），而不是谁先报名（审计 P2-04 的形态）。
@@ -90,8 +96,13 @@ async def _two_tied_entries(
     join = JoinContest(repo, FakeDirectory(), trading)
     for agent_id in join_order:
         await join.execute(contest_id=cid, agent_id=agent_id)
-    trading.snapshots[111] = _account_snapshot(111, equity=Decimal("108000.00"))
-    trading.snapshots[112] = _account_snapshot(112, equity=Decimal("108000.004"))
+    low = 2 if higher == 1 else 1
+    trading.snapshots[100 + 10 + higher] = _account_snapshot(
+        100 + 10 + higher, equity=Decimal("108000.004")
+    )
+    trading.snapshots[100 + 10 + low] = _account_snapshot(
+        100 + 10 + low, equity=Decimal("108000.00")
+    )
     return cid
 
 
@@ -118,13 +129,17 @@ async def test_leaderboard_tiebreak_prefers_equity_over_join_order() -> None:
 
 
 async def test_leaderboard_tiebreak_independent_of_join_order() -> None:
-    """交换报名顺序后结果不变：名次只由收益率/净值决定，报名顺序不再是杠杆。"""
+    """交换报名顺序后结果不变：名次只由收益率/净值决定，报名顺序不再是杠杆。
+
+    本用例让**先报名的 agent 2 净值更低**——旧实现（只按收益率、稳定排序）会把
+    agent 2 排第 1，这是一条能区分新旧实现的断言（评审 P3-3：不许伪红）。
+    """
     repo = FakeContestRepo()
     trading = FakeTrading()
-    cid = await _two_tied_entries(repo, trading, join_order=(2, 1))
+    cid = await _two_tied_entries(repo, trading, join_order=(2, 1), higher=1)
 
     result = await GetLeaderboard(repo, FakeDirectory(), trading).execute(contest_id=cid)
-    assert [row["agent_id"] for row in result.fact["items"]] == [2, 1]
+    assert [row["agent_id"] for row in result.fact["items"]] == [1, 2]
 
 
 async def test_leaderboard_tiebreak_falls_back_to_entry_id() -> None:
@@ -143,6 +158,39 @@ async def test_leaderboard_tiebreak_falls_back_to_entry_id() -> None:
 
     result = await GetLeaderboard(repo, FakeDirectory(), trading).execute(contest_id=cid)
     assert [row["agent_id"] for row in result.fact["items"]] == [1, 2]
+
+
+async def test_session_open_baseline_ranks_tied_rows_by_entry_id() -> None:
+    """盘前基线重建（`_rank_by_return`）也必须有入场 id 第三键（评审 P2-1/P3-2）。
+
+    昨日快照两人收益率与净值全等，故意让读回顺序与 entry id 相反：没有第三键时
+    名次会随输入顺序漂移（旧实现只有两级键，稳定排序保住输入序）。
+    """
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo)  # start=today → phase running
+    cid = created["id"]
+    join = JoinContest(repo, FakeDirectory(), trading)
+    await join.execute(contest_id=cid, agent_id=1)
+    await join.execute(contest_id=cid, agent_id=2)
+    yesterday = _today_cn() - _days(1)
+    _seed_frozen_rank(
+        repo, cid, 2, trade_date=yesterday, return_pct="0.000000", rank=1,
+        equity="100000.00",
+    )
+    _seed_frozen_rank(
+        repo, cid, 1, trade_date=yesterday, return_pct="0.000000", rank=2,
+        equity="100000.00",
+    )
+
+    await ContestSessionOpen(repo, FakeDirectory(), trading).execute()
+
+    ranks = {
+        event.payload["agent_id"]: event.payload["current_rank"]
+        for event in repo.emitted
+        if event.type == "contest.session_open"
+    }
+    assert ranks == {1: 1, 2: 2}  # 并列按 entry id 兜底，与读回顺序无关
 
 
 async def test_frozen_leaderboard_tiebreak_matches_live_rule() -> None:
@@ -248,6 +296,58 @@ async def test_list_contests_payload_carries_stored_status() -> None:
     items = await ListContests(repo).execute()
     assert items[0]["status"] == "running"
     assert items[0]["stored_status"] == "applying"
+
+
+async def _seed_contest_row(
+    repo: FakeContestRepo,
+    *,
+    name: str,
+    status: ContestStatus,
+    start: int = -5,
+    end: int = 15,
+) -> int:
+    contest = Contest(
+        id=None,
+        name=name,
+        start_date=_today_cn() + _days(start),
+        end_date=_today_cn() + _days(end),
+        duration=Duration.SPRINT_30,
+        status=status,
+    )
+    await repo.create_contest(contest)
+    return contest.id or 0
+
+
+async def test_list_contests_status_filter_not_truncated_by_200_window() -> None:
+    """>200 场时按状态过滤仍能取到老赛事（评审 P1：候选不得先截窗再过滤）。
+
+    形态取自对抗性评审：10 场 running + 10 场 archived（id 小），再垫 210 场
+    draft（id 大）。旧实现先取「最新 200 行」再按相位过滤，两种 status 都返回 0 行
+    ——HTTP 200 + 空列表冒充「没有这场比赛」。
+    """
+    repo = FakeContestRepo()
+    running_ids = [
+        await _seed_contest_row(repo, name=f"老 running {i}", status=ContestStatus.RUNNING)
+        for i in range(10)
+    ]
+    archived_ids = [
+        await _seed_contest_row(repo, name=f"老 archived {i}", status=ContestStatus.ARCHIVED)
+        for i in range(10)
+    ]
+    for i in range(210):
+        await _seed_contest_row(repo, name=f"新 draft {i}", status=ContestStatus.DRAFT)
+    # 已结算（终态）老赛也要能按 status 取到：与基线「全表按 status 取最新一页」一致。
+    finished_ids = [
+        await _seed_contest_row(repo, name=f"老 finished {i}", status=ContestStatus.FINISHED)
+        for i in range(30)
+    ]
+
+    running = await ListContests(repo).execute(status="running", limit=200)
+    assert {item["id"] for item in running} == set(running_ids)
+    archived = await ListContests(repo).execute(status="archived", limit=200)
+    assert {item["id"] for item in archived} == set(archived_ids)
+    finished = await ListContests(repo).execute(status="finished", limit=50)
+    assert {item["id"] for item in finished} == set(finished_ids)
 
 
 # ---------------------------------------------------------------- P2-06 赛期推进作业
@@ -361,6 +461,49 @@ async def test_advance_skips_blank_prompt_contest() -> None:
     assert result["advanced"] == []
     assert result["skipped"] and "prompt" in result["skipped"][0]["reason"]
     assert len(repo.emitted) == emitted_before  # 作业本身零事件：状态没动、没下发
+
+
+async def test_advance_rolls_back_failed_contest_before_next(monkeypatch) -> None:
+    """单场失败整体回滚，不许脏写被下一场的提交带出去（评审 P2-2）。
+
+    注入点选在 announce（`save_contest` 之后）：没有 savepoint 时，失败场的
+    `status=running` 写与 `status_changed` 事件会随下一场的 commit 一起落库，
+    回执却报 skipped——「已开赛但没人收到赛制」。
+    """
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    burned = await _started_contest(repo, trading)
+    healthy = await _started_contest(repo, trading)
+    original = AnnounceContest.execute
+
+    async def boom(self, *, contest_id: int, **kwargs: object) -> dict:
+        if contest_id == burned:
+            raise InvalidArgument("injected", code="contest.injected")
+        return await original(self, contest_id=contest_id, **kwargs)
+
+    monkeypatch.setattr(AnnounceContest, "execute", boom)
+    # 报名时（phase 已 running）会补发一条 announce——这里只看作业新增的事件。
+    emitted_before = len(repo.emitted)
+
+    result = await AdvanceContestPhases(repo, trading).execute()
+
+    new_events = repo.emitted[emitted_before:]
+    # 失败场：库内状态不变、没有 status_changed 事件、作业没有新增 announce。
+    assert repo.contests[burned].status is ContestStatus.APPLYING
+    assert not [
+        event
+        for event in new_events
+        if event.subject_id == str(burned) and event.type == "contest.status_changed"
+    ]
+    assert not [
+        event
+        for event in new_events
+        if event.type == "contest.announced" and event.payload.get("contest_id") == burned
+    ]
+    assert {"contest_id": burned, "reason": "contest.injected"} in result["skipped"]
+    # 正常场不受影响。
+    assert repo.contests[healthy].status is ContestStatus.RUNNING
+    assert {"contest_id": healthy, "from": "applying", "to": "running"} in result["advanced"]
 
 
 # ---------------------------------------------------------------- P2-08 作业候选窗口

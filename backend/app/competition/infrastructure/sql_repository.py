@@ -188,10 +188,13 @@ class SqlContestRepository:
     )
 
     async def list_unsettled_contests(self) -> list[Contest]:
-        """全部「未结算且在生命周期内」的赛事（`idx ix_contest_status_start` 走 status）。
+        """全部「未结算且在生命周期内」的赛事（无窗口；小集合全表扫 + 排序）。
 
-        不加 limit：未结算赛事由结算/取消收敛，天然是小集合；过去的「最新 200 场」
-        截窗让更早创建的长期赛事静默漏跑（审计 P2-08）。
+        不加 limit：未结算赛事由结算/取消收敛，天然是小集合——`settled_at IS NULL`
+        不在 `ix_contest_status_start` 里，执行计划是小表 Seq Scan + Sort，代价随
+        未结算场数线性（评审 P3-3 实测 1200 行 <1ms）；真要收紧再补
+        `(status, settled_at)` 部分索引。过去的「最新 200 场」截窗让更早创建的
+        长期赛事静默漏跑（审计 P2-08）。
         """
         stmt = (
             select(ContestRow)
@@ -402,6 +405,10 @@ class SqlContestRepository:
 
     async def commit(self) -> None:
         await self.session.commit()
+
+    def savepoint(self):
+        """单场 SAVEPOINT（评审 P2-2）：块内异常回滚到进入点，外层事务不受影响。"""
+        return self.session.begin_nested()
 
     async def save_rank_snapshots(self, records: list[ContestRankRecord]) -> None:
         """写当日名次快照（item 377）；同 (contest, agent, trade_date) 已存在则跳过。"""

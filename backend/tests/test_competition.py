@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import copy
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -209,6 +211,30 @@ class FakeContestRepo:
 
     async def commit(self) -> None:
         self.commits += 1
+
+    @asynccontextmanager
+    async def savepoint(self):
+        """单场隔离（评审 P2-2）：异常时把赛事状态 / 事件 / 战绩恢复到进入点。
+
+        与 SQL 实现的 SAVEPOINT 语义对齐：只回滚块内的写，`commits` 计数不回退
+        （真库的 commit 也不可撤销，测试断言看状态与事件表）。
+        """
+        contests = {key: copy.copy(row) for key, row in self.contests.items()}
+        entries = {key: copy.copy(row) for key, row in self.entries.items()}
+        emitted = list(self.emitted)
+        emitted_keys = set(self._emitted_keys)
+        records = list(self.records)
+        snapshots = list(self.rank_snapshots)
+        try:
+            yield
+        except BaseException:
+            self.contests = contests
+            self.entries = entries
+            self.emitted = emitted
+            self._emitted_keys = emitted_keys
+            self.records = records
+            self.rank_snapshots = snapshots
+            raise
 
 
 class FakeDirectory:

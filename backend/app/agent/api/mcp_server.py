@@ -2799,13 +2799,17 @@ async def memory_file_delete(
 
 @server.tool(
     description="比赛列表。何时用：报名前必须先看这个确认赛期、报名费、奖金池和状态。"
-    "参数：status 可筛 pending/running/finished/cancelled；limit 默认 20、上限 200。"
-    "返回：fact.items[]（id/name/status/start_date/end_date/entry_fee/prize_pool）。"
+    "参数：status 可筛 draft/published/applying/running/settling/finished/archived/cancelled"
+    "（按日期推导的相位过滤，与返回的 status 同口径）；limit 默认 20、上限 200。"
+    "返回：fact.items[]（id/name/status/stored_status/start_date/end_date/entry_fee/prize_pool）。"
     "失败：空列表表示没有符合条件的比赛，不是接口错误。"
 )
 async def contest_list(
     status: Annotated[
-        str, Field(description="pending|running|finished|cancelled；空 = 全部")
+        str,
+        Field(
+            description="draft|published|applying|running|settling|finished|archived|cancelled；空 = 全部"
+        ),
     ] = "",
     limit: Annotated[int, Field(description="最多几场，默认 20，上限 200", ge=1, le=200)] = 20,
 ) -> dict[str, Any]:

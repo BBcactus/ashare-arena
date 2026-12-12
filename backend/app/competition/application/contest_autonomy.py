@@ -34,6 +34,7 @@ from app.competition.domain.ports import (
     ContestRepositoryPort,
     TradingAccountPort,
 )
+from app.competition.domain.ranking import contest_rank_key
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.time import now_cn, trade_date_of
 
@@ -76,12 +77,21 @@ def _gaps_to_neighbors(
 
 
 def _rank_by_return(rows: list[dict]) -> list[dict]:
-    """按收益率降序排名，并列按净值降序 tie-break（审计 P2-04，同 `_frozen_ranks`）。
+    """按收益率降序排名，并列按净值降、再按入场 id 升 tie-break（与结算路径共用 `contest_rank_key`）。
 
     缺账户/无快照的行（不含 `return_pct`）不参与；每日快照的 `rank` 由此产出，
-    结算重排名用同一条规则，历史名次与冻结名次不会说出两套话。
+    结算重排名用同一条规则，历史名次与冻结名次不会说出两套话。行必须携带
+    `_seq`（入场 entry id）——第三键显式化后，名次不再依赖输入顺序
+    （评审 P3-2：稳定排序保住 entries 顺序正是 P2-04 的根因）。
     """
-    ranked = sorted(rows, key=lambda row: (-row["return_pct"], -row["equity"]))
+    ranked = sorted(
+        rows,
+        key=lambda row: contest_rank_key(
+            return_pct=row["return_pct"], equity=row["equity"], seq=row.get("_seq") or 0
+        ),
+    )
+    for row in ranked:
+        row.pop("_seq", None)
     for index, row in enumerate(ranked, start=1):
         row["rank"] = index
     _gaps_to_neighbors(ranked)
@@ -154,12 +164,15 @@ class ContestSessionOpen:
             contest.id, [entry.agent_id for entry in entries]
         )
         # 用昨日快照重建「昨天的排名」，算前后名差距；今天才报名的 agent 不在 baseline 里。
+        # `_seq` = 入场 entry id：并列第三键（评审 P3-2），不依赖快照读回顺序。
+        seq_by_agent = {entry.agent_id: entry.id or 0 for entry in entries}
         ranked_baseline = _rank_by_return(
             [
                 {
                     "agent_id": agent_id,
                     "return_pct": record.return_pct,
                     "equity": record.equity,
+                    "_seq": seq_by_agent.get(agent_id, 0),
                 }
                 for agent_id, record in baseline.items()
             ]
@@ -271,6 +284,8 @@ class ContestSessionClose:
                     "account_id": entry.account_id,
                     "equity": snapshot.equity,
                     "return_pct": _return_pct(contest, snapshot.equity, base),
+                    # 并列第三键（评审 P3-2）：入场 entry id，名次不依赖输入顺序。
+                    "_seq": entry.id or 0,
                 }
             )
             summary["gaps"].extend(snapshot.gaps)

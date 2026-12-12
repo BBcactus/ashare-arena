@@ -49,6 +49,7 @@ from app.competition.domain.ports import (
     ContestRepositoryPort,
     TradingAccountPort,
 )
+from app.competition.domain.ranking import contest_rank_key
 from app.competition.domain.subscription import CONTEST_SUBSCRIPTION_EVENTS
 from app.competition.domain.visibility import contest_visibility
 from app.shared.events.domain.models import NewEvent
@@ -404,6 +405,12 @@ class ListEntries:
 
 
 class ListContests:
+    #: 由日期推导的相位：stored status 可能落后（到期未推进），候选池必须是
+    #: 全部未结算赛事，不能先截「最新 N 行」再过滤（评审 P1：>200 场时老赛事整条消失）。
+    _DATE_DERIVED_PHASES = frozenset(
+        {ContestStatus.APPLYING, ContestStatus.RUNNING, ContestStatus.SETTLING}
+    )
+
     def __init__(self, repo: ContestRepositoryPort) -> None:
         self.repo = repo
 
@@ -417,18 +424,26 @@ class ListContests:
             try:
                 want = ContestStatus(status)
             except ValueError as exc:
+                # 防御层：REST 入口由 FastAPI 的 Query 枚举先挡（422），本分支服务非
+                # REST/内部调用方，不算对外可回归契约（评审 P3-5）。
                 raise InvalidArgument(
                     f"未知的赛事状态：{status}", code="contest.status_unknown"
                 ) from exc
         today = trade_date_of(now_cn())
         # 过滤与展示同一口径（审计 P2-05）：返回体里的 `status` 是日期推导的相位，
-        # 过滤也必须按相位——否则「赛期已到、库里仍是 applying」的赛事显示 running
-        # 却按 status=running 查不到。候选最多取一页（MAX_CONTESTS_PER_LIST），
-        # 相位判定留在 domain 的 `Contest.phase`，不在 SQL 里复制日期规则。
-        rows = await self.repo.list_contests(status=None, limit=MAX_CONTESTS_PER_LIST)
-        if want is not None:
-            rows = [row for row in rows if row.phase(today) is want]
-        rows = rows[:limit]
+        # 过滤也按相位。候选集分两类（评审 P1）：
+        # - 日期推导相位（applying/running/settling）：stored status 可能落后于相位，
+        #   候选 = 全部未结算赛事（`list_unsettled_contests`，无窗口），精确收窄用
+        #   domain 的 `Contest.phase`——日期规则不复制进 SQL；
+        # - 人工态相位（draft/published/cancelled/archived/finished）：相位等于库内
+        #   状态，SQL 直接按 status 过滤、全表取最新一页（与改动前语义一致）。
+        if want is None:
+            rows = await self.repo.list_contests(limit=limit)
+        elif want in self._DATE_DERIVED_PHASES:
+            candidates = await self.repo.list_unsettled_contests()
+            rows = [row for row in reversed(candidates) if row.phase(today) is want][:limit]
+        else:
+            rows = await self.repo.list_contests(status=want, limit=limit)
         payload = [row.to_payload(today) for row in rows]
         for item, row in zip(payload, rows, strict=False):
             item["entries"] = await self.repo.count_entries(row.id or 0)
@@ -1333,7 +1348,12 @@ class AdvanceContestPhases:
       `skipped`，保持「已开赛 ⇒ 赛制完整」的不变量。
 
     幂等：推进成功后赛事不再命中候选条件；即便与手动流转并发，事件 dedupe 兜底。
-    单场失败（行锁冲突、状态已变）只记 `skipped`，不影响其余赛事，调度器可重跑。
+
+    单场事务边界（评审 P2-2）：每场包一个 SAVEPOINT（`repo.savepoint()`）。某场在
+    「已写状态、尚未提交」之间失败时整体回滚到进入点——否则脏写会被下一场的
+    autoflush/commit 带进库，出现「库内已开赛 + `status_changed` 已投 + announce 0」
+    而回执却报 skipped 的假账。`Conflict/InvalidArgument`（状态已被并发改掉、
+    提示词空白、注入失败）只记 `skipped`；其他异常回滚该场后照常抛出，掀掉作业。
     """
 
     def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
@@ -1359,20 +1379,22 @@ class AdvanceContestPhases:
             elif phase is ContestStatus.SETTLING and current is ContestStatus.RUNNING:
                 target = ContestStatus.SETTLING
             else:
-                # applying 但整期已过（phase=settling）：见类 docstring，留给人工。
-                skipped.append(
-                    {
-                        "contest_id": contest.id,
-                        "reason": f"错过赛期仍未开赛（phase={phase.value}）",
-                    }
-                )
+                # 状态机不许倒退，两种相反情形分开留痕（评审 P3-1）：
+                if current is ContestStatus.APPLYING:
+                    # 整期已过、从没开赛：不补发一份无意义的开赛通知。
+                    reason = f"整期已过仍未开赛（phase={phase.value}），留待管理员取消/处置"
+                else:
+                    # 库内已（提前）开赛、赛期未到：phase 还没推导到 running，等日期。
+                    reason = f"库内已提前开赛、赛期未到（phase={phase.value}），不推进"
+                skipped.append({"contest_id": contest.id, "reason": reason})
                 continue
             try:
-                await transitions.execute(
-                    contest_id=contest.id or 0,
-                    target=target,
-                    reason="赛期推进（定时作业）",
-                )
+                async with self.repo.savepoint():
+                    await transitions.execute(
+                        contest_id=contest.id or 0,
+                        target=target,
+                        reason="赛期推进（定时作业）",
+                    )
             except (Conflict, InvalidArgument) as exc:
                 skipped.append(
                     {"contest_id": contest.id, "reason": getattr(exc, "code", str(exc))}
@@ -1403,21 +1425,15 @@ def _bust_metrics(contest: Contest, snapshot) -> tuple[Decimal, bool]:
 
 
 def _live_rank_key(row: dict) -> tuple:
-    """实时榜单排序键（审计 P2-04 并列 tie-break，与 `_frozen_ranks`/每日快照同源）：
+    """实时榜单排序键：`domain.ranking.contest_rank_key` 的薄封装（三条路径共用一处）。
 
-    1. `return_pct` 降——没有净值就没有名次（审计 P1-03），恒排最后；
-    2. `equity` 降——收益率量化到 0.000001 后完全相同时，规模（净值）更大者在前；
-       冻结快照只存净值、不存现金，cash 不参与，保证实时预览、冻结榜与结算
-       三条路径同序；
-    3. `entry id` 升——兜底：前两级全等时按入场顺序，顺序确定、可复现。
-       并列不再由「报名先后」直接决定名次与奖金（审计 P2-04 的根因是稳定排序
-       恰好保住了 entries 的顺序）。
+    并列不再由「报名先后」直接决定名次与奖金；收益率/净值都量化到持久化列精度
+    （6 位 / 4 位），保证实时预览、冻结榜与结算发奖逐位同序（评审 P2-1）。
     """
-    return (
-        row["return_pct"] is None,
-        -Decimal(row["return_pct"]) if row["return_pct"] else Decimal(0),
-        -Decimal(row["equity"]) if row.get("equity") else Decimal(0),
-        row["_seq"],
+    return contest_rank_key(
+        return_pct=Decimal(row["return_pct"]) if row["return_pct"] else None,
+        equity=Decimal(row["equity"]) if row.get("equity") else None,
+        seq=row["_seq"],
     )
 
 
@@ -1454,7 +1470,9 @@ def _frozen_ranks(
     ]
     ordered = sorted(
         candidates,
-        key=lambda item: (-item[0].return_pct, -item[0].equity, item[1]),
+        key=lambda item: contest_rank_key(
+            return_pct=item[0].return_pct, equity=item[0].equity, seq=item[1]
+        ),
     )
     return {
         record.agent_id: index for index, (record, _seq) in enumerate(ordered, start=1)
