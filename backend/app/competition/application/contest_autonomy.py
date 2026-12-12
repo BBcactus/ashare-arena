@@ -34,6 +34,7 @@ from app.competition.domain.ports import (
     ContestRepositoryPort,
     TradingAccountPort,
 )
+from app.competition.domain.ranking import contest_rank_key
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.time import now_cn, trade_date_of
 
@@ -76,12 +77,36 @@ def _gaps_to_neighbors(
 
 
 def _rank_by_return(rows: list[dict]) -> list[dict]:
-    """按收益率降序排名（缺账户/无快照的行不含 `return_pct`，直接不参与）。"""
-    ranked = sorted(rows, key=lambda row: -row["return_pct"])
+    """按收益率降序排名，并列按净值降、再按入场 id 升 tie-break（与结算路径共用 `contest_rank_key`）。
+
+    缺账户/无快照的行（不含 `return_pct`）不参与；每日快照的 `rank` 由此产出，
+    结算重排名用同一条规则，历史名次与冻结名次不会说出两套话。行必须携带
+    `_seq`（入场 entry id）——第三键显式化后，名次不再依赖输入顺序
+    （评审 P3-2：稳定排序保住 entries 顺序正是 P2-04 的根因）。
+    """
+    ranked = sorted(
+        rows,
+        key=lambda row: contest_rank_key(
+            return_pct=row["return_pct"], equity=row["equity"], seq=row.get("_seq") or 0
+        ),
+    )
+    for row in ranked:
+        row.pop("_seq", None)
     for index, row in enumerate(ranked, start=1):
         row["rank"] = index
     _gaps_to_neighbors(ranked)
     return ranked
+
+
+def _running_contests(candidates: list[Contest], today: date) -> list[Contest]:
+    """从「未结算候选」里筛今天真实 running 的赛事（含库里仍是 applying 的自动开赛）。
+
+    候选来自 `repo.list_unsettled_contests()`（审计 P2-08：SQL 层过滤、无「最新
+    200 场」窗口——长期赛事过去会被新赛挤出，从此静默收不到盘前/盘后事件），
+    相位收窄走 domain 的 `Contest.phase`，与 `ScanContestBusts` 同口径；已结算
+    的赛事不在候选里，提前结算后也不会再发事件。
+    """
+    return [c for c in candidates if c.phase(today) is ContestStatus.RUNNING]
 
 
 def _active_entries(entries: list[ContestEntry]) -> list[ContestEntry]:
@@ -115,26 +140,20 @@ class ContestSessionOpen:
             "contests": 0,
             "entries": 0,
             "created": 0,
+            # 对账字段（审计 P2-08）：running 场数 / 未结算候选总数。
+            "running_total": 0,
+            "unsettled_total": 0,
             "gaps": [],
         }
-        for contest in await self._running_contests(today):
+        candidates = await self.repo.list_unsettled_contests()
+        running = _running_contests(candidates, today)
+        summary["unsettled_total"] = len(candidates)
+        summary["running_total"] = len(running)
+        for contest in running:
             await self._open_one(contest, today, summary)
         if commit:
             await self.repo.commit()
         return summary
-
-    async def _running_contests(self, today: date) -> list[Contest]:
-        """今天真实处于 running 的赛事（含「报名中但已到期自动开赛」的，按 `phase` 判）。
-
-        与 `ScanContestBusts` 同口径：`limit=200` 覆盖并发中的赛事、显式跳过已结算
-        （提前结算时 `phase` 仍会按日期推导成 running，这里不让它再发事件）。
-        """
-        all_contests = await self.repo.list_contests(status=None, limit=200)
-        return [
-            c
-            for c in all_contests
-            if c.settled_at is None and c.phase(today) is ContestStatus.RUNNING
-        ]
 
     async def _open_one(self, contest: Contest, today: date, summary: dict) -> None:
         entries = _active_entries(await self.repo.list_entries(contest.id))
@@ -145,12 +164,15 @@ class ContestSessionOpen:
             contest.id, [entry.agent_id for entry in entries]
         )
         # 用昨日快照重建「昨天的排名」，算前后名差距；今天才报名的 agent 不在 baseline 里。
+        # `_seq` = 入场 entry id：并列第三键（评审 P3-2），不依赖快照读回顺序。
+        seq_by_agent = {entry.agent_id: entry.id or 0 for entry in entries}
         ranked_baseline = _rank_by_return(
             [
                 {
                     "agent_id": agent_id,
                     "return_pct": record.return_pct,
                     "equity": record.equity,
+                    "_seq": seq_by_agent.get(agent_id, 0),
                 }
                 for agent_id, record in baseline.items()
             ]
@@ -222,21 +244,20 @@ class ContestSessionClose:
             "rank_moved": 0,
             "rival_action": 0,
             "snapshots": 0,
+            # 对账字段（审计 P2-08）：running 场数 / 未结算候选总数。
+            "running_total": 0,
+            "unsettled_total": 0,
             "gaps": [],
         }
-        for contest in await self._running_contests(today):
+        candidates = await self.repo.list_unsettled_contests()
+        running = _running_contests(candidates, today)
+        summary["unsettled_total"] = len(candidates)
+        summary["running_total"] = len(running)
+        for contest in running:
             await self._close_one(contest, today, summary)
         if commit:
             await self.repo.commit()
         return summary
-
-    async def _running_contests(self, today: date) -> list[Contest]:
-        all_contests = await self.repo.list_contests(status=None, limit=200)
-        return [
-            c
-            for c in all_contests
-            if c.settled_at is None and c.phase(today) is ContestStatus.RUNNING
-        ]
 
     async def _close_one(self, contest: Contest, today: date, summary: dict) -> None:
         entries = _active_entries(await self.repo.list_entries(contest.id))
@@ -263,6 +284,8 @@ class ContestSessionClose:
                     "account_id": entry.account_id,
                     "equity": snapshot.equity,
                     "return_pct": _return_pct(contest, snapshot.equity, base),
+                    # 并列第三键（评审 P3-2）：入场 entry id，名次不依赖输入顺序。
+                    "_seq": entry.id or 0,
                 }
             )
             summary["gaps"].extend(snapshot.gaps)

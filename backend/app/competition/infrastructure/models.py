@@ -5,7 +5,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Index, Integer, UniqueConstraint, Uuid, func, text
+from sqlalchemy import Index, Integer, Numeric, UniqueConstraint, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -120,6 +120,9 @@ class LeaderboardSnapshot(Base):
     agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     trade_date: Mapped[date] = mapped_column(nullable=False)
     rank: Mapped[int] = mapped_column(Integer, nullable=False)
-    return_pct: Mapped[Decimal] = mapped_column(RATIO, nullable=False)
-    equity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    # 排名键精度（评审 P2-1）：收益率 6 位、净值 4 位，与 `domain/ranking.py` 的排序键
+    # 量化步长逐位对齐——写入时排名与结算读回重排名同一精度，奖金归属不翻转。
+    # 迁移：20261288_board_rank_precision。
+    return_pct: Mapped[Decimal] = mapped_column(Numeric(9, 6), nullable=False)
+    equity: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

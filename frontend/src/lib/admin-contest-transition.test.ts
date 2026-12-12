@@ -8,6 +8,13 @@ import test from "node:test";
 
 import { nextTransition } from "./admin-contest-transition.ts";
 
+test("到期未推进的赛事按库内状态发 running（不是展示相位 settling）", () => {
+  // 展示 status=running（日期推导）、库内 stored_status=applying：
+  // 旧实现按展示值发 settling → 409 contest.invalid_transition（Orca 跟踪项 109）。
+  assert.equal(nextTransition("running", null, "applying"), "running");
+  assert.equal(nextTransition("running", null), "settling"); // 旧数据没带 stored_status
+});
+
 test("未结算时不提供「已结束/已归档」入口", () => {
   assert.equal(nextTransition("settling", null), null);
   assert.equal(nextTransition("finished", null), null);

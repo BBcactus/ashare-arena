@@ -775,7 +775,9 @@ export function AdminContestsPage() {
   const items = list.data?.items ?? [];
   const selected =
     items.find((contest) => contest.id === selectedId) ?? items[0] ?? null;
-  const nextStatus = selected ? nextTransition(selected.status, selected.settled_at) : null;
+  const nextStatus = selected
+    ? nextTransition(selected.status, selected.settled_at, selected.stored_status)
+    : null;
 
   const cancel = useMutation({
     mutationFn: () => cancelAdminContest(selected!.id, reason.trim()),

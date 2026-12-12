@@ -228,6 +228,10 @@ class Contest:
             "id": self.id,
             "name": self.name,
             "status": (self.phase(today) if today else self.status).value,
+            # 库内状态（审计 P2-05）：`status` 是日期推导的展示相位，后台
+            # 「进入下一状态」按本字段计算目标——停在 applying 但已到赛期的赛事
+            # 发 running（合法流转），不再对 applying 直接发 settling（409 根因）。
+            "stored_status": self.status.value,
             "duration": self.duration.value,
             "start_date": self.start_date.isoformat(),
             "end_date": self.end_date.isoformat(),

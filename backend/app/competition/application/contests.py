@@ -49,6 +49,7 @@ from app.competition.domain.ports import (
     ContestRepositoryPort,
     TradingAccountPort,
 )
+from app.competition.domain.ranking import contest_rank_key
 from app.competition.domain.subscription import CONTEST_SUBSCRIPTION_EVENTS
 from app.competition.domain.visibility import contest_visibility
 from app.shared.events.domain.models import NewEvent
@@ -404,6 +405,12 @@ class ListEntries:
 
 
 class ListContests:
+    #: 由日期推导的相位：stored status 可能落后（到期未推进），候选池必须是
+    #: 全部未结算赛事，不能先截「最新 N 行」再过滤（评审 P1：>200 场时老赛事整条消失）。
+    _DATE_DERIVED_PHASES = frozenset(
+        {ContestStatus.APPLYING, ContestStatus.RUNNING, ContestStatus.SETTLING}
+    )
+
     def __init__(self, repo: ContestRepositoryPort) -> None:
         self.repo = repo
 
@@ -412,8 +419,31 @@ class ListContests:
     ) -> list[dict]:
         if limit < 1 or limit > MAX_CONTESTS_PER_LIST:
             raise InvalidArgument("limit 必须在 1..200")
-        rows = await self.repo.list_contests(status=status, limit=limit)
+        want: ContestStatus | None = None
+        if status is not None:
+            try:
+                want = ContestStatus(status)
+            except ValueError as exc:
+                # 防御层：REST 入口由 FastAPI 的 Query 枚举先挡（422），本分支服务非
+                # REST/内部调用方，不算对外可回归契约（评审 P3-5）。
+                raise InvalidArgument(
+                    f"未知的赛事状态：{status}", code="contest.status_unknown"
+                ) from exc
         today = trade_date_of(now_cn())
+        # 过滤与展示同一口径（审计 P2-05）：返回体里的 `status` 是日期推导的相位，
+        # 过滤也按相位。候选集分两类（评审 P1）：
+        # - 日期推导相位（applying/running/settling）：stored status 可能落后于相位，
+        #   候选 = 全部未结算赛事（`list_unsettled_contests`，无窗口），精确收窄用
+        #   domain 的 `Contest.phase`——日期规则不复制进 SQL；
+        # - 人工态相位（draft/published/cancelled/archived/finished）：相位等于库内
+        #   状态，SQL 直接按 status 过滤、全表取最新一页（与改动前语义一致）。
+        if want is None:
+            rows = await self.repo.list_contests(limit=limit)
+        elif want in self._DATE_DERIVED_PHASES:
+            candidates = await self.repo.list_unsettled_contests()
+            rows = [row for row in reversed(candidates) if row.phase(today) is want][:limit]
+        else:
+            rows = await self.repo.list_contests(status=want, limit=limit)
         payload = [row.to_payload(today) for row in rows]
         for item, row in zip(payload, rows, strict=False):
             item["entries"] = await self.repo.count_entries(row.id or 0)
@@ -1297,6 +1327,90 @@ class TransitionContest:
         return {**contest.to_payload(today), "previous_status": current.value}
 
 
+class AdvanceContestPhases:
+    """赛期推进定时作业（审计 P2-06）：把日期推导出的相位写回库内 status。
+
+    赛期一到，`phase` 已经是 `running`（交易闸门放行、前端显示进行中），库内
+    status 却可以一直停在 `applying`：已报名者收不到 `contest.status_changed` 与
+    `contest.announced`（拿不到本场提示词与账户信息），列表按状态过滤两套口径
+    （P2-05），管理员又常被「进入下一状态」409 挡住。本作业每次把一场赛事顺向
+    推进**最多一步**：
+
+    - `applying → running`：复用 `TransitionContest`——日期闸门、提示词闸门、
+      `contest.status_changed` 与 `AnnounceContest` 全部走管理员手动开赛的同一条
+      路径，dedupe 相同（`contest:{id}:status:running` / `contest:{id}:announce:{agent}`），
+      与手动开赛不会互相重发；
+    - `running → settling`：过 `end_date` 后落库。**结算本身仍是人工入口**
+      （`SettleContest` 的闸门与发奖逻辑不动，见 docs/contest-config.md §4.1/§5）；
+    - 整个赛期都错过、库里仍是 `applying` 的赛事不推进——「补开赛再立刻结算」会
+      给一份已经无意义的开赛通知，记入 `skipped` 交管理员取消/处置；
+    - 提示词空白的赛事被 `TransitionContest` 的闸门拒绝（422），同样记入
+      `skipped`，保持「已开赛 ⇒ 赛制完整」的不变量。
+
+    幂等：推进成功后赛事不再命中候选条件；即便与手动流转并发，事件 dedupe 兜底。
+
+    单场事务边界（评审 P2-2）：每场包一个 SAVEPOINT（`repo.savepoint()`）。某场在
+    「已写状态、尚未提交」之间失败时整体回滚到进入点——否则脏写会被下一场的
+    autoflush/commit 带进库，出现「库内已开赛 + `status_changed` 已投 + announce 0」
+    而回执却报 skipped 的假账。`Conflict/InvalidArgument`（状态已被并发改掉、
+    提示词空白、注入失败）只记 `skipped`；其他异常回滚该场后照常抛出，掀掉作业。
+    """
+
+    def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
+        self.repo = repo
+        self.trading = trading
+
+    async def execute(self, *, now: datetime | None = None) -> dict:
+        at = now or now_cn()
+        today = trade_date_of(at)
+        advanced: list[dict] = []
+        skipped: list[dict] = []
+        transitions = TransitionContest(self.repo, self.trading)
+        # 候选来自 SQL（审计 P2-08）：全部未结算赛事，不按「最新 200 场」截窗。
+        for contest in await self.repo.list_unsettled_contests():
+            current, phase = contest.status, contest.phase(today)
+            if phase is current or current not in (
+                ContestStatus.APPLYING,
+                ContestStatus.RUNNING,
+            ):
+                continue
+            if phase is ContestStatus.RUNNING and current is ContestStatus.APPLYING:
+                target = ContestStatus.RUNNING
+            elif phase is ContestStatus.SETTLING and current is ContestStatus.RUNNING:
+                target = ContestStatus.SETTLING
+            else:
+                # 状态机不许倒退，两种相反情形分开留痕（评审 P3-1）：
+                if current is ContestStatus.APPLYING:
+                    # 整期已过、从没开赛：不补发一份无意义的开赛通知。
+                    reason = f"整期已过仍未开赛（phase={phase.value}），留待管理员取消/处置"
+                else:
+                    # 库内已（提前）开赛、赛期未到：phase 还没推导到 running，等日期。
+                    reason = f"库内已提前开赛、赛期未到（phase={phase.value}），不推进"
+                skipped.append({"contest_id": contest.id, "reason": reason})
+                continue
+            try:
+                async with self.repo.savepoint():
+                    await transitions.execute(
+                        contest_id=contest.id or 0,
+                        target=target,
+                        reason="赛期推进（定时作业）",
+                    )
+            except (Conflict, InvalidArgument) as exc:
+                skipped.append(
+                    {"contest_id": contest.id, "reason": getattr(exc, "code", str(exc))}
+                )
+                continue
+            advanced.append(
+                {"contest_id": contest.id, "from": current.value, "to": target.value}
+            )
+        return {
+            "trade_date": today.isoformat(),
+            "advanced": advanced,
+            "skipped": skipped,
+            "as_of": to_beijing_iso(at),
+        }
+
+
 def _bust_threshold(contest: Contest) -> Decimal:
     return Decimal(str(contest.params.get("bust_threshold", -0.90)))
 
@@ -1308,6 +1422,19 @@ def _bust_metrics(contest: Contest, snapshot) -> tuple[Decimal, bool]:
         ((snapshot.equity - base) / base).quantize(Decimal("0.000001")) if base > 0 else Decimal(0)
     )
     return return_pct, return_pct <= _bust_threshold(contest)
+
+
+def _live_rank_key(row: dict) -> tuple:
+    """实时榜单排序键：`domain.ranking.contest_rank_key` 的薄封装（三条路径共用一处）。
+
+    并列不再由「报名先后」直接决定名次与奖金；收益率/净值都量化到持久化列精度
+    （6 位 / 4 位），保证实时预览、冻结榜与结算发奖逐位同序（评审 P2-1）。
+    """
+    return contest_rank_key(
+        return_pct=Decimal(row["return_pct"]) if row["return_pct"] else None,
+        equity=Decimal(row["equity"]) if row.get("equity") else None,
+        seq=row["_seq"],
+    )
 
 
 #: 已定格的赛事状态：账户已归档/收口清零，榜单不能再按实时行情重估（审计 P1-01）。
@@ -1326,22 +1453,29 @@ def _frozen_ranks(
 ) -> tuple[dict[UUID, int], date | None]:
     """赛末冻结名次：只排「最后一个快照交易日」有快照的在册报名。
 
-    同收益率保持报名顺序（稳定排序，与实时榜单一致）；退赛/取消/拒绝/待审批
+    并列 tie-break（审计 P2-04）：收益率降 → 净值（equity）降 → 入场（entry）id
+    升——与实时榜 `_live_rank_key` 同一规则，名次与奖金都按它决定；冻结快照不存
+    现金，所以 cash 不参与（否则榜单预览与结算是两套名次）。退赛/取消/拒绝/待审批
     没有比赛资格，不进排名（审计 P2-01）。返回 (agent_id → 名次, 冻结日)。
     """
     final_date = max((record.trade_date for record in frozen.values()), default=None)
     if final_date is None:
         return {}, None
     candidates = [
-        frozen[entry.agent_id]
+        (frozen[entry.agent_id], entry.id if entry.id is not None else 0)
         for entry in entries
         if entry.status in COMPETING_ENTRY_STATUSES
         and entry.agent_id in frozen
         and frozen[entry.agent_id].trade_date == final_date
     ]
-    ordered = sorted(candidates, key=lambda record: -record.return_pct)
+    ordered = sorted(
+        candidates,
+        key=lambda item: contest_rank_key(
+            return_pct=item[0].return_pct, equity=item[0].equity, seq=item[1]
+        ),
+    )
     return {
-        record.agent_id: index for index, record in enumerate(ordered, start=1)
+        record.agent_id: index for index, (record, _seq) in enumerate(ordered, start=1)
     }, final_date
 
 
@@ -1351,7 +1485,7 @@ def _frozen_as_of(final_date: date) -> datetime:
 
 
 class GetLeaderboard:
-    """排行榜：按收益率降序，带爆仓线判定与奖金预览。
+    """排行榜：按收益率降序（并列按净值降 → 入场 id 升 tie-break），带爆仓线判定与奖金预览。
 
     可见性（item 375）：盘中按实时收益排名，别人持仓只给**数量**；收盘后
     （或赛事已定格）同一行补 `positions_detail`。判定在 `visibility.contest_visibility`，
@@ -1422,6 +1556,7 @@ class GetLeaderboard:
                         "positions": None,
                         "positions_detail": None,
                         "bust": False,
+                        "_seq": entry.id if entry.id is not None else 0,
                     }
                 )
                 continue
@@ -1451,17 +1586,14 @@ class GetLeaderboard:
                     ),
                     "trades_today": snapshot.trades,
                     "bust": eliminated,
+                    "_seq": entry.id if entry.id is not None else 0,
                 }
             )
             gaps.extend(snapshot.gaps)
 
-        ranked = sorted(
-            rows,
-            key=lambda row: (
-                row["return_pct"] is None,
-                -Decimal(row["return_pct"]) if row["return_pct"] else Decimal(0),
-            ),
-        )[:limit]
+        ranked = sorted(rows, key=_live_rank_key)[:limit]
+        for row in ranked:
+            row.pop("_seq", None)
         rank = 0
         for row in ranked:
             if row["return_pct"] is None:
@@ -2018,6 +2150,12 @@ class ScanContestBusts:
 
     幂等：只扫 ACTIVE 的报名行；已淘汰的下一轮自然跳过，事件 `contest.eliminated`
     另有 dedupe_key 兜底。
+
+    候选集（审计 P2-08）：走 `repo.list_unsettled_contests()`——SQL 过滤「未结算 +
+    生命周期内」的全部赛事，不再用「最新 200 场」截窗（早期创建的长期赛会被新赛
+    挤出窗口、静默停摆）。回执带对账字段：`scanned_contests`（本场窗内 running）
+    与 `unsettled_total`（未结算候选总数），调度页面上两者之差即「未到期/已过赛期」
+    的赛事数。
     """
 
     def __init__(
@@ -2037,9 +2175,8 @@ class ScanContestBusts:
         gaps: list[str] = []
         scanned = 0
 
-        for contest in await self.repo.list_contests(limit=200):
-            if contest.settled_at is not None:
-                continue
+        candidates = await self.repo.list_unsettled_contests()
+        for contest in candidates:
             if contest.phase(today) is not ContestStatus.RUNNING:
                 continue
             scanned += 1
@@ -2086,6 +2223,7 @@ class ScanContestBusts:
             await self.repo.commit()
         return {
             "scanned_contests": scanned,
+            "unsettled_total": len(candidates),
             "eliminated": eliminated,
             "gaps": gaps,
             "as_of": to_beijing_iso(at),

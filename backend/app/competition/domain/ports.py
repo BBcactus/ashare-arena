@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -126,6 +127,17 @@ class ContestRepositoryPort(Protocol):
     async def list_contests(
         self, status: ContestStatus | str | None = None, limit: int = 50
     ) -> list[Contest]: ...
+
+    async def list_unsettled_contests(self) -> list[Contest]:
+        """未结算且仍处在生命周期内（applying/running/settling）的全部赛事，按 id 升序。
+
+        定时作业（爆仓巡检、盘前/盘后事件源、赛期推进）的候选集（审计 P2-08）：
+        过去按「最新 200 场」截窗，长期赛事会被新赛挤出、静默停摆。SQL 只过滤
+        `settled_at IS NULL` + 库内 status；`phase == running` 的收窄留在应用层用
+        `Contest.phase` 判，日期推导规则不在 SQL 里复制第二份。
+        """
+        ...
+
     async def save_contest(self, contest: Contest) -> None: ...
 
     async def create_entry(self, entry: ContestEntry) -> ContestEntry: ...
@@ -161,6 +173,16 @@ class ContestRepositoryPort(Protocol):
 
     async def emit(self, event: NewEvent) -> bool: ...
     async def commit(self) -> None: ...
+
+    def savepoint(self) -> AbstractAsyncContextManager[None]:
+        """单场事务隔离（评审 P2-2）：块内异常整体回滚到进入点，保留外层事务。
+
+        定时作业逐场复用同一 session；某场在「已写状态、尚未提交」之间抛异常时，
+        不隔离的脏写会被下一场的 autoflush/commit 带进库——库内已开赛、
+        `status_changed` 已投、`announce` 却没有，回执还报「跳过」。实现用
+        SAVEPOINT（`session.begin_nested()`）即可，提交语义不变。
+        """
+        ...
 
     async def ensure_wake_subscription(self, agent_id: UUID, event_type: str) -> None:
         """确保该 agent 的唤醒订阅覆盖 `event_type`（参赛即订阅，只加不删）。
