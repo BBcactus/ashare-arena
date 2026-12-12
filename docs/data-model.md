@@ -1884,6 +1884,15 @@ forbidden          jsonb             -- 账户级禁买名单，[] = 无
 > `source='contest'`、`withdrawable_cash` 恒 0、绑定即默认；个人账户查询只取 `contest_id IS NULL`。
 > 赛后结算归档比赛账户，奖金进个人账户。见 `docs/proposal-contest-isolation.md`。
 
+> **比赛账户的管理端闸门与收口一致性（Orca 跟踪项 109）**：`is_contest`（`contest_id` 非空）账户的
+> 归档 / 解档 / 改规则由赛制与收口统一管理，管理端不能单独处置——
+> `POST /admin/accounts/{id}/archive` 与 `/unarchive` 对比赛账户 `409 account.contest_locked`，
+> `PATCH /admin/accounts/{id}/rules` `422 account.contest_rules`（与 owner 端同口径）。
+> `release_contest_account`（取消/退赛/结算收口）是「折算 → 归档」两段事务，归档前会**再折算一遍**
+> 吸收两段之间新落进来的成交（审计 P2-14）；读路径以 `archived_at` 识别「账户已归档但报名仍 ACTIVE」
+> 的中间态、按 gap 处理不按 -100% 净值计。复用**已注资**比赛账户时 `initial_capital` 必须与当前赛制
+> 一致，否则 `409 contest.capital_changed`（建户后改过初始资金的重试不再静默少注资）。
+
 > `day_start_equity` / `day_start_date` 由调度器每交易日 09:20 记录（`mandate-baseline`），
 > 首次买入惰性补齐；只在「今天还没记过」时写，历史行不回填。
 > 日亏损 = `(day_start_equity − equity) / day_start_equity`，见 `docs/risk-control.md` §三。

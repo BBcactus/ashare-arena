@@ -129,22 +129,30 @@ class LiquidateAccountAtMarket:
             price, source = self._price_of(position.code, prices, position.last_price)
             qty = position.qty_total
             value = money(price * qty)
+            # 幂等键按「每笔折算」代际生成：同一 (前缀, 票) 的第二次折算——收口窗口里又买回来、
+            # 或归档前失败后重试期间 agent 正常买入——必须**按增量入账**，不能命中旧键就跳过。
+            # 过去命中旧键时只跳过入账、仍把 qty 清零，等于把新持仓的钱静默蒸发
+            # （PR #312 评审 P1-1：同票窗口成交实测少退 6000，重试路径同样触发）。
+            # 入账与清零现在绑在同一分支、同一事务里，二者不可能再分叉。
             key = f"{self.dedupe_prefix}:{position.code}"
-            if await self.repo.get_ledger_by_dedupe(key) is None:
-                locked.cash = money(locked.cash + value)
-                await self.repo.add_ledger(
-                    LedgerEntry(
-                        account_id=account_id,
-                        trade_date=trade_date_of(at),
-                        type=LedgerType.LIQUIDATE,
-                        delta_cash=value,
-                        delta_qty=-qty,
-                        balance_after=locked.cash,
-                        note=f"{self.note or '账户收口'}：{position.code} {qty} 股 @ {price}",
-                        dedupe_key=key,
-                    )
+            generation = 1
+            while await self.repo.get_ledger_by_dedupe(key) is not None:
+                generation += 1
+                key = f"{self.dedupe_prefix}:{position.code}:g{generation}"
+            locked.cash = money(locked.cash + value)
+            await self.repo.add_ledger(
+                LedgerEntry(
+                    account_id=account_id,
+                    trade_date=trade_date_of(at),
+                    type=LedgerType.LIQUIDATE,
+                    delta_cash=value,
+                    delta_qty=-qty,
+                    balance_after=locked.cash,
+                    note=f"{self.note or '账户收口'}：{position.code} {qty} 股 @ {price}",
+                    dedupe_key=key,
                 )
-                converted = money(converted + value)
+            )
+            converted = money(converted + value)
             # 仓位清零（qty=0 的持仓行保留，历史可查）
             position.qty_total = 0
             position.qty_available = 0

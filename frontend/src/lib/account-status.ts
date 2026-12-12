@@ -74,7 +74,9 @@ export function accountErrorMessage(
     case "account.has_open_exposure":
       return "账户有持仓或未成交委托，请先平仓并撤单后再归档。";
     case "account.contest_locked":
-      return "比赛账户在赛期内锁定，不能自助归档或删除。";
+      return "比赛账户由赛制统一管理，不能在此归档、解档或删除。";
+    case "account.contest_rules":
+      return "比赛账户的交易规则由赛制指定，不能单独修改。";
     case "account.not_archived":
       return "账户尚未归档，只能删除已归档账户。";
     case "account.has_records":
@@ -97,6 +99,15 @@ export function accountArchiveBlockReason(account: {
   if ((account.position_count ?? 0) > 0)
     return "账户有持仓，请全部卖出后再归档";
   return null;
+}
+
+/** 管理端「归档/恢复/改规则」对比赛账户一律禁用：赛制与收口统一管理，
+ *  后端同口径拒绝（`account.contest_locked` / `account.contest_rules`，roadmap #29/#30）。 */
+export function adminContestAccountLocked(account: {
+  contest_id?: number | null;
+  is_contest?: boolean;
+}): boolean {
+  return account.is_contest === true || (account.contest_id ?? null) !== null;
 }
 export function accountDailyPnlTotal(
   accounts: { today_pnl?: number | null; position_count?: number }[],

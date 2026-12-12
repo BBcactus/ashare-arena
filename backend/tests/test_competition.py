@@ -448,6 +448,7 @@ class FakeTrading:
         contest_id: int | None = None,
         rules_spec: dict | None = None,
         name: str = "",
+        expect_initial_capital: Decimal | None = None,
     ) -> int:
         if principal_id in self._account_by_principal:
             return self._account_by_principal[principal_id]
@@ -502,6 +503,17 @@ class FakeTrading:
     async def snapshot(self, account_id: int, *, now=None) -> AccountSnapshot | None:
         self.snapshot_calls.append((account_id, now))
         return self.snapshots.get(account_id)
+
+    async def account_archived(self, account_id: int) -> bool:
+        # 与真 adapter 同口径：只看账户是否被收口归档（release 记录），不看快照标记——
+        # 快照写着 archived、账户其实没归档的形态不算（PR #312 评审 P3-7）。
+        return account_id in self.archived
+
+    async def entry_fee_totals(self, contest_id: int) -> tuple[Decimal, Decimal]:
+        # 报名费流水合计：本片用例都是单场，直接汇总假实现的扣费/退款记录。
+        charged = sum((amount for _pid, amount, _note in self.pool_fees), Decimal(0))
+        refunded = sum((amount for _pid, amount, _note in self.pool_refunds), Decimal(0))
+        return charged, refunded
 
 async def _make_contest(repo: FakeContestRepo, **kwargs: Any) -> dict:
     body: dict[str, Any] = {
