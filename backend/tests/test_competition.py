@@ -448,6 +448,7 @@ class FakeTrading:
         contest_id: int | None = None,
         rules_spec: dict | None = None,
         name: str = "",
+        expect_initial_capital: Decimal | None = None,
     ) -> int:
         if principal_id in self._account_by_principal:
             return self._account_by_principal[principal_id]
@@ -502,6 +503,13 @@ class FakeTrading:
     async def snapshot(self, account_id: int, *, now=None) -> AccountSnapshot | None:
         self.snapshot_calls.append((account_id, now))
         return self.snapshots.get(account_id)
+
+    async def account_archived(self, account_id: int) -> bool:
+        # 与真 adapter 同口径：归档过的账户（release 记录）或快照标记 archived 都算。
+        if account_id in self.archived:
+            return True
+        snapshot = self.snapshots.get(account_id)
+        return bool(snapshot is not None and snapshot.archived)
 
 async def _make_contest(repo: FakeContestRepo, **kwargs: Any) -> dict:
     body: dict[str, Any] = {

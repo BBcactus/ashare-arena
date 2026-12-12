@@ -5,6 +5,7 @@ import {
   accountArchiveBlockReason,
   accountDailyPnlTotal,
   accountErrorMessage,
+  adminContestAccountLocked,
   getAccountStatus,
 } from "./account-status.ts";
 
@@ -35,7 +36,14 @@ test("账户操作错误码映射为可操作中文提示", () => {
   assert.match(accountErrorMessage("account.has_open_exposure"), /平仓并撤单/);
   assert.match(accountErrorMessage("account.has_records"), /流水记录/);
   assert.match(accountErrorMessage("account.has_balance"), /余额/);
+  assert.match(accountErrorMessage("account.contest_rules"), /赛制指定/);
   assert.match(accountErrorMessage("unknown", "服务异常"), /服务异常/);
+});
+
+test("管理端归档/恢复/改规则对比赛账户禁用", () => {
+  assert.equal(adminContestAccountLocked({ contest_id: 12 }), true);
+  assert.equal(adminContestAccountLocked({ contest_id: null }), false);
+  assert.equal(adminContestAccountLocked({ contest_id: null, is_contest: true }), true);
 });
 
 test("归档入口：持仓全部卖出前禁用，比赛户始终由系统归档", () => {

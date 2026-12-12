@@ -314,9 +314,28 @@ class CancelContest:
             return {**contest.to_payload(trade_date_of(now_cn())), "refunded": 0}
 
         entries = await self.repo.list_entries(contest_id)
-        refunded = 0
+        # 第一遍：先收口全部账户（可重入），一分报名费都不退。
+        # 顺序的理由（审计 P2-4 / roadmap #28）：退报名费与 release 账户是两段独立提交的
+        # 真事务，而 entry 状态与奖金池清空在本用例最后一次性提交。旧顺序「先退费后 release」
+        # 下，某条 release 抛错（持仓缺行情折算失败）时，前面几条的**报名费已提交退回**，
+        # 但 entry 状态与 prize_pool 整批回滚——于是 prize_pool 记着 N 笔报名费、实际净入金
+        # 却是 0，管理员若不重试取消而直接结算，就会按虚高奖金池发奖（凭空造钱）。
+        # 先收口、后统一退费：release 抛错时退费一笔都没发生，奖金池与「实际收到的报名费」
+        # 始终一致；重试取消时 release 幂等（已归档账户空操作），再进入第二遍退费即可自愈。
         for entry in entries:
             # 已取消/已拒绝的报名没有账户也没有可退的钱，重放没有意义。
+            if entry.status in (EntryStatus.CANCELLED, EntryStatus.REJECTED):
+                continue
+            # item 379：不看报名状态——旧代码退赛/淘汰留下的未归档账户也在这里收口。
+            if entry.account_id is not None:
+                await self.trading.release_contest_account(
+                    entry.account_id,
+                    note=f"contest:{contest_id}:cancelled",
+                    dedupe_prefix=f"contest:{contest_id}:cancelled:{entry.agent_id}",
+                )
+        # 第二遍：账户全部收口成功后，才退报名费、置终态、清奖金池。
+        refunded = 0
+        for entry in entries:
             if entry.status in (EntryStatus.CANCELLED, EntryStatus.REJECTED):
                 continue
             was_active = entry.status is EntryStatus.ACTIVE
@@ -340,15 +359,6 @@ class CancelContest:
                         f"agent {entry.agent_id} 的报名费退款失败，取消未生效",
                         code="contest.refund_failed",
                     )
-            # 比赛本金回流（item 373）：整场取消和本人取消报名是同一件事，
-            # 账户不收口的话这笔钱会留在归档前的账户里再也取不出来。
-            # item 379：不看报名状态——旧代码退赛/淘汰留下的未归档账户也在这里收口。
-            if entry.account_id is not None:
-                await self.trading.release_contest_account(
-                    entry.account_id,
-                    note=f"contest:{contest_id}:cancelled",
-                    dedupe_prefix=f"contest:{contest_id}:cancelled:{entry.agent_id}",
-                )
             if entry.status is EntryStatus.PENDING_APPROVAL:
                 # 审批中的报名从没被接受过（没扣费、没账户）：赛事取消后不能永远停在
                 # 「待审批」（审计 P2-11），置 cancelled 并写理由，不算退款成功。
@@ -598,6 +608,9 @@ async def _fund_contest_account(
             rules_spec=_contest_rules_spec(contest),
             # item 378：`{赛事名}·{起}-{止}`，重报由 adapter 补「第N期」
             name=contest_account_name(contest.name, contest.start_date, contest.end_date),
+            # 审计 P2-14：复用已注资的旧账户时本金必须与当前赛制一致，
+            # 否则「建户后改过 initial_capital」的重试会静默按旧本金少注资。
+            expect_initial_capital=contest.initial_capital,
         )
         await trading.allocate_capital(
             principal_id,
@@ -1543,6 +1556,27 @@ class GetLeaderboard:
                 if entry.account_id is not None
                 else None
             )
+            if snapshot is not None and snapshot.archived:
+                # 「账户已归档但报名仍 ACTIVE」是两段收口不一致的异常形态（审计 P2-12 /
+                # roadmap #29）：归档把 cash / initial_capital 清零，按此算就是 -100%、
+                # 爆仓。不当净值、不判爆仓、不占名次，只留 gap 供对账（正常不应出现——
+                # 比赛账户赛期内由赛制锁定，收口只发生在结算/取消，会把报名一起收掉）。
+                gaps.append(f"agent:{entry.agent_id}.account.archived")
+                rows.append(
+                    {
+                        "agent_id": entry.agent_id,
+                        "agent_name": agent.name,
+                        "role": agent.role,
+                        "status": entry.status.value,
+                        "equity": None,
+                        "return_pct": None,
+                        "positions": None,
+                        "positions_detail": None,
+                        "bust": False,
+                        "_seq": entry.id if entry.id is not None else 0,
+                    }
+                )
+                continue
             if snapshot is None:
                 gaps.append(f"agent:{entry.agent_id}.account.missing")
                 rows.append(
@@ -1898,9 +1932,28 @@ class SettleContest:
             )
 
         entries = await self.repo.list_entries(contest_id)
+        gaps: list[str] = []
+        # 「账户已归档但报名仍在赛」是两段收口的不一致形态（审计 P2-12 / roadmap #29）：
+        # 归档把账户 cash / initial_capital 清零，按它排名就是 -100%、爆仓。这类报名
+        # 不参与爆仓判定、不发奖、不写战绩，只记 gap；否则一次误归档就让在册选手永久
+        # 背一场爆仓败绩（历史已写错的战绩不在本用例修复）。
+        archived_agents: set[UUID] = set()
+        for entry in entries:
+            if (
+                entry.status in COMPETING_ENTRY_STATUSES
+                and entry.account_id is not None
+                and await self.trading.account_archived(entry.account_id)
+            ):
+                archived_agents.add(entry.agent_id)
+                gaps.append(f"agent:{entry.agent_id}.account.archived")
+        ranked_entries = [
+            entry for entry in entries if entry.agent_id not in archived_agents
+        ]
         frozen = await self.repo.get_settlement_snapshots(contest_id, stored.end_date)
-        ranks, final_date = _frozen_ranks(entries, frozen)
-        active = [entry for entry in entries if entry.status is EntryStatus.ACTIVE]
+        ranks, final_date = _frozen_ranks(ranked_entries, frozen)
+        active = [
+            entry for entry in ranked_entries if entry.status is EntryStatus.ACTIVE
+        ]
         if active and final_date is None:
             # 冻结快照缺失就是结算条件不成立：按实时行情发奖正是 P1-07 的根因。
             raise Conflict(
@@ -1914,13 +1967,12 @@ class SettleContest:
             )
 
         threshold = _bust_threshold(stored)
-        gaps: list[str] = []
         paid: list[dict] = []
         eliminated: list[dict] = []
 
         # 1) 爆仓判定与淘汰：只认冻结快照（最后一次快照）与报名状态；
-        #    已淘汰的报名不会因为账户回升而「复活」。
-        for entry in entries:
+        #    已淘汰的报名不会因为账户回升而「复活」；归档异常的报名已从 ranked 剔除。
+        for entry in ranked_entries:
             if entry.status is not EntryStatus.ACTIVE:
                 continue
             record = frozen.get(entry.agent_id)
@@ -1937,7 +1989,7 @@ class SettleContest:
 
         # 2) 发奖：只给「在册 + 冻结名次 + 未爆仓」的报名；奖金进个人账户
         #    （比赛账户赛后归档，钱留在里面等于拿不到）。
-        for entry in entries:
+        for entry in ranked_entries:
             if entry.status is not EntryStatus.ACTIVE:
                 continue
             record = frozen.get(entry.agent_id)
@@ -1979,8 +2031,9 @@ class SettleContest:
         # 3) 单场战绩：与 settled_at 同一事务写入；无快照的报名不写行
         #    （不把「没数据」混进胜率分母）。淘汰者的名次取最后一次快照，
         #    bust_rate 由报名状态推导，不按结算瞬间净值重算（审计 P1-02）。
+        #    归档异常的报名已从 ranked 剔除，不写战绩。
         records: list[AgentRecord] = []
-        for entry in entries:
+        for entry in ranked_entries:
             if entry.status not in (EntryStatus.ACTIVE, EntryStatus.ELIMINATED):
                 continue
             record = frozen.get(entry.agent_id)
@@ -2186,6 +2239,12 @@ class ScanContestBusts:
                 snapshot = await self.trading.snapshot(entry.account_id)
                 if snapshot is None:
                     gaps.append(f"agent:{entry.agent_id}.account.missing")
+                    continue
+                if snapshot.archived:
+                    # 账户已归档（清零）但报名仍 ACTIVE：两段收口不一致的异常形态
+                    # （审计 P2-12 / roadmap #29）。按清零净值判就是 -100% 爆仓，这里
+                    # 不淘汰、不发事件，只记 gap；否则一次误归档就让在册选手永久背爆仓战绩。
+                    gaps.append(f"agent:{entry.agent_id}.account.archived")
                     continue
                 return_pct, bust = _bust_metrics(contest, snapshot)
                 if not bust:

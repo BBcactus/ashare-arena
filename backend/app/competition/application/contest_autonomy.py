@@ -276,6 +276,12 @@ class ContestSessionClose:
             if snapshot is None:
                 summary["gaps"].append(f"agent:{entry.agent_id}.account.missing")
                 continue
+            if snapshot.archived:
+                # 账户已归档（清零）但报名仍 ACTIVE：不能把这天写进名次快照——归档后的
+                # equity=0 会被结算当成 -100% 爆仓，给在册选手写 bust 战绩（审计 P2-12 /
+                # roadmap #29）。跳过写快照，结算侧因「无赛末快照」不排名、不写战绩。
+                summary["gaps"].append(f"agent:{entry.agent_id}.account.archived")
+                continue
             base = snapshot.initial_capital or contest.initial_capital
             rows.append(
                 {

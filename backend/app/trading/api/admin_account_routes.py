@@ -19,7 +19,7 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.api.binding_routes import _account_payload, _container, role_template_of
 from app.trading.application import portfolio as portfolio_uc
@@ -197,6 +197,14 @@ async def admin_update_account_rules(
         account = await repo.get_account(account_id)
         if account is None:
             raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
+        if account.source == "contest" or account.contest_id is not None:
+            # 比赛账户的规则是报名时从赛制参数快照下来的（`contest.params.account_rules`），
+            # 赛后由赛制/收口统一决定；管理端单独改单个比赛账户会绕开「同赛规则不分叉」
+            # 的不变量（roadmap #30 / PR #310 评审 P3-6）。与 owner 端 `/my/accounts/{id}/rules`
+            # 同一错误码（`account.contest_rules`），两个入口口径一致。
+            raise InvalidArgument(
+                "比赛账户的交易规则由赛制指定", code="account.contest_rules"
+            )
         before = account.rules.to_payload()
         mandate = {
             name: getattr(body, name)
@@ -232,6 +240,19 @@ async def admin_update_account_rules(
 async def admin_archive_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
+        target = await repo.get_account(account_id)
+        if target is None:
+            raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
+        if target.is_contest:
+            # 比赛账户赛期内由赛制锁定，赛后由 `release_contest_account` 统一收口归档。
+            # 管理端单独归档一个 ACTIVE 报名的比赛账户，账户清零但报名仍 ACTIVE，
+            # 榜单/爆仓会按清零净值当 -100% 爆仓（审计 P2-12 / roadmap #29）。与 owner 端
+            # 自助归档同一口径（`account.contest_locked` 409）。
+            raise Conflict(
+                "比赛账户不能在赛期内归档，赛后由系统统一收口",
+                code="account.contest_locked",
+                detail={"contest_id": str(target.contest_id)},
+            )
         account = await ArchiveAccount(repo).execute(account_id=account_id)
         await audit_record(
             repo.session,
@@ -252,6 +273,19 @@ async def admin_archive_account(request: Request, account_id: UUID, admin: _Admi
 async def admin_unarchive_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
+        target = await repo.get_account(account_id)
+        if target is None:
+            raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
+        if target.is_contest:
+            # 比赛账户不参与人工解档（roadmap #29 / PR #310 评审 P3-2）：赛后的比赛账户由
+            # `release_contest_account` 收口归档，「归档后无法再报名」这条结论才成立
+            # （`uq_capital_account_contest_agent` 含已归档行，解档也救不回重试报名，
+            # 只会让一个 0 现金账户被误当成可复用）。与归档同一错误码。
+            raise Conflict(
+                "比赛账户不能由管理端解档，赛后由系统统一收口",
+                code="account.contest_locked",
+                detail={"contest_id": str(target.contest_id)},
+            )
         account = await RestoreAccount(repo).execute(account_id=account_id)
         await audit_record(
             repo.session,

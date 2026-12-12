@@ -337,8 +337,14 @@ draft → published → applying → running → settling → finished → archi
   - 开赛后主动退赛：报名费不退，本金**按当时市值**回流（撤在途委托 → 持仓按最新价折算 → 归档）；
   - 管理员取消赛事：所有带账户的报名都收口（item 379 起不再只看 `ACTIVE`——已退赛/淘汰
     但账户没归档的历史报名也一并 release；报名费仍只退 `ACTIVE`），奖金池清零；
+    **先 release 全部账户、再统一退报名费**（审计 P2-4 / roadmap #28）：退费与 release 是
+    两段独立提交，entry 状态与奖金池在本用例最后一次性提交。旧顺序「先退费后 release」
+    下某条 release 抛错时，前面的报名费已提交退回、entry 与奖金池却整批回滚——
+    奖金池记着 N 笔、净入金却是 0，管理员若不重试而直接结算就是凭空发奖。先收口后统一退费，
+    失败窗口里一分报名费都没退，奖金池与净入金始终一致；重试取消时 release 幂等、退费净额
+    幂等，自愈到一致终态；
   - 都走 `release_contest_account`（幂等前缀 `contest:{id}:cancel|withdraw|cancelled|settle:{agent}`），
-    重复调用不会二次回流。
+    重复调用不会二次回流；
 - 赛后：`SettleContest` 发奖后对**全部报名**的比赛账户走同一条收口（item 379：不再只取
   榜单，榜单会跳过 `WITHDRAWN`；`eliminated` 也要归档），返回 `released` 明细；
   持仓不再「随归档蒸发」，流水/持仓/榜单仍可读。
@@ -356,6 +362,41 @@ draft → published → applying → running → settling → finished → archi
   `capital_transfer.dedupe_key = contest:{id}:entry:{agent}:*` 人工追。
 - 仍未做：`max_entries` 限制、`invite` 邀请码流程、违规处置（`violation_policy`）。
 
+### 收口一致性、账户闸门与报名资金口径（Orca 跟踪项 109，2026-12-12）
+
+这组口径把「账户收口 / 报名资金」的两段事务边界补齐，保证任何失败窗口里钱与状态都能
+自愈，而不是留下「奖金池虚高」「归档账户按 -100% 爆仓」「重试静默少注资」这类账实不符。
+
+- **两段收口的一致性（审计 P2-12 / roadmap #29）**：`release_contest_account` 的「折算提交」
+  与「归档提交」是两段真事务，理论上存在「账户已归档但报名仍 ACTIVE」的中间态（进程崩溃、
+  或历史遗留）。读路径必须把这一形态当**异常**而非净值：
+  - 实时榜单（`GetLeaderboard`）、爆仓巡检（`ScanContestBusts`）、收盘名次快照
+    （`ContestSessionClose`）遇到 `snapshot.archived=True` 时只记 `gap`
+    `agent:{id}.account.archived`，**不按清零净值算 -100%、不判爆仓、不写名次快照**；
+  - 结算（`SettleContest`）对「账户已归档但报名仍在赛」的报名不参与爆仓判定、不发奖、
+    不写 `agent_record`，只记同一 gap——否则一次误归档就让在册选手永久背一场爆仓败绩
+    （历史已写错的战绩不回填）；
+  - 仅「真实赛末快照 + 在册」才参与结算；归档账户被跳过不写快照 → 结算按「无赛末快照」
+    自然排除它（`snapshot.stale` / `snapshot.missing`）。
+- **管理端账户写入口的比赛闸门（roadmap #29/#30）**：比赛账户规则是报名时从赛制参数快照下来的，
+  归档与解档都由赛制/收口统一管理，管理端不能单独处置：
+  - `POST /admin/accounts/{id}/archive` 对 `is_contest` 账户 → `409 account.contest_locked`
+    （与 owner 自助归档同口径；赛后的收口由 `release_contest_account` 完成）；
+  - `POST /admin/accounts/{id}/unarchive` 对 `is_contest` 账户 → `409 account.contest_locked`
+    （归档后的比赛账户不再人工解档，「归档后无法再报名」这条结论才成立；
+    `uq_capital_account_contest_agent` 含已归档行，解档也救不回重试报名）；
+  - `PATCH /admin/accounts/{id}/rules` 对比赛账户 → `422 account.contest_rules`
+    （与 owner 端 `/my/accounts/{id}/rules` 同一错误码，关掉 P2-03 锁只覆盖赛制参数入口的旁路）。
+- **报名重试的本金一致性（审计 P2-14 / roadmap #30）**：`ensure_account` 复用**已注资**的旧账户时，
+  要求账户 `initial_capital` 与当前赛制一致；不一致（建户后、entry 落库失败的无 entry 窗口里
+  管理员改过 `initial_capital`）返回 `409 contest.capital_changed`（`detail` 带两个金额），
+  不再复用旧本金静默少注资。账户 `initial_capital == 0`（建户了但还没注资）是正常中间态，不比对。
+- **收口窗口的二次折算（审计 P2-14）**：`release_contest_account` 在归档前**再折算一遍**
+  （同一 `dedupe_prefix` 幂等：已折过的票 qty=0 不再入账）。「折算 commit → 归档 commit」之间
+  若有一笔新成交落进账户，二次折算把它折回现金、撤掉新委托，再归档——新持仓不会留在已归档账户里
+  拿不回（归档本身还有「有持仓/在途委托拒绝」的敞口闸兜底，二次折算把常见形态一次自愈而非要重试）。
+- **未结清费用滞留**（`no_entry` 之外的形态）仍不在对账脚本扫描范围，按流水业务键人工追（见上）。
+
 ## 爆仓巡检（已落地）
 
 - `ScanContestBusts` 挂调度器 `contest-bust-scan`：每交易日 **15:35** 跑一次（`add_daily_job`，
@@ -369,6 +410,8 @@ draft → published → applying → running → settling → finished → archi
   为 running 的场数）与 `unsettled_total`（未结算候选总数，盘前/盘后为同名对账字段），
   两者之差即未到期/已过赛期的赛事数，可上调度页面对账。
 - 判定与榜单同一口径：`return_pct <= bust_threshold`（默认 -90%）；无账户/无快照记 gap，**不淘汰**。
+  **账户已归档但报名仍 ACTIVE**（两段收口不一致的异常形态）同样记 `gap`
+  `agent:{id}.account.archived` 并跳过，不按清零净值判 -100% 淘汰（审计 P2-12 / roadmap #29）。
 - 动作只有「标出局 + 发事件」：`status=eliminated`、`reason=bust:{return_pct}`、
   投 `contest.eliminated`（P0，dedupe `elim:{contest}:{agent}`）。
   **不强平、不禁单、不冻结账户**——这些是交易域 mandate 的事，本巡检不越界。

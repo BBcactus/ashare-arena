@@ -70,6 +70,10 @@ class AccountSnapshot:
     #: 判定在 application 层（`competition.domain.visibility`），adapter 负责填。
     positions_detail: tuple[PositionSnapshot, ...] = ()
     gaps: tuple[str, ...] = ()
+    #: 账户是否已归档（`archived_at` 非空）。收口后的比赛账户会被清零（cash=0、
+    #: initial_capital=0），读路径必须据此识别「账户已归档但报名仍 ACTIVE」的两段
+    #: 收口不一致形态，不能把清零后的净值当成 -100% 爆仓（审计 P2-12 / PR #310 评审 P2-5）。
+    archived: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,12 +241,17 @@ class TradingAccountPort(Protocol):
         contest_id: int | None = None,
         rules_spec: Mapping[str, Any] | None = None,
         name: str = "",
+        expect_initial_capital: Decimal | None = None,
     ) -> UUID:
         """确保该 agent 在这场比赛的专用账户存在，返回 account_id（硬隔离，不复用个人账户）。
 
         `rules_spec` 是赛制派生的账户规则（四档 / 板块 / 禁买），建户时落成快照。
         `name` 是建议的显示名（item 378 的 `{赛事名}·{起}-{止}`）；adapter 在同 agent
         同赛事重复建户时自行补「第N期」后缀，实现方不得覆盖已有账户的名字。
+
+        `expect_initial_capital`（审计 P2-14 报名资金口径）：复用已注资的旧账户时，
+        要求账户的 `initial_capital` 与当前赛制一致；不一致抛 `contest.capital_changed`
+        （409）——建户后管理员改过 `initial_capital`、重试复用旧账户会静默少注资。
 
         (contest, agent) 只允许**一行**比赛账户（`uq_capital_account_contest_agent` 含已归档
         行）：账户已被收口归档时不再新建，抛 `contest.account_archived`（409），不把唯一索引
@@ -333,6 +342,11 @@ class TradingAccountPort(Protocol):
         self, account_id: UUID, *, now: datetime | None = None
     ) -> AccountSnapshot | None:
         """账户净值快照；`now` 可注入（今日成交笔数按它的交易日算，测试用固定时刻）。"""
+        ...
+
+    async def account_archived(self, account_id: UUID) -> bool:
+        """账户是否已归档（`archived_at` 非空）。读路径识别「账户已归档但报名仍 ACTIVE」
+        的两段收口不一致形态时用（审计 P2-12 / roadmap #29）；账户不存在返回 False。"""
         ...
 
     async def release_contest_account(

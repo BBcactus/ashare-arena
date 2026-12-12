@@ -231,6 +231,28 @@ async def test_release_contest_account_liquidates_then_archives(monkeypatch) -> 
     repo = FakeRepo()
     adapter = _adapter(repo, monkeypatch)
     calls: list[tuple[str, object]] = []
+    # 第一遍折算返回真实折算结果；归档前二次收口（审计 P2-14）通常没有新敞口，返回空。
+    outcomes = [
+        LiquidateOutcome(
+            converted=Decimal("1200.00"),
+            cash_after=Decimal("5000.00"),
+            cancelled_orders=2,
+            positions=(
+                LiquidatedPosition(
+                    code="600519",
+                    qty=100,
+                    price=Decimal("12.00"),
+                    value=Decimal("1200.00"),
+                    price_source="quote",
+                ),
+            ),
+        ),
+        LiquidateOutcome(
+            converted=Decimal("0.00"),
+            cash_after=Decimal("5000.00"),
+            cancelled_orders=0,
+        ),
+    ]
 
     class FakeLiquidate:
         def __init__(self, repo: FakeRepo, market: object, **kwargs: object) -> None:
@@ -239,20 +261,7 @@ async def test_release_contest_account_liquidates_then_archives(monkeypatch) -> 
 
         async def execute(self, *, account_id: int):
             calls.append(("liquidate", account_id))
-            return LiquidateOutcome(
-                converted=Decimal("1200.00"),
-                cash_after=Decimal("5000.00"),
-                cancelled_orders=2,
-                positions=(
-                    LiquidatedPosition(
-                        code="600519",
-                        qty=100,
-                        price=Decimal("12.00"),
-                        value=Decimal("1200.00"),
-                        price_source="quote",
-                    ),
-                ),
-            )
+            return outcomes.pop(0)
 
     class FakeArchive:
         def __init__(self, repo: FakeRepo) -> None:
@@ -268,7 +277,8 @@ async def test_release_contest_account_liquidates_then_archives(monkeypatch) -> 
         7, note="退赛", dedupe_prefix="contest:1:withdraw:2"
     )
 
-    assert calls == [("liquidate", 7), ("archive", 7)]
+    # 折算两遍（归档前二次收口吸收窗口成交，审计 P2-14）→ 归档一遍
+    assert calls == [("liquidate", 7), ("liquidate", 7), ("archive", 7)]
     assert released is not None
     assert released.refunded == Decimal("5000.00")
     assert released.converted == Decimal("1200.00")

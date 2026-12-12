@@ -51,6 +51,7 @@ import {
   type AdminAccount,
 } from "@/lib/admin-api";
 import { formatAmount } from "@/lib/format";
+import { adminContestAccountLocked } from "@/lib/account-status";
 import { BOARD_LABEL } from "@/lib/trade-rule-format";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { cn } from "@/lib/utils";
@@ -252,6 +253,12 @@ export function AdminAccountsPage() {
                         <Button
                           size="sm"
                           variant="ghost"
+                          disabled={adminContestAccountLocked(account)}
+                          title={
+                            adminContestAccountLocked(account)
+                              ? "比赛账户的交易规则由赛制指定"
+                              : undefined
+                          }
                           onClick={() => setRulesTarget(account)}
                         >
                           规则
@@ -273,7 +280,7 @@ export function AdminAccountsPage() {
                         />
                         <RowActions label={account.name} actions={[
                           ...account.bound_agent_ids.map((agentId) => ({ label: `解绑 ${agents.data?.items.find((agent) => agent.agent_id === agentId)?.name ?? agentId.slice(0, 8)}`, disabled: unbind.isPending, onSelect: () => unbind.mutate({ id: account.account_id, agentId }) })),
-                          { label: account.archived ? "恢复" : "归档", disabled: archive.isPending || restore.isPending, onSelect: () => account.archived ? restore.mutate(account.account_id) : archive.mutate(account.account_id) },
+                          { label: account.archived ? "恢复" : "归档", disabled: archive.isPending || restore.isPending || adminContestAccountLocked(account), onSelect: () => account.archived ? restore.mutate(account.account_id) : archive.mutate(account.account_id) },
                           { label: "删除", destructive: true, disabled: remove.isPending, onSelect: () => { remove.reset(); setRemoveTarget(account); } },
                         ]} />
                       </div>
