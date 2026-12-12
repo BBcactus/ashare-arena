@@ -744,10 +744,18 @@ class TradingAccountAdapter:
             try:
                 quotes = await self.market.quotes(codes)
             except Exception:  # noqa: BLE001 - 行情失败降级到快照价，不阻断排行榜
-                # 整体故障 ≠ 单只票停牌：只记顶层 gap，绝不把每只票写进 stale_codes。
-                # 持久化的 stale_codes 只表示「源正常返回但这一只没行」，供人工确认流程区分。
                 quote_outage = True
-                gaps.append("quote.unavailable")
+            else:
+                # 非抛错的整批空结果同样是源故障（P2-1 增量复评）：生产
+                # `MarketDataMarketAdapter.quotes()` 的身份护栏整批拒光、逐行过滤
+                # `price<=0`、端口未配置三条通道都**静默返回 `{}`**。请求了非空代码集
+                # 却一行可用行情都没拿到，不是「全部持仓停牌」的证据。按**代码集覆盖**
+                # 判断（不是「返回非空」）：只回了不相干代码同样等于本账户零可用行。
+                quote_outage = not any(code in quotes for code in codes)
+        if quote_outage:
+            # 整体故障 ≠ 单只票停牌：只记顶层 gap，绝不把每只票写进 stale_codes。
+            # 持久化的 stale_codes 只表示「源正常返回但这一只没行」，供人工确认流程区分。
+            gaps.append("quote.unavailable")
         for position in positions:
             quote = quotes.get(position.code)
             price = quote.price if quote is not None else position.last_price
@@ -816,6 +824,10 @@ class TradingAccountAdapter:
                 bulk_quotes = await self.market.quotes(codes)
             except Exception:  # noqa: BLE001 - 行情失败降级到快照价，不阻断排行榜
                 bulk_failed = True
+            else:
+                # 非抛错的整批空结果同样是源故障（P2-1 增量复评）：退化为逐账户请求，
+                # 把故障域收窄回单账户（#313 语义不变）。
+                bulk_failed = not bulk_quotes
         out: dict[UUID, AccountSnapshot | None] = {}
         for account_id in ids:
             account = accounts.get(account_id)
@@ -836,6 +848,11 @@ class TradingAccountAdapter:
                 except Exception:  # noqa: BLE001 - 只有本账户拿不到价才降级
                     account_quotes = {}
                     quote_outage = True
+            if positions and not any(p.code in account_quotes for p in positions):
+                # 本账户请求的整批代码零可用行 → 源故障（与 snapshot() 逐字段同口径）。
+                # 批量里其它账户拿得到价不改变本账户的判据：这是「本账户整批不可用」。
+                # 非抛错的空结果（护栏整批拒光 / 全被过滤 / 端口未配置）也在这里收口。
+                quote_outage = True
             if quote_outage:
                 gaps.append("quote.unavailable")
             market_value = Decimal("0.00")

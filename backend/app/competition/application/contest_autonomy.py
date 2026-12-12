@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 from datetime import date
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 from app.competition.domain.models import (
@@ -243,7 +244,7 @@ class ContestSessionClose:
 
     async def execute(self, *, commit: bool = True) -> dict:
         today = trade_date_of(now_cn())
-        summary = {
+        summary: dict[str, Any] = {
             "trade_date": today.isoformat(),
             "contests": 0,
             "entries": 0,
@@ -264,6 +265,9 @@ class ContestSessionClose:
             await self._close_one(contest, today, summary)
         if commit:
             await self.repo.commit()
+        # 出口去重（P3-1 增量复评）：同一只票的缺行 / 同一次源故障会按账户重复追加，
+        # 作业回执按 gap 计数消费时必须是一次事实一条。
+        summary["gaps"] = list(dict.fromkeys(summary["gaps"]))
         return summary
 
     async def _close_one(self, contest: Contest, today: date, summary: dict) -> None:

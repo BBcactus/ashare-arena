@@ -2916,10 +2916,12 @@ async def contest_withdraw(
     "不再随行情变化；没有快照的报名不占名次、不给奖金（rank/prize 为 null），已淘汰者不因账户回升复活。"
     "**估值口径**：持仓停牌/退市/源里无行情时**仍按该票最近一次价（last_price）计价、不按 0 计**"
     "（赛期短、停牌常见，按 0 会误杀），但会在该行标 `stale=true`，并在 fact.gaps 里记 "
-    "`{code}:quote.missing`；`stale_codes` / `positions_detail` 与别人持仓标的同受可见性闸门"
-    "（盘中只回 stale 布尔与数量、收盘后才回代码与明细）。看到 stale 行**不要当成净值真跌**——"
-    "先核对那只票是停牌还是已退市（退市/长期无行情需人工处理）。整段行情源故障只记 "
-    "`quote.unavailable`、不会把持仓标成停牌。"
+    "`{code}:quote.missing`；**盘中所有代码级字段都按 item 375 可见性闸门收起**（`stale_codes` 空、"
+    "`positions_detail` null、`{code}:quote.missing` 折叠成不含代码的 `agent:{id}.quote.missing`），"
+    "只留行级 stale 布尔，收盘后才恢复代码；自己的降级代码用 position_query/portfolio 看。"
+    "看到 stale 行**不要当成净值真跌**——先核对那只票是停牌还是已退市（退市/长期无行情需人工处理）。"
+    "整批行情不可用（源故障，含端口不抛错但一行可用行情都没有）只记 `quote.unavailable`、"
+    "不会把持仓标成停牌。"
     "失败：空榜单表示还没有有效账户快照，不是没选手。"
 )
 async def contest_leaderboard(

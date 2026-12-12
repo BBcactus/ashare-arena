@@ -18,8 +18,9 @@ correctness 评审 P2：#314 首版在 `quote.unavailable`（行情端口整体�
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import text
@@ -32,8 +33,14 @@ from app.competition.application.contests import (
 )
 from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.marketdata.domain.models import Quote
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn
+from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
+from app.trading.infrastructure.quote_identity import (
+    QuoteIdentityGuard,
+    QuoteIdentityPolicy,
+)
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
     _create_contest,
@@ -44,6 +51,7 @@ from tests.test_competition_audit_p2b2_db import (
     _write_snapshot,
 )
 from tests.test_contest_stale_valuation_db import _SparseQuotes
+from tests.test_trading_market_adapter import _FakeAnchor
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -138,21 +146,30 @@ async def test_bulk_outage_does_not_mark_accounts_as_suspended() -> None:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
 
-async def test_single_stock_missing_still_marks_stale_after_outage_fix() -> None:
-    """反向护栏：单只票无行情仍照常标 stale_codes（不能为了修 P2 把 P2-15 一起砍掉）。"""
-    tag = f"i314p2single-{uuid.uuid4().hex[:6]}"
+async def test_partial_missing_still_marks_stale_after_outage_fix() -> None:
+    """反向护栏：**部分缺失**（有别的代码拿得到价）仍照常标 stale_codes。
+
+    不能为了修 P2 把 P2-15 一起砍掉。单持仓账户的唯一代码缺失在 P2-1 定案里归为
+    「整批不可用」，由 `test_single_holding_whole_empty_is_outage_tradeoff` 钉反向缺口。
+    """
+    from tests.test_contest_stale_valuation_db import _add_position
+
+    tag = f"i314p2partial-{uuid.uuid4().hex[:6]}"
     contest_id = 0
     try:
         seeded = await _seed_agents(tag, 1)
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"))
         accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        await _add_position(accounts[1], _code(9))
         code = _code(1)
         snap = await _trading(_SparseQuotes({code})).snapshot(accounts[1])
         assert snap is not None
         assert snap.stale_codes == (code,)
         assert f"{code}:quote.missing" in snap.gaps
         assert "quote.unavailable" not in snap.gaps
-        assert snap.positions_detail[0].stale is True
+        detail = {item.code: item for item in snap.positions_detail}
+        assert detail[code].stale is True
+        assert detail[_code(9)].stale is False
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
@@ -281,5 +298,235 @@ async def test_bust_scan_outage_keeps_per_code_gap_out() -> None:
         hit = result["eliminated"][0]
         assert hit["stale"] is False
         assert hit["stale_codes"] == []
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ------------------------------------------------ P2-1 增量复评：非抛错的整批空结果
+
+
+class _EmptyQuotes:
+    """不抛错的整批空结果：源正常返回、但一行可用行情都没有。
+
+    这是生产 `MarketDataMarketAdapter.quotes()` 的真实形态：身份护栏整批拒光、
+    逐行过滤 `price<=0`、端口未配置都会走到 `{}`，一路不抛。
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    async def quotes(self, codes: list[str]):
+        self.calls.append(list(codes))
+        return {}
+
+
+class _RawPort:
+    """最底层行情端口：按请求返回预设的 Quote（`MarketDataMarketAdapter` 的上游）。"""
+
+    def __init__(self, build) -> None:
+        self._build = build
+        self.calls: list[list[str]] = []
+
+    async def get_quotes(self, codes: list[str]) -> dict[str, Quote]:
+        self.calls.append(list(codes))
+        return self._build(codes)
+
+
+def _raw_quote(code: str, *, price: str = "11.00", prev_close: str = "10.00") -> Quote:
+    ts = datetime(2026, 12, 12, 2, 0, tzinfo=UTC)
+    return Quote(
+        code=code,
+        name=code,
+        price=Decimal(price),
+        change_pct=Decimal(0),
+        prev_close=Decimal(prev_close),
+        limit_up=None,
+        limit_down=None,
+        volume=0,
+        amount=Decimal("0.00"),
+        as_of=ts,
+        ingested_at=ts,
+        source="fake",
+    )
+
+
+def _market(port) -> MarketDataMarketAdapter:
+    container = SimpleNamespace(quote_port=port, eastmoney=None, listing=None)
+    return MarketDataMarketAdapter(container)  # type: ignore[arg-type]
+
+
+def _unconfigured_market() -> MarketDataMarketAdapter:
+    """非抛错空结果通道 1：端口未配置（容器没起 / 源没装配）。"""
+    return _market(None)
+
+
+def _all_filtered_market() -> MarketDataMarketAdapter:
+    """非抛错空结果通道 2：端口有返回，但每行 `price<=0` 被适配层逐行过滤。"""
+
+    def _build(codes: list[str]) -> dict[str, Quote]:
+        return {code: _raw_quote(code, price="0.00", prev_close="0.00") for code in codes}
+
+    return _market(_RawPort(_build))
+
+
+def _guard_rejected_market() -> MarketDataMarketAdapter:
+    """非抛错空结果通道 3（最现实）：身份护栏整批拒光。
+
+    上游把 600601 的行情当作请求的代码返回（2026-12-04 串号事故形态），
+    `QuoteIdentityGuard.filter_batch` 剔除全部条目后返回 `{}`，不抛错。
+    生产默认开启该护栏——这正是评审指出的「一次上游异常 → 整批被静默拒空」。
+    """
+
+    def _build(codes: list[str]) -> dict[str, Quote]:
+        return {"600601": _raw_quote("600601")}
+
+    guard = QuoteIdentityGuard(
+        policy=QuoteIdentityPolicy(), anchor=_FakeAnchor({"600601": Decimal("10.00")})
+    )
+    container = SimpleNamespace(quote_port=_RawPort(_build), eastmoney=None, listing=None)
+    return MarketDataMarketAdapter(container, quote_guard=guard)  # type: ignore[arg-type]
+
+
+async def _seed_single_position(tag: str, n: int = 1):
+    seeded = await _seed_agents(tag, n)
+    contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"))
+    accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+    return seeded, contest_id, accounts
+
+
+async def _assert_outage_without_suspension(snap) -> None:
+    assert snap is not None
+    assert "quote.unavailable" in snap.gaps, "整批空结果应记为源故障"
+    assert not any(":quote.missing" in gap for gap in snap.gaps)
+    assert snap.stale_codes == (), "整批空结果不许把持仓写成停牌/退市"
+    assert snap.stale is False
+    assert all(item.stale is False for item in snap.positions_detail)
+
+
+async def test_snapshot_unconfigured_quote_port_is_outage() -> None:
+    """非抛错空结果 1/3：行情端口未装配 → 视同源故障（不是整户停牌）。"""
+    tag = f"i314r2port-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        _seeded, contest_id, accounts = await _seed_single_position(tag)
+        snap = await _trading(_unconfigured_market()).snapshot(accounts[1])
+        await _assert_outage_without_suspension(snap)
+        assert snap is not None
+        assert snap.equity == Decimal("101000.00")  # 仍按 last_price 估值
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_snapshot_all_rows_filtered_is_outage() -> None:
+    """非抛错空结果 2/3：端口返回的都是壳（price=0），过滤后为空 → 源故障。"""
+    tag = f"i314r2shell-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        _seeded, contest_id, accounts = await _seed_single_position(tag)
+        snap = await _trading(_all_filtered_market()).snapshot(accounts[1])
+        await _assert_outage_without_suspension(snap)
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_snapshot_guard_wholesale_reject_is_outage() -> None:
+    """非抛错空结果 3/3：身份护栏整批拒光（生产默认开启）→ 源故障，不是停牌。"""
+    tag = f"i314r2guard-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        _seeded, contest_id, accounts = await _seed_single_position(tag)
+        snap = await _trading(_guard_rejected_market()).snapshot(accounts[1])
+        await _assert_outage_without_suspension(snap)
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_bulk_empty_batch_is_treated_as_outage() -> None:
+    """批量路径：整批空结果按 #313 语义退化为逐账户请求，仍为空 → 每户源故障。"""
+    tag = f"i314r2bulkempty-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded, contest_id, accounts = await _seed_single_position(tag, 2)
+        market = _EmptyQuotes()
+        snaps = await _trading(market).snapshots_bulk([accounts[1], accounts[2]])
+        for account_id in (accounts[1], accounts[2]):
+            await _assert_outage_without_suspension(snaps[account_id])
+        # 一次整批 + 每户各一次重试（故障域收窄结构不变）。
+        assert len(market.calls) == 3
+        assert seeded
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_close_job_does_not_persist_nonthrow_empty_as_suspension() -> None:
+    """收盘落库：护栏整批拒光时 `leaderboard_snapshot.stale_codes` 必须为空。
+
+    这是评审探针复现的形态——比抛错型更隐蔽，因为连顶层 `quote.unavailable` 原先都没有。
+    """
+    tag = f"i314r2closeno-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 2)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        async with session_scope() as session:
+            summary = await ContestSessionClose(
+                SqlContestRepository(session),
+                SqlAgentDirectory(),
+                _trading(_guard_rejected_market()),
+            ).execute()
+        assert "quote.unavailable" in summary["gaps"]
+        assert not any(":quote.missing" in gap for gap in summary["gaps"])
+        for row in seeded:
+            assert dict(await _snapshot_stale_codes(contest_id)).get(row["agent_id"]) == []
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_bust_scan_nonthrow_empty_is_outage() -> None:
+    """爆仓巡检：整体拒光触线时 eliminated 行不带 stale（源故障非停牌）。"""
+    tag = f"i314r2bustno-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 1)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        async with session_scope() as session:
+            await session.execute(
+                text("UPDATE capital_account SET cash = 0 WHERE id = :id"),
+                {"id": accounts[1]},
+            )
+            await session.commit()
+        async with session_scope() as session:
+            result = await ScanContestBusts(
+                SqlContestRepository(session),
+                SqlAgentDirectory(),
+                _trading(_guard_rejected_market()),
+            ).execute()
+        assert "quote.unavailable" in result["gaps"]
+        assert not any(":quote.missing" in gap for gap in result["gaps"])
+        assert len(result["eliminated"]) == 1
+        assert result["eliminated"][0]["stale"] is False
+        assert result["eliminated"][0]["stale_codes"] == []
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_single_holding_whole_empty_is_outage_tradeoff() -> None:
+    """已知反向缺口（登记 roadmap）：单持仓账户 + 该票真停牌 = 与源故障不可区分。
+
+    `QuotePort` 只表达「有价的代码」，一只票的请求返回空既可能是源故障、也可能是
+    停牌；按定案「整批不可用 = outage」统一记 `quote.unavailable`、不落 stale_codes。
+    代价是该户这次丢标记（估值仍按 last_price），换来的是一次源故障不会被永久写成停牌。
+    """
+    tag = f"i314r2single-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        _seeded, contest_id, accounts = await _seed_single_position(tag)
+        code = _code(1)
+        snap = await _trading(_SparseQuotes({code})).snapshot(accounts[1])
+        await _assert_outage_without_suspension(snap)
+        assert snap is not None
+        assert snap.equity == Decimal("101000.00")
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])

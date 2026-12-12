@@ -1772,7 +1772,16 @@ class GetLeaderboard:
                     "_seq": entry.id if entry.id is not None else 0,
                 }
             )
-            gaps.extend(snapshot.gaps)
+            if visibility.others_positions_visible:
+                gaps.extend(snapshot.gaps)
+            else:
+                # 盘中闸门（item 375 / P2-2 增量复评）：别人持仓标的不可见，**代码级 gap
+                # 一并收起**，否则「行级 stale 布尔 + gaps 里的代码」可拼出「谁的哪个代码」。
+                # 无代码的源故障 gap 保留；逐票缺行折叠成不含代码的账户级标记（对齐
+                # 评审建议的 `agent:{id}.positions.quote-missing` 形态）。
+                gaps.extend(gap for gap in snapshot.gaps if gap == "quote.unavailable")
+                if snapshot.stale_codes:
+                    gaps.append(f"agent:{entry.agent_id}.quote.missing")
 
         ranked = sorted(rows, key=_live_rank_key)[:limit]
         for row in ranked:
@@ -1797,7 +1806,9 @@ class GetLeaderboard:
                 "count": len(ranked),
                 "visibility": visibility.to_payload(),
                 "updated_at": moment.isoformat(),
-                "gaps": gaps,
+                # 出口去重（P3-1 增量复评）：同一代码/同一次源故障按账户重复 N 次会让
+                # agent 把一次故障读成 N 次。实时榜是盘中读得最多的出口，与冻结榜同口径。
+                "gaps": list(dict.fromkeys(gaps)),
             },
             evidence=(
                 "净值按实时行情重估；初始资金取账户建户值；"

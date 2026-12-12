@@ -429,19 +429,37 @@ draft → published → applying → running → settling → finished → archi
 
 | 出口 | 标记 | 说明 |
 |---|---|---|
-| 净值快照（`TradingAccountPort.snapshot` / `snapshots_bulk`） | 持仓行 `stale` + 账户级 `stale_codes` + gap `{code}:quote.missing` | 两条路径**逐字段同口径**（有跨路径一致性护栏）；**行情端口整体报错只记顶层 `quote.unavailable`、不写 `stale_codes`**（源故障≠停牌，见下「两种缺口怎么区分」） |
-| 排行榜 `GET /contests/{id}/leaderboard`（含 MCP `contest_leaderboard`） | `items[].stale` / `items[].stale_codes` / `items[].positions_detail[].stale`，`fact.gaps` 含代码 | 实时榜与赛末冻结榜同一组字段；但**盘中 `stale_codes` 与 `positions_detail` 同受可见性闸门约束**（别人持仓只给数量不给标的），盘中只回 `stale` 布尔，收盘/定格后才回代码；`fact.gaps` 始终带代码（运维对账出口，不随榜单可见性裁剪） |
-| 每日名次快照 `leaderboard_snapshot` | 新增列 `stale_codes`（jsonb，默认 `[]`，迁移 `20261289`） | 结算与冻结榜只读这张表，痕迹不落库就追不回；**只存单票无行情形态**，整体源故障不入此列 |
-| 收盘作业回执（`ContestSessionClose`） | `gaps` 含代码；`contest.session_close` 事件带 `stale` / `stale_codes` | agent 盘后复盘能看出当日净值是降级的 |
+| 净值快照（`TradingAccountPort.snapshot` / `snapshots_bulk`） | 持仓行 `stale` + 账户级 `stale_codes` + gap `{code}:quote.missing` | 两条路径**逐字段同口径**（有跨路径一致性护栏）；**本账户请求的整批代码零可用行只记顶层 `quote.unavailable`、不写 `stale_codes`**（源故障≠停牌，见下「两种缺口怎么区分」） |
+| 排行榜 `GET /contests/{id}/leaderboard`（含 MCP `contest_leaderboard`） | `items[].stale` / `items[].stale_codes` / `items[].positions_detail[].stale`，`fact.gaps` 含代码 | 实时榜与赛末冻结榜同一组字段；但**盘中所有代码级字段同受可见性闸门约束**（别人持仓只给数量不给标的）：`stale_codes=[]`、`positions_detail=null`、`fact.gaps` 里的 `{code}:quote.missing` 折叠成不含代码的 `agent:{id}.quote.missing`，只留行级 `stale` 布尔（不指向具体票）；收盘/定格后代码级字段全部恢复。`gaps` 出口做 `dict.fromkeys` 去重（一次事实一条） |
+| 每日名次快照 `leaderboard_snapshot` | 新增列 `stale_codes`（jsonb，默认 `[]`，迁移 `20261289`） | 结算与冻结榜只读这张表，痕迹不落库就追不回；**只存单票无行情形态**，整批不可用（源故障）不入此列 |
+| 收盘作业回执（`ContestSessionClose`） | `gaps` 含代码（`dict.fromkeys` 去重）；`contest.session_close` 事件带 `stale` / `stale_codes` | agent 盘后复盘能看出当日净值是降级的 |
 | 结算回执（`SettleContest`） | `gaps` 含代码；`paid[]` / `eliminated[]` 各带 `stale` / `stale_codes`；`contest.eliminated` 事件同带 | 奖金与出局依据可核对 |
 | 爆仓巡检（`ScanContestBusts`） | `gaps` 含代码；`eliminated[]` 带 `stale` / `stale_codes`；事件带 `equity` / `return_pct` | 巡检原先**完全丢弃**快照 gaps，现已接上 |
 
-**两种缺口怎么区分（P2 评审定案）**：`quote.unavailable` 与 `{code}:quote.missing` **互斥**——
-前者是**行情端口整体失败**（一次源故障，重跑即可，整户每只票都拿不到价，但不代表任何一只停牌），
-后者是**源正常返回、但这一只没行**（停牌/退市/源里没有）。整体故障时**不把持仓代码写进
-`stale_codes`、也不发逐票 `quote.missing` gap**，只在顶层记一条 `quote.unavailable`；否则一次
-源抖动会把整户持仓永久标成「停牌」，事后与真停牌无法区分。两条快照路径（逐账户 / 批量）与
-收盘落库、结算重放、爆仓巡检**统一遵守此规则**。
+**两种缺口怎么区分（P2 评审定案 + 增量复评定案）**：`quote.unavailable` 与 `{code}:quote.missing`
+**互斥**——前者是**源故障**（本账户请求的整批代码一行可用行情都没拿到），后者是**源正常返回、
+但这一只没行**（停牌/退市/源里没有）。判据是**代码集覆盖**，不是「端口抛没抛错」：
+
+- **抛错**：整批抛错 → 源故障；整批抛错但逐账户重试能拿到本账户的价 → 正常。
+- **不抛错但整批空**：生产 `MarketDataMarketAdapter.quotes()` 有三条静默返回 `{}` 的通道——
+  默认开启的 `QuoteIdentityGuard` 整批拒光（上游串号/昨收对不上时**设计内**的降级）、
+  逐行过滤 `price<=0 / prev_close<=0`、行情端口未配置。**请求了非空代码集却零可用行 =
+  源故障**，与抛错同口径，只记顶层 gap、不写 `stale_codes`。这是增量复评的必修项：此前
+  判据只看「抛没抛错」，这三种形态会被读成「整户全员停牌」并永久落库。
+- **部分缺失**（本账户有别的代码拿得到价，或多账户批量里其它账户有价而本账户无）：
+  逐票 `{code}:quote.missing` + `stale_codes`，即停牌/退市形态。
+
+判定在**每个账户自己的代码集**上算：`snapshot()` 的请求就是该账户持仓代码；`snapshots_bulk()`
+里即使批量整体成功，只要某账户的持仓代码全部缺席也算该账户整批不可用。两条路径因此
+**逐字段一致**（有跨路径一致性护栏）。收盘落库、结算重放、爆仓巡检读的都是这两条路径的
+输出，五处出口统一遵守。
+
+**代价（已知反向缺口，登记 roadmap #34）**：单持仓账户、或多持仓账户的全部持仓同日都无行情时，
+「真停牌」与「源故障」在 `QuotePort` 的返回值上不可区分（端口只表达「有价的代码」，并不表达
+「源说了没有」），按上述判据一律记为源故障、不落 `stale_codes`——该次丢标记（估值仍按
+`last_price`），换来的是一次源抖动不会被永久写成停牌。同理，一次「请求 50 只只回 10 只」的
+降级批量响应在部分账户上仍会被读成「其余停牌」，这一层需要端口显式返回「源说没有的代码」
+才能根治，属交易/市场数据层的端口契约改造（不在竞赛侧）。
 
 **不变的东西（这是本片的核心约束，不是副作用）**：名次排序键、`return_pct`、奖金档位、
 爆仓线 `bust_threshold` 的判定**一律照旧按这份估值计算**，不因为 `stale=true` 而加重或减轻。
@@ -457,8 +475,9 @@ draft → published → applying → running → settling → finished → archi
 
 标记只是把问题递到人面前，处置要人做：
 
-1. **先看是哪种**：`stale` 不等于停牌。行情端口整体报错走的是**顶层** `quote.unavailable`
-   （源故障，重跑即可，不会有任何 `stale_codes` 或 `{code}:quote.missing`）；只有单只票缺行
+1. **先看是哪种**：`stale` 不等于停牌。**整批不可用**——端口抛错、或端口不抛错但一行可用
+   行情都没有（身份护栏整批拒光 / 全被过滤 / 端口未配置）——走的是**顶层** `quote.unavailable`
+   （源故障，重跑即可，不会有任何 `stale_codes` 或 `{code}:quote.missing`）；只有**部分缺失**
    才是「停牌 / 退市 / 源里没有」，此时才有 `stale_codes` 与 `{code}:quote.missing`。
    `docs/data-source-inventory.md` 的坑表里有各源的行为差异。
 2. **停牌（合理，不处理）**：赛期内正常现象，按 `last_price` 估值继续比赛，无需干预。
@@ -482,6 +501,14 @@ draft → published → applying → running → settling → finished → archi
   补发 `contest.finished`，不重读冻结快照，因此那条回执的 `gaps` 里没有 `{code}:quote.missing`。
   首次结算的回执已把痕迹落进事件与快照，重放要对账请读 `leaderboard_snapshot.stale_codes`
   或首结算的 `contest.eliminated` 事件；与 roadmap #33 记的「underfunded gap 重放不重报」同一类。
+- **反向缺口（新增，P2-1 增量复评定案）**：`QuotePort` 只表达「有价的代码」，不表达「源说了
+  没有」。所以单持仓账户的唯一代码缺失、或多持仓账户全部持仓同日无行情时，「真停牌」与
+  「源故障」不可区分，按判据统一记源故障、该次**不落** `stale_codes`（估值仍按 `last_price`）。
+  同理，一次「请求 50 只只回 10 只」的降级批量响应在部分账户上仍会被读成「其余停牌」；
+  根治需端口显式返回「源说没有的代码」，属交易/市场数据层契约改造。
+- **榜单无查看者概念（P3-3）**：`GetLeaderboard` 不接收调用方身份，可见性整场算一次。盘中
+  自己的那一行同样拿不到代码级字段（按 item 375 一致处理）；自己的降级代码走
+  `/portfolio/position`（其 `gaps` 带 `{code}:quote.missing`）。前端做 stale 徽标时须知。
 - 前端尚未渲染 stale 徽标（后端字段已就绪，属独立 UI 片）。
 
 ## 爆仓巡检（已落地）

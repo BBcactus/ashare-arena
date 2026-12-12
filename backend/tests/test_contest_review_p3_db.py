@@ -28,7 +28,7 @@ from tests.test_competition_audit_p2b2_db import (
     _trading,
     _write_snapshot,
 )
-from tests.test_contest_stale_valuation_db import _SparseQuotes
+from tests.test_contest_stale_valuation_db import _add_position, _SparseQuotes
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -62,7 +62,7 @@ async def test_frozen_leaderboard_gaps_are_deduplicated() -> None:
     try:
         seeded = await _seed_agents(tag, 2)
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=False)
-        entries = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
         final_day = now_cn().date() - timedelta(days=1)
         shared_code = _code(9)
         for idx, row in enumerate(seeded):
@@ -84,7 +84,6 @@ async def test_frozen_leaderboard_gaps_are_deduplicated() -> None:
                 SqlAgentDirectory(),
                 _trading(_SparseQuotes(set())),
             ).execute(contest_id=contest_id)
-        assert entries
         async with session_scope() as session:
             result = await GetLeaderboard(
                 SqlContestRepository(session),
@@ -99,19 +98,36 @@ async def test_frozen_leaderboard_gaps_are_deduplicated() -> None:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
 
-async def test_session_close_event_carries_stale_marker_and_summary_dedupes() -> None:
-    """收盘事件已带标记（首片护栏），本条断 summary gaps 在两只票同码时也不重复。
+async def _share_one_suspended_code(accounts: dict[int, uuid.UUID], shared_code: str) -> None:
+    """把每户的原始持仓改成同一只停牌代码，并各补一只健康持仓（≥2 只 → 部分缺失）。
 
-    顺带确认 `ContestSessionClose` 写入的 stale_codes 已规范化（去重 + 升序），
-    这样结算与冻结榜读回的 gap 才是同一份事实。
+    原 harness 每人唯一代码，`_SparseQuotes({code})` 只会让一户缺一行，去重断言天然
+    空转（增量复评 P3-2）。改成两户同码才具备证伪能力。
+    """
+    for idx in sorted(accounts):
+        async with session_scope() as session:
+            await session.execute(
+                text("UPDATE oms_position SET code = :code WHERE account_id = :acc"),
+                {"code": shared_code, "acc": accounts[idx]},
+            )
+            await session.commit()
+        await _add_position(accounts[idx], f"{600000 + 100 + idx:06d}")
+
+
+async def test_session_close_event_carries_stale_marker_and_summary_dedupes() -> None:
+    """收盘事件带标记；两户同持一只停牌票时，summary gaps 只出现一次。
+
+    红点（增量复评 P3-2）：旧版用例每户唯一代码，去重断言天然只出现一次、不可能失败；
+    本版两户同码，未去重时 summary gaps 会重复。
     """
     tag = f"i314p3pclose-{uuid.uuid4().hex[:6]}"
     contest_id = 0
     try:
         seeded = await _seed_agents(tag, 2)
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
-        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
-        code = _code(2)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        code = _code(9)
+        await _share_one_suspended_code({1: accounts[1], 2: accounts[2]}, code)
         async with session_scope() as session:
             summary = await ContestSessionClose(
                 SqlContestRepository(session),
@@ -124,6 +140,62 @@ async def test_session_close_event_carries_stale_marker_and_summary_dedupes() ->
         assert len(events) == 2
         for event in events:
             assert "stale" in event and "stale_codes" in event
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_live_leaderboard_dedupes_shared_code_gap_after_close() -> None:
+    """实时榜（收盘后可见代码）两户同持一只停牌票时，代码级 gap 只出现一次。
+
+    红点（增量复评 P3-1）：冻结榜/巡检做了 `dict.fromkeys`，实时榜漏了——agent 按
+    gap 计数会把一次故障读成 N 次。
+    """
+    tag = f"i314p3live-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 2)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        code = _code(9)
+        await _share_one_suspended_code({1: accounts[1], 2: accounts[2]}, code)
+        closed = now_cn().replace(hour=16, minute=0, second=0, microsecond=0)
+        async with session_scope() as session:
+            result = await GetLeaderboard(
+                SqlContestRepository(session),
+                SqlAgentDirectory(),
+                _trading(_SparseQuotes({code})),
+            ).execute(contest_id=contest_id, limit=200, now=closed)
+        gaps = result.fact["gaps"]
+        assert gaps.count(f"{code}:quote.missing") == 1, f"实时榜同一代码 gap 重复：{gaps}"
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_live_leaderboard_outage_gap_appears_once() -> None:
+    """一次源故障在实时榜 gaps 里只出现一次 `quote.unavailable`（不是按账户重复 N 次）。
+
+    红点（增量复评 P3-1）：P2 修法把整体故障的唯一痕迹搬到顶层 gap，实时榜却按账户
+    重复——「一次源故障」和「N 次故障」对 agent 又变得无法区分。
+    """
+
+    class _AlwaysFail:
+        async def quotes(self, codes: list[str]):
+            raise RuntimeError("market source down")
+
+    tag = f"i314p3liveout-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 3)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        async with session_scope() as session:
+            result = await GetLeaderboard(
+                SqlContestRepository(session),
+                SqlAgentDirectory(),
+                _trading(_AlwaysFail()),
+            ).execute(contest_id=contest_id, limit=200)
+        gaps = result.fact["gaps"]
+        assert gaps.count("quote.unavailable") == 1, f"一次源故障被重复计数：{gaps}"
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
@@ -178,7 +250,10 @@ async def test_rank_moved_event_carries_stale_marker() -> None:
     try:
         seeded = await _seed_agents(tag, 2)
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
-        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        # idx2 补一只健康持仓：今日 snapshot 若整批零可用行会按 P2-1 定案记源故障、
+        # 丢掉 stale 标记（单持仓账户反向缺口），这里要的是「部分缺失」形态。
+        await _add_position(accounts[2], _code(9))
         code = _code(2)
         # 昨日快照：idx1 第 4、idx2 第 5；今日两人净值都涨到 101100/101000，
         # 名次变 1/2（跨 ±3 阈值），触发 rank_moved。今日 source 对 600002 无行情，

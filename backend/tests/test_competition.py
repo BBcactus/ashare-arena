@@ -780,7 +780,12 @@ async def test_leaderboard_ranks_by_return_and_flags_bust() -> None:
         gaps=("600000:quote.missing",),
     )
 
-    result = await GetLeaderboard(repo, FakeDirectory(), trading).execute(contest_id=created["id"])
+    # 显式钉一个收盘后时刻：盘中代码级 gap 会被 item 375 闸门折叠成无代码标记，
+    # 用默认 now 会让本用例随运行时钟漂移（P2-2 增量复评后不复存在「永久可见」的默认）。
+    closed = datetime(2026, 11, 30, 15, 30, tzinfo=CN_TZ)
+    result = await GetLeaderboard(repo, FakeDirectory(), trading).execute(
+        contest_id=created["id"], now=closed
+    )
     fact = result.fact
     assert [row["agent_name"] for row in fact["items"]] == ["alpha", "beta"]
     assert fact["items"][0]["rank"] == 1

@@ -97,6 +97,25 @@ def _code(idx: int) -> str:
     return f"{600000 + idx:06d}"
 
 
+async def _add_position(account_id: uuid.UUID, code: str, *, last_price: str = "10.00") -> None:
+    """给账户追加一条持仓。
+
+    为什么需要：P2-1 定案把「该账户请求的整批代码零可用行」判为源故障（整批不可用），
+    所以「单持仓账户唯一代码缺失」与源故障不可区分、不再标 stale_codes。要钉住单票
+    标记语义，账户必须持有 ≥2 只（一只缺行、一只健康 → 部分缺失）。
+    """
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "INSERT INTO oms_position "
+                "(account_id, code, qty_total, qty_available, cost_price, last_price) "
+                "VALUES (:acc, :code, 100, 100, 10.0000, :lp)"
+            ),
+            {"acc": account_id, "code": code, "lp": Decimal(last_price)},
+        )
+        await session.commit()
+
+
 # ------------------------------------------------ 1. 快照层：两条路径同口径
 
 
@@ -113,16 +132,21 @@ async def test_snapshot_marks_missing_quote_stale() -> None:
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"))
         accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
         missing = _code(1)
+        # 追加一只健康持仓：单持仓账户的唯一代码缺失按 P2-1 定案归为整批不可用（outage），
+        # 要用「部分缺失」形态钉单票标记语义。
+        await _add_position(accounts[1], _code(9))
         snap = await _trading(_SparseQuotes({missing})).snapshot(accounts[1])
         assert snap is not None
-        # 估值口径不变：按 last_price 10.00 计，不按 0 计。
-        assert snap.equity == STALE_EQUITY, f"应按 last_price 估值，实际 {snap.equity}"
+        # 估值口径不变：缺行那只按 last_price 10.00 计，健康那只按实时价 11.00 计。
+        assert snap.equity == Decimal("102100.00"), f"应按 last_price 估值，实际 {snap.equity}"
         assert f"{missing}:quote.missing" in snap.gaps
         # 新增：行级标记（账户级 + 持仓级）。
         assert snap.stale is True
         assert snap.stale_codes == (missing,)
-        assert snap.positions_detail[0].stale is True
-        assert snap.positions_detail[0].last_price == Decimal("10.00")
+        detail = {item.code: item for item in snap.positions_detail}
+        assert detail[missing].stale is True
+        assert detail[missing].last_price == Decimal("10.00")
+        assert detail[_code(9)].stale is False
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
@@ -158,6 +182,8 @@ async def test_bulk_and_per_account_stale_markers_agree() -> None:
         seeded = await _seed_agents(tag, 3)
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"))
         accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        for idx in (1, 2, 3):
+            await _add_position(accounts[idx], _code(9))
         ids = [accounts[1], accounts[2], accounts[3]]
         missing = {_code(2)}
         bulk = await _trading(_SparseQuotes(missing)).snapshots_bulk(ids)
@@ -177,10 +203,10 @@ async def test_bulk_and_per_account_stale_markers_agree() -> None:
             assert many.equity == one.equity
         # 只有缺行情那只票被标记，且不影响别的账户。
         assert bulk[accounts[2]].stale_codes == (_code(2),)
-        assert bulk[accounts[2]].equity == STALE_EQUITY
+        assert bulk[accounts[2]].equity == Decimal("102100.00")
         for idx in (1, 3):
             assert bulk[accounts[idx]].stale is False
-            assert bulk[accounts[idx]].equity == LIVE_EQUITY
+            assert bulk[accounts[idx]].equity == Decimal("102200.00")
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
@@ -199,7 +225,9 @@ async def test_leaderboard_marks_stale_row_without_moving_ranks() -> None:
     try:
         seeded = await _seed_agents(tag, 3)
         contest_id = await _create_contest(tag, prize_pool=Decimal("6000.00"), running=True)
-        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        for idx in (1, 2, 3):
+            await _add_position(accounts[idx], _code(9))
         stale_code = _code(2)
         missing = {stale_code}
         market = _SparseQuotes(missing)
@@ -217,20 +245,69 @@ async def test_leaderboard_marks_stale_row_without_moving_ranks() -> None:
         # 盘中（显式注入 10:00）别人持仓只给数量、不给标的：stale_codes 同样隐藏，
         # 只留布尔标记 —— 否则可借 stale_codes 绕过 item 375 的抄作业防护（P2-15 评审）。
         assert stale_row["stale_codes"] == [], "盘中不应暴露别人持仓代码"
-        assert Decimal(stale_row["equity"]) == STALE_EQUITY
+        assert Decimal(stale_row["equity"]) == Decimal("102100.00")  # 1000 + 1100
         assert stale_row["bust"] is False, "停牌不该被当成爆仓"
         # 有行情的两户不受影响。
         for idx in (1, 3):
             row = rows[f"{tag}.a.{idx}"]
             assert row["stale"] is False
             assert row["stale_codes"] == []
-            assert Decimal(row["equity"]) == LIVE_EQUITY
+            assert Decimal(row["equity"]) == Decimal("102200.00")  # 1100 + 1100
         # 三户都占名次；停牌户按 last_price 估 → 第 3（不是按 0 估的垫底 -100%）。
         assert sorted(row["rank"] for row in rows.values()) == [1, 2, 3]
         assert stale_row["rank"] == 3
-        assert f"{stale_code}:quote.missing" in result.fact["gaps"]
+        # 盘中代码级 gap 同样按 item 375 闸门收起（P2-2 增量复评）：不能从 fact.gaps
+        # 拿到「谁的哪个代码」。无代码的源故障 gap 保留；逐票缺行折叠成账户级无代码标记。
+        gaps = result.fact["gaps"]
+        assert not any(gap.endswith(f"{stale_code}:quote.missing") for gap in gaps), (
+            f"盘中 gaps 泄露他人持仓代码：{gaps}"
+        )
+        assert f"agent:{seeded[1]['agent_id']}.quote.missing" in gaps
         # 批量路径只请求一次行情（不改 #313 的 O(1) 结构）。
         assert len(market.calls) == 1
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_intraday_board_has_no_held_code_anywhere() -> None:
+    """盘中整份榜单响应里不出现任何他人持仓代码（含 gaps / stale 布尔可还原的归属）。
+
+    红点（P2-2 增量复评）：盘中只堵了 `stale_codes`，同一代码仍从 `fact.gaps` 的
+    `{code}:quote.missing` 出去，配合本 PR 新增的行级 `stale` 布尔可拼出「谁的哪个代码」。
+    这里把「代码从所有字段消失」钉死：逐票 gap 折叠成不含代码的账户级标记，布尔只表达
+    「这行估值降级」不指向具体票。
+    """
+    tag = f"i109p15nocode-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 3)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        for idx in (1, 2, 3):
+            await _add_position(accounts[idx], _code(9))
+        stale_code = _code(2)
+        intraday = datetime(2026, 11, 30, 10, 0, tzinfo=CN_TZ)
+        async with session_scope() as session:
+            result = await GetLeaderboard(
+                SqlContestRepository(session),
+                SqlAgentDirectory(),
+                _trading(_SparseQuotes({stale_code})),
+            ).execute(contest_id=contest_id, limit=200, now=intraday)
+        assert result.fact["visibility"]["others_positions_visible"] is False
+        gaps = result.fact["gaps"]
+        # 代码级 gap（`{code}:quote.missing`）一律不得出现。
+        assert not any(gap.endswith(":quote.missing") for gap in gaps), (
+            f"盘中 gaps 含代码级缺口：{gaps}"
+        )
+        # 无代码的源故障 gap 与账户级折叠标记可以出现；代码本身不出现。
+        assert all(stale_code not in gap for gap in gaps), f"盘中 gaps 含持仓代码：{gaps}"
+        for row in result.fact["items"]:
+            assert row["stale_codes"] == [], "盘中不应下发 stale_codes"
+            assert row["positions_detail"] is None, "盘中不应下发明细"
+        # 折叠标记到位：停牌户有一条不含代码的账户级 gap，其余户没有。
+        holder = f"agent:{seeded[1]['agent_id']}.quote.missing"
+        assert holder in gaps
+        assert len([gap for gap in gaps if gap.endswith(".quote.missing")]) == 1
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
@@ -243,7 +320,8 @@ async def test_leaderboard_positions_detail_marks_stale_after_close() -> None:
         seeded = await _seed_agents(tag, 1)
         today = now_cn().date()
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
-        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        await _add_position(accounts[1], _code(9))
         missing = {_code(1)}
         # 收盘后（15:00 之后）才下发持仓明细。
         closed = now_cn().replace(hour=16, minute=0, second=0, microsecond=0)
@@ -256,11 +334,15 @@ async def test_leaderboard_positions_detail_marks_stale_after_close() -> None:
             ).execute(contest_id=contest_id, limit=200, now=closed)
         row = result.fact["items"][0]
         assert row["positions_detail"] is not None, "用例前提：收盘后应下发持仓明细"
-        assert row["positions_detail"][0]["stale"] is True
-        assert Decimal(row["positions_detail"][0]["last_price"]) == Decimal("10.00")
-        # 收盘后标的可见，stale_codes 随之可见（盘中隐藏的那份，见 test_leaderboard_marks_...）。
+        detail = {item["code"]: item for item in row["positions_detail"]}
+        assert detail[_code(1)]["stale"] is True
+        assert Decimal(detail[_code(1)]["last_price"]) == Decimal("10.00")
+        assert detail[_code(9)]["stale"] is False
+        # 收盘后标的可见，stale_codes 与代码级 gap 随之可见（盘中隐藏的那份，
+        # 见 test_leaderboard_marks_... 与 test_intraday_board_has_no_held_code_anywhere）。
         assert row["stale"] is True
         assert row["stale_codes"] == [_code(1)]
+        assert f"{_code(1)}:quote.missing" in result.fact["gaps"]
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
@@ -279,7 +361,9 @@ async def test_session_close_persists_stale_codes() -> None:
     try:
         seeded = await _seed_agents(tag, 2)
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
-        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        # idx2 加一只健康持仓：单持仓账户的唯一代码缺失按整批不可用处理（P2-1 定案）。
+        await _add_position(accounts[2], _code(9))
         missing = _code(2)
         async with session_scope() as session:
             summary = await ContestSessionClose(
@@ -365,9 +449,11 @@ async def test_settlement_reports_stale_codes_and_frozen_row_shows_them() -> Non
 async def test_bust_scan_keeps_last_price_valuation_and_flags_stale() -> None:
     """爆仓巡检：仍按 last_price 估值判（不按 0），但回执/事件带出被降级的代码。
 
-    账户现金 0、持仓 100 股 last_price 10.00 → 净值 1000、收益 -99% → 触线爆仓。
-    若按 0 估就是净值 0、收益 -100%：判定结果都是出局，但净值与收益率会被写错，
-    所以这里断净值 1000.00 / 收益率 -0.990000 来钉住「按该估值」的口径。
+    账户现金 0、持仓 100 股 last_price 10.00（缺行情）+ 100 股 11.00（健康）→ 净值 2100、
+    收益 -97.9% → 触线爆仓。若把缺行情那只按 0 估就是净值 1100、收益 -98.9%：判定结果
+    都是出局，但净值与收益率会被写错，所以这里断净值 2100.00 / 收益率 -0.979000 来钉住
+    「按该估值」的口径。（两只是必须的：单持仓账户的唯一代码缺失按 P2-1 定案归为整批
+    不可用，不会走 stale 标记。）
     """
     tag = f"i109p15bust-{uuid.uuid4().hex[:6]}"
     contest_id = 0
@@ -375,7 +461,8 @@ async def test_bust_scan_keeps_last_price_valuation_and_flags_stale() -> None:
         seeded = await _seed_agents(tag, 2)
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
         accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
-        # 把停牌户现金清 0，使其按 last_price 估值仍触爆仓线（-99% ≤ -90%）。
+        # 停牌户补一只健康持仓（部分缺失才走 stale 标记），再现金清 0 使其触爆仓线。
+        await _add_position(accounts[2], _code(9))
         await _set_cash(accounts[2], Decimal("0.00"))
         missing = _code(2)
         async with session_scope() as session:
@@ -393,8 +480,8 @@ async def test_bust_scan_keeps_last_price_valuation_and_flags_stale() -> None:
         assert all(item["agent_id"] != seeded[0]["agent_id"] for item in result["eliminated"])
         payload = await _eliminated_payload(contest_id, seeded[1]["agent_id"])
         assert payload is not None, "contest.eliminated 事件未落库"
-        assert payload["equity"] == "1000.00", "估值口径被改成按 0 计"
-        assert payload["return_pct"] == "-0.990000"
+        assert payload["equity"] == "2100.00", "估值口径被改成按 0 计（或漏了健康持仓）"
+        assert payload["return_pct"] == "-0.979000"
         assert payload["stale"] is True
         assert payload["stale_codes"] == [missing]
     finally:

@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #314 增量复评收口——整批空返回值=源故障 / 盘中代码级字段全收起 / 出口去重补全（Orca 跟踪项 109，2026-12-12）
+
+- **来源**：`/tmp/review-314-increment.md`（base `987e39ac`，对象 `24e0e64e..c31a3843` 增量）。评审报 P0/P1=0、**P2=2**、P3=3。**无新增迁移**（复用 `20261289`）。
+- **P2-1 判据选错层**：互斥规则原挂在「端口抛异常」上，但生产 `MarketDataMarketAdapter.quotes()` 有三条**不抛错就返回整批空**的通道——默认开启的 `QuoteIdentityGuard` 整批拒光（上游串号/昨收对不上时设计内降级）、逐行过滤 `price<=0/prev_close<=0`、行情端口未配置——整户持仓照样被写进 `leaderboard_snapshot.stale_codes` 永久落库，且连顶层 `quote.unavailable` 都没有。**修**：判据从「抛没抛错」改为**代码集覆盖**——本账户请求的整批代码零可用行 = 源故障（含抛错与不抛错的整批空），只记顶层 gap；部分缺失才逐票标 stale。逐账户 / 批量两条路径都在各账户自己的代码集上判断（批量里其它账户有价不改变本账户判据），收盘落库、结算重放、爆仓巡检五处出口统一继承。**代价（登记 roadmap #34）**：单持仓账户、或全部持仓同日无行情时「真停牌」与「源故障」在 `QuotePort` 返回值上不可区分，统一记源故障、丢该次 stale 标记（估值仍按 last_price）；根治需端口显式表达「源说没有的代码」，属交易/市场数据层改造。
+- **P2-2 盘中归属还原**：上一轮只堵了 `stale_codes`，代码仍从 `fact.gaps` 的 `{code}:quote.missing` 出去，配合本 PR 新增的行级 `stale` 布尔可拼出「谁的哪个代码」（评审探针实测）。**修**：盘中**所有代码级字段**同受 item 375 闸门——`stale_codes=[]`、`positions_detail=null`、逐票 gap 折叠成不含代码的 `agent:{id}.quote.missing`，只留行级 `stale` 布尔；收盘/定格后全部恢复。测试 219/231 行自相矛盾（同一次盘中调用一个断言为空、一个断言含代码）一并修正，并新增「盘中整份响应不出现任何持仓代码」的硬断言。
+- **P3-1**：实时榜与收盘 summary 的 gaps 补 `dict.fromkeys` 去重（一次源故障不再按账户重复 N 次；`quote.unavailable` 重复计数有专门断言）。**P3-2**：`test_session_close_..._summary_dedupes` 原用例每户唯一代码、去重断言天然空转（基线绿）——改为两户同码 + 各补一只健康持仓，证明能变红。**P3-3**：榜单接口无查看者概念，盘中自己的那一行也拿不到代码（按 item 375 一致处理），自己的降级代码走 `/portfolio/position`，已写进 api-reference / MCP 描述 / roadmap #34。
+- **红→绿**（`git archive c31a3843` + overlay 新测试文件，同一临时库）：**12 failed**（7 条非抛错 outage——含真实 `QuoteIdentityGuard` 整批拒、全过滤、端口未配置、批量/收盘/巡检形态 + 单持仓反向缺口契约；2 条盘中泄露；3 条去重），修复后三文件 **28 passed**。新增非抛错用例用**真实 `MarketDataMarketAdapter` + 真实护栏**，不是自造 `{}` fake。
+- **文档**：`contest-config.md`「两种缺口怎么区分」重写为代码集覆盖判据 + 非抛错通道 + 反向缺口/部分降级代价；出口表补盘中折叠与去重；`api-reference.md` 榜单行、`mcp-tools.md` 与 MCP `contest_leaderboard` 描述同步（盘中任何代码级字段不可见、自己走 portfolio）；`roadmap.md` #34 补登记本轮四项残余（反向缺口、部分降级、端口契约、无查看者概念）。
+- **验证**（临时库 `arena_fix314r2_*` 全新 `alembic upgrade head`、两个 DATABASE_URL 同指、结束 DROP、去代理）：见 PR body 红→绿与全量门禁数字。
+
 ### ✅ 已落地：PR #314 收口——行情整体故障不再误标停牌 + 评估 P3 顺带修（Orca 跟踪项 109，2026-12-12）
 
 - **来源**：PR #314 两路评审。correctness P2=1（整体故障误标停牌）；另 2 项 P3 建议修。**无新增迁移**（复用 `20261289_board_rank_stale_codes`）。
