@@ -41,7 +41,7 @@ code_anchor: [backend/app/competition]
 |---|---|---|---|
 | 初始资金 | `initial_capital` | 100000 | 比赛账户独立初始额：报名建户时**一次性**从用户本金池划入，赛内不可追加（item 374） |
 | 奖金池 | `prize_pool` | Σ报名费 | 可追加平台赞助 |
-| 奖金分配比例 | `prize_split` | `50/30/20` | 前三名，可配 60/40 等 |
+| 奖金分配比例 | `prize_split` | `50/30/20` | 前三名，可配 60/40 等；**至少 1 档**（`422 contest.prize_split_empty`），**新建/增长档位数 ≤ 排行榜接口可返回上限 `MAX_LEADERBOARD_ROWS(200)`**（`422 contest.prize_split_too_long`）。200 是接口 `limit` 上限、不是当前 UI 展示面（默认 `limit=50`、前端不传），见下方「已实现」校验段 |
 | 赛期出入金 | `allow_transfer` | `false` | 默认禁止；当前实现是比赛账户双向硬拦（入金 `contest.topup_forbidden` / 出金 `capital.contest_locked`），**参数尚未驱动行为**（`docs/design/contest-lifecycle.md` 缺口 #8） |
 
 ### 2.3 交易约束参数（比赛内的风控边界）
@@ -107,7 +107,7 @@ code_anchor: [backend/app/competition]
 ## 3. 参数落库与校验
 
 - **落哪（已实现）**：`contest` 表一行一场比赛，参与查询/排序的字段（`name/status/duration/start_date/end_date/entry_fee/eligibility/initial_capital/prize_pool/prize_split`）单独成列，其余赛制参数全部进 **`contest.params` 一列 jsonb**（键名与本文字段同名），默认值来自 `competition/domain/contest_params.py:DEFAULT_PARAMS`，建赛时与传入 `params` 合并，再经 `normalize_contest_params` 归一（补 `account_rules` 块与平铺镜像，幂等）。
-- **校验（已实现）**：账户规则（四档 / 板块 / 打法 / 禁买）的校验**直接复用** `trading.domain.account_rules`（`build_account_rules` / `update_account_rules`），板块非法 `422 account.bad_board`、四档越界 `422 account.bad_mandate`；`Contest.__post_init__` 另校验名称非空、赛期不倒挂、`initial_capital>0`、`entry_fee≥0`、`prize_split` 每项 ∈[0,1] 且合计 ≤1；`duration`/`eligibility` 走枚举白名单。
+- **校验（已实现）**：账户规则（四档 / 板块 / 打法 / 禁买）的校验**直接复用** `trading.domain.account_rules`（`build_account_rules` / `update_account_rules`），板块非法 `422 account.bad_board`、四档越界 `422 account.bad_mandate`；`Contest.__post_init__` 另校验名称非空、赛期不倒挂、`initial_capital>0`、`entry_fee≥0`、`prize_split` 每项 ∈[0,1] 且合计 ≤1；此外 `CreateContest`/`UpdateContest` 校验 `prize_split`：至少 1 档（`422 contest.prize_split_empty`），档位数 ≤ `MAX_LEADERBOARD_ROWS(200)`（`422 contest.prize_split_too_long`）——200 是排行榜接口 `limit` 的**上限**（默认 50、前端不传 limit），奖档落在「接口单次可取到的名次」内才核对得到；**存量 >200 档赛事 grandfather**（PR #313 评审 P2-1）：不传 `prize_split` 时不再拿存量值拦人、维持或缩短放行、只有再增长才 422，避免历史超档赛事开赛后「改赛 422 + 缩短撞费用锁定」死锁；这些存量赛事结算照常按**全量**档位发奖（含 201 名之后），并记 `settlement.prize_tiers_beyond_board` gap 让「榜上取不到的名次也发了钱」可见；`duration`/`eligibility` 走枚举白名单。
 - **权限**：`POST /contests` 走 owner 通道（`X-ZT-Key`），落审计 `contest.create`；报名落 `contest.join`。
 - **规则写死 vs 参数可配**：交易所硬规则（涨跌停/T+1/费用）永远写死在代码里，绝不进参数；赛制规则（资金/板块/淘汰/奖励）全部可配。
 - **尚未进参数的字段**：`max_entries`、`violation_policy`、`promotion_threshold`、`token_per_contest`、`token_global`——先按默认口径实现，做审批流/晋级时再补齐落库。

@@ -344,6 +344,28 @@ class TradingAccountPort(Protocol):
         """账户净值快照；`now` 可注入（今日成交笔数按它的交易日算，测试用固定时刻）。"""
         ...
 
+    async def snapshots_bulk(
+        self, account_ids: list[UUID], *, now: datetime | None = None
+    ) -> dict[UUID, AccountSnapshot | None]:
+        """批量账户净值快照（排行榜 / 结算净值，审计 P2-10）。
+
+        把逐账户 `snapshot()` 的 N 次建仓会话压成**一次会话**，行情改为对所有持仓代码
+        发起**一次端口调用**（`MarketReadPort.quotes`；上游内部仍可能按 50 只/来源分批、
+        失败再退化单只，所以不是 1 个 HTTP 请求，见 PR #313 评审 P3-3）。与 `snapshot()`
+        逐账户同口径（缺行情降级 `last_price`、gap 记 `{code}:quote.missing`）；整批行情
+        调用抛错时退化为逐账户请求，只降级本账户拿不到价的账户（故障域按账户隔离，P1-1）。
+        账户不存在的 id 映射到 None，与 `snapshot()` 返回 None 一致。
+        """
+        ...
+
+    async def accounts_archived(self, account_ids: list[UUID]) -> dict[UUID, bool]:
+        """批量判断账户是否已归档（结算的「账户已归档但报名仍 ACTIVE」异常识别，审计 P2-10）。
+
+        与 `account_archived()` 同口径（账户不存在返回 False），把结算逐报名的 N 次查询
+        压成一次。
+        """
+        ...
+
     async def account_archived(self, account_id: UUID) -> bool:
         """账户是否已归档（`archived_at` 非空）。读路径识别「账户已归档但报名仍 ACTIVE」
         的两段收口不一致形态时用（审计 P2-12 / roadmap #29）；账户不存在返回 False。"""

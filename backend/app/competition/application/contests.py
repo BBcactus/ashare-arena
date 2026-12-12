@@ -116,6 +116,31 @@ def _ensure_prompt_editable(contest: Contest) -> None:
     )
 
 
+def _validate_prize_split(prize_split: list[float], *, existing_tiers: int = 0) -> None:
+    """奖金档位校验（审计 P2-09；PR #313 评审 P2-1/P2-3 口径修正）。
+
+    **口径按真实展示与发奖面写**：排行榜接口单次最多返回 `MAX_LEADERBOARD_ROWS(200)` 行
+    （`limit` 的**上限**；默认 `limit=50`、当前前端也不传 limit，所以 51~200 名要更大 limit
+    才看得到，201 名之后无接口可取），而结算按**全量**排名与 `prize_split` 档位发奖。奖档超出
+    接口可返回的最大名次就是「发了钱却在榜上取不到」，因此：
+
+    - 至少 1 档（0 档在领域层不合法，这里给明确 `contest.prize_split_empty`，不静默换默认）；
+    - 新增/增长不得超过 `MAX_LEADERBOARD_ROWS`；
+    - **存量 >200 档赛事 grandfather**：允许维持或缩短（`tiers ≤ existing_tiers`），只有再增长才拦。
+      否则历史 >200 档赛事开赛后会被「改赛 422 + 缩短又撞费用锁定」双向锁死（评审 P2-1）。
+      存量 >200 档照常按全量发奖，结算侧记 `settlement.prize_tiers_beyond_board` gap 使其可见。
+    """
+    tiers = len(prize_split)
+    if tiers == 0:
+        raise InvalidArgument("奖金分配至少要 1 档", code="contest.prize_split_empty")
+    if tiers > MAX_LEADERBOARD_ROWS and tiers > existing_tiers:
+        raise InvalidArgument(
+            f"奖金分配档位数（{tiers}）不能超过排行榜接口可返回的名次上限"
+            f"（{MAX_LEADERBOARD_ROWS}）",
+            code="contest.prize_split_too_long",
+        )
+
+
 class CreateContest:
     """owner 建赛事：赛制参数全字段可配，未给的取默认值。"""
 
@@ -148,6 +173,9 @@ class CreateContest:
         # 管理员传了自定义提示词（如从预设模板选一份改过）就用它，不再渲染模板；
         # 传了空串 = 明确的非法输入，不静默退回模板。
         custom_prompt = _validated_prompt(prompt_text) if prompt_text is not None else None
+        # 传了空列表 = 明确的非法输入（0 档），不再静默换默认三档；未传才用默认。
+        split = list(prize_split) if prize_split is not None else [0.5, 0.3, 0.2]
+        _validate_prize_split(split, existing_tiers=0)
         try:
             contest = Contest(
                 id=None,
@@ -160,7 +188,7 @@ class CreateContest:
                 eligibility=Eligibility(eligibility),
                 initial_capital=initial_capital,
                 prize_pool=prize_pool if prize_pool is not None else Decimal("0.00"),
-                prize_split=list(prize_split) if prize_split else [0.5, 0.3, 0.2],
+                prize_split=split,
                 params=merged,
             )
         except ValueError as exc:  # 领域不变量（日期 / 奖金比例 / 初始资金）
@@ -243,6 +271,12 @@ class UpdateContest:
                     detail={"locked": locked or sorted(params.keys())},
                 )
 
+        # 只在本次确实要改奖档时校验新值（评审 P2-1：不传 prize_split 时别再拿库里的存量值拦人，
+        # 否则历史 >200 档赛事开赛后连改名都被 422 锁死、缩短又被费用锁定挡回，无出口）。
+        if prize_split is not None:
+            _validate_prize_split(
+                list(prize_split), existing_tiers=len(contest.prize_split)
+            )
         try:
             # 先构造候选对象跑领域不变量，校验通过才写回，避免校验失败留下半改状态
             candidate = Contest(
@@ -445,11 +479,34 @@ class CancelContest:
             and contest.entry_fee > 0
         ]
         refunded, failed = await self._refund_entry_fees(contest, targets)
+        # 补发取消事件（PR #312 评审 P3-i）：正常路径在退费段之后才 emit `contest.cancelled`，
+        # 若那次在「终态+清池已提交、emit 之前」崩溃，重试只会进到这里、事件永久缺失。
+        # 与首次取消共用 dedupe_key，重复补发被事件中枢幂等拦掉——这里无条件补投，
+        # 已发过的不会二次投递，漏发的会补上（钱安全，通知/审计不再留缺口）。
+        # `created` 透到回执（PR #313 评审 P3-6）：区分「本次真的补了一条」与「幂等命中没新发」。
+        created = await self.repo.emit(
+            NewEvent(
+                type="contest.cancelled",
+                subject_type="contest",
+                subject_id=str(contest.id),
+                payload={
+                    "contest_id": contest.id,
+                    "reason": reason or "赛事取消",
+                    "refunded": refunded,
+                    "refund_failed": [str(agent_id) for agent_id in failed],
+                },
+                dedupe_key=f"contest:{contest.id}:cancelled",
+                origin="rule",
+                as_of=now_cn(),
+            )
+        )
+        await self.repo.commit()
         payload = {
             **contest.to_payload(trade_date_of(now_cn())),
             "refunded": refunded,
             "already_cancelled": True,
             "reason": reason or "赛事取消",
+            "cancel_event_backfilled": created,
         }
         if failed:
             payload["refund_failed"] = [str(agent_id) for agent_id in failed]
@@ -1603,21 +1660,31 @@ class GetLeaderboard:
         visibility = contest_visibility(contest, moment)
         gaps: list[str] = []
         rows: list[dict] = []
+        # 批量取身份与净值（审计 P2-10）：过去逐报名各查一次 identity、各开一次交易会话
+        # + 一次行情请求，200 人榜 = 200+200 次查询/行情，10s 轮询下放大成几百次网络请求。
+        # 现在先筛出竞争报名，一次性 get_many 取身份、snapshots_bulk 取净值（单次行情）。
+        # 只在赛状态参与排名（审计 P2-01）：取消/拒绝/待审批不是参赛者、退赛主动退出，
+        # 都不占名次——过去只跳 WITHDRAWN，已取消的归档账户会被当成 -100% 爆仓排进榜尾。
+        competing = [e for e in entries if e.status in COMPETING_ENTRY_STATUSES]
+        agents = await self.directory.get_many([e.agent_id for e in competing])
+        # 只对本轮能取到身份的账户取快照（评审 P3-7）：身份已删、但账户仍持仓的报名不该把它的
+        # 代码带进全榜行情批次（会与 P1-1 的故障域叠加）。缺身份的行走 gap、不占名次。
+        snapshots = await self.trading.snapshots_bulk(
+            [
+                e.account_id
+                for e in competing
+                if e.account_id is not None and e.agent_id in agents
+            ],
+            now=moment,
+        )
 
-        for entry in entries:
-            # 只在赛状态参与排名（审计 P2-01）：取消/拒绝/待审批不是参赛者，
-            # 退赛主动退出。过去只跳过 WITHDRAWN，已取消的归档账户会被当成
-            # -100% 爆仓排进榜尾。
-            if entry.status not in COMPETING_ENTRY_STATUSES:
-                continue
-            agent = await self.directory.agent(entry.agent_id)
+        for entry in competing:
+            agent = agents.get(entry.agent_id)
             if agent is None:
                 gaps.append(f"agent:{entry.agent_id}.missing")
                 continue
             snapshot = (
-                await self.trading.snapshot(entry.account_id, now=moment)
-                if entry.account_id is not None
-                else None
+                snapshots.get(entry.account_id) if entry.account_id is not None else None
             )
             if snapshot is not None and snapshot.archived:
                 # 「账户已归档但报名仍 ACTIVE」是两段收口不一致的异常形态（审计 P2-12 /
@@ -1735,13 +1802,18 @@ class GetLeaderboard:
         threshold = _bust_threshold(contest)
         gaps: list[str] = []
         rows: list[dict] = []
+        # 批量取身份（审计 P2-10）：冻结榜的名次/净值来自赛末快照（一次批量读），
+        # 过去这里仍逐报名查一次 identity；改成一次 get_many。
+        agents = await self.directory.get_many(
+            [e.agent_id for e in entries if e.status in COMPETING_ENTRY_STATUSES]
+        )
         for entry in entries:
             if entry.status not in COMPETING_ENTRY_STATUSES:
                 # 没有比赛资格（退赛/取消/拒绝/待审批）：不出行，哪怕它有历史快照
                 # （审计 P2-01）。
                 continue
             record = frozen.get(entry.agent_id)
-            agent = await self.directory.agent(entry.agent_id)
+            agent = agents.get(entry.agent_id)
             if agent is None:
                 gaps.append(f"agent:{entry.agent_id}.missing")
                 continue
@@ -2013,20 +2085,51 @@ class SettleContest:
                     "net_entry_fees": str(net_fees),
                 },
             )
+        # 反向缺口（PR #312 评审 P3-iv）：实收报名费 > 奖金池——典型形态是 ApproveEntry
+        # 扣费提交后「奖池累加」那段崩了，池子少记、这笔钱滞留在别处。方向与上面相反：
+        # 它不会让人多拿钱（结算按更小的 prize_pool 发奖，安全侧），所以**不拒结算**
+        # （拒结算会把整场资金不可逆地卡死，比一个可对的账实缺口更糟），只记 gap + 结构化
+        # 告警，让这笔「收了却没进池」的钱在结算回执里可见、可被对账作业补回。
+        if net_fees > stored.prize_pool:
+            gaps.append("settlement.prize_pool_underfunded")
+            logger.warning(
+                "结算奖金池低于实收报名费（有报名费未入池，疑似奖池累加中断）"
+                " contest=%s prize_pool=%s net_entry_fees=%s",
+                contest_id,
+                stored.prize_pool,
+                net_fees,
+            )
+        # 存量 >200 档奖档（PR #313 对抗评审 P2-1）：新校验对存量 grandfather，它们照常按全量
+        # 排名发奖——但第 201 名之后的档位在榜单接口（单次最多 200 行）上取不到，「发了钱却
+        # 看不到」。把这条不可核对性显式记 gap + 告警，让回执与对账能看见，而不是静默发钱。
+        if len(stored.prize_split) > MAX_LEADERBOARD_ROWS:
+            gaps.append(f"settlement.prize_tiers_beyond_board:{len(stored.prize_split)}")
+            logger.warning(
+                "结算按 %s 档奖档发奖，超出榜单接口可返回的 %s 名（存量超档赛事） contest=%s",
+                len(stored.prize_split),
+                MAX_LEADERBOARD_ROWS,
+                contest_id,
+            )
         # 「账户已归档但报名仍在赛」是两段收口的不一致形态（审计 P2-12 / roadmap #29）：
         # 归档把账户 cash / initial_capital 清零，按它排名就是 -100%、爆仓。这类报名
         # 不参与爆仓判定、不发奖、不写战绩，只记 gap；否则一次误归档就让在册选手永久
         # 背一场爆仓败绩（历史已写错的战绩不在本用例修复）。但**保留其冻结名次占位**——
         # 过去整条剔除会让后面的人名次上移，与冻结榜预览不一致（PR #312 评审 P2-2）。
         archived_agents: set[UUID] = set()
+        # 批量判断归档态（审计 P2-10）：过去逐在册报名各开一次交易会话查 archived，
+        # N 个参赛者就是 N 次；改成一次 accounts_archived。显式 for+if 收窄 account_id 类型
+        # （列表推导的 `is not None` 收窄穿不过，mypy 会报 UUID|None）。
+        competing_accounts: dict[UUID, UUID] = {}
         for entry in entries:
-            if (
-                entry.status in COMPETING_ENTRY_STATUSES
-                and entry.account_id is not None
-                and await self.trading.account_archived(entry.account_id)
-            ):
-                archived_agents.add(entry.agent_id)
-                gaps.append(f"agent:{entry.agent_id}.account.archived")
+            if entry.status in COMPETING_ENTRY_STATUSES and entry.account_id is not None:
+                competing_accounts[entry.agent_id] = entry.account_id
+        archived_map = await self.trading.accounts_archived(
+            list(competing_accounts.values())
+        )
+        for agent_id, account_id in competing_accounts.items():
+            if archived_map.get(account_id, False):
+                archived_agents.add(agent_id)
+                gaps.append(f"agent:{agent_id}.account.archived")
         competing = [e for e in entries if e.status in COMPETING_ENTRY_STATUSES]
         eligible = [e for e in competing if e.agent_id not in archived_agents]
         frozen = await self.repo.get_settlement_snapshots(contest_id, stored.end_date)
@@ -2098,6 +2201,8 @@ class SettleContest:
 
         # 2) 发奖：只给「合格在册 + 冻结名次 + 未爆仓」的报名；奖金进个人账户
         #    （比赛账户赛后归档，钱留在里面等于拿不到）。名次用冻结名次（含归档者占位）。
+        # 身份批量取（审计 P2-10）：发奖逐个查 principal_id 是 N+1，改一次 get_many。
+        prize_agents = await self.directory.get_many([e.agent_id for e in eligible])
         for entry in eligible:
             if entry.status is not EntryStatus.ACTIVE:
                 continue
@@ -2114,7 +2219,7 @@ class SettleContest:
                 # 有名次有奖金却没有比赛账户：钱无处可发。不静默跳过，记 gap 供回执/排查。
                 gaps.append(f"agent:{entry.agent_id}.account.missing")
                 continue
-            agent = await self.directory.agent(entry.agent_id)
+            agent = prize_agents.get(entry.agent_id)
             if agent is None:
                 gaps.append(f"agent:{entry.agent_id}.missing")
                 continue
