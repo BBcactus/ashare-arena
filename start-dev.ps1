@@ -165,14 +165,17 @@ function Stop-PortOwner {
     if (Test-Path $pidFile) {
         $old = (Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
         if ($old -and (Get-Process -Id $old -ErrorAction SilentlyContinue)) {
-            & taskkill /F /T /PID $old 2>&1 | Out-Null
+            & taskkill /F /T /PID $old 2>$null
             $killed++
         }
         Remove-Item $pidFile -ErrorAction SilentlyContinue
     }
     foreach ($p in (Get-PortOwners -port $port)) {
-        & taskkill /F /T /PID $p 2>&1 | Out-Null
-        $killed++
+        # netstat 拿到的 PID 可能已经退出（竞态），先确认进程还在再杀，避免 taskkill 报「找不到进程」红字
+        if (Get-Process -Id $p -ErrorAction SilentlyContinue) {
+            & taskkill /F /T /PID $p 2>$null
+            $killed++
+        }
     }
     if ((Get-PortOwners -port $port).Count -gt 0) {
         # 端口仍被占 = owner 是已死父 PID 留下的孤儿 worker，只能按 spawn 特征清理
@@ -180,7 +183,7 @@ function Stop-PortOwner {
         $aliveIds = @($procs | Select-Object -ExpandProperty ProcessId)
         foreach ($o in ($procs | Where-Object {
                     $_.CommandLine -like '*multiprocessing.spawn*' -and ($aliveIds -notcontains $_.ParentProcessId) })) {
-            & taskkill /F /T /PID $o.ProcessId 2>&1 | Out-Null
+            & taskkill /F /T /PID $o.ProcessId 2>$null
             Write-Host "[clean] 清理孤儿 worker PID $($o.ProcessId)（父进程已退出）" -ForegroundColor Yellow
             $killed++
         }
