@@ -349,6 +349,14 @@ class TradingAccountPort(Protocol):
         的两段收口不一致形态时用（审计 P2-12 / roadmap #29）；账户不存在返回 False。"""
         ...
 
+    async def entry_fee_totals(self, contest_id: int) -> tuple[Decimal, Decimal]:
+        """本场报名费流水合计 `(charged, refunded)`（名目金额都是正数）。
+
+        结算前校验「奖金池 ≤ 实收净额」用（PR #312 评审 P2-1）：发生过退款却没同步
+        扣减奖金池的存量形态，会让奖池虚高、按它发奖就是发没入金背书的钱。
+        """
+        ...
+
     async def release_contest_account(
         self,
         account_id: UUID,

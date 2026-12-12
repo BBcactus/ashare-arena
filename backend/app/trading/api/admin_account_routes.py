@@ -45,6 +45,16 @@ _AdminWriteDep = Annotated[AdminPrincipal, Depends(require_admin("account:accoun
 _AgentReadDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:read"))]
 
 
+def _is_contest_account(account) -> bool:
+    """比赛账户判据（与 owner 端规则入口同口径）：`contest_id` 非空或 `source='contest'`。
+
+    三个管理端写入口（改规则 / 归档 / 解档）与删除共用同一个判据——过去改规则按
+    `source or contest_id`、归档按 `is_contest`（仅 contest_id），`source='contest'`
+    而 `contest_id` 为空的历史行会出现「改规则被拦、归档放行」的分叉（PR #312 评审 P2-4）。
+    """
+    return account.contest_id is not None or account.source == "contest"
+
+
 class AdminCreateAccountBody(BaseModel):
     principal_id: UUID = Field(...)
     name: str = Field("", max_length=32)
@@ -197,7 +207,7 @@ async def admin_update_account_rules(
         account = await repo.get_account(account_id)
         if account is None:
             raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
-        if account.source == "contest" or account.contest_id is not None:
+        if _is_contest_account(account):
             # 比赛账户的规则是报名时从赛制参数快照下来的（`contest.params.account_rules`），
             # 赛后由赛制/收口统一决定；管理端单独改单个比赛账户会绕开「同赛规则不分叉」
             # 的不变量（roadmap #30 / PR #310 评审 P3-6）。与 owner 端 `/my/accounts/{id}/rules`
@@ -243,7 +253,7 @@ async def admin_archive_account(request: Request, account_id: UUID, admin: _Admi
         target = await repo.get_account(account_id)
         if target is None:
             raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
-        if target.is_contest:
+        if _is_contest_account(target):
             # 比赛账户赛期内由赛制锁定，赛后由 `release_contest_account` 统一收口归档。
             # 管理端单独归档一个 ACTIVE 报名的比赛账户，账户清零但报名仍 ACTIVE，
             # 榜单/爆仓会按清零净值当 -100% 爆仓（审计 P2-12 / roadmap #29）。与 owner 端
@@ -276,7 +286,7 @@ async def admin_unarchive_account(request: Request, account_id: UUID, admin: _Ad
         target = await repo.get_account(account_id)
         if target is None:
             raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
-        if target.is_contest:
+        if _is_contest_account(target):
             # 比赛账户不参与人工解档（roadmap #29 / PR #310 评审 P3-2）：赛后的比赛账户由
             # `release_contest_account` 收口归档，「归档后无法再报名」这条结论才成立
             # （`uq_capital_account_contest_agent` 含已归档行，解档也救不回重试报名，
@@ -306,6 +316,19 @@ async def admin_unarchive_account(request: Request, account_id: UUID, admin: _Ad
 async def admin_delete_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
+        target = await repo.get_account(account_id)
+        if target is None:
+            raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
+        if _is_contest_account(target):
+            # 比赛账户不参与人工删除（PR #312 评审 P2-5 / roadmap #29）：owner 端
+            # `DeletePersonalAccount` 早已拒绝，管理端过去没设闸门——「建户但从未注资」的
+            # 比赛账户可被物理删除，`uq_capital_account_contest_agent` 让路后
+            # 「归档后无法再报名」的结论在这条路径上就不成立。与归档/解档同一错误码。
+            raise Conflict(
+                "比赛账户不能由管理端删除，赛后由系统统一收口",
+                code="account.contest_locked",
+                detail={"contest_id": str(target.contest_id)},
+            )
         counts = await DeleteAccount(repo).execute(account_id=account_id)
         await audit_record(
             repo.session,

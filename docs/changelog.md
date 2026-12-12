@@ -11,6 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #312 对抗评审收口——二次折算增量入账 / 退费段破口 / 结算名次与冻结日 / 管理端闸门（Orca 跟踪项 109 评审，2026-12-12）
+
+- **来源**：`/tmp/review-312-adversarial.md`（P0=0、P1=1、P2=5、P3=7，不建议合并）与 `/tmp/review-312-correctness.md`。基线 `00091bd9`（PR #312 head）。本轮把 P1+P2 全部收口、能低成本处置的 P3 一并修，其余登记 `docs/roadmap.md` #31。**无迁移**。
+- **P1-1 二次折算销毁资金（必修）**：`LiquidateAccountAtMarket` 的幂等键 `{prefix}:{code}` 命中时只跳过入账、仍清零 `qty_total`——归档前二次折算沿用同一 `dedupe_prefix`，窗口里同一只票的新成交（或归档失败后重试期间的正常买入）被清零却不入账，实测退 99000（应 105000），6000 静默蒸发，且取消/退赛/结算/诊断五处共用。修：**按增量入账**——同一 (前缀, 票) 的第二次折算用代际键 `{prefix}:{code}:g{n}`，入账与清零绑在同一分支同一事务，不再出现「命中旧键就清零不入账」；`release_contest_account` 出口自检 `converted == Σ 各持仓折算额`，不等记 `liquidate.converted_mismatch` 并 `logger.error`。红→绿：真库 `test_release_window_same_code_fill_is_credited`（99000→105000、两笔折算流水、回执自洽）、`test_release_retry_after_archive_failure_credits_new_buy`（重试路径无需并发）、`test_release_window_other_code_control_still_full`（对照）。
+- **P2-1 取消赛事退费段破口（必修）**：原「两遍」版第二段逐笔退费各自提交、entry/奖金池末次一并提交——第 2 笔退费中途失败时首笔已回池、`prize_pool` 仍记全额，`docs` 里「奖金池与净入金始终一致」被实测否证；且「不重试直接结算」会零发奖、零战绩、`settled_at` 不可逆。修：**状态先行**——先把 entry 终态+赛事 `cancelled`+奖金池清零同一 repo 事务提交（结算对已取消 409），再逐笔退费，单笔失败/无归属池记 `refund_failed` 跳过继续；`status=cancelled` 重试走补偿段按业务键净额补退。结算入口加**资金一致性闸门**：发生退款且 `prize_pool > 实收净额` → `409 settlement.prize_pool_unfunded`（`detail` 带四项金额）且不写 `settled_at`。红→绿：`test_cancel_partial_refund_marks_cancelled_and_reports_failure`、`test_cancel_retry_reconciles_failed_refund`、`test_settlement_refuses_when_refunds_outpaced_prize_pool`。改写了 `contest-config` / `roadmap #28` 里被否证的「始终一致 / 重试自愈」表述。
+- **P2-2 结算剔除归档报名 = 名次上移**：原实现从 `ranked_entries` 剔除归档异常后重排名，rank2 异常会让 rank3 上移拿更高档奖金（0.3 vs 0.2），与冻结榜预览不符。修：按冻结快照对**全部竞争报名**排名，归档异常者**保留名次占位**、只跳过发奖/战绩（份额记 `agent:{id}.prize.unclaimed`），后面选手不上移。红→绿：`test_settlement_keeps_frozen_rank_when_middle_entry_archived`。
+- **P2-3 `final_date` 取自全部快照**：被剔除者的更晚快照会把冻结日推晚，让健康选手全被判 `snapshot.stale`、结算整体空转且 `settled_at` 不可逆。修：冻结日只由**合格**（非归档异常）报名的快照决定；无任何合格快照时拒结算。全员归档的重放兜底见下（correctness P3-2）。红→绿：`test_archived_agent_late_snapshot_does_not_void_healthy_payout`。
+- **P2-4 / P2-5 管理端闸门判据分叉 + DELETE 后门**：三入口过去「改规则按 `source or contest_id`、归档按 `is_contest`」，`source='contest'&contest_id NULL` 的行改规则被拦、归档放行；`DELETE /admin/accounts/{id}` 无比赛闸门。修：抽出 `_is_contest_account`（`contest_id 非空 or source='contest'`）统一用于 archive/unarchive/**delete**/rules 四个入口；delete 补 `409 account.contest_locked`（与 owner 端对齐）。红→绿：`test_admin_gates_use_single_criterion_for_source_only_account`、`test_admin_delete_rejects_contest_account`、`test_admin_delete_still_allows_personal_account`（护栏）。
+- **P3 顺带**：① 取消回执透传 `released`（P3-1，`test_cancel_receipt_includes_release_outcome`）；② `WithdrawContest` 补赛事行锁 `get_contest_for_update`（P3-5，与报名/取消/结算一致）；③ MCP `CODE_HINT` 补 `contest.capital_changed` / `contest.account_archived`（P3-3）；④ 前端 `account.contest_locked` 文案去掉「自助」（管理端复用同码时语义不对）、管理端「删除」对比赛账户禁用（P3-4）；⑤ `FakeTrading.account_archived` 收紧为只看 release 记录、不再把 `snapshot.archived` 算作归档（P3-7）。
+- **登记（不改码）**：correctness P3-2（结算收口已提交、末次 commit 前崩溃的重放形态不补写 `agent_record`，方向保守）、赞助种子+退款并存的闸门边界、`cancel`/`cancelled` 前缀与文档前缀清单不全——见 `docs/roadmap.md` #31；`contest-config` §收口一致性注明。
+- **验证**（临时库 `arena_fix312_main` / `arena_fix312_base` 全新 `alembic upgrade head`，去代理）：
+  - 新用例：真库 `test_contest_312_hardening_db.py` 9 条 + 路由 `test_admin_contest_account_gate.py` 新增 4 条；修复后全绿；**基线 overlay（`git archive HEAD 00091bd9` + 新用例）8 failed / 1 passed**（1 绿为对照用例），管理端两闸门另在基线端点直调证实「归档放行 / Delete 无闸门」。
+  - 全量 `pytest tests -q`：**6596 passed / 70 skipped / 0 failed**（243s，本片 head，全新临时库 `arena_fix312_main`，去代理）。
+  - 门禁：`ruff check app tests` All checks passed；`scripts/check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261288_board_rank_precision`、`check-migration.py` 136 迁移 0 新增；`check_changelog_monotonic`（提交后复跑，段数 +1）；前端 `tsc -b` 0 error、`node --test` 425 passed、`npm run build` 通过；listener 无改动跳过。
+- **文档**：`docs/contest-config.md`（取消退费顺序改写、收口一致性§补二次折算增量入账/结算闸门/名次冻结/冻结日规则/管理端四入口统一判据）、`docs/api-reference.md`（settle 名次与 `settlement.prize_pool_unfunded`、admin delete 闸门、错误码表补 `settlement.prize_pool_unfunded` 与统一判据）、`docs/roadmap.md`（#28/#29/#30 增补评审收口、新开 #31 登记残余）。
+
+
 ### ✅ 已落地：竞赛审计 P2 第二批 B（一）——取消赛事两段收口 / 归档账户异常识别 / 比赛账户管理闸门 / 报名资金口径（Orca 跟踪项 109，2026-12-12）
 
 - **来源与范围**：`/tmp/audit-competition.md` 的 P2-12 / P2-14 与 PR #310 增量复评（`/tmp/review-310-adversarial.md` 的 adv P2-4/P2-5、`/tmp/review-310-correctness.md` 的 P3-6/P3-3），对应 `docs/roadmap.md` 缺口 #28/#29/#30。基线 `origin/develop 65ace7d8`。**不改**结算冻结/并列/推进作业（#311 已定）、不改 #310 的报名扣费/建户顺序语义。本轮无迁移。

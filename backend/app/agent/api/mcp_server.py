@@ -247,6 +247,9 @@ CODE_HINT: dict[str, str] = {
     "contest.refund_failed": "退费失败；不要重复调用，告知 owner 核对账户",
     "contest.has_entries": "已有报名，报名费/初始资金不可改；这是管理员动作",
     "contest.settled": "赛事已结算；状态不可再改",
+    "contest.account_archived": "本场账户已被平台收口归档（不可解档）；本场不能再报名，等下一场",
+    "contest.capital_changed": "本场账户按旧初始资金建过、与当前赛制不一致；不要原样重试，"
+    "让 owner 找管理员核对赛制初始资金或另开一场",
     "binding.account_taken": "该账户已绑定其他 agent；让 owner 在后台解绑",
     "strategy.playbook.not_found": "先 playbook_list 看现有 key；不要猜 key 重试",
     "strategy.playbook.key_conflict": "换一个 key（custom_<slug> 或 agent_<uuid8>），"

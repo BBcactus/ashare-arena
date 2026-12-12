@@ -505,11 +505,15 @@ class FakeTrading:
         return self.snapshots.get(account_id)
 
     async def account_archived(self, account_id: int) -> bool:
-        # 与真 adapter 同口径：归档过的账户（release 记录）或快照标记 archived 都算。
-        if account_id in self.archived:
-            return True
-        snapshot = self.snapshots.get(account_id)
-        return bool(snapshot is not None and snapshot.archived)
+        # 与真 adapter 同口径：只看账户是否被收口归档（release 记录），不看快照标记——
+        # 快照写着 archived、账户其实没归档的形态不算（PR #312 评审 P3-7）。
+        return account_id in self.archived
+
+    async def entry_fee_totals(self, contest_id: int) -> tuple[Decimal, Decimal]:
+        # 报名费流水合计：本片用例都是单场，直接汇总假实现的扣费/退款记录。
+        charged = sum((amount for _pid, amount, _note in self.pool_fees), Decimal(0))
+        refunded = sum((amount for _pid, amount, _note in self.pool_refunds), Decimal(0))
+        return charged, refunded
 
 async def _make_contest(repo: FakeContestRepo, **kwargs: Any) -> dict:
     body: dict[str, Any] = {

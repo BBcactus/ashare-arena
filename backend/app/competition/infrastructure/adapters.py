@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from datetime import date, datetime
 from decimal import Decimal
@@ -45,6 +46,8 @@ from app.trading.domain.models import (
 )
 from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
 from app.trading.infrastructure.sql_repository import trading_repo_scope
+
+logger = logging.getLogger(__name__)
 
 
 def _fee_ledger_prefixes(dedupe_key: str) -> list[str]:
@@ -660,8 +663,14 @@ class TradingAccountAdapter:
         **归档前二次收口**（审计 P2-14）：折算提交与归档提交是两段独立事务，两段之间
         若有一笔新成交落进账户（收口窗口里才提交的委托被撮合吃进、或 agent 在窗口里
         又下了单），归档只会退**可用现金**，新持仓/新冻结会留在已归档账户里再也取不出。
-        归档前再跑一遍折算（同一 `dedupe_prefix` 幂等：已折过的票 qty=0 不再入账，只处理
-        窗口里新出现的敞口），把窗口敞口也折回现金、撤掉新委托，再归档。
+        归档前再跑一遍折算（同一 `dedupe_prefix`；`LiquidateAccountAtMarket` 现在对
+        「同一 (前缀, 票) 的第二次折算」按增量入账，绝不跳过清零），把窗口敞口也折回现金、
+        撤掉新委托，再归档。
+
+        回执出口自检（PR #312 评审 P1-1）：`converted` 必须等于合并后各持仓折算额之和。
+        过去「命中幂等键只跳过入账、仍清零 qty」会让二者分叉（同一票两行持仓合计 18000
+        而 converted 只有 12000，回执自相矛盾且钱静默蒸发）；这里不等就记 gap 告警，
+        让任何未来的「清零不入账」回归都能在回执/日志里被看到。
         """
         prefix = dedupe_prefix or f"contest_release:{account_id}"
         outcome = await self._liquidate_once(account_id, note=note, prefix=prefix)
@@ -682,6 +691,18 @@ class TradingAccountAdapter:
             positions.extend(second.positions)
             gaps.extend(second.gaps)
             refunded = second.cash_after
+        # 出口自检：折算入账额必须等于合并后各持仓折算额之和；与持仓在同一事务里写入，
+        # 正常恒等。不等说明「清了零却没入账」——钱蒸发了，必须留痕而不是静默返回。
+        position_value = sum((item.value for item in positions), Decimal("0.00"))
+        if converted != position_value:
+            logger.error(
+                "收口折算与持仓合计不符 account=%s prefix=%s converted=%s positions=%s",
+                account_id,
+                prefix,
+                converted,
+                position_value,
+            )
+            gaps.append("liquidate.converted_mismatch")
         async with trading_repo_scope() as repo:
             await ArchiveAccount(repo).execute(account_id=account_id)
         return ContestAccountRelease(
@@ -761,6 +782,11 @@ class TradingAccountAdapter:
         async with trading_repo_scope() as repo:
             account = await repo.get_account(account_id)
         return account is not None and account.archived
+
+    async def entry_fee_totals(self, contest_id: int) -> tuple[Decimal, Decimal]:
+        """本场报名费流水合计 (charged, refunded)，结算前校验奖金池与实收净额一致用（P2-1）。"""
+        async with trading_repo_scope() as repo:
+            return await repo.sum_entry_fee_totals(contest_id)
 
 
 __all__ = ["SqlAgentDirectory", "TradingAccountAdapter"]

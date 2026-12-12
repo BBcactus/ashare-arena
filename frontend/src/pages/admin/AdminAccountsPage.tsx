@@ -281,7 +281,7 @@ export function AdminAccountsPage() {
                         <RowActions label={account.name} actions={[
                           ...account.bound_agent_ids.map((agentId) => ({ label: `解绑 ${agents.data?.items.find((agent) => agent.agent_id === agentId)?.name ?? agentId.slice(0, 8)}`, disabled: unbind.isPending, onSelect: () => unbind.mutate({ id: account.account_id, agentId }) })),
                           { label: account.archived ? "恢复" : "归档", disabled: archive.isPending || restore.isPending || adminContestAccountLocked(account), onSelect: () => account.archived ? restore.mutate(account.account_id) : archive.mutate(account.account_id) },
-                          { label: "删除", destructive: true, disabled: remove.isPending, onSelect: () => { remove.reset(); setRemoveTarget(account); } },
+                          { label: "删除", destructive: true, disabled: remove.isPending || adminContestAccountLocked(account), onSelect: () => { remove.reset(); setRemoveTarget(account); } },
                         ]} />
                       </div>
                     </TableCell>

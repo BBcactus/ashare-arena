@@ -2032,6 +2032,35 @@ class SqlTradingRepository:
         ).scalars().all()
         return [_capital_transfer(row) for row in rows]
 
+    async def sum_entry_fee_totals(self, contest_id: int) -> tuple[Decimal, Decimal]:
+        """某赛事的报名费流水合计 `(fees_charged, fees_refunded)`（PR #312 评审 P2-1）。
+
+        汇总 dedupe_key 以 `contest:{id}:entry:` 开头的 fee / refund 流水（新代际键
+        `...:entry:{agent}:charge|refund:{n}` 与旧式 `...:entry:refund:{agent}` 都覆盖）；
+        归档退回本金池的 refund 走 `capital:*` 键，不计入。结算前用它校验奖金池与实收净额
+        是否一致。
+        """
+        prefix = f"contest:{contest_id}:entry:"
+        rows = (
+            await self.session.execute(
+                select(CapitalTransferRow.kind, CapitalTransferRow.amount).where(
+                    CapitalTransferRow.dedupe_key.startswith(prefix, autoescape=True),
+                    CapitalTransferRow.kind.in_(
+                        (CapitalTransferKind.FEE.value, CapitalTransferKind.REFUND.value)
+                    ),
+                )
+            )
+        ).all()
+        charged = sum(
+            (row.amount for row in rows if row.kind == CapitalTransferKind.FEE.value),
+            Decimal("0.00"),
+        )
+        refunded = sum(
+            (row.amount for row in rows if row.kind == CapitalTransferKind.REFUND.value),
+            Decimal("0.00"),
+        )
+        return charged, refunded
+
     async def list_capital_transfers(
         self, principal_id: UUID, *, limit: int = 50
     ) -> list[CapitalTransferRecord]:

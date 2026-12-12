@@ -74,7 +74,7 @@ export function accountErrorMessage(
     case "account.has_open_exposure":
       return "账户有持仓或未成交委托，请先平仓并撤单后再归档。";
     case "account.contest_locked":
-      return "比赛账户在赛期内锁定，不能自助归档或删除。";
+      return "比赛账户由赛制统一管理，不能在此归档、解档或删除。";
     case "account.contest_rules":
       return "比赛账户的交易规则由赛制指定，不能单独修改。";
     case "account.not_archived":
