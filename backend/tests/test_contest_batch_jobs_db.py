@@ -47,7 +47,7 @@
    `test_competition_audit_p2b_db.py` 的 `test_list_unsettled_contests_sql_filter_no_window` /
    `test_scan_busts_reaches_oldest_contest_in_real_db` 钉住）。增量复评补两条分支护栏
    （P3-a/P3-b）：补查抛错不改变分类（`test_refetch_raising_after_successful_batch_matches_no_refetch`）、
-   端口夹带未请求代码不进入估值链路（`test_refetch_ignores_unrequested_codes_smuggled_by_port`）。
+   端口夹带未请求代码（夹带的是**别的账户真实持仓码**，去掉过滤会用夹带价覆盖真实报价 → 用例转红）不进入估值链路（`test_refetch_ignores_unrequested_codes_smuggled_by_port`）。
 
 为什么必须真库：`snapshots_bulk` / `get_many` 是**SQL 形状**的改造（一次会话、`IN (...)` 批量、
 `market.quotes` 单次端口调用），Fake 的批量方法只是「循环调单条」，证不出调用次数与
@@ -813,14 +813,17 @@ class _FirstPartialThenFail:
 
 
 class _RefetchSmugglesExtra(_BatchFragileQuotes):
-    """补查轮在应回的缺码之外**夹带未请求代码**（端口违约形态，P3-b）。
+    """补查轮在应回的缺码之外**夹带一个别的账户真实持仓的代码**（端口违约形态，P3-1）。
 
     生产端口（`MarketDataMarketAdapter.quotes()` 的身份护栏）不会返回未请求代码；这里
-    模拟端口违约，验证 adapter 的 `if code in requested` 过滤是唯一防线：夹带代码
-    不得进入任何账户的估值 / 持仓明细。
+    模拟端口违约，验证 adapter 的 `if code in requested` 过滤是唯一防线。夹带码刻意选
+    **乙的持仓码 600002**（初批已拿到真实报价 11.00、补查轮未被请求）：没有过滤时
+    `bulk_quotes.update(...)` 会用夹带价 99.99 **覆盖掉先前拿到的真实报价**，乙的估值
+    随之改变——所以「夹带别人持仓码」才是真正能钉住过滤的形状（夹带无人持有的 `999999`
+    时估值只遍历持仓码，去掉过滤也不可观察，钉不住）。
     """
 
-    EXTRA = "999999"
+    EXTRA = _code(2)  # 600002：乙自己的持仓码，初批已回、补查轮未请求
 
     async def quotes(self, codes: list[str]):
         from datetime import datetime
@@ -878,12 +881,14 @@ async def test_refetch_raising_after_successful_batch_matches_no_refetch() -> No
 
 
 async def test_refetch_ignores_unrequested_codes_smuggled_by_port() -> None:
-    """补查返回夹带未请求代码：不进估值、不污染持仓明细（P3-b 端口违约防线）。
+    """补查夹带别的账户持仓码：未请求代码不得进入估值（P3-1 端口违约防线）。
 
-    夹具：3 户各持 {自有码, 600009}；假源初批 4 码回 2，补查 2 码时额外夹带一个价格
-    99.99 的 `999999`。若 `if code in requested` 过滤失效且该值被消费，100 股 × 99.99
-    会把净值显著抬高——所以断言「三户 equity 恰为实时价口径 102200、持仓明细只有自己的
-    两码」同时钉住「未请求代码不进入估值链路」。
+    夹具：3 户各持 {自有码, 600009}；初批 4 码只回前 2（600001、600002），补查轮请求
+    [600003, 600009] 时假源**额外夹带乙的持仓码 600002 @ 99.99**（它不在本轮请求里，
+    但初批已经拿到过它的真实价 11.00）。若 `if code in requested` 过滤失效，
+    `bulk_quotes.update(...)` 会用 99.99 覆盖真实报价 → 乙 equity 从 102200 变 111099；
+    过滤生效时乙的估值与参考一致、600002 明细价仍是 11.00。夹带无人持有的代码
+    （旧夹具的 999999）钉不住这条——估值只遍历持仓码，去掉过滤不可观察。
     """
     tag = f"i316p3bsmuggle-{uuid.uuid4().hex[:6]}"
     contest_id = 0
@@ -897,8 +902,9 @@ async def test_refetch_ignores_unrequested_codes_smuggled_by_port() -> None:
         snaps = await _trading(market).snapshots_bulk(
             [accounts[1], accounts[2], accounts[3]]
         )
-        # 夹具前提：初批 4 码回 2、补查 2 码回 2 并夹带 999999（补查轮确实带了违约代码）。
+        # 夹具前提：初批 4 码回 2、补查 2 码回 2 并夹带乙的持仓码；夹带码不在补查请求里。
         assert len(market.calls) == 2, market.calls
+        assert market.calls[1] == [_code(3), _code(9)]
         assert _RefetchSmugglesExtra.EXTRA not in market.calls[1]
         for idx in (1, 2, 3):
             snap = snaps[accounts[idx]]
@@ -907,9 +913,18 @@ async def test_refetch_ignores_unrequested_codes_smuggled_by_port() -> None:
                 f"idx{idx} 净值被夹带代码污染：{snap.equity}"
             )
             assert snap.stale_codes == () and snap.gaps == ()
-            codes = sorted(item.code for item in snap.positions_detail)
-            assert codes == sorted({_code(idx), _code(9)}), f"持仓明细混入夹带代码：{codes}"
-            assert _RefetchSmugglesExtra.EXTRA not in codes
+            detail = {item.code: item for item in snap.positions_detail}
+            assert sorted(detail) == sorted({_code(idx), _code(9)}), (
+                f"持仓明细混入了不属于本账户的夹带代码：{sorted(detail)}"
+            )
+            if idx != 2:
+                assert _RefetchSmugglesExtra.EXTRA not in detail, "夹带码出现在别人账户的明细里"
+        # 乙自己那条 600002：必须是初批拿到的真实价 11.00，而不是补查夹带的 99.99。
+        held = {item.code: item for item in snaps[accounts[2]].positions_detail}
+        assert held[_RefetchSmugglesExtra.EXTRA].last_price == Decimal("11.00"), (
+            "夹带价覆盖了先前拿到的真实报价"
+        )
+        assert held[_RefetchSmugglesExtra.EXTRA].market_value == Decimal("1100.00")
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
