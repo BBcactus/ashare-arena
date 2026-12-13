@@ -2531,10 +2531,30 @@ class ScanContestBusts:
             if contest.phase(today) is not ContestStatus.RUNNING:
                 continue
             scanned += 1
-            for entry in await self.repo.list_entries(contest.id):
-                if entry.status is not EntryStatus.ACTIVE or entry.account_id is None:
-                    continue
-                snapshot = await self.trading.snapshot(entry.account_id)
+            # 批量取净值（Orca 跟踪项 111 / roadmap #34 残余②、#33③）：过去逐在册报名各开一次
+            # 交易会话 + 一次行情请求（每人 3 次读：账户 / 持仓 / 今日成交），N 人场就是 3N 次
+            # 查询 + N 次行情，且与 #313 已批量化的榜单分叉成两套产生 `AccountSnapshot` 的代码。
+            # 现在每场一次 `snapshots_bulk`；批次按赛事切、不跨场合并（跨场合并会让一场的行情
+            # 故障污染其余场次，与 P1-1「故障域按账户隔离」相抵）。
+            # **只换取数方式，不改怎么用快照**：爆仓阈值、写库字段、事件 dedupe_key 全部照旧；
+            # 降级判据仍由 adapter 在每个账户自己的代码集上算（docs/contest-config.md）。
+            entries = [
+                entry
+                for entry in await self.repo.list_entries(contest.id)
+                if entry.status is EntryStatus.ACTIVE and entry.account_id is not None
+            ]
+            # 显式 for+if 收窄 account_id 类型（列表推导的 `is not None` 穿不过 mypy，同 SettleContest）。
+            valued_accounts: list[UUID] = []
+            for entry in entries:
+                if entry.account_id is not None:
+                    valued_accounts.append(entry.account_id)
+            # `now=at`：整场用同一个时点算「今日成交笔数」（三对齐里的时点对齐）。该字段不参与
+            # 爆仓判定与写库，故与旧的逐账户 `now_cn()` 取法在出口上无可观察差异。
+            snapshots = await self.trading.snapshots_bulk(valued_accounts, now=at)
+            for entry in entries:
+                snapshot = (
+                    snapshots.get(entry.account_id) if entry.account_id is not None else None
+                )
                 if snapshot is None:
                     gaps.append(f"agent:{entry.agent_id}.account.missing")
                     continue
@@ -2542,10 +2562,12 @@ class ScanContestBusts:
                     # 账户已归档（清零）但报名仍 ACTIVE：两段收口不一致的异常形态
                     # （审计 P2-12 / roadmap #29）。按清零净值判就是 -100% 爆仓，这里
                     # 不淘汰、不发事件，只记 gap；否则一次误归档就让在册选手永久背爆仓战绩。
+                    # 归档判定走批量快照自带的 `archived`（与逐账户路径同一次读、同一列），
+                    # 批量返回的 equity=0 绝不当成正常净值参与判定。
                     gaps.append(f"agent:{entry.agent_id}.account.archived")
                     continue
-                # 估值降级痕迹（审计 P2-15）：巡检逐账户走 snapshot()，与排行榜批量路径
-                # 同口径。**判定口径不变**（仍按 last_price 估出来的净值触线），只是把
+                # 估值降级痕迹（审计 P2-15）：巡检与排行榜现在走同一个批量原语，同口径。
+                # **判定口径不变**（仍按 last_price 估出来的净值触线），只是把
                 # 「这个净值含停牌价」落进 gaps / 回执 / 事件，供事后人工确认。
                 gaps.extend(snapshot.gaps)
                 return_pct, bust = _bust_metrics(contest, snapshot)

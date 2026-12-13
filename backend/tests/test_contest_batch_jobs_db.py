@@ -1,0 +1,764 @@
+"""竞赛两条日常作业改批量行情（Orca 跟踪项 111 / roadmap #34 残余②、#33③）真库护栏。
+
+被改的是两条**每日作业**取净值/取身份的方式：`ContestSessionClose._close_one` 与
+`ScanContestBusts.execute` 过去逐报名各调一次 `trading.snapshot()`（N 人场 = N 次交易会话
++ N 次行情请求），`ContestSessionClose` 还逐报名各查一次 identity。#313 只把**榜单**
+（`GetLeaderboard`）批量化了，两条作业没跟上，于是同一个 `AccountSnapshot` 由两条代码路径
+产生（口径分叉），且作业时长随报名人数线性增长——收盘作业写的是**结算名次与奖金的唯一
+依据**（`leaderboard_snapshot`），巡检写的是**爆仓出局**，两条都是钱路径。
+
+本片把两条作业换成与榜单同一组批量原语（每场一次 `get_many` + 一次 `snapshots_bulk`），
+**判定口径一字不改**（见 docs/contest-config.md「两种缺口怎么区分」）。因此这里全部是
+**行为不变**护栏，而不是新功能用例：
+
+1. 常量调用数：`test_session_close_takes_quotes_and_identity_in_one_batch_per_contest` /
+   `test_bust_scan_takes_quotes_in_one_batch_per_contest` — 50 人场与 200 人场，取行情/取身份的
+   **端口调用次数相同**、一次批量覆盖全部持仓代码；巡检额外断**整作业**的 SELECT 次数相同，
+   收盘另量出两个批量原语合起来的 SELECT 数与人数无关（不在整作业上断总 SELECT：收盘按人发
+   N 条 `contest.session_close`、逐行 `sum_turnover`，那些天然是 N 形的，登记在 roadmap）。
+   故障注入是真的——把作业改回逐账户 `snapshot()` 或逐报名 `directory.agent()`，用例立刻红。
+2. 跨路径逐字段一致（`test_bulk_snapshots_match_per_account_path_and_persist_to_ranks`）：
+   批量路径交给作业的 `AccountSnapshot`（equity / cash / market_value / initial_capital /
+   gaps / stale / stale_codes / archived / positions_detail）与旧 `snapshot()` 路径逐字段相等，
+   且收盘写进 `leaderboard_snapshot` 的 rank / return_pct / equity / stale_codes 与之一致。
+3. 故障隔离（`test_quote_batch_failure_degrades_only_the_failing_account`）：整批抛错时只有
+   真正拿不到行的账户降级为顶层 `quote.unavailable`，其余账户照常出实时价快照，
+   坏账户不把同场其他人拖成 outage，且 outage 账户**不写** `stale_codes`。
+4. 归档与爆仓语义回归（`test_archived_bust_and_suspended_semantics_survive_batching`）：
+   归档者不写快照也不淘汰、爆仓者淘汰且事件只发一次（重放幂等）、停牌者不出局且带 stale 标记、
+   账户缺失者只记 `account.missing` gap。
+5. 目录批量等价（`test_directory_bulk_matches_single_lookup_including_missing_ids`）：
+   `get_many` 与逐条 `agent()` 字段一致，查不到的 id 两边都是 None，空入参不发查询。
+6. 批次粒度按赛事（`test_batches_are_cut_per_contest_not_merged_across_contests`）+
+   身份缺失不收进净值批次（`test_close_skips_entry_without_identity_and_keeps_it_out_of_quote_batch`，
+   PR #313 评审 P3-7 同口径）。
+
+为什么必须真库：`snapshots_bulk` / `get_many` 是**SQL 形状**的改造（一次会话、`IN (...)` 批量、
+`market.quotes` 单次端口调用），Fake 的批量方法只是「循环调单条」，证不出调用次数与
+`leaderboard_snapshot` 真落库的行；归档态要真写 `capital_account.archived_at` 才走得到那条闸门。
+
+批次粒度按赛事：两条作业都是**每场一次批量**，不跨赛合并——跨赛合并会让一场行情故障污染
+其余场次，与 #313 的「故障域按账户隔离」相抵（见 `snapshots_bulk` 的逐账户兜底重试）。
+
+seed / cleanup / 行情假源复用 `tests/test_competition_audit_p2b2_db.py` 与
+`tests/test_contest_stale_valuation_db.py` 的 harness：每人一只唯一代码（`600000+idx`）、
+比赛账户现金与初始资金各 100000、持仓 100 股 `last_price=10.00`。
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+
+from app.competition.application.contest_autonomy import ContestSessionClose
+from app.competition.application.contests import ScanContestBusts
+from app.competition.domain.ports import AccountSnapshot
+from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
+from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.core.config import settings
+from app.shared.infra.db import session_scope
+from app.shared.kernel.time import CN_TZ
+from tests.test_competition_audit_p2b2_db import (
+    _cleanup,
+    _count_selects,
+    _create_contest,
+    _insert_entries_accounts,
+    _PoisonQuotes,
+    _seed_agents,
+    _trading,
+)
+from tests.test_contest_stale_valuation_db import (
+    _add_position,
+    _code,
+    _set_cash,
+    _SparseQuotes,
+)
+
+pytestmark = pytest.mark.asyncio(loop_scope="session")
+
+
+# ---------------------------------------------------------------- 端口记账壳
+#
+# 只记录「哪条路径被调了几次、带了哪些 id」，判定与取数全部走**真 adapter**——
+# 护栏要证明的是作业的调用形状，不是假对象的行为。
+
+
+class _SpyTrading(TradingAccountAdapter):
+    """真 `TradingAccountAdapter` 的记账壳：分别统计逐账户与批量两条快照路径。"""
+
+    def __init__(self, market: object) -> None:
+        super().__init__(settings, market)  # type: ignore[arg-type]
+        self.snapshot_calls: list[uuid.UUID] = []
+        self.bulk_calls: list[list[uuid.UUID]] = []
+
+    async def snapshot(
+        self, account_id: uuid.UUID, *, now: datetime | None = None
+    ) -> AccountSnapshot | None:
+        self.snapshot_calls.append(account_id)
+        return await super().snapshot(account_id, now=now)
+
+    async def snapshots_bulk(
+        self, account_ids: list[uuid.UUID], *, now: datetime | None = None
+    ) -> dict[uuid.UUID, AccountSnapshot | None]:
+        self.bulk_calls.append(list(account_ids))
+        return await super().snapshots_bulk(account_ids, now=now)
+
+
+class _SpyDirectory(SqlAgentDirectory):
+    """真 `SqlAgentDirectory` 的记账壳：`agent()` 单查必须归零，`get_many()` 每场一次。"""
+
+    def __init__(self) -> None:
+        self.agent_calls: list[uuid.UUID] = []
+        self.get_many_calls: list[list[uuid.UUID]] = []
+
+    async def agent(self, agent_id: uuid.UUID) -> Any:
+        self.agent_calls.append(agent_id)
+        return await super().agent(agent_id)
+
+    async def get_many(self, agent_ids: list[uuid.UUID]) -> dict[Any, Any]:
+        self.get_many_calls.append(list(agent_ids))
+        return await super().get_many(agent_ids)
+
+
+def _batches_touching(calls: list[list[str]], wanted: set[str]) -> list[list[str]]:
+    """行情请求批次里与 `wanted` 有交集的那几批。"""
+    return [call for call in calls if set(call) & wanted]
+
+
+def _assert_single_covering_batch(
+    calls: list[list[str]], wanted: set[str], *, label: str
+) -> None:
+    """`wanted` 里每个代码恰好被**一次**行情请求覆盖（N 次逐账户请求会红）。"""
+    hit = _batches_touching(calls, wanted)
+    assert len(hit) == 1, (
+        f"{label}：本场持仓代码分布在 {len(hit)} 次行情请求里，应为 1 次批量"
+        f"（逐账户取快照的红点：{[len(c) for c in hit]}）"
+    )
+    assert set(hit[0]) >= wanted, (
+        f"{label}：批量请求没覆盖全部持仓代码，缺 {sorted(wanted - set(hit[0]))}"
+    )
+
+
+# ---------------------------------------------------------------- 真库小工具
+
+
+async def _archive_account(account_id: uuid.UUID) -> None:
+    """把账户收口归档并清零（「账户已归档但报名仍 ACTIVE」的异常形态，审计 P2-12）。
+
+    `release_contest_account` 的正常产物就是 `archived_at` 非空 + cash/initial_capital 清零，
+    这里直接落 SQL 复现该形态，不依赖收口链路。
+    """
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "UPDATE capital_account SET archived_at = :ts, cash = 0, initial_capital = 0 "
+                "WHERE id = :id"
+            ),
+            {"ts": datetime.now(tz=CN_TZ), "id": account_id},
+        )
+        await session.commit()
+
+
+async def _snapshot_rows(contest_id: int) -> list[dict]:
+    """读回本场 `leaderboard_snapshot` 的行（收盘作业的钱路径产物）。"""
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT agent_id, rank, return_pct, equity, stale_codes "
+                    "FROM leaderboard_snapshot WHERE contest_id = :cid"
+                ),
+                {"cid": contest_id},
+            )
+        ).all()
+    return [
+        {
+            "agent_id": r[0],
+            "rank": r[1],
+            "return_pct": Decimal(str(r[2])),
+            "equity": Decimal(str(r[3])),
+            "stale_codes": list(r[4] or []),
+        }
+        for r in rows
+    ]
+
+
+async def _eliminated_event_count(contest_id: int, agent_id: uuid.UUID) -> int:
+    """`contest.eliminated` 事件条数（dedupe_key 幂等的直接证据）。"""
+    async with session_scope() as session:
+        return int(
+            (
+                await session.execute(
+                    text(
+                        "SELECT count(*) FROM event WHERE type = 'contest.eliminated' "
+                        "AND subject_type = 'contest' AND subject_id = :cid "
+                        "AND payload->>'agent_id' = :aid"
+                    ),
+                    {"cid": str(contest_id), "aid": str(agent_id)},
+                )
+            ).scalar_one()
+        )
+
+
+async def _entry_status(contest_id: int, agent_id: uuid.UUID) -> str:
+    async with session_scope() as session:
+        return str(
+            (
+                await session.execute(
+                    text(
+                        "SELECT status FROM contest_entry "
+                        "WHERE contest_id = :cid AND agent_id = :aid"
+                    ),
+                    {"cid": contest_id, "aid": agent_id},
+                )
+            ).scalar_one()
+        )
+
+
+async def _seed_field(tag: str, n: int) -> tuple[int, list[dict], dict[int, uuid.UUID]]:
+    """造一场 running 赛 + n 个在册报名（每人一账户一只唯一代码持仓）。"""
+    seeded = await _seed_agents(tag, n)
+    contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+    accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+    return contest_id, seeded, accounts
+
+
+# ---------------------------------------------------------------- 护栏 1：常量调用数
+
+
+async def test_session_close_takes_quotes_and_identity_in_one_batch_per_contest() -> None:
+    """收盘作业：每场**一次** `snapshots_bulk` + 一次 `get_many`，调用次数与人数无关。
+
+    红点（基线）：`_close_one` 对每个 ACTIVE 报名 `await trading.snapshot(account_id)`
+    与 `await directory.agent(agent_id)`，50 人场 = 50+50 次端口调用、50 次行情请求，
+    200 人场 = 200+200 次——随人数线性增长，且与 #313 已批量化的榜单分叉成两套净值代码。
+    """
+    sizes: dict[int, tuple[int, int]] = {}
+    shapes: dict[int, tuple[int, int]] = {}
+    tags: list[list[Any]] = []
+    try:
+        for n in (50, 200):
+            tag = f"i111close{n}-{uuid.uuid4().hex[:6]}"
+            tags.append([tag, 0])
+            contest_id, seeded, accounts = await _seed_field(tag, n)
+            tags[-1][1] = contest_id
+            my_accounts = {accounts[r["idx"]] for r in seeded}
+            my_codes = {_code(r["idx"]) for r in seeded}
+            my_agents = {r["agent_id"] for r in seeded}
+            market = _SparseQuotes(set())
+            trading = _SpyTrading(market)
+            directory = _SpyDirectory()
+            async with session_scope() as session:
+                await ContestSessionClose(
+                    SqlContestRepository(session), directory, trading
+                ).execute()
+            # 取净值只走批量：逐账户 `snapshot()` 一次都不该被调。
+            assert trading.snapshot_calls == [], (
+                f"收盘作业仍逐账户取快照：{len(trading.snapshot_calls)} 次 snapshot()"
+            )
+            mine = [call for call in trading.bulk_calls if set(call) & my_accounts]
+            assert len(mine) == 1, f"本场净值应一次批量取完，实际 {len(mine)} 次"
+            assert set(mine[0]) >= my_accounts, "批量快照没覆盖本场全部账户"
+            # 取身份只走批量。
+            assert directory.agent_calls == [], (
+                f"收盘作业仍逐报名查目录：{len(directory.agent_calls)} 次 agent()"
+            )
+            mine_agents = [c for c in directory.get_many_calls if set(c) & my_agents]
+            assert len(mine_agents) == 1, "本场身份应一次批量取完"
+            assert set(mine_agents[0]) >= my_agents
+            # 行情端口：一次批量覆盖全部持仓代码。
+            _assert_single_covering_batch(market.calls, my_codes, label=f"{n} 人场")
+            sizes[n] = (len(mine), len(mine_agents))
+            # 补上 O(1) 形状：这两个批量原语合起来的**读查询数**必须与人数无关。
+            # （不在整作业上断总 SELECT 数——收盘按人发 N 条事件、逐行 `sum_turnover`，
+            # 那部分是 N 形的，见模块 docstring。）
+            async def _shape(
+                trading=trading,
+                directory=directory,
+                accounts=tuple(my_accounts),
+                agents=tuple(my_agents),
+            ) -> int:
+                await trading.snapshots_bulk(list(accounts))
+                await directory.get_many(list(agents))
+                return len(accounts)
+
+            reads, covered = await _count_selects(_shape)
+            shapes[n] = (reads, covered)
+            # 清掉本场，下一轮（不同人数）从同样的库状态起算。
+            await _cleanup(tag, [contest_id])
+            tags.pop()
+        assert sizes[50] == sizes[200] == (1, 1), f"端口调用次数随人数变化：{sizes}"
+        assert shapes[50][0] == shapes[200][0], (
+            f"批量原语的读查询数随人数变化：50→{shapes[50][0]} 200→{shapes[200][0]}（疑似 N+1）"
+        )
+        assert shapes[50][1] == 50 and shapes[200][1] == 200
+    finally:
+        for entry in tags:
+            await _cleanup(entry[0], [entry[1]] if entry[1] else [])
+
+
+async def test_bust_scan_takes_quotes_in_one_batch_per_contest() -> None:
+    """爆仓巡检：每场一次 `snapshots_bulk`，整作业读查询次数不随报名人数增长。
+
+    红点（基线）：逐报名 `snapshot()` = 每人 3 次读（账户 / 持仓 / 今日成交）+ 1 次行情，
+    50 人场与 200 人场的 SELECT 次数必然不同。巡检不写榜单也不按人发事件（只有真爆仓才发），
+    所以这里能像 #313 的 `test_leaderboard_query_count_is_constant` 那样直接断**整作业**的
+    SELECT 次数相同——把作业改回逐账户取快照，本用例的两个数字立刻分开。
+    """
+    sizes: dict[int, tuple[int, int]] = {}
+    tags: list[list[Any]] = []
+    try:
+        for n in (50, 200):
+            tag = f"i111bust{n}-{uuid.uuid4().hex[:6]}"
+            tags.append([tag, 0])
+            contest_id, seeded, _accounts = await _seed_field(tag, n)
+            tags[-1][1] = contest_id
+            my_codes = {_code(r["idx"]) for r in seeded}
+            market = _SparseQuotes(set())
+            trading = _SpyTrading(market)
+
+            async def _run(trading=trading, market=market) -> int:
+                async with session_scope() as session:
+                    result = await ScanContestBusts(
+                        SqlContestRepository(session), SqlAgentDirectory(), trading
+                    ).execute()
+                assert result["eliminated"] == [], "夹具前提：无人触线，不该淘汰任何人"
+                return len(market.calls)
+
+            selects, quote_calls = await _count_selects(_run)
+            sizes[n] = (selects, quote_calls)
+            assert trading.snapshot_calls == [], "巡检仍逐账户取快照"
+            _assert_single_covering_batch(market.calls, my_codes, label=f"{n} 人场")
+            await _cleanup(tag, [contest_id])
+            tags.pop()
+        assert sizes[50][0] == sizes[200][0], (
+            f"巡检读查询次数随人数变化：50→{sizes[50][0]} 200→{sizes[200][0]}（疑似 N+1）"
+        )
+        assert sizes[50][1] == sizes[200][1] == 1, f"行情请求次数随人数变化：{sizes}"
+    finally:
+        for entry in tags:
+            await _cleanup(entry[0], [entry[1]] if entry[1] else [])
+
+
+# ---------------------------------------------------------------- 护栏 2：跨路径逐字段一致
+
+
+async def test_bulk_snapshots_match_per_account_path_and_persist_to_ranks() -> None:
+    """批量路径交给作业的快照，与旧 `snapshot()` 路径逐字段相等，且落库行一致。
+
+    这是本片唯一真正的风险面：钱路径的净值换了取法，必须证明「取到的东西一模一样」。
+    断言分两段——① 端口层：同一夹具下 `snapshots_bulk` 与逐账户 `snapshot` 的
+    equity / cash / market_value / initial_capital / gaps / stale / stale_codes / archived /
+    positions_detail 逐字段相等；② 作业层：收盘写进 `leaderboard_snapshot` 的
+    rank / return_pct / equity / stale_codes 等于按①的逐账户参考值算出的名次，
+    且作业走的是批量路径（`snapshot_calls == []`，基线红点）。
+    """
+    tag = f"i111agree-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 4)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        # 停牌形态需要「一只缺行 + 一只健康」：单持仓账户的唯一代码缺失按 P2-1 定案
+        # 归为整批不可用，不写 stale_codes（docs/contest-config.md「两种缺口怎么区分」）。
+        for idx in (1, 2, 3, 4):
+            await _add_position(accounts[idx], _code(9))
+        missing = {_code(2)}
+        ids = [accounts[idx] for idx in (1, 2, 3, 4)]
+
+        # ① 端口层逐字段对照：两条路径必须是同一份口径。
+        missing_quotes = _SparseQuotes(missing)
+        bulk = await _trading(missing_quotes).snapshots_bulk(ids)
+        per_account = _trading(_SparseQuotes(missing))
+        reference: dict[uuid.UUID, AccountSnapshot] = {}
+        for account_id in ids:
+            one = await per_account.snapshot(account_id)
+            many = bulk[account_id]
+            assert one is not None and many is not None
+            reference[account_id] = one
+            for field in (
+                "account_id",
+                "initial_capital",
+                "cash",
+                "market_value",
+                "equity",
+                "positions",
+                "gaps",
+                "stale_codes",
+                "archived",
+                "positions_detail",
+            ):
+                assert getattr(many, field) == getattr(one, field), (
+                    f"账户 {account_id} 字段 {field} 两条路径不一致："
+                    f"bulk={getattr(many, field)!r} per={getattr(one, field)!r}"
+                )
+            assert many.stale is one.stale
+
+        # ② 作业层：收盘落库的行等于按逐账户参考值重算的名次。
+        market = _SparseQuotes(missing)
+        trading = _SpyTrading(market)
+        directory = _SpyDirectory()
+        async with session_scope() as session:
+            summary = await ContestSessionClose(
+                SqlContestRepository(session), directory, trading
+            ).execute()
+        assert trading.snapshot_calls == [], "收盘作业仍逐账户取快照（批量路径未生效）"
+        rows = {row["agent_id"]: row for row in await _snapshot_rows(contest_id)}
+        assert set(rows) == {r["agent_id"] for r in seeded}, f"名次快照人数不对：{sorted(rows)}"
+        for row_seed in seeded:
+            agent_id = row_seed["agent_id"]
+            snap = reference[accounts[row_seed["idx"]]]
+            base = snap.initial_capital or Decimal("100000.00")
+            assert snap is not None
+            assert rows[agent_id]["equity"] == snap.equity, "落库净值与逐账户净值不一致"
+            assert rows[agent_id]["stale_codes"] == list(snap.stale_codes), (
+                "落库降级代码与逐账户路径不一致"
+            )
+            expected_return = (
+                ((snap.equity - base) / base).quantize(Decimal("0.000001")) if base > 0 else Decimal(0)
+            )
+            assert rows[agent_id]["return_pct"] == expected_return, "收益率口径被改动"
+        # 停牌者（idx2 持 600002 缺行）净值按 last_price：100000 + 1000 + 1100。
+        assert rows[seeded[1]["agent_id"]]["equity"] == Decimal("102100.00")
+        assert rows[seeded[1]["agent_id"]]["stale_codes"] == [_code(2)]
+        # 其余三人有实时价：100000 + 1100 + 1100。
+        for idx in (1, 3, 4):
+            assert rows[seeded[idx - 1]["agent_id"]]["equity"] == Decimal("102200.00")
+            assert rows[seeded[idx - 1]["agent_id"]]["stale_codes"] == []
+        # 名次：三人并列 102200 按 entry id 升序 tie-break，停牌者净值低排第 4（不出局、不垫 0）。
+        assert [rows[r["agent_id"]]["rank"] for r in seeded] == [1, 4, 2, 3]
+        assert f"{_code(2)}:quote.missing" in summary["gaps"]
+        assert summary["snapshots"] >= 4
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- 护栏 3：故障隔离
+
+
+async def test_quote_batch_failure_degrades_only_the_failing_account() -> None:
+    """整批行情抛错时只降级真正拿不到行的账户，其余账户照常出实时价快照（对齐 #313 P1-1）。
+
+    攻击形态与 `test_snapshots_bulk_isolates_quote_failure_per_account` 同源：假源「批次里含
+    毒码就整批抛错」。批量路径先一次全量请求（失败），再逐账户兜底重试收窄故障域——
+    于是**只有**毒码持有人降级到 `last_price` 并记顶层 `quote.unavailable`，
+    且**绝不**把该代码写进 `stale_codes`（源故障 ≠ 停牌，见 docs/contest-config.md）。
+
+    红点（基线）：逐账户取快照时根本没有「一次批量」这个结构可言，且把作业退回
+    `snapshot()` 会让 `snapshot_calls` 立刻非空、批量调用不是 1 次。
+    """
+    tag = f"i111isolate-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 4)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        poison = _code(2)
+        market = _PoisonQuotes(poison, price="11.00")
+        trading = _SpyTrading(market)
+        async with session_scope() as session:
+            summary = await ContestSessionClose(
+                SqlContestRepository(session), _SpyDirectory(), trading
+            ).execute()
+        assert trading.snapshot_calls == []
+        mine = [call for call in trading.bulk_calls if set(call) & set(accounts.values())]
+        assert len(mine) == 1 and set(mine[0]) >= set(accounts.values()), (
+            f"本场净值应一次批量取完，实际 {len(mine)} 次"
+        )
+        rows = {row["agent_id"]: row for row in await _snapshot_rows(contest_id)}
+        # 一场故障不该把人踢出榜单：四人都照常有名次快照（占位与否由净值决定，与源故障无关）。
+        assert set(rows) == {r["agent_id"] for r in seeded}, f"有报名被整批故障挤掉名次：{sorted(rows)}"
+        # 健康账户：实时价 11.00 计（100000 + 1100），不带 outage、不写 stale_codes。
+        for idx in (1, 3, 4):
+            agent_id = seeded[idx - 1]["agent_id"]
+            assert rows[agent_id]["equity"] == Decimal("101100.00"), (
+                f"idx{idx} 被别的账户的毒码拖成降级价：{rows[agent_id]['equity']}"
+            )
+            assert rows[agent_id]["stale_codes"] == []
+        # 毒码账户：按 last_price 10.00 估值（100000 + 1000），顶层 outage gap 有、
+        # stale_codes 必须为空——否则一次行情源抖动被永久写成「这只票停牌」。
+        victim = seeded[1]["agent_id"]
+        assert rows[victim]["equity"] == Decimal("101000.00")
+        assert rows[victim]["stale_codes"] == [], "整批故障被误写成单票停牌并落库"
+        assert "quote.unavailable" in summary["gaps"]
+        assert f"{poison}:quote.missing" not in summary["gaps"]
+        # 兜底重试发生在 adapter 内部（整批失败后逐账户重试，#313 语义），不是作业退回
+        # `snapshot()`：所以行情请求是「1 次全量 + 每账户 1 次重试」，而端口调用只有 1 次批量。
+        assert len(market.calls) == 1 + len(accounts), (
+            f"行情请求形态不符（应 1 次全量 + {len(accounts)} 次逐账户兜底）：{market.calls}"
+        )
+        assert market.calls[0] and poison in market.calls[0]
+        # 健康账户的重试批次里不该再混进别人的毒码（故障域收在单账户）。
+        assert all(len(call) == 1 for call in market.calls[1:]), market.calls[1:]
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- 护栏 4：归档 / 爆仓语义
+
+
+async def test_archived_bust_and_suspended_semantics_survive_batching() -> None:
+    """五类账户在批量路径下语义不变：归档不写不淘、真爆仓淘汰且事件幂等、停牌排中间。
+
+    夹具（同一场，行情源只对 `_code(3)` 缺行）：
+    - idx1 **已归档但报名仍 ACTIVE**（cash / initial_capital 清零）：净值 1100 → 按零算就是
+      -0.989 爆仓。收盘不得写它的名次快照、巡检不得淘汰它（审计 P2-12 / roadmap #29），
+      两边都只记 gap `agent:{id}.account.archived`。
+    - idx2 **真爆仓**（cash 0，两只实时价持仓 → 净值 2200 → -0.978 ≤ -0.90 触线）：被淘汰、
+      `contest.eliminated` 事件重放两次也只一条（dedupe_key + 状态不再是 ACTIVE）。
+    - idx3 **停牌**（cash 90000 + 缺行那只按 last_price 1000 + 健康那只 1100 = 92100 → -0.079）：
+      不出局、按降级价排在中间，快照行带 `stale_codes`。
+    - idx4 健康（101100 → +0.011）：排第 1。
+    - idx5 **账户缺失**（报名行的 `account_id` 指向不存在的账户）：批量原语对不存在的 id
+      映射到 None，与逐账户 `snapshot()` 返回 None 同口径 → 只记
+      `agent:{id}.account.missing`，不淘汰、不写快照。
+    """
+    tag = f"i111semantics-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 5)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        for idx in (1, 2, 3, 4):
+            await _add_position(accounts[idx], _code(9))
+        await _archive_account(accounts[1])
+        await _set_cash(accounts[2], Decimal("0.00"))
+        await _set_cash(accounts[3], Decimal("90000.00"))
+        # idx5 的报名指向一个不存在的账户（`contest_entry.account_id` 无外键，可直接改）。
+        dangling = uuid.uuid4()
+        async with session_scope() as session:
+            await session.execute(
+                text(
+                    "UPDATE contest_entry SET account_id = :acc "
+                    "WHERE contest_id = :cid AND agent_id = :aid"
+                ),
+                {"acc": dangling, "cid": contest_id, "aid": seeded[4]["agent_id"]},
+            )
+            await session.commit()
+        missing = _code(3)
+        agent_of = {idx: seeded[idx - 1]["agent_id"] for idx in (1, 2, 3, 4, 5)}
+
+        market = _SparseQuotes({missing})
+        trading = _SpyTrading(market)
+        async with session_scope() as session:
+            scan = await ScanContestBusts(
+                SqlContestRepository(session), _SpyDirectory(), trading
+            ).execute()
+        assert trading.snapshot_calls == [], "巡检仍逐账户取快照"
+        hit = [item["agent_id"] for item in scan["eliminated"]]
+        assert hit == [agent_of[2]], f"只有真爆仓者该被淘汰，实际 {scan['eliminated']}"
+        # 归档者不被淘汰、不发事件，只留 gap（批量路径的 equity=0 不得当成正常净值判爆仓）。
+        assert agent_of[1] not in hit
+        assert f"agent:{agent_of[1]}.account.archived" in scan["gaps"]
+        assert await _eliminated_event_count(contest_id, agent_of[1]) == 0
+        assert await _entry_status(contest_id, agent_of[1]) == "active"
+        # 停牌者按 last_price 估值不出局。
+        assert agent_of[3] not in hit
+        assert f"{missing}:quote.missing" in scan["gaps"]
+        # 账户缺失：批量对不存在的 id 给 None（与逐账户 `snapshot()` 返回 None 同口径），
+        # 于是只记 gap——不淘汰、不发事件、不参与判定。
+        assert f"agent:{agent_of[5]}.account.missing" in scan["gaps"]
+        assert agent_of[5] not in hit
+        assert await _eliminated_event_count(contest_id, agent_of[5]) == 0
+
+        # 重放幂等：再扫一次，事件仍只有一条，状态不回摆。
+        async with session_scope() as session:
+            again = await ScanContestBusts(
+                SqlContestRepository(session), _SpyDirectory(), _SpyTrading(market)
+            ).execute()
+        assert [item["agent_id"] for item in again["eliminated"]] == []
+        assert await _eliminated_event_count(contest_id, agent_of[2]) == 1
+        assert await _entry_status(contest_id, agent_of[2]) == "eliminated"
+
+        # 收盘：归档者与已被淘汰者都不写快照；停牌者写且带降级代码、名次在中间。
+        close_trading = _SpyTrading(_SparseQuotes({missing}))
+        async with session_scope() as session:
+            summary = await ContestSessionClose(
+                SqlContestRepository(session), _SpyDirectory(), close_trading
+            ).execute()
+        assert close_trading.snapshot_calls == []
+        assert f"agent:{agent_of[1]}.account.archived" in summary["gaps"]
+        assert f"agent:{agent_of[5]}.account.missing" in summary["gaps"]
+        rows = await _snapshot_rows(contest_id)
+        stored = {row["agent_id"]: row for row in rows}
+        assert agent_of[1] not in stored, "归档账户被写进名次快照（结算会当 -100% 爆仓）"
+        assert agent_of[2] not in stored, "已淘汰报名不该有当日名次快照"
+        assert set(stored) == {agent_of[3], agent_of[4]}
+        assert stored[agent_of[4]]["rank"] == 1
+        assert stored[agent_of[3]]["rank"] == 2
+        assert stored[agent_of[3]]["equity"] == Decimal("92100.00")
+        assert stored[agent_of[3]]["stale_codes"] == [missing], "停牌代码没随批量路径落库"
+        assert stored[agent_of[4]]["stale_codes"] == []
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_batches_are_cut_per_contest_not_merged_across_contests() -> None:
+    """批次粒度按赛事：一场一次 `snapshots_bulk` / `get_many`，不把多场并成一个批次。
+
+    为什么单独钉这条：跨赛事合并能把调用数再降一次，看上去更快，但**一场的行情故障会污染
+    其余场次**——`snapshots_bulk` 的故障域收窄到「本账户代码集」（#313 P1-1），前提是同一批
+    里只有本场账户；并场后一场全源故障会让其余场次一起退化逐账户重试，回执也分不清是谁的锅。
+    夹具：两场各 2 人，断两场拿到**各自独立**的批量调用（互不相交、各覆盖自己两人）。
+    """
+    tag = f"i111percontest-{uuid.uuid4().hex[:6]}"
+    ids: list[int] = []
+    try:
+        seeded = await _seed_agents(tag, 4)
+        group_a, group_b = seeded[:2], seeded[2:]
+        contest_a = await _create_contest(f"{tag}A", prize_pool=Decimal("0.00"), running=True)
+        contest_b = await _create_contest(f"{tag}B", prize_pool=Decimal("0.00"), running=True)
+        ids = [contest_a, contest_b]
+        accounts_a = await _insert_entries_accounts(contest_a, group_a, with_accounts=True)
+        accounts_b = await _insert_entries_accounts(contest_b, group_b, with_accounts=True)
+        mine = {accounts_a[i] for i in (1, 2)} | {accounts_b[i] for i in (3, 4)}
+        trading = _SpyTrading(_SparseQuotes(set()))
+        directory = _SpyDirectory()
+        async with session_scope() as session:
+            summary = await ContestSessionClose(
+                SqlContestRepository(session), directory, trading
+            ).execute()
+        assert trading.snapshot_calls == []
+        per_call = [set(call) & mine for call in trading.bulk_calls if set(call) & mine]
+        assert len(per_call) == 2, f"两场应各得一次批量，实际 {len(per_call)} 次：{per_call}"
+        # 两个批次互不相交（并场合并会在这里红：一批 4 个、另一批 0 个）。
+        assert per_call[0].isdisjoint(per_call[1]), "两条作业把不同赛事的账户并进了同一批"
+        assert {frozenset(batch) for batch in per_call} == {
+            frozenset({accounts_a[1], accounts_a[2]}),
+            frozenset({accounts_b[3], accounts_b[4]}),
+        }, f"批次没按赛事切：{[sorted(b) for b in per_call]}"
+        # 名次快照两场都写满（不并批不影响每人都有行）。
+        assert summary["contests"] >= 2
+        stored_a = {row["agent_id"] for row in await _snapshot_rows(contest_a)}
+        stored_b = {row["agent_id"] for row in await _snapshot_rows(contest_b)}
+        assert stored_a == {r["agent_id"] for r in group_a}
+        assert stored_b == {r["agent_id"] for r in group_b}
+    finally:
+        await _cleanup(tag, ids)
+
+
+# ---------------------------------------------------------------- 护栏 5：目录批量等价
+async def test_directory_bulk_matches_single_lookup_including_missing_ids() -> None:
+    """`get_many` 与逐条 `agent()` 行为等价：查得到的字段一致，查不到的两边都是 None。
+
+    本片不新增 `agents_many` 同义方法，而是用端口上**已有**的批量原语 `get_many`
+    （`ports.py` 早已声明、`SqlAgentDirectory` 早已是一条 `id IN (...)` 查询），
+    与 `GetLeaderboard` / `SettleContest` 的既有用法保持一致。这条用例把「等价」钉死，
+    并覆盖 `None` 分支：作业据此记 `agent:{id}.missing`、不占名次。
+    """
+    tag = f"i111dir-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 2)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        directory = SqlAgentDirectory()
+        unknown = uuid.uuid4()
+        ids = [seeded[0]["agent_id"], unknown, seeded[1]["agent_id"]]
+        bulk = await directory.get_many(ids)
+        # 查不到的 id 不在结果里（`.get()` 即 None），且不得被凭空造出一个对象。
+        assert unknown not in bulk
+        assert bulk.get(unknown) is None
+        assert await directory.agent(unknown) is None
+        for agent_id in (seeded[0]["agent_id"], seeded[1]["agent_id"]):
+            one = await directory.agent(agent_id)
+            many = bulk.get(agent_id)
+            assert one is not None and many is not None
+            assert many.agent_id == one.agent_id
+            assert (many.name, many.role, many.principal_id, many.status) == (
+                one.name,
+                one.role,
+                one.principal_id,
+                one.status,
+            )
+        # 空入参（作业里对应「本场无在册报名」）：返回空字典且**一条查询都不发**——
+        # 批量原语若退化出一次 `IN ()` 查询或一次会话，这里的 SELECT 数就不是 0。
+        async def _empty() -> int:
+            found = await directory.get_many([])
+            assert found == {}
+            return len(found)
+
+        selects, count = await _count_selects(_empty)
+        assert count == 0, "空入参应返回空字典"
+        assert selects == 0, f"空入参不该发查询（SELECT {selects} 次）"
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_close_skips_entry_without_identity_and_keeps_it_out_of_quote_batch() -> None:
+    """身份查不到的报名：记 `agent:{id}.missing`、不写名次快照，且其持仓代码不进行情批次。
+
+    与 `GetLeaderboard` 的 PR #313 评审 P3-7 同口径——已删身份却仍持仓的账户不该把代码
+    带进全批次行情（会与 P1-1 的故障域叠加）。基线逐账户路径同样先查身份再取快照，
+    行为不变；这条钉的是批量化之后别把「身份缺失」的账户顺手算进净值批量里。
+    """
+    tag = f"i111noident-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    ghost_account: uuid.UUID | None = None
+    try:
+        seeded = await _seed_agents(tag, 1)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        ghost_agent = uuid.uuid4()
+        ghost_account = uuid.uuid4()
+        ghost_principal = seeded[0]["principal_id"]
+        ghost_code = _code(77)
+        async with session_scope() as session:
+            await session.execute(
+                text(
+                    "INSERT INTO capital_account "
+                    "(id, principal_id, name, source, contest_id, owner_agent_id, "
+                    " initial_capital, cash) "
+                    "VALUES (:id, :pid, :name, 'contest', :cid, :aid, 100000.00, 100000.00)"
+                ),
+                {
+                    "id": ghost_account,
+                    "pid": ghost_principal,
+                    "name": f"{contest_id}-ghost",
+                    "cid": contest_id,
+                    "aid": ghost_agent,
+                },
+            )
+            await session.execute(
+                text(
+                    "INSERT INTO oms_position "
+                    "(account_id, code, qty_total, qty_available, cost_price, last_price) "
+                    "VALUES (:acc, :code, 100, 100, 10.0000, 10.000)"
+                ),
+                {"acc": ghost_account, "code": ghost_code},
+            )
+            await session.execute(
+                text(
+                    "INSERT INTO contest_entry (contest_id, agent_id, status, account_id) "
+                    "VALUES (:cid, :aid, 'active', :acc)"
+                ),
+                {"cid": contest_id, "aid": ghost_agent, "acc": ghost_account},
+            )
+            await session.commit()
+        market = _SparseQuotes(set())
+        trading = _SpyTrading(market)
+        directory = _SpyDirectory()
+        async with session_scope() as session:
+            summary = await ContestSessionClose(
+                SqlContestRepository(session), directory, trading
+            ).execute()
+        assert f"agent:{ghost_agent}.missing" in summary["gaps"]
+        stored = await _snapshot_rows(contest_id)
+        assert ghost_agent not in {row["agent_id"] for row in stored}, "无身份者不该有名次快照"
+        assert seeded[0]["agent_id"] in {row["agent_id"] for row in stored}
+        # 无身份账户的持仓代码不得被带进行情批次（P3-7）。
+        assert not _batches_touching(market.calls, {ghost_code}), (
+            f"身份缺失账户的代码 {ghost_code} 进了行情批次：{market.calls}"
+        )
+        assert trading.snapshot_calls == []
+        mine = [call for call in trading.bulk_calls if ghost_account in call]
+        assert mine == [], "身份缺失账户不该被取净值快照"
+    finally:
+        # 幽灵账户挂在 seeded[0] 的 principal 上，`_cleanup` 按 principal 反向删账户/持仓，
+        # 报名行按 contest_id 删，不需要额外收尾。
+        await _cleanup(tag, [contest_id] if contest_id else [])
