@@ -30,6 +30,10 @@ marketdata/
 ```
 
 **依赖单向**：`api → application → domain ← infrastructure`。`domain` 不得 import fastapi/sqlalchemy/httpx 等任何框架。
+**`application` 不得 import 别的域的 `infrastructure`**：要复用对端的取数装配，走 owner 域的
+application 公开面，或把装配上提到组合根（api 路由 / `main.py`）——见
+`.claude/skills/arena-backend/reference/layering.md`。两道守卫：`check-layering.py`（带 4 条历史
+存量白名单）与 `tests/test_layering_application_imports.py`（同一规矩的 pytest 守卫，加白名单会让它红）。
 
 ## 2. 命名规范
 

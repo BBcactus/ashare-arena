@@ -27,13 +27,13 @@ from app.agent.listener.prompt import (
     split_sections,
     wake_context,
 )
-from app.identity.application.prompt_identity import prompt_identity
-from app.identity.domain.models import AgentIdentity
-from app.identity.infrastructure.agent_environment import (
+from app.identity.application.agent_environment import (
     contest_rows,
     environment_snapshot,
     prompt_environment_signature,
 )
+from app.identity.application.prompt_identity import prompt_identity
+from app.identity.domain.models import AgentIdentity
 from app.marketdata.domain.trading_days import market_session
 from app.shared.events.infrastructure.directory import SqlRoomAudience
 from app.shared.events.infrastructure.models import RunRecord

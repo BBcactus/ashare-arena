@@ -1,7 +1,6 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.infrastructure.local_tools import is_local_tools_allowed
-from app.agent.infrastructure.web_gate import is_web_allowed
+from app.agent.application.agent_gates import is_local_tools_allowed, is_web_allowed
 from app.core.config import settings
 from app.identity.application.presence import presence_map
 from app.identity.domain.models import AgentIdentity

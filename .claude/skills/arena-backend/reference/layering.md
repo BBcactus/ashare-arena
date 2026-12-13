@@ -40,6 +40,42 @@ stmt = select(
 （Postgres/asyncpg 运行时不依赖它——不声明类型的列同样返回 Decimal/date/反序列化后的
 JSON 对象），不是运行时正确性的前提。
 
+### 要复用对端已经写好的装配：owner 域公开面，或上提到组合根
+
+对端已经有一条多表装配（唤醒行情快照、agent 环境快照、配置中心的两把总闸……），
+`table()` 投影等于把它重写一遍。这时只有两条合规走法，**都不是**在 A 域 `application`
+里 `new` B 域的仓储：
+
+```python
+# ✅ 走法 1：入口放在 owner 域的 application 层，只做再导出，实现仍只有一处
+# backend/app/agent/application/agent_gates.py
+from app.agent.infrastructure.local_tools import is_local_tools_allowed
+from app.agent.infrastructure.web_gate import is_web_allowed
+
+__all__ = ["is_local_tools_allowed", "is_web_allowed"]
+
+# 调用方（identity 的用例）依赖 agent 的公开面，不认识 agent 的 infra
+# backend/app/identity/application/prompt_identity.py
+from app.agent.application.agent_gates import is_local_tools_allowed, is_web_allowed
+```
+
+```python
+# ✅ 走法 2：装配上提到组合根（api 路由 / `main.py`），application 只收算好的数据
+# backend/app/shared/events/api/routes.py —— api 层不受 application 的依赖方向限制
+quote = await GetWakeQuoteSnapshot(SqlWakeSnapshotRepository(session), ...).execute(...)
+await freeze_prompt_claim(session, item, quote_snapshot=payload_or_none(quote))
+# `agent/application/prompt_claim.py` 里不再出现 `app.analysis.infrastructure`
+```
+
+为什么这不算「把违规挪个地方」：门禁拦的是**跨域**摸对端存储实现；
+`owner 域 application → 本域 infrastructure` 是既有常态（见上面的分层表），组合根装配
+更是它的本职。封装层必须是**再导出**而不是抄一份判定——
+`backend/tests/test_layering_application_imports.py` 用 `is` 同一性断言钉住，
+两份逻辑迟早漂移，漂移的往往是权限闸门。
+
+跨域调对端的**用例**（`app.<别域>.application.…`）不在本门禁范围：那是用例之间的编排，
+只有 `infrastructure`（表 / ORM 元数据 / 外部容器）不许跨域。
+
 ### 写：只发事件
 
 ```python
@@ -72,5 +108,9 @@ await event_bus.publish(
 
 ```bash
 python .claude/skills/arena-backend/scripts/check-layering.py
+(cd backend && python -m pytest tests/test_layering_application_imports.py -q)
 ```
-输出 `新增违规 0` + 退出码 0 才算过。
+
+脚本输出 `0 个新增违规, 4 个存量` + 退出码 0 才算过。第二道是同一规矩的 pytest 守卫
+（扫 `agent` / `identity` / `system` 三域 `application`，含动态 import），并把存量清单与
+`scripts/baseline.txt` 逐条对齐——**想靠加白名单变绿会直接把守卫写红**。

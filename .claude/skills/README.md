@@ -70,7 +70,7 @@ description: 在本仓库<做什么>时使用：<具体动作>。触发词：<�
 
 - `SKILL.md` ≤200 行；超了把细节挪进 `reference/`。
 - `reference/` 只做路由（`00-index.md` 指向 `docs/`），**能链过去的一律链过去，不复制正文**；`assets/` 放可复制模板；`scripts/` 放可执行检查，只用标准库或仓库已有依赖，Windows（Git Bash / PowerShell）也要能跑。
-- **baseline 机制**：脚本只对**新增**违规退出 1；存量写进 `scripts/baseline*.txt`。清一条要在 PR 里说明理由，别静默删。
+- **baseline 机制**：脚本只对**新增**违规退出 1；存量写进 `scripts/baseline*.txt`。清一条要在 PR 里说明理由，别静默删。分层的存量清单还被 `backend/tests/test_layering_application_imports.py` 与 `arena-backend/scripts/baseline.txt` 逐条对齐——**加白名单会把那条守卫写红**，白名单变更必须是评审可见的动作。
 - skill 只做路由与门禁，事实留在 `docs/`；**与 `docs/standards/` 冲突时以 standards 为准**。
 - skill 之间不互相复制内容；共用事实放 `docs/`，各自 `reference/00-index.md` 指过去。
 - **不要与用户级 `~/.claude/skills/ashare-arena` 同名或混用**。那是交易技能；本目录是开发技能。

@@ -18,6 +18,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.application.prompt_claim import freeze_prompt_claim
+from app.analysis.application.wake_snapshot import GetWakeQuoteSnapshot, payload_or_none
+from app.analysis.infrastructure.wake_snapshot_repository import SqlWakeSnapshotRepository
 from app.core.config import settings
 from app.identity.api.deps import (
     AgentIdentityDep,
@@ -774,9 +776,14 @@ async def claim_wakes(
             if digest is not None:
                 item["quiet_news_digest"] = digest.to_payload()
             if request.headers.get("x-arena-prompt-snapshot") == "1":
-                await freeze_prompt_claim(
-                    session, item, live_indexes=_wake_live_indexes(request)
-                )
+                # 行情快照在**这一层**装配：认领路由是这条链路的组合根，它已经握着
+                # session 与 `app.state.marketdata`。`agent/application` 只收算好的
+                # `quote_snapshot`，不再 import `analysis` 的仓储实现（分层门禁）。
+                quote = await GetWakeQuoteSnapshot(
+                    SqlWakeSnapshotRepository(session),
+                    live_indexes=_wake_live_indexes(request),
+                ).execute(agent_id=item["agent_id"])
+                await freeze_prompt_claim(session, item, quote_snapshot=payload_or_none(quote))
             items.append(item)
         await store.commit()
     # `rejected` 是加成字段（契约只加不改）：listener 只 log 一行，不当错误
