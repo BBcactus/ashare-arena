@@ -389,6 +389,11 @@ class TradingAccountPort(Protocol):
         `ScanContestBusts`（Orca 跟踪项 111——**每场一次**，不跨场合并，避免一场的行情
         故障污染其余场次）。返回的 `archived` 与逐账户路径同一次读、同一列，读路径按它
         识别「账户已归档但报名仍 ACTIVE」（P2-12），不必再查 `accounts_archived()`。
+
+        批量非空但丢了部分代码时必须先做**有界缺码补查**（PR #316 对抗评审 P2，轮次
+        上限见 adapter 的 `MAX_QUOTE_REFETCH_ROUNDS`），补完仍缺才按本端口判据分类——
+        否则被整批丢掉的账户会按 `last_price` 降级估值，钱路径结论与逐账户路径分叉。
+        实现方不得把补查放大成逐账户请求；全覆盖时不得多发请求。
         """
         ...
 

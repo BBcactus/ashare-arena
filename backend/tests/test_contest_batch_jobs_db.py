@@ -32,6 +32,12 @@
 6. 批次粒度按赛事（`test_batches_are_cut_per_contest_not_merged_across_contests`）+
    身份缺失不收进净值批次（`test_close_skips_entry_without_identity_and_keeps_it_out_of_quote_batch`，
    PR #313 评审 P3-7 同口径）。
+7. **批次相关半批丢行**（PR #316 对抗评审 P2）：上游「能拿多少拿多少」时，批量非空但某账户
+   代码整批被丢——修复前批量路径不重试、按 `last_price` 降级估值，钱路径净值/淘汰相对旧
+   逐账户路径分叉（评审实跑把一名不触线的在册选手判成爆仓）。`snapshots_bulk` 加入**有界
+   缺码补查**（至多 2 轮、每轮只按缺码整批请求一次）后，两条路径重新逐字段一致；
+   `test_batch_related_half_drop_does_not_change_money_paths` 与
+   `test_missing_code_refetch_is_bounded` 钉住这条。
 
 为什么必须真库：`snapshots_bulk` / `get_many` 是**SQL 形状**的改造（一次会话、`IN (...)` 批量、
 `market.quotes` 单次端口调用），Fake 的批量方法只是「循环调单条」，证不出调用次数与
@@ -499,6 +505,173 @@ async def test_quote_batch_failure_degrades_only_the_failing_account() -> None:
         assert market.calls[0] and poison in market.calls[0]
         # 健康账户的重试批次里不该再混进别人的毒码（故障域收在单账户）。
         assert all(len(call) == 1 for call in market.calls[1:]), market.calls[1:]
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- 护栏 8：批次相关半批丢行
+
+
+class _BatchFragileQuotes:
+    """批次相关半批丢行的行情源（PR #316 对抗评审 P2 的真实形态）。
+
+    模拟东财 `ulist` 大批请求间歇断连退化为逐只、`legacy_failover` 非空即返回：
+    **请求 ≥4 只时只回排序后的前半批，小批请求全部返回**。于是把不同账户的持仓代码
+    合并成一批请求时，后半批里的账户会被「整批丢掉」，而它们单独请求时拿得到价——
+    这正是批量合并会改变故障归属的形态。
+    """
+
+    def __init__(self, price: str = "11.00") -> None:
+        self.calls: list[list[str]] = []
+        self._price = Decimal(price)
+
+    async def quotes(self, codes: list[str]):
+        from datetime import datetime
+
+        from app.marketdata.domain.models import Quote
+
+        self.calls.append(list(codes))
+        ordered = sorted(set(codes))
+        kept = ordered if len(ordered) < 4 else ordered[: len(ordered) // 2]
+        now = datetime.now()
+        return {
+            code: Quote(
+                code=code,
+                name=code,
+                price=self._price,
+                change_pct=Decimal(0),
+                prev_close=self._price,
+                limit_up=None,
+                limit_down=None,
+                volume=0,
+                amount=Decimal(0),
+                as_of=now,
+                ingested_at=now,
+            )
+            for code in kept
+        }
+
+
+class _BatchFragileSuspended(_BatchFragileQuotes):
+    """半批丢行 + 丢掉的码**真停牌**（任何小批也拿不到）：补查必须有界、最终按 #314 分类。"""
+
+    def __init__(self, suspended: set[str], price: str = "11.00") -> None:
+        super().__init__(price=price)
+        self.suspended = set(suspended)
+
+    async def quotes(self, codes: list[str]):
+        got = await super().quotes(codes)
+        return {code: quote for code, quote in got.items() if code not in self.suspended}
+
+
+async def test_batch_related_half_drop_does_not_change_money_paths() -> None:
+    """批次相关半批丢行：批量路径的钱路径结论必须与旧逐账户 `snapshot()` 参考一致。
+
+    PR #316 对抗评审 P2 的永久复现（评审夹具 `_BatchFragileQuotes` 重建）：三户各持
+    {自有一码, 600009}，批量把 4 个代码合成一批，源只回前半批 → 600009 被丢、600003 所在户
+    整户零覆盖。修复前 `snapshots_bulk` 不做缺码补查：
+
+    - 甲/乙把被丢的 600009 读成「停牌」（`stale_codes=[600009]`，净值少 100）；
+    - 丙（cash 7999.99）零覆盖 → 按 last_price 估值 equity 9999.99 → return -0.900 越线 →
+      **巡检误淘汰**并写 `contest.eliminated`；逐账户口径 equity 10199.99 → -0.898 不触线。
+
+    修复后（有界缺码补查）两路径逐字段一致：无人被淘汰、落库净值等于逐账户参考、
+    600009 不再被误写成停牌。
+    """
+    tag = f"i316p2half-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 3)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        shared = _code(9)  # 600009：批量前半批里没有它
+        for idx in (1, 2, 3):
+            await _add_position(accounts[idx], shared)
+        # 丙的钱包钉在爆仓线边缘：last_price 估值 -0.900（触线）/ 实时价 -0.898（不触线）。
+        await _set_cash(accounts[3], Decimal("7999.99"))
+        ids = [accounts[1], accounts[2], accounts[3]]
+
+        # 参考路径（旧口径）：逐账户 snapshot() 每户只发 2 个代码的小批 → 全拿到实时价。
+        reference = {}
+        for account_id in ids:
+            reference[account_id] = await _trading(_BatchFragileQuotes()).snapshot(account_id)
+            assert reference[account_id] is not None
+        assert reference[accounts[3]].equity == Decimal("10199.99")
+        assert reference[accounts[3]].stale_codes == ()
+
+        # 巡检：修复前丙被误淘汰（return -0.900001 ≤ -0.90），修复后无人触线。
+        async with session_scope() as session:
+            scan = await ScanContestBusts(
+                SqlContestRepository(session), _SpyDirectory(), _SpyTrading(_BatchFragileQuotes())
+            ).execute()
+        my_agents = {r["agent_id"] for r in seeded}
+        hit = [item for item in scan["eliminated"] if item["agent_id"] in my_agents]
+        assert hit == [], f"批量合并改变了故障归属，误淘汰了在册选手：{hit}"
+        assert await _eliminated_event_count(contest_id, seeded[2]["agent_id"]) == 0
+        assert await _entry_status(contest_id, seeded[2]["agent_id"]) == "active"
+
+        # 收盘：落库净值/降级标记与逐账户参考逐字段一致，且没有假的缺行/故障 gap。
+        close_trading = _SpyTrading(_BatchFragileQuotes())
+        async with session_scope() as session:
+            summary = await ContestSessionClose(
+                SqlContestRepository(session), _SpyDirectory(), close_trading
+            ).execute()
+        assert close_trading.snapshot_calls == []
+        rows = {row["agent_id"]: row for row in await _snapshot_rows(contest_id)}
+        for idx in (1, 2, 3):
+            agent_id = seeded[idx - 1]["agent_id"]
+            ref = reference[accounts[idx]]
+            assert rows[agent_id]["equity"] == ref.equity, (
+                f"idx{idx} 落库净值 {rows[agent_id]['equity']} != 逐账户参考 {ref.equity}"
+            )
+            assert rows[agent_id]["stale_codes"] == list(ref.stale_codes) == []
+        assert not any(gap.endswith(f"{shared}:quote.missing") for gap in summary["gaps"]), (
+            f"被批量丢掉的代码被误写成单票停牌：{summary['gaps']}"
+        )
+        assert "quote.unavailable" not in summary["gaps"]
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_missing_code_refetch_is_bounded() -> None:
+    """缺码补查有界：补查仍拿不到（真停牌）时，总行情请求被钉在 1 + 2 轮以内。
+
+    夹具同上（半批丢行），但被丢的 {600003, 600009} 是真停牌——补查两轮仍为空。
+    断言总请求数恰为 **3**（1 次整批 + 硬上限 2 轮补查），且最终分类仍是 #314 口径：
+    部分缺价户逐票 stale、零覆盖户只顶层 outage、绝不互相串味。把补查轮次上限改大
+    （多补一轮 → 4 次）或改 0（不补查 → 1 次）都会让本用例变红。
+    """
+    tag = f"i316p2bound-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 3)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        for idx in (1, 2, 3):
+            await _add_position(accounts[idx], _code(9))
+        suspended = {_code(3), _code(9)}
+        market = _BatchFragileSuspended(suspended)
+        snaps = await _trading(market).snapshots_bulk(
+            [accounts[1], accounts[2], accounts[3]]
+        )
+        # 1 次整批（4 码回 2 码）+ 2 轮补查（缺码 2 个，每轮仍空）——硬上限，绝不再放大。
+        assert len(market.calls) == 1 + 2, f"补查轮次未被钉住：{[len(c) for c in market.calls]}"
+        assert market.calls[0] == sorted({_code(1), _code(2), _code(3), _code(9)})
+        assert all(call == [_code(3), _code(9)] for call in market.calls[1:]), (
+            f"补查应按缺码整批请求：{market.calls[1:]}"
+        )
+        # 分类沿用 #314：部分缺价（甲/乙）逐票 stale；零覆盖（丙）只顶层 outage、不写 stale_codes。
+        for idx in (1, 2):
+            snap = snaps[accounts[idx]]
+            assert snap is not None
+            assert snap.stale_codes == (_code(9),)
+            assert f"{_code(9)}:quote.missing" in snap.gaps
+            assert "quote.unavailable" not in snap.gaps
+        zero = snaps[accounts[3]]
+        assert zero is not None
+        assert "quote.unavailable" in zero.gaps
+        assert zero.stale_codes == (), "补查仍零行 = 源故障，不能写成整户停牌"
+        assert not any(":quote.missing" in gap for gap in zero.gaps)
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 

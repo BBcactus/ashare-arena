@@ -51,6 +51,15 @@ from app.trading.infrastructure.sql_repository import trading_repo_scope
 
 logger = logging.getLogger(__name__)
 
+#: 缺码补查的轮次硬上限（PR #316 对抗评审 P2）。
+#:
+#: 上游真实形态是「能拿多少拿多少」（东财 `ulist` 大批间歇断连退化为逐只、
+#: `legacy_failover` 非空即返回）：批量请求非空、但某些代码被丢掉。此时若直接按「没行情」
+#: 分类，被整批丢掉的账户会按 `last_price` 降级估值，钱路径（结算名次/奖金、爆仓淘汰）
+#: 与旧逐账户路径分叉。所以对**缺的代码**再发整批补查，仍缺最多再补一轮，然后按 #314
+#: 判据分类。上限存在的意义是有界、可观测：绝不把一次批量放大成 N 次串行。
+MAX_QUOTE_REFETCH_ROUNDS = 2
+
 
 def _fee_ledger_prefixes(dedupe_key: str) -> list[str]:
     """同一笔报名费流水的全部键形态（item 87 P1-06 的净额判定）。
@@ -806,6 +815,13 @@ class TradingAccountAdapter:
         整批抛错时**退化为逐账户请求**，只有本账户自己的代码集确实拿不到价，才把该账户
         降级到 `last_price` 并记 `quote.unavailable`——一个账户持有的毒码/停牌票不会再让
         整榜 200 人一起降级（旧逐账户路径本来就是这个爆炸半径，这里保持等价）。
+
+        **有界缺码补查（PR #316 对抗评审 P2）**：批量**非空**但丢了部分代码时（上游
+        「能拿多少拿多少」，如东财 `ulist` 大批间歇断连），对缺的代码再发整批补查，
+        至多 `MAX_QUOTE_REFETCH_ROUNDS` 轮；补完仍缺才按 #314 判据分类。没有这道补查，
+        被批量整批丢掉的账户会按 `last_price` 估值，钱路径（结算名次/奖金、爆仓淘汰）
+        与逐账户 `snapshot()` 路径分叉（评审实跑：一名不触线的在册选手被误判爆仓）。
+        请求全覆盖时**不多发任何请求**；每轮补查的请求/补回/仍缺数量落日志（有界、可观测）。
         """
         ids = list(dict.fromkeys(account_ids))
         if not ids:
@@ -828,6 +844,46 @@ class TradingAccountAdapter:
                 # 非抛错的整批空结果同样是源故障（P2-1 增量复评）：退化为逐账户请求，
                 # 把故障域收窄回单账户（#313 语义不变）。
                 bulk_failed = not bulk_quotes
+        if bulk_quotes and not bulk_failed:
+            # 有界缺码补查（PR #316 对抗评审 P2）：上游「能拿多少拿多少」时，批量可能非空
+            # 但丢掉了部分代码——不补查就会把「被批量丢掉的码」读成停牌/整户故障，钱路径
+            # 净值与淘汰相对逐账户路径分叉。只对**缺的代码**整批补查（不是逐账户小批），
+            # 轮次受 MAX_QUOTE_REFETCH_ROUNDS 硬约束；请求全覆盖时一次都不多发。
+            # 补查完仍缺的代码按 #314 判据分类：本账户零可用行 → 顶层 quote.unavailable、
+            # 绝不写 stale_codes；部分缺 → 逐票 {code}:quote.missing + stale_codes。
+            bulk_quotes = dict(bulk_quotes)
+            missing = [code for code in codes if code not in bulk_quotes]
+            for round_no in range(1, MAX_QUOTE_REFETCH_ROUNDS + 1):
+                if not missing:
+                    break
+                requested = missing
+                try:
+                    refetched = await self.market.quotes(requested)
+                except Exception:  # noqa: BLE001 - 补查失败不再降级，按已拿到的行情分类
+                    refetched = {}
+                recovered = {
+                    code: quote
+                    for code, quote in (refetched or {}).items()
+                    if code in requested
+                }
+                bulk_quotes.update(recovered)
+                missing = [code for code in requested if code not in bulk_quotes]
+                # 可观测（评审要求）：每轮补查请求了多少码、补回多少、还缺多少。
+                logger.info(
+                    "quote.refetch round=%s requested=%s recovered=%s still_missing=%s",
+                    round_no,
+                    len(requested),
+                    len(recovered),
+                    len(missing),
+                )
+            if missing:
+                # 补查到上限仍缺：真停牌形态（或源持续缺行），停手按判据分类，不再放大请求。
+                logger.warning(
+                    "quote.refetch exhausted rounds=%s still_missing=%s sample=%s",
+                    MAX_QUOTE_REFETCH_ROUNDS,
+                    len(missing),
+                    missing[:20],
+                )
         out: dict[UUID, AccountSnapshot | None] = {}
         for account_id in ids:
             account = accounts.get(account_id)
