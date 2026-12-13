@@ -242,7 +242,12 @@ class AgentDirectoryPort(Protocol):
     async def agent(self, agent_id: UUID) -> AgentBrief | None: ...
 
     async def get_many(self, agent_ids: list[UUID]) -> dict[UUID, AgentBrief]:
-        """批量取 agent 身份，避免榜单逐行查库（N+1）。"""
+        """批量取 agent 身份，避免榜单逐行查库（N+1）。
+
+        查不到的 id **不在结果里**（`.get()` 即 None），与逐条 `agent()` 返回 None 同口径——
+        两者行为等价有真库护栏。调用方：`GetLeaderboard`、`SettleContest` 发奖身份、
+        两条每日作业（`ContestSessionClose` 每场一次、Orca 跟踪项 111）。
+        """
         ...
 
 
@@ -379,6 +384,11 @@ class TradingAccountPort(Protocol):
         与账户级 `stale_codes` 一并给出，P2-15）；整批行情
         调用抛错时退化为逐账户请求，只降级本账户拿不到价的账户（故障域按账户隔离，P1-1）。
         账户不存在的 id 映射到 None，与 `snapshot()` 返回 None 一致。
+
+        调用方：`GetLeaderboard`（live 榜）、两条每日作业 `ContestSessionClose` 与
+        `ScanContestBusts`（Orca 跟踪项 111——**每场一次**，不跨场合并，避免一场的行情
+        故障污染其余场次）。返回的 `archived` 与逐账户路径同一次读、同一列，读路径按它
+        识别「账户已归档但报名仍 ACTIVE」（P2-12），不必再查 `accounts_archived()`。
         """
         ...
 
@@ -386,7 +396,9 @@ class TradingAccountPort(Protocol):
         """批量判断账户是否已归档（结算的「账户已归档但报名仍 ACTIVE」异常识别，审计 P2-10）。
 
         与 `account_archived()` 同口径（账户不存在返回 False），把结算逐报名的 N 次查询
-        压成一次。
+        压成一次。**只服务没有实时快照可读的读路径**（`SettleContest` 读冻结快照）：
+        走了 `snapshots_bulk()` 的路径直接看返回里的 `archived`（同一次读、同一列），
+        不要为同一个事实查两遍。
         """
         ...
 

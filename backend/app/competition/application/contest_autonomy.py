@@ -294,7 +294,7 @@ class ContestSessionClose:
         for entry in entries:
             if entry.account_id is not None and entry.agent_id in agents:
                 valued_accounts.append(entry.account_id)
-        snapshots = await self.trading.snapshots_bulk(valued_accounts)
+        snapshot_by_account = await self.trading.snapshots_bulk(valued_accounts)
         rows: list[dict] = []
         for entry in entries:
             agent = agents.get(entry.agent_id)
@@ -302,7 +302,9 @@ class ContestSessionClose:
                 summary["gaps"].append(f"agent:{entry.agent_id}.missing")
                 continue
             snapshot = (
-                snapshots.get(entry.account_id) if entry.account_id is not None else None
+                snapshot_by_account.get(entry.account_id)
+                if entry.account_id is not None
+                else None
             )
             if snapshot is None:
                 summary["gaps"].append(f"agent:{entry.agent_id}.account.missing")

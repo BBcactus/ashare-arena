@@ -319,15 +319,19 @@ async def test_bust_scan_takes_quotes_in_one_batch_per_contest() -> None:
             contest_id, seeded, _accounts = await _seed_field(tag, n)
             tags[-1][1] = contest_id
             my_codes = {_code(r["idx"]) for r in seeded}
+            my_agents = {r["agent_id"] for r in seeded}
             market = _SparseQuotes(set())
             trading = _SpyTrading(market)
 
-            async def _run(trading=trading, market=market) -> int:
+            async def _run(trading=trading, market=market, my_agents=my_agents) -> int:
                 async with session_scope() as session:
                     result = await ScanContestBusts(
                         SqlContestRepository(session), SqlAgentDirectory(), trading
                     ).execute()
-                assert result["eliminated"] == [], "夹具前提：无人触线，不该淘汰任何人"
+                # 巡检回执全库有效，只校验本场无人触线（别人的残留赛不归本用例管）。
+                assert [i for i in result["eliminated"] if i["agent_id"] in my_agents] == [], (
+                    "夹具前提：无人触线，不该淘汰任何人"
+                )
                 return len(market.calls)
 
             selects, quote_calls = await _count_selects(_run)
@@ -413,8 +417,8 @@ async def test_bulk_snapshots_match_per_account_path_and_persist_to_ranks() -> N
         for row_seed in seeded:
             agent_id = row_seed["agent_id"]
             snap = reference[accounts[row_seed["idx"]]]
-            base = snap.initial_capital or Decimal("100000.00")
             assert snap is not None
+            base = snap.initial_capital or Decimal("100000.00")
             assert rows[agent_id]["equity"] == snap.equity, "落库净值与逐账户净值不一致"
             assert rows[agent_id]["stale_codes"] == list(snap.stale_codes), (
                 "落库降级代码与逐账户路径不一致"
@@ -550,7 +554,10 @@ async def test_archived_bust_and_suspended_semantics_survive_batching() -> None:
                 SqlContestRepository(session), _SpyDirectory(), trading
             ).execute()
         assert trading.snapshot_calls == [], "巡检仍逐账户取快照"
-        hit = [item["agent_id"] for item in scan["eliminated"]]
+        # 巡检回执是**全库**的（扫全部 running 赛事），只截取本场 agent 的淘汰结果——
+        # 全量套件里别的用例若留下 running 赛，不能污染这里的断言。
+        my_agents = set(agent_of.values())
+        hit = [item["agent_id"] for item in scan["eliminated"] if item["agent_id"] in my_agents]
         assert hit == [agent_of[2]], f"只有真爆仓者该被淘汰，实际 {scan['eliminated']}"
         # 归档者不被淘汰、不发事件，只留 gap（批量路径的 equity=0 不得当成正常净值判爆仓）。
         assert agent_of[1] not in hit
@@ -571,7 +578,7 @@ async def test_archived_bust_and_suspended_semantics_survive_batching() -> None:
             again = await ScanContestBusts(
                 SqlContestRepository(session), _SpyDirectory(), _SpyTrading(market)
             ).execute()
-        assert [item["agent_id"] for item in again["eliminated"]] == []
+        assert [item["agent_id"] for item in again["eliminated"] if item["agent_id"] in my_agents] == []
         assert await _eliminated_event_count(contest_id, agent_of[2]) == 1
         assert await _entry_status(contest_id, agent_of[2]) == "eliminated"
 
