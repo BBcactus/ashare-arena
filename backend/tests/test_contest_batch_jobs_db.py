@@ -38,6 +38,11 @@
    缺码补查**（至多 2 轮、每轮只按缺码整批请求一次）后，两条路径重新逐字段一致；
    `test_batch_related_half_drop_does_not_change_money_paths` 与
    `test_missing_code_refetch_is_bounded` 钉住这条。
+8. **正确性评审 P3 收口**（PR #316）：跨路径比对按 `as_tuple()` **深比**（Decimal 含指数、
+   纳入 `trades` 与 `positions_detail` 每个成员，P3-2）；淘汰事件 `dedupe_key` 字面量
+   `elim:{cid}:{aid}` + 重评幂等（P3-4）；两条作业的调用经 `_ScopedContestRepository`
+   收窄到本用例赛事，形状断言不再受同库残留 running 赛影响（P3-3——全库扫描行为本身由
+   `test_competition_audit_p2b_db` 的 P2-08 用例钉住）。
 
 为什么必须真库：`snapshots_bulk` / `get_many` 是**SQL 形状**的改造（一次会话、`IN (...)` 批量、
 `market.quotes` 单次端口调用），Fake 的批量方法只是「循环调单条」，证不出调用次数与
@@ -131,6 +136,25 @@ class _SpyDirectory(SqlAgentDirectory):
         return await super().get_many(agent_ids)
 
 
+class _ScopedContestRepository(SqlContestRepository):
+    """只返回本用例造的赛事（正确性评审 P3-3）。
+
+    两条作业按设计扫**全库** running 赛；同库若残留别的用例的 running 赛，它们的行情
+    请求会混进本用例的「每场一次批量 / SELECT 次数」这类**形状**测量，造成假红（评审
+    实测残留时行情批次变成 `[6, 9, 50]`）。这里只把候选集收窄到本用例的赛事——作业、
+    adapter、真库都不变，全库扫描行为本身由 `test_competition_audit_p2b_db` 的 P2-08
+    用例钉住。
+    """
+
+    def __init__(self, session: Any, contest_ids: list[int]) -> None:
+        super().__init__(session)
+        self._scoped_ids = set(contest_ids)
+
+    async def list_unsettled_contests(self) -> list[Any]:
+        contests = await super().list_unsettled_contests()
+        return [contest for contest in contests if contest.id in self._scoped_ids]
+
+
 def _batches_touching(calls: list[list[str]], wanted: set[str]) -> list[list[str]]:
     """行情请求批次里与 `wanted` 有交集的那几批。"""
     return [call for call in calls if set(call) & wanted]
@@ -148,6 +172,55 @@ def _assert_single_covering_batch(
     assert set(hit[0]) >= wanted, (
         f"{label}：批量请求没覆盖全部持仓代码，缺 {sorted(wanted - set(hit[0]))}"
     )
+
+
+def _same_value(lhs: Any, rhs: Any) -> bool:
+    """标量深比（P3-2）：Decimal 用 `as_tuple()`（连**指数**一起比，`==` 抓不到
+    `1.0` vs `1.00`；`leaderboard_snapshot` 列精度升级后这条尤其重要）。"""
+    if isinstance(lhs, Decimal) or isinstance(rhs, Decimal):
+        return (
+            isinstance(lhs, Decimal)
+            and isinstance(rhs, Decimal)
+            and lhs.as_tuple() == rhs.as_tuple()
+        )
+    return lhs == rhs
+
+
+def _assert_snapshot_identical(
+    many: AccountSnapshot, one: AccountSnapshot, *, label: str
+) -> None:
+    """跨路径逐字段递归深比（评审 P3-2 口径）：含 `trades` 与 `positions_detail` 每个成员。
+
+    漏 `trades` 会放过「批量按错误日窗计成交笔数」；Decimal 只用 `==` 会放过指数差异
+    （`100.0` 与 `100.00` 相等但落库精度不同）。两侧必须**逐位**一致。
+    """
+    for field in (
+        "account_id",
+        "initial_capital",
+        "cash",
+        "market_value",
+        "equity",
+        "positions",
+        "trades",
+        "gaps",
+        "stale_codes",
+        "archived",
+    ):
+        lhs, rhs = getattr(many, field), getattr(one, field)
+        assert _same_value(lhs, rhs), f"{label}: 字段 {field} 两条路径不一致：bulk={lhs!r} per={rhs!r}"
+    assert many.stale is one.stale, f"{label}: stale 标记不一致"
+    assert len(many.positions_detail) == len(one.positions_detail), (
+        f"{label}: positions_detail 长度不一致："
+        f"bulk={len(many.positions_detail)} per={len(one.positions_detail)}"
+    )
+    for index, (lhs_row, rhs_row) in enumerate(
+        zip(many.positions_detail, one.positions_detail)
+    ):
+        for field in ("code", "name", "qty", "cost_price", "last_price", "market_value", "stale"):
+            a, b = getattr(lhs_row, field), getattr(rhs_row, field)
+            assert _same_value(a, b), (
+                f"{label}: positions_detail[{index}].{field} 不一致：bulk={a!r} per={b!r}"
+            )
 
 
 # ---------------------------------------------------------------- 真库小工具
@@ -211,6 +284,21 @@ async def _eliminated_event_count(contest_id: int, agent_id: uuid.UUID) -> int:
         )
 
 
+async def _eliminated_dedupe_key(contest_id: int, agent_id: uuid.UUID) -> str | None:
+    """`contest.eliminated` 事件行的 dedupe_key（字面量护栏用）。"""
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text(
+                    "SELECT dedupe_key FROM event WHERE type = 'contest.eliminated' "
+                    "AND subject_type = 'contest' AND subject_id = :cid "
+                    "AND payload->>'agent_id' = :aid"
+                ),
+                {"cid": str(contest_id), "aid": str(agent_id)},
+            )
+        ).scalar_one_or_none()
+
+
 async def _entry_status(contest_id: int, agent_id: uuid.UUID) -> str:
     async with session_scope() as session:
         return str(
@@ -261,7 +349,7 @@ async def test_session_close_takes_quotes_and_identity_in_one_batch_per_contest(
             directory = _SpyDirectory()
             async with session_scope() as session:
                 await ContestSessionClose(
-                    SqlContestRepository(session), directory, trading
+                    _ScopedContestRepository(session, [contest_id]), directory, trading
                 ).execute()
             # 取净值只走批量：逐账户 `snapshot()` 一次都不该被调。
             assert trading.snapshot_calls == [], (
@@ -329,10 +417,12 @@ async def test_bust_scan_takes_quotes_in_one_batch_per_contest() -> None:
             market = _SparseQuotes(set())
             trading = _SpyTrading(market)
 
-            async def _run(trading=trading, market=market, my_agents=my_agents) -> int:
+            async def _run(
+                trading=trading, market=market, my_agents=my_agents, contest_id=contest_id
+            ) -> int:
                 async with session_scope() as session:
                     result = await ScanContestBusts(
-                        SqlContestRepository(session), SqlAgentDirectory(), trading
+                        _ScopedContestRepository(session, [contest_id]), SqlAgentDirectory(), trading
                     ).execute()
                 # 巡检回执全库有效，只校验本场无人触线（别人的残留赛不归本用例管）。
                 assert [i for i in result["eliminated"] if i["agent_id"] in my_agents] == [], (
@@ -391,23 +481,7 @@ async def test_bulk_snapshots_match_per_account_path_and_persist_to_ranks() -> N
             many = bulk[account_id]
             assert one is not None and many is not None
             reference[account_id] = one
-            for field in (
-                "account_id",
-                "initial_capital",
-                "cash",
-                "market_value",
-                "equity",
-                "positions",
-                "gaps",
-                "stale_codes",
-                "archived",
-                "positions_detail",
-            ):
-                assert getattr(many, field) == getattr(one, field), (
-                    f"账户 {account_id} 字段 {field} 两条路径不一致："
-                    f"bulk={getattr(many, field)!r} per={getattr(one, field)!r}"
-                )
-            assert many.stale is one.stale
+            _assert_snapshot_identical(many, one, label=f"账户 {account_id}")
 
         # ② 作业层：收盘落库的行等于按逐账户参考值重算的名次。
         market = _SparseQuotes(missing)
@@ -415,7 +489,7 @@ async def test_bulk_snapshots_match_per_account_path_and_persist_to_ranks() -> N
         directory = _SpyDirectory()
         async with session_scope() as session:
             summary = await ContestSessionClose(
-                SqlContestRepository(session), directory, trading
+                _ScopedContestRepository(session, [contest_id]), directory, trading
             ).execute()
         assert trading.snapshot_calls == [], "收盘作业仍逐账户取快照（批量路径未生效）"
         rows = {row["agent_id"]: row for row in await _snapshot_rows(contest_id)}
@@ -473,7 +547,7 @@ async def test_quote_batch_failure_degrades_only_the_failing_account() -> None:
         trading = _SpyTrading(market)
         async with session_scope() as session:
             summary = await ContestSessionClose(
-                SqlContestRepository(session), _SpyDirectory(), trading
+                _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), trading
             ).execute()
         assert trading.snapshot_calls == []
         mine = [call for call in trading.bulk_calls if set(call) & set(accounts.values())]
@@ -602,7 +676,9 @@ async def test_batch_related_half_drop_does_not_change_money_paths() -> None:
         # 巡检：修复前丙被误淘汰（return -0.900001 ≤ -0.90），修复后无人触线。
         async with session_scope() as session:
             scan = await ScanContestBusts(
-                SqlContestRepository(session), _SpyDirectory(), _SpyTrading(_BatchFragileQuotes())
+                _ScopedContestRepository(session, [contest_id]),
+                _SpyDirectory(),
+                _SpyTrading(_BatchFragileQuotes()),
             ).execute()
         my_agents = {r["agent_id"] for r in seeded}
         hit = [item for item in scan["eliminated"] if item["agent_id"] in my_agents]
@@ -614,7 +690,7 @@ async def test_batch_related_half_drop_does_not_change_money_paths() -> None:
         close_trading = _SpyTrading(_BatchFragileQuotes())
         async with session_scope() as session:
             summary = await ContestSessionClose(
-                SqlContestRepository(session), _SpyDirectory(), close_trading
+                _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), close_trading
             ).execute()
         assert close_trading.snapshot_calls == []
         rows = {row["agent_id"]: row for row in await _snapshot_rows(contest_id)}
@@ -724,7 +800,7 @@ async def test_archived_bust_and_suspended_semantics_survive_batching() -> None:
         trading = _SpyTrading(market)
         async with session_scope() as session:
             scan = await ScanContestBusts(
-                SqlContestRepository(session), _SpyDirectory(), trading
+                _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), trading
             ).execute()
         assert trading.snapshot_calls == [], "巡检仍逐账户取快照"
         # 巡检回执是**全库**的（扫全部 running 赛事），只截取本场 agent 的淘汰结果——
@@ -749,7 +825,7 @@ async def test_archived_bust_and_suspended_semantics_survive_batching() -> None:
         # 重放幂等：再扫一次，事件仍只有一条，状态不回摆。
         async with session_scope() as session:
             again = await ScanContestBusts(
-                SqlContestRepository(session), _SpyDirectory(), _SpyTrading(market)
+                _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), _SpyTrading(market)
             ).execute()
         assert [item["agent_id"] for item in again["eliminated"] if item["agent_id"] in my_agents] == []
         assert await _eliminated_event_count(contest_id, agent_of[2]) == 1
@@ -759,7 +835,7 @@ async def test_archived_bust_and_suspended_semantics_survive_batching() -> None:
         close_trading = _SpyTrading(_SparseQuotes({missing}))
         async with session_scope() as session:
             summary = await ContestSessionClose(
-                SqlContestRepository(session), _SpyDirectory(), close_trading
+                _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), close_trading
             ).execute()
         assert close_trading.snapshot_calls == []
         assert f"agent:{agent_of[1]}.account.archived" in summary["gaps"]
@@ -801,7 +877,7 @@ async def test_batches_are_cut_per_contest_not_merged_across_contests() -> None:
         directory = _SpyDirectory()
         async with session_scope() as session:
             summary = await ContestSessionClose(
-                SqlContestRepository(session), directory, trading
+                _ScopedContestRepository(session, ids), directory, trading
             ).execute()
         assert trading.snapshot_calls == []
         per_call = [set(call) & mine for call in trading.bulk_calls if set(call) & mine]
@@ -820,6 +896,71 @@ async def test_batches_are_cut_per_contest_not_merged_across_contests() -> None:
         assert stored_b == {r["agent_id"] for r in group_b}
     finally:
         await _cleanup(tag, ids)
+
+
+# ---------------------------------------------------------------- 护栏 9：淘汰事件 dedupe_key
+
+
+async def test_bust_elimination_event_dedupe_key_is_pinned() -> None:
+    """淘汰事件的 dedupe_key 字面量 + 重评幂等在本片文件里自洽（正确性评审 P3-4）。
+
+    评审的 M-g（把 `elim:{cid}:{aid}` 改成带时间戳）在本片原有护栏下全绿——重放走的是
+    「状态已 eliminated → 不再进候选」，没测到 dedupe_key 本身；字面量只被
+    `tests/test_competition.py::test_scan_marks_bust_and_emits_once` 钉住。这里补本片自己的钉：
+
+    ① 事件行 `dedupe_key == f"elim:{contest_id}:{agent_id}"`（字面量）；
+    ② 把报名状态改回 ACTIVE、重跑巡检——真爆仓会**再次**走到 `emit`，同 dedupe_key 的
+       第二次投递必须被事件表幂等挡住（条数仍 1、key 不变）。改 dedupe_key 字面量或去掉
+       幂等去重，这两条至少一条转红。
+
+    注：重评时回执 `eliminated[]` 会再列一次该 agent（巡检回执是「本次扫到了谁」，
+    不是事件日志）——幂等只约束**事件表**，这是既有语义，一并钉住防误读。
+    """
+    tag = f"i316p3dedupe-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 1)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        await _set_cash(accounts[1], Decimal("0.00"))  # 0 现金 + 100 股 × 11.00 → -0.989 爆仓
+        agent_id = seeded[0]["agent_id"]
+        market = _SparseQuotes(set())
+        async with session_scope() as session:
+            first = await ScanContestBusts(
+                _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), _SpyTrading(market)
+            ).execute()
+        assert [i["agent_id"] for i in first["eliminated"] if i["agent_id"] == agent_id] == [agent_id]
+        pinned = f"elim:{contest_id}:{agent_id}"
+        assert await _eliminated_dedupe_key(contest_id, agent_id) == pinned, (
+            "淘汰事件的 dedupe_key 字面量变了（下游按它去重/对账）"
+        )
+        assert await _eliminated_event_count(contest_id, agent_id) == 1
+
+        # 重评：状态改回 ACTIVE，让同一人再次走到 emit——幂等必须由 dedupe_key 兜住，
+        # 而不是靠「状态已淘汰所以跳过」。
+        async with session_scope() as session:
+            await session.execute(
+                text(
+                    "UPDATE contest_entry SET status = 'active', eliminated_at = NULL, reason = '' "
+                    "WHERE contest_id = :cid AND agent_id = :aid"
+                ),
+                {"cid": contest_id, "aid": agent_id},
+            )
+            await session.commit()
+        async with session_scope() as session:
+            second = await ScanContestBusts(
+                _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), _SpyTrading(market)
+            ).execute()
+        assert [i["agent_id"] for i in second["eliminated"] if i["agent_id"] == agent_id] == [
+            agent_id
+        ], "夹具前提：重评时该 agent 应再次被判爆仓（才会真正触发第二次 emit）"
+        assert await _eliminated_event_count(contest_id, agent_id) == 1, (
+            "同 dedupe_key 的第二次淘汰事件没被幂等挡住"
+        )
+        assert await _eliminated_dedupe_key(contest_id, agent_id) == pinned
+        assert await _entry_status(contest_id, agent_id) == "eliminated"
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
 
 
 # ---------------------------------------------------------------- 护栏 5：目录批量等价
@@ -925,7 +1066,7 @@ async def test_close_skips_entry_without_identity_and_keeps_it_out_of_quote_batc
         directory = _SpyDirectory()
         async with session_scope() as session:
             summary = await ContestSessionClose(
-                SqlContestRepository(session), directory, trading
+                _ScopedContestRepository(session, [contest_id]), directory, trading
             ).execute()
         assert f"agent:{ghost_agent}.missing" in summary["gaps"]
         stored = await _snapshot_rows(contest_id)

@@ -387,8 +387,10 @@ class TradingAccountPort(Protocol):
 
         调用方：`GetLeaderboard`（live 榜）、两条每日作业 `ContestSessionClose` 与
         `ScanContestBusts`（Orca 跟踪项 111——**每场一次**，不跨场合并，避免一场的行情
-        故障污染其余场次）。返回的 `archived` 与逐账户路径同一次读、同一列，读路径按它
-        识别「账户已归档但报名仍 ACTIVE」（P2-12），不必再查 `accounts_archived()`。
+        故障污染其余场次）。返回的 `archived` 与逐账户路径读**同一条**
+        `capital_account.archived_at` 列、同一个 `Account.archived` 派生（批量路径经
+        `get_accounts_bulk`、逐账户路径经 `get_account`，两条路径各自取数、同列同派生），
+        读路径按它识别「账户已归档但报名仍 ACTIVE」（P2-12），不必再查 `accounts_archived()`。
 
         批量非空但丢了部分代码时必须先做**有界缺码补查**（PR #316 对抗评审 P2，轮次
         上限见 adapter 的 `MAX_QUOTE_REFETCH_ROUNDS`），补完仍缺才按本端口判据分类——
@@ -402,8 +404,8 @@ class TradingAccountPort(Protocol):
 
         与 `account_archived()` 同口径（账户不存在返回 False），把结算逐报名的 N 次查询
         压成一次。**只服务没有实时快照可读的读路径**（`SettleContest` 读冻结快照）：
-        走了 `snapshots_bulk()` 的路径直接看返回里的 `archived`（同一次读、同一列），
-        不要为同一个事实查两遍。
+        走了 `snapshots_bulk()` 的路径直接看返回里的 `archived`（与逐账户读同一条
+        `archived_at` 列），不要为同一个事实查两遍。
         """
         ...
 

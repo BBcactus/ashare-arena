@@ -313,9 +313,11 @@ class ContestSessionClose:
                 # 账户已归档（清零）但报名仍 ACTIVE：不能把这天写进名次快照——归档后的
                 # equity=0 会被结算当成 -100% 爆仓，给在册选手写 bust 战绩（审计 P2-12 /
                 # roadmap #29）。跳过写快照，结算侧因「无赛末快照」不排名、不写战绩。
-                # 归档判定取快照自带的 `archived`（批量与逐账户同一次 `get_accounts_bulk` 读出的
-                # 同一列），与 `GetLeaderboard` 一致；`accounts_archived()` 留给没有实时快照可读的
-                # 结算路径，不在这儿重复查一遍同一个事实。
+                # 归档判定取快照自带的 `archived`，与 `GetLeaderboard` 一致：批量路径经
+                # `get_accounts_bulk`、逐账户路径经 `get_account`，两边读的是同一条
+                # `capital_account.archived_at` 列、同一个 `Account.archived` 派生（P3-1 更正：
+                # 不是「同一次批量查询」，两条路径各自取数、同列同派生）。
+                # `accounts_archived()` 留给没有实时快照可读的结算路径，不在这儿重复查同一个事实。
                 summary["gaps"].append(f"agent:{entry.agent_id}.account.archived")
                 continue
             base = snapshot.initial_capital or contest.initial_capital

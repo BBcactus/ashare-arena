@@ -378,8 +378,10 @@ draft → published → applying → running → settling → finished → archi
   - 实时榜单（`GetLeaderboard`）、爆仓巡检（`ScanContestBusts`）、收盘名次快照
     （`ContestSessionClose`）遇到 `snapshot.archived=True` 时只记 `gap`
     `agent:{id}.account.archived`，**不按清零净值算 -100%、不判爆仓、不写名次快照**；
-    三处都从净值快照自带的 `archived` 判（逐账户与批量是同一次 `get_accounts_bulk` 读出的
-    同一列），归档判定只有一个来源；`accounts_archived()` 专供**没有实时快照可读**的结算路径；
+    三处都从净值快照自带的 `archived` 判：批量路径经 `get_accounts_bulk`、逐账户路径经
+    `get_account`，读的是同一条 `capital_account.archived_at` 列、同一个 `Account.archived`
+    派生（各自取数、同列同派生），归档判定只有一个语义来源；`accounts_archived()` 专供
+    **没有实时快照可读**的结算路径；
   - 结算（`SettleContest`）对「账户已归档但报名仍在赛」的报名**不淘汰、不发奖、不写
     `agent_record`**，只记 gap；但**保留其冻结名次占位**——按冻结快照对全部竞争报名排名，
     归档者占住档位，后面的人**不上移**（PR #312 评审 P2-2：过去整条剔除会让后面选手
