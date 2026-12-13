@@ -458,6 +458,58 @@ async def test_bulk_empty_batch_is_treated_as_outage() -> None:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
 
+async def test_bulk_nonempty_account_zero_coverage_is_outage() -> None:
+    """直钉（item 110 / 增量复评 P3-B）：批量**非空**、本账户代码集零覆盖 → outage。
+
+    新判据「在每个账户自己的代码集上算」的关键形状：`bulk_failed=False`（批量有其它
+    账户的行，不走逐账户重试），outage 只可能来自 `snapshots_bulk` 里「本账户持仓全部
+    缺席」这一条判定——此前红跑钉的是整批空/整批抛的重试路径，非空批量上这条仅靠代码
+    注释背书（评审 P3-B①）。同一次调用里放三户对照、互不串味：零覆盖户只顶层 gap 且
+    `stale_codes` 空、健康户完全正常、部分缺价户照常逐票 stale。**变异验证**：把该判定
+    退回旧判据（批量非空 = 源正常 → 逐票 stale，即给条件加 `bulk_failed and` 前缀）时
+    本用例转红。真库：走的是与排行榜同一条 `snapshots_bulk` 装配路径。
+    """
+    from tests.test_contest_stale_valuation_db import _add_position
+
+    tag = f"i110bulkk-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        _seeded, contest_id, accounts = await _seed_single_position(tag, 3)
+        # 甲（accounts[1]）持 600001+600009，两只都无行 → 本账户零覆盖；
+        # 乙（accounts[2]）持 600002，有行 → 保证批量结果非空；
+        # 丙（accounts[3]）持 600003+600010，一只有一缺失 → 部分缺价对照。
+        await _add_position(accounts[1], _code(9))
+        await _add_position(accounts[3], _code(10))
+        market = _SparseQuotes({_code(1), _code(9), _code(10)})
+        snaps = await _trading(market).snapshots_bulk(
+            [accounts[1], accounts[2], accounts[3]]
+        )
+        # 批量非空 → 没有逐账户重试：判定必然来自本账户代码集，而非空批兜底路径。
+        assert len(market.calls) == 1, f"期望恰好一次整批请求，实际 {market.calls}"
+
+        zero_cov = snaps[accounts[1]]
+        await _assert_outage_without_suspension(zero_cov)
+        assert zero_cov.equity == Decimal("102000.00")  # 两只仍按 last_price 10.00 估值
+
+        clean = snaps[accounts[2]]
+        assert clean is not None
+        assert clean.gaps == (), "同批里有价的账户不该被零覆盖户传染"
+        assert clean.stale is False and clean.stale_codes == ()
+        assert clean.equity == Decimal("101100.00")  # 600002 按实时价 11.00
+
+        partial = snaps[accounts[3]]
+        assert partial is not None
+        assert "quote.unavailable" not in partial.gaps, "部分缺价是形态 1，不是源故障"
+        assert partial.stale_codes == (_code(10),)
+        assert f"{_code(10)}:quote.missing" in partial.gaps
+        detail = {item.code: item for item in partial.positions_detail}
+        assert detail[_code(10)].stale is True
+        assert detail[_code(3)].stale is False
+        assert partial.equity == Decimal("102100.00")
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
 async def test_close_job_does_not_persist_nonthrow_empty_as_suspension() -> None:
     """收盘落库：护栏整批拒光时 `leaderboard_snapshot.stale_codes` 必须为空。
 

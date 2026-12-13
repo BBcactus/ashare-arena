@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-12
+updated: 2026-12-13
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,14 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：竞赛 item 110——P2-15 判据文档对齐三形态 + 批量零覆盖 outage 直钉用例（Orca 跟踪项 109 增量复评 P3 收口，2026-12-13）
+
+- **来源**：`/tmp/review-314-increment2.md`（PR #314 第 2 轮增量复评，base `284383e0`）两条 P3：P3-A 文档自相矛盾、P3-B① 判据关键形状缺直钉用例。**只改文档与测试，判据代码零改动**（review 已确认实现与三形态设计一致）。
+- **P3-A 文档判据对齐**：`contest-config.md`「部分缺失」第二分支「多账户批量里其它账户有价而本账户无 → 逐票 stale」是旧判据遗留措辞，与 `snapshots_bulk` 实现（本账户持仓代码全部缺席 → outage）及同段下一句「判定在每个账户自己的代码集上算」互相矛盾。把「两种缺口怎么区分」重写为**源数据三种形态 → 两类 gap**：①单票缺价 → 逐票 `{code}:quote.missing` + `stale_codes`（停牌/退市形态）；②账户零覆盖（批量整体非空、其它账户有价也不改变本账户判据）→ 只顶层 `quote.unavailable`、不写 `stale_codes`；③整批故障（抛错 / 不抛错整批空，批量路径先逐账户重试收窄故障域）→ 同 ②。人工确认流程第 1 步按三形态同步改写。
+- **P3-B① 直钉用例**：新增真库 `test_bulk_nonempty_account_zero_coverage_is_outage`（`tests/test_contest_quote_outage_db.py`）——同一次 `snapshots_bulk` 放三户对照（零覆盖 / 健康 / 部分缺价），断「批量非空 → 不走逐账户重试（端口恰 1 次调用）」「零覆盖户只顶层 gap、`stale_codes` 空、估值仍按 last_price」「健康户无 gap」「部分缺价户照常逐票 stale」。**变异验证**：把 `snapshots_bulk` 的本账户零覆盖判定退回旧判据（条件加 `bulk_failed and` 前缀，即「批量非空 = 源正常 → 逐票 stale」）→ 新用例红（`assert 'quote.unavailable' in ('600001:quote.missing', '600009:quote.missing')`），还原后绿；同文件其余 13 条在该变异下仍绿——正好证明此前没有任何用例钉住这个形状。
+- **roadmap #34 四项核对**：逐条对码确认与实际实现一致，无漂移、不改：①反向缺口（`snapshot()`/`snapshots_bulk()` 代码集判据，单持仓零覆盖 = outage，`test_single_holding_whole_empty_is_outage_tradeoff` 钉住）；②部分降级批量（部分覆盖账户仍把缺行读成停牌，根治需端口契约；`MarketDataMarketAdapter` 三条静默 `{}` 通道属实）；③榜单无查看者概念（`GetLeaderboard` 的 `others_positions_visible` 闸门对所有行一致、无 viewer 分支；owner 代码级 gap 走 `/portfolio/position`）；④已结算重放不重报（`_complete_after_settled` 回执 `paid=[]`/`eliminated=[]`；结算重放只读持久列、不重取行情）。
+- **验证**（临时库 `arena_fix110_a` 全新 `alembic upgrade head`、两个 DATABASE_URL 同指、结束 DROP、去代理）：全量 pytest **6636 passed / 70 skipped**（基线 6635 + 本片 1 条新用例，281.94s）；ruff `app tests` All checks passed；`check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261289`；check-migration 0 新增 / 1 存量；check_holidays 0 error / 1 warning（2027 预估）；changelog 单调通过。
 
 ### ✅ 已落地：PR #314 增量复评收口——整批空返回值=源故障 / 盘中代码级字段全收起 / 出口去重补全（Orca 跟踪项 109，2026-12-12）
 
