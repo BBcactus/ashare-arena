@@ -2,7 +2,7 @@
 title: 唤醒流转与会话管理
 aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
 status: implemented
-updated: 2026-12-03
+updated: 2026-12-13
 tags: [domain/agent, domain/events, doc/design]
 code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
 ---
@@ -404,10 +404,14 @@ flowchart LR
 - **池子（涨停/炸板/跌停、自选异动）**本来就取当日快照：`market_intraday` 最新一拍，
   `captured_at` 是采集时点，渲染成 `（13:26 拍）`；超过 10 分钟标 `**陈旧**`。
 - **指数**在库里的最新日线永远落后一个交易日（当天那根 15:05 后才落库）。所以认领回执
-  冻结快照时（`backend/app/agent/application/prompt_claim.py` 的 `freeze_prompt_claim`）
-  会把行情容器的 `ListIndexes.execute` 传进 `GetWakeQuoteSnapshot`，交易时段把实时报价叠到
-  指数行上——**复用 REST 层同一套链路**（`backend/app/marketdata/application/get_indexes.py`
-  的 `_needs_live` 两档会话判定 + 东财 `ulist.np` 批量请求 + 10s 缓存），不在 prompt 里另打上游。
+  冻结快照前，路由（`backend/app/shared/events/api/routes.py` 的 `claim_wakes`）会先用行情
+  容器的 `ListIndexes.execute` 跑一次 `GetWakeQuoteSnapshot`，交易时段把实时报价叠到指数行上；
+  算好的 `quote_snapshot` 才交给 `freeze_prompt_claim`
+  （`backend/app/agent/application/prompt_claim.py`）冻进信封——**复用 REST 层同一套链路**
+  （`backend/app/marketdata/application/get_indexes.py` 的 `_needs_live` 两档会话判定 +
+  东财 `ulist.np` 批量请求 + 10s 缓存），不在 prompt 里另打上游。装配放在路由而不是用例里，
+  是为了让 `agent` 的用例不认识 `analysis` 的仓储（分层门禁，见
+  `.claude/skills/arena-backend/reference/layering.md`）。
 
 三种渲染口径（`backend/app/agent/listener/prompt.py` 的 `_index_label` / `_index_item_mark`）：
 

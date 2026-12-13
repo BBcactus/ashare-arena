@@ -28,11 +28,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
-from app.analysis.application.materialize_indicators import (
-    FIRST_RUN_BACKFILL_DAYS,
-    MaterializeIndicators,
-)
-from app.analysis.infrastructure.indicator_repository import SqlIndicatorStore
 from app.core.config import Settings
 from app.marketdata.domain import index_catalog
 from app.marketdata.infrastructure.container import MarketDataContainer
@@ -325,9 +320,17 @@ class DataScheduler:
         history: TaskRunWriterPort | None = None,
         orphan_sweep_seconds: float = ORPHAN_SWEEP_SECONDS,
         weekly_retry_seconds: float | None = None,
+        materialize_indicators: Callable[[], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self._settings = settings
         self._market = market
+        #: `indicator` 作业的装配函数：由组合根（`app/main.py`）注入「开 session + 建
+        #: analysis 的仓储 + 跑 MaterializeIndicators」这一段。system 的调度器不该
+        #: import analysis 的 infrastructure（跨域摸对端仓储，分层门禁的新增违规）；
+        #: 时点、开关、task_run 记账仍在这里，只有「取数怎么装」交出去。
+        #: 没注入时作业照旧注册（后台任务页仍看得到它），一触发就抛错——
+        #: 「任务静默消失」比「任务报错」难查得多。
+        self._materialize_indicators = materialize_indicators
         self._interval = interval_seconds
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -1085,14 +1088,15 @@ class DataScheduler:
 
             首启（表里还没有当日行）自动回填 60 个交易日；表空/无 bar 时用例返回
             gap，`_needs_another_round` 不把它当成功，运维在任务页能看到。
+
+            取数由组合根注入（见 `__init__` 的 `materialize_indicators`）：本域只负责
+            「什么时候跑、跑成没跑成」，不 import `analysis` 的仓储实现。
             """
-            async with session_scope() as session:
-                result = await MaterializeIndicators(SqlIndicatorStore(session)).execute(
-                    trade_date=now_cn().date(),
-                    days=1,
-                    backfill_days=FIRST_RUN_BACKFILL_DAYS,
+            if self._materialize_indicators is None:
+                raise RuntimeError(
+                    "indicator 作业未装配：DataScheduler 需要组合根注入 materialize_indicators"
                 )
-            payload = result.to_dict()
+            payload = await self._materialize_indicators()
             logger.info("选股指标物化 %s", payload.get("fact") or payload.get("gap"))
             return payload
 

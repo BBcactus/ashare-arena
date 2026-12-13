@@ -66,11 +66,13 @@ api → application → domain ← infrastructure
 ```bash
 python .claude/skills/arena-backend/scripts/check-layering.py     # 分层边界
 python .claude/skills/arena-backend/scripts/check-migration.py   # 迁移契约
+(cd backend && python -m pytest tests/test_layering_application_imports.py -q)  # 分层的 pytest 守卫
 bash .claude/skills/arena-verify/scripts/verify.sh               # 全量门禁
 ```
 
-两个 `check-*.py` 在 clean 的 `develop` 上有 **5 条已知存量**（见 `scripts/baseline.txt`），
-只对**新增**违规退出 1。**不许为了让脚本变绿改业务代码**。
+两个 `check-*.py` 用 `scripts/baseline.txt` 白名单放行历史存量（分层 4 条 + 迁移 1 条），
+只对**新增**违规退出 1。**不许为了让脚本变绿改业务代码**，也**不许靠加白名单变绿**——
+`tests/test_layering_application_imports.py` 会把两份清单不一致的写法判红。
 
 ## 常见错误
 
@@ -83,7 +85,7 @@ bash .claude/skills/arena-verify/scripts/verify.sh               # 全量门禁
 
 ## 自检
 
-- [ ] `check-layering.py` 无新增违规
+- [ ] `check-layering.py` 无新增违规（`tests/test_layering_application_imports.py` 同判）
 - [ ] `check-migration.py` 无新增违规，`alembic heads` 单头
 - [ ] 新数据源走了「六步接入」，有 conformance 测试
 - [ ] 新 MCP 工具返回 `{fact, gap, evidence, as_of}`

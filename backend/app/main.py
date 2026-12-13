@@ -63,10 +63,15 @@ from app.agent.infrastructure.watch_subjects import (
     MarketWatchIndexAdapter,
 )
 from app.analysis.api.routes import router as analysis_router
+from app.analysis.application.materialize_indicators import (
+    FIRST_RUN_BACKFILL_DAYS,
+    MaterializeIndicators,
+)
 from app.analysis.application.purge_screen_live_hits import PurgeScreenLiveHits
 from app.analysis.application.scan_live_screen import ScanLiveScreen
 from app.analysis.application.scoring import RefreshCandidates, rescore_candidates_after_lhb
 from app.analysis.domain.live_patterns import LiveThresholds
+from app.analysis.infrastructure.indicator_repository import SqlIndicatorStore
 from app.analysis.infrastructure.live_screen_store import SqlLiveScreenStore
 from app.analysis.infrastructure.repository import (
     SqlCandidateRepository,
@@ -406,9 +411,23 @@ async def lifespan(app: FastAPI):
         "孤儿 task_run 回收阈值：%ds",
         int(task_run_history.orphan_run_after.total_seconds()),
     )
+    # `indicator` 作业的装配（15:32 选股指标物化）：开 session + 建 analysis 的仓储 +
+    # 跑用例，产物交给 `DataScheduler` 记账。放在进程装配处是因为 system 的调度器不该
+    # import analysis 的 infrastructure（跨域摸对端仓储，见
+    # `.claude/skills/arena-backend/reference/layering.md`）；时点/开关/task_run 仍归调度器。
+    async def _materialize_indicators() -> dict[str, Any]:
+        async with session_scope() as session:
+            result = await MaterializeIndicators(SqlIndicatorStore(session)).execute(
+                trade_date=now_cn().date(),
+                days=1,
+                backfill_days=FIRST_RUN_BACKFILL_DAYS,
+            )
+        return result.to_dict()
+
     scheduler = DataScheduler(
         settings,
         marketdata,
+        materialize_indicators=_materialize_indicators,
         interval_seconds=settings.scheduler_interval_seconds,
         is_enabled=lambda name: (
             datasource_switch.job_enabled(name) and task_switch.enabled(name)
