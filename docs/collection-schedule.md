@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-12-12
+updated: 2026-12-13
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -36,12 +36,12 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
 | 15:10 | `kline-daily` 个股日线回补（收盘后当日截面走 `clist` 批量快照，历史缺口逐只只补缺，见下节） | `kline_daily` |
-| 15:10 | `contest-session-close` 盘后赛事事件源：今日名次/收益 + 名次变化 + 对手调仓，落当日 `leaderboard_snapshot`（与结算 tie-break 同规则）；覆盖全部未结算赛事，回执带对账字段 | `leaderboard_snapshot` / `event` / `wake_queue` |
+| 15:10 | `contest-session-close` 盘后赛事事件源：今日名次/收益 + 名次变化 + 对手调仓，落当日 `leaderboard_snapshot`（与结算 tie-break 同规则）；覆盖全部未结算赛事，**净值与身份每场各一次批量取**（`snapshots_bulk` / `get_many`，与榜单同一原语，批次按赛事切），回执带对账字段 | `leaderboard_snapshot` / `event` / `wake_queue` |
 | 15:18 | `valuation-daily` 日频估值/量比/市值（全市场 `ulist` 56 批，universe=当日 `kline_daily`；覆盖率 <95% 记 `insufficient_rows` 缺口、<80% 记 `all_sources_failed`） | `fact_valuation` |
 | 15:20 / 15:21 | `flows` 个股资金流（**全市场**：当日 `kline_daily` 全体代码）/ `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
-| 15:35 | `contest-bust-scan` 爆仓巡检：全部未结算赛事中 `phase == running` 的都扫（无 200 场截窗），按榜单同口径标出局并发 `contest.eliminated`，回执带 `scanned_contests` / `unsettled_total` | `contest_entry` / `event` |
+| 15:35 | `contest-bust-scan` 爆仓巡检：全部未结算赛事中 `phase == running` 的都扫（无 200 场截窗），按榜单同口径标出局并发 `contest.eliminated`（净值每场一次 `snapshots_bulk`，与榜单同一原语），回执带 `scanned_contests` / `unsettled_total` | `contest_entry` / `event` |
 | 15:35 | `candidate-score` 龙头候选池打分（analysis，读涨停池/情绪/资金流/题材，覆盖写） | `candidates` |
 | 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |
 | 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要）；开关走 `collection.sector_flow_recon.enabled`（默认开），时点走 `collection.sector_flow_recon.at`（`at_min=15:40`，不能早于上游落库） | `sector_flow_recon` |

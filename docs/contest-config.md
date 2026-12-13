@@ -378,6 +378,10 @@ draft → published → applying → running → settling → finished → archi
   - 实时榜单（`GetLeaderboard`）、爆仓巡检（`ScanContestBusts`）、收盘名次快照
     （`ContestSessionClose`）遇到 `snapshot.archived=True` 时只记 `gap`
     `agent:{id}.account.archived`，**不按清零净值算 -100%、不判爆仓、不写名次快照**；
+    三处都从净值快照自带的 `archived` 判：批量路径经 `get_accounts_bulk`、逐账户路径经
+    `get_account`，读的是同一条 `capital_account.archived_at` 列、同一个 `Account.archived`
+    派生（各自取数、同列同派生），归档判定只有一个语义来源；`accounts_archived()` 专供
+    **没有实时快照可读**的结算路径；
   - 结算（`SettleContest`）对「账户已归档但报名仍在赛」的报名**不淘汰、不发奖、不写
     `agent_record`**，只记 gap；但**保留其冻结名次占位**——按冻结快照对全部竞争报名排名，
     归档者占住档位，后面的人**不上移**（PR #312 评审 P2-2：过去整条剔除会让后面选手
@@ -432,39 +436,60 @@ draft → published → applying → running → settling → finished → archi
 | 净值快照（`TradingAccountPort.snapshot` / `snapshots_bulk`） | 持仓行 `stale` + 账户级 `stale_codes` + gap `{code}:quote.missing` | 两条路径**逐字段同口径**（有跨路径一致性护栏）；**本账户请求的整批代码零可用行只记顶层 `quote.unavailable`、不写 `stale_codes`**（源故障≠停牌，见下「两种缺口怎么区分」） |
 | 排行榜 `GET /contests/{id}/leaderboard`（含 MCP `contest_leaderboard`） | `items[].stale` / `items[].stale_codes` / `items[].positions_detail[].stale`，`fact.gaps` 含代码 | 实时榜与赛末冻结榜同一组字段；但**盘中所有代码级字段同受可见性闸门约束**（别人持仓只给数量不给标的）：`stale_codes=[]`、`positions_detail=null`、`fact.gaps` 里的 `{code}:quote.missing` 折叠成不含代码的 `agent:{id}.quote.missing`，只留行级 `stale` 布尔（不指向具体票）；收盘/定格后代码级字段全部恢复。`gaps` 出口做 `dict.fromkeys` 去重（一次事实一条） |
 | 每日名次快照 `leaderboard_snapshot` | 新增列 `stale_codes`（jsonb，默认 `[]`，迁移 `20261289`） | 结算与冻结榜只读这张表，痕迹不落库就追不回；**只存单票无行情形态**，整批不可用（源故障）不入此列 |
-| 收盘作业回执（`ContestSessionClose`） | `gaps` 含代码（`dict.fromkeys` 去重）；`contest.session_close` 事件带 `stale` / `stale_codes` | agent 盘后复盘能看出当日净值是降级的 |
+| 收盘作业回执（`ContestSessionClose`） | `gaps` 含代码（`dict.fromkeys` 去重）；`contest.session_close` 事件带 `stale` / `stale_codes` | agent 盘后复盘能看出当日净值是降级的。取净值走**批量原语**（每场一次 `snapshots_bulk`、一次 `get_many`，Orca 跟踪项 111），与排行榜同一条代码路径，不再是逐账户 `snapshot()` |
 | 结算回执（`SettleContest`） | `gaps` 含代码；`paid[]` / `eliminated[]` 各带 `stale` / `stale_codes`；`contest.eliminated` 事件同带 | 奖金与出局依据可核对 |
-| 爆仓巡检（`ScanContestBusts`） | `gaps` 含代码；`eliminated[]` 带 `stale` / `stale_codes`；事件带 `equity` / `return_pct` | 巡检原先**完全丢弃**快照 gaps，现已接上 |
+| 爆仓巡检（`ScanContestBusts`） | `gaps` 含代码；`eliminated[]` 带 `stale` / `stale_codes`；事件带 `equity` / `return_pct` | 巡检原先**完全丢弃**快照 gaps，现已接上；取净值同样走每场一次 `snapshots_bulk`（Orca 跟踪项 111），**判定阈值与写库内容未变** |
 
 **两种缺口怎么区分（P2 评审定案 + 增量复评定案）**：`quote.unavailable` 与 `{code}:quote.missing`
 **互斥**——前者是**源故障**（本账户请求的整批代码一行可用行情都没拿到），后者是**源正常返回、
 但这一只没行**（停牌/退市/源里没有）。判据是**代码集覆盖**，不是「端口抛没抛错」，且判定在
 **每个账户自己的代码集**上算。源数据形态有三种，映射到两类 gap：
 
+0. **先做有界缺码补查 + 逐账户回退（PR #316 对抗评审 P2 / 增量复评 P2-b）**：批量**非空**但
+   丢了部分代码时——上游真实形态是「能拿多少拿多少」（东财 `ulist` 大批间歇断连退化为
+   逐只、`legacy_failover` 非空即返回）——`snapshots_bulk()` 先对**缺的代码**再发整批补查
+   （只补缺码、不逐账户），仍缺最多再补一轮（**轮次硬上限 2**，`MAX_QUOTE_REFETCH_ROUNDS`）；
+   **补查用尽仍缺时**，对仍有缺码的账户做**逐账户回退**（每户只请求「本账户还缺的代码
+   子集」），拿到就并入，再进入下面的形态分类。没有这两道兜底，被批量整批丢掉的账户会按
+   `last_price` 降级估值：钱路径（结算名次/奖金、爆仓淘汰）与逐账户 `snapshot()` 路径分叉
+   （评审实跑复现：3 户形态一名不触线的在册选手被误判爆仓；**60 户形态补查两轮后仍 7 户
+   被误淘汰**——规模化时半批丢行会在补查轮次里持续复现）。**调用量**：请求全覆盖恰 1 次；
+   补查内恢复 1+1 / 1+2 次；补查用尽 1+2+K'（K' = 回退时仍有缺码的账户数），最坏退化为
+   逐账户请求、与旧路径同量级（roadmap #33③）。每轮补查与逐账户回退的「请求 / 补回 /
+   仍缺 / 回退户数」落 `quote.refetch` 日志（有界、可观测）；**真停牌期间无跨调用负缓存**
+   （每次快照重走补查与回退；**含 `GetLeaderboard` 实时轮询路径**——停牌票未恢复期间每次
+   轮询的行情请求 1 → 1+2+K'，运营成本登记在 roadmap #34②/#33③）。
 1. **单票缺价 → 逐票 stale**：本账户**至少一只持仓代码拿到价**、另一些代码没行——源正常
    返回、就是这些票没行情。逐票 `{code}:quote.missing` + `stale_codes`，即停牌/退市形态。
-2. **账户零覆盖 → outage**：本账户请求的代码集**零可用行**——`snapshot()` 的请求就是该账户
-   持仓代码；`snapshots_bulk()` 里**即使批量整体非空（其它账户拿到了价）**，只要本账户的持仓
-   代码全部缺席，其它账户的覆盖不改变本账户判据，同样算该账户整批不可用。只记顶层
-   `quote.unavailable`，**绝不写 `stale_codes`**。
+   批量里被丢掉的代码**先走形态 0 补查/逐账户回退**，两者都拿不到才算这一形态（不再因为
+   「批量合并把两户代码塞进同一批」而被误写成停牌）。
+2. **账户零覆盖 → outage**：本账户请求的代码集**零可用行**（形态 0 的补查与逐账户回退之后
+   仍零行 = 源故障）——
+   `snapshot()` 的请求就是该账户持仓代码；`snapshots_bulk()` 里**即使批量整体非空（其它
+   账户拿到了价）**，只要本账户的持仓代码全部缺席，其它账户的覆盖不改变本账户判据，同样
+   算该账户整批不可用。只记顶层 `quote.unavailable`，**绝不写 `stale_codes`**。
 3. **整批故障 → outage**：整批抛错，或不抛错但整批空。生产 `MarketDataMarketAdapter.quotes()`
    有三条静默返回 `{}` 的通道——默认开启的 `QuoteIdentityGuard` 整批拒光（上游串号/昨收对
    不上时**设计内**的降级）、逐行过滤 `price<=0 / prev_close<=0`、行情端口未配置。批量路径
    先退化为逐账户重试收窄故障域（#313 语义）：重试后本账户全部代码拿到价 → 正常；只拿到
-   部分 → 按形态 1 逐票 stale；仍零行 → 同形态 2。
+   部分 → 按形态 1 逐票 stale；仍零行 → 同形态 2。整批故障走的是逐账户重试，**不叠加**
+   形态 0 的缺码补查（补查只发生在「批量非空」路径）。
 
 **请求了非空代码集却零可用行 = 源故障**，与抛错同口径，只记顶层 gap、不写 `stale_codes`——
 这是增量复评的必修项：此前判据只看「抛没抛错」，形态 2、3 会被读成「整户全员停牌」并永久
 落库。`snapshot()` 与 `snapshots_bulk()` 两条路径因此**逐字段一致**（有跨路径一致性护栏，
-形态 1、2 合在一条批量调用上有直钉用例）。收盘落库、结算重放、爆仓巡检读的都是这两条路径的
-输出，五处出口统一遵守。
+形态 1、2 合在一条批量调用上有直钉用例）。收盘落库与爆仓巡检现在都走**批量那一条**
+（每场一次 `snapshots_bulk`，与排行榜同一路径，Orca 跟踪项 111），结算重放读持久化的
+`stale_codes` 列——五处出口统一遵守同一套判据，不再有「作业逐账户、榜单批量」两套代码。
 
 **代价（已知反向缺口，登记 roadmap #34）**：单持仓账户、或多持仓账户的全部持仓同日都无行情时，
 「真停牌」与「源故障」在 `QuotePort` 的返回值上不可区分（端口只表达「有价的代码」，并不表达
 「源说了没有」），按上述判据一律记为源故障、不落 `stale_codes`——该次丢标记（估值仍按
-`last_price`），换来的是一次源抖动不会被永久写成停牌。同理，一次「请求 50 只只回 10 只」的
-降级批量响应在部分账户上仍会被读成「其余停牌」，这一层需要端口显式返回「源说没有的代码」
-才能根治，属交易/市场数据层的端口契约改造（不在竞赛侧）。
+`last_price`），换来的是一次源抖动不会被永久写成停牌。一次「请求 50 只只回 10 只」的降级
+批量响应，现在会先走形态 0 的有界缺码补查（至多 2 轮）：补回即恢复正常、不再误读成停牌，
+补到上限仍缺才按各账户代码集分类（仍零行 = 源故障）。**端口契约层的根治仍然保留**：要让
+「源说没有的代码」与「源没答上来的代码」彻底可区分，需要端口显式返回前者，属交易/市场
+数据层的契约改造（不在竞赛侧）。
 
 **不变的东西（这是本片的核心约束，不是副作用）**：名次排序键、`return_pct`、奖金档位、
 爆仓线 `bust_threshold` 的判定**一律照旧按这份估值计算**，不因为 `stale=true` 而加重或减轻。
@@ -500,9 +525,12 @@ draft → published → applying → running → settling → finished → archi
 
 - 退市/长期停牌**没有自动处置**，只有标记 + 人工确认（上一条）；平台侧不做「停牌 N 日强制折价」
   这类规则，因为折价率本身就是需要人拍板的赛制参数。
-- 收盘作业 `ContestSessionClose` 仍**逐账户**取快照（每人一次 `snapshot()` + 一次行情），
-  未走 `snapshots_bulk`；本片的批量/逐账户一致性护栏保证两条路径标记相同，但没改这个作业的
-  查询量级（改它属 P2-10 续集，另片）。
+- ~~收盘作业 `ContestSessionClose` 仍逐账户取快照~~ → **已改批量**（Orca 跟踪项 111）：两条每日
+  作业（收盘名次快照、爆仓巡检）与榜单共用 `snapshots_bulk` + `get_many`，每场各一次，
+  批次按赛事切。**仍留的量级残余**：① 收盘作业算对手调仓那步仍逐行 `sum_turnover`（N 次只读
+  查询，端口没有批量形态，且不影响净值/名次）；② 全源故障时 `snapshots_bulk` 的兜底是「整批
+  失败后逐账户重试」，真实全源故障仍退化为 N 次串行请求（与旧路径同量级，非回归，roadmap #33③）。
+  批量**非空但丢码**的形态由「形态 0 有界缺码补查」兜住（至多 2 轮、只补缺码，见上节）。
 - **已结算的重放（`already_settled=true`）不再报降级代码**：补偿收口分支只归档漏网账户、
   补发 `contest.finished`，不重读冻结快照，因此那条回执的 `gaps` 里没有 `{code}:quote.missing`。
   首次结算的回执已把痕迹落进事件与快照，重放要对账请读 `leaderboard_snapshot.stale_codes`

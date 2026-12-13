@@ -263,8 +263,10 @@ async def test_leaderboard_marks_stale_row_without_moving_ranks() -> None:
             f"盘中 gaps 泄露他人持仓代码：{gaps}"
         )
         assert f"agent:{seeded[1]['agent_id']}.quote.missing" in gaps
-        # 批量路径只请求一次行情（不改 #313 的 O(1) 结构）。
-        assert len(market.calls) == 1
+        # 批量路径：1 次整批 + 至多 2 轮缺码补查（PR #316 对抗评审 P2 引入）＋补查用尽后的
+        # 逐账户回退（增量复评 P2-b，只补本户缺口）。这里 600002 真没行情：两轮补查都空、
+        # 只有持它的那一户回退一次——共 4 次，仍是有界常数、不随人数增长。
+        assert len(market.calls) == 1 + 2 + 1, market.calls
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 

@@ -277,13 +277,35 @@ class ContestSessionClose:
         summary["contests"] += 1
 
         # 1) 今日净值 → 名次
+        # 批量取身份与净值（Orca 跟踪项 111 / roadmap #34 残余②、#33③）：过去逐报名各查一次
+        # identity、各开一次交易会话 + 一次行情请求，N 人场 = 2N 次查询 + N 次行情；更要紧的是
+        # 同一个 `AccountSnapshot` 由两条代码路径产生（榜单走 `snapshots_bulk`、作业走
+        # `snapshot()`），钱路径的降级口径随时可能分叉。这里改成与 `GetLeaderboard` 同一组端口
+        # 原语：**每场一次 get_many + 一次 snapshots_bulk**。
+        # 批次按赛事切、不跨场合并——跨场合并会让一场的行情故障污染其余场次，与 #313 定下的
+        # 「故障域按账户隔离」（P1-1）相抵。降级判据本身一字未改：仍在 adapter 里按**每个账户
+        # 自己的代码集**算（零可用行 → 只记顶层 quote.unavailable、不写 stale_codes；部分缺价 →
+        # 逐票 stale），见 docs/contest-config.md「两种缺口怎么区分」。
+        agents = await self.directory.get_many([entry.agent_id for entry in entries])
+        # 只对本场取到身份的账户取净值（PR #313 评审 P3-7 同口径）：身份已删、账户仍持仓的报名
+        # 不该把它的代码带进本场行情批次（会与 P1-1 的故障域叠加）——这些行走 agent.missing gap。
+        # 显式 for+if 收窄 account_id 类型（列表推导的 `is not None` 收窄穿不过 mypy，同 SettleContest）。
+        valued_accounts: list[UUID] = []
+        for entry in entries:
+            if entry.account_id is not None and entry.agent_id in agents:
+                valued_accounts.append(entry.account_id)
+        snapshot_by_account = await self.trading.snapshots_bulk(valued_accounts)
         rows: list[dict] = []
         for entry in entries:
-            agent = await self.directory.agent(entry.agent_id)
+            agent = agents.get(entry.agent_id)
             if agent is None:
                 summary["gaps"].append(f"agent:{entry.agent_id}.missing")
                 continue
-            snapshot = await self.trading.snapshot(entry.account_id)
+            snapshot = (
+                snapshot_by_account.get(entry.account_id)
+                if entry.account_id is not None
+                else None
+            )
             if snapshot is None:
                 summary["gaps"].append(f"agent:{entry.agent_id}.account.missing")
                 continue
@@ -291,6 +313,11 @@ class ContestSessionClose:
                 # 账户已归档（清零）但报名仍 ACTIVE：不能把这天写进名次快照——归档后的
                 # equity=0 会被结算当成 -100% 爆仓，给在册选手写 bust 战绩（审计 P2-12 /
                 # roadmap #29）。跳过写快照，结算侧因「无赛末快照」不排名、不写战绩。
+                # 归档判定取快照自带的 `archived`，与 `GetLeaderboard` 一致：批量路径经
+                # `get_accounts_bulk`、逐账户路径经 `get_account`，两边读的是同一条
+                # `capital_account.archived_at` 列、同一个 `Account.archived` 派生（P3-1 更正：
+                # 不是「同一次批量查询」，两条路径各自取数、同列同派生）。
+                # `accounts_archived()` 留给没有实时快照可读的结算路径，不在这儿重复查同一个事实。
                 summary["gaps"].append(f"agent:{entry.agent_id}.account.archived")
                 continue
             base = snapshot.initial_capital or contest.initial_capital
@@ -317,6 +344,8 @@ class ContestSessionClose:
         )
 
         # 3) 对手调仓信号：当日成交额 / 净值 超过阈值的主要对手
+        # 仍是逐行 `sum_turnover`（N 次只读查询）：端口上没有批量形态，且它不影响净值/名次，
+        # 只是 `rival_action` 信号的输入。登记为已知残余（roadmap #33③ 同段），量级另片处理。
         rival_threshold = Decimal(
             str(contest.params.get("rival_trade_ratio_threshold", 0.20))
         )

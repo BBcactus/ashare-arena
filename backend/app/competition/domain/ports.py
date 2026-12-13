@@ -242,7 +242,12 @@ class AgentDirectoryPort(Protocol):
     async def agent(self, agent_id: UUID) -> AgentBrief | None: ...
 
     async def get_many(self, agent_ids: list[UUID]) -> dict[UUID, AgentBrief]:
-        """批量取 agent 身份，避免榜单逐行查库（N+1）。"""
+        """批量取 agent 身份，避免榜单逐行查库（N+1）。
+
+        查不到的 id **不在结果里**（`.get()` 即 None），与逐条 `agent()` 返回 None 同口径——
+        两者行为等价有真库护栏。调用方：`GetLeaderboard`、`SettleContest` 发奖身份、
+        两条每日作业（`ContestSessionClose` 每场一次、Orca 跟踪项 111）。
+        """
         ...
 
 
@@ -379,6 +384,21 @@ class TradingAccountPort(Protocol):
         与账户级 `stale_codes` 一并给出，P2-15）；整批行情
         调用抛错时退化为逐账户请求，只降级本账户拿不到价的账户（故障域按账户隔离，P1-1）。
         账户不存在的 id 映射到 None，与 `snapshot()` 返回 None 一致。
+
+        调用方：`GetLeaderboard`（live 榜）、两条每日作业 `ContestSessionClose` 与
+        `ScanContestBusts`（Orca 跟踪项 111——**每场一次**，不跨场合并，避免一场的行情
+        故障污染其余场次）。返回的 `archived` 与逐账户路径读**同一条**
+        `capital_account.archived_at` 列、同一个 `Account.archived` 派生（批量路径经
+        `get_accounts_bulk`、逐账户路径经 `get_account`，两条路径各自取数、同列同派生），
+        读路径按它识别「账户已归档但报名仍 ACTIVE」（P2-12），不必再查 `accounts_archived()`。
+
+        批量非空但丢了部分代码时必须先做**有界缺码补查**（轮次上限见 adapter 的
+        `MAX_QUOTE_REFETCH_ROUNDS`）；补查用尽仍缺时，对仍有缺码的账户做**逐账户回退**
+        （只请求本账户还缺的代码子集），再按本端口判据分类——否则被整批丢掉的账户会按
+        `last_price` 降级估值，钱路径结论与逐账户路径分叉（对抗评审 P2 及其增量复评 P2-b）。
+        调用量：全覆盖恰 1 次；半批丢行但补查内恢复 1+1 / 1+2 次；补查用尽 1+2+K'
+        （K' = 回退时仍有缺码的账户数），最坏与旧逐账户路径同量级（roadmap #33③）。
+        补查不得静默放大成逐账户请求：回退只在补查用尽后发生、只落在受影响账户上。
         """
         ...
 
@@ -386,7 +406,9 @@ class TradingAccountPort(Protocol):
         """批量判断账户是否已归档（结算的「账户已归档但报名仍 ACTIVE」异常识别，审计 P2-10）。
 
         与 `account_archived()` 同口径（账户不存在返回 False），把结算逐报名的 N 次查询
-        压成一次。
+        压成一次。**只服务没有实时快照可读的读路径**（`SettleContest` 读冻结快照）：
+        走了 `snapshots_bulk()` 的路径直接看返回里的 `archived`（与逐账户读同一条
+        `archived_at` 列），不要为同一个事实查两遍。
         """
         ...
 
