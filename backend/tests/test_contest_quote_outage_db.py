@@ -484,14 +484,17 @@ async def test_bulk_nonempty_account_zero_coverage_is_outage() -> None:
         snaps = await _trading(market).snapshots_bulk(
             [accounts[1], accounts[2], accounts[3]]
         )
-        # 批量非空 → 不走逐账户兜底；判定必然来自本账户代码集。缺的 4 个代码走 PR #316
-        # 对抗评审 P2 引入的**有界缺码补查**（整批只补缺码、至多 2 轮；这里真没行情，
-        # 两轮都空）——所以是 1 次整批 + 2 次缺码补查，而不是逐账户小批。
-        assert len(market.calls) == 1 + 2, f"期望 1 次整批 + 2 轮缺码补查，实际 {market.calls}"
+        # 批量非空 → 不走整批失败兜底；缺的 3 个代码先走有界缺码补查（整批、至多 2 轮，
+        # 这里真没行情两轮都空），补查用尽后**逐账户回退只补本户缺口**（增量复评 P2-b）：
+        # 甲缺 2 码、丙缺 1 码、乙无缺口不请求——所以是 1 整批 + 2 补查 + 2 回退。
+        assert len(market.calls) == 1 + 2 + 2, f"期望 1 整批 + 2 补查 + 2 回退，实际 {market.calls}"
         missing_codes = sorted({_code(1), _code(9), _code(10)})
         assert market.calls[0] == sorted({_code(1), _code(2), _code(3), _code(9), _code(10)})
-        assert all(call == missing_codes for call in market.calls[1:]), (
-            f"补查应按缺码整批请求（不是逐账户）：{market.calls[1:]}"
+        assert all(call == missing_codes for call in market.calls[1:3]), (
+            f"补查应按缺码整批请求（不是逐账户）：{market.calls[1:3]}"
+        )
+        assert market.calls[3:] == [sorted({_code(1), _code(9)}), [_code(10)]], (
+            f"逐账户回退应只补本户缺口：{market.calls[3:]}"
         )
 
         zero_cov = snaps[accounts[1]]

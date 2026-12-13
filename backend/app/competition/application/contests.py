@@ -2562,8 +2562,10 @@ class ScanContestBusts:
                     # 账户已归档（清零）但报名仍 ACTIVE：两段收口不一致的异常形态
                     # （审计 P2-12 / roadmap #29）。按清零净值判就是 -100% 爆仓，这里
                     # 不淘汰、不发事件，只记 gap；否则一次误归档就让在册选手永久背爆仓战绩。
-                    # 归档判定走批量快照自带的 `archived`（与逐账户路径同一次读、同一列），
-                    # 批量返回的 equity=0 绝不当成正常净值参与判定。
+                    # 归档判定走批量快照自带的 `archived`：批量路径经 `get_accounts_bulk`、
+                    # 逐账户路径经 `get_account`，读的是同一条 `capital_account.archived_at`
+                    # 列、同一个 `Account.archived` 派生（各自取数、同列同派生）；批量返回的
+                    # equity=0 绝不当成正常净值参与判定。
                     gaps.append(f"agent:{entry.agent_id}.account.archived")
                     continue
                 # 估值降级痕迹（审计 P2-15）：巡检与排行榜现在走同一个批量原语，同口径。

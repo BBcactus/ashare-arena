@@ -51,13 +51,19 @@ from app.trading.infrastructure.sql_repository import trading_repo_scope
 
 logger = logging.getLogger(__name__)
 
-#: 缺码补查的轮次硬上限（PR #316 对抗评审 P2）。
+#: 缺码补查的轮次硬上限（PR #316 对抗评审 P2 / 增量复评 P2-b）。
 #:
 #: 上游真实形态是「能拿多少拿多少」（东财 `ulist` 大批间歇断连退化为逐只、
 #: `legacy_failover` 非空即返回）：批量请求非空、但某些代码被丢掉。此时若直接按「没行情」
 #: 分类，被整批丢掉的账户会按 `last_price` 降级估值，钱路径（结算名次/奖金、爆仓淘汰）
-#: 与旧逐账户路径分叉。所以对**缺的代码**再发整批补查，仍缺最多再补一轮，然后按 #314
-#: 判据分类。上限存在的意义是有界、可观测：绝不把一次批量放大成 N 次串行。
+#: 与旧逐账户路径分叉。所以对**缺的代码**再发整批补查，仍缺最多再补一轮，然后对仍有缺码
+#: 的账户做**逐账户回退**（只请求本账户还缺的代码子集），再按 #314 判据分类。
+#:
+#: 调用量语义（增量复评要求写清）：请求全覆盖恰 1 次；半批丢行但补查内恢复 1+1 / 1+2 次；
+#: 补查用尽退化为 1+2+K'（K' = 回退时仍有缺码的账户数 ≤ 仍缺码账户总数），最坏与旧逐账户
+#: 路径同量级（roadmap #33③ 口径）。上限存在的意义是有界、可观测：绝不把一次批量静默
+#: 放大成 N 次串行。真停牌期间每次调用恒 1+2（+K'）次上游请求、无负缓存——已登记在
+#: roadmap #34②/#33③，不在本函数内缓存。
 MAX_QUOTE_REFETCH_ROUNDS = 2
 
 
@@ -801,6 +807,18 @@ class TradingAccountAdapter:
             archived=account.archived,
         )
 
+    async def _quotes_or_none(self, codes: list[str]) -> dict[str, QuoteView] | None:
+        """逐账户小批行情请求的**唯一入口**（PR #316 增量复评 P2-b）。
+
+        `snapshots_bulk` 里两处回退共用它：① 整批抛错后的逐账户兜底（#313 语义）；
+        ② 缺码补查用尽后对仍有缺码账户的回退。抛错返回 None，由调用方决定降级方式
+        （前者记 `quote.unavailable`、后者按已拿到的行情继续分类），避免两套请求语义。
+        """
+        try:
+            return await self.market.quotes(codes)
+        except Exception:  # noqa: BLE001 - 行情失败降级到快照价，不阻断排行榜
+            return None
+
     async def snapshots_bulk(
         self, account_ids: list[UUID], *, now: datetime | None = None
     ) -> dict[UUID, AccountSnapshot | None]:
@@ -816,12 +834,16 @@ class TradingAccountAdapter:
         降级到 `last_price` 并记 `quote.unavailable`——一个账户持有的毒码/停牌票不会再让
         整榜 200 人一起降级（旧逐账户路径本来就是这个爆炸半径，这里保持等价）。
 
-        **有界缺码补查（PR #316 对抗评审 P2）**：批量**非空**但丢了部分代码时（上游
-        「能拿多少拿多少」，如东财 `ulist` 大批间歇断连），对缺的代码再发整批补查，
-        至多 `MAX_QUOTE_REFETCH_ROUNDS` 轮；补完仍缺才按 #314 判据分类。没有这道补查，
+        **有界缺码补查（PR #316 对抗评审 P2 / 增量复评 P2-b）**：批量**非空**但丢了部分
+        代码时（上游「能拿多少拿多少」，如东财 `ulist` 大批间歇断连），对缺的代码再发整批
+        补查，至多 `MAX_QUOTE_REFETCH_ROUNDS` 轮；**补查用尽仍缺时**，对仍有缺码的账户
+        逐账户回退（只请求本账户还缺的代码子集），再按 #314 判据分类。没有这两道兜底，
         被批量整批丢掉的账户会按 `last_price` 估值，钱路径（结算名次/奖金、爆仓淘汰）
-        与逐账户 `snapshot()` 路径分叉（评审实跑：一名不触线的在册选手被误判爆仓）。
-        请求全覆盖时**不多发任何请求**；每轮补查的请求/补回/仍缺数量落日志（有界、可观测）。
+        与逐账户 `snapshot()` 路径分叉（评审实跑：3 户形态一名不触线的在册选手被误判
+        爆仓；60 户形态补查两轮后仍 7 户被误淘汰）。调用量：全覆盖恰 1 次；补查内恢复
+        1+1/1+2 次；补查用尽 1+2+K'（K'=回退时仍有缺码的账户数），最坏与旧逐账户路径
+        同量级（roadmap #33③）。每轮补查与逐账户回退的「请求/补回/仍缺」数量落日志
+        （有界、可观测）；真停牌期间无跨调用负缓存（每次调用重走补查，已登记 roadmap）。
         """
         ids = list(dict.fromkeys(account_ids))
         if not ids:
@@ -877,12 +899,45 @@ class TradingAccountAdapter:
                     len(missing),
                 )
             if missing:
-                # 补查到上限仍缺：真停牌形态（或源持续缺行），停手按判据分类，不再放大请求。
+                # 补查到上限仍缺（PR #316 增量复评 P2-b）：规模化时半批丢行可能在补查轮次里
+                # 持续复现（60 户实测两轮后仍缺 8 码、7 户零覆盖被钱路径误判）。此时**不**
+                # 直接按缺行分类，而是对仍有缺码的账户逐账户回退：每户只请求「本账户还缺的
+                # 代码子集」，拿到就并入。这是有界兜底——最坏退化为逐账户请求（与旧路径
+                # 同量级、与 roadmap #33③ 口径一致），且缺码随回退逐步恢复时后续账户不再
+                # 重复请求已补回的码。
                 logger.warning(
                     "quote.refetch exhausted rounds=%s still_missing=%s sample=%s",
                     MAX_QUOTE_REFETCH_ROUNDS,
                     len(missing),
                     missing[:20],
+                )
+                missing_set = set(missing)
+                fallback_accounts = 0
+                fallback_recovered = 0
+                for account_id in ids:
+                    positions = positions_by_account.get(account_id, [])
+                    account_missing = sorted({p.code for p in positions} & missing_set)
+                    if not account_missing:
+                        continue
+                    fallback_accounts += 1
+                    fetched = await self._quotes_or_none(account_missing)
+                    if fetched is None:
+                        continue
+                    recovered = {
+                        code: quote
+                        for code, quote in fetched.items()
+                        if code in missing_set
+                    }
+                    if recovered:
+                        bulk_quotes.update(recovered)
+                        missing_set.difference_update(recovered)
+                        fallback_recovered += len(recovered)
+                # 可观测（评审要求）：回退了 K 户、恢复 X 码、最终仍缺多少。
+                logger.info(
+                    "quote.refetch account_fallback accounts=%s recovered=%s still_missing=%s",
+                    fallback_accounts,
+                    fallback_recovered,
+                    len(missing_set),
                 )
         out: dict[UUID, AccountSnapshot | None] = {}
         for account_id in ids:
@@ -897,13 +952,12 @@ class TradingAccountAdapter:
             quote_outage = False
             if bulk_failed and positions:
                 # 整批失败：只按本账户的代码集重试，拿到价的账户不受其它账户毒码牵连。
-                try:
-                    account_quotes = await self.market.quotes(
-                        sorted({p.code for p in positions})
-                    )
-                except Exception:  # noqa: BLE001 - 只有本账户拿不到价才降级
-                    account_quotes = {}
+                # （与「补查用尽」的逐账户回退共用同一个请求入口 `_quotes_or_none`。）
+                fetched = await self._quotes_or_none(sorted({p.code for p in positions}))
+                if fetched is None:
                     quote_outage = True
+                else:
+                    account_quotes = fetched
             if positions and not any(p.code in account_quotes for p in positions):
                 # 本账户请求的整批代码零可用行 → 源故障（与 snapshot() 逐字段同口径）。
                 # 批量里其它账户拿得到价不改变本账户的判据：这是「本账户整批不可用」。
