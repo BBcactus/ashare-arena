@@ -288,7 +288,7 @@ def test_ceiling_and_floor_boundaries_are_inclusive():
 
 
 def test_pct_legs_keep_their_own_validation():
-    """/pct 两腿不走价格网格：比例各自按原规则校验，互不影响。"""
+    """`pct` 两腿不走价格网格：比例各自按原规则校验，互不影响。"""
     spec = validate_protect(
         {"stop_loss_pct": "-5", "take_profit_pct": "10"},
         side=Side.BUY,
