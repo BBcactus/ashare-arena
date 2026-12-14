@@ -80,6 +80,15 @@ class FakeIdentityRepo:
     async def get_agent(self, agent_id: UUID) -> Agent | None:
         return self.agent if agent_id == self.agent.id else None
 
+    async def get_agent_by_owner(
+        self, owner_user_id: UUID, agent_id: UUID, *, include_deleted: bool = False
+    ) -> Agent | None:
+        if agent_id != self.agent.id:
+            return None
+        if not include_deleted and self.agent.deleted_at is not None:
+            return None
+        return self.agent
+
     async def update_agent_profile(self, agent_id: UUID, **fields: Any) -> Agent:
         updates = {k: v for k, v in fields.items() if v is not None}
         self.agent = replace(self.agent, **updates)
@@ -319,6 +328,20 @@ async def test_approve_other_owner_is_404() -> None:
         ).execute(request.id, owner_user_id=OTHER_OWNER, actor="user:other")
     assert exc.value.code == "agent.config_request.not_found"
     assert repo.agent.role == "research"
+
+
+async def test_approve_soft_deleted_agent_is_404() -> None:
+    """A5：已软删 agent 的 pending 申请不得被批准（写入口按不存在处理）。"""
+    repo, requests, request = await _pending()
+    repo.agent = replace(repo.agent, deleted_at=datetime.now())
+    with pytest.raises(NotFound) as exc:
+        await ApproveAgentConfigRequest(  # type: ignore[arg-type]
+            repo, requests, FakeCatalog()
+        ).execute(request.id, owner_user_id=OWNER, actor="user:owner")
+    assert exc.value.code == "agent.not_owned"
+    assert repo.agent.role == "research"
+    row = next(item for item in requests.rows if item.id == request.id)
+    assert row.status == STATUS_PENDING
 
 
 async def test_reject_keeps_role_and_requires_note() -> None:

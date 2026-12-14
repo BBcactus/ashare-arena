@@ -13,7 +13,7 @@ from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
-from app.identity.api.deps import AgentIdentityDep, OwnerDep, require_owner
+from app.identity.api.deps import AgentIdentityDep, OwnerDep, UserDep, require_owner
 from app.identity.api.install_docs import (
     ENGINES,
     SLUG_TO_ENGINE,
@@ -40,6 +40,7 @@ from app.identity.application.skill_package import (
     build_skill_zip,
     render_skill_body,
 )
+from app.identity.application.users import GetMyAgent, ListMyAgents
 from app.identity.infrastructure.agent_environment import (
     contest_rows,
     environment_snapshot,
@@ -155,9 +156,17 @@ async def create_agent(body: CreateAgentBody, actor: OwnerDep):
 
 
 @router.get("/agents")
-async def list_agents():
+async def list_agents(user: UserDep):
+    """调用者名下的 agent 列表（用户通道）。
+
+    归属过滤在 SQL（`list_agents_by_owner`）：匿名 401，别人的 agent 不会出现在
+    任何一页；软删 agent 默认不列（与 `/my/agents` 同口径）。
+    平台级全量列表走管理端 `/admin/agents`，用户端富字段走 `/my/agents`。
+    """
     async with session_scope() as session:
-        agents = await SqlIdentityRepository(session).list_agents()
+        agents = await ListMyAgents(SqlIdentityRepository(session)).execute(
+            user.user.id, include_deleted=False
+        )
     return api_ok(
         {
             "agents": [
@@ -176,14 +185,13 @@ async def list_agents():
 
 
 @router.get("/agents/{agent_id}")
-async def get_agent(agent_id: UUID):
+async def get_agent(agent_id: UUID, user: UserDep):
+    """调用者名下某个 agent 的详情。别人的 id 与软删 agent 一律 404（不泄露存在性）。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        agent = await repo.get_agent(agent_id)
-        if agent is None:
-            from app.shared.kernel.errors import NotFound
-
-            raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        agent = await GetMyAgent(repo).execute(
+            user.user.id, agent_id, include_deleted=False
+        )
         keys = await repo.list_api_keys(agent.principal_id)
     return api_ok(
         {

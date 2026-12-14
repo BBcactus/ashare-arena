@@ -327,7 +327,7 @@ async def test_overview_market_value_uses_position_qty_total(monkeypatch) -> Non
         Position(account_id=1, code="600000", qty_total=100, last_price=Decimal("10.00"))
     ]
 
-    async def no_agents(session, user):
+    async def no_agents(session, user, *, include_deleted=False):
         return []
 
     monkeypatch.setattr(binding_routes, "_own_agents", no_agents)
@@ -352,7 +352,7 @@ async def test_agent_accounts_market_value_uses_position_qty_total(monkeypatch) 
         AccountBinding(id=3, agent_id=7, account_id=1, is_default=True)
     ]
 
-    async def owned_agents(session, user):
+    async def owned_agents(session, user, *, include_deleted=True):
         return [SimpleNamespace(id=7, principal_id=1)]
 
     monkeypatch.setattr(binding_routes, "_own_agents", owned_agents)

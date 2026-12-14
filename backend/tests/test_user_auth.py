@@ -118,8 +118,15 @@ class FakeRepo:
     async def touch_user_login(self, user_account_id: int, *, at: datetime) -> None:
         self.logins.append((user_account_id, at))
 
-    async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]:
-        return [a for a in self.agents if a.owner_user_id == owner_user_id]
+    async def list_agents_by_owner(
+        self, owner_user_id: int, *, include_deleted: bool = False
+    ) -> list[Agent]:
+        return [
+            a
+            for a in self.agents
+            if a.owner_user_id == owner_user_id
+            and (include_deleted or a.deleted_at is None)
+        ]
 
     async def commit(self) -> None:
         self.commits += 1

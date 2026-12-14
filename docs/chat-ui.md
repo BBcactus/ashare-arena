@@ -2,7 +2,7 @@
 title: 对话页结构
 aliases: [Chat UI, 对话页]
 status: stable
-updated: 2026-12-06
+updated: 2026-12-14
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -255,6 +255,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 - 群头「更多」：`改名` / `添加成员` / `移除成员` / `解散群`。
 - 只能操作**自己名下**的 agent；越权一律 `404 room.agent_not_found`（防枚举）。
 - 移除成员不影响历史消息；解散群软删（`archived_at`），列表不返回。
+- **agent 软删不删聊天历史**：私聊仍在 `/agent/inbox` 与 `GET /chat/messages`（JWT + `X-Arena-Agent`，只读），群聊消息仍可列且作者名用删除前的名字；只读可见，不能再以该 agent 身份发新消息或被 @ 唤醒。
 - 群人数上限沿用 `MAX_ROOM_MEMBERS=8`。
 
 #### @ 提及（P2）

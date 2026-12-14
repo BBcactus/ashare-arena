@@ -299,7 +299,7 @@ async def test_route_404s_before_touching_other_peoples_agent(monkeypatch):
         def __init__(self, repo) -> None:
             pass
 
-        async def execute(self, owner_user_id: int, agent_id: int):
+        async def execute(self, owner_user_id: int, agent_id: int, *, include_deleted=True):
             raise NotFound("agent 不存在", code="agent.not_owned")
 
     monkeypatch.setattr(routes, "GetMyAgent", _GetMyAgent)
@@ -327,7 +327,7 @@ async def test_route_passes_user_as_owner_and_audits(monkeypatch):
         def __init__(self, repo) -> None:
             pass
 
-        async def execute(self, owner_user_id: int, agent_id: int):
+        async def execute(self, owner_user_id: int, agent_id: int, *, include_deleted=True):
             captured["owner_check"] = (owner_user_id, agent_id)
 
     class _AddOwnerAgenda:

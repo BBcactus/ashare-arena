@@ -108,20 +108,30 @@ def _container(request: Request):
     return request.app.state.trading
 
 
-async def _own_agents(session, user) -> list[Agent]:
-    return await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
+async def _own_agents(session, user, *, include_deleted: bool = False) -> list[Agent]:
+    return await ListMyAgents(SqlIdentityRepository(session)).execute(
+        user.user.id, include_deleted=include_deleted
+    )
 
 
-async def _my_principals(session, user) -> set[UUID]:
-    """「我的账户」覆盖的 principal：用户本人 + 名下每个 agent 各自的 principal。"""
+async def _my_principals(session, user, *, include_deleted: bool = True) -> set[UUID]:
+    """「我的账户」覆盖的 principal：用户本人 + 名下每个 agent 各自的 principal。
+
+    账户归属跟着 principal 走，不跟着 agent 的生命周期走：删除 agent 只停它的交易
+    能力，现金账户（含比赛奖金账户）仍在用户名下。所以这里默认把软删 agent 的
+    principal 也算进来——`/my/accounts` 与详情必须仍能看到、能操作这笔钱。
+    需要「当前可操作 agent」的调用方（account 绑定写入口）单独传 `False`。
+    """
     principals = {user.principal_id}
-    for agent in await _own_agents(session, user):
+    for agent in await _own_agents(session, user, include_deleted=include_deleted):
         principals.add(agent.principal_id)
     return principals
 
 
-async def _owned_agent(session, user, agent_id: UUID) -> Agent:
-    for agent in await _own_agents(session, user):
+async def _owned_agent(
+    session, user, agent_id: UUID, *, include_deleted: bool = True
+) -> Agent:
+    for agent in await _own_agents(session, user, include_deleted=include_deleted):
         if agent.id == agent_id:
             return agent
     raise NotFound("agent 不存在", code="agent.not_owned")
@@ -228,7 +238,9 @@ async def my_overview(user: UserDep, request: Request):
     container = _container(request)
     async with container.repo_scope() as repo:
         agents = await _own_agents(repo.session, user)
-        principals = {user.principal_id} | {a.principal_id for a in agents}
+        # 账户聚合要带上软删 agent 的 principal（钱不会随 agent 删除消失）；
+        # agent 计数仍只算活 agent，避免「已删除」出现在汇总里。
+        principals = await _my_principals(repo.session, user)
 
         accounts = []
         for principal_id in sorted(principals):
@@ -711,7 +723,7 @@ async def bind_my_account(
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        agent = await _owned_agent(repo.session, user, agent_id)
+        agent = await _owned_agent(repo.session, user, agent_id, include_deleted=False)
         account = await repo.get_account(body.account_id)
         allowed = {user.principal_id, agent.principal_id}
         if account is None or account.principal_id not in allowed:
@@ -750,7 +762,7 @@ async def unbind_my_account(
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        await _owned_agent(repo.session, user, agent_id)
+        await _owned_agent(repo.session, user, agent_id, include_deleted=False)
         binding, promoted = await UnbindAccount(repo).execute(
             agent_id=agent_id, account_id=account_id
         )
@@ -785,7 +797,7 @@ async def set_default_my_account(
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        await _owned_agent(repo.session, user, agent_id)
+        await _owned_agent(repo.session, user, agent_id, include_deleted=False)
         binding = await SetDefaultAccount(repo).execute(
             agent_id=agent_id, account_id=account_id
         )

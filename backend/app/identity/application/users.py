@@ -108,8 +108,13 @@ class LoginUser:
 class ListMyAgents:
     repo: IdentityRepositoryPort
 
-    async def execute(self, owner_user_id: UUID) -> list[Agent]:
-        return await self.repo.list_agents_by_owner(owner_user_id)
+    async def execute(
+        self, owner_user_id: UUID, *, include_deleted: bool = False
+    ) -> list[Agent]:
+        """默认排除软删；读历史等只读聚合显式传 `include_deleted=True`。"""
+        return await self.repo.list_agents_by_owner(
+            owner_user_id, include_deleted=include_deleted
+        )
 
 
 @dataclass(slots=True)
@@ -154,8 +159,12 @@ class GetMyAgent:
 
     repo: IdentityRepositoryPort
 
-    async def execute(self, owner_user_id: UUID, agent_id: UUID) -> Agent:
-        agent = await self.repo.get_agent_by_owner(owner_user_id, agent_id)
+    async def execute(
+        self, owner_user_id: UUID, agent_id: UUID, *, include_deleted: bool = False
+    ) -> Agent:
+        agent = await self.repo.get_agent_by_owner(
+            owner_user_id, agent_id, include_deleted=include_deleted
+        )
         if agent is None:
             raise NotFound("agent 不存在", code="agent.not_owned")
         return agent
