@@ -262,6 +262,17 @@ class TradingRepository(Protocol):
         self, account_id: UUID, code: str, *, for_update: bool = False
     ) -> Position | None: ...
 
+    async def get_position_for_update(
+        self, account_id: UUID, code: str
+    ) -> Position | None:
+        """锁内重读持仓（读库值，不命中会话身份映射里的旧对象）。
+
+        供跨 per-order commit 复用同一会话的循环路径使用（`expire_open_orders`
+        卖单废单）；`liquidation._cancel_open_orders` 同事务累计解冻仍用
+        `get_position(for_update=True)`。
+        """
+        ...
+
     async def list_positions(self, account_id: UUID) -> list[Position]: ...
 
     async def list_position_trades(self, account_id: UUID, codes: list[str]) -> list[Trade]:

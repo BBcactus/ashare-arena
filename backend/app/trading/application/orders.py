@@ -1357,9 +1357,10 @@ async def expire_open_orders(
                 account.sync_withdrawable()
                 await repo.save_account(account)
             else:
-                position = await repo.get_position(
-                    account.id, fresh.code, for_update=True
-                )
+                # 锁内重读持仓（列读绕过身份映射）：本循环每单 commit，同一会话里
+                # 第二张卖单可能命中上一单留下的旧 Position 对象；用旧 `frozen_qty`
+                # 解冻会把两单之间并发成交解冻的冻结重新冻回去（roadmap #20②）。
+                position = await repo.get_position_for_update(fresh.account_id, fresh.code)
                 if position is not None:
                     position.frozen_qty = max(0, position.frozen_qty - remaining)
                     await repo.save_position(position)

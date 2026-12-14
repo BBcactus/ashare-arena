@@ -47,6 +47,11 @@ stateDiagram-v2
   也可手动跑 `scripts/expire_open_orders.py`（`--dry-run` 先看）。作废与撤单走**同一套解冻账务**
   （买解冻 `frozen_remaining()`、卖解冻 `position.frozen_qty`），只把状态和 `expired_at` 写成本态，
   事件是 `trading.order_expired`（P2），agent 能区分「被日终作废」和「被撤单」。
+  **逐单 commit 的废单路径必须重读持仓**：日终作业同一会话里每单 `commit`，第二张卖单
+  若命中上一单留下的旧 `Position` 对象，会按旧 `frozen_qty` 解冻并整行回写，把两单之间
+  并发成交已解冻的冻结重新冻回去（roadmap #20②）；卖单解冻走 `get_position_for_update`
+  （列读绕过身份映射）。收口撤单在**同一事务**里多张卖单累计解冻，仍用
+  `get_position(for_update=True)` 的身份映射语义，二者不可互换。
   对 `expired` 再撤单返回 `order.expired` 拒绝码。
 - **不变式**：`auction_pending=true ⇒ status 在途`（`submitted` / `partial`，Orca 跟踪项 107）。
   `auction_pending` 是「09:15–09:30 挂单，等 09:25 按开盘价一次性撮合」的竞价池标记

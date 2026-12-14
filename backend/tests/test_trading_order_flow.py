@@ -155,6 +155,9 @@ class FakeRepo:
     async def get_position(self, account_id: UUID, code: str, *, for_update: bool = False):
         return self.positions.get((account_id, code))
 
+    async def get_position_for_update(self, account_id: UUID, code: str):
+        return self.positions.get((account_id, code))
+
     async def list_positions(self, account_id: UUID):
         return [p for (aid, _), p in self.positions.items() if aid == account_id and p.qty_total > 0]
 

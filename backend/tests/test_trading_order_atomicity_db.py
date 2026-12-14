@@ -29,7 +29,7 @@ from app.shared.events.infrastructure.models import Event
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import CN_TZ
-from app.shared.kernel.trading_rules import Side
+from app.shared.kernel.trading_rules import Fee, Side
 from app.trading.application.auction import SettleOpenAuction
 from app.trading.application.capital import AllocateCapital, EnsureUserCapital
 from app.trading.application.liquidation import LiquidateAccountAtMarket
@@ -40,7 +40,7 @@ from app.trading.application.orders import (
     expire_open_orders,
     place_order,
 )
-from app.trading.domain.matching import plan_fills
+from app.trading.domain.matching import FillPlan, MatchPlan, plan_fills
 from app.trading.domain.models import (
     Account,
     MatchSummary,
@@ -59,6 +59,7 @@ from tests.test_trading_order_flow import FakeMarket, _book, _quote, _settings
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 CODE = "600000"
+CODE2 = "600001"
 NOW = datetime(2026, 11, 19, 10, 0, 0, tzinfo=CN_TZ)
 TODAY = date(2026, 11, 19)
 #: 100 股 @10.00 的冻结 = 1000.00 + 最低佣金 5.00 + 过户费 0.01
@@ -247,6 +248,9 @@ async def _place(
     *,
     protect: dict | None = None,
     settings=None,
+    side: str = "buy",
+    qty: int = 100,
+    code: str = CODE,
 ):
     """独立事务里跑一次 place_order；异常原样抛出，拒单事件由用例自己看库。"""
     async with session_scope() as session:
@@ -256,10 +260,10 @@ async def _place(
             FakeMarket(_quote(), _book()),
             settings or _settings(),
             PlaceOrderCommand(
-                code=CODE,
-                side="buy",
+                code=code,
+                side=side,
                 price=Decimal("10.00"),
-                qty=100,
+                qty=qty,
                 protect=protect,
             ),
             principal_id=principal_id,
@@ -832,6 +836,206 @@ class _NoQuoteMarket:
 
     async def quotes(self, codes):
         return {}
+
+
+class _PauseAfterFirstCommitRepo(SqlTradingRepository):
+    """第一次 commit 后执行并发动作（模拟废单扫描期间同票卖单成交）。"""
+
+    def __init__(self, session, after_first_commit):
+        super().__init__(session)
+        self._after_first_commit = after_first_commit
+        self._commits = 0
+
+    async def commit(self) -> None:
+        await super().commit()
+        self._commits += 1
+        if self._commits == 1:
+            await self._after_first_commit()
+
+
+async def _fill_sell_order(order_id: int, account_id: UUID, *, qty: int) -> None:
+    """独立事务按 10.00 成交 `qty` 股卖单（模拟废单扫描期间的并发成交）。"""
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        order = await repo.get_order(order_id)
+        assert order is not None
+        account = await repo.get_account_for_update(account_id)
+        position = await repo.get_position_for_update(account_id, order.code)
+        assert account is not None and position is not None
+        amount = Decimal("10.00") * qty
+        plan = MatchPlan(
+            fills=(
+                FillPlan(
+                    price=Decimal("10.00"),
+                    qty=qty,
+                    amount=amount,
+                    fee=Fee(
+                        Decimal("0.00"),
+                        Decimal("0.00"),
+                        Decimal("0.00"),
+                        Decimal("0.00"),
+                    ),
+                    level=0,
+                ),
+            ),
+            benchmark=Decimal("10.00"),
+            avg_price=Decimal("10.00"),
+        )
+        await OrderMatcher.settle_fills(
+            repo=repo,
+            order=order,
+            account=account,
+            position=position,
+            plan=plan,
+            quote=_quote(),
+            now=NOW,
+            summary=MatchSummary(),
+            protection_enabled=False,
+            match_type="continuous",
+        )
+        await repo.commit()
+
+
+async def test_expire_second_sell_order_rereads_position_under_lock() -> None:
+    """同票三张卖单：A 废单提交后 C 成交，B 废单不得按旧持仓对象回写。
+
+    复现 roadmap #20②（PR #288 三轮补评审二轮 P3-2）：`expire_open_orders` 每单
+    commit，同一会话跨事务复用仓储；`get_position(for_update=True)` 命中同会话
+    强引用（路由预读/关系加载）的旧 `OmsPosition`，B 按旧 `frozen_qty=200` 解冻
+    100 并整行回写，把 C 成交已解冻的 100 重新冻回去 → `frozen_qty` 泄漏 100。
+    修复后卖单废单走 `get_position_for_update`（列读绕过身份映射）。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    extra = await _seed_security(CODE2)
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=400)
+    await _seed_position(account_id, code=CODE2, qty=100)
+    try:
+        sells = []
+        for _ in range(3):
+            placed = await _place(principal_id, side="sell", qty=100)
+            assert placed.ok, placed
+            sells.append(placed.fact["id"])
+        order_a, order_b, order_c = sells
+        snap = await _snapshot(account_id)
+        assert {(p.code, p.qty_total, p.frozen_qty) for p in snap["positions"]} == {
+            (CODE, 400, 300),
+            (CODE2, 100, 0),
+        }
+
+        filled = asyncio.Event()
+
+        async def _after_first_commit() -> None:
+            await _fill_sell_order(order_c, account_id, qty=100)
+            filled.set()
+
+        async with session_scope() as session:
+            repo = _PauseAfterFirstCommitRepo(session, _after_first_commit)
+            # 强制持有锁前 OmsPosition（模拟路由预读）：旧实现下第二次
+            # get_position 命中它；无强引用时只靠弱引用回收，探针会碰运气通过。
+            held = (
+                await session.execute(
+                    select(OmsPosition).where(
+                        OmsPosition.account_id == account_id,
+                        OmsPosition.code == CODE,
+                    )
+                )
+            ).scalar_one()
+            assert held.frozen_qty == 300, "锁前对象仍是旧值（证明强引用生效）"
+            result = await expire_open_orders(repo, _settings(), now=CLOSE_NOW)
+            assert result.ok, result
+            assert filled.is_set()
+
+        snap = await _snapshot(account_id)
+        positions = {p.code: p for p in snap["positions"]}
+        # C 成交后 400-100=300；A/B 废单解冻后 frozen 应为 0
+        assert (
+            positions[CODE].qty_total,
+            positions[CODE].qty_available,
+            positions[CODE].frozen_qty,
+        ) == (300, 300, 0), "卖单废单用陈旧持仓对象回写，覆盖了并发成交"
+        assert (positions[CODE2].qty_total, positions[CODE2].frozen_qty) == (100, 0)
+        status = {o.id: o.status for o in snap["orders"]}
+        assert status == {order_a: "expired", order_b: "expired", order_c: "filled"}
+    finally:
+        await _cleanup(
+            account_id,
+            principal_id,
+            security_inserted=security_inserted,
+            extra_security_codes=(CODE2,) if extra else (),
+        )
+
+
+async def test_expire_multi_sell_orders_with_partial_fill_keeps_account_consistent() -> None:
+    """两持仓两张卖单 + 其中一张部分成交：废单后 frozen_qty/cash/available 正确。
+
+    两张卖单 100 股各一张；A 废单提交后 B 并发成交 50 股（部分成交），再废 B。
+    B 只解冻剩余 50，已成交的 50 不再动；卖出回款与费用按 50 股入账。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    extra = await _seed_security(CODE2)
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=400)
+    await _seed_position(account_id, code=CODE2, qty=100)
+    try:
+        placed = []
+        for _ in range(2):
+            result = await _place(principal_id, side="sell", qty=100)
+            assert result.ok, result
+            placed.append(result.fact["id"])
+        order_a, order_b = placed
+
+        filled = asyncio.Event()
+
+        async def _after_first_commit() -> None:
+            await _fill_sell_order(order_b, account_id, qty=50)
+            filled.set()
+
+        async with session_scope() as session:
+            repo = _PauseAfterFirstCommitRepo(session, _after_first_commit)
+            held = (
+                await session.execute(
+                    select(OmsPosition).where(
+                        OmsPosition.account_id == account_id,
+                        OmsPosition.code == CODE,
+                    )
+                )
+            ).scalar_one()
+            assert held.frozen_qty == 200, "锁前对象仍是旧值（证明强引用生效）"
+            result = await expire_open_orders(repo, _settings(), now=CLOSE_NOW)
+            assert result.ok, result
+            assert filled.is_set()
+
+        snap = await _snapshot(account_id)
+        positions = {p.code: p for p in snap["positions"]}
+        # CODE：400-50=350，A 剩余 100 + B 剩余 50 全部解冻 → frozen 0
+        assert (
+            positions[CODE].qty_total,
+            positions[CODE].qty_available,
+            positions[CODE].frozen_qty,
+        ) == (350, 350, 0)
+        assert (
+            positions[CODE2].qty_total,
+            positions[CODE2].qty_available,
+            positions[CODE2].frozen_qty,
+        ) == (100, 100, 0)
+        # 卖出 50 股 @10 = 500；佣金 5 + 印花税 0.25 + 过户费 0.01 = 5.26
+        assert snap["cash"] == Decimal("100494.74")
+        assert snap["frozen_cash"] == Decimal("0.00")
+        assert snap["withdrawable_cash"] == Decimal("100494.74")
+        orders = {o.id: o for o in snap["orders"]}
+        assert orders[order_a].status == "expired"
+        assert orders[order_b].status == "expired"
+        assert orders[order_b].filled_qty == 50
+    finally:
+        await _cleanup(
+            account_id,
+            principal_id,
+            security_inserted=security_inserted,
+            extra_security_codes=(CODE2,) if extra else (),
+        )
 
 
 async def test_liquidation_rereads_account_under_lock_when_orm_instance_held() -> None:
