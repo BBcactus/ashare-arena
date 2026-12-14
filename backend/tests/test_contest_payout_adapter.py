@@ -25,6 +25,9 @@ class FakeTradingRepo:
     ) -> Account | None:
         return self.account if account_id == self.account.id else None
 
+    async def get_account_for_update(self, account_id: int) -> Account | None:
+        return self.account if account_id == self.account.id else None
+
     async def save_account(self, account: Account) -> None:
         self.account = account
 

@@ -62,7 +62,11 @@ class BindAccountPlaybook:
         playbook_id: int | None,
         agent_id: UUID | None = None,
     ) -> Account:
-        account = await self.repo.get_account(account_id, for_update=True)
+        # 锁内重读（roadmap #20①）：本用例只改 `playbook_id`，但 `save_account`
+        # 会按调用方对象回写多列。调用方（owner/agent 路由）在同一个会话里可能已
+        # 读过账户，`get_account(for_update=True)` 命中身份映射返回旧快照；锁内
+        # 用列读拿最新现金，避免把并发入金/结算写回旧值。
+        account = await self.repo.get_account_for_update(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
         if (
@@ -382,7 +386,9 @@ class RenameAccount:
     MAX_NAME = 32
 
     async def execute(self, *, account_id: UUID, name: str) -> Account:
-        account = await self.repo.get_account(account_id)
+        # 改名只该改名字（roadmap #20①）：锁内重读列值，`save_account` 才不会把
+        # 锁前快照里的现金/冻结/归档状态写回，覆盖并发入金或撮合结算。
+        account = await self.repo.get_account_for_update(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
         clean_name = (name or "").strip()
@@ -515,7 +521,9 @@ class RestoreAccount:
     repo: TradingRepository
 
     async def execute(self, *, account_id: UUID) -> Account:
-        account = await self.repo.get_account(account_id)
+        # 恢复同样只该清 `archived_at`（roadmap #20①）：锁内列读保证 `save_account`
+        # 不会用锁前的现金/冻结覆盖并发入金或结算。
+        account = await self.repo.get_account_for_update(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
         if not account.archived:

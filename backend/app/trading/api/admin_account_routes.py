@@ -204,7 +204,9 @@ async def admin_update_account_rules(
         raise InvalidArgument("没有要修改的字段", code="account.no_rules_change")
     container = _container(request)
     async with container.repo_scope() as repo:
-        account = await repo.get_account(account_id)
+        # 锁内列读（roadmap #20①）：本入口只改规则，但 `save_account` 按调用方对象
+        # 回写多列；`get_account` 命中身份映射时是旧快照，会覆盖并发入金/结算。
+        account = await repo.get_account_for_update(account_id)
         if account is None:
             raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
         if _is_contest_account(account):
