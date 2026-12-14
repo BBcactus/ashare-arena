@@ -952,15 +952,42 @@ order_cancel_all(
 
 ## 9. S5 拒因结构化
 
-> **落地进度（2026-12-15）**：**MCP 透传 detail 已落地**——`ArenaError.detail` /
-> `_request` 收 REST 的 `data.detail`（仅 dict，非 dict 当没有）/ `_gap` 把结构化字段追加成
-> `…｜细节：k=v, k=v`：`expected`、`suggest` 排最前，其余键按键名升序（顺序稳定，可解析可断言）；
-> 标量原样 `str()`、容器压成紧凑 JSON（`sort_keys`），MCP 层不改写数值口径；细节段
-> `_DETAIL_MAX_CHARS=600` 字符、整条 gap `_GAP_MAX_CHARS=1200` 字符，按「条」截断补 `…`
-> （整条上界只在追加细节段时生效，无 detail 文本逐字不变）；敏感键（键名转小写去 `_`/`-` 后含
-> `token`/`password`/`secret`/`apikey`/`authorization`/`cookie`/`credential` 等）整条不输出，
-> 嵌套对象递归同样过滤。agent 面向的契约写在 `docs/mcp-tools.md` §一（那份会被切进技能包，
-> 单文件预算 10KB 只剩几百字节，故只写要点，细则在本节）。用例 `backend/tests/test_mcp_error_detail.py`。
+> **落地进度（2026-12-15）**：**MCP 透传 detail 已落地**（含 PR #327 复审修复）。
+>
+> **接口**：`ArenaError.detail` 接 REST 的 `data.detail`（仅 dict，非 dict 当没有）；`_gap` 在有
+> detail 且清洗后非空时，在 `gap` 末尾追加 `｜细节：{…}`——**紧凑 JSON**（`separators=(",",":")`，
+> `ensure_ascii=False`），机器直接 `json.loads` 即可，不再有 `k=v, k=v` 的分隔符歧义。
+> `｜细节：` 前缀保留，细节段永远是 `gap` 的**最后一段**（message 里碰巧含同名前缀时用 `rsplit` 切）。
+>
+> **键序**：`expected`、`suggest` 排最前（键名匹配**不区分大小写**，输出保留原始拼写），其余键名升序。
+> 键名不归一化改写（`Expected` 与 `expected` 并存时都算优先级键，按原键名排序）。
+>
+> **值**：MCP 层不改写数值口径——标量原样（非 JSON 原生类型 `Decimal`/`date`/`UUID`/`datetime`
+> 转 `str`），容器原样成 JSON 树（`list`/`tuple` 都成数组）。
+>
+> **过滤（键名 + 值双重）**：
+> - 敏感键：键名转小写去 `_`/`-` 后含 `token`/`password`/`passwd`/`pwd`/`secret`/`apikey`/`accesskey`/
+>   `privatekey`/`authorization`/`authorisation`/`cookie`/`credential`/`sessionid` 的**整条不输出**；
+> - 敏感值：字符串标量（含嵌套容器里的每个标量）命中
+>   `(?i)(?<![A-Za-z0-9])(bearer\s+\S+|authorization\s*:|token\s*=|api[_-]?key\s*[=:]|secret\s*[=:])`
+>   的**整条不输出**（顶层条目整个丢弃；嵌套 dict 丢该键、list 丢该元素；容器里的条目全被丢掉时
+>   该容器本身也不输出）。前导用 `(?<![A-Za-z0-9])` 而不是 `\b`：`_` 在 `\b` 里算词字符，`x_token=…` 会漏。
+>   键名是良性的、凭证在值里的情况（`debug: "Bearer …"`、`echo: "Authorization: …"`、`message: "token=…"`）靠这条挡住。
+> - 不回显请求体/用户输入；不把 REST 之外的任何东西塞进 detail。
+>
+> **遍历与深度**：清洗是**迭代**遍历（显式栈，不递归）。容器嵌套超过 `_MAX_DETAIL_DEPTH=20` 层或
+> 出现循环引用 → 折叠成 `"…"`（`_gap` 永不 `RecursionError`）。`_gap` 外层另有
+> `try/except Exception` 兜底：渲染环节任何意外都降级为不带细节段的旧文本（错误渲染是最后一环，不能再抛）。
+>
+> **长度上界**：细节段 `_DETAIL_MAX_CHARS=600` 字符、整条 gap `_GAP_MAX_CHARS=1200` 字符。
+> 装不下时按条丢弃低优先级的尾部条目，JSON 末尾补 `…`（解析前去掉尾部 `…` 再 `json.loads`）；
+> 只剩最高优先级一条且是字符串值时把字符串截短；是容器时整条放弃（不输出半截 JSON）。
+> 整条 gap 上界只在追加细节段时生效——**无 detail 时文本与旧版逐字一致**。
+>
+> **契约落点**：`docs/mcp-tools.md` §一 只留一行指针（那一节被切进技能包 `references/tools-index.md`，
+> 单文件预算 10240 字节，2026-12-15 实测 9983、余量 257 字节）；完整规则就是本节。
+> 用例 `backend/tests/test_mcp_error_detail.py`（31 条）。
+>
 > 本节**其余部分未做**：统一的 `rejection` 对象（`price_band`/`counters`/`facts`/`resume`）、
 > `domain/price_band.py` 单一区间事实源、`oms_order_reject` 落库与 `order_query(kind=rejections)`
 > 查询、`_gap` 返回结构化 `rejection` 字段。
