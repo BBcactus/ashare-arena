@@ -1,0 +1,215 @@
+"""真库锁序回归（roadmap #20④ 同题）：归档退款不得「账户行 → 本金池行」。
+
+基线缺陷：`ArchiveAccount.archive` 先锁账户行，退款时 `refund_archived_account`
+才去锁本金池行（账户 → 池）；而 `AllocateCapital` / `WithdrawCapital` 固定
+「池 → 账户」。两个事务交叉等待，Postgres 报 `40P01`（deadlock detected，
+PR #323 对抗评审实测；基线同样复现）。
+
+修复：归档在 advisory 之后、账户行之前先解析 principal 并预锁本金池，
+锁序变成 **advisory → 池 → 账户**，与资金流一致；退款复用预锁的池对象，
+不再回头取池行。
+
+必须真库：行锁等待与死锁检测（40P01 / 55P03）只有真 Postgres 能给。
+"""
+from __future__ import annotations
+
+import asyncio
+import uuid
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.shared.infra.db import session_scope
+from app.trading.application.binding import ArchiveAccount
+from app.trading.application.capital import AllocateCapital, EnsureUserCapital
+from app.trading.infrastructure.sql_repository import SqlTradingRepository
+from tests.test_trading_order_atomicity_db import _cleanup, _seed_account, _snapshot
+from tests.test_trading_place_order_lock_order_db import _wait_for_progress
+
+pytestmark = pytest.mark.asyncio(loop_scope="session")
+
+_AMOUNT = Decimal("100000.00")
+_POOL_FOR_UPDATE = (
+    "select 1 from user_capital where principal_id = :pid for update"
+)
+_ACCOUNT_FOR_UPDATE = "select 1 from capital_account where id = :aid for update"
+
+
+async def _seed_user_principal() -> uuid.UUID:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text(
+                    "insert into principal (kind, display_name)"
+                    " values ('user', :tag) returning id"
+                ),
+                {"tag": f"r120-{uuid.uuid4().hex[:10]}"},
+            )
+        ).scalar_one()
+
+
+async def _fund_account(principal_id: uuid.UUID) -> uuid.UUID:
+    """建户 + 从本金池分配 10 万：账户与池子处于会计一致状态。"""
+    account_id = await _seed_account(principal_id, cash="0")
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        await EnsureUserCapital(repo).execute(principal_id)
+        await AllocateCapital(repo).execute(
+            principal_id=principal_id,
+            account_id=account_id,
+            amount=_AMOUNT,
+        )
+    return account_id
+
+
+class _PoolAttemptRepo(SqlTradingRepository):
+    """归档第一次尝试锁本金池时发信号（预锁或退款兜底都会经过这里）。"""
+
+    def __init__(self, session: AsyncSession, attempt: asyncio.Event) -> None:
+        super().__init__(session)
+        self._attempt = attempt
+
+    async def ensure_user_capital(self, *args, **kwargs):
+        self._attempt.set()
+        return await super().ensure_user_capital(*args, **kwargs)
+
+    async def get_user_capital(self, principal_id, *, for_update: bool = False):
+        if for_update:
+            self._attempt.set()
+        return await super().get_user_capital(principal_id, for_update=for_update)
+
+
+async def _hold_pool_then_account(
+    principal_id: uuid.UUID,
+    account_id: uuid.UUID,
+    *,
+    pool_locked: asyncio.Event,
+    pool_attempt: asyncio.Event,
+    touched_account: asyncio.Event,
+    release: asyncio.Event,
+    errors: list[BaseException],
+) -> None:
+    """资金流一侧：先池行、再账户行（与 Allocate/Withdraw 同序）。"""
+    async with session_scope() as session:
+        await session.execute(text("set local deadlock_timeout = '100ms'"))
+        await session.execute(text(_POOL_FOR_UPDATE), {"pid": principal_id})
+        pool_locked.set()
+        await pool_attempt.wait()
+        try:
+            await session.execute(text(_ACCOUNT_FOR_UPDATE), {"aid": account_id})
+            touched_account.set()
+            await release.wait()
+        except DBAPIError as exc:  # 死锁受害者可能是资金流这一侧
+            errors.append(exc)
+        await session.rollback()
+
+
+async def _archive_with_signal(
+    account_id: uuid.UUID,
+    pool_attempt: asyncio.Event,
+    results: list,
+    errors: list[BaseException],
+) -> None:
+    async with session_scope() as session:
+        await session.execute(text("set local deadlock_timeout = '100ms'"))
+        repo = _PoolAttemptRepo(session, pool_attempt)
+        try:
+            results.append(await ArchiveAccount(repo).archive(account_id=account_id))
+        except DBAPIError as exc:
+            errors.append(exc)
+            await session.rollback()
+
+
+async def test_archive_refund_does_not_deadlock_with_allocate() -> None:
+    """归档（账户 → 池）与资金分配（池 → 账户）不得互等成死锁。
+
+    基线：资金流先持池行；归档先锁账户行，退款时再等池行；资金流随后等
+    账户行 → 40P01。修复后归档按「池 → 账户」预锁：资金流持池时归档只等池、
+    不持账户；资金流拿账户后释放，归档再继续，全程无环。
+    """
+    principal_id = await _seed_user_principal()
+    account_id = await _fund_account(principal_id)
+    initial_pool = await _pool_state(principal_id)
+
+    pool_locked = asyncio.Event()
+    pool_attempt = asyncio.Event()
+    touched_account = asyncio.Event()
+    release = asyncio.Event()
+    errors: list[BaseException] = []
+    results: list = []
+    allocator = asyncio.create_task(
+        _hold_pool_then_account(
+            principal_id,
+            account_id,
+            pool_locked=pool_locked,
+            pool_attempt=pool_attempt,
+            touched_account=touched_account,
+            release=release,
+            errors=errors,
+        )
+    )
+    archive = None
+    try:
+        await asyncio.wait_for(pool_locked.wait(), timeout=10)
+        archive = asyncio.create_task(
+            _archive_with_signal(account_id, pool_attempt, results, errors)
+        )
+        # 归档走到「要池行」这一步（两种锁序都会）；随后资金流去碰账户行
+        await _wait_for_progress(tasks=(archive, allocator), events=(pool_attempt,))
+        # 基线在此成环；修复后资金流立即拿到账户行（归档还没锁账户）
+        await _wait_for_progress(tasks=(archive, allocator), events=(touched_account,))
+        release.set()
+        await asyncio.wait_for(asyncio.gather(archive, allocator), timeout=10)
+
+        sqlstates = [getattr(exc.orig, "sqlstate", None) for exc in errors]
+        assert "40P01" not in sqlstates, (
+            f"归档退款与资金分配互等成死锁（sqlstates={sqlstates}）"
+        )
+        assert errors == [], errors
+        assert results and results[0].refunded == _AMOUNT, results
+
+        snap = await _snapshot(account_id)
+        assert [order.status for order in snap["orders"]] == []
+        assert snap["cash"] == Decimal("0.00")
+        assert snap["withdrawable_cash"] == Decimal("0.00")
+        pool = await _pool_state(principal_id)
+        assert pool == (initial_pool[0], initial_pool[1] + _AMOUNT), pool
+        async with session_scope() as session:
+            archived_at = (
+                await session.execute(
+                    text("select archived_at from capital_account where id = :aid"),
+                    {"aid": account_id},
+                )
+            ).scalar_one()
+        assert archived_at is not None
+    finally:
+        release.set()
+        for task in (archive, allocator):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *[task for task in (archive, allocator) if task is not None],
+            return_exceptions=True,
+        )
+        await _cleanup(account_id, principal_id, security_inserted=False)
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from principal where id = :pid"), {"pid": principal_id}
+            )
+
+
+async def _pool_state(principal_id: uuid.UUID) -> tuple[Decimal, Decimal]:
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                text(
+                    "select total_capital, available_capital"
+                    " from user_capital where principal_id = :pid"
+                ),
+                {"pid": principal_id},
+            )
+        ).one()
+    return row[0], row[1]

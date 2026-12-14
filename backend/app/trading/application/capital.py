@@ -4,7 +4,8 @@
 - 真钱先归用户级本金池，默认 100 万；管理员充值只增 total。
 - 一个用户最多 5 个活跃个人账户；单账户现金上限 100 万。
 - 分配扣池、转出回池、销户归档全额回流；收益不自动转出。
-- 所有金额走 Decimal，池行与账户行同事务加锁（先池后账户，固定加锁顺序防死锁）。
+- 所有金额走 Decimal，池行与账户行同事务加锁（**池 → 账户**，固定加锁顺序防死锁；
+  归档退款由 `ArchiveAccount` 先预锁池再锁账户，不在账户行之后回头取池）。
 """
 from __future__ import annotations
 
@@ -545,11 +546,20 @@ def _deposit_dedupe_key(principal_id: UUID, idempotency_key: str | None) -> str:
 
 
 async def refund_archived_account(
-    repo: TradingRepository, account: Account
+    repo: TradingRepository,
+    account: Account,
+    *,
+    owner_principal: UUID | None = None,
+    pool: UserCapitalPool | None = None,
 ) -> CapitalTransferRecord | None:
     """归档回流：把账户可用现金全额退回归属用户的本金池。
 
     找不到归属用户（平台 agent / owner）就跳过；没有可用现金也跳过。
+
+    **锁序**：本函数单独调用时按「池 → 账户」加锁（与 Allocate/Withdraw 一致）。
+    `ArchiveAccount` 已按「advisory → 池 → 账户」预锁池时传入 `owner_principal`/
+    `pool`——本函数不再在账户行之后回头取池行，否则就是「账户 → 池」反向边，
+    与资金流交叉等待会死锁（PR #323 对抗评审实测 40P01）。
 
     **盈亏要记进池子的 `total_capital`**：`initial_capital` 记的是「这个账户还占着
     池子多少钱」，可用现金与它对不上就是这段交易赚了或亏了。只加 available 不加
@@ -559,12 +569,14 @@ async def refund_archived_account(
     """
     if account.available_cash <= 0:
         return None
-    owner_principal = await repo.resolve_user_principal(account.principal_id)
+    if owner_principal is None:
+        owner_principal = await repo.resolve_user_principal(account.principal_id)
     if owner_principal is None:
         return None
 
-    # 固定加锁顺序：先池后账户（与 Allocate/Withdraw 一致）
-    pool = await EnsureUserCapital(repo).execute(owner_principal, for_update=True)
+    # 固定加锁顺序：先池后账户（与 Allocate/Withdraw 一致）；已预锁则直接复用。
+    if pool is None:
+        pool = await EnsureUserCapital(repo).execute(owner_principal, for_update=True)
     # 锁内按列重读（绕过身份映射）：调用方（ArchiveAccount）在锁前可能读过同一账户，
     # 拿身份映射里的旧对象算退款额会把并发成交/出入金抹掉（PR #292 对抗评审 P2-2）。
     locked = await repo.get_account_for_update(account.id)

@@ -16,7 +16,11 @@ from uuid import UUID
 
 from app.shared.kernel.errors import Conflict, Forbidden, NotFound
 from app.shared.kernel.time import now_cn, now_utc, trade_date_of
-from app.trading.application.capital import announce_capital_change, refund_archived_account
+from app.trading.application.capital import (
+    EnsureUserCapital,
+    announce_capital_change,
+    refund_archived_account,
+)
 from app.trading.application.contest_gate import ensure_contest_binding_unlockable
 from app.trading.domain.account_rules import build_account_rules
 from app.trading.domain.models import Account, AccountBinding, OrderStatus
@@ -428,6 +432,18 @@ class ArchiveAccount:
             raise Conflict(
                 "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
             )
+        # 固定加锁顺序：advisory → 本金池 → 账户行（与 Allocate/Withdraw 的
+        # 「池 → 账户」一致）。归档退款要在锁住账户行之后动池；若此时才去取池行，
+        # 就与资金流的「池 → 账户」构成 ABBA（PR #323 对抗评真实测 40P01）。
+        # principal 解析是只读；归档是冷路径，多锁一次池行换取单一偏序。
+        owner_principal = await self.repo.resolve_user_principal(account.principal_id)
+        pool = None
+        if owner_principal is not None:
+            pool = await self.repo.get_user_capital(owner_principal, for_update=True)
+            if pool is None:
+                pool = await EnsureUserCapital(self.repo).execute(
+                    owner_principal, for_update=True
+                )
         # 锁内重读账户列值（绕过身份映射）：闸门与退款都必须基于库里的现金/冻结，
         # 不能用锁前读到的对象——它可能早于锁等待期间提交的成交/出入金。
         account = await self.repo.get_account_for_update(account_id)
@@ -475,9 +491,11 @@ class ArchiveAccount:
         account.archived_at = now_utc()
         await self.repo.update_account_archived_at(account_id, account.archived_at)
         # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）。
-        # 退款在锁内重读账户（refund_archived_account 内部 get_account_for_update），
+        # 池行已在上方按「池 → 账户」预锁，这里只重读账户（同一把账户行锁），
         # 金额按库里的最新可用现金算，不会多退。
-        transfer = await refund_archived_account(self.repo, account)
+        transfer = await refund_archived_account(
+            self.repo, account, owner_principal=owner_principal, pool=pool
+        )
         # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单），钱已退回、余额为 0
         await announce_capital_change(
             self.repo, account, kind="account_archived", amount=None, reason="账户已归档"
