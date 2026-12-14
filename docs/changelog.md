@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：评审修复轮——规则读移 advisory 后 + 保护链 advisory 全覆盖 + 归档不建池（roadmap #20④，2026-12-14）
+
+- **缺陷（先复现）**：① **P2-1 陈旧仓位**：BUY 在取 advisory 之前读持仓交给 `check_agent_rules`；并发成交在「锁前读」与 advisory 之间提交时，旧快照会放过实际超限的加仓单（100 股 @10 + 现金 9000 买 400 股，旧快照 50% 放行，真实 54.5% 应拒）。② **触发认领 ↔ 清算**：`_claim` 先锁本腿 trigger、再按 id 升序锁 OCO 兄弟腿，清算 `cancel_account_protections` 按 id 降序逐腿更新；两边各持一条腿互等，真库 `40P01`（head/base 均复现）。子单 `place_order` 与 `_fire` 之间 commit，本身不在持仓事务里持 trigger 行，但也要按同一偏序在锁持仓行前取 advisory。③ **P2-3 零现金归档建池**：归档预锁池走 `EnsureUserCapital`，账户没有池就新建一行默认本金 `1,000,000` 的 `user_capital`（零现金账户归档实测 +1 行），既污染数据也把「账户 → 池」反向边加回来。
+- **修法**：① BUY 的持仓读移到 `try_lock_account` + 账户行锁之后（无锁只读，不加回持仓行锁）；② `_claim` / `cancel_trigger` 在多行 trigger 写之前取 advisory（拿不到跳过本轮）；`_fire` 拒单回写重新取 advisory 并在锁内重读 trigger、只推进仍 `firing` 的腿（不复活 `cancelled`）；保护子单在锁持仓行前取 advisory（`account.busy`）；成功回写 `child_live` 也加 `firing` 状态守卫；③ 归档只锁**已存在**的池，不存在就不建、不锁、不退款；`Allocate`/`Withdraw` 在 `EnsureUserCapital` 前取同一把 advisory。无迁移、无接口/事件契约变化。
+- **红→绿**：4 个真库文件共 10 条锁序用例（place 5 / archive 3 / trigger 1 / liquidation 1）。先红证据：规则读移回 advisory 前 → 订单成功入队；去掉子单 advisory → 调用序 `['position']` + `55P03`；去掉 `_claim` advisory → `sqlstates=['40P01']`；恢复归档建池 → `pool_count=1`；去掉分配 advisory → 无 `account.busy` 且建池成功。修复后 **10 passed**。
+- **变异**：上述 5 条分别回退，各 1 failed（`40P01` / `['position']` / 订单入队 / `pool_count=1` / 无 busy）；每次恢复后重新全绿。
+- **门禁**（临时库 `arena_r120_lockorder5_4084cad54d61`，126 张表 / `20261289_board_rank_stale_codes`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6823 passed / 70 skipped（325.08s，exit 0）**；`ruff check app tests` green；`mypy app` **540**（`origin/develop` @ 093a4f04 基线 543；按「文件 + 错误消息」归一化集合 diff **新增 0 / 消失 0**，减少的 3 条是同一 `UUID | None` 告警的重复行被 `assert id is not None` 收窄）；`check_docs.py` 0 error 0 warning；`check-layering.py` 0 个新增 / 4 个存量；`check-migration.py` 137 / 0 新增 / 1 存量、单头；`alembic check` 无漂移；`alembic_roundtrip_smoke` 413 步；`check_changelog_monotonic` 通过（基线 567 段，原有段落一段不少）。
+- **文档**：`trading-engine.md` §四锁序表补「保护子单/认领/整组撤/拒单回写」并改写三条不变量与残余；`roadmap.md` #20④ 补本轮结论与用例名。
+- **残余 / 注意**：只剩三处单行 trigger 写（`_touch_observation`/`_recover_one`/`_fire` 成功回写）不取 advisory，叶子锁不成环。保护子单的 advisory 覆盖其 quote fetch（非阻塞，撮合/清算只跳过本轮）；归档对「有现金但无池」的手工账户跳过退款（不建池）；`Allocate`/`Withdraw` 在撮合/清算持锁时返回 `account.busy`（与 place/cancel 同口径）。
+
 ### ✅ 已落地：BUY 不锁持仓行 + 归档先锁池 + 清算先取 advisory，收口三组 ABBA 锁序（roadmap #20④，2026-12-14）
 
 - **缺陷（先复现）**：三组反向锁序，真库均可报 `40P01`。① `place_order` 不区分方向先锁持仓行，BUY 随后才取 advisory 与账户行；清算按「账户行 → 持仓行」加锁，已有持仓加仓时互等。② `ArchiveAccount` 先锁账户行、退款时才锁本金池行（账户 → 池），与 `AllocateCapital`/`WithdrawCapital` 的「池 → 账户」互等（PR #323 对抗评审实测）。③ `LiquidateAccountAtMarket` 直接「账户行 → 订单行」（无 advisory），撮合是「advisory → 订单行 → 账户行」，清算持账户行等订单行、撮合持订单行等账户行。`try_lock_account` 是非阻塞的 `pg_try_advisory_xact_lock`：对手只持 advisory 时下单/撮合直接跳过，构不成环——三组复现都用行锁会话。
