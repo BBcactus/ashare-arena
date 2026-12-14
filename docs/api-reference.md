@@ -659,7 +659,7 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 | GET | `/portfolio/trigger?status=&limit=&account_id=&scope=` | 触发单（条件单/保护单）列表：`status` 可多值（`pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected`），默认全部；fact 回显 `account_id/account_name/source` + `items[]`。用户端账户详情「条件单」tab 用它列列表（撤单按钮只对 `pending_fill/armed/paused` 出现） |
 | GET | `/trigger/{id}?account_id=&scope=` | 单条触发单；不属于自己 → 404 `trigger.not_found` |
 | POST | `/trigger/{id}/cancel` | 撤保护单：body `{oco=true?, reason?, account_id?}`；`oco=true`（默认）整组撤、`false` 只撤该腿；只能撤 `pending_fill/armed/paused`，`firing/child_live` 起来后 409 `trigger.not_cancellable` |
-| GET | `/portfolio/order?status=&date=&account_id=&scope=` | 当日委托，同上回显；每行另有 `last_match_skip`（最近一次撮合跳过原因码，无则 null）与 `last_match_at`（该原因的写入时刻，北京时间 ISO，无则 null，roadmap #17） |
+| GET | `/portfolio/order?status=&date=&account_id=&scope=` | 当日委托，同上回显；每行另有 `last_match_skip`（最近一次撮合跳过原因码，无则 null）与 `last_match_at`（该状态的写入/清除时刻，北京时间 ISO，无则 null，roadmap #17）。数据可用的轮次会刷新或清空旧原因（部分成交/`slippage` 不算跳过） |
 | GET | `/portfolio/trade?date=&account_id=&scope=` | 当日成交，同上回显 |
 | GET | `/portfolio/order/{id}?account_id=&scope=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`）；同样带 `last_match_skip/last_match_at` |
 | POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → autoexec（held）→ 交易时段 → 行情/资金 → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ **agent 自设规则**（`rule.max_position_pct` / `rule.no_buy_after_limit_up` / `rule.forbid_board_buy` / `rule.stop_loss` / `rule.max_orders_per_day`，只拦 BUY）→ mandate，返回已入队；带 protect 时 fact 多一个 `protection` 块：`oco_group/trigger_ids/status/stop_price/take_profit_price`） |

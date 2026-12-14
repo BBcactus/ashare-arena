@@ -14,7 +14,10 @@ import pytest
 
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
-from app.trading.application.matching import should_record_match_skip
+from app.trading.application.matching import (
+    MATCH_SKIP_CODES,
+    should_record_match_skip,
+)
 from app.trading.application.orders import cancel_order, place_order
 from app.trading.domain.models import (
     BookLevel,
@@ -28,6 +31,7 @@ from tests.test_trading_order_flow import (
     PERSONAL_ACCOUNT_ID,
     TODAY,
     FakeMarket,
+    FakeRepo,
     _buy,
     _matcher,
     _quote,
@@ -236,8 +240,12 @@ def test_threshold_decision_is_pure():
 
 
 @pytest.mark.asyncio
-async def test_partial_fill_keeps_last_skip():
-    """部分成交仍在等剩余量：跳过原因不清。"""
+async def test_partial_fill_clears_stale_skip_and_refreshes_time():
+    """`book.stale` → 盘口恢复 → 部分成交：旧原因必须清空，时间刷新。
+
+    这正是评审对抗实测的反例：旧实现只在「跳过」时写，部分成交后仍挂着
+    `book.stale`，与真实（数据已恢复、成交已发生）相反。
+    """
     repo, _account_id, order = await _sell_setup()
     order.last_match_skip = "book.stale"
     order.last_match_at = NOW - timedelta(seconds=5)
@@ -251,8 +259,95 @@ async def test_partial_fill_keeps_last_skip():
     fresh = repo.orders[order.id]
     assert fresh.status is OrderStatus.PARTIAL
     assert fresh.filled_qty == 1000
-    assert fresh.last_match_skip == "book.stale"
-    assert fresh.last_match_at == NOW - timedelta(seconds=5)
+    assert fresh.last_match_skip is None
+    assert fresh.last_match_at == NOW
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_with_slippage_does_not_persist_slippage():
+    """部分成交 + `slippage` gap：滑点是成交质量指标，不得作为跳过原因落库。"""
+    repo, market = _setup()
+    await place_order(repo, market, _settings(), _buy(1000), now=NOW)
+    order = repo.orders[1]
+    order.last_match_skip = "book.stale"
+    order.last_match_at = NOW - timedelta(seconds=5)
+    book = BookView(
+        code="600000",
+        bids=(BookLevel(Decimal("9.00"), 500),),
+        asks=(BookLevel(Decimal("10.00"), 500),),
+        ts=NOW,
+        ingested_at=NOW,
+        trade_date=TODAY,
+        source="test",
+    )
+    matcher = _matcher(repo, FakeMarket(_quote(), book))
+    summary = MatchSummary()
+
+    await matcher._apply(order=order, quote=_quote(), book=book, now=NOW, summary=summary)
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.PARTIAL
+    assert "600000:slippage" in summary.skipped
+    assert fresh.last_match_skip is None
+    assert fresh.last_match_at == NOW
+
+
+@pytest.mark.asyncio
+async def test_plan_gap_is_persisted_without_separate_skip_write():
+    """数据可用但限价内无成交：plan gap 随订单行保存，显示 `book.no_fill_in_limit`。"""
+    repo, _account_id, order = await _sell_setup()
+    book = _sell_book(("9.40", 500))  # 卖单限价 9.50，买盘够不着
+    matcher = _matcher(repo, FakeMarket(_quote(), book))
+    summary = MatchSummary()
+
+    await matcher._apply(order=order, quote=_quote(), book=book, now=NOW, summary=summary)
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.filled_qty == 0
+    assert summary.skipped == {"600000:book.no_fill_in_limit": 1}
+    assert fresh.last_match_skip == "book.no_fill_in_limit"
+    assert fresh.last_match_at == NOW
+    # 走的是订单行保存（与撮合同事务），不是额外的可见性 UPDATE。
+    assert repo.skip_writes == 0
+
+
+def test_persistable_codes_exclude_slippage():
+    """落库码表是正表：`slippage` 与部分成交不是跳过原因。"""
+    assert "slippage" not in MATCH_SKIP_CODES
+    assert "quote.book_skew" in MATCH_SKIP_CODES
+    assert "book.no_fill_in_limit" in MATCH_SKIP_CODES
+
+
+class _BrokenSkipRepo(FakeRepo):
+    """可见性写入必炸的仓储：证明失败只丢可见性。"""
+
+    async def record_match_skip(self, *args, **kwargs):
+        raise RuntimeError("visibility write failed")
+
+
+@pytest.mark.asyncio
+async def test_visibility_write_failure_keeps_skip_reason_and_order():
+    repo, _account_id, order = await _sell_setup()
+    broken = _BrokenSkipRepo()
+    broken.accounts = repo.accounts
+    broken.orders = repo.orders
+    matcher = _matcher(broken, FakeMarket(_quote(), _sell_book(("9.99", 500))))
+    summary = MatchSummary()
+
+    await matcher._apply(
+        order=order,
+        quote=None,
+        book=_book_with_ts(NOW),
+        now=NOW,
+        summary=summary,
+    )
+
+    fresh = broken.orders[order.id]
+    assert summary.skipped == {"600000:quote.missing": 1}
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.last_match_skip is None
+    assert broken.skip_writes == 0
 
 
 @pytest.mark.asyncio

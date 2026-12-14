@@ -266,11 +266,24 @@ session 身份映射时，`get_account(..., for_update=True)` 返回的是会话
 写入有界：原因变化立即写；同一原因在 `matcher_skip_write_interval_seconds`
 （默认 60s，可配置）内不重复 UPDATE——matcher 每 3 秒一轮，不节流会对每张在途委托
 每轮写一次库。节流判断同时出现在应用层（省掉明知不会写的往返）与仓储的
-`UPDATE ... WHERE`（并发保护：只更新仍在途的委托）。成交/部分成交**不清**（订单仍在
-等剩余量），进入终态（filled / cancelled / expired）时由 `Order.enter_terminal` 清空
-两列为 NULL。两列只做可见性，不参与撮合/价格/冻结判定；老订单保持 NULL，读路径
-返回 `null`（`/portfolio/order`、`/order/{id}`、`/admin/accounts/{id}/orders` 与 MCP
-`order_query` 同源序列化）。
+`UPDATE ... WHERE`（并发保护：只更新仍在途的委托）。
+
+**状态刷新语义**：任何一轮数据可用、真正执行了撮合（有成交或无成交）都会刷新这两列——
+本轮有可落库的 gap（如 `book.no_fill_in_limit` / `risk.cash`）就写它；没有可落库的 gap
+（部分/全部成交，或只有 `slippage` 这类成交质量指标）就**清空**旧的数据不可用原因。
+这样「`book.stale` → 盘口恢复 → 部分成交」不会继续挂着 `book.stale`。可落库码表以
+`app/trading/application/matching.py::MATCH_SKIP_CODES` 为唯一真源（§八「落库」列），
+`slippage` 与部分成交不落库。订单进入终态（filled / cancelled / expired）时由
+`Order.enter_terminal` 清两列为 NULL。
+
+**写入放大边界**：每轮每张订单**最多一次**写（plan 路径随订单行保存，不额外发 UPDATE）；
+同原因稳定时 ≤1 次/60s；原因频繁翻转时可能每轮一次，最坏 ≈ 批大小 × 轮次（100 单 ×
+6 轮 = 600 次，恒定原因 100 次），由 `matcher_batch_size` 与 3s 轮询天然限住，不另设
+全局配额。
+
+两列只做可见性，不参与撮合/价格/冻结判定；可见性写失败只丢可见性（日志 warning），
+不改变成交结果。老订单保持 NULL，读路径返回 `null`（`/portfolio/order`、`/order/{id}`、
+`/admin/accounts/{id}/orders` 与 MCP `order_query` 同源序列化）。
 
 **归档账户不撮合**：`_apply` 在账户行锁内发现 `account.archived` → 按撤单同一套账务解冻（买解冻资金、卖解冻数量）并把委托置 `cancelled`（reason「账户已归档，委托作废」），不产生成交。09:25 开盘竞价结算（`SettleOpenAuction._settle_order`）在账户行锁内做同一检查并复用同一段账务（`terminate_archived_order`），归档账户的残留竞价单不会在竞价结算里成交（PR #292 对抗评审 P2-1）。归档前置闸门（有持仓/在途委托拒归档）挡的是新残留，这一层挡的是历史残留与竞态：钱已退回本金池，再成交会把 `cash` 打成负数。
 
@@ -455,24 +468,35 @@ mid = (买一价 + 卖一价) / 2
 
 ## 八、撮合跳单原因码（gap 全表）
 
-| 码 | scope | 含义 |
-|---|---|---|
-| `book.missing` | book | 无盘口快照 |
-| `book.no_trade_date` | book | 盘口无交易日 |
-| `book.not_today` | book | 盘口不是今天 |
-| `book.stale` | book | 盘口年龄 > 10s |
-| `book.empty_asks` / `book.empty_bids` | book | 一侧五档空（停牌/涨停封死） |
-| `book.limit_up` / `book.limit_down` | book | 贴板但**无法入队**（拿不到封单量 / `MATCH_QUEUE_ENABLED=false`）→ 不成交 |
-| `book.limit_up_queued` / `book.limit_down_queued` | book | 贴板在队列中（`summary.queue_progress` 带 `queue_ahead`、本轮推进量、封单量、`fill_probability` 与 `fill_gated`） |
-| `book.no_fill_in_limit` | book | 限价内无成交（info 级） |
-| `book.out_of_band` | book | 拟成交价落在涨跌停区间外（上游行情或板价算错）→ 该档跳过，整侧都在板外则整笔不成交 |
-| `quote.identity_mismatch` / `book.identity_mismatch` | quote | 取价返回的代码与请求不一致（串号）→ 本轮不撮 |
-| `quote.identity_extra` | quote | 批量取价返回了没请求的代码（逐条剔除） |
-| `quote.anchor_missing` / `quote.anchor_deviation` | quote | 昨收对不上库内收盘（或拿不到库内收盘）→ 拒绝本次行情 |
-| `quote.book_skew` | quote | 竞价窗口内 quote 与五档时间戳差 > 2s |
-| `risk.cash` | risk | 撮合时现金不足 |
-| `risk.available` | risk | 撮合时可卖不足 |
-| `slippage` | slippage | 滑点 > 0.2% |
+| 码 | scope | 含义 | 落 `last_match_skip` |
+|---|---|---|---|
+| `quote.missing` | quote | 取不到行情快照（含取价身份/锚点校验失败后的降级） | ✅ |
+| `quote.no_prev_close` | quote | 昨收 ≤ 0，算不出板价 | ✅ |
+| `book.missing` | book | 无盘口快照 | ✅ |
+| `book.no_trade_date` | book | 盘口无交易日 | ✅ |
+| `book.no_timestamp` | book | 竞价 skew 检查时五档无时间戳 | ✅ |
+| `book.not_today` | book | 盘口不是今天 | ✅ |
+| `book.stale` | book | 盘口年龄 > 10s | ✅ |
+| `book.empty_asks` / `book.empty_bids` | book | 一侧五档空（停牌/涨停封死） | ✅ |
+| `book.limit_up` / `book.limit_down` | book | 贴板但**无法入队**（拿不到封单量 / `MATCH_QUEUE_ENABLED=false`）→ 不成交 | ✅ |
+| `book.limit_up_queued` / `book.limit_down_queued` | book | 贴板在队列中（`summary.queue_progress` 带 `queue_ahead`、本轮推进量、封单量、`fill_probability` 与 `fill_gated`） | ✅ |
+| `book.no_fill_in_limit` | book | 限价内无成交（info 级） | ✅ |
+| `book.out_of_band` | book | 拟成交价落在涨跌停区间外（上游行情或板价算错）→ 该档跳过，整侧都在板外则整笔不成交 | ✅ |
+| `risk.cash` | risk | 撮合时现金不足 | ✅ |
+| `risk.available` | risk | 撮合时可卖不足 | ✅ |
+| `risk.insufficient_position` | risk | 卖单可交付持仓不足 | ✅ |
+| `account.busy` | account | 账户咨询锁被占（本轮跳过，非业务拒单） | ✅ |
+| `account.not_found` | account | 委托指向的账户不存在（本轮跳过） | ✅ |
+| `auction.pending` | auction | 竞价挂单等待 09:25 结算 | ✅ |
+| `quote.identity_mismatch` / `book.identity_mismatch` | quote | 取价返回的代码与请求不一致（串号）→ 本轮不撮；撮合侧经取价失败归为 `quote.missing` | — |
+| `quote.identity_extra` | quote | 批量取价返回了没请求的代码（逐条剔除） | — |
+| `quote.anchor_missing` / `quote.anchor_deviation` | quote | 昨收对不上库内收盘（或拿不到库内收盘）→ 拒绝本次行情 | — |
+| `quote.book_skew` | quote | 竞价窗口内 quote 与五档时间戳差 > 2s | ✅ |
+| `slippage` | slippage | 滑点 > 0.2%（成交质量指标，不是跳过原因） | — |
+
+> 「落库」列由 `app/trading/application/matching.py::MATCH_SKIP_CODES` 维护（唯一真源）；
+> 非 ✅ 的码只进本轮 `summary`，不写 `oms_order.last_match_skip`。`slippage` 与部分成交
+> 不是跳过原因；数据可用的轮次若没有可落库 gap，会把旧原因清空。
 
 ## 九、撤单流程与资金冻结/解冻（账务正确性核心）
 

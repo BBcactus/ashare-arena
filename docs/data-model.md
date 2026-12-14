@@ -2038,7 +2038,7 @@ queued_at       timestamptz NULL   -- 首次入队时刻（队列基准的起点
 queue_ref_volume bigint NULL       -- 上一快照的当日累计成交量（差分算区间成交）
 queue_ref_seal  int NULL           -- 上一快照的封单量（涨停价买一 / 跌停价卖一）
 last_match_skip text NULL          -- 最近一次撮合跳过原因码（roadmap #17；与 trading-engine §八 gap 同口径）
-last_match_at   timestamptz NULL   -- 写入该跳过原因的撮合轮时刻；成交/部分成交不清，终态清 NULL
+last_match_at   timestamptz NULL   -- 该状态的写入/清除时刻；数据可用的轮次刷新或清空，终态必为 NULL
 origin          text        -- agent / risk_trigger / conditional / replace / admin / liquidation；历史行回填 agent|admin（PR-2）
 parent_trigger_id bigint NULL      -- 本单由哪条触发单下出（PR-2）
 replaces_order_id bigint NULL      -- 改单场景：被替换的原委托（PR-2）

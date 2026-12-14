@@ -279,10 +279,10 @@ class Order:
     queue_ref_volume: int | None = None  # 上一轮的累计成交量基准（差分出区间成交）
     queue_ref_seal: int | None = None  # 上一轮的封单量基准（差分出撤单让位）
     # 最近一次撮合尝试被跳过的原因码（roadmap #17）：`book.stale` / `quote.missing`
-    # 等与 `docs/trading-engine.md` §八 gap 全表同口径；`None` = 还没记过。
-    # 成交/部分成交不清（订单仍在等剩余量）；终态由 `enter_terminal` 清空。
+    # 等与 `docs/trading-engine.md` §八 gap 全表同口径；`None` = 没在跳过。
+    # 数据可用的轮次会刷新/清空（部分成交也算撮合已恢复）；终态由 `enter_terminal` 清空。
     last_match_skip: str | None = None
-    last_match_at: datetime | None = None  # 最近一次写入跳过原因的撮合轮时刻
+    last_match_at: datetime | None = None  # 该状态最近一次写入/清除的撮合轮时刻
     # 执行链增量（docs/design/execution-chain.md §4.2）：只做归因/排序，不参与账务。
     origin: str = "agent"  # agent|risk_trigger|conditional|replace|admin|liquidation
     parent_trigger_id: int | None = None  # 子单指回 oms_order_trigger.id

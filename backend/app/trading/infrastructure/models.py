@@ -172,7 +172,8 @@ class OmsOrder(Base):
     queue_ref_volume: Mapped[int | None] = mapped_column(BigInteger)
     queue_ref_seal: Mapped[int | None] = mapped_column(Integer)
     # 最近一次撮合跳过原因（roadmap #17）：原因码与 `docs/trading-engine.md` §八
-    # gap 全表同口径，空值 = 还没记过；终态由 `Order.enter_terminal` 清空。
+    # gap 全表同口径，空值 = 没在跳过；数据可用的轮次刷新/清空，终态由
+    # `Order.enter_terminal` 清空。
     last_match_skip: Mapped[str | None] = mapped_column(TEXT)
     last_match_at: Mapped[datetime | None] = mapped_column(TZ)
     # 执行链增量（docs/design/execution-chain.md §4.2）：历史行由迁移回填。

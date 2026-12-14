@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
@@ -21,7 +22,17 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
 from app.trading.application import portfolio as portfolio_uc
-from app.trading.domain.models import Account, Order, OrderStatus
+from app.trading.application.matching import OrderMatcher
+from app.trading.domain.models import (
+    Account,
+    BookLevel,
+    BookView,
+    MatchSummary,
+    Order,
+    OrderStatus,
+    Position,
+    QuoteView,
+)
 from app.trading.infrastructure.sql_repository import SqlTradingRepository
 from tests.identity_fixtures import principal_uuid
 
@@ -60,7 +71,13 @@ async def _seed(principal_id: UUID) -> tuple[UUID, int]:
 
 async def _cleanup(account_id: UUID) -> None:
     async with session_scope() as session:
-        for table in ("oms_trade", "oms_ledger", "oms_order_trigger", "oms_order"):
+        for table in (
+            "oms_trade",
+            "oms_ledger",
+            "oms_order_trigger",
+            "oms_order",
+            "oms_position",
+        ):
             await session.execute(
                 text(f"delete from {table} where account_id = :aid"),
                 {"aid": account_id},
@@ -209,5 +226,171 @@ async def test_legacy_null_order_reads_as_null():
             payload = order.to_payload()
             assert payload["last_match_skip"] is None
             assert payload["last_match_at"] is None
+    finally:
+        await _cleanup(account_id)
+
+# ---------------------------------------------------------------------------
+# 评审修复轮：plan.gaps 落库路径与「数据恢复后清旧原因」
+
+
+def _quote_for(code: str, *, as_of: datetime = NOW) -> QuoteView:
+    return QuoteView(
+        code=code,
+        name="测试股",
+        price=Decimal("10.00"),
+        prev_close=Decimal("10.00"),
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+        as_of=as_of,
+        ingested_at=as_of,
+        trade_date=as_of.date(),
+        volume=1_000_000,
+        source="test",
+    )
+
+
+def _book_for(
+    *, bids: tuple[tuple[str, int], ...], asks: tuple[tuple[str, int], ...], ts: datetime
+) -> BookView:
+    return BookView(
+        code=CODE,
+        bids=tuple(BookLevel(Decimal(p), q) for p, q in bids),
+        asks=tuple(BookLevel(Decimal(p), q) for p, q in asks),
+        ts=ts,
+        ingested_at=ts,
+        trade_date=ts.date(),
+        source="test",
+    )
+
+
+def _real_matcher(principal_id: UUID, book: BookView) -> OrderMatcher:
+    @asynccontextmanager
+    async def scope():
+        async with session_scope() as session:
+            yield SqlTradingRepository(session)
+
+    return OrderMatcher(
+        scope,
+        None,  # type: ignore[arg-type]  # _apply 直接收 quote/book，不经过 market
+        Settings(dev_principal_id=principal_id, matcher_force_session=True),
+    )
+
+
+async def _seed_sell_with_position(principal_id: UUID) -> tuple[UUID, int]:
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        account = await repo.add_account(
+            Account(
+                id=None,
+                principal_id=principal_id,
+                initial_capital=Decimal("0.00"),
+                cash=Decimal("0.00"),
+                withdrawable_cash=Decimal("0.00"),
+            )
+        )
+        assert account.id is not None
+        await repo.save_position(
+            Position(
+                account_id=account.id,
+                code=CODE,
+                qty_total=3000,
+                qty_available=3000,
+                frozen_qty=3000,
+                cost_price=Decimal("9.0000"),
+                last_price=Decimal("9.9000"),
+            )
+        )
+        order = await repo.add_order(
+            Order(
+                account_id=account.id,
+                code=CODE,
+                side=Side.SELL,
+                price=Decimal("9.50"),
+                qty=3000,
+                submitted_at=NOW,
+            )
+        )
+        assert order.id is not None
+        return account.id, order.id
+
+
+async def test_plan_gap_without_fill_is_persisted():
+    """数据可用、限价内无成交：plan gap `book.no_fill_in_limit` 落库并在读路径可见。"""
+    principal = principal_uuid(7175)
+    account_id, order_id = await _seed(principal)
+    try:
+        book = _book_for(
+            bids=(("10.00", 500),), asks=(("10.10", 500),), ts=NOW
+        )
+        matcher = _real_matcher(principal, book)
+        summary = MatchSummary()
+        order = Order(
+            account_id=account_id,
+            code=CODE,
+            side=Side.BUY,
+            price=Decimal("10.00"),
+            qty=100,
+            id=order_id,
+            submitted_at=NOW,
+        )
+
+        await matcher._apply(
+            order=order,
+            quote=_quote_for(CODE),
+            book=book,
+            now=NOW,
+            summary=summary,
+        )
+
+        assert summary.skipped == {f"{CODE}:book.no_fill_in_limit": 1}
+        assert await _row(order_id) == ("book.no_fill_in_limit", NOW, "submitted")
+    finally:
+        await _cleanup(account_id)
+
+
+async def test_recovery_partial_fill_clears_stale_skip():
+    """`book.stale` → 盘口恢复 → 部分成交：旧原因清空、时间刷新（评审对抗实测）。"""
+    principal = principal_uuid(7176)
+    account_id, order_id = await _seed_sell_with_position(principal)
+    try:
+        stale_book = _book_for(bids=(("9.99", 1000),), asks=(), ts=NOW - timedelta(seconds=11))
+        await _real_matcher(principal, stale_book)._apply(
+            order=Order(
+                account_id=account_id,
+                code=CODE,
+                side=Side.SELL,
+                price=Decimal("9.50"),
+                qty=3000,
+                id=order_id,
+                submitted_at=NOW,
+            ),
+            quote=_quote_for(CODE),
+            book=stale_book,
+            now=NOW,
+            summary=MatchSummary(),
+        )
+        assert await _row(order_id) == ("book.stale", NOW, "submitted")
+
+        recovered = NOW + timedelta(seconds=3)
+        fresh_book = _book_for(bids=(("9.99", 1000),), asks=(), ts=recovered)
+        summary = MatchSummary()
+        await _real_matcher(principal, fresh_book)._apply(
+            order=Order(
+                account_id=account_id,
+                code=CODE,
+                side=Side.SELL,
+                price=Decimal("9.50"),
+                qty=3000,
+                id=order_id,
+                submitted_at=NOW,
+            ),
+            quote=_quote_for(CODE, as_of=recovered),
+            book=fresh_book,
+            now=recovered,
+            summary=summary,
+        )
+
+        assert summary.filled_orders == 1
+        assert await _row(order_id) == (None, recovered, "partial")
     finally:
         await _cleanup(account_id)

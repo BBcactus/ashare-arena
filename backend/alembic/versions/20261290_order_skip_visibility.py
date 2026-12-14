@@ -8,8 +8,8 @@
   （`quote.missing` / `book.stale` / `book.no_fill_in_limit` …）；
 - `last_match_at`：写入该原因的撮合轮时刻（`timestamptz`）。
 
-两列都可空，老订单保持 NULL；成交/部分成交不清，终态由 `Order.enter_terminal`
-清空。只给读路径展示，不参与撮合/账务判定，因此不建索引（列表按
+两列都可空，老订单保持 NULL；数据可用的轮次会刷新或清空跳过状态（部分成交
+也算数据已恢复），终态由 `Order.enter_terminal` 清空。只给读路径展示，不参与撮合/账务判定，因此不建索引（列表按
 `account_id`/`status`/`id` 走既有索引，这两列只随行返回）。
 """
 import sqlalchemy as sa
