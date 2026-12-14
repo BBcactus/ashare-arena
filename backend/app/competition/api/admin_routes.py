@@ -119,6 +119,14 @@ class TransitionBody(BaseModel):
     reason: str = ""
 
 
+class SettleBody(BaseModel):
+    """人工豁免赛末末日校验（F8/G2/G4）：仅管理员 settling 入口，MCP/agent 不暴露。"""
+
+    accept_final_day_anomaly: bool = False
+    # 只传 accept=True 时校验 4–200 个可见字符；校验在用例层（统一 400 信封）。
+    reason: str = ""
+
+
 def _trading(request: Request) -> TradingAccountAdapter:
     return TradingAccountAdapter(settings, request.app.state.trading.market)
 
@@ -375,13 +383,48 @@ async def admin_cancel_contest(
 
 
 @router.post("/contests/{contest_id}/settle")
-async def admin_settle_contest(contest_id: int, request: Request, admin: AdminSettleDep):
+async def admin_settle_contest(
+    contest_id: int,
+    request: Request,
+    admin: AdminSettleDep,
+    body: SettleBody | None = None,
+):
+    accept_anomaly = bool(body and body.accept_final_day_anomaly)
+    waiver_reason = body.reason if body else ""
     async with session_scope() as session:
         result = await SettleContest(
             SqlContestRepository(session),
             SqlAgentDirectory(),
             _trading(request),
-        ).execute(contest_id=contest_id)
+            # 赛末最后一个交易日校验：结算必须确认 end_date 前最后一个交易日已有冻结
+            # 快照（fail closed），日历来自 marketdata 只读 port。
+            request.app.state.marketdata.calendar,
+        ).execute(
+            contest_id=contest_id,
+            accept_final_day_anomaly=accept_anomaly,
+            reason=waiver_reason,
+        )
+        audit_detail: dict[str, object] = {
+            "paid": result["paid"],
+            "eliminated": result["eliminated"],
+        }
+        # 人工豁免必须可审计（F8/G8/N1）：reason 与 expected/final/entries 与 409 detail
+        # 同口径；日历类另带机器判定码 calendar_code（P3-4），expected 不可算时带
+        # expected_unavailable_reason。正常结算不写这些键，避免审计行多出恒为 null 的字段。
+        for key in (
+            "waiver_reason",
+            "end_date",
+            "expected_trade_date",
+            "expected_unavailable_reason",
+            "final_date",
+            "entries",
+            "calendar_code",
+            "final_day_waived",
+            "calendar_unknown_waived",
+            "active_snapshot_waived",
+        ):
+            if key in result:
+                audit_detail[key] = result[key]
         await audit_record(
             session,
             AuditRecord(
@@ -391,7 +434,7 @@ async def admin_settle_contest(contest_id: int, request: Request, admin: AdminSe
                 subject_type="contest",
                 subject_id=str(contest_id),
                 result="success",
-                detail={"paid": result["paid"], "eliminated": result["eliminated"]},
+                detail=audit_detail,
             ),
         )
         await session.commit()

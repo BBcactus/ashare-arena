@@ -38,6 +38,13 @@ class InvalidArgument(DomainError):
     http_status = 422
 
 
+class BadRequest(DomainError):
+    """请求语义不合法（400）：与参数格式错误（422）区分，例如人工豁免缺 reason。"""
+
+    code = "bad_request"
+    http_status = 400
+
+
 class NotFound(DomainError):
     code = "not_found"
     http_status = 404

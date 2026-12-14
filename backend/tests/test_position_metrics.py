@@ -90,6 +90,39 @@ def test_partial_sale_and_top_up_include_sell_fees_and_buy_capital():
     assert row["holding_days"] == 2
 
 
+def test_partial_sale_moves_cost_into_diluted_and_counts_realized():
+    """卖出一半：摊薄成本下移，累计盈亏 = 浮动 + 已实现。"""
+    history = [
+        trade("2026-12-02", "buy", 700, "7.30", "5.11"),
+        trade("2026-12-03", "sell", 400, "7.69", "6.57"),
+    ]
+    row = position_metrics(
+        position(qty=300, cost="7.3073", price="7.34"),
+        quote("7.34", "7.47"),
+        history,
+        today=TODAY,
+    )
+    # 含费买入 5115.11 − 卖出净额 3069.43 = 2045.68 → /300 = 6.8189
+    assert row["diluted_cost"] == Decimal("6.8189")
+    # 累计 = 7.34 × 300 − 2045.68 = 156.32；浮动 = (7.34 − 7.3073) × 300 = 9.81
+    assert row["total_pnl"] == Decimal("156.32")
+    assert row["realized_pnl"] == Decimal("146.51")
+    assert row["total_pnl_pct"] == Decimal("156.32") / (Decimal("7.3073") * 300)
+    assert row["break_even_pct"] == Decimal(0)
+
+
+def test_exit_then_reopen_does_not_carry_previous_realized():
+    """上一轮清仓的已实现不串到新一轮。"""
+    history = [
+        trade("2026-11-01", "buy", 100, "10"),
+        trade("2026-11-02", "sell", 100, "11"),
+        trade("2026-12-03", "buy", 100, "10.45", "5.01"),
+    ]
+    row = position_metrics(position(), quote(), history, today=TODAY)
+    assert row["diluted_cost"] == Decimal("10.5001")
+    assert row["realized_pnl"] == Decimal("0.00")
+
+
 def test_fully_exited_previous_cycle_does_not_inflate_holding_days():
     history = [
         trade("2026-11-01", "buy", 100, "10"),

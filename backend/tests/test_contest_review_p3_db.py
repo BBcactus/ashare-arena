@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import uuid
 from collections import Counter
-from datetime import timedelta
 from decimal import Decimal
 
 import pytest
@@ -18,8 +17,10 @@ from app.competition.domain.models import (
 )
 from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn
+from tests.calendar_fixtures import FakeCalendarPort
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
     _create_contest,
@@ -63,7 +64,7 @@ async def test_frozen_leaderboard_gaps_are_deduplicated() -> None:
         seeded = await _seed_agents(tag, 2)
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=False)
         await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         shared_code = _code(9)
         for idx, row in enumerate(seeded):
             await _write_snapshot(
@@ -83,6 +84,7 @@ async def test_frozen_leaderboard_gaps_are_deduplicated() -> None:
                 SqlContestRepository(session),
                 SqlAgentDirectory(),
                 _trading(_SparseQuotes(set())),
+                FakeCalendarPort([final_day]),
             ).execute(contest_id=contest_id)
         async with session_scope() as session:
             result = await GetLeaderboard(
@@ -218,7 +220,7 @@ async def test_session_open_event_marks_baseline_suspension() -> None:
         await _write_snapshot(
             contest_id,
             seeded[0]["agent_id"],
-            trade_date=now_cn().date() - timedelta(days=1),
+            trade_date=previous_trading_day(now_cn().date()),
             rank=1,
             return_pct="0.010000",
             equity="101000.00",
@@ -261,7 +263,7 @@ async def test_rank_moved_event_carries_stale_marker() -> None:
         await _write_snapshot(
             contest_id,
             seeded[0]["agent_id"],
-            trade_date=now_cn().date() - timedelta(days=1),
+            trade_date=previous_trading_day(now_cn().date()),
             rank=4,
             return_pct="0.030000",
             equity="103000.00",
@@ -269,7 +271,7 @@ async def test_rank_moved_event_carries_stale_marker() -> None:
         await _write_snapshot(
             contest_id,
             seeded[1]["agent_id"],
-            trade_date=now_cn().date() - timedelta(days=1),
+            trade_date=previous_trading_day(now_cn().date()),
             rank=5,
             return_pct="0.020000",
             equity="102000.00",

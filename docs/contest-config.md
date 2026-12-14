@@ -2,7 +2,7 @@
 title: 比赛赛制参数化
 aliases: [Contest Config, 赛制]
 status: stable
-updated: 2026-12-13
+updated: 2026-12-14
 tags: [doc/spec, domain/competition]
 code_anchor: [backend/app/competition]
 ---
@@ -282,6 +282,74 @@ draft → published → applying → running → settling → finished → archi
   （存量 ARCHIVED 补偿结算是 `archived`，不写死 `finished`，评审 P2-C）。
   在册报名没有任何冻结快照时结算失败（`409 settlement.snapshot_missing`），绝不回落到
   实时行情；单条报名缺快照/缺账户时该行不赋名次与奖金、不写战绩行，只记 gap（审计 P1-03）。
+- **赛末最后一个交易日校验（roadmap #21 / Orca 跟踪项 114，2026-12-14；评审修复轮 F1–F5/F8 + 第二轮 G1–G9）**：
+  结算在 `final_date` 确定后、排名发奖之前，用交易日历（`TradingCalendarPort`，入口从
+  `request.app.state.marketdata.calendar` 注入）算出「本应有的冻结日」：
+  `expected = end_date if 离线休市表判定 end_date 是交易日 else previous_trading_day(end_date)`
+  ——**非交易日不再用 `latest_on_or_before`**（日历滞后时它会把 expected 降成 `days[-1]`）；
+  然后要求日历**真的包含** `expected`（`first <= expected <= last` 且该日有日线）：
+  - **覆盖性优先，禁静默降级（F1/G1，交易日与非交易日同口径）**：先按离线表算 `expected`，
+    再查日历覆盖；不覆盖先 `refresh()` 一次，仍不覆盖 → `409
+    settlement.calendar_not_covering_end_date`，`detail` 带
+    `contest_id / end_date / expected / calendar_last / entries / reason`
+    （`reason` 取 `end_date_before_calendar_start` 或 `end_date_missing_from_calendar`）。
+    **绝不把 expected 静默降级成 `days[-1]`**；`end_date` 早于日历起点不再误报
+    `calendar_unavailable`。周末/节假日结尾也必须覆盖「上一个交易日」，否则拒结算。
+  - `final_date < expected`（15:10 收盘作业漏跑末日、快照停在更早日期）→
+    `409 settlement.final_day_snapshot_missing`，`detail` 带
+    `contest_id / end_date / expected_trade_date / final_date / entries`（`entries` 统一为
+    「最新快照日 ≠ expected 的合格报名数」，G5），**不写 `settled_at`、不发奖、不写战绩**——
+    绝不按旧日静默发奖，名次与奖金不再双偏；
+  - `final_date > expected` 改为独立错误码 `409 settlement.calendar_behind_end_date`（F4：
+    日历滞后于已落库快照，属日历/数据异常，不再与「末日缺失」共码），`detail.entries`
+    同口径（最新快照日 ≠ expected 的合格报名数），同样不写 `settled_at`；
+  - **有可发奖 ACTIVE 缺末日快照（G3）**：`final_date == expected` 时也统计
+    「ACTIVE 且最新快照日 ≠ expected」的人数；>0 → `409 settlement.active_snapshot_missing`
+    （`detail` 带 `end_date / expected_trade_date / entries`），不写 `settled_at`——不允许
+    「淘汰者有末日快照、在册者可发奖者没有」时静默让在册者失去名次/奖金；
+  - **无 awardable ACTIVE 的收口（F3）**：15:10 作业只给 ACTIVE 报名写快照，全员在末日前
+    被淘汰时结构上没有末日快照。只有存在可发奖 ACTIVE 才走上面的硬校验；全部
+    eliminated / finished → **完成结算**，记 gap `settlement.no_active_entries_final_day` +
+    结构化告警（混合形态「部分归档 + 其余全淘汰」同样收口），不因结构性缺快照永久卡死；
+  - **崩溃重放与日历解耦（F2）**：`settlement.only_archived_entries` 的重放**绝不因日历
+    失败 409**。日历可用时按实际结果把 `final_day_snapshot_missing` 或
+    `calendar_behind_end_date` 追加进回执 `gaps`；日历不可用则追加
+    `settlement.calendar_unavailable` gap + 告警，然后照常收口、写 `settled_at`（幂等锚点
+    不变）——拒结算会让这场收口永久卡死（15:10 作业不会回补过去的日期）；
+  - 日历端口抛错 / 空日历 → `409 settlement.calendar_unavailable`（**fail closed**，
+    `detail` 带 `end_date / entries / 原因摘要`），不写 `settled_at`；绝不「拿不到日历就跳过校验」；
+  - **日历 IO 在行锁外（F5/G6）**：先无锁读 `contest.end_date` 并在锁外预取/刷新日历
+    （即使此刻还没有报名也预取，避免并发报名在取锁前提交后锁内才发现需要日历）→ 再
+    `SELECT ... FOR UPDATE` 领取赛事行。锁内**只复核 `end_date` 未变**：变了立即返回可重试的
+    `409 settlement.contest_changed`（`detail` 带 `expected_end_date/current_end_date`），
+    **绝不在锁内重新取/刷新日历**；客户端重试时会在锁外按新日期重新取。钱路径仍是同一事务；
+  - 仍走 `settlement.snapshot_missing` 的边界：在册报名**全无**快照（连更早日期都
+    没有）；以及全员退赛/取消、没有竞争报名（此时不需要末日快照，结算只收口账户）。
+- **赛末/已结束不可再改 `end_date`（F6）**：`UpdateContest` 在 SETTLING / FINISHED /
+  ARCHIVED 阶段拒绝修改 `end_date`，422 `contest.end_date_locked`（`detail` 带当前 `phase`
+  与 `start_date` / 原 `end_date` / `requested_end_date`）；其余字段照常可改。防止结算校验
+  依赖的 `end_date` 在收口后被改走，让「应覆盖的末日」与赛事实际赛期语义漂移。
+  **UpdateContest 同时改为行锁内重读（G9）**：与 `SettleContest` 共用赛事行锁，避免锁外读到
+  `settled_at=None` 的旧行后在结算提交后整行写回、把幂等锚点抹掉（roadmap #20 同类）。
+- **人工豁免（F8 + G2/G4/G8/N1）**：只有管理员结算接口接受可选
+  `accept_final_day_anomaly: bool` + `reason: str`（**MCP / agent 通道不暴露**）。reason
+  先去掉所有空白、零宽与 Unicode 格式/控制字符再计长度，必须 **4–200 个可见字符且至少含一个
+  文字或数字**（`"  abcd  "` 存成 `"abcd"`；零宽凑数、纯符号、超长 → 400
+  `settlement.waiver_reason_required`）。统一覆盖三类异常：
+  1. **末日缺失/无任何合格快照**：`final_date < expected`，或有可发奖 ACTIVE 但完全没有快照
+     → gap `settlement.final_day_waived`；
+  2. **日历不可用/未覆盖**：日历取不到或没覆盖 `expected` → gap
+     `settlement.calendar_unknown_waived`，按现有 `final_date` 正常发奖/收口；
+  3. **ACTIVE 缺末日快照（G3）**：`final_date == expected` 但有可发奖 ACTIVE 不在 expected
+     快照 → gap `settlement.active_snapshot_waived`，其余人照常发奖、缺者不发。
+
+  三类都只在对应异常真实发生时生效，不满足条件时传参零副作用。**豁免留痕（N1）**：回执/
+  `contest.finished` 事件/审计都带 `waiver_reason` 与 `end_date`/`expected_trade_date`/
+  `entries`（与 409 detail 同口径），`final_date` 仅在确有冻结日时带（无任何合格快照的豁免
+  不带该键），日历类另带机器判定码 `calendar_code`。`expected` **不依赖交易日历**：始终按
+  离线休市表算（`end_date` 是交易日即当天，否则 `previous_trading_day(end_date)`）；连离线表
+  都算不出时才显式 `expected_trade_date: null`，并在 `expected_unavailable_reason` 记原因。
+  **跨日漏采没有自动回补**（15:10 作业不回补过去日期，F10 结论），人工豁免就是出口。
 - 前置：只允许在赛末结算（`phase in (settling, finished)`，即 `today > end_date`）；赛期中调用返回
   `409 contest.not_finished`，避免提前把 `settled_at` 焊死、奖金再也发不出去。存量
   「已归档但未结算」（P2-07 修复前可写入）也放行做补偿，状态保持 `archived`。
@@ -393,7 +461,13 @@ draft → published → applying → running → settling → finished → archi
     不写 `settled_at`。**例外**：全员都是归档异常（典型是上一次结算在收口提交、末次 commit
     前崩溃的重放）时退回用归档者快照决定冻结日，让重放能完成（奖金 dedupe 防重发），
     记 `settlement.only_archived_entries`；该重放形态**不补写 `agent_record`**（correctness P3-2，
-    方向保守：宁缺不错，已登记 roadmap）；
+    方向保守：宁缺不错，已登记 roadmap）。**roadmap #21 收口**：冻结日还要覆盖交易日历给出的
+    「`end_date` 前最后一个交易日」（`settlement.final_day_snapshot_missing`；日历滞后于快照则
+    `settlement.calendar_behind_end_date`；日历未覆盖 `end_date` 则
+    `settlement.calendar_not_covering_end_date`）——旧形态「健康选手停在更早日期、归档者恰好
+    有末日快照」不再按更早日期静默发奖，而是直接拒结算；全员归档重放则与日历解耦（日历失败
+    也不 409），完成收口的同时把对应码写进回执 `gaps`；全员淘汰/完赛记
+    `settlement.no_active_entries_final_day` gap 后照常收口（见上条）；
 - **结算前资金一致性闸门（PR #312 评审 P2-1）**：结算入口用 `entry_fee_totals(contest_id)`
   汇总本场报名费流水；若发生过报名费退款（`refunded > 0`）却 `prize_pool > 实收净额`，
   拒绝结算（`409 settlement.prize_pool_unfunded`，`detail` 带 `prize_pool / fees_charged /

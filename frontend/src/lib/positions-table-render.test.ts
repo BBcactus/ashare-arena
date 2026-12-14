@@ -46,6 +46,12 @@ function render(position: PositionItem) {
     createElement(PositionsTable, {positions: [position], onSell() {}})));
 }
 
+test("部分卖出后成本显示摊薄口径、盈亏显示累计口径", () => {
+  const html = render({...row, cost_price: "7.3073", diluted_cost: "6.8189",
+    pnl: "9.81", total_pnl: "156.32", total_pnl_pct: "0.071317", realized_pnl: "146.51"});
+  for (const text of ["156.32", "7.13%", "6.82", "摊薄成本", "持仓成本"]) assert.ok(html.includes(text), text);
+});
+
 test("持仓表显示两行指标、股票链接、T+1限制及真实保护价格", () => {
   const html = render({...row, protection: [{trigger_id: 1, kind: "oco_stop", status: "armed", qty: 100,
     reserved_qty: 100, stop_price: "9.50", take_profit_price: null},
