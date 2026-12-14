@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：BUY 下单向不再锁持仓行 + 归档退款先锁本金池，收口两组 ABBA 锁序（roadmap #20④，2026-12-14）
+
+- **缺陷（先复现）**：两组反向锁序，真库均可报 `40P01`。① `place_order` 不区分方向先锁持仓行，BUY 随后才取 advisory 与账户行；清算按「账户行 → 持仓行」加锁，已有持仓加仓时互等。② `ArchiveAccount` 先锁账户行、退款时才锁本金池行（账户 → 池），与 `AllocateCapital`/`WithdrawCapital` 的「池 → 账户」互等（PR #323 对抗评审实测）。`try_lock_account` 是非阻塞的 `pg_try_advisory_xact_lock`：对手只持 advisory 时下单直接 `account.busy`，构不成环——复现用行锁会话。
+- **修法**：① `place_order` 改 `get_position(..., for_update=side is Side.SELL)`：BUY 仍拿只读持仓（`check_agent_rules` 输入），不改该行；SELL 保留行锁。② 归档在 advisory 之后、账户行之前先解析 principal 并预锁本金池；`refund_archived_account` 新增可选 `owner_principal`/`pool`，复用预锁对象，不再在账户行之后回头取池。锁序统一为「advisory → 池 → 账户」，持仓行锁只在「唯一锁」或「账户/订单行之后」出现。无迁移、无接口/事件契约变化。
+- **锁序核对**：全仓 grep `for_update` / `try_lock_account` / `get_account_for_update` / `get_position_for_update` / `get_order_for_update`，按函数列出的获取顺序见 `docs/trading-engine.md` §四「锁顺序」与 PR 正文。修后不存在「持仓/账户 → 再取 advisory」的反向边；资金流与归档退款统一「池 → 账户」。未动的反向边：清算「账户 → 订单/持仓」vs 撮合/撤单/废单/竞价「订单 → 账户」（清算不持 advisory）、触发引擎 OCO 兄弟腿互更（未验证并发入口），登记 roadmap #20。
+- **红→绿**：新增 `tests/test_trading_place_order_lock_order_db.py`（3 条）与 `tests/test_trading_archive_lock_order_db.py`（1 条）共 4 条真库用例。改前：BUY 死锁 `sqlstates=['40P01']`、BUY 护栏 `55P03`、归档死锁 `sqlstates=['40P01']`；改后 **4 passed**。
+- **变异**：① BUY 退回 `for_update=True` → 2 failed / 1 passed（`40P01` + `55P03`）；② SELL 也不加锁 → 1 failed / 2 passed（红于 `assert ['applied'] == ['blocked']`，并发冻结未被行锁挡住）；③ 归档退回「账户 → 池」（reverse-apply 两文件修复）→ 1 failed（`40P01`）。恢复后 4 passed。
+- **门禁**（临时库 `arena_r120_lockorder_08babaf52940`，126 张表 / `20261289_board_rank_stale_codes`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6807 passed / 70 skipped（314.78s，exit 0）**；`ruff check app tests` green（含 develop @ 1b651ece 新增 `test_position_details_api.py` 的 I001 基线红，已按 ruff 修 import 顺序）；`mypy app` **544**，与 `origin/develop` 基线按「文件 + 错误消息」归一化后集合 diff **新增 0 / 消失 0**；`python scripts/check_docs.py` 0 error 0 warning；`check-layering.py` 0 个新增 / 4 个存量；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（无迁移）；`check-migration.py` 137 迁移 / 0 新增 / 1 存量；`check_changelog_monotonic` 通过（本段 +1，原有段落不掉）。
+- **文档**：`trading-engine.md` §四补全锁序表与三条不变量、登记 2 条残余；`roadmap.md` #20④ 标已落地（其他残余不动）。
+- **未做 / 注意**：撮合/清算/结算/风控算法未动；清算「账户 → 订单」与触发引擎 OCO 兄弟腿互更为残余；BUY 的 `check_agent_rules` 持仓输入是一次无锁只读（账户锁前读），权威仓位/资金闸门仍走锁内 `list_positions`/账户重读。
+
 ### ✅ 已落地：日终废单逐单 commit 重读持仓，修复 frozen_qty 泄漏（roadmap #20②，2026-12-14）
 
 - **缺陷（先复现）**：`expire_open_orders` 卖单废单是**逐单 commit** 的循环（同一会话跨事务复用仓储，`expire_on_commit=False`）。`get_position(for_update=True)` 保持身份映射语义：第二张卖单若命中同会话强引用（路由预读 / 关系加载）的旧 `OmsPosition`，会按旧 `frozen_qty` 解冻并整行回写，把两单之间并发成交已解冻的冻结重新冻回去。真库探针（同票三张卖单、A 废单提交后 C 成交 100 股、再废 B）：`(qty_total, qty_available, frozen_qty) = (300, 300, 100)`，期望 `(300, 300, 0)`，**泄漏 100 股**；两持仓两张卖单 + B 部分成交 50 股的变体泄漏 **50 股**（`qty` 列因旧对象写旧值=无变化未被刷写，没有幻影股；泄漏的冻结让可卖数量永久偏小，后续废单也解不回来）。

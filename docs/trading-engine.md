@@ -172,10 +172,29 @@ sequenceDiagram
 
 ### 锁顺序（防并发写穿，必须照抄）
 
-1. **账户级 advisory try 锁**（`pg_try_advisory_xact_lock`）——拿不到直接跳单，**不排队、不阻塞整轮**。
-2. **订单行 `for update` 锁**——锁后再复检状态，防止一轮内重复撮合。
+账户级写入的串行化点是 `pg_try_advisory_xact_lock(hashtextextended(account_id))`（事务级、非阻塞；拿不到就跳过本轮，不排队）。**先 advisory，再行锁；禁止先拿行锁再回头取 advisory。**
 
-> 锁序固定：**先账户、后订单**。所有撮合走同一把账户锁，保证同一账户的现金/持仓不会被并发改穿。
+| 路径（函数） | 获取顺序 |
+|---|---|
+| 撮合 `OrderMatcher._apply` | advisory → 订单行 → 账户行 → 持仓行（仅卖单） |
+| 开盘竞价 `SettleOpenAuction._settle_order` | advisory → 订单行 → 账户行 → 持仓行 |
+| 撤单 `cancel_order` | advisory → 订单行 → 账户行 → 持仓行（仅卖单） |
+| 日终废单 `expire_open_orders` | advisory → 订单行 → 账户行 → 持仓行（仅卖单） |
+| 下单 `place_order` · BUY | advisory → 账户行（持仓只读，不加锁） |
+| 下单 `place_order` · SELL | 持仓行（唯一一把锁） |
+| T+1 解锁 `roll_t1` | advisory → 持仓行（UPDATE） |
+| 归档作废 `terminate_archived_order` | 调用方已持 advisory/订单行/账户行 → 持仓行（仅卖单） |
+| 账户收口 `LiquidateAccountAtMarket.execute` | 账户行 → 触发单行 → 订单行 → 持仓行（**无 advisory**） |
+| 归档 `ArchiveAccount.archive` | advisory → 本金池行 → 账户行（退款复用预锁的池） |
+| 资金分配/提取/自助入账（`Allocate`/`Withdraw`/`Deposit`） | 本金池行 → 账户行 |
+
+**不变量**（2026-12-14 收紧，roadmap #20④）：
+
+1. 任何取 advisory 的路径都必须**先 advisory、再行锁**；不存在「持仓/账户 → 再取 advisory」的反向边。
+2. 持仓行锁只在两种事务里出现：作为唯一一把锁（`place_order` SELL），或排在账户/订单行之后（撮合/撤单/废单/竞价/清算/T+1）。**BUY 不改持仓行，不得为它加行锁**——买入不冻 `frozen_qty`、`validate_buy_qty` 不看持仓，BUY 路径只把持仓当 `check_agent_rules` 的只读输入。否则「持仓 → 账户」会与撮合/清算的「账户 → 持仓」构成 ABBA，真库实测 `40P01`（`tests/test_trading_place_order_lock_order_db.py`）。
+3. 资金分配/提取与归档退款统一「池 → 账户」：归档在 advisory 之后、账户行之前先解析 principal 并预锁本金池，退款复用预锁对象（`tests/test_trading_archive_lock_order_db.py`）。
+
+> **已知残余（本次不动）**：① 收口清算按「账户 → 订单/持仓」加锁，而撮合/撤单/废单/竞价按「订单 → 账户」，清算不持 advisory，二者理论上仍可成环；② 触发引擎同 OCO 两条腿的 `_claim`/`pause_siblings` 互更行锁，潜在 trigger → trigger 反向边（未验证是否存在并发入口）。两者都不属于本次修复面，登记在 `docs/roadmap.md` #20。
 
 ### 盘口有效性闸门（`match_order` 开头，全部不过即不成交）
 
