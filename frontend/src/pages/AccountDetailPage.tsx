@@ -20,6 +20,7 @@ import { AccountPlaybookCard } from "@/components/portfolio/account-playbook-car
 import { AccountLifecycleActions } from "@/components/portfolio/account-lifecycle-actions";
 import { AccountBreakerBanner } from "@/components/portfolio/account-breaker-banner";
 import { OrdersTable } from "@/components/portfolio/orders-table";
+import { ClosedPositionsTable } from "@/components/portfolio/closed-positions-table";
 import { PositionsTable } from "@/components/portfolio/positions-table";
 import { TradesTable } from "@/components/portfolio/trades-table";
 import { TriggersTable } from "@/components/portfolio/triggers-table";
@@ -38,7 +39,13 @@ import { useAccountDetail, useRenameAccount } from "@/lib/account-queries";
 import { accountTradeScope } from "@/lib/account-scope";
 import { changeClass, formatAmount, formatSignedAmount } from "@/lib/format";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
-import { useOrders, usePositions, useTrades, useTriggers } from "@/lib/trading-queries";
+import {
+  useClosedPositions,
+  useOrders,
+  usePositions,
+  useTrades,
+  useTriggers,
+} from "@/lib/trading-queries";
 import type { PositionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
@@ -86,6 +93,8 @@ export function AccountDetailPage() {
   // 交易列表/下单都要按这个账户**绑定的 agent** 查，不能用全局选中的 agent（item 154）。
   const scope = accountTradeScope(detail.data);
   const positions = usePositions(scope);
+  // 当日清仓单独成表：它们的当日盈亏不在在持仓里，但算在账户顶部的当日盈亏里
+  const closedPositions = useClosedPositions(scope);
   const orders = useOrders(50, scope);
   const trades = useTrades(50, scope);
   const triggers = useTriggers(100, scope);
@@ -438,6 +447,7 @@ export function AccountDetailPage() {
                       positions={positions.data?.fact ?? []}
                       onSell={handleSell}
                     />
+                    <ClosedPositionsTable positions={closedPositions.data ?? []} />
                   </DataBranch>
                 </TabsContent>
                 <TabsContent value="orders" className="mt-4">
