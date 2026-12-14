@@ -61,6 +61,7 @@ from app.competition.domain.visibility import contest_visibility
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ, now_cn
+from tests.calendar_fixtures import FakeCalendarPort
 
 
 def _today_cn() -> date:
@@ -565,6 +566,15 @@ def _seed_frozen_rank(
     )
 
 
+def _settle_calendar(repo: FakeContestRepo) -> FakeCalendarPort:
+    """结算末日校验的假日历：把本场已造的冻结快照日都视为交易日。
+
+    既有结算用例都让快照落在 `end_date` 当天，`expected == final_date` 即通过；
+    需要断言「末日缺失」/「end_date 非交易日」的用例显式传自己的日历。
+    """
+    return FakeCalendarPort(record.trade_date for record in repo.rank_snapshots)
+
+
 # ---------------------------------------------------------------- 赛制参数
 
 
@@ -1038,7 +1048,7 @@ async def test_settle_pays_prizes_eliminates_bust_and_finishes() -> None:
     _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.2", rank=1)
     _seed_frozen_rank(repo, cid, 2, trade_date=end, return_pct="-0.95", rank=2)
 
-    result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    result = await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
 
     assert result["status"] == "finished"
     assert [p["agent_id"] for p in result["paid"]] == [1]
@@ -1064,7 +1074,7 @@ async def test_settle_is_idempotent_and_emits_events_once() -> None:
     _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.2", rank=1)
     _seed_frozen_rank(repo, cid, 2, trade_date=end, return_pct="-0.95", rank=2)
 
-    first = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    first = await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
     assert first["already_settled"] is False
     assert repo.contests[cid].settled_at is not None
     assert [p["agent_id"] for p in first["paid"]] == [1]
@@ -1077,7 +1087,7 @@ async def test_settle_is_idempotent_and_emits_events_once() -> None:
         }
     ]
 
-    second = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    second = await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
 
     assert second["already_settled"] is True
     assert second["paid"] == [] and second["eliminated"] == []
@@ -1107,7 +1117,7 @@ async def test_settle_writes_agent_records_once() -> None:
     _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.2", rank=1)
     _seed_frozen_rank(repo, cid, 2, trade_date=end, return_pct="-0.95", rank=2)
 
-    await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
 
     assert len(repo.records) == 2
     top, bust = sorted(repo.records, key=lambda r: r.rank)
@@ -1119,7 +1129,7 @@ async def test_settle_writes_agent_records_once() -> None:
     assert (bust.win_rate, bust.bust_rate) == (Decimal("0.0000"), Decimal("1.0000"))
     assert trading.archived == [111, 112]  # 赛末归档各自比赛账户
 
-    await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
     assert len(repo.records) == 2  # 短路，不重复写
     assert trading.archived == [111, 112]  # 归档也不重复
 
@@ -1140,10 +1150,53 @@ async def test_settle_skips_agent_without_snapshot() -> None:
     assert entry2 is not None
     entry2.account_id = None
 
-    await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
 
     assert [r.agent_id for r in repo.records] == [1]
     assert repo.records[0].rank == 1
+
+
+class _LeakySnapshotRepo(FakeContestRepo):
+    """模拟数据异常：结算读回一条晚于 `end_date` 的快照（SQL 侧已过滤，正常不可达）。"""
+
+    async def get_settlement_snapshots(
+        self, contest_id: int, end_date: date
+    ) -> dict[int, ContestRankRecord]:
+        latest: dict[int, ContestRankRecord] = {}
+        for record in self.rank_snapshots:
+            if record.contest_id != contest_id:
+                continue
+            current = latest.get(record.agent_id)
+            if current is None or record.trade_date >= current.trade_date:
+                latest[record.agent_id] = record
+        return latest
+
+
+async def test_settle_rejects_final_date_after_expected_with_note() -> None:
+    """final_date 晚于交易日历给出的末日（理论不可达）→ 同码拒绝并在 detail 说明方向。"""
+    repo = _LeakySnapshotRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    end = _today_cn() - timedelta(days=1)
+    repo.contests[cid].end_date = end
+    _seed_frozen_rank(
+        repo, cid, 1, trade_date=end + timedelta(days=1), return_pct="0.1", rank=1
+    )
+
+    with pytest.raises(Conflict) as caught:
+        await SettleContest(
+            repo, FakeDirectory(), trading, FakeCalendarPort([end])
+        ).execute(contest_id=cid)
+
+    assert caught.value.code == "settlement.final_day_snapshot_missing"
+    detail = caught.value.detail
+    assert detail["note"] == "final_date_after_expected_trade_date"
+    assert detail["expected_trade_date"] == end.isoformat()
+    assert detail["final_date"] == (end + timedelta(days=1)).isoformat()
+    assert repo.contests[cid].settled_at is None
+    assert trading.credited == []
 
 
 async def test_scan_marks_bust_and_emits_once() -> None:
@@ -1218,7 +1271,9 @@ async def test_scan_skips_settled_and_missing_snapshot() -> None:
 
 async def test_settle_rejects_unknown_contest() -> None:
     with pytest.raises(NotFound):
-        await SettleContest(FakeContestRepo(), FakeDirectory(), FakeTrading()).execute(
+        await SettleContest(
+            FakeContestRepo(), FakeDirectory(), FakeTrading(), FakeCalendarPort()
+        ).execute(
             contest_id=999
         )
 
@@ -1232,7 +1287,7 @@ async def test_settle_rejects_running_contest() -> None:
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
 
     with pytest.raises(Conflict, match="未结束"):
-        await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+        await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
 
     assert repo.contests[cid].settled_at is None
     assert repo.contests[cid].status is ContestStatus.APPLYING

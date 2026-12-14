@@ -381,6 +381,9 @@ async def admin_settle_contest(contest_id: int, request: Request, admin: AdminSe
             SqlContestRepository(session),
             SqlAgentDirectory(),
             _trading(request),
+            # 赛末最后一个交易日校验：结算必须确认 end_date 前最后一个交易日已有冻结
+            # 快照（fail closed），日历来自 marketdata 只读 port。
+            request.app.state.marketdata.calendar,
         ).execute(contest_id=contest_id)
         await audit_record(
             session,

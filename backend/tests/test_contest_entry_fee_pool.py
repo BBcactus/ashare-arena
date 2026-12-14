@@ -40,6 +40,7 @@ from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, DataUnavailable
+from tests.calendar_fixtures import FakeCalendarPort
 
 LOOP_SCOPE = "session"
 pytestmark = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
@@ -783,7 +784,11 @@ async def test_settle_releases_account_of_withdrawn_entry(seeded: Seeded) -> Non
 
         async with session_scope() as session:
             result = await SettleContest(
-                SqlContestRepository(session), SqlAgentDirectory(), _trading()
+                SqlContestRepository(session),
+                SqlAgentDirectory(),
+                _trading(),
+                # 本用例只有退赛报名、没有竞争报名（不需要末日快照），日历不会被查询。
+                FakeCalendarPort(),
             ).execute(contest_id=contest_id)
 
         assert result["paid"] == []

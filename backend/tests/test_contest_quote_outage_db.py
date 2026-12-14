@@ -41,6 +41,7 @@ from app.trading.infrastructure.quote_identity import (
     QuoteIdentityGuard,
     QuoteIdentityPolicy,
 )
+from tests.calendar_fixtures import FakeCalendarPort
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
     _create_contest,
@@ -243,7 +244,10 @@ async def test_leaderboard_and_settlement_replay_distinguish_outage_from_suspens
         )
         async with session_scope() as session:
             receipt = await SettleContest(
-                SqlContestRepository(session), SqlAgentDirectory(), _trading(_SparseQuotes(set()))
+                SqlContestRepository(session),
+                SqlAgentDirectory(),
+                _trading(_SparseQuotes(set())),
+                FakeCalendarPort([final_day]),
             ).execute(contest_id=contest_id)
         assert f"{suspended}:quote.missing" in receipt["gaps"]
         assert "quote.unavailable" not in receipt["gaps"], (

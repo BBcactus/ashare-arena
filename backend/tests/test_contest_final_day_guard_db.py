@@ -1,0 +1,303 @@
+"""结算前置校验：赛末最后一个交易日必须有冻结快照（roadmap #21 / Orca 跟踪项 114）。
+
+为什么必须真库：这条闸门直接决定「发不发钱、按哪一天发」。结算只读
+`leaderboard_snapshot` 里 `trade_date <= end_date` 的最后一条快照——15:10 收盘作业
+漏掉 end_date 前最后一个交易日、但更早有快照时，旧实现会按更早的冻结日**静默发奖**，
+名次与奖金双偏却不报错。这里用真仓储 + 真适配器复现五种形态：
+
+1. 末日缺失（主形态）→ `settlement.final_day_snapshot_missing`，settled_at 未写、
+   无奖金/战绩落库；
+2. 末日齐全 → 正常结算，名次/奖金与既有冻结口径一致；
+3. `end_date` 非交易日（周末/节假日）→ expected 取此前最近交易日：该日有快照则成功，
+   只有更早则同一错误码拒绝；
+4. `only_archived_entries` 崩溃重放 → 完成收口 + 回执 gaps 报同一码，不重复发奖；
+5. 日历不可用（空日历 / 端口抛错）→ `settlement.calendar_unavailable`，fail closed。
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date, timedelta
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import text
+
+from app.competition.application.contests import SettleContest
+from app.competition.infrastructure.adapters import SqlAgentDirectory
+from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import Conflict
+from app.shared.kernel.time import now_cn
+from tests.calendar_fixtures import FakeCalendarPort, UnavailableCalendarPort
+from tests.test_competition_audit_p2b2_db import (
+    _archive_contest_accounts,
+    _cleanup,
+    _create_contest,
+    _end_contest,
+    _insert_entries_accounts,
+    _prize_ledger,
+    _records,
+    _seed_agents,
+    _settled_at,
+    _write_snapshot,
+)
+from tests.test_contest_entry_fee_pool import _trading
+
+pytestmark = pytest.mark.asyncio(loop_scope="session")
+
+
+async def _settle(contest_id: int, calendar) -> dict:
+    async with session_scope() as session:
+        return await SettleContest(
+            SqlContestRepository(session),
+            SqlAgentDirectory(),
+            _trading(),
+            calendar,
+        ).execute(contest_id=contest_id)
+
+
+async def _set_end_date(contest_id: int, end: date) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE contest SET end_date = :end WHERE id = :cid"),
+            {"end": end, "cid": contest_id},
+        )
+        await session.commit()
+
+
+async def _seed_two_active(tag: str, *, prize_pool: str = "4000.00") -> tuple[int, list[dict]]:
+    seeded = await _seed_agents(tag, 2)
+    contest_id = await _create_contest(tag, prize_pool=Decimal(prize_pool))
+    await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+    await _end_contest(contest_id)
+    return contest_id, seeded
+
+
+# ---------------------------------------------------------------- 1. 末日缺失（主形态）
+
+
+async def test_settlement_refuses_when_final_trading_day_snapshot_missing() -> None:
+    """end_date=D 是交易日，快照只到 D 的前一日 → 拒绝，且不写任何钱路径事实。"""
+    tag = f"i114miss-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id, seeded = await _seed_two_active(tag)
+        final_day = now_cn().date() - timedelta(days=1)
+        stale_day = final_day - timedelta(days=1)
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=stale_day,
+                rank=row["idx"],
+                return_pct="0.1000",
+                equity="110000.00",
+            )
+        # 交易日历：stale_day 与 final_day 都是交易日 → expected=final_day
+        calendar = FakeCalendarPort([stale_day, final_day])
+
+        with pytest.raises(Conflict) as caught:
+            await _settle(contest_id, calendar)
+
+        assert caught.value.code == "settlement.final_day_snapshot_missing"
+        assert caught.value.detail == {
+            "contest_id": contest_id,
+            "end_date": final_day.isoformat(),
+            "expected_trade_date": final_day.isoformat(),
+            "final_date": stale_day.isoformat(),
+            "entries": 2,
+        }
+        # 拒结算发生在 settled_at 写入之前：幂等锚点不被污染，钱与战绩都没动。
+        assert await _settled_at(contest_id) is None
+        assert await _prize_ledger(contest_id) == []
+        assert await _records(contest_id) == {}
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- 2. 末日齐全
+
+
+async def test_settlement_pays_when_final_trading_day_snapshot_present() -> None:
+    """D 有合格快照 → 正常结算，名次与奖金按冻结口径（与既有用例断言对齐）。"""
+    tag = f"i114ok-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id, seeded = await _seed_two_active(tag)
+        final_day = now_cn().date() - timedelta(days=1)
+        await _write_snapshot(
+            contest_id,
+            seeded[0]["agent_id"],
+            trade_date=final_day,
+            rank=1,
+            return_pct="0.300000",
+            equity="130000.0000",
+        )
+        await _write_snapshot(
+            contest_id,
+            seeded[1]["agent_id"],
+            trade_date=final_day,
+            rank=2,
+            return_pct="0.100000",
+            equity="110000.0000",
+        )
+
+        receipt = await _settle(contest_id, FakeCalendarPort([final_day]))
+
+        assert receipt["already_settled"] is False
+        assert await _settled_at(contest_id) is not None
+        paid = {agent_id: amount for agent_id, amount in await _prize_ledger(contest_id)}
+        assert paid[seeded[0]["agent_id"]] == Decimal("2000.00")  # 第 1 名 50%
+        assert paid[seeded[1]["agent_id"]] == Decimal("1200.00")  # 第 2 名 30%
+        records = await _records(contest_id)
+        assert records[seeded[0]["agent_id"]][1] == 1
+        assert records[seeded[1]["agent_id"]][1] == 2
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- 3. end_date 非交易日
+
+
+async def test_settlement_accepts_snapshot_on_previous_trade_day_for_non_trading_end() -> None:
+    """end_date 落在非交易日：expected 取之前最近的交易日，该日有快照即成功。"""
+    tag = f"i114wknd-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id, seeded = await _seed_two_active(tag)
+        end = now_cn().date() - timedelta(days=1)
+        expected = end - timedelta(days=1)  # 假日历里 end 不是交易日，expected 是之前最近交易日
+        await _set_end_date(contest_id, end)
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=expected,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+
+        receipt = await _settle(contest_id, FakeCalendarPort([expected]))
+
+        assert receipt["already_settled"] is False
+        assert await _settled_at(contest_id) is not None
+        paid = {agent_id: amount for agent_id, amount in await _prize_ledger(contest_id)}
+        assert paid[seeded[0]["agent_id"]] == Decimal("2000.00")
+        assert paid[seeded[1]["agent_id"]] == Decimal("1200.00")
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_settlement_refuses_only_earlier_snapshot_for_non_trading_end() -> None:
+    """end_date 非交易日且只有 expected 之前的快照 → 同一新错误码拒绝。"""
+    tag = f"i114wkndm-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id, seeded = await _seed_two_active(tag)
+        end = now_cn().date() - timedelta(days=1)
+        expected = end - timedelta(days=1)
+        stale_day = expected - timedelta(days=1)
+        await _set_end_date(contest_id, end)
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=stale_day,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+
+        with pytest.raises(Conflict) as caught:
+            await _settle(contest_id, FakeCalendarPort([stale_day, expected]))
+
+        assert caught.value.code == "settlement.final_day_snapshot_missing"
+        assert caught.value.detail["expected_trade_date"] == expected.isoformat()
+        assert caught.value.detail["final_date"] == stale_day.isoformat()
+        assert await _settled_at(contest_id) is None
+        assert await _prize_ledger(contest_id) == []
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- 4. only_archived 重放
+
+
+async def test_archived_replay_completes_with_final_day_gap_and_no_double_pay() -> None:
+    """全员归档重放：末日缺失也要能完成收口（否则永久卡死），但必须把缺口写进回执。"""
+    tag = f"i114replay-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id, seeded = await _seed_two_active(tag, prize_pool="1000.00")
+        final_day = now_cn().date() - timedelta(days=1)
+        stale_day = final_day - timedelta(days=1)
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=stale_day,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+        # 上次结算已在收口提交、末次 commit 前崩溃：账户已归档、settled_at 未写。
+        await _archive_contest_accounts(contest_id)
+        calendar = FakeCalendarPort([stale_day, final_day])
+
+        receipt = await _settle(contest_id, calendar)
+
+        assert receipt["already_settled"] is False
+        assert "settlement.only_archived_entries" in receipt["gaps"]
+        assert "settlement.final_day_snapshot_missing" in receipt["gaps"]
+        # 收口完成，但归档异常者不发奖、不写战绩（既有的 only_archived 口径）。
+        assert await _settled_at(contest_id) is not None
+        assert await _prize_ledger(contest_id) == []
+        assert await _records(contest_id) == {}
+
+        # 重放幂等：already_settled 短路，不重复发奖、不再追加钱流水
+        replay = await _settle(contest_id, calendar)
+        assert replay["already_settled"] is True
+        assert await _prize_ledger(contest_id) == []
+        assert await _records(contest_id) == {}
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- 5. 日历不可用
+
+
+@pytest.mark.parametrize(
+    "calendar",
+    [FakeCalendarPort(), UnavailableCalendarPort()],
+    ids=["empty-calendar", "port-raises"],
+)
+async def test_settlement_fails_closed_when_calendar_unavailable(calendar) -> None:
+    """日历取不到 → fail closed（不写 settled_at），绝不「拿不到就跳过校验」。"""
+    tag = f"i114cal-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id, seeded = await _seed_two_active(tag)
+        final_day = now_cn().date() - timedelta(days=1)
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=final_day,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+
+        with pytest.raises(Conflict) as caught:
+            await _settle(contest_id, calendar)
+
+        assert caught.value.code == "settlement.calendar_unavailable"
+        assert caught.value.detail["contest_id"] == contest_id
+        assert caught.value.detail["end_date"] == final_day.isoformat()
+        assert caught.value.detail["reason"]
+        assert await _settled_at(contest_id) is None
+        assert await _prize_ledger(contest_id) == []
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])

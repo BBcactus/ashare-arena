@@ -2,7 +2,7 @@
 title: 比赛赛制参数化
 aliases: [Contest Config, 赛制]
 status: stable
-updated: 2026-12-13
+updated: 2026-12-14
 tags: [doc/spec, domain/competition]
 code_anchor: [backend/app/competition]
 ---
@@ -282,6 +282,28 @@ draft → published → applying → running → settling → finished → archi
   （存量 ARCHIVED 补偿结算是 `archived`，不写死 `finished`，评审 P2-C）。
   在册报名没有任何冻结快照时结算失败（`409 settlement.snapshot_missing`），绝不回落到
   实时行情；单条报名缺快照/缺账户时该行不赋名次与奖金、不写战绩行，只记 gap（审计 P1-03）。
+- **赛末最后一个交易日校验（roadmap #21 / Orca 跟踪项 114，2026-12-14）**：结算在
+  `final_date` 确定后、排名发奖之前，用交易日历（`TradingCalendarPort`，入口从
+  `request.app.state.marketdata.calendar` 注入）算出「本应有的冻结日」：
+  `expected = end_date if is_trading_day(end_date) else latest_on_or_before(end_date)`
+  （`end_date` 落在周末/节假日时取此前最近交易日）。冻结快照必须覆盖 `expected`：
+  - `final_date < expected`（15:10 收盘作业漏跑末日、快照停在更早日期）→
+    `409 settlement.final_day_snapshot_missing`，`detail` 带
+    `contest_id / end_date / expected_trade_date / final_date / entries`，**不写
+    `settled_at`、不发奖、不写战绩**——绝不按旧日静默发奖，名次与奖金不再双偏；
+  - `final_date > expected` 理论不可达（快照读取已按 `trade_date <= end_date` 过滤），
+    出现即数据异常，同一错误码拒绝并在 `detail.note` 标注
+    `final_date_after_expected_trade_date`；
+  - **崩溃重放例外**（`settlement.only_archived_entries`）：进入该兜底时没有任何
+    合格（非归档）快照可用，典型形态（全员归档的重放）里 `eligible` 为空、没有奖可发。
+    若因历史缺日拒结算，这场收口会永久卡死（15:10 作业不会回补过去的日期，重放没有
+    别的出口）。因此**完成收口**，但把 `settlement.final_day_snapshot_missing` 追加进
+    回执 `gaps` 并写结构化告警：可观测、不阻断恢复；
+  - 日历取不到（端口抛错 / 空日历 / 查询越界）→ `409 settlement.calendar_unavailable`
+    （**fail closed**，`detail` 带 `end_date` 与原始原因摘要），不写 `settled_at`；
+    绝不「拿不到日历就跳过校验」；
+  - 仍走 `settlement.snapshot_missing` 的边界：在册报名**全无**快照（连更早日期都
+    没有）；以及全员退赛/取消、没有竞争报名（此时不需要末日快照，结算只收口账户）。
 - 前置：只允许在赛末结算（`phase in (settling, finished)`，即 `today > end_date`）；赛期中调用返回
   `409 contest.not_finished`，避免提前把 `settled_at` 焊死、奖金再也发不出去。存量
   「已归档但未结算」（P2-07 修复前可写入）也放行做补偿，状态保持 `archived`。
@@ -393,7 +415,10 @@ draft → published → applying → running → settling → finished → archi
     不写 `settled_at`。**例外**：全员都是归档异常（典型是上一次结算在收口提交、末次 commit
     前崩溃的重放）时退回用归档者快照决定冻结日，让重放能完成（奖金 dedupe 防重发），
     记 `settlement.only_archived_entries`；该重放形态**不补写 `agent_record`**（correctness P3-2，
-    方向保守：宁缺不错，已登记 roadmap）；
+    方向保守：宁缺不错，已登记 roadmap）。**roadmap #21 收口**：冻结日还要覆盖交易日历给出的
+    「`end_date` 前最后一个交易日」（`settlement.final_day_snapshot_missing`）——旧形态
+    「健康选手停在更早日期、归档者恰好有末日快照」不再按更早日期静默发奖，而是直接拒结算；
+    全员归档重放则在完成收口的同时把该码写进回执 `gaps`（见上条）；
 - **结算前资金一致性闸门（PR #312 评审 P2-1）**：结算入口用 `entry_fee_totals(contest_id)`
   汇总本场报名费流水；若发生过报名费退款（`refunded > 0`）却 `prize_pool > 实收净额`，
   拒绝结算（`409 settlement.prize_pool_unfunded`，`detail` 带 `prize_pool / fees_charged /

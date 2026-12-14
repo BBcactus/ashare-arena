@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-13
+updated: 2026-12-14
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,20 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：结算校验赛末最后一个交易日的冻结快照（Orca 跟踪项 114 / roadmap #21，2026-12-14）
+
+- **背景（钱路径缺口）**：结算只读 `leaderboard_snapshot` 里 `trade_date <= end_date` 的最后一条快照。15:10 收盘作业漏掉 `end_date` 前最后一个交易日、但更早有快照时，旧实现按更早的冻结日**静默发奖**——名次与奖金双偏、接口仍是 200；`final_date` 由合格报名的快照取 max，归档者更晚的快照被排除后同样按旧日结算。roadmap #21 登记为「不校验赛末最后一个交易日」。
+- **修法**：`SettleContest.__init__` 增加 `TradingCalendarPort` 依赖（`admin_settle_contest` 从 `request.app.state.marketdata.calendar` 注入），在 `final_date` 确定后、排名发奖前算 `expected = end_date if calendar.is_trading_day(end_date) else calendar.latest_on_or_before(end_date)`（`end_date` 非交易日取此前最近交易日）：
+  - `final_date < expected` → `409 settlement.final_day_snapshot_missing`（`detail` 带 `contest_id/end_date/expected_trade_date/final_date/entries`），**不写 `settled_at`、不发奖不写战绩**；
+  - `final_date > expected`（SQL 已按 `<= end_date` 过滤，理论不可达）→ 同码拒绝并在 `detail.note` 标 `final_date_after_expected_trade_date`；
+  - **归档重放口径选「完成 + gap」**：`only_archived_entries` 兜底完成收口，但把同一码追加进回执 `gaps` + 告警。理由：该形态是「上次结算已提交收口、末次 commit 前崩溃」，15:10 作业不会回补历史日期，供重放的出口只有这一次——硬失败会让这场收口永久卡死；且进入兜底时没有合格（非归档）快照、典型形态下 `eligible` 为空没有奖可发，完成收口不会产生错发，缺口留在回执可对账；
+  - 日历取不到（端口抛错 / 空日历）→ 独立错误码 `409 settlement.calendar_unavailable`（fail closed，`detail` 带 `end_date` 与原因摘要），绝不跳过校验；
+  - 保留既有边界：在册报名**全无**快照仍走 `settlement.snapshot_missing`；全员退赛/取消、无竞争报名不需要末日快照（只收口账户）。
+- **红→绿**（真库 `tests/test_contest_final_day_guard_db.py`，7 条）：末日缺失、`end_date` 非交易日只有更早快照、归档重放缺 gap、空日历/端口抛错——把校验整段拿掉后 **5 红 / 2 绿**（两绿是「末日齐全」应有的成功路径，验证用例不是靠断言过宽变红），守卫恢复后 **7 passed**；另加 Fake 用例 `test_settle_rejects_final_date_after_expected_with_note` 钉住理论不可达分支。既有结算用例全部改成新构造签名（`SettleContest(..., calendar)`），断言不弱化；只有 `test_contest_312_hardening_db::test_archived_agent_late_snapshot_does_not_settle_on_stale_final_day` 按新口径把「按 end-1 静默发奖」改为断言 409——那是本片要修的旧行为。
+- **门禁**：全量 `python -m pytest -q` **6664 passed / 70 skipped / 0 failed（300.40s）**——临时库全新 `alembic upgrade head`、`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、结束 DROP、去代理；`--collect-only` 与基线 `58633b75` 对拍：基线 6726 条、当前 6734 条，**无既有用例丢失**（唯一 base-only 是 `test_archived_agent_late_snapshot_does_not_void_healthy_payout` 重命名为 `..._does_not_settle_on_stale_final_day`，断言按新口径改为 409），新增 8 条（7 条真库 + 1 条 Fake 不可达分支）。`ruff check app tests` All checks passed；`mypy app` **543 errors / 575 source files**，与基线 `58633b75` 的 543 条**错误集合逐行 diff 无新增、无消失**；`python scripts/check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（无新迁移）；`check-migration.py` 0 新增 / 1 存量；`check-layering.py` 原文 `0 个新增违规, 4 个存量`、退出码 0；`check_changelog_monotonic` 通过（与 origin/develop 比只增不减）；`check_listener_version_bump --base origin/develop` OK（未动 listener 包）。
+- **文档同步**：`contest-config.md` 结算章补前置校验与两个新错误码（含归档重放口径理由）、`api-reference.md` 错误码表与 settle 端点行登记、`roadmap.md` #21 改「已修」并保留三条残余（无竞争报名场次 / 不自动补采 / 在册选手自身 stale 在「其他状态报名有末日快照」时仍只记 gap）。
+- **残余（如实登记）**：① 末日校验只保证「不按错误日期发奖」，不自动回补漏跑的快照（仍靠 `task_run` 告警 + 人工补采）；② 在册选手自身最后快照早于 expected、但同场已淘汰/已完赛（未归档）报名有 expected 快照时，`final_date == expected`，该选手仍只记 `agent:*.snapshot.stale` gap、不整场拒结算——升级为硬拒会与「淘汰者占位、不整场阻断」规则交互，需另定口径；③ 全员退赛/取消场次不需要末日快照，维持只收口。
 
 ### ✅ 已落地：分层门禁在 develop 归零——五处跨域 application→infrastructure 改向（Orca 跟踪项 112，2026-12-13）
 

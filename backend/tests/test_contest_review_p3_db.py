@@ -20,6 +20,7 @@ from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn
+from tests.calendar_fixtures import FakeCalendarPort
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
     _create_contest,
@@ -83,6 +84,7 @@ async def test_frozen_leaderboard_gaps_are_deduplicated() -> None:
                 SqlContestRepository(session),
                 SqlAgentDirectory(),
                 _trading(_SparseQuotes(set())),
+                FakeCalendarPort([final_day]),
             ).execute(contest_id=contest_id)
         async with session_scope() as session:
             result = await GetLeaderboard(

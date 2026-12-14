@@ -54,6 +54,7 @@ from tests.test_contest_settlement_db import (
     _prize_ledger,
     _records,
     _settle,
+    _settled_at,
     _write_snapshot,
 )
 
@@ -521,8 +522,14 @@ async def _raw_archive(agent_id: uuid.UUID, contest_id: int) -> None:
 # ============================== P2-3：final_date 只由合格快照决定，归档者不拖垮结算
 
 
-async def test_archived_agent_late_snapshot_does_not_void_healthy_payout() -> None:
-    """被剔除者若有更晚的快照，不得把冻结日推晚导致健康选手全 stale、结算空转。"""
+async def test_archived_agent_late_snapshot_does_not_settle_on_stale_final_day() -> None:
+    """归档者更晚的快照不能把健康选手的冻结日「合法化」：末日缺快照即拒结算。
+
+    P2-3 的旧形态（健康选手最后快照在 end-1、归档者有 end 的快照）此前会按 end-1
+    静默发奖；roadmap #21 修后，结算先按交易日历校验末日（end 已有快照才算齐），
+    健康选手的合格快照停在 end-1 → `settlement.final_day_snapshot_missing`，
+    不写 settled_at、不按旧日发奖。归档者快照仍不得把冻结日推晚（本用例的核心）。
+    """
     a1 = await _seed_agent(pool_available=POOL)
     a2 = await _seed_agent(pool_available=POOL)
     contest_id = await _create_running_contest(entry_fee=FEE)
@@ -534,20 +541,22 @@ async def test_archived_agent_late_snapshot_does_not_void_healthy_payout() -> No
         end = await _end_date(contest_id)
         from datetime import timedelta
 
-        # 健康选手 a1 的最后一条在 end-1；归档选手 a2 有 end 的快照（修前把冻结日推到 end）
+        # 健康选手 a1 的最后一条在 end-1；归档选手 a2 有 end 的快照（旧实现把冻结日推到 end）
         await _write_snapshot(contest_id, a2.agent_id, trade_date=end, rank=1,
                              return_pct="-1.000000", equity="0.0000")
         await _write_snapshot(contest_id, a1.agent_id, trade_date=end - timedelta(days=1),
                              rank=1, return_pct="0.300000", equity="130000.0000")
         await _raw_archive(a2.agent_id, contest_id)
 
-        result = await _settle(contest_id)
-        ledger = dict(await _prize_ledger(contest_id))
-        # 冻结日取 a1 的 end-1：a1 第 1 名拿 0.5×4000=2000，不再被判 stale 而无人发奖
-        assert ledger.get(a1.agent_id) == Decimal("2000.00"), result
-        assert not any(g.endswith(".snapshot.stale") for g in result["gaps"])
-        recs = await _records(contest_id)
-        assert a1.agent_id in recs
+        with pytest.raises(Conflict) as blocked:
+            await _settle(contest_id)
+        assert blocked.value.code == "settlement.final_day_snapshot_missing"
+        assert blocked.value.detail["expected_trade_date"] == end.isoformat()
+        assert blocked.value.detail["final_date"] == (end - timedelta(days=1)).isoformat()
+        # 拒结算不写幂等锚点、不按更早的冻结日发奖
+        assert await _settled_at(contest_id) is None
+        assert await _prize_ledger(contest_id) == []
+        assert await _records(contest_id) == {}
     finally:
         await _cleanup_contest(contest_id, a1, a2)
 

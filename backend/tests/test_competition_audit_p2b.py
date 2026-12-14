@@ -53,6 +53,7 @@ from tests.test_competition import (
     FakeTrading,
     _make_contest,
     _seed_frozen_rank,
+    _settle_calendar,
     _today_cn,
 )
 
@@ -251,7 +252,9 @@ async def test_settle_prize_follows_tiebreak_rule() -> None:
         repo, cid, 2, trade_date=end, return_pct="0.05", rank=2, equity="106000.00"
     )
 
-    result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    result = await SettleContest(
+        repo, FakeDirectory(), trading, _settle_calendar(repo)
+    ).execute(contest_id=cid)
 
     paid = {item["agent_id"]: Decimal(item["prize"]) for item in result["paid"]}
     assert paid[2] == Decimal("4000.00")  # 净值高者 → 第 1 名 50%

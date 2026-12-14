@@ -36,6 +36,7 @@ from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import CN_TZ, now_cn
+from tests.calendar_fixtures import FakeCalendarPort
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
     _create_contest,
@@ -418,7 +419,10 @@ async def test_settlement_reports_stale_codes_and_frozen_row_shows_them() -> Non
         )
         async with session_scope() as session:
             receipt = await SettleContest(
-                SqlContestRepository(session), SqlAgentDirectory(), _trading(_SparseQuotes(set()))
+                SqlContestRepository(session),
+                SqlAgentDirectory(),
+                _trading(_SparseQuotes(set())),
+                FakeCalendarPort([final_day]),
             ).execute(contest_id=contest_id)
         assert f"{missing}:quote.missing" in receipt["gaps"], "结算 gaps 看不到被降级的代码"
         # 停牌户名次 2 就在发奖档位内，必须真发一笔——否则下面的 for 会空转（P3 评审）。

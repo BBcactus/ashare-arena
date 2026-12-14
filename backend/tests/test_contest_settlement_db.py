@@ -38,6 +38,7 @@ from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn
+from tests.calendar_fixtures import FakeCalendarPort
 from tests.test_contest_entry_fee_pool import (
     FEE,
     INITIAL,
@@ -173,9 +174,15 @@ async def _set_contest_cash(
 async def _settle(contest_id: int, *, repo_factory=None) -> dict:
     async with session_scope() as session:
         repo = (repo_factory or SqlContestRepository)(session)
-        return await SettleContest(repo, SqlAgentDirectory(), _trading()).execute(
-            contest_id=contest_id
-        )
+        # 本文件的结算日恒为「昨天」（`_end_contest`），假日历把这一天视为交易日：
+        # 既有用例都在断言「冻结快照覆盖 end_date」，末日缺失的语义另见
+        # `test_contest_final_day_guard_db.py`。
+        return await SettleContest(
+            repo,
+            SqlAgentDirectory(),
+            _trading(),
+            FakeCalendarPort([now_cn().date() - timedelta(days=1)]),
+        ).execute(contest_id=contest_id)
 
 
 async def _leaderboard(contest_id: int) -> dict:
