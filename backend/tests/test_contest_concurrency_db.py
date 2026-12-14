@@ -33,6 +33,7 @@ from app.competition.application.contests import (
 from app.competition.domain.models import Contest, ContestStatus, Duration
 from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict
 from app.shared.kernel.time import now_cn
@@ -487,7 +488,7 @@ async def test_settlement_records_gap_for_prize_winner_without_account(
         await _write_snapshot(
             contest_id,
             seeded.agent_id,
-            trade_date=now_cn().date() - timedelta(days=1),
+            trade_date=previous_trading_day(now_cn().date()),
             rank=1,
             return_pct="0.1000",
             equity="110000.00",

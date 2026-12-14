@@ -37,11 +37,22 @@ from app.competition.domain.models import Contest, ContestStatus, Duration, Elig
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import get_engine, session_scope
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import now_cn
+from tests.calendar_fixtures import FakeCalendarPort
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
+
+
+def _final_day_calendar() -> FakeCalendarPort:
+    """本文件的结算日都是 `now_cn().date() - 1`；假日历把那天视为交易日。
+
+    末日缺失的语义（结算应按交易日历拒绝）由
+    `tests/test_contest_final_day_guard_db.py` 专门覆盖。
+    """
+    return FakeCalendarPort([previous_trading_day(now_cn().date())])
 
 
 # ---------------------------------------------------------------- 造数 / 清理
@@ -111,7 +122,7 @@ async def _end_contest(contest_id: int) -> None:
     async with session_scope() as session:
         await session.execute(
             text("UPDATE contest SET end_date = :end WHERE id = :cid"),
-            {"end": now_cn().date() - timedelta(days=1), "cid": contest_id},
+            {"end": previous_trading_day(now_cn().date()), "cid": contest_id},
         )
         await session.commit()
 
@@ -500,7 +511,7 @@ async def test_settlement_writes_records_for_all_beyond_200() -> None:
         contest_id = await _create_contest(tag, prize_pool=Decimal("6000.00"))
         await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         # idx 越小 return_pct 越高 → 名次 = idx+1；idx≥210 压到爆仓线（-0.90）以下。
         for row in seeded:
             idx = row["idx"]  # 1..250
@@ -518,7 +529,8 @@ async def test_settlement_writes_records_for_all_beyond_200() -> None:
             )
         async with session_scope() as session:
             result = await SettleContest(
-                SqlContestRepository(session), SqlAgentDirectory(), _trading(_CountingQuotes())
+                SqlContestRepository(session), SqlAgentDirectory(), _trading(_CountingQuotes()),
+                _final_day_calendar(),
             ).execute(contest_id=contest_id)
         assert result["already_settled"] is False
 
@@ -690,7 +702,7 @@ async def test_legacy_250_tier_settlement_pays_all_and_flags_beyond_board() -> N
             )
         assert renamed["name"] == f"{tag} 开赛后改名"
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         for row in seeded:
             idx = row["idx"]  # 1..250
             ret = Decimal("0.30") - Decimal(idx - 1) * Decimal("0.001")  # 全部为正，不爆仓
@@ -704,7 +716,8 @@ async def test_legacy_250_tier_settlement_pays_all_and_flags_beyond_board() -> N
             )
         async with session_scope() as session:
             result = await SettleContest(
-                SqlContestRepository(session), SqlAgentDirectory(), _trading(_CountingQuotes())
+                SqlContestRepository(session), SqlAgentDirectory(), _trading(_CountingQuotes()),
+                _final_day_calendar(),
             ).execute(contest_id=contest_id)
         assert "settlement.prize_tiers_beyond_board:250" in result["gaps"]
         assert len(await _records(contest_id)) == 250
@@ -880,6 +893,7 @@ async def test_settlement_refuses_when_active_entry_has_no_snapshot() -> None:
                     SqlContestRepository(session),
                     SqlAgentDirectory(),
                     _trading(_CountingQuotes()),
+                    _final_day_calendar(),
                 ).execute(contest_id=contest_id)
         assert exc.value.code == "settlement.snapshot_missing"
         # 拒绝发生在 settled_at 写入之前——不可逆锚点不能被一次失败结算污染。
@@ -899,7 +913,7 @@ async def test_settlement_only_archived_entries_falls_back_and_flags() -> None:
         contest_id = await _create_contest(tag, prize_pool=Decimal("1000.00"))
         await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         for row in seeded:
             await _write_snapshot(
                 contest_id,
@@ -916,6 +930,7 @@ async def test_settlement_only_archived_entries_falls_back_and_flags() -> None:
                 SqlContestRepository(session),
                 SqlAgentDirectory(),
                 _trading(_CountingQuotes()),
+                _final_day_calendar(),
             ).execute(contest_id=contest_id)
         assert "settlement.only_archived_entries" in result["gaps"]
         # 归档异常者不发奖、不写战绩，但重放能收口：settled_at 落定，无奖金流水、无战绩行。
@@ -986,7 +1001,7 @@ async def test_settlement_flags_underfunded_prize_pool_without_blocking() -> Non
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"))
         await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         await _write_snapshot(
             contest_id,
             seeded[0]["agent_id"],
@@ -1016,6 +1031,7 @@ async def test_settlement_flags_underfunded_prize_pool_without_blocking() -> Non
                 SqlContestRepository(session),
                 SqlAgentDirectory(),
                 _trading(_CountingQuotes()),
+                _final_day_calendar(),
             ).execute(contest_id=contest_id)
         assert "settlement.prize_pool_underfunded" in result["gaps"]
         # 未被拒：settled_at 落定，唯一在册选手仍拿到战绩（反向缺口只是账实提示，不阻断结算）。

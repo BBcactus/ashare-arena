@@ -45,6 +45,7 @@ from app.competition.domain.models import (
     EntryStatus,
 )
 from app.competition.domain.ports import AccountSnapshot
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import now_cn
 from tests.test_competition import (
@@ -53,6 +54,7 @@ from tests.test_competition import (
     FakeTrading,
     _make_contest,
     _seed_frozen_rank,
+    _settle_calendar,
     _today_cn,
 )
 
@@ -173,7 +175,7 @@ async def test_session_open_baseline_ranks_tied_rows_by_entry_id() -> None:
     join = JoinContest(repo, FakeDirectory(), trading)
     await join.execute(contest_id=cid, agent_id=1)
     await join.execute(contest_id=cid, agent_id=2)
-    yesterday = _today_cn() - _days(1)
+    yesterday = previous_trading_day(_today_cn())
     _seed_frozen_rank(
         repo, cid, 2, trade_date=yesterday, return_pct="0.000000", rank=1,
         equity="100000.00",
@@ -205,7 +207,7 @@ async def test_frozen_leaderboard_tiebreak_matches_live_rule() -> None:
     join = JoinContest(repo, FakeDirectory(), trading)
     await join.execute(contest_id=cid, agent_id=1)  # entry id 更小（先报名）
     await join.execute(contest_id=cid, agent_id=2)
-    end = _today_cn() - _days(1)
+    end = previous_trading_day(_today_cn())
     repo.contests[cid].start_date = end - _days(1)
     repo.contests[cid].end_date = end
     repo.contests[cid].prize_pool = Decimal("1000.00")
@@ -240,7 +242,7 @@ async def test_settle_prize_follows_tiebreak_rule() -> None:
     join = JoinContest(repo, FakeDirectory(), trading)
     await join.execute(contest_id=cid, agent_id=1)  # 先报名，但净值更低
     await join.execute(contest_id=cid, agent_id=2)
-    end = _today_cn() - _days(1)
+    end = previous_trading_day(_today_cn())
     repo.contests[cid].start_date = end - _days(1)
     repo.contests[cid].end_date = end
     repo.contests[cid].prize_pool = Decimal("8000.00")
@@ -251,7 +253,9 @@ async def test_settle_prize_follows_tiebreak_rule() -> None:
         repo, cid, 2, trade_date=end, return_pct="0.05", rank=2, equity="106000.00"
     )
 
-    result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    result = await SettleContest(
+        repo, FakeDirectory(), trading, _settle_calendar(repo)
+    ).execute(contest_id=cid)
 
     paid = {item["agent_id"]: Decimal(item["prize"]) for item in result["paid"]}
     assert paid[2] == Decimal("4000.00")  # 净值高者 → 第 1 名 50%
@@ -406,7 +410,7 @@ async def test_advance_moves_running_to_settling_after_end_date() -> None:
     cid = await _started_contest(repo, trading)
     repo.contests[cid].status = ContestStatus.RUNNING
     repo.contests[cid].start_date = _today_cn() - _days(30)
-    repo.contests[cid].end_date = _today_cn() - _days(1)
+    repo.contests[cid].end_date = previous_trading_day(_today_cn())
     # 报名补发的 announce 只许停在报名那一条：推进到 settling 不再下发。
     announced_before = sum(1 for e in repo.emitted if e.type == "contest.announced")
 
@@ -430,7 +434,7 @@ async def test_advance_skips_not_due_and_settled_contests() -> None:
         repo,
         name="错过整期",
         start_date=_today_cn() - _days(20),
-        end_date=_today_cn() - _days(1),
+        end_date=previous_trading_day(_today_cn()),
     )
     settled = await _make_contest(repo, name="已结算")
     repo.contests[settled["id"]].status = ContestStatus.FINISHED

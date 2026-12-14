@@ -40,6 +40,7 @@ from app.competition.domain.models import (
     EntryStatus,
 )
 from app.competition.domain.ports import AccountSnapshot
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import now_cn
 from tests.test_competition import (
@@ -48,6 +49,7 @@ from tests.test_competition import (
     FakeTrading,
     _make_contest,
     _seed_frozen_rank,
+    _settle_calendar,
     _today_cn,
 )
 
@@ -165,7 +167,7 @@ async def test_settle_does_not_rank_or_write_record_for_cancelled_entry() -> Non
     await join.execute(contest_id=cid, agent_id=2)
     await CancelEntry(repo, trading).execute(contest_id=cid, agent_id=2)
     # 报名期取消后才能把赛期整体推到过去（取消要求开赛前，结算要求赛末）
-    end = _today_cn() - _days(1)
+    end = previous_trading_day(_today_cn())
     repo.contests[cid].start_date = end - _days(1)
     repo.contests[cid].end_date = end
     repo.contests[cid].prize_pool = Decimal("1000.00")
@@ -173,7 +175,7 @@ async def test_settle_does_not_rank_or_write_record_for_cancelled_entry() -> Non
     # 故意给已取消的报名也塞一条快照：结算必须按状态排除，而不是「有快照就算」。
     _seed_frozen_rank(repo, cid, 2, trade_date=end, return_pct="-0.1", rank=2)
 
-    result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    result = await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
 
     assert [item["agent_id"] for item in result["paid"]] == [1]
     assert [record.agent_id for record in repo.records] == [1]
@@ -270,7 +272,7 @@ def _settled_contest(repo: FakeContestRepo, *, status: ContestStatus) -> int:
     cid = next(iter(repo.contests))
     contest = repo.contests[cid]
     contest.start_date = _today_cn() - _days(10)
-    contest.end_date = _today_cn() - _days(1)
+    contest.end_date = previous_trading_day(_today_cn())
     contest.status = status
     return cid
 
@@ -284,7 +286,7 @@ async def test_transition_to_finished_or_archived_requires_settlement() -> None:
     created = await _make_contest(
         repo,
         start_date=_today_cn() - _days(10),
-        end_date=_today_cn() - _days(1),
+        end_date=previous_trading_day(_today_cn()),
         entry_fee=Decimal("0.00"),
     )
     cid = created["id"]
@@ -298,7 +300,7 @@ async def test_transition_to_finished_or_archived_requires_settlement() -> None:
 
     # 结算后同一流转放行（settled_at 是闸门，不是日期）：结算本身已置 finished，
     # 剩下能走的就是归档。
-    await SettleContest(repo, FakeDirectory(), FakeTrading()).execute(contest_id=cid)
+    await SettleContest(repo, FakeDirectory(), FakeTrading(), _settle_calendar(repo)).execute(contest_id=cid)
     assert repo.contests[cid].status is ContestStatus.FINISHED
     archived = await transition.execute(contest_id=cid, target=ContestStatus.ARCHIVED)
     assert archived["status"] == ContestStatus.ARCHIVED.value
@@ -328,13 +330,13 @@ async def test_settle_compensates_legacy_archived_contest() -> None:
     created = await _make_contest(repo, entry_fee=Decimal("0.00"))
     cid = created["id"]
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
-    end = _today_cn() - _days(1)
+    end = previous_trading_day(_today_cn())
     repo.contests[cid].end_date = end
     repo.contests[cid].status = ContestStatus.ARCHIVED
     repo.contests[cid].prize_pool = Decimal("1000.00")
     _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.1", rank=1)
 
-    result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    result = await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
 
     assert result["already_settled"] is False
     # 回执报库内真实状态，不写死 finished（评审 P2-C）
@@ -358,12 +360,12 @@ async def test_settle_marks_active_entries_finished() -> None:
     join = JoinContest(repo, FakeDirectory(), trading)
     await join.execute(contest_id=cid, agent_id=1)
     await join.execute(contest_id=cid, agent_id=2)
-    end = _today_cn() - _days(1)
+    end = previous_trading_day(_today_cn())
     repo.contests[cid].end_date = end
     _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.2", rank=1)
     _seed_frozen_rank(repo, cid, 2, trade_date=end, return_pct="-0.95", rank=2)
 
-    await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
 
     statuses = {entry.agent_id: entry.status for entry in repo.entries.values()}
     assert statuses[1] is EntryStatus.FINISHED
@@ -392,7 +394,7 @@ async def test_settle_replay_finishes_lingering_active_entry() -> None:
     contest.status = ContestStatus.FINISHED
     contest.settled_at = now_cn()  # 历史行：已结算，但报名还是 active
 
-    result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    result = await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
 
     assert result["already_settled"] is True
     entry = next(iter(repo.entries.values()))
@@ -460,11 +462,11 @@ async def test_settle_cancels_pending_entries() -> None:
     await JoinContest(repo, FakeDirectory(), trading).execute(
         contest_id=cid, agent_id=1
     )
-    end = _today_cn() - _days(1)
+    end = previous_trading_day(_today_cn())
     repo.contests[cid].start_date = end - _days(1)
     repo.contests[cid].end_date = end
 
-    result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    result = await SettleContest(repo, FakeDirectory(), trading, _settle_calendar(repo)).execute(contest_id=cid)
 
     entry = next(iter(repo.entries.values()))
     assert entry.status is EntryStatus.CANCELLED
@@ -493,7 +495,7 @@ async def test_settle_replay_cancels_lingering_pending_entry() -> None:
     contest.status = ContestStatus.FINISHED
     contest.settled_at = now_cn()
 
-    result = await SettleContest(repo, FakeDirectory(), FakeTrading()).execute(
+    result = await SettleContest(repo, FakeDirectory(), FakeTrading(), _settle_calendar(repo)).execute(
         contest_id=cid
     )
 
