@@ -11,6 +11,32 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：账户绑定/规则更新锁内重读，消除陈旧整行回写（roadmap #20①③，2026-12-14）
+
+- **缺陷（先复现，含口径校准）**：`binding.py` 的改名/恢复/账户打法与 `admin_account_routes`、owner 端规则更新都是「先 `get_account` 读快照，再 `save_account`」。同一会话更早的读会进身份映射；`get_account(..., for_update=True)` **只加行锁不刷新**，命中映射仍返回锁前快照。另一连接在两步之间提交入金/结算后，`save_account` 会把旧对象的值落库。真库探针（临时库）：改名路径并发入金 +50000 后现金被写回 `100000.00`；管理端改规则路径并发结算 +12000 后现金被写回 `100000.00`。
+- **口径校准**：SQLAlchemy 只写**脏列**，且本项目 `session_scope` 用 `expire_on_commit=False`；单事务内身份映射未刷新时，等值旧列不会生成 UPDATE，覆盖不会自然发生。真实覆盖需要「读后身份映射被刷新」（同会话跨 commit 复用 / `populate_existing` / 显式 `expire`）或派生列（如 `withdrawable_cash`）参与。回归用例用 `_RefreshAfterReadRepo` 显式构造该条件——判据是**写路径不得依赖身份映射的新鲜度**，不是依赖脏列比较的偶然性。
+- **修法选择：锁内重读（不用只写变更列）**。改名/恢复/账户打法/owner+管理端规则更新/比赛资金通道统一改走 `get_account_for_update`（列读 + `SELECT ... FOR UPDATE`），在锁内拿到最新现金完成校验与响应；`save_account` 契约、调用方与返回结构不变。只写变更列需要为每个入口新增定向写 API，仍留下「响应里是锁前快照」的读写不一致；锁内重读与归档/撤单/废单/收口的既有做法一致。这些入口只取账户行锁，不引入新锁序（「先池后账户」「advisory → 账户 → 池」保持原顺序）。
+- **③ 的语义边界（显式护栏）**：`get_account` 新增 `refresh: bool = False`（`populate_existing`）；`get_account_for_update(account_id, *, refresh=False)` 默认只列读、不碰身份映射，`refresh=True` 额外把 ORM 实例对齐锁内行。`refund_archived_account` 继续用默认值：归档在同一事务刚写 `archived_at`，列读能看见未提交值，行为不变。`get_account(for_update=True)` 的身份映射默认语义**未改**。护栏用例断言「不 refresh 读旧值（已知语义）/ `refresh=True` 与列读读新值」。
+- **红→绿**：新增 `tests/test_account_stale_writeback_db.py` 3 条真库用例（并发入金后改名不丢现金、并发结算后管理端改规则不丢现金、`refresh` 语义护栏）。改前 **3 failed**（`100000.00 != 150000.00`、`100000.00 != 112000.00`、`refresh` 关键字不存在）；改后 **3 passed**。变异（三个读点改回 `get_account`、删 `refresh`）→ **3 failed**，恢复后 `3 passed`。
+- **同类路径排查（`save_account` 全量）**：
+
+  | 写路径 | 修复前读法 | 结论 |
+  |---|---|---|
+  | `binding.BindAccountPlaybook` | `get_account(for_update=True)` | 同类风险（路由同会话预读）；改列读 |
+  | `binding.RenameAccount` / `RestoreAccount` | `get_account` | 同类风险；改列读 |
+  | `admin_account_routes.admin_update_account_rules` | `get_account` | 同类风险；改列读 |
+  | `binding_routes.update_my_account_rules`（`_owned_account(for_update=True)`） | `get_account(for_update=True)` | 同类风险；`_owned_account` 改列读 |
+  | `competition.adapters._move`（比赛注资/扣款） | `get_account(for_update=True)` | 同类风险（余额按读值算）；改列读 |
+  | `capital.WithdrawCapital` / `_apply_allocation`（分配/扣款） | 池锁后 `get_account(for_update=True)` | 安全（同会话首读、无预读）；未改 |
+  | `capital.refund_archived_account` | `get_account_for_update` | 已锁 + 列读；默认语义保持 |
+  | `orders.place_order` / `cancel_order` / `expire_open_orders`、`liquidation` | `get_account_for_update` | 已锁 + 列读 |
+  | `matching.settle_fills` / `terminate_archived_order` | 调用方锁内账户（`_apply` 每单新会话） | 安全；撮合算法未动 |
+  | 管理端归档/解档路由 | 预读仅做比赛闸门，写经 `ArchiveAccount`/`RestoreAccount` | 安全 |
+
+- **门禁**（临时库 `ashare_arena_stalewb_20261214`，126 表 / `20261289_board_rank_stale_codes`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6775 passed / 70 skipped / 0 failed（313.69s，exit 0）**（基线 6772 + 本片新增 3）；`ruff check app tests` All checks passed；`mypy app` **541**（基线 `origin/develop` 542，按「文件 + 错误消息」归一化集合 diff **新增 0 / 消失 1**）；`check_docs.py` 0 error 0 warning；`check-layering.py` `0 个新增违规, 4 个存量`；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（**无迁移**）；`check-migration.py` 137 迁移 / 0 新增 / 1 存量；`check_changelog_monotonic` 通过。
+- **文档**：`trading-engine.md` §4「账户读法：锁不是刷新」新增读法总表、必须列读的写路径、`refund_archived_account` 依赖同一事务未提交值的语义与脏列注意点；`roadmap.md` #20 残余①③ 标已落地并附 PR #323（其他残余不动）。
+- **风险与回滚**：新增行锁只在并发窗口让改名/改规则的请求等待入金/结算提交（这些入口都是单行更新、事务很短）；不改失败码与返回结构，无迁移、无数据变更。单独 revert PR 即可回滚。roadmap #20④（`place_order` 与 `liquidation` 锁序相反）不在本片范围。
+
 ### ✅ 已落地：日终废单逐单 commit 重读持仓，修复 frozen_qty 泄漏（roadmap #20②，2026-12-14）
 
 - **缺陷（先复现）**：`expire_open_orders` 卖单废单是**逐单 commit** 的循环（同一会话跨事务复用仓储，`expire_on_commit=False`）。`get_position(for_update=True)` 保持身份映射语义：第二张卖单若命中同会话强引用（路由预读 / 关系加载）的旧 `OmsPosition`，会按旧 `frozen_qty` 解冻并整行回写，把两单之间并发成交已解冻的冻结重新冻回去。真库探针（同票三张卖单、A 废单提交后 C 成交 100 股、再废 B）：`(qty_total, qty_available, frozen_qty) = (300, 300, 100)`，期望 `(300, 300, 0)`，**泄漏 100 股**；两持仓两张卖单 + B 部分成交 50 股的变体泄漏 **50 股**（`qty` 列因旧对象写旧值=无变化未被刷写，没有幻影股；泄漏的冻结让可卖数量永久偏小，后续废单也解不回来）。
