@@ -78,6 +78,24 @@ def _error_text(exc: BaseException) -> str:
     return text if len(text) <= ERROR_TEXT_LIMIT else f"{text[:ERROR_TEXT_LIMIT]}…"
 
 
+def should_record_match_skip(
+    order: Order, *, reason: str, now: datetime, min_interval_seconds: float
+) -> bool:
+    """这条跳过原因现在值不值得落库（roadmap #17 的有界写判据）。
+
+    原因变化立即写；同一原因只有在距上次写入达到阈值时才刷新时间戳。
+    真正的并发保护在仓储 UPDATE 的 WHERE 条件里，这里只用来省掉明知不会写
+    的数据库往返（matcher 每 3 秒一轮，不节流会对每张在途委托每轮写一次）。
+    """
+    if order.id is None:
+        return False
+    if order.last_match_skip != reason:
+        return True
+    if order.last_match_at is None:
+        return True
+    return (now - order.last_match_at).total_seconds() >= min_interval_seconds
+
+
 def split_stale_orders(
     orders: list[Order], now: datetime
 ) -> tuple[list[Order], list[Order]]:
@@ -414,6 +432,57 @@ class OrderMatcher:
         except (DataUnavailable, DomainError):
             return None
 
+    @property
+    def _skip_write_interval(self) -> float:
+        return self._settings.matcher_skip_write_interval_seconds
+
+    async def _record_skip(self, order: Order, reason: str, now: datetime) -> None:
+        """锁外跳过（行情/盘口闸门）：单独事务落跳过原因，不动状态与账务。"""
+        if not should_record_match_skip(
+            order,
+            reason=reason,
+            now=now,
+            min_interval_seconds=self._skip_write_interval,
+        ):
+            return
+        assert order.id is not None  # should_record_match_skip 已挡掉未落库委托
+        async with self._repo_scope() as repo:
+            await repo.record_match_skip(
+                order.id,
+                reason=reason,
+                at=now,
+                min_interval_seconds=self._skip_write_interval,
+            )
+            await repo.commit()
+        order.last_match_skip = reason
+        order.last_match_at = now
+
+    async def _record_skip_in_txn(
+        self,
+        repo: TradingRepository,
+        order: Order,
+        reason: str,
+        now: datetime,
+    ) -> bool:
+        """已持有事务的跳过：同一条有界 UPDATE 写原因，返回内存对象是否已更新。"""
+        if not should_record_match_skip(
+            order,
+            reason=reason,
+            now=now,
+            min_interval_seconds=self._skip_write_interval,
+        ):
+            return False
+        assert order.id is not None
+        await repo.record_match_skip(
+            order.id,
+            reason=reason,
+            at=now,
+            min_interval_seconds=self._skip_write_interval,
+        )
+        order.last_match_skip = reason
+        order.last_match_at = now
+        return True
+
     async def _apply(
         self,
         *,
@@ -424,12 +493,15 @@ class OrderMatcher:
         summary: MatchSummary,
     ) -> None:
         if quote is None:
+            await self._record_skip(order, "quote.missing", now)
             summary.skip(f"{order.code}:quote.missing")
             return
         if quote.prev_close <= 0:
+            await self._record_skip(order, "quote.no_prev_close", now)
             summary.skip(f"{order.code}:quote.no_prev_close")
             return
         if book is None:
+            await self._record_skip(order, "book.missing", now)
             summary.skip(f"{order.code}:book.missing")
             return
         gap = book_gap(
@@ -438,6 +510,7 @@ class OrderMatcher:
             max_age_seconds=self._settings.matcher_book_max_age_seconds,
         )
         if gap:
+            await self._record_skip(order, gap, now)
             summary.skip(f"{order.code}:{gap}")
             return
         # 开盘竞价窗口：quote 与五档来自两次独立请求，时间戳对不上就不撮。
@@ -449,11 +522,14 @@ class OrderMatcher:
             max_skew_seconds=self._settings.auction_quote_book_max_skew_seconds,
         )
         if skew_gap:
+            await self._record_skip(order, skew_gap, now)
             summary.skip(f"{order.code}:{skew_gap}")
             return
 
         async with self._repo_scope() as repo:
             if not await repo.try_lock_account(order.account_id):
+                await self._record_skip_in_txn(repo, order, "account.busy", now)
+                await repo.commit()
                 summary.skip(f"{order.code}:account.busy")
                 return
             fresh = await repo.get_order_for_update(order.id)
@@ -463,10 +539,14 @@ class OrderMatcher:
                 # 竞价挂单只能由 09:25 的 `SettleOpenAuction` 按开盘价成交；
                 # `_run_once` 的 09:30 兜底会先清标记，这里看到 pending 说明
                 # 订单是在清标记之后提交/加锁竞态，跳过等下一轮（R10/R14）。
+                await self._record_skip_in_txn(repo, fresh, "auction.pending", now)
+                await repo.commit()
                 summary.skip(f"{order.code}:auction.pending")
                 return
             account = await repo.get_account(order.account_id, for_update=True)
             if account is None:
+                await self._record_skip_in_txn(repo, fresh, "account.not_found", now)
+                await repo.commit()
                 summary.skip(f"{order.code}:account.not_found")
                 return
             if account.archived:
@@ -482,6 +562,10 @@ class OrderMatcher:
                 order.account_id, order.code, for_update=True
             )
             if fresh.side is Side.SELL and position is None:
+                await self._record_skip_in_txn(
+                    repo, fresh, "risk.insufficient_position", now
+                )
+                await repo.commit()
                 summary.skip(f"{order.code}:risk.insufficient_position")
                 return
 
@@ -542,6 +626,14 @@ class OrderMatcher:
             plan = outcome.plan
             for gap_code in plan.gaps:
                 summary.skip(f"{order.code}:{gap_code}")
+            # 本轮第一个跳过原因落到委托行（roadmap #17）：agent 才能区分
+            # 「价格没到拦截线」（book.no_fill_in_limit）与「撮合没数据可用」
+            # （book.missing / book.stale）。成交/部分成交不清，终态才清。
+            skip_changed = False
+            if plan.gaps:
+                skip_changed = await self._record_skip_in_txn(
+                    repo, fresh, plan.gaps[0], now
+                )
             if outcome.queued:
                 summary.queue_progress.append(
                     {
@@ -574,7 +666,7 @@ class OrderMatcher:
                 fresh.queue_ref_seal = outcome.state.ref_seal
                 fresh.queued_at = outcome.state.queued_at
             if not plan.fills:
-                if state_changed:
+                if state_changed or skip_changed:
                     await repo.save_order(fresh)
                     await repo.commit()
                 return

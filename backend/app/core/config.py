@@ -136,6 +136,11 @@ class Settings(BaseSettings):
     matcher_batch_size: int = 50
     matcher_book_max_age_seconds: float = 10.0  # 盘口年龄闸门（真实规则）
     matcher_force_session: bool = False  # dev 演示：非交易时段也撮合，盘前盘后跑
+    # 撮合跳过可见性（roadmap #17）：`oms_order.last_match_skip/last_match_at` 的写入
+    # 节流。原因码变化立即写；同一原因在阈值内不重复 UPDATE（matcher 每 3s 一轮，
+    # 不节流会对每张在途委托每轮写一次库）。阈值只影响「可见性时间戳」的刷新频率，
+    # 不影响撮合判定与任何账务。
+    matcher_skip_write_interval_seconds: float = 60.0
     # 服务端原生止损/止盈（OCO，执行链 S1）。关掉 = 触发引擎与保护联动完全 no-op，
     # 撮合/下单行为与接入前逐字节一致（§1.3 原则 5）。默认开：protect 是 opt-in，
     # 空表时引擎只是多一次空扫描。

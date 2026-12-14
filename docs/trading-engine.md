@@ -252,6 +252,26 @@ session 身份映射时，`get_account(..., for_update=True)` 返回的是会话
 
 > 铁律：**缺盘口只跳过、不成交，绝不拿「现价」兜底**。停牌/涨停封死时一侧五档为空 → 按「无对手盘」返回，**不拿 0 当价格**。
 
+#### 撮合跳过可见性（roadmap #17）
+
+跳过只影响本轮（订单仍是 `submitted`，下一轮再看），但 agent 从 `order_query` 只看得到
+「未成交」，分不清「价格没到拦截线」与「撮合根本没数据可用」。matcher 因此把**最近一次
+撮合尝试的跳过原因**落到委托行：
+
+| 列 | 含义 |
+|---|---|
+| `last_match_skip` | 原因码，与 §八 gap 全表**同口径复用**（`quote.missing` / `book.missing` / `book.stale` / `book.no_fill_in_limit` …） |
+| `last_match_at` | 写入该原因的撮合轮时刻（`timestamptz`） |
+
+写入有界：原因变化立即写；同一原因在 `matcher_skip_write_interval_seconds`
+（默认 60s，可配置）内不重复 UPDATE——matcher 每 3 秒一轮，不节流会对每张在途委托
+每轮写一次库。节流判断同时出现在应用层（省掉明知不会写的往返）与仓储的
+`UPDATE ... WHERE`（并发保护：只更新仍在途的委托）。成交/部分成交**不清**（订单仍在
+等剩余量），进入终态（filled / cancelled / expired）时由 `Order.enter_terminal` 清空
+两列为 NULL。两列只做可见性，不参与撮合/价格/冻结判定；老订单保持 NULL，读路径
+返回 `null`（`/portfolio/order`、`/order/{id}`、`/admin/accounts/{id}/orders` 与 MCP
+`order_query` 同源序列化）。
+
 **归档账户不撮合**：`_apply` 在账户行锁内发现 `account.archived` → 按撤单同一套账务解冻（买解冻资金、卖解冻数量）并把委托置 `cancelled`（reason「账户已归档，委托作废」），不产生成交。09:25 开盘竞价结算（`SettleOpenAuction._settle_order`）在账户行锁内做同一检查并复用同一段账务（`terminate_archived_order`），归档账户的残留竞价单不会在竞价结算里成交（PR #292 对抗评审 P2-1）。归档前置闸门（有持仓/在途委托拒归档）挡的是新残留，这一层挡的是历史残留与竞态：钱已退回本金池，再成交会把 `cash` 打成负数。
 
 #### 行情身份护栏（2026-12-04 600459 串号事故的治本闸）

@@ -86,6 +86,7 @@ class FakeRepo:
         self.rules: dict[int, object] = {}
         self._next_order_id = 1
         self.commits = 0
+        self.skip_writes = 0
 
     def add_account(self, acc: Account) -> Account:
         acc.id = acc.id or account_uuid(len(self.accounts) + 1)
@@ -191,6 +192,23 @@ class FakeRepo:
 
     async def save_order(self, order: Order) -> None:
         self.orders[order.id] = order
+
+    async def record_match_skip(
+        self,
+        order_id: int,
+        *,
+        reason: str,
+        at: datetime,
+        min_interval_seconds: float = 60.0,
+    ) -> bool:
+        """roadmap #17：假仓储只算「尝试写了几次」；阈值由应用层判据挡。"""
+        order = self.orders.get(order_id)
+        if order is None or not order.status.is_open:
+            return False
+        order.last_match_skip = reason
+        order.last_match_at = at
+        self.skip_writes += 1
+        return True
 
     async def list_orders(self, account_id: UUID, *, statuses=None, limit: int = 100):
         rows = [o for o in self.orders.values() if o.account_id == account_id]

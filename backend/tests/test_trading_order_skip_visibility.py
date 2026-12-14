@@ -1,0 +1,305 @@
+"""撮合跳过可见性（roadmap #17）：原因落库、有界写与终态清空。
+
+问题：盘口缺失/过期时 matcher 只在本轮 summary 记 gap，订单仍是 `submitted`，
+agent 只看到「未成交」，分不清「价格没到拦截线」与「撮合没数据可用」。
+这里钉住三件事：跳过原因写到委托行、同原因按阈值节流、终态清空。
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.trading_rules import Side
+from app.trading.application.matching import should_record_match_skip
+from app.trading.application.orders import cancel_order, place_order
+from app.trading.domain.models import (
+    BookLevel,
+    BookView,
+    MatchSummary,
+    Order,
+    OrderStatus,
+)
+from tests.test_trading_order_flow import (
+    NOW,
+    PERSONAL_ACCOUNT_ID,
+    TODAY,
+    FakeMarket,
+    _buy,
+    _matcher,
+    _quote,
+    _sell_book,
+    _sell_setup,
+    _settings,
+    _setup,
+)
+
+AUCTION_NOW = datetime(2026, 11, 19, 9, 26, tzinfo=CN_TZ)
+
+
+def _book_with_ts(ts: datetime, *, trade_date: date = TODAY) -> BookView:
+    return BookView(
+        code="600000",
+        bids=(BookLevel(Decimal("9.99"), 500),),
+        asks=(BookLevel(Decimal("10.00"), 1000),),
+        ts=ts,
+        ingested_at=ts,
+        trade_date=trade_date,
+        source="test",
+    )
+
+
+async def _skip_round(
+    repo, order: Order, *, quote, book
+) -> MatchSummary:
+    matcher = _matcher(repo, FakeMarket(_quote(), _sell_book(("9.99", 500))))
+    summary = MatchSummary()
+    await matcher._apply(order=order, quote=quote, book=book, now=NOW, summary=summary)
+    return summary
+
+
+@pytest.mark.asyncio
+async def test_quote_missing_is_persisted_on_order():
+    repo, account_id, order = await _sell_setup()
+
+    summary = await _skip_round(repo, order, quote=None, book=_book_with_ts(NOW))
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.last_match_skip == "quote.missing"
+    assert fresh.last_match_at == NOW
+    assert repo.skip_writes == 1
+    assert summary.skipped == {"600000:quote.missing": 1}
+    # 列表/详情同源序列化能读到（`Order.to_payload` 被 /portfolio/order 与
+    # /order/{id} 共用）。
+    listed = await repo.list_orders(account_id)
+    payload = listed[0].to_payload()
+    assert payload["last_match_skip"] == "quote.missing"
+    assert payload["last_match_at"] == NOW
+
+
+@pytest.mark.asyncio
+async def test_book_missing_is_persisted_on_order():
+    repo, _account_id, order = await _sell_setup()
+
+    await _skip_round(repo, order, quote=_quote(), book=None)
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.last_match_skip == "book.missing"
+    assert fresh.last_match_at == NOW
+    assert repo.skip_writes == 1
+
+
+@pytest.mark.asyncio
+async def test_book_not_today_is_persisted_on_order():
+    repo, _account_id, order = await _sell_setup()
+    book = _book_with_ts(NOW, trade_date=date(2026, 11, 18))
+
+    await _skip_round(repo, order, quote=_quote(), book=book)
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.last_match_skip == "book.not_today"
+    assert fresh.last_match_at == NOW
+
+
+@pytest.mark.asyncio
+async def test_book_stale_is_persisted_on_order():
+    repo, _account_id, order = await _sell_setup()
+    book = _book_with_ts(NOW - timedelta(seconds=11))
+
+    await _skip_round(repo, order, quote=_quote(), book=book)
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.last_match_skip == "book.stale"
+    assert fresh.last_match_at == NOW
+
+
+@pytest.mark.asyncio
+async def test_auction_quote_book_skew_is_persisted():
+    """竞价窗口 quote 与五档时间戳差 >2s：记 `quote.book_skew`，不动订单状态。"""
+    repo, _account_id, order = await _sell_setup()
+    quote = replace(_quote(), as_of=AUCTION_NOW)
+    book = _book_with_ts(AUCTION_NOW - timedelta(seconds=3))
+    matcher = _matcher(repo, FakeMarket(quote, book))
+
+    await matcher._apply(
+        order=order, quote=quote, book=book, now=AUCTION_NOW, summary=MatchSummary()
+    )
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.last_match_skip == "quote.book_skew"
+    assert fresh.last_match_at == AUCTION_NOW
+    assert repo.skip_writes == 1
+    payload = fresh.to_payload()
+    assert payload["last_match_skip"] == "quote.book_skew"
+    assert payload["last_match_at"] == AUCTION_NOW
+
+
+@pytest.mark.asyncio
+async def test_same_reason_is_throttled_but_reason_change_writes_immediately():
+    """同原因 60s 内不重复写；原因变化立即写；超过阈值再写一次。"""
+    repo, _account_id, order = await _sell_setup()
+    matcher = _matcher(repo, FakeMarket(_quote(), _sell_book(("9.99", 500))))
+
+    await matcher._apply(
+        order=order, quote=None, book=None, now=NOW, summary=MatchSummary()
+    )
+    assert repo.skip_writes == 1
+
+    # 同一原因 3 秒后：不写。
+    await matcher._apply(
+        order=repo.orders[order.id],
+        quote=None,
+        book=None,
+        now=NOW + timedelta(seconds=3),
+        summary=MatchSummary(),
+    )
+    assert repo.skip_writes == 1
+    assert repo.orders[order.id].last_match_at == NOW
+
+    # 原因变化（quote.missing → book.missing）：立即写，不等阈值。
+    await matcher._apply(
+        order=repo.orders[order.id],
+        quote=_quote(),
+        book=None,
+        now=NOW + timedelta(seconds=6),
+        summary=MatchSummary(),
+    )
+    assert repo.skip_writes == 2
+    assert repo.orders[order.id].last_match_skip == "book.missing"
+    assert repo.orders[order.id].last_match_at == NOW + timedelta(seconds=6)
+
+    # 同原因超过 60s：刷新时间戳。
+    await matcher._apply(
+        order=repo.orders[order.id],
+        quote=_quote(),
+        book=None,
+        now=NOW + timedelta(seconds=67),
+        summary=MatchSummary(),
+    )
+    assert repo.skip_writes == 3
+    assert repo.orders[order.id].last_match_at == NOW + timedelta(seconds=67)
+
+
+def test_threshold_decision_is_pure():
+    """阈值判据本身：未落库/原因变化/NULL 时间/到期四种情形。"""
+    order = Order(
+        account_id=PERSONAL_ACCOUNT_ID,
+        code="600000",
+        side=Side.BUY,
+        price=Decimal("10.00"),
+        qty=100,
+        id=1,
+        submitted_at=NOW,
+    )
+    interval = 60.0
+    assert should_record_match_skip(
+        order, reason="book.stale", now=NOW, min_interval_seconds=interval
+    )
+    order.last_match_skip = "book.stale"
+    order.last_match_at = NOW
+    assert not should_record_match_skip(
+        order,
+        reason="book.stale",
+        now=NOW + timedelta(seconds=59),
+        min_interval_seconds=interval,
+    )
+    assert should_record_match_skip(
+        order,
+        reason="book.stale",
+        now=NOW + timedelta(seconds=60),
+        min_interval_seconds=interval,
+    )
+    assert should_record_match_skip(
+        order,
+        reason="quote.missing",
+        now=NOW + timedelta(seconds=1),
+        min_interval_seconds=interval,
+    )
+    unsaved = Order(
+        account_id=PERSONAL_ACCOUNT_ID,
+        code="600000",
+        side=Side.BUY,
+        price=Decimal("10.00"),
+        qty=100,
+    )
+    assert not should_record_match_skip(
+        unsaved, reason="book.stale", now=NOW, min_interval_seconds=interval
+    )
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_keeps_last_skip():
+    """部分成交仍在等剩余量：跳过原因不清。"""
+    repo, _account_id, order = await _sell_setup()
+    order.last_match_skip = "book.stale"
+    order.last_match_at = NOW - timedelta(seconds=5)
+    book = _sell_book(("9.99", 1000))
+    matcher = _matcher(repo, FakeMarket(_quote(), book))
+
+    await matcher._apply(
+        order=order, quote=_quote(), book=book, now=NOW, summary=MatchSummary()
+    )
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.PARTIAL
+    assert fresh.filled_qty == 1000
+    assert fresh.last_match_skip == "book.stale"
+    assert fresh.last_match_at == NOW - timedelta(seconds=5)
+
+
+@pytest.mark.asyncio
+async def test_full_fill_clears_last_skip():
+    """全部成交进入终态：两列清空。"""
+    repo, _account_id, order = await _sell_setup()
+    order.last_match_skip = "book.stale"
+    order.last_match_at = NOW - timedelta(seconds=5)
+    book = _sell_book(("9.99", 9000))
+    matcher = _matcher(repo, FakeMarket(_quote(), book))
+
+    await matcher._apply(
+        order=order, quote=_quote(), book=book, now=NOW, summary=MatchSummary()
+    )
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.FILLED
+    assert fresh.last_match_skip is None
+    assert fresh.last_match_at is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_clears_last_skip():
+    repo, market = _setup()
+    await place_order(repo, market, _settings(), _buy(100), now=NOW)
+    order = repo.orders[1]
+    order.last_match_skip = "book.missing"
+    order.last_match_at = NOW
+
+    await cancel_order(repo, _settings(), order.id, now=NOW)
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.CANCELLED
+    assert fresh.last_match_skip is None
+    assert fresh.last_match_at is None
+
+
+def test_legacy_order_serializes_nulls():
+    """老订单（两列 NULL）序列化正常，新增字段为 null。"""
+    order = Order(
+        account_id=PERSONAL_ACCOUNT_ID,
+        code="600000",
+        side=Side.BUY,
+        price=Decimal("10.00"),
+        qty=100,
+        submitted_at=NOW,
+    )
+    payload = order.to_payload()
+    assert payload["last_match_skip"] is None
+    assert payload["last_match_at"] is None
