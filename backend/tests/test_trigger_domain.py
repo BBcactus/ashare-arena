@@ -364,6 +364,26 @@ def test_action_price_unknown_action():
     assert result.block_reason == "trigger.invalid_action"
 
 
+def test_opposite_best_extreme_buffer_bps_blocks_instead_of_raising():
+    """历史数据里已有超界 buffer_bps：返回阻断原因，让引擎写 last_block_reason。"""
+    quote, book = _band_ctx()
+    result = action_price(
+        {"type": "opposite_best", "buffer_bps": "1e100"}, Side.SELL, "600000", quote, book
+    )
+    assert result.price is None
+    assert result.requested is not None
+    assert result.block_reason == "trigger.price_invalid"
+
+
+def test_limit_action_unrepresentable_price_blocks_instead_of_raising():
+    quote, book = _band_ctx()
+    result = action_price(
+        {"type": "limit", "price": "1e100"}, Side.SELL, "600000", quote, book
+    )
+    assert result.price is None
+    assert result.block_reason == "trigger.price_invalid"
+
+
 def test_record_quote_observation_keeps_identity_with_price():
     """串号事故复盘口径：价格 / 时点 / code / source / 昨收必须同一次落。
 

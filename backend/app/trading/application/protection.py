@@ -21,12 +21,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID, uuid4
 
 from app.shared.kernel.errors import InvalidArgument, NotFound
-from app.shared.kernel.trading_rules import Side, round_price
+from app.shared.kernel.trading_rules import CENT, Side, round_price
 from app.trading.domain.models import Order, OrderStatus, Position
 from app.trading.domain.ports import TradingRepository
 from app.trading.domain.trigger import (
@@ -54,6 +54,16 @@ _ALLOWED_ACTIONS = {"far_limit", "opposite_best", "own_best", "limit"}
 #: 引擎扫描时可评估的状态。
 EVALUABLE = (TriggerStatus.ARMED,)
 
+#: 保护价格上限。**这是防溢出/防误输入的天花板，不是业务规则**：
+#: 触发单把价格存进 jsonb，超过这个量级一定是单位/小数点写错（如把万元当元）。
+#: 下限是分（`CENT`），同时保证量化后的值不会退化成 0.00 让止损永不命中。
+MAX_PROTECT_PRICE = Decimal(1000000)
+
+#: `opposite_best` 的让价上限（100%）。超过这个值不是业务策略，是误输入：
+#: 触发时要算 `requested * (1 ± bps/10000)`，极端值会让 `round_price` 抛
+#: `InvalidOperation`，该腿每轮异常且没有 `last_block_reason`。
+MAX_ACTION_BUFFER_BPS = Decimal(10000)
+
 
 def _dec(value: Any, *, field: str) -> Decimal:
     try:
@@ -63,6 +73,95 @@ def _dec(value: Any, *, field: str) -> Decimal:
     if not parsed.is_finite():
         raise InvalidArgument(f"{field} 不是合法数字", code="trigger.price_invalid")
     return parsed
+
+
+def _price(value: Any, *, field: str) -> Decimal:
+    """解析保护价并量化到分；拒绝越界或不足一分精度的输入。
+
+    `round_price` 在默认 28 位精度下对 `1e100` 这类值会抛 `InvalidOperation`，
+    以前它从 `build_protection_triggers` 漏出去变成 500（父单已入队、资金已冻结，
+    回滚后才报错）；`1e-100` 则被静默量化成 `0.00`，触发单变成「price lte 0.00」
+    永不命中——等于没有止损。两者都必须在持久化之前转成领域错误。
+
+    价格必须是分的整数倍（允许 `"10.500"` 这类尾零，`Decimal` 数值相等），
+    区间 `CENT..MAX_PROTECT_PRICE`。返回量化后的值，后续相对比较都用它。
+    """
+    parsed = _dec(value, field=field)
+    try:
+        rounded = round_price(parsed)
+    except (InvalidOperation, ArithmeticError, ValueError) as exc:
+        raise InvalidArgument(
+            f"{field} 超出可表示范围",
+            code="trigger.price_invalid",
+            detail={"field": field, "value": str(value)},
+        ) from exc
+    if rounded != parsed:
+        raise InvalidArgument(
+            f"{field} 价格必须是 0.01 的整数倍（最多两位小数）",
+            code="trigger.price_invalid",
+            detail={"field": field, "value": str(value)},
+        )
+    if rounded < CENT or rounded > MAX_PROTECT_PRICE:
+        raise InvalidArgument(
+            f"{field} 必须在 {CENT}–{MAX_PROTECT_PRICE} 之间",
+            code="trigger.price_invalid",
+            detail={"field": field, "value": str(value)},
+        )
+    return rounded
+
+
+def _quote_price(value: Any) -> Decimal:
+    """现价量化到分后再参与相对比较。
+
+    交易价格的存储精度是 `Numeric(10,3)`（`shared/infra/columns.py`），三位小数
+    现价是合法输入（如 `10.004`）。若拿未量化的现价与已量化的保护价比，会出现
+    「两边量化后都是 10.00、却按 10.00 < 10.004 放行」的绕过；这里与保护价用
+    同一个 `round_price`，并保持 `quote.missing` 的既有错误码。
+    """
+    try:
+        rounded = round_price(_dec(value, field="current_price"))
+    except InvalidArgument as exc:
+        raise InvalidArgument(
+            "当前行情价缺失，无法绑定止损/止盈", code="quote.missing"
+        ) from exc
+    except (InvalidOperation, ArithmeticError, ValueError) as exc:
+        raise InvalidArgument(
+            "当前行情价缺失，无法绑定止损/止盈", code="quote.missing"
+        ) from exc
+    if rounded <= 0:
+        raise InvalidArgument(
+            "当前行情价缺失，无法绑定止损/止盈", code="quote.missing"
+        )
+    return rounded
+
+
+def _pct_level(
+    ratio: Decimal, current: Decimal, *, field: str
+) -> Decimal:
+    """按绑定时现价解析 pct 腿的绝对价，并校验它落在可表示区间。
+
+    pct 在成交激活时按 `position.cost_price` 解析；绑定期的现价是当时能做到的
+    最好预检。`-100` 附近的比例会把价格算成 0.00（如现价 10.00、`-99.99%`
+    → 0.001 → 量化 0.00），触发单随后永远处于 `trigger.invalid_spec`——与
+    `stop_loss_price=1e-100` 是同一种「看起来有止损、实际永不触发」。
+    """
+    try:
+        resolved = round_price(
+            current * (Decimal(1) + ratio / Decimal(100))
+        )
+    except (InvalidOperation, ArithmeticError, ValueError) as exc:
+        raise InvalidArgument(
+            f"{field} {ratio}% 解析价超出可表示范围",
+            code="trigger.price_invalid",
+            detail={"field": field, "value": str(ratio)},
+        ) from exc
+    if resolved < CENT or resolved > MAX_PROTECT_PRICE:
+        raise InvalidArgument(
+            f"{field} {ratio}% 解析价 {resolved} 必须在 {CENT}–{MAX_PROTECT_PRICE} 之间",
+            code="trigger.price_invalid",
+            detail={"field": field, "value": str(ratio), "price": str(resolved)},
+        )
+    return resolved
 
 
 def _spec_for(level: Decimal | None, pct: Decimal | None, *, op: str) -> TriggerSpec:
@@ -75,7 +174,9 @@ def _spec_for(level: Decimal | None, pct: Decimal | None, *, op: str) -> Trigger
     return spec
 
 
-def _action_for(raw: dict[str, Any] | None, *, default: ActionSpec) -> ActionSpec:
+def _action_for(
+    raw: dict[str, Any] | None, *, default: ActionSpec, field: str = "action"
+) -> ActionSpec:
     if raw is None:
         return dict(default)
     kind = str(raw.get("type") or "")
@@ -87,14 +188,18 @@ def _action_for(raw: dict[str, Any] | None, *, default: ActionSpec) -> ActionSpe
         )
     action: ActionSpec = {"type": kind}
     if kind == "limit":
-        price = _dec(raw.get("price"), field="action.price")
-        if price <= 0:
-            raise InvalidArgument("限价动作必须带正价格", code="trigger.invalid_action")
-        action["price"] = str(round_price(price))
+        # 动作限价与 stop/take 价共用同一套解析：极端值不能漏成 500，
+        # 也不能静默量化成 0.00 让该腿永远不成交。
+        price = _price(raw.get("price"), field=f"{field}.price")
+        action["price"] = str(price)
     if kind == "opposite_best" and raw.get("buffer_bps") is not None:
-        bps = _dec(raw.get("buffer_bps"), field="action.buffer_bps")
-        if bps < 0:
-            raise InvalidArgument("buffer_bps 不能为负", code="trigger.invalid_action")
+        bps = _dec(raw.get("buffer_bps"), field=f"{field}.buffer_bps")
+        if bps < 0 or bps > MAX_ACTION_BUFFER_BPS:
+            raise InvalidArgument(
+                f"buffer_bps 必须在 0–{MAX_ACTION_BUFFER_BPS} 之间（{MAX_ACTION_BUFFER_BPS} 基点 = 100%）",
+                code="trigger.invalid_action",
+                detail={"field": f"{field}.buffer_bps", "value": str(raw.get("buffer_bps"))},
+            )
         action["buffer_bps"] = str(bps)
     return action
 
@@ -129,14 +234,18 @@ def validate_protect(
 ) -> ProtectSpec:
     """校验 protect 参数（纯函数，不落库；错误码与 `bind_protection` 同源）。
 
-    只接受买单；价格/百分比每腿二选一；止损必须低于现价、止盈必须高于现价
-    （§5.2）。
+    只接受买单；价格/百分比每腿二选一；价格必须是分的整数倍且在
+    `CENT..MAX_PROTECT_PRICE` 内，相对比较（止损低于现价 / 止盈高于现价，§5.2）
+    也用**量化后的值**。
     """
-    if current_price is None or current_price <= 0:
+    if current_price is None:
         # 没现价就没法判「止损低于现价 / 止盈高于现价」，宁可拒单也不绑一个错价
         raise InvalidArgument(
             "当前行情价缺失，无法绑定止损/止盈", code="quote.missing"
         )
+    # 现价可能是三位小数（Numeric(10,3)），先量化到分，再与已量化的保护价
+    # 做严格比较；否则两边量化后相等的输入会被未量化现价放行。
+    current = _quote_price(current_price)
     if side is not Side.BUY:
         raise InvalidArgument(
             "protect 只能绑定在买入委托上（卖单本身就是退出动作）",
@@ -166,14 +275,12 @@ def validate_protect(
     stop_level: Decimal | None = None
     stop_ratio: Decimal | None = None
     if stop_price is not None:
-        stop_level = _dec(stop_price, field="stop_loss_price")
-        if stop_level <= 0:
-            raise InvalidArgument("止损价必须为正", code="trigger.price_invalid")
-        if stop_level >= current_price:
+        stop_level = _price(stop_price, field="stop_loss_price")
+        if stop_level >= current:
             raise InvalidArgument(
-                f"止损价 {stop_level} 必须低于当前价 {current_price}",
+                f"止损价 {stop_level} 必须低于当前价 {current}（价格按 0.01 量化后比较）",
                 code="trigger.price_invalid",
-                detail={"stop_loss_price": str(stop_level), "price": str(current_price)},
+                detail={"stop_loss_price": str(stop_level), "price": str(current)},
             )
     if stop_pct is not None:
         stop_ratio = _dec(stop_pct, field="stop_loss_pct")
@@ -182,18 +289,19 @@ def validate_protect(
                 "止损比例为负百分数（如 -5 表示回撤 5%）且不低于 -100",
                 code="trigger.price_invalid",
             )
+        # 绑定期预检：按当前现价解析出的绝对价必须至少是一分，否则成交激活后
+        # 该腿会变成 `price lte 0.00`（或 value 缺失）永不触发。
+        _pct_level(stop_ratio, current, field="stop_loss_pct")
 
     take_level: Decimal | None = None
     take_ratio: Decimal | None = None
     if take_price is not None:
-        take_level = _dec(take_price, field="take_profit_price")
-        if take_level <= 0:
-            raise InvalidArgument("止盈价必须为正", code="trigger.price_invalid")
-        if take_level <= current_price:
+        take_level = _price(take_price, field="take_profit_price")
+        if take_level <= current:
             raise InvalidArgument(
-                f"止盈价 {take_level} 必须高于当前价 {current_price}",
+                f"止盈价 {take_level} 必须高于当前价 {current}（价格按 0.01 量化后比较）",
                 code="trigger.price_invalid",
-                detail={"take_profit_price": str(take_level), "price": str(current_price)},
+                detail={"take_profit_price": str(take_level), "price": str(current)},
             )
     if take_pct is not None:
         take_ratio = _dec(take_pct, field="take_profit_pct")
@@ -202,6 +310,7 @@ def validate_protect(
                 "止盈比例为正百分数（如 10 表示盈利 10%）且不超过 100",
                 code="trigger.price_invalid",
             )
+        _pct_level(take_ratio, current, field="take_profit_pct")
 
     qty_raw = protect.get("qty")
     if qty_raw is None:
@@ -229,11 +338,14 @@ def validate_protect(
         qty=protect_qty,
         oco_group=oco_group,
         stop_action=_action_for(
-            protect.get("stop_action"), default={"type": "far_limit"}
+            protect.get("stop_action"),
+            default={"type": "far_limit"},
+            field="stop_action",
         ),
         take_action=_action_for(
             protect.get("take_action"),
             default={"type": "opposite_best", "buffer_bps": "0"},
+            field="take_action",
         ),
     )
 
@@ -415,31 +527,45 @@ async def on_buy_fill(
             reserved_qty=min(fresh.qty, order.filled_qty),
             updated_at=now,
         )
-        fresh = replace(
-            fresh,
-            trigger_spec=_resolve_pct(fresh.trigger_spec, position, now),
+        resolved_spec, unresolvable = _resolve_pct(
+            fresh.trigger_spec, position, now
         )
+        fresh = replace(fresh, trigger_spec=resolved_spec)
+        if unresolvable:
+            # 绑定期用现价预检过；成交价（成本价）可能与绑定时不同，仍可能把
+            # pct 解析到不足一分。留成 armed 只会每轮 no_data 且 agent 无感，
+            # 直接终结该腿，查询/拒因里能看到 `trigger.price_unresolvable`。
+            fresh = replace(
+                fresh,
+                status=TriggerStatus.REJECTED,
+                reason="trigger.price_unresolvable",
+                reserved_qty=0,
+            )
         await repo.save_trigger(fresh)
 
 
 def _resolve_pct(
     spec: TriggerSpec, position: Position | None, now: datetime
-) -> TriggerSpec:
-    """把 pct 条件解析成按成本价的绝对价格（已解析过则保持不变）。"""
+) -> tuple[TriggerSpec, bool]:
+    """把 pct 条件解析成按成本价的绝对价格（已解析过则保持不变）。
+
+    返回 `(spec, unresolvable)`；后者为 `True` 表示成本价解析出的绝对价不足
+    一分或超过保护价格上限——该腿永远无法触发，调用方应直接终结它。
+    """
     pct = spec.get("pct")
     if pct is None or spec.get("value") is not None:
-        return spec
+        return spec, False
     if position is None or position.cost_price <= 0:
-        return spec
+        return spec, False
     ratio = _dec(pct, field="trigger.pct")
     price = round_price(position.cost_price * (Decimal(1) + ratio / Decimal(100)))
-    if price <= 0:
-        return spec
+    if price < CENT or price > MAX_PROTECT_PRICE:
+        return spec, True
     resolved = dict(spec)
     resolved["value"] = str(price)
     resolved["resolved_at"] = now.isoformat()
     resolved["cost_price"] = str(position.cost_price)
-    return resolved
+    return resolved, False
 
 
 async def reconcile_position(
