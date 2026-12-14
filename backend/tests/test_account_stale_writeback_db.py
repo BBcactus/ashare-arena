@@ -493,6 +493,9 @@ async def test_refund_rereads_under_lock_not_caller_snapshot() -> None:
             )
         ).scalar_one()
     account_id = await _seed_account(principal_id)
+    # 退款要求本金池已存在（本轮起 `refund_archived_account` 不再凭空建池）。
+    async with session_scope() as session:
+        await EnsureUserCapital(SqlTradingRepository(session)).execute(principal_id)
     try:
         async with session_scope() as session:
             repo = SqlTradingRepository(session)

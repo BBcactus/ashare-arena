@@ -39,6 +39,9 @@ class _FakeRepo:
     async def list_triggers_by_oco_group(self, group: Any) -> list[OrderTrigger]:
         return []
 
+    async def try_lock_account(self, account_id: Any) -> bool:
+        return True
+
     async def commit(self) -> None:
         self.commits += 1
 

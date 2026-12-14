@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time as clock
 from collections.abc import Callable
@@ -21,6 +22,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
+from uuid import UUID
 
 from app.core.config import Settings
 from app.marketdata.domain.trading_days import is_trading_day
@@ -90,6 +92,22 @@ async def _maybe_position(
     repo: TradingRepository, trigger: OrderTrigger
 ) -> Position | None:
     return await repo.get_position(trigger.account_id, trigger.code)
+
+
+async def _try_lock_with_retry(
+    repo: TradingRepository,
+    account_id: UUID,
+    *,
+    attempts: int = 3,
+    delay: float = 0.05,
+) -> bool:
+    """账户 advisory 的短重试：撮合/清算事务都很短，忙几次就跳过本轮，不阻塞。"""
+    for attempt in range(attempts):
+        if await repo.try_lock_account(account_id):
+            return True
+        if attempt + 1 < attempts:
+            await asyncio.sleep(delay)
+    return False
 
 
 class TriggerEngine:
@@ -355,6 +373,13 @@ class TriggerEngine:
         if trigger.id is None:
             return None
         async with self._repo_scope() as repo:
+            # 认领会同时改本腿与 OCO 兄弟腿的 trigger 行（`pause_siblings`）。不拿
+            # 账户 advisory 时，清算的「trigger 行 → 持仓行」与两条腿的「trigger
+            # → trigger」会成环（head/base 真库均实测 40P01）。与撮合/下单/撤单/
+            # 清算同序：先 advisory 再行锁；拿不到按账户忙碌跳过本轮，不写任何状态。
+            if not await repo.try_lock_account(trigger.account_id):
+                await repo.commit()
+                return None
             fresh = await repo.get_trigger_for_update(trigger.id)
             if fresh is None or fresh.status is not TriggerStatus.ARMED:
                 await repo.commit()
@@ -415,11 +440,34 @@ class TriggerEngine:
                     now=now,
                 )
             except DomainError as exc:
+                if exc.code == "account.busy":
+                    # 内部锁竞争不是业务拒单（评审 324F-2R6X）：退回认领、下一轮
+                    # 再试，不消耗 retry_count、不投拒单/触发事件。连续 4 次纯锁
+                    # 竞争不该把保护腿打成 rejected。
+                    await self._release_claim(repo, trigger, now, summary)
+                    return
                 reason_code = exc.code or "trigger.rejected"
-                await protection.on_child_rejected(
-                    repo, trigger, now=now, reason=reason_code
+                # 拒单回写会改本腿 + OCO 兄弟腿（`on_child_rejected` →
+                # `resume_siblings`），与认领/清算一样需要账户 advisory；拿不到就
+                # 先不动状态（保持 firing），由 `_recover` 在超时后退回 armed。
+                if not await _try_lock_with_retry(repo, trigger.account_id):
+                    summary.blocked += 1
+                    summary.gaps.append(f"trigger:{trigger.id}:account.busy")
+                    return
+                # advisory 内重读：并发清算可能已把这条腿改成 cancelled；用认领时的
+                # 旧对象回写 armed/rejected 会把它复活（子单随后被归档作废）。
+                fresh = (
+                    await repo.get_trigger_for_update(trigger.id)
+                    if trigger.id
+                    else None
                 )
-                await protection.resume_siblings(repo, trigger, now=now)
+                if fresh is None or fresh.status is not TriggerStatus.FIRING:
+                    await repo.commit()
+                    return
+                await protection.on_child_rejected(
+                    repo, fresh, now=now, reason=reason_code
+                )
+                await protection.resume_siblings(repo, fresh, now=now)
                 # 执行链 §8.2 / I8：子单被拒的结果与触发状态同一事务落事件；
                 # 同一 fire_seq 的崩溃重放由 dedupe 兜住。
                 await repo.emit(
@@ -449,7 +497,9 @@ class TriggerEngine:
                 return
             order_id = (result.fact or {}).get("id")
             fresh = await repo.get_trigger_for_update(trigger.id) if trigger.id else None
-            if fresh is not None:
+            # 只推进仍处于 firing 的认领：并发清算可能已把这条腿改成 cancelled，
+            # 无条件回写 CHILD_LIVE 会把它复活（子单由清算的撤单/归档兜底）。
+            if fresh is not None and fresh.status is TriggerStatus.FIRING:
                 fresh.status = TriggerStatus.CHILD_LIVE
                 fresh.child_order_id = order_id
                 fresh.firing_since = None
@@ -471,6 +521,34 @@ class TriggerEngine:
                 )
             )
             await repo.commit()
+
+    async def _release_claim(
+        self,
+        repo: TradingRepository,
+        trigger: OrderTrigger,
+        now: datetime,
+        summary: TriggerRunSummary,
+    ) -> None:
+        """子单撞上账户锁竞争：退回认领，不消耗重试次数、不投事件（324F-2R6X）。
+
+        `account.busy` 来自撮合/清算的短事务持有 advisory，不是业务拒单；按拒单
+        回写会让连续几次纯锁竞争把保护腿打成 `rejected`（重试预算被内部竞争吃光）。
+        拿不到 advisory 时保持 `firing`，由 `_recover` 超时后退回 `armed`——同样
+        不消耗 `retry_count`、不投拒单事件。
+        """
+        if not await _try_lock_with_retry(repo, trigger.account_id):
+            summary.blocked += 1
+            summary.gaps.append(f"trigger:{trigger.id}:account.busy")
+            return
+        fresh = await repo.get_trigger_for_update(trigger.id) if trigger.id else None
+        if fresh is None or fresh.status is not TriggerStatus.FIRING:
+            await repo.commit()
+            return
+        await protection.release_claim(repo, fresh, now=now)
+        await protection.resume_siblings(repo, fresh, now=now)
+        await repo.commit()
+        summary.blocked += 1
+        summary.gaps.append(f"trigger:{trigger.id}:account.busy")
 
     async def _sibling_trigger_id(
         self, repo: TradingRepository, trigger: OrderTrigger

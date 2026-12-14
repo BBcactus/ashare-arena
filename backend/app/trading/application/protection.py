@@ -681,6 +681,28 @@ async def on_child_rejected(
     await resume_siblings(repo, trigger, now=now)
 
 
+async def release_claim(
+    repo: TradingRepository, trigger: OrderTrigger, *, now: datetime
+) -> None:
+    """把已认领但没下出去的腿退回 `armed`：不动 `retry_count`、不投事件。
+
+    只给「子单撞上账户锁竞争（`account.busy`）」用（评审 324F-2R6X）：内部锁竞争
+    不是业务拒单。下一轮 `_claim` 重新认领会把 `fire_seq` 再 +1、生成新的幂等键；
+    本轮没有下出子单，旧键不会再被使用，所以直接退回 `armed` 是安全的。调用方需
+    已持账户 advisory，并在同一事务里 `resume_siblings`——否则 OCO 兄弟腿会停在
+    `paused`。
+    """
+    await repo.save_trigger(
+        replace(
+            trigger,
+            status=TriggerStatus.ARMED,
+            firing_since=None,
+            triggered_at=None,
+            updated_at=now,
+        )
+    )
+
+
 async def on_child_fill(
     repo: TradingRepository,
     trigger: OrderTrigger,

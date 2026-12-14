@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,37 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：锁竞争不吃保护重试预算 + 无池归档不滞留现金（roadmap #20④，2026-12-15）
+
+- **缺陷（先复现）**：① **P2-1 `account.busy` 消耗重试预算**：保护子单撞上撮合/清算持有 advisory 时，`_fire` 把 `account.busy` 当普通可重试拒单走 `on_child_rejected`——`retry_count += 1`，并投 `trading.order_rejected` 与 `trading.order_triggered{child_status: rejected}`。真库连续 4 次纯锁竞争即可把止损/止盈腿打成 `rejected`（第 1–3 轮 `armed`、第 4 轮 `rejected`），内部锁竞争被当成业务拒单。② **P3-2 无池历史账户归档滞留现金**：上一轮为避免凭空建 1M 池改成「无池不退款」，但「有现金、无池行」的手工/历史账户归档后现金永远留在归档账户。合并前复评又发现：同一 principal 有 ≥2 个无池账户时，第一户播种只用了自己的 `initial_capital`，后续账户的 ic 从未进池 `total`、却仍按盈亏扣减（实测 `total=-3900 / available=1100`，恒等式 `total-available=Σ initial_capital` 差 -5000，自检 warn 且 reconcile 无法自动修）。③ **P3 确定性守卫缺失**：BUY 陈旧仓位用例在真旧实现（锁前 `FOR UPDATE` 读持仓）上会挂起而不是确定性变红；`_fire` 成功回写「清算已撤的腿」、以及「拿不到 advisory 时保持 `firing` 交 `_recover`」两个分支都没有用例钉住。
+- **修法**：① `_fire` 异常分支最前面特判 `exc.code == "account.busy"`：退回认领（`firing → armed`，`release_claim`，不消耗 `retry_count`、不投拒单/触发事件、同步 `resume_siblings`），下一轮重新认领；拿不到 advisory 时保持 `firing` 交给 `_recover`（同样不计重试）。`place_order` 对 `account.busy` 不投 `order_rejected`、不写拒绝审计，回滚半开事务后原样抛出。② 归档在持 advisory + 账户行、且池不存在时，按**该用户 principal 名下全部未归档账户的 Σ `initial_capital`**（含当前账户与其 agent 名下账户；口径同 `selfcheck.capital_pool` 的 `expected_used`，比赛账户计入、平台账户无归属不走此分支）补一行**零新增本金**的池（`available = 0`），再按当前账户盈亏退款；求和必须在写 `archived_at` 之前，否则当前账户会被排除。零现金账户仍不建池。③ 给 BUY 陈旧仓位用例的并发更新加 `lock_timeout = 300ms`（旧实现确定性 `55P03`），新增「子单已下出、回写前被清算撤掉」与「release 拿不到 advisory 保持 `firing`、超时由 recover 退回且不计重试」两条真库用例。无迁移、无接口契约变化；事件契约仅 `account.busy` 不再投 `order_rejected` 与拒绝审计，其它拒因与事件结构不变。
+- **红→绿**：新增 `tests/test_trading_trigger_claim_release_db.py`（3 条真库用例：4 轮锁竞争、回写不复活、release 失败交恢复）与 `tests/test_trading_archive_lock_order_db.py::test_archive_no_pool_refunds_cash_without_inflating_principal`、`::test_archive_multiple_unpooled_accounts_keep_pool_identity`（同一 principal 三个无池账户归档两个）、`::test_pool_seed_excludes_archived_accounts`（先归档零现金兄弟户再播种，Σ 只计未归档）。锁竞争用例用时序 event（子单 advisory 被占的瞬间持有者回滚，`_fire` 重试路径再真正拿锁）连续跑 4 轮，断言腿始终 `armed`、`retry_count = 0`、兄弟腿 `armed`、无 `oms_order`、无 `order_rejected`/`child_status=rejected` 事件；release 失败用例断言腿保持 `firing`、超时后 `armed` 且两阶段 `retry_count` 均为 0；多账户用例断言 `total - available == Σ 未归档 ic`、`total = Σic + 已归档盈亏`、现金全部回池。
+- **变异**：① 把 `account.busy` 放回原拒单分支 → 第 1 轮 `retry_count` 变 1，用例红；② 去掉 `_fire` 成功回写的 `firing` 守卫 → 腿被复活成 `child_live`，用例红；③ 归档不补池 → `refunded = 0`、现金滞留，用例红；④ `place_order` 恢复为 busy 投拒单 → `order_rejected` 事件数 1，用例红；⑤ 归档只按当前账户 ic 播种 → 三账户用例恒等式差 -5000，用例红；⑥ release 拿不到 advisory 时也直接单行退回 `armed` → release 失败用例红；⑦ 去掉播种求和的 `archived_at is null` → Σ 含已归档户、池 `total` 虚高，用例红。每次恢复后重新全绿。
+- **门禁**（临时库 `arena_r120_guard_34357316c16b`，126 张表 / `20261289_board_rank_stale_codes`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6829 passed / 70 skipped（305.48s，exit 0）**；`ruff check app tests` green；`mypy app` **540**（`origin/develop` @ 093a4f04 基线 543；按「文件 + 错误消息」归一化集合 diff **新增 0 / 消失 0**）；`check_docs.py` 0 error 0 warning；`check-layering.py` 0 个新增 / 4 个存量；`check-migration.py` 137 / 0 新增 / 1 存量、单头；`alembic check` 无漂移；`alembic_roundtrip_smoke` 413 步；`check_changelog_monotonic` 通过（基线 567 段，原有段落一段不少）。
+- **文档**：`trading-engine.md` §四补「锁竞争退回认领」行、改写不变量 1/3（归档播种按全部未归档账户 Σ ic）与残余（`_recover_one` 与慢 `_fire` 的重复下单理论竞态、锁竞争退回拿不到 advisory 时 OCO 兄弟腿可能停在 `paused`、清算 `account.busy` 调用方依赖整体重试、零现金无池兄弟账户归档后 ic 留池使恒等式失真）；`roadmap.md` #20④ 补本轮结论与同一条残余。
+- **残余 / 注意**：真实撮合/清算事务很短，`_try_lock_with_retry` 通常 100ms 内拿到 advisory；极端情况下退回不了就交给 30s 恢复。无池归档补池只发生在池本来不存在的冷路径（advisory 内），不改变正常开户/资金流的「池 → 账户」偏序。**已知残余**：同一 principal 的零现金无池兄弟账户在池已存在后归档时，退款因 `available_cash <= 0` 早退、不会按 `pnl = -ic` 冲减池 `total`，其 ic 留在 `used` 里使 `total-available=Σ 未归档 ic` 失真（无现金损失、自检 warn、reconcile 不自动修）；触发条件与建议方向见 `trading-engine.md` §4 与 `roadmap.md` #20④，本 PR 只登记不改行为。
+
+### ✅ 已落地：评审修复轮——规则读移 advisory 后 + 保护链 advisory 全覆盖 + 归档不建池（roadmap #20④，2026-12-14）
+
+- **缺陷（先复现）**：① **P2-1 陈旧仓位**：BUY 在取 advisory 之前读持仓交给 `check_agent_rules`；并发成交在「锁前读」与 advisory 之间提交时，旧快照会放过实际超限的加仓单（100 股 @10 + 现金 9000 买 400 股，旧快照 50% 放行，真实 54.5% 应拒）。② **触发认领 ↔ 清算**：`_claim` 先锁本腿 trigger、再按 id 升序锁 OCO 兄弟腿，清算 `cancel_account_protections` 按 id 降序逐腿更新；两边各持一条腿互等，真库 `40P01`（head/base 均复现）。子单 `place_order` 与 `_fire` 之间 commit，本身不在持仓事务里持 trigger 行，但也要按同一偏序在锁持仓行前取 advisory。③ **P2-3 零现金归档建池**：归档预锁池走 `EnsureUserCapital`，账户没有池就新建一行默认本金 `1,000,000` 的 `user_capital`（零现金账户归档实测 +1 行），既污染数据也把「账户 → 池」反向边加回来。
+- **修法**：① BUY 的持仓读移到 `try_lock_account` + 账户行锁之后（无锁只读，不加回持仓行锁）；② `_claim` / `cancel_trigger` 在多行 trigger 写之前取 advisory（拿不到跳过本轮）；`_fire` 拒单回写重新取 advisory 并在锁内重读 trigger、只推进仍 `firing` 的腿（不复活 `cancelled`）；保护子单在锁持仓行前取 advisory（`account.busy`）；成功回写 `child_live` 也加 `firing` 状态守卫；③ 归档只锁**已存在**的池，不存在就不建、不锁、不退款；`Allocate`/`Withdraw` 在 `EnsureUserCapital` 前取同一把 advisory。无迁移、无接口/事件契约变化。
+- **红→绿**：4 个真库文件共 10 条锁序用例（place 5 / archive 3 / trigger 1 / liquidation 1）。先红证据：规则读移回 advisory 前 → 订单成功入队；去掉子单 advisory → 调用序 `['position']` + `55P03`；去掉 `_claim` advisory → `sqlstates=['40P01']`；恢复归档建池 → `pool_count=1`；去掉分配 advisory → 无 `account.busy` 且建池成功。修复后 **10 passed**。
+- **变异**：上述 5 条分别回退，各 1 failed（`40P01` / `['position']` / 订单入队 / `pool_count=1` / 无 busy）；每次恢复后重新全绿。
+- **门禁**（临时库 `arena_r120_lockorder5_4084cad54d61`，126 张表 / `20261289_board_rank_stale_codes`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6823 passed / 70 skipped（325.08s，exit 0）**；`ruff check app tests` green；`mypy app` **540**（`origin/develop` @ 093a4f04 基线 543；按「文件 + 错误消息」归一化集合 diff **新增 0 / 消失 0**，减少的 3 条是同一 `UUID | None` 告警的重复行被 `assert id is not None` 收窄）；`check_docs.py` 0 error 0 warning；`check-layering.py` 0 个新增 / 4 个存量；`check-migration.py` 137 / 0 新增 / 1 存量、单头；`alembic check` 无漂移；`alembic_roundtrip_smoke` 413 步；`check_changelog_monotonic` 通过（基线 567 段，原有段落一段不少）。
+- **文档**：`trading-engine.md` §四锁序表补「保护子单/认领/整组撤/拒单回写」并改写三条不变量与残余；`roadmap.md` #20④ 补本轮结论与用例名。
+- **残余 / 注意**：只剩三处单行 trigger 写（`_touch_observation`/`_recover_one`/`_fire` 成功回写）不取 advisory，叶子锁不成环。保护子单的 advisory 覆盖其 quote fetch（非阻塞，撮合/清算只跳过本轮）；归档对「有现金但无池」的手工账户跳过退款（不建池）；`Allocate`/`Withdraw` 在撮合/清算持锁时返回 `account.busy`（与 place/cancel 同口径）。
+
+### ✅ 已落地：BUY 不锁持仓行 + 归档先锁池 + 清算先取 advisory，收口三组 ABBA 锁序（roadmap #20④，2026-12-14）
+
+- **缺陷（先复现）**：三组反向锁序，真库均可报 `40P01`。① `place_order` 不区分方向先锁持仓行，BUY 随后才取 advisory 与账户行；清算按「账户行 → 持仓行」加锁，已有持仓加仓时互等。② `ArchiveAccount` 先锁账户行、退款时才锁本金池行（账户 → 池），与 `AllocateCapital`/`WithdrawCapital` 的「池 → 账户」互等（PR #323 对抗评审实测）。③ `LiquidateAccountAtMarket` 直接「账户行 → 订单行」（无 advisory），撮合是「advisory → 订单行 → 账户行」，清算持账户行等订单行、撮合持订单行等账户行。`try_lock_account` 是非阻塞的 `pg_try_advisory_xact_lock`：对手只持 advisory 时下单/撮合直接跳过，构不成环——三组复现都用行锁会话。
+- **修法**：① `place_order` 改 `get_position(..., for_update=side is Side.SELL)`：BUY 仍拿只读持仓（`check_agent_rules` 输入），不改该行；SELL 保留行锁。② 归档在 advisory 之后、账户行之前先解析 principal 并预锁本金池；`refund_archived_account` 新增可选 `owner_principal`/`pool`，复用预锁对象，不再在账户行之后回头取池。③ 清算在锁账户行之前 `try_lock_account`，一把 xact 锁覆盖整个清算事务（多张订单的累计解冻仍同事务）；拿不到抛 `account.busy`，与 place/cancel 同口径。锁序统一为「advisory → 池/账户 → 订单/持仓」，持仓行锁只在「唯一锁」或「账户/订单行之后」出现。无迁移、无接口/事件契约变化。
+- **锁序核对**：全仓 grep `for_update` / `try_lock_account` / `get_account_for_update` / `get_position_for_update` / `get_order_for_update`，按函数列出的获取顺序见 `docs/trading-engine.md` §四「锁顺序」与 PR 正文。修后所有写账户现金/持仓的路径都先 advisory、再行锁；资金流与归档统一「池 → 账户」；清算与撮合/下单/撤单/废单串行化。仅余触发引擎 OCO 兄弟腿互更（未验证并发入口），登记 roadmap #20。
+- **红→绿**：新增 3 个真库文件共 5 条用例：`tests/test_trading_place_order_lock_order_db.py`（3 条）、`tests/test_trading_archive_lock_order_db.py`（1 条）、`tests/test_trading_liquidation_lock_order_db.py`（1 条）。改前：BUY 死锁 `sqlstates=['40P01']`、BUY 护栏 `55P03`、归档死锁 `sqlstates=['40P01']`、清算↔撮合 `sqlstates=['40P01']`；改后 **5 passed**。
+- **变异**：① BUY 退回 `for_update=True` → 2 failed / 1 passed（`40P01` + `55P03`）；② SELL 也不加锁 → 1 failed / 2 passed（红于 `assert ['applied'] == ['blocked']`）；③ 归档退回「账户 → 池」→ 1 failed（`40P01`）；④ 清算去掉 advisory（reverse-apply）→ 1 failed（`40P01`）。恢复后 5 passed。
+- **门禁**（临时库 `arena_r120_lockorder_6750eb5623e0`，126 张表 / `20261289_board_rank_stale_codes`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6808 passed / 70 skipped（310.40s，exit 0）**；`ruff check app tests` green；`mypy app` **544**，与 `origin/develop` @ 4e62f20e 基线按「文件 + 错误消息」归一化后集合 diff **新增 0 / 消失 0**；`python scripts/check_docs.py` 0 error 0 warning；`check-layering.py` 0 个新增 / 4 个存量；`alembic heads` 单头、`alembic check` 无漂移、`alembic_roundtrip_smoke` 413 步；`check-migration.py` 137 / 0 新增 / 1 存量；`check_changelog_monotonic` 通过。
+- **文档**：`trading-engine.md` §四补全锁序表与三条不变量、仅登记 OCO 残余；`roadmap.md` #20④ 标三组已修。
+- **未做 / 注意**：撮合/清算/结算/风控算法未动；清算拿不到 advisory 抛 `account.busy`（与 place/cancel 一致），调用方（退赛/结算收口）本身可重入、重试安全；撮合侧 `try` 失败只跳过本轮，不阻塞 3 秒轮次。BUY 的 `check_agent_rules` 持仓输入是一次无锁只读（账户锁前读），权威仓位/资金闸门仍走锁内 `list_positions`/账户重读。
 
 ### ✅ 已落地：账户绑定/规则更新锁内重读，消除陈旧整行回写（roadmap #20①③，2026-12-14）
 
@@ -418,6 +449,7 @@ code_anchor: []
 - **interval 是否纳入**：三个端点本来就已走 `DataScheduler.interval_of` → `CollectionSwitch.job_interval`（item 497 起装配链已是共享的），本片只是补上 `EndpointSpec.interval_seconds` + 上下限，让后台能改；`sector-flow-recon` 是 daily 任务，无 interval，走 `collection.sector_flow_recon.at`（`at_min=15:40`）。
 - **验证**：定向 `pytest tests/test_admin_datasources.py -q` → **36 passed**；新增 3 条用例锁住「三端点存在 + `defaults()["enabled"] is True` + 间隔上下限」「`sector_flow_recon` 是 daily、`at=15:45`、`at_min=15:40`、无 interval」「调度器默认开→关→只开回 pulse 时按 `collection.<id>.enabled` 停手/恢复」（间隔注册成 0，冷却永不到点，跳过的唯一原因只能是开关；真实间隔值由 `defaults()` 断言锁）。`ruff check` 改动文件全绿；`mypy` 改动文件新增行 0 错误；全量 `pytest -m "not env_data"`（`ARENA_TEST_ALLOW_EMPTY_DB=1`）→ **6506 passed, 46 skipped, 32 deselected, 0 failed**；`python scripts/check_docs.py` **0 error 0 warning**；`check_changelog_monotonic` 通过。无新迁移。
 - **剩余 / 风险**：① `PollSectorFlow` 内部的 `_interval`（收尾轮判定）与 `LocalSectorFlowAdapter.max_age_seconds` 仍在容器装配时从 `settings.sector_live_interval_seconds` 取值，后台改间隔后这两处不会热更（只影响「收盘后收尾轮」与「快照过期判定」，不影响主采集节奏）——与 item 498 登记的 `expected_frames` 债同源，留待后续按需接 provider；② 已收盘，三个开关的「关→开」只在调度器层面单测验证，真实盘中出帧要等下一个交易日连续竞价；③ 全仓 grep 已确认 `pulse_enabled` / `sector_live_enabled` 除本片文档的历史说明外无残留引用。
+
 ### ✅ 已落地：数据健康页三处 owner 反馈——归档账户出列 / 预期跳过不记缺口 / 表名中文说明（item 500，2026-12-12）
 
 - **背景**：owner 对 `/admin/data-health` 提了三条：①异常卡 35 条里 21 条是「`capital_account #…` 的 `principal_id` 不存在，挂 0.00 元现金」，点归档也清不掉；②采集缺口卡问 `float-shares` / `security-status`「为什么是缺口」；③表新鲜度 26 张表只有英文表名。先用 ego-browser 实看页面与 API，再动手。
@@ -468,6 +500,7 @@ code_anchor: []
 - **auto_level 退役展示**：`chat-header.tsx`（弹层 + 常驻徽章）、`AgentsPage.tsx`（列表徽章）、`AdminAgentsPage.tsx`（列表 + 详情「自动档」）一律改为「Lx · 已退役」并带 title「自 item 480 起该档位仅展示，不再约束下单；真实闸门是账户 mandate 与自动执行开关」，删掉会被读成授权等级的「只读/半自动/全自动」文案。
 - **同步**：`docs/mcp-tools.md` 的 `sector_board_get` / `relative_strength_get` 口径段补实时来源。
 - **验证**：前端 `npm test` **414 passed** / `npm run typecheck` 通过 / `npm run lint` 新增 0（存量 11 条 `inline-empty-state` 未动）/ `npm run build` 通过（2,790.03 kB，12.51s）；后端 `pytest tests/test_mcp_tools_inventory.py tests/test_relative_strength.py tests/test_relative_strength_realtime.py` **205 passed**；`ruff check` 通过（`ruff format --check` 对 `mcp_server.py` 的告警在 HEAD 已存在，非本片引入）；`python scripts/check_docs.py` **0 error 0 warning**；`check_changelog_monotonic` 通过（纯新增段）。
+
 ### ✅ 已落地：held 权限文案 + 每日额度残留 + 竞价用户端语义（item 495，2026-12-12）
 
 - **背景**：delta 审计（item 494）发现三处用户端感知缺口——held 全放开（item 478/480）后前端文案还在教旧的权限模型；「每日自主下单额度」残留指向已删除的设置；竞价撮合用户端无窗口/撤单锁/结算语义。
@@ -566,6 +599,7 @@ code_anchor: []
   - 全量 `pytest -m 'not env_data'`（`ARENA_TEST_ALLOW_EMPTY_DB=1`，rebase 到 `origin/develop` 之后）**6465 passed / 34 skipped / 32 deselected / 3 failed**（157.35s）。3 条失败全在 `tests/test_sector_daily_metrics.py`（`assert {'industry': 499} == {'industry': 3}`），原因：开发库 `ashare_arena_uuid_v1` 的 `sector_daily` 有 499 行真实行业数据，而用例只清理自己的探针板块。**已在干净的 `origin/develop`（58628d7e）worktree 上复跑同样 3 条，同样失败** —— 既有共享库残留，与本片改的 analysis 域零重叠；本片新增/改动用例 11+27 全绿。`ruff check`（5 个改动文件）All checks passed；`mypy`（4 个改动 app 文件）0 error；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 通过（532 段 vs origin/develop 531 段）；`alembic heads` 单头 `20261286_box_breakout_subs`（无新迁移）。
   - 前端：`npm run typecheck` 无输出；`npm run lint`（时间 0 违规 + UI 规范「11 处命中，存量 11，新增 0」）；`npm test` **404 passed / 0 failed**；`npm run build` **2903 modules transformed，built in 9.59s**（`index-*.js` 2,779 kB / gzip 851 kB，chunk 超 500kB 是既有警告）。
 - **已知项**：① 盘中视图每 30s 轮询一次；S2 扫描间隔默认 180s，所以页面上的数据最多落后一拍，这是有意的（读路径不触发扫描）。② `coverage` 依赖当天 `task_run` 那一行；若历史 `task_run` 被清理（`task_run` 保留策略）而 `screen_live_hit` 还在，`coverage` 会转 `null` 而不是报错。③ 开发库 `alembic current` 仍是 `20261285_screen_live_hit`，落后 S2 的 `20261286_box_breakout_subs`，属既有环境漂移，与本片无关。
+
 ### ✅ 已落地：相对强度 RS 盘中实时化——`close_T` 换实时价、指数基准换实时点位（item 490，2026-12-11）
 
 - **背景**：`DbRelativeStrengthAdapter` 的交易日锚是 `day = max(kline_daily.trade_date)`，而 `kline_daily` 15:10 才落当天，所以盘中整条 RS 链路（单票 + 榜单 + MCP `relative_strength_get`）一直停在上一交易日收盘：盘中问「今天谁跑赢」拿到的是昨天的答案。
@@ -664,6 +698,7 @@ code_anchor: []
   - F4 `test_batch_id_variants_are_idempotent`：旧 head「同轮 batch 的变体未被去重」（第二次 200 / `deduped=false` / 落 2 行）；修复后大小写与空白变体第二次 `deduped=true`、房内恰好 1 条。另加 `normalize_room_batch_id` 单测。
 - **第三轮验证**（临时库 `arena_fix305_round3`）：全量 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6414 passed / 70 skipped / 0 failed**（232s，较第二轮 +7 条）；受影响 11 个用例文件定向 **134 passed**；`ruff check app tests` All checks passed；`check_docs.py` 0 error 0 warning；`check_migration.py` 0 新增、单头；`check_changelog_monotonic` 通过。
 - **明确不做**（评审已认可）：R1（`MAX_PENDING_PER_AGENT` 的 check-then-insert，20 并发落 20 条）是既有问题，另立 item 105；F8（batch 内嵌 room 与路径 room 不校验）、F9（同 key 不同 payload 语义）属契约/产品决策；F6（宽 catch `IntegrityError`）API 不可达。
+
 ### ✅ 已落地：盘中选股批量快照从 `ulist.np/get` 换到 `clist/get`（S1-fix，2026-12-11）
 
 - **背景**：S0 spike（item 482）实测 `ulist.np/get` 间歇性整段 `Server disconnected`：3 拍 `failed_batches` 60/60、18/60、17/60，墙钟 35–41s，scan1 全挂。`clist/get` 是 `sector-flow-live` 每 2 分钟的生产路径，稳定可用。
@@ -796,6 +831,7 @@ code_anchor: []
 - **交付**：`docs/design/sector-water-bowl.md`（现状表 + 指标定义与五项关键决策 + 原始 IC/分层/切分/交互输出 + S0 口径修复→S1 读侧现算→S2 选股→S3 220 日分片）；一次性脚本 `backend/scripts/spike_sector_water_bowl.py`（`inventory` / `predict --kind industry|concept`，只读 asyncpg，不进业务模块）；`docs/README.md` 索引一行。
 - **验证**：脚本对真库（`ashare_arena_uuid_v1`，只读）跑 industry（71,424 行 / 496 板块 / 144 天）与 concept（85,050 行 / 567 板块 / 150 天），涨停标签 40 个交易日；`python scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿。
 - **剩余风险 / 未做**：样本仅 144–150 天且单一行情段（含 11-27 的 420 家涨停极端值），IC 只证明方向不是噪声，不是稳定 alpha；220 日窗口数据不足（`sector_daily` 154 天）未验证；涨停标签走**当前**成分（非 PIT，快照仅 3 天），概念板块一只涨停股会摊进 20–45 个板块，这也是概念侧失效的直接嫌疑；`sector_daily` 早期 6 个日期只有 1 行。碗模型新指标未落地，等本设计定稿后另派实现片。
+
 ### ✅ 已落地：选股 sector_agg 盘中回落——sector_flow_daily 缺失时用 sector_flow_tick 现算（2026-12-10）
 
 - **背景**：选股 `sector_change_pct` / `sector_main_net` 只读 `sector_flow_daily`，而这张表由 15:40 收盘任务写入；15:40 之前查「今天」整列静默为 null（`null_policy=sector_missing`），数据没坏，是时点问题。盘中唯一的板块资金流来源是每 5 分钟一拍的 `sector_flow_tick`。
@@ -854,6 +890,7 @@ code_anchor: []
 - **未改撮合**：09:15–09:25 下的单本来就 `auction_pending=True`，由 `SettleOpenAuction` 在 09:25 按开盘价一次性撮合；09:25–09:30 的单 submitted_at ≥ 09:25 不参与 09:25 结算，由 `clear_auction_pending` 在 09:30 兜底转连续竞价；14:57–15:00 收盘竞价单不撮合，15:05 日终废单。
 - **验证**：`pytest -m "not env_data" -q`（测试库 `ashare_arena_test`，变基到 origin/develop 后复跑）**6266 passed / 43 skipped / 0 failed**；`ruff check` 改动文件 All checks passed；`mypy` 改动文件 0 新增错误（余下 10 条在 `prompt.py:2113+` / `mcp_server.py:82`，均为既有）；`alembic current` = `20261284_room_message_dedupe (head)`；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿；`check_listener_version_bump` 1.2.16 → 1.2.17 [OK]。边界表把 09:20 / 09:24 / 11:30 / 14:57 的 `can_place_held` 改 True，`test_held_can_place_wherever_full_can` 覆盖 09:16 / 09:22 / 09:27 / 11:31 / 14:58 五个点并对照同一时刻 owner 指令也能下，`test_held_auction_order_can_be_cancelled_before_lock` 守住锁前可撤；`test_held_order_placed_in_open_auction_settles_at_open_price` 证明 09:16 held 埋伏单在 09:25 以开盘价 10.50 成交（`match_type=open_auction`）；`prompt_golden.json` 按新文案重生成（6 case full/resume + sha256）。
 - **剩余风险**：①held 单在 09:25 / 15:00 的成交价由集合竞价统一价决定，agent 视角是「下单即赌开盘价」（prompt 已写明）；②09:20–09:25 与 14:57–15:00 挂了不能撤，agent 判断失误只能等集合竞价定价——这是 owner 明确接受的「允许犯错」；③埋伏单照常吃每日自主笔数额度。
+
 ### ✅ 已落地：选股表达缺口 —— `expr` 字段对字段 + `amp_cap` + 中文回显（item 479，2026-12-10）
 
 - **背景**：agent 特朗普的选股能力评估列出三类表达缺口：①写不出「贴近 MA5 / 缩量 ≤ vol_ma5×0.6 / 突破箱顶」（`expr` 占位未实现）；②`box_days_*` 的振幅上限是内部常量 0.15、不能按自定义振幅数；③没有量能离散度字段。回填已就绪（`fact_indicator_daily` 60 交易日 / 33.4 万行，最新 2026-12-09，`vol_mult_20` 当日非空 5575 行），本片只做表达层。
@@ -868,6 +905,7 @@ code_anchor: []
   - `expr` 右值仅数值型字段：时间/枚举/字符串字段不能当右值；不支持跨行（如 `close > close[5]`）与跨票（如 `close > sector_ma5`）；比例与股数不校验单位，混比会得空结果——由 agent 自己选对字段。
   - `amp_cap` 现算每票多算一次箱体、回看窗口变长（60 日上限 → 67 个交易日），未跑 `bench_screen.py` 量化 P95 影响；若变慢，后续应把自定义上限做成独立物化族或缓存。
   - 板块默认仍取「涨幅最高的概念」，多概念股可能被某一冷概念拉低而误杀（S9 的 `sector_kind`/`sector_name` 只能锁定单个板块，逐板块判据留后续片）。
+
 ### ✅ 已落地：develop 全量红收口（真库竞价快照 / `.env` 污染用例 / `screen_request` 标签 / 会话循环连接池，2026-12-10）
 
 - **背景**：develop 全量 `pytest -m "not env_data"` 在开发库上 5 红（3 条竞价结算真库用例 + 1 条行情时效 + 1 条中文标签）。逐条定位后确认**没有一条是竞价/时段业务回归**——`b63e2523` 的时段闸门、`e545d254` 的主键迁移都正确；红的是「用例假设了空库或默认配置」，另一条是跨文件的事件循环污染。
@@ -1014,6 +1052,7 @@ code_anchor: []
   - 受影响套件（trading/auction/session/pulse/held/archive 相关 11 个文件）修复前 28 failed / 174 passed → 修复后 204 passed。
   - 全量 `pytest -m "not env_data"`（全新临时库 `ashare_item88_final2`，`alembic upgrade head` 从零，去代理）→ **6113 passed, 35 skipped, 31 deselected**（126.74s）；`ruff check app tests` 0；`python scripts/check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261282_sector_member_code_idx`（本片无迁移）。
 - **未做 / 风险**：① 收盘集合竞价（14:57–15:00）仍是「可挂不可撤、不撮合」占位（D6=A），平台不内生产生收盘价；② `matcher_force_session` 演示开关仍绕过时段闸（含撤单），默认关，仅本地演示用；③ `binding.py` 其余读-改-写（绑定/改名/规则）仍是锁前读后整行写，属 item 85 遗留，不在本片；④ 调度器 `t1-roll` 与 matcher 兜底双写同一幂等点，依赖 `oms_roll` 唯一约束 + 账户咨询锁双保险，若咨询锁拿不到会在下一轮重试（不写 `oms_roll`）。
+
 ### ✅ 已落地：agent 审计 P1-1 / P1-2 / P2-1 + listener 文档口径（item 89，2026-12-10）
 
 - **背景**：agent 核心域审计（`/tmp/audit-agent.md`，基线 develop `84ab7a6e`）判出 P1-1（房间消息去重竞态）、P1-2（macOS 安装后自更新/崩溃即永久下线）、P2-1（apikey 失效热循环）、P2-6（文档与代码不一致，listener 部分）。本片修前三项 + listener 文档。
@@ -1029,6 +1068,7 @@ code_anchor: []
   - P2-1：新增 3 条用例（401/403 → 77；500/503 与 `ConnectError` 不映射 77），基线 `05aefd80` 上 401/403 两条 **红**（`HTTPStatusError` 穿出 `run()`）；修复后 5/5 **绿**。
 - **验证**：`ruff check app tests` All checks passed；全量 `pytest tests -q -rs`（临时库 `ashare_arena_item89`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6120 passed / 66 skipped / 0 failed**（等价 `-m "not env_data"` 口径：6120 passed / 35 skipped / 31 deselected）；迁移 `alembic upgrade → downgrade 20261283 → upgrade` 实测往返，`scripts.alembic_roundtrip_smoke` 全链 **398 步通过**；`alembic heads` 单头 `20261284_room_message_dedupe`（`down_revision=20261283_auction_settlement_id`）；`alembic check` 的漂移清单与基线逐项一致（`fact_indicator_daily` 分区表 / oms 精度与索引为存量问题，item 94 迁移注释已记录，本片未新增）；`check_docs.py` 0 error 0 warning；`check_listener_version_bump` 1.2.12 → 1.2.13 [OK]；`check_changelog_monotonic` 绿。
 - **未做 / 已知**：① 审计 P2-2..P2-5、P3-1..P3-4 不在本片（属其它 item）；② 迁移摘掉的多余行 key 不可逆（downgrade 只删索引）；③ 本片未在 macOS 真机验证（sh 级集成在 Linux dash 上真跑，macOS 行为依赖同 POSIX 语义）；④ `alembic check` 存量漂移未在本片处理。
+
 ### ✅ 已落地：oms_auction_settlement 主键对齐模型（item 94，2026-12-10）
 
 - **问题（存量 P1，非本片引入）**：迁移 `20261279_auction_matching` 把 `oms_auction_settlement.id` 建成 `uuid NOT NULL` 且无默认值，而 ORM 模型是 `BigInteger` 自增（`docs/data-model.md`、设计文档与 domain `AuctionSettlement.id: int | None` 同为 bigint）。仓储 `upsert_auction_settlement` 的 INSERT 不带 id，任何由迁移建库的环境上 09:25 开盘竞价结算写台账直接 `NotNullViolation`——成交已由 `settle_fills` 提交、台账行与 `trading.auction_settled` 事件缺失，异常冒到 `SettleOpenAuction` 任务层，且每个交易日都会发生（来源：`/tmp/review-292-adversarial.md` P1-1、roadmap #20⑥；不一致来自 base `de0e6fb7`）。item 85 的并发用例当时用 no-op 桩绕开台账写入；PR #292 的归档结算用例（`test_auction_settle_skips_archived_account`）断言台账落库，在本修复前的 schema 上会红。
@@ -1138,6 +1178,7 @@ code_anchor: []
   - `pytest tests/test_screen_repository.py tests/test_screen_query.py tests/test_screen_dsl.py tests/test_lhb_stats.py -q` → **121 passed, 1 skipped**（rebase 到 S9 后）；全量 `pytest -m "not env_data"` → **6055 passed, 29 skipped, 31 deselected**（109.45s）。
   - `ruff` 0；`mypy` 本片 3 个文件 **Success**（`lhb_stats.py` 存量 9 条与 HEAD 基线相同，非本片引入）；`alembic current == heads = 20261210_indicator_daily`；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。
 - **未做 / 风险**：① `lhb.stock_stat` 的 stale 问题只在本字段绕开，未修派生表本身（供其它读路径的既有口径暂不动）；② 游资口径沿用「评级 S/A/B 席位」而非席位名称硬编码，评级过期（`lhb_seat_stats` 最新快照之外）会影响历史窗口；③ 不做 `rank_{field}_in_sector`、事件类（解禁/增减持/高送转），归 S12；④ 单日窗口字段（`lhb_on_board`/`lhb_net_amt` 等）仍未落地。
+
 ### ✅ 已落地：S9 板块聚合字段（`sector_agg` 注册项 + PIT 成分快照 + screen 两种锁定方式，2026-12-10）
 
 - **背景**：`screen_query` 有 92 个字段但没有「个股所属板块怎么样」这类字段，agent 筛不出「板块是否发酵」「所属概念弱于 2%」。本片按 `docs/design/stock-screener-design.md` §8.2 S9 落地板块聚合，不做 S10 龙虎榜、不做 `rank_{field}_in_sector`（留 S12）。
@@ -1152,6 +1193,7 @@ code_anchor: []
   - 000888 复算（2026-12-09，PIT 快照 2026-12-07，12 个概念）：默认 concept 取最高涨幅 → 旅游酒店 `sector_change_pct=0.014`、`sector_zt_count=4`、`sector_main_net=151599440`、`sector_crowd=1.4286`、`sector_rank=11`；锁 `sector_name=冰雪经济` → `-0.0097` / 2 家 / `-202846800` / 1.25 / rank 233；锁 `sector_kind=industry, sector_name=自然景区` → `0.0286` / 2 家 / `165457072` / 2.1875 / rank 1。
   - `alembic upgrade head` 后 `alembic current` = `20261282_sector_member_code_idx (head)`；ruff 通过；`mypy app/analysis` 新增代码 0 error。
 - **文档同步**：`docs/mcp-tools.md` 字段目录 87→92（P0 45 + P1 47）+ S9 板块聚合段 + `indicator.sector_ambiguous` + P1 短语「所属概念弱于 2%」；`docs/api-reference.md` query 行加 `sector_kind`/`sector_name`；MCP `screen_query` 工具描述补板块参数与错误码；设计文档 §8.2 加 S9 落地记录。
+
 ### ✅ 已落地：S8 通用选股指标层 P1 后端（指标注册表 + 时序统计 + 物化 `fact_indicator_daily` + screen 集成，2026-12-10）
 
 - **背景**：`screen_query` 的 P0 45 字段全是「单列 vs 常量」，DSL 只有 `and/or/not`，`expr` 直接拒绝（`screen.expr.invalid`）。需求文档 §5.0/§5.1 要的「20 日箱体均量倍数、箱体天数、N 日涨幅」这类条件根本写不出来。本片按 `docs/design/stock-screener-design.md` §8.2 的 S8 落地 P1：**配置驱动的指标注册表 + 时序/排名求值引擎 + 物化表 + screen 集成**，不碰 S9（板块聚合）/S10（龙虎榜）/`expr`。
@@ -1238,6 +1280,7 @@ code_anchor: []
 - **红→绿**：初红=收集期 `ImportError`（端口/常量/仓储尚不存在）；实现后 57 passed。逐项故障注入全部真红后复原转绿：① 窗口置 0 → 晚到/幂等/边界三测红；② 删 `scored_at>=published_at` 判据 → fresh/幂等红；③ 删开关闸 → 开关用例红；④ 仓储去掉 `is_primary` 过滤 → 真库用例红（`1999-01-05 18:00 is None` 失败）；⑤ 窗口 `limit=N+1` → 边界用例红。
 - **验证**：临时库 `ashare_late_20261209`（`alembic upgrade head` 从零）——受影响测试 + 新增真库用例 57 passed；真实链路冒烟（真实仓储 + `RefreshCandidates` + `rescore_candidates_after_lhb`）：T=12-01 首评 15:35、榜 12-02 12:46 落库 → T+1 任务补扫 `reason=stale` 重算（`dims.lhb=10.0`、理由含「加分 +」），重跑 `reason=fresh` 且 `scored_at` 未变；全量 `pytest tests -q -rs`（临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：评审独立复跑 5823 passed / 68 skipped / 8 failed（8 条均为评审副本缺 `frontend/`、`.git` 的环境伪影，补齐 `frontend/` 后相关 21 条全绿，未见与本片相关的回归；本修复轮的复跑数字见上方修复轮段落）；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error 0 warning；`check_changelog_monotonic` → OK；`check-migration.py` → 0 新增；`check-layering.py` → **退出码 1：4 条 NEW 与干净基线（`prompt_*.py` 跨域 infra import）逐条相同，均为存量，本片无新增**。
 - **未做 / 注意**：不改采集链路（ⓐ 分页缺口仍在）；窗口外（>3 个 LHB 交易日）的晚到仍走人工重算；`lhb_landed`（任意行）保留给 17:00–20:00 采集窗口轮询「当天落库即停」，与评分侧 published 是两件事，未改动。
+
 ### ✅ 已落地：竞价过程采集 S1——`auction_frame` 建表 + ORM + 仓储（item 468，2026-12-09）
 
 - **为什么现在做**：表结构不依赖探针结果（S0/S2 只决定用哪个源），先建表、明天直接写入。本片只做 S1，不做采集/适配器/调度。
@@ -1393,6 +1436,7 @@ code_anchor: []
   列表把脱帽票清 false 时 ST-only 接口不返回新名称，名称保留旧值到 15:06 同日纠正（同一 `start_date`
   原地更新）；④ 迁移必须先于新代码上线（旧库缺表会让 15:06 主数据同步整体回滚）；⑤ 15:06 每天全量
   59 页、股本月更转日更，上游成本从「每周 60 页」变成「每天 60 页」，未做实测频控。
+
 ### ✅ 已落地：选股 S2 `fact_valuation` 日频估值/量比/市值落库（2026-12-09）
 
 - **数据源 spike（第 0 步，真实退出码）**：东财 `ulist.np/get` 的 `f9`=PE(TTM) / `f23`=PB / `f10`=量比（multiple）/ `f20`=总市值（元）/ `f21`=流通市值（元），`f12` 代码、`f13` 市场、`f124` 快照时点。单批 100/120/150/200/300/500 只均 200（500 只里 6 只退市无返回），800 只 **414**，因此取 100 只/批（全市场 56–60 批）。全市场 60 批耗时 **2.60s**（中位 41ms、max 157ms）；紧接着再跑 60 批 **2.62s**，无 429/频控。空值是字符串 `"-"`（全市场 5935 只里各字段缺 347–354 只），PE/PB 可为负（1495 / 57 只）；`stock/get` 请求同一组字段不返回估值，**只能走 ulist**。以上写进 `docs/data-source-inventory.md` 第 22 条。
@@ -2000,6 +2044,7 @@ $ python -m scripts.check_changelog_monotonic
   - REST 龙虎榜明细页（`lhb_view.py`）仍按自己的展示口径（inst 用
     `buy_inst - sell_inst`、north 直接把两榜 net 相加），本次未动，与派生表数字
     可能不一致。
+
 ### ✅ 已落地：用户端收口——跨 agent 总览 / 风控拒单集中视图 / admin 绑定 agent 反向清单（2026-12-07）
 
 - **为什么**：审计 `docs/design/capability-perception-audit.md` 的三处 owner 视角缺口——#13 跨 agent 总览
@@ -2036,6 +2081,7 @@ $ python -m scripts.check_changelog_monotonic
   `trading.order_rejected` 时，该 agent 的拒单不会进 `/my/activity`）；单次只取最近 200 条交易唤醒，
   更早的要在动态流翻。跨 agent 总览只覆盖「绑定上有 owner」的账户——平台公共 agent 与 S8 之前的历史
   绑定仍不可见。admin 反向清单是前端 join，agent 被硬删除后只剩 ID（不做后端补名）。
+
 ### ✅ 已落地：admin 前端收口——排行榜/战绩只读页 + prompt-sessions + 采集缺口 + 账户规则核实（审计缺口 #10 等，2026-12-07）
 
 - **为什么**：审计 `docs/design/capability-perception-audit.md` 记了四个 admin 侧缺口：admin 看不到排行榜/战绩（#10）、
@@ -2241,6 +2287,7 @@ $ python -m scripts.check_changelog_monotonic
 - **没做 / 差异**：设计 §6.5 的 `clear_secrets` 显式清空没做 UI（API 支持，页面上「清空」语义要配合
   确认框，留待需要时补）；设计 §6.1 的 provider 卡片「状态点」用现有 Badge 表达；`wecom` 仍无 env
   凭据项，只能手填。渠道连接层（长连接）不在本片范围（见 `channel-redesign-feishu-long-connection.md`）。
+
 ### ✅ 已落地：agent 查得到「为什么没叫醒我」（2026-12-07）
 
 - **为什么**：能力感知审计（`docs/design/capability-perception-audit.md` §10 缺口 #1）里，
@@ -2289,6 +2336,7 @@ $ python -m scripts.check_changelog_monotonic
   `npm run lint`（新增 0 处违规）通过；`python scripts/check_docs.py` 0 error。
 - **没做**：admin 侧没有产出写操作与任务处置（只读是本次刻意边界）；`/admin/agent-tasks`
   不做按 agent/时间过滤，需要时再加参数。
+
 ### ✅ 已落地：admin 账户交易明细 + 本金池发放（2026-12-07）
 
 - **为什么**：全量能力体现审计（`docs/design/capability-perception-audit.md` §10）
@@ -2782,6 +2830,7 @@ $ python -m scripts.check_changelog_monotonic
 - **剩余风险 / 未做**：`POST .../test`（发测试消息）归 S6，未实现；owner 端配对码 S4/S5 未做；`/admin/channels` 平台绑定表仍回
   `external_id` 原文（S1 只读排障口径，本片未改）；`channel_binding.owner_user_id` 对平台公共 agent 落管理员 id（占位，
   授权仍按 agent 归属判）。
+
 ### ✅ 已落地：工具全放开 · S3 技能包同步（2026-12-06）
 
 - **为什么**：S2 已把 prompt 与技能包说明改成「全部工具默认可见、开箱即用」，但技能包是
@@ -2832,6 +2881,7 @@ $ python -m scripts.check_changelog_monotonic
   `alembic heads` 单头 `20261276_binding_owner_backfill`；`check_changelog_monotonic` OK。
 - **剩余风险**：共享开发库未跑 `alembic upgrade head`（按规范），存量回填要等 develop 合入后按正常发布流程执行；
   迁移在 agent 表被物理删除的历史行上留 NULL，这类账户在 `scope=owner` 下仍读不到（符合「不放大可见性」口径）。
+
 ### ✅ 已落地：工具全放开 · S7 跨 agent 读前端 lib 层（2026-12-06）
 
 - **为什么**：S6 后端把 `scope`（`self`/`owner`）加到了读接口，前端要能透传它；但用户侧唯一调用
@@ -2908,6 +2958,7 @@ $ python -m scripts.check_changelog_monotonic
   `npm test` → **343 passed, 0 failed**；`npm run build` 构建成功（chunk 体积告警为存量）。
 - **剩余风险 / 未做**：跨 agent 读前端（scope 勾选）是 S7，本片未做；`AdminAgentTool.capability`
   后端仍回空串，纯展示无影响。
+
 ### ✅ 已落地：渠道配置面 · S2 建表 + 凭据写面（2026-12-06）
 
 - **为什么**：B 口径下平台级凭据的主存储必须是 `channel_app`（admin 页闭环配置、加密入库），而不是 `.env`；
@@ -2951,6 +3002,7 @@ $ python -m scripts.check_changelog_monotonic
   迁移号从与 `20261274_trade_rule` 冲突的 `20261274` 改为 `20261275_channel_config_surface`。
   `docs/README.md` 索引同步 B 口径一行。
 - **验证**：`python scripts/check_docs.py` 0 error 0 warning；`git diff` 仅 docs（设计文档 + README + 本文件）。
+
 ### ✅ 已落地：工具全放开 · S2 合并工具段函数 + 旧可见性文案收口（2026-12-06）
 
 - **为什么**：S1 把「按能力隐藏工具」整层删了，但 prompt / 技能包 / 文档里还留着「`order_*` 不在你的工具清单里」
@@ -3014,6 +3066,7 @@ $ python -m scripts.check_changelog_monotonic
 - **剩余风险 / 未做**：`GET /admin/runs/{run_id}/context` 等日志页仍存历史 `capability` 空串（纯展示）；
   前端「工具」tab 的 locked/hidden 分栏在 S4/S5 之前会恒空（字段还在，不影响编译）；
   `strategy.config` 已不决定可见性，但仍是能力词表里的合法值，配置面工具的**越权写**由各用例自校验（本片未改）。
+
 ### ✅ 已落地：渠道配置面 · S1 只读状态面（2026-12-06）
 
 - **为什么**：S0 定了契约但飞书凭据仍只活在 `.env`，管理员在后台看不到「应用配没配、回调地址是什么、谁绑到了哪个 agent」。S1 先把**事实**露出来（应用状态 / 绑定 / 身份 / 健康），让人能凭页面排查「飞书不回消息」是凭据没配、回调地址不通，还是绑定没建。本片纯只读：不建表、不写凭据、不改入站出站链路。
@@ -3034,6 +3087,7 @@ $ python -m scripts.check_changelog_monotonic
   - 手工 `curl`（最小 app 挂 `channel_admin_routes.router`、假会话与假仓储，uvicorn 127.0.0.1:8799）：`/apps` 200 且 `cache-control: no-store`、`app_id: "cli_a1…g7h8"`、`secret_hint: "…alue"`、`callback_url_is_internal: true`、wecom 无 `room_inbound`；`/bindings` 200 带 `pagination` + `page_note`；`/identities` 200 带 `trusted`；`/status` 200 带 `dispatch.mounted` 与 `gap`；匿名 `/apps` → 401。**没有在真库真登录下跑过**（本 worktree 无 admin 凭据）。
   - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → `[OK]`。
 - **未做 / 剩余风险**：resolver 的 database 分支、写入端点、配对码、软解绑、投递账本均在 S2/S3/S5；企微目前**只有 ProviderSpec 没有 env 凭据**，页面会一直显示「未配置」直到 S2 入库；`last_inbound_at` 恒 null（无独立账本，已用 `gap` 说明）；回调 URL 是否公网可达只看「是不是内网地址」，不做真实连通性测试；回调 URL 的推导依赖请求 Host（反代场景要靠 `TRUST_PROXY_HEADERS` + `X-Forwarded-*` 或显式 `PUBLIC_BASE_URL`）。
+
 ### ✅ 已落地：Agent「自主活动」时间线 + 禁用入口（2026-12-06）
 
 - **为什么**：agent 现在会自己写记忆、改计划、复盘、联网检索、接派活，但这些都是「它醒来之后干的事」，散在审计表、事件表、记忆快照三处，owner 在管理页只能看到「被叫醒过几次」（运行账），看不到「它到底自己写了什么」。本片把这层聚合出来，并给一个能当场收手的入口。
@@ -3106,6 +3160,7 @@ $ python -m scripts.check_changelog_monotonic
   - **文档**：`docs/data-model.md` 加 `trade_rule`、`docs/mcp-tools.md` 加 83–85 行与计数、`docs/api-reference.md` 加 3 条路由与 `/order` 检查顺序、`docs/risk-control.md` 加 §五·补五。
 - **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`，DB 用主 checkout 的 `backend/.env`）：`pytest` 全量 → **5476 passed / 8 skipped**；其中 `tests/test_trade_rules.py` **30 passed**（五类规则通过/拒绝/边界、参数校验、CRUD 归属隔离、真实 `place_order` 拦截与卖出放行、停用不生效）；`ruff check` 改动文件 → **All checks passed**；`mypy` 改动文件 → **no issues**；`python scripts/check_docs.py` → **0 error 0 warning**；`alembic heads` → **单头 `20261274_trade_rule`**；`alembic upgrade head` 已在开发库执行，`trade_rule` 九列 + 唯一约束/索引反射一致（插入/读取/删除冒烟通过）；前端 `npm run typecheck` → 通过。顺带补齐本片新增 code 的门禁登记（审计动作中文名 `rule_add` / `rule_remove`、审计对象类型 `trade_rule`、schema 期望表、迁移单头测试），并补登了 develop 上已存在但漏登记的两处门禁：`CollectNews._publish_flash` 动态事件点、`my.agent.web_access` 审计动作中文名，以及前端事件目录缺的 `schedule.trading_review`，还有 3 处仍按旧「平台没有条件单」断言的 prompt/install/SKILL 测试（原生 OCO 上线后未同步）；片 D 的 `20261273_agent_web_scope` 与本片迁移同号，本片已改为 `20261274_trade_rule` 接在其后，保持单头。
 - **未做**：owner 管理端查看/停用规则的页面（本轮只留 `enabled` 字段与 `set_rule_enabled` 用例）；规则不参与回测/策略引擎的子单（保护单触发走 `origin="risk_trigger"` 路径，按设计不受自设规则拦）；不做自然语言规则。
+
 ### ✅ 已落地：交易复盘事件（片 A · 自主进化 Phase 1）（2026-12-05）
 
 - **为什么**：`schedule.reflect` 只是 agent 自己声明的时点，payload 里没有任何成绩，agent 复盘只能写「我觉得还行」。要让「交易越做越准」可训练，第一步是复盘时有账本数字可依：当日收益（剔除出入金）、回撤、逐笔成交盈亏、当前持仓、比赛名次、沪深 300 基准与超额。本片只做「复盘有数据」，规则硬约束留片 B。
@@ -3194,6 +3249,7 @@ $ python -m scripts.check_changelog_monotonic
 - **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：模板渲染脚本 → `{name}` 正确替换、无残留花括号；`pytest tests/test_memory_housekeeping.py tests/test_memory_files.py -q` → **58 passed**；`ruff check`（改动 3 文件）→ **All checks passed**；`mypy` 两个 listener 文件 → **no issues**；`check_listener_version_bump` → **OK**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。
 - **运行包**：`backend/app/agent/listener/__init__.py` 的 `__version__` 1.2.6 → 1.2.7（listener 包内有改动，门禁要求 bump）。
 - **未做 / 注意**：模板只在新建 workdir 时生效，**存量 agent 的 AGENTS.md 不会被覆盖**，要拿到「主动化」一节需重装/重建工作区（与 item 431 同一口径：不用平台文本覆盖 agent 自己改过的文件）。
+
 ### ✅ 已落地：资讯 url 落库 + `news_get` 关键词搜索 + 资讯分级推送（2026-12-05）
 
 - **为什么**（item 432）：资讯是三源采集的，但 ①原文链接在 parse 阶段就被丢了，agent 收到 `market.news_flash` 只能看 200 字摘要，想核对原文得自己搜；②`news_get` 只能按时间倒序翻，agent 没法主动查某个题材/个股的消息面（`q` 参数在 REST 与仓储里都有，只差 MCP 工具没暴露）；③所有资讯一律进 15 分钟资讯批，停牌、立案、重组这类「必须立刻知道」的消息跟普通快讯一起排队。分级只决定**提醒强度**不决定对错，判错了 agent 醒来自己看原文，所以规则一律往「宁可打高不漏」调。
@@ -4352,6 +4408,7 @@ $ python -m scripts.check_changelog_monotonic
   （低频化的取舍）；②datacenter 的钉子来自 2026-12-02 的实测，东财换边缘后依赖 DoH 发现跟上；
   ③`--throttle` 只作用于逐只回补，批量快照本身没有额外节流；④板块去重「保留第一条」意味着上游
   同一板块后出现的修正值会被丢弃（选择确定性优先，重复行按 warning 留痕）。
+
 ### ✅ 已落地：S1 收尾（protection_unavailable 接线 + 退赛/结算先撤 trigger）（2026-12-03）
 
 - 现场：S1 落地时留了两个加固缺口（§5.12 风险表第 1 行、§5.7 接线表「退赛/结算」行）——引擎连续异常时 armed 保护会静默失效，退赛平仓后 armed 的 OCO 还可能再下卖单。本片只加保护性接线，不动触发核心逻辑。
@@ -4678,6 +4735,7 @@ $ python -m scripts.check_changelog_monotonic
   - `pytest tests/test_query_param_contract.py tests/test_labels_inventory.py -q` → **19 passed, 2 skipped**（前端 `labels.ts` 补 `system_alert: "数据告警"`，否则枚举-标签契约红）；`cd frontend && npm run typecheck` → 通过
   - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`
 - 剩余风险：①收件人是**全部 active `user_account`**——多 owner 部署时每条日终告警会发给所有人，管理员走后台通知页看全站，暂不做按角色细分；②通知仍是同事务旁路，没有重试队列，写信失败只记 warning（事件与看板仍在）；③汇总按天去重，同日第二次体检发现**新的** fail 表不会补发第二条，取舍是「每天最多打扰一次」；④warn 级别只进看板，运营需要主动打开数据健康页才能看到。
+
 ### ✅ 已落地：P5.4 日线混源（腾讯声明 DAILY_KLINE + 条件升级 amount，2026-12-02 报）
 
 - 问题：`DAILY_KLINE` 目录只有东财一个候选——腾讯有个股日线但没实现区间语义、没声明能力，`daily_kline` 也没在路由放行清单里；同时 `kline_daily` 的 `ON CONFLICT DO NOTHING` 会让「腾讯先写、东财后到」的 `amount` 永久 NULL（`design/marketdata-batch-path-reconcile.md` §3 S2、§7 风险 2）。
@@ -4891,6 +4949,7 @@ $ python -m scripts.check_changelog_monotonic
   - `python scripts/check_docs.py` → 0 error(s), 0 warning(s)。
   - `python -m scripts.check_changelog_monotonic` → [OK]。
 - 剩余风险：①存量会话在下次唤醒各重建一次（`PROMPT_BUILD_VERSION` 4→5），一次性成本；②system 字数增加约 1k（样例 full prompt 6008 字符），换来的是文件与记忆的长期契约；③`runs/`、`.greeted`、`outbox.db` 仍是 agent 不读的「平台文件」——这是有意为之，prompt 已明确告诉 agent 不要动，不再算「死文件」误导；④`watch_create` / `watch_cancel` 的用法仍只在工具描述里，prompt 只写「设盯盘条件」的时机，未列条件语法（避免把规则条文搬进 system）。
+
 ### ✅ 已落地：安装文档与技能包补齐自动化交易引导（2026-12-02 报）
 
 - 问题：`/api/v1/install.md` 讲到「和 owner 确认初始化配置」就结束了，没有说怎么打开自动执行、mandate 的单位是什么、条件单/原生止损到底能不能自动成交；agent 侧 `SKILL.md` 也只讲下单工具，容易把「提醒链」误当成「服务端自动单」。
@@ -4983,6 +5042,7 @@ $ python -m scripts.check_changelog_monotonic
 - 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `94c3ac07`，含 item 377/379/380/379续二）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4308 passed, 6 skipped, 2 failed` EXIT=1（两条失败 `test_serialization_contract.py::test_account_money_fields_are_strings` / `::test_position_price_fields_are_strings`，在**基线 d3e2b08d 的干净 worktree 上同样失败**，原因是共享开发库里默认 agent 已无 active 绑定 → 404 `account.not_bound`，与本片无关）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0；前端 `tsc -b` / `vite build` / `lint`（含 `lint-ui-standards`：新增 0）/ `node --test src/**/*.test.ts`（276 passed）全部 EXIT=0。新增用例 41 条：`tests/test_contest_account_name.py`（14，命名与期次纯函数 + adapter 期次）、`tests/test_contest_binding_lock.py`（11，三档锁定相位/系统放行/个人账户放行/fail-closed/投影形状）、`tests/test_contest_subscription_lock.py`（10，保留放行/去类型拒/通配放行/换 contest_id 拒/`update_type` 拒/budget 不受影响）、`tests/test_contest_account_binding_db.py`（8：报名命名与重复报名单户、DB 唯一索引、赛期解绑 409 与 `by_system` 放行、报名自动订阅与赛后解锁、agent 退场归档+本金回池、pending 退场置 cancelled，外加 **2 条真 app HTTP 链路**——`DELETE /my/agents/{id}/accounts/{account_id}` 赛期内 409→赛后 200，`GET/PUT /my/agents/{id}/subscription` 的 `locked_event_types` 与 409→赛后放行；只用用例层测不出「路由有没有把 `by_system`/`locked` 传错、错误信封被包成别的形状」）。
 - 与已合并条目的关系：`account.contest_locked` 这个码 item 380 已用于「比赛账户自助归档/删除」，本片复用它做「赛期内解绑」，三个入口在 `docs/api-reference.md` 的错误码表里合并成一行说明；订阅清单在本片 rebase 后并入 item 377 的 `CONTEST_AUTONOMY_EVENTS` 四项（锁的清单必须是「实际订了什么」的超集）。
 - 未做：前端未做「比赛专用·赛期内锁定」的徽标与禁用态（只给字段与文档）；历史比赛账户未清洗改名；`contest.status_changed` 若要订需要在订阅层支持按 `contest_id` 过滤（当前靠 `where`）。
+
 ### ✅ 已落地：比赛不靠「塞规则」，靠「给输入 + 逼自驱」——赛事事件源 + 自主研究闭环（item 377，2026-12-01 报）
 
 - 背景（owner 2026-11-30 原话）：「比赛规则 prompt 如果我加入 system_prompt 我担心 agent 偷懒，不主动。我希望的 agent 自己能够添加事件唤醒自己偷偷研究，把其他 agent 比下去……要做到主动就是定时器 + 原因/事件进行唤醒。」结论：比赛规则**不是**让 agent 背下来的条文，而是驱动他主动干活的外力 = 持续给有意义的输入（名次/差距/对手动作）+ 要求他自己排研究计划。与此前 item 368（比赛段瘦身成清单表）方向一致：规则细节按需 `contest_get`，常驻 prompt 只放「处境 + 要求」。
@@ -5015,6 +5075,7 @@ $ python -m scripts.check_changelog_monotonic
 - 前端需要的字段（下一步接）：归档响应里 `archived` / `archived_at` / `capital_returned`（字符串金额），错误 body 的 `data.code` 按上面五个码分支提示（先平仓/撤单、比赛户不可操作、先归档、改用归档、账户有未退资金）；列表继续用 `GET /my/accounts?include_archived=true` 的 `archived` 过滤。
 - 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4261 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
 - 未做：前端归档/删除入口（本片只到接口）；MCP 未加工具；自助归档不自动折算持仓（按上面的理由要求先平仓/撤单）。
+
 ### ✅ 已落地：退赛后比赛账户归档与本金回池的遗留缺口（item 379，2026-12-01 报）
 
 - 背景（owner 2026-12-01 实测「agent 退赛没有归档账户也没删除，本金一直占用着」）：item 373（584b3342，PR #211）已把 `WithdrawContest`/`CancelEntry`/`CancelContest`/`SettleContest` 接到 `release_contest_account`，但旧代码退赛只改报名状态、不动账户；且 develop 的收口范围仍有两个洞：①`CancelContest` 只处理 `EntryStatus.ACTIVE`，已退赛/已淘汰的报名账户永远不归档；②`SettleContest` 的 `released_accounts` 从榜单 items 收集，而 `GetLeaderboard` 跳过 `WITHDRAWN`，退赛账户结算时也不会被收口。开发库实证：contest 2（cancelled）下 `contest_entry=withdrawn`、账户 `1bb5e0c1-bb55-4368-bfb9-3751480437bd` 未归档、`initial_capital=100000`、现金 100000 一直占池；另有 8 个比赛账户的 contest 行已不存在、entry 也无、账户仍 active（共 80 万）。
@@ -5042,6 +5103,7 @@ $ python -m scripts.check_changelog_monotonic
 - 边界：MCP 的 `contest_leaderboard` 走同一个 REST 出口，所以 agent 看到的也是「盘中数量、收盘明细」；agent 自己的持仓走 `position_query`/`account_query`，实时可见不受影响。前端未新增展示（`LeaderboardRow` 补可选 `positions_detail`/`visibility` 类型），榜单仍只显示数量。
 - 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `4ab3d21b`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4255 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。新增用例：可见性纯单测 4 组（盘中 10:00 隐藏 / 收盘 15:30 给明细 / 周六与盘前给明细 / 赛事 finished·archived·cancelled 给明细）、榜单盘中隐藏明细、收盘后给明细（含 `snapshot_calls` 断言 now 一路透传）、`GetContest` 带 `visibility`。
 - 未做：他人**交割单**（委托/成交历史）仍未实现，需单独接口（缺口 ⑤ 剩余部分）；前端未做「持仓明细」展示入口。
+
 ### ✅ 已落地：比赛账户禁止追加本金——入金只认报名首次注资（item 374，2026-11-30 报）
 
 - 背景（`docs/design/contest-lifecycle.md` 缺口 ③）：比赛比的是同一笔 `initial_capital` 下的收益率，但 `AllocateCapital` 只校验归档/池余额/单账户上限，**没有任何比赛账户判据**——owner 自助、agent 或管理员都能在赛中给比赛账户加钱翻本。
@@ -5054,6 +5116,7 @@ $ python -m scripts.check_changelog_monotonic
 - 文档：`docs/design/contest-lifecycle.md`（§0 结论、§1.6 `allow_transfer` 行、§2 缺口 3 标已落地 + 新增已实现 10）；`docs/account-ledger.md`（`contest_id` 字段口径 + 防跑偏铁律 2 改为「双向锁死」）；`docs/contest-config.md`（`initial_capital` / `allow_transfer` 两行）；`docs/api-reference.md`（`/my/accounts/{id}/allocate` 错误码）。
 - 边界：`allow_transfer` 仍未参数化（`docs/design/contest-lifecycle.md` 缺口 #8），当前口径是比赛账户一律禁双向划转；`CreateAccount` 虽带 `source` 形参，但唯一调用方（管理端建户）不暴露该参数，且不写 `contest_id`，不构成绕过路径。
 - 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `e9336643`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4232 passed, 6 skipped`（含本片新增 7 条）EXIT=0；`scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+
 ### ✅ 已落地：取消报名 / 退赛的本金回流（item 373，2026-11-30 报）
 
 - 背景（owner 2026-11-30「取消报名退本金」+ `docs/design/contest-lifecycle.md` 缺口②）：报名后本金已从用户本金池分配进比赛账户，但取消报名只把报名费退池、本金仍锁在账户上；开赛后主动退赛更是只改状态——钱和持仓一起搁在那里，直到赛末结算才归档。结算归档也只退**可用现金**，持仓市值直接蒸发（同一处缺口）。
@@ -5104,6 +5167,7 @@ $ python -m scripts.check_changelog_monotonic
 - 契约同步：`docs/design/contest-lifecycle.md`、`docs/contest-config.md`、`docs/design/account-level-config.md`、`docs/account-ledger.md`（`capital_transfer.kind` 六种表格）、`docs/data-model.md`、`docs/api-reference.md`、`docs/agent-cycle-and-arena.md`、`docs/agent-onboarding.md`、`docs/admin-console.md`。
 - 验证（真实退出码，真库 `ashare_arena_uuid_v1`，`127.0.0.1:5432`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/test_contest_entry_fee_pool.py tests/test_competition.py -q` → `44 passed` EXIT=0；`pytest tests/ -q -p no:randomly` → `4225 passed, 6 skipped` EXIT=0（已 rebase 到 origin/develop `b58a8d29`）；`python scripts/check_docs.py` → 0 error 0 warning EXIT=0；`python -m scripts.check_changelog_monotonic` → 通过 EXIT=0。
 - 未做：已报名老账户不补钱（见上）；`oms_ledger` 的 `contest_entry` / `contest_refund` 枚举值保留（历史行仍引用），新流程不再写入。
+
 ### ✅ 已落地：下单 account_id 显式化——比赛账户不再被隐式兜底（item 376，2026-11-30 报）
 
 - 背景（`docs/design/contest-prompt-architecture.md` 片 3）：报名走 `_ensure_binding(make_default=True)` 把新比赛账户设成 agent 默认绑定，agent 不传 `account_id` 下单就落到最新比赛账户——多赛事时拿错户是真实风险，不是提示词能兜住的。
@@ -5128,6 +5192,7 @@ $ python -m scripts.check_changelog_monotonic
 - 文档：`docs/mcp-tools.md` 的 `allowed_boards` 行点明「服务端强制，越界买入返回 `risk.mandate.board`」；`docs/api-reference.md` 的 `/order` 前置链补「账户规则（板块/打法，只拦 BUY）」，拒单码表补 `risk.mandate.board` 与 `risk.mandate.playbook/.forbidden`（该表此前只有 mandate 四档，item 275 的两类码漏了）。
 - 边界：ST 仍走 `forbidden` 打法黑名单 + 提示词，没有进板块枚举（ST 是名称帽子，不是板块）；比赛 params 不动；前端无错误码映射，未改。
 - 验证（真实退出码，共用开发库——本机无 CREATEDB 权限，未建一次性库；已 rebase 到 origin/develop `c765a018`）：`ruff check app tests` → `All checks passed!` EXIT=0；`ruff check scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4220 passed, 6 skipped` EXIT=0；`scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+
 ### ✅ 已落地：system prompt 瘦身——tools 只留工具名、competition 只留清单表格（item 368，2026-11-30 报）
 
 - 背景（`docs/design/contest-prompt-architecture.md` §5.2(1)、§2.2/§2.4）：static 段两笔最大噪声——`tools` 段内联 78 个工具的全描述（首行合计 30,069 字符），`competition` 段内联每场 `contest.prompt_text` 全文（单场上限 4000 字符 × 最多 8 场）。两片同改一个文件，合一交付。
@@ -5169,6 +5234,7 @@ $ python -m scripts.check_changelog_monotonic
   - `pytest tests/ -q -k contest` → 70 passed, 14 skipped（本机 `DATABASE_URL` 密码认证失败，真库用例按既有约定 skip），EXIT=0；新增单测 `test_create_week_contest_spans_seven_days`（`Duration.WEEK_7` → `end_date = start + 7`）与真库 HTTP 用例 `test_create_week_7_contest_is_accepted`（POST `duration=week_7` 200 且跨度 7 天，本机被 skip）。
   - `ruff check app tests scripts` → All checks passed，EXIT=0；`python scripts/check_docs.py` → 0 error 0 warning，EXIT=0。
 - 契约同步：`docs/api-reference.md`（presets 改为 `1w,1m,1q`）、`docs/glossary.md` / `docs/contest-config.md` / `docs/data-model.md` / `docs/agent-cycle-and-arena.md` 的赛期枚举补 `week_7`。
+
 ### ✅ 已落地：比赛配置对齐账户配置——`contest.params.account_rules`（item 360，2026-11-30 报）
 
 - 背景（owner 原话）：「将允许板块改为标签选择，就像前端账户一样……将账户的配置功能同步到比赛配置，这样就能统一预分配账户的参数能跟账户的参数配置一样」。原来 `contest.params` 是平铺自由字段（`allow_boards: "all"` 字符串、`forbidden: ["ST","次新"]` 自由标签、四档 mandate 平铺数字），与资金账户的 `AccountRules` 不同构：预分配的比赛账户和用户自配的账户两套写法、两套校验。
@@ -5226,6 +5292,7 @@ $ python -m scripts.check_changelog_monotonic
 - 回填：`backend/scripts/backfill_lhb_seat_stats.py`，默认 dry-run（只算不写、打印日期范围与行数），`--apply` 才写；支持 `--since/--until/--window-days`，逐交易日 upsert，可重跑。开发库回填由 owner 在主 checkout 执行。
 - 验证（真实退出码，一次性库 `ashare_arena_s5_test`，未写 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/test_lhb_stats.py -q` → `14 passed` EXIT=0；回填 dry-run 后 `lhb_seat_stats` 0 行，`--apply` 写 70 行、再跑一次仍 70 行（幂等），as_of 2026-11-27/11-30 各 33/37 席位；一次性库全量 `pytest tests/ -q` → `4122 passed, 45 skipped` EXIT=0（rebase 前基线），rebase 到 develop 后为 `4122 passed, 45 skipped, 1 failed`，唯一失败是 `test_skill_package.py::test_every_reference_stays_within_the_size_budget`（`tools-agent.md` 11166 > 10240 字节，由 develop 的 item 356 文档同步引入，与本片改动无关）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
 - 风险：旧 184 行的 grade/score 来自外部流水线，无法用现存字段精确复现（新口径改为按分位切分，数量级对齐：90 天窗口下 S3/A16/B39/观察池130）；别名画像只补行为标签，`n_days/n_codes/max_net*` 等人工统计列不会被 job 重算。
+
 ### ✅ 已落地：候选池打分加入概念维度，板块 22 分拆成概念 14 + 行业 8（v5，item 352）
 
 - 背景（`docs/design/concept-sectors.md` §4 S2）：候选池的板块分只数**行业**同伙涨停家数（`backend/app/analysis/domain/scoring.py` 旧的 `score_sector`，≥11/≥8/≥5/≥3/≥2 家 → 22/18/14/9/4 分），一只票在行业里没同伙、但在主线概念里（人形机器人横跨机械/电子/汽车）最多只拿 2 分。设计文档原推荐 `max(行业, 概念)` 不动权重，owner 否掉：「炒股炒的是信息」，概念必须**独立计分且权重高于行业**。
@@ -5255,6 +5322,7 @@ $ python -m scripts.check_changelog_monotonic
 - 测试：`backend/tests/test_lhb_seat_tags.py`。两个纯单测覆盖合并与「未知席位 null/[]」；两个真库只读用例按最新画像对账（有画像席位 `grade/tags` 与库内一致且非空、其余必须 null/[]），并用 SQLAlchemy `before_cursor_execute` 监听断言一次 `/lhb/detail` 恰好 1 条含 `lhb_seat_stats` 的 SQL。
 - 验证（真实退出码）：`ruff check app tests` → `All checks passed!` EXIT=0；`pytest tests/test_lhb_seat_tags.py -q` → `4 passed` EXIT=0；相邻 `pytest tests -k "lhb or dragon_tiger" -q` → `35 passed` EXIT=0；`python scripts/check_docs.py`（仓库根）→ `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic`（backend）EXIT=0。
 - 风险：`grade/tags` 的 `as_of_date` 仍是 2026-11-19（`lhb_seat_stats` 每日重算归 S5，未落地），所以旧榜单也能匹配到画像，但新鲜度会随时间下降；payload 只增字段不改既有字段，前端不改不受影响（标签渲染另派）。
+
 ### ✅ 已落地：个股详情返回概念板块（item 349，方案 S1，2026-11-30 报）
 
 - 背景（依据 `docs/design/concept-sectors.md` §4 S1）：概念数据齐全（`sector_member` 概念 85,927 行、覆盖 5,661 只），但 `GET /api/v1/market/stock/{code}/profile` 与 MCP `stock_get` 只带行业，agent 分析任何一只非涨停票都看不到它挂的概念。
@@ -5574,6 +5642,7 @@ $ python -m scripts.check_changelog_monotonic
 - 用例：`frontend/src/lib/chat-turn-status.test.ts` 覆盖未认领、已认领且事件流在动、已认领且静默满 60 秒三态，并锁住旧 ack 不得覆盖已认领事实。
 - 接口缺口：`/chat/active-turn` 目前没有轮次序号字段，所以前端只能显示耗时，不能可靠显示「第 N 轮」；没有从 `session_id` 或 batch 名猜序号。
 - 验证（真实退出码）：`npm run typecheck`、`npm run lint`、`npm run lint:ui`、`npm run build`、`npm test` 均 EXIT=0（231 passed / 0 failed）；`check-wire-names.py` 0 新增，`check_docs.py` 0 error / 0 warning，`arena-verify verify.sh` EXIT=0。Vite 浏览器冒烟正常跳转登录页且控制台 0 错误；无本地登录态，三态可视内容由真实 `StreamingBubble` SSR 用例覆盖。
+
 ### ✅ 已落地：agent 设置抽屉补回「运行预算」+ 新增「主动 web 访问」只读行（2026-11-30）
 
 - 问题（owner 报缺项）：agent 详情页齿轮抽屉里看不到运行预算（每日唤醒上限 / 每日 token 上限 / 静默时段 / 合并窗口），也没有 web 访问状态。**预算是回归**：`48ed504`（#123「agent 详情页只读工具 tab + 设置抽屉精简」，2026-11-28）把 `<AgentSubscriptionPanel>` 整块从抽屉里摘掉（面板组件至今零引用成了孤儿），订阅页只剩 `DailyWakeLimit` 一个「次/天」输入，token 上限与静默时段在详情页任何地方都改不了。**web 访问是从未落地**：全仓 `git log -S` 查不到用户端任何 web 开关，出网闸一直是全局配置。
@@ -5678,6 +5747,7 @@ $ python -m scripts.check_changelog_monotonic
 - 文档：`docs/deployment.md` 新增 §二·补·1（SDK 回环默认必须带端口的坑、421 是鉴权后传输层拒绝、白名单三来源、nginx `$host` 剥端口、禁止改写 Host 或全放行）；`docs/mcp-tools.md` §八 补一句指向。
 - 测试：`backend/tests/test_mcp_allowed_hosts.py` —— 用 FastAPI 按 `app.main` 的挂法复现 `POST /mcp`：`INTERNAL_BASE_URL=http://172.16.84.137` 时 Host `172.16.84.137`（代理路径，无端口）、`172.16.84.137:80`、`172.16.84.137:8000` 均**不是 421**；`evil.example.com` **仍 421**（证明防护未关）；回环裸名与 `:80` / `:8000` / `[::1]:8000` 放行；另有环境变量解析单测（带端口精确、裸域名补 `:*`、空白项、与默认值/`INTERNAL_BASE_URL` 合并去重）、`ARENA_MCP_ALLOWED_HOSTS` 经 `Settings` 读到、两个挂载共用同一 `security_settings` 实例、`enable_dns_rebinding_protection is True`。
 - 验证：见下方门禁输出（ruff / pytest / check_docs / changelog_monotonic）。
+
 ### ✅ 已落地：首全量同步两处硬伤（主数据分批 INSERT / 日线采集分批提交，2026-11-29）
 
 - 背景：新环境首次全量同步这条链路上有两处只在「量全」时才炸的问题——① `sync_security_master` 把全市场塞进一条 INSERT，5928 行 × 12 列 = 71,136 个绑定参数，超 asyncpg 单语句 32767 上限必抛 `InterfaceError: number of query arguments cannot exceed 32767`（增量只有几十只，所以一直没暴露）；② `CollectDailyKline.execute()` 用 `async with self._repo_scope()` 把 5928 只全包在一个事务里，批次 upsert 只是 flush，收尾才 commit —— owner 实测跑 38 分钟写了 4,158,710 行，中途库里仍是 0 行，`idle in transaction` 挂 4 小时、autovacuum 收不回死元组、RSS 持续上涨、结束时一次性刷巨量 WAL。
@@ -5727,6 +5797,7 @@ $ python -m scripts.check_changelog_monotonic
 - 运行时未改：`installer.py:1413-1414` 与安装脚本里的 env fallback、key 文件路径/权限逻辑均保留。
 - 测试：`tests/test_user_auth.py` 新增 `test_onboarding_prompt_points_at_workdir_key_file_not_env_var`（prompt 不含「环境变量名用」/`ARENA_API_KEY`，指向 `~/.arena-runs/agent-<id>/api-key` 与 `--api-key-file`）；`tests/test_install_docs.py` 新增 `test_docs_do_not_ask_agents_to_set_env_vars`（各引擎文档主流程不再出现 env 指令、保留旧安装兼容小节）。
 - 验证：`ruff check app tests` → All checks passed；`pytest tests -q --ignore=tests/test_token_budget_admin_db.py` → 3629 passed, 153 skipped；`python scripts/check_docs.py` → 0 error 0 warning。`tests/test_token_budget_admin_db.py` 在本机无法跑：无一次性库（`ashare_arena_app` 无 CREATEDB），其余可写库含真实数据，按约束不连。
+
 ### ✅ 已落地：修掉两条迁移门禁红（item 294，2026-11-29）
 
 - 背景：`origin/main @ 8f05f30` 上 12 绿 2 红，两条都是 PR #133 的 UUID 迁移引入的 CI 硬门禁：`alembic check` 报 `identity_uuid_map.value` 唯一约束名漂移；`alembic_roundtrip_smoke` 被 `20261250_identity_uuid.downgrade()` 的无条件 `raise` 卡死。
@@ -5805,6 +5876,7 @@ $ python -m scripts.check_changelog_monotonic
 - `shared/events/application/subscription.py`：`GROUP_LABELS` 补 `room=群聊`/`budget=成本`；`available_event_types()` 每项加 `origin`/`default`；新增 `with_covered_by(types, patterns)` 后端算 `covered_by`（前端不再复刻 match_type）；`GetAgentSubscription` 与管理端 `GET /agents/{id}/subscriptions` 都补 `covered_by`。
 - 前端 `event-catalog.ts`：`budget.exceeded` group Agent→成本、`room.digest` group 人→群聊（对齐后端分组）。
 - 验证：`pytest tests/test_agent_subscription.py tests/test_labels_inventory.py -q` → 50 passed 1 skipped；`ruff check app tests` → All checks passed；`check_docs` 0/0；无迁移（alembic 仍单头 20261245）。
+
 ### ✅ 已落地：listener 运行包 bump 0.7.2（item 273 收尾，2026-11-28）
 
 - 背景：item 273 的 S1（11 段 system）/S2a/S2b（配置/资金事件）/S3（增量块）/S4（silent）全部合入 `develop`，但 listener 跑的是**冻结安装包 0.7.1**（`~/.arena/listener/agent-3/pkg/0.7.1`），不含这些改动——owner 实测新会话还是旧 prompt 结构。bump `__version__` 到 0.7.2 让 `/api/v1/listener/package` 用当前仓库代码重打包，安装脚本据此重装。
@@ -5836,6 +5908,7 @@ $ python -m scripts.check_changelog_monotonic
 - **验证**（2026-11-28，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests -q`（显式传主库 `DATABASE_URL`）→ **3704 passed / 1 skipped**（既有 Windows ACL 用例）；prompt 相关九个子文件 → **253 passed**；`ruff check app tests` → **All checks passed**；`scripts/check_docs.py` → **0 error 0 warning**；`python -m scripts.check_changelog_monotonic` → **[OK]**。
 - **文档**：`docs/design/system-prompt-composition.md` §1.1 清单行、§1.5 缺口 6、§8-S4 标记完成并附落地口径表；`docs/agent-wake-flow.md` §4.1 尾段说明与 §4.2 完整样例同步。
 - **未做 / 注意**：`market_stream` 块本身属 S3（尚未落地），本片只是让 closing 提前说清「行情流来了可以静默」；`run_record.summary` 仍留 S5——先看线上 `outcome=noop` 的分布是否随这轮口径变化，再决定要不要落摘要。
+
 ### ✅ 已落地：用户作用域工具清单端点 `GET /my/agents/{id}/tools`（item 286b，2026-11-28）
 
 - 背景：286 的前端「工具」tab 直接复用了 admin 的 `/agents/{id}/tools`，但那是管理员作用域——用户看自己的 agent 却要过管理员鉴权，口径也对不上（admin 响应分 visible/locked/hidden 三组，且带写能力）。本片补一个**只读**的用户作用域读面：属主看自己 agent 的工具可见面。**无新迁移、无新 MCP 工具、不动前端。**
@@ -5846,6 +5919,7 @@ $ python -m scripts.check_changelog_monotonic
 - **测试**：新增 `backend/tests/test_my_agent_tools.py` 5 例（函数级 `require_user` 覆写 + 裸 SQL 造/删临时 agent，无库时整体 skip）：`first_line` 纯函数；非属主 404 `agent.not_owned`；不存在的 id 同码（防枚举）；属主平铺清单结构（四字段齐全、`description` 无换行、`visible` 计数与 `counts` 自洽、`strategy.config` 工具默认全不可见、`strategy_config_granted=false`）；override `["market.read","strategy.config"]` 时 granted 为真、`role_update` / `quote_get` 可见而 `order_place` 仍不可见（能力是「与」不是「或」）。
 - **验证**：`pytest tests/test_my_agent_tools.py -q`（显式传主库 `DATABASE_URL`）→ 5 passed；`pytest tests/test_admin_agent_capabilities.py -q` → 16 passed（下沉没破 admin）；`ruff check app tests` → All checks passed。
 - **文档**：`docs/api-reference.md` 新增 `/my/agents/{agent_id}/tools` 契约行。前端接线由 286 的 codex worker 跟进，本片不留前端改动。
+
 ### ✅ 已落地：配置/资金变更事件 + 默认订阅 + listener 增量块（item 273 S2a+S2b，2026-11-28）
 
 - 背景：S1 冻结了 system 段并给了 `rebuild_key`——配置变了**不重建会话**，但 agent 醒来时 system 里仍是**创建会话那一刻**的快照，没有任何东西告诉它「那份作废了」；钱变了（入金/报名费/奖金/归档）也只体现在工具返回值里，不叫醒当事人。本片按 `docs/design/system-prompt-composition.md` §8-S2a/S2b 补「变更通知」这一半：事件 → 默认订阅 → listener 增量块。**只动 backend + docs**。
@@ -6029,6 +6103,7 @@ $ python -m scripts.check_changelog_monotonic
   - 接口：`TestClient` 打 `GET /api/v1/market/sector-water?kind=industry|concept&limit=2` → 200，盘后 `source="sector_daily"`、`as_of="2026-11-27T15:25:00+08:00"`；模拟「15:25 前」（只把 `sector_daily_latest` 减一天、其余走真库）→ `source="local"`、`data_source="sector_flow_tick"`、`as_of` 等于那一拍 `captured_at`、`crowd_days=5`、`skipped_dynamic=0`。
   - 门禁：`pytest tests -q`（见下）／`ruff check app tests` 全过。
 - **未做**：①`rank_pct`（60 日分位）盘中没算——它要 60 日收盘序列，盘中按「截至昨天的 60 日 + 今天的实时 share」插进去会与收盘口径错位，等 owner 要了再做；②动态板块盘中仍不给值（本片只让它进分母）；③前端不显示实时水位徽标（本片只动后端）。
+
 ### ✅ 已落地：唤醒预置行情快照 + 常驻行情流调研（item 269，2026-11-27）
 
 - 背景：agent 拿行情是「请求-响应」——醒了才调 `quote_get` / `index_snapshot_get` / `position_get`，中间发生了什么它不知道。本片（owner 拍板「AB 都做」）A 部分实现「唤醒即拿到最新行情面（零工具调用）」，B 部分只出调研文档。**不动 frontend**。
@@ -6089,6 +6164,7 @@ $ python -m scripts.check_changelog_monotonic
 - **文档**：`docs/event-catalog.md`（agent 段新行 + 脚注 + 预设段注明「不进预设」）、`docs/collection-schedule.md`（常驻进程表加 `glance` 行）、`docs/agent-wake-flow.md` §1.9（第四类来源的完整口径表：谁产出/节奏/窗口/种子/三道闸/权限/静默/订阅/可观测 + 为什么上限是代码常量）。`docs/mcp-tools.md`、`docs/data-model.md` 未动（无新工具、无表/列）。
 - 验证（本 worktree，venv 用主 checkout 的 `D:/projects/ashare-arena/backend/.venv`，`DATABASE_URL` 取自主 checkout `backend/.env`）：`pytest tests -q` → **3399 passed, 1 skipped**（skip 是既有的 Windows ACL 用例；不设 `DATABASE_URL` 时 DB 用例会因连不上库而红，属环境问题）；`pytest tests/test_proactive_glance.py -q` → **13 passed**；`ruff check app tests` → **All checks passed!**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。迁移 SQL 在隔离 schema（`glance_chk_*`，跑完 `DROP SCHEMA CASCADE`）用真 jsonb 验证：upgrade 只补「active 且未软删 且 `on` 含 `market.*`/`schedule.*`」，另有仅 `risk.*` / `paused` / 已软删三种行**未被改**；重跑 upgrade 幂等（不重复追加）；downgrade 逐字还原原数组；只剩自己那一条时回滚成 `[]` 而不是 NULL。
 - 未做 / 存疑：① 迁移只手工执行了两段 SQL，没跑 `alembic upgrade head` 全链路（本 worktree 无 `backend/.env`）；② 迁移回填只覆盖「已有 `wake_policy` 行」的 agent（没有策略行的走 `DEFAULT_SUBSCRIPTIONS`，首次物化订阅时带上）；③ `frontend/src/lib/event-catalog.ts` 已同步新事件行（`tests/test_labels_inventory.py` 双向校验通过），但 worktree 没有 `node_modules`，未跑 `npm run typecheck`；④ 设计稿 `docs/design/random-proactive-wake.md` 已在本地 develop（e14e6c3）但未 push，本 worktree 从主 checkout 复制了一份用于文档链接校验，提交前请确认与 develop 版本一致。
+
 ### ✅ 已落地：指数 / 全市场涨跌家数异动订阅（item 264，2026-11-27）
 
 - 背景：事件目录里没有任何「指数 / 涨跌家数」异动，agent 一旦关掉订阅就只能干等；自选条件也只能盯个股。owner 要求「xx 指数上涨 x%」这类条件可自定义，让 agent 像人一样偶尔看盘时能主动发现异动。
@@ -6237,6 +6313,7 @@ $ python -m scripts.check_changelog_monotonic
 - 验证（本 worktree 原文）：`pytest -q` → **3224 passed, 1 skipped**（skip 是既有的 Windows ACL 用例；worktree 不带 `.env`，先 `load_dotenv('D:/projects/ashare-arena/backend/.env')`）；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)；`python -m scripts.check_changelog_monotonic` → ok。新增用例：`backend/tests/test_agent_context_read.py`（18 条纯函数：同一轮 full没用/resume已用的拆分、重试不算两轮、无 run 退回 session_id、未分组桶、token delta、分段静态/动态、工具配对与分页/截断、游标 roundtrip 与非法值、`include` 非法值 422、四条新路由的权限点）；`backend/tests/test_agent_context_read_db.py`（6 条真库：三组会话分组与 `unused_full`/`load_failed`/`origins`/token 差值、NULL 老数据单独一组、会话详情与轮次倒序、游标翻页不重不漏、路由信封 + 审计落库 + 404/422）。
 - **Codex review（P2×2，已修）**：① `turns_total` 原来取 `len(prompts)`，续用轮有 full+resume 两行会虚报轮数 → 改成 `len(turns)`；② `_sanitize_payload` 原样保留 `payload["text"]`，4000 字正文能绕过 600 字符预览闸 → `text` 提升为统一的 `content` 字段（跟 600 字符 / `include=content` 同一道闸），`thinking`/`delta` 也改成预览 + `<key>_chars`/`<key>_truncated`。两条都补了用例。
 - 未做（有意）：不碰 `frontend/`（S3 的上下文页面另开一片）；不改造 §9.2 的四个老端点（`/prompts/{id}` 仍写 `admin.prompt.read`，两套读法并存，S3 之后再决定是否合并）；不做 `run_prompt`/`agent_conversation_events` 保留期清理（设计稿 §9 列为不做）；不新建 `tool` 表，工具调用继续从事件流配对。
+
 ### ✅ 已落地：记忆与事件不再注入 prompt，改由工具按需拉（item 243 S4，2026-11-26）
 
 - 背景：设计稿 `docs/design/agent-context-management.md` §4 O1（PR #66）。S1a/S1b（#67）修好了「静态指纹随 access 翻转」的根因，续用已经能连续命中；S4 是在此之上**再砍一轮体积**——每轮不再全量重发 desk / 最近 3 条笔记 / 最近 10 条事件，改由 agent 自己用 `desk_get` / `note_list` / `event_list` 拉。
@@ -6657,6 +6734,7 @@ $ python -m scripts.check_changelog_monotonic
 - 落后可见：心跳带 `skill_version` → `bridge_channel.skill_version`（迁移 `20261230_skillver01`，head 实查 `20261229_agent_task`）；heartbeat 响应、`presence_map`、`/agent/me` 都给 `latest_skill_version`/`skill_outdated`；`/chat` 的 agent 头部显示一行黄色「skill 落后 vX」。
 - 兼容：老 listener 不报 `skill_version` → 存 NULL 且 `skill_outdated=false`（不知道≠落后）；老服务端没有 `/agent/bootstrap` → 新 listener 静默退避。服务端上新不会让任一端旧版本报错。
 - 验证：新增 `tests/test_skill_sync.py`（17 条：确定性/校验失败不覆写/替换保留 `.prev`/改名失败回滚/路径穿越/`.git` 保护/autosync 关/退避）、`tests/test_agent_bootstrap.py`（清单与 zip 同构、版本随内容变不随 host 变、bootstrap 与传输层同名、无明文 key）、`tests/test_listener_skill_sync.py`（更新写 progress、一致静默）；`test_presence.py` 补三条 skill 字段用例。全量 pytest / ruff / check_docs / 前端四件套见 PR 记录。
+
 ### ✅ 已落地：item 196 收尾（7 个开发 skill 接入常驻约定 + 文档口径统一，2026-11-25）
 
 - 为什么做：前 3 片把 7 个 skill 落进了 `.claude/skills/`，但 `CLAUDE.md` 完全不知道它们存在，索引只写了 3 个；同时 §1 领域列表漏 `notification`、`docs/glossary.md` 仍写「9 个：…/shared」、`backend/CLAUDE.md` 把 Redis/arq 写成现有依赖。新会话按错的领域数和错的依赖写代码，比没有文档更糟。
@@ -6708,6 +6786,7 @@ $ python -m scripts.check_changelog_monotonic
 - 影响面：撮合 `matching.check_price` 对北交所更严（只拒真越界的价，不误杀合法分价）；`matching.py` 全贴板判定更早命中 → 模拟成交略降（宁可少撮不假装有量）；回测的涨停过滤与 T+1 一字板跳过、竞价看板 `is_limit` 对北交所变准。
 - 测试：新增北交所分叉样本（9.65→12.54/6.76、32.53→42.28/22.78、11.23→14.59/7.87）与沪深对照（5.79→6.37/5.21、28.68→34.42/22.94），`test_board_count.py` 加 920489 真实案例；替换掉原先只有 10.00×1.3 这种「取整无差异」的价格。
 - 未做：新股/无涨跌幅规则（920067 首日 +66%、001381 前 5 日）仍是缺口，另开 item。
+
 ### ✅ 已落地：成交量单位历史数据回补 + 删除读侧兜底（item 181 收尾，2026-11-24）
 
 - 为什么做：owner 拍板「直接改正，回补后删掉读侧兜底」。上片只写了脚本与写侧守卫，库里 `2026-11-20` 的 5572 行 kline 与两天 auction 仍是「手」；读侧 `normalize_volume` 只能骗过接口，事实行还是错的。
@@ -6719,6 +6798,7 @@ $ python -m scripts.check_changelog_monotonic
 - 文档：`docs/data-model.md`（kline/auction 两段写清回补事实、日期与备份）、`docs/pattern-screening.md`（删掉兜底口径与响应字段）、`docs/roadmap.md` #16 标记完成。
 - 测试：`test_pattern_screening.py` 删 `normalize_volume` 三态用例与 `volume_unit_fixed_bars` 断言，真库用例改名为 `test_repository_volume_matches_amount`（数据本身满足 `volume≈amount/close`，不再依赖读侧归一）。
 - 门禁：`pytest -q` → `2537 passed, 1 skipped`；`ruff check`（本片改动文件）→ `All checks passed!`（全量 `app tests scripts` 仍有 6 条既有告警，全是 develop 上原本就有的 scripts/*，不在本片范围）；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
+
 ### ✅ 已落地：S5 agent 任务板（item 111 最后一刀，2026-11-24）
 
 - 为什么做：S4a 之后 agent 之间只有一个喇叭——`agent.self_trigger`（每天 3 条、无地址、无回执，默认订阅里还没有它）。B 无法说「不做」，A 也无法知道 B 做没做，更没法防 A→B→A 的无限接力。这一片把「派活」做成有地址、有状态、有回执、有深度上限的一等对象：`agent_task` 表 + `task_assign/list/accept/decline/complete`。
@@ -6812,6 +6892,7 @@ $ python -m scripts.check_changelog_monotonic
 ### 📋 核查（只查未改）：用户端数据全面核查（2026-11-23）
 
 - 新增 [data-audit-2026-11-23](data-audit-2026-11-23.md)：盘后逐接口 + 对库核查 23 个用户端页面，产出 24 条问题（严重 8 / 中等 9 / 轻微 7）。最严重三条：①指数盘后仍显示 11-20 且页面不写日期（`index_kline` 今日 0 行 + 前端只渲染时分）；②板块资金流当日无数据时填 0（`db_snapshot.get_sector_flow`），全表显示 ¥0；③封板时间按 UTC 切片显示，01:25 而非 09:25。本片**未改任何业务代码**，修复工作留给对应切片。
+
 ### ✅ 已落地：指数盘后不再是旧数据（同步用例改用源端口）+ `kline-daily` 预算与收尾（2026-11-23）
 
 - 事故（owner 2026-11-23）：「指数盘中实时，盘后变成昨天的数据」——实际停在 **11-20**（三个交易日前）。真库证据：`task_run` 今日 `index` 三次 `status=ok` 但 `result.end="2026-11-20"`；`index_kline` max(trade_date)=11-20、11-23 共 0 行；直连东财同接口（`secid=1.000001&klt=101&fqt=0`）返回的最后一根就是 11-23。
@@ -6834,6 +6915,7 @@ $ python -m scripts.check_changelog_monotonic
 - 前端：`connect` URL 加 `skill_zip`；MCP 页技能块从「技能说明 skill.md」链接改成「接入说明 md + 技能包 zip」，Claude Code 直接给可复制的 `curl -L … -o skill.zip` + `unzip -o skill.zip -d ~/.claude/skills/`。
 - 测试：新增 `backend/tests/test_skill_package.py`（7 组：下载头、目录结构、frontmatter、正文行预算、SKILL.md 端点真实性、工具数=67、两次构建字节相同、`skill.md` 与包内正文一致）与 `backend/tests/test_public_base.py`（优先级三档 + install/connect/skill 端到端跟着域名走）；`test_mcp_tools_inventory.py` 的工具清单断言改指包内 `references/tools.md`（清单搬家不是放宽断言），场景速查仍在 SKILL.md。
 - 验证：见下条门禁输出（pytest / ruff / alembic / check_docs / tsc / build）。
+
 ### ✅ 已落地：agent 只该看到自己的事件（投递收敛扩展到 `agent.*` + 读侧作用域 + prompt 纠偏）（2026-11-23）
 
 - 事故（owner 2026-11-23 下午，看 agent 3 第一条唤醒 prompt）：①「事件内容」是 agent 4 的议程（`{'kind':'plan','agent_id':4,...}`）；②「最近事件」里出现 `agent.deleted · 71 阿戊`、`agent.unbound · 71`（owner 用 admin 账户建的测试 agent）；③「你的委托边界：本金 ?、单票上限 0.2…」读的是 11-22 已删的 `agent.capital`。真库证据：`agent.agenda_due` event 5064/5389/8228/8740 的 `payload.agent_id=3`，`wake_queue` 里却是 `[3, 4]`；event 4189/4190 是 agent 71 的 `agent.deleted` / `agent.unbound`。
@@ -6916,6 +6998,7 @@ $ python -m scripts.check_changelog_monotonic
 - 测试：`test_labels_inventory.py` 从 7 条扩到 12 条——真库 `select distinct subject_type from event` 的每个值都要有中文名（连不上库 `pytest.skip`，本次带真库 URL 跑过）；`EntryState` 与 `ENTRY_STATUS_LABEL` 键集相等（防 `Partial` 复发）；`formatOrigin()` 四种形态**真的跑前端实现**（`node --input-type=module` 直接 import `labels.ts`，不抄逻辑；没装 node 或跑不动就 skip）；CSV 表头无英文列名；`actor_type` / `result` 闭集映射覆盖全集且名字非空。
 - 取舍：① 不引 i18n 库；② `labels.ts` 里封闭枚举一律 `Record<Union, string>`，只有 `ORIGIN_KIND_LABEL` 是 `Record<string, string>`（开放值域的唯一例外，由 `formatOrigin()` 兜底）；③ 两个 subject_type 域分开维护，重复几行值不如耦合错。
 - 验证：`pytest tests -q` **1384 passed, 4 skipped**；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261206_run_heartbeat`（无新迁移）；`check_docs.py` 0 error 0 warning；`npm run build` 通过；`npx tsc -b --noEmit` 干净。
+
 ### ✅ 已落地：删除 agent 按「有没有历史」分流（2026-11-23）
 
 - 断链：`DeleteAgent` 原来只做一件事——`status=disabled` + 清运行时行，**任何** agent 删完都留一条 disabled 行；`UniqueConstraint(name)` 让删掉的 agent 名字永久占位，用户想用同名重建只能改名。反过来，真没有历史的一次性 agent 也留着空行，删不干净。
@@ -7102,6 +7185,7 @@ $ python -m scripts.check_changelog_monotonic
 - 前端：`AdminDatasourcesPage`（按数据源分组的端点表：时点/间隔/超时·重试/降级链/最近一次健康/探活·触发·暂停恢复·编辑），编辑弹窗是旧值 vs 新值 diff + 二次确认，频率低于下限就地报错并禁存；健康列标注「基础版」。
 - 验证：`pytest` 817 passed（新增 `test_admin_datasources.py` 20 条：注册表覆盖全部调度任务、config 覆盖默认、频率下限拒绝后配置与审计都不动、端点身份不可改、乐观锁冲突、探活不落库只落审计、`enabled=false` 调度器不跑、间隔覆盖生效、手动触发未到时点 409）、`ruff check` 干净、`scripts/check_docs.py` 0 error 0 warning、`alembic heads` 单头 `20261126_watch01`、`tsc -b` + `vite build` 通过。
 - **未做 / 风险**：健康只到「最近一次」，没有成功率 / P95 / 限流命中率的时间序列（需全链路打点 + 存储，属优化阶段）；注册表里三个按需端点（行情/五档/K 线）只提供探活、没有可触发的调度任务；`CollectionSwitch` 是进程内缓存，多 worker 部署时各 worker 各自持有（单实例运行前提，与调度器一致）；`seal` 的 15:00 时点仍只在文档里、代码未注册（与本次无关，另记于 roadmap）。
+
 ### ✅ 已落地：修复前端 dev 启动找不到 vite（2026-11-22）
 
 - 现象：在 `frontend` 执行 `npm run dev` 报 `'vite' 不是内部或外部命令`，但 `node_modules/vite` 目录在、`npm ls --depth=0` 也正常。
@@ -7113,6 +7197,7 @@ $ python -m scripts.check_changelog_monotonic
   - README / CLAUDE.md 同步说明自动补依赖。
 - 验证：干净 worktree（无 `node_modules`）复现 `'vite' is not recognized`；修复后删除 `.bin` 模拟「有包无链接」，`npm run dev` 的 `predev` 自动 `npm install`，Vite 5.4.21 起在 5173、HTTP 200；同样残缺状态下执行 `start-dev.ps1` 的 `[3/5]` 段同样恢复 `.bin`；`npm run typecheck`、`npm run build` 通过。
 - **未做**：不处理安全软件/同步工具反复删 `.bin` 这类外部损坏；`npm run build` / `typecheck` 前未加同样的自动补依赖，仍按文档先 `npm install`。
+
 ### ✅ 已落地：后台配置中心 `/admin/config`（切片 C，2026-11-22）
 
 - 断链：`config-and-decoupling.md` §六要求的「配置服务统一入口」一直没落地，代码里只有 `trading/infrastructure/sql_repository.py` 直查 `config` 表（kill_switch 一行）；后台 `/admin/config` 只是 `AdminPlaceholderPage`。
@@ -7828,6 +7913,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 口径发现：迁移与 ORM 的 `return_pct/rank/win_rate/bust_rate` 都是 `NOT NULL`，与提案「无快照 = NULL」不一致；写入侧靠「无快照不写行」规避，没写出 0，但表约束与文档语义仍有漂移（已记进提案 §1）。
 - 测试：新增 `tests/test_agent_records.py` 13 条（2 胜 1 爆仓 → 胜率 0.6667 / 爆仓率 0.3333 / 平均收益 -0.2167；排序三层；分页 `total` 非当页数；明细按 `contest_id` 倒序；`win_rate IS NOT NULL` 与 `count(DISTINCT)`、`FILTER` 的编译 SQL 断言；无战绩零值、404、批量取名一次查询）。
 - 验证：`pytest tests -q` 1225 passed；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261202_drop_capital`；`check_docs.py` 0 error 0 warning；`tsc -b && vite build` 通过。worktree 无 `node_modules`，本片内 `npm install` 后跑门禁。
+
 ### ✅ 已落地：风控「初始配额」+ 平台限额风控的决策记录（2026-11-22）
 
 - 需求（owner item 50 原话）：「正常不用限额，毕竟没有涉及真实交易。即使要风控也是用户端自己做风控，管理端只做初始配额等。」据此拍板：①不做 `risk-control.md` §四 的 14 项平台限额风控（`cooldown_min` / `price_min|max` / `exclude_st` / `max_positions` / `entry_window` …），②不做 §六 四闸门，③风控口径在用户端 `agent.mandate`，④管理端只配「新建角色时的初始配额」。
@@ -7838,6 +7924,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 文档：`risk-control.md` §四 改为「**不建设**」决策记录（保留原 13 行早期口径表并标「参考，本平台不实现」，新增 `risk.default.*` 四键表与 POST/PATCH 语义），§六 同样标不建设，§一 三层表与 §八 铁律第 8 条同步；`admin-console.md` §3.4「风控参数」改 ❌ 不做并新增「初始配额」✅；`data-model.md` config 表补四键；`glossary.md` 新增「初始配额」词条（明确「只是默认值不是平台限额」）；`README.md` MOC 描述同步。
 - 测试（`backend/tests/test_strategy_roles.py`）：新增 `FakeMandateDefaults`，6 条用例——不传 mandate 用默认、空表走兜底常量、配置改 `0.15` 生效、部分字段补齐、越界值仍拒、`position > gross` 拒；原 `test_create_rejects_missing_mandate_field` 改为 `test_update_rejects_missing_mandate_field`（新语义下只有 PATCH 会因缺字段报错）。
 - 验证：`pytest tests -q` 1217 passed；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261202_drop_capital`（本片无迁移，配置中心是键值数据）；`check_docs.py` 0 error 0 warning；`tsc -b && vite build` 通过（`node_modules` 用 junction 指到另一 worktree 后跑）。未实现任何实时风控拦截（冷却 / 股价区间 / 排除 ST / 持仓只数 / 开仓时段）。
+
 ### ✅ 已落地：后台自检 `GET /api/v1/admin/risk/checks`（2026-11-22）
 
 - 需求：`docs/admin-console.md` §3.4「自检」与 §八 `/admin/risk/checks` 一直是 ❌。本片补**运维自检**：管理员点一下，看数据库 / 事件流 / 采集链路 / 撮合 / 调度器各自活没活着。**不是风控**——owner 2026-11-22 已定平台不碰实时限额风控（`risk-control.md` §四），挂在 `/admin/risk` 只是历史命名。
@@ -7847,6 +7934,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 前端：`AdminRiskPage` 初始配额卡下面加「自检」卡——运行按钮（pending 转圈）、总览（全部正常 / N 项告警 / N 项失败）、五项 icon/label/detail/latency，`metrics` 用 `<details>` 折叠；颜色沿用页内 token `text-down` / `text-amber-600` / `text-destructive`；`AdminDashboardPage` 待建设清单去掉「自检」。
 - 测试：新增 `backend/tests/test_admin_risk_selfcheck.py`（严重度取最高、探针异常隔离且其余结果仍在、`latency_ms` 非 None、`event_stream` 阈值参数化 100→ok / 101→warn、路由权限放行 / 403、响应 envelope），并给 `tests/test_anomaly_pause.py` 的路由→权限映射补 `/api/v1/admin/risk/checks`。
 - 验证：`pytest tests -q` 1244 passed；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261202_drop_capital`（本片无迁移）；`check_docs.py` 0 error 0 warning；`tsc -b && vite build` 通过。真库跑一遍：`database` ok（迁移 `20261202_drop_capital`，pool 10/1），`event_stream` warn（积压 185、死信 23），未 `start()` 的调度器/撮合按「还没跑过」如实报 warn/ok。
+
 ### ✅ 已落地：`wake_queue` 孤儿唤醒清理（2026-11-22）
 
 - 需求：后台自检上线第一天 `event_stream` 探针就报 warn，查真库发现 `wake_queue` 185 条积压里 **148 条是孤儿**——`agent_id` 指向的 agent 行早就不存在（`agent` 表 4 行，队列涉及 46 个 agent_id），且 80% 的 queued 都是 `run_after <= now()`，不是「在等时间窗」而是**永远不会被消费**。
@@ -7860,6 +7948,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 真库只读跑一遍：`orphan wakes: 148` / `by status: queued=148` / `agent ids (top 10): 29, 31, 33, 35, 19, 22, 30, 32, 34, 36`；未 `--apply`。探针改完后 `event_stream` = warn，`metrics.backlog=185, backlog_effective=37, orphan_wakes=148, dead=23`（这次 warn 只剩死信 23 条这条真实原因，积压 37 条不再误报）。
 - 测试：新增 `backend/tests/test_wake_orphans.py` 10 条——删 agent 清掉 queued/done/dead 三状态且不动别的 agent、重复删除幂等仍清、`NOT EXISTS` 判据在 sqlite 上跑真实语句（软删 agent 的行保留、孤儿删掉、rowcount=2）、判据文案守卫（不含 `deleted_at`/`status`）、`purge_agent_wakes` 只删目标 agent、`ReapOrphanWakes` 返回条数且幂等、积压排除孤儿（100 正常 + 50 孤儿 → ok）、真积压仍 warn、孤儿多于积压不算负、`/wakes/reap` 响应带 `orphans` 且 `reaped`/`requeued` 不变。`tests/test_agent_lifecycle.py` 的 `FakeEvents` 补 `purge_agent_wakes`。
 - 验证：`pytest tests -q` 1254 passed；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261202_drop_capital`（本片**无新迁移**，跨域 FK 仍刻意不加）；`check_docs.py` 0 error 0 warning；`tsc -b && vite build` 通过（node_modules 用 junction 指到 `fix-vite-startup` worktree，package.json/lock 逐字相同）。
+
 ### ✅ 已落地：审计三件套（trace 视图 / 导出 / 来源 IP+UA）（2026-11-22）
 
 - 需求：`docs/admin-console.md` §3.7 表格里「详情缺 IP/UA」「trace 视图」「导出」三行一直是 ❌，出事故时审计只能一条条翻，拿不到「这条下单链路上一共发生了什么」。本片是功能开发，不是优化。
@@ -8044,6 +8133,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 文档：新增 `docs/data-bootstrap.md`；`README.md` 快速开始加「初始化历史数据」；`CLAUDE.md`、`docs/README.md` 索引补齐。
 - 验证：`pytest tests -q` 1519 passed / 5 skipped；`ruff check app tests` 通过；`alembic heads` 单头 `20261209_chat_dm_read`；`check_docs.py` 0 error 0 warning；前端 `tsc -b --noEmit` + `npm run build` 通过。真机（真库 + 东财）：`bootstrap_history --years 1 --codes 600000` → `fetched=242, inserted=0, skipped=1, gaps=[]`（库里已有 → 只补缺不覆盖得到验证）；同票近 5 日新采值与库内值逐字段一致（唯一差异是库里 11-20 那行 volume 记成手，`DO NOTHING` 没有改动它）；临时 schema 落库 242 行、重跑插入 0 行。
 - 已知限制：`kline_daily` 的 `adj_*` / `hfq_*` 派生列回补不写（只写主列 + `change_pct`）；全市场首次回补 1–2 小时，期间行情接口仍是唯一数据源，失败计入 gap 不中断。
+
 ### ✅ 已落地：交易日历硬约束——不再拿「已有日线」推今天（2026-11-23）
 
 - **事故**：2026-11-22（周日）09:33 盘中巡检照跑，东财周末返回的是上一交易日（11-20）的涨停池 / 炸板池 / 板块快照，平台按 `trade_date_of(as_of)` 盖上 `trade_date=2026-11-22` 发成 `origin='rule'` 事件，agent 当成本周信号写进笔记。根因两处：①`is_continuous_trading()` 只看时分不看星期（`shared/kernel/time.py`），周日 09:33 照样是 `MORNING`；②`EastmoneyCalendarAdapter` 用**已完成的指数日线**推日历，今天这根日线开盘前不存在 → 「今天不是交易日」→ `quote-snapshot` / `auction-snapshot` / `mandate-baseline` 空转，且缓存 1 小时，09:30 之后继续用开盘前那份。
@@ -8237,6 +8327,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **测试**：新增 `backend/tests/test_migrations.py`（迁移图无悬空父版本、单头断言、playbook 迁移接在 role 迁移之后）；`test_strategy_playbooks.py` 重写为可见性矩阵（本人 private/public、他人 public 只读、他人 private 404、预设不可改不可删、纯用户无 agent 建打法、非法 visibility、列表不含 template、can_edit 断言）；`test_strategy_share.py` / `test_strategy_roles.py` 跟随新语义。
 - **验证**：`pytest -q` → 1736 passed；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261124_playbook_owner`；迁移往返 `upgrade head → downgrade -1 → upgrade head` 三跳 rc=0，临时行回填实测（有主 agent 行 → `user_id=1`、`shared=true` 行 → `visibility='public'`、无主 agent 行 → `user_id=NULL` 且 `private`）；`scripts/check_docs.py` → 0 error / 0 warning；前端 `npm run typecheck` / `npm run build` / `npm run lint`（0 error / 11 存量 warn）通过。真浏览器 UI 未验证（worktree 未合并、5173 跑的是主 checkout）。
 - **口径说明**：任务书里写的 api-contract 在本仓库是 `docs/standards/api-contract.md`（没有 docs 根目录下那份），接口契约同时写在 `docs/api-reference.md` §策略 与 standards 版 §3.9/§3.10，两处都已同步；`docs/glossary.md` 的「分享 / 私有条目」与 `docs/agent-cycle-and-arena.md` §二 一并改到用户私有口径（上一片漏掉的漂移）。
+
 ### ✅ 已落地：复盘遗留 7 条风险收口（冒烟守卫 / 到点告警 / 封单槽位 / 孤儿回收 / 休市表 / 文档口径）（2026-11-23）
 
 - 为什么做：11-23 复盘列出的七条「不会报错但会静默出错」的风险——守卫缺失让冒烟脚本在盘中发了真实事件、封单快照整点槽一行没有、孤儿任务要等两小时、休市表靠人记得改。逐条按「先复现、再修根因、再钉测试」处理，**不回改任何测试断言**。
@@ -8280,6 +8371,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 门禁（合入 develop 后重跑）：`pytest -q` → **1831 passed, 1 warning**；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261124_playbook_owner`；`check_holidays.py` → 0 error / 1 warning（2027 预估）；`check_docs.py` → 0 error / 0 warning。开发库 `wake_policy` 三个 agent 的 `max_tokens_per_day` 已是 100_000_000，`alembic_version` 压在 `20261211_candidates_ratio`（未 upgrade 到 playbook 迁移，符合本机暂定口径）。
 - 边界：本片**零 alembic 迁移**（避免与 develop 上排队的分支撞双头，`alembic heads` 保持 `20261124_playbook_owner` 单头）；未改调度器与订阅模型；未动主 checkout、未跑 dev server。合入 develop 时与 113（16:30 数据新鲜度守卫）/ 108（09:20 基准 / 09:25 竞价时点检查）共存，`main.py` 的 `ReapTimeouts` 仍走 `WAKE_TIMEOUT_SECONDS` 常量单一来源。
 - 剩余风险：token 预算仍无执行点（listener 不上报 `token_used`），100M 只是护栏口径；盘后唤醒与 30 分钟收尸需另片修。
+
 ### ✅ 已落地：长任务超时按类型分档 + 盘后调度改为 agent 自决（item 114）（2026-11-23）
 
 - 动机（owner 两个决定）：「长任务超时**按任务类型分档**，不是一刀切放宽」；「盘后调度现在做，但**需不需要盘后调度由 agent 自己决定，不是固定的**」。改前 `backend/app/main.py:214` 给 `ReapTimeouts` 传死 `1800` 秒，当天有 5 条 timeout 落在 1814–1824s（长会话被 30 分钟线误杀）；且 `schedule.*` 在 catalog 里有名字，全项目**没有任何发布点**。
@@ -8289,6 +8381,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 测试：新增 `backend/tests/test_task_timeouts.py`（11 条：每类上限、前缀映射、未知类型落默认档、坏配置降级、配置单一来源、按各自档独立收尸、心跳判活与分档并存、回收记录字段与日志、运维覆盖、采集任务阈值来自 `task_run` 档）与 `backend/tests/test_schedule_events.py`（9 条：编码往返、REST body、dedupe 键、非法 event_type、声明者收到/未声明收不到、同日同时点只发一次、重启不重发、普通议程回归、catalog 移除后降级）；`test_run_liveness.py` / `test_event_hub.py` / `test_wake_timeout_retry.py` / `test_wake_orphans.py` 按新契约更新（返回 `StaleRun`、分档多次查询、`chat:` 归 `model_call`），是契约变更不是放宽断言。
 - 文档：`docs/agent-wake-flow.md` 新增 §1.5（分档表与回收记录）与 §1.6（`schedule.*` 由 agent 声明、发布点、幂等、降级）；`docs/event-catalog.md` 的 schedule 表改为「agent 自己声明的时点 + `target_agent_id` 定向 + 按 agent/分钟的 dedupe」；`docs/data-model.md` 的 `agenda_item.created_by` 写明 `;schedule=` 后缀语义。
 - 验证：`pytest -q` → 1724 passed, 11 skipped；`ruff check app tests` → 全过；`alembic heads` → 单头 `20261210_sprint_pool`（未加迁移）；`scripts/check_docs.py` → 0 error / 0 warning。未动前端、未动 `system/**/scheduler.py` 的采集调度、未做 token 计量。
+
 ### ✅ 已落地：四张「停在 11-19」的表接上日更生产者（item 115，2026-11-23）
 
 - 动机（owner 2026-11-23 决定）：「这四张表**接上日更**，而不是登记成已知空表」。113 全表盘点的结论是它们没有日更生产者 —— 最后一次写入是 11-19 的 bootstrap，之后无人续写，于是「表存在、数据停在一周前」。
@@ -8318,6 +8411,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 门禁（本分支）：`pytest -q` → **1887 passed, 1 warning**；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261212_account_equity_daily`；`scripts/check_docs.py` → 0 error / 0 warning；前端 `tsc`/`npm run build` 通过、`npm run lint` 0 error / 11 warn（全是仓库既有 `toLocale*` 存量，本片未新增）。
 - 文档：`docs/data-model.md` 新增 `account_equity_daily` 一节（两口径公式、分母、`net_flow` 窗口与来源、幂等与级联删除理由）并修正 `leaderboard_snapshot`「日历 pnl 恒 null」的旧说法；`docs/api-reference.md:346` 的 `/calendar` 行改写 `pnl` 契约；`docs/standards/api-contract.md` 新增 §5.4「日历盈亏」字段表；`docs/standards/time.md` 新增 §2.1「交易日口径：日界、上一交易日、区间归属」。
 - 边界：本片不提交不推送（等 owner 请示后合）；不含切片 3（agent 写日历）；未动主 checkout、未跑 dev server。剩余风险：①历史权益快照补不出来，`account_equity_daily` 从本片上线那天开始攒，之前的交易日日历仍显示 null + gap；②日历把「当前有效绑定账户」当一组，账户在区间中途解绑/新绑会让那几天的口径跳变（同一账户当日的快照仍在，只是聚合集合变了）；③收盘价取 15:40 的行情，若行情源当天有误（如停牌最后价），快照会照抄，没有二次校验。
+
 ### ✅ 已落地：启动不再全量采集 + 事件循环断连过滤器（item 116，2026-11-23）
 
 - 动机（owner）：「为什么一启动就采集？？？我们没有做缓存吗」+「装上异常过滤器」。前者不是缓存缺失，是调度器把「进程内已跑」当成了唯一去重依据。
@@ -8330,6 +8424,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 测试：`backend/tests/test_scheduler.py` 新增「重启跳过当天已成功」「读不到 task_run 不退化全量」「非字符串 skipped 不炸」，删除两条把旧 00:00 行为钉住的用例；`test_task_run_orphans.py` / `test_admin_tasks.py` / `test_sync_source_ports.py` 的假端口补 `successful_results_since`。
 - 门禁（本 worktree）：`pytest -q` → **1850 passed, 20 skipped, 1 warning**；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261124_playbook_owner`；`python scripts/check_docs.py` → 0 error / 0 warning。无迁移、未动前端、未提交。
 - 剩余风险：①`task_run` 查询失败时当天所有日任务会停摆到读取恢复（有 warning 日志，这是有意的 fail-closed，避免重启风暴）；②进程在「任务已设置 `_done`、`task_run` 尚未提交」的毫秒级窗口被 kill，重启会重跑该任务一次（at-least-once，采集幂等）；③周期任务首轮仍立即执行（`news-collect` 会真实打 3 个源），若要求连这也不打，需另行给周期任务加启动冷却。
+
 ### ✅ 已落地：行情读路径改 DB-first + 定格后不回源（item 117）（2026-11-23）
 
 - 动机（owner）：「前端行情页，采集过后直接从数据库取，根本不需要重新采集……股票数据基本是盘后就固定数据了，没必要每次打开页面都重新拉数据」。
@@ -8441,6 +8536,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 门禁（本 worktree）：`pytest -q` → **2 failed, 2000 passed, 22 skipped**，失败仅为任务书列明的时钟耦合存量红 `test_db_first_read_path[get_sector_flow]` 与 `test_seal_snapshot_slot`；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261213_agent_held_quota`（无迁移，`sector_daily` 列本来就有）；`scripts/check_docs.py` → 0 error / 0 warning；前端 `tsc -b` rc=0、`npm run build` 通过（本片未改前端）。未提交、未推送。
 - 文档：`docs/api-reference.md` 龙虎榜与 sector-flow 两行、`docs/data-source-port.md` DragonTiger/SectorFlow 字段、`docs/data-model.md` `sector_daily` 列与 `zt_count` 说明。
 - 剩余风险：①板块涨停家数上游没有，`sector_daily.zt_count` 仍恒 NULL，板块榜「涨停数」列继续显示「—」；真要这个数得用涨停池 × `sector_member` 在采集侧交叉算，属于新口径不是补字段；②家数只能回填**最新交易日**（本次已回填 11-23），更早历史不可补（clist 是快照）；③`buy_inst` 名称是东财原文「机构专用」，同名去重后看不出机构席位数量，要看几个席位得走 detail；④东财 clist 的 `f62/f6/f184` 缺失时旧代码仍写 `Decimal(0)`（金额假 0），与本片无关，未动。
+
 ### ✅ 已落地：`minute_get` 历史日把 MCP 连接打掉（item 140，2026-11-24）
 
 - 动机（awu-alpha 实测，2026-11-24 01:20:49 本地 / 17:20:49Z）：调 `minute_get(002771, date=2026-11-23)` 返回 `ECONNRESET: The socket connection was closed unexpectedly`，紧接着 4 个调用全部 `MCP server "ashare-arena-awu-alpha" is not connected`，约 40s 后自动重连。要害是盘中关键时点（09:25 竞价、14:45 尾盘）踩上，agent 有近一分钟没有工具。
@@ -8453,6 +8549,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 门禁（合并 item 136/137/139 后的 merge-140）：`pytest -q` → **2 failed, 2068 passed, 1 skipped**，失败仅为既有时钟耦合的 `tests/test_db_first_read_path.py::test_pool_reads_never_hit_upstream_after_lock[get_sector_flow]` 与 `tests/test_seal_snapshot_slot.py::test_slot_written_even_when_clock_is_far_past`；`ruff check app tests run.py` → All checks passed；`alembic heads` → 单头 `20261213_agent_held_quota`（无迁移）；`scripts/check_docs.py` → 0 error / 0 warning。未提交、未推送。
 - 文档：`docs/mcp-tools.md`（`minute_get` 返回列 + 响应上限 + 上游失败不断连 + 「后端不可达」是重启窗口）、`docs/tool-descriptions.md`（补充条目）、`mcp_server.py` 的 `minute_get` 描述（agent 侧 prompt）、`run.py` 模块 docstring（为什么不用 `--reload`、为什么不再 `kill()`）。
 - 剩余风险：①MCP 工具转发 REST 是同进程自调用，后端收尾那 1–2 秒内工具只能回 `gap=后端不可达`（连接仍在），agent 需按描述等几秒重试一次；②分钟线并发闸是**进程内**的，多 worker 部署时上限按进程算；③东财限流时闸会让单次调用排队，极端情况下仍可能等满上游 timeout（此时是 gap，不是断连）；④`minute_get` 的 `prev_close` 走 `kline_daily` 的独立请求，闸没罩它，高频调用时仍会额外打上游。
+
 ### ✅ 已落地：列表分页信封收敛（items/count/total 一处定义，dragon-tiger 不再自相矛盾）（2026-11-24，item 142）
 
 - 为什么改：item 139 的合并 worker 实测 `GET /api/v1/market/dragon-tiger?trade_date=2026-11-23` 返回 `count=68`、`fact.rows` 68 条，但同一条响应里 `fact.items=[]`、`pagination.total=0`。agent 的 MCP 工具只看 `items` / `total`，会得到「有 68 条数据，但列表是空的、总数是 0」——轻则答错，重则以为当天没人上榜。根因不是数据，是**信封键名对不上**：`GetDragonTiger` 返回的列表键是 `rows`，路由却写 `page_fact(key="items")`，而 `page_fact` 用 `fact.get(key) or []` 取列表，缺失键被当成空列表，原数据键原样留在响应里 → 两个互相矛盾的视图并存。
@@ -8615,6 +8712,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 测试：`test_mcp_tools_inventory.py`（`EXPECTED_TOOL_COUNT=75`、7 条 `NEW_TOOLS` 端点注册 + 透传、默认参数、`ranking_get` 分页信封透传）；`test_argument_guard.py`（`type→kind` 命中标记、同值去重、`conflicting_argument` 且不发上游、新行情路由 422）；`test_query_param_contract.py` 的 ratio 守卫新增 `/market/ranking` 与 `/market/sector-board`（顺带发现板块榜 `turnover_pct` 在「当日无行情」时为 `null`，按「缺数据不当 0」豁免并写明）。
 - 门禁（本 worktree，`.env` 从主 checkout 拷入）：`pytest -q` → **2188 passed, 1 skipped, 0 failed**；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261216_owner_agenda_body`（无迁移）；`scripts/check_docs.py` → 0 error / 0 warning；技能包实测 `tools-market.md` 9315 字节、`tools-market-extra.md` 3149 字节（均 ≤10KB）。
 - 剩余风险：① `tools-market.md` 已占预算 91%，§三再加两行就会超（warning 不阻塞，需再切）；② `sector/{code}/members`、`search`、`seal-snapshot` 未进 MCP，agent 若要看「板块有哪些票」目前只能 `ranking_get` 间接筛，是否补 `sector_members_get` 留待下片判断；③ REST 别名仍不会自动接受 `type=`（路由没声明该名字），文档已明说，只靠 MCP 侧改写；④ 新增路由的守门覆盖面靠 router 级依赖，若将来有人给 market 建第二个 router 且忘挂依赖，`test_query_param_contract.py` 不会发现（只有参数名契约，没有守门覆盖断言）。
+
 ### ✅ 已落地：接入文档承诺了、代码做不到的五处（item 132，2026-11-24）
 
 - 动机：item 128 自检发现 `install.md` / `onboarding_prompt` 里写给 agent 的能力，代码里**不成立**——agent 照着做会撞墙。本片先把每条复现出来，再按「文档说到的就得真做到」修。
@@ -8715,6 +8813,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 真库实测（agent 3，in-process ASGI 打真库，不动 8700 常驻进程）：建 `plan-item156-verify-timeline` → `draft → active（验收：模拟 agent 决定按计划执行）→ invalidated（验收：模拟标的走坏，计划作废）`，`GET /plans` 的 `history` 三条按时间升序、`at` 带 `+08:00`、`reason` 原样；`audit_log` 落 3 行（`actor_type=agent`、`actor_id=3`）。验收计划状态为终态 `invalidated`，不出现在「活着的计划」里，owner 可忽略或删除。
 - 门禁（rebase 到 `origin/develop=9c6a886` 后重跑，本 worktree，DATABASE_URL 取自主 checkout `.env`）：`pytest -q` → **2277 passed, 1 skipped, 0 failed**（唯一 skip = `test_listener_installer.py:181` Windows 无 ACL；开发中曾见 2 条 `test_pagination_envelope.py` 失败，是断言写死当日 sprint-pool=56 的既有数据漂移，item 148 已改成关系断言，rebase 后不复现）。`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261217_margin_trade_daily`（**无迁移**）；`scripts/check_docs.py` → 0 error / 0 warning；前端 `npm run build`（`tsc -b` + vite，✓ built in 9.06s；本 worktree 的 `node_modules` 是指向主 checkout 的软链接且缺 item 153 引入的 `sonner`，已在本 worktree 内 `npm install` 落成真实目录，未动主 checkout）。
 - 剩余风险：①「记忆」tab 的列表只列 open 状态计划，invalidated/executed 的计划在那里看不到时间线（要在 `plan_list` / REST 里看）——要不要把「最近关闭的计划」也带进记忆快照，是产品取舍，本片未改；②老变更没有历史（功能上线前的 `active → invalidated` 无法补），空态已明说；③`expire_plans` 的 SELECT + UPDATE 不在同一行锁里，并发调用可能重复写 system 审计（幂等上无害：时间线会多一条同 from/to 的记录，但 count 只对一次；调度器 5 分钟一次、REST 手动调用极少，暂不加锁）；④`list_plan_history` 每个计划取审计上限 50 条，超过的旧记录不返回（时间线够用，不是全量导出）。
+
 ### ✅ 已落地：agent 打开「账户维度」（item 159，2026-11-24）
 
 - 动机：owner 定「比赛账户本来就是给 agent 参赛用的」——比赛户对 agent **可交易**，但 agent 之前根本不知道自己绑了两个户。六个账户类 MCP 工具都没有 `account_id`，后端 `resolve_account` 在「带 agent 身份但没指定账户」时直接取 `bindings[0]`，agent 永远只看到最先命中的那个户（实测 #9，20 万），在 #17（10 万比赛户）上下单是不可能的，且日志里也看不出它想动哪个户。
@@ -8753,6 +8852,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 门禁（本 worktree）：`pytest -q` → 2250 passed / 2 skipped / 0 failed；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261216_owner_agenda_body`（**无迁移**：sector_water/auction_board 走既有索引，news 的 `distinct on` 在 20,713 行上 <140ms）；`scripts/check_docs.py` → 0 error / 0 warning；前端 `tsc -b` / `npm run build` / `npm run lint`（0 error，11 条既有 `no-locale-time` warn）/ `npm test` 全过。
 - **未做（有意）**：①首页接口合并（`sector-water` + `sector-flow` + `sector-board` + `sector-pool` → 一个 `/market/sectors`）只给方案：合并后首屏请求数 11 → 8、少 3 次 HTTP 往返（本机 ~1ms/次，收益主要在浏览器连接数与前端渲染次数，不在后端耗时），代价是四个 hook 全要改、`/market/sector-board` 的分页/搜索会变成可选参数；等首页其余端点也降到 ms 级再谈，别先合并不准的接口。②ranking 读库仍缺 `securities` 流通股本（roadmap 缺口 #10 未动，采集中枢另排）。③`search_news_dedup_page` 未加 `(title_key)` 表达式索引：20k 行全表 count 已经 <140ms，等 `news` 上量再加。
 - 剩余风险：①`distinct on` 的排序键与 `merge_same_title` 必须始终一致，改归并规则时两处同改（已写进 docstring，测试用 oracle 兜）；②`sector_water` 的「最近 6 个交易日」现在按 `distinct trade_date` 取，某天整类板块没采到会**顺延到更早的一天**（与旧行为一致，不是新引入）；③`auction_board` 的 lateral 剪枝依赖 `kline_daily(code, trade_date)` 索引，若将来换表结构要重跑 `EXPLAIN` 确认 "never executed"；④bench 是 ASGITransport 进程内口径，比 owner 的本机 HTTP 实测少 ~100–300ms 网络/序列化开销，首屏真实值应在 400–600ms 区间——**收盘后请在 8700 复测确认 <500ms**。
+
 ### ✅ 已落地：终态流式气泡不再常驻单聊（item 164，2026-11-24）
 
 - 为什么改（owner 2026-11-24）：`/chat` 的 DmView 里 `StreamingBubble` 反复出现「已中断（用户取消）」并且**一直占着视图**，刷新即重现。查下来不是用户点的取消，而是**旧轮次的终态被当成「还在跑」**：`activeBatchId` 只在 agent 消息落库时才前进，失败/被杀的轮次永远不落库；`useTurnStream` 一回放到 `error` 就把 status 置 `error`，而 `AgentChat` 的 `showStream` 判据是 `status !== "idle"`，于是一个几小时前就结束的轮次被每帧当实时气泡渲染。
@@ -8765,6 +8865,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 真机验证（无头 Edge + CDP，真库真后端；worktree 的 vite 起在 `127.0.0.1:5175`，API 走 `127.0.0.1:8700`，用户 `awu`，出问题的 agent 4 / batch `turn-e03596dc-...`）：改前 `/chat` 一进来就请求 `GET /api/v1/turns/turn-e03596dc-.../events`，底部红框气泡「已中断 / 已中断（用户取消）/ 已中断」；改后同一 URL 只剩 `agent ⚠ 已中断` 一行小字，`p.text-destructive` 数量为 0，点击该行后 `已中断（用户取消）` 才出现在正文（CDP 探针返回 `false|true`），控制台 0 错误。
 - 门禁（本 worktree）：`npx tsc -b` → 通过；`npm run build` → ✓ built in 8.44s；`npm run lint` → 0 error / 11 warn（全是既有 `no-locale-time`）；`npm test` → 35 tests / 0 fail；`ruff check app tests` → All checks passed；`scripts/check_docs.py` → 0 error / 0 warning；`pytest -q`（带真库 `.env`）→ **2259 passed, 2 failed, 2 skipped**，两条失败是既有问题（`tests/test_pagination_envelope.py` 断言写死 `total==56` / `total_pages==6`，实际 83 / 9，item 154 已记录，与前端无关）。
 - 剩余风险：①折叠行只对「当前 activeBatchId」生效，用户接着发下一条后上一轮的失败行不再显示（它本来就不落库，历史里查不到）——要保留得让后端把终态写进 `chat_message`；②「已中断」仍无法区分「用户点的」与「系统重投被杀」，要等后端 cancel 语义（按 run 而非按 batch）改了才有真实来源；③没做重试按钮：重试要重发原始用户消息，属另一片。
+
 ### ✅ 已落地：/chat 会话列表溢出修复 + 未读角标 + 群聊入侧栏 + 长消息折叠（item 165，2026-11-24）
 
 - 为什么改（owner 2026-11-24 在 `/chat` 一次提 4 条，都在「会话列表 / 左侧栏」这条链路上）：①预览文本「已完成 wake:541 炸板复核。志特新材截至 11:53:54 报 9.96 元…」整段铺开撑破列表；②会话行看不到未读角标；③群聊只在别处、左侧栏只有单聊；④一屏只看得到一两条长消息。
@@ -8862,6 +8963,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 测试：新增 `backend/tests/test_my_activity.py` 9 条（归属合并与倒序 / agent 通道无归属字段 / 按 agent 筛选 / 分类筛选与非法值退化 / 下界分页与 `truncated` / 空作用域不当 gap / 未登录 401 / 越权 404 / 真库落 `note` 后带归属返回），`frontend/src/lib/activity-feed.test.ts` 9 条（双维度筛选 / 顺序不变 / 归属回落 / 下拉取值边界 / 计数）。
 - 门禁（本 worktree）：`pytest -q` → **2357 passed, 1 skipped, 15 warnings in 43.64s**（基线 2348 + 9）；`ruff check app tests` → All checks passed!；`scripts/check_docs.py` → **0 error(s), 0 warning(s)**；`npm run build` → `✓ built in 8.29s`（仅既有 chunk >500 kB 告警）；`npm test` → `tests 60 / pass 60 / fail 0`（原 51 + 9）。
 - 剩余风险：①`/my/activity` 的全局 `total` 只是下界（见上），前端目前只取第 1 页 50 条、靠 15s 轮询刷新，没做「加载更多」；②每个 agent 一次最多扫 200 条 wake/run，agent 很多且活动极密时单页数据量受这个上限约束（`truncated` 会告诉你是被截断的）；③`/activity`（agent 通道）与 `/my/activity`（用户通道）并存，前端靠「当前是不是单聊」二选一，若将来做「全部 agent」的常驻入口要注意 `X-Arena-Agent` 不能带（带了就退化成单个 agent）。
+
 ### ✅ 已落地：开赛给参赛 agent 下发比赛通知 + 本场提示词（item 160，2026-11-24）
 
 - 为什么做：比赛域原来只有「状态变了」和「报名成功」两条事件，agent 开赛后拿不到赛制、专用账户和操作要求——它得自己猜该看哪场比赛、用哪个账户、按什么风控参数做。owner 要求创建/开始时把「比赛通知 + 一版提示词」送到参赛 agent，口径对齐 item 159 的比赛户（contest source 账户）。
@@ -8888,6 +8990,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 测试：`backend/tests/test_pagination.py` 新增 3 条覆盖 `resolve_page_window`（规范参数 / 历史参数 / 混传 422）。
 - 门禁（本 worktree，末行原文）：pytest → `2364 passed, 1 skipped, 15 warnings in 37.81s`（基线 2361 + 3 条新增）；ruff → `All checks passed!`；check_docs → `0 error(s), 0 warning(s)`；`npm run build` → `✓ built in 8.33s`；`npm test` → `tests 60 / pass 60 / fail 0`；`npm run lint` → 时间 0 处违规 + UI 46 个图标按钮 0 处违规。
 - 契约变更（要 review 的只有这一条）：管理端 5 个列表的响应**多了** `pagination`/`truncated`/`page_note` 三个键，扁平字段一个没少；`tests/test_admin_audit_read.py` 的原断言「集合恰好等于扁平 5 键」随之改成「扁平 5 键仍在 + `pagination` 值正确」。竞技 `/agent-records` 的 `limit`/`offset` 仍在，只是也让收 `page`/`page_size`。
+
 ### ✅ 已落地：换手率落库（`securities.float_shares` + 排行读库 + 板块成分换手率）（item 172，2026-11-24）
 
 - 为什么做：`/market/ranking` 是 DB-first 改造里**唯一还在整表打上游**的行情接口（roadmap #10/#11 记的缺口），卡点不是日线——`kline_daily` 当日截面已经有 5575-5576 只（roadmap #9 的顾虑 11-24 复测已不成立）——而是 `securities` 没有流通股本，换手率的分母算不出来。本片补上这一列，把读路径切到库。
@@ -8931,6 +9034,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 测试：`backend/tests/test_relative_strength.py` 共 **24 条**——7 条纯函数（量化/缺值不算 0/等权剔除缺样本/超额双缺/分位与位次/一级行业挑选/窗口校验）、13 条假 port 用例（指数基准、板块基准剔除停牌成员并计数、分位与位次、窗口不足、无行业、停牌按自己最后一根算、未知代码、日历不足、显式板块校验、榜单排序与 direction 无关、板块限定、参数校验、无锚点）、4 条真库接口契约（单票字段与序列化、榜单信封与排序、板块基准、未知/非法参数 422）。
 - 门禁（本 worktree，末行原文）：`pytest -q` → `2418 passed, 2 skipped, 15 warnings in 44.76s`（新增 24 条；另两条 skip 是平台门控：本机没有 `sh`、Windows 用 ACL 而非 POSIX mode）；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
 - 剩余风险/已知局限（不改就是不改）：①**不复权**——窗口内送转/除权的票收益会失真，`kline_daily` 有 `adj_*`/`hfq_*` 但混用会让 RS 与排行/`change_pct` 口径不一致，要改就整体换；②**等权板块基准**容易被小票带偏，流通市值加权未实现；③**概念板块不作默认基准**（可重叠、轮动快），只支持显式 `sector=`；④**极端值照实输出**：模拟盘种子数据里 002242 九阳股份 8.21 → 35.05（60 日 `rs=3.4005`）排第一，RS 不做缩尾，是不是脏数据由调用方看 `close`/`anchor_close` 自行判断；⑤未做行业中性化（RS 已经是对行业超额，再中性化会变成「对行业超额的超额」）。
+
 ### ✅ 已落地：连板数自证（用日线自己数 + 与 `zt_pool.limit_days` 全量对拍）（item 175，2026-11-24）
 
 - 为什么做：`zt_pool.limit_days`（对外 `board_count`）一直全信上游东财 `lbc`，没有任何交叉校验。`kline_daily` 已经全市场全量，收盘价 + 涨跌停规则足够自己数一遍；这一片只做「自证 + 对拍 + 出报告」，**不改上游采集、不改 `zt_pool` 写入、不改读路径、不加迁移**。
@@ -8941,6 +9045,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 结论与建议：自算值可作为独立校验/回补手段，但**暂不替代上游**——历史 ST 名称变更不可回溯（只拿得到目标日名称）、除权日依赖上游 `change_pct`（不是纯本地推导），替代前要先补这两块。北交所取整差异已记入 `docs/roadmap.md` 缺口 #15（`trading_rules.limit_prices` 仍按四舍五入；向下取整的涨停价更严，不会放过越界单，故下单链路不动）。
 - 测试：新增 `backend/tests/test_board_count.py` 13 条（三板/ST/GEM/BSE 幅度、四舍五入与北交所向下取整、非涨停断板、停牌不断板、除权兜底与除权日不误判、`as_of` 无 bar、历史不足、乱序去重截断、成因分类）。
 - 门禁：`pytest -q` → **2408 passed, 1 skipped**（基线 2395 + 13）；`ruff check app tests` → All checks passed!；`scripts/check_docs.py` → 0 error(s), 0 warning(s)；无迁移、无前端改动、未重启 8700。
+
 ### ✅ 已落地：剩余的 agent 级页面改用户视角（账户 / 持仓 / 订单 / 流水、角色、打法、活动）（item 78，2026-11-24）
 
 - 为什么做：item 78 要收掉「页面隐式跟随最近选中的会话 agent」的尾巴。盘点下来主体工作其实已被前三片吃掉：item 154 把账户详情改成按账户绑定的 agent 取数（`accountTradeScope`），item 157 删了全局选中 agent 与 `X-Arena-Agent` 的隐式兜底，item 158 加了按用户聚合的 `/my/activity`；角色/打法从用户通道上线起就是 user JWT + `can_edit`。本片做的是逐页核实、把三处仍在「猜归属」的漂移收口，并把口径写进文档。
@@ -8964,6 +9069,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 门禁（本 worktree 原文）：`pytest tests -q` → `2419 passed, 1 skipped, 15 warnings in 41.89s`；`ruff check app tests` → `All checks passed!`；`alembic heads` → `20261226_run_token_usage (head)`（单头，且已在开发库实跑 upgrade）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；前端 `npm run typecheck` → 通过、`npm test` → `pass 63 / fail 0`、`npm run build` → `✓ built in 8.27s`、`npm run lint` → 时间出口 0 / UI 标准 0。
 - 真 CLI 实测（不是测试桩）：新解析器跑真 claude，`{"measured":true,"input":5334,"output":70,"cache_read":27392,"total":32796,"source":"claude-result","duration_s":13.1}`；同一命令给 `token_limit=2000` → `{"exit_code":1,"token_cutoff":true,"total":32771,"source":"claude-stream","duration_s":7.3}`，进程树被真实杀掉。
 - 剩余风险：①本机跑着的 listener 仍是 0.4.0 旧包，**必须 `install-listener.ps1 -Action update` 才会开始计量**，否则服务端只会看到「未计量」并按 5 万/次估算；②`budget.exceeded` 只有事件流 + 后台接口，没有站内信（要动 `NotificationKind` 枚举，留给 S2）；③默认 agent 日档 1 亿对所有 agent 生效，之前「没配该键就无限」的 agent 现在有上限——若某 agent 真被拦，调的是 `wake_policy.budget.max_tokens_per_day` 而不是关闸；④按 role / 按 room 的成本视图只有后端聚合，没有页面（S4 群聊 digest 依赖）。
+
 ### ✅ 已落地：选股 / 形态筛选（站上均线、放量新高、首阴、回踩）（item 177，2026-11-24）
 
 - 为什么做：此前 agent 要判断「站上 20 日线 / 放量新高 / 首阴 / 回踩」只能自己翻日线，一次几百只、口径各写一遍，容易漏前视和单位坑。本片把常见形态做成**可组合条件 + 一个只读 REST**：数字归工具，选不选仍归 agent。
@@ -8977,6 +9083,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 全市场实测（2026-11-24，universe 5,575；含装窗口+计算，未含序列化）：`above_ma5` 1,416（不足 3，0.70s）、`above_ma10` 531（11，1.02s）、`above_ma20` 540（23，2.14s）、`volume_breakout` 14（24，2.08s）、`first_yin` 67（6，0.64s）、`pullback_to_ma` 10日/MA5 66（2，1.05s）；`first_yin` 严格 2 板 5 只、3 板 2 只，回踩 MA10 45 只、MA20 28 只；`above_ma20,volume_breakout` all 14 只 / any 544 只。ASGI 端到端 0.80–2.62s，30 根窗口冷装 2.84s。
 - 门禁（末行原文）：`pytest -q` → **2441 passed, 1 skipped, 15 warnings in 46.64s**；`ruff check app tests` → `All checks passed!`；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`。无迁移、无前端改动、未重启 8700、只读查库未写库。
 - 剩余风险：①不复权价在除权日附近会让均线跳变，等 `adj_close` 当日可用后再改双口径；②2026-11-20 的 volume 单位问题只做了读路径归一，采集根因与历史回补未修；③默认不排除 ST/退市/低流动性，需要时应加显式参数而不是在谓词里偷偷改 universe。
+
 ### ✅ 已落地：修 `SqlContestRepository.get_entry_by_id` 引用不存在的 `self._entry`（item 180，2026-11-24）
 
 - 为什么做：item 173 盘点时发现既有 bug——`get_entry_by_id` 写成 `self._entry(row)`，而 `_entry` 是模块级函数、类上并无该属性，走到就 `AttributeError`。同类 `get_entry` / `list_entries` 一直用模块级 `_entry`，这里是笔误。
@@ -9000,6 +9107,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 测试：`test_role_gate.py` 14 条（owner full 买单被拒且落 rejected 审计 + 事件 / 卖单与撤单放行 / 交易角色与无 gate 行为不变 / 默认档案 / tools-list 过滤在三态 / prompt 分支 / 映射表覆盖 79 工具）；`test_role_gate_db.py` 3 条真库（`/agent/me` 回 role_kind=research、**REST `POST /api/v1/order` 返回 403 且 `data.code=role.trading_disabled`**、换交易角色不被角色闸门拦）。另更新 `test_migrations`（单头）、`test_strategy_seed` / `test_identity_preset_subscriptions`（23 预设、迁移覆盖 20 + 新增 3）。
 - 门禁（本 worktree 原文）：`pytest -q` → **2526 passed, 1 skipped, 2 failed**——两条失败都在 `tests/test_pattern_screening.py`，依赖 2026-11-20 的 volume 单位异常数据；该日数据已被 item 181 的回补修好（`volume*close < amount*0.02` 的行 0/5572），**在基线 386cba5 的独立 worktree 上同样失败**，与本片无关；`pytest tests/test_role_gate.py tests/test_role_gate_db.py -q` → 17 passed in 3.17s；`ruff check app tests` → All checks passed；`alembic heads` → 20261227_role_kind（单头）；`scripts/check_docs.py` → 0 error(s), 0 warning(s)；前端 `npm run typecheck` 通过、`npm run build` → ✓ built in 10.38s。
 - 剩余风险：①`run_profile`/`budget`/`output_contract` 只是数据，listener 还没按它执行（S3）；②前端只加了响应字段，没做按 kind 分组与「禁交易」徽标；③旧版 listener 仍会自称交易 agent（下单仍被用例层拒）；④`test_pattern_screening` 的两条断言绑定了「坏数据存在」，数据修好后会红，应改为构造数据或删掉该断言（另开切片）；⑤角色按 `name` 字符串绑定，改名不同步 agent（既有问题，本片未动）。
+
 ### ✅ 已落地：回测基线（市场快照回放 + 策略接口 + MA20 放量实测）（item 178，2026-11-24）
 
 - 为什么做：`docs/backtest-engine.md` 只有口径规范、没有一行实现，README/roadmap 里「打板回测 366 笔胜率 55.7%」在仓库内 grep 不到、`git log -S` 也没有，**不可复现**。这一片给「策略能不能赚钱」一把可复现的尺子：还原任意交易日 T 的决策快照 + 一条最简单、可逐笔人工核对的基线。只加读路径 + 纯函数 + 脚本，不改上游采集、不写实盘/模拟盘、不下单、不碰 trading 撮合、不加 MCP 工具、不做前端。
@@ -9025,6 +9133,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 门禁（本 worktree 原文）：`pytest -q` → **2542 passed, 1 skipped, 15 warnings in 44.60s**（本片新增 8 条：listener 2 / 安装器 2 / presence 4；另 4 条失败见下）；`ruff check app tests` → `All checks passed!`；`alembic heads` → `20261226_run_token_usage (head)`（单头，无新迁移）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。未动前端、未重启 8700、未提交远端。
 - 4 条失败（`test_pagination_envelope` ×2、`test_pattern_screening` ×2）是**数据漂移**，不是本片引入：`test_lhb_dates_total_is_history_not_page` 期望 `1239` 实得 `1240`、`test_repository_normalizes_lots_and_matches_amount` 期望 `volume_unit_fixed_bars > 0` 实得 `0`（2026-11-20 的 volume 单位已被 item 181 回补修好，断言写死了修好前的现象）。在干净的 `D:\projects\ashare-arena`（develop，b808763）上同样 4 条红，已复现确认。
 - 剩余风险：①**机器上还跑着 4 个 19:06 启动的 listener 进程**（2 个 agent × 2 进程），必须 `taskkill /F /T` 全部停掉再重装，否则新代码会因为「旧指纹锁被占」以退出码 2 拒绝启动（这是有意的：宁可起不来，也不要双跑静默降级）；②`~/.arena-runs/listener-<旧指纹>.lock` 这类残留文件不影响启动（OS 锁随进程退出释放），但会让 `lock_held` 在**旧进程真的还活着**时判「在跑」，属于期望行为；③不同 apikey 的老进程抢不到同一把锁，只能靠服务端 capability 告警暴露，根治要靠装完直接 `taskkill` 清场；④`legacy_lock_path` 是过渡逻辑，等机器上不再有 0.5.0 及更早的 listener 后连同 `lock_paths` 的旧指纹分支一起删。
+
 ### ✅ 已落地：S3 深度运行档位（claim 下发超时 + 断点续跑 + 心跳进度）（item 111 切片 3，2026-11-24）
 
 - 为什么做：S2 把 `role.run_profile` 写进了库，但**没有任何执行端读它**——listener 一律 900s，研究类 20 分钟任务被腰斩，而平台要 6 小时才判超时，于是「job 被砍」和「run 还活着」同时发生。这一片把档位从角色一路接到 CLI 进程：`role.run_profile → /wakes/claim 回执 → listener → run_cli_streaming(timeout)`。
@@ -9080,6 +9189,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **测试**：新增 `frontend/src/lib/chat-turns.test.ts`（4 条，`node --test`）：切 agent 后上一轮不进 `pending` / `activeBatchId`；回到原 agent 时它自己的回合仍可用且 `sending` 不冒充 active；已落库的回合让位给服务端消息；最后一条未回复 user 消息的 batch 能接上。后端 `tests/test_turn_stream.py`：`FakeConversationRepo` 补 `batch_belongs_to_agent` + `claim_batch()` helper，新增 `test_cancel_rejects_batch_of_another_agent` / `test_cancel_rejects_unknown_batch` / `test_get_turn_cancel_rejects_batch_of_another_agent`（断言 `turn.batch_mismatch` / 409 / 无 CANCEL 事件），既有 cancel 用例先 claim 再断言。
 - **门禁（本 worktree 原文）**：`npm run typecheck` 无输出（通过）；`npm run lint` → `时间出口 lint：0 处违规`、`UI 标准 lint：46 个图标按钮 / 0 处违规`；`npm run test -- --run` → **94 pass, 0 fail**；`npm run build` → `✓ built in 8.52s`；`ruff check app tests` → `All checks passed!`；`pytest -q tests/test_agent*` → **92 passed, 19 skipped**；`pytest -q` → **2620 passed, 105 skipped, 1 failed, 2 errors**，失败全在 `tests/test_token_budget_admin_db.py`，本地 Postgres 口令不匹配（`asyncpg.exceptions.InvalidPasswordError: password authentication failed for user "postgres"`，Docker Desktop 未启动），`git stash` 后同样这 3 条 → 环境问题、与本次改动无关；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
 - **未覆盖**：没在真机走查切会话（本机 8700 挂着真 listener，按约束不重启，前端新逻辑靠单测钉住）；不改 ACP 传输与 turn 收尾补终态（另一片在改，避免撞车）。
+
 ### ✅ 已落地：工具卡片不再停在「进行中」（首帧终态补结果 + turn 收尾兜底，2026-11-24）
 
 - **为什么做**：2026-11-24 23:36 一轮真实 codex ACP turn（`turn-aa7d058b-…`，agent 4 awu-beta）里只有一条 `tool_call`：`{kind:"mcp", name:"mcp__ashare-arena__startup", status:"pending", call_id:"mcp_startup.ashare-arena.9e4f42a3-…"}`，之后**没有任何** `tool_call_update`/`tool_result`，`done` 之后查 `?after_sequence=338` 也没有迟到事件。前端按 `call_id` 配对（`frontend/src/lib/turn-events.ts` + `message-blocks.tsx`），这张卡就永远停在「进行中」并转圈；同时 adapter 给出的失败原因被整条吞掉。
@@ -9286,6 +9396,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 重建键：`room_prompt_signature(payload)` 哈希 `(room_id, room_name, sorted(members))`，进 `rebuild_fingerprint(me, competition_sig, room_sig)`；daemon `_context` 与 `prompt_snapshot.issue_prompt` 用同一个派生函数。换房间 / 改名 / 成员进出触发重建，成员顺序变化不触发。`PROMPT_BUILD_VERSION` 5 → 6，存量会话（含 DM）下次唤醒各重建一次，一次性成本。
 - 范围外改动（原因）：`room.mention` payload 加两个字段（room 语境的唯一来源），同步 `docs/event-catalog.md`；`docs/design/agent-room-event-hub.md` §3.3 / §5.1 记落地状态；`docs/prompt-management.md`、`docs/agent-listener.md` 的段清单与 `rebuild_key` 口径同步（否则文档说「STATIC 与 PROMPT_SECTION_KEYS 相等」与代码矛盾）。独立 room session（设计断点 9）**不在本片**。
 - 验证：新增 `backend/tests/test_prompt_room.py` 9 条（成员与 @ 规则、DM/行情轮无 room 段、静态段不含消息内容、mention/digest 动态渲染、签名对房间/成员/顺序的敏感度、指纹含 room、认领回执链路）；`test_prompt_section_keys_sync.py` / `test_prompt_environment_sections.py` / `test_prompt_layering.py` / `test_room_mention.py` 按新契约更新断言；相关 7 个文件 138 passed，`test_server_prompt_snapshot.py` 等 6 个文件 164 passed / 4 skipped；ruff、mypy、`scripts/check_docs.py` 通过。
+
 ### 2026-12-03 · 表格文字与数值按列对齐
 
 - 移除全局 td 强制右对齐，公共 TableCell 恢复默认左对齐，保留数值列显式右对齐和表头居中。

@@ -16,10 +16,13 @@ from uuid import UUID
 
 from app.shared.kernel.errors import Conflict, Forbidden, NotFound
 from app.shared.kernel.time import now_cn, now_utc, trade_date_of
-from app.trading.application.capital import announce_capital_change, refund_archived_account
+from app.trading.application.capital import (
+    announce_capital_change,
+    refund_archived_account,
+)
 from app.trading.application.contest_gate import ensure_contest_binding_unlockable
 from app.trading.domain.account_rules import build_account_rules
-from app.trading.domain.models import Account, AccountBinding, OrderStatus
+from app.trading.domain.models import ZERO, Account, AccountBinding, OrderStatus, money
 from app.trading.domain.ports import TradingRepository
 
 
@@ -434,6 +437,17 @@ class ArchiveAccount:
             raise Conflict(
                 "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
             )
+        # 固定加锁顺序：advisory → 本金池 → 账户行（与 Allocate/Withdraw 的
+        # 「池 → 账户」一致）。归档退款要在锁住账户行之后动池；若此时才去取池行，
+        # 就与资金流的「池 → 账户」构成 ABBA（PR #323 对抗评真实测 40P01）。
+        # principal 解析是只读；归档是冷路径，多锁一次池行换取单一偏序。
+        owner_principal = await self.repo.resolve_user_principal(account.principal_id)
+        pool = None
+        if owner_principal is not None:
+            # 池已存在才锁；不存在**不创建也不锁**（评审 P2-3）：归档是冷路径，
+            # 凭空建池会按默认本金落一行 1,000,000 的假池（零现金账户归档实测），
+            # 还把「账户 → 池」反向边加回来。正常资金流开出的账户一定有池。
+            pool = await self.repo.get_user_capital(owner_principal, for_update=True)
         # 锁内重读账户列值（绕过身份映射）：闸门与退款都必须基于库里的现金/冻结，
         # 不能用锁前读到的对象——它可能早于锁等待期间提交的成交/出入金。
         account = await self.repo.get_account_for_update(account_id)
@@ -475,16 +489,41 @@ class ArchiveAccount:
                     revoked_at=now_utc(),
                 )
             )
+        # 无池但仍有可用现金（历史/手工账户）时，退款前补一行「零新增本金」的池。
+        # 播种额是**该用户 principal 名下全部未归档账户的 Σ initial_capital**（含
+        # 当前账户、含其 agent 名下的账户），不是只按当前账户——同一 principal 还有
+        # 其它无池账户时，只播当前账户的 ic 会让后续归档按盈亏扣减后
+        # `total - available` 与 Σ ic 越差越远（实测 total=-3900 / available=1100）。
+        # 口径与 `selfcheck.capital_pool` 一致：归属按 owner_user_id → user_account
+        # 映射；比赛账户也计入（自检的 expected_used 不区分 source），平台账户无
+        # 归属用户、不走这条分支。available 固定 0，退款再按当前账户盈亏并回，
+        # 绝不走 `EnsureUserCapital` 的默认 1,000,000。
+        # 必须在写 `archived_at` **之前**求和，否则当前账户会被排除在 Σ 之外。
+        # 锁序例外：此处已持 advisory + 账户行，插入池行是「账户 → 池」；但只有池
+        # 不存在才会走到，且 archived 账户的全部写路径已被同一把 advisory 串行化，
+        # 不会与资金流的「池 → 账户」交叉等待。
+        if pool is None and owner_principal is not None and account.available_cash > 0:
+            seeded = await self.repo.sum_unarchived_initial_capital(owner_principal)
+            await self.repo.ensure_user_capital(
+                owner_principal,
+                total=money(seeded),
+                available=ZERO,
+            )
+            pool = await self.repo.get_user_capital(owner_principal, for_update=True)
         # 归档写只动 archived_at 一列：整行 `save_account` 会把并发改过的
         # cash/frozen_cash 按旧值写回（同一把锁内虽已串行，但定向写让「归档只改
         # 归档状态」这件事在代码上显式，不会顺手覆盖资金列）。
         account.archived_at = now_utc()
         await self.repo.update_account_archived_at(account_id, account.archived_at)
         # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）。
-        # 退款在锁内重读账户（refund_archived_account 内部 get_account_for_update），
-        # 金额按库里的最新可用现金算，不会多退。
-        transfer = await refund_archived_account(self.repo, account)
-        # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单），钱已退回、余额为 0
+        # 池行已在上方按「池 → 账户」预锁（无池时刚补了一行零新增本金的池）。
+        transfer = None
+        if pool is not None:
+            transfer = await refund_archived_account(
+                self.repo, account, owner_principal=owner_principal, pool=pool
+            )
+        # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单）；无归属用户
+        # （平台 agent / owner）时不退款，现金留在归档账户里。
         await announce_capital_change(
             self.repo, account, kind="account_archived", amount=None, reason="账户已归档"
         )
