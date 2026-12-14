@@ -778,11 +778,13 @@ class OrderMatcher:
             plan = outcome.plan
             for gap_code in plan.gaps:
                 summary.skip(f"{order.code}:{gap_code}")
-            # 本轮数据可用、真的执行了撮合：旧的数据不可用原因必须退场。
-            # 本轮有可落库的 gap（如价格没到拦截线 / 现金不足）就用它覆盖；
-            # 否则清空（部分成交、全部成交、或只有 `slippage` 这类成交质量指标）。
-            # 写回走同一订单行的 `save_order`（结算或状态更新时一并提交），
-            # 不额外开事务，避免可见性写失败连累成交。
+            # 本轮数据可用、真的执行了撮合：上一轮的非持久化旧原因必须退场。
+            # 本轮仍有可落库的 gap（如价格没到拦截线 / 现金不足 / 贴板队列）就写它
+            # （覆盖旧原因）；只有没有任何可落库 gap（纯部分成交 / 仅 `slippage`
+            # 这类成交质量指标）才清空。
+            # 写回走同一订单行的 `save_order`（结算或状态更新时一并提交），不额外开
+            # 事务：成交轮可见性与成交同事务原子提交，失败即整轮回滚，不存在只回滚
+            # 可见性的中间态。
             current_skip = first_recordable_match_skip(plan.gaps)
             unknown_gaps = [
                 gap
