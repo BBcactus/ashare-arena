@@ -792,9 +792,11 @@ async def terminate_archived_order(
         account.sync_withdrawable()
         await repo.save_account(account)
     else:
-        position = await repo.get_position(
-            order.account_id, order.code, for_update=True
-        )
+        # 锁内重读持仓（列读绕过身份映射）：与卖单废单/竞价结算同法。调用方要么在
+        # 每单一个新 `repo_scope` 的连续竞价里（无跨单复用），要么在每单 commit 的
+        # 竞价结算循环里；后者若会话里仍强引用旧 `OmsPosition`，按旧值整行回写会
+        # 冲掉并发持仓变化（roadmap #20②，PR #322 评审 C1）。
+        position = await repo.get_position_for_update(order.account_id, order.code)
         if position is not None:
             position.frozen_qty = max(0, position.frozen_qty - order.remaining_qty)
             await repo.save_position(position)

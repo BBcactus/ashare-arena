@@ -825,6 +825,38 @@ class SqlTradingRepository:
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _position(row) if row else None
 
+    async def get_position_for_update(self, account_id: UUID, code: str) -> Position | None:
+        """锁内重读持仓：直接读列值（`SELECT ... FOR UPDATE`），绕过 session 身份映射。
+
+        为什么不能复用 `get_position(..., for_update=True)`：后者命中身份映射时返回
+        会话里的对象。`expire_open_orders` 每单 commit（同一会话跨事务复用仓储），
+        第二张卖单若命中上一单留下的旧持仓对象，会按旧 `frozen_qty` 解冻并整行回写，
+        把期间并发成交已解冻的冻结重新冻回去（roadmap #20②，真库实测泄漏 100 股）。
+        调用点在锁读前没有未提交的持仓修改，列读不会丢挂起变更。
+
+        `liquidation._cancel_open_orders` 仍在**同一事务**里对同一持仓连续处理多张
+        卖单，依赖身份映射逐笔累计，继续用 `get_position(for_update=True)`。
+        """
+        stmt = (
+            select(OmsPosition.__table__)
+            .where(OmsPosition.account_id == account_id, OmsPosition.code == code)
+            .with_for_update()
+        )
+        row = (await self.session.execute(stmt)).first()
+        if row is None:
+            return None
+        # 列读返回的是 Row 而非 OmsPosition，不能走 `_position()`（类型不同）；
+        # 这里的映射与 `_position` 同一口径。
+        return Position(
+            account_id=row.account_id,
+            code=row.code,
+            qty_total=row.qty_total,
+            qty_available=row.qty_available,
+            frozen_qty=row.frozen_qty,
+            cost_price=row.cost_price,
+            last_price=row.last_price,
+        )
+
     async def list_positions(self, account_id: UUID) -> list[Position]:
         rows = (
             await self.session.execute(
