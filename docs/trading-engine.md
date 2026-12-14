@@ -205,6 +205,7 @@ sequenceDiagram
 > - **`_recover_one` 与慢 `_fire` 的竞态**：`firing` 超过 30s 被 `_recover` 判死时，原 `_fire` 的 `place_order` 理论上可能还没提交；`_recover_one` 查不到子单就退回 `armed`，下一轮用新 `fire_seq`（新幂等键）重新认领，极端情况下可能下出两张子单。只在单次 `place_order` 超过 `FIRE_CLAIM_TIMEOUT=30s`（网络/DB 极端慢）时成立；彻底消除需要给子单下单单开租约/心跳，未做，已登记 roadmap #20。
 > - **锁竞争退回拿不到 advisory 时不 resume 兄弟腿**：`_fire` 的 `account.busy` 退回走 `release_claim` + `resume_siblings`，拿不到 advisory 时保持 `firing`，交给 `_recover_one` 超时退回 `armed`（单行写，不取 advisory）；此时 OCO 兄弟腿可能停在 `paused` 直到整组被人工撤/清算。真实撮合/清算事务很短、`_try_lock_with_retry` 通常 100ms 内成功，概率低；已登记 roadmap #20。
 > - **清算 `account.busy` 的调用方**：`LiquidateAccountAtMarket` 拿不到 advisory 抛 `account.busy`，比赛收口/退赛调用方（`release_contest_account`）不做自动重试，依赖其两段收口均可重入、由上层整体重试；已登记 roadmap #20。
+> - **零现金无池兄弟账户的播种残余**：同一 principal 先归档一个有现金账户（触发补池播种，Σ ic 含仍存活的零现金无池兄弟账户），随后归档那个**零现金**兄弟账户时，`refund_archived_account` 因 `available_cash <= 0` 早退，不按 `pnl = 0 - ic` 冲减池 `total`，也不清零 `initial_capital`——该账户已归档、其 ic 却仍留在 `total - available` 里（评审探针 `used=7000`）。**影响**：恒等式 `total - available = Σ 未归档账户 initial_capital` 在这种形态下不再成立；资金本身不丢（差额只是“占用”标记虚高），自检 `capital_pool` 报 `mismatch` warn，但 `reconcile_capital_pool.py` 按约定不自动改池，不自动修。**触发条件**：同一 principal 有「零现金、无池」兄弟账户，且在池已存在之后才归档。**建议后续方向**：零现金归档在持 advisory 的同一事务里按 `pnl = -initial_capital` 冲减 `pool.total_capital` 并清零账户 `initial_capital`（不产生资金流水），或让自检/对账脚本识别「有池但已无未归档账户」的形态并按差额清理；两种都要先确认亏损记账的产品口径，故本 PR 只登记、不改行为。
 
 ### 账户读法：锁不是刷新（roadmap #20①③）
 

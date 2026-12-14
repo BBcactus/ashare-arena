@@ -385,6 +385,63 @@ async def test_archive_multiple_unpooled_accounts_keep_pool_identity() -> None:
             )
 
 
+async def test_pool_seed_excludes_archived_accounts() -> None:
+    """播种 Σ ic 必须只算未归档账户（`archived_at is null`）。
+
+    复评守卫：评审把 `sum_unarchived_initial_capital` 的归档过滤删掉后整套仍绿，
+    说明口径没被钉住。这里同一 principal 两个无池账户：A 零现金先归档（不建池），
+    B 有现金再归档时触发播种；A 的 ic 必须被排除，否则池 `total` 虚高、
+    `total-available` 与 Σ 未归档 ic 不再相等。
+    变异守卫：去掉仓储的 `archived_at is null` → Σ 变 10000、池 `total` 变 11000，红。
+    """
+    principal_id = await _seed_user_principal()
+    archived_id = await _seed_account(principal_id, cash="0")
+    trigger_id = await _seed_account(principal_id, cash="7000.00")
+    async with session_scope() as session:
+        await session.execute(
+            text("update capital_account set initial_capital = 4000.00 where id = :aid"),
+            {"aid": archived_id},
+        )
+        await session.execute(
+            text("update capital_account set initial_capital = 6000.00 where id = :aid"),
+            {"aid": trigger_id},
+        )
+    try:
+        async with session_scope() as session:
+            first = await ArchiveAccount(
+                SqlTradingRepository(session)
+            ).archive(account_id=archived_id)
+        assert first.refunded == Decimal("0.00")
+        # 零现金归档不建池：播种路径还没被触发。
+        assert await _pool_count(principal_id) == 0
+
+        async with session_scope() as session:
+            unarchived_sum = await SqlTradingRepository(
+                session
+            ).sum_unarchived_initial_capital(principal_id)
+        assert unarchived_sum == Decimal("6000.00"), (
+            "Σ ic 把已归档账户也算进来了"
+        )
+
+        async with session_scope() as session:
+            second = await ArchiveAccount(
+                SqlTradingRepository(session)
+            ).archive(account_id=trigger_id)
+        assert second.refunded == Decimal("7000.00"), second.refunded
+        total, available = await _pool_state(principal_id)
+        assert (total, available) == (Decimal("7000.00"), Decimal("7000.00"))
+        assert total - available == Decimal("0.00"), (
+            "已归档账户的 ic 仍留在池子里（used 虚高）"
+        )
+    finally:
+        for account_id in (archived_id, trigger_id):
+            await _cleanup(account_id, principal_id, security_inserted=False)
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from principal where id = :pid"), {"pid": principal_id}
+            )
+
+
 class _PauseAfterPoolProbeRepo(SqlTradingRepository):
     """归档探完「池不存在」后暂停：此时还没锁账户行，给分配留出交错窗口。"""
 
