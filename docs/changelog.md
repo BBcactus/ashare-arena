@@ -11,6 +11,39 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：部分索引查询改裸列谓词，命中既有部分索引（roadmap #26，2026-12-15）
+
+- **缺陷**：PG 的部分索引按表达式证明匹配：`WHERE enabled` 这类裸列谓词的部分索引，匹配不上 SQLAlchemy `.is_(True)` 渲染的 `IS true`，索引白建。竞价池两处已由 PR #308 修掉并加执行路径守卫；本轮清掉 `docs/roadmap.md` #26 列的残余 **6 处**（trading 1 + notification 5），无迁移、无索引定义改动、无返回语义变化。
+- **索引核对（以 `models.py` + 迁移里的真实定义为准，不按 spec 行号）**：
+
+  | # | 查询 | 表 | 目标部分索引 | 索引谓词 | 改前 → 改后 |
+  |---|---|---|---|---|---|
+  | 1 | `SqlTradingRepository.clear_default_binding` | `agent_account_binding` | `uq_agent_account_binding_default(agent_id)` | `is_default AND revoked_at IS NULL` | `is_default IS true` → `is_default` |
+  | 2 | `SqlChannelRepository.outbound_binding` | `channel_binding` | `ux_channel_binding_active_outbound(target_kind,target_id)` | `enabled AND direction IN ('outbound','both')` | `enabled IS true` → `enabled` |
+  | 3 | `SqlChannelRepository.notification_binding` | 同上 | 同上 | 同上 | `enabled IS true` → `enabled` |
+  | 4 | `SqlChannelRepository.deactivate_outbound` | 同上 | 同上 | 同上 | `enabled IS true` → `enabled` |
+  | 5 | `SqlChannelRepository.enabled_external_binding` | `channel_binding` | 不适用（见方向口径） | — | `enabled IS true` → `enabled` |
+  | 6 | `SqlChannelRepository.active_user_bindings_count` | 同上 | 不适用（见方向口径） | — | `enabled IS true` → `enabled` |
+
+- **方向口径（第 5/6 处为什么不补 `direction`）**：`enabled_external_binding` 的语义是「该外部会话是否已被**任何**启用绑定占用」——包括企微群这类 `direction='outbound'` 的只出站绑定；`active_user_bindings_count` 是「解除身份前，还有**任何**启用中的单聊绑定引用它吗」。补 `direction IN ('inbound','both')` 会把只出站绑定排除在外，直接改变冲突判定（同一企微群可被两个 agent 同时出站绑定）与能否删身份的结果。因此两处**保持不限定方向**，只把 `enabled` 改裸列；可用的是普通索引 `ix_channel_binding_external(channel, external_type, external_id)`，在本轮规模下实测不是 Seq Scan（表很小时仍可能 Seq Scan）。
+- **EXPLAIN（ANALYZE, BUFFERS）改前/改后**（临时库：`channel_binding` 2,200 行、`agent_account_binding` 3,600 行、`capital_account` 4,000 行，同一份数据）。下表是**某一数据规模与默认 custom plan 下的一次实测**，不是无条件事实；规模、统计信息或计划类型变化时，改前可能走 Seq Scan 也可能走普通索引扫描，改后仍以 planner 选择为准：
+
+  | 查询 | 改前关键行 | 改后关键行 |
+  |---|---|---|
+  | `clear_default_binding` | `Index Scan using ix_agent_account_binding_agent` + `Filter: ((is_default IS TRUE) AND (id <> '7'::bigint))` | **`Index Scan using uq_agent_account_binding_default`** + `Index Cond: (agent_id = '...'::uuid)` |
+  | `outbound_binding` | `Index Scan using ix_channel_binding_channel_target` + `Filter: ((enabled IS TRUE) AND (direction = ANY ('{outbound,both}'::text[])))` | **`Index Scan using ux_channel_binding_active_outbound`** + `Index Cond: ((target_kind = 'agent'::text) AND (target_id = '...'::text))` |
+  | `notification_binding` | 同上（plain index + `Filter: (enabled IS TRUE)`） | **`Index Scan using ux_channel_binding_active_outbound`** |
+  | `deactivate_outbound` | **`Seq Scan on channel_binding`** + `Rows Removed by Filter: 2199` | **`Index Scan using ux_channel_binding_active_outbound`** |
+  | `enabled_external_binding` | `Index Scan using ix_channel_binding_external` + `Filter: ((enabled IS TRUE) AND (id <> '1'::bigint))` | 同一普通索引 + `Filter: (enabled AND (id <> '1'::bigint))` |
+  | `active_user_bindings_count` | `Index Scan using ix_channel_binding_external` + `Filter: (enabled IS TRUE)` | 同一普通索引 + `Filter: enabled` |
+
+  结论：在上述数据规模与默认 custom plan 下，4 处命中了各自的部分索引（更准确地说：裸列让部分索引成为可用候选并被 planner 选中）；2 处按设计走普通索引。`deactivate_outbound` 改前在该规模是 Seq Scan，但换规模/统计信息也可能是普通索引扫描——不能写成「改前必然是 Seq Scan」。（`EXPLAIN ANALYZE` 对无 `RETURNING` 的 UPDATE 报 `rows=0`——PG16 的 ModifyTable 只统计返回行；改后语句因 ORM 同步降级带 `RETURNING` 才显示 `rows=1`，行是否命中以行集对拍为准。）
+- **计划类型边界**：`direction IN (...)` 以绑定参数（`$n`）出现；PG 的 generic plan 无法把参数值代进谓词蕴含证明，会退化为不能命中部分索引（`plan_cache_mode=auto` 在 custom/generic 间切换，前期 custom、重复执行后可能转 generic）。所以改裸列的收益是**把部分索引变成可用候选**；实际是否命中取决于计划类型与数据规模，不能写成无条件命中。
+- **行集对拍**：改前/改后 SQL 在同一份数据上返回/影响的 id 集合完全一致（UPDATE 在未提交事务里加 `RETURNING id`，跑完回滚）：8,005 个参数用例、命中 6,397 行、**差异 0**。逐查询 `cases/rows/mismatches`：`clear_default_binding` 1200/1199/0、`outbound_binding` 1401/1400/0、`notification_binding` 201/200/0、`enabled_external_binding` 2201/1399/0、`deactivate_outbound` 1201/1199/0、`active_user_bindings_count` 1801/1000/0。
+- **守卫**：新增 `tests/test_partial_index_bare_predicates_db.py`（21 条：checker 合成用例 + 6 条实发 SQL 守卫 + direction 绑定值集合 + `pg_indexes` 索引存在性）。checker 与 `before_cursor_execute` 捕获已抽到 `tests/sql_predicate_guard.py`，与 `test_trading_auction_pending_sql_db.py`（15 条）共用同一实现，删掉约 70 行重复。三层守卫：(a) 裸列——判定对象是实发语句，UPDATE 的 SET 与 SELECT 列清单不算谓词；(b) `direction IN (...)` 的参数值集合必须恰为 `('outbound','both')`；(c) `pg_indexes` 钉住 `uq_agent_account_binding_default` / `ux_channel_binding_active_outbound` / `ux_channel_binding_active_inbound` 的表、列、谓词。另钉住第 5/6 处**不得**出现 `direction` 谓词，防止未来为「命中索引」改坏语义。既有 `tests/test_event_delivery.py::test_notification_binding_query_requires_user_notify_and_enabled` 的 SQL 文本断言从 `enabled IS true` 更新为裸列（契约变化，非放水）。变异：① `outbound_binding` 改回 `.is_(True)` → 裸列守卫 **1 failed**（`前邻 'and' / 后邻 'is'`）；② `direction` 集合多塞一个 `inbound` → 值守卫 **1 failed**（`Left contains one more item: 'inbound'`）；③ 把 `ux_channel_binding_active_outbound` 改名 → 索引守卫 **1 failed**（`目标部分索引不见了`）；每次恢复后 36 passed。
+- **门禁**（临时库 `ashare_arena_partidx26px_20261215`，126 张表 / `20261290_order_skip_visibility`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6878 passed / 70 skipped（294.54s，exit 0）**；`ruff check app tests` 全绿；`mypy app` **540 errors / 119 files**（与 `origin/develop` @ `e2ab2da7` 基线按「文件 + 错误消息」归一化集合 diff **新增 0 / 消失 0**）；`check_docs.py` 0 error 0 warning；`check-layering.py` 0 个新增 / 4 个存量；`check-migration.py` 138 / 0 新增 / 1 存量、单头；`alembic check` 无漂移；`check_holidays.py` 0 error / 1 warning（2027 预估）；`ruff check scripts` **8 条存量违规（5 条 EXE001 + 2 条 BLE001 + 1 条 RUF034）**，与 `origin/develop` 一致、本片新增 0。
+- **文档**：`roadmap.md` #26 标已落地（本规模 custom plan 下 4 命中 + 2 方向例外；计划类型边界已写明）。
+- **残余 / 注意**：① `clear_default_binding` 改裸列后 ORM `synchronize_session='auto'` 无法求值、降级 fetch，实发 UPDATE 带 `RETURNING agent_account_binding.id`（与 #308 的 `clear_auction_pending` 同一现象，无语义变化）。② 第 5/6 处仍不能命中部分唯一索引（有意）；表很小时 planner 也可能选 Seq Scan/普通索引，属正常代价。③ 全仓另有一处 `TradeRuleRow.enabled.is_(True)`（`list_rules_by_agent`），其索引 `ix_trade_rule_agent_enabled(agent_id, enabled)` 是普通复合索引、不是部分索引，不在 #26 范围，未改。
 ### ✅ 已落地：跳过可见性第三轮评审修复——文档口径、未知码兜底、日志限流与写上界（roadmap #17，2026-12-15）
 
 - **文档口径改正（两路都提）**：① 「可见性写失败只丢可见性」按轮次拆开——**跳过轮**（本轮本来不成交）失败只丢该轮可见性更新；**成交轮**可见性随 `save_order` 与成交同一事务、同一行提交，失败 = 整轮原子回滚（成交不发生），不再把成交轮说成旁路。② 「部分成交就清空」改为准确语义：数据可用轮次先清非持久化旧原因，本轮仍成立的持久化 gap（如 `book.limit_up_queued` 可与部分成交并存）会保留，只有本轮没有任何可落库 gap（纯部分成交 / 仅 `slippage`）才为 NULL。

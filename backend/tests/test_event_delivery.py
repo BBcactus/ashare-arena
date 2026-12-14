@@ -517,7 +517,14 @@ async def test_notification_binding_query_requires_user_notify_and_enabled() -> 
     assert "channel_binding.target_kind = 'user'" in sql
     assert f"channel_binding.target_id = '{user_uuid(7)}'" in sql
     assert "channel_binding.notify IS true" in sql
-    assert "channel_binding.enabled IS true" in sql
+    # `enabled` 必须写裸列才命中部分唯一索引
+    # `ux_channel_binding_active_outbound`（roadmap #26）；`IS true` 用不上。
+    # 断言整段 WHERE 邻接，避免被 SELECT 列清单里的 `channel_binding.enabled` 假绿。
+    assert (
+        "channel_binding.notify IS true AND channel_binding.enabled"
+        " AND channel_binding.direction IN ('outbound', 'both')"
+    ) in sql
+    assert "channel_binding.enabled IS true" not in sql
     assert "channel_binding.direction IN ('outbound', 'both')" in sql
 
 
