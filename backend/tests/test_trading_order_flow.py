@@ -87,6 +87,7 @@ class FakeRepo:
         self._next_order_id = 1
         self.commits = 0
         self.skip_writes = 0
+        self.save_writes = 0
 
     def add_account(self, acc: Account) -> Account:
         acc.id = acc.id or account_uuid(len(self.accounts) + 1)
@@ -191,6 +192,7 @@ class FakeRepo:
         return next((o for o in self.orders.values() if o.idempotency_key == key), None)
 
     async def save_order(self, order: Order) -> None:
+        self.save_writes += 1
         self.orders[order.id] = order
 
     async def record_match_skip(

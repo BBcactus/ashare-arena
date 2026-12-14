@@ -66,7 +66,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `order_place` 是**入队**（status=submitted），不是成交；成交必须查 `order_query(kind=trades)`。
 - `order_place` 的 `confirmed=true` 只对 L1 半自动档买入强制；卖出不需要（保证能止损离场）；L0 档一律拒。
 - **委托与成交的主键别混用**（item 236 D2）：`order_query(kind=orders)` 的 `items[]` 里委托主键是 **`id`**（没有 `order_id`）；`order_query(kind=trades)` 的 item 才有 `order_id`，指向这笔成交对应的委托，可以拿去查委托终态。`order_place` 单笔返回的 `order_id` 就是委托主键。
-- **委托行带最近撮合跳过原因**（roadmap #17）：`last_match_skip` 是最近一次撮合没成交的原因码（`quote.missing` / `book.missing` / `book.stale` / `book.no_fill_in_limit` 等，用于区分「撮合没数据可用」与「价格没到拦截线」），`last_match_at` 是该原因写入/清除的撮合时刻；任何一轮数据可用、真正执行了撮合后，旧原因会被刷新或清空，订单正常撮合后为 `null`，老订单也为 `null`。
+- **委托行带最近撮合跳过原因**（roadmap #17）：`last_match_skip` 是最近一次撮合没成交的原因码（`quote.missing` / `book.missing` / `book.stale` / `book.no_fill_in_limit` 等，用于区分「撮合没数据可用」与「价格没到拦截线」），`last_match_at` 是该原因写入/清除的撮合时刻；数据可用的轮次会刷新旧原因（本轮仍成立的持久化 gap 保留；纯部分成交/仅 `slippage` 时清空），订单正常撮合后为 `null`，老订单也为 `null`；白名单外的新 gap 码落 `match.skip_other`。
 - `order_cancel` 是异步受理，最终状态用 `order_query(kind=orders)` 确认；已成交不可撤。
 - **保护单不靠唤醒**：`order_place(protect=...)` 只是「绑定意图」，成交后由撮合循环里的触发引擎评估并发单。agent 醒来查 `order_query(kind="triggers")` 或 `position_query` 的 `protection[]` 就能看到 `status/last_block_reason`；`t1.unsellable` 是 T+1 当天还不能卖（不是失败），解锁后引擎下一轮会继续。
 - `order_cancel(trigger_id=...)` 撤的是保护单而不是委托：`oco=true`（默认）整组撤两腿，`oco=false` 只撤一腿；`firing/child_live` 之后（子卖单已经发出）返回 `trigger.not_cancellable`，此时撤那张子单要用 `order_cancel(order_id=...)`。

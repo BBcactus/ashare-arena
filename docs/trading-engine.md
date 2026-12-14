@@ -243,7 +243,7 @@ session 身份映射时，`get_account(..., for_update=True)` 返回的是会话
 | 检查 | 拒绝码 | 阈值 |
 |---|---|---|
 | 盘口存在 | `book.missing` | 没有盘口快照 |
-| 盘口有交易日 | `book.no_trade_date` | `trade_date` 为空 |
+| 盘口有时间戳 | `book.no_trade_date` | `book.ts` 为空（无法判断新鲜度；历史码名沿用） |
 | 盘口是今天 | `book.not_today` | `trade_date != 今天` |
 | 盘口新鲜 | `book.stale` | 盘口年龄 > **10 秒** |
 | 贴板 | `book.limit_up` / `book.limit_down` / `book.limit_up_queued` / `book.limit_down_queued` / `book.empty_asks` / `book.empty_bids` | 买侧全贴涨停 / 卖侧全贴跌停（在队列中见 §5.1） / 一侧五档空 |
@@ -261,7 +261,7 @@ session 身份映射时，`get_account(..., for_update=True)` 返回的是会话
 | 列 | 含义 |
 |---|---|
 | `last_match_skip` | 原因码，与 §八 gap 全表**同口径复用**（`quote.missing` / `book.missing` / `book.stale` / `book.no_fill_in_limit` …） |
-| `last_match_at` | 写入该原因的撮合轮时刻（`timestamptz`） |
+| `last_match_at` | 该状态最近一次写入/清除的撮合轮时刻（`timestamptz`） |
 
 写入有界：原因变化立即写；同一原因在 `matcher_skip_write_interval_seconds`
 （默认 60s，可配置）内不重复 UPDATE——matcher 每 3 秒一轮，不节流会对每张在途委托
@@ -269,21 +269,36 @@ session 身份映射时，`get_account(..., for_update=True)` 返回的是会话
 `UPDATE ... WHERE`（并发保护：只更新仍在途的委托）。
 
 **状态刷新语义**：任何一轮数据可用、真正执行了撮合（有成交或无成交）都会刷新这两列——
-本轮有可落库的 gap（如 `book.no_fill_in_limit` / `risk.cash`）就写它；没有可落库的 gap
-（部分/全部成交，或只有 `slippage` 这类成交质量指标）就**清空**旧的数据不可用原因。
-这样「`book.stale` → 盘口恢复 → 部分成交」不会继续挂着 `book.stale`。可落库码表以
+先清掉上一轮的非持久化旧原因；本轮仍有可落库的 gap 就保留/写入它（如
+`book.no_fill_in_limit` / `risk.cash`；贴板队列 `book.limit_up_queued` 可以与部分成交
+并存，这种 gap **不会**因为「已经成交了一部分」就被清掉）；只有本轮没有任何可落库
+gap（典型的纯部分成交，或只有 `slippage` 这类成交质量指标）才最终为 NULL。这样
+「`book.stale` → 盘口恢复 → 部分成交」不会继续挂着 `book.stale`，而仍在队列中的订单
+仍看得到 `book.limit_up_queued`。可落库码表以
 `app/trading/application/matching.py::MATCH_SKIP_CODES` 为唯一真源（§八「落库」列），
-`slippage` 与部分成交不落库。订单进入终态（filled / cancelled / expired）时由
-`Order.enter_terminal` 清两列为 NULL。
+`slippage` 与部分成交不落库。白名单外的新 gap 码不静默丢弃：优先让位给同轮已知码，
+整轮没有已知码时落 `match.skip_other` 并打一条限流 warning。订单进入终态
+（filled / cancelled / expired）时由 `Order.enter_terminal` 清两列为 NULL。
 
 **写入放大边界**：每轮每张订单**最多一次**写（plan 路径随订单行保存，不额外发 UPDATE）；
 同原因稳定时 ≤1 次/60s；原因频繁翻转时可能每轮一次，最坏 ≈ 批大小 × 轮次（100 单 ×
 6 轮 = 600 次，恒定原因 100 次），由 `matcher_batch_size` 与 3s 轮询天然限住，不另设
 全局配额。
 
-两列只做可见性，不参与撮合/价格/冻结判定；可见性写失败只丢可见性（日志 warning），
-不改变成交结果。老订单保持 NULL，读路径返回 `null`（`/portfolio/order`、`/order/{id}`、
-`/admin/accounts/{id}/orders` 与 MCP `order_query` 同源序列化）。
+两列只做可见性，不参与撮合/价格/冻结判定。**写失败的语义按轮次分开**：
+
+- **跳过轮**（行情/盘口闸门，或锁内的 `account.busy` / `auction.pending` /
+  `account.not_found` / `risk.insufficient_position`）：本轮本来就不成交，可见性写失败
+  被隔离（限流 warning + 回滚），订单照原原因跳过，**只丢这一轮的可见性更新**；
+- **成交轮**（plan 产出了成交）：可见性状态随 `save_order` 与成交**同一事务、同一行**
+  提交；该事务失败 = 整轮原子回滚（成交也不会发生），不是「只丢可见性」，下一轮重新
+  撮合。可见性不是独立旁路，不能把成交轮的失败说成只影响展示。
+
+系统性写失败不会每轮每单刷 traceback：首次完整记录，之后同类失败按
+`_ThrottledWarning` 的 60s 间隔汇总抑制条数（`suppressed_total` 可读），异常本身仍被
+隔离。仓储 `UPDATE` 命中 0 行（订单已被并发撤单/成交进入终态）是正常路径：不提交、
+不更新内存、不记异常。老订单保持 NULL，读路径返回 `null`（`/portfolio/order`、
+`/order/{id}`、`/admin/accounts/{id}/orders` 与 MCP `order_query` 同源序列化）。
 
 **归档账户不撮合**：`_apply` 在账户行锁内发现 `account.archived` → 按撤单同一套账务解冻（买解冻资金、卖解冻数量）并把委托置 `cancelled`（reason「账户已归档，委托作废」），不产生成交。09:25 开盘竞价结算（`SettleOpenAuction._settle_order`）在账户行锁内做同一检查并复用同一段账务（`terminate_archived_order`），归档账户的残留竞价单不会在竞价结算里成交（PR #292 对抗评审 P2-1）。归档前置闸门（有持仓/在途委托拒归档）挡的是新残留，这一层挡的是历史残留与竞态：钱已退回本金池，再成交会把 `cash` 打成负数。
 
@@ -473,7 +488,7 @@ mid = (买一价 + 卖一价) / 2
 | `quote.missing` | quote | 取不到行情快照（含取价身份/锚点校验失败后的降级） | ✅ |
 | `quote.no_prev_close` | quote | 昨收 ≤ 0，算不出板价 | ✅ |
 | `book.missing` | book | 无盘口快照 | ✅ |
-| `book.no_trade_date` | book | 盘口无交易日 | ✅ |
+| `book.no_trade_date` | book | 盘口无时间戳 `ts`（无法判断新鲜度；码名为历史沿用） | ✅ |
 | `book.no_timestamp` | book | 竞价 skew 检查时五档无时间戳 | ✅ |
 | `book.not_today` | book | 盘口不是今天 | ✅ |
 | `book.stale` | book | 盘口年龄 > 10s | ✅ |
@@ -488,6 +503,7 @@ mid = (买一价 + 卖一价) / 2
 | `account.busy` | account | 账户咨询锁被占（本轮跳过，非业务拒单） | ✅ |
 | `account.not_found` | account | 委托指向的账户不存在（本轮跳过） | ✅ |
 | `auction.pending` | auction | 竞价挂单等待 09:25 结算 | ✅ |
+| `match.skip_other` | matcher | 白名单外的新 gap 码通用兜底（附限流 warning，不静默） | ✅ |
 | `quote.identity_mismatch` / `book.identity_mismatch` | quote | 取价返回的代码与请求不一致（串号）→ 本轮不撮；撮合侧经取价失败归为 `quote.missing` | — |
 | `quote.identity_extra` | quote | 批量取价返回了没请求的代码（逐条剔除） | — |
 | `quote.anchor_missing` / `quote.anchor_deviation` | quote | 昨收对不上库内收盘（或拿不到库内收盘）→ 拒绝本次行情 | — |

@@ -280,7 +280,7 @@ class Order:
     queue_ref_seal: int | None = None  # 上一轮的封单量基准（差分出撤单让位）
     # 最近一次撮合尝试被跳过的原因码（roadmap #17）：`book.stale` / `quote.missing`
     # 等与 `docs/trading-engine.md` §八 gap 全表同口径；`None` = 没在跳过。
-    # 数据可用的轮次会刷新/清空（部分成交也算撮合已恢复）；终态由 `enter_terminal` 清空。
+    # 数据可用的轮次刷新旧原因（本轮仍成立的持久化 gap 保留）；终态由 `enter_terminal` 清空。
     last_match_skip: str | None = None
     last_match_at: datetime | None = None  # 该状态最近一次写入/清除的撮合轮时刻
     # 执行链增量（docs/design/execution-chain.md §4.2）：只做归因/排序，不参与账务。

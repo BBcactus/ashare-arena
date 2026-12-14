@@ -78,6 +78,42 @@ def _error_text(exc: BaseException) -> str:
     return text if len(text) <= ERROR_TEXT_LIMIT else f"{text[:ERROR_TEXT_LIMIT]}…"
 
 
+class _ThrottledWarning:
+    """同一类失败的 WARNING 限流：首次完整记录，之后按间隔汇总抑制次数。
+
+    为什么需要：可见性写入失败如果是系统性故障（库不可达），每 3 秒一轮 × 每轮
+    每单都会打一条带 traceback 的 warning（~35KB），几分钟就能刷满日志。异常本身
+    仍由调用方隔离（只丢可见性），这里只压日志量，并把被抑制的次数带进下一次汇总。
+    """
+
+    def __init__(self, interval_seconds: float = 60.0) -> None:
+        self._interval = interval_seconds
+        self._last_at: dict[str, float] = {}
+        self._suppressed: dict[str, int] = {}
+        self.suppressed_total = 0
+
+    def warn(
+        self, key: str, message: str, *, exc_info: bool = False
+    ) -> None:
+        now = time_module.monotonic()
+        last = self._last_at.get(key)
+        if last is None:
+            self._last_at[key] = now
+            self._suppressed[key] = 0
+            logger.warning(message, exc_info=exc_info)
+            return
+        if now - last >= self._interval:
+            suppressed = self._suppressed.get(key, 0)
+            self._last_at[key] = now
+            self._suppressed[key] = 0
+            logger.warning(
+                "%s（近 %.0fs 同类日志抑制 %d 条）", message, self._interval, suppressed
+            )
+            return
+        self._suppressed[key] = self._suppressed.get(key, 0) + 1
+        self.suppressed_total += 1
+
+
 def should_record_match_skip(
     order: Order, *, reason: str, now: datetime, min_interval_seconds: float
 ) -> bool:
@@ -95,6 +131,12 @@ def should_record_match_skip(
         return True
     return (now - order.last_match_at).total_seconds() >= min_interval_seconds
 
+
+#: 白名单外 plan gap 的通用兜底码（宁可丢具体原因，也不能静默看不见）。
+MATCH_SKIP_OTHER = "match.skip_other"
+
+#: 已知但明确不算「跳过原因」的 gap：不落库、也不触发未知码兜底。
+NON_SKIP_GAPS: frozenset[str] = frozenset({"slippage"})
 
 #: 可以落到 `oms_order.last_match_skip` 的「本轮没有撮合」原因码（唯一真源）。
 #: 与 `docs/trading-engine.md` §八 的「落库」列一一对应；新增码先加到这里，
@@ -124,13 +166,27 @@ MATCH_SKIP_CODES: frozenset[str] = frozenset(
         "account.busy",
         "account.not_found",
         "auction.pending",
+        # 白名单外的 plan gap 统一落这个码：宁可丢具体原因，也不能静默看不见。
+        MATCH_SKIP_OTHER,
     }
 )
 
 
 def first_recordable_match_skip(gaps: tuple[str, ...] | list[str]) -> str | None:
-    """本轮 plan gaps 里第一个可落库的跳过原因；`slippage` 等非跳过指标被忽略。"""
-    return next((gap for gap in gaps if gap in MATCH_SKIP_CODES), None)
+    """本轮 plan gaps 里第一个可落库的跳过原因。
+
+    `slippage` 等已知非跳过指标被忽略；白名单外的未知码优先让位给后面的已知码，
+    若整轮没有任何已知码则映射为 `match.skip_other`（调用方负责限流打 warning），
+    避免新 gap 码静默丢失可见性。
+    """
+    unknown = False
+    for gap in gaps:
+        if gap in NON_SKIP_GAPS:
+            continue
+        if gap in MATCH_SKIP_CODES:
+            return gap
+        unknown = True
+    return MATCH_SKIP_OTHER if unknown else None
 
 
 def split_stale_orders(
@@ -183,6 +239,7 @@ class OrderMatcher:
         self._running = False
         self._history = history
         self._health: dict[str, object] = {"name": MATCHER_TASK_NAME, "state": "never"}
+        self._skip_warn = _ThrottledWarning()
 
     # ---------------- 任务管理视图（后台 /admin/tasks） ----------------
     def enabled(self) -> bool:
@@ -476,12 +533,15 @@ class OrderMatcher:
     async def _record_skip(self, order: Order, reason: str, now: datetime) -> None:
         """锁外跳过（行情/盘口闸门）：单独事务落跳过原因，不动状态与账务。
 
-        可见性是旁路：写失败只记 warning 并丢掉这一次可见性，**不能**把本轮
+        可见性是旁路：写失败只丢这一轮的可见性更新（限流 warning），**不能**把本轮
         从「数据不可用跳过」变成 `error` 顺延。撮合判定不依赖这两列。
         """
         if reason not in MATCH_SKIP_CODES:
-            logger.warning("skip code not persistable: %s (order=%s)", reason, order.id)
-            return
+            self._skip_warn.warn(
+                "unknown-skip-code",
+                f"unknown match skip code {reason!r}; recording {MATCH_SKIP_OTHER}",
+            )
+            reason = MATCH_SKIP_OTHER
         if not should_record_match_skip(
             order,
             reason=reason,
@@ -492,18 +552,20 @@ class OrderMatcher:
         assert order.id is not None  # should_record_match_skip 已挡掉未落库委托
         try:
             async with self._repo_scope() as repo:
-                await repo.record_match_skip(
+                wrote = await repo.record_match_skip(
                     order.id,
                     reason=reason,
                     at=now,
                     min_interval_seconds=self._skip_write_interval,
                 )
+                if not wrote:
+                    # 0 行更新是正常路径：订单已被并发撤单/成交进入终态。
+                    return
                 await repo.commit()
-        except Exception:
-            logger.warning(
-                "record match skip failed order=%s reason=%s",
-                order.id,
-                reason,
+        except Exception:  # noqa: BLE001 - 可见性旁路，失败只丢可见性
+            self._skip_warn.warn(
+                "record-match-skip",
+                f"record match skip failed order={order.id} reason={reason}",
                 exc_info=True,
             )
             return
@@ -523,8 +585,11 @@ class OrderMatcher:
         这是正常路径，不更新内存对象、也不当成写入成功。
         """
         if reason not in MATCH_SKIP_CODES:
-            logger.warning("skip code not persistable: %s (order=%s)", reason, order.id)
-            return False
+            self._skip_warn.warn(
+                "unknown-skip-code",
+                f"unknown match skip code {reason!r}; recording {MATCH_SKIP_OTHER}",
+            )
+            reason = MATCH_SKIP_OTHER
         if not should_record_match_skip(
             order,
             reason=reason,
@@ -540,6 +605,7 @@ class OrderMatcher:
             min_interval_seconds=self._skip_write_interval,
         )
         if not wrote:
+            # 0 行更新是正常路径：订单已被并发撤单/成交进入终态，不当作成功。
             return False
         order.last_match_skip = reason
         order.last_match_at = now
@@ -557,11 +623,10 @@ class OrderMatcher:
             changed = await self._record_skip_in_txn(repo, order, reason, now)
             if changed:
                 await repo.commit()
-        except Exception:
-            logger.warning(
-                "record match skip failed order=%s reason=%s",
-                order.id,
-                reason,
+        except Exception:  # noqa: BLE001 - 可见性旁路，失败只丢可见性
+            self._skip_warn.warn(
+                "record-match-skip",
+                f"record match skip failed order={order.id} reason={reason}",
                 exc_info=True,
             )
             await repo.rollback()
@@ -719,6 +784,17 @@ class OrderMatcher:
             # 写回走同一订单行的 `save_order`（结算或状态更新时一并提交），
             # 不额外开事务，避免可见性写失败连累成交。
             current_skip = first_recordable_match_skip(plan.gaps)
+            unknown_gaps = [
+                gap
+                for gap in plan.gaps
+                if gap not in MATCH_SKIP_CODES and gap not in NON_SKIP_GAPS
+            ]
+            if unknown_gaps:
+                self._skip_warn.warn(
+                    "unknown-plan-gap",
+                    f"unknown match skip gap(s) {unknown_gaps}; "
+                    f"recording {MATCH_SKIP_OTHER}",
+                )
             visibility_changed = False
             if current_skip is not None:
                 if should_record_match_skip(

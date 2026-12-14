@@ -6,6 +6,7 @@ agent 只看到「未成交」，分不清「价格没到拦截线」与「撮�
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -16,9 +17,12 @@ from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.matching import (
     MATCH_SKIP_CODES,
+    MATCH_SKIP_OTHER,
+    first_recordable_match_skip,
     should_record_match_skip,
 )
 from app.trading.application.orders import cancel_order, place_order
+from app.trading.domain.matching import MatchPlan, QueueMatchPlan
 from app.trading.domain.models import (
     BookLevel,
     BookView,
@@ -33,8 +37,11 @@ from tests.test_trading_order_flow import (
     FakeMarket,
     FakeRepo,
     _buy,
+    _limit_up_buy_setup,
+    _limit_up_quote,
     _matcher,
     _quote,
+    _sealed_book,
     _sell_book,
     _sell_setup,
     _settings,
@@ -240,8 +247,8 @@ def test_threshold_decision_is_pure():
 
 
 @pytest.mark.asyncio
-async def test_partial_fill_clears_stale_skip_and_refreshes_time():
-    """`book.stale` → 盘口恢复 → 部分成交：旧原因必须清空，时间刷新。
+async def test_partial_fill_without_persistable_gap_clears_stale_skip():
+    """`book.stale` → 盘口恢复 → 部分成交且本轮无持久化 gap：旧原因清空、时间刷新。
 
     这正是评审对抗实测的反例：旧实现只在「跳过」时写，部分成交后仍挂着
     `book.stale`，与真实（数据已恢复、成交已发生）相反。
@@ -398,3 +405,179 @@ def test_legacy_order_serializes_nulls():
     payload = order.to_payload()
     assert payload["last_match_skip"] is None
     assert payload["last_match_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_keeps_persistable_queued_gap():
+    """部分成交与 `book.limit_up_queued` 并存：该 gap 仍成立，必须保留而不是清空。"""
+    repo, _market, order = await _limit_up_buy_setup(volume=1_000_000)
+    order.queue_ahead = 0
+    order.queue_ref_volume = 1_000_000
+    order.queue_ref_seal = 1000
+    order.queued_at = NOW
+    book = _sealed_book(1000)
+    quote = _limit_up_quote(1_000_500)
+    matcher = _matcher(repo, FakeMarket(quote, book))
+    summary = MatchSummary()
+
+    await matcher._apply(order=order, quote=quote, book=book, now=NOW, summary=summary)
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.PARTIAL
+    assert fresh.filled_qty == 500
+    assert fresh.last_match_skip == "book.limit_up_queued"
+    assert fresh.last_match_at == NOW
+
+
+def test_recordable_gap_prefers_known_code_then_falls_back():
+    assert first_recordable_match_skip(["slippage"]) is None
+    assert first_recordable_match_skip(["slippage", "risk.cash"]) == "risk.cash"
+    assert first_recordable_match_skip(["future.new_gap"]) == MATCH_SKIP_OTHER
+    assert first_recordable_match_skip(["future.new_gap", "risk.cash"]) == "risk.cash"
+
+
+@pytest.mark.asyncio
+async def test_unknown_plan_gap_is_persisted_as_other(monkeypatch, caplog):
+    """白名单外的 plan gap 不得静默：落 `match.skip_other` 并限流 warning。"""
+    repo, _account_id, order = await _sell_setup()
+
+    def fake_plan_order_fills(**_kwargs):
+        return QueueMatchPlan(plan=MatchPlan(gaps=("future.new_gap",)))
+
+    monkeypatch.setattr(
+        "app.trading.application.matching.plan_order_fills", fake_plan_order_fills
+    )
+    book = _sell_book(("9.99", 500))
+    matcher = _matcher(repo, FakeMarket(_quote(), book))
+    with caplog.at_level(logging.WARNING):
+        await matcher._apply(
+            order=order, quote=_quote(), book=book, now=NOW, summary=MatchSummary()
+        )
+
+    fresh = repo.orders[order.id]
+    assert fresh.last_match_skip == MATCH_SKIP_OTHER
+    assert any(
+        "unknown match skip gap" in record.getMessage() for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_visibility_failures_are_log_throttled(caplog):
+    """系统性写失败：连续 20 次只留 1 条完整 warning，其余计数抑制。"""
+    repo, _account_id, order = await _sell_setup()
+    broken = _BrokenSkipRepo()
+    broken.accounts = repo.accounts
+    broken.orders = repo.orders
+    matcher = _matcher(broken, FakeMarket(_quote(), _sell_book(("9.99", 500))))
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(20):
+            await matcher._apply(
+                order=order,
+                quote=None,
+                book=_book_with_ts(NOW),
+                now=NOW,
+                summary=MatchSummary(),
+            )
+
+    failures = [
+        record
+        for record in caplog.records
+        if "record match skip failed" in record.getMessage()
+    ]
+    assert 1 <= len(failures) <= 2
+    assert matcher._skip_warn.suppressed_total == 19
+
+
+class _NoWriteRepo(FakeRepo):
+    """UPDATE 命中 0 行：订单已终态，正常路径。"""
+
+    async def record_match_skip(self, *args, **kwargs):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_zero_row_update_is_normal_path(caplog):
+    repo, _account_id, order = await _sell_setup()
+    no_write = _NoWriteRepo()
+    no_write.accounts = repo.accounts
+    no_write.orders = repo.orders
+    matcher = _matcher(no_write, FakeMarket(_quote(), _sell_book(("9.99", 500))))
+
+    with caplog.at_level(logging.WARNING):
+        await matcher._apply(
+            order=order,
+            quote=None,
+            book=_book_with_ts(NOW),
+            now=NOW,
+            summary=MatchSummary(),
+        )
+
+    fresh = no_write.orders[order.id]
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.last_match_skip is None
+    assert fresh.last_match_at is None
+    assert not [
+        record
+        for record in caplog.records
+        if "record match skip failed" in record.getMessage()
+    ]
+
+
+class _BusyBrokenRepo(_BrokenSkipRepo):
+    async def try_lock_account(self, account_id):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_lock_path_visibility_failure_is_isolated():
+    """锁内跳过（account.busy）可见性写失败：仍按原原因跳过，不动订单。"""
+    repo, _account_id, order = await _sell_setup()
+    broken = _BusyBrokenRepo()
+    broken.accounts = repo.accounts
+    broken.orders = repo.orders
+    book = _sell_book(("9.99", 500))
+    matcher = _matcher(broken, FakeMarket(_quote(), book))
+    summary = MatchSummary()
+
+    await matcher._apply(
+        order=order, quote=_quote(), book=book, now=NOW, summary=summary
+    )
+
+    fresh = broken.orders[order.id]
+    assert summary.skipped == {"600000:account.busy": 1}
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.last_match_skip is None
+    assert broken.skip_writes == 0
+
+
+@pytest.mark.asyncio
+async def test_at_most_one_visibility_write_per_order_round():
+    """每轮每单至多一次可见性写：跳过轮 ≤1 次 UPDATE，plan 轮不额外发 UPDATE。"""
+    repo, _account_id, order = await _sell_setup()
+    matcher = _matcher(repo, FakeMarket(_quote(), _sell_book(("9.99", 500))))
+    await matcher._apply(
+        order=order, quote=None, book=_book_with_ts(NOW), now=NOW, summary=MatchSummary()
+    )
+    assert (repo.skip_writes, repo.save_writes) == (1, 0)
+
+    await matcher._apply(
+        order=repo.orders[order.id],
+        quote=None,
+        book=_book_with_ts(NOW),
+        now=NOW + timedelta(seconds=3),
+        summary=MatchSummary(),
+    )
+    assert repo.skip_writes == 1  # 同原因 60s 内不重复写
+
+    repo2, _account_id2, order2 = await _sell_setup()
+    book2 = _sell_book(("9.40", 500))
+    matcher2 = _matcher(repo2, FakeMarket(_quote(), book2))
+    await matcher2._apply(
+        order=order2,
+        quote=_quote(),
+        book=book2,
+        now=NOW,
+        summary=MatchSummary(),
+    )
+    assert (repo2.skip_writes, repo2.save_writes) == (0, 1)
