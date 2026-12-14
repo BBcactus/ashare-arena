@@ -48,7 +48,14 @@ class IdentityRepositoryPort(Protocol):
 
     async def list_agents(self) -> list[Agent]: ...
 
-    async def list_agents_by_owner(self, owner_user_id: UUID) -> list[Agent]: ...
+    async def list_agents_by_owner(
+        self, owner_user_id: UUID, *, include_deleted: bool = False
+    ) -> list[Agent]:
+        """按归属用户列 agent，默认排除软删（与 `/my/agents` 列表口径一致）。
+
+        需要看软删行的调用方（历史/日历等只读聚合）显式传 `include_deleted=True`。
+        """
+        ...
 
     async def list_agents_by_owner_page(
         self,
@@ -67,8 +74,14 @@ class IdentityRepositoryPort(Protocol):
         """
         ...
 
-    async def get_agent_by_owner(self, owner_user_id: UUID, agent_id: UUID) -> Agent | None:
-        """按「归属人 + id」取单个 agent；别人的 id 查不到（调用方转 404）。"""
+    async def get_agent_by_owner(
+        self, owner_user_id: UUID, agent_id: UUID, *, include_deleted: bool = False
+    ) -> Agent | None:
+        """按「归属人 + id」取单个 agent；别人的 id 查不到（调用方转 404）。
+
+        默认排除软删（写路径不得“复活”已删 agent）；`/my/agents/{id}` 等
+        「软删后仍可看历史」的只读入口显式传 `include_deleted=True`。
+        """
         ...
 
     async def update_agent_profile(

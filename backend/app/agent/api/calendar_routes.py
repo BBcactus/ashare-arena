@@ -42,10 +42,17 @@ async def calendar(
     async with session_scope() as session:
         identity = SqlIdentityRepository(session)
         if agent_id is None:
-            agent_ids = [agent.id for agent in await ListMyAgents(identity).execute(user.user.id)]
+            agent_ids = [
+                agent.id
+                for agent in await ListMyAgents(identity).execute(
+                    user.user.id, include_deleted=True
+                )
+            ]
         else:
             # 归属检查：不是我的 agent → NotFound（404），与「不存在」同一个口径
-            await GetMyAgent(identity).execute(user.user.id, agent_id)
+            await GetMyAgent(identity).execute(
+                user.user.id, agent_id, include_deleted=True
+            )
             agent_ids = [agent_id]
         # 同一个仓储同时实现条目聚合与权益快照两个只读端口，共用一个 session
         repository = SqlCalendarRepository(session)
@@ -64,9 +71,16 @@ async def calendar_portfolio(user: UserDep, day: date, agent_id: UUID | None = N
     async with session_scope() as session:
         identity = SqlIdentityRepository(session)
         if agent_id is None:
-            agent_ids = [agent.id for agent in await ListMyAgents(identity).execute(user.user.id)]
+            agent_ids = [
+                agent.id
+                for agent in await ListMyAgents(identity).execute(
+                    user.user.id, include_deleted=True
+                )
+            ]
         else:
-            await GetMyAgent(identity).execute(user.user.id, agent_id)
+            await GetMyAgent(identity).execute(
+                user.user.id, agent_id, include_deleted=True
+            )
             agent_ids = [agent_id]
         result = await GetCalendarPortfolio(SqlCalendarRepository(session)).execute(agent_ids, day=day)
     return api_ok(result)

@@ -2227,7 +2227,12 @@ class SqlTradingRepository:
         ).scalar_one_or_none()
 
     async def _owned_principals(self, principal_id: UUID) -> set[UUID]:
-        """用户本金 principal + 其名下 agent 的 principal。"""
+        """用户本金 principal + 其名下 agent 的 principal。
+
+        不过滤 `deleted_at`：软删 agent 的现金账户仍属于用户、仍在 `/my/accounts`
+        可见可操作，也就仍占「最多 5 个个人账户」的名额。若要释放名额，得先
+        归档/删除账户，而不是靠删 agent 绕过配额。
+        """
         principals = {principal_id}
         user_ids = (
             await self.session.execute(

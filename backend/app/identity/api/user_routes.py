@@ -327,7 +327,7 @@ async def get_my_agent(user: UserDep, agent_id: UUID):
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         # 归属校验在 SQL 里：不是自己的 id 直接 404，不泄露存在性
-        agent = await GetMyAgent(repo).execute(user.user.id, agent_id)
+        agent = await GetMyAgent(repo).execute(user.user.id, agent_id, include_deleted=True)
         presence = await presence_map(repo, [agent.id])
         summary = await GetAgentHistorySummary(
             SqlAgentHistoryRepository(session)
@@ -359,7 +359,7 @@ async def my_agent_tools(user: UserDep, agent_id: UUID):
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         # 归属校验在 SQL 里：不是自己的 id 直接 404，不泄露存在性
-        agent = await GetMyAgent(repo).execute(user.user.id, agent_id)
+        agent = await GetMyAgent(repo).execute(user.user.id, agent_id, include_deleted=True)
         gate = await SqlRoleCatalog(session).role_gate(agent.role)
 
     role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
@@ -400,7 +400,7 @@ async def my_agent_rules(user: UserDep, agent_id: UUID):
     async with session_scope() as session:
         # 归属校验在 SQL 里：不是自己的 id 直接 404，不泄露存在性
         agent = await GetMyAgent(SqlIdentityRepository(session)).execute(
-            user.user.id, agent_id
+            user.user.id, agent_id, include_deleted=True
         )
     async with trading_repo_scope() as repo:
         rules = await rules_uc.list_rules(repo, agent_id=agent.id)
@@ -420,7 +420,7 @@ async def my_agent_history(
     """
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        await GetMyAgent(repo).execute(user.user.id, agent_id)  # 别人的 agent → 404
+        await GetMyAgent(repo).execute(user.user.id, agent_id, include_deleted=True)  # 别人的 agent → 404
         result = await ListAgentHistory(SqlAgentHistoryRepository(session)).execute(
             agent_id, page=page, page_size=page_size
         )
@@ -445,7 +445,7 @@ async def my_activity(
     """
     async with session_scope() as session:
         identity_repo = SqlIdentityRepository(session)
-        agents = await ListMyAgents(identity_repo).execute(user.user.id)
+        agents = await ListMyAgents(identity_repo).execute(user.user.id, include_deleted=True)
         if agent_id is not None and all(agent.id != agent_id for agent in agents):
             raise NotFound("agent 不存在", code="agent.not_owned")
         result = await ListMyActivity(
@@ -473,7 +473,7 @@ async def my_agent_events(
     """它的事件时间线（下单、风控拦截、比赛状态、owner 指令…），时间倒序分页。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        await GetMyAgent(repo).execute(user.user.id, agent_id)  # 别人的 agent → 404
+        await GetMyAgent(repo).execute(user.user.id, agent_id, include_deleted=True)  # 别人的 agent → 404
         result = await ListAgentEvents(SqlAgentEventRepository(session)).execute(
             agent_id, page=page, page_size=page_size, category=category
         )
@@ -490,7 +490,7 @@ async def my_agent_actions(
     """它每一轮干了什么：唤醒源事件、耗时、结果、这一轮落下的笔记/计划/议程。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        await GetMyAgent(repo).execute(user.user.id, agent_id)
+        await GetMyAgent(repo).execute(user.user.id, agent_id, include_deleted=True)
         result = await ListAgentActions(SqlAgentActionRepository(session)).execute(
             agent_id, page=page, page_size=page_size
         )
@@ -507,7 +507,7 @@ async def my_agent_notes(
     """日记（`note`）：它自己写下的判断，标题 + 论点 + 论据 + 置信度。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        await GetMyAgent(repo).execute(user.user.id, agent_id)
+        await GetMyAgent(repo).execute(user.user.id, agent_id, include_deleted=True)
         result = await ListAgentNotes(SqlAgentRepository(session)).execute(
             agent_id, page=page, page_size=page_size
         )
@@ -519,7 +519,7 @@ async def my_agent_memory(user: UserDep, agent_id: UUID):
     """记忆快照：当前立场 + 未收尾计划 + 议程（未结的 + 最近收尾的）+ 笔记条数。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        await GetMyAgent(repo).execute(user.user.id, agent_id)
+        await GetMyAgent(repo).execute(user.user.id, agent_id, include_deleted=True)
         result = await GetAgentMemory(
             SqlAgentRepository(session), SqlEventStore(session)
         ).execute(agent_id)
@@ -530,7 +530,7 @@ async def my_agent_memory(user: UserDep, agent_id: UUID):
 async def my_agent_memory_files(user: UserDep, agent_id: UUID):
     """Owner 只读服务端快照清单；listener 本地文件尚未上报。"""
     async with session_scope() as session:
-        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id, include_deleted=True)
         listing = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
     return api_ok({
         **listing,
@@ -546,7 +546,7 @@ async def my_agent_memory_files(user: UserDep, agent_id: UUID):
 async def my_agent_memory_file(user: UserDep, agent_id: UUID, path: str = Query(...)):
     """Owner 按路径预览完整快照；先校验归属，不读取 listener 本机文件。"""
     async with session_scope() as session:
-        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id, include_deleted=True)
         file = await ReadMemoryFile(SqlAgentRepository(session)).execute(agent_id, path)
     return api_ok({**file, "source": "server"})
 
@@ -561,7 +561,7 @@ async def my_agent_memory_graph(
 ):
     """Owner 记忆图谱：主题节点 + `[[link]]`/related 互引边 + 标签聚合（只读，不含正文）。"""
     async with session_scope() as session:
-        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id, include_deleted=True)
         fact = await GetMemoryGraph(SqlAgentRepository(session)).execute(
             agent_id, status=status
         )
@@ -780,7 +780,7 @@ async def update_my_agent(user: UserDep, agent_id: UUID, body: UpdateMyAgentBody
     changes = body.model_dump(exclude_unset=True)
     preset: dict | None = None
     async with session_scope() as session:
-        before = await _owned_agent(session, user, agent_id)
+        before = await _owned_agent(session, user, agent_id, include_deleted=False)
         outcome = await UpdateAgentProfile(
             SqlIdentityRepository(session),
             SqlRoleCatalog(session),
@@ -872,7 +872,7 @@ async def set_my_agent_web_access(
     SSRF 检查（内网 / 云元数据一律拒）并逐条落审计，打开这个开关不会放宽它们。
     """
     async with session_scope() as session:
-        agent = await _owned_agent(session, user, agent_id)
+        agent = await _owned_agent(session, user, agent_id, include_deleted=False)
         before = await is_web_allowed(session, agent.id)
         await set_web_allowed(
             session, agent.id, body.allow_web, updated_by=f"owner:{user.username}"
@@ -988,7 +988,7 @@ async def reject_config_request(
 async def unbind_my_agent(user: UserDep, agent_id: UUID):
     """解绑引擎：吊销全部凭据 + 清 engine。记忆 / 笔记 / 计划 / 交割单不动。"""
     async with session_scope() as session:
-        await _owned_agent(session, user, agent_id)
+        await _owned_agent(session, user, agent_id, include_deleted=False)
         agent, revoked = await UnbindEngine(SqlIdentityRepository(session)).execute(
             agent_id=agent_id
         )
@@ -1070,9 +1070,17 @@ def _base_url(request: Request) -> str:
     return public_base(request)
 
 
-async def _owned_agent(session, user, agent_id: UUID) -> Agent:
-    """取「我的 agent」里指定的那个；不是自己的一律 404，不回显他人 id 是否存在。"""
-    agents = await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
+async def _owned_agent(
+    session, user, agent_id: UUID, *, include_deleted: bool = True
+) -> Agent:
+    """取「我的 agent」里指定的那个；不是自己的一律 404，不回显他人 id 是否存在。
+
+    `include_deleted=True` 保留只读/幂等删除入口看软删 agent 的旧语义；写路径传
+    `False`，已删 agent 与不存在同一个 404，不能改名/启用/签凭据“复活”。
+    """
+    agents = await ListMyAgents(SqlIdentityRepository(session)).execute(
+        user.user.id, include_deleted=include_deleted
+    )
     for agent in agents:
         if agent.id == agent_id:
             return agent
@@ -1142,7 +1150,7 @@ async def my_pairing_code(
     engine = AgentEngine.parse(raw_engine)
     base = _base_url(request)
     async with session_scope() as session:
-        agent = await _owned_agent(session, user, agent_id)
+        agent = await _owned_agent(session, user, agent_id, include_deleted=False)
         await audit_record(
             session,
             AuditRecord(
@@ -1194,7 +1202,7 @@ async def my_issue_key(
     meta = client_meta(body.client if body is not None else None)
     base = _base_url(request)
     async with session_scope() as session:
-        agent = await _owned_agent(session, user, agent_id)
+        agent = await _owned_agent(session, user, agent_id, include_deleted=False)
         await audit_record(
             session,
             AuditRecord(

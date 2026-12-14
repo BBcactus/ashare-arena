@@ -260,7 +260,7 @@ async def test_owner_route_checks_ownership_then_returns_graph(
         def __init__(self, repo) -> None:
             self.repo = repo
 
-        async def execute(self, user_id, agent_id):
+        async def execute(self, user_id, agent_id, *, include_deleted=True):
             calls.update(user_id=user_id, agent_id=agent_id)
             return SimpleNamespace(id=agent_id)
 

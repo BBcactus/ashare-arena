@@ -69,9 +69,9 @@ def test_position_api_returns_typed_metrics_and_preserves_existing_fields(monkey
 
 def test_closed_today_positions_are_listed_separately(monkeypatch):
     from dataclasses import replace
+    from datetime import datetime
 
     from app.shared.kernel.time import CN_TZ
-    from datetime import datetime
 
     monkeypatch.setattr(
         "app.trading.application.portfolio.now_cn",

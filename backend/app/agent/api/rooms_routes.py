@@ -125,14 +125,31 @@ class RoomNoopBody(BaseModel):
     reason: str = Field(default="", max_length=200)
 
 
-async def _owned_agents(session, owner_user_id: UUID) -> dict[UUID, str]:
-    agents = await SqlIdentityRepository(session).list_agents_by_owner(owner_user_id)
+async def _owned_agents(
+    session, owner_user_id: UUID, *, include_deleted: bool = False
+) -> dict[UUID, str]:
+    """名下 agent 的 id → 名字。
+
+    默认只含活 agent（建群 / 加成员 / @ 唤醒必须 fail-closed）；只读历史入口
+    显式传 `True`，让软删 agent 的旧消息仍显示删除前的名字，而不是 `agent#<uuid>`。
+    """
+    agents = await SqlIdentityRepository(session).list_agents_by_owner(
+        owner_user_id, include_deleted=include_deleted
+    )
     return {a.id: a.name for a in agents}
 
 
-async def _owned_agent_details(session, owner_user_id: UUID) -> dict[UUID, dict]:
-    """成员详情：名字 / 引擎 / 在线 / 可达（群头与 @ 选择器用）。"""
-    agents = await SqlIdentityRepository(session).list_agents_by_owner(owner_user_id)
+async def _owned_agent_details(
+    session, owner_user_id: UUID, *, include_deleted: bool = False
+) -> dict[UUID, dict]:
+    """成员详情：名字 / 引擎 / 在线 / 可达（群头与 @ 选择器用）。
+
+    与 `_owned_agents` 同口径：默认活 agent；房间历史视图传 `True`，否则软删
+    成员会从群头与作者名映射里消失。
+    """
+    agents = await SqlIdentityRepository(session).list_agents_by_owner(
+        owner_user_id, include_deleted=include_deleted
+    )
     return {
         a.id: {
             "agent_id": a.id,
@@ -154,7 +171,11 @@ def _with_members(fact: dict, details: dict[int, dict]) -> dict:
 async def agent_inbox(user: UserDep):
     """DM 会话摘要：每个 agent 最后一条对话 + 未读数（`chat-ui.md` §2.2）。"""
     async with session_scope() as session:
-        agents = await SqlIdentityRepository(session).list_agents_by_owner(user.user.id)
+        # DM 历史在软删后仍保留（chat_message 在 HISTORY_TABLES 里）：会话摘要要带上
+        # 软删 agent，否则用户在界面上再也找不到这段对话。
+        agents = await SqlIdentityRepository(session).list_agents_by_owner(
+            user.user.id, include_deleted=True
+        )
         fact = await ListDmInbox(SqlAgentRepository(session)).execute(
             principal_id=user.principal_id,
             agent_ids=[a.id for a in agents],
@@ -172,7 +193,7 @@ async def list_rooms(
 ):
     """我的会话列表：未读数 + 最后一条摘要（`chat-ui.md` §2.4）。"""
     async with session_scope() as session:
-        names = await _owned_agents(session, user.user.id)
+        names = await _owned_agents(session, user.user.id, include_deleted=True)
         fact = await ListRooms(SqlRoomRepository(session)).execute(
             owner_user_id=user.user.id,
             with_preview=with_ != "none",
@@ -201,7 +222,9 @@ async def create_room(body: RoomCreateBody, user: UserDep):
 async def get_room(room_id: int, user: UserDep):
     """房间详情：房主 + 成员（名字 / 引擎 / 在线 / 可达）。"""
     async with session_scope() as session:
-        details = await _owned_agent_details(session, user.user.id)
+        details = await _owned_agent_details(
+            session, user.user.id, include_deleted=True
+        )
         fact = await GetRoom(SqlRoomRepository(session)).execute(
             room_id=room_id,
             owner_user_id=user.user.id,
@@ -214,7 +237,7 @@ async def get_room(room_id: int, user: UserDep):
 async def rename_room(room_id: int, body: RoomRenameBody, user: UserDep):
     """改名。"""
     async with session_scope() as session:
-        names = await _owned_agents(session, user.user.id)
+        names = await _owned_agents(session, user.user.id, include_deleted=True)
         fact = await RenameRoom(SqlRoomRepository(session)).execute(
             room_id=room_id, owner_user_id=user.user.id, name=body.name, agent_names=names
         )
@@ -229,7 +252,7 @@ async def set_room_reply_mode(room_id: int, body: RoomReplyModeBody, user: UserD
     档位变更立刻生效：`SendRoomMessage` 每条消息都重新读房间配置。
     """
     async with session_scope() as session:
-        names = await _owned_agents(session, user.user.id)
+        names = await _owned_agents(session, user.user.id, include_deleted=True)
         fact = await SetRoomReplyMode(SqlRoomRepository(session)).execute(
             room_id=room_id,
             owner_user_id=user.user.id,
@@ -290,7 +313,8 @@ async def add_room_members(room_id: int, body: RoomMembersBody, user: UserDep):
 async def remove_room_member(room_id: int, agent_id: UUID, user: UserDep):
     """移除成员：只影响之后的唤醒，历史消息不变。"""
     async with session_scope() as session:
-        names = await _owned_agents(session, user.user.id)
+        # 软删 agent 也应能被移出房间：这是清理，不是复活。
+        names = await _owned_agents(session, user.user.id, include_deleted=True)
         fact = await RemoveRoomMembers(SqlRoomRepository(session)).execute(
             room_id=room_id,
             owner_user_id=user.user.id,
@@ -311,7 +335,7 @@ async def list_room_messages(
 ):
     """房间消息（升序）：首次取最近 N 条，`before_id` 向上翻页，`after_id` 增量。"""
     async with session_scope() as session:
-        names = await _owned_agents(session, user.user.id)
+        names = await _owned_agents(session, user.user.id, include_deleted=True)
         fact = await ListRoomMessages(SqlRoomRepository(session)).execute(
             room_id=room_id,
             owner_user_id=user.user.id,
@@ -417,7 +441,10 @@ async def mark_room_read(room_id: int, body: RoomReadBody, user: UserDep):
 async def mark_dm_read(agent_id: UUID, body: DmReadBody, user: UserDep):
     """推进 DM 已读游标（只前进，重复调用幂等）；别人的 agent 一律 404。"""
     async with session_scope() as session:
-        agents = await SqlIdentityRepository(session).list_agents_by_owner(user.user.id)
+        # 已读游标也是历史的一部分：软删 agent 的 DM 仍可读，就得能推进游标。
+        agents = await SqlIdentityRepository(session).list_agents_by_owner(
+            user.user.id, include_deleted=True
+        )
         fact = await MarkDmRead(SqlAgentRepository(session)).execute(
             principal_id=user.principal_id,
             agent_id=agent_id,
@@ -432,7 +459,10 @@ async def mark_dm_read(agent_id: UUID, body: DmReadBody, user: UserDep):
 async def recall_room_message(room_id: int, message_id: int, user: UserDep):
     """撤回：自己发的 / 自己名下 agent 发的消息，2 分钟内（`docs/chat-ui.md` §4.4）。"""
     async with session_scope() as session:
-        agents = await SqlIdentityRepository(session).list_agents_by_owner(user.user.id)
+        # 撤回不是复活 agent：软删 agent 最近发的消息，owner 仍应能撤回。
+        agents = await SqlIdentityRepository(session).list_agents_by_owner(
+            user.user.id, include_deleted=True
+        )
         fact = await RecallRoomMessage(SqlRoomRepository(session)).execute(
             room_id=room_id,
             owner_user_id=user.user.id,
