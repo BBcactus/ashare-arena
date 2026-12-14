@@ -11,7 +11,9 @@ auction_pending`。PG 用部分索引要求查询谓词能由索引谓词**表�
 EXPLAIN 取证）。行为上两种写法行集相同（列 `NOT NULL DEFAULT false`，WHERE 语境
 下等价），所以**功能差异测不出来**，这里守 SQL 文本。
 
-守卫设计（PR #308 评审 P3-1/P3-2 修订）：
+守卫设计（PR #308 评审 P3-1/P3-2 修订；判定实现已抽到
+`tests/sql_predicate_guard.py`，与 `test_partial_index_bare_predicates_db.py`
+共用同一份 checker 与 `before_cursor_execute` 捕获）：
 
 - 判定对象是**实际执行的语句文本**（engine 的 `before_cursor_execute` 捕获），不是
   ORM 语句对象的编译文本。两者会不同：`clear_auction_pending` 的裸列谓词无法被
@@ -48,22 +50,19 @@ clear 只有下界，跑当天会把共享库里其它用例的当日竞价行�
 """
 from __future__ import annotations
 
-import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import (
     case,
-    event,
     select,
     text,
     true,
     update,
 )
-from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import aliased
 
@@ -71,6 +70,12 @@ from app.core.config import get_settings
 from app.shared.kernel.time import CN_TZ
 from app.trading.infrastructure.models import OmsOrder
 from app.trading.infrastructure.sql_repository import SqlTradingRepository
+from tests.sql_predicate_guard import (
+    assert_bare_predicate,
+    capture_statements,
+    predicate_violations,
+    render_sql,
+)
 
 # 本仓库 pytest asyncio_mode=auto、默认 loop_scope=session，无需 module 级 mark；
 # 标了反而给同步的 checker 用例刷 PytestWarning。
@@ -82,93 +87,6 @@ SINCE = DAY
 BEFORE = DAY + timedelta(hours=9, minutes=25)
 
 _COLUMN = "auction_pending"
-_WHERE_RE = re.compile(r"\bwhere\b", re.IGNORECASE)
-_WHERE_END_RE = re.compile(r"\b(?:returning|order\s+by|limit|group\s+by)\b", re.IGNORECASE)
-_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|::|[<>=!]{1,2}|[(),.]|\S")
-_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
-# 裸列谓词两侧允许的邻接 token：AND 或区间端点。任何运算符/IS/WHEN/逗号等都不在此列。
-_ALLOWED_BEFORE = {None, "and"}
-_ALLOWED_AFTER = {None, "and"}
-
-
-def _where_region(sql: str) -> str | None:
-    """截取 WHERE 到语句尾（RETURNING / ORDER BY / LIMIT 之前）的文本区间。
-
-    只看 WHERE 区间有两个原因：UPDATE 的 `SET auction_pending=false` 不属于谓词；
-    语句其它部分的列引用（SELECT 列清单）也不该按布尔谓词判定。
-    """
-    start = _WHERE_RE.search(sql)
-    if start is None:
-        return None
-    tail = sql[start.end() :]
-    end = _WHERE_END_RE.search(tail)
-    return tail[: end.start()] if end else tail
-
-
-def _prev_significant(tokens: list[str], i: int) -> str | None:
-    """列引用向左找邻接 token：跳过表限定符（`t.` / `schema.t.`）与开括号。"""
-    j = i - 1
-    while j >= 0:
-        tok = tokens[j].lower()
-        if tok == "(":
-            j -= 1
-            continue
-        if tok == "." and j >= 1 and _IDENT_RE.fullmatch(tokens[j - 1]):
-            j -= 2
-            continue
-        return tok
-    return None
-
-
-def _next_significant(tokens: list[str], i: int) -> str | None:
-    """列引用向右找邻接 token：跳过收括号（`(col)` 允许，`(col) IS true` 不允许）。"""
-    j = i + 1
-    while j < len(tokens) and tokens[j] == ")":
-        j += 1
-    return tokens[j].lower() if j < len(tokens) else None
-
-
-def _predicate_violations(sql: str) -> list[str]:
-    """返回裸列契约的违反项；空列表 = 通过。按 WHERE 区间内的 token 邻接判定。"""
-    region = _where_region(sql)
-    if region is None:
-        return [f"语句没有 WHERE 区间，无法判定谓词写法：{sql}"]
-    tokens = _TOKEN_RE.findall(region.lower())
-    hits = [i for i, tok in enumerate(tokens) if tok == _COLUMN]
-    if not hits:
-        return [f"WHERE 区间没有 {_COLUMN} 谓词：{sql}"]
-    problems: list[str] = []
-    for i in hits:
-        before = _prev_significant(tokens, i)
-        after = _next_significant(tokens, i)
-        if before not in _ALLOWED_BEFORE or after not in _ALLOWED_AFTER:
-            around = " ".join(tokens[max(i - 3, 0) : i + 4])
-            problems.append(f"`… {around} …`：前邻 {before!r} / 后邻 {after!r}")
-    return problems
-
-
-def _assert_bare_predicate(sql: str) -> None:
-    problems = _predicate_violations(sql)
-    assert not problems, (
-        "布尔谓词不是与部分索引谓词 `WHERE auction_pending` 一致的裸列写法：\n  "
-        + "\n  ".join(problems)
-        + "\n事实口径（EXPLAIN 实测）：`IS true` 这类写法 PG 无法证明与索引谓词蕴含、"
-        "查询丢部分索引（`IS NOT FALSE` / `CASE` 同理）；`= true` 会被常量折叠成裸列、"
-        "当前与裸列同 plan，同样被本契约拒绝是因为要求与索引谓词逐字一致的规范形，"
-        "不是因为它丢索引。\n"
-        f"SQL：{sql}"
-    )
-
-
-def _render(stmt):
-    return str(
-        stmt.compile(
-            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
-        )
-    )
-
-
 # ---------------------------------------------------------------------------
 # checker 自身：合成用例钉住「挡什么、不误红什么」（不依赖真库）
 # ---------------------------------------------------------------------------
@@ -176,58 +94,58 @@ def _render(stmt):
 
 def test_checker_accepts_bare_predicate_in_any_conjunction_position() -> None:
     status_in = OmsOrder.status.in_(["submitted", "partial"])
-    first = _render(select(OmsOrder.id).where(OmsOrder.auction_pending, status_in))
-    last = _render(select(OmsOrder.id).where(status_in, OmsOrder.auction_pending))
-    assert _predicate_violations(first) == []
-    assert _predicate_violations(last) == []
+    first = render_sql(select(OmsOrder.id).where(OmsOrder.auction_pending, status_in))
+    last = render_sql(select(OmsOrder.id).where(status_in, OmsOrder.auction_pending))
+    assert predicate_violations(first, _COLUMN) == []
+    assert predicate_violations(last, _COLUMN) == []
 
 
 def test_checker_accepts_table_alias() -> None:
     aliased_order = aliased(OmsOrder)
-    sql = _render(
+    sql = render_sql(
         select(aliased_order.id).where(aliased_order.auction_pending, true())
     )
-    assert _predicate_violations(sql) == []
+    assert predicate_violations(sql, _COLUMN) == []
 
 
 def test_checker_ignores_update_set_clause() -> None:
-    sql = _render(
+    sql = render_sql(
         update(OmsOrder)
         .where(OmsOrder.auction_pending, OmsOrder.status.in_(["submitted"]))
         .values(auction_pending=False)
     )
-    assert _predicate_violations(sql) == []
+    assert predicate_violations(sql, _COLUMN) == []
 
 
 @pytest.mark.parametrize(
     "render",
     [
         pytest.param(
-            lambda: _render(
+            lambda: render_sql(
                 select(OmsOrder.id).where(OmsOrder.auction_pending.is_(True))
             ),
             id="is-true",
         ),
         pytest.param(
-            lambda: _render(
+            lambda: render_sql(
                 select(OmsOrder.id).where(OmsOrder.auction_pending.is_not(False))
             ),
             id="is-not-false",
         ),
         pytest.param(
-            lambda: _render(
+            lambda: render_sql(
                 select(OmsOrder.id).where(OmsOrder.auction_pending == true())
             ),
             id="eq-true",
         ),
         pytest.param(
-            lambda: _render(
+            lambda: render_sql(
                 select(OmsOrder.id).where(true() == OmsOrder.auction_pending)
             ),
             id="true-eq-col",
         ),
         pytest.param(
-            lambda: _render(
+            lambda: render_sql(
                 select(OmsOrder.id).where(
                     OmsOrder.status.in_(["submitted", "partial"]),
                     OmsOrder.auction_pending.is_(True),
@@ -236,7 +154,7 @@ def test_checker_ignores_update_set_clause() -> None:
             id="is-true-in-later-conjunct",
         ),
         pytest.param(
-            lambda: _render(
+            lambda: render_sql(
                 select(OmsOrder.id).where(~OmsOrder.auction_pending)
             ),
             id="negated",
@@ -244,28 +162,28 @@ def test_checker_ignores_update_set_clause() -> None:
     ],
 )
 def test_checker_rejects_wrapped_forms(render: Callable[[], str]) -> None:
-    assert _predicate_violations(render()) != []
+    assert predicate_violations(render(), _COLUMN) != []
 
 
 def test_checker_rejects_case_wrapped_predicate() -> None:
-    sql = _render(
+    sql = render_sql(
         select(OmsOrder.id).where(
             case((OmsOrder.auction_pending, True), else_=False)
         )
     )
-    assert _predicate_violations(sql) != []
+    assert predicate_violations(sql, _COLUMN) != []
 
 
 def test_checker_rejects_missing_predicate() -> None:
-    sql = _render(select(OmsOrder.id).where(OmsOrder.status.in_(["submitted"])))
-    assert _predicate_violations(sql) != []
+    sql = render_sql(select(OmsOrder.id).where(OmsOrder.status.in_(["submitted"])))
+    assert predicate_violations(sql, _COLUMN) != []
 
 
 def test_eq_true_failure_message_states_the_measured_fact() -> None:
     """P3-1 文案纠正：`= true` 与裸列同 plan，只有 `IS true` 这类写法丢索引。"""
-    sql = _render(select(OmsOrder.id).where(OmsOrder.auction_pending == true()))
+    sql = render_sql(select(OmsOrder.id).where(OmsOrder.auction_pending == true()))
     with pytest.raises(AssertionError) as excinfo:
-        _assert_bare_predicate(sql)
+        assert_bare_predicate(sql, _COLUMN)
     message = str(excinfo.value)
     assert "常量折叠" in message, "失败文案必须说明 `= true` 会被折叠、不丢索引"
     assert "IS true" in message, "失败文案必须点名真正丢索引的写法"
@@ -310,24 +228,9 @@ async def _temp_repo() -> AsyncIterator[
         await engine.dispose()
 
 
-async def _executed_sql(engine, call: Callable[[], Awaitable[object]]) -> list[str]:
-    """执行 `call`，返回期间实际发给驱动的语句文本（before_cursor_execute）。"""
-    captured: list[str] = []
-
-    def _before(conn, cursor, statement, parameters, context, executemany):
-        captured.append(statement)
-
-    event.listen(engine.sync_engine, "before_cursor_execute", _before)
-    try:
-        await call()
-    finally:
-        event.remove(engine.sync_engine, "before_cursor_execute", _before)
-    return captured
-
-
 async def test_list_auction_pending_orders_executes_bare_predicate() -> None:
     async with _temp_repo() as (repo, _account_id, engine):
-        stmts = await _executed_sql(
+        stmts = await capture_statements(
             engine,
             lambda: repo.list_auction_pending_orders(since=SINCE, before=BEFORE),
         )
@@ -337,12 +240,12 @@ async def test_list_auction_pending_orders_executes_bare_predicate() -> None:
     )
     assert stmts[0].lower().lstrip().startswith("select"), stmts[0]
     assert "oms_order" in stmts[0].lower(), stmts[0]
-    _assert_bare_predicate(stmts[0])
+    assert_bare_predicate(stmts[0], _COLUMN)
 
 
 async def test_clear_auction_pending_executes_bare_predicate() -> None:
     async with _temp_repo() as (repo, _account_id, engine):
-        stmts = await _executed_sql(
+        stmts = await capture_statements(
             engine, lambda: repo.clear_auction_pending(since=SINCE)
         )
     assert len(stmts) == 1, (
@@ -351,7 +254,7 @@ async def test_clear_auction_pending_executes_bare_predicate() -> None:
     assert stmts[0].lower().lstrip().startswith("update oms_order"), stmts[0]
     # 实发 UPDATE 带 RETURNING（synchronize_session 自动降级 fetch）——判定按这条
     # 真实文本，而不是 ORM 语句对象不带 RETURNING 的编译文本（评审 P3-2）。
-    _assert_bare_predicate(stmts[0])
+    assert_bare_predicate(stmts[0], _COLUMN)
 
 
 # ---------------------------------------------------------------------------
