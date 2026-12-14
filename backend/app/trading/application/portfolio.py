@@ -12,7 +12,8 @@ from uuid import UUID
 from app.core.config import Settings
 from app.shared.kernel.errors import DataUnavailable, NotFound
 from app.shared.kernel.result import ToolResult, ok
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import now_cn, to_cn
+from app.shared.kernel.trading_rules import Side
 from app.trading.application.orders import (
     audit_cross_agent_read,
     can_read_account,
@@ -21,7 +22,7 @@ from app.trading.application.orders import (
     resolve_read_account,
 )
 from app.trading.application.protection import trigger_payload
-from app.trading.domain.models import Account, Order, Position, QuoteView
+from app.trading.domain.models import Account, Order, Position, QuoteView, Trade, money
 from app.trading.domain.ports import MarketReadPort, TradingRepository
 from app.trading.domain.position_metrics import position_metrics
 from app.trading.domain.scope import READ_SCOPE_OWNER, ReadScope
@@ -81,6 +82,50 @@ async def _positions_with_price(
         for row in rows:
             row["position_pct"] = Decimal(row["market_value"]) / equity if complete_prices and equity > 0 else None
     return rows, gaps, Decimal(market_value).quantize(Decimal("0.01"))
+
+
+async def _closed_positions_with_price(
+    repo: TradingRepository, market: MarketReadPort, account: Account
+) -> tuple[list[dict], list[str]]:
+    """当日清仓行（已卖光的持仓）：与在持仓同一套指标，供前端单独成表。"""
+    loader = getattr(repo, "list_closed_positions", None)
+    if loader is None:  # 只实现读持仓的仓储替身（单测）不提供清仓行
+        return [], []
+    today = now_cn().date()
+    closed = await loader(account.id, today)
+    if not closed:
+        return [], []
+    codes = [position.code for position in closed]
+    quotes, missing = await _quote_map(market, codes)
+    history = await repo.list_position_trades(account.id, codes)
+    trades_by_code: dict[str, list[Trade]] = {}
+    for trade in history:
+        trades_by_code.setdefault(trade.code, []).append(trade)
+    rows: list[dict] = []
+    for position in closed:
+        quote = quotes.get(position.code)
+        view = replace(position, last_price=quote.price) if quote is not None else position
+        row = view.to_payload()
+        row["name"] = quote.name if quote else None
+        row["quote_as_of"] = quote.as_of if quote else None
+        row.update(
+            position_metrics(view, quote, trades_by_code.get(position.code, []), today=today)
+        )
+        sold_today = [
+            trade
+            for trade in trades_by_code.get(position.code, [])
+            if trade.traded_at is not None
+            and to_cn(trade.traded_at).date() == today
+            and trade.side is Side.SELL
+        ]
+        qty = sum(trade.qty for trade in sold_today)
+        net = sum((trade.amount - trade.fee.total for trade in sold_today), Decimal(0))
+        row["closed_qty"] = qty
+        row["closed_net_amount"] = money(net)
+        row["closed_avg_price"] = money(net / qty) if qty else None
+        row["closed_at"] = max((trade.traded_at for trade in sold_today), default=None)
+        rows.append(row)
+    return rows, [f"{code}:quote.missing" for code in missing]
 
 
 def _account_payload(account: Account, market_value: Decimal) -> dict:
@@ -354,6 +399,7 @@ async def list_positions(
         tool=tool,
     )
     rows, gaps, _ = await _positions_with_price(repo, market, account, details=True)
+    closed_rows, closed_gaps = await _closed_positions_with_price(repo, market, account)
     triggers = await repo.list_triggers_by_account(
         _account_key(account),
         statuses=[
@@ -373,9 +419,18 @@ async def list_positions(
         row["unprotected_qty"] = max(0, total - protected)
         row["protection"] = payloads
     return ok(
-        {**_account_echo(account), "items": rows, "count": len(rows)},
-        evidence=f"共 {len(rows)} 只持仓",
-        gaps=gaps,
+        {
+            **_account_echo(account),
+            "items": rows,
+            "count": len(rows),
+            "closed_items": closed_rows,
+            "closed_count": len(closed_rows),
+        },
+        evidence=(
+            f"共 {len(rows)} 只持仓"
+            + (f"；今日清仓 {len(closed_rows)} 只（已计入当日盈亏）" if closed_rows else "")
+        ),
+        gaps=[*gaps, *closed_gaps],
         as_of=now_cn(),
     )
 

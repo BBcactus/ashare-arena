@@ -20,6 +20,7 @@ import {
 } from "@/lib/read-scope";
 import type {
   AccountFact,
+  ClosedPositionItem,
   OrderFact,
   OrderItem,
   PortfolioAccountItem,
@@ -97,24 +98,56 @@ function itemsOf<T>(r: ToolResult<{ items: T[]; count: number }>): ToolResult<T[
   return { ...r, fact: r.fact?.items ?? [] };
 }
 
-/** 持仓：3s 刷新。 */
-export function usePositions(
+/** 持仓响应原始形态：在持仓 + 当日清仓两个列表共用一次请求。 */
+interface PositionsFact {
+  items: PositionItem[];
+  closed_items?: ClosedPositionItem[];
+  count: number;
+  closed_count?: number;
+}
+
+/** 持仓接口的公共 queryFn（两个 hook 共用同一 queryKey，缓存里只存这一份原始响应）。 */
+function usePositionsQuery(
   scope: TradeScope | null,
   readScope: ReadScope = READ_SCOPE_DEFAULT,
 ) {
   return useQuery({
     queryKey: ["portfolio", "positions", ...scopeKey(scope), readScope],
     queryFn: async () =>
-      itemsOf<PositionItem>(
-        await apiGet<ToolResult<{ items: PositionItem[]; count: number }>>(
-          "/portfolio/position",
-          { account_id: scope?.accountId, ...readScopeParams(readScope) },
-          { agentId: scope?.agentId ?? null },
-        ),
+      apiGet<ToolResult<PositionsFact>>(
+        "/portfolio/position",
+        { account_id: scope?.accountId, ...readScopeParams(readScope) },
+        { agentId: scope?.agentId ?? null },
       ),
     refetchInterval: 3000,
     enabled: scope !== null,
   });
+}
+
+/** 持仓：3s 刷新。 */
+export function usePositions(
+  scope: TradeScope | null,
+  readScope: ReadScope = READ_SCOPE_DEFAULT,
+) {
+  const query = usePositionsQuery(scope, readScope);
+  const data = query.data
+    ? { ...query.data, fact: query.data.fact?.items ?? [] }
+    : query.data;
+  return { ...query, data };
+}
+
+/**
+ * 当日清仓持仓（已卖光的持仓）：与 `usePositions` 共用同一个 queryKey/queryFn，
+ * React Query 去重后只发一次请求，这里只把 `closed_items` 摊出来。
+ * 清仓行的当日盈亏与在持仓同一口径，两张表加起来才对得上账户顶部的当日盈亏。
+ */
+export function useClosedPositions(
+  scope: TradeScope | null,
+  readScope: ReadScope = READ_SCOPE_DEFAULT,
+) {
+  const query = usePositionsQuery(scope, readScope);
+  const data = query.data?.fact?.closed_items ?? [];
+  return { ...query, data };
 }
 
 /** 委托：2s 刷新（撮合每 3s 一轮，订单状态变化要跟手）。 */

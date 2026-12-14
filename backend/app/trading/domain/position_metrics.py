@@ -64,12 +64,18 @@ def position_metrics(
     diluted_cost = None
     total_pnl = None
     realized = None
-    if complete and position.qty_total > 0 and round_buys > 0:
-        basis = round_buys - round_sells
-        diluted_cost = (basis / position.qty_total).quantize(Decimal("0.0001"))
-        if valid_quote:
-            total_pnl = money(position.last_price * position.qty_total - basis)
-            realized = money(total_pnl - position.pnl)
+    if complete and round_buys > 0:
+        if position.qty_total > 0:
+            basis = round_buys - round_sells
+            diluted_cost = (basis / position.qty_total).quantize(Decimal("0.0001"))
+            if valid_quote:
+                total_pnl = money(position.last_price * position.qty_total - basis)
+                realized = money(total_pnl - position.pnl)
+        else:
+            # 当日清仓行（qty_total=0）：本轮全部卖出，已实现 = 卖出净额 − 买入含费，
+            # 也就是这笔持仓的累计盈亏；摊薄成本/回本涨幅对 0 股持仓没有意义。
+            total_pnl = money(round_sells - round_buys)
+            realized = total_pnl
     result = {
         "pnl_pct": position.pnl / cost_amount if valid_quote and cost_amount > 0 else None,
         "realized_pnl": realized,
