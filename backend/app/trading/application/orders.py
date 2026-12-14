@@ -601,7 +601,15 @@ async def place_order(
         if security is None:
             raise NotFound(f"证券不存在: {code}", code="stock.not_found")
 
-        position = await repo.get_position(account.id, code, for_update=True)
+        # 锁序不变量：BUY 在取账户咨询锁 / 账户行之前**不得**持有持仓行锁。
+        # 撮合与清算按「账户行 → 持仓行」加锁，这里反着来就是 ABBA（roadmap #20④，
+        # 真库实测 40P01）。BUY 不需要这一行：买入不改它（`frozen_qty` 只在卖单
+        # 冻结/撤单/成交里动），`validate_buy_qty` 不看持仓，可卖数量只对 SELL
+        # 有意义；BUY 路径只把 `position` 作为 `check_agent_rules` 的只读输入。
+        # SELL 要冻 `frozen_qty`，行锁必需。
+        position = await repo.get_position(
+            account.id, code, for_update=side is Side.SELL
+        )
         if side is Side.BUY:
             valid, reason = validate_buy_qty(code, cmd.qty)
         else:
