@@ -603,7 +603,9 @@ class TradingAccountAdapter:
         async with trading_repo_scope() as repo:
             if dedupe_key and await repo.get_ledger_by_dedupe(dedupe_key) is not None:
                 return True
-            account = await repo.get_account(account_id, for_update=True)
+            # 锁内列读（roadmap #20③）：余额是按锁内现金算的，必须读库值；若命中
+            # 会话身份映射的旧快照，会按旧 cash 算新余额并整行写回。
+            account = await repo.get_account_for_update(account_id)
             if account is None:
                 return False
             if amount < 0 and account.available_cash < -amount:

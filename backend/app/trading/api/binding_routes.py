@@ -138,7 +138,13 @@ async def _owned_agent(
 
 
 async def _owned_account(repo, session, user, account_id: UUID, *, for_update: bool = False):
-    account = await repo.get_account(account_id, for_update=for_update)
+    # `for_update` 的调用方都是「先读后改」的写路径（规则更新）：必须锁内列读。
+    # `get_account(for_update=True)` 只加锁不刷新，命中身份映射时仍是旧快照
+    # （roadmap #20③），随后 `save_account` 会把并发入金/结算写回旧值。
+    if for_update:
+        account = await repo.get_account_for_update(account_id)
+    else:
+        account = await repo.get_account(account_id)
     if account is None or account.principal_id not in await _my_principals(session, user):
         # 与「不存在」同码：不暴露别人账户是否存在
         raise NotFound("账户不存在", code="account.not_found")
