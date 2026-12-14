@@ -69,7 +69,7 @@ class FakeIdentityRepo:
         self.emitted = []
 
     async def get_agent_by_owner(
-        self, owner_user_id: int, agent_id: int, *, include_deleted: bool = True
+        self, owner_user_id: int, agent_id: int, *, include_deleted: bool = False
     ) -> Agent | None:
         for agent in self.agents:
             if agent.id == agent_id and agent.owner_user_id == owner_user_id:

@@ -83,10 +83,13 @@ def _looks_like_jwt(token: str) -> bool:
     return token.count(".") == 2
 
 
-async def user_identity(token: str, wanted: str) -> AgentIdentity:
+async def user_identity(
+    token: str, wanted: str, *, include_deleted: bool = False
+) -> AgentIdentity:
     """用户 JWT → 选一个「我的 agent」作为操作身份（`X-Arena-Agent` 指定，缺省取 active）。
 
-    用户只能操作自己的 agent；选他人的一律 404（防枚举）。
+    用户只能操作自己的 agent；选他人的一律 404（防枚举）。`include_deleted=True` 只给
+    只读历史入口用：软删 agent 的 DM 历史仍属于这个用户，但写路径绝不能借这个开关复活。
     """
     payload = decode_token(token, secret=settings.user_jwt_secret)
     async with session_scope() as session:
@@ -94,7 +97,12 @@ async def user_identity(token: str, wanted: str) -> AgentIdentity:
         user = await load_user(repo, payload["subject"])
         if user.user.id != payload["uid"]:
             raise Unauthorized("登录凭证与账号不匹配")
-        agent = pick_owned_agent(await repo.list_agents_by_owner(user.user.id), wanted)
+        agent = pick_owned_agent(
+            await repo.list_agents_by_owner(
+                user.user.id, include_deleted=include_deleted
+            ),
+            wanted,
+        )
         principal = await repo.get_principal(agent.principal_id)
         if principal is None:
             raise Unauthorized("agent 的 principal 缺失")
@@ -103,14 +111,14 @@ async def user_identity(token: str, wanted: str) -> AgentIdentity:
         )
 
 
-async def require_agent(request: Request) -> AgentIdentity:
-    """需要 agent 身份（MCP 工具 / 会话接口）。
-
-    三种凭证来源，优先级：用户 JWT（带 `X-Arena-Agent` 选 agent）→ apikey → dev 兜底。
-    """
+async def _resolve_agent(request: Request, *, include_deleted: bool) -> AgentIdentity:
     key = extract_key(request)
     if key and _looks_like_jwt(key):
-        return await user_identity(key, request.headers.get(AGENT_HEADER, "").strip())
+        return await user_identity(
+            key,
+            request.headers.get(AGENT_HEADER, "").strip(),
+            include_deleted=include_deleted,
+        )
     if key:
         identity = await authenticate_key(key)
         if identity is None:
@@ -119,6 +127,23 @@ async def require_agent(request: Request) -> AgentIdentity:
     if settings.api_auth_required:
         raise Unauthorized("缺少 apikey（Authorization: Bearer <key>）")
     return await dev_identity()
+
+
+async def require_agent(request: Request) -> AgentIdentity:
+    """需要 agent 身份（MCP 工具 / 会话接口）。
+
+    三种凭证来源，优先级：用户 JWT（带 `X-Arena-Agent` 选 agent）→ apikey → dev 兜底。
+    """
+    return await _resolve_agent(request, include_deleted=False)
+
+
+async def require_read_agent(request: Request) -> AgentIdentity:
+    """只读历史入口的 agent 身份：用户 JWT 可以选自己名下已软删的 agent。
+
+    只有 `GET /chat/messages`、附件下载这类「看历史」的路由用它；任何写路径仍走
+    `require_agent`，软删 agent 拿不到可操作身份。
+    """
+    return await _resolve_agent(request, include_deleted=True)
 
 
 async def require_owner(request: Request) -> str:
@@ -160,6 +185,7 @@ def _warn_dev_owner_once() -> None:
 
 
 AgentIdentityDep = Annotated[AgentIdentity, Depends(require_agent)]
+ReadAgentIdentityDep = Annotated[AgentIdentity, Depends(require_read_agent)]
 OwnerDep = Annotated[str, Depends(require_owner)]
 
 

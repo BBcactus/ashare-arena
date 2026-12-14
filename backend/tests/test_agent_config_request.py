@@ -81,7 +81,7 @@ class FakeIdentityRepo:
         return self.agent if agent_id == self.agent.id else None
 
     async def get_agent_by_owner(
-        self, owner_user_id: UUID, agent_id: UUID, *, include_deleted: bool = True
+        self, owner_user_id: UUID, agent_id: UUID, *, include_deleted: bool = False
     ) -> Agent | None:
         if agent_id != self.agent.id:
             return None

@@ -119,7 +119,7 @@ class FakeRepo:
         self.logins.append((user_account_id, at))
 
     async def list_agents_by_owner(
-        self, owner_user_id: int, *, include_deleted: bool = True
+        self, owner_user_id: int, *, include_deleted: bool = False
     ) -> list[Agent]:
         return [
             a

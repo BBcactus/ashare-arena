@@ -23,11 +23,10 @@ from uuid import UUID
 
 import pytest
 import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from httpx import AsyncClient
+from sqlalchemy import bindparam, text
 
 from app.core.config import settings
-from app.main import app
 from app.shared.infra.db import session_scope
 from app.shared.kernel.jwt import encode_token
 
@@ -92,6 +91,131 @@ async def _insert_agent(
             )
         ).scalar_one()
     )
+
+
+async def _insert_capital_account(
+    session: Any, *, principal_id: UUID, name: str, cash: str
+) -> UUID:
+    """给 agent principal 建一个现金账户（竞赛奖金账户同形）。"""
+    return (
+        (
+            await session.execute(
+                text(
+                    "INSERT INTO capital_account "
+                    "(principal_id, name, initial_capital, cash, withdrawable_cash, source) "
+                    "VALUES (:pid, :name, :cash, :cash, :cash, 'personal') RETURNING id"
+                ),
+                {"pid": principal_id, "name": name, "cash": cash},
+            )
+        ).scalar_one()
+    )
+
+
+async def _insert_note(session: Any, *, agent_id: UUID, claim: str) -> int:
+    """写一条 note，让 DELETE 走软删分支（note 在 HISTORY_TABLES 里）。"""
+    return (
+        (
+            await session.execute(
+                text(
+                    "INSERT INTO note (agent_id, subject, claim, evidence, confidence, as_of) "
+                    "VALUES (:aid, 'probe', :claim, 'probe', 0.9, now()) RETURNING id"
+                ),
+                {"aid": agent_id, "claim": claim},
+            )
+        ).scalar_one()
+    )
+
+
+async def _insert_chat_message(
+    session: Any, *, agent_id: UUID, role: str, content: str
+) -> int:
+    return (
+        (
+            await session.execute(
+                text(
+                    "INSERT INTO chat_message (agent_id, role, content) "
+                    "VALUES (:aid, :role, :content) RETURNING id"
+                ),
+                {"aid": agent_id, "role": role, "content": content},
+            )
+        ).scalar_one()
+    )
+
+
+async def _insert_room(session: Any, *, owner_user_id: UUID, name: str) -> int:
+    return (
+        (
+            await session.execute(
+                text(
+                    "INSERT INTO chat_room (owner_user_id, name) "
+                    "VALUES (:uid, :name) RETURNING id"
+                ),
+                {"uid": owner_user_id, "name": name},
+            )
+        ).scalar_one()
+    )
+
+
+async def _insert_room_member(session: Any, *, room_id: int, agent_id: UUID) -> None:
+    await session.execute(
+        text(
+            "INSERT INTO chat_room_member (room_id, agent_id) "
+            "VALUES (:rid, :aid) ON CONFLICT DO NOTHING"
+        ),
+        {"rid": room_id, "aid": agent_id},
+    )
+
+
+async def _insert_room_message(
+    session: Any, *, room_id: int, sender_type: str, sender_id: UUID | None, content: str
+) -> int:
+    return (
+        (
+            await session.execute(
+                text(
+                    "INSERT INTO chat_room_message "
+                    "(room_id, sender_type, sender_id, content) "
+                    "VALUES (:rid, :sender_type, :sid, :content) RETURNING id"
+                ),
+                {
+                    "rid": room_id,
+                    "sender_type": sender_type,
+                    "sid": sender_id,
+                    "content": content,
+                },
+            )
+        ).scalar_one()
+    )
+
+
+async def _user_principal_id(username: str) -> UUID:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text("SELECT principal_id FROM user_account WHERE username = :u"),
+                {"u": username},
+            )
+        ).scalar_one()
+
+
+async def _user_account_id(username: str) -> UUID:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text("SELECT id FROM user_account WHERE username = :u"),
+                {"u": username},
+            )
+        ).scalar_one()
+
+
+async def _agent_principal_id(agent_id: UUID) -> UUID:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text("SELECT principal_id FROM agent WHERE id = :aid"),
+                {"aid": agent_id},
+            )
+        ).scalar_one()
 
 
 async def _seed_user(
@@ -166,38 +290,135 @@ async def _seed_platform_agent(session: Any, tag: str) -> UUID:
 
 
 async def _cleanup(seeded: Seeded) -> None:
+    """按「子表 → 主表」清掉本用例造的数据（含软删/聊天/账户）。"""
+    agent_ids = [
+        seeded.a_agent,
+        seeded.a_deleted_agent,
+        seeded.b_agent,
+        seeded.b_deleted_agent,
+        seeded.platform_agent,
+    ]
+    usernames = [f"{seeded.tag}-a", f"{seeded.tag}-b"]
+    principal_names = [
+        f"{seeded.tag}-a",
+        f"{seeded.tag}-b",
+        f"{seeded.tag}-a-agent",
+        f"{seeded.tag}-a-deleted-agent",
+        f"{seeded.tag}-b-agent",
+        f"{seeded.tag}-b-deleted-agent",
+        f"{seeded.tag}-platform",
+    ]
+
     async with session_scope() as session:
-        for agent_id in (
-            seeded.a_agent,
-            seeded.a_deleted_agent,
-            seeded.b_agent,
-            seeded.b_deleted_agent,
-            seeded.platform_agent,
-        ):
+        user_ids = (
             await session.execute(
-                text("DELETE FROM agent WHERE id = :aid"), {"aid": agent_id}
+                text(
+                    "SELECT id FROM user_account WHERE username IN :names"
+                ).bindparams(bindparam("names", expanding=True)),
+                {"names": usernames},
             )
-        for username in (f"{seeded.tag}-a", f"{seeded.tag}-b"):
+        ).scalars().all()
+        agent_principals = (
             await session.execute(
-                text("DELETE FROM user_account WHERE username = :username"),
-                {"username": username},
+                text(
+                    "SELECT principal_id FROM agent WHERE id IN :ids"
+                ).bindparams(bindparam("ids", expanding=True)),
+                {"ids": agent_ids},
             )
-        for name in (
-            f"{seeded.tag}-a",
-            f"{seeded.tag}-b",
-            f"{seeded.tag}-a-agent",
-            f"{seeded.tag}-a-deleted-agent",
-            f"{seeded.tag}-b-agent",
-            f"{seeded.tag}-b-deleted-agent",
-            f"{seeded.tag}-platform",
-        ):
+        ).scalars().all()
+        user_principals = (
             await session.execute(
-                text("DELETE FROM principal WHERE display_name = :name"), {"name": name}
+                text(
+                    "SELECT principal_id FROM user_account WHERE id IN :ids"
+                ).bindparams(bindparam("ids", expanding=True)),
+                {"ids": user_ids},
             )
+        ).scalars().all()
+        principal_ids = list({*agent_principals, *user_principals})
+
+        if user_ids:
+            room_ids = (
+                await session.execute(
+                    text(
+                        "SELECT id FROM chat_room WHERE owner_user_id IN :ids"
+                    ).bindparams(bindparam("ids", expanding=True)),
+                    {"ids": user_ids},
+                )
+            ).scalars().all()
+            if room_ids:
+                await session.execute(
+                    text(
+                        "DELETE FROM chat_room_message WHERE room_id IN :ids"
+                    ).bindparams(bindparam("ids", expanding=True)),
+                    {"ids": room_ids},
+                )
+                await session.execute(
+                    text(
+                        "DELETE FROM chat_room_member WHERE room_id IN :ids"
+                    ).bindparams(bindparam("ids", expanding=True)),
+                    {"ids": room_ids},
+                )
+                await session.execute(
+                    text(
+                        "DELETE FROM chat_room WHERE id IN :ids"
+                    ).bindparams(bindparam("ids", expanding=True)),
+                    {"ids": room_ids},
+                )
+        await session.execute(
+            text("DELETE FROM chat_room_member WHERE agent_id IN :ids").bindparams(
+                bindparam("ids", expanding=True)
+            ),
+            {"ids": agent_ids},
+        )
+        await session.execute(
+            text("DELETE FROM chat_message WHERE agent_id IN :ids").bindparams(
+                bindparam("ids", expanding=True)
+            ),
+            {"ids": agent_ids},
+        )
+        await session.execute(
+            text("DELETE FROM note WHERE agent_id IN :ids").bindparams(
+                bindparam("ids", expanding=True)
+            ),
+            {"ids": agent_ids},
+        )
+        await session.execute(
+            text("DELETE FROM agent_account_binding WHERE agent_id IN :ids").bindparams(
+                bindparam("ids", expanding=True)
+            ),
+            {"ids": agent_ids},
+        )
+        if principal_ids:
+            await session.execute(
+                text(
+                    "DELETE FROM capital_account WHERE principal_id IN :ids"
+                ).bindparams(bindparam("ids", expanding=True)),
+                {"ids": principal_ids},
+            )
+        await session.execute(
+            text("DELETE FROM agent WHERE id IN :ids").bindparams(
+                bindparam("ids", expanding=True)
+            ),
+            {"ids": agent_ids},
+        )
+        await session.execute(
+            text("DELETE FROM user_account WHERE id IN :ids").bindparams(
+                bindparam("ids", expanding=True)
+            ),
+            {"ids": user_ids},
+        )
+        await session.execute(
+            text("DELETE FROM principal WHERE display_name IN :names").bindparams(
+                bindparam("names", expanding=True)
+            ),
+            {"names": principal_names},
+        )
 
 
 @pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
-async def client_and_seed() -> AsyncIterator[tuple[AsyncClient, Seeded]]:
+async def client_and_seed(
+    api_client: AsyncClient,
+) -> AsyncIterator[tuple[AsyncClient, Seeded]]:
     try:
         async with session_scope() as session:
             await session.execute(text("select 1"))
@@ -223,11 +444,7 @@ async def client_and_seed() -> AsyncIterator[tuple[AsyncClient, Seeded]]:
         b_headers=b_headers,
     )
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app, raise_app_exceptions=False),
-            base_url="http://test",
-        ) as client:
-            yield client, seeded
+        yield api_client, seeded
     finally:
         await _cleanup(seeded)
 
@@ -434,3 +651,210 @@ async def test_other_users_write_is_404(client_and_seed) -> None:
         json={"name": f"{seeded.tag}-b-renamed"},
     )
     assert owner.status_code == 200, owner.text
+
+
+# ---------------------------------------------------- B1 软删 agent 的资金账户
+
+
+async def test_soft_deleted_agent_account_stays_visible(client_and_seed) -> None:
+    """删除 agent 不等于删除它的现金账户：`/my/accounts` 与详情都仍可达。"""
+    client, seeded = client_and_seed
+    principal_id = await _agent_principal_id(seeded.a_deleted_agent)
+    async with session_scope() as session:
+        account_id = await _insert_capital_account(
+            session,
+            principal_id=principal_id,
+            name=f"{seeded.tag}-deleted-wallet",
+            cash="9999.00",
+        )
+
+    listing = await client.get("/api/v1/my/accounts", headers=seeded.a_headers)
+    assert listing.status_code == 200, listing.text
+    items = listing.json()["data"]["items"]
+    wallet = next(item for item in items if item["account_id"] == str(account_id))
+    assert wallet["cash"] == 9999.0
+
+    detail = await client.get(
+        f"/api/v1/my/accounts/{account_id}", headers=seeded.a_headers
+    )
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["data"]["cash"] == 9999.0
+
+    overview = await client.get("/api/v1/my/overview", headers=seeded.a_headers)
+    assert overview.status_code == 200, overview.text
+    summary = overview.json()["data"]
+    assert summary["cash"] == 9999.0
+    assert summary["agents"]["total"] == 1  # agent 计数仍只算活 agent
+
+    # 配额口径：账户仍在用户名下且可操作，就仍占「最多 5 个」名额；
+    # 想释放名额只能归档/删除账户，不能靠删 agent 绕过。
+    from app.trading.infrastructure.sql_repository import SqlTradingRepository
+
+    user_principal = await _user_principal_id(f"{seeded.tag}-a")
+    async with session_scope() as session:
+        active = await SqlTradingRepository(session).count_active_personal_accounts(
+            user_principal
+        )
+    assert active == 1
+
+
+async def test_delete_agent_keeps_its_account_visible(client_and_seed) -> None:
+    """真实 `DELETE /my/agents/{id}`（有 note → 软删）前后，账户不消失、现金不变。"""
+    client, seeded = client_and_seed
+    principal_id = await _agent_principal_id(seeded.a_agent)
+    async with session_scope() as session:
+        account_id = await _insert_capital_account(
+            session,
+            principal_id=principal_id,
+            name=f"{seeded.tag}-live-wallet",
+            cash="12345.00",
+        )
+        await _insert_note(session, agent_id=seeded.a_agent, claim="force soft delete")
+
+    before = await client.get("/api/v1/my/accounts", headers=seeded.a_headers)
+    assert before.status_code == 200, before.text
+    assert str(account_id) in {
+        item["account_id"] for item in before.json()["data"]["items"]
+    }
+
+    deleted = await client.delete(
+        f"/api/v1/my/agents/{seeded.a_agent}", headers=seeded.a_headers
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["data"]["mode"] == "soft"
+
+    after = await client.get("/api/v1/my/accounts", headers=seeded.a_headers)
+    assert after.status_code == 200, after.text
+    wallet = next(
+        item
+        for item in after.json()["data"]["items"]
+        if item["account_id"] == str(account_id)
+    )
+    assert wallet["cash"] == 12345.0
+
+    detail = await client.get(
+        f"/api/v1/my/accounts/{account_id}", headers=seeded.a_headers
+    )
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["data"]["cash"] == 12345.0
+    assert (await _agent_row(seeded.a_agent))[1] is not None
+
+
+# ------------------------------------------------ B2 软删 agent 的聊天历史
+
+
+async def test_deleted_agent_dm_history_stays_readable(client_and_seed) -> None:
+    """私聊历史：inbox 仍列出、`GET /chat/messages` 仍能以软删 agent 打开。"""
+    client, seeded = client_and_seed
+    async with session_scope() as session:
+        await _insert_chat_message(
+            session,
+            agent_id=seeded.a_deleted_agent,
+            role="agent",
+            content=f"{seeded.tag}-old-dm",
+        )
+
+    inbox = await client.get("/api/v1/agent/inbox", headers=seeded.a_headers)
+    assert inbox.status_code == 200, inbox.text
+    dm = next(
+        item
+        for item in inbox.json()["data"]["fact"]["items"]
+        if item["agent_id"] == str(seeded.a_deleted_agent)
+    )
+    assert dm["last_message"]["content"] == f"{seeded.tag}-old-dm"
+
+    history = await client.get(
+        "/api/v1/chat/messages",
+        headers={**seeded.a_headers, "X-Arena-Agent": str(seeded.a_deleted_agent)},
+    )
+    assert history.status_code == 200, history.text
+    assert f"{seeded.tag}-old-dm" in {
+        item["content"] for item in history.json()["data"]["fact"]["items"]
+    }
+
+
+async def test_deleted_agent_group_author_keeps_its_name(client_and_seed) -> None:
+    """群聊：软删成员仍显示删除前的名字，不回落到 `agent#<uuid>`。"""
+    client, seeded = client_and_seed
+    user_id = await _user_account_id(f"{seeded.tag}-a")
+    async with session_scope() as session:
+        room_id = await _insert_room(
+            session, owner_user_id=user_id, name=f"{seeded.tag}-room"
+        )
+        await _insert_room_member(
+            session, room_id=room_id, agent_id=seeded.a_deleted_agent
+        )
+        await _insert_room_message(
+            session,
+            room_id=room_id,
+            sender_type="agent",
+            sender_id=seeded.a_deleted_agent,
+            content=f"{seeded.tag}-old-room-message",
+        )
+
+    rooms = await client.get("/api/v1/rooms", headers=seeded.a_headers)
+    assert rooms.status_code == 200, rooms.text
+    room = next(
+        item for item in rooms.json()["data"]["fact"]["items"] if item["id"] == room_id
+    )
+    assert room["last_message"]["sender_label"] == f"{seeded.tag}-a-deleted-agent"
+
+    detail = await client.get(f"/api/v1/rooms/{room_id}", headers=seeded.a_headers)
+    assert detail.status_code == 200, detail.text
+    member_ids = {item["agent_id"] for item in detail.json()["data"]["fact"]["members"]}
+    assert str(seeded.a_deleted_agent) in member_ids
+
+    messages = await client.get(
+        f"/api/v1/rooms/{room_id}/messages", headers=seeded.a_headers
+    )
+    assert messages.status_code == 200, messages.text
+    assert messages.json()["data"]["fact"]["items"][0]["sender_id"] == str(
+        seeded.a_deleted_agent
+    )
+
+
+# ------------------------------------------- B3 写入口参数化（软删一律 404）
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "kwargs"),
+    [
+        ("put", "/api/v1/my/agents/{aid}/web-access", {"json": {"allow_web": True}}),
+        ("post", "/api/v1/my/agents/{aid}/pairing-code", {"json": {}}),
+        ("post", "/api/v1/my/agents/{aid}/apikeys", {"json": {}}),
+        ("post", "/api/v1/my/agents/{aid}/unbind", {}),
+        (
+            "post",
+            "/api/v1/my/agents/{aid}/accounts",
+            {"json": {"account_id": str(uuid.uuid4())}},
+        ),
+        (
+            "post",
+            "/api/v1/my/agents/{aid}/calendar/entries",
+            {
+                "json": {
+                    "title": "probe",
+                    "due_at": "2030-01-01T10:00:00+08:00",
+                    "wake": False,
+                }
+            },
+        ),
+        ("post", "/api/v1/my/agents/{aid}/agenda/1/done", {"json": {}}),
+        ("delete", "/api/v1/my/agents/{aid}/calendar/entries/1", {}),
+    ],
+)
+async def test_soft_deleted_agent_write_matrix_is_404(
+    client_and_seed, method: str, path: str, kwargs: dict[str, Any]
+) -> None:
+    """A5 的代表性矩阵：各类 owner 写入口对软删 agent 都 404，且不改 agent 行。"""
+    client, seeded = client_and_seed
+    before = await _agent_row(seeded.a_deleted_agent)
+    response = await client.request(
+        method,
+        path.format(aid=seeded.a_deleted_agent),
+        headers=seeded.a_headers,
+        **kwargs,
+    )
+    assert response.status_code == 404, response.text
+    assert response.json()["data"]["code"] == "agent.not_owned"
+    assert await _agent_row(seeded.a_deleted_agent) == before
