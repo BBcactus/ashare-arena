@@ -512,6 +512,13 @@ export interface PositionItem {
   pnl: string;
   quote_as_of: string | null;
   pnl_pct?: string | null;
+  /** 本轮累计盈亏 = 浮动 + 已实现（后端 position_metrics） */
+  total_pnl?: string | null;
+  total_pnl_pct?: string | null;
+  /** 本轮已实现（卖出回收 − 卖出股数对应成本） */
+  realized_pnl?: string | null;
+  /** 摊薄成本 =（含费买入 − 卖出净额）/ 剩余股数，与 cost_price 并存 */
+  diluted_cost?: string | null;
   daily_pnl?: string | null;
   daily_pnl_pct?: string | null;
   daily_pnl_date?: string | null;

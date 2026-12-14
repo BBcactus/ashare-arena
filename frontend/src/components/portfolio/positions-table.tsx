@@ -19,7 +19,19 @@ interface PositionsTableProps {
   onSell: (position: PositionItem) => void;
 }
 
+function accumulatedPnl(position: PositionItem): string {
+  // 后端给了累计口径（浮动 + 已实现）就用它，老响应/缺明细时退回浮动
+  return position.total_pnl ?? position.pnl;
+}
+
+function displayCost(position: PositionItem): string {
+  return position.diluted_cost ?? position.cost_price;
+}
+
 function pnlPct(position: PositionItem): number | null {
+  if (position.total_pnl_pct !== undefined && position.total_pnl_pct !== null) {
+    return toNumber(position.total_pnl_pct);
+  }
   if (position.pnl_pct !== undefined) return toNumber(position.pnl_pct);
   const pnl = toNumber(position.pnl);
   const cost = toNumber(position.cost_price);
@@ -59,15 +71,20 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
     { key: "value", label: "市值", width: 140, value: (row) => quoted(row) ? toNumber(row.market_value) : null,
       render: (row) => <Pair top={<Link to={`/market/stock/${row.code}`} className="hover:underline">{row.name ?? row.code}</Link>}
         bottom={<span className="text-muted-foreground">{quoted(row) ? formatPrice(row.market_value) : "—"}</span>} /> },
-    { key: "pnl", label: "盈亏", width: 110, value: (row) => quoted(row) ? toNumber(row.pnl) : null,
-      render: (row) => <Pair top={quoted(row) ? formatSignedAmount(row.pnl) : "—"} bottom={quoted(row) ? formatRatioPct(pnlPct(row)) : "—"}
-        className={quoted(row) ? changeClass(row.pnl) : "text-muted-foreground"} /> },
+    { key: "pnl", label: "盈亏", width: 110, value: (row) => quoted(row) ? toNumber(accumulatedPnl(row)) : null,
+      render: (row) => <Pair top={quoted(row) ? formatSignedAmount(accumulatedPnl(row)) : "—"} bottom={quoted(row) ? formatRatioPct(pnlPct(row)) : "—"}
+        className={quoted(row) ? changeClass(accumulatedPnl(row)) : "text-muted-foreground"}
+        title={row.total_pnl != null
+          ? `累计盈亏 = 浮动 ${formatSignedAmount(row.pnl)} + 本轮已实现 ${formatSignedAmount(row.realized_pnl)}`
+          : "累计盈亏 = 持仓市值 − 本轮含费净投入"} /> },
     { key: "qty", label: "持仓/可用", width: 100, value: (row) => row.qty_total,
       render: (row) => <Pair top={row.qty_total} bottom={<span className="text-muted-foreground">{row.sellable_qty}</span>}
         title={`持仓 ${row.qty_total} 股，可卖 ${row.sellable_qty} 股${row.frozen_qty ? `，委托冻结 ${row.frozen_qty} 股` : ""}`} /> },
     { key: "price", label: "成本/现价", width: 100, value: (row) => quoted(row) ? toNumber(row.last_price) : null,
-      render: (row) => <Pair top={formatPrice(row.cost_price)} bottom={<span className="text-muted-foreground">{quoted(row) ? formatPrice(row.last_price) : "—"}</span>}
-        title={quoted(row) ? `行情 ${formatTradeTime(row.quote_as_of)}` : "无实时行情"} /> },
+      render: (row) => <Pair top={formatPrice(displayCost(row))} bottom={<span className="text-muted-foreground">{quoted(row) ? formatPrice(row.last_price) : "—"}</span>}
+        title={row.diluted_cost != null && row.diluted_cost !== row.cost_price
+          ? `摊薄成本 ${formatPrice(row.diluted_cost)}（已扣本轮卖出回收）；持仓成本 ${formatPrice(row.cost_price)}${quoted(row) ? `；行情 ${formatTradeTime(row.quote_as_of)}` : ""}`
+          : quoted(row) ? `行情 ${formatTradeTime(row.quote_as_of)}` : "无实时行情"} /> },
     { key: "daily", label: "当日盈亏", width: 120, value: (row) => quoted(row) ? toNumber(row.daily_pnl) : null,
       render: (row) => <Pair top={quoted(row) ? formatSignedAmount(row.daily_pnl) : "—"} bottom={quoted(row) ? formatRatioPct(row.daily_pnl_pct) : "—"}
         className={quoted(row) ? changeClass(row.daily_pnl) : "text-muted-foreground"}
