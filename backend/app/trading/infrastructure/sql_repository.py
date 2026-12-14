@@ -736,7 +736,12 @@ class SqlTradingRepository:
             .where(
                 AgentAccountBinding.agent_id == agent_id,
                 AgentAccountBinding.revoked_at.is_(None),
-                AgentAccountBinding.is_default.is_(True),
+                # 裸列与部分唯一索引 `uq_agent_account_binding_default`
+                # （`WHERE is_default AND revoked_at IS NULL`）的谓词逐字一致，
+                # PG 才能证明查询谓词蕴含索引谓词、用上该索引；
+                # `.is_(True)` 渲染成 `IS true`，蕴含证明失败（roadmap #26）。
+                # 列 `NOT NULL DEFAULT false`，两种写法行集等价。
+                AgentAccountBinding.is_default,
             )
             .values(is_default=False, updated_at=func.now())
         )

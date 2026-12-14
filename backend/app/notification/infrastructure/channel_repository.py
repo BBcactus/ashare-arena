@@ -202,7 +202,12 @@ class SqlChannelRepository:
                     ChannelBindingRow.channel == channel,
                     ChannelBindingRow.target_kind == target_kind,
                     ChannelBindingRow.target_id == str(target_id),
-                    ChannelBindingRow.enabled.is_(True),
+                    # 裸列与部分唯一索引 `ux_channel_binding_active_outbound`
+                    # （`WHERE enabled AND direction IN ('outbound','both')`）的谓词
+                    # 逐字一致，PG 才能证明查询谓词蕴含索引谓词；
+                    # `.is_(True)` 渲染成 `IS true`，蕴含证明失败（roadmap #26）。
+                    # 列 `NOT NULL DEFAULT true`，两种写法行集等价。
+                    ChannelBindingRow.enabled,
                     ChannelBindingRow.direction.in_(("outbound", "both")),
                 )
                 .order_by(ChannelBindingRow.id)
@@ -233,7 +238,9 @@ class SqlChannelRepository:
                     ChannelBindingRow.target_kind == "user",
                     ChannelBindingRow.target_id == str(user_id),
                     ChannelBindingRow.notify.is_(True),
-                    ChannelBindingRow.enabled.is_(True),
+                    # 同 `outbound_binding`：裸列才命中
+                    # `ux_channel_binding_active_outbound`（roadmap #26）。
+                    ChannelBindingRow.enabled,
                     ChannelBindingRow.direction.in_(("outbound", "both")),
                 )
                 .order_by(ChannelBindingRow.id)
@@ -585,15 +592,24 @@ class SqlChannelRepository:
         """该外部会话（open_id / chat_id）当前启用中的绑定。
 
         设计 §4.4：一个外部会话同一时刻只喂一个目标；冲突时用例层回 409，
-        页面提示先解绑。数据库没有 (channel, external_type, external_id) 的
-        部分唯一索引，所以这条要**先查**——并发下靠 `uq_channel_binding_target`
-        兜同一 target 的重复，跨 target 的竞态留给运维排查（张级配置，不追求强一致）。
+        页面提示先解绑。这条查询**不限定 `direction`**——任何启用中的绑定
+        （包括企微群这种 `direction='outbound'` 的只出站绑定）都算占用，
+        所以用不上 `ux_channel_binding_active_inbound`（它的谓词含
+        `direction IN ('inbound','both')`，补方向会缩窄行集、改变语义）；
+        可用的是普通索引 `ix_channel_binding_external(channel, external_type,
+        external_id)`（表很小时 planner 仍可能选 Seq Scan，属正常代价）。
+        并发下靠 `uq_channel_binding_target` 兜同一 target 的
+        重复，跨 target 的竞态留给运维排查（张级配置，不追求强一致）。
+
+        `enabled` 写裸列（roadmap #26）：列 `NOT NULL DEFAULT true`，与
+        `.is_(True)` 行集等价；虽然命中不了上面的部分唯一索引，但与同文件
+        其余部分索引查询保持同一种规范形。
         """
         conditions = [
             ChannelBindingRow.channel == channel,
             ChannelBindingRow.external_type == external_type,
             ChannelBindingRow.external_id == external_id,
-            ChannelBindingRow.enabled.is_(True),
+            ChannelBindingRow.enabled,
         ]
         if exclude_id is not None:
             conditions.append(ChannelBindingRow.id != exclude_id)
@@ -622,7 +638,9 @@ class SqlChannelRepository:
         conditions = [
             ChannelBindingRow.target_kind == target_kind,
             ChannelBindingRow.target_id == target_id,
-            ChannelBindingRow.enabled.is_(True),
+            # 与 `outbound_binding` 同口径：裸列 + direction 逐字匹配
+            # `ux_channel_binding_active_outbound`（roadmap #26）。
+            ChannelBindingRow.enabled,
             ChannelBindingRow.direction.in_(("outbound", "both")),
         ]
         if exclude_id is not None:
@@ -860,12 +878,18 @@ class SqlChannelRepository:
         )
 
     async def active_user_bindings_count(self, *, channel: str, external_id: str) -> int:
-        """解除身份前的引用检查：启用中的「单聊」绑定仍引用这个 open_id 吗。"""
+        """解除身份前的引用检查：启用中的「单聊」绑定仍引用这个 open_id 吗。
+
+        复用 `enabled_external_binding` 的口径：**不限定 `direction`**，
+        只出站的单聊绑定也算引用（补方向会漏计、改变「能不能删身份」的判定），
+        所以命中普通索引 `ix_channel_binding_external` 而非部分唯一索引。
+        `enabled` 写裸列（roadmap #26）：列 NOT NULL，与 `.is_(True)` 行集等价。
+        """
         stmt = select(func.count()).select_from(ChannelBindingRow).where(
             ChannelBindingRow.channel == channel,
             ChannelBindingRow.external_type == "user",
             ChannelBindingRow.external_id == external_id,
-            ChannelBindingRow.enabled.is_(True),
+            ChannelBindingRow.enabled,
         )
         return int((await self.session.execute(stmt)).scalar() or 0)
 
