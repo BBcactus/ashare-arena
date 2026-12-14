@@ -144,7 +144,9 @@ class AllocateCapital:
                 if account is None:
                     raise NotFound("账户不存在", code="account.not_found")
                 return existing, account
-        account = await self.repo.get_account(account_id, for_update=True)
+        # 锁内列读（roadmap #20③）：路由在调用前做过 `_owned_account` 预读，命中身份
+        # 映射时 `get_account(for_update=True)` 仍是旧快照；余额与上限必须按库里的现金算。
+        account = await self.repo.get_account_for_update(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
         if not await _account_owned_by(self.repo, principal_id, account):
@@ -229,7 +231,9 @@ class WithdrawCapital:
                 if account is None:
                     raise NotFound("账户不存在", code="account.not_found")
                 return existing, account
-        account = await self.repo.get_account(account_id, for_update=True)
+        # 锁内列读（roadmap #20③）：与 Allocate 同理——路由预读过账户，余额必须按
+        # 库里的现金/冻结算，不能用身份映射里的旧快照。
+        account = await self.repo.get_account_for_update(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
         if not await _account_owned_by(self.repo, principal_id, account):

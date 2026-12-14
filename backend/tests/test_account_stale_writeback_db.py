@@ -2,9 +2,10 @@
 
 为什么必须真库：旧值来自 SQLAlchemy 的 session 身份映射——同一会话先读过账户，
 另一连接提交了入金/结算，再调用只改一个字段的用例。`get_account` 命中身份映射
-会拿回读前的快照；`save_account` 按脏列比较落库，当身份映射被刷新过（跨事务
-复用 / `populate_existing`）时，旧现金就成了「变化」，被写回覆盖并发提交。
-只有真 Postgres + 真 `SqlTradingRepository` 能复现「提交可见、身份映射不可见」。
+会拿回读前的快照；`save_account` 按脏列比较落库，身份映射被显式刷新过
+（`populate_existing` / `session.expire`）时，旧现金就成了「变化」，被写回覆盖
+并发提交。只有真 Postgres + 真 `SqlTradingRepository` 能复现「提交可见、
+身份映射不可见」。
 
 覆盖：
 ① 改名 / 管理端改规则在锁前读过账户 → 并发入金/结算后不得把现金写回旧值；
@@ -56,12 +57,12 @@ async def _deposit(principal_id: uuid.UUID, account_id: uuid.UUID, amount: str) 
 
 
 class _RefreshAfterReadRepo(SqlTradingRepository):
-    """读回旧账户后强制刷新身份映射，模拟同会话跨 commit / 被其它查询刷新。
+    """读回旧账户后强制刷新身份映射，模拟同会话被显式刷新。
 
-    `save_account` 是按 ORM 脏列比较落库的：若身份映射里仍是读前的旧值、调用方
-    也交出同一份旧值，等值列会因「未变化」被略过，掩盖陈旧回写。真实链路的
-    `expire_on_commit`（同会话跨事务复用）或换页查询刷新会把这个差异暴露出来——
-    此时旧领域对象一写库，并发入金/结算就被覆盖。
+    `save_account` 按 ORM 脏列比较落库：身份映射未刷新时，等值旧列会因「未变化」
+    被略过，掩盖陈旧回写。显式刷新（`populate_existing` / `session.expire`，或未来
+    开启 `expire_on_commit`）会把差异暴露出来——此时旧领域对象一写库，并发
+    入金/结算就被覆盖。
     """
 
     def __init__(self, session) -> None:

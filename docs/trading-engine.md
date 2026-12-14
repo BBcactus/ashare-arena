@@ -194,7 +194,7 @@ session 身份映射时，`get_account(..., for_update=True)` 返回的是会话
 
 **必须用列读/刷新的写路径**（先读后 `save_account`）：下单冻结、撤单解冻、日终废单、
 竞价结算、账户收口、归档退款、**改名/恢复/账户打法、owner/管理端账户规则更新、
-比赛资金通道加减钱**。
+本金分配/转出、比赛资金通道加减钱**。
 
 **不能改动默认行为的调用方**：`refund_archived_account` 用默认
 `get_account_for_update`（`refresh=False`）——归档在同一事务里刚写了 `archived_at`，
@@ -202,7 +202,7 @@ session 身份映射时，`get_account(..., for_update=True)` 返回的是会话
 `populate_existing`，也不要全局改 `get_account(for_update=True)` 的默认语义。
 
 > 注意 SQLAlchemy 只写**脏列**：陈旧对象若与身份映射值相同，该列不会被 UPDATE；
-> 陈旧回写通常在「身份映射被刷新（跨 commit 复用 / `populate_existing`）」或派生列
+> 陈旧回写通常在「身份映射被显式刷新（`populate_existing` / `session.expire`）」或派生列
 > （如 `withdrawable_cash`）上暴露。判据不依赖这一点：写路径一律用锁内列读。
 
 ### 盘口有效性闸门（`match_order` 开头，全部不过即不成交）
