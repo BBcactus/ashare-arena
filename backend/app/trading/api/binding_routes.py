@@ -108,8 +108,10 @@ def _container(request: Request):
     return request.app.state.trading
 
 
-async def _own_agents(session, user) -> list[Agent]:
-    return await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
+async def _own_agents(session, user, *, include_deleted: bool = False) -> list[Agent]:
+    return await ListMyAgents(SqlIdentityRepository(session)).execute(
+        user.user.id, include_deleted=include_deleted
+    )
 
 
 async def _my_principals(session, user) -> set[UUID]:
@@ -120,8 +122,10 @@ async def _my_principals(session, user) -> set[UUID]:
     return principals
 
 
-async def _owned_agent(session, user, agent_id: UUID) -> Agent:
-    for agent in await _own_agents(session, user):
+async def _owned_agent(
+    session, user, agent_id: UUID, *, include_deleted: bool = True
+) -> Agent:
+    for agent in await _own_agents(session, user, include_deleted=include_deleted):
         if agent.id == agent_id:
             return agent
     raise NotFound("agent 不存在", code="agent.not_owned")
@@ -705,7 +709,7 @@ async def bind_my_account(
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        agent = await _owned_agent(repo.session, user, agent_id)
+        agent = await _owned_agent(repo.session, user, agent_id, include_deleted=False)
         account = await repo.get_account(body.account_id)
         allowed = {user.principal_id, agent.principal_id}
         if account is None or account.principal_id not in allowed:
@@ -744,7 +748,7 @@ async def unbind_my_account(
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        await _owned_agent(repo.session, user, agent_id)
+        await _owned_agent(repo.session, user, agent_id, include_deleted=False)
         binding, promoted = await UnbindAccount(repo).execute(
             agent_id=agent_id, account_id=account_id
         )
@@ -779,7 +783,7 @@ async def set_default_my_account(
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        await _owned_agent(repo.session, user, agent_id)
+        await _owned_agent(repo.session, user, agent_id, include_deleted=False)
         binding = await SetDefaultAccount(repo).execute(
             agent_id=agent_id, account_id=account_id
         )

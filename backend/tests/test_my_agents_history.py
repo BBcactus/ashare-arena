@@ -78,9 +78,13 @@ class FakeAgentRepo:
             owned = [a for a in owned if a.deleted_at is None]
         return owned[offset : offset + limit], len(owned)
 
-    async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
+    async def get_agent_by_owner(
+        self, owner_user_id: int, agent_id: int, *, include_deleted: bool = True
+    ) -> Agent | None:
         for agent in self.agents:
             if agent.id == agent_id and agent.owner_user_id == owner_user_id:
+                if not include_deleted and agent.deleted_at is not None:
+                    return None
                 return agent
         return None
 

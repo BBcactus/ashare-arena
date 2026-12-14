@@ -170,7 +170,7 @@ async def test_route_checks_ownership_when_agent_id_given(monkeypatch):
         def __init__(self, repo) -> None:
             pass
 
-        async def execute(self, owner_user_id: int, agent_id: int):
+        async def execute(self, owner_user_id: int, agent_id: int, *, include_deleted=True):
             calls.append(agent_id)
             raise NotFound("agent 不存在", code="agent.not_owned")
 
@@ -203,7 +203,7 @@ async def test_route_unions_all_owned_agents_when_agent_id_absent(monkeypatch):
         def __init__(self, repo) -> None:
             pass
 
-        async def execute(self, owner_user_id: int):
+        async def execute(self, owner_user_id: int, *, include_deleted=True):
             return [_Agent(1), _Agent(2)]
 
     class _GetCalendar:

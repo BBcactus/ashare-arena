@@ -21,7 +21,7 @@ async def test_owner_memory_files_checks_ownership_before_listing(monkeypatch, o
         def __init__(self, repo):
             pass
 
-        async def execute(self, owner_id, agent_id):
+        async def execute(self, owner_id, agent_id, *, include_deleted=True):
             calls.append(("owner", owner_id, agent_id))
             if not owned:
                 raise NotFound("agent not owned", code="agent.not_owned")
@@ -113,7 +113,7 @@ async def test_owner_preview_contract_and_path_isolation(monkeypatch):
         def __init__(self, repo):
             pass
 
-        async def execute(self, owner, agent_id):
+        async def execute(self, owner, agent_id, *, include_deleted=True):
             calls.append(("owner", owner, agent_id))
             if owner != owner_id or agent_id != own_id:
                 raise NotFound("agent not owned", code="agent.not_owned")

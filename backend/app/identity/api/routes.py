@@ -160,10 +160,13 @@ async def list_agents(user: UserDep):
     """调用者名下的 agent 列表（用户通道）。
 
     归属过滤在 SQL（`list_agents_by_owner`）：匿名 401，别人的 agent 不会出现在
-    任何一页。平台级全量列表走管理端 `/admin/agents`，用户端富字段走 `/my/agents`。
+    任何一页；软删 agent 默认不列（与 `/my/agents` 同口径）。
+    平台级全量列表走管理端 `/admin/agents`，用户端富字段走 `/my/agents`。
     """
     async with session_scope() as session:
-        agents = await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
+        agents = await ListMyAgents(SqlIdentityRepository(session)).execute(
+            user.user.id, include_deleted=False
+        )
     return api_ok(
         {
             "agents": [
@@ -183,10 +186,12 @@ async def list_agents(user: UserDep):
 
 @router.get("/agents/{agent_id}")
 async def get_agent(agent_id: UUID, user: UserDep):
-    """调用者名下某个 agent 的详情。别人的 id 一律 404（不泄露存在性）。"""
+    """调用者名下某个 agent 的详情。别人的 id 与软删 agent 一律 404（不泄露存在性）。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        agent = await GetMyAgent(repo).execute(user.user.id, agent_id)
+        agent = await GetMyAgent(repo).execute(
+            user.user.id, agent_id, include_deleted=False
+        )
         keys = await repo.list_api_keys(agent.principal_id)
     return api_ok(
         {

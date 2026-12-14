@@ -243,7 +243,9 @@ async def my_agent_tasks(
 ) -> dict:
     """owner 看某个 agent 的任务板（发起/收到/状态）；别人的 agent → 404。"""
     async with session_scope() as session:
-        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        await GetMyAgent(SqlIdentityRepository(session)).execute(
+            user.user.id, agent_id, include_deleted=True
+        )
         fact = await ListTasks(SqlAgentTaskRepository(session)).execute(
             agent_id=agent_id,
             box=box,

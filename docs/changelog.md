@@ -11,14 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
-### ✅ 已落地：`GET /agents` 与 `/agents/{id}` 读接口收口（roadmap #23，2026-12-14，PR [#321](https://github.com/BBcactus/ashare-arena/pull/321)）
+### 🛠 评审修复轮：`GET /agents` 与 `/agents/{id}` 读接口收口（roadmap #23，2026-12-14，PR [#321](https://github.com/BBcactus/ashare-arena/pull/321) draft，待合并）
 
 - **洞（存量，审计 item 92 登记）**：`identity/api/routes.py` 的 `GET /agents` 与 `GET /agents/{id}` 没有任何身份依赖，匿名可列出全库 agent 的 id/name/role/status/auto_level；详情还返回 `principal_id`、`mandate` 与 `api_keys` 元数据（id/名称/状态/过期/最近使用，无明文）。两条路由的写操作（`POST /agents`、pairing-code、apikeys）早已由 `OwnerDep` 收口，只有读漏了。
-- **调用方盘点（前端 / MCP / 脚本 / demo / 安装页）**：`GET /agents` 与 `GET /agents/{id}` **没有调用方**。前端只调 `POST /agents`（`frontend/src/lib/agent-queries.ts:70`）与 `/my/agents`、`/admin/agents`；MCP 只调 `/agents/{id}/outputs`；listener 只调 memory/files；脚本与文档无匿名读。因此不存在需要迁移的合法调用方。
+- **调用方盘点（前端 / MCP / 脚本 / demo / 安装页）**：`GET /agents` 与 `GET /agents/{id}` **没有调用方**。前端只调 `POST /agents`（`frontend/src/lib/agent-queries.ts:70`，无页面引用）与 `/my/agents`、`/admin/agents`；MCP 只调 `/agents/{id}/memory/search`、`/agents/{id}/memory/files` 与 `/agents/{id}/outputs*`；listener 只调 memory/files；脚本与文档无匿名读。因此不存在需要迁移的合法调用方。
 - **方案：用户通道（`UserDep`）而不是 owner key**。`GET /agents` 只返回调用者名下 agent（`ListMyAgents` → `list_agents_by_owner`，归属过滤在 SQL），`GET /agents/{id}` 走 `GetMyAgent`：别人的 agent 与平台公共 agent（`owner_user_id IS NULL`）一律 404 `agent.not_owned`（不 403，避免枚举）。不选 `OwnerDep` 的理由：① `require_owner` 在显式 dev 环境保留 `owner:dev` 兜底，未配 `ZT_OWNER_KEY` 时匿名仍能读，达不到「匿名一律拿不到数据」；② 单一 owner key 没有按用户隔离的能力；③ 平台级全量列表已有 `/admin/agents`（admin RBAC），用户端富字段已有 `/my/agents`，不需要在旧接口上保留全量语义。`UserDep` 没有 dev 兜底，匿名在 `api_auth_required=false/true` 下都是 401 `auth.missing_token`。
-- **红→绿**：新增 `tests/test_agents_read_auth.py` 8 条，先红（7 failed：匿名 200、跨用户互相可见、他人/平台详情 200，另 1 条是本文件自己的响应断言写错）后绿（8 passed）。覆盖匿名列表/详情 401、A/B 两个用户的列表互不可见、自己的详情 200、他人与平台 agent 详情 404、`/my/agents` 原行为不变。真库临时库 `ashare_arena_agentsread_114322`，结束 DROP。
+- **红→绿**：首轮新增 `tests/test_agents_read_auth.py` 8 条，先红（7 failed：匿名 200、跨用户互相可见、他人/平台详情 200，另 1 条是本文件自己的响应断言写错）后绿（8 passed）；评审修复轮扩到 **16 条**（软删列表/详情、软删 status/PATCH 写路径、过期/畸形 JWT、跨用户软删）。覆盖匿名列表/详情 401、A/B 两个用户的列表互不可见、自己的详情 200、他人与平台 agent 详情 404、`/my/agents` 原行为不变。真库临时库 `ashare_arena_agentsread_114322`，结束 DROP。
 - **门禁（原始输出）**：全量 `pytest tests -q` → **6664 passed / 70 skipped / 19 warnings in 297.64s**；`ruff check app tests` → All checks passed；`mypy app` → 543 errors / 119 files（与 `origin/develop` 基线 543 errors 逐行集合 diff **0 新增**）；`scripts/check_docs.py` → 0 error / 0 warning；`check-layering.py` → 0 个新增违规 / 4 个存量；`alembic check` → No new upgrade operations detected；`check_changelog_monotonic` → 基线 559 段 → HEAD 560 段（新增 1 段），退出码 0。
 - **风险与回退**：`GET /agents`/`{id}` 从「owner/匿名可读全量」改为「用户 JWT 只读自己」是**有意的破坏性契约变更**；仓库内无调用方，若仓库外有平台自动化依赖 owner key 读这两条路由，需改用 `/admin/agents`（admin 凭据）或用户 JWT。回退只需还原 `backend/app/identity/api/routes.py` 的两处依赖与函数体，数据模型与写接口未动。
+
+#### 🛠 评审修复轮 A1–A5（2026-12-14）
+
+- **A1 同步 develop**：merge `origin/develop`（`70392888`，含 #319 排行榜 stale 徽标与 #320 protect 价格量级）。`docs/changelog.md` 冲突按 **append-only 两侧保留**（本 PR 段在前，develop 两段在后）；`check_changelog_monotonic` 561 → 562 段通过。
+- **A2 软删列表/详情口径**：`list_agents_by_owner` / `get_agent_by_owner` 与 `ListMyAgents` / `GetMyAgent` 默认 `include_deleted=False`（与 `/my/agents` 默认一致）。`GET /agents` 列表不含软删；`GET /agents/{id}` 对软删 agent 返回 404 `agent.not_owned`。`/my/agents/{id}` 及 history/events/actions/notes/memory 等只读入口显式传 `include_deleted=True`，保留「删除后仍可看历史」。
+- **A3 平台 agent 口径**：`POST /agents` 是 owner 通道、建的是平台公共 agent（`owner_user_id=NULL`），不会出现在任何用户的 `GET /agents`；用户建 agent 用 `POST /my/agents`。平台公共 agent 的合法读取通道是 `/admin/agents`（admin RBAC），不新增绕过路径。`api-reference.md` 与 `security.md` 已写清。
+- **A4 测试/文档补齐**：新增过期 JWT、畸形 JWT → 401 `auth.token_invalid`；A 读 B 的 soft-deleted agent → 404；`/my/agents` 仍只列活 agent。`api-reference.md` 补软删口径，`security.md`/roadmap 与实现对齐；roadmap #23 改为「评审中（PR #321 draft，未合并）」。
+- **A5 软删写路径不得复活**（对抗评审 P2-2，存量）：`POST /my/agents/{id}/status`、`PATCH /my/agents/{id}`、web-access、unbind、pairing-code、apikey 签发、日历/议程写入口、账户绑定写入口、配置申请审批统一按「agent 不存在」404 `agent.not_owned`；`_owned_agent` 默认保留软删以服务只读/幂等删除入口，写入口显式传 `include_deleted=False`。用例断言软删 agent 的 status/PATCH 均 404 且库里 `deleted_at`/`status`/`name` 不变；活 agent 正常改；A/B 隔离不变。变异 M9（去掉两处 `deleted_at IS NULL` 过滤）→ **5 failed / 11 passed**，用例真实咬住软删语义。
+- **门禁（评审修复轮，原始输出）**：全量 `pytest tests -q` → **6741 passed / 70 skipped / 19 warnings in 298.96s**；`pytest tests/test_agents_read_auth.py -q` → **16 passed**；`ruff check app tests` → All checks passed；`mypy app` → **543 errors / 119 files**（与 `70392888` 基线 543 逐行集合 diff **0 新增 / 0 消失**）；`scripts/check_docs.py` → 0 error / 0 warning；`check-layering.py` → 0 个新增违规 / 4 个存量；`check-migration.py` → 137 个迁移 / 0 新增 / 1 存量、单头；`alembic check` → No new upgrade operations detected；`check_changelog_monotonic` → 基线 561 段 → HEAD 562 段（新增 1 段）；`pytest --collect-only` 对拍 → 基线 6794 → 本分支 6811（**丢失 0 条**，净增 17 条）。临时库 `ashare_arena_agentsread2_151357`，结束 DROP。
 
 ### ✅ 已落地：排行榜前端标出估值降级（stale 徽标，roadmap #34③，2026-12-14）
 
