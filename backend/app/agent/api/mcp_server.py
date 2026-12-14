@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -166,12 +167,24 @@ def registered_tools() -> list[Any]:
 
 
 class ArenaError(Exception):
-    """后端拒绝/不可达：转成 gap 回给 agent，不抛栈。"""
+    """后端拒绝/不可达：转成 gap 回给 agent，不抛栈。
 
-    def __init__(self, message: str, *, code: str | None = None) -> None:
+    `detail` 是 REST 拒因里的结构化字段（`data.detail`，形如
+    `{"required": "…", "available": "…"}`），只原样带着走，不在 MCP 层解释业务含义；
+    非 dict 一律当没有（保持旧行为）。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
+        self.detail = detail if isinstance(detail, dict) else None
 
 
 #: 错误码 → 下一步动作。写清「改什么 / 换哪条路」，避免 agent 原样重试。
@@ -309,7 +322,13 @@ async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         data = payload.get("data")
         code = data.get("code") if isinstance(data, dict) else None
         message = payload.get("message") or response.text
-        raise ArenaError(f"HTTP {response.status_code}: {message}", code=code)
+        # 拒因的结构化字段（roadmap #5 局部）：REST 把「差多少钱、改哪个参数、哪个时段」
+        # 放在 data.detail 里，之前只取 code/message，agent 就只能看到一句人话。
+        # 只认 dict：结构不对就当没有，退回旧行为，不拿怪东西去渲染。
+        detail = data.get("detail") if isinstance(data, dict) else None
+        raise ArenaError(
+            f"HTTP {response.status_code}: {message}", code=code, detail=detail
+        )
     data = payload.get("data")
     if not isinstance(data, dict):
         return {"fact": data, "gap": None, "evidence": f"REST {method} {path}", "as_of": None}
@@ -324,12 +343,115 @@ async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
     }
 
 
+#: gap 文本上界（字符）：细节段单独截到 `_DETAIL_MAX_CHARS`，整段 gap 再兜一层总上限。
+#: 上界的意义是让一条错误不至于把 agent 的上下文吃掉半屏；超出部分以 `…` 标记截断。
+_DETAIL_MAX_CHARS = 600
+_GAP_MAX_CHARS = 1200
+
+#: detail 里 agent 第一时间要看的键：改哪个参数（`expected`）、改成什么（`suggest`）。
+#: 其余键按字母序输出——顺序稳定，agent 可解析，测试可断言。
+_DETAIL_PRIORITY_KEYS: tuple[str, ...] = ("expected", "suggest")
+
+#: 敏感键判据：键名转小写、去掉 `_`/`-` 后包含下列任一片段就整条不输出。
+#: 拒因 detail 是给 agent 看的诊断信息，凭证类字段没有任何理由出现在里面。
+_SENSITIVE_KEY_PARTS: tuple[str, ...] = (
+    "token",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "authorization",
+    "authorisation",
+    "cookie",
+    "credential",
+    "sessionid",
+)
+
+
+def _is_sensitive_key(key: Any) -> bool:
+    normalized = str(key).lower().replace("_", "").replace("-", "")
+    return any(part in normalized for part in _SENSITIVE_KEY_PARTS)
+
+
+def _strip_sensitive(value: Any) -> Any:
+    """递归剔除嵌套对象里的敏感键（列表同样过滤其中的 dict）。"""
+    if isinstance(value, dict):
+        return {
+            key: _strip_sensitive(item) for key, item in value.items() if not _is_sensitive_key(key)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_strip_sensitive(item) for item in value]
+    return value
+
+
+def _detail_value_text(value: Any) -> str:
+    """值不做业务改写：标量原样 `str()`，容器压成紧凑 JSON（同样过滤敏感键）。
+
+    `default=str`：`_gap()` 是错误渲染的最后一环，不能因为 detail 里混进
+    `datetime`/`UUID` 这类非 JSON 原生类型（REST 返回的都是原生类型，但 detail 也可能由
+    MCP 内部构造）反而抛出异常，把「给 agent 一句拒因」变成「工具炸了」。
+    """
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(
+            _strip_sensitive(value),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+    return str(value)
+
+
+def _detail_pairs(detail: dict[str, Any]) -> list[tuple[str, str]]:
+    """排序后的 `k=v` 序列：`expected`/`suggest` 最前，其余按键名升序，敏感键不进列表。"""
+    kept = [(str(key), value) for key, value in detail.items() if not _is_sensitive_key(key)]
+    lookup = dict(kept)
+    rest = sorted(text for text, _ in kept if text not in _DETAIL_PRIORITY_KEYS)
+    ordered = [text for text in _DETAIL_PRIORITY_KEYS if text in lookup] + rest
+    return [(text, _detail_value_text(lookup[text])) for text in ordered]
+
+
+def _render_detail(detail: dict[str, Any], budget: int) -> str:
+    """把结构化拒因渲染成一行 `k=v, k=v`，总长不超过 `budget`，超出补 `…`。
+
+    截断以「条」为单位：装得下的整条都留着，第一条放不下的按剩余空间截断，
+    剩余空间连截断都不值得（≤20 字符）就只留省略号——不出现半个键名冒充完整字段。
+    """
+    if budget <= 1:
+        return ""
+    out = ""
+    for key, value in _detail_pairs(detail):
+        piece = f"{key}={value}"
+        joiner = ", " if out else ""
+        if len(out) + len(joiner) + len(piece) <= budget:
+            out += joiner + piece
+            continue
+        room = budget - len(out) - len(joiner)
+        if room > 20:
+            out += joiner + piece[: room - 1] + "…"
+        elif out:
+            out += "…"
+        return out
+    return out
+
+
 def _gap(exc: Exception) -> dict[str, Any]:
     if isinstance(exc, ArenaError) and exc.code:
         hint = CODE_HINT.get(exc.code)
         text = f"[{exc.code}] {exc.message}"
         if hint:
             text = f"{text}｜下一步：{hint}"
+        if exc.detail:
+            # 细节段没有内容时（全是敏感键 / 预算不够）整段不追加，文本与旧版逐字一致。
+            budget = min(
+                _DETAIL_MAX_CHARS, _GAP_MAX_CHARS - len(text) - len("｜细节：")
+            )
+            detail_text = _render_detail(exc.detail, budget)
+            if detail_text:
+                text = f"{text}｜细节：{detail_text}"
         return {"fact": None, "gap": text, "evidence": "MCP → REST", "as_of": None}
     return {"fact": None, "gap": str(exc), "evidence": "MCP → REST", "as_of": None}
 

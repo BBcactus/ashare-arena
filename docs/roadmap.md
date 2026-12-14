@@ -119,7 +119,7 @@ code_anchor: []
 | 2 | 条件单（价格/涨幅/封单/时刻 → 四种动作） | `order_place` 无 trigger 参数 | design §6 | S1 触发引擎 | 待实现（P1） |
 | 3 | 改单 replace / 批量撤 cancel_all | 只有单笔 `order_cancel` | design §7 | 无；S1 后需处理保护 re-parent | 待实现（P1） |
 | 4 | 委托状态机补全 + `order_triggered` 事件 | 五态已存在；触发无事件 | design §8 | S1 | 待实现（P1） |
-| 5 | 拒因结构化回显 | 拒码只在 message/detail，MCP 丢 detail | design §9 | 无；`price_band` 可先落 | 待实现（P2） |
+| 5 | 拒因结构化回显 | ⚠️ 部分落地（2026-12-15）：**MCP detail 已落地**——`ArenaError.detail` + `_request` 收 REST 的 `data.detail`（只认 dict）+ `_gap` 追加 `｜细节：k=v, …`（`expected`/`suggest` 最前、其余键名升序、细节段 600 字符与整条 gap 1200 字符上界、`token`/`password`/`secret`/`apikey`/`authorization`/`cookie` 等敏感键含嵌套一律不回显、无 detail 时文本逐字不变），用例见 `backend/tests/test_mcp_error_detail.py`。**其余拒因结构未做**：统一 `rejection` 对象（`price_band`/`counters`/`facts`/`resume`）、`domain/price_band.py` 单一区间事实源、`oms_order_reject` 落库与 `order_query(kind=rejections)` | design §9 | 无；`price_band` 可先落 | ⚠️ 部分落地（P2：MCP detail ✅，rejection 结构待做） |
 | 6 | breakers 完整枚举 + 解除路径 | 只有 kill_switch/daily_loss/anomaly_pause；`freeze_all` 是文档漂移 | design §10 | S1、S7 | 待实现（P2） |
 | 7 | 自成交保护 | 代码零实现 | design §11 | S6 熔断枚举 | 待实现（P2） |
 
