@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from decimal import Decimal
 
 import pytest
@@ -28,7 +29,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.shared.infra.db import session_scope
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.protection import cancel_account_protections
-from app.trading.application.trigger_engine import TriggerEngine, TriggerRunSummary
+from app.trading.application.trigger_engine import (
+    FIRE_CLAIM_TIMEOUT_SECONDS,
+    TriggerEngine,
+    TriggerRunSummary,
+)
 from app.trading.domain.trigger import (
     OcoRole,
     OrderTrigger,
@@ -315,5 +320,135 @@ async def test_fire_writeback_does_not_resurrect_liquidation_cancelled_leg() -> 
                 )
             ).scalar_one()
         assert order_count == 1, "子单应当已经下出（回写只是不复活腿）"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+def _lonely_leg(account_id: uuid.UUID) -> OrderTrigger:
+    """无 OCO 组的单个止损腿：只验证 release 失败→恢复分支。"""
+    return OrderTrigger(
+        account_id=account_id,
+        code=CODE,
+        side=Side.SELL,
+        kind=TriggerKind.STOP_LOSS,
+        status=TriggerStatus.ARMED,
+        qty=100,
+        reserved_qty=100,
+        trigger_spec={"field": "price", "op": "lte", "value": "9.00"},
+        action_spec={"type": "order", "price": "market", "qty": 100},
+        armed_at=NOW,
+    )
+
+
+async def _hold_advisory(
+    account_id: uuid.UUID, *, held: asyncio.Event, release: asyncio.Event
+) -> None:
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        assert await repo.try_lock_account(account_id)
+        held.set()
+        await release.wait()
+        await session.rollback()
+
+
+def _plain_engine() -> TriggerEngine:
+    @asynccontextmanager
+    async def scope():
+        async with session_scope() as session:
+            yield SqlTradingRepository(session)
+
+    return TriggerEngine(scope, FakeMarket(_quote(), _book()), _settings())
+
+
+async def test_trigger_busy_release_blocked_stays_firing_until_recover() -> None:
+    """release 拿不到 advisory：腿保持 firing，超时由 `_recover` 退回 armed。
+
+    评审 324F-5N8P P3：`_release_claim` 的「拿不到 advisory 就保持 `firing`」分支
+    没有用例。这里显式持 advisory 让 `_fire` 的退回失败，断言腿仍 `firing`、
+    `retry_count` 不变、无拒单/触发事件；释放后把 `now` 推过超时阈值调
+    `_recover`，腿退回 `armed` 且仍不计重试。
+    变异守卫：release 拿不到 advisory 时也单行退回 `armed` → 本用例红。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    async with session_scope() as session:
+        leg = await SqlTradingRepository(session).add_trigger(
+            _lonely_leg(account_id)
+        )
+    assert leg.id is not None
+    trigger_id = leg.id
+
+    try:
+        async with session_scope() as session:
+            trigger = await SqlTradingRepository(session).get_trigger(trigger_id)
+        assert trigger is not None
+
+        engine = _plain_engine()
+        claimed = await engine._claim(trigger, _quote(), NOW)
+        assert claimed is not None
+
+        held = asyncio.Event()
+        release = asyncio.Event()
+        holder = asyncio.create_task(
+            _hold_advisory(account_id, held=held, release=release)
+        )
+        await asyncio.wait_for(held.wait(), timeout=10)
+
+        summary = TriggerRunSummary()
+        await engine._fire(claimed, Decimal("9.00"), NOW, summary)
+
+        status, retry_count, child_order_id, _fire_seq = await _trigger_state(
+            trigger_id
+        )
+        assert status == "firing", status
+        assert retry_count == 0
+        assert child_order_id is None
+        assert any("account.busy" in gap for gap in summary.gaps), summary.gaps
+
+        release.set()
+        await asyncio.wait_for(holder, timeout=10)
+
+        later = NOW + timedelta(seconds=FIRE_CLAIM_TIMEOUT_SECONDS + 1)
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            recover_summary = TriggerRunSummary()
+            await engine._recover(repo, later, recover_summary)
+            await repo.commit()
+        assert recover_summary.recovered == 1, recover_summary.as_dict()
+
+        status, retry_count, child_order_id, _fire_seq = await _trigger_state(
+            trigger_id
+        )
+        assert status == "armed", f"超时恢复后状态 {status}"
+        assert retry_count == 0, "恢复路径不应消耗重试预算"
+        assert child_order_id is None
+
+        async with session_scope() as session:
+            firing_since = (
+                await session.execute(
+                    text("select firing_since from oms_order_trigger where id = :tid"),
+                    {"tid": trigger_id},
+                )
+            ).scalar_one()
+            order_count = (
+                await session.execute(
+                    text("select count(*) from oms_order where account_id = :aid"),
+                    {"aid": account_id},
+                )
+            ).scalar_one()
+        assert firing_since is None
+        assert order_count == 0
+        assert (
+            await _event_count(account_id, "trading.order_rejected")
+        ) == 0
+        assert (
+            await _event_count(
+                account_id,
+                "trading.order_triggered",
+                "and payload->>'child_status' = 'rejected'",
+            )
+        ) == 0
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)

@@ -669,6 +669,16 @@ class TradingRepository(Protocol):
         """用户本人 + 名下 agent principal 名下的活跃个人账户数。"""
         ...
 
+    async def sum_unarchived_initial_capital(self, owner_principal: UUID) -> Decimal:
+        """某用户 principal 名下（含其 agent 名下）全部未归档账户的 `initial_capital` 合计。
+
+        口径与 `selfcheck.capital_pool` 的 `expected_used` 一致：归属按
+        `agent.owner_user_id → user_account.principal_id` 映射到用户 principal。
+        归档在“池行不存在”时用它播种零新增本金的池，保证
+        `total - available == Σ 未归档账户 initial_capital` 在后续归档后仍成立。
+        """
+        ...
+
     async def list_user_capitals(self, search: str = "") -> list[CapitalPoolRow]:
         """管理端：全部用户池 + 显示名 + 活跃个人账户数。"""
         ...

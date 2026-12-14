@@ -2307,6 +2307,20 @@ class SqlTradingRepository:
             )
         ).scalar_one()
 
+    async def sum_unarchived_initial_capital(self, owner_principal: UUID) -> Decimal:
+        principals = await self._owned_principals(owner_principal)
+        total = (
+            await self.session.execute(
+                select(
+                    func.coalesce(func.sum(CapitalAccount.initial_capital), Decimal(0))
+                ).where(
+                    CapitalAccount.principal_id.in_(principals),
+                    CapitalAccount.archived_at.is_(None),
+                )
+            )
+        ).scalar_one()
+        return Decimal(total or 0)
+
     async def list_user_capitals(self, search: str = "") -> list[CapitalPoolRow]:
         stmt = (
             select(UserCapitalRow, Principal.display_name)

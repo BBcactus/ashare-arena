@@ -307,6 +307,84 @@ async def test_archive_no_pool_refunds_cash_without_inflating_principal() -> Non
             )
 
 
+async def test_archive_multiple_unpooled_accounts_keep_pool_identity() -> None:
+    """同一 principal 多个无池账户：播种池必须按全部未归档账户 Σ ic。
+
+    复评 P2：只按当前账户 ic 播种时，后续无池账户的 ic 从未进 `total`、却仍按
+    盈亏扣减，`total - available` 与 Σ 未归档 `initial_capital` 越差越远
+    （实测 total=-3900 / available=1100）。本例三个无池账户（ic 2000/3000/5000，
+    cash 2500/2800/5000），归档前两个：种子 = 10000，盈亏 +500 / -200，
+    最终池 `total=10300 / available=5300`，`total-available=5000=ic(C)`。
+    变异守卫：把播种改回 `account.initial_capital` → 本例红（used 变负）。
+    """
+    principal_id = await _seed_user_principal()
+    first_id = await _seed_account(principal_id, cash="2500.00")
+    second_id = await _seed_account(principal_id, cash="2800.00")
+    remaining_id = await _seed_account(principal_id, cash="5000.00")
+    async with session_scope() as session:
+        await session.execute(
+            text("update capital_account set initial_capital = 2000.00 where id = :aid"),
+            {"aid": first_id},
+        )
+        await session.execute(
+            text("update capital_account set initial_capital = 3000.00 where id = :aid"),
+            {"aid": second_id},
+        )
+        await session.execute(
+            text("update capital_account set initial_capital = 5000.00 where id = :aid"),
+            {"aid": remaining_id},
+        )
+    try:
+        async with session_scope() as session:
+            first = await ArchiveAccount(
+                SqlTradingRepository(session)
+            ).archive(account_id=first_id)
+        assert first.refunded == Decimal("2500.00"), first.refunded
+        assert await _pool_state(principal_id) == (
+            Decimal("10500.00"),
+            Decimal("2500.00"),
+        )
+
+        async with session_scope() as session:
+            second = await ArchiveAccount(
+                SqlTradingRepository(session)
+            ).archive(account_id=second_id)
+        assert second.refunded == Decimal("2800.00"), second.refunded
+        total, available = await _pool_state(principal_id)
+        assert (total, available) == (Decimal("10300.00"), Decimal("5300.00"))
+        # 恒等式：全部归档余额都回流后，池仍“占用”的只有未归档账户的 ic。
+        assert total - available == Decimal("5000.00"), (total, available)
+        async with session_scope() as session:
+            remaining_ic = (
+                await session.execute(
+                    text(
+                        "select initial_capital from capital_account"
+                        " where id = :aid and archived_at is null"
+                    ),
+                    {"aid": remaining_id},
+                )
+            ).scalar_one()
+            archived_cash = (
+                await session.execute(
+                    text(
+                        "select coalesce(sum(cash), 0) from capital_account"
+                        " where id in (:first, :second)"
+                    ),
+                    {"first": first_id, "second": second_id},
+                )
+            ).scalar_one()
+        assert remaining_ic == Decimal("5000.00")
+        assert archived_cash == Decimal("0.00"), "归档账户仍残留现金"
+        assert available == Decimal("2500.00") + Decimal("2800.00")
+    finally:
+        for account_id in (first_id, second_id, remaining_id):
+            await _cleanup(account_id, principal_id, security_inserted=False)
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from principal where id = :pid"), {"pid": principal_id}
+            )
+
+
 class _PauseAfterPoolProbeRepo(SqlTradingRepository):
     """归档探完「池不存在」后暂停：此时还没锁账户行，给分配留出交错窗口。"""
 
