@@ -22,7 +22,7 @@ from app.trading.application.capital import (
 )
 from app.trading.application.contest_gate import ensure_contest_binding_unlockable
 from app.trading.domain.account_rules import build_account_rules
-from app.trading.domain.models import Account, AccountBinding, OrderStatus
+from app.trading.domain.models import ZERO, Account, AccountBinding, OrderStatus, money
 from app.trading.domain.ports import TradingRepository
 
 
@@ -494,16 +494,29 @@ class ArchiveAccount:
         # 归档状态」这件事在代码上显式，不会顺手覆盖资金列）。
         account.archived_at = now_utc()
         await self.repo.update_account_archived_at(account_id, account.archived_at)
-        # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户 / 没有池行则跳过）。
-        # 池行已在上方按「池 → 账户」预锁；没有池就**不退款也不建池**——退款函数会在
-        # 账户行之后再取池行，既把反向边加回来，也会凭空造出一笔默认本金。
+        # 无池但仍有可用现金（历史/手工账户）时，退款前补一行「零新增本金」的池：
+        # total = 账户仍占用的 initial_capital、available = 0，与 Allocate 之后的
+        # 会计口径一致（total - available = Σ 未归档账户 initial_capital），退款
+        # 再按盈亏把现金并回 total/available。绝不走 `EnsureUserCapital` 的默认
+        # 1,000,000（那会凭空造出用户本金）。锁序例外：此处已持 advisory + 账户行，
+        # 插入池行是「账户 → 池」；但只有池不存在才会走到，且 archived 账户的全部
+        # 写路径已被同一把 advisory 串行化，不会与资金流的「池 → 账户」交叉等待。
+        if pool is None and owner_principal is not None and account.available_cash > 0:
+            await self.repo.ensure_user_capital(
+                owner_principal,
+                total=money(account.initial_capital),
+                available=ZERO,
+            )
+            pool = await self.repo.get_user_capital(owner_principal, for_update=True)
+        # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）。
+        # 池行已在上方按「池 → 账户」预锁（无池时刚补了一行零新增本金的池）。
         transfer = None
         if pool is not None:
             transfer = await refund_archived_account(
                 self.repo, account, owner_principal=owner_principal, pool=pool
             )
-        # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单）；有池时钱已退回，
-        # 无池（手工/历史账户）则现金留在归档账户里，不凭空建池。
+        # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单）；无归属用户
+        # （平台 agent / owner）时不退款，现金留在归档账户里。
         await announce_capital_change(
             self.repo, account, kind="account_archived", amount=None, reason="账户已归档"
         )

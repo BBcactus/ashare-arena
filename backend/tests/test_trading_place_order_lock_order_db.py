@@ -528,6 +528,9 @@ async def test_buy_agent_rule_uses_post_advisory_position() -> None:
         await asyncio.wait_for(reached.wait(), timeout=10)
         # advisory 已被下单侧持有，但仓位还没读；并发成交提交新的持仓。
         async with session_scope() as other:
+            # 真实现若退回「锁前 `FOR UPDATE` 读持仓」：这里会等该行锁直到超时
+            # （55P03），用例确定性地红，而不是把测试挂死。
+            await other.execute(text("set local lock_timeout = '300ms'"))
             await other.execute(
                 text(_SET_FRESH_POSITION),
                 {"qty": 200, "aid": account_id, "code": CODE},

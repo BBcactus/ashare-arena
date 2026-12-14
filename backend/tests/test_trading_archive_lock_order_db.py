@@ -258,6 +258,55 @@ async def test_archive_zero_cash_account_does_not_create_pool() -> None:
             )
 
 
+async def test_archive_no_pool_refunds_cash_without_inflating_principal() -> None:
+    """有现金但无池行的历史账户：归档把钱退回，且不凭空造 1,000,000 本金。
+
+    评审 324F-2R6X（P3-2）：修复前归档在池不存在时跳过退款，现金永久滞留在
+    归档账户里。修复后按「账户仍占用的 initial_capital」补一行零新增本金的池
+    （total=initial_capital、available=0），退款再按盈亏把现金并回 total/available。
+    本例 initial_capital=2000、cash=3000（盈利 1000）：归档后池 total=available=3000，
+    账户 cash/initial_capital 归零，`total - available == 0`。
+    """
+    principal_id = await _seed_user_principal()
+    account_id = await _seed_account(principal_id, cash="3000.00")
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "update capital_account set initial_capital = 2000.00"
+                " where id = :aid"
+            ),
+            {"aid": account_id},
+        )
+    try:
+        async with session_scope() as session:
+            outcome = await ArchiveAccount(
+                SqlTradingRepository(session)
+            ).archive(account_id=account_id)
+        assert outcome.refunded == Decimal("3000.00"), outcome.refunded
+
+        pool = await _pool_state(principal_id)
+        assert pool == (Decimal("3000.00"), Decimal("3000.00")), pool
+        assert pool[0] - pool[1] == Decimal("0.00"), "归档后仍有未清的本金占用"
+        async with session_scope() as session:
+            cash, initial_capital, archived_at = (
+                await session.execute(
+                    text(
+                        "select cash, initial_capital, archived_at"
+                        " from capital_account where id = :aid"
+                    ),
+                    {"aid": account_id},
+                )
+            ).one()
+        assert (cash, initial_capital) == (Decimal("0.00"), Decimal("0.00"))
+        assert archived_at is not None
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=False)
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from principal where id = :pid"), {"pid": principal_id}
+            )
+
+
 class _PauseAfterPoolProbeRepo(SqlTradingRepository):
     """归档探完「池不存在」后暂停：此时还没锁账户行，给分配留出交错窗口。"""
 

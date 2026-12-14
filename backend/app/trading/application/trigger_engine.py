@@ -440,6 +440,12 @@ class TriggerEngine:
                     now=now,
                 )
             except DomainError as exc:
+                if exc.code == "account.busy":
+                    # 内部锁竞争不是业务拒单（评审 324F-2R6X）：退回认领、下一轮
+                    # 再试，不消耗 retry_count、不投拒单/触发事件。连续 4 次纯锁
+                    # 竞争不该把保护腿打成 rejected。
+                    await self._release_claim(repo, trigger, now, summary)
+                    return
                 reason_code = exc.code or "trigger.rejected"
                 # 拒单回写会改本腿 + OCO 兄弟腿（`on_child_rejected` →
                 # `resume_siblings`），与认领/清算一样需要账户 advisory；拿不到就
@@ -515,6 +521,34 @@ class TriggerEngine:
                 )
             )
             await repo.commit()
+
+    async def _release_claim(
+        self,
+        repo: TradingRepository,
+        trigger: OrderTrigger,
+        now: datetime,
+        summary: TriggerRunSummary,
+    ) -> None:
+        """子单撞上账户锁竞争：退回认领，不消耗重试次数、不投事件（324F-2R6X）。
+
+        `account.busy` 来自撮合/清算的短事务持有 advisory，不是业务拒单；按拒单
+        回写会让连续几次纯锁竞争把保护腿打成 `rejected`（重试预算被内部竞争吃光）。
+        拿不到 advisory 时保持 `firing`，由 `_recover` 超时后退回 `armed`——同样
+        不消耗 `retry_count`、不投拒单事件。
+        """
+        if not await _try_lock_with_retry(repo, trigger.account_id):
+            summary.blocked += 1
+            summary.gaps.append(f"trigger:{trigger.id}:account.busy")
+            return
+        fresh = await repo.get_trigger_for_update(trigger.id) if trigger.id else None
+        if fresh is None or fresh.status is not TriggerStatus.FIRING:
+            await repo.commit()
+            return
+        await protection.release_claim(repo, fresh, now=now)
+        await protection.resume_siblings(repo, fresh, now=now)
+        await repo.commit()
+        summary.blocked += 1
+        summary.gaps.append(f"trigger:{trigger.id}:account.busy")
 
     async def _sibling_trigger_id(
         self, repo: TradingRepository, trigger: OrderTrigger

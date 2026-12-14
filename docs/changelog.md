@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,16 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：锁竞争不吃保护重试预算 + 无池归档不滞留现金（roadmap #20④，2026-12-15）
+
+- **缺陷（先复现）**：① **P2-1 `account.busy` 消耗重试预算**：保护子单撞上撮合/清算持有 advisory 时，`_fire` 把 `account.busy` 当普通可重试拒单走 `on_child_rejected`——`retry_count += 1`，并投 `trading.order_rejected` 与 `trading.order_triggered{child_status: rejected}`。真库连续 4 次纯锁竞争即可把止损/止盈腿打成 `rejected`（第 1–3 轮 `armed`、第 4 轮 `rejected`），内部锁竞争被当成业务拒单。② **P3-2 无池历史账户归档滞留现金**：上一轮为避免凭空建 1M 池改成「无池不退款」，但「有现金、无池行」的手工/历史账户归档后现金永远留在归档账户。③ **P3 低成本的确定性守卫**：BUY 陈旧仓位用例在真旧实现（锁前 `FOR UPDATE` 读持仓）上会挂起而不是确定性变红；`_fire` 成功回写「清算已撤的腿」只有状态守卫、没有用例钉住。
+- **修法**：① `_fire` 异常分支最前面特判 `exc.code == "account.busy"`：退回认领（`firing → armed`，`release_claim`，不消耗 `retry_count`、不投拒单/触发事件、同步 `resume_siblings`），下一轮重新认领；拿不到 advisory 时保持 `firing` 交给 `_recover`（同样不计重试）。`place_order` 对 `account.busy` 不投 `order_rejected`、不写拒绝审计，回滚半开事务后原样抛出。② 归档在持 advisory + 账户行、且池不存在时，按账户仍占用的 `initial_capital` 补一行**零新增本金**的池（`total = initial_capital`、`available = 0`），再按盈亏退款；零现金账户仍不建池。③ 给 BUY 陈旧仓位用例的并发更新加 `lock_timeout = 300ms`（旧实现确定性 `55P03`），新增「子单已下出、回写前被清算撤掉」的真库用例。无迁移、无接口/事件契约变化。
+- **红→绿**：新增 `tests/test_trading_trigger_claim_release_db.py`（2 条真库用例）与 `tests/test_trading_archive_lock_order_db.py::test_archive_no_pool_refunds_cash_without_inflating_principal`。前者用时序 event（子单 advisory 被占的瞬间持有者回滚，`_fire` 重试路径再真正拿锁）连续跑 4 轮，断言腿始终 `armed`、`retry_count = 0`、兄弟腿 `armed`、无 `oms_order`、无 `order_rejected`/`child_status=rejected` 事件。
+- **变异**：① 把 `account.busy` 放回原拒单分支 → 第 1 轮 `retry_count` 变 1，用例红；② 去掉 `_fire` 成功回写的 `firing` 守卫 → 腿被复活成 `child_live`，用例红；③ 归档不补池 → `refunded = 0`、现金滞留，用例红；④ `place_order` 恢复为 busy 投拒单 → `order_rejected` 事件数 1，用例红。每次恢复后重新全绿。
+- **门禁**（临时库 `arena_r120_busy_9a8dbcd49ad0`，126 张表 / `20261289_board_rank_stale_codes`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6826 passed / 70 skipped（310.40s，exit 0）**；`ruff check app tests` green；`mypy app` **540**（`origin/develop` @ 093a4f04 基线 543；按「文件 + 错误消息」归一化集合 diff **新增 0 / 消失 0**）；`check_docs.py` 0 error 0 warning；`check-layering.py` 0 个新增 / 4 个存量；`check-migration.py` 137 / 0 新增 / 1 存量、单头；`alembic check` 无漂移；`alembic_roundtrip_smoke` 413 步；`check_changelog_monotonic` 通过（基线 567 段，原有段落一段不少）。
+- **文档**：`trading-engine.md` §四补「锁竞争退回认领」行、改写不变量 1/3 与残余（`_recover_one` 与慢 `_fire` 的重复下单理论竞态、锁竞争退回拿不到 advisory 时 OCO 兄弟腿可能停在 `paused`、清算 `account.busy` 调用方依赖整体重试）；`roadmap.md` #20④ 补本轮结论。
+- **残余 / 注意**：真实撮合/清算事务很短，`_try_lock_with_retry` 通常 100ms 内拿到 advisory；极端情况下退回不了就交给 30s 恢复。无池归档补池只发生在池本来不存在的冷路径（advisory 内），不改变正常开户/资金流的「池 → 账户」偏序。
 
 ### ✅ 已落地：评审修复轮——规则读移 advisory 后 + 保护链 advisory 全覆盖 + 归档不建池（roadmap #20④，2026-12-14）
 

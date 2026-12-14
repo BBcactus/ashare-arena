@@ -1036,6 +1036,14 @@ async def place_order(
         )
 
     except DomainError as exc:
+        if exc.code == "account.busy":
+            # 内部锁竞争不是业务拒单（评审 324F-2R6X）：不投
+            # `trading.order_rejected`、不写拒绝审计，否则保护子单每撞一次撮合/
+            # 清算的 advisory，事件流里就多一条假拒单，`_fire` 还会把它当可重试
+            # 拒因消耗 `retry_count`（连续 4 次纯锁竞争即可把腿打成 rejected）。
+            # 回滚半开事务后原样抛出，调用方（`_fire` / MCP）按可重试处理。
+            await repo.rollback()
+            raise
         # 拒单也进事件流：agent 不该靠轮询才知道自己被打回（P1，dedupe 见 rejected_event）
         await repo.emit(
             rejected_event(
