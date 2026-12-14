@@ -22,6 +22,7 @@ from uuid import UUID
 
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.marketdata.infrastructure.models import Security as SecurityRow
@@ -33,7 +34,7 @@ from app.shared.kernel.trading_rules import Fee, Side
 from app.trading.application.auction import SettleOpenAuction
 from app.trading.application.capital import AllocateCapital, EnsureUserCapital
 from app.trading.application.liquidation import LiquidateAccountAtMarket
-from app.trading.application.matching import OrderMatcher
+from app.trading.application.matching import OrderMatcher, terminate_archived_order
 from app.trading.application.orders import (
     PlaceOrderCommand,
     cancel_order,
@@ -1211,3 +1212,261 @@ async def test_auction_settle_second_order_rereads_account_under_lock() -> None:
             extra_security_codes=(CODE2,) if code2_inserted else (),
         )
         await _cleanup_settlements((CODE, CODE2), trade_date=AUCTION_DAY)
+
+
+# --------------------------------------- PR #322 评审修复轮（C1/C2）：同根因与锁竞态
+
+
+class _HoldPositionRepo(SqlTradingRepository):
+    """首次锁内读持仓前，先在会话里 strong-ref 一个 `OmsPosition`（模拟路由预读）。
+
+    修复前 auction/收口走 `get_position(for_update=True)`，第二次读会命中它；
+    修复后走 `get_position_for_update`（列读）。两个方法都经过本钩子，红→绿对比
+    发生在同一探针位置。`after_first_commit` 模拟「两单之间并发提交的持仓变化」。
+    """
+
+    def __init__(self, session, *, account_id, code, after_first_commit=None):
+        super().__init__(session)
+        self._account_id = account_id
+        self._code = code
+        self._after_first_commit = after_first_commit
+        self._commits = 0
+        self.held = None
+
+    async def _preload(self) -> None:
+        if self.held is None:
+            self.held = (
+                await self.session.execute(
+                    select(OmsPosition).where(
+                        OmsPosition.account_id == self._account_id,
+                        OmsPosition.code == self._code,
+                    )
+                )
+            ).scalar_one_or_none()
+
+    async def get_position(self, account_id, code, *, for_update: bool = False):
+        if for_update:
+            await self._preload()
+        return await super().get_position(account_id, code, for_update=for_update)
+
+    async def get_position_for_update(self, account_id, code):
+        await self._preload()
+        return await super().get_position_for_update(account_id, code)
+
+    async def commit(self) -> None:
+        await super().commit()
+        self._commits += 1
+        if self._commits == 1 and self._after_first_commit is not None:
+            await self._after_first_commit()
+
+
+async def _bump_frozen_qty(account_id: UUID, code: str, delta: int) -> None:
+    """独立事务提交一笔持仓冻结变化（模拟两单之间另一张卖单冻结/成交）。"""
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "update oms_position set frozen_qty = frozen_qty + :delta"
+                " where account_id = :aid and code = :code"
+            ),
+            {"delta": delta, "aid": account_id, "code": code},
+        )
+
+
+async def test_auction_settle_second_sell_order_rereads_position_under_lock() -> None:
+    """同票两张竞价卖单：第一单提交后并发 +50 冻结，第二单不得整行回写冲掉它。
+
+    `SettleOpenAuction` 全程一个会话、每单 commit（`expire_on_commit=False`）。
+    旧实现第二单的 `get_position(for_update=True)` 命中第一单留下的旧
+    `OmsPosition`（frozen=100），解冻后整行写回 frozen=0，冲掉两单之间提交的
+    +50（评审 C1 实测 0 vs 50）。修复后卖单持仓读走 `get_position_for_update`。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    extra = await _seed_security(CODE2)
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=300)
+    await _seed_position(account_id, code=CODE2, qty=100)
+    try:
+        quote = replace(_quote(), as_of=AUCTION_QUOTE_AS_OF)
+        market = _AuctionMarket(quote, _book())
+        placed = []
+        for _ in range(2):
+            async with session_scope() as session:
+                result = await place_order(
+                    SqlTradingRepository(session),
+                    market,
+                    _settings(),
+                    PlaceOrderCommand(
+                        code=CODE, side="sell", price=Decimal("10.00"), qty=100
+                    ),
+                    principal_id=principal_id,
+                    now=AUCTION_PLACE_NOW,
+                )
+            assert result.ok, result
+            placed.append(result.fact["id"])
+        snap = await _snapshot(account_id)
+        assert {p.code: (p.qty_total, p.frozen_qty) for p in snap["positions"]} == {
+            CODE: (300, 200),
+            CODE2: (100, 0),
+        }
+
+        bumped = asyncio.Event()
+
+        async def _after_first_commit() -> None:
+            await _bump_frozen_qty(account_id, CODE, 50)
+            bumped.set()
+
+        async with session_scope() as session:
+            repo = _HoldPositionRepo(
+                session,
+                account_id=account_id,
+                code=CODE,
+                after_first_commit=_after_first_commit,
+            )
+            summary = await SettleOpenAuction(repo, market, _settings()).execute(
+                now=AUCTION_SETTLE_NOW
+            )
+            assert bumped.is_set()
+
+        assert summary.filled_orders == 2, summary
+        snap = await _snapshot(account_id)
+        positions = {p.code: p for p in snap["positions"]}
+        assert (
+            positions[CODE].qty_total,
+            positions[CODE].qty_available,
+            positions[CODE].frozen_qty,
+        ) == (100, 100, 50), "第二张竞价卖单按旧持仓回写，冲掉并发提交的 50 股冻结"
+        assert {o.status for o in snap["orders"]} == {"filled"}
+    finally:
+        await _cleanup(
+            account_id,
+            principal_id,
+            security_inserted=security_inserted,
+            extra_security_codes=(CODE2,) if extra else (),
+        )
+        await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
+
+
+async def test_terminate_archived_order_rereads_position_under_lock() -> None:
+    """归档账户卖单作废：不得用旧持仓对象冲掉并发提交的 +50 冻结（评审 C1）。
+
+    `terminate_archived_order` 与竞价结算同为「卖单解冻 + 整行 save_position」。
+    会话里先持有锁前 `OmsPosition`（模拟路由预读），另一事务提交 frozen +50，
+    再执行归档作废：旧实现按旧 frozen=100 解冻到 0，冲掉 +50；修复后列读
+    frozen=150，解冻本单剩余 100 得 50。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=300)
+    try:
+        placed = await _place(principal_id, side="sell", qty=100)
+        assert placed.ok, placed
+
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            held = (
+                await session.execute(
+                    select(OmsPosition).where(
+                        OmsPosition.account_id == account_id,
+                        OmsPosition.code == CODE,
+                    )
+                )
+            ).scalar_one()
+            assert held.frozen_qty == 100, "锁前对象仍是旧值（证明强引用生效）"
+            await _bump_frozen_qty(account_id, CODE, 50)
+
+            order = await repo.get_order_for_update(placed.fact["id"])
+            account = await repo.get_account_for_update(account_id)
+            assert order is not None and account is not None
+            await terminate_archived_order(
+                repo, order, account, now=NOW, summary=MatchSummary()
+            )
+            await repo.commit()
+
+        snap = await _snapshot(account_id)
+        positions = {p.code: p for p in snap["positions"]}
+        assert (
+            positions[CODE].qty_total,
+            positions[CODE].qty_available,
+            positions[CODE].frozen_qty,
+        ) == (300, 300, 50), "归档作废用陈旧持仓回写，冲掉并发提交的 50 股冻结"
+        assert [o.status for o in snap["orders"]] == ["cancelled"]
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_expire_position_read_holds_row_lock_against_concurrent_update() -> None:
+    """废单锁内读持仓必须持行锁：并发更新在锁期间被阻塞，不能被陈旧整行回写覆盖。
+
+    `get_position_for_update` 去掉 `.with_for_update()` 时本用例必红：并发事务在
+    「读持仓 → save_position」窗口内提交 `qty-100`，随后陈旧整行回写把总量写回
+    300（幻影 100 股）；有行锁时并发更新被阻塞到本单 commit，最终 200/200/0
+    （PR #322 评审 C2）。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=300)
+    try:
+        placed = await _place(principal_id, side="sell", qty=100)
+        assert placed.ok, placed
+
+        attempts: list[str] = []
+        update_sql = (
+            "update oms_position set qty_total = qty_total - 100,"
+            " qty_available = qty_available - 100"
+            " where account_id = :aid and code = :code"
+        )
+        params = {"aid": account_id, "code": CODE}
+
+        async def _try_in_window() -> str:
+            """在废单持锁窗口内尝试更新：有行锁会等到 lock_timeout，无锁则立即提交。"""
+            async with session_scope() as other:
+                try:
+                    await other.execute(text("set local lock_timeout = '200ms'"))
+                    await other.execute(text(update_sql), params)
+                    return "applied"
+                except DBAPIError as exc:
+                    assert getattr(exc.orig, "sqlstate", None) == "55P03", exc
+                    await other.rollback()
+                    return "blocked"
+
+        async def _apply_concurrent_update() -> None:
+            async with session_scope() as other:
+                await other.execute(text(update_sql), params)
+
+        class _ProbeRepo(SqlTradingRepository):
+            def __init__(self, session: AsyncSession):
+                super().__init__(session)
+                self._fired = False
+
+            async def get_position_for_update(self, account_id, code):
+                position = await super().get_position_for_update(account_id, code)
+                if not self._fired:
+                    self._fired = True
+                    attempts.append(await _try_in_window())
+                return position
+
+        async with session_scope() as session:
+            result = await expire_open_orders(
+                _ProbeRepo(session), _settings(), now=CLOSE_NOW
+            )
+            assert result.ok, result
+
+        assert attempts == ["blocked"], (
+            "并发更新未被 get_position_for_update 的行锁阻塞"
+        )
+        # 锁释放后并发更新才写入（模拟晚到的成交/冻结）
+        if attempts == ["blocked"]:
+            await _apply_concurrent_update()
+
+        snap = await _snapshot(account_id)
+        positions = {p.code: p for p in snap["positions"]}
+        assert (
+            positions[CODE].qty_total,
+            positions[CODE].qty_available,
+            positions[CODE].frozen_qty,
+        ) == (200, 200, 0), "无行锁时陈旧整行回写会造出幻影持仓"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
