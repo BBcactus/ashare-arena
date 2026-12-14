@@ -122,6 +122,8 @@ export interface LeaderboardPosition {
   cost_price: string;
   last_price: string;
   market_value: string;
+  /** 逐票估值降级：该代码当日无行情、按 `last_price` 计（本 PR 不做逐票展示，只登记类型）。 */
+  stale?: boolean;
 }
 
 /**

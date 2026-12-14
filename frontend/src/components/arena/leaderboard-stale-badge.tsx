@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { LeaderboardRow } from "@/lib/competition-types";
@@ -28,7 +28,29 @@ export function LeaderboardStaleBadge({
   defaultOpen?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  // 记录 pointerdown 之前的开合状态：Radix 在 pointerdown 时会先关一次，click 再关一次，
+  // 只看 click 时的 state 会分不清「本来开着」还是「同一次 tap 刚被 focus 打开」。
+  const wasOpenOnPointerDown = useRef(false);
   const stale = leaderboardStale(row);
+
+  function rememberPointerDown() {
+    wasOpenOnPointerDown.current = open;
+  }
+
+  function toggleFromPointer(event: MouseEvent<HTMLSpanElement>) {
+    // 阻断 Radix 自己的 onClick→onClose：触屏的 focus 会在 pointerup 后先把浮层打开，
+    // 同一次 tap 的 click 若再 close 就会抵消，表现为「第一下没反应、第二下才开」。
+    event.preventDefault();
+    setOpen(!wasOpenOnPointerDown.current);
+  }
+
+  function toggleFromKeyboard(event: KeyboardEvent<HTMLSpanElement>) {
+    if (event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar") return;
+    event.preventDefault(); // Space 不滚动页面
+    if (event.repeat) return;
+    setOpen((value) => !value);
+  }
+
   if (!stale.show) return null;
 
   const badge = <Badge className={BADGE_CLASS}>{stale.label}</Badge>;
@@ -41,8 +63,11 @@ export function LeaderboardStaleBadge({
           role="button"
           tabIndex={0}
           aria-label={stale.detail}
+          aria-expanded={open}
           className={TRIGGER_CLASS}
-          onClick={() => setOpen((value) => !value)}
+          onPointerDown={rememberPointerDown}
+          onClick={toggleFromPointer}
+          onKeyDown={toggleFromKeyboard}
         >
           {badge}
         </span>

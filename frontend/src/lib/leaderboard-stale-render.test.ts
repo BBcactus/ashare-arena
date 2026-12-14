@@ -67,9 +67,24 @@ test("SSR：徽标触发器可聚焦、可操作，aria-label 与浮层文案一
   const html = renderBadge(staleRow);
   assert.match(html, /tabindex="0"/);
   assert.match(html, /role="button"/);
+  assert.match(html, /aria-expanded="true"/);
   assert.match(html, /aria-label="以下标的当日无行情，估值按最近价计算：600000、000001"/);
   assert.ok(html.includes("估值降级"));
   assert.doesNotMatch(html, /行情降级/);
+});
+
+test("源码接线：限宽/断行类名与 pointer/click/键盘处理真的挂到组件上", () => {
+  // SSR 的 Portal 不渲染浮层内容，只能从源码断言「常量确实被应用」；
+  // 删掉 `className={STALE_TOOLTIP_CONTENT_CLASS}`（M10）或 pointer/click（M14）会让本用例红。
+  const source = readFileSync(
+    new URL("../components/arena/leaderboard-stale-badge.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.ok(source.includes("className={STALE_TOOLTIP_CONTENT_CLASS}"));
+  assert.ok(source.includes("className={STALE_TOOLTIP_TEXT_CLASS}"));
+  assert.ok(source.includes("onPointerDown={rememberPointerDown}"));
+  assert.ok(source.includes("onClick={toggleFromPointer}"));
+  assert.ok(source.includes("onKeyDown={toggleFromKeyboard}"));
 });
 
 test("SSR：浮层内容受视口宽度约束并允许断行（Portal 在 SSR 不渲染，类名按组件导出常量钉住）", () => {

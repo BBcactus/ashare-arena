@@ -68,7 +68,11 @@ function normalizeCodes(raw: unknown): { codes: string[]; rejected: number } {
 
 function staleDetail(codes: string[], rejected: number): string {
   if (codes.length === 0) {
-    // 同时覆盖盘中可见性闸门（正常）与异常输入（代码不可用）；不编造标的、不暗示故障。
+    // 盘中可见性闸门（正常）与异常输入（全部代码不可用）都可能走到这里：
+    // 前者说「暂不可见」，后者如实给出被丢弃的代码数；都不编造标的、不暗示故障。
+    if (rejected > 0) {
+      return `部分持仓当日无行情，估值按最近价计算；${rejected} 个代码不可用`;
+    }
     return "部分持仓当日无行情，估值按最近价计算；具体标的暂不可见";
   }
   const listed = codes.slice(0, MAX_DETAIL_CODES).join("、");

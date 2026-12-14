@@ -97,7 +97,8 @@ test("全为非法代码时回落到通用文案，不回显异常值", () => {
     stale_codes: ["12345", "X".repeat(10000)],
     equity: HAS_EQUITY,
   }).detail ?? "";
-  assert.match(detail, /暂不可见/);
+  assert.match(detail, /代码不可用/);
+  assert.ok(detail.includes("2 个代码不可用"));
   assert.doesNotMatch(detail, /\d{6}/);
   assert.ok(!detail.includes("X"));
   assert.ok(detail.length < 100);
