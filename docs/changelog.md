@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-13
+updated: 2026-12-14
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,15 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：排行榜前端标出行情降级（stale 徽标，roadmap #34③，2026-12-14）
+
+- **问题**：后端实时榜与赛末冻结榜都已返回行级 `items[].stale` / `items[].stale_codes`，但前端 `LeaderboardRow` 没有这两个字段，完整榜与盘中简化榜都不显示降级提示——盘中用户看到一个净值，看不出里面有按 `last_price` 降级估值的持仓（口径见 `docs/contest-config.md`「估值口径」）。
+- **改法（只动展示层）**：`LeaderboardRow` 补可选 `stale` / `stale_codes`（可选以兼容旧数据，全仓无其他构造点）；新增纯函数 `frontend/src/lib/leaderboard-stale.ts`——`stale !== true` 不显示，有代码按传入顺序去重（最多列 12 个，超出补 `等 N 只`），`stale=true` 且代码为空时给「部分持仓当日无行情，估值按最近价计算；盘中不展示具体标的」，不把降级说成故障、空列表不编造代码；新增 `LeaderboardStaleBadge`（自带 `TooltipProvider`，`aria-label` 与 tooltip 同文案），挂到 `leaderboard-table.tsx` 与 `contest-leaderboard.tsx` 的 agent 名旁（与「我」「爆仓」同组，`flex flex-wrap` 防窄屏挤爆）。
+- **盘中口径**：item 375 可见性闸门下 `stale_codes=[]`、`positions_detail=null`、gaps 折叠成不含代码的 `agent:{id}.quote.missing`，只留行级布尔。「stale=true 且空代码」是盘中正常形态，不是数据错误；徽标只显示「行情降级」，tooltip 不列标的。名次/奖金/爆仓判定与后端字段零改动，`backend/**` 未动。
+- **验证**：`npm ci` / `npm run typecheck` / `npm test` / `npm run lint` / `npm run build` 退出码全 0；全量 `node --test` 432 passed / 0 failed；两个 lint 脚本「时间出口 0 违规」「UI 标准新增 0」。
+- **红→绿**：先只加 `leaderboard-stale.test.ts`，`node --test src/lib/leaderboard-stale.test.ts` 报 `ERR_MODULE_NOT_FOUND`（函数模块不存在）、退出码 1；实现后同命令 6 passed / 0 failed、退出码 0。用例覆盖未降级、去重按序、盘中空代码不含代码、缺省字段同口径、超 12 条截断、恰好 12 条不截断。
+- **关联**：PR #319（`feat/leaderboard-stale-badge`，提交 `304d4306`，目标分支 `develop`——`58633b75` 基线在 develop，`main` 尚不含后端 stale 字段与 roadmap #34）。
 
 ### ✅ 已落地：分层门禁在 develop 归零——五处跨域 application→infrastructure 改向（Orca 跟踪项 112，2026-12-13）
 
