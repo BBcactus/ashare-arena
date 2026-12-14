@@ -465,7 +465,9 @@ class SqlTradingRepository:
         需要「锁内一定读库值」的写路径用 `get_account_for_update`，或显式
         `refresh=True`（`populate_existing`）。默认 `refresh=False` 保持身份映射
         语义不变——`refund_archived_account` 等依赖同一事务未提交值的调用方
-        不能被动改变行为。
+        不能被动改变行为。**会话里有未 flush 的 ORM 改动时不要用 `refresh=True`**：
+        `populate_existing` 会用库里的行覆盖内存改动（本仓储 `autoflush=False`，
+        未 flush 的改动不会先落库）。
         """
         stmt = select(CapitalAccount).where(CapitalAccount.id == account_id)
         if for_update:
@@ -501,10 +503,13 @@ class SqlTradingRepository:
         （item 85 P0-2；归档退款同理，PR #292 对抗评审 P2-2）。
 
         `refresh=False`（默认）只读列、不碰身份映射：同一事务里更早写下的值（如归档
-        刚写的 `archived_at`）对这条 SELECT 可见，`refund_archived_account` 依赖这一点。
+        刚写的未提交 `archived_at`）对这条 SELECT 可见。`refund_archived_account` 依赖
+        这一点——它随后 `save_account(locked)` 回写该列，读不到就会清空归档时间。
         `refresh=True` 额外用 `populate_existing` 把会话里的 ORM 实例对齐到锁内行，
         供「先读、刷新、再用 ORM 读/写」的调用方使用；不要把它做成全局默认——契约外
-        的调用方是否依赖未提交的会话值无法在这里判断。
+        的调用方是否依赖未提交的会话值无法在这里判断。会话里有**未 flush 的 ORM 改动**
+        时不要用 `refresh=True`：`populate_existing` 会用库里的行覆盖未 flush 的内存改动
+        （本仓储 `autoflush=False`）。
         """
         if refresh:
             locked = (

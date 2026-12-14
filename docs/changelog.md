@@ -13,30 +13,32 @@ code_anchor: []
 
 ### ✅ 已落地：账户绑定/规则更新锁内重读，消除陈旧整行回写（roadmap #20①③，2026-12-14）
 
-- **缺陷（先复现，含口径校准）**：`binding.py` 的改名/恢复/账户打法与 `admin_account_routes`、owner 端规则更新都是「先 `get_account` 读快照，再 `save_account`」。同一会话更早的读会进身份映射；`get_account(..., for_update=True)` **只加行锁不刷新**，命中映射仍返回锁前快照。另一连接在两步之间提交入金/结算后，`save_account` 会把旧对象的值落库。真库探针（临时库）：改名路径并发入金 +50000 后现金被写回 `100000.00`；管理端改规则路径并发结算 +12000 后现金被写回 `100000.00`。
-- **口径校准**：SQLAlchemy 只写**脏列**，且本项目 `session_scope` 用 `expire_on_commit=False`；单事务内身份映射未刷新时，等值旧列不会生成 UPDATE，覆盖不会自然发生。真实覆盖需要「读后身份映射被显式刷新」（`populate_existing` / 显式 `expire`，或未来开启 `expire_on_commit`）或派生列（如 `withdrawable_cash`）参与。回归用例用 `_RefreshAfterReadRepo` 显式构造该条件——判据是**写路径不得依赖身份映射的新鲜度**，不是依赖脏列比较的偶然性。
-- **修法选择：锁内重读（不用只写变更列）**。改名/恢复/账户打法/owner+管理端规则更新/比赛资金通道统一改走 `get_account_for_update`（列读 + `SELECT ... FOR UPDATE`），在锁内拿到最新现金完成校验与响应；`save_account` 契约、调用方与返回结构不变。只写变更列需要为每个入口新增定向写 API，仍留下「响应里是锁前快照」的读写不一致；锁内重读与归档/撤单/废单/收口的既有做法一致。这些入口只取账户行锁，不引入新锁序（「先池后账户」「advisory → 账户 → 池」保持原顺序）。
+- **缺陷（先复现）**：`binding.py` 的改名/恢复/账户打法与 `admin_account_routes`、owner 端规则更新都是「先 `get_account` 读快照，再 `save_account`」。`get_account` 返回的 ORM 实例只被身份映射**弱引用**，函数返回后通常立刻被回收；另一连接在「读后、写前」提交入金/结算后，`save_account` 的 `session.get` 重新 SELECT 到新行，再把调用方手里的旧领域对象赋回去——旧值相对新行是脏列，必然 UPDATE，覆盖并发提交。真库自然形态（不持 held、不 expire）：改名并发入金 +50000 后现金写回 `100000.00`（应 `150000.00`）；管理端改规则并发结算 +12000 后写回 `100000.00`（应 `112000.00`）。
+- **形态与边界**：自然形态不依赖任何显式 refresh；预读形态（路由 `_owned_account` 或同会话继续持有旧 ORM 行）下，等值旧列可能不生成 UPDATE，覆盖不出现，但响应仍可能是锁前快照——这类入口（owner 规则/打法/`_move`）按**统一护栏**修，不写成「已证实丢写」。`refresh` 只是把「读库值」做成可选项；`refresh=True` 在 `autoflush=False` 下会丢弃未 flush 的 ORM 改动，会话里有挂起改动时不要用。
+- **修法选择：锁内重读（不用只写变更列）**。改名/恢复/账户打法/owner+管理端规则更新/比赛资金通道统一改走 `get_account_for_update`（列读 + `SELECT ... FOR UPDATE`），在锁内拿到最新现金完成校验与响应；`save_account` 契约、调用方与返回结构不变。只写变更列需要为每个入口新增定向写 API，仍留下「响应里是锁前快照」的读写不一致；锁内重读与归档/撤单/废单/收口的既有做法一致。本 PR 新增的账户行锁只加在**不再等待其它锁**的入口，不引入新的环；存量的归档 ↔ 分配反向锁序（`ArchiveAccount` 账户→池 vs `Allocate/Withdraw` 池→账户）不在本 PR 范围，另案处理（item 121）。
 - **③ 的语义边界（显式护栏）**：`get_account` 新增 `refresh: bool = False`（`populate_existing`）；`get_account_for_update(account_id, *, refresh=False)` 默认只列读、不碰身份映射，`refresh=True` 额外把 ORM 实例对齐锁内行。`refund_archived_account` 继续用默认值：归档在同一事务刚写 `archived_at`，列读能看见未提交值，行为不变。`get_account(for_update=True)` 的身份映射默认语义**未改**。护栏用例断言「不 refresh 读旧值（已知语义）/ `refresh=True` 与列读读新值」。
-- **红→绿**：新增 `tests/test_account_stale_writeback_db.py` 3 条真库用例（并发入金后改名不丢现金、并发结算后管理端改规则不丢现金、`refresh` 语义护栏）。改前 **3 failed**（`100000.00 != 150000.00`、`100000.00 != 112000.00`、`refresh` 关键字不存在）；改后 **3 passed**。变异（三个读点改回 `get_account`、删 `refresh`）→ **3 failed**，恢复后 `3 passed`。
+- **refund 守卫（P3）**：新增用例在同一事务里写**未提交**的 `archived_at` → `refund_archived_account` 锁内重读并完成退款，断言退款后 `archived_at` 未被清空、现金归 0；并用签名断言钉住 `get_account_for_update(refresh=False)` 的默认值。行为上把默认改成 `True` 不会丢 `archived_at`（Core UPDATE 在同一事务内对列读与 `populate_existing` 都可见），所以变异只由默认值契约断言咬住——这一点如实记录，避免把「列读语义」写成行为必红。
+- **红→绿（9 条真库用例）**：`tests/test_account_stale_writeback_db.py` 覆盖自然形态 2 条（改名+入金、管理端改规则+结算）、预读形态 5 条（owner 规则、Allocate、Withdraw、BindAccountPlaybook、比赛资金通道 `_move`）、`refund` 同事务未提交 `archived_at` 守卫 1 条、`refresh` 语义护栏 1 条。改前旧实现自然形态红于 `100000.00 != 150000.00` / `100000.00 != 112000.00`；改后 **9 passed**。变异 A（只回退 P2-2 的 5 个读点：Allocate/Withdraw/`_owned_account`/`_move`/BindAccountPlaybook）→ **5 failed / 4 passed**（红的是这 5 条预读形态）；变异 B（再回退改名与管理端规则）→ **7 failed / 2 passed**（只剩 refund 守卫与 refresh 护栏）；变异 C（把 `get_account_for_update` 的 `refresh` 默认改成 True）→ refund 守卫 **1 failed**（默认值契约断言；行为半边在两种默认下都绿，见上条）；恢复后 **9 passed**。
 - **同类路径排查（`save_account` 全量）**：
 
   | 写路径 | 修复前读法 | 结论 |
   |---|---|---|
-  | `binding.BindAccountPlaybook` | `get_account(for_update=True)` | 同类风险（路由同会话预读）；改列读 |
-  | `binding.RenameAccount` / `RestoreAccount` | `get_account` | 同类风险；改列读 |
-  | `admin_account_routes.admin_update_account_rules` | `get_account` | 同类风险；改列读 |
-  | `binding_routes.update_my_account_rules`（`_owned_account(for_update=True)`） | `get_account(for_update=True)` | 同类风险；`_owned_account` 改列读 |
-  | `competition.adapters._move`（比赛注资/扣款） | `get_account(for_update=True)` | 同类风险（余额按读值算）；改列读 |
-  | `capital.AllocateCapital` / `WithdrawCapital` | 池锁后 `get_account(for_update=True)`，且 owner 路由先 `_owned_account` 预读 | 同类风险（命中身份映射旧快照）；改列读 |
+  | `binding.BindAccountPlaybook` | `get_account(for_update=True)` | **统一护栏**（旧读有行锁，但路由预读的快照会进响应）；改列读 |
+  | `binding.RenameAccount` / `RestoreAccount` | `get_account` | **已证实真实丢写**（旧读不加锁；Restore 与改名同形，未单列用例）；改列读 |
+  | `admin_account_routes.admin_update_account_rules` | `get_account` | **已证实真实丢写**（旧读不加锁）；改列读 |
+  | `binding_routes.update_my_account_rules`（`_owned_account(for_update=True)`） | `get_account(for_update=True)` | **统一护栏**（旧读有行锁；预读快照会进响应）；`_owned_account` 改列读 |
+  | `competition.adapters._move`（比赛注资/扣款） | `get_account(for_update=True)` | **统一护栏**（新会话首读；余额必须按锁内现金算）；改列读 |
+  | `capital.AllocateCapital` / `WithdrawCapital` | 池锁后 `get_account(for_update=True)`，且 owner 路由先 `_owned_account` 预读 | **统一护栏**（旧读有行锁；路由预读快照会丢更新）；改列读 |
   | `capital._apply_allocation`（分配写入） | 由 Allocate/Open 传入账户 | 安全（Open 用新建对象；Allocate 已改列读） |
   | `capital.refund_archived_account` | `get_account_for_update` | 已锁 + 列读；默认语义保持 |
   | `orders.place_order` / `cancel_order` / `expire_open_orders`、`liquidation` | `get_account_for_update` | 已锁 + 列读 |
   | `matching.settle_fills` / `terminate_archived_order` | 调用方锁内账户（`_apply` 每单新会话） | 安全；撮合算法未动 |
-  | 管理端归档/解档路由 | 预读仅做比赛闸门，写经 `ArchiveAccount`/`RestoreAccount` | 安全 |
+  | `binding.ArchiveAccount`（归档退款） | 账户行锁 → 池行锁 | **存量反向锁序**（与 Allocate/Withdraw 的池→账户相反），另案 item 121；本 PR 不改 |
+  | 管理端归档/解档路由 | 预读仅做比赛闸门，写经 `ArchiveAccount`/`RestoreAccount` | 写路径安全；`ArchiveAccount` 的存量反向锁序同上，另案 |
 
-- **门禁**（临时库 `ashare_arena_stalewb_20261214`，126 表 / `20261289_board_rank_stale_codes`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6775 passed / 70 skipped / 0 failed（320.41s，exit 0）**（基线 6772 + 本片新增 3）；`ruff check app tests` All checks passed；`mypy app` **541**（基线 `origin/develop` 542，按「文件 + 错误消息」归一化集合 diff **新增 0 / 消失 1**）；`check_docs.py` 0 error 0 warning；`check-layering.py` `0 个新增违规, 4 个存量`；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（**无迁移**）；`check-migration.py` 137 迁移 / 0 新增 / 1 存量；`check_changelog_monotonic` 通过。
-- **文档**：`trading-engine.md` §4「账户读法：锁不是刷新」新增读法总表、必须列读的写路径、`refund_archived_account` 依赖同一事务未提交值的语义与脏列注意点；`roadmap.md` #20 残余①③ 标已落地并附 PR #323（其他残余不动）。
-- **风险与回滚**：新增行锁只在并发窗口让改名/改规则的请求等待入金/结算提交（这些入口都是单行更新、事务很短）；不改失败码与返回结构，无迁移、无数据变更。单独 revert PR 即可回滚。roadmap #20④（`place_order` 与 `liquidation` 锁序相反）不在本片范围。
+- **门禁（合并 `origin/develop` `1b651ece` 后，临时库 `ashare_arena_stalewb2_20261214`，126 表 / `20261289_board_rank_stale_codes`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）**：全量 `pytest tests -q` **6783 passed / 70 skipped / 0 failed（300.76s，exit 0）**；`ruff check app tests` All checks passed（含合并树上一处 develop 带入的 import 顺序修正）；`mypy app` **543**（基线 `origin/develop` 544，按「文件 + 错误消息」归一化集合 diff **新增 0 / 消失 1**）；`check_docs.py` 0 error 0 warning；`check-layering.py` `0 个新增违规, 4 个存量`；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（**无迁移**）；`check-migration.py` 137 迁移 / 0 新增 / 1 存量；`check_changelog_monotonic` 通过。
+- **文档**：`trading-engine.md` §4「账户读法：锁不是刷新」新增读法总表、必须列读的写路径、`refund_archived_account` 依赖同一事务未提交值的语义、`refresh=True` 在 `autoflush=False` 下丢弃未 flush 改动的陷阱；`roadmap.md` #20 残余①③ 标已落地并附 PR #323（其他残余不动）。
+- **风险与回滚**：新增行锁只在并发窗口让改名/改规则/分配/转出的请求等待入金/结算提交（这些入口都是单行更新、事务很短）；不改失败码与返回结构，无迁移、无数据变更。单独 revert PR 即可回滚。存量归档↔分配反向锁序（item 121）与 roadmap #20④（`place_order` 与 `liquidation` 锁序相反）不在本片范围，另案处理。
 
 ### ✅ 已落地：日终废单逐单 commit 重读持仓，修复 frozen_qty 泄漏（roadmap #20②，2026-12-14）
 

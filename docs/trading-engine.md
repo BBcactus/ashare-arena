@@ -187,10 +187,17 @@ session 身份映射时，`get_account(..., for_update=True)` 返回的是会话
 | 读法 | 行锁 | 读到库值 | 用途 |
 |---|---|---|---|
 | `get_account(id)` | 否 | 命中身份映射时否 | 只读展示 |
+| `get_account(id, refresh=True)` | 否 | 是（刷新 ORM 实例） | 只读但必须看最新值 |
 | `get_account(id, for_update=True)` | 是 | **不一定** | 仅当调用方确认同会话没有旧对象 |
 | `get_account(id, for_update=True, refresh=True)` | 是 | 是（顺带刷新 ORM 实例） | 需要锁 + 刷新身份映射 |
 | `get_account_for_update(id)` | 是 | 是（列读，不碰身份映射） | 先读后写的默认选择 |
 | `get_account_for_update(id, refresh=True)` | 是 | 是，且刷新 ORM 实例 | 之后还要走 ORM 读同一行 |
+
+**陈旧回写怎么发生（不是脏列比较的偶然）**：`get_account` 返回的 ORM 实例只被身份
+映射**弱引用**，函数返回后通常立刻被引用计数回收；`save_account` 的 `session.get`
+于是重新 SELECT 到并发已提交的新行，再把调用方手里的旧领域对象赋回去——旧值相对
+新行是脏列，必然 UPDATE。**会话里有未 flush 的 ORM 改动时不要用 `refresh=True`**：
+`populate_existing` 会覆盖未 flush 的内存改动（本仓储 `autoflush=False`）。
 
 **必须用列读/刷新的写路径**（先读后 `save_account`）：下单冻结、撤单解冻、日终废单、
 竞价结算、账户收口、归档退款、**改名/恢复/账户打法、owner/管理端账户规则更新、
@@ -200,10 +207,6 @@ session 身份映射时，`get_account(..., for_update=True)` 返回的是会话
 `get_account_for_update`（`refresh=False`）——归档在同一事务里刚写了 `archived_at`，
 列读能看见未提交值，且 `save_account(locked)` 按锁内对象回写；不要给它加
 `populate_existing`，也不要全局改 `get_account(for_update=True)` 的默认语义。
-
-> 注意 SQLAlchemy 只写**脏列**：陈旧对象若与身份映射值相同，该列不会被 UPDATE；
-> 陈旧回写通常在「身份映射被显式刷新（`populate_existing` / `session.expire`）」或派生列
-> （如 `withdrawable_cash`）上暴露。判据不依赖这一点：写路径一律用锁内列读。
 
 ### 盘口有效性闸门（`match_order` 开头，全部不过即不成交）
 

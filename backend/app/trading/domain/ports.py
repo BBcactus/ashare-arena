@@ -152,7 +152,8 @@ class TradingRepository(Protocol):
 
         写路径不要用 `get_account(for_update=True)` 的返回值做「先读后整行写」：
         命中会话身份映射时它是读前快照（roadmap #20③）。需要锁内新值用
-        `get_account_for_update` 或显式 `refresh=True`。
+        `get_account_for_update` 或显式 `refresh=True`。会话里有未 flush 的 ORM
+        改动时不要用 `refresh=True`：`populate_existing` 会覆盖未 flush 的内存改动。
         """
         ...
 
@@ -165,8 +166,9 @@ class TradingRepository(Protocol):
         后者命中身份映射时可能返回旧值，整行回写会覆盖并发成交/出入金（item 85 P0-2）。
 
         `refresh=True` 额外把会话里的 ORM 实例对齐到锁内行；默认 `False` 不碰身份
-        映射，同一事务里更早写下的未提交值（归档的 `archived_at`）对列读可见，
-        `refund_archived_account` 依赖该语义。
+        映射。`refund_archived_account` 依赖列读看见同一事务刚写下的**未提交**
+        `archived_at`（否则退款后的 `save_account` 会清空归档时间）；会话里有未 flush
+        的 ORM 改动时不要用 `refresh=True`（会覆盖未 flush 的内存改动）。
         """
         ...
 
