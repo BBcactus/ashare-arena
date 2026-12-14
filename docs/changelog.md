@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #318 第三轮评审修复（N1 + P3，2026-12-14）
+
+- **来源**：正确性复评 r3（head `007bc9df`）只报 1 条 P2（`calendar_unknown_waived` 留痕缺 expected/final，属上轮 P2-1 部分修复复发）与 6 条 P3。**不改判定/金额，不新增迁移**；同分支同 draft。
+- **N1 日历类豁免补全留痕**：`waiver_detail` 由 `{end_date, entries}` 补为 `{end_date, expected_trade_date, final_date, entries, calendar_code}`；`expected_trade_date` 由离线休市表独立算（`end_date` 是交易日即当天，否则 `previous_trading_day(end_date)`），**不依赖日历**；连离线表也算不出时显式 `null` + `expected_unavailable_reason=offline_calendar_out_of_range`。回执/`contest.finished` 事件/审计/路由四处一致，`admin.contest.settle` 审计复制键同步补 `calendar_code`/`expected_unavailable_reason`。真实形态：日历不可用、快照停在 D-1 → 回执/事件/审计同时给出 `expected=D` 与 `final=D-1`，对账能确认实际按停早日期发奖。
+- **P3 处置**：①无任何合格快照的豁免补 `expected_trade_date`（`final_date` 结构性不存在，不带该键）；②reason 清洗后除 4–200 可见字符外要求至少一个文字/数字（纯符号 400 `settlement.waiver_reason_required`）；④日历类豁免带机器判定码 `calendar_code`（`calendar_unavailable` / `calendar_not_covering_end_date`）；③⑤只登记不改：`final_day_waived` 继续存 reason 字符串（与 `calendar_unknown_waived`（bool）/`active_snapshot_waived`（int）类型不一致，改类型会破坏既有回执/事件消费方，留待统一事件 v2）；旧字段 `accept_stale_final_day` 仍被 Pydantic 静默忽略（仓内无调用方；要「报错」需先补统一 422 envelope 的 validation handler，登记为残余）。
+- **文档统一**：`contest-config.md`/`api-reference.md`（逐码行与 settle 端点行）/`event-catalog.md`/本日志统一同一句话——日历类豁免也带 expected/final/entries + `calendar_code`，expected 始终走离线表，不可算才 null + 原因；删掉 api-reference 原「无法算 expected」的错误表述。
+- **合并 develop**：按协调端补充把 `origin/develop`（`bbb549ae`，#319 stale 徽标）合入，changelog 冲突两侧条目都保留（#319 在上、第二轮在下），合并后 head `00e058b5`；随后追加本节。
+- **红→绿 / 变异**（恢复后相关套件全绿）：N1 去掉补全字段 → 5 红（Fake 2、真库 2、路由 1）；P3-1 去掉 expected → 1 红；P3-2 去掉纯符号校验 → 1 红；路由审计键去掉 `calendar_code` → 1 红。
+- **门禁（合并 develop 后）**：全量 pytest **6697 passed / 70 skipped / 0 failed（302.47s）**，exit 0（唯一临时库、全新 alembic、结束 DROP）；ruff All checks passed exit 0；mypy **543 errors / 119 files（575 source）** exit 1，与 `bbb549ae` 基线逐行集合 diff **0 新增 / 0 消失**；check_docs 0 error 0 warning；layering `0 个新增违规, 4 个存量`；check-migration 137 迁移 0 新增 / 1 存量；alembic 单头 `20261289_board_rank_stale_codes` + `No new upgrade operations detected`；changelog 单调 baseline 560 段 → 564 段（merge 后 563 + 本节）；listener 版本检查 OK。collect 对拍（`bbb549ae`）：nodeid 6726 → 6767、函数级 5584 → 5623，唯一 base-only 是上一轮 F1 改名，无既有用例丢失；本轮净增 4 个测试函数。
+- **残余**：①~⑤ 沿用第二轮（非交易日 expected 以离线表为准 / 全员淘汰且全无快照不进 F3 / 非 ACTIVE stale 只记 gap / 取消仍是旁路 / 未跑前端与真实赛事冒烟）；⑥ `final_day_waived` 类型不一致（P3-3）；⑦ 旧请求字段静默忽略（P3-5）；⑧ 日历故障机器原因目前只到 `calendar_code`（`calendar_unavailable` vs `not_covering`），更细的 `reason`（如 `end_date_before_calendar_start`）仍在 409 detail 与日志、未进豁免回执。
+
 ### ✅ 已落地：排行榜前端标出估值降级（stale 徽标，roadmap #34③，2026-12-14）
 
 - **问题**：后端实时榜与赛末冻结榜都已返回行级 `items[].stale` / `items[].stale_codes`，但前端 `LeaderboardRow` 没有这两个字段，完整榜与盘中简化榜都不显示降级提示——盘中用户看到一个净值，看不出里面有按 `last_price` 降级估值的持仓（口径见 `docs/contest-config.md`「估值口径」）。
