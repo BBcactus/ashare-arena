@@ -177,6 +177,34 @@ sequenceDiagram
 
 > 锁序固定：**先账户、后订单**。所有撮合走同一把账户锁，保证同一账户的现金/持仓不会被并发改穿。
 
+### 账户读法：锁不是刷新（roadmap #20①③）
+
+`SELECT ... FOR UPDATE` 只保证**行锁**，不保证**读到库里的新值**：命中 SQLAlchemy
+session 身份映射时，`get_account(..., for_update=True)` 返回的是会话里第一次读到的
+快照。**锁内重读**要用 `get_account_for_update`（列读 + 行锁），或在 `get_account`
+上显式 `refresh=True`（`populate_existing`）。
+
+| 读法 | 行锁 | 读到库值 | 用途 |
+|---|---|---|---|
+| `get_account(id)` | 否 | 命中身份映射时否 | 只读展示 |
+| `get_account(id, for_update=True)` | 是 | **不一定** | 仅当调用方确认同会话没有旧对象 |
+| `get_account(id, for_update=True, refresh=True)` | 是 | 是（顺带刷新 ORM 实例） | 需要锁 + 刷新身份映射 |
+| `get_account_for_update(id)` | 是 | 是（列读，不碰身份映射） | 先读后写的默认选择 |
+| `get_account_for_update(id, refresh=True)` | 是 | 是，且刷新 ORM 实例 | 之后还要走 ORM 读同一行 |
+
+**必须用列读/刷新的写路径**（先读后 `save_account`）：下单冻结、撤单解冻、日终废单、
+竞价结算、账户收口、归档退款、**改名/恢复/账户打法、owner/管理端账户规则更新、
+比赛资金通道加减钱**。
+
+**不能改动默认行为的调用方**：`refund_archived_account` 用默认
+`get_account_for_update`（`refresh=False`）——归档在同一事务里刚写了 `archived_at`，
+列读能看见未提交值，且 `save_account(locked)` 按锁内对象回写；不要给它加
+`populate_existing`，也不要全局改 `get_account(for_update=True)` 的默认语义。
+
+> 注意 SQLAlchemy 只写**脏列**：陈旧对象若与身份映射值相同，该列不会被 UPDATE；
+> 陈旧回写通常在「身份映射被刷新（跨 commit 复用 / `populate_existing`）」或派生列
+> （如 `withdrawable_cash`）上暴露。判据不依赖这一点：写路径一律用锁内列读。
+
 ### 盘口有效性闸门（`match_order` 开头，全部不过即不成交）
 
 | 检查 | 拒绝码 | 阈值 |

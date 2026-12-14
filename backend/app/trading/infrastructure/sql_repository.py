@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from typing import cast
 from uuid import UUID
 
 from sqlalchemy import column, delete, func, or_, select, table, text, update
@@ -450,13 +451,30 @@ class SqlTradingRepository:
 
     # ------------------------------------------------------------------ 账户
 
-    async def get_account(self, account_id: UUID, *, for_update: bool = False) -> Account | None:
+    async def get_account(
+        self,
+        account_id: UUID,
+        *,
+        for_update: bool = False,
+        refresh: bool = False,
+    ) -> Account | None:
+        """按 id 取账户；`for_update` 只加行锁，`refresh` 才保证读到库里的值。
+
+        **锁不是刷新**：命中 session 身份映射时，`for_update=True` 仍返回会话里
+        读到的那份快照（见下），拿它做「先读后整行写」会按旧值落库（roadmap #20③）。
+        需要「锁内一定读库值」的写路径用 `get_account_for_update`，或显式
+        `refresh=True`（`populate_existing`）。默认 `refresh=False` 保持身份映射
+        语义不变——`refund_archived_account` 等依赖同一事务未提交值的调用方
+        不能被动改变行为。
+        """
         stmt = select(CapitalAccount).where(CapitalAccount.id == account_id)
         if for_update:
             # 保持身份映射语义（不加 populate_existing）：命中会话对象时返回会话里的
             # 值，调用方在本事务内先读后改的顺序依赖这一点。需要「锁内一定读库值」
             # 的路径（下单/撤单/竞价结算/归档退款）用 get_account_for_update。
             stmt = stmt.with_for_update()
+        if refresh:
+            stmt = stmt.execution_options(populate_existing=True)
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _account(row) if row else None
 
@@ -473,20 +491,40 @@ class SqlTradingRepository:
         rows = (await self.session.execute(stmt)).scalars().all()
         return {row.id: _account(row) for row in rows}
 
-    async def get_account_for_update(self, account_id: UUID) -> Account | None:
+    async def get_account_for_update(
+        self, account_id: UUID, *, refresh: bool = False
+    ) -> Account | None:
         """锁内重读账户：直接读列值（`SELECT ... FOR UPDATE`），绕过 session 身份映射。
 
         为什么不能复用 `get_account(..., for_update=True)`：后者命中身份映射时返回的是
         会话里的旧对象，拿它做资金校验或整行回写会覆盖并发提交的成交/出入金
         （item 85 P0-2；归档退款同理，PR #292 对抗评审 P2-2）。
+
+        `refresh=False`（默认）只读列、不碰身份映射：同一事务里更早写下的值（如归档
+        刚写的 `archived_at`）对这条 SELECT 可见，`refund_archived_account` 依赖这一点。
+        `refresh=True` 额外用 `populate_existing` 把会话里的 ORM 实例对齐到锁内行，
+        供「先读、刷新、再用 ORM 读/写」的调用方使用；不要把它做成全局默认——契约外
+        的调用方是否依赖未提交的会话值无法在这里判断。
         """
-        stmt = (
-            select(CapitalAccount.__table__)
-            .where(CapitalAccount.id == account_id)
-            .with_for_update()
-        )
-        row = (await self.session.execute(stmt)).first()
-        return _account(row) if row else None
+        if refresh:
+            locked = (
+                await self.session.execute(
+                    select(CapitalAccount)
+                    .where(CapitalAccount.id == account_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            return _account(locked) if locked else None
+        row = (
+            await self.session.execute(
+                select(CapitalAccount.__table__)
+                .where(CapitalAccount.id == account_id)
+                .with_for_update()
+            )
+        ).first()
+        # 列读的 Row 与 ORM 实体同列同名，`_account` 只做属性搬运
+        return _account(cast(CapitalAccount, row)) if row else None
 
     async def get_account_by_principal(
         self, principal_id: UUID, *, for_update: bool = False

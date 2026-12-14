@@ -52,6 +52,9 @@ class FakeRepo:
     async def get_account(self, account_id: int, *, for_update: bool = False):
         return self.accounts.get(account_id)
 
+    async def get_account_for_update(self, account_id: int):
+        return self.accounts.get(account_id)
+
     async def add_account(self, account: Account) -> Account:
         acc = Account(
             id=self._next(),
