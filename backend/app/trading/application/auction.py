@@ -359,8 +359,12 @@ class SettleOpenAuction:
                 await self._repo.commit()
                 summary.skipped += 1
                 return False
-            position = await self._repo.get_position(
-                fresh.account_id, fresh.code, for_update=True
+            # 锁内重读持仓（列读绕过身份映射）：`SettleOpenAuction` 全程一个会话、
+            # 每单 commit，同一票的第二张卖单若命中上一单留下的旧 `Position` 对象，
+            # 会按旧 `frozen_qty/qty_total` 整行回写，冲掉两单之间并发提交的持仓变化
+            # （roadmap #20②，PR #322 评审 C1）。
+            position = await self._repo.get_position_for_update(
+                fresh.account_id, fresh.code
             )
             amount = money(price * qty)
             plan = MatchPlan(
