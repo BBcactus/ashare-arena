@@ -222,11 +222,13 @@ CODE_HINT: dict[str, str] = {
     "trigger.protect_requires_buy": "只有买单能绑定止损/止盈；卖出平仓请直接 order_place(side=sell)",
     "trigger.protect_empty": "protect 至少要给一腿：stop_loss_price/stop_loss_pct 或 "
     "take_profit_price/take_profit_pct",
-    "trigger.price_invalid": "每腿价格与比例二选一且 >0（止损比例必须为负、止盈为正，|pct|<=100）；"
-    "止损价必须低于现价、止盈价必须高于现价",
+    "trigger.price_invalid": "每腿价格与比例二选一（止损比例必须为负、止盈为正，|pct|<=100）；"
+    "绝对值必须是 0.01 的整数倍且在 0.01–1000000 之间（三位小数会被拒，不再静默舍入）；"
+    "止损价必须低于现价、止盈价必须高于现价（价格按 0.01 量化后比较）",
     "trigger.invalid_qty": "protect.qty 必须 >0 且不超过本单数量；不传默认=本单数量",
     "trigger.invalid_action": "stop_action/take_action 的 type 只能是 far_limit/opposite_best/"
-    "own_best/limit；type=limit 必须带 price",
+    "own_best/limit；type=limit 必须带 price，且 price 必须是 0.01 的整数倍、"
+    "在 0.01–1000000 之间；opposite_best 的 buffer_bps 必须在 0–10000（基点）",
     "trigger.not_found": "trigger_id 不对或不属于你；order_query(kind=triggers) 看当前保护单",
     "trigger.not_cancellable": "该保护单已经触发或在途，撤不了；看 order_query(kind=orders) 等子单终态",
     "trigger.disabled": "服务端保护当前被管理员关闭；去掉 protect 重新下单，或让 owner 联系管理员",
@@ -552,10 +554,12 @@ async def order_place(
         dict[str, Any] | None,
         Field(
             description="买单的服务端止损/止盈（OCO）。字段：stop_loss_price / take_profit_price"
-            "（绝对值，止损<现价、止盈>现价）、stop_loss_pct / take_profit_pct（百分比，"
-            "止损为负）、qty（默认=本单数量）、stop_action / take_action（{type: far_limit|"
-            "opposite_best|own_best|limit, price?, buffer_bps?}，默认止损 far_limit、止盈 "
-            "opposite_best）。至少一腿；卖单不可绑定。"
+            "（绝对值，0.01 的整数倍且在 0.01–1000000 之间，止损<现价、止盈>现价）、"
+            "stop_loss_pct / take_profit_pct（百分比，止损为负）、qty（默认=本单数量）、"
+            "stop_action / take_action（{type: far_limit|opposite_best|own_best|limit, "
+            "price?, buffer_bps?}；limit 的 price 同绝对值价格规则，buffer_bps 限 0–10000；"
+            "默认止损 far_limit、"
+            "止盈 opposite_best）。至少一腿；卖单不可绑定。"
         ),
     ] = None,
 ) -> dict[str, Any]:

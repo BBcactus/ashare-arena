@@ -11,6 +11,52 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：protect 价格量级与精度校验（roadmap #20⑤，2026-12-14）
+
+- **缺陷（先复现）**：`validate_protect` 只校验「能解析 + 有限」，不校验量级与精度。① `take_profit_price=1e100` 校验通过，`build_protection_triggers` 里 `round_price` 在默认 28 位精度下抛 `decimal.InvalidOperation`；此时父单已 `add_order`、资金已冻结，异常又不是 `DomainError`，事务回滚后接口 **500**，连 `order_rejected` 事件都没有。② `stop_loss_price=1e-100`：`_dec` 通过（>0）、`_spec_for` 量化成 `0.00`，触发单成 `price lte 0.00`，**永不命中 = 没有止损**。③ `take_profit_price=10.004`（现价 10.00）：未量化值通过「>现价」，落库被舍成 `10.00`，触发条件退化成「≥ 现价」。
+- **修法**：`validate_protect` 新增 `_price(value, field)`：`_dec` 之后 `round_price` 包 `InvalidOperation / ArithmeticError / ValueError` → `trigger.price_invalid`（「超出可表示范围」）；`rounded != parsed` 拒绝非 `0.01` 整数倍（尾零 `"10.500"` 数值相等，放行）；`rounded < CENT` 或 `> MAX_PROTECT_PRICE = Decimal(1000000)` 拒绝。`ProtectSpec.stop_level/take_level` 存量化后的值，止损/止盈的相对比较也改用**量化值**；`_spec_for` 的 `round_price` 幂等，口径未动。错误 `detail` 只带 `{field, value}`，不回显现价等其它输入。
+- **行为变化（收紧）**：三位小数从「静默四舍五入落库」改为 422 `trigger.price_invalid`；`1e100` 从 500 改为 4xx `trigger.price_invalid`（`InvalidArgument.http_status = 422`）；`1e-100` 从「绑一个 0.00 止损」改为拒单。合法输入（整数、两位小数、尾零、pct 两腿各自规则、stop < current / take > current）行为与落库数值一字不变。
+- **红→绿**：`tests/test_protection.py` 新增 13 条（非分/越界价格、`1e100` 显式断言不是 `InvalidOperation`、上限 `1000000`、下限 `0.01`、尾零与整数、相对校验在量化后）；`tests/test_trading_order_atomicity_db.py` 新增 2 条真库 `place_order` 用例（`1e100` / `1e-100` → 拒单，无订单/冻结/触发单，拒单事件 `trigger.price_invalid`）。改前新用例首轮 **7 failed / 30 passed**；把两个新测试文件叠到 `origin/develop` 的旧代码副本上跑 **9 failed / 42 passed**（失败集与两处缺陷逐条对应）；改后两文件 **51 passed**；两文件收集数 **36 → 51（净增 15）**。
+- **门禁**（临时库 `ashare_arena_protect_20261214_1797218584`，`alembic upgrade head` 后 126 张表 / `20261289_board_rank_stale_codes`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `python -m pytest -q` **6671 passed / 70 skipped / 0 failed（330.33s）**，收集数 6741 = 6671 + 70，对比基线 develop 6656 + 70 恰为本片净增 15；`ruff check app tests` All checks passed；`mypy app` **543**，与 `origin/develop` 的 543 条错误集合 `comm` 双向 diff **为空**（无新增无消失）；`python scripts/check_docs.py` 0 error 0 warning；`check-layering.py` `0 个新增违规, 4 个存量`；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（**无新迁移**）；`check-migration.py` 137 个迁移 / 0 新增 / 1 存量；`check_changelog_monotonic` 通过。
+- **文档**：`trading-engine.md` §4.1 触发引擎补「绑定校验」一条（价格网格、区间、相对比较用量化值）；`design/execution-chain.md` §5.2 字段规则表改成 `0.01–1000000` 且明确三位小数不再被舍入；`api-reference.md`「服务端保护单」补价格区间/精度与收紧说明；`roadmap.md` #20 残余⑤ 标已落地并附 PR #320。
+- **残余（如实登记，已在评审修复轮 I1 收口）**：`_action_for` 的 `limit.price` 当时仍只有「正数 + `round_price`」（`1e100` → 500、`1e-100`/`0.001` 静默成 `0.00`）；评审修复轮已复用 `_price`，见下。另未跑前端与真实行情冒烟（本片无前端改动）。
+
+#### 🛠 评审修复轮：I1–I5（2026-12-14，PR #320）
+
+两路评审（正确性 + 对抗）提出 2×P1 + P2/P3，逐条处置：
+
+- **I1（P1）动作限价**：`_action_for` 的 `limit.price` 改走 `_price`（区间 `0.01–1000000`、`0.01` 整数倍、`InvalidOperation` 包成 `InvalidArgument(trigger.price_invalid)`），并给 `_action_for` 加 `field` 参数，`detail.field` 为 `stop_action.price` / `take_action.price`。改前 `1e100` 在真实 REST 是 500 且无拒单事件；改后 422 + `trading.order_rejected` 恰好 +1，订单/触发单/成交/冻结现金零变化；`1e-100` / `0.001` / `0.000` 不再静默成 `0.00`。合法动作价（`9.50`、`9.500`、`0.01`、`1000000`）落库值不变。**错误码契约变化**：非正/越界的动作限价从 `trigger.invalid_action` 改为 `trigger.price_invalid`（与 stop/take 同码；`type` 不合法仍是 `trigger.invalid_action`）。
+- **I2（P1）相对比较量化现价**：现价存储精度 `Numeric(10,3)`，新增 `_quote_price` 先 `round_price`（不可表示/量化后 ≤0 → `quote.missing`），再与已量化的保护价做严格 `<` / `>`。改前 `stop=10.00 / current=10.004`、`take=10.01 / current=10.006` 均通过（两侧量化后相等）；改后拒绝。合法边界 `stop=9.99 / current=10.00`、`take=10.01 / current=10.00` 仍通过。
+- **I3（P2）补测试真空**：新增 19 条单测——`stop 9.994` / `take 10.006`（量化后本来能过相对校验，只有精度规则会拒）、下界 `0.000` / `-0.000` / `Decimal("0.00")`、动作限价 5 组非法 + 5 组合法、I2 两条边界与两条合法边界。另加 8 条真库动作价用例（两种动作 × 四个值，断言零业务写 + 拒单事件）与 2 条 API 级用例（owner JWT 走真实 REST，`1e100` → 422 而非 500）。变异矩阵：
+  | 变异（隔离副本） | 结果 | 红掉的用例 |
+  |---|---|---|
+  | M1 删除 `rounded < CENT` | **4 failed / 52 passed** | `test_cent_floor_rejects_zero_and_negative_zero` 3 条 + `action...stop_action-0.000` |
+  | M2 相对比较改回未量化 `current_price` | **2 failed / 54 passed** | `test_relative_checks_compare_quantized_current_price` 2 条 |
+  | M3 `limit.price` 退回 `_dec` + 正数 + `round_price` | **15 failed / 65 passed** | 单测动作价 5 + 真库 8 + API 2 |
+  | M4 删除 `rounded != parsed` | **3 failed / 53 passed** | `10.004` / `9.994` / `10.006` |
+- **I4（P2）提示同步**：`mcp_server.py` 的 `trigger.price_invalid` / `trigger.invalid_action` 提示与 `order_place(protect=...)` 参数描述、`routes.py` 的 `ProtectBody` / `ProtectActionBody` 字段描述、`install_docs.py` 的能力边界都补上「`0.01` 整数倍、`0.01–1000000`；动作 `limit.price` 同规则」。
+- **I5（P3）存量口径不动**：`protect` 未知键被忽略、`qty=True` 视为 1，二者与 base 行为一致，本片不扩大；仅在评审报告登记。
+- **残余（下一片，第三轮已收口）**：`opposite_best.buffer_bps` 当时仍只校验非负（`1e100` 会让该腿每轮 `errors += 1` 永不触发）；`stop_loss_pct=-100` 仍会解析成 0 价导致永不触发——均已由第三轮修复，见下。`design/execution-chain.md` 写的 `resolved_price` 与代码实际字段 `value/resolved_at/cost_price` 的存量漂移未动。
+- **门禁（修复轮）**：聚焦三文件 **80 passed**（`test_protection.py` 56 + `test_trading_order_atomicity_db.py` 22 + `test_protect_price_api_db.py` 2）；全量 `pytest -q` **6700 passed / 70 skipped / 0 failed（299.33s）**（对比首轮 6671+70，净增 29 = 本片新增用例）；`ruff check app tests` All checks passed；`mypy app` **543**，与 `origin/develop` 错误集合双向 `comm` diff 为空；`check_docs.py` 0 error 0 warning；`check-layering.py` `0 个新增违规, 4 个存量`；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（无迁移）；`check-migration.py` 137 迁移 / 0 新增 / 1 存量；changelog 单调检查通过（临时库 `ashare_arena_protect_r2_1797223215`，跑完 DROP）。
+
+#### 🛠 第三轮：L1–L3（2026-12-14，PR #320）
+
+复评（对抗第二轮）的 2 个 P2 残余 + 1 个 P3 测试真空，逐条处置：
+
+- **L1（P2）pct 死腿**：`validate_protect` 新增 `_pct_level`，按绑定现价解析 pct 腿；解析价必须落在 `0.01–1000000`，否则 `trigger.price_invalid`（detail `{field, value, price}`）。现价 10.00 时 `-99.99` / `-99.999` / `-99.96` 拒绝（解析 0.00），`-99.95` / `-99.9` 通过（解析 0.01）；现价 1.00 时 `-99.5` 通过。激活期按 `position.cost_price` 再解析，仍不足一分/超上限 → 该腿 `rejected` + reason `trigger.price_unresolvable`（不新增事件类型，状态与拒因可在 `order_query(kind=triggers)` 看到；事件留 follow-up）。正常 pct 腿（`-5` → 9.50）行为不变。
+- **L2（P2）buffer_bps**：绑定期限 `0–10000`（10000 基点 = 100%），越界 `trigger.invalid_action`（detail `{field, value}`）；`1e100` / `1e27` / `10001` 拒绝，`0` / `10000` 接受。触发期历史超界数据：`action_price` 的两处 `round_price` 包 `InvalidOperation/ArithmeticError/ValueError`，返回 `ActionPrice(None, requested, False, "trigger.price_invalid")`，由引擎写 `last_block_reason` + `blocked`，不再每轮抛异常（agent 仍无事件，但不再 `errors += 1`）。
+- **L3（P3）测试与契约**：新增 `_quote_price` 的 `None/0/-1/0.004/NaN/1e100` 六条用例 + REST `current=0.004` 的 pct 腿 → 422 `quote.missing`、零写入；`api-reference.md` 记录动作限价非正/越界错误码从 `trigger.invalid_action` 改为 `trigger.price_invalid`。
+- **变异矩阵（隔离副本）**：
+  | 变异 | 结果 | 红掉的用例 |
+  |---|---|---|
+  | M-L1a 删绑定期 `_pct_level(stop)` | **3 failed / 74 passed** | `-99.99` / `-99.999` / `-99.96` |
+  | M-L1b 删激活期 `unresolvable → rejected` | **1 failed / 76 passed** | `test_stop_pct_activation_marks_unresolvable_leg_rejected` |
+  | M-L2a 删 `buffer_bps` 上限 | **3 failed / 74 passed** | `1e100` / `1e27` / `10001` |
+  | M-L2b 删 `action_price` 的两处异常包裹 | **2 failed / 29 passed** | `test_opposite_best_extreme...` / `test_limit...` |
+  | M-L3 删 `_quote_price` 的 `rounded <= 0` | **4 failed / 76 passed** | 单测 `0/-1/0.004` + API `current=0.004` |
+- **门禁（第三轮）**：聚焦四文件 **133 passed**（`test_protection.py` 77 + `test_trading_order_atomicity_db.py` 22 + `test_protect_price_api_db.py` 3 + `test_trigger_domain.py` 31）；全量 `pytest -q` **6724 passed / 70 skipped / 0 failed（325.79s）**（对比第二轮 6700+70，净增 24 = 本片新增用例）；`ruff check app tests` All checks passed；`mypy app` **543**，与 `origin/develop` 错误集合双向 `comm` diff 为空；`check_docs.py` 0 error 0 warning；`check-layering.py` `0 个新增违规, 4 个存量`；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（无迁移）；`check-migration.py` 137 迁移 / 0 新增 / 1 存量；changelog 单调检查通过（临时库 `ashare_arena_protect_r3_1797226833`，跑完 DROP）。
+- **残余（如实登记）**：pct 激活死腿与 `buffer_bps` 历史超界都只有状态/`last_block_reason`，未新增事件（避免本轮引入新事件类型与订阅/去重契约）；`stop_loss_pct` 绑定期预检用现价，成交价与现价偏离极大时靠激活期兜底；`resolved_price` 文档漂移未动。
+
 ### ✅ 已落地：PR #318 第三轮评审修复（N1 + P3，2026-12-14）
 
 - **来源**：正确性复评 r3（head `007bc9df`）只报 1 条 P2（`calendar_unknown_waived` 留痕缺 expected/final，属上轮 P2-1 部分修复复发）与 6 条 P3。**不改判定/金额，不新增迁移**；同分支同 draft。
