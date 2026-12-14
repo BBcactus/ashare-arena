@@ -67,9 +67,9 @@ code_anchor: [backend/app]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/agents` | owner 建 agent（principal + agent + 默认 wake_policy，一个事务） |
-| GET | `/agents` | agent 列表 |
-| GET | `/agents/{id}` | agent 详情（mandate / 状态 / auto_level） |
+| POST | `/agents` | owner 建**平台公共 agent**（`owner_user_id=NULL`，不会出现在任何用户的 `GET /agents`；平台读取走 `/admin/agents`）；用户建 agent 用 `POST /my/agents` |
+| GET | `/agents` | **用户通道**（`Authorization: Bearer <jwt>`）：调用者名下的 agent 列表，归属过滤在 SQL（`owner_user_id`），默认不含软删（与 `/my/agents` 同口径），匿名 401。平台级全量列表走 `/admin/agents`，用户端富字段走 `/my/agents`（roadmap #23） |
+| GET | `/agents/{id}` | **用户通道**：调用者名下 agent 详情（mandate / 状态 / auto_level / `api_keys` 元数据）。别人的 agent、平台公共 agent（`owner_user_id IS NULL`）与软删 agent 一律 **404** `agent.not_owned`（不 403，避免枚举）；匿名 401（roadmap #23） |
 | POST | `/agents/{id}/pairing-code` | 签发配对码（24h、一次性） |
 | POST | `/pairing/exchange` | 配对码换 apikey（agent 接入，见 agent-bridge §1.1） |
 | POST | `/agents/{id}/apikeys` | 签发 apikey（明文只返回一次，库里存 sha256） |
@@ -95,13 +95,13 @@ code_anchor: [backend/app]
 | PUT | `/my/agents/{agent_id}/web-access` | 逐 agent 开关联网，body `{"allow_web": bool}`；写 `config` 行 + 审计 `my.agent.web_access`（detail `{before, after}`），下一次唤醒/对话轮生效（listener 每轮读 `/agent/me`）。**只动开关**：WebFetch 仍过目标级 SSRF 检查、每次出网仍落审计。别人的 agent **404** `agent.not_owned` |
 | GET | `/my/agents/{agent_id}/history?page=&page_size=` | 历史时间线：`run_record` ∪ 相关 `event`（`UNION ALL` 在 SQL 里排序分页，时间倒序）；别人的 agent **404**。口径见 `my-agent.md` §3 |
 | GET | `/my/agents/{agent_id}/tools` | 我的 agent 的 MCP 工具清单（**只读**，item 286b）：全部已注册工具每项 `{name, description(首行), capability, visible}`；工具全放开（item 436 · S1）后不再按能力过滤——`visible` 恒 `true`、`capability` 恒空串（键保留给旧前端），与 MCP `tools/list` 同一份全集；`capabilities`/`capabilities_source` 仍回显（下单闸门用），`strategy_config_granted` 字段保留但恒 `true`；`counts{registered,visible,hidden}` 且 `hidden` 恒 0。写入口仍在 admin 的 `PATCH /agents/{id}/capabilities`。别人的 agent **404** `agent.not_owned` |
-| PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / 打法 / mandate 五项 / `autoexec_enabled`（局部更新，只改传了的字段）；别人的 agent **404**。`autoexec_enabled=false`（默认）时平台唤醒（held）下单拒 `risk.autoexec_disabled`，owner 直接指令与撤单放行。每日自主笔数 `max_held_orders_per_day` 已退役（item 480），传了会被忽略；想收紧自动执行请关 `autoexec_enabled`。带了 `role` 或 `playbook_id` 时按预设带出事件订阅：**订阅为空**就写入「角色 ∪ 打法 ∪ P0 安全底线」并在响应里回`subscription_preset.applied`（已按角色订阅 N 条）；**已有订阅不覆盖**，只在 `subscription_preset.suggested` 里给建议（见 [event-catalog](event-catalog.md) 预设订阅）。**打法白名单硬拦（item 275-S4 / D3）**：改主打法 / 附加打法时 `playbook.key` 必须在该 agent **每一个「跟随账户」**（`playbook_id IS NULL`，即没有自设打法、会回退到 agent 主打法的账户）的 `allowed_playbooks` 里（空=不限），任一账户不放行就 403 `risk.mandate.playbook`（detail 带 `account_id` / `playbook` / `playbook_id` / `allowed_playbooks`，错误信息说明是哪个账户、哪套打法、怎么修）。已自设账户打法的账户不受影响（它按自己的打法跑）；无账户绑定时跳过 |
+| PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / 打法 / mandate 五项 / `autoexec_enabled`（局部更新，只改传了的字段）；别人的 agent 与已软删 agent **404 `agent.not_owned`**（删除是终态，不能改名/改角色“复活”）。`autoexec_enabled=false`（默认）时平台唤醒（held）下单拒 `risk.autoexec_disabled`，owner 直接指令与撤单放行。每日自主笔数 `max_held_orders_per_day` 已退役（item 480），传了会被忽略；想收紧自动执行请关 `autoexec_enabled`。带了 `role` 或 `playbook_id` 时按预设带出事件订阅：**订阅为空**就写入「角色 ∪ 打法 ∪ P0 安全底线」并在响应里回`subscription_preset.applied`（已按角色订阅 N 条）；**已有订阅不覆盖**，只在 `subscription_preset.suggested` 里给建议（见 [event-catalog](event-catalog.md) 预设订阅）。**打法白名单硬拦（item 275-S4 / D3）**：改主打法 / 附加打法时 `playbook.key` 必须在该 agent **每一个「跟随账户」**（`playbook_id IS NULL`，即没有自设打法、会回退到 agent 主打法的账户）的 `allowed_playbooks` 里（空=不限），任一账户不放行就 403 `risk.mandate.playbook`（detail 带 `account_id` / `playbook` / `playbook_id` / `allowed_playbooks`，错误信息说明是哪个账户、哪套打法、怎么修）。已自设账户打法的账户不受影响（它按自己的打法跑）；无账户绑定时跳过 |
 | GET | `/my/config-requests?status=&agent_id=&limit=` | 待批 / 历史配置申请（owner 视角，`status` ∈ `pending/approved/rejected`，严格按 `owner_user_id` 过滤）。审批页入口就是 `status=pending` |
 | POST | `/my/config-requests/{request_id}/approve` | 批准：**同一事务**改 `agent.role` + 按新角色带出预设订阅 + 标 `approved` + 写审计 `my.agent.config_request.approve`。批准后下单闸门立即按新角色判（`agent_role_gate` 实时读角色行）。目标角色在申请后被删 → 409 `agent.config_request.role_not_found`；不是 pending → 409 `agent.config_request.not_pending`；别人的申请 → 404 |
 | POST | `/my/config-requests/{request_id}/reject` | 拒绝：`{note}`（必填，≥1 字），只标 `rejected` + 理由，**不动任何授权**，审计 `my.agent.config_request.reject` |
 | GET | `/my/agents/{agent_id}/delete-preview` | 删除前预检：`{has_history, counts, exposure}`（`counts` 只列非 0 的历史表；`exposure` = `{blocked, account_count, position_count, open_order_count}`，在途盘点见 [agent-lifecycle](agent-lifecycle.md) §2.1）。`has_history=true` → 软删（行留 `deleted_at`、历史可查）；`false` → 硬删（行消失、私有 role/playbook 一起清、名字可再用）。`exposure.blocked=true` 时前端应直接提示「先平仓撤单」 |
 | DELETE | `/my/agents/{agent_id}` | 删除：按预检结果分流，返回 `{...agent, mode: "hard"\|"soft"}`。两条路都吊销 apikey、解绑引擎、清运行时行（配对码/通道/唤醒队列/会话）、发 `agent.deleted`；**不动 `audit_log` / `event`**。**有非零持仓或未完成委托 → 409 `agent.delete_blocked`**（detail 给 `account_count/position_count/open_order_count`），拦在任何写之前、整笔事务；已软删的再删幂等返回 200 `mode=soft`，已硬删的再删 404 `agent.not_owned`（不再有行可查），两次都不 500 |
-| POST | `/my/agents/{agent_id}/status` | 启停用 `{status: active\|paused}`：**paused = 不再被唤醒**（唤醒事件留在队列，恢复后补送），不动持仓与凭据；传 `disabled` → 400（删除走 `DELETE`）。见 `my-agent.md` §7 |
+| POST | `/my/agents/{agent_id}/status` | 启停用 `{status: active\|paused}`：**paused = 不再被唤醒**（唤醒事件留在队列，恢复后补送），不动持仓与凭据；传 `disabled` → 400（删除走 `DELETE`）；别人的 agent 与已软删 agent → 404 `agent.not_owned`。见 `my-agent.md` §7 |
 | GET | `/my/agents/{agent_id}/events?page=&page_size=&category=` | 事件时间线（关于它的 ∪ 投递给它的）；`category` ∈ `trade/market/risk/plan/memory/system`，非法值 400 |
 | GET | `/my/agents/{agent_id}/actions?page=&page_size=` | 每轮执行：唤醒源、耗时、结果、token + 该轮时间窗内落库的 `note/plan/agenda` 产出 |
 | GET | `/my/agents/{agent_id}/notes?page=&page_size=` | 日记（`note` 表时间倒序分页，字段同 `ListNotes` 工具） |
@@ -227,14 +227,14 @@ code_anchor: [backend/app]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/rooms?with=preview` | 会话列表：`{items:[{id,name,kind,agent_ids,unread,last_message:{message_id,sender_type,sender_id,sender_label,text(80),has_reply,recalled},last_message_at,created_at}], count, total_unread}` |
+| GET | `/rooms?with=preview` | 会话列表：`{items:[{id,name,kind,agent_ids,unread,last_message:{message_id,sender_type,sender_id,sender_label,text(80),has_reply,recalled},last_message_at,created_at}], count, total_unread}`。**软删 agent 的旧消息作者名仍用删除前的名字**（只读历史映射） |
 | POST | `/rooms` | 建房间 `{name(≤64), agent_ids[]}`；只接受自己名下的 agent（否则 404 `room.agent_not_found`），最多 8 个；返回带 `members` |
-| GET | `/rooms/{room_id}` | 房间详情 + `members:[{agent_id,name,engine,online,reach}]`（`reach=full` 当 `auto_level=L2`，否则 `held`） |
+| GET | `/rooms/{room_id}` | 房间详情 + `members:[{agent_id,name,engine,online,reach}]`（`reach=full` 当 `auto_level=L2`，否则 `held`）；软删成员仍以历史名字出现（只读视图） |
 | PATCH | `/rooms/{room_id}` | 改名 `{name(≤64)}` |
 | DELETE | `/rooms/{room_id}` | 解散（`archived_at` 软删，历史保留） |
 | POST | `/rooms/{room_id}/members` | 加成员 `{agent_ids[]}`；合并后 ≤8，越权 404 `room.agent_not_found` |
 | DELETE | `/rooms/{room_id}/members/{agent_id}` | 移除成员；不在房内 404；不能移除到 0 个 |
-| GET | `/rooms/{room_id}/messages` | 消息流：`after_id` 增量 / `before_id` 向上翻页 / `limit`（默认 50）；返回 `{items,count,has_more,last_read_seq,unread}`，每条含 `reply_to` 快照 `{id,sender,sender_id,sender_name,content(200),recalled}`；被引用消息已撤回时 `recalled=true` 且 `content` 为空串（原文只在库里） |
+| GET | `/rooms/{room_id}/messages` | 消息流：`after_id` 增量 / `before_id` 向上翻页 / `limit`（默认 50）；返回 `{items,count,has_more,last_read_seq,unread}`，每条含 `reply_to` 快照 `{id,sender,sender_id,sender_name,content(200),recalled}`；被引用消息已撤回时 `recalled=true` 且 `content` 为空串（原文只在库里）；软删 agent 的作者名/引用名用删除前的名字，不回落 `agent#<uuid>` |
 | POST | `/rooms/{room_id}/messages` | 发消息 `{content(≤2000, 只发附件时可为空), client_message_id, reply_to_id?, attachments?}`；命中 `@名字`/`@all` 投 `human.directive` 唤醒，返回 `{room,message,targets,woken_agents,deduped}`；同 `client_message_id` 重发 `deduped=true` 且不重复唤醒；引用不存在 / 已删 → 400 `room.reply_not_found` |
 | POST | `/rooms/{room_id}/attachments` | 上传一个附件（multipart `file`，MIME 白名单 11 种、单个 ≤10MB）→ `{storage_key,name,size_bytes,mime,kind}`；不在白名单 415 `room.attachment_type_denied`，超限 413 `room.attachment_too_large`。两步式：先传拿 key，发消息时带 `attachments:[{storage_key,name,size_bytes,mime}]`（单条 ≤8 个 / 合计 ≤20MB，key 必须属于本房间，否则 422） |
 | GET | `/rooms/attachments/{attachment_id}` | 下载附件（JWT，校验「附件→消息→房间→房主」）；返回原始字节 + `Content-Disposition`，不存在 404 `room.attachment_not_found` |
@@ -242,7 +242,7 @@ code_anchor: [backend/app]
 | POST | `/rooms/{room_id}/messages/{message_id}/recall` | 撤回**自己发的 / 自己名下 agent 发的** 2 分钟内的消息 → `{message_id, recalled_at}`；超时 400 `room.recall_expired`，别人的 / 别人名下 agent 的 / 系统的 404 `room.message_not_found`；已撤回再撤幂等成功（返回首次 `recalled_at`）。正文保留，读侧渲染「已撤回」 |
 | POST | `/agent/rooms/{room_id}/messages` | **agent 凭证**：listener 一轮结束回灌 `{content(≤4000), batch_id}`；同 `(agent_id, batch_id)` 幂等（去重键 `room-agent:{agent_id}:{batch_id}`）。非本房 agent → 404 `room.not_found`；batch 内嵌 agent 不是调用者 → 403 `room.batch_id_agent_mismatch` |
 | POST | `/agent/rooms/{room_id}/messages/{message_id}/recall` | **agent 凭证**撤回自己发在房间里的消息（2 分钟；held 也允许，纠错不是下单）→ `{message_id, recalled_at}`；非本房 / 非本人消息 404 `room.not_found` / `room.message_not_found`，超时 400 `room.recall_expired` |
-| GET | `/agent/inbox` | DM 摘要：`{items:[{agent_id, last_message:{id,role,content,created_at,recalled}|null, unread}], count, total_unread}`；`recalled=true` 时前端显示「该消息已撤回」，不计未读 |
+| GET | `/agent/inbox` | DM 摘要：`{items:[{agent_id, last_message:{id,role,content,created_at,recalled}|null, unread}], count, total_unread}`；`recalled=true` 时前端显示「该消息已撤回」，不计未读。**软删 agent 的 DM 仍列出**（历史只读保留），用户侧用 JWT |
 
 > 附件（P2）已并入本表；未实现的 P3 端点（跨会话搜索、置顶）见 **`docs/chat-ui.md` §6.1**，落地后再并入，避免把规划写成现状。
 
@@ -253,8 +253,8 @@ code_anchor: [backend/app]
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/my/overview` | 「我的」页汇总：`agents{total,bound,unbound}`、`accounts{total,active,archived,unbound}`、`cash`、`market_value`、`equity`、`initial_capital`、`total_pnl`、`total_pnl_pct`（**百分数值**，5.0 = 5%）、`today_pnl`（基准权益不齐时 null）、`evidence`、`gaps` |
-| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），每项带 `bound_agent_ids` / `bound_agent_id`、当日**账户级**熔断 `breaker`（无生效熔断为 `null`，有则含 `id/kind/loss_pct/limit_pct/equity/day_start_equity/triggered_at`），以及生效打法 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent 主打法、账户与 agent 都没有时 `null`；账户打法被删时 `playbook_key=null` 且 `playbook_source` 仍为 `account`）；列表本身只读，**开户/分配/转出/改规则走同前缀的 POST 与 `PATCH .../rules`，绑定走 `/my/agents/{id}/accounts`**——全是用户自助，不需要管理员 |
-| GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + 当日账户级熔断 `breaker`（口径同列表） + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）+ 生效打法 `playbook_id`/`playbook_key`/`playbook_source`（口径同列表）；已归档账户照常返回；不属于本人或不存在一律 404 `account.not_found` |
+| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），每项带 `bound_agent_ids` / `bound_agent_id`、当日**账户级**熔断 `breaker`（无生效熔断为 `null`，有则含 `id/kind/loss_pct/limit_pct/equity/day_start_equity/triggered_at`），以及生效打法 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent 主打法、账户与 agent 都没有时 `null`；账户打法被删时 `playbook_key=null` 且 `playbook_source` 仍为 `account`）；列表本身只读，**开户/分配/转出/改规则走同前缀的 POST 与 `PATCH .../rules`，绑定走 `/my/agents/{id}/accounts`**——全是用户自助，不需要管理员。**软删 agent 的账户仍列出可操作**（账户归属按 principal，不随 agent 删除消失；也仍占配额，要释放请归档/删除账户） |
+| GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + 当日账户级熔断 `breaker`（口径同列表） + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）+ 生效打法 `playbook_id`/`playbook_key`/`playbook_source`（口径同列表）；已归档账户照常返回；**软删 agent 的账户也照常 200**；不属于本人或不存在一律 404 `account.not_found` |
 | POST | `/my/accounts/{account_id}/breaker/clear` | **item 385 用户自助解除日亏损熔断**：body `{note?}`（≤200 字）。只解**自己账户**（他人或不存在 → 404 `account.not_found`），只解**当日生效**的熔断（无生效熔断 → 409 `risk.breaker.not_active`）。返回 `breaker` 字段 + `account_id/account_name/gate_open:true`，审计 `risk.breaker.clear`（`cleared_by=user:<name>`，不删行）。解除只解熔断闸门：当日亏损 mandate 独立判定，权益仍在阈值下方时开新仓仍被 `risk.mandate.daily_loss` 拒 |
 | PATCH | `/my/accounts/{account_id}/rules` | 账户所有者局部修改执行边界：`max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/allowed_boards`；未传字段保持现状。`allowed_boards` 为 `main/gem/star/bse` 数组，`[]` 禁止所有板块买入，卖出不受影响；未知板块拒绝。保存返回账户与 `rules`，记录 before/after 审计；归档账户与比赛账户在用户通道只读 |
 | PUT | `/my/accounts/{account_id}/playbook` | 账户所有者设置/清除账户主打法（D2）：body `{playbook_id}` 或 `{clear:true}` 二选一。打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）→ 否则 403 `risk.mandate.playbook`；未知打法 422 `playbook.not_found`；归档 409 `account.archived`。**owner 可为未绑定账户设置**。返回账户 + `playbook_id/playbook_key/playbook_source`（`account`/`agent_fallback`；清空后连 agent 也没主打法时为 `null`）+ `changed`，记 `account.playbook.bind` 审计 |
@@ -499,7 +499,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/chat/messages?after_id=&before_id=&limit=` | 历史消息（id 升序）；无游标=最新一页，`after_id` 增量（3s 轮询），`before_id` 向上翻历史（item 223）；信封 `{items,count,has_more}`，`has_more`＝这个方向还有更早的（对齐 `/rooms/{id}/messages`）；`limit` 默认 30、上限 50（200 是读侧全量拉的场景，别混用），`after_id` 与 `before_id` 同传 422 `invalid_argument`。每条含 `attachments[]`（`url=/api/v1/chat/attachments/{id}`，需带凭证取） |
+| GET | `/chat/messages?after_id=&before_id=&limit=` | 历史消息（id 升序）；无游标=最新一页，`after_id` 增量（3s 轮询），`before_id` 向上翻历史（item 223）；信封 `{items,count,has_more}`，`has_more`＝这个方向还有更早的（对齐 `/rooms/{id}/messages`）；`limit` 默认 30、上限 50（200 是读侧全量拉的场景，别混用），`after_id` 与 `before_id` 同传 422 `invalid_argument`。每条含 `attachments[]`（`url=/api/v1/chat/attachments/{id}`，需带凭证取）。**只读历史入口**：用户 JWT 可带 `X-Arena-Agent: <软删 agent>` 查看旧对话（`chat_message` 在软删保留清单里）；写路径仍只认活 agent |
 | GET | `/chat/active-turn` | **当前正在跑的一轮**（agent 通道，item 219）：`{batch_id, session_id, origin, started_at, turn_index}`，来自 `run_record.state=running`；没有在跑的轮次时全部为 `null`。规则唤醒没有用户消息、`/chat/messages` 派生不出 batch，前端据此订阅 `GET /turns/{batch_id}/events`；跑完立即回 null，**不重放**已结束的历史轮次，也不按消息时间猜「是不是还在跑」。`turn_index` 是本轮在**当前对话**里的序号（1 起算，见 `docs/chat-ui.md` §7）：同一 `agent_id`、同一对话内「本轮 run 之前的 run 行数 + 1」，失败/超时（含被用户中断）的轮也占号；**DM 与群聊分开计数**——DM/自主轮数 `room_id IS NULL`，群聊轮数同一 `room_id`（所以群聊轮在 DM 页显示的是该群的轮次号）。一次 `count(*)`（`ix_run_record_agent_started` / `ix_run_record_room_started` 收窄到一个 agent/房间）拿到，前端高频轮询不扫全表 |
 | POST | `/messages` | 发消息（幂等）`{content(≤4000, 只发附件时可为空), client_message_id?, trace_id?, attachments?}` → 落库 + 投 `human.directive`（payload 带附件摘要）；同 id 重试返回 `deduped:true`、不再唤醒、附件仍返回。**只认人的凭证**（用户 JWT / dev 兜底，item 91）：agent apikey → 403 `auth.forbidden`，不落库不投事件——这条入口会把被唤醒会话授成 `access=full`，不能由 agent 凭证触发。**以 `/` 开头的正文不走这里** → 422 `chat.command_not_message`（斜杠指令走 `/chat/commands`，不透传给 CLI） |
 | POST | `/chat/commands` | **chat 原生指令**（item 202，item 92 起只认人的凭证：用户 JWT / dev 兜底，agent apikey → 403 `auth.forbidden`）`{text(≤200)}`：`/new` 归档当前 ACP 记录并清 `acp:<cli>` 与裸 `<cli>`（不唤醒）；`/resume [序号\|id]` 无参返回列表、带参切回（原样写回记录，下一轮走 `session/load`）。未知指令 422 `chat.unknown_command`；进行中的轮次返回 `applied:false` + `reason`；指令**不落 chat_message**，落库成功才写审计 `chat.command.new` / `chat.command.resume` |
@@ -508,7 +508,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | PUT | `/chat/acp-reuse` | 改开关 `{enabled}` → `{enabled}`，审计 `chat.acp_reuse`；只改下一轮行为，**不清**已存会话（重开还能接上）。**只认人的凭证**（item 92）：agent apikey → 403 `auth.forbidden` |
 | POST | `/agent/session/rotate` | **agent 请求轮换会话**（item 203，MCP `session_rotate` 的落点）`{reason?(≤200)}`：只把 `ra`/`rr` 写进 `acp:<cli>` 记录 → `{applied, session_id?, turns?, total_tokens?, rotate_requested_at?, rotate_reason?, message}`；非 ACP 传输 / 复用已关 / 没有记录 → `{applied:false, reason}`（不是错误），审计 `chat.session_rotate`。**不清理会话、不投事件、不打断当前轮**，换新由 listener 在下一个轮次边界执行 |
 | POST | `/chat/attachments` | **单聊附件上传**（两步式第一步，multipart `file`）：落盘 `var/attachments/chat_{agent_id}/` → `{storage_key, name, size_bytes, mime, kind}`；MIME 白名单 / 10MB → 415 `attachment.type_denied`、413 `attachment.too_large` |
-| GET | `/chat/attachments/{attachment_id}` | **单聊附件下载**（需本 agent 凭证）：`FileResponse`；非本人消息的附件 → 404 `attachment.not_found` |
+| GET | `/chat/attachments/{attachment_id}` | **单聊附件下载**（需本 agent 凭证）：`FileResponse`；非本人消息的附件 → 404 `attachment.not_found`。软删 agent 的历史附件仍可下载（只读凭证，见 `GET /chat/messages`） |
 | POST | `/chat/messages` | 同上（旧路径，保留兼容；不支持 client_message_id）。同样**只认人的凭证**：agent apikey → 403 `auth.forbidden`（item 91） |
 | POST | `/chat/messages/agent` | agent 回灌 `{content, role?, meta?, trace_id?}`（旧链路；新链路走 turn 事件）。`role` 只接受 `agent` / `system`；`role=user` → 403 `chat.role_forbidden`（用户气泡只能由人的凭证产生，item 92） |
 | POST | `/chat/messages/{message_id}/chunk` | 流式增量 `{delta(≤4000)}`（旧链路：对话轮/带 batch_id 的唤醒走 turn 事件，无 batch_id 的旧唤醒仍走这里）：只能追加到**本 agent 自己**的、`role=agent`、`meta.streaming` 严格为 `true`、未撤回的消息；跨 agent / 非 streaming / user·system / 已撤回一律 404 `chat.message_not_found` 且正文不变（item 93，消息 id 是自增的，不校验归属可改写别人的消息或 owner 指令）；成功落审计 `chat.chunk`（带 trace_id） |

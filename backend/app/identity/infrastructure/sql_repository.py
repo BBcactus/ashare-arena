@@ -443,11 +443,17 @@ class SqlIdentityRepository:
         )
         return [(row.id, str(row.name)) for row in rows]
 
-    async def list_agents_by_owner(self, owner_user_id: UUID) -> list[Agent]:
+    async def list_agents_by_owner(
+        self, owner_user_id: UUID, *, include_deleted: bool = False
+    ) -> list[Agent]:
+        """归属过滤在 SQL；`include_deleted=False` 与 `/my/agents` 默认口径一致。"""
+        where_owner = AgentRow.owner_user_id == owner_user_id
+        if not include_deleted:
+            where_owner = where_owner & AgentRow.deleted_at.is_(None)
         rows = (
             await self.session.execute(
                 select(AgentRow)
-                .where(AgentRow.owner_user_id == owner_user_id)
+                .where(where_owner)
                 .order_by(AgentRow.created_at, AgentRow.id)
             )
         ).scalars()
@@ -499,14 +505,15 @@ class SqlIdentityRepository:
         ).scalars()
         return await self._with_links([_agent(r) for r in rows]), total
 
-    async def get_agent_by_owner(self, owner_user_id: UUID, agent_id: UUID) -> Agent | None:
-        row = (
-            await self.session.execute(
-                select(AgentRow).where(
-                    AgentRow.id == agent_id, AgentRow.owner_user_id == owner_user_id
-                )
-            )
-        ).scalars().first()
+    async def get_agent_by_owner(
+        self, owner_user_id: UUID, agent_id: UUID, *, include_deleted: bool = False
+    ) -> Agent | None:
+        stmt = select(AgentRow).where(
+            AgentRow.id == agent_id, AgentRow.owner_user_id == owner_user_id
+        )
+        if not include_deleted:
+            stmt = stmt.where(AgentRow.deleted_at.is_(None))
+        row = (await self.session.execute(stmt)).scalars().first()
         if row is None:
             return None
         return (await self._with_links([_agent(row)]))[0]

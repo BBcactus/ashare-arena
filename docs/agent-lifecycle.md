@@ -2,7 +2,7 @@
 title: Agent 生命周期
 aliases: [Agent Lifecycle, 生命周期]
 status: stable
-updated: 2026-11-24
+updated: 2026-12-14
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent]
 ---
@@ -29,7 +29,7 @@ code_anchor: [backend/app/agent]
 
 1. **身份与执行端分离**：`agent`（身份/记忆/mandate）≠ `engine`（CLI 类型 + 本机凭据）。换引擎只换执行端，身份不动。
 2. **解绑 = 吊销凭据**：`POST /my/agents/{id}/unbind` 吊销该 agent 所有 active apikey，listener 下一次轮询即 401，自然失联；本地目录由 `agent.unbound` 事件清理。
-3. **删除 = 按有无历史分流 + 下发**：`DELETE /my/agents/{id}` 先查在途资产（见 2.1），没有在途时按 `shared.agent_purge` 清单判定——**没有历史行就硬删**（清私有 role/playbook 与运行时行、物理删 `agent` 行，名字立刻可再用），**有历史行就软删**（`deleted_at` + `status=disabled`，行为记录原样保留）。两条路都吊销凭据、清运行时行、发 `agent.deleted`（P0 定向事件），listener 收到后清 `workdir/agent-{id}` 并停止该 agent 的心跳。`audit_log` / `event` 一律不动。
+3. **删除 = 按有无历史分流 + 下发**：`DELETE /my/agents/{id}` 先查在途资产（见 2.1），没有在途时按 `shared.agent_purge` 清单判定——**没有历史行就硬删**（清私有 role/playbook 与运行时行、物理删 `agent` 行，名字立刻可再用），**有历史行就软删**（`deleted_at` + `status=disabled`，行为记录原样保留）。两条路都吊销凭据、清运行时行、发 `agent.deleted`（P0 定向事件），listener 收到后清 `workdir/agent-{id}` 并停止该 agent 的心跳。`audit_log` / `event` 一律不动。**软删是终态**：`deleted_at` 置位后所有 owner 写入口（status / PATCH / web-access / unbind / pairing-code / apikey / 账户绑定 / 日历议程 / 配置批准）一律 404 `agent.not_owned`，不能改回 active 或改名“复活”；只读历史视图保留，资金账户（归属按 principal）与私聊/群聊历史也不随 agent 删除消失。
 4. **消息状态是 turn 的一等公民**：一轮对话有明确状态机，前端永远能回答「它在跑吗？能中断吗？」。
 5. **富卡片是消息的 `blocks`，不是 Markdown 硬拼**：消息体 = `text + blocks[]`，前端按 block 类型渲染组件。
 6. **群聊复用同一套 turn 事件流**：群聊 = `room` 维度的事件流，不另造一套协议。

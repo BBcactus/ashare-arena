@@ -115,6 +115,7 @@ from app.identity.api.deps import (
     AgentScope,
     AgentScopeDep,
     OwnerIdentityDep,
+    ReadAgentIdentityDep,
     UserDep,
 )
 from app.identity.application.users import ListMyAgents
@@ -819,7 +820,7 @@ async def get_activity(
 
 @router.get("/chat/messages")
 async def list_chat_messages(
-    identity: AgentIdentityDep,
+    identity: ReadAgentIdentityDep,
     after_id: Annotated[int | None, Query(ge=1)] = None,
     before_id: Annotated[int | None, Query(ge=1)] = None,
     limit: Annotated[int, Query(ge=1, le=CHAT_MESSAGES_MAX_LIMIT)] = CHAT_MESSAGES_DEFAULT_LIMIT,
@@ -827,6 +828,8 @@ async def list_chat_messages(
     """对话消息（升序）：无游标=最新一页；`after_id` 增量；`before_id` 向上翻历史。
 
     信封 `{items, count, has_more}`，`has_more` 指该方向还有更早的（对齐 rooms 消息）。
+    只读历史入口：用户 JWT 可以带 `X-Arena-Agent: <软删 agent>` 查看旧对话（`chat_message`
+    在软删保留清单里），写路径仍只认活 agent。
     """
     async with session_scope() as session:
         fact = await ListMessages(SqlAgentRepository(session)).execute(
@@ -932,7 +935,7 @@ async def upload_chat_attachment(
 
 
 @router.get("/chat/attachments/{attachment_id}")
-async def download_chat_attachment(attachment_id: int, identity: AgentIdentityDep):
+async def download_chat_attachment(attachment_id: int, identity: ReadAgentIdentityDep):
     """下载单聊附件：附件 → 消息 → 必须是当前身份这个 agent 的对话。"""
     async with session_scope() as session:
         repo = SqlAgentRepository(session)

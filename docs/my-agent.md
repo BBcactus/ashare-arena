@@ -1,7 +1,7 @@
 ---
 title: 我的 Agent（用户端）
 status: stable
-updated: 2026-12-03
+updated: 2026-12-14
 tags: [doc/spec, domain/agent, domain/frontend]
 code_anchor: []
 ---
@@ -109,6 +109,9 @@ owner 要的「管理 / 事件 / 行动 / 日记 / 记忆」，落到已有的�
     那是不可逆的删除，不是「停」。用户端不提供从这个入口进入 `disabled` 的路径。
   - 幂等：目标状态与现状相同直接返回，不重复发事件。
 - 每次状态变更落一条 `agent.status_changed`（P1，`dedupe_key=agent.status_changed:{id}:{as_of}`）+ 一条 `audit_log`（`action=my.agent.status`）。
+- **已删除 agent 是终态**：软删（`deleted_at` 置位、`status=disabled`）后，所有 owner 写入口——`POST /my/agents/{id}/status`、`PATCH /my/agents/{id}`、web-access、unbind、pairing-code、apikey 签发、账户绑定、日历/议程、配置**批准**——一律 404 `agent.not_owned`，不能改回 active 或改名“复活”。**配置拒绝**仍可 200：它只改待批申请状态、不动 agent，用于清理。只读详情与 history / events / actions / notes / memory 仍可查看（显式 `include_deleted=True`）。
+- **资金与聊天历史不随 agent 消失**：账户归属按 `principal` 而不是 agent 生命周期，软删 agent 的现金账户（含比赛奖金账户）仍在 `/my/accounts` 列表与详情可见、可归档/删除/改规则；它也仍占「最多 5 个个人账户」配额（要释放请归档/删除账户）。私聊历史仍在 `/agent/inbox` 与 `GET /chat/messages`（用户 JWT + `X-Arena-Agent: <软删 id>`，只读）；群聊历史仍可列，作者名用删除前的名字而不是 `agent#<uuid>`。
+- **已知取舍**：软删 agent 的日历/议程仍只读可见，但 owner 的删除/收尾入口仍 404——清理动作会重新打开 owner 写通道，暂按"删除是终态"从严，待产品明确清理口径。
 
 > **为什么这次敢加暂停（§6 原来写的是「不新增启停用」）**：原来的顾虑是「状态一改，唤醒 / 风控 / 比赛三处口径打架」。
 > 现在把口径收敛到一处——唤醒投递口（`shared/events/api/routes.py` 的 `_awake`）是唯一按 `status` 放行的地方，

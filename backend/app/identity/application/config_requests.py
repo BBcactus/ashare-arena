@@ -228,6 +228,15 @@ class ApproveAgentConfigRequest:
         self, request_id: int, *, owner_user_id: UUID, actor: str, commit: bool = True
     ) -> dict[str, Any]:
         request = await self._load_pending(request_id, owner_user_id)
+        # 申请审批也是 owner 写入口：agent 已软删（删除是终态）时按不存在处理，
+        # 不允许借一条 pending 申请把它改回可用角色。
+        if (
+            await self.repo.get_agent_by_owner(
+                owner_user_id, request.agent_id, include_deleted=False
+            )
+            is None
+        ):
+            raise NotFound("agent 不存在", code="agent.not_owned")
         # 24h 内角色可能已被删：批进一个不存在的角色 = 把 agent 的闸门锁死，宁可拒批。
         if await self.catalog.role_mandate(request.requested) is None:
             raise Conflict(

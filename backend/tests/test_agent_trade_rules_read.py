@@ -132,7 +132,7 @@ def _patch_owner(monkeypatch: pytest.MonkeyPatch, *, owned: bool):
         def __init__(self, repo) -> None:
             pass
 
-        async def execute(self, owner_user_id, agent_id):
+        async def execute(self, owner_user_id, agent_id, *, include_deleted=True):
             if not owned:
                 # 与真实用例一致：不是自己的 agent 一律 404，不泄露存在性
                 raise NotFound("agent 不存在", code="agent.not_owned")
