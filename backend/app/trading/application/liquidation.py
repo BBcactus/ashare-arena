@@ -30,7 +30,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import Conflict, DataUnavailable
 from app.shared.kernel.time import now_cn, trade_date_of
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.events import order_event
@@ -108,6 +108,16 @@ class LiquidateAccountAtMarket:
 
         # 行情在拿锁之前取：网络请求不能压在账户行锁里等
         prices, gaps = await self._prices(account_id)
+
+        # 与撮合/下单/撤单/废单同序（roadmap #20④ 残余）：清算原本直接「账户行 →
+        # 订单行」，而撮合是「advisory → 订单行 → 账户行」，两边交叉等待会 40P01。
+        # 先拿同一账户的 advisory，让清算与撮合串行化；一把 xact 锁覆盖整个清算事务
+        # （多张订单的累计解冻仍同事务）。拿不到按账户忙碌处理，与 place/cancel 同口径：
+        # 不阻塞撮合轮次，清算调用方（退赛/结算收口）本身可重入，重试安全。
+        if not await self.repo.try_lock_account(account_id):
+            raise Conflict(
+                "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
+            )
 
         # 锁内重读最新值（item 85 P2-2）：上面的 `get_account` 是在行情获取前做的
         # 归档预检，身份映射里留有旧对象；`get_account(for_update=True)` 会命中它并
