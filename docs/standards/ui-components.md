@@ -325,6 +325,8 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），之�
 | `aria-label` 与 `TooltipContent` **文案一致** | 不一致 = 两套说法 |
 | 行内表格操作用 `variant="ghost"` | 有底会太吵 |
 | 图标**不写** `className` 控制尺寸 | 基类 `[&_svg]:size-4` 已给 |
+| **非图标触发器必须可聚焦** | 徽标等非按钮元素做触发器时给 `tabIndex={0}` + `role="button"`，并支持点击/Esc；只靠 hover 会让键盘与触屏用户拿不到明细 |
+| `TooltipContent` **必须限宽断行** | 加 `max-w-[min(90vw,28rem)] whitespace-normal`；超长代码串再包 `break-all`，防止浮层超出视口 |
 
 **本规范由什么保证**：✅ `frontend/scripts/lint-ui-standards.mjs`（零依赖，`npm run lint` 与 CI 都跑）：
 `<Button size="icon">` 缺 `aria-label` 直接报错并退出码 1；`asChild` 时也要求写在 `<Button>` 上，
