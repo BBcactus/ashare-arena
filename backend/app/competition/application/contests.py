@@ -2237,6 +2237,23 @@ class SettleContest:
             return end_date
         return offline_previous_trading_day(end_date)
 
+    def _waiver_expected_fields(self, end_date: date) -> dict[str, object]:
+        """豁免留痕里的「应发奖日」（第三轮 N1）：expected 按离线休市表独立算，不依赖日历。
+
+        日历故障豁免的主场景恰恰是日历不可用/未覆盖，所以这里绝不能从日历代数。
+        只有离线表本身也算不出（休市表损坏/日期越界）时才显式 null，并记
+        `expected_unavailable_reason`，让回执/事件/审计明确「这次豁免无法确认应发奖日」，
+        而不是让消费方误以为字段漏写。
+        """
+        try:
+            expected = self._expected_final_date(end_date)
+        except ValueError:
+            return {
+                "expected_trade_date": None,
+                "expected_unavailable_reason": "offline_calendar_out_of_range",
+            }
+        return {"expected_trade_date": expected.isoformat()}
+
     @staticmethod
     def _calendar_covers(
         calendar: TradingCalendar, expected: date, today: date
@@ -2286,6 +2303,18 @@ class SettleContest:
             if not 4 <= len(waived_reason_text) <= 200:
                 raise BadRequest(
                     "人工豁免必须填写 4–200 个可见字符的 reason",
+                    code="settlement.waiver_reason_required",
+                    detail={
+                        "contest_id": contest_id,
+                        "accept_final_day_anomaly": True,
+                        "reason_length": len(waived_reason_text),
+                    },
+                )
+            # P3-2：纯符号（"!!!!"）虽然满足可见长度，但审计里没有任何信息量；
+            # 要求至少一个文字或数字（Unicode L/N，CJK 属 L），避免豁免理由形同虚设。
+            if not any(ch.isalnum() for ch in waived_reason_text):
+                raise BadRequest(
+                    "人工豁免 reason 不能只有符号，至少包含一个文字或数字",
                     code="settlement.waiver_reason_required",
                     detail={
                         "contest_id": contest_id,
@@ -2446,6 +2475,7 @@ class SettleContest:
                 waiver_kind = "final_day"
                 waiver_detail = {
                     "end_date": stored.end_date.isoformat(),
+                    **self._waiver_expected_fields(stored.end_date),
                     "entries": len(active_all),
                 }
                 gaps.append("settlement.final_day_waived")
@@ -2555,7 +2585,13 @@ class SettleContest:
                         waiver_kind = "calendar_unknown"
                         waiver_detail = {
                             "end_date": stored.end_date.isoformat(),
+                            **self._waiver_expected_fields(stored.end_date),
+                            "final_date": final_date.isoformat(),
                             "entries": len(eligible),
+                            # P3-4：机器判定码（calendar_unavailable /
+                            # calendar_not_covering_end_date）也留痕，审计可区分
+                            # 「日历取不到」与「日历滞后」，而不是只有管理员手写 reason。
+                            "calendar_code": issue.code,
                         }
                         gaps.append("settlement.calendar_unknown_waived")
                         logger.warning(

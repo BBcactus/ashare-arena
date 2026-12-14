@@ -191,6 +191,9 @@ async def test_settle_route_audits_calendar_unknown_waiver(
         assert payload["calendar_unknown_waived"] is True
         assert payload["waiver_reason"] == reason
         assert payload["end_date"] == end.isoformat()
+        assert payload["expected_trade_date"] == end.isoformat()
+        assert payload["final_date"] == stale.isoformat()
+        assert payload["calendar_code"] == "settlement.calendar_unavailable"
         assert payload["entries"] == 2
         assert await _settled_at(contest_id) is not None
 
@@ -207,6 +210,9 @@ async def test_settle_route_audits_calendar_unknown_waiver(
         assert row.detail["calendar_unknown_waived"] is True
         assert row.detail["waiver_reason"] == reason
         assert row.detail["end_date"] == end.isoformat()
+        assert row.detail["expected_trade_date"] == end.isoformat()
+        assert row.detail["final_date"] == stale.isoformat()
+        assert row.detail["calendar_code"] == "settlement.calendar_unavailable"
         assert row.detail["entries"] == 2
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])

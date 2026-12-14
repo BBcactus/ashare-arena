@@ -65,7 +65,7 @@ from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import BadRequest, Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ, now_cn
-from tests.calendar_fixtures import FakeCalendarPort
+from tests.calendar_fixtures import FakeCalendarPort, UnavailableCalendarPort
 
 
 def _today_cn() -> date:
@@ -1387,6 +1387,105 @@ async def test_settle_waives_stale_final_day_with_reason() -> None:
     assert finished.payload["entries"] == 2
 
 
+async def test_settle_calendar_unknown_waiver_records_expected_and_code() -> None:
+    """日历故障豁免也要记「按哪一天发奖」：expected/final/entries + 机器判定码（N1/P3-4）。
+
+    日历端口坏掉时 expected 由离线休市表独立算出，不依赖日历；否则审计只能看到
+    end_date 与报名数，无法事后确认实际按停早的 final_date 发了奖。
+    """
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
+    end = previous_trading_day(_today_cn())
+    stale = previous_trading_day(end)
+    repo.contests[cid].end_date = end
+    _seed_frozen_rank(repo, cid, 1, trade_date=stale, return_pct="0.2", rank=1)
+    _seed_frozen_rank(repo, cid, 2, trade_date=stale, return_pct="0.1", rank=2)
+
+    receipt = await SettleContest(
+        repo, FakeDirectory(), trading, UnavailableCalendarPort()
+    ).execute(
+        contest_id=cid,
+        accept_final_day_anomaly=True,
+        reason="日历源故障人工确认",
+    )
+
+    assert receipt["calendar_unknown_waived"] is True
+    assert receipt["expected_trade_date"] == end.isoformat()
+    assert receipt["final_date"] == stale.isoformat()
+    assert receipt["calendar_code"] == "settlement.calendar_unavailable"
+    assert receipt["entries"] == 2
+    assert "expected_unavailable_reason" not in receipt
+    finished = next(e for e in repo.emitted if e.type == "contest.finished")
+    assert finished.payload["expected_trade_date"] == end.isoformat()
+    assert finished.payload["final_date"] == stale.isoformat()
+    assert finished.payload["calendar_code"] == "settlement.calendar_unavailable"
+
+
+async def test_settle_calendar_unknown_waiver_marks_uncomputable_expected(
+    monkeypatch,
+) -> None:
+    """连离线表都算不出 expected 时显式 null + 原因，而不是字段漏写（N1）。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    end = previous_trading_day(_today_cn())
+    stale = previous_trading_day(end)
+    repo.contests[cid].end_date = end
+    _seed_frozen_rank(repo, cid, 1, trade_date=stale, return_pct="0.1", rank=1)
+
+    def _broken(self, end_date):
+        raise ValueError("休市表越界")
+
+    monkeypatch.setattr(SettleContest, "_expected_final_date", _broken)
+
+    receipt = await SettleContest(
+        repo, FakeDirectory(), trading, UnavailableCalendarPort()
+    ).execute(
+        contest_id=cid,
+        accept_final_day_anomaly=True,
+        reason="离线表异常人工确认",
+    )
+
+    assert receipt["calendar_unknown_waived"] is True
+    assert receipt["expected_trade_date"] is None
+    assert receipt["expected_unavailable_reason"] == "offline_calendar_out_of_range"
+    assert receipt["final_date"] == stale.isoformat()
+    finished = next(e for e in repo.emitted if e.type == "contest.finished")
+    assert finished.payload["expected_trade_date"] is None
+    assert finished.payload["expected_unavailable_reason"] == "offline_calendar_out_of_range"
+
+
+async def test_settle_waiver_without_any_snapshot_records_expected() -> None:
+    """「无任何合格快照」豁免同样记 expected；final_date 结构性不存在故不写（P3-1）。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    end = previous_trading_day(_today_cn())
+    repo.contests[cid].end_date = end
+
+    receipt = await SettleContest(
+        repo, FakeDirectory(), trading, FakeCalendarPort([end])
+    ).execute(
+        contest_id=cid,
+        accept_final_day_anomaly=True,
+        reason="运营确认快照全缺",
+    )
+
+    assert "settlement.final_day_waived" in receipt["gaps"]
+    assert receipt["expected_trade_date"] == end.isoformat()
+    assert "final_date" not in receipt
+    assert receipt["entries"] == 1
+    assert receipt["final_day_waived"] == "运营确认快照全缺"
+
+
 async def test_settle_waiver_requires_reason() -> None:
     """缺 reason / 不足 4 字符 → 400，且不写任何结算事实（F8/G4）。"""
     repo = FakeContestRepo()
@@ -1407,6 +1506,22 @@ async def test_settle_waiver_reason_rejects_invisible_or_too_long() -> None:
     created = await _make_contest(repo, entry_fee=Decimal("0.00"))
     cid = created["id"]
     for bad in ("\u200b" * 4, "‌‍⁠﻿", "a" * 10000):
+        with pytest.raises(BadRequest) as caught:
+            await SettleContest(
+                repo, FakeDirectory(), FakeTrading(), FakeCalendarPort()
+            ).execute(
+                contest_id=cid, accept_final_day_anomaly=True, reason=bad
+            )
+        assert caught.value.code == "settlement.waiver_reason_required"
+    assert repo.contests[cid].settled_at is None
+
+
+async def test_settle_waiver_reason_rejects_symbols_only() -> None:
+    """纯符号 reason 可见但无信息量，一律 400（P3-2）。"""
+    repo = FakeContestRepo()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    for bad in ("!!!!", "…………", "----"):
         with pytest.raises(BadRequest) as caught:
             await SettleContest(
                 repo, FakeDirectory(), FakeTrading(), FakeCalendarPort()

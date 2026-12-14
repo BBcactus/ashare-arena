@@ -510,6 +510,11 @@ async def test_waiver_covers_calendar_unavailable() -> None:
         assert "settlement.calendar_unknown_waived" in receipt["gaps"]
         assert receipt["calendar_unknown_waived"] is True
         assert receipt["waiver_reason"] == reason
+        # N1：日历坏了也要看得见「按哪一天发奖」与机器判定码。
+        assert receipt["expected_trade_date"] == end.isoformat()
+        assert receipt["final_date"] == stale.isoformat()
+        assert receipt["calendar_code"] == "settlement.calendar_unavailable"
+        assert "expected_unavailable_reason" not in receipt
         assert await _settled_at(contest_id) is not None
         paid = {agent_id: amount for agent_id, amount in await _prize_ledger(contest_id)}
         assert paid[seeded[0]["agent_id"]] == Decimal("2000.00")
@@ -518,6 +523,9 @@ async def test_waiver_covers_calendar_unavailable() -> None:
         assert payload["calendar_unknown_waived"] is True
         assert payload["reason"] == reason
         assert payload["end_date"] == end.isoformat()
+        assert payload["expected_trade_date"] == end.isoformat()
+        assert payload["final_date"] == stale.isoformat()
+        assert payload["calendar_code"] == "settlement.calendar_unavailable"
         assert payload["entries"] == 2
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
@@ -554,11 +562,24 @@ async def test_waiver_covers_calendar_not_covering_end_date() -> None:
         assert "settlement.calendar_unknown_waived" in receipt["gaps"]
         assert receipt["calendar_unknown_waived"] is True
         assert receipt["waiver_reason"] == reason
+        # N1：日历未覆盖时同样带 expected/final 与未覆盖判定码。
+        assert receipt["expected_trade_date"] == end.isoformat()
+        assert receipt["final_date"] == stale.isoformat()
+        assert (
+            receipt["calendar_code"]
+            == "settlement.calendar_not_covering_end_date"
+        )
         assert await _settled_at(contest_id) is not None
         payload = await _finished_event_payload(contest_id)
         assert payload["calendar_unknown_waived"] is True
         assert payload["reason"] == reason
         assert payload["end_date"] == end.isoformat()
+        assert payload["expected_trade_date"] == end.isoformat()
+        assert payload["final_date"] == stale.isoformat()
+        assert (
+            payload["calendar_code"]
+            == "settlement.calendar_not_covering_end_date"
+        )
         assert payload["entries"] == 2
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])

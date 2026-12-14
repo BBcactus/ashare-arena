@@ -331,22 +331,25 @@ draft → published → applying → running → settling → finished → archi
   依赖的 `end_date` 在收口后被改走，让「应覆盖的末日」与赛事实际赛期语义漂移。
   **UpdateContest 同时改为行锁内重读（G9）**：与 `SettleContest` 共用赛事行锁，避免锁外读到
   `settled_at=None` 的旧行后在结算提交后整行写回、把幂等锚点抹掉（roadmap #20 同类）。
-- **人工豁免（F8 + G2/G4/G8）**：只有管理员结算接口接受可选
+- **人工豁免（F8 + G2/G4/G8/N1）**：只有管理员结算接口接受可选
   `accept_final_day_anomaly: bool` + `reason: str`（**MCP / agent 通道不暴露**）。reason
-  先去掉所有空白、零宽与 Unicode 格式/控制字符再计长度，必须 **4–200 个可见字符**（`"  abcd  "`
-  存成 `"abcd"`；零宽凑数/超长 400 `settlement.waiver_reason_required`）。统一覆盖三类异常：
+  先去掉所有空白、零宽与 Unicode 格式/控制字符再计长度，必须 **4–200 个可见字符且至少含一个
+  文字或数字**（`"  abcd  "` 存成 `"abcd"`；零宽凑数、纯符号、超长 → 400
+  `settlement.waiver_reason_required`）。统一覆盖三类异常：
   1. **末日缺失/无任何合格快照**：`final_date < expected`，或有可发奖 ACTIVE 但完全没有快照
      → gap `settlement.final_day_waived`；
-  2. **日历不可用/未覆盖**：无法算出 expected → gap `settlement.calendar_unknown_waived`，
-     按现有 `final_date` 正常发奖/收口；
+  2. **日历不可用/未覆盖**：日历取不到或没覆盖 `expected` → gap
+     `settlement.calendar_unknown_waived`，按现有 `final_date` 正常发奖/收口；
   3. **ACTIVE 缺末日快照（G3）**：`final_date == expected` 但有可发奖 ACTIVE 不在 expected
      快照 → gap `settlement.active_snapshot_waived`，其余人照常发奖、缺者不发。
 
-  三类都只在对应异常真实发生时生效，不满足条件时传参零副作用；回执/`contest.finished`
-  事件/审计都带 `waiver_reason` 与 `expected_trade_date/final_date/entries/end_date`
-  （与 409 detail 同口径，G8），并带类别字段（`final_day_waived` / `calendar_unknown_waived` /
-  `active_snapshot_waived`）。**跨日漏采没有自动回补**（15:10 作业不回补过去日期，F10 结论），
-  人工豁免就是出口。
+  三类都只在对应异常真实发生时生效，不满足条件时传参零副作用。**豁免留痕（N1）**：回执/
+  `contest.finished` 事件/审计都带 `waiver_reason` 与 `end_date`/`expected_trade_date`/
+  `entries`（与 409 detail 同口径），`final_date` 仅在确有冻结日时带（无任何合格快照的豁免
+  不带该键），日历类另带机器判定码 `calendar_code`。`expected` **不依赖交易日历**：始终按
+  离线休市表算（`end_date` 是交易日即当天，否则 `previous_trading_day(end_date)`）；连离线表
+  都算不出时才显式 `expected_trade_date: null`，并在 `expected_unavailable_reason` 记原因。
+  **跨日漏采没有自动回补**（15:10 作业不回补过去日期，F10 结论），人工豁免就是出口。
 - 前置：只允许在赛末结算（`phase in (settling, finished)`，即 `today > end_date`）；赛期中调用返回
   `409 contest.not_finished`，避免提前把 `settled_at` 焊死、奖金再也发不出去。存量
   「已归档但未结算」（P2-07 修复前可写入）也放行做补偿，状态保持 `archived`。

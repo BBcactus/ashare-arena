@@ -408,14 +408,17 @@ async def admin_settle_contest(
             "paid": result["paid"],
             "eliminated": result["eliminated"],
         }
-        # 人工豁免必须可审计（F8/G8）：reason 与 expected/final/entries 与 409 detail
-        # 同口径；正常结算不写这些键，避免每个审计行多一个恒为 null 的字段（P3-8）。
+        # 人工豁免必须可审计（F8/G8/N1）：reason 与 expected/final/entries 与 409 detail
+        # 同口径；日历类另带机器判定码 calendar_code（P3-4），expected 不可算时带
+        # expected_unavailable_reason。正常结算不写这些键，避免审计行多出恒为 null 的字段。
         for key in (
             "waiver_reason",
             "end_date",
             "expected_trade_date",
+            "expected_unavailable_reason",
             "final_date",
             "entries",
+            "calendar_code",
             "final_day_waived",
             "calendar_unknown_waived",
             "active_snapshot_waived",
