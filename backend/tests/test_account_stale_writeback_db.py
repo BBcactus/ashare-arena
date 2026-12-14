@@ -7,14 +7,16 @@ SELECT 到并发已提交的新行，再把调用方手里的旧领域对象赋�
 `SqlTradingRepository` 能复现「提交可见、身份映射不可见」。
 
 覆盖：
-① 自然形态（不持 held、不 expire）：改名/管理端改规则在「读后、写前」并发
-   入金/结算；
+① 自然形态（不持 held、不 expire）：改名/恢复/管理端改规则在「读后、写前」
+   并发入金/结算；
 ② 预读形态（路由 `_owned_account` / 身份映射持有旧行）：分配/转出/打法/比赛
    资金通道；
 ③ `get_account(for_update=True)` 的身份映射语义是**已知且显式**的：
    不 refresh 读到旧值，refresh=True 或 `get_account_for_update` 读到新值；
-④ `refund_archived_account` 依赖「同一事务未提交的 `archived_at` 对锁内列读可见」，
-   默认 `refresh=True` 会破坏它。
+④ `refund_archived_account` 必须锁内列读：调用方快照里没有同一事务刚写的
+   结算现金与 `archived_at`。行为半边在 `refresh=False/True` 两种默认下都绿
+   （同事务的 Core UPDATE 对列读与 `populate_existing` 都可见），列读默认值
+   由签名断言钉住。
 """
 
 from __future__ import annotations
@@ -34,7 +36,11 @@ from app.competition.infrastructure.adapters import TradingAccountAdapter
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_utc
 from app.trading.api import admin_account_routes, binding_routes
-from app.trading.application.binding import BindAccountPlaybook, RenameAccount
+from app.trading.application.binding import (
+    BindAccountPlaybook,
+    RenameAccount,
+    RestoreAccount,
+)
 from app.trading.application.capital import (
     AllocateCapital,
     EnsureUserCapital,
@@ -109,6 +115,33 @@ async def _settle_cash(
         )
 
 
+async def _stored_name_and_playbook(account_id: uuid.UUID) -> tuple[str, int | None]:
+    """库里的账户名与主打法（验证写操作真的落库，而不只是返回对象变了）。"""
+    async with session_scope() as session:
+        row = await session.get(CapitalAccount, account_id)
+        assert row is not None
+        return row.name, row.playbook_id
+
+
+async def _seed_playbook() -> int:
+    """账户级打法只存 id、不建 FK，但要能解析出 key（`BindAccountPlaybook` 会查表）。"""
+    async with session_scope() as session:
+        return int(
+            (
+                await session.execute(
+                    text(
+                        "INSERT INTO playbook (key, name, template, source)"
+                        " VALUES (:key, :name, '{}'::jsonb, 'preset') RETURNING id"
+                    ),
+                    {
+                        "key": f"stale-wb-{uuid.uuid4().hex[:12]}",
+                        "name": "陈旧回写测试打法",
+                    },
+                )
+            ).scalar_one()
+        )
+
+
 class _PausingSaveRepo(SqlTradingRepository):
     """在 `save_account` 前暂停：读已发生、库还没写，给并发提交留出窗口。"""
 
@@ -166,6 +199,43 @@ async def test_rename_does_not_overwrite_concurrent_deposit() -> None:
         cash, withdrawable, frozen, _ = await _cash_state(account_id)
         assert cash == Decimal("150000.00"), "改名用旧账户回写，覆盖了并发入金"
         _assert_cash_invariant(cash, withdrawable, frozen)
+        name, _playbook = await _stored_name_and_playbook(account_id)
+        assert name == "并发入金后改名", "改名没有落库（save_account 被去掉）"
+    finally:
+        resume.set()
+        await _cleanup(account_id, principal_id, security_inserted=False)
+
+
+async def test_restore_does_not_overwrite_concurrent_deposit() -> None:
+    """自然形态：恢复读后、写前并发结算 +50000，不得把现金写回 100000。
+
+    恢复与改名同形（`get_account` → 改一列 → `save_account`），此前没有直接回归；
+    这里先归档再恢复，验证解除归档本身落库、且不覆盖并发结算。
+    """
+    principal_id = uuid.uuid4()
+    account_id = await _seed_account(principal_id)
+    async with session_scope() as session:
+        await session.execute(
+            text("update capital_account set archived_at = now() where id = :aid"),
+            {"aid": account_id},
+        )
+    reached, resume = asyncio.Event(), asyncio.Event()
+    try:
+        async with session_scope() as session:
+            repo = _PausingSaveRepo(session, reached, resume)
+            await _run_with_concurrent_write(
+                lambda: RestoreAccount(repo).execute(account_id=account_id),
+                lambda: _settle_cash(account_id, "50000.00"),
+                reached=reached,
+                resume=resume,
+            )
+
+        cash, withdrawable, frozen, _ = await _cash_state(account_id)
+        assert cash == Decimal("150000.00"), "恢复用旧账户回写，覆盖了并发结算"
+        _assert_cash_invariant(cash, withdrawable, frozen)
+        async with session_scope() as session:
+            row = await session.get(CapitalAccount, account_id)
+            assert row is not None and row.archived_at is None, "恢复没有落库"
     finally:
         resume.set()
         await _cleanup(account_id, principal_id, security_inserted=False)
@@ -318,9 +388,14 @@ async def test_withdraw_capital_does_not_lose_concurrent_deposit() -> None:
 
 
 async def test_bind_playbook_returns_cash_after_concurrent_deposit() -> None:
-    """预读形态：打法的响应现金必须是锁内值，不是路由预读的旧快照。"""
+    """预读形态：打法的响应现金必须是锁内值，不是路由预读的旧快照。
+
+    绑的是真实打法（不是清空），这样才能断言 `playbook_id` 落库：去掉
+    `save_account` 的变异会让库里仍是 NULL，必须红。
+    """
     principal_id = uuid.uuid4()
     account_id = await _seed_account(principal_id)
+    playbook_id = await _seed_playbook()
     try:
         async with session_scope() as session:
             repo = SqlTradingRepository(session)
@@ -329,15 +404,22 @@ async def test_bind_playbook_returns_cash_after_concurrent_deposit() -> None:
             await _deposit(principal_id, account_id, "50000.00")
 
             account = await BindAccountPlaybook(repo).execute(
-                account_id=account_id, playbook_id=None
+                account_id=account_id, playbook_id=playbook_id
             )
             assert account.cash == Decimal("150000.00")
+            assert account.playbook_id == playbook_id
 
         cash, withdrawable, frozen, _ = await _cash_state(account_id)
         assert cash == Decimal("150000.00")
         _assert_cash_invariant(cash, withdrawable, frozen)
+        _name, stored_playbook = await _stored_name_and_playbook(account_id)
+        assert stored_playbook == playbook_id, "打法没有落库（save_account 被去掉）"
     finally:
         await _cleanup(account_id, principal_id, security_inserted=False)
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from playbook where id = :pbid"), {"pbid": playbook_id}
+            )
 
 
 async def test_contest_capital_move_does_not_overwrite_concurrent_deposit(
@@ -380,16 +462,18 @@ async def test_contest_capital_move_does_not_overwrite_concurrent_deposit(
         await _cleanup(account_id, principal_id, security_inserted=False)
 
 
-async def test_refund_sees_uncommitted_archived_at_in_same_transaction() -> None:
-    """同事务未提交的 `archived_at` 必须对退款前的锁内重读可见，且默认保持列读。
+async def test_refund_rereads_under_lock_not_caller_snapshot() -> None:
+    """退款必须锁内列读：调用方快照里没有同一事务的结算现金与 `archived_at`。
 
-    归档路径先 `update_account_archived_at`（Core UPDATE，未提交但在同一事务内已执行），
-    随后 `refund_archived_account` 在同一事务里 `get_account_for_update` 重读；列读能看见
-    这条未提交 UPDATE，退款后的 `save_account(locked)` 才把 `archived_at` 原样写回。
-    行为上 `refresh=True` 也会看见同一事务的 UPDATE（它不是读旧值的触发器），但它是
-    ORM `populate_existing`，在 `autoflush=False` 下会丢弃会话里未 flush 的改动；默认值
-    是对调用方的契约，这里用签名断言钉住 `refresh=False`，避免把列读原语悄悄换成
-    ORM 刷新。
+    归档路径在同一事务里先结算（Core UPDATE，未提交）再写 `archived_at`，调用方
+    手里的 `snapshot` 是在两者之前读的，看不到这些值。只有锁内列读能拿到：退款额
+    按最新可用现金算，且退款后的 `save_account` 不会清掉归档时间。把
+    `refund_archived_account` 改成信任调用方快照（变异 F）会按 100000 而非 112000
+    退款并清空 `archived_at`，必须红。
+
+    `refresh` 默认值保持 False 由签名断言钉住：行为上 `refresh=True` 也会看见同一
+    事务的 Core UPDATE，但它是 ORM `populate_existing`，在 `autoflush=False` 下会
+    丢弃会话里未 flush 的改动。
     """
     refresh_default = inspect.signature(
         SqlTradingRepository.get_account_for_update
@@ -412,13 +496,28 @@ async def test_refund_sees_uncommitted_archived_at_in_same_transaction() -> None
     try:
         async with session_scope() as session:
             repo = SqlTradingRepository(session)
-            account = await repo.get_account_for_update(account_id)
-            assert account is not None and account.archived_at is None
-            account.archived_at = now_utc()
-            await repo.update_account_archived_at(account_id, account.archived_at)
+            # 调用方快照：同事务结算与归档都还没发生
+            snapshot = await repo.get_account_for_update(account_id)
+            assert snapshot is not None
+            assert snapshot.cash == Decimal("100000.00")
+            assert snapshot.archived_at is None
 
-            transfer = await refund_archived_account(repo, account)
-            assert transfer is not None and transfer.amount == Decimal("100000.00")
+            # 同一事务里先落一笔结算（Core UPDATE、未提交），快照里没有这笔钱
+            await session.execute(
+                text(
+                    "update capital_account set cash = cash + 12000,"
+                    " withdrawable_cash = withdrawable_cash + 12000"
+                    " where id = :aid"
+                ),
+                {"aid": account_id},
+            )
+            await repo.update_account_archived_at(account_id, now_utc())
+
+            transfer = await refund_archived_account(repo, snapshot)
+            assert transfer is not None
+            assert transfer.amount == Decimal("112000.00"), (
+                "退款按调用方快照（100000）算，而不是锁内列读（112000）"
+            )
             await session.commit()
 
         async with session_scope() as session:
