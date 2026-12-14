@@ -19,7 +19,25 @@ code_anchor: []
 - **红→绿**：`tests/test_protection.py` 新增 13 条（非分/越界价格、`1e100` 显式断言不是 `InvalidOperation`、上限 `1000000`、下限 `0.01`、尾零与整数、相对校验在量化后）；`tests/test_trading_order_atomicity_db.py` 新增 2 条真库 `place_order` 用例（`1e100` / `1e-100` → 拒单，无订单/冻结/触发单，拒单事件 `trigger.price_invalid`）。改前新用例首轮 **7 failed / 30 passed**；把两个新测试文件叠到 `origin/develop` 的旧代码副本上跑 **9 failed / 42 passed**（失败集与两处缺陷逐条对应）；改后两文件 **51 passed**；两文件收集数 **36 → 51（净增 15）**。
 - **门禁**（临时库 `ashare_arena_protect_20261214_1797218584`，`alembic upgrade head` 后 126 张表 / `20261289_board_rank_stale_codes`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `python -m pytest -q` **6671 passed / 70 skipped / 0 failed（330.33s）**，收集数 6741 = 6671 + 70，对比基线 develop 6656 + 70 恰为本片净增 15；`ruff check app tests` All checks passed；`mypy app` **543**，与 `origin/develop` 的 543 条错误集合 `comm` 双向 diff **为空**（无新增无消失）；`python scripts/check_docs.py` 0 error 0 warning；`check-layering.py` `0 个新增违规, 4 个存量`；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（**无新迁移**）；`check-migration.py` 137 个迁移 / 0 新增 / 1 存量；`check_changelog_monotonic` 通过。
 - **文档**：`trading-engine.md` §4.1 触发引擎补「绑定校验」一条（价格网格、区间、相对比较用量化值）；`design/execution-chain.md` §5.2 字段规则表改成 `0.01–1000000` 且明确三位小数不再被舍入；`api-reference.md`「服务端保护单」补价格区间/精度与收紧说明；`roadmap.md` #20 残余⑤ 标已落地并附 PR #320。
-- **未做（如实登记）**：`_action_for` 的 `limit.price` 仍只有「正数 + `round_price`」，极端值同样可能抛 `InvalidOperation`（本片按范围只动 stop/take 价格，未顺手改；下一片可复用 `_price` 收口）；未跑前端与真实行情冒烟（本片无前端改动）。
+- **残余（如实登记，已在评审修复轮 I1 收口）**：`_action_for` 的 `limit.price` 当时仍只有「正数 + `round_price`」（`1e100` → 500、`1e-100`/`0.001` 静默成 `0.00`）；评审修复轮已复用 `_price`，见下。另未跑前端与真实行情冒烟（本片无前端改动）。
+
+#### 🛠 评审修复轮：I1–I5（2026-12-14，PR #320）
+
+两路评审（正确性 + 对抗）提出 2×P1 + P2/P3，逐条处置：
+
+- **I1（P1）动作限价**：`_action_for` 的 `limit.price` 改走 `_price`（区间 `0.01–1000000`、`0.01` 整数倍、`InvalidOperation` 包成 `InvalidArgument(trigger.price_invalid)`），并给 `_action_for` 加 `field` 参数，`detail.field` 为 `stop_action.price` / `take_action.price`。改前 `1e100` 在真实 REST 是 500 且无拒单事件；改后 422 + `trading.order_rejected` 恰好 +1，订单/触发单/成交/冻结现金零变化；`1e-100` / `0.001` / `0.000` 不再静默成 `0.00`。合法动作价（`9.50`、`9.500`、`0.01`、`1000000`）落库值不变。
+- **I2（P1）相对比较量化现价**：现价存储精度 `Numeric(10,3)`，新增 `_quote_price` 先 `round_price`（不可表示/量化后 ≤0 → `quote.missing`），再与已量化的保护价做严格 `<` / `>`。改前 `stop=10.00 / current=10.004`、`take=10.01 / current=10.006` 均通过（两侧量化后相等）；改后拒绝。合法边界 `stop=9.99 / current=10.00`、`take=10.01 / current=10.00` 仍通过。
+- **I3（P2）补测试真空**：新增 19 条单测——`stop 9.994` / `take 10.006`（量化后本来能过相对校验，只有精度规则会拒）、下界 `0.000` / `-0.000` / `Decimal("0.00")`、动作限价 5 组非法 + 5 组合法、I2 两条边界与两条合法边界。另加 8 条真库动作价用例（两种动作 × 四个值，断言零业务写 + 拒单事件）与 2 条 API 级用例（owner JWT 走真实 REST，`1e100` → 422 而非 500）。变异矩阵：
+  | 变异（隔离副本） | 结果 | 红掉的用例 |
+  |---|---|---|
+  | M1 删除 `rounded < CENT` | **4 failed / 52 passed** | `test_cent_floor_rejects_zero_and_negative_zero` 3 条 + `action...stop_action-0.000` |
+  | M2 相对比较改回未量化 `current_price` | **2 failed / 54 passed** | `test_relative_checks_compare_quantized_current_price` 2 条 |
+  | M3 `limit.price` 退回 `_dec` + 正数 + `round_price` | **15 failed / 65 passed** | 单测动作价 5 + 真库 8 + API 2 |
+  | M4 删除 `rounded != parsed` | **3 failed / 53 passed** | `10.004` / `9.994` / `10.006` |
+- **I4（P2）提示同步**：`mcp_server.py` 的 `trigger.price_invalid` / `trigger.invalid_action` 提示与 `order_place(protect=...)` 参数描述、`routes.py` 的 `ProtectBody` / `ProtectActionBody` 字段描述、`install_docs.py` 的能力边界都补上「`0.01` 整数倍、`0.01–1000000`；动作 `limit.price` 同规则」。
+- **I5（P3）存量口径不动**：`protect` 未知键被忽略、`qty=True` 视为 1，二者与 base 行为一致，本片不扩大；仅在评审报告登记。
+- **残余（下一片）**：`opposite_best.buffer_bps` 仍只校验非负（`1e100` 会让该腿每轮 `errors += 1` 永不触发）；`stop_loss_pct=-100` 仍会解析成 0 价导致永不触发；`design/execution-chain.md` 写的 `resolved_price` 与代码实际字段 `value/resolved_at/cost_price` 的存量漂移未动。
+- **门禁（修复轮）**：聚焦三文件 **80 passed**（`test_protection.py` 56 + `test_trading_order_atomicity_db.py` 22 + `test_protect_price_api_db.py` 2）；全量 `pytest -q` **6700 passed / 70 skipped / 0 failed（299.33s）**（对比首轮 6671+70，净增 29 = 本片新增用例）；`ruff check app tests` All checks passed；`mypy app` **543**，与 `origin/develop` 错误集合双向 `comm` diff 为空；`check_docs.py` 0 error 0 warning；`check-layering.py` `0 个新增违规, 4 个存量`；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（无迁移）；`check-migration.py` 137 迁移 / 0 新增 / 1 存量；changelog 单调检查通过（临时库 `ashare_arena_protect_r2_1797223215`，跑完 DROP）。
 
 ### ✅ 已落地：分层门禁在 develop 归零——五处跨域 application→infrastructure 改向（Orca 跟踪项 112，2026-12-13）
 

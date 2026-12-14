@@ -377,7 +377,7 @@ MCP `order_place` 增加可选 `protect`：
 | `stop_loss_price` / `take_profit_price` | 二选一（每条腿） | 绝对值必须在 `0.01–1000000` 之间，且必须是 `0.01` 的整数倍（三位小数不再静默四舍五入，直接 `trigger.price_invalid`，detail 带字段名与原值）；止损价 < 当前价，止盈价 > 当前价（否则 `trigger.price_invalid` + 当前价/区间）。相对比较用**量化到分后的值** |
 | `stop_loss_pct` / `take_profit_pct` | 二选一（每条腿） | 止损为负（如 -5），止盈为正（如 8）；绝对值 ≤ 100 |
 | `qty` | 否 | 默认 = 买单 qty；`0 < qty <= 买单 qty`；保护总量不得超过「现有持仓 + 本单 qty」 |
-| `stop_action` / `take_action` | 否 | 默认见 §5.1；`limit` 必须带 `price`，且价格在有效区间内 |
+| `stop_action` / `take_action` | 否 | 默认见 §5.1；`limit` 必须带 `price`，且价格在有效区间内并遵循同一价格网格（`0.01` 整数倍、`0.01–1000000`；越界/非分价 → `trigger.price_invalid`） |
 | 至少一条腿 | 是 | 两条腿都没有 → `trigger.protect_empty` |
 
 REST `POST /api/v1/order` body 增加同样的 `protect`；返回增加：

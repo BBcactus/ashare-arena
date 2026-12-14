@@ -200,6 +200,10 @@ NON_CENT_PRICES = [
     ("stop_loss_price", "1e-100"),  # 会静默量化成 0.00，止损永不命中
     ("stop_loss_price", "0.001"),
     ("take_profit_price", "10.004"),
+    # 下面两条量化后本来能过相对校验（9.99 < 10 / 10.01 > 10），
+    # 只有精度校验会拒；用来钉住「非分价不再静默舍入」本身。
+    ("stop_loss_price", "9.994"),
+    ("take_profit_price", "10.006"),
 ]
 
 
@@ -211,6 +215,17 @@ def test_bind_rejects_non_cent_or_unrepresentable_prices(field, value):
     assert exc.value.code == "trigger.price_invalid"
     # detail 只带本字段与原值，不回显现价等其它输入
     assert exc.value.detail == {"field": field, "value": value}
+
+
+@pytest.mark.parametrize("value", ["0.000", "-0.000", Decimal("0.00")])
+def test_cent_floor_rejects_zero_and_negative_zero(value):
+    """零/负零量化后仍等于输入，只应由 `rounded < CENT` 下界拦截。"""
+    with pytest.raises(InvalidArgument) as exc:
+        bind_protection(
+            _order(), {"stop_loss_price": value}, current_price=Decimal("10.00"), now=NOW
+        )
+    assert exc.value.code == "trigger.price_invalid"
+    assert exc.value.detail == {"field": "stop_loss_price", "value": str(value)}
 
 
 def test_take_profit_1e100_is_invalid_argument_not_decimal_error():
@@ -245,6 +260,45 @@ def test_bind_rejects_prices_above_ceiling(protect, current):
         )
     assert exc.value.code == "trigger.price_invalid"
     assert exc.value.detail == {"field": field, "value": value}
+
+
+#: 动作限价与 stop/take 价同一套规则：极端值不能 500，也不能静默量化成 0.00。
+INVALID_ACTION_PRICES = [
+    ("stop_action", "1e100"),
+    ("take_action", "1e100"),
+    ("stop_action", "1e-100"),
+    ("take_action", "0.001"),
+    ("stop_action", "0.000"),
+]
+
+
+@pytest.mark.parametrize(("action_field", "value"), INVALID_ACTION_PRICES)
+def test_action_limit_price_uses_protect_price_rules(action_field, value):
+    protect = {"stop_loss_price": "9.50", action_field: {"type": "limit", "price": value}}
+    with pytest.raises(InvalidArgument) as exc:
+        bind_protection(_order(), protect, current_price=Decimal("10.00"), now=NOW)
+    assert exc.value.code == "trigger.price_invalid"
+    assert exc.value.detail == {"field": f"{action_field}.price", "value": value}
+
+
+@pytest.mark.parametrize(
+    ("action_field", "value", "expected"),
+    [
+        ("stop_action", "9.50", "9.50"),
+        ("stop_action", "9.500", "9.50"),
+        ("take_action", "10.50", "10.50"),
+        ("take_action", "0.01", "0.01"),
+        ("take_action", "1000000", "1000000.00"),
+    ],
+)
+def test_valid_action_limit_prices_stay_accepted(action_field, value, expected):
+    protect = {"stop_loss_price": "9.50", action_field: {"type": "limit", "price": value}}
+    spec = validate_protect(
+        protect, side=Side.BUY, qty=1000, current_price=Decimal("10.00")
+    )
+    action = spec.stop_action if action_field == "stop_action" else spec.take_action
+    assert action["type"] == "limit"
+    assert action["price"] == expected
 
 
 def test_valid_price_forms_stay_accepted_and_are_quantized():
@@ -303,15 +357,55 @@ def test_pct_legs_keep_their_own_validation():
 @pytest.mark.parametrize(
     "protect",
     [
-        {"stop_loss_price": "10.00"},  # 量化后仍不低于现价
-        {"stop_loss_price": "10.004"},  # 量化成 10.00，等于现价
-        {"take_profit_price": "10.00"},  # 量化后仍不高于现价
+        {"stop_loss_price": "10.00"},  # 量化后不低于现价
+        {"stop_loss_price": "10.004"},  # 非分价，先被精度校验拒
+        {"take_profit_price": "10.00"},  # 量化后不高于现价
     ],
 )
-def test_relative_checks_run_after_quantization(protect):
+def test_levels_equal_or_past_current_are_rejected(protect):
+    """现价本身是分整数倍时，价格与现价相等/越界一律拒绝。
+
+    「先量化现价再比较」这个时序由下面的 `test_relative_checks_compare_
+    quantized_current_price` 钉住；本组输入靠精度校验也会被拒，不能用来证明时序。
+    """
     with pytest.raises(InvalidArgument) as exc:
         bind_protection(_order(), protect, current_price=Decimal("10.00"), now=NOW)
     assert exc.value.code == "trigger.price_invalid"
+
+
+@pytest.mark.parametrize(
+    ("protect", "current", "quantized_current"),
+    [
+        # 现价三位小数：量化后与保护价相等，必须按严格 < / > 拒绝
+        ({"stop_loss_price": "10.00"}, "10.004", "10.00"),
+        ({"take_profit_price": "10.01"}, "10.006", "10.01"),
+    ],
+)
+def test_relative_checks_compare_quantized_current_price(
+    protect, current, quantized_current
+):
+    with pytest.raises(InvalidArgument) as exc:
+        bind_protection(
+            _order(), protect, current_price=Decimal(current), now=NOW
+        )
+    assert exc.value.code == "trigger.price_invalid"
+    assert exc.value.detail["price"] == quantized_current
+
+
+@pytest.mark.parametrize(
+    ("protect", "current"),
+    [
+        ({"stop_loss_price": "9.99"}, "10.00"),
+        ({"take_profit_price": "10.01"}, "10.00"),
+    ],
+)
+def test_relative_boundary_one_cent_away_stays_accepted(protect, current):
+    field, value = next(iter(protect.items()))
+    spec = validate_protect(
+        protect, side=Side.BUY, qty=1000, current_price=Decimal(current)
+    )
+    level = spec.stop_level if field == "stop_loss_price" else spec.take_level
+    assert level == Decimal(value)
 
 
 # --------------------------------------------------------------- 成交激活
