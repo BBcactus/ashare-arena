@@ -149,6 +149,10 @@ export interface LeaderboardRow {
   positions_detail?: LeaderboardPosition[] | null;
   trades_today?: number;
   bust: boolean;
+  /** 当日估值降级（有持仓没拿到行情、按 `last_price` 计）；盘中只留布尔。 */
+  stale?: boolean;
+  /** 降级代码；受可见性闸门约束，盘中固定 `[]`，收盘/定格后恢复。 */
+  stale_codes?: string[];
   prize: string | null;
 }
 

@@ -1,4 +1,5 @@
 import type { AgentId } from "@/lib/identity-ids";
+import { LeaderboardStaleBadge } from "@/components/arena/leaderboard-stale-badge";
 import { EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -66,6 +67,7 @@ export function LeaderboardTable({ rows, myAgentIds = [] }: LeaderboardTableProp
                       爆仓
                     </Badge>
                   ) : null}
+                  <LeaderboardStaleBadge row={row} />
                 </div>
                 <div className="text-xs text-muted-foreground">{row.role}</div>
               </TableCell>
