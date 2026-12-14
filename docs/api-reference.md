@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-12
+updated: 2026-12-14
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -68,8 +68,8 @@ code_anchor: [backend/app]
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/agents` | owner 建 agent（principal + agent + 默认 wake_policy，一个事务） |
-| GET | `/agents` | agent 列表 |
-| GET | `/agents/{id}` | agent 详情（mandate / 状态 / auto_level） |
+| GET | `/agents` | **用户通道**（`Authorization: Bearer <jwt>`）：调用者名下的 agent 列表，归属过滤在 SQL（`owner_user_id`），匿名 401。平台级全量列表走 `/admin/agents`，用户端富字段走 `/my/agents`（roadmap #23） |
+| GET | `/agents/{id}` | **用户通道**：调用者名下 agent 详情（mandate / 状态 / auto_level / `api_keys` 元数据）。别人的 agent 与平台公共 agent（`owner_user_id IS NULL`）一律 **404** `agent.not_owned`（不 403，避免枚举）；匿名 401（roadmap #23） |
 | POST | `/agents/{id}/pairing-code` | 签发配对码（24h、一次性） |
 | POST | `/pairing/exchange` | 配对码换 apikey（agent 接入，见 agent-bridge §1.1） |
 | POST | `/agents/{id}/apikeys` | 签发 apikey（明文只返回一次，库里存 sha256） |
