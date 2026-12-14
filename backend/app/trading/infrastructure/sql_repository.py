@@ -870,6 +870,39 @@ class SqlTradingRepository:
         ).scalars().all()
         return [_position(row) for row in rows]
 
+    async def list_closed_positions(self, account_id: UUID, day: date) -> list[Position]:
+        """当日清仓的持仓行：`qty_total=0` 且当天存在卖出成交。
+
+        持仓行在清仓后保留（`qty_total=0`、`cost_price=0`），所以「今天清仓」不能靠
+        `updated_at`（`last_price` 盯市也会刷这列），必须回到成交表看当天有没有卖出。
+        时区按北京时间切日，避免 UTC 会话把 15:00 后的回补成交算到第二天。
+        """
+        start = combine_cn(day, time.min)
+        end = start + timedelta(days=1)
+        sold_today = (
+            select(OmsTrade.id)
+            .where(
+                OmsTrade.account_id == OmsPosition.account_id,
+                OmsTrade.code == OmsPosition.code,
+                OmsTrade.side == Side.SELL.value,
+                OmsTrade.traded_at >= start,
+                OmsTrade.traded_at < end,
+            )
+            .exists()
+        )
+        rows = (
+            await self.session.execute(
+                select(OmsPosition)
+                .where(
+                    OmsPosition.account_id == account_id,
+                    OmsPosition.qty_total == 0,
+                    sold_today,
+                )
+                .order_by(OmsPosition.code)
+            )
+        ).scalars().all()
+        return [_position(row) for row in rows]
+
     async def list_positions_bulk(self, account_ids: list[UUID]) -> dict[UUID, list[Position]]:
         """一次按 account_id 批量取持仓（排行榜快照用，审计 P2-10）：N 次 list_positions → 1 次。
 

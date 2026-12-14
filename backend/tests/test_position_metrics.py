@@ -158,6 +158,23 @@ def test_quote_before_latest_buy_cannot_value_new_position():
     assert row["daily_pnl"] is None and "行情早于" in row["daily_pnl_gap"]
 
 
+def test_closed_position_keeps_realized_pnl_and_daily_pnl():
+    # 当日清仓行（qty_total=0）：本轮已实现 = 卖出净额 − 买入含费；
+    # 当日盈亏仍按同一公式算（0 市值 − 昨收持仓 + 卖出净额 − 买入含费）。
+    history = [
+        trade("2026-12-02", "buy", 100, "10", "5"),
+        trade("2026-12-03", "sell", 100, "10.5", "5"),
+    ]
+    row = position_metrics(
+        position(qty=0, cost="0"), quote(price="10.5", prev="10"), history, today=TODAY
+    )
+    assert row["realized_pnl"] == Decimal("40.00")
+    assert row["total_pnl"] == Decimal("40.00")
+    assert row["daily_pnl"] == Decimal("45.00")
+    assert row["diluted_cost"] is None and row["pnl_pct"] is None
+    assert row["daily_pnl_gap"] is None
+
+
 def test_other_accounts_and_stocks_are_not_mixed_into_metrics():
     row = position_metrics(
         position(),

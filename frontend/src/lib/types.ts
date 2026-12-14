@@ -533,6 +533,18 @@ export interface PositionItem {
   protection?: PositionProtection[];
 }
 
+/** 当日清仓的持仓（`qty_total=0`、当天有卖出）：当日盈亏要把它算进去才对得上账户顶部。 */
+export interface ClosedPositionItem extends PositionItem {
+  /** 当日卖出股数 */
+  closed_qty: number;
+  /** 当日卖出净额（扣费） */
+  closed_net_amount: string;
+  /** 当日卖出均价（按净额折算） */
+  closed_avg_price: string | null;
+  /** 最后一笔卖出成交时间 */
+  closed_at: string | null;
+}
+
 export interface PositionProtection {
   trigger_id: number;
   kind: string;
