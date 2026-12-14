@@ -25,6 +25,7 @@ from app.trading.application.protection import (
     on_child_terminal,
     on_parent_terminal,
     reconcile_position,
+    validate_protect,
 )
 from app.trading.domain.models import Order, OrderStatus, Position
 from app.trading.domain.trigger import OcoRole, OrderTrigger, TriggerKind, TriggerStatus
@@ -189,6 +190,128 @@ def test_bind_rejects_sell_side():
             now=NOW,
         )
     assert exc.value.code == "trigger.protect_requires_buy"
+
+
+# ------------------------------------------- 价格量级与精度（roadmap #20⑤）
+
+#: 量化后不是 0.01 整数倍，或量级根本表示不了的价格：一律 `trigger.price_invalid`。
+NON_CENT_PRICES = [
+    ("take_profit_price", "1e100"),  # 28 位精度下 quantize 直接 InvalidOperation
+    ("stop_loss_price", "1e-100"),  # 会静默量化成 0.00，止损永不命中
+    ("stop_loss_price", "0.001"),
+    ("take_profit_price", "10.004"),
+]
+
+
+@pytest.mark.parametrize(("field", "value"), NON_CENT_PRICES)
+def test_bind_rejects_non_cent_or_unrepresentable_prices(field, value):
+    protect = {field: value}
+    with pytest.raises(InvalidArgument) as exc:
+        bind_protection(_order(), protect, current_price=Decimal("10.00"), now=NOW)
+    assert exc.value.code == "trigger.price_invalid"
+    # detail 只带本字段与原值，不回显现价等其它输入
+    assert exc.value.detail == {"field": field, "value": value}
+
+
+def test_take_profit_1e100_is_invalid_argument_not_decimal_error():
+    """`round_price(1e100)` 的 `decimal.InvalidOperation` 必须被包成领域错误。
+
+    以前它从 `build_protection_triggers` 漏出去：父单已入队、资金已冻结，
+    事务回滚后接口回 500；现在在持久化之前就拒单（4xx + order_rejected 事件）。
+    """
+    with pytest.raises(InvalidArgument) as exc:
+        bind_protection(
+            _order(),
+            {"take_profit_price": "1e100"},
+            current_price=Decimal("10.00"),
+            now=NOW,
+        )
+    assert exc.value.code == "trigger.price_invalid"
+
+
+@pytest.mark.parametrize(
+    ("protect", "current"),
+    [
+        # 现价取得比 1000000 高/低，让相对校验放行，单独钉住上限
+        ({"stop_loss_price": "1000001"}, "2000000"),
+        ({"take_profit_price": "1000001"}, "1000000"),
+    ],
+)
+def test_bind_rejects_prices_above_ceiling(protect, current):
+    field, value = next(iter(protect.items()))
+    with pytest.raises(InvalidArgument) as exc:
+        bind_protection(
+            _order(), protect, current_price=Decimal(current), now=NOW
+        )
+    assert exc.value.code == "trigger.price_invalid"
+    assert exc.value.detail == {"field": field, "value": value}
+
+
+def test_valid_price_forms_stay_accepted_and_are_quantized():
+    """整数、两位小数、尾零都合法；落库值统一成两位小数，合法输入行为不变。"""
+    cases = [
+        ("stop_loss_price", 9, "9.00"),
+        ("stop_loss_price", "9.5", "9.50"),
+        ("stop_loss_price", "9.500", "9.50"),
+        ("stop_loss_price", Decimal("9.50"), "9.50"),
+        ("take_profit_price", 11, "11.00"),
+        ("take_profit_price", "10.50", "10.50"),
+        ("take_profit_price", "10.500", "10.50"),
+    ]
+    for field, value, expected in cases:
+        spec = validate_protect(
+            {field: value}, side=Side.BUY, qty=1000, current_price=Decimal("10.00")
+        )
+        level = spec.stop_level if field == "stop_loss_price" else spec.take_level
+        assert level == Decimal(expected), (field, value)
+        legs = bind_protection(
+            _order(), {field: value}, current_price=Decimal("10.00"), now=NOW
+        )
+        assert legs[0].trigger_spec["value"] == expected
+
+
+def test_ceiling_and_floor_boundaries_are_inclusive():
+    spec = validate_protect(
+        {"take_profit_price": "1000000"},
+        side=Side.BUY,
+        qty=1000,
+        current_price=Decimal("999999.00"),
+    )
+    assert spec.take_level == Decimal("1000000.00")
+    spec = validate_protect(
+        {"stop_loss_price": "0.01"},
+        side=Side.BUY,
+        qty=1000,
+        current_price=Decimal("10.00"),
+    )
+    assert spec.stop_level == Decimal("0.01")
+
+
+def test_pct_legs_keep_their_own_validation():
+    """/pct 两腿不走价格网格：比例各自按原规则校验，互不影响。"""
+    spec = validate_protect(
+        {"stop_loss_pct": "-5", "take_profit_pct": "10"},
+        side=Side.BUY,
+        qty=1000,
+        current_price=Decimal("10.00"),
+    )
+    assert spec.stop_level is None and spec.take_level is None
+    assert spec.stop_ratio == Decimal(-5)
+    assert spec.take_ratio == Decimal(10)
+
+
+@pytest.mark.parametrize(
+    "protect",
+    [
+        {"stop_loss_price": "10.00"},  # 量化后仍不低于现价
+        {"stop_loss_price": "10.004"},  # 量化成 10.00，等于现价
+        {"take_profit_price": "10.00"},  # 量化后仍不高于现价
+    ],
+)
+def test_relative_checks_run_after_quantization(protect):
+    with pytest.raises(InvalidArgument) as exc:
+        bind_protection(_order(), protect, current_price=Decimal("10.00"), now=NOW)
+    assert exc.value.code == "trigger.price_invalid"
 
 
 # --------------------------------------------------------------- 成交激活

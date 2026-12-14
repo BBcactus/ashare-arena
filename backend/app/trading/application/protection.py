@@ -21,12 +21,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID, uuid4
 
 from app.shared.kernel.errors import InvalidArgument, NotFound
-from app.shared.kernel.trading_rules import Side, round_price
+from app.shared.kernel.trading_rules import CENT, Side, round_price
 from app.trading.domain.models import Order, OrderStatus, Position
 from app.trading.domain.ports import TradingRepository
 from app.trading.domain.trigger import (
@@ -54,6 +54,11 @@ _ALLOWED_ACTIONS = {"far_limit", "opposite_best", "own_best", "limit"}
 #: 引擎扫描时可评估的状态。
 EVALUABLE = (TriggerStatus.ARMED,)
 
+#: 保护价格上限。**这是防溢出/防误输入的天花板，不是业务规则**：
+#: 触发单把价格存进 jsonb，超过这个量级一定是单位/小数点写错（如把万元当元）。
+#: 下限是分（`CENT`），同时保证量化后的值不会退化成 0.00 让止损永不命中。
+MAX_PROTECT_PRICE = Decimal(1000000)
+
 
 def _dec(value: Any, *, field: str) -> Decimal:
     try:
@@ -63,6 +68,41 @@ def _dec(value: Any, *, field: str) -> Decimal:
     if not parsed.is_finite():
         raise InvalidArgument(f"{field} 不是合法数字", code="trigger.price_invalid")
     return parsed
+
+
+def _price(value: Any, *, field: str) -> Decimal:
+    """解析保护价并量化到分；拒绝越界或不足一分精度的输入。
+
+    `round_price` 在默认 28 位精度下对 `1e100` 这类值会抛 `InvalidOperation`，
+    以前它从 `build_protection_triggers` 漏出去变成 500（父单已入队、资金已冻结，
+    回滚后才报错）；`1e-100` 则被静默量化成 `0.00`，触发单变成「price lte 0.00」
+    永不命中——等于没有止损。两者都必须在持久化之前转成领域错误。
+
+    价格必须是分的整数倍（允许 `"10.500"` 这类尾零，`Decimal` 数值相等），
+    区间 `CENT..MAX_PROTECT_PRICE`。返回量化后的值，后续相对比较都用它。
+    """
+    parsed = _dec(value, field=field)
+    try:
+        rounded = round_price(parsed)
+    except (InvalidOperation, ArithmeticError, ValueError) as exc:
+        raise InvalidArgument(
+            f"{field} 超出可表示范围",
+            code="trigger.price_invalid",
+            detail={"field": field, "value": str(value)},
+        ) from exc
+    if rounded != parsed:
+        raise InvalidArgument(
+            f"{field} 价格必须是 0.01 的整数倍（最多两位小数）",
+            code="trigger.price_invalid",
+            detail={"field": field, "value": str(value)},
+        )
+    if rounded < CENT or rounded > MAX_PROTECT_PRICE:
+        raise InvalidArgument(
+            f"{field} 必须在 {CENT}–{MAX_PROTECT_PRICE} 之间",
+            code="trigger.price_invalid",
+            detail={"field": field, "value": str(value)},
+        )
+    return rounded
 
 
 def _spec_for(level: Decimal | None, pct: Decimal | None, *, op: str) -> TriggerSpec:
@@ -129,8 +169,9 @@ def validate_protect(
 ) -> ProtectSpec:
     """校验 protect 参数（纯函数，不落库；错误码与 `bind_protection` 同源）。
 
-    只接受买单；价格/百分比每腿二选一；止损必须低于现价、止盈必须高于现价
-    （§5.2）。
+    只接受买单；价格/百分比每腿二选一；价格必须是分的整数倍且在
+    `CENT..MAX_PROTECT_PRICE` 内，相对比较（止损低于现价 / 止盈高于现价，§5.2）
+    也用**量化后的值**。
     """
     if current_price is None or current_price <= 0:
         # 没现价就没法判「止损低于现价 / 止盈高于现价」，宁可拒单也不绑一个错价
@@ -166,9 +207,7 @@ def validate_protect(
     stop_level: Decimal | None = None
     stop_ratio: Decimal | None = None
     if stop_price is not None:
-        stop_level = _dec(stop_price, field="stop_loss_price")
-        if stop_level <= 0:
-            raise InvalidArgument("止损价必须为正", code="trigger.price_invalid")
+        stop_level = _price(stop_price, field="stop_loss_price")
         if stop_level >= current_price:
             raise InvalidArgument(
                 f"止损价 {stop_level} 必须低于当前价 {current_price}",
@@ -186,9 +225,7 @@ def validate_protect(
     take_level: Decimal | None = None
     take_ratio: Decimal | None = None
     if take_price is not None:
-        take_level = _dec(take_price, field="take_profit_price")
-        if take_level <= 0:
-            raise InvalidArgument("止盈价必须为正", code="trigger.price_invalid")
+        take_level = _price(take_price, field="take_profit_price")
         if take_level <= current_price:
             raise InvalidArgument(
                 f"止盈价 {take_level} 必须高于当前价 {current_price}",

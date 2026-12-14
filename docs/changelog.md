@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-13
+updated: 2026-12-14
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,16 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：protect 价格量级与精度校验（roadmap #20⑤，2026-12-14）
+
+- **缺陷（先复现）**：`validate_protect` 只校验「能解析 + 有限」，不校验量级与精度。① `take_profit_price=1e100` 校验通过，`build_protection_triggers` 里 `round_price` 在默认 28 位精度下抛 `decimal.InvalidOperation`；此时父单已 `add_order`、资金已冻结，异常又不是 `DomainError`，事务回滚后接口 **500**，连 `order_rejected` 事件都没有。② `stop_loss_price=1e-100`：`_dec` 通过（>0）、`_spec_for` 量化成 `0.00`，触发单成 `price lte 0.00`，**永不命中 = 没有止损**。③ `take_profit_price=10.004`（现价 10.00）：未量化值通过「>现价」，落库被舍成 `10.00`，触发条件退化成「≥ 现价」。
+- **修法**：`validate_protect` 新增 `_price(value, field)`：`_dec` 之后 `round_price` 包 `InvalidOperation / ArithmeticError / ValueError` → `trigger.price_invalid`（「超出可表示范围」）；`rounded != parsed` 拒绝非 `0.01` 整数倍（尾零 `"10.500"` 数值相等，放行）；`rounded < CENT` 或 `> MAX_PROTECT_PRICE = Decimal(1000000)` 拒绝。`ProtectSpec.stop_level/take_level` 存量化后的值，止损/止盈的相对比较也改用**量化值**；`_spec_for` 的 `round_price` 幂等，口径未动。错误 `detail` 只带 `{field, value}`，不回显现价等其它输入。
+- **行为变化（收紧）**：三位小数从「静默四舍五入落库」改为 422 `trigger.price_invalid`；`1e100` 从 500 改为 4xx `trigger.price_invalid`（`InvalidArgument.http_status = 422`）；`1e-100` 从「绑一个 0.00 止损」改为拒单。合法输入（整数、两位小数、尾零、pct 两腿各自规则、stop < current / take > current）行为与落库数值一字不变。
+- **红→绿**：`tests/test_protection.py` 新增 13 条（非分/越界价格、`1e100` 显式断言不是 `InvalidOperation`、上限 `1000000`、下限 `0.01`、尾零与整数、相对校验在量化后）；`tests/test_trading_order_atomicity_db.py` 新增 2 条真库 `place_order` 用例（`1e100` / `1e-100` → 拒单，无订单/冻结/触发单，拒单事件 `trigger.price_invalid`）。改前新用例首轮 **7 failed / 30 passed**，改后两文件 **51 passed**；两文件收集数 **36 → 51（净增 15）**。
+- **门禁**（临时库 `ashare_arena_protect_20261214_1797218584`，`alembic upgrade head` 后 126 张表 / `20261289_board_rank_stale_codes`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `python -m pytest -q` **6671 passed / 70 skipped / 0 failed（330.33s）**，收集数 6741 = 6671 + 70，对比基线 develop 6656 + 70 恰为本片净增 15；`ruff check app tests` All checks passed；`mypy app` **543**，与 `origin/develop` 的 543 条错误集合 `comm` 双向 diff **为空**（无新增无消失）；`python scripts/check_docs.py` 0 error 0 warning；`check-layering.py` `0 个新增违规, 4 个存量`；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（**无新迁移**）；`check-migration.py` 137 个迁移 / 0 新增 / 1 存量；`check_changelog_monotonic` 通过。
+- **文档**：`trading-engine.md` §4.1 触发引擎补「绑定校验」一条（价格网格、区间、相对比较用量化值）；`design/execution-chain.md` §5.2 字段规则表改成 `0.01–1000000` 且明确三位小数不再被舍入；`api-reference.md`「服务端保护单」补价格区间/精度与收紧说明；`roadmap.md` #20 残余⑤ 标已落地并附 PR。
+- **未做（如实登记）**：`_action_for` 的 `limit.price` 仍只有「正数 + `round_price`」，极端值同样可能抛 `InvalidOperation`（本片按范围只动 stop/take 价格，未顺手改；下一片可复用 `_price` 收口）；未跑前端与真实行情冒烟（本片无前端改动）。
 
 ### ✅ 已落地：分层门禁在 develop 归零——五处跨域 application→infrastructure 改向（Orca 跟踪项 112，2026-12-13）
 

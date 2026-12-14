@@ -295,6 +295,38 @@ async def test_rejected_protect_validation_leaves_no_order_and_no_freeze() -> No
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
 
 
+@pytest.mark.parametrize(
+    "protect",
+    [
+        # 1e100：旧实现在 build_protection_triggers 里抛 decimal.InvalidOperation → 500
+        {"take_profit_price": "1e100"},
+        # 1e-100：旧实现静默量化成 0.00，触发单永不命中 = 没有止损
+        {"stop_loss_price": "1e-100"},
+    ],
+)
+async def test_extreme_protect_price_rejected_before_persistence(protect) -> None:
+    """量级/精度非法的 protect 价格 → `trigger.price_invalid`，且无订单/冻结/触发单。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        with pytest.raises(InvalidArgument) as exc:
+            await _place(principal_id, protect=protect)
+        assert exc.value.code == "trigger.price_invalid"
+
+        snap = await _snapshot(account_id)
+        assert snap["orders"] == []
+        assert snap["triggers"] == []
+        assert snap["trades"] == []
+        assert snap["frozen_cash"] == Decimal("0.00")
+        assert snap["cash"] == Decimal("100000.00")
+        assert [e.payload["reason_code"] for e in snap["rejected"]] == [
+            "trigger.price_invalid"
+        ]
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
 async def test_disabled_protection_rejects_before_persistence() -> None:
     """`protection_enabled=false` 带 protect → 无订单行、无冻结，拒单事件照发。"""
     principal_id = uuid.uuid4()

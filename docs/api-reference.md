@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-12
+updated: 2026-12-14
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -712,7 +712,7 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 `POST /order` 的 `protect` 只对 **BUY** 生效（卖单绑定 → 400 `trigger.protect_requires_buy`），
 意图是「这笔买入成交后，服务端在条件满足时一定发一张卖单」，不依赖 agent 唤醒。字段规则：
 
-- 每腿给价格或比例，二选一：`stop_loss_price` / `stop_loss_pct`（负）、`take_profit_price` / `take_profit_pct`（正，|pct| ≤ 100）；止损价必须 < 当前行情价、止盈价必须 > 当前行情价，否则 `trigger.price_invalid`；一腿都不给 → `trigger.protect_empty`。
+- 每腿给价格或比例，二选一：`stop_loss_price` / `stop_loss_pct`（负）、`take_profit_price` / `take_profit_pct`（正，|pct| ≤ 100）。绝对价格必须是 `0.01` 的整数倍，且在 `0.01–1000000` 之间（`1e100`、`1e-100`、`10.004` 这类一律 422 `trigger.price_invalid`，`detail` 带 `field` 与原值）；**这是收紧**：2026-12-14 之前三位小数被静默四舍五入落库、`1e100` 会在持久化后抛 `InvalidOperation` 变 500、`1e-100` 会被舍成 `0.00` 让止损永不命中。相对校验用**量化到分后的价格**：止损价必须 < 当前行情价、止盈价必须 > 当前行情价，否则 `trigger.price_invalid`；一腿都不给 → `trigger.protect_empty`。
 - `qty` 默认 = 本单数量，`0 < qty ≤ qty`，否则 `trigger.invalid_qty`；两腿共用同一份预留（OCO 不叠加）。
 - `stop_action` / `take_action` 默认：止损 `{"type": "far_limit"}`（卖价取 `effective_band().effective_lo`，**创业板/科创板是笼子下沿，不是跌停价**）、止盈 `{"type": "opposite_best", "buffer_bps": "0"}`（卖价取买一）；也给 `limit`（必须带 `price`）与 `own_best`。
 - 比例价在**买入成交激活时**按 `position.cost_price` 解析成绝对价并落库，之后只有加仓改成本才重算，不随行情漂移。
