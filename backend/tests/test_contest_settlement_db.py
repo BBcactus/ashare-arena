@@ -174,14 +174,15 @@ async def _set_contest_cash(
 async def _settle(contest_id: int, *, repo_factory=None) -> dict:
     async with session_scope() as session:
         repo = (repo_factory or SqlContestRepository)(session)
-        # 本文件的结算日恒为「昨天」（`_end_contest`），假日历把这一天视为交易日：
-        # 既有用例都在断言「冻结快照覆盖 end_date」，末日缺失的语义另见
-        # `test_contest_final_day_guard_db.py`。
+        # 本文件的结算日恒为「昨天」（`_end_contest`）；并发用例会把结算时钟拨到
+        # 「跨日后」，届时 end_date=真实的今天也要在日历覆盖内。把今天与昨天都给出来：
+        # 末日缺失的语义另见 `test_contest_final_day_guard_db.py`。
+        today = now_cn().date()
         return await SettleContest(
             repo,
             SqlAgentDirectory(),
             _trading(),
-            FakeCalendarPort([now_cn().date() - timedelta(days=1)]),
+            FakeCalendarPort([today - timedelta(days=1), today]),
         ).execute(contest_id=contest_id)
 
 

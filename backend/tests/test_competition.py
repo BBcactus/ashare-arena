@@ -59,7 +59,7 @@ from app.competition.domain.ports import (
 from app.competition.domain.subscription import CONTEST_SUBSCRIPTION_EVENTS
 from app.competition.domain.visibility import contest_visibility
 from app.shared.events.domain.models import NewEvent
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import BadRequest, Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ, now_cn
 from tests.calendar_fixtures import FakeCalendarPort
 
@@ -1172,8 +1172,8 @@ class _LeakySnapshotRepo(FakeContestRepo):
         return latest
 
 
-async def test_settle_rejects_final_date_after_expected_with_note() -> None:
-    """final_date 晚于交易日历给出的末日（理论不可达）→ 同码拒绝并在 detail 说明方向。"""
+async def test_settle_rejects_snapshot_after_expected_trade_day() -> None:
+    """final_date 晚于交易日历给出的末日（非交易日快照/数据异常）→ 独立码拒绝。"""
     repo = _LeakySnapshotRepo()
     trading = FakeTrading()
     created = await _make_contest(repo, entry_fee=Decimal("0.00"))
@@ -1190,13 +1190,149 @@ async def test_settle_rejects_final_date_after_expected_with_note() -> None:
             repo, FakeDirectory(), trading, FakeCalendarPort([end])
         ).execute(contest_id=cid)
 
-    assert caught.value.code == "settlement.final_day_snapshot_missing"
+    assert caught.value.code == "settlement.calendar_behind_end_date"
     detail = caught.value.detail
-    assert detail["note"] == "final_date_after_expected_trade_date"
     assert detail["expected_trade_date"] == end.isoformat()
     assert detail["final_date"] == (end + timedelta(days=1)).isoformat()
+    # entries 统一为「在册合格报名中最新快照日 != expected 的人数」。
+    assert detail["entries"] == 1
     assert repo.contests[cid].settled_at is None
     assert trading.credited == []
+
+
+async def test_settle_missing_final_day_logs_context(caplog) -> None:
+    """硬拒时结构化告警带 contest/end/expected/final/entries（评审 F7）。"""
+    import logging
+
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    end = _today_cn() - timedelta(days=1)
+    stale = end - timedelta(days=1)
+    repo.contests[cid].end_date = end
+    _seed_frozen_rank(repo, cid, 1, trade_date=stale, return_pct="0.1", rank=1)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="app.competition.application.contests"),
+        pytest.raises(Conflict),
+    ):
+        await SettleContest(
+            repo, FakeDirectory(), trading, FakeCalendarPort([stale, end])
+        ).execute(contest_id=cid)
+
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "结算末日快照缺失" in text
+    assert f"contest={cid}" in text
+    assert f"expected={end}" in text
+    assert f"final={stale}" in text
+    assert "entries=1" in text
+
+
+async def test_settle_waives_stale_final_day_with_reason() -> None:
+    """管理员显式豁免：按旧日正常发奖/收口，回执/事件都带 reason（F8）。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
+    end = _today_cn() - timedelta(days=1)
+    stale = end - timedelta(days=1)
+    repo.contests[cid].end_date = end
+    repo.contests[cid].prize_pool = Decimal("1000.00")
+    _seed_frozen_rank(repo, cid, 1, trade_date=stale, return_pct="0.2", rank=1)
+    _seed_frozen_rank(repo, cid, 2, trade_date=stale, return_pct="0.1", rank=2)
+
+    receipt = await SettleContest(
+        repo, FakeDirectory(), trading, FakeCalendarPort([stale, end])
+    ).execute(
+        contest_id=cid,
+        accept_stale_final_day=True,
+        reason="运营确认末日快照缺失",
+    )
+
+    assert receipt["already_settled"] is False
+    assert "settlement.final_day_waived" in receipt["gaps"]
+    assert "settlement.final_day_snapshot_missing" not in receipt["gaps"]
+    assert receipt["final_day_waived"] == "运营确认末日快照缺失"
+    assert repo.contests[cid].settled_at is not None
+    assert [item["agent_id"] for item in receipt["paid"]] == [1, 2]
+    finished = next(e for e in repo.emitted if e.type == "contest.finished")
+    assert finished.payload["final_day_waived"] == "运营确认末日快照缺失"
+
+
+async def test_settle_waiver_requires_reason() -> None:
+    """缺 reason / 不足 4 字符 → 400，且不写任何结算事实（F8）。"""
+    repo = FakeContestRepo()
+    with pytest.raises(BadRequest) as caught:
+        await SettleContest(
+            repo, FakeDirectory(), FakeTrading(), FakeCalendarPort()
+        ).execute(contest_id=999, accept_stale_final_day=True, reason="  短 ")
+    assert caught.value.code == "settlement.waiver_reason_required"
+    assert caught.value.http_status == 400
+
+
+async def test_settle_waiver_not_applied_when_final_day_present() -> None:
+    """`final_date >= expected`：传了豁免参数也不产生 waiver gap（F8）。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    end = _today_cn() - timedelta(days=1)
+    repo.contests[cid].end_date = end
+    _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.1", rank=1)
+
+    receipt = await SettleContest(
+        repo, FakeDirectory(), trading, FakeCalendarPort([end])
+    ).execute(
+        contest_id=cid,
+        accept_stale_final_day=True,
+        reason="这是一段合法理由",
+    )
+
+    assert "settlement.final_day_waived" not in receipt["gaps"]
+    assert "final_day_waived" not in receipt
+    assert repo.contests[cid].settled_at is not None
+
+
+async def test_update_contest_locks_end_date_after_settling() -> None:
+    """SETTLING 起禁止改 end_date（F6）；其他字段不受影响。"""
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)
+    cid = created["id"]
+    end = _today_cn() - timedelta(days=1)
+    repo.contests[cid].start_date = end - timedelta(days=10)
+    repo.contests[cid].end_date = end
+    repo.contests[cid].status = ContestStatus.SETTLING
+
+    with pytest.raises(InvalidArgument) as caught:
+        await UpdateContest(repo).execute(
+            contest_id=cid, end_date=end + timedelta(days=1)
+        )
+    assert caught.value.code == "contest.end_date_locked"
+    assert caught.value.detail["phase"] == "settling"
+    assert caught.value.detail["end_date"] == end.isoformat()
+    assert caught.value.detail["requested_end_date"] == (
+        end + timedelta(days=1)
+    ).isoformat()
+
+    renamed = await UpdateContest(repo).execute(contest_id=cid, name="改个名")
+    assert renamed["name"] == "改个名"
+    assert renamed["end_date"] == end.isoformat()
+
+
+async def test_update_contest_can_still_change_end_date_while_running() -> None:
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)
+    cid = created["id"]
+    new_end = _today_cn() + timedelta(days=40)
+
+    updated = await UpdateContest(repo).execute(contest_id=cid, end_date=new_end)
+
+    assert updated["end_date"] == new_end.isoformat()
 
 
 async def test_scan_marks_bust_and_emits_once() -> None:

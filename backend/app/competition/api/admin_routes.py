@@ -119,6 +119,14 @@ class TransitionBody(BaseModel):
     reason: str = ""
 
 
+class SettleBody(BaseModel):
+    """人工豁免赛末末日校验（F8）：仅管理员 settling 入口，MCP/agent 不暴露。"""
+
+    accept_stale_final_day: bool = False
+    # 只传 accept=True 时校验非空且 ≥4 字符；校验在用例层（统一 400 信封）。
+    reason: str = ""
+
+
 def _trading(request: Request) -> TradingAccountAdapter:
     return TradingAccountAdapter(settings, request.app.state.trading.market)
 
@@ -375,7 +383,14 @@ async def admin_cancel_contest(
 
 
 @router.post("/contests/{contest_id}/settle")
-async def admin_settle_contest(contest_id: int, request: Request, admin: AdminSettleDep):
+async def admin_settle_contest(
+    contest_id: int,
+    request: Request,
+    admin: AdminSettleDep,
+    body: SettleBody | None = None,
+):
+    accept_stale = bool(body and body.accept_stale_final_day)
+    waiver_reason = body.reason if body else ""
     async with session_scope() as session:
         result = await SettleContest(
             SqlContestRepository(session),
@@ -384,7 +399,11 @@ async def admin_settle_contest(contest_id: int, request: Request, admin: AdminSe
             # 赛末最后一个交易日校验：结算必须确认 end_date 前最后一个交易日已有冻结
             # 快照（fail closed），日历来自 marketdata 只读 port。
             request.app.state.marketdata.calendar,
-        ).execute(contest_id=contest_id)
+        ).execute(
+            contest_id=contest_id,
+            accept_stale_final_day=accept_stale,
+            reason=waiver_reason,
+        )
         await audit_record(
             session,
             AuditRecord(
@@ -394,7 +413,12 @@ async def admin_settle_contest(contest_id: int, request: Request, admin: AdminSe
                 subject_type="contest",
                 subject_id=str(contest_id),
                 result="success",
-                detail={"paid": result["paid"], "eliminated": result["eliminated"]},
+                detail={
+                    "paid": result["paid"],
+                    "eliminated": result["eliminated"],
+                    # 人工豁免（F8）必须可审计：谁、以什么理由放行了旧日发奖。
+                    "final_day_waived": result.get("final_day_waived"),
+                },
             ),
         )
         await session.commit()

@@ -26,6 +26,12 @@ from sqlalchemy import text
 from app.competition.application.contests import SettleContest
 from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.marketdata.domain.trading_days import (
+    is_trading_day as offline_is_trading_day,
+)
+from app.marketdata.domain.trading_days import (
+    previous_trading_day,
+)
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict
 from app.shared.kernel.time import now_cn
@@ -64,6 +70,14 @@ async def _set_end_date(contest_id: int, end: date) -> None:
             {"end": end, "cid": contest_id},
         )
         await session.commit()
+
+
+def _prev_non_trading_day(day: date) -> date:
+    """`day` 之前最近的休市日（周末/节假日，离线休市表可判定）。"""
+    cursor = day - timedelta(days=1)
+    while offline_is_trading_day(cursor):
+        cursor -= timedelta(days=1)
+    return cursor
 
 
 async def _seed_two_active(tag: str, *, prize_pool: str = "4000.00") -> tuple[int, list[dict]]:
@@ -166,8 +180,9 @@ async def test_settlement_accepts_snapshot_on_previous_trade_day_for_non_trading
     contest_id = 0
     try:
         contest_id, seeded = await _seed_two_active(tag)
-        end = now_cn().date() - timedelta(days=1)
-        expected = end - timedelta(days=1)  # 假日历里 end 不是交易日，expected 是之前最近交易日
+        # 真正落在周末/节假日的 end_date：expected 由离线休市表决定为之前最近交易日。
+        end = _prev_non_trading_day(now_cn().date())
+        expected = previous_trading_day(end)
         await _set_end_date(contest_id, end)
         for row in seeded:
             await _write_snapshot(
@@ -196,9 +211,9 @@ async def test_settlement_refuses_only_earlier_snapshot_for_non_trading_end() ->
     contest_id = 0
     try:
         contest_id, seeded = await _seed_two_active(tag)
-        end = now_cn().date() - timedelta(days=1)
-        expected = end - timedelta(days=1)
-        stale_day = expected - timedelta(days=1)
+        end = _prev_non_trading_day(now_cn().date())
+        expected = previous_trading_day(end)
+        stale_day = previous_trading_day(expected)
         await _set_end_date(contest_id, end)
         for row in seeded:
             await _write_snapshot(

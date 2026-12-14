@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable
 from datetime import date
 
@@ -41,3 +42,24 @@ class UnavailableCalendarPort:
 
     async def refresh(self) -> TradingCalendar:
         raise RuntimeError(self._message)
+
+
+class BlockingCalendarPort:
+    """`get_calendar()` 先发 started、再等 release —— 用于证明日历 IO 在赛事行锁之外。
+
+    结算任务进入日历取数时 `started` 置位；测试另一条连接对赛事行
+    `SELECT ... FOR UPDATE NOWAIT` 能拿到锁，即说明 `FOR UPDATE` 尚未持有。
+    """
+
+    def __init__(self, days: Iterable[date]) -> None:
+        self._calendar = TradingCalendar.from_dates(days)
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def get_calendar(self) -> TradingCalendar:
+        self.started.set()
+        await self.release.wait()
+        return self._calendar
+
+    async def refresh(self) -> TradingCalendar:
+        return self._calendar

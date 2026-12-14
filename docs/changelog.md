@@ -11,6 +11,24 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：结算末日校验评审修复轮（PR #318 / roadmap #21，2026-12-14）
+
+- **来源**：PR #318 的两路评审（correctness + adversarial）。F1–F9 全修，F10 登记结论。**不改名次/奖金/爆仓算法，不新增迁移**；PR 保持同一分支同一 draft。
+- **F1 覆盖性 fail closed**：`_load_calendar` 先要求历史交易日 `end_date` 真被日历覆盖；缺口先 `refresh()` 一次，仍不覆盖 → `409 settlement.calendar_not_covering_end_date`（`detail` 带 `calendar_last/reason`），**绝不把 expected 静默降成 `days[-1]`**。只有离线节假日表确认为非交易日的 `end_date` 才允许 `latest_on_or_before`，且结果必须在覆盖区间内；`end_date` 早于日历起点改用本码 + `reason=end_date_before_calendar_start`，不再误报 `calendar_unavailable`。
+- **F2 崩溃重放与日历解耦**：`only_archived_entries` 重放**绝不因日历失败 409**；日历可用时按实际结果把 `final_day_snapshot_missing` / `calendar_behind_end_date` 追加进 `gaps`，不可用时追加 `calendar_unavailable` gap + 告警后照常收口、写 `settled_at`，幂等语义不变。
+- **F3 全员淘汰/完赛收口**：15:10 作业只给 ACTIVE 写快照，全员在末日前淘汰时结构上无末日快照。现在只有存在可发奖 ACTIVE 报名才走硬校验；全部 `eliminated`/`finished`（含「部分归档 + 其余全淘汰」混合形态）→ 照常结算，记 gap `settlement.no_active_entries_final_day` + 结构化告警，不再永久 409。
+- **F4 独立错误码与统一计数**：`final_date > expected` 拆出 `409 settlement.calendar_behind_end_date`；`detail.entries` 统一为「最新快照日 ≠ expected 的合格报名数」。
+- **F5 日历 IO 移出赛事行锁**：无锁预读 `end_date` → 取/刷新日历 → `SELECT ... FOR UPDATE` 领取并复核 `end_date` 未变；变了重算一次（仍不覆盖按 F1 fail closed）。钱路径仍是同一事务。真库探针在日历 `get_calendar()` 阻塞期间用另一连接 `FOR UPDATE NOWAIT` 成功拿到赛事行，证明锁未持有。
+- **F6 `end_date` 终态锁**：`UpdateContest` 在 SETTLING / FINISHED / ARCHIVED 阶段拒绝修改 `end_date`（422 `contest.end_date_locked`，`detail` 带当前 phase 与两个日期），其余字段照常；防止把赛期改到「有快照的一天」绕过末日校验。
+- **F7 结构化告警**：硬拒路径与重放路径的 `logger.warning` 均带 `contest_id/end_date/expected/final_date/entries`（重放侧带 `code/reason`），caplog 用例钉住。
+- **F8 管理员人工豁免**：结算路由可选 `{accept_stale_final_day: true, reason}`（reason ≥4 字符）。仅在 `final_date < expected` 或「有可发奖 ACTIVE 但无任何合格快照」时生效：正常发奖/收口，`gaps` 记 `settlement.final_day_waived`，回执与 `contest.finished` 事件携带 reason，审计 `admin.contest.settle.detail.final_day_waived` 留痕；reason 缺失/过短 400 `settlement.waiver_reason_required`；`final_date >= expected` 传参不产生豁免；MCP/agent 不暴露。跨日漏采没有自动补采，这就是人工出口。
+- **F9 测试**：新增真库 `tests/test_contest_final_day_guard_fixes_db.py`（8 条，含用真实 `EastmoneyCalendarAdapter` + fake kline 构造 `TradingCalendar` 的覆盖性用例、日历滞后、重放三形态、全员淘汰、混合形态、行锁探针）与路由级 `tests/test_contest_final_day_guard_routes_db.py`（4 条，打真实 `/api/v1/admin/contests/{id}/settle`，断言统一 409/400 envelope 与审计）；`test_competition.py` 增 F4/F6/F7/F8 的 Fake 用例。原 7 条 guard 用例保留并全绿。
+- **F10 结论（不做）**：同日重跑已覆盖 RUNNING 形态；跨日自动回补会让结算写入过期价格，风险大于收益。**跨日无自动补采**，出口是「`task_run` 告警 + 人工补采」或 F8 豁免，已写进 `contest-config.md` 与 roadmap #21 残余②。
+- **红→绿 / 变异**：修复前新真库模块在 HEAD 上 **9 failed**（F5 失败原文含 `could not obtain lock ... FOR UPDATE NOWAIT`，证明日历 IO 原在锁内）；逐项把修复回退后跑定向用例：F1 **3 failed**、F2 **2 failed**、F3 **2 failed**、F4 **1 failed**、F5 **1 failed**、F6 **1 failed**、F8 **2 failed**、F7 **1 failed**，全部恢复后相关 competition/settlement 套件 **187 passed**。
+- **门禁**：全量 `python -m pytest -q` **6683 passed / 70 skipped / 0 failed（311.95s）**——临时库全新 `alembic upgrade head`、`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、结束 DROP、去代理（首次全量与机器上另一套并发 pytest 撞车，`test_listener_posix_supervisor` 1 红；该文件隔离复跑 18 passed，重建库后全量重跑即上述绿数，确认是并发环境干扰、与本片无关）。`ruff check app tests` All checks passed；`mypy app` **543 errors / 575 source files**，与基线 `1ea25ead` 的 543 条错误集合**逐行 diff 0 新增 / 0 消失**；`python scripts/check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（无新迁移）；`check-migration.py` 0 新增 / 1 存量；`check-layering.py` `0 个新增违规, 4 个存量`、退出码 0；`check_listener_version_bump --base origin/develop` OK（未动 listener 包）；`--collect-only` 与基线 `1ea25ead` 对拍：函数级 5591 → 5609，**无既有用例丢失**（唯一 base-only 是上一轮的 `test_settle_rejects_final_date_after_expected_with_note`，按 F4 重命名为 `test_settle_rejects_snapshot_after_expected_trade_day`），净增 18 个测试函数。
+- **文档同步**：`contest-config.md` 结算章重写末日校验（覆盖性 / 三个 409 / 无 ACTIVE 收口 / 重放解耦 / 锁外取数 / 豁免 / 无自动回补）、补 F6；`api-reference.md` 错误码表新增 4 码与 2 个 gap、settle 端点行补请求体与新码、PATCH 赛事行补 `end_date_locked`；`roadmap.md` #21 追加修复轮七条并改写残余②为「跨日无自动补采，走人工豁免」。
+- **残余（如实登记）**：① 非交易日的 `end_date` 只要求 `latest_on_or_before` 结果在日历覆盖内；若日历末端远早于该日，expected 可能落在更早日期（F1 口径允许，未再收紧）；② 全员淘汰且**完全没有任何快照**时 `final_date is None`，不进入 F3 gap 分支（只收口账户）；③ 在册选手自身 stale、同场其他状态报名有 expected 快照时仍只记 `agent:*.snapshot.stale` gap（roadmap #21 残余③，需另定口径）。
+
 ### ✅ 已落地：结算校验赛末最后一个交易日的冻结快照（Orca 跟踪项 114 / roadmap #21，2026-12-14）
 
 - **背景（钱路径缺口）**：结算只读 `leaderboard_snapshot` 里 `trade_date <= end_date` 的最后一条快照。15:10 收盘作业漏掉 `end_date` 前最后一个交易日、但更早有快照时，旧实现按更早的冻结日**静默发奖**——名次与奖金双偏、接口仍是 200；`final_date` 由合格报名的快照取 max，归档者更晚的快照被排除后同样按旧日结算。roadmap #21 登记为「不校验赛末最后一个交易日」。
