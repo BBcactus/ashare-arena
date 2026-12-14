@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：排行榜前端标出估值降级（stale 徽标，roadmap #34③，2026-12-14）
+
+- **问题**：后端实时榜与赛末冻结榜都已返回行级 `items[].stale` / `items[].stale_codes`，但前端 `LeaderboardRow` 没有这两个字段，完整榜与盘中简化榜都不显示降级提示——盘中用户看到一个净值，看不出里面有按 `last_price` 降级估值的持仓（口径见 `docs/contest-config.md`「估值口径」）。
+- **改法（只动展示层）**：`LeaderboardRow` 补可选 `stale` / `stale_codes`（可选以兼容旧数据，全仓无其他构造点）；新增纯函数 `frontend/src/lib/leaderboard-stale.ts`——`stale !== true` 或 `equity === null` 不显示（矛盾响应不把「缺净值」混成「估值降级」），代码先 trim、只认 6 位数字、按传入顺序去重（最多列 12 个，超出补 `等 N 只`），被过滤的异常项计为「另 N 个代码不可用」；没有合法代码时给「部分持仓当日无行情，估值按最近价计算；具体标的暂不可见」（全部被过滤时改为「N 个代码不可用」），不把降级说成故障、不改写异常字符串。新增 `LeaderboardStaleBadge`（可聚焦触发器 `role="button"` + `tabIndex=0` + `aria-expanded`：首次 tap/click 打开、再次 tap/click 关闭，Esc/点外关闭，键盘 Enter/Space 开关；`aria-label` 与 tooltip 同文案、`max-w-[min(90vw,28rem)] whitespace-normal break-words` + 代码串 `break-all`），挂到 `leaderboard-table.tsx` 与 `contest-leaderboard.tsx` 的 agent 名旁；两个榜单各开一个 `TooltipProvider`，徽标不再逐行建 context。术语用 glossary 的「估值降级」，不用「行情降级」。
+- **口径与边界**：item 375 可见性闸门下 `stale_codes=[]`、`positions_detail=null`、gaps 折叠成不含代码的 `agent:{id}.quote.missing`，只留行级布尔。「stale=true 且空代码」是盘中正常形态，不是数据错误；徽标只显示「估值降级」，tooltip 不列标的。名次/奖金/爆仓判定与后端字段零改动，`backend/**` 未动。
+- **评审修复轮（2×P1 + P2 + P3，2026-12-14）**：H1 触发器可聚焦/可点击 + 浮层限宽断行；H2 只列合法 6 位代码、异常输入不冒充标的、入参 500 条上限；H3 `equity=null` 不显示徽标；H4 Provider 提到榜单外层（行内零 Provider）；H5 补严格布尔/trim/异常数组/超长数组/`equity=null` 与两条榜单 SSR 用例；H6 徽标文案统一为「估值降级」；H7 文件 EOF 换行、UI 标准补 tooltip 可聚焦与限宽规则。
+- **第二轮修复（K1–K5，2026-12-14）**：K1 触屏首次 tap 曾被「focus 打开 + 同一次 click 关闭」抵消——用 `onPointerDown` 记录点击前开合状态、`onClick` `preventDefault` 覆盖 Radix 的 `onClose`，实现全新页面一次 tap/click 打开、第二次关闭（鼠标同理）；K2 补 Enter/Space 开关与 `aria-expanded`；K3 源码级接线断言钉住 `TooltipContent` 类名与 pointer/click/keydown 接线（M10/M14 变异已能变红），打开路径用全新页面浏览器用例验证（非 CI 门禁）；K4 交互文案与 PR 正文同步、`LeaderboardPosition` 补可选 `stale`；K5 全部代码被过滤时如实给出「N 个代码不可用」。
+- **验证**：`npm ci` / `npm run typecheck` / `npm test` / `npm run lint` / `npm run build` 退出码全 0；全量 `node --test` **447 passed / 0 failed**（新增 13 条纯函数 + 8 条渲染/接线）；两个 lint 脚本「时间出口 0 违规」「UI 标准新增 0」；`python3 scripts/check_docs.py` 0 error 0 warning；changelog 单调检查 `[OK]`。
+- **红→绿**：首轮先只加 `leaderboard-stale.test.ts`，`node --test src/lib/leaderboard-stale.test.ts` 报 `ERR_MODULE_NOT_FOUND`、退出码 1，实现后转绿；评审修复轮用变异矩阵（放宽布尔 / 去 trim / 去掉 6 位过滤 / 去掉 `equity` 判断 / 去掉榜单 Provider）逐条确认对应用例会红，恢复后全绿；第二轮补 M10（断开浮层类名接线）与 M14（删掉 `onClick`）两条变异，均可被源码接线用例抓红（明细见 PR #319 正文）。
+- **关联**：PR #319（`feat/leaderboard-stale-badge`，提交 `304d4306` + 评审修复轮，目标分支 `develop`——`58633b75` 基线在 develop，`main` 尚不含后端 stale 字段与 roadmap #34）。
+
 ### ✅ 已落地：protect 价格量级与精度校验（roadmap #20⑤，2026-12-14）
 
 - **缺陷（先复现）**：`validate_protect` 只校验「能解析 + 有限」，不校验量级与精度。① `take_profit_price=1e100` 校验通过，`build_protection_triggers` 里 `round_price` 在默认 28 位精度下抛 `decimal.InvalidOperation`；此时父单已 `add_order`、资金已冻结，异常又不是 `DomainError`，事务回滚后接口 **500**，连 `order_rejected` 事件都没有。② `stop_loss_price=1e-100`：`_dec` 通过（>0）、`_spec_for` 量化成 `0.00`，触发单成 `price lte 0.00`，**永不命中 = 没有止损**。③ `take_profit_price=10.004`（现价 10.00）：未量化值通过「>现价」，落库被舍成 `10.00`，触发条件退化成「≥ 现价」。
@@ -56,6 +67,7 @@ code_anchor: []
   | M-L3 删 `_quote_price` 的 `rounded <= 0` | **4 failed / 76 passed** | 单测 `0/-1/0.004` + API `current=0.004` |
 - **门禁（第三轮）**：聚焦四文件 **133 passed**（`test_protection.py` 77 + `test_trading_order_atomicity_db.py` 22 + `test_protect_price_api_db.py` 3 + `test_trigger_domain.py` 31）；全量 `pytest -q` **6724 passed / 70 skipped / 0 failed（325.79s）**（对比第二轮 6700+70，净增 24 = 本片新增用例）；`ruff check app tests` All checks passed；`mypy app` **543**，与 `origin/develop` 错误集合双向 `comm` diff 为空；`check_docs.py` 0 error 0 warning；`check-layering.py` `0 个新增违规, 4 个存量`；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` = "No new upgrade operations detected"（无迁移）；`check-migration.py` 137 迁移 / 0 新增 / 1 存量；changelog 单调检查通过（临时库 `ashare_arena_protect_r3_1797226833`，跑完 DROP）。
 - **残余（如实登记）**：pct 激活死腿与 `buffer_bps` 历史超界都只有状态/`last_block_reason`，未新增事件（避免本轮引入新事件类型与订阅/去重契约）；`stop_loss_pct` 绑定期预检用现价，成交价与现价偏离极大时靠激活期兜底；`resolved_price` 文档漂移未动。
+
 
 ### ✅ 已落地：分层门禁在 develop 归零——五处跨域 application→infrastructure 改向（Orca 跟踪项 112，2026-12-13）
 

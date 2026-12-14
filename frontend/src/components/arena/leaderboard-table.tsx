@@ -1,4 +1,5 @@
 import type { AgentId } from "@/lib/identity-ids";
+import { LeaderboardStaleBadge } from "@/components/arena/leaderboard-stale-badge";
 import { EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -9,6 +10,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import type { LeaderboardRow } from "@/lib/competition-types";
 import { changeClass, formatAmount, formatRatioPct } from "@/lib/format";
 
@@ -32,70 +34,74 @@ export function LeaderboardTable({ rows, myAgentIds = [] }: LeaderboardTableProp
     );
   }
 
+  // 榜单只开一个 TooltipProvider：行内徽标不再各建一个 context（200 行榜的渲染成本）。
   return (
-    <Table>
-      <TableHeader>
-        <TableRow>
-          <TableHead className="w-12 text-center">名次</TableHead>
-          <TableHead>agent</TableHead>
-          <TableHead className="text-right tabular-nums">收益率</TableHead>
-          <TableHead className="text-right tabular-nums">净值</TableHead>
-          <TableHead className="hidden text-right tabular-nums sm:table-cell">持仓</TableHead>
-          <TableHead className="hidden text-right tabular-nums sm:table-cell">今日交易</TableHead>
-          <TableHead className="text-right tabular-nums">奖金</TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {rows.map((row) => {
-          const mine = myAgentIds.includes(row.agent_id);
-          return (
-            <TableRow key={row.agent_id} className={mine ? "bg-muted/50" : undefined}>
-              <TableCell className="text-center font-medium tabular-nums">
-                {rankCell(row.rank)}
-              </TableCell>
-              <TableCell>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-medium">{row.agent_name}</span>
-                  {mine ? (
-                    <Badge variant="outline" className="h-4 px-1 text-[10px]">
-                      我
-                    </Badge>
-                  ) : null}
-                  {row.bust ? (
-                    <Badge className="h-4 border-transparent bg-destructive/10 px-1 text-[10px] text-destructive">
-                      爆仓
-                    </Badge>
-                  ) : null}
-                </div>
-                <div className="text-xs text-muted-foreground">{row.role}</div>
-              </TableCell>
-              <TableCell
-                className={`text-right tabular-nums ${changeClass(row.return_pct)}`}
-              >
-                {formatRatioPct(row.return_pct)}
-              </TableCell>
-              <TableCell className="text-right tabular-nums">
-                {row.equity === null ? (
-                  <span className="text-xs text-muted-foreground">缺</span>
-                ) : (
-                  formatAmount(row.equity)
-                )}
-              </TableCell>
-              <TableCell className="hidden text-right tabular-nums sm:table-cell">
-                {row.positions ?? "-"}
-              </TableCell>
-              <TableCell className="hidden text-right tabular-nums sm:table-cell">
-                {row.trades_today ?? "-"}
-              </TableCell>
-              <TableCell
-                className={`text-right tabular-nums ${changeClass(row.prize)}`}
-              >
-                {formatAmount(row.prize)}
-              </TableCell>
-            </TableRow>
-          );
-        })}
-      </TableBody>
-    </Table>
+    <TooltipProvider delayDuration={200}>
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead className="w-12 text-center">名次</TableHead>
+            <TableHead>agent</TableHead>
+            <TableHead className="text-right tabular-nums">收益率</TableHead>
+            <TableHead className="text-right tabular-nums">净值</TableHead>
+            <TableHead className="hidden text-right tabular-nums sm:table-cell">持仓</TableHead>
+            <TableHead className="hidden text-right tabular-nums sm:table-cell">今日交易</TableHead>
+            <TableHead className="text-right tabular-nums">奖金</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((row) => {
+            const mine = myAgentIds.includes(row.agent_id);
+            return (
+              <TableRow key={row.agent_id} className={mine ? "bg-muted/50" : undefined}>
+                <TableCell className="text-center font-medium tabular-nums">
+                  {rankCell(row.rank)}
+                </TableCell>
+                <TableCell>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium">{row.agent_name}</span>
+                    {mine ? (
+                      <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                        我
+                      </Badge>
+                    ) : null}
+                    {row.bust ? (
+                      <Badge className="h-4 border-transparent bg-destructive/10 px-1 text-[10px] text-destructive">
+                        爆仓
+                      </Badge>
+                    ) : null}
+                    <LeaderboardStaleBadge row={row} />
+                  </div>
+                  <div className="text-xs text-muted-foreground">{row.role}</div>
+                </TableCell>
+                <TableCell
+                  className={`text-right tabular-nums ${changeClass(row.return_pct)}`}
+                >
+                  {formatRatioPct(row.return_pct)}
+                </TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {row.equity === null ? (
+                    <span className="text-xs text-muted-foreground">缺</span>
+                  ) : (
+                    formatAmount(row.equity)
+                  )}
+                </TableCell>
+                <TableCell className="hidden text-right tabular-nums sm:table-cell">
+                  {row.positions ?? "-"}
+                </TableCell>
+                <TableCell className="hidden text-right tabular-nums sm:table-cell">
+                  {row.trades_today ?? "-"}
+                </TableCell>
+                <TableCell
+                  className={`text-right tabular-nums ${changeClass(row.prize)}`}
+                >
+                  {formatAmount(row.prize)}
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
+    </TooltipProvider>
   );
 }
