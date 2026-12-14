@@ -23,6 +23,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import Conflict
 from app.trading.application.binding import ArchiveAccount
 from app.trading.application.capital import AllocateCapital, EnsureUserCapital
 from app.trading.infrastructure.sql_repository import SqlTradingRepository
@@ -213,3 +214,151 @@ async def _pool_state(principal_id: uuid.UUID) -> tuple[Decimal, Decimal]:
             )
         ).one()
     return row[0], row[1]
+
+
+async def test_archive_zero_cash_account_does_not_create_pool() -> None:
+    """零现金/未分配账户归档：不得凭空写出默认本金的本金池行（评审 P2-3）。
+
+    基线：归档预锁池时走 `EnsureUserCapital`，账户没有池就新建一行默认本金
+    （1,000,000），再把 0 元退回去——数据污染。修复后只锁「已存在」的池；
+    池不存在就跳过退款，也不建行。
+    """
+    principal_id = await _seed_user_principal()
+    account_id = await _seed_account(principal_id, cash="0")
+    try:
+        async with session_scope() as session:
+            outcome = await ArchiveAccount(
+                SqlTradingRepository(session)
+            ).archive(account_id=account_id)
+        assert outcome.refunded == Decimal("0.00")
+
+        async with session_scope() as session:
+            pool_count = (
+                await session.execute(
+                    text(
+                        "select count(*) from user_capital"
+                        " where principal_id = :pid"
+                    ),
+                    {"pid": principal_id},
+                )
+            ).scalar_one()
+            archived_at = (
+                await session.execute(
+                    text("select archived_at from capital_account where id = :aid"),
+                    {"aid": account_id},
+                )
+            ).scalar_one()
+        assert pool_count == 0, "零现金归档凭空建了 user_capital 行"
+        assert archived_at is not None
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=False)
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from principal where id = :pid"), {"pid": principal_id}
+            )
+
+
+class _PauseAfterPoolProbeRepo(SqlTradingRepository):
+    """归档探完「池不存在」后暂停：此时还没锁账户行，给分配留出交错窗口。"""
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        reached: asyncio.Event,
+        resume: asyncio.Event,
+    ) -> None:
+        super().__init__(session)
+        self._reached = reached
+        self._resume = resume
+        self._fired = False
+
+    async def get_user_capital(self, principal_id, *, for_update: bool = False):
+        pool = await super().get_user_capital(principal_id, for_update=for_update)
+        if for_update and not self._fired:
+            self._fired = True
+            self._reached.set()
+            await self._resume.wait()
+        return pool
+
+
+async def _archive_paused_before_account(
+    account_id: uuid.UUID,
+    reached: asyncio.Event,
+    resume: asyncio.Event,
+) -> None:
+    async with session_scope() as session:
+        repo = _PauseAfterPoolProbeRepo(session, reached, resume)
+        await ArchiveAccount(repo).archive(account_id=account_id)
+
+
+async def _allocate_expecting_busy(
+    principal_id: uuid.UUID,
+    account_id: uuid.UUID,
+    errors: list[BaseException],
+) -> None:
+    async with session_scope() as session:
+        try:
+            await AllocateCapital(SqlTradingRepository(session)).execute(
+                principal_id=principal_id,
+                account_id=account_id,
+                amount=Decimal("1000.00"),
+            )
+        except Conflict as exc:
+            errors.append(exc)
+
+
+async def _pool_count(principal_id: uuid.UUID) -> int:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text("select count(*) from user_capital where principal_id = :pid"),
+                {"pid": principal_id},
+            )
+        ).scalar_one()
+
+
+async def test_allocate_cannot_create_pool_while_archive_holds_advisory() -> None:
+    """归档持有 advisory 时，分配不得建池后再与归档的「池不存在」分支交错。
+
+    分配在 `EnsureUserCapital` 之前先取同一把 account advisory（评审 P2-3），
+    因此归档持锁期间分配直接 `account.busy`，不会凭空建出池行。变异守卫：
+    去掉分配的 advisory 检查后，分配会建池并成功入账（本用例红）。
+    """
+    principal_id = await _seed_user_principal()
+    account_id = await _seed_account(principal_id, cash="0")
+
+    reached = asyncio.Event()
+    resume = asyncio.Event()
+    archive = asyncio.create_task(
+        _archive_paused_before_account(account_id, reached, resume)
+    )
+    errors: list[BaseException] = []
+    allocator = None
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=10)
+        allocator = asyncio.create_task(
+            _allocate_expecting_busy(principal_id, account_id, errors)
+        )
+        await asyncio.wait_for(allocator, timeout=10)
+
+        assert errors and isinstance(errors[0], Conflict), errors
+        assert getattr(errors[0], "code", None) == "account.busy", errors
+        assert await _pool_count(principal_id) == 0
+
+        resume.set()
+        await asyncio.wait_for(archive, timeout=10)
+        assert await _pool_count(principal_id) == 0
+    finally:
+        resume.set()
+        for task in (archive, allocator):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *[task for task in (archive, allocator) if task is not None],
+            return_exceptions=True,
+        )
+        await _cleanup(account_id, principal_id, security_inserted=False)
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from principal where id = :pid"), {"pid": principal_id}
+            )

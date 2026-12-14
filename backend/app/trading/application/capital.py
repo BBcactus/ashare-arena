@@ -133,6 +133,13 @@ class AllocateCapital:
         """
         value = _amount(amount)
 
+        # 与归档同一把账户 advisory：归档按「advisory → 池 → 账户」预锁，分配/提取
+        # 若先建池再锁账户，就会在「池不存在」的窗口里与归档交错（评审 P2-3）。
+        # 拿不到按账户忙碌处理，与下单/撤单/撮合同口径。
+        if not await self.repo.try_lock_account(account_id):
+            raise Conflict(
+                "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
+            )
         pool = await EnsureUserCapital(self.repo).execute(
             principal_id, for_update=True
         )
@@ -219,6 +226,12 @@ class WithdrawCapital:
         """账户 → 池。只能动可用现金（不含挂单冻结）。"""
         value = _amount(amount)
 
+        # 与 Allocate 同序：advisory → 池 → 账户。归档持有 advisory 时这里直接
+        # 按账户忙碌返回，不会在「账户 → 池」方向上与其交错。
+        if not await self.repo.try_lock_account(account_id):
+            raise Conflict(
+                "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
+            )
         pool = await EnsureUserCapital(self.repo).execute(
             principal_id, for_update=True
         )
@@ -576,7 +589,14 @@ async def refund_archived_account(
 
     # 固定加锁顺序：先池后账户（与 Allocate/Withdraw 一致）；已预锁则直接复用。
     if pool is None:
-        pool = await EnsureUserCapital(repo).execute(owner_principal, for_update=True)
+        # 不创建池（评审 P2-3）：单独调用时只锁「已存在」的池，没有池就跳过。
+        # 默认建池会按 1,000,000 的初始本金写一行假池；归档调用方已预锁，
+        # 只有测试/脚本会走到这里。
+        if await repo.get_user_capital(owner_principal) is None:
+            return None
+        pool = await repo.get_user_capital(owner_principal, for_update=True)
+        if pool is None:  # 并发删除/极端竞态：仍按无池处理
+            return None
     # 锁内按列重读（绕过身份映射）：调用方（ArchiveAccount）在锁前可能读过同一账户，
     # 拿身份映射里的旧对象算退款额会把并发成交/出入金抹掉（PR #292 对抗评审 P2-2）。
     locked = await repo.get_account_for_update(account.id)

@@ -77,6 +77,7 @@ from app.trading.domain.models import (
     LedgerType,  # noqa: F401  (留作文档锚点：撤单不动资金流水)
     Order,
     OrderStatus,
+    Position,
     QuoteView,
     money,
 )
@@ -486,6 +487,7 @@ async def place_order(
     account = await resolve_account(
         repo, settings, principal_id, agent_id=cmd.agent_id, account_id=cmd.account_id
     )
+    assert account.id is not None  # 已落库账户；下面按非空 id 取锁/持仓
     # 归因：agent 下的单记 agent，脚本/未认证路径退回 principal
     actor_id = str(cmd.agent_id) if cmd.agent_id is not None else str(account.principal_id)
 
@@ -601,20 +603,32 @@ async def place_order(
         if security is None:
             raise NotFound(f"证券不存在: {code}", code="stock.not_found")
 
-        # 锁序不变量：BUY 在取账户咨询锁 / 账户行之前**不得**持有持仓行锁。
-        # 撮合与清算按「账户行 → 持仓行」加锁，这里反着来就是 ABBA（roadmap #20④，
-        # 真库实测 40P01）。BUY 不需要这一行：买入不改它（`frozen_qty` 只在卖单
-        # 冻结/撤单/成交里动），`validate_buy_qty` 不看持仓，可卖数量只对 SELL
-        # 有意义；BUY 路径只把 `position` 作为 `check_agent_rules` 的只读输入。
-        # SELL 要冻 `frozen_qty`，行锁必需。
-        position = await repo.get_position(
-            account.id, code, for_update=side is Side.SELL
-        )
-        if side is Side.BUY:
-            valid, reason = validate_buy_qty(code, cmd.qty)
-        else:
+        # 保护子单：与 `_fire` 的认领、撮合、撤单、清算同序，在锁持仓行之前先拿
+        # 账户 advisory（评审 324F-4B7Q）。子单是自动化平仓，拿不到按账户忙碌拒绝，
+        # `_fire` 按可重试拒因把腿退回 armed，下一轮再来；不在这里等行锁。
+        if cmd.parent_trigger_id is not None and not await repo.try_lock_account(
+            account.id
+        ):
+            raise Conflict(
+                "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
+            )
+
+        # 锁序不变量：持仓行锁只出现在 SELL，且是该路径唯一的行锁；BUY 在取账户
+        # 咨询锁 / 账户行之前**不得**持有持仓行锁。撮合与清算按「advisory → 账户行 →
+        # 持仓行」加锁，这里反着来就是 ABBA（roadmap #20④，真库实测 40P01）。
+        #
+        # BUY 给 `check_agent_rules` 的持仓输入也不能在这里读（评审 P2-1）：锁前读到
+        # 的是并发成交提交之前的快照，可能放过「实际已超仓位上限」的加仓单（review
+        # 实测 70% 真实仓位被 50% 上限放过）。真正可用的读点在拿到 advisory 之后——
+        # 那时撮合/清算/撤单都被同一把锁挡着，读到的是规则判定时点的仓位。该读只读
+        # 不锁：BUY 不改这一行，加锁只会把反向边加回来。
+        position: Position | None = None
+        if side is Side.SELL:
+            position = await repo.get_position(account.id, code, for_update=True)
             holding = position.qty_total if position else 0
             valid, reason = validate_sell_qty(code, cmd.qty, holding)
+        else:
+            valid, reason = validate_buy_qty(code, cmd.qty)
         if not valid:
             raise InvalidArgument(reason or "申报数量不合法", code="risk.bad_qty")
 
@@ -732,6 +746,10 @@ async def place_order(
             if fresh is None:
                 raise NotFound("账户不存在", code="account.not_found")
             account = fresh
+            assert account.id is not None
+            # 规则输入用 advisory 之后的持仓读（评审 P2-1）：此时同一把 advisory
+            # 挡住了撮合/清算/撤单，读到的是判定时点的仓位；锁前读可能过期。
+            position = await repo.get_position(account.id, code)
             required = money(amount + est_fee)
             if account.available_cash < required:
                 raise Conflict(
@@ -1250,6 +1268,10 @@ async def cancel_trigger(
         raise NotFound(f"触发单不存在: {trigger_id}", code="trigger.not_found")
     account = await repo.get_account(trigger.account_id)
 
+    # 整组撤会按 OCO 组逐腿改 trigger 行；与认领/清算同序，先拿账户 advisory，
+    # 避免与 `_claim`/`cancel_account_protections` 的相反遍历顺序成环。
+    if not await repo.try_lock_account(trigger.account_id):
+        raise Conflict("账户正在记账（撮合结算中），请稍后重试", code="account.busy")
     cancelled = await cancel_trigger_legs(
         repo, trigger, now=now, oco=oco, reason=reason or "manual"
     )

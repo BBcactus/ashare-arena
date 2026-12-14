@@ -17,7 +17,6 @@ from uuid import UUID
 from app.shared.kernel.errors import Conflict, Forbidden, NotFound
 from app.shared.kernel.time import now_cn, now_utc, trade_date_of
 from app.trading.application.capital import (
-    EnsureUserCapital,
     announce_capital_change,
     refund_archived_account,
 )
@@ -439,11 +438,10 @@ class ArchiveAccount:
         owner_principal = await self.repo.resolve_user_principal(account.principal_id)
         pool = None
         if owner_principal is not None:
+            # 池已存在才锁；不存在**不创建也不锁**（评审 P2-3）：归档是冷路径，
+            # 凭空建池会按默认本金落一行 1,000,000 的假池（零现金账户归档实测），
+            # 还把「账户 → 池」反向边加回来。正常资金流开出的账户一定有池。
             pool = await self.repo.get_user_capital(owner_principal, for_update=True)
-            if pool is None:
-                pool = await EnsureUserCapital(self.repo).execute(
-                    owner_principal, for_update=True
-                )
         # 锁内重读账户列值（绕过身份映射）：闸门与退款都必须基于库里的现金/冻结，
         # 不能用锁前读到的对象——它可能早于锁等待期间提交的成交/出入金。
         account = await self.repo.get_account_for_update(account_id)
@@ -490,13 +488,16 @@ class ArchiveAccount:
         # 归档状态」这件事在代码上显式，不会顺手覆盖资金列）。
         account.archived_at = now_utc()
         await self.repo.update_account_archived_at(account_id, account.archived_at)
-        # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）。
-        # 池行已在上方按「池 → 账户」预锁，这里只重读账户（同一把账户行锁），
-        # 金额按库里的最新可用现金算，不会多退。
-        transfer = await refund_archived_account(
-            self.repo, account, owner_principal=owner_principal, pool=pool
-        )
-        # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单），钱已退回、余额为 0
+        # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户 / 没有池行则跳过）。
+        # 池行已在上方按「池 → 账户」预锁；没有池就**不退款也不建池**——退款函数会在
+        # 账户行之后再取池行，既把反向边加回来，也会凭空造出一笔默认本金。
+        transfer = None
+        if pool is not None:
+            transfer = await refund_archived_account(
+                self.repo, account, owner_principal=owner_principal, pool=pool
+            )
+        # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单）；有池时钱已退回，
+        # 无池（手工/历史账户）则现金留在归档账户里，不凭空建池。
         await announce_capital_change(
             self.repo, account, kind="account_archived", amount=None, reason="账户已归档"
         )

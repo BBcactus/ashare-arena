@@ -39,6 +39,7 @@ from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.auction import SettleOpenAuction
 from app.trading.application.binding import ArchiveAccount
+from app.trading.application.capital import EnsureUserCapital
 from app.trading.application.liquidation import LiquidateAccountAtMarket
 from app.trading.application.matching import OrderMatcher, roll_t1
 from app.trading.application.orders import (
@@ -1060,6 +1061,9 @@ async def test_archive_refund_reads_fresh_cash_under_lock() -> None:
     security_inserted = await _seed_security()
     account_id = await _seed_account(principal_id)
     await _seed_principal(principal_id)
+    # 归档退款要求本金池已存在（本轮起归档不再凭空建池），先建池再跑退款。
+    async with session_scope() as session:
+        await EnsureUserCapital(SqlTradingRepository(session)).execute(principal_id)
     try:
         await _seed_position(
             account_id, qty_total=100, qty_available=100, cost_price="10.0000"

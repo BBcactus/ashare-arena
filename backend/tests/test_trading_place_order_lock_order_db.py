@@ -24,7 +24,11 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import DomainError
 from app.trading.application.orders import PlaceOrderCommand, place_order
+from app.trading.domain.account_rules import AccountRules
+from app.trading.domain.mandate import MandateLimits
+from app.trading.domain.models import Account
 from app.trading.infrastructure.sql_repository import SqlTradingRepository
 from tests.test_trading_order_atomicity_db import (
     CODE,
@@ -50,27 +54,33 @@ _BUMP_FROZEN = (
     "update oms_position set frozen_qty = frozen_qty + :delta"
     " where account_id = :aid and code = :code"
 )
+_SET_FRESH_POSITION = (
+    "update oms_position set qty_total = :qty, qty_available = :qty"
+    " where account_id = :aid and code = :code"
+)
 
 
-class _SignalPositionReadRepo(SqlTradingRepository):
-    """持仓读一返回就发信号：基线此时已持行锁，修复后只是一次普通读。"""
+class _SignalAdvisoryRepo(SqlTradingRepository):
+    """place_order 拿到账户 advisory 就发信号：此后才会碰账户行/读持仓。"""
 
     def __init__(self, session: AsyncSession, reached: asyncio.Event) -> None:
         super().__init__(session)
         self._reached = reached
+        self._fired = False
 
-    async def get_position(self, account_id, code, *, for_update: bool = False):
-        position = await super().get_position(account_id, code, for_update=for_update)
-        if code == CODE:
+    async def try_lock_account(self, account_id):
+        ok = await super().try_lock_account(account_id)
+        if ok and not self._fired:
+            self._fired = True
             self._reached.set()
-        return position
+        return ok
 
 
 async def _hold_account_then_position(
     account_id: uuid.UUID,
     *,
     account_locked: asyncio.Event,
-    position_read: asyncio.Event,
+    advisory_taken: asyncio.Event,
     release: asyncio.Event,
     saw_position: asyncio.Event,
     errors: list[BaseException],
@@ -80,7 +90,7 @@ async def _hold_account_then_position(
         await session.execute(text("set local deadlock_timeout = '100ms'"))
         await session.execute(text(_ACCOUNT_FOR_UPDATE), {"aid": account_id})
         account_locked.set()
-        await position_read.wait()
+        await advisory_taken.wait()
         try:
             await session.execute(
                 text(_POSITION_FOR_UPDATE), {"aid": account_id, "code": CODE}
@@ -94,13 +104,13 @@ async def _hold_account_then_position(
 
 async def _place_buy_with_signal(
     principal_id: uuid.UUID,
-    position_read: asyncio.Event,
+    advisory_taken: asyncio.Event,
     results: list,
     errors: list[BaseException],
 ) -> None:
     async with session_scope() as session:
         await session.execute(text("set local deadlock_timeout = '100ms'"))
-        repo = _SignalPositionReadRepo(session, position_read)
+        repo = _SignalAdvisoryRepo(session, advisory_taken)
         try:
             results.append(
                 await place_order(
@@ -156,7 +166,7 @@ async def test_buy_add_position_does_not_deadlock_with_account_row_holder() -> N
     await _seed_position(account_id, qty=100)
 
     account_locked = asyncio.Event()
-    position_read = asyncio.Event()
+    advisory_taken = asyncio.Event()
     release = asyncio.Event()
     saw_position = asyncio.Event()
     errors: list[BaseException] = []
@@ -165,7 +175,7 @@ async def test_buy_add_position_does_not_deadlock_with_account_row_holder() -> N
         _hold_account_then_position(
             account_id,
             account_locked=account_locked,
-            position_read=position_read,
+            advisory_taken=advisory_taken,
             release=release,
             saw_position=saw_position,
             errors=errors,
@@ -175,7 +185,7 @@ async def test_buy_add_position_does_not_deadlock_with_account_row_holder() -> N
     try:
         await asyncio.wait_for(account_locked.wait(), timeout=10)
         place = asyncio.create_task(
-            _place_buy_with_signal(principal_id, position_read, results, errors)
+            _place_buy_with_signal(principal_id, advisory_taken, results, errors)
         )
         # 任一方结束（基线死锁受害者）或对手已拿到持仓行（修复后）就放行对手
         await _wait_for_progress(tasks=(place, adversary), events=(saw_position,))
@@ -350,4 +360,293 @@ async def test_sell_place_order_still_locks_position_row() -> None:
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+# ---------------------------------------------------------------- P2-1 规则输入
+
+
+async def _seed_account_with_room(
+    principal_id: uuid.UUID, *, cash: str = "9000.00"
+) -> uuid.UUID:
+    """账户 mandate 拉到 100%，让 agent 自设规则成为唯一的仓位闸门。"""
+    async with session_scope() as session:
+        account = await SqlTradingRepository(session).add_account(
+            Account(
+                id=None,
+                principal_id=principal_id,
+                initial_capital=Decimal(cash),
+                cash=Decimal(cash),
+                withdrawable_cash=Decimal(cash),
+                rules=AccountRules(
+                    mandate=MandateLimits(
+                        max_position_pct=Decimal("1.00"),
+                        max_gross_pct=Decimal("1.00"),
+                        max_daily_loss_pct=Decimal("1.00"),
+                        max_trades_per_day=100,
+                    )
+                ),
+            )
+        )
+        assert account.id is not None
+        return account.id
+
+
+async def _seed_agent_with_binding_and_rule(
+    account_id: uuid.UUID, *, max_pct: int = 50
+) -> uuid.UUID:
+    tag = f"r120-rule-{uuid.uuid4().hex[:10]}"
+    async with session_scope() as session:
+        agent_id = (
+            await session.execute(
+                text(
+                    "insert into agent"
+                    " (principal_id, name, role, memory_namespace)"
+                    " values (:pid, :name, '稳健打板手', :ns) returning id"
+                ),
+                {"pid": uuid.uuid4(), "name": tag, "ns": f"agent.{tag}"},
+            )
+        ).scalar_one()
+        await session.execute(
+            text(
+                "insert into agent_account_binding (agent_id, account_id)"
+                " values (:aid, :acc)"
+            ),
+            {"aid": agent_id, "acc": account_id},
+        )
+        await session.execute(
+            text(
+                "insert into trade_rule"
+                " (agent_id, rule_type, params, enabled, source, note)"
+                " values (:aid, 'max_position_pct', cast(:params as jsonb),"
+                " true, 'agent', '')"
+            ),
+            {"aid": agent_id, "params": f'{{"max_pct": {max_pct}}}'},
+        )
+    return agent_id
+
+
+async def _cleanup_agent(agent_id: uuid.UUID) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text("delete from agent_account_binding where agent_id = :aid"),
+            {"aid": agent_id},
+        )
+        await session.execute(
+            text("delete from trade_rule where agent_id = :aid"), {"aid": agent_id}
+        )
+        await session.execute(
+            text("delete from audit_log where actor_id = :aid"),
+            {"aid": str(agent_id)},
+        )
+        await session.execute(
+            text("delete from agent where id = :aid"), {"aid": agent_id}
+        )
+
+
+class _PauseAtAdvisoryRepo(SqlTradingRepository):
+    """第一次拿到 advisory 后暂停：给「并发成交改仓」留出确定的窗口。"""
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        reached: asyncio.Event,
+        resume: asyncio.Event,
+    ) -> None:
+        super().__init__(session)
+        self._reached = reached
+        self._resume = resume
+        self._fired = False
+
+    async def try_lock_account(self, account_id):
+        ok = await super().try_lock_account(account_id)
+        if ok and not self._fired:
+            self._fired = True
+            self._reached.set()
+            await self._resume.wait()
+        return ok
+
+
+async def _place_buy_paused_at_advisory(
+    account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    reached: asyncio.Event,
+    resume: asyncio.Event,
+    results: list,
+    errors: list[BaseException],
+) -> None:
+    async with session_scope() as session:
+        repo = _PauseAtAdvisoryRepo(session, reached, resume)
+        try:
+            results.append(
+                await place_order(
+                    repo,
+                    FakeMarket(_quote(), _book()),
+                    _settings(),
+                    PlaceOrderCommand(
+                        code=CODE,
+                        side="buy",
+                        price=Decimal("10.00"),
+                        qty=400,
+                        agent_id=agent_id,
+                        account_id=account_id,
+                    ),
+                    principal_id=None,
+                    now=NOW,
+                )
+            )
+        except DomainError as exc:
+            errors.append(exc)
+
+
+async def test_buy_agent_rule_uses_post_advisory_position() -> None:
+    """P2-1：agent 仓位规则必须读 advisory 之后的仓位，锁前快照不得放过超限单。
+
+    场景：100 股 @10、权益约 1 万，买 400 股后旧快照算 50%（上限 50 放行）。
+    下单拿到 advisory 的瞬间，并发成交把持仓改成 200 股（市值 2000），
+    规则重算 6000/11000 = 54.5% → 必须拒 `rule.max_position_pct`。
+
+    变异守卫：把持仓读移回 advisory 之前（旧实现），本用例红——陈旧快照放行，
+    订单成功入队，`errors` 为空。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account_with_room(principal_id)
+    await _seed_position(account_id, qty=100)
+    agent_id = await _seed_agent_with_binding_and_rule(account_id)
+
+    reached = asyncio.Event()
+    resume = asyncio.Event()
+    results: list = []
+    errors: list[BaseException] = []
+    task = asyncio.create_task(
+        _place_buy_paused_at_advisory(
+            account_id, agent_id, reached, resume, results, errors
+        )
+    )
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=10)
+        # advisory 已被下单侧持有，但仓位还没读；并发成交提交新的持仓。
+        async with session_scope() as other:
+            await other.execute(
+                text(_SET_FRESH_POSITION),
+                {"qty": 200, "aid": account_id, "code": CODE},
+            )
+        resume.set()
+        await asyncio.wait_for(task, timeout=10)
+
+        assert errors, f"advisory 后的仓位读没有生效，订单被放过：{results}"
+        assert isinstance(errors[0], DomainError), errors
+        assert getattr(errors[0], "code", None) == "rule.max_position_pct", errors
+        assert results == [], results
+
+        snap = await _snapshot(account_id)
+        assert snap["orders"] == []
+        positions = {position.code: position for position in snap["positions"]}
+        assert positions[CODE].qty_total == 200
+        assert positions[CODE].frozen_qty == 0
+    finally:
+        resume.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await _cleanup_agent(agent_id)
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+# --------------------------------------------------- 保护子单：advisory 先行
+
+
+class _RecordCallsRepo(SqlTradingRepository):
+    """记录 advisory / 持仓读的真实调用顺序。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        super().__init__(session)
+        self.calls: list[str] = []
+
+    async def try_lock_account(self, account_id):
+        self.calls.append("advisory")
+        return await super().try_lock_account(account_id)
+
+    async def get_position(self, account_id, code, *, for_update: bool = False):
+        self.calls.append("position")
+        return await super().get_position(account_id, code, for_update=for_update)
+
+
+async def _hold_advisory_then_position(
+    account_id: uuid.UUID,
+    *,
+    held: asyncio.Event,
+    release: asyncio.Event,
+) -> None:
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        assert await repo.try_lock_account(account_id)
+        await session.execute(
+            text(_POSITION_FOR_UPDATE), {"aid": account_id, "code": CODE}
+        )
+        held.set()
+        await release.wait()
+        await session.rollback()
+
+
+async def test_trigger_child_takes_advisory_before_position_lock() -> None:
+    """保护子单在锁持仓行之前必须先拿账户 advisory（324F-4B7Q）。
+
+    对手（清算同序）持有 advisory + 持仓行；子单下单应先看到 advisory 被占，
+    按 `account.busy` 返回，**不碰**持仓行。变异守卫：去掉子单的 advisory 检查，
+    下单会去锁持仓行，`lock_timeout` 后报 55P03（本用例红）。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+
+    held = asyncio.Event()
+    release = asyncio.Event()
+    adversary = asyncio.create_task(
+        _hold_advisory_then_position(account_id, held=held, release=release)
+    )
+    errors: list[BaseException] = []
+    calls: list[str] = []
+    try:
+        await asyncio.wait_for(held.wait(), timeout=10)
+        async with session_scope() as session:
+            await session.execute(text("set local lock_timeout = '300ms'"))
+            repo = _RecordCallsRepo(session)
+            calls = repo.calls
+            try:
+                await place_order(
+                    repo,
+                    FakeMarket(_quote(), _book()),
+                    _settings(),
+                    PlaceOrderCommand(
+                        code=CODE,
+                        side="sell",
+                        price=Decimal("10.00"),
+                        qty=100,
+                        origin="risk_trigger",
+                        parent_trigger_id=1,
+                    ),
+                    principal_id=principal_id,
+                    now=NOW,
+                )
+            except DomainError as exc:
+                errors.append(exc)
+            except DBAPIError as exc:
+                errors.append(exc)
+
+        assert calls == ["advisory"], f"子单先碰了持仓行：{calls}"
+        assert errors and isinstance(errors[0], DomainError), errors
+        assert getattr(errors[0], "code", None) == "account.busy", errors
+
+        snap = await _snapshot(account_id)
+        assert snap["orders"] == []
+        positions = {position.code: position for position in snap["positions"]}
+        assert (positions[CODE].qty_total, positions[CODE].frozen_qty) == (100, 0)
+    finally:
+        release.set()
+        if not adversary.done():
+            adversary.cancel()
+        await asyncio.gather(adversary, return_exceptions=True)
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)

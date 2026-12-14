@@ -1179,14 +1179,16 @@ async def test_auction_settle_second_order_rereads_account_under_lock() -> None:
         task = asyncio.create_task(_settle())
         try:
             await asyncio.wait_for(reached.wait(), timeout=10)
-            # 第一单已成交并提交；此时并发入金 +50000
+            # 第一单已成交并提交；此时并发提交 +50000。用裸 SQL 模拟「不经过
+            # 账户 advisory」的现金写入（AllocateCapital 现在与结算持同一把
+            # advisory，会被串行化成 account.busy，不再能插进这个窗口）。
             async with session_scope() as s2:
-                r2 = SqlTradingRepository(s2)
-                await EnsureUserCapital(r2).execute(principal_id)
-                await AllocateCapital(r2).execute(
-                    principal_id=principal_id,
-                    account_id=account_id,
-                    amount=Decimal("50000.00"),
+                await s2.execute(
+                    text(
+                        "update capital_account set cash = cash + 50000"
+                        " where id = :aid"
+                    ),
+                    {"aid": account_id},
                 )
             resume.set()
             await asyncio.wait_for(task, timeout=10)
