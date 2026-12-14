@@ -40,6 +40,7 @@ from app.competition.domain.models import (
     EntryStatus,
 )
 from app.competition.domain.ports import AccountSnapshot
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import now_cn
 from tests.test_competition import (
@@ -166,7 +167,7 @@ async def test_settle_does_not_rank_or_write_record_for_cancelled_entry() -> Non
     await join.execute(contest_id=cid, agent_id=2)
     await CancelEntry(repo, trading).execute(contest_id=cid, agent_id=2)
     # 报名期取消后才能把赛期整体推到过去（取消要求开赛前，结算要求赛末）
-    end = _today_cn() - _days(1)
+    end = previous_trading_day(_today_cn())
     repo.contests[cid].start_date = end - _days(1)
     repo.contests[cid].end_date = end
     repo.contests[cid].prize_pool = Decimal("1000.00")
@@ -271,7 +272,7 @@ def _settled_contest(repo: FakeContestRepo, *, status: ContestStatus) -> int:
     cid = next(iter(repo.contests))
     contest = repo.contests[cid]
     contest.start_date = _today_cn() - _days(10)
-    contest.end_date = _today_cn() - _days(1)
+    contest.end_date = previous_trading_day(_today_cn())
     contest.status = status
     return cid
 
@@ -285,7 +286,7 @@ async def test_transition_to_finished_or_archived_requires_settlement() -> None:
     created = await _make_contest(
         repo,
         start_date=_today_cn() - _days(10),
-        end_date=_today_cn() - _days(1),
+        end_date=previous_trading_day(_today_cn()),
         entry_fee=Decimal("0.00"),
     )
     cid = created["id"]
@@ -329,7 +330,7 @@ async def test_settle_compensates_legacy_archived_contest() -> None:
     created = await _make_contest(repo, entry_fee=Decimal("0.00"))
     cid = created["id"]
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
-    end = _today_cn() - _days(1)
+    end = previous_trading_day(_today_cn())
     repo.contests[cid].end_date = end
     repo.contests[cid].status = ContestStatus.ARCHIVED
     repo.contests[cid].prize_pool = Decimal("1000.00")
@@ -359,7 +360,7 @@ async def test_settle_marks_active_entries_finished() -> None:
     join = JoinContest(repo, FakeDirectory(), trading)
     await join.execute(contest_id=cid, agent_id=1)
     await join.execute(contest_id=cid, agent_id=2)
-    end = _today_cn() - _days(1)
+    end = previous_trading_day(_today_cn())
     repo.contests[cid].end_date = end
     _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.2", rank=1)
     _seed_frozen_rank(repo, cid, 2, trade_date=end, return_pct="-0.95", rank=2)
@@ -461,7 +462,7 @@ async def test_settle_cancels_pending_entries() -> None:
     await JoinContest(repo, FakeDirectory(), trading).execute(
         contest_id=cid, agent_id=1
     )
-    end = _today_cn() - _days(1)
+    end = previous_trading_day(_today_cn())
     repo.contests[cid].start_date = end - _days(1)
     repo.contests[cid].end_date = end
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -56,9 +57,14 @@ from app.competition.domain.ranking import contest_rank_key
 from app.competition.domain.subscription import CONTEST_SUBSCRIPTION_EVENTS
 from app.competition.domain.visibility import contest_visibility
 from app.marketdata.domain.ports import TradingCalendarPort
-from app.marketdata.domain.trading_days import is_trading_day as offline_is_trading_day
+from app.marketdata.domain.trading_days import (
+    is_trading_day as offline_is_trading_day,
+)
+from app.marketdata.domain.trading_days import (
+    previous_trading_day as offline_previous_trading_day,
+)
 from app.shared.events.domain.models import NewEvent
-from app.shared.infra.calendar import NoTradingDayError, TradingCalendar
+from app.shared.infra.calendar import TradingCalendar
 from app.shared.kernel.errors import (
     BadRequest,
     Conflict,
@@ -238,7 +244,9 @@ class UpdateContest:
         params: dict | None = None,
         prompt_text: str | None = None,
     ) -> dict:
-        contest = await self.repo.get_contest(contest_id)
+        # 行锁 + 锁内重读（G9）：与 SettleContest 共用同一把赛事行锁，避免锁外读到的
+        # `settled_at=None` 在结算提交后被整行写回、把幂等锚点抹掉（roadmap #20 同类）。
+        contest = await self.repo.get_contest_for_update(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         if contest.settled_at is not None:
@@ -2092,6 +2100,22 @@ class _CalendarIssue:
     message: str
     reason: str
     calendar_last: str | None = None
+    expected: str | None = None
+
+
+_WAIVER_INVISIBLE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
+
+
+def _sanitize_waiver_reason(value: str) -> str:
+    """去掉空白、零宽与 Unicode 格式/控制字符后再计长度（G4）。
+
+    零宽空格（Cf）、BOM、控制字符肉眼不可见，不能拿来凑 4 个字符；返回的是真正落库的文本。
+    """
+    return "".join(
+        ch
+        for ch in value
+        if not ch.isspace() and unicodedata.category(ch) not in _WAIVER_INVISIBLE_CATEGORIES
+    )
 
 
 class SettleContest:
@@ -2131,14 +2155,15 @@ class SettleContest:
     async def _load_calendar(
         self, *, end_date: date, today: date
     ) -> tuple[TradingCalendar | None, _CalendarIssue | None]:
-        """取一份能覆盖 `end_date` 的交易日历；失败返回 issue，由调用方决定硬拒还是降级 gap。
+        """取一份能覆盖真正赛末交易日的日历；失败返回 issue，由调用方决定硬拒还是 gap。
 
-        覆盖规则（PR #318 评审 F1）：历史 `end_date` 若按离线休市表是**交易日**，日历必须
-        真的包含这一天；缺就 `refresh()` 一次，仍缺则 `calendar_not_covering_end_date`
-        ——**绝不**把 `expected` 静默降成 `days[-1]`。`end_date` 是周末/节假日时允许回退到
-        此前最近交易日（它本来就不会有日线），但结果必须在日历覆盖范围内。
-        `end_date` 早于日历起点同样是「未覆盖」并带 `reason=end_date_before_calendar_start`，
-        不混进 `calendar_unavailable`（日历本身是好的，是场次日期越界）。
+        覆盖规则（PR #318 评审 F1 + 第二轮 G1）：先按离线休市表算真正应覆盖的
+        `expected`——`end_date` 是交易日就是它，否则用 `previous_trading_day(end_date)`
+        （**不是** `latest_on_or_before`，后者在日历滞后时会把 expected 降成 `days[-1]`）。
+        然后要求日历真的包含 `expected`；缺就 `refresh()` 一次，仍缺则
+        `calendar_not_covering_end_date`——**绝不**把 expected 静默降级。
+        `end_date` 早于日历起点同样是「未覆盖」并带 reason，不混进 `calendar_unavailable`
+        （日历本身是好的，是场次日期越界）。
         """
         try:
             calendar = await self.calendar.get_calendar()
@@ -2158,53 +2183,41 @@ class SettleContest:
         # 今天与未来由离线休市表决定，日历里本来就不会有这些日线。
         if end_date >= today:
             return calendar, None
-        if offline_is_trading_day(end_date):
-            if end_date <= calendar.last and calendar.is_trading_day(end_date, today=today):
-                return calendar, None
-            refreshed, issue = await self._refresh_calendar()
-            if issue is not None:
-                return None, issue
-            assert refreshed is not None
-            if not refreshed.days:
-                return None, _CalendarIssue(
-                    "settlement.calendar_not_covering_end_date",
-                    "交易日历未覆盖赛末最后一个交易日，拒绝结算",
-                    "NoTradingDayError: 交易日历为空（刷新后仍为空）",
-                )
-            if (
-                refreshed.first <= end_date <= refreshed.last
-                and refreshed.is_trading_day(end_date, today=today)
-            ):
-                return refreshed, None
-            reason = (
-                "end_date_before_calendar_start"
-                if end_date < refreshed.first
-                else "end_date_missing_from_calendar"
-            )
-            return None, _CalendarIssue(
-                "settlement.calendar_not_covering_end_date",
-                "交易日历未覆盖赛末最后一个交易日，拒绝结算",
-                reason,
-                refreshed.last.isoformat(),
-            )
-        # 非交易日：允许回退到此前最近交易日；结果必须在覆盖范围内。
         try:
-            expected = calendar.latest_on_or_before(end_date)
-        except NoTradingDayError:
+            expected = self._expected_final_date(end_date)
+        except ValueError as exc:
+            return None, _CalendarIssue(
+                "settlement.calendar_unavailable",
+                "交易日历不可用，无法校验赛末最后一个交易日的冻结快照，拒绝结算",
+                f"ValueError: {exc}"[:200],
+            )
+        if self._calendar_covers(calendar, expected, today):
+            return calendar, None
+        refreshed, issue = await self._refresh_calendar()
+        if issue is not None:
+            return None, issue
+        assert refreshed is not None
+        if not refreshed.days:
             return None, _CalendarIssue(
                 "settlement.calendar_not_covering_end_date",
                 "交易日历未覆盖赛末最后一个交易日，拒绝结算",
-                "end_date_before_calendar_start",
-                calendar.last.isoformat(),
+                "NoTradingDayError: 交易日历为空（刷新后仍为空）",
+                expected=expected.isoformat(),
             )
-        if expected < calendar.first:
-            return None, _CalendarIssue(
-                "settlement.calendar_not_covering_end_date",
-                "交易日历未覆盖赛末最后一个交易日，拒绝结算",
-                "end_date_before_calendar_start",
-                calendar.last.isoformat(),
-            )
-        return calendar, None
+        if self._calendar_covers(refreshed, expected, today):
+            return refreshed, None
+        reason = (
+            "end_date_before_calendar_start"
+            if expected < refreshed.first
+            else "end_date_missing_from_calendar"
+        )
+        return None, _CalendarIssue(
+            "settlement.calendar_not_covering_end_date",
+            "交易日历未覆盖赛末最后一个交易日，拒绝结算",
+            reason,
+            refreshed.last.isoformat(),
+            expected.isoformat(),
+        )
 
     async def _refresh_calendar(
         self,
@@ -2218,11 +2231,20 @@ class SettleContest:
                 f"{type(exc).__name__}: {exc}"[:200],
             )
 
-    def _expected_from_calendar(self, calendar: TradingCalendar, end_date: date) -> date:
-        """离线休市表说是交易日 → 就是当天；否则回退到此前最近交易日。"""
+    def _expected_final_date(self, end_date: date) -> date:
+        """真正应覆盖的赛末交易日：交易日就是当天，否则用离线表回溯上一交易日。"""
         if offline_is_trading_day(end_date):
             return end_date
-        return calendar.latest_on_or_before(end_date)
+        return offline_previous_trading_day(end_date)
+
+    @staticmethod
+    def _calendar_covers(
+        calendar: TradingCalendar, expected: date, today: date
+    ) -> bool:
+        return (
+            calendar.first <= expected <= calendar.last
+            and calendar.is_trading_day(expected, today=today)
+        )
 
     def _calendar_conflict(
         self,
@@ -2238,6 +2260,8 @@ class SettleContest:
             "entries": entries,
             "reason": issue.reason,
         }
+        if issue.expected is not None:
+            detail["expected"] = issue.expected
         if issue.calendar_last is not None:
             detail["calendar_last"] = issue.calendar_last
         return Conflict(issue.message, code=issue.code, detail=detail)
@@ -2247,38 +2271,45 @@ class SettleContest:
         *,
         contest_id: int,
         now: datetime | None = None,
-        accept_stale_final_day: bool = False,
+        accept_final_day_anomaly: bool = False,
         reason: str = "",
     ) -> dict:
         at = now or now_cn()
         today = trade_date_of(at)
-        waived_reason_text = reason.strip()
-        if accept_stale_final_day and len(waived_reason_text) < 4:
-            raise BadRequest(
-                "人工豁免必须填写至少 4 个字符的 reason",
-                code="settlement.waiver_reason_required",
-                detail={"contest_id": contest_id, "accept_stale_final_day": True},
-            )
-        # 日历取数先做、且不持赛事行锁（PR #318 评审 F5）：锁内做外部 IO 会把同场报名/审批/
-        # 取消一起阻塞到一次端口调用结束。先无锁读 end_date + 报名数，决定是否需要日历；
-        # 拿到 `FOR UPDATE` 后重读（`populate_existing`）并核对 end_date，变了再在锁内重算
-        # 一次（罕见竞态）。钱路径的写入仍全部在锁后的同一事务里。
+        # 先确认赛事存在，再校验豁免 reason（P3-5）：不存在的赛事应是 404，不是 400。
         pre = await self.repo.get_contest(contest_id)
         if pre is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        waived_reason_text = ""
+        if accept_final_day_anomaly:
+            waived_reason_text = _sanitize_waiver_reason(reason)
+            if not 4 <= len(waived_reason_text) <= 200:
+                raise BadRequest(
+                    "人工豁免必须填写 4–200 个可见字符的 reason",
+                    code="settlement.waiver_reason_required",
+                    detail={
+                        "contest_id": contest_id,
+                        "accept_final_day_anomaly": True,
+                        "reason_length": len(waived_reason_text),
+                    },
+                )
+        # 日历取数先做、且不持赛事行锁（PR #318 评审 F5/G6）：锁内做外部 IO 会把同场报名/
+        # 审批/取消一起阻塞到一次端口调用结束。先无锁读 end_date 并预取日历（即使此刻还没有
+        # 报名也预取：并发报名可能在取锁前提交，避免锁内才发现需要日历）；拿到 `FOR UPDATE`
+        # 后只核对 end_date 是否被改：变了立刻返回可重试的 `settlement.contest_changed`，
+        # **不在锁内重新取/刷新日历**（G6）。客户端重试时会在锁外按新 end_date 重新取。
         calendar: TradingCalendar | None = None
         calendar_issue: _CalendarIssue | None = None
-        calendar_end: date | None = None
-        if (
-            pre.settled_at is None
-            and pre.phase(today)
-            in (ContestStatus.SETTLING, ContestStatus.FINISHED, ContestStatus.ARCHIVED)
-            and await self.repo.count_entries(contest_id) > 0
+        calendar_prefetched = False
+        if pre.settled_at is None and pre.phase(today) in (
+            ContestStatus.SETTLING,
+            ContestStatus.FINISHED,
+            ContestStatus.ARCHIVED,
         ):
             calendar, calendar_issue = await self._load_calendar(
                 end_date=pre.end_date, today=today
             )
-            calendar_end = pre.end_date
+            calendar_prefetched = True
 
         # 结算权：行锁 + settled_at 判定在同一事务里，两个并发结算只有一个能进来。
         stored = await self.repo.get_contest_for_update(contest_id)
@@ -2287,6 +2318,16 @@ class SettleContest:
         # 幂等锚点：settled_at 非空即已发过奖；这里只补收口，绝不二次 credit。
         if stored.settled_at is not None:
             return await self._complete_after_settled(stored, at)
+        if stored.end_date != pre.end_date:
+            raise Conflict(
+                "赛事在结算期间被修改，请重试",
+                code="settlement.contest_changed",
+                detail={
+                    "contest_id": contest_id,
+                    "expected_end_date": pre.end_date.isoformat(),
+                    "current_end_date": stored.end_date.isoformat(),
+                },
+            )
         # 赛末才结算（contest-config §4）：提前结算会冻结奖金，且 settled_at 不可逆。
         # ARCHIVED 只用于存量「已归档但未结算」的补偿（审计 P2-07）：这些行没有任何
         # 其他出口，奖金与本金会永远卡死；新写入已被 TransitionContest 的 settled_at
@@ -2396,15 +2437,24 @@ class SettleContest:
         active_all = [e for e in competing if e.status is EntryStatus.ACTIVE]
         active_eligible = [e for e in eligible if e.status is EntryStatus.ACTIVE]
         waived_reason: str | None = None
+        waiver_kind: str | None = None
+        waiver_detail: dict[str, object] | None = None
         if active_all and final_date is None:
             # 有在赛报名却没有任何合格快照：缺数据不当 0；管理员显式豁免才收口。
-            if accept_stale_final_day:
+            if accept_final_day_anomaly:
                 waived_reason = waived_reason_text
+                waiver_kind = "final_day"
+                waiver_detail = {
+                    "end_date": stored.end_date.isoformat(),
+                    "entries": len(active_all),
+                }
                 gaps.append("settlement.final_day_waived")
                 logger.warning(
-                    "结算人工豁免无任何合格快照 contest=%s end_date=%s reason=%s",
+                    "结算人工豁免无任何合格快照 contest=%s end_date=%s "
+                    "entries=%s reason=%s",
                     contest_id,
                     stored.end_date,
+                    len(active_all),
                     waived_reason,
                 )
             else:
@@ -2418,25 +2468,34 @@ class SettleContest:
                     },
                 )
 
-        async def _ensure_calendar() -> tuple[TradingCalendar | None, _CalendarIssue | None]:
-            nonlocal calendar, calendar_issue, calendar_end
-            if calendar_end != stored.end_date:
-                # end_date 在锁外取日历后被改（F6 挡住大多数入口，这里兜住竞态与存量写）：
-                # 锁内重算一次；仍不覆盖则按 F1 fail closed。
-                calendar, calendar_issue = await self._load_calendar(
-                    end_date=stored.end_date, today=today
+        def _require_prefetched_calendar() -> tuple[
+            TradingCalendar | None, _CalendarIssue | None
+        ]:
+            """锁内只允许用锁外预取的日历；没有就返回可重试错误，绝不在锁内取/刷新。"""
+            if not calendar_prefetched:
+                raise Conflict(
+                    "结算所需日历未在锁外准备，请重试",
+                    code="settlement.contest_changed",
+                    detail={
+                        "contest_id": contest_id,
+                        "expected_end_date": pre.end_date.isoformat(),
+                        "current_end_date": stored.end_date.isoformat(),
+                        "reason": "calendar_not_prefetched",
+                    },
                 )
-                calendar_end = stored.end_date
             return calendar, calendar_issue
 
-        # 赛末最后一个交易日校验（roadmap #21 / PR #318 评审 F1-F4）：
-        #  - 末日缺失（final_date < expected）→ 硬拒，除非管理员显式豁免；
-        #  - 快照日晚于 expected（日历覆盖校验后只剩非交易日快照等数据异常）→ 独立码；
+        # 赛末最后一个交易日校验（roadmap #21 / PR #318 评审 F1–F4、第二轮 G1–G3）：
+        #  - 日历不可用/未覆盖 → 硬拒，管理员统一豁免后记 calendar_unknown_waived；
+        #  - 末日缺失（final_date < expected）→ 硬拒，豁免后记 final_day_waived；
+        #  - final_date > expected → 独立码（数据异常，不提供豁免）；
+        #  - final_date == expected 但有可发奖 ACTIVE 不在 expected 快照 → 硬拒，
+        #    豁免后记 active_snapshot_waived；
         #  - 崩溃重放与日历解耦：只记 gap，不改变「能否收口」；
         #  - 全员淘汰/完赛没有可发奖 ACTIVE → 按无竞争报名收口（末日快照结构性不存在）。
         if final_date is not None:
             if replay_on_archived:
-                cal, issue = await _ensure_calendar()
+                cal, issue = _require_prefetched_calendar()
                 if issue is not None:
                     gaps.append(issue.code)
                     logger.warning(
@@ -2449,7 +2508,7 @@ class SettleContest:
                     )
                 else:
                     assert cal is not None
-                    expected = self._expected_from_calendar(cal, stored.end_date)
+                    expected = self._expected_final_date(stored.end_date)
                     if final_date < expected:
                         gaps.append("settlement.final_day_snapshot_missing")
                         logger.warning(
@@ -2482,7 +2541,7 @@ class SettleContest:
                     final_date,
                 )
             else:
-                cal, issue = await _ensure_calendar()
+                cal, issue = _require_prefetched_calendar()
                 if issue is not None:
                     logger.warning(
                         "结算日历校验失败 contest=%s end_date=%s code=%s reason=%s",
@@ -2491,30 +2550,83 @@ class SettleContest:
                         issue.code,
                         issue.reason,
                     )
-                    raise self._calendar_conflict(
-                        issue,
-                        contest_id=contest_id,
-                        end_date=stored.end_date,
-                        entries=len(eligible),
-                    )
-                assert cal is not None
-                expected = self._expected_from_calendar(cal, stored.end_date)
-                if final_date != expected:
-                    # 不叫 `entries`：外层 `entries` 是报名列表，后面收口还要用。
+                    if accept_final_day_anomaly:
+                        waived_reason = waived_reason_text
+                        waiver_kind = "calendar_unknown"
+                        waiver_detail = {
+                            "end_date": stored.end_date.isoformat(),
+                            "entries": len(eligible),
+                        }
+                        gaps.append("settlement.calendar_unknown_waived")
+                        logger.warning(
+                            "结算人工豁免日历不可用 contest=%s end_date=%s "
+                            "code=%s entries=%s reason=%s",
+                            contest_id,
+                            stored.end_date,
+                            issue.code,
+                            len(eligible),
+                            waived_reason,
+                        )
+                    else:
+                        raise self._calendar_conflict(
+                            issue,
+                            contest_id=contest_id,
+                            end_date=stored.end_date,
+                            entries=len(eligible),
+                        )
+                if waiver_kind != "calendar_unknown":
+                    assert cal is not None
+                    expected = self._expected_final_date(stored.end_date)
+                    # G5：只有「最新快照日 != expected」的合格报名才受末日错误影响。
                     missing_entries = sum(
                         1
                         for e in eligible
                         if e.agent_id not in frozen
                         or frozen[e.agent_id].trade_date != expected
                     )
-                    detail = {
-                        "contest_id": contest_id,
-                        "end_date": stored.end_date.isoformat(),
-                        "expected_trade_date": expected.isoformat(),
-                        "final_date": final_date.isoformat(),
-                        "entries": missing_entries,
-                    }
-                    if final_date > expected:
+                    if final_date < expected:
+                        detail = {
+                            "contest_id": contest_id,
+                            "end_date": stored.end_date.isoformat(),
+                            "expected_trade_date": expected.isoformat(),
+                            "final_date": final_date.isoformat(),
+                            "entries": missing_entries,
+                        }
+                        logger.warning(
+                            "结算末日快照缺失 contest=%s end_date=%s expected=%s "
+                            "final=%s entries=%s",
+                            contest_id,
+                            stored.end_date,
+                            expected,
+                            final_date,
+                            missing_entries,
+                        )
+                        if accept_final_day_anomaly:
+                            waived_reason = waived_reason_text
+                            waiver_kind = "final_day"
+                            waiver_detail = {
+                                "expected_trade_date": expected.isoformat(),
+                                "final_date": final_date.isoformat(),
+                                "entries": missing_entries,
+                            }
+                            gaps.append("settlement.final_day_waived")
+                            logger.warning(
+                                "结算人工豁免末日快照缺失 contest=%s end_date=%s "
+                                "expected=%s final=%s entries=%s reason=%s",
+                                contest_id,
+                                stored.end_date,
+                                expected,
+                                final_date,
+                                missing_entries,
+                                waived_reason,
+                            )
+                        else:
+                            raise Conflict(
+                                "赛末最后一个交易日的冻结快照缺失，拒绝按更早的快照日发奖",
+                                code="settlement.final_day_snapshot_missing",
+                                detail=detail,
+                            )
+                    elif final_date > expected:
                         logger.warning(
                             "结算快照日晚于交易日历末日 contest=%s end_date=%s "
                             "expected=%s final=%s entries=%s",
@@ -2527,35 +2639,61 @@ class SettleContest:
                         raise Conflict(
                             "赛末快照日晚于交易日历给出的最后一个交易日，拒绝结算",
                             code="settlement.calendar_behind_end_date",
-                            detail=detail,
-                        )
-                    logger.warning(
-                        "结算末日快照缺失 contest=%s end_date=%s expected=%s "
-                        "final=%s entries=%s",
-                        contest_id,
-                        stored.end_date,
-                        expected,
-                        final_date,
-                        missing_entries,
-                    )
-                    if accept_stale_final_day:
-                        waived_reason = waived_reason_text
-                        gaps.append("settlement.final_day_waived")
-                        logger.warning(
-                            "结算人工豁免末日快照缺失 contest=%s end_date=%s "
-                            "expected=%s final=%s reason=%s",
-                            contest_id,
-                            stored.end_date,
-                            expected,
-                            final_date,
-                            waived_reason,
+                            detail={
+                                "contest_id": contest_id,
+                                "end_date": stored.end_date.isoformat(),
+                                "expected_trade_date": expected.isoformat(),
+                                "final_date": final_date.isoformat(),
+                                "entries": missing_entries,
+                            },
                         )
                     else:
-                        raise Conflict(
-                            "赛末最后一个交易日的冻结快照缺失，拒绝按更早的快照日发奖",
-                            code="settlement.final_day_snapshot_missing",
-                            detail=detail,
+                        active_missing = sum(
+                            1
+                            for e in active_eligible
+                            if e.agent_id not in frozen
+                            or frozen[e.agent_id].trade_date != expected
                         )
+                        if active_missing:
+                            detail = {
+                                "contest_id": contest_id,
+                                "end_date": stored.end_date.isoformat(),
+                                "expected_trade_date": expected.isoformat(),
+                                "entries": active_missing,
+                            }
+                            logger.warning(
+                                "结算有可发奖 ACTIVE 报名缺末日快照 contest=%s "
+                                "end_date=%s expected=%s entries=%s",
+                                contest_id,
+                                stored.end_date,
+                                expected,
+                                active_missing,
+                            )
+                            if accept_final_day_anomaly:
+                                waived_reason = waived_reason_text
+                                waiver_kind = "active_snapshot"
+                                waiver_detail = {
+                                    "expected_trade_date": expected.isoformat(),
+                                    "final_date": final_date.isoformat(),
+                                    "entries": active_missing,
+                                }
+                                gaps.append("settlement.active_snapshot_waived")
+                                logger.warning(
+                                    "结算人工豁免 ACTIVE 缺末日快照 contest=%s "
+                                    "end_date=%s expected=%s entries=%s reason=%s",
+                                    contest_id,
+                                    stored.end_date,
+                                    expected,
+                                    active_missing,
+                                    waived_reason,
+                                )
+                            else:
+                                raise Conflict(
+                                    "有可发奖的 ACTIVE 报名缺赛末最后一个交易日的冻结快照，"
+                                    "拒绝结算",
+                                    code="settlement.active_snapshot_missing",
+                                    detail=detail,
+                                )
         # 名次在冻结日快照上对**全部竞争报名（含归档异常者）**排名：归档者占住名次档位、
         # 只是不发奖，其他选手维持与冻结榜一致的名次、不上移（P2-2）。
         frozen_at_final = {
@@ -2738,8 +2876,20 @@ class SettleContest:
             "prize_pool": str(stored.prize_pool),
         }
         if waived_reason is not None:
-            # 人工豁免的 reason 与回执同步进事件：owner/对账能从事件流追到「谁放行了旧日发奖」。
-            finished_payload["final_day_waived"] = waived_reason
+            # 人工豁免的 reason 与判定上下文同步进事件（G8）：owner/对账能从事件流追到
+            # 「谁放行了旧日发奖」，并看到 expected/final/entries（与 409 detail 同口径）。
+            finished_payload["reason"] = waived_reason
+            finished_payload["waiver_reason"] = waived_reason
+            if waiver_detail is not None:
+                finished_payload.update(waiver_detail)
+            if waiver_kind == "final_day":
+                finished_payload["final_day_waived"] = waived_reason
+            elif waiver_kind == "calendar_unknown":
+                finished_payload["calendar_unknown_waived"] = True
+            elif waiver_kind == "active_snapshot":
+                finished_payload["active_snapshot_waived"] = (
+                    waiver_detail or {}
+                ).get("entries", 0)
         await self.repo.emit(
             NewEvent(
                 type="contest.finished",
@@ -2752,7 +2902,7 @@ class SettleContest:
             )
         )
         await self.repo.commit()
-        receipt = {
+        receipt: dict[str, object] = {
             "contest_id": contest_id,
             # 回执报库内真实状态（评审 P2-C）：存量 ARCHIVED 的补偿结算保持 archived，
             # 不能告诉调用方 finished。
@@ -2767,7 +2917,17 @@ class SettleContest:
             "as_of": to_beijing_iso(at),
         }
         if waived_reason is not None:
-            receipt["final_day_waived"] = waived_reason
+            receipt["waiver_reason"] = waived_reason
+            if waiver_detail is not None:
+                receipt.update(waiver_detail)
+            if waiver_kind == "final_day":
+                receipt["final_day_waived"] = waived_reason
+            elif waiver_kind == "calendar_unknown":
+                receipt["calendar_unknown_waived"] = True
+            elif waiver_kind == "active_snapshot":
+                receipt["active_snapshot_waived"] = (waiver_detail or {}).get(
+                    "entries", 0
+                )
         return receipt
 
     async def _complete_after_settled(self, stored: Contest, at: datetime) -> dict:

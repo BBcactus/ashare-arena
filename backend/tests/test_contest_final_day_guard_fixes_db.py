@@ -12,11 +12,14 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import text
 
+from app.competition.application.contests import UpdateContest
+from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.marketdata.domain.trading_days import (
     is_trading_day as offline_is_trading_day,
 )
@@ -35,8 +38,12 @@ from tests.calendar_fixtures import (
 from tests.test_competition_audit_p2b2_db import (
     _archive_contest_accounts,
     _cleanup,
+    _create_contest,
+    _end_contest,
+    _insert_entries_accounts,
     _prize_ledger,
     _records,
+    _seed_agents,
     _settled_at,
     _write_snapshot,
 )
@@ -384,4 +391,299 @@ async def test_calendar_fetch_happens_before_contest_row_lock() -> None:
             task.cancel()
             with pytest.raises((asyncio.CancelledError, Exception)):
                 await task
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- G1 非交易日覆盖性
+
+
+async def _set_entry_status(
+    contest_id: int, agent_id: uuid.UUID, status: str
+) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "UPDATE contest_entry SET status = :s "
+                "WHERE contest_id = :cid AND agent_id = :aid"
+            ),
+            {"s": status, "cid": contest_id, "aid": agent_id},
+        )
+        await session.commit()
+
+
+async def _finished_event_payload(contest_id: int) -> dict:
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT payload FROM event WHERE type='contest.finished' "
+                    "AND subject_id = :sid ORDER BY id DESC LIMIT 1"
+                ),
+                {"sid": str(contest_id)},
+            )
+        ).scalar_one_or_none()
+    return row or {}
+
+
+async def test_non_trading_end_date_with_lagging_calendar_fails_closed() -> None:
+    """周日 end_date + 日历只到周四：expected 必须是周五，缺周五 → 409，不得按周四发奖。"""
+    tag = f"i114g1-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        end = _prev_non_trading_day(now_cn().date())
+        expected = previous_trading_day(end)
+        stale = previous_trading_day(expected)
+        contest_id, seeded = await _seed_two_active(tag)
+        await _set_end_date(contest_id, end)
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=stale,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+
+        with pytest.raises(Conflict) as caught:
+            await _settle(contest_id, FakeCalendarPort([stale]))
+
+        assert caught.value.code == "settlement.calendar_not_covering_end_date"
+        assert caught.value.detail["end_date"] == end.isoformat()
+        assert caught.value.detail["expected"] == expected.isoformat()
+        assert caught.value.detail["calendar_last"] == stale.isoformat()
+        assert await _settled_at(contest_id) is None
+        assert await _prize_ledger(contest_id) == []
+
+        # 补齐日历（含周五）与周五快照后，按真正的末日正常发奖。
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=expected,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+        receipt = await _settle(contest_id, FakeCalendarPort([stale, expected]))
+
+        assert receipt["already_settled"] is False
+        paid = {agent_id: amount for agent_id, amount in await _prize_ledger(contest_id)}
+        assert paid[seeded[0]["agent_id"]] == Decimal("2000.00")
+        assert paid[seeded[1]["agent_id"]] == Decimal("1200.00")
+        assert await _settled_at(contest_id) is not None
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- G2 豁免覆盖日历故障
+
+
+async def test_waiver_covers_calendar_unavailable() -> None:
+    """日历端口故障时，统一豁免仍能放行收口并记 calendar_unknown_waived。"""
+    tag = f"i114g2un-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        end = _prev_trading_day(now_cn().date())
+        stale = _prev_trading_day(end)
+        contest_id, seeded = await _seed_two_active(tag)
+        await _set_end_date(contest_id, end)
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=stale,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+        reason = "日历源故障人工确认"
+
+        receipt = await _settle(
+            contest_id,
+            UnavailableCalendarPort(),
+            accept_final_day_anomaly=True,
+            reason=reason,
+        )
+
+        assert receipt["already_settled"] is False
+        assert "settlement.calendar_unknown_waived" in receipt["gaps"]
+        assert receipt["calendar_unknown_waived"] is True
+        assert receipt["waiver_reason"] == reason
+        assert await _settled_at(contest_id) is not None
+        paid = {agent_id: amount for agent_id, amount in await _prize_ledger(contest_id)}
+        assert paid[seeded[0]["agent_id"]] == Decimal("2000.00")
+        assert paid[seeded[1]["agent_id"]] == Decimal("1200.00")
+        payload = await _finished_event_payload(contest_id)
+        assert payload["calendar_unknown_waived"] is True
+        assert payload["reason"] == reason
+        assert payload["end_date"] == end.isoformat()
+        assert payload["entries"] == 2
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_waiver_covers_calendar_not_covering_end_date() -> None:
+    """日历未覆盖 end_date 时同样可被统一豁免放行，不再 409。"""
+    tag = f"i114g2cov-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        end = _prev_trading_day(now_cn().date())
+        stale = _prev_trading_day(end)
+        contest_id, seeded = await _seed_two_active(tag)
+        await _set_end_date(contest_id, end)
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=stale,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+        reason = "日历滞后人工确认"
+
+        receipt = await _settle(
+            contest_id,
+            FakeCalendarPort([stale]),
+            accept_final_day_anomaly=True,
+            reason=reason,
+        )
+
+        assert receipt["already_settled"] is False
+        assert "settlement.calendar_unknown_waived" in receipt["gaps"]
+        assert receipt["calendar_unknown_waived"] is True
+        assert receipt["waiver_reason"] == reason
+        assert await _settled_at(contest_id) is not None
+        payload = await _finished_event_payload(contest_id)
+        assert payload["calendar_unknown_waived"] is True
+        assert payload["reason"] == reason
+        assert payload["end_date"] == end.isoformat()
+        assert payload["entries"] == 2
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- G3 ACTIVE 缺末日快照
+
+
+async def test_active_entry_missing_final_snapshot_is_rejected_then_waived() -> None:
+    """A ACTIVE 只有 D-1、B 已淘汰有 D：必须 409，不能静默让 A 失去名次/奖金。"""
+    tag = f"i114g3-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        end = _prev_trading_day(now_cn().date())
+        stale = _prev_trading_day(end)
+        seeded = await _seed_agents(tag, 3)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("4000.00"))
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        await _end_contest(contest_id)
+        await _set_end_date(contest_id, end)
+        active_missing, eliminated, healthy = seeded
+        await _write_snapshot(
+            contest_id,
+            active_missing["agent_id"],
+            trade_date=stale,
+            rank=1,
+            return_pct="0.100000",
+            equity="110000.0000",
+        )
+        await _write_snapshot(
+            contest_id,
+            eliminated["agent_id"],
+            trade_date=end,
+            rank=2,
+            return_pct="-0.900000",
+            equity="10000.0000",
+        )
+        await _write_snapshot(
+            contest_id,
+            healthy["agent_id"],
+            trade_date=end,
+            rank=1,
+            return_pct="0.200000",
+            equity="120000.0000",
+        )
+        await _set_entry_status(contest_id, eliminated["agent_id"], "eliminated")
+
+        with pytest.raises(Conflict) as caught:
+            await _settle(contest_id, FakeCalendarPort([stale, end]))
+
+        assert caught.value.code == "settlement.active_snapshot_missing"
+        assert caught.value.detail["expected_trade_date"] == end.isoformat()
+        assert caught.value.detail["entries"] == 1
+        assert await _settled_at(contest_id) is None
+        assert await _prize_ledger(contest_id) == []
+
+        receipt = await _settle(
+            contest_id,
+            FakeCalendarPort([stale, end]),
+            accept_final_day_anomaly=True,
+            reason="A快照漏采人工确认",
+        )
+
+        assert receipt["already_settled"] is False
+        assert "settlement.active_snapshot_waived" in receipt["gaps"]
+        assert receipt["active_snapshot_waived"] == 1
+        assert receipt["waiver_reason"] == "A快照漏采人工确认"
+        assert await _settled_at(contest_id) is not None
+        paid = {agent_id: amount for agent_id, amount in await _prize_ledger(contest_id)}
+        assert paid == {healthy["agent_id"]: Decimal("2000.00")}
+        records = await _records(contest_id)
+        assert active_missing["agent_id"] not in records
+        assert eliminated["agent_id"] in records
+        assert healthy["agent_id"] in records
+        payload = await _finished_event_payload(contest_id)
+        assert payload["active_snapshot_waived"] == 1
+        assert payload["expected_trade_date"] == end.isoformat()
+        assert payload["final_date"] == end.isoformat()
+        assert payload["entries"] == 1
+        assert payload["reason"] == "A快照漏采人工确认"
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- G9 UpdateContest 行锁
+
+
+class _StaleSettledRepo(SqlContestRepository):
+    """模拟锁外读到的旧行：`settled_at` 被读成 None，整行写回会抹掉幂等锚点。"""
+
+    async def get_contest(self, contest_id: int):
+        contest = await super().get_contest(contest_id)
+        if contest is not None:
+            contest.settled_at = None
+        return contest
+
+
+async def test_update_contest_does_not_revert_settled_at() -> None:
+    """结算提交后 UpdateContest 必须走行锁重读，不能把 settled_at 整行写回 None。"""
+    tag = f"i114g9-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        end = _prev_trading_day(now_cn().date())
+        contest_id, seeded = await _seed_two_active(tag)
+        await _set_end_date(contest_id, end)
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=end,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+        await _settle(contest_id, FakeCalendarPort([end]))
+        settled_before = await _settled_at(contest_id)
+        assert settled_before is not None
+
+        async with session_scope() as session:
+            with pytest.raises(Conflict) as caught:
+                await UpdateContest(_StaleSettledRepo(session)).execute(
+                    contest_id=contest_id, name="已结算后改名"
+                )
+
+        assert caught.value.code == "contest.settled"
+        assert await _settled_at(contest_id) == settled_before
+    finally:
         await _cleanup(tag, [contest_id] if contest_id else [])

@@ -36,7 +36,9 @@ from app.competition.domain.models import (
 )
 from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import Conflict
 from app.shared.kernel.time import now_cn
 from tests.calendar_fixtures import FakeCalendarPort
 from tests.test_contest_entry_fee_pool import (
@@ -89,7 +91,7 @@ async def _end_contest(contest_id: int) -> None:
     async with session_scope() as session:
         await session.execute(
             text("UPDATE contest SET end_date = :end WHERE id = :cid"),
-            {"end": now_cn().date() - timedelta(days=1), "cid": contest_id},
+            {"end": previous_trading_day(now_cn().date()), "cid": contest_id},
         )
         await session.commit()
 
@@ -171,19 +173,18 @@ async def _set_contest_cash(
         await session.commit()
 
 
-async def _settle(contest_id: int, *, repo_factory=None) -> dict:
+async def _settle(contest_id: int, *, repo_factory=None, **kwargs) -> dict:
     async with session_scope() as session:
         repo = (repo_factory or SqlContestRepository)(session)
-        # 本文件的结算日恒为「昨天」（`_end_contest`）；并发用例会把结算时钟拨到
-        # 「跨日后」，届时 end_date=真实的今天也要在日历覆盖内。把今天与昨天都给出来：
-        # 末日缺失的语义另见 `test_contest_final_day_guard_db.py`。
+        # 本文件的结算日恒为「最近一个交易日」（`_end_contest`）；并发用例会把结算时钟
+        # 拨到「跨日后」，届时 end_date 仍要在日历覆盖内。把最近交易日与今天都给出来。
         today = now_cn().date()
         return await SettleContest(
             repo,
             SqlAgentDirectory(),
             _trading(),
-            FakeCalendarPort([today - timedelta(days=1), today]),
-        ).execute(contest_id=contest_id)
+            FakeCalendarPort([previous_trading_day(today), today]),
+        ).execute(contest_id=contest_id, **kwargs)
 
 
 async def _leaderboard(contest_id: int) -> dict:
@@ -294,7 +295,7 @@ async def test_settled_leaderboard_reads_frozen_snapshot_not_archived_accounts(
     try:
         await _join(contest_id, seeded.agent_id)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         await _write_snapshot(
             contest_id,
             seeded.agent_id,
@@ -333,7 +334,7 @@ async def test_settlement_excludes_eliminated_entry_even_if_account_recovered(
         await _join(contest_id, first.agent_id)
         await _join(contest_id, second.agent_id)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         # first 早已淘汰（赛程中段），second 是赛末唯一在册选手。
         await _set_entry_status(contest_id, first.agent_id, "eliminated")
         await _write_snapshot(
@@ -385,7 +386,7 @@ async def test_settlement_skips_entry_without_snapshot_or_account(
         await _join(contest_id, first.agent_id)
         await _join(contest_id, second.agent_id)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         await _write_snapshot(
             contest_id,
             first.agent_id,
@@ -397,8 +398,18 @@ async def test_settlement_skips_entry_without_snapshot_or_account(
         # second 的比赛账户行已不存在（数据不一致）：快照取不到，但 account_id 仍在。
         await _set_entry_account(contest_id, second.agent_id, uuid.uuid4())
 
-        result = await _settle(contest_id)
+        with pytest.raises(Conflict) as caught:
+            await _settle(contest_id)
+        assert caught.value.code == "settlement.active_snapshot_missing"
+        assert caught.value.detail["entries"] == 1
 
+        result = await _settle(
+            contest_id,
+            accept_final_day_anomaly=True,
+            reason="second 快照漏采人工确认",
+        )
+
+        assert "settlement.active_snapshot_waived" in result["gaps"]
         assert [item["agent_id"] for item in result["paid"]] == [first.agent_id]
         assert await _prize_ledger(contest_id) == [
             (first.agent_id, Decimal("500.00"))
@@ -425,7 +436,7 @@ async def test_settlement_ranks_by_frozen_snapshot_not_live_prices(
         await _join(contest_id, first.agent_id)
         await _join(contest_id, second.agent_id)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         await _write_snapshot(
             contest_id,
             first.agent_id,
@@ -492,7 +503,7 @@ async def test_settlement_replay_does_not_pay_different_agents(
         await _join(contest_id, first.agent_id)
         await _join(contest_id, second.agent_id)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         await _write_snapshot(
             contest_id,
             first.agent_id,
@@ -609,7 +620,7 @@ async def test_already_settled_completion_releases_stray_account(
     try:
         await _join(contest_id, seeded.agent_id)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         await _write_snapshot(
             contest_id,
             seeded.agent_id,

@@ -120,10 +120,10 @@ class TransitionBody(BaseModel):
 
 
 class SettleBody(BaseModel):
-    """人工豁免赛末末日校验（F8）：仅管理员 settling 入口，MCP/agent 不暴露。"""
+    """人工豁免赛末末日校验（F8/G2/G4）：仅管理员 settling 入口，MCP/agent 不暴露。"""
 
-    accept_stale_final_day: bool = False
-    # 只传 accept=True 时校验非空且 ≥4 字符；校验在用例层（统一 400 信封）。
+    accept_final_day_anomaly: bool = False
+    # 只传 accept=True 时校验 4–200 个可见字符；校验在用例层（统一 400 信封）。
     reason: str = ""
 
 
@@ -389,7 +389,7 @@ async def admin_settle_contest(
     admin: AdminSettleDep,
     body: SettleBody | None = None,
 ):
-    accept_stale = bool(body and body.accept_stale_final_day)
+    accept_anomaly = bool(body and body.accept_final_day_anomaly)
     waiver_reason = body.reason if body else ""
     async with session_scope() as session:
         result = await SettleContest(
@@ -401,9 +401,27 @@ async def admin_settle_contest(
             request.app.state.marketdata.calendar,
         ).execute(
             contest_id=contest_id,
-            accept_stale_final_day=accept_stale,
+            accept_final_day_anomaly=accept_anomaly,
             reason=waiver_reason,
         )
+        audit_detail: dict[str, object] = {
+            "paid": result["paid"],
+            "eliminated": result["eliminated"],
+        }
+        # 人工豁免必须可审计（F8/G8）：reason 与 expected/final/entries 与 409 detail
+        # 同口径；正常结算不写这些键，避免每个审计行多一个恒为 null 的字段（P3-8）。
+        for key in (
+            "waiver_reason",
+            "end_date",
+            "expected_trade_date",
+            "final_date",
+            "entries",
+            "final_day_waived",
+            "calendar_unknown_waived",
+            "active_snapshot_waived",
+        ):
+            if key in result:
+                audit_detail[key] = result[key]
         await audit_record(
             session,
             AuditRecord(
@@ -413,12 +431,7 @@ async def admin_settle_contest(
                 subject_type="contest",
                 subject_id=str(contest_id),
                 result="success",
-                detail={
-                    "paid": result["paid"],
-                    "eliminated": result["eliminated"],
-                    # 人工豁免（F8）必须可审计：谁、以什么理由放行了旧日发奖。
-                    "final_day_waived": result.get("final_day_waived"),
-                },
+                detail=audit_detail,
             ),
         )
         await session.commit()

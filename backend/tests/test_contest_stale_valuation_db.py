@@ -20,7 +20,7 @@ A 股模拟盘赛期短、停牌常见，按 0 计会把人误杀出局，所以
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 
 import pytest
@@ -34,6 +34,7 @@ from app.competition.application.contests import (
 )
 from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import CN_TZ, now_cn
 from tests.calendar_fixtures import FakeCalendarPort
@@ -397,7 +398,7 @@ async def test_settlement_reports_stale_codes_and_frozen_row_shows_them() -> Non
         contest_id = await _create_contest(tag, prize_pool=Decimal("6000.00"), running=True)
         await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         missing = _code(2)
         # 冻结日净值按 last_price 算出（101000），健康户按实时价（101100）。
         await _write_snapshot(

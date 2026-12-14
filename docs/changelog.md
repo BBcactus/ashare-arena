@@ -11,6 +11,24 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #318 第二轮评审修复（G1–G9，2026-12-14）
+
+- **来源**：PR #318 对抗复评（head `3e80c605`）仍报 F1 非交易日分支 P1，另两条 P2/P3；协调端补充 G8 豁免留痕 / G9 UpdateContest 回退。**不改名次/奖金算法，不新增迁移**。
+- **G1 非交易日覆盖性**：`expected` 改为「交易日=`end_date`，否则 `previous_trading_day(end_date)`」，并要求日历真的包含 expected；不覆盖先 `refresh()` 一次，仍缺 → `409 settlement.calendar_not_covering_end_date`（`detail` 带 `end_date/expected/calendar_last/entries/reason`）。彻底移除非交易日 `latest_on_or_before` 的静默降级；交易日/非交易日同口径。
+- **G2 豁免覆盖三类异常**：`accept_stale_final_day` 更名 `accept_final_day_anomaly`。覆盖①末日缺失/无任何合格快照（gap `final_day_waived`）、②日历不可用/未覆盖（gap `calendar_unknown_waived`，按现有 final_date 正常发奖/收口）、③可发奖 ACTIVE 缺末日快照（gap `active_snapshot_waived`）。不满足条件零副作用；MCP/agent 不暴露。
+- **G3 ACTIVE 缺末日快照**：`final_date == expected` 时统计「ACTIVE 且最新快照日 != expected」，>0 → `409 settlement.active_snapshot_missing`（`detail` 带 expected/entries），不再静默让在册者失去名次/奖金；可被 G2 豁免，其余人照常发奖。
+- **G4 reason 清洗与上限**：去掉空白、零宽与 Unicode 格式/控制字符后计长度，必须 4–200；`"  abcd  "` 存 `"abcd"`，零宽凑数/超长 400 `settlement.waiver_reason_required`。
+- **G5 entries 统一**：`final_day_snapshot_missing`/`calendar_behind_end_date`/`active_snapshot_missing` = 「受影响的合格报名数」；`calendar_not_covering_end_date`/`calendar_unavailable` = 全部合格报名数。新增 3 报名判别用例（final/expected/更早）钉住新口径；api-reference 逐码写清。
+- **G6 锁内复核不取日历**：预读 end_date 并**总是**预取日历（含当时无报名的场次，兜住并发报名）；`FOR UPDATE` 后只比较 end_date，变了立即 `409 settlement.contest_changed`（`detail` 两个日期），锁内不再 `_load_calendar/refresh`。新用例用「预读后改 end_date 的 repo」断言该码且日历只取一次。
+- **G7 事件契约**：`contest.finished` payload 回写 `reason/waiver_reason/end_date/expected_trade_date/final_date/entries` 与类别字段；`docs/event-catalog.md` 同步。
+- **G8 豁免留痕**：三类豁免的 gap/事件/审计都带 `waiver_reason` 与 expected/final/entries（与 409 detail 同口径）；审计不再对正常结算写恒为 null 的 `final_day_waived`（顺收 P3-8）。路由/事件/审计用例断言齐全。
+- **G9 UpdateContest 行锁**：改 `get_contest_for_update` + 锁内重读，防锁外 stale `settled_at=None` 在结算提交后整行写回、抹掉幂等锚点。真库用例用「get_contest 返回 stale 行」的仓储包装器复现，修复后 409 `contest.settled` 且 settled_at 保持原值。
+- **顺收 P3-5**：reason 校验移到赛事存在性之后（不存在 → 404，而不是 400）。
+- **红→绿 / 变异**：G1 复现「周日 end_date + 日历只到周四」当前 HEAD **200 结算按周四发奖**；修复后 409、补齐日历后正常发奖。逐项回退变异：G1 1 failed、G2 2、G3 1、G4 1、G5 1、G6 1、G8 2、G9 1（全部恢复后相关套件绿）。
+- **门禁**：全量 `python -m pytest -q` **6693 passed / 70 skipped / 0 failed（309.76s）**——临时库全新 `alembic upgrade head`、`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、结束 DROP、去代理。`--collect-only` 与基线 `1ea25ead` 对拍：函数级 5591 → 5619，**无既有用例丢失**（唯一 base-only 是上一轮 F4 改名的 `test_settle_rejects_final_date_after_expected_with_note` → `..._after_expected_trade_day`），本轮净增 10 个测试函数。`ruff check app tests` All checks passed；`mypy app` **543 errors / 575 source files**，与基线 `1ea25ead` 逐行 **0 新增 / 0 消失**；`python scripts/check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261289_board_rank_stale_codes`、`alembic check` 无漂移（无新迁移）；`check-migration.py` 0 新增 / 1 存量；`check-layering.py` `0 个新增违规, 4 个存量`；`check_listener_version_bump --base origin/develop` OK（未动 listener 包）；`--collect-only` 无既有用例丢失。
+- **文档同步**：`contest-config.md` 重写末日校验与豁免三类；`api-reference.md` 新增 `active_snapshot_missing`/`contest_changed`/`calendar_unknown_waived`/`active_snapshot_waived` 并逐码写 entries 定义、settle 请求体更名；`event-catalog.md` 补 `contest.finished` payload；`roadmap.md` #21 追加 G1–G9 并把残余③改为「非 ACTIVE stale」。
+- **残余**：① 非交易日 `end_date` 的 expected 由离线表决定，与线上指数日线若出现休市表漂移以离线表为准（G1 口径）；② 全员淘汰且完全无任何快照时 `final_date is None`，不进入 F3 gap 分支（只收口账户）；③ 非 ACTIVE 报名自身 stale 仍只记 `agent:*.snapshot.stale` gap（roadmap #21 残余③）；④ 取消仍是结算守卫的旁路（P3-7，未在 G 清单内，登记不动）；⑤ 未跑前端与真实赛事结算冒烟。
+
 ### ✅ 已落地：结算末日校验评审修复轮（PR #318 / roadmap #21，2026-12-14）
 
 - **来源**：PR #318 的两路评审（correctness + adversarial）。F1–F9 全修，F10 登记结论。**不改名次/奖金/爆仓算法，不新增迁移**；PR 保持同一分支同一 draft。

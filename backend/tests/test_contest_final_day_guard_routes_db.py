@@ -145,13 +145,69 @@ async def test_settle_route_rejects_short_waiver_reason(
         resp = await api_client.post(
             f"/api/v1/admin/contests/{contest_id}/settle",
             headers=_headers(),
-            json={"accept_stale_final_day": True, "reason": "abc"},
+            json={"accept_final_day_anomaly": True, "reason": "abc"},
         )
 
         assert resp.status_code == 400, resp.text
         payload = resp.json()["data"]
         assert payload["code"] == "settlement.waiver_reason_required"
         assert await _settled_at(contest_id) is None
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_settle_route_audits_calendar_unknown_waiver(
+    api_client, admin_auth, monkeypatch
+) -> None:
+    """日历故障豁免：回执/审计都带 calendar_unknown_waived 与 reason/entries（G2/G8）。"""
+    tag = f"i114rt-cu-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id, seeded = await _seed_route_contest(tag)
+        end = previous_trading_day(now_cn().date())
+        stale = previous_trading_day(end)
+        await _set_end_date(contest_id, end)
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=stale,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+        _set_route_calendar(monkeypatch, UnavailableCalendarPort())
+        reason = "日历源故障人工确认"
+
+        resp = await api_client.post(
+            f"/api/v1/admin/contests/{contest_id}/settle",
+            headers=_headers(),
+            json={"accept_final_day_anomaly": True, "reason": reason},
+        )
+
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()["data"]
+        assert "settlement.calendar_unknown_waived" in payload["gaps"]
+        assert payload["calendar_unknown_waived"] is True
+        assert payload["waiver_reason"] == reason
+        assert payload["end_date"] == end.isoformat()
+        assert payload["entries"] == 2
+        assert await _settled_at(contest_id) is not None
+
+        async with session_scope() as session:
+            row = (
+                await session.execute(
+                    select(AuditLog).where(
+                        AuditLog.action == "admin.contest.settle",
+                        AuditLog.subject_id == str(contest_id),
+                    )
+                )
+            ).scalars().first()
+        assert row is not None
+        assert row.detail["calendar_unknown_waived"] is True
+        assert row.detail["waiver_reason"] == reason
+        assert row.detail["end_date"] == end.isoformat()
+        assert row.detail["entries"] == 2
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 
@@ -181,13 +237,17 @@ async def test_settle_route_audits_waiver_reason(
         resp = await api_client.post(
             f"/api/v1/admin/contests/{contest_id}/settle",
             headers=_headers(),
-            json={"accept_stale_final_day": True, "reason": reason},
+            json={"accept_final_day_anomaly": True, "reason": reason},
         )
 
         assert resp.status_code == 200, resp.text
         payload = resp.json()["data"]
         assert "settlement.final_day_waived" in payload["gaps"]
         assert payload["final_day_waived"] == reason
+        assert payload["waiver_reason"] == reason
+        assert payload["expected_trade_date"] == end.isoformat()
+        assert payload["final_date"] == stale.isoformat()
+        assert payload["entries"] == 2
         assert await _settled_at(contest_id) is not None
 
         async with session_scope() as session:
@@ -201,5 +261,9 @@ async def test_settle_route_audits_waiver_reason(
             ).scalars().first()
         assert row is not None
         assert row.detail["final_day_waived"] == reason
+        assert row.detail["waiver_reason"] == reason
+        assert row.detail["expected_trade_date"] == end.isoformat()
+        assert row.detail["final_date"] == stale.isoformat()
+        assert row.detail["entries"] == 2
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])

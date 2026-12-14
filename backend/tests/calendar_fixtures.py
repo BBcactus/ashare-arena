@@ -23,11 +23,14 @@ class FakeCalendarPort:
 
     def __init__(self, days: Iterable[date] = ()) -> None:
         self._calendar = TradingCalendar.from_dates(days)
+        self.calls = 0
 
     async def get_calendar(self) -> TradingCalendar:
+        self.calls += 1
         return self._calendar
 
     async def refresh(self) -> TradingCalendar:
+        self.calls += 1
         return self._calendar
 
 

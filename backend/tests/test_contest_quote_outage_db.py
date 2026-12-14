@@ -18,7 +18,7 @@ correctness 评审 P2：#314 首版在 `quote.unavailable`（行情端口整体�
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -34,6 +34,7 @@ from app.competition.application.contests import (
 from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.marketdata.domain.models import Quote
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn
 from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
@@ -221,7 +222,7 @@ async def test_leaderboard_and_settlement_replay_distinguish_outage_from_suspens
         contest_id = await _create_contest(tag, prize_pool=Decimal("6000.00"), running=True)
         await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         suspended = _code(2)
         # idx1 整体故障（stale_codes 空）、idx2 单票停牌（stale_codes 有代码）。
         await _write_snapshot(

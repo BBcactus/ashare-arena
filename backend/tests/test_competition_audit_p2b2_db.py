@@ -37,6 +37,7 @@ from app.competition.domain.models import Contest, ContestStatus, Duration, Elig
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
+from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import get_engine, session_scope
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import now_cn
@@ -51,7 +52,7 @@ def _final_day_calendar() -> FakeCalendarPort:
     末日缺失的语义（结算应按交易日历拒绝）由
     `tests/test_contest_final_day_guard_db.py` 专门覆盖。
     """
-    return FakeCalendarPort([now_cn().date() - timedelta(days=1)])
+    return FakeCalendarPort([previous_trading_day(now_cn().date())])
 
 
 # ---------------------------------------------------------------- 造数 / 清理
@@ -121,7 +122,7 @@ async def _end_contest(contest_id: int) -> None:
     async with session_scope() as session:
         await session.execute(
             text("UPDATE contest SET end_date = :end WHERE id = :cid"),
-            {"end": now_cn().date() - timedelta(days=1), "cid": contest_id},
+            {"end": previous_trading_day(now_cn().date()), "cid": contest_id},
         )
         await session.commit()
 
@@ -510,7 +511,7 @@ async def test_settlement_writes_records_for_all_beyond_200() -> None:
         contest_id = await _create_contest(tag, prize_pool=Decimal("6000.00"))
         await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         # idx 越小 return_pct 越高 → 名次 = idx+1；idx≥210 压到爆仓线（-0.90）以下。
         for row in seeded:
             idx = row["idx"]  # 1..250
@@ -701,7 +702,7 @@ async def test_legacy_250_tier_settlement_pays_all_and_flags_beyond_board() -> N
             )
         assert renamed["name"] == f"{tag} 开赛后改名"
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         for row in seeded:
             idx = row["idx"]  # 1..250
             ret = Decimal("0.30") - Decimal(idx - 1) * Decimal("0.001")  # 全部为正，不爆仓
@@ -912,7 +913,7 @@ async def test_settlement_only_archived_entries_falls_back_and_flags() -> None:
         contest_id = await _create_contest(tag, prize_pool=Decimal("1000.00"))
         await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         for row in seeded:
             await _write_snapshot(
                 contest_id,
@@ -1000,7 +1001,7 @@ async def test_settlement_flags_underfunded_prize_pool_without_blocking() -> Non
         contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"))
         await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
         await _end_contest(contest_id)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         await _write_snapshot(
             contest_id,
             seeded[0]["agent_id"],

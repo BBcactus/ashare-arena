@@ -53,14 +53,14 @@ from tests.test_contest_entry_fee_pool import _trading
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 
-async def _settle(contest_id: int, calendar) -> dict:
+async def _settle(contest_id: int, calendar, **kwargs) -> dict:
     async with session_scope() as session:
         return await SettleContest(
             SqlContestRepository(session),
             SqlAgentDirectory(),
             _trading(),
             calendar,
-        ).execute(contest_id=contest_id)
+        ).execute(contest_id=contest_id, **kwargs)
 
 
 async def _set_end_date(contest_id: int, end: date) -> None:
@@ -97,8 +97,9 @@ async def test_settlement_refuses_when_final_trading_day_snapshot_missing() -> N
     contest_id = 0
     try:
         contest_id, seeded = await _seed_two_active(tag)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         stale_day = final_day - timedelta(days=1)
+        await _set_end_date(contest_id, final_day)
         for row in seeded:
             await _write_snapshot(
                 contest_id,
@@ -139,7 +140,7 @@ async def test_settlement_pays_when_final_trading_day_snapshot_present() -> None
     contest_id = 0
     try:
         contest_id, seeded = await _seed_two_active(tag)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         await _write_snapshot(
             contest_id,
             seeded[0]["agent_id"],
@@ -246,7 +247,7 @@ async def test_archived_replay_completes_with_final_day_gap_and_no_double_pay() 
     contest_id = 0
     try:
         contest_id, seeded = await _seed_two_active(tag, prize_pool="1000.00")
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
         stale_day = final_day - timedelta(days=1)
         for row in seeded:
             await _write_snapshot(
@@ -294,7 +295,8 @@ async def test_settlement_fails_closed_when_calendar_unavailable(calendar) -> No
     contest_id = 0
     try:
         contest_id, seeded = await _seed_two_active(tag)
-        final_day = now_cn().date() - timedelta(days=1)
+        final_day = previous_trading_day(now_cn().date())
+        await _set_end_date(contest_id, final_day)
         for row in seeded:
             await _write_snapshot(
                 contest_id,
