@@ -96,15 +96,24 @@ class ProtectActionBody(BaseModel):
     """保护单触发后的动作（§5.5）。"""
 
     type: str = Field(..., description="far_limit / opposite_best / own_best / limit")
-    price: Decimal | None = Field(None, description="type=limit 时的限价")
-    buffer_bps: Decimal | None = Field(None, description="opposite_best 的让价（基点）")
+    price: Decimal | None = Field(
+        None,
+        description="type=limit 时的限价（0.01 的整数倍，0.01–1000000）",
+    )
+    buffer_bps: Decimal | None = Field(
+        None, description="opposite_best 的让价（基点，0–10000）"
+    )
 
 
 class ProtectBody(BaseModel):
     """买入时绑定服务端止损/止盈（OCO，执行链 S1）。"""
 
-    stop_loss_price: Decimal | None = Field(None, description="止损价（低于当前价）")
-    take_profit_price: Decimal | None = Field(None, description="止盈价（高于当前价）")
+    stop_loss_price: Decimal | None = Field(
+        None, description="止损价（低于当前价；0.01 的整数倍，0.01–1000000）"
+    )
+    take_profit_price: Decimal | None = Field(
+        None, description="止盈价（高于当前价；0.01 的整数倍，0.01–1000000）"
+    )
     stop_loss_pct: Decimal | None = Field(None, description="止损回撤百分比，如 -5")
     take_profit_pct: Decimal | None = Field(None, description="止盈百分比，如 10")
     qty: int | None = Field(None, description="保护数量，默认=本单数量且不得超过")
