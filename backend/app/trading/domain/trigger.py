@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
@@ -386,7 +386,13 @@ def action_price(
         requested = _dec(action.get("price"))
         if requested is None or requested <= 0:
             return ActionPrice(None, None, False, "trigger.invalid_action")
-        return ActionPrice(round_price(requested), requested, False)
+        try:
+            price = round_price(requested)
+        except (InvalidOperation, ArithmeticError, ValueError):
+            # 历史数据里可能已有超出可表示范围的限价；返回阻断原因让引擎写
+            # `last_block_reason`，不要每轮抛异常（agent 看不到信号）。
+            return ActionPrice(None, requested, False, "trigger.price_invalid")
+        return ActionPrice(price, requested, False)
 
     if kind == "far_limit":
         requested = _sell_or_buy(side, band.effective_lo, band.effective_hi)
@@ -418,7 +424,10 @@ def action_price(
     else:
         return ActionPrice(None, None, False, "trigger.invalid_action")
 
-    price = round_price(requested)
+    try:
+        price = round_price(requested)
+    except (InvalidOperation, ArithmeticError, ValueError):
+        return ActionPrice(None, requested, False, "trigger.price_invalid")
     clamped = False
     if band.effective_lo is not None and price < band.effective_lo:
         price, clamped = band.effective_lo, True

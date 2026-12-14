@@ -354,6 +354,142 @@ def test_pct_legs_keep_their_own_validation():
     assert spec.take_ratio == Decimal(10)
 
 
+# --------------------------------------- pct 解析价与 buffer_bps（第三轮 L1/L2）
+
+
+@pytest.mark.parametrize("pct", ["-99.99", "-99.999", "-99.96"])
+def test_stop_pct_that_resolves_below_one_cent_is_rejected(pct):
+    """现价 10.00：pct ≤ -99.96 会把止损解析到 0.00，绑定期直接拒。"""
+    with pytest.raises(InvalidArgument) as exc:
+        validate_protect(
+            {"stop_loss_pct": pct},
+            side=Side.BUY,
+            qty=1000,
+            current_price=Decimal("10.00"),
+        )
+    assert exc.value.code == "trigger.price_invalid"
+    assert exc.value.detail == {"field": "stop_loss_pct", "value": pct, "price": "0.00"}
+
+
+@pytest.mark.parametrize(
+    ("pct", "current"),
+    [
+        ("-99.95", "10.00"),  # 10 * 0.0005 = 0.005 → 0.01
+        ("-99.9", "10.00"),  # 10 * 0.001 = 0.01
+        ("-99.5", "1.00"),  # 1 * 0.005 = 0.005 → 0.01
+    ],
+)
+def test_stop_pct_that_still_resolves_to_a_cent_is_accepted(pct, current):
+    spec = validate_protect(
+        {"stop_loss_pct": pct},
+        side=Side.BUY,
+        qty=1000,
+        current_price=Decimal(current),
+    )
+    assert spec.stop_ratio == Decimal(pct)
+
+
+async def test_stop_pct_activation_marks_unresolvable_leg_rejected():
+    """绑定时现价 10.00 通过；成交成本 4.00 时解析成 0.00 → 该腿 rejected。"""
+    repo = FakeTriggerRepo()
+    order = _order(status=OrderStatus.FILLED, filled_qty=1000)
+    legs = []
+    for trigger in bind_protection(
+        order, {"stop_loss_pct": "-99.9"}, current_price=Decimal("10.00"), now=NOW
+    ):
+        legs.append(await repo.add_trigger(trigger))
+    position = Position(
+        account_id=ACCOUNT,
+        code="600000",
+        qty_total=1000,
+        qty_available=1000,
+        frozen_qty=0,
+        cost_price=Decimal("4.00"),
+    )
+    await on_buy_fill(repo, order, position, now=NOW)
+    leg = repo.triggers[legs[0].id]
+    assert leg.status is TriggerStatus.REJECTED
+    assert leg.reason == "trigger.price_unresolvable"
+
+
+async def test_stop_pct_activation_keeps_resolvable_leg_armed():
+    repo = FakeTriggerRepo()
+    order = _order(status=OrderStatus.FILLED, filled_qty=1000)
+    legs = await _bound(repo, {"stop_loss_pct": "-5"})
+    await on_buy_fill(repo, order, _position(), now=NOW)
+    leg = repo.triggers[legs[0].id]
+    assert leg.status is TriggerStatus.ARMED
+    assert leg.trigger_spec["value"] == "9.50"
+
+
+@pytest.mark.parametrize("pct", ["100", "0.01"])
+def test_take_pct_resolved_price_is_bounded(pct):
+    """止盈比例解析价超上限 → 拒绝；0.01% 在当前价下仍是合法的一分以上。"""
+    if pct == "100":
+        with pytest.raises(InvalidArgument) as exc:
+            validate_protect(
+                {"take_profit_pct": pct},
+                side=Side.BUY,
+                qty=1000,
+                current_price=Decimal("1000000.00"),
+            )
+        assert exc.value.code == "trigger.price_invalid"
+        assert exc.value.detail["field"] == "take_profit_pct"
+        return
+    spec = validate_protect(
+        {"take_profit_pct": pct},
+        side=Side.BUY,
+        qty=1000,
+        current_price=Decimal("10.00"),
+    )
+    assert spec.take_ratio == Decimal("0.01")
+
+
+@pytest.mark.parametrize("value", ["1e100", "1e27", "10001"])
+def test_action_buffer_bps_above_ceiling_is_rejected(value):
+    protect = {
+        "stop_loss_price": "9.50",
+        "take_action": {"type": "opposite_best", "buffer_bps": value},
+    }
+    with pytest.raises(InvalidArgument) as exc:
+        validate_protect(
+            protect, side=Side.BUY, qty=1000, current_price=Decimal("10.00")
+        )
+    assert exc.value.code == "trigger.invalid_action"
+    assert exc.value.detail == {"field": "take_action.buffer_bps", "value": value}
+
+
+@pytest.mark.parametrize("value", ["0", "10000"])
+def test_action_buffer_bps_boundaries_are_accepted(value):
+    spec = validate_protect(
+        {
+            "take_profit_price": "11.00",
+            "take_action": {"type": "opposite_best", "buffer_bps": value},
+        },
+        side=Side.BUY,
+        qty=1000,
+        current_price=Decimal("10.00"),
+    )
+    assert spec.take_action["buffer_bps"] == str(Decimal(value))
+
+
+# --------------------------------------------- _quote_price 非正/不可表示（L3）
+
+
+@pytest.mark.parametrize("current", [None, "0", "-1", "0.004", "NaN", "1e100"])
+def test_missing_or_unrepresentable_current_price_is_quote_missing(current):
+    """量化后 ≤0 / 不可表示 / 非有限 → `quote.missing`，不是价格网格错误。"""
+    current_price = None if current is None else Decimal(current)
+    with pytest.raises(InvalidArgument) as exc:
+        validate_protect(
+            {"stop_loss_price": "9.50"},
+            side=Side.BUY,
+            qty=1000,
+            current_price=current_price,
+        )
+    assert exc.value.code == "quote.missing"
+
+
 @pytest.mark.parametrize(
     "protect",
     [

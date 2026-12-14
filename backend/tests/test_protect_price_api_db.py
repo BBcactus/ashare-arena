@@ -144,15 +144,21 @@ def _owner_headers(fixture: GateFixture) -> dict[str, str]:
     }
 
 
-def _fresh_quote() -> QuoteView:
+def _fresh_quote(
+    *,
+    price: str = "10.00",
+    prev_close: str = "10.00",
+    limit_up: str = "11.00",
+    limit_down: str = "9.00",
+) -> QuoteView:
     now = datetime.now(CN_TZ)
     return QuoteView(
         code=CODE,
         name="浦发银行",
-        price=Decimal("10.00"),
-        prev_close=Decimal("10.00"),
-        limit_up=Decimal("11.00"),
-        limit_down=Decimal("9.00"),
+        price=Decimal(price),
+        prev_close=Decimal(prev_close),
+        limit_up=Decimal(limit_up),
+        limit_down=Decimal(limit_down),
         as_of=now,
         ingested_at=now,
         trade_date=now.date(),
@@ -210,4 +216,48 @@ async def test_extreme_action_price_returns_4xx_not_500(
     assert after == before, "拒单不得产生订单/触发单/成交或改动资金"
     assert before["frozen_cash"] == Decimal("0.00")
     assert before["oms_order"] == 0
+    assert await _rejected_count(trading_agent.agent_id) == rejected_before + 1
+
+
+async def test_quote_that_quantizes_to_zero_returns_quote_missing(
+    api_client: AsyncClient,
+    trading_agent: GateFixture,
+    monkeypatch,
+) -> None:
+    """现价 0.004 量化到分是 0.00：pct 腿也应 422 `quote.missing`，不是 500。"""
+    _pin_continuous_session(monkeypatch)
+    monkeypatch.setattr(
+        app.state.trading,
+        "market",
+        FakeMarket(
+            _fresh_quote(
+                price="0.004",
+                prev_close="0.01",
+                limit_up="0.011",
+                limit_down="0.009",
+            ),
+            _book(),
+        ),
+    )
+    await _seed_security()
+
+    before = await _account_state(trading_agent.account_id)
+    rejected_before = await _rejected_count(trading_agent.agent_id)
+
+    response = await api_client.post(
+        "/api/v1/order",
+        headers=_owner_headers(trading_agent),
+        json={
+            "code": CODE,
+            "side": "buy",
+            "price": 0.01,
+            "qty": 100,
+            "reason": "量化现价为 0",
+            "protect": {"stop_loss_pct": "-5"},
+        },
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["data"]["code"] == "quote.missing", response.text
+    assert await _account_state(trading_agent.account_id) == before
     assert await _rejected_count(trading_agent.agent_id) == rejected_before + 1

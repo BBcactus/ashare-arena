@@ -59,6 +59,11 @@ EVALUABLE = (TriggerStatus.ARMED,)
 #: 下限是分（`CENT`），同时保证量化后的值不会退化成 0.00 让止损永不命中。
 MAX_PROTECT_PRICE = Decimal(1000000)
 
+#: `opposite_best` 的让价上限（100%）。超过这个值不是业务策略，是误输入：
+#: 触发时要算 `requested * (1 ± bps/10000)`，极端值会让 `round_price` 抛
+#: `InvalidOperation`，该腿每轮异常且没有 `last_block_reason`。
+MAX_ACTION_BUFFER_BPS = Decimal(10000)
+
 
 def _dec(value: Any, *, field: str) -> Decimal:
     try:
@@ -130,6 +135,35 @@ def _quote_price(value: Any) -> Decimal:
     return rounded
 
 
+def _pct_level(
+    ratio: Decimal, current: Decimal, *, field: str
+) -> Decimal:
+    """按绑定时现价解析 pct 腿的绝对价，并校验它落在可表示区间。
+
+    pct 在成交激活时按 `position.cost_price` 解析；绑定期的现价是当时能做到的
+    最好预检。`-100` 附近的比例会把价格算成 0.00（如现价 10.00、`-99.99%`
+    → 0.001 → 量化 0.00），触发单随后永远处于 `trigger.invalid_spec`——与
+    `stop_loss_price=1e-100` 是同一种「看起来有止损、实际永不触发」。
+    """
+    try:
+        resolved = round_price(
+            current * (Decimal(1) + ratio / Decimal(100))
+        )
+    except (InvalidOperation, ArithmeticError, ValueError) as exc:
+        raise InvalidArgument(
+            f"{field} {ratio}% 解析价超出可表示范围",
+            code="trigger.price_invalid",
+            detail={"field": field, "value": str(ratio)},
+        ) from exc
+    if resolved < CENT or resolved > MAX_PROTECT_PRICE:
+        raise InvalidArgument(
+            f"{field} {ratio}% 解析价 {resolved} 必须在 {CENT}–{MAX_PROTECT_PRICE} 之间",
+            code="trigger.price_invalid",
+            detail={"field": field, "value": str(ratio), "price": str(resolved)},
+        )
+    return resolved
+
+
 def _spec_for(level: Decimal | None, pct: Decimal | None, *, op: str) -> TriggerSpec:
     spec: TriggerSpec = {"type": "price", "op": op}
     if level is not None:
@@ -160,8 +194,12 @@ def _action_for(
         action["price"] = str(price)
     if kind == "opposite_best" and raw.get("buffer_bps") is not None:
         bps = _dec(raw.get("buffer_bps"), field=f"{field}.buffer_bps")
-        if bps < 0:
-            raise InvalidArgument("buffer_bps 不能为负", code="trigger.invalid_action")
+        if bps < 0 or bps > MAX_ACTION_BUFFER_BPS:
+            raise InvalidArgument(
+                f"buffer_bps 必须在 0–{MAX_ACTION_BUFFER_BPS} 之间（{MAX_ACTION_BUFFER_BPS} 基点 = 100%）",
+                code="trigger.invalid_action",
+                detail={"field": f"{field}.buffer_bps", "value": str(raw.get("buffer_bps"))},
+            )
         action["buffer_bps"] = str(bps)
     return action
 
@@ -251,6 +289,9 @@ def validate_protect(
                 "止损比例为负百分数（如 -5 表示回撤 5%）且不低于 -100",
                 code="trigger.price_invalid",
             )
+        # 绑定期预检：按当前现价解析出的绝对价必须至少是一分，否则成交激活后
+        # 该腿会变成 `price lte 0.00`（或 value 缺失）永不触发。
+        _pct_level(stop_ratio, current, field="stop_loss_pct")
 
     take_level: Decimal | None = None
     take_ratio: Decimal | None = None
@@ -269,6 +310,7 @@ def validate_protect(
                 "止盈比例为正百分数（如 10 表示盈利 10%）且不超过 100",
                 code="trigger.price_invalid",
             )
+        _pct_level(take_ratio, current, field="take_profit_pct")
 
     qty_raw = protect.get("qty")
     if qty_raw is None:
@@ -485,31 +527,45 @@ async def on_buy_fill(
             reserved_qty=min(fresh.qty, order.filled_qty),
             updated_at=now,
         )
-        fresh = replace(
-            fresh,
-            trigger_spec=_resolve_pct(fresh.trigger_spec, position, now),
+        resolved_spec, unresolvable = _resolve_pct(
+            fresh.trigger_spec, position, now
         )
+        fresh = replace(fresh, trigger_spec=resolved_spec)
+        if unresolvable:
+            # 绑定期用现价预检过；成交价（成本价）可能与绑定时不同，仍可能把
+            # pct 解析到不足一分。留成 armed 只会每轮 no_data 且 agent 无感，
+            # 直接终结该腿，查询/拒因里能看到 `trigger.price_unresolvable`。
+            fresh = replace(
+                fresh,
+                status=TriggerStatus.REJECTED,
+                reason="trigger.price_unresolvable",
+                reserved_qty=0,
+            )
         await repo.save_trigger(fresh)
 
 
 def _resolve_pct(
     spec: TriggerSpec, position: Position | None, now: datetime
-) -> TriggerSpec:
-    """把 pct 条件解析成按成本价的绝对价格（已解析过则保持不变）。"""
+) -> tuple[TriggerSpec, bool]:
+    """把 pct 条件解析成按成本价的绝对价格（已解析过则保持不变）。
+
+    返回 `(spec, unresolvable)`；后者为 `True` 表示成本价解析出的绝对价不足
+    一分或超过保护价格上限——该腿永远无法触发，调用方应直接终结它。
+    """
     pct = spec.get("pct")
     if pct is None or spec.get("value") is not None:
-        return spec
+        return spec, False
     if position is None or position.cost_price <= 0:
-        return spec
+        return spec, False
     ratio = _dec(pct, field="trigger.pct")
     price = round_price(position.cost_price * (Decimal(1) + ratio / Decimal(100)))
-    if price <= 0:
-        return spec
+    if price < CENT or price > MAX_PROTECT_PRICE:
+        return spec, True
     resolved = dict(spec)
     resolved["value"] = str(price)
     resolved["resolved_at"] = now.isoformat()
     resolved["cost_price"] = str(position.cost_price)
-    return resolved
+    return resolved, False
 
 
 async def reconcile_position(

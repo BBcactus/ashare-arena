@@ -100,7 +100,9 @@ class ProtectActionBody(BaseModel):
         None,
         description="type=limit 时的限价（0.01 的整数倍，0.01–1000000）",
     )
-    buffer_bps: Decimal | None = Field(None, description="opposite_best 的让价（基点）")
+    buffer_bps: Decimal | None = Field(
+        None, description="opposite_best 的让价（基点，0–10000）"
+    )
 
 
 class ProtectBody(BaseModel):

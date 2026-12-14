@@ -228,7 +228,7 @@ CODE_HINT: dict[str, str] = {
     "trigger.invalid_qty": "protect.qty 必须 >0 且不超过本单数量；不传默认=本单数量",
     "trigger.invalid_action": "stop_action/take_action 的 type 只能是 far_limit/opposite_best/"
     "own_best/limit；type=limit 必须带 price，且 price 必须是 0.01 的整数倍、"
-    "在 0.01–1000000 之间",
+    "在 0.01–1000000 之间；opposite_best 的 buffer_bps 必须在 0–10000（基点）",
     "trigger.not_found": "trigger_id 不对或不属于你；order_query(kind=triggers) 看当前保护单",
     "trigger.not_cancellable": "该保护单已经触发或在途，撤不了；看 order_query(kind=orders) 等子单终态",
     "trigger.disabled": "服务端保护当前被管理员关闭；去掉 protect 重新下单，或让 owner 联系管理员",
@@ -557,7 +557,8 @@ async def order_place(
             "（绝对值，0.01 的整数倍且在 0.01–1000000 之间，止损<现价、止盈>现价）、"
             "stop_loss_pct / take_profit_pct（百分比，止损为负）、qty（默认=本单数量）、"
             "stop_action / take_action（{type: far_limit|opposite_best|own_best|limit, "
-            "price?, buffer_bps?}；limit 的 price 同绝对值价格规则；默认止损 far_limit、"
+            "price?, buffer_bps?}；limit 的 price 同绝对值价格规则，buffer_bps 限 0–10000；"
+            "默认止损 far_limit、"
             "止盈 opposite_best）。至少一腿；卖单不可绑定。"
         ),
     ] = None,
