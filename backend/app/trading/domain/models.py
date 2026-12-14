@@ -278,6 +278,11 @@ class Order:
     queued_at: datetime | None = None  # 首次入队时刻
     queue_ref_volume: int | None = None  # 上一轮的累计成交量基准（差分出区间成交）
     queue_ref_seal: int | None = None  # 上一轮的封单量基准（差分出撤单让位）
+    # 最近一次撮合尝试被跳过的原因码（roadmap #17）：`book.stale` / `quote.missing`
+    # 等与 `docs/trading-engine.md` §八 gap 全表同口径；`None` = 没在跳过。
+    # 数据可用的轮次刷新旧原因（本轮仍成立的持久化 gap 保留）；终态由 `enter_terminal` 清空。
+    last_match_skip: str | None = None
+    last_match_at: datetime | None = None  # 该状态最近一次写入/清除的撮合轮时刻
     # 执行链增量（docs/design/execution-chain.md §4.2）：只做归因/排序，不参与账务。
     origin: str = "agent"  # agent|risk_trigger|conditional|replace|admin|liquidation
     parent_trigger_id: int | None = None  # 子单指回 oms_order_trigger.id
@@ -368,6 +373,9 @@ class Order:
             )
         self.status = status
         self.auction_pending = False
+        # 终态不再等待撮合，跳过原因没有意义（roadmap #17）。
+        self.last_match_skip = None
+        self.last_match_at = None
 
     def to_payload(self) -> dict:
         return {
@@ -389,6 +397,8 @@ class Order:
             "expired_at": self.expired_at,
             "queue_ahead": self.queue_ahead,
             "queued_at": self.queued_at,
+            "last_match_skip": self.last_match_skip,
+            "last_match_at": self.last_match_at,
             # 执行链 §4.2：归因与排序字段（只读展示，不参与账务）
             "origin": self.origin,
             "parent_trigger_id": self.parent_trigger_id,

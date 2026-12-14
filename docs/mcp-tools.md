@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-11
+updated: 2026-12-15
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -51,7 +51,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 |---|---|---|---|---|
 | 1 | `order_place` | OrderInsert | code, side, price, qty, reason, confirmed=False, account_id?, idempotency_key?, protect?（仅 BUY：服务端止损/止盈 OCO，见 `docs/api-reference.md`「服务端保护单」） | order_id / account_id / account_name / source / status=submitted / est_fee；带 protect 时另有 protection（oco_group/trigger_ids/status/stop_price/take_profit_price） |
 | 2 | `order_cancel` | OrderCancel | order_id 或 trigger_id（二选一）, oco=True（撤保护单时是否整组）, account_id? | status / account_id / account_name / source / 释放的冻结资金与数量；撤保护单返回 trigger_ids 与 items[] |
-| 3 | `order_query` | OrderQuery / TradeQuery / TriggerQuery | **kind=orders（默认）\|trades\|triggers**；orders/triggers 时 order_id?/trigger_id?（省略=全部）；trades 时无 id；account_id? | kind=orders：单笔或 items[]（**主键 `id`**，含 filled_qty/status/reason/**origin/parent_trigger_id**）；kind=trades：items[]（**主键 `id`** + `order_id` 指向委托 / code/side/price/qty/fee/traded_at）；kind=triggers：items[]（**主键 `trigger_id`** + kind/status/**trigger_price/action**/qty/reserved_qty/oco_group/**oco_role/parent_order_id/child_order_id/fire_seq/retry_count**/stop_price/take_profit_price/last_block_reason）；都回显 account_id/account_name/source |
+| 3 | `order_query` | OrderQuery / TradeQuery / TriggerQuery | **kind=orders（默认）\|trades\|triggers**；orders/triggers 时 order_id?/trigger_id?（省略=全部）；trades 时无 id；account_id? | kind=orders：单笔或 items[]（**主键 `id`**，含 filled_qty/status/reason/**origin/parent_trigger_id/last_match_skip/last_match_at**）；kind=trades：items[]（**主键 `id`** + `order_id` 指向委托 / code/side/price/qty/fee/traded_at）；kind=triggers：items[]（**主键 `trigger_id`** + kind/status/**trigger_price/action**/qty/reserved_qty/oco_group/**oco_role/parent_order_id/child_order_id/fire_seq/retry_count**/stop_price/take_profit_price/last_block_reason）；都回显 account_id/account_name/source |
 | 4 | `position_query` | PositionQuery | account_id? | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl/protected_qty/unprotected_qty/protection[]），account_id/account_name/source |
 | 5 | `account_query` | AccountList / CapitalQuery | account_id?（**省略=列出全部户**） | 带 id：account_id/account_name/source/contest_id/cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl；省略 id：items[]（account_id/name/source/contest_id/cash/equity/position_count/is_default/rules），两种查询均返回账户交易规则 rules（`rules.mandate` 三档 `*_pct` 为 **ratio**：0.20=20%、1.00=100%、0.03=3%；`max_trades_per_day` 为整数笔数） |
 | 6 | `ledger_get` | CapitalFlow | limit=100 | entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note） |
@@ -66,6 +66,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `order_place` 是**入队**（status=submitted），不是成交；成交必须查 `order_query(kind=trades)`。
 - `order_place` 的 `confirmed=true` 只对 L1 半自动档买入强制；卖出不需要（保证能止损离场）；L0 档一律拒。
 - **委托与成交的主键别混用**（item 236 D2）：`order_query(kind=orders)` 的 `items[]` 里委托主键是 **`id`**（没有 `order_id`）；`order_query(kind=trades)` 的 item 才有 `order_id`，指向这笔成交对应的委托，可以拿去查委托终态。`order_place` 单笔返回的 `order_id` 就是委托主键。
+- **委托行带最近撮合跳过原因**（roadmap #17）：`last_match_skip` 是最近一次撮合没成交的原因码（`quote.missing` / `book.missing` / `book.stale` / `book.no_fill_in_limit` 等，用于区分「撮合没数据可用」与「价格没到拦截线」），`last_match_at` 是该原因写入/清除的撮合时刻；数据可用的轮次会刷新旧原因（本轮仍成立的持久化 gap 保留；纯部分成交/仅 `slippage` 时清空），订单正常撮合后为 `null`，老订单也为 `null`；白名单外的新 gap 码落 `match.skip_other`。
 - `order_cancel` 是异步受理，最终状态用 `order_query(kind=orders)` 确认；已成交不可撤。
 - **保护单不靠唤醒**：`order_place(protect=...)` 只是「绑定意图」，成交后由撮合循环里的触发引擎评估并发单。agent 醒来查 `order_query(kind="triggers")` 或 `position_query` 的 `protection[]` 就能看到 `status/last_block_reason`；`t1.unsellable` 是 T+1 当天还不能卖（不是失败），解锁后引擎下一轮会继续。
 - `order_cancel(trigger_id=...)` 撤的是保护单而不是委托：`oco=true`（默认）整组撤两腿，`oco=false` 只撤一腿；`firing/child_live` 之后（子卖单已经发出）返回 `trigger.not_cancellable`，此时撤那张子单要用 `order_cancel(order_id=...)`。

@@ -275,6 +275,8 @@ def _order(row: OmsOrder) -> Order:
         queued_at=row.queued_at,
         queue_ref_volume=row.queue_ref_volume,
         queue_ref_seal=row.queue_ref_seal,
+        last_match_skip=row.last_match_skip,
+        last_match_at=row.last_match_at,
         origin=row.origin or "agent",
         parent_trigger_id=row.parent_trigger_id,
         replaces_order_id=row.replaces_order_id,
@@ -1100,7 +1102,41 @@ class SqlTradingRepository:
         row.queued_at = order.queued_at
         row.queue_ref_volume = order.queue_ref_volume
         row.queue_ref_seal = order.queue_ref_seal
+        row.last_match_skip = order.last_match_skip
+        row.last_match_at = order.last_match_at
         row.auction_pending = order.auction_pending
+
+    async def record_match_skip(
+        self,
+        order_id: int,
+        *,
+        reason: str,
+        at: datetime,
+        min_interval_seconds: float,
+    ) -> bool:
+        """有界写入「最近一次撮合跳过原因」（roadmap #17）。
+
+        一条 UPDATE 同时表达三个条件：委托仍在途、原因有变化或距上次写入超过
+        阈值。阈值判断放在 SQL 里而不是先读后写，避免与并发终态转换竞态——
+        已撤/已成交的委托不会被这条 UPDATE 重新写回跳过原因。
+        """
+        result = await self.session.execute(
+            update(OmsOrder)
+            .where(
+                OmsOrder.id == order_id,
+                OmsOrder.status.in_(["submitted", "partial"]),
+                or_(
+                    OmsOrder.last_match_skip.is_(None),
+                    OmsOrder.last_match_skip != reason,
+                    OmsOrder.last_match_at.is_(None),
+                    OmsOrder.last_match_at
+                    <= at - timedelta(seconds=min_interval_seconds),
+                ),
+            )
+            .values(last_match_skip=reason, last_match_at=at)
+            .execution_options(synchronize_session=False)
+        )
+        return int(getattr(result, "rowcount", 0) or 0) > 0
 
     async def list_orders(
         self,

@@ -347,6 +347,21 @@ class TradingRepository(Protocol):
 
     async def list_open_orders(self, limit: int = 50) -> list[Order]: ...
 
+    async def record_match_skip(
+        self,
+        order_id: int,
+        *,
+        reason: str,
+        at: datetime,
+        min_interval_seconds: float,
+    ) -> bool:
+        """记录委托最近一次撮合跳过原因（roadmap #17）。
+
+        只更新在途（submitted/partial）委托；同一原因且距上次写入未超过
+        `min_interval_seconds` 时不写（返回 False）。`at` 是这一轮撮合的时刻。
+        条件写在一条 UPDATE 里，避免「读-判-写」与并发终态转换竞态。
+        """
+
     async def list_auction_pending_orders(
         self, *, since: datetime, before: datetime
     ) -> list[Order]:

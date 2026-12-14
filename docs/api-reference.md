@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -295,7 +295,7 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 | POST | `/admin/accounts/{id}/bind` | 绑定 agent `{agent_id, is_default?}`；一账户一 agent；同样先校验目标账户存量主打法（D3，与 `/my/agents/{id}/accounts` 同一口径） |
 | DELETE | `/admin/accounts/{id}/bind?agent_id=` | 解绑（管理员强制处置：比赛账户赛期内也放行，`by_system` 通道，item 378） |
 | DELETE | `/admin/accounts/{id}` | 删除零记录账户。**比赛账户 → 409 `account.contest_locked`**（`detail.contest_id`，与 owner 端删除同口径，PR #312 评审 P2-5） |
-| GET | `/admin/accounts/{id}/positions` · `/orders` · `/triggers` · `/trades` · `/ledger` | 任一账户的交易明细（只读）：持仓（实时行情重估 + 触发单保护数量）/ 委托 / 条件单·保护单 / 成交 / 资金流水；`orders`、`triggers` 支持 `status` 多值与 `limit`，其余支持 `limit`（1–500）。四段式返回，`fact` 带账户回显 + `items`/`count`（`ledger` 为 `entries`）。admin 按账户 id 直接取户，不经过 agent 绑定校验；`triggers` 状态白名单外 → 422 `trigger.status_invalid`，只读（撤销仍走 agent 通道） |
+| GET | `/admin/accounts/{id}/positions` · `/orders` · `/triggers` · `/trades` · `/ledger` | 任一账户的交易明细（只读）：持仓（实时行情重估 + 触发单保护数量）/ 委托 / 条件单·保护单 / 成交 / 资金流水；`orders`、`triggers` 支持 `status` 多值与 `limit`，其余支持 `limit`（1–500）。四段式返回，`fact` 带账户回显 + `items`/`count`（`ledger` 为 `entries`）。admin 按账户 id 直接取户，不经过 agent 绑定校验；`triggers` 状态白名单外 → 422 `trigger.status_invalid`，只读（撤销仍走 agent 通道）。`orders` 每行同样含 `last_match_skip/last_match_at`（roadmap #17） |
 | GET | `/admin/capital?q=` | 全部用户本金池：`principal_id` / `display_name` / `total_capital` / `available_capital` / `allocated_capital` / `active_accounts` |
 | POST | `/admin/capital/{principal_id}/grant` | 给本金池发放 `{amount, note}`（`amount` > 0、`note` 必填）；审计 `admin.capital.grant`（`account:account:write`）。钱进池，要到账户还需用户 `/my/accounts/{id}/allocate` |
 
@@ -659,9 +659,9 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 | GET | `/portfolio/trigger?status=&limit=&account_id=&scope=` | 触发单（条件单/保护单）列表：`status` 可多值（`pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected`），默认全部；fact 回显 `account_id/account_name/source` + `items[]`。用户端账户详情「条件单」tab 用它列列表（撤单按钮只对 `pending_fill/armed/paused` 出现） |
 | GET | `/trigger/{id}?account_id=&scope=` | 单条触发单；不属于自己 → 404 `trigger.not_found` |
 | POST | `/trigger/{id}/cancel` | 撤保护单：body `{oco=true?, reason?, account_id?}`；`oco=true`（默认）整组撤、`false` 只撤该腿；只能撤 `pending_fill/armed/paused`，`firing/child_live` 起来后 409 `trigger.not_cancellable` |
-| GET | `/portfolio/order?status=&date=&account_id=&scope=` | 当日委托，同上回显 |
+| GET | `/portfolio/order?status=&date=&account_id=&scope=` | 当日委托，同上回显；每行另有 `last_match_skip`（最近一次撮合跳过原因码，无则 null）与 `last_match_at`（该状态的写入/清除时刻，北京时间 ISO，无则 null，roadmap #17）。数据可用的轮次会刷新旧原因：本轮仍成立的持久化 gap 保留（如 `book.limit_up_queued` 可与部分成交并存），纯部分成交/仅 `slippage` 时清空 |
 | GET | `/portfolio/trade?date=&account_id=&scope=` | 当日成交，同上回显 |
-| GET | `/portfolio/order/{id}?account_id=&scope=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
+| GET | `/portfolio/order/{id}?account_id=&scope=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`）；同样带 `last_match_skip/last_match_at` |
 | POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → autoexec（held）→ 交易时段 → 行情/资金 → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ **agent 自设规则**（`rule.max_position_pct` / `rule.no_buy_after_limit_up` / `rule.forbid_board_buy` / `rule.stop_loss` / `rule.max_orders_per_day`，只拦 BUY）→ mandate，返回已入队；带 protect 时 fact 多一个 `protection` 块：`oco_group/trigger_ids/status/stop_price/take_profit_price`） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/rules` | **agent 通道**列出自己的交易规则（含停用）+ `supported_types` 参数目录；规则归 apikey 对应 agent，看不到别人的（MCP `rule_list`） |
