@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Star } from "lucide-react";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router";
 import { PageHeader } from "@/components/layout/page-header";
 import {
   Card,

@@ -2,8 +2,8 @@ import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { Bot, ChevronRight, Wallet } from "lucide-react";
-import { Link } from "react-router-dom";
-import { useSearchParams } from "react-router-dom";
+import { Link } from "react-router";
+import { useSearchParams } from "react-router";
 
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";

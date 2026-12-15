@@ -32,7 +32,7 @@ registerHooks({
 });
 
 const { MARKET_NAV_ITEMS, MarketNav, isMarketNavActive } = await import("./market-nav.tsx");
-const { StaticRouter } = await import("react-router-dom/server.js");
+const { StaticRouter } = await import("react-router");
 
 function renderAt(location: string) {
   return renderToStaticMarkup(

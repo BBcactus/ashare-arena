@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useParams, useSearchParams } from "react-router";
 
 import { PageHeader } from "@/components/layout/page-header";
 import { StatusBadge, TagList } from "@/components/agents/agent-memory-graph";

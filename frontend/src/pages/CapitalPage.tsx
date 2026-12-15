@@ -9,7 +9,7 @@ import {
   Wallet,
   Info,
 } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";

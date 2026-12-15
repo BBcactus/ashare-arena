@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { ErrorState } from "@/components/market/data-state";
 import { marketLoadErrorMessage } from "@/lib/market-messages";
