@@ -138,6 +138,10 @@ export function AdminAuditPage() {
     filters.result !== "" ||
     filters.since !== "" ||
     filters.until !== "";
+  const resetFilters = () => {
+    setFilters(EMPTY_FILTERS);
+    setPage(1);
+  };
 
   return (
     <div className="space-y-4">
@@ -176,14 +180,7 @@ export function AdminAuditPage() {
           onSelect={(value) => update({ result: value })}
         />
         {filtered ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              setFilters(EMPTY_FILTERS);
-              setPage(1);
-            }}
-          >
+          <Button size="sm" variant="ghost" onClick={resetFilters}>
             重置
           </Button>
         ) : null}
@@ -208,7 +205,9 @@ export function AdminAuditPage() {
       </div>
 
       {exportError ? (
-        <p className="text-xs text-destructive">{exportError}</p>
+        <p role="alert" className="text-xs text-destructive">
+          导出失败：{exportError}
+        </p>
       ) : null}
 
       <Card>
@@ -227,11 +226,24 @@ export function AdminAuditPage() {
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
             </div>
-          ) : audit.error ? (
+          ) : audit.error && items.length === 0 ? (
             <ErrorState message={audit.error?.message} onRetry={() => void audit.refetch()} />
           ) : items.length === 0 ? (
-            <EmptyState message={filtered ? "这组条件下没有记录" : "还没有审计记录"} />
+            <EmptyState
+              message={filtered ? "这组条件下没有记录" : "还没有审计记录"}
+              onClear={filtered ? resetFilters : undefined}
+            />
           ) : (
+            <>
+            {audit.error ? (
+              <div className="px-4 pt-3">
+                <ErrorState
+                  inline
+                  message={`刷新失败，下面仍是上次的结果：${audit.error.message}`}
+                  onRetry={() => void audit.refetch()}
+                />
+              </div>
+            ) : null}
             <Table>
               <TableHeader>
                 <TableRow>
@@ -327,6 +339,7 @@ export function AdminAuditPage() {
                 ))}
               </TableBody>
             </Table>
+            </>
           )}
           {audit.data ? (
             <div className="px-4 pb-3 pt-1">

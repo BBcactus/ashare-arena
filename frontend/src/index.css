@@ -89,6 +89,14 @@ thead th {
   body {
     @apply bg-background text-foreground antialiased;
   }
+
+  /* 键盘焦点统一可见（I09）。`:where()` 不增加特异性，自带 ring 的组件
+     （Button / Input / Tabs 等用 `focus-visible:outline-none`）仍走自己的样式；
+     链接、原生 button/select、带 tabIndex 的可聚焦行由此拿到 2px 外描边。 */
+  :where(a, button, select, textarea, [role="button"], [tabindex]:not([tabindex="-1"])):focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
 }
 
 @layer utilities {

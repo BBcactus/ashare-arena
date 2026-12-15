@@ -65,9 +65,15 @@ export function AdminAgentSubscriptionsTab({ agentId }: { agentId: AgentId }) {
   });
 
   if (subscriptions.isLoading) return <Skeleton className="h-64 w-full" />;
-  if (subscriptions.isError) return <ErrorState message={subscriptions.error.message} />;
+  if (subscriptions.isError)
+    return (
+      <ErrorState
+        message={subscriptions.error.message}
+        onRetry={() => void subscriptions.refetch()}
+      />
+    );
   const data = subscriptions.data;
-  if (!data) return null;
+  if (!data) return <EmptyState message="没有这个 agent 的订阅数据" />;
 
   const mutedDefaults = data.default_subscriptions.filter(
     (pattern) => !data.on.includes(pattern)
