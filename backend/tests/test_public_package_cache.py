@@ -24,6 +24,7 @@ from httpx import ASGITransport, AsyncClient
 from starlette.testclient import TestClient
 
 from app.agent.api import listener_routes
+from app.core.config import settings
 from app.identity.api import routes as identity_routes
 from app.main import app
 from app.shared.infra.static_cache import StaticBuildCache
@@ -139,6 +140,53 @@ def test_other_base_url_gets_its_own_build(monkeypatch: pytest.MonkeyPatch) -> N
     assert calls == ["http://testserver", "http://localhost"]
 
 
+def test_listener_manifest_route_uses_canonical_cache_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """路由传给 cache 的必须是归一化 key：等价写法的 base 命中同一条目。
+
+    两个 base 只差大小写与显式默认端口：`HTTP://TestServer:80/` 与 `http://testserver`。
+    `public_base` 会原样给出配置值，只有路由层调用 cache 时的 `canonical_base_url`
+    能把它们合成一个 key；去掉归一化后这条用例必须红（两次构建）。
+    """
+    blob = b"PK fake listener package"
+    calls: list[str] = []
+    monkeypatch.setattr(
+        listener_routes, "build_package", _fake_listener_build(calls, blob)
+    )
+
+    monkeypatch.setattr(settings, "public_base_url", "HTTP://TestServer:80/")
+    first = TestClient(app).get("/api/v1/listener/package/manifest")
+    monkeypatch.setattr(settings, "public_base_url", "http://testserver")
+    second = TestClient(app).get("/api/v1/listener/package/manifest")
+
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert len(calls) == 1
+    # builder 收到的已经是归一化 key，不是带大小写 / :80 的原始 base
+    assert calls == ["http://testserver"]
+
+
+def test_skill_manifest_route_uses_canonical_cache_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blob = b"PK fake skill package"
+    calls: list[str] = []
+    monkeypatch.setattr(
+        identity_routes, "build_skill_package", _fake_skill_build(calls, blob)
+    )
+
+    monkeypatch.setattr(settings, "public_base_url", "HTTP://TestServer:80/")
+    first = TestClient(app).get("/api/v1/skill/manifest")
+    monkeypatch.setattr(settings, "public_base_url", "http://testserver")
+    second = TestClient(app).get("/api/v1/skill/manifest")
+
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert len(calls) == 1
+    assert calls == ["http://testserver"]
+
+
 # -- 事件循环不被首次构建阻塞（线程侧观测 tick 差值，不设墙钟阈值） ----------------
 
 
@@ -236,6 +284,17 @@ def test_canonical_base_url_collapses_case_port_and_trailing_slash() -> None:
     assert canonical_base_url("https://arena.example.com/?x=1") == "https://arena.example.com"
 
 
+def test_canonical_base_url_only_strips_the_scheme_default_port() -> None:
+    # 四种 scheme×端口组合：只有与 scheme 匹配的默认端口被剥离
+    assert canonical_base_url("http://h:80") == "http://h"
+    assert canonical_base_url("https://h:443") == "https://h"
+    assert canonical_base_url("http://h:443") == "http://h:443"
+    assert canonical_base_url("https://h:80") == "https://h:80"
+    assert canonical_base_url("http://h:8080") == "http://h:8080"
+    # 语义不同的 base 不能合成同一个缓存键（http://h:443 是 443 端口的明文监听）
+    assert canonical_base_url("http://h:443") != canonical_base_url("http://h")
+
+
 async def test_static_cache_is_bounded_and_single_flight() -> None:
     cache: StaticBuildCache[str] = StaticBuildCache(
         name="test", maxsize=2, normalize=str.strip
@@ -294,3 +353,20 @@ async def test_static_cache_does_not_cache_failures() -> None:
         await cache.get("a", flaky)
     assert await cache.get("a", flaky) == "A"
     assert calls == 2
+
+
+async def test_static_cache_keeps_non_default_scheme_ports_distinct() -> None:
+    cache: StaticBuildCache[str] = StaticBuildCache(
+        name="port-defaults", normalize=canonical_base_url
+    )
+    seen: list[str] = []
+
+    def build(key: str) -> str:
+        seen.append(key)
+        return key
+
+    # http://h:443 与 http://h 是两个不同端口，缓存不能合并
+    assert await cache.get("http://h:443", build) == "http://h:443"
+    assert await cache.get("http://h", build) == "http://h"
+    assert seen == ["http://h:443", "http://h"]
+    assert cache.stats()["builds"] == 2
