@@ -25,10 +25,10 @@ const SOURCE_LABEL: Record<MyWatchItem["source"], string> = {
 const WATCH_COLUMNS = [
   { key: "code", label: "代码", width: 105 },
   { key: "name", label: "名称", width: 140 },
-  { key: "price", label: "现价", width: 100 },
-  { key: "change", label: "涨跌幅", width: 105 },
-  { key: "addPrice", label: "加入价", width: 105 },
-  { key: "sinceAdd", label: "加入后涨跌幅", width: 120 },
+  { key: "price", label: "现价", width: 100, align: "right" },
+  { key: "change", label: "涨跌幅", width: 105, align: "right" },
+  { key: "addPrice", label: "加入价", width: 105, align: "right" },
+  { key: "sinceAdd", label: "加入后涨跌幅", width: 120, align: "right" },
   { key: "time", label: "行情时间", width: 155 },
   { key: "conditions", label: "条件", width: 220 },
   { key: "agent", label: "所属 agent", width: 135 },
@@ -36,7 +36,7 @@ const WATCH_COLUMNS = [
   { key: "expiry", label: "到期", width: 110 },
   { key: "created", label: "加入时间", width: 160 },
   { key: "note", label: "备注", width: 240 },
-  { key: "actions", label: "操作", width: 75 },
+  { key: "actions", label: "操作", width: 75, align: "right" },
 ] as const;
 type WatchColumn = (typeof WATCH_COLUMNS)[number]["key"];
 type SortColumn = Exclude<WatchColumn, "actions">;
@@ -254,7 +254,7 @@ export function WatchTable({
           </TableCell>
         );
       case "actions":
-        if (item.source === "agent") return <TableCell className="text-center text-xs text-muted-foreground">只读</TableCell>;
+        if (item.source === "agent") return <TableCell className="text-right text-xs text-muted-foreground">只读</TableCell>;
         return (
           <TableCell className="whitespace-nowrap text-right tabular-nums">
             <Button

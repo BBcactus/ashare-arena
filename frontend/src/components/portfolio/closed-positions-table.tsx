@@ -142,7 +142,7 @@ export function ClosedPositionsTable({
         <div className="border-t px-2 pb-2 pt-1">
           <DataTable
             rows={positions}
-            columns={columns.map((column) => ({ ...column, className: "text-right tabular-nums" }))}
+            columns={columns.map((column) => ({ ...column, align: "right", className: "tabular-nums" }))}
             storageKey="ashare.portfolio.positions.closed.v1"
             rowKey={(row) => row.code}
           />

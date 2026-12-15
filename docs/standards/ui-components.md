@@ -2,7 +2,7 @@
 title: 组件与交互规范
 aliases: [UI Components, 组件规范, 交互规范]
 status: stable
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [frontend/src/components/ui, frontend/src/components/market/data-state.tsx, frontend/src/pages]
 ---
@@ -371,7 +371,7 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），之�
 |---|---|
 | 空态 | `EmptyState`，**不渲染 `<thead>` + 空 `<tbody>`** |
 | 加载态 | `TableSkeleton`，**不渲染空表格** |
-| 列对齐 | 表头统一居中；正文默认左对齐（名称、说明、标签、状态、标识与操作），数值列显式 text-right（金额、价格、数量、比例等）。混合文案按列用途确定，不因文字含数字自动右对齐；禁止全局强制 td 右对齐 |
+| 列对齐 | 表头跟随列语义：文本列（名称、说明、标签、状态、标识、操作）th 与 td 同为左对齐；数值列（金额、价格、数量、比例）th 与 td 同时 text-right，保持同轴。混合文案按列用途确定，不因文字含数字自动右对齐；确需居中（名次等）显式 text-center。禁止全局 `!important` 强制表头居中，也禁止全局强制 td 右对齐 |
 | 数字列 | `text-right tabular-nums`（等宽，小数点对齐） |
 | 统一外观 | 公共 Table 提供淡色表头、40px 表头高度、12px 单元格留白、行悬停；Badge 全局不拆字。业务页只配置列宽与列语义 |
 | 管理列表窄屏 | `Table mobileLayout="cards"` + `TableCell label="字段"`：小于 640px 隐藏列头，正文转双列记录卡片；首列身份和末列操作通栏 |

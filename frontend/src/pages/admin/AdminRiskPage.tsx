@@ -57,10 +57,10 @@ const KIND_LABEL: Record<string, string> = {
   anomaly_pause: "异常暂停",
 };
 
-/** 与页内既有状态徽章同一套 token：正常用跌绿、告警用黄、失败用 destructive。 */
+/** 与页内既有状态徽章同一套 token：正常用 success、告警用 warning、失败用 destructive。 */
 const CHECK_COLOR: Record<AdminSelfCheckStatus, string> = {
-  ok: "text-down",
-  warn: "text-amber-600",
+  ok: "text-success",
+  warn: "text-warning",
   fail: "text-destructive",
 };
 

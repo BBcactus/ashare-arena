@@ -208,10 +208,10 @@ export function AdminAccountsPage() {
                   <TableHead className="w-[32%]">账户</TableHead>
                   <TableHead className="w-[18%]">归属</TableHead>
                   <TableHead className="w-[104px]">可买板块</TableHead>
-                  <TableHead className="w-[100px]">初始本金</TableHead>
-                  <TableHead className="w-[100px]">现金</TableHead>
-                  <TableHead className="w-[100px]">可用</TableHead>
-                  <TableHead className="w-[190px]">操作</TableHead>
+                  <TableHead className="w-[100px] text-right">初始本金</TableHead>
+                  <TableHead className="w-[100px] text-right">现金</TableHead>
+                  <TableHead className="w-[100px] text-right">可用</TableHead>
+                  <TableHead className="w-[190px] text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
