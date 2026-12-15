@@ -24,6 +24,8 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     # ---- 交易（agent / 人下的单） ----
     "place_order": "下单",
     "cancel_order": "撤单",
+    "cancel_all": "批量撤单",
+    "replace_order": "改单",
     "cancel_trigger": "撤保护单",
     "expire_order": "日终废单",
     "rule_add": "新增交易规则",

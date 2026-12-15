@@ -32,8 +32,7 @@ from uuid import UUID
 
 from app.shared.kernel.errors import Conflict, DataUnavailable
 from app.shared.kernel.time import now_cn, trade_date_of
-from app.shared.kernel.trading_rules import Side
-from app.trading.application.events import order_event
+from app.trading.application.orders import cancel_order_locked
 from app.trading.application.protection import cancel_account_protections
 from app.trading.domain.models import (
     ZERO,
@@ -226,8 +225,9 @@ class LiquidateAccountAtMarket:
         """撤掉账户全部在途委托并解冻（冻结直接扣在传进来的账户对象上，不另读一行）。
 
         不撤的话账户归档后委托仍在队列里，matcher 照样能成交——钱已经退回本金池，
-        成交会把 cash 打成负数。账务与 `orders.cancel_order` 同一套：买解冻资金、
-        卖解冻数量。
+        成交会把 cash 打成负数。账务走 `orders.cancel_order_locked`（与单笔撤单/
+        批量撤同一套 helper）：买解冻资金、卖解冻数量；收口已先 `cancel_account_protections`
+        撤过全部保护腿，这里不再重复保护联动。
 
         **分页撤到没有在途委托为止**（item 88 P1-2）：`list_orders` 默认只返回
         100 张，退赛账户挂单超过 100 张时，第 101 张起会留在队列里、归档后继续
@@ -250,28 +250,20 @@ class LiquidateAccountAtMarket:
                     OrderStatus.PARTIAL,
                 ):
                     continue
-                if current.side is Side.BUY:
-                    account.frozen_cash = money(
-                        max(ZERO, account.frozen_cash - current.frozen_remaining())
-                    )
-                else:
-                    position = await self.repo.get_position(
-                        account.id, current.code, for_update=True
-                    )
-                    if position is not None:
-                        position.frozen_qty = max(
-                            0, position.frozen_qty - current.remaining_qty
-                        )
-                        await self.repo.save_position(position)
                 reason = f"{self.note or '账户收口'}：撤在途委托"
-                current.enter_terminal(OrderStatus.CANCELLED, at=at)
-                current.reason = (
+                row_reason = (
                     f"{current.reason} | {reason}" if current.reason else reason
                 )
-                await self.repo.save_order(current)
-                event = order_event(current, as_of=at, reason=reason)
-                if event is not None:
-                    await self.repo.emit(event)
+                await cancel_order_locked(
+                    self.repo,
+                    current,
+                    account,
+                    now=at,
+                    row_reason=row_reason,
+                    event_reason=reason,
+                    protection_enabled=False,
+                    save_account_row=False,
+                )
                 cancelled += 1
                 progressed += 1
             # 一批里一张都没撤成（全部已被并发撤掉/状态变化）就没有下一批可撤了

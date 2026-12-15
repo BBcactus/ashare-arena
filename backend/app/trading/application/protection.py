@@ -856,28 +856,35 @@ LIQUIDATION_ACTIVE = (
 LIQUIDATION_BATCH = 200
 
 
-async def cancel_account_protections(
+async def cancel_triggers(
     repo: TradingRepository,
     account_id: UUID,
     *,
     now: datetime,
     reason: str = "liquidation",
+    code: str | None = None,
+    side: Side | None = None,
 ) -> list[OrderTrigger]:
-    """退赛/结算：先撤销该账户全部 active 保护腿（§5.7 接线表）。
+    """取消账户下匹配条件的 active 触发腿（§5.7 接线表 / S3 cancel_all 共用）。
 
-    为什么连 `child_live` / `firing` 一起撤：它们的子单已经下出（或正在下），
-    但账户马上要平仓并归档；留着会让下一轮/回调把卖单再发一遍（被
-    `insufficient_position` 拒，刷 rejection 噪音）。子单本身由调用方随后的
-    「撤在途委托」收掉。
+    只扫描 active 状态（含 `child_live` / `firing`）：它们的子单已下出（或正在下），
+    留着会让下一轮/回调把卖单再发一遍。OCO 两腿同码同向，按 `code`/`side` 过滤时
+    要么两腿都命中、要么都不命中，因此天然整组取消。
 
-    幂等：只扫描 active 状态，已 cancelled/filled/rejected 的不在结果里，
-    重复调用返回空列表、不抛错（与 `cancel()` 的 not_cancellable 语义刻意不同）。
+    幂等：已 cancelled/filled/rejected 的不在结果里，重复调用返回空列表、不抛错
+    （与 `cancel()` 的 not_cancellable 语义刻意不同）。
     """
     cancelled: list[OrderTrigger] = []
     while True:
-        legs = await repo.list_triggers_by_account(
-            account_id, statuses=list(LIQUIDATION_ACTIVE), limit=LIQUIDATION_BATCH
-        )
+        filters: dict[str, Any] = {
+            "statuses": list(LIQUIDATION_ACTIVE),
+            "limit": LIQUIDATION_BATCH,
+        }
+        if code is not None:
+            filters["code"] = code
+        if side is not None:
+            filters["side"] = side
+        legs = await repo.list_triggers_by_account(account_id, **filters)
         if not legs:
             return cancelled
         for leg in legs:
@@ -892,3 +899,20 @@ async def cancel_account_protections(
             cancelled.append(fresh)
         # 会话 autoflush=False：不 flush 下一轮 SELECT 仍读到旧状态，会死循环。
         await repo.flush()
+
+
+async def cancel_account_protections(
+    repo: TradingRepository,
+    account_id: UUID,
+    *,
+    now: datetime,
+    reason: str = "liquidation",
+) -> list[OrderTrigger]:
+    """退赛/结算：先撤销该账户全部 active 保护腿（§5.7 接线表）。
+
+    为什么连 `child_live` / `firing` 一起撤：它们的子单已经下出（或正在下），
+    但账户马上要平仓并归档；留着会让下一轮/回调把卖单再发一遍（被
+    `insufficient_position` 拒，刷 rejection 噪音）。子单本身由调用方随后的
+    「撤在途委托」收掉。实现委托给 `cancel_triggers`（不带过滤条件 = 全账户）。
+    """
+    return await cancel_triggers(repo, account_id, now=now, reason=reason)

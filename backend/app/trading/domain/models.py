@@ -287,6 +287,7 @@ class Order:
     origin: str = "agent"  # agent|risk_trigger|conditional|replace|admin|liquidation
     parent_trigger_id: int | None = None  # 子单指回 oms_order_trigger.id
     replaces_order_id: int | None = None  # 改单：旧订单 id
+    replaced_by_order_id: int | None = None  # 改单：旧单被哪张新单替换（旧单指向新单）
     priority: int = 100  # 撮合排序：保护子单 10、条件子单 50、普通单 100
     # 开盘集合竞价挂单（09:15–09:30 下的 full 单）：09:25 由 `SettleOpenAuction`
     # 按真实开盘价一次性撮合；09:30 后必须清标记，连续竞价不再看它。
@@ -319,12 +320,9 @@ class Order:
         if self.side is not Side.BUY or self.qty <= 0:
             return ZERO
         filled = self.filled_qty if filled_qty is None else filled_qty
-        filled = max(0, min(self.qty, filled))
-        if filled >= self.qty:
-            return ZERO
-        left = Decimal(self.qty - filled)
-        reserved = self.price * left + self.est_fee * left / Decimal(self.qty)
-        return money(reserved)
+        return buy_frozen_remaining(
+            price=self.price, qty=self.qty, est_fee=self.est_fee, filled_qty=filled
+        )
 
     def frozen_remaining(self) -> Decimal:
         return money(self.frozen_target(self.filled_qty))
@@ -402,9 +400,99 @@ class Order:
             # 执行链 §4.2：归因与排序字段（只读展示，不参与账务）
             "origin": self.origin,
             "parent_trigger_id": self.parent_trigger_id,
+            "replaces_order_id": self.replaces_order_id,
+            "replaced_by_order_id": self.replaced_by_order_id,
             "priority": self.priority,
             "auction_pending": self.auction_pending,
         }
+
+
+def buy_frozen_remaining(
+    *,
+    price: Decimal,
+    qty: int,
+    est_fee: Decimal,
+    filled_qty: int,
+) -> Decimal:
+    """买单在累计成交 `filled_qty` 后仍应冻结的金额（望远镜法的纯函数形态）。
+
+    `target(0) = 限价×数量 + 预估费`，`target(qty) = 0`；每笔成交解冻
+    `target(after) - target(before)`，最后正好清零。改单差额复用它，保证
+    新单的冻结与撮合逐笔解冻使用同一口径。
+    """
+    if qty <= 0:
+        return ZERO
+    filled = max(0, min(qty, filled_qty))
+    if filled >= qty:
+        return ZERO
+    left = Decimal(qty - filled)
+    reserved = price * left + est_fee * left / Decimal(qty)
+    return money(reserved)
+
+
+def buy_replace_frozen_delta(
+    *,
+    old_price: Decimal,
+    old_qty: int,
+    old_filled_qty: int,
+    old_est_fee: Decimal,
+    new_price: Decimal,
+    new_qty: int,
+    new_est_fee: Decimal,
+) -> Decimal:
+    """改买单的现金冻结差额 = 新单剩余冻结 − 旧单剩余冻结（纯函数）。
+
+    新单继承旧单累计成交，因此新旧两张单都用同一个 `filled_qty` 计算剩余冻结。
+    `delta > 0` 需要额外可用资金，`delta < 0` 解冻差额。
+    """
+    old_frozen = buy_frozen_remaining(
+        price=old_price, qty=old_qty, est_fee=old_est_fee, filled_qty=old_filled_qty
+    )
+    new_frozen = buy_frozen_remaining(
+        price=new_price, qty=new_qty, est_fee=new_est_fee, filled_qty=old_filled_qty
+    )
+    return money(new_frozen - old_frozen)
+
+
+def sell_replace_frozen_qty_delta(
+    *, old_qty: int, old_filled_qty: int, new_qty: int
+) -> int:
+    """改卖单的持仓冻结差额 = 新剩余 − 旧剩余（纯函数，单位：股）。
+
+    新单继承旧单累计成交 `filled_qty`；两者剩余相减后成交抵消，等价于
+    `new_qty - old_qty`，但保留逐步计算让「已成交不重复冻结」一目了然。
+    """
+    filled = max(0, min(old_qty, old_filled_qty))
+    new_remaining = new_qty - filled
+    old_remaining = old_qty - filled
+    return new_remaining - old_remaining
+
+
+def replace_delta(
+    side: Side,
+    *,
+    old_price: Decimal,
+    old_qty: int,
+    old_filled_qty: int,
+    old_est_fee: Decimal,
+    new_price: Decimal,
+    new_qty: int,
+    new_est_fee: Decimal,
+) -> Decimal | int:
+    """改单冻结差额统一入口（买单返回资金差额，卖单返回持仓数量差额）。"""
+    if side is Side.BUY:
+        return buy_replace_frozen_delta(
+            old_price=old_price,
+            old_qty=old_qty,
+            old_filled_qty=old_filled_qty,
+            old_est_fee=old_est_fee,
+            new_price=new_price,
+            new_qty=new_qty,
+            new_est_fee=new_est_fee,
+        )
+    return sell_replace_frozen_qty_delta(
+        old_qty=old_qty, old_filled_qty=old_filled_qty, new_qty=new_qty
+    )
 
 
 # --------------------------------------------------------------------------- 成交 / 流水

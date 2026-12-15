@@ -233,6 +233,11 @@ CODE_HINT: dict[str, str] = {
     "order.cancel_closed": "当前不接受撤单：盘前 09:15 前、收盘 15:00 后与非交易日暂停受理；"
     "午休 11:30–13:00 可撤（立即生效）。等开市再撤",
     "order.idempotency_conflict": "同一 idempotency_key 已被其他账户使用，换一个 key",
+    "order.trigger_child_immutable": "保护子单由触发引擎管理，不能直接改单；"
+    "撤掉对应保护单（order_cancel(trigger_id=...)）后重新绑定",
+    "order.qty_below_filled": "改单数量不能小于已成交数量（新单继承累计成交）；"
+    "把 qty 调到 >= filled_qty；要减仓直接 order_place(side=sell) 卖出已成交部分",
+    "order.bad_cursor": "cursor 用上一批返回的 next_cursor 原样传回，不要自己拼",
     # 执行链 S1：服务端保护单
     "trigger.protect_requires_buy": "只有买单能绑定止损/止盈；卖出平仓请直接 order_place(side=sell)",
     "trigger.protect_empty": "protect 至少要给一腿：stop_loss_price/stop_loss_pct 或 "
@@ -851,6 +856,77 @@ async def order_cancel(
         if order_id is None:
             raise ArenaError("order_id 与 trigger_id 至少给一个", code="order.not_found")
         return await _request("POST", f"/api/v1/order/{order_id}/cancel", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="改单（原子撤旧 + 建新，单事务）：立即撤掉旧单（reason=replace，"
+    "replaced_by_order_id 指向新单），新单继承累计 filled_qty/filled_amount。"
+    "side/code/account 不可改，qty 不得低于已成交数量。只对未成交/部分成交委托有效。"
+    "**时间优先丢失**：改价或改量都视为新委托，新单 submitted_at=now、排队位置清零；"
+    "旧单发 trading.order_cancelled（payload 带 replaced_by_order_id），新单不发 submitted 事件。"
+    "冻结按差额调整：买单只补冻结/释放差额（不足返回 risk.insufficient_cash），"
+    "卖单要求新剩余 <= 可卖数量 + 原单未成交余量（否则 risk.insufficient_position）。"
+    "原买单绑定的服务端保护腿自动迁到新单；新数量小于保护数量时按新量缩减。"
+    "成交明细仍挂旧 order_id（新单只承载累计视图），对账按 order_query(kind=trades) 汇总；"
+    "查新单用 new_order_id。拒绝码：order.state_changed / order.already_filled / "
+    "order.trigger_child_immutable（保护子单不可改，改撤保护单）/ order.qty_below_filled / "
+    "quote.stale / risk.price_out_of_cage / risk.insufficient_cash / risk.insufficient_position；"
+    "任一失败整笔回滚，旧单原样保留。撤单锁（09:20–09:25 / 14:57–15:00）与不可申报时段同样适用。"
+    "多账户用 account_id 指定（不传走个人默认账户）；单笔撤单用 order_cancel，批量撤用 order_cancel_all。"
+)
+async def order_replace(
+    order_id: Annotated[int, Field(description="要改的委托 id（整数）", ge=1)],
+    price: Annotated[float, Field(description="新限价，须在涨跌停与价格笼子内")],
+    qty: Annotated[int, Field(description="新申报数量（股），>= filled_qty 且整手", ge=1)],
+    reason: Annotated[str, Field(description="改单理由，进审计，≤200 字", max_length=200)] = "",
+    account_id: AccountId = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"price": price, "qty": qty, "reason": reason}
+    if account_id is not None:
+        body["account_id"] = account_id
+    try:
+        return await _request("PUT", f"/api/v1/order/{order_id}", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="批量撤单：按账户/代码/方向撤在途委托（submitted/partial），单次最多 200 笔"
+    "（按 id 升序）；超出返回 partial=true 与 next_cursor，带 cursor 再调一次继续。"
+    "已 filled/cancelled/expired 的进 skipped 并带原因码（order.already_filled / order.expired / "
+    "order.state_changed），不报错。include_triggers=false（默认）只撤委托、不动服务端保护单；"
+    "true 先撤匹配的保护腿（OCO 整组取消）再撤委托，结果在 triggers_cancelled。"
+    "code/side 可选过滤（side=buy/sell）；多账户用 account_id 指定（不传走个人默认账户）。"
+    "撤单不受交易闸门限制，但 09:20–09:25 / 14:57–15:00 撤单锁与不可撤时段仍会拒"
+    "（order.auction_cancel_locked / order.closing_auction_cancel_locked / order.cancel_closed）。"
+    "返回 fact：{cancelled:[{order_id,code,remaining_qty}], "
+    "skipped:[{order_id,code,reason}], triggers_cancelled:[{trigger_id,kind}], "
+    "total, partial, next_cursor}；逐单发 order_cancelled 事件，整批落审计 action=cancel_all。"
+)
+async def order_cancel_all(
+    account_id: AccountId = None,
+    code: Annotated[str | None, Field(description="只撤该 6 位代码的委托")] = None,
+    side: Annotated[str | None, Field(description="只撤该方向：buy / sell")] = None,
+    include_triggers: Annotated[
+        bool, Field(description="同时撤销服务端保护单（OCO 整组）；默认 false 不动保护")
+    ] = False,
+    cursor: Annotated[
+        str | None, Field(description="上一批返回的 next_cursor，继续撤下一批")
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"include_triggers": include_triggers}
+    if account_id is not None:
+        body["account_id"] = account_id
+    if code is not None:
+        body["code"] = code
+    if side is not None:
+        body["side"] = side
+    if cursor is not None:
+        body["cursor"] = cursor
+    try:
+        return await _request("POST", "/api/v1/order/cancel-all", json=body)
     except ArenaError as exc:
         return _gap(exc)
 

@@ -24,6 +24,18 @@ code_anchor: [backend/app/trading]
 
 > 早期实现 `capital_account` 只有 `initial_capital` + `cash`，**没区分可用/可取/冻结**。新项目至少拆 `frozen_cash`（挂单冻结），`withdrawable_cash` 字段预留（比赛账户禁提现恒 0，个人账户才有意义）。
 
+**冻结量的精确公式（望远镜法）**：买单在途时
+
+```
+frozen_remaining = round(限价 × (qty − filled_qty) + est_fee × (qty − filled_qty) / qty, 2)
+```
+
+`filled_qty=0` 时等于「限价×数量 + 预估费」，全部成交时归零；每笔成交按
+`target(after) − target(before)` 解冻，改单按「新单 frozen_remaining − 旧单 frozen_remaining」
+只调差额（买单改现金冻结，卖单改 `position.frozen_qty` 的剩余股数）。纯函数在
+`trading/domain/models.py` 的 `buy_frozen_remaining` / `buy_replace_frozen_delta` /
+`sell_replace_frozen_qty_delta`，撮合、撤单、改单共用同一口径。
+
 ## 二、四张表
 
 ### 1. capital_account（资金账户）
@@ -110,7 +122,12 @@ cash = initial_capital + Σ(delta_cash)
 qty_total(code) = Σ(delta_qty where code)
 equity = cash + Σ(qty_total × last_price)
 available_cash = cash − frozen_cash
+frozen_cash = Σ(在途买单的 frozen_remaining)
+position.frozen_qty = Σ(在途卖单的剩余 qty)
 ```
+
+- 改单不重算全量冻结，只按差额调整；差额公式与撤单解冻同源（`frozen_remaining`），
+  任何一步失败整笔回滚，不允许出现「旧单已撤、新单没建」的中间态。
 
 - 每日盘后跑 `oms_recon` 对账，任何一条不成立 → 报警 + 冻结该账户。
 - 成交写四张表（trade + position + ledger×2 + capital_account）必须同一事务，缺一即账实不符。

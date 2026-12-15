@@ -280,6 +280,7 @@ def _order(row: OmsOrder) -> Order:
         origin=row.origin or "agent",
         parent_trigger_id=row.parent_trigger_id,
         replaces_order_id=row.replaces_order_id,
+        replaced_by_order_id=row.replaced_by_order_id,
         priority=row.priority if row.priority is not None else 100,
         auction_pending=bool(row.auction_pending),
     )
@@ -1036,6 +1037,7 @@ class SqlTradingRepository:
             reason=order.reason,
             idempotency_key=order.idempotency_key,
             submitted_at=order.submitted_at or now_utc(),
+            filled_at=order.filled_at,
             queue_ahead=order.queue_ahead,
             queued_at=order.queued_at,
             queue_ref_volume=order.queue_ref_volume,
@@ -1043,6 +1045,7 @@ class SqlTradingRepository:
             origin=order.origin,
             parent_trigger_id=order.parent_trigger_id,
             replaces_order_id=order.replaces_order_id,
+            replaced_by_order_id=order.replaced_by_order_id,
             priority=order.priority,
             auction_pending=order.auction_pending,
         )
@@ -1110,6 +1113,7 @@ class SqlTradingRepository:
         row.last_match_skip = order.last_match_skip
         row.last_match_at = order.last_match_at
         row.auction_pending = order.auction_pending
+        row.replaced_by_order_id = order.replaced_by_order_id
 
     async def record_match_skip(
         self,
@@ -1148,7 +1152,11 @@ class SqlTradingRepository:
         account_id: UUID,
         *,
         statuses: list[OrderStatus] | None = None,
+        code: str | None = None,
+        side: Side | None = None,
         limit: int = 100,
+        after_id: int | None = None,
+        ascending: bool = False,
     ) -> list[Order]:
         # 会话是 autoflush=False：先 flush 本事务里挂起的 `save_order` 改动，再查。
         # 分页撤销（liquidation._cancel_open_orders）依赖「查到的就是本事务的当前
@@ -1157,7 +1165,17 @@ class SqlTradingRepository:
         stmt = select(OmsOrder).where(OmsOrder.account_id == account_id)
         if statuses:
             stmt = stmt.where(OmsOrder.status.in_([str(s) for s in statuses]))
-        stmt = stmt.order_by(OmsOrder.id.desc()).limit(limit)
+        if code is not None:
+            stmt = stmt.where(OmsOrder.code == code)
+        if side is not None:
+            stmt = stmt.where(OmsOrder.side == str(side))
+        if after_id is not None:
+            stmt = stmt.where(
+                OmsOrder.id > after_id if ascending else OmsOrder.id < after_id
+            )
+        stmt = stmt.order_by(
+            OmsOrder.id.asc() if ascending else OmsOrder.id.desc()
+        ).limit(limit)
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_order(row) for row in rows]
 
@@ -1430,6 +1448,8 @@ class SqlTradingRepository:
         account_id: UUID,
         *,
         statuses: list[TriggerStatus] | None = None,
+        code: str | None = None,
+        side: Side | None = None,
         limit: int = 100,
     ) -> list[OrderTrigger]:
         stmt = select(OmsOrderTrigger).where(OmsOrderTrigger.account_id == account_id)
@@ -1437,6 +1457,10 @@ class SqlTradingRepository:
             stmt = stmt.where(
                 OmsOrderTrigger.status.in_([str(status) for status in statuses])
             )
+        if code is not None:
+            stmt = stmt.where(OmsOrderTrigger.code == code)
+        if side is not None:
+            stmt = stmt.where(OmsOrderTrigger.side == str(side))
         rows = (
             await self.session.execute(
                 stmt.order_by(OmsOrderTrigger.id.desc()).limit(limit)

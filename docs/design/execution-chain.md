@@ -831,6 +831,38 @@ order_cancel_all(
 | 批量撤锁账户时间长 | 中 | 200 单上限 + partial；只拿一次账户锁；极端情况分批 |
 | 保护单 re-parent 丢保护 | 中 | replace 事务内迁移 `pending_fill`；单测覆盖「部分成交后改单」 |
 
+### 7.8 落地记录与偏差（2026-12-15，S3）
+
+已实现：`orders.replace_order`（单事务原子撤旧+建新、继承累计成交、差额冻结、旧单
+`replaced_by_order_id`、保护腿 re-parent/缩减、事件与审计同事务、全路径回滚）、
+`orders.cancel_orders`（过滤、200/cursor 分页、`include_triggers`、逐单事件、批量审计）、
+公共撤单 helper `orders.cancel_order_locked`（单笔撤单 / 批量撤 / 清算收口共用）、
+REST `PUT /api/v1/order/{order_id}` 与 `POST /api/v1/order/cancel-all`（静态路径在动态前）、
+MCP `order_replace` / `order_cancel_all`、迁移 `20261291_order_replaced_by`。
+
+与上文设计的偏差/补充：
+
+1. **没有 `pending_fill` 表/列**：保护腿在绑定期就是 `oms_order_trigger.status=pending_fill`
+   （`parent_order_id` 指向买单），部分成交后同批腿转 `armed`。因此 re-parent 覆盖旧买单上
+   全部未终结触发腿（`pending_fill` + `armed/paused/child_live`），按 `min(原 qty, 新 qty)`
+   缩减 `qty` 与 `reserved_qty`；否则后续 `on_buy_fill` 按新单 id 查不到已激活的腿。
+2. **replace 闸门范围**：复用 `place_order` 的行情/涨跌停/价格笼子/申报单位校验与
+   角色、比赛、kill_switch、held autoexec/时段、账户归属、资金/持仓校验；**未重跑**
+   mandate/异常暂停/日亏损熔断/账户规则/agent 自设规则/重复委托/自成交（设计 §3.3 矩阵中
+   replace 列标 ✅ 的部分）。改单不新增 `order_rejected` 事件/拒单审计，失败直接回滚抛错。
+3. **新单 `qty == filled_qty` 边界**：允许改到恰好等于已成交数量，新单直接落
+   `filled`（`filled_at` 落库），不额外发事件；旧单仍发 `order_cancelled(reason=replace)`。
+4. **`cancel_all` 分页与 skipped**：按 id 升序扫账户内全部状态（`statuses=None`），
+   `cancelled` 只含本次撤成的在途单；终态行进 `skipped` 并带
+   `order.already_filled` / `order.expired` / `order.state_changed`。`total = len(cancelled) +
+   len(skipped)`（不含 triggers）。游标是上一批最后一单的 id 字符串（`order.bad_cursor` 校验）。
+   撤单窗口闸与单笔撤单共用（`order.cancel_closed` / 两个竞价锁码）。
+5. **清算复用 helper 而非 `cancel_orders`**：`LiquidateAccountAtMarket` 已持 advisory、
+   已先撤保护腿、且在同一事务里把多张卖单的累计解冻扣在同一个账户对象上，因此复用
+   `cancel_order_locked(protection_enabled=False, save_account_row=False)`，不再走批量撤的
+   取锁/审计/保护联动路径。
+6. **MCP/文档计数**：S1/S2 及其他切片后工具总数已是 96，本次 +2 = **98**（交易类 7 → 9）。
+
 ## 8. S4 委托状态机补全 + 事件
 
 ### 8.1 状态机：不新增状态

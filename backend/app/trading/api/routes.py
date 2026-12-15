@@ -294,6 +294,86 @@ async def list_ledger(
     return api_ok({"entries": [e.to_payload() for e in entries], "account_id": account.id})
 
 
+class ReplaceOrderBody(BaseModel):
+    """改单（执行链 S3 §7.1）：原子撤旧 + 建新，side/code/account 不可变。"""
+
+    price: Decimal = Field(..., gt=0, description="新限价（拦截线）")
+    qty: int = Field(..., gt=0, description="新申报数量（股），不得低于已成交数量")
+    reason: str = Field("", max_length=500, description="改单理由（审计用）")
+    account_id: UUID | None = Field(
+        None, description="账户 id（多账户时显式指定；不传走个人默认账户）"
+    )
+
+
+class CancelAllBody(BaseModel):
+    """批量撤单（执行链 S3 §7.2）：按账户/代码/方向撤在途委托。"""
+
+    code: str | None = Field(None, description="只撤该 6 位代码的委托")
+    side: str | None = Field(None, description="只撤该方向：buy / sell")
+    include_triggers: bool = Field(
+        False, description="同时撤销服务端保护单（OCO 整组）；默认 false 不动保护"
+    )
+    account_id: UUID | None = Field(
+        None, description="账户 id（多账户时显式指定；不传走个人默认账户）"
+    )
+    cursor: str | None = Field(
+        None, description="上一批返回的 next_cursor；用于继续撤下一批"
+    )
+
+
+# 静态路径 /order/cancel-all 必须在动态路径 /order/{order_id} 之前注册。
+@router.post("/order/cancel-all")
+async def cancel_all_orders(
+    request: Request,
+    identity: AgentIdentityDep,
+    body: CancelAllBody | None = None,
+):
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        result = await order_uc.cancel_orders(
+            repo,
+            container.settings,
+            principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
+            account_id=(body.account_id if body else None),
+            code=(body.code if body else None),
+            side=(body.side if body else None),
+            include_triggers=(body.include_triggers if body else False),
+            cursor=(body.cursor if body else None),
+        )
+    return api_ok(result.to_dict())
+
+
+@router.put("/order/{order_id}")
+async def replace_order(
+    request: Request,
+    order_id: int,
+    body: ReplaceOrderBody,
+    identity: AgentIdentityDep,
+):
+    access, session_id = await _session_access(request, identity)
+    container = _container(request)
+    cmd = order_uc.ReplaceOrderCommand(
+        order_id=order_id,
+        price=body.price,
+        qty=body.qty,
+        reason=body.reason,
+        account_id=body.account_id,
+        session_access=access.value,
+        session_id=session_id or None,
+    )
+    async with container.repo_scope() as repo:
+        result = await order_uc.replace_order(
+            repo,
+            container.market,
+            container.settings,
+            cmd,
+            principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
+        )
+    return api_ok(result.to_dict())
+
+
 @router.get("/order/{order_id}")
 async def get_order(
     request: Request,
