@@ -54,7 +54,7 @@ export function PageHeader({
         ) : null}
         <div className="min-w-0 break-words [overflow-wrap:anywhere]">
           <div className="flex flex-wrap items-center gap-1.5">
-            <h1 className="text-base font-semibold">{title}</h1>
+            <h1 className="text-lg font-semibold">{title}</h1>
             {badges}
           </div>
           {description}

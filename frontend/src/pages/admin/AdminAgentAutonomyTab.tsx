@@ -165,7 +165,7 @@ export function AdminAgentAutonomyTab({ agentId }: { agentId: AgentId }) {
                     <TableHead className="w-[148px]">时间</TableHead>
                     <TableHead className="w-[92px]">类型</TableHead>
                     <TableHead>摘要</TableHead>
-                    <TableHead className="w-[56px]">详情</TableHead>
+                    <TableHead className="w-[56px] text-right">详情</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>

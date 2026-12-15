@@ -2,7 +2,7 @@
 title: 组件与交互规范
 aliases: [UI Components, 组件规范, 交互规范]
 status: stable
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [frontend/src/components/ui, frontend/src/components/market/data-state.tsx, frontend/src/pages]
 ---
@@ -132,14 +132,16 @@ sheet  skeleton  sonner  switch  table  tabs  textarea  tooltip
 ### 4.1 唯一实现在 `components/market/data-state.tsx`
 
 ```tsx
-export function TableSkeleton({ rows = 8 }: { rows?: number })          // data-state.tsx:7
-export function EmptyState({ message, action, inline = false })        // data-state.tsx:19
-export function ErrorState({ message, onRetry, inline = false })       // data-state.tsx:41
+export function TableSkeleton({ rows = 8 }: { rows?: number })
+export function EmptyState({ message, action, actionLabel = "清除筛选", onClear, inline = false })
+export function ErrorState({ message, onRetry, inline = false })
+export function InvalidFilterState({ message, hint }: { message: string; hint?: string })
 ```
 
-- `TableSkeleton` → `<div aria-label="加载中">` + 1 行 `h-9` + N 行 `h-8`
-- `EmptyState` → `flex flex-col gap-3 py-10 text-sm text-muted-foreground`，`message || "暂无数据"`；`action` 传按钮（不传则给「刷新」），`inline` 用于表格行内（`flex-row items-center py-0`）
-- `ErrorState` → 同上 + `role="alert"` + `text-destructive` + `variant="outline" size="sm"` 的「重试」按钮
+- `TableSkeleton` → `role="status" aria-live="polite" aria-busy="true"` + 1 行 `h-9` + N 行 `h-8`，读屏会念一次「加载中」
+- `EmptyState` → `flex flex-col gap-3 py-10 text-sm text-muted-foreground`，`message || "暂无数据"`；**不传回调就没有按钮**——无数据不是刷新按钮的理由。有筛选且用户能脱困时传 `onClear`（文案默认「清除筛选」），要别的动作传 `action`（按钮/Link），`action={false}` 表示明确不要任何动作；`inline` 用于表格行内（`flex-row items-center py-0`）
+- `ErrorState` → 同上 + `role="alert"` + `text-destructive`；**只有传了 `onRetry` 才渲染「重试」**，没有真实重试入口就不造按钮
+- `InvalidFilterState` → 参数不合法、请求根本没发时的占位（红字 + 灰色提示），语义是「筛选条件不合法，优待补全」，不是「没有数据」；输入框自己带 `role="alert"` 的可见提示
 
 **使用面（2026-11-27 复核）**：三件套被 **78 个文件**引用（`EmptyState` 65、`ErrorState` 57、`TableSkeleton` 13，有重叠）。
 
@@ -161,13 +163,18 @@ export function ErrorState({ message, onRetry, inline = false })       // data-s
 
 ### 4.3 规范
 
-**必须用 `data-state.tsx` 三件套**，顺序固定：
+**必须用 `data-state.tsx` 三件套**，顺序固定（`lib/list-state.ts` 的 `listStateKind` 把同样的优先级写成了纯函数，可单测）：
 
 ```tsx
-if (query.isLoading) return <TableSkeleton rows={8} />;
-if (query.isError) return <ErrorState message={(query.error as Error).message} onRetry={() => query.refetch()} />;
-if (!query.data?.items.length) return <EmptyState message="还没有<对象>" />;
+if (invalidFilter) return <InvalidFilterState message="筛选条件不合法，已暂停加载" hint="补全或清空后会自动继续" />;
+if (query.isPending && !rows.length) return <TableSkeleton rows={8} />;
+if (query.isError && !rows.length) return <ErrorState message={(query.error as Error).message} onRetry={() => query.refetch()} />;
+if (!rows.length) return <EmptyState message={hasFilters ? "没有符合条件的<对象>" : "还没有<对象>"} onClear={hasFilters ? clearFilters : undefined} />;
+// 有旧数据但刷新失败：表格照常显示，上面加一条 inline ErrorState（真实 refetch），不把过期数据伪装成最新
+{query.isError ? <ErrorState inline message={`刷新失败，下面仍是上次的结果：${message}`} onRetry={() => query.refetch()} /> : null}
 ```
+
+参数非法（如 UUID 输入只打了一半）时必须：**不发请求**（query `enabled: false`）、**不显示「没有数据」**、输入框旁给可见提示并 `aria-describedby` 关联；清空或改对后自动恢复。
 
 **空态文案模板**（三选一，按场景）：
 
@@ -184,6 +191,8 @@ if (!query.data?.items.length) return <EmptyState message="还没有<对象>" />
 - ❌ `data ?? []` 把错误变成空态
 - ❌ 错误只 `console.error` 不显示
 - ❌ 加载态什么都不渲染（白屏分不清「加载中」和「挂了」）
+- ❌ 无回调的假按钮：`onClick={() => window.location.reload()}`、`onRetry={undefined}` 却渲染「重试」、把网络/参数错误说成「暂无数据」
+- ❌ mutation 错误（提交/撤单/改单）伪造 `refetch` 重试——用户重新点原按钮才是重试，错误用 `role="alert"` 呈现即可
 
 ## 5. 确认弹窗（危险操作）
 
@@ -362,7 +371,7 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），之�
 |---|---|
 | 空态 | `EmptyState`，**不渲染 `<thead>` + 空 `<tbody>`** |
 | 加载态 | `TableSkeleton`，**不渲染空表格** |
-| 列对齐 | 表头统一居中；正文默认左对齐（名称、说明、标签、状态、标识与操作），数值列显式 text-right（金额、价格、数量、比例等）。混合文案按列用途确定，不因文字含数字自动右对齐；禁止全局强制 td 右对齐 |
+| 列对齐 | 表头跟随列语义：文本列（名称、说明、标签、状态、标识、操作）th 与 td 同为左对齐；数值列（金额、价格、数量、比例）th 与 td 同时 text-right，保持同轴。混合文案按列用途确定，不因文字含数字自动右对齐；确需居中（名次等）显式 text-center。禁止全局 `!important` 强制表头居中，也禁止全局强制 td 右对齐 |
 | 数字列 | `text-right tabular-nums`（等宽，小数点对齐） |
 | 统一外观 | 公共 Table 提供淡色表头、40px 表头高度、12px 单元格留白、行悬停；Badge 全局不拆字。业务页只配置列宽与列语义 |
 | 管理列表窄屏 | `Table mobileLayout="cards"` + `TableCell label="字段"`：小于 640px 隐藏列头，正文转双列记录卡片；首列身份和末列操作通栏 |
