@@ -37,7 +37,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import time
 from typing import Any
 
@@ -45,12 +44,11 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.shared.audit.context import client_ip
-from app.shared.kernel.trace import get_trace_id, new_trace_id
+from app.shared.kernel.trace import get_trace_id, new_trace_id, normalize_trace_id
 
 logger = logging.getLogger(__name__)
 
 _PATH_MAX_CHARS = 200
-_TRACE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
 def _incoming_trace_id(scope: Scope) -> str:
@@ -63,9 +61,9 @@ def _incoming_trace_id(scope: Scope) -> str:
         return current
     for name, value in scope.get("headers", []):
         if name.lower() == b"x-trace-id":
-            raw = value.decode("latin-1").strip()
-            if _TRACE_ID_RE.fullmatch(raw):
-                return raw
+            candidate = normalize_trace_id(value.decode("latin-1"))
+            if candidate:
+                return candidate
     return new_trace_id()
 
 #: 稳定错误码（前端按 `data.code` 判断）。
@@ -189,9 +187,10 @@ class RequestBodyLimitMiddleware:
 
         received = 0
         frames = 0
-        #: 只有**真正收到 body 字节**才计时：伪造 Content-Length 的 GET/SSE
-        #: 不能因为声明长度就进入墙钟（对抗复评 P2-1）。
-        timing = False
+        #: 声明了 body（Content-Length > 0）就计时：零字节 slowloris 必须被
+        #: 408 封顶；但应用一旦开始响应（SSE/流式响应/长下载）立即解除——
+        #: 伪造 Content-Length 的 GET/SSE 会先发响应头，不会被误断（复评 P2-new）。
+        timing = declared is not None and declared > 0
         body_complete = False
         started_at: float | None = None
         rejected: tuple[int, str, str] | None = None
@@ -222,8 +221,9 @@ class RequestBodyLimitMiddleware:
 
         async def next_message() -> Message:
             nonlocal started_at
-            if budget <= 0 or not timing or body_complete:
-                # 无 body / body 已读完（包括流式响应之后等 disconnect）：纯透传。
+            if budget <= 0 or not timing or body_complete or response_started:
+                # 无 body / body 已读完 / 应用已开始响应（SSE/长下载等 disconnect）：
+                # 纯透传，不计时。
                 return await receive()
             if started_at is None:
                 started_at = time.monotonic()
@@ -231,6 +231,8 @@ class RequestBodyLimitMiddleware:
             allowance = self.body_budget(expected)
             remaining = started_at + allowance - time.monotonic()
             if remaining <= 0:
+                if response_started:
+                    return await receive()
                 mark_rejected(
                     408, BODY_TIMEOUT_CODE, self._timeout_message(allowance)
                 )
@@ -238,6 +240,10 @@ class RequestBodyLimitMiddleware:
             try:
                 return await asyncio.wait_for(receive(), timeout=remaining)
             except TimeoutError:
+                if response_started:
+                    # 等待期间应用已开始响应（例如 False CL 的 SSE 正在等断开）：
+                    # 响应一旦开始就解除墙钟，继续透传真实 receive。
+                    return await receive()
                 mark_rejected(
                     408, BODY_TIMEOUT_CODE, self._timeout_message(allowance)
                 )
@@ -263,13 +269,13 @@ class RequestBodyLimitMiddleware:
                 return message
             received += len(message.get("body", b""))
             frames += 1
-            # 收到第一块**非空** body 数据才启动计时（close-delimited 无
-            # Content-Length 也一样）；空块不算进度，`more_body=False` 立即解除。
+            # body 未结束就保持计时（空块不推进预算但也不能借此关掉墙钟：
+            # 零字节 slowloris 靠声明长度启动计时）；`more_body=False` 立即解除。
+            # 应用已开始响应的流式场景由 next_message 的 response_started 放行。
             if message.get("more_body", False):
-                if message.get("body"):
-                    timing = True
-                    if started_at is None:
-                        started_at = time.monotonic()
+                timing = True
+                if started_at is None:
+                    started_at = time.monotonic()
             else:
                 body_complete = True
                 timing = False

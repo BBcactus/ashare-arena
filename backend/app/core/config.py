@@ -1,6 +1,7 @@
 """应用配置：统一从环境变量 / .env 读取。"""
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 from typing import Literal
 from uuid import UUID
@@ -515,20 +516,22 @@ def validate_request_body_settings(settings_obj: Settings) -> None:
     """请求体成本闸门的配置自检：配错就拒绝启动，dev 也不例外。
 
     两条边都不能静默降级：
-    - `MIN_RATE <= 0` / `SECONDS <= 0`：预算退化成固定值或直接关闭墙钟；
-    - `MIN_RATE` 过小（12MiB 要读超过 900s）或过大（大于 `字节上限/下限秒`，
-      最低速率不再放大预算，等价固定下限）——两头都让「按长度给慢网留时间」
-      这个承诺失效。
-    `MAX_REQUEST_BODY_BYTES <= 0` 表示整层关闭，此时其余参数不再生效。
+    - `MIN_RATE <= 0` / `SECONDS <= 0` / `SECONDS` 非有限数（nan/inf）：预算退化成
+      固定值或直接关闭墙钟；
+    - `MIN_RATE` 过小（12MiB 要读超过 900s）或过大（大于字节上限，读满上限只需
+      不到 1 秒，最低速率实际不生效）——两头都让「按长度给慢网留时间」失效。
+    `SECONDS` 可自由调大（例如 300s）；只要 `MIN_RATE` 仍 ≤ 字节上限即可，此时
+    预算取 `max(SECONDS, 字节/MIN_RATE)`。
+    `MAX_REQUEST_BODY_BYTES <= 0` 表示整层关闭：仍校验 `SECONDS`/`MIN_RATE` 的
+    基本合法性（不能是 nan/<=0，免得关层期间配错、重开时静默失效），但不再校验
+    与字节上限相关的上下界（整层已不工作）。
     """
-    if settings_obj.max_request_body_bytes <= 0:
-        return
     seconds = settings_obj.max_request_body_seconds
     rate = settings_obj.max_request_body_min_rate_bytes_per_second
-    if seconds <= 0:
+    if not math.isfinite(seconds) or seconds <= 0:
         raise RuntimeError(
-            "MAX_REQUEST_BODY_SECONDS 必须 > 0"
-            f"（当前 {seconds:g}）：<=0 会关闭请求体墙钟，slow-drip 不再有上限"
+            "MAX_REQUEST_BODY_SECONDS 必须是 > 0 的有限数"
+            f"（当前 {seconds!r}）：<=0/nan/inf 会关闭或架空请求体墙钟"
         )
     if rate <= 0:
         raise RuntimeError(
@@ -536,6 +539,8 @@ def validate_request_body_settings(settings_obj: Settings) -> None:
             f"（当前 {rate}）：<=0 会让请求体墙钟预算退化成固定 "
             "MAX_REQUEST_BODY_SECONDS 秒，大文件正常上传会被 408 误杀"
         )
+    if settings_obj.max_request_body_bytes <= 0:
+        return
     full_budget = settings_obj.max_request_body_bytes / rate
     if full_budget > MAX_REQUEST_BODY_BUDGET_SECONDS:
         raise RuntimeError(
@@ -544,13 +549,11 @@ def validate_request_body_settings(settings_obj: Settings) -> None:
             f"{full_budget:.0f}s，超过 {MAX_REQUEST_BODY_BUDGET_SECONDS:g}s 上限，"
             "等价关闭请求体墙钟"
         )
-    ceiling = settings_obj.max_request_body_bytes / seconds
-    if rate > ceiling:
+    if rate > settings_obj.max_request_body_bytes:
         raise RuntimeError(
             "MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND 过大"
-            f"（当前 {rate} > {ceiling:.0f} = MAX_REQUEST_BODY_BYTES / "
-            f"MAX_REQUEST_BODY_SECONDS）：最低速率不再放大预算，"
-            f"等价固定 {seconds:g}s 墙钟"
+            f"（当前 {rate} > {settings_obj.max_request_body_bytes} = "
+            "MAX_REQUEST_BODY_BYTES）：读满字节上限不到 1 秒，最低速率实际不生效"
         )
 
 

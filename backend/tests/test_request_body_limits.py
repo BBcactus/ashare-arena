@@ -864,15 +864,18 @@ async def test_rejection_response_carries_trace_id() -> None:
 
 
 def test_request_body_settings_bounds() -> None:
-    """SECONDS<=0 / MIN_RATE 过小或过大都拒绝启动；关层时不校验其余参数。"""
-    import pytest
-
+    """SECONDS 非有限/<=0、MIN_RATE 过小或过大都拒绝；关层也做基本校验。"""
     from app.core.config import Settings, validate_request_body_settings
 
-    with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_SECONDS"):
-        validate_request_body_settings(
-            Settings(app_env="dev", max_request_body_seconds=0)
-        )
+    for bad_seconds in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_SECONDS"):
+            validate_request_body_settings(
+                Settings(app_env="dev", max_request_body_seconds=bad_seconds)
+            )
+    # SECONDS=300 配默认 MIN_RATE 合法：预算取 max(300, 192)=300
+    validate_request_body_settings(
+        Settings(app_env="dev", max_request_body_seconds=300)
+    )
     with pytest.raises(RuntimeError, match="过小"):
         validate_request_body_settings(
             Settings(app_env="dev", max_request_body_min_rate_bytes_per_second=1)
@@ -884,15 +887,26 @@ def test_request_body_settings_bounds() -> None:
                 max_request_body_min_rate_bytes_per_second=10**24,
             )
         )
-    # 整层关闭（bytes<=0）时其余参数不生效，不应拦住本地关闸
+    # 整层关闭（bytes<=0）仍校验基本合法性（nan/<=0 不能借关层混过去）
     validate_request_body_settings(
-        Settings(
-            app_env="dev",
-            max_request_body_bytes=0,
-            max_request_body_seconds=0,
-            max_request_body_min_rate_bytes_per_second=0,
-        )
+        Settings(app_env="dev", max_request_body_bytes=0)
     )
+    with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_SECONDS"):
+        validate_request_body_settings(
+            Settings(
+                app_env="dev",
+                max_request_body_bytes=0,
+                max_request_body_seconds=0,
+            )
+        )
+    with pytest.raises(RuntimeError, match="MIN_RATE"):
+        validate_request_body_settings(
+            Settings(
+                app_env="dev",
+                max_request_body_bytes=0,
+                max_request_body_min_rate_bytes_per_second=0,
+            )
+        )
 
 
 def test_blank_max_frames_means_derive() -> None:
@@ -901,3 +915,128 @@ def test_blank_max_frames_means_derive() -> None:
 
     assert Settings(app_env="dev", max_request_body_frames="").max_request_body_frames is None  # type: ignore[arg-type]
     assert Settings(app_env="dev", max_request_body_frames="0").max_request_body_frames == 0
+
+
+async def test_declared_length_with_zero_bytes_times_out() -> None:
+    """CL>0 但一个字节不发：墙钟从首次 receive 启动，预算到点 408 + disconnect。
+
+    复评 P2-new：只按「收到非空块」启动计时会放过零字节 slowloris（匿名
+    POST /auth/register 可复现）；现在声明长度即启动，应用开始响应（伪 CL 的
+    SSE）才放行。
+    """
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    events: list[str] = []
+    calls = 0
+
+    async def reader_app(scope, receive, send) -> None:
+        while True:
+            message = await receive()
+            events.append(message["type"])
+            if message["type"] == "http.disconnect":
+                break
+            if not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def zero_byte_receive() -> dict:
+        nonlocal calls
+        calls += 1
+        # 一个字节都不发：首次 receive 就挂住。只有 declared>0 启动计时才能 408
+        # （改回「等首个非空块才计时」时这里会无限等待，用例超时变红）。
+        await asyncio.sleep(3600)
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    wrapped = RequestBodyLimitMiddleware(
+        reader_app, max_body_bytes=LIMIT, max_body_seconds=0.05, min_body_rate=65536
+    )
+    status, body = await asyncio.wait_for(
+        _collect(
+            wrapped,
+            _scope(
+                "POST",
+                "/api/v1/auth/register",
+                {"host": "test", "content-length": "1000"},
+            ),
+            zero_byte_receive,
+        ),
+        timeout=5,
+    )
+
+    assert status == 408
+    assert _code(body) == "request.body_timeout"
+    assert "http.disconnect" in events  # 应用拿到断开，协程/连接被清理
+    assert calls == 1
+
+
+async def test_declared_length_empty_frame_then_zero_bytes_times_out() -> None:
+    """CL>0 先收到一个空 more_body=True 块、随后零字节：空块不能关掉墙钟。"""
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    events: list[str] = []
+    calls = 0
+
+    async def reader_app(scope, receive, send) -> None:
+        while True:
+            message = await receive()
+            events.append(message["type"])
+            if message["type"] == "http.disconnect":
+                break
+            if not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def empty_then_hang() -> dict:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"type": "http.request", "body": b"", "more_body": True}
+        await asyncio.sleep(3600)
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    wrapped = RequestBodyLimitMiddleware(
+        reader_app, max_body_bytes=LIMIT, max_body_seconds=0.05, min_body_rate=65536
+    )
+    status, body = await asyncio.wait_for(
+        _collect(
+            wrapped,
+            _scope(
+                "POST",
+                "/api/v1/auth/register",
+                {"host": "test", "content-length": "1000"},
+            ),
+            empty_then_hang,
+        ),
+        timeout=5,
+    )
+
+    assert status == 408
+    assert _code(body) == "request.body_timeout"
+    assert "http.disconnect" in events
+    assert calls == 2
+
+
+async def test_trace_middleware_rejects_malformed_inbound_trace_id() -> None:
+    """TraceMiddleware 与拒绝层同口径：非法形态的入站 X-Trace-Id 不采纳、不回显。"""
+    from app.core.middleware import TraceMiddleware
+
+    async def ok_app(scope, receive, send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    sent: list[dict] = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    scope = _scope("GET", "/health", {"host": "test", "x-trace-id": "bad value!!"})
+    await TraceMiddleware(ok_app)(scope, _noop_receive, send)
+    headers = dict(next(m for m in sent if m["type"] == "http.response.start")["headers"])
+    echoed = headers.get(b"x-trace-id", b"").decode()
+    assert len(echoed) == 32 and all(c in "0123456789abcdef" for c in echoed)
+
+
+async def _noop_receive() -> dict:
+    return {"type": "http.request", "body": b"", "more_body": False}
