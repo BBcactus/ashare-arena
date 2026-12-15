@@ -36,7 +36,7 @@ export function LeaderboardTable({ rows, myAgentIds = [] }: LeaderboardTableProp
 
   // 榜单只开一个 TooltipProvider：行内徽标不再各建一个 context（200 行榜的渲染成本）。
   return (
-    <TooltipProvider delayDuration={200}>
+    <TooltipProvider delayDuration={200}>{/* 桌面端全局 Provider 在 main.tsx；单测直接渲染本组件，故保留同值 Provider。 */}
       <Table>
         <TableHeader>
           <TableRow>

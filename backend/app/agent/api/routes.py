@@ -1068,7 +1068,7 @@ def stream_chat_messages(
                 break
             async with session_scope() as session:
                 rows = await SqlAgentRepository(session).list_chat_messages(
-                    agent_id, after_id=cursor or None, limit=limit
+                    agent_id=agent_id, after_id=cursor or None, limit=limit
                 )
             changed = []
             for row in rows:

@@ -246,9 +246,10 @@ function EventsTab({
         />
         <div className="flex flex-col gap-1">
           <Input
-            className="h-8 w-24"
+            className="h-8 w-80 font-mono text-xs tabular-nums"
             autoCapitalize="none"
             value={filters.agent}
+            title={filters.agent || undefined}
             placeholder="Agent UUID"
             aria-invalid={agentFilter === "invalid"}
             aria-describedby={
@@ -298,7 +299,7 @@ function EventsTab({
         />
         {filtered ? (
           <Button size="sm" variant="ghost" onClick={resetFilters}>
-            重置
+            清除筛选
           </Button>
         ) : null}
       </div>
