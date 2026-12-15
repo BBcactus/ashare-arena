@@ -433,6 +433,10 @@ SCHEDULE_TYPES = frozenset(t for t in EVENT_SEVERITY if t.startswith("schedule."
 SELF_TRIGGER_TYPE = "agent.self_trigger"
 MAX_SELF_TRIGGERS_PER_DAY = 3
 
+#: 任务派发事件：必须由 `AssignTask` 产生（先落 `agent_task` 行），
+#: 外部 `POST /events` 不能伪造（见 `domain/producer.py` 的例外集）。
+TASK_ASSIGNED_TYPE = "agent.task_assigned"
+
 
 def self_trigger_quota_key(origin: str, day_iso: str) -> str:
     """自触发每日配额的锁 key（advisory lock 按 origin + 上海自然日）。

@@ -1,17 +1,19 @@
-"""事件投递授权（P1：跨租户投递 `agent.task_assigned` / `agent.self_trigger`）。
+"""事件投递授权与读侧跨租户注入（P1/P2）。
 
-漏洞：任一 agent 用自己的 apikey 调通用 `POST /api/v1/events`，把
-`agent.task_assigned` / `agent.self_trigger` 的 `payload.agent_id` 指向**别人的 agent**，
-就能把内容写进对方上下文并把它唤醒（跨租户写入 + 提示注入面）。
+漏洞一（唤醒侧）：任一 agent 用自己的 apikey 调通用 `POST /api/v1/events`，把
+`agent.self_trigger` 的 `payload.agent_id` 指向**别人的 agent**，就能把内容写进
+对方上下文并把它唤醒。
 
-本文件先落三条红用例（修复前应当失败）：
+漏洞二（读侧）：`subject_type` 写成 `stock` 等公共主体、payload 不带 `agent_id`
+时，事件不满足任何可见性过滤，会出现在**所有租户** agent 的 `GET /events` 里。
+agent 来源的事件必须有可见性锚点：`payload.agent_id`（读侧按它隐藏给其他 agent）
+或 `subject_type=room`（读侧按房间成员判定，发布层校验发布者与目标都在房内）。
 
-1. 跨 owner 的 `agent.task_assigned` 必须被拒，且不产生唤醒；
-2. 对非自己 agent 的 `agent.self_trigger` 必须被拒；
-3. 被拒的投递不能在 `wake_queue` 留残留行（不能先入队再清理）。
+P2：`agent.task_assigned` 必须由任务 API 产生（先落 `agent_task` 行），通用
+`/events` 直接伪造会被生产者白名单拒掉。
 
-真库 + 真 app：apikey 认证、wake_policy 匹配、wake_queue 入队都要读回真行，
-内存 Fake 证明不了这三件事。临时数据自建自清。
+真库 + 真 app：apikey 认证、wake_policy 匹配、wake_queue 入队、读侧可见性都要读回
+真行，内存 Fake 证明不了。临时数据自建自清。
 """
 from __future__ import annotations
 
@@ -243,10 +245,76 @@ async def _wake_count(agent: AgentFixture, dedupe_key: str) -> int:
         )
 
 
-async def test_cross_owner_task_assigned_is_rejected(
+async def _visible_keys(
+    api_client: AsyncClient, viewer: AgentFixture, event_type: str
+) -> list[str]:
+    response = await api_client.get(
+        "/api/v1/events",
+        params={"types": event_type, "limit": 200},
+        headers=_headers(viewer),
+    )
+    assert response.status_code == 200, response.text
+    return [item["dedupe_key"] for item in response.json()["data"]["events"]]
+
+
+async def _create_room(owner_user_id: uuid.UUID, members: list[AgentFixture]) -> int:
+    async with session_scope() as session:
+        room_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO chat_room (owner_user_id, name) "
+                    "VALUES (:owner, :name) RETURNING id"
+                ),
+                {"owner": owner_user_id, "name": f"{PREFIX}room-{uuid.uuid4().hex[:8]}"},
+            )
+        ).scalar_one()
+        for member in members:
+            await session.execute(
+                text(
+                    "INSERT INTO chat_room_member (room_id, agent_id) "
+                    "VALUES (:room, :agent)"
+                ),
+                {"room": room_id, "agent": member.agent_id},
+            )
+        await session.commit()
+    return int(room_id)
+
+
+async def _drop_room(room_id: int) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text("DELETE FROM chat_room_message WHERE room_id = :room"), {"room": room_id}
+        )
+        await session.execute(
+            text("DELETE FROM chat_room_member WHERE room_id = :room"), {"room": room_id}
+        )
+        await session.execute(text("DELETE FROM chat_room WHERE id = :room"), {"room": room_id})
+        await session.commit()
+
+
+async def _task_count(sender: AgentFixture, victim: AgentFixture) -> int:
+    async with session_scope() as session:
+        return int(
+            (
+                await session.execute(
+                    text(
+                        "SELECT count(*) FROM agent_task "
+                        "WHERE from_agent_id = :sender AND to_agent_id = :victim"
+                    ),
+                    {"sender": sender.agent_id, "victim": victim.agent_id},
+                )
+            ).scalar_one()
+        )
+
+
+async def test_task_assigned_via_generic_events_is_rejected(
     api_client: AsyncClient, two_owners: dict[str, AgentFixture]
 ) -> None:
-    """A 用自己的 apikey 给 owner 不同的 B 派任务：必须 403，不能落事件/入队。"""
+    """`agent.task_assigned` 只能由任务 API 产生；通用 `/events` 伪造一律 403。
+
+    跨 owner 只是其中一个变体——同 owner 直接发事件同样绕过任务状态机（无 task 行、
+    无 depth/配额/审计），也必须在生产者白名单层拒掉。
+    """
     sender = two_owners["sender"]
     victim = two_owners["victim"]
     raw_key = f"{PREFIX}{uuid.uuid4().hex}"
@@ -258,7 +326,7 @@ async def test_cross_owner_task_assigned_is_rejected(
     )
 
     assert response.status_code == 403, response.text
-    assert response.json()["data"]["code"] == "event.delivery_forbidden"
+    assert response.json()["data"]["code"] == "event.type_forbidden"
     assert await _event_count(scoped_key) == 0
     assert await _wake_count(victim, scoped_key) == 0
 
@@ -275,6 +343,27 @@ async def test_self_trigger_to_other_agent_is_rejected(
 
     response = await api_client.post(
         "/api/v1/events", json=body, headers=_headers(sender)
+    )
+
+    assert response.status_code == 403, response.text
+    assert response.json()["data"]["code"] == "event.delivery_forbidden"
+    assert await _event_count(scoped_key) == 0
+    assert await _wake_count(victim, scoped_key) == 0
+
+
+async def test_self_trigger_to_same_owner_other_agent_is_rejected(
+    api_client: AsyncClient, same_owner_pair: dict[str, AgentFixture]
+) -> None:
+    """同 owner 的其他 agent 也不是 self_trigger 的合法目标：只能指向自己。"""
+    sender = same_owner_pair["sender"]
+    victim = same_owner_pair["victim"]
+    raw_key = f"{PREFIX}{uuid.uuid4().hex}"
+    scoped_key = f"agent:{sender.agent_id}:{raw_key}"
+
+    response = await api_client.post(
+        "/api/v1/events",
+        json=_body(type_="agent.self_trigger", target=victim, dedupe_key=raw_key),
+        headers=_headers(sender),
     )
 
     assert response.status_code == 403, response.text
@@ -316,6 +405,28 @@ async def test_cross_owner_task_route_rejects_without_task_row(
     assert task_rows == 0
 
 
+async def test_same_owner_cannot_forge_task_assigned_via_events(
+    api_client: AsyncClient, same_owner_pair: dict[str, AgentFixture]
+) -> None:
+    """同 owner 也不能用 `/events` 伪造任务派发：必须走任务 API 才有 `agent_task` 行。"""
+    sender = same_owner_pair["sender"]
+    victim = same_owner_pair["victim"]
+    raw_key = f"{PREFIX}{uuid.uuid4().hex}"
+    scoped_key = f"agent:{sender.agent_id}:{raw_key}"
+
+    response = await api_client.post(
+        "/api/v1/events",
+        json=_body(type_="agent.task_assigned", target=victim, dedupe_key=raw_key),
+        headers=_headers(sender),
+    )
+
+    assert response.status_code == 403, response.text
+    assert response.json()["data"]["code"] == "event.type_forbidden"
+    assert await _event_count(scoped_key) == 0
+    assert await _wake_count(victim, scoped_key) == 0
+    assert await _task_count(sender, victim) == 0
+
+
 async def test_subject_only_cross_owner_write_is_rejected(
     api_client: AsyncClient, two_owners: dict[str, AgentFixture]
 ) -> None:
@@ -327,7 +438,7 @@ async def test_subject_only_cross_owner_write_is_rejected(
     sender = two_owners["sender"]
     victim = two_owners["victim"]
     raw_key = f"{PREFIX}{uuid.uuid4().hex}"
-    body = _body(type_="agent.task_assigned", target=victim, dedupe_key=raw_key)
+    body = _body(type_="agent.reply", target=victim, dedupe_key=raw_key)
     body["payload"] = {"agent_id": str(sender.agent_id), "reason": "subject 注入"}
     scoped_key = f"agent:{sender.agent_id}:{raw_key}"
 
@@ -374,28 +485,132 @@ async def test_rejected_delivery_leaves_no_wake_queue_rows(
     assert rows == 0
 
 # ---------------------------------------------------------------------------
+# 读侧跨租户注入（P1）：公共 subject 不能因为缺少可见性锚点就变成所有租户可见
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("subject_type", "subject_id"),
+    [("stock", "600000"), ("user", str(uuid.uuid4())), ("order", "1")],
+)
+async def test_public_subject_event_is_hidden_from_other_tenant(
+    api_client: AsyncClient,
+    two_owners: dict[str, AgentFixture],
+    subject_type: str,
+    subject_id: str,
+) -> None:
+    """非 agent/room 的 subject + `payload.agent_id=自己`：自己读得到，别的租户读不到。"""
+    sender = two_owners["sender"]
+    victim = two_owners["victim"]
+    raw_key = f"{PREFIX}{uuid.uuid4().hex}"
+    scoped_key = f"agent:{sender.agent_id}:{raw_key}"
+    body = _body(type_="agent.config_requested", target=sender, dedupe_key=raw_key)
+    body["subject_type"] = subject_type
+    body["subject_id"] = subject_id
+    body["payload"] = {
+        "agent_id": str(sender.agent_id),
+        "target_agent_id": str(sender.agent_id),
+        "reason": "公共 subject 读侧注入测试",
+    }
+
+    response = await api_client.post(
+        "/api/v1/events", json=body, headers=_headers(sender)
+    )
+
+    assert response.status_code == 200, response.text
+    assert await _event_count(scoped_key) == 1
+    assert scoped_key in await _visible_keys(api_client, sender, "agent.config_requested")
+    assert scoped_key not in await _visible_keys(
+        api_client, victim, "agent.config_requested"
+    )
+
+
+@pytest.mark.parametrize(
+    ("subject_type", "subject_id"),
+    [("stock", "600000"), ("user", str(uuid.uuid4())), ("order", "1")],
+)
+async def test_public_subject_without_agent_id_is_rejected(
+    api_client: AsyncClient,
+    two_owners: dict[str, AgentFixture],
+    subject_type: str,
+    subject_id: str,
+) -> None:
+    """公共 subject 且 payload 不带 `agent_id`：没有可见性锚点，必须拒。"""
+    sender = two_owners["sender"]
+    raw_key = f"{PREFIX}{uuid.uuid4().hex}"
+    scoped_key = f"agent:{sender.agent_id}:{raw_key}"
+    body = _body(type_="agent.config_requested", target=sender, dedupe_key=raw_key)
+    body["subject_type"] = subject_type
+    body["subject_id"] = subject_id
+    body["payload"] = {
+        "target_agent_id": str(sender.agent_id),
+        "reason": "无 agent_id 的公共 subject",
+    }
+
+    response = await api_client.post(
+        "/api/v1/events", json=body, headers=_headers(sender)
+    )
+
+    assert response.status_code == 403, response.text
+    assert response.json()["data"]["code"] == "event.delivery_forbidden"
+    assert await _event_count(scoped_key) == 0
+
+
+async def test_agent_cannot_inject_into_other_tenants_room(
+    api_client: AsyncClient, two_owners: dict[str, AgentFixture]
+) -> None:
+    """`subject_type=room` 指向别人的房间：发布者不是成员，读侧成员也不能收到。"""
+    sender = two_owners["sender"]
+    victim = two_owners["victim"]
+    room_id = await _create_room(two_owners["owner_b"], [victim])
+    raw_key = f"{PREFIX}{uuid.uuid4().hex}"
+    scoped_key = f"agent:{sender.agent_id}:{raw_key}"
+    body = _body(type_="agent.config_requested", target=sender, dedupe_key=raw_key)
+    body["subject_type"] = "room"
+    body["subject_id"] = str(room_id)
+    body["payload"] = {
+        "agent_id": str(sender.agent_id),
+        "target_agent_id": str(sender.agent_id),
+        "reason": "跨租户房间注入测试",
+    }
+    try:
+        response = await api_client.post(
+            "/api/v1/events", json=body, headers=_headers(sender)
+        )
+        assert response.status_code == 403, response.text
+        assert response.json()["data"]["code"] == "event.delivery_forbidden"
+        assert await _event_count(scoped_key) == 0
+        assert scoped_key not in await _visible_keys(
+            api_client, victim, "agent.config_requested"
+        )
+    finally:
+        await _drop_room(room_id)
+
+
+# ---------------------------------------------------------------------------
 # 合法链路（绿测试）：修复不能误伤这些真实路径
 # ---------------------------------------------------------------------------
 
 
-async def test_same_owner_agent_can_assign_task(
+async def test_same_owner_agent_can_assign_task_via_task_api(
     api_client: AsyncClient, same_owner_pair: dict[str, AgentFixture]
 ) -> None:
-    """同一个 owner 名下的 agent 互派任务照常工作（同 owner = 合法投递范围）。"""
+    """同一个 owner 名下的 agent 经任务 API 互派任务照常工作。"""
     sender = same_owner_pair["sender"]
     victim = same_owner_pair["victim"]
-    raw_key = f"{PREFIX}{uuid.uuid4().hex}"
-    scoped_key = f"agent:{sender.agent_id}:{raw_key}"
 
     response = await api_client.post(
-        "/api/v1/events",
-        json=_body(type_="agent.task_assigned", target=victim, dedupe_key=raw_key),
+        "/api/v1/agent/tasks",
+        json={"to_agent_id": str(victim.agent_id), "title": "同 owner 派单"},
         headers=_headers(sender),
     )
 
     assert response.status_code == 200, response.text
-    assert str(victim.agent_id) in response.json()["data"]["woken_agents"]
-    assert await _wake_count(victim, scoped_key) == 1
+    fact = response.json()["data"]["fact"]
+    task_id = fact["task"]["id"]
+    assert str(victim.agent_id) in fact["woken_agents"]
+    assert await _task_count(sender, victim) == 1
+    assert await _wake_count(victim, f"task-assigned:{task_id}") == 1
 
 
 async def test_owner_key_can_direct_own_agent(

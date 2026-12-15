@@ -85,7 +85,7 @@ class RecordingEvents:
     """
 
     def __init__(self) -> None:
-        self.published: list[tuple[NewEvent, datetime, bool]] = []
+        self.published: list[tuple[NewEvent, datetime, bool, bool]] = []
         self.now: datetime = NOW
         self.store = _CountingStore(self)
 
@@ -98,7 +98,7 @@ class RecordingEvents:
         wake_agents: bool = True,
     ):
         at = now or self.now
-        self.published.append((event, at, wake_agents))
+        self.published.append((event, at, wake_agents, commit))
         target = event.payload.get("target_agent_id")
         woken = [target] if target is not None and wake_agents else []
 
@@ -113,7 +113,7 @@ class RecordingEvents:
 
     @property
     def events(self) -> list[NewEvent]:
-        return [event for event, _at, _wake in self.published]
+        return [event for event, _at, _wake, _commit in self.published]
 
 
 class _CountingStore:
@@ -134,7 +134,7 @@ class _CountingStore:
     ) -> int:
         rows = [
             event
-            for event, at, _wake in self.owner.published
+            for event, at, _wake, _commit in self.owner.published
             if (not since or at >= since)
         ]
         if types:
@@ -184,7 +184,9 @@ async def test_agent_reply_mention_publishes_targeted_room_mention() -> None:
     )
 
     assert len(events.published) == 1
-    event, at, wake_agents = events.published[0]
+    event, at, wake_agents, commit = events.published[0]
+    # 整批 @ 与房间消息同一事务：用例自己不能 commit（否则失败会留下半批）
+    assert commit is False
     assert at == NOW
     assert wake_agents is True  # 定向 @ 必须真去叫醒
     assert event.type == ROOM_MENTION_TYPE
@@ -227,7 +229,8 @@ async def test_agent_reply_without_mention_publishes_message_without_wake() -> N
     )
 
     assert len(events.published) == 1
-    event, _at, wake_agents = events.published[0]
+    event, _at, wake_agents, commit = events.published[0]
+    assert commit is False
     assert wake_agents is False
     assert event.type == ROOM_MESSAGE_TYPE
     assert event.severity is None  # 交给 catalog 兜底成 P1
@@ -237,6 +240,36 @@ async def test_agent_reply_without_mention_publishes_message_without_wake() -> N
     assert event.dedupe_key == f"room-message:{fact['message']['id']}"
     assert fact["mentions"] == []
     assert fact["mention_delivered"] == []
+
+
+@pytest.mark.asyncio
+async def test_mention_batch_is_committed_by_the_caller_once() -> None:
+    """一条回复 @ 两个人：两条事件都必须 `commit=False`，整批留给调用方一次提交。
+
+    对抗评审 P3：逐条 commit 的批量投递在第二条失败时会把「半批已投」留在库里
+    （前一个 target 已经能被读到/唤醒，后一个没有）。用例层统一不提交，路由落完
+    消息与全部 mention 后 `session.commit()` 一次。
+    """
+    repo = FakeRoomRepo()
+    gamma = agent_uuid(3)
+    room = await repo.create_room(
+        owner_user_id=agent_uuid(9), name="三人房", agent_ids=[ALPHA, BETA, gamma]
+    )
+    names = {ALPHA: "阿戊", BETA: "小北", gamma: "小丙"}
+    events = RecordingEvents()
+
+    fact = await AppendRoomAgentReply(repo, events, FakeDirectory(names)).execute(  # type: ignore[arg-type]
+        room_id=room.id,
+        agent_id=ALPHA,
+        content="@小北 @小丙 都看下银行",
+        batch_id=f"room{room.id}-c7-{ALPHA}",
+        now=NOW,
+    )
+
+    assert fact["mention_delivered"] == [str(BETA), str(gamma)]
+    assert len(events.published) == 2
+    assert [commit for _event, _at, _wake, commit in events.published] == [False, False]
+    assert {event.type for event in events.events} == {ROOM_MENTION_TYPE}
 
 
 @pytest.mark.asyncio

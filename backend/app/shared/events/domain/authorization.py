@@ -23,6 +23,14 @@ agent 来源的**唤醒**事件必须显式写 payload 目标（`agent_id` 或 `
 缺目标直接 403——不能退化成广播。`agent.self_trigger` 额外收紧：只允许目标是自己，
 且没写目标时由发布层补 `payload.agent_id = 自己`。
 
+**读侧锚点**（对抗评审 P1）：投递收敛不等于读侧收敛。`visibility.visible_to_agent`
+只按 `subject_type=agent` / `payload.agent_id` / 房间成员三个条件过滤，公共 subject
+（如 `stock`）且 payload 不带 `agent_id` 的事件会出现在所有租户的事件流里，即使它
+没唤醒任何人。因此 agent 来源的事件必须二选一：
+
+- 带 `payload.agent_id`（读侧按它隐藏给其他 agent）；或
+- `subject_type=room`，且发布者与所有牵涉 agent 都是该房间成员（读侧按成员过滤）。
+
 判定发生在 `PublishEvent.execute` **落库与入队之前**：拒绝不会留下 event / wake_queue 行。
 """
 from __future__ import annotations
@@ -93,7 +101,13 @@ def involved_agent_ids(event: NewEvent) -> set[UUID]:
 
 
 def _room_id(event: NewEvent) -> int | None:
+    """事件属于哪个房间：优先 `payload.room_id`，`subject_type=room` 时退回 subject。
+
+    与读侧 `visibility.room_id_of` 同一口径；解析不出正整数返回 None（调用方按拒绝处理）。
+    """
     raw = event.payload.get("room_id")
+    if raw is None and event.subject_type == "room":
+        raw = event.subject_id
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
@@ -125,6 +139,57 @@ def self_targeted_event(event: NewEvent, agent_id: UUID) -> NewEvent:
     return event
 
 
+async def _ensure_room_delivery(
+    event: NewEvent,
+    source: UUID,
+    scope: DeliveryScopePort | None,
+    *,
+    wake_agents: bool,
+) -> None:
+    """`subject_type=room` 的事件按房间成员收口。
+
+    读侧（`visibility.visible_to_agent`）对房间事件只按 `chat_room_member` 判定：
+    只要事件落进某个房间，该房成员就能读到。因此 agent 来源写房间事件时必须证明
+    **发布者与所有牵涉 agent 都是这个房间的成员**，否则等于往别的租户房间注内容。
+    """
+    room_id = _room_id(event)
+    if room_id is None:
+        raise Forbidden(
+            "agent 发布的房间事件必须能解析出 room_id（payload.room_id 或 subject_id）",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={"type": event.type, "actor_agent_id": str(source)},
+        )
+    if scope is None:
+        raise Forbidden(
+            "无法确认房间成员（未装配 DeliveryScopePort），拒绝房间事件",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={"type": event.type, "actor_agent_id": str(source), "room_id": room_id},
+        )
+    payload_targets = payload_target_ids(event)
+    if wake_agents and not payload_targets:
+        raise Forbidden(
+            "agent 发布的房间唤醒事件必须定向到具体 agent（payload.target_agent_id）",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={"type": event.type, "actor_agent_id": str(source), "room_id": room_id},
+        )
+    members = await scope.room_member_ids(room_id)
+    involved = involved_agent_ids(event)
+    denied = sorted(
+        str(agent_id) for agent_id in involved if agent_id not in members
+    )
+    if source not in members or denied:
+        raise Forbidden(
+            "跨房间投递被拒：发布者与所有牵涉 agent 都必须是该房间成员",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={
+                "type": event.type,
+                "actor_agent_id": str(source),
+                "room_id": room_id,
+                "targets": denied,
+            },
+        )
+
+
 async def ensure_delivery_authorized(
     event: NewEvent,
     actor: DeliveryActor,
@@ -134,12 +199,26 @@ async def ensure_delivery_authorized(
 ) -> None:
     """发布前校验投递范围；不通过抛 `Forbidden`（HTTP 403，code 固定）。
 
-    `wake_agents=False` 的运营事件不会入队，可以不带目标；一旦带了目标，目标同样要过
-    同 owner / 同房间的校验，避免它从投递账本或读侧串到别的 agent。
+    `wake_agents=False` 的运营事件不会入队，可以不带目标；但 agent 来源的事件仍然
+    必须有**读侧可见性锚点**，否则公共 subject 会让它出现在所有租户的 `GET /events`
+    里。锚点二选一：`payload.agent_id`（读侧按它隐藏给其他 agent），或
+    `subject_type=room`（读侧按房间成员判定，由 `_ensure_room_delivery` 校验成员）。
     """
     if actor.kind != "agent" or actor.agent_id is None:
         return
     source = actor.agent_id
+    if event.subject_type == "room":
+        await _ensure_room_delivery(event, source, scope, wake_agents=wake_agents)
+        return
+
+    payload_agent_id = optional_uuid(event.payload.get("agent_id"))
+    if payload_agent_id is None:
+        raise Forbidden(
+            "agent 来源事件必须带 payload.agent_id：它是读侧可见性锚点，"
+            "缺了会把事件变成所有租户可见的公共事实",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={"type": event.type, "actor_agent_id": str(source)},
+        )
     if event.type == SELF_TRIGGER_TYPE:
         # 已在 `self_targeted_event` 校验并收敛；这里只兜底防御。
         if involved_agent_ids(event) - {source}:
@@ -177,9 +256,7 @@ async def ensure_delivery_authorized(
     source_owner = owners.get(source)
     room_id = _room_id(event)
     members = await scope.room_member_ids(room_id) if room_id is not None else frozenset()
-    room_allows = (
-        room_id is not None and source in members
-    )
+    room_allows = room_id is not None and source in members
     denied: list[str] = []
     for target in others:
         if target not in owners:
