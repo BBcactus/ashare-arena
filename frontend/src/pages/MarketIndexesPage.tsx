@@ -2,6 +2,7 @@ import { Link } from "react-router-dom";
 
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { Card, CardContent, CardHeaderRow, CardTitle } from "@/components/ui/card";
 import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
 import { useMarketIndexes, useMarketSession } from "@/lib/market-index-api";
@@ -24,6 +25,7 @@ export function MarketIndexesPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="全部指数" back={{ to: "/market", label: "返回行情" }} />
+      <MarketNav />
       <div className="flex flex-wrap items-center gap-2 text-sm" aria-live="polite">
         <span className="rounded-full bg-muted px-3 py-1 text-muted-foreground">
           {session.isPending ? "会话状态加载中" : session.isError ? "会话状态暂不可用" : sessionText(session.data?.fact?.session_label ?? session.data?.fact?.session, session.data?.fact?.is_trading_day)}
