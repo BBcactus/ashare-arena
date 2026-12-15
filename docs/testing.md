@@ -181,7 +181,11 @@ cd frontend && npm test                                           # 前端纯逻
   条件包：`colorama`（win32，pytest）、`pywin32`（win32，mcp）、`httpx2-jsfetch`（emscripten，
   httpx2））；`pip-audit` 0 漏洞；`uv sync --frozen --no-dev` 只装运行期依赖；
   该 venv 在一次性库（`alembic upgrade head`，`ARENA_TEST_ALLOW_EMPTY_DB=1`）跑全量
-  `pytest tests -q -rs` → **7476 passed / 71 skipped（413.98s，exit 0）**。
+  `pytest tests -q -rs` → 基线 `fcfce9ed` **7476 passed / 71 skipped（413.98s，exit 0）**；
+  合并 `origin/develop@085cda66` 后 **7459 passed / 48 failed / 71 skipped**（48 条全在
+  `tests/test_event_delivery_authorization_db.py` 的 `401 auth.apikey_stale`；该文件与
+  `backend/app` 相对 origin/develop 未变，#338 的 owner 水位检查对不存在的 `owner_user_id`
+  判 stale，属 develop 基线失败，见 `docs/changelog.md` item 154）。
 
 - **ruff 是两条命令，不是一条**：`ruff check app tests` 是 CI 门禁（必须 0）；`ruff check scripts`
   是本地验收补跑的一条（CI 不覆盖），存量 3 条已于 2026-11-29 修完，现在同样必须 0。
