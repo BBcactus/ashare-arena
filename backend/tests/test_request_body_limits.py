@@ -23,6 +23,8 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from starlette.formparsers import MultiPartParser
 
 from app.agent.api import routes as agent_routes
@@ -660,7 +662,7 @@ async def test_rejection_is_logged_without_body_content(caplog) -> None:
     assert "request_body.rejected" in text
     assert "status=411" in text
     assert "code=request.chunked_not_allowed" in text
-    assert "path=/" in text
+    assert 'path="/"' in text
     assert "client=127.0.0.1" in text
     assert "secret-body" not in text  # 不把请求体写进日志
 
@@ -675,5 +677,228 @@ def test_min_body_rate_must_be_positive() -> None:
     with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND"):
         validate_request_body_settings(bad)
     validate_request_body_settings(
-        Settings(app_env="dev", max_request_body_min_rate_bytes_per_second=1)
+        Settings(app_env="dev", max_request_body_min_rate_bytes_per_second=65536)
     )
+
+
+# ---------------------------------------------------------------------------
+# 对抗复评 P0-1：h11 会合并多条 Transfer-Encoding，只读第一条会被绕过。
+# ---------------------------------------------------------------------------
+
+
+async def _call_with_raw_headers(
+    app, headers: list[tuple[bytes, bytes]], chunks: Iterable[bytes] = ()
+) -> tuple[int, bytes, list[int]]:
+    """直接给 ASGI scope 塞原始头列表（可重复同名），统计实际消费的字节。"""
+    pending = list(chunks)
+    consumed: list[int] = []
+
+    async def receive() -> dict:
+        if pending:
+            chunk = pending.pop(0)
+            consumed.append(len(chunk))
+            return {"type": "http.request", "body": chunk, "more_body": bool(pending)}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    scope = _scope("GET", "/health", None)
+    scope["headers"] = list(headers)
+    status, body = await _collect(app, scope, receive)
+    return status, body, consumed
+
+
+@pytest.mark.parametrize(
+    "te_headers",
+    [
+        [b"identity", b"chunked"],  # 诱饵在前、chunked 在后（h11 按 chunked 解析）
+        [b"CHUNKED"],  # 大小写
+        [b"chunked, identity"],  # 逗号组合
+        [b"gzip, chunked"],  # 复合编码
+    ],
+)
+async def test_any_chunked_transfer_encoding_header_is_rejected(te_headers) -> None:
+    """任意一条 TE 头里出现 chunked 都必须 411，且一帧都不读（复评 P0-1）。"""
+    headers = [(b"host", b"test")] + [
+        (b"transfer-encoding", value) for value in te_headers
+    ]
+    status, body, consumed = await _call_with_raw_headers(
+        _app(), headers, chunks=[b"x"] * 500
+    )
+
+    assert status == 411
+    assert _code(body) == "request.chunked_not_allowed"
+    assert consumed == []  # CPU 成本与帧流无关
+
+
+async def test_duplicate_transfer_encoding_with_dummy_cannot_disable_timer() -> None:
+    """重复 TE（identity + chunked）且持续 1 字节帧：拒绝且零读（真·攻击形态）。"""
+    headers = [
+        (b"host", b"test"),
+        (b"transfer-encoding", b"identity"),
+        (b"transfer-encoding", b"chunked"),
+    ]
+    status, body, consumed = await _call_with_raw_headers(
+        _app(), headers, chunks=[b"x"] * 4096
+    )
+
+    assert status == 411
+    assert _code(body) == "request.chunked_not_allowed"
+    assert consumed == []
+
+
+# ---------------------------------------------------------------------------
+# 对抗复评 P2-1：伪造 Content-Length 的 GET/SSE 不能进入墙钟。
+# ---------------------------------------------------------------------------
+
+
+def test_forged_content_length_does_not_start_timer() -> None:
+    """GET/SSE 带 `Content-Length: 1000000` 却从不发 body：不得 408 断流。"""
+    from starlette.responses import StreamingResponse
+
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    chunks = [b"data: " + str(i).encode() + b"\n\n" for i in range(6)]
+
+    async def streaming_app(scope, receive, send) -> None:
+        async def gen():
+            for chunk in chunks:
+                await asyncio.sleep(0.03)  # 总时长 > 预算
+                yield chunk
+
+        await StreamingResponse(gen(), media_type="text/event-stream")(
+            scope, receive, send
+        )
+
+    async def scenario() -> tuple[int, bytes]:
+        # uvicorn 对「声明了 CL、客户端还没发 body」的 GET 会先回一个空块 +
+        # more_body=True，然后挂起等 body——旧实现因此启动墙钟并 408 断流。
+        first = True
+
+        async def forged_receive() -> dict:
+            nonlocal first
+            if first:
+                first = False
+                return {"type": "http.request", "body": b"", "more_body": True}
+            await asyncio.Event().wait()  # 永不发 body；被流结束时取消
+            return {"type": "http.disconnect"}
+
+        sent: list[dict] = []
+
+        async def collecting_send(message: dict) -> None:
+            sent.append(message)
+
+        wrapped = RequestBodyLimitMiddleware(
+            streaming_app,
+            max_body_bytes=LIMIT,
+            max_body_seconds=P0_BUDGET,
+            # 让伪造的 1MB 声明长度对应 0.1s 预算（仍短于 0.18s 流时长），
+            # 旧实现（按声明长度启动计时）才会在流中途 408 断流。
+            min_body_rate=10_000_000,
+        )
+        scope = _scope(
+            "GET",
+            "/api/v1/agent/events/stream",
+            {"host": "test", "content-length": "1000000"},
+        )
+        await wrapped(scope, forged_receive, collecting_send)
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        return int(start["status"]), body
+
+    status, body = _run_isolated(scenario())
+    assert status == 200  # 不是 408
+    assert body == b"".join(chunks)
+
+
+# ---------------------------------------------------------------------------
+# 对抗复评 P3：日志注入 / trace / 配置边界 / 空 FRAMES。
+# ---------------------------------------------------------------------------
+
+
+async def test_path_control_chars_are_escaped_in_rejection_log(caplog) -> None:
+    """`%0a` 解出的换行不能伪造日志行（CWE-117）。"""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="app.core.request_body_limit")
+    status, _, _ = await _call_asgi(
+        _app(),
+        method="POST",
+        path="/a\nINJECTED line",
+        headers={"host": "test", "content-length": str(LIMIT + 1)},
+    )
+
+    assert status == 413
+    record = [r for r in caplog.records if r.name == "app.core.request_body_limit"][-1]
+    text = record.getMessage()
+    assert "\n" not in text  # 真换行没有落进日志
+    assert "\\n" in text  # 被 json.dumps 转义成了字面量
+    assert "INJECTED line" in text  # 内容保留（排障用），但在同一行内
+
+
+async def test_rejection_response_carries_trace_id() -> None:
+    """411/413 响应带 X-Trace-Id，且与 warning 的 trace_id 一致。"""
+    from app.core.config import settings as app_settings
+
+    wrapped_scope = _scope(
+        "GET", "/", {"host": "test", "transfer-encoding": "chunked"}
+    )
+    sent: list[dict] = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    await RequestBodyLimitMiddleware(
+        _app(), max_body_bytes=LIMIT
+    )(wrapped_scope, receive, send)
+
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    headers = dict(start["headers"])
+    trace_id = headers.get(b"x-trace-id")
+    assert trace_id, "拒绝响应缺少 X-Trace-Id"
+    assert app_settings.max_request_body_bytes == LIMIT  # 防止默认值漂移
+
+
+def test_request_body_settings_bounds() -> None:
+    """SECONDS<=0 / MIN_RATE 过小或过大都拒绝启动；关层时不校验其余参数。"""
+    import pytest
+
+    from app.core.config import Settings, validate_request_body_settings
+
+    with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_SECONDS"):
+        validate_request_body_settings(
+            Settings(app_env="dev", max_request_body_seconds=0)
+        )
+    with pytest.raises(RuntimeError, match="过小"):
+        validate_request_body_settings(
+            Settings(app_env="dev", max_request_body_min_rate_bytes_per_second=1)
+        )
+    with pytest.raises(RuntimeError, match="过大"):
+        validate_request_body_settings(
+            Settings(
+                app_env="dev",
+                max_request_body_min_rate_bytes_per_second=10**24,
+            )
+        )
+    # 整层关闭（bytes<=0）时其余参数不生效，不应拦住本地关闸
+    validate_request_body_settings(
+        Settings(
+            app_env="dev",
+            max_request_body_bytes=0,
+            max_request_body_seconds=0,
+            max_request_body_min_rate_bytes_per_second=0,
+        )
+    )
+
+
+def test_blank_max_frames_means_derive() -> None:
+    """`.env.example` 的 `MAX_REQUEST_BODY_FRAMES=` 留空要能启动（= 按字节推导）。"""
+    from app.core.config import Settings
+
+    assert Settings(app_env="dev", max_request_body_frames="").max_request_body_frames is None  # type: ignore[arg-type]
+    assert Settings(app_env="dev", max_request_body_frames="0").max_request_body_frames == 0

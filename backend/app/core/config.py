@@ -469,6 +469,17 @@ class Settings(BaseSettings):
         """`auth_throttle` 的 IP HMAC 密钥：专用值优先，留空用 JWT secret。"""
         return self.auth_throttle_ip_hash_secret or self.user_jwt_secret
 
+    @field_validator("max_request_body_frames", mode="before")
+    @classmethod
+    def _blank_frames_as_none(cls, value: object) -> object:
+        """`.env` 的 `MAX_REQUEST_BODY_FRAMES=`（留空）按「推导」处理，不是 int 校验错误。
+
+        `.env.example` 就是这个写法；空串直接交给 pydantic 会启动失败（复评 P3-4）。
+        """
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("dev_anonymous_fallback", mode="before")
     @classmethod
     def _parse_optional_bool(cls, value: object) -> object:
@@ -496,19 +507,50 @@ class Settings(BaseSettings):
         return (value or "").strip()
 
 
+#: 单个请求体读多久算「配置无效」：超过它说明最低速率已经低到等价关闭墙钟。
+MAX_REQUEST_BODY_BUDGET_SECONDS = 900.0
+
+
 def validate_request_body_settings(settings_obj: Settings) -> None:
     """请求体成本闸门的配置自检：配错就拒绝启动，dev 也不例外。
 
-    `MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND <= 0` 会让墙钟预算退化成固定的
-    `MAX_REQUEST_BODY_SECONDS` 秒（默认 30s），12MiB 正常上传会被 408 误杀，而且
-    没有任何提示——这类「关掉最低速率」的误配必须在启动时炸掉，不能静默降级。
+    两条边都不能静默降级：
+    - `MIN_RATE <= 0` / `SECONDS <= 0`：预算退化成固定值或直接关闭墙钟；
+    - `MIN_RATE` 过小（12MiB 要读超过 900s）或过大（大于 `字节上限/下限秒`，
+      最低速率不再放大预算，等价固定下限）——两头都让「按长度给慢网留时间」
+      这个承诺失效。
+    `MAX_REQUEST_BODY_BYTES <= 0` 表示整层关闭，此时其余参数不再生效。
     """
-    if settings_obj.max_request_body_min_rate_bytes_per_second <= 0:
+    if settings_obj.max_request_body_bytes <= 0:
+        return
+    seconds = settings_obj.max_request_body_seconds
+    rate = settings_obj.max_request_body_min_rate_bytes_per_second
+    if seconds <= 0:
+        raise RuntimeError(
+            "MAX_REQUEST_BODY_SECONDS 必须 > 0"
+            f"（当前 {seconds:g}）：<=0 会关闭请求体墙钟，slow-drip 不再有上限"
+        )
+    if rate <= 0:
         raise RuntimeError(
             "MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND 必须 > 0"
-            f"（当前 {settings_obj.max_request_body_min_rate_bytes_per_second}）："
-            "<=0 会让请求体墙钟预算退化成固定 MAX_REQUEST_BODY_SECONDS 秒，"
-            "大文件正常上传会被 408 误杀"
+            f"（当前 {rate}）：<=0 会让请求体墙钟预算退化成固定 "
+            "MAX_REQUEST_BODY_SECONDS 秒，大文件正常上传会被 408 误杀"
+        )
+    full_budget = settings_obj.max_request_body_bytes / rate
+    if full_budget > MAX_REQUEST_BODY_BUDGET_SECONDS:
+        raise RuntimeError(
+            "MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND 过小"
+            f"（当前 {rate}）：读满 {settings_obj.max_request_body_bytes} 字节需要 "
+            f"{full_budget:.0f}s，超过 {MAX_REQUEST_BODY_BUDGET_SECONDS:g}s 上限，"
+            "等价关闭请求体墙钟"
+        )
+    ceiling = settings_obj.max_request_body_bytes / seconds
+    if rate > ceiling:
+        raise RuntimeError(
+            "MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND 过大"
+            f"（当前 {rate} > {ceiling:.0f} = MAX_REQUEST_BODY_BYTES / "
+            f"MAX_REQUEST_BODY_SECONDS）：最低速率不再放大预算，"
+            f"等价固定 {seconds:g}s 墙钟"
         )
 
 

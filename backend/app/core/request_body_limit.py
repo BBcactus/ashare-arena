@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -44,8 +45,28 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.shared.audit.context import client_ip
+from app.shared.kernel.trace import get_trace_id, new_trace_id
 
 logger = logging.getLogger(__name__)
+
+_PATH_MAX_CHARS = 200
+_TRACE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def _incoming_trace_id(scope: Scope) -> str:
+    """取 trace_id：上下文已有就用（TraceMiddleware 在更内层时不保证），否则读请求头。
+
+    找不到或形状不合法就新生成一个；响应头与 warning 用同一个值，至少能互相对上。
+    """
+    current = get_trace_id()
+    if current:
+        return current
+    for name, value in scope.get("headers", []):
+        if name.lower() == b"x-trace-id":
+            raw = value.decode("latin-1").strip()
+            if _TRACE_ID_RE.fullmatch(raw):
+                return raw
+    return new_trace_id()
 
 #: 稳定错误码（前端按 `data.code` 判断）。
 BODY_TOO_LARGE_CODE = "request.body_too_large"
@@ -87,11 +108,20 @@ def _declared_length(scope: Scope) -> int | None:
 
 
 def _is_chunked(scope: Scope) -> bool:
-    """`Transfer-Encoding` 里含 chunked（可能是 `gzip, chunked` 组合）。"""
-    raw = _header(scope, b"transfer-encoding")
-    if not raw:
-        return False
-    return any(token.strip().lower() == "chunked" for token in raw.split(","))
+    """**合并全部** `Transfer-Encoding` 头后判断是否含 chunked。
+
+    h11 会把多条同名 TE 拼起来判定（`Transfer-Encoding: identity` +
+    `Transfer-Encoding: chunked` 按 chunked 解析），只读第一条会被绕过：
+    匿名 GET 带两条头即可持续灌 1 字节帧，跳过后文所有闸门（对抗复评 P0-1）。
+    逗号拆分、大小写不敏感；`gzip, chunked` 也算。
+    """
+    for name, value in scope.get("headers", []):
+        if name.lower() != b"transfer-encoding":
+            continue
+        raw = value.decode("latin-1")
+        if any(token.strip().lower() == "chunked" for token in raw.split(",")):
+            return True
+    return False
 
 
 class RequestBodyLimitMiddleware:
@@ -139,23 +169,29 @@ class RequestBodyLimitMiddleware:
             return
 
         declared = _declared_length(scope)
+        trace_id = _incoming_trace_id(scope)
         if _is_chunked(scope):
             # 帧/墙钟只能在「下游读 body」时计数；不读 body 的路由绕得过，所以
             # 在协议层直接拒绝 chunked（浏览器/SDK/httpx(bytes) 都带 Content-Length）。
-            self._log_rejection(scope, 411, BODY_CHUNKED_CODE, declared, 0)
-            await self._reject(send, 411, BODY_CHUNKED_CODE, self._chunked_message())
+            self._log_rejection(scope, 411, BODY_CHUNKED_CODE, declared, 0, trace_id)
+            await self._reject(
+                send, 411, BODY_CHUNKED_CODE, self._chunked_message(), trace_id
+            )
             return
         if declared is not None and declared > self.max_body_bytes:
-            self._log_rejection(scope, 413, BODY_TOO_LARGE_CODE, declared, 0)
-            await self._reject(send, 413, BODY_TOO_LARGE_CODE, self._bytes_message())
+            self._log_rejection(scope, 413, BODY_TOO_LARGE_CODE, declared, 0, trace_id)
+            await self._reject(
+                send, 413, BODY_TOO_LARGE_CODE, self._bytes_message(), trace_id
+            )
             return
         # 只用于判断「是否启用墙钟」；实际剩余时间按实收字节动态计算。
         budget = self.body_budget(declared)
 
         received = 0
         frames = 0
-        #: 只有带 body 的请求才计时；无 body 的 GET/SSE 永远不启动。
-        timing = declared is not None and declared > 0
+        #: 只有**真正收到 body 字节**才计时：伪造 Content-Length 的 GET/SSE
+        #: 不能因为声明长度就进入墙钟（对抗复评 P2-1）。
+        timing = False
         body_complete = False
         started_at: float | None = None
         rejected: tuple[int, str, str] | None = None
@@ -168,7 +204,7 @@ class RequestBodyLimitMiddleware:
             nonlocal rejected
             if rejected is None:
                 rejected = (status, code, message)
-                self._log_rejection(scope, status, code, declared, received)
+                self._log_rejection(scope, status, code, declared, received, trace_id)
 
         async def guarded_send(message: Message) -> None:
             nonlocal response_started, reject_sent
@@ -178,7 +214,7 @@ class RequestBodyLimitMiddleware:
                 if not response_started and not reject_sent:
                     reject_sent = True
                     status, code, text = rejected
-                    await self._reject(send, status, code, text)
+                    await self._reject(send, status, code, text, trace_id)
                 return
             if message["type"] == "http.response.start":
                 response_started = True
@@ -227,12 +263,13 @@ class RequestBodyLimitMiddleware:
                 return message
             received += len(message.get("body", b""))
             frames += 1
-            # 收到第一块真正的 body 数据（close-delimited 无 Content-Length）才
-            # 开始计时；`more_body=False` 立即解除，后续 receive 不再计时。
+            # 收到第一块**非空** body 数据才启动计时（close-delimited 无
+            # Content-Length 也一样）；空块不算进度，`more_body=False` 立即解除。
             if message.get("more_body", False):
-                timing = True
-                if started_at is None:
-                    started_at = time.monotonic()
+                if message.get("body"):
+                    timing = True
+                    if started_at is None:
+                        started_at = time.monotonic()
             else:
                 body_complete = True
                 timing = False
@@ -252,7 +289,7 @@ class RequestBodyLimitMiddleware:
                 raise
         if rejected is not None and not reject_sent and not response_started:
             status, code, text = rejected
-            await self._reject(send, status, code, text)
+            await self._reject(send, status, code, text, trace_id)
 
     def _bytes_message(self) -> str:
         return f"请求体超过 {self.max_body_bytes} 字节上限"
@@ -271,23 +308,37 @@ class RequestBodyLimitMiddleware:
         code: str,
         declared: int | None,
         received: int,
+        trace_id: str,
     ) -> None:
-        """安全控制命中要可观测：path/declared/received/client，绝不记 body 内容。"""
+        """安全控制命中要可观测：path/declared/received/client/trace，绝不记 body。
+
+        `path` 是客户端可控的原始路径（`%0a` 会被 uvicorn 解码成真换行）：用
+        `json.dumps` 转义控制字符并截断，避免伪造日志行（CWE-117，复评 P3-1）。
+        """
+        path = str(scope.get("path", ""))[:_PATH_MAX_CHARS]
         logger.warning(
             "request_body.rejected status=%s code=%s path=%s client=%s "
-            "declared=%s received=%s",
+            "declared=%s received=%s trace_id=%s",
             status,
             code,
-            scope.get("path", ""),
+            json.dumps(path, ensure_ascii=True),
             client_ip(Request(scope), trust_proxy_headers=self.trust_proxy_headers),
             declared,
             received,
+            trace_id,
         )
 
     def _chunked_message(self) -> str:
         return "不接受 chunked 请求体：请带 Content-Length（411 Length Required）"
 
-    async def _reject(self, send: Send, status: int, code: str, message: str) -> None:
+    async def _reject(
+        self,
+        send: Send,
+        status: int,
+        code: str,
+        message: str,
+        trace_id: str | None = None,
+    ) -> None:
         payload: dict[str, Any] = {
             "code": status,
             "message": message,
@@ -303,6 +354,11 @@ class RequestBodyLimitMiddleware:
                     (b"content-length", str(len(body)).encode("latin-1")),
                     # 客户端可能还在发 body；别让 keep-alive 把残余字节当成下一个请求。
                     (b"connection", b"close"),
+                    *(
+                        [(b"x-trace-id", trace_id.encode("ascii"))]
+                        if trace_id
+                        else []
+                    ),
                 ],
             }
         )
