@@ -373,16 +373,18 @@ export function NewsPage() {
 
   return (
     <div className="space-y-4">
-      <PageHeader title="资讯" back={{ to: "/market" }} />
+      <PageHeader
+        title="资讯"
+        back={{ to: "/market" }}
+        badges={
+          <Badge variant="secondary" className="tabular-nums">
+            共 {totalCount} 条
+          </Badge>
+        }
+      />
       <Card>
         <CardHeaderRow>
           <div className="space-y-1">
-            <CardTitle className="flex items-center gap-2">
-              资讯
-              <Badge variant="secondary" className="tabular-nums">
-                共 {totalCount} 条
-              </Badge>
-            </CardTitle>
             <div className="text-xs text-muted-foreground">
               {sourceLabel}
               {asOf ? ` · ${formatDate(asOf)} ${formatTime(asOf)} 更新` : ""}

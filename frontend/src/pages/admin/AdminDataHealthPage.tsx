@@ -67,15 +67,15 @@ const STATUS_RANK: Record<AdminDataHealthStatus, number> = {
 const STATUS_BADGE: Record<AdminDataHealthStatus, string> = {
   ok: "text-muted-foreground",
   waiting: "text-muted-foreground",
-  stale: "border-amber-500/50 text-amber-600",
-  incomplete: "border-amber-500/50 text-amber-600",
+  stale: "border-warning/50 text-warning",
+  incomplete: "border-warning/50 text-warning",
   empty: "border-destructive/50 text-destructive",
   dirty: "border-destructive/50 text-destructive",
 };
 
 const SUMMARY_COLOR = {
-  ok: "text-down",
-  warn: "text-amber-600",
+  ok: "text-success",
+  warn: "text-warning",
   fail: "text-destructive",
 } as const;
 
@@ -182,7 +182,7 @@ function OutcomeList({ outcomes }: { outcomes: AdminRepairOutcome[] }) {
             <Icon
               className={cn(
                 "mt-0.5 size-4 shrink-0",
-                outcome.ok ? "text-down" : "text-amber-600",
+                outcome.ok ? "text-success" : "text-warning",
               )}
             />
             <div className="min-w-0 flex-1">
@@ -202,8 +202,8 @@ function OutcomeList({ outcomes }: { outcomes: AdminRepairOutcome[] }) {
 }
 
 const MODE_BADGE: Record<"auto" | "manual" | "none", string> = {
-  auto: "border-down/40 text-down",
-  manual: "border-amber-500/50 text-amber-600",
+  auto: "border-success/40 text-success",
+  manual: "border-warning/50 text-warning",
   none: "text-muted-foreground",
 };
 

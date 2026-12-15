@@ -6,7 +6,7 @@ import { useNavigate } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeaderRow } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { LhbSeatProfileInline } from "@/components/market/lhb-seat-profile";
@@ -382,7 +382,6 @@ export function DragonTigerPage() {
       <Card className="flex min-h-[calc(100vh-120px)] flex-col">
         <CardHeaderRow>
           <div>
-            <CardTitle>龙虎榜</CardTitle>
             <CardDescription>
               {activeDate ?? "-"} · 上榜 {fact?.count ?? "-"} 家 · 16:00 后公布
             </CardDescription>

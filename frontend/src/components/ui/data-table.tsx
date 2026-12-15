@@ -29,6 +29,8 @@ export interface DataColumn<T> {
   render?: (row: T) => ReactNode;
   value?: (row: T) => string | number | null | undefined;
   sortable?: boolean;
+  /** 表头与默认单元格同一对齐轴；数值/操作列用 right，其余保持 left。 */
+  align?: "left" | "right";
 }
 interface Preferences {
   columns: Record<string, boolean>;
@@ -249,7 +251,10 @@ export function DataTable<T>({
               {visible.map((c) => (
                 <TableHead
                   key={c.key}
-                  className="group relative whitespace-nowrap"
+                  className={cn(
+                    "group relative whitespace-nowrap",
+                    c.align === "right" ? "text-right" : "text-left",
+                  )}
                   aria-sort={
                     sort?.column === c.key
                       ? sort.direction === "asc"
@@ -333,7 +338,7 @@ export function DataTable<T>({
                   ) : (
                     <TableCell
                       key={c.key}
-                      className={cn("truncate", c.className)}
+                      className={cn("truncate", c.className, c.align === "right" && "text-right")}
                     >
                       {c.render?.(row) ?? c.value?.(row) ?? "—"}
                     </TableCell>
