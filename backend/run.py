@@ -44,6 +44,10 @@ CMD = [
     # 优雅关闭时等在途请求的上限；SSE 长连接到点被强关，reload 才不会卡住
     "--timeout-graceful-shutdown",
     "3",
+    # 不让 uvicorn 注入默认的 `server: uvicorn` 头（安全整改 D：VULN-09）。
+    # 应用层中间件也会删响应里的 Server 头，但 uvicorn 的默认头在 ASGI 之外拼接，
+    # 只能靠启动参数去掉。
+    "--no-server-header",
 ]
 # 优雅关闭等 worker 自己退出的上限。要大于 CMD 里的 --timeout-graceful-shutdown，
 # 否则会在 uvicorn 已经开始收尾时被我们抢先硬杀。
