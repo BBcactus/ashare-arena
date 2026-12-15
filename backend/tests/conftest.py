@@ -28,6 +28,10 @@ from sqlalchemy import text
 # 校验 fail-closed；`settings` 单例在首次 import 时读环境变量，所以必须在这之前设。
 # CI 用 `APP_ENV=test`（同为 dev 类环境）则保持现值。
 os.environ.setdefault("APP_ENV", "dev")
+# 现有大量用例按「dev 匿名兜底」写（本机开发路径，不带凭证直连读写接口）；安全整改 A
+# 把兜底改成显式 opt-in 且默认关闭，所以测试会话在这里显式打开——生产/共享实例默认
+# 仍是关闭。专门验证「flag 关闭 → 匿名拒绝」的用例用 monkeypatch 把 settings 置 False。
+os.environ.setdefault("DEV_ANONYMOUS_FALLBACK", "true")
 
 # 整个测试会话共用一个事件循环 + 一份容器：`app.shared.infra.db` 的全局 async
 # engine 把连接池绑在创建它的事件循环上，换 loop 会报 "Event loop is closed" /
