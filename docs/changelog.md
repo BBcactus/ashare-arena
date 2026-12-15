@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：记忆图谱存储 XSS + 附件上传内存 DoS（2026-12-15）
+
+- **P1 存储 XSS（记忆图谱）**：`MemoryGraphChart` 的 ECharts HTML tooltip 把 `node.title / description / tags` 直接拼进 `formatter`；这些字段来自 agent 可写的 `memory/<topic>.md`，管理端 `AdminAgentMemoryTab` 与 owner 端共用同一组件，构成「agent 写入 → 管理员浏览器执行」。修法：新增 `frontend/src/lib/html-escape.ts::escapeHtml`（`& < > " '`），把 tooltip 组装移到 `lib/memory-graph.ts::memoryTooltipHtml`，所有动态文本先转义、`<strong>`/`<br/>` 只由代码拼；K 线 tooltip 的本地 `escape` 收敛到同一函数。排查全前端：无 `dangerouslySetInnerHTML` / `innerHTML`；其余 ECharts HTML tooltip 只有 K 线（已转义），记忆详情 Markdown 走 `react-markdown`（不渲染原始 HTML）。
+- **P2 附件上传内存 DoS**：`POST /chat/attachments`、`POST /rooms/{room_id}/attachments` 原先把 `await file.read()` 完整读入后再由 `AttachmentStore.save` 检查 10MB。新增 `application/attachments.py::read_upload_capped`：先看 `UploadFile.size`（Starlette 解析时按实际字节累加），再用 `MAX_ATTACHMENT_BYTES + 1` 有界读兜底，超限立即 413 `attachment.too_large`（与落盘检查共用 `oversize_error()`），不出现 `read(-1)`；房间端点仍先校验归属再读取；单条消息合计上限与正常上传路径不变。
+- **用例**：前端 `src/lib/html-escape.test.ts`（五种字符、二次转义、空值）+ `memory-graph.test.ts` 新增 3 条（`<img onerror>` / `</strong><script>` / 引号与 `&` 全部转义、结构标签保留；无 description / 无标签；边与未知节点返回空串）。后端 `tests/test_attachment_upload_limits.py` 12 条：helper 级（size 超限零次读取、`size=None`/伪造小 size 时有界读、恰好 10MB 可上传）+ DM 与房间两个端点各覆盖「size 超限零读取不落盘」「size=None/伪造小 size 有界读后拒绝」「正常文件成功」，fake UploadFile 记录每次 `read(n)` 长度。
+- **门禁**：`node --test` 定向 18 passed；`npm test` 456 passed；`npm run typecheck` / `npm run lint` / `npm run build` 通过。后端 `pytest tests/test_attachment_upload_limits.py tests/test_attachments.py tests/test_chat_attachments.py tests/test_rooms.py tests/test_chat_directive_auth.py tests/test_chat_channel_auth_db.py -q` → **55 passed / 17 skipped**（skip 为需要真库的用例，本机未起 PG；本次改动不触库）；`ruff check` 目标文件通过；`mypy` 目标文件仅剩存量告警（`attachments.py::path` 的 `Path | None` 除法为改造前既有）。
+- **文档**：`docs/security.md` §六补两条（存储 XSS 约束、附件有界读取）。
+
 ### ✅ 已落地：PR #329 合并前集成——develop #328-#332 合入与迁移重排（2026-12-15）
 
 - **合并**：普通 merge `origin/develop`（`f960499e`，含 #328/#330/#331/#332）进 `MisonL/feat-trading-order-replace`；不 rebase、不 force-push。只解决两处冲突：`backend/tests/test_migrations.py`（头断言改为 `20261292_order_replaced_by`，链为 `20261290_order_skip_visibility` → `20261291_auth_throttle` → `20261292_order_replaced_by`）与 `docs/changelog.md`（保留 develop 的 C/B/A/D 全部段落与本 PR 的 S3 + 评审修复段，两边全文都留）；`docs/api-reference.md` 等其余文件 auto-merge 后核对 `/auth/register`、`/admin/users/{id}/unlock` 与 `PUT /order/{id}`、`POST /order/cancel-all` 均在，未丢 #328-#332 内容。
