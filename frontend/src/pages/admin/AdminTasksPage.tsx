@@ -2,6 +2,8 @@ import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pause, Play, RefreshCw, RotateCcw } from "lucide-react";
+import { toast } from "sonner";
+import { adminErrorMessage } from "@/lib/admin-errors";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -172,12 +174,13 @@ export function AdminTasksPage() {
 
   const run = useMutation({
     mutationFn: (task: AdminTask) => runAdminTask(task.name),
-    onSuccess: () => {
+    onSuccess: (_data, task) => {
       setPending(null);
+      toast.success(`已触发 ${task.name}：已经开始跑一轮，原定计划不变`);
       invalidate();
     },
     onError: (err) => {
-      setError((err as Error).message);
+      setError(`执行失败：${adminErrorMessage(err)}`);
       invalidate();
     },
   });
@@ -189,11 +192,16 @@ export function AdminTasksPage() {
         ? pauseAdminTask(pending.task.name, reason)
         : resumeAdminTask(pending.task.name, reason);
     },
-    onSuccess: () => {
+    onSuccess: (_data, pending) => {
       setPending(null);
+      toast.success(
+        pending.action === "pause"
+          ? `已暂停 ${pending.task.name}：正在跑的一轮会跑完，之后不再触发`
+          : `已恢复 ${pending.task.name}：按原计划继续触发`
+      );
       invalidate();
     },
-    onError: (err) => setError((err as Error).message),
+    onError: (err) => setError(`操作失败：${adminErrorMessage(err)}`),
   });
 
   const confirm = () => {
@@ -247,7 +255,7 @@ export function AdminTasksPage() {
             ) : tasks.error ? (
               <div className="p-4">
                 <ErrorState
-                  message={(tasks.error as Error).message}
+                  message={adminErrorMessage(tasks.error)}
                   onRetry={() => void tasks.refetch()}
                 />
               </div>
@@ -389,7 +397,7 @@ export function AdminTasksPage() {
             ) : history.error ? (
               <div className="p-4">
                 <ErrorState
-                  message={(history.error as Error).message}
+                  message={adminErrorMessage(history.error)}
                   onRetry={() => void history.refetch()}
                 />
               </div>
