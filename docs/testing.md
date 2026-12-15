@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-12-11
+updated: 2026-12-15
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -160,12 +160,24 @@ cd frontend && npm test                                           # 前端纯逻
   是本地验收补跑的一条（CI 不覆盖），存量 3 条已于 2026-11-29 修完，现在同样必须 0。
   不要把两条合并成 `ruff check app scripts tests` 当成 CI 口径——`ci.yml` 里只有 `ruff check app tests`。
 
-- **前端单测**用 Node 内置 `node:test`（不引 vitest/jest）：Node 24 能直接跑 `.ts`（类型擦除），
-  所以测试文件里只能写纯逻辑——不碰 JSX、不碰 React 组件。放 `src/lib/*.test.ts`，`npm test`
-  用 `node --test "src/**/*.test.ts"` 扫全目录；`tsc -b` 也照常类型检查它们。
-  典型对象：解包/映射/AI 状态串这类「错了页面就空白」的纯函数（如 `src/lib/account-scope.ts`）。
-  实测基线（2026-11-29，本分支基点，Node 24.14.0，`npm ci` 后）：`npm test` → **217 passed / 0 failed**；
-  `npm run lint` → 15 处存量命中、新增 0（EXIT=0）；`npm run typecheck`（`tsc -b`）→ 0 error。
+- **前端单测**用 Node 内置 `node:test`（不引 vitest/jest）：测试文件里只能写纯逻辑——不碰 JSX、
+  不碰 React 组件。放 `src/lib/*.test.ts`，`npm test` 用 `node --test "src/**/*.test.ts"` 扫全目录；
+  `tsc -b` 也照常类型检查它们。典型对象：解包/映射/AI 状态串这类「错了页面就空白」的纯函数
+  （如 `src/lib/account-scope.ts`）。
+- **版本口径**：`frontend/package.json` 的 `engines.node` 是唯一事实来源，当前为
+  `>=22.18.0`——构建与测试**同一口径**。22.18 是测试链的最低版本：`npm test` 用 `node --test`
+  直接跑 `.ts`，依赖原生 type stripping（22.18 起默认开启）与 glob。没有沿用
+  `@vitejs/plugin-react` 的 `^20.19.0 || >=22.12.0`，因为它会放行 20.19.x、22.12–22.17 这些
+  「能构建、跑不了测试」的版本（20.19.0 实测 `npm test` 报 `Could not find 'src/**/*.test.ts'`，
+  直接 `node foo.test.ts` 报 `ERR_UNKNOWN_FILE_EXTENSION`）。CI 的 frontend job 用 Node 22 并跑
+  `npm test`（`ci.yml`），本地按 `frontend/.nvmrc`（22）切版本。**其它文档提到前端 Node 版本时
+  必须与本处一致**；以 `package.json` 为准，不另设门禁脚本。
+- 实测基线（2026-12-15，`develop@876eeff8`，Node 22.23.5 / npm 10.9.9，`npm ci` 后）：
+  `npm test` → **571 passed / 0 failed**；`npm run lint` → 10 处存量命中、新增 0（EXIT=0）；
+  `npx tsc -b --noEmit` → 0 error；`npm run build` → 成功。同一提交在 Node 20.19.0 上 `npm ci`
+  报 `EBADENGINE`、`npm test` 以 `Could not find 'src/**/*.test.ts'` 失败（exit 1）；Node 22.12.0
+  同样 `EBADENGINE`，`npm test` 的 108 个测试文件全失败（类型擦除未默认开启），作为 `>=22.18.0`
+  下限的复现证据。
 
 - `mypy` 配置在 `backend/pyproject.toml`（`explicit_package_bases = true`，否则 `app.x` 和 `x` 会被
   当成两个模块报 "Source file found twice"）。

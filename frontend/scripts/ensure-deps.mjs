@@ -31,7 +31,7 @@ const result =
 
 if (result.error) {
   console.error(`[deps] 无法执行 npm install：${result.error.message}`);
-  console.error("[deps] 请先安装 Node.js LTS（https://nodejs.org/）后重试");
+  console.error("[deps] 请先安装 Node 22.18+（https://nodejs.org/）后重试");
   process.exit(1);
 }
 if (result.status !== 0) {
