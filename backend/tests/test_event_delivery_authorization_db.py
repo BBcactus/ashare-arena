@@ -587,6 +587,61 @@ async def test_agent_cannot_inject_into_other_tenants_room(
         await _drop_room(room_id)
 
 
+async def test_room_event_payload_room_must_match_subject(
+    api_client: AsyncClient, two_owners: dict[str, AgentFixture]
+) -> None:
+    """`payload.room_id` 与 `subject_id` 不一致必须 403，且不占受害者分页。
+
+    漏洞：授权与 Python 可见性看 `payload.room_id`（发送者房间），`GET /events` 的
+    SQL 分页却看 `subject_id`（受害者房间）。发送者用自己房间通过授权、把 subject
+    写成受害者房间，内容最终被 Python 隐藏，但 20 条就能把受害者 `limit=20` 挤成 0。
+    """
+    sender = two_owners["sender"]
+    victim = two_owners["victim"]
+    sender_room = await _create_room(two_owners["owner_a"], [sender])
+    victim_room = await _create_room(two_owners["owner_b"], [victim])
+    legit_key = f"{PREFIX}{uuid.uuid4().hex}"
+    try:
+        legit = await api_client.post(
+            "/api/v1/events",
+            json=_body(type_="agent.config_requested", target=victim, dedupe_key=legit_key),
+            headers=_headers(victim),
+        )
+        assert legit.status_code == 200, legit.text
+
+        for _ in range(20):
+            raw_key = f"{PREFIX}{uuid.uuid4().hex}"
+            body = _body(type_="agent.config_requested", target=sender, dedupe_key=raw_key)
+            body["subject_type"] = "room"
+            body["subject_id"] = str(victim_room)
+            body["payload"] = {
+                "agent_id": str(sender.agent_id),
+                "target_agent_id": str(sender.agent_id),
+                "room_id": sender_room,
+                "reason": "room_id 与 subject 不一致",
+            }
+            response = await api_client.post(
+                "/api/v1/events", json=body, headers=_headers(sender)
+            )
+            assert response.status_code == 403, response.text
+            assert response.json()["data"]["code"] == "event.delivery_forbidden"
+            assert await _event_count(f"agent:{sender.agent_id}:{raw_key}") == 0
+
+        response = await api_client.get(
+            "/api/v1/events",
+            params={"types": "agent.config_requested", "limit": 20},
+            headers=_headers(victim),
+        )
+        assert response.status_code == 200, response.text
+        keys = [item["dedupe_key"] for item in response.json()["data"]["events"]]
+        assert f"agent:{victim.agent_id}:{legit_key}" in keys, (
+            "不一致事件挤掉了受害者分页"
+        )
+    finally:
+        await _drop_room(sender_room)
+        await _drop_room(victim_room)
+
+
 # ---------------------------------------------------------------------------
 # 合法链路（绿测试）：修复不能误伤这些真实路径
 # ---------------------------------------------------------------------------

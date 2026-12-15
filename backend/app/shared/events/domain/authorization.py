@@ -100,14 +100,8 @@ def involved_agent_ids(event: NewEvent) -> set[UUID]:
     return involved
 
 
-def _room_id(event: NewEvent) -> int | None:
-    """事件属于哪个房间：优先 `payload.room_id`，`subject_type=room` 时退回 subject。
-
-    与读侧 `visibility.room_id_of` 同一口径；解析不出正整数返回 None（调用方按拒绝处理）。
-    """
-    raw = event.payload.get("room_id")
-    if raw is None and event.subject_type == "room":
-        raw = event.subject_id
+def _parse_room_id(raw: object) -> int | None:
+    """房间 id 归一：只认正整数（`int` 或纯数字字符串），其余返回 None。"""
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
@@ -116,6 +110,49 @@ def _room_id(event: NewEvent) -> int | None:
         value = int(raw)
         return value if value > 0 else None
     return None
+
+
+def _room_id(event: NewEvent) -> int | None:
+    """事件属于哪个房间：优先 `payload.room_id`，`subject_type=room` 时退回 subject。
+
+    与读侧 `visibility.room_id_of` 同一口径；解析不出正整数返回 None（调用方按拒绝处理）。
+    """
+    raw = event.payload.get("room_id")
+    if raw is None and event.subject_type == "room":
+        raw = event.subject_id
+    return _parse_room_id(raw)
+
+
+def _ensure_room_subject_consistent(event: NewEvent) -> None:
+    """房间事件的两个房间字段必须指向同一个房间（对抗评审 P2）。
+
+    `payload.room_id` 是投递授权与 Python 可见性用的键，但 `GET /events` 的 SQL
+    房间过滤走 `subject_id`。两者不一致时，事件会以「发送者房间」通过授权、却以
+    「受害者房间」占用对方的 SQL 分页，随后在 Python 侧被隐藏——内容看不到，但它
+    挤掉了受害者 `limit` 内的事件（实测 20 条可让 `limit=20` 返回 0）。
+
+    没有 `payload.room_id` 时读侧两端都退回 `subject_id`，口径一致，允许；只要写了
+    `payload.room_id`，就必须与 `subject_id` 解析成同一个正整数，否则直接 403。
+    """
+    if event.subject_type != "room":
+        return
+    raw = event.payload.get("room_id")
+    if raw is None:
+        return
+    payload_room = _parse_room_id(raw)
+    subject_room = _parse_room_id(event.subject_id)
+    if payload_room is None or subject_room is None or payload_room != subject_room:
+        raise Forbidden(
+            "房间事件的 payload.room_id 必须与 subject_id 指向同一个房间："
+            "读侧 SQL 按 subject_id 过滤，不一致会占用其他租户的事件分页",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={
+                "type": event.type,
+                "reason": "room_subject_mismatch",
+                "subject_id": event.subject_id,
+                "payload_room_id": raw,
+            },
+        )
 
 
 def self_targeted_event(event: NewEvent, agent_id: UUID) -> NewEvent:
@@ -204,6 +241,9 @@ async def ensure_delivery_authorized(
     里。锚点二选一：`payload.agent_id`（读侧按它隐藏给其他 agent），或
     `subject_type=room`（读侧按房间成员判定，由 `_ensure_room_delivery` 校验成员）。
     """
+    # 房间事件先对齐两个房间字段，避免「授权看 payload、SQL 分页看 subject」的错位。
+    # 对所有来源都校验：内部生产者同样不该写出自相矛盾的事实。
+    _ensure_room_subject_consistent(event)
     if actor.kind != "agent" or actor.agent_id is None:
         return
     source = actor.agent_id

@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：房间事件 `payload.room_id` / `subject_id` 一致性——堵住跨租户分页挤占（P2，2026-12-15）
+
+- **范围**：`shared/events/domain/authorization.py`（新增 `_parse_room_id` / `_ensure_room_subject_consistent`，在 `ensure_delivery_authorized` 最前面、任何 agent 分支之前校验）；`tests/test_event_delivery_authorization_db.py` 新增不一致 + 分页用例；`docs/event-catalog.md` / `docs/security.md` / `docs/api-reference.md` / `docs/standards/api-contract.md` 同步契约。不改表结构、不加迁移。
+- **漏洞（修复前就存在）**：`subject_type=room` 的投递授权与 Python 可见性看 `payload.room_id`，但 `GET /events` 的 SQL 房间过滤与分页看 `subject_id`。agent 可用自己所在的房间通过授权、把 `subject_id` 写成受害者房间；事件会被 SQL 当受害者房间事件选中、占掉 `limit` 名额，再被 Python 按 `payload.room_id` 隐藏——内容读不到，但 20 条就能让受害者 `limit=20` 返回 0，等于跨租户挤掉别人的事件流。
+- **修法**：选择「要求两个字段一致」——`subject_type=room` 且 payload 写了 `room_id` 时，必须与 `subject_id` 解析成同一个正整数，否则在落库/入队前 403 `event.delivery_forbidden`（detail 带 `reason=room_subject_mismatch`）。不写 `payload.room_id` 时读侧两端都退回 `subject_id`，口径一致，继续允许；内部/服务来源同样校验，避免写出自相矛盾的事实。
+- **先红后绿**：新用例对上一 head `d0c32834`（一次性库 `ashare_arena_fixdeliv4_5f432618`）首条不一致事件就返回 200（测试在 403 断言处先红）→ 1 failed；修复后同文件 **21 passed**。用例同时断言受害者 `GET /events?limit=20` 仍能拿到自己的事件，不复现「不一致事件挤掉分页」。
+- **触及测试**：`test_event_delivery_authorization_db.py`、`test_event_delivery.py`、`test_event_audience.py`、`test_room_dedupe_race_db.py`、`test_agent_tasks_db.py`、`test_event_delivery_authorization_order.py`、`test_room_mention.py` 合计 **76 passed**。
+- **门禁**：PENDING。
+
 ### ✅ 已落地：事件投递授权对抗评审——读侧跨租户注入 / 任务伪造 / 批量事务（P1/P2/P3，2026-12-15）
 
 - **范围**：在上一片（PR #347）基础上继续收口：`shared/events/domain/authorization.py`（读侧锚点与房间成员判定）、`domain/producer.py`（`agent.task_assigned` 外部发布白名单剔除）、`domain/catalog.py`（`TASK_ASSIGNED_TYPE` 常量）、`agent/application/tasks.py`（改用常量）、`agent/application/rooms.py`（批量 `room.mention` 事务归调用方）；测试新增 `tests/test_event_delivery_authorization_order.py`、扩充 `test_event_delivery_authorization_db.py` / `test_room_mention.py`。不改表结构、不加迁移。
