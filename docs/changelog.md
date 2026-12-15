@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,14 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：热修事件投递授权用例夹具——owner 建真实用户行（#347 × #338 集成不兼容）（2026-12-16）
+
+- **范围**：`backend/tests/test_event_delivery_authorization_db.py`（新增 `_create_owner`，`two_owners` / `same_owner_pair` 的 owner 落真实 `user_account` 行、`_drop` 同步清理）；`.claude/skills/arena-git/scripts/branch-name.sh` + `CONTRIBUTING.md`（允许 `hotfix/<slug>` 分支名）。
+- **为什么**：#338 的 `apikey_identity_block` 按 owner 的 `credential_version` 校验凭据水位，查无 owner 一律 fail-closed 为 `auth.apikey_stale`；该文件用随机 UUID 直接 SQL 插入 `agent.owner_user_id`（`user_account` 无对应行），`IssueApiKey` 落库水位 0，clean develop `085cda66` 上 48 failed / 4 passed。实现语义正确，不改业务代码。
+- **改法**：夹具先建真实归属用户（`user_account.credential_version` 用默认 0），`chat_room.owner_user_id` 同步指向真实用户；grep 全仓同模式测试文件（`test_agent_delete_db` / `test_identity_agent_events` / `test_my_activity` / `test_my_agent_tools` / `test_sse_auth_recheck` / `test_subscription_delivery_history` / `test_wake_untried` / `test_binding_owner_backfill` / `test_event_detail_visibility_db` / `test_user_token_version` 等）在 develop 上复跑 80 passed，仅本文件坏掉。
+- **验证**：一次性库 `ashare_arena_hotfix347_eaf`（`alembic upgrade head` → `20261295_cred_version_split`，127 表，结束 DROP）：修复前 `pytest tests/test_event_delivery_authorization_db.py -q` = 48 failed / 4 passed；修复后 = 52 passed；相关 `test_event*.py` / `test_identity*.py` / `test_user_token_version.py` / `test_sse_auth_recheck.py` = 304 passed；全量 `pytest tests -q` = **7507 passed / 71 skipped / 0 failed**；`ruff check app tests` 全过；`check_docs.py` 0 error 0 warning；`alembic heads` 单头。
+- **未做/后续**：CI 未拦住源于两个 PR 分支互不包含对方改动、合并前未做组合验证；约定合并前先把 `develop` 合进 PR 分支。`ruff check scripts` 在 clean develop 仍有 8 条存量报错（未新增）。
 
 ### ✅ 已落地：生产硬化第二轮复评——对外地址 http 兜底 + XFF 可信跳解析（2026-12-15）
 
