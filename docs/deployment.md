@@ -177,7 +177,7 @@ server {
         proxy_read_timeout 3600s;
     }
 
-    location /mcp/ {
+    location /mcp {
         proxy_pass http://127.0.0.1:8700;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
