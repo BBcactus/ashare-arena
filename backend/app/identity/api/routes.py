@@ -293,6 +293,8 @@ async def exchange_pairing_code(request: Request, body: ExchangeBody):
             session,
             retention_hours=settings.auth_throttle_retention_hours,
             cleanup_interval_seconds=settings.auth_throttle_cleanup_interval_seconds,
+            cleanup_batch_size=settings.auth_throttle_cleanup_batch_size,
+            cleanup_max_batches=settings.auth_throttle_cleanup_max_batches,
         ).consume(
             pairing_exchange_ip_key(ip_token),
             policy=RateLimitPolicy(

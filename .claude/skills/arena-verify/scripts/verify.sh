@@ -14,7 +14,8 @@
 #   bash .claude/skills/arena-verify/scripts/verify.sh --all      # 全量跑（不按改动裁剪）
 #   bash .claude/skills/arena-verify/scripts/verify.sh --base main
 #
-# 退出码：0 全绿；1 有门禁红；2 环境问题（找不到 python / npm）。
+# 退出码：0 全绿；1 有门禁红；2 环境问题（找不到 python / npm）；
+#         3 迁移锁被另一路 alembic 进程持有（等它结束后重跑，见 docs/deployment.md §四·补·2）。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -136,7 +137,15 @@ if [ "$BACKEND" = "1" ]; then
 
   run backend "$PY" -m ruff check app tests
 
-  run backend "$PY" -m alembic upgrade head
+  echo; echo "▶ (cd backend && $PY -m alembic upgrade head)"
+  ( cd "$ROOT/backend" && "$PY" -m alembic upgrade head ) || {
+    mig_rc=$?
+    if [ "$mig_rc" -eq 3 ]; then
+      echo "✗ 迁移锁被另一路 alembic 进程持有（退出码 3）；等它结束后重跑本门禁，见 docs/deployment.md §四·补·2。" >&2
+      exit 3
+    fi
+    exit "$mig_rc"
+  }
   echo "▶ (cd backend && alembic heads)"
   ( cd "$ROOT/backend" && "$PY" -m alembic heads > /tmp/arena_heads.$$ 2>&1 ) || {
     cat /tmp/arena_heads.$$ >&2; rm -f /tmp/arena_heads.$$; exit 1; }

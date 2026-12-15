@@ -37,7 +37,7 @@ python -m scripts.bootstrap_history --years 3           # 5. 回补个股日线�
 
 装完重开终端，`uv --version` 确认（CI 与 lock 生成版本是 0.13.13）。旧 `pip install -e ".[dev]"` 不再装
 pytest/ruff/mypy（dev 依赖在 `[dependency-groups].dev`），统一走 `uv sync --frozen`。已有旧 venv 直接
-`uv sync --frozen` 即可就地拉齐到 lock 版本（会升级/卸载多余包，回滚见 `docs/deployment.md` §四·补）。
+`uv sync --frozen` 即可就地拉齐到 lock 版本（会升级/卸载多余包，回滚见 `docs/deployment.md` §四·附）。
 `backend/uv.lock` 必须用默认 PyPI 生成——用 `UV_DEFAULT_INDEX` 等镜像生成的 lock 在 CI
 `uv lock --refresh` 会因 wheel URL 不同产生 diff 报红；`--refresh` 本身每次都要访问索引元数据（CI
 本就需要网络装包）。
@@ -243,8 +243,8 @@ SSE 长连接会让它永久卡在「Reloading...」。停后端用 `taskkill /F
 | `uv: command not found` / PowerShell「无法将“uv”项识别为」 | 没装 uv 或装完没重开终端（PATH 未刷新） | 按 §1 安装（Windows `winget install --id=astral-sh.uv -e` 或 `irm https://astral.sh/uv/install.ps1 \| iex`）；重开终端后 `uv --version` |
 | `ModuleNotFoundError: pytest` / `ruff` | 旧 `pip install -e ".[dev]"` 或旧 venv 没装 dev 组 | `cd backend && uv sync --frozen` |
 | `uv` 报 `required-version` 不满足 | uv 不在 `>=0.13.13,<0.14`（太旧或太新） | 装 uv 0.13.13（CI 同版本）；升级 uv 时同步改 pyproject 与 CI pin 并重锁 |
-| 首次 `uv sync --frozen` 升级了 14 个包 | 旧 venv 落后于 lock（预期行为） | 先 `uv pip freeze --python .venv/bin/python > freeze.bak`，生产先在 staging 验证；回滚见 `docs/deployment.md` §四·补 |
-| 回退 commit 后 venv 仍是新版本 | `revert`/`pip install` 不会降级已装的新版本 | 用 `cd backend && uv sync --frozen` 对齐旧 lock（或 `uv lock --upgrade-package "包==旧版本"` 后 sync）；详见 `docs/deployment.md` §四·补 |
+| 首次 `uv sync --frozen` 升级了 14 个包 | 旧 venv 落后于 lock（预期行为） | 先 `uv pip freeze --python .venv/bin/python > freeze.bak`，生产先在 staging 验证；回滚见 `docs/deployment.md` §四·附 |
+| 回退 commit 后 venv 仍是新版本 | `revert`/`pip install` 不会降级已装的新版本 | 用 `cd backend && uv sync --frozen` 对齐旧 lock（或 `uv lock --upgrade-package "包==旧版本"` 后 sync）；详见 `docs/deployment.md` §四·附 |
 | 手改过 `backend/uv.lock`（改 URL/hash） | `uv lock --check` 只比 pyproject，不校验 lock 内容 | 不要手改；`cd backend && uv lock --refresh` 还原规范 lock，CI 的 refresh+diff 会拦住 |
 | Redis 不可达的 WARNING | Redis 可选 | 忽略，或 `docker compose ... up -d redis` |
 | `Port 5173 is already in use` | 前端 `strictPort: true` | 关掉上一个 dev server；sh 版会直接提示 |

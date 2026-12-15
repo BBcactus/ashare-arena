@@ -209,7 +209,7 @@ cd frontend && npm test                                           # 前端纯逻
 - **回滚**：`git revert` 只把 `uv.lock` 变回去，现有 venv 不会自动降级——还要跑
   `uv sync --frozen` 才会按旧 lock 对齐；单包回退用
   `uv lock --upgrade-package "<pkg>==<旧版本>"` + `uv sync --frozen`。生产升级/回滚步骤见
-  [deployment](deployment.md) §四·补。
+  [deployment](deployment.md) §四·附。
 - **旧写法退役**：`[project.optional-dependencies].dev` 已迁到 `[dependency-groups].dev`，
   旧的 `pip install -e ".[dev]"` 不再安装 dev 依赖——统一改用 `uv sync --frozen`。
 - **uv 安装（0.13.13，<0.14）**：Windows `winget install --id=astral-sh.uv -e`（或 PowerShell

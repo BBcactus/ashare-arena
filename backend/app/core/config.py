@@ -28,6 +28,15 @@ class Settings(BaseSettings):
     # 数据库
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/ashare_arena"
 
+    # Alembic 迁移安全（docs/deployment.md §四·补；alembic/env.py 读同一份 Settings）。
+    # 放在 Settings 而不是只读 os.environ：`.env`、环境变量、默认值三条路径都生效；
+    # 非法值（非整数 / ≤0）在加载时直接 ValidationError，不静默回落默认。
+    #: 迁移 DDL 抢表锁的超时（毫秒，按事务 SET LOCAL）；被 idle 事务占着就快速失败。
+    alembic_lock_timeout_ms: int = Field(default=5000, gt=0)
+    #: 等另一路 alembic 迁移释放锁的上限（毫秒）；超时以退出码 3 失败。
+    #: 默认 120s > 冷库全链实测 ~42s。
+    alembic_lock_wait_ms: int = Field(default=120000, gt=0)
+
     # Redis / 队列
     redis_url: str = "redis://localhost:6379/0"
 
@@ -428,6 +437,10 @@ class Settings(BaseSettings):
     #: 保留期必须大于最长窗口与锁定时长；默认 24h 远大于 15m。
     auth_throttle_retention_hours: float = Field(default=24.0, gt=0)
     auth_throttle_cleanup_interval_seconds: float = Field(default=600.0, gt=0)
+    #: 清扫单批删除上限。无界 DELETE 会把行锁持到整条事务提交，大表上会拖住登录请求。
+    auth_throttle_cleanup_batch_size: int = Field(default=1000, gt=0)
+    #: 单次清扫最多删几批（请求路径上执行，封顶避免某个登录请求替全表买单）。
+    auth_throttle_cleanup_max_batches: int = Field(default=50, gt=0)
     #: `auth_throttle` 中 IP 的 HMAC 密钥；留空 = 用 `USER_JWT_SECRET`（非 dev 已校验强随机）。
     auth_throttle_ip_hash_secret: str = ""
     # 新 agent 的默认授权（mandate 是硬约束，越权直接拒单）

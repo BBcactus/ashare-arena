@@ -22,7 +22,8 @@
     .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke --json
     .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke --keep-schema
 
-退出码：0 = 全链往返成功；1 = 有迁移的升级/降级失败；2 = 参数 / 环境错误。
+退出码：0 = 全链往返成功；1 = 有迁移的升级/降级失败；2 = 参数 / 环境错误；
+       3 = 迁移锁被另一路 alembic 进程持有（等它结束后重跑）。
 失败时输出：失败的 revision、迁移文件行号与源码行、数据库异常原文、完整 traceback。
 
 `--from-rev` 是**已应用**的下界（不含），`--to-rev` 是上界（含）。只跑区间时会先
@@ -67,6 +68,9 @@ _SCHEMA_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_USAGE = 2
+#: 迁移锁被另一路 alembic 进程持有（env.py 的 `EXIT_LOCK_BUSY`）。不是迁移逻辑失败，
+#: 等持锁方结束后重跑即可——单独一个退出码，冒烟日志里能一眼区分。
+EXIT_LOCK_BUSY = 3
 
 #: 显式登记的「不可降级」revision：key = 精确 revision id，value = 原因。
 #: 只有登记在这里的 downgrade 会被跳过；未登记的 raise 仍然判失败。
@@ -799,6 +803,17 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"参数错误: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    except SystemExit as exc:
+        # env.py 在拿不到迁移锁时 raise SystemExit(3)；这里转成冒烟自己的退出码契约，
+        # 别让它以裸 traceback/静默 3 结束（评审 D9）。
+        code = exc.code if isinstance(exc.code, int) else EXIT_FAILED
+        if code == EXIT_LOCK_BUSY:
+            print(
+                "迁移锁被另一路 alembic 进程持有（退出码 3）；等它结束后重跑本冒烟。",
+                file=sys.stderr,
+            )
+            return EXIT_LOCK_BUSY
+        raise
     except KeyboardInterrupt:  # pragma: no cover - 交互场景
         print("已中断", file=sys.stderr)
         return EXIT_FAILED
