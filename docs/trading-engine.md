@@ -615,26 +615,36 @@ sequenceDiagram
 
 1. advisory → 旧订单 `FOR UPDATE` → 账户行；校验旧单在途、非触发子单、`new_qty >= filled_qty`、
    `side/code/account` 不可变、行情新鲜度与涨跌停/价格笼子（与 `place_order` 共用
-   `_quote_and_band_check`）。
+   `_quote_and_band_check`）。买单随后在锁内重跑 `place_order` 同一套平台/风控闸门
+   （`_buy_risk_gates`：mandate、异常暂停、日亏损熔断、账户规则、agent 自设规则、笔数），
+   输入按**新增敞口** `price × (new_qty − filled_qty)`，本次改单计 1 笔新委托；
+   减量/降价也不豁免。
 2. 新单 `filled_qty/filled_amount` **继承旧单**（累计成交不丢、最低佣金不重复收），
    `origin="replace"`、`replaces_order_id=旧单`、`submitted_at=now`，队列字段全空
    （**失去时间优先**，只改量不改价也一样）。新单不发 `submitted` 事件。
-3. 冻结只调差额：
+   旧单的 `idempotency_key` 先清空并 flush，新单继承同一个 key，重放命中新单。
+3. 冻结只调差额（`frozen_delta` 单位：买=元、卖=股）：
    - 买：`delta = new.frozen_remaining − old.frozen_remaining`，`account.frozen_cash += delta`；
      `delta > 0` 时要求 `available_cash >= delta`（否则 `risk.insufficient_cash`），`delta < 0` 解冻。
    - 卖：`new_remaining = new_qty − filled_qty`，`old_remaining = old_qty − filled_qty`，
-     `position.frozen_qty += (new_remaining − old_remaining)`；要求
-     `new_remaining <= sellable_qty + old_remaining`（否则 `risk.insufficient_position`）。
+     `position.frozen_qty += (new_remaining − old_remaining)`；先要求
+     `new_remaining <= sellable_qty + old_remaining`（否则 `risk.insufficient_position`），
+     再做申报单位/零股校验（只约束本次新提交的剩余量）。
 4. 旧单 `cancelled`、`reason="replace"`、`replaced_by_order_id=新单`，发
    `trading.order_cancelled`（payload 带 `replaced_by_order_id`）。旧买单上所有未终结的保护腿
-   （`pending_fill` + `armed/paused/child_live`）re-parent 到新单，新量更小时按新量缩减
-   `qty/reserved_qty`。
-5. 任一步失败整笔回滚：旧单、账户、持仓、保护单、事件零副作用。成交明细仍挂旧 `order_id`，
-   新单只是累计视图；对账按 `oms_trade` 汇总，不按新单 `filled_qty` 重复加。
+   （`pending_fill` + `armed/paused/child_live`）re-parent 到新单：新量更小时按新量缩减；
+   新量更大且该腿原本覆盖整张买单时放大到新量（显式部分保护不放大），`reserved_qty`
+   始终夹在 `qty` 以内。
+5. 任一步失败整笔回滚：旧单、账户、持仓、保护单、事件零副作用。闸门拒单会额外落一条
+   `replace_order result=rejected` 审计；异常暂停/日亏损熔断的置位与该审计同事务提交。
+   成交明细仍挂旧 `order_id`，新单只是累计视图；对账按 `oms_trade` 汇总，不按新单
+   `filled_qty` 重复加。
 
-**批量撤 `cancel_orders`**：单事务、账户 advisory 一次；先撤触发腿（`include_triggers=true`，
-OCO 整组）再撤委托，避免「撤了子单保护又立刻 re-arm」。只撤 `submitted/partial`，其余进
-`skipped[]` 带原因码。单次最多 `CANCEL_ALL_MAX=200` 笔（id 升序），超出返回
+**批量撤 `cancel_orders`**：单事务、账户 advisory 一次；查询窗口只取 `submitted/partial`
+（历史终态不占单次 200 名额）。`include_triggers=true` 先撤触发腿（OCO 整组）再撤委托，
+避免「撤了子单保护又立刻 re-arm」；默认 false 时保护子单（`parent_trigger_id` 非空）进
+`skipped`（`order.trigger_child`），保护腿与 `retry_count` 原样。窗口内并发转终态的行进
+`skipped[]` 带原因码。单次最多 `CANCEL_ALL_MAX=200` 笔在途委托（id 升序），超出返回
 `partial=true` + `next_cursor`，避免长事务锁账户。逐单发 `order_cancelled`，整批落一条审计
 `action="cancel_all"`。
 

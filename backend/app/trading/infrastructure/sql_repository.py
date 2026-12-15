@@ -1103,6 +1103,9 @@ class SqlTradingRepository:
         row.est_fee = order.est_fee
         row.status = str(order.status)
         row.reason = order.reason
+        # 改单继承幂等键：旧单必须先清空（唯一约束 uq_oms_order_idempotency_key），
+        # 新单再写入同一个 key。save_order 是幂等键唯一的锁内写入口。
+        row.idempotency_key = order.idempotency_key
         row.filled_at = order.filled_at
         row.cancelled_at = order.cancelled_at
         row.expired_at = order.expired_at

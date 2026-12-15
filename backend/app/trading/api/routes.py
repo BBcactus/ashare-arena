@@ -299,7 +299,7 @@ class ReplaceOrderBody(BaseModel):
 
     price: Decimal = Field(..., gt=0, description="新限价（拦截线）")
     qty: int = Field(..., gt=0, description="新申报数量（股），不得低于已成交数量")
-    reason: str = Field("", max_length=500, description="改单理由（审计用）")
+    reason: str = Field("", max_length=200, description="改单理由（审计用，≤200 字）")
     account_id: UUID | None = Field(
         None, description="账户 id（多账户时显式指定；不传走个人默认账户）"
     )

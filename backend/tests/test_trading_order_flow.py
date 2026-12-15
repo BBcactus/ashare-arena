@@ -231,7 +231,12 @@ class FakeRepo:
         if side is not None:
             rows = [o for o in rows if o.side is side]
         if after_id is not None:
-            rows = [o for o in rows if (o.id or 0) > after_id]
+            # 与真仓储同口径：升序取 id > after_id，降序取 id < after_id。
+            rows = [
+                o
+                for o in rows
+                if ((o.id or 0) > after_id if ascending else (o.id or 0) < after_id)
+            ]
         rows.sort(key=lambda o: o.id or 0, reverse=not ascending)
         return rows[:limit]
 

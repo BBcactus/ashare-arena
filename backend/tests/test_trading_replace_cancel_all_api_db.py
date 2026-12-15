@@ -232,10 +232,9 @@ async def test_rest_replace_cancel_all_error_detail_and_permissions(
     assert cancelled.status_code == 200, cancelled.text
     cancel_fact = cancelled.json()["data"]["fact"]
     assert [item["order_id"] for item in cancel_fact["cancelled"]] == [new_id]
-    assert cancel_fact["total"] == 2
-    assert cancel_fact["skipped"] == [
-        {"order_id": old_id, "code": CODE, "reason": "order.state_changed"}
-    ]
+    # 查询窗口只扫在途：已被改单撤掉的旧单是历史终态，不进 skipped
+    assert cancel_fact["total"] == 1
+    assert cancel_fact["skipped"] == []
     assert cancel_fact["partial"] is False
     assert (await _fact(api_client, trading_agent, new_id))["status"] == "cancelled"
 
@@ -306,10 +305,9 @@ async def test_mcp_tools_end_to_end_via_real_rest(
     assert f'"order_id":{new_id}' in gap
     assert '"status":"cancelled"' in gap
 
-    # 批量撤空账户 / 已全是终态：不报错，skipped 带原因
+    # 批量撤已全是终态：不报错，历史终态不进结果
     again = await mcp_server.order_cancel_all()
     assert again["gap"] is None
     assert again["fact"]["cancelled"] == []
-    skipped = again["fact"]["skipped"]
-    assert {item["order_id"] for item in skipped} == {old_id, new_id}
-    assert {item["reason"] for item in skipped} == {"order.state_changed"}
+    assert again["fact"]["skipped"] == []
+    assert again["fact"]["total"] == 0

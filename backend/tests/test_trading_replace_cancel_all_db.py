@@ -24,7 +24,7 @@ from app.marketdata.infrastructure.models import Security as SecurityRow
 from app.shared.events.infrastructure.models import Event
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
-from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side, calc_fee
 from app.trading.application.orders import (
@@ -35,6 +35,7 @@ from app.trading.application.orders import (
     replace_order,
 )
 from app.trading.domain.account_rules import AccountRules
+from app.trading.domain.breaker import BreakerKind
 from app.trading.domain.mandate import MandateLimits
 from app.trading.domain.models import (
     ZERO,
@@ -52,6 +53,7 @@ from app.trading.infrastructure.models import (
     OmsOrderTrigger,
     OmsPosition,
     OmsTrade,
+    RiskBreaker,
 )
 from app.trading.infrastructure.sql_repository import SqlTradingRepository
 from tests.test_trading_order_flow import FakeMarket, _settings
@@ -60,6 +62,7 @@ pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 CODE = "600000"
 CODE2 = "600001"
+CODE_GEM = "300001"
 NOW = datetime(2026, 11, 19, 10, 0, 0, tzinfo=CN_TZ)
 TODAY = date(2026, 11, 19)
 
@@ -67,7 +70,7 @@ TODAY = date(2026, 11, 19)
 # ------------------------------------------------------------------ 夹具与快照
 
 
-async def _seed_security(code: str = CODE) -> bool:
+async def _seed_security(code: str = CODE, *, board: str = "main") -> bool:
     async with session_scope() as session:
         exists = (
             await session.execute(
@@ -76,7 +79,9 @@ async def _seed_security(code: str = CODE) -> bool:
         ).scalar_one_or_none()
         if exists:
             return False
-        session.add(SecurityRow(code=code, name="浦发银行", market="SH", board="main"))
+        session.add(
+            SecurityRow(code=code, name="测试证券", market="SH", board=board)
+        )
     return True
 
 
@@ -322,6 +327,64 @@ async def _sync_frozen(account_id: UUID) -> None:
         await repo.save_account(account)
 
 
+async def _update_rules(account_id: UUID, rules: AccountRules) -> None:
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        account = await repo.get_account(account_id)
+        assert account is not None
+        account.rules = rules
+        await repo.save_account(account)
+
+
+async def _archive_account(account_id: UUID) -> None:
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        await repo.update_account_archived_at(account_id, NOW)
+
+
+async def _set_day_start_equity(account_id: UUID, value: str) -> None:
+    async with session_scope() as session:
+        row = await session.get(CapitalAccount, account_id)
+        assert row is not None
+        row.day_start_equity = Decimal(value)
+        row.day_start_date = TODAY
+
+
+async def _insert_breaker(
+    account_id: UUID, principal_id: UUID, kind: BreakerKind
+) -> None:
+    async with session_scope() as session:
+        session.add(
+            RiskBreaker(
+                kind=str(kind),
+                account_id=account_id,
+                principal_id=principal_id,
+                day=TODAY,
+                loss_pct=Decimal("0.05"),
+                limit_pct=Decimal("0.03"),
+                equity=Decimal("190000.00"),
+                day_start_equity=Decimal("200000.00"),
+                triggered_at=NOW,
+                note="测试熔断",
+            )
+        )
+
+
+async def _has_breaker(account_id: UUID, kind: BreakerKind) -> bool:
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                select(RiskBreaker).where(
+                    RiskBreaker.account_id == account_id,
+                    RiskBreaker.kind == str(kind),
+                    RiskBreaker.day == TODAY,
+                    RiskBreaker.status == "active",
+                )
+            )
+        ).scalar_one_or_none()
+        return row is not None
+
+
 async def _mark_partial(order_id: int, *, filled_qty: int, filled_amount: str) -> None:
     async with session_scope() as session:
         row = await session.get(OmsOrder, order_id)
@@ -387,6 +450,7 @@ async def _place(
     code: str = CODE,
     protect: dict | None = None,
     market=None,
+    idempotency_key: str | None = None,
     now: datetime = NOW,
 ):
     async with session_scope() as session:
@@ -402,6 +466,7 @@ async def _place(
                 qty=qty,
                 reason="测试下单",
                 protect=protect,
+                idempotency_key=idempotency_key,
             ),
             principal_id=principal_id,
             now=now,
@@ -764,6 +829,223 @@ async def test_replace_insufficient_cash_is_atomic() -> None:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
 
 
+# ------------------------------------------------ 7b 改单复用平台/风控闸门
+
+
+async def test_replace_reruns_mandate_position_limit() -> None:
+    """100 股改到 9900 股：单票仓位从 0.5% 抬到 49.5%，mandate 上限 10% 必须拒。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(
+        principal_id,
+        cash="200000.00",
+        rules=AccountRules(
+            mandate=MandateLimits(
+                max_position_pct=Decimal("0.10"),
+                max_gross_pct=Decimal("1.00"),
+                max_daily_loss_pct=Decimal("1.00"),
+                max_trades_per_day=100,
+            )
+        ),
+    )
+    try:
+        await _place(principal_id, price="10.00", qty=100)
+        before = await _snapshot(account_id, principal_id=principal_id)
+
+        with pytest.raises(Forbidden) as exc:
+            await _replace(principal_id, before["orders"][0].id, price="10.00", qty=9900)
+        assert exc.value.code == "risk.mandate.position"
+        assert Decimal(exc.value.detail["mandate_value"]) == Decimal("0.10")
+
+        after = await _snapshot(account_id, principal_id=principal_id)
+        assert [(o.id, o.status) for o in after["orders"]] == [
+            (o.id, o.status) for o in before["orders"]
+        ]
+        assert after["frozen_cash"] == before["frozen_cash"]
+        audit = after["audits"][-1]
+        assert audit.action == "replace_order"
+        assert audit.result == "rejected"
+        assert audit.detail["error"] == "risk.mandate.position"
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_replace_blocked_by_active_anomaly_pause() -> None:
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        await _place(principal_id, price="10.00", qty=100)
+        await _insert_breaker(account_id, principal_id, BreakerKind.ANOMALY_PAUSE)
+        before = await _snapshot(account_id, principal_id=principal_id)
+
+        with pytest.raises(Forbidden) as exc:
+            await _replace(principal_id, before["orders"][0].id, price="10.00", qty=9000)
+        assert exc.value.code == "risk.breaker.anomaly_pause"
+
+        after = await _snapshot(account_id, principal_id=principal_id)
+        assert [(o.id, o.status) for o in after["orders"]] == [
+            (o.id, o.status) for o in before["orders"]
+        ]
+        assert after["frozen_cash"] == before["frozen_cash"]
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_replace_blocked_by_active_daily_loss_breaker() -> None:
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        await _place(principal_id, price="10.00", qty=100)
+        await _insert_breaker(account_id, principal_id, BreakerKind.DAILY_LOSS)
+        before = await _snapshot(account_id, principal_id=principal_id)
+
+        with pytest.raises(Forbidden) as exc:
+            await _replace(principal_id, before["orders"][0].id, price="10.00", qty=9000)
+        assert exc.value.code == "risk.breaker.daily_loss"
+        after = await _snapshot(account_id, principal_id=principal_id)
+        assert after["frozen_cash"] == before["frozen_cash"]
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_replace_trips_daily_loss_when_equity_drops() -> None:
+    """改单按新单金额重算日亏损：跌破上限要置位熔断，且拒单审计与熔断同事务提交。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(
+        principal_id,
+        cash="200000.00",
+        rules=AccountRules(
+            mandate=MandateLimits(
+                max_position_pct=Decimal("1.00"),
+                max_gross_pct=Decimal("1.00"),
+                max_daily_loss_pct=Decimal("0.03"),
+                max_trades_per_day=100,
+            )
+        ),
+    )
+    try:
+        await _place(principal_id, price="10.00", qty=100)
+        before = await _snapshot(account_id, principal_id=principal_id)
+        # 盘中止损后权益掉到 200000，而当日基准仍是 300000：亏 33% > 3%
+        await _set_day_start_equity(account_id, "300000.00")
+
+        with pytest.raises(Forbidden) as exc:
+            await _replace(principal_id, before["orders"][0].id, price="10.00", qty=200)
+        assert exc.value.code == "risk.mandate.daily_loss"
+        assert await _has_breaker(account_id, BreakerKind.DAILY_LOSS)
+
+        after = await _snapshot(account_id, principal_id=principal_id)
+        assert after["orders"][0].status == "submitted"
+        assert after["frozen_cash"] == before["frozen_cash"]
+        assert after["audits"][-1].result == "rejected"
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_replace_reruns_allowed_boards() -> None:
+    """下单后账户板块权限收窄：改单不能继续买入被禁板块。"""
+    principal_id = uuid.uuid4()
+    sec = await _seed_security(CODE_GEM, board="gem")
+    account_id = await _seed_account(
+        principal_id,
+        rules=AccountRules(
+            mandate=MandateLimits(
+                max_position_pct=Decimal("1.00"),
+                max_gross_pct=Decimal("1.00"),
+                max_daily_loss_pct=Decimal("1.00"),
+                max_trades_per_day=100,
+            ),
+            allowed_boards="all",
+        ),
+    )
+    try:
+        await _place(
+            principal_id,
+            code=CODE_GEM,
+            price="10.00",
+            qty=100,
+            market=_market(code=CODE_GEM),
+        )
+        await _update_rules(
+            account_id,
+            AccountRules(
+                mandate=MandateLimits(
+                    max_position_pct=Decimal("1.00"),
+                    max_gross_pct=Decimal("1.00"),
+                    max_daily_loss_pct=Decimal("1.00"),
+                    max_trades_per_day=100,
+                ),
+                allowed_boards=["main"],
+            ),
+        )
+        before = await _snapshot(account_id, principal_id=principal_id)
+
+        with pytest.raises(Forbidden) as exc:
+            await _replace(
+                principal_id,
+                before["orders"][0].id,
+                price="10.00",
+                qty=200,
+                market=_market(code=CODE_GEM),
+            )
+        assert exc.value.code == "risk.mandate.board"
+
+        after = await _snapshot(account_id, principal_id=principal_id)
+        assert [(o.id, o.status) for o in after["orders"]] == [
+            (o.id, o.status) for o in before["orders"]
+        ]
+        assert after["frozen_cash"] == before["frozen_cash"]
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(
+            account_id,
+            principal_id,
+            security_inserted=False,
+            extra_security_codes=(CODE_GEM,) if sec else (),
+        )
+
+
+async def test_replace_counts_as_new_order_for_daily_trade_limit() -> None:
+    """max_trades_per_day=1：第一笔下单占满额度，改单等同新下一笔，必须拒。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(
+        principal_id,
+        rules=AccountRules(
+            mandate=MandateLimits(
+                max_position_pct=Decimal("1.00"),
+                max_gross_pct=Decimal("1.00"),
+                max_daily_loss_pct=Decimal("1.00"),
+                max_trades_per_day=1,
+            )
+        ),
+    )
+    try:
+        await _place(principal_id, price="10.00", qty=100)
+        before = await _snapshot(account_id, principal_id=principal_id)
+
+        with pytest.raises(Forbidden) as exc:
+            await _replace(principal_id, before["orders"][0].id, price="10.00", qty=200)
+        assert exc.value.code == "risk.mandate.trades"
+        assert exc.value.detail["next_count"] == "2"
+
+        after = await _snapshot(account_id, principal_id=principal_id)
+        assert [(o.id, o.status) for o in after["orders"]] == [
+            (o.id, o.status) for o in before["orders"]
+        ]
+        assert after["frozen_cash"] == before["frozen_cash"]
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
 # ------------------------------------------------------- 8 卖单
 
 
@@ -864,14 +1146,13 @@ async def test_cancel_all_cancels_open_skips_filled_and_audits() -> None:
         await _mark_filled(filled_id)
         await _sync_frozen(account_id)
 
+        # 查询窗口只取在途：已 filled 的历史单不占 200 名额、也不该出现在结果里
         result = await _cancel_all(principal_id, account_id=account_id)
         assert result.fact["partial"] is False
         assert result.fact["next_cursor"] is None
-        assert result.fact["total"] == 3
+        assert result.fact["total"] == 2
         assert len(result.fact["cancelled"]) == 2
-        assert result.fact["skipped"] == [
-            {"order_id": filled_id, "code": CODE, "reason": "order.already_filled"}
-        ]
+        assert result.fact["skipped"] == []
         snap = await _snapshot(account_id, principal_id=principal_id)
         statuses = {o.id: o.status for o in snap["orders"]}
         assert statuses[filled_id] == "filled"
@@ -891,9 +1172,11 @@ async def test_cancel_all_cancels_open_skips_filled_and_audits() -> None:
         audit = snap["audits"][-1]
         assert audit.action == "cancel_all"
         assert audit.detail["cancelled_count"] == 2
-        assert audit.detail["skipped"] == [
-            {"order_id": filled_id, "code": CODE, "reason": "order.already_filled"}
-        ]
+        assert audit.detail["skipped"] == []
+        # 再撤一次：历史终态单（filled + 刚撤的两张）不参与扫描，结果为空
+        again = await _cancel_all(principal_id, account_id=account_id)
+        assert again.fact["total"] == 0
+        assert again.fact["skipped"] == []
         await _assert_invariants(account_id)
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
@@ -993,6 +1276,263 @@ async def test_cancel_all_include_triggers_cancels_armed_oco() -> None:
         audit = snap["audits"][-1]
         assert audit.detail["include_triggers"] is True
         assert audit.detail["triggers_cancelled_count"] >= 2
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_cancel_all_default_skips_trigger_child_and_keeps_retry_budget() -> None:
+    """默认批量撤不碰保护子单：子单进 skipped，保护腿保持 child_live / retry_count 不变。
+
+    `include_triggers=true` 先撤触发腿再撤子单，子单终态回调看到已 cancelled 的腿，
+    不再消耗 `retry_count`。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        await _place(
+            principal_id,
+            qty=1000,
+            protect={"stop_loss_price": "9.50", "take_profit_price": "11.00"},
+        )
+        snap = await _snapshot(account_id)
+        parent = snap["orders"][0]
+        stop_leg = snap["triggers"][0]
+        trigger_ids = [t.id for t in snap["triggers"]]
+        await _mark_filled(parent.id)
+        await _sync_frozen(account_id)
+        await _seed_position(account_id, qty=1000)
+        async with session_scope() as session:
+            row = (
+                await session.execute(
+                    select(OmsPosition).where(
+                        OmsPosition.account_id == account_id,
+                        OmsPosition.code == CODE,
+                    )
+                )
+            ).scalar_one()
+            row.frozen_qty = 1000
+            repo = SqlTradingRepository(session)
+            child = await repo.add_order(
+                Order(
+                    account_id=account_id,
+                    code=CODE,
+                    side=Side.SELL,
+                    price=Decimal("9.50"),
+                    qty=1000,
+                    reason="保护子单",
+                    submitted_at=NOW,
+                    origin="risk_trigger",
+                    parent_trigger_id=stop_leg.id,
+                )
+            )
+            leg_row = await session.get(OmsOrderTrigger, stop_leg.id)
+            assert leg_row is not None
+            leg_row.status = str(TriggerStatus.CHILD_LIVE)
+            leg_row.child_order_id = child.id
+            leg_row.retry_count = 0
+        await _assert_invariants(account_id)
+
+        for _ in range(2):
+            result = await _cancel_all(principal_id, account_id=account_id)
+            assert result.fact["cancelled"] == []
+            assert result.fact["triggers_cancelled"] == []
+            assert result.fact["skipped"] == [
+                {"order_id": child.id, "code": CODE, "reason": "order.trigger_child"}
+            ]
+            await _assert_invariants(account_id)
+
+        async with session_scope() as session:
+            child_row = await session.get(OmsOrder, child.id)
+            leg_row = await session.get(OmsOrderTrigger, stop_leg.id)
+            assert child_row is not None and child_row.status == "submitted"
+            assert leg_row is not None
+            assert leg_row.status == str(TriggerStatus.CHILD_LIVE)
+            assert leg_row.retry_count == 0
+
+        result = await _cancel_all(
+            principal_id, account_id=account_id, include_triggers=True
+        )
+        assert [item["order_id"] for item in result.fact["cancelled"]] == [child.id]
+        assert {item["trigger_id"] for item in result.fact["triggers_cancelled"]} == set(
+            trigger_ids
+        )
+        async with session_scope() as session:
+            child_row = await session.get(OmsOrder, child.id)
+            leg_row = await session.get(OmsOrderTrigger, stop_leg.id)
+            assert child_row is not None and child_row.status == "cancelled"
+            assert leg_row is not None
+            assert leg_row.status == str(TriggerStatus.CANCELLED)
+            assert leg_row.retry_count == 0
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_replace_idempotency_key_moves_to_new_order() -> None:
+    """改单后 replay 原 idempotency_key 命中新单，不再拿到已撤销的旧单。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    key = f"idem-replace-{uuid.uuid4().hex}"
+    try:
+        first = await _place(
+            principal_id, price="10.00", qty=100, idempotency_key=key
+        )
+        old_id = first.fact["id"]
+        changed = await _replace(principal_id, old_id, price="10.20", qty=200)
+        new_id = changed.fact["new_order_id"]
+
+        snap = await _snapshot(account_id)
+        old_row = next(o for o in snap["orders"] if o.id == old_id)
+        new_row = next(o for o in snap["orders"] if o.id == new_id)
+        assert old_row.idempotency_key is None
+        assert new_row.idempotency_key == key
+
+        replay = await _place(
+            principal_id, price="10.00", qty=100, idempotency_key=key
+        )
+        assert replay.fact["id"] == new_id
+        assert replay.extra.get("duplicate") is True
+
+        # 连续改单：key 继续跟着最新一张单走
+        changed2 = await _replace(principal_id, new_id, price="10.10", qty=300)
+        newest_id = changed2.fact["new_order_id"]
+        replay2 = await _place(
+            principal_id, price="10.00", qty=100, idempotency_key=key
+        )
+        assert replay2.fact["id"] == newest_id
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_replace_amplifies_full_protection_when_qty_grows() -> None:
+    """整单保护腿随改单加量放大；显式部分保护不被强行放大。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        await _place(
+            principal_id,
+            qty=1000,
+            protect={"stop_loss_price": "9.50", "take_profit_price": "11.00"},
+        )
+        snap = await _snapshot(account_id)
+        old = snap["orders"][0]
+        trigger_ids = [t.id for t in snap["triggers"]]
+        await _mark_partial(old.id, filled_qty=400, filled_amount="4000.00")
+        await _sync_frozen(account_id)
+        async with session_scope() as session:
+            for trigger_id in trigger_ids:
+                row = await session.get(OmsOrderTrigger, trigger_id)
+                assert row is not None
+                row.status = str(TriggerStatus.ARMED)
+                row.reserved_qty = 400
+
+        result = await _replace(principal_id, old.id, price="10.20", qty=1500)
+        new_id = result.fact["new_order_id"]
+        snap = await _snapshot(account_id)
+        triggers = [t for t in snap["triggers"] if t.id in trigger_ids]
+        assert {t.parent_order_id for t in triggers} == {new_id}
+        assert {t.qty for t in triggers} == {1500}
+        assert {t.reserved_qty for t in triggers} == {400}
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_replace_to_filled_qty_marks_new_order_filled() -> None:
+    """qty == filled_qty：新单即终态 filled，冻结清零，旧单仍发 replace 撤单事件。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        await _place(principal_id, price="10.00", qty=1000)
+        snap = await _snapshot(account_id)
+        old = snap["orders"][0]
+        await _mark_partial(old.id, filled_qty=400, filled_amount="4000.00")
+        await _sync_frozen(account_id)
+
+        result = await _replace(principal_id, old.id, price="10.00", qty=400)
+        new_id = result.fact["new_order_id"]
+        assert result.fact["status"] == "filled"
+        assert result.fact["remaining_qty"] == 0
+
+        snap = await _snapshot(account_id, principal_id=principal_id)
+        new_row = next(o for o in snap["orders"] if o.id == new_id)
+        old_row = next(o for o in snap["orders"] if o.id == old.id)
+        assert new_row.status == "filled"
+        assert new_row.filled_qty == 400
+        assert new_row.filled_at is not None
+        assert new_row.auction_pending is False
+        assert old_row.status == "cancelled"
+        assert snap["frozen_cash"] == Decimal("0.00")
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_archived_account_rejects_replace_and_cancel_all() -> None:
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        await _place(principal_id, price="10.00", qty=100)
+        before = await _snapshot(account_id, principal_id=principal_id)
+        order_id = before["orders"][0].id
+        await _archive_account(account_id)
+
+        with pytest.raises(NotFound) as exc:
+            await _replace(principal_id, order_id, price="10.10", qty=200)
+        assert exc.value.code == "account.not_found"
+        with pytest.raises(NotFound) as exc:
+            await _cancel_all(principal_id, account_id=account_id)
+        assert exc.value.code == "account.not_found"
+
+        after = await _snapshot(account_id, principal_id=principal_id)
+        assert [(o.id, o.status) for o in after["orders"]] == [
+            (o.id, o.status) for o in before["orders"]
+        ]
+        assert after["frozen_cash"] == before["frozen_cash"]
+        assert len(after["audits"]) == len(before["audits"])
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_replace_in_opening_auction_keeps_new_order_in_auction_pool() -> None:
+    """09:15–09:20 开盘竞价可改单：新单继承竞价池标记，旧单终态清标记。"""
+    auction_now = datetime(2026, 11, 19, 9, 16, tzinfo=CN_TZ)
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        placed = await _place(
+            principal_id,
+            price="10.00",
+            qty=100,
+            market=_market(as_of=auction_now),
+            now=auction_now,
+        )
+        old_id = placed.fact["id"]
+        result = await _replace(
+            principal_id,
+            old_id,
+            price="10.10",
+            qty=200,
+            market=_market(price="10.10", as_of=auction_now),
+            now=auction_now,
+        )
+        new_id = result.fact["new_order_id"]
+        snap = await _snapshot(account_id)
+        old_row = next(o for o in snap["orders"] if o.id == old_id)
+        new_row = next(o for o in snap["orders"] if o.id == new_id)
+        assert old_row.status == "cancelled"
+        assert old_row.auction_pending is False
+        assert new_row.status == "submitted"
+        assert new_row.auction_pending is True
         await _assert_invariants(account_id)
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)

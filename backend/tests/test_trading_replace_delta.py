@@ -87,28 +87,6 @@ def test_buy_replace_frozen_delta_partial_fill_uses_same_filled_qty() -> None:
     assert delta == Decimal("-1920.52")
 
 
-def test_buy_replace_delta_rounding_matches_telescope() -> None:
-    # 0.01 尾巴：旧单冻结与新单冻结都是量化后的结果，差值为 0.00 表示不留尾巴
-    for price in ("10.00", "10.01", "10.07"):
-        for qty in (100, 300, 700):
-            old = buy_frozen_remaining(
-                price=Decimal(price), qty=qty, est_fee=Decimal("5.01"), filled_qty=0
-            )
-            new = buy_frozen_remaining(
-                price=Decimal(price), qty=qty, est_fee=Decimal("5.01"), filled_qty=0
-            )
-            assert old == new
-            assert buy_replace_frozen_delta(
-                old_price=Decimal(price),
-                old_qty=qty,
-                old_filled_qty=0,
-                old_est_fee=Decimal("5.01"),
-                new_price=Decimal(price),
-                new_qty=qty,
-                new_est_fee=Decimal("5.01"),
-            ) == Decimal("0.00")
-
-
 def test_sell_replace_delta_and_dispatch() -> None:
     assert sell_replace_frozen_qty_delta(
         old_qty=600, old_filled_qty=0, new_qty=800

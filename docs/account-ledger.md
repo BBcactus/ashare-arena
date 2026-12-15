@@ -32,7 +32,7 @@ frozen_remaining = round(限价 × (qty − filled_qty) + est_fee × (qty − fi
 
 `filled_qty=0` 时等于「限价×数量 + 预估费」，全部成交时归零；每笔成交按
 `target(after) − target(before)` 解冻，改单按「新单 frozen_remaining − 旧单 frozen_remaining」
-只调差额（买单改现金冻结，卖单改 `position.frozen_qty` 的剩余股数）。纯函数在
+只调差额（买单改现金冻结、差额单位元；卖单改 `position.frozen_qty` 的剩余股数、差额单位股）。纯函数在
 `trading/domain/models.py` 的 `buy_frozen_remaining` / `buy_replace_frozen_delta` /
 `sell_replace_frozen_qty_delta`，撮合、撤单、改单共用同一口径。
 

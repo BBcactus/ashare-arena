@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
-from datetime import datetime, time
+from datetime import date, datetime, time
 from decimal import Decimal
 from uuid import UUID
 
@@ -33,7 +33,6 @@ from app.shared.kernel.trace import ensure_trace_id
 from app.shared.kernel.trading_rules import (
     Side,
     calc_fee,
-    lot_rule,
     normalize_code,
     validate_buy_qty,
     validate_sell_qty,
@@ -82,9 +81,8 @@ from app.trading.domain.models import (
     OrderStatus,
     Position,
     QuoteView,
-    buy_replace_frozen_delta,
     money,
-    sell_replace_frozen_qty_delta,
+    replace_delta,
 )
 from app.trading.domain.ports import MarketReadPort, TradingRepository
 from app.trading.domain.price_band import check_price
@@ -564,6 +562,170 @@ async def _quote_and_band_check(
     return quote, book_gap, age
 
 
+async def _buy_risk_gates(
+    repo: TradingRepository,
+    *,
+    account: Account,
+    agent_id: UUID | None,
+    code: str,
+    price: Decimal,
+    qty: int,
+    amount: Decimal,
+    quote: QuoteView,
+    today: date,
+    now: datetime,
+) -> None:
+    """买单的平台授权/风控闸门（place_order 与 replace_order 共用）。
+
+    调用方必须已持有账户 advisory + 账户行锁，并在锁内调用：这里会读持仓快照、
+    写异常暂停/熔断（与拒单同一事务），不能放在锁外。只处理 BUY；`amount` / `qty`
+    是**本次新增敞口**（改单用 `new_price × (new_qty − filled_qty)`，不是累计量）。
+    """
+    account_id = account.id
+    assert account_id is not None
+
+    # ---- 账户规则闸门（item 275 / S2）：板块权限 + 打法白/黑名单 ----
+    account_rules = account.rules
+    playbook = None
+    if agent_id is not None and (
+        account_rules.allowed_playbooks or account_rules.forbidden
+    ):
+        if account.playbook_id is not None:
+            playbook = await repo.playbook_key_by_id(account.playbook_id)
+        else:
+            playbook = await repo.agent_playbook_key(agent_id)
+    violation = check_account_rules(
+        account_rules, side=Side.BUY, code=code, playbook=playbook
+    )
+    if violation is not None:
+        raise Forbidden(violation.message, code=violation.code, detail=violation.to_detail())
+
+    # ---- mandate 前置风控（只拦买入；越权不是 bug 是特性） ----
+    limits = account.rules.mandate
+    paused = await active_anomaly(repo, account_id, today)
+    if paused is not None:
+        raise Forbidden(
+            f"当日已异常暂停（{paused.note or '异常下单'}），只能平仓不能开新仓；"
+            "需人工解除",
+            code=CODE_ANOMALY_PAUSE,
+            detail={
+                **paused.to_payload(),
+                "resume": "POST /api/v1/admin/risk/breakers/{id}/clear",
+            },
+        )
+    trip = await detect_order_anomaly(
+        repo, account=account, notional=amount, today=today, now=now
+    )
+    if trip is not None:
+        saved = await trip_anomaly(
+            repo,
+            account=account,
+            trip=trip,
+            today=today,
+            now=now,
+            agent_id=agent_id,
+        )
+        raise Forbidden(
+            f"本单命中异常规则 {trip.rule}（{trip.count} / 阈值 {trip.threshold}），"
+            "当日买入已暂停，需人工解除",
+            code=CODE_ANOMALY_PAUSE,
+            detail={
+                **trip.to_payload(),
+                "breaker_id": saved.id,
+                "resume": "POST /api/v1/admin/risk/breakers/{id}/clear",
+            },
+        )
+    positions = await repo.list_positions(account_id)
+    snapshot = equity_snapshot(account.cash, positions)
+    if snapshot.unpriced:
+        raise Conflict(
+            f"持仓估值缺失（{','.join(snapshot.unpriced)} 无最新价），"
+            "无法判断仓位是否越权，已拦截本单",
+            code=CODE_UNPRICED,
+            detail={"codes": list(snapshot.unpriced)},
+        )
+    if snapshot.equity <= 0:
+        raise Conflict(
+            f"账户权益 {snapshot.equity} 非正，无法判断仓位",
+            code=CODE_EQUITY_INVALID,
+            detail={"equity": str(snapshot.equity)},
+        )
+    breaker = await active_breaker(repo, account_id, today)
+    if breaker is not None:
+        raise Forbidden(
+            f"当日已熔断（亏损 {breaker.loss_pct:.2%}，上限 "
+            f"{breaker.limit_pct:.2%}），只能平仓不能开新仓；需人工解除",
+            code=CODE_DAILY_LOSS_BREAKER,
+            detail={
+                "breaker_id": breaker.id,
+                "account_id": account_id,
+                "account_name": account.name,
+                "loss_pct": str(breaker.loss_pct),
+                "limit_pct": str(breaker.limit_pct),
+                "day": today.isoformat(),
+                "resume": f"POST /api/v1/my/accounts/{account_id}/breaker/clear",
+                "triggered_at": (
+                    to_beijing_iso(breaker.triggered_at)
+                    if breaker.triggered_at
+                    else None
+                ),
+            },
+        )
+    await ensure_day_start_equity(repo, account, equity=snapshot.equity, today=today)
+    position = await repo.get_position(account_id, code)
+    violation = await check_agent_rules(
+        repo,
+        agent_id=agent_id,
+        side=Side.BUY,
+        code=code,
+        price=price,
+        qty=qty,
+        market_price=quote.price,
+        limit_up=quote.limit_up,
+        position=position,
+        equity=snapshot.equity,
+        today=today,
+    )
+    if violation is not None:
+        raise Forbidden(violation.message, code=violation.code, detail=violation.to_detail())
+    # 笔数按「已入队」算：当日 00:00 之后入库的委托，不分状态（拒单不入库故天然不计）。
+    # replace 的调用点把「本次改单」当新增 1 笔：这里拿到的是本次之前的计数，
+    # check_mandate 内部 +1；agent 自设规则内部也是「已达上限才拒」口径。
+    orders_today = await repo.count_orders_since(account_id, combine_cn(today, time.min))
+    violations = check_mandate(
+        limits,
+        side=Side.BUY,
+        code=code,
+        order_amount=amount,
+        positions=positions,
+        snapshot=snapshot,
+        day_start_equity=account.day_start_equity,
+        orders_today=orders_today,
+    )
+    if violations:
+        if any(v.code == CODE_DAILY_LOSS for v in violations):
+            await trip_daily_loss(
+                repo,
+                account=account,
+                snapshot=snapshot,
+                limits=limits,
+                today=today,
+                now=now,
+                agent_id=agent_id,
+                note="下单触发",
+            )
+        first = violations[0]
+        raise Forbidden(
+            first.message,
+            code=first.code,
+            detail={
+                **first.to_detail(),
+                "mandate": limits.to_payload(),
+                "violations": [v.code for v in violations],
+            },
+        )
+
+
 async def place_order(
     repo: TradingRepository,
     market: MarketReadPort,
@@ -801,183 +963,19 @@ async def place_order(
                     detail={"qty": cmd.qty, "sellable": sellable},
                 )
 
-        # ---- 账户规则闸门（item 275 / S2）：板块权限 + 打法白/黑名单 ----
-        # 位置：资金/持仓之后、额度与 mandate 之前——「这笔钱够不够」是账务事实，
-        # 先给具体理由；「该不该让这个账户买这个板块」是授权问题，放在账务之后、
-        # 仓位上限之前（板块无权限时谈仓位上限没有意义）。
-        # 只拦 BUY：卖出永远放行，否则规则收紧会把已有仓位锁成裸仓。
         if side is Side.BUY and not risk_trigger:
-            account_rules = account.rules
-            # 打法只在账户配了白/黑名单时才查（多一次只读查询，普通账户不受影响）。
-            # 口径（D2）：账户主打法优先，账户没设才回退 agent 主打法——同一 agent
-            # 的不同账户可以各打各的；账户设了但打法行已删时**不**回退（悬空 id
-            # 按取不到 key 处理，白名单非空即 fail-closed）。
-            playbook = None
-            if cmd.agent_id is not None and (
-                account_rules.allowed_playbooks or account_rules.forbidden
-            ):
-                if account.playbook_id is not None:
-                    playbook = await repo.playbook_key_by_id(account.playbook_id)
-                else:
-                    playbook = await repo.agent_playbook_key(cmd.agent_id)
-            violation = check_account_rules(
-                account_rules, side=side, code=code, playbook=playbook
-            )
-            if violation is not None:
-                raise Forbidden(
-                    violation.message,
-                    code=violation.code,
-                    detail=violation.to_detail(),
-                )
-
-        # ---- mandate 前置风控（只拦买入；越权不是 bug 是特性） ----
-        if side is Side.BUY and not risk_trigger:
-            # 先锁账户：笔数是 count-then-insert，不加锁两笔并发会一起看到 4 笔都放行
-            if not await repo.try_lock_account(account.id):
-                raise Conflict(
-                    "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
-                )
-            # 四档上限一律读账户规则（item 275）：agent 的 mandate 列只是开户模板，
-            # 运行时不再读——同一 agent 管多个账户时，每个账户有自己的上限。
-            limits = account.rules.mandate
-            # 异常暂停（§五）：只看下单行为（金额/笔数），不依赖持仓估值，
-            # 所以放在快照之前——账户被暂停时不该报「持仓估值缺失」这种误导性理由
-            paused = await active_anomaly(repo, account.id, today)
-            if paused is not None:
-                raise Forbidden(
-                    f"当日已异常暂停（{paused.note or '异常下单'}），只能平仓不能开新仓；"
-                    "需人工解除",
-                    code=CODE_ANOMALY_PAUSE,
-                    detail={
-                        **paused.to_payload(),
-                        "resume": "POST /api/v1/admin/risk/breakers/{id}/clear",
-                    },
-                )
-            trip = await detect_order_anomaly(
-                repo, account=account, notional=amount, today=today, now=now
-            )
-            if trip is not None:
-                # 命中即置位并拒本单：异常已经发生，不允许这一单再落地
-                # （置位与拒单审计在 except DomainError 里同一事务提交）
-                saved = await trip_anomaly(
-                    repo,
-                    account=account,
-                    trip=trip,
-                    today=today,
-                    now=now,
-                    agent_id=cmd.agent_id,
-                )
-                raise Forbidden(
-                    f"本单命中异常规则 {trip.rule}（{trip.count} / 阈值 {trip.threshold}），"
-                    "当日买入已暂停，需人工解除",
-                    code=CODE_ANOMALY_PAUSE,
-                    detail={
-                        **trip.to_payload(),
-                        "breaker_id": saved.id,
-                        "resume": "POST /api/v1/admin/risk/breakers/{id}/clear",
-                    },
-                )
-            positions = await repo.list_positions(account.id)
-            snapshot = equity_snapshot(account.cash, positions)
-            if snapshot.unpriced:
-                raise Conflict(
-                    f"持仓估值缺失（{','.join(snapshot.unpriced)} 无最新价），"
-                    "无法判断仓位是否越权，已拦截本单",
-                    code=CODE_UNPRICED,
-                    detail={"codes": list(snapshot.unpriced)},
-                )
-            if snapshot.equity <= 0:
-                raise Conflict(
-                    f"账户权益 {snapshot.equity} 非正，无法判断仓位",
-                    code=CODE_EQUITY_INVALID,
-                    detail={"equity": str(snapshot.equity)},
-                )
-            # 熔断（事故态）：当日已置位就只许平仓，连 mandate 都不用再算
-            breaker = await active_breaker(repo, account.id, today)
-            if breaker is not None:
-                raise Forbidden(
-                    f"当日已熔断（亏损 {breaker.loss_pct:.2%}，上限 "
-                    f"{breaker.limit_pct:.2%}），只能平仓不能开新仓；需人工解除",
-                    code=CODE_DAILY_LOSS_BREAKER,
-                    detail={
-                        "breaker_id": breaker.id,
-                        "account_id": account.id,
-                        "account_name": account.name,
-                        "loss_pct": str(breaker.loss_pct),
-                        "limit_pct": str(breaker.limit_pct),
-                        "day": today.isoformat(),
-                        # item 385：账户级自助解除入口（owner 也可请管理员按账户解除）
-                        "resume": f"POST /api/v1/my/accounts/{account.id}/breaker/clear",
-                        "triggered_at": (
-                            to_beijing_iso(breaker.triggered_at)
-                            if breaker.triggered_at
-                            else None
-                        ),
-                    },
-                )
-            await ensure_day_start_equity(
-                repo, account, equity=snapshot.equity, today=today
-            )
-            # ---- agent 自设交易规则（片 B）：在平台熔断/权益闸门之后、委托入队之前 ----
-            # 只拦 BUY（SELL 放行，否则规则收紧会把裸仓锁死）；命中即拒单，拒绝审计走
-            # 下面统一 except 路径，与 mandate 同一套口径。
-            violation = await check_agent_rules(
+            await _buy_risk_gates(
                 repo,
+                account=account,
                 agent_id=cmd.agent_id,
-                side=side,
                 code=code,
                 price=price,
                 qty=cmd.qty,
-                market_price=quote.price,
-                limit_up=quote.limit_up,
-                position=position,
-                equity=snapshot.equity,
+                amount=amount,
+                quote=quote,
                 today=today,
+                now=now,
             )
-            if violation is not None:
-                raise Forbidden(
-                    violation.message,
-                    code=violation.code,
-                    detail=violation.to_detail(),
-                )
-            # 笔数按「已入队」算：当日 00:00 之后入库的委托，不分状态（拒单不入库故天然不计）
-            orders_today = await repo.count_orders_since(
-                account.id, combine_cn(today, time.min)
-            )
-            violations = check_mandate(
-                limits,
-                side=side,
-                code=code,
-                order_amount=amount,
-                positions=positions,
-                snapshot=snapshot,
-                day_start_equity=account.day_start_equity,
-                orders_today=orders_today,
-            )
-            if violations:
-                # 日亏损越权不只是拒单，还要置位熔断（§三「触及即熔断」）：
-                # 事件与拒单审计同一事务落库，agent 被 P0 叫醒时状态一致
-                if any(v.code == CODE_DAILY_LOSS for v in violations):
-                    await trip_daily_loss(
-                        repo,
-                        account=account,
-                        snapshot=snapshot,
-                        limits=limits,
-                        today=today,
-                        now=now,
-                        agent_id=cmd.agent_id,
-                        note="下单触发",
-                    )
-                first = violations[0]
-                raise Forbidden(
-                    first.message,
-                    code=first.code,
-                    detail={
-                        **first.to_detail(),
-                        "mandate": limits.to_payload(),
-                        "violations": [v.code for v in violations],
-                    },
-                )
 
         # ---- 入队 + 冻结（冻结按限价算，成交按实际价算） ----
         order = Order(
@@ -1224,7 +1222,14 @@ async def _reparent_protection_triggers(
     for trigger in await repo.list_triggers_by_parent_order(old_order.id):
         if trigger.status in _TERMINAL_TRIGGER_STATUSES:
             continue
-        shrunk_qty = min(trigger.qty, new_order.qty)
+        # 保护数量只放大到「原本就覆盖整张买单」的腿：用户显式设了更小保护量的
+        # 部分保护不因改单变相加大；已被上一次改单缩小的腿也会按当前旧单 qty
+        # 重新对齐（其 qty == old_order.qty 时继续跟随放大）。
+        if new_order.qty > old_order.qty and trigger.qty >= old_order.qty:
+            target_qty = new_order.qty
+        else:
+            target_qty = min(trigger.qty, new_order.qty)
+        shrunk_qty = target_qty
         shrunk_reserved = min(trigger.reserved_qty, shrunk_qty)
         fresh = dataclass_replace(
             trigger,
@@ -1318,7 +1323,7 @@ async def replace_order(
     ):
         raise NotFound(f"委托不存在: {order_id}", code="order.not_found")
     account = await repo.get_account(existing.account_id)
-    if account is None:
+    if account is None or account.archived:
         raise NotFound("账户不存在", code="account.not_found")
     assert account.id is not None
     actor_id = str(agent_id) if agent_id is not None else str(account.principal_id)
@@ -1488,58 +1493,29 @@ async def replace_order(
             )
 
         fresh_account = await repo.get_account_for_update(account.id)
-        if fresh_account is None:
+        if fresh_account is None or fresh_account.archived:
             raise NotFound("账户不存在", code="account.not_found")
         account = fresh_account
         assert account.id is not None
 
         position: Position | None = None
-        delta: Decimal | int
-        new_est_fee: Decimal
+        new_est_fee = Decimal("0.00")
         old_frozen_remaining: Decimal | int
+        new_remaining = qty - order.filled_qty
         if side is Side.BUY:
             new_amount = money(price_dec * qty)
             new_est_fee = calc_fee(Side.BUY, new_amount).total
-            delta = buy_replace_frozen_delta(
-                old_price=order.price,
-                old_qty=order.qty,
-                old_filled_qty=order.filled_qty,
-                old_est_fee=order.est_fee,
-                new_price=price_dec,
-                new_qty=qty,
-                new_est_fee=new_est_fee,
-            )
-            if delta > 0 and account.available_cash < delta:
-                raise Conflict(
-                    f"可用资金不足：改单需要额外冻结 {delta}（含预估费 {new_est_fee}），"
-                    f"可用 {account.available_cash}",
-                    code="risk.insufficient_cash",
-                    detail={
-                        "required": str(delta),
-                        "available": str(account.available_cash),
-                        "est_fee": str(new_est_fee),
-                        "frozen_delta": str(delta),
-                    },
-                )
             old_frozen_remaining = order.frozen_remaining()
         else:
-            new_est_fee = Decimal("0.00")
             position = await repo.get_position(account.id, code, for_update=True)
-            rule = lot_rule(code)
-            holding_total = position.qty_total if position is not None else 0
-            if qty < rule.min_lot and qty != holding_total:
-                raise InvalidArgument(
-                    "卖出数量不足最小申报单位（零股只能一次性全部卖出）",
-                    code="risk.bad_qty",
-                )
-            if rule.step > 1 and qty % rule.step != 0 and qty != holding_total:
-                raise InvalidArgument(
-                    f"卖出数量必须为 {rule.step} 股的整数倍（零股一次性卖出除外）",
-                    code="risk.bad_qty",
+            if position is None:
+                raise Conflict(
+                    f"持仓不存在：改卖单 {code} 时找不到持仓，不能改到无仓位的卖单",
+                    code="position.not_found",
+                    detail={"order_id": order.id, "code": code},
                 )
             old_remaining = order.remaining_qty
-            new_remaining = qty - order.filled_qty
-            sellable = position.sellable_qty if position is not None else 0
+            sellable = position.sellable_qty
             max_new_remaining = sellable + old_remaining
             if new_remaining > max_new_remaining:
                 raise Conflict(
@@ -1553,10 +1529,63 @@ async def replace_order(
                         "filled_qty": order.filled_qty,
                     },
                 )
-            delta = sell_replace_frozen_qty_delta(
-                old_qty=order.qty, old_filled_qty=order.filled_qty, new_qty=qty
-            )
+            # 申报单位只约束「本次新提交的剩余量」：旧单已成交部分不再申报。
+            # 放在可卖数量检查之后：超仓优先报 insufficient_position（更具体），
+            # 走到这里时 new_remaining 必然 <= position.qty_total。
+            if new_remaining > 0:
+                valid, reason_msg = validate_sell_qty(
+                    code, new_remaining, position.qty_total
+                )
+                if not valid:
+                    raise InvalidArgument(
+                        reason_msg or "申报数量不合法", code="risk.bad_qty"
+                    )
             old_frozen_remaining = old_remaining
+
+        # 冻结差额统一走纯函数分发（买=元、卖=股）；replace_delta 是唯一入口。
+        delta = replace_delta(
+            side,
+            old_price=order.price,
+            old_qty=order.qty,
+            old_filled_qty=order.filled_qty,
+            old_est_fee=order.est_fee,
+            new_price=price_dec,
+            new_qty=qty,
+            new_est_fee=new_est_fee,
+        )
+        if side is Side.BUY and delta > 0 and account.available_cash < delta:
+            raise Conflict(
+                f"可用资金不足：改单需要额外冻结 {delta}（含预估费 {new_est_fee}），"
+                f"可用 {account.available_cash}",
+                code="risk.insufficient_cash",
+                detail={
+                    "required": str(delta),
+                    "available": str(account.available_cash),
+                    "est_fee": str(new_est_fee),
+                    "frozen_delta": str(delta),
+                },
+            )
+
+        # ---- 平台授权/风控闸门：与 place_order 共用同一实现 ----
+        # 改单等价于「撤旧 + 新下一笔」：按新单口径（new_price × (new_qty −
+        # filled_qty)）过 mandate / 异常暂停 / 日亏损熔断 / 账户规则 / agent
+        # 自设规则 / 笔数。放在锁内、持久化之前，拒单时旧单与账务零副作用。
+        # 买单不再区分「加仓还是减仓」：减量/降价同样过闸，口径与 place_order
+        # 一致（design §7.8 已显式记录这一取舍）。
+        if side is Side.BUY:
+            await _buy_risk_gates(
+                repo,
+                account=account,
+                # 新单仍归属原委托的 agent：授权/日频按「这笔单是谁的」判。
+                agent_id=order.agent_id,
+                code=code,
+                price=price_dec,
+                qty=new_remaining,
+                amount=money(price_dec * new_remaining),
+                quote=quote,
+                today=today,
+                now=now,
+            )
 
         if order.filled_qty == qty:
             new_status = OrderStatus.FILLED
@@ -1576,6 +1605,8 @@ async def replace_order(
             est_fee=new_est_fee,
             status=new_status,
             reason=reason or order.reason,
+            # 幂等键随单走：改单后 replay 原 key 命中的是新单，不是已撤旧单。
+            idempotency_key=order.idempotency_key,
             submitted_at=now,
             origin="replace",
             parent_trigger_id=None,
@@ -1588,6 +1619,11 @@ async def replace_order(
 
         # ---- 从这里开始落库：任何异常整笔回滚 ----
         mutated = True
+        if order.idempotency_key is not None:
+            # 唯一约束先腾位：旧单清空并 flush，新单再写同一个 key。
+            order.idempotency_key = None
+            await repo.save_order(order)
+            await repo.flush()
         new_order = await repo.add_order(new_order)
         assert new_order.id is not None
         order.enter_terminal(OrderStatus.CANCELLED, at=now)
@@ -1644,6 +1680,36 @@ async def replace_order(
             },
         )
         await repo.commit()
+    except DomainError as exc:
+        if mutated or exc.code == "account.busy":
+            # 已开始持久化 / 内部锁竞争：整笔回滚，不提交半成品与拒单审计
+            # （account.busy 回滚半开事务，与 place_order 同口径）。
+            await repo.rollback()
+            raise
+        # 闸门拒绝：异常暂停/日亏损熔断的副作用已在同一事务里，需要提交；
+        # 同时补一条 rejected 审计，失败也可从审计页追溯。
+        await _audit(
+            repo,
+            action="replace_order",
+            result="rejected",
+            actor_id=actor_id,
+            subject_type="order",
+            subject_id=str(order_id),
+            detail={
+                "order_id": order_id,
+                "code": code,
+                "side": str(side),
+                "price": str(price_dec),
+                "qty": qty,
+                "filled_qty": existing.filled_qty,
+                "error": exc.code,
+                "message": exc.message,
+                "scope": scope_of(exc.code).value,
+                **(exc.detail or {}),
+            },
+        )
+        await repo.commit()
+        raise
     except BaseException:
         if mutated:
             await repo.rollback()
@@ -1705,12 +1771,15 @@ async def cancel_orders(
 ) -> ToolResult:
     """批量撤单（执行链 §7.2）：按账户/代码/方向撤在途委托。
 
-    - 单事务、账户 advisory 一次；只撤 `submitted|partial`，其它状态进 `skipped`
-      并带原因码（`order.already_filled` / `order.expired` / `order.state_changed`）；
-    - 单次最多处理 `CANCEL_ALL_MAX=200` 笔（按 id 升序），超出返回
+    - 单事务、账户 advisory 一次；查询窗口只取 `submitted|partial`（终态历史单不占
+      200 名额），窗口内并发转为终态的行进 `skipped` 并带原因码
+      （`order.already_filled` / `order.expired` / `order.state_changed`）；
+    - 单次最多处理 `CANCEL_ALL_MAX=200` 笔在途委托（按 id 升序），超出返回
       `partial=true` 与 `next_cursor`，再次调用传回 `cursor` 继续；
-    - `include_triggers=true` 先撤销匹配的活跃触发腿（OCO 两腿整组取消），再撤委托，
-      避免撤了子单保护又被保护联动立刻 re-arm；默认 false 不动保护单；
+    - `include_triggers=false`（默认）不碰保护单：保护触发腿保持有效，其子单
+      （`parent_trigger_id != NULL`）进 `skipped`（`order.trigger_child`），避免撤子单
+      触发 `on_child_terminal` 消耗保护重试预算；`true` 先撤销匹配的活跃触发腿
+      （OCO 两腿整组取消），再撤包括保护子单在内的在途委托；
     - 逐单发 `order_cancelled` 事件；整批落一条审计 `action="cancel_all"`。
     """
     now = now or now_cn()
@@ -1739,7 +1808,7 @@ async def cancel_orders(
         ):
             raise NotFound("账户不存在", code="account.not_found")
         account = await repo.get_account(account_id)
-        if account is None:
+        if account is None or account.archived:
             raise NotFound("账户不存在", code="account.not_found")
     else:
         account = await resolve_account(
@@ -1785,7 +1854,7 @@ async def cancel_orders(
         if not await repo.try_lock_account(account.id):
             raise Conflict("账户正在记账，请稍后重试", code="account.busy")
         locked = await repo.get_account_for_update(account.id)
-        if locked is None:
+        if locked is None or locked.archived:
             raise NotFound("账户不存在", code="account.not_found")
         account = locked
         assert account.id is not None
@@ -1807,7 +1876,8 @@ async def cancel_orders(
 
         rows = await repo.list_orders(
             account.id,
-            statuses=None,
+            # 只扫在途：历史上已成交/已撤/已废的委托不占单次 200 笔名额。
+            statuses=[OrderStatus.SUBMITTED, OrderStatus.PARTIAL],
             code=code_norm,
             side=side_enum,
             limit=CANCEL_ALL_MAX + 1,
@@ -1853,6 +1923,17 @@ async def cancel_orders(
                         "order_id": row.id,
                         "code": fresh.code,
                         "reason": "order.state_changed",
+                    }
+                )
+                continue
+            if not include_triggers and fresh.parent_trigger_id is not None:
+                # 保护子单由触发引擎管理：默认批量撤单不碰它，否则 on_child_terminal
+                # 会把腿退回 armed 并 retry_count+1，反复默认撤单可耗尽保护重试预算。
+                skipped.append(
+                    {
+                        "order_id": row.id,
+                        "code": fresh.code,
+                        "reason": "order.trigger_child",
                     }
                 )
                 continue
@@ -1913,6 +1994,11 @@ async def cancel_orders(
             },
         )
         await repo.commit()
+    except DomainError as exc:
+        if mutated or exc.code == "account.busy":
+            # 账户忙碌是内部锁竞争：回滚半开事务，与 place_order 同口径。
+            await repo.rollback()
+        raise
     except BaseException:
         if mutated:
             await repo.rollback()
