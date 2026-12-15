@@ -2,7 +2,7 @@
 title: 安全细则
 aliases: [Security, 安全]
 status: stable
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/reference, domain/shared, domain/security]
 code_anchor: [backend/app/shared/security]
 ---
@@ -89,3 +89,51 @@ code_anchor: [backend/app/shared/security]
 3. **数据当数据，不当指令**——外部字符串永远进不了执行链。
 4. **写操作必落审计，变更必留痕可回滚**。
 5. **比赛账户与个人账户隔离**，资金流转只有报名/奖金两条白名单。
+
+## 十、安全响应头与接口文档暴露（安全整改 D）
+
+### 10.1 安全响应头（VULN-09）
+
+应用层由 `backend/app/core/middleware.py::SecurityHeadersMiddleware` 统一注入。它是**纯 ASGI 中间件**（只改 `http.response.start` 的 headers，不缓冲 body，SSE / 流式响应原样透传），并且通过 `ArenaFastAPI.build_middleware_stack` 包在 Starlette `ServerErrorMiddleware` **之外**——未捕获异常的 500 由后者直接生成响应，普通 `add_middleware` 会漏掉这层。
+
+所有 HTTP 响应（2xx / 4xx / 500 / 流式 / 文件下载）都带：
+
+| 响应头 | 值 | 说明 |
+|---|---|---|
+| `X-Content-Type-Options` | `nosniff` | 禁止 MIME 嗅探 |
+| `X-Frame-Options` | `DENY` | 不允许被 iframe 嵌入（与 CSP `frame-ancestors 'none'` 双保险；后端不提供需要同源 iframe 的页面） |
+| `Referrer-Policy` | `no-referrer` | 不外泄来源 URL |
+| `Permissions-Policy` | `geolocation=(), microphone=(), camera=()` | 关闭不需要的浏览器能力 |
+| `X-XSS-Protection` | `0` | 现代推荐值：显式关闭旧版浏览器的 XSS 过滤器（其反射型内容泄露已被利用；现代浏览器已移除）。保留该头是为满足扫描基线并声明「关闭」 |
+| `Content-Security-Policy` | JSON API：`default-src 'none'; frame-ancestors 'none'`；文档页（`/docs`、`/redoc`、`/docs/oauth2-redirect`）：允许内联脚本与 `cdn.jsdelivr.net` 的页面 CSP（见 `middleware.py::CSP_DOCS`） | API 响应不加载任何资源；Swagger/Redoc HTML 需要内联初始化脚本和 CDN 资源，单独放行 |
+| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` | **只在 HTTPS 请求发送**：`request.url.scheme == "https"`，或 `TRUST_PROXY_HEADERS=true` 且 `X-Forwarded-Proto` 第一段为 `https`。HTTP 明文不发送 |
+| `Server` | 删除 | 中间件剔除响应里已有的 `Server` 头；`backend/run.py` 同时给 uvicorn 加 `--no-server-header`（uvicorn 的 `server: uvicorn` 在 ASGI 之外拼接，只能靠启动参数去掉）。nginx 侧另配 `server_tokens off`（见 `deployment.md`） |
+
+保留 `X-Trace-Id` 与 CORS 白名单行为不变（`CORS_ORIGINS` 默认仅 localhost，不放宽为 `*`）。前端静态资源若由 nginx 直接托管，静态页面的安全头与 CSP 在 nginx 配（`deployment.md` 二·补·2）。
+
+### 10.2 接口文档暴露开关（VULN-08）
+
+- 默认：`APP_ENV` 为 `dev` / `test` / `local` 时注册 `/docs`、`/redoc`、`/openapi.json`；其余环境（含未设置 `APP_ENV`）**不注册**（404）。
+- 配置项 `OPENAPI_ENABLED`（`Settings.openapi_enabled`，`bool | None`）：`None` = 按上述环境默认；`true` = 显式公开（**匿名可读**，部署方必须在反代/网络层限制访问）；`false` = 即使在 dev 也关闭。
+- 实现：`backend/app/core/openapi_security.py::openapi_paths(settings)` 传给 `FastAPI(docs_url=..., redoc_url=..., openapi_url=...)`；关闭时三者皆 `None`。
+
+### 10.3 OpenAPI 安全声明
+
+`app.openapi()` 生成规范后由 `core/openapi_security.py::apply_openapi_security` 按**每个 operation 实际挂载的鉴权依赖**补齐 `components.securitySchemes`、`operation.security` 与受保护操作的 401/403 响应（`ErrorEnvelope`）。声明与实际鉴权一致，不改变运行时行为：
+
+| securityScheme | 定义 | 对应运行时依赖 |
+|---|---|---|
+| `UserJwt` | `http` / `bearer` / `bearerFormat: JWT` | `require_user`；`require_agent` 的用户 JWT 分支（可带 `X-Arena-Agent` 选 agent）；`require_owner_identity` |
+| `AgentApiKey` | `apiKey` / `header` / `X-API-Key` | `require_agent` / `require_read_agent` / `require_agent_scope` 等的 agent apikey 分支 |
+| `AgentBearer` | `http` / `bearer` | 同上，`Authorization: Bearer <apikey>`（与 `X-API-Key` 等价） |
+| `OwnerKey` | `apiKey` / `header` / `X-ZT-Key` | `require_owner`、`require_owner_or_service`、`require_event_publisher`、`require_wakes_reader` |
+| `ServiceToken` | `apiKey` / `header` / `X-Arena-Service-Token` | `require_owner_or_service`、`require_event_publisher` |
+| `AdminSession` | `apiKey` / `cookie` / `admin_session` | `require_admin(...)`（管理后台 Cookie 会话） |
+| `AdminRequestHeader` | `apiKey` / `header` / `X-Admin-Request` | `require_csrf`：admin 写方法（POST/PUT/PATCH/DELETE）必须带 `X-Admin-Request: 1` |
+
+- 语义：同一 requirement 对象里的多个 scheme 是 **AND**（如写操作 admin 的 `{"AdminSession": [], "AdminRequestHeader": []}`）；数组里多个对象之间是 **OR**（如 `require_agent` → `UserJwt` 或 `AgentApiKey` 或 `AgentBearer`）。
+- `require_event_publisher`（`POST /api/v1/events`）**不接受用户 JWT**：声明为 `OwnerKey` / `ServiceToken` / agent apikey 三选一。`require_owner_identity`（人发消息入口）只声明 `UserJwt`（agent apikey 会 403）。
+- 公开操作显式 `security: []`，清单由 `backend/tests/test_security_headers_openapi.py::PUBLIC_OPERATIONS` 锁定（含 health、market 只读、auth register/login、pairing exchange、listener 分发、飞书回调，以及若干运维触发类操作——见下）。新增未分类路由会让测试变红。
+- **存量未鉴权的运维触发操作**（`POST /api/v1/system/schedule/run`、`POST /api/v1/system/pulse`、`POST /api/v1/system/expire-plans`、`POST /api/v1/trading/roll-t1`、`GET /api/v1/risk/kill-switch|protection`、`POST /api/v1/analysis/screen/query|explain` 等）按**当前真实鉴权**声明为 `security: []`；本片不改运行时鉴权，若要收紧需单独给路由挂 `require_owner_or_service` 等依赖（挂上后声明会自动跟着变）。
+- `dev/test/local` 且 `API_AUTH_REQUIRED=false` 时 `require_agent` 的匿名 dev 兜底是本地便利；非 dev 启动校验强制 `API_AUTH_REQUIRED=true`（`core/auth_config.py`），不影响上述生产语义。
+- MCP 的 `/mcp`、`/mcp/account` 是独立 ASGI 挂载（不在 OpenAPI 里），鉴权在传输层由 `McpAuthMiddleware` 处理。
