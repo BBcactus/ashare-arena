@@ -27,7 +27,12 @@ from app.shared.kernel.errors import Conflict
 from app.trading.application.binding import ArchiveAccount
 from app.trading.application.capital import AllocateCapital, EnsureUserCapital
 from app.trading.infrastructure.sql_repository import SqlTradingRepository
-from tests.test_trading_order_atomicity_db import _cleanup, _seed_account, _snapshot
+from tests.test_trading_order_atomicity_db import (
+    _cleanup,
+    _seed_account,
+    _snapshot,
+    _tighten_deadlock_timeout,
+)
 from tests.test_trading_place_order_lock_order_db import _wait_for_progress
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -95,7 +100,7 @@ async def _hold_pool_then_account(
 ) -> None:
     """资金流一侧：先池行、再账户行（与 Allocate/Withdraw 同序）。"""
     async with session_scope() as session:
-        await session.execute(text("set local deadlock_timeout = '100ms'"))
+        await _tighten_deadlock_timeout(session)
         await session.execute(text(_POOL_FOR_UPDATE), {"pid": principal_id})
         pool_locked.set()
         await pool_attempt.wait()
@@ -115,7 +120,7 @@ async def _archive_with_signal(
     errors: list[BaseException],
 ) -> None:
     async with session_scope() as session:
-        await session.execute(text("set local deadlock_timeout = '100ms'"))
+        await _tighten_deadlock_timeout(session)
         repo = _PoolAttemptRepo(session, pool_attempt)
         try:
             results.append(await ArchiveAccount(repo).archive(account_id=account_id))

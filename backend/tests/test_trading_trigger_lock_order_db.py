@@ -40,6 +40,7 @@ from tests.test_trading_order_atomicity_db import (
     _seed_account,
     _seed_position,
     _seed_security,
+    _tighten_deadlock_timeout,
 )
 from tests.test_trading_order_flow import FakeMarket, _book, _quote, _settings
 from tests.test_trading_place_order_lock_order_db import _wait_for_progress
@@ -123,7 +124,7 @@ async def _cancel_with_pause(
 ) -> None:
     """清算同序：advisory → 账户行 → 逐腿（id 降序）更新 trigger。"""
     async with session_scope() as session:
-        await session.execute(text("set local deadlock_timeout = '100ms'"))
+        await _tighten_deadlock_timeout(session)
         repo = _PauseAfterFirstTriggerLockRepo(session, reached, resume)
         try:
             assert await repo.try_lock_account(account_id)
@@ -146,7 +147,7 @@ async def _claim_one(
     @asynccontextmanager
     async def scope():
         async with session_scope() as session:
-            await session.execute(text("set local deadlock_timeout = '100ms'"))
+            await _tighten_deadlock_timeout(session)
             yield _SignalClaimRepo(session, claimed_id, locked)
 
     engine = TriggerEngine(scope, FakeMarket(_quote(), _book()), _settings())

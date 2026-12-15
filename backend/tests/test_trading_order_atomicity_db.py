@@ -67,6 +67,20 @@ TODAY = date(2026, 11, 19)
 FROZEN = Decimal("1005.01")
 
 
+async def _tighten_deadlock_timeout(session: AsyncSession) -> None:
+    """把死锁检测间隔压到 100ms，让 ABBA 场景在用例时限内报 40P01。
+
+    `deadlock_timeout` 是 SUSET 参数：用普通角色（如 `ashare_arena_app`）连库时
+    `SET` 会报 `permission denied to set parameter "deadlock_timeout"`。这里降级
+    ——Postgres 默认 1s 一样能检出死锁，只是等待更久，用例的 10s 时限仍然够。
+    """
+    try:
+        async with session.begin_nested():
+            await session.execute(text("set local deadlock_timeout = '100ms'"))
+    except DBAPIError:
+        pass
+
+
 async def _seed_security(code: str = CODE) -> bool:
     """确保 `securities` 有该代码；返回是否是本用例插入的（清理时只删自己插的）。"""
     async with session_scope() as session:
