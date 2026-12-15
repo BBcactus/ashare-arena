@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import functools
+import importlib.util
 import inspect
 import os
 import socket
@@ -794,6 +796,33 @@ def test_conditional_and_handler_auth_descriptions() -> None:
         assert "X-Admin-Request" in schema["paths"][path]["post"]["description"]
 
 
+def test_register_security_follows_registration_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """评审复评 P2：register 的 security 必须跟着 USER_REGISTRATION_OPEN 走。
+
+    开启（默认）：`OwnerKey` OR 匿名 `{}`；关闭：运行时要求 owner key，声明里
+    不能残留匿名分支（否则扫描器/客户端会以为关门后仍可匿名注册）。
+    """
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(settings, "user_registration_open", True)
+            app.openapi_schema = None
+            open_op = app.openapi()["paths"]["/api/v1/auth/register"]["post"]
+            assert open_op["security"] == [{"OwnerKey": []}, {}]
+            assert "匿名可自助注册" in open_op["description"]
+        with monkeypatch.context() as patch:
+            patch.setattr(settings, "user_registration_open", False)
+            app.openapi_schema = None
+            closed_op = app.openapi()["paths"]["/api/v1/auth/register"]["post"]
+            assert closed_op["security"] == [{"OwnerKey": []}]
+            assert {} not in closed_op["security"]
+            assert "匿名不可注册" in closed_op["description"]
+    finally:
+        app.openapi_schema = None
+        app.openapi()
+
+
 def test_openapi_schema_does_not_alias_module_constants() -> None:
     from app.core.openapi_security import ERROR_ENVELOPE_SCHEMA, SECURITY_SCHEMES
 
@@ -864,19 +893,84 @@ _DIRECT_AUTH_CALL_NAMES = {
 }
 
 
+def _auth_alias_map(
+    nodes: list[ast.stmt], aliases: dict[str, str] | None = None
+) -> dict[str, str]:
+    """从 import / 简单赋值里收「本地名 → 原始 require_* 名」的别名映射。
+
+    守卫只看调用名会被 `from ... import require_owner as _guard` 绕过（评审复评
+    P3）；这里把 import 别名与 `guard = require_owner` 之类的简单赋值别名还原回
+    原始函数名。固定点迭代处理 `a = require_x; b = a` 这类链。
+    """
+    result = dict(aliases or {})
+    changed = True
+    while changed:
+        changed = False
+        for node in nodes:
+            pairs: list[tuple[str, str]] = []
+            if isinstance(node, ast.ImportFrom):
+                pairs = [
+                    (alias.asname or alias.name, alias.name)
+                    for alias in node.names
+                    if alias.name in _DIRECT_AUTH_CALL_NAMES
+                ]
+            elif (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                target = node.targets[0].id
+                value = node.value
+                if isinstance(value, ast.Attribute) and value.attr in _DIRECT_AUTH_CALL_NAMES:
+                    pairs = [(target, value.attr)]
+                elif isinstance(value, ast.Name) and result.get(value.id):
+                    pairs = [(target, result[value.id])]
+            for local, original in pairs:
+                if result.get(local) != original:
+                    result[local] = original
+                    changed = True
+    return result
+
+
+@functools.cache
+def _module_auth_aliases(filename: str) -> dict[str, str]:
+    """模块顶层（含 `from ... import require_x as y`）的别名映射；按文件缓存。"""
+    try:
+        tree = ast.parse(Path(filename).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return {}
+    return _auth_alias_map([node for node in tree.body if isinstance(node, ast.stmt)])
+
+
 def _direct_auth_calls(endpoint: Any) -> set[str]:
     try:
         source = textwrap.dedent(inspect.getsource(endpoint))
     except (OSError, TypeError):
         return set()
     tree = ast.parse(source)
+    filename = getattr(getattr(endpoint, "__code__", None), "co_filename", "")
+    aliases = _module_auth_aliases(filename) if filename else {}
+    aliases = _auth_alias_map(
+        [node for node in ast.walk(tree) if isinstance(node, ast.stmt)], aliases
+    )
     found: set[str] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
-        if isinstance(func, ast.Name) and func.id in _DIRECT_AUTH_CALL_NAMES:
-            found.add(func.id)
+        if isinstance(func, ast.Name):
+            if func.id == "getattr":
+                # 保守兜底：`getattr(deps, "require_owner")` 这种动态取函数也算直调。
+                for arg in node.args[1:]:
+                    if (
+                        isinstance(arg, ast.Constant)
+                        and arg.value in _DIRECT_AUTH_CALL_NAMES
+                    ):
+                        found.add(arg.value)
+                continue
+            name = aliases.get(func.id, func.id)
+            if name in _DIRECT_AUTH_CALL_NAMES:
+                found.add(name)
         elif isinstance(func, ast.Attribute) and func.attr in _DIRECT_AUTH_CALL_NAMES:
             found.add(func.attr)
     return found
@@ -903,6 +997,56 @@ def test_route_handlers_do_not_bypass_dependency_auth() -> None:
         assert schema["paths"][path][method.lower()]["security"]
 
 
+def test_route_handler_guard_resolves_aliases(tmp_path: Path) -> None:
+    """守卫不能被别名绕过（评审复评 P3）：import 别名 / 本地赋值别名 /
+    `getattr(deps, "require_owner")` 都要还原成原始 `require_*`；直调仍是正对照。"""
+    module_path = tmp_path / "aliased_endpoint_probe.py"
+    module_path.write_text(
+        textwrap.dedent(
+            """
+            from app.identity.api.deps import require_owner as _owner_guard, require_user
+
+            guard = _owner_guard
+
+            def via_import_alias(request):
+                return _owner_guard(request)
+
+            def via_assignment_alias(request):
+                return guard(request)
+
+            def via_getattr(request):
+                import app.identity.api.deps as deps
+                return getattr(deps, "require_user")(request)
+
+            def via_chained_alias(request):
+                second = guard
+                return second(request)
+
+            def via_direct(request):
+                return require_user(request)
+
+            def plain(request):
+                return None
+            """
+        ),
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("aliased_endpoint_probe", module_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["aliased_endpoint_probe"] = module
+    spec.loader.exec_module(module)
+    try:
+        assert _direct_auth_calls(module.via_import_alias) == {"require_owner"}
+        assert _direct_auth_calls(module.via_assignment_alias) == {"require_owner"}
+        assert _direct_auth_calls(module.via_getattr) == {"require_user"}
+        assert _direct_auth_calls(module.via_chained_alias) == {"require_owner"}
+        assert _direct_auth_calls(module.via_direct) == {"require_user"}
+        assert _direct_auth_calls(module.plain) == set()
+    finally:
+        sys.modules.pop("aliased_endpoint_probe", None)
+
+
 async def test_require_owner_when_registration_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     from starlette.requests import Request
 
@@ -920,11 +1064,13 @@ async def test_require_owner_when_registration_closed(monkeypatch: pytest.Monkey
             }
         )
 
+    # 先放一个真 owner key：否则 `ZT_OWNER_KEY` 为空时 dev 兜底会让「开启后无凭证
+    # 也不抛」恒真，测不出「开启时不做鉴权」这条语义（评审复评）。
+    monkeypatch.setattr(settings, "zt_owner_key", "k" * 32)
     monkeypatch.setattr(settings, "user_registration_open", True)
     assert await require_owner_when_registration_closed(_request()) is None
 
     monkeypatch.setattr(settings, "user_registration_open", False)
-    monkeypatch.setattr(settings, "zt_owner_key", "k" * 32)
     with pytest.raises(Forbidden):
         await require_owner_when_registration_closed(_request())
     assert (

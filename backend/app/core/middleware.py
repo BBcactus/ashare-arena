@@ -79,10 +79,11 @@ _OVERRIDDEN_HEADERS: frozenset[bytes] = frozenset(
 def forwarded_proto(scope: Scope) -> str | None:
     """取 `X-Forwarded-Proto` 最后一个值、再取逗号分隔的最后一段（最右）。
 
-    与 uvicorn `ProxyHeadersMiddleware` 的「重复头后者覆盖前者」一致，也符合
-    `X-Forwarded-*` 链惯例：最右侧是最近一层可信代理追加的值，左侧可被客户端
-    伪造。取最右值意味着客户端自带 `X-Forwarded-Proto: https` 会被反代追加的
-    `, http` 覆盖为 http（不打 HSTS），反过来 `, https` 才会被信任。
+    重复同名头取最后一个，与 uvicorn `ProxyHeadersMiddleware` 的「后者覆盖前者」
+    一致；逗号多值链再取最右段是**应用层额外**的规则——uvicorn 对整值不等于
+    `http/https/ws/wss` 的头直接忽略。方向上应用层比取最左段保守：最右是最近一层
+    可信代理追加的值，左侧可被客户端自带头伪造（客户端自带 `X-Forwarded-Proto:
+    https` 会被反代追加的 `, http` 覆盖为 http，不打 HSTS；反过来 `, https` 才信）。
     """
     last: str | None = None
     for name, value in scope.get("headers") or []:

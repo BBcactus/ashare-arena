@@ -147,10 +147,6 @@ ERROR_ENVELOPE_SCHEMA: dict[str, Any] = {
 
 #: 公开操作里「有鉴权但不在传输层 scheme 里」的说明（追加到 operation.description）。
 _OPERATION_AUTH_NOTES: dict[tuple[str, str], str] = {
-    ("POST", "/api/v1/auth/register"): (
-        "鉴权条件：USER_REGISTRATION_OPEN=true（默认）时公开可自助注册；关闭后仅 "
-        "owner key（X-ZT-Key）可调用（security 声明为 OwnerKey OR 匿名）。"
-    ),
     ("POST", "/api/v1/admin/auth/login"): "写请求需带 X-Admin-Request: 1（CSRF 闸）。",
     ("POST", "/api/v1/admin/auth/logout"): "写请求需带 X-Admin-Request: 1（CSRF 闸）。",
     ("POST", "/api/v1/channels/feishu/events"): (
@@ -158,6 +154,25 @@ _OPERATION_AUTH_NOTES: dict[tuple[str, str], str] = {
         "完成，不携带 Bearer/apikey，故未声明传输层 security scheme。"
     ),
 }
+
+
+def operation_auth_note(key: tuple[str, str]) -> str | None:
+    """operation.description 追加的鉴权说明；`/auth/register` 的文案跟随配置。
+
+    说明必须与实际生成的 `security` 一致：注册开启时声明含匿名 `{}`，关闭时只有
+    `OwnerKey`——写死一句「OwnerKey OR 匿名」在关门后就是错的（评审复评 P2）。
+    """
+    if key == ("POST", "/api/v1/auth/register"):
+        if settings.user_registration_open:
+            return (
+                "鉴权条件：USER_REGISTRATION_OPEN=true（当前配置）时匿名可自助注册，"
+                "owner key（X-ZT-Key）亦可；关闭注册后仅 owner key 可调用。"
+            )
+        return (
+            "鉴权条件：USER_REGISTRATION_OPEN=false（当前配置）：仅 owner key"
+            "（X-ZT-Key）可调用，匿名不可注册（security 只声明 OwnerKey，无匿名分支）。"
+        )
+    return _OPERATION_AUTH_NOTES.get(key)
 
 
 def openapi_paths(config: Settings) -> dict[str, str | None]:
@@ -190,8 +205,11 @@ def security_requirements(
     if "admin" in kinds:
         return _admin_requirements(method)
     if "owner_when_closed" in kinds:
-        # 条件鉴权：owner key 可用；自助注册开启（默认）时匿名也可用（{} = 匿名）
-        return [{"OwnerKey": []}, {}]
+        # 条件鉴权（/auth/register）：运行时关闭自助注册后要求 owner key，声明必须
+        # 跟着配置走——开启时 `{}`（匿名）可用且 owner key 亦可；关闭时只剩 OwnerKey。
+        if settings.user_registration_open:
+            return [{"OwnerKey": []}, {}]
+        return [{"OwnerKey": []}]
     if kinds == {"csrf"}:
         return _or("AdminRequestHeader") if method in UNSAFE_METHODS else []
     if "owner_identity" in kinds or "user" in kinds:
@@ -306,7 +324,7 @@ def apply_openapi_security(app: Any, schema: dict[str, Any]) -> None:
                 )
             requirements = security_requirements(route_auth[key], method)
             operation["security"] = requirements
-            note = _OPERATION_AUTH_NOTES.get((method.upper(), path))
+            note = operation_auth_note((method.upper(), path))
             if note:
                 description = operation.get("description") or ""
                 if note not in description:

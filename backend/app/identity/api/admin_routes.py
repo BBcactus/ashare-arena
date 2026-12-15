@@ -20,6 +20,7 @@ from app.identity.application.admin_auth import (
 )
 from app.identity.domain.admin import AdminPrincipal, AdminSession, AdminUser
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
+from app.shared.audit.context import client_ip as audit_client_ip
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
@@ -48,7 +49,16 @@ class ChangePasswordBody(BaseModel):
 
 
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    """管理员登录/审计用的客户端 IP：与 `shared.audit.context.client_ip` 同一口径。
+
+    反代之后 `request.client` 是代理地址，直接取会让登录 IP 锁定与审计塌缩成
+    全平台一个 IP（评审复评 P3）；所以只在 `TRUST_PROXY_HEADERS=true` 时读
+    `X-Forwarded-For`，其余情况退回 TCP 对端。限流等其它按 IP 记账的代码也应
+    复用这个 helper。
+    """
+    return audit_client_ip(
+        request, trust_proxy_headers=settings.trust_proxy_headers
+    )
 
 
 def _user_payload(user: AdminUser) -> dict:
