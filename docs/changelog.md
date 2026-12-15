@@ -23,7 +23,7 @@ code_anchor: []
 - **P3 批量 `room.mention` 半批提交**：`AppendRoomAgentReply.execute` 默认 `commit=False`，`CreateRoomMention` 显式传 `commit=False`，房间消息 + 整批 mention 由路由一次 `session.commit()`；新增测试断言一条回复 @ 两人时两条事件都是 `commit=False`。修复前同一测试 3 failed / 11 passed（commit 全为 True）。
 - **先红后绿（一次性库 + ASGITransport 真链路）**：新测试文件对上一 PR head `741cfb70`（一次性库 `ashare_arena_fixdeliv3_f66b003e`）**6 failed / 14 passed**——公共 subject 无 `agent_id`（3 种）、跨租户房间注入、同 owner / 跨 owner 任务伪造全部先红；修复后 **20 passed**。`test_room_mention.py` 对同一 head **3 failed / 11 passed**，修复后 **14 passed**（含新增批量用例）。
 - **未做 / 已登记（P3，不阻塞本片）**：① `/agent/tasks` 读取/回执接口 404/403 枚举；② `subscription.py` 与 `watchlist.py` 两处直接 `store.append` 绕过 `PublishEvent`；③ 归档房间读侧仍可见、投递侧拒绝的口径差；④ `room.mention` 社交配额并发竞态（无 advisory lock）。四条都写进 `docs/event-catalog.md`「本片未收口的边界」，`docs/security.md` 事件写通道段同步引用。
-- **门禁**：PENDING。
+- **门禁**（合入最新 `origin/develop` `6ca65f04` 后测；一次性库 `ashare_arena_fixdeliv3_f66b003e`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量）：全量 `pytest -q` → **7317 passed / 71 skipped / 0 failed（616.25s，exit 0）**；`ruff check app tests` 0；`mypy app` **534 errors / 119 files**，与 `6ca65f04` 基线按「文件 + 错误消息」逐行 diff **新增 0 / 修复 0**；`check_docs.py` 0 error / 0 warning；`check-layering.py` **0 新增 / 4 存量**；`check-migration.py` **140 个迁移 / 0 新增 / 1 存量 + 单头**；`alembic check` 无漂移；`check_changelog_monotonic` 598 → 600 段（新增 2 段：本片与上游 W7b，旧段一段不少）；`check_listener_version_bump --base origin/develop` 未改 listener 包。跑完 `DROP DATABASE … WITH (FORCE)`。
 
 ### ✅ 已落地：事件投递授权——agent 不能跨租户投递 `agent.task_assigned` / `agent.self_trigger`（审计 P1，2026-12-15）
 
