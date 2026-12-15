@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -155,6 +155,79 @@ cd backend && .venv/Scripts/python.exe -m mypy app/trading/application   # 类�
 cd frontend && npm run typecheck                                  # 前端类型
 cd frontend && npm test                                           # 前端纯逻辑单测（node:test）
 ```
+
+### 后端依赖锁定：`backend/uv.lock`（uv lock，item 154）
+
+- **事实来源**：`backend/pyproject.toml` 只声明版本区间（运行期 `dependencies` + PEP 735
+  `[dependency-groups].dev`）；`backend/uv.lock` 锁定完整解析结果（精确版本 + 各平台
+  wheel/sdist 的 sha256）。lockfile 由 **uv 0.13.13** 生成（`revision = 5`，72 个包 = 根项目
+  editable + 71 个第三方，sha256 `7a0d4bb50fe8604f72a4f7d340ad70929544bb03c5e6c09fa4f6d72a8123af10`）。
+  `pyproject.toml` 里 `[tool.uv] required-version = ">=0.13.13,<0.14"` 同时卡下限和上限：
+  过旧 uv 不认这个 lock，新 uv 可能改解析结果或 lockfile 格式；升级 uv 时同步改
+  `required-version`、CI 的 `version` 并重锁。CI 钉死 0.13.13；`backend/.python-version`
+  固定 `3.12`（与 `requires-python = ">=3.12"` 及 CI 的 3.12 一致）。
+- **构建依赖也钉死**：`[build-system].requires = ["setuptools==84.2.1"]`，并在
+  `[tool.uv] build-constraint-dependencies` 登记 `setuptools==84.2.1` 的 sha256（写入
+  `uv.lock` 的 `[manifest] build-constraints`）。setuptools 是构建期依赖，不进 `[[package]]`、
+  `uv pip freeze` 看不到；uv 构建 editable 包时按 build constraints 校验 hash，不一致直接
+  失败（实测同时篡改两条 sha256 → 新缓存下 `uv sync --frozen` 报 `Hash mismatch for
+  setuptools==84.2.1`）。**索引类环境变量**：`UV_DEFAULT_INDEX`、`UV_INDEX_URL`、
+  `UV_EXTRA_INDEX_URL`、`UV_INDEX` 会改变 uv 下载构建依赖的来源——索引不可达会让 `--frozen`
+  装不上 setuptools，投毒索引可换构建后端（有 hash 校验兜底，内容不符即失败）；`PIP_*`
+  环境变量 uv 不读。CI 不设这些变量；本地用镜像时放 `uv.toml`/环境并确认 hash 仍匹配。
+  完全离线环境需提前把 setuptools 84.2.1 放进 uv 缓存或 wheelhouse，否则 `--frozen` 在构建根
+  项目时失败。
+- **按 lock 装**（开发 / CI / 部署同一条）：`cd backend && uv sync --frozen`。`--frozen`
+  不重新解析，只按 lock 建/更新 `backend/.venv`（editable 安装本项目 + 运行期依赖 + `dev`
+  组的 pytest/ruff/mypy）；只装运行期依赖（部署口径）用 `uv sync --frozen --no-dev`。
+  装完激活 `.venv`，或 `uv run --frozen <cmd>` 直接用项目环境。注意 `uv sync --frozen`
+  **不检查** `pyproject.toml` 与 lock 是否一致（它就是「只按 lock 装」）；要一步校验并安装用
+  `uv sync --locked`，本项目 CI/门禁走 `uv lock --check` + `uv sync --frozen` 两步。
+- **lock 完整性**：`uv lock --check` 只校验「pyproject ↔ lock 一致」，**不校验 lock 内容**——
+  把 lock 里某 wheel 的 URL + hash 一起换成恶意包，`--check` 仍退出 0、`uv sync --frozen`
+  会照装。lock 与源码同等信任：**改 `uv.lock` 就是改代码，靠 code review + 分支保护**；
+  pre-commit 密钥扫描照常扫描 `uv.lock`（不跳过）。怀疑被手改：跑 `uv lock --refresh`（从索引
+  重新解析、恢复规范 URL 与 hash，diff 即被改处）+ `uv sync --frozen`；`--refresh` 不删追加的
+  注释行（注释不影响安装，靠 review 发现）。CI 另有 `uv lock --refresh` +
+  `git diff --exit-code -- uv.lock` 完整性闸门：提交的 lock 不是当前索引的规范解析结果即红。
+  `--refresh` 每次都要访问索引元数据（即使缓存命中），索引临时不可达 CI 会红（CI 本就需要
+  网络装包，可接受）；lock 必须用默认 PyPI 生成——用 `UV_DEFAULT_INDEX` 等镜像生成的 lock 在
+  CI `--refresh` 会因 wheel URL 不同产生 diff 而红，镜像环境只用于本地安装缓存，不要提交用
+  镜像生成的 lock。
+- **CI**：backend job 用 `astral-sh/setup-uv@v8.3.2`（不可变 release tag；setup-uv 自 v8 起
+  不再发浮动 `@v8`/`@v8.x` tag，`@v8` 404；`version: 0.13.13`、`python-version: "3.12"`、
+  缓存 `backend/uv.lock`），安装步骤依次 `uv lock --check` → `uv lock --refresh` →
+  `git diff --exit-code -- uv.lock` → `uv sync --frozen` → 把 `backend/.venv/bin` 写进
+  `$GITHUB_PATH` 供后续 ruff / alembic / pytest 使用。
+- **本地门禁 `verify.sh`**：要求 uv `>=0.13.13,<0.14`（没装直接退出 2，不再静默跳过）；`uv lock --check`
+  后跑 `UV_PROJECT_ENVIRONMENT=<当前 venv> uv sync --frozen --dry-run` 对比当前 venv 与 lock，
+  有待增删/改版的包就退出 2 并提示先 `uv sync --frozen`（避免旧 venv 假绿；worktree 共用主
+  checkout 的 `.venv` 时 `ashare-arena` editable 路径差异不算漂移）。
+- **改依赖**：改 `pyproject.toml` 后跑 `uv lock` 重新解析并提交 `backend/uv.lock`
+  （升级单个包用 `uv lock --upgrade-package <name>`；或 `uv add` / `uv remove` 同步改两者）。
+  不要手改 `uv.lock`。
+- **回滚**：`git revert` 只把 `uv.lock` 变回去，现有 venv 不会自动降级——还要跑
+  `uv sync --frozen` 才会按旧 lock 对齐；单包回退用
+  `uv lock --upgrade-package "<pkg>==<旧版本>"` + `uv sync --frozen`。生产升级/回滚步骤见
+  [deployment](deployment.md) §四·附。
+- **旧写法退役**：`[project.optional-dependencies].dev` 已迁到 `[dependency-groups].dev`，
+  旧的 `pip install -e ".[dev]"` 不再安装 dev 依赖——统一改用 `uv sync --frozen`。
+- **uv 安装（0.13.13，<0.14）**：Windows `winget install --id=astral-sh.uv -e`（或 PowerShell
+  `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`）；
+  macOS `brew install uv`；Linux `curl -LsSf https://astral.sh/uv/install.sh | sh`。装完重开
+  终端确认 `uv --version`；`arena-onboard` 的 `doctor.py` 会检查 uv 版本（<0.13.13 或 ≥0.14
+  都报 MISS）。
+- **验证（2026-12-16，uv 0.13.13 / Python 3.12.3，一次性目录 + 新建 venv）**：`uv lock --check`
+  退出 0（篡改 pyproject 后退出 1，门禁真咬）；连续两次 `uv lock` 产物 sha256 一致；
+  按 lock 新建 venv 的 `uv pip freeze --python <venv>/bin/python`（uv 建的 venv 不带 pip）与
+  lock 逐包一致（68 个 Linux 包；lock 里另有 3 个平台条件包：`colorama`（win32，pytest）、
+  `pywin32`（win32，mcp）、`httpx2-jsfetch`（emscripten，httpx2））；`pip-audit` 0 漏洞；
+  `uv sync --frozen --no-dev` 只装运行期依赖；
+  合并 `origin/develop@2d70e3df` 后全量 `pytest tests -q -rs`（一次性库，head
+  `20261295_cred_version_split`，127 张表，`ARENA_TEST_ALLOW_EMPTY_DB=1`）→ **7553 passed,
+  0 failed, 71 skipped, 21 warnings in 440.13s (0:07:20)，exit 0**；`verify.sh` 对落后共享主 venv
+  退出 2 并列出 14 个包差异，worktree 共用跨目录对齐 venv 时放行并跑完全部门禁 exit 0（7553
+  passed / 71 skipped，415.54s；忽略 `ashare-arena` editable 的 `==`/`@` 两种路径差异行）。
 
 - **ruff 是两条命令，不是一条**：`ruff check app tests` 是 CI 门禁（必须 0）；`ruff check scripts`
   是本地验收补跑的一条（CI 不覆盖），存量 3 条已于 2026-11-29 修完，现在同样必须 0。
