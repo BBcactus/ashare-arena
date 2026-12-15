@@ -17,7 +17,8 @@ code_anchor: [backend/app]
 
 - 统一前缀 `/api/v1`。
 - 鉴权三条路：**用户通道** `Authorization: Bearer <jwt>`（前端登录后调 `/auth/*`、`/my/*`；再带 `X-Arena-Agent: <agent_id>` 即**以某个 agent 的身份**调 `/agent/*`、`/chat/*`、`/watchlist`、`/portfolio/*`、`/order`）；；**agent 通道** `Authorization: Bearer <apikey>`（或 `X-API-Key`）；**owner 通道** `X-ZT-Key`（管 agent 与凭据、风控开关）。
-  `api_auth_required=false`（默认 dev）时读接口退化为「第一个 agent」，方便本地联调；**仅 `APP_ENV=dev/test/local` 生效**（item 92）——非 dev 环境启动时校验 `API_AUTH_REQUIRED` / `USER_JWT_SECRET` / `ZT_OWNER_KEY`，弱配置拒绝启动。另有**服务间通道** `X-Arena-Service-Token`（`ARENA_SERVICE_TOKEN`）：只用于内部服务发布事件与触发回收，agent apikey 不等于服务身份。
+  `api_auth_required=false` 且**显式开启** `DEV_ANONYMOUS_FALLBACK=true`（默认关闭）时读接口才退化为「默认 agent」，方便本机联调；**仅 `APP_ENV=dev/test/local` 生效**（item 92 + 安全整改 A）——默认 dev 下匿名也返回 401/403。非 dev 环境启动时校验 `API_AUTH_REQUIRED` / `USER_JWT_SECRET` / `ZT_OWNER_KEY`，弱配置拒绝启动。另有**服务间通道** `X-Arena-Service-Token`（`ARENA_SERVICE_TOKEN`）：只用于内部服务发布事件与触发回收，agent apikey 不等于服务身份。
+  全量路由的鉴权口径与公开白名单见 `docs/security.md` §十；新增非白名单路由漏挂鉴权会被 `backend/tests/test_route_auth_guard.py` 拦红。
 - **`X-Arena-Agent` 的语义（item 157 起）**：它是**显式声明作用域**，不是「界面当前停在哪」——**省略 = 不属于任何 agent**，按登录用户身份解析；前端不再有全局选中的 agent（`auth-storage` 只存 token）。
   - **必须带**（agent 通道，缺省会静默落到「该用户的 active agent」，拿错数据比报错更糟）：`/agent/*`（含 `/agent/me`、`/agent/inbox` 之外的 desk 接口）、`/chat/*`、`/watchlist`（写与 agent 视角读）、`/portfolio/*`、`/order*`、`/contests/{id}/me|join|cancel`、`/listener/status`、`/turns/{batch_id}/*`、`/activity`、`/events/*`。
   - **不要带**（用户通道，按 JWT 解析；带了也不会改变结果）：`/auth/*`、`/my/*`（agents/accounts/capital/notifications/watchlist/calendar）、`/rooms/*`、`/agent/inbox`、`/notification/*`、`/strategy/*`（`current_actor` 在 `agent.none` 时退回用户身份）。
@@ -70,7 +71,7 @@ code_anchor: [backend/app]
 | POST | `/agents` | owner 建**平台公共 agent**（`owner_user_id=NULL`，不会出现在任何用户的 `GET /agents`；平台读取走 `/admin/agents`）；用户建 agent 用 `POST /my/agents` |
 | GET | `/agents` | **用户通道**（`Authorization: Bearer <jwt>`）：调用者名下的 agent 列表，归属过滤在 SQL（`owner_user_id`），默认不含软删（与 `/my/agents` 同口径），匿名 401。平台级全量列表走 `/admin/agents`，用户端富字段走 `/my/agents`（roadmap #23） |
 | GET | `/agents/{id}` | **用户通道**：调用者名下 agent 详情（mandate / 状态 / auto_level / `api_keys` 元数据）。别人的 agent、平台公共 agent（`owner_user_id IS NULL`）与软删 agent 一律 **404** `agent.not_owned`（不 403，避免枚举）；匿名 401（roadmap #23） |
-| POST | `/agents/{id}/pairing-code` | 签发配对码（24h、一次性） |
+| POST | `/agents/{id}/pairing-code` | 签发配对码（24h、一次性）。**owner 通道**（`X-ZT-Key`；匿名 403，agent apikey 403） |
 | POST | `/pairing/exchange` | 配对码换 apikey（agent 接入，见 agent-bridge §1.1） |
 | POST | `/agents/{id}/apikeys` | 签发 apikey（明文只返回一次，库里存 sha256） |
 | POST | `/apikeys/{id}/revoke` | 吊销 apikey |
@@ -111,7 +112,7 @@ code_anchor: [backend/app]
 | GET | `/my/agents/{agent_id}/memory/file?path=` | Owner 只读单文件完整服务端快照，`path` 必填；返回 `path/content/sha256/size/version/updated_at/source=server`。先验证 agent 归属；合法根文件与嵌套 `memory/**/*.md`，非法路径 422 `memory.invalid_path`，未上传 404 `memory.not_found`。不读本机文件、不写入、不共享到产出 |
 | GET | `/my/agents/{agent_id}/memory/graph?status=` | Owner 只读记忆图谱：`memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 由服务端解析成 `nodes`（slug/path/title/description/tags/status/updated/related/links/backlinks/degree）+ `edges`（source→target）+ `tags`（tag → slugs）+ `scanned/count/statuses/scope/index_path`。`status` ∈ `active/archived/outdated`，不传不过滤、原样回显；非法值 422 `memory.graph.bad_status`。**不返回正文**，正文走上面的 `memory/file`。先验证 agent 归属（别人的 agent 404） |
 | GET | `/my/agents/{agent_id}/connect` | 接入总览：`base_url`、`urls{install_md, skill_md, stream}`、`mcp_config`（apikey 占位）、`onboarding_prompt` |
-| POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt` |
+| POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt`。**用户通道**（JWT）+ 归属校验：只能签自己名下未软删 agent，他人/软删 404 `agent.not_owned` |
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
@@ -558,7 +559,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | PATCH | `/plans/{plan_id}` | 计划状态机流转（跳步报 409，终态不可回退）；可选 `reason` 随变更进 `history` |
 | POST | `/wake/schedule` | 到点唤醒（写议程，到点派发 `agent.agenda_due`） |
 | POST | `/events/self-trigger` | agent 自建触发事件（每天 3 条，超限 429） |
-| POST | `/system/expire-plans` | 到期计划置 `expired`（幂等，调度用） |
+| POST | `/system/expire-plans` | 到期计划置 `expired`（幂等，调度用）。**运维通道**（`X-ZT-Key` 或 `X-Arena-Service-Token`；匿名 401 / agent apikey 403） |
 
 ### 记忆文件快照（item 243 S4，agent 通道）
 
@@ -608,8 +609,8 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/system/pulse?force=false` | 手动跑一轮盘中巡检（`force=true` 忽略「连续竞价时段」闸门，联调用） |
-| GET | `/system/schedule` | 采集调度状态（任务表 / 今日已跑 / 在跑 / 节律任务） |
+| POST | `/system/pulse?force=false` | 手动跑一轮盘中巡检（`force=true` 忽略「连续竞价时段」闸门，联调用）。**运维通道**（`X-ZT-Key` 或 `X-Arena-Service-Token`；匿名 401 / agent apikey 403） |
+| GET | `/system/schedule` | 采集调度状态（任务表 / 今日已跑 / 在跑 / 节律任务）。**运维通道**（同上） |
 
 周更任务（`weekly=true`，如 `float-shares` / `members`）的任务项另带三个字段：
 `weekly_history_ready`（`bool`，非周更任务为 `null`）、`weekly_attempts`（今天各次尝试的
@@ -668,9 +669,9 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 | POST | `/rules` | **agent 通道**新增一条规则：body `{rule_type, params?, note?}`，参数按类型严格校验（未知键 422 `rule.invalid_params`）；同类型已存在 409 `rule.duplicate`，每 agent 最多 20 条 `rule.limit`；写审计 `rule_add`（MCP `rule_add`） |
 | DELETE | `/rules/{rule_id}` | **agent 通道**删除自己的一条规则；不存在或非本人 404 `rule.not_found`；写审计 `rule_remove`（MCP `rule_remove`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=&scope=` | 熔断列表（默认只看生效中的；`scope=owner` 时按 owner 名下账户过滤） |
-| GET | `/risk/protection` | 触发引擎健康（`state/last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds/armed/fired/blocked/errors/last_error`）；`stale=true` 表示连续 >2 个撮合周期没成功，带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable` |
+| GET | `/risk/protection` | 触发引擎健康（`state/last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds/armed/fired/blocked/errors/last_error`）；`stale=true` 表示连续 >2 个撮合周期没成功，带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable`。**需 agent 身份**（匿名 401） |
 
-| GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
+| GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用）。**需 agent 身份**（匿名 401） |
 | POST | `/risk/kill-switch` | 置位 / 解除全局紧急停止（owner 通道，`{enabled, reason}`，审计 `system.kill_switch`，重复置位返回 `changed=false`） |
 | POST | `/risk/breakers/{id}/clear` | 人工解除熔断（owner 通道 `X-ZT-Key`，审计 `risk.breaker.clear`） |
 
