@@ -16,6 +16,7 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
  */
 import { Fragment, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { adminErrorMessage } from "@/lib/admin-errors";
 import { useParams, useSearchParams } from "react-router";
 import { ChevronDown, ChevronUp, GitCompare, Inbox, ShieldAlert, Wrench } from "lucide-react";
 
@@ -165,7 +166,7 @@ function PromptSectionRow({ section, index, prompt, runId }: { section: AdminCon
     </TableRow>
     {open ? <TableRow className="hover:bg-transparent"><TableCell colSpan={5} className="bg-muted/20 p-3">
       <div className="max-h-[28rem] overflow-auto overscroll-contain">
-        {content.isLoading ? <Skeleton className="h-20" /> : content.isError ? <ErrorState message={content.error.message} onRetry={() => void content.refetch()} /> : <>
+        {content.isLoading ? <Skeleton className="h-20" /> : content.isError ? <ErrorState message={adminErrorMessage(content.error)} onRetry={() => void content.refetch()} /> : <>
           {content.data?.text ? <Markdown className="text-xs">{content.data.text}</Markdown> : <span className="text-xs text-muted-foreground">正文为空</span>}
           {content.data?.truncated ? <Badge variant="outline">正文已截断</Badge> : null}
         </>}
@@ -189,7 +190,7 @@ function UnsectionedPrompt({ prompt }: { prompt: AdminContextPrompt }) {
   const content = useQuery({ queryKey: ["admin", "prompt", prompt.id], queryFn: () => getAdminPrompt(prompt.id), enabled: open });
   return <div className="space-y-2">
     <Button variant="outline" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收起正文" : "加载正文"}</Button>
-    {open ? content.isLoading ? <Skeleton className="h-20" /> : content.isError ? <ErrorState message={content.error.message} onRetry={() => void content.refetch()} /> : <Markdown>{content.data?.content || "正文为空"}</Markdown> : null}
+    {open ? content.isLoading ? <Skeleton className="h-20" /> : content.isError ? <ErrorState message={adminErrorMessage(content.error)} onRetry={() => void content.refetch()} /> : <Markdown>{content.data?.content || "正文为空"}</Markdown> : null}
   </div>;
 }
 
@@ -258,7 +259,7 @@ function ToolResultBody({ runId, pair }: { runId: number; pair: AdminContextTool
   let json: string | null = null;
   try { json = JSON.stringify(JSON.parse(content), null, 2); } catch { /* 非 JSON 按 Markdown 渲染 */ }
   return <div className="space-y-2">
-    {full.isError ? <ErrorState message={full.error.message} onRetry={() => void full.refetch()} /> : null}
+    {full.isError ? <ErrorState message={adminErrorMessage(full.error)} onRetry={() => void full.refetch()} /> : null}
     <div className="max-h-80 overflow-auto overscroll-contain rounded-md border bg-background p-3">
       {json ? <pre className="whitespace-pre-wrap break-all font-mono text-xs">{json}</pre> : <Markdown className="text-xs">{content || "结果为空"}</Markdown>}
     </div>
@@ -314,7 +315,7 @@ function RawEvents({ runId }: { runId: number }) {
         ) : events.isError ? (
           <ErrorState
             inline
-            message={events.error.message}
+            message={adminErrorMessage(events.error)}
             onRetry={() => void events.refetch()}
           />
         ) : (
@@ -346,7 +347,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
 
   if (context.isLoading && !context.data) return <Skeleton className="h-64 w-full" />;
   if (context.isError) {
-    return <ErrorState message={context.error.message} onRetry={() => void context.refetch()} />;
+    return <ErrorState message={adminErrorMessage(context.error)} onRetry={() => void context.refetch()} />;
   }
   const data = context.data;
   if (!data) return null;
@@ -631,7 +632,7 @@ export function AdminContextSessionPage() {
       <div className="space-y-4">
         <PageHeader title="上下文会话" back={{ to: "/admin/agents" }} />
         <ErrorState
-          message={status === 404 ? "没有这个会话" : session.error.message}
+          message={status === 404 ? "没有这个会话" : adminErrorMessage(session.error)}
           onRetry={() => void session.refetch()}
         />
       </div>

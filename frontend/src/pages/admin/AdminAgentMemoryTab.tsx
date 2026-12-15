@@ -1,3 +1,4 @@
+import { adminErrorMessage } from "@/lib/admin-errors";
 import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
@@ -57,7 +58,7 @@ function DeskMemoryCards({ agentId }: { agentId: AgentId }) {
     queryFn: () => getAdminAgentMemory(agentId),
   });
   if (memory.isLoading) return <Skeleton className="h-40 w-full" />;
-  if (memory.isError) return <p className="text-sm text-destructive">{memory.error.message}</p>;
+  if (memory.isError) return <p className="text-sm text-destructive">{adminErrorMessage(memory.error)}</p>;
   const data = memory.data;
   if (!data) return null;
   const title = selected?.kind === "note" ? selected.item.subject

@@ -1,3 +1,4 @@
+import { adminErrorMessage } from "@/lib/admin-errors";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight } from "lucide-react";
@@ -139,7 +140,7 @@ export function AdminAgentTasksPage() {
             <TableSkeleton rows={6} />
           ) : query.isError ? (
             <ErrorState
-              message={(query.error as Error).message}
+              message={adminErrorMessage(query.error)}
               onRetry={() => void query.refetch()}
             />
           ) : !board?.items.length ? (

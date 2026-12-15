@@ -1,5 +1,8 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState, ErrorState } from "@/components/market/data-state";
+import {
+  EmptyState,
+  ErrorState,
+} from "@/components/market/data-state";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, AlertTriangle, Bot, Coins, Radio, Timer } from "lucide-react";
 import { Link } from "react-router";
@@ -16,6 +19,7 @@ import {
   listAdminEvents,
   listAdminTasks,
 } from "@/lib/admin-api";
+import { adminErrorMessage } from "@/lib/admin-errors";
 import { eventTypeLabel } from "@/lib/event-catalog";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
@@ -28,6 +32,7 @@ function Metric({
   icon: Icon,
   href,
   alert = false,
+  onRetry,
 }: {
   title: string;
   value: string | number;
@@ -35,10 +40,11 @@ function Metric({
   icon: typeof Activity;
   href: string;
   alert?: boolean;
+  onRetry?: () => void;
 }) {
   return (
-    <Link to={href} className="block min-w-0">
-      <Card className="h-full transition-colors hover:bg-accent/40">
+    <Card className="h-full transition-colors hover:bg-accent/40">
+      <Link to={href} className="block min-w-0">
         <CardHeaderRow>
           <CardTitle className="text-sm font-medium text-muted-foreground">{title}</CardTitle>
           <Icon className={`size-4 ${alert ? "text-destructive" : "text-muted-foreground"}`} />
@@ -47,13 +53,47 @@ function Metric({
           <div className={`text-2xl font-semibold tabular-nums ${alert ? "text-destructive" : ""}`}>{value}</div>
           <p className="mt-1 truncate text-xs text-muted-foreground">{detail}</p>
         </CardContent>
-      </Card>
-    </Link>
+      </Link>
+      {onRetry ? (
+        <CardContent>
+          <Button size="sm" variant="outline" onClick={onRetry}>重试</Button>
+        </CardContent>
+      ) : null}
+    </Card>
   );
 }
 
 function LoadingRows() {
   return <div className="space-y-2">{[0, 1, 2].map((key) => <Skeleton key={key} className="h-10 w-full" />)}</div>;
+}
+
+/** 卡片级局部失败：保留其它卡片，只在这一块说明并提供真实重试。 */
+function CardError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
+  return (
+    <ErrorState
+      inline
+      message={adminErrorMessage(error)}
+      onRetry={onRetry}
+    />
+  );
+}
+
+/** 有旧数据时的弱提示：失败要说清下面不是最新，不静默当成新数据。 */
+function CardRefreshNotice({
+  error,
+  onRetry,
+}: {
+  error: unknown;
+  onRetry: () => void;
+}) {
+  if (!error) return null;
+  return (
+    <ErrorState
+      inline
+      message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(error)}`}
+      onRetry={onRetry}
+    />
+  );
 }
 
 export function AdminDashboardPage() {
@@ -73,18 +113,8 @@ export function AdminDashboardPage() {
       <div className="space-y-4">
         <PageHeader title="运行总览" />
         <ErrorState
-          message={health.error?.message}
+          message={adminErrorMessage(health.error)}
           onRetry={() => void health.refetch()}
-        />
-      </div>
-    );
-  if (deadLetters.isError)
-    return (
-      <div className="space-y-4">
-        <PageHeader title="运行总览" />
-        <ErrorState
-          message={deadLetters.error?.message}
-          onRetry={() => void deadLetters.refetch()}
         />
       </div>
     );
@@ -97,6 +127,11 @@ export function AdminDashboardPage() {
   const failingTasks = (tasks.data?.items ?? []).filter((task) => task.last?.state === "error");
   const queueAgents = agentRows.filter((agent) => agent.pending_events > 0 || agent.dead_events > 0)
     .sort((a, b) => b.dead_events - a.dead_events || b.pending_events - a.pending_events).slice(0, 6);
+  const agentsUnavailable = agents.isError && !agents.data;
+  const costsUnavailable = costs.isError && !costs.data;
+  const deadLettersUnavailable = deadLetters.isError && !deadLetters.data;
+  const tasksUnavailable = tasks.isError && !tasks.data;
+  const eventsUnavailable = events.isError && !events.data;
 
   return (
     <div className="space-y-4">
@@ -122,10 +157,39 @@ export function AdminDashboardPage() {
       />
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <Metric title="Agent 在线" value={agents.isLoading ? "—" : `${online} / ${active}`} detail={`活跃 ${active} · 当前列表共 ${agents.data?.pagination.total ?? 0} 个`} icon={Bot} href="/admin/agents" />
-        <Metric title="待处理唤醒" value={agents.isLoading ? "—" : pendingWakes} detail="活跃 Agent 队列中的事件" icon={Radio} href="/admin/agents" />
-        <Metric title="死信待处理" value={deadLetters.isLoading ? "—" : deadLetters.data?.total ?? 0} detail="失败投递，可在事件管理中重试" icon={AlertTriangle} href="/admin/events" alert={(deadLetters.data?.total ?? 0) > 0} />
-        <Metric title="今日 Token 记账" value={costs.isLoading ? "—" : formatAmountShort(billed)} detail={`未计量估算 ${unmeasured} 次 · ${costs.data?.day ?? ""}`} icon={Coins} href="/admin/agents" />
+        <Metric
+          title="Agent 在线"
+          value={agents.isLoading && !agents.data ? "—" : agentsUnavailable ? "暂不可用" : `${online} / ${active}`}
+          detail={agentsUnavailable ? "Agent 列表加载失败，暂时无法统计" : `活跃 ${active} · 当前列表共 ${agents.data?.pagination.total ?? 0} 个${agents.isError ? " · 更新失败，数字可能不是最新" : ""}`}
+          icon={Bot}
+          href="/admin/agents"
+          onRetry={agentsUnavailable ? () => void agents.refetch() : undefined}
+        />
+        <Metric
+          title="待处理唤醒"
+          value={agents.isLoading && !agents.data ? "—" : agentsUnavailable ? "暂不可用" : pendingWakes}
+          detail={agentsUnavailable ? "Agent 列表加载失败，暂时无法统计" : "活跃 Agent 队列中的事件"}
+          icon={Radio}
+          href="/admin/agents"
+          onRetry={agentsUnavailable ? () => void agents.refetch() : undefined}
+        />
+        <Metric
+          title="死信待处理"
+          value={deadLetters.isLoading && !deadLetters.data ? "—" : deadLettersUnavailable ? "暂不可用" : deadLetters.data?.total ?? 0}
+          detail={deadLettersUnavailable ? "死信列表加载失败，暂时无法统计" : `失败投递，可在事件管理中重试${deadLetters.isError ? " · 更新失败，数字可能不是最新" : ""}`}
+          icon={AlertTriangle}
+          href="/admin/events"
+          alert={!deadLettersUnavailable && (deadLetters.data?.total ?? 0) > 0}
+          onRetry={deadLettersUnavailable ? () => void deadLetters.refetch() : undefined}
+        />
+        <Metric
+          title="今日 Token 记账"
+          value={costs.isLoading && !costs.data ? "—" : costsUnavailable ? "暂不可用" : formatAmountShort(billed)}
+          detail={costsUnavailable ? "成本数据加载失败，暂时无法统计" : `未计量估算 ${unmeasured} 次 · ${costs.data?.day ?? ""}${costs.isError ? " · 更新失败，数字可能不是最新" : ""}`}
+          icon={Coins}
+          href="/admin/agents"
+          onRetry={costsUnavailable ? () => void costs.refetch() : undefined}
+        />
       </div>
 
       <div className="grid gap-4 xl:grid-cols-2">
@@ -135,12 +199,19 @@ export function AdminDashboardPage() {
             <Button asChild size="sm" variant="outline"><Link to="/admin/tasks">全部任务</Link></Button>
           </CardHeaderRow>
           <CardContent className="space-y-2">
-            {tasks.isLoading ? <LoadingRows /> : tasks.isError ? <p className="text-sm text-destructive">任务状态暂不可用</p> : failingTasks.length ? failingTasks.slice(0, 6).map((task) => (
-              <Link key={task.name} to="/admin/tasks" className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 hover:bg-accent/40">
-                <span className="min-w-0 truncate text-sm font-medium">{task.name}</span>
-                <span className="shrink-0 text-xs text-destructive" title={task.last?.error ?? undefined}>{task.last?.error || "最近执行失败"}</span>
-              </Link>
-            )) : <div className="flex items-center gap-2 py-2 text-sm"><Badge variant="secondary">正常</Badge><span className="text-muted-foreground">没有最近执行失败的任务 · {(tasks.data?.items ?? []).filter((task) => task.running).length} 个正在运行</span></div>}
+            {tasks.isLoading ? <LoadingRows /> : tasksUnavailable ? (
+              <CardError error={tasks.error} onRetry={() => void tasks.refetch()} />
+            ) : (
+              <>
+                <CardRefreshNotice error={tasks.error} onRetry={() => void tasks.refetch()} />
+                {failingTasks.length ? failingTasks.slice(0, 6).map((task) => (
+                  <Link key={task.name} to="/admin/tasks" className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 hover:bg-accent/40">
+                    <span className="min-w-0 truncate text-sm font-medium">{task.name}</span>
+                    <span className="shrink-0 text-xs text-destructive" title={task.last?.error ?? undefined}>{task.last?.error || "最近执行失败"}</span>
+                  </Link>
+                )) : <div className="flex items-center gap-2 py-2 text-sm"><Badge variant="secondary">正常</Badge><span className="text-muted-foreground">没有最近执行失败的任务 · {(tasks.data?.items ?? []).filter((task) => task.running).length} 个正在运行</span></div>}
+              </>
+            )}
           </CardContent>
         </Card>
 
@@ -150,16 +221,23 @@ export function AdminDashboardPage() {
             <Button asChild size="sm" variant="outline"><Link to="/admin/agents">Agent 管理</Link></Button>
           </CardHeaderRow>
           <CardContent className="space-y-2">
-            {agents.isLoading ? <LoadingRows /> : agents.isError ? <p className="text-sm text-destructive">Agent 状态暂不可用</p> : queueAgents.length ? queueAgents.map((agent) => (
-              <Link key={agent.id} to="/admin/agents" className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 hover:bg-accent/40">
-                <span className="min-w-0 truncate text-sm font-medium">{agent.name}</span>
-                <span className="flex shrink-0 items-center gap-2 text-xs">
-                  {agent.pending_events > 0 ? <span className="text-muted-foreground">待处理 {agent.pending_events}</span> : null}
-                  {agent.dead_events > 0 ? <Badge variant="destructive">死信 {agent.dead_events}</Badge> : null}
-                  <Badge variant="outline">{labelOf(AGENT_STATUS_LABEL, agent.status)}</Badge>
-                </span>
-              </Link>
-            )) : <p className="py-2 text-sm text-muted-foreground">当前列表没有积压或死信</p>}
+            {agents.isLoading ? <LoadingRows /> : agentsUnavailable ? (
+              <CardError error={agents.error} onRetry={() => void agents.refetch()} />
+            ) : (
+              <>
+                <CardRefreshNotice error={agents.error} onRetry={() => void agents.refetch()} />
+                {queueAgents.length ? queueAgents.map((agent) => (
+                  <Link key={agent.id} to="/admin/agents" className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 hover:bg-accent/40">
+                    <span className="min-w-0 truncate text-sm font-medium">{agent.name}</span>
+                    <span className="flex shrink-0 items-center gap-2 text-xs">
+                      {agent.pending_events > 0 ? <span className="text-muted-foreground">待处理 {agent.pending_events}</span> : null}
+                      {agent.dead_events > 0 ? <Badge variant="destructive">死信 {agent.dead_events}</Badge> : null}
+                      <Badge variant="outline">{labelOf(AGENT_STATUS_LABEL, agent.status)}</Badge>
+                    </span>
+                  </Link>
+                )) : <p className="py-2 text-sm text-muted-foreground">当前列表没有积压或死信</p>}
+              </>
+            )}
           </CardContent>
         </Card>
 
@@ -169,15 +247,22 @@ export function AdminDashboardPage() {
             <Button asChild size="sm" variant="outline"><Link to="/admin/events">事件管理</Link></Button>
           </CardHeaderRow>
           <CardContent className="space-y-1">
-            {events.isLoading ? <LoadingRows /> : events.isError ? <p className="text-sm text-destructive">事件流暂不可用</p> : (events.data?.items ?? []).map((event) => (
-              <div key={event.id} className="flex min-w-0 items-center gap-2 border-b py-2 last:border-0">
-                <Badge variant={event.severity === 0 ? "destructive" : "outline"} className="shrink-0 font-normal">{`P${event.severity}`}</Badge>
-                <span className="min-w-0 flex-1 truncate text-sm" title={event.type}>{event.type_label || eventTypeLabel(event.type)}</span>
-                {event.delivery.failed > 0 ? <Badge variant="destructive" className="shrink-0 font-normal">失败 {event.delivery.failed}</Badge> : event.delivery.pending > 0 ? <Badge variant="secondary" className="shrink-0 font-normal">待投递 {event.delivery.pending}</Badge> : null}
-                <time className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatBeijingTime(event.created_at)}</time>
-              </div>
-            ))}
-            {!events.isLoading && !events.isError && !events.data?.items.length ? <EmptyState message="暂无事件" /> : null}
+            {events.isLoading ? <LoadingRows /> : eventsUnavailable ? (
+              <CardError error={events.error} onRetry={() => void events.refetch()} />
+            ) : (
+              <>
+                <CardRefreshNotice error={events.error} onRetry={() => void events.refetch()} />
+                {(events.data?.items ?? []).map((event) => (
+                  <div key={event.id} className="flex min-w-0 items-center gap-2 border-b py-2 last:border-0">
+                    <Badge variant={event.severity === 0 ? "destructive" : "outline"} className="shrink-0 font-normal">{`P${event.severity}`}</Badge>
+                    <span className="min-w-0 flex-1 truncate text-sm" title={event.type}>{event.type_label || eventTypeLabel(event.type)}</span>
+                    {event.delivery.failed > 0 ? <Badge variant="destructive" className="shrink-0 font-normal">失败 {event.delivery.failed}</Badge> : event.delivery.pending > 0 ? <Badge variant="secondary" className="shrink-0 font-normal">待投递 {event.delivery.pending}</Badge> : null}
+                    <time className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatBeijingTime(event.created_at)}</time>
+                  </div>
+                ))}
+                {!events.data?.items.length ? <EmptyState message="暂无事件" /> : null}
+              </>
+            )}
           </CardContent>
         </Card>
 
@@ -187,15 +272,22 @@ export function AdminDashboardPage() {
             <Button asChild size="sm" variant="outline"><Link to="/admin/agents">查看 Agent</Link></Button>
           </CardHeaderRow>
           <CardContent className="space-y-1">
-            {costs.isLoading ? <LoadingRows /> : costs.isError ? <p className="text-sm text-destructive">成本数据暂不可用</p> : (costs.data?.items ?? []).filter((item) => item.total_tokens > 0).slice(0, 6).map((item) => (
-              <div key={item.agent_id} className="flex items-center gap-3 border-b py-2 last:border-0">
-                <span className="min-w-0 flex-1 truncate text-sm font-medium">{item.agent_name}</span>
-                <span className="text-xs text-muted-foreground">实测 {formatAmountShort(item.measured_tokens)}</span>
-                {item.unmeasured_runs > 0 ? <span className="text-xs text-amber-600">估算 {item.unmeasured_runs} 次</span> : null}
-                <span className="w-16 text-right text-sm tabular-nums">{formatAmountShort(item.total_tokens)}</span>
-              </div>
-            ))}
-            {!costs.isLoading && !costs.isError && !(costs.data?.items ?? []).some((item) => item.total_tokens > 0) ? <p className="py-2 text-sm text-muted-foreground">今日暂无记账用量</p> : null}
+            {costs.isLoading ? <LoadingRows /> : costsUnavailable ? (
+              <CardError error={costs.error} onRetry={() => void costs.refetch()} />
+            ) : (
+              <>
+                <CardRefreshNotice error={costs.error} onRetry={() => void costs.refetch()} />
+                {(costs.data?.items ?? []).filter((item) => item.total_tokens > 0).slice(0, 6).map((item) => (
+                  <div key={item.agent_id} className="flex items-center gap-3 border-b py-2 last:border-0">
+                    <span className="min-w-0 flex-1 truncate text-sm font-medium">{item.agent_name}</span>
+                    <span className="text-xs text-muted-foreground">实测 {formatAmountShort(item.measured_tokens)}</span>
+                    {item.unmeasured_runs > 0 ? <span className="text-xs text-amber-600">估算 {item.unmeasured_runs} 次</span> : null}
+                    <span className="w-16 text-right text-sm tabular-nums">{formatAmountShort(item.total_tokens)}</span>
+                  </div>
+                ))}
+                {!(costs.data?.items ?? []).some((item) => item.total_tokens > 0) ? <p className="py-2 text-sm text-muted-foreground">今日暂无记账用量</p> : null}
+              </>
+            )}
           </CardContent>
         </Card>
       </div>

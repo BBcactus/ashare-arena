@@ -4,6 +4,8 @@ import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { adminErrorMessage } from "@/lib/admin-errors";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -63,7 +65,6 @@ interface EditForm {
 export function AdminAdminsPage() {
   const queryClient = useQueryClient();
   const [keyword, setKeyword] = useState("");
-  const [notice, setNotice] = useState("");
 
   const [createOpen, setCreateOpen] = useState(false);
   const [username, setUsername] = useState("");
@@ -122,6 +123,8 @@ export function AdminAdminsPage() {
           username: data.admin.username,
           password: data.temporary_password,
         });
+      } else {
+        toast.success(`已创建管理员 ${data.admin.username}`);
       }
       void refresh();
     },
@@ -142,8 +145,9 @@ export function AdminAdminsPage() {
       }
       return updateManagedAdmin(target.id, input);
     },
-    onSuccess: () => {
+    onSuccess: (_data, target) => {
       setEditTarget(null);
+      toast.success(`已更新管理员 ${target.username}`);
       void refresh();
     },
   });
@@ -161,17 +165,18 @@ export function AdminAdminsPage() {
 
   const forceLogout = useMutation({
     mutationFn: (target: ManagedAdmin) => forceLogoutManagedAdmin(target.id),
-    onSuccess: (data) => {
-      setNotice(`${data.revoked_sessions} 个会话已下线`);
+    onSuccess: (data, target) => {
+      toast.success(`已强制下线管理员 ${target.username}：${data.revoked_sessions} 个会话已下线`);
       void refresh();
     },
   });
 
   const remove = useMutation({
     mutationFn: (target: ManagedAdmin) => deleteManagedAdmin(target.id),
-    onSuccess: () => {
+    onSuccess: (_data, target) => {
       setDeleteTarget(null);
       setConfirmName("");
+      toast.success(`已删除管理员 ${target.username}`);
       void refresh();
     },
   });
@@ -245,7 +250,7 @@ export function AdminAdminsPage() {
               ))}
             </div>
           ) : admins.isError ? (
-            <ErrorState message={(admins.error as Error).message} onRetry={() => void admins.refetch()} />
+            <ErrorState message={adminErrorMessage(admins.error)} onRetry={() => void admins.refetch()} />
           ) : filtered.length === 0 ? (
             <EmptyState message="没有匹配的管理员" />
           ) : (
@@ -357,18 +362,21 @@ export function AdminAdminsPage() {
               </TableBody>
             </Table>
           )}
-          {notice ? (
-            <p className="pt-2 text-sm text-muted-foreground">{notice}</p>
-          ) : null}
-          {(resetPassword.isError || forceLogout.isError || remove.isError) && (
-            <p className="pt-2 text-sm text-destructive">
-              {(
-                (resetPassword.error ||
-                  forceLogout.error ||
-                  remove.error) as Error
-              ).message}
+          {resetPassword.isError ? (
+            <p className="pt-2 text-sm text-destructive" role="alert">
+              {`重置密码失败（${resetPassword.variables?.username ?? "管理员"}）：${adminErrorMessage(resetPassword.error)}`}
             </p>
-          )}
+          ) : null}
+          {forceLogout.isError ? (
+            <p className="pt-2 text-sm text-destructive" role="alert">
+              {`强制下线失败（${forceLogout.variables?.username ?? "管理员"}）：${adminErrorMessage(forceLogout.error)}`}
+            </p>
+          ) : null}
+          {remove.isError ? (
+            <p className="pt-2 text-sm text-destructive" role="alert">
+              {`删除失败（${remove.variables?.username ?? "管理员"}）：${adminErrorMessage(remove.error)}`}
+            </p>
+          ) : null}
         </CardContent>
       </Card>
 
@@ -429,7 +437,7 @@ export function AdminAdminsPage() {
           </div>
           {create.isError && (
             <p className="text-sm text-destructive">
-              {(create.error as Error).message}
+              {`创建失败：${adminErrorMessage(create.error)}`}
             </p>
           )}
           <DialogFooter>
@@ -532,7 +540,7 @@ export function AdminAdminsPage() {
           </div>
           {update.isError && (
             <p className="text-sm text-destructive">
-              {(update.error as Error).message}
+              {`更新失败：${adminErrorMessage(update.error)}`}
             </p>
           )}
           <DialogFooter>
@@ -611,7 +619,7 @@ export function AdminAdminsPage() {
           </div>
           {remove.isError && (
             <p className="text-sm text-destructive">
-              {(remove.error as Error).message}
+              {`删除失败：${adminErrorMessage(remove.error)}`}
             </p>
           )}
           <DialogFooter>

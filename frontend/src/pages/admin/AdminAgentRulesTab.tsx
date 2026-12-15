@@ -1,3 +1,4 @@
+import { adminErrorMessage } from "@/lib/admin-errors";
 import type { AgentId } from "@/lib/identity-ids";
 import { useQuery } from "@tanstack/react-query";
 
@@ -51,7 +52,7 @@ export function AdminAgentRulesTab({ agentId }: { agentId: AgentId }) {
           <TableSkeleton rows={3} />
         ) : query.isError ? (
           <ErrorState
-            message={(query.error as Error).message}
+            message={adminErrorMessage(query.error)}
             onRetry={() => void query.refetch()}
           />
         ) : rules.length === 0 ? (

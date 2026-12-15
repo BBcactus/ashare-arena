@@ -1,4 +1,6 @@
+import { adminErrorMessage } from "@/lib/admin-errors";
 import type { AgentId } from "@/lib/identity-ids";
+import { toast } from "sonner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router";
@@ -88,8 +90,13 @@ export function AdminAgentChannelsTab({ agentId }: { agentId: AgentId }) {
         enabled: input.enabled,
         external_name: input.external_name.trim() || null,
       }),
-    onSuccess: () => {
+    onSuccess: (data) => {
       setDraft(null);
+      toast.success(
+        data.deactivated_bindings > 0
+          ? `已保存通道绑定 #${data.binding.id}，同时停用了 ${data.deactivated_bindings} 个旧绑定`
+          : `已保存通道绑定 #${data.binding.id}`
+      );
       refresh();
     },
   });
@@ -106,17 +113,23 @@ export function AdminAgentChannelsTab({ agentId }: { agentId: AgentId }) {
         ...(input.notify !== undefined ? { notify: input.notify } : {}),
         ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
       }),
-    onSuccess: refresh,
+    onSuccess: () => {
+      toast.success("已更新通道绑定");
+      refresh();
+    },
   });
 
   const remove = useMutation({
     mutationFn: (bindingId: number) => deleteAdminAgentChannelBinding(agentId, bindingId),
-    onSuccess: refresh,
+    onSuccess: (_data, bindingId) => {
+      toast.success(`已删除通道绑定 #${bindingId}`);
+      refresh();
+    },
   });
 
   if (channels.isLoading) return <Skeleton className="h-64 w-full" />;
   if (channels.isError) {
-    return <ErrorState message={channels.error.message} onRetry={() => void channels.refetch()} />;
+    return <ErrorState message={adminErrorMessage(channels.error)} onRetry={() => void channels.refetch()} />;
   }
   const data = channels.data;
   if (!data) return null;
@@ -236,7 +249,7 @@ export function AdminAgentChannelsTab({ agentId }: { agentId: AgentId }) {
                 />
               </div>
               {create.isError ? (
-                <p className="text-sm text-destructive">{(create.error as Error).message}</p>
+                <p className="text-sm text-destructive">{`保存失败：${adminErrorMessage(create.error)}`}</p>
               ) : null}
             </div>
           ) : null}

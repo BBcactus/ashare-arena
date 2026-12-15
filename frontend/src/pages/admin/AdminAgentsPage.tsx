@@ -8,6 +8,8 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link2, Power, RefreshCw } from "lucide-react";
+import { toast } from "sonner";
+import { adminErrorMessage } from "@/lib/admin-errors";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
 import { Badge } from "@/components/ui/badge";
@@ -197,6 +199,7 @@ function BindingDialog({
     mutationFn: (input: AdminAgentBindingInput) =>
       updateAdminAgent(agent!.id, input),
     onSuccess: () => {
+      toast.success(`已更新 ${agent?.name ?? "Agent"} 的策略绑定`);
       void queryClient.invalidateQueries({ queryKey: ["admin", "agents"] });
       void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
       onClose();
@@ -282,7 +285,7 @@ function BindingDialog({
           </div>
         </div>
         {save.isError ? (
-          <p className="text-sm text-destructive">{(save.error as Error).message}</p>
+          <p className="text-sm text-destructive">{`保存失败：${adminErrorMessage(save.error)}`}</p>
         ) : null}
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>
@@ -852,6 +855,7 @@ function MandateTab({ detail }: { detail: AdminAgentDetail }) {
       setGross(ratioToPercent(data.max_gross_pct));
       setDailyLoss(ratioToPercent(data.max_daily_loss_pct));
       setTrades(String(data.max_trades_per_day));
+      toast.success(`已保存 ${detail.name} 的权限边界，下一次判断按新值生效`);
       void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
     },
   });
@@ -898,7 +902,7 @@ function MandateTab({ detail }: { detail: AdminAgentDetail }) {
         </div>
       </div>
       {save.isError ? (
-        <p className="text-sm text-destructive">{(save.error as Error).message}</p>
+        <p className="text-sm text-destructive">{`保存失败：${adminErrorMessage(save.error)}`}</p>
       ) : null}
       <Button type="submit" size="sm" disabled={save.isPending}>
         保存
@@ -915,7 +919,8 @@ function ApiKeysTab({ agentId }: { agentId: AgentId }) {
   });
   const revoke = useMutation({
     mutationFn: (keyId: number) => revokeAdminAgentApiKey(agentId, keyId),
-    onSuccess: () => {
+    onSuccess: (_data, keyId) => {
+      toast.success(`已吊销 API key #${keyId}，使用它的请求会立即失败`);
       void queryClient.invalidateQueries({ queryKey: ["admin", "agent", agentId] });
     },
   });
@@ -973,7 +978,7 @@ function ApiKeysTab({ agentId }: { agentId: AgentId }) {
         </TableBody>
       </Table>
       {revoke.isError ? (
-        <p className="text-sm text-destructive">{(revoke.error as Error).message}</p>
+        <p className="text-sm text-destructive">{`吊销失败：${adminErrorMessage(revoke.error)}`}</p>
       ) : null}
     </div>
   );
@@ -1091,7 +1096,7 @@ export function AdminAgentDetailPage() {
         <Card>
           <CardContent>
             <ErrorState
-              message={(detail.error as Error | null)?.message ?? "读不到这个 Agent。"}
+              message={detail.error ? adminErrorMessage(detail.error) : "读不到这个 Agent。"}
               onRetry={() => void detail.refetch()}
             />
           </CardContent>
@@ -1189,12 +1194,17 @@ export function AdminAgentsPage() {
       agent: AdminAgentRow;
       next: AdminAgentStatus;
     }) => updateAdminAgentStatus(agent.id, next),
-    onSuccess: () => {
+    onSuccess: (_data, { agent, next }) => {
+      toast.success(
+        next === "disabled"
+          ? `已停用 ${agent.name}：它不再被唤醒，也不会再下单`
+          : `已启用 ${agent.name}：会按订阅重新被唤醒`
+      );
       void queryClient.invalidateQueries({ queryKey: ["admin", "agents"] });
       void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
       setDisabling(null);
     },
-    onError: (error) => setStatusError((error as Error).message),
+    onError: (error) => setStatusError(`操作失败：${adminErrorMessage(error)}`),
   });
 
   const requestStatus = (agent: AdminAgentRow, next: AdminAgentStatus) => {
@@ -1249,7 +1259,7 @@ export function AdminAgentsPage() {
         ) : null}
         {agents.isLoading ? (
           <Skeleton className="h-48 w-full" />
-        ) : agents.isError ? (<ErrorState message={agents.error.message} onRetry={() => void agents.refetch()} />) : items.length ? (
+        ) : agents.isError ? (<ErrorState message={adminErrorMessage(agents.error)} onRetry={() => void agents.refetch()} />) : items.length ? (
           <AgentTable
             items={items}
             playbookName={playbookName}
