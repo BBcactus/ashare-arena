@@ -15,7 +15,10 @@
 """
 from __future__ import annotations
 
+import json
+import math
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -166,12 +169,24 @@ def registered_tools() -> list[Any]:
 
 
 class ArenaError(Exception):
-    """后端拒绝/不可达：转成 gap 回给 agent，不抛栈。"""
+    """后端拒绝/不可达：转成 gap 回给 agent，不抛栈。
 
-    def __init__(self, message: str, *, code: str | None = None) -> None:
+    `detail` 是 REST 拒因里的结构化字段（`data.detail`，形如
+    `{"required": "…", "available": "…"}`），只原样带着走，不在 MCP 层解释业务含义；
+    非 dict 一律当没有（保持旧行为）。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
+        self.detail = detail if isinstance(detail, dict) else None
 
 
 #: 错误码 → 下一步动作。写清「改什么 / 换哪条路」，避免 agent 原样重试。
@@ -309,7 +324,11 @@ async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         data = payload.get("data")
         code = data.get("code") if isinstance(data, dict) else None
         message = payload.get("message") or response.text
-        raise ArenaError(f"HTTP {response.status_code}: {message}", code=code)
+        # 拒因的结构化字段（roadmap #5 局部）：REST 把「差多少钱、改哪个参数、哪个时段」
+        # 放在 data.detail 里，之前只取 code/message，agent 就只能看到一句人话。
+        # 只认 dict：结构不对就当没有，退回旧行为，不拿怪东西去渲染。
+        detail = data.get("detail") if isinstance(data, dict) else None
+        raise ArenaError(f"HTTP {response.status_code}: {message}", code=code, detail=detail)
     data = payload.get("data")
     if not isinstance(data, dict):
         return {"fact": data, "gap": None, "evidence": f"REST {method} {path}", "as_of": None}
@@ -324,12 +343,231 @@ async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
     }
 
 
+#: gap 文本上界（字符）：细节段单独截到 `_DETAIL_MAX_CHARS`，整段 gap 再兜一层总上限。
+#: 上界的意义是让一条错误不至于把 agent 的上下文吃掉半屏；超出部分以 `…` 标记截断。
+_DETAIL_MAX_CHARS = 600
+_GAP_MAX_CHARS = 1200
+
+#: 细节段是**紧凑 JSON**（`｜细节：{"required":"…","available":"…"}`）：键序固定、
+#: 值不做业务改写，机器可直接 `json.loads`（截断时末尾多一个 `…`，解析前去掉）。
+#: 键名匹配（优先级 / 敏感键）不区分大小写，输出保留原始键名。
+_DETAIL_PRIORITY_KEYS: tuple[str, ...] = ("expected", "suggest")
+
+#: 嵌套容器的深度上限：超过就折叠成 `…`（同时挡住循环引用）。遍历是迭代式的，不递归。
+_MAX_DETAIL_DEPTH = 20
+_FOLDED = "…"
+
+#: 敏感键判据：键名转小写、去掉 `_`/`-` 后包含下列任一片段就整条不输出。
+#: 拒因 detail 是给 agent 看的诊断信息，凭证类字段没有任何理由出现在里面。
+_SENSITIVE_KEY_PARTS: tuple[str, ...] = (
+    "token",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "authorization",
+    "authorisation",
+    "cookie",
+    "credential",
+    "sessionid",
+)
+
+#: 敏感值判据（键名是良性的、凭证在值里）：字符串标量命中就整条不输出。
+#: 前导用 `(?<![A-Za-z0-9])` 而不是 `\b`：`_` 在 `\b` 里算词字符，`x_token=…` 会漏。
+#: 覆盖 Bearer/Authorization/token=/api_key=/secret= 之外，还补 password= / accessToken=
+#: 这类驼峰写法，以及 `scheme://user:pass@host` 形式的 DSN 内嵌口令。
+_VALUE_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(bearer\s+\S+|authorization\s*:|token\s*=|api[_-]?key\s*[=:]|secret\s*[=:]|"
+    r"pass(?:word|wd)?\s*[=:]|pwd\s*[=:]|access\s*token\s*[=:]|refresh\s*token\s*[=:])"
+    r"|://[^/@\s]+:[^/@\s]+@"
+)
+#: DSN 形态先行：上面 `pass…=` 分支会把 `://user:pass@host` 里的 `pass@` 当口令键之外
+#: 的普通串，交给下一条 DSN 分支兜住；独立测这两类形态即可。
+
+#: 哨兵：该值（或该条目）必须整条丢弃。
+_REDACTED = object()
+
+
+def _is_sensitive_key(key: Any) -> bool:
+    normalized = str(key).lower().replace("_", "").replace("-", "")
+    return any(part in normalized for part in _SENSITIVE_KEY_PARTS)
+
+
+def _is_container(value: Any) -> bool:
+    return isinstance(value, (dict, list, tuple))
+
+
+def _sanitize_scalar(value: Any) -> Any:
+    """标量清洗：字符串（及转成字符串的非 JSON 原生类型）命中敏感值判据就丢弃。
+
+    非有限浮点（`nan`/`inf`）JSON 不允许，转成其字符串表示，保证 `json.dumps` 严格可解析。
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = value if isinstance(value, str) else str(value)
+    if _VALUE_SECRET_RE.search(text):
+        return _REDACTED
+    return text
+
+
+def _child_items(container: Any) -> list[tuple[Any, Any]]:
+    if isinstance(container, dict):
+        return [(str(key), item) for key, item in container.items()]
+    return list(enumerate(container))
+
+
+def _empty_like(container: Any) -> dict[str, Any] | list[Any]:
+    return {} if isinstance(container, dict) else []
+
+
+def _put(container: Any, key: Any, value: Any) -> None:
+    if isinstance(container, dict):
+        container[key] = value
+    else:
+        container.append(value)
+
+
+def _remove(container: Any, key: Any) -> None:
+    """撤掉刚放进父容器里的那个子容器（DFS 保证它是列表的最后一个元素）。"""
+    if isinstance(container, dict):
+        container.pop(key, None)
+    else:
+        container.pop()
+
+
+def _sanitize_tree(root: Any) -> Any:
+    """把 detail 的值清洗成可 JSON 序列化的结构（**迭代**遍历，不递归）。
+
+    - 敏感键整条丢弃；字符串标量命中 `_VALUE_SECRET_RE` 整条丢弃；
+    - 容器里的条目全被丢弃 → 该容器整个不输出（`_REDACTED` / 从父容器撤掉）；
+    - 容器超过 `_MAX_DETAIL_DEPTH` 层或出现循环引用 → 折叠成 `"…"`；
+    - 非 JSON 原生标量（`Decimal`/`date`/`UUID`/`datetime`…）转成 `str`。
+    返回 `_REDACTED` 表示这个值本身不能输出（调用方整条丢弃）。
+    """
+    if not _is_container(root):
+        return _sanitize_scalar(root)
+
+    out_root = _empty_like(root)
+    root_children = _child_items(root)
+    # 栈帧：源容器 / 输出容器 / 深度 / 子项列表 / 下一个子项下标 / 父输出容器 / 父里的键
+    stack: list[tuple[Any, Any, int, list[tuple[Any, Any]], int, Any, Any]] = [
+        (root, out_root, 0, root_children, 0, None, None)
+    ]
+    active: set[int] = {id(root)}
+    while stack:
+        src, out, depth, children, index, parent_out, parent_key = stack[-1]
+        if index >= len(children):
+            stack.pop()
+            active.discard(id(src))
+            if children and not out and parent_out is not None:
+                _remove(parent_out, parent_key)
+            continue
+        stack[-1] = (src, out, depth, children, index + 1, parent_out, parent_key)
+        key, child = children[index]
+        if isinstance(out, dict) and _is_sensitive_key(key):
+            continue
+        child_depth = depth + 1
+        if _is_container(child):
+            if child_depth > _MAX_DETAIL_DEPTH or id(child) in active:
+                _put(out, key, _FOLDED)
+                continue
+            child_out = _empty_like(child)
+            _put(out, key, child_out)
+            active.add(id(child))
+            stack.append((child, child_out, child_depth, _child_items(child), 0, out, key))
+            continue
+        scalar = _sanitize_scalar(child)
+        if scalar is _REDACTED:
+            continue
+        _put(out, key, scalar)
+    if root_children and not out_root:
+        return _REDACTED
+    return out_root
+
+
+def _priority_rank(key: str) -> int:
+    lowered = key.lower()
+    if lowered in _DETAIL_PRIORITY_KEYS:
+        return _DETAIL_PRIORITY_KEYS.index(lowered)
+    return len(_DETAIL_PRIORITY_KEYS)
+
+
+def _detail_pairs(detail: dict[str, Any]) -> list[tuple[str, Any]]:
+    """排序并清洗后的 `(键, 值)`：`expected`/`suggest` 最前（不区分大小写），其余键名升序。
+
+    敏感键、值里命中敏感值判据的条目直接不进列表；键名保留原样（不改写）。
+    """
+    pairs: list[tuple[str, Any]] = []
+    for key, value in detail.items():
+        if _is_sensitive_key(key):
+            continue
+        sanitized = _sanitize_tree(value)
+        if sanitized is _REDACTED:
+            continue
+        pairs.append((str(key), sanitized))
+    pairs.sort(key=lambda pair: (_priority_rank(pair[0]), pair[0]))
+    return pairs
+
+
+def _dump_detail(pairs: list[tuple[str, Any]]) -> str:
+    # `allow_nan=False`：万一有漏网的非有限浮点，宁可走 `_gap` 的兜底降级旧文本，
+    # 也不能输出 `NaN`/`Infinity` 这种严格解析器不认的 JSON。
+    return json.dumps(
+        dict(pairs), ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
+
+
+def _render_detail(detail: dict[str, Any], budget: int) -> str:
+    """把清洗后的 detail 渲染成紧凑 JSON，总长不超过 `budget`；装不下时按条丢弃并补 `…`。
+
+    截断规则：先整条丢低优先级的尾部条目，直到 JSON 装得下，末尾补一个 `…`
+    （解析前去掉尾部的 `…` 再 `json.loads`）。只剩最高优先级的一条且是字符串值时，
+    把字符串截短到预算内；是容器时整条放弃——不输出半截 JSON。
+    """
+    pairs = _detail_pairs(detail)
+    if not pairs or budget <= 2:
+        return ""
+    full = _dump_detail(pairs)
+    if len(full) <= budget:
+        return full
+    kept = list(pairs)
+    while len(kept) > 1:
+        kept.pop()
+        text = _dump_detail(kept) + "…"
+        if len(text) <= budget:
+            return text
+    key, value = kept[0]
+    if isinstance(value, str):
+        room = budget - len(_dump_detail([(key, "")])) - 1  # 1 = 末尾的 `…`
+        while room > 1:
+            candidate = _dump_detail([(key, value[: room - 1] + "…")]) + "…"
+            if len(candidate) <= budget:
+                return candidate
+            room -= max(1, len(candidate) - budget)
+    return ""
+
+
 def _gap(exc: Exception) -> dict[str, Any]:
     if isinstance(exc, ArenaError) and exc.code:
         hint = CODE_HINT.get(exc.code)
         text = f"[{exc.code}] {exc.message}"
         if hint:
             text = f"{text}｜下一步：{hint}"
+        if exc.detail:
+            # 细节段没有内容时（全是敏感键/敏感值、预算不够）整段不追加，文本与旧版逐字一致。
+            try:
+                budget = min(_DETAIL_MAX_CHARS, _GAP_MAX_CHARS - len(text) - len("｜细节："))
+                detail_text = _render_detail(exc.detail, budget)
+            except Exception:  # noqa: BLE001 - 错误渲染是最后一环：任何意外都降级为不带细节的旧文本
+                detail_text = ""
+            if detail_text:
+                text = f"{text}｜细节：{detail_text}"
         return {"fact": None, "gap": text, "evidence": "MCP → REST", "as_of": None}
     return {"fact": None, "gap": str(exc), "evidence": "MCP → REST", "as_of": None}
 

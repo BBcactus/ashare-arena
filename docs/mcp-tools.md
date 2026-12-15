@@ -32,6 +32,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 > 铁律：**数字归工具，判断归 agent**。工具只返回事实 + 缺口，不给建议、不做判断、不替 agent 决定买不买。缺数据**写 gap，不当 0**。
 >
 > 失败时 `gap` 形如 `[order.not_found] HTTP 404: 委托不存在｜下一步：order_query 不带参数看当日委托`——错误码是给 agent 的分支条件，不是给人看的日志。
+>
+> **结构化 detail**：REST 拒因的 `data.detail` 追加为 `gap` 末尾的 `｜细节：{…}`（紧凑 JSON；键序、上界、键名+值敏感过滤见 `docs/design/execution-chain.md` §9）。**被截断的细节段末尾有 `…`，严格解析前去掉再 `json.loads`。**
 
 ### 1.1 参数契约（写错就报错，不静默忽略）
 

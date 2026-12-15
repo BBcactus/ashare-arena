@@ -11,6 +11,44 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：MCP 工具错误透传结构化拒因 detail（roadmap 三·五 #5 局部，design §9 最小切片，2026-12-15）
+
+- **缺陷**：REST 拒因是 `{code, message, data:{code, message, detail}}`，`detail` 里带着可操作的事实——`required/available/est_fee`（差多少钱）、`expected/suggest`（改哪个参数）、`phase/trade_date/as_of`（哪个时段）、`price/limit_up/limit_down`（价格区间到哪）。但 `backend/app/agent/api/mcp_server.py::_request` 在 HTTP≥400 时只取 `data.code` 与 `message` 构造 `ArenaError`，`_gap()` 渲染成一行 `[code] message｜下一步：<hint>`：**detail 整段丢弃**。agent 只知道「被拒了」，只能原样重试或多打一次查询工具去猜原因——正是 `docs/design/execution-chain.md` §9 要解决的断点。
+- **本片只做「MCP 透传」这一最小切片**（S5 的统一 `rejection` 结构、`price_band` 单一事实源、`oms_order_reject` 落库与查询都不在本片）：① `ArenaError` 增可选 `detail: dict[str, Any] | None`，非 dict 一律当没有；② `_request` 把 `data.detail` 收进来（其它抛错路径不带 detail，行为逐字不变）；③ `_gap()` 在有 detail 且清洗后非空时追加 `｜细节：{…}`（**紧凑 JSON**，细节段永远是 gap 的最后一段）。REST 响应结构、业务错误码、`{fact,gap,evidence,as_of}` 契约都没动。
+- **渲染规则**（完整规则在 `docs/design/execution-chain.md` §9，`docs/mcp-tools.md` §一 只留一行指针）：
+  - 格式——紧凑 JSON（`separators=(",",":")`、`ensure_ascii=False`），机器直接 `json.loads`，不再有 `k=v, k=v` 的分隔符歧义；`｜细节：` 前缀保留，message 里碰巧含同名前缀时用 `rsplit` 切；
+  - 顺序稳定——`expected`、`suggest` 排最前（键名匹配**不区分大小写**，输出保留原始拼写），其余键名升序，同码同 detail 输出逐字可复现；
+  - 值不做业务改写——标量原样（`Decimal`/`date`/`UUID`/`datetime` 等非 JSON 原生类型转 `str`），容器原样成 JSON 树；
+  - **键名 + 值双重过滤**——敏感键（键名转小写去 `_`/`-` 后含 `token`/`password`/`passwd`/`pwd`/`secret`/`apikey`/`accesskey`/`privatekey`/`authorization`/`authorisation`/`cookie`/`credential`/`sessionid`）整条不输出；**字符串标量值**命中 `(?i)(?<![A-Za-z0-9])(bearer\s+\S+|authorization\s*:|token\s*=|api[_-]?key\s*[=:]|secret\s*[=:])` 的整条不输出（键名良性、凭证在值里：`debug: "Bearer …"`、`echo: "Authorization: …"`、`message: "token=…"`）；嵌套 dict 丢该键、list 丢该元素，容器条目全被丢掉则该容器本身也不输出；前导用 `(?<![A-Za-z0-9])` 而非 `\b`（`_` 在 `\b` 里算词字符，`x_token=…` 会漏）；
+  - 遍历与深度——清洗是**迭代**遍历（显式栈，不递归）；嵌套超过 `_MAX_DETAIL_DEPTH=20` 层或循环引用折叠成 `"…"`；`_gap` 外层 `try/except Exception` 兜底，渲染环节任何意外降级为不带细节的旧文本；
+  - 长度上界——细节段 `_DETAIL_MAX_CHARS=600` 字符、整条 gap `_GAP_MAX_CHARS=1200` 字符；装不下时按条丢低优先级尾部条目、JSON 末尾补 `…`（解析前去掉）；只剩一条且是字符串值就截短字符串，是容器就整条放弃（不输出半截 JSON）；整条上界只在追加细节段时生效；
+  - 向后兼容——无 detail、或 detail 全被过滤掉时，`gap` 文本与改动前逐字一致（回归用例锁死）；不回显请求体/用户输入。
+- **为什么只透传不改结构**：detail 的字段名由各拒码的抛出点自己定（`orders.py` 的 `required/available`、`mcp_arguments.py` 的 `unknown/expected/suggest`），MCP 层统一成 `rejection` 对象需要 `RejectionContext` 与 `price_band`，那是 S5 的主体。先把「已经存在的结构化信息」送到 agent 眼前，成本一行代码量级，收益立刻可见，且不会与后续 S5 冲突——S5 落地时 `_gap` 只是把文本段换成（或叠加）结构化字段。
+- **对抗评审修复（PR #327 复审：2 P1 + 2 P2 + 2 P3，全部落地）**：
+  - **P1-1 值内凭证**：benign 键名（`debug`/`echo`/`message`）里夹带 `Bearer …`/`Authorization:`/`token=`/`api_key=`/`secret:` 原样输出 → 加字符串标量值检测（含嵌套容器每个标量），命中整条丢弃；补 5 条用例（三种形态 + 嵌套 + 容器全被清空则容器不输出）；**变异**：关掉值检测 → **6 failed**（`test_bearer_token_in_benign_key_is_dropped` 等）。
+  - **P1-2 循环引用/超深**：`_strip_sensitive` 递归在自引用或 ~1000 层时 `RecursionError`，`_gap` 没兜底会把 gap 变成 tool error → 改**迭代**遍历（显式栈）+ 20 层深度上限/循环引用折叠 `"…"` + `_gap` 外层 `try/except Exception` 降级旧文本；补 cyclic（dict 自环 / list 自环 / 顶层自环）、5000 层、渲染抛错降级共 4 条用例；**变异**：去掉深度上限 → `test_deeply_nested_detail_is_folded_at_depth_cap` 红（1 failed）；去掉循环检测 → 2 条 cyclic 用例红；把兜底收窄成 `except ZeroDivisionError` → 降级用例红（1 failed）。
+  - **P2-1 细节段歧义**：`k=v, k=v` 不转义（`suggest="do X, token=abc"` 会被切成假条目、message 含 `｜细节：` 出现双前缀）→ 细节段改**紧凑 JSON**，键序仍 `expected`/`suggest` 最前其余升序；`｜细节：` 前缀与「细节段在末尾」保留（切分用 `rsplit`）；补 `message` 含同名前缀用例。
+  - **P2-2 技能包预算**：`docs/mcp-tools.md` §一 的 detail 契约压到 **1 行指针**（完整规则只在 design §9）；实测 `references/tools-index.md` = **9983 字节**（预算 10240，**余量 257 字节**；基线 9778）。
+  - **P3-1**：排序用例加 3 键逆序样本 `{"zzz":1,"mmm":2,"aaa":3}`；**变异**：把排序 `reverse=True` → 4 failed（含该样本；2 键样本会被逆序巧合绕过）。
+  - **P3-2**：优先级键匹配统一**不区分大小写**（`Expected` 也算优先级键，输出保留原拼写），补用例；敏感键本来就归一化。
+  - **合并前收尾（复审二次确认后）**：
+    - **P2（必须）— 截断解析规则对 agent 不可达**：技能包 zip 不含 `design/execution-chain.md`，「被截断的细节段末尾有 `…`，严格解析前去掉再 `json.loads`」这条规则 agent 完全看不到 → 内联进 `docs/mcp-tools.md` §一的指针（`tools-index.md` = **10066 字节**，预算 10240，**余量 174 字节**，仍 ≥150），`test_skill_package.py` 绿。
+    - **P3-1 值判据补漏**：`password`/`passwd`/`pwd`、驼峰 `accessToken`/`refreshToken`、DSN 内嵌口令 `://[^/@\s]+:[^/@\s]+@` 一并按整条丢弃；补两条用例 + 一条「不误杀普通文本/无口令 URL」用例；**变异**：把值正则退回旧版 → `test_password_and_camel_case_token_values_are_dropped`、`test_dsn_embedded_password_value_is_dropped` 2 failed。
+    - **P3-2 大小写用例不 discriminating**：换成 `{Expected: "qty", 24h: 1, zzz: 1}`（数字开头键参与原始字符串次级排序），真正区分「归一化 vs 未归一化」；**变异**：关掉 `key.lower()` → `test_priority_key_matching_is_case_insensitive` 1 failed。
+    - **P3-3 严格 JSON**：非有限浮点在清洗阶段转字符串（`str(float('nan'))`），`json.dumps(..., allow_nan=False)` 兜底；补 NaN/Infinity/-Infinity 用例（用 `json.loads` 严格解析）；**变异**：关掉非有限浮点净化 → `test_non_finite_floats_are_strict_json` 1 failed。
+    - 用例 31 → **35 条**；`_render_detail` 的 O(n²) 未改（真实 detail ≤9 键，3000 键不可达）。
+- **用例（先红后绿）**：`backend/tests/test_mcp_error_detail.py` 35 条，假 REST（monkeypatch `httpx.AsyncClient`）走 `account_query` 的真实入口（`_request` → `ArenaError` → `_gap`），覆盖 `_request` 收 dict detail / 忽略非 dict detail、四类真实拒码（`risk.insufficient_cash`、`trigger.price_invalid`、`order.session_closed`、`quote.stale`）字段进 gap、键序（expected/suggest 最前 + 3 键逆序 + 归一化样本）、紧凑 JSON 解析、超长截断与上界（多条 + 单条长字符串）、敏感键（顶层 + 嵌套）、敏感值（顶层 + 嵌套 + 容器清空 + password/驼峰/DSN + 不误杀）、循环引用/5000 层/兜底降级、非 JSON 原生类型 + 非有限浮点、message 含同名前缀、无 detail 旧格式回归。**首片在基线 `2fe4a69f` 上 13 failed / 4 passed → 实现后 17 passed**；复审第一轮 +14 条 → 31 passed；合并前收尾再 +4 条 → 35 passed（新增用例的变异证据见上）。
+- **踩到的坑（给下一个改 `docs/mcp-tools.md` §一 的人）**：`docs/mcp-tools.md` 的「一、统一返回结构」会被 `backend/app/identity/application/skill_package.py` 切进技能包 `references/tools-index.md`，`tests/test_skill_package.py::test_every_reference_stays_within_the_size_budget` 限死单文件 10240 字节；基线该文件已 9778 字节，**只剩 462 字节**。第一版契约写了 ~1800 字节，直接把这条预算压塌（全量 `1 failed`）；复审压到 1 行指针（9983、余量 257）；合并前收尾又内联了截断解析规则（10066、余量 174）。**技能包 zip 不含 design 文档**——agent 只能看到 §一，所以任何 agent 必须知道的契约必须留在 §一；再往 §一 加东西前先给这几个文件腾地方。
+- **验证**（临时库 `ashare_arena_mcpdetail_20261215`：全新 `alembic upgrade head` → 126 张表 / head `20261290_order_skip_visibility`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指该库，全程去代理变量，跑完 `DROP DATABASE … WITH (FORCE)`；下列数字在最终树下重跑后填入）：
+  - 全量 `pytest -q -p no:randomly` → **6913 passed / 70 skipped / 0 failed（310.69s，exit 0）**（合并前收尾后的最终树）；本片 `pytest tests/test_mcp_error_detail.py -q` → **35 passed in 1.51s**（首片 17 条在基线 2fe4a69f 上 13 failed / 4 passed）；技能包 `test_skill_package.py` 绿（`tools-index.md` 10066 字节、余量 174）。
+  - `ruff check app tests` → All checks passed（exit 0）。
+  - `mypy app` → **540 errors / 119 files**，与基线 `origin/develop`(2fe4a69f) 的 **540** 逐行 diff **0 新增**（两棵树分别跑、错误集合完全相同）。
+  - `python scripts/check_docs.py` → 0 error / 0 warning（exit 0）。
+  - `.claude/skills/arena-backend/scripts/check-layering.py` → **0 个新增违规 / 4 个存量**（exit 0）；`check-migration.py` → 138 个迁移、**0 新增问题 / 1 存量**、单头（exit 0）。
+  - `python -m alembic check` → No new upgrade operations detected（exit 0）；`python -m scripts.check_changelog_monotonic` → 574 段 → 575 段（纯新增，exit 0）；`python -m scripts.check_listener_version_bump --base origin/develop` → 未触碰 listener 包，跳过（exit 0）。
+  - 中途一轮全量（§一 契约还没压缩时）跑出 **1 failed**：`test_skill_package.py::test_every_reference_stays_within_the_size_budget`，`tools-index.md` 11617 > 10240 字节——压缩后转绿；复审把 §一 压到 1 行指针后 `tools-index.md` = **9983 字节（预算 10240，余量 257；基线 9778）**，`test_skill_package.py` 17 passed。
+- **未做 / 残余**：统一的 `rejection` 结构（`price_band`/`counters`/`facts`/`resume`）、`domain/price_band.py` 单一区间事实源、`oms_order_reject` 落库与 `order_query(kind=rejections)`、`_gap` 返回结构化 `rejection` 字段（现在只有文本段）——都在 design §9，roadmap 三·五 #5 已改标「部分落地」。敏感**值**判据是正则启发式（`Bearer …`/`Authorization:`/`token=`/`api_key=`/`secret:`），认不出的自定义凭证格式仍可能漏（键名是良性的、值又是非匹配格式的不在本层保证内）；另外 MCP 侧参数校验错误（`mcp_arguments.py::invalid_argument_result`）本来就在返回体顶层带 `detail`，本片没有改它。
+
 ### ✅ 已落地：部分索引查询改裸列谓词，命中既有部分索引（roadmap #26，2026-12-15）
 
 - **缺陷**：PG 的部分索引按表达式证明匹配：`WHERE enabled` 这类裸列谓词的部分索引，匹配不上 SQLAlchemy `.is_(True)` 渲染的 `IS true`，索引白建。竞价池两处已由 PR #308 修掉并加执行路径守卫；本轮清掉 `docs/roadmap.md` #26 列的残余 **6 处**（trading 1 + notification 5），无迁移、无索引定义改动、无返回语义变化。

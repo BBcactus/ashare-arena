@@ -2,7 +2,7 @@
 title: 执行链设计（原生止损 / 条件单 / 改单 / 状态机 / 自成交）
 aliases: [Execution Chain Design, 执行链设计, 原生止损, 条件单设计]
 status: draft
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/design, domain/trading, domain/risk, domain/events]
 code_anchor: [backend/app/trading/application/orders.py, backend/app/trading/application/matching.py, backend/app/trading/application/events.py, backend/app/trading/domain/matching.py, backend/app/trading/domain/models.py, backend/app/trading/domain/ports.py, backend/app/trading/infrastructure/models.py, backend/app/agent/api/mcp_server.py]
 ---
@@ -952,6 +952,53 @@ order_cancel_all(
 
 ## 9. S5 拒因结构化
 
+> **落地进度（2026-12-15）**：**MCP 透传 detail 已落地**（含 PR #327 复审修复）。
+>
+> **接口**：`ArenaError.detail` 接 REST 的 `data.detail`（仅 dict，非 dict 当没有）；`_gap` 在有
+> detail 且清洗后非空时，在 `gap` 末尾追加 `｜细节：{…}`——**紧凑 JSON**（`separators=(",",":")`，
+> `ensure_ascii=False`），机器直接 `json.loads` 即可，不再有 `k=v, k=v` 的分隔符歧义。
+> `｜细节：` 前缀保留，细节段永远是 `gap` 的**最后一段**（message 里碰巧含同名前缀时用 `rsplit` 切）。
+>
+> **键序**：`expected`、`suggest` 排最前（键名匹配**不区分大小写**，输出保留原始拼写），其余键名升序。
+> 键名不归一化改写（`Expected` 与 `expected` 并存时都算优先级键，按原键名排序）。
+>
+> **值**：MCP 层不改写数值口径——标量原样（非 JSON 原生类型 `Decimal`/`date`/`UUID`/`datetime`
+> 转 `str`），容器原样成 JSON 树（`list`/`tuple` 都成数组）。
+>
+> **过滤（键名 + 值双重）**：
+> - 敏感键：键名转小写去 `_`/`-` 后含 `token`/`password`/`passwd`/`pwd`/`secret`/`apikey`/`accesskey`/
+>   `privatekey`/`authorization`/`authorisation`/`cookie`/`credential`/`sessionid` 的**整条不输出**；
+> - 敏感值：字符串标量（含嵌套容器里的每个标量）命中
+>   `(?i)(?<![A-Za-z0-9])(bearer\s+\S+|authorization\s*:|token\s*=|api[_-]?key\s*[=:]|secret\s*[=:]|pass(?:word|wd)?\s*[=:]|pwd\s*[=:]|access\s*token\s*[=:]|refresh\s*token\s*[=:])`
+>   或 DSN 内嵌口令 `://[^/@\s]+:[^/@\s]+@` 的**整条不输出**（顶层条目整个丢弃；嵌套 dict 丢该键、
+>   list 丢该元素；容器里的条目全被丢掉时该容器本身也不输出）。前导用 `(?<![A-Za-z0-9])` 而不是
+>   `\b`：`_` 在 `\b` 里算词字符，`x_token=…` 会漏；驼峰 `accessToken`/`refreshToken` 由
+>   `access\s*token` 一类模式覆盖（大小写不敏感）。判据是**赋值/头部/D SN 形态**，普通自然语言
+>   （「token 是凭证名」）与不带口令的 URL 不误杀。
+> - **严格 JSON**：非有限浮点（`NaN`/`Infinity`/`-Infinity`，严格 JSON 非法）在清洗阶段转成字符串；
+>   `json.dumps(..., allow_nan=False)` 再兜一层，万一漏网就走 `_gap` 的兜底降级旧文本。
+> - 不回显请求体/用户输入；不把 REST 之外的任何东西塞进 detail。
+>
+> **遍历与深度**：清洗是**迭代**遍历（显式栈，不递归）。容器嵌套超过 `_MAX_DETAIL_DEPTH=20` 层或
+> 出现循环引用 → 折叠成 `"…"`（`_gap` 永不 `RecursionError`）。`_gap` 外层另有
+> `try/except Exception` 兜底：渲染环节任何意外都降级为不带细节段的旧文本（错误渲染是最后一环，不能再抛）。
+>
+> **长度上界**：细节段 `_DETAIL_MAX_CHARS=600` 字符、整条 gap `_GAP_MAX_CHARS=1200` 字符。
+> 装不下时按条丢弃低优先级的尾部条目，JSON 末尾补 `…`（解析前去掉尾部 `…` 再 `json.loads`）；
+> 只剩最高优先级一条且是字符串值时把字符串截短；是容器时整条放弃（不输出半截 JSON）。
+> 整条 gap 上界只在追加细节段时生效——**无 detail 时文本与旧版逐字一致**。
+>
+> **契约落点**：`docs/mcp-tools.md` §一 只留一行指针 + 截断解析规则（技能包 zip 不含
+> `design/execution-chain.md`，agent 看不到 design，所以「截断后去掉尾部 `…` 再 `json.loads`」
+> 必须内联；那一节被切进技能包 `references/tools-index.md`，单文件预算 10240 字节，
+> 2026-12-15 实测 10066、余量 174 字节）；完整规则就是本节。
+> 用例 `backend/tests/test_mcp_error_detail.py`（35 条）。
+>
+> 本节**其余部分未做**：统一的 `rejection` 对象（`price_band`/`counters`/`facts`/`resume`）、
+> `domain/price_band.py` 单一区间事实源、`oms_order_reject` 落库与 `order_query(kind=rejections)`
+> 查询、`_gap` 返回结构化 `rejection` 字段。
+> 即：agent 现在能**看到**后端已有的 detail，但还没有跨拒码统一的拒因结构。
+
 ### 9.1 目标结构
 
 所有前置拒单返回统一 `rejection`：
@@ -1100,6 +1147,7 @@ return {
 ```
 
 - `gap` 仍保留人类可读字符串（兼容现有 agent/prompt）；新增 `rejection` 是**追加字段**，不破坏 `{fact,gap,evidence,as_of}` 契约。
+  **已落地的只是「detail 进 gap 文本」**（见本节开头的落地进度），`rejection` 结构化字段本身还没做。
 - `CODE_HINT` 增加新码：`trigger.*`、`order.trigger_child_immutable`、`order.bad_target`、`risk.self_trade`、`risk.protection_unavailable`。
 - 工具描述里写明「拒单看 `rejection`，不要原样重试」。
 
@@ -1114,7 +1162,7 @@ return {
 | `backend/app/trading/infrastructure/models.py` | `OmsOrderReject` |
 | `backend/app/trading/infrastructure/sql_repository.py` | `add_rejection/list_rejections` |
 | `backend/app/trading/api/routes.py` | rejections 查询；错误处理不变（`api_error` 透 detail） |
-| `backend/app/agent/api/mcp_server.py` | `ArenaError.detail`；`_request` 保留 detail；`_gap` 输出 `rejection`；`CODE_HINT` |
+| `backend/app/agent/api/mcp_server.py` | ✅ 已落：`ArenaError.detail`；`_request` 保留 detail；`_gap` 追加 `｜细节：…`。未落：`_gap` 返回 `rejection` 结构化字段；`CODE_HINT` 新码 |
 | `docs/api-reference.md` | 错误体 `rejection` 契约、拒码表 |
 | `docs/mcp-tools.md` | 工具返回/错误说明 |
 | `docs/data-model.md` | `oms_order_reject` |
