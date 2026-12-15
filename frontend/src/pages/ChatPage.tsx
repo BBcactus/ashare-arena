@@ -230,7 +230,7 @@ export function ChatPage() {
   return (
     <TooltipProvider delayDuration={200}>
       <ChatDisplayProvider>
-        <div className="flex h-[calc(100dvh-8.5rem-env(safe-area-inset-bottom))] min-h-0 flex-col gap-2 min-[900px]:h-[calc(100dvh-5.5rem)]">
+        <div className="flex h-[var(--app-content-h)] min-h-0 flex-col gap-2">
           <div className="shrink-0"><PageHeader title="对话" /></div>
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-background">
           <ListenerAlertBanner alerts={listenerAlerts} />

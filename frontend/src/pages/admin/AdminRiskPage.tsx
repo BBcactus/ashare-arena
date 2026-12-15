@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -496,6 +497,11 @@ export function AdminRiskPage() {
             </p>
           ) : null}
           <DialogFooter>
+            <DialogClose asChild>
+              <Button size="sm" variant="outline" disabled={toggle.isPending}>
+                取消
+              </Button>
+            </DialogClose>
             <Button
               size="sm"
               variant={enabled ? "default" : "destructive"}
@@ -534,6 +540,11 @@ export function AdminRiskPage() {
             </p>
           ) : null}
           <DialogFooter>
+            <DialogClose asChild>
+              <Button size="sm" variant="outline" disabled={clear.isPending}>
+                取消
+              </Button>
+            </DialogClose>
             <Button
               size="sm"
               disabled={clear.isPending}

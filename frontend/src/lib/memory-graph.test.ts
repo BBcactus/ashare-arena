@@ -9,6 +9,7 @@ import { test } from "node:test";
 
 import {
   graphSummary,
+  memoryTooltipHtml,
   nodeBySlug,
   nodesForTag,
   sortNodesForList,
@@ -137,4 +138,43 @@ test("uniqueGraphNodes：同 slug 只留第一个，并丢掉悬空边", () => {
   );
   assert.equal(result.nodes[0].path, "memory/risk-rules.md");
   assert.deepEqual(result.edges, [{ source: "risk-rules", target: "position" }]);
+});
+
+test("memoryTooltipHtml：title/description/tags 里的 HTML 全部转义，结构标签保留", () => {
+  const data = graph([
+    node({
+      slug: "xss",
+      title: `<img src=x onerror=alert('t')>`,
+      description: `</strong><script>alert("d")</script>&`,
+      tags: [`<b>tag</b>`, `a&b`, `"'`],
+      degree: 3,
+    }),
+  ]);
+  const html = memoryTooltipHtml({ dataType: "node", name: "xss" }, data);
+
+  // 结构标签只允许由 tooltip 自己拼出来
+  assert.ok(html.startsWith("<strong>&lt;img src=x onerror=alert(&#39;t&#39;)&gt;</strong><br/>"), html);
+  assert.ok(html.endsWith("<br/>&lt;b&gt;tag&lt;/b&gt; · a&amp;b · &quot;&#39; · 互引 3"), html);
+  assert.ok(!html.includes("<img"), html);
+  assert.ok(!html.includes("<script"), html);
+  assert.ok(!html.includes("</strong><script"), html);
+  // 动态文本里的引号与 & 必须只剩实体
+  const dynamic = html.replace(/<\/?strong>|<br\/>/g, "");
+  assert.ok(!/[<>]/.test(dynamic), dynamic);
+  assert.ok(!/&(?!(amp|lt|gt|quot|#39);)/.test(dynamic), dynamic);
+});
+
+test("memoryTooltipHtml：无 description 时不输出空行，无标签显示「无标签」", () => {
+  const data = graph([node({ slug: "plain", title: "标题", degree: 0 })]);
+  assert.equal(
+    memoryTooltipHtml({ dataType: "node", name: "plain" }, data),
+    "<strong>标题</strong><br/>无标签 · 互引 0",
+  );
+});
+
+test("memoryTooltipHtml：边/未知节点/空参数返回空串", () => {
+  const data = graph([node({ slug: "a" })]);
+  assert.equal(memoryTooltipHtml({ dataType: "edge", name: "a" }, data), "");
+  assert.equal(memoryTooltipHtml({ dataType: "node", name: "ghost" }, data), "");
+  assert.equal(memoryTooltipHtml(null, data), "");
 });

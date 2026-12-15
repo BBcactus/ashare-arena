@@ -26,6 +26,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Select } from "@/components/ui/select";
 import { useMyAccounts } from "@/lib/account-queries";
 import {
   useContestAnnouncements,
@@ -89,9 +90,9 @@ export function ContestDetailPage({
     !entries.some((entry) => entry.isPending || entry.isError) ? (
       <div className="flex items-center gap-2">
         {myAgents.length > 1 ? (
-          <select
+          <Select
             aria-label="选择参赛 agent"
-            className="h-8 rounded-md border bg-background px-2 text-xs"
+            className="h-8 px-2 text-xs"
             value={target.agent_id}
             onChange={(event) => setTargetId(event.target.value)}
           >
@@ -100,7 +101,7 @@ export function ContestDetailPage({
                 {agent.name}
               </option>
             ))}
-          </select>
+          </Select>
         ) : null}
         {actionKind === "join" ? (
           <Button

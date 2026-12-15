@@ -1,4 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
@@ -107,6 +108,7 @@ export function SectorsPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="板块资金" back={{ to: "/market" }} />
+      <MarketNav />
       <div className="flex flex-wrap items-center gap-2">
 
         <SegmentedControl

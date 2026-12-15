@@ -1,4 +1,3 @@
-import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/layout/page-header";
 import {
   Card,
@@ -14,6 +13,7 @@ import { AuctionCard } from "@/components/market/auction-card";
 import { EmotionSummary } from "@/components/market/emotion-summary";
 import { EmotionTrend } from "@/components/market/emotion-trend";
 import { MarketIndexesOverviewCard } from "@/components/market/market-indexes-overview-card";
+import { MarketNav } from "@/components/market/market-nav";
 import { LeadersCard } from "@/components/market/leaders-card";
 import { CapitalLhbCard } from "@/components/market/capital-lhb-card";
 import { NewsMiniCard } from "@/components/market/news-mini-card";
@@ -53,22 +53,7 @@ export function MarketPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="行情" />
-      <nav aria-label="行情详情导航" className="flex flex-wrap justify-end gap-2">
-        {[
-          ["指数", "/market/indexes"],
-          ["个股", "/market/stocks"],
-          ["竞价", "/market/auction"],
-          ["涨停天梯", "/market/limit-up"],
-          ["板块", "/market/sectors"],
-          ["相对强度", "/market/relative-strength"],
-          ["龙虎榜", "/market/dragon-tiger"],
-          ["资讯", "/market/news"],
-        ].map(([label, to]) => (
-          <Button key={to} variant="outline" size="sm" asChild>
-            <Link to={to}>{label}</Link>
-          </Button>
-        ))}
-      </nav>
+      <MarketNav />
       <MarketIndexesOverviewCard />
       {fact ? <WeatherGrid cells={fact.weather} /> : null}
       {emotion.isError ? (
@@ -81,7 +66,7 @@ export function MarketPage() {
       )}
 
       <div className="grid gap-4 lg:grid-cols-12">
-        <div className="space-y-4 lg:col-span-8">
+        <div className="min-w-0 space-y-4 lg:col-span-8">
           <Card size="auto">
             <CardHeaderRow>
               <CardTitle className="text-sm">连板梯队</CardTitle>
@@ -118,12 +103,12 @@ export function MarketPage() {
             </CardContent>
           </Card>
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
             <EmotionTrend />
             <SealTrendCard />
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
             <PoolMiniCard
               title="炸板股"
               data={brokenBoard.data}
@@ -150,7 +135,7 @@ export function MarketPage() {
           </div>
         </div>
 
-        <div className="space-y-4 lg:col-span-4">
+        <div className="min-w-0 space-y-4 lg:col-span-4">
           <LeadersCard onSelect={openStock} />
           <NewsMiniCard />
           <Card size="auto">
@@ -171,7 +156,7 @@ export function MarketPage() {
         </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+      <div className="grid min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <AuctionCard />
         <SectorWaterCard />
         <ThemeCard />

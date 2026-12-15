@@ -13,6 +13,7 @@ import { KlineChart } from "@/components/charts/KlineChart";
 import { MinuteChart } from "@/components/charts/MinuteChart";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
@@ -159,6 +160,7 @@ export function MarketIndexDetailPage() {
           </span>
         }
       />
+      <MarketNav />
       <Card>
         <CardHeader>
           <CardTitle className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-base">

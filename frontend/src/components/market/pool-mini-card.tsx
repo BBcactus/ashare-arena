@@ -47,11 +47,11 @@ export function PoolMiniCard({ title, data, isLoading, onSelect, hint, error, on
             <span className="min-w-0 truncate">
               {row.name} <span className="tabular-nums text-muted-foreground">{row.code}</span>
             </span>
-            <span className="flex shrink-0 items-center gap-2">
+            <span className="flex min-w-0 shrink items-center gap-2">
               {hint?.(row) ? (
-                <span className="text-[11px] text-muted-foreground">{hint(row)}</span>
+                <span className="min-w-0 truncate text-[11px] text-muted-foreground">{hint(row)}</span>
               ) : null}
-              <span className={`tabular-nums ${changeClass(row.change_pct)}`}>
+              <span className={`shrink-0 tabular-nums ${changeClass(row.change_pct)}`}>
                 {row.change_pct == null ? "-" : formatRatioPct(row.change_pct)}
               </span>
             </span>

@@ -352,9 +352,19 @@ export function CandidatesPage() {
                       <TableRow
                         key={item.code}
                         className={cn(
-                          "cursor-pointer",
+                          "cursor-pointer focus-visible:bg-muted/70 focus-visible:outline-none",
                           item.code === selectedCode && "bg-muted/60"
                         )}
+                        tabIndex={0}
+                        onKeyDown={(event) => {
+                          if (
+                            event.target === event.currentTarget &&
+                            (event.key === "Enter" || event.key === " ")
+                          ) {
+                            event.preventDefault();
+                            setSelectedCode(item.code);
+                          }
+                        }}
                         onClick={() => setSelectedCode(item.code)}
                       >
                         <TableCell className="tabular-nums text-xs text-muted-foreground">
