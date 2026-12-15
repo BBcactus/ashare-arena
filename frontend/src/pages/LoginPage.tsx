@@ -2,7 +2,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { LineChart, LogIn, ShieldAlert, UserPlus } from "lucide-react";
-import { Navigate, useLocation, useNavigate } from "react-router-dom";
+import { Navigate, useLocation, useNavigate } from "react-router";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";

@@ -1,7 +1,7 @@
 import type { AgentId } from "@/lib/identity-ids";
 import { useMemo, useState } from "react";
 import { Bot, ChevronDown, Wallet } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import {
   EmptyState,

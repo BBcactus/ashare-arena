@@ -49,7 +49,7 @@ import {
 import type { MyAccount } from "@/lib/account-types";
 import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 function AccountLabel({ account }: { account: MyAccount }) {
   return (

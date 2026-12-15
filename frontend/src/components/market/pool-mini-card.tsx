@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import { CardTitle, Card, CardContent, CardHeaderRow } from "@/components/ui/card";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button"

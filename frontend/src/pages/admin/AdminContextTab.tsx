@@ -12,7 +12,7 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
  */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router";
 import {
   Inbox,
   RefreshCw,

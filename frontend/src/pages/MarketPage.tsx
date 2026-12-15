@@ -7,8 +7,8 @@ import {
   CardHeaderRow,
 } from "@/components/ui/card";
 import { ErrorState } from "@/components/market/data-state";
-import { Link } from "react-router-dom";
-import { useNavigate } from "react-router-dom";
+import { Link } from "react-router";
+import { useNavigate } from "react-router";
 
 import { AuctionCard } from "@/components/market/auction-card";
 import { EmotionSummary } from "@/components/market/emotion-summary";

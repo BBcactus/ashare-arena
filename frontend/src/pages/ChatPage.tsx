@@ -1,7 +1,7 @@
 import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useMemo, useState } from "react";
 import { Menu, PartyPopper, PlugZap } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { CreateAgentDialog } from "@/components/agent-create-dialog";
 import { AgentConnectDialog } from "@/components/agents/agent-connect-dialog";

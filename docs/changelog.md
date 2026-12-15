@@ -11,6 +11,29 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：前端依赖跨大版本升级（react-router 7 / Vite 6 / ECharts 6，2026-12-15）
+
+- **范围**：只动 `frontend/`——`package.json` / `package-lock.json`、全量路由 import、`reports/frontend-s3/visual-admin.tsx`（历史视觉验收夹具的 import），以及 `frontend/CLAUDE.md`、`docs/reuse-and-build.md` 的包名/Node 口径。不改后端依赖、业务逻辑、页面语义与接口参数。
+- **版本表（旧 → 新，理由）**：
+  - `react-router-dom` 6.30.6 → **`react-router` 7.18.7**（v7 起 DOM 包只是 re-export 薄壳，官方升级说明建议直接从根包 import；清 4 条 advisory：ReDoS high + 3 条 open-redirect / deserializeErrors 注入 moderate，修复线 7.18.3 / 7.18.7）
+  - `vite` 5.4.21 → **6.4.6**（清 8 条 advisory：launch-editor 5 条、optimized deps `.map` 路径穿越、`server.fs.allow/deny` 绕过、custom middleware 跨源执行，含 1 条 high；advisory 范围 <=6.4.3，6.4.6 是 6.x 最新）
+  - `echarts` 5.6.0 → **6.1.0**（清 GHSA-fgmj-fm8m-jvvx 存储 XSS，fix 版本即 6.1.0）
+  - `@vitejs/plugin-react` 4.7.0 → **5.2.0**（peer 支持 Vite 6；6.x 只支持 Vite 8，不能与 6 配对）
+  - `esbuild` 0.21.5 → **0.25.12**（Vite 6 传递依赖，清 GHSA-67mh-4wv8-2f99 dev-server 同源读）
+  - 无 `vitest`：前端测试是 Node 原生 `node:test` 直接跑 `.ts`（`docs/testing.md`），不存在与 Vite 6 的版本配对问题。
+- **迁移改动**：
+  - 路由 import 全量由 `react-router-dom` 改为 `react-router`（`BrowserRouter` / `MemoryRouter` / `Routes` / `Route` / `Link` / `NavLink` / `Navigate` / `Outlet` / `useNavigate` / `useLocation` / `useParams` / `useSearchParams` 都在 v7 根包）；`market-index-detail-link.test.ts` 的 `StaticRouter` 从 `react-router-dom/server.js` 改根包导出。
+  - `reports/frontend-s3/visual-admin.tsx` 同步 import：Vite 6 的依赖扫描会把它拉进来，不改会直接 unresolved 报错。
+  - `vite.config.ts` 未改：`define` / `resolve.alias` / `server.proxy` 在 Vite 6 语义不变；`import.meta.env` 用法不变；无 CJS 互操作诉求。
+  - ECharts 6 默认主题（配色、图例默认位置、坐标轴防溢出）变了，但本项目图表全部显式给 `itemStyle` / `lineStyle` / 轴色（`chart-theme.ts` 是唯一 hex 出处），实际只 tooltip 气泡底色/箭头跟随新主题；K 线 / 五档 / 记忆图谱渲染已真机走查。
+  - **Node 最低版本 20**：react-router 7 `engines >=20`，Vite 6 `^18 || ^20 || >=22`；CI 钉 Node 20，不受影响。
+- **验证**：
+  - `npm audit`：critical 0 / high 2 / moderate 3 / **total 5** → **0**；重点三条（echarts XSS、esbuild dev-server、vite/launch-editor、react-router）全部清零。
+  - 前端门禁：`npx tsc -b --noEmit` 0 error；`npm run lint` 存量 10 / 新增 0；`npm test` **484 passed / 0 failed**；`npm run build`（vite 6.4.6）2954 modules，JS 2,975.02 kB（gzip 903.95）/ CSS 68.26 kB；升级前 2914 modules、JS 2,804.10 kB（gzip 860.49）/ CSS 68.29 kB（JS +6.1%，来自 react-router 7 与 echarts 6，本片未做拆包）。
+  - **真跑走查**（一次性库 `ashare_arena_deps2_7v5r_20261215_1820_k3m`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、结束 DROP；`MATCHER_FORCE_SESSION=true` 且仅桩掉交易侧 market port 以便收盘后下单，其余全真链路；Chrome 158 + Playwright 1.66 实操作）：登录 → agent 列表 → 账户页 UI 下单（600601 100 股 @10.50 受理）→ `PUT /order/{id}` 改单（10.50→10.51，新单 id 4）→「委托」tab UI 撤单（表格出现「已撤单」）→ 记忆图谱（3 节点 / 2 条边，tooltip 实际渲染 title/描述/tags/互引数）→ 管理端 agent 记忆页同图 → K 线页（日线 tooltip 显示 OHLC/MA/成交量/MACD）→ 401：清 token 访问 `/me/agents` 跳 `/login` → 429：连错 6 次登录显示「登录尝试过于频繁，请稍后再试」→ operator 账号访问 `/admin/admins` 显示「无权限执行该操作」。
+  - 后端未受影响：全量 `pytest tests -m "not env_data"`（同一临时库、去代理）→ **7271 passed, 28 skipped, 32 deselected**（577s，exit 0）；`ruff check app tests` All checks passed（`scripts/` 的 8 条 EXE001/BLE001/RUF034 来自共享 venv 的 ruff 0.17.6 默认规则面扩大，基线文件未改，与本片无关）；`check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261292_order_replaced_by`；listener 版本门禁跳过（未动）。
+- **未解 / 已知**：① 记忆图谱 tooltip 的 HTML 转义修复在 **PR #335（仍 OPEN）**——本分支基线 develop 上没有 `frontend/src/lib/html-escape.ts`；用 agent 可控字段的干净 payload 实测 `window.__deps2Xss=1` **仍会执行**（存储型 XSS），本 PR 未修复也未引入，等 #335 合并后升级线要回归 tooltip；本分支未改 `MemoryGraphChart.tsx` / `kline-tools.ts`，两条线合并不冲突。② 前端没有「改单」入口，走查改单走 `PUT /order/{id}`（既有缺口，不在本片范围）。
+
 ### ✅ 已落地：UI 视觉语言 W2——表头对齐、标题层级、状态语义色与抽屉关闭（I06/I16/I17/I42，2026-12-15）
 
 - **范围**：`frontend/src/index.css`、`components/ui/{table,data-table,card,sheet}.tsx`、`components/layout/page-header.tsx`、`tailwind.config.js`，以及直接受影响的表格/页面；新增 `lib/load-tsx.ts` 与 `ui/{table,card,sheet}.test.ts`。不改后端、API、页面查询、权限/资金/赛事交易语义；不引入依赖或改锁文件。审计基线 `86f0dfe0`，本分支从 `bfe8037a` 开工，集成时 rebase 到 `origin/develop` `46fa261e`（含 W1 #334）。

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Trophy } from "lucide-react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router";
 import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { ContestDispatchCard } from "@/components/arena/contest-dispatch-card";

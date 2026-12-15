@@ -1,6 +1,6 @@
 import { aggregateKline, CHART_PERIODS, type ChartPeriod } from "@/lib/kline-tools";
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 

@@ -1,5 +1,5 @@
 import { EmptyState, ErrorState } from "@/components/market/data-state";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { chipSmClass } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";

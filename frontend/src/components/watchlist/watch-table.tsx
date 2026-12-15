@@ -3,7 +3,7 @@ import { Input } from "@/components/ui/input";
 import { useUpdateOwnerWatch, useDeleteOwnerWatch } from "@/lib/agent-queries";
 import type { MyAgent } from "@/lib/user-auth";
 import { watchExpired } from "@/lib/watchlist-expiry";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { Trash2 } from "lucide-react";
 import { DataTable } from "@/components/ui/data-table";
 import { TableCell } from "@/components/ui/table";

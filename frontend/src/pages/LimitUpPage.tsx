@@ -7,7 +7,7 @@ import {
 } from "@/components/market/data-state";
 import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { useEffect, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
 import { FactorPanel, LimitUpBoard } from "@/components/market/limit-up-board";

@@ -137,13 +137,16 @@
 
 ## 6. 路由
 
-- `react-router-dom`，路由集中在 `App.tsx`。
+- `react-router`，路由集中在 `App.tsx`。
 - 5 栏路由：`/market`(行情) / `/watchlist`(自选) / `/chat`(对话·默认) / `/arena`(大赛) / `/me`(我的)；子路由用嵌套（行情个股详情用抽屉、我的嵌套持仓/日历/任务等入口）。
 - 新页面命名 kebab-case，如 `/order-detail`。
 
 ## 7. 技术栈约定
 
-React 18 + TS + Vite + Tailwind CSS + shadcn/ui + ECharts + zustand + TanStack Query + react-router-dom + lucide-react + clsx/tailwind-merge/cva。
+React 18 + TS + Vite + Tailwind CSS + shadcn/ui + ECharts + zustand + TanStack Query + react-router + lucide-react + clsx/tailwind-merge/cva。
+
+- **Node ≥ 20**：react-router 7 的 `engines` 是 `>=20`，Vite 6 是 `^18 || ^20 || >=22`；CI 钉 Node 20。
+- 路由直接依赖 `react-router`（v7 起 `react-router-dom` 只是 re-export 薄壳，已移除）。
 
 - 图标用 **lucide-react**，禁止混用其他图标库。
 - 样式合并用 `cn()`（`lib/utils.ts`，clsx + tailwind-merge）。

@@ -3,7 +3,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { Activity } from "lucide-react"
 import { useEffect, useState } from "react"
-import { useNavigate, useSearchParams } from "react-router-dom"
+import { useNavigate, useSearchParams } from "react-router"
 
 import { AuctionProcessSheet } from "@/components/market/auction-process-sheet";
 import { Badge } from "@/components/ui/badge"

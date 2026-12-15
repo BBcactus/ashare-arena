@@ -1,5 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router";
 
 import { StockDetailContent } from "@/components/market/stock-detail";
 import { Button } from "@/components/ui/button";

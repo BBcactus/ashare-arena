@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { ChevronLeft } from "lucide-react";
-import { Link, useNavigate, type To } from "react-router-dom";
+import { Link, useNavigate, type To } from "react-router";
 
 import { Button } from "@/components/ui/button";
 

@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import { useQuote } from "@/lib/queries";
 export function StockLink({
   code,

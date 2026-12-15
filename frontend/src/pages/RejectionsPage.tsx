@@ -1,7 +1,7 @@
 import type { AgentId } from "@/lib/identity-ids";
 import { useMemo, useState } from "react";
 import { ChevronDown, ShieldAlert } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { PageHeader } from "@/components/layout/page-header";
 import {

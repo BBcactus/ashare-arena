@@ -10,7 +10,7 @@ import { isIdentityId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useState, type ReactNode } from "react";
 import { Bot, Pencil, Settings } from "lucide-react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router";
 
 import { OrderPanel } from "@/components/portfolio/order-panel";
 import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";

@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { ErrorState } from "@/components/market/data-state";
 import { MarketIndexDetailLink } from "@/components/market/market-index-detail-link";
