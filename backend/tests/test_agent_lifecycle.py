@@ -209,8 +209,20 @@ class FakeIdentityRepo:
     async def get_pairing_by_hash(self, code_hash: str) -> PairingCode | None:
         return next((p for p in self.pairings.values() if p.code_hash == code_hash), None)
 
-    async def mark_pairing_used(self, pairing_id: int, at: datetime) -> None:
-        self.pairings[pairing_id] = replace(self.pairings[pairing_id], used_at=at)
+    async def claim_pairing_code(self, pairing_id: int, at: datetime) -> bool:
+        code = self.pairings.get(pairing_id)
+        if code is None or code.used_at is not None:
+            return False
+        self.pairings[pairing_id] = replace(code, used_at=at)
+        return True
+
+    async def invalidate_pairing_codes(self, agent_id: int, at: datetime) -> int:
+        count = 0
+        for pairing_id, code in list(self.pairings.items()):
+            if code.agent_id == agent_id and code.used_at is None:
+                self.pairings[pairing_id] = replace(code, used_at=at)
+                count += 1
+        return count
 
     async def commit(self) -> None:
         self.commits += 1
@@ -320,6 +332,7 @@ async def test_delete_with_history_soft_deletes_and_emits_p0_event():
     purge = FakePurge(has_history=True)
     agent = repo.seed(engine=AgentEngine.CODEX)
     key = repo.seed_key(agent)
+    _plain, pairing = await IssuePairingCode(repo).execute(agent_id=1, now=NOW)
 
     result = await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
 
@@ -327,6 +340,8 @@ async def test_delete_with_history_soft_deletes_and_emits_p0_event():
     assert result.agent.status is AgentStatus.DISABLED
     assert repo.agents[1].deleted_at == NOW
     assert repo.keys[key.id].status is ApiKeyStatus.REVOKED
+    # 未兑换的配对码一并作废：软删是终态，旧码不能再换出 apikey 复活 agent。
+    assert repo.pairings[pairing.id].used_at == NOW
     assert purge.hard_deleted == []
     (event,) = repo.emitted
     assert event.type == "agent.deleted"
@@ -373,3 +388,23 @@ async def test_pairing_code_hashes_secret_and_records_engine():
     assert code.engine is AgentEngine.DSH
     assert code.code_hash == hash_secret(plain)
     assert plain not in {p.code_hash for p in repo.pairings.values()}
+
+
+@pytest.mark.asyncio
+async def test_soft_deleted_agent_rejects_issue_and_exchange():
+    """软删是终态：既不能再签新码，旧码也不能把 agent 换回来（不依赖 purge 删行）。"""
+    from app.shared.kernel.errors import NotFound
+
+    repo = FakeIdentityRepo()
+    agent = repo.seed()
+    plain, _pairing = await IssuePairingCode(repo).execute(agent_id=agent.id, now=NOW)
+    # 模拟「配对码行还在、agent 已软删」：DeleteAgent 的 purge 也会删行，但
+    # 用例层端口的不变量不能靠别的组件兜底。
+    await repo.mark_agent_deleted(agent.id, NOW)
+
+    with pytest.raises(NotFound):
+        await IssuePairingCode(repo).execute(agent_id=agent.id, now=NOW)
+    with pytest.raises(NotFound):
+        await ExchangePairingCode(repo).execute(
+            code=plain, now=NOW + timedelta(minutes=1)
+        )

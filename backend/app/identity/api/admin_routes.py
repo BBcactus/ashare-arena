@@ -20,6 +20,13 @@ from app.identity.application.admin_auth import (
 )
 from app.identity.domain.admin import AdminPrincipal, AdminSession, AdminUser
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
+from app.identity.infrastructure.throttle import SqlAuthThrottle
+from app.shared.audit.context import (
+    client_ip as audit_client_ip,
+)
+from app.shared.audit.context import (
+    rate_limit_client_ip,
+)
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
@@ -48,7 +55,25 @@ class ChangePasswordBody(BaseModel):
 
 
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    """审计/会话用客户端 IP：与 `shared.audit.context.client_ip` 同一最左口径。
+
+    反代之后 `request.client` 是代理地址，直接取会让审计塌缩成代理 IP；所以只在
+    `TRUST_PROXY_HEADERS=true` 时读 `X-Forwarded-For` 最左段，否则退回 TCP 对端。
+    """
+    return audit_client_ip(
+        request, trust_proxy_headers=settings.trust_proxy_headers
+    )
+
+
+def _throttle_ip(request: Request) -> str | None:
+    """认证限流用客户端 IP：取 `X-Forwarded-For` 最右值（最近可信代理追加）。
+
+    与审计 `_client_ip` 的最左口径分开：最左可被客户端伪造/旋转，不能用于
+    IP 维度限流；多段链取最右仍是可信代理追加的值，旋转最左不改变限流 key。
+    """
+    return rate_limit_client_ip(
+        request, trust_proxy_headers=settings.trust_proxy_headers
+    )
 
 
 def _user_payload(user: AdminUser) -> dict:
@@ -105,28 +130,40 @@ def _principal_payload(principal: AdminPrincipal) -> dict:
     }
 
 
-@router.post("/auth/login")
+@router.post("/auth/login", dependencies=[Depends(require_csrf)])
 async def login(body: LoginBody, request: Request, response: Response):
     """账号密码登录：签发 httpOnly Cookie，明文 token 只在响应头里出现。"""
-    require_csrf(request)
     policy = admin_auth_policy()
     result: LoginResult
     async with session_scope() as session:
         repo = SqlAdminRepository(session)
         try:
-            result = await LoginAdmin(repo).execute(
+            result = await LoginAdmin(
+                repo,
+                SqlAuthThrottle(
+                    session,
+                    retention_hours=settings.auth_throttle_retention_hours,
+                    cleanup_interval_seconds=(
+                        settings.auth_throttle_cleanup_interval_seconds
+                    ),
+                ),
+            ).execute(
                 username=body.username,
                 password=body.password,
                 ip=_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 policy=policy,
+                throttle_ip=_throttle_ip(request),
             )
         except DomainError as exc:
             await audit_record(
                 session,
                 AuditRecord(
                     actor_type="admin",
-                    actor_id=str(exc.detail.get("admin_user_id") or body.username.strip().lower()),
+                    actor_id=str(
+                        getattr(exc, "audit_actor_id", None)
+                        or body.username.strip().lower()
+                    ),
                     action="admin.login.failed",
                     result="rejected",
                     detail={"username": body.username, "reason": exc.code, **exc.detail},
@@ -165,10 +202,9 @@ async def login(body: LoginBody, request: Request, response: Response):
     )
 
 
-@router.post("/auth/logout")
+@router.post("/auth/logout", dependencies=[Depends(require_csrf)])
 async def logout(request: Request, response: Response):
     """登出：撤销当前会话并清 Cookie；会话已失效也返回成功（幂等）。"""
-    require_csrf(request)
     token = request.cookies.get(settings.admin_cookie_name)
     if token:
         async with session_scope() as session:

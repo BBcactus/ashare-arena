@@ -39,6 +39,7 @@ from tests.test_trading_order_atomicity_db import (
     _seed_position,
     _seed_security,
     _snapshot,
+    _tighten_deadlock_timeout,
 )
 from tests.test_trading_order_flow import FakeMarket, _book, _quote, _settings
 
@@ -87,7 +88,7 @@ async def _hold_account_then_position(
 ) -> None:
     """对手会话：按 `liquidation.execute` 的锁序（账户行 → 持仓行）持有两把锁。"""
     async with session_scope() as session:
-        await session.execute(text("set local deadlock_timeout = '100ms'"))
+        await _tighten_deadlock_timeout(session)
         await session.execute(text(_ACCOUNT_FOR_UPDATE), {"aid": account_id})
         account_locked.set()
         await advisory_taken.wait()
@@ -109,7 +110,7 @@ async def _place_buy_with_signal(
     errors: list[BaseException],
 ) -> None:
     async with session_scope() as session:
-        await session.execute(text("set local deadlock_timeout = '100ms'"))
+        await _tighten_deadlock_timeout(session)
         repo = _SignalAdvisoryRepo(session, advisory_taken)
         try:
             results.append(

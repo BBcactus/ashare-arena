@@ -8,6 +8,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.domain.models import (
@@ -26,6 +27,7 @@ from app.identity.domain.models import (
     SessionKind,
     UserAccount,
 )
+from app.identity.domain.registration import DuplicateUserAccountError
 from app.identity.infrastructure.models import (
     Agent as AgentRow,
 )
@@ -603,7 +605,16 @@ class SqlIdentityRepository:
             display_name=display_name,
         )
         self.session.add(row)
-        await self.session.flush()
+        try:
+            await self.session.flush()
+        except IntegrityError as exc:
+            # 并发同名注册：检查存在性与 INSERT 之间有窗口，唯一约束是最后一道闸。
+            # 先回滚当前事务（连同同一事务里刚创建的 principal），保证不留孤儿。
+            sqlstate = getattr(exc.orig, "sqlstate", None)
+            await self.session.rollback()
+            if sqlstate == "23505":
+                raise DuplicateUserAccountError from None
+            raise
         return _user_account(row)
 
     async def get_user_by_username(self, username: str) -> UserAccount | None:
@@ -762,10 +773,24 @@ class SqlIdentityRepository:
         row = (await self.session.execute(stmt)).scalars().first()
         return _pairing(row) if row is not None else None
 
-    async def mark_pairing_used(self, pairing_id: int, at: datetime) -> None:
-        await self.session.execute(
-            update(PairingCodeRow).where(PairingCodeRow.id == pairing_id).values(used_at=at)
+    async def claim_pairing_code(self, pairing_id: int, at: datetime) -> bool:
+        """原子占用：`used_at IS NULL` 才更新，靠行锁把并发兑换挡在门外。"""
+        result = await self.session.execute(
+            update(PairingCodeRow)
+            .where(PairingCodeRow.id == pairing_id, PairingCodeRow.used_at.is_(None))
+            .values(used_at=at)
+            .returning(PairingCodeRow.id)
         )
+        return result.scalar_one_or_none() is not None
+
+    async def invalidate_pairing_codes(self, agent_id: UUID, at: datetime) -> int:
+        result = await self.session.execute(
+            update(PairingCodeRow)
+            .where(PairingCodeRow.agent_id == agent_id, PairingCodeRow.used_at.is_(None))
+            .values(used_at=at)
+            .returning(PairingCodeRow.id)
+        )
+        return len(result.scalars().all())
 
     # -- session ----------------------------------------------------------
 

@@ -242,8 +242,10 @@ class FakeIdentityRepo:
     async def get_pairing_by_hash(self, code_hash: str) -> PairingCode | None:
         return next((p for p in self.pairings.values() if p.code_hash == code_hash), None)
 
-    async def mark_pairing_used(self, pairing_id: int, at: datetime) -> None:
-        code = self.pairings[pairing_id]
+    async def claim_pairing_code(self, pairing_id: int, at: datetime) -> bool:
+        code = self.pairings.get(pairing_id)
+        if code is None or code.used_at is not None:
+            return False
         self.pairings[pairing_id] = PairingCode(
             id=code.id,
             principal_id=code.principal_id,
@@ -251,8 +253,27 @@ class FakeIdentityRepo:
             code_hash=code.code_hash,
             expires_at=code.expires_at,
             used_at=at,
+            engine=code.engine,
             created_at=code.created_at,
         )
+        return True
+
+    async def invalidate_pairing_codes(self, agent_id: int, at: datetime) -> int:
+        count = 0
+        for pairing_id, code in list(self.pairings.items()):
+            if code.agent_id == agent_id and code.used_at is None:
+                self.pairings[pairing_id] = PairingCode(
+                    id=code.id,
+                    principal_id=code.principal_id,
+                    agent_id=code.agent_id,
+                    code_hash=code.code_hash,
+                    expires_at=code.expires_at,
+                    used_at=at,
+                    engine=code.engine,
+                    created_at=code.created_at,
+                )
+                count += 1
+        return count
 
     async def commit(self) -> None:
         self.commits += 1

@@ -28,6 +28,7 @@ export function LoginPage() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
   const [confirm, setConfirm] = useState("");
 
   const login = useMutation({
@@ -40,7 +41,7 @@ export function LoginPage() {
   });
 
   const register = useMutation({
-    mutationFn: () => registerUser(username, password, displayName),
+    mutationFn: () => registerUser(username, password, displayName, inviteCode),
     onSuccess: () => {
       // 注册成功直接登录，省一次输入
       login.mutate();
@@ -139,6 +140,15 @@ export function LoginPage() {
                     id="reg-name"
                     value={displayName}
                     onChange={(event) => setDisplayName(event.target.value)}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="reg-invite">邀请码（如需）</Label>
+                  <Input
+                    id="reg-invite"
+                    autoComplete="off"
+                    value={inviteCode}
+                    onChange={(event) => setInviteCode(event.target.value)}
                   />
                 </div>
                 <div className="space-y-2">

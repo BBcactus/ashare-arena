@@ -60,6 +60,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "admin.user.update": "修改用户",
     "admin.user.delete": "删除用户",
     "admin.user.reset_password": "重置用户密码",
+    "admin.user.unlock": "解除用户登录锁定",
     # ---- 管理端：Agent ----
     "admin.agent.update": "修改 Agent 绑定",
     "admin.agent.capabilities": "修改 Agent 能力覆盖",

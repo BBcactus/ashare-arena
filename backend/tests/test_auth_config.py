@@ -17,11 +17,14 @@ from typing import NamedTuple
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
+from pydantic import ValidationError
 from sqlalchemy import text
 
 from app.core.auth_config import (
     InsecureAuthConfig,
     auth_config_problems,
+    dev_anonymous_fallback_enabled,
+    dev_config_warnings,
     validate_auth_settings,
 )
 from app.core.config import Settings, settings
@@ -39,6 +42,10 @@ def _prod_settings(**overrides) -> Settings:
         "api_auth_required": True,
         "zt_owner_key": "z" * 32,
         "user_jwt_secret": "s" * 64,
+        "user_registration_open": False,
+        "public_base_url": "https://ashare-arena.cn",
+        # 测试会话的 conftest 把 env flag 打开了；这里显式钉住，避免「强配置」被环境变量污染。
+        "dev_anonymous_fallback": False,
     }
     base.update(overrides)
     return Settings(**base)
@@ -98,6 +105,75 @@ def test_prod_accepts_strong_config() -> None:
     assert auth_config_problems(_prod_settings()) == []
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "user_login_max_attempts",
+        "user_login_ip_max_attempts",
+        "user_login_window_minutes",
+        "user_login_lock_minutes",
+        "user_register_ip_max_requests",
+        "user_register_window_minutes",
+        "pairing_exchange_ip_max_requests",
+        "pairing_exchange_window_minutes",
+        "admin_login_max_attempts",
+        "admin_login_lock_minutes",
+        "admin_login_window_minutes",
+        "admin_login_ip_max_attempts",
+        "auth_throttle_retention_hours",
+        "auth_throttle_cleanup_interval_seconds",
+    ],
+)
+def test_throttle_config_rejects_non_positive(field: str) -> None:
+    """0 / 负数阈值会让限流永久 429 或窗口永不结束，启动期直接拒绝。"""
+    with pytest.raises(ValidationError):
+        Settings(**{field: 0})
+
+
+def test_auth_throttle_ip_secret_falls_back_to_jwt_secret() -> None:
+    configured = Settings(
+        app_env="dev",
+        user_jwt_secret="jwt-secret-for-hash",
+        auth_throttle_ip_hash_secret="",
+    )
+    assert configured.auth_throttle_ip_secret == "jwt-secret-for-hash"
+    dedicated = Settings(
+        app_env="dev",
+        user_jwt_secret="jwt-secret-for-hash",
+        auth_throttle_ip_hash_secret="dedicated-hash-secret",
+    )
+    assert dedicated.auth_throttle_ip_secret == "dedicated-hash-secret"
+
+
+def test_prod_rejects_open_registration_without_invite_code() -> None:
+    problems = auth_config_problems(_prod_settings(user_registration_open=True))
+    assert any("USER_REGISTRATION_OPEN" in p and "INVITE_CODE" in p for p in problems)
+    with pytest.raises(InsecureAuthConfig):
+        validate_auth_settings(_prod_settings(user_registration_open=True))
+
+
+def test_prod_accepts_open_registration_with_strong_invite_code() -> None:
+    settings = _prod_settings(
+        user_registration_open=True,
+        user_registration_invite_code="invite-code-123",
+    )
+    assert auth_config_problems(settings) == []
+
+
+def test_prod_rejects_short_invite_code() -> None:
+    problems = auth_config_problems(
+        _prod_settings(user_registration_open=True, user_registration_invite_code="short")
+    )
+    assert any("INVITE_CODE" in p and "过短" in p for p in problems)
+
+
+def test_dev_defaults_allow_open_registration_without_invite() -> None:
+    # dev 现有体验不变：自助注册默认开、不需要邀请码；只留一条启动告警
+    dev = Settings(app_env="dev")
+    assert auth_config_problems(dev) == []
+    assert any("USER_REGISTRATION_OPEN" in w for w in dev_config_warnings(dev))
+
+
 def test_validate_raises_insecure_auth_config() -> None:
     with pytest.raises(InsecureAuthConfig):
         validate_auth_settings(
@@ -112,6 +188,170 @@ def test_validate_raises_insecure_auth_config() -> None:
 
 def test_validate_passes_strong_prod_config() -> None:
     validate_auth_settings(_prod_settings())
+
+
+def test_prod_requires_public_base_or_allowed_hosts() -> None:
+    """非 dev 未配置对外地址：启动期拒绝（Host 不可信，不能回落到请求头）。"""
+    problems = auth_config_problems(
+        _prod_settings(public_base_url="", public_allowed_hosts="")
+    )
+    assert any("PUBLIC_BASE_URL" in problem for problem in problems)
+    with pytest.raises(InsecureAuthConfig):
+        validate_auth_settings(_prod_settings(public_base_url="", public_allowed_hosts=""))
+
+
+def test_prod_accepts_allowed_hosts_whitelist_without_public_base_url() -> None:
+    assert (
+        auth_config_problems(
+            _prod_settings(
+                public_base_url="", public_allowed_hosts="arena.example.com"
+            )
+        )
+        == []
+    )
+
+
+def test_prod_rejects_malformed_public_base_url() -> None:
+    for bad in (
+        "arena.example.com",
+        "ftp://arena.example.com",
+        "https://user:pass@arena.example.com",
+        "https://arena.example.com/path?x=1",
+        "https://",
+        "https://arena.example.com/$(id)",
+        " https://arena.example.com",
+    ):
+        problems = auth_config_problems(_prod_settings(public_base_url=bad))
+        assert any("PUBLIC_BASE_URL" in problem for problem in problems), bad
+
+
+def test_prod_accepts_uppercase_scheme_and_valid_hosts() -> None:
+    assert (
+        auth_config_problems(
+            _prod_settings(
+                public_base_url="HTTPS://Arena.Example.com/",
+                public_allowed_hosts="",
+            )
+        )
+        == []
+    )
+    assert (
+        auth_config_problems(
+            _prod_settings(
+                public_base_url="",
+                public_allowed_hosts="arena.example.com,10.0.0.5:8080,[::1]:8700",
+            )
+        )
+        == []
+    )
+
+
+def test_prod_rejects_any_invalid_allowed_hosts_entry() -> None:
+    """非法白名单项不能静默忽略：否则服务能起，但所有分发端点都 400。"""
+    problems = auth_config_problems(
+        _prod_settings(
+            public_base_url="",
+            public_allowed_hosts="arena.example.com,not a host,*.example.com",
+        )
+    )
+    joined = " | ".join(problems)
+    assert "PUBLIC_ALLOWED_HOSTS 含非法项" in joined
+    assert "not a host" in joined
+
+
+def test_prod_rejects_invalid_allowed_hosts_even_with_public_base_url() -> None:
+    """安全配置写错一项就拒启动，即使当前走 PUBLIC_BASE_URL、白名单暂时用不到。"""
+    problems = auth_config_problems(
+        _prod_settings(
+            public_base_url="https://arena.example.com",
+            public_allowed_hosts="*.example.com",
+        )
+    )
+    assert any("PUBLIC_ALLOWED_HOSTS 含非法项" in problem for problem in problems)
+
+
+def test_prod_rejects_allowed_hosts_with_no_valid_entry() -> None:
+    for raw in (" ", "   ", ",,,", "not a host", "*.example.com", "http://x"):
+        problems = auth_config_problems(
+            _prod_settings(public_base_url="", public_allowed_hosts=raw)
+        )
+        joined = " | ".join(problems)
+        assert "PUBLIC_ALLOWED_HOSTS" in joined, raw
+        # 必须明确是「没有合法项」，而不是被空串检查误判为未配置
+        assert "没有合法项" in joined, raw
+
+
+def test_dev_anonymous_fallback_defaults_off() -> None:
+    """安全整改 A：dev 匿名兜底默认关闭（显式 opt-in）。"""
+    assert Settings.model_fields["dev_anonymous_fallback"].default is False
+    assert (
+        dev_anonymous_fallback_enabled(
+            Settings(app_env="dev", dev_anonymous_fallback=False)
+        )
+        is False
+    )
+    assert (
+        dev_anonymous_fallback_enabled(
+            Settings(app_env="test", dev_anonymous_fallback=False)
+        )
+        is False
+    )
+
+
+def test_dev_anonymous_fallback_requires_dev_env_optin_and_no_forced_auth() -> None:
+    assert dev_anonymous_fallback_enabled(
+        Settings(app_env="dev", dev_anonymous_fallback=True)
+    )
+    assert not dev_anonymous_fallback_enabled(
+        Settings(app_env="dev", dev_anonymous_fallback=True, api_auth_required=True)
+    )
+    assert not dev_anonymous_fallback_enabled(
+        Settings(app_env="prod", dev_anonymous_fallback=True)
+    )
+    assert not dev_anonymous_fallback_enabled(
+        Settings(app_env="", dev_anonymous_fallback=True)
+    )
+
+
+def test_dev_warnings_reflect_fallback_optin() -> None:
+    off = " ".join(
+        dev_config_warnings(Settings(app_env="dev", dev_anonymous_fallback=False))
+    )
+    assert "DEV_ANONYMOUS_FALLBACK=true" not in off
+    assert "owner:dev 兜底" not in off
+    on = " ".join(
+        dev_config_warnings(Settings(app_env="dev", dev_anonymous_fallback=True))
+    )
+    assert "DEV_ANONYMOUS_FALLBACK=true" in on
+    assert "owner:dev 兜底" in on
+
+
+def test_empty_or_common_flag_spellings_do_not_crash_startup() -> None:
+    """`.env` 里 `DEV_ANONYMOUS_FALLBACK=` 留空按 false；1/yes/on 等常见写法也认。"""
+    assert Settings(dev_anonymous_fallback="").dev_anonymous_fallback is False
+    assert Settings(dev_anonymous_fallback="  ").dev_anonymous_fallback is False
+    for raw in ("1", "true", "TRUE", "yes", "On"):
+        assert Settings(dev_anonymous_fallback=raw).dev_anonymous_fallback is True
+    for raw in ("0", "false", "NO", "off"):
+        assert Settings(dev_anonymous_fallback=raw).dev_anonymous_fallback is False
+
+
+def test_whitespace_owner_key_is_treated_as_unset() -> None:
+    """`X-ZT-Key: ' '` 不能匹配纯空白配置：启动时 strip，空白即未配置。"""
+    blank = Settings(app_env="prod", zt_owner_key="   ")
+    assert blank.zt_owner_key == ""
+    assert any("ZT_OWNER_KEY" in problem for problem in auth_config_problems(blank))
+    assert Settings(zt_owner_key="  real-key  ").zt_owner_key == "real-key"
+
+
+def test_non_dev_optin_flag_is_reported_as_config_problem() -> None:
+    """非 dev 环境把 DEV_ANONYMOUS_FALLBACK 打开是无效配置，必须报出来。"""
+    problems = auth_config_problems(
+        _prod_settings(dev_anonymous_fallback=True)
+    )
+    assert any("DEV_ANONYMOUS_FALLBACK" in problem for problem in problems)
+    assert auth_config_problems(_prod_settings(dev_anonymous_fallback=False)) == []
+
 
 
 # --------------------------------------------- 非 dev 环境关闭匿名兜底（真库）
@@ -174,9 +414,10 @@ async def agent(api_client: AsyncClient) -> AsyncIterator[AgentFixture]:
 async def test_prod_config_blocks_anonymous_apikey_self_service(
     api_client: AsyncClient, agent: AgentFixture, monkeypatch
 ) -> None:
-    """审计 P2-4：非 dev 环境即使 `api_auth_required=false`，匿名也不能签发 apikey。"""
+    """审计 P2-4：非 dev 环境即使 `api_auth_required=false` / dev 兜底开关为 true，匿名也不能签发 apikey。"""
     monkeypatch.setattr(settings, "app_env", "prod")
     monkeypatch.setattr(settings, "api_auth_required", False)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", True)
     monkeypatch.setattr(settings, "zt_owner_key", "")
 
     response = await api_client.post(
@@ -190,9 +431,10 @@ async def test_prod_config_blocks_anonymous_apikey_self_service(
 async def test_dev_config_keeps_anonymous_apikey_self_service(
     api_client: AsyncClient, agent: AgentFixture, monkeypatch
 ) -> None:
-    """显式 dev（本项目默认）保留本地便利：不配置 owner key 也能签 apikey。"""
+    """显式 dev + 显式 opt-in 保留本地便利：不配置 owner key 也能签 apikey。"""
     monkeypatch.setattr(settings, "app_env", "dev")
     monkeypatch.setattr(settings, "api_auth_required", False)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", True)
     monkeypatch.setattr(settings, "zt_owner_key", "")
 
     response = await api_client.post(
@@ -209,6 +451,7 @@ async def test_prod_config_disables_anonymous_agent_fallback(
     """`require_agent` 的 dev 兜底同样只在 dev 环境生效：生产匿名 → 401。"""
     monkeypatch.setattr(settings, "app_env", "prod")
     monkeypatch.setattr(settings, "api_auth_required", False)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", True)
     monkeypatch.setattr(settings, "dev_principal_id", agent.principal_id)
 
     response = await api_client.get("/api/v1/agent/me")
@@ -221,6 +464,7 @@ async def test_dev_config_keeps_agent_fallback(
 ) -> None:
     monkeypatch.setattr(settings, "app_env", "dev")
     monkeypatch.setattr(settings, "api_auth_required", False)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", True)
     monkeypatch.setattr(settings, "dev_principal_id", agent.principal_id)
 
     response = await api_client.get("/api/v1/agent/me")

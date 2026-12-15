@@ -1046,6 +1046,97 @@ async def test_replace_counts_as_new_order_for_daily_trade_limit() -> None:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
 
 
+async def test_replace_gate_uses_remaining_exposure_not_full_qty() -> None:
+    """M2：filled_qty>0 时，风控敞口必须按 new_qty−filled_qty 计。
+
+    改到 800 股但已成交 400 股，新单只新增 400 股敞口（4%），应放行；
+    若把闸门误改回全量 800 股（8%），会在 max_position_pct=5% 下被拒。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        await _place(principal_id, price="10.00", qty=1000)
+        snap = await _snapshot(account_id)
+        old = snap["orders"][0]
+        await _mark_partial(old.id, filled_qty=400, filled_amount="4000.00")
+        await _sync_frozen(account_id)
+        await _update_rules(
+            account_id,
+            AccountRules(
+                mandate=MandateLimits(
+                    max_position_pct=Decimal("0.05"),
+                    max_gross_pct=Decimal("1.00"),
+                    max_daily_loss_pct=Decimal("1.00"),
+                    max_trades_per_day=100,
+                )
+            ),
+        )
+
+        result = await _replace(principal_id, old.id, price="10.00", qty=800)
+        assert result.fact["filled_qty"] == 400
+        assert result.fact["remaining_qty"] == 400
+        assert result.fact["status"] == "partial"
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_replace_archived_after_precheck_is_rejected_under_lock() -> None:
+    """M3：预检后、取锁前账户被归档，锁内重读必须拒 404，旧单零副作用。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        await _place(principal_id, price="10.00", qty=100)
+        before = await _snapshot(account_id, principal_id=principal_id)
+        old_id = before["orders"][0].id
+
+        class _ArchiveBeforeLockRepo(SqlTradingRepository):
+            def __init__(self, session, *, account_id: UUID, now: datetime):
+                super().__init__(session)
+                self._archive_account_id = account_id
+                self._archive_now = now
+                self._archived = False
+
+            async def try_lock_account(self, account_id: UUID) -> bool:
+                if not self._archived:
+                    self._archived = True
+                    async with session_scope() as other:
+                        await SqlTradingRepository(other).update_account_archived_at(
+                            self._archive_account_id, self._archive_now
+                        )
+                return await super().try_lock_account(account_id)
+
+        async with session_scope() as session:
+            repo = _ArchiveBeforeLockRepo(session, account_id=account_id, now=NOW)
+            with pytest.raises(NotFound) as exc:
+                await replace_order(
+                    repo,
+                    _market(),
+                    _settings(),
+                    ReplaceOrderCommand(
+                        order_id=old_id, price=Decimal("10.10"), qty=200
+                    ),
+                    principal_id=principal_id,
+                    now=NOW,
+                )
+        assert exc.value.code == "account.not_found"
+
+        after = await _snapshot(account_id, principal_id=principal_id)
+        assert [(o.id, o.status) for o in after["orders"]] == [
+            (o.id, o.status) for o in before["orders"]
+        ]
+        assert after["orders"][0].replaced_by_order_id is None
+        assert after["frozen_cash"] == before["frozen_cash"]
+        # 锁内拒单会补 rejected 审计；订单/冻结/成交不变
+        assert after["audits"][-1].action == "replace_order"
+        assert after["audits"][-1].result == "rejected"
+        await _assert_invariants(account_id)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
 # ------------------------------------------------------- 8 卖单
 
 

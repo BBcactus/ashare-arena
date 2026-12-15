@@ -838,7 +838,7 @@ order_cancel_all(
 `orders.cancel_orders`（过滤、200/cursor 分页、`include_triggers`、逐单事件、批量审计）、
 公共撤单 helper `orders.cancel_order_locked`（单笔撤单 / 批量撤 / 清算收口共用）、
 REST `PUT /api/v1/order/{order_id}` 与 `POST /api/v1/order/cancel-all`（静态路径在动态前）、
-MCP `order_replace` / `order_cancel_all`、迁移 `20261291_order_replaced_by`。
+MCP `order_replace` / `order_cancel_all`、迁移 `20261292_order_replaced_by`。
 
 与上文设计的偏差/补充：
 
@@ -878,6 +878,11 @@ MCP `order_replace` / `order_cancel_all`、迁移 `20261291_order_replaced_by`�
    `cancel_order_locked(protection_enabled=False, save_account_row=False)`，不再走批量撤的
    取锁/审计/保护联动路径。
 9. **MCP/文档计数**：S1/S2 及其他切片后工具总数已是 96，本次 +2 = **98**（交易类 7 → 9）。
+10. **共管账户 `trade_rule` 边界（P3 遗留，本轮不改代码）**：改单网关里 `agent` 自设
+    `trade_rule` 按**原单 `agent_id`** 判——新单仍归属原 agent，不能因为改单调用方不同而
+    换一套额度；角色闸门（`agent_role_gate`）按**调用方**判，owner/principal 直接改单时
+    不因原 agent 角色被限。账户级 `rules`（板块/打法/mandate）与行情/资金/持仓仍按账户
+    与改单后口径判。该差异已登记到 `docs/roadmap.md` 行 3 与 changelog 集成段。
 
 ## 8. S4 委托状态机补全 + 事件
 

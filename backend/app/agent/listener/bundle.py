@@ -17,6 +17,7 @@ import 其中任何一个都不该再让打包逻辑跟着改；这些模块没�
 from __future__ import annotations
 
 import ast
+import hashlib
 import io
 import pathlib
 import zipfile
@@ -24,6 +25,9 @@ from collections import deque
 
 from app.agent.listener import MIN_PYTHON, __version__
 from app.agent.listener.install_scripts import PS1, SH
+
+#: 固定条目时间戳：同样输入必须产出同样字节，否则 manifest 的 sha256 跨秒就对不上。
+_FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 
 BOOTSTRAP = '''"""一行启动：python run_listener.py --base-url ... --api-key ... --cli codex"""
 import sys
@@ -154,29 +158,49 @@ def _runtime_sources() -> list[pathlib.Path]:
     return ordered
 
 
+def _write_entry(zf: zipfile.ZipFile, name: str, data: bytes | str) -> None:
+    """固定时间戳 + 固定权限写 zip 条目，保证同一输入字节级可复现。"""
+    info = zipfile.ZipInfo(name, date_time=_FIXED_TIME)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = 0o644 << 16
+    zf.writestr(info, data.encode("utf-8") if isinstance(data, str) else data)
+
+
 def build_zip(base_url: str) -> bytes:
     backend_dir = APP_DIR.parent
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         # 包内保留 app.agent.listener 的层次，绝对导入才不会断
-        zf.writestr("app/__init__.py", "")
+        _write_entry(zf, "app/__init__.py", "")
         for source in _runtime_sources():
             rel = source.relative_to(backend_dir).as_posix()
-            zf.writestr(rel, source.read_text(encoding="utf-8"))
+            _write_entry(zf, rel, source.read_text(encoding="utf-8"))
         # 分发侧模块给个空壳：运行包里万一有 `import ...` 也不会断，但不带安装器实现
-        zf.writestr("app/agent/listener/bundle.py", "# 分发侧模块，运行包内不需要\n")
-        zf.writestr("app/agent/listener/install_scripts.py", "# 分发侧模块，运行包内不需要\n")
+        _write_entry(zf, "app/agent/listener/bundle.py", "# 分发侧模块，运行包内不需要\n")
+        _write_entry(
+            zf, "app/agent/listener/install_scripts.py", "# 分发侧模块，运行包内不需要\n"
+        )
         # 数据文件按 `__file__` 相对路径读，必须放在包内同一位置（见 DATA_FILES）
         for rel in DATA_FILES:
             path = APP_DIR / rel
             if not path.is_file():
                 raise FileNotFoundError(f"运行包缺少数据文件：{path}")
-            zf.writestr(f"app/{rel}", path.read_bytes())
-        zf.writestr("run_listener.py", BOOTSTRAP)
-        zf.writestr("requirements.txt", REQUIREMENTS)
-        zf.writestr("README.md", README.format(base=base_url, version=__version__))
-        zf.writestr("VERSION", __version__)
+            _write_entry(zf, f"app/{rel}", path.read_bytes())
+        _write_entry(zf, "run_listener.py", BOOTSTRAP)
+        _write_entry(zf, "requirements.txt", REQUIREMENTS)
+        _write_entry(zf, "README.md", README.format(base=base_url, version=__version__))
+        _write_entry(zf, "VERSION", __version__)
     return buf.getvalue()
+
+
+def build_package(base_url: str) -> tuple[bytes, dict[str, object]]:
+    """一次构建产出（zip 字节, 清单）：清单的 `sha256`/`size` 与字节同一来源。"""
+    blob = build_zip(base_url)
+    return blob, {
+        "version": __version__,
+        "sha256": hashlib.sha256(blob).hexdigest(),
+        "size": len(blob),
+    }
 
 
 def render_install_ps1(base_url: str) -> str:

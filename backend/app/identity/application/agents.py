@@ -205,6 +205,9 @@ class IssuePairingCode:
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        if agent.deleted_at is not None:
+            # 软删是终态：不能再签发新配对码（旧码在 DeleteAgent 里一并作废）。
+            raise NotFound("agent 不存在", code="agent.not_owned")
         plain = new_secret("pair_")
         code = await self.repo.create_pairing_code(
             principal_id=agent.principal_id,
@@ -241,9 +244,15 @@ class ExchangePairingCode:
             raise Forbidden("配对码已过期")
         if pairing.agent_id is None:
             raise Forbidden("配对码未绑定 agent")
+        # 原子闸：先查后写在并发下会 TOCTOU（6 路同时兑换全部成功）。
+        # `claim_pairing_code` 是 `UPDATE ... WHERE used_at IS NULL RETURNING`，
+        # 只有第一个请求能拿到；其余一律按「已使用」拒绝。
+        if not await self.repo.claim_pairing_code(pairing.id, now):
+            raise Forbidden("配对码已使用")
         agent = await self.repo.get_agent(pairing.agent_id)
-        if agent is None:
-            raise NotFound("agent 不存在")
+        if agent is None or agent.deleted_at is not None:
+            # 软删是终态：旧码不能复活 agent（DeleteAgent 也会把未兑换码作废）。
+            raise NotFound("agent 不存在", code="agent.not_owned")
         # 换引擎：配对码指定了新引擎时，先吊销旧引擎的凭据再发新 key，
         # 保证同一 agent 同时只有一个执行端在线（记忆/笔记不动）。
         engine = pairing.engine
@@ -258,7 +267,6 @@ class ExchangePairingCode:
             name=name,
             expires_at=now + timedelta(days=ttl_days),
         )
-        await self.repo.mark_pairing_used(pairing.id, now)
         if engine is not None:
             updated = await self.repo.set_agent_engine(agent.id, engine, now)
             agent = updated or agent
@@ -848,6 +856,8 @@ class DeleteAgent:
         for key in await self.repo.list_api_keys(agent.principal_id):
             if key.status == ApiKeyStatus.ACTIVE:
                 await self.repo.revoke_api_key(key.id, now)
+        # 软删是终态：未兑换的配对码一并作废，否则旧码能把删掉的 agent 换回可用 apikey。
+        await self.repo.invalidate_pairing_codes(agent_id, now)
         await self.repo.set_agent_engine(agent_id, None, None)
 
         report = await self.purge.inspect(agent_id)

@@ -826,10 +826,14 @@ class Listener:
         """空闲时把运行包换成服务端最新版，然后退出等待重启（见 updater 模块头）。"""
         if not payload or not self.config.auto_update or self._busy:
             return
-        latest = str(payload.get("latest_version") or "")
+        latest = str(payload.get("latest_version") or "").strip()
         from app.agent.listener import __version__
 
         if not latest or latest == __version__:
+            return
+        if not updater.is_valid_version(latest):
+            # 心跳响应是平台给的，但它同样要过路径安全这一关：版本号直接拼目录。
+            logger.warning("服务端下发的最新版本号非法：%r，忽略自更新", latest)
             return
         now = time.monotonic()
         if now - self._last_update_try < UPDATE_RETRY_SECONDS:
@@ -846,9 +850,9 @@ class Listener:
             return
 
         logger.info("发现新版本 v%s（当前 v%s），开始自更新", latest, __version__)
-        data = await self.client.download_package()
+        data = await self.client.download_package(expected_version=latest)
         if not data:
-            logger.warning("下载运行包失败，%d 秒后重试", int(UPDATE_RETRY_SECONDS))
+            logger.warning("下载或校验运行包失败，%d 秒后重试", int(UPDATE_RETRY_SECONDS))
             return
         try:
             new_dir = updater.apply_and_switch(data, version=latest, target=target)

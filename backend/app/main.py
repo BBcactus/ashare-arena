@@ -26,6 +26,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.types import ASGIApp
 
 from app.agent.api.admin_agent_routes import router as admin_agent_router
 from app.agent.api.admin_context_routes import router as admin_context_router
@@ -89,7 +90,8 @@ from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAc
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.auth_config import validate_auth_settings
 from app.core.config import settings
-from app.core.middleware import TraceMiddleware
+from app.core.middleware import SecurityHeadersMiddleware, TraceMiddleware
+from app.core.openapi_security import apply_openapi_security, openapi_paths
 from app.identity.api.admin_admin_routes import router as admin_admin_router
 from app.identity.api.admin_routes import router as admin_router
 from app.identity.api.admin_user_routes import router as admin_user_router
@@ -1183,7 +1185,37 @@ async def lifespan(app: FastAPI):
         logger.info("containers stopped")
 
 
-app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+class ArenaFastAPI(FastAPI):
+    """应用基类：安全响应头在最外层 + OpenAPI 按真实路由依赖声明 security。
+
+    `build_middleware_stack` 把 `SecurityHeadersMiddleware` 包在 Starlette 的
+    `ServerErrorMiddleware` 之外：未捕获异常（500）由后者直接生成响应，普通
+    `add_middleware` 挂在它里面会漏掉这层安全头与 Server 头清理（VULN-09）。
+    `openapi()` 在 FastAPI 生成规范后补 securitySchemes / operation.security
+    与 401/403 响应说明（VULN-08，见 core/openapi_security.py）。
+    """
+
+    def build_middleware_stack(self) -> ASGIApp:
+        return SecurityHeadersMiddleware(
+            super().build_middleware_stack(),
+            docs_enabled=bool(self.docs_url or self.redoc_url),
+        )
+
+    def openapi(self) -> dict[str, Any]:
+        schema = super().openapi()
+        apply_openapi_security(self, schema)
+        return schema
+
+
+_openapi_docs = openapi_paths(settings)
+app = ArenaFastAPI(
+    title=settings.app_name,
+    version="0.1.0",
+    lifespan=lifespan,
+    docs_url=_openapi_docs["docs_url"],
+    redoc_url=_openapi_docs["redoc_url"],
+    openapi_url=_openapi_docs["openapi_url"],
+)
 
 app.add_middleware(TraceMiddleware)
 app.add_middleware(McpPathMiddleware)
@@ -1218,7 +1250,11 @@ async def _audit_client_middleware(request: Request, call_next):
 async def domain_error_handler(request: Request, exc: DomainError) -> JSONResponse:
     """领域异常统一转 `{code,message,data}`；code 用默认 HTTP 状态码。"""
     logger.warning("domain error %s: %s", exc.code, exc.message)
-    return JSONResponse(status_code=exc.http_status, content=jsonable_encoder(api_error(exc)))
+    return JSONResponse(
+        status_code=exc.http_status,
+        content=jsonable_encoder(api_error(exc)),
+        headers=exc.response_headers(),
+    )
 
 
 @app.exception_handler(Exception)

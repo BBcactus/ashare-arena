@@ -10,14 +10,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
 import httpx
+
+from app.agent.listener.updater import is_valid_version
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +29,8 @@ logger = logging.getLogger(__name__)
 SSE_READ_TIMEOUT_SECONDS = 60.0
 #: 技能包下载上限：正常包几百 KB，超过这个数说明下到了错误页面/代理，直接拒绝
 MAX_SKILL_ZIP_BYTES = 8 * 1024 * 1024
+#: 运行包上限：正常包几 MB；超过说明响应不是运行包（或服务端异常），不落盘
+MAX_PACKAGE_BYTES = 64 * 1024 * 1024
 
 #: 「这轮回执已经过期」的服务端应答：新平台是 200 + `run_expired`；旧平台还是
 #: 409 `wake.run_replaced` / 422「此回执的运行编号已失效」。文案只给旧平台兜底，
@@ -363,16 +369,87 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 心跳失败不该打断唤醒循环
             return None
 
-    async def download_package(self) -> bytes | None:
-        """下载运行包（自更新用）。失败返回 None，不抛异常。"""
+    async def _fetch_package_manifest(self) -> dict[str, Any] | None:
+        """取 `/listener/package/manifest`；旧平台没有这个端点（404）返回 None。"""
         try:
             response = await self._shared().get(
-                self._url("/listener/package"), headers=self._headers
+                self._url("/listener/package/manifest"),
+                headers={**self._headers, "cache-control": "no-store"},
+            )
+        except Exception:  # noqa: BLE001 - 取不到清单就是这次不更新
+            return None
+        if response.status_code == 404:
+            return None
+        try:
+            response.raise_for_status()
+            return self._unwrap(response.json())
+        except (httpx.HTTPError, ValueError, ArenaError):
+            return None
+
+    async def download_package(self, *, expected_version: str = "") -> bytes | None:
+        """下载运行包并按清单校验 version / size / sha256；任何不符都返回 None。
+
+        为什么不能只信响应体：自更新会把 zip 解到 `pkg/<version>/` 再切换启动目录，
+        下载链路被中间人换包（或代理返回错误页）等于在用户机器上执行任意代码。
+        这里先取清单，再下载，再用同一份字节重算 sha256，三者一致才交给 updater；
+        失败只记 warning，保持当前版本继续跑，下次心跳再试。
+        """
+        manifest = await self._fetch_package_manifest()
+        if not manifest:
+            logger.warning("拿不到运行包清单（/listener/package/manifest），拒绝自动更新")
+            return None
+        version = str(manifest.get("version") or "").strip()
+        sha = str(manifest.get("sha256") or "").strip().lower()
+        size = manifest.get("size")
+        if not is_valid_version(version):
+            logger.warning("运行包清单版本号非法：%r，拒绝自动更新", version)
+            return None
+        if expected_version and version != expected_version:
+            logger.warning(
+                "运行包清单版本 %s 与心跳下发的 %s 不一致，拒绝自动更新",
+                version,
+                expected_version,
+            )
+            return None
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            logger.warning("运行包清单 sha256 格式异常，拒绝自动更新")
+            return None
+        if not isinstance(size, int) or isinstance(size, bool) or not (0 < size <= MAX_PACKAGE_BYTES):
+            logger.warning("运行包清单 size 非法：%r，拒绝自动更新", size)
+            return None
+        try:
+            response = await self._shared().get(
+                self._url("/listener/package"),
+                headers={**self._headers, "accept": "application/zip, application/octet-stream"},
             )
             response.raise_for_status()
-            return response.content
         except Exception:  # noqa: BLE001 - 更新失败只是这次不更，下次心跳再试
             return None
+        data = response.content
+        if len(data) != size:
+            logger.warning(
+                "运行包大小与清单不一致（清单 %d，实际 %d），拒绝自动更新",
+                size,
+                len(data),
+            )
+            return None
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != sha:
+            logger.warning(
+                "运行包 sha256 与清单不一致（清单 %s，实际 %s），拒绝自动更新",
+                sha[:12],
+                actual[:12],
+            )
+            return None
+        header_sha = (response.headers.get("x-package-sha256") or "").strip().lower()
+        header_version = (response.headers.get("x-listener-version") or "").strip()
+        if header_sha and header_sha != sha:
+            logger.warning("运行包响应头 sha256 与清单不一致，拒绝自动更新")
+            return None
+        if header_version and header_version != version:
+            logger.warning("运行包响应头版本与清单不一致，拒绝自动更新")
+            return None
+        return data
 
     async def bootstrap(self) -> dict[str, Any] | None:
         """服务端下发的启动自检包：版本 / 技能包地址与哈希 / MCP 挂载。

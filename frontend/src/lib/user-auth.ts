@@ -124,12 +124,15 @@ export function loginUser(username: string, password: string) {
 export function registerUser(
   username: string,
   password: string,
-  displayName = ""
+  displayName = "",
+  inviteCode = ""
 ) {
+  const code = inviteCode.trim();
   return apiPost<UserMe>("/auth/register", {
     username,
     password,
     display_name: displayName,
+    ...(code ? { invite_code: code } : {}),
   });
 }
 

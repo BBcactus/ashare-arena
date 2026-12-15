@@ -19,6 +19,7 @@ from app.identity.api.deps import AgentIdentityDep
 from app.identity.application.presence import ONLINE_TTL_SECONDS, is_online
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
+from app.shared.kernel.base_url import host_dependent_headers, public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_utc, to_beijing_iso
@@ -31,12 +32,14 @@ router = APIRouter(
 
 
 def _base_url(request: Request) -> str:
-    return str(request.base_url).rstrip("/")
+    """对外可达的 base：统一走 `public_base`（PUBLIC_BASE_URL / 白名单，禁止反射任意 Host）。"""
+    return public_base(request)
 
 
 @router.get("/version")
-async def listener_version() -> dict:
+async def listener_version(response: Response) -> dict:
     """当前发布版：安装脚本据此判断「要不要更新」，心跳据此判断「是不是旧版」。"""
+    response.headers.update(host_dependent_headers())
     return api_ok(
         {
             "version": __version__,
@@ -48,18 +51,37 @@ async def listener_version() -> dict:
 
 @router.get("/package")
 async def listener_package(request: Request) -> Response:
-    """运行包（zip）：解压即用，`pip install -r requirements.txt` 就够，不需要本仓库。"""
-    from app.agent.listener.bundle import build_zip
+    """运行包（zip）：解压即用，`pip install -r requirements.txt` 就够，不需要本仓库。
 
-    blob = build_zip(_base_url(request))
+    响应头带同一份构建的 sha256 / size，客户端可与 `/package/manifest` 交叉核对。
+    """
+    from app.agent.listener.bundle import build_package
+
+    blob, manifest = build_package(_base_url(request))
     return Response(
         content=blob,
         media_type="application/zip",
         headers={
             "content-disposition": f'attachment; filename="arena-listener-{__version__}.zip"',
             "x-listener-version": __version__,
+            "x-package-sha256": str(manifest["sha256"]),
+            "x-package-size": str(manifest["size"]),
+            **host_dependent_headers(),
         },
     )
+
+
+@router.get("/package/manifest")
+async def listener_package_manifest(request: Request, response: Response) -> dict:
+    """运行包清单 `{version, sha256, size}`：与 `/package` 同源构建、确定性可复现。
+
+    安装脚本下载运行包后先取这里（或响应头）的 sha256，不符或拿不到就拒绝解压。
+    """
+    from app.agent.listener.bundle import build_package
+
+    _, manifest = build_package(_base_url(request))
+    response.headers.update(host_dependent_headers())
+    return api_ok(manifest)
 
 
 @router.get("/install.ps1", include_in_schema=False)
@@ -72,14 +94,19 @@ async def listener_install_ps1(request: Request) -> Response:
     from app.agent.listener.bundle import render_install_ps1
 
     body = ("﻿" + render_install_ps1(_base_url(request))).encode("utf-8")
-    return Response(content=body, media_type="text/plain; charset=utf-8")
+    return Response(
+        content=body,
+        media_type="text/plain; charset=utf-8",
+        headers=host_dependent_headers(),
+    )
 
 
 @router.get("/install.sh", response_class=PlainTextResponse, include_in_schema=False)
-async def listener_install_sh(request: Request) -> str:
+async def listener_install_sh(request: Request, response: Response) -> str:
     """macOS/Linux 一键脚本：`curl -fsSL <base>/api/v1/listener/install.sh | sh -s -- --api-key ...`"""
     from app.agent.listener.bundle import render_install_sh
 
+    response.headers.update(host_dependent_headers())
     return render_install_sh(_base_url(request))
 
 

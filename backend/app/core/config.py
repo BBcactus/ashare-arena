@@ -5,7 +5,7 @@ from functools import lru_cache
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -113,6 +113,11 @@ class Settings(BaseSettings):
     # 对外可达的 base（部署到域名时填 https://ashare-arena.cn）。
     # 留空 = 从请求里推（本地开发就是这个行为）；取用统一走 shared/kernel/base_url.py
     public_base_url: str = ""
+    # 没配 PUBLIC_BASE_URL 时的 Host 白名单（逗号分隔，`host` 或 `host:port`，
+    # 规范化小写、去默认端口 80/443）。只有命中白名单的请求 Host（或可信代理的
+    # X-Forwarded-Host）才会被拼进对外分发内容；非 dev 环境两者都没配会拒绝启动。
+    # 本地 dev 未配置时只允许回落到本机 loopback / testserver。
+    public_allowed_hosts: str = ""
     # MCP Streamable HTTP 的 Host 白名单（SDK 的 DNS-rebinding 防护，见
     # app/agent/api/mcp_http.py）。环境变量名 `ARENA_MCP_ALLOWED_HOSTS`，逗号分隔，
     # 可带端口。值**合并**进默认白名单（localhost / 127.0.0.1 / [::1] 的裸名与任意
@@ -123,6 +128,18 @@ class Settings(BaseSettings):
     # 审计 client_ip 是否信 `X-Forwarded-For`：默认**不信**——这个头谁都能自带，
     # 信了等于允许伪造 IP；只有确实跑在 nginx/SLB 后面（由它覆写该头）才置 True
     trust_proxy_headers: bool = False
+    #: 接口文档（/docs、/redoc、/openapi.json）开关（安全整改 D：VULN-08）。
+    #: None = 按 APP_ENV 默认：dev/test/local 开，非 dev 关（404）。非 dev 即使显式
+    #: 置 True 也是匿名公开，部署方必须在反代/网络层加访问限制（docs/security.md）。
+    openapi_enabled: bool | None = None
+
+    @field_validator("openapi_enabled", mode="before")
+    @classmethod
+    def _blank_openapi_enabled_as_none(cls, value: object) -> object:
+        # .env 里写 `OPENAPI_ENABLED=`（留空）按「按环境默认」处理，而不是 bool 校验报错
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     # 数据源网络（东财边缘钉 IP，见 app/shared/net/edge.py）
     em_edge_enabled: bool = True
@@ -316,9 +333,15 @@ class Settings(BaseSettings):
     room_mentions_per_hour: int = 20
 
     # 身份接入（切片 D）
-    #: 读接口是否强制凭证。默认关 = 本地开发匿名兜底（仅 `APP_ENV=dev/test/local`
-    #: 生效；非 dev 环境启动时由 `app/core/auth_config.py` 校验，弱配置拒绝启动）。
+    #: 读接口是否强制凭证。true = 一律要凭证（生产必须在启动期校验为 true）。
+    #: 默认 false 本身不再提供匿名兜底——匿名兜底还需要下项 `dev_anonymous_fallback`
+    #: 显式开启（仅 `APP_ENV=dev/test/local` 生效；非 dev 启动期校验弱配置拒绝启动）。
     api_auth_required: bool = False
+    #: dev 匿名兜底显式开关（安全整改 A / VULN-01/02/12）：**默认关闭**。只有
+    #: `APP_ENV=dev/test/local` 且本项为 true、且 `API_AUTH_REQUIRED=false` 时，
+    #: 无凭证请求才回落到默认 agent 或 `owner:dev`；共享/内网/生产实例一律保持
+    #: 关闭，避免匿名请求落到某个真实 agent 或 owner 通道。
+    dev_anonymous_fallback: bool = False
     zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 403
     #: 服务间事件发布 token（item 92）：内部服务走 `POST /api/v1/events` 时用
     #: `X-Arena-Service-Token`。为空 = 服务通道关闭；不落日志、没有默认值。
@@ -339,7 +362,27 @@ class Settings(BaseSettings):
     # 用户登录（账号密码 → JWT）；agent 仍走 apikey，两条路并行
     user_jwt_secret: str = "dev-only-insecure-secret-change-me"
     user_jwt_ttl_hours: int = 168  # 7 天
-    user_registration_open: bool = True  # dev 允许自助注册；生产建议关掉改由 owner 开户
+    user_registration_open: bool = True  # dev 允许自助注册；非 dev 必须关闭或配邀请码（见 auth_config.py）
+    # 可选邀请码（VULN-05）：非空时自助注册必须携带匹配的 invite_code（常量时间比较，
+    # 错码与重名统一响应）；非 dev 环境 USER_REGISTRATION_OPEN=true 时必配（启动门禁）。
+    user_registration_invite_code: str = ""
+    # 认证防爆破（VULN-05，docs/security.md §一）：用户/admin 登录按「账号 + 来源 IP」
+    # 两个维度记失败并临时锁定；注册与配对码兑换按来源 IP 固定窗口限额。
+    # 计数落 `auth_throttle` 表（行锁串行化，跨进程/多实例安全）。
+    user_login_max_attempts: int = Field(default=5, ge=1)  # 单账号窗口内失败上限
+    user_login_ip_max_attempts: int = Field(default=20, ge=1)  # 单 IP 窗口内失败上限
+    user_login_window_minutes: float = Field(default=15.0, gt=0)
+    user_login_lock_minutes: float = Field(default=15.0, gt=0)
+    user_register_ip_max_requests: int = Field(default=5, ge=1)
+    user_register_window_minutes: float = Field(default=15.0, gt=0)
+    pairing_exchange_ip_max_requests: int = Field(default=20, ge=1)
+    pairing_exchange_window_minutes: float = Field(default=15.0, gt=0)
+    #: 节流行保留期 / 机会式清扫间隔（见 SqlAuthThrottle.cleanup_expired）。
+    #: 保留期必须大于最长窗口与锁定时长；默认 24h 远大于 15m。
+    auth_throttle_retention_hours: float = Field(default=24.0, gt=0)
+    auth_throttle_cleanup_interval_seconds: float = Field(default=600.0, gt=0)
+    #: `auth_throttle` 中 IP 的 HMAC 密钥；留空 = 用 `USER_JWT_SECRET`（非 dev 已校验强随机）。
+    auth_throttle_ip_hash_secret: str = ""
     # 新 agent 的默认授权（mandate 是硬约束，越权直接拒单）
     default_capital: float = 1_000_000.0
     # 本金池自助模拟入账（item 153）：模拟盘额度，不涉及真实资金。
@@ -361,8 +404,10 @@ class Settings(BaseSettings):
     admin_cookie_secure: bool = False  # 生产 HTTPS 环境置 True
     admin_session_hours: float = 8.0
     admin_idle_minutes: float = 30.0
-    admin_login_max_attempts: int = 5
-    admin_login_lock_minutes: float = 15.0
+    admin_login_max_attempts: int = Field(default=5, ge=1)
+    admin_login_lock_minutes: float = Field(default=15.0, gt=0)
+    admin_login_window_minutes: float = Field(default=15.0, gt=0)
+    admin_login_ip_max_attempts: int = Field(default=20, ge=1)
     admin_password_min_length: int = 12
     # 首次启动自动建超管：两者都非空且库里没有任何管理员时才生效
     admin_bootstrap_username: str = ""
@@ -390,6 +435,37 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def auth_throttle_ip_secret(self) -> str:
+        """`auth_throttle` 的 IP HMAC 密钥：专用值优先，留空用 JWT secret。"""
+        return self.auth_throttle_ip_hash_secret or self.user_jwt_secret
+
+    @field_validator("dev_anonymous_fallback", mode="before")
+    @classmethod
+    def _parse_optional_bool(cls, value: object) -> object:
+        """`.env` 里留空键（`DEV_ANONYMOUS_FALLBACK=`）按 false，不让进程起不来。
+
+        pydantic 对 bool 字段的空串会直接报校验错误；这里把空值/常见真值词
+        统一解析一遍，其余交给 pydantic 继续校验（乱写仍会报错）。
+        """
+        if value is None:
+            return False
+        if isinstance(value, str):
+            raw = value.strip().lower()
+            if not raw:
+                return False
+            if raw in {"1", "true", "yes", "on"}:
+                return True
+            if raw in {"0", "false", "no", "off"}:
+                return False
+        return value
+
+    @field_validator("zt_owner_key", mode="after")
+    @classmethod
+    def _strip_owner_key(cls, value: str) -> str:
+        """空白串等于没配：否则 `X-ZT-Key: ' '` 可能被当成合法 key。"""
+        return (value or "").strip()
 
 
 @lru_cache
