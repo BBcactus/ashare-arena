@@ -119,6 +119,16 @@ code_anchor: []
 - **浏览器（ego-browser 独立 TaskSpace，mock 18810 + dist 18811，未连真实后端/账号）**：用户端 1440×900 抽 `/market`、`/market/indexes`、`/market/indexes/sh000001`、`/chat`、`/me`、`/watchlist`、`/arena`、`/me/accounts`、账户详情、`/records`、`/notifications`、`/calendar`、`/me/agents`；用户端 375×812 抽同域行情/对话/我的与详情，页宽无横溢；Admin 1440×900 抽 `/admin`、agents、accounts、leaderboard、config、risk、events、notifications、audit、contests（补合成 presets/account-rule-options 后渲染），桌面不横向溢出。I18 键盘与 ARIA、I27 底部最后一张、I48 满 UUID 均逐项取 DOM/截图；证据在本分支外 `evidence/`。
 - **未测 / 剩余风险**：真实生产登录页、真实账号数据、读屏软件与键盘全站走查未做（不拉真实账号/不连生产）；Admin 手机化按任务不做；W1 同 query key 的后台刷新失败 stale 分支复核受全局关闭 `refetchOnWindowFocus` 限制，未单独触发，沿用 W1 既有验证；W2 只在 `documentElement.classList.add("dark")` 的隔离态测了 token，1440 正文 19.06、muted 7.76，通过，但产品没有主题切换入口，非本轮新增；I35 未知路由兜底仍为已登记缺口。
 
+### ✅ 已落地：请求体 chunked 全头判定 + 伪造 CL 不计时 + 日志/配置边界（2026-12-15）
+
+- **对抗复评 P0-1**：`_is_chunked` 改为遍历**全部** `Transfer-Encoding` 头（逗号拆分、大小写不敏感），任意一条含 `chunked` 即 411；`identity` + `chunked` 重复头伪装不再绕过（h11 会按 chunked 解析，旧实现只读首条，匿名 GET 单连接实测 76.5% CPU）。补 5 条用例（`identity+chunked`、`CHUNKED`、`chunked, identity`、`gzip, chunked`、持续 1 字节帧零读取）；变异回「只读首个头」两条变体立即红。
+- **对抗复评 P2-1**：墙钟只在收到第一块**非空** body（`more_body=True` 且 payload 非空）才启动，`Content-Length` 只参与预算计算；伪造 `Content-Length: 1000000` 的 GET/SSE 不再被 408 误断流/误报。补 `test_forged_content_length_does_not_start_timer`；变异回「按声明长度启动」立即红。
+- **复评 P3-1 日志注入**：拒绝 warning 的 `path` 经 `json.dumps` 转义控制字符并截断 200，`%0a` 不能伪造日志行（CWE-117）；补 `test_path_control_chars_are_escaped_in_rejection_log`。
+- **复评 P3-3 配置边界**：启动校验新增 `MAX_REQUEST_BODY_SECONDS > 0`、`MIN_RATE` 过小（读满字节上限 > 900s，等价关闭超时）与过大（> `BYTES/SECONDS`，不再放大预算）；`MAX_REQUEST_BODY_BYTES <= 0` 关闭整层时不校验。补边界用例。
+- **复评 P3-4 空 FRAMES**：`MAX_REQUEST_BODY_FRAMES=` 留空归一成 `None`（按字节推导），`.env.example` 可直接拷贝启动；新增用例。
+- **复评 P3-5 trace**：411/413/408 响应带 `X-Trace-Id`（上下文已有则复用，否则读请求头或新生成），warning 带 `trace_id`；补用例。P3-2 在 `docs/deployment.md` / `docs/security.md` 写明直调 uvicorn 需 `--no-proxy-headers`（`run.py` 已处理）。
+- **合并**：合入 develop `9777d977`（#344 停用 agent 全链路）与 `a9e30747`（#355 Node 口径），无冲突；确认 `raise_agent_access_blocked`（JWT 403 + `data.code`）、`_ensure_agent_can_issue_credential` 单一签发闸、`Authenticate` raise 语义与 agent 行锁序保留，前端仅 `react-router` 无 `react-router-dom`。
+
 ### ✅ 已落地：请求体拒绝可观测 + 408 实际预算 + 最低速率启动校验（2026-12-15）
 
 - **P3 408 文案**：`_timeout_message` 改用当时算出的实际预算（`max(下限, 字节/64KiB/s)`，如 128KiB@64KiB/s = 2s），不再固定写 `MAX_REQUEST_BODY_SECONDS` 下限，排障不会把 2s 预算误读成 30s/1s。新增 `test_timeout_message_reports_actual_budget_not_floor`。
