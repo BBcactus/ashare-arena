@@ -45,12 +45,19 @@ class IdentityRepositoryPort(Protocol):
     async def get_agent(self, agent_id: UUID) -> Agent | None: ...
 
     async def get_agent_for_update(self, agent_id: UUID) -> Agent | None:
-        """锁内重读 agent（`SELECT ... FOR UPDATE`，绕过会话身份映射）。
+        """取 agent 并**锁住行**（`SELECT ... FOR UPDATE`），直到本事务提交/回滚。
 
-        停启用的「读现状 → 写目标状态」必须在同一行锁内：否则管理员停用与 owner
-        恢复并发时，owner 先读 `paused`、管理员写 `disabled` 提交、owner 再写
-        `active`，终态被覆盖成 active（PR #344 复评 P3）。锁住行后再判定，
-        第二方要么看到新状态被拒，要么自己的写排在对方之后、由管理员最后落定。
+        删除与「签发凭据」（兑换配对码 / owner 发 apikey）必须持有同一把行锁，才能
+        串行化「删除吊销 → 并发兑换又建一把 key」这类交错：先到的先做完，后到的在
+        锁释放后读到**已提交**的 `deleted_at`，直接拒绝。
+
+        停启用的「读现状 → 写目标状态」也走这把锁：否则管理员停用与 owner 恢复
+        并发时，owner 先读 `paused`、管理员写 `disabled` 提交、owner 再写
+        `active`，终态被覆盖成 active（PR #344 复评 P3）。
+
+        调用方必须按同一顺序取锁（先 agent 行、再 pairing_code 行），否则兑换与删除
+        会互相等出死锁；`ExchangePairingCode` 因此把 agent 读提到 `claim_pairing_code`
+        之前。锁要持有到提交，别在拿到后提前 `commit()` 再写。
         """
         ...
 

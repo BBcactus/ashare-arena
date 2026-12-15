@@ -1,5 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router";
 
 import {
   EmptyState,

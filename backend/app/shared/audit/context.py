@@ -63,15 +63,24 @@ def rate_limit_client_ip(request: Request, *, trust_proxy_headers: bool) -> str 
     `TRUST_PROXY_HEADERS=true` 时，反代通常会覆写为单个客户端地址，或追加
     `$proxy_add_x_forwarded_for`（`客户端自带值, 真实对端`）。最左值可被客户端
     自带，只有最右值是最近一层可信代理追加的，因此限流取最右；与
-    `X-Forwarded-Proto` 的取法一致（PR #328）。审计 `client_ip` 仍保留最左段，
-    两者用途不同：审计要尽量还原用户声明的链路，限流只认可信代理追加的值。
+    `X-Forwarded-Proto` 的取法一致（PR #328）。
+
+    **必须合并所有同名头的所有值再取最右**：Starlette 的 `headers.get` 只看第一条
+    重复头，而 HTTP 允许客户端发多行 `X-Forwarded-For`——攻击者把伪造 IP 放第一行、
+    代理把真实对端追加到第二行，`get` 只会读到伪造值，旋转第一行就能绕过限流。
+
+    审计 `client_ip` 仍保留最左段，两者用途不同：审计要尽量还原用户声明的链路，
+    限流只认可信代理追加的值。
     """
     if trust_proxy_headers:
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            parts = [part.strip() for part in forwarded.split(",") if part.strip()]
-            if parts:
-                return parts[-1]
+        parts = [
+            part.strip()
+            for value in request.headers.getlist("x-forwarded-for")
+            for part in value.split(",")
+            if part.strip()
+        ]
+        if parts:
+            return parts[-1]
     client = request.client
     return client.host if client is not None else None
 

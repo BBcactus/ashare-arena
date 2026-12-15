@@ -7,7 +7,7 @@ import {
   useNavigate,
   useParams,
   useSearchParams,
-} from "react-router-dom";
+} from "react-router";
 
 import { AgentDynamic } from "@/components/agents/agent-dynamic";
 import { AgentCurrentStateCards } from "@/components/agents/agent-state-cards";

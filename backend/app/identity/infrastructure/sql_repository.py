@@ -438,20 +438,22 @@ class SqlIdentityRepository:
         return (await self._with_links([_agent(row)]))[0]
 
     async def get_agent_for_update(self, agent_id: UUID) -> Agent | None:
-        """锁内重读 agent：`populate_existing` 保证用库里的值，不拿身份映射快照。
+        """`SELECT ... FOR UPDATE` 锁 agent 行：删除/签发凭据串行化，停启用也共用。
 
-        停启用（`SetAgentStatus`）在同一事务里先锁行再判状态、再写；管理员停用
-        与 owner 恢复并发时，后到的一方要么读到 disabled 被 409 拒，要么写入排在
-        对方之后（由管理员最后落定），不会互相覆盖。
+        两个用途共用一把锁，文档见 `IdentityRepositoryPort.get_agent_for_update`：
+        删除 vs 兑换配对码/发 apikey 要串行，`SetAgentStatus` 的「读现状 → 写目标
+        状态」也要在同一行锁内（PR #344 复评 P3），否则并发停用会被 owner 恢复覆盖。
+
+        `populate_existing=True` 是必需的：等锁期间对方可能已提交软删，SQLAlchemy 默认
+        会把 identity map 里的旧对象原样返回，那就读不到刚提交的 `deleted_at`。
         """
-        row = (
-            await self.session.execute(
-                select(AgentRow)
-                .where(AgentRow.id == agent_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
+        stmt = (
+            select(AgentRow)
+            .where(AgentRow.id == agent_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.session.execute(stmt)).scalars().first()
         if row is None:
             return None
         return (await self._with_links([_agent(row)]))[0]

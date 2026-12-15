@@ -3,7 +3,7 @@ import type { AgentId } from "@/lib/identity-ids";
 import { toast } from "sonner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { AgentChannelBindings } from "@/components/agents/agent-channel-bindings";
 import { ErrorState } from "@/components/market/data-state";

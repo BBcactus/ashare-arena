@@ -2,7 +2,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { MarketNav } from "@/components/market/market-nav";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router";
 import { ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
