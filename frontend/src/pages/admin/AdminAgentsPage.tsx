@@ -1087,10 +1087,19 @@ export function AdminAgentDetailPage() {
 
       {detail.isLoading ? (
         <Skeleton className="h-64 w-full" />
-      ) : detail.isError || !detail.data ? (
+      ) : detail.isError ? (
         <Card>
-          <CardContent className="text-sm text-destructive">
-            {(detail.error as Error | null)?.message ?? "找不到这个 Agent。"}
+          <CardContent>
+            <ErrorState
+              message={(detail.error as Error | null)?.message ?? "读不到这个 Agent。"}
+              onRetry={() => void detail.refetch()}
+            />
+          </CardContent>
+        </Card>
+      ) : !detail.data ? (
+        <Card>
+          <CardContent>
+            <EmptyState message="找不到这个 Agent" />
           </CardContent>
         </Card>
       ) : (

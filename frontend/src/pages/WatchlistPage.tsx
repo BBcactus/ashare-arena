@@ -99,19 +99,36 @@ export function WatchlistPage() {
                 隐藏已过期
               </label>
               <AddWatchForm />
-              {watch.error ? (
+              {watch.error && visible.length === 0 ? (
                 <ErrorState
                   message={watch.error.message}
                   onRetry={() => void watch.refetch()}
                 />
               ) : (
-                <WatchTable
-                  items={visible}
-                  quotes={quotes}
-                  missing={quotesQuery.data?.fact?.missing ?? []}
-                  loading={watch.isPending}
-                  agents={agents}
-                />
+                <>
+                  {watch.error ? (
+                    <ErrorState
+                      inline
+                      message={`自选刷新失败，下面仍是上次的结果：${watch.error.message}`}
+                      onRetry={() => void watch.refetch()}
+                    />
+                  ) : null}
+                  {/* 行情是另一条请求：它挂了只影响报价列，自选列表和增删照旧可用。 */}
+                  {quotesQuery.error ? (
+                    <ErrorState
+                      inline
+                      message={`行情没取到，报价先空着：${quotesQuery.error.message}`}
+                      onRetry={() => void quotesQuery.refetch()}
+                    />
+                  ) : null}
+                  <WatchTable
+                    items={visible}
+                    quotes={quotes}
+                    missing={quotesQuery.data?.fact?.missing ?? []}
+                    loading={watch.isPending}
+                    agents={agents}
+                  />
+                </>
               )}
             </CardContent>
           </Card>

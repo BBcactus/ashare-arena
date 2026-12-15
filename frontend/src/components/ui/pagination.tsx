@@ -1,6 +1,7 @@
 import { ChevronLeft, ChevronRight } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { pageItems, paginationView } from "@/lib/pagination-model"
 import { cn } from "@/lib/utils"
 import type { PaginationMeta } from "@/lib/types"
 
@@ -75,19 +76,6 @@ interface PaginationProps {
   className?: string
 }
 
-/** 页码序列：首尾常驻，当前页左右各 1 页，其余用省略号。 */
-function pageItems(page: number, totalPages: number): (number | "gap")[] {
-  if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1)
-  const items: (number | "gap")[] = [1]
-  const start = Math.max(2, Math.min(page - 1, totalPages - 4))
-  const end = Math.min(totalPages - 1, Math.max(page + 1, 5))
-  if (start > 2) items.push("gap")
-  for (let i = start; i <= end; i += 1) items.push(i)
-  if (end < totalPages - 1) items.push("gap")
-  items.push(totalPages)
-  return items
-}
-
 /** 统一分页条：页码 + 上一页/下一页 + 可选每页条数。配合后端 `fact.pagination` 使用。 */
 export function Pagination({
   pagination,
@@ -97,10 +85,9 @@ export function Pagination({
   unit = "条",
   className,
 }: PaginationProps) {
-  if (!pagination || pagination.total_pages <= 0) return null
-  const { page, page_size: pageSize, total, total_pages: totalPages } = pagination
-  const from = total === 0 ? 0 : (page - 1) * pageSize + 1
-  const to = Math.min(page * pageSize, total)
+  const view = paginationView(pagination)
+  if (!view) return null
+  const { page, pageSize, total, totalPages, from, to, canPrevious, canNext } = view
 
   return (
     <div
@@ -134,10 +121,11 @@ export function Pagination({
           size="sm"
           variant="outline"
           className="h-7 px-2"
-          disabled={page <= 1}
+          aria-label="上一页"
+          disabled={!canPrevious}
           onClick={() => onChange(page - 1)}
         >
-          <ChevronLeft />
+          <ChevronLeft aria-hidden="true" />
         </Button>
         {pageItems(page, totalPages).map((item, index) =>
           item === "gap" ? (
@@ -150,6 +138,8 @@ export function Pagination({
               size="sm"
               variant={item === page ? "default" : "outline"}
               className="h-7 min-w-7 px-2"
+              aria-label={`第 ${item} 页`}
+              aria-current={item === page ? "page" : undefined}
               onClick={() => onChange(item)}
             >
               {item}
@@ -160,10 +150,11 @@ export function Pagination({
           size="sm"
           variant="outline"
           className="h-7 px-2"
-          disabled={page >= totalPages}
+          aria-label="下一页"
+          disabled={!canNext}
           onClick={() => onChange(page + 1)}
         >
-          <ChevronRight />
+          <ChevronRight aria-hidden="true" />
         </Button>
       </div>
     </div>

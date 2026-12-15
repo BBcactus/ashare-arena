@@ -1,5 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState } from "@/components/market/data-state";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
@@ -363,6 +363,13 @@ export function NewsPage() {
       : date
         ? "该日暂无资讯"
         : "采集还没写入，稍后再取";
+  // 只清「搜索 / 题材 / 日期」，不动来源与每页条数：那些是用户的浏览上下文。
+  const clearFilters = () => {
+    selectTopic("");
+    if (q) setSearch("");
+    if (date) selectDate("");
+  };
+  const hasFilters = Boolean(q || topic || date);
 
   return (
     <div className="space-y-4">
@@ -511,39 +518,36 @@ export function NewsPage() {
                 <Skeleton key={index} className="h-16 w-full" />
               ))}
             </div>
-          ) : news.isError ? (
-            <div className="flex flex-col items-center gap-2 py-16 text-xs text-muted-foreground">
-              <span>
-                {news.error instanceof Error ? news.error.message : "资讯没取到"}
-              </span>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void news.refetch()}
-              >
-                重试
-              </Button>
+          ) : news.isError && visibleGroups.length === 0 ? (
+            <div className="p-4">
+              <ErrorState
+                message={
+                  news.error instanceof Error ? news.error.message : "资讯没取到"
+                }
+                onRetry={() => void news.refetch()}
+              />
             </div>
           ) : visibleGroups.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 py-16 text-xs text-muted-foreground">
-              <span>{emptyMessage}</span>
-              {q || topic || date ? (
-                <Button
-                  variant="link"
-                  size="sm"
-                  className="h-auto p-0 text-xs"
-                  onClick={() => {
-                    selectTopic("");
-                    if (q) setSearch("");
-                    if (date) selectDate("");
-                  }}
-                >
-                  清除筛选
-                </Button>
-              ) : null}
+            <div className="p-4">
+              <EmptyState
+                message={emptyMessage}
+                // 不带筛选的「采集还没写入」不该出现「清除筛选」这个假出口。
+                onClear={hasFilters ? clearFilters : undefined}
+              />
             </div>
           ) : (
             <div>
+              {news.isError ? (
+                <div className="px-4 pt-3">
+                  <ErrorState
+                    inline
+                    message={`刷新失败，下面仍是上次的结果：${
+                      news.error instanceof Error ? news.error.message : "资讯没取到"
+                    }`}
+                    onRetry={() => void news.refetch()}
+                  />
+                </div>
+              ) : null}
               {visibleGroups.map((group) => (
                 <section key={group.key}>
                   <div className="sticky top-14 z-10 flex items-baseline gap-2 border-b bg-card px-4 py-2">

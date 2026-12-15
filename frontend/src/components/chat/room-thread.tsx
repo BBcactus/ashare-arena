@@ -52,6 +52,8 @@ export interface RoomThreadProps {
   userId?: UserId | null;
   loading?: boolean;
   error?: string | null;
+  /** 消息列表拉取失败时的真实重试（重新请求，不是整页刷新） */
+  onRetry?: () => void;
   onReply?: (message: RoomMessageItem) => void;
   onRecall?: (message: RoomMessageItem) => void;
   recallingId?: number | null;
@@ -571,6 +573,7 @@ export function RoomThread({
   userId,
   loading = false,
   error = null,
+  onRetry,
   onReply,
   onRecall,
   recallingId,
@@ -629,7 +632,7 @@ export function RoomThread({
 
   if (error) {
     return (
-      <ErrorState message={error} />
+      <ErrorState message={error} onRetry={onRetry} />
     );
   }
 
