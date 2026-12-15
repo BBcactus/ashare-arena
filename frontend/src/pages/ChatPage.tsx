@@ -24,7 +24,6 @@ import {
 } from "@/components/ui/card";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { TooltipProvider } from "@/components/ui/tooltip";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { useAgentActivity } from "@/lib/agent-queries";
 import {
@@ -228,8 +227,7 @@ export function ChatPage() {
   );
 
   return (
-    <TooltipProvider delayDuration={200}>
-      <ChatDisplayProvider>
+    <ChatDisplayProvider>
         <div className="flex h-[var(--app-content-h)] min-h-0 flex-col gap-2">
           <div className="shrink-0"><PageHeader title="对话" /></div>
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-background">
@@ -344,7 +342,6 @@ export function ChatPage() {
           </div>
         </div>
       </ChatDisplayProvider>
-    </TooltipProvider>
   );
 }
 

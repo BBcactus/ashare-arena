@@ -381,7 +381,7 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），之�
 | 数字列 | `text-right tabular-nums`（等宽，小数点对齐） |
 | 统一外观 | 公共 Table 提供淡色表头、40px 表头高度、12px 单元格留白、行悬停；Badge 全局不拆字。业务页只配置列宽与列语义 |
 | 管理列表窄屏 | `Table mobileLayout="cards"` + `TableCell label="字段"`：小于 640px 隐藏列头，正文转双列记录卡片；首列身份和末列操作通栏 |
-| 身份 / 时间 / 操作 | 后台复用 `components/admin/table-presentation.tsx` 的 TableIdentity、TableTime、RowActions；TooltipProvider 由 AdminLayout 提供 |
+| 身份 / 时间 / 操作 | 后台复用 `components/admin/table-presentation.tsx` 的 TableIdentity、TableTime、RowActions；TooltipProvider 由根 `src/main.tsx` 统一提供、`delayDuration=200`；两套榜单在 SSR/独立测试中自带同值 Provider（`leaderboard-stale-render.test.ts` 约束），页面不要再逐层新建 |
 | 涨跌列 | `changeClass(value)`（`frontend/src/lib/format.ts`），红涨绿跌 |
 | 宽表横滚 | 内容宽于容器时在**容器内**横滚（`Table` 内层滚动），不裁列、不制造页面级横溢；溢出时滚动容器可聚焦（`role="group"` + `aria-label="表格内容可横向滚动"`），左右边缘用渐隐提示还有内容，滚到两端各自隐藏 |
 | 可点击行 | 整行点击且行内无主按钮时 `tabIndex=0`，Enter/Space 与点击同义，`:focus-visible` 有可见背景（不靠 `hover` 才看得见） |

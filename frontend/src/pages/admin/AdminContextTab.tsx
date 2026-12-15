@@ -356,7 +356,7 @@ function CliSessions({ agentId }: { agentId: AgentId }) {
           }}
         >
           <RefreshCw />
-          重置
+          清除筛选
         </Button>
       </div>
 

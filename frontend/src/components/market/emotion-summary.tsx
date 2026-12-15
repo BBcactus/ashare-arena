@@ -2,7 +2,6 @@ import { Card, CardContent } from "@/components/ui/card";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { formatRatioPct } from "@/lib/format";
@@ -102,8 +101,7 @@ export function EmotionSummary({ fact, gap }: { fact: EmotionFact | null; gap: s
           </div>
         </div>
 
-        <TooltipProvider delayDuration={200}>
-          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+        <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
             {metrics.map((item) => (
               <div key={item.key} className="space-y-1">
                 <div className="flex items-baseline justify-between gap-1">
@@ -124,8 +122,7 @@ export function EmotionSummary({ fact, gap }: { fact: EmotionFact | null; gap: s
                 <Meter value={item.key === "zt_growth" ? null : item.value} />
               </div>
             ))}
-          </div>
-        </TooltipProvider>
+        </div>
 
         {fact.warnings.length > 0 && (
           <ul className="mt-3 space-y-0.5 text-xs text-muted-foreground">
