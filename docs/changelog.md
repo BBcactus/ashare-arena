@@ -22,7 +22,8 @@ code_anchor: []
 - **P3 竞价停用用例**：新增 09:25 `SettleOpenAuction` 用例，停用 agent 的竞价单解冻 → cancelled、无 trade、账户 `frozen_cash` 归零（此前只有 matcher/trigger 用例覆盖）。
 - **与 #343 合并口径**：`get_agent_for_update` 保留 #343 实现与锁序（agent 行 → apikey 行 → pairing_code 行）；`ExchangePairingCode` 用「先锁 agent、再 claim 码」，移除本分支的后置重读；签发闸统一为 `_ensure_agent_can_issue_credential(agent, what)`（#343 的 `_ensure_agent_can_issue_key` 是本分支 F5 之前的旧名），停用 409 `agent.disabled`、软删 404 `agent.not_owned`。
 - **用例**：`test_agent_disabled_enforcement_db.py` 新增 3 条（playbooks 200、outputs 读写 403、并发停用）；`test_trading_agent_disabled_db.py` 新增竞价 1 条；`test_user_auth.py` 新增默认顺序 1 条并把 JWT 阻断断言改 403；前端新增 `api-session-logout.test.ts` 8 条。
-- **门禁**：（合并后补记）
+- **门禁**（合并 `origin/develop` @ `876eeff8` 与远端同分支 `2bf41bda` 后的最终树；一次性库，`alembic upgrade head` → `20261293_identity_purge_indexes`，结束 DROP WITH FORCE）：全量 `pytest -q` **7337 passed / 71 skipped / 0 failed**（482.47s）；`ruff check app tests` All checks passed；`mypy app` **534 errors / 119 files**（与 develop 基线同数；改动文件上的 error 均为既有行——profile 解析与 identity-map 推断，新增行 0）；`check_docs.py` 0 error / 0 warning；`check-layering.py` 0 新增 / 4 存量；`check-migration.py` 142 迁移 / 0 新增 / 1 存量 + 单头；`alembic check` 无漂移；`check_changelog_monotonic`（默认 `origin/develop` 基线）**602 → 605 段，[OK]**；前端 `npm run typecheck` / `npm run build` 通过、`npm test` **579 passed**、`npm run lint` 存量 10 / 新增 0。
+- **并发跑测试的坑（记录）**：首轮两条全量在同一个一次性库上并行跑，出现 7 条假红（`test_trading_order_atomicity_db` 4 条、`test_trading_p1_item88_db` 1 条、competition 分页 1 条、listener supervisor 1 条）；单跑这些用例 **75 passed**，随后单跑全量 **0 failed**。一个测试库不能同时跑两份全量，后续按单跑执行。
 
 ### ✅ 已落地：停用 agent 的 P1/P2/P3 补洞——owner 复活 / JWT 旁路 / SSE / 撮合与 trigger / 配对码（2026-12-15）
 
