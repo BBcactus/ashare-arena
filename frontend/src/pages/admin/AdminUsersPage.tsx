@@ -11,6 +11,7 @@ import { adminErrorMessage } from "@/lib/admin-errors";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
@@ -44,6 +45,7 @@ interface Credential {
   username: string;
   password: string;
   generated: boolean;
+  agentCredentialsRevoked: boolean;
 }
 
 /** 与后端 `app/identity/application/users.py` 的 MIN_PASSWORD_LEN 对齐。 */
@@ -60,6 +62,7 @@ export function AdminUsersPage() {
   const [passwordTarget, setPasswordTarget] = useState<PlatformUser | null>(null);
   const [passwordMode, setPasswordMode] = useState<"auto" | "custom">("auto");
   const [customPassword, setCustomPassword] = useState("");
+  const [revokeAgentCredentials, setRevokeAgentCredentials] = useState(true);
   const [deleteTarget, setDeleteTarget] = useState<PlatformUser | null>(null);
   const [confirmName, setConfirmName] = useState("");
 
@@ -88,6 +91,7 @@ export function AdminUsersPage() {
           username: data.user.username,
           password: data.temporary_password,
           generated: true,
+          agentCredentialsRevoked: false,
         });
       } else {
         toast.success(`已创建用户 ${data.user.username}`);
@@ -97,16 +101,26 @@ export function AdminUsersPage() {
   });
 
   const reset = useMutation({
-    mutationFn: (input: { user: PlatformUser; password?: string }) =>
-      resetPlatformUserPassword(input.user.id, input.password),
+    mutationFn: (input: {
+      user: PlatformUser;
+      password?: string;
+      revokeAgentCredentials: boolean;
+    }) =>
+      resetPlatformUserPassword(
+        input.user.id,
+        input.password,
+        input.revokeAgentCredentials
+      ),
     onSuccess: (data) => {
       setPasswordTarget(null);
       setPasswordMode("auto");
       setCustomPassword("");
+      setRevokeAgentCredentials(true);
       setCredential({
         username: data.user.username,
         password: data.password,
         generated: data.generated,
+        agentCredentialsRevoked: data.agent_credentials_revoked,
       });
       void refresh();
     },
@@ -223,7 +237,7 @@ export function AdminUsersPage() {
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
                       <RowActions label={user.username} actions={[
-                        { label: "修改密码", disabled: reset.isPending, onSelect: () => { reset.reset(); setCustomPassword(""); setPasswordMode("auto"); setPasswordTarget(user); } },
+                        { label: "修改密码", disabled: reset.isPending, onSelect: () => { reset.reset(); setCustomPassword(""); setPasswordMode("auto"); setRevokeAgentCredentials(true); setPasswordTarget(user); } },
                         { label: user.status === "active" ? "停用" : "启用", destructive: user.status === "active", disabled: toggleStatus.isPending, onSelect: () => toggleStatus.mutate(user) },
                         { label: "删除", destructive: true, disabled: !user.deletable || remove.isPending, title: user.deletable ? undefined : `有${blocker(user)}，只能停用`, onSelect: () => { remove.reset(); setConfirmName(""); setDeleteTarget(user); } },
                       ]} />
@@ -352,6 +366,24 @@ export function AdminUsersPage() {
                 />
               </div>
             )}
+            <div className="flex items-start gap-2">
+              <Checkbox
+                id="user-revoke-agent-credentials"
+                checked={revokeAgentCredentials}
+                onChange={(event) =>
+                  setRevokeAgentCredentials(event.target.checked)
+                }
+              />
+              <div className="space-y-0.5">
+                <Label htmlFor="user-revoke-agent-credentials">
+                  同时吊销该用户所有 agent 凭据
+                </Label>
+                <p className="text-sm text-muted-foreground">
+                  勾选后名下所有 apikey 与未兑换配对码立即失效，agent
+                  需要重新接入；取消只让登录会话失效。
+                </p>
+              </div>
+            </div>
             {reset.isError && (
               <p className="text-sm text-destructive">
                 {`重置密码失败：${adminErrorMessage(reset.error)}`}
@@ -374,6 +406,7 @@ export function AdminUsersPage() {
                   user: passwordTarget,
                   password:
                     passwordMode === "custom" ? customPassword : undefined,
+                  revokeAgentCredentials,
                 });
               }}
             >
@@ -407,6 +440,11 @@ export function AdminUsersPage() {
               复制
             </Button>
           </div>
+          {credential?.agentCredentialsRevoked && (
+            <p className="text-sm text-muted-foreground">
+              该用户名下 agent 的 apikey 与未兑换配对码已失效，需要重新接入。
+            </p>
+          )}
         </DialogContent>
       </Dialog>
       <Dialog

@@ -290,6 +290,8 @@ CODE_HINT: dict[str, str] = {
     # 与 auth.token_invalid 分开——那个才是凭证真坏了，别引 agent 去查 key/重新登录。
     "auth.forbidden": "你的 apikey 有效，但这是 owner 用户接口：资金分配/转出等只有 owner "
     "能操作；不要重试，把这件事留给 owner 在用户端做",
+    "auth.apikey_stale": "账号口令已重置，签发时的 apikey 已失效；"
+    "让 owner 用新登录的会话重新签发 apikey，不要重试",
     "forbidden": "预设角色/打法只有管理员能改；要自定义请 POST 一个新建",
     "playbook.preset_protected": "预设打法是公共基线，删不了；"
     "要停用就 playbook_update 把 status 改成 draft",

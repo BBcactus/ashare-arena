@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -115,6 +116,7 @@ from app.agent.infrastructure.sql_repository import (
 )
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
 from app.identity.api.deps import (
+    SSE_AUTH_RECHECK_SECONDS,
     AgentIdentityDep,
     AgentScope,
     AgentScopeDep,
@@ -122,6 +124,7 @@ from app.identity.api.deps import (
     OwnerOrServiceDep,
     ReadAgentIdentityDep,
     UserDep,
+    identity_credentials_current,
 )
 from app.identity.application.users import ListMyAgents
 from app.identity.domain.models import AgentIdentity
@@ -141,6 +144,7 @@ from app.shared.kernel.errors import Conflict, DomainError, Forbidden, InvalidAr
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ok as _tool_ok
 from app.shared.kernel.schemas import AwareDateTime
+from app.shared.kernel.time import now_utc
 from app.shared.kernel.trace import get_trace_id
 from app.shared.kernel.uuid_values import json_dumps
 
@@ -1062,10 +1066,22 @@ def stream_chat_messages(
         cursor = after_id or 0
         seen: dict[int, int] = {}
         idle = 0
+        last_auth_check = now_utc()
         while True:
             # 客户端断开（含 dev reload 关连接）就收流，否则 uvicorn 优雅退出会一直等
             if await request.is_disconnected():
                 break
+            # 口令重置后旧连接不能继续推消息：固定间隔复查凭证水位，落后先收流再查询。
+            if (now_utc() - last_auth_check).total_seconds() >= SSE_AUTH_RECHECK_SECONDS:
+                last_auth_check = now_utc()
+                problem = await identity_credentials_current(identity)
+                if problem is not None:
+                    payload = json.dumps({"reason": "token_version", "code": problem})
+                    yield (
+                        f"event: auth_revoked{_SSE_NL}"
+                        f"data: {payload}{_SSE_NL}{_SSE_NL}"
+                    )
+                    return
             async with session_scope() as session:
                 rows = await SqlAgentRepository(session).list_chat_messages(
                     agent_id=agent_id, after_id=cursor or None, limit=limit
@@ -1948,9 +1964,21 @@ async def stream_turn_events(
     async def generator():
         nonlocal cursor
         idle = 0
+        last_auth_check = now_utc()
         while True:
             if await request.is_disconnected():
                 return
+            # 同 chat stream：凭证水位落后就立即收流，不再回放/推送新事件。
+            if (now_utc() - last_auth_check).total_seconds() >= SSE_AUTH_RECHECK_SECONDS:
+                last_auth_check = now_utc()
+                problem = await identity_credentials_current(identity)
+                if problem is not None:
+                    payload = json.dumps({"reason": "token_version", "code": problem})
+                    yield (
+                        f"event: auth_revoked{_SSE_NL}"
+                        f"data: {payload}{_SSE_NL}{_SSE_NL}"
+                    )
+                    return
             async with session_scope() as session:
                 result = await ListTurnEvents(SqlConversationRepository(session)).execute(
                     agent_id=agent_id,
