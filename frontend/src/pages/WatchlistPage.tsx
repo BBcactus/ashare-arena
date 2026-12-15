@@ -8,6 +8,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
+import { Select } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AddWatchForm } from "@/components/watchlist/add-watch-form";
 import { WatchTable } from "@/components/watchlist/watch-table";
@@ -74,9 +75,9 @@ export function WatchlistPage() {
                   {visible.length} 只
                 </span>
               </CardTitle>
-              <select
+              <Select
                 aria-label="筛选自选归属"
-                className="h-8 max-w-48 rounded-md border bg-background px-2 text-xs"
+                className="h-8 max-w-48 px-2 text-xs"
                 value={filter}
                 onChange={(event) => setFilter(event.target.value)}
               >
@@ -87,7 +88,7 @@ export function WatchlistPage() {
                     {agent.name}
                   </option>
                 ))}
-              </select>
+              </Select>
             </CardHeaderRow>
             <CardContent className="space-y-3">
               <label className="flex items-center justify-end gap-2 text-xs">

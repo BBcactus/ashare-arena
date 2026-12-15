@@ -6,6 +6,7 @@ import { JsonBlock } from "@/components/agents/agent-record-sheet";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -153,7 +154,7 @@ export function SubscriptionDetail({ agentId, item, data, coverage, onClose }: {
               </div>
               <div className="grid gap-2 sm:grid-cols-2">{FEED_MODULES.map(([key, name]) =>
                 <label key={key} className="flex items-center gap-2 rounded-md border px-3 py-2 text-sm">
-                  <input type="checkbox" checked={modules.includes(key)} onChange={(e) =>
+                  <Checkbox checked={modules.includes(key)} onChange={(e) =>
                     setModules(e.target.checked ? [...modules, key] : modules.filter((k) => k !== key))} />
                   {name}
                 </label>)}</div>

@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/card";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -431,6 +432,11 @@ export function AdminConfigPage() {
           ) : null}
 
           <DialogFooter>
+            <DialogClose asChild>
+              <Button size="sm" variant="outline" disabled={save.isPending}>
+                取消
+              </Button>
+            </DialogClose>
             <Button
               size="sm"
               disabled={!parsed.ok || !typeOk || save.isPending}
@@ -548,6 +554,11 @@ export function AdminConfigPage() {
             </p>
           ) : null}
           <DialogFooter>
+            <DialogClose asChild>
+              <Button size="sm" variant="outline" disabled={rollback.isPending}>
+                取消
+              </Button>
+            </DialogClose>
             <Button
               size="sm"
               variant="destructive"
