@@ -251,7 +251,7 @@ export function AdminConfigPage() {
                   <TableHead className="w-[80px]">类型</TableHead>
                   <TableHead>说明</TableHead>
                   <TableHead className="w-[130px]">最近更新</TableHead>
-                  <TableHead className="w-[110px]">操作</TableHead>
+                  <TableHead className="w-[110px] text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>

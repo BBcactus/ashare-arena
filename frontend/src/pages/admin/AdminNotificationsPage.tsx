@@ -1,10 +1,16 @@
 import { isIdentityId } from "@/lib/identity-ids";
+import { identityFilterState } from "@/lib/identity-filter";
 import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, Send } from "lucide-react";
 
-import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import {
+  EmptyState,
+  ErrorState,
+  InvalidFilterState,
+  TableSkeleton,
+} from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
@@ -125,7 +131,8 @@ export function AdminNotificationsPage() {
         me.data.permissions.includes("notification:notification:write"))
   );
 
-  const recipientValid = !filters.recipient.trim() || isIdentityId(filters.recipient.trim());
+  // 列表筛选的收件人必须是完整 UUID；测试通知允许留空（留空 = 发给自己）。
+  const recipientFilter = identityFilterState(filters.recipient);
   const testRecipientValid = !testRecipient.trim() || isIdentityId(testRecipient.trim());
   const filtered = JSON.stringify(filters) !== JSON.stringify(EMPTY_FILTERS);
 
@@ -133,10 +140,14 @@ export function AdminNotificationsPage() {
     setFilters((current) => ({ ...current, ...patch }));
     setPage(1);
   };
+  const resetFilters = () => {
+    setFilters(EMPTY_FILTERS);
+    setPage(1);
+  };
 
   const list = useQuery({
     queryKey: ["admin", "notifications", filters, page, pageSize],
-    enabled: recipientValid,
+    enabled: recipientFilter !== "invalid",
     queryFn: () =>
       listAdminNotifications({
         recipient_user_id: parseRecipient(filters.recipient),
@@ -148,7 +159,7 @@ export function AdminNotificationsPage() {
         page,
         page_size: pageSize,
       }),
-    placeholderData: recipientValid ? (prev) => prev : undefined,
+    placeholderData: recipientFilter !== "invalid" ? (prev) => prev : undefined,
   });
 
   const stats = useQuery({
@@ -193,15 +204,31 @@ export function AdminNotificationsPage() {
     <div className="space-y-4">
       <PageHeader title="通知通道" />
       <div className="flex flex-wrap items-center gap-2">
-        <Input
-          className="h-8 w-28"
-          autoCapitalize="none"
-          value={filters.recipient}
-          placeholder="收件人 UUID"
-          aria-invalid={!recipientValid}
-          aria-label="收件人 ID"
-          onChange={(event) => update({ recipient: event.target.value })}
-        />
+        <div className="flex flex-col gap-1">
+          <Input
+            className="h-8 w-28"
+            autoCapitalize="none"
+            value={filters.recipient}
+            placeholder="收件人 UUID"
+            aria-invalid={recipientFilter === "invalid"}
+            aria-describedby={
+              recipientFilter === "invalid"
+                ? "admin-notifications-recipient-hint"
+                : undefined
+            }
+            aria-label="收件人 ID"
+            onChange={(event) => update({ recipient: event.target.value })}
+          />
+          {recipientFilter === "invalid" ? (
+            <p
+              id="admin-notifications-recipient-hint"
+              role="alert"
+              className="max-w-48 text-[11px] text-destructive"
+            >
+              请填完整的收件人 UUID，或清空后继续。
+            </p>
+          ) : null}
+        </div>
         <div className="flex items-center gap-1">
           <Button
             size="sm"
@@ -267,14 +294,7 @@ export function AdminNotificationsPage() {
           onChange={(event) => update({ until: event.target.value })}
         />
         {filtered ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              setFilters(EMPTY_FILTERS);
-              setPage(1);
-            }}
-          >
+          <Button size="sm" variant="ghost" onClick={resetFilters}>
             重置
           </Button>
         ) : null}
@@ -410,18 +430,36 @@ export function AdminNotificationsPage() {
           </div>
         </CardHeaderRow>
         <CardContent><div className="-mx-4 -mb-4">
-          {list.isLoading ? (
+          {recipientFilter === "invalid" ? (
+            <InvalidFilterState
+              message="筛选条件不合法，已暂停加载"
+              hint="补全或清空收件人 UUID 后会自动继续。"
+            />
+          ) : list.isLoading ? (
             <div className="p-4">
               <TableSkeleton rows={8} />
             </div>
-          ) : list.error ? (
+          ) : list.error && rows.length === 0 ? (
             <ErrorState
               message={(list.error as Error).message}
               onRetry={() => void list.refetch()}
             />
           ) : rows.length === 0 ? (
-            <EmptyState message={filtered ? "这组条件下没有通知" : "还没有通知"} />
+            <EmptyState
+              message={filtered ? "这组条件下没有通知" : "还没有通知"}
+              onClear={filtered ? resetFilters : undefined}
+            />
           ) : (
+            <>
+            {list.error ? (
+              <div className="px-4 pt-3">
+                <ErrorState
+                  inline
+                  message={`刷新失败，下面仍是上次的结果：${(list.error as Error).message}`}
+                  onRetry={() => void list.refetch()}
+                />
+              </div>
+            ) : null}
             <Table>
               <TableHeader>
                 <TableRow>
@@ -479,6 +517,7 @@ export function AdminNotificationsPage() {
                 ))}
               </TableBody>
             </Table>
+            </>
           )}
           <Pagination
             pagination={
@@ -588,6 +627,13 @@ export function AdminNotificationsPage() {
               value={testRecipient}
               placeholder="收件人 UUID（默认自己）"
               aria-invalid={!testRecipientValid}
+              aria-describedby={
+                !testRecipientValid
+                  ? "admin-notifications-test-recipient-hint"
+                  : testError
+                    ? "admin-notifications-test-error"
+                    : undefined
+              }
               aria-label="收件人 ID"
               onChange={(event) => setTestRecipient(event.target.value)}
             />
@@ -604,8 +650,24 @@ export function AdminNotificationsPage() {
               ))}
             </div>
           </div>
-          {!testRecipientValid ? <p className="text-sm text-destructive">请输入完整的收件人 UUID。</p> : null}
-          {testError ? <p className="text-sm text-destructive">{testError}</p> : null}
+          {!testRecipientValid ? (
+            <p
+              id="admin-notifications-test-recipient-hint"
+              role="alert"
+              className="text-sm text-destructive"
+            >
+              请输入完整的收件人 UUID。
+            </p>
+          ) : null}
+          {testError ? (
+            <p
+              id="admin-notifications-test-error"
+              role="alert"
+              className="text-sm text-destructive"
+            >
+              {testError}
+            </p>
+          ) : null}
           <DialogFooter>
             <Button variant="outline" onClick={() => setTestOpen(false)}>
               取消

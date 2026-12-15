@@ -45,10 +45,23 @@ const CardHeaderRow = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTML
 );
 CardHeaderRow.displayName = "CardHeaderRow";
 
-const CardTitle = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
-  ({ className, ...props }, ref) => (
-    <div ref={ref} className={cn("font-semibold leading-5 tracking-tight", className)} {...props} />
-  ),
+type CardTitleProps = React.HTMLAttributes<HTMLHeadingElement> & {
+  /** 卡片标题默认是页面 h1 下的二级标题；嵌在区块里需要更低层级时显式降级。 */
+  as?: "h2" | "h3" | "h4";
+};
+
+const CardTitle = React.forwardRef<HTMLHeadingElement, CardTitleProps>(
+  ({ className, as = "h2", ...props }, ref) => {
+    const Heading = as;
+    return (
+      <Heading
+        ref={ref}
+        data-slot="card-title"
+        className={cn("text-sm font-semibold leading-5 tracking-tight", className)}
+        {...props}
+      />
+    );
+  },
 );
 CardTitle.displayName = "CardTitle";
 

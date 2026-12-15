@@ -17,6 +17,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ErrorState } from "@/components/market/data-state";
 import {
   Table,
   TableBody,
@@ -244,9 +245,12 @@ export function AdminTasksPage() {
                 <Skeleton className="h-56 w-full" />
               </div>
             ) : tasks.error ? (
-              <p className="p-4 text-sm text-destructive">
-                {(tasks.error as Error).message}
-              </p>
+              <div className="p-4">
+                <ErrorState
+                  message={(tasks.error as Error).message}
+                  onRetry={() => void tasks.refetch()}
+                />
+              </div>
             ) : (
               <Table>
                 <TableHeader>
@@ -383,9 +387,12 @@ export function AdminTasksPage() {
                 <Skeleton className="h-56 w-full" />
               </div>
             ) : history.error ? (
-              <p className="p-4 text-sm text-destructive">
-                {(history.error as Error).message}
-              </p>
+              <div className="p-4">
+                <ErrorState
+                  message={(history.error as Error).message}
+                  onRetry={() => void history.refetch()}
+                />
+              </div>
             ) : (
               <Table>
                 <TableHeader>
@@ -495,7 +502,11 @@ export function AdminTasksPage() {
               {pending ? `${pending.task.name} · ${CONFIRM[pending.action].detail}` : ""}
             </DialogDescription>
           </DialogHeader>
-          {error ? <p className="text-sm text-destructive">{error}</p> : null}
+          {error ? (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          ) : null}
           <DialogFooter>
             <Button variant="outline" onClick={() => setPending(null)}>
               取消

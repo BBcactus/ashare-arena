@@ -2,10 +2,7 @@
 @tailwind components;
 @tailwind utilities;
 
-/* 表头统一居中；正文按列语义对齐，不覆盖数值列的 text-right。 */
-thead th {
-  text-align: center !important;
-}
+/* 表头跟随列语义：文本列左对齐、数值/操作列右对齐（由 TableHead 默认 text-left 与列上的 text-right 决定）。 */
 
 /* 管理列表在窄屏保留所有字段，转为双列记录卡片。 */
 @media (max-width: 639px) {
@@ -88,6 +85,14 @@ thead th {
 
   body {
     @apply bg-background text-foreground antialiased;
+  }
+
+  /* 键盘焦点统一可见（I09）。`:where()` 不增加特异性，自带 ring 的组件
+     （Button / Input / Tabs 等用 `focus-visible:outline-none`）仍走自己的样式；
+     链接、原生 button/select、带 tabIndex 的可聚焦行由此拿到 2px 外描边。 */
+  :where(a, button, select, textarea, [role="button"], [tabindex]:not([tabindex="-1"])):focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
   }
 }
 

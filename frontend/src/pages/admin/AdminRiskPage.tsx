@@ -17,6 +17,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ErrorState } from "@/components/market/data-state";
 import {
   Table,
   TableBody,
@@ -56,10 +57,10 @@ const KIND_LABEL: Record<string, string> = {
   anomaly_pause: "异常暂停",
 };
 
-/** 与页内既有状态徽章同一套 token：正常用跌绿、告警用黄、失败用 destructive。 */
+/** 与页内既有状态徽章同一套 token：正常用 success、告警用 warning、失败用 destructive。 */
 const CHECK_COLOR: Record<AdminSelfCheckStatus, string> = {
-  ok: "text-down",
-  warn: "text-amber-600",
+  ok: "text-success",
+  warn: "text-warning",
   fail: "text-destructive",
 };
 
@@ -253,9 +254,12 @@ export function AdminRiskPage() {
               <Skeleton className="h-24 w-full" />
             </div>
           ) : status.isError ? (
-            <p className="p-4 text-sm text-destructive">
-              {(status.error as Error).message}
-            </p>
+            <div className="p-4">
+              <ErrorState
+                message={(status.error as Error).message}
+                onRetry={() => void status.refetch()}
+              />
+            </div>
           ) : breakers.length === 0 ? (
             <p className="p-4 text-sm text-muted-foreground">没有熔断记录</p>
           ) : (
@@ -345,9 +349,11 @@ export function AdminRiskPage() {
           {config.isLoading ? (
             <Skeleton className="h-16 w-full" />
           ) : config.isError ? (
-            <p className="text-sm text-destructive">
-              {(config.error as Error).message}
-            </p>
+            <ErrorState
+              inline
+              message={(config.error as Error).message}
+              onRetry={() => void config.refetch()}
+            />
           ) : (
             <div className="grid gap-3 sm:grid-cols-4">
               {QUOTA_FIELDS.map((field) => {
@@ -391,7 +397,7 @@ export function AdminRiskPage() {
               平台不做实时限额风控，风控口径由每个 agent 的 mandate 决定；这里只配新建角色时的默认值。
             </p>
             {saveQuota.isError ? (
-              <p className="text-xs text-destructive">
+              <p role="alert" className="text-xs text-destructive">
                 {(saveQuota.error as Error).message}
               </p>
             ) : null}
@@ -415,7 +421,7 @@ export function AdminRiskPage() {
         </CardHeaderRow>
         <CardContent className="space-y-2">
           {selfCheck.isError ? (
-            <p className="text-sm text-destructive">
+            <p role="alert" className="text-sm text-destructive">
               {(selfCheck.error as Error).message}
             </p>
           ) : null}
@@ -485,7 +491,7 @@ export function AdminRiskPage() {
             />
           </div>
           {toggle.isError ? (
-            <p className="text-xs text-destructive">
+            <p role="alert" className="text-xs text-destructive">
               {(toggle.error as Error).message}
             </p>
           ) : null}
@@ -523,7 +529,7 @@ export function AdminRiskPage() {
             />
           </div>
           {clear.isError ? (
-            <p className="text-xs text-destructive">
+            <p role="alert" className="text-xs text-destructive">
               {(clear.error as Error).message}
             </p>
           ) : null}
