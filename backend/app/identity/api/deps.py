@@ -20,7 +20,7 @@ from app.core.config import settings
 from app.identity.application.agents import (
     APIKEY_PREFIX,
     Authenticate,
-    agent_access_block_reason,
+    apikey_identity_block,
 )
 from app.identity.application.users import (
     UserContext,
@@ -28,7 +28,7 @@ from app.identity.application.users import (
     pick_owned_agent,
     token_version_matches,
 )
-from app.identity.domain.models import AgentIdentity, ApiKeyStatus
+from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Forbidden, NotFound, Unauthorized
@@ -429,34 +429,32 @@ UserDep = Annotated[UserContext, Depends(require_user)]
 SSE_AUTH_RECHECK_SECONDS = 30.0
 
 
-async def identity_credentials_current(identity: AgentIdentity) -> bool:
-    """SSE 长连接复查：连接建立时那份凭证现在是否仍然有效。
+async def identity_credentials_current(identity: AgentIdentity) -> str | None:
+    """SSE 长连接复查：返回失效原因码（`None` = 仍有效）。
 
-    - 用户 JWT：`token_version` + 账号 active（与 `load_user` 同口径）。
-    - agent apikey：与 `Authenticate` 同一判据——key 仍是 active、未过期，agent 未删除/
-      停用（#343 的终态闸，deleted 优先），且 owner 的 `credential_version` 未变；
-      **不看 owner.active**（停用/启用的凭据语义归 #344，本处保持与 `Authenticate`
-      一致，避免「新请求能过、SSE 却被每 30s 踢掉」的抖动）。
-    - dev 兜底 / 平台 agent 的 owner 通道 key：无版本绑定，直接放行。
+    - 用户 JWT：`token_version` + 账号 active（与 `load_user` 同口径），失效 `auth.token_invalid`。
+    - agent apikey：与 `Authenticate` 同一判据（共用 `apikey_identity_block`）——key 仍
+      active、未过期、agent 未删除/停用（#343，deleted 优先）、owner 的
+      `credential_version` 未变。**平台 agent（`owner_user_id IS NULL`）没有 owner 水位，
+      但 key 自身状态/过期与 agent 终态照常复查，不再提前放行。**
+    - **不看 owner.active**（停用/启用的凭据语义归 #344，与 `Authenticate` 保持一致，
+      避免「新请求能过、SSE 却被每 30s 踢掉」的抖动）。
+    - dev 兜底：无凭证绑定，直接放行。
     """
+    if identity.api_key_id is not None:
+        async with session_scope() as session:
+            repo = SqlIdentityRepository(session)
+            key = await repo.get_api_key_by_id(identity.api_key_id)
+            agent = await repo.get_agent(identity.agent.id)
+            return await apikey_identity_block(repo, key, agent, now=now_utc())
     if identity.auth_user_id is None or identity.auth_version is None:
-        return True
+        return None
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         user = await repo.get_user_by_id(identity.auth_user_id)
-        if user is None:
-            return False
-        if identity.api_key_id is not None:
-            key = await repo.get_api_key_by_id(identity.api_key_id)
-            if key is None or key.status != ApiKeyStatus.ACTIVE:
-                return False
-            if key.expires_at is not None and key.expires_at <= now_utc():
-                return False
-            agent = await repo.get_agent(identity.agent.id)
-            if agent is None or agent_access_block_reason(agent) is not None:
-                return False
-            return user.credential_version == identity.auth_version
-        return user.active and user.token_version == identity.auth_version
+        if user is None or not user.active or user.token_version != identity.auth_version:
+            return "auth.token_invalid"
+    return None
 
 
 # ---------------------------------------------------------------- 双通道（owner / agent 共用）

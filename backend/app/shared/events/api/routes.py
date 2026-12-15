@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta
 from typing import Annotated, Any
@@ -489,8 +490,10 @@ async def stream_events(
             # （先复查再 peek，避免判定失效后还推一条新唤醒）。
             if (now_utc() - last_auth_check).total_seconds() >= SSE_AUTH_RECHECK_SECONDS:
                 last_auth_check = now_utc()
-                if not await identity_credentials_current(identity):
-                    yield 'event: auth_revoked\ndata: {"reason": "token_version"}\n\n'
+                problem = await identity_credentials_current(identity)
+                if problem is not None:
+                    payload = json.dumps({"reason": "token_version", "code": problem})
+                    yield f"event: auth_revoked\ndata: {payload}\n\n"
                     return
             try:
                 if not awake:

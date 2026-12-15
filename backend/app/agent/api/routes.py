@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -1067,10 +1068,12 @@ def stream_chat_messages(
             # 口令重置后旧连接不能继续推消息：固定间隔复查凭证水位，落后先收流再查询。
             if (now_utc() - last_auth_check).total_seconds() >= SSE_AUTH_RECHECK_SECONDS:
                 last_auth_check = now_utc()
-                if not await identity_credentials_current(identity):
+                problem = await identity_credentials_current(identity)
+                if problem is not None:
+                    payload = json.dumps({"reason": "token_version", "code": problem})
                     yield (
                         f"event: auth_revoked{_SSE_NL}"
-                        f'data: {{"reason": "token_version"}}{_SSE_NL}{_SSE_NL}'
+                        f"data: {payload}{_SSE_NL}{_SSE_NL}"
                     )
                     return
             async with session_scope() as session:
@@ -1959,10 +1962,12 @@ async def stream_turn_events(
             # 同 chat stream：凭证水位落后就立即收流，不再回放/推送新事件。
             if (now_utc() - last_auth_check).total_seconds() >= SSE_AUTH_RECHECK_SECONDS:
                 last_auth_check = now_utc()
-                if not await identity_credentials_current(identity):
+                problem = await identity_credentials_current(identity)
+                if problem is not None:
+                    payload = json.dumps({"reason": "token_version", "code": problem})
                     yield (
                         f"event: auth_revoked{_SSE_NL}"
-                        f'data: {{"reason": "token_version"}}{_SSE_NL}{_SSE_NL}'
+                        f"data: {payload}{_SSE_NL}{_SSE_NL}"
                     )
                     return
             async with session_scope() as session:

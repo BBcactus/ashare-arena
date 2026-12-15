@@ -243,6 +243,39 @@ async def _owner_credential_version(
     return None if owner is None else owner.credential_version
 
 
+async def apikey_identity_block(
+    repo: IdentityRepositoryPort,
+    key: ApiKey | None,
+    agent: Agent | None,
+    *,
+    now: datetime,
+) -> str | None:
+    """apikey 当前能否继续代表 agent：可用返回 None，否则返回错误码。
+
+    `Authenticate`（换身份）与 SSE 长连接复查共用这一处，key 有效性、agent 终态与
+    owner 水位规则都只写一份，避免两套实现以后分叉：
+
+    - key 不存在 / 非 active / 已过期 → `auth.apikey_invalid` / `auth.apikey_expired`
+      （认证方按「凭证坏了」处理，SSE 复查按收流处理）；
+    - agent 终态（#343：deleted 优先 → disabled，`paused` 不拦）；
+    - owner 的 `credential_version` 与签发时不一致 → `auth.apikey_stale`；平台 agent
+      （`owner_user_id IS NULL`）没有用户水位，按 0 比对。
+    """
+    if key is None or key.status != ApiKeyStatus.ACTIVE:
+        return "auth.apikey_invalid"
+    if key.expires_at is not None and key.expires_at <= now:
+        return "auth.apikey_expired"
+    if agent is None:
+        return "agent.deleted"
+    block = agent_access_block_reason(agent)
+    if block is not None:
+        return block
+    owner_version = await _owner_credential_version(repo, agent.owner_user_id)
+    if owner_version is None or key.user_credential_version != owner_version:
+        return "auth.apikey_stale"
+    return None
+
+
 @dataclass(slots=True)
 class IssuePairingCode:
     """签发一次性配对码（24h 有效，明文只返回这一次）。"""
@@ -418,9 +451,7 @@ class Authenticate:
             return None
         now = now or now_utc()
         key = await self.repo.get_api_key_by_hash(hash_secret(plain_key))
-        if key is None or key.status != ApiKeyStatus.ACTIVE:
-            return None
-        if key.expires_at is not None and key.expires_at <= now:
+        if key is None:
             return None
         principal = await self.repo.get_principal(key.principal_id)
         agent = await self.repo.get_agent_by_principal(key.principal_id)
@@ -429,17 +460,17 @@ class Authenticate:
         # 停用/软删是终态：key 本身还有效也要拒绝，错误码带明确原因（删除优先）。
         # 这里**不再返回 None**——「key 坏了」与「agent 被停了」对调用方是两种
         # 完全不同的处置（前者换 key，后者重新接入），统一走这一个闸。
-        block = agent_access_block_reason(agent)
-        if block == "agent.deleted":
-            raise Unauthorized("agent 已删除，apikey 不可用", code=block)
-        if block == "agent.disabled":
-            raise Unauthorized("agent 已停用，apikey 不可用", code=block)
-        # 口令重置（选择轮换 agent 凭据）会 +1 credential_version：key 记录的是签发时的
-        # 版本，与 owner 当前版本不等即失效；单独给一个能引导「重新签发」的错误码。
-        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
-        if owner_version is None or key.user_credential_version != owner_version:
+        # 判据与 SSE 复查共用 `apikey_identity_block`，两处不会各自漂移。
+        problem = await apikey_identity_block(self.repo, key, agent, now=now)
+        if problem in ("auth.apikey_invalid", "auth.apikey_expired"):
+            return None
+        if problem == "agent.deleted":
+            raise Unauthorized("agent 已删除，apikey 不可用", code=problem)
+        if problem == "agent.disabled":
+            raise Unauthorized("agent 已停用，apikey 不可用", code=problem)
+        if problem is not None:
             raise Unauthorized(
-                "口令已重置，该 apikey 已失效，请重新签发", code="auth.apikey_stale"
+                "口令已重置，该 apikey 已失效，请重新签发", code=problem
             )
         if self.touch:
             await self.repo.touch_api_key(key.id, now)

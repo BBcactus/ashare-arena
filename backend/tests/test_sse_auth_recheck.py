@@ -143,10 +143,54 @@ async def _disable_agent(agent_id: uuid.UUID) -> None:
         )
 
 
-async def _reset(user_id: uuid.UUID) -> None:
+async def _pause_agent(agent_id: uuid.UUID) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE agent SET status = 'paused' WHERE id = :id"), {"id": agent_id}
+        )
+
+
+async def _soft_delete_agent(agent_id: uuid.UUID) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "UPDATE agent SET status = 'disabled', deleted_at = now() WHERE id = :id"
+            ),
+            {"id": agent_id},
+        )
+
+
+async def _seed_platform_agent(tag: str) -> uuid.UUID:
+    """平台公共 agent（`owner_user_id IS NULL`）：owner 通道签发的 key 没有用户水位。"""
+    async with session_scope() as session:
+        principal_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO principal (kind, display_name) "
+                    "VALUES ('agent', :name) RETURNING id"
+                ),
+                {"name": f"{tag}-platform"},
+            )
+        ).scalar_one()
+        return (
+            await session.execute(
+                text(
+                    "INSERT INTO agent (principal_id, name, role, memory_namespace) "
+                    "VALUES (:pid, :name, '稳健打板手', :ns) RETURNING id"
+                ),
+                {"pid": principal_id, "name": f"{tag}-platform", "ns": f"agent.{tag}"},
+            )
+        ).scalar_one()
+
+
+async def _reset(
+    user_id: uuid.UUID, *, revoke_agent_credentials: bool = True
+) -> None:
     async with session_scope() as session:
         await ResetUserPassword(SqlIdentityRepository(session)).execute(
-            user_id, password=NEW_PASSWORD
+            user_id,
+            password=NEW_PASSWORD,
+            revoke_agent_credentials=revoke_agent_credentials,
         )
 
 
@@ -201,6 +245,7 @@ async def test_chat_stream_stops_after_password_reset(
 
     assert AUTH_REVOKED in text_out
     assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "auth.token_invalid"' in text_out
     # 只断流：撤销后不再推任何消息，也不补发撤销前的历史。
     after_revoke = text_out.split(AUTH_REVOKED, 1)[1]
     assert "event: messages" not in after_revoke
@@ -336,6 +381,7 @@ async def test_chat_stream_stops_when_apikey_revoked(
 
     assert AUTH_REVOKED in text_out
     assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "auth.apikey_invalid"' in text_out
 
 
 @module_loop
@@ -354,6 +400,7 @@ async def test_chat_stream_stops_when_apikey_expires(
 
     assert AUTH_REVOKED in text_out
     assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "auth.apikey_expired"' in text_out
 
 
 @module_loop
@@ -372,3 +419,168 @@ async def test_chat_stream_stops_when_agent_disabled(
 
     assert AUTH_REVOKED in text_out
     assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "agent.disabled"' in text_out
+
+
+@module_loop
+async def test_chat_stream_stops_when_agent_deleted(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """软删（终态）优先于停用：事件 code 必须是 `agent.deleted`。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    _user_id, agent_id = await _seed_user_and_agent(_tag())
+    plain, _key_id = await _issue_key(agent_id)
+    identity = await _identity_from_key(plain)
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _soft_delete_agent(agent_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "agent.deleted"' in text_out
+
+
+@module_loop
+async def test_chat_stream_keeps_paused_agent_open(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """`paused` 只停唤醒，不拦凭据：已建立连接继续收消息，不被复查误杀。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    _user_id, agent_id = await _seed_user_and_agent(_tag())
+    plain, _key_id = await _issue_key(agent_id)
+    identity = await _identity_from_key(plain)
+
+    response = await _open_chat_stream(identity)
+    chunks: list[str] = []
+
+    async def drain() -> None:
+        async for chunk in response.body_iterator:
+            chunks.append(chunk if isinstance(chunk, str) else chunk.decode())
+
+    task = asyncio.create_task(drain())
+    try:
+        await asyncio.sleep(0.2)
+        await _pause_agent(agent_id)
+        await asyncio.sleep(0.3)
+        await _insert_message(agent_id, "paused-but-valid")
+        await asyncio.sleep(1.5)
+        assert not task.done(), "paused agent 的有效连接被复查误杀"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    text_out = "".join(chunks)
+    assert AUTH_REVOKED not in text_out
+    assert "paused-but-valid" in text_out
+
+
+@module_loop
+async def test_platform_agent_stream_stops_when_agent_disabled(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """平台 agent 没有 owner 水位，SSE 仍要按 key + agent 终态复查（不能提前放行）。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    agent_id = await _seed_platform_agent(_tag())
+    plain, _key_id = await _issue_key(agent_id)
+    identity = await _identity_from_key(plain)
+    assert identity.api_key_id is not None and identity.auth_version is None
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _disable_agent(agent_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "agent.disabled"' in text_out
+
+
+@module_loop
+async def test_platform_agent_stream_stops_when_apikey_revoked(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    agent_id = await _seed_platform_agent(_tag())
+    plain, key_id = await _issue_key(agent_id)
+    identity = await _identity_from_key(plain)
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _revoke_key(key_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "auth.apikey_invalid"' in text_out
+
+
+@module_loop
+async def test_platform_agent_stream_stops_when_apikey_expires(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    agent_id = await _seed_platform_agent(_tag())
+    plain, key_id = await _issue_key(agent_id)
+    identity = await _identity_from_key(plain)
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _expire_key(key_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "auth.apikey_expired"' in text_out
+
+
+@module_loop
+async def test_chat_stream_stops_after_password_reset_for_apikey(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """apikey 连接在默认全量轮换后收流，code 与 `Authenticate` 一致为 `auth.apikey_stale`。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    user_id, agent_id = await _seed_user_and_agent(_tag())
+    plain, _key_id = await _issue_key(agent_id)
+    identity = await _identity_from_key(plain)
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _reset(user_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "auth.apikey_stale"' in text_out
+
+
+@module_loop
+async def test_chat_stream_keeps_apikey_when_reset_keeps_credentials(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """选择「保留 agent 凭据」时 credential_version 不动，apikey 的已建立流不断。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    user_id, agent_id = await _seed_user_and_agent(_tag())
+    plain, _key_id = await _issue_key(agent_id)
+    identity = await _identity_from_key(plain)
+
+    response = await _open_chat_stream(identity)
+    chunks: list[str] = []
+
+    async def drain() -> None:
+        async for chunk in response.body_iterator:
+            chunks.append(chunk if isinstance(chunk, str) else chunk.decode())
+
+    task = asyncio.create_task(drain())
+    try:
+        await asyncio.sleep(0.2)
+        await _reset(user_id, revoke_agent_credentials=False)
+        await asyncio.sleep(0.3)
+        await _insert_message(agent_id, "kept-key-still-valid")
+        await asyncio.sleep(1.5)
+        assert not task.done(), "保留 agent 凭据的 apikey 连接被复查误杀"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    text_out = "".join(chunks)
+    assert AUTH_REVOKED not in text_out
+    assert "kept-key-still-valid" in text_out
