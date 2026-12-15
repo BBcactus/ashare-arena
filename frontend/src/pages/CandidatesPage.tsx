@@ -268,7 +268,6 @@ export function CandidatesPage() {
       <Card>
         <CardHeaderRow>
           <div className="min-w-0 space-y-1">
-            <CardTitle>候选池</CardTitle>
             <CardDescription>
               {fact
                 ? `${fact.trade_date} · ${fact.count} 只${roleParam ? ` · ${roleParam}` : ""}`

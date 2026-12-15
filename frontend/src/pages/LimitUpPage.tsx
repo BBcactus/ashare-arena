@@ -17,7 +17,6 @@ import {
   Card,
   CardContent,
   CardDescription,
-  CardTitle,
   CardHeaderRow,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -294,14 +293,14 @@ export function LimitUpPage() {
 
   return (
     <div className="space-y-4">
-      <PageHeader title="涨停全景" back={{ to: "/market" }} />
+      <PageHeader
+        title="涨停全景"
+        back={{ to: "/market" }}
+        badges={isFinal ? <Badge variant="secondary">已定格</Badge> : null}
+      />
       <Card>
         <CardHeaderRow>
           <div className="min-w-0 space-y-2">
-            <CardTitle className="flex items-center gap-2">
-              涨停全景
-              {isFinal ? <Badge variant="secondary">已定格</Badge> : null}
-            </CardTitle>
             <CardDescription>
               {fact?.trade_date ?? "-"} · 涨停 {counts.zt ?? "-"} 家 · 炸板{" "}
               {counts.zb ?? "-"} · 跌停 {counts.dt ?? "-"} · 最高{" "}
@@ -441,17 +440,20 @@ export function LimitUpPage() {
                       key: "days",
                       label: "连板",
                       width: 80,
+                      align: "right",
                       value: (r) => r.days,
                     },
                     {
                       key: "price",
                       label: "现价",
+                      align: "right",
                       value: (r) => Number(r.price),
                       render: (r) => formatPrice(r.price),
                     },
                     {
                       key: "change",
                       label: "涨跌幅",
+                      align: "right",
                       value: (r) => Number(r.change_pct),
                       render: (r) => formatRatioPct(r.change_pct),
                     },

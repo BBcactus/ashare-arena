@@ -1,4 +1,5 @@
 import animate from "tailwindcss-animate";
+import colors from "tailwindcss/colors";
 
 /** @type {import('tailwindcss').Config} */
 export default {
@@ -11,6 +12,10 @@ export default {
         up: "#e64545",
         down: "#0aa869",
         flat: "#8a8f99",
+        // 语义状态色（与涨跌无关）：取值沿用 Tailwind 标准调色板，避免自造 hex。
+        success: colors.emerald[600],
+        warning: colors.amber[600],
+        info: colors.blue[600],
         border: "hsl(var(--border))",
         input: "hsl(var(--input))",
         ring: "hsl(var(--ring))",

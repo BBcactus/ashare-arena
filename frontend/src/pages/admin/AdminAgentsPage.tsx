@@ -109,8 +109,8 @@ const LIVENESS_VARIANT: Record<Liveness, "default" | "secondary" | "outline"> = 
 };
 
 const LIFECYCLE_CLASS: Record<AgentStatus, string> = {
-  active: "text-down",
-  paused: "text-amber-600",
+  active: "text-success",
+  paused: "text-warning",
   disabled: "text-destructive",
 };
 
