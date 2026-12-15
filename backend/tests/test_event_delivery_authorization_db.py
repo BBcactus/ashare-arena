@@ -596,33 +596,110 @@ SENDER_ROOM = object()
 #: （越界值走到 `room_member_ids` 会让 asyncpg 抛 `DBAPIError`，超长数字串会让
 #: `int()` 抛 `ValueError`，两者冒泡都是 500）。
 ROOM_ID_REJECT_CASES = [
-    pytest.param(str(INT64_MAX + 1), False, None, id="subject-int64-max-plus-one-no-payload"),
-    pytest.param(HUGE_DIGITS, False, None, id="subject-huge-digits-no-payload"),
-    pytest.param(str(INT64_MIN), False, None, id="subject-int64-min-no-payload"),
-    pytest.param("-1", False, None, id="subject-negative-no-payload"),
-    pytest.param("", False, None, id="subject-empty-no-payload"),
-    pytest.param(SENDER_ROOM, True, INT64_MAX + 1, id="payload-int64-max-plus-one"),
-    pytest.param(SENDER_ROOM, True, INT64_MIN - 1, id="payload-int64-min-minus-one"),
-    pytest.param(SENDER_ROOM, True, HUGE_DIGITS, id="payload-huge-digits"),
-    pytest.param(SENDER_ROOM, True, 1.0, id="payload-float"),
-    pytest.param(SENDER_ROOM, True, "1e3", id="payload-scientific-string"),
-    pytest.param(SENDER_ROOM, True, True, id="payload-bool"),
-    pytest.param(SENDER_ROOM, True, None, id="payload-null"),
-    pytest.param(SENDER_ROOM, True, "", id="payload-empty-string"),
-    pytest.param(SENDER_ROOM, True, -1, id="payload-negative"),
-    pytest.param(SENDER_ROOM, True, INT64_MIN, id="payload-int64-min"),
-    pytest.param(SENDER_ROOM, True, INT64_MAX, id="payload-int64-max-mismatch"),
-    pytest.param(str(INT64_MAX + 1), True, SENDER_ROOM, id="subject-over-max-payload-valid"),
-    pytest.param(str(INT64_MIN), True, SENDER_ROOM, id="subject-int64-min-payload-valid"),
-    pytest.param("-1", True, 1, id="mixed-sign-negative-subject"),
-    pytest.param(1, True, "-1", id="mixed-sign-negative-payload"),
-    pytest.param(str(INT64_MAX), True, INT64_MAX, id="both-int64-max"),
-    pytest.param(str(INT64_MIN), True, INT64_MIN, id="both-int64-min"),
     pytest.param(
-        str(INT64_MAX + 1), True, INT64_MAX + 1, id="both-int64-max-plus-one"
+        str(INT64_MAX + 1), False, None, "room_subject_invalid",
+        id="subject-int64-max-plus-one-no-payload",
     ),
     pytest.param(
-        str(INT64_MIN - 1), True, INT64_MIN - 1, id="both-int64-min-minus-one"
+        HUGE_DIGITS, False, None, "room_subject_invalid",
+        id="subject-huge-digits-no-payload",
+    ),
+    pytest.param(
+        str(INT64_MIN), False, None, "room_subject_invalid",
+        id="subject-int64-min-no-payload",
+    ),
+    pytest.param(
+        "-1", False, None, "room_subject_invalid", id="subject-negative-no-payload"
+    ),
+    pytest.param(
+        "", False, None, "room_subject_invalid", id="subject-empty-no-payload"
+    ),
+    pytest.param(
+        "0007", False, None, "room_subject_invalid", id="subject-leading-zero"
+    ),
+    pytest.param(
+        "+7", False, None, "room_subject_invalid", id="subject-plus-sign"
+    ),
+    pytest.param(
+        " 7 ", False, None, "room_subject_invalid", id="subject-whitespace"
+    ),
+    pytest.param(
+        SENDER_ROOM, True, INT64_MAX + 1, "room_subject_mismatch",
+        id="payload-int64-max-plus-one",
+    ),
+    pytest.param(
+        SENDER_ROOM, True, INT64_MIN - 1, "room_subject_mismatch",
+        id="payload-int64-min-minus-one",
+    ),
+    pytest.param(
+        SENDER_ROOM, True, HUGE_DIGITS, "room_subject_mismatch",
+        id="payload-huge-digits",
+    ),
+    pytest.param(
+        SENDER_ROOM, True, 1.0, "room_subject_mismatch", id="payload-float"
+    ),
+    pytest.param(
+        SENDER_ROOM, True, "1e3", "room_subject_mismatch",
+        id="payload-scientific-string",
+    ),
+    pytest.param(
+        SENDER_ROOM, True, True, "room_subject_mismatch", id="payload-bool"
+    ),
+    pytest.param(
+        SENDER_ROOM, True, None, "room_subject_mismatch", id="payload-null"
+    ),
+    pytest.param(
+        SENDER_ROOM, True, "", "room_subject_mismatch", id="payload-empty-string"
+    ),
+    pytest.param(
+        SENDER_ROOM, True, -1, "room_subject_mismatch", id="payload-negative"
+    ),
+    pytest.param(
+        SENDER_ROOM, True, INT64_MIN, "room_subject_mismatch", id="payload-int64-min"
+    ),
+    pytest.param(
+        SENDER_ROOM, True, INT64_MAX, "room_subject_mismatch",
+        id="payload-int64-max-mismatch",
+    ),
+    pytest.param(
+        SENDER_ROOM, True, "0007", "room_subject_mismatch",
+        id="payload-leading-zero",
+    ),
+    pytest.param(
+        SENDER_ROOM, True, "+7", "room_subject_mismatch", id="payload-plus-sign"
+    ),
+    pytest.param(
+        str(INT64_MAX + 1), True, SENDER_ROOM, "room_subject_invalid",
+        id="subject-over-max-payload-valid",
+    ),
+    pytest.param(
+        str(INT64_MIN), True, SENDER_ROOM, "room_subject_invalid",
+        id="subject-int64-min-payload-valid",
+    ),
+    pytest.param(
+        "-1", True, 1, "room_subject_invalid", id="mixed-sign-negative-subject"
+    ),
+    pytest.param(
+        1, True, "-1", "room_subject_mismatch", id="mixed-sign-negative-payload"
+    ),
+    pytest.param(
+        str(INT64_MAX), True, INT64_MAX, None, id="both-int64-max"
+    ),
+    pytest.param(
+        str(INT64_MIN), True, INT64_MIN, "room_subject_invalid",
+        id="both-int64-min",
+    ),
+    pytest.param(
+        str(INT64_MAX + 1), True, INT64_MAX + 1, "room_subject_invalid",
+        id="both-int64-max-plus-one",
+    ),
+    pytest.param(
+        str(INT64_MIN - 1), True, INT64_MIN - 1, "room_subject_invalid",
+        id="both-int64-min-minus-one",
+    ),
+    pytest.param(
+        "0007", True, "0007", "room_subject_invalid",
+        id="both-leading-zero-alias",
     ),
 ]
 
@@ -663,7 +740,8 @@ def _assert_no_stack(response_text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("subject_room", "include_payload_room", "payload_room"), ROOM_ID_REJECT_CASES
+    ("subject_room", "include_payload_room", "payload_room", "expected_reason"),
+    ROOM_ID_REJECT_CASES,
 )
 async def test_room_event_invalid_room_id_variants_are_rejected(
     api_client: AsyncClient,
@@ -671,6 +749,7 @@ async def test_room_event_invalid_room_id_variants_are_rejected(
     subject_room: object,
     include_payload_room: bool,
     payload_room: object,
+    expected_reason: str | None,
 ) -> None:
     """房间 id 的两侧字段都要过 int64 边界与解析保护：非法输入 403，不冒泡 500。"""
     sender = two_owners["sender"]
@@ -689,9 +768,41 @@ async def test_room_event_invalid_room_id_variants_are_rejected(
             "/api/v1/events", json=body, headers=_headers(sender)
         )
         assert response.status_code == 403, response.text
-        assert response.json()["data"]["code"] == "event.delivery_forbidden"
+        data = response.json()["data"]
+        assert data["code"] == "event.delivery_forbidden"
+        if expected_reason is not None:
+            # 必须区分「subject 侧非法」与「payload 侧非法/不一致」：只断言 403 的话，
+            # 跳过 subject 校验的变异仍可能因成员查询失败而 403，测试咬不住。
+            assert data["detail"]["reason"] == expected_reason
+        assert len(response.text) < 1000, "错误响应回显了超长原始输入"
         _assert_no_stack(response.text)
         assert await _event_count(f"agent:{sender.agent_id}:{raw_key}") == 0
+    finally:
+        await _drop_room(sender_room)
+
+
+async def test_canonical_room_id_is_visible_to_author(
+    api_client: AsyncClient, two_owners: dict[str, AgentFixture]
+) -> None:
+    """规范 `str(room.id)` 写入后，SQL 按 `subject_id` 原文也能查回（正例对照）。"""
+    sender = two_owners["sender"]
+    sender_room = await _create_room(two_owners["owner_a"], [sender])
+    raw_key = f"{PREFIX}{uuid.uuid4().hex}"
+    try:
+        body = _room_variant_body(
+            sender,
+            sender_room,
+            subject_room=SENDER_ROOM,
+            include_payload_room=True,
+            payload_room=SENDER_ROOM,
+            dedupe_key=raw_key,
+        )
+        response = await api_client.post(
+            "/api/v1/events", json=body, headers=_headers(sender)
+        )
+        assert response.status_code == 200, response.text
+        keys = await _visible_keys(api_client, sender, "agent.config_requested")
+        assert f"agent:{sender.agent_id}:{raw_key}" in keys
     finally:
         await _drop_room(sender_room)
 

@@ -107,10 +107,13 @@ MAX_ROOM_ID = 2**63 - 1
 
 
 def _parse_room_id(raw: object) -> int | None:
-    """房间 id 归一：只认 `0 < v <= 2^63-1` 的正整数（`int` 或纯数字字符串）。
+    """房间 id 归一：只认 `0 < v <= 2^63-1` 的规范正整数（`int` 或纯数字字符串）。
 
-    解析失败（布尔、浮点、科学计数、负数、空串、超长数字串、int64 越界）返回
-    None，由调用方转成 403；这里不抛异常，避免把输入问题冒泡成 500。
+    字符串必须是规范十进制（无前导零、无 `+`/空白）。`subject_id` 会被 SQL 按原文
+    过滤，`"007"` 这类别名即使解析成 7 也查不到自己的房间，属于「写入成功但自己
+    不可见」；这里直接按非法输入拒绝，让客户端改用 `str(id)` 的规范形态。
+    解析失败（布尔、浮点、科学计数、负数、空串、超长数字串、int64 越界、前导零/
+    正号）返回 None，由调用方转成 403；这里不抛异常，避免把输入问题冒泡成 500。
     """
     if isinstance(raw, bool):
         return None
@@ -124,6 +127,9 @@ def _parse_room_id(raw: object) -> int | None:
         try:
             value = int(raw)
         except (TypeError, ValueError, OverflowError):
+            return None
+        if str(value) != raw:
+            # 前导零等非规范写法：SQL 按 subject_id 原文过滤，放行会成为孤儿事件。
             return None
         return value if 0 < value <= MAX_ROOM_ID else None
     return None
@@ -159,11 +165,8 @@ def _ensure_room_subject_consistent(event: NewEvent) -> None:
         raise Forbidden(
             "房间事件的 subject_id 必须是 64 位正整数房间 id",
             code=CODE_DELIVERY_FORBIDDEN,
-            detail={
-                "type": event.type,
-                "reason": "room_subject_invalid",
-                "subject_id": event.subject_id,
-            },
+            # 不回显原始输入：5000 位数字串会把响应体撑大，也能被用来探测解析行为。
+            detail={"reason": "room_subject_invalid"},
         )
     if "room_id" not in event.payload:
         return
@@ -174,12 +177,8 @@ def _ensure_room_subject_consistent(event: NewEvent) -> None:
             "房间事件的 payload.room_id 必须与 subject_id 指向同一个合法房间："
             "读侧 SQL 按 subject_id 过滤，不一致会占用其他租户的事件分页",
             code=CODE_DELIVERY_FORBIDDEN,
-            detail={
-                "type": event.type,
-                "reason": "room_subject_mismatch",
-                "subject_id": event.subject_id,
-                "payload_room_id": raw,
-            },
+            # 同上：只回固定 reason，不回显 subject_id / payload.room_id 原文。
+            detail={"reason": "room_subject_mismatch"},
         )
 
 
