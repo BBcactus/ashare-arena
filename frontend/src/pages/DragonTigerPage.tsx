@@ -22,6 +22,8 @@ import {
 import { useLhbDates, useLhbDetail, useLhbProfiles, useLhbSeats } from "@/lib/queries";
 import type { LhbDateRow, LhbDetailRow } from "@/lib/types";
 import { changeClass, formatAmount, formatRatioPct, formatSignedAmount, toNumber } from "@/lib/format";
+import { useHorizontalOverflow } from "@/lib/use-horizontal-overflow";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import { cn } from "@/lib/utils";
 
 type TabKey = "stocks" | "seats" | "profiles";
@@ -77,28 +79,58 @@ function DatesBar({
   currentNet?: string | null;
 }) {
   if (dates.length === 0) return null;
+  return <DateChips dates={dates} active={active} onPick={onPick} currentNet={currentNet} />;
+}
+
+function DateChips({
+  dates,
+  active,
+  onPick,
+  currentNet,
+}: {
+  dates: LhbDateRow[];
+  active: string | undefined;
+  onPick: (date: string) => void;
+  currentNet?: string | null;
+}) {
+  const overflow = useHorizontalOverflow<HTMLDivElement>();
+  if (dates.length === 0) return null;
   return (
-    <div className="flex gap-1.5 overflow-x-auto pb-1">
-      {dates.map((row) => {
-        const on = row.trade_date === active;
-        return (
-          <button
-            key={row.trade_date}
-            type="button"
-            onClick={() => onPick(row.trade_date)}
-            className={cn(
-              "flex shrink-0 flex-col items-start rounded-lg border px-2.5 py-1 text-left transition-colors",
-              on ? "border-primary bg-primary/5" : "border-border hover:bg-muted/60"
-            )}
-          >
-            <span className="tabular-nums text-[11px] font-medium">{row.trade_date.slice(5)}</span>
-            <span className={cn("tabular-nums text-[10px]", changeClass(row.net_amt))}>
-              {formatAmount(row.net_amt)}
-            </span>
-          </button>
-        );
-      })}
-      {currentNet !== undefined ? <span className="hidden">{currentNet}</span> : null}
+    <div className="relative">
+      <div ref={overflow.ref} className="flex gap-1.5 overflow-x-auto pb-1">
+        {dates.map((row) => {
+          const on = row.trade_date === active;
+          return (
+            <button
+              key={row.trade_date}
+              type="button"
+              onClick={() => onPick(row.trade_date)}
+              className={cn(
+                "flex shrink-0 flex-col items-start rounded-lg border px-2.5 py-1 text-left transition-colors",
+                on ? "border-primary bg-primary/5" : "border-border hover:bg-muted/60"
+              )}
+            >
+              <span className="tabular-nums text-[11px] font-medium">{row.trade_date.slice(5)}</span>
+              <span className={cn("tabular-nums text-[10px]", changeClass(row.net_amt))}>
+                {formatAmount(row.net_amt)}
+              </span>
+            </button>
+          );
+        })}
+        {currentNet !== undefined ? <span className="hidden">{currentNet}</span> : null}
+      </div>
+      {overflow.atStart ? null : (
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-y-0 left-0 w-6 bg-gradient-to-r from-background to-transparent"
+        />
+      )}
+      {overflow.atEnd ? null : (
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-y-0 right-0 w-6 bg-gradient-to-l from-background to-transparent"
+        />
+      )}
     </div>
   );
 }
@@ -450,10 +482,10 @@ export function DragonTigerPage() {
             ) : null}
           </div>
 
-          {tab === "stocks" && detail.isError ? <ErrorState message={detail.error.message} onRetry={() => void detail.refetch()} /> : tab === "stocks" ? <StocksTable rows={rows} isLoading={detail.isLoading} /> : null}
-          {tab === "seats" && seats.isError ? <ErrorState message={seats.error.message} onRetry={() => void seats.refetch()} /> : tab === "seats" ? <SeatsTable rows={seats.data} isLoading={seats.isLoading} /> : null}
+          {tab === "stocks" && detail.isError ? <ErrorState message={marketLoadErrorMessage("dragon-tiger")} onRetry={() => void detail.refetch()} /> : tab === "stocks" ? <StocksTable rows={rows} isLoading={detail.isLoading} /> : null}
+          {tab === "seats" && seats.isError ? <ErrorState message={marketLoadErrorMessage("dragon-tiger")} onRetry={() => void seats.refetch()} /> : tab === "seats" ? <SeatsTable rows={seats.data} isLoading={seats.isLoading} /> : null}
           {tab === "profiles" ? (
-            profiles.isError ? <ErrorState message={profiles.error.message} onRetry={() => void profiles.refetch()} /> : <ProfilesTable data={profiles.data} isLoading={profiles.isLoading} />
+            profiles.isError ? <ErrorState message={marketLoadErrorMessage("dragon-tiger")} onRetry={() => void profiles.refetch()} /> : <ProfilesTable data={profiles.data} isLoading={profiles.isLoading} />
           ) : null}
         </CardContent>
       </Card>

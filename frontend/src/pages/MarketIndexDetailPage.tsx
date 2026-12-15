@@ -23,6 +23,7 @@ import {
   useMarketIndexes,
 } from "@/lib/market-index-api";
 import { minuteUnavailableMessage } from "@/lib/market-index-view";
+import { marketGapMessage, marketLoadErrorMessage, marketPartialMessage } from "@/lib/market-messages";
 import type { KlineBar, MinuteBarItem } from "@/lib/types";
 
 export function MarketIndexDetailPage() {
@@ -86,7 +87,7 @@ export function MarketIndexDetailPage() {
           back={{ to: "/market/indexes", label: "返回全部指数" }}
         />
         <ErrorState
-          message={indexes.error.message}
+          message={marketLoadErrorMessage("index")}
           onRetry={() => void indexes.refetch()}
         />
       </div>
@@ -177,7 +178,7 @@ export function MarketIndexDetailPage() {
             </span>
             {!item.available ? (
               <span className="text-sm font-normal text-muted-foreground">
-                {item.gap ?? "暂无可用行情"}
+                {marketGapMessage("index", item.gap, "暂无可用行情")}
               </span>
             ) : null}
           </CardTitle>
@@ -210,7 +211,7 @@ export function MarketIndexDetailPage() {
             <div className="space-y-3">
               {minute.isError ? (
                 <ErrorState
-                  message={minute.error.message}
+                  message={marketLoadErrorMessage("minute")}
                   onRetry={() => void minute.refetch()}
                 />
               ) : null}
@@ -234,10 +235,10 @@ export function MarketIndexDetailPage() {
             </div>
           ) : (
             <div className="space-y-3">
-              {kline.data?.gap ? <p className="text-xs text-muted-foreground">{kline.data.gap}</p> : null}
+              {kline.data?.gap ? <p className="text-xs text-muted-foreground">{marketPartialMessage("kline")}</p> : null}
               {kline.isError ? (
                 <ErrorState
-                  message={kline.error.message}
+                  message={marketLoadErrorMessage("kline")}
                   onRetry={() => void kline.refetch()}
                 />
               ) : null}
@@ -256,7 +257,7 @@ export function MarketIndexDetailPage() {
                 />
               ) : null}
               {!kline.isPending && !kline.isError && !klineBars.length ? (
-                <EmptyState message={kline.data?.gap ?? "暂无该指数日线"} />
+                <EmptyState message={marketGapMessage("kline", kline.data?.gap, "暂无该指数日线")} />
               ) : null}
             </div>
           )}

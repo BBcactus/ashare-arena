@@ -1,6 +1,7 @@
 import { Link } from "react-router";
 
 import { ErrorState } from "@/components/market/data-state";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import { MarketIndexDetailLink } from "@/components/market/market-index-detail-link";
 import { Card, CardContent, CardHeaderRow, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -11,7 +12,7 @@ import { cn } from "@/lib/utils";
 export function MarketIndexesOverviewCard() {
   const query = useMarketIndexes();
   if (query.isError) {
-    return <ErrorState message={query.error.message} onRetry={() => void query.refetch()} />;
+    return <ErrorState message={marketLoadErrorMessage("index")} onRetry={() => void query.refetch()} />;
   }
   if (query.isPending) return <Skeleton className="h-40 w-full" />;
 

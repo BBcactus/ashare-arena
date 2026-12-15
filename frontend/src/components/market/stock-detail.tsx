@@ -33,6 +33,11 @@ import {
   toNumber,
 } from "@/lib/format";
 import {
+  marketGapMessage,
+  marketLoadErrorMessage,
+  marketPartialMessage,
+} from "@/lib/market-messages";
+import {
   useDepth,
   useLimitUpDates,
   useStockKline,
@@ -487,7 +492,7 @@ export function StockDetailContent({ code }: { code: string }) {
         <Skeleton className="h-40 w-full" />
       ) : profileQuery.isError ? (
         <ErrorState
-          message={profileQuery.error.message}
+          message={marketLoadErrorMessage("profile")}
           onRetry={() => void profileQuery.refetch()}
         />
       ) : quote ? (
@@ -498,7 +503,7 @@ export function StockDetailContent({ code }: { code: string }) {
           isSt={fact?.traits.is_st}
         />
       ) : (
-        <EmptyState message={profileQuery.data?.gap ?? "行情暂无数据"} />
+        <EmptyState message={marketGapMessage("quote", profileQuery.data?.gap, "行情暂无数据")} />
       )}
 
       <div className="grid gap-4 lg:grid-cols-3">
@@ -572,13 +577,13 @@ export function StockDetailContent({ code }: { code: string }) {
                 <Skeleton className="h-[320px] w-full sm:h-[360px]" />
               ) : minuteQuery.isError ? (
                 <ErrorState
-                  message={minuteQuery.error.message}
+                  message={marketLoadErrorMessage("minute")}
                   onRetry={() => void minuteQuery.refetch()}
                 />
               ) : minuteBars.length === 0 ? (
-                <EmptyState message={minuteQuery.data?.gap ?? "暂无分时数据"} />
+                <EmptyState message={marketGapMessage("minute", minuteQuery.data?.gap)} />
               ) : (
-                <div className="space-y-2">{minuteQuery.data?.gap ? <p className="text-xs text-muted-foreground">{minuteQuery.data.gap}</p> : null}<MinuteChart
+                <div className="space-y-2">{minuteQuery.data?.gap ? <p className="text-xs text-muted-foreground">{marketPartialMessage("minute")}</p> : null}<MinuteChart
                   bars={minuteBars}
                   continuous={period === "5d"}
                   prevClose={minuteQuery.data?.fact?.prev_close ?? null}
@@ -588,14 +593,14 @@ export function StockDetailContent({ code }: { code: string }) {
               <Skeleton className="h-[320px] w-full sm:h-[360px]" />
             ) : klineQuery.isError ? (
               <ErrorState
-                message={klineQuery.error.message}
+                message={marketLoadErrorMessage("kline")}
                 onRetry={() => void klineQuery.refetch()}
               />
             ) : bars.length === 0 ? (
-              <EmptyState message={klineQuery.data?.gap ?? "暂无 K 线数据"} />
+              <EmptyState message={marketGapMessage("kline", klineQuery.data?.gap)} />
             ) : (
               <div className="space-y-2">
-                {klineQuery.data?.gap ? <p className="text-xs text-muted-foreground">{klineQuery.data.gap}</p> : null}
+                {klineQuery.data?.gap ? <p className="text-xs text-muted-foreground">{marketPartialMessage("kline")}</p> : null}
                 <KlineChart key={`${code}-${period}`} bars={bars} fullHistory candleLabel={PERIODS.find((item) => item.value === period)?.label} />
               </div>
             )}
@@ -614,13 +619,13 @@ export function StockDetailContent({ code }: { code: string }) {
               <Skeleton className="h-[260px] w-full" />
             ) : depthQuery.isError ? (
               <ErrorState
-                message={depthQuery.error.message}
+                message={marketLoadErrorMessage("depth")}
                 onRetry={() => void depthQuery.refetch()}
               />
             ) : depth ? (
               <DepthChart depth={depth} />
             ) : (
-              <EmptyState message={depthQuery.data?.gap ?? "暂无五档数据"} />
+              <EmptyState message={marketGapMessage("depth", depthQuery.data?.gap)} />
             )}
           </CardContent>
         </Card>
@@ -640,9 +645,7 @@ export function StockDetailContent({ code }: { code: string }) {
       </div>
 
       {fact?.notes?.length ? (
-        <p className="text-xs text-muted-foreground">
-          数据缺口：{fact.notes.join("；")}
-        </p>
+        <p className="text-xs text-muted-foreground">{marketPartialMessage("profile")}</p>
       ) : null}
     </div>
   );

@@ -2,13 +2,14 @@ import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatRatioPct } from "@/lib/format";
+import { marketGapMessage, marketLoadErrorMessage } from "@/lib/market-messages";
 import { useIndexSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
 /** 外盘 10 个指数：紧贴指数条下方的紧凑横条（缺数据「—」，绝不换标的）。 */
 export function OverseasCard() {
   const query = useIndexSnapshot();
-  if (query.isError) return <ErrorState message={query.error?.message} onRetry={() => void query.refetch()} />;
+  if (query.isError) return <ErrorState message={marketLoadErrorMessage("overseas")} onRetry={() => void query.refetch()} />;
   const rows = query.data?.fact?.overseas ?? [];
 
   if (query.isPending) {
@@ -16,7 +17,7 @@ export function OverseasCard() {
   }
   if (rows.length === 0) {
     return (
-      <EmptyState message={query.data?.gap ?? "暂无外盘数据"} />
+      <EmptyState message={marketGapMessage("overseas", query.data?.gap, "暂无外盘数据")} />
     );
   }
 

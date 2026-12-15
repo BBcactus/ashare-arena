@@ -11,7 +11,9 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Check, ChevronDown, X } from "lucide-react";
 
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { StockLink } from "@/components/market/stock-link";
 import { Button } from "@/components/ui/button";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import { Card } from "@/components/ui/card";
 import {
   Table,
@@ -86,7 +88,7 @@ export function ScreenResultView({
     return (
       <ErrorState
         inline
-        message={result.error instanceof Error ? result.error.message : "选股查询失败"}
+        message={marketLoadErrorMessage("screen")}
         onRetry={() => void result.refetch()}
       />
     );
@@ -186,10 +188,10 @@ export function ScreenResultView({
           {fact.items.map((item) => (
             <Card key={item.code} className="gap-2 p-3">
               <div className="flex items-baseline justify-between gap-2">
-                <div className="flex min-w-0 items-baseline gap-2">
-                  <span className="truncate font-medium">{item.name}</span>
-                  <span className="text-xs text-muted-foreground tabular-nums">{item.code}</span>
-                </div>
+                <StockLink code={item.code} name={item.name} className="items-baseline">
+                  <span className="min-w-0 truncate font-medium">{item.name}</span>
+                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{item.code}</span>
+                </StockLink>
                 <ChangeBadge value={item.change_pct_1d} />
               </div>
               <div className="grid grid-cols-3 gap-2 text-xs text-muted-foreground">
@@ -235,7 +237,11 @@ function RowWithEvidence({
     <>
       <TableRow>
         <TableCell className="font-mono text-xs">{item.code}</TableCell>
-        <TableCell className="max-w-40 truncate font-medium">{item.name}</TableCell>
+        <TableCell className="max-w-40 font-medium">
+          <StockLink code={item.code} name={item.name}>
+            <span className="min-w-0 truncate">{item.name}</span>
+          </StockLink>
+        </TableCell>
         <TableCell className="text-xs text-muted-foreground">{boardLabel(item.board)}</TableCell>
         <TableCell className="text-right tabular-nums">{formatPrice(item.close)}</TableCell>
         <TableCell className={cn("text-right tabular-nums", changeClass(item.change_pct_1d))}>

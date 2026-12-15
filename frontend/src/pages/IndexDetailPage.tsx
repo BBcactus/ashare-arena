@@ -17,6 +17,7 @@ import {
   toNumber,
 } from "@/lib/format";
 import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
+import { marketGapMessage, marketLoadErrorMessage } from "@/lib/market-messages";
 import { INDEX_ITEMS, useIndexHistory, useIndexSnapshot } from "@/lib/queries";
 import type { IndexKey } from "@/lib/queries";
 import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
@@ -61,7 +62,7 @@ export function IndexDetailPage() {
       <div className="space-y-4">
         <PageHeader title="指数详情" back={{ to: "/market" }} />
         <ErrorState
-          message={history.error?.message}
+          message={marketLoadErrorMessage("index")}
           onRetry={() => void history.refetch()}
         />
       </div>
@@ -71,7 +72,7 @@ export function IndexDetailPage() {
       <div className="space-y-4">
         <PageHeader title="指数详情" back={{ to: "/market" }} />
         <ErrorState
-          message={snapshot.error?.message}
+          message={marketLoadErrorMessage("index")}
           onRetry={() => void snapshot.refetch()}
         />
       </div>
@@ -181,7 +182,7 @@ export function IndexDetailPage() {
           ) : bars.length > 0 ? (
             <KlineChart key={key} bars={bars} fullHistory />
           ) : (
-            <EmptyState message={history.data?.gap ?? "暂无该指数日线"} />
+            <EmptyState message={marketGapMessage("index", history.data?.gap, "暂无该指数日线")} />
           )}
         </CardContent>
       </Card>

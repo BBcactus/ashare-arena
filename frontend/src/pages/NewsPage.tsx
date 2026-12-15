@@ -16,6 +16,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import type { NewsItem } from "@/lib/types";
 import { useNewsList, useNewsStats } from "@/lib/queries";
 import { formatDate, formatTime } from "@/lib/format";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import {
   beijingToday,
   formatBeijingDate,
@@ -515,7 +516,7 @@ export function NewsPage() {
       </Card>
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_240px]">
-        <Card className="order-2 lg:order-1">
+        <Card className="order-1 lg:order-1">
           {news.isLoading ? (
             <div className="space-y-3 p-4">
               {Array.from({ length: 6 }).map((_, index) => (
@@ -526,7 +527,7 @@ export function NewsPage() {
             <div className="p-4">
               <ErrorState
                 message={
-                  news.error instanceof Error ? news.error.message : "资讯没取到"
+                  marketLoadErrorMessage("news")
                 }
                 onRetry={() => void news.refetch()}
               />
@@ -546,7 +547,7 @@ export function NewsPage() {
                   <ErrorState
                     inline
                     message={`刷新失败，下面仍是上次的结果：${
-                      news.error instanceof Error ? news.error.message : "资讯没取到"
+                      marketLoadErrorMessage("news")
                     }`}
                     onRetry={() => void news.refetch()}
                   />
@@ -589,7 +590,7 @@ export function NewsPage() {
           ) : null}
         </Card>
 
-        <div className="order-1 h-fit space-y-4 lg:order-2 lg:sticky lg:top-[72px] lg:self-start">
+        <div className="order-2 h-fit space-y-4 lg:order-2 lg:sticky lg:top-[72px] lg:self-start">
           <Card>
             <CardHeaderRow>
               <CardTitle className="text-sm">题材榜</CardTitle>

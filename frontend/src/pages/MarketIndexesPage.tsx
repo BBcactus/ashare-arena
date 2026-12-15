@@ -7,6 +7,7 @@ import { Card, CardContent, CardHeaderRow, CardTitle } from "@/components/ui/car
 import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
 import { useMarketIndexes, useMarketSession } from "@/lib/market-index-api";
 import { indexQuote, orderedIndexGroups } from "@/lib/market-index-view";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import { cn } from "@/lib/utils";
 
 function sessionText(label?: string | null, isTradingDay?: boolean) {
@@ -35,7 +36,7 @@ export function MarketIndexesPage() {
       </div>
 
       {indexes.isError ? (
-        <ErrorState message={indexes.error.message} onRetry={() => void indexes.refetch()} />
+        <ErrorState message={marketLoadErrorMessage("index")} onRetry={() => void indexes.refetch()} />
       ) : null}
       {!indexes.isError && gap ? (
         <div role="status" className="rounded-lg border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground">

@@ -1,7 +1,6 @@
-import type { AgentId } from "@/lib/identity-ids";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { ChevronDown, ShieldAlert } from "lucide-react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 
 import { PageHeader } from "@/components/layout/page-header";
 import {
@@ -45,6 +44,7 @@ import {
   type RejectionScope,
 } from "@/lib/rejection-feed";
 import { useMyActivity } from "@/lib/user-queries";
+import { parseRejectionsView, nextViewParams } from "@/lib/view-params";
 
 type ScopeFilter = RejectionScope | "all";
 
@@ -59,8 +59,17 @@ type ScopeFilter = RejectionScope | "all";
  * 被截断时会明说，避免把「最近没有」误读成「从来没有」。
  */
 export function RejectionsPage() {
-  const [agentId, setAgentId] = useState<AgentId | null>(null);
-  const [scope, setScope] = useState<ScopeFilter>("all");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const view = parseRejectionsView(searchParams);
+  const agentId = view.agentId;
+  const scope = view.scope;
+
+  function patch(next: Record<string, string | null>) {
+    const target = nextViewParams(next);
+    if (!target) return;
+    setSearchParams(target);
+  }
+
   const accounts = useMyAccounts(true);
   const activity = useMyActivity(null, 1, 200, true, "trade");
 
@@ -116,8 +125,7 @@ export function RejectionsPage() {
   ];
   const hasFilters = agentId !== null || scope !== "all";
   const clearFilters = () => {
-    setAgentId(null);
-    setScope("all");
+    patch({ agent: null, scope: null });
   };
 
   return (
@@ -144,7 +152,7 @@ export function RejectionsPage() {
               <DropdownMenuRadioGroup
                 value={agentId ?? ALL_AGENTS}
                 onValueChange={(next) =>
-                  setAgentId(next === ALL_AGENTS ? null : next)
+                  patch({ agent: next === ALL_AGENTS ? null : next })
                 }
               >
                 <DropdownMenuRadioItem
@@ -174,7 +182,7 @@ export function RejectionsPage() {
           <SegmentedControl
             options={scopeOptions}
             value={scope}
-            onValueChange={setScope}
+            onValueChange={(next) => patch({ scope: next === "all" ? null : next })}
           />
         </div>
         <span className="text-[11px] text-muted-foreground">
