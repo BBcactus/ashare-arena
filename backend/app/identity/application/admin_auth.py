@@ -188,17 +188,27 @@ class LoginAdmin:
         ip: str | None,
         user_agent: str | None,
         policy: AdminAuthPolicy,
+        throttle_ip: str | None = None,
         now: datetime | None = None,
     ) -> LoginResult:
+        """`ip` 落 admin_session / 审计；`throttle_ip` 只用于 IP 维度限流。
+
+        两者分开是为了兼容 `shared.audit.context` 的审计口径（XFF 最左）与
+        认证限流口径（XFF 最右，防客户端旋转绕过）。`throttle_ip` 省略时退回
+        `ip`，无库单测与旧调用行为不变。
+        """
         now = now or now_utc()
         username = username.strip().lower()
         if not username or not password:
             raise Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE)
 
         account_key = admin_login_username_key(username)
+        throttle_source = throttle_ip if throttle_ip is not None else ip
         ip_key = (
-            admin_login_ip_key(opaque_ip(ip, secret=policy.ip_hash_secret))
-            if ip
+            admin_login_ip_key(
+                opaque_ip(throttle_source, secret=policy.ip_hash_secret)
+            )
+            if throttle_source
             else None
         )
         account_policy = AttemptPolicy(

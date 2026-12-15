@@ -48,7 +48,7 @@ from app.identity.api.deps import (
     AgentIdentityDep,
     UserDep,
     owner_key_matches,
-    require_owner,
+    require_owner_when_registration_closed,
 )
 from app.identity.application.agents import (
     APIKEY_TTL_DAYS,
@@ -174,17 +174,19 @@ class MyAgentBody(BaseModel):
     max_trades_per_day: int | None = Field(None, ge=0)
 
 
-@router.post("/auth/register")
+@router.post(
+    "/auth/register",
+    dependencies=[Depends(require_owner_when_registration_closed)],
+)
 async def register(request: Request, body: RegisterBody):
-    """自助注册（`user_registration_open=true`）；关掉后改为 owner 通道开户。
+    """自助注册；closed 模式的 owner 鉴权由路由依赖声明到 OpenAPI。
 
-    owner 通道（`USER_REGISTRATION_OPEN=false` + 合法 `X-ZT-Key`，或 open 模式下
-    主动带合法 owner key）是运营开户，不消耗匿名注册 IP 配额；匿名自助注册仍受限。
+    `require_owner_when_registration_closed` 在 `USER_REGISTRATION_OPEN=false` 时
+    先要求合法 `X-ZT-Key`；handler 里再用 `owner_key_matches` 判断运营开户通道
+    （closed 模式必然匹配，open 模式带有效 owner key 也匹配），该通道不消耗匿名
+    注册 IP 配额；匿名自助注册仍受限。
     """
     owner_channel = owner_key_matches(request)
-    if not settings.user_registration_open:
-        await require_owner(request)  # 关闭自助注册时，只有 owner 能开户
-        owner_channel = True
     if not owner_channel:
         ip = rate_limit_client_ip(
             request, trust_proxy_headers=settings.trust_proxy_headers
