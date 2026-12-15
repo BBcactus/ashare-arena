@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：`/chat/stream` 位置传参修回 keyword-only + SSE 回归用例（P1 可用性，2026-12-15）
+
+- **范围**：`backend/app/agent/api/routes.py` 一行（`stream_chat_messages` 的 SSE 生成器里 `list_chat_messages` 的 `agent_id` 改关键字传参）；新增 `backend/tests/test_chat_stream_route_db.py`；文档本段。不改接口契约、不动表结构、不加迁移。
+- **根因（P1：聊天流式通道整条不可用）**：`SqlAgentRepository.list_chat_messages` 与 `AgentRepositoryPort` 同名端口都是 keyword-only（`*, agent_id, after_id, before_id, limit`），SSE 路由却按位置传 `agent_id`。`TypeError` 在 `StreamingResponse` 已发 200 响应头之后、生成器首次取数时抛出——真实 uvicorn 上 `/api/v1/chat/stream` 直接断流。base `4f3d936c` 同样存在。
+- **为什么既有门禁没拦住**：出错的调用在 `async def generator()`（无参数注解）内部，mypy 默认跳过无注解函数体（`annotation-unchecked`）；ruff 也不做签名匹配。用 `mypy --check-untyped-defs` 对 `app`（583 文件）/ `scripts`（54 文件）/ `tests`（486 文件）全量扫「Too many positional arguments」：修复前**恰好 1 处**（就是本 bug，`routes.py:1064`），修复后 **0 处**。同文件另一条 SSE（`/turns/{batch_id}/stream`）本就是关键字传参，未受影响。
+- **回归（先红后绿）**：`tests/test_chat_stream_route_db.py` 用 TestClient 打真实 app：用户 JWT + `X-Arena-Agent` 选 agent，先落一条 `chat_message`，再读 `/api/v1/chat/stream`。修复前读第一行即 `TypeError: SqlAgentRepository.list_chat_messages() takes 1 positional argument but 2 positional arguments (and 2 keyword-only arguments) were given`（`routes.py:1064` 实测栈）；修复后 200 + `text/event-stream` + 收到 `event: messages` 且 data 含该条正文。测试把 `app.shared.infra.db` 的全局 engine 临时换成 `NullPool`（用例结束恢复原 engine），避开 TestClient 线程 loop 与全量套件 session loop 的连接池串用；CI 空库时随现有 fixture 机制 skip。
+- **验证**（一次性库 `ashare_arena_chatkw_8788002d1ecb`：`alembic upgrade head` → `20261292_order_replaced_by` / 127 表，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量）：全量 `pytest -q -p no:randomly` → **7295 passed / 71 skipped / 0 failed（674.98s，exit 0）**；`ruff check app tests` → All checks passed；`mypy app` → **534 errors / 119 files**，与修复前基线逐条归一化 diff **新增 0 / 消失 0**（`--check-untyped-defs` 全仓扫描 1 处位置参数错误 → 0）；`scripts/check_docs.py` → 0 error / 0 warning；`check-layering.py` → 0 新增 / 4 存量；`check-migration.py` → 141 个迁移、0 新增 / 1 存量、单头；`alembic check` → No new upgrade operations detected。跑完 `DROP DATABASE … WITH (FORCE)`。
+- **剩余**：只修这一处参数传法；未对全仓 SSE 生成器补类型注解（mypy 默认仍跳过无注解函数体，`--check-untyped-defs` 全量另有约 3 条历史告警，是否入 CI 留给后续片决定）。
 ### ✅ 已落地：重复 agent 名创建/改名 409 + P3 文档/计数修正（K6，2026-12-15）
 
 - **范围**：`backend/app/identity/domain/agent_name.py`（新增）、`application/agents.py`、`domain/ports.py`、`infrastructure/sql_repository.py`、`tests/test_my_agent_create.py`、`tests/test_identity_workspace.py`、`tests/test_agent_name_conflict_db.py`（新增）；文档 `docs/api-reference.md` / `docs/admin-console.md` / `docs/collection-schedule.md`；门禁脚本 `.claude/skills/arena-backend/scripts/check-migration.py`；`start-dev.sh` 注释。不改表结构、不加迁移。
