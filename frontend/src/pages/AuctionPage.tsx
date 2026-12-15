@@ -1,5 +1,6 @@
 import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { Activity } from "lucide-react"
 import { useEffect, useState } from "react"
@@ -105,6 +106,7 @@ export function AuctionPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="集合竞价" back={{ to: "/market" }} />
+      <MarketNav />
       <Card>
         <CardHeaderRow>
           <div className="space-y-1">

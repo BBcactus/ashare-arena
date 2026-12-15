@@ -1,4 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { useMemo, useState } from "react";
@@ -379,6 +380,7 @@ export function DragonTigerPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="龙虎榜" back={{ to: "/market" }} />
+      <MarketNav />
       <Card className="flex min-h-[calc(100vh-120px)] flex-col">
         <CardHeaderRow>
           <div>

@@ -1,4 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Link, useParams } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
@@ -107,6 +108,7 @@ export function IndexDetailPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="指数详情" back={{ to: "/market" }} />
+      <MarketNav />
       <div className="flex flex-wrap items-center gap-2">
         <SegmentedControl
           options={INDEX_ITEMS.map((item) => ({
