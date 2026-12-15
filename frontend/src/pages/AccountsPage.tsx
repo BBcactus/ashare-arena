@@ -3,6 +3,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { Bot, ChevronRight, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
+import { useSearchParams } from "react-router-dom";
 
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";
@@ -22,6 +23,7 @@ import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
 import { useStrategyPlaybooks } from "@/lib/strategy-queries";
+import { parseAccountsView, nextViewParams } from "@/lib/view-params";
 import type { AccountPlaybookPresentation } from "@/components/portfolio/account-playbook";
 import { formatAccountPlaybook } from "@/components/portfolio/account-playbook";
 import { getAccountStatus } from "@/lib/account-status";
@@ -83,8 +85,16 @@ function AccountRow({
 }
 
 export function AccountsPage() {
-  const [includeArchived, setIncludeArchived] = useState(false);
-  const [tab, setTab] = useState("mine");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const view = parseAccountsView(searchParams);
+  const includeArchived = view.includeArchived;
+
+  function patch(next: Record<string, string | null>, replace = false) {
+    const target = nextViewParams(next);
+    if (!target) return;
+    setSearchParams(target, { replace });
+  }
+
   const accountsQuery = useMyAccounts(includeArchived);
   const agentsQuery = useMyAgents(1, 200);
   const playbooksQuery = useStrategyPlaybooks();
@@ -118,7 +128,11 @@ export function AccountsPage() {
         }
       />
 
-      <Tabs value={tab} onValueChange={setTab} className="space-y-4">
+      <Tabs
+        value={view.tab}
+        onValueChange={(next) => patch({ tab: next === "mine" ? null : next })}
+        className="space-y-4"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <TabsList>
             <TabsTrigger value="mine">我的账户</TabsTrigger>
@@ -130,11 +144,11 @@ export function AccountsPage() {
               size="sm"
               variant={includeArchived ? "secondary" : "outline"}
               className="h-7 px-2.5 text-xs"
-              onClick={() => setIncludeArchived((v) => !v)}
+              onClick={() => patch({ archived: includeArchived ? null : "1" })}
             >
               {includeArchived ? "含已归档" : "只看可用"}
             </Button>
-            {tab === "mine" ? (
+            {view.tab === "mine" ? (
               <span className="text-[11px] text-muted-foreground">
                 共 {accountsQuery.isError ? "—" : (accountsQuery.data?.count ?? 0)} 个
               </span>

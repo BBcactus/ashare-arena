@@ -15,6 +15,7 @@ import {
   toNumber,
 } from "@/lib/format";
 import { useRelativeStrength } from "@/lib/queries";
+import { marketGapMessage, marketLoadErrorMessage } from "@/lib/market-messages";
 import { formatBeijingTime } from "@/lib/time";
 import type { RelativeStrengthBenchmark } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -94,13 +95,13 @@ export function RelativeStrengthCard({ code }: { code: string }) {
           <Skeleton className="h-[92px] w-full" />
         ) : query.isError ? (
           <ErrorState
-            message={query.error.message}
+            message={marketLoadErrorMessage("relative-strength")}
             onRetry={() => void query.refetch()}
             inline
           />
         ) : !fact || fact.rs === null ? (
           <EmptyState
-            message={data?.gap ?? "窗口内数据不足，算不出相对强度"}
+            message={marketGapMessage("relative-strength", data?.gap, "窗口内数据不足，算不出相对强度")}
             inline
           />
         ) : (

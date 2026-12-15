@@ -1,5 +1,6 @@
 import type { AgentId } from "@/lib/identity-ids";
-import { EmptyState, ErrorState } from "@/components/market/data-state";
+import { EmptyState, ErrorState, UpdatingNotice } from "@/components/market/data-state";
+import { adminErrorMessage } from "@/lib/admin-errors";
 /**
  * Agent 详情 · Prompt 审计 tab（item 222）。
  *
@@ -242,7 +243,14 @@ export function PromptTab({ agentId }: { agentId: AgentId }) {
     if (status === 403) {
       return <EmptyCard state={promptEmptyState("permission")} icon={ShieldAlert} />;
     }
-    return <ErrorState message={list.error.message} onRetry={() => void list.refetch()} />;
+    if (!list.data) {
+      return (
+        <ErrorState
+          message={adminErrorMessage(list.error)}
+          onRetry={() => void list.refetch()}
+        />
+      );
+    }
   }
   if (list.isLoading) return <Skeleton className="h-40 w-full" />;
 
@@ -350,6 +358,16 @@ export function PromptTab({ agentId }: { agentId: AgentId }) {
           ) : null}
         </div>
       </div>
+
+      {list.error ? (
+        <ErrorState
+          inline
+          message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(list.error)}`}
+          onRetry={() => void list.refetch()}
+        />
+      ) : list.isFetching && list.data ? (
+        <UpdatingNotice />
+      ) : null}
 
       {!items.length ? (
         <EmptyCard
@@ -499,7 +517,7 @@ function PromptDetailPane({
   if (detail.isError) {
     return (
       <div className="mt-4">
-        <ErrorState message={detail.error.message} onRetry={() => void detail.refetch()} />
+        <ErrorState message={adminErrorMessage(detail.error)} onRetry={() => void detail.refetch()} />
       </div>
     );
   }
@@ -679,7 +697,7 @@ export function PromptDiffPane({ left, right }: { left: number; right: number })
   if (diff.isError) {
     return (
       <div className="mt-4">
-        <ErrorState message={diff.error.message} onRetry={() => void diff.refetch()} />
+        <ErrorState message={adminErrorMessage(diff.error)} onRetry={() => void diff.refetch()} />
       </div>
     );
   }
