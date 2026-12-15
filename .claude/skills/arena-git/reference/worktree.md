@@ -37,7 +37,8 @@ cp /d/projects/ashare-arena/backend/.env backend/.env
 ## 端口
 
 - 后端固定 **8700**（`run.py` 硬编码），所有 worktree 共用一个服务。
-- 沙箱/冒烟验证要独立端口，用 `python -m uvicorn ... --port 8799`，别抢 8700。
+- 沙箱/冒烟验证要独立端口，用 `python -m uvicorn app.main:app --port 8799 --no-server-header --no-proxy-headers`
+  （后两个与 `run.py` 默认一致：不吐 `server` 头、不让 loopback 的 `X-Forwarded-*` 改写 scheme/client），别抢 8700。
 - 停服务（Windows）：`taskkill /F /T /PID <pid>`。`run.py` 的 reloader 是双进程，
   `Stop-Process -Id` 只杀父会留孤儿 worker 占端口。
 

@@ -17,7 +17,6 @@ import uuid
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +32,7 @@ from tests.test_trading_order_atomicity_db import (
     _seed_position,
     _seed_security,
     _snapshot,
+    _tighten_deadlock_timeout,
 )
 from tests.test_trading_order_flow import FakeMarket, _book, _quote
 from tests.test_trading_place_order_lock_order_db import _wait_for_progress
@@ -71,7 +71,7 @@ async def _run_liquidation(
     errors: list[BaseException],
 ) -> None:
     async with session_scope() as session:
-        await session.execute(text("set local deadlock_timeout = '100ms'"))
+        await _tighten_deadlock_timeout(session)
         repo = _PauseAfterAccountLockRepo(session, reached, resume)
         try:
             results.append(
@@ -96,7 +96,7 @@ async def _matching_side(
 ) -> None:
     """撮合一侧的锁序：advisory → 订单行 → 账户行（拿不到 advisory 就跳过本轮）。"""
     async with session_scope() as session:
-        await session.execute(text("set local deadlock_timeout = '100ms'"))
+        await _tighten_deadlock_timeout(session)
         repo = SqlTradingRepository(session)
         if not await repo.try_lock_account(account_id):
             skipped.set()
