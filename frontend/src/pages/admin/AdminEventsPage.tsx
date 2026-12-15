@@ -10,6 +10,7 @@ import {
 import { Fragment, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, RotateCcw, Send, Trash2 } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -449,8 +450,11 @@ function EventDetail({
   });
   const replay = useMutation({
     mutationFn: () => replayAdminEvent(eventId),
-    onSuccess: () => {
+    onSuccess: (result) => {
       setConfirming(false);
+      toast.success(
+        `已重放事件 #${eventId}：新建 ${result.enqueued.length} · 复位 ${result.reset.length} · 跳过 ${result.skipped.length}`,
+      );
       void queryClient.invalidateQueries({
         queryKey: ["admin", "event", eventId, "delivery"],
       });
@@ -677,17 +681,12 @@ function EventDetail({
             </DialogDescription>
           </DialogHeader>
           {replay.error ? (
-            <p className="text-sm text-destructive">
+            <p role="alert" className="text-sm text-destructive">
               {(replay.error as Error).message}
-            </p>
-          ) : replay.data ? (
-            <p className="text-sm text-muted-foreground">
-              新建 {replay.data.enqueued.length} · 复位{" "}
-              {replay.data.reset.length} · 跳过 {replay.data.skipped.length}
             </p>
           ) : null}
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setConfirming(false)}>
+            <Button variant="outline" onClick={() => setConfirming(false)}>
               取消
             </Button>
             <Button disabled={replay.isPending} onClick={() => replay.mutate()}>
@@ -757,6 +756,7 @@ function DeadLettersTab() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [discarding, setDiscarding] = useState<AdminDeadLetterRow | null>(null);
+  const [requeueing, setRequeueing] = useState<AdminDeadLetterRow | null>(null);
   const [reason, setReason] = useState("");
 
   const deadLetters = useQuery({
@@ -772,13 +772,18 @@ function DeadLettersTab() {
 
   const requeue = useMutation({
     mutationFn: (wakeId: number) => requeueAdminDeadLetter(wakeId),
-    onSuccess: refresh,
+    onSuccess: (_data, wakeId) => {
+      setRequeueing(null);
+      toast.success(`死信 #${wakeId} 已重投`);
+      refresh();
+    },
   });
   const discard = useMutation({
     mutationFn: (wakeId: number) => discardAdminDeadLetter(wakeId, reason.trim()),
-    onSuccess: () => {
+    onSuccess: (_data, wakeId) => {
       setDiscarding(null);
       setReason("");
+      toast.success(`死信 #${wakeId} 已丢弃`);
       refresh();
     },
   });
@@ -850,7 +855,7 @@ function DeadLettersTab() {
                       size="sm"
                       variant="ghost"
                       disabled={requeue.isPending}
-                      onClick={() => requeue.mutate(row.id)}
+                      onClick={() => setRequeueing(row)}
                     >
                       <RotateCcw className="mr-1 h-3.5 w-3.5" />
                       重投
@@ -893,6 +898,43 @@ function DeadLettersTab() {
       </div></CardContent>
 
       <Dialog
+        open={requeueing !== null}
+        onOpenChange={(open) => {
+          if (!open) setRequeueing(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>重投死信 #{requeueing?.id}</DialogTitle>
+            <DialogDescription>
+              把{" "}
+              {requeueing
+                ? requeueing.event.type_label ?? eventTypeLabel(requeueing.event.type)
+                : ""}
+              （{requeueing?.event.type}）重新排入 agent #{requeueing?.agent_id}{" "}
+              的唤醒队列，agent 可能再次收到同一条事件；投递记录保留。
+            </DialogDescription>
+          </DialogHeader>
+          {requeue.error ? (
+            <p role="alert" className="text-sm text-destructive">
+              {(requeue.error as Error).message}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRequeueing(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={requeue.isPending}
+              onClick={() => requeueing && requeue.mutate(requeueing.id)}
+            >
+              {requeue.isPending ? "重投中…" : "重投"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
         open={discarding !== null}
         onOpenChange={(open) => {
           if (!open) setDiscarding(null);
@@ -920,12 +962,12 @@ function DeadLettersTab() {
             />
           </div>
           {discard.error ? (
-            <p className="text-sm text-destructive">
+            <p role="alert" className="text-sm text-destructive">
               {(discard.error as Error).message}
             </p>
           ) : null}
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setDiscarding(null)}>
+            <Button variant="outline" onClick={() => setDiscarding(null)}>
               取消
             </Button>
             <Button
