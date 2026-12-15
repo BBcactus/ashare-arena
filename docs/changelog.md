@@ -21,7 +21,7 @@ code_anchor: []
 - **文档口径**：`docs/admin-console.md` 原「重置不吊销 JWT」改为「重置 = 全部凭据轮换」；`docs/security.md`、`docs/api-reference.md`、`docs/data-model.md` 同步错误码、SSE 事件与列；MCP `CODE_HINT` 补 `auth.apikey_stale` 的下一步。
 - **顺手修复（drive-by）**：`/chat/stream` 的 `list_chat_messages(agent_id, ...)` 自 63ac3bad 起一直把 `agent_id` 按位置传给 keyword-only 参数，生成器首次迭代即 `TypeError`（该端点无测试覆盖）。改为 `agent_id=agent_id` 后 P1 复查在该流上才真正可用。
 - **用例**：`test_sse_auth_recheck.py` 4 条（三条流各自「重置 → auth_revoked → 关流、无后续内容/不补发历史」＋有效连接复查不误杀）；`test_user_token_version.py` +3 条（`user_identity` 路径、apikey 轮换与重签、配对码轮换，含他用户隔离）。**变异证据**：分别关掉 `user_identity` 比对、`identity_credentials_current` 回库、apikey stale 判断、配对码 stale 判断 → 对应用例各自变红（4/4）；还原后全绿。
-- **门禁**：见下方「门禁」行（全量复跑后补）。
+- **门禁**（临时库 `arena_rot_b7795bb022a7`；merge `origin/develop` `6ca65f04` 后，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`alembic upgrade head` → `20261294_credential_token_ver`、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量；跑完 `DROP DATABASE … WITH (FORCE)`）：全量 `pytest -q -p no:randomly` → **7309 passed / 71 skipped / 0 failed（574.86s）**；`ruff check app tests` 通过；mypy → **534 errors / 119 files**（`origin/develop` `6ca65f04` 基线同为 534；按「文件 + 错误消息」归一化集合 diff 新增 0）；`check_docs.py` 0 error / 0 warning；layering 0 新增 / 4 存量；`check-migration.py` **143 个迁移 / 0 新增 / 1 存量 + 单头**；`alembic check` 无漂移；`alembic_roundtrip_smoke --from-rev 20261292_order_replaced_by --to-rev 20261294_credential_token_ver` **7 步通过**（upgrade×3 → downgrade×2 → recover×2）；`check_changelog_monotonic` 598 → 600。两个 Fake 仓储（`test_identity_workspace` / `test_agent_lifecycle`）同步 `user_token_version` 参数；`/chat/stream` 位置参数修复有 SSE 用例覆盖。
 
 ### ✅ 已落地：用户 JWT 改口令 / 管理员重置后失效（P2，2026-12-15）
 

@@ -170,7 +170,13 @@ class FakeIdentityRepo:
         )
 
     async def create_api_key(
-        self, *, principal_id: int, key_hash: str, name: str, expires_at: datetime | None
+        self,
+        *,
+        principal_id: int,
+        key_hash: str,
+        name: str,
+        expires_at: datetime | None,
+        user_token_version: int = 0,
     ) -> ApiKey:
         key = ApiKey(
             id=len(self.keys) + 1,
@@ -180,6 +186,7 @@ class FakeIdentityRepo:
             expires_at=expires_at,
             last_used_at=None,
             created_at=NOW,
+            user_token_version=user_token_version,
         )
         self.keys[key.id] = key
         return key
@@ -192,6 +199,7 @@ class FakeIdentityRepo:
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
+        user_token_version: int = 0,
     ) -> PairingCode:
         pairing = PairingCode(
             id=len(self.pairings) + 1,
@@ -202,6 +210,7 @@ class FakeIdentityRepo:
             used_at=None,
             created_at=NOW,
             engine=AgentEngine.parse(engine),
+            user_token_version=user_token_version,
         )
         self.pairings[pairing.id] = pairing
         return pairing
