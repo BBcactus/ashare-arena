@@ -78,6 +78,11 @@ def uvicorn_args(config: Settings) -> list[str]:
         # 应用层中间件也会删响应里的 Server 头，但 uvicorn 的默认头在 ASGI 之外拼接，
         # 只能靠启动参数去掉。
         "--no-server-header",
+        # item 153：自定义 HTTP 协议类——读请求头超时 + Settings 驱动的并发/keep-alive
+        # 上限（见 app/core/http_protocols.py）。只在开发期热重启器里传；生产 systemd
+        # 单元同样必须带这个 `--http`（或等价 runner），否则读头超时不生效。
+        "--http",
+        "app.core.http_protocols:HeaderTimeoutProtocol",
         *uvicorn_proxy_header_args(),
     ]
 

@@ -132,6 +132,27 @@ class Settings(BaseSettings):
     max_request_body_frames: int | None = None
     max_request_body_seconds: float = 30.0
     max_request_body_min_rate_bytes_per_second: int = 65536
+    # 连接与读请求头 / keep-alive 上限（item 153，见 app/core/http_protocols.py）。
+    # `run.py` 与 systemd 给 uvicorn 传 `--http app.core.http_protocols:HeaderTimeoutProtocol`
+    # 后由协议类统一读取并生效（uvicorn 原生 `limit_concurrency` / `timeout_keep_alive`
+    # 机制 + 本仓补充的读头超时）：
+    # - `SERVER_LIMIT_CONCURRENCY`：单 worker 并发连接/任务上限，超限回 503
+    #   `Service Unavailable`（uvicorn 原生拒绝路径）。SSE / WebSocket 长连接各占一个
+    #   名额，按峰值长连接数留足余量（默认 256；长连接多时调到 512–1024）。
+    #   uvicorn 统计打开连接时包含请求所在连接自身，**有效并发的请求数是 N−1**
+    #   （N=2 时同时只服务 1 个请求），半开连接也占名额直到读头超时关闭；故合法范围
+    #   从 2 起（N=1 会拒绝所有请求，启动期直接拒绝）。
+    # - `SERVER_TIMEOUT_HEADER_SECONDS`：从 TCP 建连（或 keep-alive 下一请求首字节）
+    #   到请求头收齐的总时间上限（slowloris 慢头 / 半开连接）；超时 408
+    #   `request.header_timeout` 并关连接。**不是**响应时长上限，请求头收齐即取消。
+    # - `SERVER_TIMEOUT_KEEP_ALIVE_SECONDS`：响应完成后的 keep-alive 空闲上限。
+    # 读 body 的总时间仍由上面的 `MAX_REQUEST_BODY_SECONDS` / 最低速率预算约束，两者
+    # 不重叠：读头计时在请求头收齐时结束；协议层另加一道与下游是否读 body 无关的
+    # 请求体总截止（同预算，body 收齐即取消，响应完成时 body 未收完即关连接）。
+    # 取值范围见 `validate_server_limit_settings`（非法值启动拒绝，dev 同样）。
+    server_limit_concurrency: int = 256
+    server_timeout_header_seconds: float = 10.0
+    server_timeout_keep_alive_seconds: float = 5.0
     # 孤儿附件清理：上传后超过 N 小时仍未挂到消息的落盘文件。
     # `ATTACHMENT_ORPHAN_CLEANUP_DRY_RUN` 默认 true：只统计并写审计，不删文件；
     # 首次部署把计数交给 owner 看过再关（与 agent 上下文清理同一口径）。
@@ -613,6 +634,60 @@ def validate_request_body_settings(settings_obj: Settings) -> None:
             f"（当前 {rate} > {settings_obj.max_request_body_bytes} = "
             "MAX_REQUEST_BODY_BYTES）：读满字节上限不到 1 秒，最低速率实际不生效"
         )
+
+
+#: 连接/读头/keep-alive 上限的合法范围（启动校验；dev 同样拒绝非法值）。
+MAX_SERVER_LIMIT_CONCURRENCY = 100_000
+MIN_SERVER_TIMEOUT_SECONDS = 1.0
+MAX_SERVER_HEADER_TIMEOUT_SECONDS = 120.0
+MAX_SERVER_KEEP_ALIVE_SECONDS = 300.0
+
+
+def validate_server_limit_settings(settings_obj: Settings) -> None:
+    """连接与读请求头/keep-alive 配置自检：非法即拒绝启动（不静默回落默认）。
+
+    范围选得保守：
+    - 并发上限 2..100000（uvicorn 把请求所在连接自身计入，有效并发的请求数是
+      N−1；N=1 会拒绝所有请求，<=0 更无意义，过大没有保护意义）；
+    - 读头/keep-alive 必须是有限数且在 [1s, 120s] / [1s, 300s]（nan/inf/<=0
+      会让定时器失效或立刻误杀所有连接）。
+    """
+    concurrency = settings_obj.server_limit_concurrency
+    if (
+        isinstance(concurrency, bool)
+        or not isinstance(concurrency, int)
+        or concurrency < 2
+        or concurrency > MAX_SERVER_LIMIT_CONCURRENCY
+    ):
+        raise RuntimeError(
+            "SERVER_LIMIT_CONCURRENCY 必须是 2.."
+            f"{MAX_SERVER_LIMIT_CONCURRENCY} 的整数（当前 {concurrency!r}）："
+            "uvicorn 把请求所在连接计入上限，有效并发请求数为 N−1，N=1 会拒绝所有请求"
+        )
+    limits = (
+        (
+            "SERVER_TIMEOUT_HEADER_SECONDS",
+            settings_obj.server_timeout_header_seconds,
+            MAX_SERVER_HEADER_TIMEOUT_SECONDS,
+        ),
+        (
+            "SERVER_TIMEOUT_KEEP_ALIVE_SECONDS",
+            settings_obj.server_timeout_keep_alive_seconds,
+            MAX_SERVER_KEEP_ALIVE_SECONDS,
+        ),
+    )
+    for name, value, upper in limits:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < MIN_SERVER_TIMEOUT_SECONDS
+            or value > upper
+        ):
+            raise RuntimeError(
+                f"{name} 必须是 {MIN_SERVER_TIMEOUT_SECONDS:g}..{upper:g} 秒之间的"
+                f"有限数（当前 {value!r}）"
+            )
 
 
 @lru_cache

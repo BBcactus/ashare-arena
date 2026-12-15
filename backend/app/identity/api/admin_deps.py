@@ -16,6 +16,7 @@ from app.identity.domain.admin import AdminPrincipal
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Forbidden, Unauthorized
+from app.shared.security.auth_dependency import auth_dependency
 
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 CSRF_HEADER = "x-admin-request"
@@ -34,6 +35,7 @@ def admin_auth_policy() -> AdminAuthPolicy:
     )
 
 
+@auth_dependency
 def require_csrf(request: Request) -> None:
     """写请求必须带自定义头；登录/登出也走这里（Cookie 之外的第二道闸）。"""
     if request.method in UNSAFE_METHODS and request.headers.get(CSRF_HEADER) != "1":
@@ -43,6 +45,7 @@ def require_csrf(request: Request) -> None:
 def require_admin(
     permission: str | None = None,
 ) -> Callable[..., Awaitable[AdminPrincipal]]:
+    @auth_dependency
     async def dependency(request: Request) -> AdminPrincipal:
         require_csrf(request)
         token = request.cookies.get(settings.admin_cookie_name)
