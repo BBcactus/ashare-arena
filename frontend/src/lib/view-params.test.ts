@@ -27,6 +27,7 @@ const {
   parseNotificationsView,
   parseRejectionsView,
   parseWatchlistView,
+  nextViewParams,
   patchViewParams,
   readPageParam,
 } = await import("./view-params.ts");
@@ -109,4 +110,20 @@ test("写回：传 null / 空串删键，因此回到默认视图时 URL 是干�
   assert.equal(next.get("owner"), null);
   assert.equal(next.get("unread"), "1");
   assert.equal(next.get("keep"), "1");
+});
+
+test("写回：地址已是目标视图时不导航，避免 Tabs 双触发多压一条历史", () => {
+  const globals = globalThis as unknown as {
+    window?: { location: { search: string } };
+  };
+  const hadWindow = "window" in globals;
+  const previous = globals.window;
+  globals.window = { location: { search: "?tab=ask" } };
+  try {
+    assert.equal(nextViewParams({ tab: "ask" }), null);
+    assert.equal(nextViewParams({ tab: "live" })?.toString(), "tab=live");
+  } finally {
+    if (hadWindow) globals.window = previous;
+    else delete globals.window;
+  }
 });

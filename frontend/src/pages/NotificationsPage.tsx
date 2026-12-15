@@ -21,7 +21,7 @@ import {
   useUnreadCount,
 } from "@/lib/notification-queries";
 import { cn } from "@/lib/utils";
-import { parseNotificationsView, patchViewParams } from "@/lib/view-params";
+import { parseNotificationsView, nextViewParams } from "@/lib/view-params";
 
 const PAGE_SIZE = 20;
 
@@ -33,7 +33,9 @@ export function NotificationsPage() {
   const { page, unreadOnly, kind } = parseNotificationsView(searchParams);
 
   function patch(next: Record<string, string | null>) {
-    setSearchParams((prev) => patchViewParams(prev, next));
+    const target = nextViewParams(next);
+    if (!target) return;
+    setSearchParams(target);
   }
 
   const list = useNotifications({ unreadOnly, kind, page, pageSize: PAGE_SIZE });

@@ -9,6 +9,7 @@
  */
 import { useMediaQuery } from "@/lib/use-media-query";
 import { Card, CardContent, CardHeaderRow, CardTitle } from "@/components/ui/card";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import {
   Table,
   TableBody,
@@ -63,7 +64,7 @@ export function LiveBreakoutTab() {
         <CardContent className="pt-6">
           <ErrorState
             inline
-            message={query.error instanceof Error ? query.error.message : "盘中突破加载失败"}
+            message={marketLoadErrorMessage("screen-live")}
             onRetry={() => void query.refetch()}
           />
         </CardContent>

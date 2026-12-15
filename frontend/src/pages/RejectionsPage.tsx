@@ -44,7 +44,7 @@ import {
   type RejectionScope,
 } from "@/lib/rejection-feed";
 import { useMyActivity } from "@/lib/user-queries";
-import { parseRejectionsView, patchViewParams } from "@/lib/view-params";
+import { parseRejectionsView, nextViewParams } from "@/lib/view-params";
 
 type ScopeFilter = RejectionScope | "all";
 
@@ -65,7 +65,9 @@ export function RejectionsPage() {
   const scope = view.scope;
 
   function patch(next: Record<string, string | null>) {
-    setSearchParams((prev) => patchViewParams(prev, next));
+    const target = nextViewParams(next);
+    if (!target) return;
+    setSearchParams(target);
   }
 
   const accounts = useMyAccounts(true);

@@ -19,7 +19,8 @@ import { ErrorState } from "@/components/market/data-state";
 import { useMyWatchlist, useWatchQuotes } from "@/lib/agent-queries";
 import { useMyAgents } from "@/lib/user-queries";
 import { watchExpired } from "@/lib/watchlist-expiry";
-import { parseWatchlistView, patchViewParams } from "@/lib/view-params";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
+import { parseWatchlistView, nextViewParams } from "@/lib/view-params";
 import type { Quote } from "@/lib/types";
 export function WatchlistPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -29,7 +30,9 @@ export function WatchlistPage() {
   const [clock, setClock] = useState(Date.now);
 
   function patch(next: Record<string, string | null>, replace = false) {
-    setSearchParams((prev) => patchViewParams(prev, next), { replace });
+    const target = nextViewParams(next);
+    if (!target) return;
+    setSearchParams(target, { replace });
   }
 
   useEffect(() => {
@@ -119,7 +122,7 @@ export function WatchlistPage() {
               <AddWatchForm />
               {watch.error && visible.length === 0 ? (
                 <ErrorState
-                  message={watch.error.message}
+                  message={marketLoadErrorMessage("watchlist")}
                   onRetry={() => void watch.refetch()}
                 />
               ) : (
@@ -127,7 +130,7 @@ export function WatchlistPage() {
                   {watch.error ? (
                     <ErrorState
                       inline
-                      message={`自选刷新失败，下面仍是上次的结果：${watch.error.message}`}
+                      message="自选刷新失败，下面仍是上次的结果"
                       onRetry={() => void watch.refetch()}
                     />
                   ) : null}
@@ -135,7 +138,7 @@ export function WatchlistPage() {
                   {quotesQuery.error ? (
                     <ErrorState
                       inline
-                      message={`行情没取到，报价先空着：${quotesQuery.error.message}`}
+                      message={marketLoadErrorMessage("quote")}
                       onRetry={() => void quotesQuery.refetch()}
                     />
                   ) : null}

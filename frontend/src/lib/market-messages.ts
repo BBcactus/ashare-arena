@@ -24,7 +24,10 @@ export type MarketDataKind =
   | "emotion"
   | "candidates"
   | "news"
-  | "dragon-tiger";
+  | "dragon-tiger"
+  | "watchlist"
+  | "screen"
+  | "screen-live";
 
 const LABEL: Record<MarketDataKind, string> = {
   quote: "行情",
@@ -43,6 +46,9 @@ const LABEL: Record<MarketDataKind, string> = {
   candidates: "候选池",
   news: "资讯",
   "dragon-tiger": "龙虎榜",
+  watchlist: "自选",
+  screen: "选股结果",
+  "screen-live": "盘中突破",
 };
 
 const NO_DATA: Record<MarketDataKind, string> = {
@@ -62,6 +68,9 @@ const NO_DATA: Record<MarketDataKind, string> = {
   candidates: "暂无候选，等待盘后打分",
   news: "暂无资讯",
   "dragon-tiger": "暂无龙虎榜数据",
+  watchlist: "自选里还没有股票",
+  screen: "还没有选股结果",
+  "screen-live": "今天还没有盘中突破",
 };
 
 /** 有旧数据、只缺一部分时用；不解释缺了哪几行，避免把诊断文本带回页面。 */
@@ -82,6 +91,9 @@ const PARTIAL: Record<MarketDataKind, string> = {
   candidates: "部分候选数据暂未更新",
   news: "部分资讯暂未更新",
   "dragon-tiger": "部分龙虎榜数据暂未更新",
+  watchlist: "部分自选股暂未更新",
+  screen: "部分选股结果暂未更新",
+  "screen-live": "部分盘中突破数据暂未更新",
 };
 
 /** 明确是「没有这类数据」的 gap，不当成服务故障。 */

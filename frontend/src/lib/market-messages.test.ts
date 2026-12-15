@@ -57,7 +57,7 @@ test("搜索无匹配用调用方口径，不被通用空态盖掉", () => {
 });
 
 test("请求失败只给「加载失败，请稍后重试」，不携带内部接口名或错误堆栈", () => {
-  for (const kind of ["quote", "kline", "index", "news"] as const) {
+  for (const kind of ["quote", "kline", "index", "news", "screen-live", "watchlist"] as const) {
     const message = marketLoadErrorMessage(kind);
     assert.match(message, /加载失败，请稍后重试$/);
     assert.doesNotMatch(message, /\/api\/|Error:|timeout|fetch/i);

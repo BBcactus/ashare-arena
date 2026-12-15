@@ -13,6 +13,7 @@ import { ArrowDown, ArrowUp, Check, ChevronDown, X } from "lucide-react";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { StockLink } from "@/components/market/stock-link";
 import { Button } from "@/components/ui/button";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import { Card } from "@/components/ui/card";
 import {
   Table,
@@ -87,7 +88,7 @@ export function ScreenResultView({
     return (
       <ErrorState
         inline
-        message={result.error instanceof Error ? result.error.message : "选股查询失败"}
+        message={marketLoadErrorMessage("screen")}
         onRetry={() => void result.refetch()}
       />
     );

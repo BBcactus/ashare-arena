@@ -59,6 +59,26 @@ export function patchViewParams(
   return next;
 }
 
+/** 参数没变时调用方应跳过 setSearchParams：Radix Tabs 的 mousedown + focus 会各触发一次，重复 push 会多出一条同址历史。 */
+export function sameViewParams(a: URLSearchParams, b: URLSearchParams): boolean {
+  return a.toString() === b.toString();
+}
+
+/**
+ * 以浏览器地址栏为准补参数，返回 `null` 表示无需导航。
+ *
+ * 不用组件里的 `searchParams` 闭包：Radix Tabs 的 mousedown 与 focus 会各触发一次
+ * `onValueChange`，两次读到同一份旧闭包就会各 push 一次，返回键要按两下才回到上一个 tab。
+ */
+export function nextViewParams(
+  patch: Record<string, string | null | undefined>,
+): URLSearchParams | null {
+  if (typeof window === "undefined") return null;
+  const current = new URLSearchParams(window.location.search);
+  const next = patchViewParams(current, patch);
+  return sameViewParams(current, next) ? null : next;
+}
+
 export interface WatchlistViewState {
   tab: WatchlistTab;
   /** `all` / `user` / agent UUID；其他值回到 `all`。 */

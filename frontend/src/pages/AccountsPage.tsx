@@ -23,7 +23,7 @@ import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
 import { useStrategyPlaybooks } from "@/lib/strategy-queries";
-import { parseAccountsView, patchViewParams } from "@/lib/view-params";
+import { parseAccountsView, nextViewParams } from "@/lib/view-params";
 import type { AccountPlaybookPresentation } from "@/components/portfolio/account-playbook";
 import { formatAccountPlaybook } from "@/components/portfolio/account-playbook";
 import { getAccountStatus } from "@/lib/account-status";
@@ -90,7 +90,9 @@ export function AccountsPage() {
   const includeArchived = view.includeArchived;
 
   function patch(next: Record<string, string | null>, replace = false) {
-    setSearchParams((prev) => patchViewParams(prev, next), { replace });
+    const target = nextViewParams(next);
+    if (!target) return;
+    setSearchParams(target, { replace });
   }
 
   const accountsQuery = useMyAccounts(includeArchived);
