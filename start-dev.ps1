@@ -143,7 +143,7 @@ Write-Host "      迁移 OK（已是最新或已升级到 head）" -ForegroundCo
 # 「'vite' 不是内部或外部命令」。这里先补依赖再启动，失败就不往下走。
 Write-Host "[4/6] 检查前端依赖..." -ForegroundColor Cyan
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    Write-Warning "找不到 node —— 请先安装 Node.js LTS（https://nodejs.org/），再重试"
+    Write-Warning "找不到 node —— 请先安装 Node 22.18+（https://nodejs.org/），再重试"
     exit 1
 }
 & node (Join-Path $root "frontend\scripts\ensure-deps.mjs")
