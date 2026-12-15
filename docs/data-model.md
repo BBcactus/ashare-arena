@@ -22,6 +22,19 @@ code_anchor: [backend/app, backend/alembic/versions]
   列宽取 `Decimal(7,4)` 而非 `(5,4)`：新股首日有 +1800%（`18.0000`）这种真值，`(5,4)` 会溢出。
 - 扩展内容一律 `jsonb`，不放独立列。
 - 写操作表带 `trace_id`（可观测性），audit_log 记录所有写。
+- **并发写锁序（身份域）**：涉及 `agent` / `apikey` / `pairing_code` 的事务统一按
+  **agent 行 → apikey 行 → pairing_code 行** 加锁（`DELETE` / `UPDATE` 锁到的行同样计入）；
+  需要锁多条 agent 时按 `id` 升序（`SELECT ... FOR UPDATE ... ORDER BY id`）。
+  `DeleteAgent` / `UnbindEngine` / `ExchangePairingCode` / `IssueApiKey` / `IssuePairingCode`
+  与 `SqlUserPurge.purge` 都遵守。反序（先吊销/删 apikey、后锁 agent）会与删除形成
+  ABBA 死锁：PostgreSQL 报 `deadlock detected` 并中止其中一笔（历史上被中止的是
+  `DeleteAgent` 的 `UPDATE apikey SET status='revoked'`）。新增会同时碰这几张表的写路径时，
+  先按这个顺序取锁，别按业务顺手的顺序来。
+- **删除锁的持有上界**：`DeleteAgent` 持 agent 行锁期间会按 `agent_id` 盘点/清理
+  `oms_order` 与 `risk_breaker`；两列已有 `ix_oms_order_agent_id` /
+  `ix_risk_breaker_agent_id`（迁移 `20261293_identity_purge_indexes`），锁持有时间
+  与**该 agent 自己的行数**相关、与全表行数脱钩（补索引前 1M 行级表单次扫描 ~582ms，
+  随历史线性增长）。以后新增「锁内按 agent 清理」的表，先补同类索引再进删除事务。
 
 ## 1. 证券与行情（marketdata）
 

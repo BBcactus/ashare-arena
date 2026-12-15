@@ -1,5 +1,5 @@
 import { ErrorState } from "@/components/market/data-state";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 
 import { IndexTickerContent } from "./index-ticker-content";
 import { useIndexSnapshot } from "@/lib/queries";

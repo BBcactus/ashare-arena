@@ -9,7 +9,9 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "20261293_user_token_version"
-down_revision = "20261292_order_replaced_by"
+# 接在 #343 的 `20261293_identity_purge_indexes` 之后（两者原本都从
+# `20261292_order_replaced_by` 分出，会形成双头）；本迁移未发布，直接改链保持单头。
+down_revision = "20261293_identity_purge_indexes"
 branch_labels = None
 depends_on = None
 

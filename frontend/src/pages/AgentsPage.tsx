@@ -5,7 +5,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { Bot, ChevronRight, Clock, Pause, Play, Wallet } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { CreateAgentDialog } from "@/components/agent-create-dialog";
 import { Badge } from "@/components/ui/badge";

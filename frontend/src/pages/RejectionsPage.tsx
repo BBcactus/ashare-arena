@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { ChevronDown, ShieldAlert } from "lucide-react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router";
 
 import { PageHeader } from "@/components/layout/page-header";
 import {

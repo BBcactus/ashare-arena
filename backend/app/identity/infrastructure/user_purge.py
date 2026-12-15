@@ -127,6 +127,18 @@ class SqlUserPurge:
 
     async def purge(self, user_id: UUID, principal_id: UUID) -> None:
         params = {"uid": user_id, "pid": principal_id}
+        # 锁序约定（docs/data-model.md §约定）：先 agent 行、再 apikey / pairing_code 等
+        # 子行。清库的 `_PURGE_SQL` 本来是先 `DELETE apikey`、最后 `DELETE agent`，与
+        # `DeleteAgent`（agent 行 FOR UPDATE 先）反序 → ABBA 死锁。这里先按 id 升序
+        # 锁住该用户名下全部 agent 行，把后续 DELETE 都变成同事务内的锁重入；
+        # 多个 agent 按 id 升序取锁，也避免两个并发清库互等。
+        await self.session.execute(
+            text(
+                "select id from agent where owner_user_id = :uid "
+                "order by id for update"
+            ),
+            params,
+        )
         for statement in _PURGE_SQL:
             await self.session.execute(text(statement), params)
 

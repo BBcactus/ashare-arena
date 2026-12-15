@@ -103,6 +103,10 @@ class FakeIdentityRepo:
     async def get_agent(self, agent_id: int) -> Agent | None:
         return self.agents.get(agent_id)
 
+    async def get_agent_for_update(self, agent_id: int) -> Agent | None:
+        """桩里没有真实行锁，语义等同 `get_agent`（并发由真库用例覆盖）。"""
+        return self.agents.get(agent_id)
+
     async def get_agent_by_principal(self, principal_id: int) -> Agent | None:
         return next((a for a in self.agents.values() if a.principal_id == principal_id), None)
 

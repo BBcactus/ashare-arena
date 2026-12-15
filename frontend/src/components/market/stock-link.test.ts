@@ -39,7 +39,7 @@ registerHooks({
 });
 
 const { StockLink } = await import("./stock-link.tsx");
-const { StaticRouter } = await import("react-router-dom/server.js");
+const { StaticRouter } = await import("react-router");
 
 function renderStockLink(children?: string) {
   return renderToStaticMarkup(

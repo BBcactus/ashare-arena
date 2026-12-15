@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { PageHeader } from "@/components/layout/page-header";

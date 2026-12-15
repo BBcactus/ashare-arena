@@ -1,4 +1,4 @@
-import { Link, useLocation } from "react-router-dom";
+import { Link, useLocation } from "react-router";
 
 import { NAV_ITEMS } from "@/components/layout/app-layout";
 import { cn } from "@/lib/utils";

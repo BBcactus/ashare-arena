@@ -1,7 +1,7 @@
 // Read-only visual fixture: the production page, without the authentication layout.
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AdminDashboardPage } from "../../src/pages/admin/AdminDashboardPage";
 import "../../src/index.css";

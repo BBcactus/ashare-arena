@@ -4,7 +4,7 @@ import { MarketNav } from "@/components/market/market-nav";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { Activity, ChevronLeft, ChevronRight } from "lucide-react"
 import { useEffect, useState } from "react"
-import { useNavigate, useSearchParams } from "react-router-dom"
+import { useNavigate, useSearchParams } from "react-router"
 
 import { AuctionProcessSheet } from "@/components/market/auction-process-sheet";
 import { Badge } from "@/components/ui/badge"

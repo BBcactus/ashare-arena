@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 /**
  * agent 消息里的结构化块（`meta.blocks` / turn 事件流 `block`）与新事件卡
  * （thinking / tool_call+tool_result / usage / 未知 kind）。

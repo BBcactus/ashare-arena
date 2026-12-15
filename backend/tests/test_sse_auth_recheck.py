@@ -136,6 +136,13 @@ async def _expire_key(key_id: int) -> None:
         )
 
 
+async def _disable_agent(agent_id: uuid.UUID) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE agent SET status = 'disabled' WHERE id = :id"), {"id": agent_id}
+        )
+
+
 async def _reset(user_id: uuid.UUID) -> None:
     async with session_scope() as session:
         await ResetUserPassword(SqlIdentityRepository(session)).execute(
@@ -343,6 +350,24 @@ async def test_chat_stream_stops_when_apikey_expires(
 
     task = await _run_and_collect_in_background(await _open_chat_stream(identity))
     await _expire_key(key_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+
+
+@module_loop
+async def test_chat_stream_stops_when_agent_disabled(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """#343 的终态闸同样适用于已建立连接：agent 被停用后下一次复查收流。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    _user_id, agent_id = await _seed_user_and_agent(_tag())
+    plain, _key_id = await _issue_key(agent_id)
+    identity = await _identity_from_key(plain)
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _disable_agent(agent_id)
     text_out = await task
 
     assert AUTH_REVOKED in text_out
