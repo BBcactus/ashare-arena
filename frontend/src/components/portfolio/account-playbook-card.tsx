@@ -9,6 +9,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Select } from "@/components/ui/select";
 import { useUpdateAccountPlaybook } from "@/lib/account-queries";
 import type { AccountDetail } from "@/lib/account-types";
 import { useStrategyPlaybooks } from "@/lib/strategy-queries";
@@ -102,10 +103,10 @@ export function AccountPlaybookCard({ account }: { account: AccountDetail }) {
                 <label htmlFor="account-playbook" className="sr-only">
                   选择账户主打法
                 </label>
-                <select
+                <Select
                   id="account-playbook"
                   className={cn(
-                    "h-9 w-full max-w-full min-w-0 rounded-md border bg-background px-3 text-sm",
+                    "w-full max-w-full min-w-0 px-3",
                     update.isPending && "opacity-70",
                   )}
                   value={hasSelection ? String(account.playbook_id) : ""}
@@ -129,7 +130,7 @@ export function AccountPlaybookCard({ account }: { account: AccountDetail }) {
                       {item.name}（{item.key}）
                     </option>
                   ))}
-                </select>
+                </Select>
                 {hasSelection ? (
                   <Button
                     type="button"

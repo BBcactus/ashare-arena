@@ -1,10 +1,12 @@
 import { Settings } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { klineSummary } from "@/lib/chart-summary";
 import { chartRangeLevels, chartNumber, klineTooltip, klineViewport } from "@/lib/kline-tools";
 import { useEffect, useRef, useState } from "react";
 import * as echarts from "echarts";
@@ -388,8 +390,7 @@ export function KlineChart({
               <h3 className="font-semibold">副图显示</h3>
               {(Object.keys(LABELS) as Indicator[]).map((id) => (
                 <label key={id} className="flex items-center gap-1">
-                  <input
-                    type="checkbox"
+                  <Checkbox
                     checked={indicators.includes(id)}
                     onChange={(e) => {
                       const next = e.target.checked
@@ -413,8 +414,7 @@ export function KlineChart({
             <div className="space-y-2 border-t pt-3 text-xs">
               <h3 className="font-semibold">分析工具</h3>
               <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={showLevels}
                   onChange={(event) => {
                     setShowLevels(event.target.checked);
@@ -439,6 +439,8 @@ export function KlineChart({
       </div>
       <div
         ref={containerRef}
+        role="img"
+        aria-label={klineSummary(bars, candleLabel)}
         className="w-full"
         style={{ height: 370 + indicators.length * 100 }}
       />
