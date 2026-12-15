@@ -1,4 +1,6 @@
+import { adminErrorMessage } from "@/lib/admin-errors";
 import type { AgentId } from "@/lib/identity-ids";
+import { toast } from "sonner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { ChevronRight, Wrench } from "lucide-react";
@@ -65,12 +67,13 @@ export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
       );
     },
     onSuccess: () => {
+      toast.success("已更新可交易开关，下一次下单判定按新值生效");
       void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
     },
   });
 
   if (tools.isLoading) return <Skeleton className="h-64 w-full" />;
-  if (tools.isError) return <ErrorState message={tools.error.message} onRetry={() => void tools.refetch()} />;
+  if (tools.isError) return <ErrorState message={adminErrorMessage(tools.error)} onRetry={() => void tools.refetch()} />;
   const data = tools.data;
   if (!data) return null;
   // 角色 kind 不是交易角色时，`trading_enabled` 恒假——开关只能读，点了也开不出交易权限。
@@ -132,7 +135,7 @@ export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
       </Card>
 
       {save.isError ? (
-        <p className="text-sm text-destructive">{(save.error as Error).message}</p>
+        <p className="text-sm text-destructive">{`保存失败：${adminErrorMessage(save.error)}`}</p>
       ) : null}
 
       <Card>

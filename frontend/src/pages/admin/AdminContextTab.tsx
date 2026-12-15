@@ -1,5 +1,6 @@
 import type { AgentId } from "@/lib/identity-ids";
-import { EmptyState, ErrorState } from "@/components/market/data-state";
+import { EmptyState, ErrorState, UpdatingNotice } from "@/components/market/data-state";
+import { adminErrorMessage } from "@/lib/admin-errors";
 /**
  * Agent 详情 · 上下文管理 tab（item 243 S3）。
  *
@@ -268,7 +269,14 @@ function CliSessions({ agentId }: { agentId: AgentId }) {
     if (status === 403) {
       return <EmptyCard state={contextEmptyState("permission")} icon={ShieldAlert} />;
     }
-    return <ErrorState message={list.error.message} onRetry={() => void list.refetch()} />;
+    if (!list.data) {
+      return (
+        <ErrorState
+          message={adminErrorMessage(list.error)}
+          onRetry={() => void list.refetch()}
+        />
+      );
+    }
   }
   if (list.isLoading && !list.data) return <Skeleton className="h-40 w-full" />;
 
@@ -351,6 +359,16 @@ function CliSessions({ agentId }: { agentId: AgentId }) {
           重置
         </Button>
       </div>
+
+      {list.error ? (
+        <ErrorState
+          inline
+          message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(list.error)}`}
+          onRetry={() => void list.refetch()}
+        />
+      ) : list.isFetching && list.data ? (
+        <UpdatingNotice />
+      ) : null}
 
       {empty ? (
         <EmptyCard
