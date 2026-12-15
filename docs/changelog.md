@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：Admin 赛事取消/结算确认绑定目标（审计 I02，2026-12-15）
+
+- **范围**：只改 `frontend/src/pages/admin/AdminContestsPage.tsx`，新增同域纯逻辑 `frontend/src/lib/admin-contest-actions.ts` 与行为回归 `frontend/src/lib/admin-contest-actions.test.ts`；不动后端、赛事规则、权限与共享组件。
+- **为什么**：列表 30s 轮询且多管理员可同时操作，原实现把 `selected` 派生成 `find(...) ?? items[0] ?? null`，确认框提交又直接读 `selected!.id`；选中赛事消失、状态被别处推进或列表重排时，确认动作可能落到另一场赛事。
+- **改法**：打开弹窗时快照目标（id/名称/赛期/当时状态）并钉住 `selectedId`；列表刷新后按最新列表判定目标 `missing` / `status_changed` / `selection_changed`，失效即锁死（目标重新出现也不自动恢复），确认按钮禁用、提交闸门拒绝，管理员关闭后重选再确认；弹窗标题与正文显示赛事名、起止日期和当前状态；取消/结算/推进互斥并共用提交锁防重复点击；推进失败与取消失败在弹窗/详情内可见、保留目标可重试。
+- **验证**：`npm run typecheck`、`npm test`（462 pass / 0 fail，含本包 12 例）、`npm run build` 均 exit 0；`check-frontend.sh`、`check-wire-names.py`、`check_docs.py`、`check_changelog_monotonic` exit 0；`lint:card-spacing` 10 条与 `check-copy`/`check-page` 新增项均为未改文件的 origin/develop 存量（本包 3 个文件无命中）。隔离夹具（127.0.0.1:5187，合成甲/乙杯）在 1440×900 实测打开、重排、目标消失/重现、重选、结算失败重试与推进失败；证据在本分支外的 `w7a-evidence/`（`BROWSER-EVIDENCE.md` + `shots/`），未提交进仓库。
+
 ### ✅ 已落地：PR #329 合并前集成——develop #328-#332 合入与迁移重排（2026-12-15）
 
 - **合并**：普通 merge `origin/develop`（`f960499e`，含 #328/#330/#331/#332）进 `MisonL/feat-trading-order-replace`；不 rebase、不 force-push。只解决两处冲突：`backend/tests/test_migrations.py`（头断言改为 `20261292_order_replaced_by`，链为 `20261290_order_skip_visibility` → `20261291_auth_throttle` → `20261292_order_replaced_by`）与 `docs/changelog.md`（保留 develop 的 C/B/A/D 全部段落与本 PR 的 S3 + 评审修复段，两边全文都留）；`docs/api-reference.md` 等其余文件 auto-merge 后核对 `/auth/register`、`/admin/users/{id}/unlock` 与 `PUT /order/{id}`、`POST /order/cancel-all` 均在，未丢 #328-#332 内容。
