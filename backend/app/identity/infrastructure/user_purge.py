@@ -7,9 +7,17 @@
 **删什么、不删什么**：
 - 删：`principal` 及其 `apikey / pairing_code / principal_session`、名下 `agent` 及其
   desk / note / agenda / plan / wake / 会话 / 桥接通道 / 记忆、`capital_account` 及其
-  空订单、绑定与日权益快照、用户自己的 `chat_room` 与附件、`user_account`。
+  空订单、绑定与日权益快照、用户自己的 `chat_room` 与附件、`user_account`，以及
+  P2-4 补齐的用户侧数据：`notification`（收件人 `recipient_user_id = :uid`，正文/
+  payload 里内嵌的 agent_id 快照一并清）、`channel_identity`（`user_id = :uid`）、
+  `channel_binding` / `channel_link_code`（按 owner 与指向本用户名下 agent/room 的
+  `target_kind/target_id` 清，非 `*_agent_id*` 列的 agent 引用）、本金池流水
+  `capital_transfer`（随 `user_capital` / 账户一起清，避免留下悬空 principal/account）。
 - 不删：`event`（事件中枢是 append-only 的流水，删了会断审计链）、`audit_log`
-  （同样 append-only，留着才能回答「谁在什么时候删了这个号」）。
+  （同样 append-only，留着才能回答「谁在什么时候删了这个号」）。他人房间里的
+  `chat_room_message`（含本用户名下 agent 发的）是房间资产，保留历史 `sender_id` /
+  `mentions` / `recalled_by`（见 `shared.agent_purge.domain.RETAINED_AGENT_TEXT_REFERENCES`）；
+  用户自己名下房间的消息随 `chat_room` 一并删。
 - 成交 / 持仓 / 资金流水 / 比赛报名**不允许出现在这里**：`DeleteUser` 会先拦下，
   这类用户只能停用。
 """
@@ -71,6 +79,24 @@ _PURGE_SQL: tuple[str, ...] = (
     f"delete from chat_room_attachment where message_id in ({_ROOM_MESSAGES})",
     f"delete from chat_room_message where room_id in ({_ROOMS})",
     f"delete from chat_room_member where room_id in ({_ROOMS}) or agent_id in ({_AGENTS})",
+    # P2-4：非 `*agent_id*` 列的 agent 引用 / 用户侧渠道与通知数据（无 FK，主体删前清）。
+    # channel_binding / channel_link_code 要在删 chat_room / agent 之前算目标子查询。
+    (
+        "delete from channel_binding where owner_user_id = :uid"
+        " or (target_kind = 'agent' and target_id in"
+        " (select id::text from agent where owner_user_id = :uid))"
+        " or (target_kind = 'room' and target_id in"
+        " (select id::text from chat_room where owner_user_id = :uid))"
+    ),
+    (
+        "delete from channel_link_code where user_id = :uid"
+        " or (target_kind = 'agent' and target_id in"
+        " (select id::text from agent where owner_user_id = :uid))"
+        " or (target_kind = 'room' and target_id in"
+        " (select id::text from chat_room where owner_user_id = :uid))"
+    ),
+    "delete from channel_identity where user_id = :uid",
+    "delete from notification where recipient_user_id = :uid",
     "delete from chat_room where owner_user_id = :uid",
     f"delete from agent_conversation_events where conversation_id in ({_CONVERSATIONS})",
     f"delete from agent_conversation where agent_id in ({_AGENTS})",
@@ -108,6 +134,9 @@ _PURGE_SQL: tuple[str, ...] = (
     f"delete from agent_account_binding where agent_id in ({_AGENTS}) or account_id in ({_ACCOUNTS}) or owner_user_id = :uid",
     f"delete from account_equity_daily where account_id in ({_ACCOUNTS})",
     f"delete from apikey where principal_id in {_PRINCIPALS}",
+    # 本金池流水 append-only 是正常业务口径；整号真删时随池/账户一起清，
+    # 否则留下 principal_id/account_id 都指向已删主体的孤儿行（P2-4 既有缺口）。
+    f"delete from capital_transfer where principal_id in {_PRINCIPALS} or account_id in ({_ACCOUNTS})",
     f"delete from capital_account where principal_id in {_PRINCIPALS}",
     # 2026-12-04 现场：user_capital 没有 FK，删 principal 时漏掉它就会留下孤儿行
     # （数据健康看板 fail：5 行 principal_id 在 principal 表不存在）。

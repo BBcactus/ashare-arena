@@ -54,14 +54,14 @@ class CapitalAccount(Base):
             "principal_id",
             postgresql_where=text("archived_at IS NULL AND source = 'personal'"),
         ),
-        # 库内 CHECK（数据一致性 P2-6，迁移 `20261297_trading_checks`）：金额非负、
-        # 冻结不超总额。约束名由命名约定补成 `ck_capital_account_<name>`。
+        # 库内 CHECK（数据一致性 P2-6，迁移 `20261297_trading_checks`）：现金/冻结
+        # 非负。约束名由命名约定补成 `ck_capital_account_<name>`。
+        # **不落** `frozen_cash <= cash` 与 `withdrawable_cash >= 0`：满仓买单部分成交时
+        # 首笔最低佣金（一次性计入）与 est_fee 等比解冻之差会产生 `frozen_cash > cash`、
+        # 负 `withdrawable_cash` 的合法中间态（docs/data-model.md §12.2）。可取现金只做
+        # 对账观察（reconcile `withdrawable_vs_cash`），不落 CHECK。
         CheckConstraint("cash >= 0", name="cash_non_negative"),
         CheckConstraint("frozen_cash >= 0", name="frozen_cash_non_negative"),
-        CheckConstraint(
-            "withdrawable_cash >= 0", name="withdrawable_cash_non_negative"
-        ),
-        CheckConstraint("frozen_cash <= cash", name="frozen_within_cash"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))

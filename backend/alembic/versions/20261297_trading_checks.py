@@ -5,9 +5,28 @@
 等于仍然持 `ACCESS EXCLUSIVE` 锁到提交，拿不到「先放行新写入」的好处；拆成
 autocommit 两段又会在校验失败时留下「约束已 NOT VALID 建好、alembic 版本没前进」
 的半成品。这里的表都是模拟盘量级（`oms_order` / `oms_trade` / `oms_position` 等），
-直接 `ADD CONSTRAINT` 一次扫表校验；存量若有脏数据会整条迁移失败并回滚，升级前可先跑
+直接 `ADD CONSTRAINT` 一次扫表校验；存量若有脏数据会让本 revision 的 **30 条 CHECK
+整条原子回滚**（不会留下半套约束），升级前先跑
 `python -m scripts.reconcile_trading_invariants` 预检、低峰窗口执行（见
 `docs/deployment.md` §四·补 §6）。
+
+**回滚边界与失败恢复（P2-1）**：本 revision 的 CHECK 原子回滚，但前一条
+`20261296_retention_indexes` 的 3 个 `CREATE INDEX CONCURRENTLY` 在
+`autocommit_block()` 里**已经提交**，且 `env.py` 未开启 `transaction_per_migration`，
+所以失败后 `alembic_version` 停在 **`20261295_cred_version_split`**。清理脏行后直接重跑
+`alembic upgrade head` 会在 20261296 撞 `relation "ix_..." already exists`。按
+`docs/deployment.md` §四·补 的通用 autocommit_block 恢复步骤走：
+
+    alembic stamp 20261296_retention_indexes   # 索引已确认存在（见 runbook 第 2/3 步）
+    alembic upgrade head                       # 续跑 20261297 的 CHECK
+    alembic check                              # 应输出 No new upgrade operations detected
+
+**为什么只有 30 条**：`capital_account` 上的 `frozen_cash <= cash` 与
+`withdrawable_cash >= 0` 会误拦合法的满仓买单部分成交——下单冻结的 `est_fee` 在成交时
+按剩余量**等比**解冻，而首笔成交把最低佣金 5 元**一次性**计入 `fee_delta`，当可用资金
+已被这笔委托吃光时，部分成交后 `frozen_cash > cash`、`withdrawable_cash = cash -
+frozen_cash < 0` 是修复前就合法的账面中间态；`withdrawable_cash` 只保留为对账观测
+（`scripts.reconcile_trading_invariants` 的 `withdrawable_vs_cash`），不落 CHECK。
 
 **约束清单与理由见 `docs/data-model.md` §「库内 CHECK 与对账不变量（数据一致性 P2-6）」**。
 命名约定 `ck_%(table_name)s_%(constraint_name)s` 会自动补 `ck_<table>_` 前缀，
@@ -27,16 +46,12 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # ---- capital_account：资金三态非负，冻结不超总额 ----
+    # ---- capital_account：现金/冻结非负（`frozen_cash <= cash` 与 `withdrawable_cash
+    # >= 0` 不落 CHECK：满仓买单部分成交时首笔最低佣金与等比解冻之差会产生合法的
+    # `frozen_cash > cash` / 负 `withdrawable_cash` 中间态，见头注释与 §12.2）----
     op.create_check_constraint("cash_non_negative", "capital_account", "cash >= 0")
     op.create_check_constraint(
         "frozen_cash_non_negative", "capital_account", "frozen_cash >= 0"
-    )
-    op.create_check_constraint(
-        "withdrawable_cash_non_negative", "capital_account", "withdrawable_cash >= 0"
-    )
-    op.create_check_constraint(
-        "frozen_within_cash", "capital_account", "frozen_cash <= cash"
     )
 
     # ---- oms_position：数量非负、可卖 ≤ 总量、冻结 ≤ 可卖 ----
@@ -168,7 +183,5 @@ def downgrade() -> None:
     op.drop_constraint("qty_available_non_negative", "oms_position", type_="check")
     op.drop_constraint("qty_total_non_negative", "oms_position", type_="check")
 
-    op.drop_constraint("frozen_within_cash", "capital_account", type_="check")
-    op.drop_constraint("withdrawable_cash_non_negative", "capital_account", type_="check")
     op.drop_constraint("frozen_cash_non_negative", "capital_account", type_="check")
     op.drop_constraint("cash_non_negative", "capital_account", type_="check")

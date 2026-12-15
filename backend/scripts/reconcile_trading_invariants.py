@@ -34,9 +34,15 @@
   成交明细仍挂旧单；按「祖先链」汇总成交明细，再与每张订单的 `filled_qty` /
   `filled_amount` 对比。递归带 path 防环。
 - `withdrawable_vs_cash`：个人账户 `withdrawable_cash = cash - frozen_cash`；比赛账户
-  恒为 0。
+  恒为 0。**只做观察不落 CHECK**：满仓买单部分成交时首笔最低佣金与 est_fee 等比解冻
+  之差会产生合法的 `frozen_cash > cash`（`withdrawable_cash` 为负）中间态，不是违例；
+  该查询只校验派生列与 `cash - frozen_cash` 口径一致。
 - `preflight_*`：把 `20261297_trading_checks` 的单行 CHECK 谓词做成只读预检，迁移前
-  先跑一遍能提前看到会挡住升级的存量脏行；迁移后正常应恒为空。
+  先跑一遍能提前看到会挡住升级的存量脏行；迁移后正常应恒为空。`capital_account` 的
+  预检只含 `cash` / `frozen_cash` 非负（不检查 `withdrawable_cash` 与 `frozen <= cash`）。
+  注：`oms_trade.amount = round(price*qty,2)` 的 CHECK 用落库后的 `price`（列宽
+  `Numeric(10,3)`，最多 3 位小数）重算；写入前价格必须 ≤3 位小数（A 股成交价 2 位），
+  否则列精度截断后可能与 Python 侧 `money(amount)` 不一致。
 """
 from __future__ import annotations
 
@@ -229,10 +235,11 @@ CROSS_ROW_QUERIES: tuple[ReconQuery, ...] = (
 )
 
 # 与迁移 `20261297_trading_checks` 的单行 CHECK 谓词保持同口径：升级前预检存量脏行。
+# 共 30 条 CHECK（`capital_account` 只有 cash/frozen_cash 非负两条）。
 PREFLIGHT_QUERIES: tuple[ReconQuery, ...] = (
     ReconQuery(
         name="preflight_capital_account",
-        description="capital_account 违反 CHECK（金额非负、冻结 ≤ 总额）",
+        description="capital_account 违反 CHECK（cash/frozen_cash 非负）",
         sql="""
         SELECT id::text AS account_id,
                cash, frozen_cash, withdrawable_cash
@@ -240,8 +247,6 @@ PREFLIGHT_QUERIES: tuple[ReconQuery, ...] = (
          WHERE NOT (
                cash >= 0
                AND frozen_cash >= 0
-               AND withdrawable_cash >= 0
-               AND frozen_cash <= cash
          )
          ORDER BY id
         """,

@@ -659,11 +659,24 @@ done
     少）执行，把 `ALEMBIC_LOCK_TIMEOUT_MS` 调到 `60000`；升级期间若旧代码仍并发写入同 key
     重复行，建索引会 `UniqueViolation` 整体回滚（数据不变、`alembic_version` 不动），
     停写后重跑即可。
-  - `20261297_trading_checks`（数据一致性 P2-6，本片）：`ADD CONSTRAINT ... CHECK` 会在
-    `ACCESS EXCLUSIVE` 下扫表校验存量。升级前先跑只读预检
-    `python -m scripts.reconcile_trading_invariants`（看 `preflight_*` 六条查询有没有
-    脏行，有则先清理再升）；同样建议低峰窗口 + `ALEMBIC_LOCK_TIMEOUT_MS=60000`。存量有
-    违例时整条迁移失败并原子回滚，不会留下半套约束。
+  - `20261297_trading_checks`（数据一致性 P2-6，本片）：落 **30 条** `ADD CONSTRAINT ... CHECK`
+    （`capital_account` 只保留 `cash >= 0` / `frozen_cash >= 0`；`frozen_cash <= cash` 与
+    `withdrawable_cash >= 0` 会误拦合法满仓部分成交中间态，已撤销，见 `docs/data-model.md` §12），
+    会在 `ACCESS EXCLUSIVE` 下扫表校验存量。升级前先跑只读预检
+    `python -m scripts.reconcile_trading_invariants`（看 `preflight_*` 六条查询有没有脏行，
+    有则先清理再升）；同样建议低峰窗口 + `ALEMBIC_LOCK_TIMEOUT_MS=60000`。
+    **失败恢复（P2-1）**：存量有违例时本 revision 的 CHECK 原子回滚，但前一条
+    `20261296_retention_indexes` 的 3 个 `CREATE INDEX CONCURRENTLY` 已在 `autocommit_block()`
+    里提交，且 `env.py` 未开启 `transaction_per_migration`，所以失败后 `alembic_version` 停在
+    `20261295_cred_version_split`（真库复现：失败后 0 条 20261297 CHECK、3 个索引均已存在）。
+    清理脏行后**不要直接重跑** `alembic upgrade head`（会撞
+    `relation "ix_event_delivery_status_updated" already exists`）：按 §3 通用
+    autocommit_block 恢复步骤核对索引齐全 → `alembic stamp 20261296_retention_indexes` →
+    `alembic upgrade head` → `alembic check`（应输出 `No new upgrade operations detected`）。
+  - **首次保留期清理（P3-7）**：`20261296` 配套的 `event-delivery-purge`（04:14）/
+    `sector-snapshot-purge`（04:16）单轮循环到无到期行为止、没有批数上限。首次上线前先用
+    只读 SQL 估算待删量，低峰或手工先跑并观察 `task_run`，避免 04:14/04:16 的大清理跨过开盘
+    占用调度并发槽与数据库 IO。
 
 ## 五、密钥管理
 

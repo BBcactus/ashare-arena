@@ -332,7 +332,8 @@ class Settings(BaseSettings):
     # 周更快照只服务 as-of 历史筛选/回放；超过这个天数的整日批次由
     # `sector-snapshot-purge`（每日 04:16）分批删。默认 180 天 ≈ 26 个周更快照，
     # 兼顾半年内的 PIT 筛选与表体积上限；超期历史日读侧回落当前成分并标 gap。
-    sector_member_snapshot_retention_days: int = 180
+    # `ge=1`：0/负数启动期 ValidationError，不拖到每日作业反复失败（F8）。
+    sector_member_snapshot_retention_days: int = Field(default=180, ge=1)
     # 开盘集合竞价结算（09:25:10）：把 09:15–09:25 的竞价单按真实开盘价一次性撮合。
     # 关掉后竞价单会留到 09:30 由 matcher 兜底清标记、转连续竞价。
     auction_settle_enabled: bool = True
@@ -368,8 +369,8 @@ class Settings(BaseSettings):
     # 投递账本（event_delivery）终态行保留天数（数据一致性 P2-4）：按「事件 ×
     # 订阅者 × mode」只增不删；每日 04:14 由 `event-delivery-purge` 分批删
     # `updated_at < now - N 天` 的终态行（acked/consumed/skipped + 重试耗尽的
-    # failed）；在途与可重试行不删。
-    event_delivery_retention_days: int = 30
+    # failed）；在途与可重试行不删。`ge=1`：0/负数启动期即拒绝（F8）。
+    event_delivery_retention_days: int = Field(default=30, ge=1)
     # 成本三级硬闸（item 111 / S1，见 `app/shared/events/domain/budget.py`）。
     # 单 run 由 listener 掐断，单 agent 日 / 单 room 日在投递与认领两处拦；
     # `wake_policy.budget.max_tokens_per_day` 存在时覆盖 agent 日档，没写就用这里的默认。

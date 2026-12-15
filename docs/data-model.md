@@ -390,11 +390,17 @@ PK(board_code, code)
   （`settings.sector_member_snapshot_retention_days`，默认 180 ≈ 26 个周更快照）控制每日
   04:16（含非交易日）的 `sector-snapshot-purge`：只删 `snapshot_date < 今天 − N 天` 的
   整日批次（明细 + batch 元数据同事务，默认 1 个日期/批、上限 50，每批单独提交，重跑
-  幂等），边界日保留；超期历史日读侧回落当前成分并标 gap。配套索引
+  幂等），边界日保留；完全没有任何 ≤ 历史日快照时读侧回落当前成分并标 gap。配套索引
   `ix_sector_member_snapshot_date (snapshot_date, board_code)` /
   `ix_sector_member_snapshot_batch_date (snapshot_date)`（迁移
   `20261296_retention_indexes`）。**为什么不是永久**：周更历史只服务半年内 as-of
   筛选/回放，永久保留会让两张表随周数线性膨胀（每周约全概念成分行数）。
+  **已知边界（P3-7/P3-9/F11）**：① 单轮按日期循环到无到期批次、无批数上限，首次清理大表可能
+  较久（低峰/手工先跑）；② 「整日」判定只看 `sector_member_snapshot_batch`（正常写入同事务写
+  batch + 明细），历史/人工产生的孤儿明细（无 batch 行）不会被清理；③ 读侧 `_sector_membership`
+  取 `snapshot_date <= trade_date` 的**全局** `max(snapshot_date)` 未按 board 过滤——某板块在
+  该最新批次没有快照时返回空名单且 `fallback=False`，上面「回落当前成分」只在完全无任何
+  ≤ trade_date 快照时成立（现有数据各概念同天归档，只在稀疏/不同步快照下出现）。
 
 ### sector_daily_local（独立的同日成分聚合历史）
 
@@ -1083,6 +1089,10 @@ updated_at      timestamptz
 > `ix_event_delivery_status_updated (status, updated_at)`（迁移
 > `20261296_retention_indexes`）。**为什么不是永久**：账本是观测与重试面，30 天足够
 > 追最近投递矩阵与排障；永不清理会让行数只增不删。库内 CHECK 见 §12。
+> **已知边界（P3-7/P3-8）**：① 清理单轮循环到无到期行为止、没有批数上限，首次上线在大表上
+> 可能跑很久（低峰执行/观察 `task_run`，见 `docs/deployment.md` §四·补 §6）；② 超过保留期且
+> 账本行已被清理的旧事件，管理端 `ReplayEvent` 复位现有 wake 后不会重建 `event_delivery` 行
+> （事件详情/账本 tab 落到 wake 视图），属可接受取舍；`event` 本体 append-only 不清。
 
 `consumer_kind='agent'` 的行由 `wake_queue` **镜像**而来（item 425，`infrastructure/wake_delivery.py`）：
 入队成功即在同一事务写 `status='delivered'`、`payload={wake_id}`，`wake_id` 是两表的 join
@@ -1425,7 +1435,24 @@ PRIMARY KEY (agent_id, playbook_id)   -- 同时挡住重复绑定
 > `agent` 自身、`capital_account.owner_agent_id`（账户生命周期，走 `open_exposure` 拦截与归档/删号）、
 > `channel_app.agent_id`（企微自建应用的 AgentId 文本，不是本平台 agent 引用）、
 > `agent_playbook_link`（FK `ON DELETE CASCADE` 级联）。`role` / `playbook` 仍按用户域资源
-> 处理，不随删号清（既有边界）。
+> 处理，不随删号清（既有边界；F7 已知影响见 §9 role/playbook 说明）。
+> **P2-4 非 `*_agent_id*` 列引用与删号补口（2026-12-16 复评）**：
+> - `channel_binding` / `channel_link_code` 的 `target_kind='agent' AND target_id=str(agent)`
+>   是文本列 agent 引用：`SqlAgentPurge.purge_runtime`（硬删/软删都清）与 `SqlUserPurge`
+>   （按 owner 及指向本用户名下 agent/room 的 `target_kind/target_id` 清）显式删除；不进
+>   `HISTORY_TABLES`（可重建、不是行为记录），也不进 `open_exposure`（单独一条渠道绑定不是
+>   资产、不拦删），与 agent 行同一事务、按目标幂等（无行即 no-op）。
+> - `chat_room_message`（`sender_id` / `mentions` / `recalled_by`）、`chat_message.recalled_by`
+>   与 `notification.payload` 里内嵌的 `agent_id` / `agent_name` 保留为历史文本
+>   （`shared.agent_purge.domain.RETAINED_AGENT_TEXT_REFERENCES`）：群聊消息是房间资产，删单个
+>   agent 不清；删号清库会删用户名下房间的消息，**他人房间里的消息保留历史 `sender_id` 等 id**。
+>   通知是收件用户（`recipient_user_id`）的站内信数据：删 agent 保留，删号按 `recipient_user_id`
+>   清空（payload 快照随之清）。
+> - `SqlUserPurge` 补齐用户侧缺口：`notification`（`recipient_user_id`）、`channel_identity`
+>   （`user_id`）、`channel_binding` / `channel_link_code`（含 agent 目标引用）、本金流水
+>   `capital_transfer`（随本金池/账户一起清，避免留下悬空 principal/account）。
+> - `oms_ledger` / `audit_log` / `event` 仍按 append-only 保留（有账务/比赛记录时 `DeleteUser`
+>   由 footprint 拦下，只能停用）。
 > 唯一约束从 `uq_agent_name` 换成部分唯一索引 `uq_agent_name_active (name) WHERE deleted_at IS NULL`：
 > 活着的名字仍唯一，软删后可以再用同一个名字。
 
@@ -1708,6 +1735,7 @@ UNIQUE INDEX ux_chat_room_message_dedupe(room_id, (meta->>'dedupe_key')) WHERE m
 ```
 > `meta.dedupe_key` 是消息幂等键（由 `client_message_id` / agent `batch_id` 派生，如 `room-user:<cmid>`、`room-agent:{agent_id}:{batch_id}`）：同房间同 key 只允许一条，部分唯一索引 `ux_chat_room_message_dedupe` 是最终防线（并发 check-then-insert 挡不住，审计 P1-1）。agent 回灌键带调用者身份，跨 agent 不可抢注；batch 内嵌 agent 与调用者不符直接 403（审计 P2-4）。`append_message` 撞索引时回查已有行按幂等返回（`deduped=True`），用例层据此跳过事件/唤醒/附件等副作用。存量重复行在迁移 `20261284_room_message_dedupe` 中摘掉非最小 id 行的 key（内容保留）。
 > 群聊与单聊是两套存储：单聊走 `chat_message`（每 agent 一条流），群聊走 `chat_room_message`。撤回都是打标不删行，历史可审计；`recalled_by` 记操作者是为了「owner 撤自己 agent 的消息」这类跨身份撤回能归因（2026-11-24，迁移 `20261213_chat_recall_actor`）。
+> **删除口径（P2-4）**：消息是房间资产；删单个 agent **不删**其历史消息，`sender_id` / `mentions` / `recalled_by` 保留历史 id（见 `shared.agent_purge.domain.RETAINED_AGENT_TEXT_REFERENCES`）；用户删号时删用户名下房间的消息（连同 room），他人房间里的此类消息保留历史 id。
 
 ### chat_dm_read（单聊已读游标）
 ```
@@ -2639,6 +2667,8 @@ INDEX ix_role_user (user_id)
 > `mandate` 校验复用 `identity.domain.models.Mandate`（比例 (0,1]、trades≥0），错误码 `strategy.role.invalid_mandate`；不建第二套区间。预设种子在 `backend/app/strategy/infrastructure/seed.py`，迁移与启动都用 `ON CONFLICT DO NOTHING` 幂等写入。
 >
 > **brief 只属于角色**：5 区块长文本（人设/买入逻辑/卖出逻辑/风控纪律/注意事项）是给 agent 读的软说明，硬约束仍在 `mandate`。打法没有 brief——打法用 `template` 表达什么时候买、什么时候走，两套说明并存只会互相漂移（2026-11-22 owner 拍板，`playbook.brief` 由迁移 `20261130_brief_fix` drop）。
+>
+> **删号不清理（F7 已知边界）**：`role` / `playbook` 是用户域资源，`SqlUserPurge` 不随删号删除；`agent_id` 只是来源标记（无 FK、不决定归属），删号后该列仍指向已删 agent。两者有全局 `UNIQUE(name)` / `UNIQUE(key)`，删号后同名/同 key 仍被占用、无法重建（新建报 `RoleNameConflict` 等）；需要复用由管理员先改名/处理。
 
 ## 10. 关系总览（关键外键方向）
 
@@ -2681,6 +2711,9 @@ UNIQUE INDEX ix_notification_dedupe (recipient_user_id, dedupe_key) WHERE dedupe
 
 > 跨域引用（`recipient_user_id` / `event_id`）**不加 FK**，与 `wake_queue.agent_id` 一致：
 > 拆域、迁数据不用先解约束，清理靠应用层。
+> **保留/删除口径（P2-4）**：`payload` 内嵌的 `agent_id` / `agent_name` 是历史渲染快照；删单个
+> agent 保留（通知属收件用户，不随 agent 清），用户删号时 `SqlUserPurge` 按 `recipient_user_id`
+> 清空该用户全部通知（payload 快照一并清）。
 > `dedupe_key` 是**部分唯一索引**：NULL 不参与唯一性，人工补发可以有多条。
 > 模板与分发口径见 `notification.md` §五；入库与查询两端都用
 > `backend/app/notification/infrastructure/repository.py` 的同一份仓储。
@@ -2714,20 +2747,40 @@ UNIQUE INDEX ix_notification_dedupe (recipient_user_id, dedupe_key) WHERE dedupe
 `ADD CONSTRAINT` 校验存量，不用 `NOT VALID` + `VALIDATE`**：迁移是单事务（`env.py`
 按事务设 `lock_timeout`），同事务里先 NOT VALID 再 VALIDATE 仍持 `ACCESS EXCLUSIVE`
 到提交；拆成 autocommit 两段又会在校验失败时留下「约束已建、版本没前进」的半成品。
-模拟盘表量级可接受扫表；存量脏行会让整条迁移失败并原子回滚，升级前先跑
+模拟盘表量级可接受扫表；存量脏行会让整条迁移失败并 `20261297` 的 CHECK 原子回滚，升级前先跑
 `python -m scripts.reconcile_trading_invariants` 的 `preflight_*` 预检。
+
+**失败恢复（P2-1）**：`20261297` 的 CHECK 原子回滚，但前一条 `20261296_retention_indexes`
+的 3 个 `CREATE INDEX CONCURRENTLY` 已在 `autocommit_block()` 里提交，且 `env.py` 未开启
+`transaction_per_migration`，所以失败后 `alembic_version` 停在 **`20261295_cred_version_split`**。
+清理脏行后直接重跑 `alembic upgrade head` 会撞 `relation "ix_event_delivery_status_updated"
+already exists`；按 `docs/deployment.md` §四·补 §6 的通用 recovery 步骤走：确认 3 个索引齐全 →
+`alembic stamp 20261296_retention_indexes` → `alembic upgrade head` → `alembic check`
+（`No new upgrade operations detected`）。该序列已在一次性真库上按「脏行失败→清理→直跑再撞→
+stamp→续跑→check」完整复现。
 
 | 表 | 约束（DB 名 `ck_<表>_<名>`） | 谓词 |
 |---|---|---|
-| capital_account | `cash_non_negative` / `frozen_cash_non_negative` / `withdrawable_cash_non_negative` / `frozen_within_cash` | `cash >= 0`、`frozen_cash >= 0`、`withdrawable_cash >= 0`、`frozen_cash <= cash` |
+| capital_account | `cash_non_negative` / `frozen_cash_non_negative` | `cash >= 0`、`frozen_cash >= 0`（`frozen_cash <= cash` / `withdrawable_cash >= 0` 不落 CHECK，见下） |
 | oms_position | `qty_total_non_negative` / `qty_available_non_negative` / `frozen_qty_non_negative` / `available_within_total` / `frozen_within_available` | `qty_total >= 0`、`qty_available >= 0`、`frozen_qty >= 0`、`qty_available <= qty_total`、`frozen_qty <= qty_available`（即 `sellable_qty >= 0`） |
 | oms_order | `qty_positive` / `price_positive` / `filled_qty_non_negative` / `filled_qty_within_qty` / `filled_amount_non_negative` / `est_fee_non_negative` / `side_valid` / `status_valid` | `qty > 0`、`price > 0`、`filled_qty >= 0`、`filled_qty <= qty`、`filled_amount >= 0`、`est_fee >= 0`、`side IN ('buy','sell')`、`status IN ('submitted','partial','filled','cancelled','expired')` |
 | oms_trade | `qty_positive` / `price_positive` / `amount_matches_price_qty` / `commission_non_negative` / `stamp_tax_non_negative` / `transfer_fee_non_negative` / `fee_sum` / `side_valid` / `match_type_valid` | `qty > 0`、`price > 0`、`amount = round(price * qty, 2)`、三项费用 `>= 0`、`fee = commission + stamp_tax + transfer_fee`、`side IN ('buy','sell')`、`match_type IN ('continuous','open_auction')` |
 | event_delivery | `status_valid` / `mode_valid` / `attempts_non_negative` / `max_attempts_positive` | 状态 6 值（delivered/claimed/consumed/acked/skipped/failed）、`mode` 5 值（subscription/targeted/broadcast/replay/manual）、`attempts >= 0`、`max_attempts > 0` |
 | user_capital | `total_capital_non_negative` / `available_capital_non_negative` | `total_capital >= 0`、`available_capital >= 0` |
 
-共 32 条；真库契约见 `tests/test_db_check_constraints_db.py`（逐条构造违例插入并断言错误
-文本命中该约束名，另有 `pg_constraint.convalidated = true` 存在性校验）。
+共 30 条；真库契约见 `tests/test_db_check_constraints_db.py`（31 条：30 条违例插入逐条断言命中
+约束名 + 1 条 `pg_constraint.convalidated = true` 存在性校验）。
+
+> **P0-1：为什么 `capital_account` 只留 2 条**：`frozen_cash <= cash` 与
+> `withdrawable_cash >= 0` 会误拦合法的满仓买单部分成交中间态——下单冻结的 `est_fee` 在成交时
+> 按剩余量**等比**解冻，首笔成交把最低佣金 5 元**一次性**计入 `fee_delta`；当可用资金已被这笔
+> 委托吃光时，部分成交后 `frozen_cash > cash`、`withdrawable_cash = cash - frozen_cash < 0` 是
+> 修复前就合法的账面状态（例：cash=3005.03、qty=300 @10.00，首笔 100 股成交后
+> `cash=2000.02`、`frozen_cash=2003.35`、`withdrawable_cash=-3.33`，且 `frozen_cash` 与
+> `frozen_remaining()` 相等，对账 `withdrawable_vs_cash` 比较等值不比较非负，因此不命中）。
+> 因此撤销这两条 CHECK；`cash>=0` / `frozen_cash>=0` 保留。真库回归
+> `tests/test_trading_partial_fill_checks_db.py`（`MandateLimits(max_position_pct=1.0)` 与默认
+> mandate 两种满仓买单部分成交）。
 
 ### 12.2 评估后不落 DB CHECK 的候选（含取舍）
 
@@ -2738,7 +2791,8 @@ UNIQUE INDEX ix_notification_dedupe (recipient_user_id, dedupe_key) WHERE dedupe
 | `position.frozen_qty = Σ 在途卖单剩余 qty` | 对账查询 `position_frozen_vs_open_sell_orders` | 跨行（按 `(account_id, code)` 汇总，FULL OUTER JOIN 两侧缺行都报） |
 | 有流水的账户 `最新 oms_ledger.balance_after = cash` | 对账查询 `latest_ledger_balance_vs_cash` | 跨行；一笔成交写两条流水且共用最终 `balance_after`，只比最新一条 |
 | `oms_order.filled_qty/filled_amount = Σ oms_trade` | 对账查询 `order_filled_vs_trades` | 跨行；改单链下新单继承旧单累计成交、成交明细仍挂旧单，需按 `replaces_order_id` 祖先链汇总（递归带 path 防环） |
-| `withdrawable_cash = cash - frozen_cash`（个人）/ 比赛恒 0 | 对账查询 `withdrawable_vs_cash` | 派生列，所有资金写路径都会 `sync_withdrawable()`；历史行/导入可能未同步，先按对账观察，确认干净后可再升 CHECK |
+| `capital_account.frozen_cash <= cash` | 不落 CHECK（P0-1） | 满仓买单部分成交时 `frozen_cash > cash` 是合法中间态（首笔最低佣金一次性计入 vs `est_fee` 等比解冻），见 §12.1 |
+| `withdrawable_cash = cash - frozen_cash`（个人）/ 比赛恒 0 | 对账查询 `withdrawable_vs_cash`（不落 CHECK） | 派生列，所有资金写路径都会 `sync_withdrawable()`；`frozen_cash > cash` 的个人账户 `withdrawable_cash` 可为负（P0-1 合法中间态），所以**等值关系与非负都不落 CHECK**，只留对账观测；历史行/导入可能未同步 |
 | `equity = cash + Σ(qty_total × last_price)` | 不落库、不做对账查询 | `last_price` 是最新行情快照，估值随行情变化，不是账实不变量 |
 | 本金池 `total − available = Σ 未归档 initial_capital = Σ capital_transfer` | 已有 `capital_pool` 自检探针 + `scripts/reconcile_capital_pool.py` | 用户级归属要跨 agent/principal 解析，不重复造第二套 |
 | `auction_pending = true ⇒ status ∈ (submitted, partial)` | 不落 CHECK（维持 PR #309 评审 P3-6 决定） | 约束表达不了「终态时间戳与状态配套」，上线还要处理回填期违例；由 `Order.enter_terminal` 唯一入口 + 静态守卫 + `20261287_auction_pending_fix` 三层保证 |
@@ -2748,6 +2802,13 @@ UNIQUE INDEX ix_notification_dedupe (recipient_user_id, dedupe_key) WHERE dedupe
 
 `backend/scripts/reconcile_trading_invariants.py` **只读**（全 SELECT，不自动修数据）：
 输出每类违例明细，有违例退出码 1、干净 0，`--json` 给机器读。六条跨行查询 + 六条
-`preflight_*`（把 `20261297_trading_checks` 的单行谓词做成迁移前预检，迁移后正常应恒为
-空）。真库用例 `tests/test_reconcile_trading_invariants_db.py`：干净账户不命中、脏账户
+`preflight_*`（把 `20261297_trading_checks` 的 30 条单行谓词做成迁移前预检，迁移后正常应恒为
+空；`preflight_capital_account` 只查 `cash >= 0 AND frozen_cash >= 0`，与撤销后的 2 条 CHECK
+一致）。真库用例 `tests/test_reconcile_trading_invariants_db.py`：干净账户不命中、脏账户
 （只破坏跨行不变量，仍过全部 CHECK）逐条命中。
+
+> **已知前提（P3-10）**：`oms_trade.amount = round(price * qty, 2)` 依赖「成交价 ≤3 位小数」——
+> `price` 列是 `Numeric(10,3)`，Python `money()` 与 PG `round(numeric)` 在 ≤3 位小数时同为
+> half away from zero；若未来数据源给出 >3 位小数价格，落库截断后该 CHECK 会拒写。当前 A 股
+> 成交价 2 位小数，不受影响。保留期清理的已知边界见 `event_delivery` / `sector_member_snapshot`
+> 小节（P3-7/P3-8/P3-9/F11）。

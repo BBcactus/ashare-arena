@@ -171,6 +171,11 @@ mandate 一律取**下单账户**的 `account.rules.mandate`（`place_order` 里
   不把持仓当 0 估值；`equity <= 0` → `risk.mandate.equity_invalid`。卖出仍放行。
 - **并发**：买入风控块先拿账户锁（`pg_try_advisory_xact_lock`，与 matcher 同一把），
   拿不到抛 `account.busy`（409）让 agent 重试；否则 count-then-insert 会一起放行。
+  **已知边界（F5）**：同 key BUY 自然并发时后到者可能先撞账户 advisory 返回 409 `account.busy`
+  （内部锁竞争、非业务拒单，agent 重试后返回 `duplicate=true`）；SELL 路径无此现象。
+  **已知边界（F10）**：跨 side（SELL/BUY）同 key 并发时，BUY 在 `add_order` 撞唯一键后的
+  rollback 可能丢掉本次已写的 `day_start_equity` 基准；`day_start_date` 保持 NULL，下一次 BUY
+  会重新补基准（日亏损口径按该时刻起算，属可接受取舍）。
 
 **已知限制**（不装看不见）：
 

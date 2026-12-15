@@ -6,7 +6,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.identity.api.deps import AgentIdentityDep, OwnerDep, OwnerOrServiceDep
 from app.identity.domain.models import AgentIdentity
@@ -136,6 +136,20 @@ class PlaceOrderBody(BaseModel):
     protect: ProtectBody | None = Field(
         None, description="买入后服务端原生止损/止盈（OCO）；卖单不可绑定"
     )
+
+    @field_validator("idempotency_key", mode="after")
+    @classmethod
+    def _blank_idempotency_key_is_absent(cls, value: str | None) -> str | None:
+        """空白串归一为 `None`（P2-3）：`""` 不是幂等键。
+
+        空串落库会占住全局唯一索引 `uq_oms_order_idempotency_key`，之后任何账户
+        再传 `""` 都撞唯一约束。`max_length=80` 仍是字段约束（超长 422），strip 只
+        去掉首尾空白，非空键保持 strip 后取值。
+        """
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
 
 
 class CancelOrderBody(BaseModel):

@@ -7,6 +7,9 @@
 2. 保留天数可配：retention_days=7 与 30 的 cutoff 不同；
 3. 分批：每批最多 batch_size 行、每批单独提交；重跑幂等（第二次删 0 行）；
 4. `asyncio.CancelledError` 继续抛，且不提交。
+
+已知边界（F9）：本文件假仓储在内存里重复实现了「终态」谓词，把 SQL 谓词改错（例如连可重试
+`failed` 也删）时这里仍会绿；改动删除谓词必须同时跑真库用例 `tests/test_retention_purge_db.py`。
 """
 from __future__ import annotations
 

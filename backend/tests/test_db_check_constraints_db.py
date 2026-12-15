@@ -2,8 +2,8 @@
 
 两道契约：
 
-1. `test_check_constraints_exist_and_validated`：32 条 `ck_*` 全部在 `pg_constraint`
-   里且 `convalidated = true`（迁移直接 ADD+校验，不存在只对新行生效的 NOT VALID 残局）。
+1. `test_check_constraints_exist_and_validated`：30 条 `ck_*` 全部在 `pg_constraint`
+   里且 `convalidated = true`（迁移直接 ADD+校验，不存在只对新增行生效的 NOT VALID 残局）。
 2. `test_check_constraint_rejects_dirty_row`：逐条用违反约束的 SQL 插入，必须抛
    `IntegrityError` 且错误文本里出现该约束名——证明是目标约束拦下的，不是别的列/外键顺手报错。
 
@@ -28,11 +28,10 @@ LOOP_SCOPE = "session"
 pytestmark = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 
 EXPECTED_CONSTRAINTS = (
-    # capital_account
+    # capital_account（`withdrawable_cash >= 0` / `frozen_cash <= cash` 不落 CHECK：
+    # 满仓买单部分成交时是合法中间态，见 docs/data-model.md §12.2）
     "ck_capital_account_cash_non_negative",
     "ck_capital_account_frozen_cash_non_negative",
-    "ck_capital_account_withdrawable_cash_non_negative",
-    "ck_capital_account_frozen_within_cash",
     # oms_position
     "ck_oms_position_qty_total_non_negative",
     "ck_oms_position_qty_available_non_negative",
@@ -119,8 +118,8 @@ async def test_check_constraints_exist_and_validated(require_db: None) -> None:
     [
         ("-0.01", "0", "0", "ck_capital_account_cash_non_negative"),
         ("100", "-0.01", "0", "ck_capital_account_frozen_cash_non_negative"),
-        ("100", "0", "-0.01", "ck_capital_account_withdrawable_cash_non_negative"),
-        ("100", "100.01", "0", "ck_capital_account_frozen_within_cash"),
+        # `frozen_cash > cash` / 负 `withdrawable_cash` 不落 CHECK（合法中间态），
+        # 反向契约见 tests/test_trading_partial_fill_checks_db.py 的满仓部分成交回归。
     ],
 )
 async def test_capital_account_checks(

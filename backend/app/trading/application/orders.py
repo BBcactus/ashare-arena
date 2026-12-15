@@ -727,6 +727,17 @@ async def _buy_risk_gates(
         )
 
 
+class _IdempotencyReplayConflict(Conflict):
+    """幂等键竞态/回读失败时的 409：与预检分支同口径，不写拒单事件与拒单审计。
+
+    跨账户复用同一 key 在预检命中时（`try` 之外）直接抛 409、不落
+    `trading.order_rejected`；竞态分支（`add_order` 撞唯一索引后回读）若抛普通
+    `Conflict` 会被 `except DomainError` 当业务拒单再落一套事件/审计，同一错误
+    因时序不同产生两种副作用足迹。这里用私有子类在 `except DomainError` 之前
+    原样透传，保证两种时序一致。`_handle` 不对外暴露。
+    """
+
+
 async def place_order(
     repo: TradingRepository,
     market: MarketReadPort,
@@ -742,6 +753,10 @@ async def place_order(
     code = normalize_code(cmd.code)
     today = trade_date_of(now)
     window = order_window(now)
+    # 空白/纯空格幂等键等价于「未提供」：空串若落库会占用全局唯一键，之后所有
+    # `idempotency_key=""` 的请求（含其它账户）都撞 `uq_oms_order_idempotency_key`。
+    # API schema 的 validator 已归一；这里再兜一层，保证 MCP/内部调用同样安全。
+    idempotency_key = (cmd.idempotency_key or "").strip() or None
     # 保护子单（§3.3）：只走市场/券商/账务事实闸门，跳过交易授权类闸门——
     # 否则 owner 关掉 autoexec 或收紧 mandate 会让已经承诺的止损失效。
     risk_trigger = cmd.origin == "risk_trigger"
@@ -754,8 +769,8 @@ async def place_order(
     # 归因：agent 下的单记 agent，脚本/未认证路径退回 principal
     actor_id = str(cmd.agent_id) if cmd.agent_id is not None else str(account.principal_id)
 
-    if cmd.idempotency_key:
-        existing = await repo.find_order_by_idempotency(cmd.idempotency_key)
+    if idempotency_key:
+        existing = await repo.find_order_by_idempotency(idempotency_key)
         if existing is not None:
             # 幂等键全局唯一，但绝不能跨账户复用：撞到别人的单要拒，不能把
             # 别人的委托当成自己的「重复单」返回
@@ -988,7 +1003,7 @@ async def place_order(
             qty=cmd.qty,
             est_fee=est_fee,
             reason=cmd.reason,
-            idempotency_key=cmd.idempotency_key,
+            idempotency_key=idempotency_key,
             submitted_at=now,
             origin=cmd.origin,
             parent_trigger_id=cmd.parent_trigger_id,
@@ -1003,13 +1018,18 @@ async def place_order(
             # 并发同键（数据一致性 P2-3）：两路都过了预检，另一路先提交成功；
             # repository 已回滚本事务（冻结/审计等副作用未落库）。回读原单并按
             # 「预检命中」的同一语义返回 200，不重复副作用。
-            if not cmd.idempotency_key:
+            if not idempotency_key:
                 raise
-            existing = await repo.find_order_by_idempotency(cmd.idempotency_key)
+            existing = await repo.find_order_by_idempotency(idempotency_key)
             if existing is None:
-                raise
+                # 23505 后原单被并发迁走（如 replace_order 改单换 key）或已不可见：
+                # 不能把非 DomainError 漏成 500，也不当作业务拒单写事件/审计。
+                raise _IdempotencyReplayConflict(
+                    "幂等键冲突但回读不到原委托，请重试或换一个 key",
+                    code="order.idempotency_conflict",
+                ) from None
             if existing.account_id != account.id:
-                raise Conflict(
+                raise _IdempotencyReplayConflict(
                     "idempotency_key 已被其他账户使用",
                     code="order.idempotency_conflict",
                 ) from None
@@ -1084,6 +1104,10 @@ async def place_order(
             as_of=quote.as_of,
         )
 
+    except _IdempotencyReplayConflict:
+        # 与预检分支口径一致：跨账户/回读失败是 409 冲突，不是业务拒单，不落
+        # `trading.order_rejected` 事件与 rejected 审计。repository 已回滚事务。
+        raise
     except DomainError as exc:
         if exc.code == "account.busy":
             # 内部锁竞争不是业务拒单（评审 324F-2R6X）：不投
@@ -1702,6 +1726,15 @@ async def replace_order(
             },
         )
         await repo.commit()
+    except DuplicateOrderIdempotencyError:
+        # 新契约：`add_order` 撞 `uq_oms_order_idempotency_key` 时已先回滚本事务
+        # （见 `domain/idempotency.py`）。当前锁序下实际不可达（两路 replace 被
+        # 账户 advisory 串行化，后到者看到旧单已 cancelled；并发 place 的预检能
+        # 看到旧单），但非 DomainError 漏出去会变 500——统一转成 409 幂等键冲突。
+        raise Conflict(
+            "幂等键并发冲突，改单未生效，请稍后重试",
+            code="order.idempotency_conflict",
+        ) from None
     except DomainError as exc:
         if mutated or exc.code == "account.busy":
             # 已开始持久化 / 内部锁竞争：整笔回滚，不提交半成品与拒单审计

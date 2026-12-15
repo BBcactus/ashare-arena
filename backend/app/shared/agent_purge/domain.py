@@ -28,12 +28,45 @@
   的账户生命周期，不在 agent 行删除里物理清）；
 - `channel_app.agent_id`（企微自建应用的 AgentId 文本，不是本平台的 agent 引用）；
 - `agent_playbook_link.agent_id`（FK `ON DELETE CASCADE` 级联，不入清单）。
+
+**非 `*agent_id*` 列的 agent 引用（P2-4）**：`information_schema` 的列扫描看不见
+它们，单独按两种口径处理：
+
+- **按目标清理（运行时/短期数据）**：`channel_binding` 与 `channel_link_code` 的
+  `target_kind='agent' AND target_id=str(agent)` 行由 `SqlAgentPurge.purge_runtime`
+  与 `SqlUserPurge` 显式删除（路由指向已删/停用 agent 就是死引用）。它们不参与
+  `open_exposure`（不是资产，单独一条绑定不拦删），也不进 `HISTORY_TABLES`（重建成本
+  为零）；删除幂等、与 agent 行同一事务。
+- **保留为历史文本（`RETAINED_AGENT_TEXT_REFERENCES`）**：群聊 `chat_room_message`
+  （`sender_id` / `mentions` / `recalled_by`，以及单聊 `chat_message.recalled_by`）
+  与 `notification.payload` 中内嵌的 `agent_id` / `agent_name` 是历史快照，删单个
+  agent 不清——消息是房间/会话资产，通知是收件用户（`recipient_user_id`）的站内信
+  数据。`SqlUserPurge` 删号时删掉用户名下房间的消息（这会带走自己房间里的消息）
+  与该用户收到的 `notification`/`channel_identity`、以及本金池 `capital_transfer`；
+  他人房间里的消息保留，`sender_id` 为历史 id。
+- `oms_ledger` / `audit_log` / `event` 仍按 append-only 保留：有账务/比赛记录时
+  `DeleteUser` 由 footprint 拦下，只能停用。
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import UUID
+
+#: 不按行删除、保留历史 id 的文本/JSON agent 引用（P2-4 口径，见模块 docstring）。
+RETAINED_AGENT_TEXT_REFERENCES: dict[str, str] = {
+    "chat_room_message.sender_id": "群聊消息是房间资产；删号随自己名下房间删，他人房间保留历史 id",
+    "chat_room_message.mentions": "同上：服务端解析的 @ 列表是历史快照",
+    "chat_room_message.recalled_by": "撤回人历史文本（agent:<id>）",
+    "chat_message.recalled_by": "撤回人历史文本（agent:<id>）",
+    "notification.payload": (
+        "站内信属收件用户（recipient_user_id）；payload 里的 agent_id/agent_name 是"
+        "历史快照，随用户删号清"
+    ),
+    "audit_log": "append-only 审计",
+    "event": "append-only 事件流",
+}
 
 # 决策与产出：存在任何一行，这次删除就必须走软删。
 HISTORY_TABLES: tuple[str, ...] = (

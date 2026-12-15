@@ -106,6 +106,7 @@ def test_purge_sql_only_touches_existing_tables():
     from app.competition.infrastructure import models as _contest_models  # noqa: F401
     from app.identity.infrastructure import models as _identity_models  # noqa: F401
     from app.identity.infrastructure.user_purge import _FOOTPRINT_SQL, _PURGE_SQL
+    from app.notification.infrastructure import models as _notification_models  # noqa: F401
     from app.shared.events.infrastructure import models as _events_models  # noqa: F401
     from app.shared.infra.db import Base
     from app.trading.infrastructure import models as _trading_models  # noqa: F401
@@ -128,8 +129,28 @@ def test_purge_deletes_account_children_before_account():
 
     sql = "\n".join(_PURGE_SQL).lower()
     account_delete = sql.index("delete from capital_account")
-    for child in ("oms_roll", "oms_order", "agent_account_binding", "account_equity_daily"):
+    for child in (
+        "oms_roll",
+        "oms_order",
+        "agent_account_binding",
+        "account_equity_daily",
+        "capital_transfer",
+    ):
         assert sql.index(f"delete from {child}") < account_delete, f"{child} 必须在账户之前删"
+
+
+def test_purge_clears_channel_targets_before_rooms_and_agents():
+    """`channel_binding` / `channel_link_code` 按 target_id 引用 agent/room（文本列）：
+    目标子查询要在对应主体删除前算，否则删号后目标集合为空会漏清。"""
+    from app.identity.infrastructure.user_purge import _PURGE_SQL
+
+    sql = "\n".join(_PURGE_SQL).lower()
+    for table in ("channel_binding", "channel_link_code"):
+        position = sql.index(f"delete from {table}")
+        assert position < sql.index("delete from chat_room where")
+        assert position < sql.index("delete from agent where owner_user_id = :uid")
+    assert "delete from channel_identity where user_id = :uid" in sql
+    assert "delete from notification where recipient_user_id = :uid" in sql
 
 
 def test_purge_deletes_user_capital_before_principal():

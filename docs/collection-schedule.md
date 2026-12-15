@@ -16,7 +16,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 进程内常驻的 asyncio 调度器（`app/system/application/scheduler.py`），只在交易日触发，每 20 秒扫一次任务表，每个日任务当天最多跑一次（周更任务按自然周计，本周未成功时每天最多尝试 4 次，见下）。**「当天跑过」以 `task_run` 里当天 `status=ok` 且结果不需要续跑为准**：进程重启后先读 `task_run` 恢复已完成集合，只补「时点已过、但当天还没有成功记录」的任务；已成功的不再重跑。读不到 `task_run` 时本轮只跑周期任务，日任务暂停到读取恢复（不能把「读不到」当成「今天没跑」——那会退化成重启全量采集）。采集全部幂等，补跑安全。并发上限 2，避免把上游和数据打满。
 
-> **例外（`Job.trading_day_only=False`）**：`overseas` 跟的是美/亚/欧的日历，A 股休市它照常收盘，所以非交易日也跑。2026-11-27（美股感恩节后**半日市**）收盘在北京 11-28 02:00，被 A 股日历拦到周一 16:20 才入库，整个周末「外盘」卡片停在 11-25（亚欧已是 11-27）。`event-delivery-purge`（04:14）与 `sector-snapshot-purge`（04:16）同样按自然日每天跑（投递账本 / 历史快照不依赖交易日历，假期也有过期行要清；保留天数按自然日回推）。其余日任务（三池/日线/龙虎榜/两融/新鲜度守卫）仍只在 A 股交易日跑。
+> **例外（`Job.trading_day_only=False`）**：`overseas` 跟的是美/亚/欧的日历，A 股休市它照常收盘，所以非交易日也跑。2026-11-27（美股感恩节后**半日市**）收盘在北京 11-28 02:00，被 A 股日历拦到周一 16:20 才入库，整个周末「外盘」卡片停在 11-25（亚欧已是 11-27）。`event-delivery-purge`（04:14）与 `sector-snapshot-purge`（04:16）同样按自然日每天跑（投递账本 / 历史快照不依赖交易日历，假期也有过期行要清；保留天数按自然日回推）。两处清理单轮循环到无到期行为止、没有批数上限（P3-7）：首次上线前先估算待删量，低峰/手工预跑并观察 `task_run`，避免大清理跨开盘占用调度槽；`event_delivery` 清理后旧事件管理端 replay 不重建账本行（P3-8，见 `docs/data-model.md`），`sector_member_snapshot` 「整日」只看 batch 元数据、孤儿明细不清理（P3-9）。其余日任务（三池/日线/龙虎榜/两融/新鲜度守卫）仍只在 A 股交易日跑。
 
 > 「当天最多跑一次」有两个例外，由 `_needs_another_round(fact)` 判定、**不记 `_done`**，下一个 tick（20s 后）接着跑：`result.stopped == "budget"` 且本轮 `inserted > 0`（单轮预算用尽，还有 `pending` 没补完），以及 `result.skipped in {"empty", "fetch_failed", "invalid_rows"}`（源站瞬时不可用，或本轮抓回来全是脏行/非法代码）。两者都会自然收敛：日线补完 `stopped` 变 `None`；竞价窗口 09:25–09:31 一关就停止续跑——当天已有 `auction_daily` 行时返回 `outside_auction_window`（非续跑态），仍无行则返回 `window_missed`（带 `failure`，调度器把该轮 `task_run` 记 `error` 并记 `_done`、不再重试，同时落竞价缺口）。否则「报 ok 但空跑」和「15 分钟只补了 800 只」都会被当成「今天跑完了」。
 

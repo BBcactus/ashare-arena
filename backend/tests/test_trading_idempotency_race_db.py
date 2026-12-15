@@ -25,7 +25,13 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.infra.db import session_scope
-from app.trading.application.orders import PlaceOrderCommand, place_order
+from app.shared.kernel.errors import Conflict
+from app.trading.application.orders import (
+    PlaceOrderCommand,
+    place_order,
+    replace_order,
+)
+from app.trading.domain.idempotency import DuplicateOrderIdempotencyError
 from app.trading.infrastructure.sql_repository import SqlTradingRepository
 from tests.test_trading_order_atomicity_db import (
     CODE,
@@ -208,6 +214,136 @@ async def test_same_key_concurrent_sell_returns_original_order_once() -> None:
             if not task.done():
                 task.cancel()
         await asyncio.gather(holder_task, *tasks, return_exceptions=True)
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_blank_idempotency_keys_are_null_and_do_not_collide() -> None:
+    """P2-3：真库上 `""` / `"   "` 归一为 NULL——不占唯一键、不 500、跨账户不冲突。"""
+    principals = [uuid.uuid4(), uuid.uuid4()]
+    accounts: list[uuid.UUID] = []
+    security_inserted = await _seed_security()
+    try:
+        for principal_id in principals:
+            account_id = await _seed_account(principal_id)
+            await _seed_position(account_id, qty=1000)
+            accounts.append(account_id)
+
+        results: list = []
+        errors: list[BaseException] = []
+        for principal_id in principals:
+            for key in ("", "   "):
+                await _place_sell(
+                    key=key,
+                    principal_id=principal_id,
+                    checked=asyncio.Event(),
+                    results=results,
+                    errors=errors,
+                )
+
+        assert errors == [], [repr(exc) for exc in errors]
+        assert len(results) == 4
+        assert all(result.ok for result in results)
+        assert all(not result.extra.get("duplicate") for result in results)
+        assert len({(result.fact["account_id"], result.fact["id"]) for result in results}) == 4
+        assert (
+            await _count(
+                "select count(*) from oms_order where account_id = any(:aids)"
+                " and idempotency_key is null",
+                aids=accounts,
+            )
+            == 4
+        )
+        assert (
+            await _count(
+                "select count(*) from oms_order where account_id = any(:aids)"
+                " and idempotency_key = ''",
+                aids=accounts,
+            )
+            == 0
+        )
+        for account_id in accounts:
+            assert (
+                await _count(
+                    "select frozen_qty from oms_position"
+                    " where account_id = :aid and code = :code",
+                    aid=account_id,
+                    code=CODE,
+                )
+                == 200
+            )
+    finally:
+        for account_id, principal_id in zip(accounts, principals, strict=False):
+            await _cleanup(
+                account_id, principal_id, security_inserted=security_inserted
+            )
+        if not accounts:
+            await _cleanup(
+                uuid.uuid4(), principals[0], security_inserted=security_inserted
+            )
+
+
+class _DuplicateAddOrderRepo(SqlTradingRepository):
+    """模拟 `replace_order` 落新单时撞唯一键：按 port 契约先回滚再抛。"""
+
+    async def add_order(self, order):
+        await self.session.rollback()
+        raise DuplicateOrderIdempotencyError
+
+
+async def test_replace_order_maps_duplicate_idempotency_error_to_conflict() -> None:
+    """P3-3：`replace_order` 调 `add_order` 撞同键 → 409，不让非 DomainError 漏成 500。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        key = f"replace-race-{uuid.uuid4().hex[:10]}"
+        async with session_scope() as session:
+            result = await place_order(
+                SqlTradingRepository(session),
+                FakeMarket(_quote(), _book()),
+                _settings(),
+                PlaceOrderCommand(
+                    code=CODE,
+                    side="buy",
+                    price=Decimal("10.00"),
+                    qty=100,
+                    idempotency_key=key,
+                ),
+                principal_id=principal_id,
+                now=NOW,
+            )
+        order_id = int(result.fact["id"])
+
+        async with session_scope() as session:
+            with pytest.raises(Conflict) as exc:
+                await replace_order(
+                    _DuplicateAddOrderRepo(session),
+                    FakeMarket(_quote(), _book()),
+                    _settings(),
+                    order_id,
+                    Decimal("10.00"),
+                    200,
+                    principal_id=principal_id,
+                    now=NOW,
+                )
+
+        assert exc.value.code == "order.idempotency_conflict"
+        # 事务已回滚：旧单保持 submitted、幂等键与数量原样
+        async with session_scope() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "select status, qty, idempotency_key from oms_order where id = :oid"
+                    ),
+                    {"oid": order_id},
+                )
+            ).one()
+        assert (row.status, int(row.qty), row.idempotency_key) == (
+            "submitted",
+            100,
+            key,
+        )
+    finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
 
 

@@ -64,6 +64,18 @@ _BINDING = table(
 _POSITION = table("oms_position", column("account_id"), column("qty_total"))
 _ORDER = table("oms_order", column("agent_id"), column("status"))
 
+# 非 `*_agent_id*` 列的 agent 引用（P2-4）：`target_kind='agent'` 且 `target_id` 是
+# agent UUID 文本。`channel_binding` 是外部 IM 会话 ↔ 平台目标的路由绑定；
+# `channel_link_code` 是 10 分钟有效的一次性配对码。都属运行时/临时状态：软删/硬删
+# 两条路都清（指向已删/停用 agent 的绑定是死引用），不参与 `open_exposure` 在途判定
+# （不是资产，单独一条绑定不拦删），DELETE 幂等。`delete` 按目标匹配，无需先锁。
+_CHANNEL_BINDING = table(
+    "channel_binding", column("target_kind"), column("target_id")
+)
+_CHANNEL_LINK_CODE = table(
+    "channel_link_code", column("target_kind"), column("target_id")
+)
+
 # 未完成委托：`filled` / `cancelled` / `expired` 之外都算在途（状态机见 docs/trading-engine.md）
 OPEN_ORDER_STATUSES: tuple[str, ...] = ("submitted", "partial")
 
@@ -88,11 +100,33 @@ def inspect_statement(agent_id: UUID) -> Select[tuple[str, int]]:
     return union_all(*parts)
 
 
+def agent_target_delete_statements(agent_id: UUID) -> list[Delete]:
+    """按 `target_kind='agent' AND target_id=str(agent)` 清非 `agent_id` 列的引用。
+
+    `channel_binding`（路由绑定）与 `channel_link_code`（一次性配对码）的
+    `target_id` 是文本列（agent UUID 字符串），不在 `RUNTIME_TABLES` 的列扫描里，
+    单独生成语句；与 `runtime_delete_statements` 同事务执行、幂等（无行即 no-op）。
+    """
+    target_id = str(agent_id)
+    return [
+        delete(_CHANNEL_BINDING).where(
+            _CHANNEL_BINDING.c.target_kind == "agent",
+            _CHANNEL_BINDING.c.target_id == target_id,
+        ),
+        delete(_CHANNEL_LINK_CODE).where(
+            _CHANNEL_LINK_CODE.c.target_kind == "agent",
+            _CHANNEL_LINK_CODE.c.target_id == target_id,
+        ),
+    ]
+
+
 def runtime_delete_statements(agent_id: UUID, principal_id: UUID) -> list[Delete]:
     """清运行时行：多数表按 `agent_id`，`apikey` 只能按 agent 的 `principal_id`。
 
     `principal_id` 必须由调用方在删 `agent` 行**之前**读好传进来——硬删后 agent 行已不存在，
     再想从 `agent.principal_id` 反查就是空集（这也是不写成子查询的原因）。
+    另外按目标（`target_kind='agent'`）清 `channel_binding` / `channel_link_code`：
+    它们的引用不在 `*_agent_id*` 列里（P2-4）。
     """
     statements = [
         delete(_TABLES[name]).where(_TABLES[name].c.agent_id == agent_id)
@@ -102,6 +136,7 @@ def runtime_delete_statements(agent_id: UUID, principal_id: UUID) -> list[Delete
         delete(_TABLES[name]).where(_TABLES[name].c.principal_id == principal_id)
         for name in PRINCIPAL_KEYED_TABLES
     ]
+    statements += agent_target_delete_statements(agent_id)
     return statements
 
 
@@ -202,6 +237,7 @@ __all__ = [
     "OPEN_ORDER_STATUSES",
     "SqlAgentPurge",
     "account_ids_statement",
+    "agent_target_delete_statements",
     "exposure_statement",
     "hard_delete_statement",
     "inspect_statement",

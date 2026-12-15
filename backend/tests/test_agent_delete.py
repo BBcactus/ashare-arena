@@ -287,6 +287,19 @@ def sqlite_session(tmp_path):
                 "qty_total INTEGER)"
             )
         )
+        # 非 `*_agent_id*` 列的 agent 引用（P2-4）：`target_kind='agent' AND target_id=str(id)`
+        conn.execute(
+            text(
+                "CREATE TABLE channel_binding (id INTEGER PRIMARY KEY, "
+                "target_kind TEXT, target_id TEXT)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE channel_link_code (id INTEGER PRIMARY KEY, "
+                "target_kind TEXT, target_id TEXT)"
+            )
+        )
     with Session(engine) as session:
         yield session
 
@@ -336,6 +349,29 @@ def test_runtime_cleanup_never_touches_audit_or_event(sqlite_session: Session):
     assert _scalar(sqlite_session, "SELECT count(*) FROM event") == 1
     assert "audit_log" not in {*HISTORY_TABLES, *OWNED_TABLES, *RUNTIME_TABLES}
     assert "event" not in {*HISTORY_TABLES, *OWNED_TABLES, *RUNTIME_TABLES}
+
+
+def test_runtime_cleanup_clears_agent_targeted_channel_rows_only(sqlite_session: Session):
+    """P2-4：`channel_binding` / `channel_link_code` 的 agent 引用在 target_id 文本列，
+    只删 `target_kind='agent' AND target_id=str(agent)`，别的目标/别的 agent 不动。"""
+    sqlite_session.execute(
+        text(
+            "INSERT INTO channel_binding (id, target_kind, target_id) VALUES "
+            "(1, 'agent', '7'), (2, 'agent', '8'), (3, 'room', '7'), (4, 'user', '7')"
+        )
+    )
+    sqlite_session.execute(
+        text(
+            "INSERT INTO channel_link_code (id, target_kind, target_id) VALUES "
+            "(1, 'agent', '7'), (2, 'agent', '8'), (3, 'room', '7')"
+        )
+    )
+    for statement in runtime_delete_statements(7, 101):
+        sqlite_session.execute(statement)
+    sqlite_session.commit()
+
+    assert _scalars(sqlite_session, "SELECT id FROM channel_binding ORDER BY id") == [2, 3, 4]
+    assert _scalars(sqlite_session, "SELECT id FROM channel_link_code ORDER BY id") == [2, 3]
 
 
 def test_runtime_cleanup_deletes_apikey_by_principal_only(sqlite_session: Session):

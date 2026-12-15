@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from app.agent.api import mcp_server
 from app.trading.api.routes import PlaceOrderBody
@@ -35,6 +36,42 @@ async def test_order_place_body_is_accepted_by_rest_contract(monkeypatch: pytest
     body = PlaceOrderBody(**captured["json"])  # 字段名/类型不匹配这里就炸
     assert body.qty == 100
     assert "confirmed" not in captured["json"]
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", None),
+        ("   ", None),
+        ("\t\n", None),
+        ("k1", "k1"),
+        ("  k1  ", "k1"),
+    ],
+)
+def test_place_order_body_blank_idempotency_key_normalizes_to_none(
+    raw: str, expected: str | None
+) -> None:
+    """P2-3：空串/纯空白幂等键归一为 None（等价于未提供），不再占全局唯一键。"""
+    body = PlaceOrderBody(
+        code="600000", side="buy", price="10.00", qty=100, idempotency_key=raw
+    )
+    assert body.idempotency_key == expected
+
+
+def test_place_order_body_idempotency_key_max_length_still_enforced() -> None:
+    """`max_length=80` 仍生效：80 字符合法，81 字符 422。"""
+    ok = PlaceOrderBody(
+        code="600000", side="buy", price="10.00", qty=100, idempotency_key="a" * 80
+    )
+    assert len(ok.idempotency_key or "") == 80
+    with pytest.raises(ValidationError):
+        PlaceOrderBody(
+            code="600000",
+            side="buy",
+            price="10.00",
+            qty=100,
+            idempotency_key="a" * 81,
+        )
+
 
 # ------------------------------------------------- 账户维度（item 159）
 

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
@@ -125,6 +126,12 @@ class Ctx:
         self.account_id: uuid.UUID | None = None
         self.event_id: int | None = None
         self.other_agent_id = uuid.uuid4()
+        self.other_user_id = uuid.uuid4()
+        self.room_ids: list[int] = []
+        self.own_room_id: int | None = None
+        self.other_room_id: int | None = None
+        self.link_codes: list[str] = []
+        self.channel_external_ids: list[str] = []
 
 
 async def _create_agent(
@@ -288,8 +295,14 @@ async def _seed_owned(ctx: Ctx) -> None:
         )
 
 
-async def _seed_history_row(table_name: str, ctx: Ctx) -> None:
-    """给指定表造一行属于该 agent 的历史数据。"""
+async def _seed_history_row(
+    table_name: str, ctx: Ctx, *, direction: str = "outbound"
+) -> None:
+    """给指定表造一行属于该 agent 的历史数据。
+
+    `agent_task` 的 `direction="inbound"` 造 `to_agent_id=aid` 的入向行（F6：
+    `HISTORY_OWNER_COLUMNS["agent_task"]` 漏了 `to_agent_id` 时它必须变红）。
+    """
     assert ctx.agent_id is not None and ctx.principal_id is not None
     aid = ctx.agent_id
     async with session_scope() as session:
@@ -326,10 +339,15 @@ async def _seed_history_row(table_name: str, ctx: Ctx) -> None:
                 )
             )
         elif table_name == "agent_task":
+            from_agent_id, to_agent_id = (
+                (ctx.other_agent_id, aid)
+                if direction == "inbound"
+                else (aid, ctx.other_agent_id)
+            )
             session.add(
                 AgentTask(
-                    from_agent_id=aid,
-                    to_agent_id=ctx.other_agent_id,
+                    from_agent_id=from_agent_id,
+                    to_agent_id=to_agent_id,
                     title="探针任务",
                 )
             )
@@ -438,11 +456,163 @@ async def _seed_trading_children(ctx: Ctx) -> None:
         )
 
 
+async def _seed_channel_refs(ctx: Ctx) -> None:
+    """造非 `*_agent_id*` 列的 agent 引用（P2-4）：`channel_binding` / `channel_link_code`。
+
+    同一批再给 `other_agent_id` 造一条对照行：清理必须只命中
+    `target_kind='agent' AND target_id=str(agent)`，不能误删别的 agent。
+    """
+    assert ctx.agent_id is not None
+    owner = ctx.user_id or uuid.uuid4()
+    targets = [
+        (f"chat-{ctx.tag}", str(ctx.agent_id)),
+        (f"chat-{ctx.tag}-other", str(ctx.other_agent_id)),
+    ]
+    codes = [
+        (f"C{ctx.tag[:11].upper()}", str(ctx.agent_id)),
+        (f"D{ctx.tag[:11].upper()}", str(ctx.other_agent_id)),
+    ]
+    ctx.channel_external_ids += [ext for ext, _ in targets]
+    ctx.link_codes += [code for code, _ in codes]
+    async with session_scope() as session:
+        for ext, target_id in targets:
+            await session.execute(
+                text(
+                    "INSERT INTO channel_binding "
+                    "(owner_user_id, channel, external_type, external_id, "
+                    " target_kind, target_id) "
+                    "VALUES (:owner, 'feishu', 'chat', :ext, 'agent', :tid)"
+                ),
+                {"owner": owner, "ext": ext, "tid": target_id},
+            )
+        for code, target_id in codes:
+            await session.execute(
+                text(
+                    "INSERT INTO channel_link_code "
+                    "(code, provider, user_id, target_kind, target_id, external_type, "
+                    " expires_at) "
+                    "VALUES (:code, 'feishu', :owner, 'agent', :tid, 'chat', :exp)"
+                ),
+                {
+                    "code": code,
+                    "owner": owner,
+                    "tid": target_id,
+                    "exp": NOW + timedelta(hours=1),
+                },
+            )
+
+
+async def _seed_user_side_data(ctx: Ctx) -> None:
+    """造 P2-4 的删号侧数据：通知、渠道身份、本金流水、自己/他人房间的 agent 消息。"""
+    assert ctx.user_id is not None and ctx.agent_id is not None
+    assert ctx.principal_id is not None and ctx.account_id is not None
+    mentions = json.dumps([str(ctx.agent_id)])
+    payload = json.dumps({"agent_id": str(ctx.agent_id), "agent_name": "probe"})
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "INSERT INTO notification "
+                "(recipient_user_id, kind, severity, title, body, payload) "
+                "VALUES (:uid, 'risk_alert', 1, '探针通知', 'probe', CAST(:payload AS jsonb))"
+            ),
+            {"uid": ctx.user_id, "payload": payload},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO channel_identity (channel, external_user_id, user_id) "
+                "VALUES ('feishu', :ext, :uid)"
+            ),
+            {"ext": f"open-{ctx.tag}", "uid": ctx.user_id},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO capital_transfer "
+                "(principal_id, account_id, kind, amount, pool_balance_after, note) "
+                "VALUES (:pid, :acc, 'allocate', 1000.00, 99000.00, 'probe')"
+            ),
+            {"pid": ctx.principal_id, "acc": ctx.account_id},
+        )
+        own_room_id = int(
+            (
+                await session.execute(
+                    text(
+                        "INSERT INTO chat_room (owner_user_id, name) "
+                        "VALUES (:uid, :name) RETURNING id"
+                    ),
+                    {"uid": ctx.user_id, "name": f"own-{ctx.tag}"},
+                )
+            ).scalar_one()
+        )
+        other_room_id = int(
+            (
+                await session.execute(
+                    text(
+                        "INSERT INTO chat_room (owner_user_id, name) "
+                        "VALUES (:uid, :name) RETURNING id"
+                    ),
+                    {"uid": ctx.other_user_id, "name": f"other-{ctx.tag}"},
+                )
+            ).scalar_one()
+        )
+        ctx.room_ids += [own_room_id, other_room_id]
+        ctx.own_room_id = own_room_id
+        ctx.other_room_id = other_room_id
+        for room_id, content in ((own_room_id, "own"), (other_room_id, "other")):
+            await session.execute(
+                text(
+                    "INSERT INTO chat_room_message "
+                    "(room_id, sender_type, sender_id, content, mentions, recalled_by, "
+                    " recalled_reason) "
+                    "VALUES (:rid, 'agent', :sid, :content, CAST(:mentions AS jsonb), "
+                    " :recalled_by, 'probe')"
+                ),
+                {
+                    "rid": room_id,
+                    "sid": ctx.agent_id,
+                    "content": f"probe-{content}",
+                    "mentions": mentions,
+                    "recalled_by": f"agent:{ctx.agent_id}",
+                },
+            )
+
+
 async def _cleanup(ctx: Ctx) -> None:
     """按 FK 安全顺序把本用例造的行全部清掉（含软删留下的历史表）。"""
     aid, pid, uid = ctx.agent_id, ctx.principal_id, ctx.user_id
     acc, upid, eid = ctx.account_id, ctx.user_principal_id, ctx.event_id
     async with session_scope() as session:
+        if ctx.room_ids:
+            await session.execute(
+                text("delete from chat_room_message where room_id = any(:rids)"),
+                {"rids": ctx.room_ids},
+            )
+            await session.execute(
+                text("delete from chat_room where id = any(:rids)"),
+                {"rids": ctx.room_ids},
+            )
+        if ctx.channel_external_ids:
+            await session.execute(
+                text("delete from channel_binding where external_id = any(:exts)"),
+                {"exts": ctx.channel_external_ids},
+            )
+        if ctx.link_codes:
+            await session.execute(
+                text("delete from channel_link_code where code = any(:codes)"),
+                {"codes": ctx.link_codes},
+            )
+        if uid is not None:
+            await session.execute(
+                text("delete from notification where recipient_user_id = :uid"),
+                {"uid": uid},
+            )
+            await session.execute(
+                text("delete from channel_identity where user_id = :uid"),
+                {"uid": uid},
+            )
+            await session.execute(
+                text("delete from channel_link_code where user_id = :uid"),
+                {"uid": uid},
+            )
         statements: list[tuple[str, dict]] = []
         if aid is not None:
             statements += [
@@ -501,6 +671,14 @@ async def _cleanup(ctx: Ctx) -> None:
                 ("delete from playbook where agent_id = :aid", {"aid": aid}),
                 ("delete from agent_playbook_link where agent_id = :aid", {"aid": aid}),
             ]
+        pids = [p for p in (pid, upid) if p is not None]
+        if pids:
+            statements.append(
+                (
+                    "delete from capital_transfer where principal_id = any(:pids)",
+                    {"pids": pids},
+                )
+            )
         if acc is not None:
             statements.append(
                 ("delete from capital_account where id = :acc", {"acc": acc})
@@ -597,6 +775,7 @@ async def test_hard_delete_clears_all_runtime_and_owned_tables(require_db: None)
     await _create_event(ctx)
     await _seed_runtime(ctx)
     await _seed_owned(ctx)
+    await _seed_channel_refs(ctx)
     try:
         async with session_scope() as session:
             result = await DeleteAgent(
@@ -606,6 +785,39 @@ async def test_hard_delete_clears_all_runtime_and_owned_tables(require_db: None)
         assert result.mode == "hard"
         for table in (*AGENT_KEYED_RUNTIME_TABLES, *OWNED_TABLES):
             assert await _owner_count(table, ctx) == 0, f"{table} 硬删后仍有残留行"
+        # P2-4：非 `*_agent_id*` 列的 channel 引用按 target_id 清掉，别的 agent 不动
+        assert (
+            await _count(
+                "select count(*) from channel_binding "
+                "where target_kind = 'agent' and target_id = :tid",
+                tid=str(ctx.agent_id),
+            )
+            == 0
+        )
+        assert (
+            await _count(
+                "select count(*) from channel_link_code "
+                "where target_kind = 'agent' and target_id = :tid",
+                tid=str(ctx.agent_id),
+            )
+            == 0
+        )
+        assert (
+            await _count(
+                "select count(*) from channel_binding "
+                "where target_kind = 'agent' and target_id = :tid",
+                tid=str(ctx.other_agent_id),
+            )
+            == 1
+        )
+        assert (
+            await _count(
+                "select count(*) from channel_link_code "
+                "where target_kind = 'agent' and target_id = :tid",
+                tid=str(ctx.other_agent_id),
+            )
+            == 1
+        )
         assert (
             await _count("select count(*) from apikey where principal_id = :pid", pid=ctx.principal_id)
             == 0
@@ -672,6 +884,84 @@ async def test_new_history_table_forces_soft_delete_and_is_retained(
         await _cleanup(ctx)
 
 
+async def test_soft_delete_also_clears_agent_channel_target_refs(require_db: None) -> None:
+    """P2-4：软删两条路都清运行时引用——channel_binding/link_code 指向该 agent 的行也清。"""
+    ctx = Ctx()
+    await _create_agent(ctx)
+    await _create_account(ctx)
+    await _create_event(ctx)
+    await _seed_runtime(ctx)
+    await _seed_history_row("agent_memory_file", ctx)
+    await _seed_channel_refs(ctx)
+    try:
+        async with session_scope() as session:
+            result = await DeleteAgent(
+                SqlIdentityRepository(session), SqlAgentPurge(session)
+            ).execute(agent_id=ctx.agent_id)
+
+        assert result.mode == "soft"
+        assert (
+            await _count(
+                "select count(*) from channel_binding "
+                "where target_kind = 'agent' and target_id = :tid",
+                tid=str(ctx.agent_id),
+            )
+            == 0
+        )
+        assert (
+            await _count(
+                "select count(*) from channel_link_code "
+                "where target_kind = 'agent' and target_id = :tid",
+                tid=str(ctx.agent_id),
+            )
+            == 0
+        )
+        # 对照：别的 agent 的绑定/配对码保留
+        assert (
+            await _count(
+                "select count(*) from channel_binding "
+                "where target_kind = 'agent' and target_id = :tid",
+                tid=str(ctx.other_agent_id),
+            )
+            == 1
+        )
+    finally:
+        await _cleanup(ctx)
+
+
+async def test_inbound_agent_task_row_forces_soft_delete_and_is_retained(
+    require_db: None,
+) -> None:
+    """F6：只有入向行（`to_agent_id=aid`）的 agent_task 也必须把删除分流成软删并保留。
+
+    `HISTORY_OWNER_COLUMNS["agent_task"]` 若退化成 `("from_agent_id",)`，inspect 会
+    把它判成无历史 → 硬删，本用例在 mode 断言处变红。
+    """
+    ctx = Ctx()
+    await _create_agent(ctx)
+    await _create_account(ctx)
+    await _create_event(ctx)
+    await _seed_runtime(ctx)
+    await _seed_history_row("agent_task", ctx, direction="inbound")
+    try:
+        async with session_scope() as session:
+            result = await DeleteAgent(
+                SqlIdentityRepository(session), SqlAgentPurge(session)
+            ).execute(agent_id=ctx.agent_id)
+
+        assert result.mode == "soft"
+        assert await _owner_count("agent_task", ctx) == 1
+        assert (
+            await _count(
+                "select count(*) from agent where id = :aid and deleted_at is not null",
+                aid=ctx.agent_id,
+            )
+            == 1
+        )
+    finally:
+        await _cleanup(ctx)
+
+
 # -- 3. SqlUserPurge：全清单归零、FK 顺序、并发无死锁 --------------------------------
 
 
@@ -688,6 +978,8 @@ async def test_user_purge_zeroes_all_agent_tables_without_fk_error(
     for table_name in NEW_HISTORY_TABLES:
         await _seed_history_row(table_name, ctx)
     await _seed_trading_children(ctx)
+    await _seed_channel_refs(ctx)
+    await _seed_user_side_data(ctx)
     try:
         async with session_scope() as session:
             await SqlUserPurge(session).purge(ctx.user_id, ctx.user_principal_id)
@@ -722,6 +1014,70 @@ async def test_user_purge_zeroes_all_agent_tables_without_fk_error(
         )
         assert (
             await _count("select count(*) from agent where id = :aid", aid=ctx.agent_id) == 0
+        )
+        # P2-4：非 agent_id 列引用与删号侧缺口清零
+        for label, sql, params in (
+            (
+                "channel_binding",
+                "select count(*) from channel_binding where external_id = any(:exts)",
+                {"exts": ctx.channel_external_ids},
+            ),
+            (
+                "channel_link_code",
+                "select count(*) from channel_link_code where code = any(:codes)",
+                {"codes": ctx.link_codes},
+            ),
+            (
+                "notification",
+                "select count(*) from notification where recipient_user_id = :uid",
+                {"uid": ctx.user_id},
+            ),
+            (
+                "channel_identity",
+                "select count(*) from channel_identity where user_id = :uid",
+                {"uid": ctx.user_id},
+            ),
+            (
+                "capital_transfer",
+                (
+                    "select count(*) from capital_transfer "
+                    "where principal_id = :pid or account_id = :acc"
+                ),
+                {"pid": ctx.principal_id, "acc": ctx.account_id},
+            ),
+            (
+                "chat_room_message(own rooms)",
+                "select count(*) from chat_room_message where room_id = any(:rids)",
+                {"rids": [ctx.own_room_id]},
+            ),
+            (
+                "chat_room(own rooms)",
+                "select count(*) from chat_room where id = any(:rids)",
+                {"rids": [ctx.own_room_id]},
+            ),
+        ):
+            assert await _count(sql, **params) == 0, f"{label} 删号后仍有残留行"
+
+        # 他人房间里的消息是房间资产：保留，sender_id/mentions/recalled_by 为历史 id
+        assert ctx.other_room_id is not None
+        message = (
+            await _count(
+                "select count(*) from chat_room_message "
+                "where room_id = :rid and sender_type = 'agent' and sender_id = :sid "
+                "and mentions ? :sid_text and recalled_by = :recalled_by",
+                rid=ctx.other_room_id,
+                sid=ctx.agent_id,
+                sid_text=str(ctx.agent_id),
+                recalled_by=f"agent:{ctx.agent_id}",
+            )
+        )
+        assert message == 1, "他人房间里的历史消息应保留（sender_id 为历史 id）"
+        assert (
+            await _count(
+                "select count(*) from chat_room where id = :rid",
+                rid=ctx.other_room_id,
+            )
+            == 1
         )
         assert (
             await _count(
