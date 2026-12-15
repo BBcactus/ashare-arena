@@ -145,7 +145,7 @@ export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
             {["", ...groups].map((value) => <Button key={value} size="sm" variant={group === value ? "secondary" : "ghost"} onClick={() => setGroup(value)}>{value || "全部分类"}</Button>)}
           </div>
           {items.length ? <Table mobileLayout="cards" className="table-fixed min-w-[600px]">
-            <TableHeader><TableRow><TableHead className="w-[32%]">工具</TableHead><TableHead>功能说明</TableHead><TableHead className="w-[100px]">分类</TableHead><TableHead className="w-[64px]">详情</TableHead></TableRow></TableHeader>
+            <TableHeader><TableRow><TableHead className="w-[32%]">工具</TableHead><TableHead>功能说明</TableHead><TableHead className="w-[100px]">分类</TableHead><TableHead className="w-[64px] text-right">详情</TableHead></TableRow></TableHeader>
             <TableBody>{items.map((tool) => <TableRow key={tool.name} className="cursor-pointer" onClick={() => setSelected(tool)}>
               <TableCell className="font-mono font-medium break-all">{tool.name}</TableCell>
               <TableCell label="功能说明"><p className="line-clamp-2 text-muted-foreground">{tool.description || "—"}</p></TableCell>

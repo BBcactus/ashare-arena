@@ -106,7 +106,7 @@ export function AdminDashboardPage() {
           <>
             <div className="flex items-center gap-2 text-sm">
               <span
-                className={`size-2 rounded-full ${health.data?.ok ? "bg-down" : "bg-destructive"}`}
+                className={`size-2 rounded-full ${health.data?.ok ? "bg-success" : "bg-destructive"}`}
               />
               <span>
                 {health.isLoading ? "检查中" : health.data?.ok ? "服务正常" : "服务异常"}

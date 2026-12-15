@@ -42,21 +42,24 @@ const columns: DataColumn<CalendarPosition>[] = [
     label: "持股数量",
     width: 100,
     value: (row) => row.qty,
-    className: "text-right tabular-nums",
+    align: "right",
+    className: "tabular-nums",
   },
   {
     key: "cost",
     label: "成本价",
     value: (row) => toNumber(row.cost_price),
     render: (row) => formatPrice(row.cost_price),
-    className: "text-right tabular-nums",
+    align: "right",
+    className: "tabular-nums",
   },
   {
     key: "close",
     label: "收盘价",
     value: (row) => toNumber(row.close_price),
     render: (row) => formatPrice(row.close_price),
-    className: "text-right tabular-nums",
+    align: "right",
+    className: "tabular-nums",
   },
   {
     key: "value",
@@ -64,7 +67,8 @@ const columns: DataColumn<CalendarPosition>[] = [
     value: (row) => toNumber(row.market_value),
     render: (row) =>
       row.market_value == null ? "—" : `¥${formatAmount(row.market_value)}`,
-    className: "text-right tabular-nums",
+    align: "right",
+    className: "tabular-nums",
   },
   {
     key: "pnl",
@@ -79,7 +83,8 @@ const columns: DataColumn<CalendarPosition>[] = [
         </span>
       </span>
     ),
-    className: "text-right tabular-nums",
+    align: "right",
+    className: "tabular-nums",
   },
 ];
 const tradeColumns: DataColumn<CalendarTrade>[] = [
@@ -87,12 +92,12 @@ const tradeColumns: DataColumn<CalendarTrade>[] = [
     render: (row) => <Link to={`/market/stock/${row.code}`} className="font-medium hover:underline">{row.name ?? row.code}<span className="ml-1 text-[10px] text-muted-foreground">{row.code}</span></Link> },
   { key: "side", label: "方向", width: 70, value: (row) => row.side,
     render: (row) => <span className={row.side === "buy" ? "text-up" : "text-down"}>{row.side === "buy" ? "买入" : "卖出"}</span> },
-  { key: "qty", label: "数量（股）", width: 100, value: (row) => row.qty, className: "text-right tabular-nums" },
-  { key: "price", label: "成交均价", value: (row) => toNumber(row.price), render: (row) => formatPrice(row.price), className: "text-right tabular-nums" },
-  { key: "amount", label: "成交金额", value: (row) => toNumber(row.amount), render: (row) => formatAmount(row.amount), className: "text-right tabular-nums" },
-  { key: "fee", label: "费用", width: 90, value: (row) => toNumber(row.fee), render: (row) => formatPrice(row.fee), className: "text-right tabular-nums" },
+  { key: "qty", label: "数量（股）", width: 100, value: (row) => row.qty, align: "right", className: "tabular-nums" },
+  { key: "price", label: "成交均价", value: (row) => toNumber(row.price), render: (row) => formatPrice(row.price), align: "right", className: "tabular-nums" },
+  { key: "amount", label: "成交金额", value: (row) => toNumber(row.amount), render: (row) => formatAmount(row.amount), align: "right", className: "tabular-nums" },
+  { key: "fee", label: "费用", width: 90, value: (row) => toNumber(row.fee), render: (row) => formatPrice(row.fee), align: "right", className: "tabular-nums" },
   { key: "realized", label: "卖出已实现盈亏", width: 150, value: (row) => toNumber(row.realized_pnl),
-    render: (row) => <span className={changeClass(row.realized_pnl)} title={row.side === "sell" && row.realized_pnl == null ? "历史买入成本不完整" : undefined}>{row.side === "sell" ? formatSignedAmount(row.realized_pnl) : "—"}</span>, className: "text-right tabular-nums" },
+    render: (row) => <span className={changeClass(row.realized_pnl)} title={row.side === "sell" && row.realized_pnl == null ? "历史买入成本不完整" : undefined}>{row.side === "sell" ? formatSignedAmount(row.realized_pnl) : "—"}</span>, align: "right", className: "tabular-nums" },
 ];
 export function CalendarPortfolioCard({
   day,

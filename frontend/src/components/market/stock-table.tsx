@@ -57,7 +57,8 @@ function StockRows({
         </span>
       ),
       sortable: !onSortChange,
-      className: "text-right tabular-nums",
+      align: "right",
+      className: "tabular-nums",
     },
     {
       key: "change_pct",
@@ -68,28 +69,32 @@ function StockRows({
           {formatRatioPct(r.change_pct)}
         </span>
       ),
-      className: "text-right tabular-nums",
+      align: "right",
+      className: "tabular-nums",
     },
     {
       key: "volume",
       label: "成交量",
       value: (r) => r.volume,
       render: (r) => formatLots(r.volume),
-      className: "text-right tabular-nums",
+      align: "right",
+      className: "tabular-nums",
     },
     {
       key: "amount",
       label: "成交额",
       value: (r) => toNumber(r.amount),
       render: (r) => formatAmount(r.amount),
-      className: "text-right tabular-nums",
+      align: "right",
+      className: "tabular-nums",
     },
     {
       key: "turnover_rate",
       label: "换手率",
       value: (r) => toNumber(r.turnover_rate),
       render: (r) => formatRatioPct(r.turnover_rate, 2, false),
-      className: "text-right tabular-nums",
+      align: "right",
+      className: "tabular-nums",
     },
   ];
   return (
