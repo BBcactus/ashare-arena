@@ -6,6 +6,7 @@ import {
   CardHeaderRow,
 } from "@/components/ui/card";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import { useBoardHistory, useEmotion } from "@/lib/queries";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -48,7 +49,7 @@ export function EmotionTrend() {
   if (history.error && !points.length)
     return (
       <ErrorState
-        message={history.error.message}
+        message={marketLoadErrorMessage("emotion")}
         onRetry={() => void history.refetch()}
       />
     );

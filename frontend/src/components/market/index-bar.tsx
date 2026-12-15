@@ -1,4 +1,5 @@
 import { EmptyState, ErrorState } from "@/components/market/data-state";
+import { marketGapMessage, marketLoadErrorMessage, marketPartialMessage } from "@/lib/market-messages";
 import { Link } from "react-router-dom";
 
 import { chipSmClass } from "@/components/ui/badge";
@@ -69,8 +70,8 @@ export function IndexBar() {
   const query = useIndexSnapshot();
   const indexes = query.data?.fact?.indexes;
 
-  if (query.isError) return <ErrorState message={query.error.message} onRetry={() => void query.refetch()} />;
-  if (!query.isLoading && !indexes?.length) return <EmptyState message={query.data?.gap ?? "暂无指数数据"} />;
+  if (query.isError) return <ErrorState message={marketLoadErrorMessage("index")} onRetry={() => void query.refetch()} />;
+  if (!query.isLoading && !indexes?.length) return <EmptyState message={marketGapMessage("index", query.data?.gap)} />;
   if (!indexes) {
     return (
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 xl:grid-cols-6">
@@ -87,9 +88,9 @@ export function IndexBar() {
     );
   }
 
-  const hint =
-    query.data?.gap ??
-    (query.isError ? "指数数据加载失败" : "暂无指数数据");
+  const hint = query.data?.gap
+    ? marketPartialMessage("index")
+    : "暂无指数数据";
 
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 xl:grid-cols-6">
