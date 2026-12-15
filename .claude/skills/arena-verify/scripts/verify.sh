@@ -105,11 +105,32 @@ if [ "$BACKEND" = "1" ]; then
     run backend "$PY" -m scripts.check_listener_version_bump --base "$BASE_REF"
   fi
 
-  # 后端依赖锁定在 backend/uv.lock（docs/testing.md §六点五）：装了 uv 就校验 lock 与 pyproject 一致。
-  if command -v uv >/dev/null 2>&1; then
-    run backend uv lock --check
-  else
-    echo "▶ 跳过 uv lock --check（未安装 uv）"
+  # 后端依赖锁定在 backend/uv.lock（docs/testing.md §六点五）：本地门禁必须与 CI 同等严格。
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "✗ 需要 uv 0.13.13+ 校验 backend/uv.lock 与当前 venv；未安装 uv（安装方式见 docs/deploy-local.md）" >&2
+    exit 2
+  fi
+  run backend uv lock --check
+
+  # 当前 venv 必须就是 lock 环境：uv sync --frozen --dry-run 列出将要增删的包，非空说明
+  # 测试会跑在旧包上（假绿），判环境问题退出并给出对齐命令。worktree 共用主 checkout 的
+  # .venv 时，仅 ashare-arena editable 的项目路径差异属正常，不视为漂移。
+  venv_dir="$(cd "$(dirname "$PY")/.." 2>/dev/null && pwd || true)"
+  if [ -z "$venv_dir" ] || [ ! -f "$venv_dir/pyvenv.cfg" ]; then
+    echo "✗ $PY 不是项目 venv（$venv_dir 缺 pyvenv.cfg）：cd backend && uv sync --frozen 先建 lock 环境" >&2
+    exit 2
+  fi
+  echo
+  echo "▶ (cd backend && UV_PROJECT_ENVIRONMENT=$venv_dir uv sync --frozen --dry-run)"
+  if ! dry_out="$( cd "$ROOT/backend" && UV_PROJECT_ENVIRONMENT="$venv_dir" uv sync --frozen --dry-run 2>&1 )"; then
+    echo "$dry_out" >&2
+    exit 2
+  fi
+  drift="$(printf '%s\n' "$dry_out" | grep -E '^ [+-] ' | grep -v '^ [+-] ashare-arena==' || true)"
+  if [ -n "$drift" ]; then
+    echo "$drift"
+    echo "✗ 当前 venv（$venv_dir）与 backend/uv.lock 不一致；先在对应 backend 下执行 uv sync --frozen 对齐后再跑门禁" >&2
+    exit 2
   fi
 
   run backend "$PY" -m ruff check app tests

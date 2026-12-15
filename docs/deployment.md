@@ -333,18 +333,46 @@ server {
 ### 四·补、后端依赖锁定（`backend/uv.lock`）
 
 后端依赖用 **uv lock** 锁定：`backend/pyproject.toml` 只声明版本区间（含 PEP 735
-`[dependency-groups].dev`），`backend/uv.lock` 固定每次解析的精确版本与各平台哈希。
-lockfile 由 **uv 0.13.13** 生成（`revision = 5`）；`pyproject.toml` 的
-`[tool.uv] required-version = ">=0.13.13"` 拦住过旧 uv，CI 钉死 0.13.13。
+`[dependency-groups].dev`），`backend/uv.lock` 固定每次解析的精确版本与各平台哈希
+（`revision = 5`，uv **0.13.13** 生成，72 个包，sha256
+`7a0d4bb50fe8604f72a4f7d340ad70929544bb03c5e6c09fa4f6d72a8123af10`）。`pyproject.toml` 的
+`[tool.uv] required-version = ">=0.13.13,<0.14"` 同时卡下限与上限（过旧 uv 不认 lock，新 uv
+可能改解析结果；升级 uv 时同步改这里、CI pin 并重锁）。构建依赖 `setuptools==84.2.1` 由
+`[tool.uv] build-constraint-dependencies` 钉版本 + sha256（写入 `uv.lock` 的
+`[manifest] build-constraints`，构建 editable 包时校验）；`UV_DEFAULT_INDEX` / `UV_INDEX_URL` /
+`UV_EXTRA_INDEX_URL` / `UV_INDEX` 会改变构建依赖的下载来源（索引挂掉 `--frozen` 装不上
+setuptools，投毒会被 hash 校验挡住），部署环境别随手设；离线/内网需预置 setuptools 84.2.1
+到 uv 缓存或 wheelhouse。
 
 - **所有环境都按 lock 装**：`cd backend && uv sync --frozen`（不重新解析，生成/更新
   `backend/.venv`，`deploy/systemd/ashare-arena.service` 的 `ExecStart` 就指向它）。
   开发机装齐运行期 + dev 组（pytest/ruff/mypy）；生产/镜像只装运行期用
-  `cd backend && uv sync --frozen --no-dev`。
-- **CI**：backend job 用 `astral-sh/setup-uv@v8`（`version: "0.13.13"`、`python-version: "3.12"`），
-  安装前先 `uv lock --check`（`pyproject.toml` 改了没重锁即红），再 `uv sync --frozen`。
+  `cd backend && uv sync --frozen --no-dev`。systemd 单元里 **先 `uv sync` 再
+  `chown -R ashare-arena:ashare-arena /srv/ashare-arena`**（否则 `.venv` 归 root，服务用户
+  读不了），或直接以 `ashare-arena` 用户跑 sync。
+- **CI**：backend job 用 `astral-sh/setup-uv@v8.3.2`（不可变 release tag；v8 起不再发浮动
+  `@v8`，`version: "0.13.13"`、`python-version: "3.12"`），依次 `uv lock --check` →
+  `uv lock --refresh` → `git diff --exit-code -- uv.lock` → `uv sync --frozen`。`--check` 只管
+  pyproject↔lock 一致、不校验 lock 内容（URL/hash 被手改也能过）；`--refresh` + diff 是完整性
+  闸门（提交的 lock 必须等于当前索引的规范解析结果）。
+- **lock 完整性**：`uv.lock` 与源码同等信任——改 lock 就是改代码，靠 review + pre-commit 密钥
+  扫描（不跳过 `uv.lock`）。怀疑被手改：`uv lock --refresh`（恢复规范 URL/hash，diff 即改动点）
+  + `uv sync --frozen`；`--refresh` 不删追加的注释行（不影响安装）。
 - **变更依赖**：改 `backend/pyproject.toml` → `cd backend && uv lock` → 连同 `backend/uv.lock`
   一起提交（升级单个包用 `uv lock --upgrade-package <name>`；不要手改 lock）。
+- **上线升级与回滚**：
+  - 升级前备份现有 venv 包清单（uv 建的 venv 通常不带 pip）：
+    `uv pip freeze --python /srv/ashare-arena/backend/.venv/bin/python > freeze.bak`。
+  - **首次按 lock 对齐会就地改现有 venv**：`uv sync --frozen` 把已有包升降到 lock 版本并卸掉
+    多余包（引入 lock 时相对当时共享 venv 有 14 个包升版，含 `sse-starlette` 3.7.1→4.0.0、
+    fastapi、SQLAlchemy、uvicorn 等）。先在 staging / 一次性 venv 验证（`UV_PROJECT_ENVIRONMENT=/tmp/staging-venv
+    uv sync --frozen --no-dev`）再动生产。
+  - **回滚不是 `git revert` 就完事**：revert 只把 `uv.lock` 变回去，现有 venv 不会自动降级；
+    还要跑 `uv sync --frozen`（口径同安装）让 uv 按旧 lock 对齐现有包（实测 `uv sync --frozen`
+    会卸载高版本并装回旧版本）。只回退单个包：`uv lock --upgrade-package "<pkg>==<旧版本>"` →
+    `uv sync --frozen`（实测 `sse-starlette` 4.0.0→3.7.1 生效）→ 提交 lock。
+  - 兜底（uv 装不回来/索引不可用）：用备份的 `freeze.bak` 重建 venv（`python -m venv` +
+    `pip install -r freeze.bak` + `pip install -e . --no-deps`）——回到无 lock 的旧状态，仅作应急。
 - 详细口径与 2026-12-16 的 lock 基线见 [testing](testing.md) §六点五「后端依赖锁定」。
 
 ## 五、密钥管理

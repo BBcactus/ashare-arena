@@ -2,8 +2,8 @@
 #
 # 用法（生产，配合 deploy/nginx.conf）：
 #   useradd --system --home /srv/ashare-arena --shell /usr/sbin/nologin ashare-arena
-#   chown -R ashare-arena:ashare-arena /srv/ashare-arena
 #   cd /srv/ashare-arena/backend && uv sync --frozen --no-dev   # 按 backend/uv.lock 装运行期依赖（uv 0.13.13+）
+#   chown -R ashare-arena:ashare-arena /srv/ashare-arena        # 在 sync 之后 chown，避免 .venv 归 root
 #   cp deploy/systemd/ashare-arena.service /etc/systemd/system/
 #   systemctl daemon-reload && systemctl enable --now ashare-arena
 #

@@ -32,6 +32,7 @@ python .claude/skills/arena-onboard/scripts/doctor.py
 | doctor 说 | 你在哪一步 | 下一条命令 |
 |---|---|---|
 | Python < 3.12 | 环境没装对 | 装 Python 3.12+，重建 venv |
+| `uv` MISS | 没装 uv（按 lock 装依赖/校验 lock 需要 ≥0.13.13） | Windows：`winget install --id=astral-sh.uv -e`；macOS：`brew install uv`；Linux：`curl -LsSf https://astral.sh/uv/install.sh | sh`（装完重开终端，见 `docs/deploy-local.md`） |
 | `backend/.venv` MISS | 依赖没装 | `cd backend && uv sync --frozen` |
 | `backend/.env` MISS | 配置没有 | `cp backend/.env.example backend/.env`，填 `DATABASE_URL` |
 | PostgreSQL 不可达 | 中间件没起 | WSL：`sudo service postgresql start`；Docker：`cd docker && docker compose up -d` |

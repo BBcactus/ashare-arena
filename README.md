@@ -99,6 +99,8 @@ graph TD
 
 需要 Python 3.12、uv 0.13.13+（后端依赖锁定与安装，见 `docs/testing.md`）、Node 22.18+（前端构建与测试同一口径，见 `docs/testing.md`）、PostgreSQL 16。Redis 是目标态依赖，**当前代码不连**（缓存走进程内 TTLCache），可以不启动。
 
+**安装 uv（0.13.13，<0.14）**：Windows `winget install --id=astral-sh.uv -e`（或 PowerShell `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`）；macOS `brew install uv`；Linux `curl -LsSf https://astral.sh/uv/install.sh | sh`。装完重开终端，`uv --version` 确认。旧 `pip install -e ".[dev]"` 不再安装 pytest/ruff/mypy（dev 依赖已迁到 `[dependency-groups].dev`），统一用 `uv sync --frozen`。
+
 **路径 A：中间件在 WSL（Ubuntu-24.04），代码在 Windows**
 
 ```powershell

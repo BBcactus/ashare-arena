@@ -68,7 +68,7 @@ while IFS= read -r f; do
   [ -z "$f" ] && continue
   [ -f "$f" ] || continue
   case "$f" in
-    *.example|package-lock.json|*/package-lock.json|uv.lock|*/uv.lock) continue ;;
+    *.example|package-lock.json|*/package-lock.json) continue ;;
   esac
   if [ "$MODE" = "all" ]; then
     # 全量：直接扫整份文件

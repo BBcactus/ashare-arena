@@ -56,7 +56,8 @@ jobs:
 
       # 后端依赖锁定在 backend/uv.lock：CI 钉死生成 lock 的 uv 版本，避免新版 uv
       # 的解析/格式差异带来漂移。python-version 同时设置 UV_PYTHON，uv sync 用 3.12。
-      - uses: astral-sh/setup-uv@v8
+      # setup-uv 自 v8 起不再发浮动 major/minor tag（@v8 不存在），这里钉不可变 release tag。
+      - uses: astral-sh/setup-uv@v8.3.2
         with:
           version: "0.13.13"
           python-version: "3.12"
@@ -82,12 +83,20 @@ jobs:
           fi
           python -m scripts.check_listener_version_bump --base "$BASE_REF"
 
-      # pyproject 改了没重锁 / lock 过期 → 红；再按 lock 原样装（--frozen 不重新解析）。
-      # 装完把 backend/.venv/bin 加进 PATH，后续步骤的 ruff / alembic / pytest 都走 lock 环境。
+      # 1) uv lock --check：pyproject ↔ lock 一致（改了约束没重锁 → 红）。
+      # 2) uv lock --refresh + git diff：重解析并还原规范 lock；被手改的 URL/hash/版本
+      #    会与 HEAD 不一致 → 红（--check 不校验 lock 自身内容，只比 pyproject）。
+      # 3) uv sync --frozen：按 lock 原样装；--frozen 不检查 pyproject，所以前两步必须在前。
+      #    装完把 backend/.venv/bin 加进 PATH，后续 ruff / alembic / pytest 都走 lock 环境。
+      # 注意：CI 不要设 UV_INDEX_URL / UV_DEFAULT_INDEX / UV_EXTRA_INDEX_URL / UV_INDEX——
+      # 它们只影响构建依赖 setuptools 的下载源（版本与 sha256 已由 pyproject 的
+      # build-constraint-dependencies 固定并记入 uv.lock [manifest]，哈希不符会失败）。
       - name: 校验并安装后端依赖（uv lock）
         working-directory: backend
         run: |
           uv lock --check
+          uv lock --refresh
+          git diff --exit-code -- uv.lock
           uv sync --frozen
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 

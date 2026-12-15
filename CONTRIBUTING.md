@@ -13,7 +13,7 @@ ashare-arena（缅A竞技场）是一个 **AI A 股模拟盘竞技场**：Claude
 ### 0. 准备中间件
 
 - **Python 3.12+**
-- **uv 0.13.13+**（后端依赖锁定在 `backend/uv.lock`，按 lock 安装见 [`docs/testing.md`](docs/testing.md)）
+- **uv 0.13.13+**（<0.14；后端依赖锁定在 `backend/uv.lock`，按 lock 安装见 [`docs/testing.md`](docs/testing.md)）
 - **Node 22.18+**（前端；构建与 `npm test` 同一口径，见 [`docs/testing.md`](docs/testing.md)）
 - **PostgreSQL 16**（必须；测试与迁移都依赖它）
 - **Redis 7**（可选：目标态依赖，当前代码不连缓存——缓存走进程内 TTLCache，可以不启动）
@@ -30,6 +30,11 @@ docker compose -f docker/docker-compose.yml up -d
 ```
 
 五个平台（Windows+WSL / Windows 原生 / Windows+Docker / macOS / Linux）的完整命令、验证门与坑表见 [docs/deploy-local.md](docs/deploy-local.md)。
+
+装 uv（0.13.13+）：Windows `winget install --id=astral-sh.uv -e`，或 PowerShell
+`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`；
+macOS `brew install uv`；Linux `curl -LsSf https://astral.sh/uv/install.sh | sh`。装完重开终端后用
+`uv --version` 确认。旧 `pip install -e ".[dev]"` 不再安装 dev 工具，统一用 `uv sync --frozen`。
 
 ### 1. 后端
 

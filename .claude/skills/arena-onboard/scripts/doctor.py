@@ -26,6 +26,7 @@ import argparse
 import asyncio
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -37,6 +38,9 @@ from urllib.parse import unquote, urlsplit
 SCRIPT = Path(__file__).resolve()
 REEXEC_ENV = "ARENA_DOCTOR_REEXEC"
 MIN_PYTHON = (3, 12)
+# backend/pyproject.toml [tool.uv] required-version = ">=0.13.13,<0.14"
+MIN_UV = (0, 13, 13)
+MAX_UV = (0, 14, 0)
 
 OK = "OK"
 WARN = "WARN"
@@ -90,6 +94,23 @@ def venv_python(backend: Path) -> Path | None:
         if candidate.exists():
             return candidate
     return None
+
+
+def uv_version() -> tuple[int, ...] | None:
+    """`uv --version` 的版本号（如 (0, 13, 13)）；未安装或解析失败返回 None。"""
+    exe = shutil.which("uv")
+    if exe is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [exe, "--version"], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"\buv\s+(\d+)\.(\d+)\.(\d+)", proc.stdout or "")
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
 
 
 def maybe_reexec(venv_py: Path | None) -> int | None:
@@ -254,6 +275,41 @@ def collect_checks(root: Path, main_root: Path) -> list[Check]:
             Check(MISS, "Python", f"{version_text} < 3.12", "安装 Python 3.12+ 后重建 backend/.venv")
         )
 
+    # 1b. uv（后端依赖锁定在 backend/uv.lock，见 docs/testing.md §六点五）
+    uv_ver = uv_version()
+    uv_text = ".".join(str(part) for part in uv_ver) if uv_ver else ""
+    if uv_ver is None:
+        checks.append(
+            Check(
+                MISS,
+                "uv",
+                "未安装（需要 0.13.13+ 按 backend/uv.lock 装依赖）",
+                "Windows：winget install --id=astral-sh.uv -e，或 powershell -ExecutionPolicy ByPass -c "
+                "\"irm https://astral.sh/uv/install.ps1 | iex\"；macOS：brew install uv；"
+                "Linux：curl -LsSf https://astral.sh/uv/install.sh | sh（装完重开终端，见 docs/deploy-local.md）",
+            )
+        )
+    elif uv_ver < MIN_UV:
+        checks.append(
+            Check(
+                MISS,
+                "uv",
+                f"{uv_text} < 0.13.13",
+                "升级 uv：uv self update（或按 docs/deploy-local.md 重装）",
+            )
+        )
+    elif uv_ver >= MAX_UV:
+        checks.append(
+            Check(
+                MISS,
+                "uv",
+                f"{uv_text} 超出 required-version 上限（>=0.13.13,<0.14）",
+                "装 uv 0.13.13（CI 同版本；或升级 pyproject/CI pin 后重锁）",
+            )
+        )
+    else:
+        checks.append(Check(OK, "uv", f"{uv_text}（backend/uv.lock 锁定）"))
+
     # 2. venv
     local_venv = venv_python(root / "backend")
     main_venv = venv_python(main_root / "backend") if main_root else None
@@ -265,12 +321,18 @@ def collect_checks(root: Path, main_root: Path) -> list[Check]:
                 WARN,
                 "backend/.venv",
                 f"当前 worktree 没有，用主 checkout 的：{main_venv}",
-                "cd backend && uv sync --frozen（可选）",
+                "worktree 不另建 .venv（见 .claude/skills/arena-git/reference/worktree.md）；"
+                "主 checkout 的 venv 落后于 lock 时，在主 checkout 的 backend/ 下跑 uv sync --frozen",
             )
         )
     else:
         checks.append(
-            Check(MISS, "backend/.venv", "不存在", "cd backend && uv sync --frozen")
+            Check(
+                MISS,
+                "backend/.venv",
+                "不存在",
+                "cd backend && uv sync --frozen（需 uv 0.13.13+）",
+            )
         )
 
     # 3. .env
