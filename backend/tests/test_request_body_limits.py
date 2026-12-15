@@ -24,7 +24,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from starlette.formparsers import MultiPartParser
 
 from app.agent.api import routes as agent_routes
