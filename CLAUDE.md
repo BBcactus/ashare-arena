@@ -165,6 +165,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 ## 5. 常用命令
 
 - **一键起前后端**：项目根目录 `.\start-dev.ps1 [-SkipMiddlewareCheck]`（Windows）/ `./start-dev.sh [--skip-middleware-check]`（macOS/Linux，未实测）。会先清掉旧的 8700 进程树再起服务；中间件地址从 `backend/.env` 的 `DATABASE_URL` / `REDIS_URL` 解析；前端依赖缺失时自动 `npm install`
+- 后端依赖：`cd backend && uv sync --frozen`（按 `backend/uv.lock` 装齐运行期 + dev 依赖；uv 0.13.13+，见 `docs/testing.md` §六点五）
 - 后端：`cd backend && source .venv/bin/activate && python run.py`（Windows：`.\.venv\Scripts\activate`）
   - `run.py` 不用 `uvicorn --reload`：它用 watchfiles 盯 `app/`，有改动就 kill 旧 worker 再拉起新的。Windows 上 uvicorn 的 reload 靠给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE/事件流长连接会让它永久卡在「Reloading...」，新 worker 永不启动。
   - ⚠️ 停后端（Windows）**不要用 `Stop-Process -Id`**：reloader + worker 两进程，只杀父会让 worker 变孤儿继续占着 8700，而 netstat 显示的是已死父 PID（「幽灵进程」）。用 `taskkill /F /T /PID <pid>` 或直接跑 `.\start-dev.ps1`

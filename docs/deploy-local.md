@@ -2,7 +2,7 @@
 title: 本地部署（五平台）
 aliases: [Deploy Local, 本地部署, 本地跑起来, Local Quickstart]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/guide, domain/ops]
 code_anchor: [start-dev.ps1, start-dev.sh, backend/run.py, backend/.env.example, backend/scripts/sync_marketdata.py, backend/scripts/bootstrap_history.py, docker/docker-compose.yml]
 ---
@@ -19,6 +19,7 @@ code_anchor: [start-dev.ps1, start-dev.sh, backend/run.py, backend/.env.example,
 
 ```bash
 cd backend
+uv sync --frozen                   # 按 backend/uv.lock 装依赖（首次/拉新后；需 uv 0.13.13+）
 source .venv/bin/activate          # Windows: .\.venv\Scripts\activate
 
 alembic upgrade head                              # 1. 建表（必须在 backend 目录下跑）
@@ -27,6 +28,19 @@ python -m scripts.sync_marketdata --what float-shares   # 3. securities：证券
 python -m scripts.bootstrap_history --dry-run           # 4. 看请求量与耗时（不发真实请求）
 python -m scripts.bootstrap_history --years 3           # 5. 回补个股日线（1–2 小时，可中断）
 ```
+
+**还没装 uv（0.13.13+，<0.14）**：
+
+- Windows：`winget install --id=astral-sh.uv -e`，或 PowerShell `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+- macOS：`brew install uv`
+- Linux：`curl -LsSf https://astral.sh/uv/install.sh | sh`
+
+装完重开终端，`uv --version` 确认（CI 与 lock 生成版本是 0.13.13）。旧 `pip install -e ".[dev]"` 不再装
+pytest/ruff/mypy（dev 依赖在 `[dependency-groups].dev`），统一走 `uv sync --frozen`。已有旧 venv 直接
+`uv sync --frozen` 即可就地拉齐到 lock 版本（会升级/卸载多余包，回滚见 `docs/deployment.md` §四·附）。
+`backend/uv.lock` 必须用默认 PyPI 生成——用 `UV_DEFAULT_INDEX` 等镜像生成的 lock 在 CI
+`uv lock --refresh` 会因 wheel URL 不同产生 diff 报红；`--refresh` 本身每次都要访问索引元数据（CI
+本就需要网络装包）。
 
 **顺序不能换**，跳过第 2、3 步不会报错，只会安静地采空：
 
@@ -59,7 +73,7 @@ python -m scripts.bootstrap_history --years 3           # 5. 回补个股日线�
 
 ### 3.1 Windows + WSL2（已验证）
 
-前置：WSL2 + Ubuntu-24.04、Windows 侧 Python 3.12、Node 22.18+（Ubuntu 24.04 自带 Node 18 不够，装法见 §3.5）；PG16 与角色 `ashare_arena_app`、库 `ashare_arena` 已建好。
+前置：WSL2 + Ubuntu-24.04、Windows 侧 Python 3.12、uv 0.13.13+（后端依赖锁定，见 `docs/testing.md`；没装见 §1 安装命令）、Node 22.18+（Ubuntu 24.04 自带 Node 18 不够，装法见 §3.5）；PG16 与角色 `ashare_arena_app`、库 `ashare_arena` 已建好。
 
 ```powershell
 # 中间件（服务随发行版自启；没起就 start）
@@ -67,9 +81,10 @@ wsl -d Ubuntu-24.04 -u root service postgresql status
 wsl -d Ubuntu-24.04 -u root service postgresql start
 
 # 代码侧：走 §1 的五步
+# 没装 uv：winget install --id=astral-sh.uv -e（或 PowerShell：irm https://astral.sh/uv/install.ps1 | iex），重开终端
 cd backend
-python -m venv .venv; .\.venv\Scripts\activate
-pip install -e ".[dev]"
+uv sync --frozen             # 按 backend/uv.lock 装齐运行期 + dev 依赖
+.\.venv\Scripts\activate
 copy .env.example .env       # DATABASE_URL 里的 CHANGE_ME 换成真实密码
 
 # 起服务：一键
@@ -93,9 +108,10 @@ cd frontend; npm install; npm run dev
 psql -U postgres -c "CREATE ROLE ashare_arena_app LOGIN PASSWORD '<pwd>';"
 psql -U postgres -c "CREATE DATABASE ashare_arena OWNER ashare_arena_app;"
 
+# 没装 uv：winget install --id=astral-sh.uv -e（或 PowerShell：irm https://astral.sh/uv/install.ps1 | iex），重开终端
 cd backend
-python -m venv .venv; .\.venv\Scripts\activate
-pip install -e ".[dev]"
+uv sync --frozen             # 按 backend/uv.lock 装齐运行期 + dev 依赖
+.\.venv\Scripts\activate
 copy .env.example .env       # DATABASE_URL=postgresql+asyncpg://ashare_arena_app:<pwd>@127.0.0.1:5432/ashare_arena
 .\start-dev.ps1
 ```
@@ -114,7 +130,9 @@ $env:REDIS_PASSWORD    = "dev-$(New-Guid)"
 docker compose -f docker/docker-compose.yml up -d
 docker compose -f docker/docker-compose.yml ps      # postgres / redis 应为 healthy
 
+# 没装 uv：winget install --id=astral-sh.uv -e（或 PowerShell：irm https://astral.sh/uv/install.ps1 | iex），重开终端
 cd backend
+uv sync --frozen
 copy .env.example .env
 # 改成 docker 口径（超级用户 postgres / 上面设置的 POSTGRES_PASSWORD / 库 ashare_arena）：
 #   DATABASE_URL=postgresql+asyncpg://postgres:<POSTGRES_PASSWORD>@127.0.0.1:15432/ashare_arena
@@ -129,7 +147,7 @@ copy .env.example .env
 
 ### 3.4 macOS（未验证）
 
-前置：`brew install postgresql@16 python@3.12 node`（Homebrew 的 `node` 是当前稳定版，满足 `>=22.18.0` 要求）。
+前置：`brew install postgresql@16 python@3.12 node uv`（Homebrew 的 `node` 是当前稳定版，满足 `>=22.18.0` 要求）。
 
 ```bash
 brew services start postgresql@16
@@ -138,20 +156,17 @@ psql postgres -c "CREATE ROLE ashare_arena_app LOGIN PASSWORD 'xxx';"
 psql postgres -c "CREATE DATABASE ashare_arena OWNER ashare_arena_app;"
 
 cd backend
-python3.12 -m venv .venv && source .venv/bin/activate
-pip install -e '.[dev]'
+uv sync --frozen && source .venv/bin/activate   # 按 backend/uv.lock 装齐运行期 + dev 依赖
 cp .env.example .env         # DATABASE_URL 里的 CHANGE_ME 换成上面的密码
 cd ..
 ./start-dev.sh               # 或按 §1 手动五步 + python run.py / npm run dev
 ```
 
-坑：`psql` 可能不在 PATH（Apple Silicon 在 `/opt/homebrew/opt/postgresql@16/bin`）；系统自带
-`python3` 是 3.9，必须显式 `python3.12 -m venv`；`.env.example` 里的 `CHANGE_ME` 不换会
-`password authentication failed`。
+坑：`psql` 可能不在 PATH（Apple Silicon 在 `/opt/homebrew/opt/postgresql@16/bin`）；`uv sync --frozen` 按 `backend/.python-version`（3.12）选解释器，找不到时会自动下载；`.env.example` 里的 `CHANGE_ME` 不换会 `password authentication failed`。
 
 ### 3.5 Linux / Debian、Ubuntu（未验证）
 
-前置：`sudo apt install -y postgresql-16 python3.12-venv`（Ubuntu 24.04 自带 Python 3.12）。
+前置：`sudo apt install -y postgresql-16 python3.12`（Ubuntu 24.04 自带 Python 3.12）；uv 0.13.13+ 用官方脚本装：`curl -LsSf https://astral.sh/uv/install.sh | sh`。
 
 **Node 不能走 `apt install nodejs`**：Ubuntu 24.04 仓库里是 Node 18.19，低于要求的
 `>=22.18.0`，也不能跑 `npm test`。用 nvm 装 22（与前端 `frontend/.nvmrc` 一致）：
@@ -171,14 +186,13 @@ sudo -u postgres psql -c "CREATE ROLE ashare_arena_app LOGIN PASSWORD 'xxx';"
 sudo -u postgres psql -c "CREATE DATABASE ashare_arena OWNER ashare_arena_app;"
 
 cd backend
-python3 -m venv .venv && . .venv/bin/activate
-pip install -e '.[dev]'
+uv sync --frozen && . .venv/bin/activate   # 按 backend/uv.lock 装齐运行期 + dev 依赖
 cp .env.example .env
 cd ..
 ./start-dev.sh
 ```
 
-坑：没装 `python3.12-venv` 时 `python3 -m venv` 只报一行 `ensurepip is not available`；
+坑：`uv sync` 自己建 venv，不需要 `python3.12-venv`（只有手动 `python3 -m venv` 才需要，缺它时报一行 `ensurepip is not available`）；
 `pg_hba.conf` 走 `peer` 的发行版上，`psql -U ashare_arena_app` 从 unix socket 连会失败——
 本项目走 TCP（`127.0.0.1:5432`），不受影响，但手工 `psql` 排障时记得加 `-h 127.0.0.1`。
 
@@ -225,6 +239,13 @@ SSE 长连接会让它永久卡在「Reloading...」。停后端用 `taskkill /F
 | `password authentication failed` | `.env` 里的密码与 PG 实际角色不一致 | 改 `.env`；alembic/脚本每次重读，不用重启中间件 |
 | `psql` 能连、`alembic` 连不上 | 连接串写了 `localhost`，解析到 IPv6 `::1`，PG 只监听 IPv4 | 连接串一律写 `127.0.0.1` |
 | `Path doesn't exist: alembic` | 不在 `backend/` 下跑（`script_location` 按 cwd 解析） | `cd backend` 后再跑 |
+| `uv lock --check` 失败（lock 过期） | 改了 `backend/pyproject.toml` 没重锁 | `cd backend && uv lock`（用 0.13.13）后连同 `backend/uv.lock` 一起提交 |
+| `uv: command not found` / PowerShell「无法将“uv”项识别为」 | 没装 uv 或装完没重开终端（PATH 未刷新） | 按 §1 安装（Windows `winget install --id=astral-sh.uv -e` 或 `irm https://astral.sh/uv/install.ps1 \| iex`）；重开终端后 `uv --version` |
+| `ModuleNotFoundError: pytest` / `ruff` | 旧 `pip install -e ".[dev]"` 或旧 venv 没装 dev 组 | `cd backend && uv sync --frozen` |
+| `uv` 报 `required-version` 不满足 | uv 不在 `>=0.13.13,<0.14`（太旧或太新） | 装 uv 0.13.13（CI 同版本）；升级 uv 时同步改 pyproject 与 CI pin 并重锁 |
+| 首次 `uv sync --frozen` 升级了 14 个包 | 旧 venv 落后于 lock（预期行为） | 先 `uv pip freeze --python .venv/bin/python > freeze.bak`，生产先在 staging 验证；回滚见 `docs/deployment.md` §四·附 |
+| 回退 commit 后 venv 仍是新版本 | `revert`/`pip install` 不会降级已装的新版本 | 用 `cd backend && uv sync --frozen` 对齐旧 lock（或 `uv lock --upgrade-package "包==旧版本"` 后 sync）；详见 `docs/deployment.md` §四·附 |
+| 手改过 `backend/uv.lock`（改 URL/hash） | `uv lock --check` 只比 pyproject，不校验 lock 内容 | 不要手改；`cd backend && uv lock --refresh` 还原规范 lock，CI 的 refresh+diff 会拦住 |
 | Redis 不可达的 WARNING | Redis 可选 | 忽略，或 `docker compose ... up -d redis` |
 | `Port 5173 is already in use` | 前端 `strictPort: true` | 关掉上一个 dev server；sh 版会直接提示 |
 | 8700 显示被占但 `Get-Process` 找不到 | `--reload` 孤儿 worker | `taskkill /F /T /PID <pid>`，或直接跑 `start-dev.ps1` |

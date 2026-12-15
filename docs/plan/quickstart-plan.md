@@ -86,8 +86,7 @@ code_anchor: [backend/run.py, start-dev.ps1, docker/docker-compose.yml, backend/
   ```powershell
   wsl -d Ubuntu-24.04 -u root service postgresql status
   cd backend
-  python -m venv .venv; .\.venv\Scripts\activate
-  pip install -e ".[dev]"
+  uv sync --frozen; .\.venv\Scripts\activate   # 按 backend/uv.lock 装依赖（item 154，需 uv 0.13.13+）
   copy .env.example .env         # 改 DATABASE_URL 里的 CHANGE_ME
   alembic upgrade head
   python -m scripts.sync_marketdata --what index          # 先有历史交易日
@@ -135,8 +134,7 @@ code_anchor: [backend/run.py, start-dev.ps1, docker/docker-compose.yml, backend/
   createuser -s ashare_arena_app   # 或 psql -d postgres -c "CREATE ROLE ... LOGIN PASSWORD ..."
   createdb -O ashare_arena_app ashare_arena
   cd backend
-  python3.12 -m venv .venv && source .venv/bin/activate
-  pip install -e ".[dev]"
+  uv sync --frozen && source .venv/bin/activate   # 按 backend/uv.lock 装依赖（需 uv 0.13.13+）
   cp .env.example .env             # 改 DATABASE_URL 密码
   alembic upgrade head
   python -m scripts.sync_marketdata --what index
@@ -160,7 +158,7 @@ code_anchor: [backend/run.py, start-dev.ps1, docker/docker-compose.yml, backend/
 ### F. 纯 Docker（一条命令起全栈）⬜ 未验证，需要新增 Dockerfile
 
 - **现状**：`docker/docker-compose.yml` 只有中间件；仓库无 Dockerfile；数据回补 1–2 小时不适合放容器 entrypoint。
-- **建议方案**（若要）：`docker/backend.Dockerfile`（python:3.12-slim + `pip install -e .`）+ `docker/frontend.Dockerfile`（node:20 + `npm ci && npm run build` + nginx），compose 增加 `backend`（depends_on postgres healthy，command 先 `alembic upgrade head` 再 `python run.py`）与 `frontend`；历史数据用一次性 `docker compose run --rm backend python -m scripts.bootstrap_history --years 3`。
+- **建议方案**（若要）：`docker/backend.Dockerfile`（python:3.12-slim + `uv sync --frozen --no-dev`）+ `docker/frontend.Dockerfile`（node:20 + `npm ci && npm run build` + nginx），compose 增加 `backend`（depends_on postgres healthy，command 先 `alembic upgrade head` 再 `python run.py`）与 `frontend`；历史数据用一次性 `docker compose run --rm backend python -m scripts.bootstrap_history --years 3`。
 - **取舍**：这会新增 3 个文件与一条维护线（镜像构建、node_modules 缓存、Apple Silicon 架构），收益是「朋友不用装 Python/Node」。**推荐先不做**，等 A–E 文档跑顺、有人真的提这个需求再做（见 §6 选项）。
 
 ## 3. 正确的初始化链路（所有平台共用）
@@ -221,7 +219,7 @@ PG16 就绪
 
 - [ ] Windows 原生 PG16（B）从零到 `/health` 成功。
 - [ ] Docker 中间件（C）+ `start-dev.ps1` 跳过检查后的完整链路。
-- [ ] macOS（Apple Silicon）与 Ubuntu 24.04 的 `pip install -e ".[dev]"` 是否全有 wheel、是否需要编译工具。
+- [ ] macOS（Apple Silicon）与 Ubuntu 24.04 的 `uv sync --frozen` 是否全有 wheel、是否需要编译工具。
 - [ ] `sync_marketdata --what float-shares` 首次耗时（东财分页拉全市场）——文档目前没有这个数。
 - [ ] `bootstrap_history --years 3` 在非 Windows 上的中断/续跑行为。
 - [ ] 新建库后 migrations 74 个是否全部通过（CI 已用空库跑过，但本地 `ashare_arena_app` 非 superuser 的权限差异未验证）。

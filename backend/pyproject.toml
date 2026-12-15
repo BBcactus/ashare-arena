@@ -23,7 +23,9 @@ dependencies = [
     "cryptography>=43",
 ]
 
-[project.optional-dependencies]
+# 开发/测试工具放 PEP 735 dependency-groups：uv 默认包含 dev 组，
+# `uv sync --frozen` 一条命令按 uv.lock 装齐运行期 + 开发依赖（见 docs/testing.md）。
+[dependency-groups]
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
@@ -31,8 +33,21 @@ dev = [
     "mypy>=1.13",
 ]
 
+[tool.uv]
+# 依赖锁定用 uv lock 生成 backend/uv.lock（lockfile revision 5，由 uv 0.13.13 生成）。
+# 收紧到 0.14 以下：CI 钉死 0.13.13；升级 uv 时同步改这里、CI pin 并重锁（见 docs/testing.md）。
+required-version = ">=0.13.13,<0.14"
+# 构建依赖（setuptools）不是运行期依赖，不进 [[package]]；用 build constraints 钉死版本并
+# 登记 sha256（写入 uv.lock 的 [manifest] build-constraints），uv 构建 editable 包时按此校验。
+build-constraint-dependencies = [
+    { requirement = "setuptools==84.2.1", hashes = [
+        "sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2",
+        "sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc",
+    ] },
+]
+
 [build-system]
-requires = ["setuptools>=75"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

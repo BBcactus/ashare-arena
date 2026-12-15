@@ -28,6 +28,11 @@ git worktree list
 /d/projects/ashare-arena/backend/.venv/Scripts/python.exe -m pytest ...
 ```
 
+依赖以 `backend/uv.lock` 为准：**不要**在 worktree 里跑 `uv sync --frozen` 另建一份 `.venv`；
+主 checkout 的 venv 落后于 lock 时，在主 checkout 的 `backend/` 下执行 `uv sync --frozen` 对齐。
+`verify.sh` 会 dry-run 对比当前 venv 与 lock，不一致直接 exit 2（worktree 共用主 checkout 的 venv 时
+仅 `ashare-arena` editable 路径差异不算漂移）。
+
 需要 `.env` 时从主 checkout 拷一份（gitignored，别提交）：
 
 ```bash

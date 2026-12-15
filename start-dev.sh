@@ -146,7 +146,7 @@ fi
 #   - 其它非 0 = 迁移真的失败（连接串错 / DDL 报错），照旧停止启动。
 say "[2/5] 执行数据库迁移 (alembic upgrade head)..."
 if [ ! -x "$PY" ]; then
-    warn "  ✗ 找不到 $PY —— 先建 venv：cd backend && python3 -m venv .venv && . .venv/bin/activate && pip install -e '.[dev]'"
+    warn "  ✗ 找不到 $PY —— 先在 backend 下装依赖：cd backend && uv sync --frozen（按 uv.lock 装；需 uv 0.13.13+，没装见 docs/deploy-local.md）"
     warn "    （本脚本只用 venv 里的 python，不会退回系统 python）"
     exit 1
 fi
