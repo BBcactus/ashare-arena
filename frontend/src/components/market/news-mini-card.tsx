@@ -1,7 +1,7 @@
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { ExternalLink } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatTime } from "@/lib/format";

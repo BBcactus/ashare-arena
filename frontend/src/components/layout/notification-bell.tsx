@@ -1,6 +1,6 @@
 import { Bell } from "lucide-react";
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { NotificationRow } from "@/components/notification/notification-row";
 import { ErrorState, EmptyState, TableSkeleton } from "@/components/market/data-state";

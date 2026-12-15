@@ -1,6 +1,6 @@
 import type { AgentId } from "@/lib/identity-ids";
 import { useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router";
 
 import { AgentMemoryGraphPanel } from "@/components/agents/agent-memory-graph";
 import { AgentRecordSheet } from "@/components/agents/agent-record-sheet";

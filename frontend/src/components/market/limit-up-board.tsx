@@ -1,6 +1,6 @@
 import { EmptyState } from "@/components/market/data-state";
 import { useEffect, useRef, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { MousePointerClick } from "lucide-react";
 
 import { Badge, chipSmClass } from "@/components/ui/badge";
