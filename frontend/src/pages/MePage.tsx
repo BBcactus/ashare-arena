@@ -20,6 +20,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ErrorState } from "@/components/market/data-state";
 import { useOverview } from "@/lib/account-queries";
 import { monthOf, monthRange } from "@/lib/calendar-month";
 import { useCalendar } from "@/lib/calendar-queries";
@@ -216,9 +217,11 @@ export function MePage() {
         </CardHeader>
         <CardContent>
           {overview.error ? (
-            <div className="text-sm text-destructive">
-              {(overview.error as Error).message}
-            </div>
+            <ErrorState
+              inline
+              message={(overview.error as Error).message}
+              onRetry={() => void overview.refetch()}
+            />
           ) : (
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
               <Stat

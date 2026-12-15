@@ -312,7 +312,11 @@ function RawEvents({ runId }: { runId: number }) {
         events.isLoading ? (
           <Skeleton className="h-40 w-full" />
         ) : events.isError ? (
-          <p className="text-xs text-destructive">{events.error.message}</p>
+          <ErrorState
+            inline
+            message={events.error.message}
+            onRetry={() => void events.refetch()}
+          />
         ) : (
           <>
             <p className="text-xs text-muted-foreground">
@@ -634,7 +638,17 @@ export function AdminContextSessionPage() {
     );
   }
   const detail = session.data;
-  if (!detail) return null;
+  if (!detail) {
+    return (
+      <div className="space-y-4">
+        <PageHeader
+          title="上下文会话"
+          back={{ to: `/admin/agents/${agentId}?tab=context` }}
+        />
+        <EmptyState message="没有这个会话" />
+      </div>
+    );
+  }
 
   const view = contextSessionRow(detail.session, timeLabel);
   const staticRebuilds = countStaticHashRebuilds(turns);

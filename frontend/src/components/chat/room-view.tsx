@@ -389,6 +389,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
         userId={userId}
         loading={messages.isPending}
         error={messages.isError ? (messages.error as Error).message : null}
+        onRetry={() => void messages.refetch()}
         onReply={(message) =>
           setReplyTo({
             id: message.id,
@@ -500,7 +501,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
                 </div>
               ) : null}
               {setReplyMode.isError ? (
-                <p className="text-xs text-destructive">
+                <p role="alert" className="text-xs text-destructive">
                   {(setReplyMode.error as Error).message}
                 </p>
               ) : null}
@@ -579,7 +580,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
               </div>
             </div>
             {addMembers.isError || removeMember.isError ? (
-              <p className="text-xs text-destructive">
+              <p role="alert" className="text-xs text-destructive">
                 {((addMembers.error ?? removeMember.error) as Error).message}
               </p>
             ) : null}
@@ -625,7 +626,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
             群会从所有人的列表里消失，历史消息保留但不再可见。
           </p>
           {dissolve.isError ? (
-            <p className="text-xs text-destructive">{(dissolve.error as Error).message}</p>
+            <p role="alert" className="text-xs text-destructive">{(dissolve.error as Error).message}</p>
           ) : null}
           <DialogFooter>
             <Button type="button" variant="ghost" onClick={() => setDissolveOpen(false)}>

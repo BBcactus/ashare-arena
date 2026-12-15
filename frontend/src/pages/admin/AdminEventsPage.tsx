@@ -1,7 +1,12 @@
 import { isIdentityId } from "@/lib/identity-ids";
 import type { AgentId } from "@/lib/identity-ids";
+import { identityFilterState } from "@/lib/identity-filter";
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState } from "@/components/market/data-state";
+import {
+  EmptyState,
+  ErrorState,
+  InvalidFilterState,
+} from "@/components/market/data-state";
 import { Fragment, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, RotateCcw, Send, Trash2 } from "lucide-react";
@@ -197,12 +202,13 @@ function EventsTab({
     page_size: pageSize,
   };
 
-  const agentFilterValid = !query.agent || isIdentityId(query.agent);
+  // 非法 UUID 不请求：既不给后端白跑一次 422，也不把参数错误伪装成「没有事件」。
+  const agentFilter = identityFilterState(filters.agent);
   const events = useQuery({
     queryKey: ["admin", "events", query],
     queryFn: () => listAdminEvents(query),
-    enabled: agentFilterValid,
-    placeholderData: agentFilterValid ? (prev) => prev : undefined,
+    enabled: agentFilter !== "invalid",
+    placeholderData: agentFilter !== "invalid" ? (prev) => prev : undefined,
   });
 
   const filtered =
@@ -215,6 +221,10 @@ function EventsTab({
     filters.to !== "";
 
   const items = events.data?.items ?? [];
+  const resetFilters = () => {
+    setFilters(EMPTY_FILTERS);
+    setPage(1);
+  };
 
   return (
     <div className="space-y-3">
@@ -227,15 +237,29 @@ function EventsTab({
           value={filters.severities}
           onChange={(severities) => update({ severities })}
         />
-        <Input
-          className="h-8 w-24"
-          autoCapitalize="none"
-          value={filters.agent}
-          placeholder="Agent UUID"
-          aria-invalid={!agentFilterValid}
-          aria-label="agent id"
-          onChange={(event) => update({ agent: event.target.value })}
-        />
+        <div className="flex flex-col gap-1">
+          <Input
+            className="h-8 w-24"
+            autoCapitalize="none"
+            value={filters.agent}
+            placeholder="Agent UUID"
+            aria-invalid={agentFilter === "invalid"}
+            aria-describedby={
+              agentFilter === "invalid" ? "admin-events-agent-hint" : undefined
+            }
+            aria-label="agent id"
+            onChange={(event) => update({ agent: event.target.value })}
+          />
+          {agentFilter === "invalid" ? (
+            <p
+              id="admin-events-agent-hint"
+              role="alert"
+              className="max-w-48 text-[11px] text-destructive"
+            >
+              请填完整的 Agent UUID，或清空后继续。
+            </p>
+          ) : null}
+        </div>
         <Input
           className="h-8 w-44"
           value={filters.trace_id}
@@ -266,14 +290,7 @@ function EventsTab({
           onChange={(event) => update({ to: event.target.value })}
         />
         {filtered ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              setFilters(EMPTY_FILTERS);
-              setPage(1);
-            }}
-          >
+          <Button size="sm" variant="ghost" onClick={resetFilters}>
             重置
           </Button>
         ) : null}
@@ -291,19 +308,36 @@ function EventsTab({
           </CardTitle>
         </CardHeader>
         <CardContent><div className="-mx-4 -mb-4">
-          {events.isLoading ? (
+          {agentFilter === "invalid" ? (
+            <InvalidFilterState
+              message="筛选条件不合法，已暂停加载"
+              hint="补全或清空 Agent UUID 后会自动继续。"
+            />
+          ) : events.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
             </div>
-          ) : events.error ? (
-            <p className="p-4 text-sm text-destructive">
-              {(events.error as Error).message}
-            </p>
+          ) : events.error && items.length === 0 ? (
+            <ErrorState
+              message={(events.error as Error).message}
+              onRetry={() => void events.refetch()}
+            />
           ) : items.length === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">
-              {filtered ? "这组条件下没有事件" : "事件流还是空的"}
-            </p>
+            <EmptyState
+              message={filtered ? "这组条件下没有事件" : "事件流还是空的"}
+              onClear={filtered ? resetFilters : undefined}
+            />
           ) : (
+            <>
+            {events.error ? (
+              <div className="px-4 pt-3">
+                <ErrorState
+                  inline
+                  message={`刷新失败，下面仍是上次的结果：${(events.error as Error).message}`}
+                  onRetry={() => void events.refetch()}
+                />
+              </div>
+            ) : null}
             <Table>
               <TableHeader>
                 <TableRow>
@@ -375,6 +409,7 @@ function EventsTab({
                 ))}
               </TableBody>
             </Table>
+            </>
           )}
           {events.data ? (
             <div className="px-4 pb-3 pt-1">
@@ -429,10 +464,15 @@ function EventDetail({
   }
   if (detail.error) {
     return (
-      <p className="text-sm text-destructive">{(detail.error as Error).message}</p>
+      <ErrorState
+        message={(detail.error as Error).message}
+        onRetry={() => void detail.refetch()}
+      />
     );
   }
-  if (!detail.data) return null;
+  if (!detail.data) {
+    return <EmptyState message="这条事件没有投递明细" />;
+  }
 
   const { event, rows, summary } = detail.data;
   const handled = rows.filter((row) => row.run || row.receipt);
@@ -1162,10 +1202,15 @@ function SubscriptionDetail({ agentId }: { agentId: AgentId }) {
   }
   if (detail.error) {
     return (
-      <p className="text-sm text-destructive">{(detail.error as Error).message}</p>
+      <ErrorState
+        message={(detail.error as Error).message}
+        onRetry={() => void detail.refetch()}
+      />
     );
   }
-  if (!detail.data) return null;
+  if (!detail.data) {
+    return <EmptyState message="这个 Agent 还没有订阅记录" />;
+  }
 
   const subscription = detail.data;
 

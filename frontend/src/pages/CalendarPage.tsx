@@ -13,6 +13,7 @@ import { OwnerEntryDialog } from "@/components/calendar/owner-entry-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ErrorState } from "@/components/market/data-state";
 import { groupCalendarEntries } from "@/lib/calendar-cards";
 import {
   monthLabel,
@@ -195,9 +196,11 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
               {calendar.isLoading ? (
                 <Skeleton className="h-80 w-full" />
               ) : calendar.error ? (
-                <p className="p-4 text-sm text-destructive">
-                  {(calendar.error as Error).message}
-                </p>
+                <ErrorState
+                  inline
+                  message={(calendar.error as Error).message}
+                  onRetry={() => void calendar.refetch()}
+                />
               ) : (
                 <CalendarMonth
                   month={month}
