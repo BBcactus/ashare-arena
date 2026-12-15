@@ -14,17 +14,21 @@ code_anchor: [frontend/src/components/ui, frontend/src/components/market/data-st
 
 ## 1. 可用的基础组件
 
-`frontend/src/components/ui/` 有 **27 个**组件（`ls frontend/src/components/ui/`，2026-11-27 复核），新代码只能从这里选：
+`frontend/src/components/ui/` 有 **31 个**组件（`ls frontend/src/components/ui/*.tsx | grep -v '\.test\.tsx'`，2026-12-15 复核），新代码只能从这里选：
 
 ```
-alert  avatar  badge  button  card  command  copy-button  dialog
-dropdown-menu  error-boundary  input  label  markdown  pagination
-popover  scroll-area  search-input  segmented-control  separator
-sheet  skeleton  sonner  switch  table  tabs  textarea  tooltip
+alert  avatar  badge  button  card  checkbox  command  copy-button
+data-table  dialog  dropdown-menu  error-boundary  input  label
+markdown  pagination  popover  scroll-area  search-input
+segmented-control  select  separator  sheet  skeleton  sonner
+structured-value  switch  table  tabs  textarea  tooltip
 ```
 
-其中三个不是 shadcn 原件而是本地封装，别去找上游文档：`copy-button.tsx`（复制到剪贴板 + toast）、
-`search-input.tsx`（带清除按钮的搜索框，S6 统一）、`segmented-control.tsx`（分段控件，S6 统一）。
+其中五个不是 shadcn 原件而是本地封装，别去找上游文档：`copy-button.tsx`（复制到剪贴板 + toast）、
+`search-input.tsx`（带清除按钮的搜索框，S6 统一）、`segmented-control.tsx`（分段控件，S6 统一）、
+`select.tsx` / `checkbox.tsx`（原生 `<select>` / `<input type="checkbox">` 的统一外观，W5 新增：
+原生元素自己的标签、键盘和表单语义不动，少量固定选项的表单字段别再各页手写原生控件；
+选项多、要搜索或分组时用 `components/admin/option-picker.tsx`，不要混用两套）。
 
 **Toast / Snackbar 已有**：`components/ui/sonner.tsx` 封装 sonner，`main.tsx:26` 已挂载 `<Toaster />`。当前 3 个使用文件（路径相对 `frontend/src/`，行号指反馈调用，2026-11-27 复核）：
 
@@ -251,8 +255,10 @@ if (!rows.length) return <EmptyState message={hasFilters ? "没有符合条件�
 **规范**：
 
 1. **`DialogTitle` 与触发按钮文案一致**（「新建账户」→ 标题「新建账户」）。现状**已一致**：`AdminAccountsPage.tsx:330`、`AdminAdminsPage.tsx:377`、`AdminContestsPage.tsx:226`、`AdminStrategyPage.tsx:1087,1177`、`AdminUsersPage.tsx:286`、`CapitalPage.tsx:386`、`PlaybooksPage.tsx:199`（编辑 → `:346`）、`RolesPage.tsx:335`、`components/agent-create-dialog.tsx:298`、`components/strategy/create-dialogs.tsx:111,186`。
-2. 提交按钮在**右**，取消在**左**。
+2. 提交按钮在**右**，取消在**左**；取消用 `<DialogClose asChild>` 包 `Button`（或同一个 `setOpen(false)`），Esc / 右上关闭 / 取消三条路等价。提交中禁用取消可以，但不要为「防误关」常态禁用——用户必须能退出。
 3. 提交中要 `disabled` + 改文案（「提交中…」），防重复提交。
+4. 长内容不写死高度：`DialogContent` 与 `SheetContent` 基础类默认 `max-h-[85dvh] overflow-y-auto`（W5），超长表单/详情在弹层内部滚动；确有页面级更小上限时按单页 `className` 覆盖，不改共用底座。
+5. 确认弹窗只用于**不可逆或高影响**动作，标题/描述写清对象与后果；普通保存、筛选、查看不加确认。危险动作的失败结果留在弹窗内（`role="alert"`），不要关掉弹窗吞掉错误。
 
 ### 6.3 弹窗提交按钮文案
 

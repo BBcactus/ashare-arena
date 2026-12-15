@@ -1,7 +1,8 @@
 /**
  * admin 通用的下拉选择器（Popover + Command，带搜索与分组）。
  *
- * 项目没有 `ui/select`，筛选/选取一律用这个，避免各页面各写一套 Popover+Command。
+ * 选项多、需要搜索或分组时用它；少量固定选项的表单字段用 `ui/select`（原生底座），
+ * 不要各页面各写一套 Popover+Command。
  */
 import { useState } from "react";
 import { Check, ChevronsUpDown } from "lucide-react";
