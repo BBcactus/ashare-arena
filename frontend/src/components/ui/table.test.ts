@@ -7,6 +7,12 @@ import { commonRewrites, importTsx } from "../../lib/load-tsx.ts";
 
 const tableModule = new URL("./table.tsx", import.meta.url);
 const utilsModule = new URL("../../lib/utils.ts", import.meta.url);
+const tableScrollModule = new URL("../../lib/table-scroll.ts", import.meta.url);
+
+const tableRewrites = {
+  ...commonRewrites(utilsModule),
+  "@/lib/table-scroll": tableScrollModule.href,
+};
 
 type TableComponent = ComponentType<Record<string, unknown>>;
 type TableExports = {
@@ -26,7 +32,7 @@ function classOf(html: string, tag: string): string {
 
 test("TableHead 默认左对齐，数值列表头保留显式右对齐（I06）", async () => {
   const { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } =
-    await importTsx<TableExports>(tableModule, commonRewrites(utilsModule));
+    await importTsx<TableExports>(tableModule, tableRewrites);
 
   const html = renderToStaticMarkup(
     createElement(
@@ -71,7 +77,7 @@ test("TableHead 默认左对齐，数值列表头保留显式右对齐（I06）"
 test("居中列仍然显式居中，不被默认对齐覆盖", async () => {
   const { Table, TableHeader, TableRow, TableHead } = await importTsx<TableExports>(
     tableModule,
-    commonRewrites(utilsModule),
+    tableRewrites,
   );
   const html = renderToStaticMarkup(
     createElement(

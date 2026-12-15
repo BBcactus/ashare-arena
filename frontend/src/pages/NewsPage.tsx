@@ -1,4 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -382,6 +383,7 @@ export function NewsPage() {
           </Badge>
         }
       />
+      <MarketNav />
       <Card>
         <CardHeaderRow>
           <div className="space-y-1">

@@ -1,6 +1,7 @@
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import {
   RS_BENCHMARKS,
@@ -163,6 +164,7 @@ export function RelativeStrengthPage() {
   return (
     <div className="space-y-3">
       <PageHeader title="相对强度" back={{ to: "/market" }} />
+      <MarketNav />
       <Card>
         <CardHeaderRow>
           <CardTitle className="text-sm">RS 榜</CardTitle>

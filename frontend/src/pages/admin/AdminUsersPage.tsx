@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -272,6 +273,11 @@ export function AdminUsersPage() {
             </div>
           </div>
           <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" disabled={create.isPending}>
+                取消
+              </Button>
+            </DialogClose>
             <Button
               disabled={create.isPending || username.trim().length < 3}
               onClick={() => create.mutate()}
