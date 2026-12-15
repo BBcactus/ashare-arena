@@ -73,48 +73,26 @@ redis:7（队列 wake_queue / 缓存 / 租约）
    shell 元字符（`$`、反引号、`;` 等）与 `..`；非法值在非 dev 启动期拒绝，dev 请求期返回 `400`
    （`public_base.invalid_config`），scheme 统一小写后再使用。
 
-```nginx
-# /etc/nginx/sites-enabled/ashare-arena.conf（最小 TLS 示例；HTTPS/TLS 由 certbot 补：listen 443 ssl + 80 → 443 跳转；证书由 certbot 或你的 CA 签发）
-server {
-    # nginx ≥ 1.25.1：`listen 443 ssl http2;` 里的 http2 已弃用，改用独立的 `http2 on;`
-    listen 443 ssl;
-    http2 on;
-    server_name ashare-arena.cn;
-    ssl_certificate     /etc/letsencrypt/live/ashare-arena.cn/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/ashare-arena.cn/privkey.pem;
-    client_max_body_size 10m;
-    # 不暴露 nginx 版本（默认 Server 头/错误页带版本串）。要连 Server 头一起去掉，
-    # 用 headers-more 模块的 more_clear_headers Server;（nginx 本身没有内置的完全隐藏指令）
-    server_tokens off;
+最小可用的 TLS 反代示例在仓库里：`deploy/nginx.conf`（复制到 `/etc/nginx/sites-enabled/`，
+证书路径按 certbot 实际修改）。口径：
 
-    location / {
-        proxy_pass http://127.0.0.1:8700;
-        proxy_http_version 1.1;
-        # 原样透传 Host：PUBLIC_ALLOWED_HOSTS 未配时用它拼对外地址；不要改写成 127.0.0.1:8700。
-        # `$host` 会剥掉端口；需要保留端口时用 `$http_host`。生产仍建议直接配 PUBLIC_BASE_URL。
-        proxy_set_header Host $host;
-        # 后端据此判断 HTTPS 并下发 HSTS（还要配 TRUST_PROXY_HEADERS=true）
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        # SSE（agent 事件流 / 对话流）不能被 nginx 缓冲，否则 agent 收不到唤醒
-        proxy_buffering off;
-        proxy_read_timeout 3600s;
-    }
-}
+- **只对公网开 443**；80 只做 `return 301 https://$host$request_uri`，不承载 API/安装脚本；
+- `proxy_pass http://127.0.0.1:8700;`，后端只监听回环（见 §二·补·4 systemd 单元）；
+- Host 原样透传（协议/主机相关说明见下）；`X-Forwarded-Proto $scheme` +
+  `X-Forwarded-For $proxy_add_x_forwarded_for` 由本层覆写/追加；
+- SSE（agent 事件流 / 对话流）不能被缓冲：`proxy_buffering off` + `proxy_read_timeout 3600s`；
+- `server_tokens off`；API 响应的安全头由应用层下发，反代不要再重复 `add_header`；
+- 静态前端若由 nginx 托管，其安全头与 CSP 见 §二·补·3，放在静态 `location /` 里，
+  不要放到 server 级（避免与后端响应头重复）。
 
-server {
-    listen 80;
-    server_name ashare-arena.cn;
-    return 301 https://$host$request_uri;
-}
-```
-
-生产后端 `.env` 三行（缺一行就可能拼出 `http://127.0.0.1:8700`，或直接拒绝启动）：
+生产后端 `.env`（缺一项就拒绝启动或拼出错误地址，逐项说明见 §十）：
 
 ```bash
+APP_ENV=prod
 PUBLIC_BASE_URL=https://ashare-arena.cn
 TRUST_PROXY_HEADERS=true
 CORS_ORIGINS=https://ashare-arena.cn
+ADMIN_COOKIE_SECURE=            # 留空 = 由 PUBLIC_BASE_URL=https:// 推导为 Secure
 # 可选：不用 PUBLIC_BASE_URL、只按 Host 白名单推导对外地址时配置（逗号分隔 host 或 host:port）
 # PUBLIC_ALLOWED_HOSTS=ashare-arena.cn,172.16.84.137
 ```
@@ -266,9 +244,29 @@ server {
 > HTTPS/TLS 终止、证书续期与 HSTS 预加载清单的部署要求与安全整改 B 的 TLS
 > 章节保持一致；若 B 的 TLS 配置已包含 `ssl_protocols`/`ssl_ciphers` 等指令，以那份为准，这里只保留安全响应头。
 
+### 二·补·4、进程托管（systemd，非容器）
+
+最小可用单元在 `deploy/systemd/ashare-arena.service`：
+
+- 监听 **`127.0.0.1:8700`**（`--host 127.0.0.1`），对外只经 nginx 的 443；
+- 生产**不要**跑 `backend/run.py`（它是带 watchfiles 的开发热重启器）；`run.py` 已支持
+  `HOST` / `PORT` 环境变量（默认 `0.0.0.0:8700`），只用于本机开发/局域网调试；
+- 直接手敲 uvicorn 也必须带 `--no-server-header`，并按应用层 `TRUST_PROXY_HEADERS` 传
+  `--proxy-headers`（反代，本单元默认）/ `--no-proxy-headers`（直连）；
+- `TimeoutStopSec` 要大于 uvicorn 的 `--timeout-graceful-shutdown`（SSE 长连接收尾）；
+- `.env` 用 `EnvironmentFile` 注入，凭据走 secrets，单元文件里不写明文。
+
+> 目标态是把 collector / matcher / sched / evaluator / watchdog 拆成独立进程（故障隔离，
+> 见 §二/§三）；当前代码把它们跑在 backend 进程内，本单元只托管 backend 单进程，拆分未实现。
+
 ## 三、容器化（docker-compose 扩展）
 
-- `postgres:16` + `redis:7`（已有），加上 `backend` / `collector` / `matcher` / `sched` / `evaluator` / `watchdog` 各一个容器，`frontend` 构建后挂 nginx。
+> **`docker/docker-compose.yml` 只是本机开发中间件，不可当生产部署**：端口只绑 `127.0.0.1`，
+> `POSTGRES_PASSWORD` / `REDIS_PASSWORD` 必须由环境变量提供（无默认值，缺失即启动失败），
+> 并带日志轮转与开发机资源上限。生产用独立数据库/Redis + secrets，后端走 §二·补·4 的
+> systemd + `deploy/nginx.conf`。
+
+- `postgres:16` + `redis:7`（已有），加上 `backend` / `collector` / `matcher` / `sched` / `evaluator` / `watchdog` 各一个容器，`frontend` 构建后挂 nginx（目标态）。
 - 进程独立成容器的好处：采集挂了不影响撮合，撮合挂了不影响调度——**故障隔离**。
 - 健康检查：backend `/health`、各 worker 心跳（租约表心跳时间戳）。
 
@@ -333,3 +331,27 @@ server {
 3. **回测对拍是发布闸门**（目标态，当前 CI 尚未接线），对拍不过禁止部署。
 4. **raw jsonl 和 PG 一起备份**，可重放的根基不能丢。
 5. **密钥只存 hash、secrets 不入库、owner key 轮换**。
+
+## 九、非 dev 启动 fail-closed 清单（`core/auth_config.py`）
+
+`app/main.py` 的 lifespan 在做任何副作用之前先调 `validate_auth_settings(settings)`；只要
+`auth_config_problems()` 返回非空就抛 `InsecureAuthConfig`，进程退出（配置错误要在启动时炸，
+不能等到被利用）。`APP_ENV=dev/test/local` 不受这些门禁约束，只打印告警。
+
+| 配置 | 非 dev 要求 | 不满足时 |
+|---|---|---|
+| `APP_ENV` | 显式设置（`prod` 等），不能留空/空白 | 拒绝启动（漏配不能静默按 dev 跑） |
+| `API_AUTH_REQUIRED` | `true` | 拒绝启动 |
+| `ZT_OWNER_KEY` | 非空且 ≥16 字符 | 拒绝启动 |
+| `USER_JWT_SECRET` | 非出厂默认、≥32 字符 | 拒绝启动 |
+| `USER_REGISTRATION_OPEN` | `false`，或配 `USER_REGISTRATION_INVITE_CODE`（≥8 字符） | 拒绝启动 |
+| `PUBLIC_BASE_URL` / `PUBLIC_ALLOWED_HOSTS` | 至少一项有效（白名单项逐个合法） | 拒绝启动 |
+| `PUBLIC_BASE_URL` | 必须是 `https://`（只配 allowlist 时无此项，启动日志告警「scheme 由请求推导，可能为 http」） | 拒绝启动 |
+| `TRUST_PROXY_HEADERS` / `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT` | 二选一：反代后 `true`；确为直连则前者 `false` + 后者 `true` | 拒绝启动（两者同时 true 也拒绝） |
+| `ADMIN_COOKIE_SECURE` | `true`，或留空且 `PUBLIC_BASE_URL=https://`（自动推导）；显式 `false` 一律拒绝 | 拒绝启动 |
+| `CORS_ORIGINS` | 不含 `*`（逐个列出真实 origin） | 拒绝启动；运行期 `allow_credentials` 也只在无 `*` 时开启 |
+| `ARENA_SERVICE_TOKEN` | 可不配；配了必须 ≥32 字符 | 拒绝启动 |
+
+告警（不阻塞）：`CORS_ORIGINS=*`（dev，凭据自动关闭）、`ADMIN_COOKIE_SECURE=false`（dev）、
+allowlist-only 模式的 http scheme 风险、dev 下默认 JWT secret / 开放注册 / dev 匿名兜底等。
+参数化拒绝/放行用例在 `backend/tests/test_auth_config.py`。

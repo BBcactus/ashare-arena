@@ -22,7 +22,10 @@ from sqlalchemy import text
 
 from app.core.auth_config import (
     InsecureAuthConfig,
+    admin_cookie_secure_effective,
     auth_config_problems,
+    config_warnings,
+    cors_allow_credentials,
     dev_anonymous_fallback_enabled,
     dev_config_warnings,
     validate_auth_settings,
@@ -44,6 +47,12 @@ def _prod_settings(**overrides) -> Settings:
         "user_jwt_secret": "s" * 64,
         "user_registration_open": False,
         "public_base_url": "https://ashare-arena.cn",
+        # 传输层/浏览器侧硬化项：显式钉住强配置，避免被开发机的 .env 污染。
+        "admin_cookie_secure": True,
+        "trust_proxy_headers": True,
+        "trust_proxy_headers_explicit_direct": False,
+        "cors_origins": "https://ashare-arena.cn",
+        "arena_service_token": "",
         # 测试会话的 conftest 把 env flag 打开了；这里显式钉住，避免「强配置」被环境变量污染。
         "dev_anonymous_fallback": False,
     }
@@ -201,13 +210,139 @@ def test_prod_requires_public_base_or_allowed_hosts() -> None:
 
 
 def test_prod_accepts_allowed_hosts_whitelist_without_public_base_url() -> None:
+    # allowlist-only 模式推导不出 https，Secure Cookie 必须显式 true；启动只留一条告警。
+    strong = _prod_settings(
+        public_base_url="", public_allowed_hosts="arena.example.com"
+    )
+    assert auth_config_problems(strong) == []
+    assert any(
+        "PUBLIC_BASE_URL" in warning
+        for warning in validate_auth_settings(strong)
+    )
+
+
+# ------------------------------------- 传输层/浏览器侧硬化（非 dev fail-closed）
+
+
+@pytest.mark.parametrize(
+    ("overrides", "keyword"),
+    [
+        # 显式关闭 Secure Cookie：即使 PUBLIC_BASE_URL=https 也拒绝
+        ({"admin_cookie_secure": False}, "ADMIN_COOKIE_SECURE"),
+        # 留空 + 只有 allowlist（推导不出 https）：拒绝
+        (
+            {
+                "admin_cookie_secure": None,
+                "public_base_url": "",
+                "public_allowed_hosts": "arena.example.com",
+            },
+            "ADMIN_COOKIE_SECURE",
+        ),
+        # 代理信任边界没做决策
+        (
+            {
+                "trust_proxy_headers": False,
+                "trust_proxy_headers_explicit_direct": False,
+            },
+            "TRUST_PROXY_HEADERS",
+        ),
+        # 信任代理头与声明直连互相矛盾
+        (
+            {
+                "trust_proxy_headers": True,
+                "trust_proxy_headers_explicit_direct": True,
+            },
+            "互相矛盾",
+        ),
+        # 对外地址明文
+        ({"public_base_url": "http://arena.example.com"}, "https://"),
+        # CORS 通配
+        ({"cors_origins": "*"}, "CORS_ORIGINS"),
+        ({"cors_origins": "https://a.example.com,*"}, "CORS_ORIGINS"),
+        # 服务间 token 过短
+        ({"arena_service_token": "short-service-token"}, "ARENA_SERVICE_TOKEN"),
+    ],
+)
+def test_prod_rejects_each_hardening_violation(
+    overrides: dict[str, object], keyword: str
+) -> None:
+    problems = auth_config_problems(_prod_settings(**overrides))
+    assert any(keyword in problem for problem in problems), problems
+    with pytest.raises(InsecureAuthConfig):
+        validate_auth_settings(_prod_settings(**overrides))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        # 留空 + https base = 推导 Secure，不要求显式写 true
+        {"admin_cookie_secure": None},
+        # 直连部署显式声明
+        {
+            "trust_proxy_headers": False,
+            "trust_proxy_headers_explicit_direct": True,
+        },
+        # 服务间 token 合法长度
+        {"arena_service_token": "t" * 32},
+        # 不配服务间 token = 关闭该通道，允许
+        {"arena_service_token": ""},
+        # 同域部署可留空 CORS
+        {"cors_origins": ""},
+    ],
+)
+def test_prod_accepts_each_hardening_variant(overrides: dict[str, object]) -> None:
+    assert auth_config_problems(_prod_settings(**overrides)) == []
+
+
+def test_admin_cookie_secure_effective_derives_from_https_base() -> None:
+    assert admin_cookie_secure_effective(
+        _prod_settings(admin_cookie_secure=None)
+    ) is True
+    assert admin_cookie_secure_effective(
+        _prod_settings(admin_cookie_secure=False)
+    ) is False
+    assert admin_cookie_secure_effective(
+        _prod_settings(admin_cookie_secure=True)
+    ) is True
+
+
+def test_admin_cookie_secure_dev_defaults_off_even_with_https_base() -> None:
+    """dev 本地 http://localhost 登录：留空不能推导出 Secure，否则登录态发不出去。"""
+    dev = Settings(app_env="dev", public_base_url="https://ashare-arena.cn")
+    assert dev.admin_cookie_secure is None
+    assert admin_cookie_secure_effective(dev) is False
+
+
+def test_blank_admin_cookie_secure_means_derive_not_false() -> None:
+    assert Settings(admin_cookie_secure="").admin_cookie_secure is None
+    assert Settings(admin_cookie_secure="  ").admin_cookie_secure is None
+    assert Settings(admin_cookie_secure="true").admin_cookie_secure is True
+    assert Settings(admin_cookie_secure="false").admin_cookie_secure is False
+
+
+def test_cors_credentials_disabled_with_wildcard() -> None:
+    assert cors_allow_credentials(["*"]) is False
+    assert cors_allow_credentials(["https://a.example.com", "*"]) is False
+    assert cors_allow_credentials(["https://a.example.com"]) is True
+    assert cors_allow_credentials([]) is True
+
+
+def test_dev_cors_wildcard_warns_but_does_not_block() -> None:
+    dev = Settings(app_env="dev", cors_origins="*")
+    assert auth_config_problems(dev) == []
+    assert any("CORS_ORIGINS" in warning for warning in config_warnings(dev))
+    assert cors_allow_credentials(dev.cors_origin_list) is False
+
+
+def test_blank_explicit_direct_flag_parses_as_false() -> None:
     assert (
-        auth_config_problems(
-            _prod_settings(
-                public_base_url="", public_allowed_hosts="arena.example.com"
-            )
-        )
-        == []
+        Settings(trust_proxy_headers_explicit_direct="").trust_proxy_headers_explicit_direct
+        is False
+    )
+    assert (
+        Settings(trust_proxy_headers_explicit_direct="yes").trust_proxy_headers_explicit_direct
+        is True
     )
 
 

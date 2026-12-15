@@ -7,6 +7,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 
+from app.core.auth_config import admin_cookie_secure_effective
 from app.core.config import settings
 from app.identity.api.admin_deps import AdminDep, admin_auth_policy, require_csrf
 from app.identity.application.admin_auth import (
@@ -108,7 +109,8 @@ def _set_session_cookie(response: Response, token: str) -> None:
         value=token,
         max_age=int(settings.admin_session_hours * 3600),
         httponly=True,
-        secure=settings.admin_cookie_secure,
+        # 非 dev 留空时由 PUBLIC_BASE_URL=https:// 推导；显式 false 非 dev 启动期已拒绝
+        secure=admin_cookie_secure_effective(settings),
         samesite="strict",
         path=COOKIE_PATH,
     )

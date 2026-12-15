@@ -532,7 +532,7 @@ def test_run_launcher_disables_uvicorn_server_header() -> None:
     assert run_launcher.uvicorn_proxy_header_args(False) == ["--no-proxy-headers"]
     assert run_launcher.uvicorn_proxy_header_args(True) == ["--proxy-headers"]
     for arg in run_launcher.uvicorn_proxy_header_args(
-        run_launcher._trust_proxy_headers()
+        run_launcher._settings().trust_proxy_headers
     ):
         assert arg in run_launcher.CMD
 

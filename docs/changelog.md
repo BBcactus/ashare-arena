@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：生产硬化——非 dev 启动 fail-closed + dev 中间件/部署示例（2026-12-15）
+
+- **范围**：`backend/app/core/auth_config.py`（新增传输层/浏览器侧门禁 + 告警）、`backend/app/core/config.py`（`ADMIN_COOKIE_SECURE` 改 `bool | None`、新增 `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT`）、`backend/app/main.py`（CORS credentials 不再无条件 true）、`backend/app/identity/api/admin_routes.py`（Cookie Secure 生效值）、`backend/run.py`（`HOST`/`PORT` 可配）、`docker/docker-compose.yml`、新增 `deploy/systemd/ashare-arena.service` 与 `deploy/nginx.conf`；文档 `.env.example` / `deployment.md` / `security.md` / `deploy-local.md` / `admin-console.md` 同步。
+- **为什么**：非 dev 环境此前只校验鉴权类配置（API_AUTH_REQUIRED / JWT secret / owner key / 注册 / 对外地址），传输与浏览器信任边界仍靠默认值：反向代理后忘开 `TRUST_PROXY_HEADERS` 会让所有来源 IP 塌缩成代理一个桶（IP 限流互相锁定、审计失真），但服务照起；`ADMIN_COOKIE_SECURE` 默认 false 在 HTTPS 部署下照样发明文 Cookie；`PUBLIC_BASE_URL` 允许 http 会把安装脚本/运行包放进明文信道；`CORS_ORIGINS=*` 与 `allow_credentials=True` 并存；compose 用 `postgres/postgres` 默认密码并监听 `0.0.0.0`。这些配置错误都应在启动时炸，而不是等被利用。
+- **改法**（每项不满足即 `InsecureAuthConfig`，进程退出）：① `ADMIN_COOKIE_SECURE` 非 dev 必须 true 或留空并由 `PUBLIC_BASE_URL=https://` 推导，显式 false 一律拒绝；② `TRUST_PROXY_HEADERS` 与新增 `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT` 二选一（同时 true 也拒绝），不允许两种状态都没决策；③ 非 dev `PUBLIC_BASE_URL` 必须 `https://`（allowlist-only 无 scheme 配置时启动日志告警）；④ 非 dev `CORS_ORIGINS` 禁止 `*`，运行期 `CORSMiddleware` 按 `cors_allow_credentials()` 只在该值不含 `*` 时开 `allow_credentials`；⑤ 配了 `ARENA_SERVICE_TOKEN` 必须 ≥32 字符。dev 仍放行这些形态，只打印告警。compose：PG/Redis 端口改绑 `127.0.0.1`，`POSTGRES_PASSWORD` / `REDIS_PASSWORD` 必须来自 env（无默认、缺失即 `up` 失败），Redis `--requirepass`，`restart: unless-stopped` + json-file 日志轮转 + `mem_limit`/`cpus`；文件头明确「仅本机开发，不可当生产部署」。run.py 从 `HOST`/`PORT` 取监听地址（默认 `0.0.0.0:8700` 不变）；systemd 单元用 `uvicorn app.main:app --host 127.0.0.1 --port 8700 --proxy-headers --no-server-header`，nginx 只开 443 + 80 跳转 + HSTS/SSE 反代。
+- **验证**：`ruff check app tests run.py` 全过；`pytest tests/test_auth_config.py -k "not anonymous and not agent_fallback"` 60 passed（含新增参数化「每组坏配置拒绝启动 / 好配置 0 problems」8 组坏 + 6 组好、Secure Cookie 推导、CORS credentials 5 例、空值解析）；`pytest tests/test_dev_runner.py` 4 passed / 2 Windows-only skip（含 HOST/PORT 与代理头一致）；`docker compose config` 有 env 时 exit 0、缺 env 时 exit 1 并报 required variable；`python scripts/check_docs.py` 0 error 0 warning；mypy 逐行对比基线（见下）。
+- **未做/后续**：多进程拆分（collector/matcher/sched/evaluator/watchdog 独立进程）仍是目标态，systemd 示例只托管 backend 单进程；全量 pytest 未在本片重跑（只跑定向用例）。
+
 ### ✅ 已落地：Admin 赛事取消/结算确认绑定目标（审计 I02，2026-12-15）
 
 - **范围**：只改 `frontend/src/pages/admin/AdminContestsPage.tsx`，新增同域纯逻辑 `frontend/src/lib/admin-contest-actions.ts` 与行为回归 `frontend/src/lib/admin-contest-actions.test.ts`；不动后端、赛事规则、权限与共享组件。

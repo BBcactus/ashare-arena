@@ -4,7 +4,7 @@ aliases: [Security, 安全]
 status: stable
 updated: 2026-12-15
 tags: [doc/reference, domain/shared, domain/security]
-code_anchor: [backend/app/shared/security]
+code_anchor: [backend/app/shared/security, backend/app/core/auth_config.py]
 ---
 
 # 安全细则
@@ -192,3 +192,13 @@ code_anchor: [backend/app/shared/security]
 - **运维触发 / 风控只读操作**：`GET /api/v1/system/schedule`、`POST /api/v1/system/schedule/run`、`POST /api/v1/system/pulse`、`POST /api/v1/system/expire-plans`、`POST /api/v1/trading/roll-t1` 已挂 `OwnerOrServiceDep`，OpenAPI 声明为 `OwnerKey` / `ServiceToken`；`GET /api/v1/risk/kill-switch|protection` 已挂 `AgentIdentityDep`，声明为 `AgentApiKey` / `AgentBearer` / `UserJwt`；均不在公开白名单。`POST /api/v1/analysis/screen/query|explain` 仍公开只读（`security: []`）。
 - **dev 匿名兜底（安全整改 A）**：只有 `APP_ENV=dev/test/local`、`DEV_ANONYMOUS_FALLBACK=true`、`API_AUTH_REQUIRED=false` 三者同时满足时，`require_agent` 才允许匿名回落到默认在册 agent；默认关闭。非 dev 启动校验强制 `API_AUTH_REQUIRED=true` 且拒绝误开该 flag（`core/auth_config.py`），不影响上述生产语义。
 - MCP 的 `/mcp`、`/mcp/account` 是独立 ASGI 挂载（不在 OpenAPI 里），鉴权在传输层由 `McpAuthMiddleware` 处理。
+
+## 十二、非 dev 启动的传输层/浏览器侧门禁（生产硬化）
+
+除 §十一 的应用层安全头外，启动期（`core/auth_config.py::validate_auth_settings`，在任何副作用之前）还把「传输与浏览器信任边界」纳入 fail-closed。完整清单与每项拒绝行为见 `deployment.md` §九，这里只记安全理由：
+
+- **`ADMIN_COOKIE_SECURE`**：管理后台会话 Cookie 必须 `Secure`。留空时由 `PUBLIC_BASE_URL=https://` 推导；**显式 false 在非 dev 直接拒绝启动**——否则 HTTPS 站点也会把管理员会话放进可被明文回放的 Cookie。
+- **`TRUST_PROXY_HEADERS` 必须显式决策**：反代后置 `true`；确为直连（不经任何代理）置 `false` **并** `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true` 声明。两者都不配、或同时为 true（自相矛盾）都拒绝启动。原因：来源 IP 是所有 IP 维度限流（登录/注册/配对码/管理后台）与审计 `client_ip` 的输入；不决策就会静默塌缩成代理一个桶，限流互相锁定、审计失去追责价值。
+- **`PUBLIC_BASE_URL` 必须 `https://`**：它被原样渲染进 `install.sh` / 运行包 / MCP 模板，http 等于把安装脚本与后续 token 放进明文信道。只配 `PUBLIC_ALLOWED_HOSTS` 的 allowlist-only 模式没有 scheme 配置，启动日志告警（协议由请求/代理头决定，可能拼出 http），不静默视为安全。
+- **`CORS_ORIGINS` 禁止 `*`**：`Access-Control-Allow-Origin: *` 与 `allow_credentials=True` 互斥（浏览器拒绝），放行则等于任意站点可带管理员 Cookie 跨域调用。非 dev 启动期拒绝；运行期 `CORSMiddleware` 也按 `cors_allow_credentials()` 在含 `*` 时关闭 credentials（dev 允许 `*` 调试但自动关闭凭据，并打印告警）。
+- **`ARENA_SERVICE_TOKEN` 长度 ≥32**：它等同于内部服务身份（可发布事件 / 读唤醒队列），弱 token 可被暴力猜中；不配置即关闭该通道，配置了就必须是 `openssl rand -hex 32` 级别的随机串。

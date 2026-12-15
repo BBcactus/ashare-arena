@@ -126,8 +126,14 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     rate_limit_per_min: int = 120
     # 审计 client_ip 是否信 `X-Forwarded-For`：默认**不信**——这个头谁都能自带，
-    # 信了等于允许伪造 IP；只有确实跑在 nginx/SLB 后面（由它覆写该头）才置 True
+    # 信了等于允许伪造 IP；只有确实跑在 nginx/SLB 后面（由它覆写该头）才置 True。
+    # 非 dev 环境二选一（`core/auth_config.py` 启动期强制）：代理后置 True，
+    # 确为直连（不经任何代理）置本项 False + 下一项 True 显式声明；两者都不配拒绝启动，
+    # 避免所有请求来源 IP 静默塌缩成代理一个桶（IP 限流/审计失真）。
     trust_proxy_headers: bool = False
+    #: 显式声明「本服务直连公网/局域网，前面没有任何反代」：只有这种部署才允许
+    #: `TRUST_PROXY_HEADERS=false` 在非 dev 启动（不与上一项同时为 True）。
+    trust_proxy_headers_explicit_direct: bool = False
     #: 接口文档（/docs、/redoc、/openapi.json）开关（安全整改 D：VULN-08）。
     #: None = 按 APP_ENV 默认：dev/test/local 开，非 dev 关（404）。非 dev 即使显式
     #: 置 True 也是匿名公开，部署方必须在反代/网络层加访问限制（docs/security.md）。
@@ -401,7 +407,10 @@ class Settings(BaseSettings):
 
     # 管理后台（identity 领域扩展，docs/admin-console.md §1）
     admin_cookie_name: str = "admin_session"
-    admin_cookie_secure: bool = False  # 生产 HTTPS 环境置 True
+    #: 管理后台会话 Cookie 的 Secure 标记。`None`（留空）= 非 dev 由
+    #: `PUBLIC_BASE_URL=https://` 推导；显式 true = 强制；非 dev 显式 false 会在
+    #: 启动期被 `core/auth_config.py` 拒绝（HTTPS 部署不允许明文 Cookie）。
+    admin_cookie_secure: bool | None = None
     admin_session_hours: float = 8.0
     admin_idle_minutes: float = 30.0
     admin_login_max_attempts: int = Field(default=5, ge=1)
@@ -441,7 +450,7 @@ class Settings(BaseSettings):
         """`auth_throttle` 的 IP HMAC 密钥：专用值优先，留空用 JWT secret。"""
         return self.auth_throttle_ip_hash_secret or self.user_jwt_secret
 
-    @field_validator("dev_anonymous_fallback", mode="before")
+    @field_validator("dev_anonymous_fallback", "trust_proxy_headers_explicit_direct", mode="before")
     @classmethod
     def _parse_optional_bool(cls, value: object) -> object:
         """`.env` 里留空键（`DEV_ANONYMOUS_FALLBACK=`）按 false，不让进程起不来。
@@ -459,6 +468,14 @@ class Settings(BaseSettings):
                 return True
             if raw in {"0", "false", "no", "off"}:
                 return False
+        return value
+
+    @field_validator("admin_cookie_secure", mode="before")
+    @classmethod
+    def _blank_admin_cookie_secure_as_none(cls, value: object) -> object:
+        """`ADMIN_COOKIE_SECURE=` 留空按 None（由 PUBLIC_BASE_URL 推导），不是 false。"""
+        if isinstance(value, str) and not value.strip():
+            return None
         return value
 
     @field_validator("zt_owner_key", mode="after")

@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from app.core.config import Settings
+
 RUN_PY = Path(__file__).resolve().parents[1] / "run.py"
 
 MINIMAL_APP = '''
@@ -71,6 +73,34 @@ def _wait_listening(port: int, timeout: float = 30.0) -> None:
                 return
         time.sleep(0.1)
     raise AssertionError(f"uvicorn 没在 {timeout}s 内监听 {port}")
+
+
+def test_uvicorn_args_follow_host_and_port_env(monkeypatch) -> None:
+    """生产/局域网调试靠 HOST/PORT 换监听地址，默认仍是 0.0.0.0:8700。"""
+    monkeypatch.setenv("HOST", "127.0.0.1")
+    monkeypatch.setenv("PORT", "9188")
+    args = run.uvicorn_args(Settings())
+    assert args[args.index("--host") + 1] == "127.0.0.1"
+    assert args[args.index("--port") + 1] == "9188"
+
+
+def test_uvicorn_args_keep_dev_defaults_without_env(monkeypatch) -> None:
+    monkeypatch.delenv("HOST", raising=False)
+    monkeypatch.delenv("PORT", raising=False)
+    args = run.uvicorn_args(Settings(_env_file=None, host="0.0.0.0", port=8700))
+    assert args[args.index("--host") + 1] == "0.0.0.0"
+    assert args[args.index("--port") + 1] == "8700"
+
+
+def test_uvicorn_args_align_proxy_headers_with_trust_switch() -> None:
+    """uvicorn 代理头层与应用层 TRUST_PROXY_HEADERS 必须一致（评审 P2-1）。"""
+    plain = run.uvicorn_args(Settings(trust_proxy_headers=False, _env_file=None))
+    assert "--no-proxy-headers" in plain
+    assert "--proxy-headers" not in plain
+    assert "--no-server-header" in plain
+    trusted = run.uvicorn_args(Settings(trust_proxy_headers=True, _env_file=None))
+    assert "--proxy-headers" in trusted
+    assert "--no-proxy-headers" not in trusted
 
 
 def test_stop_worker_on_exited_process_is_noop() -> None:

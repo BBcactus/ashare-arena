@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from app.core.config import Settings
 from app.shared.kernel.public_url import public_base_url_problem, split_allowed_hosts
 
@@ -28,6 +30,8 @@ DEFAULT_USER_JWT_SECRET = "dev-only-insecure-secret-change-me"
 MIN_USER_JWT_SECRET_LENGTH = 32
 MIN_OWNER_KEY_LENGTH = 16
 MIN_INVITE_CODE_LENGTH = 8
+#: 服务间 token（`ARENA_SERVICE_TOKEN`）最短长度：32 字符随机串（128 bit）。
+MIN_SERVICE_TOKEN_LENGTH = 32
 
 
 class InsecureAuthConfig(RuntimeError):
@@ -45,6 +49,41 @@ def dev_anonymous_fallback_enabled(settings: Settings) -> bool:
         and settings.dev_anonymous_fallback
         and not settings.api_auth_required
     )
+
+
+def _public_base_is_https(settings: Settings) -> bool:
+    base = (settings.public_base_url or "").strip()
+    if not base:
+        return False
+    try:
+        return urlsplit(base).scheme.lower() == "https"
+    except ValueError:  # 畸形 URL 由 public_base_url_problem 单独报，这里只当「不是 https」
+        return False
+
+
+def admin_cookie_secure_effective(settings: Settings) -> bool:
+    """管理后台会话 Cookie 的 Secure 生效值（`admin_routes` 下发 Cookie 时用）。
+
+    - 显式 true / false：照配置；
+    - `None`（留空）：非 dev 由 `PUBLIC_BASE_URL=https://` 推导；dev 保持 false，
+      本地 http://localhost 登录才能用。非 dev 推导不出时启动期已拒绝（见
+      `auth_config_problems`），运行期不会走到「HTTPS 站点发明文 Cookie」。
+    """
+    if settings.admin_cookie_secure is not None:
+        return settings.admin_cookie_secure
+    if is_dev_env(settings.app_env):
+        return False
+    return _public_base_is_https(settings)
+
+
+def cors_allow_credentials(origins: list[str]) -> bool:
+    """CORS 是否允许浏览器携带凭据：`*` 与 `allow_credentials=True` 互斥。
+
+    浏览器会直接拒绝「`Access-Control-Allow-Origin: *` + 凭据」的响应；更糟的是
+    如果放行它，任意站点都能带着管理员 Cookie 跨域调用（CSRF/数据外泄）。
+    非 dev 环境含 `*` 会在启动期被拒绝；这里保证运行期也不会拼出非法组合。
+    """
+    return "*" not in origins
 
 
 def auth_config_problems(settings: Settings) -> list[str]:
@@ -123,6 +162,57 @@ def auth_config_problems(settings: Settings) -> list[str]:
         base_problem = public_base_url_problem(settings.public_base_url or "")
         if base_problem:
             problems.append(base_problem)
+        elif not _public_base_is_https(settings):
+            # 生产安装链路（install.sh / 运行包 / MCP 模板）里的地址全部取自这里，
+            # http 会让脚本和 token 走明文信道。allowlist-only 模式没有此项，只告警。
+            problems.append(
+                f"APP_ENV={env} 但 PUBLIC_BASE_URL 不是 https://：分发的安装脚本与 MCP 地址"
+                "会走明文信道；改为 https://（反代 TLS 终止也配 https:// 的对外地址）"
+            )
+    problems.extend(_transport_problems(settings, env))
+    return problems
+
+
+def _transport_problems(settings: Settings, env: str) -> list[str]:
+    """传输层/浏览器侧硬化：CORS、代理信任、Secure Cookie、服务间 token。"""
+    problems: list[str] = []
+    if "*" in settings.cors_origin_list:
+        problems.append(
+            f"APP_ENV={env} 但 CORS_ORIGINS 含通配 *：与 allow_credentials=True 组合时"
+            "浏览器会拒绝，且等于放任意站点带管理员 Cookie 跨域调用；非 dev 必须逐个列出"
+            " origin（如 https://ashare-arena.cn）"
+        )
+    if settings.trust_proxy_headers and settings.trust_proxy_headers_explicit_direct:
+        problems.append(
+            f"APP_ENV={env} 但 TRUST_PROXY_HEADERS=true 与 "
+            "TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true 同时开启：「信任代理头」与「声明直连」"
+            "互相矛盾，必须只保留一个"
+        )
+    elif not settings.trust_proxy_headers and not settings.trust_proxy_headers_explicit_direct:
+        problems.append(
+            f"APP_ENV={env} 但 TRUST_PROXY_HEADERS=false 且未显式声明直连：反向代理后所有请求的"
+            "来源 IP 会塌缩成代理地址（IP 限流共用一个桶、审计 client_ip 失真）；"
+            "在 nginx/SLB 后设 TRUST_PROXY_HEADERS=true，确为直连才设 "
+            "TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true"
+        )
+    cookie = settings.admin_cookie_secure
+    if cookie is False:
+        problems.append(
+            f"APP_ENV={env} 但 ADMIN_COOKIE_SECURE 显式 false：管理后台会话 Cookie 在 HTTPS "
+            "下也允许明文传输；改为 true，或留空由 PUBLIC_BASE_URL=https:// 推导"
+        )
+    elif cookie is None and not _public_base_is_https(settings):
+        problems.append(
+            f"APP_ENV={env} 且 ADMIN_COOKIE_SECURE 未设置、PUBLIC_BASE_URL 不是 https://："
+            "无法推导 Secure Cookie；请显式设 ADMIN_COOKIE_SECURE=true，或配置 https:// 的 "
+            "PUBLIC_BASE_URL"
+        )
+    service_token = (settings.arena_service_token or "").strip()
+    if service_token and len(service_token) < MIN_SERVICE_TOKEN_LENGTH:
+        problems.append(
+            f"ARENA_SERVICE_TOKEN 过短（< {MIN_SERVICE_TOKEN_LENGTH} 字符）：服务间 token 可被"
+            "暴力猜中；用 openssl rand -hex 32 生成，不用就留空（服务通道关闭）"
+        )
     return problems
 
 
@@ -153,14 +243,43 @@ def dev_config_warnings(settings: Settings) -> list[str]:
             "USER_REGISTRATION_OPEN=true 且未配置邀请码：自助注册仅限本地开发"
             "（非 dev 环境会拒绝启动）"
         )
+    if "*" in settings.cors_origin_list:
+        warnings.append(
+            "CORS_ORIGINS 含 *：allow_credentials 已自动关闭（浏览器不允许 `*` 与凭据同用）；"
+            "需要跨域携带登录态时请列出具体 origin（非 dev 环境拒绝 *）"
+        )
+    if settings.admin_cookie_secure is False:
+        warnings.append("ADMIN_COOKIE_SECURE=false：仅限本地 http 开发；HTTPS 部署必须为 Secure")
     return warnings
 
 
+def non_dev_config_warnings(settings: Settings) -> list[str]:
+    """非 dev 环境放行但要留痕的配置（启动日志打印）。"""
+    if is_dev_env(settings.app_env):
+        return []
+    base = (settings.public_base_url or "").strip()
+    valid_hosts, _ = split_allowed_hosts(settings.public_allowed_hosts or "")
+    if not base and valid_hosts:
+        return [
+            (
+                "只配置了 PUBLIC_ALLOWED_HOSTS、没有 PUBLIC_BASE_URL：对外地址的 scheme 由请求/代理头"
+                "决定，可能拼出 http://；生产安装链路要求 https，建议同时配置 https:// 的 "
+                "PUBLIC_BASE_URL（allowlist-only 模式仅告警、不拒绝启动）"
+            )
+        ]
+    return []
+
+
+def config_warnings(settings: Settings) -> list[str]:
+    """启动日志里的配置告警（dev / 非 dev 都可能有，均不阻塞启动）。"""
+    return [*dev_config_warnings(settings), *non_dev_config_warnings(settings)]
+
+
 def validate_auth_settings(settings: Settings) -> list[str]:
-    """启动期入口：非 dev 弱配置抛 `InsecureAuthConfig`，否则返回 dev 警告清单。"""
+    """启动期入口：非 dev 弱配置抛 `InsecureAuthConfig`，否则返回告警清单。"""
     problems = auth_config_problems(settings)
     if problems:
         raise InsecureAuthConfig(
             "鉴权配置不安全，拒绝启动（生产请显式配置）：\n- " + "\n- ".join(problems)
         )
-    return dev_config_warnings(settings)
+    return config_warnings(settings)

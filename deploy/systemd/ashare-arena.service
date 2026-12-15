@@ -1,0 +1,50 @@
+# ashare-arena 后端（FastAPI + MCP）systemd 单元——最小可用示例。
+#
+# 用法（生产，配合 deploy/nginx.conf）：
+#   useradd --system --home /srv/ashare-arena --shell /usr/sbin/nologin ashare-arena
+#   chown -R ashare-arena:ashare-arena /srv/ashare-arena
+#   cp deploy/systemd/ashare-arena.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now ashare-arena
+#
+# 关键口径：
+#   - 只监听 127.0.0.1：对外入口是 nginx 的 443（见 deploy/nginx.conf），后端不直接暴露；
+#   - 不要用 backend/run.py（它是带 watchfiles 的开发热重启器）；
+#   - `.env` 由部署方维护（密钥走 secrets 注入），本单元不写任何明文凭据；
+#   - APP_ENV=prod 等非 dev 配置不满足时，进程会在 lifespan 最前面抛 InsecureAuthConfig
+#     并退出——systemd 按 Restart=on-failure 重试也无用，先看 journalctl 修配置。
+#
+# 手敲 uvicorn（不经本单元）时同样必须带 --host 127.0.0.1、--no-server-header，
+# 以及和应用层 TRUST_PROXY_HEADERS 一致的 --proxy-headers / --no-proxy-headers。
+[Unit]
+Description=ashare-arena backend (FastAPI + MCP)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ashare-arena
+Group=ashare-arena
+WorkingDirectory=/srv/ashare-arena/backend
+EnvironmentFile=/srv/ashare-arena/backend/.env
+# TRUST_PROXY_HEADERS=true 的 nginx 反代部署 → --proxy-headers；
+# 若确为直连部署（TRUST_PROXY_HEADERS=false + TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true），
+# 改成 --no-proxy-headers（并自行在前面加 TLS 终止层）。
+ExecStart=/srv/ashare-arena/backend/.venv/bin/python -m uvicorn app.main:app \
+    --host 127.0.0.1 --port 8700 \
+    --proxy-headers --no-server-header \
+    --timeout-graceful-shutdown 30
+# SSE / 事件流长连接需要时间收尾；大于 uvicorn 的 30s 优雅关闭上限
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+
+# 基础收敛：不升权、私有 /tmp、不给 HOME 写权限（数据目录仍可写）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=-/srv/ashare-arena/backend/data -/srv/ashare-arena/backend/var
+
+[Install]
+WantedBy=multi-user.target

@@ -108,20 +108,24 @@ copy .env.example .env       # DATABASE_URL=postgresql+asyncpg://ashare_arena_ap
 前置：Docker Desktop（WSL2 后端即可）。
 
 ```powershell
+# compose 不再提供默认密码：两个 env 都必须先设（缺失时 up 直接报错退出）
+$env:POSTGRES_PASSWORD = "dev-$(New-Guid)"   # 本机开发随机密码；别提交进仓库
+$env:REDIS_PASSWORD    = "dev-$(New-Guid)"
 docker compose -f docker/docker-compose.yml up -d
-docker compose -f docker/docker-compose.yml ps      # postgres 应为 healthy
+docker compose -f docker/docker-compose.yml ps      # postgres / redis 应为 healthy
 
 cd backend
 copy .env.example .env
-# 改成 docker 口径（compose 默认超级用户 postgres / 密码 postgres / 库 ashare_arena）：
-#   DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:15432/ashare_arena
-# Redis 若要一起用：REDIS_URL=redis://127.0.0.1:16379/0
+# 改成 docker 口径（超级用户 postgres / 上面设置的 POSTGRES_PASSWORD / 库 ashare_arena）：
+#   DATABASE_URL=postgresql+asyncpg://postgres:<POSTGRES_PASSWORD>@127.0.0.1:15432/ashare_arena
+# Redis 若要一起用：REDIS_URL=redis://default:<REDIS_PASSWORD>@127.0.0.1:16379/0
 .\start-dev.ps1
 ```
 
 宿主端口 `15432`（PG）/ `16379`（Redis）是为了避开 WSL 里的 5432/6379；端口被占时用
 `$env:POSTGRES_PORT=25432` 之类覆盖 compose 的 `POSTGRES_PORT` / `REDIS_PORT`，同时改 `.env`。
-`docker` 目录里的 redis 服务**保留**（目标态要用），当前代码不连，`up -d` 起了也无害。
+宿主端口**只绑 `127.0.0.1`**（局域网其他机器连不上，这是有意的）。`docker` 目录里的 redis 服务
+**保留**（目标态要用），当前代码不连，`up -d` 起了也无害。**这套 compose 仅本机开发，不可当生产部署**。
 
 ### 3.4 macOS（未验证）
 

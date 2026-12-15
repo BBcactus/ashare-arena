@@ -50,31 +50,40 @@ def uvicorn_proxy_header_args(trust_proxy_headers: bool) -> list[str]:
     return ["--no-proxy-headers"]
 
 
-def _trust_proxy_headers() -> bool:
+def _settings() -> Settings:
+    """读 `backend/.env` + 环境变量的配置（与 app 启动用的是同一套字段）。"""
     env_file = ROOT / ".env"
-    config = Settings(_env_file=str(env_file) if env_file.exists() else None)
-    return bool(config.trust_proxy_headers)
+    return Settings(_env_file=str(env_file) if env_file.exists() else None)
 
 
-CMD = [
-    sys.executable,
-    "-m",
-    "uvicorn",
-    "app.main:app",
-    "--host",
-    # 0.0.0.0 = 监听所有网卡，局域网内其他设备可达 http://<本机IPv4>:8700/docs
-    "0.0.0.0",
-    "--port",
-    "8700",
-    # 优雅关闭时等在途请求的上限；SSE 长连接到点被强关，reload 才不会卡住
-    "--timeout-graceful-shutdown",
-    "3",
-    # 不让 uvicorn 注入默认的 `server: uvicorn` 头（安全整改 D：VULN-09）。
-    # 应用层中间件也会删响应里的 Server 头，但 uvicorn 的默认头在 ASGI 之外拼接，
-    # 只能靠启动参数去掉。
-    "--no-server-header",
-    *uvicorn_proxy_header_args(_trust_proxy_headers()),
-]
+def uvicorn_args(config: Settings) -> list[str]:
+    """uvicorn 启动参数。
+
+    `HOST` / `PORT` 从配置读（默认 `0.0.0.0:8700`，本地开发行为不变）。生产**不要**跑
+    `run.py`（它带 watchfiles 热重启），用 systemd 直接起 uvicorn 并显式
+    `--host 127.0.0.1`（见 `deploy/systemd/ashare-arena.service`），监听面交给 nginx。
+    """
+    return [
+        sys.executable,
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        config.host,
+        "--port",
+        str(config.port),
+        # 优雅关闭时等在途请求的上限；SSE 长连接到点被强关，reload 才不会卡住
+        "--timeout-graceful-shutdown",
+        "3",
+        # 不让 uvicorn 注入默认的 `server: uvicorn` 头（安全整改 D：VULN-09）。
+        # 应用层中间件也会删响应里的 Server 头，但 uvicorn 的默认头在 ASGI 之外拼接，
+        # 只能靠启动参数去掉。
+        "--no-server-header",
+        *uvicorn_proxy_header_args(config.trust_proxy_headers),
+    ]
+
+
+CMD = uvicorn_args(_settings())
 # 优雅关闭等 worker 自己退出的上限。要大于 CMD 里的 --timeout-graceful-shutdown，
 # 否则会在 uvicorn 已经开始收尾时被我们抢先硬杀。
 GRACEFUL_WAIT = 5.0
