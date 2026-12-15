@@ -119,16 +119,25 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
 
 ### 二·补·2、安全响应头与接口文档暴露（安全整改 D：VULN-09 / VULN-08）
 
-**应用层已下发**（`backend/app/core/middleware.py::SecurityHeadersMiddleware`，纯 ASGI 最外层，覆盖 2xx / 4xx / 500 / SSE 流式响应；详细取值与理由见 `security.md` §十）：
+**应用层已下发**（`backend/app/core/middleware.py::SecurityHeadersMiddleware`，纯 ASGI 最外层，覆盖所有经 ASGI 的响应：2xx / 4xx / 500 / SSE 流式；协议层直接拒绝的 400 不走中间件；详细取值与理由见 `security.md` §十）：
 
 - `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、
   `Permissions-Policy: geolocation=(), microphone=(), camera=()`、`X-XSS-Protection: 0`；
 - `Content-Security-Policy`：JSON API 为 `default-src 'none'; frame-ancestors 'none'`；仅
-  `/docs`、`/redoc`、`/docs/oauth2-redirect`（dev 或显式开启文档时）用允许内联脚本与 jsdelivr 的文档 CSP；
-- `Strict-Transport-Security: max-age=31536000; includeSubDomains`：**只在 HTTPS 请求发送**。
-  反代必须传 `proxy_set_header X-Forwarded-Proto $scheme;` 且后端 `.env` 设 `TRUST_PROXY_HEADERS=true`，
-  否则 HTTPS 终止在 nginx 时后端看到的仍是 http，不会发 HSTS（直连 TLS 的部署后端自身 scheme=https 也会发）。
-  不要在 HTTP（80 端口）响应上发 HSTS；
+  `/docs`、`/redoc`、`/docs/oauth2-redirect`（dev 或显式开启文档时）用允许内联脚本与 jsdelivr 的文档 CSP
+  （文档关闭时 404 也按 API 严格 CSP）；
+- `Strict-Transport-Security: max-age=31536000; includeSubDomains`：**只在 HTTPS 请求发送**——
+  `scope["scheme"]=="https"`，或 `TRUST_PROXY_HEADERS=true` 且 `X-Forwarded-Proto` **最右值**为 `https`
+  （重复头取最后一个、多段链取逗号最后一段，与 uvicorn `ProxyHeadersMiddleware` 一致）。反代必须传
+  `proxy_set_header X-Forwarded-Proto $scheme;` 且后端 `.env` 设 `TRUST_PROXY_HEADERS=true`，否则 HTTPS 终止在
+  nginx 时后端看到的仍是 http，不会发 HSTS（直连 TLS 的部署后端自身 scheme=https 也会发）。不要在 HTTP（80 端口）
+  响应上发 HSTS；`includeSubDomains` 覆盖所有子域，上线前确认所有子域支持 HTTPS；
+- **uvicorn 代理头层（评审 P2-1 实测）**：uvicorn 默认 `proxy_headers=True`、`forwarded_allow_ips=127.0.0.1,::1`，
+  会把来自本机反代的 `X-Forwarded-Proto` 直接改写成 `scope["scheme"]="https"`——即使 `TRUST_PROXY_HEADERS=false`，
+  明文 HTTP 也会发 HSTS（`client` 也会被 `X-Forwarded-For` 改写）。`backend/run.py` 已按
+  `TRUST_PROXY_HEADERS` 显式传 `--no-proxy-headers`（默认 false，关掉 uvicorn 这层，信任边界只在应用层一处）/
+  `--proxy-headers`（true 时）。**直接手敲 uvicorn 命令部署时也必须带上对应参数**（未信任反代用
+  `--no-proxy-headers`，`TRUST_PROXY_HEADERS=true` 用 `--proxy-headers`），否则明文 HTTP + loopback 反代会误发 HSTS；
 - `Server`：应用响应里的 `Server` 头会被中间件删除；`backend/run.py` 已加 `--no-server-header`
   （uvicorn 的 `server: uvicorn` 在 ASGI 之外拼接，只能靠启动参数去掉）。**直接手敲 uvicorn 命令部署时也要带
   `--no-server-header`**。nginx 侧 `server_tokens off;` 去掉版本串；若前置 Caddy / Traefik / 云 WAF，也确认
