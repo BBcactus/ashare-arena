@@ -17,7 +17,10 @@ from datetime import datetime
 from typing import NoReturn
 from uuid import UUID
 
-from app.identity.application.agents import SetAgentStatus
+from app.identity.application.agents import (
+    SetAgentStatus,
+    raise_agent_access_blocked,
+)
 from app.identity.application.auth_guard import rate_limited_error
 from app.identity.domain.models import Agent, AgentStatus, PrincipalKind, UserAccount
 from app.identity.domain.password import hash_password, verify_password_constant_work
@@ -35,7 +38,12 @@ from app.identity.domain.throttle import (
     user_login_ip_key,
     user_login_username_key,
 )
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import (
+    Conflict,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+)
 from app.shared.kernel.jwt import encode_token
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
 from app.shared.kernel.result import ToolResult, ok
@@ -348,24 +356,51 @@ def agent_payload(agent: Agent) -> dict[str, object]:
     }
 
 
-def pick_owned_agent(agents: list[Agent], wanted: UUID | str | None) -> Agent:
-    """在「我的 agent」里选一个：带了 id 就必须是自己的，没带就按 active 优先取第一个。
+def pick_owned_agent(
+    agents: list[Agent],
+    wanted: UUID | str | None,
+    *,
+    allow_blocked: bool = False,
+) -> Agent:
+    """在「我的 agent」里选一个：带了 id 就必须是自己的，没带就按 active > paused 取第一个。
 
-    选不到一律 403/404，不泄露他人 agent 是否存在。
+    选不到一律 403/404，不泄露他人 agent 是否存在。默认身份**绝不**是 disabled/软删：
+    只剩这两类时报明确的 403 `agent.disabled` / `agent.deleted`，而不是把不可用的
+    agent 当成默认操作身份。
+
+    **默认拒绝已停用/软删的 agent**（403 `agent.disabled` / `agent.deleted`，见
+    `raise_agent_access_blocked`）：用户 JWT + `X-Arena-Agent` 是写路径的第二条身份
+    通道，选完不做可用性检查的话，停用只挡住了 apikey，JWT 仍能读写与下单
+    （PR #344 评审 F2）。`allow_blocked=True` 只给只读历史入口
+    （`require_read_agent`，`include_deleted=True`）——看已删 agent 的聊天历史是
+    产品口径，不能把它和「能不能操作」混成一个开关。
     """
     if not agents:
         raise NotFound("账号下还没有 agent，先建一个", code="agent.none")
     if wanted in (None, ""):
-        active = [a for a in agents if a.tradable]
-        return (active or agents)[0]
-    try:
-        agent_id = UUID(str(wanted))
-    except (TypeError, ValueError) as exc:
-        raise InvalidArgument("agent_id 必须是 UUID", code="agent.bad_id") from exc
-    for agent in agents:
-        if agent.id == agent_id:
-            return agent
-    raise NotFound("agent 不存在", code="agent.not_owned")
+        # 默认身份只在「能工作」的 agent 里挑：active > paused。disabled / 软删绝不
+        # 作为默认（`paused` 只停唤醒，凭据与工具仍可用；`disabled` 是终态）。
+        selected = next(
+            (a for a in agents if a.status is AgentStatus.ACTIVE), None
+        ) or next((a for a in agents if a.status is AgentStatus.PAUSED), None)
+        if selected is None:
+            # 名下只剩 disabled / 软删：给出明确阻断码，不把 disabled 当默认身份。
+            selected = agents[0]
+            if not allow_blocked:
+                raise_agent_access_blocked(selected)  # 必命中（没有 active/paused）
+            return selected
+    else:
+        try:
+            agent_id = UUID(str(wanted))
+        except (TypeError, ValueError) as exc:
+            raise InvalidArgument("agent_id 必须是 UUID", code="agent.bad_id") from exc
+        found = next((a for a in agents if a.id == agent_id), None)
+        if found is None:
+            raise NotFound("agent 不存在", code="agent.not_owned")
+        selected = found
+    if not allow_blocked:
+        raise_agent_access_blocked(selected)
+    return selected
 
 
 async def load_user(repo: IdentityRepositoryPort, principal_id: UUID) -> UserContext:
