@@ -734,7 +734,7 @@ class _IdempotencyReplayConflict(Conflict):
     `trading.order_rejected`；竞态分支（`add_order` 撞唯一索引后回读）若抛普通
     `Conflict` 会被 `except DomainError` 当业务拒单再落一套事件/审计，同一错误
     因时序不同产生两种副作用足迹。这里用私有子类在 `except DomainError` 之前
-    原样透传，保证两种时序一致。`_handle` 不对外暴露。
+    原样透传，保证两种时序一致。
     """
 
 

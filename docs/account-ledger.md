@@ -20,7 +20,7 @@ code_anchor: [backend/app/trading]
 | `cash` | 现金余额（已结算） | — | 含当日卖出所得（卖出 T+0 就入现金） |
 | `frozen_cash` | 冻结资金 | — | 挂单买入冻结的金额 |
 | `available_cash` | 可用资金 | ✅ 用这个 | `= cash − frozen_cash`，可下单买入的额度 |
-| `withdrawable_cash` | 可取资金 | — | `= available_cash − 当日卖出所得`（T+1 才可取），比赛账户恒 0 |
+| `withdrawable_cash` | 可取资金 | — | 实现上个人账户 `= cash − frozen_cash`（`= available_cash`，由 `sync_withdrawable()` 派生；未扣「当日卖出所得」，T+1 交收仅作规则基准未单独建模），比赛账户恒 0 |
 
 > 早期实现 `capital_account` 只有 `initial_capital` + `cash`，**没区分可用/可取/冻结**。新项目至少拆 `frozen_cash`（挂单冻结），`withdrawable_cash` 字段预留（比赛账户禁提现恒 0，个人账户才有意义）。
 

@@ -233,7 +233,8 @@ CODE_HINT: dict[str, str] = {
     "不接单；午休 11:30–13:00 可下单（排队，13:00 起参与连续竞价）。到点再试，别改参数重试",
     "order.cancel_closed": "当前不接受撤单：盘前 09:15 前、收盘 15:00 后与非交易日暂停受理；"
     "午休 11:30–13:00 可撤（立即生效）。等开市再撤",
-    "order.idempotency_conflict": "同一 idempotency_key 已被其他账户使用，换一个 key",
+    "order.idempotency_conflict": "同一 idempotency_key 已被其他账户占用，或并发冲突未取回原委托："
+    "先 order_query 确认原单是否已落单；跨账户占用就换一个 key，否则稍后重试",
     "order.trigger_child_immutable": "保护子单由触发引擎管理，不能直接改单；"
     "撤掉对应保护单（order_cancel(trigger_id=...)）后重新绑定",
     "order.qty_below_filled": "改单数量不能小于已成交数量（新单继承累计成交）；"
