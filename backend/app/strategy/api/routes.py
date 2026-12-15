@@ -107,6 +107,13 @@ async def current_actor(request: Request) -> Actor:
         # 这里的 user 是 JWT 用户，权限按用户归属判定；agent 凭证仍优先。
         if exc.code != "agent.none":
             raise
+    except Forbidden as exc:
+        # 用户 JWT 选中了停用/软删的 agent：`require_agent` 按「停用即全停」拒 403。
+        # 但策略目录/角色/打法归属**用户**，不依赖 agent 能工作——回退成 user actor，
+        # 让 `/strategy/playbooks` 这类路由保持原状态码（PR #344 复评 P2）。apikey
+        # 通道的停用仍走 401（`Authenticate`），不会落到这里。
+        if exc.code not in ("agent.disabled", "agent.deleted"):
+            raise
     if identity is not None:
         return Actor(
             actor_type="agent",

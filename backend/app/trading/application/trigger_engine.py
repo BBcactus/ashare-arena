@@ -235,12 +235,36 @@ class TriggerEngine:
                 armed = await repo.list_triggers_by_status(
                     [TriggerStatus.ARMED], limit=self._settings.matcher_batch_size
                 )
+                # 停用/软删 agent 的保护腿不评估、不认领（PR #344 评审 F4）：认证层
+                # 已经挡住它的新请求，ARMED 腿却还能在下一轮行情里生成子单——停用
+                # 只停了「下单」没停「保护单」。一次性批量查（每轮至多几个 agent），
+                # 命中即跳过；腿保持 ARMED 不改状态（disabled/软删都是终态，不会复活）。
+                blocked_agents: dict[UUID, str] = {}
+                for trigger in armed:
+                    if trigger.agent_id is None or trigger.agent_id in blocked_agents:
+                        continue
+                    reason = await repo.agent_access_block_reason(trigger.agent_id)
+                    if reason is not None:
+                        blocked_agents[trigger.agent_id] = reason
                 positions = {
-                    (t.account_id, t.code): await _maybe_position(repo, t) for t in armed
+                    (t.account_id, t.code): await _maybe_position(repo, t)
+                    for t in armed
+                    if t.agent_id not in blocked_agents
                 }
                 await repo.commit()
             summary.armed = len(armed)
             for trigger in armed:
+                block = (
+                    blocked_agents.get(trigger.agent_id)
+                    if trigger.agent_id is not None
+                    else None
+                )
+                if block is not None:
+                    summary.blocked += 1
+                    gap = f"trigger:{block}"
+                    if gap not in summary.gaps:
+                        summary.gaps.append(gap)
+                    continue
                 try:
                     await self._evaluate_one(
                         trigger, positions.get((trigger.account_id, trigger.code)), now, summary

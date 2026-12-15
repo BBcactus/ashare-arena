@@ -189,6 +189,14 @@ code_anchor: []
 1. **配对码失败限流是进程内的**（`notification/application/channel_identities.py` 的 `_PAIRING_FAILURES`）：Redis 未接，多 worker 部署时每个进程各自计数，同一 open_id 的实际失败上限会被放大到 `5 × worker 数`。单进程（当前默认部署）不受影响。修法是接 Redis 计数（与 token 缓存同一批工作），不是把阈值调小。
 2. **配对成功回执是尽力而为**：`FeishuClient.send_text` 失败只记 warning，不影响配对结果（码已消费、绑定已建）；用户下一次发消息能看到 agent 回复。若要求「必须回执」，需要在 `channel_routes` 加重试/死信，本片不做。
 
+## 三·八、停用 agent 片对抗评审登记（P3，2026-12-15）
+
+| 项 | 结论 | 说明 |
+|---|---|---|
+| F6 错误码可判别 | 保留（不修） | 认证失败仍是 401，但 `data.code` 区分 `agent.disabled` / `agent.deleted` / 无效 key。调用方必须已持有有效 apikey 或登录 JWT 才会看到前两者，属有用诊断信息；匿名方拿不到。 |
+| F7 in-flight TOCTOU | 登记，未修 | 并发探针 32/200 命中、最大滞后 881ms：撮合/竞价/触发在「读 agent 状态」与「落成交/子单」之间仍有短窗口。彻底修需把 agent 状态并进账户 advisory 或交易事务快照，跨域成本大于本片收益。 |
+| 验证期间发现的测试时钟炸弹 | 登记，未修（PR 外） | `tests/test_channel_link_code.py` 的 `NOW = now_utc()` 在模块导入时求值，`_code()` 默认 `expires_at = NOW + 5min`，而 `PairByLinkCode` 用真实 `now_utc()`；全量套件跑到该文件晚于导入 5 分钟时 6 条用例拿 `link_code_invalid`（基线 `origin/develop` 同样可复现，单跑 22 passed）。修法：`_code()` 默认过期改为调用时的 `now_utc() + timedelta(minutes=5)`。 |
+
 ## 四、尚未梳理（❌ 文档缺口）
 
 （暂无 —— A~M 已全部梳理完成）

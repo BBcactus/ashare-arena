@@ -80,6 +80,7 @@ start ──► running ──► done(正常) / timeout(超时代关) / crashed
 - `wake.done(summary, next_at)` 必须给 outcome（`acted/noop/blocked/partial`；`partial` = 单轮跑到角色档位上限被中止、断点已落盘，既不是跑完也不是失败，不污染失败率）；**没调 → 到该任务类型的超时上限后系统代关记 timeout**（分档：agent 会话默认 6 小时，见 §5 存活判定），唤醒按退避回队重试而不是直接进死信。
 - `wake.done` 只带 `session_id`（= `wake:{id}`），一个 session 在重投下会有**多条** `run_record`。服务端取的是**当前那条**：优先 `state='running'`，没有 running 才取最新一条（`SqlEventStore.get_run_by_session`）。历史 run 全部保留——超时率、重投次数都靠它们统计。语义修正前这里取的是「最早一条」（通常早已 timeout），于是每次 `wake.done` 都命中幂等分支、正在跑的那条永远关不掉，90 秒后被收成 timeout 再重投（item 168 的重投环）。
 - 认领与通知分离：SSE 只 **peek** 通知，认领只由 listener 自己 `/wakes/claim` 做；认领后崩溃，超租约 120s 自动回队，不会直接 dead。
+- **SSE 连接会复查 agent 状态**：建连时快照 `awake`，之后每 `SSE_STATUS_RECHECK_SECONDS`（10s）重读一次 `agent.status` / `deleted_at`；暂停 → 恢复、停用、软删任一变化都会结束流。停用/软删后 listener 重连时由认证层 401（`agent.disabled` / `agent.deleted`）拒掉，长连接不会继续把 wake 推给一个已经不能执行的身份。
 
 ### 3.1 一轮对话 = 一个 turn（batch）
 

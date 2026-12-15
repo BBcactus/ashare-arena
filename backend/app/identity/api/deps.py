@@ -17,7 +17,11 @@ from fastapi import Depends, Request
 
 from app.core.auth_config import dev_anonymous_fallback_enabled
 from app.core.config import settings
-from app.identity.application.agents import APIKEY_PREFIX, Authenticate
+from app.identity.application.agents import (
+    APIKEY_PREFIX,
+    Authenticate,
+    raise_agent_access_blocked,
+)
 from app.identity.application.users import UserContext, load_user, pick_owned_agent
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -114,6 +118,10 @@ async def user_identity(
                 user.user.id, include_deleted=include_deleted
             ),
             wanted,
+            # 用户 JWT 写路径与 apikey 同一道闸（`pick_owned_agent` 内查
+            # `agent_access_block_reason`）；`include_deleted=True` 是只读历史入口，
+            # 允许选自己名下已软删的 agent 看聊天历史。
+            allow_blocked=include_deleted,
         )
         principal = await repo.get_principal(agent.principal_id)
         if principal is None:
@@ -132,10 +140,10 @@ async def _resolve_agent(request: Request, *, include_deleted: bool) -> AgentIde
             include_deleted=include_deleted,
         )
     if key:
-        identity = await authenticate_key(key)
-        if identity is None:
+        keyed_identity = await authenticate_key(key)
+        if keyed_identity is None:
             raise Unauthorized("apikey 无效或已过期")
-        return identity
+        return keyed_identity
     if settings.api_auth_required:
         raise Unauthorized("缺少 apikey（Authorization: Bearer <key>）")
     return await dev_identity()
@@ -434,13 +442,23 @@ async def require_agent_scope(request: Request, agent_id: UUID) -> AgentScope:
             or agent.owner_user_id != user.user.id
         ):
             raise NotFound("agent 不存在", code="agent.not_owned")
+        # 归属没问题但 agent 已停用：outputs 读写等作用域接口按「停用即全停」拒
+        # （读也拒），403 + code，与 `require_agent` 同一口径（PR #344 复评 P3）。
+        raise_agent_access_blocked(agent)
         return AgentScope(agent_id=agent.id, actor="owner", user_id=user.user.id)
 
-    identity = await require_agent(request)
+    try:
+        identity = await require_agent(request)
+    except Unauthorized as exc:
+        # apikey 通道的停用/软删在 `Authenticate` 是 401（凭据通道语义）；作用域
+        # 接口统一按「停用即全停」回 403，和 JWT 路径同一个码（PR #344 复评 P3）。
+        # 无效/过期 key 仍是 401，不在这里转。
+        if exc.code in ("agent.disabled", "agent.deleted"):
+            raise Forbidden(exc.message, code=exc.code) from None
+        raise
     if identity.agent.id != agent_id:
         raise NotFound("agent 不存在", code="agent.not_found")
     return AgentScope(agent_id=identity.agent.id, actor="agent", user_id=None)
-
 
 AgentScopeDep = Annotated[AgentScope, Depends(require_agent_scope)]
 
