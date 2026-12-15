@@ -6,6 +6,8 @@ import { ErrorState, EmptyState, TableSkeleton } from "@/components/market/data-
 import { useState } from "react";
 import { Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { adminErrorMessage } from "@/lib/admin-errors";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -87,6 +89,8 @@ export function AdminUsersPage() {
           password: data.temporary_password,
           generated: true,
         });
+      } else {
+        toast.success(`已创建用户 ${data.user.username}`);
       }
       void refresh();
     },
@@ -113,14 +117,22 @@ export function AdminUsersPage() {
       updatePlatformUser(user.id, {
         status: user.status === "active" ? "disabled" : "active",
       }),
-    onSuccess: () => void refresh(),
+    onSuccess: (_data, user) => {
+      toast.success(
+        user.status === "active"
+          ? `已停用用户 ${user.username}，该用户不能再登录`
+          : `已启用用户 ${user.username}，可以重新登录`
+      );
+      void refresh();
+    },
   });
 
   const remove = useMutation({
     mutationFn: (user: PlatformUser) => deletePlatformUser(user.id, confirmName.trim()),
-    onSuccess: () => {
+    onSuccess: (_data, user) => {
       setDeleteTarget(null);
       setConfirmName("");
+      toast.success(`已删除用户 ${user.username}`);
       void refresh();
     },
   });
@@ -168,7 +180,7 @@ export function AdminUsersPage() {
           {users.isPending ? (
             <TableSkeleton rows={6} />
           ) : users.isError ? (
-            <ErrorState message={(users.error as Error).message} onRetry={() => void users.refetch()} />
+            <ErrorState message={adminErrorMessage(users.error)} onRetry={() => void users.refetch()} />
           ) : items.length === 0 ? (
             <EmptyState message="没有匹配的用户" />
           ) : (
@@ -221,15 +233,21 @@ export function AdminUsersPage() {
               </TableBody>
             </Table>
           )}
-          {(create.isError || toggleStatus.isError || remove.isError) && (
-            <p className="pt-2 text-sm text-destructive">
-              {(
-                (create.error ||
-                  toggleStatus.error ||
-                  remove.error) as Error
-              ).message}
+          {create.isError ? (
+            <p className="pt-2 text-sm text-destructive" role="alert">
+              {`创建用户失败：${adminErrorMessage(create.error)}`}
             </p>
-          )}
+          ) : null}
+          {toggleStatus.isError ? (
+            <p className="pt-2 text-sm text-destructive" role="alert">
+              {`${toggleStatus.variables?.status === "active" ? "停用" : "启用"}失败（${toggleStatus.variables?.username ?? "用户"}）：${adminErrorMessage(toggleStatus.error)}`}
+            </p>
+          ) : null}
+          {remove.isError ? (
+            <p className="pt-2 text-sm text-destructive" role="alert">
+              {`删除失败（${remove.variables?.username ?? "用户"}）：${adminErrorMessage(remove.error)}`}
+            </p>
+          ) : null}
         </CardContent>
       </Card>
 
@@ -336,7 +354,7 @@ export function AdminUsersPage() {
             )}
             {reset.isError && (
               <p className="text-sm text-destructive">
-                {(reset.error as Error).message}
+                {`重置密码失败：${adminErrorMessage(reset.error)}`}
               </p>
             )}
           </div>
@@ -418,7 +436,7 @@ export function AdminUsersPage() {
           </div>
           {remove.isError && (
             <p className="text-sm text-destructive">
-              {(remove.error as Error).message}
+              {`删除失败：${adminErrorMessage(remove.error)}`}
             </p>
           )}
           <DialogFooter>

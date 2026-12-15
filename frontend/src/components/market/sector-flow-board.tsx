@@ -16,6 +16,7 @@ import { useEffect, useState } from "react";
 import { Pagination } from "@/components/ui/pagination";
 import { useSectorFlow } from "@/lib/queries";
 import { isUpstreamValueRow, rowFlowRatio, rowValueHint } from "@/lib/sector-flow";
+import { marketGapMessage, marketLoadErrorMessage } from "@/lib/market-messages";
 import { cn } from "@/lib/utils";
 
 import { EmptyState, ErrorState, TableSkeleton } from "./data-state";
@@ -40,7 +41,7 @@ export function SectorFlowBoard({ compact = false, kind = "industry" }: SectorFl
   if (query.isError) {
     return (
       <ErrorState
-        message={query.error.message}
+        message={marketLoadErrorMessage("sector-flow")}
         onRetry={() => void query.refetch()}
       />
     );
@@ -49,7 +50,7 @@ export function SectorFlowBoard({ compact = false, kind = "industry" }: SectorFl
   const result = query.data;
   const fact = result?.fact;
   if (!fact || fact.sectors.length === 0) {
-    return <EmptyState message={result?.gap ?? "暂无板块资金流数据"} />;
+    return <EmptyState message={marketGapMessage("sector-flow", result?.gap, "暂无板块资金流数据")} />;
   }
 
   return (

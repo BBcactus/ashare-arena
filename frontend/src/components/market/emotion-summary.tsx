@@ -6,6 +6,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { formatRatioPct } from "@/lib/format";
+import { marketGapMessage } from "@/lib/market-messages";
 import type { EmotionFact } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -50,7 +51,7 @@ export function EmotionSummary({ fact, gap }: { fact: EmotionFact | null; gap: s
     return (
       <Card>
         <CardContent className="text-sm text-muted-foreground">
-          情绪数据暂不可用：{gap ?? "上游未返回"}
+          {marketGapMessage("emotion", gap, "暂无情绪数据")}
         </CardContent>
       </Card>
     );

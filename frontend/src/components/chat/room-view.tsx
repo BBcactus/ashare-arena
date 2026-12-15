@@ -14,6 +14,7 @@ import {
 import { RoomComposer, type ReplyTarget } from "@/components/chat/room-composer";
 import { formatBytes } from "@/components/chat/attachments";
 import { ChatDisplayToggle } from "@/components/chat/chat-display";
+import { ReplyRuleBadge } from "@/components/chat/reply-rule-badge";
 import { RoomThread } from "@/components/chat/room-thread";
 import { AgentConnectDialog } from "@/components/agents/agent-connect-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -95,10 +96,6 @@ const DIGEST_TIERS = [
   { seconds: 600, label: "10 分钟" },
   { seconds: 3600, label: "1 小时" },
 ] as const;
-
-function digestTierLabel(seconds: number): string {
-  return DIGEST_TIERS.find((tier) => tier.seconds === seconds)?.label ?? `${seconds} 秒`;
-}
 
 function newClientMessageId(): string {
   return `room-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -305,25 +302,11 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
               <TooltipContent>仅 @ 到的 agent 会被唤醒</TooltipContent>
             </Tooltip>
             {room ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="hidden shrink-0 cursor-help sm:inline-flex" tabIndex={0}>
-                    <Badge
-                      variant={room.reply_mode === "digest" ? "secondary" : "outline"}
-                      className="text-[10px]"
-                    >
-                      {room.reply_mode === "digest"
-                        ? `免 @ · ${digestTierLabel(room.digest_window_seconds)}`
-                        : "仅 @"}
-                    </Badge>
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent>
-                  {room.reply_mode === "digest"
-                    ? `免 @：消息按 ${digestTierLabel(room.digest_window_seconds)} 合并成一条摘要；显式 @ 仍立即唤醒`
-                    : "仅显式 @ 到的 agent 会被唤醒"}
-                </TooltipContent>
-              </Tooltip>
+              <ReplyRuleBadge
+                replyMode={room.reply_mode}
+                digestWindowSeconds={room.digest_window_seconds}
+                onOpenManage={() => setManageOpen(true)}
+              />
             ) : null}
           </div>
         </div>

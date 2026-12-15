@@ -108,7 +108,7 @@ fi
 say "== A股竞技场 开发环境 =="
 # 匿名兜底默认关闭（安全整改 A / VULN-01/02/12）：本机开发若不想带凭证，在 backend/.env
 # 显式设 DEV_ANONYMOUS_FALLBACK=true（且 APP_ENV=dev、API_AUTH_REQUIRED=false）。
-# 1/yes/on 也按 opening 处理，与 pydantic 侧解析保持一致，避免「实际开着却提示没开」。
+# 1/yes/on 也按开启处理，与 pydantic 侧解析保持一致，避免「实际开着却提示没开」。
 fallback_raw="$(env_get DEV_ANONYMOUS_FALLBACK || true)"
 case "$(printf '%s' "$fallback_raw" | tr '[:upper:]' '[:lower:]')" in
     1 | true | yes | on) fallback_on=1 ;;

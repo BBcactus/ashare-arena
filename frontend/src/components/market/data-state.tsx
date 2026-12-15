@@ -75,6 +75,22 @@ export function ErrorState({
 }
 
 /**
+ * 旧数据仍在时的弱刷新提示：不遮住内容，也不把旧内容冒充成最新。
+ * 失败另用 `ErrorState inline`（带真实重试），本组件只表达「正在更新」。
+ */
+export function UpdatingNotice({ className }: { className?: string }) {
+  return (
+    <p
+      role="status"
+      aria-live="polite"
+      className={cn("text-xs text-muted-foreground", className)}
+    >
+      正在更新…
+    </p>
+  );
+}
+
+/**
  * 筛选参数不合法：不请求、也不是「没有数据」。
  * 可见提示放在筛选输入旁边（`aria-describedby` 关联），这里是列表区域的说明。
  */

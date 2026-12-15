@@ -16,6 +16,7 @@ import {
   toNumber,
 } from "@/lib/format";
 import type { RankingItem, RankingSort } from "@/lib/types";
+import { marketGapMessage, marketLoadErrorMessage, marketPartialMessage } from "@/lib/market-messages";
 import { EmptyState, ErrorState, TableSkeleton } from "./data-state";
 type StockRow = Pick<
   RankingItem,
@@ -187,7 +188,7 @@ export function StockTable({
   } else if (searching && searchQuery.isError) {
     content = (
       <ErrorState
-        message={searchQuery.error.message}
+        message={marketLoadErrorMessage("stock-list")}
         onRetry={() => void searchQuery.refetch()}
       />
     );
@@ -195,7 +196,7 @@ export function StockTable({
     const result = searchQuery.data;
     content =
       searchItems.length === 0 ? (
-        <EmptyState message={result?.gap ?? "没有匹配的个股"} />
+        <EmptyState message={marketGapMessage("stock-list", result?.gap, "没有匹配的个股")} />
       ) : (
         <div className="flex h-full min-h-0 flex-col">
           <div className="mb-2 flex shrink-0 items-center justify-between text-xs text-muted-foreground">
@@ -218,7 +219,7 @@ export function StockTable({
   } else if (query.isError) {
     content = (
       <ErrorState
-        message={query.error.message}
+        message={marketLoadErrorMessage("stock-list")}
         onRetry={() => void query.refetch()}
       />
     );
@@ -226,12 +227,12 @@ export function StockTable({
     const result = query.data;
     const items = result?.fact?.items ?? [];
     if (!result?.fact || items.length === 0) {
-      content = <EmptyState message={result?.gap ?? "暂无个股行情"} />;
+      content = <EmptyState message={marketGapMessage("stock-list", result?.gap, "暂无个股行情")} />;
     } else {
       content = (
         <div className="flex h-full min-h-0 flex-col">
           {result.gap ? (
-            <p className="mb-2 text-xs text-muted-foreground">{result.gap}</p>
+            <p className="mb-2 text-xs text-muted-foreground">{marketPartialMessage("stock-list")}</p>
           ) : null}
           <div className="min-h-0 flex-1 overflow-auto">
             <StockRows

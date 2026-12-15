@@ -1,3 +1,4 @@
+import { adminErrorMessage } from "@/lib/admin-errors";
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, Zap } from "lucide-react";
@@ -115,7 +116,7 @@ export function AdminAuditTraceSheet({
               <Skeleton className="h-40 w-full" />
             ) : trace.error ? (
               <p className="text-sm text-destructive">
-                {(trace.error as Error).message}
+                {adminErrorMessage(trace.error)}
               </p>
             ) : entries.length === 0 ? null : (
               <div className="border-l border-border pl-4">
