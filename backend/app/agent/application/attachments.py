@@ -10,10 +10,12 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
+from app.agent.domain.attachment_cleanup import StoredAttachmentFile
 from app.agent.domain.models import (
     ATTACHMENT_MIME_ALLOWLIST,
     MAX_ATTACHMENT_BYTES,
@@ -54,6 +56,31 @@ class AttachmentTypeDenied(DomainError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, code="attachment.type_denied")
+
+
+class AttachmentMultipleFiles(DomainError):
+    """400：同一请求里出现多个 `file` part。
+
+    重复 part 会被 multipart 解析器完整 spool，而端点只用到最后一个——匿名/恶意
+    客户端可以用「一个正常 part + 一个超大 part」把解析成本放大到体上限。这里在
+    第二个 file part 的头部出现时就拒绝，正文不再读。
+    """
+
+    http_status = 400
+
+    def __init__(
+        self, message: str = "一次只能上传一个附件（同一请求里出现了多个 file part）"
+    ) -> None:
+        super().__init__(message, code="attachment.multiple_files")
+
+
+class AttachmentMalformed(DomainError):
+    """400：multipart 解析失败 / 缺 `file` part / 夹带额外字段。"""
+
+    http_status = 400
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="attachment.malformed")
 
 
 def attachment_kind(mime: str) -> str:
@@ -145,6 +172,37 @@ class AttachmentStore:
 
     def read(self, storage_key: str) -> bytes:
         return self.path(storage_key).read_bytes()
+
+    def iter_files(self) -> list[StoredAttachmentFile]:
+        """附件目录里形状合法的落盘文件（孤儿清理用；其它文件一律不归清理管）。"""
+        root = self.root
+        assert root is not None  # `__post_init__` 已把 None 换成配置目录
+        if not root.is_dir():
+            return []
+        found: list[StoredAttachmentFile] = []
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            key = path.relative_to(root).as_posix()
+            if STORAGE_KEY_RE.fullmatch(key) is None:
+                continue
+            found.append(
+                StoredAttachmentFile(
+                    storage_key=key,
+                    modified_at=datetime.fromtimestamp(
+                        path.stat().st_mtime, tz=UTC
+                    ),
+                )
+            )
+        return found
+
+    def remove(self, storage_key: str) -> bool:
+        """删一个落盘文件；并发下已被删掉不算错误。返回是否真的删了。"""
+        try:
+            self.path(storage_key).unlink()
+        except FileNotFoundError:
+            return False
+        return True
 
 
 def validate_uploads(*, scope: str, uploads: list[dict], store: AttachmentStore) -> list[dict]:

@@ -82,7 +82,9 @@ server {
     server_name ashare-arena.cn;
     ssl_certificate     /etc/letsencrypt/live/ashare-arena.cn/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/ashare-arena.cn/privkey.pem;
-    client_max_body_size 10m;
+    # 必须 ≥ 应用层 MAX_REQUEST_BODY_BYTES（默认 12MiB）：multipart 头也占 body；
+    # 取 10m 会把「恰好 10MB」的合法上传在边缘 413。
+    client_max_body_size 12m;
     # 不暴露 nginx 版本（默认 Server 头/错误页带版本串）。要连 Server 头一起去掉，
     # 用 headers-more 模块的 more_clear_headers Server;（nginx 本身没有内置的完全隐藏指令）
     server_tokens off;
@@ -124,6 +126,7 @@ CORS_ORIGINS=https://ashare-arena.cn
 - agent 的 MCP 端点是 `https://ashare-arena.cn/mcp`（Streamable HTTP），`/api` 只是给人看的前端接口。
 - 内部进程（`collector` / `matcher`）调后端仍走 `ARENA_INTERNAL_BASE_URL`（默认 `127.0.0.1:8700`），不走公网域名。
 - 反代到后端的 `/api`、`/mcp` 响应不要再用 nginx `add_header` 重复加安全头——应用层已经下发（见 二·补·3）；重复头（如两个 `X-Frame-Options`）可能被浏览器按更严/更松的意外规则处理。
+- **请求体上限的两层关系**：应用层 `MAX_REQUEST_BODY_BYTES`（默认 12MiB）在路由/鉴权解析前按实收字节封顶，超限回 413 `request.body_too_large`；nginx `client_max_body_size` 必须 **≥** 它（样例 `12m`），否则合法上传会先被边缘 413（nginx 自己的错误页）。但 nginx 只逐请求缓解、并发无上限，**直连 8700 时只有应用层这道**。
 
 ### 二·补·1、MCP 的 Host 白名单（`421 Invalid Host header`）
 

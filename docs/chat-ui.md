@@ -2,7 +2,7 @@
 title: 对话页结构
 aliases: [Chat UI, 对话页]
 status: stable
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -410,8 +410,11 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 | `chat.recall_expired` | 400 | 单聊消息超过 2 分钟 |
 | `room.reply_not_found` | 400 | 引用消息不存在 / 已撤回 |
 | `room.batch_id_agent_mismatch` | 403 | agent 回灌时 `batch_id` 内嵌的 agent UUID 不是调用者本人（防抢注他人去重槽位、借他人源消息） |
-| `room.attachment_too_large` | 413 | 超单文件/总量限制 |
-| `room.attachment_type_denied` | 415 | 类型不在白名单 |
+| `attachment.too_large` | 413 | 超单文件（10MB）/单条合计限制 |
+| `attachment.type_denied` | 415 | 类型不在白名单 |
+| `attachment.multiple_files` | 400 | 同一上传请求出现多个 `file` part（第二个 part 正文不再解析） |
+| `attachment.malformed` | 400 | multipart 解析失败 / 缺 `file` part / 夹带额外字段 |
+| `request.body_too_large` | 413 | 请求体超过全局上限（默认 12MiB，`MAX_REQUEST_BODY_BYTES`）；在路由/鉴权解析前拒绝 |
 | `chat.content_control_chars` | 400 | 正文含控制字符或不可见字符（如 PowerShell 把反引号转义成 `\x1b`）。稳定错误码在响应的 `data.code`，`data.detail` 为 `{index, codepoint}`（首个命中的字符位置与码位）；前端据此提示用户改掉转义写法后重发 |
 
 ### 6.3 响应示例（`GET /rooms?with=preview`）

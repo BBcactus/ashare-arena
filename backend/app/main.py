@@ -41,12 +41,17 @@ from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
 from app.agent.api.screen_routes import router as screen_router
 from app.agent.api.tasks_routes import router as tasks_router
+from app.agent.application.attachment_cleanup import PurgeOrphanAttachments
+from app.agent.application.attachments import AttachmentStore
 from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.housekeeping import DispatchMemoryHousekeeping
 from app.agent.application.screen_requests import ExpireScreenRequests
 from app.agent.application.trading_review import DispatchTradingReview
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
+from app.agent.infrastructure.attachment_cleanup_repository import (
+    SqlAttachmentCleanupRepository,
+)
 from app.agent.infrastructure.context_cleanup_repository import (
     SqlContextCleanupRepository,
 )
@@ -92,6 +97,7 @@ from app.core.auth_config import validate_auth_settings
 from app.core.config import settings
 from app.core.middleware import SecurityHeadersMiddleware, TraceMiddleware
 from app.core.openapi_security import apply_openapi_security, openapi_paths
+from app.core.request_body_limit import RequestBodyLimitMiddleware
 from app.identity.api.admin_admin_routes import router as admin_admin_router
 from app.identity.api.admin_routes import router as admin_router
 from app.identity.api.admin_user_routes import router as admin_user_router
@@ -709,6 +715,29 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_daily_job("gap-purge", time(4, 20), _purge_market_gaps)
 
+    # 孤儿附件清理：上传后超过 `ATTACHMENT_ORPHAN_RETENTION_HOURS` 仍未挂到消息的
+    # 落盘文件（`chat_room_attachment` / `dm_attachment` 都不引用）删掉。
+    # `ATTACHMENT_ORPHAN_CLEANUP_DRY_RUN` 默认 true：只统计并写审计，不动文件；
+    # 与上下文清理同一套调度/审计，不另起线程。
+    async def _purge_orphan_attachments() -> dict:
+        async with session_scope() as session:
+            return (
+                await PurgeOrphanAttachments(
+                    AttachmentStore(),
+                    SqlAttachmentCleanupRepository(session),
+                    retention_hours=settings.attachment_orphan_retention_hours,
+                    dry_run=settings.attachment_orphan_cleanup_dry_run,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job(
+        "attachment-orphan-cleanup",
+        time(4, 25),
+        _purge_orphan_attachments,
+        # 附件与会话不分交易日，周末/假期也有上传与孤儿；按自然日跑。
+        trading_day_only=False,
+    )
+
     await scheduler.start()
     app.state.scheduler = scheduler
     logger.info("marketdata container started")
@@ -1219,6 +1248,11 @@ app = ArenaFastAPI(
 
 app.add_middleware(TraceMiddleware)
 app.add_middleware(McpPathMiddleware)
+# 请求体上限必须在 CORS **之前** add（越晚 add 越外层）：让 CORS 包住它，
+# 413 也带 CORS 头；同时它仍早于路由/依赖解析，匿名请求读不到 body。
+app.add_middleware(
+    RequestBodyLimitMiddleware, max_body_bytes=settings.max_request_body_bytes
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,

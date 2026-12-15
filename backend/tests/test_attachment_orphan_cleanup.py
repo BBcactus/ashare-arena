@@ -1,0 +1,126 @@
+"""孤儿附件清理：只删「超期且没挂到任何消息」的落盘文件，已挂 / 新文件不动。
+
+两步式上传先落盘、发消息时才把 `storage_key` 关联进 `chat_room_attachment` /
+`dm_attachment`，中间失败会留下孤儿文件。清理任务按文件 mtime 判超期、
+按两张附件表的 `storage_key` 集合判孤儿；`dry_run` 默认开（只统计不删）。
+"""
+from __future__ import annotations
+
+import os
+import time
+from datetime import UTC, datetime, timedelta
+
+from app.agent.application.attachment_cleanup import PurgeOrphanAttachments
+from app.agent.application.attachments import AttachmentStore, chat_scope
+from tests.identity_fixtures import agent_uuid
+
+NOW = datetime.now(UTC)
+OLD = time.time() - 48 * 3600
+
+
+class FakeRepo:
+    def __init__(self, referenced: set[str]) -> None:
+        self._referenced = referenced
+        self.audit: dict | None = None
+        self.committed = False
+
+    async def referenced_storage_keys(self) -> set[str]:
+        return set(self._referenced)
+
+    async def record_audit(self, *, action: str, detail: dict) -> None:
+        self.audit = {"action": action, "detail": detail}
+
+    async def commit(self) -> None:
+        self.committed = True
+
+
+def _save(store: AttachmentStore, *, scope: str, name: str, old: bool) -> dict:
+    item = store.save(scope=scope, filename=name, mime="image/png", data=b"x")
+    if old:
+        path = store.path(item["storage_key"])
+        os.utime(path, (OLD, OLD))
+    return item
+
+
+async def test_cleanup_deletes_only_old_unreferenced_files(tmp_path) -> None:
+    store = AttachmentStore(root=tmp_path)
+    orphan = _save(store, scope="7", name="orphan.png", old=True)
+    attached = _save(store, scope=chat_scope(agent_uuid(7)), name="sent.png", old=True)
+    recent = _save(store, scope="7", name="fresh.png", old=False)
+    repo = FakeRepo({attached["storage_key"]})
+
+    result = await PurgeOrphanAttachments(
+        store, repo, retention_hours=24, dry_run=False
+    ).execute(now=NOW)
+
+    assert store.exists(orphan["storage_key"]) is False
+    assert store.exists(attached["storage_key"]) is True
+    assert store.exists(recent["storage_key"]) is True
+    fact = result.fact
+    assert fact["scanned"] == 3
+    assert fact["expired"] == 2
+    assert fact["deleted"] == 1
+    assert fact["dry_run"] is False
+    assert repo.audit is not None
+    assert repo.audit["action"] == "system.attachment_orphan.cleanup"
+    assert repo.committed is True
+
+
+async def test_dry_run_reports_but_deletes_nothing(tmp_path) -> None:
+    store = AttachmentStore(root=tmp_path)
+    orphan = _save(store, scope="7", name="orphan.png", old=True)
+    repo = FakeRepo(set())
+
+    result = await PurgeOrphanAttachments(
+        store, repo, retention_hours=24, dry_run=True
+    ).execute(now=NOW)
+
+    assert store.exists(orphan["storage_key"]) is True
+    assert result.fact["dry_run"] is True
+    assert result.fact["expired"] == 1
+    assert result.fact["deleted"] == 0  # dry_run 不删，只报「本可删 N 个」
+    assert result.fact["would_delete"] == 1
+
+
+async def test_cleanup_ignores_files_outside_storage_key_shape(tmp_path) -> None:
+    """附件目录里的人工文件（.gitkeep / 非 key 形状）不归清理任务管。"""
+    store = AttachmentStore(root=tmp_path)
+    stray = tmp_path / "notes.txt"
+    stray.write_text("keep me")
+    os.utime(stray, (OLD, OLD))
+    repo = FakeRepo(set())
+
+    result = await PurgeOrphanAttachments(
+        store, repo, retention_hours=24
+    ).execute(now=NOW)
+
+    assert stray.exists()
+    assert result.fact["scanned"] == 0
+    assert result.fact["deleted"] == 0
+
+
+async def test_retention_cutoff_is_hours_not_days(tmp_path) -> None:
+    store = AttachmentStore(root=tmp_path)
+    just_inside = store.save(scope="7", filename="a.png", mime="image/png", data=b"x")
+    just_outside = store.save(scope="7", filename="b.png", mime="image/png", data=b"x")
+    os.utime(
+        store.path(just_inside["storage_key"]),
+        (TIME_23H_AGO, TIME_23H_AGO),
+    )
+    os.utime(
+        store.path(just_outside["storage_key"]),
+        (TIME_25H_AGO, TIME_25H_AGO),
+    )
+    repo = FakeRepo(set())
+
+    result = await PurgeOrphanAttachments(
+        store, repo, retention_hours=24, dry_run=False
+    ).execute(now=NOW)
+
+    assert store.exists(just_inside["storage_key"]) is True
+    assert store.exists(just_outside["storage_key"]) is False
+    assert result.fact["deleted"] == 1
+
+
+TIME_23H_AGO = time.time() - timedelta(hours=23).total_seconds()
+TIME_25H_AGO = time.time() - timedelta(hours=25).total_seconds()
