@@ -1070,7 +1070,7 @@ async def test_terminal_agents_reject_credentials_and_issuance(seed: Seed) -> No
     - 软删（`deleted_at` + `status=disabled` 同时置位）：`Authenticate` 抛 401 `agent.deleted`
       ——**deleted 优先**，同时命中时错误码必须稳定，不能飘成 `agent.disabled`；
     - 仅停用（`status=disabled`、`deleted_at` 为空）：`Authenticate` 抛 401 `agent.disabled`；
-    - 签发路径统一走 `_ensure_agent_can_issue_key`：软删 404 `agent.not_owned`、
+    - 签发路径统一走 `_ensure_agent_can_issue_credential`：软删 404 `agent.not_owned`、
       停用 409 `agent.disabled`（owner 发 key、签配对码、配对码兑换三处同一口径）；
     - `paused` 不在闸内：暂停只停唤醒，key 照常可用。
     """

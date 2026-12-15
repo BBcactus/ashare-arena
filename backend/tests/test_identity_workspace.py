@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -79,6 +80,7 @@ from app.shared.kernel.errors import (
     InvalidArgument,
     NotFound,
     RateLimited,
+    Unauthorized,
 )
 from app.shared.kernel.time import CN_TZ
 
@@ -746,6 +748,90 @@ async def test_authenticate_rejects_bad_revoked_and_expired() -> None:
     assert (
         await Authenticate(repo2).execute(plain2, now=NOW + timedelta(days=2)) is None
     )
+
+
+async def test_authenticate_rejects_disabled_and_soft_deleted_agents() -> None:
+    """停用/删除是身份状态，不是「key 过期」：必须给可判别的错误码，且不 touch。"""
+    repo, events = FakeIdentityRepo(), FakeEventStore()
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
+    plain, api_key = await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
+    repo._hashes = {hash_secret(plain): repo.api_keys[api_key.id]}
+
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.DISABLED)
+    with pytest.raises(Unauthorized) as disabled:
+        await Authenticate(repo).execute(plain, now=NOW)
+    assert disabled.value.code == "agent.disabled"
+    assert repo.api_keys[api_key.id].last_used_at is None
+
+    repo.agents[agent.id] = replace(
+        agent, status=AgentStatus.DISABLED, deleted_at=NOW
+    )
+    with pytest.raises(Unauthorized) as deleted:
+        await Authenticate(repo).execute(plain, now=NOW)
+    assert deleted.value.code == "agent.deleted"
+    assert repo.api_keys[api_key.id].last_used_at is None
+
+
+async def test_authenticate_still_allows_paused_agent() -> None:
+    """暂停只停唤醒（`docs/my-agent.md` §7），凭据与工具调用不受影响。"""
+    repo, events = FakeIdentityRepo(), FakeEventStore()
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
+    plain, api_key = await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
+    repo._hashes = {hash_secret(plain): repo.api_keys[api_key.id]}
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.PAUSED)
+
+    identity = await Authenticate(repo).execute(plain, now=NOW)
+
+    assert identity is not None and identity.agent.id == agent.id
+
+
+async def test_authenticate_recovers_if_status_returns_to_active() -> None:
+    """认证只拒现状、不批量吊销：状态一旦回到 active，同一把 key 立刻可用。
+
+    产品上 `disabled` 是终态（`UpdateAgentStatus` 409 `agent.status_terminal`），
+    可达的恢复只有 `paused → active`；这里直接改仓储状态，证明「认证处拒」不是靠
+    吊销凭据实现的，撤销/恢复逻辑自洽。
+    """
+    repo, events = FakeIdentityRepo(), FakeEventStore()
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
+    plain, api_key = await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
+    repo._hashes = {hash_secret(plain): repo.api_keys[api_key.id]}
+
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.DISABLED)
+    with pytest.raises(Unauthorized):
+        await Authenticate(repo).execute(plain, now=NOW)
+
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.ACTIVE)
+    identity = await Authenticate(repo).execute(plain, now=NOW)
+
+    assert identity is not None and identity.api_key_id == api_key.id
+
+
+async def test_issue_api_key_refuses_disabled_and_deleted_agents() -> None:
+    repo, events = FakeIdentityRepo(), FakeEventStore()
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
+
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.DISABLED)
+    with pytest.raises(Conflict) as disabled:
+        await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
+    assert disabled.value.code == "agent.disabled"
+
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.DISABLED, deleted_at=NOW)
+    with pytest.raises(NotFound) as deleted:
+        await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
+    assert deleted.value.code == "agent.not_owned"
+
+
+async def test_exchange_pairing_code_refuses_disabled_agent() -> None:
+    repo, events = FakeIdentityRepo(), FakeEventStore()
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
+    plain, _ = await IssuePairingCode(repo).execute(agent_id=agent.id, now=NOW)
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.DISABLED)
+
+    with pytest.raises(Conflict) as disabled:
+        await ExchangePairingCode(repo).execute(code=plain, now=NOW)
+
+    assert disabled.value.code == "agent.disabled"
 
 
 def test_session_access_owner_full_else_held() -> None:

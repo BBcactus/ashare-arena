@@ -304,6 +304,8 @@ gap（典型的纯部分成交，或只有 `slippage` 这类成交质量指标�
 
 **归档账户不撮合**：`_apply` 在账户行锁内发现 `account.archived` → 按撤单同一套账务解冻（买解冻资金、卖解冻数量）并把委托置 `cancelled`（reason「账户已归档，委托作废」），不产生成交。09:25 开盘竞价结算（`SettleOpenAuction._settle_order`）在账户行锁内做同一检查并复用同一段账务（`terminate_archived_order`），归档账户的残留竞价单不会在竞价结算里成交（PR #292 对抗评审 P2-1）。归档前置闸门（有持仓/在途委托拒归档）挡的是新残留，这一层挡的是历史残留与竞态：钱已退回本金池，再成交会把 `cash` 打成负数。
 
+**停用/软删 agent 的在途委托不撮合**（PR #344 评审 F4）：认证层只挡新请求，队列里的旧委托还会在下一轮成交。`_apply` 在账户行锁内用 `repo.agent_access_block_reason(agent_id)` 复查（跨域只读 `identity.agent.status/deleted_at`，`agent_id IS NULL` 的脚本单不查），命中 `agent.disabled` / `agent.deleted` 就按归档同一套账务解冻并置 `cancelled`（reason「agent 已停用/删除，委托作废」）；09:25 竞价结算做同一检查。`agent_id` 查不到行按 `agent.deleted` 处理（fail-closed）。保护 trigger 侧：`TriggerEngine.run_once` 一次性批量查 ARMED 腿的 agent 状态，命中即跳过评估（腿保持 `armed`，不认领、不生成子单）。`paused` 不在其中——暂停只停唤醒，撮合与保护照旧。
+
 #### 行情身份护栏（2026-12-04 600459 串号事故的治本闸）
 
 竞价时段单只行情曾经把 600459 的委托按 600601 的昨收算板、按 600601 的买一成交。

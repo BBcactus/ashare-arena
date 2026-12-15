@@ -88,7 +88,7 @@ def test_http_transport_propagates_stale_apikey_reason(
     response = client.get("/", headers={"Authorization": "Bearer sk-stale"})
     assert response.status_code == 401
     body = response.json()
-    assert body["code"] == "auth.apikey_stale"
+    assert body["data"]["code"] == "auth.apikey_stale"
     assert "重新签发" in body["error"]
 
 
@@ -107,7 +107,7 @@ def test_http_transport_hides_unexpected_errors(
     assert response.status_code == 401
     body = response.json()
     assert body["error"] == "apikey 无效或已过期"
-    assert "code" not in body
+    assert body["data"] is None
     assert "db down" not in json.dumps(body)
 
 

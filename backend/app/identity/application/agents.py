@@ -96,8 +96,10 @@ def agent_access_block_reason(agent: Agent) -> str | None:
     `disabled` 是管理员停用/删除的终态（`docs/my-agent.md` §7）：既有 key 不批量吊销，
     但认证层一律拒绝。软删（`deleted_at` 非空）走更具体的 `agent.deleted`。
     **`paused` 不在这里**：暂停只停唤醒，凭据与工具调用照旧。
-    **deleted 优先**：软删会把 `status` 一并落成 `disabled`，两个条件同时命中时
-    错误码必须稳定为 `agent.deleted`（终态更具体），先判 `deleted_at` 保证这一点。
+
+    判定顺序固定 **deleted 优先**：软删会把 `status` 一并落成 `disabled`，两个条件
+    同时命中时错误码必须稳定为 `agent.deleted`（终态更具体），先判 `deleted_at`
+    保证这一点。
     """
     if agent.deleted_at is not None:
         return "agent.deleted"
@@ -106,13 +108,33 @@ def agent_access_block_reason(agent: Agent) -> str | None:
     return None
 
 
-def _ensure_agent_can_issue_key(agent: Agent) -> None:
-    """签发 apikey 前的同一道闸：停用拒签、软删按 item 141 口径 404 `agent.not_owned`。"""
+def raise_agent_access_blocked(agent: Agent) -> None:
+    """用户 JWT / agent 作用域路径的阻断：命中停用/软删抛 403（不是 401）。
+
+    为什么是 403：前端 `frontend/src/lib/api.ts` 对 401 清登录态（`readEnvelope`），
+    把「agent 被停用」报成 401 会把用户踢回登录页——凭据本身没坏，坏的是所选
+    agent 的可用性。401 只留给凭据无效（apikey 失效、JWT 过期/吊销）。
+    apikey 认证入口仍走 401（`Authenticate`），那是凭证通道自己的语义。
+    """
+    reason = agent_access_block_reason(agent)
+    if reason == "agent.deleted":
+        raise Forbidden("agent 已删除，不能执行该操作", code=reason)
+    if reason == "agent.disabled":
+        raise Forbidden("agent 已停用，不能执行该操作", code=reason)
+
+
+def _ensure_agent_can_issue_credential(agent: Agent, *, what: str = "apikey") -> None:
+    """签发凭据（apikey / 配对码）前的同一道闸。
+
+    停用拒签 409 `agent.disabled`；软删按 item 141 口径 404 `agent.not_owned`。
+    两个签发入口不共用它会分叉成「apikey 拒、配对码还能发」——配对码换出的正是
+    apikey，等于绕开 apikey 的闸。
+    """
     reason = agent_access_block_reason(agent)
     if reason == "agent.deleted":
         raise NotFound("agent 不存在", code="agent.not_owned")
     if reason == "agent.disabled":
-        raise Conflict("agent 已停用，不能签发 apikey", code="agent.disabled")
+        raise Conflict(f"agent 已停用，不能签发{what}", code="agent.disabled")
 
 
 def new_secret(prefix: str = "") -> str:
@@ -296,8 +318,10 @@ class IssuePairingCode:
         agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
-        # 软删/停用统一由这道闸判（deleted → 404 not_owned，disabled → 409）。
-        _ensure_agent_can_issue_key(agent)
+        # 与 `IssueApiKey` 同一道闸：配对码换出的就是 apikey，停用 agent 两边都要拒
+        # （deleted → 404 `agent.not_owned`、disabled → 409 `agent.disabled`），
+        # 否则「停用即全停」只挡住直发、挡不住绕过。
+        _ensure_agent_can_issue_credential(agent, what="配对码")
         plain = new_secret("pair_")
         owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
         code = await self.repo.create_pairing_code(
@@ -342,9 +366,9 @@ class ExchangePairingCode:
         # 排在删除之后直接 404——不会在吊销之后又新建一把可用 key。
         agent = await self.repo.get_agent_for_update(pairing.agent_id)
         if agent is None:
-            # 硬删后行已不在；软删/停用由 _ensure_agent_can_issue_key 统一判。
+            # 硬删后行已不在；软删/停用由 `_ensure_agent_can_issue_credential` 统一判。
             raise NotFound("agent 不存在", code="agent.not_owned")
-        _ensure_agent_can_issue_key(agent)
+        _ensure_agent_can_issue_credential(agent)
         # 口令重置（默认轮换 agent 凭据）会把 owner 的 `credential_version` +1：
         # 重置前签发、尚未兑换的码一并失效。版本比对放在原子占码之前，失败不烧码。
         owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
@@ -400,8 +424,7 @@ class IssueApiKey:
         agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
-        # 软删/停用统一由这道闸判（deleted → 404 not_owned，disabled → 409）。
-        _ensure_agent_can_issue_key(agent)
+        _ensure_agent_can_issue_credential(agent)
         plain = new_secret(APIKEY_PREFIX)
         owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
         api_key = await self.repo.create_api_key(
@@ -840,6 +863,10 @@ class SetAgentStatus:
 
     - `disabled` 是删除（`DELETE /my/agents/{id}`）的终态，用户端不能经这里进入：
       进入 disabled 会吊销凭据、清 engine，那是不可逆的「删」，不是「停」。
+      **已经是 disabled 的 agent 也不能经这里离开终态**（与管理员通道
+      `agent/application/admin_agent_ops.py::UpdateAgentStatus` 同一个错误码
+      `agent.status_terminal`）——否则停用只挡到 owner 想起来点「恢复」为止，
+      同一把旧 key 立刻复活，与 `docs/my-agent.md` §7「停用不可逆」矛盾。
     - `paused` 的语义是**不再被唤醒**：认领/推送两侧按 `agent.status` 过滤
       （`shared/events/api/routes.py`），已进队列的事件不丢，恢复后照常补送。
     - 账号、记忆、笔记、计划、历史、比赛报名都不动——暂停的是「醒来的权利」。
@@ -857,9 +884,17 @@ class SetAgentStatus:
                 detail={"status": target.value},
             )
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
+        # 锁行后再判现状：并发下「管理员停用」与「owner 恢复」不能各自基于旧快照
+        # 改写对方的结果（PR #344 复评 P3）。锁在 commit 时释放。
+        agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        if agent.status == AgentStatus.DISABLED:
+            raise Conflict(
+                "agent 已停用（终态），不能改回任何状态；要恢复请重新接入",
+                code="agent.status_terminal",
+                detail={"status": agent.status.value},
+            )
         if agent.status == target:
             return agent  # 幂等：重复点「暂停」不重复记账
         previous = agent.status

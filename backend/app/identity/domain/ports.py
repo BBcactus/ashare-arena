@@ -51,6 +51,10 @@ class IdentityRepositoryPort(Protocol):
         串行化「删除吊销 → 并发兑换又建一把 key」这类交错：先到的先做完，后到的在
         锁释放后读到**已提交**的 `deleted_at`，直接拒绝。
 
+        停启用的「读现状 → 写目标状态」也走这把锁：否则管理员停用与 owner 恢复
+        并发时，owner 先读 `paused`、管理员写 `disabled` 提交、owner 再写
+        `active`，终态被覆盖成 active（PR #344 复评 P3）。
+
         调用方必须按同一顺序取锁（先 agent 行、再 pairing_code 行），否则兑换与删除
         会互相等出死锁；`ExchangePairingCode` 因此把 agent 读提到 `claim_pairing_code`
         之前。锁要持有到提交，别在拿到后提前 `commit()` 再写。

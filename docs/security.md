@@ -27,9 +27,9 @@ code_anchor: [backend/app/shared/security]
     - `user_account.token_version` 管**用户会话**（JWT / SSE），重置**总是** `+1`——口令变了，人的登录态必须重新来。
     - `user_account.credential_version` 管 **agent 凭据**（apikey / 未兑换配对码），重置**默认也** `+1`（全量轮换）；显式传 `revoke_agent_credentials=false`（后台取消勾选「同时吊销该用户所有 agent 凭据」）时不动，旧 apikey / 配对码继续可用。取舍：口令泄露时「重置 + 全量轮换」一步到位；owner 只是给自己换口令、agent 还在跑时，可以只踢人、不打断机器。
     - **用户 JWT**：签发时带 `ver`，每次回库比对不等统一 401 `auth.token_invalid`（不区分「版本不对」与「凭证坏」，不泄细节）。两条用户 JWT 入口都查：`user_from_token`（`/auth/me`、`/my/*`）与 `user_identity`（`require_agent` 的 JWT 分支，`/agent/*`、`/chat/*`、`/wakes` 等）。
-    - **agent apikey**：`apikey.user_credential_version` 记录签发时 owner 的 `credential_version`；认证时与当前值比对，落后返回 **401 `auth.apikey_stale`**「口令已重置，该 apikey 已失效，请重新签发」。平台 agent（`owner_user_id IS NULL`）不参与比对。默认全量轮换意味着**重置口令仍会让该用户名下所有 agent 的 apikey 一起失效**（用新登录会话重签即恢复）；选择保留 agent 凭据时这些 key 不受影响。另注意：owner 账号 `active`（停用 / 启用）当前**不**参与 apikey 认证，属 #344 的范围，与本次轮换语义分开。
+    - **agent apikey**：`apikey.user_credential_version` 记录签发时 owner 的 `credential_version`；认证时与当前值比对，落后返回 **401 `auth.apikey_stale`**「口令已重置，该 apikey 已失效，请重新签发」。平台 agent（`owner_user_id IS NULL`）不参与比对。默认全量轮换意味着**重置口令仍会让该用户名下所有 agent 的 apikey 一起失效**（用新登录会话重签即恢复）；选择保留 agent 凭据时这些 key 不受影响。另注意：owner 用户账号 `active`（停用 / 启用）当前**不**参与 apikey 认证（#344 收口的是 agent 终态，不是用户账号停用），与本次轮换语义分开。
     - **配对码**：`pairing_code.user_credential_version` 同理；默认轮换下，重置前签发、尚未兑换的码兑换时返回 **403 `auth.pairing_code_stale`**「配对码已失效（口令已重置），请重新签发」。
-    - **已建立的 SSE 长连接**：连接建立时的凭证快照只在那一刻有效，三条流（`GET /chat/stream`、`GET /agent/events/stream`、`GET /turns/{batch_id}/events`）在流式循环里每 **30 秒**（`SSE_AUTH_RECHECK_SECONDS`，`identity/api/deps.py`）回库复查一次；失效立即推 `event: auth_revoked`（`data: {"reason":"token_version","code":"<原因>"}`，`code` 取值 `auth.token_invalid` / `auth.apikey_invalid` / `auth.apikey_expired` / `auth.apikey_stale` / `agent.deleted` / `agent.disabled`；`reason` 沿用历史值，客户端按 `code` 区分原因）并关闭连接，不再推送新内容、也不补发撤销前的历史。复查判据与普通请求一致：用户 JWT 比 `token_version` + 账号 active；apikey 要求 key 仍 active、未过期、agent 未删除/停用（#343 的 `agent_access_block_reason`，deleted 优先）、owner 的 `credential_version` 未变（与 `Authenticate` 同一判据，**不额外看 owner.active**，否则会出现「新请求能过、SSE 每 30s 被踢」的抖动）。30s 远小于常见反代 60s 空闲超时，心跳仍按各端点原节奏（7.5–15s）发送，不会为了复查把空闲连接断开。
+    - **已建立的 SSE 长连接**：连接建立时的凭证快照只在那一刻有效，三条流（`GET /chat/stream`、`GET /agent/events/stream`、`GET /turns/{batch_id}/events`）在流式循环里每 **30 秒**（`SSE_AUTH_RECHECK_SECONDS`，`identity/api/deps.py`）回库复查一次；失效立即推 `event: auth_revoked`（`data: {"reason":"token_version","code":"<原因>"}`，`code` 取值 `auth.token_invalid` / `auth.apikey_invalid` / `auth.apikey_expired` / `auth.apikey_stale` / `agent.deleted` / `agent.disabled`；`reason` 沿用历史值，客户端按 `code` 区分原因）并关闭连接，不再推送新内容、也不补发撤销前的历史。复查判据与普通请求一致：用户 JWT 比 `token_version` + 账号 active；apikey 要求 key 仍 active、未过期、agent 未删除/停用（`agent_access_block_reason`，deleted 优先）、owner 的 `credential_version` 未变（与 `Authenticate` 同一判据，**不额外看 owner 用户账号 active**——#344 收口的是 agent 终态，用户账号停用对 apikey 的影响未在本 PR 改动，否则会出现「新请求能过、SSE 每 30s 被踢」的抖动）。`/agent/events/stream` 另有 #344 的 10s agent 状态复查（状态一变即断流），与 30s 凭证复查并存。30s 远小于常见反代 60s 空闲超时，心跳仍按各端点原节奏（7.5–15s）发送，不会为了复查把空闲连接断开。
     - **远程 `/mcp`**：Streamable HTTP 每个请求独立鉴权（无长连接），apikey 失效时原样返回 401 + `auth.apikey_stale` 文案（`mcp_http.McpAuthMiddleware` 只对领域异常透传，其他异常仍是通用 401），不需要 SSE 那套复查。
     - **缺 `ver` 的兼容窗口（明确取舍）**：迁移前签发的 JWT 没有 `ver`，按 0 处理；账号从未改过口令（`token_version=0`）时继续有效，最长到它自己的过期时间——默认 `USER_JWT_TTL_HOURS=168`（7 天），配置调大则窗口同比放大。第一次改口令把版本推到 1 后，所有缺 `ver` 的旧 token 立即失效。`20261295` 拆出 `credential_version` 时，迁移内把它的初值对齐到当时的 `token_version`：升级前已因重置被拒的旧 apikey / 配对码（记 0、账号会话水位 ≥1）升级后仍按落后被拒，不会因为拆列复活；升级前重置后新签的凭据也不会被误判失效。用户侧当前没有自助改口令 / 登出入口，`ResetUserPassword`（`POST /api/v1/admin/users/{id}/password`）是唯一改口令路径，已纳入；`change_password`（`/admin/auth/password`）改的是 `admin_user`，走 Cookie 会话且已 revoke 全部会话，与用户 JWT 无关。
 - **登录/注册防爆破（VULN-05）**：计数与锁定统一落 PostgreSQL `auth_throttle` 表（迁移 `20261291_auth_throttle`），每个 key 一行，用 `SELECT ... FOR UPDATE` 行锁串行化「读计数 → 加一 → 判锁」，**跨进程 / 多实例下正确**，不依赖进程内 TTLCache 或当前未接线的 Redis（多实例边界：只要求各实例连同一个 PG；不依赖本机内存或共享时钟，`now_utc` 取各自进程时间，时钟漂移只影响锁到期判定秒级误差）。IP 不落明文：先经 HMAC（`AUTH_THROTTLE_IP_HASH_SECRET`，留空用 `USER_JWT_SECRET`）成定长 token 再进 key。行按 `updated_at` 保留期 + 进程级间隔机会式清扫（`AUTH_THROTTLE_RETENTION_HOURS` / `AUTH_THROTTLE_CLEANUP_INTERVAL_SECONDS`），清扫条件同时要求「不在锁定期」，并发清扫不会误删活跃 key。
@@ -76,11 +76,16 @@ code_anchor: [backend/app/shared/security]
 
 | 阶段 | 动作 | 约束 |
 |---|---|---|
-| 签发 | 配对码换 apikey | 配对码一次性、24h 过期 |
-| 使用 | 请求带 apikey / session | 库存 hash，明文不落盘 |
+| 签发 | 配对码换 apikey | 配对码一次性、24h 过期；签发入口（配对码 / 直发 apikey）对停用 agent 一律 409 `agent.disabled`，软删 404 `agent.not_owned` |
+| 使用 | 请求带 apikey / session | 库存 hash，明文不落盘；**认证层同时校验 agent 可用性**：`deleted_at` → 401 `agent.deleted`、`status=disabled` → 401 `agent.disabled`（`paused` 放行）。不批量吊销旧 key，而是认证处拒用；MCP 与 REST 同一个错误码位置（`data.code`） |
 | 轮换 | 重签发新 apikey | 旧 key 有宽限期（可配），滚动过渡 |
 | 撤销 | 立即失效 | 撤销写审计，连带 session 全部 revoke |
 | 配额 | token 预算挂 apikey | 超限熔断（anomaly_pause） |
+
+- **用户 JWT 不绕过 agent 状态，但错误码按通道分开**：用户 JWT + `X-Arena-Agent` 选中已停用/软删的 agent 时，写路径（`require_agent`）与 agent 作用域接口（`require_agent_scope`，如 `/agents/{id}/outputs` 读写）一律 **403** `agent.disabled` / `agent.deleted`；只有显式的只读历史入口（`require_read_agent`，如 `GET /chat/messages` / 附件下载）仍允许看已删 agent 的历史。401 只留给凭据本身失效（apikey 无效/过期、JWT 过期/吊销）——前端 `frontend/src/lib/api.ts` 只对 401 且 `data.code` 属会话失效类（`auth.token_invalid` / `auth.missing_token`）才清登录态，403 不清，避免把用户踢回登录页。apikey 认证入口（`Authenticate`）仍是 401：那是凭证通道自己的语义，调用方该去查 key。
+- **agent 作用域接口读也拒**：停用/软删 agent 的 outputs 读写都按「停用即全停」403（不是只挡写）——只读历史的口子只给显式 `include_deleted=True` 的聊天/记忆入口，不扩散到 agent 私有产出。
+- **停用是终态**：管理员 `PATCH /admin/agents/{id}/status` 与 owner `POST /my/agents/{id}/status` 都不接受 `disabled → active`（409 `agent.status_terminal`）。要恢复只能吊销旧凭据后重新接入，旧 key 不会因任何状态变化复活。
+- **内部成交路径同样关门**：matcher（含 09:25 开盘竞价结算）在成交前复查 agent 状态，停用/软删的 agent 的在途委托解冻作废；保护 trigger 不评估其 ARMED 腿。认证层只管新请求，队列里的旧委托不能替停用 agent 继续花钱。
 
 ## 六、注入防护（外部数据 ≠ 指令）
 

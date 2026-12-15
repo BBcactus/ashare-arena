@@ -442,7 +442,11 @@ class SqlIdentityRepository:
         return (await self._with_links([_agent(row)]))[0]
 
     async def get_agent_for_update(self, agent_id: UUID) -> Agent | None:
-        """`SELECT ... FOR UPDATE` 锁 agent 行，串行化「删除 vs 签发凭据」。
+        """`SELECT ... FOR UPDATE` 锁 agent 行：删除/签发凭据串行化，停启用也共用。
+
+        两个用途共用一把锁，文档见 `IdentityRepositoryPort.get_agent_for_update`：
+        删除 vs 兑换配对码/发 apikey 要串行，`SetAgentStatus` 的「读现状 → 写目标
+        状态」也要在同一行锁内（PR #344 复评 P3），否则并发停用会被 owner 恢复覆盖。
 
         `populate_existing=True` 是必需的：等锁期间对方可能已提交软删，SQLAlchemy 默认
         会把 identity map 里的旧对象原样返回，那就读不到刚提交的 `deleted_at`。

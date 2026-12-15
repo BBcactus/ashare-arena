@@ -153,9 +153,13 @@ def _header(scope: Scope, name: bytes) -> str:
 async def _deny(
     send: Send, status: int, message: str, *, code: str | None = None
 ) -> None:
-    payload: dict[str, Any] = {"error": message, "data": None}
-    if code is not None:
-        payload["code"] = code
+    # 与 REST 的错误 envelope 同形：领域错误码在 `data.code`（REST 是
+    # `api_error().data.code`），`error` 仍是给人看的文案。不要把 code 放顶层——
+    # 两条认证通道同一个字段位置，agent 才不用按通道分支解析。
+    payload: dict[str, Any] = {
+        "error": message,
+        "data": {"code": code} if code is not None else None,
+    }
     body = json.dumps(payload, ensure_ascii=False).encode()
     await send(
         {
@@ -189,8 +193,9 @@ class McpAuthMiddleware:
         try:
             identity = await authenticate_key(key)
         except DomainError as exc:
-            # `/mcp` 每请求独立鉴权，没有长连接要断；口令重置轮换过的 apikey 在这里
-            # 原样透传 `auth.apikey_stale`（含「请重新签发」文案），与 REST 入口一致。
+            # 身份已判定但不可用：终态 agent（停用/删除）与口令重置轮换过的 apikey
+            # 都在这里原样透传错误码与文案（含「请重新签发」）；`/mcp` 每请求独立
+            # 鉴权，没有长连接要断，工具调用一次都不执行。
             await _deny(send, exc.http_status, exc.message, code=exc.code)
             return
         except Exception:  # noqa: BLE001 — 数据库不可达等一律按未授权，不外泄内部异常

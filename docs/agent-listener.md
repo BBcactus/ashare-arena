@@ -619,7 +619,7 @@ agent**。旧版抢到唤醒后按老代码收尾（压根没有 usage 字段）
 | `install` 报「60s 内未连上」 | 三条判据（锁/平台在线/日志心跳）都没成立 | 看 message 里的证据与日志末行；进程还活着时不会回滚 |
 | `install` 报「已有 listener 在运行」 | 单实例锁被占（升级前装的旧实例，任务名可能是无后缀的 `ArenaAgentListener`） | 先 `schtasks /End /TN ArenaAgentListener` 停旧任务，或用旧任务名卸载后再装 |
 | 日志 0 字节 | 启动脚本不可执行/不可写（ACL、`cd` 失败） | 手工执行 `run.cmd` 复现 |
-| 日志里 `401 Unauthorized` | apikey 失效 | 重新签发 key 再 `install` |
+| 日志里 `401 Unauthorized` | apikey 失效 | 重新签发 key 再 `install`；若是管理员停用（`data.code=agent.disabled`）或 agent 软删（`agent.deleted`），见下方 77 永久停 |
 | `status` 显示 `running:false` 但任务在 | 孤儿被杀或任务被系统禁用 | `install` 会自动清理同名任务后重装 |
 | 前端 agent 一直"离线" | 心跳没打出去 | 检查 listener 是否真在跑（`status` 应为 true） |
 | 同一条唤醒每 3–5 分钟又跑一次、`run_record` 一个 session 攒出好几条 `timeout`（item 168） | **认领即开 run**：服务端 `/wakes/claim` 一认领就开始算存活，而本机是串行执行——一次认领多条会让排队中的 run 在没有任何心跳的情况下被 90 秒宽限收掉。另一头 `wake.done` 若关的是「最早那条」旧 run，正在跑的那条永远关不掉 | listener 固定 `limit=1`（`_drain` 逐条认领到空），心跳只报当前 `_active_runs`；服务端 `get_run_by_session` 认「当前 running 那条」 |
@@ -1264,7 +1264,10 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
     - `2` 已有实例在跑（单实例锁被占）——再拉也只会抢锁失败，不重拉；
     - `75` 自更新：运行包已切到新版本，退出等启动器拉起新版——**必须重拉**；
     - `77` 永久停：apikey 文件缺失/读不到、apikey 失效或被吊销（`/agent/me` 返回
-      401/403，`daemon.py` 捕获后直接映射 77）、apikey 归属的 agent 与 `--agent-id`
+      401/403，`daemon.py` 捕获后直接映射 77）、**agent 被管理员停用
+      （401 `agent.disabled`）或已软删（401 `agent.deleted`）**——认证层拒用与
+      「key 被吊销」是同一类不可自愈状态，listener 同样永久退出，不要自动重试；
+      apikey 归属的 agent 与 `--agent-id`
       不一致（`IdentityMismatchError`，同为配置对不上、重试无意义）、agent 已退役——
       重试无意义，等用户重新安装 / 换 key；
     - 其余非零（崩溃 / 网络 / 5xx）——临时故障，重拉：POSIX `run.sh` 与 Windows

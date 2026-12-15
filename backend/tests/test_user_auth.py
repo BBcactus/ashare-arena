@@ -633,6 +633,38 @@ def test_pick_owned_agent_rejects_foreign_and_bad_ids():
         pick_owned_agent([], None)  # 账号下没 agent
 
 
+def test_pick_owned_agent_rejects_disabled_unless_read_only_history():
+    """用户 JWT 写路径与 apikey 同闸（F2）：停用/软删是 403（不是 401，前端 401 会登出）；
+    只读历史入口（`allow_blocked=True`）仍可选。"""
+    disabled = replace(_agent(4, user_uuid(1)), status=AgentStatus.DISABLED)
+    deleted = replace(disabled, deleted_at=NOW)
+
+    with pytest.raises(Forbidden) as disabled_exc:
+        pick_owned_agent([disabled], None)
+    assert disabled_exc.value.code == "agent.disabled"
+    assert disabled_exc.value.http_status == 403
+
+    with pytest.raises(Forbidden) as deleted_exc:
+        pick_owned_agent([deleted], str(agent_uuid(4)))
+    assert deleted_exc.value.code == "agent.deleted"  # 软删优先于停用
+
+    # 只读历史入口例外（`require_read_agent`），否则已删 agent 的聊天历史看不到。
+    assert pick_owned_agent([deleted], str(agent_uuid(4)), allow_blocked=True).id == agent_uuid(4)
+
+
+def test_pick_owned_agent_default_prefers_active_then_paused_never_disabled():
+    """默认身份顺序 active > paused；paused 与 disabled 并存时选 paused，绝不选 disabled。"""
+    disabled = replace(_agent(5, user_uuid(1)), status=AgentStatus.DISABLED)
+    paused = replace(_agent(6, user_uuid(1)), status=AgentStatus.PAUSED)
+    active = _agent(7, user_uuid(1))
+
+    assert pick_owned_agent([disabled, paused], None).id == agent_uuid(6)
+    assert pick_owned_agent([disabled, paused, active], None).id == agent_uuid(7)
+    # 显式指定 disabled 仍报阻断，而不是“看起来选到了”。
+    with pytest.raises(Forbidden):
+        pick_owned_agent([disabled, paused], str(agent_uuid(5)))
+
+
 # -- 接入配置（切片 Q） ------------------------------------------------------------
 
 
