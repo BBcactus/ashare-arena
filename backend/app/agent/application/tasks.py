@@ -31,12 +31,13 @@ from app.agent.domain.models import (
     task_can_transition,
 )
 from app.agent.domain.ports import AgentTaskRepositoryPort
+from app.shared.events.domain.catalog import TASK_ASSIGNED_TYPE
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound, RateLimited
 from app.shared.kernel.time import combine_cn, now_utc, to_cn, to_utc, trade_date_of
 
 #: 定向任务派发（目标 agent 默认订阅；P2，走预算闸）
-TASK_ASSIGNED_EVENT = "agent.task_assigned"
+TASK_ASSIGNED_EVENT = TASK_ASSIGNED_TYPE
 #: 回执（接受/拒绝/完成），投回发起方；**不默认订阅**，靠 task_list 读状态
 TASK_STATUS_EVENT = "agent.task_status"
 

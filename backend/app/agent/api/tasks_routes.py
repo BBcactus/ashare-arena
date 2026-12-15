@@ -37,6 +37,7 @@ from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
+from app.shared.events.infrastructure.directory import SqlDeliveryScope
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
@@ -57,10 +58,17 @@ def ok(fact=None, **kwargs) -> dict:
     return api_ok(_tool_ok(fact, **kwargs).to_dict())
 
 
+def _publisher(session) -> PublishEvent:
+    """任务事件跨 agent 投递：必须带投递授权投影（同 owner / 同房间才放行）。"""
+    return PublishEvent(
+        SqlEventStore(session), delivery_scope=SqlDeliveryScope(session)
+    )
+
+
 def _assigner(repo: SqlAgentTaskRepository, session) -> AssignTask:
     return AssignTask(
         repo,
-        publish=PublishEvent(SqlEventStore(session)),
+        publish=_publisher(session),
         max_depth=settings.task_max_depth,
         out_per_day=settings.task_out_per_day,
         in_per_day=settings.task_in_per_day,
@@ -167,7 +175,7 @@ async def accept_task(identity: AgentIdentityDep, task_id: int) -> dict:
     async with session_scope() as session:
         repo = SqlAgentTaskRepository(session)
         fact = await AcceptTask(
-            repo, publish=PublishEvent(SqlEventStore(session))
+            repo, publish=_publisher(session)
         ).execute(agent_id=identity.agent.id, task_id=task_id)
         await audit_record(
             session,
@@ -190,7 +198,7 @@ async def decline_task(
     async with session_scope() as session:
         repo = SqlAgentTaskRepository(session)
         fact = await DeclineTask(
-            repo, publish=PublishEvent(SqlEventStore(session))
+            repo, publish=_publisher(session)
         ).execute(agent_id=identity.agent.id, task_id=task_id, reason=body.reason)
         await audit_record(
             session,
@@ -213,7 +221,7 @@ async def complete_task(
     async with session_scope() as session:
         repo = SqlAgentTaskRepository(session)
         fact = await CompleteTask(
-            repo, publish=PublishEvent(SqlEventStore(session))
+            repo, publish=_publisher(session)
         ).execute(agent_id=identity.agent.id, task_id=task_id, result=body.result)
         await audit_record(
             session,

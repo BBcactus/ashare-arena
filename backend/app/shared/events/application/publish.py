@@ -26,6 +26,12 @@ from uuid import UUID
 
 from app.shared.events.application.wake_signal import notify_wake_queued
 from app.shared.events.domain.admin import GATE_SCOPED_OUT
+from app.shared.events.domain.authorization import (
+    DeliveryActor,
+    actor_from_origin,
+    ensure_delivery_authorized,
+    self_targeted_event,
+)
 from app.shared.events.domain.budget import BudgetLimits, day_start, quiet_until
 from app.shared.events.domain.catalog import (
     MAX_SELF_TRIGGERS_PER_DAY,
@@ -47,7 +53,11 @@ from app.shared.events.domain.models import (
     PublishReceipt,
     WakePolicyRecord,
 )
-from app.shared.events.domain.ports import AccountAudiencePort, EventStorePort
+from app.shared.events.domain.ports import (
+    AccountAudiencePort,
+    DeliveryScopePort,
+    EventStorePort,
+)
 from app.shared.events.domain.priority import (
     HUMAN_DIRECTIVE,
     MAX_WAKE_PRIORITY,
@@ -219,6 +229,12 @@ class PublishEvent:
 
     store: EventStorePort
     audience: AccountAudiencePort | None = None
+    #: 投递授权（`domain/authorization.py`）：agent 来源的事件只允许投给自己 / 同 owner
+    #: 的 agent / 同一房间成员。`None` 时跨 agent 投递一律拒绝（fail-closed）；
+    #: 只投给自己的事件不需要它。
+    delivery_scope: DeliveryScopePort | None = None
+    #: 调用方身份；缺省按 `event.origin` 推导（进程内调用都自己写 origin）。
+    actor: DeliveryActor | None = None
     #: 三级 token 硬闸的取值（item 111 / S1）；`wake_policy.budget.max_tokens_per_day`
     #: 逐 agent 覆盖 agent 日档，没写就用这里的默认值（owner 定：100M 不动）
     limits: BudgetLimits = field(default_factory=BudgetLimits)
@@ -253,6 +269,14 @@ class PublishEvent:
         # agent 不能自建 schedule tick（否则可无限自唤醒）
         if event.type in SCHEDULE_TYPES and event.origin.startswith("agent:"):
             raise Forbidden("agent 不能自建 schedule 事件（防自激）")
+        # 投递授权：agent 来源的事件只能是「投给自己 / 同 owner 的 agent / 同一房间成员」。
+        # 必须在 append/入队之前判定（拒绝不能留下 event / wake_queue 残留）。
+        actor = self.actor or actor_from_origin(event.origin)
+        if event.type == SELF_TRIGGER_TYPE and actor.kind == "agent" and actor.agent_id is not None:
+            event = self_targeted_event(event, actor.agent_id)
+        await ensure_delivery_authorized(
+            event, actor, self.delivery_scope, wake_agents=wake_agents
+        )
         # 自建触发配额在**发布层**生效（item 92）：专用端点 `/events/self-trigger`
         # 与通用 `POST /events` 走同一个 PublishEvent，换端点/换 severity 都不能绕过。
         # 并发下 count → insert 是竞态（审计 P2-1）：先拿事务级 advisory lock 把同一

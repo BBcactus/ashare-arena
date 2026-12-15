@@ -39,6 +39,16 @@ DONE = ConversationEventKind.DONE
 # -- Fake 事件仓储 ------------------------------------------------------------
 
 
+class FakeDeliveryScope:
+    """房间成员/归属投影：这些用例只关心投递账本，固定 agent 1 在房内。"""
+
+    async def owners_of(self, agent_ids: list[uuid.UUID]) -> dict[uuid.UUID, uuid.UUID | None]:
+        return {agent_id: None for agent_id in agent_ids}
+
+    async def room_member_ids(self, room_id: int) -> frozenset[uuid.UUID]:
+        return frozenset({agent_uuid(1)})
+
+
 class FakeStore:
     """最小事件仓储：append / add_deliveries / list_policies / commit。
 
@@ -197,7 +207,7 @@ async def test_dm_turn_publishes_one_agent_reply_without_waking() -> None:
     fact = await AppendTurnEvents(
         conversations,  # type: ignore[arg-type]
         chat,  # type: ignore[arg-type]
-        events=PublishEvent(store),  # type: ignore[arg-type]
+        events=PublishEvent(store, delivery_scope=FakeDeliveryScope()),  # type: ignore[arg-type]
         directory=FakeDirectory("alpha"),  # type: ignore[arg-type]
     ).execute(
         agent_id=agent,
@@ -237,7 +247,7 @@ async def test_group_turn_publishes_agent_reply_with_room_fields() -> None:
         conversations,  # type: ignore[arg-type]
         chat,  # type: ignore[arg-type]
         rooms,  # type: ignore[arg-type]
-        events=PublishEvent(store),  # type: ignore[arg-type]
+        events=PublishEvent(store, delivery_scope=FakeDeliveryScope()),  # type: ignore[arg-type]
     ).execute(
         agent_id=agent,
         batch_id=room_batch_id(room.id, agent, "c1"),
@@ -272,7 +282,7 @@ async def test_agent_reply_deduped_when_listener_repushes_same_batch() -> None:
         conversations,  # type: ignore[arg-type]
         chat,  # type: ignore[arg-type]
         rooms,  # type: ignore[arg-type]
-        events=PublishEvent(store),  # type: ignore[arg-type]
+        events=PublishEvent(store, delivery_scope=FakeDeliveryScope()),  # type: ignore[arg-type]
     )
     events = [(DONE, {"text": "看好银行"}, "e1")]
 

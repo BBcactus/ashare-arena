@@ -130,7 +130,10 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.infrastructure.access import SESSION_HEADER
-from app.shared.events.infrastructure.directory import SqlAgentDirectory
+from app.shared.events.infrastructure.directory import (
+    SqlAgentDirectory,
+    SqlDeliveryScope,
+)
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
@@ -680,7 +683,10 @@ async def self_trigger(body: SelfTriggerBody, identity: AgentIdentityDep):
         if body.room_id is not None:
             fact = await CreateRoomMention(
                 SqlRoomRepository(session),
-                PublishEvent(SqlEventStore(session)),
+                PublishEvent(
+                    SqlEventStore(session),
+                    delivery_scope=SqlDeliveryScope(session),
+                ),
                 SqlAgentDirectory(session),
             ).execute(
                 room_id=body.room_id,
@@ -1822,7 +1828,10 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
             SqlConversationRepository(session),
             SqlAgentRepository(session),
             SqlRoomRepository(session),
-            PublishEvent(SqlEventStore(session)),
+            PublishEvent(
+                SqlEventStore(session),
+                delivery_scope=SqlDeliveryScope(session),
+            ),
             SqlAgentDirectory(session),
         ).execute(
             agent_id=agent_id,

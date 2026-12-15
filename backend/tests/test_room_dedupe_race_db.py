@@ -30,6 +30,7 @@ from app.agent.application.rooms import AppendRoomAgentReply, SendRoomMessage
 from app.agent.domain.models import RoomSender
 from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.shared.events.application.publish import PublishEvent
+from app.shared.events.infrastructure.directory import SqlDeliveryScope
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 
@@ -220,7 +221,11 @@ async def test_concurrent_append_room_agent_reply_same_batch_id(db_ready: None) 
     async def reply_once() -> dict:
         async with session_scope() as session:
             return await AppendRoomAgentReply(
-                SqlRoomRepository(session), PublishEvent(SqlEventStore(session))
+                SqlRoomRepository(session),
+                PublishEvent(
+                    SqlEventStore(session),
+                    delivery_scope=SqlDeliveryScope(session),
+                ),
             ).execute(
                 room_id=room_id,
                 agent_id=agent,

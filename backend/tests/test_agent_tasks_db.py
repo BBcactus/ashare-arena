@@ -80,7 +80,7 @@ async def env() -> AsyncIterator[Env]:
                     "principal": principal_uuid(BASE_PRINCIPAL + index),
                     "name": f"task-{key}-{suffix}",
                     "ns": f"task-{suffix}-{key}",
-                    "owner": OWNER_ID if key == "A" else None,
+                    "owner": OWNER_ID,
                 },
             )
             ids[key] = row.scalar_one()
