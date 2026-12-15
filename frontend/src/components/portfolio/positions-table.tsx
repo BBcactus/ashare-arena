@@ -103,6 +103,6 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
     { key: "openedAt", label: "买入时间", width: 145, value: (row) => row.opened_at,
       render: (row) => <span className="text-xs text-muted-foreground" title="本轮持仓首次买入时间">{row.opened_at ? formatTradeTime(row.opened_at) : "—"}</span> },
   ];
-  return <DataTable rows={positions} columns={columns.map((column) => ({...column, className: "text-right tabular-nums"}))}
+  return <DataTable rows={positions} columns={columns.map((column) => ({ ...column, align: "right", className: "tabular-nums" }))}
     storageKey="ashare.portfolio.positions.v2" rowKey={(row) => row.code} />;
 }

@@ -32,7 +32,8 @@ const COLUMNS: DataColumn<RelativeStrengthRankingItem>[] = [
     label: "位次",
     width: 72,
     sortable: false,
-    className: "text-right tabular-nums",
+    align: "right",
+    className: "tabular-nums",
     render: (row) => row.rank ?? "—",
   },
   {
@@ -70,7 +71,8 @@ const COLUMNS: DataColumn<RelativeStrengthRankingItem>[] = [
     label: "相对强度",
     width: 112,
     sortable: false,
-    className: "text-right tabular-nums",
+    align: "right",
+    className: "tabular-nums",
     render: (row) => (
       <span className={cn("font-medium", changeClass(row.rs))}>
         {formatRelativeStrength(row.rs)}
@@ -82,7 +84,8 @@ const COLUMNS: DataColumn<RelativeStrengthRankingItem>[] = [
     label: "分位",
     width: 88,
     sortable: false,
-    className: "text-right tabular-nums",
+    align: "right",
+    className: "tabular-nums",
     render: (row) =>
       row.rs_percentile === null
         ? "—"
@@ -93,7 +96,8 @@ const COLUMNS: DataColumn<RelativeStrengthRankingItem>[] = [
     label: "个股收益",
     width: 100,
     sortable: false,
-    className: "text-right tabular-nums",
+    align: "right",
+    className: "tabular-nums",
     render: (row) => (
       <span className={changeClass(row.stock_return)}>
         {formatRatioPct(row.stock_return)}
@@ -105,7 +109,8 @@ const COLUMNS: DataColumn<RelativeStrengthRankingItem>[] = [
     label: "基准收益",
     width: 100,
     sortable: false,
-    className: "text-right tabular-nums",
+    align: "right",
+    className: "tabular-nums",
     render: (row) => (
       <span className={changeClass(row.benchmark_return)}>
         {formatRatioPct(row.benchmark_return)}

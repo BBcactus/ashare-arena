@@ -176,11 +176,11 @@ export function AdminUsersPage() {
                 <TableRow>
                   <TableHead className="w-[28%]">用户</TableHead>
                   <TableHead className="w-[80px]">状态</TableHead>
-                  <TableHead className="w-[65px]">Agent</TableHead>
-                  <TableHead className="w-[65px]">账户</TableHead>
+                  <TableHead className="w-[65px] text-right">Agent</TableHead>
+                  <TableHead className="w-[65px] text-right">账户</TableHead>
                   <TableHead className="w-[135px]">最近登录</TableHead>
                   <TableHead className="w-[135px]">注册</TableHead>
-                  <TableHead className="w-[64px]">操作</TableHead>
+                  <TableHead className="w-[64px] text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
