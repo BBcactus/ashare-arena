@@ -33,7 +33,7 @@ code_anchor: []
 | 图表 | ECharts | K线/分时/水位图 |
 | 服务端状态 | TanStack Query | 数据获取 |
 | 客户端状态 | zustand | UI 状态 |
-| 路由 | react-router-dom | 前端路由 |
+| 路由 | react-router | 前端路由 |
 | 图标 | lucide-react | 图标统一 |
 
 ## ② 迁移旧项目（已经造好的轮子，别重写）

@@ -7,7 +7,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { formatAmount } from "@/lib/format";
 import { useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router";
 
 import { KlineChart } from "@/components/charts/KlineChart";
 import { MinuteChart } from "@/components/charts/MinuteChart";

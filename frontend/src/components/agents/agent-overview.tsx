@@ -10,7 +10,7 @@ import { EmptyState } from "@/components/market/data-state";
  * 只是这里只取前 5 条，点「查看全部」再进动态 tab。
  */
 import { AlertTriangle, ChevronRight, Wallet } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

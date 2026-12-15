@@ -1,7 +1,7 @@
 import { CardTitle, Card, CardContent, CardHeaderRow } from "@/components/ui/card";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { ArrowUpRight } from "lucide-react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
