@@ -125,6 +125,8 @@ def _user_account(row: UserAccountRow) -> UserAccount:
         username=row.username,
         display_name=row.display_name,
         status=row.status,
+        token_version=row.token_version,
+        credential_version=row.credential_version,
         last_login_at=row.last_login_at,
         created_at=row.created_at,
     )
@@ -140,6 +142,7 @@ def _api_key(row: ApiKeyRow) -> ApiKey:
         last_used_at=row.last_used_at,
         created_at=row.created_at,
         revoked_at=row.revoked_at,
+        user_credential_version=row.user_credential_version,
     )
 
 
@@ -153,6 +156,7 @@ def _pairing(row: PairingCodeRow) -> PairingCode:
         used_at=row.used_at,
         engine=AgentEngine.parse(row.engine),
         created_at=row.created_at,
+        user_credential_version=row.user_credential_version,
     )
 
 
@@ -729,6 +733,31 @@ class SqlIdentityRepository:
         )
         await self.session.flush()
 
+    async def bump_user_token_version(self, user_account_id: UUID) -> int | None:
+        # 用 `token_version = token_version + 1` 而不是「读出来 +1 再写」：
+        # 并发改口令/重置时由数据库行级串行化，不会丢更新、也不会把一次重置算两次。
+        result = await self.session.execute(
+            update(UserAccountRow)
+            .where(UserAccountRow.id == user_account_id)
+            .values(token_version=UserAccountRow.token_version + 1)
+            .returning(UserAccountRow.token_version)
+        )
+        await self.session.flush()
+        new_version = result.scalar_one_or_none()
+        return int(new_version) if new_version is not None else None
+
+    async def bump_user_credential_version(self, user_account_id: UUID) -> int | None:
+        # 与 bump_user_token_version 同一写法：数据库原子自增，并发重置不丢更新。
+        result = await self.session.execute(
+            update(UserAccountRow)
+            .where(UserAccountRow.id == user_account_id)
+            .values(credential_version=UserAccountRow.credential_version + 1)
+            .returning(UserAccountRow.credential_version)
+        )
+        await self.session.flush()
+        new_version = result.scalar_one_or_none()
+        return int(new_version) if new_version is not None else None
+
     async def update_user_status(
         self, user_account_id: UUID, *, status: str
     ) -> UserAccount | None:
@@ -774,6 +803,7 @@ class SqlIdentityRepository:
         key_hash: str,
         name: str,
         expires_at: datetime | None,
+        user_credential_version: int = 0,
     ) -> ApiKey:
         row = ApiKeyRow(
             principal_id=principal_id,
@@ -781,6 +811,7 @@ class SqlIdentityRepository:
             name=name,
             expires_at=expires_at,
             status=ApiKeyStatus.ACTIVE.value,
+            user_credential_version=user_credential_version,
         )
         self.session.add(row)
         await self.session.flush()
@@ -826,6 +857,7 @@ class SqlIdentityRepository:
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
+        user_credential_version: int = 0,
     ) -> PairingCode:
         row = PairingCodeRow(
             principal_id=principal_id,
@@ -833,6 +865,7 @@ class SqlIdentityRepository:
             code_hash=code_hash,
             engine=engine,
             expires_at=expires_at,
+            user_credential_version=user_credential_version,
         )
         self.session.add(row)
         await self.session.flush()

@@ -1335,13 +1335,16 @@ username        text UNIQUE    -- 小写，3-32 位 [a-z0-9_.-]
 password_hash   text           -- pbkdf2_sha256$<iterations>$<salt>$<hash>，绝不存明文
 display_name    text
 status          text           -- active 启用 / disabled 禁用
+token_version   bigint NOT NULL DEFAULT 0  -- 会话水位：改口令/重置总是 +1，旧 JWT 的 ver 落伍即 401
+credential_version bigint NOT NULL DEFAULT 0  -- agent 凭据水位：重置默认 +1（轮换 apikey/配对码），可显式保留
 last_login_at   timestamptz NULL
 created_at      timestamptz
 CREATE INDEX ix_user_account_status (status)
 ```
 
 > **双路身份**：用户走 `/auth/*`（账号密码换 JWT），agent 走 `/agent/*`（`sk-xxx` apikey）。
-> JWT 里只放 `sub`(principal_id)/`uid`(user_account.id)/`name`/`iat`/`exp`/`typ=user`，**不放权限**——权限每次从库读。
+> JWT 里只放 `sub`(principal_id)/`uid`(user_account.id)/`name`/`ver`/`iat`/`exp`/`typ=user`，**不放权限**——权限每次从库读。
+> `ver` = 签发时的 `user_account.token_version`；请求回库比对，改口令 / 管理员重置把版本 +1 后旧 token 全部 401（迁移 `20261293_user_token_version`）。agent 凭据（apikey / 配对码）用独立的 `user_account.credential_version`（迁移 `20261295_cred_version_split`），重置默认一起 +1，也可显式保留。
 
 ### agent（agent 身份 + mandate 授权对象）
 ```
@@ -1437,6 +1440,7 @@ name            text
 status          text        -- active 有效 / revoked 已吊销 / expired 已过期
 expires_at      timestamptz
 last_used_at    timestamptz
+user_credential_version bigint NOT NULL DEFAULT 0  -- 签发时 owner 的 credential_version；口令重置（默认轮换）后落后即 401 auth.apikey_stale
 ```
 
 ### bridge_channel（各 agent 的桥接通道）
@@ -1463,8 +1467,11 @@ engine          text          -- claude / codex / opencode / dsh
 expires_at      timestamptz   -- 24h 过期
 used_at         timestamptz   -- 换到 apikey 即失效
 created_at      timestamptz
+user_credential_version bigint NOT NULL DEFAULT 0  -- 签发时 owner 的 credential_version；未兑换的码在口令重置（默认轮换）后 403 auth.pairing_code_stale
 索引 ix_pairing_code_agent(agent_id, used_at)
 ```
+
+> `apikey` / `pairing_code` 的 `user_credential_version` 由迁移 `20261294_credential_token_ver` 加列（原名 `user_token_version`）、`20261295_cred_version_split` 改名并拆出 `user_account.credential_version`（`NOT NULL DEFAULT 0`，加列不重写表；拆列时把凭据水位对齐到当时的会话水位，避免已撤销凭据复活）。平台 agent（`owner_user_id IS NULL`）固定 0，不参与比对。
 
 ### admin_role（后台角色 → 权限点）
 ```

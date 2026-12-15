@@ -251,6 +251,53 @@ class CreateAgent:
         return agent
 
 
+async def _owner_credential_version(
+    repo: IdentityRepositoryPort, owner_user_id: UUID | None
+) -> int | None:
+    """agent 归属用户当前的 `credential_version`（agent 凭据水位）。
+
+    平台 agent（`owner_user_id IS NULL`，owner 通道签发的公共 agent）没有用户水位，
+    固定按 0；归属用户已被删除时返回 None，由调用方按「凭据已失效」处理。
+    """
+    if owner_user_id is None:
+        return 0
+    owner = await repo.get_user_by_id(owner_user_id)
+    return None if owner is None else owner.credential_version
+
+
+async def apikey_identity_block(
+    repo: IdentityRepositoryPort,
+    key: ApiKey | None,
+    agent: Agent | None,
+    *,
+    now: datetime,
+) -> str | None:
+    """apikey 当前能否继续代表 agent：可用返回 None，否则返回错误码。
+
+    `Authenticate`（换身份）与 SSE 长连接复查共用这一处，key 有效性、agent 终态与
+    owner 水位规则都只写一份，避免两套实现以后分叉：
+
+    - key 不存在 / 非 active / 已过期 → `auth.apikey_invalid` / `auth.apikey_expired`
+      （认证方按「凭证坏了」处理，SSE 复查按收流处理）；
+    - agent 终态（#343：deleted 优先 → disabled，`paused` 不拦）；
+    - owner 的 `credential_version` 与签发时不一致 → `auth.apikey_stale`；平台 agent
+      （`owner_user_id IS NULL`）没有用户水位，按 0 比对。
+    """
+    if key is None or key.status != ApiKeyStatus.ACTIVE:
+        return "auth.apikey_invalid"
+    if key.expires_at is not None and key.expires_at <= now:
+        return "auth.apikey_expired"
+    if agent is None:
+        return "agent.deleted"
+    block = agent_access_block_reason(agent)
+    if block is not None:
+        return block
+    owner_version = await _owner_credential_version(repo, agent.owner_user_id)
+    if owner_version is None or key.user_credential_version != owner_version:
+        return "auth.apikey_stale"
+    return None
+
+
 @dataclass(slots=True)
 class IssuePairingCode:
     """签发一次性配对码（24h 有效，明文只返回这一次）。"""
@@ -276,12 +323,14 @@ class IssuePairingCode:
         # 否则「停用即全停」只挡住直发、挡不住绕过。
         _ensure_agent_can_issue_credential(agent, what="配对码")
         plain = new_secret("pair_")
+        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
         code = await self.repo.create_pairing_code(
             principal_id=agent.principal_id,
             agent_id=agent.id,
             code_hash=hash_secret(plain),
             expires_at=now + timedelta(hours=ttl_hours),
             engine=engine,
+            user_credential_version=owner_version or 0,
         )
         await self.repo.commit()
         return plain, code
@@ -320,6 +369,14 @@ class ExchangePairingCode:
             # 硬删后行已不在；软删/停用由 `_ensure_agent_can_issue_credential` 统一判。
             raise NotFound("agent 不存在", code="agent.not_owned")
         _ensure_agent_can_issue_credential(agent)
+        # 口令重置（默认轮换 agent 凭据）会把 owner 的 `credential_version` +1：
+        # 重置前签发、尚未兑换的码一并失效。版本比对放在原子占码之前，失败不烧码。
+        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
+        if owner_version is None or pairing.user_credential_version != owner_version:
+            raise Forbidden(
+                "配对码已失效（口令已重置），请重新签发",
+                code="auth.pairing_code_stale",
+            )
         # 原子闸：先查后写在并发下会 TOCTOU（6 路同时兑换全部成功）。
         # `claim_pairing_code` 是 `UPDATE ... WHERE used_at IS NULL RETURNING`，
         # 只有第一个请求能拿到；其余一律按「已使用」拒绝。
@@ -338,6 +395,7 @@ class ExchangePairingCode:
             key_hash=hash_secret(plain),
             name=name,
             expires_at=now + timedelta(days=ttl_days),
+            user_credential_version=owner_version,
         )
         if engine is not None:
             updated = await self.repo.set_agent_engine(agent.id, engine, now)
@@ -368,11 +426,13 @@ class IssueApiKey:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         _ensure_agent_can_issue_credential(agent)
         plain = new_secret(APIKEY_PREFIX)
+        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
         api_key = await self.repo.create_api_key(
             principal_id=agent.principal_id,
             key_hash=hash_secret(plain),
             name=name,
             expires_at=now + timedelta(days=ttl_days),
+            user_credential_version=owner_version or 0,
         )
         await self.repo.commit()
         return plain, api_key
@@ -398,6 +458,7 @@ class RevokeApiKey:
             last_used_at=key.last_used_at,
             created_at=key.created_at,
             revoked_at=now,
+            user_credential_version=key.user_credential_version,
         )
 
 
@@ -413,9 +474,7 @@ class Authenticate:
             return None
         now = now or now_utc()
         key = await self.repo.get_api_key_by_hash(hash_secret(plain_key))
-        if key is None or key.status != ApiKeyStatus.ACTIVE:
-            return None
-        if key.expires_at is not None and key.expires_at <= now:
+        if key is None:
             return None
         principal = await self.repo.get_principal(key.principal_id)
         agent = await self.repo.get_agent_by_principal(key.principal_id)
@@ -424,15 +483,30 @@ class Authenticate:
         # 停用/软删是终态：key 本身还有效也要拒绝，错误码带明确原因（删除优先）。
         # 这里**不再返回 None**——「key 坏了」与「agent 被停了」对调用方是两种
         # 完全不同的处置（前者换 key，后者重新接入），统一走这一个闸。
-        block = agent_access_block_reason(agent)
-        if block == "agent.deleted":
-            raise Unauthorized("agent 已删除，apikey 不可用", code=block)
-        if block == "agent.disabled":
-            raise Unauthorized("agent 已停用，apikey 不可用", code=block)
+        # 判据与 SSE 复查共用 `apikey_identity_block`，两处不会各自漂移。
+        problem = await apikey_identity_block(self.repo, key, agent, now=now)
+        if problem in ("auth.apikey_invalid", "auth.apikey_expired"):
+            return None
+        if problem == "agent.deleted":
+            raise Unauthorized("agent 已删除，apikey 不可用", code=problem)
+        if problem == "agent.disabled":
+            raise Unauthorized("agent 已停用，apikey 不可用", code=problem)
+        if problem is not None:
+            raise Unauthorized(
+                "口令已重置，该 apikey 已失效，请重新签发", code=problem
+            )
         if self.touch:
             await self.repo.touch_api_key(key.id, now)
             await self.repo.commit()
-        return AgentIdentity(principal=principal, agent=agent, api_key_id=key.id)
+        return AgentIdentity(
+            principal=principal,
+            agent=agent,
+            api_key_id=key.id,
+            auth_user_id=agent.owner_user_id,
+            auth_version=(
+                key.user_credential_version if agent.owner_user_id is not None else None
+            ),
+        )
 
 
 #: update 的「没传这个字段」哨兵：与显式传 None（清空 playbook 绑定）区分开。

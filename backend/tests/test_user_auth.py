@@ -29,6 +29,7 @@ from app.identity.application.users import (
     RegisterUser,
     load_user,
     pick_owned_agent,
+    token_version_matches,
 )
 from app.identity.domain import password as password_module
 from app.identity.domain.models import (
@@ -122,6 +123,24 @@ class FakeRepo:
         self, user_account_id: int, *, password_hash: str
     ) -> None:
         self.hashes[user_account_id] = password_hash
+
+    async def bump_user_token_version(self, user_account_id: int) -> int | None:
+        user = self.users.get(user_account_id)
+        if user is None:
+            return None
+        new_version = user.token_version + 1
+        self.users[user_account_id] = replace(user, token_version=new_version)
+        return new_version
+
+    async def bump_user_credential_version(self, user_account_id: int) -> int | None:
+        user = self.users.get(user_account_id)
+        if user is None:
+            return None
+        new_version = user.credential_version + 1
+        self.users[user_account_id] = replace(
+            user, credential_version=new_version
+        )
+        return new_version
 
     async def update_user_status(
         self, user_account_id: int, *, status: str
@@ -321,6 +340,35 @@ async def test_login_issues_token_and_touches_last_login():
     assert payload["uid"] == user.id
     assert repo.logins and repo.logins[0][0] == user.id
     assert expires_at > datetime.now(UTC)
+
+
+@pytest.mark.asyncio
+async def test_login_token_carries_current_token_version():
+    repo = FakeRepo()
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    token, _, user = await _login(repo).execute(username="awu", password="12345678")
+    payload = decode_token(token, secret=SECRET)
+    assert payload["ver"] == 0 == user.token_version
+
+
+def test_token_version_matches_legacy_tokens_and_bump():
+    user = UserAccount(
+        id=user_uuid(7),
+        principal_id=principal_uuid(7),
+        username="awu",
+        display_name="awu",
+    )
+    # 加列前签发的 token 没有 ver：账号没改过口令时按 0 兼容。
+    assert token_version_matches({"uid": str(user.id)}, user) is True
+    assert token_version_matches({"ver": 0}, user) is True
+
+    bumped = replace(user, token_version=1)
+    assert token_version_matches({"ver": 0}, bumped) is False
+    assert token_version_matches({}, bumped) is False
+    assert token_version_matches({"ver": 1}, bumped) is True
+    # 畸形声明不当作 0（bool 是 int 子类，必须单独挡）。
+    assert token_version_matches({"ver": "0"}, user) is False
+    assert token_version_matches({"ver": True}, user) is False
 
 
 @pytest.mark.asyncio
@@ -728,6 +776,42 @@ async def test_admin_reset_accepts_explicit_password_and_checks_length():
     with pytest.raises(InvalidArgument) as exc:
         await ResetUserPassword(repo).execute(user.id, password="short")
     assert exc.value.code == "user.weak_password"
+
+
+async def test_admin_reset_bumps_token_version_once_per_reset():
+    from app.identity.application.admin_users import ResetUserPassword
+
+    repo, user = await _registered()
+    assert user.token_version == 0
+
+    await ResetUserPassword(repo).execute(user.id, password="brand-new-pass")
+    assert repo.users[user.id].token_version == 1
+    assert repo.users[user.id].credential_version == 1  # 默认全量轮换 agent 凭据
+    # 旧 token（ver=0）与新账号（ver=1）不匹配 → 视为失效。
+    assert token_version_matches({"ver": 0}, repo.users[user.id]) is False
+
+    token, _, _ = await _login(repo).execute(
+        username="awu", password="brand-new-pass"
+    )
+    assert decode_token(token, secret=SECRET)["ver"] == 1
+
+    # 再重置一次只再 +1，不会一次调用加两级。
+    await ResetUserPassword(repo).execute(user.id, password="another-pass")
+    assert repo.users[user.id].token_version == 2
+    assert repo.users[user.id].credential_version == 2
+
+
+async def test_admin_reset_can_keep_agent_credentials():
+    from app.identity.application.admin_users import ResetUserPassword
+
+    repo, user = await _registered()
+    result = await ResetUserPassword(repo).execute(
+        user.id, password="brand-new-pass", revoke_agent_credentials=False
+    )
+    assert result.agent_credentials_revoked is False
+    # 会话总是失效，agent 凭据水位不动。
+    assert repo.users[user.id].token_version == 1
+    assert repo.users[user.id].credential_version == 0
 
 
 async def test_admin_reset_unknown_user_is_404_not_silent():

@@ -157,14 +157,14 @@ POST /api/v1/admin/auth/login  {username, password}
 |---|---|
 | 列表 | 用户名 / 显示名 / 状态 / agent 数 / 账户数 / 最近登录 / 注册时间；按用户名或显示名过滤 |
 | 新建 | 用户名 + 显示名 + 口令；口令留空自动生成临时口令（12 位，去掉易混字符） |
-| 重置口令 | 生成临时口令，**明文只在这次响应里出现一次**；库里仍只有 `pbkdf2` 哈希，审计只记 `generated` |
+| 重置口令 | 生成临时口令，**明文只在这次响应里出现一次**；库里仍只有 `pbkdf2` 哈希，审计只记 `generated`。弹窗里「同时吊销该用户所有 agent 凭据」默认勾选（`revoke_agent_credentials=true`），取消则只踢用户会话、保留该用户名下 agent 的 apikey / 配对码 |
 | 解除登录锁定 | `POST /admin/users/{id}/unlock`：清除该用户名的 `auth_throttle` 账号维度锁定（恶意用错口令锁人的恢复路径）；来源 IP 维度的锁随窗口自然到期，不在此接口清除 |
 | 停用 / 启用 | 软删：停用后登录被拒（`auth.user_disabled`），已登录请求也被 `load_user` 拒绝；历史、账户、报名全部保留 |
 | 删除 | **真删**，连同名下 agent、账户、绑定、会话、笔记一起清掉；列表里 `deletable=false` 的人删不掉（见下） |
 
 - **删除的边界**：有成交、持仓、资金流水或比赛报名 → 409 `user.has_history`，只能停用。理由是对账与排行必须能追到人，删了就缺角。账户可能挂在用户本人的 principal，也可能挂在某个 agent 自己的 principal（比赛账户走 `ensure_personal_account(agent.principal_id)`），所以足迹与清库都按「用户 principal ∪ 名下 agent principal」的集合算，不能只看用户 principal。`oms_roll` 不算资金记录（它只是 T+1 结算的幂等标记），跟着账户一起删，但**必须先删再删账户**（外键 RESTRICT/NO ACTION 会直接报错）。删除只清 `principal / user_account / agent / capital_account / 空订单 / 绑定 / 会话 / 记忆` 这些运行态数据，**`event` 与 `audit_log` 是 append-only，保留**（删了会断审计链）。
 - **确认方式**：前端弹窗要求把用户名原样敲一遍，后端再比一次（`user.confirm_mismatch`）——防止手滑点错行。
-- **已签发的 JWT 不会因重置口令失效**（JWT 无状态、无用户会话表），最长续期见 `user_jwt_ttl_hours`；要立刻踢下线用停用（或删除）。
+- **重置口令默认 = 该用户名下全部凭据轮换，可选择保留 agent 凭据**（2026-12-15 起，迁移 `20261293_user_token_version` / `20261295_cred_version_split`）：`token_version` 总是 +1，旧 JWT 401 `auth.token_invalid`；默认同时把 `credential_version` +1，该用户名下**所有 agent 的 apikey** 401 `auth.apikey_stale`（用新登录的会话重新签发即恢复）、重置前签发且尚未兑换的配对码 403 `auth.pairing_code_stale`。取消弹窗里的「同时吊销该用户所有 agent 凭据」（`revoke_agent_credentials=false`）则只动用户会话，agent 凭据继续可用。已建立的 SSE 长连接按 30s 复查水位，失效先推 `event: auth_revoked` 再关流。停用（或删除）仍是最强的立即封锁，且停用不 bump 版本（恢复启用后旧 token 在过期前仍有效；agent 停用/软删对 apikey 的语义见 #344）。
 - 审计动作：`admin.user.create` / `admin.user.reset_password` / `admin.user.unlock` / `admin.user.update` / `admin.user.delete`，`actor_type='admin'`。
 - 跨域清库的 SQL 在 `backend/app/identity/infrastructure/user_purge.py`（identity 基础设施不反向依赖 agent/trading，所以走裸 SQL）；表名清单由 `backend/tests/test_admin_user_delete.py` 对着 ORM metadata 校验，漏表会红。
 
@@ -498,7 +498,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | PATCH | `/admin/users/{id}` | `identity:user:write` |
 | DELETE | `/admin/users/{id}?confirm=<username>` | `identity:user:write` |
 
-> 列表返回 `{items, count}`，每项含 `agent_count` / `account_count`（账户只数未归档的）与 `trades` / `positions` / `ledger` / `entries` / `deletable`（前端据此禁用删除按钮）。重置口令的明文只在这一次响应里出现。删除要求 `confirm` 与用户名完全一致，有账务或比赛记录返回 409 `user.has_history`。
+> 列表返回 `{items, count}`，每项含 `agent_count` / `account_count`（账户只数未归档的）与 `trades` / `positions` / `ledger` / `entries` / `deletable`（前端据此禁用删除按钮）。重置口令的明文只在这一次响应里出现；body 为 `{password?, revoke_agent_credentials?}`，后者默认 `true`（全量轮换），响应带 `agent_credentials_revoked` 回显实际生效值，审计 `detail` 同样记录。删除要求 `confirm` 与用户名完全一致，有账务或比赛记录返回 409 `user.has_history`。
 
 ### Agent
 

@@ -20,14 +20,21 @@ from app.core.config import settings
 from app.identity.application.agents import (
     APIKEY_PREFIX,
     Authenticate,
+    apikey_identity_block,
     raise_agent_access_blocked,
 )
-from app.identity.application.users import UserContext, load_user, pick_owned_agent
+from app.identity.application.users import (
+    UserContext,
+    load_user,
+    pick_owned_agent,
+    token_version_matches,
+)
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Forbidden, NotFound, Unauthorized
-from app.shared.kernel.jwt import decode_token
+from app.shared.kernel.jwt import TokenError, decode_token
+from app.shared.kernel.time import now_utc
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +120,9 @@ async def user_identity(
         user = await load_user(repo, payload["subject"])
         if user.user.id != payload["uid"]:
             raise Unauthorized("登录凭证与账号不匹配")
+        if not token_version_matches(payload, user.user):
+            # 改口令 / 管理员重置后旧 token 一律作废；不区分「版本不对」还是「凭证坏」。
+            raise TokenError("登录已失效，请重新登录")
         agent = pick_owned_agent(
             await repo.list_agents_by_owner(
                 user.user.id, include_deleted=include_deleted
@@ -127,7 +137,12 @@ async def user_identity(
         if principal is None:
             raise Unauthorized("agent 的 principal 缺失")
         return AgentIdentity(
-            principal=principal, agent=agent, api_key_id=None, user_id=user.user.id
+            principal=principal,
+            agent=agent,
+            api_key_id=None,
+            user_id=user.user.id,
+            auth_user_id=user.user.id,
+            auth_version=int(payload.get("ver", 0)),
         )
 
 
@@ -404,10 +419,47 @@ async def user_from_token(token: str) -> UserContext:
         user = await load_user(repo, payload["subject"])
         if user.user.id != payload["uid"]:
             raise Unauthorized("登录凭证与账号不匹配")
+        if not token_version_matches(payload, user.user):
+            raise TokenError("登录已失效，请重新登录")
         return user
 
 
 UserDep = Annotated[UserContext, Depends(require_user)]
+
+
+#: SSE 长连接复查身份凭证的间隔（秒）。
+#: 连接建立时的凭证快照只代表那一刻——口令重置不会主动踢掉已经建立的连接，
+#: 所以流式循环按这个间隔回库比对。取 30s：远小于常见反代 60s 空闲超时，
+#: 也不至于让每个空闲连接频繁查库；心跳仍按各端点自己的节奏（7.5–15s）发送。
+SSE_AUTH_RECHECK_SECONDS = 30.0
+
+
+async def identity_credentials_current(identity: AgentIdentity) -> str | None:
+    """SSE 长连接复查：返回失效原因码（`None` = 仍有效）。
+
+    - 用户 JWT：`token_version` + 账号 active（与 `load_user` 同口径），失效 `auth.token_invalid`。
+    - agent apikey：与 `Authenticate` 同一判据（共用 `apikey_identity_block`）——key 仍
+      active、未过期、agent 未删除/停用（#343，deleted 优先）、owner 的
+      `credential_version` 未变。**平台 agent（`owner_user_id IS NULL`）没有 owner 水位，
+      但 key 自身状态/过期与 agent 终态照常复查，不再提前放行。**
+    - **不看 owner.active**（停用/启用的凭据语义归 #344，与 `Authenticate` 保持一致，
+      避免「新请求能过、SSE 却被每 30s 踢掉」的抖动）。
+    - dev 兜底：无凭证绑定，直接放行。
+    """
+    if identity.api_key_id is not None:
+        async with session_scope() as session:
+            repo = SqlIdentityRepository(session)
+            key = await repo.get_api_key_by_id(identity.api_key_id)
+            agent = await repo.get_agent(identity.agent.id)
+            return await apikey_identity_block(repo, key, agent, now=now_utc())
+    if identity.auth_user_id is None or identity.auth_version is None:
+        return None
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        user = await repo.get_user_by_id(identity.auth_user_id)
+        if user is None or not user.active or user.token_version != identity.auth_version:
+            return "auth.token_invalid"
+    return None
 
 
 # ---------------------------------------------------------------- 双通道（owner / agent 共用）
