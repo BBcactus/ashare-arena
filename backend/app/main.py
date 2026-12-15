@@ -1196,7 +1196,10 @@ class ArenaFastAPI(FastAPI):
     """
 
     def build_middleware_stack(self) -> ASGIApp:
-        return SecurityHeadersMiddleware(super().build_middleware_stack())
+        return SecurityHeadersMiddleware(
+            super().build_middleware_stack(),
+            docs_enabled=bool(self.docs_url or self.redoc_url),
+        )
 
     def openapi(self) -> dict[str, Any]:
         schema = super().openapi()

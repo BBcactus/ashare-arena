@@ -105,10 +105,9 @@ def _principal_payload(principal: AdminPrincipal) -> dict:
     }
 
 
-@router.post("/auth/login")
+@router.post("/auth/login", dependencies=[Depends(require_csrf)])
 async def login(body: LoginBody, request: Request, response: Response):
     """账号密码登录：签发 httpOnly Cookie，明文 token 只在响应头里出现。"""
-    require_csrf(request)
     policy = admin_auth_policy()
     result: LoginResult
     async with session_scope() as session:
@@ -165,10 +164,9 @@ async def login(body: LoginBody, request: Request, response: Response):
     )
 
 
-@router.post("/auth/logout")
+@router.post("/auth/logout", dependencies=[Depends(require_csrf)])
 async def logout(request: Request, response: Response):
     """登出：撤销当前会话并清 Cookie；会话已失效也返回成功（幂等）。"""
-    require_csrf(request)
     token = request.cookies.get(settings.admin_cookie_name)
     if token:
         async with session_scope() as session:

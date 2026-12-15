@@ -43,7 +43,11 @@ from app.competition.application.agent_exit import ReleaseContestAccountsOnAgent
 from app.competition.infrastructure.adapters import TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
-from app.identity.api.deps import AgentIdentityDep, UserDep, require_owner
+from app.identity.api.deps import (
+    AgentIdentityDep,
+    UserDep,
+    require_owner_when_registration_closed,
+)
 from app.identity.application.agents import (
     APIKEY_TTL_DAYS,
     DEFAULT_BUDGET,
@@ -132,11 +136,12 @@ class MyAgentBody(BaseModel):
     max_trades_per_day: int | None = Field(None, ge=0)
 
 
-@router.post("/auth/register")
+@router.post(
+    "/auth/register",
+    dependencies=[Depends(require_owner_when_registration_closed)],
+)
 async def register(request: Request, body: RegisterBody):
     """自助注册（`user_registration_open=true`）；关掉后改为 owner 通道开户。"""
-    if not settings.user_registration_open:
-        await require_owner(request)  # 关闭自助注册时，只有 owner 能开户
     async with session_scope() as session:
         user = await RegisterUser(SqlIdentityRepository(session)).execute(
             username=body.username, password=body.password, display_name=body.display_name

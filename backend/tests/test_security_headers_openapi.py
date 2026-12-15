@@ -10,14 +10,20 @@
 """
 from __future__ import annotations
 
+import ast
+import asyncio
+import inspect
 import os
+import socket
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.types import Message, Receive, Scope, Send
 
@@ -116,12 +122,9 @@ PUBLIC_OPERATIONS: set[tuple[str, str]] = {
     ("GET", "/api/v1/risk/protection"),
     ("GET", "/api/v1/system/schedule"),
     ("GET", "/health"),
-    ("POST", "/api/v1/admin/auth/login"),
-    ("POST", "/api/v1/admin/auth/logout"),
     ("POST", "/api/v1/analysis/screen/explain"),
     ("POST", "/api/v1/analysis/screen/query"),
     ("POST", "/api/v1/auth/login"),
-    ("POST", "/api/v1/auth/register"),
     ("POST", "/api/v1/channels/feishu/events"),
     ("POST", "/api/v1/pairing/exchange"),
     ("POST", "/api/v1/system/expire-plans"),
@@ -129,6 +132,12 @@ PUBLIC_OPERATIONS: set[tuple[str, str]] = {
     ("POST", "/api/v1/system/schedule/run"),
     ("POST", "/api/v1/trading/roll-t1"),
 }
+
+#: 允许在 handler 体内直调 require_* 的路由登记表（评审 P2-3 守卫）。键
+#: (METHOD, path) -> 直调的鉴权函数名；这些路由的 OpenAPI security 必须非空，
+#: 否则会被依赖图漏掉标成公开。优先改成 FastAPI 依赖（如
+#: require_owner_when_registration_closed），登记仅作显式兜底。
+HANDLER_BODY_AUTH_ROUTES: dict[tuple[str, str], set[str]] = {}
 
 
 def _assert_base_security_headers(response: httpx.Response) -> None:
@@ -161,6 +170,18 @@ async def test_not_found_response_still_has_security_headers() -> None:
     assert response.status_code == 404
     _assert_base_security_headers(response)
     assert response.headers.get("x-trace-id")
+
+
+async def test_method_not_allowed_and_head_have_security_headers() -> None:
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        post = await client.post("/health")
+        assert post.status_code == 405
+        _assert_base_security_headers(post)
+
+        head = await client.head("/health")
+        assert head.status_code in {200, 405}
+        _assert_base_security_headers(head)
 
 
 async def test_docs_pages_get_html_compatible_csp() -> None:
@@ -206,12 +227,33 @@ async def test_hsts_only_over_https_or_trusted_proxy(
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         proxied = await client.get("/health", headers={"X-Forwarded-Proto": "https"})
         assert proxied.headers.get("strict-transport-security") == hsts
-        chain = await client.get("/health", headers={"X-Forwarded-Proto": "https, http"})
-        assert chain.headers.get("strict-transport-security") == hsts
-        wrong_order = await client.get(
+        # 多段链取最右（最近一层可信代理）：http, https -> https
+        chain_https = await client.get(
             "/health", headers={"X-Forwarded-Proto": "http, https"}
         )
-        assert "strict-transport-security" not in wrong_order.headers
+        assert chain_https.headers.get("strict-transport-security") == hsts
+        # 客户端伪造的左侧 https 被代理追加的 http 覆盖 -> 不发 HSTS
+        chain_http = await client.get(
+            "/health", headers={"X-Forwarded-Proto": "https, http"}
+        )
+        assert "strict-transport-security" not in chain_http.headers
+        # 重复头与 uvicorn 一致：最后一个头生效
+        dup_last_http = await client.get(
+            "/health",
+            headers=[
+                ("x-forwarded-proto", "https"),
+                ("x-forwarded-proto", "http"),
+            ],
+        )
+        assert "strict-transport-security" not in dup_last_http.headers
+        dup_last_https = await client.get(
+            "/health",
+            headers=[
+                ("x-forwarded-proto", "http"),
+                ("x-forwarded-proto", "https"),
+            ],
+        )
+        assert dup_last_https.headers.get("strict-transport-security") == hsts
 
 
 async def test_trace_header_and_cors_whitelist_are_preserved() -> None:
@@ -339,10 +381,164 @@ async def test_unhandled_500_and_explicit_server_header_are_covered() -> None:
         assert stream_response.content == b"data: one\n\ndata: two\n\n"
 
 
+async def _run_middleware_probe(
+    scope: Scope, *, docs_enabled: bool = True
+) -> dict[str, str]:
+    from app.core.middleware import SecurityHeadersMiddleware
+
+    sent: list[Message] = []
+
+    async def inner(scope: Scope, receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def capture(message: Message) -> None:
+        sent.append(message)
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    await SecurityHeadersMiddleware(inner, docs_enabled=docs_enabled)(
+        scope, receive, capture
+    )
+    start = sent[0]
+    assert start["type"] == "http.response.start"
+    return {name.decode(): value.decode() for name, value in start["headers"]}
+
+
+async def test_docs_csp_respects_root_path_and_docs_enabled() -> None:
+    from app.core.middleware import CSP_API, CSP_DOCS
+
+    base: Scope = {"type": "http", "method": "GET", "scheme": "http", "headers": []}
+
+    assert (await _run_middleware_probe({**base, "path": "/docs"}))[
+        "content-security-policy"
+    ] == CSP_DOCS
+    assert (
+        await _run_middleware_probe(
+            {**base, "path": "/prefix/docs", "root_path": "/prefix"}
+        )
+    )["content-security-policy"] == CSP_DOCS
+    assert (
+        await _run_middleware_probe(
+            {
+                **base,
+                "path": "/prefix/docs/oauth2-redirect",
+                "root_path": "/prefix",
+            }
+        )
+    )["content-security-policy"] == CSP_DOCS
+    # 文档关闭后 /docs 会 404，不能再带 unsafe-inline / CDN 来源的宽松 CSP
+    assert (
+        await _run_middleware_probe({**base, "path": "/docs"}, docs_enabled=False)
+    )["content-security-policy"] == CSP_API
+
+
+async def test_uvicorn_proxy_headers_middleware_can_rewrite_scheme_from_loopback() -> None:
+    """复现评审 P2-1：uvicorn 默认 ProxyHeadersMiddleware 信任 loopback 的
+    X-Forwarded-Proto 并改写 scope["scheme"]，会绕过应用层信任开关。"""
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    seen: dict[str, Any] = {}
+
+    async def inner(scope: Scope, receive: Receive, send: Send) -> None:
+        seen["scheme"] = scope["scheme"]
+        seen["client"] = scope["client"]
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Message) -> None:
+        return None
+
+    scope: Scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "scheme": "http",
+        "headers": [(b"x-forwarded-proto", b"https")],
+        "client": ("127.0.0.1", 12345),
+    }
+    await ProxyHeadersMiddleware(inner, trusted_hosts="127.0.0.1")(
+        scope, receive, send
+    )
+    assert seen["scheme"] == "https"
+
+
+async def _request_via_uvicorn(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    proxy_headers: bool,
+    trust_proxy_headers: bool,
+    headers: dict[str, str],
+) -> httpx.Response:
+    monkeypatch.setattr(settings, "trust_proxy_headers", trust_proxy_headers)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                lifespan="off",
+                log_level="error",
+                server_header=False,
+                proxy_headers=proxy_headers,
+            )
+        )
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(10):
+                while not server.started:
+                    await asyncio.sleep(0.02)
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}", trust_env=False
+            ) as client:
+                return await client.get("/health", headers=headers)
+        finally:
+            server.should_exit = True
+            await task
+
+
+async def test_real_uvicorn_respects_proxy_headers_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hsts = "max-age=31536000; includeSubDomains"
+    # run.py 默认（TRUST_PROXY_HEADERS=false）传 --no-proxy-headers：
+    # loopback 发来的 X-Forwarded-Proto: https 不改写 scheme、不发 HSTS
+    untrusted = await _request_via_uvicorn(
+        monkeypatch,
+        proxy_headers=False,
+        trust_proxy_headers=False,
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert untrusted.status_code == 200
+    assert "strict-transport-security" not in untrusted.headers
+    assert "server" not in untrusted.headers
+    _assert_base_security_headers(untrusted)
+
+    # TRUST_PROXY_HEADERS=true 时 run.py 传 --proxy-headers，HTTPS 代理头生效
+    trusted = await _request_via_uvicorn(
+        monkeypatch,
+        proxy_headers=True,
+        trust_proxy_headers=True,
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert trusted.status_code == 200
+    assert trusted.headers.get("strict-transport-security") == hsts
+
+
 def test_run_launcher_disables_uvicorn_server_header() -> None:
     import run as run_launcher
 
     assert "--no-server-header" in run_launcher.CMD
+    assert run_launcher.uvicorn_proxy_header_args(False) == ["--no-proxy-headers"]
+    assert run_launcher.uvicorn_proxy_header_args(True) == ["--proxy-headers"]
+    for arg in run_launcher.uvicorn_proxy_header_args(
+        run_launcher._trust_proxy_headers()
+    ):
+        assert arg in run_launcher.CMD
 
 
 # ---------------------------------------------------------------- OpenAPI（VULN-08）
@@ -402,6 +598,9 @@ async def main():
         for path in ("/openapi.json", "/docs", "/redoc"):
             response = await client.get(path)
             assert response.status_code == 404, (path, response.status_code)
+            csp = response.headers["content-security-policy"]
+            assert csp == "default-src 'none'; frame-ancestors 'none'", (path, csp)
+            assert "unsafe-inline" not in csp
         health = await client.get("/health")
         assert health.status_code == 200
         assert health.headers["x-content-type-options"] == "nosniff"
@@ -494,6 +693,9 @@ def test_every_operation_has_security_and_protected_have_error_responses() -> No
     error_schema = schema["components"]["schemas"]["ErrorEnvelope"]
     assert {"code", "message"} <= set(error_schema["properties"])
     assert {"code", "message"} <= set(error_schema["required"])
+    data_schema = error_schema["properties"]["data"]
+    assert data_schema["type"] == ["object", "null"]
+    assert "nullable" not in data_schema
 
     operations = _operations(schema)
     assert operations
@@ -508,7 +710,7 @@ def test_every_operation_has_security_and_protected_have_error_responses() -> No
             continue
         protected += 1
         for requirement in requirements:
-            assert isinstance(requirement, dict) and requirement, (method, path)
+            assert isinstance(requirement, dict), (method, path)
             for scheme_name in requirement:
                 assert scheme_name in schemes, (method, path, scheme_name)
         for status in ("401", "403"):
@@ -565,6 +767,9 @@ def test_public_operations_match_allowlist() -> None:
         ),
         ("GET", "/api/v1/admin/agents", ADMIN_GET),
         ("POST", "/api/v1/admin/admins", ADMIN_WRITE),
+        ("POST", "/api/v1/auth/register", [{"OwnerKey": []}, {}]),
+        ("POST", "/api/v1/admin/auth/login", [{"AdminRequestHeader": []}]),
+        ("POST", "/api/v1/admin/auth/logout", [{"AdminRequestHeader": []}]),
         ("GET", "/api/v1/strategy/roles", AGENT_OR_USER + ADMIN_GET),
         ("POST", "/api/v1/strategy/roles", AGENT_OR_USER + ADMIN_WRITE),
         ("GET", "/api/v1/market/quotes", []),
@@ -576,6 +781,158 @@ def test_operation_security_matches_runtime_auth(
     schema = app.openapi()
     operation = schema["paths"][path][method.lower()]
     assert operation["security"] == expected
+
+
+def test_conditional_and_handler_auth_descriptions() -> None:
+    schema = app.openapi()
+    register = schema["paths"]["/api/v1/auth/register"]["post"]
+    assert "USER_REGISTRATION_OPEN" in register["description"]
+    assert "X-ZT-Key" in register["description"]
+    feishu = schema["paths"]["/api/v1/channels/feishu/events"]["post"]
+    assert "验签" in feishu["description"]
+    for path in ("/api/v1/admin/auth/login", "/api/v1/admin/auth/logout"):
+        assert "X-Admin-Request" in schema["paths"][path]["post"]["description"]
+
+
+def test_openapi_schema_does_not_alias_module_constants() -> None:
+    from app.core.openapi_security import ERROR_ENVELOPE_SCHEMA, SECURITY_SCHEMES
+
+    schema = app.openapi()
+    schema["components"]["schemas"]["ErrorEnvelope"]["properties"].clear()
+    schema["components"]["securitySchemes"]["UserJwt"]["scheme"] = "tampered"
+    try:
+        assert ERROR_ENVELOPE_SCHEMA["properties"]
+        assert SECURITY_SCHEMES["UserJwt"]["scheme"] == "bearer"
+    finally:
+        app.openapi_schema = None
+        app.openapi()
+
+
+def test_admin_session_cookie_name_follows_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "admin_cookie_name", "custom_admin_session")
+        app.openapi_schema = None
+        schema = app.openapi()
+        assert (
+            schema["components"]["securitySchemes"]["AdminSession"]["name"]
+            == "custom_admin_session"
+        )
+    app.openapi_schema = None
+    app.openapi()
+
+
+def test_collect_route_auth_rejects_duplicate_route() -> None:
+    from app.core.openapi_security import collect_route_auth
+    from app.main import ArenaFastAPI
+
+    probe = ArenaFastAPI()
+
+    @probe.get("/dup")
+    async def dup() -> dict[str, bool]:
+        return {"ok": True}
+
+    probe.router.routes.append(probe.router.routes[-1])
+    with pytest.raises(RuntimeError, match="重复注册"):
+        collect_route_auth(probe)
+
+
+def _iter_route_contexts() -> list[Any]:
+    contexts: list[Any] = []
+    for route in app.routes:
+        effective = getattr(route, "effective_route_contexts", None)
+        if callable(effective):
+            contexts.extend(effective())
+        elif getattr(route, "dependant", None) is not None:
+            contexts.append(route)
+    return contexts
+
+
+_DIRECT_AUTH_CALL_NAMES = {
+    "require_owner",
+    "require_user",
+    "require_agent",
+    "require_read_agent",
+    "require_owner_identity",
+    "require_agent_scope",
+    "require_wakes_reader",
+    "require_owner_or_service",
+    "require_event_publisher",
+    "require_owner_when_registration_closed",
+    "require_csrf",
+}
+
+
+def _direct_auth_calls(endpoint: Any) -> set[str]:
+    try:
+        source = textwrap.dedent(inspect.getsource(endpoint))
+    except (OSError, TypeError):
+        return set()
+    tree = ast.parse(source)
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in _DIRECT_AUTH_CALL_NAMES:
+            found.add(func.id)
+        elif isinstance(func, ast.Attribute) and func.attr in _DIRECT_AUTH_CALL_NAMES:
+            found.add(func.attr)
+    return found
+
+
+def test_route_handlers_do_not_bypass_dependency_auth() -> None:
+    """守卫（评审 P2-3）：handler 体内直调 require_* 的路由对依赖图不可见，会被
+    OpenAPI 静默标成公开。直调必须显式登记，且该路由 security 不能为空。"""
+    direct: dict[tuple[str, str], set[str]] = {}
+    for ctx in _iter_route_contexts():
+        if not getattr(ctx, "include_in_schema", True):
+            continue
+        calls = _direct_auth_calls(ctx.endpoint)
+        if not calls:
+            continue
+        for method in ctx.methods:
+            direct[(method.upper(), ctx.path)] = calls
+    assert direct == HANDLER_BODY_AUTH_ROUTES, (
+        "发现 handler 体内直调鉴权函数的路由，请改为 FastAPI 依赖或显式登记："
+        f"{direct}"
+    )
+    schema = app.openapi()
+    for method, path in HANDLER_BODY_AUTH_ROUTES:
+        assert schema["paths"][path][method.lower()]["security"]
+
+
+async def test_require_owner_when_registration_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from starlette.requests import Request
+
+    from app.identity.api.deps import require_owner_when_registration_closed
+    from app.shared.kernel.errors import Forbidden
+
+    def _request(headers: list[tuple[bytes, bytes]] | None = None) -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/auth/register",
+                "headers": headers or [],
+                "query_string": b"",
+            }
+        )
+
+    monkeypatch.setattr(settings, "user_registration_open", True)
+    assert await require_owner_when_registration_closed(_request()) is None
+
+    monkeypatch.setattr(settings, "user_registration_open", False)
+    monkeypatch.setattr(settings, "zt_owner_key", "k" * 32)
+    with pytest.raises(Forbidden):
+        await require_owner_when_registration_closed(_request())
+    assert (
+        await require_owner_when_registration_closed(
+            _request([(b"x-zt-key", ("k" * 32).encode())])
+        )
+        is None
+    )
 
 
 def test_apply_openapi_security_rejects_unmapped_operation() -> None:

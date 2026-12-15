@@ -30,7 +30,32 @@ from pathlib import Path
 
 from watchfiles import watch
 
+from app.core.config import Settings
+
 ROOT = Path(__file__).resolve().parent
+
+
+def uvicorn_proxy_header_args(trust_proxy_headers: bool) -> list[str]:
+    """按应用层 `TRUST_PROXY_HEADERS` 显式决定 uvicorn 的代理头层（评审 P2-1）。
+
+    uvicorn 默认 `proxy_headers=True`、`forwarded_allow_ips=127.0.0.1,::1`：来自
+    本机反代的 `X-Forwarded-Proto` 会被直接改写成 `scope["scheme"]="https"`，
+    绕过应用层 `TRUST_PROXY_HEADERS=false` 的开关（明文 HTTP 也会发 HSTS，审计
+    client IP 也会被 X-Forwarded-For 改写）。默认（false）显式 `--no-proxy-headers`，
+    让 scheme / client_ip 的信任边界只由应用层一处决定；只有开启信任开关时才让
+    uvicorn 也按最后一个 `X-Forwarded-Proto` 处理。
+    """
+    if trust_proxy_headers:
+        return ["--proxy-headers"]
+    return ["--no-proxy-headers"]
+
+
+def _trust_proxy_headers() -> bool:
+    env_file = ROOT / ".env"
+    config = Settings(_env_file=str(env_file) if env_file.exists() else None)
+    return bool(config.trust_proxy_headers)
+
+
 CMD = [
     sys.executable,
     "-m",
@@ -48,6 +73,7 @@ CMD = [
     # 应用层中间件也会删响应里的 Server 头，但 uvicorn 的默认头在 ASGI 之外拼接，
     # 只能靠启动参数去掉。
     "--no-server-header",
+    *uvicorn_proxy_header_args(_trust_proxy_headers()),
 ]
 # 优雅关闭等 worker 自己退出的上限。要大于 CMD 里的 --timeout-graceful-shutdown，
 # 否则会在 uvicorn 已经开始收尾时被我们抢先硬杀。

@@ -32,10 +32,11 @@ operation 上写 `security`——扫描器看到的是「0 个操作要求鉴权
 """
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from app.core.auth_config import is_dev_env
-from app.core.config import Settings
+from app.core.config import Settings, settings
 
 HTTP_METHODS: tuple[str, ...] = (
     "get",
@@ -90,7 +91,10 @@ SECURITY_SCHEMES: dict[str, dict[str, Any]] = {
         "type": "apiKey",
         "in": "cookie",
         "name": "admin_session",
-        "description": "管理后台会话 Cookie（admin_session，httpOnly）；由 POST /api/v1/admin/auth/login 签发。",
+        "description": (
+            "管理后台会话 Cookie（默认 admin_session，配置项 ADMIN_COOKIE_NAME）；"
+            "由 POST /api/v1/admin/auth/login 签发。"
+        ),
     },
     "AdminRequestHeader": {
         "type": "apiKey",
@@ -111,6 +115,10 @@ _AUTH_DEP_NAMES: dict[tuple[str, str], str] = {
     ("app.identity.api.deps", "require_wakes_reader"): "wakes_reader",
     ("app.identity.api.deps", "require_owner_or_service"): "owner_or_service",
     ("app.identity.api.deps", "require_event_publisher"): "event_publisher",
+    ("app.identity.api.deps", "require_owner_when_registration_closed"): (
+        "owner_when_closed"
+    ),
+    ("app.identity.api.admin_deps", "require_csrf"): "csrf",
     ("app.strategy.api.routes", "current_actor"): "strategy",
     ("app.strategy.api.routes", "current_viewer"): "strategy",
 }
@@ -126,8 +134,7 @@ ERROR_ENVELOPE_SCHEMA: dict[str, Any] = {
         "code": {"type": "integer", "description": "HTTP 状态码（如 401 / 403）"},
         "message": {"type": "string", "description": "给人看的错误说明"},
         "data": {
-            "type": "object",
-            "nullable": True,
+            "type": ["object", "null"],
             "properties": {
                 "code": {"type": "string", "description": "稳定错误码"},
                 "message": {"type": "string"},
@@ -135,6 +142,21 @@ ERROR_ENVELOPE_SCHEMA: dict[str, Any] = {
             },
         },
     },
+}
+
+
+#: 公开操作里「有鉴权但不在传输层 scheme 里」的说明（追加到 operation.description）。
+_OPERATION_AUTH_NOTES: dict[tuple[str, str], str] = {
+    ("POST", "/api/v1/auth/register"): (
+        "鉴权条件：USER_REGISTRATION_OPEN=true（默认）时公开可自助注册；关闭后仅 "
+        "owner key（X-ZT-Key）可调用（security 声明为 OwnerKey OR 匿名）。"
+    ),
+    ("POST", "/api/v1/admin/auth/login"): "写请求需带 X-Admin-Request: 1（CSRF 闸）。",
+    ("POST", "/api/v1/admin/auth/logout"): "写请求需带 X-Admin-Request: 1（CSRF 闸）。",
+    ("POST", "/api/v1/channels/feishu/events"): (
+        "鉴权：飞书回调由 handler 内验签（Verification Token / Encrypt Key 签名校验）"
+        "完成，不携带 Bearer/apikey，故未声明传输层 security scheme。"
+    ),
 }
 
 
@@ -167,6 +189,11 @@ def security_requirements(
     method = method.upper()
     if "admin" in kinds:
         return _admin_requirements(method)
+    if "owner_when_closed" in kinds:
+        # 条件鉴权：owner key 可用；自助注册开启（默认）时匿名也可用（{} = 匿名）
+        return [{"OwnerKey": []}, {}]
+    if kinds == {"csrf"}:
+        return _or("AdminRequestHeader") if method in UNSAFE_METHODS else []
     if "owner_identity" in kinds or "user" in kinds:
         return _or("UserJwt")
     if "owner_or_service" in kinds:
@@ -232,7 +259,12 @@ def collect_route_auth(app: Any) -> dict[tuple[str, str], frozenset[str]]:
                 if (kind := _auth_kind(call)) is not None
             )
             for method in getattr(entry, "methods", None) or []:
-                result[(entry.path, method.upper())] = kinds
+                key = (entry.path, method.upper())
+                if key in result:
+                    raise RuntimeError(
+                        f"OpenAPI 安全声明：路由重复注册 {method.upper()} {entry.path}"
+                    )
+                result[key] = kinds
     return result
 
 
@@ -255,11 +287,11 @@ def apply_openapi_security(app: Any, schema: dict[str, Any]) -> None:
     """
     route_auth = collect_route_auth(app)
     components = schema.setdefault("components", {})
-    components["securitySchemes"] = {
-        name: dict(definition) for name, definition in SECURITY_SCHEMES.items()
-    }
+    schemes = copy.deepcopy(SECURITY_SCHEMES)
+    schemes["AdminSession"]["name"] = settings.admin_cookie_name
+    components["securitySchemes"] = schemes
     schemas = components.setdefault("schemas", {})
-    schemas.setdefault("ErrorEnvelope", ERROR_ENVELOPE_SCHEMA)
+    schemas.setdefault("ErrorEnvelope", copy.deepcopy(ERROR_ENVELOPE_SCHEMA))
 
     for path, path_item in (schema.get("paths") or {}).items():
         if not isinstance(path_item, dict):
@@ -274,6 +306,11 @@ def apply_openapi_security(app: Any, schema: dict[str, Any]) -> None:
                 )
             requirements = security_requirements(route_auth[key], method)
             operation["security"] = requirements
+            note = _OPERATION_AUTH_NOTES.get((method.upper(), path))
+            if note:
+                description = operation.get("description") or ""
+                if note not in description:
+                    operation["description"] = f"{description}\n\n{note}".strip()
             if requirements:
                 responses = operation.setdefault("responses", {})
                 responses.setdefault(
