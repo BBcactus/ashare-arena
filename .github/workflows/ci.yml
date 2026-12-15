@@ -133,8 +133,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Node 22：运行/构建的 engines 是 ^20.19.0 || >=22.12.0；`npm test` 直接跑 .ts，
-      # 要 Node ≥22.18 的原生 type stripping 与 test glob（20.x 下 glob 匹配不到用例）。
+      # Node 22：engines.node 统一要求 >=22.18.0（构建与测试同一口径）；setup-node 的 "22"
+      # 会取最新 22.x，满足 npm test 需要的原生 type stripping 与 test glob。
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

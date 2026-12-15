@@ -14,11 +14,11 @@ code_anchor: []
 ### ✅ 已落地：前端 Node 版本口径与 CI 单测（2026-12-15）
 
 - **问题**：`frontend/package.json` 没写 `engines`，文档只写「Node ≥20.19」（来自 `@vitejs/plugin-react` 5.2.0）；但 `npm test` 用 Node 原生 `node --test` 直接跑 `.ts`，Node 20 既不能执行 `.ts`（`ERR_UNKNOWN_FILE_EXTENSION`），`node --test "src/**/*.test.ts"` 也会因 20.x 不支持 test glob 报 `Could not find`。CI 又只跑 `tsc/lint/build`，测试形同没有门禁。
-- **口径分两档**：`frontend/package.json` 新增 `engines.node: ^20.19.0 || >=22.12.0`（`@vitejs/plugin-react` 5.2.0 的 engines，三者最严）；**测试单独要求 Node ≥22.18**（原生 type stripping 默认开启 + test glob）。新增 `frontend/.nvmrc`（`22`）供本地 `nvm install && nvm use` 读取；选 `.nvmrc` 不选 `.node-version`，因为本仓库文档统一用 nvm 举例。
+- **口径单一档**：`frontend/package.json` 新增 `engines.node: >=22.18.0`，**构建与测试同一口径**。没有沿用 `@vitejs/plugin-react` 5.2.0 的 `^20.19.0 || >=22.12.0`：那个区间会放行 20.19.x 与 22.12–22.17——能构建、跑不了 `npm test`，且 npm 不会警告，等于把「测试跑不了」写成官方支持；Node 20 也已 EOL。22.18 是测试链的真实下限（原生 type stripping 默认开启 + `node --test` glob），收紧后所有入口只有一个版本要求。新增 `frontend/.nvmrc`（`22`）供本地 `nvm install && nvm use` 读取；选 `.nvmrc` 不选 `.node-version`，因为本仓库文档统一用 nvm 举例。
 - **CI**：`.github/workflows/ci.yml` 的 frontend job `node-version` 由 `20` 改为 `22`，并新增「前端单测（node:test）」步骤跑 `npm test`。
-- **文档**：`docs/testing.md` 写清两档版本与实测基线；`frontend/CLAUDE.md` §7 各写一条；`docs/deploy-local.md` 把 Ubuntu 的 `apt install nodejs`（24.04 是 18.19）换成 nvm 装 22（附 NodeSource 22.x 备选），WSL/macOS 前置同步；`README.md` 前置改为 Node 22 LTS。
-- **防漂移**：`scripts/check_docs.py` 新增断言——`frontend/package.json` 的 `engines.node` 必须逐字出现在 `docs/testing.md`，漏写或改一处即 error（不新建脚本）。
-- **验证**（一次性目录，Node 22.23.5 / npm 10.9.9）：`npm ci` → `npx tsc -b --noEmit` 0 error → `npm run lint` 存量 10 / 新增 0（EXIT=0）→ `npm test` **571 passed / 0 failed** → `npm run build` 成功。Node 20.19.0 同一提交：`npm test` 报 `Could not find '/…/src/**/*.test.ts'`（exit 1），`node src/lib/account-scope.test.ts` 报 `ERR_UNKNOWN_FILE_EXTENSION`，证明测试版本口径按实测写。`python scripts/check_docs.py` 0 error / 0 warning；`check_changelog_monotonic` 通过。**工作流 YAML 只做语法/本地校验，未在 GitHub Actions 实跑**。
+- **文档**：`docs/testing.md` 写清单一下限与实测基线；`frontend/CLAUDE.md` §7、`README.md`、`CONTRIBUTING.md`、`docs/deploy-local.md` 全部统一为 Node 22.18+（`deploy-local` 把 Ubuntu 的 `apt install nodejs`（24.04 是 18.19）换成 nvm 装 22，附 NodeSource 22.x 备选）。
+- **不新增版本门禁（评审结论）**：曾尝试在 `scripts/check_docs.py` 断言 `engines.node` 与 `docs/testing.md` 一致，但只覆盖一个文档副本、其它副本改字照样漂移，反而制造虚假安全感；改为在 `docs/testing.md` 明确「`package.json` 是唯一事实来源，其它文档必须与之一致」，`check_docs.py` 保持 develop 原样。
+- **验证**（一次性目录，Node 22.23.5 / npm 10.9.9）：`npm ci` → `npx tsc -b --noEmit` 0 error → `npm run lint` 存量 10 / 新增 0（EXIT=0）→ `npm test` **571 passed / 0 failed** → `npm run build` 成功。旧区间内的版本已能被拦住：Node 20.19.0 与 Node 22.12.0 上 `npm ci` 均报 `EBADENGINE`（required `>=22.18.0`）；20.19.0 的 `npm test` 报 `Could not find '/…/src/**/*.test.ts'`（exit 1），22.12.0 的 `npm test` 108 个文件全失败（类型擦除未默认开启）。`python scripts/check_docs.py` 0 error / 0 warning；`check_changelog_monotonic` 通过。**工作流 YAML 只做语法/本地校验，未在 GitHub Actions 实跑**。
 
 ### ✅ 已落地：删除 vs 签发凭据并发、代理头最右口径、重复 XFF 限流（2026-12-15）
 

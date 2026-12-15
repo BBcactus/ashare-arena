@@ -13,7 +13,7 @@ ashare-arena（缅A竞技场）是一个 **AI A 股模拟盘竞技场**：Claude
 ### 0. 准备中间件
 
 - **Python 3.12+**
-- **Node 20+**（前端）
+- **Node 22.18+**（前端；构建与 `npm test` 同一口径，见 [`docs/testing.md`](docs/testing.md)）
 - **PostgreSQL 16**（必须；测试与迁移都依赖它）
 - **Redis 7**（可选：目标态依赖，当前代码不连缓存——缓存走进程内 TTLCache，可以不启动）
 

@@ -59,7 +59,7 @@ python -m scripts.bootstrap_history --years 3           # 5. 回补个股日线�
 
 ### 3.1 Windows + WSL2（已验证）
 
-前置：WSL2 + Ubuntu-24.04、Windows 侧 Python 3.12、Node 22 LTS（Ubuntu 24.04 自带 Node 18 不够，装法见 §3.5）；PG16 与角色 `ashare_arena_app`、库 `ashare_arena` 已建好。
+前置：WSL2 + Ubuntu-24.04、Windows 侧 Python 3.12、Node 22.18+（Ubuntu 24.04 自带 Node 18 不够，装法见 §3.5）；PG16 与角色 `ashare_arena_app`、库 `ashare_arena` 已建好。
 
 ```powershell
 # 中间件（服务随发行版自启；没起就 start）
@@ -125,7 +125,7 @@ copy .env.example .env
 
 ### 3.4 macOS（未验证）
 
-前置：`brew install postgresql@16 python@3.12 node`（Homebrew 的 `node` 是当前稳定版，满足下面的版本要求）。
+前置：`brew install postgresql@16 python@3.12 node`（Homebrew 的 `node` 是当前稳定版，满足 `>=22.18.0` 要求）。
 
 ```bash
 brew services start postgresql@16
@@ -149,8 +149,8 @@ cd ..
 
 前置：`sudo apt install -y postgresql-16 python3.12-venv`（Ubuntu 24.04 自带 Python 3.12）。
 
-**Node 不能走 `apt install nodejs`**：Ubuntu 24.04 仓库里是 Node 18.19，既低于构建要求
-`^20.19.0 || >=22.12.0`，更不能跑 `npm test`。用 nvm 装 22（与前端 `frontend/.nvmrc` 一致）：
+**Node 不能走 `apt install nodejs`**：Ubuntu 24.04 仓库里是 Node 18.19，低于要求的
+`>=22.18.0`，也不能跑 `npm test`。用 nvm 装 22（与前端 `frontend/.nvmrc` 一致）：
 ```bash
 curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
 . "$HOME/.nvm/nvm.sh"
@@ -158,7 +158,7 @@ cd frontend && nvm install    # 读 .nvmrc（22），装最新 22.x
 ```
 不想用 nvm 就换 NodeSource 的 22.x：`curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt install -y nodejs`。
 
-前端版本要求分两档：**运行/构建** `^20.19.0 || >=22.12.0`（`frontend/package.json` 的 `engines.node`）；**`npm test` 要 Node ≥22.18**（原生 type stripping + test glob，见 `docs/testing.md`）。Node 22 同时满足两档。
+前端版本要求是单一口径：`frontend/package.json` 的 `engines.node` 为 `>=22.18.0`，**构建与 `npm test` 用同一个下限**（22.18 起原生 type stripping 默认开启，且 `node --test` 支持 glob；见 `docs/testing.md`）。Node 22 满足要求。
 
 ```bash
 sudo systemctl enable --now postgresql

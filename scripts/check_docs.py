@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
@@ -238,31 +237,6 @@ def check_contracts(report: Report) -> None:
         )
 
 
-def check_frontend_node_engines(report: Report) -> None:
-    """docs 与 frontend/package.json 的 Node 版本口径必须一致。
-
-    `engines.node` 是运行/构建口径的事实来源；`docs/testing.md` 必须逐字写出同一个
-    range（并在旁边记 `npm test` 的 ≥22.18 单独口径）。两份口径分家时，CI 仍会绿
-    （`npm ci` 不校验 engines），只有到 Node 20 上跑测试才炸，所以在这里对齐。
-    """
-    pkg_path = ROOT / "frontend" / "package.json"
-    try:
-        pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        report.error(f"frontend/package.json: 无法读取或解析：{exc}")
-        return
-    node_range = (pkg.get("engines") or {}).get("node")
-    if not node_range:
-        report.error("frontend/package.json: 缺 engines.node（运行/构建的 Node 口径）")
-        return
-    testing = (DOCS / "testing.md").read_text(encoding="utf-8")
-    if str(node_range) not in testing:
-        report.error(
-            f"docs/testing.md: 未记录与 frontend/package.json engines.node 一致的 Node 版本 "
-            f"{node_range!r}"
-        )
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--warn-only", action="store_true", help="有 error 也返回 0")
@@ -272,7 +246,6 @@ def main() -> int:
     check_frontmatter(report)
     check_links(report)
     check_contracts(report)
-    check_frontend_node_engines(report)
 
     for msg in report.errors:
         print(f"ERROR {msg}")
