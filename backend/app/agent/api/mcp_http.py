@@ -150,8 +150,17 @@ def _header(scope: Scope, name: bytes) -> str:
     return ""
 
 
-async def _deny(send: Send, status: int, message: str) -> None:
-    body = json.dumps({"error": message, "data": None}, ensure_ascii=False).encode()
+async def _deny(
+    send: Send, status: int, message: str, *, code: str | None = None
+) -> None:
+    # 与 REST 的错误 envelope 同形：领域错误码在 `data.code`（REST 是
+    # `api_error().data.code`），`error` 仍是给人看的文案。不要把 code 放顶层——
+    # 两条认证通道同一个字段位置，agent 才不用按通道分支解析。
+    payload: dict[str, Any] = {
+        "error": message,
+        "data": {"code": code} if code is not None else None,
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode()
     await send(
         {
             "type": "http.response.start",
@@ -183,6 +192,10 @@ class McpAuthMiddleware:
             return
         try:
             identity = await authenticate_key(key)
+        except DomainError as exc:
+            # 身份已判定但不可用（停用/删除）：保留错误码，工具调用一次都不执行。
+            await _deny(send, exc.http_status, exc.message, code=exc.code)
+            return
         except Exception:  # noqa: BLE001 — 数据库不可达等一律按未授权，不外泄内部异常
             identity = None
         if identity is None:

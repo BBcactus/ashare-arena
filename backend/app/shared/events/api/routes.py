@@ -94,6 +94,12 @@ router = APIRouter(
 # SSE 轮询间隔 / 心跳间隔（秒）
 SSE_TICK_SECONDS = 2.0
 SSE_HEARTBEAT_SECONDS = 15.0
+#: agent 状态复查间隔。SSE 建连时快照 `awake`（`paused` 不再被唤醒），但停用/删除
+#: 发生在连接之后——管理端停用 agent 的 apikey 会被认证层拒绝，长连接却还挂着，
+#: 继续把 wake 推给一个已经不能执行的身份。每 10s 重读一次 `agent.status` /
+#: `deleted_at`，有变化就结束流（listener 重连时由身份闸按新状态拒）；10s 与心跳
+#: 同量级，停用后最长一个心跳周期断流，也不会每个 tick 都打库。
+SSE_STATUS_RECHECK_SECONDS = 10.0
 
 
 def _store(request: Request) -> EventStorePort:
@@ -475,13 +481,41 @@ async def stream_events(
     """
     agent_id = _agent_scope(request, identity, agent_id)
     awake = _awake(identity)
+    # 连接时的状态快照：暂停/恢复/停用/删除都算变化，复查到不同就结束流。
+    connected_status = identity.agent.status
 
     async def event_source():
         last_beat = now_utc()
+        last_status_check = now_utc()
         last_ids: tuple[int, ...] = ()
         while True:
             if await request.is_disconnected():
                 break
+            # 先复查身份再 peek：停用之后不再把队列里的 wake 推给一个已被认证层
+            # 拒绝的身份（`docs/my-agent.md` §7「停用即全停」）。
+            if (
+                now_utc() - last_status_check
+            ).total_seconds() >= SSE_STATUS_RECHECK_SECONDS:
+                last_status_check = now_utc()
+                try:
+                    async with session_scope() as session:
+                        fresh = await SqlIdentityRepository(session).get_agent(agent_id)
+                except Exception:  # pragma: no cover - 数据库抖动不应断流
+                    logger.exception("SSE 复查 agent 状态失败")
+                else:
+                    if (
+                        fresh is None
+                        or fresh.deleted_at is not None
+                        or fresh.status is not connected_status
+                    ):
+                        # 行没了 / 刚软删 / 状态变了：结束流。不吞成「继续推」——
+                        # listener 拿到断流后会重连，身份闸会按新状态给出 401。
+                        logger.info(
+                            "SSE 结束：agent 状态变化 agent=%s from=%s",
+                            agent_id,
+                            connected_status,
+                        )
+                        break
             try:
                 if not awake:
                     queued = []
