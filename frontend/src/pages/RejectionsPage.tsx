@@ -114,6 +114,11 @@ export function RejectionsPage() {
     { value: "broker", label: `券商 ${counts.broker}` },
     { value: "market", label: `市场 ${counts.market}` },
   ];
+  const hasFilters = agentId !== null || scope !== "all";
+  const clearFilters = () => {
+    setAgentId(null);
+    setScope("all");
+  };
 
   return (
     <div className="space-y-4">
@@ -184,7 +189,7 @@ export function RejectionsPage() {
         <CardContent>
           {activity.isLoading ? (
             <TableSkeleton rows={5} />
-          ) : activity.isError ? (
+          ) : activity.isError && all.length === 0 ? (
             <ErrorState
               message={`读不到拒单记录：${(activity.error as Error).message}`}
               onRetry={() => void activity.refetch()}
@@ -194,10 +199,20 @@ export function RejectionsPage() {
               <ShieldAlert className="size-6 text-muted-foreground" />
               <EmptyState
                 message={all.length === 0 ? "最近没有拒单" : "没有符合条件的拒单"}
+                onClear={hasFilters ? clearFilters : undefined}
               />
             </div>
           ) : (
             <div className="-mx-4 -mb-4">
+              {activity.isError ? (
+                <div className="px-4 pt-3">
+                  <ErrorState
+                    inline
+                    message={`刷新失败，下面仍是上次的结果：${(activity.error as Error).message}`}
+                    onRetry={() => void activity.refetch()}
+                  />
+                </div>
+              ) : null}
               <Table mobileLayout="cards" className="table-fixed min-w-[880px]">
                 <TableHeader>
                   <TableRow>

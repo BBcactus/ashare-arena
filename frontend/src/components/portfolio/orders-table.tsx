@@ -54,7 +54,7 @@ export function OrdersTable({
   return (
     <div className="space-y-2">
       {cancel.isError ? (
-        <p className="text-sm text-destructive">
+        <p role="alert" className="text-sm text-destructive">
           撤单失败：{(cancel.error as Error).message}
         </p>
       ) : null}

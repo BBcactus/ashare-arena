@@ -29,6 +29,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Tooltip,
@@ -160,13 +161,30 @@ export function AgentDetailPage() {
       <div className="space-y-4">
         <PageHeader title="Agent 详情" back={{ to: "/me/agents" }} />
         <Card>
-          <CardContent className="text-sm text-muted-foreground">
-            {agentQuery.error
-              ? (agentQuery.error as Error).message
-              : "找不到这个 agent（可能已经删了）。"}
-            <Link to="/me/agents" className="ml-1 underline">
-              回列表
-            </Link>
+          <CardContent>
+            {agentQuery.error ? (
+              <div className="space-y-3">
+                <ErrorState
+                  inline
+                  message={(agentQuery.error as Error).message}
+                  onRetry={() => void agentQuery.refetch()}
+                />
+                <div className="text-center text-sm">
+                  <Link to="/me/agents" className="underline">
+                    回列表
+                  </Link>
+                </div>
+              </div>
+            ) : (
+              <EmptyState
+                message="找不到这个 agent（可能已经删了）"
+                action={
+                  <Link to="/me/agents" className="text-sm underline">
+                    回列表
+                  </Link>
+                }
+              />
+            )}
           </CardContent>
         </Card>
       </div>

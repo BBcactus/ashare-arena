@@ -156,8 +156,12 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
         {chat.messages.isPending ? (
           <AgentChatSkeleton />
         ) : chat.messages.isError ? (
-          <div className="p-4 text-sm text-destructive">
-            {(chat.messages.error as Error).message}
+          <div className="p-4">
+            <ErrorState
+              inline
+              message={(chat.messages.error as Error).message}
+              onRetry={() => void chat.messages.refetch()}
+            />
           </div>
         ) : (
           <AgentChat
