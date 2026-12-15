@@ -20,7 +20,7 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 
 from app.core.config import Settings
-from app.shared.kernel.proxy_trust import only_default_loopback, parse_trusted_cidrs
+from app.shared.kernel.proxy_trust import parse_trusted_cidrs
 from app.shared.kernel.public_url import public_base_url_problem, split_allowed_hosts
 
 #: 只有**显式** `APP_ENV=dev` 才算开发环境（大小写/空白归一后）。`test` / `local`
@@ -266,23 +266,6 @@ def _transport_problems(settings: Settings, env: str) -> list[str]:
                 "TRUSTED_PROXY_CIDRS 含 0.0.0.0/0 或 ::/0：等于信任任意对端，"
                 "直连客户端可伪造 X-Forwarded-*；只写反代实际地址/网段"
             )
-        if (
-            not invalid
-            and networks
-            and not (settings.public_base_url or "").strip()
-            and split_allowed_hosts(settings.public_allowed_hosts or "")[0]
-            and only_default_loopback(settings.trusted_proxy_cidrs)
-        ):
-            # P2-1（F2）：allowlist-only 的 https 只能从可信代理的 X-Forwarded-Proto
-            # 推导。默认回环只覆盖「nginx 与后端同机」；代理在别的机器、或 CDN 回源
-            # 走 HTTP 时启动照样通过，而 running 期对外地址会是 http。
-            problems.append(
-                f"APP_ENV={env} 但只配了 PUBLIC_ALLOWED_HOSTS、PUBLIC_BASE_URL 为空，且 "
-                "TRUST_PROXY_HEADERS=true 时 TRUSTED_PROXY_CIDRS 仍是默认回环"
-                "（127.0.0.1/32,::1/128）：代理不在本机或 CDN 回源走 HTTP 时 X-Forwarded-* "
-                "不被采信，对外地址会推导成 http://。请配 PUBLIC_BASE_URL=https://…，"
-                "或把真实反代/CDN 回源地址写进 TRUSTED_PROXY_CIDRS（CIDR 写法）"
-            )
     cookie = settings.admin_cookie_secure
     if cookie is False:
         problems.append(
@@ -371,15 +354,26 @@ def non_dev_config_warnings(settings: Settings) -> list[str]:
         return []
     base = (settings.public_base_url or "").strip()
     valid_hosts, _ = split_allowed_hosts(settings.public_allowed_hosts or "")
+    # P2（第三轮复评）：启动期不按「CIDR 是否等于默认回环」做拒绝判断——同机 nginx
+    # 走 127.0.0.1 是合法部署，语义等价写法也能绕过那种启发式。这里把生效配置
+    # 打出来，真正决定 scheme 的是运行期 `public_base`（非 dev 解析为 http 即 400）。
+    warnings = [
+        (
+            "对外地址/代理信任生效配置："
+            f"TRUST_PROXY_HEADERS={settings.trust_proxy_headers} "
+            f"TRUSTED_PROXY_CIDRS={settings.trusted_proxy_cidrs or '<空>'} "
+            f"PUBLIC_BASE_URL={base or '<未配置，仅按白名单推导>'}；"
+            "同机 nginx 用默认回环是正常配置；只有公网直连且不设 PUBLIC_BASE_URL 时"
+            "才会在运行期 400 public_base_insecure"
+        )
+    ]
     if not base and valid_hosts:
-        return [
-            (
-                "只配置了 PUBLIC_ALLOWED_HOSTS、没有 PUBLIC_BASE_URL：对外地址的 scheme 由请求/代理头"
-                "决定；可信代理回源走 HTTP 或忘透传 X-Forwarded-Proto 时该请求会 400 "
-                "public_base_insecure，建议同时配置 https:// 的 PUBLIC_BASE_URL"
-            )
-        ]
-    return []
+        warnings.append(
+            "只配置了 PUBLIC_ALLOWED_HOSTS、没有 PUBLIC_BASE_URL：对外地址的 scheme 由请求/代理头"
+            "决定；可信代理回源走 HTTP 或忘透传 X-Forwarded-Proto 时该请求会 400 "
+            "public_base_insecure，建议同时配置 https:// 的 PUBLIC_BASE_URL"
+        )
+    return warnings
 
 
 def config_warnings(settings: Settings) -> list[str]:

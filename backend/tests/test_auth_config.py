@@ -251,12 +251,12 @@ def test_prod_requires_public_base_or_allowed_hosts() -> None:
 
 
 def test_prod_accepts_allowed_hosts_whitelist_without_public_base_url() -> None:
-    # allowlist-only 模式推导不出 https，Secure Cookie 必须显式 true；代理不能停在
-    # 默认回环（P2-1：否则代理在别的机器时对外地址会推导成 http）。
+    # allowlist-only 模式推导不出 https，Secure Cookie 必须显式 true；默认回环代理
+    # 是同机 nginx 的正常部署，启动放行（http 由运行期 public_base 兜底 400）。
     strong = _prod_settings(
         public_base_url="",
         public_allowed_hosts="arena.example.com",
-        trusted_proxy_cidrs="127.0.0.1/32,::1/128,10.0.0.0/24",
+        trusted_proxy_cidrs="127.0.0.1/32,::1/128",
     )
     assert auth_config_problems(strong) == []
     assert any(
@@ -772,19 +772,19 @@ async def test_dev_config_keeps_agent_fallback(
 # ------------------------------------------- P2-1：allowlist-only + 默认回环代理
 
 
-def test_allowlist_only_with_default_loopback_proxy_refuses_startup() -> None:
-    """`TRUST_PROXY_HEADERS=true` 但 CIDR 仍是默认回环：代理不在本机/CDN 回源时对外地址是 http。"""
-    problems = auth_config_problems(
-        _prod_settings(
-            public_base_url="",
-            public_allowed_hosts="arena.example.com",
-            trusted_proxy_cidrs="127.0.0.1/32,::1/128",
-        )
+def test_allowlist_only_with_default_loopback_starts_with_effective_warning() -> None:
+    """同机 nginx 的默认回环是合法部署：不拒绝启动，只告警列出生效配置。"""
+    config = _prod_settings(
+        public_base_url="",
+        public_allowed_hosts="arena.example.com",
+        trusted_proxy_cidrs="127.0.0.1/32,::1/128",
     )
-    assert any(
-        "TRUSTED_PROXY_CIDRS" in problem and "默认回环" in problem
-        for problem in problems
-    ), problems
+    assert auth_config_problems(config) == []
+    warnings = validate_auth_settings(config)
+    joined = "\n".join(warnings)
+    assert "TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128" in joined
+    assert "TRUST_PROXY_HEADERS=True" in joined
+    assert "PUBLIC_BASE_URL=<未配置" in joined
 
 
 def test_allowlist_only_passes_with_explicit_base_or_real_proxy_cidrs() -> None:

@@ -30,20 +30,19 @@ from app.core.config import settings
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 __all__ = [
-    "DEFAULT_LOOPBACK_CIDRS",
     "forwarded_chain_client",
     "forwarded_client_ip",
     "forwarded_headers_trusted",
     "forwarded_proto_for_client",
-    "only_default_loopback",
     "parse_trusted_cidrs",
     "peer_is_trusted",
     "scope_trusts_forwarded_headers",
     "trusts_forwarded_headers",
 ]
 
-#: 默认只信本机回环（nginx 与后端同机）。启动期用它判断「allowlist-only + 反代信任」
-#: 是否还停在默认值（此时代理在别的机器/CDN 回源时对外地址仍可能推导成 http）。
+#: `Settings.trusted_proxy_cidrs` 的默认值（只信本机回环，nginx 与后端同机）。
+#: 启动期不按「是否等于默认值」做拒绝判断：同机 nginx 用回环是合法部署，
+#: 真正决定对外地址 scheme 的是运行期解析（非 dev 为 http 时 400）。
 DEFAULT_LOOPBACK_CIDRS = "127.0.0.1/32,::1/128"
 
 
@@ -51,9 +50,9 @@ DEFAULT_LOOPBACK_CIDRS = "127.0.0.1/32,::1/128"
 def parse_trusted_cidrs(raw: str) -> tuple[tuple[Network, ...], tuple[str, ...]]:
     """严格解析 `TRUSTED_PROXY_CIDRS`（逗号/分号分隔），返回（网络, 非法原文）。
 
-    必须带掩码（`127.0.0.1/32`，不是 `127.0.0.1`）：`strict=False` 会把
-    `10.0.0.0/8` 之类的笔误静默放宽成单机地址，或把 `127.0.0.1/0` 当成合法，
-    信任边界不允许猜。非法项在非 dev 启动期直接拒绝（见 `auth_config_problems`）。
+    `strict=True`：带掩码但主机位非 0 的写法（`10.1.1.1/8`）不再静默放宽成
+    `10.0.0.0/8`；不带掩码的裸 IP 按 /32（`127.0.0.1` 等价 `127.0.0.1/32`）。
+    非法项在非 dev 启动期直接拒绝（见 `auth_config_problems`）。
     """
     networks: list[Network] = []
     invalid: list[str] = []
@@ -68,28 +67,47 @@ def parse_trusted_cidrs(raw: str) -> tuple[tuple[Network, ...], tuple[str, ...]]
     return tuple(networks), tuple(invalid)
 
 
-@lru_cache(maxsize=1)
-def _default_loopback_networks() -> tuple[Network, ...]:
-    networks, _ = parse_trusted_cidrs(DEFAULT_LOOPBACK_CIDRS)
-    return networks
+def _parse_address(text: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """解析 `IP` / `IP:port` / `[v6]:port`；解析不了返回 None。
 
-
-def only_default_loopback(raw: str) -> bool:
-    """`TRUSTED_PROXY_CIDRS` 是否仍是默认的纯回环（或等价子集/超集写法）。"""
-    networks, invalid = parse_trusted_cidrs(raw)
-    if invalid or not networks:
-        return False
-    default = set(_default_loopback_networks())
-    return set(networks) == default
+    `X-Forwarded-For` 的段不保证是裸 IP：部分反代会追加 `IP:port`。端口随连接
+    变化，原样当限流 key 会把同一个客户端打散到不同桶，所以这里剥掉端口；仍解析
+    不了的段（`unknown`、域名、垃圾串）返回 None，调用方跳过而不是当成客户端。
+    IPv4-mapped IPv6（`::ffff:10.0.0.5`）归一成 IPv4 地址，保证能命中 IPv4 CIDR。
+    """
+    candidate = (text or "").strip()
+    if not candidate:
+        return None
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        host = candidate
+        if candidate.startswith("["):
+            end = candidate.find("]")
+            if end <= 0:
+                return None
+            host = candidate[1:end]
+        elif candidate.count(":") == 1:
+            host = candidate.split(":", 1)[0]
+        else:
+            return None
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
 
 
 def peer_is_trusted(peer: str | None, networks: Sequence[Network]) -> bool:
-    """TCP 对端是否落在可信代理 CIDR 内；缺失/非法对端一律不可信。"""
-    if not peer:
-        return False
-    try:
-        address = ipaddress.ip_address(peer)
-    except ValueError:
+    """TCP 对端是否落在可信代理 CIDR 内；缺失/非法对端一律不可信。
+
+    IPv4-mapped IPv6 先归一成 IPv4：双栈监听下对端可能显示为
+    `::ffff:127.0.0.1`，不归一的话默认回环 CIDR 不命中、转发头被整段忽略。
+    """
+    address = _parse_address(peer)
+    if address is None:
         return False
     return any(
         address in network for network in networks if network.version == address.version
@@ -134,14 +152,24 @@ def forwarded_chain_client(
     （前层代理追加时它就是前层代理，所有用户共用一个限流桶）。只有「跳过可信 hops」
     才既不认伪造值、也不把桶塌缩到代理上。返回的第二个值是客户端在链里的下标，
     `X-Forwarded-Proto` 的取值要与它对齐（同一跳记录的协议）。
+
+    解析不了的段（`unknown`、域名、垃圾串）**跳过继续往左找**，不当作客户端 IP：
+    否则它会被写进审计/限流 key（可被任意字符串污染），端口写法也已被
+    `_parse_address` 剥掉。整条链都不可用（全可信/全垃圾/无 XFF）时回退 TCP 对端。
     """
     networks, _ = parse_trusted_cidrs(trusted_cidrs)
     parts = _split_forwarded(forwarded_for)
     for index in range(len(parts) - 1, -1, -1):
-        candidate = parts[index]
-        if peer_is_trusted(candidate, networks):
+        address = _parse_address(parts[index])
+        if address is None:
             continue
-        return candidate, index
+        if any(
+            address in network
+            for network in networks
+            if network.version == address.version
+        ):
+            continue
+        return str(address), index
     return peer, None
 
 
@@ -169,16 +197,18 @@ def forwarded_proto_for_client(
 
     每层代理可能同时追加 XFF 与 XFP（nginx `$proxy_add_x_forwarded_for` /
     `$scheme`），两者按下标对齐：客户端在 XFF 的下标 i，对应的 XFP[i] 就是
-    客户端→第一跳的协议。链里找不到非可信下标（全可信/无 XFF）时退回最右值
-    （最近一层可信代理看到的协议，单层反代的常见形态）。
+    客户端→第一跳的协议。**只有两链段数一致时才按下标对齐**；客户端多带一段
+    XFP 时下标会落在伪造值上，此时退回最右值（最近一层可信代理追加/覆写的协议）。
+    链里找不到非可信下标（全可信/无 XFF）时同样退回最右值。
     """
     values = [part.lower() for part in _split_forwarded(forwarded_proto)]
     if not values:
         return None
+    parts = _split_forwarded(forwarded_for)
     _, index = forwarded_chain_client(
         forwarded_for, peer=peer, trusted_cidrs=trusted_cidrs
     )
-    if index is not None and 0 <= index < len(values):
+    if index is not None and len(values) == len(parts) and 0 <= index < len(values):
         return values[index]
     return values[-1]
 

@@ -18,7 +18,6 @@ from app.shared.kernel.proxy_trust import (
     forwarded_client_ip,
     forwarded_headers_trusted,
     forwarded_proto_for_client,
-    only_default_loopback,
     parse_trusted_cidrs,
     peer_is_trusted,
     scope_trusts_forwarded_headers,
@@ -307,11 +306,6 @@ def test_forwarded_proto_single_proxy_uses_rightmost() -> None:
     )
 
 
-def test_only_default_loopback_detection() -> None:
-    assert only_default_loopback("127.0.0.1/32,::1/128") is True
-    assert only_default_loopback("127.0.0.1/32") is False
-    assert only_default_loopback("127.0.0.1/32,::1/128,10.0.0.0/24") is False
-    assert only_default_loopback("127.0.0.1") is False
 
 
 # ------------------------------------------------ 运行期 http 对外地址兜底（P2-1）
@@ -360,3 +354,64 @@ def test_public_base_dev_http_still_allowed(
     monkeypatch.setattr(settings, "public_allowed_hosts", "")
     request = _request("127.0.0.1", [("host", "127.0.0.1:8700")])
     assert public_base(request) == "http://127.0.0.1:8700"
+
+
+# ------------------------------------------------ IPv4-mapped IPv6 / 垃圾段 / 端口
+
+
+def test_ipv4_mapped_ipv6_matches_ipv4_cidr() -> None:
+    """双栈下对端可能是 `::ffff:127.0.0.1`，默认回环 CIDR 必须命中。"""
+    assert forwarded_headers_trusted(
+        enabled=True,
+        peer="::ffff:127.0.0.1",
+        trusted_cidrs="127.0.0.1/32,::1/128",
+    )
+    assert peer_is_trusted(
+        "::ffff:10.0.0.5", parse_trusted_cidrs("10.0.0.0/24")[0]
+    )
+
+
+def test_garbage_forwarded_segments_are_skipped() -> None:
+    """`unknown` 这类无法解析的段不当客户端：跳过继续往左，找不到就回退对端。"""
+    assert forwarded_client_ip(
+        "unknown, 6.6.6.6",
+        peer="10.0.0.9",
+        trusted_cidrs="10.0.0.0/24",
+    ) == "6.6.6.6"
+    # 可信地址在右、垃圾在左：跳过可信后继续往左，垃圾仍不可用 → 回退对端
+    assert forwarded_client_ip(
+        "unknown, 10.0.0.5",
+        peer="10.0.0.9",
+        trusted_cidrs="10.0.0.0/24",
+    ) == "10.0.0.9"
+
+
+def test_forwarded_segment_port_is_stripped() -> None:
+    """`IP:port` 剥端口：否则同一客户端每个连接的限流 key 都不同。"""
+    assert forwarded_client_ip(
+        "6.6.6.6:5678, 10.0.0.5",
+        peer="10.0.0.9",
+        trusted_cidrs="10.0.0.0/24",
+    ) == "6.6.6.6"
+    assert forwarded_client_ip(
+        "[2001:db8::1]:443, 10.0.0.5",
+        peer="10.0.0.9",
+        trusted_cidrs="10.0.0.0/24",
+    ) == "2001:db8::1"
+
+
+def test_forwarded_proto_mismatched_length_falls_back_to_rightmost() -> None:
+    """客户端多带一段 XFP 时下标对齐会落在伪造值上，改为取最右（代理追加）。"""
+    assert forwarded_proto_for_client(
+        "6.6.6.6, 10.0.0.5",
+        "forged, http, https",
+        peer="10.0.0.9",
+        trusted_cidrs="10.0.0.0/24",
+    ) == "https"
+    # 段数一致时仍按客户端下标对齐
+    assert forwarded_proto_for_client(
+        "6.6.6.6, 10.0.0.5",
+        "https, http",
+        peer="10.0.0.9",
+        trusted_cidrs="10.0.0.0/24",
+    ) == "https"
