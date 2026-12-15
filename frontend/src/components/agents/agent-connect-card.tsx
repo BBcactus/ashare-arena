@@ -19,7 +19,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Picker } from "@/components/strategy/picker";
@@ -97,8 +96,7 @@ const CAPABILITY_HINTS: Record<string, string> = {
 /** 一枚小图标 + 一句话说明，替代常驻的辅助文案。 */
 function Hint({ children }: { children: string }) {
   return (
-    <TooltipProvider delayDuration={200}>
-      <Tooltip>
+    <Tooltip>
         <TooltipTrigger asChild>
           <span className="inline-flex text-muted-foreground" tabIndex={0}>
             <Info className="size-3.5" />
@@ -106,7 +104,6 @@ function Hint({ children }: { children: string }) {
         </TooltipTrigger>
         <TooltipContent>{children}</TooltipContent>
       </Tooltip>
-    </TooltipProvider>
   );
 }
 

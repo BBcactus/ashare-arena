@@ -297,7 +297,7 @@ export function AdminNotificationsPage() {
         />
         {filtered ? (
           <Button size="sm" variant="ghost" onClick={resetFilters}>
-            重置
+            清除筛选
           </Button>
         ) : null}
       </div>
