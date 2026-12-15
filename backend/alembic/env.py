@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 import sys
 import time
 from logging.config import fileConfig
@@ -45,7 +44,11 @@ from app.shared.infra.autogenerate_filters import (
     set_partition_child_tables,
 )
 from app.shared.infra.db import Base, import_all_models
-from app.shared.infra.migration_lock_timeout import apply_per_transaction_lock_timeout
+from app.shared.infra.migration_lock_timeout import (
+    LOCK_APP_NAME,
+    LOCK_KEEPALIVE_SERVER_SETTINGS,
+    apply_per_transaction_lock_timeout,
+)
 
 config = context.config
 
@@ -62,15 +65,16 @@ config = context.config
 #: （这是有意的——冒烟用临时 schema 也不能和真升级同时跑）。
 _LOCK_KEY_SQL = "hashtextextended('ashare-arena:alembic:' || current_database(), 0)"
 
-#: 取锁连接的 `application_name`：`pg_stat_activity` 里据此认出「这是持锁会话、别杀」。
-_LOCK_APP_NAME = "alembic-migration-lock"
-
-#: 迁移 DDL 抢表锁的超时（毫秒）。被 idle 事务占着就快速失败，别让整库的读排队。
-_DEFAULT_LOCK_TIMEOUT_MS = 5000
-#: 拿不到迁移锁时最多等多久（毫秒）。与上面分开：等另一路迁移结束值得多等一点，
-#: 抢表锁不值得（表被长事务占着，再等也是白等）。默认 120s：本机暖链 141→142 个迁移
-#: 全链约 6–9s，但冷库/低配机实测可到 42s 量级，30s 会比整链还短（评审 §3）。
-_DEFAULT_LOCK_WAIT_MS = 120_000
+#: 取锁连接的服务端 TCP keepalive 参数定义在 `app/shared/infra/migration_lock_timeout.py`
+#: （`LOCK_KEEPALIVE_SERVER_SETTINGS`，随 asyncpg `server_settings` 启动包下发，PG 16
+#: 实测 `SHOW` 回读 60/10/3/30000，默认是 7200/75/9/0）。
+#:
+#: **必须设在服务端**：会话锁挂在服务端这条连接上，要判定「对端已死、释放锁」的是
+#: PG 服务端——客户端 socket 的 keepalive 只让客户端发现服务端失联，缩短不了服务端的
+#: 僵尸锁窗口（评审 P2-1 实测：只设客户端时服务端 `tcp_keepalives_idle` 仍是 7200s）。
+#: 单位：`tcp_keepalives_*` 是秒，`tcp_user_timeout` 是毫秒（PG ≥12）。
+#: 上界 ≈ idle 60s + interval 10s × count 3 = 90s（再叠客户端 `_tune_socket` 的双向探测）。
+#: 放在可导入模块而非本文件，是为了让 pytest 能用同一个 dict 真库 `SHOW` 回读。
 
 #: 等待迁移锁时的轮询间隔（秒）。等待者两次尝试之间必须空闲，不能停在事务里——
 #: 否则 `CREATE INDEX CONCURRENTLY`（20261264_execution_chain）会等它而僵持。
@@ -79,18 +83,6 @@ _POLL_SECONDS = 0.5
 #: 拿不到迁移锁时的退出码。`start-dev.sh` / `start-dev.ps1` 见到 3 会先用
 #: `scripts.check_alembic_at_head` 校验库版本：已到 head 才继续启动，未到则停止。
 EXIT_LOCK_BUSY = 3
-
-
-def _env_ms(name: str, default: int) -> int:
-    """读一个正整数毫秒环境变量；非法值按默认（迁移脚本不该因为 typo 起不来）。"""
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        return default
-    return value if value > 0 else default
 
 
 def _mask_url(url: str) -> str:
@@ -146,32 +138,37 @@ class MigrationLock:
        `objsubid=1`；两参数 int(int) 形式是 `objsubid=2`。诊断查询按 1 过滤。
 
     生命周期：`acquire()` → 迁移 → `release()`（`finally`）。取锁连接带
-    `application_name='alembic-migration-lock'` 并收紧 TCP keepalive——**进程退出**
-    （含 kill -9 / 服务端 terminate）时 PG 立刻释放会话锁，但网络分区/主机假死时连接
-    没断，锁会一直挂到 TCP 判定对端已死（默认 keepalive 约 2h；这里压到约 3 分钟）。
-    因此**不要**随手 terminate 取锁会话：杀掉它等于静默放弃互斥（迁移侧无感），
-    本轮迁移结果不可信，必须按 runbook 核对版本表与 invalid 索引。
+    `application_name='alembic-migration-lock'`，并把**服务端** TCP keepalive 参数
+    （`tcp_keepalives_idle=60 / interval=10 / count=3 / tcp_user_timeout=30000ms`，
+    PG 16 `SHOW` 回读）随连接下发——**进程退出**（含 kill -9 / 服务端 terminate）时
+    PG 立刻释放会话锁；网络分区/主机假死时连接没断，锁挂到**服务端**判定对端已死为止
+    （PG 默认 7200/75/9 ≈ 2h；这里 ≈ 90 秒：idle 60s + 3 次探活 × 10s）。因此**不要**随手 terminate
+    取锁会话：杀掉它等于静默放弃互斥（迁移侧无感），本轮迁移结果不可信，必须按 runbook
+    核对版本表与 invalid 索引。
     """
 
     def __init__(self, url: str) -> None:
         self.url = url
         self._conn: object | None = None
-        #: 等另一路迁移结束的总窗口（毫秒）。
-        self.lock_wait_ms = _env_ms("ALEMBIC_LOCK_WAIT_MS", _DEFAULT_LOCK_WAIT_MS)
-        #: 迁移 DDL 抢表锁的超时（毫秒），在迁移连接上生效。
-        self.table_lock_timeout_ms = _env_ms(
-            "ALEMBIC_LOCK_TIMEOUT_MS", _DEFAULT_LOCK_TIMEOUT_MS
-        )
+        #: 等另一路迁移结束的总窗口（毫秒）。来自 `Settings.alembic_lock_wait_ms`
+        #: （环境变量 `ALEMBIC_LOCK_WAIT_MS` / `.env` / 默认 120s 同一入口；评审 P2-2：
+        #: 以前只读进程环境变量，写在 `.env` 里会被静默忽略）。
+        self.lock_wait_ms = settings.alembic_lock_wait_ms
+        #: 迁移 DDL 抢表锁的超时（毫秒），在迁移连接上生效。同上，来源
+        #: `Settings.alembic_lock_timeout_ms`（环境变量 `ALEMBIC_LOCK_TIMEOUT_MS`）。
+        self.table_lock_timeout_ms = settings.alembic_lock_timeout_ms
         self.poll_seconds = _POLL_SECONDS
 
     async def acquire(self) -> None:
         import asyncpg
 
         dsn = self.url.replace("postgresql+asyncpg://", "postgresql://")
-        # application_name 让运维在 pg_stat_activity 里认出「这是持锁会话」，别误杀；
-        # keepalive 收紧见 _tune_socket（默认 2h 的僵尸锁窗口压到分钟级）。
+        # server_settings：application_name 让运维在 pg_stat_activity 里认出
+        # 「这是持锁会话、别杀」；四个 keepalive GUC 决定**服务端**多久判定对端已死
+        # （僵尸锁窗口），见 LOCK_KEEPALIVE_SERVER_SETTINGS。客户端 socket 侧是
+        # _tune_socket（best-effort，双向探测）。
         self._conn = await asyncpg.connect(
-            dsn, server_settings={"application_name": _LOCK_APP_NAME}
+            dsn, server_settings=dict(LOCK_KEEPALIVE_SERVER_SETTINGS)
         )
         self._tune_socket()
         deadline = time.monotonic() + self.lock_wait_ms / 1000
@@ -202,9 +199,10 @@ class MigrationLock:
                     f"等待上限 {self.lock_wait_ms / 1000:.0f}s\n"
                     f"  持有者：{holders}\n"
                     "  处理：等它结束后重试。持有者**进程退出**会立刻释放；网络分区/"
-                    "主机假死要等 TCP keepalive（本锁连接已收紧到约 3 分钟）。\n"
+                    "主机假死要等服务端 TCP keepalive 判死（server_settings 下发 "
+                    "60/10/3 + tcp_user_timeout=30s，实际上界约 90 秒）。\n"
                     "  不要随手 terminate 持锁会话（application_name="
-                    f"{_LOCK_APP_NAME!r}）：杀掉它等于静默放弃互斥，"
+                    f"{LOCK_APP_NAME!r}）：杀掉它等于静默放弃互斥，"
                     "正在跑的迁移结果不可信。\n"
                     f"  start-dev 脚本收到退出码 {EXIT_LOCK_BUSY} 会先校验库是否已到 head：\n"
                     "  已到 head 才跳过本次自动迁移继续启动，未到则停止启动。\n",
@@ -215,13 +213,16 @@ class MigrationLock:
             await asyncio.sleep(self.poll_seconds)
 
     def _tune_socket(self) -> None:
-        """收紧取锁连接的 TCP keepalive：分区/假死时的僵尸锁窗口从 ~2h 压到 ~3min。
+        """客户端 socket 侧收紧 TCP keepalive（**best-effort**，不是僵尸锁上界）。
 
-        PostgreSQL 默认 `tcp_keepalives_idle=7200`、`interval=75`、`count=9`——网络分区
-        但连接没断时，会话锁会挂满 2 小时，挡住这张库的所有后续部署。这里在客户端
-        socket 上设 `SO_KEEPALIVE` + `TCP_KEEPIDLE=60` / `TCP_KEEPINTVL=10` /
-        `TCP_KEEPCNT=3`（≈60s 后开始探测、~90s 判死），并尽量设 `TCP_USER_TIMEOUT=30s`。
-        非 TCP（Unix socket）或平台不支持的选项直接跳过——这是环境调优，不是业务逻辑。
+        真正决定服务端多久释放僵尸锁的是 **服务端** GUC（`LOCK_KEEPALIVE_SERVER_SETTINGS`
+        通过 `server_settings` 下发，`SHOW tcp_keepalives_idle` 回读 60）；客户端这半
+        只让本进程更快发现服务端失联。两边都设成 60/10/3 才有 MTU 对称的探测。
+        非 TCP（Unix socket）或平台不支持的选项直接跳过——环境调优，不是业务逻辑。
+
+        实现依赖 asyncpg 的私有属性 `Connection._transport.get_extra_info("socket")`
+        （在 asyncpg 0.32 上验证）；升级 asyncpg 若改名/移除，这里 `except` 直接返回，
+        降级为「只靠服务端 GUC 兜底」，不影响迁移功能。
         """
         import socket
 
@@ -433,7 +434,7 @@ def _acquire_lock_sync(connection: Connection) -> None:
     `NullPool` 且每次 `async with engine.connect()`，要么直接传入一次性连接。**不要**
     把池化连接传进来——锁会跟着连接回到池里，被后续无关调用持有到该连接真正关闭。
     """
-    lock_wait_ms = _env_ms("ALEMBIC_LOCK_WAIT_MS", _DEFAULT_LOCK_WAIT_MS)
+    lock_wait_ms = settings.alembic_lock_wait_ms
     deadline = time.monotonic() + lock_wait_ms / 1000
     while True:
         got = connection.exec_driver_sql(
@@ -472,7 +473,7 @@ def run_migrations_online() -> None:
         # ALEMBIC_LOCK_TIMEOUT_MS 在这条路径上静默失效）。用完把监听摘掉，
         # 不把超时留给调用方后续的语句。
         listener = _apply_per_transaction_lock_timeout(
-            connection, _env_ms("ALEMBIC_LOCK_TIMEOUT_MS", _DEFAULT_LOCK_TIMEOUT_MS)
+            connection, settings.alembic_lock_timeout_ms
         )
         try:
             do_run_migrations(connection)

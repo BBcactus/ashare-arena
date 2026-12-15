@@ -27,6 +27,15 @@ class Settings(BaseSettings):
     # 数据库
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/ashare_arena"
 
+    # Alembic 迁移安全（docs/deployment.md §四·补；alembic/env.py 读同一份 Settings）。
+    # 放在 Settings 而不是只读 os.environ：`.env`、环境变量、默认值三条路径都生效；
+    # 非法值（非整数 / ≤0）在加载时直接 ValidationError，不静默回落默认。
+    #: 迁移 DDL 抢表锁的超时（毫秒，按事务 SET LOCAL）；被 idle 事务占着就快速失败。
+    alembic_lock_timeout_ms: int = Field(default=5000, gt=0)
+    #: 等另一路 alembic 迁移释放锁的上限（毫秒）；超时以退出码 3 失败。
+    #: 默认 120s > 冷库全链实测 ~42s。
+    alembic_lock_wait_ms: int = Field(default=120000, gt=0)
+
     # Redis / 队列
     redis_url: str = "redis://localhost:6379/0"
 

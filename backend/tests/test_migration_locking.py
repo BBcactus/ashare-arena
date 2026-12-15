@@ -213,6 +213,43 @@ def test_advisory_lock_is_mutex_within_one_database_only(scratch_db: str) -> Non
     asyncio.run(_run())
 
 
+def test_lock_connection_server_keepalive_readback() -> None:
+    """取锁连接下发的**服务端** keepalive GUC 必须真的生效（`SHOW` 回读）。
+
+    评审 P2-1：客户端 socket keepalive 缩短不了服务端的僵尸锁窗口——PG 默认
+    `tcp_keepalives_idle=7200s`（约 2h 才判对端已死、释放会话锁）。这里用 env.py 实际
+    传给 asyncpg 的同一份 `LOCK_KEEPALIVE_SERVER_SETTINGS` 建连，回读必须是 60/10/3/30000。
+    """
+    from app.shared.infra.migration_lock_timeout import LOCK_KEEPALIVE_SERVER_SETTINGS
+
+    async def _run() -> dict[str, str]:
+        conn = await asyncpg.connect(
+            _pg_dsn(_template_url()),
+            server_settings=dict(LOCK_KEEPALIVE_SERVER_SETTINGS),
+        )
+        try:
+            got = {}
+            for guc in (
+                "application_name",
+                "tcp_keepalives_idle",
+                "tcp_keepalives_interval",
+                "tcp_keepalives_count",
+                "tcp_user_timeout",
+            ):
+                got[guc] = await conn.fetchval(f"SHOW {guc}")
+            return got
+        finally:
+            await conn.close()
+
+    assert asyncio.run(_run()) == {
+        "application_name": "alembic-migration-lock",
+        "tcp_keepalives_idle": "60",
+        "tcp_keepalives_interval": "10",
+        "tcp_keepalives_count": "3",
+        "tcp_user_timeout": "30000",
+    }
+
+
 def test_lock_timeout_is_transaction_scoped_not_session() -> None:
     """`lock_timeout` 必须按事务生效（SET LOCAL）：会话级会打断 autocommit 块里的 CIC。
 

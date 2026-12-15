@@ -360,21 +360,32 @@ server {
   只为让 `pg_locks` 诊断查询与日志只命中本库，**不是**跨库隔离的来源
   （评审 P2 实测修正了此前「集群级、必须按库分域」的错误说法）。同库不同 schema
   共用一把锁是**有意**的：冒烟用临时 schema 也不能和真升级并发。
-- **取锁连接可识别、可等待**：`application_name = 'alembic-migration-lock'`；客户端
-  socket 收紧 TCP keepalive（`KEEPIDLE=60 / KEEPINTVL=10 / KEEPCNT=3`，约 3 分钟判死，
-  另设 `TCP_USER_TIMEOUT=30s`）——PG 默认要 2h 才发现对端已死，这段时间锁一直挂着。
+- **取锁连接可识别、可等待**：`application_name = 'alembic-migration-lock'`；
+  **服务端** TCP keepalive 参数通过 asyncpg 建连的 `server_settings` 启动包下发
+  （`tcp_keepalives_idle=60` / `tcp_keepalives_interval=10` / `tcp_keepalives_count=3` /
+  `tcp_user_timeout=30000`，PG 16 单位依次为秒/秒/秒/毫秒）；建连后 `SHOW` 回读实测
+  60/10/3/30000（PG 默认 7200/75/9/0，约 2h 才判死，这段时间锁一直挂着）。
+  **僵尸锁窗口以服务端参数生效后的实际上界为准**：空闲 60s + 3 次探活 × 间隔 10s ≈
+  **90 秒**。只在客户端 socket 上设 keepalive 不改变服务端判定（旧文档「客户端 60/10/3
+  约 3 分钟」是错的）；客户端 `_tune_socket` 仅作尽力而为的补充——它依赖 asyncpg 私有
+  `Connection._transport`（在 asyncpg 0.32 上实测有效），取不到 socket 时静默跳过，
+  不影响服务端上界。升级 asyncpg 后若该私有属性变化，只会退化到「仅服务端 GUC」。
 - 等待方式 = `pg_try_advisory_lock` 轮询（0.5s 一次）。**不能用阻塞版**：等待者会停在
   一条未结束的隐式事务里，而链尾 `20261264_execution_chain` 有
   `CREATE INDEX CONCURRENTLY`（CIC 要等所有已开启事务结束），持锁方的迁移反过来
   等等待者，形成僵持直到等待者超时。
 - 拿不到锁：等到 `ALEMBIC_LOCK_WAIT_MS`（默认 **120s**；冷库全链实测可到 42s，30s 会比
   整链还短）后打印持有者（`pg_locks` + `pg_stat_activity`）并以**退出码 3** 失败。
+  两个锁参数（`ALEMBIC_LOCK_WAIT_MS` / `ALEMBIC_LOCK_TIMEOUT_MS`）都进 `Settings`
+  （`app/core/config.py`），**`.env`、进程环境变量、默认值三条路径都生效**，环境变量
+  优先于 `.env`；非整数或 ≤0 在加载时直接 `ValidationError`（不静默回落默认值）。
 - 拿到锁后立刻用 `pg_locks` 复核本 pid 确实持锁——防止取锁连接刚被 terminate 却继续迁移。
 - `lock_timeout` **按事务生效**（每个事务 `BEGIN` 时 `SET LOCAL lock_timeout =
   ALEMBIC_LOCK_TIMEOUT_MS`，默认 5s）：普通 DDL 抢 `ACCESS EXCLUSIVE` 被 idle 事务占着
   就快速失败；`autocommit_block()` 里的 `CREATE INDEX CONCURRENTLY` 没有事务、**不受它
   约束**，只等不被打断。**不要**改回会话级 `SET lock_timeout`——那会打断 CIC（评审 P1
-  实测：5s 默认值 + 9s 表锁 → 迁移 rc=1，前半段已提交、版本号不前进），恢复步骤见 §3。
+  实测：会话级 5s + 9s 旧快照（RR 只读事务）→ `upgrade 20261264` rc=1、留下 invalid
+  索引 `ix_oms_order_queue_order`、版本停在 `20261263`），恢复步骤见 §3。
 
 `start-dev.sh` / `start-dev.ps1` 已按退出码区分：**3 = 另一路 alembic 进程持锁 →
 先跑 `scripts.check_alembic_at_head`（不拿锁的读，比对 `alembic_version` 与离线
@@ -396,10 +407,11 @@ server {
 | 同一把键分别在两张库取锁 | 两张库**各自都能拿到**（锁按 database 隔离）；同一张库第二路拿不到 |
 | 同上、临时注释掉取锁（对照） | **3/4 失败**：`UniqueViolationError: duplicate key ... (alembic_version, 2200)` |
 | 空库 + 外部持锁 40s、第二路等待压到 30s | **31.5s 退出 3**；`start-dev` 校验 `alembic_version` 未到 head → **停止启动** |
-| **会话级** `lock_timeout=5s` + `ACCESS EXCLUSIVE` 表锁 9s（旧行为） | **rc=1，8.0s**，`canceling statement due to lock timeout`，版本停在上一条 |
-| **按事务** `SET LOCAL` 同场景（现行实现） | **rc=0，10.6s**（等表锁释放），版本前进，无 invalid 索引 |
+| 按事务 `SET LOCAL` + `ACCESS EXCLUSIVE` 表锁 9s（普通 DDL 快速失败） | `upgrade 20261264` **rc=1，6.5s**，`canceling statement due to lock timeout`（`ALTER TABLE oms_order ADD COLUMN origin`），版本停在 `20261263`，无 invalid 索引 |
+| CIC 红：**会话级** `lock_timeout=5s`（旧行为）+ RR 只读事务 9s（挡 CIC 不挡 ALTER TABLE） | `upgrade 20261264` **rc=1，6.8s**，`canceling statement due to lock timeout`，留下 **invalid 索引 `ix_oms_order_queue_order`**，版本停在 `20261263` |
+| CIC 绿：按事务 `SET LOCAL` + 同一 RR 只读事务 9s（现行实现） | **rc=0，8.4s**（CIC 等到旧快照结束），版本前进到 `20261264`，无 invalid 索引 |
 | `kill -9` 取锁进程 / 服务端 terminate | 锁 0.02s 内释放（进程退出）；**但迁移侧无感，互斥已失效**——见 §6 警告 |
-| 网络分区（代理冻结） | 锁留到 keepalive 判死（本实现约 3 分钟；PG 默认约 2h） |
+| 网络分区（代理冻结） | 锁留到**服务端** keepalive 判死（`server_settings` 生效后实际上界 ≈ 90 秒，`SHOW` 回读 60/10/3/30000；PG 默认约 2h） |
 
 #### 3. 回滚顺序：先回代码，再降 schema
 
@@ -444,18 +456,21 @@ server {
      再按第 4 步重建；
    - 没有 invalid 索引也可能是「索引根本没建」（CIC 在**初始抢锁阶段**被取消时 PG 16
      实测不留 invalid 索引，直接没有该索引）——由第 4 步的 `alembic check` 兜住。
-4. `CREATE INDEX CONCURRENTLY` 这类对象**不会**因为 `stamp` 自动补建：stamp 之后跑
-   `alembic check`，它会报 `add_index` 漂移（例如 `20261264` 的
+4. `CREATE INDEX CONCURRENTLY` 这类对象**不会**因为 `stamp` 自动补建：先
+   `alembic upgrade head` 续跑到 head，**再**跑 `alembic check`——`stamp` 到旧 revision
+   后直接 `check` 会被 `Target database is not up to date.` 拒绝（实测 rc=255），拿不到
+   漂移清单（评审 P3）。到 head 后 `check` 会报 `add_index` 漂移（例如 `20261264` 的
    `ix_oms_order_queue_order` / `ix_oms_order_parent_trigger`）。照迁移文件里的语句
    手工 `CREATE INDEX CONCURRENTLY ...` 建回，再跑一次 `alembic check` 直到
    `No new upgrade operations detected`。
 5. 恢复后复核：`alembic current` 回到 head、`alembic check` 无漂移、应用日志无缺列
    报错。改版本表之前先 `pg_dump` 一份（见下节）。
 
-**CIC 被打断的恢复演练**（合成迁移，真库实测）：`autocommit_block` 里先建表提交、再
-`CREATE INDEX CONCURRENTLY`；用 `ACCESS EXCLUSIVE` 表锁让 CIC 抢锁失败 → 版本停在
-上一条、表已存在、重跑撞 `already exists`。按上面 1–4 步：删无效/缺失索引 → `stamp`
-→ 重建索引 → `alembic check` 无漂移 → `upgrade head` 通过。**预防**：`lock_timeout`
+**CIC 中途失败的恢复演练**（合成迁移，真库实测）：`autocommit_block` 里先建表提交、再
+`CREATE INDEX CONCURRENTLY`、然后抛错 → 版本停在上一条、表与索引都已存在、直接重跑撞
+`already exists`。按上面 1–4 步：核对象 → `stamp` → `alembic upgrade head` →（缺索引时
+`alembic check` 报 `add_index` → 手工 `CREATE INDEX CONCURRENTLY` 重建 → 复跑 `check`
+无漂移）→ 版本到 head。**预防**：`lock_timeout`
 按事务生效（§2），autocommit 块里的 CIC 不再被它取消。
 
 #### 4. 旧 revision 恢复（`20261291_order_replaced_by` 的坑）
@@ -589,7 +604,8 @@ done
   以及任何要 `ACCESS EXCLUSIVE` 的语句。这些会**堵住同表的读写排队**。
 - **窗口**：A 股非交易时段（15:10 采集收尾后、次日 09:00 集合竞价前），并避开
   `kline-daily` 定时任务（15:10 起有 15 分钟预算）。dev 环境随时可跑。
-- **`lock_timeout` 建议值**（`ALEMBIC_LOCK_TIMEOUT_MS`，毫秒）：
+- **`lock_timeout` 建议值**（`ALEMBIC_LOCK_TIMEOUT_MS`，毫秒；写在 `backend/.env` 或
+  进程环境变量里，走 `Settings` 读取）：
 
   | 场景 | 建议值 | 说明 |
   |---|---|---|
@@ -622,8 +638,8 @@ done
   **terminate 之前先确认迁移进程已不存在**：杀掉取锁会话等于静默解除互斥——迁移侧
   不会察觉，会继续在无锁状态下跑（实测第二个 `upgrade` 能同时进场）。若已经误杀，
   本轮迁移结果不可信，按 §3 的步骤核对 `alembic_version` 与 invalid 索引。
-  网络分区/主机假死时锁不会立刻释放，等 keepalive（本实现约 3 分钟）或确认迁移进程
-  已死后 terminate 取锁会话，再重跑。
+  网络分区/主机假死时锁不会立刻释放，等服务端 keepalive 判死（本实现约 90 秒；PG 默认
+  约 2h）或确认迁移进程已死后 terminate 取锁会话，再重跑。
 - **超时了怎么办**：看错误里的表名，查 `pg_locks` 找阻塞者；不要为了「让它过去」
   把 `lock_timeout` 设成 0（无限等会把整库拖住）。大表加列优先走
   「加可空列 → 分批回填（`autocommit_block`）→ 再设默认值」三步，与
