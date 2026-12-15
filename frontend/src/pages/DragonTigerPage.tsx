@@ -1,4 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { useMemo, useState } from "react";
@@ -170,7 +171,17 @@ export function StocksTable({
           {rows.map((row) => (
             <TableRow
               key={`${row.code}-${row.trade_id ?? row.trade_date}`}
-              className="cursor-pointer"
+              className="cursor-pointer focus-visible:bg-muted/70 focus-visible:outline-none"
+              tabIndex={0}
+              onKeyDown={(event) => {
+                if (
+                  event.target === event.currentTarget &&
+                  (event.key === "Enter" || event.key === " ")
+                ) {
+                  event.preventDefault();
+                  selectStock(row.code);
+                }
+              }}
               onClick={() => selectStock(row.code)}
             >
               <TableCell className="tabular-nums text-xs text-muted-foreground">{row.code}</TableCell>
@@ -379,6 +390,7 @@ export function DragonTigerPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="龙虎榜" back={{ to: "/market" }} />
+      <MarketNav />
       <Card className="flex min-h-[calc(100vh-120px)] flex-col">
         <CardHeaderRow>
           <div>

@@ -1,3 +1,4 @@
+import { escapeHtml } from "./html-escape.ts";
 import type { KlineBar } from "./types.ts";
 export type KlinePeriod = "1d" | "1w" | "1m" | "1y";
 export const CHART_PERIODS = [
@@ -78,14 +79,6 @@ export function chartRangeLevels(bars: Pick<KlineBar, "low" | "high">[]) {
     count: window.length,
   };
 }
-const escape = (value: unknown) =>
-  String(value ?? "").replace(
-    /[&<>"']/g,
-    (s) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
-        s
-      ]!,
-  );
 export function chartNumber(value: unknown): string {
   const number = Number(value);
   return value == null ||
@@ -121,11 +114,11 @@ export function klineTooltip(points: TooltipPoint[]): string {
       : [[label(point.seriesName ?? ""), point.value]],
   );
   return (
-    `<div>${escape(points[0]?.axisValue)}</div>` +
+    `<div>${escapeHtml(points[0]?.axisValue)}</div>` +
     rows
       .map(
         ([name, value]) =>
-          `<div style="display:flex;justify-content:space-between;gap:24px"><span>${escape(name)}</span><b>${chartNumber(value)}</b></div>`,
+          `<div style="display:flex;justify-content:space-between;gap:24px"><span>${escapeHtml(name)}</span><b>${chartNumber(value)}</b></div>`,
       )
       .join("")
   );

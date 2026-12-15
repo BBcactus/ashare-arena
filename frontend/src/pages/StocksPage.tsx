@@ -1,4 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
@@ -63,6 +64,7 @@ export function StocksPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="个股" back={{ to: "/market" }} />
+      <MarketNav />
       <Card className="flex min-h-0 flex-col min-[900px]:h-[calc(100vh-140px)]">
         <CardHeaderRow>
           <div>

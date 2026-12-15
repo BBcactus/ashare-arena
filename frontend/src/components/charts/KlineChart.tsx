@@ -5,6 +5,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { klineSummary } from "@/lib/chart-summary";
 import { chartRangeLevels, chartNumber, klineTooltip, klineViewport } from "@/lib/kline-tools";
 import { useEffect, useRef, useState } from "react";
 import * as echarts from "echarts";
@@ -439,6 +440,8 @@ export function KlineChart({
       </div>
       <div
         ref={containerRef}
+        role="img"
+        aria-label={klineSummary(bars, candleLabel)}
         className="w-full"
         style={{ height: 370 + indicators.length * 100 }}
       />
