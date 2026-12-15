@@ -73,7 +73,9 @@ def _agent() -> Agent:
 @pytest.fixture(autouse=True)
 def _clean_settings(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "public_base_url", "")
+    monkeypatch.setattr(settings, "public_allowed_hosts", "")
     monkeypatch.setattr(settings, "trust_proxy_headers", False)
+    monkeypatch.setattr(settings, "app_env", "dev")
 
 
 # -- 优先级 ---------------------------------------------------------------------
@@ -91,6 +93,7 @@ def test_falls_back_to_request_without_public_base():
 
 def test_forwarded_headers_are_used_when_trusted(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "trust_proxy_headers", True)
+    monkeypatch.setattr(settings, "public_allowed_hosts", "ashare-arena.cn")
     request = _request({"x-forwarded-proto": "https", "x-forwarded-host": "ashare-arena.cn"})
 
     assert public_base(request) == DOMAIN
@@ -161,6 +164,23 @@ def test_skill_package_addresses_follow_the_public_domain(monkeypatch: pytest.Mo
         script = archive.read(f"ashare-arena/{name}").decode("utf-8")
         assert DOMAIN in script
         assert "127.0.0.1" not in script
+
+
+def test_allowed_hosts_whitelist_normalizes_and_matches(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "public_allowed_hosts", " Arena.Example.com , 10.0.0.5:8080 ")
+    assert public_base(_request({"host": "arena.example.com"})) == "http://arena.example.com"
+    # 默认端口剥离后仍匹配裸 host 白名单
+    assert public_base(_request({"host": "arena.example.com:443"})) == "http://arena.example.com"
+    assert public_base(_request({"host": "10.0.0.5:8080"})) == "http://10.0.0.5:8080"
+
+
+def test_request_host_is_never_reflected_without_allowlist(monkeypatch: pytest.MonkeyPatch):
+    from app.shared.kernel.errors import BadRequest
+
+    for host in ("zzqx-evil.example.com", "169.254.169.254"):
+        with pytest.raises(BadRequest) as excinfo:
+            public_base(_request({"host": host}))
+        assert host not in excinfo.value.message
 
 
 def test_connect_info_keeps_the_given_base():

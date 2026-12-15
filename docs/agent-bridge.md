@@ -2,7 +2,7 @@
 title: Agent Bridge 桥接层
 aliases: [Agent Bridge, 桥接层]
 status: stable
-updated: 2026-11-23
+updated: 2026-12-15
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent, backend/app/identity]
 ---
@@ -44,6 +44,7 @@ agent 的接入由 agent **自己完成**，人不手动配 MCP。流程：
 - **apikey**：长效凭据，日常 MCP 调用用它（`Authorization: Bearer <apikey>`）。
 - **接入提示语**：一段固定文本，告诉 agent「去哪个 URL、拿什么、怎么配」，agent 自主执行。
 - **Skill**：平台的交易规则说明（术语表/打法/风控/时点语义），agent 接入后每次交易前读它。
+- **对外地址与安装链路**：接入文档、安装脚本与运行包均由服务端按受控 `public_base` 渲染（`PUBLIC_BASE_URL` 优先，否则只接受 `PUBLIC_ALLOWED_HOSTS` 白名单命中的 Host；不反射任意请求 Host；白名单/`PUBLIC_BASE_URL` 非法在非 dev 启动期拒绝）。安装脚本下载运行包后先按 `/api/v1/listener/package/manifest` 校验版本、大小与 sha256 再解压；listener 自更新同样先取清单校验。`--base-url` / `-BaseUrl` 做严格 URL 校验（拒绝 userinfo、空白/控制字符、引号与路径穿越），运行包版本号只接受 `x.y.z` 三段数字；生产应启用 HTTPS（`docs/deployment.md` §二·补·2）。
 
 ## 2. 核心接口
 

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from app.core.config import Settings
+from app.shared.kernel.public_url import public_base_url_problem, split_allowed_hosts
 
 #: 允许 dev 兜底的环境名。CI 用 `APP_ENV=test`，与本地 `dev` 同口径。
 DEV_ENVS: frozenset[str] = frozenset({"dev", "test", "local"})
@@ -102,6 +103,26 @@ def auth_config_problems(settings: Settings) -> list[str]:
                 f"USER_REGISTRATION_INVITE_CODE 过短（< {MIN_INVITE_CODE_LENGTH} 字符）："
                 "共享邀请码容易被暴力猜中"
             )
+    base_url = (settings.public_base_url or "").strip()
+    allowed_raw = settings.public_allowed_hosts or ""
+    valid_hosts, invalid_hosts = split_allowed_hosts(allowed_raw)
+    if invalid_hosts:
+        # 白名单是安全配置：写错一项就拒绝启动，而不是请求期静默忽略后「全 400」。
+        problems.append(
+            f"PUBLIC_ALLOWED_HOSTS 含非法项：{', '.join(invalid_hosts[:5])}"
+            + (" …" if len(invalid_hosts) > 5 else "")
+            + "（只接受 host 或 host:port，逗号/分号分隔）"
+        )
+    if not base_url and not valid_hosts:
+        problems.append(
+            f"APP_ENV={env} 但 PUBLIC_BASE_URL 未配置且 PUBLIC_ALLOWED_HOSTS 没有合法项："
+            "对外分发地址无法确定（Host 不可信），拒绝启动；生产必须配置 "
+            "PUBLIC_BASE_URL，或至少配置 PUBLIC_ALLOWED_HOSTS 白名单"
+        )
+    elif base_url:
+        base_problem = public_base_url_problem(settings.public_base_url or "")
+        if base_problem:
+            problems.append(base_problem)
     return problems
 
 

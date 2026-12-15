@@ -70,6 +70,7 @@ PUBLIC_OPERATIONS: set[tuple[str, str]] = {
     ("GET", "/api/v1/contests/{contest_id}/announcements"),
     ("GET", "/api/v1/contests/{contest_id}/leaderboard"),
     ("GET", "/api/v1/listener/package"),
+    ("GET", "/api/v1/listener/package/manifest"),
     ("GET", "/api/v1/listener/version"),
     ("GET", "/api/v1/market/auction"),
     ("GET", "/api/v1/market/auction-board"),

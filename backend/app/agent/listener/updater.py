@@ -19,6 +19,8 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.shared.kernel.public_url import is_valid_version
+
 #: 运行包里必须存在这个文件，否则解压出来的东西根本不是 listener
 SENTINEL = "app/agent/listener/__init__.py"
 
@@ -28,6 +30,16 @@ EXIT_FOR_RESTART = 75
 
 class UpdateError(RuntimeError):
     """更新失败（下载坏了、包结构不对、目录不可写）。"""
+
+
+def require_version(value: str) -> str:
+    """校验版本号并返回去空白后的值；非法值抛 `UpdateError`，绝不落到路径里。"""
+    version = (value or "").strip()
+    if not version:
+        raise UpdateError("版本号为空")
+    if not is_valid_version(version):
+        raise UpdateError(f"版本号非法（只允许 x.y.z 三段数字）：{version!r}")
+    return version
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,8 +85,7 @@ def apply_package(data: bytes, *, target: UpdateTarget, version: str) -> Path:
     先解到 `.staging-*` 再整体 rename：中途失败不会留下一个"看起来完整"的版本目录，
     也就不会出现 `current.txt` 指向半拉包的情况。
     """
-    if not version:
-        raise UpdateError("版本号为空")
+    version = require_version(version)
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
@@ -100,6 +111,7 @@ def apply_package(data: bytes, *, target: UpdateTarget, version: str) -> Path:
 
 def switch_current(target: UpdateTarget, version: str) -> None:
     """原子地改写 `current.txt`（下一次被拉起时 `run.cmd` 就会 cd 到新目录）。"""
+    version = require_version(version)
     tmp = target.current_file.with_suffix(".txt.tmp")
     tmp.parent.mkdir(parents=True, exist_ok=True)
     tmp.write_text(version, encoding="utf-8")
