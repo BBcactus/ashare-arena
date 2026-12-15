@@ -115,6 +115,7 @@ from app.shared.kernel.capabilities import (
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_utc, to_beijing_iso
 from app.trading.application import rules as rules_uc
@@ -189,7 +190,7 @@ async def register(request: Request, body: RegisterBody):
     owner_channel = owner_key_matches(request)
     if not owner_channel:
         ip = rate_limit_client_ip(
-            request, trust_proxy_headers=settings.trust_proxy_headers
+            request, trust_proxy_headers=trusts_forwarded_headers(request)
         ) or "unknown"
         ip_token = opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
         async with session_scope() as session:
@@ -221,7 +222,7 @@ async def register(request: Request, body: RegisterBody):
 @router.post("/auth/login")
 async def login(request: Request, body: LoginBody):
     ip = rate_limit_client_ip(
-        request, trust_proxy_headers=settings.trust_proxy_headers
+        request, trust_proxy_headers=trusts_forwarded_headers(request)
     )
     async with session_scope() as session:
         token, expires_at, user = await LoginUser(

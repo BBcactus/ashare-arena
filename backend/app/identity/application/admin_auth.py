@@ -193,9 +193,9 @@ class LoginAdmin:
     ) -> LoginResult:
         """`ip` 落 admin_session / 审计；`throttle_ip` 只用于 IP 维度限流。
 
-        两者分开是为了兼容 `shared.audit.context` 的审计口径（XFF 最左）与
-        认证限流口径（XFF 最右，防客户端旋转绕过）。`throttle_ip` 省略时退回
-        `ip`，无库单测与旧调用行为不变。
+        两者的取值口径已统一为「右→左跳过可信代理后的第一个非可信地址」
+        （`shared.audit.context.client_ip`），保留两个参数只为调用点显式区分用途；
+        `throttle_ip` 省略时退回 `ip`，无库单测与旧调用行为不变。
         """
         now = now or now_utc()
         username = username.strip().lower()

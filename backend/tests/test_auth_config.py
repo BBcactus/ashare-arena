@@ -1,7 +1,7 @@
 """启动期鉴权配置校验与 dev 兜底开关（item 92，审计 P2-4 / P1-I）。
 
 - dev 便利（`api_auth_required=false` 的匿名兜底、`owner:dev`）只能在显式 dev 环境
-  （`APP_ENV=dev/test/local`）开启；非 dev 环境启动时校验 `api_auth_required`、
+  （`APP_ENV=dev`；test/local 需 `ALLOW_INSECURE_DEV_DEFAULTS=true`）开启；非 dev 环境启动时校验 `api_auth_required`、
   `USER_JWT_SECRET`、`ZT_OWNER_KEY`，弱配置拒绝启动。
 - 审计 P2-4：`require_owner` 的 `owner:dev` 兜底让匿名可以自助签发 apikey；生产
   配置（`APP_ENV=prod`）下匿名必须 403。
@@ -10,8 +10,12 @@
 """
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import uuid
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import NamedTuple
 
 import pytest
@@ -22,7 +26,10 @@ from sqlalchemy import text
 
 from app.core.auth_config import (
     InsecureAuthConfig,
+    admin_cookie_secure_effective,
     auth_config_problems,
+    config_warnings,
+    cors_allow_credentials,
     dev_anonymous_fallback_enabled,
     dev_config_warnings,
     validate_auth_settings,
@@ -44,6 +51,14 @@ def _prod_settings(**overrides) -> Settings:
         "user_jwt_secret": "s" * 64,
         "user_registration_open": False,
         "public_base_url": "https://ashare-arena.cn",
+        # 传输层/浏览器侧硬化项：显式钉住强配置，避免被开发机的 .env 污染。
+        "admin_cookie_secure": True,
+        "trust_proxy_headers": True,
+        "trust_proxy_headers_explicit_direct": False,
+        "trusted_proxy_cidrs": "127.0.0.1/32,::1/128",
+        "cors_origins": "https://ashare-arena.cn",
+        "arena_service_token": "",
+        "allow_insecure_dev_defaults": False,
         # 测试会话的 conftest 把 env flag 打开了；这里显式钉住，避免「强配置」被环境变量污染。
         "dev_anonymous_fallback": False,
     }
@@ -58,9 +73,44 @@ def test_dev_defaults_are_allowed() -> None:
     assert auth_config_problems(Settings(app_env="dev")) == []
 
 
-def test_test_env_is_treated_as_dev() -> None:
-    """CI 用 `APP_ENV=test` 跑无凭证的读接口，不能被当成生产拒绝启动。"""
-    assert auth_config_problems(Settings(app_env="test")) == []
+@pytest.mark.parametrize(
+    ("app_env", "gates_active"),
+    [
+        ("dev", False),
+        ("test", True),
+        ("local", True),
+        ("staging", True),
+        ("PROD", True),
+        ("Production ", True),
+        ("", True),
+    ],
+)
+def test_gate_matrix_only_explicit_dev_is_relaxed(
+    app_env: str, gates_active: bool
+) -> None:
+    """只有显式 `APP_ENV=dev` 跳过闸门；test/local/拼写变体都按非 dev 校验。"""
+    problems = auth_config_problems(Settings(app_env=app_env))
+    if gates_active:
+        assert problems, app_env
+    else:
+        assert problems == [], app_env
+
+
+def test_test_env_with_explicit_switch_is_relaxed() -> None:
+    """CI/本机确需弱默认值时，test/local 必须显式打开 ALLOW_INSECURE_DEV_DEFAULTS。"""
+    weak = Settings(app_env="test", allow_insecure_dev_defaults=True)
+    assert auth_config_problems(weak) == []
+    validate_auth_settings(weak)
+    assert auth_config_problems(Settings(app_env="local", allow_insecure_dev_defaults=True)) == []
+
+
+@pytest.mark.parametrize("app_env", ["staging", "prod", "PROD", "", "Production "])
+def test_insecure_switch_cannot_relax_non_local_env(app_env: str) -> None:
+    """开关只对 dev/test/local 生效；staging/prod/空串/拼写变体一律拒绝。"""
+    problems = auth_config_problems(
+        Settings(app_env=app_env, allow_insecure_dev_defaults=True)
+    )
+    assert any("ALLOW_INSECURE_DEV_DEFAULTS" in problem for problem in problems), app_env
 
 
 def test_app_env_default_is_fail_closed() -> None:
@@ -201,13 +251,212 @@ def test_prod_requires_public_base_or_allowed_hosts() -> None:
 
 
 def test_prod_accepts_allowed_hosts_whitelist_without_public_base_url() -> None:
+    # allowlist-only 模式推导不出 https，Secure Cookie 必须显式 true；默认回环代理
+    # 是同机 nginx 的正常部署，启动放行（http 由运行期 public_base 兜底 400）。
+    strong = _prod_settings(
+        public_base_url="",
+        public_allowed_hosts="arena.example.com",
+        trusted_proxy_cidrs="127.0.0.1/32,::1/128",
+    )
+    assert auth_config_problems(strong) == []
+    assert any(
+        "PUBLIC_BASE_URL" in warning
+        for warning in validate_auth_settings(strong)
+    )
+
+
+# ------------------------------------- 传输层/浏览器侧硬化（非 dev fail-closed）
+
+
+@pytest.mark.parametrize(
+    ("overrides", "keyword"),
+    [
+        # 显式关闭 Secure Cookie：即使 PUBLIC_BASE_URL=https 也拒绝
+        ({"admin_cookie_secure": False}, "ADMIN_COOKIE_SECURE"),
+        # 留空 + 只有 allowlist（推导不出 https）：拒绝
+        (
+            {
+                "admin_cookie_secure": None,
+                "public_base_url": "",
+                "public_allowed_hosts": "arena.example.com",
+            },
+            "ADMIN_COOKIE_SECURE",
+        ),
+        # 代理信任边界没做决策
+        (
+            {
+                "trust_proxy_headers": False,
+                "trust_proxy_headers_explicit_direct": False,
+            },
+            "TRUST_PROXY_HEADERS",
+        ),
+        # 信任代理头但没配可信对端 CIDR
+        (
+            {"trusted_proxy_cidrs": ""},
+            "TRUSTED_PROXY_CIDRS",
+        ),
+        # 可信对端写错
+        (
+            {"trusted_proxy_cidrs": "127.0.0.1/32,not-a-cidr"},
+            "非法项",
+        ),
+        # 等于信任任意对端
+        (
+            {"trusted_proxy_cidrs": "0.0.0.0/0"},
+            "0.0.0.0/0",
+        ),
+        (
+            {"trusted_proxy_cidrs": "::/0"},
+            "::/0",
+        ),
+        # 信任代理头与声明直连互相矛盾
+        (
+            {
+                "trust_proxy_headers": True,
+                "trust_proxy_headers_explicit_direct": True,
+            },
+            "互相矛盾",
+        ),
+        # 对外地址明文
+        ({"public_base_url": "http://arena.example.com"}, "https://"),
+        # allowlist-only + 声明直连：反代终止 TLS 时对外地址会是 http
+        (
+            {
+                "public_base_url": "",
+                "public_allowed_hosts": "arena.example.com",
+                "trust_proxy_headers": False,
+                "trust_proxy_headers_explicit_direct": True,
+            },
+            "PUBLIC_BASE_URL",
+        ),
+        # CORS 通配（strip 后仍是 *）
+        ({"cors_origins": "*"}, "CORS_ORIGINS"),
+        ({"cors_origins": " * "}, "CORS_ORIGINS"),
+        ({"cors_origins": "https://a.example.com,*"}, "CORS_ORIGINS"),
+        # CORS null（沙箱来源；大小写不敏感）
+        ({"cors_origins": "https://a.example.com,null"}, "null"),
+        ({"cors_origins": "NULL"}, "null"),
+        # 服务间 token 过短 / 熵太低 / 含空白 / 只有空白
+        ({"arena_service_token": "short-service-token"}, "ARENA_SERVICE_TOKEN"),
+        ({"arena_service_token": "a" * 32}, "熵过低"),
+        ({"arena_service_token": "ab" * 16}, "熵过低"),
+        ({"arena_service_token": "a" * 16 + " " + "b" * 16}, "空白"),
+        ({"arena_service_token": " " * 40}, "空白"),
+    ],
+)
+def test_prod_rejects_each_hardening_violation(
+    overrides: dict[str, object], keyword: str
+) -> None:
+    problems = auth_config_problems(_prod_settings(**overrides))
+    assert any(keyword in problem for problem in problems), problems
+    with pytest.raises(InsecureAuthConfig):
+        validate_auth_settings(_prod_settings(**overrides))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        # 留空 + https base = 推导 Secure，不要求显式写 true
+        {"admin_cookie_secure": None},
+        # 直连部署显式声明
+        {
+            "trust_proxy_headers": False,
+            "trust_proxy_headers_explicit_direct": True,
+        },
+        # 服务间 token 合法长度（32 字节）
+        {"arena_service_token": "0123456789abcdef" * 2},
+        # 按 UTF-8 字节计长：11 个汉字 = 33 字节，允许
+        {"arena_service_token": "密A码B安C全D随E机F字G符H"},
+        # 不配服务间 token = 关闭该通道，允许
+        {"arena_service_token": ""},
+        # allowlist-only + 可信代理（X-Forwarded-Proto 可推导 https）；CIDR 不能停在默认回环
+        {
+            "public_base_url": "",
+            "public_allowed_hosts": "arena.example.com",
+            "trust_proxy_headers": True,
+            "trusted_proxy_cidrs": "127.0.0.1/32,::1/128,10.0.0.0/24",
+        },
+        # 可信代理可以写裸 IP / 网段
+        {"trusted_proxy_cidrs": "127.0.0.1"},
+        {
+            "trusted_proxy_cidrs": "127.0.0.1/32,::1/128,10.0.0.0/24"
+        },
+        # 同域部署可留空 CORS
+        {"cors_origins": ""},
+    ],
+)
+def test_prod_accepts_each_hardening_variant(overrides: dict[str, object]) -> None:
+    assert auth_config_problems(_prod_settings(**overrides)) == []
+
+
+def test_admin_cookie_secure_effective_derives_from_https_base() -> None:
+    assert admin_cookie_secure_effective(
+        _prod_settings(admin_cookie_secure=None)
+    ) is True
+    assert admin_cookie_secure_effective(
+        _prod_settings(admin_cookie_secure=False)
+    ) is False
+    assert admin_cookie_secure_effective(
+        _prod_settings(admin_cookie_secure=True)
+    ) is True
+
+
+def test_admin_cookie_secure_dev_defaults_off_even_with_https_base() -> None:
+    """dev 本地 http://localhost 登录：留空不能推导出 Secure，否则登录态发不出去。"""
+    dev = Settings(app_env="dev", public_base_url="https://ashare-arena.cn")
+    assert dev.admin_cookie_secure is None
+    assert admin_cookie_secure_effective(dev) is False
+
+
+def test_blank_admin_cookie_secure_means_derive_not_false() -> None:
+    assert Settings(admin_cookie_secure="").admin_cookie_secure is None
+    assert Settings(admin_cookie_secure="  ").admin_cookie_secure is None
+    assert Settings(admin_cookie_secure="true").admin_cookie_secure is True
+    assert Settings(admin_cookie_secure="false").admin_cookie_secure is False
+
+
+def test_cors_credentials_disabled_with_wildcard() -> None:
+    assert cors_allow_credentials(["*"]) is False
+    assert cors_allow_credentials(["https://a.example.com", "*"]) is False
+    assert cors_allow_credentials(["https://a.example.com"]) is True
+    assert cors_allow_credentials([]) is True
+
+
+def test_cors_credentials_disabled_with_null_origin() -> None:
+    assert cors_allow_credentials(["null"]) is False
+    assert cors_allow_credentials([" NULL "]) is False
+    assert cors_allow_credentials(["https://a.example.com", "null"]) is False
+
+
+def test_service_token_problem_never_echoes_the_secret() -> None:
+    secret = "s" * 31  # 过短，触发问题；但问题文案不能把 token 打出来
+    problems = auth_config_problems(_prod_settings(arena_service_token=secret))
+    assert any("ARENA_SERVICE_TOKEN" in problem for problem in problems)
+    assert all(secret not in problem for problem in problems)
+
+
+def test_dev_cors_wildcard_warns_but_does_not_block() -> None:
+    dev = Settings(app_env="dev", cors_origins="*")
+    assert auth_config_problems(dev) == []
+    assert any("CORS_ORIGINS" in warning for warning in config_warnings(dev))
+    assert cors_allow_credentials(dev.cors_origin_list) is False
+
+
+def test_dev_cors_null_warns_but_does_not_block() -> None:
+    dev = Settings(app_env="dev", cors_origins="https://a.example.com,null")
+    assert auth_config_problems(dev) == []
+    assert any("null" in warning for warning in config_warnings(dev))
+
+
+def test_blank_explicit_direct_flag_parses_as_false() -> None:
     assert (
-        auth_config_problems(
-            _prod_settings(
-                public_base_url="", public_allowed_hosts="arena.example.com"
-            )
-        )
-        == []
+        Settings(trust_proxy_headers_explicit_direct="").trust_proxy_headers_explicit_direct
+        is False
+    )
+    assert (
+        Settings(trust_proxy_headers_explicit_direct="yes").trust_proxy_headers_explicit_direct
+        is True
     )
 
 
@@ -240,6 +489,7 @@ def test_prod_accepts_uppercase_scheme_and_valid_hosts() -> None:
             _prod_settings(
                 public_base_url="",
                 public_allowed_hosts="arena.example.com,10.0.0.5:8080,[::1]:8700",
+                trusted_proxy_cidrs="127.0.0.1/32,::1/128,10.0.0.0/24",
             )
         )
         == []
@@ -281,6 +531,41 @@ def test_prod_rejects_allowed_hosts_with_no_valid_entry() -> None:
         assert "没有合法项" in joined, raw
 
 
+def test_admin_session_cookie_call_site_uses_effective_secure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """调用点必须用推导后的 Secure（删掉这行 / 改回裸 settings 会红）。"""
+    from starlette.responses import Response as StarletteResponse
+
+    from app.identity.api.admin_routes import _set_session_cookie
+
+    monkeypatch.setattr(settings, "app_env", "prod")
+    monkeypatch.setattr(settings, "public_base_url", "https://arena.example.com")
+    monkeypatch.setattr(settings, "admin_cookie_secure", None)
+    response = StarletteResponse()
+    _set_session_cookie(response, "session-token")
+    assert "secure" in response.headers["set-cookie"].lower()
+
+    monkeypatch.setattr(settings, "admin_cookie_secure", False)
+    plain = StarletteResponse()
+    _set_session_cookie(plain, "session-token")
+    assert "secure" not in plain.headers["set-cookie"].lower()
+
+
+def test_cors_middleware_call_site_disables_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`main.py` 的 allow_credentials 必须走这条判定（写死 True 会红）。"""
+    from app.main import _cors_allow_credentials
+
+    monkeypatch.setattr(settings, "cors_origins", "*")
+    assert _cors_allow_credentials() is False
+    monkeypatch.setattr(settings, "cors_origins", "null")
+    assert _cors_allow_credentials() is False
+    monkeypatch.setattr(settings, "cors_origins", "https://a.example.com")
+    assert _cors_allow_credentials() is True
+
+
 def test_dev_anonymous_fallback_defaults_off() -> None:
     """安全整改 A：dev 匿名兜底默认关闭（显式 opt-in）。"""
     assert Settings.model_fields["dev_anonymous_fallback"].default is False
@@ -295,6 +580,17 @@ def test_dev_anonymous_fallback_defaults_off() -> None:
             Settings(app_env="test", dev_anonymous_fallback=False)
         )
         is False
+    )
+    # test/local 需要显式放宽开关；没有开关时兜底不生效
+    assert not dev_anonymous_fallback_enabled(
+        Settings(app_env="test", dev_anonymous_fallback=True)
+    )
+    assert dev_anonymous_fallback_enabled(
+        Settings(
+            app_env="test",
+            allow_insecure_dev_defaults=True,
+            dev_anonymous_fallback=True,
+        )
     )
 
 
@@ -471,3 +767,87 @@ async def test_dev_config_keeps_agent_fallback(
 
     assert response.status_code == 200, response.text
     assert response.json()["data"]["agent_id"] == str(agent.agent_id)
+
+
+# ------------------------------------------- P2-1：allowlist-only + 默认回环代理
+
+
+def test_allowlist_only_with_default_loopback_starts_with_effective_warning() -> None:
+    """同机 nginx 的默认回环是合法部署：不拒绝启动，只告警列出生效配置。"""
+    config = _prod_settings(
+        public_base_url="",
+        public_allowed_hosts="arena.example.com",
+        trusted_proxy_cidrs="127.0.0.1/32,::1/128",
+    )
+    assert auth_config_problems(config) == []
+    warnings = validate_auth_settings(config)
+    joined = "\n".join(warnings)
+    assert "TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128" in joined
+    assert "TRUST_PROXY_HEADERS=True" in joined
+    assert "PUBLIC_BASE_URL=<未配置" in joined
+
+
+def test_allowlist_only_passes_with_explicit_base_or_real_proxy_cidrs() -> None:
+    explicit = _prod_settings(
+        public_base_url="https://arena.example.com",
+        public_allowed_hosts="arena.example.com",
+        trusted_proxy_cidrs="127.0.0.1/32,::1/128",
+    )
+    assert auth_config_problems(explicit) == []
+
+    real_proxy = _prod_settings(
+        public_base_url="",
+        public_allowed_hosts="arena.example.com",
+        trusted_proxy_cidrs="127.0.0.1/32,::1/128,10.0.0.0/24",
+    )
+    assert auth_config_problems(real_proxy) == []
+
+
+def test_trusted_proxy_cidrs_host_bits_are_rejected() -> None:
+    """严格解析：主机位非 0 的写法（10.1.1.1/8）启动期报错，不静默放宽。"""
+    problems = auth_config_problems(
+        _prod_settings(trusted_proxy_cidrs="10.1.1.1/8")
+    )
+    assert any("TRUSTED_PROXY_CIDRS" in problem and "非法项" in problem for problem in problems)
+
+
+# ------------------------------------------- CORS 调用点：中间件注册处变异必红
+
+
+def test_cors_middleware_registration_disables_credentials_for_wildcard() -> None:
+    """把 `allow_credentials=_cors_allow_credentials()` 写死 True 会红。
+
+    之前只断言 `_cors_allow_credentials()` 的返回值，改 `add_middleware` 的实参不红；
+    这里起子进程用 `CORS_ORIGINS=*` 重新 import `app.main`，直接读 CORSMiddleware
+    注册的 kwargs。
+    """
+    backend_dir = Path(__file__).resolve().parents[1]
+    code = (
+        "from starlette.middleware.cors import CORSMiddleware\n"
+        "from app.main import app\n"
+        "print([m.kwargs['allow_credentials'] for m in app.user_middleware "
+        "if m.cls is CORSMiddleware])\n"
+    )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.lower() not in {"all_proxy", "http_proxy", "https_proxy"}
+    }
+    env.update(
+        {
+            "APP_ENV": "dev",
+            "CORS_ORIGINS": "*",
+            "PYTHONPATH": str(backend_dir),
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        cwd=backend_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[False]", result.stdout

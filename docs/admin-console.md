@@ -57,7 +57,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - **失败锁定（VULN-05）**：账号维度（按用户名，5 次失败 / 15 分钟窗口 → 锁 15 分钟，`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`）与来源 IP 维度（20 次 / 15 分钟 → 锁 15 分钟，`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）都落在 `auth_throttle` 表（行锁，跨进程/多实例安全）；不存在的用户名同样跑一次 scrypt 恒成本校验（线程池执行，不阻塞事件循环）、同样按账号与 IP 计数锁定。失败统一 401「用户名或密码错误」且**不回显 `admin_user_id` / 剩余次数**；锁定/超限返回 **429 `auth.rate_limited` + `Retry-After`**（口令正确也拒），到期自动恢复。`admin_user.failed_attempts/locked_until` 保留并镜像（后台账号列表的「锁定至」仍可见，旧版遗留的 `locked_until` 照旧生效），锁定写审计。
 - **CSRF**：`SameSite=Strict` + 写请求要求自定义头 `X-Admin-Request: 1`。
 - **密码**：scrypt（Python stdlib，零外部依赖；参数 N=2^14/r=8/p=1），最短 12 位；初始密码首次登录强制修改。
-- **Cookie 路径**：`Path=/api/v1/admin`，不随业务接口发送；`Secure` 由 `ADMIN_COOKIE_SECURE` 控制，开发环境 http 下默认关闭，生产必须开启。
+- **Cookie 路径**：`Path=/api/v1/admin`，不随业务接口发送；`Secure` 由 `ADMIN_COOKIE_SECURE` 控制：留空时非 dev 由 `PUBLIC_BASE_URL=https://` 推导、dev 保持关闭（本地 http 可登录）；非 dev 显式 `false` 启动期拒绝（见 `deployment.md` §九）。
 - **引导账号**：`ADMIN_BOOTSTRAP_USERNAME` / `ADMIN_BOOTSTRAP_PASSWORD` 仅在 `admin_user` 为空时生效；也可用 `python -m scripts.create_admin` 手工建号。
 
 ### 1.3 权限点清单
@@ -420,7 +420,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - **导出为什么是同步流式而不是异步任务**：异步导出要引入「任务表 + worker + 结果存储 + 下载链接」，是另一个子系统；审计表在本项目规模下（落地时真库 850 行）同步流式足够，50 000 行硬上限把内存与耗时都框住了。
 - **CSV 注入防护**：单元格以 `=` `+` `-` `@` 开头时前面加 `'`（OWASP 建议）——`actor_id` 与 `detail` 里有用户可控字段，导出的 CSV 被 Excel 打开会执行公式。CSV 带 UTF-8 BOM、`detail` 用 `json.dumps(ensure_ascii=False)` 塞一格（`csv` 模块负责引号转义）；`created_at` 一律北京时间 ISO（`Asia/Shanghai`）。
 - **CSV 中文、JSONL 原样**：CSV 是给人用 Excel 看的，表头（编号/时间/操作者类型/操作者/动作/对象类型/对象/链路/结果/来源 IP/客户端/详情）与 `actor_type`/`action`/`subject_type`/`result` 四列都译成中文，映射在 `shared/audit/actions.py`（`action_label()` / `actor_type_label()` / `result_label()` / `subject_type_label()`）；JSONL 是给机器读的，一个 code 都不译，两者靠 `test_labels_inventory.py` + `test_admin_audit_export.py` 兜着。
-- **来源 IP/UA 的信任边界**：`X-Forwarded-For` 只在 `TRUST_PROXY_HEADERS=true` 时才取最左一项，默认 `false`（否则任何客户端都能自报 IP 冒充别人）。管理员登录的 IP 锁定走 `shared.audit.context.rate_limit_client_ip()`（取 XFF **最右**一段——最近一层可信代理追加的值，客户端自带的左侧值不参与；与审计 `client_ip` 的最左口径是两条路），反代部署须设 `TRUST_PROXY_HEADERS=true`，否则 IP 维度会塌缩成代理 IP（见 `deployment.md`）。没有请求上下文的审计（定时任务、事件重放、测试）两列为 `NULL`——`record()` 从 contextvar 兜底取，取不到不报错。
+- **来源 IP/UA 的信任边界**：`X-Forwarded-For` 只在 `TRUST_PROXY_HEADERS=true` **且 TCP 对端命中 `TRUSTED_PROXY_CIDRS`** 时才采信（`shared/kernel/proxy_trust.py`；直连客户端的伪造值一律忽略），默认 `false`（否则任何客户端都能自报 IP 冒充别人）。审计 `client_ip` 与管理员登录 IP 锁定共用同一函数：`X-Forwarded-For` **从右往左跳过 `TRUSTED_PROXY_CIDRS` 内的代理**，取第一个非可信地址（最左可被客户端伪造，最右在前层代理追加时是所有用户共用的代理地址）；整链可信或无 XFF 时回退 TCP 对端。反代部署须设 `TRUST_PROXY_HEADERS=true` 并把反代地址加进 CIDR 列表，否则 IP 维度会塌缩成代理 IP（见 `deployment.md`）。没有请求上下文的审计（定时任务、事件重放、测试）两列为 `NULL`——`record()` 从 contextvar 兜底取，取不到不报错。
 - **过滤值是枚举**：`actor_type` ∈ owner/agent/system/admin、`result` ∈ success/rejected/failed，非法值回 **400** `audit.invalid_filter`（不给 200 空列表——拼错一个字母就悄悄查空，是审计查询最坏的失败模式）；`since`/`until` 收 ISO 时间，不带时区按上海墙上时间换算成 UTC。
 - 前端改任一过滤条件自动回到第 1 页；行点击/再点收起详情面板；trace_id 点开抽屉（不新开路由），导出按钮按当前检索条件下载，无 `audit:log:export` 的角色不显示该按钮。
 - 管理员的每个写操作必须落 `actor_type='admin'`、`actor_id=admin_user.id`。

@@ -282,7 +282,9 @@ def test_forwarded_host_must_hit_whitelist_and_trust_switch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_setting(monkeypatch, "public_allowed_hosts", ALLOWED)
-    client = TestClient(app)
+    # 可信代理 CIDR 默认只含回环；TestClient 默认对端是 "testclient"（不是 IP），
+    # 会被当作直连客户端、不采信转发头，这里显式模拟本机反代对端。
+    client = TestClient(app, client=("127.0.0.1", 50000))
     headers = {"Host": EVIL, "X-Forwarded-Host": EVIL_XFH, "X-Forwarded-Proto": "https"}
 
     # 关了代理头：不采信 XFH，Host 也不在白名单 → 400
@@ -389,15 +391,29 @@ def test_non_dev_without_configuration_fails_closed(
 def test_non_dev_with_whitelist_allows_listed_host_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """allowlist-only 的 https 只能来自可信代理的 `X-Forwarded-Proto`（P2-1）。"""
     monkeypatch.setattr(settings, "app_env", "prod")
+    monkeypatch.setattr(settings, "trust_proxy_headers", True)
+    monkeypatch.setattr(settings, "trusted_proxy_cidrs", "10.0.0.0/24")
     _patch_setting(monkeypatch, "public_allowed_hosts", ALLOWED)
-    client = TestClient(app)
+    client = TestClient(app, client=("10.0.0.9", 5000))
 
-    ok = client.get("/api/v1/install.md", headers={"Host": ALLOWED})
+    ok = client.get(
+        "/api/v1/install.md",
+        headers={"Host": ALLOWED, "X-Forwarded-Proto": "https"},
+    )
     assert ok.status_code == 200
-    assert f"http://{ALLOWED}" in ok.text
+    assert f"https://{ALLOWED}" in ok.text
 
-    rejected = client.get("/api/v1/install.md", headers={"Host": EVIL})
+    # CDN/反代回源走 HTTP：对外地址会是 http，直接 400 public_base_insecure
+    plain = client.get("/api/v1/install.md", headers={"Host": ALLOWED})
+    assert plain.status_code == 400
+    assert "public_base_insecure" in plain.text
+
+    rejected = client.get(
+        "/api/v1/install.md",
+        headers={"Host": EVIL, "X-Forwarded-Proto": "https"},
+    )
     assert rejected.status_code == 400
     assert EVIL not in rejected.text
 

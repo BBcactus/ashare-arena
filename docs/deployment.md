@@ -57,14 +57,15 @@ redis:7（队列 wake_queue / 缓存 / 租约）
 优先级与安全边界（防 Host 头注入）：
 
 1. **`PUBLIC_BASE_URL`（生产必配）**：配了就无条件用它，请求 `Host` / `X-Forwarded-*` 一律忽略；
-2. 没配时，`TRUST_PROXY_HEADERS=true` 才读 `X-Forwarded-Proto` / `X-Forwarded-Host`，且 Host 必须命中
-   `PUBLIC_ALLOWED_HOSTS` 白名单才采信；多段 `X-Forwarded-Host`（`a, b`）**只取最左一段**（客户端看到的原始值），
-   最左不命中白名单就整段不采信、回落到请求 `Host`——所以白名单里只能放你自己控制的域名，不要放第三方；
+2. 没配时，`TRUST_PROXY_HEADERS=true` **且 TCP 对端在 `TRUSTED_PROXY_CIDRS` 内**才读
+   `X-Forwarded-Proto` / `X-Forwarded-Host`，且 Host 必须命中
+   `PUBLIC_ALLOWED_HOSTS` 白名单才采信；多段 `X-Forwarded-Host`（`a, b`）**取最右一段**（最近一层可信代理追加/覆写的值，
+   与 `X-Forwarded-Proto` 同源；最左可被客户端自带伪造），最右不命中白名单就整段不采信、回落到请求 `Host`——所以白名单里只能放你自己控制的域名，不要放第三方；
 3. 请求 `Host` 同样必须命中 `PUBLIC_ALLOWED_HOSTS` 白名单才会被采用（逗号分隔，`host` 或 `host:port`，
    规范化小写、默认端口 80/443 剥离；白名单只写 `host` 时只放行无端口/默认端口，写了 `host:port` 就只放行该端口）；
    **白名单里只要有一项非法（含通配符 `*`、空白主机名、`http://` 前缀等），非 dev 环境启动期就拒绝启动**，
    而不是静默忽略后让服务起来、所有分发端点却 400。解析与校验在 `shared/kernel/public_url.py`，启动期与请求期共用。
-4. 只有 `APP_ENV=dev/test/local` 且 `PUBLIC_BASE_URL` 与白名单都为空时，才允许回落到本机 loopback / 局域网私网 IP
+4. 只有 `APP_ENV=dev`（`test`/`local` 需再显式设 `ALLOW_INSECURE_DEV_DEFAULTS=true`） 且 `PUBLIC_BASE_URL` 与白名单都为空时，才允许回落到本机 loopback / 局域网私网 IP
    （`192.168.*` / `10.*` / `172.16-31.*`）/ `testserver` / `test`（测试客户端）的 `request.base_url` 以便本地开发；
    **链路本地 `169.254.169.254` 等云元数据地址在任何环境都不放行**（局域网 IP / 自定义主机名访问本地后端请配白名单）。
 5. 其余情况**不许把请求 Host 反射进对外分发内容**：请求直接 `400`（`public_base.host_not_allowed` /
@@ -73,57 +74,59 @@ redis:7（队列 wake_queue / 缓存 / 租约）
    shell 元字符（`$`、反引号、`;` 等）与 `..`；非法值在非 dev 启动期拒绝，dev 请求期返回 `400`
    （`public_base.invalid_config`），scheme 统一小写后再使用。
 
-```nginx
-# /etc/nginx/sites-enabled/ashare-arena.conf（最小 TLS 示例；HTTPS/TLS 由 certbot 补：listen 443 ssl + 80 → 443 跳转；证书由 certbot 或你的 CA 签发）
-server {
-    # nginx ≥ 1.25.1：`listen 443 ssl http2;` 里的 http2 已弃用，改用独立的 `http2 on;`
-    listen 443 ssl;
-    http2 on;
-    server_name ashare-arena.cn;
-    ssl_certificate     /etc/letsencrypt/live/ashare-arena.cn/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/ashare-arena.cn/privkey.pem;
-    client_max_body_size 10m;
-    # 不暴露 nginx 版本（默认 Server 头/错误页带版本串）。要连 Server 头一起去掉，
-    # 用 headers-more 模块的 more_clear_headers Server;（nginx 本身没有内置的完全隐藏指令）
-    server_tokens off;
+最小可用的 TLS 反代示例在仓库里：`deploy/nginx.conf`（复制到 `/etc/nginx/sites-enabled/`，
+证书路径按 certbot 实际修改）。口径：
 
-    location / {
-        proxy_pass http://127.0.0.1:8700;
-        proxy_http_version 1.1;
-        # 原样透传 Host：PUBLIC_ALLOWED_HOSTS 未配时用它拼对外地址；不要改写成 127.0.0.1:8700。
-        # `$host` 会剥掉端口；需要保留端口时用 `$http_host`。生产仍建议直接配 PUBLIC_BASE_URL。
-        proxy_set_header Host $host;
-        # 后端据此判断 HTTPS 并下发 HSTS（还要配 TRUST_PROXY_HEADERS=true）
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        # SSE（agent 事件流 / 对话流）不能被 nginx 缓冲，否则 agent 收不到唤醒
-        proxy_buffering off;
-        proxy_read_timeout 3600s;
-    }
-}
+- **只对公网开 443**；80 只做 `return 301 https://$host$request_uri`，不承载 API/安装脚本；
+- `proxy_pass http://127.0.0.1:8700;`，后端只监听回环（见 §二·补·4 systemd 单元）；
+- Host 原样透传（协议/主机相关说明见下）；`X-Forwarded-Proto $scheme` +
+  `X-Forwarded-For` 由本层**覆写**为真实对端 `$remote_addr`（单层反代最稳，客户端自带值不会进链；
+  多层反代在更前一层覆写后再由本层用 `$proxy_add_x_forwarded_for` 追加，后端按「右→左跳过可信代理」取客户端，不会取到前层代理地址）；
+- SSE（agent 事件流 / 对话流）不能被缓冲：`proxy_buffering off` + `proxy_read_timeout 3600s`；
+- `server_tokens off`；API 响应的安全头由应用层下发，反代不要再重复 `add_header`；
+- 静态前端若由 nginx 托管，其安全头与 CSP 见 §二·补·3，放在静态 `location /` 里，
+  不要放到 server 级（避免与后端响应头重复）。
 
-server {
-    listen 80;
-    server_name ashare-arena.cn;
-    return 301 https://$host$request_uri;
-}
-```
+> **`.env` 格式（systemd `EnvironmentFile` 会原样带入值）**：`KEY=value` 后面的行内
+> `# 注释` **不是注释**，会变成值的一部分（例如 `ADMIN_COOKIE_SECURE=  # xx` 会按非法
+> bool 校验失败）。注释一律另起一行；值两侧不要留空格。`docker compose` 的 `.env`
+> 在 compose 2.40.x 实测会剥掉行内 `# 注释`，但各版本行为不完全一致——为了两种
+> 加载方式共用一份 `.env`，仍建议注释另起一行。
 
-生产后端 `.env` 三行（缺一行就可能拼出 `http://127.0.0.1:8700`，或直接拒绝启动）：
+生产后端 `.env`（缺一项就拒绝启动或拼出错误地址，逐项说明见 §九）：
 
 ```bash
+APP_ENV=prod
 PUBLIC_BASE_URL=https://ashare-arena.cn
 TRUST_PROXY_HEADERS=true
+# nginx 与后端同机（systemd 单元绑 127.0.0.1）时默认即可；反代在另一台机器时加其内网 CIDR
+TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128
 CORS_ORIGINS=https://ashare-arena.cn
+# 留空 = 由 PUBLIC_BASE_URL=https:// 推导为 Secure；值后面不要跟行内注释
+ADMIN_COOKIE_SECURE=
 # 可选：不用 PUBLIC_BASE_URL、只按 Host 白名单推导对外地址时配置（逗号分隔 host 或 host:port）
 # PUBLIC_ALLOWED_HOSTS=ashare-arena.cn,172.16.84.137
 ```
 
 - `PUBLIC_BASE_URL` 一改，`install.md`、`connect` 里的 MCP 配置、`skill.zip` 里的安装脚本全部跟着变，不需要改文档。
-- `TRUST_PROXY_HEADERS=true` 才认 `X-Forwarded-*`；直连后端（不经代理）时保持 `false`，否则客户端能伪造 `Host` 拼出任意地址。即便开了，`X-Forwarded-Host` 也必须在 `PUBLIC_ALLOWED_HOSTS` 白名单里，否则不采信。HTTPS 下 HSTS 的发送也依赖它 + `X-Forwarded-Proto $scheme`（见 二·补·3）。
+- `TRUST_PROXY_HEADERS=true` 才认 `X-Forwarded-*`，且**只有 TCP 对端命中 `TRUSTED_PROXY_CIDRS`** 的请求才采信（默认只信本机回环；反代在别的机器时把它的内网 CIDR 加上，见 `shared/kernel/proxy_trust.py`）。直连后端（不经代理）时保持 `false` 并显式声明 `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true`——否则任意客户端都能自带转发头伪造来源 IP/协议。即便信任开启，`X-Forwarded-Host` 也必须在 `PUBLIC_ALLOWED_HOSTS` 白名单里，否则不采信（多段取最右值，与 XFP 同源）。启动期只挡前缀 0（`0.0.0.0/0` / `::/0`）；`0.0.0.0/1` 这类过宽网段仍会信任半个 IPv4，属显式配置的脚枪，不要用。HTTPS 下 HSTS 的发送也依赖它 + `X-Forwarded-Proto $scheme`（见 二·补·3）。
 - agent 的 MCP 端点是 `https://ashare-arena.cn/mcp`（Streamable HTTP），`/api` 只是给人看的前端接口。
 - 内部进程（`collector` / `matcher`）调后端仍走 `ARENA_INTERNAL_BASE_URL`（默认 `127.0.0.1:8700`），不走公网域名。
-- 反代到后端的 `/api`、`/mcp` 响应不要再用 nginx `add_header` 重复加安全头——应用层已经下发（见 二·补·3）；重复头（如两个 `X-Frame-Options`）可能被浏览器按更严/更松的意外规则处理。
+
+- 反代到后端的 `/api`、`/mcp` 响应不要再用 nginx `add_header` 重复加安全头——应用层已经下发（见 二·补·3）；重复的非幂等头（如两个 `X-Frame-Options`）可能被浏览器按更严/更松的意外规则处理。唯一例外是同名同值的 `Strict-Transport-Security`（幂等，`deploy/nginx.conf` 在 server 级保留它，覆盖 nginx 自己生成的响应）。
+
+**直连部署（不经任何反代）的正确配置**——`TRUST_PROXY_HEADERS=false` 必须配 `..._EXPLICIT_DIRECT=true`，
+对外地址必须显式 `PUBLIC_BASE_URL=https://…`（allowlist-only 模式在直连下会被启动期拒绝：反代终止 TLS 时
+请求 scheme 是 http，会把安装链接/回跳发成明文）：
+
+```bash
+APP_ENV=prod
+PUBLIC_BASE_URL=https://arena.example.com
+TRUST_PROXY_HEADERS=false
+TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true
+ADMIN_COOKIE_SECURE=true
+CORS_ORIGINS=https://arena.example.com
+```
 
 ### 二·补·1、MCP 的 Host 白名单（`421 Invalid Host header`）
 
@@ -185,28 +188,39 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
   `/docs`、`/redoc`、`/docs/oauth2-redirect`（dev 或显式开启文档时）用允许内联脚本与 jsdelivr 的文档 CSP
   （文档关闭时 404 也按 API 严格 CSP）；
 - `Strict-Transport-Security: max-age=31536000; includeSubDomains`：**只在 HTTPS 请求发送**——
-  `scope["scheme"]=="https"`，或 `TRUST_PROXY_HEADERS=true` 且 `X-Forwarded-Proto` **最右值**为 `https`
-  （重复同名头取最后一个，与 uvicorn `ProxyHeadersMiddleware` 的「后者覆盖前者」一致；逗号多值链由应用层
-  额外取最右一段——uvicorn 对不精确等于 `http/https/ws/wss` 的整值直接忽略，这一条是应用层更保守的自有规则）。反代必须传
+  `scope["scheme"]=="https"`，或 `TRUST_PROXY_HEADERS=true` + TCP 对端在 `TRUSTED_PROXY_CIDRS` 内 + `X-Forwarded-Proto` 按
+  「与 XFF 同一右→左跳过可信代理」规则解析为 `https`（应用层把 XFF 与 XFP 按下标对齐到客户端那一跳；链里没有
+  可信 hop 时退回最右值。重复同名头取最后一个，与 uvicorn `ProxyHeadersMiddleware` 一致；uvicorn 对不精确等于
+  `http/https/ws/wss` 的整值直接忽略，这一条是应用层自有规则）。反代必须传
   `proxy_set_header X-Forwarded-Proto $scheme;` 且后端 `.env` 设 `TRUST_PROXY_HEADERS=true`，否则 HTTPS 终止在
   nginx 时后端看到的仍是 http，不会发 HSTS（直连 TLS 的部署后端自身 scheme=https 也会发）。不要在 HTTP（80 端口）
   响应上发 HSTS；`includeSubDomains` 覆盖所有子域，上线前确认所有子域支持 HTTPS；
-- **uvicorn 代理头层（评审 P2-1 实测）**：uvicorn 默认 `proxy_headers=True`、`forwarded_allow_ips=127.0.0.1,::1`，
-  会把来自本机反代的 `X-Forwarded-Proto` 直接改写成 `scope["scheme"]="https"`——即使 `TRUST_PROXY_HEADERS=false`，
-  明文 HTTP 也会发 HSTS（`client` 也会被 `X-Forwarded-For` 改写）。`backend/run.py` 已按
-  `TRUST_PROXY_HEADERS` 显式传 `--no-proxy-headers`（默认 false，关掉 uvicorn 这层，信任边界只在应用层一处）/
-  `--proxy-headers`（true 时）。**直接手敲 uvicorn 命令部署时也必须带上对应参数**（未信任反代用
-  `--no-proxy-headers`，`TRUST_PROXY_HEADERS=true` 用 `--proxy-headers`），否则明文 HTTP + loopback 反代会误发 HSTS；
+- **uvicorn 代理头层（评审 P2-1 实测 + 生产硬化）**：uvicorn 默认 `proxy_headers=True`、`forwarded_allow_ips=127.0.0.1,::1`，
+  会把来自本机反代的 `X-Forwarded-Proto` 直接改写成 `scope["scheme"]="https"`，并把
+  `scope["client"]` 改写成 `X-Forwarded-For`——既让明文 HTTP 误发 HSTS，也让应用层拿不到真实 TCP 对端。
+  因此 `backend/run.py` 与 `deploy/systemd/ashare-arena.service` 都**无条件**传 `--no-proxy-headers`：
+  转发头是否可采信只由应用层 `shared/kernel/proxy_trust.py` 按 `TRUSTED_PROXY_CIDRS` 判定
+  （审计 IP / 认证限流 / HSTS scheme / 对外地址推导共用这一处）。**直接手敲 uvicorn 命令部署时也必须带
+  `--no-proxy-headers`**，不要再开 uvicorn 的 `--proxy-headers`；
 - **客户端 IP 维度（评审复评 P3）**：反代之后 `request.client` 是代理地址；审计、管理员登录 IP 锁定与
-  （在途整改 C 的）登录/注册限流共用 `shared.audit.context.client_ip()`——只在 `TRUST_PROXY_HEADERS=true` 时
-  读 `X-Forwarded-For`，否则退回 TCP 对端。反代部署**必须**设 `TRUST_PROXY_HEADERS=true`，否则所有按 IP
-  的维度塌缩成代理一个 IP（限流变成全平台共享一个桶、审计 IP 失去追责价值）；直连部署保持 `false`；
+  登录/注册限流都读 `X-Forwarded-For`，但**仅在 `TRUST_PROXY_HEADERS=true` 且 TCP 对端命中
+  `TRUSTED_PROXY_CIDRS` 时**（`shared/kernel/proxy_trust.py`），取值是**从右往左跳过可信代理后的第一个
+  非可信地址**（审计与限流共用同一函数；整链可信或无 XFF 时回退 TCP 对端），否则退回真实对端。反代部署**必须**设
+  `TRUST_PROXY_HEADERS=true` 并把反代地址写进 CIDR 列表，否则所有按 IP 的维度塌缩成代理一个 IP
+  （限流变成全平台共享一个桶、审计 IP 失去追责价值）；启动日志会打印生效的代理信任配置（见 §九），对外地址由运行期 `public_base` 兜底；直连部署保持 `false` 并显式设
+  `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true`（不声明会在非 dev 启动期拒绝）；
+- **前置 CDN / WAF / SLB**：nginx 前面还有一层时，nginx 看到的对端是 CDN 出口，`$remote_addr` 与
+  传给后端的 `X-Forwarded-For` 都会塌缩成少数节点 IP（全站共用一个限流桶）。必须在该 nginx 上配
+  `set_real_ip_from <CDN 回源网段>; real_ip_header X-Forwarded-For; real_ip_recursive on;`（见
+  `deploy/nginx.conf` 的注释块），让 `$remote_addr` 还原成真实客户端；后端 `TRUSTED_PROXY_CIDRS`
+  仍只写最后一跳（本机 nginx）。
 - `Server`：应用响应里的 `Server` 头会被中间件删除；`backend/run.py` 已加 `--no-server-header`
   （uvicorn 的 `server: uvicorn` 在 ASGI 之外拼接，只能靠启动参数去掉）。**直接手敲 uvicorn 命令部署时也要带
   `--no-server-header`**。nginx 侧 `server_tokens off;` 去掉版本串；若前置 Caddy / Traefik / 云 WAF，也确认
   其版本回显/`Server` 头配置已关闭（等价于 nginx 的 `server_tokens off` + 清理 `Server` 头）。
 
-**接口文档暴露**：非 dev 环境（`APP_ENV` 不是 `dev`/`test`/`local`）默认**不注册** `/docs`、`/redoc`、
+**接口文档暴露**：非 dev 环境（`APP_ENV` 不是 `dev`，且 `test`/`local` 未显式打开
+`ALLOW_INSECURE_DEV_DEFAULTS=true`）默认**不注册** `/docs`、`/redoc`、
 `/openapi.json`（均 404）；部署方确实需要公开时显式 `OPENAPI_ENABLED=true`（匿名可读，必须放在内网 / VPN /
 反代鉴权之后）；dev 也可用 `OPENAPI_ENABLED=false` 关闭。生产 `.env` 通常无需写该项（默认关）。
 
@@ -244,7 +258,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # 覆写为真实对端（单层反代）；多层反代在更前一层覆写后再追加
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_buffering off;
         proxy_read_timeout 3600s;
     }
@@ -254,7 +269,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # 覆写为真实对端（单层反代）；多层反代在更前一层覆写后再追加
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_buffering off;
         proxy_read_timeout 3600s;
     }
@@ -266,9 +282,30 @@ server {
 > HTTPS/TLS 终止、证书续期与 HSTS 预加载清单的部署要求与安全整改 B 的 TLS
 > 章节保持一致；若 B 的 TLS 配置已包含 `ssl_protocols`/`ssl_ciphers` 等指令，以那份为准，这里只保留安全响应头。
 
+### 二·补·4、进程托管（systemd，非容器）
+
+最小可用单元在 `deploy/systemd/ashare-arena.service`：
+
+- 监听 **`127.0.0.1:8700`**（`--host 127.0.0.1`），对外只经 nginx 的 443；
+- 生产**不要**跑 `backend/run.py`（它是带 watchfiles 的开发热重启器）；`run.py` 已支持
+  `HOST` / `PORT` 环境变量（默认 `0.0.0.0:8700`），只用于本机开发/局域网调试；
+- 直接手敲 uvicorn 也必须带 `--no-server-header` 与 **`--no-proxy-headers`**（无条件关闭 uvicorn
+  代理层：转发头信任只由应用层按 `TRUSTED_PROXY_CIDRS` 决定，uvicorn 改写 `scope["client"]`
+  会让 CIDR 校验失效）；
+- `TimeoutStopSec` 要大于 uvicorn 的 `--timeout-graceful-shutdown`（SSE 长连接收尾）；
+- `.env` 用 `EnvironmentFile` 注入，凭据走 secrets，单元文件里不写明文。
+
+> 目标态是把 collector / matcher / sched / evaluator / watchdog 拆成独立进程（故障隔离，
+> 见 §二/§三）；当前代码把它们跑在 backend 进程内，本单元只托管 backend 单进程，拆分未实现。
+
 ## 三、容器化（docker-compose 扩展）
 
-- `postgres:16` + `redis:7`（已有），加上 `backend` / `collector` / `matcher` / `sched` / `evaluator` / `watchdog` 各一个容器，`frontend` 构建后挂 nginx。
+> **`docker/docker-compose.yml` 只是本机开发中间件，不可当生产部署**：端口只绑 `127.0.0.1`，
+> `POSTGRES_PASSWORD` / `REDIS_PASSWORD` 必须由环境变量提供（无默认值，缺失即启动失败），
+> 并带日志轮转与开发机资源上限。生产用独立数据库/Redis + secrets，后端走 §二·补·4 的
+> systemd + `deploy/nginx.conf`。
+
+- `postgres:16` + `redis:7`（已有），加上 `backend` / `collector` / `matcher` / `sched` / `evaluator` / `watchdog` 各一个容器，`frontend` 构建后挂 nginx（目标态）。
 - 进程独立成容器的好处：采集挂了不影响撮合，撮合挂了不影响调度——**故障隔离**。
 - 健康检查：backend `/health`、各 worker 心跳（租约表心跳时间戳）。
 
@@ -288,10 +325,10 @@ server {
 - `.env` 不入库（已在 .gitignore），用 secrets 注入 / 环境变量。
 - apikey / token 只存 sha256 hash（`security.md` §一），明文只在签发响应出现一次。
 - `ZT_OWNER_KEY`（owner 通道密钥）定期轮换，轮换期间双 key 过渡。
-- **生产必配（item 92，缺任一项拒绝启动）**：`APP_ENV=prod`、`API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（`openssl rand -hex 32`，不能用出厂默认值）、`ZT_OWNER_KEY`（≥16 字节）。**`APP_ENV` 没有默认值**：不设置时按非 dev 处理、弱配置直接拒绝启动（不是静默按 dev 跑）。本地/CI 必须显式 `APP_ENV=dev` 或 `test` 才放行弱默认；**匿名兜底默认关闭**（安全整改 A），本机免凭证开发还需在 `backend/.env` 显式设 `DEV_ANONYMOUS_FALLBACK=true`（且 `API_AUTH_REQUIRED=false`）；共享/内网实例即使 `APP_ENV=dev` 也不要开。`DEV_ANONYMOUS_FALLBACK=` 留空按 false（不会让进程起不来），`1/yes/on` 等价于 true；`ZT_OWNER_KEY` 纯空白视为未配置。非 dev 环境误开该 flag 会作为启动配置问题拒绝启动（显式设为 false）。校验在 `backend/app/core/auth_config.py`，失败抛 `InsecureAuthConfig`。
+- **生产必配（item 92，缺任一项拒绝启动）**：`APP_ENV=prod`、`API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（`openssl rand -hex 32`，不能用出厂默认值）、`ZT_OWNER_KEY`（≥16 字节）。**`APP_ENV` 没有默认值**：不设置时按非 dev 处理、弱配置直接拒绝启动（不是静默按 dev 跑）。本地/CI 必须显式 `APP_ENV=dev`（`test`/`local` 还需 `ALLOW_INSECURE_DEV_DEFAULTS=true`）才放行弱默认；**匿名兜底默认关闭**（安全整改 A），本机免凭证开发还需在 `backend/.env` 显式设 `DEV_ANONYMOUS_FALLBACK=true`（且 `API_AUTH_REQUIRED=false`）；共享/内网实例即使 `APP_ENV=dev` 也不要开。`DEV_ANONYMOUS_FALLBACK=` 留空按 false（不会让进程起不来），`1/yes/on` 等价于 true；`ZT_OWNER_KEY` 纯空白视为未配置。非 dev 环境误开该 flag 会作为启动配置问题拒绝启动（显式设为 false）。校验在 `backend/app/core/auth_config.py`，失败抛 `InsecureAuthConfig`。
 - **注册开关 / 邀请码（VULN-05，非 dev 启动门禁）**：`USER_REGISTRATION_OPEN=false`（推荐，改由 owner/admin 开户）或 `USER_REGISTRATION_OPEN=true` + `USER_REGISTRATION_INVITE_CODE`（≥8 字符随机串，如 `openssl rand -hex 16`）二者必须满足其一，否则非 dev 启动抛 `InsecureAuthConfig` 拒绝启动。dev 默认 `USER_REGISTRATION_OPEN=true` 且无邀请码可自助注册（启动日志一条告警）。前端注册页提供可选「邀请码」输入；未配置邀请码时后端忽略该字段。
-- **认证限流（VULN-05，默认值已有，按需覆盖 env）**：用户登录 5 次失败 / 15 分钟锁 15 分钟（`USER_LOGIN_MAX_ATTEMPTS` / `USER_LOGIN_WINDOW_MINUTES` / `USER_LOGIN_LOCK_MINUTES`），来源 IP 20 次 / 15 分钟（`USER_LOGIN_IP_MAX_ATTEMPTS`）；管理员登录账号维度 5 次 / 15 分钟（`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`），来源 IP 20 次（`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）；注册按 IP 5 次 / 15 分钟（`USER_REGISTER_IP_MAX_REQUESTS` / `USER_REGISTER_WINDOW_MINUTES`）；配对码兑换按 IP 20 次 / 15 分钟（`PAIRING_EXCHANGE_IP_MAX_REQUESTS` / `PAIRING_EXCHANGE_WINDOW_MINUTES`）。所有阈值/窗口/锁定时长都做了正数校验（`0` 或负数启动即失败）。计数落 PostgreSQL `auth_throttle`（迁移 `20261291_auth_throttle`），行锁串行化，多进程/多实例正确，不依赖 Redis 或进程内缓存。表按保留期机会式清扫：`AUTH_THROTTLE_RETENTION_HOURS`（默认 24，必须大于最长窗口/锁定）+ `AUTH_THROTTLE_CLEANUP_INTERVAL_SECONDS`（默认 600）；IP 只存 HMAC（`AUTH_THROTTLE_IP_HASH_SECRET` 留空用 `USER_JWT_SECRET`）。**升级必做**：迁移到 `20261291_auth_throttle`；非 dev 部署确认 `USER_REGISTRATION_OPEN=false` 或 `USER_REGISTRATION_INVITE_CODE`（≥8 字符）；反代把 `X-Forwarded-For` 覆写/追加成可信值并设 `TRUST_PROXY_HEADERS=true`（限流取最右值；若代理原样透传客户端头，限流可被伪造）。
-- **反向代理与来源 IP**：后端在 nginx/SLB 后面时必须显式设 `TRUST_PROXY_HEADERS=true`（由代理覆写 `X-Forwarded-For`，或用 `$proxy_add_x_forwarded_for` 追加真实对端），否则所有请求的来源 IP 都是代理地址、共用同一份 IP 限流（会互相锁定），审计 `client_ip` 也失真；未在代理后面时保持默认 `false`，不信任客户端自带的 `X-Forwarded-For`（否则可伪造 IP 绕过 IP 限流）。认证限流的 IP 取 `X-Forwarded-For` **最右值**（最近一层可信代理追加），客户端伪造的最左值不参与；审计仍保留最左段用于还原链路。
+- **认证限流（VULN-05，默认值已有，按需覆盖 env）**：用户登录 5 次失败 / 15 分钟锁 15 分钟（`USER_LOGIN_MAX_ATTEMPTS` / `USER_LOGIN_WINDOW_MINUTES` / `USER_LOGIN_LOCK_MINUTES`），来源 IP 20 次 / 15 分钟（`USER_LOGIN_IP_MAX_ATTEMPTS`）；管理员登录账号维度 5 次 / 15 分钟（`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`），来源 IP 20 次（`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）；注册按 IP 5 次 / 15 分钟（`USER_REGISTER_IP_MAX_REQUESTS` / `USER_REGISTER_WINDOW_MINUTES`）；配对码兑换按 IP 20 次 / 15 分钟（`PAIRING_EXCHANGE_IP_MAX_REQUESTS` / `PAIRING_EXCHANGE_WINDOW_MINUTES`）。所有阈值/窗口/锁定时长都做了正数校验（`0` 或负数启动即失败）。计数落 PostgreSQL `auth_throttle`（迁移 `20261291_auth_throttle`），行锁串行化，多进程/多实例正确，不依赖 Redis 或进程内缓存。表按保留期机会式清扫：`AUTH_THROTTLE_RETENTION_HOURS`（默认 24，必须大于最长窗口/锁定）+ `AUTH_THROTTLE_CLEANUP_INTERVAL_SECONDS`（默认 600）；IP 只存 HMAC（`AUTH_THROTTLE_IP_HASH_SECRET` 留空用 `USER_JWT_SECRET`）。**升级必做**：迁移到 `20261291_auth_throttle`；非 dev 部署确认 `USER_REGISTRATION_OPEN=false` 或 `USER_REGISTRATION_INVITE_CODE`（≥8 字符）；反代把 `X-Forwarded-For` 覆写/追加成可信值，设 `TRUST_PROXY_HEADERS=true` 并把反代地址写进 `TRUSTED_PROXY_CIDRS`（限流与审计共用「右→左跳过可信代理」的解析，不再取最左/最右；代理必须覆写或在最前层覆写后追加，不能原样透传客户端自带链）。
+- **反向代理与来源 IP**：后端在 nginx/SLB 后面时必须显式设 `TRUST_PROXY_HEADERS=true` 并在 `TRUSTED_PROXY_CIDRS` 里写上反代地址（应用层只采信来自可信 CIDR 的 `X-Forwarded-*`），反代侧把 `X-Forwarded-For` **覆写**为真实对端（单层用 `$remote_addr`；多层在更前一层覆写后再用 `$proxy_add_x_forwarded_for` 追加）。否则所有请求的来源 IP 都是代理地址、共用同一份 IP 限流（会互相锁定），审计 `client_ip` 也失真；未在代理后面时保持 `false` **并设 `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true`**（非 dev 不声明会拒绝启动），不信任客户端自带的 `X-Forwarded-For`（否则可伪造 IP 绕过 IP 限流）。认证限流与审计的 IP 共用同一函数：从 XFF **右往左跳过 `TRUSTED_PROXY_CIDRS` 内的代理**，取第一个非可信地址（最左可被客户端伪造，最右在前层代理追加时是所有用户共用的代理地址）；整链可信或无 XFF 时回退 TCP 对端。
 - `ARENA_SERVICE_TOKEN`（服务间事件发布/唤醒回收 token）只给内部服务注入；**没有默认值、为空即关闭**，不写日志、不进前端构建产物。
 - 数据库密码 / redis 密码用 secrets，不写死在 compose。
 
@@ -333,3 +370,32 @@ server {
 3. **回测对拍是发布闸门**（目标态，当前 CI 尚未接线），对拍不过禁止部署。
 4. **raw jsonl 和 PG 一起备份**，可重放的根基不能丢。
 5. **密钥只存 hash、secrets 不入库、owner key 轮换**。
+
+## 九、非 dev 启动 fail-closed 清单（`core/auth_config.py`）
+
+`app/main.py` 的 lifespan 在做任何副作用之前先调 `validate_auth_settings(settings)`；只要
+`auth_config_problems()` 返回非空就抛 `InsecureAuthConfig`，进程退出（配置错误要在启动时炸，
+不能等到被利用）。`APP_ENV=dev`（`test`/`local` 需再显式设 `ALLOW_INSECURE_DEV_DEFAULTS=true`） 不受这些门禁约束，只打印告警。
+
+| 配置 | 非 dev 要求 | 不满足时 |
+|---|---|---|
+| `APP_ENV` | 显式设置（`prod` 等），不能留空/空白；**只有显式 `dev` 跳过门禁**，`test`/`local` 默认也走本表 | 拒绝启动（漏配不能静默按 dev 跑） |
+| `ALLOW_INSECURE_DEV_DEFAULTS` | 默认 `false`；只允许在 `dev`/`test`/`local` 显式打开（`dev` 本身无需打开）；staging/prod/空串/未设置打开即拒绝 | 拒绝启动 |
+| `API_AUTH_REQUIRED` | `true` | 拒绝启动 |
+| `ZT_OWNER_KEY` | 非空且 ≥16 字符 | 拒绝启动 |
+| `USER_JWT_SECRET` | 非出厂默认、≥32 字符 | 拒绝启动 |
+| `USER_REGISTRATION_OPEN` | `false`，或配 `USER_REGISTRATION_INVITE_CODE`（≥8 字符） | 拒绝启动 |
+| `PUBLIC_BASE_URL` / `PUBLIC_ALLOWED_HOSTS` | 至少一项有效（白名单项逐个合法） | 拒绝启动 |
+| `PUBLIC_BASE_URL` | 必须是 `https://`；只配 allowlist 时必须走代理信任（`TRUST_PROXY_HEADERS=true`），否则反代终止 TLS 时对外地址是 http | 拒绝启动（allowlist-only + 声明直连） |
+| `TRUST_PROXY_HEADERS` / `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT` | 二选一：反代后 `true`；确为直连则前者 `false` + 后者 `true` | 拒绝启动（两者同时 true 也拒绝） |
+| `TRUSTED_PROXY_CIDRS` | `TRUST_PROXY_HEADERS=true` 时：非空、严格 CIDR（主机位必须为 0，裸 IP 按 /32）、不含 `0.0.0.0/0` / `::/0`（默认 `127.0.0.1/32,::1/128`） | 拒绝启动 |
+| `ADMIN_COOKIE_SECURE` | `true`，或留空且 `PUBLIC_BASE_URL=https://`（自动推导）；显式 `false` 一律拒绝 | 拒绝启动 |
+| `CORS_ORIGINS` | 不含 `*`、不含 `null`（逐个列出真实 origin） | 拒绝启动；运行期 `allow_credentials` 只在无 `*`/`null` 时开启 |
+| `ARENA_SERVICE_TOKEN` | 可不配；配了必须 ≥32 字节、不含空白、不同字符 ≥8（拒绝重复字符凑长度） | 拒绝启动 |
+| 运行期对外地址 scheme | 非 dev 环境最终解析出的 `public_base` 必须是 `https://` | 该请求 400 `public_base_insecure`（不下发 http 安装链接/回跳） |
+
+告警（不阻塞）：启动日志会列出生效的 `TRUST_PROXY_HEADERS` / `TRUSTED_PROXY_CIDRS` / `PUBLIC_BASE_URL`；
+**同机 nginx 用默认回环（`127.0.0.1/32,::1/128`）是正常配置，不会拒绝启动**，只有公网直连且不设
+`PUBLIC_BASE_URL` 时才会在运行期 400；另有 `CORS_ORIGINS=*` / `null`（dev，凭据自动关闭）、
+`ADMIN_COOKIE_SECURE=false`（dev）、allowlist-only 模式的 http scheme 告警、本地放宽环境下默认 JWT secret / 开放注册 / dev 匿名兜底等。
+参数化拒绝/放行用例在 `backend/tests/test_auth_config.py`。

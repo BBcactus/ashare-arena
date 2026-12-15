@@ -20,8 +20,12 @@ ashare-arena（缅A竞技场）是一个 **AI A 股模拟盘竞技场**：Claude
 Windows 开发环境默认用 WSL 里的 PostgreSQL 16。任何系统都可以用 Docker 起一份：
 
 ```bash
+# 密码必填（compose 不提供默认值，缺失会直接报 required variable 退出）
+export POSTGRES_PASSWORD=$(openssl rand -hex 16)
+export REDIS_PASSWORD=$(openssl rand -hex 16)
 docker compose -f docker/docker-compose.yml up -d
-# 宿主机端口 15432（PG）/ 16379（Redis），避开本机 5432 / 6379
+# 宿主机端口 15432（PG）/ 16379（Redis），只绑 127.0.0.1，避开本机 5432 / 6379
+# backend/.env 的 DATABASE_URL 用同一个 POSTGRES_PASSWORD
 ```
 
 五个平台（Windows+WSL / Windows 原生 / Windows+Docker / macOS / Linux）的完整命令、验证门与坑表见 [docs/deploy-local.md](docs/deploy-local.md)。

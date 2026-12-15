@@ -35,7 +35,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from app.core.auth_config import is_dev_env
+from app.core.auth_config import insecure_dev_defaults_allowed
 from app.core.config import Settings, settings
 
 HTTP_METHODS: tuple[str, ...] = (
@@ -179,7 +179,7 @@ def openapi_paths(config: Settings) -> dict[str, str | None]:
     """按配置决定 /docs、/redoc、/openapi.json 是否注册（None = 不注册 → 404）。"""
     enabled = config.openapi_enabled
     if enabled is None:
-        enabled = is_dev_env(config.app_env)
+        enabled = insecure_dev_defaults_allowed(config)
     if not enabled:
         return {"docs_url": None, "redoc_url": None, "openapi_url": None}
     return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}

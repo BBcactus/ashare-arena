@@ -29,9 +29,13 @@ from urllib.parse import urlsplit
 
 from fastapi import Request
 
-from app.core.auth_config import is_dev_env
+from app.core.auth_config import insecure_dev_defaults_allowed
 from app.core.config import settings
 from app.shared.kernel.errors import BadRequest
+from app.shared.kernel.proxy_trust import (
+    forwarded_proto_for_client,
+    trusts_forwarded_headers,
+)
 from app.shared.kernel.public_url import (
     canonical_public_base_url,
     format_authority,
@@ -78,7 +82,8 @@ def _last_forwarded(request: Request, name: str) -> str:
     客户端伪造 `X-Forwarded-Proto: https` 会让 `public_base` 拼出 https 链接，
     而 HSTS / 安全头按最右判断仍是 http，分发地址与传输层语义自相矛盾。
 
-    审计 `client_ip` 是另一套口径（最左，还原链路），不要套用到对外地址。
+    `X-Forwarded-For` 的客户端解析是另一套口径（右→左跳过可信代理），不要套用到
+    对外地址；`X-Forwarded-Proto` 由 `forwarded_proto_for_client` 按 XFF 下标对齐。
     """
     values = request.headers.getlist(name)
     if not values:
@@ -122,6 +127,28 @@ def _configured_base() -> str | None:
 
 
 def public_base(request: Request) -> str:
+    """对外可达 base；非 dev 若最终 scheme 仍是 http 则本请求直接 400。
+
+    启动期已经拒绝「allowlist-only + 声明直连」和「allowlist-only + 只信回环代理」
+    这两类必然推导出 http 的组合；这里兜住运行期才知道的情况（可信代理回源走
+    HTTP / 反代忘透传 `X-Forwarded-Proto: https`）。宁可让安装页与回跳报错，
+    也不把 http 安装链接、包内地址、token 链路发出去。
+    """
+    base = _resolve_public_base(request)
+    if (
+        not insecure_dev_defaults_allowed(settings)
+        and urlsplit(base).scheme.lower() != "https"
+    ):
+        raise BadRequest(
+            "非 dev 环境对外地址解析为 http://：拒绝下发明文安装链接/回跳地址；"
+            "请配置 PUBLIC_BASE_URL=https://… 并让可信反代透传 "
+            "X-Forwarded-Proto: https（或 CDN 回源改 HTTPS）",
+            code="public_base_insecure",
+        )
+    return base
+
+
+def _resolve_public_base(request: Request) -> str:
     configured = _configured_base()
     if configured:
         return configured
@@ -129,16 +156,22 @@ def public_base(request: Request) -> str:
     entries = _allowed_host_entries()
     request_scheme = "https" if request.url.scheme == "https" else "http"
     forwarded_proto = ""
-    if settings.trust_proxy_headers:
-        raw_proto = _last_forwarded(request, "x-forwarded-proto").lower()
-        if raw_proto in {"http", "https"}:
-            forwarded_proto = raw_proto
+    if trusts_forwarded_headers(request):
+        client = request.client
+        resolved_proto = forwarded_proto_for_client(
+            request.headers.getlist("x-forwarded-for"),
+            request.headers.getlist("x-forwarded-proto"),
+            peer=client.host if client is not None else None,
+            trusted_cidrs=settings.trusted_proxy_cidrs,
+        )
+        if resolved_proto in {"http", "https"}:
+            forwarded_proto = resolved_proto
         raw_forwarded_host = _last_forwarded(request, "x-forwarded-host")
         if raw_forwarded_host:
             forwarded = normalize_authority(raw_forwarded_host)
             if forwarded is not None and forwarded in entries:
                 scheme = forwarded_proto or request_scheme
-                if scheme == "http" and not is_dev_env(settings.app_env):
+                if scheme == "http" and not insecure_dev_defaults_allowed(settings):
                     _warn_plain_http_once()
                 return f"{scheme}://{format_authority(*forwarded)}"
 
@@ -146,7 +179,7 @@ def public_base(request: Request) -> str:
     parsed_host = normalize_authority(host_header)
     if parsed_host is not None and parsed_host in entries:
         scheme = forwarded_proto or request_scheme
-        if scheme == "http" and not is_dev_env(settings.app_env):
+        if scheme == "http" and not insecure_dev_defaults_allowed(settings):
             _warn_plain_http_once()
         return f"{scheme}://{format_authority(*parsed_host)}"
 
@@ -155,7 +188,7 @@ def public_base(request: Request) -> str:
     if (
         not entries
         and not configured
-        and is_dev_env(settings.app_env)
+        and insecure_dev_defaults_allowed(settings)
         and parsed_host is not None
         and _is_local_dev_host(parsed_host[0])
     ):
