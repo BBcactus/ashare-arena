@@ -1110,6 +1110,9 @@ verify_package_size() {
 
 install_package() {
   version="$(validate_version "$1")" || return 1
+  # 全新机器上 ROOT 还不存在：curl -o "$ROOT/pkg.zip" 不会自己建目录，
+  # 真机 rc=23（Failure writing output to destination），set -e 直接中断安装。
+  mkdir -p "$ROOT"
   say "下载运行包 v$version ..."
   curl -fsSL "$BASE_URL/api/v1/listener/package" -o "$ROOT/pkg.zip"
   manifest=""

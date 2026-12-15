@@ -11,6 +11,12 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P1 修复——POSIX 全新安装 ROOT 不存在导致 curl rc=23（task 130 复评，2026-12-15）
+
+- **缺陷**：`install_scripts.py` sh 版 `install_package` 先 `curl -fsSL "$BASE_URL/api/v1/listener/package" -o "$ROOT/pkg.zip"`，之后才在 target 目录 `mkdir`；全新机器上 `ROOT="$HOME/.arena/listener/agent-<id>"` 不存在，curl 写文件失败 rc=23，`set -e` 直接中断，POSIX 全新安装完全失败。ROOT 已存在时正常，ps1 先 `New-Item` target 再下载到 TEMP，不受影响。
+- **修复**：`install_package` 在 `validate_version "$1"` 成功之后、curl 之前执行 `mkdir -p "$ROOT"`（只建 ROOT；target 仍在版本/大小/sha256 校验通过后才 `rm -rf`/`mkdir`，失败清理 `$ROOT/pkg.zip` 的逻辑保留）。
+- **测试（先红后绿）**：`_run_install_package` harness 不再预先创建 `ROOT` / `PKG_ROOT`；新增 `test_sh_install_package_creates_missing_root`（全新 ROOT 下载/校验/解压成功、版本正确）与 `test_sh_install_package_fresh_root_failure_leaves_no_partial_install`（校验失败不留 pkg.zip/版本目录/current.txt）。**红**：3 failed，stub `cp: cannot create regular file '.../root/pkg.zip': No such file or directory`（真机对应 curl rc=23）；**绿**：3 passed；定向 `install_integrity + distribution + updater + skill_package + install_docs + installer` → **210 passed / 6 skipped**；`ruff check app tests` 全绿；渲染后的 `install.sh` `sh -n` 通过。
+
 ### ✅ 已落地：安全整改 B 复审修复——自更新校验 / 白名单校验收口 / 版本号防穿越 / scheme 归一（task 130 复审，2026-12-15）
 
 两路独立评审（head `ffbea480`）无 P0/P1，本片修 P2×4 与可低成本落地的 P3；在同分支追加，不改写既有提交。

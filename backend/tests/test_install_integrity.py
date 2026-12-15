@@ -181,7 +181,8 @@ def _run_install_package(
     manifest_file.write_text(manifest_text or "", encoding="utf-8")
 
     root = tmp_path / "root"
-    root.mkdir()
+    # 不预先创建 ROOT / PKG_ROOT：真机全新安装时两者都不存在，install_package
+    # 必须在下载前自己建目录（2026-12-15 P1：curl -o "$ROOT/pkg.zip" 先于 mkdir → rc=23）。
     code = (
         "set -eu\n"
         'say() { printf \'%s\\n\' "$*"; }\n'
@@ -190,7 +191,6 @@ def _run_install_package(
         f"BASE_URL='{DOMAIN}'\n"
         f"ROOT='{root}'\n"
         "PKG_ROOT=\"$ROOT/pkg\"\n"
-        'mkdir -p "$PKG_ROOT"\n'
         f'install_package "{version}"\n'
         'printf "DONE\\n"\n'
     )
@@ -226,6 +226,35 @@ def test_sh_install_package_verifies_and_extracts(tmp_path: Path) -> None:
     assert result.returncode == 0, _combined(result)
     assert (target / "hello.txt").read_text(encoding="utf-8") == "ok"
     assert (tmp_path / "root" / "current.txt").read_text(encoding="utf-8") == "9.9.9"
+
+
+def test_sh_install_package_creates_missing_root(tmp_path: Path) -> None:
+    """全新机器上 ROOT 不存在：必须先 mkdir 再 curl -o，否则 rc=23 直接中断安装。"""
+    blob = _zip_with_comment()
+    root = tmp_path / "root"
+    assert not root.exists()
+    result, target, _ = _run_install_package(
+        tmp_path, package_bytes=blob, manifest_text=_manifest_body(blob)
+    )
+    assert result.returncode == 0, _combined(result)
+    assert "DONE" in result.stdout
+    assert root.is_dir()
+    assert (root / "current.txt").read_text(encoding="utf-8") == "9.9.9"
+    assert (target / "hello.txt").read_text(encoding="utf-8") == "ok"
+
+
+def test_sh_install_package_fresh_root_failure_leaves_no_partial_install(tmp_path: Path) -> None:
+    """全新 ROOT + 校验失败：不留下 pkg.zip / 版本目录 / current.txt。"""
+    original = _zip_with_comment()
+    tampered = _flip_one_comment_byte(original)
+    result, target, root = _run_install_package(
+        tmp_path, package_bytes=tampered, manifest_text=_manifest_body(original)
+    )
+    assert result.returncode != 0, _combined(result)
+    assert "校验和不匹配" in _combined(result)
+    assert not (root / "pkg.zip").exists()
+    assert not (root / "current.txt").exists()
+    assert not target.exists()
 
 
 def test_sh_install_package_rejects_one_byte_tampered_package(tmp_path: Path) -> None:
