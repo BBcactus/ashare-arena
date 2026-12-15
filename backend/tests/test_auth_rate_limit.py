@@ -303,6 +303,37 @@ async def test_trust_proxy_rotating_xff_left_value_cannot_bypass_ip_limit(
 
 
 @module_loop
+async def test_duplicate_xff_header_rows_rotating_first_row_cannot_bypass_ip_limit(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """重复同名 XFF 头也要合并取最右：伪造第一行、代理追加第二行时仍按真实对端计数。
+
+    旧实现 `headers.get` 只读第一条，攻击者每次换第一行就换了一个「来源 IP」。
+    """
+    monkeypatch.setattr(settings, "user_login_max_attempts", 100)
+    monkeypatch.setattr(settings, "user_login_ip_max_attempts", 2)
+    proxied_client = _ip()
+
+    for _ in range(2):
+        resp = await api_client.post(
+            "/api/v1/auth/login",
+            json={"username": _tag(), "password": "wrong-password"},
+            headers=[
+                ("X-Forwarded-For", _ip()),
+                ("X-Forwarded-For", proxied_client),
+            ],
+        )
+        assert resp.status_code == 403, resp.text
+    resp = await api_client.post(
+        "/api/v1/auth/login",
+        json={"username": _tag(), "password": "wrong-password"},
+        headers=[("X-Forwarded-For", _ip()), ("X-Forwarded-For", proxied_client)],
+    )
+    assert resp.status_code == 429
+    assert resp.json()["data"]["code"] == "auth.rate_limited"
+
+
+@module_loop
 async def test_register_window_expiry_and_retry_after_are_consistent(
     api_client: AsyncClient, monkeypatch
 ) -> None:

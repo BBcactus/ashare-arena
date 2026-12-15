@@ -92,15 +92,15 @@ def forwarded_proto(
     （全可信/无 XFF）时退回最右值。单层反代就是最右值，行为不变；多层链不会再被
     前层代理的 `http`（内网 hop）覆盖客户端真实 https。
     """
-    forwarded_for: str | None = None
-    forwarded_proto: str | None = None
+    forwarded_for: list[str] = []
+    forwarded_proto: list[str] = []
     for name, value in scope.get("headers") or []:
         lowered = name.lower()
         if lowered == b"x-forwarded-for":
-            forwarded_for = value.decode("latin-1")
+            forwarded_for.append(value.decode("latin-1"))
         elif lowered == b"x-forwarded-proto":
-            forwarded_proto = value.decode("latin-1")
-    if forwarded_proto is None:
+            forwarded_proto.append(value.decode("latin-1"))
+    if not forwarded_proto:
         return None
     cidrs = settings.trusted_proxy_cidrs if trusted_cidrs is None else trusted_cidrs
     client = scope.get("client")

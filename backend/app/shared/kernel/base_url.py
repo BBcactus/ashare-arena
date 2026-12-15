@@ -6,7 +6,9 @@
 
 优先级：
 1. `PUBLIC_BASE_URL`（生产必配，最可靠；配了就无条件用它，忽略 Host / 代理头）；
-2. `TRUST_PROXY_HEADERS=true` 时读 `X-Forwarded-Proto` / `X-Forwarded-Host`，
+2. `TRUST_PROXY_HEADERS=true` 时读 `X-Forwarded-Proto` / `X-Forwarded-Host` 的
+   **最右可信值**（与 `core/middleware.py::forwarded_proto`、安全头的 HSTS 判断
+   同一口径：重复同名头取最后一个，逗号链取最后一段；最左段可被客户端自带伪造），
    但 Host 必须命中 `PUBLIC_ALLOWED_HOSTS` 白名单，否则不采信；
 3. 请求 `Host` 也必须命中 `PUBLIC_ALLOWED_HOSTS` 白名单才会被采用；
 4. dev/test 环境且未配置 `PUBLIC_BASE_URL` / 白名单时，只允许本机 loopback /
@@ -72,9 +74,22 @@ def _allowed_host_entries() -> set[tuple[str, int | None]]:
     return entries
 
 
-def _first_forwarded(request: Request, name: str) -> str:
-    """代理可能追加多段（`a, b`），最左一段是客户端看到的原始值。"""
-    return request.headers.get(name, "").split(",")[0].strip()
+def _last_forwarded(request: Request, name: str) -> str:
+    """取代理头的**最右可信值**（与 `core/middleware.py::forwarded_proto` 同口径）。
+
+    重复同名头取最后一个、逗号多值链再取最后一段：最右是最近一层可信代理追加
+    或覆写的值，最左是客户端可以自带的。两边取值方向必须一致——若这里取最左，
+    客户端伪造 `X-Forwarded-Proto: https` 会让 `public_base` 拼出 https 链接，
+    而 HSTS / 安全头按最右判断仍是 http，分发地址与传输层语义自相矛盾。
+
+    `X-Forwarded-For` 的客户端解析是另一套口径（右→左跳过可信代理），不要套用到
+    对外地址；`X-Forwarded-Proto` 由 `forwarded_proto_for_client` 按 XFF 下标对齐。
+    """
+    values = request.headers.getlist(name)
+    if not values:
+        return ""
+    parts = [part.strip() for part in values[-1].split(",") if part.strip()]
+    return parts[-1] if parts else ""
 
 
 def _is_local_dev_host(host: str) -> bool:
@@ -144,14 +159,14 @@ def _resolve_public_base(request: Request) -> str:
     if trusts_forwarded_headers(request):
         client = request.client
         resolved_proto = forwarded_proto_for_client(
-            request.headers.get("x-forwarded-for"),
-            request.headers.get("x-forwarded-proto"),
+            request.headers.getlist("x-forwarded-for"),
+            request.headers.getlist("x-forwarded-proto"),
             peer=client.host if client is not None else None,
             trusted_cidrs=settings.trusted_proxy_cidrs,
         )
         if resolved_proto in {"http", "https"}:
             forwarded_proto = resolved_proto
-        raw_forwarded_host = _first_forwarded(request, "x-forwarded-host")
+        raw_forwarded_host = _last_forwarded(request, "x-forwarded-host")
         if raw_forwarded_host:
             forwarded = normalize_authority(raw_forwarded_host)
             if forwarded is not None and forwarded in entries:

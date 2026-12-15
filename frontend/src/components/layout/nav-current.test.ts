@@ -38,7 +38,7 @@ registerHooks({
 
 const { NavLinks } = await import("./app-layout.tsx");
 const { PageHeader } = await import("./page-header.tsx");
-const { StaticRouter } = await import("react-router-dom/server.js");
+const { StaticRouter } = await import("react-router");
 
 function renderIn(location: string, node: ReturnType<typeof createElement>) {
   return renderToStaticMarkup(

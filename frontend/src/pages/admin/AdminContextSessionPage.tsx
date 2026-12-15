@@ -17,7 +17,7 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { adminErrorMessage } from "@/lib/admin-errors";
-import { useParams, useSearchParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router";
 import { ChevronDown, ChevronUp, GitCompare, Inbox, ShieldAlert, Wrench } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";

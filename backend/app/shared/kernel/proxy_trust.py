@@ -106,14 +106,21 @@ def forwarded_headers_trusted(
     return peer_is_trusted(peer, networks)
 
 
-def _split_forwarded(value: str | None) -> list[str]:
+def _split_forwarded(value: str | Sequence[str] | None) -> list[str]:
+    """展开 `X-Forwarded-*`：同名头可能有多行（HTTP 允许），必须全部合并。"""
     if not value:
         return []
-    return [part.strip() for part in value.replace(";", ",").split(",") if part.strip()]
+    values = [value] if isinstance(value, str) else list(value)
+    return [
+        part.strip()
+        for item in values
+        for part in item.replace(";", ",").split(",")
+        if part.strip()
+    ]
 
 
 def forwarded_chain_client(
-    forwarded_for: str | None,
+    forwarded_for: str | Sequence[str] | None,
     *,
     peer: str | None,
     trusted_cidrs: str,
@@ -139,7 +146,7 @@ def forwarded_chain_client(
 
 
 def forwarded_client_ip(
-    forwarded_for: str | None,
+    forwarded_for: str | Sequence[str] | None,
     *,
     peer: str | None,
     trusted_cidrs: str,
@@ -152,8 +159,8 @@ def forwarded_client_ip(
 
 
 def forwarded_proto_for_client(
-    forwarded_for: str | None,
-    forwarded_proto: str | None,
+    forwarded_for: str | Sequence[str] | None,
+    forwarded_proto: str | Sequence[str] | None,
     *,
     peer: str | None,
     trusted_cidrs: str,

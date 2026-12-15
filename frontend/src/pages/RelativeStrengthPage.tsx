@@ -1,4 +1,4 @@
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router";
 
 import { PageHeader } from "@/components/layout/page-header";
 import { MarketNav } from "@/components/market/market-nav";

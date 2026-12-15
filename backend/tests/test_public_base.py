@@ -16,6 +16,7 @@ from fastapi import Request
 from starlette.testclient import TestClient
 
 from app.core.config import settings
+from app.core.middleware import request_is_https
 from app.identity.api import user_routes
 from app.identity.api.deps import require_user
 from app.identity.application.onboarding import connect_info
@@ -27,13 +28,14 @@ from app.identity.domain.models import (
 )
 from app.main import app
 from app.shared.kernel.base_url import public_base
+from app.shared.kernel.errors import BadRequest
 from tests.identity_fixtures import agent_uuid, principal_uuid, user_uuid
 
 DOMAIN = "https://ashare-arena.cn"
 
 
-def _request(headers: dict[str, str] | None = None, scheme: str = "http") -> Request:
-    raw = [(key.lower().encode(), value.encode()) for key, value in (headers or {}).items()]
+def _request_pairs(pairs: list[tuple[str, str]], scheme: str = "http") -> Request:
+    raw = [(key.lower().encode(), value.encode()) for key, value in pairs]
     return Request(
         {
             "type": "http",
@@ -48,6 +50,10 @@ def _request(headers: dict[str, str] | None = None, scheme: str = "http") -> Req
             "headers": raw,
         }
     )
+
+
+def _request(headers: dict[str, str] | None = None, scheme: str = "http") -> Request:
+    return _request_pairs(list((headers or {}).items()), scheme)
 
 
 def _agent() -> Agent:
@@ -103,6 +109,78 @@ def test_forwarded_headers_without_host_fall_back_to_request(monkeypatch: pytest
     monkeypatch.setattr(settings, "trust_proxy_headers", True)
 
     assert public_base(_request({"x-forwarded-proto": "https"})) == "http://testserver"
+
+
+def test_forwarded_proto_and_host_use_rightmost_segment(monkeypatch: pytest.MonkeyPatch):
+    """最左段是客户端可自带的：伪造 `https` / 伪造 host 都只占最左，必须不生效。"""
+    monkeypatch.setattr(settings, "trust_proxy_headers", True)
+    monkeypatch.setattr(settings, "public_allowed_hosts", "ashare-arena.cn")
+    forged = _request(
+        {
+            "x-forwarded-proto": "https, http",
+            "x-forwarded-host": "evil.example, ashare-arena.cn",
+        }
+    )
+    # 反代追加的是最右值（http）；伪造的 https / evil.example 只影响最左，不改变结果。
+    assert public_base(forged) == "http://ashare-arena.cn"
+    # 反过来，反代追加 https 时最右才是 https。
+    proxied = _request(
+        {
+            "x-forwarded-proto": "http, https",
+            "x-forwarded-host": "evil.example, ashare-arena.cn",
+        }
+    )
+    assert public_base(proxied) == DOMAIN
+
+
+def test_duplicate_forwarded_header_rows_use_last_row(monkeypatch: pytest.MonkeyPatch):
+    """重复同名头（代理追加成第二行）取最后一行；第一条伪造值不参与。"""
+    monkeypatch.setattr(settings, "trust_proxy_headers", True)
+    monkeypatch.setattr(settings, "public_allowed_hosts", "ashare-arena.cn")
+
+    rows = [("x-forwarded-proto", "https"), ("x-forwarded-proto", "http"),
+            ("x-forwarded-host", "evil.example"), ("x-forwarded-host", "ashare-arena.cn")]
+    assert public_base(_request_pairs(rows)) == "http://ashare-arena.cn"
+
+    rows = [("x-forwarded-proto", "http"), ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "ashare-arena.cn"), ("x-forwarded-host", "ashare-arena.cn")]
+    assert public_base(_request_pairs(rows)) == DOMAIN
+
+
+def test_forged_forwarded_host_alone_is_not_reflected(monkeypatch: pytest.MonkeyPatch):
+    """只有一段且不在白名单：fail closed，不把伪造 host 反射进分发内容。"""
+    monkeypatch.setattr(settings, "trust_proxy_headers", True)
+    monkeypatch.setattr(settings, "public_allowed_hosts", "ashare-arena.cn")
+
+    with pytest.raises(BadRequest) as exc:
+        public_base(_request({"x-forwarded-proto": "https", "x-forwarded-host": "evil.example"}))
+    assert exc.value.code == "public_base.host_not_allowed"
+
+
+def test_public_base_scheme_agrees_with_hsts_judgement(monkeypatch: pytest.MonkeyPatch):
+    """同一请求上 `public_base` 的 scheme 与 HSTS / 安全头判断必须一致。"""
+    monkeypatch.setattr(settings, "trust_proxy_headers", True)
+    monkeypatch.setattr(settings, "public_allowed_hosts", "ashare-arena.cn")
+
+    for proto in ("http", "https", "https, http", "http, https"):
+        request = _request(
+            {"x-forwarded-proto": proto, "x-forwarded-host": "ashare-arena.cn"}
+        )
+        base = public_base(request)
+        assert (base == DOMAIN) is request_is_https(
+            request.scope, trust_proxy_headers=True
+        ), proto
+
+    # 重复同名头的最后一行才是可信值：第一行伪造 https 不打 HSTS，也不拼 https。
+    duplicated = _request_pairs(
+        [
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-proto", "http"),
+            ("x-forwarded-host", "ashare-arena.cn"),
+        ]
+    )
+    assert public_base(duplicated) == "http://ashare-arena.cn"
+    assert request_is_https(duplicated.scope, trust_proxy_headers=True) is False
 
 
 # -- 端到端：所有对外文本都跟着域名走 ---------------------------------------------

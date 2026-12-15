@@ -1,6 +1,6 @@
 import { SearchInput } from "@/components/ui/search-input";
 import { Button } from "@/components/ui/button";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router";
 import { Trophy } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { ContestListCard } from "@/components/arena/contest-list-card";

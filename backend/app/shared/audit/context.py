@@ -58,10 +58,13 @@ def client_ip(
     if not trust_proxy_headers:
         client = request.client
         return client.host if client is not None else None
+    peer = request.client.host if request.client is not None else None
     return forwarded_client_ip(
-        request.headers.get("x-forwarded-for"),
-        peer=request.client.host if request.client is not None else None,
-        trusted_cidrs=settings.trusted_proxy_cidrs if trusted_cidrs is None else trusted_cidrs,
+        request.headers.getlist("x-forwarded-for"),
+        peer=peer,
+        trusted_cidrs=settings.trusted_proxy_cidrs
+        if trusted_cidrs is None
+        else trusted_cidrs,
     )
 
 
@@ -77,6 +80,11 @@ def rate_limit_client_ip(
     地址，所有用户会共用一个限流桶；而最左又可被客户端伪造。现在两者都按
     `forwarded_chain_client`：跳过可信 hops 后第一个非可信地址，链条全可信或没有
     XFF 时回退 TCP 对端。
+
+    **必须合并所有同名头的所有值再解析**：Starlette 的 `headers.get` 只看第一条
+    重复头，而 HTTP 允许客户端发多行 `X-Forwarded-For`——攻击者把伪造 IP 放第一行、
+    代理把真实对端追加到第二行，`get` 只会读到伪造值，旋转第一行就能绕过限流。
+    审计与限流共用同一个解析函数（含合并全部同名头）。
     """
     return client_ip(
         request,
