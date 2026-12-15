@@ -16,6 +16,7 @@ from uuid import UUID
 from sqlalchemy import column, delete, func, or_, select, table, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.domain.models import AgentStatus
@@ -42,6 +43,10 @@ from app.trading.domain.capital import (
 )
 from app.trading.domain.equity_daily import FLOW_LEDGER_TYPES, EquityDaily
 from app.trading.domain.fill_probability import FillFeatures
+from app.trading.domain.idempotency import (
+    ORDER_IDEMPOTENCY_INDEX,
+    DuplicateOrderIdempotencyError,
+)
 from app.trading.domain.kill_switch import (
     KEY_KILL_SWITCH,
     SCOPE_GLOBAL,
@@ -447,6 +452,26 @@ _BOOK_SEAL_TABLE = table(
     column("bid1_vol"),
     column("ask1_price"),
 )
+
+
+def _is_order_idempotency_conflict(exc: IntegrityError) -> bool:
+    """这次 `IntegrityError` 是不是撞了 `uq_oms_order_idempotency_key`。
+
+    只认这个约束：其它唯一/外键冲突照常抛。asyncpg 方言的约束名在
+    `exc.orig` 里要往里走一层（同 `identity.infrastructure.sql_repository` 的
+    `_is_agent_name_conflict` 口径）。
+    """
+    error = exc.orig
+    unique_violation = False
+    for _ in range(3):
+        if error is None:
+            break
+        if getattr(error, "sqlstate", None) == "23505":
+            unique_violation = True
+        if getattr(error, "constraint_name", None) == ORDER_IDEMPOTENCY_INDEX:
+            return unique_violation
+        error = getattr(error, "orig", None)
+    return False
 
 
 class SqlTradingRepository:
@@ -1051,7 +1076,15 @@ class SqlTradingRepository:
             auction_pending=order.auction_pending,
         )
         self.session.add(row)
-        await self.session.flush()
+        try:
+            await self.session.flush()
+        except IntegrityError as exc:
+            # 并发同键下单：预检与 INSERT 之间有窗口，唯一索引是最后一道闸。
+            # 先回滚本事务（precheck 之后可能已有未提交写入），调用方回读原单。
+            if not _is_order_idempotency_conflict(exc):
+                raise
+            await self.session.rollback()
+            raise DuplicateOrderIdempotencyError from None
         order.id = row.id
         order.submitted_at = row.submitted_at
         return order

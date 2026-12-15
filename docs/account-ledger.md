@@ -2,7 +2,7 @@
 title: 账户资金模型
 aliases: [Account Ledger, 资金账务]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-16
 tags: [doc/reference, domain/trading, domain/account]
 code_anchor: [backend/app/trading]
 ---
@@ -20,7 +20,7 @@ code_anchor: [backend/app/trading]
 | `cash` | 现金余额（已结算） | — | 含当日卖出所得（卖出 T+0 就入现金） |
 | `frozen_cash` | 冻结资金 | — | 挂单买入冻结的金额 |
 | `available_cash` | 可用资金 | ✅ 用这个 | `= cash − frozen_cash`，可下单买入的额度 |
-| `withdrawable_cash` | 可取资金 | — | `= available_cash − 当日卖出所得`（T+1 才可取），比赛账户恒 0 |
+| `withdrawable_cash` | 可取资金 | — | 实现上个人账户 `= cash − frozen_cash`（`= available_cash`，由 `sync_withdrawable()` 派生；未扣「当日卖出所得」，T+1 交收仅作规则基准未单独建模），比赛账户恒 0 |
 
 > 早期实现 `capital_account` 只有 `initial_capital` + `cash`，**没区分可用/可取/冻结**。新项目至少拆 `frozen_cash`（挂单冻结），`withdrawable_cash` 字段预留（比赛账户禁提现恒 0，个人账户才有意义）。
 
@@ -118,13 +118,19 @@ frozen_remaining = round(限价 × (qty − filled_qty) + est_fee × (qty − fi
 ## 五、对账不变量（必须恒成立，违反即账实不符）
 
 ```
-cash = initial_capital + Σ(delta_cash)
+cash = initial_capital + Σ(delta_cash where type NOT IN ('capital_in','capital_out'))
 qty_total(code) = Σ(delta_qty where code)
 equity = cash + Σ(qty_total × last_price)
 available_cash = cash − frozen_cash
 frozen_cash = Σ(在途买单的 frozen_remaining)
 position.frozen_qty = Σ(在途卖单的剩余 qty)
 ```
+
+> **口径修正（2026-12-16，数据一致性 P2-6）**：本金池上线后分配 / 转出 / 归档回流会
+> **同时**改 `initial_capital` 并落 `capital_in` / `capital_out` 流水，全量求和 `delta_cash`
+> 会把这两类重复计入；上式按现行代码口径排除它们，且只适用于**未归档**账户（归档退款后
+> `initial_capital` 清零）。归档账户由「最新一条 `oms_ledger.balance_after = capital_account.cash`」
+> 对账（见 `scripts/reconcile_trading_invariants.py` 与 `docs/data-model.md` §12）。
 
 - 改单不重算全量冻结，只按差额调整；差额公式与撤单解冻同源（`frozen_remaining`），
   任何一步失败整笔回滚，不允许出现「旧单已撤、新单没建」的中间态。

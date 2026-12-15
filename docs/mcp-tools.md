@@ -96,6 +96,16 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 可编辑本人在用的个人账户，比赛账户展示赛制规则。只传本次要改的字段。角色的 mandate 和建议打法用于开户模板，`role_update` 修改角色，`playbook_update` 修改打法模板。账户的**主打法**由 `account.playbook_id` 决定（agent 用 `account_playbook_bind` 设，owner 用 `PUT /my/accounts/{id}/playbook`）；未设置时跟随 Agent 主打法，下单闸门按「账户主打法 → Agent 主打法 → 白名单」校验，存量白名单收紧后不会自动清空账户打法但会拒单（`risk.mandate.playbook`）。白名单本身不自动绑定主打法。自动执行总开关（`autoexec_enabled`）仍由 Agent 设置管理；item 480 起不再有每日自主额度。
 
+## 二之二、交易幂等回放语义（P3-5）
+
+独立小节，不切进 `tools-trading.md` 技能参考（该文件预算紧）；与 `docs/api-reference.md` POST `/order` 行同口径：
+
+- `idempotency_key` 最长 80 字符、首尾空白 strip；`""`/纯空白归一为未提供（不占唯一键，两次空白 key 是两张独立委托）。
+- **重放**：同账户同 key 返回原委托，HTTP/MCP 200、顶层 `duplicate=true`，不再冻结/写流水/成交；**同账户同 key 但参数（价格/方向/数量）不同也返回原单，不比对参数**。
+- 跨账户复用同 key → 409 `order.idempotency_conflict`；并发插入撞 `uq_oms_order_idempotency_key` 同样回放（回读不到原单或跨账户 → 409 `order.idempotency_conflict`，不写拒单事件/审计、不 500）。
+- **回放 vs 首单字段**：回放 `evidence` 为“idempotency_key 命中，返回原委托（未重复冻结）”、`as_of=原单 submitted_at`，fact 为 `_order_fact(existing, account)`，不重建 `quote`/`gaps`/`protection`（最新状态与保护单用 `order_query` 查）；首单无 `duplicate` 字段、`as_of=行情时点`，带 `quote`/`gaps`，带 protect 时另有 `protection`。
+- `order_replace` 把原 key 迁到新单，重放命中新单；改单落新单撞键 → 409 `order.idempotency_conflict`（不冒 500）。
+
 ## 三、行情类（看）
 
 | # | MCP 工具 | 参数 | 返回 |

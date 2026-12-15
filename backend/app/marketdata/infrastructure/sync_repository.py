@@ -4019,6 +4019,44 @@ class SqlSyncRepository:
         result = await self._session.execute(stmt)
         return int(result.rowcount or 0)
 
+    async def delete_sector_member_snapshots_before(
+        self, cutoff: date, *, batch_dates: int = 1
+    ) -> tuple[int, int]:
+        """整日删一批过期板块成分快照：明细先删、再删 batch 元数据（同一事务）。
+
+        按 `snapshot_date` 升序取最多 `batch_dates` 个日期——一天一份完整快照，
+        不能只删半天的明细（读侧按 `max(snapshot_date)` 取批次，缺行会被当成
+        真实成分缺失）。
+        """
+        days = list(
+            (
+                await self._session.execute(
+                    select(SectorMemberSnapshotBatch.snapshot_date)
+                    .where(SectorMemberSnapshotBatch.snapshot_date < cutoff)
+                    .distinct()
+                    .order_by(SectorMemberSnapshotBatch.snapshot_date)
+                    .limit(max(1, batch_dates))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not days:
+            return (0, 0)
+        rows_result = await self._session.execute(
+            delete(SectorMemberSnapshot).where(
+                SectorMemberSnapshot.snapshot_date.in_(days)
+            )
+        )
+        deleted_rows = _rowcount_or(0, rows_result)
+        batch_result = await self._session.execute(
+            delete(SectorMemberSnapshotBatch).where(
+                SectorMemberSnapshotBatch.snapshot_date.in_(days)
+            )
+        )
+        deleted_batches = _rowcount_or(0, batch_result)
+        return (deleted_rows, deleted_batches)
+
     async def recent_news(self, *, limit: int = 30, source: str | None = None) -> list[dict]:
         stmt = select(News).order_by(News.published_at.desc()).limit(limit)
         if source:

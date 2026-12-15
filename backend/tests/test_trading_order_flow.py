@@ -25,6 +25,7 @@ from app.trading.application.portfolio import get_order as get_order_uc
 from app.trading.domain.account_rules import ALL_BOARDS, AccountRules
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER, BreakerStatus
 from app.trading.domain.fill_probability import FillFeatures
+from app.trading.domain.idempotency import DuplicateOrderIdempotencyError
 from app.trading.domain.kill_switch import CODE_KILL_SWITCH, KillSwitch
 from app.trading.domain.mandate import (
     CODE_DAILY_LOSS,
@@ -699,6 +700,125 @@ async def test_idempotent_place_does_not_double_freeze():
     assert second.extra["duplicate"] is True
     assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash == frozen
     assert len(repo.orders) == 1
+
+
+@pytest.mark.asyncio
+async def test_blank_idempotency_keys_are_treated_as_absent():
+    """P2-3：`""` / 纯空白不落幂等键、不互相去重，两次下单是两张独立委托。"""
+    repo, market = _setup()
+    results = [
+        await place_order(
+            repo,
+            market,
+            _settings(),
+            PlaceOrderCommand(
+                code="600000",
+                side="buy",
+                price=Decimal("10.00"),
+                qty=100,
+                idempotency_key=raw,
+            ),
+            now=NOW,
+        )
+        for raw in ("", "   ")
+    ]
+    assert {result.fact["id"] for result in results} == {1, 2}
+    assert all(not result.extra.get("duplicate") for result in results)
+    assert all(order.idempotency_key is None for order in repo.orders.values())
+    assert len(repo.orders) == 2
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash == 2 * (
+        Decimal("1000.00") + calc_fee(Side.BUY, Decimal("1000.00")).total
+    )
+
+
+class _DuplicateOnInsertRepo(FakeRepo):
+    """模拟并发窗口：预检时还没有原单，INSERT 撞唯一键抛 `DuplicateOrderIdempotencyError`。
+
+    第二次 `find_order_by_idempotency` 返回 `existing`（`None` 模拟 23505 后原单被
+    并发迁走、回读不到）。
+    """
+
+    def __init__(self, existing: Order | None) -> None:
+        super().__init__()
+        self._existing = existing
+        self._precheck_done = False
+        self.add_order_calls = 0
+
+    async def find_order_by_idempotency(self, key: str):
+        if not self._precheck_done:
+            self._precheck_done = True
+            return None
+        return self._existing
+
+    async def add_order(self, order: Order) -> Order:
+        self.add_order_calls += 1
+        raise DuplicateOrderIdempotencyError
+
+
+def _race_repo(existing: Order | None) -> _DuplicateOnInsertRepo:
+    repo = _DuplicateOnInsertRepo(existing)
+    repo.add_account(
+        Account(
+            id=None,
+            principal_id=OWNER_PRINCIPAL_ID,
+            initial_capital=Decimal("100000.00"),
+            cash=Decimal("100000.00"),
+            withdrawable_cash=Decimal("100000.00"),
+        )
+    )
+    return repo
+
+
+def _existing_other_account_order() -> Order:
+    return Order(
+        id=99,
+        account_id=account_uuid(77),
+        code="600000",
+        side=Side.BUY,
+        price=Decimal("10.00"),
+        qty=100,
+        submitted_at=NOW,
+    )
+
+
+def _race_cmd() -> PlaceOrderCommand:
+    return PlaceOrderCommand(
+        code="600000",
+        side="buy",
+        price=Decimal("10.00"),
+        qty=100,
+        idempotency_key="race-key",
+    )
+
+
+@pytest.mark.asyncio
+async def test_race_cross_account_conflict_has_no_reject_side_effects():
+    """P3-1：竞态分支的跨账户 409 与预检分支同口径——不写事件/拒单审计。"""
+    repo = _race_repo(_existing_other_account_order())
+    market = FakeMarket(_quote())
+    with pytest.raises(Conflict) as exc:
+        await place_order(repo, market, _settings(), _race_cmd(), now=NOW)
+    assert exc.value.code == "order.idempotency_conflict"
+    assert repo.add_order_calls == 1
+    assert repo.events == []
+    assert repo.audits == []
+    assert repo.commits == 0
+    assert repo.orders == {}
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash == Decimal("0.00")
+
+
+@pytest.mark.asyncio
+async def test_race_missing_original_maps_to_conflict_not_500():
+    """P3-2：23505 后回读不到原单 → 409 `order.idempotency_conflict`，不冒非 DomainError。"""
+    repo = _race_repo(None)
+    market = FakeMarket(_quote())
+    with pytest.raises(Conflict) as exc:
+        await place_order(repo, market, _settings(), _race_cmd(), now=NOW)
+    assert exc.value.code == "order.idempotency_conflict"
+    assert not isinstance(exc.value, DuplicateOrderIdempotencyError)
+    assert repo.events == []
+    assert repo.audits == []
+    assert repo.commits == 0
 
 
 @pytest.mark.asyncio
@@ -1488,6 +1608,8 @@ async def test_idempotency_key_cannot_cross_accounts():
         principal_id=OWNER_PRINCIPAL_ID,
         now=NOW,
     )
+    events_before = len(repo.events)
+    audits_before = len(repo.audits)
     with pytest.raises(Conflict) as exc:
         await place_order(
             repo,
@@ -1505,6 +1627,9 @@ async def test_idempotency_key_cannot_cross_accounts():
             now=NOW,
         )
     assert exc.value.code == "order.idempotency_conflict"
+    # 跨账户 key 冲突不是业务拒单：与竞态分支一致，不写 order_rejected 事件/审计
+    assert len(repo.events) == events_before
+    assert len(repo.audits) == audits_before
 
     repeated = await place_order(
         repo,

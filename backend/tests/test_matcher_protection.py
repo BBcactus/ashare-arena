@@ -415,9 +415,10 @@ async def test_child_rejected_on_insufficient_position_marks_rejected():
         async with ctx.scope() as repo:
             position = await repo.get_position(ctx.account_id, CODE, for_update=True)
             assert position is not None
-            # 持仓还在但都不可卖（T+1 / 被人工挂单冻住）：申报量校验能过，
+            # 持仓还在但都不可卖（被人工挂单全部冻住）：frozen_qty 是 qty_available
+            # 的子集，sellable_qty = qty_available - frozen_qty = 0；申报量校验能过，
             # 到 sellable 检查才会报 risk.insufficient_position
-            position.qty_available = 0
+            position.qty_available = position.qty_total
             position.frozen_qty = position.qty_total
             await repo.save_position(position)
             await repo.commit()
@@ -686,7 +687,8 @@ async def test_rejected_child_emits_triggered_and_rejected_events_correlated():
         async with ctx.scope() as repo:
             position = await repo.get_position(ctx.account_id, CODE, for_update=True)
             assert position is not None
-            position.qty_available = 0
+            # 全部可卖量被在途卖单冻住（frozen_qty ⊆ qty_available）→ sellable = 0
+            position.qty_available = position.qty_total
             position.frozen_qty = position.qty_total
             await repo.save_position(position)
             await repo.commit()
