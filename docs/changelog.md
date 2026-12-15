@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：用户端关键任务链与窄屏优先级（I03/I19/I20/I28/I33/I34/I43，2026-12-15）
+
+- **范围**：只改前端用户端页面/组件/测试与本文档：`components/market/{stock-link,market-nav,stock-detail,index-bar,stock-table,overseas-card,sector-flow-board,relative-strength-card,emotion-summary,emotion-trend,market-indexes-overview-card,pool-mini-card}.tsx`、`components/screen/{result-table,live-breakout-tab}.tsx`、`components/chat/{room-view,reply-rule-badge}.tsx`、`lib/{market-messages,view-params,room-reply-rule,candidate-date-view,use-horizontal-overflow}.ts`、`pages/{WatchlistPage,AccountsPage,NotificationsPage,RejectionsPage,CandidatesPage,NewsPage,IndexDetailPage,MarketIndexDetailPage,MarketIndexesPage,RelativeStrengthPage,DragonTigerPage,MarketPage}.tsx` 及新增测试。不动 backend/API/权限/资金/数据单位/交易语义，不改 Admin，不新增依赖/锁文件，不裁数据列。开工基线 `41a8f66f`，PR 前 rebase 最新 `origin/develop` `4f3d936c`（含 W5/#346、K6/#341）。
+- **I03 选股到个股**：新增 `StockLink`，选股结果与盘中突破的桌面名称格、手机卡片名称/代码都链到 `/market/stock/:code`，`aria-label` 为「查看 {名称}（{代码}）个股详情」并带外部箭头；行本身仍不可点、`tabIndex` 仍不在 `tr` 上，命中原因仍是独立 icon 按钮，两个热区互不覆盖。键盘 Enter 可进详情，详情返回仍是「返回个股列表」`/market/stocks`；移动端触摸点击同一路径。
+- **I19 高频视图 URL 化**：`lib/view-params.ts` 统一解析/写回，默认值不落 URL，非法值回落：Watchlist `tab/owner/expired`、Accounts `tab/archived`、Notifications `page/unread/kind`、Rejections `agent/scope`。浏览器实测刷新、直接访问、返回栈与「最新」清空均保持同一视图；未把临时选中、聊天输入、大对象或敏感内容塞进 URL，`/chat` 的 `key` 强制重挂载保留。浏览器发现 Radix Tabs 的 mousedown + focus 会各触发一次 `onValueChange`，两次读到旧闭包会压两条同址历史、返回键要按两下；改为 `nextViewParams` 以地址栏当前值为准并在无变化时不导航，补单测钉住。
+- **I20 gap/失败说人话**：新增 `lib/market-messages.ts`，把后端 gap 分类为「无数据 / 暂时不可用」，请求失败统一为「{对象}加载失败，请稍后重试」，有旧数据只提示「部分…暂未更新」；覆盖股票详情资料/分时/K线/五档、个股列表、指数、板块资金、外盘、相对强度、情绪、候选池、资讯、龙虎榜、自选/报价与选股/盘中突破。页面不再出现 `error.message`、接口名、来源函数、冷却实现或原始 gap；保留原有手动刷新/真实 refetch 与筛选上下文，不承诺自动恢复。
+- **I28 群规则可发现**：`ReplyRuleBadge` 替换群头原先 `hidden sm:inline-flex` 的回复模式 Badge，手机也常显「仅 @」或「免 @ · 10 分钟/1 小时」，点开即群管理（免 @ 摘要开关/档位/成员），不新增设置页；桌面与 375×812 均实测可见、可点。
+- **I33 横向 chip 溢出提示**：`lib/use-horizontal-overflow.ts` 用滚动 + ResizeObserver 判断端点，行情导航与龙虎榜日期条保留原 `overflow-x-auto` 滚动，只在未到端点时显示 24px 边缘渐隐；375 下导航内容 564px / 可视 343px，右端渐隐出现，滚到末端切换为左端渐隐，页面级 `scrollWidth == innerWidth`。`SegmentedControl` 未改 DOM（调用方用它承载 `ml-auto w-[260px]` 等布局），避免破坏既有宽度链。
+- **I34 候选池日期口径**：空日期时输入框旁明确「默认最新交易日」，摘要写「数据日期 {trade_date} · N 只 · 最新交易日」；指定历史日期时摘要只写实际数据日期、不冒充最新，也不锁定快照或改默认查询日。URL `?date=` 直接访问/刷新、点「最新」清空均实测回到最新交易日；空查询仍走后端缺省语义。
+- **I43 手机资讯优先**：`/market/news` 资讯流在手机改为 `order-1`，题材榜/按天右栏 `order-2`，桌面仍双列；375 实测资讯标题 top 488.5、题材榜 top 772.25，先读到资讯，榜单与按天信息一条未删，数据源/聚合口径未改。
+- **测试**：新增/扩充 `lib/{view-params,market-messages,room-reply-rule,candidate-date-view}.test.ts`、`components/market/stock-link.test.ts`、`components/chat/reply-rule-badge.test.tsx`；覆盖默认值不落 URL、非法值回落、无变化不导航、原始 gap 不泄露、无数据 vs 不可用、群规则文案与手机可见、候选日期摘要、个股链接 aria/href/focus。`npm test` exit 0 **541 passed / 0 failed**。
+- **本机门禁**：`npm run typecheck` exit 0；`npm run lint` exit 0（存量 10、新增 0）；`npm run build` exit 0（仅 chunk-size 警告）；`check-frontend.sh` exit 0「前端门禁：全绿」；`check-wire-names.py` exit 0（39 调用点、新增 0）；`python scripts/check_docs.py` 0 error / 0 warning；`check_changelog_monotonic` exit 0；`git diff --check` exit 0。`lint:card-spacing` exit 1（10 violations），与本包基线相同；其中 `live-breakout-tab.tsx:54,63` 已用 `git show origin/develop:` 对拍为存量，未改 baseline、未降断言。
+- **浏览器验收**（ego-browser，独立 TaskSpace「W6 mock verification」，端口 4310 只服务本分支 `frontend/dist`，所有 `/api/v1/*` 由合成 fixtures 实现，未连真实后端/账号/数据）：`/watchlist` 1440×900 与 375×812（ask/live、个股链接、证据展开、键盘 Enter、返回/刷新）；`/market/stocks` 1440/375（导航溢出与渐隐、无页面横溢）；`/market/candidates` 1440/375（默认最新提示、历史日期、清空）；`/market/news` 1440/375（错误态、资讯优先）；`/chat` 1440/375（群规则可见、点开群管理）；另测 `/notifications?kind=risk_alert`、`/me/accounts?tab=cross` 的直接访问/刷新/返回，`/market/stock/600519` 移动端与资料请求失败态（友好文案、无原始错误）。截图与测量在仓库外 `C:\Users\Administrator\AppData\Local\Temp\arena-rollout-w6-b37c3941c5814eb99a0da269f430c4fd\evidence`（`01`–`23`）。
+- **未测 / 剩余风险**：未连真实账户与真实后端，未做读屏软件/真机；Rejections 只做了 URL 解析单测、未单独跑浏览器；`/market/news` 错误态在手机未单独截图；有旧数据时的部分失败仅覆盖自选报价与详情资料，未逐页构造陈旧缓存；Admin 未改未测（按要求）。
+
+
 ### ✅ 已落地：重复 agent 名创建/改名 409 + P3 文档/计数修正（K6，2026-12-15）
 
 - **范围**：`backend/app/identity/domain/agent_name.py`（新增）、`application/agents.py`、`domain/ports.py`、`infrastructure/sql_repository.py`、`tests/test_my_agent_create.py`、`tests/test_identity_workspace.py`、`tests/test_agent_name_conflict_db.py`（新增）；文档 `docs/api-reference.md` / `docs/admin-console.md` / `docs/collection-schedule.md`；门禁脚本 `.claude/skills/arena-backend/scripts/check-migration.py`；`start-dev.sh` 注释。不改表结构、不加迁移。
