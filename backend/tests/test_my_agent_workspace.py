@@ -84,6 +84,10 @@ class FakeIdentityRepo:
                 return agent
         return None
 
+    async def get_agent_for_update(self, agent_id: int) -> Agent | None:
+        # 假仓储没有行锁：与 get_agent 同一份数据（真并发用例走真库）。
+        return await self.get_agent(agent_id)
+
     async def set_agent_status(self, agent_id: int, status: str) -> Agent | None:
         agent = await self.get_agent(agent_id)
         if agent is None:

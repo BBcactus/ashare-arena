@@ -67,11 +67,16 @@ code_anchor: [backend/app/shared/security]
 
 | 阶段 | 动作 | 约束 |
 |---|---|---|
-| 签发 | 配对码换 apikey | 配对码一次性、24h 过期 |
-| 使用 | 请求带 apikey / session | 库存 hash，明文不落盘 |
+| 签发 | 配对码换 apikey | 配对码一次性、24h 过期；签发入口（配对码 / 直发 apikey）对停用 agent 一律 409 `agent.disabled`，软删 404 `agent.not_owned` |
+| 使用 | 请求带 apikey / session | 库存 hash，明文不落盘；**认证层同时校验 agent 可用性**：`deleted_at` → 401 `agent.deleted`、`status=disabled` → 401 `agent.disabled`（`paused` 放行）。不批量吊销旧 key，而是认证处拒用；MCP 与 REST 同一个错误码位置（`data.code`） |
 | 轮换 | 重签发新 apikey | 旧 key 有宽限期（可配），滚动过渡 |
 | 撤销 | 立即失效 | 撤销写审计，连带 session 全部 revoke |
 | 配额 | token 预算挂 apikey | 超限熔断（anomaly_pause） |
+
+- **用户 JWT 不绕过 agent 状态，但错误码按通道分开**：用户 JWT + `X-Arena-Agent` 选中已停用/软删的 agent 时，写路径（`require_agent`）与 agent 作用域接口（`require_agent_scope`，如 `/agents/{id}/outputs` 读写）一律 **403** `agent.disabled` / `agent.deleted`；只有显式的只读历史入口（`require_read_agent`，如 `GET /chat/messages` / 附件下载）仍允许看已删 agent 的历史。401 只留给凭据本身失效（apikey 无效/过期、JWT 过期/吊销）——前端 `frontend/src/lib/api.ts` 只对 401 且 `data.code` 属会话失效类（`auth.token_invalid` / `auth.missing_token`）才清登录态，403 不清，避免把用户踢回登录页。apikey 认证入口（`Authenticate`）仍是 401：那是凭证通道自己的语义，调用方该去查 key。
+- **agent 作用域接口读也拒**：停用/软删 agent 的 outputs 读写都按「停用即全停」403（不是只挡写）——只读历史的口子只给显式 `include_deleted=True` 的聊天/记忆入口，不扩散到 agent 私有产出。
+- **停用是终态**：管理员 `PATCH /admin/agents/{id}/status` 与 owner `POST /my/agents/{id}/status` 都不接受 `disabled → active`（409 `agent.status_terminal`）。要恢复只能吊销旧凭据后重新接入，旧 key 不会因任何状态变化复活。
+- **内部成交路径同样关门**：matcher（含 09:25 开盘竞价结算）在成交前复查 agent 状态，停用/软删的 agent 的在途委托解冻作废；保护 trigger 不评估其 ARMED 腿。认证层只管新请求，队列里的旧委托不能替停用 agent 继续花钱。
 
 ## 六、注入防护（外部数据 ≠ 指令）
 

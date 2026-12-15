@@ -711,6 +711,30 @@ class OrderMatcher:
                 )
                 await repo.commit()
                 return
+            # 停用/软删 agent 的在途委托同样不再成交（PR #344 评审 F4）：认证层已经
+            # 挡住它的新请求，队列里的旧委托若继续撮合，等于停用只停了「下单」、
+            # 没停「成交」。锁内重读 `fresh.agent_id` 后再查，避免拿下单时的旧状态。
+            agent_block = (
+                await repo.agent_access_block_reason(fresh.agent_id)
+                if fresh.agent_id is not None
+                else None
+            )
+            if agent_block is not None:
+                await terminate_order_for_reason(
+                    repo,
+                    fresh,
+                    account,
+                    now=now,
+                    summary=summary,
+                    reason=(
+                        "agent 已停用，委托作废"
+                        if agent_block == "agent.disabled"
+                        else "agent 已删除，委托作废"
+                    ),
+                    skip_code=agent_block,
+                )
+                await repo.commit()
+                return
             position = await repo.get_position(
                 order.account_id, order.code, for_update=True
             )
@@ -1040,20 +1064,21 @@ class OrderMatcher:
 settle_fills = OrderMatcher.settle_fills
 
 
-async def terminate_archived_order(
+async def terminate_order_for_reason(
     repo: TradingRepository,
     order: Order,
     account: Account,
     *,
     now: datetime,
     summary: MatchSummary,
+    reason: str,
+    skip_code: str,
 ) -> None:
-    """归档账户的残留委托：解冻 → `cancelled`，并回灌事件（不撮合）。
+    """「不该撮合的残留委托」统一收口：解冻 → `cancelled`，并回灌事件（不撮合）。
 
-    连续竞价（matcher `_apply`）与 09:25 开盘竞价结算（`SettleOpenAuction`）
-    共用这一段账务：归档账户不该在任何撮合路径产生成交，收口/退赛后残留的
-    委托只能解冻作废。调用方已持有账户行锁与咨询锁；账务与
-    `liquidation._cancel_open_orders` 一致：买解冻资金、卖解冻数量。
+    两条内部成交路径共用同一套账务（与 `liquidation._cancel_open_orders` 一致：
+    买解冻资金、卖解冻数量）：归档账户（`account.archived`）与停用/软删 agent
+    （`agent.disabled` / `agent.deleted`）。调用方已持有账户行锁与咨询锁。
     """
     if order.side is Side.BUY:
         account.frozen_cash = money(
@@ -1070,14 +1095,38 @@ async def terminate_archived_order(
         if position is not None:
             position.frozen_qty = max(0, position.frozen_qty - order.remaining_qty)
             await repo.save_position(position)
-    reason = "账户已归档，委托作废"
     order.enter_terminal(OrderStatus.CANCELLED, at=now)
     order.reason = f"{order.reason} | {reason}" if order.reason else reason
     await repo.save_order(order)
     event = order_event(order, as_of=now, reason=reason)
     if event is not None:
         await repo.emit(event)
-    summary.skip(f"{order.code}:account.archived")
+    summary.skip(f"{order.code}:{skip_code}")
+
+
+async def terminate_archived_order(
+    repo: TradingRepository,
+    order: Order,
+    account: Account,
+    *,
+    now: datetime,
+    summary: MatchSummary,
+) -> None:
+    """归档账户的残留委托：解冻 → `cancelled`，并回灌事件（不撮合）。
+
+    连续竞价（matcher `_apply`）与 09:25 开盘竞价结算（`SettleOpenAuction`）
+    共用这一段账务：归档账户不该在任何撮合路径产生成交，收口/退赛后残留的
+    委托只能解冻作废。
+    """
+    await terminate_order_for_reason(
+        repo,
+        order,
+        account,
+        now=now,
+        summary=summary,
+        reason="账户已归档，委托作废",
+        skip_code="account.archived",
+    )
 
 
 #: T+1 解锁的计划时点：交易日 09:15（开盘集合竞价开始，09:25 竞价结算之前）。

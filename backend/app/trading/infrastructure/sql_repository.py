@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.identity.domain.models import AgentStatus
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.models import Principal, UserAccount
 from app.shared.audit.records import AuditRecord
@@ -1949,6 +1950,25 @@ class SqlTradingRepository:
                 select(AgentRow.autoexec_enabled).where(AgentRow.id == agent_id)
             )
         ).scalar_one_or_none()
+
+    async def agent_access_block_reason(self, agent_id: UUID) -> str | None:
+        # 停用/软删闸（撮合与保护 trigger 用）：只读 identity.agent 两列，不 import
+        # 对方应用/仓储。行不存在按 deleted 处理（fail-closed，理由见 port 文档）。
+        row = (
+            await self.session.execute(
+                select(AgentRow.status, AgentRow.deleted_at).where(
+                    AgentRow.id == agent_id
+                )
+            )
+        ).first()
+        if row is None:
+            return "agent.deleted"
+        status, deleted_at = row
+        if deleted_at is not None:
+            return "agent.deleted"
+        if status == AgentStatus.DISABLED.value:
+            return "agent.disabled"
+        return None
 
     async def agent_role_gate(self, agent_id: UUID) -> RoleTradingGate | None:
         # 角色闸门（item 111 / S2）：identity.agent.role 存的是角色名，再按名查 role 表。

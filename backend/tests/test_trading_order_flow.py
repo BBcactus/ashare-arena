@@ -140,6 +140,11 @@ class FakeRepo:
     async def agent_playbook_key(self, agent_id: UUID):
         return self.playbooks.get(agent_id)
 
+    async def agent_access_block_reason(self, agent_id: UUID) -> str | None:
+        # 停用/软删闸（撮合用）：假仓储没有身份表，统一按可用处理。专门验证停用后
+        # 不成交的用例走真库（tests/test_trading_agent_disabled_db.py）。
+        return None
+
     async def contest_trade_gate(self, contest_id: int):
         return self.contest_gates.get(contest_id)
 

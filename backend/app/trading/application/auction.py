@@ -31,7 +31,11 @@ from app.shared.kernel.errors import DataUnavailable, DomainError
 from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
 from app.shared.kernel.trading_rules import Fee, Side
 from app.trading.application.events import auction_settled_event
-from app.trading.application.matching import settle_fills, terminate_archived_order
+from app.trading.application.matching import (
+    settle_fills,
+    terminate_archived_order,
+    terminate_order_for_reason,
+)
 from app.trading.domain.matching import FillPlan, MatchPlan
 from app.trading.domain.models import (
     AuctionSettlement,
@@ -355,6 +359,31 @@ class SettleOpenAuction:
                     account,
                     now=now,
                     summary=MatchSummary(),
+                )
+                await self._repo.commit()
+                summary.skipped += 1
+                return False
+            # 停用/软删 agent 的竞价单也不能成交（PR #344 评审 F4 的同一道闸）：
+            # 09:25 结算是独立成交路径，不经过 matcher，只在 `_apply` 加过滤会漏掉
+            # 竞价单。与归档账户同一套账务：解冻 → cancelled → 事件。
+            agent_block = (
+                await self._repo.agent_access_block_reason(fresh.agent_id)
+                if fresh.agent_id is not None
+                else None
+            )
+            if agent_block is not None:
+                await terminate_order_for_reason(
+                    self._repo,
+                    fresh,
+                    account,
+                    now=now,
+                    summary=MatchSummary(),
+                    reason=(
+                        "agent 已停用，委托作废"
+                        if agent_block == "agent.disabled"
+                        else "agent 已删除，委托作废"
+                    ),
+                    skip_code=agent_block,
                 )
                 await self._repo.commit()
                 summary.skipped += 1

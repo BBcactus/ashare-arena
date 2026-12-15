@@ -1,7 +1,7 @@
 ---
 title: 我的 Agent（用户端）
 status: stable
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/spec, domain/agent, domain/frontend]
 code_anchor: []
 ---
@@ -107,6 +107,17 @@ owner 要的「管理 / 事件 / 行动 / 日记 / 记忆」，落到已有的�
   - 暂停**不动**账号、持仓、凭据、记忆、笔记、计划、历史、比赛报名——暂停的是「醒来的权利」。
   - 传 `disabled` 直接 `InvalidArgument`：`disabled` 是 `DELETE /my/agents/{id}` 的终态（吊销凭据 + 清 engine），
     那是不可逆的删除，不是「停」。用户端不提供从这个入口进入 `disabled` 的路径。
+  - **已停用的 agent 不能被 owner 改回任何状态**：目标 `active` 一律 409 `agent.status_terminal`（与管理员通道
+    `agent/application/admin_agent_ops.py::UpdateAgentStatus` 同一个错误码）。否则「停用」只挡到 owner 点「恢复」为止，
+    同一把旧 key 立刻复活；停用是终态，恢复只能吊销凭据后重新接入。`paused → active` 仍然正常，目标等于现状仍幂等。
+  - **停用即全停**：管理员停用（`disabled` 终态）或软删后，该 agent 的 apikey 在 REST 与 MCP 一律被认证层拒绝
+    （`agent.disabled` / `agent.deleted`），既有 key 不批量吊销但全部不可用，工具调用一次都不会执行；
+    用户 JWT + `X-Arena-Agent` 选中该 agent 的写路径与 agent 作用域接口（outputs 读写）同样 **403** 对应错误码
+    （只读历史入口 `require_read_agent` 除外）；撮合与保护 trigger 也会跳过它的在途委托 / ARMED 腿
+    （见 `docs/trading-engine.md`）。
+    403 而不是 401：凭据本身没坏，坏的是所选 agent 的可用性；前端只对「会话失效类」401 清登录态，
+    报 401 会把正在看页面的用户踢回登录页。
+    停用不可逆，恢复只能吊销凭据后重新接入，旧 key 不会因任何状态变化复活。`paused` 不在其中——暂停只停唤醒。
   - 幂等：目标状态与现状相同直接返回，不重复发事件。
 - 每次状态变更落一条 `agent.status_changed`（P1，`dedupe_key=agent.status_changed:{id}:{as_of}`）+ 一条 `audit_log`（`action=my.agent.status`）。
 - **已删除 agent 是终态**：软删（`deleted_at` 置位、`status=disabled`）后，所有 owner 写入口——`POST /my/agents/{id}/status`、`PATCH /my/agents/{id}`、web-access、unbind、pairing-code、apikey 签发、账户绑定、日历/议程、配置**批准**——一律 404 `agent.not_owned`，不能改回 active 或改名“复活”。**配置拒绝**仍可 200：它只改待批申请状态、不动 agent，用于清理。只读详情与 history / events / actions / notes / memory 仍可查看（显式 `include_deleted=True`）。
