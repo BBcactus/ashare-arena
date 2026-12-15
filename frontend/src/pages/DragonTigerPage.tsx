@@ -171,7 +171,17 @@ export function StocksTable({
           {rows.map((row) => (
             <TableRow
               key={`${row.code}-${row.trade_id ?? row.trade_date}`}
-              className="cursor-pointer"
+              className="cursor-pointer focus-visible:bg-muted/70 focus-visible:outline-none"
+              tabIndex={0}
+              onKeyDown={(event) => {
+                if (
+                  event.target === event.currentTarget &&
+                  (event.key === "Enter" || event.key === " ")
+                ) {
+                  event.preventDefault();
+                  selectStock(row.code);
+                }
+              }}
               onClick={() => selectStock(row.code)}
             >
               <TableCell className="tabular-nums text-xs text-muted-foreground">{row.code}</TableCell>

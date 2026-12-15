@@ -377,6 +377,9 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），之�
 | 管理列表窄屏 | `Table mobileLayout="cards"` + `TableCell label="字段"`：小于 640px 隐藏列头，正文转双列记录卡片；首列身份和末列操作通栏 |
 | 身份 / 时间 / 操作 | 后台复用 `components/admin/table-presentation.tsx` 的 TableIdentity、TableTime、RowActions；TooltipProvider 由 AdminLayout 提供 |
 | 涨跌列 | `changeClass(value)`（`frontend/src/lib/format.ts`），红涨绿跌 |
+| 宽表横滚 | 内容宽于容器时在**容器内**横滚（`Table` 内层滚动），不裁列、不制造页面级横溢；溢出时滚动容器可聚焦（`role="group"` + `aria-label="表格内容可横向滚动"`），左右边缘用渐隐提示还有内容，滚到两端各自隐藏 |
+| 可点击行 | 整行点击且行内无主按钮时 `tabIndex=0`，Enter/Space 与点击同义，`:focus-visible` 有可见背景（不靠 `hover` 才看得见） |
+| 图表可访问性 | 交互图表外层 `role="img"` + 一句数据摘要（`lib/chart-summary.ts` 的 `klineSummary` / `depthSummary`），摘要写区间与关键数值；图表内的单位切换等控件保留自己的 `role`/`aria-label`，视觉与计算不变 |
 | 行内操作 | 图标按钮 + `aria-label` + `Tooltip`，最多 **3 个**，多的进 `DropdownMenu` |
 | 分页 | 用 `components/ui/pagination.tsx` 的 `Pagination`（页码，`:92`）或 `CursorPagination`（游标，`:25`），**不要自己写「上一页/下一页」**；游标只显示总数和前后翻页，不显示页码，游标栈由业务组件维护 |
 
