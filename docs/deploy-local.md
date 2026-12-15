@@ -2,7 +2,7 @@
 title: 本地部署（五平台）
 aliases: [Deploy Local, 本地部署, 本地跑起来, Local Quickstart]
 status: stable
-updated: 2026-11-25
+updated: 2026-12-15
 tags: [doc/guide, domain/ops]
 code_anchor: [start-dev.ps1, start-dev.sh, backend/run.py, backend/.env.example, backend/scripts/sync_marketdata.py, backend/scripts/bootstrap_history.py, docker/docker-compose.yml]
 ---
@@ -59,7 +59,7 @@ python -m scripts.bootstrap_history --years 3           # 5. 回补个股日线�
 
 ### 3.1 Windows + WSL2（已验证）
 
-前置：WSL2 + Ubuntu-24.04、Windows 侧 Python 3.12、Node.js LTS；PG16 与角色 `ashare_arena_app`、库 `ashare_arena` 已建好。
+前置：WSL2 + Ubuntu-24.04、Windows 侧 Python 3.12、Node 22 LTS（Ubuntu 24.04 自带 Node 18 不够，装法见 §3.5）；PG16 与角色 `ashare_arena_app`、库 `ashare_arena` 已建好。
 
 ```powershell
 # 中间件（服务随发行版自启；没起就 start）
@@ -125,7 +125,7 @@ copy .env.example .env
 
 ### 3.4 macOS（未验证）
 
-前置：`brew install postgresql@16 python@3.12 node`。
+前置：`brew install postgresql@16 python@3.12 node`（Homebrew 的 `node` 是当前稳定版，满足下面的版本要求）。
 
 ```bash
 brew services start postgresql@16
@@ -147,7 +147,18 @@ cd ..
 
 ### 3.5 Linux / Debian、Ubuntu（未验证）
 
-前置：`sudo apt install -y postgresql-16 python3.12-venv nodejs npm`（Ubuntu 24.04 自带 Python 3.12）。
+前置：`sudo apt install -y postgresql-16 python3.12-venv`（Ubuntu 24.04 自带 Python 3.12）。
+
+**Node 不能走 `apt install nodejs`**：Ubuntu 24.04 仓库里是 Node 18.19，既低于构建要求
+`^20.19.0 || >=22.12.0`，更不能跑 `npm test`。用 nvm 装 22（与前端 `frontend/.nvmrc` 一致）：
+```bash
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
+. "$HOME/.nvm/nvm.sh"
+cd frontend && nvm install    # 读 .nvmrc（22），装最新 22.x
+```
+不想用 nvm 就换 NodeSource 的 22.x：`curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt install -y nodejs`。
+
+前端版本要求分两档：**运行/构建** `^20.19.0 || >=22.12.0`（`frontend/package.json` 的 `engines.node`）；**`npm test` 要 Node ≥22.18**（原生 type stripping + test glob，见 `docs/testing.md`）。Node 22 同时满足两档。
 
 ```bash
 sudo systemctl enable --now postgresql

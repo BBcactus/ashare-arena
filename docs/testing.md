@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-12-11
+updated: 2026-12-15
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -160,12 +160,21 @@ cd frontend && npm test                                           # 前端纯逻
   是本地验收补跑的一条（CI 不覆盖），存量 3 条已于 2026-11-29 修完，现在同样必须 0。
   不要把两条合并成 `ruff check app scripts tests` 当成 CI 口径——`ci.yml` 里只有 `ruff check app tests`。
 
-- **前端单测**用 Node 内置 `node:test`（不引 vitest/jest）：Node 24 能直接跑 `.ts`（类型擦除），
-  所以测试文件里只能写纯逻辑——不碰 JSX、不碰 React 组件。放 `src/lib/*.test.ts`，`npm test`
-  用 `node --test "src/**/*.test.ts"` 扫全目录；`tsc -b` 也照常类型检查它们。
-  典型对象：解包/映射/AI 状态串这类「错了页面就空白」的纯函数（如 `src/lib/account-scope.ts`）。
-  实测基线（2026-11-29，本分支基点，Node 24.14.0，`npm ci` 后）：`npm test` → **217 passed / 0 failed**；
-  `npm run lint` → 15 处存量命中、新增 0（EXIT=0）；`npm run typecheck`（`tsc -b`）→ 0 error。
+- **前端单测**用 Node 内置 `node:test`（不引 vitest/jest）：测试文件里只能写纯逻辑——不碰 JSX、
+  不碰 React 组件。放 `src/lib/*.test.ts`，`npm test` 用 `node --test "src/**/*.test.ts"` 扫全目录；
+  `tsc -b` 也照常类型检查它们。典型对象：解包/映射/AI 状态串这类「错了页面就空白」的纯函数
+  （如 `src/lib/account-scope.ts`）。
+- **版本口径要分开记**：运行/构建跟随 `frontend/package.json` 的 `engines.node`——`^20.19.0 || >=22.12.0`
+  （`@vitejs/plugin-react` 5.2.0 的 engines，三者最严）；但 **`npm test` 要 Node ≥22.18**：测试直接执行
+  `.ts`，依赖原生 type stripping（22.18 起默认开启）与 `node --test` 的 glob。Node 20.19 能构建，跑
+  `npm test` 会 `Could not find 'src/**/*.test.ts'`，直接 `node foo.test.ts` 则
+  `ERR_UNKNOWN_FILE_EXTENSION`。因此 CI 的 frontend job 用 Node 22 并跑 `npm test`（`ci.yml`），
+  本地按 `frontend/.nvmrc`（22）切版本。改 `engines.node` 时 `check_docs.py` 会校验本文与
+  `package.json` 一致。
+- 实测基线（2026-12-15，`develop@876eeff8`，Node 22.23.5 / npm 10.9.9，`npm ci` 后）：
+  `npm test` → **571 passed / 0 failed**；`npm run lint` → 10 处存量命中、新增 0（EXIT=0）；
+  `npx tsc -b --noEmit` → 0 error；`npm run build` → 成功。同一提交在 Node 20.19.0 上 `npm test`
+  以 `Could not find 'src/**/*.test.ts'` 失败（exit 1），作为上面测试版本口径的复现证据。
 
 - `mypy` 配置在 `backend/pyproject.toml`（`explicit_package_bases = true`，否则 `app.x` 和 `x` 会被
   当成两个模块报 "Source file found twice"）。

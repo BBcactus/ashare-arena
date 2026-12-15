@@ -145,7 +145,8 @@
 
 React 18 + TS + Vite + Tailwind CSS + shadcn/ui + ECharts + zustand + TanStack Query + react-router + lucide-react + clsx/tailwind-merge/cva。
 
-- **Node ≥ 20.19.0**：`@vitejs/plugin-react` 5.2.0 的 `engines` 是 `^20.19.0 || >=22.12.0`，比 react-router 7 的 `>=20`、Vite 6 的 `^18 || ^20 || >=22` 都严，取严即 20.19+；CI 钉的 Node 20 需为 20.19 及以上。
+- **运行/构建 Node `^20.19.0 || >=22.12.0`**：写进 `package.json` 的 `engines.node`，来自 `@vitejs/plugin-react` 5.2.0 的 engines（比 react-router 7 的 `>=20`、Vite 6 的 `^18 || ^20 || >=22` 都严，取严）。
+- **`npm test` 要 Node ≥22.18**：测试用 `node --test` 直接跑 `.ts`，需要原生 type stripping（22.18 起默认开启）与 glob；Node 20.19 能构建但跑不了测试（`Could not find 'src/**/*.test.ts'`）。CI 因此用 Node 22（`.github/workflows/ci.yml`），本地按 `frontend/.nvmrc` 切（写的是 `22`）；两边口径见 `docs/testing.md`。
 - 路由直接依赖 `react-router`（v7 起 `react-router-dom` 只是 re-export 薄壳，已移除）。
 - **build target**：`vite.config.ts` 未显式设置，Vite 6.4.6 默认仍是 `modules`（es2020 / Edge88 / Firefox78 / Chrome87 / Safari14），与 vite 5 相同；`baseline-widely-available` 是 Vite 7 的默认值，本次不涉及。
 

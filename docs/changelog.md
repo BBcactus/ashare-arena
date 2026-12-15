@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：前端 Node 版本口径与 CI 单测（2026-12-15）
+
+- **问题**：`frontend/package.json` 没写 `engines`，文档只写「Node ≥20.19」（来自 `@vitejs/plugin-react` 5.2.0）；但 `npm test` 用 Node 原生 `node --test` 直接跑 `.ts`，Node 20 既不能执行 `.ts`（`ERR_UNKNOWN_FILE_EXTENSION`），`node --test "src/**/*.test.ts"` 也会因 20.x 不支持 test glob 报 `Could not find`。CI 又只跑 `tsc/lint/build`，测试形同没有门禁。
+- **口径分两档**：`frontend/package.json` 新增 `engines.node: ^20.19.0 || >=22.12.0`（`@vitejs/plugin-react` 5.2.0 的 engines，三者最严）；**测试单独要求 Node ≥22.18**（原生 type stripping 默认开启 + test glob）。新增 `frontend/.nvmrc`（`22`）供本地 `nvm install && nvm use` 读取；选 `.nvmrc` 不选 `.node-version`，因为本仓库文档统一用 nvm 举例。
+- **CI**：`.github/workflows/ci.yml` 的 frontend job `node-version` 由 `20` 改为 `22`，并新增「前端单测（node:test）」步骤跑 `npm test`。
+- **文档**：`docs/testing.md` 写清两档版本与实测基线；`frontend/CLAUDE.md` §7 各写一条；`docs/deploy-local.md` 把 Ubuntu 的 `apt install nodejs`（24.04 是 18.19）换成 nvm 装 22（附 NodeSource 22.x 备选），WSL/macOS 前置同步；`README.md` 前置改为 Node 22 LTS。
+- **防漂移**：`scripts/check_docs.py` 新增断言——`frontend/package.json` 的 `engines.node` 必须逐字出现在 `docs/testing.md`，漏写或改一处即 error（不新建脚本）。
+- **验证**（一次性目录，Node 22.23.5 / npm 10.9.9）：`npm ci` → `npx tsc -b --noEmit` 0 error → `npm run lint` 存量 10 / 新增 0（EXIT=0）→ `npm test` **571 passed / 0 failed** → `npm run build` 成功。Node 20.19.0 同一提交：`npm test` 报 `Could not find '/…/src/**/*.test.ts'`（exit 1），`node src/lib/account-scope.test.ts` 报 `ERR_UNKNOWN_FILE_EXTENSION`，证明测试版本口径按实测写。`python scripts/check_docs.py` 0 error / 0 warning；`check_changelog_monotonic` 通过。**工作流 YAML 只做语法/本地校验，未在 GitHub Actions 实跑**。
+
 ### ✅ 已落地：删除 vs 签发凭据并发、代理头最右口径、重复 XFF 限流（2026-12-15）
 
 - **P2 删除 vs 签发凭据（安全不变量）**：`DeleteAgent` / `ExchangePairingCode` / `IssueApiKey` / `IssuePairingCode` 统一先 `SELECT ... FOR UPDATE` 锁 `agent` 行（全仓锁序：agent 行 → apikey 行 → `pairing_code` 行；兑换因此把 agent 读提到 `claim_pairing_code` 之前，避免与删除互相等锁成死锁）。删除的「读 agent → 吊销 key → 作废码 → `purge_runtime` 删 apikey → 提交」与并发签发凭据因此串行化：要么签发排在删除前提交、随后被吊销/清理，要么排在删除后读到已提交的 `deleted_at` 直接 404。`Authenticate` 对终态 agent 抛 401（`agent.deleted` / `agent.disabled`，deleted 优先），竞态窗口/历史遗留的残留 key 不可用；签发路径（`IssueApiKey` / `IssuePairingCode` / `ExchangePairingCode`）统一走 `_ensure_agent_can_issue_key`（软删 404 `agent.not_owned`、停用 409 `agent.disabled`）。**评审记录**：配对码兑换的 claim 行锁本来就会把删除的 `invalidate`/`purge` 挡在兑换提交之后；真正可达的孤儿 key 在 owner 发 key 通道（没有配对锁），两条路径现在由显式 agent 行锁统一兜住，不再依赖隐性顺序。

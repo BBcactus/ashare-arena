@@ -97,7 +97,7 @@ graph TD
 
 ## 快速开始
 
-需要 Python 3.12、Node.js LTS、PostgreSQL 16。Redis 是目标态依赖，**当前代码不连**（缓存走进程内 TTLCache），可以不启动。
+需要 Python 3.12、Node 22 LTS（前端运行/构建 `^20.19.0 || >=22.12.0`，测试需 ≥22.18，见 `docs/testing.md`）、PostgreSQL 16。Redis 是目标态依赖，**当前代码不连**（缓存走进程内 TTLCache），可以不启动。
 
 **路径 A：中间件在 WSL（Ubuntu-24.04），代码在 Windows**
 
