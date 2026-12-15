@@ -805,3 +805,120 @@ async def test_admin_login_requires_csrf_header(api_client: AsyncClient) -> None
     )
     assert resp.status_code == 403
     assert resp.json()["data"]["code"] == "forbidden"
+
+
+@module_loop
+async def test_auth_throttle_cleanup_deletes_hundred_thousand_rows_in_batches() -> None:
+    """10 万行分批删完：批次数 = ceil(N/batch)，每批单独提交，不在一条事务里删光。
+
+    这是「无界 DELETE」的回归用例：旧实现一条 `DELETE` 删 10 万行，行锁持到事务
+    提交、undo 体积不可回收。新实现每批最多 `cleanup_batch_size` 行并 commit。
+    """
+    now = now_utc()
+    total = 100_000
+    batch_size = 4_000
+    # 保留期 5h：其它用例造的「2h 前」过期行不在 cutoff 之外，只有本用例的 10h 行会被删，
+    # 计数才稳定（清扫是全局的，不能只看 key 前缀）。
+    retention_hours = 5
+    row_age = timedelta(hours=10)
+    tag = _tag()
+    # 用 generate_series 一次灌 10 万行（比逐行 INSERT 快两个数量级）。
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "INSERT INTO auth_throttle "
+                "(key, failures, window_started_at, locked_until, updated_at) "
+                "SELECT :prefix || g, 0, :now, NULL, :updated "
+                "FROM generate_series(1, :total) AS g"
+            ),
+            {
+                "prefix": mix_key_prefix(tag),
+                "now": now - row_age,
+                "updated": now - row_age,
+                "total": total,
+            },
+        )
+
+    async with session_scope() as session:
+        result = await SqlAuthThrottle(
+            session,
+            retention_hours=retention_hours,
+            cleanup_interval_seconds=0,
+            cleanup_batch_size=batch_size,
+        ).cleanup_expired(now=now)
+
+    assert result.deleted == total
+    # 恰好 100000/4000 = 25 批：每批满额删完后，第 26 次探测到 0 行即停（空批不计入）。
+    assert result.batches == total // batch_size
+
+    async with session_scope() as session:
+        left = (
+            await session.execute(
+                text("SELECT count(*) FROM auth_throttle WHERE key LIKE :p"),
+                {"p": mix_key_prefix(tag) + "%"},
+            )
+        ).scalar_one()
+    assert left == 0
+
+
+def mix_key_prefix(tag: str) -> str:
+    """测试用 key 前缀；带唯一 tag，避免与其它用例/并发清扫互相踩。"""
+    return f"test:bulk:{tag}:"
+
+
+@module_loop
+async def test_auth_throttle_cleanup_commits_once_per_batch() -> None:
+    """每批单独提交：提交次数 == 批次数（无界 DELETE 只有 1 次提交 → 红）。
+
+    这条比「看行锁」更稳：行锁是否短暂依赖时序，提交次数是确定性的。
+    每批一次 `commit()` 就是「行锁只持到该批结束」的直接证据（PG 的行锁随事务提交释放）。
+    """
+    now = now_utc()
+    tag = _tag()
+    prefix = mix_key_prefix(tag)
+    total = 3_000
+    batch_size = 1_000
+    retention_hours = 5
+    row_age = timedelta(hours=10)
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "INSERT INTO auth_throttle "
+                "(key, failures, window_started_at, locked_until, updated_at) "
+                "SELECT :prefix || g, 0, :now, NULL, :updated "
+                "FROM generate_series(1, :total) AS g"
+            ),
+            {
+                "prefix": prefix,
+                "now": now - row_age,
+                "updated": now - row_age,
+                "total": total,
+            },
+        )
+
+    commits = 0
+    async with session_scope() as session:
+        throttle = SqlAuthThrottle(
+            session,
+            retention_hours=retention_hours,
+            cleanup_interval_seconds=0,
+            cleanup_batch_size=batch_size,
+        )
+        original_commit = session.commit
+
+        async def counting_commit() -> None:
+            nonlocal commits
+            commits += 1
+            await original_commit()
+
+        session.commit = counting_commit  # type: ignore[method-assign]
+        result = await throttle.cleanup_expired(now=now)
+
+    assert result.deleted == total
+    assert result.batches == total // batch_size
+    # 每次提交对应一批：`commits == batches + 1`，末尾那个 1 是 `session_scope` 退出时的提交。
+    # 无界 DELETE 下 batches 会掉到 1（10 万行用例断言的是这一点），而这里一并对齐。
+    assert commits == result.batches + 1, (
+        f"提交次数 {commits} != 批次数 {result.batches} + 1："
+        "每批必须单独提交，否则行锁持到整条事务结束"
+    )

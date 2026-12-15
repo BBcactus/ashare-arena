@@ -142,6 +142,7 @@ def _auth_throttle(session: AsyncSession) -> SqlAuthThrottle:
         session,
         retention_hours=settings.auth_throttle_retention_hours,
         cleanup_interval_seconds=settings.auth_throttle_cleanup_interval_seconds,
+        cleanup_batch_size=settings.auth_throttle_cleanup_batch_size,
     )
 
 

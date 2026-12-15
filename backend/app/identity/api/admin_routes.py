@@ -149,6 +149,7 @@ async def login(body: LoginBody, request: Request, response: Response):
                     cleanup_interval_seconds=(
                         settings.auth_throttle_cleanup_interval_seconds
                     ),
+                    cleanup_batch_size=settings.auth_throttle_cleanup_batch_size,
                 ),
             ).execute(
                 username=body.username,

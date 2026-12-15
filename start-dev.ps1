@@ -128,14 +128,20 @@ if (-not (Test-Path $py)) {
 Push-Location (Join-Path $root "backend")
 try {
     & $py -m alembic -c alembic.ini upgrade head
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "数据库迁移失败（alembic 退出码 $LASTEXITCODE），已停止启动。修好迁移或连接串再重试。"
-        exit 1
-    }
+    $migrateRc = $LASTEXITCODE
 } finally {
     Pop-Location
 }
-Write-Host "      迁移 OK（已是最新或已升级到 head）" -ForegroundColor Green
+# 退出码 3 = 另一路 `alembic upgrade` 正持迁移锁（backend/alembic/env.py 的
+# 单点 advisory lock，同库互斥）。此时跳过迁移继续启动：库已被/正被那一路升级。
+if ($migrateRc -eq 3) {
+    Write-Warning "另一路 alembic 迁移正持锁（退出码 3），跳过本次自动迁移继续启动。迟迟拿不到锁时先确认没有卡住的迁移进程；见 docs/deployment.md 四「迁移与回滚」。"
+} elseif ($migrateRc -ne 0) {
+    Write-Warning "数据库迁移失败（alembic 退出码 $migrateRc），已停止启动。修好迁移或连接串再重试。"
+    exit 1
+} else {
+    Write-Host "      迁移 OK（已是最新或已升级到 head）" -ForegroundColor Green
+}
 
 # 3. 前端依赖
 # 与 `npm run dev` 的 predev 共用同一份检查（frontend\scripts\ensure-deps.mjs）：

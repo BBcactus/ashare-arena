@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：迁移安全收口——单点迁移锁 / 分批清扫 / 回滚·PITR runbook（2026-12-15）
+
+- **范围**：`backend/alembic/env.py`（迁移锁 + `lock_timeout`）、`backend/app/identity/infrastructure/throttle.py`（`cleanup_expired` 有界分批 + `ctid` 定向删）、`backend/app/core/config.py` 与 `backend/.env.example`（`AUTH_THROTTLE_CLEANUP_BATCH_SIZE` / `ALEMBIC_LOCK_TIMEOUT_MS` / `ALEMBIC_LOCK_WAIT_MS`）、identity 四个构造 `SqlAuthThrottle` 的路由各 +1 行（传批大小，**非误改**）、`start-dev.sh` / `start-dev.ps1`（退出码 3 跳过）、`docs/deployment.md` §四·补（runbook）、`docs/data-model.md`（清扫口径）、测试两处。**不改业务语义、不改任何已合并迁移**。
+- **修前事实（审计实测，本次复现）**：同一张库上 4 路并发 `alembic upgrade head` → **3 路 `UniqueViolationError: duplicate key ... (alembic_version, 2200)`**（并发建版本表/表）；迁移 DDL 没有 `lock_timeout`，一次 idle 事务即可把 `oms_order ADD COLUMN` 挂住；`cleanup_expired` 是一条无界 `DELETE`，行锁持到事务提交。
+- **迁移锁**（`MigrationLock`，四条实测约束写进代码注释）：独立 asyncpg 连接上取**会话级** `pg_advisory_lock`；键按 `current_database()` 分域（advisory lock 是集群级的，固定键会让同实例的其它库互相阻塞）；等待用 `pg_try_advisory_lock` + 0.5s 轮询（阻塞版会让等待者停在未结束事务里，把 `20261264_execution_chain` 的 `CREATE INDEX CONCURRENTLY` 拖成僵持）；等满 `ALEMBIC_LOCK_WAIT_MS`（默认 30s）打印 `pg_locks`/`pg_stat_activity` 持有者并以 **退出码 3** 快速失败。拿到锁后 `SET lock_timeout = ALEMBIC_LOCK_TIMEOUT_MS`（默认 5s）再迁移。复用调用方连接（`alembic_roundtrip_smoke`）走**同步**取锁路径——那里已在事件循环内，`asyncio.run` 会直接抛错。
+- **并发实测**（本机 PG 16.15，141 个迁移的真实链）：4 路并发同库 **4/4 成功、39s**，无 `UniqueViolation` / 死锁；对照（临时去掉取锁）**3/4 失败**；固定键不按库分域的版本在别的库迁移时全部等待超时——三组都记进 `docs/deployment.md`。
+- **`start-dev`**：`alembic` 退出码 3 → 打印「另一路迁移持锁」并**跳过**自动迁移继续启动；其它非 0 仍停止启动。`sh` 侧用 `|| rc=$?` 捕获（脚本开了 `set -e`，裸跑会直接退出）。
+- **`cleanup_expired` 分批**：每批 ≤ `AUTH_THROTTLE_CLEANUP_BATCH_SIZE`（默认 1000），**每批单独 `commit()`**，批间 `asyncio.sleep(0)` 让出事件循环，返回 `CleanupResult{deleted, batches}`。删除语句按 `ctid` 定向删：`key IN (SELECT key ... LIMIT n)` 的文本主键 semi-join 在 10 万行表上退化到 **单批 >76s 未完成**，换 `ctid` 后 **10 万行 / 100 批 / 1.31s**（本机实测）。调用方约定（会提交事务，只能在 `record_failure`/`consume` 开头调用）写进 docstring。
+- **runbook（`docs/deployment.md` §四·补，六节）**：①升级顺序（先 schema expand 再代码，兼容窗口 = 一个发布，删列/改类型拆到下一次）；②并发迁移与锁（含三组实测）；③回滚顺序（先回代码再降 schema）与降 schema 丢什么（`auth_throttle` 状态、`oms_order.replaced_by_order_id` 反向链接、`20261250_identity_uuid` 不可降级、回填数据不回滚），并写明 `upgrade head` **不是**单事务（`20261264` 的 `autocommit_block` 会提前提交）；④旧 revision 恢复；⑤备份与 PITR（`pg_dump -Fc` / `pg_restore` 命令、compose 的 WAL 归档 override 块与 `pg_stat_archiver` 校验、`pg_basebackup` + `recovery_target_time`、验收口径 = 业务表 md5 全等）；⑥大表迁移低峰窗口与 `lock_timeout` 建议值表。
+- **旧 revision 演练（真库）**：临时库升到 `20261290` → 手工加 `replaced_by_order_id` 列 + 把 `alembic_version` 写成 `20261291_order_replaced_by`，`alembic current` 复现 `Can't locate revision identified by '20261291_order_replaced_by'`；按 runbook 四步（改版本行 → `upgrade 20261291_auth_throttle` → `stamp 20261292_order_replaced_by` → 复核单头）恢复到 head，`alembic check` → No new upgrade operations。
+- **用例**：新增 `tests/test_migration_locking.py`（两路并发全成功且无 `UniqueViolation`、升级后锁已释放、锁键必须按库名分域、迁移文件不新增 `import app.*`）；`tests/test_auth_rate_limit.py` 新增「10 万行 25 批删完」「每批一次提交」两条（保留期窗口与其它用例隔离，避免清扫全局计数串味）。
+- **红→绿**：临时去掉取锁 → 并发用例红（`UniqueViolation`）；恢复无界 `DELETE` → 批次数/提交次数用例红；还原后全绿。
+- **门禁**：（见交付记录）
+- **未做 / 残余**：`start-dev.ps1` 只做静态检查（本机无 PowerShell），`start-dev.sh` 未端到端跑（改的是失败分支）；`20261264_execution_chain` 的 `autocommit_block` 期间会话锁会短暂释放（`CREATE INDEX CONCURRENTLY` 不能进事务），已在 runbook 说明；备份/PITR 的 compose override 只给块不默认启用。
 ### ✅ 已落地：生产硬化第二轮复评——对外地址 http 兜底 + XFF 可信跳解析（2026-12-15）
 
 - **范围**：`backend/app/shared/kernel/proxy_trust.py`（严格 CIDR 解析、`forwarded_chain_client` / `forwarded_proto_for_client`、`only_default_loopback`）、`app/shared/audit/context.py`（审计与限流共用同一 IP 解析）、`app/core/middleware.py`（XFP 与 XFF 按下标对齐）、`app/shared/kernel/base_url.py`（对外地址 http 运行期 400）、`app/core/auth_config.py`（allowlist-only + 默认回环代理拒绝启动）、`identity/api/admin_routes.py` / `identity/application/admin_auth.py` 注释；文档 `.env.example` / `deployment.md` / `security.md` / `observability.md` / `admin-console.md` / `api-reference.md` / `deploy/nginx.conf`。
