@@ -1251,7 +1251,10 @@ app.add_middleware(McpPathMiddleware)
 # 请求体上限必须在 CORS **之前** add（越晚 add 越外层）：让 CORS 包住它，
 # 413 也带 CORS 头；同时它仍早于路由/依赖解析，匿名请求读不到 body。
 app.add_middleware(
-    RequestBodyLimitMiddleware, max_body_bytes=settings.max_request_body_bytes
+    RequestBodyLimitMiddleware,
+    max_body_bytes=settings.max_request_body_bytes,
+    max_body_frames=settings.max_request_body_frames,
+    max_body_seconds=settings.max_request_body_seconds,
 )
 app.add_middleware(
     CORSMiddleware,

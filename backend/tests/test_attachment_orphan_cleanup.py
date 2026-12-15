@@ -23,9 +23,13 @@ class FakeRepo:
         self._referenced = referenced
         self.audit: dict | None = None
         self.committed = False
+        self.locked: list[str] = []
 
     async def referenced_storage_keys(self) -> set[str]:
         return set(self._referenced)
+
+    async def lock_storage_keys(self, keys: list[str]) -> None:
+        self.locked.append(list(keys))
 
     async def record_audit(self, *, action: str, detail: dict) -> None:
         self.audit = {"action": action, "detail": detail}
@@ -124,3 +128,60 @@ async def test_retention_cutoff_is_hours_not_days(tmp_path) -> None:
 
 TIME_23H_AGO = time.time() - timedelta(hours=23).total_seconds()
 TIME_25H_AGO = time.time() - timedelta(hours=25).total_seconds()
+
+async def test_exactly_at_cutoff_is_not_expired(tmp_path) -> None:
+    """边界：mtime 正好等于 cutoff 不算超期（判定是严格小于），不删。"""
+    from app.agent.domain.attachment_cleanup import StoredAttachmentFile
+
+    now = datetime(2026, 12, 15, 4, 25, tzinfo=UTC)
+    cutoff = now - timedelta(hours=24)
+    key = f"7/{'d' * 32}.png"
+    removed: list[str] = []
+
+    class FakeStore:
+        def iter_files(self) -> list[StoredAttachmentFile]:
+            return [StoredAttachmentFile(storage_key=key, modified_at=cutoff)]
+
+        def remove(self, storage_key: str) -> bool:
+            removed.append(storage_key)
+            return True
+
+    result = await PurgeOrphanAttachments(
+        FakeStore(), FakeRepo(set()), retention_hours=24, dry_run=False
+    ).execute(now=now)
+
+    assert result.fact["expired"] == 0
+    assert result.fact["deleted"] == 0
+    assert removed == []
+
+
+async def test_cleanup_rechecks_references_after_locking(tmp_path) -> None:
+    """竞态：候选快照时未引用、拿锁后消息事务已提交 → 复查命中，不删。
+
+    发消息侧在「校验存在 → 写引用 → commit」持同一组 advisory lock；清理侧必须先
+    拿锁再复查引用，否则会删掉刚被引用、尚未提交的附件。
+    """
+    store = AttachmentStore(root=tmp_path)
+    item = store.save(scope="7", filename="race.png", mime="image/png", data=b"x")
+    os.utime(store.path(item["storage_key"]), (OLD, OLD))
+
+    class RacingRepo(FakeRepo):
+        def __init__(self) -> None:
+            super().__init__(set())
+            self.snapshots = 0
+
+        async def referenced_storage_keys(self) -> set[str]:
+            self.snapshots += 1
+            # 第一次（无锁快照）没看到；拿锁后的第二次看到新提交的引用
+            return set() if self.snapshots == 1 else {item["storage_key"]}
+
+    repo = RacingRepo()
+    result = await PurgeOrphanAttachments(
+        store, repo, retention_hours=24, dry_run=False
+    ).execute(now=NOW)
+
+    assert repo.locked == [[item["storage_key"]]]  # 删除前确实拿了锁
+    assert repo.snapshots == 2  # 锁内复查过引用
+    assert store.exists(item["storage_key"]) is True
+    assert result.fact["would_delete"] == 1
+    assert result.fact["deleted"] == 0  # 复查命中 → 没删

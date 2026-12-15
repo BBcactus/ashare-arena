@@ -65,8 +65,19 @@ class PurgeOrphanAttachments:
             would_delete=len(orphans),
         )
         if not self._dry_run:
+            # 与发消息侧（`lock_upload_keys`）用同一组 key 锁互斥：先按排序拿锁，
+            # 再在本事务内复查引用（READ COMMITTED 能看到拿锁前刚提交的引用行）。
+            # 这样「消息刚插入、还没 commit」的窗口不会被删：发消息侧持锁到 commit，
+            # 清理等锁后复查命中；反过来清理先删，发消息侧的 exists() 会看不到文件，
+            # 返回「附件已过期」而不写悬空引用。
+            await self._repo.lock_storage_keys(
+                sorted({item.storage_key for item in orphans})
+            )
+            referenced = await self._repo.referenced_storage_keys()
             deleted = 0
             for item in orphans:
+                if item.storage_key in referenced:
+                    continue
                 if self._store.remove(item.storage_key):
                     deleted += 1
             report = OrphanCleanupReport(

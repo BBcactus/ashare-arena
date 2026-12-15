@@ -13,7 +13,12 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID
 
-from app.agent.application.attachments import AttachmentStore, chat_scope, validate_uploads
+from app.agent.application.attachments import (
+    AttachmentStore,
+    chat_scope,
+    lock_upload_keys,
+    validate_uploads,
+)
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.domain.models import (
     MAX_CHAT_CHARS,
@@ -225,6 +230,8 @@ class SendDirective:
         # 正文先过不可见字符检查再落附件：校验失败不留半条消息，也不留孤儿文件
         if text:
             ensure_plain_text(text, field="指令")
+        # 先锁附件 key 再校验存在性：与孤儿清理互斥，直到调用方 commit（见 lock_upload_keys）
+        await lock_upload_keys(self.repo, attachments)
         # 先校验附件再落消息：校验失败不留半条消息
         files = validate_uploads(
             scope=chat_scope(agent_id), uploads=list(attachments or []), store=self.store

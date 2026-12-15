@@ -13,7 +13,12 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from app.agent.application.attachments import AttachmentStore, room_scope, validate_uploads
+from app.agent.application.attachments import (
+    AttachmentStore,
+    lock_upload_keys,
+    room_scope,
+    validate_uploads,
+)
 from app.agent.application.chat import checked_origin
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.domain.models import (
@@ -814,6 +819,8 @@ class SendRoomMessage:
                 await self.repo.get_message(room_id=room_id, message_id=message.id)
             ) or message
         if attachments:
+            # 先锁附件 key 再校验存在性：与孤儿清理互斥，直到调用方 commit（见 lock_upload_keys）
+            await lock_upload_keys(self.repo, attachments)
             files = await self.repo.add_attachments(
                 message_id=message.id,
                 items=validate_uploads(

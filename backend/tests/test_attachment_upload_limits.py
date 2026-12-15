@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -198,3 +199,75 @@ async def test_room_upload_accepts_normal_file(monkeypatch, tmp_path) -> None:
     assert item["size_bytes"] == 4
     assert item["storage_key"].startswith("3/")
     assert file.reads == [LIMIT + 1]
+
+async def test_room_upload_releases_db_session_while_reading_body(
+    monkeypatch, tmp_path
+) -> None:
+    """慢上传不能占着 DB 会话：读 multipart 必须发生在 session_scope 之外。
+
+    评审 P2-1：原实现把 `read_single_upload` 放在 `async with session_scope()` 里，
+    30 个慢上传就能把连接池占满。这里用计数版 session_scope + 阻塞的 form 复现：
+    所有请求都卡在读 body 时，active 必须为 0（会话已退出），释放后各自落盘成功。
+    """
+    concurrency = 5
+    active = 0
+    blocked = 0
+    all_blocked = asyncio.Event()
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def counting_session():
+        nonlocal active
+        active += 1
+        try:
+            yield object()
+        finally:
+            active -= 1
+
+    class GetRoom:
+        def __init__(self, repo) -> None:
+            pass
+
+        async def execute(self, *, room_id: int, owner_user_id: int) -> None:
+            pass
+
+    class SlowForm(FakeForm):
+        pass
+
+    class SlowRequest:
+        async def form(
+            self,
+            *,
+            max_files: int = 1000,
+            max_fields: int = 1000,
+            max_part_size: int = 1024 * 1024,
+        ) -> FakeForm:
+            nonlocal blocked
+            assert max_files == 1 and max_fields == 0
+            blocked += 1
+            if blocked == concurrency:
+                all_blocked.set()
+            await release.wait()
+            return SlowForm(FakeUpload(size=4, total=4))
+
+    monkeypatch.setattr(rooms_routes, "session_scope", counting_session)
+    monkeypatch.setattr(rooms_routes, "SqlRoomRepository", lambda session: session)
+    monkeypatch.setattr(rooms_routes, "GetRoom", GetRoom)
+    monkeypatch.setattr(
+        rooms_routes, "AttachmentStore", lambda: AttachmentStore(root=tmp_path)
+    )
+
+    tasks = [
+        asyncio.create_task(
+            rooms_routes.upload_room_attachment(room_id, _room_user(), SlowRequest())
+        )
+        for room_id in range(1, concurrency + 1)
+    ]
+    await asyncio.wait_for(all_blocked.wait(), timeout=2)
+
+    assert active == 0, "读 multipart 时仍占着 DB 会话（慢上传会耗尽连接池）"
+
+    release.set()
+    results = await asyncio.gather(*tasks)
+    assert active == 0
+    assert [item["data"]["fact"]["size_bytes"] for item in results] == [4] * concurrency

@@ -77,6 +77,7 @@ from app.shared.events.domain.models import RunState
 from app.shared.events.domain.turn_batch import turn_batch_for_wake
 from app.shared.events.infrastructure.models import Event as WakeEventRow
 from app.shared.events.infrastructure.models import RunRecord, WakeQueue
+from app.shared.infra.advisory import lock_attachment_keys
 from app.shared.infra.models import AuditLog as AuditLogRow
 from app.shared.kernel.time import now_utc
 
@@ -1240,6 +1241,10 @@ class SqlAgentRepository:
         return int(cursor)
 
     # -- chat attachments -------------------------------------------------
+
+    async def lock_storage_keys(self, keys: list[str]) -> None:
+        """发消息侧锁住附件 key 到本事务 commit，与孤儿清理互斥（`shared/infra/advisory.py`）。"""
+        await lock_attachment_keys(self.session, keys)
 
     async def add_chat_attachments(
         self, *, message_id: int, items: list[dict]

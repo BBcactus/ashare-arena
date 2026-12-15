@@ -23,6 +23,10 @@ class AttachmentCleanupPort(Protocol):
         """两张附件表里出现过的 `storage_key`（房间 + 单聊）。"""
         ...
 
+    async def lock_storage_keys(self, keys: list[str]) -> None:
+        """锁住这些 key 到本事务 commit（与发消息侧同一组 advisory lock，见 infra）。"""
+        ...
+
     async def record_audit(self, *, action: str, detail: dict[str, Any]) -> None:
         """append-only 审计（与其它清理任务同一口径）。"""
         ...

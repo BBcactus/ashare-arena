@@ -16,8 +16,9 @@ c. 同一请求多个 file part：明确错误码，第二个 part 的正文不�
 """
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from types import SimpleNamespace
 
 from starlette.formparsers import MultiPartParser
@@ -51,12 +52,12 @@ async def _call_asgi(
             return {"type": "http.request", "body": chunk, "more_body": bool(pending)}
         return {"type": "http.request", "body": b"", "more_body": False}
 
-    sent: list[dict] = []
+    status, body = await _collect(app, _scope(method, path, headers), receive)
+    return status, body, consumed
 
-    async def send(message: dict) -> None:
-        sent.append(message)
 
-    scope = {
+def _scope(method: str, path: str, headers: dict[str, str] | None = None) -> dict:
+    return {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
         "http_version": "1.1",
@@ -73,11 +74,20 @@ async def _call_asgi(
         "server": ("test", 80),
         "state": {},
     }
-    await app(scope, receive, send)
 
+
+async def _collect(
+    app, scope: dict, receive: Callable[[], object]
+) -> tuple[int, bytes]:
+    sent: list[dict] = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    await app(scope, receive, send)
     start = next(m for m in sent if m["type"] == "http.response.start")
     body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-    return int(start["status"]), body, consumed
+    return int(start["status"]), body
 
 
 def _app():
@@ -248,3 +258,68 @@ async def test_single_file_part_still_uploads(monkeypatch, tmp_path) -> None:
     assert item["name"] == "ok.png"
     assert item["size_bytes"] == 7
     assert AttachmentStore(root=tmp_path).exists(item["storage_key"])
+
+#: 与 `Settings.max_request_body_frames` 默认值一致。
+FRAME_LIMIT = 1000
+
+
+async def test_one_byte_chunked_frames_are_capped() -> None:
+    """1 字节 chunked 持续帧（总字节很小）不能靠帧数把单核打满。
+
+    复现评审 P1：8 秒 1 字节帧烧 7.64 CPU 秒，而字节上限永远不触发。修复后按
+    `http.request` 帧数封顶——只消费到上限 + 1 帧就 413 断流，CPU 成本有界。
+    """
+    chunks = [b"x"] * (FRAME_LIMIT + 50)  # 1050 个 1 字节帧，总字节 1050
+    status, body, consumed = await _call_asgi(
+        _app(),
+        method="POST",
+        path="/api/v1/rooms/1/messages",
+        headers={"host": "test", "content-type": "application/json"},
+        chunks=chunks,
+    )
+
+    assert status == 413
+    assert _code(body) == "request.body_too_many_frames"
+    assert len(consumed) <= FRAME_LIMIT + 1  # 到上限立即断，不把整条连接读完
+    assert sum(consumed) <= FRAME_LIMIT + 1  # 字节始终很小 → 咬的是帧数闸门
+
+
+async def test_slow_drip_body_hits_wall_clock_budget() -> None:
+    """读 body 的墙钟预算：1 字节后客户端挂住，预算到点 408 断流（不无限等）。"""
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    receives: list[int] = []
+
+    async def reader_app(scope, receive, send) -> None:
+        while True:
+            message = await receive()
+            if message["type"] != "http.request" or not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def slow_receive() -> dict:
+        receives.append(1)
+        if len(receives) == 1:
+            return {"type": "http.request", "body": b"x", "more_body": True}
+        await asyncio.sleep(3600)  # 挂住：等不到下一帧
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    wrapped = RequestBodyLimitMiddleware(
+        reader_app,
+        max_body_bytes=LIMIT,
+        max_body_frames=FRAME_LIMIT,
+        max_body_seconds=0.05,
+    )
+    status, body = await asyncio.wait_for(
+        _collect(
+            wrapped,
+            _scope("POST", "/api/v1/rooms/1/messages", {"host": "test"}),
+            slow_receive,
+        ),
+        timeout=5,
+    )
+
+    assert status == 408
+    assert _code(body) == "request.body_timeout"
+    assert len(receives) <= 2  # 第一次拿到 1 字节，第二次等预算到点被取消

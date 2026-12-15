@@ -389,14 +389,16 @@ async def upload_room_attachment(
         await GetRoom(SqlRoomRepository(session)).execute(
             room_id=room_id, owner_user_id=user.user.id
         )
-        upload = await read_single_upload(request)
-        store = AttachmentStore()
-        item = store.save(
-            scope=room_scope(room_id),
-            filename=upload.filename,
-            mime=upload.content_type,
-            data=upload.data,
-        )
+    # 权限校验的短会话先关掉，再读 multipart：慢上传期间不能占着 DB 连接
+    # （评审 P1：30 个并发慢上传曾把 pool 占满，pg_stat_activity 显示 idle in transaction）。
+    upload = await read_single_upload(request)
+    store = AttachmentStore()
+    item = store.save(
+        scope=room_scope(room_id),
+        filename=upload.filename,
+        mime=upload.content_type,
+        data=upload.data,
+    )
     return ok(
         fact=item,
         evidence=f"附件已落盘（{len(upload.data)} 字节），发消息时带 storage_key 关联",
@@ -422,9 +424,9 @@ async def download_room_attachment(attachment_id: int, user: UserDep):
             room_id=message.room_id, owner_user_id=user.user.id
         )
         store = AttachmentStore()
-        if not store.exists(item.storage_key):
+        path = store.locate(item.storage_key)
+        if path is None:
             raise NotFound("附件已清理", code="room.attachment_not_found")
-        path = store.path(item.storage_key)
     return FileResponse(
         path,
         media_type=item.mime,

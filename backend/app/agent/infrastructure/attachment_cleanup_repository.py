@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.infrastructure.models import ChatRoomAttachment, DmAttachment
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
+from app.shared.infra.advisory import lock_attachment_keys
 
 
 class SqlAttachmentCleanupRepository:
@@ -29,6 +30,10 @@ class SqlAttachmentCleanupRepository:
             await self._session.execute(select(DmAttachment.storage_key))
         ).scalars()
         return set(room_keys) | set(dm_keys)
+
+    async def lock_storage_keys(self, keys: list[str]) -> None:
+        """与发消息侧同一组 advisory lock（排序获取，持有到本事务 commit）。"""
+        await lock_attachment_keys(self._session, keys)
 
     async def record_audit(self, *, action: str, detail: dict[str, Any]) -> None:
         await audit_record(

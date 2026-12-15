@@ -953,8 +953,8 @@ async def download_chat_attachment(attachment_id: int, identity: ReadAgentIdenti
         message = await repo.get_chat_message(message_id=item.message_id)
         if message is None or message.agent_id != identity.agent.id:
             raise NotFound("附件不存在", code="attachment.not_found")
-    path = AttachmentStore().path(item.storage_key)
-    if not path.is_file():
+    path = AttachmentStore().locate(item.storage_key)
+    if path is None:
         raise NotFound("附件文件已丢失", code="attachment.not_found")
     return FileResponse(
         path,

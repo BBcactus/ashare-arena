@@ -99,14 +99,23 @@ class Settings(BaseSettings):
     # 采集 / 缓存
     raw_store_dir: str = "data/raw"
     raw_store_enabled: bool = True
-    # 房间附件（本地盘；`{attachment_dir}/{room_id}/{uuid}{ext}`）
+    # 房间附件（本地盘；`{attachment_dir}/{namespace}/{room_id}/{uuid}{ext}`）
     attachment_dir: str = "var/attachments"
+    # 附件目录的环境命名空间（子目录名）：留空 = 取当前库名（`DATABASE_URL` 末段）。
+    # 共享 `ATTACHMENT_DIR` 时，清理任务只扫自己的 namespace，不会用本库的引用集合
+    # 删掉别的环境（dev/测试/生产）的文件；显式值会做 `[A-Za-z0-9_.-]` 白名单清洗。
+    attachment_dir_namespace: str = ""
     # 全局请求体上限（字节，ASGI 中间件在解析 body 之前生效；<=0 关闭）。
     # 最大合法请求是「单个 10MiB 附件」：multipart 的 boundary/头部只有几百字节，
     # 12MiB 给正常上传留约 2MiB 余量，同时把匿名请求能触发的解析/落临时盘成本封顶。
-    # **反向代理（nginx `client_max_body_size`）必须 >= 这个值**，否则合法上传会先被
-    # 边缘 413；nginx 用 12m（= 12MiB）与默认值对齐，见 docs/deployment.md。
+    # **反向代理（nginx `client_max_body_size`）必须严格大于这个值**：nginx 的 m 是
+    # 1024²，`12m` 恰好等于 12MiB，会让应用层的 JSON 413 被边缘 HTML 413 遮蔽；
+    # 部署样例用 `13m`，见 docs/deployment.md。
     max_request_body_bytes: int = 12 * 1024 * 1024
+    # 单请求体读取的成本上限（与字节上限同时生效）：帧数上限封住「1 字节 chunked
+    # 持续帧」的 CPU 放大；墙钟预算封住 slow-drip（读 body 超过 N 秒 → 408 断流）。
+    max_request_body_frames: int = 1000
+    max_request_body_seconds: float = 30.0
     # 孤儿附件清理：上传后超过 N 小时仍未挂到消息上的落盘文件。
     # `ATTACHMENT_ORPHAN_CLEANUP_DRY_RUN` 默认 true：只统计并写审计，不删文件；
     # 首次部署把计数交给 owner 看过再关（与 agent 上下文清理同一口径）。

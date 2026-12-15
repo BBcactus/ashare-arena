@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
@@ -125,26 +125,83 @@ def safe_ext(filename: str) -> str:
     return f".{suffix.lower()}" if _EXT_RE.match(suffix or "") else ""
 
 
+_NAMESPACE_SAFE = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def _safe_namespace(value: str) -> str:
+    """命名空间只允许安全字符：`../x` / 空格 / 斜杠一律清洗，不造路径穿越。"""
+    return _NAMESPACE_SAFE.sub("_", (value or "").strip()).strip("._-")
+
+
+def resolve_attachment_namespace(settings_obj=settings) -> str:
+    """附件目录的环境命名空间：显式 `ATTACHMENT_DIR_NAMESPACE`，否则取库名。
+
+    清理任务只扫本 namespace，因此同目录被 dev/测试/生产共享时不会用本库的引用
+    集合删掉别的环境的文件；库名天然对应「引用集合属于哪个库」。库名为空时回落
+    `default`。
+    """
+    explicit = _safe_namespace(settings_obj.attachment_dir_namespace)
+    if explicit:
+        return explicit
+    db_name = settings_obj.database_url.rsplit("/", 1)[-1].split("?", 1)[0]
+    return _safe_namespace(db_name) or "default"
+
+
 @dataclass
 class AttachmentStore:
-    """本地盘存储：`{root}/{room_id}/{uuid}{ext}`。卷迁移时换实现即可（应用层只认 key）。"""
+    """本地盘存储：`{root}/{scope}/{uuid}{ext}`（root 已含 namespace）。
+
+    显式传 `root`（单测/迁移脚本）时直接用该目录、不再套 namespace；生产用
+    `AttachmentStore()` 时 root = `{ATTACHMENT_DIR}/{namespace}`。
+    `legacy_root` 是加 namespace 之前的旧目录：`locate()/exists()/read()` 会回落到
+    旧路径，改造前落盘的文件仍能下载；清理只扫新 root，不碰旧目录与别的 namespace。
+    """
 
     root: Path | None = None
+    namespace: str | None = None
+    _legacy_root: Path | None = field(init=False, default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.root is None:
-            self.root = Path(settings.attachment_dir)
-        self.root = Path(self.root).resolve()
+            base = Path(settings.attachment_dir)
+            ns = self.namespace if self.namespace is not None else resolve_attachment_namespace()
+            self.root = base / ns if ns else base
+            self._legacy_root = base
+        else:
+            self.root = Path(self.root)
+            self._legacy_root = self.root
+        self.root = self.root.resolve()
+        self._legacy_root = self._legacy_root.resolve()
 
-    def path(self, storage_key: str) -> Path:
-        """把 key 还原成盘上路径；形状不对或越界一律当不存在。"""
+    @property
+    def legacy_root(self) -> Path:
+        assert self._legacy_root is not None
+        return self._legacy_root
+
+    def _target(self, root: Path, storage_key: str) -> Path:
         match = STORAGE_KEY_RE.fullmatch(storage_key or "")
         if match is None:
             raise InvalidArgument("附件标识不合法")
-        target = (self.root / match.group(1) / f"{match.group(2)}{match.group(3) or ''}").resolve()
-        if not str(target).startswith(str(self.root)):
+        target = (root / match.group(1) / f"{match.group(2)}{match.group(3) or ''}").resolve()
+        if not str(target).startswith(str(root)):
             raise InvalidArgument("附件标识不合法")
         return target
+
+    def path(self, storage_key: str) -> Path:
+        """把 key 还原成盘上路径（本 namespace）；形状不对或越界一律当不存在。"""
+        assert self.root is not None  # `__post_init__` 已解析
+        return self._target(self.root, storage_key)
+
+    def locate(self, storage_key: str) -> Path | None:
+        """先找本 namespace，再回落旧布局；都没有返回 None（下载据此 404）。"""
+        current = self.path(storage_key)
+        if current.is_file():
+            return current
+        if self.legacy_root != self.root:
+            legacy = self._target(self.legacy_root, storage_key)
+            if legacy.is_file():
+                return legacy
+        return None
 
     def save(self, *, scope: str, filename: str, mime: str, data: bytes) -> dict:
         mime = (mime or "").split(";")[0].strip() or "application/octet-stream"
@@ -166,12 +223,15 @@ class AttachmentStore:
 
     def exists(self, storage_key: str) -> bool:
         try:
-            return self.path(storage_key).is_file()
+            return self.locate(storage_key) is not None
         except InvalidArgument:
             return False
 
     def read(self, storage_key: str) -> bytes:
-        return self.path(storage_key).read_bytes()
+        found = self.locate(storage_key)
+        if found is not None:
+            return found.read_bytes()
+        return self.path(storage_key).read_bytes()  # 触发 FileNotFoundError（带路径）
 
     def iter_files(self) -> list[StoredAttachmentFile]:
         """附件目录里形状合法的落盘文件（孤儿清理用；其它文件一律不归清理管）。"""
@@ -203,6 +263,25 @@ class AttachmentStore:
         except FileNotFoundError:
             return False
         return True
+
+
+async def lock_upload_keys(repo: object, uploads: list[dict] | None) -> None:
+    """发消息前锁住附件 key，直到本事务 commit（防清理任务删掉刚引用的文件）。
+
+    清理侧在「复查引用 → 删文件 → commit」持有同一组锁（`shared/infra/advisory.py`），
+    两边都按 key 排序；先拿锁的一方决定结果：发消息先 → 清理复查能看到引用；
+    清理先 → 发消息的 `exists()` 看不到文件 → 422「附件已过期」，不会写悬空引用。
+    内存仓储（单测 fake）没有跨进程清理竞态，跳过。
+    """
+    keys = sorted(
+        {str(item.get("storage_key") or "") for item in (uploads or [])} - {""}
+    )
+    if not keys:
+        return
+    lock = getattr(repo, "lock_storage_keys", None)
+    if lock is None:
+        return
+    await lock(keys)
 
 
 def validate_uploads(*, scope: str, uploads: list[dict], store: AttachmentStore) -> list[dict]:
