@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from collections.abc import Iterator
@@ -376,10 +377,16 @@ _SENSITIVE_KEY_PARTS: tuple[str, ...] = (
 
 #: 敏感值判据（键名是良性的、凭证在值里）：字符串标量命中就整条不输出。
 #: 前导用 `(?<![A-Za-z0-9])` 而不是 `\b`：`_` 在 `\b` 里算词字符，`x_token=…` 会漏。
+#: 覆盖 Bearer/Authorization/token=/api_key=/secret= 之外，还补 password= / accessToken=
+#: 这类驼峰写法，以及 `scheme://user:pass@host` 形式的 DSN 内嵌口令。
 _VALUE_SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
-    r"(bearer\s+\S+|authorization\s*:|token\s*=|api[_-]?key\s*[=:]|secret\s*[=:])"
+    r"(bearer\s+\S+|authorization\s*:|token\s*=|api[_-]?key\s*[=:]|secret\s*[=:]|"
+    r"pass(?:word|wd)?\s*[=:]|pwd\s*[=:]|access\s*token\s*[=:]|refresh\s*token\s*[=:])"
+    r"|://[^/@\s]+:[^/@\s]+@"
 )
+#: DSN 形态先行：上面 `pass…=` 分支会把 `://user:pass@host` 里的 `pass@` 当口令键之外
+#: 的普通串，交给下一条 DSN 分支兜住；独立测这两类形态即可。
 
 #: 哨兵：该值（或该条目）必须整条丢弃。
 _REDACTED = object()
@@ -395,7 +402,12 @@ def _is_container(value: Any) -> bool:
 
 
 def _sanitize_scalar(value: Any) -> Any:
-    """标量清洗：字符串（及转成字符串的非 JSON 原生类型）命中敏感值判据就丢弃。"""
+    """标量清洗：字符串（及转成字符串的非 JSON 原生类型）命中敏感值判据就丢弃。
+
+    非有限浮点（`nan`/`inf`）JSON 不允许，转成其字符串表示，保证 `json.dumps` 严格可解析。
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
     if value is None or isinstance(value, (bool, int, float)):
         return value
     text = value if isinstance(value, str) else str(value)
@@ -504,7 +516,11 @@ def _detail_pairs(detail: dict[str, Any]) -> list[tuple[str, Any]]:
 
 
 def _dump_detail(pairs: list[tuple[str, Any]]) -> str:
-    return json.dumps(dict(pairs), ensure_ascii=False, separators=(",", ":"))
+    # `allow_nan=False`：万一有漏网的非有限浮点，宁可走 `_gap` 的兜底降级旧文本，
+    # 也不能输出 `NaN`/`Infinity` 这种严格解析器不认的 JSON。
+    return json.dumps(
+        dict(pairs), ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
 
 
 def _render_detail(detail: dict[str, Any], budget: int) -> str:

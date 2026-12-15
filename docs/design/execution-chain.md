@@ -969,10 +969,14 @@ order_cancel_all(
 > - 敏感键：键名转小写去 `_`/`-` 后含 `token`/`password`/`passwd`/`pwd`/`secret`/`apikey`/`accesskey`/
 >   `privatekey`/`authorization`/`authorisation`/`cookie`/`credential`/`sessionid` 的**整条不输出**；
 > - 敏感值：字符串标量（含嵌套容器里的每个标量）命中
->   `(?i)(?<![A-Za-z0-9])(bearer\s+\S+|authorization\s*:|token\s*=|api[_-]?key\s*[=:]|secret\s*[=:])`
->   的**整条不输出**（顶层条目整个丢弃；嵌套 dict 丢该键、list 丢该元素；容器里的条目全被丢掉时
->   该容器本身也不输出）。前导用 `(?<![A-Za-z0-9])` 而不是 `\b`：`_` 在 `\b` 里算词字符，`x_token=…` 会漏。
->   键名是良性的、凭证在值里的情况（`debug: "Bearer …"`、`echo: "Authorization: …"`、`message: "token=…"`）靠这条挡住。
+>   `(?i)(?<![A-Za-z0-9])(bearer\s+\S+|authorization\s*:|token\s*=|api[_-]?key\s*[=:]|secret\s*[=:]|pass(?:word|wd)?\s*[=:]|pwd\s*[=:]|access\s*token\s*[=:]|refresh\s*token\s*[=:])`
+>   或 DSN 内嵌口令 `://[^/@\s]+:[^/@\s]+@` 的**整条不输出**（顶层条目整个丢弃；嵌套 dict 丢该键、
+>   list 丢该元素；容器里的条目全被丢掉时该容器本身也不输出）。前导用 `(?<![A-Za-z0-9])` 而不是
+>   `\b`：`_` 在 `\b` 里算词字符，`x_token=…` 会漏；驼峰 `accessToken`/`refreshToken` 由
+>   `access\s*token` 一类模式覆盖（大小写不敏感）。判据是**赋值/头部/D SN 形态**，普通自然语言
+>   （「token 是凭证名」）与不带口令的 URL 不误杀。
+> - **严格 JSON**：非有限浮点（`NaN`/`Infinity`/`-Infinity`，严格 JSON 非法）在清洗阶段转成字符串；
+>   `json.dumps(..., allow_nan=False)` 再兜一层，万一漏网就走 `_gap` 的兜底降级旧文本。
 > - 不回显请求体/用户输入；不把 REST 之外的任何东西塞进 detail。
 >
 > **遍历与深度**：清洗是**迭代**遍历（显式栈，不递归）。容器嵌套超过 `_MAX_DETAIL_DEPTH=20` 层或
@@ -984,9 +988,11 @@ order_cancel_all(
 > 只剩最高优先级一条且是字符串值时把字符串截短；是容器时整条放弃（不输出半截 JSON）。
 > 整条 gap 上界只在追加细节段时生效——**无 detail 时文本与旧版逐字一致**。
 >
-> **契约落点**：`docs/mcp-tools.md` §一 只留一行指针（那一节被切进技能包 `references/tools-index.md`，
-> 单文件预算 10240 字节，2026-12-15 实测 9983、余量 257 字节）；完整规则就是本节。
-> 用例 `backend/tests/test_mcp_error_detail.py`（31 条）。
+> **契约落点**：`docs/mcp-tools.md` §一 只留一行指针 + 截断解析规则（技能包 zip 不含
+> `design/execution-chain.md`，agent 看不到 design，所以「截断后去掉尾部 `…` 再 `json.loads`」
+> 必须内联；那一节被切进技能包 `references/tools-index.md`，单文件预算 10240 字节，
+> 2026-12-15 实测 10066、余量 174 字节）；完整规则就是本节。
+> 用例 `backend/tests/test_mcp_error_detail.py`（35 条）。
 >
 > 本节**其余部分未做**：统一的 `rejection` 对象（`price_band`/`counters`/`facts`/`resume`）、
 > `domain/price_band.py` 单一区间事实源、`oms_order_reject` 落库与 `order_query(kind=rejections)`

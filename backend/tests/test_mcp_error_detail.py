@@ -231,11 +231,15 @@ async def test_three_key_reverse_order_is_sorted(monkeypatch: pytest.MonkeyPatch
 async def test_priority_key_matching_is_case_insensitive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`Expected` 也算优先级键（键名匹配不区分大小写），输出保留原始拼写。"""
-    detail = {"zzz": 1, "Expected": "qty"}
+    """真正区分「归一化 vs 未归一化」的样本：先按小写判优先级，再按原始键名排序。
+
+    `Expected` 归一化后是 priority，`24h` 数字开头的键也按原始字符串参与次级升序；
+    未归一化实现会把 `Expected` 排到 `zzz` 之后，这里会红。
+    """
+    detail = {"zzz": 1, "24h": 2, "Expected": "qty"}
     gap = await _tool_gap(monkeypatch, _error_payload("invalid_argument", "参数不对", detail))
 
-    assert _detail_text(gap) == '{"Expected":"qty","zzz":1}'
+    assert _detail_text(gap) == '{"Expected":"qty","24h":2,"zzz":1}'
 
 
 async def test_detail_length_is_capped_with_ellipsis(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -381,6 +385,52 @@ async def test_api_key_and_secret_values_are_dropped(monkeypatch: pytest.MonkeyP
     assert _detail_json(gap) == {"ok": 1}
 
 
+async def test_password_and_camel_case_token_values_are_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """纵深防御：password/passwd/pwd、驼峰 accessToken/refreshToken 同样整条丢弃。"""
+    detail = {
+        "a": "password=hunter2",
+        "b": "passwd: hidden3",
+        "c": "pwd=short4",
+        "d": "accessToken=atk-123",
+        "e": "refreshToken: rtk-456",
+        "ok": 1,
+    }
+    gap = await _tool_gap(monkeypatch, _error_payload("invalid_argument", "参数不对", detail))
+
+    for secret in ("hunter2", "hidden3", "short4", "atk-123", "rtk-456"):
+        assert secret not in gap
+    assert _detail_json(gap) == {"ok": 1}
+
+
+async def test_dsn_embedded_password_value_is_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DSN 形态 `scheme://user:pass@host` 不管口令键叫什么，整条丢弃。"""
+    detail = {
+        "dsn": "postgresql://app_user:dsn-secret@db.internal:5432/prod",
+        "ok": 1,
+    }
+    gap = await _tool_gap(monkeypatch, _error_payload("invalid_argument", "参数不对", detail))
+
+    assert "dsn-secret" not in gap
+    assert _detail_json(gap) == {"ok": 1}
+
+
+async def test_value_filter_does_not_kill_plain_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """不误杀：普通自然语言/URL/说明文字里没有凭证赋值形态就正常输出。"""
+    detail = {
+        "reason": "下单前先核对 available_cash；减 qty 或等卖出资金到账",
+        "url": "https://docs.example.com/api/order?id=7",
+        "hint": "token 是给 agent 用的凭证名，不要打印它的值",
+        "ok": 1,
+    }
+    gap = await _tool_gap(monkeypatch, _error_payload("invalid_argument", "参数不对", detail))
+
+    assert _detail_json(gap) == detail
+
+
 async def test_sensitive_values_in_nested_containers_are_dropped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -402,6 +452,16 @@ async def test_sensitive_values_in_nested_containers_are_dropped(
         "pair": ["fine"],
         "ok": 1,
     }
+
+
+async def test_non_finite_floats_are_strict_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NaN/Infinity 对严格 JSON 非法：净化成字符串，输出必须能被严格解析器读取。"""
+    detail = {"nan": float("nan"), "inf": float("inf"), "neginf": float("-inf"), "ok": 1}
+    gap = await _tool_gap(monkeypatch, _error_payload("invalid_argument", "参数不对", detail))
+
+    parsed = _detail_json(gap)  # `json.loads` 解析，任何非法字面量都会抛
+    assert parsed == {"nan": "nan", "inf": "inf", "neginf": "-inf", "ok": 1}
+    assert not any(token in gap for token in (":NaN", ":Infinity", ":-Infinity"))
 
 
 async def test_container_with_all_redacted_entries_is_dropped(
