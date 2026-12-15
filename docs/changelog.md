@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：UI 视觉语言 W2——表头对齐、标题层级、状态语义色与抽屉关闭（I06/I16/I17/I42，2026-12-15）
+
+- **范围**：`frontend/src/index.css`、`components/ui/{table,data-table,card,sheet}.tsx`、`components/layout/page-header.tsx`、`tailwind.config.js`，以及直接受影响的表格/页面；新增 `lib/load-tsx.ts` 与 `ui/{table,card,sheet}.test.ts`。不改后端、API、页面查询、权限/资金/赛事交易语义；不引入依赖或改锁文件。审计基线 `86f0dfe0`，本分支从 `bfe8037a` 开工，集成时 rebase 到 `origin/develop` `46fa261e`（含 W1 #334）。
+- **I06 表头与数值轴**：删除 `index.css` 全局 `thead th { text-align: center !important; }`，保留 `data-mobile-layout="cards"` 的窄屏卡片规则；`TableHead` 默认改为左对齐；`DataTable` 新增 `align?: "left" | "right"`，让数值列 `th`/`td` 同轴；7 个 DataTable 消费方与 Admin 原生数值/操作表头改为右对齐。`docs/standards/ui-components.md` §9 同步为“表头跟随列语义、数值列 th/td 同轴、禁止全局 `!important`”。
+- **I16 标题层级**：页头 `h1` 由 `text-base` 升为 `text-lg`；`CardTitle` 默认语义改为 `h2`（保留 `as?: "h2" | "h3" | "h4"`）、`text-sm`、`data-slot="card-title"`，与页头形成层级差；删掉 Candidates/News/LimitUp/DragonTiger 4 处与页头同名的卡标题，把「共 N 条」「已定格」等业务徽章/描述上移到页头，保留「题材榜」「按天」等非重复业务标题。
+- **I17 状态语义色**：`tailwind.config.js` 新增 `success`（emerald-600）/`warning`（amber-600）/`info`（blue-600），不自造 hex；AdminAgent 生命周期、数据健康、风控/仪表盘健康点、对话活动笔记改用语义 token；红涨 `#e64545`、绿跌 `#0aa869` 与 `text-up`/`text-down` 未改。状态徽章均保留文字，颜色不是唯一信号。
+- **I42 抽屉关闭名称**：`Sheet` 关闭按钮 `sr-only` 英文 `Close` 改为「关闭」，与 Dialog 口径一致；全仓核对后只修这一处实际英文关闭文案，技术字段名（`agent id`/`trace_id`/`dedupe_key`）保留。
+- **测试**：新增 table 2 例、card 2 例、sheet 1 例真实结构/行为测试（`load-tsx.ts` 在 Node 测试内现场转译 TSX）；前端测试 **479 → 484 passed / 0 failed**（`origin/develop` 46fa261e 基线 479 + 本包 5）。
+- **门禁（cwd `frontend/`）**：`npm run typecheck` exit 0；`npm test` exit 0（484/484）；`npm run lint` exit 0（10 处命中，存量 10、新增 0）；`npm run build` exit 0（2914 modules）；`check-frontend.sh` exit 0；`check-wire-names.py` exit 0（39 调用点、新增 0）；`python scripts/check_docs.py` 0 error/0 warning；`check_changelog_monotonic` exit 0；`git diff --check` exit 0。`lint:card-spacing` exit 1（10 violations）、`check-copy.mjs` exit 1（7 条 NEW）、`check-page.mjs` exit 1（21 条 NEW），已逐条与 `origin/develop` 对拍：全部为存量，未改 baseline、未降断言。
+- **浏览器验收（ego-browser，独立 TaskSpace，真实 `dist` + 127.0.0.1:8791 合成夹具，未连真实后端/账号）**：用户端 1440×900 与 375×812 验 `/market/stocks`、`/market/limit-up`、`/market/news`、`/me/accounts`；Admin 仅 1440×900 验 `/admin/users`、`/admin/events` 与通知 Sheet。文本列 th/td 左对齐、数值列同轴，h1 18px / 卡标题 h2 14px，涨跌 computed 仍为 `rgb(230,69,69)` / `rgb(10,168,105)`；Tab 焦点环 `:focus-visible` 可见；Sheet 关闭 accessible name 为「关闭」。W1 回归：news 空态无自动重试、500 有真实重试（请求 2→4）、无匹配保留输入并可清除；Admin 非法 UUID 不发请求且 `aria-invalid`/`role=alert`/`aria-describedby` 生效，第 2 页请求带 `page=2`。截图、DOM 审计和请求日志在本分支外 `w2-evidence/`。
+- **未改 / 剩余风险**：Admin 顶栏与页面 h1 仍重复（`admin-layout.tsx:99-105`，不在本包授权内）；持仓/清仓表仍沿用历史全列右对齐；移动 DataTable 仍横向滚动；375px 账户卡右侧操作区挤压左侧信息（`AccountsPage.tsx` 既有，未触碰）；深色模式 token 对比度与 Admin 移动端未测；同 query key 的后台刷新失败 stale 分支未单独触发（q 变化属新 key，已按预期显示完整错误）。本分支只提交并推送自己的分支，未合并、未推 develop、未开 PR。
+
 ### ✅ 已落地：Admin 赛事取消/结算确认绑定目标（审计 I02，2026-12-15）
 
 - **范围**：只改 `frontend/src/pages/admin/AdminContestsPage.tsx`，新增同域纯逻辑 `frontend/src/lib/admin-contest-actions.ts` 与行为回归 `frontend/src/lib/admin-contest-actions.test.ts`；不动后端、赛事规则、权限与共享组件。
