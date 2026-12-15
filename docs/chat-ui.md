@@ -2,7 +2,7 @@
 title: 对话页结构
 aliases: [Chat UI, 对话页]
 status: stable
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -291,8 +291,8 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 
 - 类型白名单：`image/png|jpeg|gif|webp`、`pdf|docx|xlsx|csv|txt|md|json`。
 - 单文件 10MB、单条 8 个、单条合计 20MB（与主流 IM 对齐）。
-- 存储：`chat_room_attachment` 表 + 本地 `var/attachments/{room_id}/{uuid}`，下载走鉴权路由（不裸暴露路径）。
-- **单聊同等支持**（`dm_attachment` + `var/attachments/chat_{agent_id}/`）：同一套 `AttachmentStore`，scope 用 `chat_{agent_id}`；接口 `POST /chat/attachments`、`GET /chat/attachments/{id}`，发消息时 `POST /messages` 带 `attachments:[{storage_key,name,size_bytes,mime}]`，`GET /chat/messages` 返回 `attachments[]`；只发附件时正文落 `[附件]` 占位，前端不渲染空气泡。
+- 存储：`chat_room_attachment` 表 + 本地 `var/attachments/{namespace}/{room_id}/{uuid}`（namespace 默认取库名），下载走鉴权路由（不裸暴露路径）。
+- **单聊同等支持**（`dm_attachment` + `var/attachments/{namespace}/chat_{agent_id}/`）：同一套 `AttachmentStore`，scope 用 `chat_{agent_id}`；接口 `POST /chat/attachments`、`GET /chat/attachments/{id}`，发消息时 `POST /messages` 带 `attachments:[{storage_key,name,size_bytes,mime}]`，`GET /chat/messages` 返回 `attachments[]`；只发附件时正文落 `[附件]` 占位，前端不渲染空气泡。
 
 #### 草稿
 
@@ -410,8 +410,14 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 | `chat.recall_expired` | 400 | 单聊消息超过 2 分钟 |
 | `room.reply_not_found` | 400 | 引用消息不存在 / 已撤回 |
 | `room.batch_id_agent_mismatch` | 403 | agent 回灌时 `batch_id` 内嵌的 agent UUID 不是调用者本人（防抢注他人去重槽位、借他人源消息） |
-| `room.attachment_too_large` | 413 | 超单文件/总量限制 |
-| `room.attachment_type_denied` | 415 | 类型不在白名单 |
+| `attachment.too_large` | 413 | 超单文件（10MB）/单条合计限制 |
+| `attachment.type_denied` | 415 | 类型不在白名单 |
+| `attachment.multiple_files` | 400 | 同一上传请求出现多个 `file` part（第二个 part 正文不再解析） |
+| `attachment.malformed` | 400 | multipart 解析失败 / 缺 `file` part / 夹带额外字段 |
+| `request.chunked_not_allowed` | 411 | 请求体用了 `Transfer-Encoding: chunked`；请带 `Content-Length`（浏览器/SDK 上传默认都会带） |
+| `request.body_too_large` | 413 | 请求体超过全局字节上限（默认 12MiB，`MAX_REQUEST_BODY_BYTES`）；在路由/鉴权解析前拒绝 |
+| `request.body_too_many_frames` | 413 | 请求体分片帧数超上限（默认按字节推导 12288，`MAX_REQUEST_BODY_FRAMES`）——只拦病理级小帧 |
+| `request.body_timeout` | 408 | 读请求体低于最低速率/超过下限预算（默认 30s 下限、64KiB/s，10MiB 约 160s）——slow-drip；只对带 body 的请求生效，SSE/长下载不计时 |
 | `chat.content_control_chars` | 400 | 正文含控制字符或不可见字符（如 PowerShell 把反引号转义成 `\x1b`）。稳定错误码在响应的 `data.code`，`data.detail` 为 `{index, codepoint}`（首个命中的字符位置与码位）；前端据此提示用户改掉转义写法后重发 |
 
 ### 6.3 响应示例（`GET /rooms?with=preview`）
@@ -494,7 +500,7 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 |---|---|---|
 | P0 会话骨架 | ✅ 已落地 | 迁移 `20261122_chatui01`（`chat_room` 4 列 + `chat_room_message` 3 列 + `chat_room_attachment` 表）；`GET /rooms?with=preview`（未读 + 最后一条摘要）、`GET /rooms/{id}`（成员含 `online`/`reach`）、`PATCH`/`DELETE /rooms/{id}`、成员增删、`GET /rooms/{id}/messages`（`before_id` 翻页 + 引用快照 + `last_read_seq`）、`POST /rooms/{id}/read`、`POST /rooms/{id}/messages/{mid}/recall`、`GET /agent/inbox`；前端 `identity-rail` / `conversation-list` / `room-view` / `room-thread` / `room-composer` / `create-room-dialog` / `dm-view`，`ChatPage` 三栏 + 移动端两级 |
 | P1 群管理与撤回 | ✅ 大部分随 P0 落地 | 撤回（2 分钟窗口、幂等、自己 / 自己名下 agent、群聊与单聊）、改名、加/移除成员、解散（软删）、移动端两级 |
-| P2 @ 选择器 / 附件 / 草稿 | ✅ | `@` 选择器（Popover + Command）、草稿（`localStorage`）、附件（两步式上传 `POST /rooms/{id}/attachments` + 发消息挂 `storage_key`，本地盘 `var/attachments/{room_id}/`，图片 blob 预览 / 文件卡片下载，MIME 白名单 + 10MB 上限） |
+| P2 @ 选择器 / 附件 / 草稿 | ✅ | `@` 选择器（Popover + Command）、草稿（`localStorage`）、附件（两步式上传 `POST /rooms/{id}/attachments` + 发消息挂 `storage_key`，本地盘 `var/attachments/{namespace}/{room_id}/`，图片 blob 预览 / 文件卡片下载，MIME 白名单 + 10MB 上限） |
 | P2 单聊附件 | ✅ | `dm_attachment` 表 + `POST /chat/attachments` / `GET /chat/attachments/{id}`；`InputBar` 📎（前端预检 8 个 / 10MB / 白名单）、待发 chip、乐观气泡显示 `[附件] 文件名`、历史气泡渲染图片预览与文件卡片；跨 agent 取附件 404 |
 | P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读按 `chat_dm_read.last_read_id` 算，见 §2.4）；搜索、置顶、虚拟化未做 |
 | P4 群聊免 @（item 111 / S4a+S4b） | ✅ 已落地 | 迁移 `20261228_room_reply_mode`（`reply_mode`）与 `20261229_room_digest_window`（多档）；`PATCH /rooms/{id}/reply_mode`、`POST /agent/rooms/{id}/noop`、MCP `room_noop`；`room.digest` 事件（P2，按房间档位合并，`@all` 在 digest 房降级成摘要）；房间设置 UI（群头档位 Badge + 群管理 Switch/两档按钮）；聚合活动行（`meta.kind=room.digest`，展开看作者/时间并跳回原消息）与跳过活动行（`room.noop`）。mention 模式路径一字未改 |

@@ -31,6 +31,7 @@ from app.agent.infrastructure.models import ChatRoom as RoomRow
 from app.agent.infrastructure.models import ChatRoomAttachment as AttachmentRow
 from app.agent.infrastructure.models import ChatRoomMember as MemberRow
 from app.agent.infrastructure.models import ChatRoomMessage as MessageRow
+from app.shared.infra.advisory import lock_attachment_keys
 
 
 def _now() -> datetime:
@@ -403,6 +404,10 @@ class SqlRoomRepository:
         return [_message(row) for row in reversed(rows)]
 
     # -- 附件 -------------------------------------------------------------
+
+    async def lock_storage_keys(self, keys: list[str]) -> None:
+        """发消息侧锁住附件 key 到本事务 commit，与孤儿清理互斥（`shared/infra/advisory.py`）。"""
+        await lock_attachment_keys(self.session, keys)
 
     async def add_attachments(
         self, *, message_id: int, items: list[dict]

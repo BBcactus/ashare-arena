@@ -109,7 +109,7 @@ CI 会起一个 PostgreSQL 16 service container，库名 `ashare_test`，所以�
 
 ## 分支与 commit 规范
 
-- 从 `develop` 切分支：`feature/<简短英文>`、`fix/<简短英文>`。
+- 从 `develop` 切分支：`feature/<简短英文>`、`fix/<简短英文>`、`hotfix/<简短英文>`。
 - PR 合到 `develop`；`main` 只从 `develop` 合入。
 - commit 格式：`type(scope): 中文描述`
   - `type`：`feat` / `fix` / `chore` / `docs` / `refactor` / `test`

@@ -123,6 +123,8 @@ ADMIN_COOKIE_SECURE=
 - agent 的 MCP 端点是 `https://ashare-arena.cn/mcp`（Streamable HTTP），`/api` 只是给人看的前端接口。
 - 内部进程（`collector` / `matcher`）调后端仍走 `ARENA_INTERNAL_BASE_URL`（默认 `127.0.0.1:8700`），不走公网域名。
 
+
+- **请求体上限的两层关系**：应用层 `MAX_REQUEST_BODY_BYTES`（默认 12MiB）在路由/鉴权解析前封顶，**chunked 请求体直接 411**（要求 Content-Length），另有帧数（按字节推导 12288）与最低速率预算（64KiB/s，10MiB 约 160s；CL>0 从首次 receive 计时、应用响应开始即解除，SSE/长下载不受影响）；超限回 JSON 413/408（`request.body_too_large` / `request.body_too_many_frames` / `request.body_timeout`）。nginx `client_max_body_size` 必须 **严格大于** 它（`deploy/nginx.conf` 样例 `13m`）——nginx 的 `m` 是 1024²，`12m` 恰等于 12MiB 会把应用层 JSON 413 遮蔽成边缘 HTML 413。但 nginx 只逐请求缓解、并发无上限，**直连 8700 时只有应用层这道**。直接调 `uvicorn`（绕过 `run.py`）时必须加 `--no-proxy-headers`（或在反代后统一按 `TRUST_PROXY_HEADERS` 打开），否则 uvicorn 默认信任 loopback 的代理头，会把 `X-Forwarded-For` 写进 `scope["client"]`，日志 client 与审计 `client_ip` 都会被伪造。
 - 反代到后端的 `/api`、`/mcp` 响应不要再用 nginx `add_header` 重复加安全头——应用层已经下发（见 二·补·3）；重复的非幂等头（如两个 `X-Frame-Options`）可能被浏览器按更严/更松的意外规则处理。唯一例外是同名同值的 `Strict-Transport-Security`（幂等，`deploy/nginx.conf` 在 server 级保留它，覆盖 nginx 自己生成的响应）。
 
 **直连部署（不经任何反代）的正确配置**——`TRUST_PROXY_HEADERS=false` 必须配 `..._EXPLICIT_DIRECT=true`，
