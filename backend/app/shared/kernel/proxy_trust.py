@@ -30,19 +30,30 @@ from app.core.config import settings
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 __all__ = [
+    "DEFAULT_LOOPBACK_CIDRS",
+    "forwarded_chain_client",
+    "forwarded_client_ip",
     "forwarded_headers_trusted",
+    "forwarded_proto_for_client",
+    "only_default_loopback",
     "parse_trusted_cidrs",
     "peer_is_trusted",
     "scope_trusts_forwarded_headers",
     "trusts_forwarded_headers",
 ]
 
+#: 默认只信本机回环（nginx 与后端同机）。启动期用它判断「allowlist-only + 反代信任」
+#: 是否还停在默认值（此时代理在别的机器/CDN 回源时对外地址仍可能推导成 http）。
+DEFAULT_LOOPBACK_CIDRS = "127.0.0.1/32,::1/128"
+
 
 @lru_cache(maxsize=8)
 def parse_trusted_cidrs(raw: str) -> tuple[tuple[Network, ...], tuple[str, ...]]:
-    """解析 `TRUSTED_PROXY_CIDRS`（逗号/分号分隔），返回（网络, 非法原文）。
+    """严格解析 `TRUSTED_PROXY_CIDRS`（逗号/分号分隔），返回（网络, 非法原文）。
 
-    `strict=False` 允许 `127.0.0.1` 这种不带掩码的写法（按 /32 处理）。
+    必须带掩码（`127.0.0.1/32`，不是 `127.0.0.1`）：`strict=False` 会把
+    `10.0.0.0/8` 之类的笔误静默放宽成单机地址，或把 `127.0.0.1/0` 当成合法，
+    信任边界不允许猜。非法项在非 dev 启动期直接拒绝（见 `auth_config_problems`）。
     """
     networks: list[Network] = []
     invalid: list[str] = []
@@ -51,10 +62,25 @@ def parse_trusted_cidrs(raw: str) -> tuple[tuple[Network, ...], tuple[str, ...]]
         if not text:
             continue
         try:
-            networks.append(ipaddress.ip_network(text, strict=False))
+            networks.append(ipaddress.ip_network(text, strict=True))
         except ValueError:
             invalid.append(text)
     return tuple(networks), tuple(invalid)
+
+
+@lru_cache(maxsize=1)
+def _default_loopback_networks() -> tuple[Network, ...]:
+    networks, _ = parse_trusted_cidrs(DEFAULT_LOOPBACK_CIDRS)
+    return networks
+
+
+def only_default_loopback(raw: str) -> bool:
+    """`TRUSTED_PROXY_CIDRS` 是否仍是默认的纯回环（或等价子集/超集写法）。"""
+    networks, invalid = parse_trusted_cidrs(raw)
+    if invalid or not networks:
+        return False
+    default = set(_default_loopback_networks())
+    return set(networks) == default
 
 
 def peer_is_trusted(peer: str | None, networks: Sequence[Network]) -> bool:
@@ -78,6 +104,76 @@ def forwarded_headers_trusted(
         return False
     networks, _ = parse_trusted_cidrs(trusted_cidrs)
     return peer_is_trusted(peer, networks)
+
+
+def _split_forwarded(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [part.strip() for part in value.replace(";", ",").split(",") if part.strip()]
+
+
+def forwarded_chain_client(
+    forwarded_for: str | None,
+    *,
+    peer: str | None,
+    trusted_cidrs: str,
+) -> tuple[str | None, int | None]:
+    """从 `X-Forwarded-For` 链里解析真实客户端 IP。
+
+    规则：**从右往左**跳过落在 `TRUSTED_PROXY_CIDRS` 里的代理地址，第一个非可信
+    地址就是客户端；整条链都可信或没有 XFF 时回退 TCP 对端。
+
+    为什么不能取最左/最右：最左是客户端自带的伪造值；最右是最近一层代理的地址
+    （前层代理追加时它就是前层代理，所有用户共用一个限流桶）。只有「跳过可信 hops」
+    才既不认伪造值、也不把桶塌缩到代理上。返回的第二个值是客户端在链里的下标，
+    `X-Forwarded-Proto` 的取值要与它对齐（同一跳记录的协议）。
+    """
+    networks, _ = parse_trusted_cidrs(trusted_cidrs)
+    parts = _split_forwarded(forwarded_for)
+    for index in range(len(parts) - 1, -1, -1):
+        candidate = parts[index]
+        if peer_is_trusted(candidate, networks):
+            continue
+        return candidate, index
+    return peer, None
+
+
+def forwarded_client_ip(
+    forwarded_for: str | None,
+    *,
+    peer: str | None,
+    trusted_cidrs: str,
+) -> str | None:
+    """`forwarded_chain_client` 的 IP 部分（审计与限流共用同一口径）。"""
+    ip, _ = forwarded_chain_client(
+        forwarded_for, peer=peer, trusted_cidrs=trusted_cidrs
+    )
+    return ip
+
+
+def forwarded_proto_for_client(
+    forwarded_for: str | None,
+    forwarded_proto: str | None,
+    *,
+    peer: str | None,
+    trusted_cidrs: str,
+) -> str | None:
+    """按与 XFF 相同的「从右往左跳过可信代理」规则取 `X-Forwarded-Proto`。
+
+    每层代理可能同时追加 XFF 与 XFP（nginx `$proxy_add_x_forwarded_for` /
+    `$scheme`），两者按下标对齐：客户端在 XFF 的下标 i，对应的 XFP[i] 就是
+    客户端→第一跳的协议。链里找不到非可信下标（全可信/无 XFF）时退回最右值
+    （最近一层可信代理看到的协议，单层反代的常见形态）。
+    """
+    values = [part.lower() for part in _split_forwarded(forwarded_proto)]
+    if not values:
+        return None
+    _, index = forwarded_chain_client(
+        forwarded_for, peer=peer, trusted_cidrs=trusted_cidrs
+    )
+    if index is not None and 0 <= index < len(values):
+        return values[index]
+    return values[-1]
 
 
 def _peer_from_client(client: object) -> str | None:

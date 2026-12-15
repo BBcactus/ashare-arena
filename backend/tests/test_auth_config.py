@@ -10,8 +10,12 @@
 """
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import uuid
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import NamedTuple
 
 import pytest
@@ -247,9 +251,12 @@ def test_prod_requires_public_base_or_allowed_hosts() -> None:
 
 
 def test_prod_accepts_allowed_hosts_whitelist_without_public_base_url() -> None:
-    # allowlist-only 模式推导不出 https，Secure Cookie 必须显式 true；启动只留一条告警。
+    # allowlist-only 模式推导不出 https，Secure Cookie 必须显式 true；代理不能停在
+    # 默认回环（P2-1：否则代理在别的机器时对外地址会推导成 http）。
     strong = _prod_settings(
-        public_base_url="", public_allowed_hosts="arena.example.com"
+        public_base_url="",
+        public_allowed_hosts="arena.example.com",
+        trusted_proxy_cidrs="127.0.0.1/32,::1/128,10.0.0.0/24",
     )
     assert auth_config_problems(strong) == []
     assert any(
@@ -363,11 +370,12 @@ def test_prod_rejects_each_hardening_violation(
         {"arena_service_token": "密A码B安C全D随E机F字G符H"},
         # 不配服务间 token = 关闭该通道，允许
         {"arena_service_token": ""},
-        # allowlist-only + 可信代理（X-Forwarded-Proto 可推导 https）
+        # allowlist-only + 可信代理（X-Forwarded-Proto 可推导 https）；CIDR 不能停在默认回环
         {
             "public_base_url": "",
             "public_allowed_hosts": "arena.example.com",
             "trust_proxy_headers": True,
+            "trusted_proxy_cidrs": "127.0.0.1/32,::1/128,10.0.0.0/24",
         },
         # 可信代理可以写裸 IP / 网段
         {"trusted_proxy_cidrs": "127.0.0.1"},
@@ -481,6 +489,7 @@ def test_prod_accepts_uppercase_scheme_and_valid_hosts() -> None:
             _prod_settings(
                 public_base_url="",
                 public_allowed_hosts="arena.example.com,10.0.0.5:8080,[::1]:8700",
+                trusted_proxy_cidrs="127.0.0.1/32,::1/128,10.0.0.0/24",
             )
         )
         == []
@@ -758,3 +767,87 @@ async def test_dev_config_keeps_agent_fallback(
 
     assert response.status_code == 200, response.text
     assert response.json()["data"]["agent_id"] == str(agent.agent_id)
+
+
+# ------------------------------------------- P2-1：allowlist-only + 默认回环代理
+
+
+def test_allowlist_only_with_default_loopback_proxy_refuses_startup() -> None:
+    """`TRUST_PROXY_HEADERS=true` 但 CIDR 仍是默认回环：代理不在本机/CDN 回源时对外地址是 http。"""
+    problems = auth_config_problems(
+        _prod_settings(
+            public_base_url="",
+            public_allowed_hosts="arena.example.com",
+            trusted_proxy_cidrs="127.0.0.1/32,::1/128",
+        )
+    )
+    assert any(
+        "TRUSTED_PROXY_CIDRS" in problem and "默认回环" in problem
+        for problem in problems
+    ), problems
+
+
+def test_allowlist_only_passes_with_explicit_base_or_real_proxy_cidrs() -> None:
+    explicit = _prod_settings(
+        public_base_url="https://arena.example.com",
+        public_allowed_hosts="arena.example.com",
+        trusted_proxy_cidrs="127.0.0.1/32,::1/128",
+    )
+    assert auth_config_problems(explicit) == []
+
+    real_proxy = _prod_settings(
+        public_base_url="",
+        public_allowed_hosts="arena.example.com",
+        trusted_proxy_cidrs="127.0.0.1/32,::1/128,10.0.0.0/24",
+    )
+    assert auth_config_problems(real_proxy) == []
+
+
+def test_trusted_proxy_cidrs_host_bits_are_rejected() -> None:
+    """严格解析：主机位非 0 的写法（10.1.1.1/8）启动期报错，不静默放宽。"""
+    problems = auth_config_problems(
+        _prod_settings(trusted_proxy_cidrs="10.1.1.1/8")
+    )
+    assert any("TRUSTED_PROXY_CIDRS" in problem and "非法项" in problem for problem in problems)
+
+
+# ------------------------------------------- CORS 调用点：中间件注册处变异必红
+
+
+def test_cors_middleware_registration_disables_credentials_for_wildcard() -> None:
+    """把 `allow_credentials=_cors_allow_credentials()` 写死 True 会红。
+
+    之前只断言 `_cors_allow_credentials()` 的返回值，改 `add_middleware` 的实参不红；
+    这里起子进程用 `CORS_ORIGINS=*` 重新 import `app.main`，直接读 CORSMiddleware
+    注册的 kwargs。
+    """
+    backend_dir = Path(__file__).resolve().parents[1]
+    code = (
+        "from starlette.middleware.cors import CORSMiddleware\n"
+        "from app.main import app\n"
+        "print([m.kwargs['allow_credentials'] for m in app.user_middleware "
+        "if m.cls is CORSMiddleware])\n"
+    )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.lower() not in {"all_proxy", "http_proxy", "https_proxy"}
+    }
+    env.update(
+        {
+            "APP_ENV": "dev",
+            "CORS_ORIGINS": "*",
+            "PYTHONPATH": str(backend_dir),
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        cwd=backend_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[False]", result.stdout

@@ -334,13 +334,18 @@ async def test_explicit_client_meta_wins_over_context():
 
 
 def test_forwarded_for_is_ignored_unless_trusted():
-    """`X-Forwarded-For` 谁都能伪造：默认不信，只有跑在可信代理后面才取最左一段。"""
+    """`X-Forwarded-For` 谁都能伪造：默认不信；可信代理后从右往左跳过代理取客户端。"""
     request = _request(
-        headers=[(b"x-forwarded-for", b"6.6.6.6, 10.0.0.1")], host="192.168.1.5"
+        headers=[(b"x-forwarded-for", b"6.6.6.6, 10.0.0.1")], host="10.0.0.9"
     )
 
-    assert client_ip(request, trust_proxy_headers=False) == "192.168.1.5"
-    assert client_ip(request, trust_proxy_headers=True) == "6.6.6.6"
+    assert client_ip(request, trust_proxy_headers=False) == "10.0.0.9"
+    assert (
+        client_ip(
+            request, trust_proxy_headers=True, trusted_cidrs="10.0.0.0/24"
+        )
+        == "6.6.6.6"
+    )
 
 
 def test_no_client_and_no_peer_yields_none():

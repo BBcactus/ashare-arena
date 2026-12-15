@@ -20,7 +20,7 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 
 from app.core.config import Settings
-from app.shared.kernel.proxy_trust import parse_trusted_cidrs
+from app.shared.kernel.proxy_trust import only_default_loopback, parse_trusted_cidrs
 from app.shared.kernel.public_url import public_base_url_problem, split_allowed_hosts
 
 #: 只有**显式** `APP_ENV=dev` 才算开发环境（大小写/空白归一后）。`test` / `local`
@@ -252,7 +252,8 @@ def _transport_problems(settings: Settings, env: str) -> list[str]:
         if invalid:
             problems.append(
                 f"TRUSTED_PROXY_CIDRS 含非法项：{', '.join(invalid[:5])}"
-                "（只接受 CIDR 或裸 IP，逗号/分号分隔）"
+                "（只接受 CIDR，主机位必须为 0；裸 IP 按 /32，如 127.0.0.1/32；"
+                "逗号/分号分隔）"
             )
         elif not networks:
             problems.append(
@@ -264,6 +265,23 @@ def _transport_problems(settings: Settings, env: str) -> list[str]:
             problems.append(
                 "TRUSTED_PROXY_CIDRS 含 0.0.0.0/0 或 ::/0：等于信任任意对端，"
                 "直连客户端可伪造 X-Forwarded-*；只写反代实际地址/网段"
+            )
+        if (
+            not invalid
+            and networks
+            and not (settings.public_base_url or "").strip()
+            and split_allowed_hosts(settings.public_allowed_hosts or "")[0]
+            and only_default_loopback(settings.trusted_proxy_cidrs)
+        ):
+            # P2-1（F2）：allowlist-only 的 https 只能从可信代理的 X-Forwarded-Proto
+            # 推导。默认回环只覆盖「nginx 与后端同机」；代理在别的机器、或 CDN 回源
+            # 走 HTTP 时启动照样通过，而 running 期对外地址会是 http。
+            problems.append(
+                f"APP_ENV={env} 但只配了 PUBLIC_ALLOWED_HOSTS、PUBLIC_BASE_URL 为空，且 "
+                "TRUST_PROXY_HEADERS=true 时 TRUSTED_PROXY_CIDRS 仍是默认回环"
+                "（127.0.0.1/32,::1/128）：代理不在本机或 CDN 回源走 HTTP 时 X-Forwarded-* "
+                "不被采信，对外地址会推导成 http://。请配 PUBLIC_BASE_URL=https://…，"
+                "或把真实反代/CDN 回源地址写进 TRUSTED_PROXY_CIDRS（CIDR 写法）"
             )
     cookie = settings.admin_cookie_secure
     if cookie is False:
@@ -357,8 +375,8 @@ def non_dev_config_warnings(settings: Settings) -> list[str]:
         return [
             (
                 "只配置了 PUBLIC_ALLOWED_HOSTS、没有 PUBLIC_BASE_URL：对外地址的 scheme 由请求/代理头"
-                "决定，可能拼出 http://；生产安装链路要求 https，建议同时配置 https:// 的 "
-                "PUBLIC_BASE_URL（allowlist-only 模式仅告警、不拒绝启动）"
+                "决定；可信代理回源走 HTTP 或忘透传 X-Forwarded-Proto 时该请求会 400 "
+                "public_base_insecure，建议同时配置 https:// 的 PUBLIC_BASE_URL"
             )
         ]
     return []

@@ -57,10 +57,10 @@ class ChangePasswordBody(BaseModel):
 
 
 def _client_ip(request: Request) -> str | None:
-    """审计/会话用客户端 IP：与 `shared.audit.context.client_ip` 同一最左口径。
+    """审计/会话用客户端 IP：与 `shared.audit.context.client_ip` 同一口径。
 
-    反代之后 `request.client` 是代理地址，直接取会让审计塌缩成代理 IP；所以只在
-    `TRUST_PROXY_HEADERS=true` 时读 `X-Forwarded-For` 最左段，否则退回 TCP 对端。
+    只在请求来自 `TRUSTED_PROXY_CIDRS` 内的代理时看 `X-Forwarded-For`，且从右往左
+    跳过可信代理地址，取第一个非可信地址（不是最左，最左可被客户端自带伪造）。
     """
     return audit_client_ip(
         request, trust_proxy_headers=trusts_forwarded_headers(request)
@@ -68,10 +68,10 @@ def _client_ip(request: Request) -> str | None:
 
 
 def _throttle_ip(request: Request) -> str | None:
-    """认证限流用客户端 IP：取 `X-Forwarded-For` 最右值（最近可信代理追加）。
+    """认证限流用客户端 IP：与审计共用同一函数（右→左跳过可信代理）。
 
-    与审计 `_client_ip` 的最左口径分开：最左可被客户端伪造/旋转，不能用于
-    IP 维度限流；多段链取最右仍是可信代理追加的值，旋转最左不改变限流 key。
+    与审计不再分「最左/最右」两套口径：最左可被客户端伪造，最右在前层代理追加时
+    是所有用户共用的代理地址（限流桶塌缩）。
     """
     return rate_limit_client_ip(
         request, trust_proxy_headers=trusts_forwarded_headers(request)

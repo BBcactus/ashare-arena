@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：生产硬化第二轮复评——对外地址 http 兜底 + XFF 可信跳解析（2026-12-15）
+
+- **范围**：`backend/app/shared/kernel/proxy_trust.py`（严格 CIDR 解析、`forwarded_chain_client` / `forwarded_proto_for_client`、`only_default_loopback`）、`app/shared/audit/context.py`（审计与限流共用同一 IP 解析）、`app/core/middleware.py`（XFP 与 XFF 按下标对齐）、`app/shared/kernel/base_url.py`（对外地址 http 运行期 400）、`app/core/auth_config.py`（allowlist-only + 默认回环代理拒绝启动）、`identity/api/admin_routes.py` / `identity/application/admin_auth.py` 注释；文档 `.env.example` / `deployment.md` / `security.md` / `observability.md` / `admin-console.md` / `api-reference.md` / `deploy/nginx.conf`。
+- **为什么**：上一轮只修住「直连伪造」与「声明直连」，复评找到两条仍能启动但不安全的组合：① `allowlist-only + TRUST_PROXY_HEADERS=true` 时只看开关，代理不在默认 CIDR 或 CDN 回源走 HTTP 仍启动通过，`public_base` 返回 http 安装链接；② 限流取 XFF 最右，按文档推荐的「前层覆写 + 最后一层追加」会取到前层代理地址，所有用户共用一个限流桶；审计取最左仍可被客户端伪造。
+- **改法**：① 启动期：`TRUST_PROXY_HEADERS=true` 且只配 `PUBLIC_ALLOWED_HOSTS` 时，`TRUSTED_PROXY_CIDRS` 不能停在纯回环默认值（否则要求 `PUBLIC_BASE_URL=https://…`），错误信息直接说明该配哪项；运行期：非 dev 最终解析出的 `public_base` 若是 http，该请求 400 `public_base_insecure`，不再下发 http 安装链接/回跳。② XFF 从右往左跳过 `TRUSTED_PROXY_CIDRS` 内的地址，第一个非可信地址才是客户端；整链可信或无 XFF 回退 TCP 对端；审计 `client_ip` 与认证限流共用这一函数。`X-Forwarded-Proto` 用同一规则：按 XFF 下标对齐到客户端那一跳，链里没有可信 hop 时退回最右值。③ `TRUSTED_PROXY_CIDRS` 改 `ipaddress.ip_network(..., strict=True)`：主机位非 0（如 `10.1.1.1/8`）不再静默放宽，启动期报非法项；裸 IP 仍按 /32。④ CORS 调用点补「子进程按 `CORS_ORIGINS=*` 重新 import `app.main`、直接读 CORSMiddleware 注册 kwargs」的用例，把 `allow_credentials=_cors_allow_credentials()` 写死 True 的变异打红。
+- **验证**：见下一条（全量 pytest / 变异 / 门禁数字）。
+
 ### ✅ 已落地：生产硬化——非 dev 启动 fail-closed + dev 中间件/部署示例（2026-12-15）
 
 - **范围**：`backend/app/core/auth_config.py`（新增传输层/浏览器侧门禁 + 告警）、`backend/app/core/config.py`（`ADMIN_COOKIE_SECURE` 改 `bool | None`、新增 `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT` / `TRUSTED_PROXY_CIDRS`）、新增 `backend/app/shared/kernel/proxy_trust.py`（可信代理对端 CIDR 判定，替换各处裸用 `settings.trust_proxy_headers`）、`backend/app/main.py` / `core/middleware.py` / `shared/kernel/base_url.py` / `identity/api/{admin,routes,user_routes}.py`（审计 IP / 认证限流 / HSTS / 对外地址统一走可信对端判定）、`backend/app/identity/api/admin_routes.py`（Cookie Secure 生效值）、`backend/run.py`（`HOST`/`PORT` 可配；uvicorn 代理层无条件关闭）、`docker/docker-compose.yml`、新增 `deploy/systemd/ashare-arena.service` 与 `deploy/nginx.conf`；文档 `.env.example` / `deployment.md` / `security.md` / `deploy-local.md` / `admin-console.md` 同步；新增 `tests/test_proxy_trust.py`。
