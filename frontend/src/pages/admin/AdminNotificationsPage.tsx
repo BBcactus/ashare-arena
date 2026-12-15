@@ -10,7 +10,11 @@ import {
   ErrorState,
   InvalidFilterState,
   TableSkeleton,
+  UpdatingNotice,
 } from "@/components/market/data-state";
+import { toast } from "sonner";
+import { adminErrorMessage } from "@/lib/admin-errors";
+import { activatableRowClass, rowActivationKeyDown } from "@/lib/table-row-activation";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
@@ -121,9 +125,7 @@ export function AdminNotificationsPage() {
   const [testOpen, setTestOpen] = useState(false);
   const [testRecipient, setTestRecipient] = useState("");
   const [testSeverity, setTestSeverity] = useState(2);
-  const [notice, setNotice] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
-
   const me = useQuery(adminMeQueryOptions);
   const canWrite = Boolean(
     me.data &&
@@ -189,10 +191,10 @@ export function AdminNotificationsPage() {
       setTestRecipient("");
       setTestSeverity(2);
       setTestError(null);
-      setNotice(`已发送 #${data.id} · 收件人 ${data.recipient_user_id}`);
+      toast.success(`已发送测试通知 #${data.id} 给 ${data.recipient_user_id}`);
       void queryClient.invalidateQueries({ queryKey: ["admin", "notifications"] });
     },
-    onError: (error) => setTestError((error as Error).message),
+    onError: (error) => setTestError(`发送失败：${adminErrorMessage(error)}`),
   });
 
   const rows = list.data?.items ?? [];
@@ -295,7 +297,7 @@ export function AdminNotificationsPage() {
         />
         {filtered ? (
           <Button size="sm" variant="ghost" onClick={resetFilters}>
-            重置
+            清除筛选
           </Button>
         ) : null}
       </div>
@@ -373,16 +375,13 @@ export function AdminNotificationsPage() {
               </span>
             ) : null}
           </CardTitle>
-          {notice ? (
-            <span className="text-xs text-muted-foreground">{notice}</span>
-          ) : null}
         </CardHeaderRow>
         <CardContent className="divide-y">
           {channels.isLoading ? (
             <TableSkeleton rows={4} />
           ) : channels.error ? (
             <ErrorState
-              message={(channels.error as Error).message}
+              message={adminErrorMessage(channels.error)}
               onRetry={() => void channels.refetch()}
             />
           ) : (
@@ -441,7 +440,7 @@ export function AdminNotificationsPage() {
             </div>
           ) : list.error && rows.length === 0 ? (
             <ErrorState
-              message={(list.error as Error).message}
+              message={adminErrorMessage(list.error)}
               onRetry={() => void list.refetch()}
             />
           ) : rows.length === 0 ? (
@@ -455,10 +454,12 @@ export function AdminNotificationsPage() {
               <div className="px-4 pt-3">
                 <ErrorState
                   inline
-                  message={`刷新失败，下面仍是上次的结果：${(list.error as Error).message}`}
+                  message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(list.error)}`}
                   onRetry={() => void list.refetch()}
                 />
               </div>
+            ) : list.isFetching ? (
+              <UpdatingNotice className="px-4 pt-2" />
             ) : null}
             <Table>
               <TableHeader>
@@ -477,8 +478,12 @@ export function AdminNotificationsPage() {
                 {rows.map((row) => (
                   <TableRow
                     key={row.id}
-                    className="cursor-pointer"
+                    className={activatableRowClass}
+                    tabIndex={0}
+                    aria-haspopup="dialog"
+                    aria-expanded={selected?.id === row.id}
                     onClick={() => setSelected(row)}
+                    onKeyDown={rowActivationKeyDown(() => setSelected(row))}
                   >
                     <TableCell className="font-mono text-xs text-muted-foreground">
                       {row.id}

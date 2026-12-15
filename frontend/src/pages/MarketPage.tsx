@@ -23,6 +23,7 @@ import { SealTrendCard } from "@/components/market/seal-trend-card";
 import { SectorFlowBoard } from "@/components/market/sector-flow-board";
 import { SectorWaterCard } from "@/components/market/sector-water-card";
 import { StockTable } from "@/components/market/stock-table";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import { ThemeCard } from "@/components/market/theme-card";
 import { WeatherGrid } from "@/components/market/weather-grid";
 import {
@@ -58,7 +59,7 @@ export function MarketPage() {
       {fact ? <WeatherGrid cells={fact.weather} /> : null}
       {emotion.isError ? (
         <ErrorState
-          message={emotion.error.message}
+          message={marketLoadErrorMessage("emotion")}
           onRetry={() => void emotion.refetch()}
         />
       ) : (
@@ -88,7 +89,7 @@ export function MarketPage() {
             <CardContent scroll={false}>
               {ladder.isError ? (
                 <ErrorState
-                  message={ladder.error.message}
+                  message={marketLoadErrorMessage("stock-list")}
                   onRetry={() => void ladder.refetch()}
                 />
               ) : (

@@ -15,6 +15,7 @@ import { Pagination } from "@/components/ui/pagination";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { changeClass, formatRatioPct } from "@/lib/format";
 import { useRelativeStrengthRanking } from "@/lib/queries";
+import { marketGapMessage, marketLoadErrorMessage } from "@/lib/market-messages";
 import { formatBeijingTime } from "@/lib/time";
 import type {
   RelativeStrengthBenchmark,
@@ -202,11 +203,11 @@ export function RelativeStrengthPage() {
             <TableSkeleton rows={10} />
           ) : query.isError ? (
             <ErrorState
-              message={query.error.message}
+              message={marketLoadErrorMessage("relative-strength")}
               onRetry={() => void query.refetch()}
             />
           ) : !fact ? (
-            <EmptyState message={data?.gap ?? "暂无相对强度数据"} />
+            <EmptyState message={marketGapMessage("relative-strength", data?.gap, "暂无相对强度数据")} />
           ) : (
             <>
               <DataTable

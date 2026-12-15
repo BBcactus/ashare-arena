@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Star } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
 import { PageHeader } from "@/components/layout/page-header";
 import {
   Card,
@@ -8,6 +9,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
+import { Select } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AddWatchForm } from "@/components/watchlist/add-watch-form";
 import { WatchTable } from "@/components/watchlist/watch-table";
@@ -17,11 +19,22 @@ import { ErrorState } from "@/components/market/data-state";
 import { useMyWatchlist, useWatchQuotes } from "@/lib/agent-queries";
 import { useMyAgents } from "@/lib/user-queries";
 import { watchExpired } from "@/lib/watchlist-expiry";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
+import { parseWatchlistView, nextViewParams } from "@/lib/view-params";
 import type { Quote } from "@/lib/types";
 export function WatchlistPage() {
-  const [filter, setFilter] = useState("all");
-  const [hideExpired, setHideExpired] = useState(true);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const view = parseWatchlistView(searchParams);
+  const filter = view.owner;
+  const hideExpired = !view.showExpired;
   const [clock, setClock] = useState(Date.now);
+
+  function patch(next: Record<string, string | null>, replace = false) {
+    const target = nextViewParams(next);
+    if (!target) return;
+    setSearchParams(target, { replace });
+  }
+
   useEffect(() => {
     const timer = window.setInterval(() => setClock(Date.now()), 30_000);
     return () => window.clearInterval(timer);
@@ -49,7 +62,11 @@ export function WatchlistPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="自选" />
-      <Tabs defaultValue="watch" className="space-y-4">
+      <Tabs
+        value={view.tab}
+        onValueChange={(next) => patch({ tab: next === "watch" ? null : next })}
+        className="space-y-4"
+      >
         <TabsList className="grid w-full grid-cols-4">
           <TabsTrigger className="px-2 text-xs sm:px-3 sm:text-sm" value="watch">
             自选
@@ -74,11 +91,13 @@ export function WatchlistPage() {
                   {visible.length} 只
                 </span>
               </CardTitle>
-              <select
+              <Select
                 aria-label="筛选自选归属"
-                className="h-8 max-w-48 rounded-md border bg-background px-2 text-xs"
+                className="h-8 max-w-48 px-2 text-xs"
                 value={filter}
-                onChange={(event) => setFilter(event.target.value)}
+                onChange={(event) =>
+                  patch({ owner: event.target.value === "all" ? null : event.target.value })
+                }
               >
                 <option value="all">全部</option>
                 <option value="user">我的</option>
@@ -87,21 +106,23 @@ export function WatchlistPage() {
                     {agent.name}
                   </option>
                 ))}
-              </select>
+              </Select>
             </CardHeaderRow>
             <CardContent className="space-y-3">
               <label className="flex items-center justify-end gap-2 text-xs">
                 <Switch
                   aria-label="隐藏已过期自选"
                   checked={hideExpired}
-                  onCheckedChange={setHideExpired}
+                  onCheckedChange={(hide) =>
+                    patch({ expired: hide ? null : "1" })
+                  }
                 />
                 隐藏已过期
               </label>
               <AddWatchForm />
               {watch.error && visible.length === 0 ? (
                 <ErrorState
-                  message={watch.error.message}
+                  message={marketLoadErrorMessage("watchlist")}
                   onRetry={() => void watch.refetch()}
                 />
               ) : (
@@ -109,7 +130,7 @@ export function WatchlistPage() {
                   {watch.error ? (
                     <ErrorState
                       inline
-                      message={`自选刷新失败，下面仍是上次的结果：${watch.error.message}`}
+                      message="自选刷新失败，下面仍是上次的结果"
                       onRetry={() => void watch.refetch()}
                     />
                   ) : null}
@@ -117,7 +138,7 @@ export function WatchlistPage() {
                   {quotesQuery.error ? (
                     <ErrorState
                       inline
-                      message={`行情没取到，报价先空着：${quotesQuery.error.message}`}
+                      message={marketLoadErrorMessage("quote")}
                       onRetry={() => void quotesQuery.refetch()}
                     />
                   ) : null}

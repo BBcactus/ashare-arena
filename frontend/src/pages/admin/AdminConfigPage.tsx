@@ -3,10 +3,12 @@ import { CONFIG_GROUP_LABEL, CONFIG_VALUE_TYPE_LABEL, labelOf } from "@/lib/labe
 import { TableTime } from "@/components/admin/table-presentation";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { EmptyState, ErrorState, TableSkeleton, UpdatingNotice } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Lock } from "lucide-react";
+import { toast } from "sonner";
+import { adminErrorMessage } from "@/lib/admin-errors";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,6 +20,7 @@ import {
 } from "@/components/ui/card";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -174,7 +177,9 @@ export function AdminConfigPage() {
       });
     },
     onSuccess: () => {
+      const name = editing ? CONFIG_LABELS[editing.key]?.name ?? editing.key : "配置";
       setEditing(null);
+      toast.success(`已保存「${name}」，新值从下一次判断开始生效`);
       void invalidate();
     },
   });
@@ -190,9 +195,14 @@ export function AdminConfigPage() {
       });
     },
     onSuccess: () => {
+      const name = historyEntry
+        ? CONFIG_LABELS[historyEntry.key]?.name ?? historyEntry.key
+        : "配置";
+      const version = rollbackTarget?.version;
       setRollbackTarget(null);
       setRollbackReason("");
       setHistoryEntry(null);
+      toast.success(`已把「${name}」回滚到版本 v${version}`);
       void invalidate();
     },
   });
@@ -238,11 +248,37 @@ export function AdminConfigPage() {
         <CardContent><div className="-mx-4 -mb-4">
           {config.isLoading ? (
             <TableSkeleton rows={6} />
-          ) : config.isError ? (
-            <ErrorState message={config.error.message} onRetry={() => void config.refetch()} />
+          ) : config.isError && !config.data ? (
+            <ErrorState
+              message={adminErrorMessage(config.error)}
+              onRetry={() => void config.refetch()}
+            />
           ) : items.length === 0 ? (
-            <EmptyState message="没有符合条件的配置" />
+            <>
+              {config.error ? (
+                <div className="px-4 pt-3">
+                  <ErrorState
+                    inline
+                    message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(config.error)}`}
+                    onRetry={() => void config.refetch()}
+                  />
+                </div>
+              ) : null}
+              <EmptyState message="没有符合条件的配置" />
+            </>
           ) : (
+            <>
+            {config.error ? (
+              <div className="px-4 pt-3">
+                <ErrorState
+                  inline
+                  message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(config.error)}`}
+                  onRetry={() => void config.refetch()}
+                />
+              </div>
+            ) : config.isFetching ? (
+              <UpdatingNotice className="px-4 pt-2" />
+            ) : null}
             <Table mobileLayout="cards" className="table-fixed min-w-[850px]">
               <TableHeader>
                 <TableRow>
@@ -319,6 +355,7 @@ export function AdminConfigPage() {
                 ))}
               </TableBody>
             </Table>
+            </>
           )}
         </div></CardContent>
       </Card>
@@ -426,11 +463,16 @@ export function AdminConfigPage() {
 
           {save.isError ? (
             <p className="text-xs text-destructive">
-              {(save.error as Error).message}
+              {`保存失败：${adminErrorMessage(save.error)}`}
             </p>
           ) : null}
 
           <DialogFooter>
+            <DialogClose asChild>
+              <Button size="sm" variant="outline" disabled={save.isPending}>
+                取消
+              </Button>
+            </DialogClose>
             <Button
               size="sm"
               disabled={!parsed.ok || !typeOk || save.isPending}
@@ -461,7 +503,7 @@ export function AdminConfigPage() {
               <Skeleton className="h-24 w-full" />
             ) : history.error ? (
               <p className="text-sm text-destructive">
-                {(history.error as Error).message}
+                {`历史记录加载失败：${adminErrorMessage(history.error)}`}
               </p>
             ) : (history.data?.items.length ?? 0) === 0 ? (
               <EmptyState message="还没有变更记录" />
@@ -544,10 +586,15 @@ export function AdminConfigPage() {
           </div>
           {rollback.isError ? (
             <p className="text-xs text-destructive">
-              {(rollback.error as Error).message}
+              {`回滚失败：${adminErrorMessage(rollback.error)}`}
             </p>
           ) : null}
           <DialogFooter>
+            <DialogClose asChild>
+              <Button size="sm" variant="outline" disabled={rollback.isPending}>
+                取消
+              </Button>
+            </DialogClose>
             <Button
               size="sm"
               variant="destructive"

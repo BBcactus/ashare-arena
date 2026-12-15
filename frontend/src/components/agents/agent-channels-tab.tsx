@@ -8,6 +8,7 @@ import { ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeaderRow, CardTitle } from "@/components/ui/card";
+import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   deleteMyAgentChannelBinding,
@@ -87,13 +88,13 @@ export function AgentChannelsTab({ agentId }: { agentId: AgentId }) {
 
       {unbound ? (
         <div className="flex items-center gap-2">
-          <select className="h-9 rounded-md border bg-background px-3 text-sm" value={providerChoice}
+          <Select className="h-9 px-3" value={providerChoice}
             onChange={(event) => setProviderChoice(event.target.value)} aria-label="选择绑定渠道">
             <option value="">选择渠道</option>
             {data.providers.filter((provider) => provider.configured).map((provider) => (
               <option key={provider.provider} value={provider.provider}>{provider.label}</option>
             ))}
-          </select>
+          </Select>
           <Button variant="outline" disabled={!providerChoice} onClick={() => {
             const provider = data.providers.find((item) => item.provider === providerChoice);
             if (provider) setLinkCode({ provider: provider.provider, label: provider.label });

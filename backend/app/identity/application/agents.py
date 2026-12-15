@@ -15,6 +15,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from app.core.config import settings
+from app.identity.domain.agent_name import DuplicateAgentNameError, agent_name_taken
 from app.identity.domain.models import (
     AccessLevel,
     Agent,
@@ -162,6 +163,11 @@ class CreateAgent:
                 code="agent.playbook_not_found",
                 detail={"playbook_id": playbook_id},
             )
+        # 重名预检：名字在**活着的 agent**之间全库唯一（`uq_agent_name_active`），
+        # 不限 owner。软删让出名字，同名可以重建（索引只约束 `deleted_at IS NULL`）。
+        # 预检与 INSERT 之间仍有并发窗口，唯一索引是最后一道闸（见 create_agent 的兜底）。
+        if await self.repo.is_agent_name_taken(name):
+            raise agent_name_taken(name)
         # 显式值 > 角色 mandate > settings 兜底。角色 mandate 里写 0 等于没写
         # （风控不接受 0 上限），所以用 `or` 而不是 `is not None`。
         max_position_pct = (
@@ -193,19 +199,24 @@ class CreateAgent:
         principal = await self.repo.create_principal(
             kind=PrincipalKind.AGENT.value, display_name=name
         )
-        agent = await self.repo.create_agent(
-            principal_id=principal.id,
-            name=name,
-            role=role,
-            max_position_pct=float(mandate.max_position_pct),
-            max_gross_pct=float(mandate.max_gross_pct),
-            max_daily_loss_pct=float(mandate.max_daily_loss_pct),
-            max_trades_per_day=mandate.max_trades_per_day,
-            auto_level=auto_level,
-            memory_namespace=memory_namespace or f"agent.{name}",
-            playbook_id=playbook_id,
-            owner_user_id=owner_user_id,
-        )
+        try:
+            agent = await self.repo.create_agent(
+                principal_id=principal.id,
+                name=name,
+                role=role,
+                max_position_pct=float(mandate.max_position_pct),
+                max_gross_pct=float(mandate.max_gross_pct),
+                max_daily_loss_pct=float(mandate.max_daily_loss_pct),
+                max_trades_per_day=mandate.max_trades_per_day,
+                auto_level=auto_level,
+                memory_namespace=memory_namespace or f"agent.{name}",
+                playbook_id=playbook_id,
+                owner_user_id=owner_user_id,
+            )
+        except DuplicateAgentNameError:
+            # 并发同名：预检时还没有，INSERT 撞了唯一索引。对外与串行重名同一个 409；
+            # repository 已回滚（同事务的 principal 不留孤儿）。
+            raise agent_name_taken(name) from None
         await self.events.upsert_policy(
             WakePolicyRecord(
                 agent_id=agent.id,
@@ -540,21 +551,26 @@ class UpdateAgentProfile:
             and additional is None
         ):
             return AgentProfileUpdate(agent=agent, warnings=tuple(warnings))
-        updated = await self.repo.update_agent_profile(
-            agent_id,
-            name=name.strip() if name is not None else None,
-            role=role,
-            mandate=mandate,
-            autoexec_enabled=autoexec_enabled,
-            **(
-                {
-                    "playbook_id": playbook_id,
-                    "clear_playbook": playbook_id is None,
-                }
-                if playbook_id is not _UNSET
-                else {}
-            ),
-        )
+        updated = None
+        try:
+            updated = await self.repo.update_agent_profile(
+                agent_id,
+                name=name.strip() if name is not None else None,
+                role=role,
+                mandate=mandate,
+                autoexec_enabled=autoexec_enabled,
+                **(
+                    {
+                        "playbook_id": playbook_id,
+                        "clear_playbook": playbook_id is None,
+                    }
+                    if playbook_id is not _UNSET
+                    else {}
+                ),
+            )
+        except DuplicateAgentNameError:
+            # 改成别人活着的名字：与创建重名同一个 409，不是 500。
+            raise agent_name_taken(name.strip() if name is not None else "") from None
         if additional is not None:
             await self.repo.replace_additional_playbooks(agent_id, additional)
         after_agent = (
