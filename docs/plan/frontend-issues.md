@@ -2,7 +2,7 @@
 title: 前端历史问题清单与现状（草案）
 aliases: [Frontend Issues, 前端问题清单]
 status: draft
-updated: 2026-11-27
+updated: 2026-12-15
 tags: [doc/plan, domain/ui, doc/frontend]
 code_anchor: [docs/data-audit-2026-11-23.md, docs/standards, frontend/scripts]
 ---
@@ -109,7 +109,7 @@ S1–S7 收掉的具体条：错误态兜底（40 处 `?? []` → 0 违规）、
 
 ### ❌ 仍缺标准（下一轮该补）
 
-1. **前端纯函数测试进 CI**：`npm test` 未进 CI（Node 20 不支持类型剥离；要么升 CI Node，要么改用编译后测试）。
+1. ~~**前端纯函数测试进 CI**~~：已解决（PR #355）——CI 用 Node 22 跑 `npm test`，`engines.node >=22.18.0` 统一构建与测试口径。
 2. **响应式**：无 375px 自动检查（可用 Playwright/Orca browser 截图对比）——S9 的验收方式还没定。
 3. **可访问性只到 aria-label**：`Tooltip` 覆盖 37%、键盘焦点、`role`、颜色对比没有标准。
 4. **存量清账**：手写空态 15 处、空态句号 22 处、空态长/说明式文案 5 处、裸 HTML 27 处——门禁已经拦住新增，但存量还在 baseline 里，不修就一直躺着。

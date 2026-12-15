@@ -2,7 +2,7 @@
 title: 多平台快速开始方案（草案）
 aliases: [Quickstart Plan, 快速开始方案]
 status: draft
-updated: 2026-11-25
+updated: 2026-12-15
 tags: [doc/plan, domain/shared, doc/deploy]
 code_anchor: [backend/run.py, start-dev.ps1, docker/docker-compose.yml, backend/scripts/bootstrap_history.py]
 ---
@@ -66,7 +66,7 @@ code_anchor: [backend/run.py, start-dev.ps1, docker/docker-compose.yml, backend/
 | 历史交易日来自 `index_kline`，日历为空会 `NoTradingDayError`；没有独立节假日建表脚本 | `backend/app/shared/infra/calendar.py`；`backend/app/marketdata/domain/trading_days.py` |
 | 前端不需要 `.env`：代理目标默认 `http://127.0.0.1:8700`，可用 `VITE_API_TARGET` 覆盖；`frontend/` 下无任何 `.env` | `frontend/vite.config.ts`；`ls -a frontend | grep -i env` 空 |
 | 前端 `strictPort: true`，5173 被占直接失败 | `frontend/vite.config.ts` |
-| Node 版本：`npm test` 需要 Node ≥22.18（类型剥离），CI 钉 Node 20 所以没进 CI | `docs/changelog.md` item 106 段 |
+| Node 版本：`engines.node >=22.18.0`（构建与测试同一口径），CI 用 Node 22 跑 `npm test` | `frontend/package.json`；`docs/testing.md` |
 | 数据量（真库实测，供验证门参考）：`kline_daily` 18,376,756 行 / `securities` 5,927 / `index_kline` 29,572 / `sector_daily` 159,541 | `docs/deployment.md`「已回填结果」段 |
 
 ### 1.3 中间件到底要什么
@@ -81,7 +81,7 @@ code_anchor: [backend/run.py, start-dev.ps1, docker/docker-compose.yml, backend/
 
 ### A. Windows + WSL（当前唯一官方路径）✅
 
-- **前置**：Windows 10/11；WSL2 + Ubuntu-24.04；WSL 内 PostgreSQL 16 + Redis 7（Redis 可省，但 `start-dev.ps1` 会拦）；Python 3.12；Node 20+。
+- **前置**：Windows 10/11；WSL2 + Ubuntu-24.04；WSL 内 PostgreSQL 16 + Redis 7（Redis 可省，但 `start-dev.ps1` 会拦）；Python 3.12；Node 22.18+。
 - **步骤**（可直接抄 README:101-131，但补第 1.5 步之前的主数据）：
   ```powershell
   wsl -d Ubuntu-24.04 -u root service postgresql status
@@ -102,7 +102,7 @@ code_anchor: [backend/run.py, start-dev.ps1, docker/docker-compose.yml, backend/
 
 ### B. Windows 原生（不用 WSL）🟡
 
-- **前置**：Windows 原生 PostgreSQL 16（EDB installer 或 `winget install PostgreSQL.PostgreSQL.16`）；Python 3.12；Node 20+。Redis 不需要。
+- **前置**：Windows 原生 PostgreSQL 16（EDB installer 或 `winget install PostgreSQL.PostgreSQL.16`）；Python 3.12；Node 22.18+。Redis 不需要。
 - **步骤**：装 PG16 → 用 `psql -U postgres` 建角色与库：
   ```sql
   CREATE ROLE ashare_arena_app LOGIN PASSWORD '<自定>';
@@ -115,7 +115,7 @@ code_anchor: [backend/run.py, start-dev.ps1, docker/docker-compose.yml, backend/
 
 ### C. Windows + Docker 中间件（推荐给不想装 WSL 的朋友）🟡
 
-- **前置**：Docker Desktop（WSL2 backend）；Python 3.12；Node 20+。
+- **前置**：Docker Desktop（WSL2 backend）；Python 3.12；Node 22.18+。
 - **步骤**：
   ```powershell
   docker compose -f docker/docker-compose.yml up -d
@@ -151,7 +151,7 @@ code_anchor: [backend/run.py, start-dev.ps1, docker/docker-compose.yml, backend/
 
 ### E. Linux（Ubuntu/Debian）🟡
 
-- **前置**：`sudo apt install postgresql-16 postgresql-client-16 python3.12 python3.12-venv nodejs npm`。
+- **前置**：`sudo apt install postgresql-16 postgresql-client-16 python3.12 python3.12-venv`；Node 22.18+ 用 nvm 装（Ubuntu 24.04 仓库的 `nodejs` 是 18.19，不够，见 `docs/deploy-local.md` §3.5）。
 - **步骤**：同 D，把 `brew services` 换成 `sudo systemctl start postgresql`。
 - **验证门**：同 A。
 - **坑**：`pg_hba.conf` 默认 `peer`，本地用 `sudo -u postgres psql` 建角色；`python3.12 -m venv` 需 `python3.12-venv` 包；`start-dev.sh` 需要处理无桌面环境（不能开新窗口，应前台/后台 `&`）。

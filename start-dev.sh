@@ -154,7 +154,7 @@ say "      迁移 OK（已是最新或已升级到 head）"
 # 3. 前端依赖（与 ps1 共用 frontend/scripts/ensure-deps.mjs）
 say "[3/5] 检查前端依赖..."
 if ! command -v node >/dev/null 2>&1; then
-    warn "  ✗ 找不到 node —— 先装 Node.js LTS（https://nodejs.org/），再重试"
+    warn "  ✗ 找不到 node —— 先装 Node 22.18+（https://nodejs.org/），再重试"
     exit 1
 fi
 if ! node "$ROOT/frontend/scripts/ensure-deps.mjs"; then
