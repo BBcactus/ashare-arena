@@ -16,6 +16,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useCandidates } from "@/lib/queries";
+import { candidateResultSummary } from "@/lib/candidate-date-view";
+import { marketGapMessage, marketLoadErrorMessage } from "@/lib/market-messages";
 import { formatAmount, formatRatioPct, toNumber } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { Candidate, CandidateDims, CandidateRole } from "@/lib/types";
@@ -243,7 +245,11 @@ export function CandidatesPage() {
 
   const candidates = useCandidates(dateParam || undefined, roleParam || undefined);
   const fact = candidates.data?.fact ?? null;
-  const gap = candidates.data?.gap ?? null;
+  const gapMessage = marketGapMessage(
+    "candidates",
+    candidates.data?.gap,
+    "暂无候选，等待盘后打分",
+  );
   const items = useMemo(() => fact?.items ?? [], [fact]);
 
   // 切日期/角色时清空选中，默认落到分数最高的一只
@@ -270,11 +276,16 @@ export function CandidatesPage() {
           <div className="min-w-0 space-y-1">
             <CardDescription>
               {fact
-                ? `${fact.trade_date} · ${fact.count} 只${roleParam ? ` · ${roleParam}` : ""}`
-                : "盘后 15:35 打分，龙虎榜 20:30 后纳入"}
+                ? `${candidateResultSummary(fact.trade_date, fact.count, roleParam)}${
+                    dateParam ? "" : " · 最新交易日"
+                  }`
+                : `${dateParam || "最新交易日"} · 盘后 15:35 打分，龙虎榜 20:30 后纳入`}
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-1">
+            {dateParam ? null : (
+              <span className="text-xs text-muted-foreground">默认最新交易日</span>
+            )}
             <Input
               type="date"
               className="h-7 w-36 text-xs"
@@ -321,7 +332,7 @@ export function CandidatesPage() {
               </div>
             ) : candidates.isError ? (
               <ErrorState
-                message={(candidates.error as Error).message}
+                message={marketLoadErrorMessage("candidates")}
                 onRetry={() => void candidates.refetch()}
               />
             ) : items.length === 0 ? (
@@ -329,7 +340,7 @@ export function CandidatesPage() {
                 message={
                   dateParam
                     ? `${dateParam} 该交易日暂无候选池，请换一天`
-                    : (gap ?? "暂无候选，等待盘后打分")
+                    : gapMessage
                 }
               />
             ) : (
