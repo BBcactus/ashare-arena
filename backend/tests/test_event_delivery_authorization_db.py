@@ -49,6 +49,43 @@ class AgentFixture(NamedTuple):
     name: str
 
 
+class OwnerFixture(NamedTuple):
+    user_id: uuid.UUID
+    principal_id: uuid.UUID
+
+
+async def _create_owner() -> OwnerFixture:
+    """建一个真实的归属用户行。
+
+    apikey 认证按 owner 的 `credential_version` 校验凭据水位（`apikey_identity_block`
+    对查无此人的 owner fail-closed 成 `auth.apikey_stale`），所以直接 SQL 造 agent 时
+    `owner_user_id` 必须指向真实 `user_account`；`credential_version` 用默认值 0。
+    """
+    tag = f"{PREFIX}owner-{uuid.uuid4().hex[:10]}"
+    async with session_scope() as session:
+        principal_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO principal (kind, display_name) "
+                    "VALUES ('user', :tag) RETURNING id"
+                ),
+                {"tag": tag},
+            )
+        ).scalar_one()
+        user_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO user_account "
+                    "(principal_id, username, password_hash, display_name, status) "
+                    "VALUES (:pid, :username, 'x', :tag, 'active') RETURNING id"
+                ),
+                {"pid": principal_id, "username": tag, "tag": tag},
+            )
+        ).scalar_one()
+        await session.commit()
+    return OwnerFixture(user_id=user_id, principal_id=principal_id)
+
+
 async def _create_agent(*, owner_user_id: uuid.UUID, subscribe: list[str]) -> AgentFixture:
     from app.identity.application.agents import IssueApiKey
     from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -96,15 +133,19 @@ async def _create_agent(*, owner_user_id: uuid.UUID, subscribe: list[str]) -> Ag
     )
 
 
-async def _drop(agents: list[AgentFixture]) -> None:
+async def _drop(agents: list[AgentFixture], owners: list[OwnerFixture]) -> None:
     aids = [agent.agent_id for agent in agents]
-    pids = [agent.principal_id for agent in agents]
+    pids = [agent.principal_id for agent in agents] + [
+        owner.principal_id for owner in owners
+    ]
+    uids = [owner.user_id for owner in owners]
     origins = [f"agent:{agent.agent_id}" for agent in agents]
     params = {
         "prefix": f"%{PREFIX}%",
         "trace_prefix": f"{PREFIX}%",
         "aids": aids,
         "pids": pids,
+        "uids": uids,
         "actor_ids": [str(agent.agent_id) for agent in agents],
         "origins": origins,
     }
@@ -147,17 +188,20 @@ async def _drop(agents: list[AgentFixture]) -> None:
         )
         await session.execute(text("DELETE FROM wake_policy WHERE agent_id = ANY(:aids)"), params)
         await session.execute(text("DELETE FROM agent WHERE id = ANY(:aids)"), params)
+        await session.execute(
+            text("DELETE FROM user_account WHERE id = ANY(:uids)"), params
+        )
         await session.execute(text("DELETE FROM principal WHERE id = ANY(:pids)"), params)
         await session.commit()
 
 
 @pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
 async def two_owners(api_client: AsyncClient) -> AsyncIterator[dict[str, AgentFixture]]:
-    owner_a = uuid.uuid4()
-    owner_b = uuid.uuid4()
-    sender = await _create_agent(owner_user_id=owner_a, subscribe=[])
+    owner_a = await _create_owner()
+    owner_b = await _create_owner()
+    sender = await _create_agent(owner_user_id=owner_a.user_id, subscribe=[])
     victim = await _create_agent(
-        owner_user_id=owner_b,
+        owner_user_id=owner_b.user_id,
         subscribe=[
             "agent.task_assigned",
             "agent.self_trigger",
@@ -169,23 +213,28 @@ async def two_owners(api_client: AsyncClient) -> AsyncIterator[dict[str, AgentFi
         ],
     )
     try:
-        yield {"sender": sender, "victim": victim, "owner_a": owner_a, "owner_b": owner_b}
+        yield {
+            "sender": sender,
+            "victim": victim,
+            "owner_a": owner_a.user_id,
+            "owner_b": owner_b.user_id,
+        }
     finally:
-        await _drop([sender, victim])
+        await _drop([sender, victim], [owner_a, owner_b])
 
 
 @pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
 async def same_owner_pair(api_client: AsyncClient) -> AsyncIterator[dict[str, AgentFixture]]:
-    owner = uuid.uuid4()
-    sender = await _create_agent(owner_user_id=owner, subscribe=[])
+    owner = await _create_owner()
+    sender = await _create_agent(owner_user_id=owner.user_id, subscribe=[])
     victim = await _create_agent(
-        owner_user_id=owner,
+        owner_user_id=owner.user_id,
         subscribe=["agent.task_assigned", "agent.task_status"],
     )
     try:
         yield {"sender": sender, "victim": victim}
     finally:
-        await _drop([sender, victim])
+        await _drop([sender, victim], [owner])
 
 
 def _headers(agent: AgentFixture) -> dict[str, str]:
