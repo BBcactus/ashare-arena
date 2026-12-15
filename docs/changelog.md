@@ -18,7 +18,7 @@ code_anchor: []
 - **修法**：选择「要求两个字段一致」——`subject_type=room` 且 payload 写了 `room_id` 时，必须与 `subject_id` 解析成同一个正整数，否则在落库/入队前 403 `event.delivery_forbidden`（detail 带 `reason=room_subject_mismatch`）。不写 `payload.room_id` 时读侧两端都退回 `subject_id`，口径一致，继续允许；内部/服务来源同样校验，避免写出自相矛盾的事实。
 - **先红后绿**：新用例对上一 head `d0c32834`（一次性库 `ashare_arena_fixdeliv4_5f432618`）首条不一致事件就返回 200（测试在 403 断言处先红）→ 1 failed；修复后同文件 **21 passed**。用例同时断言受害者 `GET /events?limit=20` 仍能拿到自己的事件，不复现「不一致事件挤掉分页」。
 - **触及测试**：`test_event_delivery_authorization_db.py`、`test_event_delivery.py`、`test_event_audience.py`、`test_room_dedupe_race_db.py`、`test_agent_tasks_db.py`、`test_event_delivery_authorization_order.py`、`test_room_mention.py` 合计 **76 passed**。
-- **门禁**：PENDING。
+- **门禁**（合入 `origin/develop` `c9132d27` 后测；一次性库 `ashare_arena_fixdeliv5_3f9b1f7b`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量）：全量按「时敏文件先跑 + 其余全量」两段执行——`tests/test_channel_link_code.py` 的模块级 `NOW` 在导入时固定，热机单命令跑超过 5 分钟后配对码按生产逻辑过期（18 分钟单命令实测该文件 6 failed，与本片无关），因此先跑该文件 **22 passed**，再跑 `pytest tests --ignore=tests/test_channel_link_code.py` **7297 passed / 71 skipped / 0 failed（550.41s，exit 0）**，合计覆盖 **7319 passed / 71 skipped / 0 failed**。`ruff check app tests` 0；`mypy app` **534 errors / 119 files**，与 `c9132d27` 基线按「文件 + 错误消息」逐行 diff **新增 0 / 修复 0**；`check_docs.py` 0 error / 0 warning；`check-layering.py` **0 新增 / 4 存量**；`check-migration.py` **141 个迁移 / 0 新增 / 1 存量 + 单头**；`alembic check` 无漂移；`check_changelog_monotonic` 600 → 603 段（新增 3 段，旧段一段不少）；`check_listener_version_bump --base origin/develop` 未改 listener 包。跑完 `DROP DATABASE … WITH (FORCE)`。
 
 ### ✅ 已落地：事件投递授权对抗评审——读侧跨租户注入 / 任务伪造 / 批量事务（P1/P2/P3，2026-12-15）
 
