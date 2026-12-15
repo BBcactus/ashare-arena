@@ -335,7 +335,7 @@ export function PromptTab({ agentId }: { agentId: AgentId }) {
             setPage(1);
           }}
         >
-          重置
+          清除筛选
         </Button>
         <div className="ml-auto flex items-center gap-2">
           <Button
