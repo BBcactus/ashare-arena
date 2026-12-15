@@ -75,6 +75,14 @@ code_anchor: []
 - **浏览器（ego-browser 独立 TaskSpace，mock 18810 + dist 18811，未连真实后端/账号）**：用户端 1440×900 抽 `/market`、`/market/indexes`、`/market/indexes/sh000001`、`/chat`、`/me`、`/watchlist`、`/arena`、`/me/accounts`、账户详情、`/records`、`/notifications`、`/calendar`、`/me/agents`；用户端 375×812 抽同域行情/对话/我的与详情，页宽无横溢；Admin 1440×900 抽 `/admin`、agents、accounts、leaderboard、config、risk、events、notifications、audit、contests（补合成 presets/account-rule-options 后渲染），桌面不横向溢出。I18 键盘与 ARIA、I27 底部最后一张、I48 满 UUID 均逐项取 DOM/截图；证据在本分支外 `evidence/`。
 - **未测 / 剩余风险**：真实生产登录页、真实账号数据、读屏软件与键盘全站走查未做（不拉真实账号/不连生产）；Admin 手机化按任务不做；W1 同 query key 的后台刷新失败 stale 分支复核受全局关闭 `refetchOnWindowFocus` 限制，未单独触发，沿用 W1 既有验证；W2 只在 `documentElement.classList.add("dark")` 的隔离态测了 token，1440 正文 19.06、muted 7.76，通过，但产品没有主题切换入口，非本轮新增；I35 未知路由兜底仍为已登记缺口。
 
+### ✅ 已落地：请求体拒绝可观测 + 408 实际预算 + 最低速率启动校验（2026-12-15）
+
+- **P3 408 文案**：`_timeout_message` 改用当时算出的实际预算（`max(下限, 字节/64KiB/s)`，如 128KiB@64KiB/s = 2s），不再固定写 `MAX_REQUEST_BODY_SECONDS` 下限，排障不会把 2s 预算误读成 30s/1s。新增 `test_timeout_message_reports_actual_budget_not_floor`。
+- **P3 拒绝可观测**：411/408/413 命中统一 `logger.warning("request_body.rejected status=%s code=%s path=%s client=%s declared=%s received=%s")`；`client` 复用 `shared/audit/context.py::client_ip`（与审计同口径，随 `TRUST_PROXY_HEADERS`），**不记 body 内容**。新增 `test_rejection_is_logged_without_body_content`（断言日志含 path/client、不含请求体）。`X-Trace-Id` 仍登记未做（中间件在 TraceMiddleware 外层）。
+- **P3 最低速率配置**：`validate_request_body_settings()` 在 lifespan 最前面校验 `MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND > 0`，配错抛 `RuntimeError` 并写清变量名（dev 同样拒绝启动），避免预算静默退化成固定 30s 后误杀 12MiB 上传。新增 `test_min_body_rate_must_be_positive`。
+- **合并**：合入 develop `876eeff8`（#343 凭据串行化/代理头、#349 前端依赖升级），无冲突。
+- **Capacity（只登记，不改代码）**：单个 12MiB 请求若一个字节不发，最长可占一个协程 `max(30s, 12MiB/64KiB/s)=192s`；本层没有全局并发上限。部署建议：nginx 开启 `proxy_request_buffering`、`limit_conn`/`limit_req` 限并发、按 CPU 核数评估 worker 数与 `--limit-concurrency`；直连 8700 时尤其要加前置代理。
+
 ### ✅ 已落地：请求体墙钟只计 body（P0-1）+ 长流/长下载回归 + 附件锁真库用例（2026-12-15）
 
 - **P0-1（复评，必修）墙钟闸门打死 SSE/长下载**：旧实现每次 `receive()` 都计时，30s 后返回已完成的合成 `http.request`；`StreamingResponse.listen_for_disconnect` / `FileResponse`（spec<2.4）的 `while True: await receive()` 因此没有挂起点，同步忙循环饿死事件循环（复评真 uvicorn：SSE 后 `/health` 000、worker CPU 59%、客户端断开仍卡死；listener 常驻 SSE 默认 30s 必现）。修复（`core/request_body_limit.py`）：①只有 `Content-Length > 0` 或读到第一块 `more_body=True` 的数据才启动计时，`more_body=False` 立即解除，无 body 的 GET/SSE 与流式响应/长下载之后等断开的阶段纯透传；②到点向应用返回 `http.disconnect`（不再回合成的 `http.request`），`listen_for_disconnect` 正常退出，body 读取侧 `ClientDisconnect` 由 FastAPI 转 400、本层改写 408；③拒绝后的后续 `receive()` 一律透传，字节/帧超限的「body 已结束」也只发一次。回归用例（放独立线程跑，忙循环回归时判失败而不是挂死）：`test_long_streaming_response_outlives_body_budget`、`test_slow_file_response_outlives_body_budget`、`test_bodyless_get_never_starts_body_timer`；三条在恢复旧行为的变异下全红。真 uvicorn 实测（1s 预算、`/tmp/pr348p0`）：SSE 6s 收 29 个 data 帧、期间 `/health` 10/10 返回 200、断开后 CPU 0.0%；4MiB 限速 512k 下载 8s 完成、字节一致、期间 `/health` 6/6 返回 200。
