@@ -214,7 +214,17 @@ class IdentityRepositoryPort(Protocol):
 
     async def get_pairing_by_hash(self, code_hash: str) -> PairingCode | None: ...
 
-    async def mark_pairing_used(self, pairing_id: int, at: datetime) -> None: ...
+    async def claim_pairing_code(self, pairing_id: int, at: datetime) -> bool:
+        """原子占用配对码：只有 `used_at IS NULL` 时才置位，返回是否抢到。
+
+        兑换路径必须靠这一个 SQL 闸（`UPDATE ... WHERE used_at IS NULL RETURNING`）
+        保证「一次性」在并发下也成立；先查后写会 TOCTOU。
+        """
+        ...
+
+    async def invalidate_pairing_codes(self, agent_id: UUID, at: datetime) -> int:
+        """作废该 agent 所有未兑换的配对码（软删/硬删时调用，返回作废条数）。"""
+        ...
 
     # -- session ----------------------------------------------------------
 

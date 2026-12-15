@@ -41,6 +41,8 @@ def _prod_settings(**overrides) -> Settings:
         "api_auth_required": True,
         "zt_owner_key": "z" * 32,
         "user_jwt_secret": "s" * 64,
+        # 测试会话的 conftest 把 env flag 打开了；这里显式钉住，避免「强配置」被环境变量污染。
+        "dev_anonymous_fallback": False,
     }
     base.update(overrides)
     return Settings(**base)
@@ -159,6 +161,33 @@ def test_dev_warnings_reflect_fallback_optin() -> None:
     )
     assert "DEV_ANONYMOUS_FALLBACK=true" in on
     assert "owner:dev 兜底" in on
+
+
+def test_empty_or_common_flag_spellings_do_not_crash_startup() -> None:
+    """`.env` 里 `DEV_ANONYMOUS_FALLBACK=` 留空按 false；1/yes/on 等常见写法也认。"""
+    assert Settings(dev_anonymous_fallback="").dev_anonymous_fallback is False
+    assert Settings(dev_anonymous_fallback="  ").dev_anonymous_fallback is False
+    for raw in ("1", "true", "TRUE", "yes", "On"):
+        assert Settings(dev_anonymous_fallback=raw).dev_anonymous_fallback is True
+    for raw in ("0", "false", "NO", "off"):
+        assert Settings(dev_anonymous_fallback=raw).dev_anonymous_fallback is False
+
+
+def test_whitespace_owner_key_is_treated_as_unset() -> None:
+    """`X-ZT-Key: ' '` 不能匹配纯空白配置：启动时 strip，空白即未配置。"""
+    blank = Settings(app_env="prod", zt_owner_key="   ")
+    assert blank.zt_owner_key == ""
+    assert any("ZT_OWNER_KEY" in problem for problem in auth_config_problems(blank))
+    assert Settings(zt_owner_key="  real-key  ").zt_owner_key == "real-key"
+
+
+def test_non_dev_optin_flag_is_reported_as_config_problem() -> None:
+    """非 dev 环境把 DEV_ANONYMOUS_FALLBACK 打开是无效配置，必须报出来。"""
+    problems = auth_config_problems(
+        _prod_settings(dev_anonymous_fallback=True)
+    )
+    assert any("DEV_ANONYMOUS_FALLBACK" in problem for problem in problems)
+    assert auth_config_problems(_prod_settings(dev_anonymous_fallback=False)) == []
 
 
 # --------------------------------------------- 非 dev 环境关闭匿名兜底（真库）

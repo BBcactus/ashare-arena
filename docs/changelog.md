@@ -11,6 +11,39 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：安全整改 A 评审修复——配对码并发/软删与路由守卫变异（P2×3 + P3，2026-12-15）
+
+- **背景**：安全整改 A（上一段）两路独立评审无 P0/P1，但指出 3 个必须修的 P2：①配对码「一次性」在并发下 TOCTOU（6 路同时兑换全部成功）；②软删 agent 可被旧配对码复活；③路由守卫覆盖面小于宣称（`_walk` 不递归 Mount、`any(...)` 让混合方法路径因一个方法在白名单而整体跳过、白名单可写成正则/通配）。本段在同一分支追加修复，不 force-push。
+- **P2-1 配对码一次性改数据库原子闸**：
+  - `IdentityRepositoryPort.mark_pairing_used` 替换为 `claim_pairing_code(pairing_id, at) -> bool`：实现是 `UPDATE pairing_code SET used_at=:at WHERE id=:id AND used_at IS NULL RETURNING id`，只有抢到行的事务返回 True；`ExchangePairingCode` 删掉「先查 `used_at` 再写」的应用层路径，后续步骤（取 agent、发 key、绑定引擎）只在抢到行后执行；
+  - 并发证据：真库 6 路 `POST /pairing/exchange` 同一编码 → **恰好 1×200 + 5×403「已使用」**，`apikey` 只新增 1 把，`pairing_code.used_at` 落库；赢家 apikey 能正常 `GET /agent/me`；
+  - **变异红→绿**：把 `claim_pairing_code` 临时改成恒 `True`（模拟旧的检查后写）→ 并发用例 **6×200**，断言失败；恢复后 1×200 + 5×403 通过。
+- **P2-2 软删是终态，旧码不能复活**：
+  - `IssuePairingCode` 在 `get_agent` 后拒绝 `deleted_at` 非空（404 `agent.not_owned`）；`ExchangePairingCode` 在占用码后重新取 agent，软删/不存在同样 404；
+  - `DeleteAgent` 在吊销 apikey 后调用 `invalidate_pairing_codes(agent_id, now)` 把该 agent 未兑换码置 `used_at`（防御性双保险；同事务的 `purge_runtime` 也会删 `pairing_code` 行，两条路都保证旧码不可再兑换）；
+  - 真库用例：签发旧码 → 软删 → 再签发 404、旧码兑换非 200（403 已用或 404 无效），`test_agent_lifecycle` 用 fake purge 锁住「码行仍在时确实被置 used_at」；正常兑换路径由并发用例赢家与既有一次性用例覆盖；
+  - **变异红→绿**：临时删掉 `IssuePairingCode` / `ExchangePairingCode` 的 `deleted_at` 判断 → `test_soft_deleted_agent_rejects_issue_and_exchange` **DID NOT RAISE NotFound** 红；恢复后 7 passed。
+- **P2-3 路由守卫补洞**：
+  - `_walk` 递归 `Mount` 子应用并记录终态 mount；新增 `MOUNT_AUTH = {"/mcp": "McpAuthMiddleware", "/mcp/account": "AccountMcpAuthMiddleware"}`，未登记 mount 或鉴权外壳类型被换（例如换成裸 ASGI）直接红；
+  - `PUBLIC_ROUTES` 从「方法集合 + 路径正则」改为 **`(方法, 精确路径) -> 理由`** 字典（49 条行情路径逐条列出），逐方法判定；同路径 GET 在白名单、POST 不在时 POST 仍必须有鉴权依赖；
+  - `whitelist_shape_problems` 拒绝含 `* + ? [ ] ( ) ^ $ | \` 的通配/正则条目、非法方法、空理由；`route_tree_problems` 同时报「白名单死条目/拼错路径」与「MOUNT_AUTH 登记了不存在的 mount」；
+  - 自测覆盖 M7（带子路由的新 mount、无路由终态 mount、鉴权外壳被换）、M8（GET+POST 混合路径只放 GET）、M9（`/api/v1/.*` 通配白名单）；**变异红→绿**：临时关掉 mount 检查、通配检查和逐方法判定 → 这 4 条自测 **全部 failed**；恢复后 15 passed。
+- **P3 顺手收口**：
+  - `deps.dev_identity` 的匿名 401 改为通用文案（「缺少 apikey」），具体是 `app_env` / `api_auth_required` / flag 哪条不满足只进服务端 info 日志；默认 agent 从 `list_agents()` 改为 `list_active_agents()`（`status=active` 且未软删），并过滤不可交易/已删的 `dev_principal_id` agent；
+  - `Settings` 增加校验：`DEV_ANONYMOUS_FALLBACK=` 留空按 false，`1/yes/on` 与 true 等价（乱写仍启动报错）；`ZT_OWNER_KEY` 启动时 strip，纯空白视为未配置；
+  - `auth_config_problems` 在非 dev 环境把误开的 `DEV_ANONYMOUS_FALLBACK=true` 报为配置问题并拒绝启动（该环境本来无效，避免静默）；
+  - `start-dev.sh` / `start-dev.ps1` 的匿名兜底提示按 1/yes/on 归一化，不再把实际开启误报为未开启；
+  - `/analysis/screen/query|explain` 公开无限流的风险写进 `docs/security.md` §十与 `docs/api-reference.md`（保留公开只读，后续滥用再限流/收口）；飞书回调节点明确「只配 `verification_token` 时仅比对 token、无签名校验；两者都没配直接 401」，不再笼统写「靠验签」。
+- **测试**：`tests/test_security_auth.py` 新增并发兑换与软删/删除作废真库用例；`tests/test_route_auth_guard.py` 重写为 Mount 递归 + 精确白名单 + 变异自测（15 条）；`tests/test_auth_config.py` 新增空 flag/常见拼写/空白 owner key/非 dev flag 告警；`tests/test_agent_lifecycle.py` 新增软删签发/兑换拒绝与删除作废旧码断言；两个 fake repo 同步实现 `claim_pairing_code` / `invalidate_pairing_codes`。
+- **验证**（临时库 `arena_r129f_1545328_b2d3428d8ffe`：全新 `alembic upgrade head` → `DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指该库、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量）：
+  - 全量 `pytest -q -p no:randomly` → **7013 passed / 70 skipped / 0 failed（377.81s，exit 0；重跑于最终代码 + 重建后的临时库）**（上一段基线 7002 + 11 条新用例）；
+  - 定向 `pytest tests/test_route_auth_guard.py tests/test_auth_config.py tests/test_agent_lifecycle.py tests/test_identity_workspace.py tests/test_security_auth.py -q` → **146 passed**（exit 0）；
+  - `ruff check app tests` → All checks passed（exit 0）；
+  - `mypy app` → **540 errors / 119 files**，按「文件 + 错误文本」归一化后与 `origin/develop` 基线 diff **0 新增 / 0 消失**（行号位移不计；中途 `invalidate_pairing_codes` 的 `rowcount` 触发过 1 条新错误，改为 `.returning(id)` 计数后消除）；
+  - `python scripts/check_docs.py` → 0 error / 0 warning；`check-layering.py` → 0 新增 / 4 存量；`check-migration.py` → 0 新增 / 1 存量、单头；`alembic heads` → `20261290_order_skip_visibility`；`alembic check` → No new upgrade operations detected；
+  - `python -m scripts.check_listener_version_bump --base origin/develop` → 未改动 listener 包，跳过；`python -m scripts.check_changelog_monotonic` → 纯新增段，0 error。
+- **残余 / 集成项**：`POST /analysis/screen/query|explain` 公开且无限流（已记录）；飞书只配 token 时无签名校验；PR #328 的 `tests/test_security_headers_openapi.py` 仍把本片改为需鉴权的 7 条路由列在 `PUBLIC_OPERATIONS`，**#328 rebase 时必须删除这 7 条并更新计数**，且 #328 文档里「`API_AUTH_REQUIRED=false` 即 dev 兜底」的旧口径要按本片语义改写；上一段提到的 `test_listener_posix_supervisor` 并发抖动本次全量未复现。
+
 ### ✅ 已落地：安全整改 A——用户域强制鉴权 + dev 匿名兜底显式 opt-in（VULN-01 / VULN-02 / VULN-12，2026-12-15）
 
 - **背景与根因（2026-11-30 内网实例扫描报告）**：用户域走「可选鉴权」+ dev 模式默认匿名兜底，匿名请求会回落到默认 agent 或 `owner:dev`：可读写用户域接口（实测匿名落库自选股、取消运行中任务），可读默认 agent 私有数据，可用 owner 通道给任意 agent 签配对码换 apikey。即使 `APP_ENV=dev` 合法，也不该在共享/内网实例上默认把匿名请求变成真实 agent；且实例在 nginx 后，应用侧客户端 IP 是回环、Host 可自带，**不能靠回环/Host 判断**，必须显式配置收口。

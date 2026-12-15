@@ -2,7 +2,7 @@
 title: 部署运维
 aliases: [Deployment, 部署]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-15
 tags: [doc/guide, domain/ops]
 code_anchor: []
 ---
@@ -134,7 +134,7 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
 - `.env` 不入库（已在 .gitignore），用 secrets 注入 / 环境变量。
 - apikey / token 只存 sha256 hash（`security.md` §一），明文只在签发响应出现一次。
 - `ZT_OWNER_KEY`（owner 通道密钥）定期轮换，轮换期间双 key 过渡。
-- **生产必配（item 92，缺任一项拒绝启动）**：`APP_ENV=prod`、`API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（`openssl rand -hex 32`，不能用出厂默认值）、`ZT_OWNER_KEY`（≥16 字节）。**`APP_ENV` 没有默认值**：不设置时按非 dev 处理、弱配置直接拒绝启动（不是静默按 dev 跑）。本地/CI 必须显式 `APP_ENV=dev` 或 `test` 才放行弱默认；**匿名兜底默认关闭**（安全整改 A），本机免凭证开发还需在 `backend/.env` 显式设 `DEV_ANONYMOUS_FALLBACK=true`（且 `API_AUTH_REQUIRED=false`）；共享/内网实例即使 `APP_ENV=dev` 也不要开。校验在 `backend/app/core/auth_config.py`，失败抛 `InsecureAuthConfig`。
+- **生产必配（item 92，缺任一项拒绝启动）**：`APP_ENV=prod`、`API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（`openssl rand -hex 32`，不能用出厂默认值）、`ZT_OWNER_KEY`（≥16 字节）。**`APP_ENV` 没有默认值**：不设置时按非 dev 处理、弱配置直接拒绝启动（不是静默按 dev 跑）。本地/CI 必须显式 `APP_ENV=dev` 或 `test` 才放行弱默认；**匿名兜底默认关闭**（安全整改 A），本机免凭证开发还需在 `backend/.env` 显式设 `DEV_ANONYMOUS_FALLBACK=true`（且 `API_AUTH_REQUIRED=false`）；共享/内网实例即使 `APP_ENV=dev` 也不要开。`DEV_ANONYMOUS_FALLBACK=` 留空按 false（不会让进程起不来），`1/yes/on` 等价于 true；`ZT_OWNER_KEY` 纯空白视为未配置。非 dev 环境误开该 flag 会作为启动配置问题拒绝启动（显式设为 false）。校验在 `backend/app/core/auth_config.py`，失败抛 `InsecureAuthConfig`。
 - `ARENA_SERVICE_TOKEN`（服务间事件发布/唤醒回收 token）只给内部服务注入；**没有默认值、为空即关闭**，不写日志、不进前端构建产物。
 - 数据库密码 / redis 密码用 secrets，不写死在 compose。
 

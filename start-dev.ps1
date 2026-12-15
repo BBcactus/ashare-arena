@@ -55,6 +55,18 @@ function Split-UrlEndpoint {
 
 Write-Host "== A股竞技场 开发环境 ==" -ForegroundColor Cyan
 
+# 匿名兜底默认关闭（安全整改 A / VULN-01/02/12）：本机开发若不想带凭证，在 backend\.env
+# 显式设 DEV_ANONYMOUS_FALLBACK=true（且 APP_ENV=dev、API_AUTH_REQUIRED=false）。
+# 1/yes/on 也按开启处理，与 pydantic 侧解析保持一致。
+$fallbackRaw = Get-DotEnvValue "DEV_ANONYMOUS_FALLBACK"
+$fallbackOn = $false
+if ($fallbackRaw) {
+    $fallbackOn = @("1", "true", "yes", "on") -contains $fallbackRaw.Trim().ToLower()
+}
+if (-not $fallbackOn) {
+    Write-Host "提示：DEV_ANONYMOUS_FALLBACK 未开启，匿名请求会 401；本机免凭证开发见 backend\.env.example" -ForegroundColor Yellow
+}
+
 # 1. 拉取最新代码（develop）
 # 主 checkout 不 pull 会导致重启跑旧代码（前端/后端改动都不生效），所以每次启动前先同步。
 # --ff-only 保证不产生合并提交；有未提交改动/冲突时 pull 失败，只警告不退出（owner 自行处理）。

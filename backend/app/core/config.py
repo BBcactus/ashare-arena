@@ -5,7 +5,7 @@ from functools import lru_cache
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -396,6 +396,32 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @field_validator("dev_anonymous_fallback", mode="before")
+    @classmethod
+    def _parse_optional_bool(cls, value: object) -> object:
+        """`.env` 里留空键（`DEV_ANONYMOUS_FALLBACK=`）按 false，不让进程起不来。
+
+        pydantic 对 bool 字段的空串会直接报校验错误；这里把空值/常见真值词
+        统一解析一遍，其余交给 pydantic 继续校验（乱写仍会报错）。
+        """
+        if value is None:
+            return False
+        if isinstance(value, str):
+            raw = value.strip().lower()
+            if not raw:
+                return False
+            if raw in {"1", "true", "yes", "on"}:
+                return True
+            if raw in {"0", "false", "no", "off"}:
+                return False
+        return value
+
+    @field_validator("zt_owner_key", mode="after")
+    @classmethod
+    def _strip_owner_key(cls, value: str) -> str:
+        """空白串等于没配：否则 `X-ZT-Key: ' '` 可能被当成合法 key。"""
+        return (value or "").strip()
 
 
 @lru_cache

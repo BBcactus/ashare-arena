@@ -71,6 +71,11 @@ def auth_config_problems(settings: Settings) -> list[str]:
         problems.append(
             f"ZT_OWNER_KEY 过短（< {MIN_OWNER_KEY_LENGTH} 字符）：弱 key 可被暴力猜中"
         )
+    if settings.dev_anonymous_fallback:
+        problems.append(
+            f"APP_ENV={env} 但 DEV_ANONYMOUS_FALLBACK=true：dev 匿名兜底在非 dev 环境"
+            "不会生效，请显式设为 false"
+        )
     secret = settings.user_jwt_secret or ""
     if not secret:
         problems.append("USER_JWT_SECRET 为空：无法验证用户登录凭证")

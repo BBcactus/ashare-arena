@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -352,6 +353,59 @@ async def _cleanup(seeded: Seed) -> None:
         await session.commit()
 
 
+async def _new_owned_agent(
+    *, owner_user_id: UUID, name: str, with_history: bool
+) -> tuple[UUID, UUID]:
+    """造一个归属指定用户的独立 agent，返回 `(agent_id, principal_id)`。
+
+    `with_history=True` 插一条 chat_message：删除时走**软删**分支（保留历史），
+    用来验证「软删是终态、旧配对码不能复活」。
+    """
+    async with session_scope() as session:
+        principal_id = await _insert_principal(session, kind="agent", name=name)
+        agent_id = await _insert_agent(
+            session,
+            principal_id=principal_id,
+            name=name,
+            namespace=f"agent.{name}",
+            owner=owner_user_id,
+        )
+        if with_history:
+            await session.execute(
+                text(
+                    "INSERT INTO chat_message (agent_id, role, content) "
+                    "VALUES (:aid, 'agent', 'pairing-history')"
+                ),
+                {"aid": agent_id},
+            )
+        await session.commit()
+    return agent_id, principal_id
+
+
+async def _drop_test_agent(agent_id: UUID, principal_id: UUID) -> None:
+    """按「子表 → 主表」清掉 `_new_owned_agent` 造的数据。"""
+    async with session_scope() as session:
+        await session.execute(
+            text("DELETE FROM pairing_code WHERE agent_id = :aid"), {"aid": agent_id}
+        )
+        await session.execute(
+            text("DELETE FROM apikey WHERE principal_id = :pid"), {"pid": principal_id}
+        )
+        await session.execute(
+            text("DELETE FROM chat_message WHERE agent_id = :aid"), {"aid": agent_id}
+        )
+        await session.execute(
+            text("DELETE FROM watch_item WHERE agent_id = :aid"), {"aid": agent_id}
+        )
+        await session.execute(
+            text("DELETE FROM agent WHERE id = :aid"), {"aid": agent_id}
+        )
+        await session.execute(
+            text("DELETE FROM principal WHERE id = :pid"), {"pid": principal_id}
+        )
+        await session.commit()
+
+
 def _disable_dev_fallback(monkeypatch) -> None:
     monkeypatch.setattr(settings, "app_env", "dev")
     monkeypatch.setattr(settings, "api_auth_required", False)
@@ -682,6 +736,124 @@ async def test_pairing_exchange_is_one_time_and_rejects_invalid_or_expired(
         "/api/v1/pairing/exchange", json={"code": expired_code}
     )
     assert expired.status_code == 403, expired.text
+
+
+@module_loop
+async def test_pairing_exchange_concurrent_only_one_wins(
+    api_client: AsyncClient, seed: Seed, monkeypatch
+) -> None:
+    """并发兑换：6 路同时抢一条码，恰好 1 路成功，其余显式 403；只发一把 key。
+
+    修的是 TOCTOU：「查 used_at → 建 key → 置 used_at」三步不是原子的，6 路都能过检查。
+    现在第二路的 `UPDATE ... WHERE used_at IS NULL` 拿不到行，必须明确拒绝。
+    """
+    _disable_dev_fallback(monkeypatch)
+    owner_key = "z" * 32
+    monkeypatch.setattr(settings, "zt_owner_key", owner_key)
+    tag = f"{PREFIX}race-{uuid.uuid4().hex[:10]}"
+    agent_id, principal_id = await _new_owned_agent(
+        owner_user_id=seed.a.user_id, name=tag, with_history=False
+    )
+    try:
+        issued = await api_client.post(
+            f"/api/v1/agents/{agent_id}/pairing-code",
+            headers={"X-ZT-Key": owner_key},
+        )
+        assert issued.status_code == 200, issued.text
+        code = issued.json()["data"]["code"]
+
+        responses = await asyncio.gather(
+            *[
+                api_client.post("/api/v1/pairing/exchange", json={"code": code})
+                for _ in range(6)
+            ]
+        )
+        statuses = sorted(r.status_code for r in responses)
+        assert statuses == [200, 403, 403, 403, 403, 403], [
+            (r.status_code, r.text) for r in responses
+        ]
+        for rejected in (r for r in responses if r.status_code == 403):
+            assert "已使用" in rejected.json()["message"], rejected.text
+
+        winner = next(r for r in responses if r.status_code == 200)
+        apikey = winner.json()["data"]["apikey"]
+        assert apikey.startswith("zt_")
+        # 正常链路不回退：赢家拿到的 key 能直接用。
+        me = await api_client.get(
+            "/api/v1/agent/me", headers={"Authorization": f"Bearer {apikey}"}
+        )
+        assert me.status_code == 200, me.text
+        assert me.json()["data"]["agent_id"] == str(agent_id)
+
+        async with session_scope() as session:
+            used_at = (
+                await session.execute(
+                    text("SELECT used_at FROM pairing_code WHERE code_hash = :h"),
+                    {"h": hash_secret(code)},
+                )
+            ).scalar_one()
+            key_count = (
+                await session.execute(
+                    text("SELECT count(*) FROM apikey WHERE principal_id = :pid"),
+                    {"pid": principal_id},
+                )
+            ).scalar_one()
+        assert used_at is not None, "兑换成功后 used_at 必须落库，不能只在内存里"
+        assert key_count == 1, f"并发兑换泄出多把 apikey：{key_count}"
+    finally:
+        await _drop_test_agent(agent_id, principal_id)
+
+
+@module_loop
+async def test_soft_deleted_agent_rejects_pairing_and_delete_invalidates_old_code(
+    api_client: AsyncClient, seed: Seed, monkeypatch
+) -> None:
+    """软删是终态：不能再签码；删除时未兑换的旧码一并作废，不能把 agent 换回来。"""
+    _disable_dev_fallback(monkeypatch)
+    tag = f"{PREFIX}soft-{uuid.uuid4().hex[:10]}"
+    agent_id, principal_id = await _new_owned_agent(
+        owner_user_id=seed.a.user_id, name=tag, with_history=True
+    )
+    try:
+        issued = await api_client.post(
+            f"/api/v1/my/agents/{agent_id}/pairing-code", headers=seed.a.headers
+        )
+        assert issued.status_code == 200, issued.text
+        old_code = issued.json()["data"]["code"]
+
+        deleted = await api_client.delete(
+            f"/api/v1/my/agents/{agent_id}", headers=seed.a.headers
+        )
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json()["data"]["mode"] == "soft"
+
+        reissue = await api_client.post(
+            f"/api/v1/my/agents/{agent_id}/pairing-code", headers=seed.a.headers
+        )
+        assert reissue.status_code == 404, reissue.text
+
+        exchange = await api_client.post(
+            "/api/v1/pairing/exchange", json={"code": old_code}
+        )
+        # 删除时运行时清理会连 pairing_code 行一起删（`purge_runtime`），显式作废是
+        # 防御性双保险。两条路都算「旧码已失效」，但绝不能 200。
+        assert exchange.status_code in {403, 404}, exchange.text
+        if exchange.status_code == 403:
+            assert "已使用" in exchange.json()["message"], exchange.text
+        else:
+            assert "无效" in exchange.json()["message"], exchange.text
+
+        async with session_scope() as session:
+            row = (
+                await session.execute(
+                    text("SELECT used_at FROM pairing_code WHERE code_hash = :h"),
+                    {"h": hash_secret(old_code)},
+                )
+            ).first()
+        # 行还在就必须已作废（used_at 非空）；行被 purge 删掉同样不可再兑换。
+        assert row is None or row[0] is not None, "配对码行仍在但未作废"
+    finally:
+        await _drop_test_agent(agent_id, principal_id)
 
 
 # ------------------------------------------------------- 运维接口（system / risk）

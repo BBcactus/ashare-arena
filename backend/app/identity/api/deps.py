@@ -15,7 +15,7 @@ from uuid import UUID
 
 from fastapi import Depends, Request
 
-from app.core.auth_config import dev_anonymous_fallback_enabled, is_dev_env
+from app.core.auth_config import dev_anonymous_fallback_enabled
 from app.core.config import settings
 from app.identity.application.agents import APIKEY_PREFIX, Authenticate
 from app.identity.application.users import UserContext, load_user, pick_owned_agent
@@ -51,29 +51,33 @@ async def authenticate_key(key: str) -> AgentIdentity | None:
 
 
 async def dev_identity() -> AgentIdentity:
-    """dev 兜底：取 `dev_principal_id` 对应 agent，否则取第一个 agent。
+    """dev 兜底：取 `dev_principal_id` 对应 agent，否则取第一个在册 agent。
 
     只有显式 dev 环境（`APP_ENV=dev/test/local`）且显式开启
     `DEV_ANONYMOUS_FALLBACK=true`、并且 `API_AUTH_REQUIRED=false` 时才可用；
     默认关闭——共享/内网实例即使 `APP_ENV=dev`，匿名请求也不能变成某个真实 agent。
     """
     if not dev_anonymous_fallback_enabled(settings):
-        if not is_dev_env(settings.app_env):
-            reason = "非 dev 环境不提供匿名兜底"
-        elif settings.api_auth_required:
-            reason = "API_AUTH_REQUIRED=true"
-        else:
-            reason = "DEV_ANONYMOUS_FALLBACK 未开启"
+        # 客户端只看到通用 401；具体是环境/开关/强制鉴权哪条不满足只进服务端日志。
+        logger.debug(
+            "匿名 dev 兜底不可用：app_env=%s api_auth_required=%s dev_anonymous_fallback=%s",
+            settings.app_env,
+            settings.api_auth_required,
+            settings.dev_anonymous_fallback,
+        )
         raise Unauthorized(
-            f"缺少 apikey（{reason}）", code="auth.missing_credential"
+            "缺少 apikey（Authorization: Bearer <key>）", code="auth.missing_credential"
         )
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         agent = (await repo.get_agent_by_principal(settings.dev_principal_id)
                  if settings.dev_principal_id is not None else None)
+        if agent is not None and (agent.deleted_at is not None or not agent.tradable):
+            agent = None
         if agent is None:
-            agents = await repo.list_agents()
-            agent = agents[0] if agents else None
+            # 只取在册（active + 未软删）的第一个：软删 agent 不能成为匿名身份。
+            active = await repo.list_active_agents()
+            agent = await repo.get_agent(active[0][0]) if active else None
         if agent is None:
             raise Unauthorized("尚未创建 agent，先 POST /api/v1/agents 建一个")
         principal = await repo.get_principal(agent.principal_id)

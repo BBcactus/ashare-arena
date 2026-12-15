@@ -18,7 +18,7 @@ code_anchor: [backend/app]
 - 统一前缀 `/api/v1`。
 - 鉴权三条路：**用户通道** `Authorization: Bearer <jwt>`（前端登录后调 `/auth/*`、`/my/*`；再带 `X-Arena-Agent: <agent_id>` 即**以某个 agent 的身份**调 `/agent/*`、`/chat/*`、`/watchlist`、`/portfolio/*`、`/order`）；；**agent 通道** `Authorization: Bearer <apikey>`（或 `X-API-Key`）；**owner 通道** `X-ZT-Key`（管 agent 与凭据、风控开关）。
   `api_auth_required=false` 且**显式开启** `DEV_ANONYMOUS_FALLBACK=true`（默认关闭）时读接口才退化为「默认 agent」，方便本机联调；**仅 `APP_ENV=dev/test/local` 生效**（item 92 + 安全整改 A）——默认 dev 下匿名也返回 401/403。非 dev 环境启动时校验 `API_AUTH_REQUIRED` / `USER_JWT_SECRET` / `ZT_OWNER_KEY`，弱配置拒绝启动。另有**服务间通道** `X-Arena-Service-Token`（`ARENA_SERVICE_TOKEN`）：只用于内部服务发布事件与触发回收，agent apikey 不等于服务身份。
-  全量路由的鉴权口径与公开白名单见 `docs/security.md` §十；新增非白名单路由漏挂鉴权会被 `backend/tests/test_route_auth_guard.py` 拦红。
+  全量路由的鉴权口径与公开白名单见 `docs/security.md` §十；白名单是**方法+精确路径**集合（逐方法判定，不接受前缀/通配），新增非白名单路由漏挂鉴权会被 `backend/tests/test_route_auth_guard.py` 拦红。`POST /analysis/screen/query|explain` 目前公开只读且**没有速率限制**（已知残余），滥用风险见 `docs/security.md` §十。
 - **`X-Arena-Agent` 的语义（item 157 起）**：它是**显式声明作用域**，不是「界面当前停在哪」——**省略 = 不属于任何 agent**，按登录用户身份解析；前端不再有全局选中的 agent（`auth-storage` 只存 token）。
   - **必须带**（agent 通道，缺省会静默落到「该用户的 active agent」，拿错数据比报错更糟）：`/agent/*`（含 `/agent/me`、`/agent/inbox` 之外的 desk 接口）、`/chat/*`、`/watchlist`（写与 agent 视角读）、`/portfolio/*`、`/order*`、`/contests/{id}/me|join|cancel`、`/listener/status`、`/turns/{batch_id}/*`、`/activity`、`/events/*`。
   - **不要带**（用户通道，按 JWT 解析；带了也不会改变结果）：`/auth/*`、`/my/*`（agents/accounts/capital/notifications/watchlist/calendar）、`/rooms/*`、`/agent/inbox`、`/notification/*`、`/strategy/*`（`current_actor` 在 `agent.none` 时退回用户身份）。
