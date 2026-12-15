@@ -9,7 +9,7 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { OptionPicker, type PickerOption } from "@/components/admin/option-picker";
 import { ContestLeaderboard } from "@/components/arena/contest-leaderboard";

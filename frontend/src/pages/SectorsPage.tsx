@@ -2,7 +2,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { MarketNav } from "@/components/market/market-nav";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router";
 
 import { PoolRows, SectorRankList, SortSwitch } from "@/components/market/sector-rank-list";
 import { SectorDetail } from "@/components/market/sector-detail";

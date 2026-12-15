@@ -73,7 +73,9 @@ def _code(
         target_kind="agent",
         target_id=str(AGENT_ID),
         external_type=external_type,
-        expires_at=expires_at or NOW + timedelta(minutes=5),
+        # 时效在**调用时**算：模块级 `NOW` 是收集期的时间，慢机器上全量跑到本文件
+        # 时可能已经超过 5 分钟，默认码会「未测先过期」。
+        expires_at=expires_at or now_utc() + timedelta(minutes=5),
         consumed_at=consumed_at,
         created_at=NOW,
     )

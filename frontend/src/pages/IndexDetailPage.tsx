@@ -1,7 +1,7 @@
 import { PageHeader } from "@/components/layout/page-header";
 import { MarketNav } from "@/components/market/market-nav";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router";
 import { ArrowLeft } from "lucide-react";
 
 import { KlineChart } from "@/components/charts/KlineChart";

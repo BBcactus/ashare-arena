@@ -10,7 +10,7 @@ import {
   Target,
   type LucideIcon,
 } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import type { CalendarEntry } from "@/lib/calendar-api";
 import type { CalendarCardGroup, CalendarCardKey } from "@/lib/calendar-cards";
