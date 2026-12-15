@@ -150,8 +150,14 @@ def _header(scope: Scope, name: bytes) -> str:
     return ""
 
 
-async def _deny(send: Send, status: int, message: str) -> None:
-    body = json.dumps({"error": message, "data": None}, ensure_ascii=False).encode()
+async def _deny(
+    send: Send, status: int, message: str, *, code: str | None = None
+) -> None:
+    payload: dict[str, Any] = {"error": message, "data": None}
+    if code is not None:
+        # 与 REST 的 `data.code` 对齐：停用/删除等身份状态要可判别，不能都笼统成「key 无效」。
+        payload["code"] = code
+    body = json.dumps(payload, ensure_ascii=False).encode()
     await send(
         {
             "type": "http.response.start",
@@ -183,6 +189,10 @@ class McpAuthMiddleware:
             return
         try:
             identity = await authenticate_key(key)
+        except DomainError as exc:
+            # 身份已判定但不可用（停用/删除）：保留错误码，工具调用一次都不执行。
+            await _deny(send, exc.http_status, exc.message, code=exc.code)
+            return
         except Exception:  # noqa: BLE001 — 数据库不可达等一律按未授权，不外泄内部异常
             identity = None
         if identity is None:

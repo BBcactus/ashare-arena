@@ -40,7 +40,13 @@ from app.shared.events.domain.config_diff import config_changed_event
 from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import (
+    Conflict,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+    Unauthorized,
+)
 from app.shared.kernel.time import now_utc
 
 # 默认订阅的定义已移到 `app.shared.events.domain.defaults`（re-export 见上方 import）。
@@ -81,6 +87,29 @@ def hash_secret(secret: str) -> str:
 #: agent apikey 的固定前缀。签发与「凭证类型判定」（`require_user` 区分 apikey/JWT）共用，
 #: 别在两处各写一个字面量——改前缀时只改这里。
 APIKEY_PREFIX = "zt_"
+
+
+def agent_access_block_reason(agent: Agent) -> str | None:
+    """apikey 通道的身份闸：返回阻止该 agent 使用凭据的错误码，可用时返回 None。
+
+    `disabled` 是管理员停用/删除的终态（`docs/my-agent.md` §7）：既有 key 不批量吊销，
+    但认证层一律拒绝。软删（`deleted_at` 非空）走更具体的 `agent.deleted`。
+    **`paused` 不在这里**：暂停只停唤醒，凭据与工具调用照旧。
+    """
+    if agent.deleted_at is not None:
+        return "agent.deleted"
+    if agent.status == AgentStatus.DISABLED:
+        return "agent.disabled"
+    return None
+
+
+def _ensure_agent_can_issue_key(agent: Agent) -> None:
+    """签发 apikey 前的同一道闸：停用拒签、软删按 item 141 口径 404 `agent.not_owned`。"""
+    reason = agent_access_block_reason(agent)
+    if reason == "agent.deleted":
+        raise NotFound("agent 不存在", code="agent.not_owned")
+    if reason == "agent.disabled":
+        raise Conflict("agent 已停用，不能签发 apikey", code="agent.disabled")
 
 
 def new_secret(prefix: str = "") -> str:
@@ -253,6 +282,7 @@ class ExchangePairingCode:
         if agent is None or agent.deleted_at is not None:
             # 软删是终态：旧码不能复活 agent（DeleteAgent 也会把未兑换码作废）。
             raise NotFound("agent 不存在", code="agent.not_owned")
+        _ensure_agent_can_issue_key(agent)
         # 换引擎：配对码指定了新引擎时，先吊销旧引擎的凭据再发新 key，
         # 保证同一 agent 同时只有一个执行端在线（记忆/笔记不动）。
         engine = pairing.engine
@@ -292,6 +322,7 @@ class IssueApiKey:
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        _ensure_agent_can_issue_key(agent)
         plain = new_secret(APIKEY_PREFIX)
         api_key = await self.repo.create_api_key(
             principal_id=agent.principal_id,
@@ -328,7 +359,7 @@ class RevokeApiKey:
 
 @dataclass(slots=True)
 class Authenticate:
-    """apikey → 身份。任一环节不满足都返回 None（由调用方决定 401 文案）。"""
+    """apikey → 身份。key 本身无效/过期返回 None；agent 停用/删除抛 401 带明确错误码。"""
 
     repo: IdentityRepositoryPort
     touch: bool = True
@@ -346,6 +377,11 @@ class Authenticate:
         agent = await self.repo.get_agent_by_principal(key.principal_id)
         if principal is None or agent is None:
             return None
+        block = agent_access_block_reason(agent)
+        if block == "agent.deleted":
+            raise Unauthorized("agent 已删除，apikey 不可用", code=block)
+        if block == "agent.disabled":
+            raise Unauthorized("agent 已停用，apikey 不可用", code=block)
         if self.touch:
             await self.repo.touch_api_key(key.id, now)
             await self.repo.commit()

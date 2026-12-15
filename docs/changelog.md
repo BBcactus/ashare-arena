@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：停用/软删 agent 的 apikey 全停（P1，2026-12-15）
+
+- **问题**：`Authenticate` 只校验 apikey 自身状态与过期，不看 `agent.status` / `deleted_at`；管理端 `UpdateAgentStatus` 只写 `status=disabled`、不吊销 key。结果管理员「停用」这个止损动作对 API 完全无效——停用 agent 仍能用原 apikey 读 REST、写笔记、调 MCP 工具。
+- **改法（收口到一个入口）**：`identity/application/agents.py` 新增 `agent_access_block_reason`（`deleted_at` → `agent.deleted`、`status=disabled` → `agent.disabled`；`paused` 放行），`Authenticate` 命中即抛 401；`require_agent` 与 `McpAuthMiddleware` 共用该入口。MCP 拒绝体补 `code` 字段，与 REST 的 `data.code` 对齐。
+- **签发同步收口**：`IssueApiKey` / `ExchangePairingCode` 用同一判断拒绝停用 agent（409 `agent.disabled`）；软删沿用 item 141 口径 404 `agent.not_owned`（复用在先的 `deleted_at` 检查，没有写第二套）。
+- **口径**：`paused` 只停唤醒，凭据与工具调用照旧；管理端 cookie、owner `X-ZT-Key`、service token、用户 JWT 路径未改。`disabled` 是终态（`admin_agent_ops.UpdateAgentStatus` 409 `agent.status_terminal`），没有「管理员重新启用」入口，恢复只能吊销凭据后重新接入，旧 key 不会复活。`docs/my-agent.md` §7 补「停用即全停」一句。
+- **测试**：新增 `tests/test_agent_disabled_auth_db.py`（真库 + 真 app）覆盖 REST 读（`GET /agent/me`）、REST 写（`POST /notes` 且确认不落行）、MCP `tools/call`、软删错误码、签发拒绝、暂停/恢复同一 key 可用；`tests/test_identity_workspace.py` 补 5 条单测。基线 HEAD `f46c8c49` 上先红：单测 4 failed / 1 passed，真库 5 failed / 1 passed；修复后 5 passed 与 6 passed。
+- **门禁**：`pytest -q` 全量 **7283 passed / 71 skipped / 0 failed**（422.67s，在 `8b940086` 上跑；最终 rebase 到的 `891867a0` 仅前端/文档）；`ruff check app tests` All checks passed；`mypy app` 534 errors / 119 files（base 534，逐行 diff 新增 0 / 修复 0）；`check_docs.py` 0 error / 0 warning；`check-layering.py` 0 新增 / 4 存量；`check-migration.py` 0 新增 / 1 存量；`alembic check` 无漂移；`check_changelog_monotonic` 通过。
+
 ### ✅ 已落地：记忆图谱存储 XSS + 附件上传内存 DoS（2026-12-15）
 
 - **P1 存储 XSS（记忆图谱）**：`MemoryGraphChart` 的 ECharts HTML tooltip 把 `node.title / description / tags` 直接拼进 `formatter`；这些字段来自 agent 可写的 `memory/<topic>.md`，管理端 `AdminAgentMemoryTab` 与 owner 端共用同一组件，构成「agent 写入 → 管理员浏览器执行」。修法：新增 `frontend/src/lib/html-escape.ts::escapeHtml`（`& < > " '`），把 tooltip 组装移到 `lib/memory-graph.ts::memoryTooltipHtml`，所有动态文本先转义、`<strong>`/`<br/>` 只由代码拼；K 线 tooltip 的本地 `escape` 收敛到同一函数。排查全前端：无 `dangerouslySetInnerHTML` / `innerHTML`；其余 ECharts HTML tooltip 只有 K 线（已转义），记忆详情 Markdown 走 `react-markdown`（不渲染原始 HTML）。
@@ -18,6 +27,7 @@ code_anchor: []
 - **用例**：前端 `src/lib/html-escape.test.ts`（五种字符、二次转义、空值）+ `memory-graph.test.ts` 新增 3 条（`<img onerror>` / `</strong><script>` / 引号与 `&` 全部转义、结构标签保留；无 description / 无标签；边与未知节点返回空串）。后端 `tests/test_attachment_upload_limits.py` 12 条：helper 级（size 超限零次读取、`size=None`/伪造小 size 时有界读、恰好 10MB 可上传）+ DM 与房间两个端点各覆盖「size 超限零读取不落盘」「size=None/伪造小 size 有界读后拒绝」「正常文件成功」，fake UploadFile 记录每次 `read(n)` 长度。
 - **门禁**：`node --test` 定向 18 passed；`npm test` 456 passed；`npm run typecheck` / `npm run lint` / `npm run build` 通过。后端 `pytest tests/test_attachment_upload_limits.py tests/test_attachments.py tests/test_chat_attachments.py tests/test_rooms.py tests/test_chat_directive_auth.py tests/test_chat_channel_auth_db.py -q` → **55 passed / 17 skipped**（skip 为需要真库的用例，本机未起 PG；本次改动不触库）；`ruff check` 目标文件通过；`mypy` 目标文件仅剩存量告警（`attachments.py::path` 的 `Path | None` 除法为改造前既有）。
 - **文档**：`docs/security.md` §六补两条（存储 XSS 约束、附件有界读取）。
+
 ### ✅ 已落地：UI 壳层 W3——行情窄屏宽度链、导航当前态、返回语义与对话高度（I10/I15/I30/I36，2026-12-15）
 
 - **范围**：只改前端壳层与页面结构：`components/layout/{app-layout,page-header}.tsx`、`index.css`、`pages/{MarketPage,StockDetailPage,ChatPage}.tsx`、8 个行情子页接入导航、新增 `components/market/market-nav.tsx` 与 `components/market/pool-mini-card.tsx` 右簇可收缩；新增 4 个前端测试文件。不改后端/API/权限/路由表，不引入依赖，不改锁文件，不碰 Admin 业务规则与移动端 Admin。基线 `origin/develop` `f46c8c49`（含 W7a/W1/W2），合并前 rebase 到 `8b940086`（#335 记忆图谱/附件安全修复；仅 `docs/changelog.md` 顶部条目冲突，两侧条目均保留）。
@@ -30,6 +40,7 @@ code_anchor: []
 - **门禁（cwd `frontend/`）**：`npm run typecheck` exit 0；`npm test` exit 0（495/495）；`npm run lint` exit 0（10 处命中全为存量、新增 0）；`npm run build` exit 0；`check-frontend.sh` exit 0；`check-wire-names.py` exit 0；`python scripts/check_docs.py` 0 error/0 warning；`check_changelog_monotonic` exit 0；`git diff --check` exit 0。`lint:card-spacing` 10 条、`check-copy.mjs` / `check-page.mjs` 命中项均与基线 `f46c8c49` 逐条对拍为本分支未触碰文件的存量，未改 baseline、未降断言。
 - **浏览器验收（ego-browser，独立 TaskSpace `w3-shell-responsive-acceptance`，Vite dev + 127.0.0.1:18700 合成夹具，未连真实后端/账号）**：1440×900 与 375×812 实测 `/market`、`/market/stocks`、`/market/stock/600519`、`/chat`；另一轮 1024×768 / 900×800 验对话断点。页面级 `scrollWidth == clientWidth`；行情子导航 current 正确且容器内可滚到末项；个股详情返回为 `<a href="/market/stocks">`；长会话（40 条）页面不滚、仅消息区滚动（1440 sh 4154/ch 654，375 sh 6657/ch 518），输入框 bottom 864/728 在视口内；375 会话选择器弹层 right 367 < 375、bottom 669 < 812。证据（截图 + JSON DOM 测量）在本分支外 `arena-rollout-w3-93c89fa6d81e417d9b2e29547f583cc6/evidence/`。
 - **未测 / 剩余风险**：I10 的审计 425px 在合成数据下不可复现，真实生产数据（如更长指数名/更多外盘行）未再验证；`/chat` 仅用合成夹具与注入 token，未连真实登录/历史消息；Admin 移动端按任务不纳入；I35 未改兜底，未匹配路径仍静默落 `/chat`；行情子导航在 375 需横向滑动（容器内，末项可达但无渐变提示）。
+
 
 ### ✅ 已落地：UI 视觉语言 W2——表头对齐、标题层级、状态语义色与抽屉关闭（I06/I16/I17/I42，2026-12-15）
 
