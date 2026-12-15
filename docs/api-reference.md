@@ -74,7 +74,7 @@ code_anchor: [backend/app]
 | POST | `/agents` | owner 建**平台公共 agent**（`owner_user_id=NULL`，不会出现在任何用户的 `GET /agents`；平台读取走 `/admin/agents`）；用户建 agent 用 `POST /my/agents` |
 | GET | `/agents` | **用户通道**（`Authorization: Bearer <jwt>`）：调用者名下的 agent 列表，归属过滤在 SQL（`owner_user_id`），默认不含软删（与 `/my/agents` 同口径），匿名 401。平台级全量列表走 `/admin/agents`，用户端富字段走 `/my/agents`（roadmap #23） |
 | GET | `/agents/{id}` | **用户通道**：调用者名下 agent 详情（mandate / 状态 / auto_level / `api_keys` 元数据）。别人的 agent、平台公共 agent（`owner_user_id IS NULL`）与软删 agent 一律 **404** `agent.not_owned`（不 403，避免枚举）；匿名 401（roadmap #23） |
-| POST | `/agents/{id}/pairing-code` | 签发配对码（24h、一次性）。**owner 通道**（`X-ZT-Key`；匿名 403，agent apikey 403） |
+| POST | `/agents/{id}/pairing-code` | 签发配对码（24h、一次性）。**owner 通道**（`X-ZT-Key`；匿名 403，agent apikey 403）；停用 agent 409 `agent.disabled`，软删 404 `agent.not_owned` |
 | POST | `/pairing/exchange` | 配对码换 apikey（agent 接入，见 agent-bridge §1.1）。按来源 IP 限流（默认 20 次 / 15 分钟，`PAIRING_EXCHANGE_IP_MAX_REQUESTS` / `PAIRING_EXCHANGE_WINDOW_MINUTES`），超限 429 `auth.rate_limited` + `Retry-After` |
 | POST | `/agents/{id}/apikeys` | 签发 apikey（明文只返回一次，库里存 sha256） |
 | POST | `/apikeys/{id}/revoke` | 吊销 apikey |
@@ -122,7 +122,7 @@ code_anchor: [backend/app]
 | POST | `/my/config-requests/{request_id}/reject` | 拒绝：`{note}`（必填，≥1 字），只标 `rejected` + 理由，**不动任何授权**，审计 `my.agent.config_request.reject` |
 | GET | `/my/agents/{agent_id}/delete-preview` | 删除前预检：`{has_history, counts, exposure}`（`counts` 只列非 0 的历史表；`exposure` = `{blocked, account_count, position_count, open_order_count}`，在途盘点见 [agent-lifecycle](agent-lifecycle.md) §2.1）。`has_history=true` → 软删（行留 `deleted_at`、历史可查）；`false` → 硬删（行消失、私有 role/playbook 一起清、名字可再用）。`exposure.blocked=true` 时前端应直接提示「先平仓撤单」 |
 | DELETE | `/my/agents/{agent_id}` | 删除：按预检结果分流，返回 `{...agent, mode: "hard"\|"soft"}`。两条路都吊销 apikey、解绑引擎、清运行时行（配对码/通道/唤醒队列/会话）、发 `agent.deleted`；**不动 `audit_log` / `event`**。**有非零持仓或未完成委托 → 409 `agent.delete_blocked`**（detail 给 `account_count/position_count/open_order_count`），拦在任何写之前、整笔事务；已软删的再删幂等返回 200 `mode=soft`，已硬删的再删 404 `agent.not_owned`（不再有行可查），两次都不 500 |
-| POST | `/my/agents/{agent_id}/status` | 启停用 `{status: active\|paused}`：**paused = 不再被唤醒**（唤醒事件留在队列，恢复后补送），不动持仓与凭据；传 `disabled` → 400（删除走 `DELETE`）；别人的 agent 与已软删 agent → 404 `agent.not_owned`。见 `my-agent.md` §7 |
+| POST | `/my/agents/{agent_id}/status` | 启停用 `{status: active\|paused}`：**paused = 不再被唤醒**（唤醒事件留在队列，恢复后补送），不动持仓与凭据；传 `disabled` → 400（删除走 `DELETE`）；别人的 agent 与已软删 agent → 404 `agent.not_owned`；**已停用（disabled）的 agent 改任何状态 → 409 `agent.status_terminal`（终态，恢复只能吊销凭据后重新接入）**。见 `my-agent.md` §7 |
 | GET | `/my/agents/{agent_id}/events?page=&page_size=&category=` | 事件时间线（关于它的 ∪ 投递给它的）；`category` ∈ `trade/market/risk/plan/memory/system`，非法值 400 |
 | GET | `/my/agents/{agent_id}/actions?page=&page_size=` | 每轮执行：唤醒源、耗时、结果、token + 该轮时间窗内落库的 `note/plan/agenda` 产出 |
 | GET | `/my/agents/{agent_id}/notes?page=&page_size=` | 日记（`note` 表时间倒序分页，字段同 `ListNotes` 工具） |
@@ -132,7 +132,7 @@ code_anchor: [backend/app]
 | GET | `/my/agents/{agent_id}/memory/file?path=` | Owner 只读单文件完整服务端快照，`path` 必填；返回 `path/content/sha256/size/version/updated_at/source=server`。先验证 agent 归属；合法根文件与嵌套 `memory/**/*.md`，非法路径 422 `memory.invalid_path`，未上传 404 `memory.not_found`。不读本机文件、不写入、不共享到产出 |
 | GET | `/my/agents/{agent_id}/memory/graph?status=` | Owner 只读记忆图谱：`memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 由服务端解析成 `nodes`（slug/path/title/description/tags/status/updated/related/links/backlinks/degree）+ `edges`（source→target）+ `tags`（tag → slugs）+ `scanned/count/statuses/scope/index_path`。`status` ∈ `active/archived/outdated`，不传不过滤、原样回显；非法值 422 `memory.graph.bad_status`。**不返回正文**，正文走上面的 `memory/file`。先验证 agent 归属（别人的 agent 404） |
 | GET | `/my/agents/{agent_id}/connect` | 接入总览：`base_url`、`urls{install_md, skill_md, stream}`、`mcp_config`（apikey 占位）、`onboarding_prompt` |
-| POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt`。**用户通道**（JWT）+ 归属校验：只能签自己名下未软删 agent，他人/软删 404 `agent.not_owned` |
+| POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt`。**用户通道**（JWT）+ 归属校验：只能签自己名下未软删 agent，他人/软删 404 `agent.not_owned`；停用 agent 409 `agent.disabled`（与直发 apikey 同口径） |
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
@@ -613,6 +613,7 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | POST | `/agents/{agent_id}/outputs` | 写入（按 `(agent_id, slug)` upsert），body 见下 |
 | DELETE | `/agents/{agent_id}/outputs/{slug}` | 软删除（`deleted_at` 置位，盘上正文留档）；已删/不存在 404 |
 
+- **停用/软删 agent 的产出接口整体关闭**：`require_agent_scope` 在读与写两条路径都拒——停用 → 403 `agent.disabled`（两种凭证一致）；软删 → 用户 JWT 404 `agent.not_owned`（不泄露是否存在）、apikey 403 `agent.deleted`。只读历史口子只给 `include_deleted=True` 的聊天/记忆入口，不扩散到 agent 私有产出。
 - 请求体：`{kind, title, content, path?, slug?, visibility?, room_id?, as_of?, trace_id?, confirm_share?}`。
   `path` 与 `slug` 至少给一个；给了 `path` 就用**文件名（含日期前缀）当 slug**，且 kind 段必须与 `kind` 一致。
 - `kind` ∈ `diary | plan_review | daily_review | research | note`（否则 422 `output.invalid_kind`）。

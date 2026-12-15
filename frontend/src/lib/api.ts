@@ -126,6 +126,21 @@ export async function apiUpload<T>(
 }
 
 /**
+ * 会话失效类错误码：只有「这份 JWT 本身不可用」的 401 才清登录态。
+ *
+ * 403 一律不清（`auth.forbidden` / agent 已停用都不是登录过期）；401 也要看 `data.code`：
+ * 后端按凭证类型分码，`agent.disabled` / `agent.deleted` / `auth.invalid_apikey`
+ * 是 agent 通道的事，不该把浏览器用户踢回登录页（PR #344 复评 P2）。
+ */
+const SESSION_INVALID_CODES = new Set(["auth.token_invalid", "auth.missing_token"]);
+
+function isSessionInvalidError(status: number, data: unknown): boolean {
+  if (status !== 401) return false;
+  const code = (data as { code?: unknown } | null | undefined)?.code;
+  return typeof code === "string" && SESSION_INVALID_CODES.has(code);
+}
+
+/**
  * 二进制下载（附件要带鉴权头，`<a href>` 带不上 JWT）。
  *
  * 单聊附件（`/chat/attachments/{id}`）是 agent 通道，必须传 `agentId`——附件属于
@@ -141,7 +156,10 @@ export async function apiGetBlob(
     : `${API_PREFIX}${normalized}`;
   const response = await fetch(url, { headers: authHeaders(agentId) });
   if (!response.ok) {
-    if (response.status === 401 && currentToken()) {
+    const payload = (await response.json().catch(() => null)) as
+      | ApiEnvelope<unknown>
+      | null;
+    if (isSessionInvalidError(response.status, payload?.data) && currentToken()) {
       useAuthStore.getState().logout();
     }
     throw new Error(`下载失败：HTTP ${response.status}`);
@@ -155,8 +173,9 @@ async function readEnvelope<T>(response: Response): Promise<T> {
     | null;
 
   if (!response.ok) {
-    // 401/403 且是凭证问题：清掉本地登录态，让路由守卫把用户送回登录页
-    if (response.status === 401 && currentToken()) {
+    // 只有 401 且 code 是会话失效类才登出：403（权限/停用）不清登录态，
+    // 401 的 agent.disabled 等非会话错误也不清（PR #344 复评 P2）。
+    if (isSessionInvalidError(response.status, payload?.data) && currentToken()) {
       useAuthStore.getState().logout();
     }
     // 后端的业务错误也走统一 envelope（code/message），优先透出 message
