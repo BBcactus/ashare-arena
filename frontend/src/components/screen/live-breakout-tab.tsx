@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { StockLink } from "@/components/market/stock-link";
 import {
   changeClass,
   formatPrice,
@@ -125,8 +126,10 @@ export function LiveBreakoutTab() {
                 {hits.map((hit) => (
                   <TableRow key={hit.code}>
                     <TableCell className="font-mono text-xs">{hit.code}</TableCell>
-                    <TableCell className="max-w-40 truncate font-medium">
-                      {hit.name}
+                    <TableCell className="max-w-40 font-medium">
+                      <StockLink code={hit.code} name={hit.name}>
+                        <span className="min-w-0 truncate">{hit.name}</span>
+                      </StockLink>
                       {hit.is_st ? (
                         <span className="ml-1 text-[10px] text-muted-foreground">ST</span>
                       ) : null}
@@ -178,10 +181,10 @@ function MobileHit({ hit }: { hit: LiveScreenHit }) {
   return (
     <div className="flex flex-col gap-2 rounded-lg border p-3">
       <div className="flex items-baseline justify-between gap-2">
-        <div className="flex min-w-0 items-baseline gap-2">
-          <span className="truncate font-medium">{hit.name}</span>
-          <span className="text-xs text-muted-foreground tabular-nums">{hit.code}</span>
-        </div>
+        <StockLink code={hit.code} name={hit.name} className="items-baseline">
+          <span className="min-w-0 truncate font-medium">{hit.name}</span>
+          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{hit.code}</span>
+        </StockLink>
         <span className={cn("shrink-0 text-sm tabular-nums", changeClass(hit.change_pct))}>
           {formatRatioPct(hit.change_pct)}
         </span>

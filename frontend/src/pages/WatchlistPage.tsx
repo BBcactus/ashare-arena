@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Star } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
 import { PageHeader } from "@/components/layout/page-header";
 import {
   Card,
@@ -18,11 +19,19 @@ import { ErrorState } from "@/components/market/data-state";
 import { useMyWatchlist, useWatchQuotes } from "@/lib/agent-queries";
 import { useMyAgents } from "@/lib/user-queries";
 import { watchExpired } from "@/lib/watchlist-expiry";
+import { parseWatchlistView, patchViewParams } from "@/lib/view-params";
 import type { Quote } from "@/lib/types";
 export function WatchlistPage() {
-  const [filter, setFilter] = useState("all");
-  const [hideExpired, setHideExpired] = useState(true);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const view = parseWatchlistView(searchParams);
+  const filter = view.owner;
+  const hideExpired = !view.showExpired;
   const [clock, setClock] = useState(Date.now);
+
+  function patch(next: Record<string, string | null>, replace = false) {
+    setSearchParams((prev) => patchViewParams(prev, next), { replace });
+  }
+
   useEffect(() => {
     const timer = window.setInterval(() => setClock(Date.now()), 30_000);
     return () => window.clearInterval(timer);
@@ -50,7 +59,11 @@ export function WatchlistPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="自选" />
-      <Tabs defaultValue="watch" className="space-y-4">
+      <Tabs
+        value={view.tab}
+        onValueChange={(next) => patch({ tab: next === "watch" ? null : next })}
+        className="space-y-4"
+      >
         <TabsList className="grid w-full grid-cols-4">
           <TabsTrigger className="px-2 text-xs sm:px-3 sm:text-sm" value="watch">
             自选
@@ -79,7 +92,9 @@ export function WatchlistPage() {
                 aria-label="筛选自选归属"
                 className="h-8 max-w-48 px-2 text-xs"
                 value={filter}
-                onChange={(event) => setFilter(event.target.value)}
+                onChange={(event) =>
+                  patch({ owner: event.target.value === "all" ? null : event.target.value })
+                }
               >
                 <option value="all">全部</option>
                 <option value="user">我的</option>
@@ -95,7 +110,9 @@ export function WatchlistPage() {
                 <Switch
                   aria-label="隐藏已过期自选"
                   checked={hideExpired}
-                  onCheckedChange={setHideExpired}
+                  onCheckedChange={(hide) =>
+                    patch({ expired: hide ? null : "1" })
+                  }
                 />
                 隐藏已过期
               </label>

@@ -4,6 +4,7 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { changeClass, formatRatioPct } from "@/lib/format"
+import { marketLoadErrorMessage } from "@/lib/market-messages"
 import type { PoolFact, ToolResult } from "@/lib/types"
 
 interface PoolMiniCardProps {
@@ -19,7 +20,7 @@ interface PoolMiniCardProps {
 
 /** 行情首页右栏的池子小卡（炸板股 / 跌停股），点击进个股详情。 */
 export function PoolMiniCard({ title, data, isLoading, onSelect, hint, error, onRetry }: PoolMiniCardProps) {
-  if (error) return <ErrorState message={error.message} onRetry={onRetry} />;
+  if (error) return <ErrorState message={marketLoadErrorMessage("stock-list")} onRetry={onRetry} />;
   const fact = data?.fact
   const rows = fact?.stocks ?? []
 

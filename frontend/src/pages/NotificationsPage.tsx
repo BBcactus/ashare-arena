@@ -1,5 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
 
 import {
   EmptyState,
@@ -21,6 +21,7 @@ import {
   useUnreadCount,
 } from "@/lib/notification-queries";
 import { cn } from "@/lib/utils";
+import { parseNotificationsView, patchViewParams } from "@/lib/view-params";
 
 const PAGE_SIZE = 20;
 
@@ -28,9 +29,12 @@ const PAGE_SIZE = 20;
 const KIND_FILTERS = [{ value: null, label: "全部" }, ...NOTIFICATION_KINDS];
 
 export function NotificationsPage() {
-  const [page, setPage] = useState(1);
-  const [unreadOnly, setUnreadOnly] = useState(false);
-  const [kind, setKind] = useState<string | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { page, unreadOnly, kind } = parseNotificationsView(searchParams);
+
+  function patch(next: Record<string, string | null>) {
+    setSearchParams((prev) => patchViewParams(prev, next));
+  }
 
   const list = useNotifications({ unreadOnly, kind, page, pageSize: PAGE_SIZE });
   const unread = useUnreadCount();
@@ -40,11 +44,6 @@ export function NotificationsPage() {
   const items: NotificationItem[] = list.data?.items ?? [];
   // 「全部已读」看的是全量未读数，不是本页——本页全已读不代表别的页没有
   const totalUnread = unread.data?.total ?? 0;
-
-  const reset = (apply: () => void) => {
-    apply();
-    setPage(1);
-  };
 
   return (
     <div className="space-y-4">
@@ -77,7 +76,7 @@ export function NotificationsPage() {
         <Button
           size="sm"
           variant={unreadOnly ? "secondary" : "ghost"}
-          onClick={() => reset(() => setUnreadOnly(!unreadOnly))}
+          onClick={() => patch({ unread: unreadOnly ? null : "1", page: null })}
         >
           未读
         </Button>
@@ -88,7 +87,7 @@ export function NotificationsPage() {
             size="sm"
             variant={kind === filter.value ? "secondary" : "ghost"}
             className={cn(kind === filter.value && "font-medium")}
-            onClick={() => reset(() => setKind(filter.value))}
+            onClick={() => patch({ kind: filter.value, page: null })}
           >
             {filter.label}
           </Button>
@@ -120,7 +119,11 @@ export function NotificationsPage() {
       </Card>
 
       {list.data && list.data.total > PAGE_SIZE ? (
-        <Pagination pagination={list.data} onChange={setPage} unit="条" />
+        <Pagination
+          pagination={list.data}
+          onChange={(next) => patch({ page: next === 1 ? null : String(next) })}
+          unit="条"
+        />
       ) : null}
     </div>
   );
