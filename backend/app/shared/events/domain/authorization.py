@@ -100,22 +100,39 @@ def involved_agent_ids(event: NewEvent) -> set[UUID]:
     return involved
 
 
+#: 房间 id 的数据库列是 BIGINT；解析结果必须落在 `(0, 2^63-1]`，否则成员查询会
+#: 在 asyncpg/驱动层抛 `DBAPIError`（int64 越界）或 Python `int()` 抛 `ValueError`
+#: （超长数字串），冒泡到 HTTP 就是 500。越界与解析失败一律按授权失败处理。
+MAX_ROOM_ID = 2**63 - 1
+
+
 def _parse_room_id(raw: object) -> int | None:
-    """房间 id 归一：只认正整数（`int` 或纯数字字符串），其余返回 None。"""
+    """房间 id 归一：只认 `0 < v <= 2^63-1` 的正整数（`int` 或纯数字字符串）。
+
+    解析失败（布尔、浮点、科学计数、负数、空串、超长数字串、int64 越界）返回
+    None，由调用方转成 403；这里不抛异常，避免把输入问题冒泡成 500。
+    """
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
-        return raw if raw > 0 else None
+        return raw if 0 < raw <= MAX_ROOM_ID else None
     if isinstance(raw, str) and raw.isdigit():
-        value = int(raw)
-        return value if value > 0 else None
+        # BIGINT 最大 19 位；先看长度，5000 位数字串不进 `int()`（Python 3.11+
+        # 超过 4300 位会直接 ValueError，且大整数转换本身是 CPU 放大面）。
+        if len(raw) > 19:
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return value if 0 < value <= MAX_ROOM_ID else None
     return None
 
 
 def _room_id(event: NewEvent) -> int | None:
     """事件属于哪个房间：优先 `payload.room_id`，`subject_type=room` 时退回 subject。
 
-    与读侧 `visibility.room_id_of` 同一口径；解析不出正整数返回 None（调用方按拒绝处理）。
+    与读侧 `visibility.room_id_of` 同一口径；解析不出合法房间 id 返回 None（调用方按拒绝处理）。
     """
     raw = event.payload.get("room_id")
     if raw is None and event.subject_type == "room":
@@ -124,26 +141,37 @@ def _room_id(event: NewEvent) -> int | None:
 
 
 def _ensure_room_subject_consistent(event: NewEvent) -> None:
-    """房间事件的两个房间字段必须指向同一个房间（对抗评审 P2）。
+    """房间事件的两个房间字段必须指向同一个合法房间（对抗评审 P2）。
 
     `payload.room_id` 是投递授权与 Python 可见性用的键，但 `GET /events` 的 SQL
     房间过滤走 `subject_id`。两者不一致时，事件会以「发送者房间」通过授权、却以
     「受害者房间」占用对方的 SQL 分页，随后在 Python 侧被隐藏——内容看不到，但它
     挤掉了受害者 `limit` 内的事件（实测 20 条可让 `limit=20` 返回 0）。
 
-    没有 `payload.room_id` 时读侧两端都退回 `subject_id`，口径一致，允许；只要写了
-    `payload.room_id`，就必须与 `subject_id` 解析成同一个正整数，否则直接 403。
+    - `subject_id` 必须始终是合法房间 id（payload 没写时读侧两端都退回它）；
+    - payload 写了 `room_id`（含显式 `null`）时，必须与 `subject_id` 解析成同一个
+      合法正整数。解析失败或越界直接 403，不能让 int64 越界值走到成员查询。
     """
     if event.subject_type != "room":
         return
-    raw = event.payload.get("room_id")
-    if raw is None:
-        return
-    payload_room = _parse_room_id(raw)
     subject_room = _parse_room_id(event.subject_id)
-    if payload_room is None or subject_room is None or payload_room != subject_room:
+    if subject_room is None:
         raise Forbidden(
-            "房间事件的 payload.room_id 必须与 subject_id 指向同一个房间："
+            "房间事件的 subject_id 必须是 64 位正整数房间 id",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={
+                "type": event.type,
+                "reason": "room_subject_invalid",
+                "subject_id": event.subject_id,
+            },
+        )
+    if "room_id" not in event.payload:
+        return
+    raw = event.payload["room_id"]
+    payload_room = _parse_room_id(raw)
+    if payload_room is None or payload_room != subject_room:
+        raise Forbidden(
+            "房间事件的 payload.room_id 必须与 subject_id 指向同一个合法房间："
             "读侧 SQL 按 subject_id 过滤，不一致会占用其他租户的事件分页",
             code=CODE_DELIVERY_FORBIDDEN,
             detail={

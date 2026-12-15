@@ -587,14 +587,124 @@ async def test_agent_cannot_inject_into_other_tenants_room(
         await _drop_room(room_id)
 
 
-async def test_room_event_payload_room_must_match_subject(
+INT64_MAX = 2**63 - 1
+INT64_MIN = -(2**63)
+HUGE_DIGITS = "9" * 5000
+SENDER_ROOM = object()
+
+#: `subject_type=room` 的边界矩阵：每一行都必须在发布层 403，且不触发成员查询
+#: （越界值走到 `room_member_ids` 会让 asyncpg 抛 `DBAPIError`，超长数字串会让
+#: `int()` 抛 `ValueError`，两者冒泡都是 500）。
+ROOM_ID_REJECT_CASES = [
+    pytest.param(str(INT64_MAX + 1), False, None, id="subject-int64-max-plus-one-no-payload"),
+    pytest.param(HUGE_DIGITS, False, None, id="subject-huge-digits-no-payload"),
+    pytest.param(str(INT64_MIN), False, None, id="subject-int64-min-no-payload"),
+    pytest.param("-1", False, None, id="subject-negative-no-payload"),
+    pytest.param("", False, None, id="subject-empty-no-payload"),
+    pytest.param(SENDER_ROOM, True, INT64_MAX + 1, id="payload-int64-max-plus-one"),
+    pytest.param(SENDER_ROOM, True, INT64_MIN - 1, id="payload-int64-min-minus-one"),
+    pytest.param(SENDER_ROOM, True, HUGE_DIGITS, id="payload-huge-digits"),
+    pytest.param(SENDER_ROOM, True, 1.0, id="payload-float"),
+    pytest.param(SENDER_ROOM, True, "1e3", id="payload-scientific-string"),
+    pytest.param(SENDER_ROOM, True, True, id="payload-bool"),
+    pytest.param(SENDER_ROOM, True, None, id="payload-null"),
+    pytest.param(SENDER_ROOM, True, "", id="payload-empty-string"),
+    pytest.param(SENDER_ROOM, True, -1, id="payload-negative"),
+    pytest.param(SENDER_ROOM, True, INT64_MIN, id="payload-int64-min"),
+    pytest.param(SENDER_ROOM, True, INT64_MAX, id="payload-int64-max-mismatch"),
+    pytest.param(str(INT64_MAX + 1), True, SENDER_ROOM, id="subject-over-max-payload-valid"),
+    pytest.param(str(INT64_MIN), True, SENDER_ROOM, id="subject-int64-min-payload-valid"),
+    pytest.param("-1", True, 1, id="mixed-sign-negative-subject"),
+    pytest.param(1, True, "-1", id="mixed-sign-negative-payload"),
+    pytest.param(str(INT64_MAX), True, INT64_MAX, id="both-int64-max"),
+    pytest.param(str(INT64_MIN), True, INT64_MIN, id="both-int64-min"),
+    pytest.param(
+        str(INT64_MAX + 1), True, INT64_MAX + 1, id="both-int64-max-plus-one"
+    ),
+    pytest.param(
+        str(INT64_MIN - 1), True, INT64_MIN - 1, id="both-int64-min-minus-one"
+    ),
+]
+
+
+def _room_variant_body(
+    sender: AgentFixture,
+    sender_room: int,
+    *,
+    subject_room: object,
+    include_payload_room: bool,
+    payload_room: object,
+    dedupe_key: str,
+) -> dict:
+    subject = str(sender_room) if subject_room is SENDER_ROOM else str(subject_room)
+    payload: dict[str, object] = {
+        "agent_id": str(sender.agent_id),
+        "target_agent_id": str(sender.agent_id),
+        "reason": "room_id 边界矩阵",
+    }
+    if include_payload_room:
+        payload["room_id"] = (
+            sender_room if payload_room is SENDER_ROOM else payload_room
+        )
+    return {
+        "type": "agent.config_requested",
+        "subject_type": "room",
+        "subject_id": subject,
+        "payload": payload,
+        "dedupe_key": dedupe_key,
+        "trace_id": f"{PREFIX}trace-{uuid.uuid4().hex}",
+        "severity": 2,
+    }
+
+
+def _assert_no_stack(response_text: str) -> None:
+    for marker in ("Traceback", "DBAPIError", "ValueError", "asyncpg"):
+        assert marker not in response_text, f"响应泄漏内部错误：{marker}"
+
+
+@pytest.mark.parametrize(
+    ("subject_room", "include_payload_room", "payload_room"), ROOM_ID_REJECT_CASES
+)
+async def test_room_event_invalid_room_id_variants_are_rejected(
+    api_client: AsyncClient,
+    two_owners: dict[str, AgentFixture],
+    subject_room: object,
+    include_payload_room: bool,
+    payload_room: object,
+) -> None:
+    """房间 id 的两侧字段都要过 int64 边界与解析保护：非法输入 403，不冒泡 500。"""
+    sender = two_owners["sender"]
+    sender_room = await _create_room(two_owners["owner_a"], [sender])
+    raw_key = f"{PREFIX}{uuid.uuid4().hex}"
+    try:
+        body = _room_variant_body(
+            sender,
+            sender_room,
+            subject_room=subject_room,
+            include_payload_room=include_payload_room,
+            payload_room=payload_room,
+            dedupe_key=raw_key,
+        )
+        response = await api_client.post(
+            "/api/v1/events", json=body, headers=_headers(sender)
+        )
+        assert response.status_code == 403, response.text
+        assert response.json()["data"]["code"] == "event.delivery_forbidden"
+        _assert_no_stack(response.text)
+        assert await _event_count(f"agent:{sender.agent_id}:{raw_key}") == 0
+    finally:
+        await _drop_room(sender_room)
+
+
+async def test_room_event_mismatch_without_agent_id_does_not_consume_pagination(
     api_client: AsyncClient, two_owners: dict[str, AgentFixture]
 ) -> None:
-    """`payload.room_id` 与 `subject_id` 不一致必须 403，且不占受害者分页。
+    """真正会占分页的攻击形态：不带 `payload.agent_id`，SQL 可见性不会提前排除。
 
-    漏洞：授权与 Python 可见性看 `payload.room_id`（发送者房间），`GET /events` 的
-    SQL 分页却看 `subject_id`（受害者房间）。发送者用自己房间通过授权、把 subject
-    写成受害者房间，内容最终被 Python 隐藏，但 20 条就能把受害者 `limit=20` 挤成 0。
+    旧用例的 20 条都带 `payload.agent_id=发送者`，SQL 的 `payload.agent_id is null
+    or == viewer` 会在分页前把它们过滤掉，覆盖不到实际攻击。这里连续 30 条用
+    「自己房 `payload.room_id` + 受害者房 `subject_id` + 不带 `agent_id`」，受害者
+    在 limit=10/20/100 下都必须拿到自己的合法事件。
     """
     sender = two_owners["sender"]
     victim = two_owners["victim"]
@@ -609,34 +719,36 @@ async def test_room_event_payload_room_must_match_subject(
         )
         assert legit.status_code == 200, legit.text
 
-        for _ in range(20):
+        for _ in range(30):
             raw_key = f"{PREFIX}{uuid.uuid4().hex}"
             body = _body(type_="agent.config_requested", target=sender, dedupe_key=raw_key)
             body["subject_type"] = "room"
             body["subject_id"] = str(victim_room)
+            # 关键：不带 agent_id。否则 SQL 可见性会先按 agent_id 把这些行排掉，
+            # 分页挤占的回归就测不到。
             body["payload"] = {
-                "agent_id": str(sender.agent_id),
                 "target_agent_id": str(sender.agent_id),
                 "room_id": sender_room,
-                "reason": "room_id 与 subject 不一致",
+                "reason": "无 agent_id 的房间分页挤占",
             }
             response = await api_client.post(
                 "/api/v1/events", json=body, headers=_headers(sender)
             )
             assert response.status_code == 403, response.text
             assert response.json()["data"]["code"] == "event.delivery_forbidden"
+            _assert_no_stack(response.text)
             assert await _event_count(f"agent:{sender.agent_id}:{raw_key}") == 0
 
-        response = await api_client.get(
-            "/api/v1/events",
-            params={"types": "agent.config_requested", "limit": 20},
-            headers=_headers(victim),
-        )
-        assert response.status_code == 200, response.text
-        keys = [item["dedupe_key"] for item in response.json()["data"]["events"]]
-        assert f"agent:{victim.agent_id}:{legit_key}" in keys, (
-            "不一致事件挤掉了受害者分页"
-        )
+        expected = f"agent:{victim.agent_id}:{legit_key}"
+        for limit in (10, 20, 100):
+            response = await api_client.get(
+                "/api/v1/events",
+                params={"types": "agent.config_requested", "limit": limit},
+                headers=_headers(victim),
+            )
+            assert response.status_code == 200, response.text
+            keys = [item["dedupe_key"] for item in response.json()["data"]["events"]]
+            assert expected in keys, f"limit={limit} 时受害者事件被挤掉"
     finally:
         await _drop_room(sender_room)
         await _drop_room(victim_room)

@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：房间 id int64 边界与解析保护——非法输入不再冒泡 500（P2，2026-12-15）
+
+- **范围**：`shared/events/domain/authorization.py` 的 `_parse_room_id` / `_ensure_room_subject_consistent`；`tests/test_event_delivery_authorization_db.py` 用 24 条边界矩阵替换原「20 条同款重复」；`docs/event-catalog.md` / `docs/security.md` / `docs/api-reference.md` / `docs/standards/api-contract.md` 同步契约。不改表结构、不加迁移。
+- **漏洞**：`_parse_room_id` 只判正数，没有 int64 上限与异常保护。两个房间字段都写 `9223372036854775808` 会到 `room_member_ids` 抛 `DBAPIError`（value out of int64 range）；不写 `room_id` 但 `subject_id` 是越界值/5000 位数字串时，`int()` 抛 `ValueError` 或成员查询越界——生产都是 500。
+- **修法**：房间 id 统一收敛到 `0 < v <= 2^63-1`；字符串先看长度（>19 位直接拒绝，5000 位不进入 `int()`），`int()` 外包 `try/except (TypeError, ValueError, OverflowError)`；`subject_type=room` 时 `subject_id` 始终校验（payload 不写 `room_id` 也校验），显式 `null` 视为非法；任何解析失败在成员查询前 403 `event.delivery_forbidden`（`reason=room_subject_invalid` / `room_subject_mismatch`），不冒泡成 500。
+- **先红后绿**：24 条矩阵对上一 head `d17fc87e`（一次性库 `ashare_arena_fixdeliv6_c0c385bb`）**5 failed / 19 passed**——越界 subject、5000 位 subject、5000 位 payload 均以 `DBAPIError`/`ValueError` 冒泡，显式 `null` 被当成「未写」放行；修复后 `test_event_delivery_authorization_db.py` **45 passed**。矩阵覆盖 int64 上下界、越界 ±1、5000 位数字串、float、科学计数、布尔、null、空串、两字段正负混搭；响应体统一断言不含 `Traceback` / `DBAPIError` / `ValueError` / `asyncpg`。
+- **P3-2 分页回归（不带 agent_id）**：原 20 条都带 `payload.agent_id=发送者`，SQL 可见性会在分页前先按 `payload.agent_id` 排掉，覆盖不到真实攻击。分页用例改为「自己房 `payload.room_id` + 受害者房 `subject_id` + **不带 `agent_id`**」连发 30 条，受害者 `GET /events` 在 `limit=10/20/100` 都必须拿到自己的合法事件。对上一个一致性修复前的 head `d0c32834` 探测：30 条均 200 落库，受害者 `limit=10` 返回 `[]`；修复后全部 403 且三个 limit 都能拿到合法事件。
+- **P3-3 存量错位行**：写入闸只拦新事件，旧 head 可能已有错位行。`docs/security.md` 增加手工排查 SQL（覆盖 `subject_id` 非法、`payload.room_id` 显式 null/非法/不等于 subject 的情况）与清理口径：不加自动迁移，删除前备份/归档，修复 `subject_id` 等同改写 append-only 事实需审计。**取舍**：读侧 SQL 不改 `coalesce(payload->>'room_id', subject_id)`——避免房间过滤丢失 `subject_id` 索引；选择「写入强一致 + 上线前清存量」。
+- **变异**：把 `MAX_ROOM_ID` 改成 `2**63`（放行 int64 上界 +1）→ 矩阵 **2 failed / 22 passed**（`subject-int64-max-plus-one-no-payload`、`both-int64-max-plus-one` 均以 `DBAPIError` 冒泡）；还原 → 24 passed。
+- **门禁**（一次性库 `ashare_arena_fixdeliv6_c0c385bb`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量）：全量按「时敏文件先跑 + 其余全量」两段执行（`test_channel_link_code.py` 的模块级 `NOW` 在导入时固定，热机单命令跑超过 5 分钟后配对码按生产逻辑过期，与本片无关）——`tests/test_channel_link_code.py` **22 passed**；`pytest tests --ignore=tests/test_channel_link_code.py` **7319 passed / 71 skipped / 0 failed（878.09s，exit 0）**；随后用最终 **45 条**矩阵文件复跑（比全量收集时多出 2 条 `both-int64-*` 用例）**45 passed**，合计覆盖 **7343 passed / 71 skipped / 0 failed**。`ruff check app tests` 0；`mypy app` **534 errors / 119 files**，与 `c9132d27` 基线逐行 diff **新增 0 / 修复 0**；`check_docs.py` 0 error / 0 warning；`check-layering.py` **0 新增 / 4 存量**；`check-migration.py` **141 个迁移 / 0 新增 / 1 存量 + 单头**；`alembic check` 无漂移；`check_listener_version_bump --base origin/develop` 未改 listener 包。跑完 `DROP DATABASE … WITH (FORCE)`。
+
 ### ✅ 已落地：房间事件 `payload.room_id` / `subject_id` 一致性——堵住跨租户分页挤占（P2，2026-12-15）
 
 - **范围**：`shared/events/domain/authorization.py`（新增 `_parse_room_id` / `_ensure_room_subject_consistent`，在 `ensure_delivery_authorized` 最前面、任何 agent 分支之前校验）；`tests/test_event_delivery_authorization_db.py` 新增不一致 + 分页用例；`docs/event-catalog.md` / `docs/security.md` / `docs/api-reference.md` / `docs/standards/api-contract.md` 同步契约。不改表结构、不加迁移。
