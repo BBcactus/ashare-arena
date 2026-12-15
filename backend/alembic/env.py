@@ -8,8 +8,11 @@
      `alembic_version`/表，后到的一方撞 `UniqueViolationError`（`pg_type_typname_nsp_index`）
      或 `relation ... already exists`。修正前实测 **4 路并发 3 路失败**（命令与原文见
      runbook）。锁取在**一条独立的 asyncpg 连接**上（不跑迁移），拿不到就按
-     `ALEMBIC_LOCK_WAIT_MS` 等待，超时打印持有者并以退出码 3 快速失败
-     （`start-dev` 据此**跳过**启动，而不是起一个带病后端）。
+     `ALEMBIC_LOCK_WAIT_MS` 等待，超时打印持有者并以退出码 3 快速失败。
+     `start-dev` 收到退出码 3 时**不会**直接继续启动：它先跑
+     `scripts.check_alembic_at_head`（不拿锁的读）比对版本，库已到 head 才跳过本次
+     自动迁移继续启动，未到 head 则停止启动——持锁者可能是只读命令，也可能是还没升完
+     的另一路 upgrade，盲目跳过会起一个 schema 落后/半迁移的后端。
      为什么必须独立连接：见 `MigrationLock` 类注释（在迁移自己的事务连接上取会话锁，
      commit 会把它降级成事务锁并与 DDL 表锁成环 → 死锁，实测）。
   2. `lock_timeout`：拿到锁后把表锁超时收到 `ALEMBIC_LOCK_TIMEOUT_MS`（默认 5s）——
@@ -60,7 +63,8 @@ _DEFAULT_LOCK_WAIT_MS = 30_000
 #: 否则 `CREATE INDEX CONCURRENTLY`（20261264_execution_chain）会等它而僵持。
 _POLL_SECONDS = 0.5
 
-#: 拿不到迁移锁时的退出码。`start-dev.sh` / `start-dev.ps1` 据此**跳过**启动。
+#: 拿不到迁移锁时的退出码。`start-dev.sh` / `start-dev.ps1` 见到 3 会先用
+#: `scripts.check_alembic_at_head` 校验库版本：已到 head 才继续启动，未到则停止。
 EXIT_LOCK_BUSY = 3
 
 
@@ -163,8 +167,8 @@ class MigrationLock:
                     f"等待上限 {self.lock_wait_ms / 1000:.0f}s\n"
                     f"  持有者：{holders}\n"
                     "  处理：等它结束后重试；持有者进程被杀会自动释放，不会留下死锁。\n"
-                    f"  start-dev 脚本遇到退出码 {EXIT_LOCK_BUSY} 会跳过启动，"
-                    "不启一个带病后端。\n",
+                    f"  start-dev 脚本收到退出码 {EXIT_LOCK_BUSY} 会先校验库是否已到 head：\n"
+                    "  已到 head 才跳过本次自动迁移继续启动，未到则停止启动。\n",
                     file=sys.stderr,
                 )
                 await self.release()
@@ -304,6 +308,12 @@ def _acquire_lock_sync(connection: Connection) -> None:
 
     轮询用 `pg_try_advisory_lock` + `time.sleep`：这条路径只服务单进程的冒烟/测试，
     短暂阻塞事件循环可接受；生产路径（自己建连接）走异步轮询。
+
+    **复用连接的要求**（P3-2，评审）：会话级 advisory lock 只由显式 unlock / 连接关闭
+    释放，而这里**不**主动 unlock（unlock 会让后续迁移或冒烟步骤失去互斥）。所以调用方
+    必须保证命令结束时这条连接真的关掉：要么像 `alembic_roundtrip_smoke` 那样用
+    `NullPool` 且每次 `async with engine.connect()`，要么直接传入一次性连接。**不要**
+    把池化连接传进来——锁会跟着连接回到池里，被后续无关调用持有到该连接真正关闭。
     """
     lock_wait_ms = _env_ms("ALEMBIC_LOCK_WAIT_MS", _DEFAULT_LOCK_WAIT_MS)
     deadline = time.monotonic() + lock_wait_ms / 1000
@@ -321,7 +331,8 @@ def _acquire_lock_sync(connection: Connection) -> None:
                 "\n[fail] 拿不到迁移锁（同一张库上另一个 alembic 迁移正在跑）\n"
                 f"  锁键：pg_try_advisory_lock({_LOCK_KEY_SQL})，"
                 f"等待上限 {lock_wait_ms / 1000:.0f}s\n"
-                f"  start-dev 脚本遇到退出码 {EXIT_LOCK_BUSY} 会跳过启动。\n",
+                f"  start-dev 脚本收到退出码 {EXIT_LOCK_BUSY} 会先校验库是否已到 head，"
+                "未到则停止启动。\n",
                 file=sys.stderr,
             )
             raise SystemExit(EXIT_LOCK_BUSY)

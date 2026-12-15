@@ -861,6 +861,63 @@ async def test_auth_throttle_cleanup_deletes_hundred_thousand_rows_in_batches() 
     assert left == 0
 
 
+@module_loop
+async def test_auth_throttle_cleanup_stops_at_max_batches() -> None:
+    """单次清扫批数封顶：7 行 / 每批 3 / 最多 2 批 → 删 6 行 2 批，剩 1 行留给下一轮。
+
+    清扫在登录/注册请求路径上执行；没有批数上限时，大表会把某一个请求拖成几十秒。
+    这里断言「删得少但停得早」，多出来的过期行下一轮再删（幂等）。
+    """
+    now = now_utc()
+    tag = _tag()
+    prefix = mix_key_prefix(tag)
+    total = 7
+    retention_hours = 5
+    row_age = timedelta(hours=10)
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "INSERT INTO auth_throttle "
+                "(key, failures, window_started_at, locked_until, updated_at) "
+                "SELECT :prefix || g, 0, :now, NULL, :updated "
+                "FROM generate_series(1, :total) AS g"
+            ),
+            {
+                "prefix": prefix,
+                "now": now - row_age,
+                "updated": now - row_age,
+                "total": total,
+            },
+        )
+
+    async with session_scope() as session:
+        result = await SqlAuthThrottle(
+            session,
+            retention_hours=retention_hours,
+            cleanup_interval_seconds=0,
+            cleanup_batch_size=3,
+            cleanup_max_batches=2,
+        ).cleanup_expired(now=now)
+
+    assert (result.deleted, result.batches) == (6, 2)
+
+    async with session_scope() as session:
+        left = (
+            await session.execute(
+                text("SELECT count(*) FROM auth_throttle WHERE key LIKE :p"),
+                {"p": prefix + "%"},
+            )
+        ).scalar_one()
+    assert left == 1, "封顶后剩余过期行应留到下一轮，而不是被删光"
+
+    # 不留残行：本用例故意剩下 10h 前的过期行，别的用例（retention=5h）会把它算进
+    # 自己的 deleted 计数，造成与执行顺序相关的假红。
+    async with session_scope() as session:
+        await session.execute(
+            text("DELETE FROM auth_throttle WHERE key LIKE :p"), {"p": prefix + "%"}
+        )
+
+
 def mix_key_prefix(tag: str) -> str:
     """测试用 key 前缀；带唯一 tag，避免与其它用例/并发清扫互相踩。"""
     return f"test:bulk:{tag}:"

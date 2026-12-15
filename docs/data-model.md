@@ -1327,6 +1327,7 @@ CREATE INDEX ix_auth_throttle_updated_at (updated_at)
 > 成功登录删除对应 `user-login:username:*` / `admin-login:username:*` 行（清零）；IP 计数按窗口滚动。
 > 行按 `AUTH_THROTTLE_RETENTION_HOURS`（默认 24h）机会式清扫（`cleanup_expired`，`updated_at < cutoff` 且不在锁定期），并发清扫不误删活跃 key。
 > 清扫是**有界分批**：每批最多 `AUTH_THROTTLE_CLEANUP_BATCH_SIZE`（默认 1000）行、每批单独提交，
+> 单次最多 `AUTH_THROTTLE_CLEANUP_MAX_BATCHES`（默认 50）批（清扫跑在请求路径上，删不完的留到下一轮），
 > 返回 `{deleted, batches}`；无界 DELETE 会把行锁持到整条事务提交、undo 不可回收（见 `deployment.md` §四·补）。
 
 ### user_account（用户登录凭证，账号密码 → JWT）

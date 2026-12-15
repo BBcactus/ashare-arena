@@ -132,10 +132,26 @@ try {
 } finally {
     Pop-Location
 }
-# 退出码 3 = 另一路 `alembic upgrade` 正持迁移锁（backend/alembic/env.py 的
-# 单点 advisory lock，同库互斥）。此时跳过迁移继续启动：库已被/正被那一路升级。
+# 退出码 3 = 另一路 alembic 进程正持迁移锁（backend/alembic/env.py 的单点 advisory
+# lock，同库互斥；check/current/downgrade 也拿锁）。此时不能盲目跳过：库可能还没到
+# head。先跑 scripts.check_alembic_at_head（不拿锁的读）比对版本——
+#   已在 head → 跳过本次自动迁移继续启动；
+#   未到 head → 停止启动，不起 schema 落后/半迁移的后端。
 if ($migrateRc -eq 3) {
-    Write-Warning "另一路 alembic 迁移正持锁（退出码 3），跳过本次自动迁移继续启动。迟迟拿不到锁时先确认没有卡住的迁移进程；见 docs/deployment.md 四「迁移与回滚」。"
+    Write-Warning "另一路 alembic 进程正持迁移锁（退出码 3），先校验库是否已到 head..."
+    Push-Location (Join-Path $root "backend")
+    try {
+        & $py -m scripts.check_alembic_at_head
+        $headRc = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    if ($headRc -eq 0) {
+        Write-Warning "库已在 head，跳过本次自动迁移继续启动。"
+    } else {
+        Write-Warning "库未到 head（校验退出码 $headRc）：持锁的一方可能仍在升级，或持锁者只是只读命令。已停止启动，等迁移结束后重试；见 docs/deployment.md 四·补·2「并发迁移与锁」。"
+        exit 1
+    }
 } elseif ($migrateRc -ne 0) {
     Write-Warning "数据库迁移失败（alembic 退出码 $migrateRc），已停止启动。修好迁移或连接串再重试。"
     exit 1

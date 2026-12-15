@@ -401,6 +401,8 @@ class Settings(BaseSettings):
     auth_throttle_cleanup_interval_seconds: float = Field(default=600.0, gt=0)
     #: 清扫单批删除上限。无界 DELETE 会把行锁持到整条事务提交，大表上会拖住登录请求。
     auth_throttle_cleanup_batch_size: int = Field(default=1000, gt=0)
+    #: 单次清扫最多删几批（请求路径上执行，封顶避免某个登录请求替全表买单）。
+    auth_throttle_cleanup_max_batches: int = Field(default=50, gt=0)
     #: `auth_throttle` 中 IP 的 HMAC 密钥；留空 = 用 `USER_JWT_SECRET`（非 dev 已校验强随机）。
     auth_throttle_ip_hash_secret: str = ""
     # 新 agent 的默认授权（mandate 是硬约束，越权直接拒单）

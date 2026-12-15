@@ -138,8 +138,11 @@ fi
 
 # 2. 数据库迁移（幂等；失败必须停止启动——带病起来的服务只会在请求时才炸）
 # 迁移走 backend/alembic/env.py 里的单点 advisory lock（同库互斥、跨库无关）：
-#   - 退出码 3 = 另一路 `alembic upgrade` 正持锁（典型场景：另一个人也在起 start-dev）。
-#     此时**跳过**迁移继续启动——库已被/正被那一路升级，不是本机迁移失败。
+#   - 退出码 3 = 另一路 alembic 进程正持锁（不一定是 upgrade：check/current/downgrade
+#     也拿锁）。此时**不能盲目跳过**——库可能还没到 head。先跑
+#     `scripts.check_alembic_at_head`（不拿锁的读）比对版本：
+#       已在 head → 跳过本次自动迁移继续启动；
+#       未到 head → 停止启动，不起 schema 落后/半迁移的后端。
 #   - 其它非 0 = 迁移真的失败（连接串错 / DDL 报错），照旧停止启动。
 say "[2/5] 执行数据库迁移 (alembic upgrade head)..."
 if [ ! -x "$PY" ]; then
@@ -154,8 +157,17 @@ fi
 migrate_rc=0
 (cd "$ROOT/backend" && "$PY" -m alembic -c alembic.ini upgrade head) || migrate_rc=$?
 if [ "$migrate_rc" -eq 3 ]; then
-    warn "  ⚠️ 另一路 alembic 迁移正持锁（退出码 3），跳过本次自动迁移继续启动。"
-    warn "     若迟迟拿不到锁，先确认没有卡住的迁移进程；详见 docs/deployment.md §四「迁移与回滚」。"
+    warn "  ⚠️ 另一路 alembic 进程正持迁移锁（退出码 3），先校验库是否已到 head..."
+    head_rc=0
+    (cd "$ROOT/backend" && "$PY" -m scripts.check_alembic_at_head) || head_rc=$?
+    if [ "$head_rc" -eq 0 ]; then
+        warn "     库已在 head，跳过本次自动迁移继续启动。"
+    else
+        warn "  ✗ 库未到 head（校验退出码 $head_rc）：持锁的一方可能仍在升级，或持锁者只是只读命令。"
+        warn "    已停止启动，避免起一个 schema 落后/半迁移的后端。等迁移结束后重试；"
+        warn "    详见 docs/deployment.md §四·补·2「并发迁移与锁」。"
+        exit 1
+    fi
 elif [ "$migrate_rc" -ne 0 ]; then
     warn "  ✗ 数据库迁移失败（alembic 退出码 $migrate_rc），已停止启动。修好迁移或连接串再重试。"
     exit 1

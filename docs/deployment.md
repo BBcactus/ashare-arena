@@ -4,7 +4,7 @@ aliases: [Deployment, 部署]
 status: stable
 updated: 2026-12-15
 tags: [doc/guide, domain/ops]
-code_anchor: [backend/alembic/env.py, backend/app/identity/infrastructure/throttle.py, backend/app/core/config.py]
+code_anchor: [backend/alembic/env.py, backend/app/identity/infrastructure/throttle.py, backend/app/core/config.py, backend/scripts/check_alembic_at_head.py]
 ---
 
 # 部署 / 运维
@@ -366,8 +366,14 @@ server {
 - 拿到锁后把 `lock_timeout` 收到 `ALEMBIC_LOCK_TIMEOUT_MS`（默认 5s），迁移 DDL
   抢表锁被 idle 事务占着就快速失败，而不是让整库的读堵在锁队列里。
 
-`start-dev.sh` / `start-dev.ps1` 已按退出码区分：**3 = 另一路迁移持锁 → 跳过本次
-自动迁移继续启动**（库已被/正被那一路升级）；其它非 0 = 迁移真失败 → 停止启动。
+`start-dev.sh` / `start-dev.ps1` 已按退出码区分：**3 = 另一路 alembic 进程持锁 →
+先跑 `scripts.check_alembic_at_head`（不拿锁的读，比对 `alembic_version` 与离线
+`alembic heads`）**：库已到 head 才跳过本次自动迁移继续启动；**未到 head 则停止启动**，
+不起 schema 落后/半迁移的后端。其它非 0 = 迁移真失败 → 停止启动。
+
+> 为什么不能「3 就继续启动」：持锁者不一定是 upgrade（`check` / `current` /
+> `downgrade` 也拿锁，见 env.py 顶部注释），而且空库全链实测 41.9s、默认等待只有 30s
+> ——第二路必然超时退出 3，此时第一路还在升链，库根本没到 head（评审 P1 实测）。
 
 实测（本机 PG 16.15，同一张空库）：
 
@@ -376,6 +382,7 @@ server {
 | 4 路并发 `upgrade head`（141 个迁移，有锁） | **4/4 成功，39s**，无 `UniqueViolation` / 死锁 |
 | 同上、临时注释掉取锁（对照） | **3/4 失败**：`UniqueViolationError: duplicate key ... (alembic_version, 2200)` |
 | 4 路并发，同一把锁但按固定键（不按库名分域） | 其它库在迁移时全部等待超时（退出码 3）——故必须分域 |
+| 两路并发、第二路用默认 30s 等待（空库全链 41.9s） | 第二路 **31.6s 退出 3**；`start-dev` 校验 `alembic_version` 仍在链中 → **停止启动** |
 
 #### 3. 回滚顺序：先回代码，再降 schema
 
@@ -397,6 +404,29 @@ server {
 `autocommit_block()`（`CREATE INDEX CONCURRENTLY` 不能在事务里建），它之前的迁移会
 在那里提前提交。所以「迁移失败 = 全都没生效」不成立——中途失败时库停在一个已提交
 的中间版本，**要看 `alembic_version` 实际值**，不要假设回滚干净了。
+
+**中途失败（`autocommit_block` 之后报错）的恢复步骤**：典型现场是迁移在
+`20261264_execution_chain` 里报错（`lock_timeout` 抢 `ShareUpdateExclusive` 失败、
+回填 UPDATE 撞行锁），日志显示 revision 失败，但 `autocommit_block()` 里提交过的 DDL
+已经留在库里。评审用合成迁移复现过：`probe_t` 已建、`alembic_version` 为空；
+**直接重跑**会撞 `relation "probe_t" already exists`。
+
+1. **不要直接重跑** `upgrade head`。先确认停在哪：
+   `alembic current`（若报 `Can't locate revision` 见下节）或
+   `psql … -c "SELECT version_num FROM alembic_version;"`。停在 `20261264` **之前**
+   的 revision 才是这个现场。
+2. 核对 `20261264` 建的对象是否已存在（表/索引/列，`\d <表>` 或查 `pg_class` /
+   `pg_index`）：
+   - 对象齐全、数据也回填完 → `alembic stamp 20261264_execution_chain`，再
+     `alembic upgrade head` 续跑；
+   - 只建了一部分（例如索引建了、回填没跑）→ 按该迁移文件里的顺序手工补跑缺的
+     语句，核对数据完整后再 `stamp`。**不要**删掉已建对象重跑整条 revision——
+     回填通常很贵，而且删了也可能与并发读冲突。
+3. `CREATE INDEX CONCURRENTLY` 在**抢锁阶段**被 `lock_timeout` 打断时不会留下
+   INVALID 索引（PG 16 实测 `pg_index` 无残留），不需要 `DROP INDEX CONCURRENTLY`
+   收拾；只有语句本身执行到一半被杀才需要检查 `indisvalid`。
+4. 恢复后复核：`alembic current` 回到 head、`alembic check` 无漂移、应用日志无缺列
+   报错。改版本表之前先 `pg_dump` 一份（见下节）。
 
 #### 4. 旧 revision 恢复（`20261291_order_replaced_by` 的坑）
 

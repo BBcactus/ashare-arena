@@ -53,6 +53,24 @@ def _run_upgrade(url: str, *, wait_ms: int = 900_000) -> subprocess.CompletedPro
     )
 
 
+def _run_state_check(url: str) -> subprocess.CompletedProcess[str]:
+    """`start-dev` 在 alembic 退出码 3 之后跑的那个「库是否已在 head」判定。"""
+    return subprocess.run(
+        [sys.executable, "-m", "scripts.check_alembic_at_head"],
+        cwd=BACKEND,
+        env={
+            **os.environ,
+            "DATABASE_URL": url,
+            "ALL_PROXY": "",
+            "all_proxy": "",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+
+
 def _spawn_upgrade(url: str, *, wait_ms: int = 900_000) -> subprocess.Popen[str]:
     return subprocess.Popen(
         [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "head"],
@@ -105,7 +123,11 @@ def scratch_db() -> str:
 
 
 def test_two_concurrent_upgrades_both_succeed(scratch_db: str) -> None:
-    """两路并发 `upgrade head`：都成功，输出里没有 UniqueViolation / 死锁。"""
+    """两路并发 `upgrade head`：都成功，输出里没有 UniqueViolation / 死锁。
+
+    升完后还要满足 `start-dev` 的续跑前提：`check_alembic_at_head` 必须判定「已在
+    head」——否则退出码 3 之后脚本会拒绝启动。
+    """
     procs = [_spawn_upgrade(scratch_db) for _ in range(2)]
     outputs = [proc.communicate(timeout=1800)[0] for proc in procs]
     codes = [proc.returncode for proc in procs]
@@ -113,6 +135,16 @@ def test_two_concurrent_upgrades_both_succeed(scratch_db: str) -> None:
     combined = "\n".join(outputs)
     for marker in ("UniqueViolation", "deadlock detected", "already exists"):
         assert marker not in combined, combined[-4000:]
+
+    state = _run_state_check(scratch_db)
+    assert state.returncode == 0, state.stdout + state.stderr
+
+
+def test_state_check_rejects_db_below_head(scratch_db: str) -> None:
+    """空库（无 `alembic_version`）必须判「未到 head」：退出码 3 之后不能继续启动。"""
+    state = _run_state_check(scratch_db)
+    assert state.returncode == 1, state.stdout + state.stderr
+    assert "不在 head" in state.stderr
 
 
 def test_upgrade_then_lock_is_released(scratch_db: str) -> None:

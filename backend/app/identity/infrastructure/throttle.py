@@ -47,6 +47,11 @@ _BATCH_DELETE = text(
 #: 每批独立提交，锁窗口缩到毫秒级，批间让出事件循环。
 DEFAULT_CLEANUP_BATCH_SIZE = 1000
 
+#: 单次清扫最多删几批。清扫跑在登录/注册请求路径上（`_maybe_cleanup`），表很大时
+#: 「一万行一批删到空」会把某一个请求拖成数十秒。封顶后本轮删不完的过期行留到下一次
+#: 触发（默认间隔 10 分钟），宁可维护慢几轮，也不让单个请求替全表买单。
+DEFAULT_CLEANUP_MAX_BATCHES = 50
+
 
 @dataclass(frozen=True, slots=True)
 class CleanupResult:
@@ -67,6 +72,7 @@ class SqlAuthThrottle:
         retention_hours: float = 24.0,
         cleanup_interval_seconds: float = 600.0,
         cleanup_batch_size: int = DEFAULT_CLEANUP_BATCH_SIZE,
+        cleanup_max_batches: int = DEFAULT_CLEANUP_MAX_BATCHES,
     ) -> None:
         self.session = session
         self.retention_hours = retention_hours
@@ -74,6 +80,11 @@ class SqlAuthThrottle:
         # 0/负数退回默认：配置写错不该让清扫变成无界 DELETE 或除零。
         self.cleanup_batch_size = (
             cleanup_batch_size if cleanup_batch_size > 0 else DEFAULT_CLEANUP_BATCH_SIZE
+        )
+        self.cleanup_max_batches = (
+            cleanup_max_batches
+            if cleanup_max_batches > 0
+            else DEFAULT_CLEANUP_MAX_BATCHES
         )
 
     async def _locked_row(
@@ -102,15 +113,23 @@ class SqlAuthThrottle:
     async def cleanup_expired(self, *, now: datetime) -> CleanupResult:
         """分批删除超过保留期、且当前不在锁定期内的节流行。
 
-        **有界批次**：每批最多 `cleanup_batch_size` 行，按主键子查询取候选
-        （`DELETE ... WHERE key IN (SELECT key ... LIMIT n)`，等价于按 ctid 取）。
-        每批单独 `commit()`，所以行锁只持到该批结束；批间 `await asyncio.sleep(0)`
-        让出事件循环，避免一次清扫把请求处理卡住。
+        **有界批次**：每批最多 `cleanup_batch_size` 行，按 `ctid` 定向取候选
+        （`DELETE ... WHERE ctid IN (SELECT ctid ... LIMIT n)`）。每批单独 `commit()`，
+        所以行锁只持到该批结束；批间 `await asyncio.sleep(0)` 让出事件循环，避免一次
+        清扫把请求处理卡住。
+
+        **总批次封顶**：单次最多删 `cleanup_max_batches` 批（默认 50，即 5 万行），
+        删不完的过期行留给下一次触发。清扫在请求路径上，不能让某个登录请求替整张
+        大表买单。
 
         并发安全：`DELETE` 与业务写入走 PostgreSQL 行级锁；命中一条正被
         `SELECT ... FOR UPDATE` 或刚更新为活跃的行时，Postgres 会等锁后按最新
         版本重新判断 WHERE（READ COMMITTED），不会误删活跃 key。多个实例同时清扫
         只是重复执行同一条幂等条件，最多浪费一批扫描。
+
+        失败不吞：数据库报错（例如与并发写入互相等锁被 PG 杀掉一边）会按原异常抛出，
+        该请求 500。这是有意的——吞掉数据库错误会让节流静默失效，比一次 500 更危险；
+        下一轮触发会自动续删。
 
         调用方约定：本方法**会提交事务**，因此只应在 `record_failure` / `consume`
         开头（该 session 尚未有业务写入）被调用——见 `_maybe_cleanup`。若把它挪到
@@ -138,6 +157,8 @@ class SqlAuthThrottle:
             deleted += rows
             batches += 1
             if rows < self.cleanup_batch_size:
+                break
+            if batches >= self.cleanup_max_batches:
                 break
             await asyncio.sleep(0)
         return CleanupResult(deleted=deleted, batches=batches)
