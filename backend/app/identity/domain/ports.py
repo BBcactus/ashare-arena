@@ -44,6 +44,16 @@ class IdentityRepositoryPort(Protocol):
 
     async def get_agent(self, agent_id: UUID) -> Agent | None: ...
 
+    async def get_agent_for_update(self, agent_id: UUID) -> Agent | None:
+        """锁内重读 agent（`SELECT ... FOR UPDATE`，绕过会话身份映射）。
+
+        停启用的「读现状 → 写目标状态」必须在同一行锁内：否则管理员停用与 owner
+        恢复并发时，owner 先读 `paused`、管理员写 `disabled` 提交、owner 再写
+        `active`，终态被覆盖成 active（PR #344 复评 P3）。锁住行后再判定，
+        第二方要么看到新状态被拒，要么自己的写排在对方之后、由管理员最后落定。
+        """
+        ...
+
     async def get_agent_by_principal(self, principal_id: UUID) -> Agent | None: ...
 
     async def list_agents(self) -> list[Agent]: ...

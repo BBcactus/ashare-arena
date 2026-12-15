@@ -29,11 +29,15 @@ from httpx import AsyncClient
 from sqlalchemy import text
 from starlette.requests import Request
 
+from app.agent.application.admin_agent_ops import UpdateAgentStatus
+from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.core.config import settings
 from app.identity.api.deps import authenticate_key
-from app.identity.application.agents import hash_secret
+from app.identity.application.agents import SetAgentStatus, hash_secret
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.events.api import routes as events_routes
 from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import Conflict
 from app.shared.kernel.jwt import encode_token
 
 LOOP_SCOPE = "session"
@@ -286,7 +290,8 @@ async def test_user_jwt_with_disabled_agent_rejected_on_read(
 
     response = await api_client.get("/api/v1/agent/me", headers=_agent_headers(owned))
 
-    assert response.status_code == 401, response.text
+    # 403 而不是 401：前端 `api.ts` 对 401 清登录态，凭据本身没坏，坏的是 agent 可用性。
+    assert response.status_code == 403, response.text
     assert response.json()["data"]["code"] == "agent.disabled"
 
 
@@ -300,7 +305,7 @@ async def test_user_jwt_with_disabled_agent_rejected_on_write(
         "/api/v1/notes", json=_note_body(), headers=_agent_headers(owned)
     )
 
-    assert response.status_code == 401, response.text
+    assert response.status_code == 403, response.text
     assert response.json()["data"]["code"] == "agent.disabled"
     assert await _count_notes(owned.agent_id) == 0
 
@@ -308,7 +313,7 @@ async def test_user_jwt_with_disabled_agent_rejected_on_write(
 async def test_user_jwt_with_disabled_agent_rejected_on_order(
     api_client: AsyncClient, spawn_owned: Spawn
 ) -> None:
-    """下单必须在身份闸就被拒 401，不能走到 `409 order.session_closed`。"""
+    """下单必须在身份闸就被拒 403，不能走到 `409 order.session_closed`。"""
     owned = await spawn_owned()
     await _set_status(owned.agent_id, "disabled")
 
@@ -318,7 +323,7 @@ async def test_user_jwt_with_disabled_agent_rejected_on_order(
         headers=_agent_headers(owned),
     )
 
-    assert response.status_code == 401, response.text
+    assert response.status_code == 403, response.text
     assert response.json()["data"]["code"] == "agent.disabled"
 
 
@@ -408,3 +413,106 @@ async def test_sse_stream_ends_when_agent_disabled(
     await _set_status(owned.agent_id, "disabled")
     await asyncio.wait_for(task, timeout=5)
     assert task.done() and task.exception() is None
+
+# ---------------------------------------------------------------- P3 作用域 / 并发
+
+
+async def test_disabled_agent_selection_keeps_user_scoped_routes(
+    api_client: AsyncClient, spawn_owned: Spawn
+) -> None:
+    """策略目录归属用户、不依赖 agent：JWT 选中停用 agent 时 current_actor 回退为
+    user actor，`/strategy/playbooks` 保持 200（不能被 401 踢去登录页）。"""
+    owned = await spawn_owned()
+    await _set_status(owned.agent_id, "disabled")
+
+    response = await api_client.get(
+        "/api/v1/strategy/playbooks", headers=_agent_headers(owned)
+    )
+
+    assert response.status_code == 200, response.text
+
+
+async def test_disabled_agent_rejected_on_agent_scope_read_and_write(
+    api_client: AsyncClient, spawn_owned: Spawn
+) -> None:
+    """`require_agent_scope` 对停用 agent 的 outputs 读写都按「停用即全停」拒 403+code。"""
+    owned = await spawn_owned()
+    await _set_status(owned.agent_id, "disabled")
+    headers = _agent_headers(owned)
+
+    read = await api_client.get(
+        f"/api/v1/agents/{owned.agent_id}/outputs", headers=headers
+    )
+    assert read.status_code == 403, read.text
+    assert read.json()["data"]["code"] == "agent.disabled"
+
+    write = await api_client.post(
+        f"/api/v1/agents/{owned.agent_id}/outputs",
+        json={"kind": "diary", "title": "停用不该写入", "content": "x", "slug": "p344"},
+        headers=headers,
+    )
+    assert write.status_code == 403, write.text
+    assert write.json()["data"]["code"] == "agent.disabled"
+
+
+async def test_owner_activation_cannot_override_concurrent_admin_disable(
+    spawn_owned: Spawn,
+) -> None:
+    """owner 读→写必须锁 agent 行：并发管理员停用不能被 owner 的 active 覆盖。
+
+    时序：owner 先拿到行锁（`get_agent_for_update`）并停住 → 管理员发停用
+    （UPDATE 排在行锁后）→ owner 写 active 提交 → 管理员随后写 disabled。
+    修复前 owner 用无锁 `get_agent` 读 `paused`，管理员停用先提交，owner 再写
+    active，终态被覆盖成 active——本用例红。
+    """
+    owned = await spawn_owned(status="paused")
+    read_started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _PausingRepo(SqlIdentityRepository):
+        def __init__(self, session, *, pause_on_read: bool = True) -> None:
+            super().__init__(session)
+            self._pause_on_read = pause_on_read
+            self._paused = False
+
+        async def _pause(self, agent):
+            if self._pause_on_read and not self._paused and agent is not None:
+                self._paused = True
+                read_started.set()
+                await release.wait()
+            return agent
+
+        async def get_agent_for_update(self, agent_id):
+            return await self._pause(await super().get_agent_for_update(agent_id))
+
+        async def get_agent(self, agent_id):  # 旧实现的路径也停一下（变异守卫）
+            return await self._pause(await super().get_agent(agent_id))
+
+    async def _owner_activate() -> str:
+        async with session_scope() as session:
+            try:
+                await SetAgentStatus(_PausingRepo(session)).execute(
+                    agent_id=owned.agent_id, status="active"
+                )
+                return "activated"
+            except Conflict as exc:
+                return exc.code
+
+    async def _admin_disable():
+        await read_started.wait()
+        async with session_scope() as session:
+            return await UpdateAgentStatus(SqlAdminAgentRepository(session)).execute(
+                owned.agent_id, "disabled"
+            )
+
+    owner_task = asyncio.create_task(_owner_activate())
+    await asyncio.wait_for(read_started.wait(), timeout=5)
+    admin_task = asyncio.create_task(_admin_disable())
+    # 让管理员的 UPDATE 先排到 owner 持有的行锁上再放行 owner。
+    await asyncio.sleep(0.2)
+    release.set()
+    owner_result = await asyncio.wait_for(owner_task, timeout=10)
+    await asyncio.wait_for(admin_task, timeout=10)
+
+    assert await _agent_status(owned.agent_id) == "disabled"
+    assert owner_result in ("activated", "agent.status_terminal")

@@ -405,6 +405,25 @@ class SqlIdentityRepository:
             return None
         return (await self._with_links([_agent(row)]))[0]
 
+    async def get_agent_for_update(self, agent_id: UUID) -> Agent | None:
+        """锁内重读 agent：`populate_existing` 保证用库里的值，不拿身份映射快照。
+
+        停启用（`SetAgentStatus`）在同一事务里先锁行再判状态、再写；管理员停用
+        与 owner 恢复并发时，后到的一方要么读到 disabled 被 409 拒，要么写入排在
+        对方之后（由管理员最后落定），不会互相覆盖。
+        """
+        row = (
+            await self.session.execute(
+                select(AgentRow)
+                .where(AgentRow.id == agent_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        return (await self._with_links([_agent(row)]))[0]
+
     async def get_agents(self, agent_ids: list[UUID]) -> dict[UUID, Agent]:
         """批量取 agent（榜单一次查完，避免逐行 N+1）。"""
         ids = list(dict.fromkeys(agent_ids))

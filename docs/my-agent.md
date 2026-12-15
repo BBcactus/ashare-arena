@@ -112,8 +112,11 @@ owner 要的「管理 / 事件 / 行动 / 日记 / 记忆」，落到已有的�
     同一把旧 key 立刻复活；停用是终态，恢复只能吊销凭据后重新接入。`paused → active` 仍然正常，目标等于现状仍幂等。
   - **停用即全停**：管理员停用（`disabled` 终态）或软删后，该 agent 的 apikey 在 REST 与 MCP 一律被认证层拒绝
     （`agent.disabled` / `agent.deleted`），既有 key 不批量吊销但全部不可用，工具调用一次都不会执行；
-    用户 JWT + `X-Arena-Agent` 选中该 agent 的写路径同样 401（只读历史入口 `require_read_agent` 除外）；
-    撮合与保护 trigger 也会跳过它的在途委托 / ARMED 腿（见 `docs/trading-engine.md`）。
+    用户 JWT + `X-Arena-Agent` 选中该 agent 的写路径与 agent 作用域接口（outputs 读写）同样 **403** 对应错误码
+    （只读历史入口 `require_read_agent` 除外）；撮合与保护 trigger 也会跳过它的在途委托 / ARMED 腿
+    （见 `docs/trading-engine.md`）。
+    403 而不是 401：凭据本身没坏，坏的是所选 agent 的可用性；前端只对「会话失效类」401 清登录态，
+    报 401 会把正在看页面的用户踢回登录页。
     停用不可逆，恢复只能吊销凭据后重新接入，旧 key 不会因任何状态变化复活。`paused` 不在其中——暂停只停唤醒。
   - 幂等：目标状态与现状相同直接返回，不重复发事件。
 - 每次状态变更落一条 `agent.status_changed`（P1，`dedupe_key=agent.status_changed:{id}:{as_of}`）+ 一条 `audit_log`（`action=my.agent.status`）。

@@ -613,6 +613,7 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | POST | `/agents/{agent_id}/outputs` | 写入（按 `(agent_id, slug)` upsert），body 见下 |
 | DELETE | `/agents/{agent_id}/outputs/{slug}` | 软删除（`deleted_at` 置位，盘上正文留档）；已删/不存在 404 |
 
+- **停用/软删 agent 的产出接口整体关闭**：`require_agent_scope` 在读与写两条路径都拒——停用 → 403 `agent.disabled`（两种凭证一致）；软删 → 用户 JWT 404 `agent.not_owned`（不泄露是否存在）、apikey 403 `agent.deleted`。只读历史口子只给 `include_deleted=True` 的聊天/记忆入口，不扩散到 agent 私有产出。
 - 请求体：`{kind, title, content, path?, slug?, visibility?, room_id?, as_of?, trace_id?, confirm_share?}`。
   `path` 与 `slug` 至少给一个；给了 `path` 就用**文件名（含日期前缀）当 slug**，且 kind 段必须与 `kind` 一致。
 - `kind` ∈ `diary | plan_review | daily_review | research | note`（否则 422 `output.invalid_kind`）。

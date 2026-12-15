@@ -95,12 +95,30 @@ def agent_access_block_reason(agent: Agent) -> str | None:
     `disabled` 是管理员停用/删除的终态（`docs/my-agent.md` §7）：既有 key 不批量吊销，
     但认证层一律拒绝。软删（`deleted_at` 非空）走更具体的 `agent.deleted`。
     **`paused` 不在这里**：暂停只停唤醒，凭据与工具调用照旧。
+
+    判定顺序固定 **deleted 优先**：软删会把 `status` 也写成 `disabled`，先看
+    `deleted_at` 才不会把「删了」报成「停了」（错误码要稳定，客户端按码分支）。
     """
     if agent.deleted_at is not None:
         return "agent.deleted"
     if agent.status == AgentStatus.DISABLED:
         return "agent.disabled"
     return None
+
+
+def raise_agent_access_blocked(agent: Agent) -> None:
+    """用户 JWT / agent 作用域路径的阻断：命中停用/软删抛 403（不是 401）。
+
+    为什么是 403：前端 `frontend/src/lib/api.ts` 对 401 清登录态（`readEnvelope`），
+    把「agent 被停用」报成 401 会把用户踢回登录页——凭据本身没坏，坏的是所选
+    agent 的可用性。401 只留给凭据无效（apikey 失效、JWT 过期/吊销）。
+    apikey 认证入口仍走 401（`Authenticate`），那是凭证通道自己的语义。
+    """
+    reason = agent_access_block_reason(agent)
+    if reason == "agent.deleted":
+        raise Forbidden("agent 已删除，不能执行该操作", code=reason)
+    if reason == "agent.disabled":
+        raise Forbidden("agent 已停用，不能执行该操作", code=reason)
 
 
 def _ensure_agent_can_issue_credential(agent: Agent, *, what: str = "apikey") -> None:
@@ -766,7 +784,9 @@ class SetAgentStatus:
                 detail={"status": target.value},
             )
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
+        # 锁行后再判现状：并发下「管理员停用」与「owner 恢复」不能各自基于旧快照
+        # 改写对方的结果（PR #344 复评 P3）。锁在 commit 时释放。
+        agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         if agent.status == AgentStatus.DISABLED:

@@ -18,7 +18,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -29,6 +29,7 @@ from app.core.config import Settings
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
+from app.trading.application.auction import SettleOpenAuction
 from app.trading.application.matching import MatchSummary, OrderMatcher
 from app.trading.application.trigger_engine import TriggerEngine
 from app.trading.domain.models import (
@@ -41,6 +42,10 @@ from app.trading.domain.models import (
 )
 from app.trading.domain.trigger import OrderTrigger, TriggerKind, TriggerStatus
 from app.trading.infrastructure.sql_repository import SqlTradingRepository
+from tests.test_trading_order_atomicity_db import (
+    _cleanup_settlements,
+    _seed_security,
+)
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -414,3 +419,111 @@ async def test_armed_trigger_does_not_fire_for_disabled_agent() -> None:
         if account_id is not None:
             await _cleanup_account(account_id)
         await _cleanup_agents([(principal_id, agent_id)])
+
+# ---------------------------------------------------------------- 09:25 竞价结算
+
+AUCTION_DAY = date(2010, 11, 18)
+AUCTION_PLACE_NOW = datetime(2010, 11, 18, 9, 16, 0, tzinfo=CN_TZ)
+AUCTION_QUOTE_AS_OF = datetime(2010, 11, 18, 9, 24, 30, tzinfo=CN_TZ)
+AUCTION_SETTLE_NOW = datetime(2010, 11, 18, 9, 25, 10, tzinfo=CN_TZ)
+
+
+class _AuctionMarket(_FakeMarket):
+    """竞价结算用：`auction_quote` 回同一份行情（价位 10.00，买单限价 10.00 可成交）。"""
+
+    async def quote(self, code: str) -> QuoteView:
+        return QuoteView(
+            code=code,
+            name="长江电力",
+            price=Decimal("10.00"),
+            prev_close=Decimal("10.00"),
+            limit_up=Decimal("11.00"),
+            limit_down=Decimal("9.00"),
+            as_of=AUCTION_QUOTE_AS_OF,
+            ingested_at=AUCTION_QUOTE_AS_OF,
+            trade_date=AUCTION_DAY,
+            source="test",
+        )
+
+    async def auction_quote(self, code: str) -> QuoteView:
+        return await self.quote(code)
+
+    async def book(self, code: str) -> BookView:
+        book = await super().book(code)
+        return BookView(
+            code=book.code,
+            bids=book.bids,
+            asks=book.asks,
+            ts=AUCTION_QUOTE_AS_OF,
+            ingested_at=AUCTION_QUOTE_AS_OF,
+            trade_date=AUCTION_DAY,
+            source=book.source,
+        )
+
+
+async def _seed_auction_order(agent_id: UUID) -> tuple[UUID, int]:
+    """竞价池里一张买单：账户冻 1000 元，委托 `auction_pending=True`。"""
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        account = await repo.add_account(
+            Account(
+                id=None,
+                principal_id=uuid.uuid4(),
+                initial_capital=Decimal("100000.00"),
+                cash=Decimal("100000.00"),
+                withdrawable_cash=Decimal("99000.00"),
+                frozen_cash=Decimal("1000.00"),
+            )
+        )
+        assert account.id is not None
+        order = await repo.add_order(
+            Order(
+                account_id=account.id,
+                code=CODE,
+                side=Side.BUY,
+                price=Decimal("10.00"),
+                qty=100,
+                submitted_at=AUCTION_PLACE_NOW,
+                agent_id=agent_id,
+                auction_pending=True,
+            )
+        )
+        assert order.id is not None
+        return account.id, order.id
+
+
+async def test_auction_settlement_does_not_fill_disabled_agent_order() -> None:
+    """停用 agent 的竞价单不在 09:25 成交：解冻 → cancelled，无 trade。"""
+    principal_id, agent_id = await _spawn_agent()
+    account_id: UUID | None = None
+    security_inserted = await _seed_security(CODE)
+    try:
+        account_id, order_id = await _seed_auction_order(agent_id)
+        async with session_scope() as session:
+            summary = await SettleOpenAuction(
+                SqlTradingRepository(session), _AuctionMarket(), _settings()
+            ).execute(now=AUCTION_SETTLE_NOW)
+
+        assert summary.filled_orders == 0, summary
+        status, reason = await _order_row(order_id)
+        assert status == "cancelled", status
+        assert "停用" in reason, reason
+        assert await _trade_count(account_id) == 0
+        async with session_scope() as session:
+            frozen_cash = (
+                await session.execute(
+                    text("select frozen_cash from capital_account where id = :aid"),
+                    {"aid": account_id},
+                )
+            ).scalar_one()
+        assert frozen_cash == Decimal("0.00"), frozen_cash
+    finally:
+        await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
+        if account_id is not None:
+            await _cleanup_account(account_id)
+        await _cleanup_agents([(principal_id, agent_id)])
+        if security_inserted:
+            async with session_scope() as session:
+                await session.execute(
+                    text("DELETE FROM securities WHERE code = :code"), {"code": CODE}
+                )
