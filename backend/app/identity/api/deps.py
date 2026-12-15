@@ -35,6 +35,7 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Forbidden, NotFound, Unauthorized
 from app.shared.kernel.jwt import TokenError, decode_token
 from app.shared.kernel.time import now_utc
+from app.shared.security.auth_dependency import auth_dependency
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +165,7 @@ async def _resolve_agent(request: Request, *, include_deleted: bool) -> AgentIde
     return await dev_identity()
 
 
+@auth_dependency
 async def require_agent(request: Request) -> AgentIdentity:
     """需要 agent 身份（MCP 工具 / 会话接口）。
 
@@ -172,6 +174,7 @@ async def require_agent(request: Request) -> AgentIdentity:
     return await _resolve_agent(request, include_deleted=False)
 
 
+@auth_dependency
 async def require_read_agent(request: Request) -> AgentIdentity:
     """只读历史入口的 agent 身份：用户 JWT 可以选自己名下已软删的 agent。
 
@@ -191,6 +194,7 @@ def owner_key_matches(request: Request) -> bool:
     return _token_matches(provided, settings.zt_owner_key)
 
 
+@auth_dependency
 async def require_owner(request: Request) -> str:
     """需要 owner 通道（管理 agent / 签发 apikey）。返回 actor_id。
 
@@ -235,6 +239,7 @@ ReadAgentIdentityDep = Annotated[AgentIdentity, Depends(require_read_agent)]
 OwnerDep = Annotated[str, Depends(require_owner)]
 
 
+@auth_dependency
 async def require_owner_when_registration_closed(request: Request) -> None:
     """`POST /auth/register` 的条件鉴权：自助注册关闭时才要求 owner key（评审 P2-3）。
 
@@ -247,6 +252,7 @@ async def require_owner_when_registration_closed(request: Request) -> None:
         await require_owner(request)
 
 
+@auth_dependency
 async def require_owner_identity(identity: AgentIdentityDep) -> AgentIdentity:
     """「人」这一侧的 agent 身份：用户 JWT 或本地 dev 无凭证兜底；agent apikey 一律 403。
 
@@ -329,6 +335,7 @@ class EventPublisher:
         return key
 
 
+@auth_dependency
 async def require_event_publisher(request: Request) -> EventPublisher:
     """写事件通道的严格凭证：agent apikey、owner key 或服务间 token，匿名一律 401。
 
@@ -389,6 +396,7 @@ EventPublisherDep = Annotated[EventPublisher, Depends(require_event_publisher)]
 USER_HEADER = "Authorization"
 
 
+@auth_dependency
 async def require_user(request: Request) -> UserContext:
     """需要用户身份（前端登录后的 `/my/*` 接口）：`Authorization: Bearer <jwt>`。
 
@@ -478,6 +486,7 @@ class AgentScope:
     user_id: UUID | None = None
 
 
+@auth_dependency
 async def require_agent_scope(request: Request, agent_id: UUID) -> AgentScope:
     """路径里的 `agent_id` 必须归调用方所有：JWT 查归属，apikey/dev 查自身。
 
@@ -526,6 +535,7 @@ class WakeReader:
     agent_id: UUID | None
 
 
+@auth_dependency
 async def require_wakes_reader(request: Request) -> WakeReader:
     """唤醒队列读权限：owner key → 任意；agent apikey / 用户 JWT / dev → 只看自己。
 
@@ -542,6 +552,7 @@ async def require_wakes_reader(request: Request) -> WakeReader:
 WakeReaderDep = Annotated[WakeReader, Depends(require_wakes_reader)]
 
 
+@auth_dependency
 async def require_owner_or_service(request: Request) -> str:
     """运维通道（`POST /wakes/reap`）：owner key 或服务间 token，agent apikey 403。
 

@@ -18,6 +18,13 @@
 # 并始终带 --no-proxy-headers：转发头（X-Forwarded-*）的信任只由应用层按
 # TRUSTED_PROXY_CIDRS 决定；uvicorn 的代理层会改写 scope["client"]，令
 # 应用层拿不到真实 TCP 对端、CIDR 校验失效。
+#
+# --http app.core.http_protocols:HeaderTimeoutProtocol（item 153）：uvicorn 原生没有
+# 「读请求头超时」，慢头/半开连接会在应用看到请求前长期占位。该协议类读取 .env 的
+# SERVER_LIMIT_CONCURRENCY / SERVER_TIMEOUT_HEADER_SECONDS /
+# SERVER_TIMEOUT_KEEP_ALIVE_SECONDS 并在 uvicorn 原生 limit_concurrency（超限 503）与
+# timeout_keep_alive 机制上补读头超时（408 request.header_timeout）。手敲 uvicorn 也
+# 必须带这个 --http，否则这三项不生效。
 [Unit]
 Description=ashare-arena backend (FastAPI + MCP)
 After=network-online.target postgresql.service
@@ -39,6 +46,7 @@ EnvironmentFile=/srv/ashare-arena/backend/.env
 ExecStart=/srv/ashare-arena/backend/.venv/bin/python -m uvicorn app.main:app \
     --host 127.0.0.1 --port 8700 \
     --no-proxy-headers --no-server-header \
+    --http app.core.http_protocols:HeaderTimeoutProtocol \
     --timeout-graceful-shutdown 30
 # SSE / 事件流长连接需要时间收尾；大于 uvicorn 的 30s 优雅关闭上限
 KillSignal=SIGTERM

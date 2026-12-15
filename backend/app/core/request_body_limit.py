@@ -44,7 +44,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.shared.audit.context import client_ip
-from app.shared.kernel.trace import get_trace_id, new_trace_id, normalize_trace_id
+from app.shared.kernel.trace import trace_id_for_headers
 
 logger = logging.getLogger(__name__)
 
@@ -52,19 +52,8 @@ _PATH_MAX_CHARS = 200
 
 
 def _incoming_trace_id(scope: Scope) -> str:
-    """取 trace_id：上下文已有就用（TraceMiddleware 在更内层时不保证），否则读请求头。
-
-    找不到或形状不合法就新生成一个；响应头与 warning 用同一个值，至少能互相对上。
-    """
-    current = get_trace_id()
-    if current:
-        return current
-    for name, value in scope.get("headers", []):
-        if name.lower() == b"x-trace-id":
-            candidate = normalize_trace_id(value.decode("latin-1"))
-            if candidate:
-                return candidate
-    return new_trace_id()
+    """取 trace_id：上下文已有就用（TraceMiddleware 在更内层时不保证），否则读请求头。"""
+    return trace_id_for_headers(scope.get("headers", []))
 
 #: 稳定错误码（前端按 `data.code` 判断）。
 BODY_TOO_LARGE_CODE = "request.body_too_large"

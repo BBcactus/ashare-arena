@@ -31,6 +31,7 @@ from app.shared.infra.db import get_session, session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.trace import get_trace_id
+from app.shared.security.auth_dependency import auth_dependency
 from app.strategy.application.playbooks import (
     CreatePlaybook,
     DeletePlaybook,
@@ -89,6 +90,7 @@ async def _admin_principal(request: Request) -> AdminPrincipal | None:
         )
 
 
+@auth_dependency
 async def current_actor(request: Request) -> Actor:
     """先认后台会话（带 CSRF 闸），再退 agent 凭证（apikey / 用户 JWT）。"""
     principal = await _admin_principal(request)
@@ -132,6 +134,7 @@ async def current_actor(request: Request) -> Actor:
 _ActorDep = Annotated[Actor, Depends(current_actor)]
 
 
+@auth_dependency
 async def current_viewer(request: Request) -> Actor:
     """GET 专用：与 `current_actor` 同一口径，保留独立依赖名方便审计/扩展。
 

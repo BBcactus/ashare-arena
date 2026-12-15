@@ -119,11 +119,15 @@ def _count_parser_calls(monkeypatch) -> list[int]:
 
 
 async def test_oversize_content_length_is_413_without_reading_body() -> None:
-    """Content-Length 已超上限：中间件直接 413，内层 app 一个字节都不拉。"""
+    """Content-Length 已超上限：中间件直接 413，内层 app 一个字节都不拉。
+
+    用公开的 body 路由（登录）验证体上限本身；受保护路由的匿名超限请求由
+    鉴权预检先回 401（item 153，见 tests/test_route_auth_precheck.py），不会走到 413。
+    """
     status, body, consumed = await _call_asgi(
         _app(),
         method="POST",
-        path="/api/v1/rooms/1/messages",
+        path="/api/v1/auth/login",
         headers={
             "host": "test",
             "content-type": "application/json",
@@ -303,11 +307,26 @@ async def test_single_file_part_still_uploads(monkeypatch, tmp_path) -> None:
 FRAME_LIMIT = max(4096, LIMIT // 1024)
 
 
-async def test_one_byte_frames_are_capped_by_derived_limit() -> None:
-    """1 字节帧不能靠帧数把单核打满；上限按字节上限推导（12288 帧）。"""
+async def test_one_byte_frames_are_capped_by_derived_limit(monkeypatch) -> None:
+    """1 字节帧不能靠帧数把单核打满；上限按字节上限推导（12288 帧）。
+
+    item 153 后受保护路由先鉴权再读 body：这里用依赖覆写模拟「已通过鉴权」，
+    让帧数闸门真正生效（匿名请求会在读 body 前 401）。
+    """
+    from app.identity.api.deps import require_user
+
+    app = _app()
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        require_user,
+        lambda: SimpleNamespace(
+            user=SimpleNamespace(id=agent_uuid(11), username="test-user"),
+            principal_id=agent_uuid(12),
+        ),
+    )
     chunks = [b"x"] * (FRAME_LIMIT + 50)  # 总字节仍然很小
     status, body, consumed = await _call_asgi(
-        _app(),
+        app,
         method="POST",
         path="/api/v1/rooms/1/messages",
         headers={
@@ -325,12 +344,29 @@ async def test_one_byte_frames_are_capped_by_derived_limit() -> None:
     assert sum(consumed) <= FRAME_LIMIT + 1  # 咬的是帧数闸门
 
 
-async def test_8kib_chunks_10mib_not_frame_rejected() -> None:
-    """正常慢网/8KiB 分块的 10MiB 上传不能被帧上限误杀（评审 P2-1）。"""
+async def test_8kib_chunks_10mib_not_frame_rejected(monkeypatch) -> None:
+    """正常慢网/8KiB 分块的 10MiB 上传不能被帧上限误杀（评审 P2-1）。
+
+    item 153 后受保护路由先鉴权再读 body：这里用依赖覆写模拟「已通过鉴权」，
+    让 body 真正被读满 1280 帧，仍然只验证帧闸门不误杀。
+    """
+    from types import SimpleNamespace
+
+    from app.identity.api.deps import require_user
+
+    app = _app()
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        require_user,
+        lambda: SimpleNamespace(
+            user=SimpleNamespace(id=agent_uuid(9), username="test-user"),
+            principal_id=agent_uuid(10),
+        ),
+    )
     chunk_size = 8 * 1024
     chunks = [b"x" * chunk_size] * (10 * MIB // chunk_size)  # 1280 帧
     status, body, consumed = await _call_asgi(
-        _app(),
+        app,
         method="POST",
         path="/api/v1/rooms/1/messages",
         headers={
@@ -342,7 +378,7 @@ async def test_8kib_chunks_10mib_not_frame_rejected() -> None:
     )
 
     assert len(consumed) == len(chunks)  # 没在中途被帧闸门打断
-    assert status in (400, 401, 422)  # 读完 body 后按业务/鉴权拒绝
+    assert status in (400, 422)  # 读完 body 后按 body 校验拒绝（鉴权已过）
     assert _code(body) != "request.body_too_many_frames"
 
 

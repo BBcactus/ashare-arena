@@ -97,10 +97,15 @@ from app.core.auth_config import (
     cors_allow_credentials,
     validate_auth_settings,
 )
-from app.core.config import settings, validate_request_body_settings
+from app.core.config import (
+    settings,
+    validate_request_body_settings,
+    validate_server_limit_settings,
+)
 from app.core.middleware import SecurityHeadersMiddleware, TraceMiddleware
 from app.core.openapi_security import apply_openapi_security, openapi_paths
 from app.core.request_body_limit import RequestBodyLimitMiddleware
+from app.core.route_auth_precheck import RouteAuthPrecheckMiddleware
 from app.identity.api.admin_admin_routes import router as admin_admin_router
 from app.identity.api.admin_routes import router as admin_router
 from app.identity.api.admin_user_routes import router as admin_user_router
@@ -333,6 +338,7 @@ async def lifespan(app: FastAPI):
     )
     # 安全/成本闸门的配置先于一切副作用校验：dev 也拒绝静默降级。
     validate_request_body_settings(settings)
+    validate_server_limit_settings(settings)
     # 鉴权配置先于一切副作用校验（item 92）：非 dev 环境的弱配置直接拒绝启动，
     # 不能等到匿名请求用 dev 兜底建出 agent/签出 apikey 才发现。
     for warning in validate_auth_settings(settings):
@@ -1305,6 +1311,13 @@ app.add_middleware(
     max_body_seconds=settings.max_request_body_seconds,
     min_body_rate=settings.max_request_body_min_rate_bytes_per_second,
     trust_proxy_headers=settings.trust_proxy_headers,
+)
+# 鉴权前置必须在 body 上限层之外（先鉴权：匿名大 body 快速 401 而非 413/422）、
+# 在 CORS 之内（401 也带 CORS 头，浏览器读得到错误）。只影响带 body 且挂了
+# 标记鉴权依赖的路由；公开端点不经过它。
+app.add_middleware(
+    RouteAuthPrecheckMiddleware,
+    dependency_overrides_provider=app,
 )
 def _cors_allow_credentials() -> bool:
     """CORS 凭据开关的调用点（独立成函数，便于测试锁住「含 * / null 必须关闭」）。"""
