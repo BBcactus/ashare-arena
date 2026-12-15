@@ -47,6 +47,7 @@ from app.shared.kernel.errors import (
     InvalidArgument,
     NotFound,
     RateLimited,
+    Unauthorized,
 )
 from app.shared.kernel.jwt import ALGORITHM, TokenError, decode_token, encode_token
 from tests.auth_throttle_fakes import InMemoryAuthThrottle, login_policy
@@ -583,6 +584,24 @@ def test_pick_owned_agent_rejects_foreign_and_bad_ids():
         pick_owned_agent(agents, "abc")
     with pytest.raises(NotFound):
         pick_owned_agent([], None)  # 账号下没 agent
+
+
+def test_pick_owned_agent_rejects_disabled_unless_read_only_history():
+    """用户 JWT 写路径与 apikey 同闸（F2）：停用 401 `agent.disabled`、软删 `agent.deleted`；
+    只读历史入口（`allow_blocked=True`）仍可选。"""
+    disabled = replace(_agent(4, user_uuid(1)), status=AgentStatus.DISABLED)
+    deleted = replace(disabled, deleted_at=NOW)
+
+    with pytest.raises(Unauthorized) as disabled_exc:
+        pick_owned_agent([disabled], None)
+    assert disabled_exc.value.code == "agent.disabled"
+
+    with pytest.raises(Unauthorized) as deleted_exc:
+        pick_owned_agent([deleted], str(agent_uuid(4)))
+    assert deleted_exc.value.code == "agent.deleted"  # 软删优先于停用
+
+    # 只读历史入口例外（`require_read_agent`），否则已删 agent 的聊天历史看不到。
+    assert pick_owned_agent([deleted], str(agent_uuid(4)), allow_blocked=True).id == agent_uuid(4)
 
 
 # -- 接入配置（切片 Q） ------------------------------------------------------------

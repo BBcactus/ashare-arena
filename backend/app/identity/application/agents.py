@@ -103,13 +103,18 @@ def agent_access_block_reason(agent: Agent) -> str | None:
     return None
 
 
-def _ensure_agent_can_issue_key(agent: Agent) -> None:
-    """签发 apikey 前的同一道闸：停用拒签、软删按 item 141 口径 404 `agent.not_owned`。"""
+def _ensure_agent_can_issue_credential(agent: Agent, *, what: str = "apikey") -> None:
+    """签发凭据（apikey / 配对码）前的同一道闸。
+
+    停用拒签 409 `agent.disabled`；软删按 item 141 口径 404 `agent.not_owned`。
+    两个签发入口不共用它会分叉成「apikey 拒、配对码还能发」——配对码换出的正是
+    apikey，等于绕开 apikey 的闸。
+    """
     reason = agent_access_block_reason(agent)
     if reason == "agent.deleted":
         raise NotFound("agent 不存在", code="agent.not_owned")
     if reason == "agent.disabled":
-        raise Conflict("agent 已停用，不能签发 apikey", code="agent.disabled")
+        raise Conflict(f"agent 已停用，不能签发{what}", code="agent.disabled")
 
 
 def new_secret(prefix: str = "") -> str:
@@ -237,6 +242,9 @@ class IssuePairingCode:
         if agent.deleted_at is not None:
             # 软删是终态：不能再签发新配对码（旧码在 DeleteAgent 里一并作废）。
             raise NotFound("agent 不存在", code="agent.not_owned")
+        # 与 `IssueApiKey` 同一道闸：配对码换出的就是 apikey，停用 agent 两边都要拒，
+        # 否则「停用即全停」只挡住直发、挡不住绕过。
+        _ensure_agent_can_issue_credential(agent, what="配对码")
         plain = new_secret("pair_")
         code = await self.repo.create_pairing_code(
             principal_id=agent.principal_id,
@@ -282,7 +290,7 @@ class ExchangePairingCode:
         if agent is None or agent.deleted_at is not None:
             # 软删是终态：旧码不能复活 agent（DeleteAgent 也会把未兑换码作废）。
             raise NotFound("agent 不存在", code="agent.not_owned")
-        _ensure_agent_can_issue_key(agent)
+        _ensure_agent_can_issue_credential(agent)
         # 换引擎：配对码指定了新引擎时，先吊销旧引擎的凭据再发新 key，
         # 保证同一 agent 同时只有一个执行端在线（记忆/笔记不动）。
         engine = pairing.engine
@@ -322,7 +330,7 @@ class IssueApiKey:
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
-        _ensure_agent_can_issue_key(agent)
+        _ensure_agent_can_issue_credential(agent)
         plain = new_secret(APIKEY_PREFIX)
         api_key = await self.repo.create_api_key(
             principal_id=agent.principal_id,
@@ -737,6 +745,10 @@ class SetAgentStatus:
 
     - `disabled` 是删除（`DELETE /my/agents/{id}`）的终态，用户端不能经这里进入：
       进入 disabled 会吊销凭据、清 engine，那是不可逆的「删」，不是「停」。
+      **已经是 disabled 的 agent 也不能经这里离开终态**（与管理员通道
+      `agent/application/admin_agent_ops.py::UpdateAgentStatus` 同一个错误码
+      `agent.status_terminal`）——否则停用只挡到 owner 想起来点「恢复」为止，
+      同一把旧 key 立刻复活，与 `docs/my-agent.md` §7「停用不可逆」矛盾。
     - `paused` 的语义是**不再被唤醒**：认领/推送两侧按 `agent.status` 过滤
       （`shared/events/api/routes.py`），已进队列的事件不丢，恢复后照常补送。
     - 账号、记忆、笔记、计划、历史、比赛报名都不动——暂停的是「醒来的权利」。
@@ -757,6 +769,12 @@ class SetAgentStatus:
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        if agent.status == AgentStatus.DISABLED:
+            raise Conflict(
+                "agent 已停用（终态），不能改回任何状态；要恢复请重新接入",
+                code="agent.status_terminal",
+                detail={"status": agent.status.value},
+            )
         if agent.status == target:
             return agent  # 幂等：重复点「暂停」不重复记账
         previous = agent.status

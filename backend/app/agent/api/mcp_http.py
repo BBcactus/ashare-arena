@@ -153,10 +153,13 @@ def _header(scope: Scope, name: bytes) -> str:
 async def _deny(
     send: Send, status: int, message: str, *, code: str | None = None
 ) -> None:
-    payload: dict[str, Any] = {"error": message, "data": None}
-    if code is not None:
-        # 与 REST 的 `data.code` 对齐：停用/删除等身份状态要可判别，不能都笼统成「key 无效」。
-        payload["code"] = code
+    # 与 REST 的错误 envelope 同形：领域错误码在 `data.code`（REST 是
+    # `api_error().data.code`），`error` 仍是给人看的文案。不要把 code 放顶层——
+    # 两条认证通道同一个字段位置，agent 才不用按通道分支解析。
+    payload: dict[str, Any] = {
+        "error": message,
+        "data": {"code": code} if code is not None else None,
+    }
     body = json.dumps(payload, ensure_ascii=False).encode()
     await send(
         {

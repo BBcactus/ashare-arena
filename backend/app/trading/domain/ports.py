@@ -583,6 +583,18 @@ class TradingRepository(Protocol):
         """
         ...
 
+    async def agent_access_block_reason(self, agent_id: UUID) -> str | None:
+        """agent 是否已被停用/软删：返回 `agent.disabled` / `agent.deleted`，可用时 `None`。
+
+        撮合与保护 trigger 是**内部**成交路径，不经过认证入口；停用后它们的在途委托
+        / ARMED 保护腿必须停下（`docs/my-agent.md` §7「停用即全停」）。跨域只读
+        `identity.agent.status / deleted_at` 两列，不 import 对方的应用或仓储。
+
+        **查不到该 agent 行按 `agent.deleted` 处理**（fail-closed）：行已经没了，
+        继续用一个已不存在的身份成交只会写出一笔无法归属的账。
+        """
+        ...
+
     async def agent_role_gate(self, agent_id: UUID) -> RoleTradingGate | None:
         """agent 绑定角色的交易闸门（item 111 / S2）。
 

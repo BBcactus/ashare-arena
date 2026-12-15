@@ -114,6 +114,10 @@ async def user_identity(
                 user.user.id, include_deleted=include_deleted
             ),
             wanted,
+            # 用户 JWT 写路径与 apikey 同一道闸（`pick_owned_agent` 内查
+            # `agent_access_block_reason`）；`include_deleted=True` 是只读历史入口，
+            # 允许选自己名下已软删的 agent 看聊天历史。
+            allow_blocked=include_deleted,
         )
         principal = await repo.get_principal(agent.principal_id)
         if principal is None:
@@ -132,10 +136,10 @@ async def _resolve_agent(request: Request, *, include_deleted: bool) -> AgentIde
             include_deleted=include_deleted,
         )
     if key:
-        identity = await authenticate_key(key)
-        if identity is None:
+        keyed_identity = await authenticate_key(key)
+        if keyed_identity is None:
             raise Unauthorized("apikey 无效或已过期")
-        return identity
+        return keyed_identity
     if settings.api_auth_required:
         raise Unauthorized("缺少 apikey（Authorization: Bearer <key>）")
     return await dev_identity()

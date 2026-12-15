@@ -107,8 +107,13 @@ owner 要的「管理 / 事件 / 行动 / 日记 / 记忆」，落到已有的�
   - 暂停**不动**账号、持仓、凭据、记忆、笔记、计划、历史、比赛报名——暂停的是「醒来的权利」。
   - 传 `disabled` 直接 `InvalidArgument`：`disabled` 是 `DELETE /my/agents/{id}` 的终态（吊销凭据 + 清 engine），
     那是不可逆的删除，不是「停」。用户端不提供从这个入口进入 `disabled` 的路径。
+  - **已停用的 agent 不能被 owner 改回任何状态**：目标 `active` 一律 409 `agent.status_terminal`（与管理员通道
+    `agent/application/admin_agent_ops.py::UpdateAgentStatus` 同一个错误码）。否则「停用」只挡到 owner 点「恢复」为止，
+    同一把旧 key 立刻复活；停用是终态，恢复只能吊销凭据后重新接入。`paused → active` 仍然正常，目标等于现状仍幂等。
   - **停用即全停**：管理员停用（`disabled` 终态）或软删后，该 agent 的 apikey 在 REST 与 MCP 一律被认证层拒绝
     （`agent.disabled` / `agent.deleted`），既有 key 不批量吊销但全部不可用，工具调用一次都不会执行；
+    用户 JWT + `X-Arena-Agent` 选中该 agent 的写路径同样 401（只读历史入口 `require_read_agent` 除外）；
+    撮合与保护 trigger 也会跳过它的在途委托 / ARMED 腿（见 `docs/trading-engine.md`）。
     停用不可逆，恢复只能吊销凭据后重新接入，旧 key 不会因任何状态变化复活。`paused` 不在其中——暂停只停唤醒。
   - 幂等：目标状态与现状相同直接返回，不重复发事件。
 - 每次状态变更落一条 `agent.status_changed`（P1，`dedupe_key=agent.status_changed:{id}:{as_of}`）+ 一条 `audit_log`（`action=my.agent.status`）。

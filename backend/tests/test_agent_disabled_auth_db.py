@@ -220,7 +220,8 @@ async def test_disabled_agent_apikey_rejected_on_mcp_tool_call(
 
     assert response.status_code == 401, response.text
     body = response.json()
-    assert body["code"] == "agent.disabled"
+    # 领域错误码与 REST 同位置（`data.code`），不在顶层另开一份。
+    assert body["data"]["code"] == "agent.disabled"
     assert await _count_notes(temp.agent_id) == 0
 
 
