@@ -202,7 +202,9 @@ class IssuePairingCode:
         now: datetime | None = None,
     ) -> tuple[str, PairingCode]:
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
+        # 与删除同一把 agent 行锁：删除进行中时不插新码，否则删除作废旧码之后还可能
+        # 多出一条「未兑换」的死码（虽然它已换不回凭据，但会让库里状态自相矛盾）。
+        agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         if agent.deleted_at is not None:
@@ -244,15 +246,19 @@ class ExchangePairingCode:
             raise Forbidden("配对码已过期")
         if pairing.agent_id is None:
             raise Forbidden("配对码未绑定 agent")
+        # 先锁 agent 行、再占码：与 DeleteAgent 取锁顺序一致（agent 行 → pairing_code
+        # 行），避免兑换与删除互相等锁成死锁。锁住后读到的 `deleted_at` 是删除方
+        # **已提交**的终态，交错时兑换要么排在删除之前做完（随后被删除吊销），要么
+        # 排在删除之后直接 404——不会在吊销之后又新建一把可用 key。
+        agent = await self.repo.get_agent_for_update(pairing.agent_id)
+        if agent is None or agent.deleted_at is not None:
+            # 软删是终态：旧码不能复活 agent（DeleteAgent 也会把未兑换码作废）。
+            raise NotFound("agent 不存在", code="agent.not_owned")
         # 原子闸：先查后写在并发下会 TOCTOU（6 路同时兑换全部成功）。
         # `claim_pairing_code` 是 `UPDATE ... WHERE used_at IS NULL RETURNING`，
         # 只有第一个请求能拿到；其余一律按「已使用」拒绝。
         if not await self.repo.claim_pairing_code(pairing.id, now):
             raise Forbidden("配对码已使用")
-        agent = await self.repo.get_agent(pairing.agent_id)
-        if agent is None or agent.deleted_at is not None:
-            # 软删是终态：旧码不能复活 agent（DeleteAgent 也会把未兑换码作废）。
-            raise NotFound("agent 不存在", code="agent.not_owned")
         # 换引擎：配对码指定了新引擎时，先吊销旧引擎的凭据再发新 key，
         # 保证同一 agent 同时只有一个执行端在线（记忆/笔记不动）。
         engine = pairing.engine
@@ -289,8 +295,11 @@ class IssueApiKey:
         now: datetime | None = None,
     ) -> tuple[str, ApiKey]:
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
-        if agent is None:
+        # 与删除同一把行锁：删除吊销之后（同一事务内）不能再补一把 key，否则删除
+        # 提交后软删 agent 名下会留一把可用的凭据。
+        agent = await self.repo.get_agent_for_update(agent_id)
+        if agent is None or agent.deleted_at is not None:
+            # 软删是终态：owner 通道也不能给删掉的 agent 续新 key。
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         plain = new_secret(APIKEY_PREFIX)
         api_key = await self.repo.create_api_key(
@@ -345,6 +354,10 @@ class Authenticate:
         principal = await self.repo.get_principal(key.principal_id)
         agent = await self.repo.get_agent_by_principal(key.principal_id)
         if principal is None or agent is None:
+            return None
+        if agent.deleted_at is not None:
+            # 软删是终态：删除事务里那一把「吊销之后又被并发兑换建出来」的残留 key
+            # 也不能认证。见 DeleteAgent / ExchangePairingCode 的 agent 行锁。
             return None
         if self.touch:
             await self.repo.touch_api_key(key.id, now)
@@ -840,7 +853,9 @@ class DeleteAgent:
 
     async def execute(self, *, agent_id: UUID, now: datetime | None = None) -> DeleteAgentResult:
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
+        # 从第一句就读锁：删除、兑换、owner 发 key 三条路径都先锁 agent 行，保证
+        # 「删除吊销凭据」与本事务内的后续写入之间没有并发兑换插进来。
+        agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         if agent.deleted_at is not None:

@@ -405,6 +405,23 @@ class SqlIdentityRepository:
             return None
         return (await self._with_links([_agent(row)]))[0]
 
+    async def get_agent_for_update(self, agent_id: UUID) -> Agent | None:
+        """`SELECT ... FOR UPDATE` 锁 agent 行，串行化「删除 vs 签发凭据」。
+
+        `populate_existing=True` 是必需的：等锁期间对方可能已提交软删，SQLAlchemy 默认
+        会把 identity map 里的旧对象原样返回，那就读不到刚提交的 `deleted_at`。
+        """
+        stmt = (
+            select(AgentRow)
+            .where(AgentRow.id == agent_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.session.execute(stmt)).scalars().first()
+        if row is None:
+            return None
+        return (await self._with_links([_agent(row)]))[0]
+
     async def get_agents(self, agent_ids: list[UUID]) -> dict[UUID, Agent]:
         """批量取 agent（榜单一次查完，避免逐行 N+1）。"""
         ids = list(dict.fromkeys(agent_ids))

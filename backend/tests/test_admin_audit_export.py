@@ -29,6 +29,7 @@ from app.shared.audit.context import (
     client_ip,
     client_meta_from_request,
     current_client_meta,
+    rate_limit_client_ip,
     reset_client_meta,
     set_client_meta,
 )
@@ -345,6 +346,30 @@ def test_forwarded_for_is_ignored_unless_trusted():
 
 def test_no_client_and_no_peer_yields_none():
     assert client_ip(_request(host=None), trust_proxy_headers=True) is None
+
+
+def test_rate_limit_ip_merges_duplicate_header_rows_and_takes_rightmost():
+    """重复同名头只读第一条会被绕过：伪造值放第一行、代理追加真实对端到第二行。
+
+    `rate_limit_client_ip` 必须把所有同名头、所有逗号段合并后取最右；否则旋转第一行
+    就能每次请求一个新「来源 IP」。
+    """
+    request = _request(
+        headers=[
+            (b"x-forwarded-for", b"1.1.1.1"),
+            (b"x-forwarded-for", b"6.6.6.6, 10.0.0.1"),
+        ]
+    )
+
+    assert rate_limit_client_ip(request, trust_proxy_headers=True) == "10.0.0.1"
+    # 不信任代理时仍用真实对端，重复头完全不参与。
+    assert rate_limit_client_ip(request, trust_proxy_headers=False) == "127.0.0.1"
+
+
+def test_rate_limit_ip_takes_rightmost_within_one_header_value():
+    request = _request(headers=[(b"x-forwarded-for", b"1.1.1.1, 10.0.0.1")])
+
+    assert rate_limit_client_ip(request, trust_proxy_headers=True) == "10.0.0.1"
 
 
 def test_user_agent_is_clipped_to_512():

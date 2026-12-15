@@ -28,10 +28,20 @@ from httpx import AsyncClient
 from sqlalchemy import bindparam, text
 
 from app.core.config import settings
-from app.identity.application.agents import IssueApiKey, hash_secret
+from app.identity.application.agents import (
+    Authenticate,
+    DeleteAgent,
+    ExchangePairingCode,
+    IssueApiKey,
+    IssuePairingCode,
+    hash_secret,
+)
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.agent_purge.sql_store import SqlAgentPurge
 from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import NotFound
 from app.shared.kernel.jwt import encode_token
+from app.shared.kernel.time import now_utc
 
 LOOP_SCOPE = "session"
 module_loop = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
@@ -865,6 +875,221 @@ async def test_soft_deleted_agent_rejects_pairing_and_delete_invalidates_old_cod
             ).first()
         # 行还在就必须已作废（used_at 非空）；行被 purge 删掉同样不可再兑换。
         assert row is None or row[0] is not None, "配对码行仍在但未作废"
+    finally:
+        await _drop_test_agent(agent_id, principal_id)
+
+
+# ------------------------------------------------------- 删除 vs 签发凭据（并发）
+
+
+class _PausingKeyRepo(SqlIdentityRepository):
+    """在「新建 apikey 之后、提交之前」暂停，复现删除的吊销/清理读不到这把新 key 的窗口。"""
+
+    def __init__(
+        self,
+        session: Any,
+        *,
+        key_created: asyncio.Event,
+        release: asyncio.Event,
+    ) -> None:
+        super().__init__(session)
+        self._key_created = key_created
+        self._release = release
+
+    async def create_api_key(self, **kwargs: Any):
+        key = await super().create_api_key(**kwargs)
+        self._key_created.set()
+        await self._release.wait()
+        return key
+
+
+@module_loop
+async def test_delete_vs_owner_issue_key_race_never_leaves_usable_key(
+    seed: Seed, monkeypatch
+) -> None:
+    """删除 vs owner 发 key：删除提交后不能留下任何能 `Authenticate` 的 key。
+
+    交错点：发 key 已建好（未提交）；删除此时读吊销清单与 `purge_runtime` 的
+    `DELETE apikey` 都看不到未提交的插入，删除先提交，之后新 key 才落库——旧实现
+    会留下「软删 agent 名下 active key」。`IssueApiKey` 与删除的 agent 行锁把它
+    串行化：删除必须等发 key 提交，之后的吊销清单与清理必然包含这把 key。
+    """
+    _disable_dev_fallback(monkeypatch)
+    tag = f"{PREFIX}race-key-{uuid.uuid4().hex[:10]}"
+    agent_id, principal_id = await _new_owned_agent(
+        owner_user_id=seed.a.user_id, name=tag, with_history=True
+    )
+    key_created = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        async def _issue():
+            async with session_scope() as session:
+                repo = _PausingKeyRepo(session, key_created=key_created, release=release)
+                return await IssueApiKey(repo).execute(agent_id=agent_id)
+
+        async def _delete():
+            async with session_scope() as session:
+                return await DeleteAgent(
+                    SqlIdentityRepository(session), SqlAgentPurge(session)
+                ).execute(agent_id=agent_id)
+
+        issue_task = asyncio.create_task(_issue())
+        waiter = asyncio.create_task(key_created.wait())
+        done, _ = await asyncio.wait(
+            {waiter, issue_task}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+        )
+        waiter.cancel()
+        if issue_task in done:
+            await issue_task  # 提前失败时把真实异常抛出来，别变成超时
+        assert key_created.is_set(), "发 key 没有走到建 key"
+
+        delete_task = asyncio.create_task(_delete())
+        # 删除卡在 agent 行锁上：旧实现会在这里把删除跑完（吊销清单看不到未提交 key）。
+        await asyncio.sleep(0.3)
+        assert not delete_task.done(), "删除没有被发 key 持有的 agent 行锁串行化"
+
+        release.set()
+        plain_key, _key = await asyncio.wait_for(issue_task, timeout=10)
+        result = await asyncio.wait_for(delete_task, timeout=10)
+        assert result.mode == "soft"
+
+        async with session_scope() as session:
+            deleted_at = (
+                await session.execute(
+                    text("SELECT deleted_at FROM agent WHERE id = :aid"),
+                    {"aid": agent_id},
+                )
+            ).scalar_one()
+            active_keys = (
+                await session.execute(
+                    text(
+                        "SELECT count(*) FROM apikey "
+                        "WHERE principal_id = :pid AND status = 'active'"
+                    ),
+                    {"pid": principal_id},
+                )
+            ).scalar_one()
+        assert deleted_at is not None
+        assert active_keys == 0, "删除提交后仍有 active key，发 key/删除没有串行化"
+
+        # 兜底一层：即使有残留 key 行，软删 agent 也不能再认证。
+        async with session_scope() as session:
+            assert await Authenticate(SqlIdentityRepository(session)).execute(plain_key) is None
+    finally:
+        release.set()
+        await _drop_test_agent(agent_id, principal_id)
+
+
+@module_loop
+async def test_delete_vs_exchange_race_never_leaves_usable_key(
+    seed: Seed, monkeypatch
+) -> None:
+    """删除与配对码兑换交错：删除提交后不能留下任何能 `Authenticate` 的 key。
+
+    兑换在同事务里先占码再建 key；删除必须先在 agent 行锁上排队，不能靠「兑换占码
+    行锁恰好挡住 invalidate」这种隐性顺序。即使有残留，`Authenticate` 也拒绝
+    `deleted_at` 非空的 agent。
+    """
+    _disable_dev_fallback(monkeypatch)
+    tag = f"{PREFIX}race-del-{uuid.uuid4().hex[:10]}"
+    agent_id, principal_id = await _new_owned_agent(
+        owner_user_id=seed.a.user_id, name=tag, with_history=True
+    )
+    key_created = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        async with session_scope() as session:
+            code, _pairing = await IssuePairingCode(SqlIdentityRepository(session)).execute(
+                agent_id=agent_id
+            )
+
+        async def _exchange():
+            async with session_scope() as session:
+                repo = _PausingKeyRepo(
+                    session, key_created=key_created, release=release
+                )
+                return await ExchangePairingCode(repo).execute(code=code)
+
+        async def _delete():
+            async with session_scope() as session:
+                return await DeleteAgent(
+                    SqlIdentityRepository(session), SqlAgentPurge(session)
+                ).execute(agent_id=agent_id)
+
+        exchange_task = asyncio.create_task(_exchange())
+        waiter = asyncio.create_task(key_created.wait())
+        done, _ = await asyncio.wait(
+            {waiter, exchange_task}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+        )
+        waiter.cancel()
+        if exchange_task in done:
+            await exchange_task  # 提前失败时把真实异常抛出来，别变成超时
+        assert key_created.is_set(), "兑换没有走到建 key"
+
+        delete_task = asyncio.create_task(_delete())
+        # 删除必须卡在 agent 行锁上，不能先吊销完再放兑换提交。
+        await asyncio.sleep(0.2)
+        assert not delete_task.done(), "删除没有被兑换的 agent 行锁串行化"
+
+        release.set()
+        plain_key, _key, _agent = await asyncio.wait_for(exchange_task, timeout=10)
+        result = await asyncio.wait_for(delete_task, timeout=10)
+        assert result.mode == "soft"
+
+        async with session_scope() as session:
+            deleted_at = (
+                await session.execute(
+                    text("SELECT deleted_at FROM agent WHERE id = :aid"),
+                    {"aid": agent_id},
+                )
+            ).scalar_one()
+            active_keys = (
+                await session.execute(
+                    text(
+                        "SELECT count(*) FROM apikey "
+                        "WHERE principal_id = :pid AND status = 'active'"
+                    ),
+                    {"pid": principal_id},
+                )
+            ).scalar_one()
+        assert deleted_at is not None
+        assert active_keys == 0, "删除提交后仍有 active key，兑换/吊销没有串行化"
+
+        # 兜底一层：即使有残留 key 行，软删 agent 也不能再认证。
+        async with session_scope() as session:
+            assert await Authenticate(SqlIdentityRepository(session)).execute(plain_key) is None
+    finally:
+        release.set()
+        await _drop_test_agent(agent_id, principal_id)
+
+
+@module_loop
+async def test_soft_deleted_agent_rejects_issue_paths_and_authentication(seed: Seed) -> None:
+    """软删是终态：owner 发 key / 签配对码都 404，幂等删除后再也认证不了旧 key。"""
+    tag = f"{PREFIX}terminal-{uuid.uuid4().hex[:10]}"
+    agent_id, principal_id = await _new_owned_agent(
+        owner_user_id=seed.a.user_id, name=tag, with_history=False
+    )
+    try:
+        async with session_scope() as session:
+            old_plain, _old_key = await IssueApiKey(SqlIdentityRepository(session)).execute(
+                agent_id=agent_id
+            )
+        # 模拟「删除已经提交」的终态（软删）；删除链路本身上面那条用例覆盖。
+        async with session_scope() as session:
+            await SqlIdentityRepository(session).mark_agent_deleted(agent_id, now_utc())
+            await session.commit()
+
+        async with session_scope() as session:
+            assert await Authenticate(SqlIdentityRepository(session)).execute(old_plain) is None
+        async with session_scope() as session:
+            with pytest.raises(NotFound):
+                await IssueApiKey(SqlIdentityRepository(session)).execute(agent_id=agent_id)
+        async with session_scope() as session:
+            with pytest.raises(NotFound):
+                await IssuePairingCode(SqlIdentityRepository(session)).execute(
+                    agent_id=agent_id
+                )
     finally:
         await _drop_test_agent(agent_id, principal_id)
 

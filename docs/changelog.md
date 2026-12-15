@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：删除 vs 签发凭据并发、代理头最右口径、重复 XFF 限流（2026-12-15）
+
+- **P2 删除 vs 签发凭据（安全不变量）**：`DeleteAgent` / `ExchangePairingCode` / `IssueApiKey` / `IssuePairingCode` 统一先 `SELECT ... FOR UPDATE` 锁 `agent` 行（同一取锁顺序：agent 行 → `pairing_code` 行；兑换因此把 agent 读提到 `claim_pairing_code` 之前，避免与删除互相等锁成死锁）。删除的「读 agent → 吊销 key → 作废码 → `purge_runtime` 删 apikey → 提交」与并发签发凭据因此串行化：要么签发排在删除前提交、随后被吊销/清理，要么排在删除后读到已提交的 `deleted_at` 直接 404。`Authenticate` 另加兜底：`deleted_at` 非空的 agent 一律返回 `None`，竞态窗口/历史遗留的残留 key 不可用；owner 通道 `IssueApiKey` 与 `IssuePairingCode` 同样拒绝软删 agent。**评审记录**：配对码兑换的 claim 行锁本来就会把删除的 `invalidate`/`purge` 挡在兑换提交之后；真正可达的孤儿 key 在 owner 发 key 通道（没有配对锁），两条路径现在由显式 agent 行锁统一兜住，不再依赖隐性顺序。
+- **P2 代理头最右口径**：`shared/kernel/base_url.py::public_base` 的 `X-Forwarded-Proto` / `X-Forwarded-Host` 从「最左段」改为「最右可信值」，取法逐字对齐 `core/middleware.py::forwarded_proto` 与安全头/HSTS 判断（重复同名头取最后一个、逗号链取最后一段）；客户端伪造最左 `https` 不再让分发链接变 https，`public_base` scheme 与 HSTS 判断不再互相矛盾。审计 `client_ip` 保留最左语义。
+- **P3 重复 XFF 限流**：`shared/audit/context.py::rate_limit_client_ip` 改用 `headers.getlist("x-forwarded-for")` 合并全部同名头与逗号段后取最右（trust=true），不再只读第一条；旋转第一行伪造 IP 不能绕过 429。trust=false 仍用 TCP 对端。
+- **用例**：`backend/tests/test_security_auth.py` 三条真库用例——屏障 repo 在「新建 key 后、提交前」暂停，删除必须卡在 agent 行锁；owner 发 key 与配对兑换两种来源都断言删除提交后 active key = 0 且残留 key 不能 `Authenticate`；软删后签发入口 404。`test_public_base.py` 补最右/重复行/伪造最左/与 HSTS 一致性；`test_admin_audit_export.py` 与 `test_auth_rate_limit.py` 补重复 XFF 行（单测 + 真实登录 429）。**变异证据**：`get_agent_for_update` 全改回 `get_agent` → owner 竞态用例 1 failed；删 `Authenticate` 的 `deleted_at` 判断 → 软删终态用例 1 failed；`public_base` 改回最左/首行 → 3 failed；限流改回 `headers.get` → 2 failed（单测 + 登录 429）。
+- **顺手修（时间炸弹）**：`backend/tests/test_channel_link_code.py::_code()` 的默认过期从收集期模块级 `NOW + 5min` 改为调用时 `now_utc() + 5min`——慢机器全量跑到该文件时默认码已过期，6 条用例假红，与安全改动无关。
+- **门禁**（临时库 `ashare_arena_fix2_3m7k`：`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`alembic upgrade head` → `20261292_order_replaced_by`、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量）：相关域 `pytest`（auth / 限流 / 配对 / agent 生命周期与删除 / 安装 / 安全头）→ **376 passed / 3 skipped**；`ruff check app tests` → All checks passed；`python -m mypy app` → **534 errors / 119 files**（基线 `a6932c59` 同为 534，按「文件 + 错误消息」归一化逐行 diff **0 新增 / 0 消失**）；`scripts/check_docs.py` → 0 error / 0 warning；layering → 0 新增 / 4 存量；`check-migration.py` → 140 个迁移 / 0 新增 / 1 存量 + 单头；`check_changelog_monotonic a6932c59 HEAD` → 段落一段不少；全量 `pytest -q -p no:randomly` → **7270 passed / 71 skipped / 0 failed（464.91s，exit 0）**。
+
 ### ✅ 已落地：PR #329 合并前集成——develop #328-#332 合入与迁移重排（2026-12-15）
 
 - **合并**：普通 merge `origin/develop`（`f960499e`，含 #328/#330/#331/#332）进 `MisonL/feat-trading-order-replace`；不 rebase、不 force-push。只解决两处冲突：`backend/tests/test_migrations.py`（头断言改为 `20261292_order_replaced_by`，链为 `20261290_order_skip_visibility` → `20261291_auth_throttle` → `20261292_order_replaced_by`）与 `docs/changelog.md`（保留 develop 的 C/B/A/D 全部段落与本 PR 的 S3 + 评审修复段，两边全文都留）；`docs/api-reference.md` 等其余文件 auto-merge 后核对 `/auth/register`、`/admin/users/{id}/unlock` 与 `PUT /order/{id}`、`POST /order/cancel-all` 均在，未丢 #328-#332 内容。
