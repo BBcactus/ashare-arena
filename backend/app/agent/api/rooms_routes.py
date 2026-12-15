@@ -8,14 +8,14 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from app.agent.api.uploads import read_single_upload
 from app.agent.application.attachments import (
     AttachmentStore,
-    read_upload_capped,
     room_scope,
 )
 from app.agent.application.chat import ListDmInbox, MarkDmRead
@@ -379,28 +379,32 @@ async def send_room_message(room_id: int, body: RoomMessageBody, user: UserDep):
 async def upload_room_attachment(
     room_id: int,
     user: UserDep,
-    file: Annotated[UploadFile, File(description="单个附件（图片/文档）")],
+    request: Request,
 ):
     """上传一个附件到本地盘，返回 `storage_key`；发消息时再挂上去。
 
     两步式的好处：图片能立刻预览，发送失败也不会留下半条消息。
-    有界读取：超过 10MB 在落盘前就 413，不把整块文件读进内存。
+    顺序是「鉴权 → 房间归属 → 读 multipart」：`request` 入参不触发 FastAPI 的
+    body 预解析，匿名/越权请求不会让服务器先解析并落临时盘；读 form 时只接受
+    一个 `file` part，超 10MB 在落盘前就 413。
     """
     async with session_scope() as session:
         await GetRoom(SqlRoomRepository(session)).execute(
             room_id=room_id, owner_user_id=user.user.id
         )
-        store = AttachmentStore()
-        data = await read_upload_capped(file)
-        item = store.save(
-            scope=room_scope(room_id),
-            filename=file.filename or "附件",
-            mime=file.content_type or "application/octet-stream",
-            data=data,
-        )
+    # 权限校验的短会话先关掉，再读 multipart：慢上传期间不能占着 DB 连接
+    # （评审 P1：30 个并发慢上传曾把 pool 占满，pg_stat_activity 显示 idle in transaction）。
+    upload = await read_single_upload(request)
+    store = AttachmentStore()
+    item = store.save(
+        scope=room_scope(room_id),
+        filename=upload.filename,
+        mime=upload.content_type,
+        data=upload.data,
+    )
     return ok(
         fact=item,
-        evidence=f"附件已落盘（{len(data)} 字节），发消息时带 storage_key 关联",
+        evidence=f"附件已落盘（{len(upload.data)} 字节），发消息时带 storage_key 关联",
     )
 
 
@@ -423,9 +427,9 @@ async def download_room_attachment(attachment_id: int, user: UserDep):
             room_id=message.room_id, owner_user_id=user.user.id
         )
         store = AttachmentStore()
-        if not store.exists(item.storage_key):
+        path = store.locate(item.storage_key)
+        if path is None:
             raise NotFound("附件已清理", code="room.attachment_not_found")
-        path = store.path(item.storage_key)
     return FileResponse(
         path,
         media_type=item.mime,

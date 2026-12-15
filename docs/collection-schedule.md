@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-12-13
+updated: 2026-12-15
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -52,6 +52,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 16:15 | `pool-flow` 池内资金流（读同日已落库的池子/成分/资金流聚合，不打上游） | `pool_flow` |
 | 16:20（**含非交易日**） | `overseas` 外盘指数日线（10 条，按 `(secid, us_date)` 幂等） | `overseas_kline` |
 | 04:20 | `gap-purge` 清理已解决且超过保留期的采集缺口（`MARKETDATA_GAP_RETENTION_DAYS`，默认 30；只删 `resolved_at IS NOT NULL` 且超期行，未解决缺口永不自动删） | `market_data_gap` |
+| 04:25（**含非交易日**） | `attachment-orphan-cleanup` 删除上传后超过 `ATTACHMENT_ORPHAN_RETENTION_HOURS`（默认 24）仍未挂到消息的附件文件（按文件 mtime + `chat_room_attachment`/`dm_attachment` 引用集合判定；按 `ATTACHMENT_ORPHAN_CLEANUP_BATCH_SIZE`（默认 200）分批取锁/复查/删除/提交；`ATTACHMENT_ORPHAN_CLEANUP_DRY_RUN` 默认开，只统计并写审计；重跑幂等） | `var/attachments`（文件，无表） |
 | 16:25 | `margin` 两融余额（东财 datacenter 最近 5 个交易日逐行 upsert，T+1 发布；排在 16:30 新鲜度守卫之前，守卫同时按 16:25 截止检查该任务是否跑过） | `margin_trade_daily` |
 | 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
 | 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |

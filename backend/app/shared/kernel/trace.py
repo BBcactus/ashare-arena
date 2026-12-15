@@ -5,12 +5,25 @@
 """
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 
 _trace_id: ContextVar[str | None] = ContextVar("trace_id", default=None)
+
+#: 入站 `X-Trace-Id` 允许的形状：1-64 个 `[A-Za-z0-9._-]`。不合法的值不采纳
+#: （避免把任意头内容回显进响应/日志，也防头部注入）。
+TRACE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def normalize_trace_id(value: str | None) -> str | None:
+    """合法入站 trace id 原样返回（去首尾空白），否则返回 None。"""
+    if not value:
+        return None
+    candidate = value.strip()
+    return candidate if TRACE_ID_RE.fullmatch(candidate) else None
 
 
 def new_trace_id() -> str:

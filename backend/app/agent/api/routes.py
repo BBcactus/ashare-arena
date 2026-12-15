@@ -10,10 +10,11 @@ from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.agent.api.uploads import read_single_upload
 from app.agent.application.acp_sessions import (
     GetAcpReuse,
     ListAcpSessions,
@@ -27,7 +28,6 @@ from app.agent.application.activity import GetActivity
 from app.agent.application.attachments import (
     AttachmentStore,
     chat_scope,
-    read_upload_capped,
 )
 from app.agent.application.chat import (
     CHAT_MESSAGES_DEFAULT_LIMIT,
@@ -929,24 +929,26 @@ async def send_directive(body: ChatBody, identity: OwnerIdentityDep):
 @router.post("/chat/attachments")
 async def upload_chat_attachment(
     identity: AgentIdentityDep,
-    file: Annotated[UploadFile, File(description="单聊附件")],
+    request: Request,
 ):
     """单聊附件（两步式）：先落盘拿 `storage_key`，发消息时带 `attachments` 关联。
 
     与房间附件共用一套存储与校验（白名单 / 10MB 单文件 / 单条 ≤8 个），
     只是落盘目录是 `chat_{agent_id}`、下载走 `/chat/attachments/{id}`。
-    有界读取：超过 10MB 在落盘前就 413，不把整块文件读进内存。
+    鉴权（`AgentIdentityDep`）先于 multipart 解析；`request` 入参不触发 FastAPI
+    的 body 预解析，匿名请求不会让服务器先解析并落临时盘；读 form 时只接受一个
+    `file` part，超 10MB 在落盘前就 413。
     """
-    data = await read_upload_capped(file)
+    upload = await read_single_upload(request)
     item = AttachmentStore().save(
         scope=chat_scope(identity.agent.id),
-        filename=file.filename or "附件",
-        mime=file.content_type or "application/octet-stream",
-        data=data,
+        filename=upload.filename,
+        mime=upload.content_type,
+        data=upload.data,
     )
     return ok(
         fact=item,
-        evidence=f"附件已落盘（{len(data)} 字节），发消息时带 storage_key 关联",
+        evidence=f"附件已落盘（{len(upload.data)} 字节），发消息时带 storage_key 关联",
     )
 
 
@@ -961,8 +963,8 @@ async def download_chat_attachment(attachment_id: int, identity: ReadAgentIdenti
         message = await repo.get_chat_message(message_id=item.message_id)
         if message is None or message.agent_id != identity.agent.id:
             raise NotFound("附件不存在", code="attachment.not_found")
-    path = AttachmentStore().path(item.storage_key)
-    if not path.is_file():
+    path = AttachmentStore().locate(item.storage_key)
+    if path is None:
         raise NotFound("附件文件已丢失", code="attachment.not_found")
     return FileResponse(
         path,
