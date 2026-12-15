@@ -137,6 +137,13 @@ else
 fi
 
 # 2. 数据库迁移（幂等；失败必须停止启动——带病起来的服务只会在请求时才炸）
+# 迁移走 backend/alembic/env.py 里的单点 advisory lock（同库互斥、跨库无关）：
+#   - 退出码 3 = 另一路 alembic 进程正持锁（不一定是 upgrade：check/current/downgrade
+#     也拿锁）。此时**不能盲目跳过**——库可能还没到 head。先跑
+#     `scripts.check_alembic_at_head`（不拿锁的读）比对版本：
+#       已在 head → 跳过本次自动迁移继续启动；
+#       未到 head → 停止启动，不起 schema 落后/半迁移的后端。
+#   - 其它非 0 = 迁移真的失败（连接串错 / DDL 报错），照旧停止启动。
 say "[2/5] 执行数据库迁移 (alembic upgrade head)..."
 if [ ! -x "$PY" ]; then
     warn "  ✗ 找不到 $PY —— 先建 venv：cd backend && python3 -m venv .venv && . .venv/bin/activate && pip install -e '.[dev]'"
@@ -145,11 +152,28 @@ if [ ! -x "$PY" ]; then
 fi
 # 必须在 backend 目录下跑：alembic.ini 的 script_location = alembic 按当前目录解析，
 # env.py 也从 cwd 下的 .env 读连接串。
-if ! (cd "$ROOT/backend" && "$PY" -m alembic -c alembic.ini upgrade head); then
-    warn "  ✗ 数据库迁移失败（alembic 非 0 退出），已停止启动。修好迁移或连接串再重试。"
+# `|| rc=$?` 是必须的写法：脚本开了 `set -e`，裸跑失败命令会直接退出，
+# 那样退出码 3（另一路迁移持锁）就会被当成致命错误。
+migrate_rc=0
+(cd "$ROOT/backend" && "$PY" -m alembic -c alembic.ini upgrade head) || migrate_rc=$?
+if [ "$migrate_rc" -eq 3 ]; then
+    warn "  ⚠️ 另一路 alembic 进程正持迁移锁（退出码 3），先校验库是否已到 head..."
+    head_rc=0
+    (cd "$ROOT/backend" && "$PY" -m scripts.check_alembic_at_head) || head_rc=$?
+    if [ "$head_rc" -eq 0 ]; then
+        warn "     库已在 head，跳过本次自动迁移继续启动。"
+    else
+        warn "  ✗ 库未到 head（校验退出码 $head_rc）：持锁的一方可能仍在升级，或持锁者只是只读命令。"
+        warn "    已停止启动，避免起一个 schema 落后/半迁移的后端。等迁移结束后重试；"
+        warn "    详见 docs/deployment.md §四·补·2「并发迁移与锁」。"
+        exit 1
+    fi
+elif [ "$migrate_rc" -ne 0 ]; then
+    warn "  ✗ 数据库迁移失败（alembic 退出码 $migrate_rc），已停止启动。修好迁移或连接串再重试。"
     exit 1
+else
+    say "      迁移 OK（已是最新或已升级到 head）"
 fi
-say "      迁移 OK（已是最新或已升级到 head）"
 
 # 3. 前端依赖（与 ps1 共用 frontend/scripts/ensure-deps.mjs）
 say "[3/5] 检查前端依赖..."

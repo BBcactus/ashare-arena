@@ -4,7 +4,7 @@ aliases: [Deployment, 部署]
 status: stable
 updated: 2026-12-15
 tags: [doc/guide, domain/ops]
-code_anchor: []
+code_anchor: [backend/alembic/env.py, backend/app/identity/infrastructure/throttle.py, backend/app/core/config.py, backend/scripts/check_alembic_at_head.py]
 ---
 
 # 部署 / 运维
@@ -332,6 +332,321 @@ server {
 
 - 回测对拍 job 是**发布闸门**（目标态，当前 CI 尚未接线，见 [backtest-engine](backtest-engine.md) §九）：对拍不过 = 撮合/账务逻辑有回归，禁止部署。
 
+### 四·补、迁移与回滚 runbook
+
+> 代码实现：`backend/alembic/env.py` 的 `MigrationLock`（锁与超时）、
+> `scripts.check_*` 门禁、`backend/app/identity/infrastructure/throttle.py::cleanup_expired`（分批清扫）。
+> 本节是**操作步骤**，按顺序照做即可；每一步的命令都在真实链上跑过。
+
+#### 1. 升级顺序：先 schema（expand）再代码
+
+本仓库的兼容窗口是**一个发布**：第 N 版代码必须能与 N-1 版 schema 共存，反之亦然。
+所以一次发布拆成两段、**先迁移后代码**：
+
+1. 先跑迁移（`alembic upgrade head`，或 `start-dev` 自动跑）——只做 expand：
+   新增表、新增可空列/带默认值的列、新增索引。**不在同一次发布里删列、改类型、
+   加 NOT NULL 约束**（那属于下一次发布的 contract 段）。
+2. 再滚动更新应用进程。旧进程此时见不到新列（不查就不用），新进程见到的列已有默认值。
+
+反例（会炸）：一次发布里同时「加列 + 代码写该列 + 删旧列」，旧进程在滚动窗口里会
+读到已删的列。删列/改类型必须拆到**下一次发布**，且删之前先确认没有代码引用。
+
+#### 2. 并发迁移：单点 advisory lock + 按事务的 `lock_timeout`
+
+`backend/alembic/env.py` 在每次 online 迁移（`upgrade` / `downgrade` / `current` /
+`check` / `revision --autogenerate`）前，先在一条**独立连接**上取会话级 advisory lock：
+
+- **互斥范围 = 同一张库**。advisory lock 在 PostgreSQL 里**按数据库隔离**
+  （`pg_locks.database` 有值；同一把键在两张库上各自都能拿到），跨库天然无关。
+  键 `hashtextextended('ashare-arena:alembic:' || current_database(), 0)` 里的库名
+  只为让 `pg_locks` 诊断查询与日志只命中本库，**不是**跨库隔离的来源
+  （评审 P2 实测修正了此前「集群级、必须按库分域」的错误说法）。同库不同 schema
+  共用一把锁是**有意**的：冒烟用临时 schema 也不能和真升级并发。
+- **取锁连接可识别、可等待**：`application_name = 'alembic-migration-lock'`；
+  **服务端** TCP keepalive 参数通过 asyncpg 建连的 `server_settings` 启动包下发
+  （`tcp_keepalives_idle=60` / `tcp_keepalives_interval=10` / `tcp_keepalives_count=3` /
+  `tcp_user_timeout=30000`，PG 16 单位依次为秒/秒/秒/毫秒）；建连后 `SHOW` 回读实测
+  60/10/3/30000（PG 默认 7200/75/9/0，约 2h 才判死，这段时间锁一直挂着）。
+  **僵尸锁窗口以服务端参数生效后的实际上界为准**：空闲 60s + 3 次探活 × 间隔 10s ≈
+  **90 秒**。只在客户端 socket 上设 keepalive 不改变服务端判定（旧文档「客户端 60/10/3
+  约 3 分钟」是错的）；客户端 `_tune_socket` 仅作尽力而为的补充——它依赖 asyncpg 私有
+  `Connection._transport`（在 asyncpg 0.32 上实测有效），取不到 socket 时静默跳过，
+  不影响服务端上界。升级 asyncpg 后若该私有属性变化，只会退化到「仅服务端 GUC」。
+- 等待方式 = `pg_try_advisory_lock` 轮询（0.5s 一次）。**不能用阻塞版**：等待者会停在
+  一条未结束的隐式事务里，而链尾 `20261264_execution_chain` 有
+  `CREATE INDEX CONCURRENTLY`（CIC 要等所有已开启事务结束），持锁方的迁移反过来
+  等等待者，形成僵持直到等待者超时。
+- 拿不到锁：等到 `ALEMBIC_LOCK_WAIT_MS`（默认 **120s**；冷库全链实测可到 42s，30s 会比
+  整链还短）后打印持有者（`pg_locks` + `pg_stat_activity`）并以**退出码 3** 失败。
+  两个锁参数（`ALEMBIC_LOCK_WAIT_MS` / `ALEMBIC_LOCK_TIMEOUT_MS`）都进 `Settings`
+  （`app/core/config.py`），**`.env`、进程环境变量、默认值三条路径都生效**，环境变量
+  优先于 `.env`；非整数或 ≤0 在加载时直接 `ValidationError`（不静默回落默认值）。
+- 拿到锁后立刻用 `pg_locks` 复核本 pid 确实持锁——防止取锁连接刚被 terminate 却继续迁移。
+- `lock_timeout` **按事务生效**（每个事务 `BEGIN` 时 `SET LOCAL lock_timeout =
+  ALEMBIC_LOCK_TIMEOUT_MS`，默认 5s）：普通 DDL 抢 `ACCESS EXCLUSIVE` 被 idle 事务占着
+  就快速失败；`autocommit_block()` 里的 `CREATE INDEX CONCURRENTLY` 没有事务、**不受它
+  约束**，只等不被打断。**不要**改回会话级 `SET lock_timeout`——那会打断 CIC（评审 P1
+  实测：会话级 5s + 9s 旧快照（RR 只读事务）→ `upgrade 20261264` rc=1、留下 invalid
+  索引 `ix_oms_order_queue_order`、版本停在 `20261263`），恢复步骤见 §3。
+
+`start-dev.sh` / `start-dev.ps1` 已按退出码区分：**3 = 另一路 alembic 进程持锁 →
+先跑 `scripts.check_alembic_at_head`（不拿锁的读，比对 `alembic_version` 与离线
+`alembic heads`）**：库已到 head 才跳过本次自动迁移继续启动；**未到 head 则停止启动**，
+不起 schema 落后/半迁移的后端。其它非 0 = 迁移真失败 → 停止启动。
+门禁脚本也认这个退出码：`arena-verify/scripts/verify.sh` 与
+`scripts.alembic_roundtrip_smoke` 遇到 3 会打印「锁忙，等持锁方结束重跑」并原样返回 3。
+
+> 为什么不能「3 就继续启动」：持锁者不一定是 upgrade（`check` / `current` /
+> `downgrade` 也拿锁，见 env.py 顶部注释），而且全链耗时在冷库上可超过等待窗口
+> ——第二路会超时退出 3，此时持锁方可能仍在升链，库根本没到 head。
+
+实测（本机 PG 16.15）：
+
+| 场景 | 结果 |
+|---|---|
+| 4 路并发 `upgrade head`（142 个迁移，有锁） | **4/4 exit 0，13.4s**，无 `UniqueViolation` / 死锁 |
+| 两路真实并发 `upgrade head`（暖链，全链 6.4s） | **exit 0 / 0，9.6s**（第二路等到锁后 no-op） |
+| 同一把键分别在两张库取锁 | 两张库**各自都能拿到**（锁按 database 隔离）；同一张库第二路拿不到 |
+| 同上、临时注释掉取锁（对照） | **3/4 失败**：`UniqueViolationError: duplicate key ... (alembic_version, 2200)` |
+| 空库 + 外部持锁 40s、第二路等待压到 30s | **31.5s 退出 3**；`start-dev` 校验 `alembic_version` 未到 head → **停止启动** |
+| 按事务 `SET LOCAL` + `ACCESS EXCLUSIVE` 表锁 9s（普通 DDL 快速失败） | `upgrade 20261264` **rc=1，6.5s**，`canceling statement due to lock timeout`（`ALTER TABLE oms_order ADD COLUMN origin`），版本停在 `20261263`，无 invalid 索引 |
+| CIC 红：**会话级** `lock_timeout=5s`（旧行为）+ RR 只读事务 9s（挡 CIC 不挡 ALTER TABLE） | `upgrade 20261264` **rc=1，6.8s**，`canceling statement due to lock timeout`，留下 **invalid 索引 `ix_oms_order_queue_order`**，版本停在 `20261263` |
+| CIC 绿：按事务 `SET LOCAL` + 同一 RR 只读事务 9s（现行实现） | **rc=0，8.4s**（CIC 等到旧快照结束），版本前进到 `20261264`，无 invalid 索引 |
+| `kill -9` 取锁进程 / 服务端 terminate | 锁 0.02s 内释放（进程退出）；**但迁移侧无感，互斥已失效**——见 §6 警告 |
+| 网络分区（代理冻结） | 锁留到**服务端** keepalive 判死（`server_settings` 生效后实际上界 ≈ 90 秒，`SHOW` 回读 60/10/3/30000；PG 默认约 2h） |
+
+#### 3. 回滚顺序：先回代码，再降 schema
+
+1. **先回代码**到上一个发布（旧代码能在新 schema 上跑，因为兼容窗口是一个发布）。
+2. 观察一段时间（至少一个交易日/一个采集周期），确认没有代码还在写新列。
+3. 只有确实需要撤销 schema 时，才 `alembic downgrade <目标 revision>`——**单点、人工、
+   经 owner 同意**，绝不由 CI/启动脚本自动执行。
+
+**降 schema 会丢什么**（写下来是因为它们不显眼）：
+
+| 降级 | 丢的东西 | 影响 |
+|---|---|---|
+| `20261292_order_replaced_by` | `oms_order.replaced_by_order_id` 反向链接 | 改单审计链断：旧单不再指向替换它的新单，事后只能靠 `replaces_order_id` + 时间窗反推 |
+| `20261291_auth_throttle` | 整张 `auth_throttle` 表 | 登录失败计数与临时锁定全部清零（锁定被解除），多实例共享的限流状态丢失 |
+| `20261250_identity_uuid` | —— | **不可降级**，登记在 `scripts/alembic_roundtrip_smoke.NON_DOWNGRADABLE_REVISIONS`；只能恢复到快照并回退应用版本 |
+| 任何 `op.execute` 回填 | 回填写过的数据 | 迁移的 `downgrade` 一般只撤 DDL，不回滚数据 |
+
+另外：`upgrade head` **不是**一个整体事务。`20261264_execution_chain` 用了
+`autocommit_block()`（`CREATE INDEX CONCURRENTLY` 不能在事务里建），它之前的迁移会
+在那里提前提交。所以「迁移失败 = 全都没生效」不成立——中途失败时库停在一个已提交
+的中间版本，**要看 `alembic_version` 实际值**，不要假设回滚干净了。
+
+**中途失败（`autocommit_block` 之后报错）的恢复步骤**：典型现场是迁移在
+`20261264_execution_chain` 里报错（`lock_timeout` 抢 `ShareUpdateExclusive` 失败、
+回填 UPDATE 撞行锁），日志显示 revision 失败，但 `autocommit_block()` 里提交过的 DDL
+已经留在库里。评审用合成迁移复现过：`probe_t` 已建、`alembic_version` 为空；
+**直接重跑**会撞 `relation "probe_t" already exists`。
+
+1. **不要直接重跑** `upgrade head`。先确认停在哪：
+   `alembic current`（若报 `Can't locate revision` 见下节）或
+   `psql … -c "SELECT version_num FROM alembic_version;"`。停在 `20261264` **之前**
+   的 revision 才是这个现场。
+2. 核对 `20261264` 建的对象是否已存在（表/索引/列，`\d <表>` 或查 `pg_class` /
+   `pg_index`）：
+   - 对象齐全、数据也回填完 → `alembic stamp 20261264_execution_chain`，再
+     `alembic upgrade head` 续跑；
+   - 只建了一部分（例如索引建了、回填没跑）→ 按该迁移文件里的顺序手工补跑缺的
+     语句，核对数据完整后再 `stamp`。**不要**删掉已建对象重跑整条 revision——
+     回填通常很贵，而且删了也可能与并发读冲突。
+3. 检查有没有被打断的索引：`SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid;`
+   - 有 invalid 索引 → 先 `DROP INDEX CONCURRENTLY <名字>` 删掉（它不可用、还占写入维护成本），
+     再按第 4 步重建；
+   - 没有 invalid 索引也可能是「索引根本没建」（CIC 在**初始抢锁阶段**被取消时 PG 16
+     实测不留 invalid 索引，直接没有该索引）——由第 4 步的 `alembic check` 兜住。
+4. `CREATE INDEX CONCURRENTLY` 这类对象**不会**因为 `stamp` 自动补建：先
+   `alembic upgrade head` 续跑到 head，**再**跑 `alembic check`——`stamp` 到旧 revision
+   后直接 `check` 会被 `Target database is not up to date.` 拒绝（实测 rc=255），拿不到
+   漂移清单（评审 P3）。到 head 后 `check` 会报 `add_index` 漂移（例如 `20261264` 的
+   `ix_oms_order_queue_order` / `ix_oms_order_parent_trigger`）。照迁移文件里的语句
+   手工 `CREATE INDEX CONCURRENTLY ...` 建回，再跑一次 `alembic check` 直到
+   `No new upgrade operations detected`。
+5. 恢复后复核：`alembic current` 回到 head、`alembic check` 无漂移、应用日志无缺列
+   报错。改版本表之前先 `pg_dump` 一份（见下节）。
+
+**CIC 中途失败的恢复演练**（合成迁移，真库实测）：`autocommit_block` 里先建表提交、再
+`CREATE INDEX CONCURRENTLY`、然后抛错 → 版本停在上一条、表与索引都已存在、直接重跑撞
+`already exists`。按上面 1–4 步：核对象 → `stamp` → `alembic upgrade head` →（缺索引时
+`alembic check` 报 `add_index` → 手工 `CREATE INDEX CONCURRENTLY` 重建 → 复跑 `check`
+无漂移）→ 版本到 head。**预防**：`lock_timeout`
+按事务生效（§2），autocommit 块里的 CIC 不再被它取消。
+
+#### 4. 旧 revision 恢复（`20261291_order_replaced_by` 的坑）
+
+背景：#329 与 #332 合并时把 `oms_order.replaced_by_order_id` 的迁移从
+`20261291_order_replaced_by` 重编号成 `20261292_order_replaced_by`（`down_revision`
+改成 `20261291_auth_throttle`）。**曾经 stamp 过旧号**的本地库，`alembic upgrade head`
+和 `alembic stamp` 都会报 `Can't locate revision: '20261291_order_replaced_by'`。
+
+恢复路径（在 `backend/` 下）。`$PG_DSN` = `postgresql://user:pass@host:port/<db>`
+（把 `backend/.env` 的 `DATABASE_URL` 去掉 `+asyncpg` 驱动后缀即得）；本机没装 psql 时
+用 `docker exec -i ashare-postgres psql -U postgres -d <db> -c "..."`，或用 venv 里的
+python + asyncpg 照做：
+
+```bash
+# 0) 先看清现状
+cd backend
+alembic current            # 预期报 Can't locate revision
+psql "$PG_DSN" -c "SELECT version_num FROM alembic_version;"
+psql "$PG_DSN" -c "SELECT column_name FROM information_schema.columns \
+  WHERE table_name='oms_order' AND column_name='replaced_by_order_id';"
+
+# 1) 把版本行改回重编号前的**前一个** revision（auth_throttle 还没建）
+psql "$PG_DSN" -c "UPDATE alembic_version SET version_num='20261290_order_skip_visibility';"
+
+# 2) 升到 291：补建 auth_throttle 表
+alembic upgrade 20261291_auth_throttle
+
+# 3) 若第 0 步确认 replaced_by_order_id **已存在**（旧迁移当初跑过），stamp 292 即可；
+#    若不存在，改成正常升级：alembic upgrade 20261292_order_replaced_by
+alembic stamp 20261292_order_replaced_by
+
+# 4) 复核单头
+alembic current            # 应输出 20261292_order_replaced_by (head)
+alembic heads              # 应只有一行
+```
+
+注意：第 1 步是直接改 `alembic_version`，只在这一种「迁移被重编号、库停在旧号」的
+场景下用；平时不要手改版本表。改之前先 `pg_dump` 一份（见下节）。
+
+#### 5. 备份与 PITR
+
+**每日逻辑备份**（`pg_dump` 自定义格式，可并行恢复）：
+
+```bash
+# 容器部署：宿主机 15432；WSL 本机：5432
+PG_DSN="postgresql://postgres:***@127.0.0.1:15432/ashare_arena"
+stamp=$(date +%Y%m%dT%H%M%S)
+pg_dump -Fc -Z6 -d "$PG_DSN" -f "/backup/ashare_arena_${stamp}.dump"
+pg_dump -s -d "$PG_DSN" -f "/backup/ashare_arena_${stamp}.schema.sql"   # 结构单独留一份，diff 方便
+pg_restore -l "/backup/ashare_arena_${stamp}.dump" > "/backup/ashare_arena_${stamp}.toc"
+```
+
+**恢复**（先到一张新库，验完再切）：
+
+```bash
+createdb -h 127.0.0.1 -p 15432 -U postgres ashare_arena_restore
+pg_restore -d "postgresql://postgres:***@127.0.0.1:15432/ashare_arena_restore" \
+  --no-owner --no-privileges --exit-on-error "/backup/ashare_arena_<stamp>.dump"
+cd backend && DATABASE_URL="postgresql+asyncpg://postgres:***@127.0.0.1:15432/ashare_arena_restore" \
+  alembic current          # 版本必须与备份时一致
+```
+
+**WAL 归档 + PITR（compose 旁挂块）**：仓库默认 compose 只挂 `pgdata`，没有归档。
+需要 PITR 时把下面这块存成 `docker/docker-compose.pitr.yml`（不默认启用），
+起服务时叠加：`cd docker && docker compose -f docker-compose.yml -f docker-compose.pitr.yml up -d`：
+
+```yaml
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=60
+      - -c
+      - archive_command=test ! -f /wal-archive/%f && cp %p /wal-archive/%f
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./wal-archive:/wal-archive      # 必须是 PG 进程可写、与数据盘分开的卷
+```
+
+校验归档真的在落：
+
+```bash
+docker exec ashare-postgres psql -U postgres -d ashare_arena -c "SHOW archive_mode;"
+docker exec ashare-postgres psql -U postgres -d ashare_arena -c "SELECT * FROM pg_stat_archiver;"
+# failed_count 必须为 0；last_archived_time 应在 archive_timeout 内推进
+ls -lt docker/wal-archive | head
+```
+
+PITR 恢复（base backup + 重放到目标时间）：
+
+```bash
+# 基准备份
+pg_basebackup -h 127.0.0.1 -p 15432 -U postgres -D /backup/base_<stamp> -Fp -Xs -P
+# 恢复：把 base_<stamp> 放进新数据目录，写 postgresql.auto.conf
+cat >> /backup/base_<stamp>/postgresql.auto.conf <<'EOF'
+restore_command = 'cp /wal-archive/%f %p'
+recovery_target_time = '2026-12-15 14:30:00+08'
+recovery_target_action = 'promote'
+EOF
+touch /backup/base_<stamp>/recovery.signal
+```
+
+**验收口径（备份演练）**：恢复到新库后，对**业务表**逐表比 md5，必须全等：
+
+```bash
+RESTORE_DSN="postgresql://postgres:***@127.0.0.1:15432/ashare_arena_restore"
+tables=$(psql -At "$PG_DSN" -c "select tablename from pg_tables \
+  where schemaname='public' and tablename not like 'alembic%' order by 1")
+for t in $tables; do
+  a=$(psql -At "$PG_DSN"      -c "select md5(coalesce(string_agg(x::text,'|' order by x::text),'')) from \"$t\" x")
+  b=$(psql -At "$RESTORE_DSN" -c "select md5(coalesce(string_agg(x::text,'|' order by x::text),'')) from \"$t\" x")
+  [ "$a" = "$b" ] || echo "MISMATCH $t"
+done
+# 本仓库 2026-12 演练数据：19MB dump / 4.46s；restore 39.4s；16 张业务表 md5 全等
+```
+
+只对「备份时点相同的两库」比 md5；有实时写入的库（collector/matcher 在跑）先停写
+再比，否则差值是正常写入。大表（`kline_daily` 1800 万行）逐表 `string_agg` 太重，
+演练时可用「行数 + `min(日期)` / `max(日期)` + 抽样若干行 md5」替代，口径写进演练记录。
+
+#### 6. 大表迁移的低峰窗口与 `lock_timeout` 建议
+
+- **什么时候必须挑窗口**：`oms_order` / `kline_daily` / `quote_*` 上的
+  `ADD COLUMN`、`ALTER COLUMN ... TYPE`、非 CONCURRENTLY 的 `CREATE INDEX`，
+  以及任何要 `ACCESS EXCLUSIVE` 的语句。这些会**堵住同表的读写排队**。
+- **窗口**：A 股非交易时段（15:10 采集收尾后、次日 09:00 集合竞价前），并避开
+  `kline-daily` 定时任务（15:10 起有 15 分钟预算）。dev 环境随时可跑。
+- **`lock_timeout` 建议值**（`ALEMBIC_LOCK_TIMEOUT_MS`，毫秒；写在 `backend/.env` 或
+  进程环境变量里，走 `Settings` 读取）：
+
+  | 场景 | 建议值 | 说明 |
+  |---|---|---|
+  | 本地 dev / 测试库 | `5000`（默认） | 被占就失败，重试即可 |
+  | staging / 小表迁移 | `15000` | 容忍短暂的采集事务 |
+  | prod 大表、低峰窗口 | `60000` | 拿不到就失败，**不要无限等**——排队中的请求同样在等 |
+  | 已知有长事务 | 先清阻塞者，再跑 | 按下面「清理阻塞者」的步骤确认后再 `pg_terminate_backend` |
+
+- **CIC 不受 `lock_timeout` 约束**：`20261264` 的 `CREATE INDEX CONCURRENTLY` 跑在
+  `autocommit_block` 里（没有事务、`SET LOCAL` 不生效），它会**一直等到**所有旧快照/
+  表锁释放。做大表 CIC 前先把 `idle in transaction` 的长事务清掉，否则迁移就停在那里等。
+- **清理阻塞者（含迁移锁）**：先定位，再动手——
+  ```sql
+  -- 取锁会话：application_name 固定，别把它当普通会话杀掉
+  SELECT pid, application_name, state, backend_start,
+         now() - state_change AS idle_for
+    FROM pg_stat_activity
+   WHERE application_name = 'alembic-migration-lock';
+
+  -- 真正在跑迁移的会话（锁不在它身上，按它查 pg_locks 得出「没人在迁移」是错的）
+  SELECT pid, state, wait_event_type, wait_event, query
+    FROM pg_stat_activity
+   WHERE query LIKE '%alembic%' OR query LIKE '%CONCURRENTLY%';
+
+  -- 普通阻塞者
+  SELECT pid, state, now() - state_change AS idle_for, query
+    FROM pg_stat_activity
+   WHERE state = 'idle in transaction' AND now() - state_change > interval '1 minute';
+  ```
+  **terminate 之前先确认迁移进程已不存在**：杀掉取锁会话等于静默解除互斥——迁移侧
+  不会察觉，会继续在无锁状态下跑（实测第二个 `upgrade` 能同时进场）。若已经误杀，
+  本轮迁移结果不可信，按 §3 的步骤核对 `alembic_version` 与 invalid 索引。
+  网络分区/主机假死时锁不会立刻释放，等服务端 keepalive 判死（本实现约 90 秒；PG 默认
+  约 2h）或确认迁移进程已死后 terminate 取锁会话，再重跑。
+- **超时了怎么办**：看错误里的表名，查 `pg_locks` 找阻塞者；不要为了「让它过去」
+  把 `lock_timeout` 设成 0（无限等会把整库拖住）。大表加列优先走
+  「加可空列 → 分批回填（`autocommit_block`）→ 再设默认值」三步，与
+  `20261264_execution_chain` 的写法一致。
+
 ## 五、密钥管理
 
 - `.env` 不入库（已在 .gitignore），用 secrets 注入 / 环境变量。
@@ -339,16 +654,18 @@ server {
 - `ZT_OWNER_KEY`（owner 通道密钥）定期轮换，轮换期间双 key 过渡。
 - **生产必配（item 92，缺任一项拒绝启动）**：`APP_ENV=prod`、`API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（`openssl rand -hex 32`，不能用出厂默认值）、`ZT_OWNER_KEY`（≥16 字节）。**`APP_ENV` 没有默认值**：不设置时按非 dev 处理、弱配置直接拒绝启动（不是静默按 dev 跑）。本地/CI 必须显式 `APP_ENV=dev`（`test`/`local` 还需 `ALLOW_INSECURE_DEV_DEFAULTS=true`）才放行弱默认；**匿名兜底默认关闭**（安全整改 A），本机免凭证开发还需在 `backend/.env` 显式设 `DEV_ANONYMOUS_FALLBACK=true`（且 `API_AUTH_REQUIRED=false`）；共享/内网实例即使 `APP_ENV=dev` 也不要开。`DEV_ANONYMOUS_FALLBACK=` 留空按 false（不会让进程起不来），`1/yes/on` 等价于 true；`ZT_OWNER_KEY` 纯空白视为未配置。非 dev 环境误开该 flag 会作为启动配置问题拒绝启动（显式设为 false）。校验在 `backend/app/core/auth_config.py`，失败抛 `InsecureAuthConfig`。
 - **注册开关 / 邀请码（VULN-05，非 dev 启动门禁）**：`USER_REGISTRATION_OPEN=false`（推荐，改由 owner/admin 开户）或 `USER_REGISTRATION_OPEN=true` + `USER_REGISTRATION_INVITE_CODE`（≥8 字符随机串，如 `openssl rand -hex 16`）二者必须满足其一，否则非 dev 启动抛 `InsecureAuthConfig` 拒绝启动。dev 默认 `USER_REGISTRATION_OPEN=true` 且无邀请码可自助注册（启动日志一条告警）。前端注册页提供可选「邀请码」输入；未配置邀请码时后端忽略该字段。
-- **认证限流（VULN-05，默认值已有，按需覆盖 env）**：用户登录 5 次失败 / 15 分钟锁 15 分钟（`USER_LOGIN_MAX_ATTEMPTS` / `USER_LOGIN_WINDOW_MINUTES` / `USER_LOGIN_LOCK_MINUTES`），来源 IP 20 次 / 15 分钟（`USER_LOGIN_IP_MAX_ATTEMPTS`）；管理员登录账号维度 5 次 / 15 分钟（`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`），来源 IP 20 次（`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）；注册按 IP 5 次 / 15 分钟（`USER_REGISTER_IP_MAX_REQUESTS` / `USER_REGISTER_WINDOW_MINUTES`）；配对码兑换按 IP 20 次 / 15 分钟（`PAIRING_EXCHANGE_IP_MAX_REQUESTS` / `PAIRING_EXCHANGE_WINDOW_MINUTES`）。所有阈值/窗口/锁定时长都做了正数校验（`0` 或负数启动即失败）。计数落 PostgreSQL `auth_throttle`（迁移 `20261291_auth_throttle`），行锁串行化，多进程/多实例正确，不依赖 Redis 或进程内缓存。表按保留期机会式清扫：`AUTH_THROTTLE_RETENTION_HOURS`（默认 24，必须大于最长窗口/锁定）+ `AUTH_THROTTLE_CLEANUP_INTERVAL_SECONDS`（默认 600）；IP 只存 HMAC（`AUTH_THROTTLE_IP_HASH_SECRET` 留空用 `USER_JWT_SECRET`）。**升级必做**：迁移到 `20261291_auth_throttle`；非 dev 部署确认 `USER_REGISTRATION_OPEN=false` 或 `USER_REGISTRATION_INVITE_CODE`（≥8 字符）；反代把 `X-Forwarded-For` 覆写/追加成可信值，设 `TRUST_PROXY_HEADERS=true` 并把反代地址写进 `TRUSTED_PROXY_CIDRS`（限流与审计共用「右→左跳过可信代理」的解析，不再取最左/最右；代理必须覆写或在最前层覆写后追加，不能原样透传客户端自带链）。
+- **认证限流（VULN-05，默认值已有，按需覆盖 env）**：用户登录 5 次失败 / 15 分钟锁 15 分钟（`USER_LOGIN_MAX_ATTEMPTS` / `USER_LOGIN_WINDOW_MINUTES` / `USER_LOGIN_LOCK_MINUTES`），来源 IP 20 次 / 15 分钟（`USER_LOGIN_IP_MAX_ATTEMPTS`）；管理员登录账号维度 5 次 / 15 分钟（`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`），来源 IP 20 次（`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）；注册按 IP 5 次 / 15 分钟（`USER_REGISTER_IP_MAX_REQUESTS` / `USER_REGISTER_WINDOW_MINUTES`）；配对码兑换按 IP 20 次 / 15 分钟（`PAIRING_EXCHANGE_IP_MAX_REQUESTS` / `PAIRING_EXCHANGE_WINDOW_MINUTES`）。所有阈值/窗口/锁定时长都做了正数校验（`0` 或负数启动即失败）。计数落 PostgreSQL `auth_throttle`（迁移 `20261291_auth_throttle`），行锁串行化，多进程/多实例正确，不依赖 Redis 或进程内缓存。表按保留期机会式清扫：`AUTH_THROTTLE_RETENTION_HOURS`（默认 24，必须大于最长窗口/锁定）+ `AUTH_THROTTLE_CLEANUP_INTERVAL_SECONDS`（默认 600）+ `AUTH_THROTTLE_CLEANUP_BATCH_SIZE`（默认 1000，每批单独提交）+ `AUTH_THROTTLE_CLEANUP_MAX_BATCHES`（默认 50，单次批数上限，见 §四·补）；IP 只存 HMAC（`AUTH_THROTTLE_IP_HASH_SECRET` 留空用 `USER_JWT_SECRET`）。**升级必做**：迁移到 `20261291_auth_throttle`；非 dev 部署确认 `USER_REGISTRATION_OPEN=false` 或 `USER_REGISTRATION_INVITE_CODE`（≥8 字符）；反代把 `X-Forwarded-For` 覆写/追加成可信值，设 `TRUST_PROXY_HEADERS=true` 并把反代地址写进 `TRUSTED_PROXY_CIDRS`（限流与审计共用「右→左跳过可信代理」的解析，不再取最左/最右；代理必须覆写或在最前层覆写后追加，不能原样透传客户端自带链）。
 - **反向代理与来源 IP**：后端在 nginx/SLB 后面时必须显式设 `TRUST_PROXY_HEADERS=true` 并在 `TRUSTED_PROXY_CIDRS` 里写上反代地址（应用层只采信来自可信 CIDR 的 `X-Forwarded-*`），反代侧把 `X-Forwarded-For` **覆写**为真实对端（单层用 `$remote_addr`；多层在更前一层覆写后再用 `$proxy_add_x_forwarded_for` 追加）。否则所有请求的来源 IP 都是代理地址、共用同一份 IP 限流（会互相锁定），审计 `client_ip` 也失真；未在代理后面时保持 `false` **并设 `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true`**（非 dev 不声明会拒绝启动），不信任客户端自带的 `X-Forwarded-For`（否则可伪造 IP 绕过 IP 限流）。认证限流与审计的 IP 共用同一函数：从 XFF **右往左跳过 `TRUSTED_PROXY_CIDRS` 内的代理**，取第一个非可信地址（最左可被客户端伪造，最右在前层代理追加时是所有用户共用的代理地址）；整链可信或无 XFF 时回退 TCP 对端。
 - `ARENA_SERVICE_TOKEN`（服务间事件发布/唤醒回收 token）只给内部服务注入；**没有默认值、为空即关闭**，不写日志、不进前端构建产物。
 - 数据库密码 / redis 密码用 secrets，不写死在 compose。
 
 ## 六、数据备份
 
-- **PostgreSQL**：每日 `pg_dump` + WAL 归档，保留 N 天。
+- **PostgreSQL**：每日 `pg_dump -Fc` + WAL 归档，保留 N 天。具体命令、`pg_restore` 步骤、
+  compose 的 WAL 归档块与 PITR 恢复见 §四·补·5「备份与 PITR」。
 - **raw jsonl**：collector 落盘的原始数据（`data/raw/quotes/<day>/`）是「可重放」的基础，归档保存——丢库可以重放重建，丢 raw 就永远丢了。
-- 备份恢复演练：定期验证「从 dump + raw 能恢复到某个 as_of」。
+- 备份恢复演练：定期验证「从 dump + raw 能恢复到某个 as_of」。验收口径写在 §四·补·5：
+  恢复到新库后业务表 **md5 全等**（本仓库 2026-12 实测 19MB dump / 4.46s、restore 39.4s、16 表全等）。
 
 ## 七、监控告警
 

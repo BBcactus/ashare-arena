@@ -9,11 +9,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import math
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +26,39 @@ from app.identity.domain.throttle import (
     RateLimitPolicy,
 )
 from app.identity.infrastructure.models import AuthThrottle as AuthThrottleRow
+
+#: 单批删除语句：按 `ctid` 定向删（子查询每批只取 LIMIT 行）。
+#:
+#: 不用 `key IN (SELECT key ... LIMIT n)`：文本主键的 semi-join 在 10 万行表上会退化成
+#: 几十秒（实测一批 1000 行 >76s 未完成）。`ctid` 是行物理地址，PG 直接按 Tid 删，
+#: 每批是「扫一遍选出 n 行 + 定点删 n 行」，耗时与批大小线性相关。
+_BATCH_DELETE = text(
+    "DELETE FROM auth_throttle "
+    "WHERE ctid IN ("
+    "    SELECT ctid FROM auth_throttle "
+    "     WHERE updated_at < :cutoff "
+    "       AND (locked_until IS NULL OR locked_until <= :now) "
+    "     LIMIT :batch_size"
+    ")"
+)
+
+#: 单批删除行数上限。30 万行的表一次无界 DELETE 会把行锁与 undo 撑到不可控：
+#: 实测删 20 万行 154ms、行锁持到整条事务提交、表体积不回收。按 1000 一批，
+#: 每批独立提交，锁窗口缩到毫秒级，批间让出事件循环。
+DEFAULT_CLEANUP_BATCH_SIZE = 1000
+
+#: 单次清扫最多删几批。清扫跑在登录/注册请求路径上（`_maybe_cleanup`），表很大时
+#: 「一万行一批删到空」会把某一个请求拖成数十秒。封顶后本轮删不完的过期行留到下一次
+#: 触发（默认间隔 10 分钟），宁可维护慢几轮，也不让单个请求替全表买单。
+DEFAULT_CLEANUP_MAX_BATCHES = 50
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupResult:
+    """一次保留期清扫的结果：删了多少行、分了几批。"""
+
+    deleted: int
+    batches: int
 
 
 class SqlAuthThrottle:
@@ -36,10 +71,21 @@ class SqlAuthThrottle:
         *,
         retention_hours: float = 24.0,
         cleanup_interval_seconds: float = 600.0,
+        cleanup_batch_size: int = DEFAULT_CLEANUP_BATCH_SIZE,
+        cleanup_max_batches: int = DEFAULT_CLEANUP_MAX_BATCHES,
     ) -> None:
         self.session = session
         self.retention_hours = retention_hours
         self.cleanup_interval_seconds = cleanup_interval_seconds
+        # 0/负数退回默认：配置写错不该让清扫变成无界 DELETE 或除零。
+        self.cleanup_batch_size = (
+            cleanup_batch_size if cleanup_batch_size > 0 else DEFAULT_CLEANUP_BATCH_SIZE
+        )
+        self.cleanup_max_batches = (
+            cleanup_max_batches
+            if cleanup_max_batches > 0
+            else DEFAULT_CLEANUP_MAX_BATCHES
+        )
 
     async def _locked_row(
         self, key: str, *, now: datetime
@@ -64,28 +110,61 @@ class SqlAuthThrottle:
             )
         ).scalar_one()
 
-    async def cleanup_expired(self, *, now: datetime) -> int:
-        """删除超过保留期、且当前不在锁定期内的节流行，返回删除行数。
+    async def cleanup_expired(self, *, now: datetime) -> CleanupResult:
+        """分批删除超过保留期、且当前不在锁定期内的节流行。
+
+        **有界批次**：每批最多 `cleanup_batch_size` 行，按 `ctid` 定向取候选
+        （`DELETE ... WHERE ctid IN (SELECT ctid ... LIMIT n)`）。每批单独 `commit()`，
+        所以行锁只持到该批结束；批间 `await asyncio.sleep(0)` 让出事件循环，避免一次
+        清扫把请求处理卡住。
+
+        **总批次封顶**：单次最多删 `cleanup_max_batches` 批（默认 50，即 5 万行），
+        删不完的过期行留给下一次触发。清扫在请求路径上，不能让某个登录请求替整张
+        大表买单。
+
+        **退出条件是「删到 0 行」或触顶，不是「本批没满」**：并发写入可能让某批实际
+        行数少于批大小（选中的行已被别的会话更新/删除），若按「没满 = 删完了」收尾，
+        会把大量过期行留到下一个 600s 窗口（评审实测 6000 行只删了 599）。所以多探一批
+        空结果才收尾；`{deleted, batches}` 的 `batches` 只计非空批，不保证一次清空。
 
         并发安全：`DELETE` 与业务写入走 PostgreSQL 行级锁；命中一条正被
         `SELECT ... FOR UPDATE` 或刚更新为活跃的行时，Postgres 会等锁后按最新
         版本重新判断 WHERE（READ COMMITTED），不会误删活跃 key。多个实例同时清扫
-        只是重复执行同一条幂等条件，最多浪费一次扫描。
+        只是重复执行同一条幂等条件，最多浪费一批扫描。
 
-        保留期必须大于最长窗口/锁定时间；默认 24h 远大于 15m 默认值。调用方在
-        `record_failure` / `consume` 里按进程级间隔机会式触发，避免每个请求都扫表。
+        失败不吞：数据库报错（例如与并发写入互相等锁被 PG 杀掉一边）会按原异常抛出，
+        该请求 500。这是有意的——吞掉数据库错误会让节流静默失效，比一次 500 更危险；
+        下一轮触发会自动续删。
+
+        调用方约定：本方法**会提交事务**，因此只应在 `record_failure` / `consume`
+        开头（该 session 尚未有业务写入）被调用——见 `_maybe_cleanup`。若把它挪到
+        业务写入之后，会把半截业务事务一起提交，那是 bug。
+
+        保留期必须大于最长窗口/锁定时间；默认 24h 远大于 15m 默认值。
         """
         cutoff = now - timedelta(hours=self.retention_hours)
-        result = await self.session.execute(
-            delete(AuthThrottleRow).where(
-                AuthThrottleRow.updated_at < cutoff,
-                or_(
-                    AuthThrottleRow.locked_until.is_(None),
-                    AuthThrottleRow.locked_until <= now,
-                ),
+        deleted = 0
+        batches = 0
+        while True:
+            result = await self.session.execute(
+                _BATCH_DELETE,
+                {
+                    "cutoff": cutoff,
+                    "now": now,
+                    "batch_size": self.cleanup_batch_size,
+                },
             )
-        )
-        return int(getattr(result, "rowcount", 0) or 0)
+            rows = int(getattr(result, "rowcount", 0) or 0)
+            if rows == 0:
+                # 没有可删的行：不提交空事务，直接收尾。
+                break
+            await self.session.commit()
+            deleted += rows
+            batches += 1
+            if batches >= self.cleanup_max_batches:
+                break
+            await asyncio.sleep(0)
+        return CleanupResult(deleted=deleted, batches=batches)
 
     async def _maybe_cleanup(self, *, now: datetime) -> None:
         if self.cleanup_interval_seconds <= 0:

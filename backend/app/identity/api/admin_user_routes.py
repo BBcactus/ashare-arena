@@ -309,6 +309,8 @@ async def admin_unlock_user(user_id: UUID, admin: _AdminWriteDep):
                 cleanup_interval_seconds=(
                     settings.auth_throttle_cleanup_interval_seconds
                 ),
+                cleanup_batch_size=settings.auth_throttle_cleanup_batch_size,
+                cleanup_max_batches=settings.auth_throttle_cleanup_max_batches,
             ),
         ).execute(user_id)
         await audit_record(
