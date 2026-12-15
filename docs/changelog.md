@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：公开分发包构建缓存（listener package / skill zip，2026-12-15）
+
+- **问题（P1 可用性 / DoS）**：`GET /api/v1/listener/package`、`/api/v1/listener/package/manifest`、`/api/v1/skill.zip`、`/api/v1/skill/manifest` 都是匿名公开端点，每次请求都同步重建 zip（`agent/listener/bundle.py::build_package`、`identity/application/skill_package.py::_build_package`），且直接跑在事件循环上——匿名请求可放大 CPU 并拖慢撮合/调度。此前只有 `current_skill_version()` 有缓存。
+- **修法**：新增 `backend/app/shared/infra/static_cache.py::StaticBuildCache`（有界 LRU + single-flight）。命中在事件循环内**只拿微秒级 state 锁**读内存；未命中只在 worker 线程持有 build 锁构建（`await asyncio.to_thread`），同 key 并发只构建一次；构建异常不写缓存、可重试。四个路由各挂一份 `maxsize=8` 的缓存实例（listener 与 skill 分开），listener 的 `/package` 与 `/package/manifest`、skill 的 `/skill.zip` 与 `/skill/manifest` 分别共享同一次构建结果——zip 字节与 `sha256` / `zip_sha256` / `size` 同源，不再各建一次。
+- **缓存 key / 生命周期**：key 只含 `shared/kernel/public_url.py::canonical_base_url` 归一后的 base（scheme/host 小写、去默认端口、去 query 与尾斜杠），`HTTP://Host:80/` 与 `http://host` 命中同一条目；包内容静态，**不设 TTL，进程重启刷新**；base_url 变化走新 key；`maxsize=8` 兜住 Host 变体（`public_base` 已按 `PUBLIC_BASE_URL` / 白名单收口）。`Cache-Control: no-store` / `Vary` 与 manifest 校验语义不变。
+- **实测**（本机 TestClient，真实构建，20 次重复匿名 GET）：`/api/v1/listener/package` 首次 755.0ms（含 TestClient 启动）、未缓存中位 356.3ms/次、缓存命中中位 8.10ms（max 14.46ms），构建次数 **1**，包 349720 字节；`/api/v1/skill.zip` 首次 55.4ms、未缓存中位 34.4ms/次、命中中位 8.15ms（max 13.68ms），构建次数 **1**，包 104089 字节。
+- **用例**：新增 `backend/tests/test_public_package_cache.py` 8 条——两个端点族各重复 20 次只触发 1 次构建、zip 与 manifest 同源一致、`no-store`/`Vary` 保留、不同 base_url 各建一次、首次构建期间事件循环 ticker 不停（线程侧观测 tick 差值，非墙钟阈值）、重复命中期间 ticker 继续跑、缓存 LRU 有界 + single-flight（5 并发 1 次构建）+ 异常不缓存、`canonical_base_url` 归一。
+- **门禁**（worktree `cachalot`，base `a6932c59`；定向用例与相关回归均不依赖真库）：`pytest tests/test_public_package_cache.py` → **8 passed**；`pytest tests/test_skill_package.py tests/test_agent_bootstrap.py tests/test_install_integrity.py tests/test_public_base.py tests/test_host_header_injection.py tests/test_listener_distribution.py tests/test_mcp_tools_inventory.py` → **301 passed / 6 skipped**；`ruff check app tests` → All checks passed；`mypy app` → **534 errors / 119 files**，与 base `a6932c59` 的 534 逐行归一化 diff **新增 0 / 消失 0**；`scripts/check_docs.py` → 0 error / 0 warning；`check-layering.py` → 0 新增 / 4 存量；未改 `app/agent/listener/**`，无需 listener 版本 bump。
+- **残余**：缓存为进程内，多 worker 部署时每个 worker 各构建一次（内容相同，可接受）；运行期不主动失效（源文件变化需重启，与 `current_skill_version()` 一致）。
+
 ### ✅ 已落地：PR #329 合并前集成——develop #328-#332 合入与迁移重排（2026-12-15）
 
 - **合并**：普通 merge `origin/develop`（`f960499e`，含 #328/#330/#331/#332）进 `MisonL/feat-trading-order-replace`；不 rebase、不 force-push。只解决两处冲突：`backend/tests/test_migrations.py`（头断言改为 `20261292_order_replaced_by`，链为 `20261290_order_skip_visibility` → `20261291_auth_throttle` → `20261292_order_replaced_by`）与 `docs/changelog.md`（保留 develop 的 C/B/A/D 全部段落与本 PR 的 S3 + 评审修复段，两边全文都留）；`docs/api-reference.md` 等其余文件 auto-merge 后核对 `/auth/register`、`/admin/users/{id}/unlock` 与 `PUT /order/{id}`、`POST /order/cancel-all` 均在，未丢 #328-#332 内容。
