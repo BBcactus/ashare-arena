@@ -143,6 +143,26 @@ class UserAccount(Base):
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class AuthThrottle(Base):
+    """认证节流状态（VULN-05）：失败锁定或固定窗口配额，按 key 一行。
+
+    key 形如 `user-login:username:<name>` / `user-login:ip:<ip>` /
+    `register:ip:<ip>`（拼接函数在 `identity/domain/throttle.py`）。
+    并发靠行锁（`SELECT ... FOR UPDATE`）串行化，跨进程 / 多实例生效。
+    """
+
+    __tablename__ = "auth_throttle"
+
+    key: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    #: 失败锁定维度=窗口内失败次数；固定窗口配额维度=窗口内已消费次数。
+    failures: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    window_started_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    locked_until: Mapped[datetime | None] = mapped_column(TZ)
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class ApiKey(Base):
     """长效调用凭证：只存 sha256 hash，明文只在签发响应出现一次。"""
 

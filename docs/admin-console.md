@@ -2,7 +2,7 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-12-12
+updated: 2026-12-15
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
@@ -54,7 +54,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 - **存储**：token 只存 sha256 hash，明文只出现在 Cookie；前端不落 `localStorage`。
 - **会话**：绝对过期 8h（可配），闲置 30min 过期；支持「会话列表 / 踢下线 / 改密后全端 revoke」。
-- **失败锁定**：连续 5 次失败锁 15 分钟（`admin.login.max_attempts` / `admin.login.lock_minutes` 可配），锁定写审计。
+- **失败锁定（VULN-05）**：账号维度（按用户名，5 次失败 / 15 分钟窗口 → 锁 15 分钟，`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`）与来源 IP 维度（20 次 / 15 分钟 → 锁 15 分钟，`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）都落在 `auth_throttle` 表（行锁，跨进程/多实例安全）；不存在的用户名同样跑一次 scrypt 恒成本校验、同样按账号与 IP 计数锁定。失败统一 401「用户名或密码错误」且**不回显 `admin_user_id` / 剩余次数**；锁定/超限返回 **429 `auth.rate_limited` + `Retry-After`**（口令正确也拒），到期自动恢复。`admin_user.failed_attempts/locked_until` 保留并镜像（后台账号列表的「锁定至」仍可见，旧版遗留的 `locked_until` 照旧生效），锁定写审计。
 - **CSRF**：`SameSite=Strict` + 写请求要求自定义头 `X-Admin-Request: 1`。
 - **密码**：scrypt（Python stdlib，零外部依赖；参数 N=2^14/r=8/p=1），最短 12 位；初始密码首次登录强制修改。
 - **Cookie 路径**：`Path=/api/v1/admin`，不随业务接口发送；`Secure` 由 `ADMIN_COOKIE_SECURE` 控制，开发环境 http 下默认关闭，生产必须开启。
@@ -460,7 +460,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/admin/auth/login` | 登录，签发 httpOnly 会话 |
+| POST | `/admin/auth/login` | 登录，签发 httpOnly 会话。需 `X-Admin-Request: 1`；失败 401「用户名或密码错误」（不回显账号是否存在）；锁定/限流 **429 `auth.rate_limited` + `Retry-After`** |
 | POST | `/admin/auth/logout` | 登出（revoke 当前会话） |
 | GET | `/admin/me` | 当前管理员 + 权限点 |
 | POST | `/admin/auth/password` | 改密（旧密码校验，改后全端 revoke） |

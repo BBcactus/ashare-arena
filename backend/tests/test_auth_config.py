@@ -22,6 +22,7 @@ from sqlalchemy import text
 from app.core.auth_config import (
     InsecureAuthConfig,
     auth_config_problems,
+    dev_config_warnings,
     validate_auth_settings,
 )
 from app.core.config import Settings, settings
@@ -39,6 +40,7 @@ def _prod_settings(**overrides) -> Settings:
         "api_auth_required": True,
         "zt_owner_key": "z" * 32,
         "user_jwt_secret": "s" * 64,
+        "user_registration_open": False,
     }
     base.update(overrides)
     return Settings(**base)
@@ -96,6 +98,35 @@ def test_prod_rejects_short_jwt_secret() -> None:
 
 def test_prod_accepts_strong_config() -> None:
     assert auth_config_problems(_prod_settings()) == []
+
+
+def test_prod_rejects_open_registration_without_invite_code() -> None:
+    problems = auth_config_problems(_prod_settings(user_registration_open=True))
+    assert any("USER_REGISTRATION_OPEN" in p and "INVITE_CODE" in p for p in problems)
+    with pytest.raises(InsecureAuthConfig):
+        validate_auth_settings(_prod_settings(user_registration_open=True))
+
+
+def test_prod_accepts_open_registration_with_strong_invite_code() -> None:
+    settings = _prod_settings(
+        user_registration_open=True,
+        user_registration_invite_code="invite-code-123",
+    )
+    assert auth_config_problems(settings) == []
+
+
+def test_prod_rejects_short_invite_code() -> None:
+    problems = auth_config_problems(
+        _prod_settings(user_registration_open=True, user_registration_invite_code="short")
+    )
+    assert any("INVITE_CODE" in p and "过短" in p for p in problems)
+
+
+def test_dev_defaults_allow_open_registration_without_invite() -> None:
+    # dev 现有体验不变：自助注册默认开、不需要邀请码；只留一条启动告警
+    dev = Settings(app_env="dev")
+    assert auth_config_problems(dev) == []
+    assert any("USER_REGISTRATION_OPEN" in w for w in dev_config_warnings(dev))
 
 
 def test_validate_raises_insecure_auth_config() -> None:

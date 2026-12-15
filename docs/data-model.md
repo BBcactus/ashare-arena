@@ -1297,6 +1297,20 @@ kind            text        -- owner（平台主人）| user（前端登录用�
 display_name    text
 ```
 
+### auth_throttle（认证节流：登录失败锁定 / 注册与配对码限流，VULN-05）
+```
+key               text PK    -- user-login:username:<name> / user-login:ip:<ip>
+                             -- admin-login:username:<name> / admin-login:ip:<ip>
+                             -- register:ip:<ip> / pairing-exchange:ip:<ip>
+failures          bigint     -- 失败锁定维度=窗口内失败次数；固定窗口配额维度=窗口内已消费次数（封顶不无限涨）
+window_started_at timestamptz -- 当前窗口起点（窗口过期后计数归零）
+locked_until      timestamptz NULL -- 锁定期截止（失败锁定维度；到期自动恢复）
+updated_at        timestamptz
+```
+> 行锁 `SELECT ... FOR UPDATE` 串行化「读计数 → 加一 → 判锁」，跨进程/多实例正确（迁移 `20261291_auth_throttle`）。
+> 同一 key 的状态由 `identity/infrastructure/throttle.py`（`SqlAuthThrottle`）独占；key 拼接函数在 `identity/domain/throttle.py`。
+> 成功登录删除对应 `user-login:username:*` / `admin-login:username:*` 行（清零）；IP 计数按窗口滚动。暂无 TTL 清理（P3）。
+
 ### user_account（用户登录凭证，账号密码 → JWT）
 ```
 id              uuid PK
@@ -1453,7 +1467,7 @@ display_name    text
 role            text → admin_role.name  (ON DELETE RESTRICT)
 status          text default 'active'     -- active 启用 / disabled 禁用
 failed_attempts int default 0
-locked_until    timestamptz   -- 连续失败锁定
+locked_until    timestamptz   -- 连续失败锁定（VULN-05 起为 auth_throttle 的展示镜像；权威判定在 throttle 表）
 must_change_password bool default false
 last_login_at   timestamptz
 created_at / updated_at   timestamptz

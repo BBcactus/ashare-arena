@@ -11,6 +11,36 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：安全整改 C——登录/注册限流、锁定与用户名枚举收敛（扫描报告 VULN-05 / P-D，2026-12-15）
+
+- **背景**：内网实例安全扫描 VULN-05（中）：`POST /auth/register` 无频率限制（匿名可无限注册，每号自动 100 万虚拟资金与账户配额）、重名 409 回显用户名（枚举通道）；`POST /auth/login` 10 连发无 429/锁定，且不存在账号跳过 PBKDF2 240000 轮（0.28s 级时序枚举）；`/admin/auth/login` 有账号锁但无 IP 维度、锁定返回 403、错误 detail 回显 `admin_user_id`/剩余次数。P-D：核对注册/资料入口不接受 `is_admin`/`role` 等权限字段。
+- **统一节流底座**：
+  - 新 domain `identity/domain/throttle.py`（`AttemptPolicy` / `RateLimitPolicy` / `LoginThrottlePolicy` / `AuthThrottlePort` / key 拼接）、infra `identity/infrastructure/throttle.py`（`SqlAuthThrottle`：`auth_throttle` 表每 key 一行，`INSERT ... ON CONFLICT DO NOTHING` + `SELECT ... FOR UPDATE` 行锁串行化「读计数 → 加一 → 判锁」，**跨进程/多实例安全**，不依赖 Redis 或进程内缓存）、模型 `identity/infrastructure/models.py::AuthThrottle`、迁移 `20261291_auth_throttle`（只加新表；downgrade 删表）。
+  - `shared/kernel/errors.py`：`RateLimited` 支持 `retry_after` → `response_headers()` 输出 `Retry-After`（`main.py` 的 `DomainError` handler 透传 headers）；`identity/application/auth_guard.py::rate_limited_error` 统一 `code=auth.rate_limited` + `data.detail.retry_after_seconds`。
+- **用户登录 `POST /auth/login`**：按规范化用户名（默认 5 次失败 / 15 分钟窗口 → 锁 15 分钟）与来源 IP（默认 20 次 / 15 分钟 → 锁 15 分钟）两维计数；失败统一保留 `403 auth.bad_credentials`「用户名或口令不对」；锁定/超限返回 `429 auth.rate_limited` + `Retry-After`，**锁定期内口令正确也拒**，到期自动恢复；成功登录清零用户名计数（IP 计数按窗口滚动，不因单次成功清零）；不存在用户名走 `verify_password_constant_work`（dummy PBKDF2-hmac-sha256 默认 240000 轮）并按同一账号维度锁，关闭时序/锁定差异枚举；失败计数在抛错前显式 `commit()`（否则 `session_scope` 回滚会吞计数）；并发下签发前二次确认未锁。配置：`USER_LOGIN_MAX_ATTEMPTS=5` / `USER_LOGIN_IP_MAX_ATTEMPTS=20` / `USER_LOGIN_WINDOW_MINUTES=15` / `USER_LOGIN_LOCK_MINUTES=15`。
+- **管理员登录 `POST /admin/auth/login`**：`LoginAdmin` 接同一 `AuthThrottlePort`，账号维度（`ADMIN_LOGIN_MAX_ATTEMPTS=5` / `ADMIN_LOGIN_WINDOW_MINUTES=15` / `ADMIN_LOGIN_LOCK_MINUTES=15`，**含不存在的用户名**）+ 来源 IP 维度（`ADMIN_LOGIN_IP_MAX_ATTEMPTS=20`）；失败统一 `401`「用户名或密码错误」且去掉 `admin_user_id`/`remaining_attempts` detail；锁定/超限返回 `429 auth.rate_limited` + `Retry-After`（原 403 改为与用户端一致，口令正确也拒）；旧版 `admin_user.locked_until` 仍在未来时照旧按 429 拒，账号计数镜像回 `admin_user.failed_attempts/locked_until` 供后台账号列表展示；未知用户名保留 scrypt `_burn_password_check`；CSRF 头 `X-Admin-Request: 1` 要求不变；`_client_ip` 改用统一 `client_ip(trust_proxy_headers=...)`。
+- **注册 / 枚举收敛 / 邀请码**：按来源 IP 固定窗口限流（默认 5 次 / 15 分钟，`USER_REGISTER_IP_MAX_REQUESTS` / `USER_REGISTER_WINDOW_MINUTES`，429 + Retry-After）；重名与邀请码不匹配统一 `409 user.registration_failed`「注册失败，请检查填写信息」，**不回显用户名、不出现「已被占用」**；新增可选 `USER_REGISTRATION_INVITE_CODE`（`hmac.compare_digest` 常量时间比较）；非 dev 环境若 `USER_REGISTRATION_OPEN=true` 且未配 ≥8 字符邀请码，`app/core/auth_config.py` 启动校验拒绝启动（dev 保持默认开放无邀请码 + 启动日志 warning）；前端注册页增加可选邀请码输入（`user-auth.ts` / `LoginPage.tsx`）。P-D：`RegisterBody` 额外字段（`is_admin`/`role`/`status`/`permissions` 等）由 pydantic 默认忽略，HTTP 用例锁住；普通用户无资料更新接口（`/auth/me` 只读），管理端改资料走 admin RBAC。
+- **配对码兑换 `POST /pairing/exchange`**：按来源 IP 固定窗口限流（默认 20 次 / 15 分钟，`PAIRING_EXCHANGE_IP_MAX_REQUESTS` / `PAIRING_EXCHANGE_WINDOW_MINUTES`，429 + Retry-After），防高速猜码/刷接口。
+- **文档**：`docs/security.md`（删「无登录失败限流」缺口，写清策略/配置/429 语义/多实例边界/邀请码/已知限制）、`docs/api-reference.md`（错误码、`/auth/*`、`/pairing/exchange`）、`docs/deployment.md`（新 env 与生产建议、反代 `TRUST_PROXY_HEADERS`）、`docs/data-model.md`（`auth_throttle` 表 + admin_user 列口径）、`docs/admin-console.md`（管理员登录锁定语义）。
+- **用例（红→绿 + 故障注入）**：
+  - 无库单测：`tests/test_user_auth.py` 新增口令恒成本、锁定 429/Retry-After/到期恢复、成功清零、未知用户名 IP 限流与账号锁定同口径、注册统一文案 + 邀请码；`tests/test_admin_auth.py` 更新/新增管理员锁定 429、过期恢复、不泄露 detail、未知用户名烧算 + 锁定、IP 限流；`tests/test_auth_config.py` 新增非 dev 注册门禁用例；`tests/auth_throttle_fakes.py` 纯内存 fake。
+  - 真库 HTTP 集成：`tests/test_auth_rate_limit.py` 12 条（用户登录锁定/正确口令拒绝/到期恢复/成功清零/未知用户名 IP 限流/6 并发失败 403×3+429×3 且计数封顶；注册 IP 限流、重名与错邀请码同响应且不含用户名、额外权限字段忽略；配对码兑换 IP 限流；管理员锁定/恢复/未知用户名同响应同锁定/IP 限流/CSRF）。
+  - **故障注入（临时回收校验 → 红，恢复 → 绿）**：
+    1. 用户登录 `_ensure_unlocked` 放行 + 失败直接 403：`test_login_lockout_then_auto_recovery_with_retry_after` 与 `test_user_login_locks_and_correct_password_is_rejected` **2 failed**；恢复后 87 passed。
+    2. `verify_password_constant_work` 对 `stored is None` 直接返回 False：`test_verify_password_constant_work_burns_cost_for_missing_user` **1 failed**；恢复绿。
+    3. 重名错误改回 `用户名 {username} 已被占用` / `user.username_taken`：单测 + HTTP 重名用例 **2 failed**；恢复绿。
+    4. 去掉 `SqlAuthThrottle._locked_row` 的 `.with_for_update()`：并发用例 `[403×6] != [403×3, 429×3]` **1 failed**（证明行锁是并发不超发的直接原因）；恢复绿。
+- **验证**（临时库 `arena_r131_102450_efb5985a04b9`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`APP_ENV=dev`、去代理变量，跑完 `DROP DATABASE ... WITH (FORCE)`）：
+  - 全量 `pytest tests -q -p no:randomly` → **6941 passed / 70 skipped / 0 failed（365.89s，exit 0）**；补充：前两轮全量分别因 `test_migrations.py` 头断言（已随新迁移修正）与并发的 `test_listener_posix_supervisor` 时序用例（单独重跑 18 passed）各红 1 条，第三轮全绿。
+  - 目标集 `pytest tests/test_user_auth.py tests/test_admin_auth.py tests/test_auth_config.py tests/test_auth_rate_limit.py -q` → **87 passed**；技能包 `tests/test_skill_package.py` → **17 passed**（预算未破）。
+  - `ruff check app tests` → All checks passed（exit 0）。
+  - `mypy app` → **540 errors / 119 files**，与基线 `origin/develop`(7c03da49) 的 **540** 逐行 diff **0 新增**。
+  - `python scripts/check_docs.py` → **0 error / 0 warning**（exit 0）；`check-layering.py` → **0 新增 / 4 存量**（exit 0）；`check-migration.py` → **139 迁移 / 0 新增 / 1 存量 / 单头**（exit 0）。
+  - `alembic heads` → `20261291_auth_throttle`（单头）；`alembic check` → **No new upgrade operations detected**（exit 0）；`alembic_roundtrip_smoke --from-rev 20261290_order_skip_visibility` → **通过（4 步：bootstrap→20261290、upgrade/downgrade/recover 20261291_auth_throttle，public alembic_version 未改动，exit 0）**；`tests/test_migrations.py::test_single_head` 头断言同步为新 head（27 passed）；`check_changelog_monotonic` → **575 段 → 576 段（纯新增，exit 0）**。
+  - 前端：`npx tsc -b --noEmit` exit 0、`npm run lint` exit 0（新增 0）、`npm run build` exit 0。
+- **配置 / 迁移 / 回滚**：新 env 均有默认值，dev 无需额外配置；非 dev 新增「自助注册开放 → 必须配 ≥8 字符邀请码」启动门禁（升级部署需设 `USER_REGISTRATION_OPEN=false` 或 `USER_REGISTRATION_INVITE_CODE`）。迁移只加 `auth_throttle` 表，可 `alembic downgrade 20261290_order_skip_visibility` 回滚（计数器状态丢失，不影响账户数据）；代码回滚后登录/注册行为回到改前（无锁定/429）。
+- **已知限制 / P3**：`auth_throttle` 行无 TTL 清理（需按 `updated_at` 定期清扫）；旧版 `admin_user.failed_attempts` 不迁移到新窗口（升级后最多放宽一次锁定窗口）；无验证码/图形挑战；NAT 共享 IP 可能互相锁定；反代后必须设 `TRUST_PROXY_HEADERS=true`，否则 IP 维度退化成共享代理地址且审计 `client_ip` 失真；注册限流按请求计（失败尝试也计入）。
+
 ### ✅ 已落地：MCP 工具错误透传结构化拒因 detail（roadmap 三·五 #5 局部，design §9 最小切片，2026-12-15）
 
 - **缺陷**：REST 拒因是 `{code, message, data:{code, message, detail}}`，`detail` 里带着可操作的事实——`required/available/est_fee`（差多少钱）、`expected/suggest`（改哪个参数）、`phase/trade_date/as_of`（哪个时段）、`price/limit_up/limit_down`（价格区间到哪）。但 `backend/app/agent/api/mcp_server.py::_request` 在 HTTP≥400 时只取 `data.code` 与 `message` 构造 `ArenaError`，`_gap()` 渲染成一行 `[code] message｜下一步：<hint>`：**detail 整段丢弃**。agent 只知道「被拒了」，只能原样重试或多打一次查询工具去猜原因——正是 `docs/design/execution-chain.md` §9 要解决的断点。

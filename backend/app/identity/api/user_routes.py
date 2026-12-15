@@ -56,6 +56,7 @@ from app.identity.application.agents import (
     UnbindEngine,
     UpdateAgentProfile,
 )
+from app.identity.application.auth_guard import rate_limited_error
 from app.identity.application.clients import client_mcp_config, client_meta
 from app.identity.application.config_requests import (
     ApproveAgentConfigRequest,
@@ -79,13 +80,21 @@ from app.identity.application.users import (
     agent_payload,
 )
 from app.identity.domain.models import Agent, AgentEngine
+from app.identity.domain.throttle import (
+    AttemptPolicy,
+    LoginThrottlePolicy,
+    RateLimitPolicy,
+    register_ip_key,
+)
 from app.identity.infrastructure.account_rules import SqlAgentAccountRules
 from app.identity.infrastructure.config_request_repository import (
     SqlAgentConfigRequestRepository,
 )
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.identity.infrastructure.throttle import SqlAuthThrottle
 from app.shared.agent_purge.sql_store import SqlAgentPurge
+from app.shared.audit.context import client_ip
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
@@ -115,6 +124,24 @@ class RegisterBody(BaseModel):
     username: str = Field(..., min_length=3, max_length=32)
     password: str = Field(..., min_length=8, max_length=128)
     display_name: str = Field("", max_length=64)
+    #: 可选邀请码（配置了 USER_REGISTRATION_INVITE_CODE 时必填）；额外字段（is_admin/
+    #: role 等）由 pydantic 默认忽略，不接受任何权限类写入（扫描报告 P-D）。
+    invite_code: str | None = Field(None, max_length=128)
+
+
+def _user_login_policy() -> LoginThrottlePolicy:
+    return LoginThrottlePolicy(
+        account=AttemptPolicy(
+            max_attempts=settings.user_login_max_attempts,
+            window_minutes=settings.user_login_window_minutes,
+            lock_minutes=settings.user_login_lock_minutes,
+        ),
+        ip=AttemptPolicy(
+            max_attempts=settings.user_login_ip_max_attempts,
+            window_minutes=settings.user_login_window_minutes,
+            lock_minutes=settings.user_login_lock_minutes,
+        ),
+    )
 
 
 class LoginBody(BaseModel):
@@ -137,21 +164,42 @@ async def register(request: Request, body: RegisterBody):
     """自助注册（`user_registration_open=true`）；关掉后改为 owner 通道开户。"""
     if not settings.user_registration_open:
         await require_owner(request)  # 关闭自助注册时，只有 owner 能开户
+    ip = client_ip(request, trust_proxy_headers=settings.trust_proxy_headers) or "unknown"
     async with session_scope() as session:
-        user = await RegisterUser(SqlIdentityRepository(session)).execute(
-            username=body.username, password=body.password, display_name=body.display_name
+        outcome = await SqlAuthThrottle(session).consume(
+            register_ip_key(ip),
+            policy=RateLimitPolicy(
+                limit=settings.user_register_ip_max_requests,
+                window_minutes=settings.user_register_window_minutes,
+            ),
+            now=now_utc(),
+        )
+    if not outcome.allowed:
+        raise rate_limited_error("注册过于频繁，请稍后再试", outcome.retry_after_seconds)
+    async with session_scope() as session:
+        user = await RegisterUser(
+            SqlIdentityRepository(session),
+            required_invite_code=settings.user_registration_invite_code,
+        ).execute(
+            username=body.username,
+            password=body.password,
+            display_name=body.display_name,
+            invite_code=body.invite_code,
         )
     return api_ok(user.to_payload())
 
 
 @router.post("/auth/login")
-async def login(body: LoginBody):
+async def login(request: Request, body: LoginBody):
+    ip = client_ip(request, trust_proxy_headers=settings.trust_proxy_headers)
     async with session_scope() as session:
         token, expires_at, user = await LoginUser(
             SqlIdentityRepository(session),
             jwt_secret=settings.user_jwt_secret,
             ttl_hours=settings.user_jwt_ttl_hours,
-        ).execute(username=body.username, password=body.password)
+            throttle=SqlAuthThrottle(session),
+            policy=_user_login_policy(),
+        ).execute(username=body.username, password=body.password, ip=ip)
     return api_ok(
         {
             "access_token": token,

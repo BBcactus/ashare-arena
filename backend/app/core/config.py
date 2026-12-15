@@ -339,7 +339,21 @@ class Settings(BaseSettings):
     # 用户登录（账号密码 → JWT）；agent 仍走 apikey，两条路并行
     user_jwt_secret: str = "dev-only-insecure-secret-change-me"
     user_jwt_ttl_hours: int = 168  # 7 天
-    user_registration_open: bool = True  # dev 允许自助注册；生产建议关掉改由 owner 开户
+    user_registration_open: bool = True  # dev 允许自助注册；非 dev 必须关闭或配邀请码（见 auth_config.py）
+    # 可选邀请码（VULN-05）：非空时自助注册必须携带匹配的 invite_code（常量时间比较，
+    # 错码与重名统一响应）；非 dev 环境 USER_REGISTRATION_OPEN=true 时必配（启动门禁）。
+    user_registration_invite_code: str = ""
+    # 认证防爆破（VULN-05，docs/security.md §一）：用户/admin 登录按「账号 + 来源 IP」
+    # 两个维度记失败并临时锁定；注册与配对码兑换按来源 IP 固定窗口限额。
+    # 计数落 `auth_throttle` 表（行锁串行化，跨进程/多实例安全）。
+    user_login_max_attempts: int = 5  # 单账号窗口内失败上限
+    user_login_ip_max_attempts: int = 20  # 单 IP 窗口内失败上限
+    user_login_window_minutes: float = 15.0
+    user_login_lock_minutes: float = 15.0
+    user_register_ip_max_requests: int = 5
+    user_register_window_minutes: float = 15.0
+    pairing_exchange_ip_max_requests: int = 20
+    pairing_exchange_window_minutes: float = 15.0
     # 新 agent 的默认授权（mandate 是硬约束，越权直接拒单）
     default_capital: float = 1_000_000.0
     # 本金池自助模拟入账（item 153）：模拟盘额度，不涉及真实资金。
@@ -363,6 +377,8 @@ class Settings(BaseSettings):
     admin_idle_minutes: float = 30.0
     admin_login_max_attempts: int = 5
     admin_login_lock_minutes: float = 15.0
+    admin_login_window_minutes: float = 15.0
+    admin_login_ip_max_attempts: int = 20
     admin_password_min_length: int = 12
     # 首次启动自动建超管：两者都非空且库里没有任何管理员时才生效
     admin_bootstrap_username: str = ""

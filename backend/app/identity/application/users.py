@@ -9,15 +9,25 @@
 
 from __future__ import annotations
 
+import hmac
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from typing import NoReturn
 from uuid import UUID
 
 from app.identity.application.agents import SetAgentStatus
+from app.identity.application.auth_guard import rate_limited_error
 from app.identity.domain.models import Agent, AgentStatus, PrincipalKind, UserAccount
-from app.identity.domain.password import hash_password, verify_password
+from app.identity.domain.password import hash_password, verify_password_constant_work
 from app.identity.domain.ports import IdentityRepositoryPort
+from app.identity.domain.throttle import (
+    AuthThrottlePort,
+    LoginThrottlePolicy,
+    seconds_until,
+    user_login_ip_key,
+    user_login_username_key,
+)
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.jwt import encode_token
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
@@ -26,6 +36,13 @@ from app.shared.kernel.time import now_utc, to_beijing_iso
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 MIN_PASSWORD_LEN = 8
+
+#: 注册失败（重名 / 邀请码不符）的统一对外口径：不回显用户名、不区分失败原因，
+#: 避免「用户名已被占用」成为枚举通道（VULN-05）。
+REGISTRATION_FAILED_MESSAGE = "注册失败，请检查填写信息"
+REGISTRATION_FAILED_CODE = "user.registration_failed"
+
+LOGIN_RATE_LIMITED_MESSAGE = "登录尝试过于频繁，请稍后再试"
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,9 +63,17 @@ class UserContext:
 @dataclass(slots=True)
 class RegisterUser:
     repo: IdentityRepositoryPort
+    #: 配置了邀请码时自助注册必须带匹配的 `invite_code`（空 = 不要求）。
+    #: 管理端代开账号（`CreateUser`）不传邀请码，按管理员授权直接开户。
+    required_invite_code: str = ""
 
     async def execute(
-        self, *, username: str, password: str, display_name: str = ""
+        self,
+        *,
+        username: str,
+        password: str,
+        display_name: str = "",
+        invite_code: str | None = None,
     ) -> UserAccount:
         username = username.strip().lower()
         if not USERNAME_RE.match(username):
@@ -59,8 +84,11 @@ class RegisterUser:
             raise InvalidArgument(
                 f"口令至少 {MIN_PASSWORD_LEN} 位", code="user.weak_password"
             )
+        if not self._invite_ok(invite_code):
+            raise Conflict(REGISTRATION_FAILED_MESSAGE, code=REGISTRATION_FAILED_CODE)
         if await self.repo.get_user_by_username(username) is not None:
-            raise Conflict(f"用户名 {username} 已被占用", code="user.username_taken")
+            # 不写用户名、不说「已被占用」：与邀请码错同一响应，关闭用户名枚举（VULN-05）
+            raise Conflict(REGISTRATION_FAILED_MESSAGE, code=REGISTRATION_FAILED_CODE)
         principal = await self.repo.create_principal(
             kind=PrincipalKind.USER.value, display_name=display_name or username
         )
@@ -73,30 +101,106 @@ class RegisterUser:
         await self.repo.commit()
         return user
 
+    def _invite_ok(self, provided: str | None) -> bool:
+        expected = self.required_invite_code.strip()
+        if not expected:
+            return True
+        raw = (provided or "").strip()
+        return hmac.compare_digest(raw.encode("utf-8"), expected.encode("utf-8"))
+
 
 @dataclass(slots=True)
 class LoginUser:
-    """账号密码 → JWT。失败一律同一句话，不泄露「用户名是否存在」。"""
+    """账号密码 → JWT。失败一律同一句话，不泄露「用户名是否存在」。
+
+    防爆破（VULN-05）：按用户名与来源 IP 两维记失败并临时锁定；锁定期内即便口令
+    正确也拒绝（429 `auth.rate_limited` + `Retry-After`）；成功登录清零用户名计数。
+    `throttle` 必须与 `repo` 共用同一事务 session——失败计数先 `commit()` 再抛错，
+    否则外层 `session_scope` 回滚会把计数吞掉。
+    """
 
     repo: IdentityRepositoryPort
     jwt_secret: str
     ttl_hours: int
+    throttle: AuthThrottlePort
+    policy: LoginThrottlePolicy
 
-    async def execute(self, *, username: str, password: str) -> tuple[str, datetime, UserAccount]:
-        user = await self.repo.get_user_by_username(username.strip().lower())
-        if user is None or not verify_password(password, await self._hash_of(user)):
-            raise Forbidden("用户名或口令不对", code="auth.bad_credentials")
+    async def execute(
+        self,
+        *,
+        username: str,
+        password: str,
+        ip: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[str, datetime, UserAccount]:
+        now = now or now_utc()
+        normalized = username.strip().lower()
+        account_key = user_login_username_key(normalized)
+        ip_key = user_login_ip_key(ip) if ip else None
+
+        await self._ensure_unlocked(account_key, now=now)
+        if ip_key is not None:
+            await self._ensure_unlocked(ip_key, now=now)
+
+        user = await self.repo.get_user_by_username(normalized)
+        stored = await self._hash_of(user) if user is not None else None
+        # 不存在的用户也跑一次同成本 pbkdf2：防「存在账号慢 / 不存在快」的时序枚举
+        password_ok = verify_password_constant_work(password, stored)
+        if user is None or not password_ok:
+            await self._record_failure(account_key, ip_key, now=now)
         if not user.active:
             raise Forbidden("账号已停用", code="auth.user_disabled")
+        # 并发下本次校验期间可能被别的失败请求锁上：签发前再确认一次
+        await self._ensure_unlocked(account_key, now=now)
+        if ip_key is not None:
+            await self._ensure_unlocked(ip_key, now=now)
         token, expires_at = encode_token(
             subject=user.principal_id,
             claims={"uid": str(user.id), "name": user.username},
             secret=self.jwt_secret,
             ttl_hours=self.ttl_hours,
         )
-        await self.repo.touch_user_login(user.id, at=now_utc())
+        await self.repo.touch_user_login(user.id, at=now)
+        await self.throttle.clear(account_key)
         await self.repo.commit()
         return token, expires_at, user
+
+    async def _ensure_unlocked(self, key: str, *, now: datetime) -> None:
+        locked_until = await self.throttle.locked_until(key, now=now)
+        if locked_until is not None:
+            raise rate_limited_error(
+                LOGIN_RATE_LIMITED_MESSAGE, seconds_until(locked_until, now)
+            )
+
+    async def _record_failure(
+        self, account_key: str, ip_key: str | None, *, now: datetime
+    ) -> NoReturn:
+        account_outcome = await self.throttle.record_failure(
+            account_key, policy=self.policy.account, now=now
+        )
+        if not account_outcome.counted and account_outcome.locked_until is not None:
+            await self.repo.commit()
+            raise rate_limited_error(
+                LOGIN_RATE_LIMITED_MESSAGE,
+                seconds_until(account_outcome.locked_until, now),
+            )
+        ip_outcome = None
+        if ip_key is not None:
+            ip_outcome = await self.throttle.record_failure(
+                ip_key, policy=self.policy.ip, now=now
+            )
+        # 失败计数必须落库：随后抛错会让调用方事务回滚
+        await self.repo.commit()
+        if (
+            ip_outcome is not None
+            and not ip_outcome.counted
+            and ip_outcome.locked_until is not None
+        ):
+            raise rate_limited_error(
+                LOGIN_RATE_LIMITED_MESSAGE,
+                seconds_until(ip_outcome.locked_until, now),
+            )
+        raise Forbidden("用户名或口令不对", code="auth.bad_credentials")
 
     async def _hash_of(self, user: UserAccount) -> str:
         # 仓储只把哈希留在库里，不回表到值对象（避免口令哈希到处流传）

@@ -35,3 +35,19 @@ def verify_password(password: str, stored: str) -> bool:
     except (ValueError, AttributeError):
         return False
     return hmac.compare_digest(digest.hex(), hash_hex)
+
+
+_DUMMY_SALT = b"\x00" * SALT_BYTES
+_DUMMY_HASH = (
+    f"{ALGORITHM}${DEFAULT_ITERATIONS}${_DUMMY_SALT.hex()}${'00' * 32}"
+)
+
+
+def verify_password_constant_work(password: str, stored: str | None) -> bool:
+    """口令校验的恒定成本入口（VULN-05 时序枚举收敛）。
+
+    账号不存在（`stored is None` 或空）时也跑一次同算法同默认迭代数的
+    PBKDF2-HMAC-SHA256，避免「不存在的用户名明显更快」的时序通道；
+    返回 False 表示校验不通过（不存在的账号永远 False）。
+    """
+    return verify_password(password, stored or _DUMMY_HASH)

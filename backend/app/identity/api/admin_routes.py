@@ -20,6 +20,8 @@ from app.identity.application.admin_auth import (
 )
 from app.identity.domain.admin import AdminPrincipal, AdminSession, AdminUser
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
+from app.identity.infrastructure.throttle import SqlAuthThrottle
+from app.shared.audit.context import client_ip
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
@@ -48,7 +50,8 @@ class ChangePasswordBody(BaseModel):
 
 
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    # 与审计/用户登录同一取法：只有 TRUST_PROXY_HEADERS=true 才信 X-Forwarded-For
+    return client_ip(request, trust_proxy_headers=settings.trust_proxy_headers)
 
 
 def _user_payload(user: AdminUser) -> dict:
@@ -114,7 +117,7 @@ async def login(body: LoginBody, request: Request, response: Response):
     async with session_scope() as session:
         repo = SqlAdminRepository(session)
         try:
-            result = await LoginAdmin(repo).execute(
+            result = await LoginAdmin(repo, SqlAuthThrottle(session)).execute(
                 username=body.username,
                 password=body.password,
                 ip=_client_ip(request),
