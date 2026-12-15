@@ -128,7 +128,8 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
   （文档关闭时 404 也按 API 严格 CSP）；
 - `Strict-Transport-Security: max-age=31536000; includeSubDomains`：**只在 HTTPS 请求发送**——
   `scope["scheme"]=="https"`，或 `TRUST_PROXY_HEADERS=true` 且 `X-Forwarded-Proto` **最右值**为 `https`
-  （重复头取最后一个、多段链取逗号最后一段，与 uvicorn `ProxyHeadersMiddleware` 一致）。反代必须传
+  （重复同名头取最后一个，与 uvicorn `ProxyHeadersMiddleware` 的「后者覆盖前者」一致；逗号多值链由应用层
+  额外取最右一段——uvicorn 对不精确等于 `http/https/ws/wss` 的整值直接忽略，这一条是应用层更保守的自有规则）。反代必须传
   `proxy_set_header X-Forwarded-Proto $scheme;` 且后端 `.env` 设 `TRUST_PROXY_HEADERS=true`，否则 HTTPS 终止在
   nginx 时后端看到的仍是 http，不会发 HSTS（直连 TLS 的部署后端自身 scheme=https 也会发）。不要在 HTTP（80 端口）
   响应上发 HSTS；`includeSubDomains` 覆盖所有子域，上线前确认所有子域支持 HTTPS；
@@ -138,6 +139,10 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
   `TRUST_PROXY_HEADERS` 显式传 `--no-proxy-headers`（默认 false，关掉 uvicorn 这层，信任边界只在应用层一处）/
   `--proxy-headers`（true 时）。**直接手敲 uvicorn 命令部署时也必须带上对应参数**（未信任反代用
   `--no-proxy-headers`，`TRUST_PROXY_HEADERS=true` 用 `--proxy-headers`），否则明文 HTTP + loopback 反代会误发 HSTS；
+- **客户端 IP 维度（评审复评 P3）**：反代之后 `request.client` 是代理地址；审计、管理员登录 IP 锁定与
+  （在途整改 C 的）登录/注册限流共用 `shared.audit.context.client_ip()`——只在 `TRUST_PROXY_HEADERS=true` 时
+  读 `X-Forwarded-For`，否则退回 TCP 对端。反代部署**必须**设 `TRUST_PROXY_HEADERS=true`，否则所有按 IP
+  的维度塌缩成代理一个 IP（限流变成全平台共享一个桶、审计 IP 失去追责价值）；直连部署保持 `false`；
 - `Server`：应用响应里的 `Server` 头会被中间件删除；`backend/run.py` 已加 `--no-server-header`
   （uvicorn 的 `server: uvicorn` 在 ASGI 之外拼接，只能靠启动参数去掉）。**直接手敲 uvicorn 命令部署时也要带
   `--no-server-header`**。nginx 侧 `server_tokens off;` 去掉版本串；若前置 Caddy / Traefik / 云 WAF，也确认
