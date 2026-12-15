@@ -35,18 +35,17 @@ from app.core.config import Settings
 ROOT = Path(__file__).resolve().parent
 
 
-def uvicorn_proxy_header_args(trust_proxy_headers: bool) -> list[str]:
-    """按应用层 `TRUST_PROXY_HEADERS` 显式决定 uvicorn 的代理头层（评审 P2-1）。
+def uvicorn_proxy_header_args() -> list[str]:
+    """无条件关闭 uvicorn 的代理头层（评审 P2-1 + 生产硬化）。
 
     uvicorn 默认 `proxy_headers=True`、`forwarded_allow_ips=127.0.0.1,::1`：来自
-    本机反代的 `X-Forwarded-Proto` 会被直接改写成 `scope["scheme"]="https"`，
-    绕过应用层 `TRUST_PROXY_HEADERS=false` 的开关（明文 HTTP 也会发 HSTS，审计
-    client IP 也会被 X-Forwarded-For 改写）。默认（false）显式 `--no-proxy-headers`，
-    让 scheme / client_ip 的信任边界只由应用层一处决定；只有开启信任开关时才让
-    uvicorn 也按最后一个 `X-Forwarded-Proto` 处理。
+    本机反代的 `X-Forwarded-Proto` / `X-Forwarded-For` 会直接改写
+    `scope["scheme"]` 和 `scope["client"]`。应用层现在按
+    `TRUST_PROXY_TRUSTED_CIDRS` 校验 TCP 对端后才采信转发头
+    （`shared/kernel/proxy_trust.py`）；如果 uvicorn 先把 `client` 改写成
+    X-Forwarded-For，应用层就再也拿不到真实对端、CIDR 校验会失效。所以这里
+    固定 `--no-proxy-headers`，scheme/client/转发头信任只在应用层一处决定。
     """
-    if trust_proxy_headers:
-        return ["--proxy-headers"]
     return ["--no-proxy-headers"]
 
 
@@ -79,7 +78,7 @@ def uvicorn_args(config: Settings) -> list[str]:
         # 应用层中间件也会删响应里的 Server 头，但 uvicorn 的默认头在 ASGI 之外拼接，
         # 只能靠启动参数去掉。
         "--no-server-header",
-        *uvicorn_proxy_header_args(config.trust_proxy_headers),
+        *uvicorn_proxy_header_args(),
     ]
 
 

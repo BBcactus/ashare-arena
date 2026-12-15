@@ -134,6 +134,13 @@ class Settings(BaseSettings):
     #: 显式声明「本服务直连公网/局域网，前面没有任何反代」：只有这种部署才允许
     #: `TRUST_PROXY_HEADERS=false` 在非 dev 启动（不与上一项同时为 True）。
     trust_proxy_headers_explicit_direct: bool = False
+    #: 可信反向代理的 TCP 对端 CIDR（逗号/分号分隔，`127.0.0.1` 等价 /32）。
+    #: 只有来自这些地址的请求，`X-Forwarded-*` 才会被采信（审计 IP / 认证限流 /
+    #: HSTS scheme / 对外地址推导，见 `shared/kernel/proxy_trust.py`）。默认只信
+    #: 本机回环（nginx 与后端同机）；反代在另一台机器时加上它的内网地址。
+    #: `TRUST_PROXY_HEADERS=true` 时非 dev 启动期校验：非法项、空列表、`0.0.0.0/0`
+    #: 或 `::/0`（等于信任所有对端）都拒绝启动。
+    trusted_proxy_cidrs: str = "127.0.0.1/32,::1/128"
     #: 接口文档（/docs、/redoc、/openapi.json）开关（安全整改 D：VULN-08）。
     #: None = 按 APP_ENV 默认：dev/test/local 开，非 dev 关（404）。非 dev 即使显式
     #: 置 True 也是匿名公开，部署方必须在反代/网络层加访问限制（docs/security.md）。
@@ -344,10 +351,15 @@ class Settings(BaseSettings):
     #: 显式开启（仅 `APP_ENV=dev/test/local` 生效；非 dev 启动期校验弱配置拒绝启动）。
     api_auth_required: bool = False
     #: dev 匿名兜底显式开关（安全整改 A / VULN-01/02/12）：**默认关闭**。只有
-    #: `APP_ENV=dev/test/local` 且本项为 true、且 `API_AUTH_REQUIRED=false` 时，
-    #: 无凭证请求才回落到默认 agent 或 `owner:dev`；共享/内网/生产实例一律保持
-    #: 关闭，避免匿名请求落到某个真实 agent 或 owner 通道。
+    #: `APP_ENV=dev`（或 test/local + 下面的本地放宽开关）且本项为 true、且
+    #: `API_AUTH_REQUIRED=false` 时，无凭证请求才回落到默认 agent 或 `owner:dev`；
+    #: 共享/内网/生产实例一律保持关闭，避免匿名请求落到某个真实 agent 或 owner 通道。
     dev_anonymous_fallback: bool = False
+    #: 本地/CI 放宽开关：`APP_ENV=dev` 本身即本地开发；`test` / `local` 默认也走
+    #: 非 dev 启动闸门，确需弱默认值（默认 JWT secret、开放注册、非 Secure Cookie）
+    #: 的 CI/本机环境必须显式设 true。其它取值（prod/staging/空/未设置）即使设了
+    #: true 也会被启动校验拒绝。
+    allow_insecure_dev_defaults: bool = False
     zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 403
     #: 服务间事件发布 token（item 92）：内部服务走 `POST /api/v1/events` 时用
     #: `X-Arena-Service-Token`。为空 = 服务通道关闭；不落日志、没有默认值。
@@ -450,7 +462,12 @@ class Settings(BaseSettings):
         """`auth_throttle` 的 IP HMAC 密钥：专用值优先，留空用 JWT secret。"""
         return self.auth_throttle_ip_hash_secret or self.user_jwt_secret
 
-    @field_validator("dev_anonymous_fallback", "trust_proxy_headers_explicit_direct", mode="before")
+    @field_validator(
+        "dev_anonymous_fallback",
+        "allow_insecure_dev_defaults",
+        "trust_proxy_headers_explicit_direct",
+        mode="before",
+    )
     @classmethod
     def _parse_optional_bool(cls, value: object) -> object:
         """`.env` 里留空键（`DEV_ANONYMOUS_FALLBACK=`）按 false，不让进程起不来。

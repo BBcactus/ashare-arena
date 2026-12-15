@@ -33,6 +33,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DomainError
+from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_utc, to_beijing_iso
 
@@ -62,7 +63,7 @@ def _client_ip(request: Request) -> str | None:
     `TRUST_PROXY_HEADERS=true` 时读 `X-Forwarded-For` 最左段，否则退回 TCP 对端。
     """
     return audit_client_ip(
-        request, trust_proxy_headers=settings.trust_proxy_headers
+        request, trust_proxy_headers=trusts_forwarded_headers(request)
     )
 
 
@@ -73,7 +74,7 @@ def _throttle_ip(request: Request) -> str | None:
     IP 维度限流；多段链取最右仍是可信代理追加的值，旋转最左不改变限流 key。
     """
     return rate_limit_client_ip(
-        request, trust_proxy_headers=settings.trust_proxy_headers
+        request, trust_proxy_headers=trusts_forwarded_headers(request)
     )
 
 

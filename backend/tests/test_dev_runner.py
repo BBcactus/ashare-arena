@@ -92,15 +92,15 @@ def test_uvicorn_args_keep_dev_defaults_without_env(monkeypatch) -> None:
     assert args[args.index("--port") + 1] == "8700"
 
 
-def test_uvicorn_args_align_proxy_headers_with_trust_switch() -> None:
-    """uvicorn 代理头层与应用层 TRUST_PROXY_HEADERS 必须一致（评审 P2-1）。"""
-    plain = run.uvicorn_args(Settings(trust_proxy_headers=False, _env_file=None))
-    assert "--no-proxy-headers" in plain
-    assert "--proxy-headers" not in plain
-    assert "--no-server-header" in plain
-    trusted = run.uvicorn_args(Settings(trust_proxy_headers=True, _env_file=None))
-    assert "--proxy-headers" in trusted
-    assert "--no-proxy-headers" not in trusted
+def test_uvicorn_args_always_disable_uvicorn_proxy_layer() -> None:
+    """uvicorn 代理层无条件关闭：可信代理判定（含 CIDR）只在应用层一处。"""
+    for trusted in (False, True):
+        args = run.uvicorn_args(
+            Settings(trust_proxy_headers=trusted, _env_file=None)
+        )
+        assert "--no-proxy-headers" in args
+        assert "--proxy-headers" not in args
+        assert "--no-server-header" in args
 
 
 def test_stop_worker_on_exited_process_is_noop() -> None:

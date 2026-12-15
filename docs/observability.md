@@ -73,7 +73,7 @@ code_anchor: [backend/app/shared/observability, backend/app/shared/audit]
 | trace_id | uuid | 关联链路 |
 | result | enum | `success` / `rejected` / `failed`（CHECK 约束 `ck_audit_log_result`） |
 | detail | jsonb | 参数、before/after、风控命中项 |
-| client_ip | text **NULL** | 发起请求的客户端 IP（`X-Forwarded-For` 最左项，仅 `TRUST_PROXY_HEADERS=true` 时采信；否则 `request.client.host`）。无 HTTP 请求的审计（定时任务 / 事件重放 / 测试）为 `NULL` |
+| client_ip | text **NULL** | 发起请求的客户端 IP（`X-Forwarded-For` 最左项，仅 `TRUST_PROXY_HEADERS=true` 且 TCP 对端命中 `TRUSTED_PROXY_CIDRS` 时采信；否则 `request.client.host`）。无 HTTP 请求的审计（定时任务 / 事件重放 / 测试）为 `NULL` |
 | user_agent | text **NULL** | `User-Agent` 头，截断 512 字符（UA 可以很长，别让审计表被塞爆） |
 | source | text | 接入来源（MCP / REST / 系统） |
 

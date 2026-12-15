@@ -282,7 +282,9 @@ def test_forwarded_host_must_hit_whitelist_and_trust_switch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_setting(monkeypatch, "public_allowed_hosts", ALLOWED)
-    client = TestClient(app)
+    # 可信代理 CIDR 默认只含回环；TestClient 默认对端是 "testclient"（不是 IP），
+    # 会被当作直连客户端、不采信转发头，这里显式模拟本机反代对端。
+    client = TestClient(app, client=("127.0.0.1", 50000))
     headers = {"Host": EVIL, "X-Forwarded-Host": EVIL_XFH, "X-Forwarded-Proto": "https"}
 
     # 关了代理头：不采信 XFH，Host 也不在白名单 → 400

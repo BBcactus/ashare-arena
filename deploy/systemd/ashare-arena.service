@@ -13,25 +13,31 @@
 #   - APP_ENV=prod 等非 dev 配置不满足时，进程会在 lifespan 最前面抛 InsecureAuthConfig
 #     并退出——systemd 按 Restart=on-failure 重试也无用，先看 journalctl 修配置。
 #
-# 手敲 uvicorn（不经本单元）时同样必须带 --host 127.0.0.1、--no-server-header，
-# 以及和应用层 TRUST_PROXY_HEADERS 一致的 --proxy-headers / --no-proxy-headers。
+# 手敲 uvicorn（不经本单元）时同样必须带 --host 127.0.0.1 与 --no-server-header，
+# 并始终带 --no-proxy-headers：转发头（X-Forwarded-*）的信任只由应用层按
+# TRUSTED_PROXY_CIDRS 决定；uvicorn 的代理层会改写 scope["client"]，令
+# 应用层拿不到真实 TCP 对端、CIDR 校验失效。
 [Unit]
 Description=ashare-arena backend (FastAPI + MCP)
 After=network-online.target postgresql.service
 Wants=network-online.target
+# 配置错误时不要无限刷日志重启：最多 5 次 / 60 秒，之后保持 failed 等人工处理
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=ashare-arena
 Group=ashare-arena
 WorkingDirectory=/srv/ashare-arena/backend
+# EnvironmentFile 不支持行内注释：值后面的 `# ...` 会原样成为值的一部分（注释另起一行）
 EnvironmentFile=/srv/ashare-arena/backend/.env
-# TRUST_PROXY_HEADERS=true 的 nginx 反代部署 → --proxy-headers；
-# 若确为直连部署（TRUST_PROXY_HEADERS=false + TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true），
-# 改成 --no-proxy-headers（并自行在前面加 TLS 终止层）。
+# 无条件的 --no-proxy-headers：本机 nginx 反代 + 应用层 TRUST_PROXY_HEADERS=true /
+# TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128；反代在另一台机器时把其内网 CIDR
+# 加进 .env 的 TRUSTED_PROXY_CIDRS（不要改 uvicorn 参数）。
 ExecStart=/srv/ashare-arena/backend/.venv/bin/python -m uvicorn app.main:app \
     --host 127.0.0.1 --port 8700 \
-    --proxy-headers --no-server-header \
+    --no-proxy-headers --no-server-header \
     --timeout-graceful-shutdown 30
 # SSE / 事件流长连接需要时间收尾；大于 uvicorn 的 30s 优雅关闭上限
 KillSignal=SIGTERM

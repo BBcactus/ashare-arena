@@ -27,9 +27,10 @@ from urllib.parse import urlsplit
 
 from fastapi import Request
 
-from app.core.auth_config import is_dev_env
+from app.core.auth_config import insecure_dev_defaults_allowed
 from app.core.config import settings
 from app.shared.kernel.errors import BadRequest
+from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.public_url import (
     canonical_public_base_url,
     format_authority,
@@ -115,7 +116,7 @@ def public_base(request: Request) -> str:
     entries = _allowed_host_entries()
     request_scheme = "https" if request.url.scheme == "https" else "http"
     forwarded_proto = ""
-    if settings.trust_proxy_headers:
+    if trusts_forwarded_headers(request):
         raw_proto = _first_forwarded(request, "x-forwarded-proto").lower()
         if raw_proto in {"http", "https"}:
             forwarded_proto = raw_proto
@@ -124,7 +125,7 @@ def public_base(request: Request) -> str:
             forwarded = normalize_authority(raw_forwarded_host)
             if forwarded is not None and forwarded in entries:
                 scheme = forwarded_proto or request_scheme
-                if scheme == "http" and not is_dev_env(settings.app_env):
+                if scheme == "http" and not insecure_dev_defaults_allowed(settings):
                     _warn_plain_http_once()
                 return f"{scheme}://{format_authority(*forwarded)}"
 
@@ -132,7 +133,7 @@ def public_base(request: Request) -> str:
     parsed_host = normalize_authority(host_header)
     if parsed_host is not None and parsed_host in entries:
         scheme = forwarded_proto or request_scheme
-        if scheme == "http" and not is_dev_env(settings.app_env):
+        if scheme == "http" and not insecure_dev_defaults_allowed(settings):
             _warn_plain_http_once()
         return f"{scheme}://{format_authority(*parsed_host)}"
 
@@ -141,7 +142,7 @@ def public_base(request: Request) -> str:
     if (
         not entries
         and not configured
-        and is_dev_env(settings.app_env)
+        and insecure_dev_defaults_allowed(settings)
         and parsed_host is not None
         and _is_local_dev_host(parsed_host[0])
     ):

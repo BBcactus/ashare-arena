@@ -176,6 +176,7 @@ from app.shared.infra.db import session_scope
 from app.shared.infra.logging import install_cooldown_summary
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
+from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.time import is_continuous_trading, is_open_auction, now_cn
 from app.shared.net.loop_errors import install_loop_exception_handler
 from app.strategy.api.routes import router as strategy_router
@@ -1219,12 +1220,17 @@ app = ArenaFastAPI(
 
 app.add_middleware(TraceMiddleware)
 app.add_middleware(McpPathMiddleware)
+def _cors_allow_credentials() -> bool:
+    """CORS 凭据开关的调用点（独立成函数，便于测试锁住「含 * / null 必须关闭」）。"""
+    return cors_allow_credentials(settings.cors_origin_list)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
-    # `*` 与 allow_credentials=True 互斥（浏览器直接拒绝；放行等于任意站点可带
-    # 管理员 Cookie 跨域调用）。非 dev 含 * 已在启动期拒绝，这里保证运行期合法。
-    allow_credentials=cors_allow_credentials(settings.cors_origin_list),
+    # `*` / `null` 与 allow_credentials=True 互斥（浏览器直接拒绝；放行等于任意站点可带
+    # 管理员 Cookie 跨域调用）。非 dev 含这两种形态已在启动期拒绝，这里保证运行期合法。
+    allow_credentials=_cors_allow_credentials(),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1239,7 +1245,7 @@ async def _audit_client_middleware(request: Request, call_next):
     token 精确恢复上一层上下文（子任务里也有正确的「之前的值」）。
     """
     meta = client_meta_from_request(
-        request, trust_proxy_headers=settings.trust_proxy_headers
+        request, trust_proxy_headers=trusts_forwarded_headers(request)
     )
     token = set_client_meta(ip=meta.ip, user_agent=meta.user_agent)
     try:

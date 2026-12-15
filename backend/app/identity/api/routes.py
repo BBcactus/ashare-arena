@@ -66,6 +66,7 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.base_url import host_dependent_headers, public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.prompt_key import competition_signature
+from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_cn, now_utc, to_beijing_iso
 
@@ -275,7 +276,7 @@ async def exchange_pairing_code(request: Request, body: ExchangeBody):
     + `Retry-After`。
     """
     ip = rate_limit_client_ip(
-        request, trust_proxy_headers=settings.trust_proxy_headers
+        request, trust_proxy_headers=trusts_forwarded_headers(request)
     ) or "unknown"
     ip_token = opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
     async with session_scope() as session:

@@ -26,7 +26,8 @@ from sqlalchemy import text
 
 # 测试一律按显式 dev 环境跑（item 92 P2-3）：`APP_ENV` 没有默认 dev，未设置时启动
 # 校验 fail-closed；`settings` 单例在首次 import 时读环境变量，所以必须在这之前设。
-# CI 用 `APP_ENV=test`（同为 dev 类环境）则保持现值。
+# 只有显式 dev 才跳过非 dev 启动闸门；CI 若显式用 `APP_ENV=test`，需同时设
+# `ALLOW_INSECURE_DEV_DEFAULTS=true`（本仓 CI 不设 APP_ENV，走这里的默认 dev）。
 os.environ.setdefault("APP_ENV", "dev")
 # 现有大量用例按「dev 匿名兜底」写（本机开发路径，不带凭证直连读写接口）；安全整改 A
 # 把兜底改成显式 opt-in 且默认关闭，所以测试会话在这里显式打开——生产/共享实例默认

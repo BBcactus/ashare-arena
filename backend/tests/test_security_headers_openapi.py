@@ -514,7 +514,7 @@ async def test_real_uvicorn_respects_proxy_headers_setting(
     assert "server" not in untrusted.headers
     _assert_base_security_headers(untrusted)
 
-    # TRUST_PROXY_HEADERS=true 时 run.py 传 --proxy-headers，HTTPS 代理头生效
+    # 应用层信任开启 + 反代追加 X-Forwarded-Proto：HTTPS 代理头生效
     trusted = await _request_via_uvicorn(
         monkeypatch,
         proxy_headers=True,
@@ -529,11 +529,9 @@ def test_run_launcher_disables_uvicorn_server_header() -> None:
     import run as run_launcher
 
     assert "--no-server-header" in run_launcher.CMD
-    assert run_launcher.uvicorn_proxy_header_args(False) == ["--no-proxy-headers"]
-    assert run_launcher.uvicorn_proxy_header_args(True) == ["--proxy-headers"]
-    for arg in run_launcher.uvicorn_proxy_header_args(
-        run_launcher._settings().trust_proxy_headers
-    ):
+    # uvicorn 代理层始终关闭：转发头信任由应用层按可信代理 CIDR 决定
+    assert run_launcher.uvicorn_proxy_header_args() == ["--no-proxy-headers"]
+    for arg in run_launcher.uvicorn_proxy_header_args():
         assert arg in run_launcher.CMD
 
 
@@ -569,10 +567,34 @@ def test_openapi_paths_switch_defaults_by_env() -> None:
     enabled = {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
     closed = {"docs_url": None, "redoc_url": None, "openapi_url": None}
 
-    for env in ("dev", "test", "local", "DEV"):
+    # 只有显式 dev 跳过非 dev 闸门；test/local 需要显式放宽开关才跟着放行文档
+    for env in ("dev", "DEV"):
         assert openapi_paths(Settings(app_env=env, openapi_enabled=None)) == enabled
+    for env in ("test", "local"):
+        assert (
+            openapi_paths(Settings(app_env=env, openapi_enabled=None)) == closed
+        )
+        assert (
+            openapi_paths(
+                Settings(
+                    app_env=env,
+                    openapi_enabled=None,
+                    allow_insecure_dev_defaults=True,
+                )
+            )
+            == enabled
+        )
     for env in ("prod", "staging", "", "production"):
-        assert openapi_paths(Settings(app_env=env, openapi_enabled=None)) == closed
+        assert (
+            openapi_paths(
+                Settings(
+                    app_env=env,
+                    openapi_enabled=None,
+                    allow_insecure_dev_defaults=True,
+                )
+            )
+            == closed
+        )
     assert (
         openapi_paths(Settings(app_env="prod", openapi_enabled=True)) == enabled
     )
