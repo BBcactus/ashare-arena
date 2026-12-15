@@ -417,7 +417,7 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 | `request.chunked_not_allowed` | 411 | 请求体用了 `Transfer-Encoding: chunked`；请带 `Content-Length`（浏览器/SDK 上传默认都会带） |
 | `request.body_too_large` | 413 | 请求体超过全局字节上限（默认 12MiB，`MAX_REQUEST_BODY_BYTES`）；在路由/鉴权解析前拒绝 |
 | `request.body_too_many_frames` | 413 | 请求体分片帧数超上限（默认按字节推导 12288，`MAX_REQUEST_BODY_FRAMES`）——只拦病理级小帧 |
-| `request.body_timeout` | 408 | 读请求体低于最低速率/超过下限预算（默认 30s 下限、64KiB/s，10MiB 约 160s）——slow-drip |
+| `request.body_timeout` | 408 | 读请求体低于最低速率/超过下限预算（默认 30s 下限、64KiB/s，10MiB 约 160s）——slow-drip；只对带 body 的请求生效，SSE/长下载不计时 |
 | `chat.content_control_chars` | 400 | 正文含控制字符或不可见字符（如 PowerShell 把反引号转义成 `\x1b`）。稳定错误码在响应的 `data.code`，`data.detail` 为 `{index, codepoint}`（首个命中的字符位置与码位）；前端据此提示用户改掉转义写法后重发 |
 
 ### 6.3 响应示例（`GET /rooms?with=preview`）

@@ -133,6 +133,23 @@ def _safe_namespace(value: str) -> str:
     return _NAMESPACE_SAFE.sub("_", (value or "").strip()).strip("._-")
 
 
+def _database_name(database_url: str) -> str:
+    """从 SQLAlchemy DSN 取库名，兼容 Unix socket 与无库名的写法。
+
+    先砍 query 再取最后一段路径：`...://u:p@/db?host=/var/run/postgresql` 的
+    库名在 query 前面，直接 `rsplit("/")` 会拿到 `postgresql`（复评 P3-1），
+    多个 socket DSN 的库会共享同一 namespace，恰好破坏环境隔离；无库名时返回空，
+    由调用方回落 `default`，不把账号/主机写进目录名。
+    """
+    raw = (database_url or "").strip()
+    if "://" not in raw:
+        return ""
+    authority_and_path = raw.split("?", 1)[0].split("://", 1)[1]
+    if "/" not in authority_and_path:
+        return ""
+    return authority_and_path.rsplit("/", 1)[-1]
+
+
 def resolve_attachment_namespace(settings_obj=settings) -> str:
     """附件目录的环境命名空间：显式 `ATTACHMENT_DIR_NAMESPACE`，否则取库名。
 
@@ -143,8 +160,7 @@ def resolve_attachment_namespace(settings_obj=settings) -> str:
     explicit = _safe_namespace(settings_obj.attachment_dir_namespace)
     if explicit:
         return explicit
-    db_name = settings_obj.database_url.rsplit("/", 1)[-1].split("?", 1)[0]
-    return _safe_namespace(db_name) or "default"
+    return _safe_namespace(_database_name(settings_obj.database_url)) or "default"
 
 
 @dataclass

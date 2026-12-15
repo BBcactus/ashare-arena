@@ -123,3 +123,24 @@ def test_cleanup_only_touches_own_namespace(tmp_path) -> None:
     assert env_a.exists(mine["storage_key"]) is False
     assert env_b.exists(other["storage_key"]) is True
     assert legacy.is_file()  # 旧布局/别的环境不归本库清理（显式 root 也不回落到父目录）
+
+def test_unix_socket_dsn_uses_database_name(monkeypatch) -> None:
+    """Unix socket DSN 的库名在 query 前（复评 P3-1）：不能解析成 `postgresql`。"""
+    monkeypatch.setattr(settings, "attachment_dir_namespace", "")
+    monkeypatch.setattr(
+        settings,
+        "database_url",
+        "postgresql+asyncpg://u:p@/ashare_arena_sock?host=/var/run/postgresql",
+    )
+    assert resolve_attachment_namespace(settings) == "ashare_arena_sock"
+
+
+def test_dsn_without_database_falls_back_to_default(monkeypatch) -> None:
+    """无库名的 DSN 不能把账号/主机写进目录名，回落 `default`。"""
+    monkeypatch.setattr(settings, "attachment_dir_namespace", "")
+    for url in (
+        "postgresql+asyncpg://u:p@127.0.0.1:5432",
+        "postgresql+asyncpg://u:p@127.0.0.1:5432/",
+    ):
+        monkeypatch.setattr(settings, "database_url", url)
+        assert resolve_attachment_namespace(settings) == "default"

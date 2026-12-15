@@ -2,7 +2,7 @@
 
 为什么需要：FastAPI 在鉴权依赖之前就解析 body（multipart 会落 SpooledTemporaryFile），
 而 nginx 的 `client_max_body_size` 只逐请求缓解、并发无上限，直连 8700 更是完全绕过。
-这一层在**路由/解析之前**同时用三道闸门封顶，缺一不可：
+这一层在**路由/解析之前**同时用四道闸门封顶，缺一不可：
 
 1. **拒绝 chunked 传输**：`Transfer-Encoding: chunked` 直接 411 `request.chunked_not_allowed`，
    要求客户端带 `Content-Length`。这是成本闸门前置：帧数/墙钟只能在「下游读 body」
@@ -15,9 +15,17 @@
 3. **帧数封顶**：累计 `http.request` 帧数超过派生上限（默认 `max(4096, 字节上限 // 1024)`
    = 12288）就 413 `request.body_too_many_frames`，只拦病理级小帧；8KiB 分块的 10MiB
    上传是 1280 帧，不会被误杀。
-4. **墙钟预算（最低速率）**：`max_body_seconds` 是下限，声明了 `Content-Length` 时按
-   `max(下限, 声明字节 / min_body_rate)` 计算（默认 64KiB/s → 10MiB 约 160s），慢网
+4. **墙钟预算（最低速率）**：`max_body_seconds` 是下限，预算按
+   `max(下限, 字节 / min_body_rate)` 计算（默认 64KiB/s → 10MiB 约 160s），慢网
    上传不会被 30s 误杀；slow-drip 到点 408 `request.body_timeout` 并断流。
+   **只对带 body 的请求计时**：`Content-Length > 0` 或读到第一块 `more_body=True`
+   的数据才启动；收到 `more_body=False` 立即解除。无 body 的 GET/SSE 与流式响应
+   之后等 `http.disconnect` 的 `receive()` 绝不能计时——否则 30s 后
+   `StreamingResponse.listen_for_disconnect` / `FileResponse` 拿到合成消息会进入
+   同步忙循环，把事件循环永久卡死（复评 P0-1）。
+   预算到点时向应用返回 `http.disconnect`（而不是合成的 `http.request`），
+   `listen_for_disconnect` 因此退出、body 读取侧得到 `ClientDisconnect`（FastAPI
+   转 400，本层改写为 408）；之后的 `receive()` 一律透传，不再返回已完成消息。
 
 被拒时让内层 app 看到「body 已结束」；它随后可能回 400（解析被截断的 body），
 本层在 send 处统一改写成本层的状态码与稳定错误码。内层已开始回流式响应时不再改写。
@@ -31,6 +39,7 @@ import json
 import time
 from typing import Any
 
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 #: 稳定错误码（前端按 `data.code` 判断）。
@@ -48,6 +57,9 @@ DEFAULT_MAX_BODY_SECONDS = 30.0
 DEFAULT_MIN_BODY_RATE = 64 * 1024
 
 _FINAL_EMPTY: Message = {"type": "http.request", "body": b"", "more_body": False}
+#: 超时必须回 `http.disconnect`：`StreamingResponse`/`FileResponse` 靠它退出
+#: 「等断开」循环；回合成的 `http.request` 会让它们同步空转、饿死事件循环。
+_DISCONNECT: Message = {"type": "http.disconnect"}
 
 
 def _header(scope: Scope, name: bytes) -> str | None:
@@ -100,12 +112,17 @@ class RequestBodyLimitMiddleware:
         self.max_body_seconds = max_body_seconds
         self.min_body_rate = min_body_rate
 
-    def body_budget(self, declared: int | None) -> float:
-        """读 body 的墙钟预算：`max_body_seconds` 是下限，声明长度时按最低速率放大。"""
+    def body_budget(self, expected: int | None) -> float:
+        """读 body 的总预算：`max_body_seconds` 是下限，字节多时按最低速率放大。
+
+        语义是「读 body 的累计时间」而不是空闲超时：吞吐长期低于 `min_body_rate`
+        的连接会被 408。10MiB / 64KiB/s = 160s，远大于 30s 固定预算，慢网合法上传
+        不会被误杀（复评 P2-1）。
+        """
         if self.max_body_seconds <= 0:
             return 0.0
-        if declared and self.min_body_rate > 0:
-            return max(self.max_body_seconds, declared / self.min_body_rate)
+        if expected and self.min_body_rate > 0:
+            return max(self.max_body_seconds, expected / self.min_body_rate)
         return self.max_body_seconds
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -123,14 +140,20 @@ class RequestBodyLimitMiddleware:
         if declared is not None and declared > self.max_body_bytes:
             await self._reject(send, 413, BODY_TOO_LARGE_CODE, self._bytes_message())
             return
+        # 只用于判断「是否启用墙钟」；实际剩余时间按实收字节动态计算。
         budget = self.body_budget(declared)
 
         received = 0
         frames = 0
-        deadline: float | None = None
+        #: 只有带 body 的请求才计时；无 body 的 GET/SSE 永远不启动。
+        timing = declared is not None and declared > 0
+        body_complete = False
+        started_at: float | None = None
         rejected: tuple[int, str, str] | None = None
         response_started = False
         reject_sent = False
+        disconnect_sent = False
+        body_end_sent = False
 
         def mark_rejected(status: int, code: str, message: str) -> None:
             nonlocal rejected
@@ -152,30 +175,52 @@ class RequestBodyLimitMiddleware:
             await send(message)
 
         async def next_message() -> Message:
-            nonlocal deadline
-            if budget <= 0:
+            nonlocal started_at
+            if budget <= 0 or not timing or body_complete:
+                # 无 body / body 已读完（包括流式响应之后等 disconnect）：纯透传。
                 return await receive()
-            if deadline is None:
-                deadline = time.monotonic() + budget
-            remaining = deadline - time.monotonic()
+            if started_at is None:
+                started_at = time.monotonic()
+            expected = max(declared or 0, received)
+            remaining = started_at + self.body_budget(expected) - time.monotonic()
             if remaining <= 0:
                 mark_rejected(408, BODY_TIMEOUT_CODE, self._timeout_message())
-                return _FINAL_EMPTY
+                return _DISCONNECT
             try:
                 return await asyncio.wait_for(receive(), timeout=remaining)
             except TimeoutError:
                 mark_rejected(408, BODY_TIMEOUT_CODE, self._timeout_message())
-                return _FINAL_EMPTY
+                return _DISCONNECT
 
         async def guarded_receive() -> Message:
-            nonlocal received, frames
+            nonlocal received, frames, timing, body_complete, started_at
+            nonlocal disconnect_sent, body_end_sent
             if rejected is not None:
-                return _FINAL_EMPTY
+                # 超时：给应用一次 `http.disconnect`（它可能靠这个退出），之后透传
+                # 真实 receive；字节/帧超限：给一次「body 已结束」让内层收尾。
+                if rejected[0] == 408:
+                    if not disconnect_sent:
+                        disconnect_sent = True
+                        return _DISCONNECT
+                    return await receive()
+                if not body_end_sent:
+                    body_end_sent = True
+                    return _FINAL_EMPTY
+                return await receive()
             message = await next_message()
             if message["type"] != "http.request" or rejected is not None:
                 return message
             received += len(message.get("body", b""))
             frames += 1
+            # 收到第一块真正的 body 数据（close-delimited 无 Content-Length）才
+            # 开始计时；`more_body=False` 立即解除，后续 receive 不再计时。
+            if message.get("more_body", False):
+                timing = True
+                if started_at is None:
+                    started_at = time.monotonic()
+            else:
+                body_complete = True
+                timing = False
             if received > self.max_body_bytes:
                 mark_rejected(413, BODY_TOO_LARGE_CODE, self._bytes_message())
                 return _FINAL_EMPTY
@@ -184,7 +229,12 @@ class RequestBodyLimitMiddleware:
                 return _FINAL_EMPTY
             return message
 
-        await self.app(scope, guarded_receive, guarded_send)
+        try:
+            await self.app(scope, guarded_receive, guarded_send)
+        except ClientDisconnect:
+            # 已拒绝时内层可能没兜住断开（非 FastAPI 路由）；据此安静收尾回 408。
+            if rejected is None:
+                raise
         if rejected is not None and not reject_sent and not response_started:
             status, code, text = rejected
             await self._reject(send, status, code, text)

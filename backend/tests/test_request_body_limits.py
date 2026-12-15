@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from types import SimpleNamespace
 
 from starlette.formparsers import MultiPartParser
@@ -427,3 +429,166 @@ async def test_slow_drip_body_hits_wall_clock_budget() -> None:
     assert status == 408
     assert _code(body) == "request.body_timeout"
     assert len(receives) <= 2  # 第一次拿到 1 字节，第二次等预算到点被取消
+
+
+# ---------------------------------------------------------------------------
+# 复评 P0-1：墙钟只能计「读请求体」，不能计流式响应/长下载之后等 disconnect 的
+# receive。旧实现在 30s 后返回已完成的合成 http.request，`StreamingResponse` /
+# `FileResponse` 的 `while True: await receive()` 因此同步空转、永久卡死事件循环。
+# 这些用例必须放在独立线程里跑：回归时忙循环会饿死事件循环，wait_for 本身也失效。
+# ---------------------------------------------------------------------------
+
+P0_BUDGET = 0.05
+
+
+def _run_isolated(coro, *, timeout: float = 10.0):
+    """在没有事件循环的线程里跑协程；忙循环回归时线程还在，用例判失败而不是挂死。"""
+    result: dict[str, object] = {}
+
+    def runner() -> None:
+        try:
+            result["value"] = asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001 - 原样回抛给测试
+            result["error"] = exc
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    assert not thread.is_alive(), (
+        "流式响应/长下载在请求体墙钟到点后卡死（事件循环忙循环回归，复评 P0-1）"
+    )
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
+
+
+def _completed_body_receive():
+    """模拟 uvicorn：body 已结束的 GET 第一次 receive 返回 empty，之后挂起等断开。"""
+    delivered: list[bool] = []
+
+    async def receive() -> dict:
+        if not delivered:
+            delivered.append(True)
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.Event().wait()  # 客户端还没断开；被 StreamingResponse 取消
+        return {"type": "http.disconnect"}
+
+    return receive, delivered
+
+
+def test_long_streaming_response_outlives_body_budget() -> None:
+    """无 body 的 SSE 超过预算（0.05s）仍能持续发送，且事件循环不被饿死。"""
+    from starlette.responses import StreamingResponse
+
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    chunks = [f"data: {i}\n\n".encode() for i in range(6)]
+
+    async def streaming_app(scope, receive, send) -> None:
+        async def gen():
+            for chunk in chunks:
+                await asyncio.sleep(0.03)  # 总时长 ~0.18s > 预算
+                yield chunk
+
+        await StreamingResponse(gen(), media_type="text/event-stream")(
+            scope, receive, send
+        )
+
+    async def scenario() -> tuple[int, bytes]:
+        receive, delivered = _completed_body_receive()
+        sent: list[dict] = []
+
+        async def collecting_send(message: dict) -> None:
+            sent.append(message)
+
+        wrapped = RequestBodyLimitMiddleware(
+            streaming_app, max_body_bytes=LIMIT, max_body_seconds=P0_BUDGET
+        )
+        scope = _scope("GET", "/api/v1/agent/events/stream", {"host": "test"})
+        await wrapped(scope, receive, collecting_send)
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        assert delivered == [True]  # 只拉了 body 结束那次，之后没有计时行为
+        return int(start["status"]), body
+
+    status, body = _run_isolated(scenario())
+    assert status == 200
+    assert body == b"".join(chunks)  # 每一块都送到了，没有中途 408
+
+
+def test_slow_file_response_outlives_body_budget(tmp_path: Path) -> None:
+    """FileResponse 长下载超过预算仍完整发送（spec<2.4 的等断开循环不能被计时）。"""
+    from starlette.responses import FileResponse
+
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    payload = b"0123456789abcdef" * (16 * 1024)  # 256KiB
+    path = tmp_path / "big.bin"
+    path.write_bytes(payload)
+
+    async def file_app(scope, receive, send) -> None:
+        async def slow_send(message: dict) -> None:
+            if message["type"] == "http.response.body" and message.get("body"):
+                await asyncio.sleep(0.02)  # 16 块 × 20ms ≈ 0.32s > 预算
+            await send(message)
+
+        await FileResponse(path)(scope, receive, slow_send)
+
+    async def scenario() -> tuple[int, bytes]:
+        receive, delivered = _completed_body_receive()
+        sent: list[dict] = []
+
+        async def collecting_send(message: dict) -> None:
+            sent.append(message)
+
+        wrapped = RequestBodyLimitMiddleware(
+            file_app, max_body_bytes=LIMIT, max_body_seconds=P0_BUDGET
+        )
+        scope = _scope("GET", "/api/v1/downloads/big.bin", {"host": "test"})
+        await wrapped(scope, receive, collecting_send)
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        assert delivered == [True]
+        return int(start["status"]), body
+
+    status, body = _run_isolated(scenario())
+    assert status == 200
+    assert body == payload
+
+
+def test_bodyless_get_never_starts_body_timer() -> None:
+    """无 body 的 GET 即使 app 长时间不读 body，也不会收到 408/合成 disconnect。"""
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    async def idle_app(scope, receive, send) -> None:
+        first = await receive()
+        assert first["type"] == "http.request" and first["more_body"] is False
+        await asyncio.sleep(P0_BUDGET * 3)  # 超过预算，等待期间不应被计时打断
+        second = await receive()  # 等价于 StreamingResponse 的等断开设听
+        assert second["type"] == "http.disconnect"  # 必须拿到真实断开，不是 408
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    delivered: list[int] = []
+
+    async def receive() -> dict:
+        delivered.append(1)
+        if len(delivered) == 1:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict) -> None:
+        pass
+
+    wrapped = RequestBodyLimitMiddleware(
+        idle_app, max_body_bytes=LIMIT, max_body_seconds=P0_BUDGET
+    )
+    status, body = _run_isolated(
+        _collect(wrapped, _scope("GET", "/health", {"host": "test"}), receive)
+    )
+    assert status == 200
+    assert body == b"ok"
