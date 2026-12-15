@@ -182,6 +182,7 @@ class OmsOrder(Base):
     )  # agent|risk_trigger|conditional|replace|admin|liquidation
     parent_trigger_id: Mapped[int | None] = mapped_column(BigInteger)
     replaces_order_id: Mapped[int | None] = mapped_column(BigInteger)
+    replaced_by_order_id: Mapped[int | None] = mapped_column(BigInteger)
     priority: Mapped[int | None] = mapped_column(Integer, server_default=text("100"))
     # 开盘集合竞价挂单：09:15–09:30 下单为 true，09:25 结算未成交 / 09:30 兜底后置
     # false。不变式：`true ⇒ status 在途`——终态转换经 `Order.enter_terminal` 一并

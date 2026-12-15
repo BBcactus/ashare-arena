@@ -46,7 +46,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-09 选股 S4：screen_result_submit（human.screen_request 的唯一回传通道）：93 → 94。
 #: 2026-12-10 竞价过程 S5：auction_process_get（读 auction_frame 帧序列）：94 → 95。
 #: 2026-12-11 记忆删除传播：memory_file_delete（删服务端快照，幂等）：95 → 96。
-EXPECTED_TOOL_COUNT = 96
+#: 2026-12-15 执行链 S3：order_replace / order_cancel_all：96 → 98。
+EXPECTED_TOOL_COUNT = 98
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -125,6 +126,9 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "screen_explain": ("POST", "/api/v1/analysis/screen/explain"),
     # 选股 S4：agent 回传一句话请求的解析结果（只转 agent 侧 REST）
     "screen_result_submit": ("POST", "/api/v1/agent/screen/requests/{request_id}/result"),
+    # 执行链 S3：单事务改单 + 批量撤
+    "order_replace": ("PUT", "/api/v1/order/{order_id}"),
+    "order_cancel_all": ("POST", "/api/v1/order/cancel-all"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -142,6 +146,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "sector_profile_get": {"code": "BK0475"},
     "sector_flow_history_get": {"code": "BK0475"},
     "screen_result_submit": {"request_id": "test-request", "status": "parsed"},
+    "order_replace": {"order_id": 1, "price": 10.0, "qty": 100},
     "seal_snapshot_get": {"code": "002199"},
     "agenda_done": {"agenda_id": 1},
     "note_add": {"claim": "缩量回踩", "evidence": "stub", "confidence": 0.5},
@@ -234,7 +239,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 96
+    assert EXPECTED_TOOL_COUNT == 98
 
 
 async def test_all_new_tools_registered() -> None:
@@ -274,6 +279,7 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         account_id=required.get("account_id"),
         rule_id=required.get("rule_id"),
         request_id=required.get("request_id"),
+        order_id=required.get("order_id"),
     )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path

@@ -130,3 +130,84 @@ async def test_order_place_and_cancel_carry_account_id(monkeypatch: pytest.Monke
     assert captured[1]["json"] == {"account_id": account_uuid(17)}
     assert PlaceOrderBody(**captured[2]["json"]).account_id is None
     assert captured[3]["json"] is None
+
+
+# ------------------------------------------------- 执行链 S3：改单 / 批量撤
+
+
+async def test_order_replace_body_is_accepted_by_rest_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.trading.api.routes import ReplaceOrderBody
+
+    captured: dict[str, Any] = {}
+
+    async def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        captured["method"] = method
+        captured["path"] = path
+        captured["json"] = kwargs["json"]
+        return {"fact": None, "gap": None, "evidence": "stub", "as_of": None}
+
+    monkeypatch.setattr(mcp_server, "_request", fake_request)
+
+    await mcp_server.order_replace(order_id=9, price=10.2, qty=200, reason="改价")
+
+    assert captured["method"] == "PUT"
+    assert captured["path"] == "/api/v1/order/9"
+    body = ReplaceOrderBody(**captured["json"])
+    assert str(body.price) == "10.2" and body.qty == 200 and body.reason == "改价"
+    assert body.account_id is None
+
+
+async def test_order_cancel_all_body_is_accepted_by_rest_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.trading.api.routes import CancelAllBody
+
+    captured: list[dict[str, Any]] = []
+
+    async def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        captured.append({"method": method, "path": path, **kwargs})
+        return {"fact": None, "gap": None, "evidence": "stub", "as_of": None}
+
+    monkeypatch.setattr(mcp_server, "_request", fake_request)
+
+    await mcp_server.order_cancel_all()
+    await mcp_server.order_cancel_all(
+        account_id=account_uuid(17),
+        code="600000",
+        side="buy",
+        include_triggers=True,
+        cursor="200",
+    )
+
+    assert captured[0]["method"] == "POST"
+    assert captured[0]["path"] == "/api/v1/order/cancel-all"
+    default_body = CancelAllBody(**captured[0]["json"])
+    assert default_body.include_triggers is False
+    assert default_body.account_id is None
+    body = CancelAllBody(**captured[1]["json"])
+    assert body.account_id == account_uuid(17)
+    assert body.code == "600000" and body.side == "buy"
+    assert body.include_triggers is True and body.cursor == "200"
+
+
+async def test_order_replace_error_detail_is_rendered_in_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        raise mcp_server.ArenaError(
+            "HTTP 409: 改单数量 50 小于已成交数量 100",
+            code="order.qty_below_filled",
+            detail={"order_id": 9, "qty": 50, "filled_qty": 100, "min_qty": 100},
+        )
+
+    monkeypatch.setattr(mcp_server, "_request", fake_request)
+
+    result = await mcp_server.order_replace(order_id=9, price=10.2, qty=50)
+    assert result["fact"] is None
+    gap = result["gap"]
+    assert gap.startswith("[order.qty_below_filled]")
+    assert "｜下一步：" in gap
+    assert "｜细节：" in gap
+    assert '"min_qty":100' in gap

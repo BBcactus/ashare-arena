@@ -118,7 +118,7 @@ code_anchor: []
 |---|---|---|---|---|---|
 | 1 | **原生止损/止盈 OCO** | 只有 `risk.stop_loss/take_profit` 提醒链；无服务端保护单 | design §5 | 无（PR-3） | 待实现（P0） |
 | 2 | 条件单（价格/涨幅/封单/时刻 → 四种动作） | `order_place` 无 trigger 参数 | design §6 | S1 触发引擎 | 待实现（P1） |
-| 3 | 改单 replace / 批量撤 cancel_all | 只有单笔 `order_cancel` | design §7 | 无；S1 后需处理保护 re-parent | 待实现（P1） |
+| 3 | 改单 replace / 批量撤 cancel_all | ✅ 已落地（2026-12-15）：`order_replace`（单事务撤旧+建新、继承累计成交、差额冻结、保护 re-parent）与 `order_cancel_all`（200/批 + cursor、`include_triggers`）；REST `PUT /order/{id}` / `POST /order/cancel-all`。偏差见 design §7。**P3 遗留**：共管账户 owner/principal 改 agent 旧单时，agent 自设 `trade_rule` 按原单 `agent_id` 判、角色闸门按调用方判（design §7.8 第 10 条） | design §7 | 无；S1 后需处理保护 re-parent | ✅ 已落地（S3） |
 | 4 | 委托状态机补全 + `order_triggered` 事件 | 五态已存在；触发无事件 | design §8 | S1 | 待实现（P1） |
 | 5 | 拒因结构化回显 | ⚠️ 部分落地（2026-12-15）：**MCP detail 已落地**——`ArenaError.detail` + `_request` 收 REST 的 `data.detail`（只认 dict）+ `_gap` 末尾追加 `｜细节：{…}`（**紧凑 JSON**：`expected`/`suggest` 最前且键名匹配不区分大小写、其余键名升序；**键名 + 值双重过滤**——敏感键与 `Bearer …`/`Authorization:`/`token=`/`api_key=`/`secret:` 等值内凭证整条不回显，含嵌套；迭代遍历 + 20 层深度上限/循环引用折叠 `…` + `_gap` 兜底永不抛；细节段 600 / 整条 gap 1200 字符上界，截断按条丢尾部条目并补 `…`；无 detail 时文本逐字不变），完整规则在 design §9，用例见 `backend/tests/test_mcp_error_detail.py`（35 条）。**其余拒因结构未做**：统一 `rejection` 对象（`price_band`/`counters`/`facts`/`resume`）、`domain/price_band.py` 单一区间事实源、`oms_order_reject` 落库与 `order_query(kind=rejections)` | design §9 | 无；`price_band` 可先落 | ⚠️ 部分落地（P2：MCP detail ✅，rejection 结构待做） |
 | 6 | breakers 完整枚举 + 解除路径 | 只有 kill_switch/daily_loss/anomaly_pause；`freeze_all` 是文档漂移 | design §10 | S1、S7 | 待实现（P2） |

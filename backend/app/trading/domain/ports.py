@@ -342,8 +342,18 @@ class TradingRepository(Protocol):
         account_id: UUID,
         *,
         statuses: list[OrderStatus] | None = None,
+        code: str | None = None,
+        side: Side | None = None,
         limit: int = 100,
-    ) -> list[Order]: ...
+        after_id: int | None = None,
+        ascending: bool = False,
+    ) -> list[Order]:
+        """按账户列委托；`code` / `side` 可过滤（批量撤单/补查）。
+
+        默认按 id 倒序（最新在前）；批量撤单用 `ascending=True` + `after_id`
+        做游标分页（`id > after_id`）。
+        """
+        ...
 
     async def list_open_orders(self, limit: int = 50) -> list[Order]: ...
 
@@ -434,6 +444,8 @@ class TradingRepository(Protocol):
         account_id: UUID,
         *,
         statuses: list[TriggerStatus] | None = None,
+        code: str | None = None,
+        side: Side | None = None,
         limit: int = 100,
     ) -> list[OrderTrigger]: ...
 

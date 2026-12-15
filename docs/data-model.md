@@ -2058,7 +2058,8 @@ last_match_skip text NULL          -- 最近一次撮合跳过原因码（roadma
 last_match_at   timestamptz NULL   -- 该状态的写入/清除时刻；数据可用的轮次刷新（本轮仍成立的持久化 gap 保留），终态必为 NULL
 origin          text        -- agent / risk_trigger / conditional / replace / admin / liquidation；历史行回填 agent|admin（PR-2）
 parent_trigger_id bigint NULL      -- 本单由哪条触发单下出（PR-2）
-replaces_order_id bigint NULL      -- 改单场景：被替换的原委托（PR-2）
+replaces_order_id bigint NULL      -- 改单场景：被替换的原委托（PR-2 / S3）
+replaced_by_order_id bigint NULL   -- 改单场景：旧单被哪张新单替换（S3；旧单 cancelled 时写，新单为 NULL）
 priority        int         -- 撮合优先级，默认 100；保护子单 10 / 条件子单 50（PR-2）
 auction_pending bool        -- 09:15–09:30 下的 full 单：09:25 由开盘竞价结算撮合，09:30 兜底清标记
                             -- 不变式 true ⇒ status ∈ (submitted, partial)：终态行恒 false

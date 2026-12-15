@@ -212,10 +212,32 @@ class FakeRepo:
         self.skip_writes += 1
         return True
 
-    async def list_orders(self, account_id: UUID, *, statuses=None, limit: int = 100):
+    async def list_orders(
+        self,
+        account_id: UUID,
+        *,
+        statuses=None,
+        code=None,
+        side=None,
+        limit: int = 100,
+        after_id: int | None = None,
+        ascending: bool = False,
+    ):
         rows = [o for o in self.orders.values() if o.account_id == account_id]
         if statuses:
             rows = [o for o in rows if o.status in statuses]
+        if code is not None:
+            rows = [o for o in rows if o.code == code]
+        if side is not None:
+            rows = [o for o in rows if o.side is side]
+        if after_id is not None:
+            # 与真仓储同口径：升序取 id > after_id，降序取 id < after_id。
+            rows = [
+                o
+                for o in rows
+                if ((o.id or 0) > after_id if ascending else (o.id or 0) < after_id)
+            ]
+        rows.sort(key=lambda o: o.id or 0, reverse=not ascending)
         return rows[:limit]
 
     async def list_open_orders(self, limit: int = 50):
@@ -241,7 +263,9 @@ class FakeRepo:
     async def find_trigger_by_child_idempotency_key(self, key: str):
         return None
 
-    async def list_triggers_by_account(self, account_id, *, statuses=None, limit: int = 100):
+    async def list_triggers_by_account(
+        self, account_id, *, statuses=None, code=None, side=None, limit: int = 100
+    ):
         return []
 
     async def list_triggers_by_code(self, code, *, statuses=None, limit: int = 100):

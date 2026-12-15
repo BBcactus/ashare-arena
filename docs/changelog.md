@@ -11,6 +11,55 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #329 合并前集成——develop #328-#332 合入与迁移重排（2026-12-15）
+
+- **合并**：普通 merge `origin/develop`（`f960499e`，含 #328/#330/#331/#332）进 `MisonL/feat-trading-order-replace`；不 rebase、不 force-push。只解决两处冲突：`backend/tests/test_migrations.py`（头断言改为 `20261292_order_replaced_by`，链为 `20261290_order_skip_visibility` → `20261291_auth_throttle` → `20261292_order_replaced_by`）与 `docs/changelog.md`（保留 develop 的 C/B/A/D 全部段落与本 PR 的 S3 + 评审修复段，两边全文都留）；`docs/api-reference.md` 等其余文件 auto-merge 后核对 `/auth/register`、`/admin/users/{id}/unlock` 与 `PUT /order/{id}`、`POST /order/cancel-all` 均在，未丢 #328-#332 内容。
+- **迁移重排**：`backend/alembic/versions/20261291_order_replaced_by.py` 改名 `20261292_order_replaced_by.py`，`revision="20261292_order_replaced_by"`、`down_revision="20261291_auth_throttle"`；全仓 `20261291_order_replaced_by` 引用清零（changelog / design 已改），`20261291_auth_throttle` 的引用一律未动。迁移总数 **140**、单头，`alembic check` 无漂移；`alembic_roundtrip_smoke --from-rev 20261290_order_skip_visibility` 连续跑完 #332+#329 两个迁移 **7 步通过**（upgrade×3 → downgrade×2 → recover×2，public 版本未改动）。
+- **补 M2（敞口按剩余量）**：`test_replace_gate_uses_remaining_exposure_not_full_qty`——部分成交 400/1000 后改到 800，闸门必须按新增 400 股（4%）判而不是全量 800 股（8%），在 `max_position_pct=5%` 下放行。变异：把 `_buy_risk_gates` 的 `qty/amount` 改回全量 qty → **1 failed（Forbidden：本单后 8.00%）**；还原 → 1 passed。
+- **补 M3（锁内 archived 重读）**：`test_replace_archived_after_precheck_is_rejected_under_lock`——预检通过、取锁前由另一事务归档，锁内 `get_account_for_update` 必须拒 404 `account.not_found`，旧单/冻结/成交不变（仅补 rejected 审计）。变异：删掉锁内 `or fresh_account.archived` → **1 failed（DID NOT RAISE NotFound）**；还原 → 1 passed。
+- **P3 共管账户边界**：本轮不改代码，在 `docs/design/execution-chain.md` §7.8 第 10 条与 `docs/roadmap.md` 行 3 写清——owner/principal 改 agent 旧单时，agent 自设 `trade_rule` 按**原单 `agent_id`** 判，角色闸门按**调用方**判；账户级 rules/mandate 仍按账户与改单后口径。
+- **门禁**（临时库 `arena_r329int_1961553_a783dec7ee9f`：`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`alembic upgrade head` 到 `20261292_order_replaced_by`、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量；跑完 `DROP DATABASE … WITH (FORCE)`）：全量 `pytest -q -p no:randomly` → **7260 passed / 71 skipped / 0 failed（376.84s，exit 0）**；`ruff check app tests` 通过；mypy → **534 errors / 119 files（`origin/develop` `f960499e` 基线 540；按「文件 + 错误消息」归一化集合 diff 新增 0 / 消失 1）**；`check_docs.py` 0 error / 0 warning；layering 0 新增 / 4 存量；`check-migration.py` 140 个迁移 / 0 新增 / 1 存量 + 单头；`alembic check` 无漂移；`test_skill_package` 随全量通过；`check_changelog_monotonic` 584 → 587（新增 3 段）。
+- **前端**：本 PR 未新增前端改动；merge 带入 develop 的 #328-#332 前端安全改动，未另行修改。
+- **遗留**：沿用评审修复段的 P3——锁内状态复检的专门交错并发用例、T+1 卖出边界、锁前校验失败不落拒绝审计、`order_replaced` 事件、`pending_fill` 独立表、MCP `_TOOL_GROUPS` 分组；共管账户 `trade_rule` 边界本轮只登记不改代码。
+
+### ✅ 已落地：执行链 S3 评审修复（replace 复用风控闸门 / cancel_all 在途窗口等，2026-12-15）
+
+- **P1：改单绕过平台/风控闸门**：把 `place_order` 的授权/风控闸门抽成共用 `_buy_risk_gates`（账户规则、异常暂停 + anomaly 判定、估值/权益、日亏损熔断、当日基准、agent 自设规则、笔数、mandate），`replace_order` 在账户 advisory + 账户行锁 + 旧单行锁内、持久化之前调用；输入按**新单新增敞口** `price × (new_qty − filled_qty)`，笔数把本次改单当新增 1 笔。**买单一律过闸**，减量/降价也不豁免（与 `place_order` 同口径）。闸门拒单补 `replace_order result=rejected` 审计；异常暂停/日亏损熔断的置位与该审计同事务提交；`account.busy` 回滚半开事务。覆盖并复现 5 类绕过（mandate 仓位、异常暂停、日亏损熔断、板块权限、单日笔数）。
+- **P2.1 `cancel_all` 只扫在途**：查询窗口改为 `statuses=[submitted, partial]`，历史终态不占单次 200 名额、不进结果；`skipped` 只表示窗口内并发转终态（保留 `order.already_filled` / `order.expired` / `order.state_changed`）。
+- **P2.2 幂等键随改单迁移**：`save_order` 持久化 `idempotency_key`；改单先清空旧单 key 并 flush，新单继承同一 key（连续改单跟最新一张），重放命中新单不再是已撤旧单。
+- **P2.3 保护腿随加量放大**：新单更大且该腿原本覆盖整张买单（`trigger.qty >= old_order.qty`）时放大到 `new_qty`；显式部分保护不放大；`reserved_qty` 始终夹在 `qty` 内。
+- **P2.4 归档账户拒绝**：`replace_order` / `cancel_orders` 预检与锁内重读都拒绝归档账户，统一 404 `account.not_found`，无账务/订单副作用。
+- **P2.5 默认批量撤不碰保护子单**：`include_triggers=false` 时 `parent_trigger_id` 非空的子单进 `skipped`（`order.trigger_child`），保护腿与 `retry_count` 原样；`true` 先撤触发腿（OCO 整组）再撤子单，子单终态回调不消耗保护重试预算。
+- **P3 顺手修**：`position` 缺失改抛 `position.not_found`；拒单码 `scope` 文档对齐 `scope_of`（order.* 默认 broker）；卖单申报单位只校验「新剩余量」且超仓优先 `insufficient_position`；`replace_delta` 成为唯一差额入口；REST `reason` 收紧到 200；`replace_delta` 无意义单测删除；`FakeRepo.list_orders(after_id)` 与真仓储升降序对齐；补 `qty == filled_qty → filled`、开盘竞价改单、保护放大等真库用例。
+- **用例（真库，`backend/tests/test_trading_replace_cancel_all_db.py` 34 条）**：新增 P1 六例（mandate/异常暂停/熔断/日亏损置位/板块/笔数）、幂等键迁移、保护放大、`qty == filled_qty`、归档拒绝、开盘竞价、默认跳过保护子单两轮不耗重试 + `include_triggers=true` 整组撤。**变异证据**：把 `replace_order` 的 `_buy_risk_gates` 调用关掉 → P1 六例 **6 failed（DID NOT RAISE Forbidden）**；`cancel_all` 改回 `statuses=None` → 2 failed；删保护子单跳过 → 1 failed；新单不继承幂等键 → 1 failed；保护腿只缩不放 → 1 failed；还原后全绿。
+- **门禁**（临时库 `arena_r128f_1468048_556c619a14e5`：`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`alembic upgrade head` → `20261292_order_replaced_by`、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量；跑完 `DROP DATABASE … WITH (FORCE)`）：全量 `pytest -q -p no:randomly` → **6964 passed / 70 skipped / 0 failed（345.67s，exit 0）**；`ruff check app tests` 通过；mypy → **534 errors / 119 files（HEAD `f8fa658c` 基线 539；按「文件 + 错误消息」归一化集合 diff 新增 0 / 消失 1）**；`check_docs.py` 0 error 0 warning；layering 0 新增 / 4 存量；migration 139 / 0 新增 / 1 存量 + 单头；`alembic check` 无漂移；`test_skill_package` 预算通过；`check_changelog_monotonic` 575 → 577（新增 2 段）。
+- **未做 / 残余**：并发「锁内复检 `status.is_open` / `qty < filled_qty`」只靠 advisory 串行，未补专门交错用例；T+1 卖出边界只由既有可卖数量用例间接覆盖；改单进入锁前的前置校验失败（`order.not_found` / `state_changed` / `qty_below_filled` 等）仍不落拒绝审计，本轮只覆盖锁内风控闸门拒绝；`order_replaced` 独立事件仍按设计不做；MCP prompt `_TOOL_GROUPS` 仍未把两个交易工具放进「账户与交易」（避免动 listener 包/golden prompt）。合并 `origin/develop`（#332 已合入）后迁移号已重排为 `20261292_order_replaced_by`，`down_revision=20261291_auth_throttle`；链为 `20261290_order_skip_visibility` → `20261291_auth_throttle` → `20261292_order_replaced_by`。
+
+### ✅ 已落地：执行链 S3 改单 replace / 批量撤 cancel_all（design §7，2026-12-15）
+
+- **范围**：`orders.replace_order`（单事务原子「撤旧 + 建新」）、`orders.cancel_orders`（别名 `cancel_all`，按账户/代码/方向批量撤，单次 200 + `cursor` 分页）、公共撤单 helper `orders.cancel_order_locked`（单笔撤单 / 批量撤 / 清算收口共用，`liquidation.py` 改用它删掉重复循环）、`protection.cancel_triggers`（`include_triggers` 过滤 + 清算共用）；REST `PUT /api/v1/order/{order_id}` 与 `POST /api/v1/order/cancel-all`（静态路径注册在 `/order/{order_id}` 之前）；MCP `order_replace` / `order_cancel_all`（工具总数 96 → 98，交易类 7 → 9）；迁移 `20261292_order_replaced_by`（`oms_order.replaced_by_order_id`，只加列、downgrade 逆序删列）。
+- **语义**：
+  - 改单：旧单 `cancelled`（`reason="replace"`、`replaced_by_order_id=新单`），新单继承 `filled_qty/filled_amount`、`origin="replace"`、`replaces_order_id=旧单`、`submitted_at=now`、队列字段全空（**失去时间优先**），新单不发 `submitted` 事件；旧单发 `trading.order_cancelled`（payload 带 `replaced_by_order_id`）。`qty >= filled_qty`、`side/code/account` 不可变、行情新鲜度/涨跌停/价格笼子与下单同口径；买单只调冻结差额（`buy_replace_frozen_delta` 纯函数），卖单调持仓冻结差额并校验 `new_remaining <= sellable + old_remaining`；任一失败整笔回滚（旧单、账户、持仓、保护单、事件、审计零副作用）。
+  - 保护腿：无 `pending_fill` 表/列，旧买单上全部未终结触发腿（`pending_fill` + `armed/paused/child_live`）re-parent 到新单并按 `min(原 qty, 新 qty)` 缩减 `qty/reserved_qty`。
+  - 批量撤：只撤 `submitted/partial`；终态进 `skipped[]` 带 `order.already_filled` / `order.expired` / `order.state_changed`；`include_triggers=false`（默认）不动保护单，`true` 先撤匹配触发腿（OCO 整组）再撤委托；逐单发 `order_cancelled`，整批一条审计 `action="cancel_all"`（`detail` 含过滤条件、跳过原因、triggers 与 partial/next_cursor）；`total = cancelled + skipped`。
+  - 审计：改单一条 `replace_order`（旧/新 id、价格、数量、`frozen_delta`、`cancelled_reason`），批量撤一条 `cancel_all`；两个新 action 已进 `AUDIT_ACTION_LABELS`。
+- **偏差/补充**（完整见 `docs/design/execution-chain.md` §7.8）：① 无 `pending_fill` 表，re-parent 覆盖全部未终结保护腿；② replace 复用角色/比赛/kill_switch/held/时段/资金持仓/行情闸门，**未重跑** mandate/异常暂停/日亏损熔断/账户规则/agent 自设规则/重复委托/自成交（design §3.3 replace 列其余项）；③ `qty == filled_qty` 时新单直接落 `filled`；④ `cancel_all` 游标为 id 升序字符串，终态行进 `skipped`；⑤ 清算复用 `cancel_order_locked` 而非 `cancel_orders`（已持 advisory、已先撤保护腿、同事务累计解冻）。
+- **用例（先红后绿 / 真库）**：
+  - `backend/tests/test_trading_replace_delta.py` 9 条纯函数单测（望远镜冻结、差额上/下/部分成交/舍入、卖单差额与分发）。
+  - `backend/tests/test_trading_replace_cancel_all_db.py` 22 条真库：买单改价减量/加量加价差额、部分成交继承与成交仍挂旧单、`qty_below_filled`、终态/触发子单拒单、行情过期/价格越界/资金不足原子性、卖单差额与超卖界、保护腿 re-parent/缩减、批量撤 3 单 1 filled→2 撤 1 skipped、code/side 过滤、`include_triggers` false/true OCO、>200 分页与 cursor、空账户/归属、并发 replace vs cancel_all、matcher 持 advisory 时 replace/cancel_all 返回 `account.busy`、多张卖单累计解冻、故障注入 `add_order`/`emit`/`commit` 抛错整笔回滚；每例后断言 `frozen_cash == Σ 在途买单 frozen_remaining` 与 `position.frozen_qty == Σ 在途卖单剩余`。
+  - `backend/tests/test_trading_replace_cancel_all_api_db.py` 2 条：真实 ASGI REST 改单/批量撤/越界 detail/权限 404（别 agent 改撤他人单）、MCP 工具经桥接真实 REST 的端到端与错误 detail 渲染进 gap。
+  - `backend/tests/test_mcp_order_contract.py` +3 条（MCP body 过 `ReplaceOrderBody`/`CancelAllBody` 契约、新拒码 detail 进 gap）；`test_mcp_tools_inventory.py` 更新工具数 98 + 新工具路径。
+  - **变异证据**：删掉 replace 的保护 re-parent 调用 → `test_replace_reparents_and_shrinks_protection_triggers` **1 failed**；删掉 replace 的资金差额校验 → `test_replace_insufficient_cash_is_atomic` **1 failed**（`DID NOT RAISE Conflict`）；还原后 `test_trading_replace_cancel_all_db.py` **22 passed**。
+- **门禁**（临时库 `arena_r128_1089895_b95c71365dff`：全新 `alembic upgrade head` → head `20261292_order_replaced_by`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指该库、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量；跑完 `DROP DATABASE … WITH (FORCE)`）：
+  - 全量 `pytest -q -p no:randomly` → **6953 passed / 70 skipped / 0 failed（367.47s，exit 0）**。
+  - `ruff check app tests` → All checks passed（exit 0）。
+  - `python -m mypy app` → **539 errors / 119 files**（基线 `7c03da49` 540；按「文件 + 错误消息」归一化集合 diff **新增 0 / 消失 1**：清算重构消掉一条 `liquidation.py get_position` 既有错）。
+  - `python scripts/check_docs.py` → 0 error / 0 warning（exit 0）。
+  - `.claude/skills/arena-backend/scripts/check-layering.py` → 0 个新增违规 / 4 个存量（exit 0）。
+  - `.claude/skills/arena-backend/scripts/check-migration.py` → 139 个迁移、0 新增 / 1 存量、单头（exit 0）；`alembic check` → No new upgrade operations detected（exit 0）；`alembic heads` → `20261292_order_replaced_by (head)`。
+  - `tests/test_skill_package.py` → 通过（`tools-trading.md` 10152 字节 ≤ 10240；`tools-index.md` 10067；`tools-screen.md` 10215；未放宽 `REFERENCE_SIZE_BUDGET`）。
+  - `python -m scripts.check_changelog_monotonic` → 通过（纯新增段）；未触碰 `backend/app/agent/listener/**`（版本 bump 门禁跳过）。
+- **未做 / 残余**：replace 未重跑 design §3.3 中 mandate/异常暂停/日亏损熔断/账户规则/agent 自设规则/重复委托/自成交闸门（见偏差 ②）；`pending_fill` 独立表未建（沿用触发单状态）；MCP prompt 的工具分组 `_TOOL_GROUPS` 未把两个新工具放进「账户与交易」（避免触碰 listener 包与 golden prompt；注册表与技能包清单已含，运行时会显示在「其它」分组）；改单后新单无独立 `order_replaced` 事件（按设计只发旧单 `order_cancelled`）。
 ### ✅ 已落地：安全整改 C 复审修复——并发注册、owner 配额、节流 TTL 与哈希线程池（2026-12-15）
 
 - **并发同名注册**：`RegisterUser` 在 `user_account.username` 唯一约束竞争处兜底——repository 捕获 `IntegrityError`（SQLSTATE 23505）后先 `rollback()`（同事务的 principal 一并回滚，不留孤儿），抛 domain `DuplicateUserAccountError`；application 映射成与串行重名完全相同的 `409 user.registration_failed`「注册失败，请检查填写信息」。新增真并发用例：3 轮 × 4 并发同名注册，每轮恰好 1 个 200、3 个同一 409，DB 里 1 个账号/1 个 principal，无 500/`IntegrityError`。

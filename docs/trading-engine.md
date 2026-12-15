@@ -179,6 +179,8 @@ sequenceDiagram
 | 撮合 `OrderMatcher._apply` | advisory → 订单行 → 账户行 → 持仓行（仅卖单） |
 | 开盘竞价 `SettleOpenAuction._settle_order` | advisory → 订单行 → 账户行 → 持仓行 |
 | 撤单 `cancel_order` | advisory → 订单行 → 账户行 → 持仓行（仅卖单） |
+| 改单 `replace_order` | advisory → 订单行（旧单）→ 账户行 → 持仓行（仅卖单）→ 保护触发行（re-parent） |
+| 批量撤 `cancel_orders` | advisory → 账户行 → 触发单行（`include_triggers`）→ 订单行 → 持仓行（仅卖单） |
 | 日终废单 `expire_open_orders` | advisory → 订单行 → 账户行 → 持仓行（仅卖单） |
 | 下单 `place_order` · BUY | advisory → 账户行（持仓只读，不加锁；规则输入在 advisory 之后读） |
 | 下单 `place_order` · SELL | 持仓行（唯一一把锁） |
@@ -600,10 +602,51 @@ sequenceDiagram
 
 ### 9.3 资金冻结不变量（对账硬断言，写进单测）
 
-- `frozen_cash` 恒等于「所有 `submitted`/`partial` 买单的 Σ(剩余qty × limit_price + 预估费用)」。
+- `frozen_cash` 恒等于「所有 `submitted`/`partial` 买单的 Σ `frozen_remaining()`」，其中
+  `frozen_remaining() = round(限价×剩余qty + 预估费×剩余qty/总qty, 2)`（望远镜法，改单差额
+  与撮合逐笔解冻共用同一纯函数 `buy_frozen_remaining`，不留 ±0.01 尾巴）。
 - `frozen_sell` 恒等于「所有 `submitted`/`partial` 卖单的 Σ(剩余qty)」。
 - 任意时刻 `available_cash = cash - frozen_cash ≥ 0`，`available_position = qty_available - frozen_sell ≥ 0`。
-- 每笔成交 / 撤单 / 部分成交都**同时**改「冻结」和「实际」，只改一边就是 bug。
+- 每笔成交 / 撤单 / 部分成交 / 改单都**同时**改「冻结」和「实际」，只改一边就是 bug。
+
+### 9.4 改单与批量撤（执行链 S3）
+
+**改单 `replace_order` 是单事务「撤旧 + 建新」**，不是两次调用：
+
+1. advisory → 旧订单 `FOR UPDATE` → 账户行；校验旧单在途、非触发子单、`new_qty >= filled_qty`、
+   `side/code/account` 不可变、行情新鲜度与涨跌停/价格笼子（与 `place_order` 共用
+   `_quote_and_band_check`）。买单随后在锁内重跑 `place_order` 同一套平台/风控闸门
+   （`_buy_risk_gates`：mandate、异常暂停、日亏损熔断、账户规则、agent 自设规则、笔数），
+   输入按**新增敞口** `price × (new_qty − filled_qty)`，本次改单计 1 笔新委托；
+   减量/降价也不豁免。
+2. 新单 `filled_qty/filled_amount` **继承旧单**（累计成交不丢、最低佣金不重复收），
+   `origin="replace"`、`replaces_order_id=旧单`、`submitted_at=now`，队列字段全空
+   （**失去时间优先**，只改量不改价也一样）。新单不发 `submitted` 事件。
+   旧单的 `idempotency_key` 先清空并 flush，新单继承同一个 key，重放命中新单。
+3. 冻结只调差额（`frozen_delta` 单位：买=元、卖=股）：
+   - 买：`delta = new.frozen_remaining − old.frozen_remaining`，`account.frozen_cash += delta`；
+     `delta > 0` 时要求 `available_cash >= delta`（否则 `risk.insufficient_cash`），`delta < 0` 解冻。
+   - 卖：`new_remaining = new_qty − filled_qty`，`old_remaining = old_qty − filled_qty`，
+     `position.frozen_qty += (new_remaining − old_remaining)`；先要求
+     `new_remaining <= sellable_qty + old_remaining`（否则 `risk.insufficient_position`），
+     再做申报单位/零股校验（只约束本次新提交的剩余量）。
+4. 旧单 `cancelled`、`reason="replace"`、`replaced_by_order_id=新单`，发
+   `trading.order_cancelled`（payload 带 `replaced_by_order_id`）。旧买单上所有未终结的保护腿
+   （`pending_fill` + `armed/paused/child_live`）re-parent 到新单：新量更小时按新量缩减；
+   新量更大且该腿原本覆盖整张买单时放大到新量（显式部分保护不放大），`reserved_qty`
+   始终夹在 `qty` 以内。
+5. 任一步失败整笔回滚：旧单、账户、持仓、保护单、事件零副作用。闸门拒单会额外落一条
+   `replace_order result=rejected` 审计；异常暂停/日亏损熔断的置位与该审计同事务提交。
+   成交明细仍挂旧 `order_id`，新单只是累计视图；对账按 `oms_trade` 汇总，不按新单
+   `filled_qty` 重复加。
+
+**批量撤 `cancel_orders`**：单事务、账户 advisory 一次；查询窗口只取 `submitted/partial`
+（历史终态不占单次 200 名额）。`include_triggers=true` 先撤触发腿（OCO 整组）再撤委托，
+避免「撤了子单保护又立刻 re-arm」；默认 false 时保护子单（`parent_trigger_id` 非空）进
+`skipped`（`order.trigger_child`），保护腿与 `retry_count` 原样。窗口内并发转终态的行进
+`skipped[]` 带原因码。单次最多 `CANCEL_ALL_MAX=200` 笔在途委托（id 升序），超出返回
+`partial=true` + `next_cursor`，避免长事务锁账户。逐单发 `order_cancelled`，整批落一条审计
+`action="cancel_all"`。
 
 ## 十、关键设计取舍（防跑偏，逐条记住）
 
