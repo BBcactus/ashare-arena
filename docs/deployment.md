@@ -119,7 +119,7 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
 
 ### 二·补·2、安全响应头与接口文档暴露（安全整改 D：VULN-09 / VULN-08）
 
-**应用层已下发**（`backend/app/core/middleware.py::SecurityHeadersMiddleware`，纯 ASGI 最外层，覆盖所有经 ASGI 的响应：2xx / 4xx / 500 / SSE 流式；协议层直接拒绝的 400 不走中间件；详细取值与理由见 `security.md` §十）：
+**应用层已下发**（`backend/app/core/middleware.py::SecurityHeadersMiddleware`，纯 ASGI 最外层，覆盖所有经 ASGI 的响应：2xx / 4xx / 500 / SSE 流式；协议层直接拒绝的 400 不走中间件；详细取值与理由见 `security.md` §十一）：
 
 - `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、
   `Permissions-Policy: geolocation=(), microphone=(), camera=()`、`X-XSS-Protection: 0`；
@@ -230,7 +230,7 @@ server {
 - `.env` 不入库（已在 .gitignore），用 secrets 注入 / 环境变量。
 - apikey / token 只存 sha256 hash（`security.md` §一），明文只在签发响应出现一次。
 - `ZT_OWNER_KEY`（owner 通道密钥）定期轮换，轮换期间双 key 过渡。
-- **生产必配（item 92，缺任一项拒绝启动）**：`APP_ENV=prod`、`API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（`openssl rand -hex 32`，不能用出厂默认值）、`ZT_OWNER_KEY`（≥16 字节）。**`APP_ENV` 没有默认值**：不设置时按非 dev 处理、弱配置直接拒绝启动（不是静默按 dev 跑）。本地/CI 必须显式 `APP_ENV=dev` 或 `test` 才保留匿名兜底与弱默认（启动日志会提示）；校验在 `backend/app/core/auth_config.py`，失败抛 `InsecureAuthConfig`。
+- **生产必配（item 92，缺任一项拒绝启动）**：`APP_ENV=prod`、`API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（`openssl rand -hex 32`，不能用出厂默认值）、`ZT_OWNER_KEY`（≥16 字节）。**`APP_ENV` 没有默认值**：不设置时按非 dev 处理、弱配置直接拒绝启动（不是静默按 dev 跑）。本地/CI 必须显式 `APP_ENV=dev` 或 `test` 才放行弱默认；**匿名兜底默认关闭**（安全整改 A），本机免凭证开发还需在 `backend/.env` 显式设 `DEV_ANONYMOUS_FALLBACK=true`（且 `API_AUTH_REQUIRED=false`）；共享/内网实例即使 `APP_ENV=dev` 也不要开。`DEV_ANONYMOUS_FALLBACK=` 留空按 false（不会让进程起不来），`1/yes/on` 等价于 true；`ZT_OWNER_KEY` 纯空白视为未配置。非 dev 环境误开该 flag 会作为启动配置问题拒绝启动（显式设为 false）。校验在 `backend/app/core/auth_config.py`，失败抛 `InsecureAuthConfig`。
 - **注册开关 / 邀请码（VULN-05，非 dev 启动门禁）**：`USER_REGISTRATION_OPEN=false`（推荐，改由 owner/admin 开户）或 `USER_REGISTRATION_OPEN=true` + `USER_REGISTRATION_INVITE_CODE`（≥8 字符随机串，如 `openssl rand -hex 16`）二者必须满足其一，否则非 dev 启动抛 `InsecureAuthConfig` 拒绝启动。dev 默认 `USER_REGISTRATION_OPEN=true` 且无邀请码可自助注册（启动日志一条告警）。前端注册页提供可选「邀请码」输入；未配置邀请码时后端忽略该字段。
 - **认证限流（VULN-05，默认值已有，按需覆盖 env）**：用户登录 5 次失败 / 15 分钟锁 15 分钟（`USER_LOGIN_MAX_ATTEMPTS` / `USER_LOGIN_WINDOW_MINUTES` / `USER_LOGIN_LOCK_MINUTES`），来源 IP 20 次 / 15 分钟（`USER_LOGIN_IP_MAX_ATTEMPTS`）；管理员登录账号维度 5 次 / 15 分钟（`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`），来源 IP 20 次（`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）；注册按 IP 5 次 / 15 分钟（`USER_REGISTER_IP_MAX_REQUESTS` / `USER_REGISTER_WINDOW_MINUTES`）；配对码兑换按 IP 20 次 / 15 分钟（`PAIRING_EXCHANGE_IP_MAX_REQUESTS` / `PAIRING_EXCHANGE_WINDOW_MINUTES`）。所有阈值/窗口/锁定时长都做了正数校验（`0` 或负数启动即失败）。计数落 PostgreSQL `auth_throttle`（迁移 `20261291_auth_throttle`），行锁串行化，多进程/多实例正确，不依赖 Redis 或进程内缓存。表按保留期机会式清扫：`AUTH_THROTTLE_RETENTION_HOURS`（默认 24，必须大于最长窗口/锁定）+ `AUTH_THROTTLE_CLEANUP_INTERVAL_SECONDS`（默认 600）；IP 只存 HMAC（`AUTH_THROTTLE_IP_HASH_SECRET` 留空用 `USER_JWT_SECRET`）。**升级必做**：迁移到 `20261291_auth_throttle`；非 dev 部署确认 `USER_REGISTRATION_OPEN=false` 或 `USER_REGISTRATION_INVITE_CODE`（≥8 字符）；反代把 `X-Forwarded-For` 覆写/追加成可信值并设 `TRUST_PROXY_HEADERS=true`（限流取最右值；若代理原样透传客户端头，限流可被伪造）。
 - **反向代理与来源 IP**：后端在 nginx/SLB 后面时必须显式设 `TRUST_PROXY_HEADERS=true`（由代理覆写 `X-Forwarded-For`，或用 `$proxy_add_x_forwarded_for` 追加真实对端），否则所有请求的来源 IP 都是代理地址、共用同一份 IP 限流（会互相锁定），审计 `client_ip` 也失真；未在代理后面时保持默认 `false`，不信任客户端自带的 `X-Forwarded-For`（否则可伪造 IP 绕过 IP 限流）。认证限流的 IP 取 `X-Forwarded-For` **最右值**（最近一层可信代理追加），客户端伪造的最左值不参与；审计仍保留最左段用于还原链路。

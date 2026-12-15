@@ -773,10 +773,24 @@ class SqlIdentityRepository:
         row = (await self.session.execute(stmt)).scalars().first()
         return _pairing(row) if row is not None else None
 
-    async def mark_pairing_used(self, pairing_id: int, at: datetime) -> None:
-        await self.session.execute(
-            update(PairingCodeRow).where(PairingCodeRow.id == pairing_id).values(used_at=at)
+    async def claim_pairing_code(self, pairing_id: int, at: datetime) -> bool:
+        """原子占用：`used_at IS NULL` 才更新，靠行锁把并发兑换挡在门外。"""
+        result = await self.session.execute(
+            update(PairingCodeRow)
+            .where(PairingCodeRow.id == pairing_id, PairingCodeRow.used_at.is_(None))
+            .values(used_at=at)
+            .returning(PairingCodeRow.id)
         )
+        return result.scalar_one_or_none() is not None
+
+    async def invalidate_pairing_codes(self, agent_id: UUID, at: datetime) -> int:
+        result = await self.session.execute(
+            update(PairingCodeRow)
+            .where(PairingCodeRow.agent_id == agent_id, PairingCodeRow.used_at.is_(None))
+            .values(used_at=at)
+            .returning(PairingCodeRow.id)
+        )
+        return len(result.scalars().all())
 
     # -- session ----------------------------------------------------------
 

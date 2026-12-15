@@ -1,12 +1,16 @@
-"""启动期鉴权配置校验（item 92，审计 A.4 / P2-4 / P1-I）。
+"""启动期鉴权配置校验（item 92，审计 A.4 / P2-4 / P1-I）+ dev 兜底显式 opt-in。
 
-背景：`api_auth_required` 默认 False，`require_agent` / `require_owner` 在无凭证时
-回落到 dev 主体。生产若忘了打开开关，匿名就能用 owner 通道自助建 agent、签 apikey。
+背景：`api_auth_required` 默认 False，旧版 `require_agent` / `require_owner` 在无凭证时
+会回落到 dev 主体。生产若忘了打开开关，匿名就能用 owner 通道自助建 agent、签 apikey。
 修法是把「dev 便利」绑到显式 dev 环境（`APP_ENV=dev/test/local`），并在非 dev 环境
 启动时校验弱配置、**拒绝启动**——配置错误要在启动时炸，不能等到被利用。
+安全整改 A（VULN-01/02/12）：dev 兜底再收紧为**显式 opt-in**（`DEV_ANONYMOUS_FALLBACK`,
+默认 false）——即使 `APP_ENV=dev`，默认也不再把匿名请求变成默认 agent 或 `owner:dev`；
+本地开发需要无凭证便利时必须在 `.env` 显式打开。
 
 分工：
-- `is_dev_env` 给 `identity/api/deps.py` 判 dev 兜底是否可用（唯一开关）；
+- `dev_anonymous_fallback_enabled` 是 `identity/api/deps.py` 判 dev 兜底是否可用的唯一开关；
+- `is_dev_env` 只判环境名；
 - `auth_config_problems` 返回问题清单（测试可直接断言）；
 - `validate_auth_settings` 在 `app/main.py` 的 lifespan 最前面调用，弱配置抛
   `InsecureAuthConfig`；dev 环境返回警告清单，由启动日志记录（不阻塞本地开发）。
@@ -31,6 +35,15 @@ class InsecureAuthConfig(RuntimeError):
 
 def is_dev_env(app_env: str) -> bool:
     return (app_env or "").strip().lower() in DEV_ENVS
+
+
+def dev_anonymous_fallback_enabled(settings: Settings) -> bool:
+    """dev 匿名兜底是否允许：显式 dev 环境 + 显式 opt-in + 未强制鉴权，三者缺一不可。"""
+    return (
+        is_dev_env(settings.app_env)
+        and settings.dev_anonymous_fallback
+        and not settings.api_auth_required
+    )
 
 
 def auth_config_problems(settings: Settings) -> list[str]:
@@ -58,6 +71,11 @@ def auth_config_problems(settings: Settings) -> list[str]:
     elif len(settings.zt_owner_key) < MIN_OWNER_KEY_LENGTH:
         problems.append(
             f"ZT_OWNER_KEY 过短（< {MIN_OWNER_KEY_LENGTH} 字符）：弱 key 可被暴力猜中"
+        )
+    if settings.dev_anonymous_fallback:
+        problems.append(
+            f"APP_ENV={env} 但 DEV_ANONYMOUS_FALLBACK=true：dev 匿名兜底在非 dev 环境"
+            "不会生效，请显式设为 false"
         )
     secret = settings.user_jwt_secret or ""
     if not secret:
@@ -92,14 +110,19 @@ def dev_config_warnings(settings: Settings) -> list[str]:
     if not is_dev_env(settings.app_env):
         return []
     warnings: list[str] = []
-    if not settings.api_auth_required:
+    fallback = dev_anonymous_fallback_enabled(settings)
+    if fallback:
         warnings.append(
-            "API_AUTH_REQUIRED=false：无凭证请求会以 dev 主体执行（仅限 APP_ENV=dev）"
+            "DEV_ANONYMOUS_FALLBACK=true：匿名请求会以默认 agent / owner:dev 执行"
+            "（仅限本机开发，共享或内网实例禁止开启）"
         )
     if not settings.zt_owner_key:
-        warnings.append(
-            "ZT_OWNER_KEY 未配置：owner 写接口走 owner:dev 兜底（仅限 APP_ENV=dev）"
-        )
+        if fallback:
+            warnings.append(
+                "ZT_OWNER_KEY 未配置：owner 写接口走 owner:dev 兜底（仅限本地开发）"
+            )
+        else:
+            warnings.append("ZT_OWNER_KEY 未配置：owner 写接口已关闭（匿名兜底未开启）")
     if (settings.user_jwt_secret or "") == DEFAULT_USER_JWT_SECRET:
         warnings.append("USER_JWT_SECRET 是出厂默认值，仅限本地开发")
     if settings.user_registration_open and not (

@@ -23,6 +23,7 @@ from sqlalchemy import text
 from app.core.auth_config import (
     InsecureAuthConfig,
     auth_config_problems,
+    dev_anonymous_fallback_enabled,
     dev_config_warnings,
     validate_auth_settings,
 )
@@ -42,6 +43,8 @@ def _prod_settings(**overrides) -> Settings:
         "zt_owner_key": "z" * 32,
         "user_jwt_secret": "s" * 64,
         "user_registration_open": False,
+        # 测试会话的 conftest 把 env flag 打开了；这里显式钉住，避免「强配置」被环境变量污染。
+        "dev_anonymous_fallback": False,
     }
     base.update(overrides)
     return Settings(**base)
@@ -186,6 +189,78 @@ def test_validate_passes_strong_prod_config() -> None:
     validate_auth_settings(_prod_settings())
 
 
+def test_dev_anonymous_fallback_defaults_off() -> None:
+    """安全整改 A：dev 匿名兜底默认关闭（显式 opt-in）。"""
+    assert Settings.model_fields["dev_anonymous_fallback"].default is False
+    assert (
+        dev_anonymous_fallback_enabled(
+            Settings(app_env="dev", dev_anonymous_fallback=False)
+        )
+        is False
+    )
+    assert (
+        dev_anonymous_fallback_enabled(
+            Settings(app_env="test", dev_anonymous_fallback=False)
+        )
+        is False
+    )
+
+
+def test_dev_anonymous_fallback_requires_dev_env_optin_and_no_forced_auth() -> None:
+    assert dev_anonymous_fallback_enabled(
+        Settings(app_env="dev", dev_anonymous_fallback=True)
+    )
+    assert not dev_anonymous_fallback_enabled(
+        Settings(app_env="dev", dev_anonymous_fallback=True, api_auth_required=True)
+    )
+    assert not dev_anonymous_fallback_enabled(
+        Settings(app_env="prod", dev_anonymous_fallback=True)
+    )
+    assert not dev_anonymous_fallback_enabled(
+        Settings(app_env="", dev_anonymous_fallback=True)
+    )
+
+
+def test_dev_warnings_reflect_fallback_optin() -> None:
+    off = " ".join(
+        dev_config_warnings(Settings(app_env="dev", dev_anonymous_fallback=False))
+    )
+    assert "DEV_ANONYMOUS_FALLBACK=true" not in off
+    assert "owner:dev 兜底" not in off
+    on = " ".join(
+        dev_config_warnings(Settings(app_env="dev", dev_anonymous_fallback=True))
+    )
+    assert "DEV_ANONYMOUS_FALLBACK=true" in on
+    assert "owner:dev 兜底" in on
+
+
+def test_empty_or_common_flag_spellings_do_not_crash_startup() -> None:
+    """`.env` 里 `DEV_ANONYMOUS_FALLBACK=` 留空按 false；1/yes/on 等常见写法也认。"""
+    assert Settings(dev_anonymous_fallback="").dev_anonymous_fallback is False
+    assert Settings(dev_anonymous_fallback="  ").dev_anonymous_fallback is False
+    for raw in ("1", "true", "TRUE", "yes", "On"):
+        assert Settings(dev_anonymous_fallback=raw).dev_anonymous_fallback is True
+    for raw in ("0", "false", "NO", "off"):
+        assert Settings(dev_anonymous_fallback=raw).dev_anonymous_fallback is False
+
+
+def test_whitespace_owner_key_is_treated_as_unset() -> None:
+    """`X-ZT-Key: ' '` 不能匹配纯空白配置：启动时 strip，空白即未配置。"""
+    blank = Settings(app_env="prod", zt_owner_key="   ")
+    assert blank.zt_owner_key == ""
+    assert any("ZT_OWNER_KEY" in problem for problem in auth_config_problems(blank))
+    assert Settings(zt_owner_key="  real-key  ").zt_owner_key == "real-key"
+
+
+def test_non_dev_optin_flag_is_reported_as_config_problem() -> None:
+    """非 dev 环境把 DEV_ANONYMOUS_FALLBACK 打开是无效配置，必须报出来。"""
+    problems = auth_config_problems(
+        _prod_settings(dev_anonymous_fallback=True)
+    )
+    assert any("DEV_ANONYMOUS_FALLBACK" in problem for problem in problems)
+    assert auth_config_problems(_prod_settings(dev_anonymous_fallback=False)) == []
+
+
 # --------------------------------------------- 非 dev 环境关闭匿名兜底（真库）
 
 
@@ -246,9 +321,10 @@ async def agent(api_client: AsyncClient) -> AsyncIterator[AgentFixture]:
 async def test_prod_config_blocks_anonymous_apikey_self_service(
     api_client: AsyncClient, agent: AgentFixture, monkeypatch
 ) -> None:
-    """审计 P2-4：非 dev 环境即使 `api_auth_required=false`，匿名也不能签发 apikey。"""
+    """审计 P2-4：非 dev 环境即使 `api_auth_required=false` / dev 兜底开关为 true，匿名也不能签发 apikey。"""
     monkeypatch.setattr(settings, "app_env", "prod")
     monkeypatch.setattr(settings, "api_auth_required", False)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", True)
     monkeypatch.setattr(settings, "zt_owner_key", "")
 
     response = await api_client.post(
@@ -262,9 +338,10 @@ async def test_prod_config_blocks_anonymous_apikey_self_service(
 async def test_dev_config_keeps_anonymous_apikey_self_service(
     api_client: AsyncClient, agent: AgentFixture, monkeypatch
 ) -> None:
-    """显式 dev（本项目默认）保留本地便利：不配置 owner key 也能签 apikey。"""
+    """显式 dev + 显式 opt-in 保留本地便利：不配置 owner key 也能签 apikey。"""
     monkeypatch.setattr(settings, "app_env", "dev")
     monkeypatch.setattr(settings, "api_auth_required", False)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", True)
     monkeypatch.setattr(settings, "zt_owner_key", "")
 
     response = await api_client.post(
@@ -281,6 +358,7 @@ async def test_prod_config_disables_anonymous_agent_fallback(
     """`require_agent` 的 dev 兜底同样只在 dev 环境生效：生产匿名 → 401。"""
     monkeypatch.setattr(settings, "app_env", "prod")
     monkeypatch.setattr(settings, "api_auth_required", False)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", True)
     monkeypatch.setattr(settings, "dev_principal_id", agent.principal_id)
 
     response = await api_client.get("/api/v1/agent/me")
@@ -293,6 +371,7 @@ async def test_dev_config_keeps_agent_fallback(
 ) -> None:
     monkeypatch.setattr(settings, "app_env", "dev")
     monkeypatch.setattr(settings, "api_auth_required", False)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", True)
     monkeypatch.setattr(settings, "dev_principal_id", agent.principal_id)
 
     response = await api_client.get("/api/v1/agent/me")

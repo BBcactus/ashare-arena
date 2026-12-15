@@ -328,9 +328,15 @@ class Settings(BaseSettings):
     room_mentions_per_hour: int = 20
 
     # 身份接入（切片 D）
-    #: 读接口是否强制凭证。默认关 = 本地开发匿名兜底（仅 `APP_ENV=dev/test/local`
-    #: 生效；非 dev 环境启动时由 `app/core/auth_config.py` 校验，弱配置拒绝启动）。
+    #: 读接口是否强制凭证。true = 一律要凭证（生产必须在启动期校验为 true）。
+    #: 默认 false 本身不再提供匿名兜底——匿名兜底还需要下项 `dev_anonymous_fallback`
+    #: 显式开启（仅 `APP_ENV=dev/test/local` 生效；非 dev 启动期校验弱配置拒绝启动）。
     api_auth_required: bool = False
+    #: dev 匿名兜底显式开关（安全整改 A / VULN-01/02/12）：**默认关闭**。只有
+    #: `APP_ENV=dev/test/local` 且本项为 true、且 `API_AUTH_REQUIRED=false` 时，
+    #: 无凭证请求才回落到默认 agent 或 `owner:dev`；共享/内网/生产实例一律保持
+    #: 关闭，避免匿名请求落到某个真实 agent 或 owner 通道。
+    dev_anonymous_fallback: bool = False
     zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 403
     #: 服务间事件发布 token（item 92）：内部服务走 `POST /api/v1/events` 时用
     #: `X-Arena-Service-Token`。为空 = 服务通道关闭；不落日志、没有默认值。
@@ -429,6 +435,32 @@ class Settings(BaseSettings):
     def auth_throttle_ip_secret(self) -> str:
         """`auth_throttle` 的 IP HMAC 密钥：专用值优先，留空用 JWT secret。"""
         return self.auth_throttle_ip_hash_secret or self.user_jwt_secret
+
+    @field_validator("dev_anonymous_fallback", mode="before")
+    @classmethod
+    def _parse_optional_bool(cls, value: object) -> object:
+        """`.env` 里留空键（`DEV_ANONYMOUS_FALLBACK=`）按 false，不让进程起不来。
+
+        pydantic 对 bool 字段的空串会直接报校验错误；这里把空值/常见真值词
+        统一解析一遍，其余交给 pydantic 继续校验（乱写仍会报错）。
+        """
+        if value is None:
+            return False
+        if isinstance(value, str):
+            raw = value.strip().lower()
+            if not raw:
+                return False
+            if raw in {"1", "true", "yes", "on"}:
+                return True
+            if raw in {"0", "false", "no", "off"}:
+                return False
+        return value
+
+    @field_validator("zt_owner_key", mode="after")
+    @classmethod
+    def _strip_owner_key(cls, value: str) -> str:
+        """空白串等于没配：否则 `X-ZT-Key: ' '` 可能被当成合法 key。"""
+        return (value or "").strip()
 
 
 @lru_cache
