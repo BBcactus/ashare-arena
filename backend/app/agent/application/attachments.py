@@ -11,6 +11,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 from uuid import UUID
 
 from app.agent.domain.models import (
@@ -60,6 +61,38 @@ def attachment_kind(mime: str) -> str:
     return "image" if (mime or "").startswith("image/") else "file"
 
 
+def oversize_error() -> AttachmentTooLarge:
+    """单文件超限的统一错误（落盘与上传读取共用同一条文案）。"""
+    return AttachmentTooLarge(
+        f"单个文件不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB"
+    )
+
+
+class UploadReader(Protocol):
+    """我们需要的 `UploadFile` 最小面：只读 `size` 与异步 `read(n)`。"""
+
+    size: int | None
+
+    async def read(self, size: int = -1) -> bytes: ...
+
+
+async def read_upload_capped(
+    file: UploadReader, *, limit: int = MAX_ATTACHMENT_BYTES
+) -> bytes:
+    """有界读取上传文件：超过单文件上限立即 413，不把整个文件读进内存。
+
+    框架解析 multipart 时按实际写入字节累加 `size`（不是客户端自报的头），先信它；
+    再按 `limit + 1` 做一次有界读兜底——`size` 缺失或偏小时，多读的那一个字节就足以
+    判定超限，绝不会把超限内容交给落盘逻辑。
+    """
+    if file.size is not None and file.size > limit:
+        raise oversize_error()
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise oversize_error()
+    return data
+
+
 def safe_ext(filename: str) -> str:
     suffix = Path(filename or "").suffix.lstrip(".")
     return f".{suffix.lower()}" if _EXT_RE.match(suffix or "") else ""
@@ -91,9 +124,7 @@ class AttachmentStore:
         if mime not in ATTACHMENT_MIME_ALLOWLIST:
             raise AttachmentTypeDenied(f"不支持的文件类型：{mime}")
         if len(data) > MAX_ATTACHMENT_BYTES:
-            raise AttachmentTooLarge(
-                f"单个文件不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB"
-            )
+            raise oversize_error()
         key = f"{scope}/{uuid.uuid4().hex}{safe_ext(filename)}"
         target = self.path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -136,9 +167,7 @@ def validate_uploads(*, scope: str, uploads: list[dict], store: AttachmentStore)
             raise InvalidArgument("附件已过期，请重新上传")
         size = int(item.get("size_bytes") or 0)
         if size > MAX_ATTACHMENT_BYTES:
-            raise AttachmentTooLarge(
-                f"单个文件不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB"
-            )
+            raise oversize_error()
         total += size
         if total > MAX_ATTACHMENTS_TOTAL_BYTES:
             raise AttachmentTooLarge(

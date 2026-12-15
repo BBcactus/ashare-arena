@@ -13,7 +13,11 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from app.agent.application.attachments import AttachmentStore, room_scope
+from app.agent.application.attachments import (
+    AttachmentStore,
+    read_upload_capped,
+    room_scope,
+)
 from app.agent.application.chat import ListDmInbox, MarkDmRead
 from app.agent.application.rooms import (
     AddRoomMembers,
@@ -380,13 +384,14 @@ async def upload_room_attachment(
     """上传一个附件到本地盘，返回 `storage_key`；发消息时再挂上去。
 
     两步式的好处：图片能立刻预览，发送失败也不会留下半条消息。
+    有界读取：超过 10MB 在落盘前就 413，不把整块文件读进内存。
     """
     async with session_scope() as session:
         await GetRoom(SqlRoomRepository(session)).execute(
             room_id=room_id, owner_user_id=user.user.id
         )
         store = AttachmentStore()
-        data = await file.read()
+        data = await read_upload_capped(file)
         item = store.save(
             scope=room_scope(room_id),
             filename=file.filename or "附件",

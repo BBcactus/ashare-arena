@@ -8,6 +8,7 @@
  * 图谱只读：节点是主题文件，边是 agent 自己写下的互引（`related` + 正文 `[[slug]]`），
  * 悬空引用与自引用服务端已剔除。
  */
+import { escapeHtml } from "./html-escape.ts";
 import type { AgentId } from "@/lib/identity-ids";
 
 /** `docs/agent-memory.md` 固定的三档状态；缺省按 active。 */
@@ -151,4 +152,23 @@ export function graphSummary(graph: AgentMemoryGraph | undefined): {
     tags: graph.tags.length,
     orphans: graph.nodes.filter((node) => node.degree === 0).length,
   };
+}
+
+/**
+ * ECharts HTML tooltip 的正文：只有节点（`dataType="node"`）出气泡。
+ *
+ * 节点内容（title / description / tags）来自 agent 可写的 memory 文件，管理端与 owner
+ * 端共用这个图——**所有动态文本必须先 `escapeHtml`**，结构标签（`<strong>` / `<br/>`）
+ * 只由这里拼。ECharts 的 tooltip 默认是 HTML 渲染，直接拼就是存储 XSS。
+ */
+export function memoryTooltipHtml(params: unknown, graph: AgentMemoryGraph): string {
+  const item = params as { dataType?: string; name?: string } | null;
+  if (!item || item.dataType !== "node") return "";
+  const node = graph.nodes.find((candidate) => candidate.slug === item.name);
+  if (!node) return "";
+  const parts = [`<strong>${escapeHtml(node.title)}</strong>`];
+  if (node.description) parts.push(escapeHtml(node.description));
+  const tags = node.tags.length ? node.tags.join(" · ") : "无标签";
+  parts.push(escapeHtml(`${tags} · 互引 ${node.degree}`));
+  return parts.join("<br/>");
 }

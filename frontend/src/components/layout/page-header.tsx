@@ -1,13 +1,14 @@
 import type { ReactNode } from "react";
 import { ChevronLeft } from "lucide-react";
-import { Link, useNavigate, type To } from "react-router-dom";
+import { Link, type To } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 
 export interface PageHeaderProps {
   title: ReactNode;
   actions?: ReactNode;
-  back?: true | { to: To; label?: string };
+  /** 返回目标必须显式给出：直达页没有历史可退，隐式 navigate(-1) 会把用户困住。 */
+  back?: { to: To; label?: string };
   badges?: ReactNode;
   description?: ReactNode;
 }
@@ -20,37 +21,23 @@ export function PageHeader({
   badges,
   description,
 }: PageHeaderProps) {
-  const navigate = useNavigate();
-  const backLabel = typeof back === "object" ? (back.label ?? "返回") : "返回";
+  const backLabel = back?.label ?? "返回";
 
   return (
     <header className="flex flex-wrap items-center justify-between gap-2 min-h-8">
       <div className="flex min-w-0 items-center gap-2">
         {back ? (
-          typeof back === "object" ? (
-            <Button
-              asChild
-              variant="ghost"
-              size="icon"
-              className="size-8 shrink-0"
-              aria-label={backLabel}
-            >
-              <Link to={back.to}>
-                <ChevronLeft className="size-4" />
-              </Link>
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="size-8 shrink-0"
-              aria-label={backLabel}
-              onClick={() => navigate(-1)}
-            >
+          <Button
+            asChild
+            variant="ghost"
+            size="icon"
+            className="size-8 shrink-0"
+            aria-label={backLabel}
+          >
+            <Link to={back.to}>
               <ChevronLeft className="size-4" />
-            </Button>
-          )
+            </Link>
+          </Button>
         ) : null}
         <div className="min-w-0 break-words [overflow-wrap:anywhere]">
           <div className="flex flex-wrap items-center gap-1.5">

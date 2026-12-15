@@ -37,6 +37,7 @@ __all__ = [
     "SKILL_FRONTMATTER",
     "TOOL_REF_FILES",
     "build_skill_manifest",
+    "build_skill_package",
     "build_skill_zip",
     "current_skill_version",
     "render_skill_body",
@@ -768,9 +769,18 @@ def _build_package(base_url: str | None) -> tuple[bytes, dict[str, Any]]:
     return data, {**manifest, "zip_sha256": _sha256_hex(data), "size": len(data)}
 
 
+def build_skill_package(base_url: str | None = None) -> tuple[bytes, dict[str, Any]]:
+    """一次构建产出（zip 字节, 清单）：公开端点必须用同一次结果，不能 zip / 清单各建一次。
+
+    `/api/v1/skill.zip` 与 `/api/v1/skill/manifest` 由上层缓存按 base_url 复用本函数，
+    保证响应字节与 `zip_sha256` / `size` 出自同一次构建。
+    """
+    return _build_package(base_url)
+
+
 def build_skill_zip(base_url: str | None = None) -> bytes:
     """整个技能包（`ashare-arena/…`）。`base_url` 为空时脚本里保留 `__BASE_URL__` 占位。"""
-    return _build_package(base_url)[0]
+    return build_skill_package(base_url)[0]
 
 
 def build_skill_manifest(base_url: str | None = None) -> dict[str, Any]:
@@ -778,7 +788,7 @@ def build_skill_manifest(base_url: str | None = None) -> dict[str, Any]:
 
     `zip_sha256` 只能在包外给——它算的是整个 zip，没法写进 zip 自己。
     """
-    return _build_package(base_url)[1]
+    return build_skill_package(base_url)[1]
 
 
 @functools.lru_cache(maxsize=1)
