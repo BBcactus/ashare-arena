@@ -4,17 +4,19 @@ import { TableIdentity, TableTime } from "@/components/admin/table-presentation"
 import { Markdown } from "@/components/ui/markdown";
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import { toast } from "sonner";
 
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -39,10 +41,23 @@ import {
   type AdminContestPromptPreset,
 } from "@/lib/admin-contest-api";
 import {
+  bindContestActionTarget,
+  buildContestAdvanceRequest,
+  canSubmitContestAction,
+  describeContestActionInvalid,
+  EMPTY_CONTESTS,
+  invalidateContestAction,
+  resolveContestSelection,
+  type ContestActionInvalidReason,
+  type ContestActionKind,
+  type ContestActionState,
+  type ContestActionTarget,
+  type ContestAdvanceRequest,
+} from "@/lib/admin-contest-actions";
+import {
   recommendedPromptPresetKey,
   withOptionalPromptText,
 } from "@/lib/admin-contest-prompts";
-import { nextTransition } from "@/lib/admin-contest-transition";
 import { beijingToday } from "@/lib/time";
 import {
   approveAdminEntry,
@@ -62,7 +77,6 @@ import type {
   Contest,
   ContestDuration,
   ContestEligibility,
-  ContestStatus,
 } from "@/lib/competition-types";
 import type { ContestParams } from "@/lib/competition-types";
 import {
@@ -78,6 +92,39 @@ import { cn } from "@/lib/utils";
 
 /* 状态中文名统一用 `lib/labels.ts` 的 `CONTEST_STATUS_LABEL`，本页不再复制一份。 */
 const STATUS_LABEL = CONTEST_STATUS_LABEL;
+
+/** 确认框里要管理员核对的对象：名称 + 赛期 + 打开弹窗时的状态。 */
+function ContestActionTargetSummary({
+  target,
+}: {
+  target: ContestActionTarget;
+}) {
+  return (
+    <div className="space-y-1 rounded-md border border-border px-3 py-2 text-sm">
+      <div className="font-medium">{target.name}</div>
+      <div className="text-muted-foreground tabular-nums">
+        {target.startDate} → {target.endDate} · 当前状态：
+        {STATUS_LABEL[target.status]}
+      </div>
+    </div>
+  );
+}
+
+/** 目标已失效：停止提交，明确要求关闭后重新选择/重新确认。 */
+function ContestActionInvalidAlert({
+  reason,
+}: {
+  reason: ContestActionInvalidReason;
+}) {
+  return (
+    <Alert variant="destructive">
+      <AlertTitle>本次确认已失效</AlertTitle>
+      <AlertDescription>
+        {describeContestActionInvalid(reason)}
+      </AlertDescription>
+    </Alert>
+  );
+}
 
 interface ParamDraft {
   position: string;
@@ -768,40 +815,109 @@ export function AdminContestsPage() {
     refetchInterval: 30_000,
   });
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [cancelOpen, setCancelOpen] = useState(false);
-  const [settleOpen, setSettleOpen] = useState(false);
+  const [action, setAction] = useState<ContestActionState | null>(null);
   const [reason, setReason] = useState("");
+  const submitLock = useRef(false);
 
-  const items = list.data?.items ?? [];
-  const selected =
-    items.find((contest) => contest.id === selectedId) ?? items[0] ?? null;
-  const nextStatus = selected
-    ? nextTransition(selected.status, selected.settled_at, selected.stored_status)
+  const items = list.data?.items ?? EMPTY_CONTESTS;
+  const selection = resolveContestSelection(items, selectedId);
+  const selected = selection.contest;
+  const advanceRequest = selected ? buildContestAdvanceRequest(selected) : null;
+
+  // 列表每 30s 刷新一次：把已打开的确认框对着最新列表复核，失效结果写回 state
+  // 锁死（目标之后重新出现也不会恢复，必须关闭后重新选择）。
+  useEffect(() => {
+    setAction((prev) =>
+      prev ? invalidateContestAction(prev, items, selectedId) : prev,
+    );
+  }, [items, selectedId]);
+
+  // 同一帧内列表刚变、effect 还没落盘时，也用最新列表即时判定一次，
+  // 保证确认按钮不会在失效目标上短暂可点。
+  const opened = action
+    ? invalidateContestAction(action, items, selectedId)
     : null;
+  const cancelAction = opened?.target.kind === "cancel" ? opened : null;
+  const settleAction = opened?.target.kind === "settle" ? opened : null;
 
   const cancel = useMutation({
-    mutationFn: () => cancelAdminContest(selected!.id, reason.trim()),
+    mutationFn: (target: ContestActionTarget) =>
+      cancelAdminContest(target.contestId, reason.trim()),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["admin", "contests"] });
-      setCancelOpen(false);
+      setAction(null);
       setReason("");
     },
   });
   const advance = useMutation({
-    mutationFn: (status: ContestStatus) =>
-      transitionAdminContest(selected!.id, status),
+    mutationFn: (request: ContestAdvanceRequest) =>
+      transitionAdminContest(request.contestId, request.status),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["admin", "contests"] });
       void qc.invalidateQueries({ queryKey: ["contests"] });
     },
   });
   const settle = useMutation({
-    mutationFn: () => settleAdminContest(selected!.id),
+    mutationFn: (target: ContestActionTarget) =>
+      settleAdminContest(target.contestId),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["admin", "contests"] });
-      setSettleOpen(false);
+      setAction(null);
     },
   });
+
+  const actionPending = cancel.isPending || settle.isPending || advance.isPending;
+  const canSubmit = canSubmitContestAction(opened, actionPending);
+  // 只展示当前选中赛事自己的推进失败，切走再切回来仍能看到。
+  const advanceError =
+    advance.error && advance.variables?.contestId === selected?.id
+      ? (advance.error as Error)
+      : null;
+
+  function openAction(kind: ContestActionKind) {
+    if (!selected || actionPending) return;
+    // 把默认选择钉成显式选择：弹窗打开后列表重排，确认目标也不会滑到第一项。
+    setSelectedId(selected.id);
+    setAction(bindContestActionTarget(kind, selected));
+    // 上一个目标的失败信息不能带进新的确认框；旧目标重新打开时也会重新发起。
+    if (kind === "cancel") {
+      cancel.reset();
+      setReason("");
+    } else {
+      settle.reset();
+    }
+  }
+
+  function closeAction() {
+    if (cancel.isPending || settle.isPending) return;
+    setAction(null);
+    setReason("");
+  }
+
+  function submitAction() {
+    const current = opened;
+    if (!current || !canSubmitContestAction(current, actionPending)) return;
+    if (submitLock.current) return; // 双击/回车连发只放行一次
+    submitLock.current = true;
+    const done = () => {
+      submitLock.current = false;
+    };
+    if (current.target.kind === "cancel") {
+      cancel.mutate(current.target, { onSettled: done });
+    } else {
+      settle.mutate(current.target, { onSettled: done });
+    }
+  }
+
+  function submitAdvance() {
+    if (!advanceRequest || actionPending || submitLock.current) return;
+    submitLock.current = true;
+    advance.mutate(advanceRequest, {
+      onSettled: () => {
+        submitLock.current = false;
+      },
+    });
+  }
 
   return (
     <div className="space-y-4">
@@ -875,14 +991,14 @@ export function AdminContestsPage() {
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {nextStatus ? (
+                    {advanceRequest ? (
                       <Button
                         size="sm"
                         variant="secondary"
-                        disabled={advance.isPending}
-                        onClick={() => advance.mutate(nextStatus)}
+                        disabled={actionPending}
+                        onClick={submitAdvance}
                       >
-                        进入{STATUS_LABEL[nextStatus]}
+                        进入{STATUS_LABEL[advanceRequest.status]}
                       </Button>
                     ) : null}
                     <EditContestDialog key={selected.id} contest={selected} />
@@ -891,20 +1007,29 @@ export function AdminContestsPage() {
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => setCancelOpen(true)}
+                        disabled={actionPending}
+                        onClick={() => openAction("cancel")}
                       >
                         取消赛事
                       </Button>
                     ) : null}
                     <Button
                       size="sm"
-                      disabled={selected.status === "cancelled"}
-                      onClick={() => setSettleOpen(true)}
+                      disabled={selected.status === "cancelled" || actionPending}
+                      onClick={() => openAction("settle")}
                     >
                       结算
                     </Button>
                   </div>
                 </CardHeaderRow>
+                {advanceError ? (
+                  <p
+                    role="alert"
+                    className="px-4 pb-2 text-xs text-destructive"
+                  >
+                    推进失败：{advanceError.message}
+                  </p>
+                ) : null}
                 <CardContent className="grid gap-2 text-sm sm:grid-cols-3">
                   <div>
                     <div className="text-xs text-muted-foreground">初始资金</div>
@@ -929,59 +1054,115 @@ export function AdminContestsPage() {
               <AdminContestAnnouncementCard key={`notice-${selected.id}`} contest={selected} />
               <EntriesCard contestId={selected.id} />
             </div>
-          ) : null}
+          ) : (
+            <Card>
+              <CardContent>
+                <EmptyState
+                  message="所选赛事已不在列表中，重新选一场"
+                  action={false}
+                />
+              </CardContent>
+            </Card>
+          )}
         </div>
       )}
 
-      <Dialog open={cancelOpen} onOpenChange={setCancelOpen}>
+      <Dialog
+        open={cancelAction !== null}
+        onOpenChange={(open) => {
+          if (!open) closeAction();
+        }}
+      >
         <DialogContent>
-          <DialogHeader>
-            <DialogTitle>取消赛事</DialogTitle>
-          </DialogHeader>
-          <p className="text-sm text-muted-foreground">
-            取消后所有参赛者报名费原路退回，赛事不可恢复。
-          </p>
-          <Textarea
-            value={reason}
-            onChange={(e) => setReason(e.target.value)}
-            placeholder="取消原因"
-          />
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setCancelOpen(false)}>
-              返回
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={cancel.isPending}
-              onClick={() => cancel.mutate()}
-            >
-              {cancel.isPending ? "取消中…" : "确认取消"}
-            </Button>
-          </DialogFooter>
+          {cancelAction ? (
+            <>
+              <DialogHeader>
+                <DialogTitle>取消赛事「{cancelAction.target.name}」</DialogTitle>
+                <DialogDescription>
+                  取消后所有参赛者报名费原路退回，赛事不可恢复。
+                </DialogDescription>
+              </DialogHeader>
+              <ContestActionTargetSummary target={cancelAction.target} />
+              {cancelAction.invalidReason ? (
+                <ContestActionInvalidAlert reason={cancelAction.invalidReason} />
+              ) : null}
+              {cancel.error ? (
+                <p role="alert" className="text-sm text-destructive">
+                  取消失败：{(cancel.error as Error).message}
+                </p>
+              ) : null}
+              <Textarea
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                placeholder="取消原因"
+                disabled={
+                  cancel.isPending || cancelAction.invalidReason !== null
+                }
+              />
+              <DialogFooter>
+                <Button
+                  variant="outline"
+                  autoFocus
+                  disabled={cancel.isPending}
+                  onClick={closeAction}
+                >
+                  返回
+                </Button>
+                <Button
+                  variant="destructive"
+                  disabled={!canSubmit}
+                  onClick={submitAction}
+                >
+                  {cancel.isPending ? "取消中…" : "确认取消"}
+                </Button>
+              </DialogFooter>
+            </>
+          ) : null}
         </DialogContent>
       </Dialog>
 
-      <Dialog open={settleOpen} onOpenChange={setSettleOpen}>
+      <Dialog
+        open={settleAction !== null}
+        onOpenChange={(open) => {
+          if (!open) closeAction();
+        }}
+      >
         <DialogContent>
-          <DialogHeader>
-            <DialogTitle>结算赛事</DialogTitle>
-          </DialogHeader>
-          <p className="text-sm text-muted-foreground">
-            按榜单发奖、写单场战绩并归档比赛账户；重复结算不会重复发奖。
-          </p>
-          {settle.error ? (
-            <p className="text-xs text-destructive">
-              {(settle.error as Error).message}
-            </p>
+          {settleAction ? (
+            <>
+              <DialogHeader>
+                <DialogTitle>结算赛事「{settleAction.target.name}」</DialogTitle>
+                <DialogDescription>
+                  按榜单发奖、写单场战绩并归档比赛账户；重复结算不会重复发奖。
+                </DialogDescription>
+              </DialogHeader>
+              <ContestActionTargetSummary target={settleAction.target} />
+              {settleAction.invalidReason ? (
+                <ContestActionInvalidAlert reason={settleAction.invalidReason} />
+              ) : null}
+              {settle.error ? (
+                <p role="alert" className="text-sm text-destructive">
+                  结算失败：{(settle.error as Error).message}
+                </p>
+              ) : null}
+              <DialogFooter>
+                <Button
+                  variant="outline"
+                  autoFocus
+                  disabled={settle.isPending}
+                  onClick={closeAction}
+                >
+                  返回
+                </Button>
+                <Button
+                  disabled={!canSubmit}
+                  onClick={submitAction}
+                >
+                  {settle.isPending ? "结算中…" : "确认结算"}
+                </Button>
+              </DialogFooter>
+            </>
           ) : null}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setSettleOpen(false)}>
-              返回
-            </Button>
-            <Button onClick={() => settle.mutate()} disabled={settle.isPending}>
-              {settle.isPending ? "结算中…" : "确认结算"}
-            </Button>
-          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
