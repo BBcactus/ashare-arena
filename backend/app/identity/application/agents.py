@@ -41,7 +41,13 @@ from app.shared.events.domain.config_diff import config_changed_event
 from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import (
+    Conflict,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+    Unauthorized,
+)
 from app.shared.kernel.time import now_utc
 
 # 默认订阅的定义已移到 `app.shared.events.domain.defaults`（re-export 见上方 import）。
@@ -82,6 +88,31 @@ def hash_secret(secret: str) -> str:
 #: agent apikey 的固定前缀。签发与「凭证类型判定」（`require_user` 区分 apikey/JWT）共用，
 #: 别在两处各写一个字面量——改前缀时只改这里。
 APIKEY_PREFIX = "zt_"
+
+
+def agent_access_block_reason(agent: Agent) -> str | None:
+    """apikey 通道的身份闸：返回阻止该 agent 使用凭据的错误码，可用时返回 None。
+
+    `disabled` 是管理员停用/删除的终态（`docs/my-agent.md` §7）：既有 key 不批量吊销，
+    但认证层一律拒绝。软删（`deleted_at` 非空）走更具体的 `agent.deleted`。
+    **`paused` 不在这里**：暂停只停唤醒，凭据与工具调用照旧。
+    **deleted 优先**：软删会把 `status` 一并落成 `disabled`，两个条件同时命中时
+    错误码必须稳定为 `agent.deleted`（终态更具体），先判 `deleted_at` 保证这一点。
+    """
+    if agent.deleted_at is not None:
+        return "agent.deleted"
+    if agent.status == AgentStatus.DISABLED:
+        return "agent.disabled"
+    return None
+
+
+def _ensure_agent_can_issue_key(agent: Agent) -> None:
+    """签发 apikey 前的同一道闸：停用拒签、软删按 item 141 口径 404 `agent.not_owned`。"""
+    reason = agent_access_block_reason(agent)
+    if reason == "agent.deleted":
+        raise NotFound("agent 不存在", code="agent.not_owned")
+    if reason == "agent.disabled":
+        raise Conflict("agent 已停用，不能签发 apikey", code="agent.disabled")
 
 
 def new_secret(prefix: str = "") -> str:
@@ -218,9 +249,8 @@ class IssuePairingCode:
         agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
-        if agent.deleted_at is not None:
-            # 软删是终态：不能再签发新配对码（旧码在 DeleteAgent 里一并作废）。
-            raise NotFound("agent 不存在", code="agent.not_owned")
+        # 软删/停用统一由这道闸判（deleted → 404 not_owned，disabled → 409）。
+        _ensure_agent_can_issue_key(agent)
         plain = new_secret("pair_")
         code = await self.repo.create_pairing_code(
             principal_id=agent.principal_id,
@@ -262,9 +292,10 @@ class ExchangePairingCode:
         # **已提交**的终态，交错时兑换要么排在删除之前做完（随后被删除吊销），要么
         # 排在删除之后直接 404——不会在吊销之后又新建一把可用 key。
         agent = await self.repo.get_agent_for_update(pairing.agent_id)
-        if agent is None or agent.deleted_at is not None:
-            # 软删是终态：旧码不能复活 agent（DeleteAgent 也会把未兑换码作废）。
+        if agent is None:
+            # 硬删后行已不在；软删/停用由 _ensure_agent_can_issue_key 统一判。
             raise NotFound("agent 不存在", code="agent.not_owned")
+        _ensure_agent_can_issue_key(agent)
         # 原子闸：先查后写在并发下会 TOCTOU（6 路同时兑换全部成功）。
         # `claim_pairing_code` 是 `UPDATE ... WHERE used_at IS NULL RETURNING`，
         # 只有第一个请求能拿到；其余一律按「已使用」拒绝。
@@ -309,9 +340,10 @@ class IssueApiKey:
         # 与删除同一把行锁：删除吊销之后（同一事务内）不能再补一把 key，否则删除
         # 提交后软删 agent 名下会留一把可用的凭据。
         agent = await self.repo.get_agent_for_update(agent_id)
-        if agent is None or agent.deleted_at is not None:
-            # 软删是终态：owner 通道也不能给删掉的 agent 续新 key。
+        if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        # 软删/停用统一由这道闸判（deleted → 404 not_owned，disabled → 409）。
+        _ensure_agent_can_issue_key(agent)
         plain = new_secret(APIKEY_PREFIX)
         api_key = await self.repo.create_api_key(
             principal_id=agent.principal_id,
@@ -348,7 +380,7 @@ class RevokeApiKey:
 
 @dataclass(slots=True)
 class Authenticate:
-    """apikey → 身份。任一环节不满足都返回 None（由调用方决定 401 文案）。"""
+    """apikey → 身份。key 本身无效/过期返回 None；agent 停用/删除抛 401 带明确错误码。"""
 
     repo: IdentityRepositoryPort
     touch: bool = True
@@ -366,10 +398,14 @@ class Authenticate:
         agent = await self.repo.get_agent_by_principal(key.principal_id)
         if principal is None or agent is None:
             return None
-        if agent.deleted_at is not None:
-            # 软删是终态：删除事务里那一把「吊销之后又被并发兑换建出来」的残留 key
-            # 也不能认证。见 DeleteAgent / ExchangePairingCode 的 agent 行锁。
-            return None
+        # 停用/软删是终态：key 本身还有效也要拒绝，错误码带明确原因（删除优先）。
+        # 这里**不再返回 None**——「key 坏了」与「agent 被停了」对调用方是两种
+        # 完全不同的处置（前者换 key，后者重新接入），统一走这一个闸。
+        block = agent_access_block_reason(agent)
+        if block == "agent.deleted":
+            raise Unauthorized("agent 已删除，apikey 不可用", code=block)
+        if block == "agent.disabled":
+            raise Unauthorized("agent 已停用，apikey 不可用", code=block)
         if self.touch:
             await self.repo.touch_api_key(key.id, now)
             await self.repo.commit()
@@ -786,7 +822,11 @@ class UnbindEngine:
         self, *, agent_id: UUID, reason: str = "owner_unbind", now: datetime | None = None
     ) -> tuple[Agent, int]:
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
+        # 锁序约定：先 agent 行、再 apikey 行（与 DeleteAgent / IssueApiKey 一致）。
+        # 反序（先 get_agent + revoke、再 set_agent_engine 去锁 agent）会与 DeleteAgent
+        # 形成 ABBA：解绑持有 apikey 行等 agent，删除持有 agent 行等 apikey →
+        # PostgreSQL `deadlock detected`，被中止的是删除侧的 revoke。
+        agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         revoked = 0

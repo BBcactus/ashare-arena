@@ -123,6 +123,10 @@ class OmsOrder(Base):
         Index("ix_oms_order_account_submitted", "account_id", "submitted_at"),
         Index("ix_oms_order_status_submitted", "status", "submitted_at"),
         Index("ix_oms_order_code", "code"),
+        # 删 agent / 删号清库按 `agent_id` 盘点历史与在途；没有索引时是全表扫，
+        # 而 `DeleteAgent` 正持 agent 行锁，锁持有时间会随历史行数线性恶化
+        # （迁移 `20261293_identity_purge_indexes`）。
+        Index("ix_oms_order_agent_id", "agent_id"),
         # 执行链（§4.2）：matcher 排序索引 + 子单回指触发单
         Index("ix_oms_order_queue_order", "status", "priority", "submitted_at", "id"),
         Index("ix_oms_order_parent_trigger", "parent_trigger_id"),
@@ -508,6 +512,9 @@ class RiskBreaker(Base):
     __table_args__ = (
         UniqueConstraint("account_id", "kind", "day", name="uq_risk_breaker_account_day_kind"),
         Index("ix_risk_breaker_status_day", "status", "day"),
+        # 删 agent / 删号清库按 `agent_id` 删熔断行（`SqlUserPurge` / `DeleteAgent`
+        # 都在持锁事务里）；同 `ix_oms_order_agent_id`，避免锁内全表扫。
+        Index("ix_risk_breaker_agent_id", "agent_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)

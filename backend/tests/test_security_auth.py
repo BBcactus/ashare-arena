@@ -39,7 +39,7 @@ from app.identity.application.agents import (
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.agent_purge.sql_store import SqlAgentPurge
 from app.shared.infra.db import session_scope
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import Conflict, NotFound, Unauthorized
 from app.shared.kernel.jwt import encode_token
 from app.shared.kernel.time import now_utc
 
@@ -1064,32 +1064,151 @@ async def test_delete_vs_exchange_race_never_leaves_usable_key(
 
 
 @module_loop
-async def test_soft_deleted_agent_rejects_issue_paths_and_authentication(seed: Seed) -> None:
-    """软删是终态：owner 发 key / 签配对码都 404，幂等删除后再也认证不了旧 key。"""
+async def test_terminal_agents_reject_credentials_and_issuance(seed: Seed) -> None:
+    """终态口径（与 #344 的 `agent_access_block_reason` 合并形态一致）：
+
+    - 软删（`deleted_at` + `status=disabled` 同时置位）：`Authenticate` 抛 401 `agent.deleted`
+      ——**deleted 优先**，同时命中时错误码必须稳定，不能飘成 `agent.disabled`；
+    - 仅停用（`status=disabled`、`deleted_at` 为空）：`Authenticate` 抛 401 `agent.disabled`；
+    - 签发路径统一走 `_ensure_agent_can_issue_key`：软删 404 `agent.not_owned`、
+      停用 409 `agent.disabled`（owner 发 key、签配对码、配对码兑换三处同一口径）；
+    - `paused` 不在闸内：暂停只停唤醒，key 照常可用。
+    """
     tag = f"{PREFIX}terminal-{uuid.uuid4().hex[:10]}"
     agent_id, principal_id = await _new_owned_agent(
         owner_user_id=seed.a.user_id, name=tag, with_history=False
+    )
+    paused_id, paused_principal = await _new_owned_agent(
+        owner_user_id=seed.a.user_id, name=f"{tag}-p", with_history=False
     )
     try:
         async with session_scope() as session:
             old_plain, _old_key = await IssueApiKey(SqlIdentityRepository(session)).execute(
                 agent_id=agent_id
             )
-        # 模拟「删除已经提交」的终态（软删）；删除链路本身上面那条用例覆盖。
+        # 暂停只停唤醒：同一把 key 照常认证（对照 paused 不在闸内）。
+        async with session_scope() as session:
+            await SqlIdentityRepository(session).set_agent_status(paused_id, "paused")
+            await session.commit()
+        async with session_scope() as session:
+            paused_plain, _ = await IssueApiKey(SqlIdentityRepository(session)).execute(
+                agent_id=paused_id
+            )
+        async with session_scope() as session:
+            identity = await Authenticate(SqlIdentityRepository(session)).execute(paused_plain)
+            assert identity is not None and str(identity.agent.id) == str(paused_id)
+
+        # 仅停用（deleted_at 为空）：401 agent.disabled，签发 409。
+        async with session_scope() as session:
+            await SqlIdentityRepository(session).set_agent_status(agent_id, "disabled")
+            await session.commit()
+        async with session_scope() as session:
+            with pytest.raises(Unauthorized) as disabled_auth:
+                await Authenticate(SqlIdentityRepository(session)).execute(old_plain)
+            assert disabled_auth.value.code == "agent.disabled"
+        async with session_scope() as session:
+            with pytest.raises(Conflict) as disabled_issue:
+                await IssueApiKey(SqlIdentityRepository(session)).execute(agent_id=agent_id)
+            assert disabled_issue.value.code == "agent.disabled"
+        async with session_scope() as session:
+            with pytest.raises(Conflict) as disabled_pairing:
+                await IssuePairingCode(SqlIdentityRepository(session)).execute(
+                    agent_id=agent_id
+                )
+            assert disabled_pairing.value.code == "agent.disabled"
+
+        # 软删（status 也是 disabled）：deleted 优先，认证 401 agent.deleted、签发 404。
+        async with session_scope() as session:
+            await SqlIdentityRepository(session).mark_agent_deleted(agent_id, now_utc())
+            await session.commit()
+        async with session_scope() as session:
+            with pytest.raises(Unauthorized) as deleted_auth:
+                await Authenticate(SqlIdentityRepository(session)).execute(old_plain)
+            assert deleted_auth.value.code == "agent.deleted"
+        async with session_scope() as session:
+            with pytest.raises(NotFound) as deleted_issue:
+                await IssueApiKey(SqlIdentityRepository(session)).execute(agent_id=agent_id)
+            assert deleted_issue.value.code == "agent.not_owned"
+        async with session_scope() as session:
+            with pytest.raises(NotFound) as deleted_pairing:
+                await IssuePairingCode(SqlIdentityRepository(session)).execute(
+                    agent_id=agent_id
+                )
+            assert deleted_pairing.value.code == "agent.not_owned"
+    finally:
+        await _drop_test_agent(agent_id, principal_id)
+        await _drop_test_agent(paused_id, paused_principal)
+
+
+# ------------------------------------------------------- HTTP 入口的软删守卫
+
+
+@module_loop
+async def test_http_guard_rejects_soft_deleted_agent_key_and_issuance(
+    api_client: AsyncClient, seed: Seed, monkeypatch
+) -> None:
+    """真实 app + 真库：软删守卫在 HTTP 入口也必须独立咬住。
+
+    覆盖两个入口、三条断言，且对「去掉 `deleted_at` 判断」变异敏感：
+
+    1. `GET /agent/me`（Authenticate）：软删后残留 active key 必须 401 `agent.deleted`；
+    2. 同上，但 agent 只置 `deleted_at`、`status` 仍 `active`——证明拦住它的是 deleted
+       判断本身，不是 `status=disabled` 兜底；
+    3. `POST /agents/{id}/apikeys`（IssueApiKey，owner 通道）：软删后 404
+       `agent.not_owned`，且不新增 key 行。
+    """
+    _disable_dev_fallback(monkeypatch)
+    owner_key = "y" * 32
+    monkeypatch.setattr(settings, "zt_owner_key", owner_key)
+    tag = f"{PREFIX}http-guard-{uuid.uuid4().hex[:10]}"
+    agent_id, principal_id = await _new_owned_agent(
+        owner_user_id=seed.a.user_id, name=tag, with_history=False
+    )
+    try:
+        async with session_scope() as session:
+            plain, _key = await IssueApiKey(SqlIdentityRepository(session)).execute(
+                agent_id=agent_id
+            )
+        # ① 删除提交后的自然终态（deleted_at + status=disabled），残留 active key 仍在。
         async with session_scope() as session:
             await SqlIdentityRepository(session).mark_agent_deleted(agent_id, now_utc())
             await session.commit()
 
+        me = await api_client.get(
+            "/api/v1/agent/me", headers={"Authorization": f"Bearer {plain}"}
+        )
+        assert me.status_code == 401, me.text
+        assert me.json()["data"]["code"] == "agent.deleted", me.text
+
+        # ② deleted-only：status 改回 active，只有 deleted_at 挡路。
         async with session_scope() as session:
-            assert await Authenticate(SqlIdentityRepository(session)).execute(old_plain) is None
+            await session.execute(
+                text("UPDATE agent SET status = 'active' WHERE id = :aid"),
+                {"aid": agent_id},
+            )
+            await session.commit()
+        me_deleted_only = await api_client.get(
+            "/api/v1/agent/me", headers={"Authorization": f"Bearer {plain}"}
+        )
+        assert me_deleted_only.status_code == 401, me_deleted_only.text
+        assert me_deleted_only.json()["data"]["code"] == "agent.deleted", me_deleted_only.text
+
+        # ③ owner 签发入口同样拒绝；不能给软删 agent 续新 key。
+        issued = await api_client.post(
+            f"/api/v1/agents/{agent_id}/apikeys",
+            headers={"X-ZT-Key": owner_key},
+            json={"name": "residual"},
+        )
+        assert issued.status_code == 404, issued.text
+        assert issued.json()["data"]["code"] == "agent.not_owned", issued.text
         async with session_scope() as session:
-            with pytest.raises(NotFound):
-                await IssueApiKey(SqlIdentityRepository(session)).execute(agent_id=agent_id)
-        async with session_scope() as session:
-            with pytest.raises(NotFound):
-                await IssuePairingCode(SqlIdentityRepository(session)).execute(
-                    agent_id=agent_id
+            key_count = (
+                await session.execute(
+                    text("SELECT count(*) FROM apikey WHERE principal_id = :pid"),
+                    {"pid": principal_id},
                 )
+            ).scalar_one()
+        assert key_count == 1, f"软删后仍签发了新 key：{key_count}"
     finally:
         await _drop_test_agent(agent_id, principal_id)
 
