@@ -22,7 +22,6 @@ import {
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Switch } from "@/components/ui/switch";
@@ -213,8 +212,7 @@ export function AgentChannelBindings({
                       />
                     </TableCell>
                     <TableCell className="text-right">
-                      <TooltipProvider delayDuration={200}>
-                        <Tooltip>
+                      <Tooltip>
                           <TooltipTrigger asChild>
                             <Button
                               variant="ghost"
@@ -228,7 +226,6 @@ export function AgentChannelBindings({
                           </TooltipTrigger>
                           <TooltipContent>解绑</TooltipContent>
                         </Tooltip>
-                      </TooltipProvider>
                     </TableCell>
                   </TableRow>
                 ))}

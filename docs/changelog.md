@@ -11,6 +11,30 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：`/chat/stream` 位置传参修回 keyword-only + SSE 回归用例（P1 可用性，2026-12-15）
+
+- **范围**：`backend/app/agent/api/routes.py` 一行（`stream_chat_messages` 的 SSE 生成器里 `list_chat_messages` 的 `agent_id` 改关键字传参）；新增 `backend/tests/test_chat_stream_route_db.py`；文档本段。不改接口契约、不动表结构、不加迁移。
+- **根因（P1：聊天流式通道整条不可用）**：`SqlAgentRepository.list_chat_messages` 与 `AgentRepositoryPort` 同名端口都是 keyword-only（`*, agent_id, after_id, before_id, limit`），SSE 路由却按位置传 `agent_id`。`TypeError` 在 `StreamingResponse` 已发 200 响应头之后、生成器首次取数时抛出——真实 uvicorn 上 `/api/v1/chat/stream` 直接断流。base `4f3d936c` 同样存在。
+- **为什么既有门禁没拦住**：出错的调用在 `async def generator()`（无参数注解）内部，mypy 默认跳过无注解函数体（`annotation-unchecked`）；ruff 也不做签名匹配。用 `mypy --check-untyped-defs` 对 `app`（583 文件）/ `scripts`（54 文件）/ `tests`（486 文件）全量扫「Too many positional arguments」：修复前**恰好 1 处**（就是本 bug，`routes.py:1064`），修复后 **0 处**。同文件另一条 SSE（`/turns/{batch_id}/stream`）本就是关键字传参，未受影响。
+- **回归（先红后绿）**：`tests/test_chat_stream_route_db.py` 用 TestClient 打真实 app：用户 JWT + `X-Arena-Agent` 选 agent，先落一条 `chat_message`，再读 `/api/v1/chat/stream`。修复前读第一行即 `TypeError: SqlAgentRepository.list_chat_messages() takes 1 positional argument but 2 positional arguments (and 2 keyword-only arguments) were given`（`routes.py:1064` 实测栈）；修复后 200 + `text/event-stream` + 收到 `event: messages` 且 data 含该条正文。测试把 `app.shared.infra.db` 的全局 engine 临时换成 `NullPool`（用例结束恢复原 engine），避开 TestClient 线程 loop 与全量套件 session loop 的连接池串用；CI 空库时随现有 fixture 机制 skip。
+- **验证**（一次性库 `ashare_arena_chatkw_8788002d1ecb`：`alembic upgrade head` → `20261292_order_replaced_by` / 127 表，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量）：全量 `pytest -q -p no:randomly` → **7295 passed / 71 skipped / 0 failed（674.98s，exit 0）**；`ruff check app tests` → All checks passed；`mypy app` → **534 errors / 119 files**，与修复前基线逐条归一化 diff **新增 0 / 消失 0**（`--check-untyped-defs` 全仓扫描 1 处位置参数错误 → 0）；`scripts/check_docs.py` → 0 error / 0 warning；`check-layering.py` → 0 新增 / 4 存量；`check-migration.py` → 141 个迁移、0 新增 / 1 存量、单头；`alembic check` → No new upgrade operations detected。跑完 `DROP DATABASE … WITH (FORCE)`。
+- **剩余**：只修这一处参数传法；未对全仓 SSE 生成器补类型注解（mypy 默认仍跳过无注解函数体，`--check-untyped-defs` 全量另有约 3 条历史告警，是否入 CI 留给后续片决定）。
+### ✅ 已落地：W8 收尾优化与全站验收（I18/I27/I37/I38/I39/I40/I44/I45/I48，2026-12-15）
+
+- **范围**：基线 `origin/develop` `6ca65f04`（含 PR #351/W7b），本包只动前端与文档：`components/layout/{global-search,index-ticker-content}.tsx`、`main.tsx`、`pages/{AuctionPage,ContestDetailPage}.tsx`、`pages/admin/{AdminAuditPage,AdminContextTab,AdminEventsPage,AdminNotificationsPage,AdminPromptTab}.tsx`、`components/admin/agent-prompt-sessions.tsx` 及 TooltipProvider 去掉的 9 处；`docs/{glossary,changelog}.md`、`docs/standards/ui-components.md`。不改后端/API/数据源/交易语义，不新增依赖，不删测试，不改 baseline。
+- **I18 全局搜索无障碍**：输入按 combobox 关联 listbox 与 `aria-activedescendant`，结果采用 `option`（`aria-posinset/setsize/selected`，标签含名称、代码、价格、涨跌与「选项 N/M」），用 `aria-live` 报「正在搜索 / 没有匹配 / N 个结果，当前第 X 个」；Arrow 从当前高亮的钳制值移动，结果变短不会跳空；`isFetching && !fact` 才显示骨架，旧结果不会闪成加载态。展开宽度保持 `min(260px,55vw)`，在行情页顶栏实测 260px，marquee 被压缩而非覆盖。
+- **I27 竞价手机分页**：375 下在原有移动 tabbar 之上固定分页条（上下页 / 20·50·100 / 第 x/y 页），不改 pageSize 与 query 合同；内容末尾留静态 `h-16 sm:hidden` 间距，最后一张卡不被吸底条遮挡。
+- **I38 筛选复位文案**：6 处 `重置` 改 `清除筛选`（Admin 审计、事件、通知、上下文、提示词与本机 prompt sessions）；新建 agent 表单的「重置」按表单语义保留，资讯题材的「清除」不同动作保留。术语进 `docs/glossary.md` 十一、界面交互。
+- **I39 首载/局部刷新**：赛事详情与赛事排行榜两处 `Skeleton h-64` 改为接近最终形状（标题短条 + 赛事块 + 6×行高）；已有通知/拒绝列表的首载 TableSkeleton、Me 的「—」未动。旧数据场景仍由页面 `isLoading` 只在无数据时成立、Admin 已有 `UpdatingNotice` 保留旧表；本轮不新增常驻全局 spinner，避免轮询常亮。
+- **I40 Tooltip 收敛到 200ms**：根 `main.tsx` 一处 `TooltipProvider delayDuration={200}`，删除 AdminLayout（300ms）与页面/组件里 9 处嵌套 Provider；两套榜单保留同值 Provider 供 SSR/独立测试，注释写明测试约束。
+- **I45 只修实测 16px**：跑马灯指数按钮原 `text-xs` 无纵向 padding、可点高 16px；加 `min-h-6 items-baseline px-1 py-1` 后实测 24px。PageHeader 返回 32、分页箭头 28、移动 tab 与竞价按钮 32+ 均未机械放大。
+- **I48 UUID 可读**：Admin 事件 Agent UUID 过滤输入由 `w-24` 加宽到 `w-80` + `font-mono text-xs tabular-nums` + `title`；在 1440 填满 36 位后 `scrollWidth == clientWidth == 294`，桌面无裁切；不包括 Admin 手机化。
+- **I37 只登记、需 owner 决策**：A `/market/indexes/:key`（`MarketIndexDetailPage`）有站内入站与分钟/K 图，`/market/indexes/sh000001` 实测可用；B `/market/index/:key`（`IndexDetailPage`）`/market/index/sh` 可用（250 日 K + 区间统计），但 `/market/index/sh000001` 显示「未知指数：sh000001」。B 除 `App.tsx` 路由外无站内入口：`index-bar.tsx` 的 `IndexBar` 全仓无 import，唯一会链入它的 B 同页链接仍指 B。**未删路由、未合并页面/数据源、未加入口**，可选方案与真实使用情况见 PR，交 owner。
+- **I44 不可复现**：当前 `/market/indexes` 首屏只有页头、行情导航、会话状态与指数列表，无审计所称说明长段；不改。**I10 也不可复现**：6 张合成指数卡 + 全收益长名在 425/375 实测 `documentElement.scrollWidth == clientWidth`（425→410、375→360），真实生产文案未覆盖；不为凑证据改产品。
+- **测试**：`npm test` **571 passed / 0 failed**；未新增删除测试，未改 baseline。
+- **浏览器（ego-browser 独立 TaskSpace，mock 18810 + dist 18811，未连真实后端/账号）**：用户端 1440×900 抽 `/market`、`/market/indexes`、`/market/indexes/sh000001`、`/chat`、`/me`、`/watchlist`、`/arena`、`/me/accounts`、账户详情、`/records`、`/notifications`、`/calendar`、`/me/agents`；用户端 375×812 抽同域行情/对话/我的与详情，页宽无横溢；Admin 1440×900 抽 `/admin`、agents、accounts、leaderboard、config、risk、events、notifications、audit、contests（补合成 presets/account-rule-options 后渲染），桌面不横向溢出。I18 键盘与 ARIA、I27 底部最后一张、I48 满 UUID 均逐项取 DOM/截图；证据在本分支外 `evidence/`。
+- **未测 / 剩余风险**：真实生产登录页、真实账号数据、读屏软件与键盘全站走查未做（不拉真实账号/不连生产）；Admin 手机化按任务不做；W1 同 query key 的后台刷新失败 stale 分支复核受全局关闭 `refetchOnWindowFocus` 限制，未单独触发，沿用 W1 既有验证；W2 只在 `documentElement.classList.add("dark")` 的隔离态测了 token，1440 正文 19.06、muted 7.76，通过，但产品没有主题切换入口，非本轮新增；I35 未知路由兜底仍为已登记缺口。
+
 ### ✅ 已落地：口令重置 = 全部凭据轮换 + SSE 长连接复查（评审 P1/P2，2026-12-15）
 
 - **P1 已建立的 SSE 长连接复查身份**：`/chat/stream`、`/agent/events/stream`、`/turns/{batch_id}/events` 三条流在循环顶部每 **30s**（`SSE_AUTH_RECHECK_SECONDS`，`identity/api/deps.py`，代码注释写清取舍）回库比对连接建立时的 `auth_user_id` / `auth_token_version` 快照；版本落后或账号停用/删除立即推 `event: auth_revoked`（`data: {"reason": "token_version"}`）并关闭，先复查再查询，撤销后不推新内容、不补发历史。30s 远小于常见反代 60s 空闲超时，各端点心跳（7.5–15s）保持原节奏，不因复查断空闲连接。
@@ -47,7 +71,6 @@ code_anchor: []
 - **本机门禁**：`npm run typecheck` exit 0；`npm run lint` exit 0（存量 10、新增 0）；`npm run build` exit 0（仅 chunk-size 警告）；`check-frontend.sh` exit 0「前端门禁：全绿」；`check-wire-names.py` exit 0（39 调用点、新增 0）；`python scripts/check_docs.py` 0 error / 0 warning；`check_changelog_monotonic` exit 0；`git diff --check` exit 0。`lint:card-spacing` exit 1（10 violations），与本包基线相同；其中 `live-breakout-tab.tsx:54,63` 已用 `git show origin/develop:` 对拍为存量，未改 baseline、未降断言。
 - **浏览器验收**（ego-browser，独立 TaskSpace「W6 mock verification」，端口 4310 只服务本分支 `frontend/dist`，所有 `/api/v1/*` 由合成 fixtures 实现，未连真实后端/账号/数据）：`/watchlist` 1440×900 与 375×812（ask/live、个股链接、证据展开、键盘 Enter、返回/刷新）；`/market/stocks` 1440/375（导航溢出与渐隐、无页面横溢）；`/market/candidates` 1440/375（默认最新提示、历史日期、清空）；`/market/news` 1440/375（错误态、资讯优先）；`/chat` 1440/375（群规则可见、点开群管理）；另测 `/notifications?kind=risk_alert`、`/me/accounts?tab=cross` 的直接访问/刷新/返回，`/market/stock/600519` 移动端与资料请求失败态（友好文案、无原始错误）。截图与测量在仓库外 `C:\Users\Administrator\AppData\Local\Temp\arena-rollout-w6-b37c3941c5814eb99a0da269f430c4fd\evidence`（`01`–`23`）。
 - **未测 / 剩余风险**：未连真实账户与真实后端，未做读屏软件/真机；Rejections 只做了 URL 解析单测、未单独跑浏览器；`/market/news` 错误态在手机未单独截图；有旧数据时的部分失败仅覆盖自选报价与详情资料，未逐页构造陈旧缓存；Admin 未改未测（按要求）。
-
 
 ### ✅ 已落地：重复 agent 名创建/改名 409 + P3 文档/计数修正（K6，2026-12-15）
 
