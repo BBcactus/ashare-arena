@@ -2,7 +2,7 @@
 # 分支名校验：只允许「说得清做了什么」的名字。
 #
 # 规则来源：CONTRIBUTING.md「分支与 commit 规范」——从 develop 切
-# `feature/<slug>` / `fix/<slug>`；本仓库并行开发用 `<GitHub 用户名>/<slug>`
+# `feature/<slug>` / `fix/<slug>` / `hotfix/<slug>`；本仓库并行开发用 `<GitHub 用户名>/<slug>`
 # （如 `BBcactus/arena-skill-skeleton`）。`main` / `develop` 是长分支。
 #
 # 为什么要有这个：分支名是 PR 列表里唯一稳定的人类可读标识；`test` / `tmp` /
@@ -23,7 +23,7 @@ if [ "$name" = "HEAD" ]; then
 fi
 
 long_branch='^(main|develop)$'
-prefixed='^(feature|fix|chore|docs|refactor|test|BBcactus)/[a-z0-9][a-z0-9._-]*$'
+prefixed='^(feature|fix|hotfix|chore|docs|refactor|test|BBcactus)/[a-z0-9][a-z0-9._-]*$'
 
 if [[ "$name" =~ $long_branch ]]; then
   echo "✓ $name（长分支）"
@@ -44,7 +44,7 @@ cat >&2 <<EOF
 ✗ 分支名不合法：$name
   合法形式：
     main | develop
-    feature/<slug> | fix/<slug> | chore/<slug> | docs/<slug> | refactor/<slug> | test/<slug>
+    feature/<slug> | fix/<slug> | hotfix/<slug> | chore/<slug> | docs/<slug> | refactor/<slug> | test/<slug>
     <你的 GitHub 用户名>/<slug>   （本仓库并行开发约定，如 BBcactus/item-196）
   slug 只能是小写字母、数字、点、下划线、连字符，且首字符是字母或数字。
 EOF

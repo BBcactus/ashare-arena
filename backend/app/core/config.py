@@ -1,6 +1,7 @@
 """应用配置：统一从环境变量 / .env 读取。"""
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 from typing import Literal
 from uuid import UUID
@@ -108,8 +109,36 @@ class Settings(BaseSettings):
     # 采集 / 缓存
     raw_store_dir: str = "data/raw"
     raw_store_enabled: bool = True
-    # 房间附件（本地盘；`{attachment_dir}/{room_id}/{uuid}{ext}`）
+    # 房间附件（本地盘；`{attachment_dir}/{namespace}/{room_id}/{uuid}{ext}`）
     attachment_dir: str = "var/attachments"
+    # 附件目录的环境命名空间（子目录名）：留空 = 取当前库名（`DATABASE_URL` 末段）。
+    # 共享 `ATTACHMENT_DIR` 时，清理任务只扫自己的 namespace，不会用本库的引用集合
+    # 删掉别的环境（dev/测试/生产）的文件；显式值会做 `[A-Za-z0-9_.-]` 白名单清洗。
+    attachment_dir_namespace: str = ""
+    # 全局请求体上限（字节，ASGI 中间件在解析 body 之前生效；<=0 关闭）。
+    # 最大合法请求是「单个 10MiB 附件」：multipart 的 boundary/头部只有几百字节，
+    # 12MiB 给正常上传留约 2MiB 余量，同时把匿名请求能触发的解析/落临时盘成本封顶。
+    # **反向代理（nginx `client_max_body_size`）必须严格大于这个值**：nginx 的 m 是
+    # 1024²，`12m` 恰好等于 12MiB，会让应用层的 JSON 413 被边缘 HTML 413 遮蔽；
+    # 部署样例用 `13m`，见 docs/deployment.md。
+    max_request_body_bytes: int = 12 * 1024 * 1024
+    # 单请求体读取的成本上限（与字节上限同时生效）：
+    # - `Transfer-Encoding: chunked` 直接 411（协议层拒绝，否则不读 body 的路由绕得过
+    #   帧数闸门；浏览器/SDK 上传都带 Content-Length）；
+    # - 帧数上限留空 = 按字节上限推导 `max(4096, bytes // 1024)`（默认 12288，只拦
+    #   病理级小帧，8KiB 分块的 10MiB 上传 1280 帧不会被误杀）；0 = 关闭帧闸门；
+    # - 墙钟预算是下限，声明长度时按 `max(下限, 字节 / 最低速率)` 放大：
+    #   默认 64KiB/s → 10MiB 约 160s，慢网不会被 30s 误杀；slow-drip 超时 408。
+    max_request_body_frames: int | None = None
+    max_request_body_seconds: float = 30.0
+    max_request_body_min_rate_bytes_per_second: int = 65536
+    # 孤儿附件清理：上传后超过 N 小时仍未挂到消息的落盘文件。
+    # `ATTACHMENT_ORPHAN_CLEANUP_DRY_RUN` 默认 true：只统计并写审计，不删文件；
+    # 首次部署把计数交给 owner 看过再关（与 agent 上下文清理同一口径）。
+    # 单批条数：每批取锁/复查/删除/提交，避免一次锁上万个 key 把共享内存打爆。
+    attachment_orphan_retention_hours: int = 24
+    attachment_orphan_cleanup_dry_run: bool = True
+    attachment_orphan_cleanup_batch_size: int = 200
     # agent 产出的大正文（>256KB；`{output_dir}/{agent_id}/{output_id}/content.md`）
     output_dir: str = "data/outputs"
     http_timeout: float = 10.0
@@ -475,6 +504,17 @@ class Settings(BaseSettings):
         """`auth_throttle` 的 IP HMAC 密钥：专用值优先，留空用 JWT secret。"""
         return self.auth_throttle_ip_hash_secret or self.user_jwt_secret
 
+    @field_validator("max_request_body_frames", mode="before")
+    @classmethod
+    def _blank_frames_as_none(cls, value: object) -> object:
+        """`.env` 的 `MAX_REQUEST_BODY_FRAMES=`（留空）按「推导」处理，不是 int 校验错误。
+
+        `.env.example` 就是这个写法；空串直接交给 pydantic 会启动失败（复评 P3-4）。
+        """
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator(
         "dev_anonymous_fallback",
         "allow_insecure_dev_defaults",
@@ -513,6 +553,55 @@ class Settings(BaseSettings):
     def _strip_owner_key(cls, value: str) -> str:
         """空白串等于没配：否则 `X-ZT-Key: ' '` 可能被当成合法 key。"""
         return (value or "").strip()
+
+
+#: 单个请求体读多久算「配置无效」：超过它说明最低速率已经低到等价关闭墙钟。
+MAX_REQUEST_BODY_BUDGET_SECONDS = 900.0
+
+
+def validate_request_body_settings(settings_obj: Settings) -> None:
+    """请求体成本闸门的配置自检：配错就拒绝启动，dev 也不例外。
+
+    两条边都不能静默降级：
+    - `MIN_RATE <= 0` / `SECONDS <= 0` / `SECONDS` 非有限数（nan/inf）：预算退化成
+      固定值或直接关闭墙钟；
+    - `MIN_RATE` 过小（12MiB 要读超过 900s）或过大（大于字节上限，读满上限只需
+      不到 1 秒，最低速率实际不生效）——两头都让「按长度给慢网留时间」失效。
+    `SECONDS` 可自由调大（例如 300s）；只要 `MIN_RATE` 仍 ≤ 字节上限即可，此时
+    预算取 `max(SECONDS, 字节/MIN_RATE)`。
+    `MAX_REQUEST_BODY_BYTES <= 0` 表示整层关闭：仍校验 `SECONDS`/`MIN_RATE` 的
+    基本合法性（不能是 nan/<=0，免得关层期间配错、重开时静默失效），但不再校验
+    与字节上限相关的上下界（整层已不工作）。
+    """
+    seconds = settings_obj.max_request_body_seconds
+    rate = settings_obj.max_request_body_min_rate_bytes_per_second
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise RuntimeError(
+            "MAX_REQUEST_BODY_SECONDS 必须是 > 0 的有限数"
+            f"（当前 {seconds!r}）：<=0/nan/inf 会关闭或架空请求体墙钟"
+        )
+    if rate <= 0:
+        raise RuntimeError(
+            "MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND 必须 > 0"
+            f"（当前 {rate}）：<=0 会让请求体墙钟预算退化成固定 "
+            "MAX_REQUEST_BODY_SECONDS 秒，大文件正常上传会被 408 误杀"
+        )
+    if settings_obj.max_request_body_bytes <= 0:
+        return
+    full_budget = settings_obj.max_request_body_bytes / rate
+    if full_budget > MAX_REQUEST_BODY_BUDGET_SECONDS:
+        raise RuntimeError(
+            "MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND 过小"
+            f"（当前 {rate}）：读满 {settings_obj.max_request_body_bytes} 字节需要 "
+            f"{full_budget:.0f}s，超过 {MAX_REQUEST_BODY_BUDGET_SECONDS:g}s 上限，"
+            "等价关闭请求体墙钟"
+        )
+    if rate > settings_obj.max_request_body_bytes:
+        raise RuntimeError(
+            "MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND 过大"
+            f"（当前 {rate} > {settings_obj.max_request_body_bytes} = "
+            "MAX_REQUEST_BODY_BYTES）：读满字节上限不到 1 秒，最低速率实际不生效"
+        )
 
 
 @lru_cache
