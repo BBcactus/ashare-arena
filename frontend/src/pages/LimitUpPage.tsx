@@ -1,5 +1,6 @@
 import { DataTable } from "@/components/ui/data-table";
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import {
   EmptyState,
   ErrorState,
@@ -298,6 +299,7 @@ export function LimitUpPage() {
         back={{ to: "/market" }}
         badges={isFinal ? <Badge variant="secondary">已定格</Badge> : null}
       />
+      <MarketNav />
       <Card>
         <CardHeaderRow>
           <div className="min-w-0 space-y-2">
