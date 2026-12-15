@@ -22,11 +22,11 @@ code_anchor: []
 
 ### ✅ 已落地：房间 id 规范形态与授权错误 detail 收紧（P3，2026-12-15）
 
-- **范围**：`shared/events/domain/authorization.py`（`_parse_room_id` 只收规范十进制、错误 detail 只回 `reason`）；`tests/test_event_delivery_authorization_db.py`（矩阵扩到 29 条，subject 侧非法断言 `room_subject_invalid`，payload 侧断言 `room_subject_mismatch`，新增 canonical 正例）；docs 契约同步。
+- **范围**：`shared/events/domain/authorization.py`（`_parse_room_id` 只收规范十进制、错误 detail 只回 `reason`）；`tests/test_event_delivery_authorization_db.py`（矩阵扩到 30 条，subject 侧非法断言 `room_subject_invalid`，payload 侧断言 `room_subject_mismatch`，新增 canonical 正例）；docs 契约同步。
 - **别名取舍（选拒绝，不做归一）**：`"0007"` / `"+7"` 这类别名虽然能解析成 7，但 `GET /events` 的 SQL 按 `subject_id` **原文**过滤，放行会变成「写入成功、自己也不可见」的孤儿事件。现在解析阶段只接受 `str(int)` 的规范形态，别名直接 403；避免改写 `subject_id` 需要跨层回填。规范 `str(room.id)` 写入后仍能按原文查回，新增 `test_canonical_room_id_is_visible_to_author` 正例。
 - **错误 detail 不回显输入**：`room_subject_invalid` / `room_subject_mismatch` 只回固定文案与 `detail.reason`，不再带 `subject_id` / `payload.room_id` 原文——5000 位数字串不会把响应体撑大，也不能被用来探测解析细节。
-- **用例与变异**：文件 **51 passed**；subject 侧非法矩阵必须命中 `room_subject_invalid`，payload 侧命中 `room_subject_mismatch`，只断言 403 不再算过。变异一（删掉 subject 校验，只保留 payload 侧）→ **14 failed / 15 passed**；变异二（payload 未写 `room_id` 时提前返回、跳过 subject 校验）→ **8 failed / 21 passed**；还原 → 29 条矩阵全绿。
-- **门禁**：PENDING。
+- **用例与变异**：文件 **52 passed**；subject 侧非法矩阵必须命中 `room_subject_invalid`，payload 侧命中 `room_subject_mismatch`，只断言 403 不再算过。变异一（删掉 subject 校验，只保留 payload 侧）→ **15 failed / 37 passed**；变异二（payload 未写 `room_id` 时提前返回、跳过 subject 校验）→ **8 failed / 44 passed**；还原 → 30 条矩阵全绿。
+- **门禁**（合入最新 `origin/develop` `a9e30747` 后测；一次性库 `ashare_arena_fixdeliv8_4f832d23`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量）：全量 `pytest -q` **7392 passed / 71 skipped / 0 failed（534.09s，exit 0）**；授权/分页相关 7 个测试文件 **107 passed**；`ruff check app tests` 0；`mypy app` **534 errors / 119 files**，与 `a9e30747` 基线一致（后端相对基线无改动，新增 0 / 修复 0）；`check_docs.py` 0 error / 0 warning；`check-layering.py` **0 新增 / 4 存量**；`check-migration.py` **142 个迁移 / 0 新增 / 1 存量 + 单头**；`alembic check` 无漂移；`check_changelog_monotonic` 606 → 611 段（新增 5 段，旧段一段不少）；`check_listener_version_bump --base origin/develop` 未改 listener 包。跑完 `DROP DATABASE … WITH (FORCE)`。
 
 ### ✅ 已落地：房间 id int64 边界与解析保护——非法输入不再冒泡 500（P2，2026-12-15）
 
