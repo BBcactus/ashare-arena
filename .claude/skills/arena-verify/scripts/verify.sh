@@ -77,7 +77,7 @@ if [ "$MODE" = "all" ]; then
   BACKEND=1; MIGRATION=1; FRONTEND=1; DOCS=1
 else
   BACKEND=0; MIGRATION=0; FRONTEND=0; DOCS=0
-  has '^backend/(app|tests|alembic)/|^backend/pyproject\.toml|^backend/alembic\.ini' && BACKEND=1
+  has '^backend/(app|tests|alembic)/|^backend/pyproject\.toml|^backend/uv\.lock|^backend/\.python-version|^backend/alembic\.ini' && BACKEND=1
   has '^backend/alembic/' && MIGRATION=1
   has '^frontend/' && FRONTEND=1
   has '^docs/|^scripts/|\.md$|^CLAUDE\.md$' && DOCS=1
@@ -103,6 +103,13 @@ if [ "$BACKEND" = "1" ]; then
     echo "▶ 跳过 listener 版本门禁（--all 没有 diff 基线）"
   else
     run backend "$PY" -m scripts.check_listener_version_bump --base "$BASE_REF"
+  fi
+
+  # 后端依赖锁定在 backend/uv.lock（docs/testing.md §六点五）：装了 uv 就校验 lock 与 pyproject 一致。
+  if command -v uv >/dev/null 2>&1; then
+    run backend uv lock --check
+  else
+    echo "▶ 跳过 uv lock --check（未安装 uv）"
   fi
 
   run backend "$PY" -m ruff check app tests

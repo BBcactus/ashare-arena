@@ -9,7 +9,7 @@
 
 | 命中路径 | 跑 |
 |---|---|
-| `backend/app/` `backend/tests/` `backend/pyproject.toml` `backend/alembic.ini` | 后端（ruff + pytest） |
+| `backend/app/` `backend/tests/` `backend/pyproject.toml` `backend/uv.lock` `backend/.python-version` `backend/alembic.ini` | 后端（ruff + pytest） |
 | `backend/alembic/` | 后端 + 迁移（upgrade head + 单头 + roundtrip） |
 | `frontend/` | 前端（tsc + lint + build） |
 | `docs/` `*.md` | 文档（check_docs + check_holidays） |
@@ -19,7 +19,9 @@
 ## 后端 job（working-directory: backend）
 
 ```bash
-pip install -e ".[dev]"
+uv lock --check                 # lock 与 pyproject 一致（CI 钉死 uv 0.13.13）
+uv sync --frozen                # 按 uv.lock 装齐运行期 + dev 组（生成 backend/.venv）
+# CI 随后把 backend/.venv/bin 加进 PATH；本地等价于激活 .venv
 ruff check app tests            # 先跑 lint，失败最快
 python -m scripts.check_listener_version_bump --base origin/develop  # 改了 listener 包必须 bump（含注释与资源）
 alembic upgrade head
@@ -54,6 +56,8 @@ npm run build     # tsc -b && vite build
 
 ```bash
 cd backend
+uv lock --check
+uv sync --frozen
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m ruff check app tests
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m ruff check scripts   # CI 不覆盖，本地验收也要 0
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m scripts.check_listener_version_bump

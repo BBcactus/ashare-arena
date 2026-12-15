@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,23 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：后端依赖锁定——uv lock + `backend/uv.lock`，开发/CI/部署统一 `uv sync --frozen`（item 154，2026-12-16 报）
+
+- **背景**：后端此前只有 `backend/pyproject.toml` 的版本区间、没有 lockfile，每次安装的解析结果随日期漂移，`pip-audit` 0 漏洞只是当次快照、不可复现（前端已在 #349/#355 锁定依赖与 Node 版本，本片只管后端）。
+- **改法**：
+  - 生成 `backend/uv.lock`（**uv 0.13.13**，`revision = 5`，解析 72 个包 = 根项目 editable + 71 个第三方，含各平台 wheel/sdist 的 sha256）；`uv lock --check` 退出 0，重复 `uv lock` 产物 sha256 稳定（`fa6e099940e394ce2baa43843207a662872834f65b3c908f06a6429933c8b45c`）。
+  - `backend/pyproject.toml`：`[project.optional-dependencies].dev` 迁到 PEP 735 `[dependency-groups].dev`（uv 默认安装 dev 组，`uv sync --frozen` 一条命令装齐运行期 + pytest/ruff/mypy）；新增 `[tool.uv] required-version = ">=0.13.13"`；新增 `backend/.python-version`（`3.12`）。
+  - CI（`.github/workflows/ci.yml` backend job）：保留 `actions/setup-python@v5`（只装 3.12，去掉 pip 缓存）；新增 `astral-sh/setup-uv@v8` 钉死 `version: 0.13.13` + `python-version: "3.12"` + 缓存 `backend/uv.lock`；安装步骤从 `pip install -e ".[dev]"` 改为 `uv lock --check` → `uv sync --frozen` → 把 `$PWD/.venv/bin` 写进 `$GITHUB_PATH`，后续 ruff / alembic / pytest 全部走 lock 环境。
+  - 文档/脚本；`docs/testing.md` §六点五新增「后端依赖锁定」小节；`docs/deployment.md` §四·补写清按 lock 装（部署口径 `uv sync --frozen --no-dev`）；`README.md` / `CONTRIBUTING.md` / `docs/deploy-local.md`（五平台命令与坑表）/ `CLAUDE.md` / `deploy/systemd/ashare-arena.service` 头部注释 / `start-dev.sh` / `start-dev.ps1` 缺 venv 提示 / `arena-onboard` skill 与 `doctor.py` 提示全部从 `python -m venv + pip install -e ".[dev]"` 改为 `uv sync --frozen`；`arena-verify` 的 `gates.md` / `verify.sh` 对齐 CI（加 `uv lock --check`，`uv.lock` / `.python-version` 触发后端门禁）；`arena-git/pre-commit.sh` 密钥扫描跳过 `uv.lock`（同 `package-lock.json`）。`backend/run.py` 不调用 pip、无需改；无迁移、无业务代码改动。
+- **lock 与现状差异**（主 checkout 共享 `.venv` 的 `pip freeze`，2026-12-16）：68 个 Linux 包中 54 个同版本、14 个为按 pyproject 区间重新解析到的最新版本：cryptography 50.0.2→51.0.1、fastapi 0.165.0→0.168.1、httpcore2 2.16.2→2.18.1、httpx2 2.16.2→2.18.1、idna 3.20→3.22、opentelemetry-api 1.45.2→1.46.1、pandas 3.1.1→3.1.2、pydantic-settings 2.16.3→2.16.4、pyyaml 6.0.4→6.0.5、ruff 0.17.6→0.17.7、sqlalchemy 2.1.9→2.1.10、sse-starlette 3.7.1→4.0.0（mcp 2.3.0 的传递依赖，`Requires-Dist: sse-starlette>=3.0.0` 允许；应用代码不直接 import）、uvicorn 0.55.0→0.57.0、uvloop 0.23.0→0.24.0；「现状有、lock 没有」为 0；lock 另含 3 个平台条件包（`colorama`/`pywin32` 仅 win32、`httpx2-jsfetch` 仅 emscripten，Linux venv 不安装）。
+- **验证**（一次性目录 + 新建 venv，`UV_PROJECT_ENVIRONMENT` 指向 `/tmp`，未动主 checkout 共享 `.venv`；一次性库 `ashare_arena_uvlock_9e9b601c` 跑完 `DROP DATABASE ... WITH (FORCE)`）：
+  - `uv lock --check` → 退出 0；把 pyproject 的 `fastapi>=0.115` 改成 `fastapi==0.165.0` 后 `uv lock --check` → 退出 1（`The lockfile at uv.lock needs to be updated`），门禁真咬。
+  - 按 lock 新建 venv（`uv sync --frozen`，Python 3.12.3，editable 指向本 worktree）：`pip freeze` 68 个包与 lock 逐包一致（0 缺 / 0 多 / 0 漂移）；`uvx --from pip-audit pip-audit --path <venv site-packages>` → **No known vulnerabilities found**（根项目不在 PyPI、跳过属预期）。
+  - 该 venv 跑全量 `pytest tests -q -rs`（临时库 `alembic upgrade head` → `20261293_identity_purge_indexes`，127 张表，`ARENA_TEST_ALLOW_EMPTY_DB=1`）→ **7476 passed, 71 skipped, 21 warnings in 413.98s (0:06:53)，exit 0**。
+  - `uv sync --frozen --no-dev` → venv 有 fastapi、无 pytest/ruff（部署口径成立）；`uv run --frozen python -c ...` OK。
+  - 门禁：`ruff check app tests` → All checks passed；`ruff check scripts` → 8 条存量（EXE001×5 / RUF034 / BLE001×2；与 `origin/develop` 同树、共享 venv 的 ruff 0.17.6 结果相同，CI 不覆盖，非本片引入）；`python scripts/check_docs.py` → 0 error 0 warning；`python scripts/check_holidays.py` → 0 error / 1 warning（2027 预估，预期内）；`check-migration.py` → 142 个迁移 / 0 新增 / 1 存量 / 单头；`alembic heads` 单头 `20261293_identity_purge_indexes`；`python -m alembic check` → No new upgrade operations detected；`python -m scripts.alembic_roundtrip_smoke` → 通过（425 步）；`check_listener_version_bump --base origin/develop` → OK；`check-layering.py` → 0 新增 / 4 存量；`check_changelog_monotonic` → 通过。
+  - **工作流 YAML 只做了本地校验（`yaml.safe_load` + `bash -n` + 本地复跑等价安装命令），未在 GitHub Actions 实跑**。
 
 ### ✅ 已落地：生产硬化第二轮复评——对外地址 http 兜底 + XFF 可信跳解析（2026-12-15）
 

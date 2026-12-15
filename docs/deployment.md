@@ -2,7 +2,7 @@
 title: 部署运维
 aliases: [Deployment, 部署]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/guide, domain/ops]
 code_anchor: []
 ---
@@ -319,6 +319,23 @@ server {
 | deploy | staging 自动、prod 手动审批（双人复核） |
 
 - 回测对拍 job 是**发布闸门**（目标态，当前 CI 尚未接线，见 [backtest-engine](backtest-engine.md) §九）：对拍不过 = 撮合/账务逻辑有回归，禁止部署。
+
+### 四·补、后端依赖锁定（`backend/uv.lock`）
+
+后端依赖用 **uv lock** 锁定：`backend/pyproject.toml` 只声明版本区间（含 PEP 735
+`[dependency-groups].dev`），`backend/uv.lock` 固定每次解析的精确版本与各平台哈希。
+lockfile 由 **uv 0.13.13** 生成（`revision = 5`）；`pyproject.toml` 的
+`[tool.uv] required-version = ">=0.13.13"` 拦住过旧 uv，CI 钉死 0.13.13。
+
+- **所有环境都按 lock 装**：`cd backend && uv sync --frozen`（不重新解析，生成/更新
+  `backend/.venv`，`deploy/systemd/ashare-arena.service` 的 `ExecStart` 就指向它）。
+  开发机装齐运行期 + dev 组（pytest/ruff/mypy）；生产/镜像只装运行期用
+  `cd backend && uv sync --frozen --no-dev`。
+- **CI**：backend job 用 `astral-sh/setup-uv@v8`（`version: "0.13.13"`、`python-version: "3.12"`），
+  安装前先 `uv lock --check`（`pyproject.toml` 改了没重锁即红），再 `uv sync --frozen`。
+- **变更依赖**：改 `backend/pyproject.toml` → `cd backend && uv lock` → 连同 `backend/uv.lock`
+  一起提交（升级单个包用 `uv lock --upgrade-package <name>`；不要手改 lock）。
+- 详细口径与 2026-12-16 的 lock 基线见 [testing](testing.md) §六点五「后端依赖锁定」。
 
 ## 五、密钥管理
 

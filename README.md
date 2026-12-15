@@ -97,7 +97,7 @@ graph TD
 
 ## 快速开始
 
-需要 Python 3.12、Node 22.18+（前端构建与测试同一口径，见 `docs/testing.md`）、PostgreSQL 16。Redis 是目标态依赖，**当前代码不连**（缓存走进程内 TTLCache），可以不启动。
+需要 Python 3.12、uv 0.13.13+（后端依赖锁定与安装，见 `docs/testing.md`）、Node 22.18+（前端构建与测试同一口径，见 `docs/testing.md`）、PostgreSQL 16。Redis 是目标态依赖，**当前代码不连**（缓存走进程内 TTLCache），可以不启动。
 
 **路径 A：中间件在 WSL（Ubuntu-24.04），代码在 Windows**
 
@@ -107,8 +107,8 @@ wsl -d Ubuntu-24.04 -u root service postgresql status
 
 # 1. 后端
 cd backend
-python -m venv .venv && .\.venv\Scripts\activate
-pip install -e ".[dev]"
+uv sync --frozen          # 按 backend/uv.lock 装齐运行期 + dev 依赖（uv 0.13.13+）
+.\.venv\Scripts\activate
 copy .env.example .env    # DATABASE_URL 里的 CHANGE_ME 换成本机真实密码
 
 # 2. 建表 → 交易日历 → 证券主数据 → 回补个股日线（顺序不能换，理由见 docs/data-bootstrap.md）

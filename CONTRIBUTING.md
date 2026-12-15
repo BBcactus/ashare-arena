@@ -13,6 +13,7 @@ ashare-arena（缅A竞技场）是一个 **AI A 股模拟盘竞技场**：Claude
 ### 0. 准备中间件
 
 - **Python 3.12+**
+- **uv 0.13.13+**（后端依赖锁定在 `backend/uv.lock`，按 lock 安装见 [`docs/testing.md`](docs/testing.md)）
 - **Node 22.18+**（前端；构建与 `npm test` 同一口径，见 [`docs/testing.md`](docs/testing.md)）
 - **PostgreSQL 16**（必须；测试与迁移都依赖它）
 - **Redis 7**（可选：目标态依赖，当前代码不连缓存——缓存走进程内 TTLCache，可以不启动）
@@ -34,10 +35,9 @@ docker compose -f docker/docker-compose.yml up -d
 
 ```bash
 cd backend
-python -m venv .venv
+uv sync --frozen          # 按 backend/uv.lock 装齐运行期 + dev 依赖（uv 0.13.13+）
 # Windows: .\.venv\Scripts\activate
 # Linux/macOS: source .venv/bin/activate
-pip install -e ".[dev]"
 
 cp .env.example .env      # Windows: copy .env.example .env
 # 把 .env 里的 CHANGE_ME 换成本机真实密码；若用 docker compose，记得把端口改成 15432 / 16379

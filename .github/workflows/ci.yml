@@ -53,8 +53,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: backend/pyproject.toml
+
+      # 后端依赖锁定在 backend/uv.lock：CI 钉死生成 lock 的 uv 版本，避免新版 uv
+      # 的解析/格式差异带来漂移。python-version 同时设置 UV_PYTHON，uv sync 用 3.12。
+      - uses: astral-sh/setup-uv@v8
+        with:
+          version: "0.13.13"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
 
       # PR 的基线分支默认不在 actions/checkout 的 ref 里，显式取到 origin/<base>。
       - name: 取 PR 基线分支（listener 版本门禁）
@@ -75,9 +82,14 @@ jobs:
           fi
           python -m scripts.check_listener_version_bump --base "$BASE_REF"
 
-      - name: 安装后端依赖
+      # pyproject 改了没重锁 / lock 过期 → 红；再按 lock 原样装（--frozen 不重新解析）。
+      # 装完把 backend/.venv/bin 加进 PATH，后续步骤的 ruff / alembic / pytest 都走 lock 环境。
+      - name: 校验并安装后端依赖（uv lock）
         working-directory: backend
-        run: pip install -e ".[dev]"
+        run: |
+          uv lock --check
+          uv sync --frozen
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: ruff（先跑 lint，失败最快）
         working-directory: backend

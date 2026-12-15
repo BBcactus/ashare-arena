@@ -120,7 +120,7 @@ if ($SkipMiddlewareCheck) {
 Write-Host "[3/6] 执行数据库迁移 (alembic upgrade head)..." -ForegroundColor Cyan
 $py = Join-Path $root "backend\.venv\Scripts\python.exe"
 if (-not (Test-Path $py)) {
-    Write-Warning "找不到 $py —— 先在 backend 下建 venv：python -m venv .venv; .\.venv\Scripts\activate; pip install -e '.[dev]'（本脚本只用 venv 里的 python，不会退回系统 python）"
+    Write-Warning "找不到 $py —— 先在 backend 下装依赖：cd backend; uv sync --frozen（按 uv.lock 装；需 uv 0.13.13+，见 docs/testing.md；本脚本只用 venv 里的 python，不会退回系统 python）"
     exit 1
 }
 # 必须在 backend 目录下执行：alembic.ini 的 script_location = alembic 是按「当前目录」解析的，

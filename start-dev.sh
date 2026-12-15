@@ -139,7 +139,7 @@ fi
 # 2. 数据库迁移（幂等；失败必须停止启动——带病起来的服务只会在请求时才炸）
 say "[2/5] 执行数据库迁移 (alembic upgrade head)..."
 if [ ! -x "$PY" ]; then
-    warn "  ✗ 找不到 $PY —— 先建 venv：cd backend && python3 -m venv .venv && . .venv/bin/activate && pip install -e '.[dev]'"
+    warn "  ✗ 找不到 $PY —— 先在 backend 下装依赖：cd backend && uv sync --frozen（按 uv.lock 装；需 uv 0.13.13+，见 docs/testing.md）"
     warn "    （本脚本只用 venv 里的 python，不会退回系统 python）"
     exit 1
 fi

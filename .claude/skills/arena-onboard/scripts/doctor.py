@@ -265,12 +265,12 @@ def collect_checks(root: Path, main_root: Path) -> list[Check]:
                 WARN,
                 "backend/.venv",
                 f"当前 worktree 没有，用主 checkout 的：{main_venv}",
-                "cd backend && python -m venv .venv && pip install -e '.[dev]'（可选）",
+                "cd backend && uv sync --frozen（可选）",
             )
         )
     else:
         checks.append(
-            Check(MISS, "backend/.venv", "不存在", "cd backend && python -m venv .venv && pip install -e '.[dev]'")
+            Check(MISS, "backend/.venv", "不存在", "cd backend && uv sync --frozen")
         )
 
     # 3. .env

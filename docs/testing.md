@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -155,6 +155,33 @@ cd backend && .venv/Scripts/python.exe -m mypy app/trading/application   # 类�
 cd frontend && npm run typecheck                                  # 前端类型
 cd frontend && npm test                                           # 前端纯逻辑单测（node:test）
 ```
+
+### 后端依赖锁定：`backend/uv.lock`（uv lock，item 154）
+
+- **事实来源**：`backend/pyproject.toml` 只声明版本区间（运行期 `dependencies` + PEP 735
+  `[dependency-groups].dev`）；`backend/uv.lock` 锁定完整解析结果（精确版本 + 各平台
+  wheel/sdist 的 sha256）。lockfile 由 **uv 0.13.13** 生成（`revision = 5`）：
+  `pyproject.toml` 里 `[tool.uv] required-version = ">=0.13.13"` 挡住过旧 uv，CI 钉死 0.13.13；
+  `backend/.python-version` 固定 `3.12`（与 `requires-python = ">=3.12"` 及 CI 的 3.12 一致）。
+- **按 lock 装**（开发 / CI / 部署同一条）：`cd backend && uv sync --frozen`。`--frozen`
+  不重新解析，只按 lock 建/更新 `backend/.venv`（editable 安装本项目 + 运行期依赖 + `dev`
+  组的 pytest/ruff/mypy）；只装运行期依赖（部署口径）用 `uv sync --frozen --no-dev`。
+  装完激活 `.venv`，或 `uv run --frozen <cmd>` 直接用项目环境。
+- **CI**：backend job 用 `astral-sh/setup-uv@v8`（`version: 0.13.13`），安装前先
+  `uv lock --check`（`pyproject.toml` 改了没重锁即红），再 `uv sync --frozen`，并把
+  `backend/.venv/bin` 写进 `$GITHUB_PATH` 供后续 ruff / alembic / pytest 使用。
+- **改依赖**：改 `pyproject.toml` 后跑 `uv lock` 重新解析并提交 `backend/uv.lock`
+  （升级单个包用 `uv lock --upgrade-package <name>`；或 `uv add` / `uv remove` 同步改两者）。
+  不要手改 `uv.lock`；校验用 `uv lock --check`。
+- **旧写法退役**：`[project.optional-dependencies].dev` 已迁到 `[dependency-groups].dev`，
+  旧的 `pip install -e ".[dev]"` 不再安装 dev 依赖——统一改用 `uv sync --frozen`。
+- **验证（2026-12-16，uv 0.13.13 / Python 3.12.3，一次性目录 + 新建 venv）**：`uv lock --check`
+  退出 0（篡改 pyproject 后退出 1，门禁真咬）；连续两次 `uv lock` 产物 sha256 一致；
+  按 lock 新建 venv 的 `pip freeze` 与 lock 逐包一致（68 个 Linux 包；lock 里另有 3 个平台
+  条件包：`colorama`（win32，pytest）、`pywin32`（win32，mcp）、`httpx2-jsfetch`（emscripten，
+  httpx2））；`pip-audit` 0 漏洞；`uv sync --frozen --no-dev` 只装运行期依赖；
+  该 venv 在一次性库（`alembic upgrade head`，`ARENA_TEST_ALLOW_EMPTY_DB=1`）跑全量
+  `pytest tests -q -rs` → **7476 passed / 71 skipped（413.98s，exit 0）**。
 
 - **ruff 是两条命令，不是一条**：`ruff check app tests` 是 CI 门禁（必须 0）；`ruff check scripts`
   是本地验收补跑的一条（CI 不覆盖），存量 3 条已于 2026-11-29 修完，现在同样必须 0。

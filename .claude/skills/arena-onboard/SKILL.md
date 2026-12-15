@@ -32,7 +32,7 @@ python .claude/skills/arena-onboard/scripts/doctor.py
 | doctor 说 | 你在哪一步 | 下一条命令 |
 |---|---|---|
 | Python < 3.12 | 环境没装对 | 装 Python 3.12+，重建 venv |
-| `backend/.venv` MISS | 依赖没装 | `cd backend && python -m venv .venv && pip install -e '.[dev]'` |
+| `backend/.venv` MISS | 依赖没装 | `cd backend && uv sync --frozen` |
 | `backend/.env` MISS | 配置没有 | `cp backend/.env.example backend/.env`，填 `DATABASE_URL` |
 | PostgreSQL 不可达 | 中间件没起 | WSL：`sudo service postgresql start`；Docker：`cd docker && docker compose up -d` |
 | Alembic 版本 ≠ head | 迁移没跑 | `cd backend && python -m alembic upgrade head` |
