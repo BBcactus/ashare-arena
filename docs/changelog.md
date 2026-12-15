@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：请求体墙钟零字节 slowloris 修复 + trace 校验/配置边界（2026-12-15）
+
+- **复评 P2-new / P1：CL>0 但零字节不发的请求墙钟永不启动**：恢复 `Content-Length > 0` 从首次 `receive()` 就启动计时（零字节 `POST /auth/register` 等读 body 路由预算到点 408 + `http.disconnect`，不再无限占连接）；**应用一旦发出 `http.response.start` 立即解除计时**（伪 `Content-Length` 的 GET/SSE 先发响应头，不会被 408 误断）；`more_body=False` 立即解除，**空块不解除**（文档措辞与代码对齐）。新增 `test_declared_length_with_zero_bytes_times_out`、`test_declared_length_empty_frame_then_zero_bytes_times_out`；变异验证：删「CL>0 启动」→ 零字节 POST 用例红（超时），删「响应开始解除」→ 伪 CL SSE 用例红（408）。
+- **复评 P3 配置边界**：`MAX_REQUEST_BODY_SECONDS` 校验 `math.isfinite`（拒绝 nan/inf）；`MIN_RATE` 上界改为 `≤ MAX_REQUEST_BODY_BYTES`（读满上限至少 1 秒），`SECONDS=300` 配默认速率不再报错（预算取 `max(300, 192)=300`）；`MAX_REQUEST_BODY_BYTES<=0` 关层仍校验 `SECONDS`/`MIN_RATE` 基本合法性；`.env.example` / `docs/security.md` 同步。
+- **复评 P3 trace 校验**：`shared/kernel/trace.py::normalize_trace_id`（1–64 位 `[A-Za-z0-9._-]`）成为唯一口径，`TraceMiddleware` 不再原样回显任意入站 `X-Trace-Id`（与拒绝层一致）；新增 `test_trace_middleware_rejects_malformed_inbound_trace_id`。删 `docs/security.md` 过期行「411/413/408 响应暂无 X-Trace-Id」；晚改写 trace 与内层上下文不一致登记为已知限制。
+- **合并**：合入 develop `085cda66`（#338 改口令/重置凭据轮换、#340 非 dev 启动 fail-closed + deploy/nginx.conf）；冲突按保留两侧处理：config 两组 validator 并存、middleware 合并 proxy_trust + trace 导入、main 保留请求体中间件（CORS 内层）+ `_cors_allow_credentials`、deploy/nginx.conf 同步 `client_max_body_size 13m`、changelog 两侧段落全保留。
+
 ### ✅ 已落地：生产硬化第二轮复评——对外地址 http 兜底 + XFF 可信跳解析（2026-12-15）
 
 - **范围**：`backend/app/shared/kernel/proxy_trust.py`（严格 CIDR 解析、`forwarded_chain_client` / `forwarded_proto_for_client`、`only_default_loopback`）、`app/shared/audit/context.py`（审计与限流共用同一 IP 解析）、`app/core/middleware.py`（XFP 与 XFF 按下标对齐）、`app/shared/kernel/base_url.py`（对外地址 http 运行期 400）、`app/core/auth_config.py`（allowlist-only + 默认回环代理拒绝启动）、`identity/api/admin_routes.py` / `identity/application/admin_auth.py` 注释；文档 `.env.example` / `deployment.md` / `security.md` / `observability.md` / `admin-console.md` / `api-reference.md` / `deploy/nginx.conf`。
