@@ -14,17 +14,21 @@ code_anchor: [frontend/src/components/ui, frontend/src/components/market/data-st
 
 ## 1. 可用的基础组件
 
-`frontend/src/components/ui/` 有 **27 个**组件（`ls frontend/src/components/ui/`，2026-11-27 复核），新代码只能从这里选：
+`frontend/src/components/ui/` 有 **31 个**组件（`ls frontend/src/components/ui/*.tsx | grep -v '\.test\.tsx'`，2026-12-15 复核），新代码只能从这里选：
 
 ```
-alert  avatar  badge  button  card  command  copy-button  dialog
-dropdown-menu  error-boundary  input  label  markdown  pagination
-popover  scroll-area  search-input  segmented-control  separator
-sheet  skeleton  sonner  switch  table  tabs  textarea  tooltip
+alert  avatar  badge  button  card  checkbox  command  copy-button
+data-table  dialog  dropdown-menu  error-boundary  input  label
+markdown  pagination  popover  scroll-area  search-input
+segmented-control  select  separator  sheet  skeleton  sonner
+structured-value  switch  table  tabs  textarea  tooltip
 ```
 
-其中三个不是 shadcn 原件而是本地封装，别去找上游文档：`copy-button.tsx`（复制到剪贴板 + toast）、
-`search-input.tsx`（带清除按钮的搜索框，S6 统一）、`segmented-control.tsx`（分段控件，S6 统一）。
+其中五个不是 shadcn 原件而是本地封装，别去找上游文档：`copy-button.tsx`（复制到剪贴板 + toast）、
+`search-input.tsx`（带清除按钮的搜索框，S6 统一）、`segmented-control.tsx`（分段控件，S6 统一）、
+`select.tsx` / `checkbox.tsx`（原生 `<select>` / `<input type="checkbox">` 的统一外观，W5 新增：
+原生元素自己的标签、键盘和表单语义不动，少量固定选项的表单字段别再各页手写原生控件；
+选项多、要搜索或分组时用 `components/admin/option-picker.tsx`，不要混用两套）。
 
 **Toast / Snackbar 已有**：`components/ui/sonner.tsx` 封装 sonner，`main.tsx:26` 已挂载 `<Toaster />`。当前 3 个使用文件（路径相对 `frontend/src/`，行号指反馈调用，2026-11-27 复核）：
 
@@ -251,8 +255,10 @@ if (!rows.length) return <EmptyState message={hasFilters ? "没有符合条件�
 **规范**：
 
 1. **`DialogTitle` 与触发按钮文案一致**（「新建账户」→ 标题「新建账户」）。现状**已一致**：`AdminAccountsPage.tsx:330`、`AdminAdminsPage.tsx:377`、`AdminContestsPage.tsx:226`、`AdminStrategyPage.tsx:1087,1177`、`AdminUsersPage.tsx:286`、`CapitalPage.tsx:386`、`PlaybooksPage.tsx:199`（编辑 → `:346`）、`RolesPage.tsx:335`、`components/agent-create-dialog.tsx:298`、`components/strategy/create-dialogs.tsx:111,186`。
-2. 提交按钮在**右**，取消在**左**。
+2. 提交按钮在**右**，取消在**左**；取消用 `<DialogClose asChild>` 包 `Button`（或同一个 `setOpen(false)`），Esc / 右上关闭 / 取消三条路等价。提交中禁用取消可以，但不要为「防误关」常态禁用——用户必须能退出。
 3. 提交中要 `disabled` + 改文案（「提交中…」），防重复提交。
+4. 长内容不写死高度：`DialogContent` 与 `SheetContent` 基础类默认 `max-h-[85dvh] overflow-y-auto`（W5），超长表单/详情在弹层内部滚动；确有页面级更小上限时按单页 `className` 覆盖，不改共用底座。
+5. 确认弹窗只用于**不可逆或高影响**动作，标题/描述写清对象与后果；普通保存、筛选、查看不加确认。危险动作的失败结果留在弹窗内（`role="alert"`），不要关掉弹窗吞掉错误。
 
 ### 6.3 弹窗提交按钮文案
 
@@ -375,8 +381,11 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），之�
 | 数字列 | `text-right tabular-nums`（等宽，小数点对齐） |
 | 统一外观 | 公共 Table 提供淡色表头、40px 表头高度、12px 单元格留白、行悬停；Badge 全局不拆字。业务页只配置列宽与列语义 |
 | 管理列表窄屏 | `Table mobileLayout="cards"` + `TableCell label="字段"`：小于 640px 隐藏列头，正文转双列记录卡片；首列身份和末列操作通栏 |
-| 身份 / 时间 / 操作 | 后台复用 `components/admin/table-presentation.tsx` 的 TableIdentity、TableTime、RowActions；TooltipProvider 由 AdminLayout 提供 |
+| 身份 / 时间 / 操作 | 后台复用 `components/admin/table-presentation.tsx` 的 TableIdentity、TableTime、RowActions；TooltipProvider 由根 `src/main.tsx` 统一提供、`delayDuration=200`；两套榜单在 SSR/独立测试中自带同值 Provider（`leaderboard-stale-render.test.ts` 约束），页面不要再逐层新建 |
 | 涨跌列 | `changeClass(value)`（`frontend/src/lib/format.ts`），红涨绿跌 |
+| 宽表横滚 | 内容宽于容器时在**容器内**横滚（`Table` 内层滚动），不裁列、不制造页面级横溢；溢出时滚动容器可聚焦（`role="group"` + `aria-label="表格内容可横向滚动"`），左右边缘用渐隐提示还有内容，滚到两端各自隐藏 |
+| 可点击行 | 整行点击且行内无主按钮时 `tabIndex=0`，Enter/Space 与点击同义，`:focus-visible` 有可见背景（不靠 `hover` 才看得见） |
+| 图表可访问性 | 交互图表外层 `role="img"` + 一句数据摘要（`lib/chart-summary.ts` 的 `klineSummary` / `depthSummary`），摘要写区间与关键数值；图表内的单位切换等控件保留自己的 `role`/`aria-label`，视觉与计算不变 |
 | 行内操作 | 图标按钮 + `aria-label` + `Tooltip`，最多 **3 个**，多的进 `DropdownMenu` |
 | 分页 | 用 `components/ui/pagination.tsx` 的 `Pagination`（页码，`:92`）或 `CursorPagination`（游标，`:25`），**不要自己写「上一页/下一页」**；游标只显示总数和前后翻页，不显示页码，游标栈由业务组件维护 |
 

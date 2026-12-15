@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import * as echarts from "echarts";
 import type { EChartsOption } from "echarts";
 
+import { depthSummary } from "@/lib/chart-summary";
 import { formatAmount, formatLots, formatPrice } from "@/lib/format";
 import type { Depth, DepthLevel } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -125,7 +126,11 @@ export function DepthChart({ depth, className }: DepthChartProps) {
 
   return (
     <div className={className}>
-      <div className="mb-2 flex justify-end gap-1" aria-label="盘口显示单位">
+      <div
+        role="group"
+        aria-label="盘口显示单位"
+        className="mb-2 flex justify-end gap-1"
+      >
         {(
           [
             ["lots", "手数"],
@@ -148,7 +153,12 @@ export function DepthChart({ depth, className }: DepthChartProps) {
           </button>
         ))}
       </div>
-      <div ref={containerRef} className="h-[260px] w-full sm:h-[300px]" />
+      <div
+        ref={containerRef}
+        role="img"
+        aria-label={depthSummary(depth)}
+        className="h-[260px] w-full sm:h-[300px]"
+      />
     </div>
   );
 }

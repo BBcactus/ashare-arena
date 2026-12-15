@@ -1,5 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState, ErrorState } from "@/components/market/data-state";
+import { EmptyState, ErrorState, UpdatingNotice } from "@/components/market/data-state";
 import { Fragment, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download, Globe } from "lucide-react";
@@ -38,6 +38,7 @@ import {
   type AdminAuditRow,
 } from "@/lib/admin-api";
 import { saveBlob } from "@/lib/download";
+import { adminErrorMessage } from "@/lib/admin-errors";
 import {
   AUDIT_ACTOR_LABEL,
   AUDIT_RESULT_LABEL,
@@ -45,6 +46,7 @@ import {
   labelOf,
 } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
+import { activatableRowClass, rowActivationKeyDown } from "@/lib/table-row-activation";
 import { cn } from "@/lib/utils";
 
 import { AdminAuditTraceSheet } from "./AdminAuditTraceSheet";
@@ -125,7 +127,7 @@ export function AdminAuditPage() {
       const { blob, filename } = await downloadAdminAudit(query, format);
       saveBlob(blob, filename);
     } catch (error) {
-      setExportError((error as Error).message);
+      setExportError(adminErrorMessage(error));
     } finally {
       setExporting(null);
     }
@@ -181,7 +183,7 @@ export function AdminAuditPage() {
         />
         {filtered ? (
           <Button size="sm" variant="ghost" onClick={resetFilters}>
-            重置
+            清除筛选
           </Button>
         ) : null}
         {canExport ? (
@@ -227,7 +229,7 @@ export function AdminAuditPage() {
               <Skeleton className="h-40 w-full" />
             </div>
           ) : audit.error && items.length === 0 ? (
-            <ErrorState message={audit.error?.message} onRetry={() => void audit.refetch()} />
+            <ErrorState message={adminErrorMessage(audit.error)} onRetry={() => void audit.refetch()} />
           ) : items.length === 0 ? (
             <EmptyState
               message={filtered ? "这组条件下没有记录" : "还没有审计记录"}
@@ -239,10 +241,12 @@ export function AdminAuditPage() {
               <div className="px-4 pt-3">
                 <ErrorState
                   inline
-                  message={`刷新失败，下面仍是上次的结果：${audit.error.message}`}
+                  message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(audit.error)}`}
                   onRetry={() => void audit.refetch()}
                 />
               </div>
+            ) : audit.isFetching ? (
+              <UpdatingNotice className="px-4 pt-2" />
             ) : null}
             <Table>
               <TableHeader>
@@ -259,10 +263,15 @@ export function AdminAuditPage() {
                 {items.map((row) => (
                   <Fragment key={row.id}>
                     <TableRow
-                      className="cursor-pointer"
+                      className={activatableRowClass}
+                      tabIndex={0}
+                      aria-expanded={expanded === row.id}
                       onClick={() =>
                         setExpanded(expanded === row.id ? null : row.id)
                       }
+                      onKeyDown={rowActivationKeyDown(() =>
+                        setExpanded(expanded === row.id ? null : row.id)
+                      )}
                     >
                       <TableCell className="whitespace-nowrap tabular-nums text-muted-foreground">
                         {formatBeijingTime(row.created_at, {

@@ -6,10 +6,12 @@ import {
   EmptyState,
   ErrorState,
   InvalidFilterState,
+  UpdatingNotice,
 } from "@/components/market/data-state";
 import { Fragment, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, RotateCcw, Send, Trash2 } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -59,7 +61,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   discardAdminDeadLetter,
@@ -84,6 +86,7 @@ import {
   MANUAL_PUBLISH_SEVERITIES,
   eventTypeDescription,
   eventTypeLabel,
+  eventTypeSearchKeywords,
 } from "@/lib/event-catalog";
 import {
   AGENT_STATUS_LABEL,
@@ -101,6 +104,8 @@ import {
   type DeliveryBucket,
 } from "@/lib/wake-labels";
 import { formatBeijingTime } from "@/lib/time";
+import { adminErrorMessage } from "@/lib/admin-errors";
+import { activatableRowClass, rowActivationKeyDown } from "@/lib/table-row-activation";
 import { cn } from "@/lib/utils";
 
 interface EventFilters {
@@ -144,30 +149,32 @@ export function AdminEventsPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="事件管理" />
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Tabs value={tab} onValueChange={(value) => setTab(value as EventsTabKey)}>
+      <Tabs value={tab} onValueChange={(value) => setTab(value as EventsTabKey)}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <TabsList>
             <TabsTrigger value="events">事件</TabsTrigger>
             <TabsTrigger value="dlq">死信</TabsTrigger>
             <TabsTrigger value="subscriptions">订阅</TabsTrigger>
           </TabsList>
-        </Tabs>
-        <Button size="sm" onClick={() => setPublishing(true)}>
-          <Send className="mr-1.5 h-3.5 w-3.5" />
-          手动发事件
-        </Button>
-      </div>
+          <Button size="sm" onClick={() => setPublishing(true)}>
+            <Send className="mr-1.5 h-3.5 w-3.5" />
+            手动发事件
+          </Button>
+        </div>
 
-      {tab === "events" ? (
-        <EventsTab onInspectSubscribers={inspectSubscribers} />
-      ) : tab === "dlq" ? (
-        <DeadLettersTab />
-      ) : (
-        <SubscriptionsTab
-          eventType={subscriptionType}
-          onEventTypeChange={setSubscriptionType}
-        />
-      )}
+        <TabsContent value="events">
+          <EventsTab onInspectSubscribers={inspectSubscribers} />
+        </TabsContent>
+        <TabsContent value="dlq">
+          <DeadLettersTab />
+        </TabsContent>
+        <TabsContent value="subscriptions">
+          <SubscriptionsTab
+            eventType={subscriptionType}
+            onEventTypeChange={setSubscriptionType}
+          />
+        </TabsContent>
+      </Tabs>
       <PublishDialog open={publishing} onOpenChange={setPublishing} />
     </div>
   );
@@ -239,9 +246,10 @@ function EventsTab({
         />
         <div className="flex flex-col gap-1">
           <Input
-            className="h-8 w-24"
+            className="h-8 w-80 font-mono text-xs tabular-nums"
             autoCapitalize="none"
             value={filters.agent}
+            title={filters.agent || undefined}
             placeholder="Agent UUID"
             aria-invalid={agentFilter === "invalid"}
             aria-describedby={
@@ -291,7 +299,7 @@ function EventsTab({
         />
         {filtered ? (
           <Button size="sm" variant="ghost" onClick={resetFilters}>
-            重置
+            清除筛选
           </Button>
         ) : null}
       </div>
@@ -319,7 +327,7 @@ function EventsTab({
             </div>
           ) : events.error && items.length === 0 ? (
             <ErrorState
-              message={(events.error as Error).message}
+              message={adminErrorMessage(events.error)}
               onRetry={() => void events.refetch()}
             />
           ) : items.length === 0 ? (
@@ -333,10 +341,12 @@ function EventsTab({
               <div className="px-4 pt-3">
                 <ErrorState
                   inline
-                  message={`刷新失败，下面仍是上次的结果：${(events.error as Error).message}`}
+                  message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(events.error)}`}
                   onRetry={() => void events.refetch()}
                 />
               </div>
+            ) : events.isFetching ? (
+              <UpdatingNotice className="px-4 pt-2" />
             ) : null}
             <Table>
               <TableHeader>
@@ -354,10 +364,15 @@ function EventsTab({
                 {items.map((row) => (
                   <Fragment key={row.id}>
                     <TableRow
-                      className="cursor-pointer"
+                      className={activatableRowClass}
+                      tabIndex={0}
+                      aria-expanded={expanded === row.id}
                       onClick={() =>
                         setExpanded(expanded === row.id ? null : row.id)
                       }
+                      onKeyDown={rowActivationKeyDown(() =>
+                        setExpanded(expanded === row.id ? null : row.id)
+                      )}
                     >
                       <TableCell className="whitespace-nowrap text-muted-foreground">
                         {formatBeijingTime(row.created_at)}
@@ -449,8 +464,11 @@ function EventDetail({
   });
   const replay = useMutation({
     mutationFn: () => replayAdminEvent(eventId),
-    onSuccess: () => {
+    onSuccess: (result) => {
       setConfirming(false);
+      toast.success(
+        `已重放事件 #${eventId}：新建 ${result.enqueued.length} · 复位 ${result.reset.length} · 跳过 ${result.skipped.length}`,
+      );
       void queryClient.invalidateQueries({
         queryKey: ["admin", "event", eventId, "delivery"],
       });
@@ -465,7 +483,7 @@ function EventDetail({
   if (detail.error) {
     return (
       <ErrorState
-        message={(detail.error as Error).message}
+        message={adminErrorMessage(detail.error)}
         onRetry={() => void detail.refetch()}
       />
     );
@@ -677,17 +695,12 @@ function EventDetail({
             </DialogDescription>
           </DialogHeader>
           {replay.error ? (
-            <p className="text-sm text-destructive">
-              {(replay.error as Error).message}
-            </p>
-          ) : replay.data ? (
-            <p className="text-sm text-muted-foreground">
-              新建 {replay.data.enqueued.length} · 复位{" "}
-              {replay.data.reset.length} · 跳过 {replay.data.skipped.length}
+            <p role="alert" className="text-sm text-destructive">
+              {`重放失败：${adminErrorMessage(replay.error)}`}
             </p>
           ) : null}
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setConfirming(false)}>
+            <Button variant="outline" onClick={() => setConfirming(false)}>
               取消
             </Button>
             <Button disabled={replay.isPending} onClick={() => replay.mutate()}>
@@ -757,6 +770,7 @@ function DeadLettersTab() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [discarding, setDiscarding] = useState<AdminDeadLetterRow | null>(null);
+  const [requeueing, setRequeueing] = useState<AdminDeadLetterRow | null>(null);
   const [reason, setReason] = useState("");
 
   const deadLetters = useQuery({
@@ -772,13 +786,18 @@ function DeadLettersTab() {
 
   const requeue = useMutation({
     mutationFn: (wakeId: number) => requeueAdminDeadLetter(wakeId),
-    onSuccess: refresh,
+    onSuccess: (_data, wakeId) => {
+      setRequeueing(null);
+      toast.success(`死信 #${wakeId} 已重投`);
+      refresh();
+    },
   });
   const discard = useMutation({
     mutationFn: (wakeId: number) => discardAdminDeadLetter(wakeId, reason.trim()),
-    onSuccess: () => {
+    onSuccess: (_data, wakeId) => {
       setDiscarding(null);
       setReason("");
+      toast.success(`死信 #${wakeId} 已丢弃`);
       refresh();
     },
   });
@@ -802,13 +821,26 @@ function DeadLettersTab() {
           <div className="p-4">
             <Skeleton className="h-40 w-full" />
           </div>
-        ) : deadLetters.error ? (
-          <p className="p-4 text-sm text-destructive">
-            {(deadLetters.error as Error).message}
-          </p>
+        ) : deadLetters.error && items.length === 0 ? (
+          <ErrorState
+            message={adminErrorMessage(deadLetters.error)}
+            onRetry={() => void deadLetters.refetch()}
+          />
         ) : items.length === 0 ? (
           <p className="p-4 text-sm text-muted-foreground">没有死信</p>
         ) : (
+          <>
+          {deadLetters.error ? (
+            <div className="px-4 pt-3">
+              <ErrorState
+                inline
+                message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(deadLetters.error)}`}
+                onRetry={() => void deadLetters.refetch()}
+              />
+            </div>
+          ) : deadLetters.isFetching ? (
+            <UpdatingNotice className="px-4 pt-2" />
+          ) : null}
           <Table>
             <TableHeader>
               <TableRow>
@@ -850,7 +882,7 @@ function DeadLettersTab() {
                       size="sm"
                       variant="ghost"
                       disabled={requeue.isPending}
-                      onClick={() => requeue.mutate(row.id)}
+                      onClick={() => setRequeueing(row)}
                     >
                       <RotateCcw className="mr-1 h-3.5 w-3.5" />
                       重投
@@ -872,6 +904,7 @@ function DeadLettersTab() {
               ))}
             </TableBody>
           </Table>
+          </>
         )}
         {deadLetters.data ? (
           <div className="px-4 pb-3 pt-1">
@@ -891,6 +924,43 @@ function DeadLettersTab() {
           </div>
         ) : null}
       </div></CardContent>
+
+      <Dialog
+        open={requeueing !== null}
+        onOpenChange={(open) => {
+          if (!open) setRequeueing(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>重投死信 #{requeueing?.id}</DialogTitle>
+            <DialogDescription>
+              把{" "}
+              {requeueing
+                ? requeueing.event.type_label ?? eventTypeLabel(requeueing.event.type)
+                : ""}
+              （{requeueing?.event.type}）重新排入 agent #{requeueing?.agent_id}{" "}
+              的唤醒队列，agent 可能再次收到同一条事件；投递记录保留。
+            </DialogDescription>
+          </DialogHeader>
+          {requeue.error ? (
+            <p role="alert" className="text-sm text-destructive">
+              {`重投失败：${adminErrorMessage(requeue.error)}`}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRequeueing(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={requeue.isPending}
+              onClick={() => requeueing && requeue.mutate(requeueing.id)}
+            >
+              {requeue.isPending ? "重投中…" : "重投"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog
         open={discarding !== null}
@@ -920,12 +990,12 @@ function DeadLettersTab() {
             />
           </div>
           {discard.error ? (
-            <p className="text-sm text-destructive">
-              {(discard.error as Error).message}
+            <p role="alert" className="text-sm text-destructive">
+              {`丢弃失败：${adminErrorMessage(discard.error)}`}
             </p>
           ) : null}
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setDiscarding(null)}>
+            <Button variant="outline" onClick={() => setDiscarding(null)}>
               取消
             </Button>
             <Button
@@ -1090,10 +1160,11 @@ function SubscriptionsTab({
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
             </div>
-          ) : subscriptions.error ? (
-            <p className="p-4 text-sm text-destructive">
-              {(subscriptions.error as Error).message}
-            </p>
+          ) : subscriptions.error && items.length === 0 ? (
+            <ErrorState
+              message={adminErrorMessage(subscriptions.error)}
+              onRetry={() => void subscriptions.refetch()}
+            />
           ) : items.length === 0 ? (
             <p className="p-4 text-sm text-muted-foreground">
               {eventType || hasBudget
@@ -1101,6 +1172,18 @@ function SubscriptionsTab({
                 : "还没有任何 agent 配置订阅"}
             </p>
           ) : (
+            <>
+            {subscriptions.error ? (
+              <div className="px-4 pt-3">
+                <ErrorState
+                  inline
+                  message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(subscriptions.error)}`}
+                  onRetry={() => void subscriptions.refetch()}
+                />
+              </div>
+            ) : subscriptions.isFetching ? (
+              <UpdatingNotice className="px-4 pt-2" />
+            ) : null}
             <div className="grid gap-2 p-3 md:grid-cols-2">
               {items.map((row) => {
                 const orphan = row.agent_name === null;
@@ -1156,6 +1239,7 @@ function SubscriptionsTab({
                 );
               })}
             </div>
+            </>
           )}
           {subscriptions.data ? (
             <div className="px-4 pb-3 pt-1">
@@ -1203,7 +1287,7 @@ function SubscriptionDetail({ agentId }: { agentId: AgentId }) {
   if (detail.error) {
     return (
       <ErrorState
-        message={(detail.error as Error).message}
+        message={adminErrorMessage(detail.error)}
         onRetry={() => void detail.refetch()}
       />
     );
@@ -1332,6 +1416,7 @@ function EventTypeSelect({
                   <CommandItem
                     key={option.type}
                     value={option.type}
+                    keywords={eventTypeSearchKeywords(option)}
                     onSelect={() => {
                       onChange(option.type);
                       setOpen(false);
@@ -1404,12 +1489,16 @@ function PublishDialog({
 
   const publish = useMutation({
     mutationFn: (input: AdminPublishEventInput) => publishAdminEvent(input),
-    onSuccess: () => {
+    onSuccess: (result) => {
       setConfirming(false);
       onOpenChange(false);
       setSubjectId("");
       setPayload("{}");
       setDedupeKey("");
+      toast.success(
+        `${result.created ? "已发布" : "事件已存在（dedupe_key 命中），未重复创建"} #${result.event.id}：` +
+          `唤醒 ${result.woken_agents.length} 个 agent，跳过 ${result.skipped_agents.length} 个`
+      );
       void queryClient.invalidateQueries({ queryKey: ["admin", "events"] });
       void queryClient.invalidateQueries({ queryKey: ["admin", "dead-letters"] });
     },
@@ -1510,7 +1599,7 @@ function PublishDialog({
           </div>
           {publish.error ? (
             <p className="text-sm text-destructive">
-              {(publish.error as Error).message}
+              {`发布失败：${adminErrorMessage(publish.error)}`}
             </p>
           ) : null}
           <DialogFooter>
@@ -1551,6 +1640,11 @@ function PublishDialog({
               2
             )}
           </pre>
+          {publish.error ? (
+            <p role="alert" className="text-sm text-destructive">
+              {`发布失败：${adminErrorMessage(publish.error)}`}
+            </p>
+          ) : null}
           <DialogFooter>
             <Button variant="ghost" onClick={() => setConfirming(false)}>
               返回
@@ -1676,6 +1770,7 @@ function TypeFilter({
                   <CommandItem
                     key={option.type}
                     value={option.type}
+                    keywords={eventTypeSearchKeywords(option)}
                     onSelect={() => toggle(option.type)}
                   >
                     <Check

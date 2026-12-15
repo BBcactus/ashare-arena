@@ -1,5 +1,5 @@
 import { StockSearchInput } from "@/components/market/stock-search-input";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { Info } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -10,10 +10,10 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useMarketSession } from "@/lib/market-index-api";
@@ -22,6 +22,7 @@ import type { TradeScope } from "@/lib/account-scope";
 import type { OrderSide } from "@/lib/types";
 import { auctionPhaseOf, type AuctionPhase } from "@/lib/time";
 import { cn } from "@/lib/utils";
+import { orderSubmitReason } from "./order-submit-reason";
 
 interface OrderPanelProps {
   /** 从持仓表点「卖出」时带入的预填值。 */
@@ -71,6 +72,10 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
   const [price, setPrice] = useState("");
   const [qty, setQty] = useState("");
   const [message, setMessage] = useState<string | null>(null);
+  const priceId = useId();
+  const qtyId = useId();
+  const scopeHintId = useId();
+  const reasonId = useId();
 
   // 竞价子时段按墙钟推进；15s 一次，跨 09:20 / 09:25 / 09:30 边界后提示能及时切换。
   useEffect(() => {
@@ -101,13 +106,16 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
     return { amount: p * q, fee: Math.max(p * q * 0.00025, 5) };
   }, [price, qty]);
 
-  const canSubmit =
-    scope !== null &&
-    /^\d{6}$/.test(code.trim()) &&
-    Number(price) > 0 &&
-    Number.isInteger(Number(qty)) &&
-    Number(qty) > 0 &&
-    !place.isPending;
+  const submitReason = orderSubmitReason({
+    scope,
+    code,
+    price,
+    qty,
+    pending: place.isPending,
+  });
+  const canSubmit = scope !== null && submitReason === null;
+  const submitDescribedBy =
+    scope === null ? scopeHintId : submitReason ? reasonId : undefined;
 
   const submit = () => {
     setMessage(null);
@@ -136,7 +144,6 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
   };
 
   return (
-    <TooltipProvider delayDuration={200}>
       <Card>
         <CardHeader>
           <CardTitle>下单</CardTitle>
@@ -168,11 +175,17 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
               <StockSearchInput value={code} onChange={setCode} label="搜索下单股票" />
             </div>
             <div className="space-y-1">
-              <p className="flex items-center gap-0.5 text-xs text-muted-foreground">
-                限价
+              <div className="flex items-center gap-0.5">
+                <Label
+                  htmlFor={priceId}
+                  className="text-xs font-normal text-muted-foreground"
+                >
+                  限价
+                </Label>
                 <HintIcon label="限价说明" content="限价拦截，按盘口成交" />
-              </p>
+              </div>
               <Input
+                id={priceId}
                 value={price}
                 inputMode="decimal"
                 placeholder="10.00"
@@ -180,11 +193,17 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
               />
             </div>
             <div className="space-y-1">
-              <p className="flex items-center gap-0.5 text-xs text-muted-foreground">
-                数量（股）
+              <div className="flex items-center gap-0.5">
+                <Label
+                  htmlFor={qtyId}
+                  className="text-xs font-normal text-muted-foreground"
+                >
+                  数量（股）
+                </Label>
                 <HintIcon label="数量说明" content="100 股起，科创 200" />
-              </p>
+              </div>
               <Input
+                id={qtyId}
                 value={qty}
                 inputMode="numeric"
                 placeholder="100"
@@ -195,7 +214,7 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
 
           <div className="flex flex-wrap items-center justify-end gap-2 text-xs text-muted-foreground">
             {scope === null ? (
-              <span>这个账户还没绑定 agent，不能下单</span>
+              <span id={scopeHintId}>这个账户还没绑定 agent，不能下单</span>
             ) : side === "buy" ? (
               <span>
                 可用 {cash ?? "-"} 元
@@ -211,12 +230,24 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
             )}
           </div>
 
-          <Button className="w-full" disabled={!canSubmit} onClick={submit}>
+          <Button
+            className="w-full"
+            disabled={!canSubmit}
+            aria-describedby={submitDescribedBy}
+            onClick={submit}
+          >
             {place.isPending ? "提交中…" : side === "buy" ? "买入" : "卖出"}
           </Button>
 
+          {submitReason ? (
+            <p id={reasonId} className="text-xs text-muted-foreground">
+              {submitReason}
+            </p>
+          ) : null}
+
           {message ? (
             <p
+              role={place.isError ? "alert" : "status"}
               className={cn(
                 "text-xs",
                 place.isError ? "text-destructive" : "text-muted-foreground"
@@ -232,6 +263,5 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
           ) : null}
         </CardContent>
       </Card>
-    </TooltipProvider>
   );
 }

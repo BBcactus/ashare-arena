@@ -145,7 +145,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）、`WEEKLY_MANUAL_BYPASS_CAP`（默认 true；周更任务手动触发的每日上限语义见上）。
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑（**例外：`auction-process`（item 497）、`screen-live`（item 498）、`pulse` / `sector-flow-live` / `sector-flow-recon`（item 499）已解耦**——它们都无条件注册，开关只在后台 `collection.<id>.enabled`（`auction_process` 默认关 = 先 shadow；`screen_live` / `pulse` / `sector_flow_live` / `sector_flow_recon` 默认开，迁前 env 就是 True），改配置即时生效、不用重启；`auction-process` 的读侧 `expected_frames` 也跟随后台间隔算，不再按 env 的 20s）。时点默认值是代码事实（交易所规则 + 文档铁律），但后台页面可通过 `collection.<端点>.at` 在铁律窗口（`at_min`/`at_max`）内调整；数据健康守卫按生效时点判定，不会误报。
-- 状态：`GET /api/v1/system/schedule`（任务表、今日已跑、在跑）；手动补跑 `POST /api/v1/system/schedule/run`。
+- 状态：`GET /api/v1/system/schedule`（任务表、今日已跑、在跑）；手动补跑 `POST /api/v1/system/schedule/run`。两条路由都挂 `OwnerOrServiceDep`（`require_owner_or_service`）：只接受 owner key（`X-ZT-Key`）或服务间 token（`X-Arena-Service-Token`）；agent apikey / 用户 JWT 403，缺凭证 401（dev 环境仅在显式 `DEV_ANONYMOUS_FALLBACK=true` 时保留无凭证兜底）。
   启动时 `_ensure_week_history` 完成之前，周更任务在该接口里报 `weekly_history_ready=false`、
   `weekly_attempts=null`、`next_run=null`（页面显示「—」而不是拿空账本算出一个错误时点）；
   恢复完成后恢复正常。
