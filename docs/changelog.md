@@ -11,6 +11,33 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：安全整改 B——Host 头注入与安装链路完整性（VULN-03 / VULN-04，task 130，2026-12-15）
+
+- **VULN-03 Host 头注入**：`/api/v1/install.md`、`/api/v1/install/{slug}.md`、`/api/v1/skill.zip`、`/api/v1/listener/install.sh`、`/api/v1/listener/install.ps1`、`/api/v1/listener/package`、`connect`、`agent/bootstrap` 等对外分发内容原先按请求 `Host`（及可信代理头）动态渲染地址，扫描用 `Host: zzqx-evil.example.com` 即可把 install.md 27 处、install.sh 2 处改道到攻击者域。修法：
+  1. `backend/app/shared/kernel/base_url.py::public_base()` 改为受控解析——`PUBLIC_BASE_URL` 配置即无条件返回，忽略 `Host` / `X-Forwarded-*`；否则只接受命中 `PUBLIC_ALLOWED_HOSTS` 白名单的请求 `Host` 或 `X-Forwarded-Host`（`TRUST_PROXY_HEADERS=true` 才读代理头，代理头不命中则忽略并回落到白名单内请求 Host）；未配置且未命中时**不反射请求 Host**：非 dev 环境启动期由 `auth_config_problems` 拒绝启动，运行期再兜底 `400`（`public_base.unconfigured` / `public_base.host_not_allowed`，错误信息不回显请求 Host）；只有 `APP_ENV=dev/test/local` 且两者都未配置时才允许回落到本机 loopback / `testserver` / `test`。
+  2. `backend/app/core/config.py` 新增 `public_allowed_hosts`（env `PUBLIC_ALLOWED_HOSTS`，逗号/分号分隔 `host` 或 `host:port`，规范化小写、剥离默认端口 80/443；带端口条目精确匹配端口）；`backend/app/core/auth_config.py` 非 dev 启动校验新增「`PUBLIC_BASE_URL` 未配置且 `PUBLIC_ALLOWED_HOSTS` 为空 → 拒绝启动」以及 `PUBLIC_BASE_URL` 形态校验（http/https、有主机名、无 userinfo/查询串/引号/反斜杠/`..`）。
+  3. 对外 URL 拼装收口：`agent/api/listener_routes.py::_base_url` 原先直读 `str(request.base_url)`（连 `PUBLIC_BASE_URL` 都没走），改为 `public_base`；`identity/api/user_routes.py` 心跳落库 `endpoint` 由 `str(request.base_url)` 改为 `public_base`。复核 `identity/api/routes.py`、`install_docs.py`、`user_routes.py`、`notification` 回调 URL 等均已经过 `public_base`，无其他对外可见的 Host 直读（`mcp_http` 的 `INTERNAL_BASE_URL`、`mcp_server` CLI 默认值属内部/配置面，不动；`is_internal_base` 保留）。
+- **VULN-04 安装链路完整性**：
+  - `agent/listener/bundle.py`：`build_zip` 改固定 zip 条目时间戳（`2026-01-01`），保证同输入字节级可复现；新增 `build_package()` 同源产出 `(blob, {version, sha256, size})`。
+  - `/api/v1/listener/package` 响应头新增 `x-package-sha256` / `x-package-size`；新增 `GET /api/v1/listener/package/manifest`（`api_ok` envelope，`data={version, sha256, size}`），与 `/package` 同源构建、跨请求哈希一致。
+  - `agent/listener/install_scripts.py`（sh + ps1）：下载运行包后、解压前取 manifest 摘要校验 sha256（sh 依次用 `sha256sum` / `shasum -a 256` / `$PYTHON` 兜底；ps1 用 `Get-FileHash`），不匹配、拿不到清单、清单非法 JSON/格式/版本不符一律 fail closed 报「校验和不匹配」并清理产物；`--base-url` / `-BaseUrl` 严格校验（只接受 http/https、合法主机/端口，拒绝 userinfo `@`、空白/控制字符、引号/反斜杠、查询串/片段与 `..` 路径穿越）；明文 http 打印风险警告（不强制拒绝以兼容内网 http 部署），新增 `--require-https` / `-RequireHttps` 强制 HTTPS。listener 版本 1.2.19 → 1.2.20（版本门禁）。
+  - `identity/api/install_docs.py`：接入文档补生产 HTTPS 提示（`PUBLIC_BASE_URL=https://...`/`deployment.md`）、运行包 sha256 校验与 `--base-url`/`--require-https` 说明。
+  - 技能包：新增 HTTP 用例锁定 `/api/v1/skill/manifest` 的 `zip_sha256`/`size` 与 `/api/v1/skill.zip` 字节一致；listener `skill_sync.py` 既有 `zip_sha256` + 逐文件校验保留（未改）。
+- **测试（先红后绿）**：新增 `backend/tests/test_host_header_injection.py`（`PUBLIC_BASE_URL` 最高优先 + 忽略 Host/代理头；白名单命中/未命中、端口与大小写归一化、`TRUST_PROXY_HEADERS` 开关与多段 XFH；dev 只回落 loopback/`testserver`/`test`；非 dev 未配置请求 400；connect/bootstrap/package manifest 全端点矩阵；`Host: zzqx-evil.example.com / localhost / 169.254.169.254` 与 `X-Forwarded-Host: evil`）与 `backend/tests/test_install_integrity.py`（运行包跨秒字节一致、manifest/响应头/实际字节一致、skill.zip/manifest 一致；真跑 shell：正常包通过、篡改 1 字节的合法 zip 被拒、manifest 缺失/非法 JSON/非法摘要/版本不符 fail closed；`validate_base_url` 5 正例 + 13 反例；`--require-https`、http 告警、非法 base-url 不发任何网络请求；ps1 静态契约与有 PowerShell 时的纯函数真跑）；更新 `test_public_base.py` / `test_auth_config.py`（非 dev 必配 `PUBLIC_BASE_URL` 或白名单、形态校验、请求 Host 不反射）。**改前基线（origin/develop 7c03da49）**新增/改动用例 **50 failed / 17 passed**：`/api/v1/install.md` 在 `Host: zzqx-evil.example.com` 下输出 `服务地址：http://zzqx-evil.example.com`；`/api/v1/listener/install.sh` 即使配置 `PUBLIC_BASE_URL` 仍按请求 Host 渲染；篡改 1 字节的运行包被直接解压输出 `DONE`（rc=0）；`/api/v1/listener/package/manifest` 404。**改后**定向集合（host 注入 + 安装完整性 + public_base + auth_config + install_docs + distribution + skill_package）**155 passed / 5 skipped**（skip 为本机无 PowerShell 的 ps1 运行时用例；静态契约用例必跑）。
+- **门禁**（临时库 `arena_r130_c52a64ea_75dd7f58e376`：全新 `alembic upgrade head` → 126 张表 / head `20261290_order_skip_visibility`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指该库，全程去代理变量，跑完 `DROP DATABASE ... WITH (FORCE)`）：
+  - 全量 `pytest -q -p no:randomly` → **6967 passed / 72 skipped / 0 failed（360.46s，exit 0，最终树）**；
+  - `ruff check app tests` → All checks passed（exit 0）；
+  - `mypy app` → **540 errors / 119 files**，与基线 `origin/develop`(7c03da49) 540/119 错误行集合 diff **0 新增 / 0 减少**；
+  - `python scripts/check_docs.py` → 0 error / 0 warning（exit 0）；
+  - `.claude/skills/arena-backend/scripts/check-layering.py` → **0 个新增违规 / 4 个存量**（exit 0）；`check-migration.py` → 138 个迁移、**0 新增 / 1 存量**、单头（exit 0）；`alembic heads` 单头 `20261290_order_skip_visibility`；`alembic check` → No new upgrade operations detected（exit 0）；
+  - `python -m scripts.check_changelog_monotonic` → 575 → 576 段（纯新增，exit 0）；`python -m scripts.check_listener_version_bump --base origin/develop` → 1.2.19 → 1.2.20（exit 0）；
+  - `backend/tests/test_skill_package.py` → 绿（`references/tools-index.md` 10066 字节，预算 10240，未改预算常量）。
+- **已知限制 / 未覆盖**：
+  - 本机无 PowerShell（`pwsh`/`powershell` 均不存在），ps1 的 `Assert-BaseUrl` / `Get-ManifestSha256` / `Assert-PackageSha256` 运行时用例 skip，仅静态契约在本机验证；需在带 PowerShell 的环境补跑。
+  - `PUBLIC_ALLOWED_HOSTS` 只支持精确 `host` / `host:port`（不含通配符/子域通配）；白名单命中后输出的 scheme 优先取可信 `X-Forwarded-Proto`，否则取请求 scheme。
+  - 明文 `http://` 仅告警、不强制拒绝（保留现有内网 http 部署兼容）；生产 TLS 依赖部署侧 nginx 并配 `PUBLIC_BASE_URL=https://...`（`docs/deployment.md` 已给最小 TLS 示例）。响应头缺口/Server 版本回显属 VULN-09（整改 D），本片未做。
+  - 既有 `tests/test_listener_posix_supervisor.py::test_same_version_reinstall_waits_old_soft_wrap_then_succeeds` 在满载时偶发时序竞态（stub `wait_online` 立即返回后 `supervisor_alive` 抢在 run.sh 写 pidfile 前检查），单跑/复跑通过；本片未改其被测函数，非本片引入。
+
 ### ✅ 已落地：MCP 工具错误透传结构化拒因 detail（roadmap 三·五 #5 局部，design §9 最小切片，2026-12-15）
 
 - **缺陷**：REST 拒因是 `{code, message, data:{code, message, detail}}`，`detail` 里带着可操作的事实——`required/available/est_fee`（差多少钱）、`expected/suggest`（改哪个参数）、`phase/trade_date/as_of`（哪个时段）、`price/limit_up/limit_down`（价格区间到哪）。但 `backend/app/agent/api/mcp_server.py::_request` 在 HTTP≥400 时只取 `data.code` 与 `message` 构造 `ArenaError`，`_gap()` 渲染成一行 `[code] message｜下一步：<hint>`：**detail 整段丢弃**。agent 只知道「被拒了」，只能原样重试或多打一次查询工具去猜原因——正是 `docs/design/execution-chain.md` §9 要解决的断点。

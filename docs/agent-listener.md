@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-15
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -1040,9 +1040,10 @@ bearer_token_env_var = "ARENA_AGENT_KEY"
 
 | 地址 | 内容 | 鉴权 |
 |---|---|---|
-| `GET /api/v1/listener/install.ps1` | Windows 安装脚本（带 BOM，base_url 已内联） | 公开 |
-| `GET /api/v1/listener/install.sh` | macOS/Linux 安装脚本（同上） | 公开 |
-| `GET /api/v1/listener/package` | listener 运行包 zip（含版本号响应头 `x-listener-version`） | 公开 |
+| `GET /api/v1/listener/install.ps1` | Windows 安装脚本（带 BOM，base_url 已内联；下载运行包后解压前校验 sha256，非法/明文 http 地址告警，`-RequireHttps` 可强制 HTTPS） | 公开 |
+| `GET /api/v1/listener/install.sh` | macOS/Linux 安装脚本（同上，`--require-https`） | 公开 |
+| `GET /api/v1/listener/package` | listener 运行包 zip（确定性构建；响应头 `x-listener-version` / `x-package-sha256` / `x-package-size`） | 公开 |
+| `GET /api/v1/listener/package/manifest` | 运行包清单 `{version, sha256, size}`，与 `/package` 同源构建 | 公开 |
 | `GET /api/v1/listener/version` | `{version, capabilities, min_python}` | 公开 |
 | `GET /api/v1/listener/status` | 本 agent 的在线/版本/缺失能力自查 | apikey |
 

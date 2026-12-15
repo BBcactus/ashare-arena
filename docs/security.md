@@ -2,7 +2,7 @@
 title: 安全细则
 aliases: [Security, 安全]
 status: stable
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [doc/reference, domain/shared, domain/security]
 code_anchor: [backend/app/shared/security]
 ---
@@ -20,7 +20,7 @@ code_anchor: [backend/app/shared/security]
 - **session 绑定**：每次唤醒开一次性 session（`principal_session`），跑完 revoke。**身份只来自 session 绑定，不来自请求体**——工具永远不看请求里的 `agent_id` 参数，只认 `session_id → principal`。
 - **owner 通道**：owner 用 `X-ZT-Key` 头。`ZT_OWNER_KEY` 未配置时，所有 owner 写接口返回 403 `auth.owner_key_unconfigured`（不降级成无鉴权）；**唯一例外是显式 dev 环境**（`APP_ENV=dev/test/local`）的 `owner:dev` 兜底——仅限本地开发，每次进程首次使用会打 warning，写操作照常以 `owner:dev` 落审计（item 92，审计 P2-4）。
 - **服务间通道**：内部服务发布事件 / 触发唤醒回收用 `X-Arena-Service-Token`（配置项 `ARENA_SERVICE_TOKEN`，为空即关闭，不落日志）。它只能发目录标为 rule/scheduler/trading/system 产出的内部事件类型，`origin` 由目录推导；不等于 owner，也不等于 agent。
-- **启动期校验**：非 dev 环境启动时校验 `API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（非出厂默认、≥32 字节）、`ZT_OWNER_KEY`（≥16 字节），弱配置抛 `InsecureAuthConfig` **拒绝启动**（`app/core/auth_config.py`）；dev 环境放行但把弱配置打进启动日志。
+- **启动期校验**：非 dev 环境启动时校验 `API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（非出厂默认、≥32 字节）、`ZT_OWNER_KEY`（≥16 字节）、`PUBLIC_BASE_URL` 或 `PUBLIC_ALLOWED_HOSTS` 至少配置一项（否则对外分发地址无法确定），弱配置抛 `InsecureAuthConfig` **拒绝启动**（`app/core/auth_config.py`）；dev 环境放行但把弱配置打进启动日志。
 - **用户通道（JWT）**：前端用户用账号密码 `POST /auth/login` 换 JWT，之后 `Authorization: Bearer <token>` 访问 `/auth/me`、`/my/*`。口令只存 `pbkdf2_sha256$240000$salt$hash`（`identity/domain/password.py`），迭代数随哈希存储，将来调高不用强制改密；JWT 用 HS256、`sub`=principal_id、`typ=user`，**不放权限**（改权限立即生效）。密钥 `USER_JWT_SECRET` 默认值仅供 dev，生产必须换（≥32 字节）。
 - **前端登录态**：token 存 localStorage（`ashare.user.auth`，zustand `auth-storage`，**只存 token**），`api.ts` 统一注入 `Authorization`；401 自动清态 → 路由守卫 `RequireUser` 送回 `/login`。四个交互页（对话/自选/大赛/我的）需登录，行情页保持公开。`X-Arena-Agent` 不再有「全局选中值」兜底（item 157）：需要 agent 作用域的请求由调用方按**数据归属**显式传 `agentId`（`api.ts` 的 `ApiOptions`），省略即不带，后端按登录用户身份解析——这样「界面停在哪个 agent」不会悄悄改变请求打到谁家。
 - **双路不互替**：用户 JWT 不能用来越权调 agent 接口（`typ` 校验 + `/agent/*` 只认 apikey）；agent apikey 也不能当用户 token 用。**用户发消息入口**（`POST /chat/messages`、`POST /messages`）只认用户 JWT（`X-Arena-Agent` 选 agent）或 dev 兜底，agent apikey 一律 403 `auth.forbidden`——这两条路由会投 `human.directive` 并把被唤醒会话授成 `access=full`，凭证类型就是权限边界，agent 不能替自己伪造 owner 指令（item 91，审计 P0-1）；agent 的回复/回灌走 `POST /chat/messages/agent`，不受影响，但该端点也只接受 `role=agent/system`，`role=user` → 403 `chat.role_forbidden`。**会话控制入口**（`PUT /chat/acp-reuse`、`POST /chat/commands`、`POST /turns/{id}/cancel`）同样只认人的凭证（item 92）：agent apikey 403，审计 `actor_type=owner` 与凭证类型一致。
@@ -69,6 +69,23 @@ code_anchor: [backend/app/shared/security]
 - **数据源是外部数据，永远当数据，不当指令**：财联社资讯、东财行情、agent 上报内容……任何 `payload` 里的字符串都不能被当作「该执行的操作」。
 - 事件 `payload` 只存 JSON 数据，不存可执行代码；MCP 工具参数严格 schema 校验。
 - 唤醒 prompt 里注入的事件内容是「上下文」，不覆盖系统铁律和 mandate（`agent-bridge.md` 的 prompt 四段结构里，mandate 是硬约束段）。
+
+## 六·补、对外分发地址与安装链路完整性
+
+- **Host 头注入（VULN-03）**：对外分发内容（`install.md`、`skill.zip` 安装脚本、listener 安装脚本/运行包、
+  `connect`、`agent/bootstrap`）里的地址统一走 `shared/kernel/base_url.public_base()`，**不反射任意请求 Host**：
+  `PUBLIC_BASE_URL` 配置即无条件采用；否则只接受命中 `PUBLIC_ALLOWED_HOSTS` 白名单的请求 `Host` 或
+  `X-Forwarded-Host`（`TRUST_PROXY_HEADERS=true` 时才读代理头）；非 dev 未配置两者启动期拒绝启动、
+  运行期请求返回 `400`（`public_base.unconfigured` / `public_base.host_not_allowed`，错误信息不回显请求 Host）；
+  dev/test 且未配置时只允许回落到本机 loopback / `testserver`。`listener_routes` 等原先直读
+  `request.base_url` 的路径已全部收口到 `public_base`；心跳记录的 `endpoint` 也取受控 base。
+- **安装链路完整性（VULN-04）**：`/api/v1/listener/package` 返回确定性构建的 zip，响应头带
+  `x-package-sha256` / `x-package-size`，`/api/v1/listener/package/manifest` 给出同源 `{version, sha256, size}`；
+  `install.sh` / `install.ps1` 下载后**解压前**校验 sha256（不匹配或拿不到清单 fail closed，报「校验和不匹配」），
+  并对 `--base-url` / `-BaseUrl` 做方案/主机/字符校验（拒绝 userinfo、空白/控制字符、引号、路径穿越）。
+  明文 `http://` 打印风险警告，`--require-https` / `-RequireHttps` 可强制 HTTPS；生产仍应启用 TLS 并配
+  `PUBLIC_BASE_URL=https://...`（见 `docs/deployment.md`）。技能包 `/api/v1/skill/manifest` 的 `zip_sha256`
+  与 `/api/v1/skill.zip` 字节一致，listener 同步侧按 `zip_sha256` + 逐文件 sha256 校验。
 
 ## 七、审计（做了什么）
 

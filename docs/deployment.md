@@ -2,7 +2,7 @@
 title: 部署运维
 aliases: [Deployment, 部署]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-15
 tags: [doc/guide, domain/ops]
 code_anchor: []
 ---
@@ -52,18 +52,35 @@ redis:7（队列 wake_queue / 缓存 / 租约）
 
 ## 二·补、公网域名与反向代理
 
-对外地址**不写死在代码里**：`PUBLIC_BASE_URL` → 可信代理头 → 请求自身，三档取第一个（`backend/app/shared/kernel/base_url.py`）。install 文档、MCP 模板、`connect` 返回的地址、技能包里的脚本地址都走这一处，所以换域名只改环境变量。
+对外地址**不写死在代码里**（`backend/app/shared/kernel/base_url.py`）：install 文档、MCP 模板、
+`connect` 返回的地址、技能包里的脚本地址、listener 安装脚本/运行包全部走这一处，换域名只改环境变量。
+优先级与安全边界（防 Host 头注入）：
+
+1. **`PUBLIC_BASE_URL`（生产必配）**：配了就无条件用它，请求 `Host` / `X-Forwarded-*` 一律忽略；
+2. 没配时，`TRUST_PROXY_HEADERS=true` 才读 `X-Forwarded-Proto` / `X-Forwarded-Host`，且 Host 必须命中
+   `PUBLIC_ALLOWED_HOSTS` 白名单才采信；
+3. 请求 `Host` 同样必须命中 `PUBLIC_ALLOWED_HOSTS` 白名单才会被采用（逗号分隔，`host` 或 `host:port`，
+   规范化小写、默认端口 80/443 剥离；白名单只写 `host` 时只放行无端口/默认端口，写了 `host:port` 就只放行该端口）；
+4. 只有 `APP_ENV=dev/test/local` 且 `PUBLIC_BASE_URL` 与白名单都为空时，才允许回落到本机 loopback /
+   `testserver` / `test`（测试客户端）的 `request.base_url` 以便本地开发（局域网 IP / 自定义主机名访问本地后端请配白名单）；
+5. 其余情况**不许把请求 Host 反射进对外分发内容**：请求直接 `400`（`public_base.host_not_allowed` /
+   `public_base.unconfigured`）；**非 dev 环境两者都没配会启动期拒绝**（`auth_config.py` 的
+   `PUBLIC_BASE_URL 未配置且 PUBLIC_ALLOWED_HOSTS 为空`）。
 
 ```nginx
-# /etc/nginx/sites-enabled/ashare-arena.conf（HTTPS 由 certbot 补）
+# /etc/nginx/sites-enabled/ashare-arena.conf（最小 TLS 示例；证书由 certbot 或你的 CA 签发）
 server {
-    listen 80;
+    listen 443 ssl http2;
     server_name ashare-arena.cn;
+    ssl_certificate     /etc/letsencrypt/live/ashare-arena.cn/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/ashare-arena.cn/privkey.pem;
     client_max_body_size 10m;
 
     location / {
         proxy_pass http://127.0.0.1:8700;
         proxy_http_version 1.1;
+        # 原样透传 Host：PUBLIC_ALLOWED_HOSTS 未配时用它拼对外地址；不要改写成 127.0.0.1:8700。
+        # `$host` 会剥掉端口；需要保留端口时用 `$http_host`。生产仍建议直接配 PUBLIC_BASE_URL。
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -72,18 +89,27 @@ server {
         proxy_read_timeout 3600s;
     }
 }
+
+server {
+    listen 80;
+    server_name ashare-arena.cn;
+    return 301 https://$host$request_uri;
+}
 ```
 
-生产后端 `.env` 三行（缺一行就可能拼出 `http://127.0.0.1:8700`）：
+生产后端 `.env` 三行（缺一行就可能拼出 `http://127.0.0.1:8700`，或直接拒绝启动）：
 
 ```bash
 PUBLIC_BASE_URL=https://ashare-arena.cn
 TRUST_PROXY_HEADERS=true
 CORS_ORIGINS=https://ashare-arena.cn
+# 可选：不用 PUBLIC_BASE_URL、只按 Host 白名单推导对外地址时配置（逗号分隔 host 或 host:port）
+# PUBLIC_ALLOWED_HOSTS=ashare-arena.cn,172.16.84.137
 ```
 
 - `PUBLIC_BASE_URL` 一改，`install.md`、`connect` 里的 MCP 配置、`skill.zip` 里的安装脚本全部跟着变，不需要改文档。
-- `TRUST_PROXY_HEADERS=true` 才认 `X-Forwarded-*`；直连后端（不经代理）时保持 `false`，否则客户端能伪造 `Host` 拼出任意地址。
+- `TRUST_PROXY_HEADERS=true` 才认 `X-Forwarded-*`；直连后端（不经代理）时保持 `false`。即便开了，`X-Forwarded-Host`
+  也必须在 `PUBLIC_ALLOWED_HOSTS` 白名单里，否则不采信。
 - agent 的 MCP 端点是 `https://ashare-arena.cn/mcp`（Streamable HTTP），`/api` 只是给人看的前端接口。
 - 内部进程（`collector` / `matcher`）调后端仍走 `ARENA_INTERNAL_BASE_URL`（默认 `127.0.0.1:8700`），不走公网域名。
 
@@ -111,6 +137,22 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
 > 要用 `$http_host` 才保留端口；白名单已覆盖不带端口形式，所以 `$host` 即可）；
 > 不要把 Host 改写成 `127.0.0.1:8700`，否则后端看到的 Host 既不是用户域名，
 > 反向代理日志里也看不出真实入口。不要为绕过检查关掉 DNS-rebinding 防护或把白名单设成全放行。
+
+### 二·补·2、安装链路完整性（HTTPS 与运行包校验）
+
+- **生产应启用 HTTPS**：官方安装方式是 `curl -fsSL <base>/api/v1/listener/install.sh | sh -s -- ...`，
+  脚本再下载运行包；明文 `http://` 可被同网段中间人篡改脚本或运行包。部署侧按上面的 nginx TLS 示例启用
+  443 并把 `PUBLIC_BASE_URL` 设为 `https://...`。安装脚本遇到 `http://` 会打印风险警告；加
+  `--require-https`（sh）或 `-RequireHttps`（PowerShell）可强制拒绝明文地址。
+- **运行包校验**：`GET /api/v1/listener/package` 响应头带 `x-package-sha256` / `x-package-size` /
+  `x-listener-version`；`GET /api/v1/listener/package/manifest` 返回同源构建的 `{version, sha256, size}`
+  （zip 条目时间戳固定，同样输入字节级可复现）。`install.sh` / `install.ps1` 下载运行包后、解压前必须
+  比对 sha256（sh 用 `sha256sum` / `shasum -a 256` / Python 兜底；ps1 用 `Get-FileHash`），不匹配或拿不到
+  清单就报「校验和不匹配」并退出，不执行任何包内代码。
+- **脚本入参校验**：`--base-url` / `-BaseUrl` 只接受 `http://` / `https://` 合法主机（可带端口与安全路径），
+  拒绝 userinfo（`@`）、空白/控制字符、引号/反斜杠、查询串/片段与路径穿越。
+- **技能包**：`/api/v1/skill/manifest` 的 `zip_sha256` / `size` 与 `/api/v1/skill.zip` 字节一致；
+  listener 侧技能同步（`skill_sync.py`）下载后已按 `zip_sha256` 与逐文件 sha256 校验。
 
 ## 三、容器化（docker-compose 扩展）
 
