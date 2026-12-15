@@ -78,6 +78,8 @@ class ResetUserPassword:
                 f"口令至少 {MIN_PASSWORD_LEN} 位", code="user.weak_password"
             )
         await self.repo.update_user_password(user.id, password_hash=hash_password(plain))
+        # 改口令即踢下线：版本 +1（与密码更新同一事务），该用户所有旧 JWT 立即 401。
+        await self.repo.bump_user_token_version(user.id)
         await self.repo.commit()
         return PasswordReset(user=user, password=plain, generated=generated)
 

@@ -1322,13 +1322,15 @@ username        text UNIQUE    -- 小写，3-32 位 [a-z0-9_.-]
 password_hash   text           -- pbkdf2_sha256$<iterations>$<salt>$<hash>，绝不存明文
 display_name    text
 status          text           -- active 启用 / disabled 禁用
+token_version   bigint NOT NULL DEFAULT 0  -- JWT 失效水位：改口令/重置时 +1，旧 token 的 ver 落伍即 401
 last_login_at   timestamptz NULL
 created_at      timestamptz
 CREATE INDEX ix_user_account_status (status)
 ```
 
 > **双路身份**：用户走 `/auth/*`（账号密码换 JWT），agent 走 `/agent/*`（`sk-xxx` apikey）。
-> JWT 里只放 `sub`(principal_id)/`uid`(user_account.id)/`name`/`iat`/`exp`/`typ=user`，**不放权限**——权限每次从库读。
+> JWT 里只放 `sub`(principal_id)/`uid`(user_account.id)/`name`/`ver`/`iat`/`exp`/`typ=user`，**不放权限**——权限每次从库读。
+> `ver` = 签发时的 `user_account.token_version`；请求回库比对，改口令 / 管理员重置把版本 +1 后旧 token 全部 401（迁移 `20261293_user_token_version`）。
 
 ### agent（agent 身份 + mandate 授权对象）
 ```

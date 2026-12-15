@@ -18,12 +18,17 @@ from fastapi import Depends, Request
 from app.core.auth_config import dev_anonymous_fallback_enabled
 from app.core.config import settings
 from app.identity.application.agents import APIKEY_PREFIX, Authenticate
-from app.identity.application.users import UserContext, load_user, pick_owned_agent
+from app.identity.application.users import (
+    UserContext,
+    load_user,
+    pick_owned_agent,
+    token_version_matches,
+)
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Forbidden, NotFound, Unauthorized
-from app.shared.kernel.jwt import decode_token
+from app.shared.kernel.jwt import TokenError, decode_token
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +114,9 @@ async def user_identity(
         user = await load_user(repo, payload["subject"])
         if user.user.id != payload["uid"]:
             raise Unauthorized("登录凭证与账号不匹配")
+        if not token_version_matches(payload, user.user):
+            # 改口令 / 管理员重置后旧 token 一律作废；不区分「版本不对」还是「凭证坏」。
+            raise TokenError("登录已失效，请重新登录")
         agent = pick_owned_agent(
             await repo.list_agents_by_owner(
                 user.user.id, include_deleted=include_deleted
@@ -396,6 +404,8 @@ async def user_from_token(token: str) -> UserContext:
         user = await load_user(repo, payload["subject"])
         if user.user.id != payload["uid"]:
             raise Unauthorized("登录凭证与账号不匹配")
+        if not token_version_matches(payload, user.user):
+            raise TokenError("登录已失效，请重新登录")
         return user
 
 

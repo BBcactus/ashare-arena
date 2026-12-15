@@ -101,6 +101,7 @@ def _user_account(row: UserAccountRow) -> UserAccount:
         username=row.username,
         display_name=row.display_name,
         status=row.status,
+        token_version=row.token_version,
         last_login_at=row.last_login_at,
         created_at=row.created_at,
     )
@@ -658,6 +659,19 @@ class SqlIdentityRepository:
             .values(password_hash=password_hash)
         )
         await self.session.flush()
+
+    async def bump_user_token_version(self, user_account_id: UUID) -> int | None:
+        # 用 `token_version = token_version + 1` 而不是「读出来 +1 再写」：
+        # 并发改口令/重置时由数据库行级串行化，不会丢更新、也不会把一次重置算两次。
+        result = await self.session.execute(
+            update(UserAccountRow)
+            .where(UserAccountRow.id == user_account_id)
+            .values(token_version=UserAccountRow.token_version + 1)
+            .returning(UserAccountRow.token_version)
+        )
+        await self.session.flush()
+        new_version = result.scalar_one_or_none()
+        return int(new_version) if new_version is not None else None
 
     async def update_user_status(
         self, user_account_id: UUID, *, status: str

@@ -165,6 +165,13 @@ class IdentityRepositoryPort(Protocol):
 
     async def update_user_password(self, user_account_id: UUID, *, password_hash: str) -> None: ...
 
+    async def bump_user_token_version(self, user_account_id: UUID) -> int | None:
+        """让该用户的旧 JWT 全部失效：`token_version += 1`（数据库原子自增），返回新值。
+
+        必须与密码更新在同一个事务里调用；用户不存在返回 None。
+        """
+        ...
+
     async def update_user_status(self, user_account_id: UUID, *, status: str) -> UserAccount | None:
         """active / disabled；停用后登录与已登录用户都会被拒。"""
         ...

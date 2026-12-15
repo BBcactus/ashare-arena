@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：用户 JWT 改口令 / 管理员重置后失效（P2，2026-12-15）
+
+- **问题**：用户 JWT（`user_jwt_ttl_hours` 默认 7 天）只验签名/过期；账号被盗或口令泄露后，改口令（唯一路径是管理员重置 `ResetUserPassword`）只换 `password_hash`，旧 token 仍可用 7 天，无法踢下线。
+- **修法（expand-only）**：
+  - `user_account` 新增 `token_version bigint NOT NULL DEFAULT 0`（迁移 `20261293_user_token_version`，`down_revision=20261292_order_replaced_by`；加列带默认值，PG11+ 元数据操作不重写表）。
+  - 登录签发 JWT 带 `ver` = 账号当前 `token_version`（`identity/application/users.py`）；`UserDep` / `UserContext` 两条用户 JWT 入口（`api/deps.py` 的 `user_from_token`、`require_agent` 的用户 JWT 分支 `user_identity`）解码后回库比对，不等统一 401 `auth.token_invalid`「登录已失效，请重新登录」，不泄细节。缺 `ver` 的旧 token 按 0 兼容。
+  - `ResetUserPassword` 在密码更新的**同一事务**里 `token_version += 1`（仓储 `bump_user_token_version` 用 `UPDATE ... SET token_version = token_version + 1 RETURNING`，并发不丢更新、一次调用只加一级）；该用户所有旧会话立即失效，其他用户不受影响。
+- **范围说明**：本仓库用户侧没有自助改口令 / 登出入口（`docs/security.md` 缺口「无找回密码」仍在），管理员重置 `POST /api/v1/admin/users/{id}/password` 是唯一改口令路径，已纳入；`change_password`（`/admin/auth/password`）改的是 `admin_user`，走 Cookie 会话且已 revoke 全部会话，与用户 JWT 无关，本轮不改。未新增登出接口（可选口径，避免扩大 API 面）。
+- **用例（真库 + 真 app）**：`backend/tests/test_user_token_version.py` 5 条——重置前 `/auth/me` 200、重置后 401 `auth.token_invalid`、新口令重登 200 且旧口令 403；只影响目标用户；缺 `ver` 旧 token 在 version=0 时兼容、首次改口令后 401；5 路并发重置恰好 +5；真实后台路由 `POST /admin/users/{id}/password` 也踢旧 token。`test_user_auth.py` 补 3 条单测（token 带 `ver`、`token_version_matches` 缺省/畸形/加一、单次重置只 +1）。**变异证据**：把 `deps.py` 的版本比对关掉 → `test_user_token_version.py` **4 failed（`assert 200 == 401`）**，还原后全绿；并发用例不依赖该比对（只验自增原子性）。
+- **门禁**（临时库 `arena_tokver_3e12e4fc7a80`：`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`alembic upgrade head` → `20261293_user_token_version`、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量；跑完 `DROP DATABASE … WITH (FORCE)`）：相关域 `pytest -q -p no:randomly`（user/auth/admin/agents-read/route-guard/security-openapi/migrations）→ **330 passed / 0 failed**；新增用例 8 passed；`ruff check app tests` 通过；mypy → **534 errors / 119 files**（`origin/develop` 当前基线同量；changed files 无新增错误行）；`check_docs.py` 0 error / 0 warning；layering 0 新增 / 4 存量；`check-migration.py` **141 个迁移 / 0 新增 / 1 存量 + 单头**；`alembic check` 无漂移；`alembic_roundtrip_smoke --from-rev 20261292_order_replaced_by --to-rev 20261293_user_token_version` **4 步通过**（upgrade → downgrade → recover）。
+
 ### ✅ 已落地：PR #329 合并前集成——develop #328-#332 合入与迁移重排（2026-12-15）
 
 - **合并**：普通 merge `origin/develop`（`f960499e`，含 #328/#330/#331/#332）进 `MisonL/feat-trading-order-replace`；不 rebase、不 force-push。只解决两处冲突：`backend/tests/test_migrations.py`（头断言改为 `20261292_order_replaced_by`，链为 `20261290_order_skip_visibility` → `20261291_auth_throttle` → `20261292_order_replaced_by`）与 `docs/changelog.md`（保留 develop 的 C/B/A/D 全部段落与本 PR 的 S3 + 评审修复段，两边全文都留）；`docs/api-reference.md` 等其余文件 auto-merge 后核对 `/auth/register`、`/admin/users/{id}/unlock` 与 `PUT /order/{id}`、`POST /order/cancel-all` 均在，未丢 #328-#332 内容。

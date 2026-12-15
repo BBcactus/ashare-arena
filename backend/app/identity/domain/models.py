@@ -161,6 +161,10 @@ class UserAccount:
     username: str
     display_name: str
     status: str = "active"
+    #: JWT 失效水位（`docs/security.md` §一）：改口令 / 管理员重置时 +1，
+    #: 签发时写进 token 的 `ver`，请求回库比对不等即 401。加列前签发的 token
+    #: 没有 `ver`，按 0 处理——账号没改过口令时继续有效。
+    token_version: int = 0
     last_login_at: datetime | None = None
     created_at: datetime | None = None
 

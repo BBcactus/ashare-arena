@@ -139,6 +139,9 @@ class UserAccount(Base):
     password_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
     display_name: Mapped[str] = mapped_column(TEXT, nullable=False)
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    #: JWT 失效水位（迁移 `20261293_user_token_version`）：改口令 / 重置时自增，
+    #: 旧 token 里的 `ver` 随之落伍，全部会话立即失效。
+    token_version: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
     last_login_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
