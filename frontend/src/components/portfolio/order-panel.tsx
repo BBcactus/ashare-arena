@@ -14,7 +14,6 @@ import { Label } from "@/components/ui/label";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useMarketSession } from "@/lib/market-index-api";
@@ -145,7 +144,6 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
   };
 
   return (
-    <TooltipProvider delayDuration={200}>
       <Card>
         <CardHeader>
           <CardTitle>下单</CardTitle>
@@ -265,6 +263,5 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
           ) : null}
         </CardContent>
       </Card>
-    </TooltipProvider>
   );
 }
