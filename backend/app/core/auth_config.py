@@ -13,6 +13,8 @@
 """
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from app.core.config import Settings
 
 #: 允许 dev 兜底的环境名。CI 用 `APP_ENV=test`，与本地 `dev` 同口径。
@@ -30,6 +32,39 @@ class InsecureAuthConfig(RuntimeError):
 
 def is_dev_env(app_env: str) -> bool:
     return (app_env or "").strip().lower() in DEV_ENVS
+
+
+def _public_base_url_problem(value: str) -> str | None:
+    """`PUBLIC_BASE_URL` 形态校验：必须是无 userinfo / 无查询串的 http(s) 地址。"""
+    raw = value.strip()
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return "PUBLIC_BASE_URL 不能包含空白或控制字符"
+    if any(ch in raw for ch in "\"'`\\@"):
+        return "PUBLIC_BASE_URL 不能包含引号 / 反斜杠 / userinfo（@）"
+    if ".." in raw:
+        return "PUBLIC_BASE_URL 不能包含路径穿越 .."
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return "PUBLIC_BASE_URL 无法解析"
+    if parsed.scheme not in {"http", "https"}:
+        return "PUBLIC_BASE_URL 必须以 http:// 或 https:// 开头"
+    if not parsed.hostname:
+        return "PUBLIC_BASE_URL 缺少主机名"
+    if parsed.username is not None or parsed.password is not None:
+        return "PUBLIC_BASE_URL 不能包含 userinfo"
+    if parsed.query or parsed.fragment:
+        return "PUBLIC_BASE_URL 不能包含查询串或片段"
+    try:
+        _ = parsed.port
+    except ValueError:
+        return "PUBLIC_BASE_URL 端口非法"
+    if parsed.path and parsed.path != "/":
+        if any(seg == ".." for seg in parsed.path.split("/")):
+            return "PUBLIC_BASE_URL 不能包含路径穿越 .."
+        if not all(ch.isalnum() or ch in "._~/-" for ch in parsed.path):
+            return "PUBLIC_BASE_URL 路径包含非法字符"
+    return None
 
 
 def auth_config_problems(settings: Settings) -> list[str]:
@@ -69,6 +104,18 @@ def auth_config_problems(settings: Settings) -> list[str]:
         problems.append(
             f"USER_JWT_SECRET 过短（< {MIN_USER_JWT_SECRET_LENGTH} 字符）：HS256 可被暴力破解"
         )
+    base_url = (settings.public_base_url or "").strip()
+    allowed_hosts = (settings.public_allowed_hosts or "").strip()
+    if not base_url and not allowed_hosts:
+        problems.append(
+            f"APP_ENV={env} 但 PUBLIC_BASE_URL 未配置且 PUBLIC_ALLOWED_HOSTS 为空："
+            "对外分发地址无法确定（Host 不可信），拒绝启动；生产必须配置 "
+            "PUBLIC_BASE_URL，或至少配置 PUBLIC_ALLOWED_HOSTS 白名单"
+        )
+    elif base_url:
+        base_problem = _public_base_url_problem(base_url)
+        if base_problem:
+            problems.append(base_problem)
     return problems
 
 

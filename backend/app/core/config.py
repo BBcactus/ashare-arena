@@ -113,6 +113,11 @@ class Settings(BaseSettings):
     # 对外可达的 base（部署到域名时填 https://ashare-arena.cn）。
     # 留空 = 从请求里推（本地开发就是这个行为）；取用统一走 shared/kernel/base_url.py
     public_base_url: str = ""
+    # 没配 PUBLIC_BASE_URL 时的 Host 白名单（逗号分隔，`host` 或 `host:port`，
+    # 规范化小写、去默认端口 80/443）。只有命中白名单的请求 Host（或可信代理的
+    # X-Forwarded-Host）才会被拼进对外分发内容；非 dev 环境两者都没配会拒绝启动。
+    # 本地 dev 未配置时只允许回落到本机 loopback / testserver。
+    public_allowed_hosts: str = ""
     # MCP Streamable HTTP 的 Host 白名单（SDK 的 DNS-rebinding 防护，见
     # app/agent/api/mcp_http.py）。环境变量名 `ARENA_MCP_ALLOWED_HOSTS`，逗号分隔，
     # 可带端口。值**合并**进默认白名单（localhost / 127.0.0.1 / [::1] 的裸名与任意

@@ -39,6 +39,7 @@ def _prod_settings(**overrides) -> Settings:
         "api_auth_required": True,
         "zt_owner_key": "z" * 32,
         "user_jwt_secret": "s" * 64,
+        "public_base_url": "https://ashare-arena.cn",
     }
     base.update(overrides)
     return Settings(**base)
@@ -112,6 +113,39 @@ def test_validate_raises_insecure_auth_config() -> None:
 
 def test_validate_passes_strong_prod_config() -> None:
     validate_auth_settings(_prod_settings())
+
+
+def test_prod_requires_public_base_or_allowed_hosts() -> None:
+    """非 dev 未配置对外地址：启动期拒绝（Host 不可信，不能回落到请求头）。"""
+    problems = auth_config_problems(
+        _prod_settings(public_base_url="", public_allowed_hosts="")
+    )
+    assert any("PUBLIC_BASE_URL" in problem for problem in problems)
+    with pytest.raises(InsecureAuthConfig):
+        validate_auth_settings(_prod_settings(public_base_url="", public_allowed_hosts=""))
+
+
+def test_prod_accepts_allowed_hosts_whitelist_without_public_base_url() -> None:
+    assert (
+        auth_config_problems(
+            _prod_settings(
+                public_base_url="", public_allowed_hosts="arena.example.com"
+            )
+        )
+        == []
+    )
+
+
+def test_prod_rejects_malformed_public_base_url() -> None:
+    for bad in (
+        "arena.example.com",
+        "ftp://arena.example.com",
+        "https://user:pass@arena.example.com",
+        "https://arena.example.com/path?x=1",
+        "https://",
+    ):
+        problems = auth_config_problems(_prod_settings(public_base_url=bad))
+        assert any("PUBLIC_BASE_URL" in problem for problem in problems), bad
 
 
 # --------------------------------------------- 非 dev 环境关闭匿名兜底（真库）

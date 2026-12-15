@@ -23,6 +23,7 @@ PS1 = r'''<#
   update  : .\i.ps1 -Action update -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
   uninstall: .\i.ps1 -Action uninstall -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
   timeout : .\i.ps1 -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003 -RunTimeout 3600   # 单 run 兜底超时（可选）
+  https   : 加 -RequireHttps 强制拒绝明文 http 的 -BaseUrl（默认仅警告；生产应启用 HTTPS）
 
   apikey 来源：`-Action pair` 自动写盘；已经拿到 key 的话也可以手工给（同时给时 -ApiKeyFile 优先）：
     -ApiKeyFile <path>  推荐：key 只存在文件里，不进命令行 / 进程列表 / WMI
@@ -44,6 +45,8 @@ param(
     # 这里只是老平台 / 离线排查时的兜底。900 = 交易档位（与 listener 默认一致）；
     # 研究 / 复盘角色由平台下发 3600–7200，改角色档位不用重装本机。
     [int]$RunTimeout = 0,
+    # 强制要求 -BaseUrl 为 https://：拒绝明文 http（默认只告警，不打断内网 http 部署）
+    [switch]$RequireHttps,
     [ValidateSet("pair", "install", "update", "status", "uninstall")]
     [string]$Action = "install"
 )
@@ -55,6 +58,68 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 
 function Say([string]$Text, [string]$Color = "Gray") { Write-Host $Text -ForegroundColor $Color }
 function Section([string]$Text) { Write-Host ""; Write-Host "== $Text ==" -ForegroundColor Cyan }
+
+function Assert-BaseUrl([string]$Url, [switch]$RequireHttps) {
+    # 校验 -BaseUrl：只接受 http(s)://host[:port][/safe/path]，拒绝 userinfo（@）、
+    # 空白/控制字符/引号/反斜杠、查询串/片段与路径穿越。
+    if (-not $Url) { throw "-BaseUrl 不能为空" }
+    if ($Url -match '[\s"''`\\]' -or $Url -match '[\x00-\x1f]') {
+        throw "-BaseUrl 含非法字符（空白/控制字符/引号/反斜杠）：$Url"
+    }
+    if ($Url -match '@') { throw "-BaseUrl 不能包含 @（userinfo）：$Url" }
+    if ($Url -match '\.\.') { throw "-BaseUrl 不能包含路径穿越 ..：$Url" }
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) {
+        throw "-BaseUrl 不是合法 URL：$Url"
+    }
+    if ($uri.Scheme -notin @('http', 'https')) {
+        throw "-BaseUrl 只支持 http:// 或 https://：$Url"
+    }
+    if ($uri.UserInfo) { throw "-BaseUrl 不能包含 userinfo：$Url" }
+    if (-not $uri.Host) { throw "-BaseUrl 缺少主机名：$Url" }
+    if ([Uri]::CheckHostName($uri.Host) -eq [UriHostNameType]::Unknown) {
+        throw "-BaseUrl 主机名非法：$Url"
+    }
+    if ($uri.Query -or $uri.Fragment) {
+        throw "-BaseUrl 不能包含查询串或片段：$Url"
+    }
+    if ($uri.AbsolutePath -and ($uri.AbsolutePath -notmatch '^/[A-Za-z0-9._~/-]*$')) {
+        throw "-BaseUrl 路径非法：$Url"
+    }
+    $normalized = $Url.TrimEnd('/')
+    if ($uri.Scheme -eq 'http') {
+        Say "警告：使用明文 http（$normalized），安装脚本与凭据可能被中间人篡改；生产环境请启用 HTTPS（见 docs/deployment.md）" "Yellow"
+        if ($RequireHttps) {
+            throw "已指定 -RequireHttps：拒绝明文 http 地址 $normalized"
+        }
+    }
+    return $normalized
+}
+
+function Get-ManifestSha256([object]$Manifest, [string]$Version) {
+    # 从 /api/v1/listener/package/manifest 响应取 sha256；缺失/格式异常/版本不一致 fail closed。
+    $data = $null
+    if ($Manifest -and $Manifest.data) { $data = $Manifest.data }
+    elseif ($Manifest -and $Manifest.sha256) { $data = $Manifest }
+    if (-not $data) { throw "运行包校验和不匹配：拿不到校验和清单，拒绝解压" }
+    if ($Version -and ([string]$data.version -ne $Version)) {
+        throw "运行包校验和不匹配：清单版本 $($data.version) 与目标版本 $Version 不一致，拒绝解压"
+    }
+    $sha = [string]$data.sha256
+    if ($sha -notmatch '^[0-9a-fA-F]{64}$') {
+        throw "运行包校验和不匹配：清单摘要格式异常，拒绝解压"
+    }
+    return $sha.ToLower()
+}
+
+function Assert-PackageSha256([string]$Path, [string]$Expected) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "运行包校验和不匹配：文件不存在 $Path" }
+    if ($Expected -notmatch '^[0-9a-fA-F]{64}$') { throw "运行包校验和不匹配：摘要格式异常" }
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
+    if ($actual -ne $Expected.ToLower()) {
+        throw "运行包校验和不匹配：期望 $($Expected.ToLower())，实际 $actual（运行包可能被篡改，拒绝解压）"
+    }
+}
 
 function Get-Remote {
     return Invoke-RestMethod -Uri "$BaseUrl/api/v1/listener/version" -TimeoutSec 20 -ErrorAction Stop
@@ -244,6 +309,23 @@ function Install-Package([string]$Version) {
     $zip = Join-Path $env:TEMP "arena-listener-$Version.zip"
     Say "下载运行包 v$Version ..."
     Invoke-WebRequest -Uri "$BaseUrl/api/v1/listener/package" -OutFile $zip -TimeoutSec 120 -ErrorAction Stop
+    $manifest = $null
+    try {
+        $manifest = Invoke-RestMethod -Uri "$BaseUrl/api/v1/listener/package/manifest" -TimeoutSec 20 -ErrorAction Stop
+    } catch {
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $target -ErrorAction SilentlyContinue
+        throw "运行包校验和不匹配：拿不到校验和清单（$BaseUrl/api/v1/listener/package/manifest），拒绝解压"
+    }
+    try {
+        $expected = Get-ManifestSha256 $manifest $Version
+        Assert-PackageSha256 $zip $expected
+    } catch {
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $target -ErrorAction SilentlyContinue
+        throw
+    }
+    Say "运行包 sha256 校验通过：$expected"
     Expand-Archive -Path $zip -DestinationPath $target -Force -ErrorAction Stop
     Remove-Item $zip -Force
     Set-Content -Path (Join-Path $Root "current.txt") -Value $Version -Encoding ascii
@@ -494,6 +576,9 @@ function Show-Status {
     }
 }
 
+# 任何网络动作之前先校验 BaseUrl（非法直接抛错退出；明文 http 告警，-RequireHttps 时拒绝）。
+$BaseUrl = Assert-BaseUrl $BaseUrl -RequireHttps:$RequireHttps
+
 # 配对必须排在解析 agent id 之前：这时候本机还没有 key，agent id 正是换码响应里带回来的。
 if ($Action -eq "pair") {
     Invoke-Pair $PairCode
@@ -543,6 +628,9 @@ SH = r'''#!/bin/sh
 #   status  : sh install.sh --action status --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 #   update  : sh install.sh --action update --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 #   timeout : sh install.sh --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --run-timeout 3600   # 单 run 兜底超时（可选）
+#   https   : 加 --require-https 强制拒绝明文 http 的 --base-url（默认仅警告；生产应启用 HTTPS）
+#
+# 运行包下载后先取 /api/v1/listener/package/manifest 的 sha256 校验，不匹配或拿不到就拒绝解压。
 #
 # apikey 来源：--action pair 自动写盘；已经拿到 key 的话也可以手工给（同时给时 --api-key-file 优先）：
 #   --api-key-file <path>  推荐：key 只存在文件里，不进命令行 / 进程列表
@@ -558,6 +646,7 @@ PAIR_CODE=""
 AGENT_ID="${ARENA_AGENT_ID:-}"
 CLI="claude"
 BASE_URL="__BASE_URL__"
+REQUIRE_HTTPS="0"
 NOTES=""
 ACTION="install"
 # 单 run 兜底超时（0 / 空 = 未指定）：正常由平台按角色下发 run_timeout_seconds 覆盖它。
@@ -571,6 +660,7 @@ while [ $# -gt 0 ]; do
     --pair-code) PAIR_CODE="$2"; shift 2 ;;
     --cli) CLI="$2"; shift 2 ;;
     --base-url) BASE_URL="$2"; shift 2 ;;
+    --require-https) REQUIRE_HTTPS="1"; shift ;;
     --notes) NOTES="$2"; shift 2 ;;
     --agent-id) AGENT_ID="$2"; shift 2 ;;
     --run-timeout) RUN_TIMEOUT="$2"; shift 2 ;;
@@ -595,6 +685,77 @@ fi
 say()  { printf '%s\n' "$*"; }
 section() { printf '\n== %s ==\n' "$*"; }
 
+validate_base_url() {
+  # 校验并规范化 --base-url：只接受 http(s)://host[:port][/safe/path]；
+  # 拒绝 userinfo（@）、空白/控制字符/引号/反斜杠、查询串/片段与路径穿越。
+  url="$1"
+  [ -n "$url" ] || { echo "--base-url 不能为空" >&2; exit 2; }
+  normalized=$("$PYTHON" -c 'import ipaddress, re, sys
+from urllib.parse import urlsplit
+
+raw = sys.argv[1]
+
+def fail(msg):
+    sys.stderr.write("--base-url 非法（" + msg + "）：" + raw + "\n")
+    raise SystemExit(2)
+
+if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+    fail("不能包含空白或控制字符")
+for code in (34, 39, 96, 92):
+    if chr(code) in raw:
+        fail("不能包含引号或反斜杠")
+if "@" in raw:
+    fail("不能包含 @（userinfo）")
+if ".." in raw:
+    fail("不能包含路径穿越 ..")
+try:
+    parts = urlsplit(raw)
+except ValueError:
+    fail("无法解析")
+if parts.scheme not in ("http", "https"):
+    fail("只支持 http:// 或 https://")
+if parts.username is not None or parts.password is not None:
+    fail("不能包含 userinfo")
+if parts.query or parts.fragment:
+    fail("不能包含查询串或片段")
+host = parts.hostname or ""
+if not host:
+    fail("缺少主机名")
+if ":" in host:
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        fail("主机名非法")
+else:
+    labels = host.split(".")
+    if len(host) > 253 or any(
+        not re.fullmatch(r"[a-z0-9-]{1,63}", label)
+        or label.startswith("-")
+        or label.endswith("-")
+        for label in labels
+    ):
+        fail("主机名非法")
+try:
+    port = parts.port
+except ValueError:
+    fail("端口非法")
+if port is not None and not (1 <= port <= 65535):
+    fail("端口非法")
+if parts.path and parts.path != "/" and not re.fullmatch(r"/[A-Za-z0-9._~/-]*", parts.path):
+    fail("路径含非法字符")
+print(raw.rstrip("/"))' "$url") || exit 2
+  case "$normalized" in
+    https://*) ;;
+    http://*)
+      echo "警告：使用明文 http（$normalized），安装脚本与凭据可能被中间人篡改；生产环境请启用 HTTPS（见 docs/deployment.md）" >&2
+      if [ "${REQUIRE_HTTPS:-0}" = "1" ]; then
+        echo "已指定 --require-https：拒绝明文 http 地址 $normalized" >&2
+        exit 2
+      fi ;;
+  esac
+  printf '%s\n' "$normalized"
+}
+
 find_python() {
   for candidate in python3 python; do
     if command -v "$candidate" >/dev/null 2>&1; then
@@ -605,6 +766,9 @@ find_python() {
   done
   echo "没找到 Python 3.10+" >&2; exit 1
 }
+
+PYTHON="$(find_python)"
+BASE_URL="$(validate_base_url "$BASE_URL")"
 
 remote_version() {
   curl -fsSL "$BASE_URL/api/v1/listener/version" | sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' | head -1
@@ -824,12 +988,77 @@ stop_listener() {
   sleep 1
 }
 
+sha256_file() {
+  # 依次尝试 sha256sum / shasum -a 256 / python；都没有就失败，绝不跳过校验。
+  file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}'
+    return
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print $1}'
+    return
+  fi
+  if [ -n "${PYTHON:-}" ]; then
+    "$PYTHON" -c 'import hashlib, sys
+with open(sys.argv[1], "rb") as fh:
+    print(hashlib.sha256(fh.read()).hexdigest())' "$file"
+    return
+  fi
+  echo "找不到可用的 sha256 工具（sha256sum / shasum / python3），无法校验运行包" >&2
+  return 1
+}
+
+fetch_package_sha256() {
+  # 取 /api/v1/listener/package/manifest 的 sha256；清单缺失/格式异常/版本不符失败。
+  version="$1"
+  manifest=$(curl -fsSL "$BASE_URL/api/v1/listener/package/manifest" 2>/dev/null) || return 1
+  printf '%s' "$manifest" | "$PYTHON" -c 'import json, re, sys
+version = sys.argv[1]
+try:
+    payload = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+data = payload.get("data") if isinstance(payload, dict) else None
+if not isinstance(data, dict):
+    sys.exit(1)
+if str(data.get("version") or "") != version:
+    sys.exit(1)
+sha = data.get("sha256")
+if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+    sys.exit(1)
+print(sha.lower())' "$version"
+}
+
+verify_package_sha256() {
+  file="$1"; expected="$2"
+  actual="$(sha256_file "$file")" || {
+    echo "运行包校验和不匹配：无法计算 sha256" >&2
+    return 1
+  }
+  if [ "$actual" != "$expected" ]; then
+    echo "运行包校验和不匹配：期望 $expected，实际 $actual（运行包可能被篡改，拒绝解压）" >&2
+    return 1
+  fi
+}
+
 install_package() {
   version="$1"
   target="$PKG_ROOT/$version"
   rm -rf "$target"; mkdir -p "$target"
   say "下载运行包 v$version ..."
   curl -fsSL "$BASE_URL/api/v1/listener/package" -o "$ROOT/pkg.zip"
+  expected_sha=""
+  if ! expected_sha="$(fetch_package_sha256 "$version")"; then
+    rm -f "$ROOT/pkg.zip"; rm -rf "$target"
+    echo "运行包校验和不匹配：拿不到有效摘要（$BASE_URL/api/v1/listener/package/manifest 缺失或响应异常），拒绝解压" >&2
+    return 1
+  fi
+  if ! verify_package_sha256 "$ROOT/pkg.zip" "$expected_sha"; then
+    rm -f "$ROOT/pkg.zip"; rm -rf "$target"
+    return 1
+  fi
+  say "运行包 sha256 校验通过：$expected_sha"
   if command -v unzip >/dev/null 2>&1; then
     unzip -q "$ROOT/pkg.zip" -d "$target"
   else
