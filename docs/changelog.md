@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：事件投递授权——agent 不能跨租户投递 `agent.task_assigned` / `agent.self_trigger`（审计 P1，2026-12-15）
+
+- **范围**：`backend/app/shared/events/domain/authorization.py`（新增，纯领域判定）、`domain/ports.py`（`DeliveryScopePort`）、`infrastructure/directory.py`（`SqlDeliveryScope` 只读投影 `agent` / `chat_room*`）、`application/publish.py`（`PublishEvent.execute` 落库/入队前调用）、`api/routes.py`（`POST /events` 传凭证身份与投影）、任务/群聊/回复三条跨 agent 生产链路传投影；不改表结构、不加迁移。测试新增 `backend/tests/test_event_delivery_authorization_db.py`，并更新 `test_event_audience.py`（旧「self_trigger 无目标即广播」断言）、`test_room_mention.py`（真发布链路补 Fake 投影）、`test_agent_tasks_db.py`（任务链 fixture 统一同 owner）。
+- **为什么**：任一 agent 可用自己的 apikey 调通用 `POST /api/v1/events`，把 `agent.task_assigned` / `agent.self_trigger` 的 `payload.agent_id` 指向别人的 agent，即可把内容写进对方上下文并唤醒它（跨租户写入 + 提示注入）。生产者白名单只管「能发什么类型」，不管「能投给谁」。
+- **改法**：投递授权在 `PublishEvent.execute` 内、`store.append` 与 `wake_queue` 入队之前判定，agent 来源只允许投给 **自己**、**同 `owner_user_id` 的 agent**、或**同一未解散房间成员**；牵涉集合 = `payload.agent_id` / `target_agent_id` + `subject_type=agent` 的 `subject_id`（后者是读侧可见性键，防「payload 写自己、subject 写受害者」的读注入）。agent 来源的唤醒事件必须显式带 payload 目标，缺目标 403（不再退化成广播）；`agent.self_trigger` 只允许指向自己，缺目标时补 `payload.agent_id=发布者`。owner key、服务间 token、进程内 `rule` / `scheduler` / `trading` / `system` 是受信来源，不受限。越界统一 403 `event.delivery_forbidden`，拒绝发生在任何落库/入队之前。
+- **先红后绿（一次性库 + ASGITransport 真链路）**：修复前 `tests/test_event_delivery_authorization_db.py` **4 failed / 6 passed**——跨 owner `task_assigned` 与指向他人的 `self_trigger` 都返回 200 且 `woken_agents` 命中受害者；`subject` 注入返回 200（无唤醒但受害者读得到）；两次伪造后 `wake_queue` 有残留。修复后同一文件 **11 passed**；合法链路绿测试覆盖同 owner 互派、owner key 指令、服务 token 内部事件、跨 owner 同房间 `room.mention`、进程内 `risk.stop_loss` / `contest.rank_moved` 定向唤醒。
+- **文档**：`docs/event-catalog.md` 新增「投递授权」阅读口径并更新 `agent.self_trigger` / `agent.task_assigned` 行；`docs/security.md` 事件写通道段、`docs/agent-bridge.md` 主角收敛段同步。
+- **门禁**：`ruff check app tests` 0；`mypy app` **534 errors / 119 files**，与 `origin/develop` `f46c8c49` 基线按「文件 + 错误消息」逐行 diff **新增 0 / 修复 0**；`check_docs.py` 0 error / 0 warning；`check-layering.py` **0 新增 / 4 存量**；`check-migration.py` **140 个迁移 / 0 新增 / 1 存量 + 单头**；`alembic check` 无漂移。全量 `pytest -q`（临时库 `ashare_arena_fixdeliv_*`、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理变量）→ **7271 passed / 71 skipped / 0 failed（440.16s，exit 0）**（另一次合入 develop #335/#337/#342 后 7273 passed / 0 failed），跑完 `DROP DATABASE … WITH (FORCE)`。
+- **未做 / 残余**：跨 owner 派单现在由发布层拒绝（403 `event.delivery_forbidden`），`AssignTask` 已有前置不变量（不写任务行、不建会话），但错误码不是 task 专用；任务侧的 owner 校验（P2）未单独在 domain 用例里前置，若后续要给 agent 更精确的 `task.delivery_forbidden` 再补。房间成员判定用 `chat_room_member` + `chat_room.archived_at`，房间归档后投递拒绝。
+
 ### ✅ 已落地：UI 视觉语言 W2——表头对齐、标题层级、状态语义色与抽屉关闭（I06/I16/I17/I42，2026-12-15）
 
 - **范围**：`frontend/src/index.css`、`components/ui/{table,data-table,card,sheet}.tsx`、`components/layout/page-header.tsx`、`tailwind.config.js`，以及直接受影响的表格/页面；新增 `lib/load-tsx.ts` 与 `ui/{table,card,sheet}.test.ts`。不改后端、API、页面查询、权限/资金/赛事交易语义；不引入依赖或改锁文件。审计基线 `86f0dfe0`，本分支从 `bfe8037a` 开工，集成时 rebase 到 `origin/develop` `46fa261e`（含 W1 #334）。

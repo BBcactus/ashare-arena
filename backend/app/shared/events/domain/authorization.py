@@ -1,0 +1,215 @@
+"""事件投递授权：谁能把事件投给哪个 agent（审计 P1 跨租户投递）。
+
+威胁模型（2026-12-15 复现）：任一 agent 用自己的 apikey 调通用 `POST /api/v1/events`，
+把 `agent.task_assigned` / `agent.self_trigger` 的 `payload.agent_id` 指向别人的 agent，
+就能把自己的内容写进对方上下文并把它唤醒——跨租户写入 + 提示注入面。
+
+判定只依赖两样东西：
+
+- **来源**：由凭证推导的 origin（agent:{id} / human:owner:main / rule / scheduler / …），
+  外部通道不允许自报 origin，所以进程内拿到的 origin 是可信的；
+- **牵涉的 agent**：payload 的 `agent_id` / `target_agent_id`（投递收敛/定向用的键）
+  再并上 `subject_type=agent` 的 `subject_id`（读取侧可见性的判据）——只写 payload
+  不写 subject 也挡不住「payload 写自己、subject 写受害者」的读注入。
+
+允许范围：
+
+1. 目标就是来源 agent 自己（自建触发、回复、配置申请）；
+2. 同一 owner 的 agent（`agent.owner_user_id` 相同；平台公共 agent 两边都是 NULL 也算同一方）；
+3. 同一房间成员（`chat_room_member` 里来源与目标都在同一个未解散房间）；
+4. owner key / 服务间 token / 进程内 rule·scheduler·trading·system 等受信来源不受限。
+
+agent 来源的**唤醒**事件必须显式写 payload 目标（`agent_id` 或 `target_agent_id`），
+缺目标直接 403——不能退化成广播。`agent.self_trigger` 额外收紧：只允许目标是自己，
+且没写目标时由发布层补 `payload.agent_id = 自己`。
+
+判定发生在 `PublishEvent.execute` **落库与入队之前**：拒绝不会留下 event / wake_queue 行。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from uuid import UUID
+
+from app.shared.events.domain.catalog import SELF_TRIGGER_TYPE
+from app.shared.events.domain.models import NewEvent
+from app.shared.events.domain.ports import DeliveryScopePort
+from app.shared.kernel.errors import Forbidden
+from app.shared.kernel.uuid_values import optional_uuid
+
+CODE_DELIVERY_FORBIDDEN = "event.delivery_forbidden"
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryActor:
+    """发布事件的调用方。`agent` 才受投递范围约束；owner/服务是受信面。"""
+
+    kind: str
+    agent_id: UUID | None = None
+
+
+def actor_from_origin(origin: str) -> DeliveryActor:
+    """进程内事件来源 → 调用方身份。
+
+    外部 `POST /events` 的 origin 由凭证推导（见 `identity/api/deps.py`），因此
+    `agent:{uuid}` 可以当身份用。解析不出 UUID 的 agent origin（历史测试里的 `agent:1`）
+    按受信内部来源处理：它只可能来自进程内调用，外部通道永远写的是完整 UUID。
+    """
+    prefix = "agent:"
+    if origin.startswith(prefix):
+        agent_id = optional_uuid(origin[len(prefix):])
+        if agent_id is not None:
+            return DeliveryActor(kind="agent", agent_id=agent_id)
+    return DeliveryActor(kind="service")
+
+
+def payload_target_ids(event: NewEvent) -> set[UUID]:
+    """事件显式点名的投递目标（`payload.agent_id` 与 `payload.target_agent_id`）。
+
+    投递匹配只按这两个键定向/收敛，所以「唤醒谁」的判定以它们为准。`subject` 不算
+    投递目标——但它是**读取侧**的可见性键（`visibility.py`），因此另外并入
+    `involved_agent_ids` 参与授权，避免「subject 写受害者、payload 写自己」的读注入。
+    """
+    targets: set[UUID] = set()
+    for key in ("agent_id", "target_agent_id"):
+        value = optional_uuid(event.payload.get(key))
+        if value is not None:
+            targets.add(value)
+    return targets
+
+
+def involved_agent_ids(event: NewEvent) -> set[UUID]:
+    """事件牵涉的 agent：投递目标 + `subject_type=agent` 的 subject。
+
+    subject 是读侧可见性的判据（`subject_type='agent'` 且不是读者 → 隐藏），所以
+    「写进别人上下文」不一定需要唤醒：payload 只写自己、subject 写受害者时，投递会
+    收敛到自己，但受害者读事件流仍会看到。授权必须把两边都算上。
+    """
+    involved = payload_target_ids(event)
+    if event.subject_type == "agent":
+        subject = optional_uuid(event.subject_id)
+        if subject is not None:
+            involved.add(subject)
+    return involved
+
+
+def _room_id(event: NewEvent) -> int | None:
+    raw = event.payload.get("room_id")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str) and raw.isdigit():
+        value = int(raw)
+        return value if value > 0 else None
+    return None
+
+
+def self_targeted_event(event: NewEvent, agent_id: UUID) -> NewEvent:
+    """`agent.self_trigger` 收敛到来源自己。
+
+    - 显式点名别人 → 403（不能再把自建触发投给他人）；
+    - 没写目标 → 补 `payload.agent_id = 自己`，让 `agent.*` 主角收敛生效，
+      订阅了 self_trigger 的其他 agent 不会被广播叫醒。
+    """
+    targets = involved_agent_ids(event)
+    foreign = sorted(str(target) for target in targets - {agent_id})
+    if foreign:
+        raise Forbidden(
+            "agent.self_trigger 只能投给自己：payload 的 agent_id / target_agent_id 与 subject 都不能指向其他 agent",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={"type": event.type, "actor_agent_id": str(agent_id), "targets": foreign},
+        )
+    if optional_uuid(event.payload.get("agent_id")) is None:
+        payload = dict(event.payload) | {"agent_id": str(agent_id)}
+        return replace(event, payload=payload)
+    return event
+
+
+async def ensure_delivery_authorized(
+    event: NewEvent,
+    actor: DeliveryActor,
+    scope: DeliveryScopePort | None,
+    *,
+    wake_agents: bool,
+) -> None:
+    """发布前校验投递范围；不通过抛 `Forbidden`（HTTP 403，code 固定）。
+
+    `wake_agents=False` 的运营事件不会入队，可以不带目标；一旦带了目标，目标同样要过
+    同 owner / 同房间的校验，避免它从投递账本或读侧串到别的 agent。
+    """
+    if actor.kind != "agent" or actor.agent_id is None:
+        return
+    source = actor.agent_id
+    if event.type == SELF_TRIGGER_TYPE:
+        # 已在 `self_targeted_event` 校验并收敛；这里只兜底防御。
+        if involved_agent_ids(event) - {source}:
+            raise Forbidden(
+                "agent.self_trigger 只能投给自己",
+                code=CODE_DELIVERY_FORBIDDEN,
+                detail={"type": event.type, "actor_agent_id": str(source)},
+            )
+        return
+
+    payload_targets = payload_target_ids(event)
+    involved = involved_agent_ids(event)
+    if wake_agents and not payload_targets:
+        raise Forbidden(
+            "agent 发布的事件必须定向到具体 agent："
+            "payload 要带 agent_id 或 target_agent_id（防广播注入）",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={"type": event.type, "actor_agent_id": str(source)},
+        )
+    others = sorted((target for target in involved if target != source), key=str)
+    if not others:
+        return
+    if scope is None:
+        raise Forbidden(
+            "无法确认投递目标归属（未装配 DeliveryScopePort），拒绝跨 agent 投递",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={
+                "type": event.type,
+                "actor_agent_id": str(source),
+                "targets": [str(target) for target in others],
+            },
+        )
+
+    owners = await scope.owners_of([source, *others])
+    source_owner = owners.get(source)
+    room_id = _room_id(event)
+    members = await scope.room_member_ids(room_id) if room_id is not None else frozenset()
+    room_allows = (
+        room_id is not None and source in members
+    )
+    denied: list[str] = []
+    for target in others:
+        if target not in owners:
+            # 目标不存在 / 已软删：不能投递
+            denied.append(str(target))
+            continue
+        if source in owners and owners[target] == source_owner:
+            continue
+        if room_allows and target in members:
+            continue
+        denied.append(str(target))
+    if denied:
+        raise Forbidden(
+            "跨 owner / 跨房间投递被拒：目标必须与来源同 owner，或与来源同处一个房间",
+            code=CODE_DELIVERY_FORBIDDEN,
+            detail={
+                "type": event.type,
+                "actor_agent_id": str(source),
+                "targets": denied,
+                "room_id": room_id,
+            },
+        )
+
+
+__all__ = [
+    "CODE_DELIVERY_FORBIDDEN",
+    "DeliveryActor",
+    "actor_from_origin",
+    "ensure_delivery_authorized",
+    "involved_agent_ids",
+    "payload_target_ids",
+    "self_targeted_event",
+]

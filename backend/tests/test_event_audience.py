@@ -394,8 +394,13 @@ async def test_deleted_agent_event_only_goes_to_that_agent() -> None:
     assert [w.agent_id for w in store.wakes] == [agent_uuid(71)]
 
 
-async def test_agent_event_without_agent_id_still_broadcasts() -> None:
-    """保守退化：`agent.*` 没带 agent_id 就广播，宁可多投一次也不静默丢唤醒。"""
+async def test_self_trigger_without_agent_id_is_scoped_to_publisher() -> None:
+    """`agent.self_trigger` 没写目标时收敛到发布者自己，不再广播给其他订阅者。
+
+    历史行为是「没带 agent_id 就广播」，结果任一 agent 都能用自建触发叫醒别人
+    （审计 P1 跨租户投递）。发布层现在补 `payload.agent_id = 发布者`，主角收敛生效：
+    发布者自己的事件被回灌防护挡掉，agent 4 不属于主角、被 scoped_out 跳过。
+    """
     store = FakeStore()
     store.subscribe(agent_uuid(3), "agent.self_trigger")
     store.subscribe(agent_uuid(4), "agent.self_trigger")
@@ -414,9 +419,9 @@ async def test_agent_event_without_agent_id_still_broadcasts() -> None:
         now=NOW,
     )
 
-    # agent 3 自己的事件被回灌防护挡掉，agent 4 照常收到（说明没有按主角收敛）
-    assert receipt.woken_agents == [agent_uuid(4)]
-    assert receipt.skipped_agents == [agent_uuid(3)]
+    assert receipt.woken_agents == []
+    assert sorted(receipt.skipped_agents) == sorted([agent_uuid(3), agent_uuid(4)])
+    assert store.wakes == []
 
 
 async def test_market_event_with_agent_id_is_not_scoped() -> None:

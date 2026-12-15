@@ -61,6 +61,25 @@ class AccountAudiencePort(Protocol):
         ...
 
 
+class DeliveryScopePort(Protocol):
+    """投递授权需要的只读投影（identity 的 `agent` / agent 域的 `chat_room*`，事件域只读）。
+
+    跨域不 import 对方 ORM，只按表名投影（与 `SqlAgentDirectory` 同口径）：
+
+    - `owners_of`：批量取 agent 的 `owner_user_id`。**不存在/已软删的 id 不出现在结果里**
+      （「查不到」与「平台公共 agent（owner 为 NULL）」是两件事，调用方必须分开处理）。
+    - `room_member_ids`：某个未解散房间的成员集合；房间不存在/已解散返回空集。
+    """
+
+    async def owners_of(self, agent_ids: Sequence[UUID]) -> dict[UUID, UUID | None]:
+        """返回 `{agent_id: owner_user_id}`；不存在或已软删的 id 缺席。"""
+        ...
+
+    async def room_member_ids(self, room_id: int) -> frozenset[UUID]:
+        """房间成员；房间不存在或已解散时为空集。"""
+        ...
+
+
 class EventStorePort(Protocol):
     """持久化事件流 + 唤醒队列 + 运行账。"""
 

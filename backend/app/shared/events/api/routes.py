@@ -51,6 +51,7 @@ from app.shared.events.application.wake import (
     expired_receipt_fact,
 )
 from app.shared.events.application.wake_signal import wait_wake_queued
+from app.shared.events.domain.authorization import DeliveryActor
 from app.shared.events.domain.budget import (
     CODE_TOKEN_BUDGET,
     LEVEL_ROOM_DAY,
@@ -70,7 +71,11 @@ from app.shared.events.domain.turn_batch import turn_batch_for_wake
 from app.shared.events.domain.usage import TokenUsage
 from app.shared.events.domain.visibility import visible_to_agent
 from app.shared.events.infrastructure.batch_delivery import record_results
-from app.shared.events.infrastructure.directory import SqlAccountAudience, SqlRoomAudience
+from app.shared.events.infrastructure.directory import (
+    SqlAccountAudience,
+    SqlDeliveryScope,
+    SqlRoomAudience,
+)
 from app.shared.events.infrastructure.models import WakeQueue
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
@@ -274,7 +279,10 @@ async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
                     detail={"used": used, "limit": rate_limit},
                 )
         receipt = await PublishEvent(
-            store, audience=SqlAccountAudience(session)
+            store,
+            audience=SqlAccountAudience(session),
+            delivery_scope=SqlDeliveryScope(session),
+            actor=DeliveryActor(kind=publisher.kind, agent_id=publisher.agent_id),
         ).execute(
             NewEvent(
                 type=event_type,

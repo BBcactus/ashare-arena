@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from uuid import UUID
 
 from sqlalchemy import column, select, table
@@ -122,6 +123,50 @@ _ROOM_MEMBERS = table(
     column("room_id"),
     column("agent_id"),
 )
+_ROOMS = table(
+    "chat_room",
+    column("id"),
+    column("archived_at"),
+)
+
+
+class SqlDeliveryScope:
+    """投递授权（`domain/authorization.py`）的只读投影。
+
+    `agent` / `chat_room*` 分别归 identity 与 agent 域：跨域只按表名引用，不 import
+    对方 ORM（与 `SqlAgentDirectory` / `SqlAccountAudience` 同口径）。
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def owners_of(self, agent_ids: Sequence[UUID]) -> dict[UUID, UUID | None]:
+        ids = list(dict.fromkeys(agent_ids))
+        if not ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(_OWNERSHIP.c.id, _OWNERSHIP.c.owner_user_id).where(
+                    _OWNERSHIP.c.id.in_(ids),
+                    _OWNERSHIP.c.deleted_at.is_(None),
+                )
+            )
+        ).all()
+        return {row.id: row.owner_user_id for row in rows}
+
+    async def room_member_ids(self, room_id: int) -> frozenset[UUID]:
+        stmt = (
+            select(_ROOM_MEMBERS.c.agent_id)
+            .select_from(
+                _ROOM_MEMBERS.join(_ROOMS, _ROOMS.c.id == _ROOM_MEMBERS.c.room_id)
+            )
+            .where(
+                _ROOM_MEMBERS.c.room_id == room_id,
+                _ROOMS.c.archived_at.is_(None),
+            )
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return frozenset(rows)
 
 
 class SqlRoomAudience:
@@ -144,4 +189,9 @@ class SqlRoomAudience:
         return frozenset(int(room_id) for room_id in rows)
 
 
-__all__ = ["SqlAccountAudience", "SqlAgentDirectory", "SqlRoomAudience"]
+__all__ = [
+    "SqlAccountAudience",
+    "SqlAgentDirectory",
+    "SqlDeliveryScope",
+    "SqlRoomAudience",
+]

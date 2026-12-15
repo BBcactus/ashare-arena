@@ -63,6 +63,20 @@ class FakeDirectory:
         }
 
 
+class FakeDeliveryScope:
+    """`DeliveryScopePort`：两个 agent 分属不同 owner，但在同一个房间里。
+
+    群聊的合法投递依据是「同房间成员」而不是同 owner；用不同 owner 才能证明
+    放行来自房间关系（同 owner 会先短路）。
+    """
+
+    async def owners_of(self, agent_ids: list[UUID]) -> dict[UUID, UUID | None]:
+        return {agent_id: agent_id for agent_id in agent_ids}
+
+    async def room_member_ids(self, room_id: int) -> frozenset[UUID]:
+        return frozenset({ALPHA, BETA})
+
+
 class RecordingEvents:
     """记「投了哪些事件、带没带唤醒」的 `PublishEvent` 替身。
 
@@ -303,7 +317,9 @@ async def test_room_mention_wakes_only_the_mentioned_agent() -> None:
         )
 
     fact = await CreateRoomMention(
-        repo, PublishEvent(store), FakeDirectory(NAMES)  # type: ignore[arg-type]
+        repo,
+        PublishEvent(store, delivery_scope=FakeDeliveryScope()),
+        FakeDirectory(NAMES),  # type: ignore[arg-type]
     ).execute(
         room_id=room.id,
         agent_id=ALPHA,
