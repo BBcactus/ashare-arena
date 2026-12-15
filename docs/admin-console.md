@@ -164,7 +164,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 - **删除的边界**：有成交、持仓、资金流水或比赛报名 → 409 `user.has_history`，只能停用。理由是对账与排行必须能追到人，删了就缺角。账户可能挂在用户本人的 principal，也可能挂在某个 agent 自己的 principal（比赛账户走 `ensure_personal_account(agent.principal_id)`），所以足迹与清库都按「用户 principal ∪ 名下 agent principal」的集合算，不能只看用户 principal。`oms_roll` 不算资金记录（它只是 T+1 结算的幂等标记），跟着账户一起删，但**必须先删再删账户**（外键 RESTRICT/NO ACTION 会直接报错）。删除只清 `principal / user_account / agent / capital_account / 空订单 / 绑定 / 会话 / 记忆` 这些运行态数据，**`event` 与 `audit_log` 是 append-only，保留**（删了会断审计链）。
 - **确认方式**：前端弹窗要求把用户名原样敲一遍，后端再比一次（`user.confirm_mismatch`）——防止手滑点错行。
-- **已签发的 JWT 不会因重置口令失效**（JWT 无状态、无用户会话表），最长续期见 `user_jwt_ttl_hours`；要立刻踢下线用停用（或删除）。
+- **重置口令 = 该用户名下全部凭据轮换**（2026-12-15 起，迁移 `20261293_user_token_version` / `20261294_credential_token_ver`）：账号 `token_version` +1，旧 JWT 401 `auth.token_invalid`；该用户名下**所有 agent 的 apikey** 401 `auth.apikey_stale`（用新登录的会话重新签发即恢复）；重置前签发、尚未兑换的配对码 403 `auth.pairing_code_stale`。已建立的 SSE 长连接按 30s 复查水位，落后先推 `event: auth_revoked` 再关流。停用（或删除）仍是最强的立即封锁，且停用不 bump 版本（恢复启用后旧 token 在过期前仍有效）。
 - 审计动作：`admin.user.create` / `admin.user.reset_password` / `admin.user.unlock` / `admin.user.update` / `admin.user.delete`，`actor_type='admin'`。
 - 跨域清库的 SQL 在 `backend/app/identity/infrastructure/user_purge.py`（identity 基础设施不反向依赖 agent/trading，所以走裸 SQL）；表名清单由 `backend/tests/test_admin_user_delete.py` 对着 ORM metadata 校验，漏表会红。
 

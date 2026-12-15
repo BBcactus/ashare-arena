@@ -1426,6 +1426,7 @@ name            text
 status          text        -- active 有效 / revoked 已吊销 / expired 已过期
 expires_at      timestamptz
 last_used_at    timestamptz
+user_token_version bigint NOT NULL DEFAULT 0  -- 签发时 owner 的 token_version；口令重置后落后即 401 auth.apikey_stale
 ```
 
 ### bridge_channel（各 agent 的桥接通道）
@@ -1452,8 +1453,11 @@ engine          text          -- claude / codex / opencode / dsh
 expires_at      timestamptz   -- 24h 过期
 used_at         timestamptz   -- 换到 apikey 即失效
 created_at      timestamptz
+user_token_version bigint NOT NULL DEFAULT 0  -- 签发时 owner 的 token_version；未兑换的码在口令重置后 403 auth.pairing_code_stale
 索引 ix_pairing_code_agent(agent_id, used_at)
 ```
+
+> `apikey` / `pairing_code` 的 `user_token_version` 由迁移 `20261294_credential_token_ver` 加列（`NOT NULL DEFAULT 0`，加列不重写表）；平台 agent（`owner_user_id IS NULL`）固定 0，不参与比对。
 
 ### admin_role（后台角色 → 权限点）
 ```

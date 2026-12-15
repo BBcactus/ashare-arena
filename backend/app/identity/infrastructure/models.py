@@ -187,6 +187,9 @@ class ApiKey(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     revoked_at: Mapped[datetime | None] = mapped_column(TZ)
+    #: 签发时 owner 的 `user_account.token_version`（迁移 `20261294_credential_token_ver`）；
+    #: 与当前版本不等 → 该 key 已因口令重置失效。
+    user_token_version: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
 
 
 class PairingCode(Base):
@@ -206,6 +209,8 @@ class PairingCode(Base):
     expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
     used_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    #: 签发时 owner 的 `user_account.token_version`；未兑换的码在口令重置后同样失效。
+    user_token_version: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
 
 
 class PrincipalSession(Base):

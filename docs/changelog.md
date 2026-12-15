@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：口令重置 = 全部凭据轮换 + SSE 长连接复查（评审 P1/P2，2026-12-15）
+
+- **P1 已建立的 SSE 长连接复查身份**：`/chat/stream`、`/agent/events/stream`、`/turns/{batch_id}/events` 三条流在循环顶部每 **30s**（`SSE_AUTH_RECHECK_SECONDS`，`identity/api/deps.py`，代码注释写清取舍）回库比对连接建立时的 `auth_user_id` / `auth_token_version` 快照；版本落后或账号停用/删除立即推 `event: auth_revoked`（`data: {"reason": "token_version"}`）并关闭，先复查再查询，撤销后不推新内容、不补发历史。30s 远小于常见反代 60s 空闲超时，各端点心跳（7.5–15s）保持原节奏，不因复查断空闲连接。
+- **P2-1 改口令 = 该用户名下全部凭据轮换**：`apikey` / `pairing_code` 新增 `user_token_version`（迁移 `20261294_credential_token_ver`，`down_revision=20261293_user_token_version`），签发时记录 owner 当前版本（平台 agent / 无 owner 固定 0）。认证时版本落后 → apikey **401 `auth.apikey_stale`**「口令已重置，该 apikey 已失效，请重新签发」；未兑换的配对码 → **403 `auth.pairing_code_stale`**（先校验再原子占码，失败不烧码）。同事务 `+1` 的版本自增沿用 `ResetUserPassword`。**行为变更：重置口令会让该用户名下所有 agent 的 apikey 一起失效**，用新登录会话重签即恢复。
+- **P2-2 迁移向后兼容**：两个迁移都是只加列、`NOT NULL DEFAULT 0`（PG11+ 元数据操作，不重写表），旧代码在新 schema 上照常跑；`docs/deployment.md` 新增「迁移升级与回滚顺序（expand-only）」：先迁移后发代码、回滚先退代码再降库，并写明降库会丢掉撤销水位、降库再升级后 `ver=0` 旧凭据可能复活、确认无撤销数据才降库、恢复步骤是重新重置口令。
+- **用户身份入口补测（handoff）**：`require_agent` 的 JWT 分支 `user_identity` 单独补用例（`/wakes` + `X-Arena-Agent`），把它从 `user_from_token` 的覆盖里独立出来；删除 `deps.py` 比对该用例必红。
+- **缺 `ver` 兼容窗口（明确取舍）**：保留「按 0 兼容」，窗口写进 `docs/security.md`——迁移前签发的 token 最长有效到自身过期（默认 `USER_JWT_TTL_HOURS=168` / 7 天）或第一次改口令，二者取先；`20261294` 前签发的 apikey/配对码默认 0，账号未重置过则继续有效，已有重置则升级时按落后被拒。
+- **文档口径**：`docs/admin-console.md` 原「重置不吊销 JWT」改为「重置 = 全部凭据轮换」；`docs/security.md`、`docs/api-reference.md`、`docs/data-model.md` 同步错误码、SSE 事件与列；MCP `CODE_HINT` 补 `auth.apikey_stale` 的下一步。
+- **顺手修复（drive-by）**：`/chat/stream` 的 `list_chat_messages(agent_id, ...)` 自 63ac3bad 起一直把 `agent_id` 按位置传给 keyword-only 参数，生成器首次迭代即 `TypeError`（该端点无测试覆盖）。改为 `agent_id=agent_id` 后 P1 复查在该流上才真正可用。
+- **用例**：`test_sse_auth_recheck.py` 4 条（三条流各自「重置 → auth_revoked → 关流、无后续内容/不补发历史」＋有效连接复查不误杀）；`test_user_token_version.py` +3 条（`user_identity` 路径、apikey 轮换与重签、配对码轮换，含他用户隔离）。**变异证据**：分别关掉 `user_identity` 比对、`identity_credentials_current` 回库、apikey stale 判断、配对码 stale 判断 → 对应用例各自变红（4/4）；还原后全绿。
+- **门禁**：见下方「门禁」行（全量复跑后补）。
+
 ### ✅ 已落地：用户 JWT 改口令 / 管理员重置后失效（P2，2026-12-15）
 
 - **问题**：用户 JWT（`user_jwt_ttl_hours` 默认 7 天）只验签名/过期；账号被盗或口令泄露后，改口令（唯一路径是管理员重置 `ResetUserPassword`）只换 `password_hash`，旧 token 仍可用 7 天，无法踢下线。

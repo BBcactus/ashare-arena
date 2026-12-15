@@ -12,6 +12,7 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import text
 
 from app.identity.application.admin_users import ResetUserPassword
 from app.identity.application.users import RegisterUser
@@ -64,6 +65,63 @@ async def _version(user_id: uuid.UUID) -> int:
         user = await SqlIdentityRepository(session).get_user_by_id(user_id)
     assert user is not None
     return user.token_version
+
+
+async def _seed_agent(user_id: uuid.UUID, tag: str) -> uuid.UUID:
+    """直接落一个归属该用户的 agent（不动角色/打法目录，测试只关心归属与凭据）。"""
+    async with session_scope() as session:
+        principal_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO principal (kind, display_name) "
+                    "VALUES ('agent', :name) RETURNING id"
+                ),
+                {"name": f"{tag}-agent"},
+            )
+        ).scalar_one()
+        return (
+            await session.execute(
+                text(
+                    "INSERT INTO agent (principal_id, name, role, memory_namespace, "
+                    "owner_user_id) VALUES (:pid, :name, '稳健打板手', :ns, :owner) "
+                    "RETURNING id"
+                ),
+                {
+                    "pid": principal_id,
+                    "name": f"{tag}-agent",
+                    "ns": f"agent.{tag}",
+                    "owner": user_id,
+                },
+            )
+        ).scalar_one()
+
+
+async def _issue_apikey(client: AsyncClient, token: str, agent_id: uuid.UUID) -> str:
+    resp = await client.post(
+        f"/api/v1/my/agents/{agent_id}/apikeys",
+        json={"name": "token-version-test"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["data"]["apikey"]
+
+
+async def _issue_pairing_code(
+    client: AsyncClient, token: str, agent_id: uuid.UUID
+) -> str:
+    resp = await client.post(
+        f"/api/v1/my/agents/{agent_id}/pairing-code",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["data"]["code"]
+
+
+async def _wakes_with(client: AsyncClient, credential: str, *, agent_id=None):
+    headers = {"Authorization": f"Bearer {credential}"}
+    if agent_id is not None:
+        headers["X-Arena-Agent"] = str(agent_id)
+    return await client.get("/api/v1/wakes", headers=headers)
 
 
 @module_loop
@@ -226,3 +284,77 @@ async def test_admin_reset_route_invalidates_user_token(
     assert (await _me(api_client, token)).status_code == 401
     new_token = await _login(api_client, username, NEW_PASSWORD)
     assert (await _me(api_client, new_token)).status_code == 200
+
+
+@module_loop
+async def test_user_identity_path_rejects_stale_token_after_reset(
+    api_client: AsyncClient,
+) -> None:
+    """`require_agent` 的用户 JWT 分支（`user_identity`）也必须复查版本。
+
+    这条路径不经过 `user_from_token`，只靠 `/auth/me` 的用例测不到；用 agent 作用域
+    的 `/wakes` 打它，删掉 `deps.py` 里 `user_identity` 的版本比对后必须变红。
+    """
+    username = _tag()
+    user_id = await _seed_user(username)
+    agent_id = await _seed_agent(user_id, username)
+    token = await _login(api_client, username, PASSWORD)
+    assert (await _wakes_with(api_client, token, agent_id=agent_id)).status_code == 200
+
+    await _reset(user_id, password=NEW_PASSWORD)
+
+    resp = await _wakes_with(api_client, token, agent_id=agent_id)
+    assert resp.status_code == 401
+    assert resp.json()["data"]["code"] == "auth.token_invalid"
+
+
+@module_loop
+async def test_password_reset_revokes_apikey_issued_before(api_client: AsyncClient) -> None:
+    """改口令 = 该用户名下全部凭据轮换：旧 apikey 401 `auth.apikey_stale`。"""
+    name_a, name_b = _tag(), _tag()
+    user_a = await _seed_user(name_a)
+    user_b = await _seed_user(name_b)
+    agent_a = await _seed_agent(user_a, name_a)
+    agent_b = await _seed_agent(user_b, name_b)
+    token_a = await _login(api_client, name_a, PASSWORD)
+    token_b = await _login(api_client, name_b, PASSWORD)
+    key_a = await _issue_apikey(api_client, token_a, agent_a)
+    key_b = await _issue_apikey(api_client, token_b, agent_b)
+    assert (await _wakes_with(api_client, key_a)).status_code == 200
+    assert (await _wakes_with(api_client, key_b)).status_code == 200
+
+    await _reset(user_a, password=NEW_PASSWORD)
+
+    stale = await _wakes_with(api_client, key_a)
+    assert stale.status_code == 401
+    assert stale.json()["data"]["code"] == "auth.apikey_stale"
+    # 别的用户的 key 不受影响
+    assert (await _wakes_with(api_client, key_b)).status_code == 200
+    # 用新登录的 JWT 重新签发后恢复可用
+    token_new = await _login(api_client, name_a, NEW_PASSWORD)
+    key_new = await _issue_apikey(api_client, token_new, agent_a)
+    assert (await _wakes_with(api_client, key_new)).status_code == 200
+
+
+@module_loop
+async def test_password_reset_invalidates_unexchanged_pairing_code(
+    api_client: AsyncClient,
+) -> None:
+    username = _tag()
+    user_id = await _seed_user(username)
+    agent_id = await _seed_agent(user_id, username)
+    token = await _login(api_client, username, PASSWORD)
+    code = await _issue_pairing_code(api_client, token, agent_id)
+
+    await _reset(user_id, password=NEW_PASSWORD)
+
+    stale = await api_client.post("/api/v1/pairing/exchange", json={"code": code})
+    assert stale.status_code == 403
+    assert stale.json()["data"]["code"] == "auth.pairing_code_stale"
+
+    # 重置后用新 JWT 重新签发的配对码照常可兑换
+    token_new = await _login(api_client, username, NEW_PASSWORD)
+    fresh = await _issue_pairing_code(api_client, token_new, agent_id)
+    exchanged = await api_client.post("/api/v1/pairing/exchange", json={"code": fresh})
+    assert exchanged.status_code == 200, exchanged.text
+    assert exchanged.json()["data"]["apikey"]

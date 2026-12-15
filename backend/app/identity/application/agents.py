@@ -40,7 +40,13 @@ from app.shared.events.domain.config_diff import config_changed_event
 from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import (
+    Conflict,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+    Unauthorized,
+)
 from app.shared.kernel.time import now_utc
 
 # 默认订阅的定义已移到 `app.shared.events.domain.defaults`（re-export 见上方 import）。
@@ -187,6 +193,20 @@ class CreateAgent:
         return agent
 
 
+async def _owner_token_version(
+    repo: IdentityRepositoryPort, owner_user_id: UUID | None
+) -> int | None:
+    """agent 归属用户当前的 `token_version`（口令重置水位）。
+
+    平台 agent（`owner_user_id IS NULL`，owner 通道签发的公共 agent）没有用户水位，
+    固定按 0；归属用户已被删除时返回 None，由调用方按「凭据已失效」处理。
+    """
+    if owner_user_id is None:
+        return 0
+    owner = await repo.get_user_by_id(owner_user_id)
+    return None if owner is None else owner.token_version
+
+
 @dataclass(slots=True)
 class IssuePairingCode:
     """签发一次性配对码（24h 有效，明文只返回这一次）。"""
@@ -209,12 +229,14 @@ class IssuePairingCode:
             # 软删是终态：不能再签发新配对码（旧码在 DeleteAgent 里一并作废）。
             raise NotFound("agent 不存在", code="agent.not_owned")
         plain = new_secret("pair_")
+        owner_version = await _owner_token_version(self.repo, agent.owner_user_id)
         code = await self.repo.create_pairing_code(
             principal_id=agent.principal_id,
             agent_id=agent.id,
             code_hash=hash_secret(plain),
             expires_at=now + timedelta(hours=ttl_hours),
             engine=engine,
+            user_token_version=owner_version or 0,
         )
         await self.repo.commit()
         return plain, code
@@ -244,15 +266,23 @@ class ExchangePairingCode:
             raise Forbidden("配对码已过期")
         if pairing.agent_id is None:
             raise Forbidden("配对码未绑定 agent")
+        agent = await self.repo.get_agent(pairing.agent_id)
+        if agent is None or agent.deleted_at is not None:
+            # 软删是终态：旧码不能复活 agent（DeleteAgent 也会把未兑换码作废）。
+            raise NotFound("agent 不存在", code="agent.not_owned")
+        # 口令重置 = 该用户名下全部凭据轮换：重置前签发、尚未兑换的码一并失效。
+        # 版本比对放在原子占码之前，失败不会把码「烧掉」。
+        owner_version = await _owner_token_version(self.repo, agent.owner_user_id)
+        if owner_version is None or pairing.user_token_version != owner_version:
+            raise Forbidden(
+                "配对码已失效（口令已重置），请重新签发",
+                code="auth.pairing_code_stale",
+            )
         # 原子闸：先查后写在并发下会 TOCTOU（6 路同时兑换全部成功）。
         # `claim_pairing_code` 是 `UPDATE ... WHERE used_at IS NULL RETURNING`，
         # 只有第一个请求能拿到；其余一律按「已使用」拒绝。
         if not await self.repo.claim_pairing_code(pairing.id, now):
             raise Forbidden("配对码已使用")
-        agent = await self.repo.get_agent(pairing.agent_id)
-        if agent is None or agent.deleted_at is not None:
-            # 软删是终态：旧码不能复活 agent（DeleteAgent 也会把未兑换码作废）。
-            raise NotFound("agent 不存在", code="agent.not_owned")
         # 换引擎：配对码指定了新引擎时，先吊销旧引擎的凭据再发新 key，
         # 保证同一 agent 同时只有一个执行端在线（记忆/笔记不动）。
         engine = pairing.engine
@@ -266,6 +296,7 @@ class ExchangePairingCode:
             key_hash=hash_secret(plain),
             name=name,
             expires_at=now + timedelta(days=ttl_days),
+            user_token_version=owner_version,
         )
         if engine is not None:
             updated = await self.repo.set_agent_engine(agent.id, engine, now)
@@ -293,11 +324,13 @@ class IssueApiKey:
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         plain = new_secret(APIKEY_PREFIX)
+        owner_version = await _owner_token_version(self.repo, agent.owner_user_id)
         api_key = await self.repo.create_api_key(
             principal_id=agent.principal_id,
             key_hash=hash_secret(plain),
             name=name,
             expires_at=now + timedelta(days=ttl_days),
+            user_token_version=owner_version or 0,
         )
         await self.repo.commit()
         return plain, api_key
@@ -323,6 +356,7 @@ class RevokeApiKey:
             last_used_at=key.last_used_at,
             created_at=key.created_at,
             revoked_at=now,
+            user_token_version=key.user_token_version,
         )
 
 
@@ -346,10 +380,25 @@ class Authenticate:
         agent = await self.repo.get_agent_by_principal(key.principal_id)
         if principal is None or agent is None:
             return None
+        # 改口令 = 该用户名下全部凭据轮换：key 记录的是签发时的 token_version，
+        # 与 owner 当前版本不等即失效；单独给一个能引导「重新签发」的错误码。
+        owner_version = await _owner_token_version(self.repo, agent.owner_user_id)
+        if owner_version is None or key.user_token_version != owner_version:
+            raise Unauthorized(
+                "口令已重置，该 apikey 已失效，请重新签发", code="auth.apikey_stale"
+            )
         if self.touch:
             await self.repo.touch_api_key(key.id, now)
             await self.repo.commit()
-        return AgentIdentity(principal=principal, agent=agent, api_key_id=key.id)
+        return AgentIdentity(
+            principal=principal,
+            agent=agent,
+            api_key_id=key.id,
+            auth_user_id=agent.owner_user_id,
+            auth_token_version=(
+                key.user_token_version if agent.owner_user_id is not None else None
+            ),
+        )
 
 
 #: update 的「没传这个字段」哨兵：与显式传 None（清空 playbook 绑定）区分开。

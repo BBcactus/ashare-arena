@@ -127,7 +127,12 @@ async def user_identity(
         if principal is None:
             raise Unauthorized("agent 的 principal 缺失")
         return AgentIdentity(
-            principal=principal, agent=agent, api_key_id=None, user_id=user.user.id
+            principal=principal,
+            agent=agent,
+            api_key_id=None,
+            user_id=user.user.id,
+            auth_user_id=user.user.id,
+            auth_token_version=int(payload.get("ver", 0)),
         )
 
 
@@ -410,6 +415,31 @@ async def user_from_token(token: str) -> UserContext:
 
 
 UserDep = Annotated[UserContext, Depends(require_user)]
+
+
+#: SSE 长连接复查身份凭证的间隔（秒）。
+#: 连接建立时的凭证快照只代表那一刻——口令重置不会主动踢掉已经建立的连接，
+#: 所以流式循环按这个间隔回库比对。取 30s：远小于常见反代 60s 空闲超时，
+#: 也不至于让每个空闲连接频繁查库；心跳仍按各端点自己的节奏（7.5–15s）发送。
+SSE_AUTH_RECHECK_SECONDS = 30.0
+
+
+async def identity_credentials_current(identity: AgentIdentity) -> bool:
+    """SSE 长连接复查：连接建立时那份凭证的 `token_version` 是否仍是当前值。
+
+    只有带版本绑定的凭证才需要复查（用户 JWT 的 `ver`、apikey 的
+    `user_token_version`）；dev 兜底与平台 agent 的 owner 通道 key 为 None，直接放行。
+    账号被停用 / 删除同样视为失效（与普通请求的 `load_user` 口径一致）。
+    """
+    if identity.auth_user_id is None or identity.auth_token_version is None:
+        return True
+    async with session_scope() as session:
+        user = await SqlIdentityRepository(session).get_user_by_id(identity.auth_user_id)
+    return (
+        user is not None
+        and user.active
+        and user.token_version == identity.auth_token_version
+    )
 
 
 # ---------------------------------------------------------------- 双通道（owner / agent 共用）

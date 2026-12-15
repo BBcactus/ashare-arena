@@ -117,6 +117,7 @@ def _api_key(row: ApiKeyRow) -> ApiKey:
         last_used_at=row.last_used_at,
         created_at=row.created_at,
         revoked_at=row.revoked_at,
+        user_token_version=row.user_token_version,
     )
 
 
@@ -130,6 +131,7 @@ def _pairing(row: PairingCodeRow) -> PairingCode:
         used_at=row.used_at,
         engine=AgentEngine.parse(row.engine),
         created_at=row.created_at,
+        user_token_version=row.user_token_version,
     )
 
 
@@ -718,6 +720,7 @@ class SqlIdentityRepository:
         key_hash: str,
         name: str,
         expires_at: datetime | None,
+        user_token_version: int = 0,
     ) -> ApiKey:
         row = ApiKeyRow(
             principal_id=principal_id,
@@ -725,6 +728,7 @@ class SqlIdentityRepository:
             name=name,
             expires_at=expires_at,
             status=ApiKeyStatus.ACTIVE.value,
+            user_token_version=user_token_version,
         )
         self.session.add(row)
         await self.session.flush()
@@ -770,6 +774,7 @@ class SqlIdentityRepository:
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
+        user_token_version: int = 0,
     ) -> PairingCode:
         row = PairingCodeRow(
             principal_id=principal_id,
@@ -777,6 +782,7 @@ class SqlIdentityRepository:
             code_hash=code_hash,
             engine=engine,
             expires_at=expires_at,
+            user_token_version=user_token_version,
         )
         self.session.add(row)
         await self.session.flush()

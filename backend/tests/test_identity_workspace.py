@@ -160,7 +160,13 @@ class FakeIdentityRepo:
         return list(self.agents.values())
 
     async def create_api_key(
-        self, *, principal_id: int, key_hash: str, name: str, expires_at: datetime | None
+        self,
+        *,
+        principal_id: int,
+        key_hash: str,
+        name: str,
+        expires_at: datetime | None,
+        user_token_version: int = 0,
     ) -> ApiKey:
         key = ApiKey(
             id=self._id(),
@@ -170,6 +176,7 @@ class FakeIdentityRepo:
             expires_at=expires_at,
             last_used_at=None,
             created_at=NOW,
+            user_token_version=user_token_version,
         )
         self.api_keys[key.id] = key
         return key
@@ -197,6 +204,7 @@ class FakeIdentityRepo:
             last_used_at=at,
             created_at=key.created_at,
             revoked_at=key.revoked_at,
+            user_token_version=key.user_token_version,
         )
 
     async def revoke_api_key(self, key_id: int, at: datetime) -> None:
@@ -210,6 +218,7 @@ class FakeIdentityRepo:
             last_used_at=key.last_used_at,
             created_at=key.created_at,
             revoked_at=at,
+            user_token_version=key.user_token_version,
         )
 
     async def list_api_keys(self, principal_id: int) -> list[ApiKey]:
@@ -223,6 +232,7 @@ class FakeIdentityRepo:
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
+        user_token_version: int = 0,
     ) -> PairingCode:
         code = PairingCode(
             id=self._id(),
@@ -233,6 +243,7 @@ class FakeIdentityRepo:
             used_at=None,
             engine=AgentEngine.parse(engine),
             created_at=NOW,
+            user_token_version=user_token_version,
         )
         self.pairings[code.id] = code
         self.seen_codes = getattr(self, "seen_codes", {})
@@ -255,6 +266,7 @@ class FakeIdentityRepo:
             used_at=at,
             engine=code.engine,
             created_at=code.created_at,
+            user_token_version=code.user_token_version,
         )
         return True
 

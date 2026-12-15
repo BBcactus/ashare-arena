@@ -1,0 +1,243 @@
+"""SSE 长连接口令重置复查（P1 评审修复）。
+
+`httpx.ASGITransport` 会把整个响应读完才返回，无限 SSE 用它测会挂；这里直接调路由
+返回的 `StreamingResponse.body_iterator`，在真实库上验证三条流式端点：
+
+1. 连接建立后重置口令 → 下一次复查立即推 `auth_revoked` 并关闭，之后不再推任何内容；
+2. 撤销前的历史（已推过 / 库里已有）不会被补发；
+3. 水位没变时复查不踢掉空闲连接（有效连接继续收到新消息）。
+"""
+from __future__ import annotations
+
+import asyncio
+import uuid
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import text
+from starlette.requests import Request
+from starlette.responses import StreamingResponse
+
+from app.agent.api import routes as agent_routes
+from app.identity.application.admin_users import ResetUserPassword
+from app.identity.application.users import RegisterUser
+from app.identity.domain.models import AgentIdentity
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.events.api import routes as event_routes
+from app.shared.infra.db import session_scope
+
+LOOP_SCOPE = "session"
+module_loop = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+
+PASSWORD = "correct-pass-1"
+NEW_PASSWORD = "reset-pass-2"
+AUTH_REVOKED = "event: auth_revoked"
+
+
+def _tag() -> str:
+    return "sse" + uuid.uuid4().hex[:10]
+
+
+def _stream_request() -> Request:
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    return Request(
+        {"type": "http", "method": "GET", "path": "/", "headers": []}, receive
+    )
+
+
+async def _seed_user_and_agent(tag: str) -> tuple[uuid.UUID, uuid.UUID]:
+    async with session_scope() as session:
+        user = await RegisterUser(SqlIdentityRepository(session)).execute(
+            username=tag, password=PASSWORD
+        )
+        principal_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO principal (kind, display_name) "
+                    "VALUES ('agent', :name) RETURNING id"
+                ),
+                {"name": f"{tag}-agent"},
+            )
+        ).scalar_one()
+        agent_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO agent (principal_id, name, role, memory_namespace, "
+                    "owner_user_id) VALUES (:pid, :name, '稳健打板手', :ns, :owner) "
+                    "RETURNING id"
+                ),
+                {
+                    "pid": principal_id,
+                    "name": f"{tag}-agent",
+                    "ns": f"agent.{tag}",
+                    "owner": user.id,
+                },
+            )
+        ).scalar_one()
+    return user.id, agent_id
+
+
+async def _identity(user_id: uuid.UUID, agent_id: uuid.UUID) -> AgentIdentity:
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        agent = await repo.get_agent(agent_id)
+        user = await repo.get_user_by_id(user_id)
+        assert agent is not None and user is not None
+        principal = await repo.get_principal(agent.principal_id)
+        assert principal is not None
+    return AgentIdentity(
+        principal=principal,
+        agent=agent,
+        api_key_id=None,
+        user_id=user.id,
+        auth_user_id=user.id,
+        auth_token_version=user.token_version,
+    )
+
+
+async def _reset(user_id: uuid.UUID) -> None:
+    async with session_scope() as session:
+        await ResetUserPassword(SqlIdentityRepository(session)).execute(
+            user_id, password=NEW_PASSWORD
+        )
+
+
+async def _insert_message(agent_id: uuid.UUID, content: str) -> int:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text(
+                    "INSERT INTO chat_message (agent_id, role, content) "
+                    "VALUES (:aid, 'user', :content) RETURNING id"
+                ),
+                {"aid": agent_id, "content": content},
+            )
+        ).scalar_one()
+
+
+async def _collect_until_closed(response: StreamingResponse, *, timeout: float) -> str:
+    chunks: list[str] = []
+
+    async def drain() -> None:
+        async for chunk in response.body_iterator:
+            chunks.append(chunk if isinstance(chunk, str) else chunk.decode())
+
+    await asyncio.wait_for(drain(), timeout=timeout)
+    return "".join(chunks)
+
+
+async def _run_and_collect_in_background(response: StreamingResponse):
+    task = asyncio.create_task(_collect_until_closed(response, timeout=10))
+    await asyncio.sleep(0.2)  # 让生成器进入循环，连接已「建立」
+    return task
+
+
+# ------------------------------------------------------------------ 三条流
+
+
+@module_loop
+async def test_chat_stream_stops_after_password_reset(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    user_id, agent_id = await _seed_user_and_agent(_tag())
+    identity = await _identity(user_id, agent_id)
+    await _insert_message(agent_id, "before-reset")
+
+    response = agent_routes.stream_chat_messages(
+        request=_stream_request(), identity=identity, after_id=0, limit=100
+    )
+    task = await _run_and_collect_in_background(response)
+    await _reset(user_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+    # 只断流：撤销后不再推任何消息，也不补发撤销前的历史。
+    after_revoke = text_out.split(AUTH_REVOKED, 1)[1]
+    assert "event: messages" not in after_revoke
+    # 撤销前那条只出现一次（没有重放）
+    assert text_out.count("event: messages") == 1
+
+
+@module_loop
+async def test_agent_events_stream_stops_after_password_reset(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(event_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    user_id, agent_id = await _seed_user_and_agent(_tag())
+    identity = await _identity(user_id, agent_id)
+
+    request = _stream_request()
+    response = await event_routes.stream_events(
+        request=request, identity=identity, agent_id=agent_id
+    )
+    task = await _run_and_collect_in_background(response)
+    await _reset(user_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+    assert "event: wake" not in text_out.split(AUTH_REVOKED, 1)[1]
+
+
+@module_loop
+async def test_turn_events_stream_stops_after_password_reset(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    user_id, agent_id = await _seed_user_and_agent(_tag())
+    identity = await _identity(user_id, agent_id)
+
+    response = await agent_routes.stream_turn_events(
+        batch_id="batch-none",
+        identity=identity,
+        request=_stream_request(),
+        after_sequence=None,
+        limit=500,
+    )
+    task = await _run_and_collect_in_background(response)
+    await _reset(user_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+
+
+@module_loop
+async def test_chat_stream_recheck_keeps_valid_connection_open(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """复查只比对水位：版本没变时不会因为周期复查把空闲连接踢掉。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    user_id, agent_id = await _seed_user_and_agent(_tag())
+    identity = await _identity(user_id, agent_id)
+
+    response = agent_routes.stream_chat_messages(
+        request=_stream_request(), identity=identity, after_id=0, limit=100
+    )
+    chunks: list[str] = []
+
+    async def drain() -> None:
+        async for chunk in response.body_iterator:
+            chunks.append(chunk if isinstance(chunk, str) else chunk.decode())
+
+    task = asyncio.create_task(drain())
+    try:
+        await asyncio.sleep(0.3)
+        await _insert_message(agent_id, "still-valid-1")
+        await asyncio.sleep(1.2)
+        await _insert_message(agent_id, "still-valid-2")
+        await asyncio.sleep(1.2)
+        assert not task.done(), "有效连接被复查误杀"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    text_out = "".join(chunks)
+    assert AUTH_REVOKED not in text_out
+    assert "still-valid-1" in text_out
+    assert "still-valid-2" in text_out

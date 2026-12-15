@@ -22,11 +22,13 @@ from app.analysis.application.wake_snapshot import GetWakeQuoteSnapshot, payload
 from app.analysis.infrastructure.wake_snapshot_repository import SqlWakeSnapshotRepository
 from app.core.config import settings
 from app.identity.api.deps import (
+    SSE_AUTH_RECHECK_SECONDS,
     AgentIdentityDep,
     EventPublisherDep,
     OwnerOrServiceDep,
     WakeReaderDep,
     extract_key,
+    identity_credentials_current,
 )
 from app.identity.application.presence import (
     listener_capability_gap,
@@ -478,10 +480,18 @@ async def stream_events(
 
     async def event_source():
         last_beat = now_utc()
+        last_auth_check = now_utc()
         last_ids: tuple[int, ...] = ()
         while True:
             if await request.is_disconnected():
                 break
+            # 口令重置后不主动杀已建立的连接：按固定间隔复查凭证水位，落后立即收流
+            # （先复查再 peek，避免判定失效后还推一条新唤醒）。
+            if (now_utc() - last_auth_check).total_seconds() >= SSE_AUTH_RECHECK_SECONDS:
+                last_auth_check = now_utc()
+                if not await identity_credentials_current(identity):
+                    yield 'event: auth_revoked\ndata: {"reason": "token_version"}\n\n'
+                    return
             try:
                 if not awake:
                     queued = []

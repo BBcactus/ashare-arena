@@ -194,6 +194,9 @@ class ApiKey:
     last_used_at: datetime | None
     created_at: datetime | None = None
     revoked_at: datetime | None = None
+    #: 签发时 owner 的 `user_account.token_version`（迁移 `20261294_credential_token_ver`）。
+    #: owner 改口令后版本 +1，本 key 随即失效（`auth.apikey_stale`）。
+    user_token_version: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +211,8 @@ class PairingCode:
     used_at: datetime | None
     engine: AgentEngine | None = None
     created_at: datetime | None = None
+    #: 签发时 owner 的 `user_account.token_version`；未兑换的码在口令重置后同样失效。
+    user_token_version: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +238,10 @@ class AgentIdentity:
     agent: Agent
     api_key_id: int | None = None
     user_id: UUID | None = None  # 走用户 JWT 选 agent 时记下是谁（审计归因）
+    #: 连接建立时这份凭证绑定的 owner 与当时的 `token_version`（SSE 长连接复查用）。
+    #: None = 无版本绑定的凭证（dev 兜底 / 平台 agent 的 owner 通道 key），不复查。
+    auth_user_id: UUID | None = None
+    auth_token_version: int | None = None
 
     @property
     def is_owner(self) -> bool:

@@ -195,6 +195,7 @@ class IdentityRepositoryPort(Protocol):
         key_hash: str,
         name: str,
         expires_at: datetime | None,
+        user_token_version: int = 0,
     ) -> ApiKey: ...
 
     async def get_api_key_by_hash(self, key_hash: str) -> ApiKey | None: ...
@@ -217,6 +218,7 @@ class IdentityRepositoryPort(Protocol):
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
+        user_token_version: int = 0,
     ) -> PairingCode: ...
 
     async def get_pairing_by_hash(self, code_hash: str) -> PairingCode | None: ...
