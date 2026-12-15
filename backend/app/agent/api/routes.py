@@ -115,6 +115,7 @@ from app.identity.api.deps import (
     AgentScope,
     AgentScopeDep,
     OwnerIdentityDep,
+    OwnerOrServiceDep,
     ReadAgentIdentityDep,
     UserDep,
 )
@@ -788,8 +789,8 @@ async def report_prompt(body: PromptReportBody, identity: AgentIdentityDep):
 
 
 @router.post("/system/expire-plans")
-async def expire_plans():
-    """运维/调度：把到期计划置 expired（幂等）。"""
+async def expire_plans(_actor: OwnerOrServiceDep):
+    """运维/调度：把到期计划置 expired（幂等）。运维通道（owner / service）。"""
     async with session_scope() as session:
         count = await ExpirePlans(SqlAgentRepository(session)).execute()
     return api_ok({"expired": count})

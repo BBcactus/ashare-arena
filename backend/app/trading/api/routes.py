@@ -8,7 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
-from app.identity.api.deps import AgentIdentityDep, OwnerDep
+from app.identity.api.deps import AgentIdentityDep, OwnerDep, OwnerOrServiceDep
 from app.identity.domain.models import AgentIdentity
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -446,8 +446,8 @@ async def cancel_trigger(
 
 
 @router.post("/trading/roll-t1")
-async def trigger_roll_t1(request: Request):
-    """手动补跑 T+1 解锁（运维/演示用；幂等，已跑过返回空）。"""
+async def trigger_roll_t1(request: Request, _actor: OwnerOrServiceDep):
+    """手动补跑 T+1 解锁（运维/演示用；幂等，已跑过返回空）。运维通道（owner / service）。"""
     container = _container(request)
     async with container.repo_scope() as repo:
         results = await roll_t1(
@@ -471,8 +471,8 @@ class KillSwitchBody(BaseModel):
 
 
 @router.get("/risk/kill-switch")
-async def get_kill_switch(request: Request):
-    """全局紧急停止当前状态（只读，前端/后台横幅用）。"""
+async def get_kill_switch(request: Request, identity: AgentIdentityDep):
+    """全局紧急停止当前状态（只读，agent 工具 / 前端横幅用；需 agent 身份）。"""
     container = _container(request)
     async with container.repo_scope() as repo:
         switch = await kill_switch_uc.read_switch(repo)
@@ -480,8 +480,8 @@ async def get_kill_switch(request: Request):
 
 
 @router.get("/risk/protection")
-async def get_protection_health(request: Request):
-    """触发引擎健康（§5.12 风险第 1 行）。
+async def get_protection_health(request: Request, identity: AgentIdentityDep):
+    """触发引擎健康（§5.12 风险第 1 行；需 agent 身份）。
 
     `stale=true` 表示引擎连续 >2 个撮合周期没成功跑完，armed 保护不再可信：
     平台会拒「带 protect 的新 BUY」（`risk.protection_unavailable`），平仓不受限。
