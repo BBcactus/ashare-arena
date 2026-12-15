@@ -9,6 +9,7 @@ import { DataTable } from "@/components/ui/data-table";
 import { TableCell } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/market/data-state";
 import type { MyWatchItem } from "@/lib/agent-types";
@@ -188,9 +189,9 @@ export function WatchTable({
         if (item.source === "agent") return <TableCell>{item.agent_name ?? "—"}</TableCell>;
         return (
           <TableCell onClick={(event) => event.stopPropagation()}>
-            <select
+            <Select
               aria-label={`修改 ${item.code} 所属agent`}
-              className="h-7 w-full rounded border bg-background px-1 text-xs"
+              className="h-7 rounded px-1 text-xs"
               disabled={update.isPending}
               value={item.agent_id ?? "user"}
               onChange={(event) =>
@@ -207,7 +208,7 @@ export function WatchTable({
                   {agent.name}
                 </option>
               ))}
-            </select>
+            </Select>
           </TableCell>
         );
       case "source":

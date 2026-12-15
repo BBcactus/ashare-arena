@@ -18,6 +18,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -202,14 +203,13 @@ function SharingFields({
       ) : null}
       {requiresOutputShareConfirmation(kind, visibility) ? (
         <div className="flex items-start gap-2">
-          <Input
+          <Checkbox
             id={`${id}-confirm`}
-            type="checkbox"
             checked={confirmed}
             onChange={(e) => onConfirmed(e.target.checked)}
             required
             disabled={disabled}
-            className="mt-0.5 size-4 shrink-0"
+            className="mt-0.5"
           />
           <Label htmlFor={`${id}-confirm`} className="leading-relaxed">
             我已确认深度研究可能含第三方版权内容，并同意此次分享
