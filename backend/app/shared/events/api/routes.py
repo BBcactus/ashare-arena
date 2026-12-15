@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta
 from typing import Annotated, Any
@@ -22,11 +23,13 @@ from app.analysis.application.wake_snapshot import GetWakeQuoteSnapshot, payload
 from app.analysis.infrastructure.wake_snapshot_repository import SqlWakeSnapshotRepository
 from app.core.config import settings
 from app.identity.api.deps import (
+    SSE_AUTH_RECHECK_SECONDS,
     AgentIdentityDep,
     EventPublisherDep,
     OwnerOrServiceDep,
     WakeReaderDep,
     extract_key,
+    identity_credentials_current,
 )
 from app.identity.application.presence import (
     listener_capability_gap,
@@ -51,6 +54,7 @@ from app.shared.events.application.wake import (
     expired_receipt_fact,
 )
 from app.shared.events.application.wake_signal import wait_wake_queued
+from app.shared.events.domain.authorization import DeliveryActor
 from app.shared.events.domain.budget import (
     CODE_TOKEN_BUDGET,
     LEVEL_ROOM_DAY,
@@ -70,7 +74,11 @@ from app.shared.events.domain.turn_batch import turn_batch_for_wake
 from app.shared.events.domain.usage import TokenUsage
 from app.shared.events.domain.visibility import visible_to_agent
 from app.shared.events.infrastructure.batch_delivery import record_results
-from app.shared.events.infrastructure.directory import SqlAccountAudience, SqlRoomAudience
+from app.shared.events.infrastructure.directory import (
+    SqlAccountAudience,
+    SqlDeliveryScope,
+    SqlRoomAudience,
+)
 from app.shared.events.infrastructure.models import WakeQueue
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
@@ -280,7 +288,10 @@ async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
                     detail={"used": used, "limit": rate_limit},
                 )
         receipt = await PublishEvent(
-            store, audience=SqlAccountAudience(session)
+            store,
+            audience=SqlAccountAudience(session),
+            delivery_scope=SqlDeliveryScope(session),
+            actor=DeliveryActor(kind=publisher.kind, agent_id=publisher.agent_id),
         ).execute(
             NewEvent(
                 type=event_type,
@@ -486,6 +497,7 @@ async def stream_events(
 
     async def event_source():
         last_beat = now_utc()
+        last_auth_check = now_utc()
         last_status_check = now_utc()
         last_ids: tuple[int, ...] = ()
         while True:
@@ -516,6 +528,15 @@ async def stream_events(
                             connected_status,
                         )
                         break
+            # 口令重置后不主动杀已建立的连接：按固定间隔复查凭证水位，落后立即收流
+            # （先复查再 peek，避免判定失效后还推一条新唤醒）。
+            if (now_utc() - last_auth_check).total_seconds() >= SSE_AUTH_RECHECK_SECONDS:
+                last_auth_check = now_utc()
+                problem = await identity_credentials_current(identity)
+                if problem is not None:
+                    payload = json.dumps({"reason": "token_version", "code": problem})
+                    yield f"event: auth_revoked\ndata: {payload}\n\n"
+                    return
             try:
                 if not awake:
                     queued = []

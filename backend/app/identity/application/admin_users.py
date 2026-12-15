@@ -38,6 +38,7 @@ class PasswordReset:
     user: UserAccount
     password: str
     generated: bool
+    agent_credentials_revoked: bool = True
 
 
 @dataclass(slots=True)
@@ -66,7 +67,13 @@ class CreateUser:
 class ResetUserPassword:
     repo: IdentityRepositoryPort
 
-    async def execute(self, user_id: UUID, *, password: str | None = None) -> PasswordReset:
+    async def execute(
+        self,
+        user_id: UUID,
+        *,
+        password: str | None = None,
+        revoke_agent_credentials: bool = True,
+    ) -> PasswordReset:
         user = await self.repo.get_user_by_id(user_id)
         if user is None:
             raise NotFound("用户不存在", code="user.not_found")
@@ -78,8 +85,19 @@ class ResetUserPassword:
                 f"口令至少 {MIN_PASSWORD_LEN} 位", code="user.weak_password"
             )
         await self.repo.update_user_password(user.id, password_hash=hash_password(plain))
+        # 改口令总是踢掉用户会话：token_version +1（与密码更新同一事务），旧 JWT / SSE 立即失效。
+        await self.repo.bump_user_token_version(user.id)
+        if revoke_agent_credentials:
+            # 默认全量轮换：该用户名下所有 apikey 与未兑换配对码一并失效。
+            # 显式保留时只动 token_version，agent 凭据继续可用。
+            await self.repo.bump_user_credential_version(user.id)
         await self.repo.commit()
-        return PasswordReset(user=user, password=plain, generated=generated)
+        return PasswordReset(
+            user=user,
+            password=plain,
+            generated=generated,
+            agent_credentials_revoked=revoke_agent_credentials,
+        )
 
 
 @dataclass(slots=True)

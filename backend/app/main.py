@@ -93,7 +93,10 @@ from app.competition.application.contest_autonomy import (
 from app.competition.application.contests import AdvanceContestPhases, ScanContestBusts
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
-from app.core.auth_config import validate_auth_settings
+from app.core.auth_config import (
+    cors_allow_credentials,
+    validate_auth_settings,
+)
 from app.core.config import settings, validate_request_body_settings
 from app.core.middleware import SecurityHeadersMiddleware, TraceMiddleware
 from app.core.openapi_security import apply_openapi_security, openapi_paths
@@ -182,6 +185,7 @@ from app.shared.infra.db import session_scope
 from app.shared.infra.logging import install_cooldown_summary
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
+from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.time import is_continuous_trading, is_open_auction, now_cn
 from app.shared.net.loop_errors import install_loop_exception_handler
 from app.strategy.api.routes import router as strategy_router
@@ -328,7 +332,7 @@ async def lifespan(app: FastAPI):
     # 鉴权配置先于一切副作用校验（item 92）：非 dev 环境的弱配置直接拒绝启动，
     # 不能等到匿名请求用 dev 兜底建出 agent/签出 apikey 才发现。
     for warning in validate_auth_settings(settings):
-        logger.warning("鉴权配置（dev 模式）：%s", warning)
+        logger.warning("配置告警：%s", warning)
     install_cooldown_summary()
     # Windows Proactor 在远端 reset keep-alive 连接时会把 ConnectionResetError
     # 打到事件循环默认 handler，刷一屏 ERROR 栈；只降级这一类，其余异常原样交回。
@@ -1261,10 +1265,17 @@ app.add_middleware(
     min_body_rate=settings.max_request_body_min_rate_bytes_per_second,
     trust_proxy_headers=settings.trust_proxy_headers,
 )
+def _cors_allow_credentials() -> bool:
+    """CORS 凭据开关的调用点（独立成函数，便于测试锁住「含 * / null 必须关闭」）。"""
+    return cors_allow_credentials(settings.cors_origin_list)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
+    # `*` / `null` 与 allow_credentials=True 互斥（浏览器直接拒绝；放行等于任意站点可带
+    # 管理员 Cookie 跨域调用）。非 dev 含这两种形态已在启动期拒绝，这里保证运行期合法。
+    allow_credentials=_cors_allow_credentials(),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1279,7 +1290,7 @@ async def _audit_client_middleware(request: Request, call_next):
     token 精确恢复上一层上下文（子任务里也有正确的「之前的值」）。
     """
     meta = client_meta_from_request(
-        request, trust_proxy_headers=settings.trust_proxy_headers
+        request, trust_proxy_headers=trusts_forwarded_headers(request)
     )
     token = set_client_meta(ip=meta.ip, user_agent=meta.user_agent)
     try:

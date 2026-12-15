@@ -193,7 +193,9 @@ class McpAuthMiddleware:
         try:
             identity = await authenticate_key(key)
         except DomainError as exc:
-            # 身份已判定但不可用（停用/删除）：保留错误码，工具调用一次都不执行。
+            # 身份已判定但不可用：终态 agent（停用/删除）与口令重置轮换过的 apikey
+            # 都在这里原样透传错误码与文案（含「请重新签发」）；`/mcp` 每请求独立
+            # 鉴权，没有长连接要断，工具调用一次都不执行。
             await _deny(send, exc.http_status, exc.message, code=exc.code)
             return
         except Exception:  # noqa: BLE001 — 数据库不可达等一律按未授权，不外泄内部异常

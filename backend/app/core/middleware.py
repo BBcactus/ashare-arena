@@ -7,6 +7,10 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import settings
+from app.shared.kernel.proxy_trust import (
+    forwarded_proto_for_client,
+    scope_trusts_forwarded_headers,
+)
 from app.shared.kernel.trace import (
     new_trace_id,
     normalize_trace_id,
@@ -85,40 +89,60 @@ _OVERRIDDEN_HEADERS: frozenset[bytes] = frozenset(
 )
 
 
-def forwarded_proto(scope: Scope) -> str | None:
-    """取 `X-Forwarded-Proto` 最后一个值、再取逗号分隔的最后一段（最右）。
+def forwarded_proto(
+    scope: Scope,
+    *,
+    trusted_cidrs: str | None = None,
+) -> str | None:
+    """取 `X-Forwarded-Proto`：与 XFF 同一「从右往左跳过可信代理」的规则。
 
-    重复同名头取最后一个，与 uvicorn `ProxyHeadersMiddleware` 的「后者覆盖前者」
-    一致；逗号多值链再取最右段是**应用层额外**的规则——uvicorn 对整值不等于
-    `http/https/ws/wss` 的头直接忽略。方向上应用层比取最左段保守：最右是最近一层
-    可信代理追加的值，左侧可被客户端自带头伪造（客户端自带 `X-Forwarded-Proto:
-    https` 会被反代追加的 `, http` 覆盖为 http，不打 HSTS；反过来 `, https` 才信）。
+    `shared/kernel/proxy_trust.forwarded_proto_for_client` 用 XFF 定位客户端在链里的
+    下标（跳过可信 hops 后第一个非可信地址），取同一跳记录的协议；链内找不到客户端
+    （全可信/无 XFF）时退回最右值。单层反代就是最右值，行为不变；多层链不会再被
+    前层代理的 `http`（内网 hop）覆盖客户端真实 https。
     """
-    last: str | None = None
+    forwarded_for: list[str] = []
+    forwarded_proto: list[str] = []
     for name, value in scope.get("headers") or []:
-        if name.lower() == b"x-forwarded-proto":
-            last = value.decode("latin-1")
-    if last is None:
+        lowered = name.lower()
+        if lowered == b"x-forwarded-for":
+            forwarded_for.append(value.decode("latin-1"))
+        elif lowered == b"x-forwarded-proto":
+            forwarded_proto.append(value.decode("latin-1"))
+    if not forwarded_proto:
         return None
-    parts = [part.strip().lower() for part in last.split(",") if part.strip()]
-    return parts[-1] if parts else None
+    cidrs = settings.trusted_proxy_cidrs if trusted_cidrs is None else trusted_cidrs
+    client = scope.get("client")
+    proto = forwarded_proto_for_client(
+        forwarded_for,
+        forwarded_proto,
+        peer=client[0] if client else None,
+        trusted_cidrs=cidrs,
+    )
+    return proto if proto in {"http", "https"} else None
 
 
-def request_is_https(scope: Scope, *, trust_proxy_headers: bool) -> bool:
+def request_is_https(
+    scope: Scope,
+    *,
+    trust_proxy_headers: bool,
+    trusted_cidrs: str | None = None,
+) -> bool:
     """是否 HTTPS 请求：直连看 ASGI `scope["scheme"]`；只有显式信任反代时才看
-    `X-Forwarded-Proto`（取最右值，见 `forwarded_proto`）。
+    `X-Forwarded-Proto`（按「右→左跳过可信代理」的规则，见 `forwarded_proto`）。
 
     注意 `scope["scheme"]` 可能被 uvicorn 的 `ProxyHeadersMiddleware` 提前改写
-    （默认 `proxy_headers=True` 且信任 127.0.0.1/::1）：`run.py` 按
-    `TRUST_PROXY_HEADERS` 显式传 `--no-proxy-headers` / `--proxy-headers`，
-    默认关闭 uvicorn 这层，避免未开信任开关时来自本机反代的 X-Forwarded-Proto
-    把明文 HTTP 变成 https 并触发 HSTS（评审 P2-1）。
+    （默认 `proxy_headers=True` 且信任 127.0.0.1/::1）：`run.py` 与 systemd 单元都
+    **无条件**传 `--no-proxy-headers` 关掉 uvicorn 这层——转发头的信任只由应用层
+    `shared/kernel/proxy_trust.py` 按 `TRUSTED_PROXY_CIDRS` 决定（uvicorn 改写
+    `scope["client"]` 会让 CIDR 校验拿到伪造值）。因此这里的 `trust_proxy_headers`
+    参数应当来自 `scope_trusts_forwarded_headers(scope)`，而不是裸配置项。
     """
     if scope.get("scheme") == "https":
         return True
     if not trust_proxy_headers:
         return False
-    return forwarded_proto(scope) == "https"
+    return forwarded_proto(scope, trusted_cidrs=trusted_cidrs) == "https"
 
 
 def _is_docs_path(scope: Scope) -> bool:
@@ -171,7 +195,8 @@ class SecurityHeadersMiddleware:
             (b"content-security-policy", csp.encode("latin-1")),
         ]
         if request_is_https(
-            scope, trust_proxy_headers=settings.trust_proxy_headers
+            scope,
+            trust_proxy_headers=scope_trusts_forwarded_headers(scope),
         ):
             extra.append((b"strict-transport-security", HSTS_HEADER.encode("latin-1")))
 

@@ -127,9 +127,12 @@ npm install && npm run dev   # http://localhost:5173，/api 代理到 8700
 **路径 B：中间件用 Docker**（避开 WSL 的 5432 / 6379，宿主机端口 15432 / 16379）
 
 ```powershell
+# 密码必填（compose 无默认值，缺失会直接报 required variable 退出）
+$env:POSTGRES_PASSWORD = "dev-$(New-Guid)"
+$env:REDIS_PASSWORD    = "dev-$(New-Guid)"
 docker compose -f docker/docker-compose.yml up -d
-# backend/.env 换成 docker 口径（compose 默认用户 postgres / 密码 postgres / 库 ashare_arena）：
-#   DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:15432/ashare_arena
+# backend/.env 换成 docker 口径（用户 postgres / 上面的 POSTGRES_PASSWORD / 库 ashare_arena）：
+#   DATABASE_URL=postgresql+asyncpg://postgres:<POSTGRES_PASSWORD>@127.0.0.1:15432/ashare_arena
 # 之后与路径 A 的第 1–3 步完全一致
 ```
 

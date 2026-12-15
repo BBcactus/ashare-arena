@@ -1069,7 +1069,9 @@ class AppendRoomAgentReply:
         meta: dict | None = None,
         reply_to_id: int | None = None,
         now: datetime | None = None,
-        commit: bool = True,
+        # 提交由调用方负责：房间消息 + 整批 room.mention 必须同一事务，
+        # 不能逐条 commit 留下「半批已投」的状态（对抗评审 P3）。
+        commit: bool = False,
     ) -> dict:
         text = (content or "").strip()
         if not text:
@@ -1335,6 +1337,8 @@ class CreateRoomMention:
             now=moment,
             members=[names[item] for item in room.agent_ids if item in names],
             from_agent_name=names.get(agent_id, ""),
+            # 整批与房间消息同一事务，提交归路由（对抗评审 P3：不能半批残留）
+            commit=False,
         )
         return {
             "room_id": room.id,

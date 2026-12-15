@@ -14,7 +14,7 @@ import hmac
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import NoReturn
+from typing import Any, NoReturn
 from uuid import UUID
 
 from app.identity.application.agents import (
@@ -68,6 +68,19 @@ class UserContext:
 
     def to_payload(self) -> dict[str, object]:
         return self.user.to_payload()
+
+
+def token_version_matches(payload: dict[str, Any], user: UserAccount) -> bool:
+    """JWT 的 `ver` 必须等于账号当前的 `token_version`（`docs/security.md` §一）。
+
+    - 缺 `ver`（加列前签发的旧 token）按 0：账号没改过口令时继续有效；
+    - 改口令 / 管理员重置把版本 +1 后，任何旧 token（含缺 `ver` 的）立即失效；
+    - `ver` 不是整数按不匹配处理（不把畸形声明当 0）。
+    """
+    raw = payload.get("ver", 0)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return False
+    return raw == user.token_version
 
 
 @dataclass(slots=True)
@@ -188,7 +201,8 @@ class LoginUser:
             await self._ensure_unlocked(ip_key, now=now)
         token, expires_at = encode_token(
             subject=user.principal_id,
-            claims={"uid": str(user.id), "name": user.username},
+            # `ver` = 账号当前 token_version：改口令/重置会把它 +1，旧 token 随即失效。
+            claims={"uid": str(user.id), "name": user.username, "ver": user.token_version},
             secret=self.jwt_secret,
             ttl_hours=self.ttl_hours,
         )

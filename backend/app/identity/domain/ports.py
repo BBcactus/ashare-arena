@@ -191,6 +191,20 @@ class IdentityRepositoryPort(Protocol):
 
     async def update_user_password(self, user_account_id: UUID, *, password_hash: str) -> None: ...
 
+    async def bump_user_token_version(self, user_account_id: UUID) -> int | None:
+        """让该用户的旧 JWT / SSE 全部失效：`token_version += 1`（数据库原子自增），返回新值。
+
+        必须与密码更新在同一个事务里调用；用户不存在返回 None。
+        """
+        ...
+
+    async def bump_user_credential_version(self, user_account_id: UUID) -> int | None:
+        """轮换该用户名下的 apikey / 未兑换配对码：`credential_version += 1`，返回新值。
+
+        口令重置默认调用（全量轮换）；显式保留 agent 凭据时不调用。
+        """
+        ...
+
     async def update_user_status(self, user_account_id: UUID, *, status: str) -> UserAccount | None:
         """active / disabled；停用后登录与已登录用户都会被拒。"""
         ...
@@ -214,6 +228,7 @@ class IdentityRepositoryPort(Protocol):
         key_hash: str,
         name: str,
         expires_at: datetime | None,
+        user_credential_version: int = 0,
     ) -> ApiKey: ...
 
     async def get_api_key_by_hash(self, key_hash: str) -> ApiKey | None: ...
@@ -236,6 +251,7 @@ class IdentityRepositoryPort(Protocol):
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
+        user_credential_version: int = 0,
     ) -> PairingCode: ...
 
     async def get_pairing_by_hash(self, code_hash: str) -> PairingCode | None: ...

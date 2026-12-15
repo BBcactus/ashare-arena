@@ -31,6 +31,7 @@ def _to_api_key(row: ApiKeyRow) -> ApiKey:
         last_used_at=row.last_used_at,
         created_at=row.created_at,
         revoked_at=row.revoked_at,
+        user_credential_version=row.user_credential_version,
     )
 
 

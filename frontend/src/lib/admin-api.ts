@@ -462,13 +462,23 @@ export function createPlatformUser(input: {
   );
 }
 
-/** 不传 password 时后端生成临时口令，明文只在这次响应里出现。 */
-export function resetPlatformUserPassword(userId: UserId, password?: string) {
+/** 不传 password 时后端生成临时口令，明文只在这次响应里出现。
+ * `revokeAgentCredentials` 默认 true：该用户名下所有 apikey 与未兑换配对码一并失效；
+ * 传 false 只让用户登录会话失效，agent 凭据继续可用。 */
+export function resetPlatformUserPassword(
+  userId: UserId,
+  password?: string,
+  revokeAgentCredentials = true
+) {
   return adminRequest<{
     user: PlatformUser;
     password: string;
     generated: boolean;
-  }>("POST", `/admin/users/${userId}/password`, { password: password || null });
+    agent_credentials_revoked: boolean;
+  }>("POST", `/admin/users/${userId}/password`, {
+    password: password || null,
+    revoke_agent_credentials: revokeAgentCredentials,
+  });
 }
 
 export function updatePlatformUser(

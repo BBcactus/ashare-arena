@@ -57,7 +57,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - **失败锁定（VULN-05）**：账号维度（按用户名，5 次失败 / 15 分钟窗口 → 锁 15 分钟，`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`）与来源 IP 维度（20 次 / 15 分钟 → 锁 15 分钟，`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）都落在 `auth_throttle` 表（行锁，跨进程/多实例安全）；不存在的用户名同样跑一次 scrypt 恒成本校验（线程池执行，不阻塞事件循环）、同样按账号与 IP 计数锁定。失败统一 401「用户名或密码错误」且**不回显 `admin_user_id` / 剩余次数**；锁定/超限返回 **429 `auth.rate_limited` + `Retry-After`**（口令正确也拒），到期自动恢复。`admin_user.failed_attempts/locked_until` 保留并镜像（后台账号列表的「锁定至」仍可见，旧版遗留的 `locked_until` 照旧生效），锁定写审计。
 - **CSRF**：`SameSite=Strict` + 写请求要求自定义头 `X-Admin-Request: 1`。
 - **密码**：scrypt（Python stdlib，零外部依赖；参数 N=2^14/r=8/p=1），最短 12 位；初始密码首次登录强制修改。
-- **Cookie 路径**：`Path=/api/v1/admin`，不随业务接口发送；`Secure` 由 `ADMIN_COOKIE_SECURE` 控制，开发环境 http 下默认关闭，生产必须开启。
+- **Cookie 路径**：`Path=/api/v1/admin`，不随业务接口发送；`Secure` 由 `ADMIN_COOKIE_SECURE` 控制：留空时非 dev 由 `PUBLIC_BASE_URL=https://` 推导、dev 保持关闭（本地 http 可登录）；非 dev 显式 `false` 启动期拒绝（见 `deployment.md` §九）。
 - **引导账号**：`ADMIN_BOOTSTRAP_USERNAME` / `ADMIN_BOOTSTRAP_PASSWORD` 仅在 `admin_user` 为空时生效；也可用 `python -m scripts.create_admin` 手工建号。
 
 ### 1.3 权限点清单
@@ -157,14 +157,14 @@ POST /api/v1/admin/auth/login  {username, password}
 |---|---|
 | 列表 | 用户名 / 显示名 / 状态 / agent 数 / 账户数 / 最近登录 / 注册时间；按用户名或显示名过滤 |
 | 新建 | 用户名 + 显示名 + 口令；口令留空自动生成临时口令（12 位，去掉易混字符） |
-| 重置口令 | 生成临时口令，**明文只在这次响应里出现一次**；库里仍只有 `pbkdf2` 哈希，审计只记 `generated` |
+| 重置口令 | 生成临时口令，**明文只在这次响应里出现一次**；库里仍只有 `pbkdf2` 哈希，审计只记 `generated`。弹窗里「同时吊销该用户所有 agent 凭据」默认勾选（`revoke_agent_credentials=true`），取消则只踢用户会话、保留该用户名下 agent 的 apikey / 配对码 |
 | 解除登录锁定 | `POST /admin/users/{id}/unlock`：清除该用户名的 `auth_throttle` 账号维度锁定（恶意用错口令锁人的恢复路径）；来源 IP 维度的锁随窗口自然到期，不在此接口清除 |
 | 停用 / 启用 | 软删：停用后登录被拒（`auth.user_disabled`），已登录请求也被 `load_user` 拒绝；历史、账户、报名全部保留 |
 | 删除 | **真删**，连同名下 agent、账户、绑定、会话、笔记一起清掉；列表里 `deletable=false` 的人删不掉（见下） |
 
 - **删除的边界**：有成交、持仓、资金流水或比赛报名 → 409 `user.has_history`，只能停用。理由是对账与排行必须能追到人，删了就缺角。账户可能挂在用户本人的 principal，也可能挂在某个 agent 自己的 principal（比赛账户走 `ensure_personal_account(agent.principal_id)`），所以足迹与清库都按「用户 principal ∪ 名下 agent principal」的集合算，不能只看用户 principal。`oms_roll` 不算资金记录（它只是 T+1 结算的幂等标记），跟着账户一起删，但**必须先删再删账户**（外键 RESTRICT/NO ACTION 会直接报错）。删除只清 `principal / user_account / agent / capital_account / 空订单 / 绑定 / 会话 / 记忆` 这些运行态数据，**`event` 与 `audit_log` 是 append-only，保留**（删了会断审计链）。
 - **确认方式**：前端弹窗要求把用户名原样敲一遍，后端再比一次（`user.confirm_mismatch`）——防止手滑点错行。
-- **已签发的 JWT 不会因重置口令失效**（JWT 无状态、无用户会话表），最长续期见 `user_jwt_ttl_hours`；要立刻踢下线用停用（或删除）。
+- **重置口令默认 = 该用户名下全部凭据轮换，可选择保留 agent 凭据**（2026-12-15 起，迁移 `20261293_user_token_version` / `20261295_cred_version_split`）：`token_version` 总是 +1，旧 JWT 401 `auth.token_invalid`；默认同时把 `credential_version` +1，该用户名下**所有 agent 的 apikey** 401 `auth.apikey_stale`（用新登录的会话重新签发即恢复）、重置前签发且尚未兑换的配对码 403 `auth.pairing_code_stale`。取消弹窗里的「同时吊销该用户所有 agent 凭据」（`revoke_agent_credentials=false`）则只动用户会话，agent 凭据继续可用。已建立的 SSE 长连接按 30s 复查水位，失效先推 `event: auth_revoked` 再关流。停用（或删除）仍是最强的立即封锁，且停用不 bump 版本（恢复启用后旧 token 在过期前仍有效；agent 停用/软删对 apikey 的语义见 #344）。
 - 审计动作：`admin.user.create` / `admin.user.reset_password` / `admin.user.unlock` / `admin.user.update` / `admin.user.delete`，`actor_type='admin'`。
 - 跨域清库的 SQL 在 `backend/app/identity/infrastructure/user_purge.py`（identity 基础设施不反向依赖 agent/trading，所以走裸 SQL）；表名清单由 `backend/tests/test_admin_user_delete.py` 对着 ORM metadata 校验，漏表会红。
 
@@ -420,7 +420,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - **导出为什么是同步流式而不是异步任务**：异步导出要引入「任务表 + worker + 结果存储 + 下载链接」，是另一个子系统；审计表在本项目规模下（落地时真库 850 行）同步流式足够，50 000 行硬上限把内存与耗时都框住了。
 - **CSV 注入防护**：单元格以 `=` `+` `-` `@` 开头时前面加 `'`（OWASP 建议）——`actor_id` 与 `detail` 里有用户可控字段，导出的 CSV 被 Excel 打开会执行公式。CSV 带 UTF-8 BOM、`detail` 用 `json.dumps(ensure_ascii=False)` 塞一格（`csv` 模块负责引号转义）；`created_at` 一律北京时间 ISO（`Asia/Shanghai`）。
 - **CSV 中文、JSONL 原样**：CSV 是给人用 Excel 看的，表头（编号/时间/操作者类型/操作者/动作/对象类型/对象/链路/结果/来源 IP/客户端/详情）与 `actor_type`/`action`/`subject_type`/`result` 四列都译成中文，映射在 `shared/audit/actions.py`（`action_label()` / `actor_type_label()` / `result_label()` / `subject_type_label()`）；JSONL 是给机器读的，一个 code 都不译，两者靠 `test_labels_inventory.py` + `test_admin_audit_export.py` 兜着。
-- **来源 IP/UA 的信任边界**：`X-Forwarded-For` 只在 `TRUST_PROXY_HEADERS=true` 时才取最左一项，默认 `false`（否则任何客户端都能自报 IP 冒充别人）。管理员登录的 IP 锁定走 `shared.audit.context.rate_limit_client_ip()`（取 XFF **最右**一段——最近一层可信代理追加的值，客户端自带的左侧值不参与；与审计 `client_ip` 的最左口径是两条路），反代部署须设 `TRUST_PROXY_HEADERS=true`，否则 IP 维度会塌缩成代理 IP（见 `deployment.md`）。没有请求上下文的审计（定时任务、事件重放、测试）两列为 `NULL`——`record()` 从 contextvar 兜底取，取不到不报错。
+- **来源 IP/UA 的信任边界**：`X-Forwarded-For` 只在 `TRUST_PROXY_HEADERS=true` **且 TCP 对端命中 `TRUSTED_PROXY_CIDRS`** 时才采信（`shared/kernel/proxy_trust.py`；直连客户端的伪造值一律忽略），默认 `false`（否则任何客户端都能自报 IP 冒充别人）。审计 `client_ip` 与管理员登录 IP 锁定共用同一函数：`X-Forwarded-For` **从右往左跳过 `TRUSTED_PROXY_CIDRS` 内的代理**，取第一个非可信地址（最左可被客户端伪造，最右在前层代理追加时是所有用户共用的代理地址）；整链可信或无 XFF 时回退 TCP 对端。反代部署须设 `TRUST_PROXY_HEADERS=true` 并把反代地址加进 CIDR 列表，否则 IP 维度会塌缩成代理 IP（见 `deployment.md`）。没有请求上下文的审计（定时任务、事件重放、测试）两列为 `NULL`——`record()` 从 contextvar 兜底取，取不到不报错。
 - **过滤值是枚举**：`actor_type` ∈ owner/agent/system/admin、`result` ∈ success/rejected/failed，非法值回 **400** `audit.invalid_filter`（不给 200 空列表——拼错一个字母就悄悄查空，是审计查询最坏的失败模式）；`since`/`until` 收 ISO 时间，不带时区按上海墙上时间换算成 UTC。
 - 前端改任一过滤条件自动回到第 1 页；行点击/再点收起详情面板；trace_id 点开抽屉（不新开路由），导出按钮按当前检索条件下载，无 `audit:log:export` 的角色不显示该按钮。
 - 管理员的每个写操作必须落 `actor_type='admin'`、`actor_id=admin_user.id`。
@@ -498,7 +498,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | PATCH | `/admin/users/{id}` | `identity:user:write` |
 | DELETE | `/admin/users/{id}?confirm=<username>` | `identity:user:write` |
 
-> 列表返回 `{items, count}`，每项含 `agent_count` / `account_count`（账户只数未归档的）与 `trades` / `positions` / `ledger` / `entries` / `deletable`（前端据此禁用删除按钮）。重置口令的明文只在这一次响应里出现。删除要求 `confirm` 与用户名完全一致，有账务或比赛记录返回 409 `user.has_history`。
+> 列表返回 `{items, count}`，每项含 `agent_count` / `account_count`（账户只数未归档的）与 `trades` / `positions` / `ledger` / `entries` / `deletable`（前端据此禁用删除按钮）。重置口令的明文只在这一次响应里出现；body 为 `{password?, revoke_agent_credentials?}`，后者默认 `true`（全量轮换），响应带 `agent_credentials_revoked` 回显实际生效值，审计 `detail` 同样记录。删除要求 `confirm` 与用户名完全一致，有账务或比赛记录返回 409 `user.has_history`。
 
 ### Agent
 

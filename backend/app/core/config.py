@@ -155,8 +155,21 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     rate_limit_per_min: int = 120
     # 审计 client_ip 是否信 `X-Forwarded-For`：默认**不信**——这个头谁都能自带，
-    # 信了等于允许伪造 IP；只有确实跑在 nginx/SLB 后面（由它覆写该头）才置 True
+    # 信了等于允许伪造 IP；只有确实跑在 nginx/SLB 后面（由它覆写该头）才置 True。
+    # 非 dev 环境二选一（`core/auth_config.py` 启动期强制）：代理后置 True，
+    # 确为直连（不经任何代理）置本项 False + 下一项 True 显式声明；两者都不配拒绝启动，
+    # 避免所有请求来源 IP 静默塌缩成代理一个桶（IP 限流/审计失真）。
     trust_proxy_headers: bool = False
+    #: 显式声明「本服务直连公网/局域网，前面没有任何反代」：只有这种部署才允许
+    #: `TRUST_PROXY_HEADERS=false` 在非 dev 启动（不与上一项同时为 True）。
+    trust_proxy_headers_explicit_direct: bool = False
+    #: 可信反向代理的 TCP 对端 CIDR（逗号/分号分隔，`127.0.0.1` 等价 /32）。
+    #: 只有来自这些地址的请求，`X-Forwarded-*` 才会被采信（审计 IP / 认证限流 /
+    #: HSTS scheme / 对外地址推导，见 `shared/kernel/proxy_trust.py`）。默认只信
+    #: 本机回环（nginx 与后端同机）；反代在另一台机器时加上它的内网地址。
+    #: `TRUST_PROXY_HEADERS=true` 时非 dev 启动期校验：非法项、空列表、`0.0.0.0/0`
+    #: 或 `::/0`（等于信任所有对端）都拒绝启动。
+    trusted_proxy_cidrs: str = "127.0.0.1/32,::1/128"
     #: 接口文档（/docs、/redoc、/openapi.json）开关（安全整改 D：VULN-08）。
     #: None = 按 APP_ENV 默认：dev/test/local 开，非 dev 关（404）。非 dev 即使显式
     #: 置 True 也是匿名公开，部署方必须在反代/网络层加访问限制（docs/security.md）。
@@ -367,10 +380,15 @@ class Settings(BaseSettings):
     #: 显式开启（仅 `APP_ENV=dev/test/local` 生效；非 dev 启动期校验弱配置拒绝启动）。
     api_auth_required: bool = False
     #: dev 匿名兜底显式开关（安全整改 A / VULN-01/02/12）：**默认关闭**。只有
-    #: `APP_ENV=dev/test/local` 且本项为 true、且 `API_AUTH_REQUIRED=false` 时，
-    #: 无凭证请求才回落到默认 agent 或 `owner:dev`；共享/内网/生产实例一律保持
-    #: 关闭，避免匿名请求落到某个真实 agent 或 owner 通道。
+    #: `APP_ENV=dev`（或 test/local + 下面的本地放宽开关）且本项为 true、且
+    #: `API_AUTH_REQUIRED=false` 时，无凭证请求才回落到默认 agent 或 `owner:dev`；
+    #: 共享/内网/生产实例一律保持关闭，避免匿名请求落到某个真实 agent 或 owner 通道。
     dev_anonymous_fallback: bool = False
+    #: 本地/CI 放宽开关：`APP_ENV=dev` 本身即本地开发；`test` / `local` 默认也走
+    #: 非 dev 启动闸门，确需弱默认值（默认 JWT secret、开放注册、非 Secure Cookie）
+    #: 的 CI/本机环境必须显式设 true。其它取值（prod/staging/空/未设置）即使设了
+    #: true 也会被启动校验拒绝。
+    allow_insecure_dev_defaults: bool = False
     zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 403
     #: 服务间事件发布 token（item 92）：内部服务走 `POST /api/v1/events` 时用
     #: `X-Arena-Service-Token`。为空 = 服务通道关闭；不落日志、没有默认值。
@@ -430,7 +448,10 @@ class Settings(BaseSettings):
 
     # 管理后台（identity 领域扩展，docs/admin-console.md §1）
     admin_cookie_name: str = "admin_session"
-    admin_cookie_secure: bool = False  # 生产 HTTPS 环境置 True
+    #: 管理后台会话 Cookie 的 Secure 标记。`None`（留空）= 非 dev 由
+    #: `PUBLIC_BASE_URL=https://` 推导；显式 true = 强制；非 dev 显式 false 会在
+    #: 启动期被 `core/auth_config.py` 拒绝（HTTPS 部署不允许明文 Cookie）。
+    admin_cookie_secure: bool | None = None
     admin_session_hours: float = 8.0
     admin_idle_minutes: float = 30.0
     admin_login_max_attempts: int = Field(default=5, ge=1)
@@ -481,7 +502,12 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("dev_anonymous_fallback", mode="before")
+    @field_validator(
+        "dev_anonymous_fallback",
+        "allow_insecure_dev_defaults",
+        "trust_proxy_headers_explicit_direct",
+        mode="before",
+    )
     @classmethod
     def _parse_optional_bool(cls, value: object) -> object:
         """`.env` 里留空键（`DEV_ANONYMOUS_FALLBACK=`）按 false，不让进程起不来。
@@ -499,6 +525,14 @@ class Settings(BaseSettings):
                 return True
             if raw in {"0", "false", "no", "off"}:
                 return False
+        return value
+
+    @field_validator("admin_cookie_secure", mode="before")
+    @classmethod
+    def _blank_admin_cookie_secure_as_none(cls, value: object) -> object:
+        """`ADMIN_COOKIE_SECURE=` 留空按 None（由 PUBLIC_BASE_URL 推导），不是 false。"""
+        if isinstance(value, str) and not value.strip():
+            return None
         return value
 
     @field_validator("zt_owner_key", mode="after")
