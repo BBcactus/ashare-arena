@@ -156,6 +156,13 @@ class FakeIdentityRepo:
     async def get_agent_by_principal(self, principal_id: int) -> Agent | None:
         return next((a for a in self.agents.values() if a.principal_id == principal_id), None)
 
+    async def is_agent_name_taken(self, name: str) -> bool:
+        # 软删让出名字：与 uq_agent_name_active（deleted_at IS NULL）同口径。
+        return any(
+            agent.name == name and agent.deleted_at is None
+            for agent in self.agents.values()
+        )
+
     async def list_agents(self) -> list[Agent]:
         return list(self.agents.values())
 

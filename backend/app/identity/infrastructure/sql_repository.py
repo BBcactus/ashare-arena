@@ -11,6 +11,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.identity.domain.agent_name import AGENT_NAME_INDEX, DuplicateAgentNameError
 from app.identity.domain.models import (
     AccessLevel,
     Agent,
@@ -52,6 +53,29 @@ from app.identity.infrastructure.models import (
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
+
+
+def _is_agent_name_conflict(exc: IntegrityError) -> bool:
+    """这次 `IntegrityError` 是不是撞了 `uq_agent_name_active`。
+
+    只认这个约束：其它唯一约束（`principal_id`、apikey hash…）照常抛，不能被
+    重名口径吞掉。注意 asyncpg 方言的 `exc.orig` 是 SQLAlchemy 自己的包装层
+    （只有 `sqlstate`，没有约束名），真正的 asyncpg 异常在它的 `.orig` 上——
+    必须往里走一层才拿得到 `constraint_name`（2026-12 实测链路：
+    `IntegrityError.orig` → `AsyncAdapt_asyncpg_dbapi.UniqueViolationError`
+    → `asyncpg.exceptions.UniqueViolationError`）。
+    """
+    error = exc.orig
+    unique_violation = False
+    for _ in range(3):
+        if error is None:
+            break
+        if getattr(error, "sqlstate", None) == "23505":
+            unique_violation = True
+        if getattr(error, "constraint_name", None) == AGENT_NAME_INDEX:
+            return unique_violation
+        error = getattr(error, "orig", None)
+    return False
 
 
 def _principal(row: PrincipalRow) -> Principal:
@@ -399,7 +423,15 @@ class SqlIdentityRepository:
             status=AgentStatus.ACTIVE.value,
         )
         self.session.add(row)
-        await self.session.flush()
+        try:
+            await self.session.flush()
+        except IntegrityError as exc:
+            if not _is_agent_name_conflict(exc):
+                raise
+            # 并发同名：预检与 INSERT 之间的窗口。回滚掉同一事务里刚建的 principal
+            # （不能不留孤儿），再用 domain 信号交给 application 映射成同一个 409。
+            await self.session.rollback()
+            raise DuplicateAgentNameError from None
         return _agent(row)
 
     async def get_agent(self, agent_id: UUID) -> Agent | None:
@@ -429,6 +461,15 @@ class SqlIdentityRepository:
         if row is None:
             return None
         return (await self._with_links([_agent(row)]))[0]
+
+    async def is_agent_name_taken(self, name: str) -> bool:
+        """全库存活行里是否已有这个名字（软删让出名字，见 `uq_agent_name_active`）。"""
+        stmt = (
+            select(AgentRow.id)
+            .where(AgentRow.name == name, AgentRow.deleted_at.is_(None))
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).first() is not None
 
     async def list_agents(self) -> list[Agent]:
         rows = (await self.session.execute(select(AgentRow).order_by(AgentRow.created_at, AgentRow.id))).scalars()
@@ -574,7 +615,15 @@ class SqlIdentityRepository:
                 max_daily_loss_pct=float(mandate.max_daily_loss_pct),
                 max_trades_per_day=mandate.max_trades_per_day,
             )
-        return await self._update_agent_row(agent_id, values)
+        try:
+            return await self._update_agent_row(agent_id, values)
+        except IntegrityError as exc:
+            if not _is_agent_name_conflict(exc):
+                raise
+            # 改重名与创建走同一个约束：串行改名也由 DB 兜底（没有预检也没关系），
+            # 这里回滚后抛 domain 信号，由 application 映射成 409 `agent.name_taken`。
+            await self.session.rollback()
+            raise DuplicateAgentNameError from None
 
     async def set_agent_engine(
         self, agent_id: UUID, engine: str | None, bound_at: datetime | None

@@ -46,6 +46,15 @@ class IdentityRepositoryPort(Protocol):
 
     async def get_agent_by_principal(self, principal_id: UUID) -> Agent | None: ...
 
+    async def is_agent_name_taken(self, name: str) -> bool:
+        """全库范围（不限 owner）是否有**活着的** agent 用这个名字。
+
+        只算 `deleted_at IS NULL` 的行：软删让出名字，同名可以重建（与部分唯一索引
+        `uq_agent_name_active` 同口径）。这是创建前的预检，不是并发保证——
+        预检与 INSERT 之间仍有窗口，唯一索引才是最后一道闸。
+        """
+        ...
+
     async def list_agents(self) -> list[Agent]: ...
 
     async def list_agents_by_owner(

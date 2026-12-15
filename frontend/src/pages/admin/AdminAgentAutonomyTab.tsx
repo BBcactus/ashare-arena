@@ -1,4 +1,6 @@
+import { adminErrorMessage } from "@/lib/admin-errors";
 import type { AgentId } from "@/lib/identity-ids";
+import { toast } from "sonner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { ChevronRight, History, ShieldBan } from "lucide-react";
@@ -62,7 +64,12 @@ export function AdminAgentAutonomyTab({ agentId }: { agentId: AgentId }) {
   const save = useMutation({
     mutationFn: (input: { key: AdminAutonomySwitch["key"]; enabled: boolean }) =>
       setAdminAgentAutonomySwitch(agentId, input.key, input.enabled),
-    onSuccess: () => {
+    onSuccess: (_data, input) => {
+      toast.success(
+        input.enabled
+          ? `已启用「${input.key}」，下一次唤醒按新状态执行`
+          : `已禁用「${input.key}」，相关入口会立即被拦住`
+      );
       // 时间线本身也会跟着变（关掉写操作后不再有新行），两个 key 一起失效。
       void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
     },
@@ -70,7 +77,7 @@ export function AdminAgentAutonomyTab({ agentId }: { agentId: AgentId }) {
 
   if (activity.isLoading) return <Skeleton className="h-64 w-full" />;
   if (activity.isError)
-    return <ErrorState message={activity.error.message} onRetry={() => void activity.refetch()} />;
+    return <ErrorState message={adminErrorMessage(activity.error)} onRetry={() => void activity.refetch()} />;
   const data = activity.data;
   if (!data) return null;
 
@@ -135,7 +142,7 @@ export function AdminAgentAutonomyTab({ agentId }: { agentId: AgentId }) {
             </p>
           ) : null}
           {save.isError ? (
-            <p className="text-sm text-destructive">{(save.error as Error).message}</p>
+            <p className="text-sm text-destructive">{`保存失败：${adminErrorMessage(save.error)}`}</p>
           ) : null}
         </CardContent>
       </Card>

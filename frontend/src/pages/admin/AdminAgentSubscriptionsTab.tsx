@@ -1,3 +1,4 @@
+import { adminErrorMessage } from "@/lib/admin-errors";
 import type { AgentId } from "@/lib/identity-ids";
 import { useQuery } from "@tanstack/react-query";
 
@@ -68,7 +69,7 @@ export function AdminAgentSubscriptionsTab({ agentId }: { agentId: AgentId }) {
   if (subscriptions.isError)
     return (
       <ErrorState
-        message={subscriptions.error.message}
+        message={adminErrorMessage(subscriptions.error)}
         onRetry={() => void subscriptions.refetch()}
       />
     );
