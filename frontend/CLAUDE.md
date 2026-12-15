@@ -145,8 +145,9 @@
 
 React 18 + TS + Vite + Tailwind CSS + shadcn/ui + ECharts + zustand + TanStack Query + react-router + lucide-react + clsx/tailwind-merge/cva。
 
-- **Node ≥ 20**：react-router 7 的 `engines` 是 `>=20`，Vite 6 是 `^18 || ^20 || >=22`；CI 钉 Node 20。
+- **Node ≥ 20.19.0**：`@vitejs/plugin-react` 5.2.0 的 `engines` 是 `^20.19.0 || >=22.12.0`，比 react-router 7 的 `>=20`、Vite 6 的 `^18 || ^20 || >=22` 都严，取严即 20.19+；CI 钉的 Node 20 需为 20.19 及以上。
 - 路由直接依赖 `react-router`（v7 起 `react-router-dom` 只是 re-export 薄壳，已移除）。
+- **build target**：`vite.config.ts` 未显式设置，Vite 6.4.6 默认仍是 `modules`（es2020 / Edge88 / Firefox78 / Chrome87 / Safari14），与 vite 5 相同；`baseline-widely-available` 是 Vite 7 的默认值，本次不涉及。
 
 - 图标用 **lucide-react**，禁止混用其他图标库。
 - 样式合并用 `cn()`（`lib/utils.ts`，clsx + tailwind-merge）。
