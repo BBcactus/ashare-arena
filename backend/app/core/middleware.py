@@ -102,7 +102,7 @@ def request_is_https(scope: Scope, *, trust_proxy_headers: bool) -> bool:
     注意 `scope["scheme"]` 可能被 uvicorn 的 `ProxyHeadersMiddleware` 提前改写
     （默认 `proxy_headers=True` 且信任 127.0.0.1/::1）：`run.py` 与 systemd 单元都
     **无条件**传 `--no-proxy-headers` 关掉 uvicorn 这层——转发头的信任只由应用层
-    `shared/kernel/proxy_trust.py` 按 `TRUST_PROXY_TRUSTED_CIDRS` 决定（uvicorn 改写
+    `shared/kernel/proxy_trust.py` 按 `TRUSTED_PROXY_CIDRS` 决定（uvicorn 改写
     `scope["client"]` 会让 CIDR 校验拿到伪造值）。因此这里的 `trust_proxy_headers`
     参数应当来自 `scope_trusts_forwarded_headers(scope)`，而不是裸配置项。
     """

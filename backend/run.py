@@ -41,7 +41,7 @@ def uvicorn_proxy_header_args() -> list[str]:
     uvicorn 默认 `proxy_headers=True`、`forwarded_allow_ips=127.0.0.1,::1`：来自
     本机反代的 `X-Forwarded-Proto` / `X-Forwarded-For` 会直接改写
     `scope["scheme"]` 和 `scope["client"]`。应用层现在按
-    `TRUST_PROXY_TRUSTED_CIDRS` 校验 TCP 对端后才采信转发头
+    `TRUSTED_PROXY_CIDRS` 校验 TCP 对端后才采信转发头
     （`shared/kernel/proxy_trust.py`）；如果 uvicorn 先把 `client` 改写成
     X-Forwarded-For，应用层就再也拿不到真实对端、CIDR 校验会失效。所以这里
     固定 `--no-proxy-headers`，scheme/client/转发头信任只在应用层一处决定。

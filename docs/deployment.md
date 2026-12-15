@@ -112,7 +112,7 @@ ADMIN_COOKIE_SECURE=
 - agent 的 MCP 端点是 `https://ashare-arena.cn/mcp`（Streamable HTTP），`/api` 只是给人看的前端接口。
 - 内部进程（`collector` / `matcher`）调后端仍走 `ARENA_INTERNAL_BASE_URL`（默认 `127.0.0.1:8700`），不走公网域名。
 
-- 反代到后端的 `/api`、`/mcp` 响应不要再用 nginx `add_header` 重复加安全头——应用层已经下发（见 二·补·3）；重复头（如两个 `X-Frame-Options`）可能被浏览器按更严/更松的意外规则处理。
+- 反代到后端的 `/api`、`/mcp` 响应不要再用 nginx `add_header` 重复加安全头——应用层已经下发（见 二·补·3）；重复的非幂等头（如两个 `X-Frame-Options`）可能被浏览器按更严/更松的意外规则处理。唯一例外是同名同值的 `Strict-Transport-Security`（幂等，`deploy/nginx.conf` 在 server 级保留它，覆盖 nginx 自己生成的响应）。
 
 **直连部署（不经任何反代）的正确配置**——`TRUST_PROXY_HEADERS=false` 必须配 `..._EXPLICIT_DIRECT=true`，
 对外地址必须显式 `PUBLIC_BASE_URL=https://…`（allowlist-only 模式在直连下会被启动期拒绝：反代终止 TLS 时
