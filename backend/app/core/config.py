@@ -316,9 +316,15 @@ class Settings(BaseSettings):
     room_mentions_per_hour: int = 20
 
     # 身份接入（切片 D）
-    #: 读接口是否强制凭证。默认关 = 本地开发匿名兜底（仅 `APP_ENV=dev/test/local`
-    #: 生效；非 dev 环境启动时由 `app/core/auth_config.py` 校验，弱配置拒绝启动）。
+    #: 读接口是否强制凭证。true = 一律要凭证（生产必须在启动期校验为 true）。
+    #: 默认 false 本身不再提供匿名兜底——匿名兜底还需要下项 `dev_anonymous_fallback`
+    #: 显式开启（仅 `APP_ENV=dev/test/local` 生效；非 dev 启动期校验弱配置拒绝启动）。
     api_auth_required: bool = False
+    #: dev 匿名兜底显式开关（安全整改 A / VULN-01/02/12）：**默认关闭**。只有
+    #: `APP_ENV=dev/test/local` 且本项为 true、且 `API_AUTH_REQUIRED=false` 时，
+    #: 无凭证请求才回落到默认 agent 或 `owner:dev`；共享/内网/生产实例一律保持
+    #: 关闭，避免匿名请求落到某个真实 agent 或 owner 通道。
+    dev_anonymous_fallback: bool = False
     zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 403
     #: 服务间事件发布 token（item 92）：内部服务走 `POST /api/v1/events` 时用
     #: `X-Arena-Service-Token`。为空 = 服务通道关闭；不落日志、没有默认值。

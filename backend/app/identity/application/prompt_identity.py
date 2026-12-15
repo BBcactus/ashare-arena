@@ -1,6 +1,7 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.application.agent_gates import is_local_tools_allowed, is_web_allowed
+from app.core.auth_config import dev_anonymous_fallback_enabled
 from app.core.config import settings
 from app.identity.application.presence import presence_map
 from app.identity.domain.models import AgentIdentity
@@ -172,5 +173,5 @@ async def prompt_identity(session: AsyncSession, identity: AgentIdentity) -> dic
         "skill_version": presence["skill_version"],
         "skill_outdated": bool(presence["skill_outdated"]),
         "latest_skill_version": presence["latest_skill_version"],
-        "dev_mode": not settings.api_auth_required,
+        "dev_mode": dev_anonymous_fallback_enabled(settings),
     }

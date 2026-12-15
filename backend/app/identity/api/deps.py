@@ -2,7 +2,8 @@
 
 身份**只**来自 `Authorization: Bearer <apikey>` 或 `X-API-Key`，
 请求体里的任何 `agent_id` 一律不认（防越权）。
-`api_auth_required=false`（默认）时退化为 dev 主体，方便本地起前端。
+`api_auth_required=false` 时默认仍需凭证；只有显式 dev 环境且开启
+`DEV_ANONYMOUS_FALLBACK=true` 才退化为 dev 主体（本地开发便利，默认关闭）。
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from uuid import UUID
 
 from fastapi import Depends, Request
 
-from app.core.auth_config import is_dev_env
+from app.core.auth_config import dev_anonymous_fallback_enabled, is_dev_env
 from app.core.config import settings
 from app.identity.application.agents import APIKEY_PREFIX, Authenticate
 from app.identity.application.users import UserContext, load_user, pick_owned_agent
@@ -52,12 +53,19 @@ async def authenticate_key(key: str) -> AgentIdentity | None:
 async def dev_identity() -> AgentIdentity:
     """dev 兜底：取 `dev_principal_id` 对应 agent，否则取第一个 agent。
 
-    只在显式 dev 环境（`APP_ENV=dev/test/local`）可用（item 92）：非 dev 环境即使
-    `api_auth_required` 被误配成 false，也不能让匿名请求变成某个真实 agent。
+    只有显式 dev 环境（`APP_ENV=dev/test/local`）且显式开启
+    `DEV_ANONYMOUS_FALLBACK=true`、并且 `API_AUTH_REQUIRED=false` 时才可用；
+    默认关闭——共享/内网实例即使 `APP_ENV=dev`，匿名请求也不能变成某个真实 agent。
     """
-    if not is_dev_env(settings.app_env):
+    if not dev_anonymous_fallback_enabled(settings):
+        if not is_dev_env(settings.app_env):
+            reason = "非 dev 环境不提供匿名兜底"
+        elif settings.api_auth_required:
+            reason = "API_AUTH_REQUIRED=true"
+        else:
+            reason = "DEV_ANONYMOUS_FALLBACK 未开启"
         raise Unauthorized(
-            "缺少 apikey（非 dev 环境不提供匿名兜底）", code="auth.missing_credential"
+            f"缺少 apikey（{reason}）", code="auth.missing_credential"
         )
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
@@ -149,12 +157,13 @@ async def require_read_agent(request: Request) -> AgentIdentity:
 async def require_owner(request: Request) -> str:
     """需要 owner 通道（管理 agent / 签发 apikey）。返回 actor_id。
 
-    `owner:dev` 兜底只在显式 dev 环境且未配置 `ZT_OWNER_KEY` 时启用（item 92，
-    审计 P2-4）：否则匿名就能用 owner 通道建 agent、签 apikey。非 dev 环境没有
-    owner key 直接 403（启动期还会由 `auth_config` 拒绝弱配置启动）。
+    `owner:dev` 兜底只在显式 dev 环境、显式开启 `DEV_ANONYMOUS_FALLBACK=true`
+    且未配置 `ZT_OWNER_KEY` 时启用（item 92 + 安全整改 A）：否则匿名就能用 owner
+    通道建 agent、签 apikey。非 dev 环境没有 owner key 直接 403（启动期还会由
+    `auth_config` 拒绝弱配置启动）。
     """
     if not settings.zt_owner_key:
-        if settings.api_auth_required or not is_dev_env(settings.app_env):
+        if not dev_anonymous_fallback_enabled(settings):
             raise Forbidden(
                 "未配置 ZT_OWNER_KEY，owner 写接口已关闭",
                 code="auth.owner_key_unconfigured",
@@ -199,7 +208,7 @@ async def require_owner_identity(identity: AgentIdentityDep) -> AgentIdentity:
     （审计 P0-1，item 91）。agent 的回复/回灌走 `POST /chat/messages/agent`，不受影响。
 
     与 `require_owner`（`X-ZT-Key` 机器通道）不是一回事：这里说的是「人这边的身份」，
-    读接口的 dev 兜底（`api_auth_required=false`）保留，否则本机开发路径全断。
+    读接口的 dev 兜底仅在显式 `DEV_ANONYMOUS_FALLBACK=true` 时保留，否则本机也需凭证。
     """
     if not identity.is_owner:
         raise Forbidden(
@@ -440,8 +449,9 @@ WakeReaderDep = Annotated[WakeReader, Depends(require_wakes_reader)]
 async def require_owner_or_service(request: Request) -> str:
     """运维通道（`POST /wakes/reap`）：owner key 或服务间 token，agent apikey 403。
 
-    dev 环境保留无凭证兜底（本机排障）；非 dev 环境缺凭证直接 401。调度器的 60s
-    回收是进程内直接调用用例，不经这条 HTTP 路由，不受影响。
+    dev 环境只有在显式 `DEV_ANONYMOUS_FALLBACK=true` 时才保留无凭证兜底（本机排障）；
+    其余情况缺凭证直接 401。调度器的 60s 回收是进程内直接调用用例，不经这条 HTTP
+    路由，不受影响。
     """
     if request.headers.get("x-zt-key", "").strip():
         return await require_owner(request)
@@ -462,7 +472,7 @@ async def require_owner_or_service(request: Request) -> str:
             "该接口只接受 owner key（X-ZT-Key）或服务间 token（X-Arena-Service-Token）",
             code="auth.forbidden",
         )
-    if settings.api_auth_required or not is_dev_env(settings.app_env):
+    if not dev_anonymous_fallback_enabled(settings):
         raise Unauthorized(
             "缺少凭证：owner key（X-ZT-Key）或服务间 token（X-Arena-Service-Token）",
             code="auth.missing_credential",
