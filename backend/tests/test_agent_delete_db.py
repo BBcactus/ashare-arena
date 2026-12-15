@@ -33,6 +33,7 @@ from app.shared.agent_purge.domain import (
     HISTORY_TABLES,
     OWNED_TABLES,
     PRINCIPAL_KEYED_TABLES,
+    history_owner_columns,
 )
 from app.shared.infra.db import session_scope
 from tests.identity_fixtures import user_uuid
@@ -333,10 +334,14 @@ async def test_purge_declarations_match_real_schema(delete_client: AsyncClient):
 
     for name in (*HISTORY_TABLES, *OWNED_TABLES, *AGENT_KEYED_RUNTIME_TABLES):
         assert name in columns, f"{name} 在清理清单里，但真实库里没有这张表"
-        assert "agent_id" in columns[name], (
-            f"{name} 在清理清单里按 agent_id 清，但真实库没有 agent_id 列"
-            "（item 151 的 500 就是这个）"
+        expected = (
+            history_owner_columns(name) if name in HISTORY_TABLES else ("agent_id",)
         )
+        for column in expected:
+            assert column in columns[name], (
+                f"{name} 在清理清单里按 {column} 清，但真实库没有这列"
+                "（item 151 的 500 就是这个）"
+            )
     for name in PRINCIPAL_KEYED_TABLES:
         assert name in columns, f"{name} 在清理清单里，但真实库里没有这张表"
         assert "principal_id" in columns[name], f"{name} 按 principal_id 清，但真实库没有这列"

@@ -133,6 +133,16 @@ class EventStorePort(Protocol):
         返回是否真的更新了一行。
         """
 
+    async def delete_terminal_deliveries_before(
+        self, cutoff: datetime, *, limit: int
+    ) -> int:
+        """删一批终态且 `updated_at < cutoff` 的投递账本行（最多 `limit` 行），返回删除行数。
+
+        终态 = `acked` / `consumed` / `skipped`，或 `failed` 且
+        `next_attempt_at IS NULL`（重试耗尽）。在途（`delivered` / `claimed`）与
+        可重试的 `failed` 永不删；`PurgeEventDeliveries` 循环调用直到返回 0。
+        """
+
     async def list_events(
         self,
         *,

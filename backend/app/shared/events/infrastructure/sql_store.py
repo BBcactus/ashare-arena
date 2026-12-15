@@ -592,6 +592,28 @@ class SqlEventStore:
         )
         return len((await self.session.execute(stmt)).all()) == 1
 
+    async def delete_terminal_deliveries_before(
+        self, cutoff: datetime, *, limit: int
+    ) -> int:
+        """删一批终态的过期投递账本行（`ctid` 定向删，同 throttle 清扫的批删写法）。
+
+        终态谓词与 `PurgeEventDeliveries` 的 evidence 一致：可重试的 `failed`
+        （`next_attempt_at` 非空）不算终态，不能被清掉。
+        """
+        if limit <= 0:
+            return 0
+        stmt = text(
+            "DELETE FROM event_delivery WHERE ctid IN ("
+            "  SELECT ctid FROM event_delivery"
+            "   WHERE updated_at < :cutoff"
+            "     AND (status IN ('acked', 'consumed', 'skipped')"
+            "          OR (status = 'failed' AND next_attempt_at IS NULL))"
+            "   LIMIT :limit"
+            ")"
+        )
+        result = await self.session.execute(stmt, {"cutoff": cutoff, "limit": limit})
+        return int(getattr(result, "rowcount", 0) or 0)
+
     async def list_events(
         self,
         *,

@@ -326,7 +326,9 @@ class TradingRepository(Protocol):
         ...
 
     # 委托
-    async def add_order(self, order: Order) -> Order: ...
+    async def add_order(self, order: Order) -> Order:
+        """写入委托；并发同键撞 `uq_oms_order_idempotency_key` 时先回滚事务，再抛
+        `DuplicateOrderIdempotencyError`（见 `domain/idempotency.py`），调用方回读原单。"""
 
     async def get_order(self, order_id: int) -> Order | None: ...
 

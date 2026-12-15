@@ -33,6 +33,7 @@ from app.shared.agent_purge.domain import (
     OWNED_TABLES,
     PRINCIPAL_KEYED_TABLES,
     RUNTIME_TABLES,
+    history_owner_columns,
 )
 from app.shared.agent_purge.sql_store import (
     exposure_statement,
@@ -257,8 +258,16 @@ def sqlite_session(tmp_path):
             )
         )
         for name in (*HISTORY_TABLES, *RUNTIME_TABLES, *OWNED_TABLES):
-            key_column = "principal_id" if name in PRINCIPAL_KEYED_TABLES else "agent_id"
-            columns = [f"{key_column} BIGINT", *_EXTRA_COLUMNS.get(name, ())]
+            if name in PRINCIPAL_KEYED_TABLES:
+                owner_columns: tuple[str, ...] = ("principal_id",)
+            elif name in HISTORY_TABLES:
+                owner_columns = history_owner_columns(name)
+            else:
+                owner_columns = ("agent_id",)
+            columns = [
+                *(f"{column} BIGINT" for column in owner_columns),
+                *_EXTRA_COLUMNS.get(name, ()),
+            ]
             conn.execute(
                 text(f"CREATE TABLE {name} (id INTEGER PRIMARY KEY, {', '.join(columns)})")
             )

@@ -15,6 +15,7 @@ from decimal import Decimal
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     ForeignKey,
     Identity,
@@ -53,6 +54,14 @@ class CapitalAccount(Base):
             "principal_id",
             postgresql_where=text("archived_at IS NULL AND source = 'personal'"),
         ),
+        # 库内 CHECK（数据一致性 P2-6，迁移 `20261297_trading_checks`）：金额非负、
+        # 冻结不超总额。约束名由命名约定补成 `ck_capital_account_<name>`。
+        CheckConstraint("cash >= 0", name="cash_non_negative"),
+        CheckConstraint("frozen_cash >= 0", name="frozen_cash_non_negative"),
+        CheckConstraint(
+            "withdrawable_cash >= 0", name="withdrawable_cash_non_negative"
+        ),
+        CheckConstraint("frozen_cash <= cash", name="frozen_within_cash"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
@@ -138,6 +147,20 @@ class OmsOrder(Base):
             "ix_oms_order_auction_pending",
             "submitted_at",
             postgresql_where=text("auction_pending"),
+        ),
+        # 库内 CHECK（数据一致性 P2-6，迁移 `20261297_trading_checks`）。
+        # `auction_pending ⇒ status 在途` 不在这里：PR #309 评审 P3-6 已决定不加
+        # DB CHECK（见 docs/data-model.md §oms_order）。
+        CheckConstraint("qty > 0", name="qty_positive"),
+        CheckConstraint("price > 0", name="price_positive"),
+        CheckConstraint("filled_qty >= 0", name="filled_qty_non_negative"),
+        CheckConstraint("filled_qty <= qty", name="filled_qty_within_qty"),
+        CheckConstraint("filled_amount >= 0", name="filled_amount_non_negative"),
+        CheckConstraint("est_fee >= 0", name="est_fee_non_negative"),
+        CheckConstraint("side IN ('buy', 'sell')", name="side_valid"),
+        CheckConstraint(
+            "status IN ('submitted', 'partial', 'filled', 'cancelled', 'expired')",
+            name="status_valid",
         ),
     )
 
@@ -318,6 +341,22 @@ class OmsTrade(Base):
             unique=True,
             postgresql_where=text("match_type = 'open_auction'"),
         ),
+        # 库内 CHECK（数据一致性 P2-6，迁移 `20261297_trading_checks`）。
+        CheckConstraint("qty > 0", name="qty_positive"),
+        CheckConstraint("price > 0", name="price_positive"),
+        CheckConstraint(
+            "amount = round(price * qty, 2)", name="amount_matches_price_qty"
+        ),
+        CheckConstraint("commission >= 0", name="commission_non_negative"),
+        CheckConstraint("stamp_tax >= 0", name="stamp_tax_non_negative"),
+        CheckConstraint("transfer_fee >= 0", name="transfer_fee_non_negative"),
+        CheckConstraint(
+            "fee = commission + stamp_tax + transfer_fee", name="fee_sum"
+        ),
+        CheckConstraint("side IN ('buy', 'sell')", name="side_valid"),
+        CheckConstraint(
+            "match_type IN ('continuous', 'open_auction')", name="match_type_valid"
+        ),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -388,6 +427,13 @@ class OmsPosition(Base):
     __table_args__ = (
         UniqueConstraint("account_id", "code"),
         Index("ix_oms_position_code", "code"),
+        # 库内 CHECK（数据一致性 P2-6，迁移 `20261297_trading_checks`）：数量非负，
+        # T+1 可卖量不超总量，挂单冻结不超可卖量（`sellable_qty >= 0`）。
+        CheckConstraint("qty_total >= 0", name="qty_total_non_negative"),
+        CheckConstraint("qty_available >= 0", name="qty_available_non_negative"),
+        CheckConstraint("frozen_qty >= 0", name="frozen_qty_non_negative"),
+        CheckConstraint("qty_available <= qty_total", name="available_within_total"),
+        CheckConstraint("frozen_qty <= qty_available", name="frozen_within_available"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -543,7 +589,14 @@ class UserCapital(Base):
     """用户级本金池：真钱先归这里，再分配到账户（一个 user principal 一行）。"""
 
     __tablename__ = "user_capital"
-    __table_args__ = (UniqueConstraint("principal_id", name="uq_user_capital_principal"),)
+    __table_args__ = (
+        UniqueConstraint("principal_id", name="uq_user_capital_principal"),
+        # 库内 CHECK（数据一致性 P2-6，迁移 `20261297_trading_checks`）。
+        CheckConstraint("total_capital >= 0", name="total_capital_non_negative"),
+        CheckConstraint(
+            "available_capital >= 0", name="available_capital_non_negative"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)

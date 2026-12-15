@@ -410,6 +410,10 @@ class SectorMemberSnapshotBatch(Base):
     """按观测日归档成分，禁止把当前名单回填成过去某天。"""
 
     __tablename__ = "sector_member_snapshot_batch"
+    __table_args__ = (
+        # 保留期清理（数据一致性 P2-4）：按 snapshot_date 取待清理批次。
+        Index("ix_sector_member_snapshot_batch_date", "snapshot_date"),
+    )
     board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     snapshot_date: Mapped[date] = mapped_column(Date, primary_key=True)
     board_name: Mapped[str | None] = mapped_column(TEXT)
@@ -432,6 +436,8 @@ class SectorMemberSnapshot(Base):
             ],
             ondelete="CASCADE",
         ),
+        # 保留期清理 + as-of 查询（取 ≤ trade_date 的最新一批）的前导列是 snapshot_date。
+        Index("ix_sector_member_snapshot_date", "snapshot_date", "board_code"),
     )
     board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     snapshot_date: Mapped[date] = mapped_column(Date, primary_key=True)

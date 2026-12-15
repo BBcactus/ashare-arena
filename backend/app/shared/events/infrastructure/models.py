@@ -13,7 +13,16 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, Uuid, func, text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    UniqueConstraint,
+    Uuid,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -66,6 +75,20 @@ class EventDelivery(Base):
         Index("ix_event_delivery_due", "status", "next_attempt_at"),
         Index("ix_event_delivery_event", "event_id"),
         Index("ix_event_delivery_kind", "consumer_kind", "status"),
+        # 保留期清理（数据一致性 P2-4）：按 status + updated_at 找过期终态行。
+        Index("ix_event_delivery_status_updated", "status", "updated_at"),
+        # 库内 CHECK（数据一致性 P2-6，迁移 `20261297_trading_checks`）：状态/投递
+        # 方式取值固定，重试计数非负、上限为正。
+        CheckConstraint(
+            "status IN ('delivered', 'claimed', 'consumed', 'acked', 'skipped', 'failed')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "mode IN ('subscription', 'targeted', 'broadcast', 'replay', 'manual')",
+            name="mode_valid",
+        ),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        CheckConstraint("max_attempts > 0", name="max_attempts_positive"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)

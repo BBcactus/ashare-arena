@@ -121,6 +121,9 @@ from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.application.purge_auction_frames import PurgeAuctionFrames
 from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
 from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTicks
+from app.marketdata.application.purge_sector_member_snapshots import (
+    PurgeSectorMemberSnapshots,
+)
 from app.marketdata.application.sector_history import RebuildLocalSectorHistory
 from app.marketdata.application.source_health import ProbeSourceHealth
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
@@ -173,6 +176,7 @@ from app.shared.events.api.admin_events_routes import router as admin_events_rou
 from app.shared.events.api.routes import router as events_router
 from app.shared.events.api.subscription_routes import router as subscription_router
 from app.shared.events.application.publish import PublishEvent
+from app.shared.events.application.purge_event_deliveries import PurgeEventDeliveries
 from app.shared.events.application.wake import (
     ReapOrphanWakes,
     ReapStaleClaims,
@@ -708,6 +712,43 @@ async def lifespan(app: FastAPI):
             ).to_dict()
 
     scheduler.add_daily_job("auction-frame-purge", time(4, 12), _purge_auction_frames)
+
+    # 投递账本终态行保留期（数据一致性 P2-4）：event_delivery 合法状态与 mode
+    # 裸 text 只增不删；只清超过 `event_delivery_retention_days` 的终态行
+    # （在途/可重试行不动），每批单独提交。账本无交易日概念，自然日每天跑。
+    async def _purge_event_deliveries() -> dict:
+        async with session_scope() as session:
+            return (
+                await PurgeEventDeliveries(
+                    SqlEventStore(session),
+                    retention_days=settings.event_delivery_retention_days,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job(
+        "event-delivery-purge",
+        time(4, 14),
+        _purge_event_deliveries,
+        trading_day_only=False,
+    )
+
+    # 板块成分历史快照保留期（数据一致性 P2-4）：周更快照按 snapshot_date 整日
+    # 分批删（默认 1 日/批），保留 `sector_member_snapshot_retention_days` 天。
+    async def _purge_sector_member_snapshots() -> dict:
+        async with session_scope() as session:
+            return (
+                await PurgeSectorMemberSnapshots(
+                    SqlSyncRepository(session),
+                    retention_days=settings.sector_member_snapshot_retention_days,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job(
+        "sector-snapshot-purge",
+        time(4, 16),
+        _purge_sector_member_snapshots,
+        trading_day_only=False,
+    )
 
     async def _purge_market_gaps() -> dict:
         """P3.3：只清「已解决且超过保留天数」的缺口行，未解决行永不自动删。"""

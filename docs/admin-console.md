@@ -2,7 +2,7 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
@@ -162,7 +162,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 停用 / 启用 | 软删：停用后登录被拒（`auth.user_disabled`），已登录请求也被 `load_user` 拒绝；历史、账户、报名全部保留 |
 | 删除 | **真删**，连同名下 agent、账户、绑定、会话、笔记一起清掉；列表里 `deletable=false` 的人删不掉（见下） |
 
-- **删除的边界**：有成交、持仓、资金流水或比赛报名 → 409 `user.has_history`，只能停用。理由是对账与排行必须能追到人，删了就缺角。账户可能挂在用户本人的 principal，也可能挂在某个 agent 自己的 principal（比赛账户走 `ensure_personal_account(agent.principal_id)`），所以足迹与清库都按「用户 principal ∪ 名下 agent principal」的集合算，不能只看用户 principal。`oms_roll` 不算资金记录（它只是 T+1 结算的幂等标记），跟着账户一起删，但**必须先删再删账户**（外键 RESTRICT/NO ACTION 会直接报错）。删除只清 `principal / user_account / agent / capital_account / 空订单 / 绑定 / 会话 / 记忆` 这些运行态数据，**`event` 与 `audit_log` 是 append-only，保留**（删了会断审计链）。
+- **删除的边界**：有成交、持仓、资金流水或比赛报名 → 409 `user.has_history`，只能停用。理由是对账与排行必须能追到人，删了就缺角。账户可能挂在用户本人的 principal，也可能挂在某个 agent 自己的 principal（比赛账户走 `ensure_personal_account(agent.principal_id)`），所以足迹与清库都按「用户 principal ∪ 名下 agent principal」的集合算，不能只看用户 principal。`oms_roll` 不算资金记录（它只是 T+1 结算的幂等标记），跟着账户一起删，但**必须先删再删账户**（外键 RESTRICT/NO ACTION 会直接报错）。删除清 `principal / user_account / agent / capital_account / 空订单 / 绑定 / 会话 / 记忆` 这些运行态数据，以及 P2-5 补齐的 agent 私有表（`run_prompt` / `agent_memory_file` / `agent_output` / `agent_task` / `agent_config_request` / `oms_order_trigger` / `oms_order_reject` / `leaderboard_snapshot` / `screen_request` / `news_batch_event` / `chat_dm_read` / `subscription_skip`；`trade_rule` 随 agent 清，`role` / `playbook` 属用户域资源不随删号清），**`event` 与 `audit_log` 是 append-only，保留**（删了会断审计链）。
 - **确认方式**：前端弹窗要求把用户名原样敲一遍，后端再比一次（`user.confirm_mismatch`）——防止手滑点错行。
 - **重置口令默认 = 该用户名下全部凭据轮换，可选择保留 agent 凭据**（2026-12-15 起，迁移 `20261293_user_token_version` / `20261295_cred_version_split`）：`token_version` 总是 +1，旧 JWT 401 `auth.token_invalid`；默认同时把 `credential_version` +1，该用户名下**所有 agent 的 apikey** 401 `auth.apikey_stale`（用新登录的会话重新签发即恢复）、重置前签发且尚未兑换的配对码 403 `auth.pairing_code_stale`。取消弹窗里的「同时吊销该用户所有 agent 凭据」（`revoke_agent_credentials=false`）则只动用户会话，agent 凭据继续可用。已建立的 SSE 长连接按 30s 复查水位，失效先推 `event: auth_revoked` 再关流。停用（或删除）仍是最强的立即封锁，且停用不 bump 版本（恢复启用后旧 token 在过期前仍有效；agent 停用/软删对 apikey 的语义见 #344）。
 - 审计动作：`admin.user.create` / `admin.user.reset_password` / `admin.user.unlock` / `admin.user.update` / `admin.user.delete`，`actor_type='admin'`。

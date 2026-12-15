@@ -18,6 +18,7 @@ from sqlalchemy import (
     delete,
     func,
     literal,
+    or_,
     select,
     table,
     union,
@@ -32,13 +33,21 @@ from app.shared.agent_purge.domain import (
     PRINCIPAL_KEYED_TABLES,
     AgentExposure,
     AgentPurgeReport,
+    history_owner_columns,
 )
 
 _AGENT = table("agent", column("id"))
-# 每张清单表都声明两个可能的主键列：语句只用得到其中一个，另一列不会出现在 SQL 里。
-# `apikey` 按 `principal_id` 清、其余按 `agent_id`，语句只用其中一个。
+# 每张清单表都声明可能用到的归属列：语句只引用其中一个，其它列不会出现在 SQL 里。
+# `apikey` 按 `principal_id` 清；`agent_task` 按 `from_agent_id`/`to_agent_id`；
+# 其余按 `agent_id`。
 _TABLES = {
-    name: table(name, column("agent_id"), column("principal_id"))
+    name: table(
+        name,
+        column("agent_id"),
+        column("principal_id"),
+        column("from_agent_id"),
+        column("to_agent_id"),
+    )
     for name in (
         *HISTORY_TABLES,
         *OWNED_TABLES,
@@ -59,12 +68,21 @@ _ORDER = table("oms_order", column("agent_id"), column("status"))
 OPEN_ORDER_STATUSES: tuple[str, ...] = ("submitted", "partial")
 
 
+def _history_condition(name: str, agent_id: UUID):
+    """该历史表「属于这个 agent」的过滤条件（`agent_task` 是 from/to 任一命中）。"""
+    columns = history_owner_columns(name)
+    references = [_TABLES[name].c[column_name] for column_name in columns]
+    if len(references) == 1:
+        return references[0] == agent_id
+    return or_(*[reference == agent_id for reference in references])
+
+
 def inspect_statement(agent_id: UUID) -> Select[tuple[str, int]]:
     """每张历史表一行计数，`UNION ALL` 一次往返拿全。"""
     parts = [
         select(literal(name).label("table_name"), func.count().label("rows"))
         .select_from(_TABLES[name])
-        .where(_TABLES[name].c.agent_id == agent_id)
+        .where(_history_condition(name, agent_id))
         for name in HISTORY_TABLES
     ]
     return union_all(*parts)

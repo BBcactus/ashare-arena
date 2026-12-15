@@ -552,7 +552,7 @@ async def test_activity_counts_match_real_rows() -> None:
                     fee=Decimal("5.00"),
                     commission=Decimal("5.00"),
                     stamp_tax=Decimal("0.00"),
-                    transfer_fee=Decimal("0.01"),
+                    transfer_fee=Decimal("0.00"),
                 )
             )
             session.add_all(

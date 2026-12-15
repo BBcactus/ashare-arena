@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -16,7 +16,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 进程内常驻的 asyncio 调度器（`app/system/application/scheduler.py`），只在交易日触发，每 20 秒扫一次任务表，每个日任务当天最多跑一次（周更任务按自然周计，本周未成功时每天最多尝试 4 次，见下）。**「当天跑过」以 `task_run` 里当天 `status=ok` 且结果不需要续跑为准**：进程重启后先读 `task_run` 恢复已完成集合，只补「时点已过、但当天还没有成功记录」的任务；已成功的不再重跑。读不到 `task_run` 时本轮只跑周期任务，日任务暂停到读取恢复（不能把「读不到」当成「今天没跑」——那会退化成重启全量采集）。采集全部幂等，补跑安全。并发上限 2，避免把上游和数据打满。
 
-> **例外（`Job.trading_day_only=False`）**：`overseas` 跟的是美/亚/欧的日历，A 股休市它照常收盘，所以非交易日也跑。2026-11-27（美股感恩节后**半日市**）收盘在北京 11-28 02:00，被 A 股日历拦到周一 16:20 才入库，整个周末「外盘」卡片停在 11-25（亚欧已是 11-27）。其余日任务（三池/日线/龙虎榜/两融/新鲜度守卫）仍只在 A 股交易日跑。
+> **例外（`Job.trading_day_only=False`）**：`overseas` 跟的是美/亚/欧的日历，A 股休市它照常收盘，所以非交易日也跑。2026-11-27（美股感恩节后**半日市**）收盘在北京 11-28 02:00，被 A 股日历拦到周一 16:20 才入库，整个周末「外盘」卡片停在 11-25（亚欧已是 11-27）。`event-delivery-purge`（04:14）与 `sector-snapshot-purge`（04:16）同样按自然日每天跑（投递账本 / 历史快照不依赖交易日历，假期也有过期行要清；保留天数按自然日回推）。其余日任务（三池/日线/龙虎榜/两融/新鲜度守卫）仍只在 A 股交易日跑。
 
 > 「当天最多跑一次」有两个例外，由 `_needs_another_round(fact)` 判定、**不记 `_done`**，下一个 tick（20s 后）接着跑：`result.stopped == "budget"` 且本轮 `inserted > 0`（单轮预算用尽，还有 `pending` 没补完），以及 `result.skipped in {"empty", "fetch_failed", "invalid_rows"}`（源站瞬时不可用，或本轮抓回来全是脏行/非法代码）。两者都会自然收敛：日线补完 `stopped` 变 `None`；竞价窗口 09:25–09:31 一关就停止续跑——当天已有 `auction_daily` 行时返回 `outside_auction_window`（非续跑态），仍无行则返回 `window_missed`（带 `failure`，调度器把该轮 `task_run` 记 `error` 并记 `_done`、不再重试，同时落竞价缺口）。否则「报 ok 但空跑」和「15 分钟只补了 800 只」都会被当成「今天跑完了」。
 
@@ -24,6 +24,8 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 |---|---|---|
 | 04:10 | `agent-context-cleanup` 清理 30 天前的 `run_prompt` 正文与 `tool_result` 大字段（保留期 `AGENT_CONTEXT_RETENTION_DAYS`；`AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认开，只统计不改数；只清大字段**不删行**，重跑幂等） | `run_prompt` / `agent_conversation_events` |
 | 04:12 | `auction-frame-purge` 删竞价过程帧旧行（保留期 `AUCTION_FRAME_RETENTION_DAYS`，默认 30 **自然日**；只删 `trade_date < 今天 − N 天`、边界日保留，重跑幂等） | `auction_frame` |
+| 04:14（**含非交易日**） | `event-delivery-purge` 删投递账本终态旧行（保留期 `EVENT_DELIVERY_RETENTION_DAYS`，默认 30；只删 `updated_at < now − N 天` 的 `acked` / `consumed` / `skipped` 与重试耗尽 `failed`（`next_attempt_at IS NULL`），在途与可重试行保留；`ctid` 定向批删，默认 1000 行/批、上限 10000，每批单独提交，重跑幂等） | `event_delivery` |
+| 04:16（**含非交易日**） | `sector-snapshot-purge` 删板块成分历史快照整日旧批次（保留期 `SECTOR_MEMBER_SNAPSHOT_RETENTION_DAYS`，默认 180 ≈ 26 个周更快照；只删 `snapshot_date < 今天 − N 天`，明细 + batch 元数据同事务，默认 1 个日期/批、上限 50，每批单独提交，边界日保留，重跑幂等） | `sector_member_snapshot` / `sector_member_snapshot_batch` |
 | 08:30 | `security-status` 盘前 ST 刷新（东财风险警示板 `fs=m:0+f:4,m:1+f:4`，约 1–2 页；命中置 `is_st=true`，完整列表才清 false；写入 ST 历史区间） | `securities` / `dim_stock_status_history` |
 | 09:05（**含非交易日**） | `contest-phase-advance` 赛期推进（competition，Orca 跟踪项 109）：全部未结算赛事（无「最新 200 场」截窗）顺向推进最多一步 `applying→running`（到 `start_date`）/ `running→settling`（过 `end_date`）；开赛复用 `TransitionContest`，每场一个 SAVEPOINT（单场失败只回滚该场并记 `skipped`），发 `contest.status_changed` 并给已报名者下发一条 `contest.announced`（dedupe 与手动开赛同一键）；空白提示词 / 整期已过 / 提前开赛的赛事跳过并记 `skipped`（原因分开写），结算仍需管理员手工触发。**首次启用的存量补齐**：第一轮会把所有「已到赛期仍未推进」的赛事一次性开赛，事件量 ≈ 待推进场数（`status_changed`）+ Σ各场报名数（`announced`，逐条进 `wake_queue` 唤醒）；上线前先 `SELECT count(*) FROM contest WHERE status = 'applying' AND settled_at IS NULL AND start_date <= CURRENT_DATE` 估算，量级大时先手工处置/错峰，避免唤醒风暴 | `contest` / `event` / `wake_policy` |
 | 09:15 | `contest-session-open` 盘前赛事事件源：昨日名次/收益 + 今日日程，覆盖全部未结算赛事（无 200 场截窗），回执带 `running_total` / `unsettled_total` 对账 | `event` / `wake_queue` / `leaderboard_snapshot`（读） |

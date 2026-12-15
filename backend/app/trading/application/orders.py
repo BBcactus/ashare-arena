@@ -65,6 +65,7 @@ from app.trading.application.session_window import ensure_held_window
 from app.trading.domain.account_rules import check_account_rules
 from app.trading.domain.anomaly import CODE_ANOMALY_PAUSE
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER
+from app.trading.domain.idempotency import DuplicateOrderIdempotencyError
 from app.trading.domain.mandate import (
     CODE_DAILY_LOSS,
     CODE_EQUITY_INVALID,
@@ -996,7 +997,28 @@ async def place_order(
             # 未成交余量 09:30 转连续竞价（D1=B 平台暂存口径）。
             auction_pending=auction,
         )
-        order = await repo.add_order(order)
+        try:
+            order = await repo.add_order(order)
+        except DuplicateOrderIdempotencyError:
+            # 并发同键（数据一致性 P2-3）：两路都过了预检，另一路先提交成功；
+            # repository 已回滚本事务（冻结/审计等副作用未落库）。回读原单并按
+            # 「预检命中」的同一语义返回 200，不重复副作用。
+            if not cmd.idempotency_key:
+                raise
+            existing = await repo.find_order_by_idempotency(cmd.idempotency_key)
+            if existing is None:
+                raise
+            if existing.account_id != account.id:
+                raise Conflict(
+                    "idempotency_key 已被其他账户使用",
+                    code="order.idempotency_conflict",
+                ) from None
+            return ok(
+                _order_fact(existing, account),
+                evidence="idempotency_key 命中，返回原委托（未重复冻结）",
+                as_of=existing.submitted_at,
+                duplicate=True,
+            )
 
         if side is Side.BUY:
             account.frozen_cash = money(account.frozen_cash + amount + est_fee)

@@ -286,6 +286,16 @@ class SyncRepository(Protocol):
 
     async def delete_auction_frames_before(self, cutoff: date) -> int: ...
 
+    async def delete_sector_member_snapshots_before(
+        self, cutoff: date, *, batch_dates: int = 1
+    ) -> tuple[int, int]:
+        """整日删一批 `snapshot_date < cutoff` 的板块成分快照。
+
+        每批最多 `batch_dates` 个 `snapshot_date`（按日期升序）；同批内先删
+        `sector_member_snapshot` 明细、再删 `sector_member_snapshot_batch` 元数据。
+        返回 `(明细行数, 批次元数据行数)`；无过期行返回 `(0, 0)`。
+        """
+
     async def sector_daily_latest(self, *, kind: str) -> date | None: ...
 
     async def latest_sector_flow_capture(self, *, trade_date: date) -> datetime | None: ...

@@ -7,13 +7,27 @@
 
 清单分三类，只有前两类影响分流判定：
 
-- `HISTORY_TABLES`：agent 的决策与产出（**存在即软删**）；
-- `OWNED_TABLES`：只属于该 agent 的私有 role / playbook（硬删时清掉；不参与分流，
-  因为它们是配置而不是行为记录）；
-- `RUNTIME_TABLES`：可以重建的运行时状态（凭据、绑定、唤醒队列），**两条路都清**。
+- `HISTORY_TABLES`：agent 的决策与产出（**存在即软删**；含 prompt 快照、记忆文件、
+  产出、任务板、配置申请、触发单/拒单回执、排行快照、选股请求）；
+- `OWNED_TABLES`：只属于该 agent 的私有配置（role / playbook / trade_rule；硬删时
+  清掉；不参与分流，因为它们是配置而不是行为记录）；
+- `RUNTIME_TABLES`：可以重建的运行时状态（凭据、绑定、唤醒队列、已读游标、资讯批
+  成员），**两条路都清**。
 
 `audit_log` 与 `event` 故意不在任何清单里：它们是 append-only 的审计与事件流，
-删除 agent 之后仍要能回答"谁在什么时候做了什么"。
+删除 agent 之后仍要能回答"谁在什么时候做了什么"。`agent_playbook_link` 不在清单里：
+它的 `agent_id` 外键 `ON DELETE CASCADE`，硬删 `agent` 行时由数据库级联清掉
+（软删保留关联，与 role/playbook 同口径）。
+
+**扫描口径（P2-5）**：全库 `*agent_id*` 列（含 `from_agent_id`/`to_agent_id`）都应
+落在上面三类或显式例外里；`tests/test_agent_purge_coverage_db.py` 拿真实
+`information_schema` 反向对账，新增 agent 私有表忘了登记会红。例外只有：
+
+- `agent` 自身（被删主体）；
+- `capital_account.owner_agent_id`（账户归属，走 `open_exposure` 拦截与归档/删号
+  的账户生命周期，不在 agent 行删除里物理清）；
+- `channel_app.agent_id`（企微自建应用的 AgentId 文本，不是本平台的 agent 引用）；
+- `agent_playbook_link.agent_id`（FK `ON DELETE CASCADE` 级联，不入清单）。
 """
 from __future__ import annotations
 
@@ -36,10 +50,33 @@ HISTORY_TABLES: tuple[str, ...] = (
     "chat_room_member",
     "agent_conversation",
     "risk_breaker",
+    # ---- P2-5 补齐：此前遗漏的 agent 私有数据/行为记录（都没有到 agent 的 FK）----
+    "run_prompt",  # prompt 快照（只增不改；硬删会悬空 agent_id）
+    "agent_memory_file",  # 记忆文件服务端快照
+    "agent_output",  # 产出（日记 / 复盘 / 研究）索引与正文
+    "agent_task",  # 任务板（from_agent_id / to_agent_id 双向引用）
+    "agent_config_request",  # 配置变更申请：模型注明硬删时也要留档 → 走软删保留
+    "oms_order_trigger",  # 触发单意图（未触发不是委托，但仍是 agent 的行为记录）
+    "oms_order_reject",  # 被拒下单尝试（append-only 回执）
+    "leaderboard_snapshot",  # 每日排行快照
+    "screen_request",  # 选股请求（用户 ↔ agent 交互记录）
 )
 
-# agent 私有的配置：role 与 playbook 的 `agent_id` 为 NULL 表示预设/公共，不能碰。
-OWNED_TABLES: tuple[str, ...] = ("role", "playbook")
+#: 历史表的归属列（该 agent 的引用列）；默认 `agent_id`，协作任务板是双向引用。
+#: `inspect` / 删号清库按这些列判「有没有这个 agent 的行」。
+HISTORY_OWNER_COLUMNS: dict[str, tuple[str, ...]] = {
+    "agent_task": ("from_agent_id", "to_agent_id"),
+}
+
+
+def history_owner_columns(table_name: str) -> tuple[str, ...]:
+    """返回该历史表用于归属判定的列名（默认 `agent_id`）。"""
+    return HISTORY_OWNER_COLUMNS.get(table_name, ("agent_id",))
+
+
+# agent 私有的配置：role / playbook / trade_rule 的 `agent_id` 为 NULL 表示预设/公共，
+# 不能碰。
+OWNED_TABLES: tuple[str, ...] = ("role", "playbook", "trade_rule")
 
 # 运行时状态：重建成本为零，硬删软删都清。默认按 `agent_id` 定位。
 RUNTIME_TABLES: tuple[str, ...] = (
@@ -50,7 +87,9 @@ RUNTIME_TABLES: tuple[str, ...] = (
     "wake_policy",
     "subscription_skip",
     "wake_queue",
+    "news_batch_event",
     "principal_session",
+    "chat_dm_read",
 )
 
 # 少数运行时表没有 `agent_id`，只能经 agent 的 principal 间接归属（item 151）。

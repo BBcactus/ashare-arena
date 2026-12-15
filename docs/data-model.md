@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -386,6 +386,15 @@ PK(board_code, code)
 - 批次主键 `(board_code, snapshot_date)`；保存 `board_name/kind/member_count/expected_boards/as_of/ingested_at/source`。`expected_boards` 是观测时该类型目录的板块数，供分母完整性校验。同日刷新替换，过去日期保留。
 - 成分主键 `(board_code, snapshot_date, code)`；保存 `as_of/ingested_at`，复合外键指向批次，删除批次级联删除对应名单。
 - 采集失败不覆盖旧名单，不生成成功快照；未知分类不能参与本地占比分母。
+- **保留期（数据一致性 P2-4）**：`SECTOR_MEMBER_SNAPSHOT_RETENTION_DAYS`
+  （`settings.sector_member_snapshot_retention_days`，默认 180 ≈ 26 个周更快照）控制每日
+  04:16（含非交易日）的 `sector-snapshot-purge`：只删 `snapshot_date < 今天 − N 天` 的
+  整日批次（明细 + batch 元数据同事务，默认 1 个日期/批、上限 50，每批单独提交，重跑
+  幂等），边界日保留；超期历史日读侧回落当前成分并标 gap。配套索引
+  `ix_sector_member_snapshot_date (snapshot_date, board_code)` /
+  `ix_sector_member_snapshot_batch_date (snapshot_date)`（迁移
+  `20261296_retention_indexes`）。**为什么不是永久**：周更历史只服务半年内 as-of
+  筛选/回放，永久保留会让两张表随周数线性膨胀（每周约全概念成分行数）。
 
 ### sector_daily_local（独立的同日成分聚合历史）
 
@@ -1064,6 +1073,17 @@ updated_at      timestamptz
 （dispatcher 扫到期）、`ix_event_delivery_event(event_id)`、`ix_event_delivery_kind(consumer_kind, status)`。
 语义与设计见 `docs/design/event-driven-channels-feishu.md` §4.4 / §5.1。
 
+> **保留期（数据一致性 P2-4）**：`EVENT_DELIVERY_RETENTION_DAYS`
+> （`settings.event_delivery_retention_days`，默认 30）控制每日 04:14（含非交易日）的
+> `event-delivery-purge`：按 `updated_at < now − N 天` 分批（默认 1000 行/批、上限
+> 10000）删**终态**行——`acked` / `consumed` / `skipped`，或重试耗尽（`failed` 且
+> `next_attempt_at IS NULL`）；在途（`delivered` / `claimed`）与可重试 `failed` 永不
+> 自动删。每批单独提交 + `asyncio.sleep(0)`，删除用 `ctid` 定向子查询（同
+> `auth_throttle` 清扫写法），重跑幂等；配套索引
+> `ix_event_delivery_status_updated (status, updated_at)`（迁移
+> `20261296_retention_indexes`）。**为什么不是永久**：账本是观测与重试面，30 天足够
+> 追最近投递矩阵与排障；永不清理会让行数只增不删。库内 CHECK 见 §12。
+
 `consumer_kind='agent'` 的行由 `wake_queue` **镜像**而来（item 425，`infrastructure/wake_delivery.py`）：
 入队成功即在同一事务写 `status='delivered'`、`payload={wake_id}`，`wake_id` 是两表的 join
 键；唤醒状态迁移同步推进 `delivered → claimed → acked`（`running` 并入 `claimed`、`dead →
@@ -1393,8 +1413,19 @@ PRIMARY KEY (agent_id, playbook_id)   -- 同时挡住重复绑定
 
 > **删除分两条路**（`backend/app/shared/agent_purge`）：有历史（`HISTORY_TABLES` 任一行）→ 软删，
 > `deleted_at` + `status=disabled`，历史原样留着、列表默认不列（`include_deleted=true` 可见）；
-> 没历史 → 硬删，行消失、私有 `role`/`playbook`（`agent_id` 非空）一起清、运行时行清空。
+> 没历史 → 硬删，行消失、私有 `role`/`playbook`/`trade_rule`（`agent_id` 非空）一起清、运行时行清空。
 > 两条路都不碰 `audit_log` / `event`（append-only 是审计底线）。
+> **P2-5 清单补齐（2026-12-16）**：全库 `*agent_id*` 列扫描后把此前漏登记的表补进清单：
+> `HISTORY_TABLES` += `run_prompt` / `agent_memory_file` / `agent_output` / `agent_task`
+> （`from_agent_id` / `to_agent_id` 双向归属）/ `agent_config_request` / `oms_order_trigger` /
+> `oms_order_reject` / `leaderboard_snapshot` / `screen_request`；`OWNED_TABLES` += `trade_rule`；
+> `RUNTIME_TABLES` += `news_batch_event` / `chat_dm_read`。`DeleteAgent` 的运行时清理与
+> `SqlUserPurge` 删号清库同步覆盖（删号清库另补了原先漏掉的 `subscription_skip`）；覆盖契约
+> 由 `tests/test_agent_purge_coverage_db.py` 对着真实 `information_schema` 反向对账，例外仅：
+> `agent` 自身、`capital_account.owner_agent_id`（账户生命周期，走 `open_exposure` 拦截与归档/删号）、
+> `channel_app.agent_id`（企微自建应用的 AgentId 文本，不是本平台 agent 引用）、
+> `agent_playbook_link`（FK `ON DELETE CASCADE` 级联）。`role` / `playbook` 仍按用户域资源
+> 处理，不随删号清（既有边界）。
 > 唯一约束从 `uq_agent_name` 换成部分唯一索引 `uq_agent_name_active (name) WHERE deleted_at IS NULL`：
 > 活着的名字仍唯一，软删后可以再用同一个名字。
 
@@ -2625,7 +2656,7 @@ contest_entry 1─1 capital_account(source='contest')
 user_account 1─n notification
 ```
 
-> 对账不变量：`capital_account.cash = initial_capital + Σ(oms_ledger.delta_cash)`；`equity = cash + Σ(qty_total × last_price)`。
+> 对账不变量：未归档账户 `capital_account.cash = initial_capital + Σ(oms_ledger.delta_cash WHERE type NOT IN ('capital_in','capital_out'))`（`capital_in`/`capital_out` 会同步改 `initial_capital`，全量求和会重复计入）；`equity = cash + Σ(qty_total × last_price)`；完整口径、单行 CHECK 与跨行对账见 §12。
 
 ## 11. 通知（notification，人侧站内信）
 
@@ -2671,3 +2702,52 @@ UNIQUE INDEX ix_notification_dedupe (recipient_user_id, dedupe_key) WHERE dedupe
 | updated_at | timestamptz | 最近保存时点；API 转为北京时间 ISO |
 
 内置模板尚未覆盖时响应版本为 0；恢复默认时保存默认正文并递增版本，避免旧编辑页的版本号再次命中。模板保存/删除都写 append-only 审计，正文不复制进审计，仅记录名称、版本和字符数。
+
+## 12. 库内 CHECK 与对账不变量（数据一致性 P2-6）
+
+审计列出的候选不变量按「**单行、确定、与流程时序无关**的下放 DB CHECK；跨行或依赖历史
+口径的留只读对账查询」处理。
+
+### 12.1 已落库的 CHECK（迁移 `20261297_trading_checks`）
+
+约束名走命名约定 `ck_%(table_name)s_%(constraint_name)s`（迁移里传裸名）。**直接
+`ADD CONSTRAINT` 校验存量，不用 `NOT VALID` + `VALIDATE`**：迁移是单事务（`env.py`
+按事务设 `lock_timeout`），同事务里先 NOT VALID 再 VALIDATE 仍持 `ACCESS EXCLUSIVE`
+到提交；拆成 autocommit 两段又会在校验失败时留下「约束已建、版本没前进」的半成品。
+模拟盘表量级可接受扫表；存量脏行会让整条迁移失败并原子回滚，升级前先跑
+`python -m scripts.reconcile_trading_invariants` 的 `preflight_*` 预检。
+
+| 表 | 约束（DB 名 `ck_<表>_<名>`） | 谓词 |
+|---|---|---|
+| capital_account | `cash_non_negative` / `frozen_cash_non_negative` / `withdrawable_cash_non_negative` / `frozen_within_cash` | `cash >= 0`、`frozen_cash >= 0`、`withdrawable_cash >= 0`、`frozen_cash <= cash` |
+| oms_position | `qty_total_non_negative` / `qty_available_non_negative` / `frozen_qty_non_negative` / `available_within_total` / `frozen_within_available` | `qty_total >= 0`、`qty_available >= 0`、`frozen_qty >= 0`、`qty_available <= qty_total`、`frozen_qty <= qty_available`（即 `sellable_qty >= 0`） |
+| oms_order | `qty_positive` / `price_positive` / `filled_qty_non_negative` / `filled_qty_within_qty` / `filled_amount_non_negative` / `est_fee_non_negative` / `side_valid` / `status_valid` | `qty > 0`、`price > 0`、`filled_qty >= 0`、`filled_qty <= qty`、`filled_amount >= 0`、`est_fee >= 0`、`side IN ('buy','sell')`、`status IN ('submitted','partial','filled','cancelled','expired')` |
+| oms_trade | `qty_positive` / `price_positive` / `amount_matches_price_qty` / `commission_non_negative` / `stamp_tax_non_negative` / `transfer_fee_non_negative` / `fee_sum` / `side_valid` / `match_type_valid` | `qty > 0`、`price > 0`、`amount = round(price * qty, 2)`、三项费用 `>= 0`、`fee = commission + stamp_tax + transfer_fee`、`side IN ('buy','sell')`、`match_type IN ('continuous','open_auction')` |
+| event_delivery | `status_valid` / `mode_valid` / `attempts_non_negative` / `max_attempts_positive` | 状态 6 值（delivered/claimed/consumed/acked/skipped/failed）、`mode` 5 值（subscription/targeted/broadcast/replay/manual）、`attempts >= 0`、`max_attempts > 0` |
+| user_capital | `total_capital_non_negative` / `available_capital_non_negative` | `total_capital >= 0`、`available_capital >= 0` |
+
+共 32 条；真库契约见 `tests/test_db_check_constraints_db.py`（逐条构造违例插入并断言错误
+文本命中该约束名，另有 `pg_constraint.convalidated = true` 存在性校验）。
+
+### 12.2 评估后不落 DB CHECK 的候选（含取舍）
+
+| 候选不变量 | 处理 | 理由 / 取舍 |
+|---|---|---|
+| `cash = initial_capital + Σ(oms_ledger.delta_cash)`（未归档账户） | 对账查询 `cash_vs_ledger` | 跨行聚合，CHECK 不能子查询；且本金池上线后 `capital_in` / `capital_out` 会**同时**改 `initial_capital` 并落流水，必须排除这两类（`docs/account-ledger.md` §五 原式已按此修正），归档账户退款后不适用该式，由「最新流水余额 = cash」覆盖 |
+| `frozen_cash = Σ 在途买单剩余冻结` | 对账查询 `frozen_cash_vs_open_buy_orders` | 跨行；望远镜法 `round(price*(qty-filled_qty) + est_fee*(qty-filled_qty)/qty, 2)`，与 `buy_frozen_remaining` 同口径，改单/撮合按差额解冻 |
+| `position.frozen_qty = Σ 在途卖单剩余 qty` | 对账查询 `position_frozen_vs_open_sell_orders` | 跨行（按 `(account_id, code)` 汇总，FULL OUTER JOIN 两侧缺行都报） |
+| 有流水的账户 `最新 oms_ledger.balance_after = cash` | 对账查询 `latest_ledger_balance_vs_cash` | 跨行；一笔成交写两条流水且共用最终 `balance_after`，只比最新一条 |
+| `oms_order.filled_qty/filled_amount = Σ oms_trade` | 对账查询 `order_filled_vs_trades` | 跨行；改单链下新单继承旧单累计成交、成交明细仍挂旧单，需按 `replaces_order_id` 祖先链汇总（递归带 path 防环） |
+| `withdrawable_cash = cash - frozen_cash`（个人）/ 比赛恒 0 | 对账查询 `withdrawable_vs_cash` | 派生列，所有资金写路径都会 `sync_withdrawable()`；历史行/导入可能未同步，先按对账观察，确认干净后可再升 CHECK |
+| `equity = cash + Σ(qty_total × last_price)` | 不落库、不做对账查询 | `last_price` 是最新行情快照，估值随行情变化，不是账实不变量 |
+| 本金池 `total − available = Σ 未归档 initial_capital = Σ capital_transfer` | 已有 `capital_pool` 自检探针 + `scripts/reconcile_capital_pool.py` | 用户级归属要跨 agent/principal 解析，不重复造第二套 |
+| `auction_pending = true ⇒ status ∈ (submitted, partial)` | 不落 CHECK（维持 PR #309 评审 P3-6 决定） | 约束表达不了「终态时间戳与状态配套」，上线还要处理回填期违例；由 `Order.enter_terminal` 唯一入口 + 静态守卫 + `20261287_auction_pending_fix` 三层保证 |
+| `status='filled' ⇒ filled_qty = qty`、终态时间戳与状态配对 | 不落 CHECK | 状态机多路径共享行，单行谓词易误伤中间态/历史行；由订单域单测与 `order_filled_vs_trades` 对账覆盖 |
+
+### 12.3 对账查询脚本（只读）
+
+`backend/scripts/reconcile_trading_invariants.py` **只读**（全 SELECT，不自动修数据）：
+输出每类违例明细，有违例退出码 1、干净 0，`--json` 给机器读。六条跨行查询 + 六条
+`preflight_*`（把 `20261297_trading_checks` 的单行谓词做成迁移前预检，迁移后正常应恒为
+空）。真库用例 `tests/test_reconcile_trading_invariants_db.py`：干净账户不命中、脏账户
+（只破坏跨行不变量，仍过全部 CHECK）逐条命中。

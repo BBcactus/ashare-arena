@@ -2,7 +2,7 @@
 title: 部署运维
 aliases: [Deployment, 部署]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/guide, domain/ops]
 code_anchor: [backend/alembic/env.py, backend/app/identity/infrastructure/throttle.py, backend/app/core/config.py, backend/scripts/check_alembic_at_head.py]
 ---
@@ -646,6 +646,24 @@ done
   把 `lock_timeout` 设成 0（无限等会把整库拖住）。大表加列优先走
   「加可空列 → 分批回填（`autocommit_block`）→ 再设默认值」三步，与
   `20261264_execution_chain` 的写法一致。
+- **已知需要挑窗口的历史迁移**（除上面通用原则外，点名两条已上线迁移 + 本片新增）：
+  - `20261250_identity_uuid`：把 `principal` / `user_account` / `agent` / `capital_account`
+    及其十余张引用表的主键 / 外键列整批从自增整数重写成 UUID（改列类型、重建 PK/FK/索引，
+    多张表在 `ACCESS EXCLUSIVE` 下全表重写，耗时随数据量线性增长，且**不可降级**，只能
+    恢复到快照并回退应用版本）。只在低峰窗口执行：先停写/静默并备份（§四·补 §5），
+    把 `ALEMBIC_LOCK_TIMEOUT_MS` 调到 `60000`（避免默认 5s 抢不到表锁就失败），确认没有
+    `idle in transaction` 长事务再跑，不要与业务发布并发。
+  - `20261284_room_message_dedupe`：先 `UPDATE chat_room_message` 摘掉重复的
+    `meta.dedupe_key`（`ROW EXCLUSIVE`，不挡插入），再**非 CONCURRENTLY** 建唯一索引
+    （`ACCESS EXCLUSIVE`，扫表期间挡写入）。按迁移头注释的部署窗口：选低峰（群聊写入
+    少）执行，把 `ALEMBIC_LOCK_TIMEOUT_MS` 调到 `60000`；升级期间若旧代码仍并发写入同 key
+    重复行，建索引会 `UniqueViolation` 整体回滚（数据不变、`alembic_version` 不动），
+    停写后重跑即可。
+  - `20261297_trading_checks`（数据一致性 P2-6，本片）：`ADD CONSTRAINT ... CHECK` 会在
+    `ACCESS EXCLUSIVE` 下扫表校验存量。升级前先跑只读预检
+    `python -m scripts.reconcile_trading_invariants`（看 `preflight_*` 六条查询有没有
+    脏行，有则先清理再升）；同样建议低峰窗口 + `ALEMBIC_LOCK_TIMEOUT_MS=60000`。存量有
+    违例时整条迁移失败并原子回滚，不会留下半套约束。
 
 ## 五、密钥管理
 
