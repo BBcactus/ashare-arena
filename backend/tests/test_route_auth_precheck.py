@@ -12,26 +12,45 @@ body 并复用预检结果。这里锁定：
    `receive()` 零调用（未读 body，更不是 413/422）；凭证通过后畸形 body 仍 422，
    且鉴权依赖只执行一次（结果缓存复用）；公开 body 路由、CSRF、条件注册、
    MCP 挂载、CORS 预检、错误码形状都保持原有语义。
+3. 守卫覆盖：
+   - 已登记鉴权依赖（含只有 GET 路由使用的 `require_wakes_reader` 等）全部遍历；
+   - handler 内手工 `request.body()/json()/form()/stream()`（或 `read_single_upload`）
+     的独立扫描：新增此类路由必须挂已标记前置依赖或在 `MANUAL_BODY_READ_ROUTES`
+     明确登记（飞书回调是唯一公开手工读 body 路由）；
+   - 标记鉴权依赖若读 body → 预检桩 500 envelope 且 `receive` 零调用（`security.md`
+     写明：标记依赖不得声明 body 参数、不得为 async generator）。
+4. `app.dependency_overrides` 覆写被标记鉴权依赖时，预检与路由会各执行一次覆写后的
+   可调用对象（缓存键是装饰器包装自身，绕过它的 override 不命中缓存）——测试里的
+   override 必须幂等（`security.md` §十同口径）。
 """
 
 from __future__ import annotations
 
+import inspect
 import json
+import re
 from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import routing as fastapi_routing
 from starlette.routing import Match
 
 from app.core.config import settings
 from app.core.openapi_security import _AUTH_DEP_NAMES
-from app.core.route_auth_precheck import build_precheck_entries
+from app.core.route_auth_precheck import (
+    RouteAuthPrecheckMiddleware,
+    build_precheck_entries,
+)
 from app.identity.api import deps as identity_deps
 from app.identity.api.deps import require_agent
 from app.main import app
-from app.shared.security.auth_dependency import is_auth_dependency
+from app.shared.security.auth_dependency import (
+    auth_dependency,
+    is_auth_dependency,
+)
 from tests.identity_fixtures import agent_uuid
 
 LIMIT = 12 * 1024 * 1024
@@ -100,12 +119,26 @@ def _dependency_calls(dep: Any) -> list[Any]:
     return calls
 
 
+def _iter_all_route_contexts(routes: Any) -> Iterable[Any]:
+    iterator = getattr(fastapi_routing, "iter_route_contexts", None)
+    if iterator is not None:
+        yield from iterator(routes)
+        return
+    yield from routes
+
+
 def unmarked_auth_dependency_problems(routes: Any) -> list[str]:
-    """已登记的鉴权依赖（openapi_security._AUTH_DEP_NAMES / require_admin）都必须带标记。"""
-    problems: list[str] = []
-    for entry in build_precheck_entries(routes):
-        dependant = getattr(entry.route, "dependant", None)
-        for call in _dependency_calls(dependant) if dependant is not None else []:
+    """全部路由（含 GET-only 依赖）上已登记的鉴权依赖都必须带标记。
+
+    经 `build_precheck_entries` 只能看到带 body 路由；这里直接遍历全部路由上下文
+    （含 `require_wakes_reader` 这类只在 GET 上出现的依赖），漏标记即红。
+    """
+    problems: set[str] = set()
+    for ctx in _iter_all_route_contexts(routes):
+        dependant = getattr(ctx, "dependant", None)
+        if dependant is None:
+            continue
+        for call in _dependency_calls(dependant):
             module = getattr(call, "__module__", "")
             name = getattr(call, "__name__", "")
             qualname = getattr(call, "__qualname__", "")
@@ -114,7 +147,100 @@ def unmarked_auth_dependency_problems(routes: Any) -> list[str]:
             )
             known = (module, name) in _AUTH_DEP_NAMES or known_admin
             if known and not is_auth_dependency(call):
-                problems.append(f"{module}.{name} 是鉴权依赖但没有 @auth_dependency 标记")
+                problems.add(
+                    f"{module}.{qualname or name} 是鉴权依赖但没有 @auth_dependency 标记"
+                )
+    return sorted(problems)
+
+
+#: handler 内手工读 body 的路由（不进 FastAPI `body_field` 索引，主守卫看不到它们）。
+#: 新增此类路由必须挂已标记的前置依赖（FastAPI 先求解依赖再进 handler）或在此明确登记。
+MANUAL_BODY_READ_ROUTES: dict[tuple[str, str], str] = {
+    ("POST", "/api/v1/agent/heartbeat"): (
+        "listener 心跳：顶层已挂 @auth_dependency 标记的 AgentIdentityDep，"
+        "依赖先跑完后 handler 才读可选 body"
+    ),
+    ("POST", "/api/v1/chat/attachments"): (
+        "单聊附件：顶层标记鉴权依赖先跑完，handler 内 read_single_upload(request) 才读 form"
+    ),
+    ("POST", "/api/v1/rooms/{room_id}/attachments"): (
+        "房间附件：顶层 UserDep（标记）先跑完、房间归属校验后才读 form"
+    ),
+    ("POST", "/api/v1/channels/feishu/events"): (
+        "公开飞书回调（PUBLIC_ROUTES）：用原始 body 验签，验签失败即拒，不读用户私有数据"
+    ),
+}
+
+#: 其中没有任何鉴权依赖的公开路由（唯一例外，必须显式列出）。
+MANUAL_BODY_READ_PUBLIC: frozenset[tuple[str, str]] = frozenset(
+    {("POST", "/api/v1/channels/feishu/events")}
+)
+
+_MANUAL_BODY_READ_PATTERN = re.compile(
+    r"request\.(?:body|json|form|stream)\s*\(|\bread_single_upload\s*\("
+)
+
+
+def manual_body_read_problems(
+    routes: Any,
+    *,
+    registry: dict[tuple[str, str], str] | None = None,
+    public_registry: frozenset[tuple[str, str]] | None = None,
+) -> list[str]:
+    """独立扫描 handler 源码里的手工读 body：必须登记且要么公开、要么挂标记依赖。"""
+    table = MANUAL_BODY_READ_ROUTES if registry is None else registry
+    public = MANUAL_BODY_READ_PUBLIC if public_registry is None else public_registry
+    problems: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for ctx in _iter_all_route_contexts(routes):
+        endpoint = getattr(ctx, "endpoint", None)
+        if endpoint is None:
+            continue
+        try:
+            source = inspect.getsource(inspect.unwrap(endpoint))
+        except (OSError, TypeError):
+            continue
+        if not _MANUAL_BODY_READ_PATTERN.search(source):
+            continue
+        methods = sorted(
+            str(method).upper()
+            for method in (getattr(ctx, "methods", None) or ())
+            if str(method).upper() not in {"HEAD", "OPTIONS"}
+        )
+        dependant = getattr(ctx, "dependant", None)
+        marked = any(
+            is_auth_dependency(getattr(sub, "call", None))
+            for sub in (getattr(dependant, "dependencies", None) or ())
+        )
+        for method in methods:
+            key = (method, str(getattr(ctx, "path", "")))
+            seen.add(key)
+            if key not in table:
+                problems.append(
+                    f"{method} {key[1]} handler 手工读取 body 但未在 "
+                    "MANUAL_BODY_READ_ROUTES 登记（需挂 @auth_dependency 标记前置依赖"
+                    "或显式登记为公开）"
+                )
+                continue
+            if key in public and marked:
+                problems.append(
+                    f"{method} {key[1]} 登记为公开手工读 body 路由，却挂了 "
+                    "@auth_dependency 标记依赖"
+                )
+            elif key not in public and not marked:
+                problems.append(
+                    f"{method} {key[1]} 手工读取 body 却没有 @auth_dependency 标记的"
+                    "前置依赖"
+                )
+    for key in sorted(set(table) - seen):
+        problems.append(
+            f"MANUAL_BODY_READ_ROUTES 登记了不存在手工读 body 的路由：{key[0]} {key[1]}"
+        )
+    for key in sorted(set(public) - set(table)):
+        problems.append(
+            f"MANUAL_BODY_READ_PUBLIC 登记了不在 MANUAL_BODY_READ_ROUTES 的路由："
+            f"{key[0]} {key[1]}"
+        )
     return problems
 
 
@@ -130,9 +256,52 @@ def test_every_body_route_is_classified_public_or_prechecked() -> None:
 
 
 def test_all_registered_auth_dependencies_are_marked() -> None:
-    """只标记了「一等鉴权依赖」才会被预检；已登记的鉴权依赖漏标记即红。"""
+    """只标记了「一等鉴权依赖」才会被预检；已登记的鉴权依赖漏标记即红。
+
+    遍历全部路由（含 GET-only 的 `require_wakes_reader` 等）：去掉任何标记都必须变红。
+    """
     problems = unmarked_auth_dependency_problems(app.routes)
     assert not problems, "\n".join(sorted(problems))
+
+
+def test_every_manual_body_read_route_is_registered_and_safe() -> None:
+    """handler 内手工读 body 的路由（不入 FastAPI body_field 索引）必须有标记依赖或登记。"""
+    problems = manual_body_read_problems(app.routes)
+    assert not problems, "手工读 body 路由守卫失败：\n" + "\n".join(sorted(problems))
+
+
+def test_guard_detects_new_manual_body_read_route_without_auth() -> None:
+    """新形态路由：handler 内手工 `await request.body()` 且无标记依赖 → 扫描变红。"""
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/manual-body")
+    async def manual(request: Request) -> dict[str, Any]:
+        raw = await request.body()
+        return {"len": len(raw)}  # pragma: no cover
+
+    problems = manual_body_read_problems(synthetic.routes)
+    assert any(
+        "POST /api/v1/mutant/manual-body" in p
+        and "未在 MANUAL_BODY_READ_ROUTES 登记" in p
+        for p in problems
+    ), problems
+
+
+def test_guard_detects_registered_manual_body_route_without_marked_dependency() -> None:
+    """登记了但前置依赖没打标（或没挂）→ 仍然红。"""
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/manual-open")
+    async def manual(request: Request) -> dict[str, Any]:
+        raw = await request.body()
+        return {"len": len(raw)}  # pragma: no cover
+
+    problems = manual_body_read_problems(
+        synthetic.routes,
+        registry={("POST", "/api/v1/mutant/manual-open"): "测试登记"},
+        public_registry=frozenset(),
+    )
+    assert any("却没有 @auth_dependency 标记的前置依赖" in p for p in problems), problems
 
 
 def test_guard_detects_new_body_route_without_auth() -> None:
@@ -873,3 +1042,132 @@ def test_precheck_entry_matching_is_full_match_only() -> None:
         if e.path == "/api/v1/my/agents" and "POST" in e.methods
     ]
     assert post_my_agents and post_my_agents[0].auth_dependencies
+
+
+# ---------------------------------------------------------------- 预检约束与缓存隔离
+
+
+@pytest.mark.parametrize("reader", ["body", "form"])
+async def test_marked_auth_dependency_reading_body_fails_500_with_zero_receive(
+    reader: str,
+) -> None:
+    """标记依赖若读 body（`await request.body()/form()`）→ 预检桩抛错转 500 envelope，
+    且外层 receive 零调用（一个字节都没读）。"""
+
+    async def _reads_body(request: Request) -> None:
+        if reader == "body":
+            await request.body()
+        else:
+            await request.form()
+
+    dep = auth_dependency(_reads_body)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/leaky", dependencies=[Depends(dep)])
+    async def leaky(body: dict[str, Any]) -> dict[str, Any]:
+        return body  # pragma: no cover
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    content_type = (
+        "application/x-www-form-urlencoded" if reader == "form" else "application/json"
+    )
+    got_status, headers, body, consumed = await _call_asgi(
+        middleware,
+        method="POST",
+        path="/api/v1/mutant/leaky",
+        headers={
+            "host": "test",
+            "content-type": content_type,
+            "content-length": "3",
+        },
+        chunks=[b"a=b"],
+    )
+
+    assert got_status == 500, (got_status, body[:200])
+    payload = json.loads(body)
+    assert payload["code"] == 500
+    assert payload["data"] is None
+    assert "RuntimeError" in payload["message"]
+    assert headers.get(b"connection") == b"close"
+    assert headers.get(b"x-trace-id")
+    assert consumed == [], "标记鉴权依赖读 body 前外层 receive 不应被调用"
+
+
+async def test_two_marked_auth_dependencies_cache_does_not_collide() -> None:
+    """同请求挂两个不同标记鉴权依赖：缓存按包装函数对象区分，不串号、各只执行一次。"""
+    calls = {"a": 0, "b": 0}
+
+    async def _dep_a(request: Request) -> str:
+        calls["a"] += 1
+        return "A"
+
+    async def _dep_b(request: Request) -> str:
+        calls["b"] += 1
+        return "B"
+
+    dep_a = auth_dependency(_dep_a)
+    dep_b = auth_dependency(_dep_b)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/two-deps")
+    async def two(
+        body: dict[str, Any],
+        a: str = Depends(dep_a),
+        b: str = Depends(dep_b),
+    ) -> dict[str, Any]:
+        return {"a": a, "b": b, "body": body}
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    got_status, _headers, body, consumed = await _call_asgi(
+        middleware,
+        method="POST",
+        path="/api/v1/mutant/two-deps",
+        headers={
+            "host": "test",
+            "content-type": "application/json",
+            "content-length": "2",
+        },
+        chunks=[b"{}"],
+    )
+
+    assert got_status == 200, (got_status, body[:300])
+    assert json.loads(body) == {"a": "A", "b": "B", "body": {}}
+    assert calls == {"a": 1, "b": 1}
+    assert consumed == [2]
+
+
+async def test_duplicate_trace_header_uses_first_valid_value_everywhere() -> None:
+    """重复 X-Trace-Id：跳过非法值取首个合法值（预检拒绝层与 TraceMiddleware 同口径）。"""
+    got_status, headers, _body, consumed = await _call_asgi(
+        app,
+        method="POST",
+        path="/api/v1/my/agents",
+        headers=[
+            ("host", "test"),
+            ("content-type", "application/json"),
+            ("content-length", str(LIMIT)),
+            ("x-trace-id", "bad trace!"),
+            ("x-trace-id", "trace-second-valid"),
+        ],
+        chunks=[BIG_BODY],
+    )
+    assert got_status == 401
+    assert consumed == []
+    assert headers.get(b"x-trace-id") == b"trace-second-valid"
+
+    status, response_headers, _body, _consumed = await _call_asgi(
+        app,
+        method="GET",
+        path="/health",
+        headers=[
+            ("host", "test"),
+            ("x-trace-id", "bad trace!"),
+            ("x-trace-id", "trace-valid-second"),
+        ],
+    )
+    assert status == 200
+    assert response_headers.get(b"x-trace-id") == b"trace-valid-second"

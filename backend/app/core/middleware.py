@@ -13,9 +13,9 @@ from app.shared.kernel.proxy_trust import (
 )
 from app.shared.kernel.trace import (
     new_trace_id,
-    normalize_trace_id,
     reset_trace_id,
     set_trace_id,
+    trace_id_from_headers,
 )
 
 TRACE_HEADER = "X-Trace-Id"
@@ -26,10 +26,9 @@ class TraceMiddleware(BaseHTTPMiddleware):
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
         # 入站头只采纳合法形状（1-64 位 `[A-Za-z0-9._-]`），与请求体上限层同口径；
+        # 重复同名头取**首个合法值**（非法值跳过继续找），与 trace_id_for_headers 一致，
         # 否则任何客户端都能把任意文本（含换行/超长）回显进响应与日志。
-        trace_id = (
-            normalize_trace_id(request.headers.get(TRACE_HEADER)) or new_trace_id()
-        )
+        trace_id = trace_id_from_headers(request.headers.raw) or new_trace_id()
         token = set_trace_id(trace_id)
         try:
             response = await call_next(request)

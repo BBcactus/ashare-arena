@@ -124,7 +124,7 @@ ADMIN_COOKIE_SECURE=
 - 内部进程（`collector` / `matcher`）调后端仍走 `ARENA_INTERNAL_BASE_URL`（默认 `127.0.0.1:8700`），不走公网域名。
 
 
-- **请求体上限的两层关系**：应用层 `MAX_REQUEST_BODY_BYTES`（默认 12MiB）在请求体解析前封顶，**chunked 请求体直接 411**（要求 Content-Length），另有帧数（按字节推导 12288）与最低速率预算（64KiB/s，10MiB 约 160s；CL>0 从首次 receive 计时、应用响应开始即解除，SSE/长下载不受影响）；超限回 JSON 413/408（`request.body_too_large` / `request.body_too_many_frames` / `request.body_timeout`）。**受保护路由先走 item 153 的鉴权预检（在请求体上限外层）：匿名/无效凭证超限请求先得到 401/403 而不是 413/422**（见 `security.md` §六/§十）。nginx `client_max_body_size` 必须 **严格大于** 它（`deploy/nginx.conf` 样例 `13m`）——nginx 的 `m` 是 1024²，`12m` 恰等于 12MiB 会把应用层 JSON 413 遮蔽成边缘 HTML 413。但 nginx 只逐请求缓解、并发无上限，**直连 8700 时只有应用层这道**；连接/读头/keep-alive 上限见 §二·补·5。直接调 `uvicorn`（绕过 `run.py`）时必须加 `--no-proxy-headers`（或在反代后统一按 `TRUST_PROXY_HEADERS` 打开），否则 uvicorn 默认信任 loopback 的代理头，会把 `X-Forwarded-For` 写进 `scope["client"]`，日志 client 与审计 `client_ip` 都会被伪造。
+- **请求体上限的两层关系**：应用层 `MAX_REQUEST_BODY_BYTES`（默认 12MiB）在请求体解析前封顶，**chunked 请求体直接 411**（要求 Content-Length），另有帧数（按字节推导 12288）与最低速率预算（64KiB/s，10MiB 约 160s；CL>0 从首次 receive 计时、应用响应开始即解除，SSE/长下载不受影响）；超限回 JSON 413/408（`request.body_too_large` / `request.body_too_many_frames` / `request.body_timeout`）。**受保护路由先走 item 153 的鉴权预检（在请求体上限外层）：匿名/无效凭证超限请求先得到 401/403 而不是 413/422**（见 `security.md` §六/§十）；另外协议层有与下游是否读 body 无关的请求体总截止（见 §二·补·5）：不读 body 的响应带慢滴 body 会在响应完成时关连接。nginx `client_max_body_size` 必须 **严格大于** 它（`deploy/nginx.conf` 样例 `13m`）——nginx 的 `m` 是 1024²，`12m` 恰等于 12MiB 会把应用层 JSON 413 遮蔽成边缘 HTML 413。但 nginx 只逐请求缓解、并发无上限，**直连 8700 时只有应用层这道**；连接/读头/keep-alive 上限见 §二·补·5。直接调 `uvicorn`（绕过 `run.py`）时必须加 `--no-proxy-headers`（或在反代后统一按 `TRUST_PROXY_HEADERS` 打开），否则 uvicorn 默认信任 loopback 的代理头，会把 `X-Forwarded-For` 写进 `scope["client"]`，日志 client 与审计 `client_ip` 都会被伪造。
 - 反代到后端的 `/api`、`/mcp` 响应不要再用 nginx `add_header` 重复加安全头——应用层已经下发（见 二·补·3）；重复的非幂等头（如两个 `X-Frame-Options`）可能被浏览器按更严/更松的意外规则处理。唯一例外是同名同值的 `Strict-Transport-Security`（幂等，`deploy/nginx.conf` 在 server 级保留它，覆盖 nginx 自己生成的响应）。
 
 **直连部署（不经任何反代）的正确配置**——`TRUST_PROXY_HEADERS=false` 必须配 `..._EXPLICIT_DIRECT=true`，
@@ -324,18 +324,28 @@ server {
 
 | 配置项 | dev 默认 | prod 建议 | 合法范围 | 行为 |
 |---|---|---|---|---|
-| `SERVER_LIMIT_CONCURRENCY` | 256 | 256；SSE/WebSocket 长连接多时 512–1024（按 峰值长连接数留余量；每 worker 一份，多 worker 各自独立） | 1..100000 整数 | 单 worker 并发连接/任务上限，超限走 uvicorn 原生 503 `Service Unavailable`；打开的连接（含空闲 keep-alive 与 SSE/WebSocket 长连接）都占名额 |
-| `SERVER_TIMEOUT_HEADER_SECONDS` | 10 | 10（与 nginx `client_header_timeout` 取更严者） | 1..120 有限数 | 从 TCP 建连（或 keep-alive 下一请求开始）到请求头收齐的**总时长**上限；慢头/半开连接在协议层直接 408 JSON（`request.header_timeout`）并断连；请求头收齐即取消，**不是**响应时长上限 |
-| `SERVER_TIMEOUT_KEEP_ALIVE_SECONDS` | 5 | 5–30（与 nginx `keepalive_timeout` 对齐即可） | 1..300 有限数 | 响应完成后的 keep-alive 空闲上限，到点关闭连接 |
+| `SERVER_LIMIT_CONCURRENCY` | 256 | 256；SSE/WebSocket 长连接多时 512–1024（按峰值长连接数留余量；每 worker 一份，多 worker 各自独立） | **2..100000** 整数（N=1 拒绝启动） | 单 worker 并发连接/任务上限，超限走 uvicorn 原生 503 `Service Unavailable`（纯文本）；uvicorn 把请求所在连接自身计入，**有效并发的请求数是 N−1**（N=2 同时只服务 1 条请求）；空闲 keep-alive、SSE/WebSocket 长连接、**半开连接（到读头超时关闭前）**都占名额 |
+| `SERVER_TIMEOUT_HEADER_SECONDS` | 10 | 10（与 nginx `client_header_timeout` 取更严者） | 1..120 有限数 | 从 TCP 建连（或 keep-alive 下一请求首字节）到请求头收齐的**总时长**上限；慢头/半开连接在协议层直接 408 JSON（`request.header_timeout`）并断连；请求头收齐即取消，**不是**响应时长上限；响应在途时到达的 pipelined 半截下一请求不武装（响应完成后才计时，h11 PAUSED 缓冲同理），超时触发时若有在途响应只关连接不写裸 408 |
+| `SERVER_TIMEOUT_KEEP_ALIVE_SECONDS` | 5 | 5–30（与 nginx `keepalive_timeout` 对齐即可） | 1..300 有限数 | 响应完成后的 keep-alive 空闲上限，到点关闭连接；`Config(timeout_keep_alive=...)` 显式非默认值（5）优先，否则读本项 |
 
-- 非法值（越界、`nan`/`inf`、并发非整数/布尔）在 lifespan 最前面由 `validate_server_limit_settings`
+- 非法值（越界、`nan`/`inf`、并发非整数/布尔或 `<2`）在 lifespan 最前面由 `validate_server_limit_settings`
   拒绝启动（dev 同样），不静默回落默认。
-- 与请求体墙钟不重叠：读头计时器在请求头收齐时立即取消，之后慢慢发 body 由
-  `RequestBodyLimitMiddleware` 的 `MAX_REQUEST_BODY_SECONDS` / 最低速率预算（408 `request.body_timeout`）
-  约束；SSE / 慢下载 / WebSocket 升级后没有读头或空闲计时器（keep-alive 只在响应完成后武装），不会被误杀。
-- 协议层 408 不经过应用中间件，**不带安全响应头和 `X-Trace-Id`**（与 uvicorn 协议层 400 同口径），只记
-  `request_header.rejected` warning。若命令行显式传 `--limit-concurrency`，以命令行为准（协议类只在
-  Config 未传时填 `SERVER_LIMIT_CONCURRENCY`）。
+- **请求体总截止（协议层，与下游是否读 body 无关）**：头收齐时若声明了 body
+  （`Content-Length > 0` 或 chunked）且尚未收完，按 `max(MAX_REQUEST_BODY_SECONDS, 声明长度 / 最低速率)`
+  武装计时（chunked 用下限），body 收齐即取消（慢滴不重置）。到点：响应尚未开始 → 写 408
+  `request.body_timeout` 并关连接；响应已在途/存在其它在途响应 → 只关连接（绝不把裸 408 写进在途流）。
+  应用已回应完但 body 仍未收完（不读 body 的 `GET /health`、404/401/OPTIONS、`/docs` 带慢滴 body）→
+  **响应完成即关连接**，不允许复用或继续占并发名额。正常预算内慢上传、无 body 的 GET/SSE/WebSocket、
+  body 读完后的 keep-alive 复用、合法 `Expect: 100-continue` 不受影响；公开路由慢 body 仍由
+  `RequestBodyLimitMiddleware` 用同一预算负责（两者都回 `request.body_timeout`）。
+- **请求头大小上限**：`MAX_REQUEST_HEADER_BYTES = 16KiB` 固定常量；httptools 超限由本层写 431
+  `request.headers_too_large` 并关连接，h11 不完整事件走内置 16KiB（uvicorn 400）、完整大头同样由本层 431。
+- 协议层拒绝（慢头/请求体截止 408、请求头过大 431、并发超限 uvicorn 503）不经过应用中间件，
+  **不带安全响应头与 `X-Trace-Id`**（与 uvicorn 协议层 400 同口径），分别记 `request_header.rejected` /
+  `request_body.rejected` warning；nginx 边缘自己生成的 503 是 HTML 错误页。若命令行显式传
+  `--limit-concurrency` / 非默认 `--timeout-keep-alive`，以命令行为准（协议类只在 Config 未传/为默认时读 Settings）。
+  **chunked 匿名打受保护路由**因鉴权预检在请求体上限层外层，得到 401/403 而不是 411。
+- SSE / 慢下载 / WebSocket 升级后没有读头或空闲计时器（keep-alive 只在响应完成后武装），不会被误杀。
 - 开发直连（不走 nginx）只有应用层这道；`backend/run.py` 已在开发热重启器里传 `--http`，本机同端口同样生效。
 
 **边缘层（nginx，`deploy/nginx.conf` 样例）**：

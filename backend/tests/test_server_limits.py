@@ -35,6 +35,7 @@ import pytest
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import StreamingResponse
+from uvicorn.server import ServerState
 
 from app.core.config import (
     MAX_SERVER_HEADER_TIMEOUT_SECONDS,
@@ -46,10 +47,15 @@ from app.core.config import (
     validate_server_limit_settings,
 )
 from app.core.http_protocols import (
+    BODY_TIMEOUT_STATUS,
     HEADER_TIMEOUT_CODE,
     HEADER_TIMEOUT_STATUS,
+    HEADERS_TOO_LARGE_CODE,
+    HEADERS_TOO_LARGE_STATUS,
+    MAX_REQUEST_HEADER_BYTES,
     HeaderTimeoutH11Protocol,
     HeaderTimeoutProtocol,
+    _body_budget_seconds,
 )
 from app.core.request_body_limit import (
     BODY_TIMEOUT_CODE,
@@ -86,7 +92,7 @@ def test_server_limit_settings_accept_defaults_and_boundaries() -> None:
     validate_server_limit_settings(Settings(_env_file=None))
     validate_server_limit_settings(
         _limit_settings(
-            server_limit_concurrency=1,
+            server_limit_concurrency=2,
             server_timeout_header_seconds=MIN_SERVER_TIMEOUT_SECONDS,
             server_timeout_keep_alive_seconds=MIN_SERVER_TIMEOUT_SECONDS,
         )
@@ -104,6 +110,7 @@ def test_server_limit_settings_accept_defaults_and_boundaries() -> None:
     ("field", "value", "expected"),
     [
         ("server_limit_concurrency", 0, "SERVER_LIMIT_CONCURRENCY"),
+        ("server_limit_concurrency", 1, "SERVER_LIMIT_CONCURRENCY"),
         ("server_limit_concurrency", -1, "SERVER_LIMIT_CONCURRENCY"),
         ("server_limit_concurrency", MAX_SERVER_LIMIT_CONCURRENCY + 1, "SERVER_LIMIT_CONCURRENCY"),
         ("server_limit_concurrency", True, "SERVER_LIMIT_CONCURRENCY"),
@@ -153,6 +160,7 @@ def test_server_limit_env_values_flow_into_settings_and_validation(
     ("field", "value"),
     [
         ("server_limit_concurrency", 0),
+        ("server_limit_concurrency", 1),
         ("server_limit_concurrency", 2_000_000),
         ("server_timeout_header_seconds", 0.0),
         ("server_timeout_header_seconds", float("nan")),
@@ -182,6 +190,7 @@ def _make_test_app() -> FastAPI:
         slow_started=asyncio.Event(),
         slow_release=asyncio.Event(),
         slow_count=0,
+        slow_target=2,
     )
     app.state.test = state
 
@@ -192,9 +201,14 @@ def _make_test_app() -> FastAPI:
     @app.get("/slow")
     async def slow() -> dict[str, bool]:
         state.slow_count += 1
-        if state.slow_count >= 2:
+        if state.slow_count >= state.slow_target:
             state.slow_started.set()
         await state.slow_release.wait()
+        return {"slow": True}
+
+    @app.get("/slowjson")
+    async def slowjson() -> dict[str, bool]:
+        await asyncio.sleep(0.8)
         return {"slow": True}
 
     @app.post("/echo")
@@ -597,24 +611,31 @@ async def test_body_wall_clock_408_is_body_timeout_not_header_timeout(
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize(("limit", "capacity"), [(2, 1), (3, 2)])
 async def test_concurrency_limit_returns_503_then_recovers(
-    monkeypatch: pytest.MonkeyPatch, protocol: Any
+    monkeypatch: pytest.MonkeyPatch, protocol: Any, limit: int, capacity: int
 ) -> None:
-    """超过 server_limit_concurrency → uvicorn 原生 503；释放后新请求恢复 200。"""
-    monkeypatch.setattr(settings, "server_limit_concurrency", 3)
+    """有效并发 = SERVER_LIMIT_CONCURRENCY−1（uvicorn 把请求所在连接计入）。
+
+    limit=2 时同时只能服务 1 条请求、limit=3 时 2 条；再多一个并发请求 → 503，
+    慢请求释放后新请求恢复 200。N=1 由 `validate_server_limit_settings` 拒绝启动。
+    """
+    monkeypatch.setattr(settings, "server_limit_concurrency", limit)
     app = _make_test_app()
+    app.state.test.slow_target = capacity
     async with _run_uvicorn(app, protocol=protocol) as (_server, port):
-        slow_reader1, slow_writer1 = await _connect(port)
-        slow_reader2, slow_writer2 = await _connect(port)
+        readers: list[asyncio.StreamReader] = []
+        writers: list[asyncio.StreamWriter] = []
         try:
-            # 两条慢请求占住并发（uvicorn 按连接计数含自身：limit=3 时 2 条活跃）
             slow_request = (
                 b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
             )
-            slow_writer1.write(slow_request)
-            slow_writer2.write(slow_request)
-            await slow_writer1.drain()
-            await slow_writer2.drain()
+            for _ in range(capacity):
+                reader, writer = await _connect(port)
+                readers.append(reader)
+                writers.append(writer)
+                writer.write(slow_request)
+                await writer.drain()
             await asyncio.wait_for(app.state.test.slow_started.wait(), timeout=3.0)
 
             status, _headers, body = await _request(
@@ -624,14 +645,13 @@ async def test_concurrency_limit_returns_503_then_recovers(
             )
             assert status == 503, (status, body[:200])
 
-            # 释放慢请求 → 它们正常完成 → 并发恢复
             app.state.test.slow_release.set()
-            for reader in (slow_reader1, slow_reader2):
+            for reader in readers:
                 status, _headers, body = await _read_response(reader, timeout=3.0)
                 assert status == 200
                 assert json.loads(body) == {"slow": True}
         finally:
-            for writer in (slow_writer1, slow_writer2):
+            for writer in writers:
                 writer.close()
                 try:
                     await writer.wait_closed()
@@ -660,6 +680,7 @@ async def test_sse_stream_longer_than_header_and_keepalive_timeouts_completes(
     """流式响应（SSE）总时长超过读头/空闲超时不被误杀：超时只约束请求读取阶段。"""
     monkeypatch.setattr(settings, "server_timeout_header_seconds", 0.3)
     monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 0.3)
+    monkeypatch.setattr(settings, "max_request_body_seconds", 0.3)
     async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
         started = time.monotonic()
         status, headers, body = await _request(
@@ -683,6 +704,7 @@ async def test_websocket_survives_header_timeout_after_upgrade(
     websockets = pytest.importorskip("websockets")
     monkeypatch.setattr(settings, "server_timeout_header_seconds", 0.3)
     monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 0.3)
+    monkeypatch.setattr(settings, "max_request_body_seconds", 0.3)
     async with (
         _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port),
         websockets.connect(f"ws://127.0.0.1:{port}/ws", open_timeout=3) as ws,
@@ -789,3 +811,460 @@ def test_h11_and_http_tools_protocols_both_implement_header_timeout() -> None:
         )
     if sys.modules.get("httptools") is not None:
         assert HeaderTimeoutProtocol is HeaderTimeoutHttpToolsProtocol
+
+
+# ---------------------------------------------------------------- P2-1 / P3-3：流水线半截下一请求
+
+
+async def _wait_for_connections(
+    server: uvicorn.Server, count: int, *, timeout: float = 2.0
+) -> None:
+    deadline = time.monotonic() + timeout
+    while len(server.server_state.connections) < count:
+        if time.monotonic() > deadline:  # pragma: no cover
+            raise AssertionError(
+                f"等待连接数达到 {count} 失败（当前 {len(server.server_state.connections)}）"
+            )
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize("first_path", ["/sse", "/slowjson"])
+async def test_pipelined_partial_next_request_does_not_corrupt_first_response(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any, first_path: str
+) -> None:
+    """P2-1 + P3-3：首个响应在途时到达的半截下一请求。
+
+    读头超时不能被提前武装到在途响应上（否则 httptools 会把裸 408 写进 SSE
+    chunked body 中间 / 截断慢 JSON）；首个响应完整结束后才为半截下一请求武装
+    读头计时（h11 在 PAUSED 缓冲的字节也要算），到点在 30s keepalive 之前 408。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 0.3)
+    monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 30.0)
+    monkeypatch.setattr(settings, "max_request_body_seconds", 30.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            started = time.monotonic()
+            writer.write(
+                f"GET {first_path} HTTP/1.1\r\nHost: localhost\r\n"
+                "Connection: keep-alive\r\n\r\nGET /ok HT".encode()
+            )
+            await writer.drain()
+            status, headers, body = await _read_response(reader, timeout=4.0)
+            assert status == 200, (status, body[:200])
+            if first_path == "/sse":
+                assert headers.get("content-type", "").startswith("text/event-stream")
+                assert b"data: first" in body and b"data: second" in body
+                assert b"408" not in body
+            else:
+                assert json.loads(body) == {"slow": True}
+
+            # 首个响应完成后才对半截下一请求计时：keepalive=30s 下仍应在 ~1.1s 收到 408
+            status2, headers2, body2 = await _read_response(reader, timeout=3.0)
+            assert status2 == HEADER_TIMEOUT_STATUS == 408
+            assert _code(body2) == HEADER_TIMEOUT_CODE
+            assert headers2.get("connection", "").lower() == "close"
+            elapsed = time.monotonic() - started
+            assert elapsed < 3.5, elapsed
+            await _assert_eof(reader)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_protocol_config_explicit_values_take_precedence_over_settings(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """`Config(...)` 显式传入的值（limit_concurrency / 非默认 timeout_keep_alive）
+    优先于 Settings；未显式传入时才读 Settings（与文档口径一致）。"""
+    monkeypatch.setattr(settings, "server_limit_concurrency", 2)
+    monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 0.4)
+    app = _make_test_app()
+    loop = asyncio.get_running_loop()
+
+    def build(**kwargs: Any) -> Any:
+        config = uvicorn.Config(
+            app, http=protocol, lifespan="off", log_level="error", **kwargs
+        )
+        return protocol(config, ServerState(), {}, loop)
+
+    from_defaults = build()
+    assert from_defaults.limit_concurrency == 2
+    assert from_defaults.timeout_keep_alive == 0.4
+
+    from_explicit = build(limit_concurrency=5, timeout_keep_alive=9)
+    assert from_explicit.limit_concurrency == 5
+    assert from_explicit.timeout_keep_alive == 9
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_half_open_connection_holds_slot_until_header_timeout(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """半开连接占一个并发名额，到读头超时才释放；N=2 时有效容量 N−1=1。"""
+    monkeypatch.setattr(settings, "server_limit_concurrency", 2)
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 0.3)
+    monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 30.0)
+    monkeypatch.setattr(settings, "max_request_body_seconds", 30.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (server, port):
+        reader, writer = await _connect(port)
+        try:
+            await _wait_for_connections(server, 1)
+            status, _headers, _body = await _request(
+                port,
+                "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                timeout=3.0,
+            )
+            assert status == 503
+
+            status2, _headers2, body2 = await _read_response(reader, timeout=3.0)
+            assert status2 == HEADER_TIMEOUT_STATUS == 408
+            assert _code(body2) == HEADER_TIMEOUT_CODE
+            await _assert_eof(reader)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+        deadline = time.monotonic() + 2.0
+        while server.server_state.connections:
+            if time.monotonic() > deadline:  # pragma: no cover
+                break
+            await asyncio.sleep(0.02)
+        status3, _headers3, body3 = await _request(
+            port,
+            "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            timeout=3.0,
+        )
+        assert status3 == 200, (status3, body3[:200])
+        assert json.loads(body3) == {"ok": True}
+
+
+# ---------------------------------------------------------------- P2-2：请求体总截止
+
+
+def test_protocol_body_budget_matches_middleware_formula(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "max_request_body_seconds", 30.0)
+    monkeypatch.setattr(settings, "max_request_body_min_rate_bytes_per_second", 65536)
+    middleware = RequestBodyLimitMiddleware(
+        _make_test_app(),
+        max_body_bytes=12 * 1024 * 1024,
+        max_body_seconds=settings.max_request_body_seconds,
+        min_body_rate=settings.max_request_body_min_rate_bytes_per_second,
+    )
+    for declared in (None, 0, 10, 640 * 1024, 10 * 1024 * 1024):
+        assert _body_budget_seconds(declared) == middleware.body_budget(declared)
+    assert _body_budget_seconds(10 * 1024 * 1024) == 160.0
+    assert _body_budget_seconds(None) == 30.0
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize("declaration", ["content-length", "chunked"])
+async def test_protocol_body_deadline_writes_408_when_response_not_started(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any, declaration: str
+) -> None:
+    """响应未开始时 body 到点写 408 `request.body_timeout` 并关连接（慢滴不重置）。"""
+    monkeypatch.setattr(settings, "max_request_body_seconds", 0.4)
+    monkeypatch.setattr(settings, "max_request_body_min_rate_bytes_per_second", 65536)
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 30.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        drip_task: asyncio.Task[None] | None = None
+        try:
+            if declaration == "content-length":
+                writer.write(
+                    b"POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Content-Type: application/json\r\nContent-Length: 10\r\n\r\n"
+                )
+                await writer.drain()
+
+                async def drip() -> None:
+                    for _ in range(20):
+                        await asyncio.sleep(0.15)
+                        try:
+                            writer.write(b"x")
+                            await writer.drain()
+                        except (ConnectionError, RuntimeError):
+                            return
+
+                drip_task = asyncio.create_task(drip())
+            else:
+                writer.write(
+                    b"POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                )
+                await writer.drain()
+
+            started = time.monotonic()
+            status, headers, body = await _read_response(reader, timeout=3.0)
+            elapsed = time.monotonic() - started
+            assert status == BODY_TIMEOUT_STATUS == 408
+            assert _code(body) == BODY_TIMEOUT_CODE
+            assert headers.get("connection", "").lower() == "close"
+            assert 0.3 <= elapsed < 2.0, elapsed
+            await _assert_eof(reader)
+        finally:
+            if drip_task is not None:
+                drip_task.cancel()
+                try:
+                    await drip_task
+                except (asyncio.CancelledError, ConnectionError, RuntimeError):
+                    pass
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_response_complete_with_pending_body_closes_and_frees_concurrency_slot(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """响应完成但请求体没收完 → 立即关连接（不钉死、不复用），并发名额随之释放。"""
+    monkeypatch.setattr(settings, "server_limit_concurrency", 2)
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 30.0)
+    monkeypatch.setattr(settings, "max_request_body_seconds", 30.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(
+                b"GET /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n"
+            )
+            await writer.drain()
+            status, _headers, body = await _read_response(reader, timeout=3.0)
+            assert status == 200
+            assert json.loads(body) == {"ok": True}
+            await _assert_eof(reader, timeout=1.0)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+        status2, _headers2, body2 = await _request(
+            port,
+            "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            timeout=3.0,
+        )
+        assert status2 == 200, (status2, body2[:200])
+        assert json.loads(body2) == {"ok": True}
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_body_deadline_during_streaming_response_closes_without_injecting_408(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """响应在途时 body 到点：只关连接，绝不把裸 408 写进流式响应中间。"""
+    monkeypatch.setattr(settings, "max_request_body_seconds", 0.25)
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 30.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            started = time.monotonic()
+            writer.write(
+                b"GET /sse HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n"
+            )
+            await writer.drain()
+            raw = b""
+            while True:
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+                if not chunk:
+                    break
+                raw += chunk
+            elapsed = time.monotonic() - started
+            assert raw.startswith(b"HTTP/1.1 200 ")
+            assert b"HTTP/1.1 408" not in raw
+            assert b"data: first" in raw
+            assert b"data: second" not in raw
+            assert elapsed < 0.7, elapsed
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_slow_upload_within_budget_and_keepalive_reuse_after_body_complete(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """预算内慢上传照常成功（最低速率放大下限）；body 收齐即取消截止，连接可复用。"""
+    monkeypatch.setattr(settings, "max_request_body_seconds", 0.4)
+    monkeypatch.setattr(settings, "max_request_body_min_rate_bytes_per_second", 65536)
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 30.0)
+    size = 64 * 1024  # 64KiB / 64KiB/s = 1s 预算，> 下限 0.4s
+    chunk_size = 8 * 1024
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(
+                b"POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+                b"Content-Type: application/octet-stream\r\n"
+                + f"Content-Length: {size}\r\n\r\n".encode()
+            )
+            await writer.drain()
+            for _ in range(size // chunk_size):
+                await asyncio.sleep(0.09)  # 8 块共 ~0.72s：> 下限 0.4s 且 < 预算 1s
+                writer.write(b"x" * chunk_size)
+                await writer.drain()
+            status, _headers, body = await _read_response(reader, timeout=3.0)
+            assert status == 200, (status, body[:200])
+            assert json.loads(body) == {"len": size}
+
+            # 等待跨过 1s 预算：body 计时已在收齐时取消，keep-alive 连接仍可复用
+            await asyncio.sleep(0.5)
+            writer.write(
+                b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            status2, _headers2, body2 = await _read_response(reader, timeout=3.0)
+            assert status2 == 200
+            assert json.loads(body2) == {"ok": True}
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_expect_100_continue_normal_flow_ok(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """合法 `Expect: 100-continue`：先回 100 Continue，客户端再发 body → 200。"""
+    monkeypatch.setattr(settings, "max_request_body_seconds", 1.0)
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 5.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(
+                b"POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+                b"Content-Length: 5\r\nExpect: 100-continue\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            await writer.drain()
+            line = await asyncio.wait_for(reader.readline(), timeout=3.0)
+            assert line.startswith(b"HTTP/1.1 100"), line
+            blank = await asyncio.wait_for(reader.readline(), timeout=3.0)
+            assert blank in (b"\r\n", b"\n"), blank
+            writer.write(b"hello")
+            await writer.drain()
+            status, _headers, body = await _read_response(reader, timeout=3.0)
+            assert status == 200, (status, body[:200])
+            assert json.loads(body) == {"len": 5}
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_real_app_stalled_body_connection_closed_and_slot_freed(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """对抗复评脚本场景：真实 app + concurrency=2，GET /health 带未发完 body。
+
+    旧行为：连接被慢滴钉死 3s+ 且占住唯一名额（第二条连接 503）。现在响应完成
+    即关连接，名额立刻释放，第二条连接 200。
+    """
+    from app.main import app as real_app
+
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", False)
+    monkeypatch.setattr(settings, "zt_owner_key", "")
+    monkeypatch.setattr(settings, "server_limit_concurrency", 2)
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    monkeypatch.setattr(settings, "server_timeout_keep_alive_seconds", 30.0)
+    monkeypatch.setattr(settings, "max_request_body_seconds", 30.0)
+    async with _run_uvicorn(real_app, protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(
+                b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n"
+            )
+            await writer.drain()
+            status, _headers, body = await _read_response(reader, timeout=3.0)
+            assert status == 200, (status, body[:200])
+            assert json.loads(body)["ok"] is True
+            await _assert_eof(reader, timeout=1.5)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+        status2, _headers2, body2 = await _request(
+            port,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            timeout=3.0,
+        )
+        assert status2 == 200, (status2, body2[:200])
+        assert json.loads(body2)["ok"] is True
+
+
+# ---------------------------------------------------------------- 请求头大小上限
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_request_header_size_cap(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """请求头 16KiB 封顶：httptools 本层统一 431；h11 不完整事件 400 / 完整大头 431。"""
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    monkeypatch.setattr(settings, "max_request_body_seconds", 30.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        status, _headers, body = await _request(
+            port,
+            b"GET /ok HTTP/1.1\r\nHost: localhost\r\nX-Trace: "
+            + b"a" * 4096
+            + b"\r\nConnection: close\r\n\r\n",
+            timeout=3.0,
+        )
+        assert status == 200, (status, body[:200])
+        assert json.loads(body) == {"ok": True}
+
+        huge = (
+            b"GET /ok HTTP/1.1\r\nHost: localhost\r\nX-Big: "
+            + b"a" * (MAX_REQUEST_HEADER_BYTES + 1024)
+            + b"\r\n\r\n"
+        )
+        reader, writer = await _connect(port)
+        try:
+            writer.write(huge)
+            await writer.drain()
+            status2, headers2, body2 = await _read_response(reader, timeout=3.0)
+            if protocol is HeaderTimeoutH11Protocol:
+                # h11 对「不完整事件」按内置 16KiB 先报 400（uvicorn 默认处理）；
+                # 完整到达的大头由本层统一 431。两路都必须拒绝并关连接。
+                assert status2 in (400, HEADERS_TOO_LARGE_STATUS)
+            else:
+                assert status2 == HEADERS_TOO_LARGE_STATUS == 431
+                assert _code(body2) == HEADERS_TOO_LARGE_CODE
+                assert headers2.get("connection", "").lower() == "close"
+            await _assert_eof(reader)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
