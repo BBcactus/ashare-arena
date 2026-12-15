@@ -121,19 +121,12 @@ PUBLIC_OPERATIONS: set[tuple[str, str]] = {
     ("GET", "/api/v1/market/sprint-pool"),
     ("GET", "/api/v1/market/stock/{code}/profile"),
     ("GET", "/api/v1/market/zt-reasons"),
-    ("GET", "/api/v1/risk/kill-switch"),
-    ("GET", "/api/v1/risk/protection"),
-    ("GET", "/api/v1/system/schedule"),
     ("GET", "/health"),
     ("POST", "/api/v1/analysis/screen/explain"),
     ("POST", "/api/v1/analysis/screen/query"),
     ("POST", "/api/v1/auth/login"),
     ("POST", "/api/v1/channels/feishu/events"),
     ("POST", "/api/v1/pairing/exchange"),
-    ("POST", "/api/v1/system/expire-plans"),
-    ("POST", "/api/v1/system/pulse"),
-    ("POST", "/api/v1/system/schedule/run"),
-    ("POST", "/api/v1/trading/roll-t1"),
 }
 
 #: 允许在 handler 体内直调 require_* 的路由登记表（评审 P2-3 守卫）。键

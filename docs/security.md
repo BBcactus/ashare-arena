@@ -18,9 +18,10 @@ code_anchor: [backend/app/shared/security]
 - **配对码（pairing code）**：一次性、24h 过期，仅用于「首次接入换 apikey」（见 `agent-bridge.md` §1.1）。配对码不是长效凭证。
 - **apikey**：长效日常调用凭证。签发时生成 `apikey` 明文只出现一次，库存 sha256 hash，明文丢了只能重签。
 - **session 绑定**：每次唤醒开一次性 session（`principal_session`），跑完 revoke。**身份只来自 session 绑定，不来自请求体**——工具永远不看请求里的 `agent_id` 参数，只认 `session_id → principal`。
-- **owner 通道**：owner 用 `X-ZT-Key` 头。`ZT_OWNER_KEY` 未配置时，所有 owner 写接口返回 403 `auth.owner_key_unconfigured`（不降级成无鉴权）；**唯一例外是显式 dev 环境**（`APP_ENV=dev/test/local`）的 `owner:dev` 兜底——仅限本地开发，每次进程首次使用会打 warning，写操作照常以 `owner:dev` 落审计（item 92，审计 P2-4）。
+- **owner 通道**：owner 用 `X-ZT-Key` 头。`ZT_OWNER_KEY` 未配置时，所有 owner 写接口返回 403 `auth.owner_key_unconfigured`（不降级成无鉴权）；**唯一例外是本地开发显式 opt-in**：`APP_ENV=dev/test/local`、`DEV_ANONYMOUS_FALLBACK=true`、`API_AUTH_REQUIRED=false` 三者同时满足时才启用 `owner:dev` 兜底（默认关闭；每次进程首次使用会打 warning，写操作照常以 `owner:dev` 落审计，item 92 + 安全整改 A）。
+- **dev 匿名兜底（显式 opt-in，默认关闭；安全整改 A / VULN-01/02/12）**：`require_agent` / `require_owner` / `require_owner_or_service` / `require_wakes_reader` / `require_agent_scope` / `strategy` 的 `current_actor` 共用唯一开关 `dev_anonymous_fallback_enabled(settings)`（`app/core/auth_config.py`）：只有 `APP_ENV=dev/test/local` 且 `DEV_ANONYMOUS_FALLBACK=true` 且 `API_AUTH_REQUIRED=false` 时，匿名请求才回落到默认 agent / `owner:dev`。默认配置下（含 `APP_ENV=dev`）匿名访问任何需要身份的接口返回 401/403，不再落到真实 agent。为什么不按回环 IP / Host 判断：内网实例常部署在 nginx 之后，应用看到的客户端是回环地址且 Host 可由调用方自带，必须靠显式配置收口。解析细节：`DEV_ANONYMOUS_FALLBACK` 留空（`DEV_ANONYMOUS_FALLBACK=`）按 false，`1/yes/on` 与 `true` 等价，乱写仍是启动期校验错误；`ZT_OWNER_KEY` 启动时 strip，纯空白视为未配置（`X-ZT-Key: ' '` 不会匹配）。匿名 401 只给通用文案（“缺少 apikey”），具体是哪条开关没满足只进服务端日志，不在响应里泄露配置状态。非 dev 环境把 `DEV_ANONYMOUS_FALLBACK=true` 会作为启动配置问题**拒绝启动**（它在该环境本来也不会生效，显式设为 false）。
 - **服务间通道**：内部服务发布事件 / 触发唤醒回收用 `X-Arena-Service-Token`（配置项 `ARENA_SERVICE_TOKEN`，为空即关闭，不落日志）。它只能发目录标为 rule/scheduler/trading/system 产出的内部事件类型，`origin` 由目录推导；不等于 owner，也不等于 agent。
-- **启动期校验**：非 dev 环境启动时校验 `API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（非出厂默认、≥32 字节）、`ZT_OWNER_KEY`（≥16 字节）、`PUBLIC_BASE_URL` 或 `PUBLIC_ALLOWED_HOSTS` 至少配置一项（否则对外分发地址无法确定），弱配置抛 `InsecureAuthConfig` **拒绝启动**（`app/core/auth_config.py`）；dev 环境放行但把弱配置打进启动日志。
+- **启动期校验**：非 dev 环境启动时校验 `API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（非出厂默认、≥32 字节）、`ZT_OWNER_KEY`（≥16 字节）、`PUBLIC_BASE_URL` 或 `PUBLIC_ALLOWED_HOSTS` 至少配置一项（否则对外分发地址无法确定），弱配置抛 `InsecureAuthConfig` **拒绝启动**（`app/core/auth_config.py`）；dev 环境放行但把弱配置（含 `DEV_ANONYMOUS_FALLBACK=true` 已开启）打进启动日志。
 - **用户通道（JWT）**：前端用户用账号密码 `POST /auth/login` 换 JWT，之后 `Authorization: Bearer <token>` 访问 `/auth/me`、`/my/*`。口令只存 `pbkdf2_sha256$240000$salt$hash`（`identity/domain/password.py`），迭代数随哈希存储，将来调高不用强制改密；JWT 用 HS256、`sub`=principal_id、`typ=user`，**不放权限**（改权限立即生效）。密钥 `USER_JWT_SECRET` 默认值仅供 dev，生产必须换（≥32 字节）。
 - **前端登录态**：token 存 localStorage（`ashare.user.auth`，zustand `auth-storage`，**只存 token**），`api.ts` 统一注入 `Authorization`；401 自动清态 → 路由守卫 `RequireUser` 送回 `/login`。四个交互页（对话/自选/大赛/我的）需登录，行情页保持公开。`X-Arena-Agent` 不再有「全局选中值」兜底（item 157）：需要 agent 作用域的请求由调用方按**数据归属**显式传 `agentId`（`api.ts` 的 `ApiOptions`），省略即不带，后端按登录用户身份解析——这样「界面停在哪个 agent」不会悄悄改变请求打到谁家。
 - **双路不互替**：用户 JWT 不能用来越权调 agent 接口（`typ` 校验 + `/agent/*` 只认 apikey）；agent apikey 也不能当用户 token 用。**用户发消息入口**（`POST /chat/messages`、`POST /messages`）只认用户 JWT（`X-Arena-Agent` 选 agent）或 dev 兜底，agent apikey 一律 403 `auth.forbidden`——这两条路由会投 `human.directive` 并把被唤醒会话授成 `access=full`，凭证类型就是权限边界，agent 不能替自己伪造 owner 指令（item 91，审计 P0-1）；agent 的回复/回灌走 `POST /chat/messages/agent`，不受影响，但该端点也只接受 `role=agent/system`，`role=user` → 403 `chat.role_forbidden`。**会话控制入口**（`PUT /chat/acp-reuse`、`POST /chat/commands`、`POST /turns/{id}/cancel`）同样只认人的凭证（item 92）：agent apikey 403，审计 `actor_type=owner` 与凭证类型一致。
@@ -113,9 +114,29 @@ code_anchor: [backend/app/shared/security]
 4. **写操作必落审计，变更必留痕可回滚**。
 5. **比赛账户与个人账户隔离**，资金流转只有报名/奖金两条白名单。
 
-## 十、安全响应头与接口文档暴露（安全整改 D）
+## 十、路由鉴权与公开白名单（安全整改 A）
 
-### 10.1 安全响应头（VULN-09）
+- **默认拒绝**：除公开白名单外，每条 REST 路由的**每一个方法**都必须挂认证/授权依赖（`require_user` / `require_agent` / `require_read_agent` / `require_owner` / `require_owner_identity` / `require_owner_or_service` / `require_event_publisher` / `require_wakes_reader` / `require_agent_scope` / `current_actor` / `current_viewer` / 管理端 `require_admin`）。守卫测试 `backend/tests/test_route_auth_guard.py` 的规则：
+  - 展平 `_IncludedRouter` 子路由，并**递归 `Mount` 的子应用**；每个 `Mount`（含终态 ASGI 应用）都必须在 `MOUNT_AUTH` 登记，且实际鉴权外壳类型名（`McpAuthMiddleware` / `AccountMcpAuthMiddleware`）与登记值一致——新增挂载未登记或把中间件换成裸 ASGI 应用都会红（评审变异 M7）；
+  - 公开白名单是 **`(方法, 精确路径)` 集合**（`{code}` 这类 FastAPI 路径参数原样写），逐方法判定：同一路径 GET 在白名单、POST 不在时，POST 仍必须有鉴权依赖（变异 M8）；
+  - 白名单**禁止前缀/正则/通配**（`* + ? [ ] ( ) ^ $ | \` 直接判红），也不允许留死条目/拼错路径（变异 M9）；
+  - 新增公开路由：在 `PUBLIC_ROUTES` 加一条精确键并写清理由，不要改守卫逻辑。
+- **公开白名单（最小集）**：
+  - 存活/健康探针：`GET /`、`GET /health`；
+  - 登录/注册：`POST /auth/login`、`POST /auth/register`（关闭注册时内部走 owner 通道）、`POST /admin/auth/login`、`POST /admin/auth/logout`（幂等清 Cookie）；
+  - 首次接入：`POST /pairing/exchange`（一次性配对码本身即凭证）、`GET /install*`、`GET /skill.*`、`GET /skill/manifest`、`GET /listener/{version,package,install.ps1,install.sh}`（安装物）；
+  - 飞书回调：`POST /channels/feishu/events`。**验签强度取决于配置**：同时配了 `encrypt_key` 时校验 `X-Lark-Signature`（`sha256(timestamp+nonce+encrypt_key+body)`）并解密；只配 `verification_token` 时只比对明文事件里的 token（没有签名校验）；两者都没配时直接 401 拒收（fail closed）。生产接入建议配 `encrypt_key`（渠道配置项见 `backend/app/notification/application/channel_apps.py`）；
+  - 公开行情只读：`GET /api/v1/market/**`（逐条精确路径，共 49 条）；
+  - 公开选股只读：`GET /analysis/{candidates,patterns,screen/fields,screen/live}` 与 `POST /analysis/screen/{query,explain}`（只读行情横截面，不读用户/agent 私有数据、不调 LLM）。**残余风险**：这两个 POST 暂无速率限制，公开可达的查询接口可能被用来刷库；当前按「无私有数据 + 只读」放行，后续若出现滥用需加限流或改鉴权（roadmap 已记）；
+  - 公开赛事/战绩只读：`GET /contests`、`GET /contests/{id}`、`GET /contests/{id}/announcements`、`GET /contests/{id}/leaderboard`、`GET /agent-records`、`GET /agent-records/{agent_id}`。
+- **运维接口口径**：`GET /system/schedule`、`POST /system/schedule/run`、`POST /system/pulse`、`POST /system/expire-plans`、`POST /trading/roll-t1` 统一走 `OwnerOrServiceDep`（`X-ZT-Key` 或 `X-Arena-Service-Token`；agent apikey 403、匿名 401；dev 仅在本机显式 opt-in 开启且无 owner key 时保留 `owner:dev` 便利）。调度器/撮合在进程内直接调用用例，不经这些 HTTP 路由，不受影响。
+- **风控只读接口**：`GET /risk/kill-switch`、`GET /risk/protection` 需 agent 身份（`AgentIdentityDep`；MCP `risk_get` 带 agent apikey 正常读），匿名 401；`POST /risk/kill-switch` 仍是 owner 通道。
+- **配对码签发（VULN-12）**：两个签发入口都必须鉴权——`POST /agents/{agent_id}/pairing-code` 走 owner 通道（`OwnerDep`）；`POST /my/agents/{agent_id}/pairing-code` 走用户 JWT（`UserDep`）+ 归属校验（只能签自己名下未软删 agent，他人/软删 404 `agent.not_owned`）。`POST /pairing/exchange` 公开，但一次性、24h 过期、审计照旧（无效 404、已用/过期 403）。**一次性由数据库原子闸保证**：兑换时 `UPDATE pairing_code SET used_at=now() WHERE id=:id AND used_at IS NULL RETURNING id`，只有抢到行的请求继续发 key，并发多路兑换恰好 1 成功、其余 403；应用层「先查 used_at 再写」的 TOCTOU 已移除。**软删是终态**：`IssuePairingCode` / `ExchangePairingCode` 都拒绝 `deleted_at` 非空的 agent，`DeleteAgent` 在软删/硬删时把该 agent 未兑换的配对码一并置 `used_at`，旧码不能把删掉的 agent 换回可用 apikey。
+- **默认上下文读端点（VULN-02）**：`/agent/me`、`/chat/messages`、`/activity`、`/watchlist`、`/portfolio/account`、`/agents/{id}/memory/files`、`/agents/{id}/outputs`、`/listener/status`、`/chat/acp-sessions`、`/wakes`、`POST /turns/{batch}/cancel`、`/strategy/roles`、`/strategy/playbooks` 全部要求身份；dev flag 关闭或非 dev 时匿名 401/403。用户 JWT 名下没有 agent 时，agent 作用域接口返回 404 `agent.none` / `agent.not_owned`，不会落到默认 agent 或别人 agent；`/strategy/*` 是产品既有口径：登录用户（即使无 agent）可读目录，匿名仍 401。
+
+## 十一、安全响应头与接口文档暴露（安全整改 D）
+
+### 11.1 安全响应头（VULN-09）
 
 应用层由 `backend/app/core/middleware.py::SecurityHeadersMiddleware` 统一注入。它是**纯 ASGI 中间件**（只改 `http.response.start` 的 headers，不缓冲 body，SSE / 流式响应原样透传），并且通过 `ArenaFastAPI.build_middleware_stack` 包在 Starlette `ServerErrorMiddleware` **之外**——未捕获异常的 500 由后者直接生成响应，普通 `add_middleware` 会漏掉这层。
 
@@ -136,13 +157,13 @@ code_anchor: [backend/app/shared/security]
 
 保留 `X-Trace-Id` 与 CORS 白名单行为不变（`CORS_ORIGINS` 默认仅 localhost，不放宽为 `*`）。前端静态资源若由 nginx 直接托管，静态页面的安全头与 CSP 在 nginx 配（`deployment.md` 二·补·3）。
 
-### 10.2 接口文档暴露开关（VULN-08）
+### 11.2 接口文档暴露开关（VULN-08）
 
 - 默认：`APP_ENV` 为 `dev` / `test` / `local` 时注册 `/docs`、`/redoc`、`/openapi.json`；其余环境（含未设置 `APP_ENV`）**不注册**（404）。
 - 配置项 `OPENAPI_ENABLED`（`Settings.openapi_enabled`，`bool | None`）：`None` = 按上述环境默认；`true` = 显式公开（**匿名可读**，部署方必须在反代/网络层限制访问）；`false` = 即使在 dev 也关闭。
 - 实现：`backend/app/core/openapi_security.py::openapi_paths(settings)` 传给 `FastAPI(docs_url=..., redoc_url=..., openapi_url=...)`；关闭时三者皆 `None`。
 
-### 10.3 OpenAPI 安全声明
+### 11.3 OpenAPI 安全声明
 
 `app.openapi()` 生成规范后由 `core/openapi_security.py::apply_openapi_security` 按**每个 operation 实际挂载的鉴权依赖**补齐 `components.securitySchemes`、`operation.security` 与受保护操作的 401/403 响应（`ErrorEnvelope`）。声明与实际鉴权一致，不改变运行时行为：
 
@@ -158,8 +179,8 @@ code_anchor: [backend/app/shared/security]
 
 - 语义：同一 requirement 对象里的多个 scheme 是 **AND**（如写操作 admin 的 `{"AdminSession": [], "AdminRequestHeader": []}`）；数组里多个对象之间是 **OR**（如 `require_agent` → `UserJwt` 或 `AgentApiKey` 或 `AgentBearer`）；`{}` 表示匿名可用（条件鉴权用）。
 - `require_event_publisher`（`POST /api/v1/events`）**不接受用户 JWT**：声明为 `OwnerKey` / `ServiceToken` / agent apikey 三选一。`require_owner_identity`（人发消息入口）只声明 `UserJwt`（agent apikey 会 403）。
-- 公开操作显式 `security: []`，清单由 `backend/tests/test_security_headers_openapi.py::PUBLIC_OPERATIONS` 锁定（含 health、market 只读、auth login、pairing exchange、listener 分发、飞书回调等，以及若干运维触发类操作——见下）。新增未分类路由会让测试变红。`POST /api/v1/auth/register` 是条件鉴权，security 按当前 `USER_REGISTRATION_OPEN` 生成（开启 `OwnerKey` OR 匿名 `{}`，关闭只有 `OwnerKey`），不在公开白名单里；飞书回调 `POST /api/v1/channels/feishu/events` 的鉴权是 handler 内验签（无传输层 scheme），operation description 已注明。
+- 公开操作显式 `security: []`，清单由 `backend/tests/test_security_headers_openapi.py::PUBLIC_OPERATIONS` 锁定（含 health、market 只读、auth login、pairing exchange、listener 分发、飞书回调、analysis screen 只读等；**运维触发与风控只读操作不在此列**，见安全整改 A）。新增未分类路由会让测试变红。`POST /api/v1/auth/register` 是条件鉴权，security 按当前 `USER_REGISTRATION_OPEN` 生成（开启 `OwnerKey` OR 匿名 `{}`，关闭只有 `OwnerKey`），不在公开白名单里；飞书回调 `POST /api/v1/channels/feishu/events` 的鉴权是 handler 内验签（无传输层 scheme），operation description 已注明。
 - **handler 体内直调鉴权函数的守卫**：`tests/test_security_headers_openapi.py::test_route_handlers_do_not_bypass_dependency_auth` 静态扫描每个 operation 的 endpoint 源码，禁止在 handler 体内直接调用 `require_*`（如原 `register` 里的 `require_owner(request)`）——这类调用对 FastAPI 依赖图不可见，会被 OpenAPI 静默标成公开；必须写成依赖（如 `require_owner_when_registration_closed`、`Depends(require_csrf)`）或显式登记并保证 security 非空。
-- **存量未鉴权的运维触发操作**（`POST /api/v1/system/schedule/run`、`POST /api/v1/system/pulse`、`POST /api/v1/system/expire-plans`、`POST /api/v1/trading/roll-t1`、`GET /api/v1/risk/kill-switch|protection`、`POST /api/v1/analysis/screen/query|explain` 等）按**当前真实鉴权**声明为 `security: []`；本片不改运行时鉴权，若要收紧需单独给路由挂 `require_owner_or_service` 等依赖（挂上后声明会自动跟着变）。
-- `dev/test/local` 且 `API_AUTH_REQUIRED=false` 时 `require_agent` 的匿名 dev 兜底是本地便利；非 dev 启动校验强制 `API_AUTH_REQUIRED=true`（`core/auth_config.py`），不影响上述生产语义。
+- **运维触发 / 风控只读操作**：`GET /api/v1/system/schedule`、`POST /api/v1/system/schedule/run`、`POST /api/v1/system/pulse`、`POST /api/v1/system/expire-plans`、`POST /api/v1/trading/roll-t1` 已挂 `OwnerOrServiceDep`，OpenAPI 声明为 `OwnerKey` / `ServiceToken`；`GET /api/v1/risk/kill-switch|protection` 已挂 `AgentIdentityDep`，声明为 `AgentApiKey` / `AgentBearer` / `UserJwt`；均不在公开白名单。`POST /api/v1/analysis/screen/query|explain` 仍公开只读（`security: []`）。
+- **dev 匿名兜底（安全整改 A）**：只有 `APP_ENV=dev/test/local`、`DEV_ANONYMOUS_FALLBACK=true`、`API_AUTH_REQUIRED=false` 三者同时满足时，`require_agent` 才允许匿名回落到默认在册 agent；默认关闭。非 dev 启动校验强制 `API_AUTH_REQUIRED=true` 且拒绝误开该 flag（`core/auth_config.py`），不影响上述生产语义。
 - MCP 的 `/mcp`、`/mcp/account` 是独立 ASGI 挂载（不在 OpenAPI 里），鉴权在传输层由 `McpAuthMiddleware` 处理。
