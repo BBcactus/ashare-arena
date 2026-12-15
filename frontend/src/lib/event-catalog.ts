@@ -115,6 +115,14 @@ export function eventTypeDescription(type: string): string {
   return EVENT_TYPES.find((item) => item.type === type)?.description ?? "";
 }
 
+/**
+ * 事件类型下拉的检索关键词：中文名、说明、分组和原始 type 都能搜到。
+ * 选中后仍传 `option.type`，中文只用于检索，不改变枚举过滤语义。
+ */
+export function eventTypeSearchKeywords(option: EventTypeOption): string[] {
+  return [option.label, option.description, option.type, option.group];
+}
+
 export function eventTypeGroup(type: string): string {
   if (type === "*") return "全部事件";
   const prefix = type.split(".")[0] ?? "";

@@ -171,7 +171,11 @@ export function ContestDetailPage({
       {selectedId === null ? (
         <EmptyState message="无效的赛事编号" />
       ) : contestQuery.isLoading ? (
-        <Skeleton className="h-64 w-full" />
+        <div className="space-y-4" aria-hidden="true">
+          <Skeleton className="h-6 w-32" />
+          <Skeleton className="h-32 w-full" />
+          <Skeleton className="h-48 w-full" />
+        </div>
       ) : contestQuery.error ? (
         <ErrorState
           message={contestQuery.error.message}
@@ -213,7 +217,12 @@ export function ContestDetailPage({
             </>
           ) : null}
           {leaderboardOnly && board.isLoading ? (
-            <Skeleton className="h-64 w-full" />
+            <div className="space-y-2" aria-hidden="true">
+              <Skeleton className="h-6 w-28" />
+              {Array.from({ length: 6 }, (_, index) => (
+                <Skeleton key={index} className="h-11 w-full" />
+              ))}
+            </div>
           ) : leaderboardOnly && board.error ? (
             <ErrorState
               message={board.error.message}

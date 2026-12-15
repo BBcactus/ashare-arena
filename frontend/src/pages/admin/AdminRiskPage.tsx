@@ -2,6 +2,8 @@ import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, Loader2, XCircle } from "lucide-react";
+import { toast } from "sonner";
+import { adminErrorMessage } from "@/lib/admin-errors";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -142,28 +144,38 @@ export function AdminRiskPage() {
 
   const toggle = useMutation({
     mutationFn: (enabled: boolean) => setAdminKillSwitch(enabled, reason.trim()),
-    onSuccess: () => {
+    onSuccess: (_data, enabled) => {
       setSwitchOpen(false);
       setReason("");
+      toast.success(
+        enabled
+          ? "已置位全局熔断：所有新委托会被拒绝，撤单照常"
+          : "已解除全局熔断：新委托恢复；已熔断的角色仍需单独解除"
+      );
       void refresh();
     },
   });
   const clear = useMutation({
     mutationFn: ({ id, note }: { id: number; note: string }) =>
       clearAdminRiskBreaker(id, note),
-    onSuccess: () => {
+    onSuccess: (_data, { id }) => {
       setClearing(null);
       setReason("");
+      toast.success(`已解除熔断 #${id}：该角色当日可以再买入`);
       void refresh();
     },
   });
-  const selfCheck = useMutation({ mutationFn: runAdminRiskChecks });
+  const selfCheck = useMutation({
+    mutationFn: runAdminRiskChecks,
+    onSuccess: (report) => toast.success(`自检完成：${checkSummary(report)}`),
+  });
 
   const entries = config.data?.items ?? [];
   const dirtyQuota = QUOTA_FIELDS.filter((field) => quota[field.key] !== undefined);
 
   const saveQuota = useMutation({
     mutationFn: async () => {
+      let count = 0;
       for (const field of dirtyQuota) {
         const raw = quota[field.key]?.trim() ?? "";
         const number = Number(raw);
@@ -177,10 +189,13 @@ export function AdminRiskPage() {
           old_value: entry ? entry.value : null,
           scope: "global",
         });
+        count += 1;
       }
+      return count;
     },
-    onSuccess: () => {
+    onSuccess: (count) => {
       setQuota({});
+      toast.success(`已保存 ${count} 项默认限额，新建角色时按新值生效`);
       void queryClient.invalidateQueries({ queryKey: ["admin", "config"] });
     },
   });
@@ -257,7 +272,7 @@ export function AdminRiskPage() {
           ) : status.isError ? (
             <div className="p-4">
               <ErrorState
-                message={(status.error as Error).message}
+                message={adminErrorMessage(status.error)}
                 onRetry={() => void status.refetch()}
               />
             </div>
@@ -352,7 +367,7 @@ export function AdminRiskPage() {
           ) : config.isError ? (
             <ErrorState
               inline
-              message={(config.error as Error).message}
+              message={adminErrorMessage(config.error)}
               onRetry={() => void config.refetch()}
             />
           ) : (
@@ -399,7 +414,7 @@ export function AdminRiskPage() {
             </p>
             {saveQuota.isError ? (
               <p role="alert" className="text-xs text-destructive">
-                {(saveQuota.error as Error).message}
+                {`保存失败：${adminErrorMessage(saveQuota.error)}`}
               </p>
             ) : null}
           </div>
@@ -423,7 +438,7 @@ export function AdminRiskPage() {
         <CardContent className="space-y-2">
           {selfCheck.isError ? (
             <p role="alert" className="text-sm text-destructive">
-              {(selfCheck.error as Error).message}
+              {`自检失败：${adminErrorMessage(selfCheck.error)}`}
             </p>
           ) : null}
           {selfCheck.data ? (
@@ -493,7 +508,7 @@ export function AdminRiskPage() {
           </div>
           {toggle.isError ? (
             <p role="alert" className="text-xs text-destructive">
-              {(toggle.error as Error).message}
+              {`操作失败：${adminErrorMessage(toggle.error)}`}
             </p>
           ) : null}
           <DialogFooter>
@@ -536,7 +551,7 @@ export function AdminRiskPage() {
           </div>
           {clear.isError ? (
             <p role="alert" className="text-xs text-destructive">
-              {(clear.error as Error).message}
+              {`解除失败：${adminErrorMessage(clear.error)}`}
             </p>
           ) : null}
           <DialogFooter>

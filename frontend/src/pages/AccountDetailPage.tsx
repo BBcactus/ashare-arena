@@ -34,7 +34,6 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAccountDetail, useRenameAccount } from "@/lib/account-queries";
 import { accountTradeScope } from "@/lib/account-scope";
 import { changeClass, formatAmount, formatSignedAmount } from "@/lib/format";
@@ -160,8 +159,7 @@ export function AccountDetailPage() {
   }
 
   return (
-    <TooltipProvider delayDuration={200}>
-      <div className="space-y-4">
+    <div className="space-y-4">
         <PageHeader
           title={
             <span className="flex flex-wrap items-center gap-2">
@@ -499,6 +497,5 @@ export function AccountDetailPage() {
           </CardContent>
         </Card>
       </div>
-    </TooltipProvider>
   );
 }

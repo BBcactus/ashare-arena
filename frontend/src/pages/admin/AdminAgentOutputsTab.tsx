@@ -1,3 +1,4 @@
+import { adminErrorMessage } from "@/lib/admin-errors";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronLeft, Download } from "lucide-react";
@@ -69,7 +70,7 @@ function OutputDetail({ agentId, slug, onBack }: {
         <TableSkeleton rows={6} />
       ) : query.isError ? (
         <ErrorState
-          message={(query.error as Error).message}
+          message={adminErrorMessage(query.error)}
           onRetry={() => void query.refetch()}
         />
       ) : output ? (
@@ -190,7 +191,7 @@ export function AdminAgentOutputsTab({ agentId }: { agentId: string }) {
           <TableSkeleton rows={5} />
         ) : query.isError ? (
           <ErrorState
-            message={(query.error as Error).message}
+            message={adminErrorMessage(query.error)}
             onRetry={() => void query.refetch()}
           />
         ) : !fact?.items.length ? (
