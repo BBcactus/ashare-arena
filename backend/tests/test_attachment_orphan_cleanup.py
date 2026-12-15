@@ -185,3 +185,51 @@ async def test_cleanup_rechecks_references_after_locking(tmp_path) -> None:
     assert store.exists(item["storage_key"]) is True
     assert result.fact["would_delete"] == 1
     assert result.fact["deleted"] == 0  # 复查命中 → 没删
+
+
+async def test_large_orphan_backlog_is_cleaned_in_batches() -> None:
+    """积压远超单事务锁上限时按批取锁/删除/提交（评审 P2-3：15k 把锁会 out of shared memory）。"""
+    from app.agent.domain.attachment_cleanup import StoredAttachmentFile
+
+    total = 450
+    old = datetime.now(UTC) - timedelta(hours=48)
+
+    class BulkStore:
+        def __init__(self) -> None:
+            self.files = [
+                StoredAttachmentFile(storage_key=f"7/{i:032x}.png", modified_at=old)
+                for i in range(total)
+            ]
+            self.removed: list[str] = []
+
+        def iter_files(self) -> list[StoredAttachmentFile]:
+            return list(self.files)
+
+        def remove(self, storage_key: str) -> bool:
+            self.removed.append(storage_key)
+            return True
+
+    class CountingRepo(FakeRepo):
+        def __init__(self) -> None:
+            super().__init__(set())
+            self.lock_batches: list[int] = []
+            self.commits = 0
+
+        async def lock_storage_keys(self, keys: list[str]) -> None:
+            self.lock_batches.append(len(keys))
+            await super().lock_storage_keys(keys)
+
+        async def commit(self) -> None:
+            self.commits += 1
+
+    store = BulkStore()
+    repo = CountingRepo()
+    result = await PurgeOrphanAttachments(
+        store, repo, retention_hours=24, dry_run=False, batch_size=200
+    ).execute(now=datetime.now(UTC))
+
+    assert repo.lock_batches == [200, 200, 50]  # 3 批，不一次锁 450 把
+    assert len(store.removed) == total
+    assert repo.commits >= 3  # 每批都提交，释放 advisory lock
+    assert result.fact["batches"] == 3
+    assert result.fact["deleted"] == total

@@ -50,9 +50,12 @@ class OrphanCleanupReport:
     retention_hours: int
     cutoff: datetime
     dry_run: bool
+    batch_size: int = 200
     scanned: int = 0
     expired: int = 0
     would_delete: int = 0
+    skipped_referenced: int = 0
+    batches: int = 0
     deleted: int = 0
 
     def as_fact(self) -> dict[str, Any]:
@@ -60,8 +63,11 @@ class OrphanCleanupReport:
             "retention_hours": self.retention_hours,
             "cutoff": self.cutoff.isoformat(),
             "dry_run": self.dry_run,
+            "batch_size": self.batch_size,
             "scanned": self.scanned,
             "expired": self.expired,
             "would_delete": self.would_delete,
+            "skipped_referenced": self.skipped_referenced,
+            "batches": self.batches,
             "deleted": self.deleted,
         }

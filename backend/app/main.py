@@ -727,6 +727,7 @@ async def lifespan(app: FastAPI):
                     SqlAttachmentCleanupRepository(session),
                     retention_hours=settings.attachment_orphan_retention_hours,
                     dry_run=settings.attachment_orphan_cleanup_dry_run,
+                    batch_size=settings.attachment_orphan_cleanup_batch_size,
                 ).execute()
             ).to_dict()
 
@@ -1255,6 +1256,7 @@ app.add_middleware(
     max_body_bytes=settings.max_request_body_bytes,
     max_body_frames=settings.max_request_body_frames,
     max_body_seconds=settings.max_request_body_seconds,
+    min_body_rate=settings.max_request_body_min_rate_bytes_per_second,
 )
 app.add_middleware(
     CORSMiddleware,

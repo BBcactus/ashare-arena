@@ -112,15 +112,23 @@ class Settings(BaseSettings):
     # 1024²，`12m` 恰好等于 12MiB，会让应用层的 JSON 413 被边缘 HTML 413 遮蔽；
     # 部署样例用 `13m`，见 docs/deployment.md。
     max_request_body_bytes: int = 12 * 1024 * 1024
-    # 单请求体读取的成本上限（与字节上限同时生效）：帧数上限封住「1 字节 chunked
-    # 持续帧」的 CPU 放大；墙钟预算封住 slow-drip（读 body 超过 N 秒 → 408 断流）。
-    max_request_body_frames: int = 1000
+    # 单请求体读取的成本上限（与字节上限同时生效）：
+    # - `Transfer-Encoding: chunked` 直接 411（协议层拒绝，否则不读 body 的路由绕得过
+    #   帧数闸门；浏览器/SDK 上传都带 Content-Length）；
+    # - 帧数上限留空 = 按字节上限推导 `max(4096, bytes // 1024)`（默认 12288，只拦
+    #   病理级小帧，8KiB 分块的 10MiB 上传 1280 帧不会被误杀）；0 = 关闭帧闸门；
+    # - 墙钟预算是下限，声明长度时按 `max(下限, 字节 / 最低速率)` 放大：
+    #   默认 64KiB/s → 10MiB 约 160s，慢网不会被 30s 误杀；slow-drip 超时 408。
+    max_request_body_frames: int | None = None
     max_request_body_seconds: float = 30.0
-    # 孤儿附件清理：上传后超过 N 小时仍未挂到消息上的落盘文件。
+    max_request_body_min_rate_bytes_per_second: int = 65536
+    # 孤儿附件清理：上传后超过 N 小时仍未挂到消息的落盘文件。
     # `ATTACHMENT_ORPHAN_CLEANUP_DRY_RUN` 默认 true：只统计并写审计，不删文件；
     # 首次部署把计数交给 owner 看过再关（与 agent 上下文清理同一口径）。
+    # 单批条数：每批取锁/复查/删除/提交，避免一次锁上万个 key 把共享内存打爆。
     attachment_orphan_retention_hours: int = 24
     attachment_orphan_cleanup_dry_run: bool = True
+    attachment_orphan_cleanup_batch_size: int = 200
     # agent 产出的大正文（>256KB；`{output_dir}/{agent_id}/{output_id}/content.md`）
     output_dir: str = "data/outputs"
     http_timeout: float = 10.0

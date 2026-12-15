@@ -134,21 +134,58 @@ async def test_oversize_content_length_is_413_without_reading_body() -> None:
     assert _code(body) == "request.body_too_large"
 
 
-async def test_chunked_oversize_counts_received_bytes_and_stops() -> None:
-    """无 Content-Length 的分块请求：按实际收到字节计数，超限立即断。"""
-    chunks = [b"x" * MIB for _ in range(20)]  # 20MiB > 12MiB，且分 20 次到
+async def test_chunked_request_rejected_without_reading_body() -> None:
+    """chunked 传输直接 411：不读 body 的路由（GET /）也不能被 1 字节帧打满单核。
+
+    评审 P1：帧/墙钟闸门原先只在读 body 时生效，`GET /` 这类路由完全不计数，
+    8s 可烧 7.8 CPU 秒。修复后中间件凭 `Transfer-Encoding: chunked` 头直接拒绝，
+    连路由都不进、一个帧都不读。
+    """
+    chunks = [b"x"] * 50  # 代表客户端持续发 1 字节帧；实际一个都不该被消费
     status, body, consumed = await _call_asgi(
         _app(),
-        method="POST",
-        path="/api/v1/rooms/1/messages",
-        headers={"host": "test", "content-type": "application/json", "transfer-encoding": "chunked"},
+        method="GET",
+        path="/",
+        headers={"host": "test", "transfer-encoding": "chunked"},
         chunks=chunks,
+    )
+
+    assert status == 411
+    assert _code(body) == "request.chunked_not_allowed"
+    assert consumed == []  # 没读 body → CPU 成本有界
+
+
+async def test_streaming_body_over_byte_limit_stops_reads() -> None:
+    """无长度帧（close-delimited）时仍按实收字节封顶：越限后不再拉。"""
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    consumed: list[int] = []
+    pending = [b"x" * MIB for _ in range(20)]  # 20MiB > 12MiB
+
+    async def receive() -> dict:
+        if pending:
+            chunk = pending.pop(0)
+            consumed.append(len(chunk))
+            return {"type": "http.request", "body": chunk, "more_body": bool(pending)}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def reader_app(scope, receive, send) -> None:
+        while True:
+            message = await receive()
+            if message["type"] != "http.request" or not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    wrapped = RequestBodyLimitMiddleware(reader_app, max_body_bytes=LIMIT)
+    status, body = await _collect(
+        wrapped, _scope("POST", "/api/v1/rooms/1/messages", {"host": "test"}), receive
     )
 
     assert status == 413
     assert _code(body) == "request.body_too_large"
     assert sum(consumed) <= LIMIT + MIB  # 越过上限的那一块之后不再继续拉
-    assert len(consumed) < len(chunks)
+    assert len(consumed) < 20
 
 
 async def test_anonymous_multipart_gets_401_before_any_parse(monkeypatch) -> None:
@@ -259,29 +296,96 @@ async def test_single_file_part_still_uploads(monkeypatch, tmp_path) -> None:
     assert item["size_bytes"] == 7
     assert AttachmentStore(root=tmp_path).exists(item["storage_key"])
 
-#: 与 `Settings.max_request_body_frames` 默认值一致。
-FRAME_LIMIT = 1000
+#: 帧上限默认由字节上限推导：max(4096, 12MiB // 1024) = 12288。
+FRAME_LIMIT = max(4096, LIMIT // 1024)
 
 
-async def test_one_byte_chunked_frames_are_capped() -> None:
-    """1 字节 chunked 持续帧（总字节很小）不能靠帧数把单核打满。
-
-    复现评审 P1：8 秒 1 字节帧烧 7.64 CPU 秒，而字节上限永远不触发。修复后按
-    `http.request` 帧数封顶——只消费到上限 + 1 帧就 413 断流，CPU 成本有界。
-    """
-    chunks = [b"x"] * (FRAME_LIMIT + 50)  # 1050 个 1 字节帧，总字节 1050
+async def test_one_byte_frames_are_capped_by_derived_limit() -> None:
+    """1 字节帧不能靠帧数把单核打满；上限按字节上限推导（12288 帧）。"""
+    chunks = [b"x"] * (FRAME_LIMIT + 50)  # 总字节仍然很小
     status, body, consumed = await _call_asgi(
         _app(),
         method="POST",
         path="/api/v1/rooms/1/messages",
-        headers={"host": "test", "content-type": "application/json"},
+        headers={
+            "host": "test",
+            "content-type": "application/json",
+            # 帧数闸门而不是字节闸门：声明长度很小，实际每帧 1 字节
+            "content-length": str(len(chunks)),
+        },
         chunks=chunks,
     )
 
     assert status == 413
     assert _code(body) == "request.body_too_many_frames"
-    assert len(consumed) <= FRAME_LIMIT + 1  # 到上限立即断，不把整条连接读完
-    assert sum(consumed) <= FRAME_LIMIT + 1  # 字节始终很小 → 咬的是帧数闸门
+    assert len(consumed) == FRAME_LIMIT + 1  # 到派生上限立即断
+    assert sum(consumed) <= FRAME_LIMIT + 1  # 咬的是帧数闸门
+
+
+async def test_8kib_chunks_10mib_not_frame_rejected() -> None:
+    """正常慢网/8KiB 分块的 10MiB 上传不能被帧上限误杀（评审 P2-1）。"""
+    chunk_size = 8 * 1024
+    chunks = [b"x" * chunk_size] * (10 * MIB // chunk_size)  # 1280 帧
+    status, body, consumed = await _call_asgi(
+        _app(),
+        method="POST",
+        path="/api/v1/rooms/1/messages",
+        headers={
+            "host": "test",
+            "content-type": "application/json",
+            "content-length": str(10 * MIB),
+        },
+        chunks=chunks,
+    )
+
+    assert len(consumed) == len(chunks)  # 没在中途被帧闸门打断
+    assert status in (400, 401, 422)  # 读完 body 后按业务/鉴权拒绝
+    assert _code(body) != "request.body_too_many_frames"
+
+
+async def test_budget_scales_with_declared_length() -> None:
+    """墙钟预算是「最低速率」：声明 10MiB 给 ~160s，慢网也不会被 30s 误杀。"""
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    receives: list[int] = []
+
+    async def reader_app(scope, receive, send) -> None:
+        while True:
+            message = await receive()
+            if message["type"] != "http.request" or not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def slow_receive() -> dict:
+        receives.append(1)
+        if len(receives) == 1:
+            await asyncio.sleep(0.2)  # 比 floor 0.05s 慢，但远低于 64KiB/s 的下限速率预算
+            return {"type": "http.request", "body": b"x", "more_body": True}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    wrapped = RequestBodyLimitMiddleware(
+        reader_app,
+        max_body_bytes=LIMIT,
+        max_body_frames=FRAME_LIMIT,
+        max_body_seconds=0.05,
+        min_body_rate=64 * 1024,
+    )
+    status, _ = await asyncio.wait_for(
+        _collect(
+            wrapped,
+            _scope(
+                "POST",
+                "/api/v1/rooms/1/messages",
+                {"host": "test", "content-length": str(10 * MIB)},
+            ),
+            slow_receive,
+        ),
+        timeout=5,
+    )
+
+    assert status == 200  # 预算 = max(0.05, 10MiB / 64KiB) ≈ 160s
+    assert len(receives) == 2
 
 
 async def test_slow_drip_body_hits_wall_clock_budget() -> None:
