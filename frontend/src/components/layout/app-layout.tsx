@@ -55,12 +55,12 @@ interface NavLinksProps {
   onNavigate?: () => void;
 }
 
-function NavLinks({ pathname, collapsed = false, onNavigate }: NavLinksProps) {
+export function NavLinks({ pathname, collapsed = false, onNavigate }: NavLinksProps) {
   const isActive = (to: string) =>
     pathname === to || pathname.startsWith(`${to}/`);
 
   return (
-    <nav className="flex flex-col gap-1">
+    <nav aria-label="主导航" className="flex flex-col gap-1">
       {NAV_ITEMS.map(({ to, label, icon: Icon }) => {
         const active = isActive(to);
         return (
@@ -74,8 +74,13 @@ function NavLinks({ pathname, collapsed = false, onNavigate }: NavLinksProps) {
             )}
             title={collapsed ? label : undefined}
           >
-            <Link to={to} onClick={onNavigate}>
-              <Icon />
+            <Link
+              to={to}
+              onClick={onNavigate}
+              aria-current={active ? "page" : undefined}
+              aria-label={collapsed ? label : undefined}
+            >
+              <Icon aria-hidden="true" />
               {!collapsed && <span className="truncate">{label}</span>}
             </Link>
           </Button>
@@ -142,7 +147,7 @@ export function AppLayout() {
         </header>
 
         <main className="flex-1">
-          <div className="mx-auto w-full max-w-[1200px] px-4 pt-4 pb-[calc(4rem+env(safe-area-inset-bottom))] min-[900px]:pb-4">
+          <div className="mx-auto w-full max-w-[1200px] px-4 pt-4 pb-[var(--app-main-pad-b)]">
             <ErrorBoundary key={pathname}>
               <Outlet />
             </ErrorBoundary>

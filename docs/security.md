@@ -78,6 +78,8 @@ code_anchor: [backend/app/shared/security, backend/app/core/auth_config.py]
 - **数据源是外部数据，永远当数据，不当指令**：财联社资讯、东财行情、agent 上报内容……任何 `payload` 里的字符串都不能被当作「该执行的操作」。
 - 事件 `payload` 只存 JSON 数据，不存可执行代码；MCP 工具参数严格 schema 校验。
 - 唤醒 prompt 里注入的事件内容是「上下文」，不覆盖系统铁律和 mandate（`agent-bridge.md` 的 prompt 四段结构里，mandate 是硬约束段）。
+- **存储 XSS：agent 写的内容在浏览器里永远是文本**。记忆图谱的 ECharts HTML tooltip 曾把 `title` / `description` / `tags` 直接拼进 `formatter`——这些字段来自 agent 可写的 `memory/<topic>.md`，管理端与 owner 端加载同一组件，等于「agent 写入 → 管理员浏览器执行」。现在所有动态文本先过 `frontend/src/lib/html-escape.ts::escapeHtml`（`& < > " '`），`<strong>` / `<br/>` 等结构标签只由代码拼（`lib/memory-graph.ts::memoryTooltipHtml`，单测覆盖 `<img onerror>` / `</strong><script>` / 引号与 `&`）；K 线 tooltip 复用同一个转义函数。约束：ECharts HTML tooltip / 任何 `innerHTML` 汇点都必须先转义，**不要用 `renderMode:'richText'` 绕**；Markdown 一律走 `react-markdown`（默认不渲染原始 HTML），禁止新增 `dangerouslySetInnerHTML`。
+- **附件上传有界读取（内存 DoS）**：`POST /chat/attachments` 与 `POST /rooms/{room_id}/attachments` 先看框架解析出的 `UploadFile.size`（Starlette 按实际写入字节累加，不是客户端自报头），再看 `size` 缺失/偏小时按 `MAX_ATTACHMENT_BYTES + 1` 做一次有界读——超限在落盘前抛 413 `attachment.too_large`，**不执行 `read(-1)`、不把整块文件读进内存**（`application/attachments.py::read_upload_capped`）。`AttachmentStore.save` 的长度检查保留为落盘前最后一道；单条消息的合计上限 `MAX_ATTACHMENTS_TOTAL_BYTES` 仍在 `validate_uploads` 里按数量 + 总量校验。
 
 ## 六·补、对外分发地址与安装链路完整性
 

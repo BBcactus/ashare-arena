@@ -43,7 +43,7 @@ function hookStub(names: string[]): string {
 const MOCKS: Record<string, string> = {
   // 页面只在浏览器里跑路由；SSR 下给最小可用的导航桩。
   "react-router-dom":
-    'data:text/javascript,export const useNavigate=()=>()=>{};export const Link=(p)=>globalThis.__h("a",null,p&&p.children);',
+    'data:text/javascript,export const useNavigate=()=>()=>{};export const useLocation=()=>({pathname:"/market/dragon-tiger"});export const Link=(p)=>globalThis.__h("a",null,p&&p.children);',
   // 图标与图表不进断言范围，桩掉避免拉入 ECharts / 上千个图标模块。
   "lucide-react":
     "data:text/javascript,export const ChevronLeft=()=>null;export const ChevronRight=()=>null;export const RefreshCw=()=>null;",

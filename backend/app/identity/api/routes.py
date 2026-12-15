@@ -5,7 +5,7 @@ owner 通道（`X-ZT-Key`）管 agent 与凭据；agent 通道（`Authorization:
 """
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -37,8 +37,7 @@ from app.identity.application.config_requests import (
 )
 from app.identity.application.prompt_identity import prompt_identity
 from app.identity.application.skill_package import (
-    build_skill_manifest,
-    build_skill_zip,
+    build_skill_package,
     render_skill_body,
 )
 from app.identity.application.users import GetMyAgent, ListMyAgents
@@ -63,10 +62,12 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
+from app.shared.infra.static_cache import StaticBuildCache
 from app.shared.kernel.base_url import host_dependent_headers, public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.prompt_key import competition_signature
 from app.shared.kernel.proxy_trust import trusts_forwarded_headers
+from app.shared.kernel.public_url import canonical_base_url
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_cn, now_utc, to_beijing_iso
 
@@ -74,6 +75,14 @@ router = APIRouter(
     prefix="/api/v1", tags=["identity"],
     # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
     dependencies=[Depends(reject_unknown_query_params)],
+)
+
+#: 技能包按对外 base_url 缓存：包内容静态，重启进程刷新。`build_skill_package` 一次产出
+#: zip 与清单，`/skill.zip` 与 `/skill/manifest` 必须命中同一条目（字节与 `zip_sha256`
+#: 同源）。键只含 `canonical_base_url` 归一后的 base，maxsize 兜住 Host 变体；
+#: 首次构建在 worker 线程（见 `StaticBuildCache.get`），不阻塞事件循环。
+skill_package_cache: StaticBuildCache[tuple[bytes, dict[str, Any]]] = StaticBuildCache(
+    name="skill-package", maxsize=8, normalize=canonical_base_url
 )
 
 
@@ -558,8 +567,9 @@ async def skill_doc():
 @router.get("/skill.zip", include_in_schema=False)
 async def skill_zip(request: Request) -> Response:
     """Agent Skill 包：解压到 `~/.claude/skills/` 即被客户端当成技能加载。"""
+    blob, _manifest = await skill_package_cache.get(_base_url(request), build_skill_package)
     return Response(
-        content=build_skill_zip(_base_url(request)),
+        content=blob,
         media_type="application/zip",
         headers={
             "content-disposition": 'attachment; filename="ashare-arena-skill.zip"',
@@ -577,7 +587,8 @@ async def skill_manifest(request: Request, response: Response) -> dict:
     `zip_sha256` 校验字节、拿 `files` 逐文件校验解压结果。
     """
     response.headers.update(host_dependent_headers())
-    return build_skill_manifest(_base_url(request))
+    _blob, manifest = await skill_package_cache.get(_base_url(request), build_skill_package)
+    return manifest
 
 
 OwnerKeyDep = Annotated[str, Depends(require_owner)]

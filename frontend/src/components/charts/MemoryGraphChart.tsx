@@ -5,6 +5,7 @@ import type { EChartsOption } from "echarts";
 import {
   type AgentMemoryGraph,
   type MemoryStatus,
+  memoryTooltipHtml,
   uniqueGraphNodes,
 } from "@/lib/memory-graph";
 import { MEMORY_STATUS_COLORS, chartTokens } from "./chart-theme";
@@ -26,20 +27,9 @@ function symbolSize(degree: number): number {
 }
 
 /**
- * 悬停提示：节点才出气泡；边的参数里没有 dataType="node"。
- * ECharts 的 tooltip formatter 入参是「单个 / 多个」的联合类型，只在单点时收窄。
+ * 悬停提示复用 `memoryTooltipHtml`（lib 里做转义与节点查找）：ECharts 的 tooltip 是
+ * HTML 汇点，节点文本来自 agent 可写的 memory 文件，不能在这里直接拼接。
  */
-function tooltipHtml(params: unknown, graph: AgentMemoryGraph): string {
-  const item = params as { dataType?: string; name?: string } | null;
-  if (!item || item.dataType !== "node") return "";
-  const node = graph.nodes.find((candidate) => candidate.slug === item.name);
-  if (!node) return "";
-  const parts = [`<strong>${node.title}</strong>`];
-  if (node.description) parts.push(node.description);
-  parts.push(`${node.tags.length ? node.tags.join(" · ") : "无标签"} · 互引 ${node.degree}`);
-  return parts.join("<br/>");
-}
-
 function buildOption(graph: AgentMemoryGraph, activeSlug: string | null): EChartsOption {
   const tokens = chartTokens();
   // 节点 id 撞车会让 ECharts 的 graph 布局抛 TypeError 白屏，先按 slug 收敛。
@@ -50,7 +40,7 @@ function buildOption(graph: AgentMemoryGraph, activeSlug: string | null): EChart
     animation: false,
     tooltip: {
       trigger: "item",
-      formatter: (params: unknown) => tooltipHtml(params, graph),
+      formatter: (params: unknown) => memoryTooltipHtml(params, graph),
     },
     series: [
       {

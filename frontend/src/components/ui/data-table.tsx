@@ -207,8 +207,7 @@ export function DataTable<T>({
         </DropdownMenu>
       </div>
       <div
-        ref={viewport}
-        className="max-w-full overflow-auto"
+        className="min-w-0 max-w-full"
         onMouseDown={(e) => {
           if (
             e.button !== 0 ||
@@ -240,7 +239,7 @@ export function DataTable<T>({
           }
         }}
       >
-        <Table className="table-fixed">
+        <Table className="table-fixed" viewportRef={viewport}>
           <colgroup>
             {visible.map((c) => (
               <col key={c.key} style={{ width: prefs.widths[c.key] }} />
@@ -317,7 +316,10 @@ export function DataTable<T>({
             {sorted.map((row) => (
               <TableRow
                 key={rowKey(row)}
-                className={cn(onRowClick && "cursor-pointer")}
+                className={cn(
+                  "focus-visible:bg-muted/70 focus-visible:outline-none",
+                  onRowClick && "cursor-pointer",
+                )}
                 tabIndex={onRowClick ? 0 : undefined}
                 onKeyDown={(event) => {
                   if (

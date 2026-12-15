@@ -16,12 +16,15 @@ from urllib.parse import urlsplit
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9-]{1,63}$")
 _FORBIDDEN_AUTHORITY_CHARS = set("/\\@?#,'\"`;%$&|<>()")
 _SUPPORTED_SCHEMES = {"http", "https"}
+#: 各 scheme 的默认端口：只在该 scheme 下剥离，不能把 `http://h:443` 误砍成 `:80`。
+_SCHEME_DEFAULT_PORTS = {"http": 80, "https": 443}
 _MAX_AUTHORITY_LENGTH = 300
 _MAX_VERSION_LENGTH = 24
 _MAX_BASE_URL_LENGTH = 2048
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/-]*$")
 
 __all__ = [
+    "canonical_base_url",
     "canonical_public_base_url",
     "format_authority",
     "normalize_authority",
@@ -163,6 +166,40 @@ def canonical_public_base_url(value: str) -> str:
     if not scheme or not raw.lower().startswith(scheme + "://"):
         return raw
     return scheme + raw[len(scheme) :]
+
+
+def canonical_base_url(value: str) -> str:
+    """缓存/比较用的稳定 base：scheme 与 host 小写、去**该 scheme 的**默认端口、去 query 与尾斜杠。
+
+    `PUBLIC_BASE_URL` 已由 `canonical_public_base_url` 归一过大小写 scheme，但
+    dev 回落走的是 `request.base_url`；同一台服务可能收到 `HTTP://Host:80/` 与
+    `http://host` 两种写法。下载包按 base_url 缓存时，这些写法必须落到同一个 key，
+    否则请求方换一下 Host 大小写就能多占一个缓存槽（无界 Host 变体撑爆缓存的入口）。
+
+    默认端口只在**与该 scheme 匹配**时才剥离：http 只砍 80、https 只砍 443。
+    `http://h:443` / `https://h:80` 是合法的非默认监听，包内地址必须保留端口，
+    缓存键也不能把语义不同的两个 base 合成一个。
+
+    非法/无法解析的输入原样返回（只做尾斜杠裁剪）——它不会进入分发链路
+    （`public_base` 已经 fail closed），这里不抛异常，避免缓存层替校验层做判断。
+    """
+    raw = (value or "").strip().rstrip("/")
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw
+    scheme = parsed.scheme.lower()
+    authority = normalize_authority(parsed.netloc)
+    if scheme not in _SUPPORTED_SCHEMES or authority is None:
+        return raw
+    try:
+        port = parsed.port
+    except ValueError:
+        return raw
+    if port == _SCHEME_DEFAULT_PORTS[scheme]:
+        port = None
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{format_authority(authority[0], port)}{path}"
 
 
 def is_valid_version(value: str) -> bool:

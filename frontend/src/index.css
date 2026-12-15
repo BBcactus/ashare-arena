@@ -19,6 +19,12 @@
 
 @layer base {
   :root {
+    /* 应用壳尺寸：页面只消费这些变量，不再各自写 100dvh 魔法数。 */
+    --app-header-h: 3.5rem;
+    --app-tabbar-h: calc(3.5rem + env(safe-area-inset-bottom));
+    --app-main-pad-b: calc(var(--app-tabbar-h) + 0.5rem);
+    /* 内容区可用高度 = 视口 − 顶栏 − 内容区上下内边距（上 1rem、下见 --app-main-pad-b）。 */
+    --app-content-h: calc(100dvh - var(--app-header-h) - 1rem - var(--app-main-pad-b));
     --background: 0 0% 100%;
     --foreground: 240 10% 3.9%;
     --card: 0 0% 100%;
@@ -44,6 +50,13 @@
     --chart-3: 197 37% 24%;
     --chart-4: 43 74% 66%;
     --chart-5: 27 87% 67%;
+  }
+
+  @media (min-width: 900px) {
+    :root {
+      --app-tabbar-h: 0rem;
+      --app-main-pad-b: 1rem;
+    }
   }
 
   .dark {
