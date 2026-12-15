@@ -55,7 +55,7 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
-from app.shared.kernel.base_url import public_base
+from app.shared.kernel.base_url import host_dependent_headers, public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.prompt_key import competition_signature
 from app.shared.kernel.query import reject_unknown_query_params
@@ -485,6 +485,7 @@ def _base_url(request: Request) -> str:
 @router.get("/install.md", response_class=PlainTextResponse, include_in_schema=False)
 async def install_doc(
     request: Request,
+    response: Response,
     cli: Annotated[
         str | None, Query(description="claude/codex/qwen/dsh/opencode；给了就直接给该引擎版本")
     ] = None,
@@ -494,6 +495,7 @@ async def install_doc(
     默认返回总入口（你是谁 + 客户端表 + 各客户端专属文档地址）；带 `?cli=` 时直接给
     该引擎的完整版本，兼容老链接。
     """
+    response.headers.update(host_dependent_headers())
     base = _base_url(request)
     if cli is not None and cli in ENGINES:
         return render_install_md(base, cli)  # type: ignore[arg-type]
@@ -501,10 +503,11 @@ async def install_doc(
 
 
 @router.get("/install/{engine_slug}.md", response_class=PlainTextResponse, include_in_schema=False)
-async def install_doc_for_engine(request: Request, engine_slug: str):
+async def install_doc_for_engine(request: Request, response: Response, engine_slug: str):
     """按客户端拆的接入文档：只保留该客户端的 MCP 写法，listener 的 `--cli` 钉死。"""
     from app.shared.kernel.errors import NotFound
 
+    response.headers.update(host_dependent_headers())
     engine = SLUG_TO_ENGINE.get(engine_slug)
     if engine is None:
         raise NotFound("未知客户端", detail={"engine_slug": engine_slug})
@@ -528,18 +531,20 @@ async def skill_zip(request: Request) -> Response:
         media_type="application/zip",
         headers={
             "content-disposition": 'attachment; filename="ashare-arena-skill.zip"',
+            **host_dependent_headers(),
         },
     )
 
 
 @router.get("/skill/manifest", include_in_schema=False)
-async def skill_manifest(request: Request) -> dict:
+async def skill_manifest(request: Request, response: Response) -> dict:
     """技能包清单：`{version, built_at, files:{路径:sha256}, zip_sha256, size}`。
 
     **无鉴权**：包本身（`/skill.zip`）就是公开安装物，清单里只有哈希与版本，没有任何
     凭据；给它加 key 反而挡住「还没配对就想先看看版本」的场景。listener 下载 zip 后拿
     `zip_sha256` 校验字节、拿 `files` 逐文件校验解压结果。
     """
+    response.headers.update(host_dependent_headers())
     return build_skill_manifest(_base_url(request))
 
 

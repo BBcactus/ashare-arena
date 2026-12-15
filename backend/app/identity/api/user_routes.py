@@ -201,7 +201,7 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
         payload = await heartbeat(
             SqlIdentityRepository(session),
             agent_id=identity.agent.id,
-            endpoint=str(request.base_url),
+            endpoint=public_base(request),
             version=str(body.get("version") or ""),
             capabilities=[str(item) for item in caps] if isinstance(caps, list) else None,
             # item 199：本机技能包版本（listener 读 manifest.json 后自报）；老 listener

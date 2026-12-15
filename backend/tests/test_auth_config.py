@@ -41,6 +41,7 @@ def _prod_settings(**overrides) -> Settings:
         "api_auth_required": True,
         "zt_owner_key": "z" * 32,
         "user_jwt_secret": "s" * 64,
+        "public_base_url": "https://ashare-arena.cn",
         # 测试会话的 conftest 把 env flag 打开了；这里显式钉住，避免「强配置」被环境变量污染。
         "dev_anonymous_fallback": False,
     }
@@ -118,6 +119,97 @@ def test_validate_passes_strong_prod_config() -> None:
     validate_auth_settings(_prod_settings())
 
 
+
+def test_prod_requires_public_base_or_allowed_hosts() -> None:
+    """非 dev 未配置对外地址：启动期拒绝（Host 不可信，不能回落到请求头）。"""
+    problems = auth_config_problems(
+        _prod_settings(public_base_url="", public_allowed_hosts="")
+    )
+    assert any("PUBLIC_BASE_URL" in problem for problem in problems)
+    with pytest.raises(InsecureAuthConfig):
+        validate_auth_settings(_prod_settings(public_base_url="", public_allowed_hosts=""))
+
+
+def test_prod_accepts_allowed_hosts_whitelist_without_public_base_url() -> None:
+    assert (
+        auth_config_problems(
+            _prod_settings(
+                public_base_url="", public_allowed_hosts="arena.example.com"
+            )
+        )
+        == []
+    )
+
+
+def test_prod_rejects_malformed_public_base_url() -> None:
+    for bad in (
+        "arena.example.com",
+        "ftp://arena.example.com",
+        "https://user:pass@arena.example.com",
+        "https://arena.example.com/path?x=1",
+        "https://",
+        "https://arena.example.com/$(id)",
+        " https://arena.example.com",
+    ):
+        problems = auth_config_problems(_prod_settings(public_base_url=bad))
+        assert any("PUBLIC_BASE_URL" in problem for problem in problems), bad
+
+
+def test_prod_accepts_uppercase_scheme_and_valid_hosts() -> None:
+    assert (
+        auth_config_problems(
+            _prod_settings(
+                public_base_url="HTTPS://Arena.Example.com/",
+                public_allowed_hosts="",
+            )
+        )
+        == []
+    )
+    assert (
+        auth_config_problems(
+            _prod_settings(
+                public_base_url="",
+                public_allowed_hosts="arena.example.com,10.0.0.5:8080,[::1]:8700",
+            )
+        )
+        == []
+    )
+
+
+def test_prod_rejects_any_invalid_allowed_hosts_entry() -> None:
+    """非法白名单项不能静默忽略：否则服务能起，但所有分发端点都 400。"""
+    problems = auth_config_problems(
+        _prod_settings(
+            public_base_url="",
+            public_allowed_hosts="arena.example.com,not a host,*.example.com",
+        )
+    )
+    joined = " | ".join(problems)
+    assert "PUBLIC_ALLOWED_HOSTS 含非法项" in joined
+    assert "not a host" in joined
+
+
+def test_prod_rejects_invalid_allowed_hosts_even_with_public_base_url() -> None:
+    """安全配置写错一项就拒启动，即使当前走 PUBLIC_BASE_URL、白名单暂时用不到。"""
+    problems = auth_config_problems(
+        _prod_settings(
+            public_base_url="https://arena.example.com",
+            public_allowed_hosts="*.example.com",
+        )
+    )
+    assert any("PUBLIC_ALLOWED_HOSTS 含非法项" in problem for problem in problems)
+
+
+def test_prod_rejects_allowed_hosts_with_no_valid_entry() -> None:
+    for raw in (" ", "   ", ",,,", "not a host", "*.example.com", "http://x"):
+        problems = auth_config_problems(
+            _prod_settings(public_base_url="", public_allowed_hosts=raw)
+        )
+        joined = " | ".join(problems)
+        assert "PUBLIC_ALLOWED_HOSTS" in joined, raw
+        # 必须明确是「没有合法项」，而不是被空串检查误判为未配置
+        assert "没有合法项" in joined, raw
+
 def test_dev_anonymous_fallback_defaults_off() -> None:
     """安全整改 A：dev 匿名兜底默认关闭（显式 opt-in）。"""
     assert Settings.model_fields["dev_anonymous_fallback"].default is False
@@ -188,6 +280,7 @@ def test_non_dev_optin_flag_is_reported_as_config_problem() -> None:
     )
     assert any("DEV_ANONYMOUS_FALLBACK" in problem for problem in problems)
     assert auth_config_problems(_prod_settings(dev_anonymous_fallback=False)) == []
+
 
 
 # --------------------------------------------- 非 dev 环境关闭匿名兜底（真库）

@@ -134,6 +134,7 @@ PUBLIC_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/api/v1/skill/manifest"): "公开技能包清单（仅版本与哈希）",
     ("GET", "/api/v1/listener/version"): "公开 listener 版本（安装物）",
     ("GET", "/api/v1/listener/package"): "公开 listener 安装包下载",
+    ("GET", "/api/v1/listener/package/manifest"): "公开 listener 安装包清单（仅版本/大小/哈希）",
     ("GET", "/api/v1/listener/install.ps1"): "公开 listener 安装脚本",
     ("GET", "/api/v1/listener/install.sh"): "公开 listener 安装脚本",
 }

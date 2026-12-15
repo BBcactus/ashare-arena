@@ -27,7 +27,7 @@ code_anchor: [backend/app]
 - 错误码：`400` 参数错 / `401` 未认证 / `403` 越权 / `404` 不存在 / `409` 冲突 / `422` 校验 / `429` 限流 / `500` 内部 / `503` 熔断。
   错误 body 是 `{ "code": <HTTP 状态>, "message": "...", "data": { "code": "domain.action.reason", ... } }`。
   **例外**：FastAPI 自身的请求校验失败（`RequestValidationError`）目前仍返回 `{"detail":[...]}`，不是 envelope，前端只显示「请求失败：HTTP 422」；统一包 envelope 已列进 `docs/consistency-audit-2026-11-23.md` F1。
-- **OpenAPI 文档与安全声明（安全整改 D）**：`/docs`、`/redoc`、`/openapi.json` 只在 `APP_ENV=dev|test|local` 默认注册；非 dev 环境默认关闭（404），需要公开时显式设 `OPENAPI_ENABLED=true`（匿名可读，必须自行在网络层限制，见 `security.md` §十一与 `deployment.md` 二·补·2）。
+- **OpenAPI 文档与安全声明（安全整改 D）**：`/docs`、`/redoc`、`/openapi.json` 只在 `APP_ENV=dev|test|local` 默认注册；非 dev 环境默认关闭（404），需要公开时显式设 `OPENAPI_ENABLED=true`（匿名可读，必须自行在网络层限制，见 `security.md` §十一与 `deployment.md` 二·补·3）。
   `/openapi.json` 的 `components.securitySchemes` 与每个 operation 的 `security` 由**运行时鉴权依赖**生成，和上面的三条鉴权路一致：`UserJwt`（`Authorization: Bearer <jwt>`，可带 `X-Arena-Agent`）、`AgentApiKey`（`X-API-Key`）/`AgentBearer`（`Authorization: Bearer <apikey>`）、`OwnerKey`（`X-ZT-Key`）、`ServiceToken`（`X-Arena-Service-Token`）、`AdminSession`（Cookie，默认名 `admin_session`，随 `ADMIN_COOKIE_NAME`）+ `AdminRequestHeader`（`X-Admin-Request: 1`，管理后台写方法）。同一 requirement 对象内是 AND，多个对象之间是 OR；公开操作（health、market 只读、auth login、pairing exchange、listener 分发、飞书回调等）为 `security: []`；`POST /auth/register` 是条件鉴权，security 按当前 `USER_REGISTRATION_OPEN` 生成（开启时 `OwnerKey` OR 匿名 `{}`，关闭时仅 `OwnerKey`）；`POST /admin/auth/login|logout` 声明 `AdminRequestHeader`；飞书回调在 handler 内验签（description 注明）；受保护操作带 `401`/`403` 响应引用 `ErrorEnvelope`。Swagger UI 的 Authorize 按钮可按 scheme 填凭证（仅本地调试）。MCP 的 `/mcp`、`/mcp/account` 是独立挂载，不在 OpenAPI 里。
 - **安全响应头**：所有经 ASGI 的后端响应带 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy`、`X-XSS-Protection: 0`、`Content-Security-Policy`；HSTS 只在 HTTPS（`scope["scheme"]=="https"`，或 `TRUST_PROXY_HEADERS=true` 且 `X-Forwarded-Proto` 最右值为 https）发送；`Server` 头不透传。细节见 `security.md` §十一。
 - **时间字段**：面向 UI 的**时刻**（封板时间 / `last_seen_at` / `created_at` / `as_of` / `ingested_at` …）**应**是带 `+08:00` 偏移的 ISO 串（`2026-11-23T09:25:00+08:00`），由后端 `shared/kernel/time.to_beijing_iso` 统一序列化；**日期**字段（`trade_date` / `as_of_date`）仍是 `YYYY-MM-DD`。库里存 UTC，序列化转北京时间——前端直接按字符串展示/切片，不要自己再加 8 小时（曾因输出 `+00:00` 导致涨停页「首次封板 01:25」）。
@@ -85,6 +85,23 @@ code_anchor: [backend/app]
 | GET | `/install.md` | 接入指引（纯文本，给 agent 读） |
 | GET | `/skill.md` | 工具清单与调用约定（纯文本，给 agent 读） |
 | GET | `/skill/manifest` | 技能包清单（**无鉴权**，与 `skill.zip` 同一次构建）：`{version, built_at, files{相对路径→sha256}, zip_sha256, size}`。`version` 供 listener 判断要不要重下（见 agent-listener §15） |
+
+### listener 公开分发（无需鉴权）
+
+> 以下内容里的对外地址由服务端按受控 `public_base` 渲染：`PUBLIC_BASE_URL` 优先，否则只接受命中
+> `PUBLIC_ALLOWED_HOSTS` 白名单的 `Host` / 可信 `X-Forwarded-Host`；请求 Host 未命中且未配置时返回
+> `400`（`public_base.host_not_allowed` / `public_base.unconfigured`），不会反射任意 Host（VULN-03）。
+> `PUBLIC_BASE_URL` 非法时返回 `400`（`public_base.invalid_config`）。运行包下载与解压前必须校验
+> 版本 / 大小 / sha256（VULN-04）；这些分发端点统一带 `Cache-Control: no-store` 与
+> `Vary: Host, X-Forwarded-Host, X-Forwarded-Proto`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/listener/install.sh` | macOS/Linux 一键安装脚本（`BASE_URL` 已内联；下载运行包后先取 `/listener/package/manifest` 校验版本/大小/sha256，不匹配/拿不到则退出；校验 `--base-url`，`--require-https` 强制 HTTPS，scheme 大小写不敏感） |
+| GET | `/listener/install.ps1` | Windows 一键安装脚本（UTF-8 BOM；同样先校验运行包版本/大小/sha256（`Get-FileHash`），校验 `-BaseUrl` / `-RequireHttps`；版本号 `x.y.z` 三段数字校验在任何路径操作之前） |
+| GET | `/listener/package` | listener 运行包 zip（确定性构建）；响应头 `x-listener-version`、`x-package-sha256`、`x-package-size`，与 `/listener/package/manifest` 同源 |
+| GET | `/listener/package/manifest` | 运行包清单（envelope `data`）：`{version, sha256, size}`，与实际 zip 字节一致 |
+| GET | `/listener/version` | `{version, capabilities, min_python}` |
 
 ### 用户通道（认证 / 我的 agent）
 
