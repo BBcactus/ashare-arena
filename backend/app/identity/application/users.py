@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import re
 from dataclasses import dataclass
@@ -21,9 +22,15 @@ from app.identity.application.auth_guard import rate_limited_error
 from app.identity.domain.models import Agent, AgentStatus, PrincipalKind, UserAccount
 from app.identity.domain.password import hash_password, verify_password_constant_work
 from app.identity.domain.ports import IdentityRepositoryPort
+from app.identity.domain.registration import (
+    REGISTRATION_FAILED_CODE,
+    REGISTRATION_FAILED_MESSAGE,
+    DuplicateUserAccountError,
+)
 from app.identity.domain.throttle import (
     AuthThrottlePort,
     LoginThrottlePolicy,
+    opaque_ip,
     seconds_until,
     user_login_ip_key,
     user_login_username_key,
@@ -36,11 +43,6 @@ from app.shared.kernel.time import now_utc, to_beijing_iso
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 MIN_PASSWORD_LEN = 8
-
-#: 注册失败（重名 / 邀请码不符）的统一对外口径：不回显用户名、不区分失败原因，
-#: 避免「用户名已被占用」成为枚举通道（VULN-05）。
-REGISTRATION_FAILED_MESSAGE = "注册失败，请检查填写信息"
-REGISTRATION_FAILED_CODE = "user.registration_failed"
 
 LOGIN_RATE_LIMITED_MESSAGE = "登录尝试过于频繁，请稍后再试"
 
@@ -92,12 +94,20 @@ class RegisterUser:
         principal = await self.repo.create_principal(
             kind=PrincipalKind.USER.value, display_name=display_name or username
         )
-        user = await self.repo.create_user_account(
-            principal_id=principal.id,
-            username=username,
-            password_hash=hash_password(password),
-            display_name=display_name or username,
-        )
+        try:
+            user = await self.repo.create_user_account(
+                principal_id=principal.id,
+                username=username,
+                # 240k 轮 PBKDF2 是 CPU 密集操作：放到线程池，避免注册洪水卡住事件循环
+                password_hash=await asyncio.to_thread(hash_password, password),
+                display_name=display_name or username,
+            )
+        except DuplicateUserAccountError:
+            # 检查存在性与插入之间有并发窗口；repository 已回滚（principal 不留孤儿），
+            # 这里映射成与串行重名完全相同的 409。
+            raise Conflict(
+                REGISTRATION_FAILED_MESSAGE, code=REGISTRATION_FAILED_CODE
+            ) from None
         await self.repo.commit()
         return user
 
@@ -117,6 +127,9 @@ class LoginUser:
     正确也拒绝（429 `auth.rate_limited` + `Retry-After`）；成功登录清零用户名计数。
     `throttle` 必须与 `repo` 共用同一事务 session——失败计数先 `commit()` 再抛错，
     否则外层 `session_scope` 回滚会把计数吞掉。
+
+    IP 维度在跑恒成本口令校验**之前**先查锁：同一来源窗口内失败满额后，后续请求
+    直接 429，不再消耗 PBKDF2/scrypt CPU；恒成本校验本身放线程池，不阻塞事件循环。
     """
 
     repo: IdentityRepositoryPort
@@ -124,6 +137,9 @@ class LoginUser:
     ttl_hours: int
     throttle: AuthThrottlePort
     policy: LoginThrottlePolicy
+    #: IP key 的 HMAC 密钥（留空 = 不配密钥的纯 hash，仅测试/本地兜底）。
+    #: 生产由 `AUTH_THROTTLE_IP_HASH_SECRET` 或 `USER_JWT_SECRET` 兜底，库里不落明文 IP。
+    ip_hash_secret: str = ""
 
     async def execute(
         self,
@@ -136,16 +152,24 @@ class LoginUser:
         now = now or now_utc()
         normalized = username.strip().lower()
         account_key = user_login_username_key(normalized)
-        ip_key = user_login_ip_key(ip) if ip else None
+        ip_key = (
+            user_login_ip_key(opaque_ip(ip, secret=self.ip_hash_secret))
+            if ip
+            else None
+        )
 
+        # IP 维度先于 hash：已锁定的来源不再消耗恒成本校验 CPU。
         await self._ensure_unlocked(account_key, now=now)
         if ip_key is not None:
             await self._ensure_unlocked(ip_key, now=now)
 
         user = await self.repo.get_user_by_username(normalized)
         stored = await self._hash_of(user) if user is not None else None
-        # 不存在的用户也跑一次同成本 pbkdf2：防「存在账号慢 / 不存在快」的时序枚举
-        password_ok = verify_password_constant_work(password, stored)
+        # 不存在的用户也跑一次同成本 pbkdf2：防「存在账号慢 / 不存在快」的时序枚举。
+        # 240k 轮是 CPU 密集操作，放线程池，避免随机用户名洪水串行卡住事件循环。
+        password_ok = await asyncio.to_thread(
+            verify_password_constant_work, password, stored
+        )
         if user is None or not password_ok:
             await self._record_failure(account_key, ip_key, now=now)
         if not user.active:

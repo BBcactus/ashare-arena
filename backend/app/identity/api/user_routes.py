@@ -13,6 +13,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field, StrictBool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.application.activity import ListMyActivity
 from app.agent.application.feed import (
@@ -43,7 +44,12 @@ from app.competition.application.agent_exit import ReleaseContestAccountsOnAgent
 from app.competition.infrastructure.adapters import TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
-from app.identity.api.deps import AgentIdentityDep, UserDep, require_owner
+from app.identity.api.deps import (
+    AgentIdentityDep,
+    UserDep,
+    owner_key_matches,
+    require_owner,
+)
 from app.identity.application.agents import (
     APIKEY_TTL_DAYS,
     DEFAULT_BUDGET,
@@ -84,6 +90,7 @@ from app.identity.domain.throttle import (
     AttemptPolicy,
     LoginThrottlePolicy,
     RateLimitPolicy,
+    opaque_ip,
     register_ip_key,
 )
 from app.identity.infrastructure.account_rules import SqlAgentAccountRules
@@ -94,7 +101,7 @@ from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.identity.infrastructure.throttle import SqlAuthThrottle
 from app.shared.agent_purge.sql_store import SqlAgentPurge
-from app.shared.audit.context import client_ip
+from app.shared.audit.context import rate_limit_client_ip
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
@@ -129,6 +136,14 @@ class RegisterBody(BaseModel):
     invite_code: str | None = Field(None, max_length=128)
 
 
+def _auth_throttle(session: AsyncSession) -> SqlAuthThrottle:
+    return SqlAuthThrottle(
+        session,
+        retention_hours=settings.auth_throttle_retention_hours,
+        cleanup_interval_seconds=settings.auth_throttle_cleanup_interval_seconds,
+    )
+
+
 def _user_login_policy() -> LoginThrottlePolicy:
     return LoginThrottlePolicy(
         account=AttemptPolicy(
@@ -161,21 +176,33 @@ class MyAgentBody(BaseModel):
 
 @router.post("/auth/register")
 async def register(request: Request, body: RegisterBody):
-    """自助注册（`user_registration_open=true`）；关掉后改为 owner 通道开户。"""
+    """自助注册（`user_registration_open=true`）；关掉后改为 owner 通道开户。
+
+    owner 通道（`USER_REGISTRATION_OPEN=false` + 合法 `X-ZT-Key`，或 open 模式下
+    主动带合法 owner key）是运营开户，不消耗匿名注册 IP 配额；匿名自助注册仍受限。
+    """
+    owner_channel = owner_key_matches(request)
     if not settings.user_registration_open:
         await require_owner(request)  # 关闭自助注册时，只有 owner 能开户
-    ip = client_ip(request, trust_proxy_headers=settings.trust_proxy_headers) or "unknown"
-    async with session_scope() as session:
-        outcome = await SqlAuthThrottle(session).consume(
-            register_ip_key(ip),
-            policy=RateLimitPolicy(
-                limit=settings.user_register_ip_max_requests,
-                window_minutes=settings.user_register_window_minutes,
-            ),
-            now=now_utc(),
-        )
-    if not outcome.allowed:
-        raise rate_limited_error("注册过于频繁，请稍后再试", outcome.retry_after_seconds)
+        owner_channel = True
+    if not owner_channel:
+        ip = rate_limit_client_ip(
+            request, trust_proxy_headers=settings.trust_proxy_headers
+        ) or "unknown"
+        ip_token = opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
+        async with session_scope() as session:
+            outcome = await _auth_throttle(session).consume(
+                register_ip_key(ip_token),
+                policy=RateLimitPolicy(
+                    limit=settings.user_register_ip_max_requests,
+                    window_minutes=settings.user_register_window_minutes,
+                ),
+                now=now_utc(),
+            )
+        if not outcome.allowed:
+            raise rate_limited_error(
+                "注册过于频繁，请稍后再试", outcome.retry_after_seconds
+            )
     async with session_scope() as session:
         user = await RegisterUser(
             SqlIdentityRepository(session),
@@ -191,14 +218,17 @@ async def register(request: Request, body: RegisterBody):
 
 @router.post("/auth/login")
 async def login(request: Request, body: LoginBody):
-    ip = client_ip(request, trust_proxy_headers=settings.trust_proxy_headers)
+    ip = rate_limit_client_ip(
+        request, trust_proxy_headers=settings.trust_proxy_headers
+    )
     async with session_scope() as session:
         token, expires_at, user = await LoginUser(
             SqlIdentityRepository(session),
             jwt_secret=settings.user_jwt_secret,
             ttl_hours=settings.user_jwt_ttl_hours,
-            throttle=SqlAuthThrottle(session),
+            throttle=_auth_throttle(session),
             policy=_user_login_policy(),
+            ip_hash_secret=settings.auth_throttle_ip_secret,
         ).execute(username=body.username, password=body.password, ip=ip)
     return api_ok(
         {

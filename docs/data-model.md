@@ -1299,17 +1299,20 @@ display_name    text
 
 ### auth_throttle（认证节流：登录失败锁定 / 注册与配对码限流，VULN-05）
 ```
-key               text PK    -- user-login:username:<name> / user-login:ip:<ip>
-                             -- admin-login:username:<name> / admin-login:ip:<ip>
-                             -- register:ip:<ip> / pairing-exchange:ip:<ip>
+key               text PK    -- user-login:username:<name> / user-login:ip:<ip-hmac>
+                             -- admin-login:username:<name> / admin-login:ip:<ip-hmac>
+                             -- register:ip:<ip-hmac> / pairing-exchange:ip:<ip-hmac>
 failures          bigint     -- 失败锁定维度=窗口内失败次数；固定窗口配额维度=窗口内已消费次数（封顶不无限涨）
 window_started_at timestamptz -- 当前窗口起点（窗口过期后计数归零）
 locked_until      timestamptz NULL -- 锁定期截止（失败锁定维度；到期自动恢复）
 updated_at        timestamptz
+CREATE INDEX ix_auth_throttle_updated_at (updated_at)
 ```
 > 行锁 `SELECT ... FOR UPDATE` 串行化「读计数 → 加一 → 判锁」，跨进程/多实例正确（迁移 `20261291_auth_throttle`）。
 > 同一 key 的状态由 `identity/infrastructure/throttle.py`（`SqlAuthThrottle`）独占；key 拼接函数在 `identity/domain/throttle.py`。
-> 成功登录删除对应 `user-login:username:*` / `admin-login:username:*` 行（清零）；IP 计数按窗口滚动。暂无 TTL 清理（P3）。
+> IP 先经 HMAC（`AUTH_THROTTLE_IP_HASH_SECRET`，留空用 `USER_JWT_SECRET`）成定长 token，不落明文。
+> 成功登录删除对应 `user-login:username:*` / `admin-login:username:*` 行（清零）；IP 计数按窗口滚动。
+> 行按 `AUTH_THROTTLE_RETENTION_HOURS`（默认 24h）机会式清扫（`cleanup_expired`，`updated_at < cutoff` 且不在锁定期），并发清扫不误删活跃 key。
 
 ### user_account（用户登录凭证，账号密码 → JWT）
 ```

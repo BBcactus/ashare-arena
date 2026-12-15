@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+import threading
 from dataclasses import replace
 from datetime import timedelta
 
@@ -316,6 +318,40 @@ async def test_bad_credentials_error_does_not_leak_admin_existence() -> None:
     # 不再带 admin_user_id / remaining_attempts 这类可区分存在性的 detail
     assert known.value.detail == {}
     assert unknown.value.detail == {}
+
+
+async def test_admin_login_constant_cost_scrypt_runs_off_event_loop(monkeypatch) -> None:
+    from app.identity.application import admin_auth as admin_auth_module
+
+    started = threading.Event()
+    loop_tick = threading.Event()
+    seen: dict[str, bool] = {}
+
+    def slow_burn(password: str) -> None:
+        started.set()
+        seen["loop_ran"] = loop_tick.wait(1.0)
+
+    async def ticker() -> None:
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        await asyncio.sleep(0)
+        loop_tick.set()
+
+    monkeypatch.setattr(admin_auth_module, "_burn_password_check", slow_burn)
+    tick = asyncio.create_task(ticker())
+    login = asyncio.create_task(
+        _login_admin(FakeAdminRepo()).execute(
+            username="ghost",
+            password="wrong-password-xxx",
+            ip=None,
+            user_agent=None,
+            policy=AdminAuthPolicy(),
+        )
+    )
+    with pytest.raises(Unauthorized):
+        await login
+    await tick
+    assert seen["loop_ran"] is True
 
 
 async def test_unknown_admin_username_is_burned_and_locked_same_as_known(

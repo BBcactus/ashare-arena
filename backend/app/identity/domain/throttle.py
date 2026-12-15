@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
 from dataclasses import dataclass
 from datetime import datetime
@@ -84,28 +86,40 @@ class AuthThrottlePort(Protocol):
 
 
 # key 统一在这里拼：改了前缀旧计数会失联，所以不允许调用方自己写字符串字面量。
+# IP 不直接进 key：先经 `opaque_ip` HMAC（/hash）成定长 token，库里不落明文 IP。
+def opaque_ip(ip: str, *, secret: str = "") -> str:
+    """把来源 IP 变成不可直读的定长 token（HMAC-SHA256，截 32 hex）。
+
+    `secret` 为空时退化为纯 SHA-256，只应出现在无配置的单测/本地兜底；
+    生产由 `AUTH_THROTTLE_IP_HASH_SECRET`（留空则用 `USER_JWT_SECRET`）提供。
+    """
+    return hmac.new(
+        (secret or "").encode("utf-8"), ip.encode("utf-8"), hashlib.sha256
+    ).hexdigest()[:32]
+
+
 def user_login_username_key(username: str) -> str:
     return f"user-login:username:{username}"
 
 
-def user_login_ip_key(ip: str) -> str:
-    return f"user-login:ip:{ip}"
+def user_login_ip_key(ip_token: str) -> str:
+    return f"user-login:ip:{ip_token}"
 
 
 def admin_login_username_key(username: str) -> str:
     return f"admin-login:username:{username}"
 
 
-def admin_login_ip_key(ip: str) -> str:
-    return f"admin-login:ip:{ip}"
+def admin_login_ip_key(ip_token: str) -> str:
+    return f"admin-login:ip:{ip_token}"
 
 
-def register_ip_key(ip: str) -> str:
-    return f"register:ip:{ip}"
+def register_ip_key(ip_token: str) -> str:
+    return f"register:ip:{ip_token}"
 
 
-def pairing_exchange_ip_key(ip: str) -> str:
-    return f"pairing-exchange:ip:{ip}"
+def pairing_exchange_ip_key(ip_token: str) -> str:
+    return f"pairing-exchange:ip:{ip_token}"
 
 
 def seconds_until(moment: datetime | None, now: datetime) -> int:

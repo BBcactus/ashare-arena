@@ -30,6 +30,7 @@ def admin_auth_policy() -> AdminAuthPolicy:
         min_password_length=settings.admin_password_min_length,
         attempt_window_minutes=settings.admin_login_window_minutes,
         ip_max_attempts=settings.admin_login_ip_max_attempts,
+        ip_hash_secret=settings.auth_throttle_ip_secret,
     )
 
 

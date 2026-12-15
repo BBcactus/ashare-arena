@@ -10,9 +10,10 @@
 from __future__ import annotations
 
 import math
+import time
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,8 +27,19 @@ from app.identity.infrastructure.models import AuthThrottle as AuthThrottleRow
 
 
 class SqlAuthThrottle:
-    def __init__(self, session: AsyncSession) -> None:
+    #: 进程级「上次清扫时间」；清扫只是节流表维护，重复执行安全，不需要分布式锁。
+    _last_cleanup_monotonic: float = 0.0
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        retention_hours: float = 24.0,
+        cleanup_interval_seconds: float = 600.0,
+    ) -> None:
         self.session = session
+        self.retention_hours = retention_hours
+        self.cleanup_interval_seconds = cleanup_interval_seconds
 
     async def _locked_row(
         self, key: str, *, now: datetime
@@ -52,6 +64,40 @@ class SqlAuthThrottle:
             )
         ).scalar_one()
 
+    async def cleanup_expired(self, *, now: datetime) -> int:
+        """删除超过保留期、且当前不在锁定期内的节流行，返回删除行数。
+
+        并发安全：`DELETE` 与业务写入走 PostgreSQL 行级锁；命中一条正被
+        `SELECT ... FOR UPDATE` 或刚更新为活跃的行时，Postgres 会等锁后按最新
+        版本重新判断 WHERE（READ COMMITTED），不会误删活跃 key。多个实例同时清扫
+        只是重复执行同一条幂等条件，最多浪费一次扫描。
+
+        保留期必须大于最长窗口/锁定时间；默认 24h 远大于 15m 默认值。调用方在
+        `record_failure` / `consume` 里按进程级间隔机会式触发，避免每个请求都扫表。
+        """
+        cutoff = now - timedelta(hours=self.retention_hours)
+        result = await self.session.execute(
+            delete(AuthThrottleRow).where(
+                AuthThrottleRow.updated_at < cutoff,
+                or_(
+                    AuthThrottleRow.locked_until.is_(None),
+                    AuthThrottleRow.locked_until <= now,
+                ),
+            )
+        )
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    async def _maybe_cleanup(self, *, now: datetime) -> None:
+        if self.cleanup_interval_seconds <= 0:
+            await self.cleanup_expired(now=now)
+            return
+        elapsed = time.monotonic() - type(self)._last_cleanup_monotonic
+        if elapsed < self.cleanup_interval_seconds:
+            return
+        # 先占坑再执行：两个并发请求最多都扫一次，不会形成每请求扫表。
+        type(self)._last_cleanup_monotonic = time.monotonic()
+        await self.cleanup_expired(now=now)
+
     async def locked_until(self, key: str, *, now: datetime) -> datetime | None:
         value = (
             await self.session.execute(
@@ -65,6 +111,7 @@ class SqlAuthThrottle:
     async def record_failure(
         self, key: str, *, policy: AttemptPolicy, now: datetime
     ) -> FailureOutcome:
+        await self._maybe_cleanup(now=now)
         row = await self._locked_row(key, now=now)
         if row.locked_until is not None and row.locked_until > now:
             # 已锁定：不再累加（并发下后到的失败请求都按 429 走）
@@ -91,6 +138,7 @@ class SqlAuthThrottle:
     async def consume(
         self, key: str, *, policy: RateLimitPolicy, now: datetime
     ) -> QuotaOutcome:
+        await self._maybe_cleanup(now=now)
         row = await self._locked_row(key, now=now)
         window_floor = now - timedelta(minutes=policy.window_minutes)
         if row.window_started_at <= window_floor:

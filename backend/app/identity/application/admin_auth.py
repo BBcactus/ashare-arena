@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -27,9 +28,17 @@ from app.identity.domain.throttle import (
     AuthThrottlePort,
     admin_login_ip_key,
     admin_login_username_key,
+    opaque_ip,
     seconds_until,
 )
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound, Unauthorized
+from app.shared.kernel.errors import (
+    Conflict,
+    DomainError,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+    Unauthorized,
+)
 from app.shared.kernel.time import now_utc
 
 SCRYPT_N = 2**14
@@ -52,6 +61,8 @@ class AdminAuthPolicy:
     attempt_window_minutes: float = 15.0
     #: 单来源 IP 窗口内失败上限；与账号维度的 max_attempts 独立
     ip_max_attempts: int = 20
+    #: IP 节流 key 的 HMAC 密钥（留空 = 纯 hash，仅测试/本地兜底）
+    ip_hash_secret: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +153,13 @@ ADMIN_BAD_CREDENTIALS_MESSAGE = "用户名或密码错误"
 ADMIN_RATE_LIMITED_MESSAGE = "登录尝试过于频繁，请稍后再试"
 
 
+def _audit_linked(exc: DomainError, admin_user_id: str | None) -> DomainError:
+    """把已知管理员的 UUID 挂到异常上，只供 HTTP 层写审计，不进对外 detail。"""
+    if admin_user_id:
+        exc.audit_actor_id = str(admin_user_id)  # type: ignore[attr-defined]
+    return exc
+
+
 @dataclass(slots=True)
 class LoginAdmin:
     """管理员登录：账号维度 + 来源 IP 维度失败锁定（VULN-05）。
@@ -178,7 +196,11 @@ class LoginAdmin:
             raise Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE)
 
         account_key = admin_login_username_key(username)
-        ip_key = admin_login_ip_key(ip) if ip else None
+        ip_key = (
+            admin_login_ip_key(opaque_ip(ip, secret=policy.ip_hash_secret))
+            if ip
+            else None
+        )
         account_policy = AttemptPolicy(
             max_attempts=policy.max_attempts,
             window_minutes=policy.attempt_window_minutes,
@@ -196,15 +218,21 @@ class LoginAdmin:
         user = await self.repo.get_user_by_username(username)
         if user is not None and user.locked_until is not None and user.locked_until > now:
             # 旧版本把锁记在 admin_user 行上：保留兼容，与 throttle 锁定同口径
-            raise rate_limited_error(
-                ADMIN_RATE_LIMITED_MESSAGE, seconds_until(user.locked_until, now)
+            raise _audit_linked(
+                rate_limited_error(
+                    ADMIN_RATE_LIMITED_MESSAGE, seconds_until(user.locked_until, now)
+                ),
+                user.id,
             )
 
         if user is None:
-            _burn_password_check(password)
+            # scrypt 内存成本 16MB/次：放线程池，避免匿名随机用户名把事件循环卡住
+            await asyncio.to_thread(_burn_password_check, password)
             password_ok = False
         else:
-            password_ok = verify_password(password, user.password_hash)
+            password_ok = await asyncio.to_thread(
+                verify_password, password, user.password_hash
+            )
         if user is None or not password_ok:
             await self._record_failure(
                 user=user,
@@ -216,7 +244,8 @@ class LoginAdmin:
             )
 
         if not user.active:
-            raise Forbidden("管理员账号已停用", detail={"admin_user_id": user.id})
+            # 对外不暴露 admin_user_id（存在性/关联信息进审计，不进 HTTP body）
+            raise _audit_linked(Forbidden("管理员账号已停用"), user.id)
 
         # 并发下本次校验期间可能被别的失败请求锁上：签发前再确认一次
         await self._ensure_unlocked(account_key, now=now)
@@ -225,7 +254,7 @@ class LoginAdmin:
 
         role = await self.repo.get_role(user.role)
         if role is None:
-            raise Forbidden("管理员角色不存在", detail={"role": user.role})
+            raise _audit_linked(Forbidden("管理员角色不存在", detail={"role": user.role}), user.id)
 
         token = secrets.token_urlsafe(TOKEN_BYTES)
         absolute_expiry = now + timedelta(hours=policy.session_hours)
@@ -265,9 +294,12 @@ class LoginAdmin:
         )
         if not account_outcome.counted and account_outcome.locked_until is not None:
             await self.repo.commit()
-            raise rate_limited_error(
-                ADMIN_RATE_LIMITED_MESSAGE,
-                seconds_until(account_outcome.locked_until, now),
+            raise _audit_linked(
+                rate_limited_error(
+                    ADMIN_RATE_LIMITED_MESSAGE,
+                    seconds_until(account_outcome.locked_until, now),
+                ),
+                user.id if user is not None else None,
             )
         if user is not None:
             # 镜像给后台账号列表；权威判定仍是 auth_throttle
@@ -287,11 +319,17 @@ class LoginAdmin:
             and not ip_outcome.counted
             and ip_outcome.locked_until is not None
         ):
-            raise rate_limited_error(
-                ADMIN_RATE_LIMITED_MESSAGE,
-                seconds_until(ip_outcome.locked_until, now),
+            raise _audit_linked(
+                rate_limited_error(
+                    ADMIN_RATE_LIMITED_MESSAGE,
+                    seconds_until(ip_outcome.locked_until, now),
+                ),
+                user.id if user is not None else None,
             )
-        raise Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE)
+        raise _audit_linked(
+            Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE),
+            user.id if user is not None else None,
+        )
 
 
 @dataclass(slots=True)

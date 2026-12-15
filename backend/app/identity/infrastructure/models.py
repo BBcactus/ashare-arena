@@ -146,12 +146,15 @@ class UserAccount(Base):
 class AuthThrottle(Base):
     """认证节流状态（VULN-05）：失败锁定或固定窗口配额，按 key 一行。
 
-    key 形如 `user-login:username:<name>` / `user-login:ip:<ip>` /
-    `register:ip:<ip>`（拼接函数在 `identity/domain/throttle.py`）。
+    key 形如 `user-login:username:<name>` / `user-login:ip:<ip-hmac>` /
+    `register:ip:<ip-hmac>`（拼接函数在 `identity/domain/throttle.py`；IP 先经
+    `opaque_ip` 变成定长 HMAC，不落明文）。行按 `updated_at` 保留期清扫，
+    见 `SqlAuthThrottle.cleanup_expired`。
     并发靠行锁（`SELECT ... FOR UPDATE`）串行化，跨进程 / 多实例生效。
     """
 
     __tablename__ = "auth_throttle"
+    __table_args__ = (Index("ix_auth_throttle_updated_at", "updated_at"),)
 
     key: Mapped[str] = mapped_column(TEXT, primary_key=True)
     #: 失败锁定维度=窗口内失败次数；固定窗口配额维度=窗口内已消费次数。

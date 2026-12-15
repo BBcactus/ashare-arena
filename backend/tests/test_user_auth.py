@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -15,6 +17,7 @@ from uuid import UUID
 import jwt
 import pytest
 
+from app.identity.application.admin_users import UnlockUser
 from app.identity.application.onboarding import (
     APIKEY_PLACEHOLDER,
     connect_info,
@@ -364,6 +367,37 @@ async def test_login_unknown_user_takes_the_constant_work_path(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_login_constant_cost_hash_runs_off_event_loop(monkeypatch):
+    """PBKDF2 校验必须在线程池：hash 阻塞期间事件循环仍能跑别的协程。"""
+    from app.identity.application import users as users_module
+
+    started = threading.Event()
+    loop_tick = threading.Event()
+    seen: dict[str, bool] = {}
+
+    def slow_verify(password: str, stored: str | None) -> bool:
+        started.set()
+        seen["loop_ran"] = loop_tick.wait(1.0)
+        return False
+
+    async def ticker() -> None:
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        await asyncio.sleep(0)
+        loop_tick.set()
+
+    monkeypatch.setattr(users_module, "verify_password_constant_work", slow_verify)
+    tick = asyncio.create_task(ticker())
+    login = asyncio.create_task(
+        _login(FakeRepo()).execute(username="nobody", password="12345678")
+    )
+    with pytest.raises(Forbidden):
+        await login
+    await tick
+    assert seen["loop_ran"] is True
+
+
+@pytest.mark.asyncio
 async def test_login_lockout_then_auto_recovery_with_retry_after():
     repo = FakeRepo()
     await RegisterUser(repo).execute(username="awu", password="12345678")
@@ -394,6 +428,27 @@ async def test_login_lockout_then_auto_recovery_with_retry_after():
 
 
 @pytest.mark.asyncio
+async def test_admin_unlock_clears_username_lockout():
+    """P2-5：账号维度锁定可被恶意触发，管理员解锁是合法用户的恢复通道。"""
+    repo = FakeRepo()
+    user = await RegisterUser(repo).execute(username="awu", password="12345678")
+    throttle = InMemoryAuthThrottle()
+    uc = _login(
+        repo, throttle=throttle, policy=login_policy(account_max=2, ip_max=100)
+    )
+    for _ in range(2):
+        with pytest.raises(Forbidden):
+            await uc.execute(username="awu", password="bad-password", now=NOW)
+    with pytest.raises(RateLimited):
+        await uc.execute(username="awu", password="12345678", now=NOW)
+
+    unlocked = await UnlockUser(repo, throttle).execute(user.id)
+    assert unlocked.id == user.id
+    token, _, _ = await uc.execute(username="awu", password="12345678", now=NOW)
+    assert token
+
+
+@pytest.mark.asyncio
 async def test_login_success_clears_account_failure_count():
     repo = FakeRepo()
     await RegisterUser(repo).execute(username="awu", password="12345678")
@@ -413,6 +468,33 @@ async def test_login_success_clears_account_failure_count():
         await uc.execute(username="awu", password="bad-password", now=NOW)
     with pytest.raises(RateLimited):
         await uc.execute(username="awu", password="12345678", now=NOW)
+
+
+@pytest.mark.asyncio
+async def test_login_success_does_not_clear_ip_failure_counter():
+    """安全口径：成功只清账号计数，IP 维度按窗口滚动（文档写明的取舍）。"""
+    repo = FakeRepo()
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    throttle = InMemoryAuthThrottle()
+    uc = _login(
+        repo, throttle=throttle, policy=login_policy(account_max=100, ip_max=2)
+    )
+    with pytest.raises(Forbidden):
+        await uc.execute(
+            username="awu", password="bad-password", ip="10.0.0.8", now=NOW
+        )
+    await uc.execute(
+        username="awu", password="12345678", ip="10.0.0.8", now=NOW
+    )
+    with pytest.raises(Forbidden):
+        await uc.execute(
+            username="awu", password="bad-password", ip="10.0.0.8", now=NOW
+        )
+    # IP 计数已到 2：下一次请求在 hash 前就被 429
+    with pytest.raises(RateLimited):
+        await uc.execute(
+            username="awu", password="12345678", ip="10.0.0.8", now=NOW
+        )
 
 
 @pytest.mark.asyncio

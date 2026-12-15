@@ -21,7 +21,7 @@ from app.identity.application.admin_auth import (
 from app.identity.domain.admin import AdminPrincipal, AdminSession, AdminUser
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.identity.infrastructure.throttle import SqlAuthThrottle
-from app.shared.audit.context import client_ip
+from app.shared.audit.context import rate_limit_client_ip
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
@@ -50,8 +50,10 @@ class ChangePasswordBody(BaseModel):
 
 
 def _client_ip(request: Request) -> str | None:
-    # 与审计/用户登录同一取法：只有 TRUST_PROXY_HEADERS=true 才信 X-Forwarded-For
-    return client_ip(request, trust_proxy_headers=settings.trust_proxy_headers)
+    # 限流口径比审计严格：XFF 只信单值，多段链退回 TCP 对端（防旋转绕过）
+    return rate_limit_client_ip(
+        request, trust_proxy_headers=settings.trust_proxy_headers
+    )
 
 
 def _user_payload(user: AdminUser) -> dict:
@@ -117,7 +119,16 @@ async def login(body: LoginBody, request: Request, response: Response):
     async with session_scope() as session:
         repo = SqlAdminRepository(session)
         try:
-            result = await LoginAdmin(repo, SqlAuthThrottle(session)).execute(
+            result = await LoginAdmin(
+                repo,
+                SqlAuthThrottle(
+                    session,
+                    retention_hours=settings.auth_throttle_retention_hours,
+                    cleanup_interval_seconds=(
+                        settings.auth_throttle_cleanup_interval_seconds
+                    ),
+                ),
+            ).execute(
                 username=body.username,
                 password=body.password,
                 ip=_client_ip(request),
@@ -129,7 +140,10 @@ async def login(body: LoginBody, request: Request, response: Response):
                 session,
                 AuditRecord(
                     actor_type="admin",
-                    actor_id=str(exc.detail.get("admin_user_id") or body.username.strip().lower()),
+                    actor_id=str(
+                        getattr(exc, "audit_actor_id", None)
+                        or body.username.strip().lower()
+                    ),
                     action="admin.login.failed",
                     result="rejected",
                     detail={"username": body.username, "reason": exc.code, **exc.detail},

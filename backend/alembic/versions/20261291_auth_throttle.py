@@ -31,6 +31,10 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("key", name=op.f("pk_auth_throttle")),
     )
+    # 保留期清扫按 updated_at 过滤（见 SqlAuthThrottle.cleanup_expired）
+    op.create_index(
+        "ix_auth_throttle_updated_at", "auth_throttle", ["updated_at"]
+    )
 
 
 def downgrade() -> None:

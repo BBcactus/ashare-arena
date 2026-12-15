@@ -42,7 +42,11 @@ from app.identity.application.skill_package import (
     render_skill_body,
 )
 from app.identity.application.users import GetMyAgent, ListMyAgents
-from app.identity.domain.throttle import RateLimitPolicy, pairing_exchange_ip_key
+from app.identity.domain.throttle import (
+    RateLimitPolicy,
+    opaque_ip,
+    pairing_exchange_ip_key,
+)
 from app.identity.infrastructure.agent_environment import (
     contest_rows,
     environment_snapshot,
@@ -54,7 +58,7 @@ from app.identity.infrastructure.config_request_repository import (
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.identity.infrastructure.throttle import SqlAuthThrottle
-from app.shared.audit.context import client_ip
+from app.shared.audit.context import rate_limit_client_ip
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -270,10 +274,17 @@ async def exchange_pairing_code(request: Request, body: ExchangeBody):
     按来源 IP 做基本限流（VULN-05）：防高速猜码/刷接口；超限 429 `auth.rate_limited`
     + `Retry-After`。
     """
-    ip = client_ip(request, trust_proxy_headers=settings.trust_proxy_headers) or "unknown"
+    ip = rate_limit_client_ip(
+        request, trust_proxy_headers=settings.trust_proxy_headers
+    ) or "unknown"
+    ip_token = opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
     async with session_scope() as session:
-        outcome = await SqlAuthThrottle(session).consume(
-            pairing_exchange_ip_key(ip),
+        outcome = await SqlAuthThrottle(
+            session,
+            retention_hours=settings.auth_throttle_retention_hours,
+            cleanup_interval_seconds=settings.auth_throttle_cleanup_interval_seconds,
+        ).consume(
+            pairing_exchange_ip_key(ip_token),
             policy=RateLimitPolicy(
                 limit=settings.pairing_exchange_ip_max_requests,
                 window_minutes=settings.pairing_exchange_window_minutes,

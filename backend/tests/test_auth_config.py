@@ -17,6 +17,7 @@ from typing import NamedTuple
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
+from pydantic import ValidationError
 from sqlalchemy import text
 
 from app.core.auth_config import (
@@ -98,6 +99,46 @@ def test_prod_rejects_short_jwt_secret() -> None:
 
 def test_prod_accepts_strong_config() -> None:
     assert auth_config_problems(_prod_settings()) == []
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "user_login_max_attempts",
+        "user_login_ip_max_attempts",
+        "user_login_window_minutes",
+        "user_login_lock_minutes",
+        "user_register_ip_max_requests",
+        "user_register_window_minutes",
+        "pairing_exchange_ip_max_requests",
+        "pairing_exchange_window_minutes",
+        "admin_login_max_attempts",
+        "admin_login_lock_minutes",
+        "admin_login_window_minutes",
+        "admin_login_ip_max_attempts",
+        "auth_throttle_retention_hours",
+        "auth_throttle_cleanup_interval_seconds",
+    ],
+)
+def test_throttle_config_rejects_non_positive(field: str) -> None:
+    """0 / 负数阈值会让限流永久 429 或窗口永不结束，启动期直接拒绝。"""
+    with pytest.raises(ValidationError):
+        Settings(**{field: 0})
+
+
+def test_auth_throttle_ip_secret_falls_back_to_jwt_secret() -> None:
+    configured = Settings(
+        app_env="dev",
+        user_jwt_secret="jwt-secret-for-hash",
+        auth_throttle_ip_hash_secret="",
+    )
+    assert configured.auth_throttle_ip_secret == "jwt-secret-for-hash"
+    dedicated = Settings(
+        app_env="dev",
+        user_jwt_secret="jwt-secret-for-hash",
+        auth_throttle_ip_hash_secret="dedicated-hash-secret",
+    )
+    assert dedicated.auth_throttle_ip_secret == "dedicated-hash-secret"
 
 
 def test_prod_rejects_open_registration_without_invite_code() -> None:

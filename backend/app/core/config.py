@@ -346,14 +346,20 @@ class Settings(BaseSettings):
     # 认证防爆破（VULN-05，docs/security.md §一）：用户/admin 登录按「账号 + 来源 IP」
     # 两个维度记失败并临时锁定；注册与配对码兑换按来源 IP 固定窗口限额。
     # 计数落 `auth_throttle` 表（行锁串行化，跨进程/多实例安全）。
-    user_login_max_attempts: int = 5  # 单账号窗口内失败上限
-    user_login_ip_max_attempts: int = 20  # 单 IP 窗口内失败上限
-    user_login_window_minutes: float = 15.0
-    user_login_lock_minutes: float = 15.0
-    user_register_ip_max_requests: int = 5
-    user_register_window_minutes: float = 15.0
-    pairing_exchange_ip_max_requests: int = 20
-    pairing_exchange_window_minutes: float = 15.0
+    user_login_max_attempts: int = Field(default=5, ge=1)  # 单账号窗口内失败上限
+    user_login_ip_max_attempts: int = Field(default=20, ge=1)  # 单 IP 窗口内失败上限
+    user_login_window_minutes: float = Field(default=15.0, gt=0)
+    user_login_lock_minutes: float = Field(default=15.0, gt=0)
+    user_register_ip_max_requests: int = Field(default=5, ge=1)
+    user_register_window_minutes: float = Field(default=15.0, gt=0)
+    pairing_exchange_ip_max_requests: int = Field(default=20, ge=1)
+    pairing_exchange_window_minutes: float = Field(default=15.0, gt=0)
+    #: 节流行保留期 / 机会式清扫间隔（见 SqlAuthThrottle.cleanup_expired）。
+    #: 保留期必须大于最长窗口与锁定时长；默认 24h 远大于 15m。
+    auth_throttle_retention_hours: float = Field(default=24.0, gt=0)
+    auth_throttle_cleanup_interval_seconds: float = Field(default=600.0, gt=0)
+    #: `auth_throttle` 中 IP 的 HMAC 密钥；留空 = 用 `USER_JWT_SECRET`（非 dev 已校验强随机）。
+    auth_throttle_ip_hash_secret: str = ""
     # 新 agent 的默认授权（mandate 是硬约束，越权直接拒单）
     default_capital: float = 1_000_000.0
     # 本金池自助模拟入账（item 153）：模拟盘额度，不涉及真实资金。
@@ -375,10 +381,10 @@ class Settings(BaseSettings):
     admin_cookie_secure: bool = False  # 生产 HTTPS 环境置 True
     admin_session_hours: float = 8.0
     admin_idle_minutes: float = 30.0
-    admin_login_max_attempts: int = 5
-    admin_login_lock_minutes: float = 15.0
-    admin_login_window_minutes: float = 15.0
-    admin_login_ip_max_attempts: int = 20
+    admin_login_max_attempts: int = Field(default=5, ge=1)
+    admin_login_lock_minutes: float = Field(default=15.0, gt=0)
+    admin_login_window_minutes: float = Field(default=15.0, gt=0)
+    admin_login_ip_max_attempts: int = Field(default=20, ge=1)
     admin_password_min_length: int = 12
     # 首次启动自动建超管：两者都非空且库里没有任何管理员时才生效
     admin_bootstrap_username: str = ""
@@ -406,6 +412,11 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def auth_throttle_ip_secret(self) -> str:
+        """`auth_throttle` 的 IP HMAC 密钥：专用值优先，留空用 JWT secret。"""
+        return self.auth_throttle_ip_hash_secret or self.user_jwt_secret
 
 
 @lru_cache

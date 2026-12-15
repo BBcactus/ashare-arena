@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：安全整改 C 复审修复——并发注册、owner 配额、节流 TTL 与哈希线程池（2026-12-15）
+
+- **并发同名注册**：`RegisterUser` 在 `user_account.username` 唯一约束竞争处兜底——repository 捕获 `IntegrityError`（SQLSTATE 23505）后先 `rollback()`（同事务的 principal 一并回滚，不留孤儿），抛 domain `DuplicateUserAccountError`；application 映射成与串行重名完全相同的 `409 user.registration_failed`「注册失败，请检查填写信息」。新增真并发用例：3 轮 × 4 并发同名注册，每轮恰好 1 个 200、3 个同一 409，DB 里 1 个账号/1 个 principal，无 500/`IntegrityError`。
+- **owner 注册通道配额**：`POST /auth/register` 先用 `owner_key_matches` 判断合法 `X-ZT-Key`（不启用 dev owner:dev 兜底）；closed 模式经 `require_owner` 鉴权后直接开户，open 模式带有效 owner key 也不消耗匿名注册 IP 配额；匿名自助注册仍按 `USER_REGISTER_IP_MAX_REQUESTS` 限流。用例：owner 同 IP 15 分钟连开 6 个账号全 200，切回匿名后同 IP 第 3 次 429。
+- **`auth_throttle` 保留期 / IP 脱敏**：IP 不再明文入库——`opaque_ip()` 用 HMAC-SHA256（`AUTH_THROTTLE_IP_HASH_SECRET`，留空用 `USER_JWT_SECRET`）生成定长 key token；新增 `ix_auth_throttle_updated_at` 与 `SqlAuthThrottle.cleanup_expired()`（`updated_at < now - retention` 且不在锁定期时删除，`AUTH_THROTTLE_RETENTION_HOURS` / `AUTH_THROTTLE_CLEANUP_INTERVAL_SECONDS`）。`record_failure` / `consume` 按进程级间隔机会式清扫；并发清扫靠 Postgres 行锁与 READ COMMITTED 重新判断条件，不误删活跃 key。用例：旧行删除、锁定中的旧 `updated_at` 行保留、两个并发清扫后活跃行仍在且计数继续推进。
+- **哈希移出事件循环**：注册 `hash_password`、用户登录 `verify_password_constant_work`、管理员登录 `verify_password` / `_burn_password_check` 全部 `asyncio.to_thread`；登录在 hash 前先查账号与 IP 维度锁，IP 锁后直接 429，不再为随机用户名消耗 PBKDF2/scrypt。用例：hash 阻塞期间事件循环仍能执行 ticker（非墙钟阈值）；IP 锁后第二个请求 429 且 hash 调用次数不增加。
+- **XFF / 可信代理**：认证限流改用 `rate_limit_client_ip`——`TRUST_PROXY_HEADERS=true` 时取 `X-Forwarded-For` **最右值**（最近可信代理追加），客户端伪造/旋转最左值不能绕过 IP 限流；审计 `client_ip` 仍取最左段。多段 XFF 旋转用例锁住该口径。
+- **账号锁定 DoS 恢复路径**：新增 `POST /api/v1/admin/users/{id}/unlock`（`identity:user:write`）清除用户名维度锁定并写 `admin.user.unlock` 审计；来源 IP 锁随窗口到期。文档写明「5 次错口令可恶意锁人」的取舍、阈值可调与恢复路径；单测 + 真库 HTTP 用例覆盖锁定→管理员解锁→正确口令登录成功。
+- **管理员停用不再回显 ID**：`LoginAdmin` 停用分支去掉 `detail.admin_user_id`；已知管理员的 UUID 通过异常私有属性只传给 `admin.login.failed` 审计 `actor_id`，HTTP body 不含。用例断言停用/未知响应无 `admin_user_id`，审计 actor_id 仍是 UUID。
+- **配置正数校验**：所有新增阈值/窗口/锁定时长/保留期/清扫间隔改成 pydantic `Field(ge=1/gt=0)`，`0` 或负数启动即 fail；`.env.example` 与 `docs/deployment.md` 增加升级必做（迁移、注册开关/邀请码、反代 XFF）说明。
+- **验证**（临时库 `arena_r131f_1541165_c031df51a298`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`APP_ENV=dev`、去代理变量，跑完 `DROP DATABASE ... WITH (FORCE)`）：目标集 `pytest tests/test_user_auth.py tests/test_admin_auth.py tests/test_auth_config.py tests/test_auth_rate_limit.py -q` → **114 passed**；全量 `pytest tests -q -p no:randomly` → **6969 passed / 70 skipped / 0 failed（381.84s，exit 0）**；`ruff check app tests` → All checks passed；`mypy app` → **540 errors / 119 files**（与 `origin/develop` 基线 540 一致，0 新增）；`check_docs.py` → 0 error/0 warning；`check-layering.py` → 0 新增/4 存量；`check-migration.py` → 139 迁移/0 新增/1 存量/单头；`alembic check` → No new upgrade operations；`alembic_roundtrip_smoke --from-rev 20261290_order_skip_visibility` → 4 步通过；`check_changelog_monotonic` → 575 段 → 576 段；前端 `npx tsc -b --noEmit` / `npm run lint` / `npm run build` 均 exit 0（UI lint 新增 0）。
+- **故障注入（临时改回 → 红，恢复 → 绿）**：去掉 `RegisterUser` 的 `DuplicateUserAccountError` → 409 映射后并发注册用例 **1 failed**（`DuplicateUserAccountError` 透出，证明唯一冲突兜底真的被并发命中）；把用户登录恒成本校验改回事件循环同步调用后非阻塞用例 **1 failed**（`loop_ran=False`）。其余测试全绿。
+
 ### ✅ 已落地：安全整改 C——登录/注册限流、锁定与用户名枚举收敛（扫描报告 VULN-05 / P-D，2026-12-15）
 
 - **背景**：内网实例安全扫描 VULN-05（中）：`POST /auth/register` 无频率限制（匿名可无限注册，每号自动 100 万虚拟资金与账户配额）、重名 409 回显用户名（枚举通道）；`POST /auth/login` 10 连发无 429/锁定，且不存在账号跳过 PBKDF2 240000 轮（0.28s 级时序枚举）；`/admin/auth/login` 有账号锁但无 IP 维度、锁定返回 403、错误 detail 回显 `admin_user_id`/剩余次数。P-D：核对注册/资料入口不接受 `is_admin`/`role` 等权限字段。
