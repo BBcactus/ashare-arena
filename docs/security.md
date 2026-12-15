@@ -110,3 +110,54 @@ code_anchor: [backend/app/shared/security]
 - **风控只读接口**：`GET /risk/kill-switch`、`GET /risk/protection` 需 agent 身份（`AgentIdentityDep`；MCP `risk_get` 带 agent apikey 正常读），匿名 401；`POST /risk/kill-switch` 仍是 owner 通道。
 - **配对码签发（VULN-12）**：两个签发入口都必须鉴权——`POST /agents/{agent_id}/pairing-code` 走 owner 通道（`OwnerDep`）；`POST /my/agents/{agent_id}/pairing-code` 走用户 JWT（`UserDep`）+ 归属校验（只能签自己名下未软删 agent，他人/软删 404 `agent.not_owned`）。`POST /pairing/exchange` 公开，但一次性、24h 过期、审计照旧（无效 404、已用/过期 403）。**一次性由数据库原子闸保证**：兑换时 `UPDATE pairing_code SET used_at=now() WHERE id=:id AND used_at IS NULL RETURNING id`，只有抢到行的请求继续发 key，并发多路兑换恰好 1 成功、其余 403；应用层「先查 used_at 再写」的 TOCTOU 已移除。**软删是终态**：`IssuePairingCode` / `ExchangePairingCode` 都拒绝 `deleted_at` 非空的 agent，`DeleteAgent` 在软删/硬删时把该 agent 未兑换的配对码一并置 `used_at`，旧码不能把删掉的 agent 换回可用 apikey。
 - **默认上下文读端点（VULN-02）**：`/agent/me`、`/chat/messages`、`/activity`、`/watchlist`、`/portfolio/account`、`/agents/{id}/memory/files`、`/agents/{id}/outputs`、`/listener/status`、`/chat/acp-sessions`、`/wakes`、`POST /turns/{batch}/cancel`、`/strategy/roles`、`/strategy/playbooks` 全部要求身份；dev flag 关闭或非 dev 时匿名 401/403。用户 JWT 名下没有 agent 时，agent 作用域接口返回 404 `agent.none` / `agent.not_owned`，不会落到默认 agent 或别人 agent；`/strategy/*` 是产品既有口径：登录用户（即使无 agent）可读目录，匿名仍 401。
+
+## 十一、安全响应头与接口文档暴露（安全整改 D）
+
+### 11.1 安全响应头（VULN-09）
+
+应用层由 `backend/app/core/middleware.py::SecurityHeadersMiddleware` 统一注入。它是**纯 ASGI 中间件**（只改 `http.response.start` 的 headers，不缓冲 body，SSE / 流式响应原样透传），并且通过 `ArenaFastAPI.build_middleware_stack` 包在 Starlette `ServerErrorMiddleware` **之外**——未捕获异常的 500 由后者直接生成响应，普通 `add_middleware` 会漏掉这层。
+
+所有**经 ASGI 的响应**（2xx / 4xx / 500 / 流式 / 文件下载）都带（uvicorn/协议层直接拒绝的 400 不进入应用中间件，不带）：
+
+| 响应头 | 值 | 说明 |
+|---|---|---|
+| `X-Content-Type-Options` | `nosniff` | 禁止 MIME 嗅探 |
+| `X-Frame-Options` | `DENY` | 不允许被 iframe 嵌入（与 CSP `frame-ancestors 'none'` 双保险；后端不提供需要同源 iframe 的页面） |
+| `Referrer-Policy` | `no-referrer` | 不外泄来源 URL |
+| `Permissions-Policy` | `geolocation=(), microphone=(), camera=()` | 关闭不需要的浏览器能力 |
+| `X-XSS-Protection` | `0` | 现代推荐值：显式关闭旧版浏览器的 XSS 过滤器（其反射型内容泄露已被利用；现代浏览器已移除）。保留该头是为满足扫描基线并声明「关闭」 |
+| `Content-Security-Policy` | JSON API：`default-src 'none'; frame-ancestors 'none'`；文档页（`/docs`、`/redoc`、`/docs/oauth2-redirect`，兼容 `root_path` 前缀）：允许内联脚本与 `cdn.jsdelivr.net` / Google Fonts 的页面 CSP（见 `middleware.py::CSP_DOCS`） | API 响应不加载任何资源；Swagger/Redoc HTML 需要内联初始化脚本和 CDN 资源，单独放行。文档关闭时（非 dev 或 `OPENAPI_ENABLED=false`）`/docs` 404 也按 API 严格 CSP，不带 `unsafe-inline`/CDN 来源 |
+| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` | **只在 HTTPS 请求发送**：`scope["scheme"] == "https"`，或 `TRUST_PROXY_HEADERS=true` 且 `X-Forwarded-Proto` 最右值为 `https`（重复同名头取最后一个，与 uvicorn `ProxyHeadersMiddleware` 的「后者覆盖前者」一致；逗号多值链由应用层额外取最右一段——uvicorn 对不精确等于 `http/https/ws/wss` 的整值直接忽略，这一条是应用层自己的规则。方向是应用层更保守：最右 = 最近一层可信代理追加的值，最左可被客户端自带头伪造）。`includeSubDomains` 覆盖所有子域，上线前确认所有子域支持 HTTPS |
+| `Server` | 删除 | 中间件剔除响应里已有的 `Server` 头；`backend/run.py` 同时给 uvicorn 加 `--no-server-header`（uvicorn 的 `server: uvicorn` 在 ASGI 之外拼接，只能靠启动参数去掉）。nginx 侧另配 `server_tokens off`（见 `deployment.md`） |
+
+**HSTS 信任边界（评审 P2-1 实测）**：uvicorn 默认 `proxy_headers=True`、`forwarded_allow_ips=127.0.0.1,::1`，会把来自 loopback 的 `X-Forwarded-Proto: https` 直接改写成 `scope["scheme"] = "https"`——即使 `TRUST_PROXY_HEADERS=false`，明文 HTTP 也会发 HSTS（`client` 也会被 `X-Forwarded-For` 改写）。因此 `backend/run.py` 按 `TRUST_PROXY_HEADERS` 显式给 uvicorn 传 `--no-proxy-headers`（默认 false，关闭 uvicorn 这层，信任边界只在应用层一处）/ `--proxy-headers`（true 时开启）；**绕过 `run.py` 手敲 uvicorn 命令部署时也必须带上对应参数**。按 `run.py` 默认启动时，HTTP 明文请求（含 loopback 伪造的 `X-Forwarded-Proto: https`）不发 HSTS；`TRUST_PROXY_HEADERS=true` 且最右值为 `https` 才发。
+
+保留 `X-Trace-Id` 与 CORS 白名单行为不变（`CORS_ORIGINS` 默认仅 localhost，不放宽为 `*`）。前端静态资源若由 nginx 直接托管，静态页面的安全头与 CSP 在 nginx 配（`deployment.md` 二·补·2）。
+
+### 11.2 接口文档暴露开关（VULN-08）
+
+- 默认：`APP_ENV` 为 `dev` / `test` / `local` 时注册 `/docs`、`/redoc`、`/openapi.json`；其余环境（含未设置 `APP_ENV`）**不注册**（404）。
+- 配置项 `OPENAPI_ENABLED`（`Settings.openapi_enabled`，`bool | None`）：`None` = 按上述环境默认；`true` = 显式公开（**匿名可读**，部署方必须在反代/网络层限制访问）；`false` = 即使在 dev 也关闭。
+- 实现：`backend/app/core/openapi_security.py::openapi_paths(settings)` 传给 `FastAPI(docs_url=..., redoc_url=..., openapi_url=...)`；关闭时三者皆 `None`。
+
+### 11.3 OpenAPI 安全声明
+
+`app.openapi()` 生成规范后由 `core/openapi_security.py::apply_openapi_security` 按**每个 operation 实际挂载的鉴权依赖**补齐 `components.securitySchemes`、`operation.security` 与受保护操作的 401/403 响应（`ErrorEnvelope`）。声明与实际鉴权一致，不改变运行时行为：
+
+| securityScheme | 定义 | 对应运行时依赖 |
+|---|---|---|
+| `UserJwt` | `http` / `bearer` / `bearerFormat: JWT` | `require_user`；`require_agent` 的用户 JWT 分支（可带 `X-Arena-Agent` 选 agent）；`require_owner_identity` |
+| `AgentApiKey` | `apiKey` / `header` / `X-API-Key` | `require_agent` / `require_read_agent` / `require_agent_scope` 等的 agent apikey 分支 |
+| `AgentBearer` | `http` / `bearer` | 同上，`Authorization: Bearer <apikey>`（与 `X-API-Key` 等价） |
+| `OwnerKey` | `apiKey` / `header` / `X-ZT-Key` | `require_owner`、`require_owner_or_service`、`require_event_publisher`、`require_wakes_reader`；`require_owner_when_registration_closed`（条件鉴权：运行时会按 `USER_REGISTRATION_OPEN` 判断；**声明在同一开关下生成**——开启（默认）匿名 `{}` 可用且 `OwnerKey` 亦可，关闭则只有 `OwnerKey`、不含匿名分支，operation description 同步说明） |
+| `ServiceToken` | `apiKey` / `header` / `X-Arena-Service-Token` | `require_owner_or_service`、`require_event_publisher` |
+| `AdminSession` | `apiKey` / `cookie` / `admin_session`（默认名，随 `ADMIN_COOKIE_NAME` 配置） | `require_admin(...)`（管理后台 Cookie 会话） |
+| `AdminRequestHeader` | `apiKey` / `header` / `X-Admin-Request` | `require_csrf`：admin 写方法（POST/PUT/PATCH/DELETE）必须带 `X-Admin-Request: 1`；`POST /api/v1/admin/auth/login` 与 `/auth/logout` 直接挂该依赖（`security: [{"AdminRequestHeader": []}]`） |
+
+- 语义：同一 requirement 对象里的多个 scheme 是 **AND**（如写操作 admin 的 `{"AdminSession": [], "AdminRequestHeader": []}`）；数组里多个对象之间是 **OR**（如 `require_agent` → `UserJwt` 或 `AgentApiKey` 或 `AgentBearer`）；`{}` 表示匿名可用（条件鉴权用）。
+- `require_event_publisher`（`POST /api/v1/events`）**不接受用户 JWT**：声明为 `OwnerKey` / `ServiceToken` / agent apikey 三选一。`require_owner_identity`（人发消息入口）只声明 `UserJwt`（agent apikey 会 403）。
+- 公开操作显式 `security: []`，清单由 `backend/tests/test_security_headers_openapi.py::PUBLIC_OPERATIONS` 锁定（含 health、market 只读、auth login、pairing exchange、listener 分发、飞书回调、analysis screen 只读等；**运维触发与风控只读操作不在此列**，见安全整改 A）。新增未分类路由会让测试变红。`POST /api/v1/auth/register` 是条件鉴权，security 按当前 `USER_REGISTRATION_OPEN` 生成（开启 `OwnerKey` OR 匿名 `{}`，关闭只有 `OwnerKey`），不在公开白名单里；飞书回调 `POST /api/v1/channels/feishu/events` 的鉴权是 handler 内验签（无传输层 scheme），operation description 已注明。
+- **handler 体内直调鉴权函数的守卫**：`tests/test_security_headers_openapi.py::test_route_handlers_do_not_bypass_dependency_auth` 静态扫描每个 operation 的 endpoint 源码，禁止在 handler 体内直接调用 `require_*`（如原 `register` 里的 `require_owner(request)`）——这类调用对 FastAPI 依赖图不可见，会被 OpenAPI 静默标成公开；必须写成依赖（如 `require_owner_when_registration_closed`、`Depends(require_csrf)`）或显式登记并保证 security 非空。
+- **运维触发 / 风控只读操作**：`GET /api/v1/system/schedule`、`POST /api/v1/system/schedule/run`、`POST /api/v1/system/pulse`、`POST /api/v1/system/expire-plans`、`POST /api/v1/trading/roll-t1` 已挂 `OwnerOrServiceDep`，OpenAPI 声明为 `OwnerKey` / `ServiceToken`；`GET /api/v1/risk/kill-switch|protection` 已挂 `AgentIdentityDep`，声明为 `AgentApiKey` / `AgentBearer` / `UserJwt`；均不在公开白名单。`POST /api/v1/analysis/screen/query|explain` 仍公开只读（`security: []`）。
+- **dev 匿名兜底（安全整改 A）**：只有 `APP_ENV=dev/test/local`、`DEV_ANONYMOUS_FALLBACK=true`、`API_AUTH_REQUIRED=false` 三者同时满足时，`require_agent` 才允许匿名回落到默认在册 agent；默认关闭。非 dev 启动校验强制 `API_AUTH_REQUIRED=true` 且拒绝误开该 flag（`core/auth_config.py`），不影响上述生产语义。
+- MCP 的 `/mcp`、`/mcp/account` 是独立 ASGI 挂载（不在 OpenAPI 里），鉴权在传输层由 `McpAuthMiddleware` 处理。

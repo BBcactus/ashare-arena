@@ -202,6 +202,18 @@ ReadAgentIdentityDep = Annotated[AgentIdentity, Depends(require_read_agent)]
 OwnerDep = Annotated[str, Depends(require_owner)]
 
 
+async def require_owner_when_registration_closed(request: Request) -> None:
+    """`POST /auth/register` 的条件鉴权：自助注册关闭时才要求 owner key（评审 P2-3）。
+
+    写成 FastAPI 依赖而不是 handler 体内的 `if ...: await require_owner(request)`，
+    是为了让 OpenAPI 依赖图能看到它——原来写在 handler 体内，规范把 register
+    静默标成了公开（`security: []`）。开启 `USER_REGISTRATION_OPEN`（默认）时匿名
+    可用，关闭后必须带 `X-ZT-Key`；OpenAPI 对应声明为 `OwnerKey` OR 匿名 `{}`。
+    """
+    if not settings.user_registration_open:
+        await require_owner(request)
+
+
 async def require_owner_identity(identity: AgentIdentityDep) -> AgentIdentity:
     """「人」这一侧的 agent 身份：用户 JWT 或本地 dev 无凭证兜底；agent apikey 一律 403。
 

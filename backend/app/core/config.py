@@ -123,6 +123,18 @@ class Settings(BaseSettings):
     # 审计 client_ip 是否信 `X-Forwarded-For`：默认**不信**——这个头谁都能自带，
     # 信了等于允许伪造 IP；只有确实跑在 nginx/SLB 后面（由它覆写该头）才置 True
     trust_proxy_headers: bool = False
+    #: 接口文档（/docs、/redoc、/openapi.json）开关（安全整改 D：VULN-08）。
+    #: None = 按 APP_ENV 默认：dev/test/local 开，非 dev 关（404）。非 dev 即使显式
+    #: 置 True 也是匿名公开，部署方必须在反代/网络层加访问限制（docs/security.md）。
+    openapi_enabled: bool | None = None
+
+    @field_validator("openapi_enabled", mode="before")
+    @classmethod
+    def _blank_openapi_enabled_as_none(cls, value: object) -> object:
+        # .env 里写 `OPENAPI_ENABLED=`（留空）按「按环境默认」处理，而不是 bool 校验报错
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     # 数据源网络（东财边缘钉 IP，见 app/shared/net/edge.py）
     em_edge_enabled: bool = True
