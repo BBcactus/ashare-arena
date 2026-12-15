@@ -94,7 +94,7 @@ from app.competition.application.contests import AdvanceContestPhases, ScanConte
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.auth_config import validate_auth_settings
-from app.core.config import settings
+from app.core.config import settings, validate_request_body_settings
 from app.core.middleware import SecurityHeadersMiddleware, TraceMiddleware
 from app.core.openapi_security import apply_openapi_security, openapi_paths
 from app.core.request_body_limit import RequestBodyLimitMiddleware
@@ -323,6 +323,8 @@ async def lifespan(app: FastAPI):
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # 安全/成本闸门的配置先于一切副作用校验：dev 也拒绝静默降级。
+    validate_request_body_settings(settings)
     # 鉴权配置先于一切副作用校验（item 92）：非 dev 环境的弱配置直接拒绝启动，
     # 不能等到匿名请求用 dev 兜底建出 agent/签出 apikey 才发现。
     for warning in validate_auth_settings(settings):
@@ -1257,6 +1259,7 @@ app.add_middleware(
     max_body_frames=settings.max_request_body_frames,
     max_body_seconds=settings.max_request_body_seconds,
     min_body_rate=settings.max_request_body_min_rate_bytes_per_second,
+    trust_proxy_headers=settings.trust_proxy_headers,
 )
 app.add_middleware(
     CORSMiddleware,

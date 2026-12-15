@@ -496,6 +496,22 @@ class Settings(BaseSettings):
         return (value or "").strip()
 
 
+def validate_request_body_settings(settings_obj: Settings) -> None:
+    """请求体成本闸门的配置自检：配错就拒绝启动，dev 也不例外。
+
+    `MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND <= 0` 会让墙钟预算退化成固定的
+    `MAX_REQUEST_BODY_SECONDS` 秒（默认 30s），12MiB 正常上传会被 408 误杀，而且
+    没有任何提示——这类「关掉最低速率」的误配必须在启动时炸掉，不能静默降级。
+    """
+    if settings_obj.max_request_body_min_rate_bytes_per_second <= 0:
+        raise RuntimeError(
+            "MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND 必须 > 0"
+            f"（当前 {settings_obj.max_request_body_min_rate_bytes_per_second}）："
+            "<=0 会让请求体墙钟预算退化成固定 MAX_REQUEST_BODY_SECONDS 秒，"
+            "大文件正常上传会被 408 误杀"
+        )
+
+
 @lru_cache
 def get_settings() -> Settings:
     return Settings()

@@ -592,3 +592,88 @@ def test_bodyless_get_never_starts_body_timer() -> None:
     )
     assert status == 200
     assert body == b"ok"
+
+
+def test_timeout_message_reports_actual_budget_not_floor() -> None:
+    """408 文案写实际预算：128KiB@64KiB/s 是 2s，别固定成配置下限 30s/1s。"""
+    from app.core.request_body_limit import RequestBodyLimitMiddleware
+
+    receives: list[int] = []
+
+    async def reader_app(scope, receive, send) -> None:
+        while True:
+            message = await receive()
+            if message["type"] != "http.request" or not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def slow_receive() -> dict:
+        receives.append(1)
+        if len(receives) == 1:
+            return {"type": "http.request", "body": b"x", "more_body": True}
+        await asyncio.sleep(3600)
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    wrapped = RequestBodyLimitMiddleware(
+        reader_app,
+        max_body_bytes=LIMIT,
+        max_body_seconds=0.05,
+        min_body_rate=4096,
+    )
+    status, body = _run_isolated(
+        _collect(
+            wrapped,
+            _scope(
+                "POST",
+                "/api/v1/rooms/1/messages",
+                {"host": "test", "content-length": "2048"},
+            ),
+            slow_receive,
+        ),
+        timeout=5,
+    )
+
+    assert status == 408
+    message = json.loads(body)["data"]["message"]
+    assert "0.5 秒" in message  # max(0.05, 2048 / 4096)
+    assert "0.05" not in message
+
+
+async def test_rejection_is_logged_without_body_content(caplog) -> None:
+    """411 命中要留 warning：path/client/declared/received 可排障，但不记 body。"""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="app.core.request_body_limit")
+    status, _, _ = await _call_asgi(
+        _app(),
+        method="GET",
+        path="/",
+        headers={"host": "test", "transfer-encoding": "chunked"},
+        chunks=[b"secret-body"],
+    )
+
+    assert status == 411
+    records = [r for r in caplog.records if r.name == "app.core.request_body_limit"]
+    assert records, "安全控制命中没有任何日志"
+    text = records[-1].getMessage()
+    assert "request_body.rejected" in text
+    assert "status=411" in text
+    assert "code=request.chunked_not_allowed" in text
+    assert "path=/" in text
+    assert "client=127.0.0.1" in text
+    assert "secret-body" not in text  # 不把请求体写进日志
+
+
+def test_min_body_rate_must_be_positive() -> None:
+    """`MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND <= 0` 启动即拒绝（dev 也一样）。"""
+    import pytest
+
+    from app.core.config import Settings, validate_request_body_settings
+
+    bad = Settings(app_env="dev", max_request_body_min_rate_bytes_per_second=0)
+    with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_MIN_RATE_BYTES_PER_SECOND"):
+        validate_request_body_settings(bad)
+    validate_request_body_settings(
+        Settings(app_env="dev", max_request_body_min_rate_bytes_per_second=1)
+    )

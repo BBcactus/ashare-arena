@@ -36,11 +36,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import Any
 
-from starlette.requests import ClientDisconnect
+from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from app.shared.audit.context import client_ip
+
+logger = logging.getLogger(__name__)
 
 #: 稳定错误码（前端按 `data.code` 判断）。
 BODY_TOO_LARGE_CODE = "request.body_too_large"
@@ -100,6 +105,7 @@ class RequestBodyLimitMiddleware:
         max_body_frames: int | None = None,
         max_body_seconds: float = DEFAULT_MAX_BODY_SECONDS,
         min_body_rate: int = DEFAULT_MIN_BODY_RATE,
+        trust_proxy_headers: bool = False,
     ) -> None:
         self.app = app
         self.max_body_bytes = max_body_bytes
@@ -111,6 +117,8 @@ class RequestBodyLimitMiddleware:
         )
         self.max_body_seconds = max_body_seconds
         self.min_body_rate = min_body_rate
+        #: 日志里的 client 与审计 `client_ip` 同口径（信任代理时才读 XFF 最左段）。
+        self.trust_proxy_headers = trust_proxy_headers
 
     def body_budget(self, expected: int | None) -> float:
         """读 body 的总预算：`max_body_seconds` 是下限，字节多时按最低速率放大。
@@ -130,14 +138,15 @@ class RequestBodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        declared = _declared_length(scope)
         if _is_chunked(scope):
             # 帧/墙钟只能在「下游读 body」时计数；不读 body 的路由绕得过，所以
             # 在协议层直接拒绝 chunked（浏览器/SDK/httpx(bytes) 都带 Content-Length）。
+            self._log_rejection(scope, 411, BODY_CHUNKED_CODE, declared, 0)
             await self._reject(send, 411, BODY_CHUNKED_CODE, self._chunked_message())
             return
-
-        declared = _declared_length(scope)
         if declared is not None and declared > self.max_body_bytes:
+            self._log_rejection(scope, 413, BODY_TOO_LARGE_CODE, declared, 0)
             await self._reject(send, 413, BODY_TOO_LARGE_CODE, self._bytes_message())
             return
         # 只用于判断「是否启用墙钟」；实际剩余时间按实收字节动态计算。
@@ -159,6 +168,7 @@ class RequestBodyLimitMiddleware:
             nonlocal rejected
             if rejected is None:
                 rejected = (status, code, message)
+                self._log_rejection(scope, status, code, declared, received)
 
         async def guarded_send(message: Message) -> None:
             nonlocal response_started, reject_sent
@@ -182,14 +192,19 @@ class RequestBodyLimitMiddleware:
             if started_at is None:
                 started_at = time.monotonic()
             expected = max(declared or 0, received)
-            remaining = started_at + self.body_budget(expected) - time.monotonic()
+            allowance = self.body_budget(expected)
+            remaining = started_at + allowance - time.monotonic()
             if remaining <= 0:
-                mark_rejected(408, BODY_TIMEOUT_CODE, self._timeout_message())
+                mark_rejected(
+                    408, BODY_TIMEOUT_CODE, self._timeout_message(allowance)
+                )
                 return _DISCONNECT
             try:
                 return await asyncio.wait_for(receive(), timeout=remaining)
             except TimeoutError:
-                mark_rejected(408, BODY_TIMEOUT_CODE, self._timeout_message())
+                mark_rejected(
+                    408, BODY_TIMEOUT_CODE, self._timeout_message(allowance)
+                )
                 return _DISCONNECT
 
         async def guarded_receive() -> Message:
@@ -245,8 +260,29 @@ class RequestBodyLimitMiddleware:
     def _frames_message(self) -> str:
         return f"请求体分片超过 {self.max_body_frames} 帧上限"
 
-    def _timeout_message(self) -> str:
-        return f"读取请求体超过 {self.max_body_seconds:g} 秒预算"
+    def _timeout_message(self, budget: float) -> str:
+        """写实际预算而不是配置下限：128KiB@64KiB/s 是 2s，10MiB 是 160s。"""
+        return f"读取请求体超过 {budget:g} 秒预算"
+
+    def _log_rejection(
+        self,
+        scope: Scope,
+        status: int,
+        code: str,
+        declared: int | None,
+        received: int,
+    ) -> None:
+        """安全控制命中要可观测：path/declared/received/client，绝不记 body 内容。"""
+        logger.warning(
+            "request_body.rejected status=%s code=%s path=%s client=%s "
+            "declared=%s received=%s",
+            status,
+            code,
+            scope.get("path", ""),
+            client_ip(Request(scope), trust_proxy_headers=self.trust_proxy_headers),
+            declared,
+            received,
+        )
 
     def _chunked_message(self) -> str:
         return "不接受 chunked 请求体：请带 Content-Length（411 Length Required）"
