@@ -165,6 +165,9 @@ class UserAccount:
     #: 签发时写进 token 的 `ver`，请求回库比对不等即 401。加列前签发的 token
     #: 没有 `ver`，按 0 处理——账号没改过口令时继续有效。
     token_version: int = 0
+    #: agent 凭据水位：管该用户名下的 apikey 与未兑换配对码。口令重置默认也 +1
+    #: （全量轮换）；显式选择「保留 agent 凭据」时不动，旧 apikey/配对码继续可用。
+    credential_version: int = 0
     last_login_at: datetime | None = None
     created_at: datetime | None = None
 
@@ -194,9 +197,9 @@ class ApiKey:
     last_used_at: datetime | None
     created_at: datetime | None = None
     revoked_at: datetime | None = None
-    #: 签发时 owner 的 `user_account.token_version`（迁移 `20261294_credential_token_ver`）。
-    #: owner 改口令后版本 +1，本 key 随即失效（`auth.apikey_stale`）。
-    user_token_version: int = 0
+    #: 签发时 owner 的 `user_account.credential_version`（迁移 `20261295_cred_version_split`）。
+    #: owner 口令重置且选择轮换 agent 凭据时 +1，本 key 随即失效（`auth.apikey_stale`）。
+    user_credential_version: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,8 +214,9 @@ class PairingCode:
     used_at: datetime | None
     engine: AgentEngine | None = None
     created_at: datetime | None = None
-    #: 签发时 owner 的 `user_account.token_version`；未兑换的码在口令重置后同样失效。
-    user_token_version: int = 0
+    #: 签发时 owner 的 `user_account.credential_version`；未兑换的码在口令重置
+    #:（且选择轮换凭据）后同样失效。
+    user_credential_version: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,10 +242,11 @@ class AgentIdentity:
     agent: Agent
     api_key_id: int | None = None
     user_id: UUID | None = None  # 走用户 JWT 选 agent 时记下是谁（审计归因）
-    #: 连接建立时这份凭证绑定的 owner 与当时的 `token_version`（SSE 长连接复查用）。
+    #: 连接建立时这份凭证绑定的 owner 与当时的水位（SSE 长连接复查用）。
+    #: JWT → `token_version`；apikey → `credential_version`。
     #: None = 无版本绑定的凭证（dev 兜底 / 平台 agent 的 owner 通道 key），不复查。
     auth_user_id: UUID | None = None
-    auth_token_version: int | None = None
+    auth_version: int | None = None
 
     @property
     def is_owner(self) -> bool:

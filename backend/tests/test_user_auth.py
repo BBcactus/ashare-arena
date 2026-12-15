@@ -132,6 +132,16 @@ class FakeRepo:
         self.users[user_account_id] = replace(user, token_version=new_version)
         return new_version
 
+    async def bump_user_credential_version(self, user_account_id: int) -> int | None:
+        user = self.users.get(user_account_id)
+        if user is None:
+            return None
+        new_version = user.credential_version + 1
+        self.users[user_account_id] = replace(
+            user, credential_version=new_version
+        )
+        return new_version
+
     async def update_user_status(
         self, user_account_id: int, *, status: str
     ) -> UserAccount | None:
@@ -744,6 +754,7 @@ async def test_admin_reset_bumps_token_version_once_per_reset():
 
     await ResetUserPassword(repo).execute(user.id, password="brand-new-pass")
     assert repo.users[user.id].token_version == 1
+    assert repo.users[user.id].credential_version == 1  # 默认全量轮换 agent 凭据
     # 旧 token（ver=0）与新账号（ver=1）不匹配 → 视为失效。
     assert token_version_matches({"ver": 0}, repo.users[user.id]) is False
 
@@ -755,6 +766,20 @@ async def test_admin_reset_bumps_token_version_once_per_reset():
     # 再重置一次只再 +1，不会一次调用加两级。
     await ResetUserPassword(repo).execute(user.id, password="another-pass")
     assert repo.users[user.id].token_version == 2
+    assert repo.users[user.id].credential_version == 2
+
+
+async def test_admin_reset_can_keep_agent_credentials():
+    from app.identity.application.admin_users import ResetUserPassword
+
+    repo, user = await _registered()
+    result = await ResetUserPassword(repo).execute(
+        user.id, password="brand-new-pass", revoke_agent_credentials=False
+    )
+    assert result.agent_credentials_revoked is False
+    # 会话总是失效，agent 凭据水位不动。
+    assert repo.users[user.id].token_version == 1
+    assert repo.users[user.id].credential_version == 0
 
 
 async def test_admin_reset_unknown_user_is_404_not_silent():

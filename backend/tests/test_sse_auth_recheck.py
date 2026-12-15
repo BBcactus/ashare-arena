@@ -19,12 +19,15 @@ from starlette.requests import Request
 from starlette.responses import StreamingResponse
 
 from app.agent.api import routes as agent_routes
+from app.identity.api import deps as identity_deps
 from app.identity.application.admin_users import ResetUserPassword
+from app.identity.application.agents import Authenticate, IssueApiKey
 from app.identity.application.users import RegisterUser
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.events.api import routes as event_routes
 from app.shared.infra.db import session_scope
+from app.shared.kernel.time import now_utc
 
 LOOP_SCOPE = "session"
 module_loop = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
@@ -93,8 +96,44 @@ async def _identity(user_id: uuid.UUID, agent_id: uuid.UUID) -> AgentIdentity:
         api_key_id=None,
         user_id=user.id,
         auth_user_id=user.id,
-        auth_token_version=user.token_version,
+        auth_version=user.token_version,
     )
+
+
+async def _login(client: AsyncClient, username: str, password: str = PASSWORD) -> str:
+    resp = await client.post(
+        "/api/v1/auth/login", json={"username": username, "password": password}
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["data"]["access_token"]
+
+
+async def _issue_key(agent_id: uuid.UUID) -> tuple[str, int]:
+    async with session_scope() as session:
+        plain, key = await IssueApiKey(SqlIdentityRepository(session)).execute(
+            agent_id=agent_id, name="sse-test"
+        )
+    return plain, key.id
+
+
+async def _identity_from_key(plain_key: str) -> AgentIdentity:
+    async with session_scope() as session:
+        identity = await Authenticate(SqlIdentityRepository(session)).execute(plain_key)
+    assert identity is not None
+    return identity
+
+
+async def _revoke_key(key_id: int) -> None:
+    async with session_scope() as session:
+        await SqlIdentityRepository(session).revoke_api_key(key_id, now_utc())
+
+
+async def _expire_key(key_id: int) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE apikey SET expires_at = now() - interval '1 minute' WHERE id = :id"),
+            {"id": key_id},
+        )
 
 
 async def _reset(user_id: uuid.UUID) -> None:
@@ -241,3 +280,70 @@ async def test_chat_stream_recheck_keeps_valid_connection_open(
     assert AUTH_REVOKED not in text_out
     assert "still-valid-1" in text_out
     assert "still-valid-2" in text_out
+
+async def _open_chat_stream(identity: AgentIdentity):
+    return agent_routes.stream_chat_messages(
+        request=_stream_request(), identity=identity, after_id=0, limit=100
+    )
+
+
+@module_loop
+async def test_chat_stream_revokes_identity_built_by_user_identity(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """身份由 `deps.user_identity` 真实装配，而不是测试手搓快照。
+
+    `user_identity` 若不再把 `auth_user_id` / `auth_version` 写进 `AgentIdentity`，
+    复查会因「无版本绑定」直接放行，本用例拿不到 `auth_revoked` → 必须变红。
+    """
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    tag = _tag()
+    user_id, agent_id = await _seed_user_and_agent(tag)
+    token = await _login(api_client, tag)
+    identity = await identity_deps.user_identity(token, str(agent_id))
+    assert identity.auth_user_id == user_id
+    assert identity.auth_version == 0
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _reset(user_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+
+
+@module_loop
+async def test_chat_stream_stops_when_apikey_revoked(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """SSE 复查与 `Authenticate` 同判据：key 被显式吊销后立即收流。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    _user_id, agent_id = await _seed_user_and_agent(_tag())
+    plain, key_id = await _issue_key(agent_id)
+    identity = await _identity_from_key(plain)
+    assert identity.api_key_id == key_id
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _revoke_key(key_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+
+
+@module_loop
+async def test_chat_stream_stops_when_apikey_expires(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """过期 apikey 的已建立连接同样要在复查时收流。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    _user_id, agent_id = await _seed_user_and_agent(_tag())
+    plain, key_id = await _issue_key(agent_id)
+    identity = await _identity_from_key(plain)
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _expire_key(key_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1

@@ -53,10 +53,17 @@ async def _me(client: AsyncClient, token: str):
     )
 
 
-async def _reset(user_id: uuid.UUID, *, password: str | None = None) -> None:
+async def _reset(
+    user_id: uuid.UUID,
+    *,
+    password: str | None = None,
+    revoke_agent_credentials: bool = True,
+) -> None:
     async with session_scope() as session:
         await ResetUserPassword(SqlIdentityRepository(session)).execute(
-            user_id, password=password
+            user_id,
+            password=password,
+            revoke_agent_credentials=revoke_agent_credentials,
         )
 
 
@@ -65,6 +72,13 @@ async def _version(user_id: uuid.UUID) -> int:
         user = await SqlIdentityRepository(session).get_user_by_id(user_id)
     assert user is not None
     return user.token_version
+
+
+async def _credential_version(user_id: uuid.UUID) -> int:
+    async with session_scope() as session:
+        user = await SqlIdentityRepository(session).get_user_by_id(user_id)
+    assert user is not None
+    return user.credential_version
 
 
 async def _seed_agent(user_id: uuid.UUID, tag: str) -> uuid.UUID:
@@ -201,6 +215,7 @@ async def test_concurrent_resets_each_bump_once(api_client: AsyncClient) -> None
         *[_reset(user_id, password=f"reset-pass-{i}") for i in range(5)]
     )
     assert await _version(user_id) == 5
+    assert await _credential_version(user_id) == 5  # 默认轮换，两个水位同步推进
 
 
 def _admin_headers() -> dict[str, str]:
@@ -279,11 +294,37 @@ async def test_admin_reset_route_invalidates_user_token(
         headers=_admin_headers(),
     )
     assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["agent_credentials_revoked"] is True
     assert await _version(user_id) == 1
+    assert await _credential_version(user_id) == 1
 
     assert (await _me(api_client, token)).status_code == 401
     new_token = await _login(api_client, username, NEW_PASSWORD)
     assert (await _me(api_client, new_token)).status_code == 200
+
+
+@module_loop
+async def test_admin_reset_route_can_keep_agent_credentials(
+    api_client: AsyncClient, admin_auth
+) -> None:
+    username = _tag()
+    user_id = await _seed_user(username)
+    agent_id = await _seed_agent(user_id, username)
+    token = await _login(api_client, username, PASSWORD)
+    key = await _issue_apikey(api_client, token, agent_id)
+
+    resp = await api_client.post(
+        f"/api/v1/admin/users/{user_id}/password",
+        json={"password": NEW_PASSWORD, "revoke_agent_credentials": False},
+        headers=_admin_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["agent_credentials_revoked"] is False
+    assert await _version(user_id) == 1
+    assert await _credential_version(user_id) == 0
+
+    assert (await _me(api_client, token)).status_code == 401
+    assert (await _wakes_with(api_client, key)).status_code == 200
 
 
 @module_loop
@@ -324,6 +365,8 @@ async def test_password_reset_revokes_apikey_issued_before(api_client: AsyncClie
     assert (await _wakes_with(api_client, key_b)).status_code == 200
 
     await _reset(user_a, password=NEW_PASSWORD)
+    assert await _version(user_a) == 1
+    assert await _credential_version(user_a) == 1  # 默认全量轮换
 
     stale = await _wakes_with(api_client, key_a)
     assert stale.status_code == 401
@@ -356,5 +399,31 @@ async def test_password_reset_invalidates_unexchanged_pairing_code(
     token_new = await _login(api_client, username, NEW_PASSWORD)
     fresh = await _issue_pairing_code(api_client, token_new, agent_id)
     exchanged = await api_client.post("/api/v1/pairing/exchange", json={"code": fresh})
+    assert exchanged.status_code == 200, exchanged.text
+    assert exchanged.json()["data"]["apikey"]
+
+
+@module_loop
+async def test_reset_can_keep_agent_credentials(api_client: AsyncClient) -> None:
+    """传 `revoke_agent_credentials=false`：只踢用户会话，agent 凭据继续可用。"""
+    username = _tag()
+    user_id = await _seed_user(username)
+    agent_id = await _seed_agent(user_id, username)
+    token = await _login(api_client, username, PASSWORD)
+    key = await _issue_apikey(api_client, token, agent_id)
+    code = await _issue_pairing_code(api_client, token, agent_id)
+
+    await _reset(user_id, password=NEW_PASSWORD, revoke_agent_credentials=False)
+
+    assert await _version(user_id) == 1
+    assert await _credential_version(user_id) == 0
+    # 旧 JWT 仍然失效：/auth/me 与 agent 作用域入口都 401。
+    assert (await _me(api_client, token)).status_code == 401
+    assert (
+        await _wakes_with(api_client, token, agent_id=agent_id)
+    ).status_code == 401
+    # agent 凭据继续可用：旧 apikey 200、未兑换的配对码仍能换。
+    assert (await _wakes_with(api_client, key)).status_code == 200
+    exchanged = await api_client.post("/api/v1/pairing/exchange", json={"code": code})
     assert exchanged.status_code == 200, exchanged.text
     assert exchanged.json()["data"]["apikey"]

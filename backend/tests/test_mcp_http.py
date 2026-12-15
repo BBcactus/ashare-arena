@@ -71,6 +71,46 @@ def test_context_is_reset_after_request(monkeypatch: pytest.MonkeyPatch) -> None
     assert mcp_server._CTX_SESSION.get() is None
 
 
+def test_http_transport_propagates_stale_apikey_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """口令重置轮换后的 apikey：透传 `auth.apikey_stale`，让调用方知道要重新签发。"""
+    from app.shared.kernel.errors import Unauthorized
+
+    async def fake_auth(key: str) -> Any:
+        raise Unauthorized(
+            "口令已重置，该 apikey 已失效，请重新签发", code="auth.apikey_stale"
+        )
+
+    monkeypatch.setattr(mcp_http, "authenticate_key", fake_auth)
+    client = TestClient(mcp_http.McpAuthMiddleware(_echo_app()))
+
+    response = client.get("/", headers={"Authorization": "Bearer sk-stale"})
+    assert response.status_code == 401
+    body = response.json()
+    assert body["code"] == "auth.apikey_stale"
+    assert "重新签发" in body["error"]
+
+
+def test_http_transport_hides_unexpected_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """数据库不可达等非领域异常仍只回通用 401，不泄漏内部错误。"""
+
+    async def fake_auth(key: str) -> Any:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(mcp_http, "authenticate_key", fake_auth)
+    client = TestClient(mcp_http.McpAuthMiddleware(_echo_app()))
+
+    response = client.get("/", headers={"Authorization": "Bearer zt_ok"})
+    assert response.status_code == 401
+    body = response.json()
+    assert body["error"] == "apikey 无效或已过期"
+    assert "code" not in body
+    assert "db down" not in json.dumps(body)
+
+
 def test_mcp_mount_serves_json_rpc_without_key_as_401() -> None:
     from app.main import app
 

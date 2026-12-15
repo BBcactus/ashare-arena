@@ -150,8 +150,13 @@ def _header(scope: Scope, name: bytes) -> str:
     return ""
 
 
-async def _deny(send: Send, status: int, message: str) -> None:
-    body = json.dumps({"error": message, "data": None}, ensure_ascii=False).encode()
+async def _deny(
+    send: Send, status: int, message: str, *, code: str | None = None
+) -> None:
+    payload: dict[str, Any] = {"error": message, "data": None}
+    if code is not None:
+        payload["code"] = code
+    body = json.dumps(payload, ensure_ascii=False).encode()
     await send(
         {
             "type": "http.response.start",
@@ -183,6 +188,11 @@ class McpAuthMiddleware:
             return
         try:
             identity = await authenticate_key(key)
+        except DomainError as exc:
+            # `/mcp` 每请求独立鉴权，没有长连接要断；口令重置轮换过的 apikey 在这里
+            # 原样透传 `auth.apikey_stale`（含「请重新签发」文案），与 REST 入口一致。
+            await _deny(send, exc.http_status, exc.message, code=exc.code)
+            return
         except Exception:  # noqa: BLE001 — 数据库不可达等一律按未授权，不外泄内部异常
             identity = None
         if identity is None:

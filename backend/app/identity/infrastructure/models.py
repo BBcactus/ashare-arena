@@ -142,6 +142,11 @@ class UserAccount(Base):
     #: JWT 失效水位（迁移 `20261293_user_token_version`）：改口令 / 重置时自增，
     #: 旧 token 里的 `ver` 随之落伍，全部会话立即失效。
     token_version: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    #: agent 凭据水位（迁移 `20261295_cred_version_split`）：管 apikey/配对码；
+    #: 口令重置默认也 +1，选择保留 agent 凭据时不动。
+    credential_version: Mapped[int] = mapped_column(
+        ID, nullable=False, server_default=text("0")
+    )
     last_login_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
@@ -187,9 +192,11 @@ class ApiKey(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     revoked_at: Mapped[datetime | None] = mapped_column(TZ)
-    #: 签发时 owner 的 `user_account.token_version`（迁移 `20261294_credential_token_ver`）；
-    #: 与当前版本不等 → 该 key 已因口令重置失效。
-    user_token_version: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    #: 签发时 owner 的 `user_account.credential_version`（迁移 `20261295_cred_version_split`）；
+    #: 与当前版本不等 → 该 key 已因口令重置（轮换 agent 凭据）失效。
+    user_credential_version: Mapped[int] = mapped_column(
+        ID, nullable=False, server_default=text("0")
+    )
 
 
 class PairingCode(Base):
@@ -209,8 +216,11 @@ class PairingCode(Base):
     expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
     used_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
-    #: 签发时 owner 的 `user_account.token_version`；未兑换的码在口令重置后同样失效。
-    user_token_version: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    #: 签发时 owner 的 `user_account.credential_version`；未兑换的码在口令重置
+    #:（且选择轮换凭据）后同样失效。
+    user_credential_version: Mapped[int] = mapped_column(
+        ID, nullable=False, server_default=text("0")
+    )
 
 
 class PrincipalSession(Base):

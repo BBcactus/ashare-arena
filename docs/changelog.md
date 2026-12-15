@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：会话水位与 agent 凭据水位拆分 + 可保留凭据的重置（评审 P2 跟单，2026-12-15）
+
+- **改的是什么**：前一段「口令重置 = 全部凭据轮换」把 `token_version` 同时用于用户 JWT/SSE 与 apikey/配对码，重置只能全量轮换。本轮按 owner 决定拆成两个水位：`user_account.token_version` 继续管用户会话（JWT `ver` / SSE 复查），重置**总是** +1；新增 `user_account.credential_version` 管该用户名下 apikey 与未兑换配对码（迁移 `20261295_cred_version_split`），`apikey` / `pairing_code` 的 `user_token_version` 改名 `user_credential_version`，签发时记录 owner 当前凭据水位。
+- **API / UI**：`POST /api/v1/admin/users/{id}/password` body 新增 `revoke_agent_credentials`（默认 `true` = 全量轮换；`false` = 只踢用户会话），响应与审计 `detail` 带 `agent_credentials_revoked`；Admin 用户页重置弹窗新增「同时吊销该用户所有 agent 凭据」勾选框，默认勾选，打开弹窗与重置成功都恢复默认，取消勾选后 agent 的 apikey / 配对码继续可用。
+- **迁移安全性**：`20261295` 加列后把 `credential_version` 对齐到当时的 `token_version`。不这么做的话，升级前已因重置被拒的旧凭据（记 0、会话水位 ≥1）会在拆列后版本重新对齐而**复活**，升级前重置后新签的凭据也会被误判失效。已用「降到 `20261294` → 造 `token_version=2` + 新旧两把 key（0/2）→ 升到 `20261295`」实测：`credential_version=2`，旧 key 仍落后、新 key 仍匹配。降库再升级会把「保留凭据」期间的凭据一并轮换（fail-closed，方向安全），写进 `docs/deployment.md`。
+- **SSE 复查补齐（评审 P2 跟单）**：`identity_credentials_current` 与 `Authenticate` 同判据——apikey 连接要求 key 仍 `active`、未过期、owner `credential_version` 未变，新增「key 被吊销」「key 过期」两条用例；owner 账号停用/启用对 apikey 的语义按 #344 暂不参与（SSE 与 `Authenticate` 保持一致，避免「新请求能过、SSE 每 30s 被踢」）。远程 `/mcp` 每请求独立鉴权，`McpAuthMiddleware` 改为透传领域异常（401 + `auth.apikey_stale` 文案与 code），其他异常仍只回通用 401；`event: auth_revoked` 的 `reason` 值沿用 `token_version`，客户端按「凭证失效」统一处理。
+- **顺手修复（本轮自测发现）**：`sql_repository._user_account` 没映射 `credential_version`，会让「重置后重新签发的 key」按 0 立即判定落后；已补齐，删掉该映射时 3 条用例变红。
+- **用例与变异**：`test_user_token_version.py` 覆盖默认全量轮换、`revoke_agent_credentials=false`（JWT 401 / apikey 200 / 未兑换码仍可换）、后台路由默认值与保留值；`test_sse_auth_recheck.py` 新增真实 `deps.user_identity` 装配的身份（删快照必红）与 apikey 吊销/过期两条；`test_mcp_http.py` 新增 stale 透传与内部异常不泄漏两条；`test_user_auth.py` 补服务层默认/保留。**变异证据**（6/6 组各自变红，还原后全绿）：服务默认改 false → 1 条；关掉 `Authenticate` 版本比对 → 1 条；去掉 `user_identity` 快照 → 1 条；关掉 SSE 的 key 状态/过期检查 → 2 条；去掉 `_user_account` 映射 → 3 条；去掉 MCP 领域异常透传 → 1 条。
+- **门禁**（临时库 `arena_cv_c393b0f9e6`：`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`alembic upgrade head` → `20261295_cred_version_split`、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量；merge `origin/develop` `c9132d27`）：全量 `pytest -q -p no:randomly` → **7315 passed / 71 skipped / 3 failed（796.69s）**；3 条失败全在 `test_listener_posix_supervisor.py`——该文件的 `listener_python_alive` 用机器级 `pgrep` 匹配 `run_listener.py --agent-id`，同一 worktree 里另一条并发全量套件跑同名用例时会看到对方的 stub 进程，属测试隔离问题；隔离单跑整文件 **18 passed**（develop 基线单跑同用例亦通过），与本次改动无关。`ruff check app tests` 通过；mypy → **534 errors / 119 files**（`origin/develop` `c9132d27` 基线同为 534；按「文件 + 错误消息」归一化集合 diff 新增 0 / 消失 0）；`check_docs.py` 0 error / 0 warning；layering 0 新增 / 4 存量；`check-migration.py` **144 个迁移 / 0 新增 / 1 存量 + 单头**；`alembic check` 无漂移；`alembic_roundtrip_smoke --from-rev 20261292_order_replaced_by --to-rev 20261295_cred_version_split` **10 步通过**（upgrade×4 → downgrade×3 → recover×3）；前端 `tsc -b` / `npm run lint`（存量 10、新增 0）/ `npm run build` 通过。
+
 ### ✅ 已落地：`/chat/stream` 位置传参修回 keyword-only + SSE 回归用例（P1 可用性，2026-12-15）
 
 - **范围**：`backend/app/agent/api/routes.py` 一行（`stream_chat_messages` 的 SSE 生成器里 `list_chat_messages` 的 `agent_id` 改关键字传参）；新增 `backend/tests/test_chat_stream_route_db.py`；文档本段。不改接口契约、不动表结构、不加迁移。

@@ -204,10 +204,10 @@ class CreateAgent:
         return agent
 
 
-async def _owner_token_version(
+async def _owner_credential_version(
     repo: IdentityRepositoryPort, owner_user_id: UUID | None
 ) -> int | None:
-    """agent 归属用户当前的 `token_version`（口令重置水位）。
+    """agent 归属用户当前的 `credential_version`（agent 凭据水位）。
 
     平台 agent（`owner_user_id IS NULL`，owner 通道签发的公共 agent）没有用户水位，
     固定按 0；归属用户已被删除时返回 None，由调用方按「凭据已失效」处理。
@@ -215,7 +215,7 @@ async def _owner_token_version(
     if owner_user_id is None:
         return 0
     owner = await repo.get_user_by_id(owner_user_id)
-    return None if owner is None else owner.token_version
+    return None if owner is None else owner.credential_version
 
 
 @dataclass(slots=True)
@@ -240,14 +240,14 @@ class IssuePairingCode:
             # 软删是终态：不能再签发新配对码（旧码在 DeleteAgent 里一并作废）。
             raise NotFound("agent 不存在", code="agent.not_owned")
         plain = new_secret("pair_")
-        owner_version = await _owner_token_version(self.repo, agent.owner_user_id)
+        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
         code = await self.repo.create_pairing_code(
             principal_id=agent.principal_id,
             agent_id=agent.id,
             code_hash=hash_secret(plain),
             expires_at=now + timedelta(hours=ttl_hours),
             engine=engine,
-            user_token_version=owner_version or 0,
+            user_credential_version=owner_version or 0,
         )
         await self.repo.commit()
         return plain, code
@@ -283,8 +283,8 @@ class ExchangePairingCode:
             raise NotFound("agent 不存在", code="agent.not_owned")
         # 口令重置 = 该用户名下全部凭据轮换：重置前签发、尚未兑换的码一并失效。
         # 版本比对放在原子占码之前，失败不会把码「烧掉」。
-        owner_version = await _owner_token_version(self.repo, agent.owner_user_id)
-        if owner_version is None or pairing.user_token_version != owner_version:
+        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
+        if owner_version is None or pairing.user_credential_version != owner_version:
             raise Forbidden(
                 "配对码已失效（口令已重置），请重新签发",
                 code="auth.pairing_code_stale",
@@ -307,7 +307,7 @@ class ExchangePairingCode:
             key_hash=hash_secret(plain),
             name=name,
             expires_at=now + timedelta(days=ttl_days),
-            user_token_version=owner_version,
+            user_credential_version=owner_version,
         )
         if engine is not None:
             updated = await self.repo.set_agent_engine(agent.id, engine, now)
@@ -335,13 +335,13 @@ class IssueApiKey:
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         plain = new_secret(APIKEY_PREFIX)
-        owner_version = await _owner_token_version(self.repo, agent.owner_user_id)
+        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
         api_key = await self.repo.create_api_key(
             principal_id=agent.principal_id,
             key_hash=hash_secret(plain),
             name=name,
             expires_at=now + timedelta(days=ttl_days),
-            user_token_version=owner_version or 0,
+            user_credential_version=owner_version or 0,
         )
         await self.repo.commit()
         return plain, api_key
@@ -367,7 +367,7 @@ class RevokeApiKey:
             last_used_at=key.last_used_at,
             created_at=key.created_at,
             revoked_at=now,
-            user_token_version=key.user_token_version,
+            user_credential_version=key.user_credential_version,
         )
 
 
@@ -391,10 +391,10 @@ class Authenticate:
         agent = await self.repo.get_agent_by_principal(key.principal_id)
         if principal is None or agent is None:
             return None
-        # 改口令 = 该用户名下全部凭据轮换：key 记录的是签发时的 token_version，
-        # 与 owner 当前版本不等即失效；单独给一个能引导「重新签发」的错误码。
-        owner_version = await _owner_token_version(self.repo, agent.owner_user_id)
-        if owner_version is None or key.user_token_version != owner_version:
+        # 口令重置（选择轮换 agent 凭据）会 +1 credential_version：key 记录的是签发时的
+        # 版本，与 owner 当前版本不等即失效；单独给一个能引导「重新签发」的错误码。
+        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
+        if owner_version is None or key.user_credential_version != owner_version:
             raise Unauthorized(
                 "口令已重置，该 apikey 已失效，请重新签发", code="auth.apikey_stale"
             )
@@ -406,8 +406,8 @@ class Authenticate:
             agent=agent,
             api_key_id=key.id,
             auth_user_id=agent.owner_user_id,
-            auth_token_version=(
-                key.user_token_version if agent.owner_user_id is not None else None
+            auth_version=(
+                key.user_credential_version if agent.owner_user_id is not None else None
             ),
         )
 

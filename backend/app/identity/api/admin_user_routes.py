@@ -68,6 +68,9 @@ class AdminCreateUserBody(BaseModel):
 
 class AdminResetPasswordBody(BaseModel):
     password: str | None = Field(None, max_length=128)
+    #: 默认 true = 全量轮换：该用户名下所有 apikey 与未兑换配对码一并失效。
+    #: false = 只让用户 JWT/SSE 失效，保留 agent 凭据（agent 继续可用）。
+    revoke_agent_credentials: bool = True
 
 
 class AdminUpdateUserBody(BaseModel):
@@ -227,7 +230,11 @@ async def admin_reset_user_password(
 ):
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        result = await ResetUserPassword(repo).execute(user_id, password=body.password)
+        result = await ResetUserPassword(repo).execute(
+            user_id,
+            password=body.password,
+            revoke_agent_credentials=body.revoke_agent_credentials,
+        )
         await audit_record(
             session,
             AuditRecord(
@@ -237,7 +244,11 @@ async def admin_reset_user_password(
                 subject_type="user",
                 subject_id=str(user_id),
                 result="success",
-                detail={"username": result.user.username, "generated": result.generated},
+                detail={
+                    "username": result.user.username,
+                    "generated": result.generated,
+                    "revoke_agent_credentials": result.agent_credentials_revoked,
+                },
             ),
         )
         await repo.commit()
@@ -246,6 +257,7 @@ async def admin_reset_user_password(
             "user": _user_payload(result.user),
             "password": result.password,
             "generated": result.generated,
+            "agent_credentials_revoked": result.agent_credentials_revoked,
         }
     )
 
