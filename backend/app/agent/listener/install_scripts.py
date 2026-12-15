@@ -87,7 +87,10 @@ function Assert-BaseUrl([string]$Url, [switch]$RequireHttps) {
         throw "-BaseUrl 路径非法：$Url"
     }
     $normalized = $Url.TrimEnd('/')
-    if ($uri.Scheme -eq 'http') {
+    # scheme 统一小写：HTTP:// 与 http:// 走同一条判断，否则 -RequireHttps 会被大小写绕过。
+    $scheme = $uri.Scheme.ToLowerInvariant()
+    $normalized = $scheme + $normalized.Substring($uri.Scheme.Length)
+    if ($scheme -eq 'http') {
         Say "警告：使用明文 http（$normalized），安装脚本与凭据可能被中间人篡改；生产环境请启用 HTTPS（见 docs/deployment.md）" "Yellow"
         if ($RequireHttps) {
             throw "已指定 -RequireHttps：拒绝明文 http 地址 $normalized"
@@ -96,8 +99,17 @@ function Assert-BaseUrl([string]$Url, [switch]$RequireHttps) {
     return $normalized
 }
 
-function Get-ManifestSha256([object]$Manifest, [string]$Version) {
-    # 从 /api/v1/listener/package/manifest 响应取 sha256；缺失/格式异常/版本不一致 fail closed。
+function Assert-Version([string]$Version) {
+    # 版本号直接拼进 pkg\<version>\ 与下载 URL：只接受 x.y.z 三段数字。
+    if (-not $Version) { throw "运行包版本号为空，拒绝安装" }
+    if ($Version.Length -gt 24 -or $Version -notmatch '\A\d{1,4}\.\d{1,4}\.\d{1,4}\z') {
+        throw "运行包版本号非法（只允许 x.y.z 三段数字）：$Version"
+    }
+    return $Version
+}
+
+function Read-ManifestData([object]$Manifest, [string]$Version) {
+    # 从 /api/v1/listener/package/manifest 响应取 data；缺失/版本不一致 fail closed。
     $data = $null
     if ($Manifest -and $Manifest.data) { $data = $Manifest.data }
     elseif ($Manifest -and $Manifest.sha256) { $data = $Manifest }
@@ -105,16 +117,38 @@ function Get-ManifestSha256([object]$Manifest, [string]$Version) {
     if ($Version -and ([string]$data.version -ne $Version)) {
         throw "运行包校验和不匹配：清单版本 $($data.version) 与目标版本 $Version 不一致，拒绝解压"
     }
+    return $data
+}
+
+function Get-ManifestSha256([object]$Manifest, [string]$Version) {
+    $data = Read-ManifestData $Manifest $Version
     $sha = [string]$data.sha256
-    if ($sha -notmatch '^[0-9a-fA-F]{64}$') {
+    if ($sha -notmatch '\A[0-9a-fA-F]{64}\z') {
         throw "运行包校验和不匹配：清单摘要格式异常，拒绝解压"
     }
     return $sha.ToLower()
 }
 
+function Get-ManifestSize([object]$Manifest, [string]$Version) {
+    $data = Read-ManifestData $Manifest $Version
+    $size = $data.size
+    if (-not ($size -is [int] -or $size -is [long]) -or $size -le 0) {
+        throw "运行包校验和不匹配：清单大小格式异常，拒绝解压"
+    }
+    return [long]$size
+}
+
+function Assert-PackageSize([string]$Path, [long]$Expected) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "运行包校验和不匹配：文件不存在 $Path" }
+    $actual = (Get-Item -LiteralPath $Path).Length
+    if ($actual -ne $Expected) {
+        throw "运行包校验和不匹配：清单大小 $Expected，实际 $actual（运行包可能被截断或替换，拒绝解压）"
+    }
+}
+
 function Assert-PackageSha256([string]$Path, [string]$Expected) {
     if (-not (Test-Path -LiteralPath $Path)) { throw "运行包校验和不匹配：文件不存在 $Path" }
-    if ($Expected -notmatch '^[0-9a-fA-F]{64}$') { throw "运行包校验和不匹配：摘要格式异常" }
+    if ($Expected -notmatch '\A[0-9a-fA-F]{64}\z') { throw "运行包校验和不匹配：摘要格式异常" }
     $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
     if ($actual -ne $Expected.ToLower()) {
         throw "运行包校验和不匹配：期望 $($Expected.ToLower())，实际 $actual（运行包可能被篡改，拒绝解压）"
@@ -303,6 +337,7 @@ function Stop-Listener {
 }
 
 function Install-Package([string]$Version) {
+    $Version = Assert-Version $Version
     $target = Join-Path $PkgRoot $Version
     if (Test-Path $target) { Remove-Item -Recurse -Force $target }
     New-Item -ItemType Directory -Force -Path $target | Out-Null
@@ -318,7 +353,9 @@ function Install-Package([string]$Version) {
         throw "运行包校验和不匹配：拿不到校验和清单（$BaseUrl/api/v1/listener/package/manifest），拒绝解压"
     }
     try {
+        $expectedSize = Get-ManifestSize $manifest $Version
         $expected = Get-ManifestSha256 $manifest $Version
+        Assert-PackageSize $zip $expectedSize
         Assert-PackageSha256 $zip $expected
     } catch {
         Remove-Item $zip -Force -ErrorAction SilentlyContinue
@@ -464,10 +501,11 @@ function Invoke-Install([bool]$IsUpdate) {
     $python = Find-Python
     Say "python: $python"
     $remote = Get-Remote
-    Say "服务器版本: v$($remote.data.version)"
+    $version = Assert-Version ([string]$remote.data.version)
+    Say "服务器版本: v$version"
 
     Section "运行包"
-    $pkg = Install-Package $remote.data.version
+    $pkg = Install-Package $version
     Say "已解压到 $pkg"
 
     Section "依赖"
@@ -743,7 +781,9 @@ if port is not None and not (1 <= port <= 65535):
     fail("端口非法")
 if parts.path and parts.path != "/" and not re.fullmatch(r"/[A-Za-z0-9._~/-]*", parts.path):
     fail("路径含非法字符")
-print(raw.rstrip("/"))' "$url") || exit 2
+# scheme 统一小写：HTTP:// 与 http:// 走同一条判断，否则 --require-https 会被大小写绕过。
+scheme = parts.scheme.lower()
+print(scheme + raw[len(parts.scheme):].rstrip("/"))' "$url") || exit 2
   case "$normalized" in
     https://*) ;;
     http://*)
@@ -988,6 +1028,20 @@ stop_listener() {
   sleep 1
 }
 
+validate_version() {
+  # 版本号直接拼进 pkg/<version>/ 与下载 URL：只接受 x.y.z 三段数字，
+  # 拒绝 ../、斜杠、反斜杠、空白/控制字符、shell 元字符与超长字符串。
+  printf '%s' "$1" | "$PYTHON" -c 'import re, sys
+value = sys.stdin.read()
+if not value:
+    sys.stderr.write("运行包版本号为空，拒绝安装\n")
+    raise SystemExit(2)
+if len(value) > 24 or not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", value):
+    sys.stderr.write("运行包版本号非法（只允许 x.y.z 三段数字）：" + value + "\n")
+    raise SystemExit(2)
+print(value)' || return 1
+}
+
 sha256_file() {
   # 依次尝试 sha256sum / shasum -a 256 / python；都没有就失败，绝不跳过校验。
   file="$1"
@@ -1009,12 +1063,11 @@ with open(sys.argv[1], "rb") as fh:
   return 1
 }
 
-fetch_package_sha256() {
-  # 取 /api/v1/listener/package/manifest 的 sha256；清单缺失/格式异常/版本不符失败。
-  version="$1"
+fetch_package_manifest() {
+  # 取 /api/v1/listener/package/manifest；输出 `<version> <size> <sha256>`。
+  # 清单缺失/格式异常/版本或大小不是正整数时失败，调用方必须 fail closed。
   manifest=$(curl -fsSL "$BASE_URL/api/v1/listener/package/manifest" 2>/dev/null) || return 1
   printf '%s' "$manifest" | "$PYTHON" -c 'import json, re, sys
-version = sys.argv[1]
 try:
     payload = json.load(sys.stdin)
 except Exception:
@@ -1022,12 +1075,16 @@ except Exception:
 data = payload.get("data") if isinstance(payload, dict) else None
 if not isinstance(data, dict):
     sys.exit(1)
-if str(data.get("version") or "") != version:
+reported = str(data.get("version") or "")
+if not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", reported):
     sys.exit(1)
 sha = data.get("sha256")
 if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
     sys.exit(1)
-print(sha.lower())' "$version"
+size = data.get("size")
+if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+    sys.exit(1)
+print(reported, size, sha.lower())'
 }
 
 verify_package_sha256() {
@@ -1042,27 +1099,47 @@ verify_package_sha256() {
   fi
 }
 
+verify_package_size() {
+  file="$1"; expected="$2"
+  actual=$(wc -c < "$file" | tr -d ' ')
+  if [ "$actual" != "$expected" ]; then
+    echo "运行包校验和不匹配：清单大小 $expected，实际 $actual（运行包可能被截断或替换，拒绝解压）" >&2
+    return 1
+  fi
+}
+
 install_package() {
-  version="$1"
-  target="$PKG_ROOT/$version"
-  rm -rf "$target"; mkdir -p "$target"
+  version="$(validate_version "$1")" || return 1
   say "下载运行包 v$version ..."
   curl -fsSL "$BASE_URL/api/v1/listener/package" -o "$ROOT/pkg.zip"
-  expected_sha=""
-  if ! expected_sha="$(fetch_package_sha256 "$version")"; then
-    rm -f "$ROOT/pkg.zip"; rm -rf "$target"
-    echo "运行包校验和不匹配：拿不到有效摘要（$BASE_URL/api/v1/listener/package/manifest 缺失或响应异常），拒绝解压" >&2
+  manifest=""
+  if ! manifest="$(fetch_package_manifest)"; then
+    rm -f "$ROOT/pkg.zip"
+    echo "运行包校验和不匹配：拿不到有效清单（$BASE_URL/api/v1/listener/package/manifest 缺失或响应异常），拒绝解压" >&2
+    return 1
+  fi
+  set -- $manifest
+  manifest_version="$1"; manifest_size="$2"; expected_sha="$3"
+  if [ "$manifest_version" != "$version" ]; then
+    rm -f "$ROOT/pkg.zip"
+    echo "运行包校验和不匹配：清单版本 $manifest_version 与目标版本 $version 不一致，拒绝解压" >&2
+    return 1
+  fi
+  if ! verify_package_size "$ROOT/pkg.zip" "$manifest_size"; then
+    rm -f "$ROOT/pkg.zip"
     return 1
   fi
   if ! verify_package_sha256 "$ROOT/pkg.zip" "$expected_sha"; then
-    rm -f "$ROOT/pkg.zip"; rm -rf "$target"
+    rm -f "$ROOT/pkg.zip"
     return 1
   fi
   say "运行包 sha256 校验通过：$expected_sha"
+  target="$PKG_ROOT/$version"
+  rm -rf "$target"; mkdir -p "$target"
   if command -v unzip >/dev/null 2>&1; then
     unzip -q "$ROOT/pkg.zip" -d "$target"
   else
-    python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$ROOT/pkg.zip" "$target"
+    "$PYTHON" -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$ROOT/pkg.zip" "$target"
   fi
   rm -f "$ROOT/pkg.zip"
   printf '%s' "$version" > "$ROOT/current.txt"
@@ -1195,6 +1272,7 @@ do_install() {
   RUN_TIMEOUT="${RUN_TIMEOUT:-900}"
   say "单 run 兜底超时: ${RUN_TIMEOUT}s"
   pkg_version="$(remote_version)"
+  pkg_version="$(validate_version "$pkg_version")" || exit 1
   section "运行包"; install_package "$pkg_version"
   section "依赖"; ensure_venv "$python"
   section "自检"; assert_package_imports "$PKG_ROOT/$pkg_version"

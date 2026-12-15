@@ -105,7 +105,13 @@ def _flip_one_comment_byte(blob: bytes) -> bytes:
     return bytes(tampered)
 
 
-def _manifest_body(zip_bytes: bytes, *, version: str = "9.9.9", sha: str | None = None) -> str:
+def _manifest_body(
+    zip_bytes: bytes,
+    *,
+    version: str = "9.9.9",
+    sha: str | None = None,
+    size: int | None = None,
+) -> str:
     return json.dumps(
         {
             "code": 0,
@@ -113,7 +119,7 @@ def _manifest_body(zip_bytes: bytes, *, version: str = "9.9.9", sha: str | None 
             "data": {
                 "version": version,
                 "sha256": sha if sha is not None else hashlib.sha256(zip_bytes).hexdigest(),
-                "size": len(zip_bytes),
+                "size": size if size is not None else len(zip_bytes),
             },
         }
     )
@@ -126,7 +132,7 @@ def _run_install_package(
     manifest_text: str | None = None,
     manifest_rc: int = 0,
     version: str = "9.9.9",
-) -> tuple[subprocess.CompletedProcess[str], Path]:
+) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     """抽真实 SH 模板里的 install_package 及其校验函数，用 stub curl 真跑一遍。"""
     sh = shutil.which("sh")
     if sh is None:
@@ -135,8 +141,10 @@ def _run_install_package(
     funcs = "\n\n".join(
         piece
         for piece in (
+            _sh_function(script, "validate_version"),
             _sh_function(script, "sha256_file"),
-            _sh_function(script, "fetch_package_sha256"),
+            _sh_function(script, "fetch_package_manifest"),
+            _sh_function(script, "verify_package_size"),
             _sh_function(script, "verify_package_sha256"),
             _sh_function(script, "install_package"),
         )
@@ -203,7 +211,7 @@ def _run_install_package(
         errors="replace",
         check=False,
     )
-    return result, root / "pkg" / version
+    return result, root / "pkg" / version, root
 
 
 def _combined(result: subprocess.CompletedProcess[str]) -> str:
@@ -212,7 +220,7 @@ def _combined(result: subprocess.CompletedProcess[str]) -> str:
 
 def test_sh_install_package_verifies_and_extracts(tmp_path: Path) -> None:
     blob = _zip_with_comment()
-    result, target = _run_install_package(
+    result, target, _root = _run_install_package(
         tmp_path, package_bytes=blob, manifest_text=_manifest_body(blob)
     )
     assert result.returncode == 0, _combined(result)
@@ -223,7 +231,7 @@ def test_sh_install_package_verifies_and_extracts(tmp_path: Path) -> None:
 def test_sh_install_package_rejects_one_byte_tampered_package(tmp_path: Path) -> None:
     original = _zip_with_comment()
     tampered = _flip_one_comment_byte(original)
-    result, target = _run_install_package(
+    result, target, _root = _run_install_package(
         tmp_path, package_bytes=tampered, manifest_text=_manifest_body(original)
     )
     assert result.returncode != 0, _combined(result)
@@ -234,7 +242,7 @@ def test_sh_install_package_rejects_one_byte_tampered_package(tmp_path: Path) ->
 
 def test_sh_install_package_fails_closed_when_manifest_missing(tmp_path: Path) -> None:
     blob = _zip_with_comment()
-    result, target = _run_install_package(
+    result, target, _root = _run_install_package(
         tmp_path, package_bytes=blob, manifest_rc=22
     )
     assert result.returncode != 0, _combined(result)
@@ -254,7 +262,7 @@ def test_sh_install_package_fails_closed_on_bad_manifest(
     tmp_path: Path, manifest_text: str
 ) -> None:
     blob = _zip_with_comment()
-    result, target = _run_install_package(
+    result, target, _root = _run_install_package(
         tmp_path, package_bytes=blob, manifest_text=manifest_text
     )
     assert result.returncode != 0, _combined(result)
@@ -262,7 +270,63 @@ def test_sh_install_package_fails_closed_on_bad_manifest(
     assert not target.exists() or not (target / "hello.txt").exists()
 
 
-# -- install.sh：--base-url 校验 / --require-https / http 告警 ------------------
+def test_sh_install_package_rejects_size_mismatch(tmp_path: Path) -> None:
+    """清单 size 与下载字节数不一致：可能是截断/替换，必须在解压前拒绝。"""
+    blob = _zip_with_comment()
+    result, target, _root = _run_install_package(
+        tmp_path,
+        package_bytes=blob,
+        manifest_text=_manifest_body(blob, size=len(blob) + 1),
+    )
+    assert result.returncode != 0, _combined(result)
+    assert "大小" in _combined(result)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "",
+        "../escape",
+        "9.9.9/../../escape",
+        "9.9.9;touch /tmp/pwned",
+        "9.9.9\nrm -rf /",
+        "9.9.9.9",
+        "v9.9.9",
+        "9.9.9" + "9" * 30,
+    ],
+)
+def test_sh_install_package_rejects_unsafe_version_before_paths(
+    tmp_path: Path, version: str
+) -> None:
+    """版本号来自服务端响应：非法值绝不能进入 `rm -rf "$PKG_ROOT/$version"` 的路径。"""
+    blob = _zip_with_comment()
+    result, _target, root = _run_install_package(
+        tmp_path,
+        package_bytes=blob,
+        manifest_text=_manifest_body(blob),
+        version=version,
+    )
+    assert result.returncode != 0, _combined(result)
+    assert "版本号" in _combined(result)
+    assert (root / "current.txt").exists() is False
+    assert not list(root.glob("escape*"))
+    assert not (tmp_path / "escape").exists()
+    assert not (root / "pkg.zip").exists()
+
+
+def test_sh_install_package_uses_manifest_version_not_caller_value(tmp_path: Path) -> None:
+    """目标版本与清单版本必须一致，不能拿调用方给的字符串去覆盖清单。"""
+    blob = _zip_with_comment()
+    result, _target, root = _run_install_package(
+        tmp_path,
+        package_bytes=blob,
+        manifest_text=_manifest_body(blob, version="9.9.8"),
+        version="9.9.9",
+    )
+    assert result.returncode != 0, _combined(result)
+    assert "版本" in _combined(result)
+    assert not (root / "current.txt").exists()
 
 
 def _run_validate_base_url(tmp_path: Path, url: str, *, require_https: bool = False):
@@ -300,6 +364,9 @@ def _run_validate_base_url(tmp_path: Path, url: str, *, require_https: bool = Fa
         ("http://127.0.0.1:8700", "http://127.0.0.1:8700"),
         ("https://arena.example.com/base/", "https://arena.example.com/base"),
         ("http://[::1]:8700", "http://[::1]:8700"),
+        # scheme 大小写不能绕过 --require-https：输出统一成小写
+        ("HTTP://arena.example.com", "http://arena.example.com"),
+        ("HTTPS://Arena.Example.com/", "https://Arena.Example.com"),
     ],
 )
 def test_sh_validate_base_url_accepts_valid_urls(
@@ -341,10 +408,28 @@ def test_sh_require_https_rejects_plain_http(tmp_path: Path) -> None:
     assert result.returncode == 2
     assert "https" in result.stderr.lower()
 
+    # 大写 scheme 不能绕过：HTTP:// 与 http:// 同一条判断
+    upper = _run_validate_base_url(
+        tmp_path, "HTTP://arena.example.com", require_https=True
+    )
+    assert upper.returncode == 2, upper.stderr
+    assert "https" in upper.stderr.lower()
+
+    # 前导/尾随空白同样不能绕过
+    spaced = _run_validate_base_url(
+        tmp_path, " http://arena.example.com", require_https=True
+    )
+    assert spaced.returncode == 2, spaced.stderr
+
     ok = _run_validate_base_url(
         tmp_path, "https://arena.example.com", require_https=True
     )
     assert ok.returncode == 0
+    upper_ok = _run_validate_base_url(
+        tmp_path, "HTTPS://arena.example.com", require_https=True
+    )
+    assert upper_ok.returncode == 0
+    assert upper_ok.stdout == "https://arena.example.com"
 
 
 def test_sh_plain_http_warns_and_rejects_bad_base_url_before_network(tmp_path: Path) -> None:
@@ -455,6 +540,10 @@ def test_install_ps1_has_integrity_checks_and_base_url_validation() -> None:
     assert "Get-FileHash" in script
     assert "校验和不匹配" in script
     assert "function Get-ManifestSha256" in script
+    assert "function Get-ManifestSize" in script
+    assert "function Read-ManifestData" in script
+    assert "function Assert-Version" in script
+    assert "function Assert-PackageSize" in script
     assert "function Assert-PackageSha256" in script
     assert "function Assert-BaseUrl" in script
     assert "[switch]$RequireHttps" in script
@@ -465,6 +554,8 @@ def test_install_ps1_has_integrity_checks_and_base_url_validation() -> None:
         "Expand-Archive"
     )
     assert install_package.index("Assert-PackageSha256") < install_package.index("Expand-Archive")
+    assert install_package.index("Assert-Version") < install_package.index("Join-Path")
+    assert install_package.index("Assert-PackageSize") < install_package.index("Expand-Archive")
 
 
 def _ps_function(script: str, name: str) -> str:
@@ -508,6 +599,12 @@ def test_ps1_assert_base_url_accepts_and_rejects(tmp_path: Path) -> None:
             "$threw = $false",
             "try { Assert-BaseUrl 'http://arena.example.com' -RequireHttps | Out-Null } catch { $threw = $true }",
             "if (-not $threw) { Write-Output 'FAIL:plain-http-allowed'; exit 1 }",
+            # 大写 scheme 不能绕过 -RequireHttps；输出必须归一为小写
+            "$threw = $false",
+            "try { Assert-BaseUrl 'HTTP://arena.example.com' -RequireHttps | Out-Null } catch { $threw = $true }",
+            "if (-not $threw) { Write-Output 'FAIL:uppercase-http-allowed'; exit 1 }",
+            "$upper = Assert-BaseUrl 'HTTPS://arena.example.com' -RequireHttps",
+            "if ($upper -ne 'https://arena.example.com') { Write-Output \"FAIL:uppercase-normalize=$upper\"; exit 1 }",
             "Write-Output 'OK'",
         ]
     )
@@ -529,6 +626,12 @@ def test_ps1_manifest_and_package_sha_checks(tmp_path: Path) -> None:
             ),
             "$got = Get-ManifestSha256 $manifest '9.9.9'",
             "if ($got -ne '" + sha + "') { Write-Output \"FAIL:sha=$got\"; exit 1 }",
+            "$gotSize = Get-ManifestSize $manifest '9.9.9'",
+            "if ($gotSize -ne 10) { Write-Output \"FAIL:size=$gotSize\"; exit 1 }",
+            "$badSize = '{\"code\":0,\"data\":{\"version\":\"9.9.9\",\"sha256\":\""
+            + sha
+            + "\",\"size\":0}}' | ConvertFrom-Json",
+            "try { Get-ManifestSize $badSize '9.9.9' | Out-Null; Write-Output 'FAIL:bad-size-accepted'; exit 1 } catch {}",
             "$badManifest = '{\"code\":0,\"data\":{\"version\":\"9.9.9\",\"sha256\":\"abc\",\"size\":10}}' | ConvertFrom-Json",
             "try { Get-ManifestSha256 $badManifest '9.9.9' | Out-Null; Write-Output 'FAIL:bad-manifest-accepted'; exit 1 } catch {}",
             "$missing = '{\"code\":0,\"data\":{}}' | ConvertFrom-Json",
@@ -541,6 +644,39 @@ def test_ps1_manifest_and_package_sha_checks(tmp_path: Path) -> None:
             "try { Assert-PackageSha256 $path $hash; Write-Output 'FAIL:tampered-accepted'; exit 1 } catch {",
             "  if ($_.Exception.Message -notlike '*校验和不匹配*') { Write-Output \"FAIL:msg=$($_.Exception.Message)\"; exit 1 }",
             "}",
+            "Write-Output 'OK'",
+        ]
+    )
+    result = _run_ps(tmp_path, body)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
+
+
+def test_ps1_assert_version_rejects_path_injection(tmp_path: Path) -> None:
+    script = render_install_ps1(DOMAIN)
+    func = _ps_function(script, "Assert-Version")
+    bad = [
+        "",
+        "../escape",
+        "9.9.9/../../escape",
+        "9.9.9;Write-Host pwned",
+        "9.9.9\nRemove-Item C:\\",
+        "v9.9.9",
+        "9.9.9.9",
+        "9.9.9" + "9" * 30,
+    ]
+    quoted = ", ".join("'" + value.replace("'", "''") + "'" for value in bad)
+    body = "\n".join(
+        [
+            func,
+            f"$bad = @({quoted})",
+            "foreach ($v in $bad) {",
+            "  $threw = $false",
+            "  try { Assert-Version $v | Out-Null } catch { $threw = $true }",
+            "  if (-not $threw) { Write-Output \"FAIL:accepted:$v\"; exit 1 }",
+            "}",
+            "$ok = Assert-Version '9.9.9'",
+            "if ($ok -ne '9.9.9') { Write-Output \"FAIL:ok=$ok\"; exit 1 }",
             "Write-Output 'OK'",
         ]
     )

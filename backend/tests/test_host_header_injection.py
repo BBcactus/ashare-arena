@@ -345,10 +345,32 @@ def test_dev_fallback_only_accepts_local_hosts() -> None:
     assert local.status_code == 200
     assert "http://localhost" in local.text
 
+    # 局域网 IP 是本地开发的常见入口（手机/另一台机器访问），dev 下应放行
+    lan = client.get("/api/v1/install.md", headers={"Host": "192.168.1.5:8700"})
+    assert lan.status_code == 200, lan.text
+    assert "192.168.1.5:8700" in lan.text
+
     for host in (EVIL, "169.254.169.254"):
         rejected = client.get("/api/v1/install.md", headers={"Host": host})
         assert rejected.status_code == 400, host
         assert host not in rejected.text
+
+
+def test_invalid_public_base_url_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """dev 下也不能把非法配置反射出去；运行期兜底 400。"""
+    for bad in ("https://arena.example.com/$(id)", "arena.example.com", "https://u:p@x"):
+        monkeypatch.setattr(settings, "public_base_url", bad)
+        response = TestClient(app).get("/api/v1/install.md")
+        assert response.status_code == 400, bad
+        assert "$(id)" not in response.text
+
+
+def test_public_base_url_scheme_is_lowercased(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "public_base_url", "HTTPS://Arena.Example.com/")
+    response = TestClient(app).get("/api/v1/install.md")
+    assert response.status_code == 200
+    assert "https://Arena.Example.com" in response.text
+    assert "HTTPS://" not in response.text
 
 
 def test_non_dev_without_configuration_fails_closed(
@@ -399,6 +421,19 @@ def test_package_manifest_endpoint_uses_controlled_base(
     assert EVIL not in rejected.text
     ok = client.get("/api/v1/listener/package/manifest", headers={"Host": ALLOWED})
     assert ok.status_code == 200
+    assert ok.headers["cache-control"] == "no-store"
+    assert "Host" in ok.headers["vary"]
+    package = client.get("/api/v1/listener/package", headers={"Host": ALLOWED})
+    assert package.status_code == 200
+    assert package.headers["cache-control"] == "no-store"
+    assert "Host" in package.headers["vary"]
+
+    # 接入文档 / 技能包也随 Host 变化，同样不能被代理跨 Host 缓存
+    for path in ("/api/v1/install.md", "/api/v1/skill.zip", "/api/v1/skill/manifest"):
+        response = client.get(path, headers={"Host": ALLOWED})
+        assert response.status_code == 200, path
+        assert response.headers["cache-control"] == "no-store", path
+        assert "Host" in response.headers["vary"], path
 
 
 # -- 6. 心跳落库的 endpoint 也走受控 base（不再直读 request.base_url） -----------

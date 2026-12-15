@@ -143,9 +143,67 @@ def test_prod_rejects_malformed_public_base_url() -> None:
         "https://user:pass@arena.example.com",
         "https://arena.example.com/path?x=1",
         "https://",
+        "https://arena.example.com/$(id)",
+        " https://arena.example.com",
     ):
         problems = auth_config_problems(_prod_settings(public_base_url=bad))
         assert any("PUBLIC_BASE_URL" in problem for problem in problems), bad
+
+
+def test_prod_accepts_uppercase_scheme_and_valid_hosts() -> None:
+    assert (
+        auth_config_problems(
+            _prod_settings(
+                public_base_url="HTTPS://Arena.Example.com/",
+                public_allowed_hosts="",
+            )
+        )
+        == []
+    )
+    assert (
+        auth_config_problems(
+            _prod_settings(
+                public_base_url="",
+                public_allowed_hosts="arena.example.com,10.0.0.5:8080,[::1]:8700",
+            )
+        )
+        == []
+    )
+
+
+def test_prod_rejects_any_invalid_allowed_hosts_entry() -> None:
+    """非法白名单项不能静默忽略：否则服务能起，但所有分发端点都 400。"""
+    problems = auth_config_problems(
+        _prod_settings(
+            public_base_url="",
+            public_allowed_hosts="arena.example.com,not a host,*.example.com",
+        )
+    )
+    joined = " | ".join(problems)
+    assert "PUBLIC_ALLOWED_HOSTS 含非法项" in joined
+    assert "not a host" in joined
+
+
+def test_prod_rejects_invalid_allowed_hosts_even_with_public_base_url() -> None:
+    """安全配置写错一项就拒启动，即使当前走 PUBLIC_BASE_URL、白名单暂时用不到。"""
+    problems = auth_config_problems(
+        _prod_settings(
+            public_base_url="https://arena.example.com",
+            public_allowed_hosts="*.example.com",
+        )
+    )
+    assert any("PUBLIC_ALLOWED_HOSTS 含非法项" in problem for problem in problems)
+
+
+def test_prod_rejects_allowed_hosts_with_no_valid_entry() -> None:
+    for raw in (" ", "   ", ",,,", "not a host", "*.example.com", "http://x"):
+        problems = auth_config_problems(
+            _prod_settings(public_base_url="", public_allowed_hosts=raw)
+        )
+        joined = " | ".join(problems)
+        assert "PUBLIC_ALLOWED_HOSTS" in joined, raw
+        # 必须明确是「没有合法项」，而不是被空串检查误判为未配置
+        assert "没有合法项" in joined, raw
 
 
 # --------------------------------------------- 非 dev 环境关闭匿名兜底（真库）

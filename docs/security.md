@@ -77,15 +77,21 @@ code_anchor: [backend/app/shared/security]
   `PUBLIC_BASE_URL` 配置即无条件采用；否则只接受命中 `PUBLIC_ALLOWED_HOSTS` 白名单的请求 `Host` 或
   `X-Forwarded-Host`（`TRUST_PROXY_HEADERS=true` 时才读代理头）；非 dev 未配置两者启动期拒绝启动、
   运行期请求返回 `400`（`public_base.unconfigured` / `public_base.host_not_allowed`，错误信息不回显请求 Host）；
-  dev/test 且未配置时只允许回落到本机 loopback / `testserver`。`listener_routes` 等原先直读
-  `request.base_url` 的路径已全部收口到 `public_base`；心跳记录的 `endpoint` 也取受控 base。
+  dev/test 且未配置时只允许回落到本机 loopback / 局域网私网 IP / `testserver`（链路本地 `169.254.*` 仍拒绝）；
+  白名单解析与 `PUBLIC_BASE_URL` 形态校验在 `shared/kernel/public_url.py`，启动期与请求期共用同一套规则：
+  **任一白名单项非法（含通配符、空白主机名）非 dev 启动期即拒绝**，避免「服务起来了但所有分发端点 400」。
+  `listener_routes` 等原先直读 `request.base_url` 的路径已全部收口到 `public_base`；心跳记录的 `endpoint` 也取受控 base。
 - **安装链路完整性（VULN-04）**：`/api/v1/listener/package` 返回确定性构建的 zip，响应头带
   `x-package-sha256` / `x-package-size`，`/api/v1/listener/package/manifest` 给出同源 `{version, sha256, size}`；
-  `install.sh` / `install.ps1` 下载后**解压前**校验 sha256（不匹配或拿不到清单 fail closed，报「校验和不匹配」），
-  并对 `--base-url` / `-BaseUrl` 做方案/主机/字符校验（拒绝 userinfo、空白/控制字符、引号、路径穿越）。
-  明文 `http://` 打印风险警告，`--require-https` / `-RequireHttps` 可强制 HTTPS；生产仍应启用 TLS 并配
-  `PUBLIC_BASE_URL=https://...`（见 `docs/deployment.md`）。技能包 `/api/v1/skill/manifest` 的 `zip_sha256`
-  与 `/api/v1/skill.zip` 字节一致，listener 同步侧按 `zip_sha256` + 逐文件 sha256 校验。
+  `install.sh` / `install.ps1` 下载后**解压前**校验版本、大小与 sha256（不匹配或拿不到清单 fail closed，
+  报「校验和不匹配」），并对 `--base-url` / `-BaseUrl` 做方案/主机/字符校验（拒绝 userinfo、空白/控制字符、
+  引号、路径穿越）。运行包版本号只接受 `x.y.z` 三段数字，且必须与 manifest 一致，校验发生在任何目录操作之前
+  （防服务端返回 `../`/空/超长版本号导致 `rm -rf` 任意目录）。listener 自更新同样先取清单再下载，版本/大小/
+  sha256 任一不符保持当前版本。分发端点统一 `Cache-Control: no-store` + `Vary: Host, X-Forwarded-*`。
+  明文 `http://` 打印风险警告，`--require-https` / `-RequireHttps` 可强制 HTTPS（scheme 判断前统一小写，
+  `HTTP://` 不能绕过）；生产仍应启用 TLS 并配 `PUBLIC_BASE_URL=https://...`（见 `docs/deployment.md`）。
+  技能包 `/api/v1/skill/manifest` 的 `zip_sha256` 与 `/api/v1/skill.zip` 字节一致，listener 同步侧按
+  `zip_sha256` + 逐文件 sha256 校验。
 
 ## 七、审计（做了什么）
 

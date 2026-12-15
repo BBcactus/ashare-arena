@@ -87,12 +87,14 @@ code_anchor: [backend/app]
 > 以下内容里的对外地址由服务端按受控 `public_base` 渲染：`PUBLIC_BASE_URL` 优先，否则只接受命中
 > `PUBLIC_ALLOWED_HOSTS` 白名单的 `Host` / 可信 `X-Forwarded-Host`；请求 Host 未命中且未配置时返回
 > `400`（`public_base.host_not_allowed` / `public_base.unconfigured`），不会反射任意 Host（VULN-03）。
-> 运行包下载与解压前必须校验 sha256（VULN-04）。
+> `PUBLIC_BASE_URL` 非法时返回 `400`（`public_base.invalid_config`）。运行包下载与解压前必须校验
+> 版本 / 大小 / sha256（VULN-04）；这些分发端点统一带 `Cache-Control: no-store` 与
+> `Vary: Host, X-Forwarded-Host, X-Forwarded-Proto`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/listener/install.sh` | macOS/Linux 一键安装脚本（`BASE_URL` 已内联；下载运行包后先取 `/listener/package/manifest` 校验 sha256，不匹配/拿不到则退出；校验 `--base-url`，`--require-https` 强制 HTTPS） |
-| GET | `/listener/install.ps1` | Windows 一键安装脚本（UTF-8 BOM；同样先校验运行包 sha256（`Get-FileHash`），校验 `-BaseUrl` / `-RequireHttps`） |
+| GET | `/listener/install.sh` | macOS/Linux 一键安装脚本（`BASE_URL` 已内联；下载运行包后先取 `/listener/package/manifest` 校验版本/大小/sha256，不匹配/拿不到则退出；校验 `--base-url`，`--require-https` 强制 HTTPS，scheme 大小写不敏感） |
+| GET | `/listener/install.ps1` | Windows 一键安装脚本（UTF-8 BOM；同样先校验运行包版本/大小/sha256（`Get-FileHash`），校验 `-BaseUrl` / `-RequireHttps`；版本号 `x.y.z` 三段数字校验在任何路径操作之前） |
 | GET | `/listener/package` | listener 运行包 zip（确定性构建）；响应头 `x-listener-version`、`x-package-sha256`、`x-package-size`，与 `/listener/package/manifest` 同源 |
 | GET | `/listener/package/manifest` | 运行包清单（envelope `data`）：`{version, sha256, size}`，与实际 zip 字节一致 |
 | GET | `/listener/version` | `{version, capabilities, min_python}` |

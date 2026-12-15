@@ -58,19 +58,27 @@ redis:7（队列 wake_queue / 缓存 / 租约）
 
 1. **`PUBLIC_BASE_URL`（生产必配）**：配了就无条件用它，请求 `Host` / `X-Forwarded-*` 一律忽略；
 2. 没配时，`TRUST_PROXY_HEADERS=true` 才读 `X-Forwarded-Proto` / `X-Forwarded-Host`，且 Host 必须命中
-   `PUBLIC_ALLOWED_HOSTS` 白名单才采信；
+   `PUBLIC_ALLOWED_HOSTS` 白名单才采信；多段 `X-Forwarded-Host`（`a, b`）**只取最左一段**（客户端看到的原始值），
+   最左不命中白名单就整段不采信、回落到请求 `Host`——所以白名单里只能放你自己控制的域名，不要放第三方；
 3. 请求 `Host` 同样必须命中 `PUBLIC_ALLOWED_HOSTS` 白名单才会被采用（逗号分隔，`host` 或 `host:port`，
    规范化小写、默认端口 80/443 剥离；白名单只写 `host` 时只放行无端口/默认端口，写了 `host:port` 就只放行该端口）；
-4. 只有 `APP_ENV=dev/test/local` 且 `PUBLIC_BASE_URL` 与白名单都为空时，才允许回落到本机 loopback /
-   `testserver` / `test`（测试客户端）的 `request.base_url` 以便本地开发（局域网 IP / 自定义主机名访问本地后端请配白名单）；
+   **白名单里只要有一项非法（含通配符 `*`、空白主机名、`http://` 前缀等），非 dev 环境启动期就拒绝启动**，
+   而不是静默忽略后让服务起来、所有分发端点却 400。解析与校验在 `shared/kernel/public_url.py`，启动期与请求期共用。
+4. 只有 `APP_ENV=dev/test/local` 且 `PUBLIC_BASE_URL` 与白名单都为空时，才允许回落到本机 loopback / 局域网私网 IP
+   （`192.168.*` / `10.*` / `172.16-31.*`）/ `testserver` / `test`（测试客户端）的 `request.base_url` 以便本地开发；
+   **链路本地 `169.254.169.254` 等云元数据地址在任何环境都不放行**（局域网 IP / 自定义主机名访问本地后端请配白名单）。
 5. 其余情况**不许把请求 Host 反射进对外分发内容**：请求直接 `400`（`public_base.host_not_allowed` /
-   `public_base.unconfigured`）；**非 dev 环境两者都没配会启动期拒绝**（`auth_config.py` 的
-   `PUBLIC_BASE_URL 未配置且 PUBLIC_ALLOWED_HOSTS 为空`）。
+   `public_base.unconfigured`）；**非 dev 环境两者都没配（或白名单没有合法项）会启动期拒绝**（`auth_config.py`）。
+   `PUBLIC_BASE_URL` 本身也会校验：必须 http(s)、有主机名、无 userinfo/查询串/片段、无空白/控制字符/引号/反斜杠/
+   shell 元字符（`$`、反引号、`;` 等）与 `..`；非法值在非 dev 启动期拒绝，dev 请求期返回 `400`
+   （`public_base.invalid_config`），scheme 统一小写后再使用。
 
 ```nginx
 # /etc/nginx/sites-enabled/ashare-arena.conf（最小 TLS 示例；证书由 certbot 或你的 CA 签发）
 server {
-    listen 443 ssl http2;
+    # nginx ≥ 1.25.1：`listen 443 ssl http2;` 里的 http2 已弃用，改用独立的 `http2 on;`
+    listen 443 ssl;
+    http2 on;
     server_name ashare-arena.cn;
     ssl_certificate     /etc/letsencrypt/live/ashare-arena.cn/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/ashare-arena.cn/privkey.pem;
@@ -143,14 +151,23 @@ MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名�
 - **生产应启用 HTTPS**：官方安装方式是 `curl -fsSL <base>/api/v1/listener/install.sh | sh -s -- ...`，
   脚本再下载运行包；明文 `http://` 可被同网段中间人篡改脚本或运行包。部署侧按上面的 nginx TLS 示例启用
   443 并把 `PUBLIC_BASE_URL` 设为 `https://...`。安装脚本遇到 `http://` 会打印风险警告；加
-  `--require-https`（sh）或 `-RequireHttps`（PowerShell）可强制拒绝明文地址。
+  `--require-https`（sh）或 `-RequireHttps`（PowerShell）可强制拒绝明文地址。scheme 判断前统一小写，
+  `HTTP://` / `HTTPS://` 等大写写法不会绕过强制 HTTPS。
 - **运行包校验**：`GET /api/v1/listener/package` 响应头带 `x-package-sha256` / `x-package-size` /
   `x-listener-version`；`GET /api/v1/listener/package/manifest` 返回同源构建的 `{version, sha256, size}`
   （zip 条目时间戳固定，同样输入字节级可复现）。`install.sh` / `install.ps1` 下载运行包后、解压前必须
-  比对 sha256（sh 用 `sha256sum` / `shasum -a 256` / Python 兜底；ps1 用 `Get-FileHash`），不匹配或拿不到
-  清单就报「校验和不匹配」并退出，不执行任何包内代码。
+  比对版本、大小与 sha256（sh 用 `sha256sum` / `shasum -a 256` / Python 兜底；ps1 用 `Get-FileHash`），
+  不匹配或拿不到清单就报「校验和不匹配」并退出，不执行任何包内代码。**listener 自更新走同一条校验**：
+  `daemon._maybe_auto_update` 通过 `client.download_package(expected_version=...)` 先取清单、再下载，
+  版本 / 大小 / sha256（含响应头交叉核对）任一不符就保持当前版本继续跑，下次心跳重试。
 - **脚本入参校验**：`--base-url` / `-BaseUrl` 只接受 `http://` / `https://` 合法主机（可带端口与安全路径），
-  拒绝 userinfo（`@`）、空白/控制字符、引号/反斜杠、查询串/片段与路径穿越。
+  拒绝 userinfo（`@`）、空白/控制字符、引号/反斜杠、查询串/片段与路径穿越。**运行包版本号只接受
+  `x.y.z` 三段数字**（≤24 字符），校验发生在任何 `rm -rf` / `Join-Path` / `mkdir` 之前；版本还要求与
+  manifest 的 `version` 一致，服务端返回恶意/空/超长版本号不会进入安装路径。
+- **分发端点缓存**：对外分发端点（`install.md` / `install/{slug}.md` / `skill.zip` / `skill/manifest` /
+  listener `version` / `package` / `package/manifest` / `install.sh` / `install.ps1`）返回
+  `Cache-Control: no-store` 与 `Vary: Host, X-Forwarded-Host, X-Forwarded-Proto`，
+  避免白名单模式下代理跨 Host 复用同一份渲染结果或缓存成旧版。
 - **技能包**：`/api/v1/skill/manifest` 的 `zip_sha256` / `size` 与 `/api/v1/skill.zip` 字节一致；
   listener 侧技能同步（`skill_sync.py`）下载后已按 `zip_sha256` 与逐文件 sha256 校验。
 

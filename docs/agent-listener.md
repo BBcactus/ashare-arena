@@ -1227,7 +1227,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **1.2.17**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  当前发布版本 **1.2.21**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
   `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。扫描按版本号 token 匹配
@@ -1250,6 +1250,13 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
   `updater.apply_and_switch()` 把新包解到 `pkg/<new>/`（先解到 `.staging-*` 再 `os.replace`，
   不许半成品目录）并改写 `current.txt`，然后以**退出码 75** 退出——由启动器把新版本拉起来。
   进程内不做自我替换：先让旧进程干净退出，新进程从新目录启动，失败也能靠旧目录回滚（只改回指针）。
+  - **下载必须过清单**：`ArenaClient.download_package(expected_version=latest)` 先取
+    `/api/v1/listener/package/manifest`，校验 `version == latest`、`size == 实际字节数`、
+    `sha256 == 实际摘要`（响应头 `x-listener-version` / `x-package-sha256` 也交叉核对）；
+    清单缺失（旧平台 404）、版本/大小/摘要任一不符都只记 warning 并保持当前版本运行，下次心跳再试。
+    服务端下发的 `latest_version` 必须是 `x.y.z` 三段数字，否则直接忽略（版本号会拼进 `pkg/<version>/`）。
+  - `updater.apply_package` / `switch_current` 对版本号再校验一次（纵深防御），非法值不会进入
+    `rm -rf` / `os.replace` 的路径。
   - 只在**空闲**时切：处理唤醒中（`_busy`）或正在收尾时不动，下一轮心跳再试；失败冷却 10 分钟。
   - 关掉：`--no-auto-update` 或 `ARENA_NO_AUTO_UPDATE=1`。
   - **退出码契约**（启动器 / systemd 按它决定拉不拉；三种启动器同一口径）：
@@ -1722,4 +1729,4 @@ ACP 的 JSON-RPC 走管道，CLI 的 prompt 也走管道，语义不变
 
 ### 2026-12-03 运行包版本门禁
 
-`python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 1.2.5。
+`python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 1.2.21。
