@@ -122,6 +122,11 @@ class SqlAuthThrottle:
         删不完的过期行留给下一次触发。清扫在请求路径上，不能让某个登录请求替整张
         大表买单。
 
+        **退出条件是「删到 0 行」或触顶，不是「本批没满」**：并发写入可能让某批实际
+        行数少于批大小（选中的行已被别的会话更新/删除），若按「没满 = 删完了」收尾，
+        会把大量过期行留到下一个 600s 窗口（评审实测 6000 行只删了 599）。所以多探一批
+        空结果才收尾；`{deleted, batches}` 的 `batches` 只计非空批，不保证一次清空。
+
         并发安全：`DELETE` 与业务写入走 PostgreSQL 行级锁；命中一条正被
         `SELECT ... FOR UPDATE` 或刚更新为活跃的行时，Postgres 会等锁后按最新
         版本重新判断 WHERE（READ COMMITTED），不会误删活跃 key。多个实例同时清扫
@@ -156,8 +161,6 @@ class SqlAuthThrottle:
             await self.session.commit()
             deleted += rows
             batches += 1
-            if rows < self.cleanup_batch_size:
-                break
             if batches >= self.cleanup_max_batches:
                 break
             await asyncio.sleep(0)

@@ -349,40 +349,57 @@ server {
 反例（会炸）：一次发布里同时「加列 + 代码写该列 + 删旧列」，旧进程在滚动窗口里会
 读到已删的列。删列/改类型必须拆到**下一次发布**，且删之前先确认没有代码引用。
 
-#### 2. 并发迁移：单点 advisory lock + `lock_timeout`
+#### 2. 并发迁移：单点 advisory lock + 按事务的 `lock_timeout`
 
 `backend/alembic/env.py` 在每次 online 迁移（`upgrade` / `downgrade` / `current` /
 `check` / `revision --autogenerate`）前，先在一条**独立连接**上取会话级 advisory lock：
 
-- 键 = `hashtextextended('ashare-arena:alembic:' || current_database(), 0)`——
-  advisory lock 是 PostgreSQL **集群级**的，必须按库名分域，否则同实例上不同库
-  （开发库 / 各 worktree 的临时测试库）会互相阻塞。
+- **互斥范围 = 同一张库**。advisory lock 在 PostgreSQL 里**按数据库隔离**
+  （`pg_locks.database` 有值；同一把键在两张库上各自都能拿到），跨库天然无关。
+  键 `hashtextextended('ashare-arena:alembic:' || current_database(), 0)` 里的库名
+  只为让 `pg_locks` 诊断查询与日志只命中本库，**不是**跨库隔离的来源
+  （评审 P2 实测修正了此前「集群级、必须按库分域」的错误说法）。同库不同 schema
+  共用一把锁是**有意**的：冒烟用临时 schema 也不能和真升级并发。
+- **取锁连接可识别、可等待**：`application_name = 'alembic-migration-lock'`；客户端
+  socket 收紧 TCP keepalive（`KEEPIDLE=60 / KEEPINTVL=10 / KEEPCNT=3`，约 3 分钟判死，
+  另设 `TCP_USER_TIMEOUT=30s`）——PG 默认要 2h 才发现对端已死，这段时间锁一直挂着。
 - 等待方式 = `pg_try_advisory_lock` 轮询（0.5s 一次）。**不能用阻塞版**：等待者会停在
   一条未结束的隐式事务里，而链尾 `20261264_execution_chain` 有
   `CREATE INDEX CONCURRENTLY`（CIC 要等所有已开启事务结束），持锁方的迁移反过来
   等等待者，形成僵持直到等待者超时。
-- 拿不到锁：等到 `ALEMBIC_LOCK_WAIT_MS`（默认 30s）后打印持有者
-  （`pg_locks` + `pg_stat_activity`）并以**退出码 3** 快速失败。
-- 拿到锁后把 `lock_timeout` 收到 `ALEMBIC_LOCK_TIMEOUT_MS`（默认 5s），迁移 DDL
-  抢表锁被 idle 事务占着就快速失败，而不是让整库的读堵在锁队列里。
+- 拿不到锁：等到 `ALEMBIC_LOCK_WAIT_MS`（默认 **120s**；冷库全链实测可到 42s，30s 会比
+  整链还短）后打印持有者（`pg_locks` + `pg_stat_activity`）并以**退出码 3** 失败。
+- 拿到锁后立刻用 `pg_locks` 复核本 pid 确实持锁——防止取锁连接刚被 terminate 却继续迁移。
+- `lock_timeout` **按事务生效**（每个事务 `BEGIN` 时 `SET LOCAL lock_timeout =
+  ALEMBIC_LOCK_TIMEOUT_MS`，默认 5s）：普通 DDL 抢 `ACCESS EXCLUSIVE` 被 idle 事务占着
+  就快速失败；`autocommit_block()` 里的 `CREATE INDEX CONCURRENTLY` 没有事务、**不受它
+  约束**，只等不被打断。**不要**改回会话级 `SET lock_timeout`——那会打断 CIC（评审 P1
+  实测：5s 默认值 + 9s 表锁 → 迁移 rc=1，前半段已提交、版本号不前进），恢复步骤见 §3。
 
 `start-dev.sh` / `start-dev.ps1` 已按退出码区分：**3 = 另一路 alembic 进程持锁 →
 先跑 `scripts.check_alembic_at_head`（不拿锁的读，比对 `alembic_version` 与离线
 `alembic heads`）**：库已到 head 才跳过本次自动迁移继续启动；**未到 head 则停止启动**，
 不起 schema 落后/半迁移的后端。其它非 0 = 迁移真失败 → 停止启动。
+门禁脚本也认这个退出码：`arena-verify/scripts/verify.sh` 与
+`scripts.alembic_roundtrip_smoke` 遇到 3 会打印「锁忙，等持锁方结束重跑」并原样返回 3。
 
 > 为什么不能「3 就继续启动」：持锁者不一定是 upgrade（`check` / `current` /
-> `downgrade` 也拿锁，见 env.py 顶部注释），而且空库全链实测 41.9s、默认等待只有 30s
-> ——第二路必然超时退出 3，此时第一路还在升链，库根本没到 head（评审 P1 实测）。
+> `downgrade` 也拿锁，见 env.py 顶部注释），而且全链耗时在冷库上可超过等待窗口
+> ——第二路会超时退出 3，此时持锁方可能仍在升链，库根本没到 head。
 
-实测（本机 PG 16.15，同一张空库）：
+实测（本机 PG 16.15）：
 
 | 场景 | 结果 |
 |---|---|
-| 4 路并发 `upgrade head`（141 个迁移，有锁） | **4/4 成功，39s**，无 `UniqueViolation` / 死锁 |
+| 4 路并发 `upgrade head`（142 个迁移，有锁） | **4/4 exit 0，13.4s**，无 `UniqueViolation` / 死锁 |
+| 两路真实并发 `upgrade head`（暖链，全链 6.4s） | **exit 0 / 0，9.6s**（第二路等到锁后 no-op） |
+| 同一把键分别在两张库取锁 | 两张库**各自都能拿到**（锁按 database 隔离）；同一张库第二路拿不到 |
 | 同上、临时注释掉取锁（对照） | **3/4 失败**：`UniqueViolationError: duplicate key ... (alembic_version, 2200)` |
-| 4 路并发，同一把锁但按固定键（不按库名分域） | 其它库在迁移时全部等待超时（退出码 3）——故必须分域 |
-| 两路并发、第二路用默认 30s 等待（空库全链 41.9s） | 第二路 **31.6s 退出 3**；`start-dev` 校验 `alembic_version` 仍在链中 → **停止启动** |
+| 空库 + 外部持锁 40s、第二路等待压到 30s | **31.5s 退出 3**；`start-dev` 校验 `alembic_version` 未到 head → **停止启动** |
+| **会话级** `lock_timeout=5s` + `ACCESS EXCLUSIVE` 表锁 9s（旧行为） | **rc=1，8.0s**，`canceling statement due to lock timeout`，版本停在上一条 |
+| **按事务** `SET LOCAL` 同场景（现行实现） | **rc=0，10.6s**（等表锁释放），版本前进，无 invalid 索引 |
+| `kill -9` 取锁进程 / 服务端 terminate | 锁 0.02s 内释放（进程退出）；**但迁移侧无感，互斥已失效**——见 §6 警告 |
+| 网络分区（代理冻结） | 锁留到 keepalive 判死（本实现约 3 分钟；PG 默认约 2h） |
 
 #### 3. 回滚顺序：先回代码，再降 schema
 
@@ -422,11 +439,24 @@ server {
    - 只建了一部分（例如索引建了、回填没跑）→ 按该迁移文件里的顺序手工补跑缺的
      语句，核对数据完整后再 `stamp`。**不要**删掉已建对象重跑整条 revision——
      回填通常很贵，而且删了也可能与并发读冲突。
-3. `CREATE INDEX CONCURRENTLY` 在**抢锁阶段**被 `lock_timeout` 打断时不会留下
-   INVALID 索引（PG 16 实测 `pg_index` 无残留），不需要 `DROP INDEX CONCURRENTLY`
-   收拾；只有语句本身执行到一半被杀才需要检查 `indisvalid`。
-4. 恢复后复核：`alembic current` 回到 head、`alembic check` 无漂移、应用日志无缺列
+3. 检查有没有被打断的索引：`SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid;`
+   - 有 invalid 索引 → 先 `DROP INDEX CONCURRENTLY <名字>` 删掉（它不可用、还占写入维护成本），
+     再按第 4 步重建；
+   - 没有 invalid 索引也可能是「索引根本没建」（CIC 在**初始抢锁阶段**被取消时 PG 16
+     实测不留 invalid 索引，直接没有该索引）——由第 4 步的 `alembic check` 兜住。
+4. `CREATE INDEX CONCURRENTLY` 这类对象**不会**因为 `stamp` 自动补建：stamp 之后跑
+   `alembic check`，它会报 `add_index` 漂移（例如 `20261264` 的
+   `ix_oms_order_queue_order` / `ix_oms_order_parent_trigger`）。照迁移文件里的语句
+   手工 `CREATE INDEX CONCURRENTLY ...` 建回，再跑一次 `alembic check` 直到
+   `No new upgrade operations detected`。
+5. 恢复后复核：`alembic current` 回到 head、`alembic check` 无漂移、应用日志无缺列
    报错。改版本表之前先 `pg_dump` 一份（见下节）。
+
+**CIC 被打断的恢复演练**（合成迁移，真库实测）：`autocommit_block` 里先建表提交、再
+`CREATE INDEX CONCURRENTLY`；用 `ACCESS EXCLUSIVE` 表锁让 CIC 抢锁失败 → 版本停在
+上一条、表已存在、重跑撞 `already exists`。按上面 1–4 步：删无效/缺失索引 → `stamp`
+→ 重建索引 → `alembic check` 无漂移 → `upgrade head` 通过。**预防**：`lock_timeout`
+按事务生效（§2），autocommit 块里的 CIC 不再被它取消。
 
 #### 4. 旧 revision 恢复（`20261291_order_replaced_by` 的坑）
 
@@ -435,7 +465,10 @@ server {
 改成 `20261291_auth_throttle`）。**曾经 stamp 过旧号**的本地库，`alembic upgrade head`
 和 `alembic stamp` 都会报 `Can't locate revision: '20261291_order_replaced_by'`。
 
-恢复路径（在 `backend/` 下；`psql` 连不上时用 venv 里的 python + asyncpg 照做）：
+恢复路径（在 `backend/` 下）。`$PG_DSN` = `postgresql://user:pass@host:port/<db>`
+（把 `backend/.env` 的 `DATABASE_URL` 去掉 `+asyncpg` 驱动后缀即得）；本机没装 psql 时
+用 `docker exec -i ashare-postgres psql -U postgres -d <db> -c "..."`，或用 venv 里的
+python + asyncpg 照做：
 
 ```bash
 # 0) 先看清现状
@@ -563,8 +596,34 @@ done
   | 本地 dev / 测试库 | `5000`（默认） | 被占就失败，重试即可 |
   | staging / 小表迁移 | `15000` | 容忍短暂的采集事务 |
   | prod 大表、低峰窗口 | `60000` | 拿不到就失败，**不要无限等**——排队中的请求同样在等 |
-  | 已知有长事务 | 先清阻塞者，再跑 | `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE state='idle in transaction' AND ...` |
+  | 已知有长事务 | 先清阻塞者，再跑 | 按下面「清理阻塞者」的步骤确认后再 `pg_terminate_backend` |
 
+- **CIC 不受 `lock_timeout` 约束**：`20261264` 的 `CREATE INDEX CONCURRENTLY` 跑在
+  `autocommit_block` 里（没有事务、`SET LOCAL` 不生效），它会**一直等到**所有旧快照/
+  表锁释放。做大表 CIC 前先把 `idle in transaction` 的长事务清掉，否则迁移就停在那里等。
+- **清理阻塞者（含迁移锁）**：先定位，再动手——
+  ```sql
+  -- 取锁会话：application_name 固定，别把它当普通会话杀掉
+  SELECT pid, application_name, state, backend_start,
+         now() - state_change AS idle_for
+    FROM pg_stat_activity
+   WHERE application_name = 'alembic-migration-lock';
+
+  -- 真正在跑迁移的会话（锁不在它身上，按它查 pg_locks 得出「没人在迁移」是错的）
+  SELECT pid, state, wait_event_type, wait_event, query
+    FROM pg_stat_activity
+   WHERE query LIKE '%alembic%' OR query LIKE '%CONCURRENTLY%';
+
+  -- 普通阻塞者
+  SELECT pid, state, now() - state_change AS idle_for, query
+    FROM pg_stat_activity
+   WHERE state = 'idle in transaction' AND now() - state_change > interval '1 minute';
+  ```
+  **terminate 之前先确认迁移进程已不存在**：杀掉取锁会话等于静默解除互斥——迁移侧
+  不会察觉，会继续在无锁状态下跑（实测第二个 `upgrade` 能同时进场）。若已经误杀，
+  本轮迁移结果不可信，按 §3 的步骤核对 `alembic_version` 与 invalid 索引。
+  网络分区/主机假死时锁不会立刻释放，等 keepalive（本实现约 3 分钟）或确认迁移进程
+  已死后 terminate 取锁会话，再重跑。
 - **超时了怎么办**：看错误里的表名，查 `pg_locks` 找阻塞者；不要为了「让它过去」
   把 `lock_timeout` 设成 0（无限等会把整库拖住）。大表加列优先走
   「加可空列 → 分批回填（`autocommit_block`）→ 再设默认值」三步，与

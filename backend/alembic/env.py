@@ -15,15 +15,20 @@
      的另一路 upgrade，盲目跳过会起一个 schema 落后/半迁移的后端。
      为什么必须独立连接：见 `MigrationLock` 类注释（在迁移自己的事务连接上取会话锁，
      commit 会把它降级成事务锁并与 DDL 表锁成环 → 死锁，实测）。
-  2. `lock_timeout`：拿到锁后把表锁超时收到 `ALEMBIC_LOCK_TIMEOUT_MS`（默认 5s）——
-     迁移要 `ACCESS EXCLUSIVE`（如 `oms_order ADD COLUMN`），被 idle 事务占着就快速
-     失败，而不是让整库的读堵在锁队列里任意久。大表迁移/低峰窗口可调大。
+  2. `lock_timeout`：**按事务**设置（每个事务开始时 `SET LOCAL lock_timeout =
+     ALEMBIC_LOCK_TIMEOUT_MS`，默认 5s）——迁移要 `ACCESS EXCLUSIVE`（如
+     `oms_order ADD COLUMN`），被 idle 事务占着就快速失败，而不是让整库的读堵在锁队列里
+     任意久。**故意不设会话级 GUC**：会话级会连带覆盖 `autocommit_block()`，
+     而里面的 `CREATE INDEX CONCURRENTLY` 被 `lock_timeout` 打断会留下
+     `indisvalid=false` 的索引（评审 P1 真链实测），版本号还不前进；`SET LOCAL`
+     只作用于事务内语句，autocommit 块里的 CIC 只等不被打断。大表迁移/低峰窗口可调大。
 - 锁对所有 online 命令生效（`upgrade` / `downgrade` / `current` / `check` /
   `revision --autogenerate`）：只读命令也拿锁，避免与正在跑的 upgrade 交错反射出半截结构。
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import time
@@ -40,6 +45,7 @@ from app.shared.infra.autogenerate_filters import (
     set_partition_child_tables,
 )
 from app.shared.infra.db import Base, import_all_models
+from app.shared.infra.migration_lock_timeout import apply_per_transaction_lock_timeout
 
 config = context.config
 
@@ -47,17 +53,24 @@ config = context.config
 #: 单参数 int8 形式（`pg_locks.objsubid=1`），由 SQL 侧算——不在 Python 里重算哈希，
 #: 也就不会因 PG 版本换哈希实现而漂移。
 #:
-#: **必须按库名分域**：advisory lock 是 PostgreSQL **集群级**的，不按库隔离。固定 key
-#: 会让同一实例上不同库（开发库 / 各 worktree 的临时测试库 / 冒烟库）互相阻塞，
-#: 实测表现是「没人在迁移却 30s 拿不到锁」、并发迁移全部 3 号退出。加上库名后
-#: 同库严格互斥、跨库完全无关。
+#: **锁的真实语义（评审 P2 实测修正）**：advisory lock 在 PostgreSQL 里**按数据库隔离**
+#: （`pg_locks.database` 有值；同一把键在两张库里各自都能拿到），所以「跨库互不阻塞」
+#: 是数据库保证的，**不是**这段哈希的功劳。键里带 `current_database()` 的作用是：
+#: ① `_describe_holders` 不按库过滤 `pg_locks`（它显示全实例的行），带库名的键天然只命中
+#: 本库的持有者；② 日志/排障时键能对应到库。真正的互斥范围是：
+#: **同一张库同一时刻只允许一路迁移**；不同库天然无关；同库不同 schema 也会互斥
+#: （这是有意的——冒烟用临时 schema 也不能和真升级同时跑）。
 _LOCK_KEY_SQL = "hashtextextended('ashare-arena:alembic:' || current_database(), 0)"
+
+#: 取锁连接的 `application_name`：`pg_stat_activity` 里据此认出「这是持锁会话、别杀」。
+_LOCK_APP_NAME = "alembic-migration-lock"
 
 #: 迁移 DDL 抢表锁的超时（毫秒）。被 idle 事务占着就快速失败，别让整库的读排队。
 _DEFAULT_LOCK_TIMEOUT_MS = 5000
 #: 拿不到迁移锁时最多等多久（毫秒）。与上面分开：等另一路迁移结束值得多等一点，
-#: 抢表锁不值得（表被长事务占着，再等也是白等）。
-_DEFAULT_LOCK_WAIT_MS = 30_000
+#: 抢表锁不值得（表被长事务占着，再等也是白等）。默认 120s：本机暖链 141→142 个迁移
+#: 全链约 6–9s，但冷库/低配机实测可到 42s 量级，30s 会比整链还短（评审 §3）。
+_DEFAULT_LOCK_WAIT_MS = 120_000
 
 #: 等待迁移锁时的轮询间隔（秒）。等待者两次尝试之间必须空闲，不能停在事务里——
 #: 否则 `CREATE INDEX CONCURRENTLY`（20261264_execution_chain）会等它而僵持。
@@ -111,14 +124,14 @@ target_metadata = Base.metadata
 
 
 class MigrationLock:
-    """按库分域的会话级迁移锁，持在一条独立连接上；等待用 `pg_try_advisory_lock` 轮询。
+    """同一张库内单点的会话级迁移锁，持在一条独立连接上；等待用 `pg_try_advisory_lock` 轮询。
 
     四条实测结论决定了这个形状（改任一条都会坏，细节见 `docs/deployment.md`）：
 
-    1. **锁必须按库分域**。advisory lock 是 PostgreSQL **集群级**的；固定键会让同一实例
-       上不同库（开发库 / 各 worktree 的临时测试库）互相阻塞，表现为「没人在迁移却
-       一直拿不到锁」。键用 `hashtextextended('ashare-arena:alembic:' || current_database(), 0)`，
-       在 SQL 侧算，同库互斥、跨库无关。
+    1. **互斥范围是「同一张库」**。advisory lock 在 PostgreSQL 里按数据库隔离
+       （`pg_locks.database` 有值；同一把键在两张库上都能各自拿到），跨库天然无关。
+       键里带 `current_database()` 只为让持有者诊断查询只命中本库、日志可读；
+       同库不同 schema 共用一把锁（有意：冒烟用临时 schema 也不能和真升级并发）。
     2. **锁必须持在独立连接上**。在迁移自己的事务连接上取锁，SQLAlchemy 的 autobegin /
        commit 会让这条锁与迁移 DDL 的表锁在同一会话里纠缠，多路并发时成环 → 死锁；
        独立连接只跑一次 `SELECT`，迁移连接怎么提交都不牵连它。
@@ -132,8 +145,12 @@ class MigrationLock:
     4. **锁的键形态决定 `pg_locks` 的列**。单参数 int8 形式在 `pg_locks` 里是
        `objsubid=1`；两参数 int(int) 形式是 `objsubid=2`。诊断查询按 1 过滤。
 
-    生命周期：`acquire()` → 迁移 → `release()`（`finally`）。连接关闭时 PG 也释放会话锁，
-    所以进程被杀不会留下死锁。
+    生命周期：`acquire()` → 迁移 → `release()`（`finally`）。取锁连接带
+    `application_name='alembic-migration-lock'` 并收紧 TCP keepalive——**进程退出**
+    （含 kill -9 / 服务端 terminate）时 PG 立刻释放会话锁，但网络分区/主机假死时连接
+    没断，锁会一直挂到 TCP 判定对端已死（默认 keepalive 约 2h；这里压到约 3 分钟）。
+    因此**不要**随手 terminate 取锁会话：杀掉它等于静默放弃互斥（迁移侧无感），
+    本轮迁移结果不可信，必须按 runbook 核对版本表与 invalid 索引。
     """
 
     def __init__(self, url: str) -> None:
@@ -151,12 +168,30 @@ class MigrationLock:
         import asyncpg
 
         dsn = self.url.replace("postgresql+asyncpg://", "postgresql://")
-        self._conn = await asyncpg.connect(dsn)
+        # application_name 让运维在 pg_stat_activity 里认出「这是持锁会话」，别误杀；
+        # keepalive 收紧见 _tune_socket（默认 2h 的僵尸锁窗口压到分钟级）。
+        self._conn = await asyncpg.connect(
+            dsn, server_settings={"application_name": _LOCK_APP_NAME}
+        )
+        self._tune_socket()
         deadline = time.monotonic() + self.lock_wait_ms / 1000
         while True:
-            if await self._conn.fetchval(
-                f"SELECT pg_try_advisory_lock({_LOCK_KEY_SQL})"
-            ):
+            try:
+                got = await self._conn.fetchval(
+                    f"SELECT pg_try_advisory_lock({_LOCK_KEY_SQL})"
+                )
+            except Exception as exc:  # 连接被掐断 = 锁已不在
+                print(
+                    f"\n[fail] 取锁连接在等待期间断开：{type(exc).__name__}: {exc}\n"
+                    "  迁移不会开始；重跑即可。\n",
+                    file=sys.stderr,
+                )
+                await self.release()
+                raise SystemExit(EXIT_LOCK_BUSY) from exc
+            if got:
+                # 拿到后复核一次：若这条连接刚被 terminate（或事务级降级），
+                # pg_locks 里查不到本 pid 的锁，此时继续迁移就是无锁裸奔。
+                await self._verify_held()
                 return
             if time.monotonic() >= deadline:
                 holders = await self._describe_holders()
@@ -166,7 +201,11 @@ class MigrationLock:
                     f"  锁键：pg_try_advisory_lock({_LOCK_KEY_SQL})，"
                     f"等待上限 {self.lock_wait_ms / 1000:.0f}s\n"
                     f"  持有者：{holders}\n"
-                    "  处理：等它结束后重试；持有者进程被杀会自动释放，不会留下死锁。\n"
+                    "  处理：等它结束后重试。持有者**进程退出**会立刻释放；网络分区/"
+                    "主机假死要等 TCP keepalive（本锁连接已收紧到约 3 分钟）。\n"
+                    "  不要随手 terminate 持锁会话（application_name="
+                    f"{_LOCK_APP_NAME!r}）：杀掉它等于静默放弃互斥，"
+                    "正在跑的迁移结果不可信。\n"
                     f"  start-dev 脚本收到退出码 {EXIT_LOCK_BUSY} 会先校验库是否已到 head：\n"
                     "  已到 head 才跳过本次自动迁移继续启动，未到则停止启动。\n",
                     file=sys.stderr,
@@ -174,6 +213,64 @@ class MigrationLock:
                 await self.release()
                 raise SystemExit(EXIT_LOCK_BUSY)
             await asyncio.sleep(self.poll_seconds)
+
+    def _tune_socket(self) -> None:
+        """收紧取锁连接的 TCP keepalive：分区/假死时的僵尸锁窗口从 ~2h 压到 ~3min。
+
+        PostgreSQL 默认 `tcp_keepalives_idle=7200`、`interval=75`、`count=9`——网络分区
+        但连接没断时，会话锁会挂满 2 小时，挡住这张库的所有后续部署。这里在客户端
+        socket 上设 `SO_KEEPALIVE` + `TCP_KEEPIDLE=60` / `TCP_KEEPINTVL=10` /
+        `TCP_KEEPCNT=3`（≈60s 后开始探测、~90s 判死），并尽量设 `TCP_USER_TIMEOUT=30s`。
+        非 TCP（Unix socket）或平台不支持的选项直接跳过——这是环境调优，不是业务逻辑。
+        """
+        import socket
+
+        try:
+            sock = self._conn._transport.get_extra_info("socket")
+        except Exception:  # noqa: BLE001 - 私有属性取不到就跳过，不影响迁移
+            return
+        if sock is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+            return
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            for opt_name, value in (
+                ("TCP_KEEPIDLE", 60),
+                ("TCP_KEEPINTVL", 10),
+                ("TCP_KEEPCNT", 3),
+                ("TCP_USER_TIMEOUT", 30_000),
+            ):
+                opt = getattr(socket, opt_name, None)
+                if opt is not None:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+        except OSError:
+            # 平台不支持某些选项：保持系统默认，迁移照跑。
+            pass
+
+    async def _verify_held(self) -> None:
+        """拿到锁后复核 `pg_locks` 里确实有本 pid 的这把锁。"""
+        try:
+            held = await self._conn.fetchval(
+                "SELECT count(*) FROM pg_locks "
+                "WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted "
+                "AND objsubid = 1 "
+                "AND ((classid::bigint << 32) | objid::bigint) = "
+                f"(({_LOCK_KEY_SQL}) & x'FFFFFFFFFFFFFFFF'::bigint)"
+            )
+        except Exception as exc:  # 连接断了就没有互斥
+            print(
+                f"\n[fail] 取锁后复核失败（连接已断开）：{type(exc).__name__}: {exc}\n",
+                file=sys.stderr,
+            )
+            await self.release()
+            raise SystemExit(EXIT_LOCK_BUSY) from exc
+        if not held:
+            print(
+                "\n[fail] 取锁后复核不到本会话的 advisory lock——"
+                "会话可能刚被 terminate，继续迁移会失去互斥。\n",
+                file=sys.stderr,
+            )
+            await self.release()
+            raise SystemExit(EXIT_LOCK_BUSY)
 
     async def _describe_holders(self) -> str:
         """查谁持锁（单参数 int8 形式 = `objsubid=1`）。"""
@@ -208,11 +305,20 @@ class MigrationLock:
         conn, self._conn = self._conn, None
         if conn is None:
             return
-        # 先显式解锁（立刻对其它迁移可见），再关连接：连接关闭也会释放，这里是双保险。
+        import asyncpg
+
+        # 先显式解锁（立刻对其它迁移可见），再关连接（连接关闭也会释放，双保险）。
+        # 连接已被 terminate / 断开时锁已随会话释放；这里绝不能把 InterfaceError 抛出去，
+        # 否则它是 `finally` 里的唯一异常，会盖掉「迁移其实已提交」的真实结果（评审实测）。
         try:
-            await conn.execute(f"SELECT pg_advisory_unlock({_LOCK_KEY_SQL})")
+            if not conn.is_closed():
+                await conn.execute(f"SELECT pg_advisory_unlock({_LOCK_KEY_SQL})")
+        except (asyncpg.InterfaceError, OSError) as exc:
+            print(f"[warn] 取锁连接已断开（锁随会话释放）：{exc}", file=sys.stderr)
         finally:
-            await conn.close()
+            # close 是幂等的；连接已断时 close 可能再抛，不能盖掉迁移结果。
+            with contextlib.suppress(Exception):
+                await conn.close()
 
 def _register_partition_child_tables(connection: Connection) -> None:
     """把声明式分区的子表登记给 autogenerate 过滤器（item 101）。
@@ -273,6 +379,18 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
+def _apply_per_transaction_lock_timeout(target: object, timeout_ms: int):
+    """在每个事务 `BEGIN` 时 `SET LOCAL lock_timeout`（实现见 `shared/infra`）。
+
+    为什么按事务而不是按会话：会话级 GUC 会覆盖 `autocommit_block()`，而里面
+    `CREATE INDEX CONCURRENTLY` 被 `lock_timeout` 打断会留下 `indisvalid=false` 的索引，
+    版本号还不前进（评审 P1 真链实测：5s 默认值 + 9s 只读事务 → 迁移 rc=1、
+    重跑撞 already exists）。`SET LOCAL` 只在事务内生效：普通 DDL 照旧快速失败，
+    autocommit 块里的 CIC 没有事务、只等不被打断。
+    """
+    return apply_per_transaction_lock_timeout(target, timeout_ms)
+
+
 async def _run_guarded() -> None:
     """取锁 → 迁移 → 放锁（自建 async engine 连接）。"""
     lock = MigrationLock(settings.database_url)
@@ -283,13 +401,13 @@ async def _run_guarded() -> None:
             prefix="sqlalchemy.",
             poolclass=pool.NullPool,
         )
+        # 迁移要 ACCESS EXCLUSIVE：被 idle 事务占着时快速失败，而不是让整库的读
+        # 堵在锁队列里。按事务 SET LOCAL（不是会话级）：autocommit_block 里的 CIC
+        # 必须不受 lock_timeout 约束，见函数 docstring 与模块顶部说明。
+        _apply_per_transaction_lock_timeout(
+            connectable.sync_engine, lock.table_lock_timeout_ms
+        )
         async with connectable.connect() as own:
-            # 迁移要 ACCESS EXCLUSIVE：被 idle 事务占着时快速失败，而不是让整库的读
-            # 堵在锁队列里。SET 后 commit，确保它作为会话 GUC 覆盖整段迁移。
-            await own.execute(
-                text(f"SET lock_timeout = '{lock.table_lock_timeout_ms}ms'")
-            )
-            await own.commit()
             await own.run_sync(do_run_migrations)
         await connectable.dispose()
     finally:
@@ -347,8 +465,19 @@ def run_migrations_online() -> None:
     # 按库名——同一张库上不允许「一边冒烟一边真升级」。
     connection = config.attributes.get("connection")
     if connection is not None:
+        from sqlalchemy import event
+
         _acquire_lock_sync(connection)
-        do_run_migrations(connection)
+        # 外部连接分支也按事务设 lock_timeout（评审 D5：此前只有自建连接路径设，
+        # ALEMBIC_LOCK_TIMEOUT_MS 在这条路径上静默失效）。用完把监听摘掉，
+        # 不把超时留给调用方后续的语句。
+        listener = _apply_per_transaction_lock_timeout(
+            connection, _env_ms("ALEMBIC_LOCK_TIMEOUT_MS", _DEFAULT_LOCK_TIMEOUT_MS)
+        )
+        try:
+            do_run_migrations(connection)
+        finally:
+            event.remove(connection, "begin", listener)
         return
     asyncio.run(_run_guarded())
 

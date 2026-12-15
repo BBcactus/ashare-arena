@@ -910,6 +910,27 @@ async def test_auth_throttle_cleanup_stops_at_max_batches() -> None:
         ).scalar_one()
     assert left == 1, "封顶后剩余过期行应留到下一轮，而不是被删光"
 
+    # 下一轮触发要把剩下的 1 行删掉（退出条件是「删到 0 行」，不是「本批没满」——
+    # 并发写入可能让某批不足 size，按「没满」收尾会大量漏删）。
+    async with session_scope() as session:
+        second = await SqlAuthThrottle(
+            session,
+            retention_hours=retention_hours,
+            cleanup_interval_seconds=0,
+            cleanup_batch_size=3,
+            cleanup_max_batches=2,
+        ).cleanup_expired(now=now)
+    assert (second.deleted, second.batches) == (1, 1)
+
+    async with session_scope() as session:
+        left = (
+            await session.execute(
+                text("SELECT count(*) FROM auth_throttle WHERE key LIKE :p"),
+                {"p": prefix + "%"},
+            )
+        ).scalar_one()
+    assert left == 0
+
     # 不留残行：本用例故意剩下 10h 前的过期行，别的用例（retention=5h）会把它算进
     # 自己的 deleted 计数，造成与执行顺序相关的假红。
     async with session_scope() as session:

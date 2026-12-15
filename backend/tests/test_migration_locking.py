@@ -171,15 +171,64 @@ def test_upgrade_then_lock_is_released(scratch_db: str) -> None:
     assert asyncio.run(_held()) == 0
 
 
-def test_lock_key_is_scoped_to_database() -> None:
-    """锁键必须按库名分域：advisory lock 是集群级的，固定键会让不同库互相阻塞。"""
+def test_advisory_lock_is_mutex_within_one_database_only(scratch_db: str) -> None:
+    """advisory lock 按库隔离：同键在两张库各自能拿，同库第二路拿不到。
+
+    评审 P2 实测修正了之前文档里的错误前提（曾写作「advisory lock 是集群级的」）。
+    env.py 的键带 `current_database()` 只为让 `pg_locks` 诊断查询只命中本库，
+    不是跨库隔离的来源；这里把真正的互斥范围固化成测试：
+    **同库互斥、跨库无关、同库不同 schema 也互斥**（后者是设计意图，不在本用例内）。
+    """
+    key = "hashtextextended('ashare-arena:alembic:' || current_database(), 0)"
+
+    async def _run() -> None:
+        base = _pg_dsn(scratch_db).rsplit("/", 1)[0]
+        admin = base + "/postgres"
+        other = f"arena_miglock_scope_{uuid.uuid4().hex[:10]}"
+        conn = await asyncpg.connect(admin)
+        try:
+            await conn.execute(f'CREATE DATABASE "{other}"')
+        finally:
+            await conn.close()
+        a1 = await asyncpg.connect(_pg_dsn(scratch_db))
+        a2 = await asyncpg.connect(_pg_dsn(scratch_db))
+        b1 = await asyncpg.connect(base + "/" + other)
+        try:
+            assert await a1.fetchval(f"SELECT pg_try_advisory_lock({key})") is True
+            assert await a2.fetchval(f"SELECT pg_try_advisory_lock({key})") is False, (
+                "同一张库上第二路必须拿不到锁"
+            )
+            assert await b1.fetchval(f"SELECT pg_try_advisory_lock({key})") is True, (
+                "不同库天然隔离（锁按 database 打标），不应互相阻塞"
+            )
+        finally:
+            for c in (a1, a2, b1):
+                await c.close()
+            conn = await asyncpg.connect(admin)
+            try:
+                await conn.execute(f'DROP DATABASE IF EXISTS "{other}" WITH (FORCE)')
+            finally:
+                await conn.close()
+
+    asyncio.run(_run())
+
+
+def test_lock_timeout_is_transaction_scoped_not_session() -> None:
+    """`lock_timeout` 必须按事务生效（SET LOCAL）：会话级会打断 autocommit 块里的 CIC。
+
+    结构断言：env.py 里不许再出现会话级 `SET lock_timeout`，实现只在
+    `app/shared/infra/migration_lock_timeout.py`（行为用例见 test_migration_lock_timeout.py）。
+    """
     src = (BACKEND / "alembic" / "env.py").read_text(encoding="utf-8")
-    assert "current_database()" in src, "锁键没有按库名分域"
+    assert "apply_per_transaction_lock_timeout" in src
+    assert "SET lock_timeout" not in src, (
+        "会话级 SET lock_timeout 会覆盖 autocommit_block 里的 CREATE INDEX CONCURRENTLY，"
+        "打断它留下 indisvalid=false 的索引（评审 P1）"
+    )
     assert "pg_try_advisory_lock" in src, (
         "等待必须用 pg_try_advisory_lock 轮询：阻塞版会让等待者停在事务里，"
         "把 CREATE INDEX CONCURRENTLY（20261264）挡住"
     )
-    assert "lock_timeout" in src
 
 
 #: `check-migration.py` 的既有存量（baseline.txt）：历史迁移 import 过应用代码，
