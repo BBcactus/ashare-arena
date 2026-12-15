@@ -350,13 +350,15 @@ setuptools，投毒会被 hash 校验挡住），部署环境别随手设；离�
   `backend/.venv`，`deploy/systemd/ashare-arena.service` 的 `ExecStart` 就指向它）。
   开发机装齐运行期 + dev 组（pytest/ruff/mypy）；生产/镜像只装运行期用
   `cd backend && uv sync --frozen --no-dev`。systemd 单元里 **先 `uv sync` 再
-  `chown -R ashare-arena:ashare-arena /srv/ashare-arena`**（否则 `.venv` 归 root，服务用户
-  读不了），或直接以 `ashare-arena` 用户跑 sync。
+  `chown -R ashare-arena:ashare-arena /srv/ashare-arena`**（否则 `.venv` 属主为 root、服务用户
+  不可写；root 默认 umask 022 下文件可读但属主/可写性不对），或直接以 `ashare-arena` 用户跑
+  sync。
 - **CI**：backend job 用 `astral-sh/setup-uv@v8.3.2`（不可变 release tag；v8 起不再发浮动
   `@v8`，`version: "0.13.13"`、`python-version: "3.12"`），依次 `uv lock --check` →
   `uv lock --refresh` → `git diff --exit-code -- uv.lock` → `uv sync --frozen`。`--check` 只管
   pyproject↔lock 一致、不校验 lock 内容（URL/hash 被手改也能过）；`--refresh` + diff 是完整性
-  闸门（提交的 lock 必须等于当前索引的规范解析结果）。
+  闸门（提交的 lock 必须等于当前索引的规范解析结果；`--refresh` 需索引可达，lock 须用默认
+  PyPI 生成，用 `UV_DEFAULT_INDEX` 等镜像生成的 lock 会在 CI diff 报红）。
 - **lock 完整性**：`uv.lock` 与源码同等信任——改 lock 就是改代码，靠 review + pre-commit 密钥
   扫描（不跳过 `uv.lock`）。怀疑被手改：`uv lock --refresh`（恢复规范 URL/hash，diff 即改动点）
   + `uv sync --frozen`；`--refresh` 不删追加的注释行（不影响安装）。
@@ -373,8 +375,9 @@ setuptools，投毒会被 hash 校验挡住），部署环境别随手设；离�
     还要跑 `uv sync --frozen`（口径同安装）让 uv 按旧 lock 对齐现有包（实测 `uv sync --frozen`
     会卸载高版本并装回旧版本）。只回退单个包：`uv lock --upgrade-package "<pkg>==<旧版本>"` →
     `uv sync --frozen`（实测 `sse-starlette` 4.0.0→3.7.1 生效）→ 提交 lock。
-  - 兜底（uv 装不回来/索引不可用）：用备份的 `freeze.bak` 重建 venv（`python -m venv` +
-    `pip install -r freeze.bak` + `pip install -e . --no-deps`）——回到无 lock 的旧状态，仅作应急。
+  - 兜底（uv 装不回来/索引不可用）：用备份的 `freeze.bak` 重建 venv（系统 `python -m venv`
+    需带 pip，即装有 `python3.12-venv`；`pip install -r freeze.bak` 已含 `-e file:///.../backend`
+    editable 行，无需再单独 `pip install -e .`）——回到无 lock 的旧状态，仅作应急。
 - 详细口径与 2026-12-16 的 lock 基线见 [testing](testing.md) §六点五「后端依赖锁定」。
 
 ## 五、密钥管理

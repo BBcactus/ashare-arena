@@ -283,7 +283,7 @@ def collect_checks(root: Path, main_root: Path) -> list[Check]:
             Check(
                 MISS,
                 "uv",
-                "未安装（需要 0.13.13+ 按 backend/uv.lock 装依赖）",
+                "未安装（需要 0.13.13+ 且 <0.14，按 backend/uv.lock 装依赖）",
                 "Windows：winget install --id=astral-sh.uv -e，或 powershell -ExecutionPolicy ByPass -c "
                 "\"irm https://astral.sh/uv/install.ps1 | iex\"；macOS：brew install uv；"
                 "Linux：curl -LsSf https://astral.sh/uv/install.sh | sh（装完重开终端，见 docs/deploy-local.md）",
@@ -331,7 +331,7 @@ def collect_checks(root: Path, main_root: Path) -> list[Check]:
                 MISS,
                 "backend/.venv",
                 "不存在",
-                "cd backend && uv sync --frozen（需 uv 0.13.13+）",
+                "cd backend && uv sync --frozen（需 uv 0.13.13+，<0.14）",
             )
         )
 

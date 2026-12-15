@@ -190,12 +190,16 @@ cd frontend && npm test                                           # 前端纯逻
   重新解析、恢复规范 URL 与 hash，diff 即被改处）+ `uv sync --frozen`；`--refresh` 不删追加的
   注释行（注释不影响安装，靠 review 发现）。CI 另有 `uv lock --refresh` +
   `git diff --exit-code -- uv.lock` 完整性闸门：提交的 lock 不是当前索引的规范解析结果即红。
+  `--refresh` 每次都要访问索引元数据（即使缓存命中），索引临时不可达 CI 会红（CI 本就需要
+  网络装包，可接受）；lock 必须用默认 PyPI 生成——用 `UV_DEFAULT_INDEX` 等镜像生成的 lock 在
+  CI `--refresh` 会因 wheel URL 不同产生 diff 而红，镜像环境只用于本地安装缓存，不要提交用
+  镜像生成的 lock。
 - **CI**：backend job 用 `astral-sh/setup-uv@v8.3.2`（不可变 release tag；setup-uv 自 v8 起
   不再发浮动 `@v8`/`@v8.x` tag，`@v8` 404；`version: 0.13.13`、`python-version: "3.12"`、
   缓存 `backend/uv.lock`），安装步骤依次 `uv lock --check` → `uv lock --refresh` →
   `git diff --exit-code -- uv.lock` → `uv sync --frozen` → 把 `backend/.venv/bin` 写进
   `$GITHUB_PATH` 供后续 ruff / alembic / pytest 使用。
-- **本地门禁 `verify.sh`**：要求 uv ≥0.13.13（没装直接退出 2，不再静默跳过）；`uv lock --check`
+- **本地门禁 `verify.sh`**：要求 uv `>=0.13.13,<0.14`（没装直接退出 2，不再静默跳过）；`uv lock --check`
   后跑 `UV_PROJECT_ENVIRONMENT=<当前 venv> uv sync --frozen --dry-run` 对比当前 venv 与 lock，
   有待增删/改版的包就退出 2 并提示先 `uv sync --frozen`（避免旧 venv 假绿；worktree 共用主
   checkout 的 `.venv` 时 `ashare-arena` editable 路径差异不算漂移）。
@@ -219,7 +223,11 @@ cd frontend && npm test                                           # 前端纯逻
   lock 逐包一致（68 个 Linux 包；lock 里另有 3 个平台条件包：`colorama`（win32，pytest）、
   `pywin32`（win32，mcp）、`httpx2-jsfetch`（emscripten，httpx2））；`pip-audit` 0 漏洞；
   `uv sync --frozen --no-dev` 只装运行期依赖；
-  VERIFY_PLACEHOLDER
+  合并 `origin/develop@2d70e3df` 后全量 `pytest tests -q -rs`（一次性库，head
+  `20261295_cred_version_split`，127 张表，`ARENA_TEST_ALLOW_EMPTY_DB=1`）→ **7553 passed,
+  0 failed, 71 skipped, 21 warnings in 440.13s (0:07:20)，exit 0**；`verify.sh` 对落后共享主 venv
+  退出 2 并列出 14 个包差异，worktree 共用跨目录对齐 venv 时放行并跑完全部门禁 exit 0（7553
+  passed / 71 skipped，415.54s；忽略 `ashare-arena` editable 的 `==`/`@` 两种路径差异行）。
 
 - **ruff 是两条命令，不是一条**：`ruff check app tests` 是 CI 门禁（必须 0）；`ruff check scripts`
   是本地验收补跑的一条（CI 不覆盖），存量 3 条已于 2026-11-29 修完，现在同样必须 0。

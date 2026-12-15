@@ -38,6 +38,9 @@ python -m scripts.bootstrap_history --years 3           # 5. 回补个股日线�
 装完重开终端，`uv --version` 确认（CI 与 lock 生成版本是 0.13.13）。旧 `pip install -e ".[dev]"` 不再装
 pytest/ruff/mypy（dev 依赖在 `[dependency-groups].dev`），统一走 `uv sync --frozen`。已有旧 venv 直接
 `uv sync --frozen` 即可就地拉齐到 lock 版本（会升级/卸载多余包，回滚见 `docs/deployment.md` §四·补）。
+`backend/uv.lock` 必须用默认 PyPI 生成——用 `UV_DEFAULT_INDEX` 等镜像生成的 lock 在 CI
+`uv lock --refresh` 会因 wheel URL 不同产生 diff 报红；`--refresh` 本身每次都要访问索引元数据（CI
+本就需要网络装包）。
 
 **顺序不能换**，跳过第 2、3 步不会报错，只会安静地采空：
 
