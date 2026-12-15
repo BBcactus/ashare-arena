@@ -20,6 +20,7 @@ from sqlalchemy import func, select
 
 # 管理端读模型在 api 组合层跨域取数（不反向依赖 trading 的用例）
 from app.competition.infrastructure.models import ContestEntry
+from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
 from app.identity.application.admin_users import (
     CreateUser,
@@ -27,6 +28,7 @@ from app.identity.application.admin_users import (
     ListUsers,
     ResetUserPassword,
     SetUserStatus,
+    UnlockUser,
     UpdateUserProfile,
     generate_temporary_password,
 )
@@ -34,6 +36,7 @@ from app.identity.domain.admin import AdminPrincipal
 from app.identity.domain.models import UserAccount
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.identity.infrastructure.throttle import SqlAuthThrottle
 from app.identity.infrastructure.user_purge import SqlUserPurge
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -279,6 +282,36 @@ async def admin_update_user(
             ),
         )
         await repo.commit()
+    return api_ok(_user_payload(user))
+
+
+@router.post("/users/{user_id}/unlock")
+async def admin_unlock_user(user_id: UUID, admin: _AdminWriteDep):
+    """解除用户因连续登录失败触发的临时锁定（合法用户被恶意锁定的恢复路径）。"""
+    async with session_scope() as session:
+        user = await UnlockUser(
+            SqlIdentityRepository(session),
+            SqlAuthThrottle(
+                session,
+                retention_hours=settings.auth_throttle_retention_hours,
+                cleanup_interval_seconds=(
+                    settings.auth_throttle_cleanup_interval_seconds
+                ),
+            ),
+        ).execute(user_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.user.unlock",
+                subject_type="user",
+                subject_id=str(user_id),
+                result="success",
+                detail={"username": user.username},
+            ),
+        )
+        await session.commit()
     return api_ok(_user_payload(user))
 
 

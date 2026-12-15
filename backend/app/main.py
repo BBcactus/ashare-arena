@@ -1250,7 +1250,11 @@ async def _audit_client_middleware(request: Request, call_next):
 async def domain_error_handler(request: Request, exc: DomainError) -> JSONResponse:
     """领域异常统一转 `{code,message,data}`；code 用默认 HTTP 状态码。"""
     logger.warning("domain error %s: %s", exc.code, exc.message)
-    return JSONResponse(status_code=exc.http_status, content=jsonable_encoder(api_error(exc)))
+    return JSONResponse(
+        status_code=exc.http_status,
+        content=jsonable_encoder(api_error(exc)),
+        headers=exc.response_headers(),
+    )
 
 
 @app.exception_handler(Exception)

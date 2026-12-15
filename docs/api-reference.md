@@ -24,7 +24,7 @@ code_anchor: [backend/app]
   - **不要带**（用户通道，按 JWT 解析；带了也不会改变结果）：`/auth/*`、`/my/*`（agents/accounts/capital/notifications/watchlist/calendar）、`/rooms/*`、`/agent/inbox`、`/notification/*`、`/strategy/*`（`current_actor` 在 `agent.none` 时退回用户身份）。
   - 取值来源只有一类：**这条数据属于谁**。账户 → 账户的 `bound_agent_id`（`frontend/src/lib/account-scope.ts` 的 `accountTradeScope()`）；单聊/附件/回合 → 路由参数或会话里的 `agentId`；列表类只读接口 → 不带。
 - 统一返回 envelope：`{ "code": 0, "message": "ok", "data": {...} }`；读接口的 `data` 里放 `{fact,gap,evidence,as_of}`。
-- 错误码：`400` 参数错 / `401` 未认证 / `403` 越权 / `404` 不存在 / `409` 冲突 / `422` 校验 / `429` 限流 / `500` 内部 / `503` 熔断。
+- 错误码：`400` 参数错 / `401` 未认证 / `403` 越权 / `404` 不存在 / `409` 冲突 / `422` 校验 / `429` 限流 / `500` 内部 / `503` 熔断。认证防爆破（VULN-05）新增 `auth.rate_limited`（429，登录/注册/配对码兑换，带 `Retry-After` 头与 `data.detail.retry_after_seconds`）与 `user.registration_failed`（409，注册失败统一文案，重名/邀请码错同响应）。
   错误 body 是 `{ "code": <HTTP 状态>, "message": "...", "data": { "code": "domain.action.reason", ... } }`。
   **例外**：FastAPI 自身的请求校验失败（`RequestValidationError`）目前仍返回 `{"detail":[...]}`，不是 envelope，前端只显示「请求失败：HTTP 422」；统一包 envelope 已列进 `docs/consistency-audit-2026-11-23.md` F1。
 - **OpenAPI 文档与安全声明（安全整改 D）**：`/docs`、`/redoc`、`/openapi.json` 只在 `APP_ENV=dev|test|local` 默认注册；非 dev 环境默认关闭（404），需要公开时显式设 `OPENAPI_ENABLED=true`（匿名可读，必须自行在网络层限制，见 `security.md` §十一与 `deployment.md` 二·补·3）。
@@ -75,7 +75,7 @@ code_anchor: [backend/app]
 | GET | `/agents` | **用户通道**（`Authorization: Bearer <jwt>`）：调用者名下的 agent 列表，归属过滤在 SQL（`owner_user_id`），默认不含软删（与 `/my/agents` 同口径），匿名 401。平台级全量列表走 `/admin/agents`，用户端富字段走 `/my/agents`（roadmap #23） |
 | GET | `/agents/{id}` | **用户通道**：调用者名下 agent 详情（mandate / 状态 / auto_level / `api_keys` 元数据）。别人的 agent、平台公共 agent（`owner_user_id IS NULL`）与软删 agent 一律 **404** `agent.not_owned`（不 403，避免枚举）；匿名 401（roadmap #23） |
 | POST | `/agents/{id}/pairing-code` | 签发配对码（24h、一次性）。**owner 通道**（`X-ZT-Key`；匿名 403，agent apikey 403） |
-| POST | `/pairing/exchange` | 配对码换 apikey（agent 接入，见 agent-bridge §1.1） |
+| POST | `/pairing/exchange` | 配对码换 apikey（agent 接入，见 agent-bridge §1.1）。按来源 IP 限流（默认 20 次 / 15 分钟，`PAIRING_EXCHANGE_IP_MAX_REQUESTS` / `PAIRING_EXCHANGE_WINDOW_MINUTES`），超限 429 `auth.rate_limited` + `Retry-After` |
 | POST | `/agents/{id}/apikeys` | 签发 apikey（明文只返回一次，库里存 sha256） |
 | POST | `/apikeys/{id}/revoke` | 吊销 apikey |
 | GET | `/agent/me` | agent 自述：身份 + mandate + 可写性（agent 无权改）。带 `skill_version`（本机技能包版本）/`latest_skill_version`/`skill_outdated`，前端据此提示「skill 落后」；带 `local_tools_allowed`（布尔，服务端本地工具总闸，缺行=放行，见 `docs/agent-listener.md` §6.1）；带角色描述 `brief`（JSONB，5 区块 persona/buy_logic/sell_logic/risk_discipline/notes，缺省 `{}`）/`style`/`horizon`，listener 拼 prompt「角色设定」块（软指导身份，不参与权限判定）。**交易边界读默认账户的规则（item 275-S4，账户 > `agent.mandate` > settings）**：`mandate` 四档 / `allowed_playbooks`（空=不限）/ `forbidden` 取默认账户 `rules`，账户未配打法/禁买才回退 role profile；新增 `allowed_boards`（Board 枚举值数组，账户未配/无绑定 → `["main"]`，fail-closed 不回退全放开） |
@@ -107,8 +107,8 @@ code_anchor: [backend/app]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/auth/register` | 注册（`USER_REGISTRATION_OPEN=true` 时可自助；关掉后仅 owner 可开户）。用户名 3-32 位 `[a-z0-9_.-]`，口令 ≥8 位 |
-| POST | `/auth/login` | 账号密码换 JWT（`{access_token, token_type, expires_at, user}`）；失败统一「用户名或口令不对」，不泄露账号是否存在 |
+| POST | `/auth/register` | 注册（`USER_REGISTRATION_OPEN=true` 时可自助；关掉后仅 owner 可开户）。body `{username, password, display_name?, invite_code?}`：用户名 3-32 位 `[a-z0-9_.-]`，口令 ≥8 位；配置 `USER_REGISTRATION_INVITE_CODE` 时 `invite_code` 必填且匹配（常量时间比较）。匿名自助注册按来源 IP 限流（默认 5 次 / 15 分钟，`USER_REGISTER_IP_MAX_REQUESTS`），超限 **429** `auth.rate_limited` + `Retry-After`；**owner 开户通道（合法 `X-ZT-Key`）不消耗该配额**。重名、邀请码不匹配、并发同名撞唯一约束统一返回 **409** `user.registration_failed`「注册失败，请检查填写信息」（不回显用户名、不暴露「已被占用」，不 500/不泄漏 `IntegrityError`）。额外字段（`is_admin` / `role` / `status` / `permissions` 等）被忽略，不接受权限写入（P-D） |
+| POST | `/auth/login` | 账号密码换 JWT（`{access_token, token_type, expires_at, user}`）；失败统一 **403** `auth.bad_credentials`「用户名或口令不对」，不泄露账号是否存在。按用户名（默认 5 次 / 15 分钟 → 锁 15 分钟，`USER_LOGIN_MAX_ATTEMPTS` / `USER_LOGIN_WINDOW_MINUTES` / `USER_LOGIN_LOCK_MINUTES`）与来源 IP（默认 20 次 / 15 分钟，`USER_LOGIN_IP_MAX_ATTEMPTS`）两维计数；锁定/超限返回 **429** `auth.rate_limited` + `Retry-After` 头（`data.detail.retry_after_seconds` 同值），锁定期内口令正确也拒，到期自动恢复；成功登录清零用户名计数。不存在的用户名也跑一次同成本 PBKDF2（防时序枚举） |
 | GET | `/auth/me` | 当前用户 + `agent_count`（需 Bearer JWT） |
 | GET | `/my/agents?page=&page_size=&include_deleted=` | 我的 agent 列表（**后端分页**：`fact.pagination` 的 `total` 来自 `count(*)`；严格 `owner_user_id` 过滤，他人的 agent 不在任何一页）。默认只列没删的（`deleted_at IS NULL`）；`include_deleted=true` 连软删的一起列，每项带 `deleted_at` |
 | POST | `/my/agents` | 在我的号下建 agent（归属当前用户）。body: `name` / `role`（**必填，必须是 `role` 表里存在的角色**，否则 409 `agent.role_not_found`）/ `playbook_id`（可选，不存在 409 `agent.playbook_not_found`）/ 四个比例（可选）。比例解析顺序：**显式值 → 角色的 `mandate` → `settings.default_*`**（角色 mandate 里写 0 视同没写） |

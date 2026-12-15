@@ -158,6 +158,16 @@ async def require_read_agent(request: Request) -> AgentIdentity:
     return await _resolve_agent(request, include_deleted=True)
 
 
+def owner_key_matches(request: Request) -> bool:
+    """只判断请求是否带了**配置值匹配**的 `X-ZT-Key`（不启用 dev owner:dev 兜底）。
+
+    注册路由用它区分「owner 开户通道」与匿名自助注册：closed 模式已由
+    `require_owner` 做鉴权；open 模式下有效 owner key 也不消耗匿名注册 IP 配额。
+    """
+    provided = request.headers.get("x-zt-key", "")
+    return _token_matches(provided, settings.zt_owner_key)
+
+
 async def require_owner(request: Request) -> str:
     """需要 owner 通道（管理 agent / 签发 apikey）。返回 actor_id。
 

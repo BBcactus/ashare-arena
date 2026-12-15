@@ -38,6 +38,19 @@ module_loop = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 PREFIX = "seca-"
 
 
+@pytest_asyncio.fixture(autouse=True, loop_scope=LOOP_SCOPE)
+async def _clear_auth_throttle() -> AsyncIterator[None]:
+    """隔离认证限流状态：本模块大量配对码请求共用测试客户端 IP。
+
+    `auth_throttle` 是跨用例的持久状态；全量套件里前面模块消耗的配额会让
+    配对码用例变成 429。清表只重置测试夹具状态，不改任何业务断言。
+    """
+    async with session_scope() as session:
+        await session.execute(text("DELETE FROM auth_throttle"))
+        await session.commit()
+    yield
+
+
 @dataclass(frozen=True)
 class UserSeed:
     tag: str

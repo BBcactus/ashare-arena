@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+import threading
 from dataclasses import replace
 from datetime import timedelta
 
@@ -26,11 +28,22 @@ from app.identity.domain.admin import (
     AdminUser,
     has_permission,
 )
-from app.shared.kernel.errors import Forbidden, InvalidArgument, Unauthorized
+from app.shared.kernel.errors import Forbidden, InvalidArgument, RateLimited, Unauthorized
 from app.shared.kernel.time import now_utc
+from tests.auth_throttle_fakes import InMemoryAuthThrottle
 
 PASSWORD = "correct-horse-battery"
 NEW_PASSWORD = "battery-staple-horse"
+
+
+def _login_admin(repo, *, throttle: InMemoryAuthThrottle | None = None) -> LoginAdmin:
+    """同一 repo 复用同一份节流状态（锁要跨多次 execute 才看得出）。"""
+    if throttle is None:
+        throttle = getattr(repo, "throttle", None)
+        if throttle is None:
+            throttle = InMemoryAuthThrottle()
+            repo.throttle = throttle
+    return LoginAdmin(repo, throttle)
 
 
 class FakeAdminRepo:
@@ -199,7 +212,7 @@ async def test_login_success_and_session_auth() -> None:
     user = await CreateAdmin(repo).execute(
         username="Admin", password=PASSWORD, role="super_admin", policy=policy
     )
-    result = await LoginAdmin(repo).execute(
+    result = await _login_admin(repo).execute(
         username="admin",
         password=PASSWORD,
         ip="127.0.0.1",
@@ -224,7 +237,7 @@ async def test_login_locks_after_max_attempts() -> None:
 
     for _ in range(2):
         with pytest.raises(Unauthorized):
-            await LoginAdmin(repo).execute(
+            await _login_admin(repo).execute(
                 username="ops",
                 password="wrong-password-xxx",
                 ip=None,
@@ -233,14 +246,174 @@ async def test_login_locks_after_max_attempts() -> None:
             )
 
     assert repo.users[user.id].locked_until is not None
-    with pytest.raises(Forbidden, match="锁定"):
-        await LoginAdmin(repo).execute(
+    with pytest.raises(RateLimited) as locked:
+        await _login_admin(repo).execute(
             username="ops",
             password=PASSWORD,
             ip=None,
             user_agent=None,
             policy=policy,
         )
+    assert locked.value.code == "auth.rate_limited"
+    assert locked.value.response_headers()["Retry-After"] == "900"
+
+
+async def test_login_lock_expires_and_recovers() -> None:
+    repo = FakeAdminRepo()
+    policy = AdminAuthPolicy(max_attempts=2, lock_minutes=15)
+    user = await CreateAdmin(repo).execute(username="ops", password=PASSWORD, policy=policy)
+    uc = _login_admin(repo)
+    start = now_utc()
+    for _ in range(2):
+        with pytest.raises(Unauthorized):
+            await uc.execute(
+                username="ops",
+                password="wrong-password-xxx",
+                ip=None,
+                user_agent=None,
+                policy=policy,
+                now=start,
+            )
+    with pytest.raises(RateLimited):
+        await uc.execute(
+            username="ops",
+            password=PASSWORD,
+            ip=None,
+            user_agent=None,
+            policy=policy,
+            now=start,
+        )
+    later = start + timedelta(minutes=16)
+    result = await uc.execute(
+        username="ops",
+        password=PASSWORD,
+        ip=None,
+        user_agent=None,
+        policy=policy,
+        now=later,
+    )
+    assert result.token
+    assert repo.users[user.id].locked_until is None
+    assert repo.users[user.id].failed_attempts == 0
+
+
+async def test_bad_credentials_error_does_not_leak_admin_existence() -> None:
+    repo = FakeAdminRepo()
+    policy = AdminAuthPolicy()
+    await CreateAdmin(repo).execute(username="ops", password=PASSWORD, policy=policy)
+    uc = _login_admin(repo)
+    with pytest.raises(Unauthorized) as known:
+        await uc.execute(
+            username="ops", password="wrong-password-xxx", ip=None, user_agent=None, policy=policy
+        )
+    with pytest.raises(Unauthorized) as unknown:
+        await uc.execute(
+            username="ghost",
+            password="wrong-password-xxx",
+            ip=None,
+            user_agent=None,
+            policy=policy,
+        )
+    assert known.value.message == unknown.value.message
+    # 不再带 admin_user_id / remaining_attempts 这类可区分存在性的 detail
+    assert known.value.detail == {}
+    assert unknown.value.detail == {}
+
+
+async def test_admin_login_constant_cost_scrypt_runs_off_event_loop(monkeypatch) -> None:
+    from app.identity.application import admin_auth as admin_auth_module
+
+    started = threading.Event()
+    loop_tick = threading.Event()
+    seen: dict[str, bool] = {}
+
+    def slow_burn(password: str) -> None:
+        started.set()
+        seen["loop_ran"] = loop_tick.wait(1.0)
+
+    async def ticker() -> None:
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        await asyncio.sleep(0)
+        loop_tick.set()
+
+    monkeypatch.setattr(admin_auth_module, "_burn_password_check", slow_burn)
+    tick = asyncio.create_task(ticker())
+    login = asyncio.create_task(
+        _login_admin(FakeAdminRepo()).execute(
+            username="ghost",
+            password="wrong-password-xxx",
+            ip=None,
+            user_agent=None,
+            policy=AdminAuthPolicy(),
+        )
+    )
+    with pytest.raises(Unauthorized):
+        await login
+    await tick
+    assert seen["loop_ran"] is True
+
+
+async def test_unknown_admin_username_is_burned_and_locked_same_as_known(
+    monkeypatch,
+) -> None:
+    from app.identity.application import admin_auth as admin_auth_module
+
+    burns: list[str] = []
+    real_burn = admin_auth_module._burn_password_check
+
+    def spy(password: str) -> None:
+        burns.append(password)
+        real_burn(password)
+
+    monkeypatch.setattr(admin_auth_module, "_burn_password_check", spy)
+    repo = FakeAdminRepo()
+    policy = AdminAuthPolicy(max_attempts=2, lock_minutes=15)
+    uc = _login_admin(repo)
+    for _ in range(2):
+        with pytest.raises(Unauthorized):
+            await uc.execute(
+                username="ghost",
+                password="wrong-password-xxx",
+                ip=None,
+                user_agent=None,
+                policy=policy,
+            )
+    # 不存在的用户名也跑了同成本 scrypt（防时序枚举）
+    assert burns == ["wrong-password-xxx", "wrong-password-xxx"]
+    with pytest.raises(RateLimited):
+        await uc.execute(
+            username="ghost",
+            password=PASSWORD,
+            ip=None,
+            user_agent=None,
+            policy=policy,
+        )
+
+
+async def test_admin_ip_level_rate_limit_covers_unknown_usernames() -> None:
+    repo = FakeAdminRepo()
+    policy = AdminAuthPolicy(max_attempts=100, ip_max_attempts=2, lock_minutes=15)
+    uc = _login_admin(repo)
+    for name in ("ghost1", "ghost2"):
+        with pytest.raises(Unauthorized):
+            await uc.execute(
+                username=name,
+                password="wrong-password-xxx",
+                ip="198.51.100.7",
+                user_agent=None,
+                policy=policy,
+            )
+    with pytest.raises(RateLimited) as locked:
+        await uc.execute(
+            username="ghost3",
+            password="wrong-password-xxx",
+            ip="198.51.100.7",
+            user_agent=None,
+            policy=policy,
+        )
+    assert locked.value.code == "auth.rate_limited"
+    assert locked.value.retry_after and locked.value.retry_after > 0
 
 
 async def test_disabled_admin_cannot_login() -> None:
@@ -249,7 +422,7 @@ async def test_disabled_admin_cannot_login() -> None:
     user = await CreateAdmin(repo).execute(username="ops", password=PASSWORD, policy=policy)
     repo.users[user.id] = replace(repo.users[user.id], status=AdminStatus.DISABLED)
     with pytest.raises(Forbidden, match="停用"):
-        await LoginAdmin(repo).execute(
+        await _login_admin(repo).execute(
             username="ops", password=PASSWORD, ip=None, user_agent=None, policy=policy
         )
 
@@ -258,7 +431,7 @@ async def test_expired_idle_session_is_rejected() -> None:
     repo = FakeAdminRepo()
     policy = AdminAuthPolicy(idle_minutes=30)
     await CreateAdmin(repo).execute(username="ops", password=PASSWORD, policy=policy)
-    result = await LoginAdmin(repo).execute(
+    result = await _login_admin(repo).execute(
         username="ops", password=PASSWORD, ip=None, user_agent=None, policy=policy
     )
     later = now_utc() + timedelta(minutes=31)
@@ -272,10 +445,10 @@ async def test_change_password_revokes_all_sessions() -> None:
     repo = FakeAdminRepo()
     policy = AdminAuthPolicy()
     user = await CreateAdmin(repo).execute(username="ops", password=PASSWORD, policy=policy)
-    first = await LoginAdmin(repo).execute(
+    first = await _login_admin(repo).execute(
         username="ops", password=PASSWORD, ip=None, user_agent=None, policy=policy
     )
-    second = await LoginAdmin(repo).execute(
+    second = await _login_admin(repo).execute(
         username="ops", password=PASSWORD, ip=None, user_agent=None, policy=policy
     )
 
@@ -293,7 +466,7 @@ async def test_change_password_revokes_all_sessions() -> None:
     assert repo.users[user.id].must_change_password is False
 
     with pytest.raises(Unauthorized):
-        await LoginAdmin(repo).execute(
+        await _login_admin(repo).execute(
             username="ops",
             password=PASSWORD,
             ip=None,
@@ -301,7 +474,7 @@ async def test_change_password_revokes_all_sessions() -> None:
             policy=policy,
         )
     assert (
-        await LoginAdmin(repo).execute(
+        await _login_admin(repo).execute(
             username="ops",
             password=NEW_PASSWORD,
             ip=None,

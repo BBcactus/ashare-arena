@@ -2,7 +2,7 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-12-12
+updated: 2026-12-15
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
@@ -54,7 +54,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 - **存储**：token 只存 sha256 hash，明文只出现在 Cookie；前端不落 `localStorage`。
 - **会话**：绝对过期 8h（可配），闲置 30min 过期；支持「会话列表 / 踢下线 / 改密后全端 revoke」。
-- **失败锁定**：连续 5 次失败锁 15 分钟（`admin.login.max_attempts` / `admin.login.lock_minutes` 可配），锁定写审计。
+- **失败锁定（VULN-05）**：账号维度（按用户名，5 次失败 / 15 分钟窗口 → 锁 15 分钟，`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`）与来源 IP 维度（20 次 / 15 分钟 → 锁 15 分钟，`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）都落在 `auth_throttle` 表（行锁，跨进程/多实例安全）；不存在的用户名同样跑一次 scrypt 恒成本校验（线程池执行，不阻塞事件循环）、同样按账号与 IP 计数锁定。失败统一 401「用户名或密码错误」且**不回显 `admin_user_id` / 剩余次数**；锁定/超限返回 **429 `auth.rate_limited` + `Retry-After`**（口令正确也拒），到期自动恢复。`admin_user.failed_attempts/locked_until` 保留并镜像（后台账号列表的「锁定至」仍可见，旧版遗留的 `locked_until` 照旧生效），锁定写审计。
 - **CSRF**：`SameSite=Strict` + 写请求要求自定义头 `X-Admin-Request: 1`。
 - **密码**：scrypt（Python stdlib，零外部依赖；参数 N=2^14/r=8/p=1），最短 12 位；初始密码首次登录强制修改。
 - **Cookie 路径**：`Path=/api/v1/admin`，不随业务接口发送；`Secure` 由 `ADMIN_COOKIE_SECURE` 控制，开发环境 http 下默认关闭，生产必须开启。
@@ -158,13 +158,14 @@ POST /api/v1/admin/auth/login  {username, password}
 | 列表 | 用户名 / 显示名 / 状态 / agent 数 / 账户数 / 最近登录 / 注册时间；按用户名或显示名过滤 |
 | 新建 | 用户名 + 显示名 + 口令；口令留空自动生成临时口令（12 位，去掉易混字符） |
 | 重置口令 | 生成临时口令，**明文只在这次响应里出现一次**；库里仍只有 `pbkdf2` 哈希，审计只记 `generated` |
+| 解除登录锁定 | `POST /admin/users/{id}/unlock`：清除该用户名的 `auth_throttle` 账号维度锁定（恶意用错口令锁人的恢复路径）；来源 IP 维度的锁随窗口自然到期，不在此接口清除 |
 | 停用 / 启用 | 软删：停用后登录被拒（`auth.user_disabled`），已登录请求也被 `load_user` 拒绝；历史、账户、报名全部保留 |
 | 删除 | **真删**，连同名下 agent、账户、绑定、会话、笔记一起清掉；列表里 `deletable=false` 的人删不掉（见下） |
 
 - **删除的边界**：有成交、持仓、资金流水或比赛报名 → 409 `user.has_history`，只能停用。理由是对账与排行必须能追到人，删了就缺角。账户可能挂在用户本人的 principal，也可能挂在某个 agent 自己的 principal（比赛账户走 `ensure_personal_account(agent.principal_id)`），所以足迹与清库都按「用户 principal ∪ 名下 agent principal」的集合算，不能只看用户 principal。`oms_roll` 不算资金记录（它只是 T+1 结算的幂等标记），跟着账户一起删，但**必须先删再删账户**（外键 RESTRICT/NO ACTION 会直接报错）。删除只清 `principal / user_account / agent / capital_account / 空订单 / 绑定 / 会话 / 记忆` 这些运行态数据，**`event` 与 `audit_log` 是 append-only，保留**（删了会断审计链）。
 - **确认方式**：前端弹窗要求把用户名原样敲一遍，后端再比一次（`user.confirm_mismatch`）——防止手滑点错行。
 - **已签发的 JWT 不会因重置口令失效**（JWT 无状态、无用户会话表），最长续期见 `user_jwt_ttl_hours`；要立刻踢下线用停用（或删除）。
-- 审计动作：`admin.user.create` / `admin.user.reset_password` / `admin.user.update` / `admin.user.delete`，`actor_type='admin'`。
+- 审计动作：`admin.user.create` / `admin.user.reset_password` / `admin.user.unlock` / `admin.user.update` / `admin.user.delete`，`actor_type='admin'`。
 - 跨域清库的 SQL 在 `backend/app/identity/infrastructure/user_purge.py`（identity 基础设施不反向依赖 agent/trading，所以走裸 SQL）；表名清单由 `backend/tests/test_admin_user_delete.py` 对着 ORM metadata 校验，漏表会红。
 
 ### 3.2 Agent 管理（agent + identity）
@@ -460,7 +461,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/admin/auth/login` | 登录，签发 httpOnly 会话 |
+| POST | `/admin/auth/login` | 登录，签发 httpOnly 会话。需 `X-Admin-Request: 1`；失败 401「用户名或密码错误」（不回显账号是否存在）；锁定/限流 **429 `auth.rate_limited` + `Retry-After`** |
 | POST | `/admin/auth/logout` | 登出（revoke 当前会话） |
 | GET | `/admin/me` | 当前管理员 + 权限点 |
 | POST | `/admin/auth/password` | 改密（旧密码校验，改后全端 revoke） |
@@ -493,6 +494,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/users?q=&status=` | `identity:user:read` |
 | POST | `/admin/users` | `identity:user:write` |
 | POST | `/admin/users/{id}/password` | `identity:user:write` |
+| POST | `/admin/users/{id}/unlock` | `identity:user:write` |
 | PATCH | `/admin/users/{id}` | `identity:user:write` |
 | DELETE | `/admin/users/{id}?confirm=<username>` | `identity:user:write` |
 

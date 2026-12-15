@@ -29,6 +29,7 @@ from app.identity.application.agents import (
     IssuePairingCode,
     RevokeApiKey,
 )
+from app.identity.application.auth_guard import rate_limited_error
 from app.identity.application.bootstrap import build_bootstrap
 from app.identity.application.config_requests import (
     CreateAgentConfigRequest,
@@ -41,6 +42,11 @@ from app.identity.application.skill_package import (
     render_skill_body,
 )
 from app.identity.application.users import GetMyAgent, ListMyAgents
+from app.identity.domain.throttle import (
+    RateLimitPolicy,
+    opaque_ip,
+    pairing_exchange_ip_key,
+)
 from app.identity.infrastructure.agent_environment import (
     contest_rows,
     environment_snapshot,
@@ -51,6 +57,8 @@ from app.identity.infrastructure.config_request_repository import (
 )
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.identity.infrastructure.throttle import SqlAuthThrottle
+from app.shared.audit.context import rate_limit_client_ip
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -59,7 +67,7 @@ from app.shared.kernel.base_url import host_dependent_headers, public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.prompt_key import competition_signature
 from app.shared.kernel.query import reject_unknown_query_params
-from app.shared.kernel.time import now_cn, to_beijing_iso
+from app.shared.kernel.time import now_cn, now_utc, to_beijing_iso
 
 router = APIRouter(
     prefix="/api/v1", tags=["identity"],
@@ -260,8 +268,31 @@ async def issue_pairing_code(
 
 
 @router.post("/pairing/exchange")
-async def exchange_pairing_code(body: ExchangeBody):
-    """配对码换 apikey（agent 侧首次接入用，无需登录）。"""
+async def exchange_pairing_code(request: Request, body: ExchangeBody):
+    """配对码换 apikey（agent 侧首次接入用，无需登录）。
+
+    按来源 IP 做基本限流（VULN-05）：防高速猜码/刷接口；超限 429 `auth.rate_limited`
+    + `Retry-After`。
+    """
+    ip = rate_limit_client_ip(
+        request, trust_proxy_headers=settings.trust_proxy_headers
+    ) or "unknown"
+    ip_token = opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
+    async with session_scope() as session:
+        outcome = await SqlAuthThrottle(
+            session,
+            retention_hours=settings.auth_throttle_retention_hours,
+            cleanup_interval_seconds=settings.auth_throttle_cleanup_interval_seconds,
+        ).consume(
+            pairing_exchange_ip_key(ip_token),
+            policy=RateLimitPolicy(
+                limit=settings.pairing_exchange_ip_max_requests,
+                window_minutes=settings.pairing_exchange_window_minutes,
+            ),
+            now=now_utc(),
+        )
+    if not outcome.allowed:
+        raise rate_limited_error("配对码兑换过于频繁，请稍后再试", outcome.retry_after_seconds)
     async with session_scope() as session:
         plain, key, agent = await ExchangePairingCode(SqlIdentityRepository(session)).execute(
             code=body.code, name=body.name

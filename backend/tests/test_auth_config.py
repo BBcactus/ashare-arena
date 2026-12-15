@@ -17,6 +17,7 @@ from typing import NamedTuple
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
+from pydantic import ValidationError
 from sqlalchemy import text
 
 from app.core.auth_config import (
@@ -41,6 +42,7 @@ def _prod_settings(**overrides) -> Settings:
         "api_auth_required": True,
         "zt_owner_key": "z" * 32,
         "user_jwt_secret": "s" * 64,
+        "user_registration_open": False,
         "public_base_url": "https://ashare-arena.cn",
         # 测试会话的 conftest 把 env flag 打开了；这里显式钉住，避免「强配置」被环境变量污染。
         "dev_anonymous_fallback": False,
@@ -103,6 +105,75 @@ def test_prod_accepts_strong_config() -> None:
     assert auth_config_problems(_prod_settings()) == []
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "user_login_max_attempts",
+        "user_login_ip_max_attempts",
+        "user_login_window_minutes",
+        "user_login_lock_minutes",
+        "user_register_ip_max_requests",
+        "user_register_window_minutes",
+        "pairing_exchange_ip_max_requests",
+        "pairing_exchange_window_minutes",
+        "admin_login_max_attempts",
+        "admin_login_lock_minutes",
+        "admin_login_window_minutes",
+        "admin_login_ip_max_attempts",
+        "auth_throttle_retention_hours",
+        "auth_throttle_cleanup_interval_seconds",
+    ],
+)
+def test_throttle_config_rejects_non_positive(field: str) -> None:
+    """0 / 负数阈值会让限流永久 429 或窗口永不结束，启动期直接拒绝。"""
+    with pytest.raises(ValidationError):
+        Settings(**{field: 0})
+
+
+def test_auth_throttle_ip_secret_falls_back_to_jwt_secret() -> None:
+    configured = Settings(
+        app_env="dev",
+        user_jwt_secret="jwt-secret-for-hash",
+        auth_throttle_ip_hash_secret="",
+    )
+    assert configured.auth_throttle_ip_secret == "jwt-secret-for-hash"
+    dedicated = Settings(
+        app_env="dev",
+        user_jwt_secret="jwt-secret-for-hash",
+        auth_throttle_ip_hash_secret="dedicated-hash-secret",
+    )
+    assert dedicated.auth_throttle_ip_secret == "dedicated-hash-secret"
+
+
+def test_prod_rejects_open_registration_without_invite_code() -> None:
+    problems = auth_config_problems(_prod_settings(user_registration_open=True))
+    assert any("USER_REGISTRATION_OPEN" in p and "INVITE_CODE" in p for p in problems)
+    with pytest.raises(InsecureAuthConfig):
+        validate_auth_settings(_prod_settings(user_registration_open=True))
+
+
+def test_prod_accepts_open_registration_with_strong_invite_code() -> None:
+    settings = _prod_settings(
+        user_registration_open=True,
+        user_registration_invite_code="invite-code-123",
+    )
+    assert auth_config_problems(settings) == []
+
+
+def test_prod_rejects_short_invite_code() -> None:
+    problems = auth_config_problems(
+        _prod_settings(user_registration_open=True, user_registration_invite_code="short")
+    )
+    assert any("INVITE_CODE" in p and "过短" in p for p in problems)
+
+
+def test_dev_defaults_allow_open_registration_without_invite() -> None:
+    # dev 现有体验不变：自助注册默认开、不需要邀请码；只留一条启动告警
+    dev = Settings(app_env="dev")
+    assert auth_config_problems(dev) == []
+    assert any("USER_REGISTRATION_OPEN" in w for w in dev_config_warnings(dev))
+
+
 def test_validate_raises_insecure_auth_config() -> None:
     with pytest.raises(InsecureAuthConfig):
         validate_auth_settings(
@@ -117,7 +188,6 @@ def test_validate_raises_insecure_auth_config() -> None:
 
 def test_validate_passes_strong_prod_config() -> None:
     validate_auth_settings(_prod_settings())
-
 
 
 def test_prod_requires_public_base_or_allowed_hosts() -> None:
@@ -209,6 +279,7 @@ def test_prod_rejects_allowed_hosts_with_no_valid_entry() -> None:
         assert "PUBLIC_ALLOWED_HOSTS" in joined, raw
         # 必须明确是「没有合法项」，而不是被空串检查误判为未配置
         assert "没有合法项" in joined, raw
+
 
 def test_dev_anonymous_fallback_defaults_off() -> None:
     """安全整改 A：dev 匿名兜底默认关闭（显式 opt-in）。"""

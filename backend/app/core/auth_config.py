@@ -27,6 +27,7 @@ DEV_ENVS: frozenset[str] = frozenset({"dev", "test", "local"})
 DEFAULT_USER_JWT_SECRET = "dev-only-insecure-secret-change-me"
 MIN_USER_JWT_SECRET_LENGTH = 32
 MIN_OWNER_KEY_LENGTH = 16
+MIN_INVITE_CODE_LENGTH = 8
 
 
 class InsecureAuthConfig(RuntimeError):
@@ -88,6 +89,20 @@ def auth_config_problems(settings: Settings) -> list[str]:
         problems.append(
             f"USER_JWT_SECRET 过短（< {MIN_USER_JWT_SECRET_LENGTH} 字符）：HS256 可被暴力破解"
         )
+    if settings.user_registration_open:
+        invite = (settings.user_registration_invite_code or "").strip()
+        if not invite:
+            problems.append(
+                f"APP_ENV={env} 但 USER_REGISTRATION_OPEN=true 且未配置 "
+                "USER_REGISTRATION_INVITE_CODE：匿名可无限注册（VULN-05）；"
+                "请设 USER_REGISTRATION_OPEN=false（改由 owner/admin 开户），"
+                "或配置 USER_REGISTRATION_INVITE_CODE"
+            )
+        elif len(invite) < MIN_INVITE_CODE_LENGTH:
+            problems.append(
+                f"USER_REGISTRATION_INVITE_CODE 过短（< {MIN_INVITE_CODE_LENGTH} 字符）："
+                "共享邀请码容易被暴力猜中"
+            )
     base_url = (settings.public_base_url or "").strip()
     allowed_raw = settings.public_allowed_hosts or ""
     valid_hosts, invalid_hosts = split_allowed_hosts(allowed_raw)
@@ -131,6 +146,13 @@ def dev_config_warnings(settings: Settings) -> list[str]:
             warnings.append("ZT_OWNER_KEY 未配置：owner 写接口已关闭（匿名兜底未开启）")
     if (settings.user_jwt_secret or "") == DEFAULT_USER_JWT_SECRET:
         warnings.append("USER_JWT_SECRET 是出厂默认值，仅限本地开发")
+    if settings.user_registration_open and not (
+        settings.user_registration_invite_code or ""
+    ).strip():
+        warnings.append(
+            "USER_REGISTRATION_OPEN=true 且未配置邀请码：自助注册仅限本地开发"
+            "（非 dev 环境会拒绝启动）"
+        )
     return warnings
 
 

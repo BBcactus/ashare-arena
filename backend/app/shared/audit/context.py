@@ -10,6 +10,9 @@ IP 取法（顺序不能反）：
 2. 否则 `request.client.host`（真实 TCP 对端）。
 3. 都没有 → `None`。
 
+认证限流单独用 `rate_limit_client_ip`：信任代理时取 XFF **最右**一段（最近
+一层可信代理追加，客户端伪造的最左值不参与），避免旋转头绕过 IP 限流。
+
 UA 截断到 `UA_MAX_CHARS`：UA 是客户端可控的自由文本，不截断等于让审计表被塞爆。
 """
 from __future__ import annotations
@@ -50,6 +53,25 @@ def client_ip(request: Request, *, trust_proxy_headers: bool) -> str | None:
             first = forwarded.split(",")[0].strip()
             if first:
                 return first
+    client = request.client
+    return client.host if client is not None else None
+
+
+def rate_limit_client_ip(request: Request, *, trust_proxy_headers: bool) -> str | None:
+    """认证限流用的来源 IP：取 XFF 最右值，防客户端伪造左侧值绕过。
+
+    `TRUST_PROXY_HEADERS=true` 时，反代通常会覆写为单个客户端地址，或追加
+    `$proxy_add_x_forwarded_for`（`客户端自带值, 真实对端`）。最左值可被客户端
+    自带，只有最右值是最近一层可信代理追加的，因此限流取最右；与
+    `X-Forwarded-Proto` 的取法一致（PR #328）。审计 `client_ip` 仍保留最左段，
+    两者用途不同：审计要尽量还原用户声明的链路，限流只认可信代理追加的值。
+    """
+    if trust_proxy_headers:
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            parts = [part.strip() for part in forwarded.split(",") if part.strip()]
+            if parts:
+                return parts[-1]
     client = request.client
     return client.host if client is not None else None
 

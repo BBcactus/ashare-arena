@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
@@ -31,6 +32,10 @@ class DomainError(Exception):
         if self.detail:
             payload["detail"] = self.detail
         return payload
+
+    def response_headers(self) -> dict[str, str]:
+        """额外 HTTP 响应头（如 429 的 `Retry-After`）；默认无。"""
+        return {}
 
 
 class InvalidArgument(DomainError):
@@ -66,8 +71,26 @@ class Forbidden(DomainError):
 
 
 class RateLimited(DomainError):
+    """请求过频 / 临时锁定。带 `retry_after` 时响应会附 `Retry-After` 头。"""
+
     code = "rate_limited"
     http_status = 429
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        detail: dict[str, Any] | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, code=code, detail=detail)
+        self.retry_after = retry_after
+
+    def response_headers(self) -> dict[str, str]:
+        if self.retry_after is None:
+            return {}
+        return {"Retry-After": str(max(1, math.ceil(self.retry_after)))}
 
 
 class Frozen(DomainError):
