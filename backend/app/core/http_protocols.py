@@ -48,10 +48,17 @@
   `_RequestHeadScanner`：一次 read 内部按 64KB 块喂给扫描器（大 body 立即消费、
   不在缓冲里累积），扫描器在喂解析器**之前**按线上字节独立记账：
   - 分帧单位是「请求行首字节 → `\r\n\r\n`」整块，跨 read 由持久缓冲自然衔接，
-    **没有逐行 CR 状态机、没有重叠回扫**；因此不存在「前导孤立 CR 永久停摆 →
-    缓冲无界增长 / 16KiB 封顶失效」的死锁。找不到结束空行且已用满预算 → 431；
-  - 报文体按原始头里的 `Content-Length`（取最大）精确跳过，`\r\n\r\n` 出现在
-    body 里不会被当作下一请求的 header 边界；请求行前的空行（RFC 9112 §2.2）
+    **没有逐行 CR 状态机**；因此不存在「前导孤立 CR 永久停摆 → 缓冲无界增长 /
+    16KiB 封顶失效」的死锁。找不到结束空行且已用满预算 → 431；结束符搜索用
+    「已搜到哪」的增量游标 + 3 字节前缀重叠，逐字节 feed 的搜索量仍是 O(n)
+    （P2：修复前每次从 `pos` 重扫整个窗口，16,383B 约 O(n²)）；
+  - 报文体按原始头里的 `Content-Length` 精确跳过，`\r\n\r\n` 出现在 body 里不会
+    被当作下一请求的 header 边界。**`Content-Length` 歧义值一律 fail-closed**
+    （P1）：逗号列表（`80, 80`）、非数字、正负号、前导零、多个头值不全等 → 400
+    `request.invalid_header_syntax` 并关连接，绝不再退化成「无 body」——h11 会把
+    值相同的逗号列表归一化成单值，扫描器若按无 body 分帧，伪造 body 里的头就能
+    让扫描器跳过一个伪造长度，吞掉紧随其后的真实请求头（16KiB 封顶被绕过）；
+    重复头值全等 → 用该值（与 h11 一致）。请求行前的空行（RFC 9112 §2.2）
     逐对剥离并计入上限，另有条数/字节上限（见 `MAX_LEADING_BLANK_LINES`）；
   - **语法与解析器对齐（P2）**：裸 CR/LF（未组成 CRLF）与折行续行（obs-fold）
     直接 400 `request.invalid_header_syntax`。h11 接受裸 LF 作行终止符、把折行
@@ -175,6 +182,9 @@ _SCAN_TOO_LARGE = "too_large"
 _SCAN_CHUNKED = "chunked"
 _SCAN_INVALID = "invalid"
 _SCAN_UPGRADE = "upgrade"
+
+#: 单个 `Content-Length` 允许的数字位数（与 h11 的 `CONTENT_LENGTH_MAX_DIGITS` 对齐）。
+_CONTENT_LENGTH_MAX_DIGITS = 20
 
 _HEAD_TERMINATOR = b"\r\n\r\n"
 
@@ -345,6 +355,8 @@ class _RequestHeadScanner:
         "_buf",
         "_in_body",
         "_leading",
+        "_search_bytes",
+        "_search_from",
         "_stopped",
         "_validated_bytes",
     )
@@ -363,6 +375,12 @@ class _RequestHeadScanner:
         self._in_body = False
         self._stopped = False
         self._validated_bytes = 0
+        # 结束符搜索的增量游标：`_buf[.._search_from)` 已确认没有 `\r\n\r\n`。
+        # 下次只从 `_search_from - 3` 起搜（-3 覆盖跨 read 的 3 字节前缀重叠），
+        # 避免逐字节 feed 时从 `pos` 重扫整个窗口（item 161 R5 P2，O(n²)）。
+        self._search_from = 0
+        # 仅内部记账：结束符 `find` 覆盖的字节总数（测试断言搜索量是线性的）。
+        self._search_bytes = 0
 
     def set_allow_upgrade(self, allow: bool) -> None:
         """`uvicorn` 是否配置了 WebSocket 协议（`ws_protocol_class is not None`）。"""
@@ -373,6 +391,7 @@ class _RequestHeadScanner:
         self._stopped = True
         self._buf.clear()
         self._validated_bytes = 0
+        self._search_from = 0
 
     def feed(self, data: bytes) -> str:
         """扫描一条 read；返回 `ok` / `too_large` / `chunked` / `invalid` / `upgrade`。"""
@@ -387,11 +406,13 @@ class _RequestHeadScanner:
             outcome = self._process()
             if outcome != _SCAN_OK:
                 self._buf.clear()
+                self._search_from = 0
                 if outcome == _SCAN_UPGRADE:
                     self._stopped = True
                 return outcome
             if len(self._buf) > _HARD_BUFFER_CAP:  # pragma: no cover - 防御兜底
                 self._buf.clear()
+                self._search_from = 0
                 return _SCAN_TOO_LARGE
         return _SCAN_OK
 
@@ -428,6 +449,22 @@ class _RequestHeadScanner:
         self._validated_bytes = end - 1 - pos if trailing_cr else end - pos
         return True
 
+    def _terminator_search_bounds(
+        self, pos: int, budget: int, total: int
+    ) -> tuple[int, int]:
+        """本次 `\\r\\n\\r\\n` 搜索的 `[start, end)`：只搜上次之后的新字节。
+
+        `_search_from` 是「已确认没有结束符」的游标（相对 `_buf` 起点）；结束符最长
+        4 字节，可能跨两条 read/两次 feed 落在边界上，所以从 `_search_from - 3` 起搜
+        （3 字节前缀重叠）。`pos` 变化（跳过前导空行、跳过 body、消费完一个头）时
+        `_search_from` 会被重置到 `pos`，`max` 兜住陈旧游标。独立成方法是为了变异
+        测试：去掉增量（每次从 `pos` 重搜）→ 逐字节 feed 的搜索量退化为 O(n²)。
+        """
+        end = min(total, pos + budget)
+        start = max(self._search_from - 3, pos)
+        start = min(start, end)
+        return start, end
+
     def _process(self) -> str:
         buf = self._buf
         pos = 0
@@ -440,6 +477,9 @@ class _RequestHeadScanner:
                 if self._body_remaining == 0:
                     self._in_body = False
                     self._reset_head_state()
+                    # 下一条请求从 pos 起：结束符游标必须回到新头起点
+                    # （body 之后也可能同 read 紧跟请求头）。
+                    self._search_from = pos
                 if pos >= total:
                     break
                 continue
@@ -464,6 +504,7 @@ class _RequestHeadScanner:
                         return _SCAN_INVALID  # 裸 LF
                     self._leading = False
                     self._validated_bytes = 0
+                    self._search_from = pos
                     break
                 if self._leading:
                     break
@@ -472,11 +513,16 @@ class _RequestHeadScanner:
             if budget <= 0:
                 return _SCAN_TOO_LARGE
             # 只允许完整结束空行落在预算内（结束空行在 [pos, pos+budget) 内闭合）。
-            index = buf.find(_HEAD_TERMINATOR, pos, pos + budget)
+            search_start, search_end = self._terminator_search_bounds(
+                pos, budget, total
+            )
+            index = buf.find(_HEAD_TERMINATOR, search_start, search_end)
+            self._search_bytes += search_end - search_start
             if index < 0:
+                self._search_from = search_end
                 # 语法优先于超限（400 先于 431），但只校验预算窗口内的字节：
                 # 窗口外无论如何都立即 too_large，逐字节扫描它们只是 CPU 放大。
-                if not self._validate_head_prefix(pos, min(total, pos + budget)):
+                if not self._validate_head_prefix(pos, search_end):
                     return _SCAN_INVALID
                 if total - pos >= budget:
                     return _SCAN_TOO_LARGE
@@ -485,11 +531,19 @@ class _RequestHeadScanner:
             raw_size = self._blank_bytes + (index + 4 - pos)
             pos = index + 4
             self._reset_head_state()
+            # 已消费的这个头之后可能还有结束符：`find` 只返回第一个，游标必须
+            # 回到新头起点重搜，不能停在 window 末尾。
+            self._search_from = pos
             if _head_has_invalid_syntax(raw_head):
                 return _SCAN_INVALID
             if _header_wire_too_large(raw_head, raw_size):
                 return _SCAN_TOO_LARGE
-            chunked, length, upgrade = _inspect_raw_head(raw_head)
+            inspected = _inspect_raw_head(raw_head)
+            if inspected is None:
+                # Content-Length 歧义（逗号列表/非数字/多值不等）：fail-closed 400，
+                # 绝不让扫描器按「无 body」继续分帧（item 161 R5 P1）。
+                return _SCAN_INVALID
+            chunked, length, upgrade = inspected
             if chunked:
                 return _SCAN_CHUNKED
             if upgrade and self._allow_upgrade:
@@ -500,13 +554,56 @@ class _RequestHeadScanner:
             # 无 body：下一条请求从紧随处开始（继续循环）。
         if pos:
             del buf[:pos]
+            self._search_from = max(0, self._search_from - pos)
         return _SCAN_OK
 
 
-def _inspect_raw_head(raw: bytes) -> tuple[bool, int, bool]:
+def _parse_content_length(value: bytes) -> int | None:
+    """单个 `Content-Length` 值 → 十进制数；无法**无歧义**解析时返回 `None`。
+
+    RFC 9110 `Content-Length = 1*DIGIT`：只接受 ASCII 数字（两端 OWS 除外）。逗号列表
+    （`80, 80`）、正负号、内部空白、非数字一律 `None`——这些值在 h11（0.16.0 会把
+    「值相同的逗号列表」归一化成单值）与 llhttp 之间的处理不一致，扫描器若「解析失败
+    就当没这个头」会把 body 长度退化成 0，分帧与 h11 分道扬镳（item 161 R5 P1）。
+    前导零（`080`）同样拒绝：各解析器接受度不一，本层统一 fail-closed。
+    """
+    stripped = value.strip(b" \t")
+    if not stripped:
+        return None
+    if not stripped.isdigit():  # bytes.isdigit 只认 ASCII 0-9，逗号/符号/空白都不算
+        return None
+    if len(stripped) > _CONTENT_LENGTH_MAX_DIGITS:
+        return None  # 与 h11 的 `CONTENT_LENGTH_MAX_DIGITS` 一致；也避开 int 数字化上限
+    if len(stripped) > 1 and stripped[0] == 0x30:
+        return None  # 前导零
+    return int(stripped)
+
+
+def _content_length_from_values(values: Sequence[bytes]) -> int | None:
+    """合并全部 `Content-Length` 头值 → body 长度；歧义时返回 `None`（fail-closed）。
+
+    - 任一值无法解析 → `None`（绝不再「解析失败就当没有 body」）；
+    - 多个头值不全等 → `None`（h11 0.16.0 对归一化后相等的重复头放行、不等的拒绝；
+      本层与之一致）；
+    - 没有该头 → 0；只有一条或重复但相等 → 该值。
+    """
+    lengths: set[int] = set()
+    for value in values:
+        parsed = _parse_content_length(value)
+        if parsed is None:
+            return None
+        lengths.add(parsed)
+    if len(lengths) > 1:
+        return None
+    return lengths.pop() if lengths else 0
+
+
+def _inspect_raw_head(raw: bytes) -> tuple[bool, int, bool] | None:
     """从原始 header 段（不含结束空行）取 `(chunked, content_length, upgrade)`。
 
-    只用于扫描器的分帧/早拒，不做完整校验：非法行/非法长度忽略，交给解析器 400。
+    只用于扫描器的分帧/早拒，不做完整校验；但 **`Content-Length` 的歧义值一律
+    fail-closed**：返回 `None` 让调用方按 `invalid`（400 + 关连接）处理，绝不退化成
+    「无 body」——那会让扫描器把 body 当下一请求、吞掉真实请求头（item 161 R5 P1）。
     请求行（首行）不参与。`upgrade` **严格镜像** uvicorn `_get_upgrade`：
     同名头后者覆盖前者（最后一条 `Connection` 的逗号 token 含 `upgrade`，最后一条
     `Upgrade` 的值转小写后精确等于 `websocket`）。旧实现用「任一 Connection 含
@@ -514,9 +611,9 @@ def _inspect_raw_head(raw: bytes) -> tuple[bool, int, bool]:
     会骗扫描器永久停扫（P1-2）。
     """
     chunked = False
-    length = 0
     connection_upgrade = False
     upgrade_value: bytes | None = None
+    content_lengths: list[bytes] = []
     lines = raw.split(b"\r\n")
     for line in lines[1:]:
         name, separator, value = line.partition(b":")
@@ -529,16 +626,15 @@ def _inspect_raw_head(raw: bytes) -> tuple[bool, int, bool]:
             ):
                 chunked = True
         elif lowered == b"content-length":
-            try:
-                parsed = int(value.strip())
-            except ValueError:
-                continue
-            length = max(length, parsed)
+            content_lengths.append(value)
         elif lowered == b"connection":
             tokens = [token.strip().lower() for token in value.split(b",")]
             connection_upgrade = b"upgrade" in tokens
         elif lowered == b"upgrade":
             upgrade_value = value.strip().lower()
+    length = _content_length_from_values(content_lengths)
+    if length is None:
+        return None
     return chunked, length, connection_upgrade and upgrade_value == b"websocket"
 
 
