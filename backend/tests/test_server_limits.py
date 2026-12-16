@@ -2239,6 +2239,50 @@ async def test_pipelined_oversized_header_does_not_inject_431_into_in_flight_res
             await _close_writer(writer)
 
 
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_pipelined_upgrade_during_inflight_response_keeps_first_200(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """P3-1：慢请求 A 的响应在途时 pipelined 的 WS 升级 B 不得吃掉 A 的 200。
+
+    h11 把 B 的 Request 缓在 PAUSED（A 的响应未完成，解析器还没轮到 B）。旧
+    fail-closed 在 B 到达的同一条 read 里就判「扫描器说升级、解析器还没升级」
+    并直接关连接，A 尚未写出的 200 丢失（base `e2cddcec` 与原生 uvicorn h11
+    都是先 200 再 101）。修复后 h11 等响应完成、解析器处理完缓冲再判，A 的
+    200 完整保留；httptools 解析器不等在途响应，101 会先于 A 的 200 到达
+    （uvicorn 自身语义，见 docs/security.md 协议例外），这里只断言两者都在。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    handshake = (
+        b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+        b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        b"Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    app = _make_test_app()
+    state = app.state.test
+    state.slow_target = 1
+    async with _run_uvicorn(app, protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            await writer.drain()
+            await asyncio.wait_for(state.slow_started.wait(), 3.0)
+            writer.write(handshake)
+            await writer.drain()
+            await asyncio.sleep(0.2)  # 让 B 落到本协议的缓冲/解析器
+            state.slow_release.set()
+            raw, _eof = await _read_raw_until_eof(reader, timeout=2.0)
+        finally:
+            state.slow_release.set()
+            await _close_writer(writer)
+        pos_200 = raw.find(b"HTTP/1.1 200")
+        pos_101 = raw.find(b"HTTP/1.1 101")
+        assert pos_200 >= 0, raw[:300]
+        assert pos_101 >= 0, raw[:300]
+        if protocol is HeaderTimeoutH11Protocol:
+            assert pos_200 < pos_101, raw[:300]
+
+
 async def test_mutation_large_header_reject_ignores_in_flight_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2800,6 +2844,27 @@ async def test_same_read_valid_plus_chunked_rejects_whole_read(
         raw, reset, _elapsed = await _burst_and_capture(port, first + second)
         assert b"HTTP/1.1 200" not in raw, raw[:200]
         assert raw.startswith(b"HTTP/1.1 411") or reset, (raw[:120], reset)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_same_read_valid_plus_invalid_syntax_rejects_whole_read(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """已接受行为：同 read「合法 A + 裸 LF B」整段拒绝（A 的 200 丢失，只有 400）。
+
+    扫描器在喂解析器之前完成，B 的裸 LF 让整条 read 判 `invalid`；A 一条字节都没
+    进解析器，所以客户端只拿到 400 `request.invalid_header_syntax` + 关连接。
+    与 `test_same_read_valid_plus_chunked_rejects_whole_read` 同口径（P3-3 文档）。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    first = b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n"
+    second = b"GET /ok HTTP/1.1\nHost: x\n\n"
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        raw, reset, _elapsed = await _burst_and_capture(port, first + second)
+        assert b"HTTP/1.1 200" not in raw, raw[:200]
+        assert raw.startswith(b"HTTP/1.1 400") or reset, (raw[:120], reset)
+        if not reset:
+            assert _code(raw.split(b"\r\n\r\n", 1)[-1]) == INVALID_HEADER_SYNTAX_CODE
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)

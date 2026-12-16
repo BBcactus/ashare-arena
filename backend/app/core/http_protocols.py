@@ -60,11 +60,15 @@
     藏起来）。严格拒绝后两套协议看到同一份分帧；HTTP/1.1 客户端（httpx/curl/
     浏览器）本就只发 CRLF，不受影响。
   - 解析器看到的仍是原始字节（扫描器只读），所以 `on_body` 等回调不变。
+  - 未完成头段的语法增量校验走 C 层（`find`/`count`），不逐字节跑 Python 循环
+    （P3-2：64KB 无换行 junk 单次 feed 从 7.2ms 降到 ~9µs，约 850×；端到端
+    200 连接 × 20KB junk 的 CPU 约 3.5×）——拒绝路径的 CPU 放大不再随 junk
+    长度线性增长。
   回归（item 158 P2-1）：两条各 9KB Cookie 的合法请求一次 write、24 条
   pipelined 请求、上一条 body 尾 + 下一条头同 read 都不得误 431。
-  **已接受行为**：同一条 read 里「合法 A + 超限/chunked B」整段拒绝（客户端拿不到
-  A 的 200，只拿 431/411 + 关连接）——扫描在喂解析器之前完成，宁可整段拒绝也不
-  放行 B；要保住 A 的 200 需要「喂到 A 为止」，属另一个改动。
+  **已接受行为**：同一条 read 里「合法 A + 超限/chunked 或语法非法 B」整段拒绝
+  （客户端拿不到 A 的 200，只拿 431/411/400 + 关连接）——扫描在喂解析器之前
+  完成，宁可整段拒绝也不放行 B；要保住 A 的 200 需要「喂到 A 为止」，属另一个改动。
 
 - **431 与在途响应（item 158 P2-2）**：拒绝超大请求头前若同一连接上还有**别的**在途
   请求/响应（pipelined 下一请求在上一响应未完成时被解析），绝不把裸 431 写进在途
@@ -81,6 +85,9 @@
   `ws_protocol_class` 存在；只有满足这些条件才暂停扫描。协议层在解析器**真正升级**
   （`handle_websocket_upgrade` → `_upgraded=True`）后 `stop()`；若扫描器判为升级而
   解析器没升级（理论上不应发生）则 fail-closed 关连接，绝不让停扫状态成为绕过路径。
+  **h11 的 pipelined 升级例外（P3-1）**：上一响应在途时 h11 把升级请求缓在 PAUSED，
+  解析器还没轮到它——此时不立即断连，等响应完成后再复查（真升级则继续，否则才
+  fail-closed），否则慢请求尚未写出的 200 会被提前断连吃掉。
 - **chunked 协议层早拒（item 161 R3）**：请求头收齐即发现 `Transfer-Encoding:
   chunked` 就回 411 `request.chunked_not_allowed` 并关连接，不再逐帧读/解析 chunk
   体（应用层 `RequestBodyLimitMiddleware` 本就一律 411）。这样逐帧喂解析器的 CPU
@@ -256,9 +263,13 @@ def _declared_content_length(
 def _header_wire_too_large(raw_head: bytes, wire_bytes: int) -> bool:
     """请求头是否超封顶：**线上原始字节**是唯一判据（item 161 R3）。
 
-    独立成函数是为了变异测试：把它改回 item 158 的回调累计口径
-    （`len(name)+len(value)+4`，假设 `": "` 且已剥 OWS）→ 冒号后无空格的合法
-    头会每行多计 1B、14,922B 被误 431（Codex P2-2 复现）。
+    这是**防御性复查**，正常路径恒 False：真正的边界在 `_process` 里——
+    `buf.find(\\r\\n\\r\\n, pos, pos + budget)` 的窗口使任何在窗口内闭合的头
+    `raw_size <= budget`，而找不到结束空行且 `total - pos >= budget` 已在
+    `_validate_head_prefix` 之后直接返回 `too_large`。保留这一行是让「原始字节」
+    口径在代码里可读、可单点变异（P3-4 复评结论：不是活路径，但不删以免丢掉
+    口径锚点）；变异测试把它换成回调累计口径 → 冒号后无空格的 14.9KB 合法头被误
+    431（Codex P2-2 回归）。
     """
     del raw_head  # 线上字节已由扫描器记账，raw_head 仅供变异口径使用
     return wire_bytes > MAX_REQUEST_HEADER_BYTES
@@ -390,28 +401,31 @@ class _RequestHeadScanner:
         self._blank_bytes = 0
         self._validated_bytes = 0
 
-    def _validate_head_prefix(self, pos: int, total: int) -> bool:
-        """增量校验当前未完成的头段是否只有合法 CRLF（裸 LF/CR 立即判非法）。"""
+    def _validate_head_prefix(self, pos: int, end: int) -> bool:
+        """增量校验 `[pos, end)` 内未完成的头段是否只有合法 CRLF（裸 CR/LF 判非法）。
+
+        全 C 层扫描（P3-2），不再逐字节 Python 循环：修复前 64KB 无换行 junk 的单次
+        feed 要跑 64K 次 Python 字节比较（7.2ms）。
+        - 无 CR/LF 的 junk：两次 `find`（memchr）即可判定，不进入任何 Python 循环；
+        - 有分隔符：`count(\\n) - count(\\r\\n)` 是裸 LF 数，`count(\\r) - count(\\r\\n)`
+          是裸 CR 数（末尾孤立 CR 可能是跨 read 的 `\\r\\n` 前半，允许并保留为未校验，
+          下一条 read 从它开始重新判），三遍 C 扫描替代按分隔符迭代。
+        调用方把 `end` 按预算窗口截断——窗口外字节反正会立即 431，不必花 CPU 扫。
+        """
         buf = self._buf
-        index = self._validated_bytes
-        limit = total - pos
-        while index < limit:
-            byte = buf[pos + index]
-            if byte == 0x0A:
-                if index == 0 or buf[pos + index - 1] != 0x0D:
-                    return False
-                index += 1
-                continue
-            if byte == 0x0D:
-                if index + 1 >= limit:
-                    # 可能是跨 read 的 `\r\n` 前半：保留到最后再判。
-                    break
-                if buf[pos + index + 1] != 0x0A:
-                    return False
-                index += 2
-                continue
-            index += 1
-        self._validated_bytes = index
+        start = pos + self._validated_bytes
+        if start >= end:
+            return True
+        if buf.find(b"\n", start, end) < 0 and buf.find(b"\r", start, end) < 0:
+            self._validated_bytes = end - pos
+            return True
+        crlf = buf.count(b"\r\n", start, end)
+        if buf.count(b"\n", start, end) != crlf:
+            return False  # 裸 LF（请求行首字节即 LF 也在内）
+        trailing_cr = 1 if buf[end - 1] == 0x0D else 0
+        if buf.count(b"\r", start, end) - crlf > trailing_cr:
+            return False  # 裸 CR（不含末尾半截）
+        self._validated_bytes = end - 1 - pos if trailing_cr else end - pos
         return True
 
     def _process(self) -> str:
@@ -460,7 +474,9 @@ class _RequestHeadScanner:
             # 只允许完整结束空行落在预算内（结束空行在 [pos, pos+budget) 内闭合）。
             index = buf.find(_HEAD_TERMINATOR, pos, pos + budget)
             if index < 0:
-                if not self._validate_head_prefix(pos, total):
+                # 语法优先于超限（400 先于 431），但只校验预算窗口内的字节：
+                # 窗口外无论如何都立即 too_large，逐字节扫描它们只是 CPU 放大。
+                if not self._validate_head_prefix(pos, min(total, pos + budget)):
                     return _SCAN_INVALID
                 if total - pos >= budget:
                     return _SCAN_TOO_LARGE
@@ -770,10 +786,23 @@ def _close_if_upgrade_not_realized(protocol: Any, action: str) -> None:
 
     理论上不应发生（镜像与 uvicorn `_should_upgrade` 同口径）；一旦发生，扫描器已
     `stop()`、后续请求不会再被计数——这里直接关连接，绝不让停扫状态成为绕过路径。
+
+    唯一例外是 h11 的 pipelined 升级（P3-1）：上一响应未完成时 h11 把升级请求缓在
+    PAUSED，解析器**还没轮到它**，`_upgraded` 自然尚未置位。此时立即关连接会把上一
+    个慢请求尚未写出的 200 一起吃掉（base `e2cddcec` 与原生 uvicorn h11 都是先 200
+    再 101）。所以有在途 cycle 时只登记 `_upgrade_pending`，等响应完成、解析器处理完
+    缓冲后再由 `HeaderTimeoutH11Protocol.on_response_complete` 复查。httptools 解析器
+    不等在途响应（同一 read 内就把升级请求解析完并置 `_upgraded`），没有这个例外。
     独立成函数是为了变异测试：改成 no-op 等价于旧「凭 header 猜测停扫」的实现。
     """
-    if action == _SCAN_UPGRADE and not getattr(protocol, "_upgraded", False):
-        _close_connection(protocol)
+    if action != _SCAN_UPGRADE:
+        return
+    if getattr(protocol, "_upgraded", False):
+        return
+    if getattr(protocol, "_defer_upgrade_failure", False) and protocol._active_cycles():
+        protocol._upgrade_pending = True
+        return
+    _close_connection(protocol)
 
 
 if _HAS_HTTPTOOLS:
@@ -972,6 +1001,11 @@ else:  # pragma: no cover - uv.lock 的 uvicorn[standard] 总是带 httptools
 class HeaderTimeoutH11Protocol(H11Protocol):
     """h11 回退实现（未安装 httptools 时使用；同一套行为，独立可测）。"""
 
+    #: h11 在上一响应未完成时把 pipelined 升级请求缓在 PAUSED，解析器还没轮到它；
+    #: 扫到升级却未升级时不能立即 fail-closed，等响应完成后再判（见
+    #: `_close_if_upgrade_not_realized` 与 `on_response_complete`，P3-1）。
+    _defer_upgrade_failure = True
+
     def __init__(
         self,
         config: Config,
@@ -992,6 +1026,7 @@ class HeaderTimeoutH11Protocol(H11Protocol):
         self._scanner.set_allow_upgrade(self.ws_protocol_class is not None)
         self._arena_rejected = False
         self._upgraded = False
+        self._upgrade_pending = False
 
     def _active_cycles(self) -> list[Any]:
         cycle = self.cycle
@@ -1014,6 +1049,7 @@ class HeaderTimeoutH11Protocol(H11Protocol):
     ) -> None:
         super().connection_made(transport)
         self._scanner.reset()
+        self._upgrade_pending = False
         self._header_deadline.arm(
             self._header_timeout_seconds, self._on_header_timeout
         )
@@ -1023,11 +1059,13 @@ class HeaderTimeoutH11Protocol(H11Protocol):
         self._body_deadline.cancel()
         self._body_timeout_cycle = None
         self._scanner.reset()
+        self._upgrade_pending = False
         super().connection_lost(exc)
 
     def handle_websocket_upgrade(self, event: Any) -> None:
         self._upgraded = True
         self._arena_rejected = True
+        self._upgrade_pending = False
         self._scanner.stop()
         self._header_deadline.cancel()
         self._body_deadline.cancel()
@@ -1152,6 +1190,14 @@ class HeaderTimeoutH11Protocol(H11Protocol):
             self._body_deadline.cancel()
             self._body_timeout_cycle = None
             _close_connection(self)
+            return
+        if self._upgrade_pending:
+            # 升级请求此前被 PAUSED 缓冲（扫描器已判升级、解析器还没轮到）。上面的
+            # super().on_response_complete() 已在两条消息都完成时 start_next_cycle()
+            # 并重新 handle_events()：解析器若真升级，`_upgraded` 此时已置位；否则
+            # 现在才 fail-closed（P3-1：不在同 read 立即断连，避免吃掉上一条的 200）。
+            self._upgrade_pending = False
+            _close_if_upgrade_not_realized(self, _SCAN_UPGRADE)
             return
         if self._upgraded or self._arena_rejected:
             return
