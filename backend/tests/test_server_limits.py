@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import socket
 import sys
 import time
@@ -1386,6 +1387,284 @@ async def test_headers_near_cap_pass_and_over_cap_rejected(
             timeout=3.0,
         )
         assert status2 in (400, HEADERS_TOO_LARGE_STATUS), (status2, body2[:200])
+
+
+# ---------------------------------------------------------------- P2-1/P2-2：pipelined / 在途响应（item 158）
+
+
+def _cookie_request(
+    cookie_len: int, *, method: bytes = b"GET", path: bytes = b"/ok"
+) -> bytes:
+    return (
+        method
+        + b" "
+        + path
+        + b" HTTP/1.1\r\nHost: localhost\r\nCookie: big="
+        + b"a" * cookie_len
+        + b"\r\n\r\n"
+    )
+
+
+async def _read_raw_until_eof(
+    reader: asyncio.StreamReader, *, timeout: float = 3.0
+) -> tuple[bytes, bool]:
+    """读到 EOF（或超时）；返回 (原始字节, 是否收到 EOF)。"""
+    chunks: list[bytes] = []
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return b"".join(chunks), False
+        try:
+            chunk = await asyncio.wait_for(reader.read(65536), remaining)
+        except TimeoutError:
+            return b"".join(chunks), False
+        if not chunk:
+            return b"".join(chunks), True
+        chunks.append(chunk)
+
+
+async def _close_writer(writer: asyncio.StreamWriter) -> None:
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+        pass
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_two_large_header_requests_in_one_write_both_ok(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """P2-1：两条各 9KB Cookie 的完整请求一次 write → 200/200（不得误 431）。
+
+    修复前 `_account_raw_header_bytes` 把整条 read（≈18.5KB）都记到最后一个报文的
+    头段（`was_open and header_section_open` 在 message_complete 后都为真），
+    第一条就被 431、连接关闭。修复后只计当前报文头段。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    request = _cookie_request(9 * 1024)
+    assert len(request) < MAX_REQUEST_HEADER_BYTES  # 单条合法，合计超限才是旧 bug
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(request + request)
+            await writer.drain()
+            status1, _headers1, body1 = await _read_response(reader, timeout=3.0)
+            status2, _headers2, body2 = await _read_response(reader, timeout=3.0)
+            assert (status1, status2) == (200, 200), (status1, status2)
+            assert json.loads(body1) == {"ok": True}
+            assert json.loads(body2) == {"ok": True}
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_many_pipelined_requests_in_one_write_all_ok(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """P2-1：24 条 ~1KB 请求一次 write → 200×24（旧逻辑一条 431 + 其余 EOF）。"""
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    count = 24
+    request = _cookie_request(1000)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(request * count)
+            await writer.drain()
+            for index in range(count):
+                status, _headers, body = await _read_response(reader, timeout=5.0)
+                assert status == 200, (index, status)
+                assert json.loads(body) == {"ok": True}
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_previous_body_tail_and_next_header_in_one_read_not_431(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """P2-1：上一条请求的 body 尾 + 下一条请求的头同 read 不误杀（双双 200）。
+
+    修复前原始累计 = 整条 read 减 on_body 字节 = 两条请求的头之和（≈18.5KB）→ 431。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    body = b"b" * (9 * 1024)
+    first = (
+        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nCookie: big="
+        + b"a" * (9 * 1024)
+        + f"\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    )
+    second = _cookie_request(9 * 1024)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(first + second)
+            await writer.drain()
+            status1, _headers1, body1 = await _read_response(reader, timeout=3.0)
+            status2, _headers2, body2 = await _read_response(reader, timeout=3.0)
+            assert (status1, status2) == (200, 200), (status1, status2)
+            assert json.loads(body1) == {"len": len(body)}
+            assert json.loads(body2) == {"ok": True}
+        finally:
+            await _close_writer(writer)
+
+
+async def test_mutation_whole_read_raw_accounting_reintroduces_false_431(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：恢复「整条 read 累计」（修复前口径）→ 两条 9KB 请求一次 write 变 431。"""
+    from app.core import http_protocols
+
+    assert HeaderTimeoutHttpToolsProtocol is not None
+
+    def legacy_account(
+        protocol: Any, data: bytes, *, was_open: bool
+    ) -> None:
+        if not (was_open and protocol._header_section_open):
+            return
+        protocol._raw_header_bytes += len(data)
+        if protocol._raw_header_bytes > MAX_REQUEST_HEADER_BYTES:
+            http_protocols._reject_large_headers(protocol)
+
+    monkeypatch.setattr(
+        HeaderTimeoutHttpToolsProtocol, "_account_raw_header_bytes", legacy_account
+    )
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    request = _cookie_request(9 * 1024)
+    async with _run_uvicorn(_make_test_app()) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(request + request)
+            await writer.drain()
+            raw, eof = await _read_raw_until_eof(reader, timeout=2.0)
+            assert eof, raw[:200]
+            # 旧口径在 read 结束就拒绝：两条合法请求一条响应都拿不到（P2-2 的
+            # 在途检查让这条拒绝只关连接、不写裸 431；正常用例断言 200/200）。
+            assert raw.count(b"HTTP/1.1 200") == 0, raw[:200]
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_pipelined_oversized_header_does_not_inject_431_into_in_flight_response(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """P2-2：req1（慢响应）在途时收到 req2 真超限头 → 不得把裸 431 写成第一条响应。
+
+    修复前 httptools 在 req2 的 on_header / 原始字节阶段直接 `_write_and_close(431)`，
+    req1 尚未写出的 200 被顶掉（客户端只看到一条张冠李戴的 431）。修复后与读头超时
+    同口径：有别的在途请求/响应只关连接、不写协议层响应。h11 在 req1 完成后才解析
+    req2，可以合法地先回完整 200、再回 431。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    app = _make_test_app()
+    state = app.state.test
+    state.slow_target = 1
+    async with _run_uvicorn(app, protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            await writer.drain()
+            await asyncio.wait_for(state.slow_started.wait(), 3.0)
+            writer.write(
+                b"GET /ok HTTP/1.1\r\nHost: localhost\r\nX-Big: "
+                + b"a" * (MAX_REQUEST_HEADER_BYTES + 1024)
+                + b"\r\n\r\n"
+            )
+            await writer.drain()
+            # httptools 在数据到达时立即拒绝并关连接；h11 要等 req1 响应完成后才解析
+            # req2。给两端各自留出推进窗口后释放慢 handler。
+            await asyncio.sleep(0.2)
+            state.slow_release.set()
+            raw, eof = await _read_raw_until_eof(reader, timeout=3.0)
+            assert eof, raw[:200]
+            first = raw.find(b"HTTP/1.1 ")
+            if first < 0:
+                assert raw == b"", raw[:200]
+            else:
+                assert raw[first : first + 12] == b"HTTP/1.1 200", raw[:300]
+                injected = raw.find(b"HTTP/1.1 431")
+                if injected >= 0:
+                    body_marker = b'{"slow":true}'
+                    body_at = raw.find(body_marker, first)
+                    assert body_at >= 0, raw[:300]
+                    assert injected >= body_at + len(body_marker), raw[:300]
+        finally:
+            state.slow_release.set()
+            await _close_writer(writer)
+
+
+async def test_mutation_large_header_reject_ignores_in_flight_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：去掉「431 看其它在途响应」的检查 → 在途慢请求的 200 被裸 431 顶掉。"""
+    from app.core import http_protocols
+
+    monkeypatch.setattr(
+        http_protocols, "_foreign_in_flight_cycles", lambda protocol, own: []
+    )
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    app = _make_test_app()
+    state = app.state.test
+    state.slow_target = 1
+    async with _run_uvicorn(app) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            await writer.drain()
+            await asyncio.wait_for(state.slow_started.wait(), 3.0)
+            writer.write(
+                b"GET /ok HTTP/1.1\r\nHost: localhost\r\nX-Big: "
+                + b"a" * (MAX_REQUEST_HEADER_BYTES + 1024)
+                + b"\r\n\r\n"
+            )
+            await writer.drain()
+            raw, eof = await _read_raw_until_eof(reader, timeout=2.0)
+            assert eof, raw[:200]
+            assert raw.startswith(b"HTTP/1.1 431"), raw[:200]
+        finally:
+            state.slow_release.set()
+            await _close_writer(writer)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_oversized_websocket_handshake_rejected_without_keyerror(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """超限 WebSocket 握手被拒且不抛 KeyError:'method'（item 158 P3）。
+
+    httptools 上 `on_header` 先写 431 并关连接；随后 llhttp 仍抛 `HttpParserUpgrade`，
+    旧代码直接进 uvicorn 的升级重建，`self.scope["method"]`（本层提前返回、没设）
+    → KeyError，协议回调致命错误。修后 scope 不完整时只关连接。h11 上握手超限由
+    websockets 库自己回 431 明文，不受影响。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    caplog.set_level(logging.ERROR)
+    handshake = (
+        b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+        b"X-Big: " + b"a" * (MAX_REQUEST_HEADER_BYTES + 1024) + b"\r\n\r\n"
+    )
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(handshake)
+            await writer.drain()
+            raw, eof = await _read_raw_until_eof(reader, timeout=2.0)
+            assert eof, raw[:200]
+            first = raw.find(b"HTTP/1.1 ")
+            assert first >= 0 and raw[first : first + 12] == b"HTTP/1.1 431", raw[:200]
+        finally:
+            await _close_writer(writer)
+    fatal = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and ("KeyError" in record.getMessage() or "Fatal error" in record.getMessage())
+    ]
+    assert not fatal, fatal
 
 
 # ---------------------------------------------------------------- P2-C：Expect + 慢鉴权
