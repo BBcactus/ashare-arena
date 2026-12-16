@@ -1528,3 +1528,32 @@ async def test_mutation_immediate_body_deadline_reintroduces_pre_100_408(
                 await writer.wait_closed()
             except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
                 pass
+
+
+@pytest.mark.parametrize(
+    ("wire_bytes", "expected_status"),
+    [
+        (MAX_REQUEST_HEADER_BYTES, 200),
+        (MAX_REQUEST_HEADER_BYTES + 1, HEADERS_TOO_LARGE_STATUS),
+    ],
+)
+async def test_http_tools_header_cap_wire_exact_boundary(
+    monkeypatch: pytest.MonkeyPatch, wire_bytes: int, expected_status: int
+) -> None:
+    """httptools 原始字节口径的 16KiB±1 精确边界（含方法/分隔符/版本）。
+
+    h11 的计数是 `method + 12` 近似（请求行分隔符/版本少算 2–3 字节），精确到字节的
+    边界只对 httptools 断言；h11 的 16KiB 不完整事件上限另有既有用例覆盖。
+    """
+    assert HeaderTimeoutHttpToolsProtocol is not None
+    overhead = len(b"GET /ok HTTP/1.1\r\nHost: x\r\nX: \r\n\r\n")
+    request = (
+        b"GET /ok HTTP/1.1\r\nHost: x\r\nX: "
+        + b"a" * (wire_bytes - overhead)
+        + b"\r\n\r\n"
+    )
+    assert len(request) == wire_bytes
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    async with _run_uvicorn(_make_test_app()) as (_server, port):
+        status, _headers, body = await _request(port, request, timeout=3.0)
+        assert status == expected_status, (status, body[:200])
