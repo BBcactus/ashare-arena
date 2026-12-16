@@ -5,7 +5,7 @@ agent 域的纯函数（`load_discipline_items` / `effective_disciplines`），�
 只取 active、未过期、未被替代且 scenes 含 `buy` 的记录。
 
 习惯只是**检查/提醒**：结果随下单审计记录，不阻断交易；真正的硬约束仍由
-`trade_rule` 闸门（`no_buy_if_limit_up_within`）执行。
+`trade_rule` 闸门（`require_limit_up_within`）执行。
 """
 
 from __future__ import annotations

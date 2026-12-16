@@ -25,6 +25,7 @@ class Fixture(NamedTuple):
     owner_principal_id: uuid.UUID
     agent_id: uuid.UUID
     agent_principal_id: uuid.UUID
+    account_id: uuid.UUID
     other_user_id: uuid.UUID
     other_principal_id: uuid.UUID
     user_headers: dict[str, str]
@@ -76,6 +77,22 @@ async def _create() -> Fixture:
             )
         ).scalar_one()
         await session.execute(text("INSERT INTO wake_policy (agent_id) VALUES (:a)"), {"a": agent_id})
+        account_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO capital_account (principal_id, name, cash, withdrawable_cash) "
+                    "VALUES (:p, :n, 100000, 100000) RETURNING id"
+                ),
+                {"p": owner_principal_id, "n": f"模拟-{tag}"},
+            )
+        ).scalar_one()
+        await session.execute(
+            text(
+                "INSERT INTO agent_account_binding (agent_id, account_id, owner_user_id, is_default) "
+                "VALUES (:a, :acct, :o, true)"
+            ),
+            {"a": agent_id, "acct": account_id, "o": owner_user_id},
+        )
         other_principal_id = (
             await session.execute(
                 text("INSERT INTO principal (kind, display_name) VALUES ('user', :t) RETURNING id"),
@@ -102,6 +119,7 @@ async def _create() -> Fixture:
         agent_principal_id=agent_principal_id,
         other_user_id=other_user_id,
         other_principal_id=other_principal_id,
+        account_id=account_id,
         user_headers=user_headers,
         agent_headers=agent_headers,
         other_headers=other_headers,
@@ -126,6 +144,8 @@ async def _drop(f: Fixture) -> None:
         )
         for sql, params in [
             ("DELETE FROM trade_rule WHERE agent_id = :a", {"a": f.agent_id}),
+            ("DELETE FROM agent_account_binding WHERE agent_id = :a", {"a": f.agent_id}),
+            ("DELETE FROM capital_account WHERE id = :c", {"c": f.account_id}),
             ("DELETE FROM wake_policy WHERE agent_id = :a", {"a": f.agent_id}),
             ("DELETE FROM agent WHERE id = :a", {"a": f.agent_id}),
             (
@@ -216,7 +236,10 @@ async def test_owner_constraint_validates_rule_reference(
     rule = (
         await api_client.post(
             rules_base,
-            json={"rule_type": "no_buy_if_limit_up_within", "params": {"days": 60}},
+            json={
+                "rule_type": "require_limit_up_within",
+                "params": {"days": 60, "account_ids": [str(fixture.account_id)]},
+            },
             headers=fixture.user_headers,
         )
     ).json()["data"]
@@ -240,7 +263,7 @@ async def test_owner_constraint_validates_rule_reference(
         json={
             "id": "d-rule",
             "kind": "active_constraint",
-            "title": "近60日收盘涨停过不买",
+            "title": "近60个已结束交易日收盘涨停为买入必要条件",
             "scenes": ["buy"],
             "rule_id": str(rule["id"]),
         },
@@ -250,7 +273,7 @@ async def test_owner_constraint_validates_rule_reference(
     listed = await api_client.get(base, headers=fixture.user_headers)
     items = {it["id"]: it for it in listed.json()["data"]["items"]}
     assert items["d-rule"]["rule"]["id"] == rule["id"]
-    assert items["d-rule"]["rule"]["rule_type"] == "no_buy_if_limit_up_within"
+    assert items["d-rule"]["rule"]["rule_type"] == "require_limit_up_within"
     assert items["d-rule"]["rule_missing"] is False
 
 
@@ -379,7 +402,10 @@ async def test_admin_disciplines_diagnosis_is_read_only(
     rule = (
         await api_client.post(
             f"/api/v1/my/agents/{fixture.agent_id}/rules",
-            json={"rule_type": "no_buy_if_limit_up_within", "params": {"days": 60}},
+            json={
+                "rule_type": "require_limit_up_within",
+                "params": {"days": 60, "account_ids": [str(fixture.account_id)]},
+            },
             headers=fixture.user_headers,
         )
     ).json()["data"]
@@ -388,7 +414,7 @@ async def test_admin_disciplines_diagnosis_is_read_only(
         json={
             "id": "d-admin-view",
             "kind": "active_constraint",
-            "title": "近60日收盘涨停过不买",
+            "title": "近60个已结束交易日收盘涨停为买入必要条件",
             "scenes": ["buy"],
             "rule_id": str(rule["id"]),
         },
@@ -401,7 +427,7 @@ async def test_admin_disciplines_diagnosis_is_read_only(
     assert data["agent_id"] == str(fixture.agent_id)
     item = {it["id"]: it for it in data["items"]}["d-admin-view"]
     assert item["kind"] == "active_constraint"
-    assert item["rule"]["rule_type"] == "no_buy_if_limit_up_within"
+    assert item["rule"]["rule_type"] == "require_limit_up_within"
     assert item["rule_missing"] is False
     assert "content" not in item and "messages" not in item
 

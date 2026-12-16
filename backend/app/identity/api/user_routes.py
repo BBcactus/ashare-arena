@@ -46,6 +46,9 @@ from app.agent.infrastructure.feed_repository import (
 from app.agent.infrastructure.history_repository import SqlAgentHistoryRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
+from app.analysis.application.screen_query import ScreenQuery
+from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHistoryMarket
+from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.competition.application.agent_exit import ReleaseContestAccountsOnAgentExit
 from app.competition.infrastructure.adapters import TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
@@ -479,6 +482,43 @@ async def my_agent_tools(user: UserDep, agent_id: UUID):
     )
 
 
+async def _owner_account_screen(
+    *, user: UserDep, agent_id: UUID, body: OwnerAccountScreenBody, explain: bool
+):
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        constraints = await rules_uc.screen_constraints_for_account(
+            repo, agent_id=owned, account_id=body.account_id
+        )
+        screen = ScreenQuery(
+            SqlScreenMarket(repo.session),
+            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+            constraints=constraints,
+        )
+        result = await (screen.explain(body.query) if explain else screen.execute(body.query))
+        payload = result.to_dict()
+        fact = dict(payload.get("fact") or {})
+        fact["account_context"] = {
+            "agent_id": str(owned),
+            "account_id": str(body.account_id),
+            "constraints_applied": len(constraints),
+            "rule_ids": [item.rule_id for item in constraints],
+        }
+        return api_ok({**payload, "fact": fact})
+
+
+@router.post("/my/agents/{agent_id}/screen/query")
+async def my_agent_screen_query(user: UserDep, agent_id: UUID, body: OwnerAccountScreenBody):
+    """owner 端选股：自动应用作用到所选绑定账户的已启用买入必要条件（排序分页前过滤）。"""
+    return await _owner_account_screen(user=user, agent_id=agent_id, body=body, explain=False)
+
+
+@router.post("/my/agents/{agent_id}/screen/explain")
+async def my_agent_screen_explain(user: UserDep, agent_id: UUID, body: OwnerAccountScreenBody):
+    """owner 端选股解释：展示必要条件的命中/不符合/待核实原因与排除诊断。"""
+    return await _owner_account_screen(user=user, agent_id=agent_id, body=body, explain=True)
+
+
 @router.get("/my/agents/{agent_id}/rules")
 async def my_agent_rules(user: UserDep, agent_id: UUID):
     """这个 agent 自己设的交易规则（`rule_add` 那套下单前硬约束）。
@@ -509,6 +549,15 @@ class OwnerRuleBody(BaseModel):
     rule_type: str = Field(..., min_length=1, max_length=64)
     params: dict = Field(default_factory=dict)
     note: str = Field("", max_length=200)
+
+
+class OwnerAccountScreenBody(BaseModel):
+    """owner 在选股页选定自己的 agent + 已绑定账户后发起的查询（只应用该账户约束）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: UUID
+    query: dict
 
 
 class OwnerRulePatchBody(BaseModel):

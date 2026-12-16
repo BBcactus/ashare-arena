@@ -143,20 +143,21 @@ async def test_habit_unknown_does_not_block_but_rule_still_blocks() -> None:
         {"item_id": "d-rule", "title": "禁买", "rule_id": "1"}
     ]
 
-    # 同一命中场景，加了显式启用的有效约束后才拒买
+    # 同一场景，加了显式启用的有效约束（需要有过收盘涨停）后才拒买
+    account_id = next(iter(repo.accounts))
     await rules_uc.add_rule(
         repo,
         agent_id=AGENT_ID,
-        rule_type=RuleType.NO_BUY_IF_LIMIT_UP_WITHIN,
-        params={"days": 60},
+        rule_type=RuleType.REQUIRE_LIMIT_UP_WITHIN,
+        params={"days": 60, "account_ids": [str(account_id)]},
         source="owner",
     )
-    port2 = FakeHistoryPort(missing={date(2026, 11, 10)})
+    port2 = FakeHistoryPort()  # 完整窗口无收盘涨停 → 不满足必要条件
     with pytest.raises(Forbidden) as excinfo:
         await place_order(
             repo, market, _settings(), _buy(), now=NOW, limit_up_history=port2, scene_memory=scene
         )
-    assert excinfo.value.code == "rule.no_buy_if_limit_up_within"
+    assert excinfo.value.code == "rule.require_limit_up_within.not_met"
 
 
 async def test_scene_memory_failure_does_not_block_and_is_recorded() -> None:

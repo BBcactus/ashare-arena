@@ -1,7 +1,7 @@
 """买入前的机械记忆检查（`docs/design/agent-proactive-memory.md` §5 流程层）。
 
 检查习惯（`check_habit`）不是硬约束：结果与原因写入下单审计并随订单返回；
-不拒绝买单。明确不满足/资料不足的硬拦截由 `no_buy_if_limit_up_within`
+不拒绝买单。明确满足必要条件才放行的硬拦截由 `require_limit_up_within`
 规则执行，二者共用同一个 `EvaluateLimitUpHistory` 评估器与同一时点口径。
 """
 

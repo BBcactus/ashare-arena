@@ -37,7 +37,7 @@ class TradingContainer:
     trigger_engine: TriggerEngine
     #: principal → agent 档案（熔断巡检要 agent_id + 该 agent 的 mandate 阈值）
     agents: SqlAgentProfileAdapter
-    #: 买单前 agent 规则 `no_buy_if_limit_up_within` 用的只读历史涨停事实端口
+    #: 买单前 agent 规则 `require_limit_up_within` 用的只读历史涨停事实端口
     limit_up_history: SqlLimitUpHistorySessionMarket
     #: 买入前检查习惯（机械记忆）的只读场景端口
     scene_memory: SqlSceneMemorySessionReader

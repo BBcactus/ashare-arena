@@ -224,3 +224,194 @@ async def test_field_catalog_exposes_p1_limit_up_field() -> None:
     # 默认 P0 目录不混入 P1 字段
     p0 = {item["name"] for item in fields_catalog(category=None, phase=None).fact["fields"]}
     assert "limit_up_seal_60d" not in p0
+
+
+# ---------------------------------------------------------------- 账户必要条件与分批
+
+
+from uuid import UUID
+
+from app.analysis.application.screen_query import LimitUpConstraint
+
+ACCOUNT_ID = UUID("00000000-0000-0000-0000-000000000011")
+AGENT_ID = UUID("00000000-0000-0000-0000-000000000022")
+
+
+def _constraint(**overrides: Any) -> LimitUpConstraint:
+    base: dict[str, Any] = {
+        "rule_id": 7,
+        "days": 60,
+        "min_times": 1,
+        "account_id": ACCOUNT_ID,
+        "agent_id": AGENT_ID,
+        "source": "owner",
+        "note": "股性好才买",
+    }
+    base.update(overrides)
+    return LimitUpConstraint(**base)
+
+
+async def test_full_market_over_500_codes_batches_before_global_sort_and_pagination() -> None:
+    """评审 P1：全市场 1001 只不能一次塞给评估器；按 500 分批后全局过滤、再排序分页。"""
+    total = 1001
+    rows = [_row(f"{i:06d}", amount=float(i)) for i in range(total)]
+    hit_late = "000005"  # amount 最小，排序在前
+    hit_early = "000900"  # amount 较大，仍应被全局筛选保留
+    port = FakeHistoryPort(
+        sealed={hit_late: WINDOW[5], hit_early: WINDOW[0]},
+        missing={"000500": WINDOW[2]},
+    )
+    constraint = _constraint()
+    result = await ScreenQuery(
+        _market(rows), limit_up_history=port, now=lambda: NOW, constraints=[constraint]
+    ).execute({"order_by": [{"field": "amount", "dir": "asc"}], "limit": 2})
+    fact = result.to_dict()["fact"]
+    assert [item["code"] for item in fact["items"]] == [hit_late, hit_early]
+    assert fact["matched_count"] == 2
+    # 3 批（500+500+1），每批不超过 MAX_CODES，合计覆盖全市场，不是按分页/单票查
+    assert len(port.calls) == 3
+    assert all(len(codes) <= 500 for codes, _ in port.calls)
+    flattened = tuple(code for codes, _ in port.calls for code in codes)
+    assert flattened == tuple(sorted(f"{i:06d}" for i in range(total)))
+    assert all(dates == WINDOW for _, dates in port.calls)
+    meta = fact["account_constraints"]
+    assert meta["applied"] == 1 and meta["excluded_count"] == total - 2
+    summary = meta["constraints"][0]
+    assert summary["rule_id"] == 7
+    assert summary["window"]["start"] == WINDOW[0].isoformat()
+    assert summary["window"]["end"] == WINDOW[-1].isoformat()
+    assert summary["scanned"] == total and summary["batches"] == 3
+    assert summary["hit"] == 2 and summary["complete_no_hit"] == total - 3
+    assert summary["unknown"] == 1
+    assert "account_context" not in fact  # 由路由层补账户上下文；领域层只给约束元信息
+    # 同时选字段也不重复取数：同一 (days, min_times) 复用已取事实
+    port2 = FakeHistoryPort(sealed={hit_late: WINDOW[5]})
+    fresh_rows = [_row(f"{i:06d}", amount=float(i)) for i in range(total)]
+    field_result = await ScreenQuery(
+        _market(fresh_rows), limit_up_history=port2, now=lambda: NOW, constraints=[constraint]
+    ).execute({"include": ["limit_up_seal_60d"], "limit": 1})
+    assert len(port2.calls) == 3
+    item = field_result.to_dict()["fact"]["items"][0]
+    assert item["code"] == hit_late
+    assert item["limit_up_seal_60d"] == "hit"
+    assert item["account_constraints"][0]["passed"] is True
+    assert item["account_constraints"][0]["rule_id"] == 7
+
+
+async def test_constraints_distinguish_not_met_and_unverified_with_evidence() -> None:
+    rows = [_row("600001"), _row("600002"), _row("600003"), _row("600004")]
+    port = FakeHistoryPort(
+        sealed={"600001": WINDOW[7]},
+        missing={"600003": WINDOW[3]},
+        listed={"600004": WINDOW[-1]},
+    )
+    query = {"include": ["limit_up_seal_60d"], "order_by": [{"field": "amount", "dir": "asc"}]}
+    result = await ScreenQuery(
+        _market(rows), limit_up_history=port, now=lambda: NOW, constraints=[_constraint()]
+    ).execute(query)
+    fact = result.to_dict()["fact"]
+    assert [item["code"] for item in fact["items"]] == ["600001"]
+    assert fact["empty_reason"] is None
+    evidence = fact["items"][0]["account_constraints"][0]
+    assert evidence["passed"] is True and evidence["status"] == "hit"
+    assert evidence["hit_dates"] == [WINDOW[7].isoformat()]
+    assert evidence["window_start"] == WINDOW[0].isoformat()
+    assert evidence["window_end"] == WINDOW[-1].isoformat()
+    assert fact["account_constraints"]["excluded_count"] == 3
+
+    explained = await ScreenQuery(
+        _market([_row("600001"), _row("600002"), _row("600003"), _row("600004")]),
+        limit_up_history=port,
+        now=lambda: NOW,
+        constraints=[_constraint()],
+    ).explain(query)
+    expl = explained.to_dict()["fact"]
+    excluded = {item["code"]: item for item in expl["excluded_by_account_constraints"]}
+    assert set(excluded) == {"600002", "600003", "600004"}
+    assert excluded["600002"]["failure_reason"] == "not_met"
+    assert excluded["600002"]["status"] == "complete_no_hit"
+    assert excluded["600002"]["window_start"] == WINDOW[0].isoformat()
+    assert excluded["600002"]["window_end"] == WINDOW[-1].isoformat()
+    assert excluded["600003"]["failure_reason"] == "unverified"
+    assert excluded["600003"]["status"] == "unknown" and excluded["600003"]["gap"]
+    assert excluded["600004"]["failure_reason"] == "unverified"
+    assert excluded["600004"]["days"] == 60 and excluded["600004"]["rule_id"] == 7
+    account_cond = [c for c in expl["per_condition"] if c.get("kind") == "account_constraint"]
+    assert len(account_cond) == 1
+    assert account_cond[0]["field"] == "limit_up_seal_60d"
+    assert account_cond[0]["passed"] == 1 and account_cond[0]["not_met"] == 1
+    assert account_cond[0]["missing"] == 2
+    assert set(expl["account_constraints"]) >= {"applied", "constraints", "excluded_count"}
+
+    # 全部被必要条件排除时，空结果原因明确是 account_constraint.excluded
+    no_hit_rows = [_row("600002"), _row("600003")]
+    empty = await ScreenQuery(
+        _market(no_hit_rows), limit_up_history=port, now=lambda: NOW, constraints=[_constraint()]
+    ).execute({})
+    empty_fact = empty.to_dict()["fact"]
+    assert empty_fact["matched_count"] == 0
+    assert empty_fact["empty_reason"] == "account_constraint.excluded"
+
+
+async def test_multiple_constraints_and_min_times_threshold() -> None:
+    rows = [_row("600001"), _row("600002"), _row("600003")]
+    last20 = trading_days_before(DAY, 20)
+    # 600001: 60 日内 2 次（其中 1 次在近 20 日）；600002: 60 日内 1 次（窗口最左）；600003: 无
+    port = FakeHistoryPort(
+        sealed={
+            "600001": WINDOW[0],
+            "600002": WINDOW[2],
+        }
+    )
+
+    class TwoDayPort(FakeHistoryPort):
+        async def load(self, codes, dates):
+            facts = await super().load(codes, dates)
+            for code, by_day in facts.facts.items():
+                if code == "600001" and last20[0] in by_day:
+                    by_day[last20[0]] = DayFact(last20[0], has_bar=True, sealed=True)
+            return facts
+
+    two = TwoDayPort(sealed={**port.sealed})
+    loose = _constraint(rule_id=1, days=60, min_times=1)
+    strict = _constraint(rule_id=2, days=20, min_times=1)
+    result = await ScreenQuery(
+        _market(rows), limit_up_history=two, now=lambda: NOW, constraints=[loose, strict]
+    ).execute({})
+    fact = result.to_dict()["fact"]
+    # 600001 两条都过；600002 近 20 日无封板被 rule 2 排除；600003 两条都不符合
+    assert [item["code"] for item in fact["items"]] == ["600001"]
+    assert len(fact["items"][0]["account_constraints"]) == 2
+    assert all(c["passed"] for c in fact["items"][0]["account_constraints"])
+    assert fact["account_constraints"]["excluded_count"] == 2  # 600002 与 600003 两只被排除
+    # 不同窗口分别取数各 1 批；同一窗口多规则共用
+    assert len(two.calls) == 2
+    assert len(two.calls[0][1]) == 60 and len(two.calls[1][1]) == 20
+
+    # 相同 (days, min_times) 的两条规则只取一次事实
+    port3 = FakeHistoryPort(sealed={"600001": WINDOW[5]})
+    fresh_rows = [_row("600001"), _row("600002"), _row("600003")]
+    dup = await ScreenQuery(
+        _market(fresh_rows),
+        limit_up_history=port3,
+        now=lambda: NOW,
+        constraints=[_constraint(rule_id=11), _constraint(rule_id=12)],
+    ).execute({})
+    assert len(port3.calls) == 1
+    dup_fact = dup.to_dict()["fact"]
+    assert [item["code"] for item in dup_fact["items"]] == ["600001"]
+    assert {c["rule_id"] for c in dup_fact["items"][0]["account_constraints"]} == {11, 12}
+
+
+async def test_invalid_constraint_rejected() -> None:
+    for bad in (
+        {"days": 0},
+        {"days": 251},
+        {"days": 1, "min_times": 2},
+        {"days": 60, "min_times": 0},
+        {"days": 60, "min_times": 21},
+        {"days": 21, "min_times": 21},
+    ):
+        with pytest.raises(InvalidArgument) as excinfo:
+            ScreenQuery(_market([_row("600001")]), constraints=[_constraint(**bad)])
+        assert excinfo.value.code == "screen.invalid_constraint"

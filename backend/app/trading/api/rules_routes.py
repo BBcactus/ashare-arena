@@ -7,10 +7,14 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.analysis.application.screen_query import ScreenQuery
+from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHistoryMarket
+from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.identity.api.deps import AgentIdentityDep
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -25,6 +29,15 @@ router = APIRouter(
     # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
     dependencies=[Depends(reject_unknown_query_params)],
 )
+
+
+class AccountScreenBody(BaseModel):
+    """带绑定账户上下文的选股请求：只接受 DSL，不接受 agent_id（身份来自 apikey）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: UUID = Field(..., description="已绑定到当前 agent 的账户 id；规则只按该账户生效")
+    query: dict[str, Any] = Field(..., description="结构化选股 DSL，与 /analysis/screen/query 相同")
 
 
 class RuleAddBody(BaseModel):
@@ -101,3 +114,55 @@ async def remove_rule(request: Request, rule_id: int, identity: AgentIdentityDep
         )
         await repo.commit()
     return api_ok({"rule_id": rule_id, "removed": True, "rule_type": rule.rule_type.value})
+
+
+@router.post("/analysis/screen/account/query")
+async def screen_query_for_account(
+    request: Request, body: AccountScreenBody, identity: AgentIdentityDep
+):
+    """选股并自动应用作用到该绑定账户的已启用买入必要条件（排序分页前过滤）。
+
+    账户未绑定到当前 agent 一律 404；不传/换账户不会泄漏别的账户的规则约束。
+    """
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        constraints = await rules_uc.screen_constraints_for_account(
+            repo, agent_id=identity.agent.id, account_id=body.account_id
+        )
+        result = await ScreenQuery(
+            SqlScreenMarket(repo.session),
+            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+            constraints=constraints,
+        ).execute(body.query)
+        return api_ok(_with_account_context(result.to_dict(), identity.agent.id, body.account_id, constraints))
+
+
+@router.post("/analysis/screen/account/explain")
+async def screen_explain_for_account(
+    request: Request, body: AccountScreenBody, identity: AgentIdentityDep
+):
+    """解释选股结果：额外给出账户必要条件的通过/不符合/待核实原因与排除诊断。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        constraints = await rules_uc.screen_constraints_for_account(
+            repo, agent_id=identity.agent.id, account_id=body.account_id
+        )
+        result = await ScreenQuery(
+            SqlScreenMarket(repo.session),
+            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+            constraints=constraints,
+        ).explain(body.query)
+        return api_ok(_with_account_context(result.to_dict(), identity.agent.id, body.account_id, constraints))
+
+
+def _with_account_context(
+    payload: dict[str, Any], agent_id: UUID, account_id: UUID, constraints: list[Any]
+) -> dict[str, Any]:
+    fact = dict(payload.get("fact") or {})
+    fact["account_context"] = {
+        "agent_id": str(agent_id),
+        "account_id": str(account_id),
+        "constraints_applied": len(constraints),
+        "rule_ids": [item.rule_id for item in constraints],
+    }
+    return {**payload, "fact": fact}
