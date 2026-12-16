@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-16
+updated: 2026-12-17
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,14 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：会话重建指纹快照测试对齐软/硬配置契约（2026-12-17）
+
+- **范围**：仅 `backend/tests/test_server_prompt_snapshot.py` 与本条 changelog；未改业务实现、prompt 模板、`PROMPT_BUILD_VERSION`（仍 10）、listener 版本与迁移。
+- **根因**：`test_claim_issue_replay_deliver_close` 先在改角色后断言同 run 重放快照整体相等，随后又用 `new["rebuild_key"] != snapshot["rebuild_key"]` 要求角色文案变化触发重建，自相矛盾。按 2.0 前既有契约（`docs/agent-listener.md` §13.8.1 / `docs/design/agent-proactive-memory.md` §2.8），`rebuild_fingerprint` 只哈希硬边界（`role_kind/trading_enabled/capabilities/mandate/local_tools_allowed/allow_web/owner_user_id`、比赛签名、静态 `sections/max_chars`、群聊 `room_sig`）；`role` 属软配置，只更新 `config_fingerprint` 与每轮动态 `current_config` 段，不换会话。该用例带 `ARENA_DISPOSABLE_TEST_DB != "1"` 跳过条件，常规/CI 大套件未设该变量所以不报，7 文件套件显式设了才暴露。
+- **修复**：改为真实字段投影断言：同 run 重放已由原断言覆盖；下一轮用 `encode_record(SessionRecord(... rk=旧 rebuild_key))` 作为 `candidate_record`，断言 `rebuild_key` 相同、`config_version` 变化、`session_decision={"reason":"","rotate_reason":"","reuse_hit":true}`；按快照 `sections` 区间切出 full/resume 的 `current_config` 段，断言标题、新配置版本、新角色且无旧角色、覆盖声明；把旧 `snapshot_id` 投递到新 run 断言 404；再改硬边界 `capabilities_override` 断言 `rebuild_key` 变化、`session_decision.reason` 为「配置需要重建会话（旧→新）」、`reuse_hit=false`、full 的 `handoff` 段带原因且旧会话只作交接背景，旧 `snapshot_id` 投递到第三轮仍 404。保留真实 `claim → issue → replay → deliver → close` 投递与幂等断言，未跳过或反转断言。
+- **验证（本机真实退出码）**：独占 WSL PG16 临时集群（`/tmp/prc_pg_55441`，`127.0.0.1:55441/ashare_repro_test`，未碰共享库/现用服务）；`pytest tests/test_server_prompt_snapshot.py::test_claim_issue_replay_deliver_close -q -rs` → **1 passed / 3 warnings，EXIT 0**；同用例连续 3 次均 EXIT 0；7 文件定向套件 → **134 passed / 1 skipped / 13 warnings，EXIT 0**（skip 为需 `ARENA_PACKAGE_E2E=1` 的安装器 E2E）；扩展 28 文件 prompt/session/rotation/handoff/layering 套件 → **439 passed / 1 skipped / 13 warnings，EXIT 0**；`ruff check app tests` → All checks passed EXIT 0；`ruff check scripts` → 3 errors（既有 `scripts/probe_auction_process.py:33/108/126`，非本任务引入）EXIT 1；`alembic heads` → 单头 `20261300_session_digest` EXIT 0；`python ../scripts/check_docs.py` → 0 error / 0 warning EXIT 0；`check_holidays.py` → 0 error / 1 warning（2027 预估）EXIT 0；`check_listener_version_bump` → `[OK]`（未改 listener 包）EXIT 0；`check_changelog_monotonic` → EXIT 0。
+- **剩余边界**：`test_installed_listener_machine_replacement` 仍因未设 `ARENA_PACKAGE_E2E=1` 跳过；未跑全量 pytest（无业务代码改动，按影响面定向+扩展）；`ruff scripts` 存量 3 条未动。升级建议：已装 listener 无需因本测试修复升级，服务端契约与 listener 1.2.26 不变。
 
 ### ✅ 已落地：主动记忆第二片收尾——真实切换入口登记、生成后撤回与 #367 集成（listener 1.2.26，2026-12-16）
 
