@@ -13,34 +13,19 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { listAdminAgentCommitments } from "@/lib/admin-api";
-import type { CommitmentOccurrence, CommitmentView } from "@/lib/commitment-api";
+import type { CommitmentView } from "@/lib/commitment-api";
+import {
+  commitmentRequirementsText,
+  commitmentStatusVariant,
+  occurrenceClaimText,
+  occurrenceEvidenceText,
+} from "@/lib/commitment-display";
 import { formatBeijingTime } from "@/lib/time";
 
 const CADENCE_LABEL: Record<string, string> = {
   once: "一次",
   every_trading_day: "每个交易日",
 };
-
-function occurrenceVariant(status: string) {
-  if (status === "fulfilled") return "default" as const;
-  if (status === "missed" || status === "failed") return "destructive" as const;
-  if (status === "partial" || status === "due" || status === "due_soon")
-    return "secondary" as const;
-  return "outline" as const;
-}
-
-function evidenceText(occurrence: CommitmentOccurrence) {
-  const parts = [
-    occurrence.run_ids.length ? `run ${occurrence.run_ids.join(",")}` : "",
-    occurrence.tool_call_ids.length
-      ? `工具 ${occurrence.tool_call_ids.join(",")}`
-      : "",
-    occurrence.artifact_ids.length
-      ? `产物 ${occurrence.artifact_ids.join(",")}`
-      : "",
-  ].filter(Boolean);
-  return parts.length ? parts.join(" · ") : "—";
-}
 
 function CommitmentBlock({ view }: { view: CommitmentView }) {
   const latest = view.occurrences[view.occurrences.length - 1];
@@ -56,22 +41,18 @@ function CommitmentBlock({ view }: { view: CommitmentView }) {
               <span>{CADENCE_LABEL[view.commitment.cadence]}</span>
               <span>·</span>
               <span>
-                {view.commitment.canceled_at
-                  ? "已取消"
-                  : view.scheduled && view.next_trigger_at
-                    ? `下次 ${formatBeijingTime(view.next_trigger_at, { date: true })}`
-                    : "未排程"}
+                {view.commitment.superseded_by
+                  ? "已被改期替代"
+                  : view.commitment.canceled_at
+                    ? "已取消"
+                    : view.scheduled && view.next_trigger_at
+                      ? `下次 ${formatBeijingTime(view.next_trigger_at, { date: true })}`
+                      : "未排程"}
               </span>
-              {view.commitment.superseded_by ? (
-                <>
-                  <span>·</span>
-                  <span>已被改期替代</span>
-                </>
-              ) : null}
             </div>
           </div>
           {latest ? (
-            <Badge variant={occurrenceVariant(latest.status)}>
+            <Badge variant={commitmentStatusVariant(latest.status)}>
               {latest.status_text}
             </Badge>
           ) : (
@@ -88,6 +69,26 @@ function CommitmentBlock({ view }: { view: CommitmentView }) {
             </span>
           </blockquote>
         ) : null}
+        {view.reply_message ? (
+          <blockquote className="border-l-2 pl-2 text-xs text-muted-foreground">
+            当时的答复：
+            <span className="line-clamp-3 whitespace-pre-wrap">
+              {view.reply_message.content}
+            </span>
+          </blockquote>
+        ) : null}
+        {commitmentRequirementsText(view) ? (
+          <p className="text-[11px] text-muted-foreground">
+            {commitmentRequirementsText(view)}
+          </p>
+        ) : null}
+        {!view.scheduled &&
+        !view.commitment.canceled_at &&
+        view.scheduling_reason_text.length ? (
+          <p className="text-[11px] text-destructive">
+            {view.scheduling_reason_text.join("；")}
+          </p>
+        ) : null}
         {view.occurrences.length === 0 ? (
           <EmptyState message="还没到过执行时点" />
         ) : (
@@ -97,8 +98,8 @@ function CommitmentBlock({ view }: { view: CommitmentView }) {
                 <TableRow>
                   <TableHead>时点</TableHead>
                   <TableHead>结果</TableHead>
-                  <TableHead>原因</TableHead>
-                  <TableHead>证据</TableHead>
+                  <TableHead className="hidden sm:table-cell">原因</TableHead>
+                  <TableHead className="hidden sm:table-cell">证据</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -108,17 +109,38 @@ function CommitmentBlock({ view }: { view: CommitmentView }) {
                       {formatBeijingTime(occurrence.occurrence_at, { date: true })}
                     </TableCell>
                     <TableCell>
-                      <Badge variant={occurrenceVariant(occurrence.status)}>
+                      <Badge variant={commitmentStatusVariant(occurrence.status)}>
                         {occurrence.status_text}
                       </Badge>
+                      {/* 窄屏不横向拖表格：原因与证据并到结果格；宽屏仍分列。 */}
+                      <div className="mt-1 space-y-1 whitespace-normal text-[11px] sm:hidden">
+                        <p>
+                          {occurrence.reason_text.length
+                            ? occurrence.reason_text.join("；")
+                            : "—"}
+                        </p>
+                        {occurrenceClaimText(occurrence) ? (
+                          <p className="text-muted-foreground">
+                            {occurrenceClaimText(occurrence)}
+                          </p>
+                        ) : null}
+                        <p className="break-all font-mono text-[10px] text-muted-foreground">
+                          {occurrenceEvidenceText(occurrence)}
+                        </p>
+                      </div>
                     </TableCell>
-                    <TableCell className="max-w-64 whitespace-normal text-xs">
+                    <TableCell className="hidden max-w-64 whitespace-normal text-xs sm:table-cell">
                       {occurrence.reason_text.length
                         ? occurrence.reason_text.join("；")
                         : "—"}
+                      {occurrenceClaimText(occurrence) ? (
+                        <span className="mt-1 block text-[11px] text-muted-foreground">
+                          {occurrenceClaimText(occurrence)}
+                        </span>
+                      ) : null}
                     </TableCell>
-                    <TableCell className="max-w-64 break-all font-mono text-[10px] text-muted-foreground">
-                      {evidenceText(occurrence)}
+                    <TableCell className="hidden max-w-64 break-all font-mono text-[10px] text-muted-foreground sm:table-cell">
+                      {occurrenceEvidenceText(occurrence)}
                     </TableCell>
                   </TableRow>
                 ))}

@@ -22,6 +22,13 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { CommitmentOccurrence, CommitmentView } from "@/lib/commitment-api";
 import {
+  commitmentRequirementsText,
+  commitmentScheduleText,
+  commitmentStatusVariant,
+  occurrenceClaimText,
+  occurrenceEvidenceText,
+} from "@/lib/commitment-display";
+import {
   useAgentCommitments,
   useCancelCommitment,
   useRescheduleCommitment,
@@ -32,14 +39,6 @@ const CADENCE_LABEL: Record<string, string> = {
   once: "一次",
   every_trading_day: "每个交易日",
 };
-
-function statusVariant(status: string) {
-  if (status === "fulfilled") return "default" as const;
-  if (status === "missed" || status === "failed") return "destructive" as const;
-  if (status === "partial" || status === "due" || status === "due_soon")
-    return "secondary" as const;
-  return "outline" as const;
-}
 
 function timeText(iso: string | null) {
   if (!iso) return "—";
@@ -75,9 +74,8 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
     );
   }
 
-  const items = (query.data?.items ?? []).filter(
-    (item) => item.commitment.superseded_by === null
-  );
+  // 被改期的旧承诺也要留在列表里：用户要能对上方才那条和替代它的新承诺。
+  const items = query.data?.items ?? [];
 
   return (
     <Card className="md:col-span-2">
@@ -96,7 +94,6 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
         ) : (
           items.map((item) => {
             const latest = latestOccurrence(item);
-            const canceled = item.commitment.canceled_at !== null;
             return (
               <button
                 key={item.commitment.commitment_id}
@@ -109,17 +106,15 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
                   <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
                     <span>{CADENCE_LABEL[item.commitment.cadence]}</span>
                     <span>
-                      {canceled
-                        ? "已取消"
-                        : item.scheduled
-                          ? `下次 ${timeText(item.next_trigger_at)}`
-                          : "未排程"}
+                      {commitmentScheduleText(item) === "已排程"
+                        ? `下次 ${timeText(item.next_trigger_at)}`
+                        : commitmentScheduleText(item)}
                     </span>
                   </span>
                 </span>
                 {latest ? (
                   <Badge
-                    variant={statusVariant(latest.status)}
+                    variant={commitmentStatusVariant(latest.status)}
                     className="shrink-0 text-[10px] font-normal"
                   >
                     {latest.status_text}
@@ -151,7 +146,11 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
                   <Badge variant="outline" className="text-[10px] font-normal">
                     {CADENCE_LABEL[selected.commitment.cadence]}
                   </Badge>
-                  {selected.commitment.canceled_at ? (
+                  {selected.commitment.superseded_by ? (
+                    <Badge variant="outline" className="text-[10px] font-normal">
+                      已被改期替代
+                    </Badge>
+                  ) : selected.commitment.canceled_at ? (
                     <Badge variant="outline" className="text-[10px] font-normal">
                       已取消
                     </Badge>
@@ -168,6 +167,19 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
                     </Badge>
                   )}
                 </div>
+
+                {commitmentRequirementsText(selected) ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    {commitmentRequirementsText(selected)}
+                  </p>
+                ) : null}
+                {!selected.scheduled &&
+                !selected.commitment.canceled_at &&
+                selected.scheduling_reason_text.length ? (
+                  <p className="text-[11px] text-destructive">
+                    {selected.scheduling_reason_text.join("；")}
+                  </p>
+                ) : null}
 
                 {selected.source_message ? (
                   <section className="rounded-md border p-2">
@@ -208,7 +220,7 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
                               {timeText(occurrence.occurrence_at)}
                             </span>
                             <Badge
-                              variant={statusVariant(occurrence.status)}
+                              variant={commitmentStatusVariant(occurrence.status)}
                               className="text-[10px] font-normal"
                             >
                               {occurrence.status_text}
@@ -217,19 +229,17 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
                           {occurrence.reason_text.length ? (
                             <p className="mt-1">{occurrence.reason_text.join("；")}</p>
                           ) : null}
-                          {occurrence.run_ids.length ||
-                          occurrence.tool_call_ids.length ||
-                          occurrence.artifact_ids.length ? (
-                            <p className="mt-1 break-all font-mono text-[10px] text-muted-foreground">
-                              {occurrence.run_ids.length
-                                ? `run ${occurrence.run_ids.join(",")} `
-                                : ""}
-                              {occurrence.tool_call_ids.length
-                                ? `工具 ${occurrence.tool_call_ids.join(",")} `
-                                : ""}
-                              {occurrence.artifact_ids.length
-                                ? `产物 ${occurrence.artifact_ids.join(",")}`
-                                : ""}
+                          {occurrenceClaimText(occurrence) ? (
+                            <p className="mt-1 text-muted-foreground">
+                              {occurrenceClaimText(occurrence)}
+                            </p>
+                          ) : null}
+                          <p className="mt-1 break-all font-mono text-[10px] text-muted-foreground">
+                            {occurrenceEvidenceText(occurrence)}
+                          </p>
+                          {occurrence.next_occurrence_at ? (
+                            <p className="mt-1 text-[11px] text-muted-foreground">
+                              下一次 {timeText(occurrence.next_occurrence_at)}
                             </p>
                           ) : null}
                         </li>
@@ -239,7 +249,8 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
                 </section>
               </div>
               <DialogFooter>
-                {selected.commitment.canceled_at === null ? (
+                {selected.commitment.canceled_at === null &&
+                selected.commitment.superseded_by === null ? (
                   <>
                     <Button
                       variant="outline"
