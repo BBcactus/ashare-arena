@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -28,13 +29,18 @@ from app.agent.domain.commitment import (
     ToolEvidence,
     ToolPhase,
 )
+from app.agent.domain.commitment_tools import canonical_tool_name
 from app.agent.domain.models import AgendaItem, AgendaKind, AgendaStatus
 from app.shared.kernel.time import to_cn
 
 
 def normalize_tool_name(name: str) -> str:
-    """与 listener 同口径：`mcp__server__emotion_get` → `emotion_get`。"""
-    return name.rsplit("__", 1)[-1].strip().replace(".", "_")
+    """与 listener 同口径：`mcp__server__emotion_get` → `emotion_get`。
+
+    自建脚本的归一需要 call 的 `rawInput`，走 `canonical_tool_name`；这里保留
+    只做 MCP 名字兼容的简写。
+    """
+    return canonical_tool_name(name)
 
 
 def _as_of_from_content(content: Any) -> datetime | None:
@@ -157,7 +163,11 @@ class SqlCommitmentEvidenceRepository:
         ]
 
     async def tool_evidence_for_runs(
-        self, *, agent_id: UUID, run_ids: list[int]
+        self,
+        *,
+        agent_id: UUID,
+        run_ids: list[int],
+        self_built_tools: Collection[str] = (),
     ) -> tuple[list[ToolEvidence], dict[int, bool]]:
         if not run_ids:
             return [], {}
@@ -181,10 +191,13 @@ class SqlCommitmentEvidenceRepository:
             )
         ).all()
 
-        evidence: list[ToolEvidence] = []
-        calls: set[tuple[int, str]] = set()
-        results: set[tuple[int, str]] = set()
         run_id_set = set(run_ids)
+        # ACP 的 `tool_result` 只有 `call_id/status/content`，没有 `name`；工具名
+        # 必须按同一 run 内的同一 `call_id` 回到对应 `tool_call` 取，不能按顺序
+        # 或同轮其它调用猜。`(run_id, call_id)` 是这里的配对键。
+        events: list[tuple[EventRow, int, str, dict]] = []
+        call_names: dict[tuple[int, str], str] = {}
+        call_inputs: dict[tuple[int, str], Any] = {}
         for event, _owner in rows:
             source = event.source_event_id or ""
             prefix, _, _rest = source.partition(":")
@@ -198,9 +211,31 @@ class SqlCommitmentEvidenceRepository:
             call_id = _call_id_of(payload)
             if not call_id:
                 continue
-            name = normalize_tool_name(str(payload.get("name") or ""))
+            events.append((event, run_id, call_id, payload))
+            if event.kind != "tool_call":
+                continue
+            key = (run_id, call_id)
+            raw_name = str(payload.get("name") or "").strip()
+            if raw_name:
+                call_names[key] = raw_name
+            if payload.get("input") is not None:
+                # 参数常常晚于首帧 `tool_call` 到达；保留最后一次非空 rawInput，
+                # 用它把 `Bash` 归一成 `tools/<name>.py` 指向的自建工具。
+                call_inputs[key] = payload.get("input")
+
+        evidence: list[ToolEvidence] = []
+        calls: set[tuple[int, str]] = set()
+        results: set[tuple[int, str]] = set()
+        for event, run_id, call_id, payload in events:
+            key = (run_id, call_id)
+            raw_name = str(payload.get("name") or call_names.get(key) or "")
+            name = canonical_tool_name(
+                raw_name,
+                call_inputs.get(key, payload.get("input")),
+                self_built_tools,
+            )
             if event.kind == "tool_call":
-                calls.add((run_id, call_id))
+                calls.add(key)
                 evidence.append(
                     ToolEvidence(
                         call_id=call_id,
@@ -211,7 +246,7 @@ class SqlCommitmentEvidenceRepository:
                     )
                 )
             else:
-                results.add((run_id, call_id))
+                results.add(key)
                 content = payload.get("content")
                 evidence.append(
                     ToolEvidence(

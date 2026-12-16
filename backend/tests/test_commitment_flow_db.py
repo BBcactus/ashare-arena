@@ -27,6 +27,7 @@ from sqlalchemy import text
 from app.agent.application.commitments import (
     CancelCommitment,
     CreateCommitment,
+    GrantReadOnlyTool,
     ListCommitments,
     RescheduleCommitment,
 )
@@ -200,6 +201,13 @@ async def _create(
         )
 
 
+async def _grant(env: Env, name: str) -> None:
+    async with session_scope() as session:
+        await GrantReadOnlyTool(SqlAgentRepository(session)).execute(
+            agent_id=env.agent_id, owner_user_id=OWNER_ID, name=name
+        )
+
+
 async def _dispatch(env: Env, *, now: datetime) -> int:
     async with session_scope() as session:
         dispatched = await AgendaDispatcher(
@@ -294,6 +302,8 @@ async def _tool_pair(
     as_of: datetime | None,
     status: str = "ok",
     content: str | None = None,
+    provider: str = "mcp",
+    tool_input: dict | None = None,
 ) -> None:
     payload = {
         "fact": {"emotion": 51.2},
@@ -335,9 +345,9 @@ async def _tool_pair(
                         "call_id": call_id,
                         "name": name,
                         "title": name,
-                        "provider": "mcp",
+                        "provider": provider,
                         "status": "running",
-                        "input": {},
+                        "input": tool_input or {},
                     }
                 ),
                 "source": f"{run_id}:tool_call:{call_id}",
@@ -356,8 +366,9 @@ async def _tool_pair(
                 "seq": base + 2,
                 "payload": json.dumps(
                     {
+                        # 真实 listener 的 `_result_event` 不带 name：工具名只能由
+                        # 同一 call_id 的 tool_call 归一得到。
                         "call_id": call_id,
-                        "name": name,
                         "status": status,
                         "content": content if content is not None else payload,
                         "truncated": False,
@@ -513,6 +524,69 @@ async def test_daily_commitment_survives_new_session_and_fulfills_from_durable_e
         FulfillmentStatus.DUE.value,
         FulfillmentStatus.DUE_SOON.value,
     }
+
+
+async def test_owner_granted_self_built_script_is_verified_from_shell_events(
+    env: Env,
+) -> None:
+    """自建工具不是内置 MCP：授权名 + `python tools/<name>.py` 才归一成该工具。
+
+    真实 listener 的 `tool_result` 没有 name（`transport.py:_result_event`），
+    工具名只能从同一 call_id 的 `tool_call.input.command` 还原。
+    """
+    await _grant(env, "emotion_probe")
+    await _online(env, at=DAY1 - timedelta(seconds=10))
+    created = await _create(
+        env,
+        now=DAY1,
+        due_at=DAY1_TRIGGER,
+        tools=["emotion_probe"],
+        artifacts=["note"],
+    )
+    assert created["scheduled"] is True
+    assert await _dispatch(env, now=DAY1_TRIGGER) == 1
+    rows = await _agenda_rows(env.agent_id)
+    run_id = await _run(
+        env,
+        trigger_event_id=int(rows[0]["trigger_event_id"]),
+        started_at=DAY1_TRIGGER + timedelta(minutes=1),
+        ended_at=DAY1_TRIGGER + timedelta(minutes=12),
+    )
+    await _tool_pair(
+        env,
+        run_id=run_id,
+        call_id="call-self-built",
+        name="Bash",
+        provider="claude",
+        tool_input={"command": "python tools/emotion_probe.py --date 2026-12-15"},
+        at=DAY1_TRIGGER + timedelta(minutes=2),
+        as_of=DAY1_TRIGGER,
+    )
+    # 同一 run 的另一个 Bash 调用（未授权脚本）：结果事件同样没有 name，
+    # 不能借给 `emotion_probe`，也不能把它的 call_id 记到本次承诺上。
+    await _tool_pair(
+        env,
+        run_id=run_id,
+        call_id="call-other-script",
+        name="Bash",
+        provider="claude",
+        tool_input={"command": "python tools/other_probe.py"},
+        at=DAY1_TRIGGER + timedelta(minutes=3),
+        as_of=DAY1_TRIGGER,
+    )
+    await _output(
+        env,
+        run_id=run_id,
+        slug="self-built-note",
+        created_at=DAY1_TRIGGER + timedelta(minutes=10),
+    )
+    await _online(env, at=DAY1_TRIGGER + timedelta(minutes=19))
+    fact = await _list(env, now=DAY1_TRIGGER + timedelta(minutes=20))
+    occurrence = _occurrence(fact, at=DAY1_TRIGGER)
+    assert occurrence["status"] == FulfillmentStatus.FULFILLED.value
+    assert occurrence["verified"] is True
+    assert occurrence["tool_call_ids"] == ["call-self-built"]
+    assert occurrence["run_ids"] == [run_id]
 
 
 async def test_wrong_tool_stale_data_and_foreign_artifact_are_not_fulfilled(
@@ -790,3 +864,70 @@ async def test_expired_history_is_not_replayed_and_late_same_tool_does_not_count
     assert occurrence["artifact_ids"] == []
     assert "agenda_done" in occurrence["claims"]
     assert REASON_AGENDA_DONE_NOT_SUFFICIENT in occurrence["reasons"]
+
+
+async def test_output_edits_never_clear_or_steal_original_run(env: Env) -> None:
+    """产物的 run 归属只在首次落库时绑定：改可见性/正文都不能抹掉或继承。"""
+    async with session_scope() as session:
+        repo = SqlAgentRepository(session)
+        content = "盘前情绪 51.2"
+        created, action = await repo.write_output(
+            agent_id=env.agent_id,
+            kind="note",
+            title="盘前笔记",
+            slug="attribution-note",
+            content_md=content,
+            content_sha256="a" * 64,
+            content_path=None,
+            source_path=None,
+            visibility="private",
+            room_id=None,
+            as_of=DAY1_TRIGGER,
+            trace_id=None,
+            size_bytes=len(content.encode("utf-8")),
+            run_id=101,
+        )
+        assert action == "created" and created is not None
+        assert created.run_id == 101
+
+        # owner 改可见性（无当前运行）不能把归属清空。
+        kept, action = await repo.write_output(
+            agent_id=env.agent_id,
+            kind="note",
+            title="盘前笔记",
+            slug="attribution-note",
+            content_md=content,
+            content_sha256="a" * 64,
+            content_path=None,
+            source_path=None,
+            visibility="owner",
+            room_id=None,
+            as_of=DAY1_TRIGGER,
+            trace_id=None,
+            size_bytes=len(content.encode("utf-8")),
+            run_id=None,
+        )
+        assert action == "unchanged" and kept is not None
+        assert kept.run_id == 101
+
+        # 后续无关 run 改了正文，也不能把旧产物挂到自己名下。
+        changed = content + "（补充）"
+        later, action = await repo.write_output(
+            agent_id=env.agent_id,
+            kind="note",
+            title="盘前笔记",
+            slug="attribution-note",
+            content_md=changed,
+            content_sha256="b" * 64,
+            content_path=None,
+            source_path=None,
+            visibility="owner",
+            room_id=None,
+            as_of=DAY1_TRIGGER + timedelta(minutes=30),
+            trace_id=None,
+            size_bytes=len(changed.encode("utf-8")),
+            run_id=202,
+        )
+        assert action == "updated" and later is not None
+        assert later.run_id == 101
+        await session.commit()

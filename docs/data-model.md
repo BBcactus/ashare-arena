@@ -1987,7 +1987,7 @@ visibility      text default 'private'  -- private | owner | room
 room_id         bigint NULL -- visibility=room 时的房间
 as_of           timestamptz -- 内容对应的市场时点（agent 报，缺省写入时刻）
 trace_id        text NULL
-run_id          bigint NULL     -- 这次产出由哪次运行写入（承诺产物核验靠它，不靠文件名猜）
+run_id          bigint NULL     -- 产出首次落库的 run（承诺产物核验靠它；后续改可见性/正文不改写）
 version         integer default 1  -- 正文变化才 +1（改标题/可见性不动）
 size_bytes      bigint default 0   -- UTF-8 字节数
 created_at / updated_at timestamptz

@@ -90,6 +90,7 @@ from app.agent.domain.commitment import (
     occurrence_for,
     unauthorized_tool_references,
 )
+from app.agent.domain.commitment_tools import canonical_tool_name
 from app.shared.kernel.time import CN_TZ
 
 USER = UUID("00000000-0000-0000-0000-0000000000a1")
@@ -1416,3 +1417,58 @@ def test_old_memory_text_cannot_revive_a_canceled_commitment() -> None:
     assert verdict.status is FulfillmentStatus.CANCELED
     assert verdict.verified is False
     assert verdict.replay_allowed is False
+
+
+def test_canonical_tool_name_maps_only_authorized_self_built_scripts() -> None:
+    granted = ("emotion_probe",)
+
+    # MCP 工具按 listener 同口径去掉 server 前缀与点号。
+    assert (
+        canonical_tool_name("mcp__ashare-arena__emotion_get", {})
+        == "emotion_get"
+    )
+    # 自建脚本：Bash + `python tools/<name>.py`，且 name 已由 owner 授权。
+    assert (
+        canonical_tool_name(
+            "Bash",
+            {"command": "python tools/emotion_probe.py --date 2026-12-15"},
+            granted,
+        )
+        == "emotion_probe"
+    )
+    # Codex 的 argv 形状。
+    assert (
+        canonical_tool_name(
+            "shell",
+            ["bash", "-lc", "python3 tools/emotion_probe.py"],
+            granted,
+        )
+        == "emotion_probe"
+    )
+
+
+def test_canonical_tool_name_refuses_unlisted_or_shell_chained_scripts() -> None:
+    granted = ("emotion_probe",)
+
+    # 未授权脚本只是普通 shell 命令，不能算调了任何工具。
+    assert canonical_tool_name("Bash", {"command": "python tools/other.py"}, granted) == "Bash"
+    # 授权名与内置 MCP 名冲突时，本地同名脚本不能冒名。
+    assert (
+        canonical_tool_name(
+            "Bash",
+            {"command": "python tools/emotion_get.py"},
+            ("emotion_get",),
+        )
+        == "Bash"
+    )
+    # 串联/重定向等命令不当作单脚本，避免靠 `&&` 夹带。
+    assert (
+        canonical_tool_name(
+            "Bash",
+            {"command": "python tools/emotion_probe.py && rm -rf out"},
+            granted,
+        )
+        == "Bash"
+    )
+    # 非 shell 工具名不受影响。
+    assert canonical_tool_name("quote_get", {}, granted) == "quote_get"

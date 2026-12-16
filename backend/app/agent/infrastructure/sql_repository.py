@@ -1139,7 +1139,9 @@ class SqlAgentRepository:
         row.as_of = as_of
         row.trace_id = trace_id
         row.size_bytes = size_bytes
-        row.run_id = run_id
+        # `run_id` 是产物的出生归属，只在首次 insert 时绑定。后续改可见性、
+        # 标题或正文都不能改写它：否则一次无关 run 的编辑会把旧产物「继承」
+        # 成自己的履约证据，或把已核验的产物从原承诺里抹掉。
         row.deleted_at = None
         row.updated_at = now
         if changed:

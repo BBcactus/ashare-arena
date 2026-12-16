@@ -664,6 +664,8 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 - 正文 ≤256KB 存 `content_md`；更大的落 `data/outputs/<agent_id>/<output_id>/content.md`，
   该行 `content_md` 为空、`content_path` 带相对路径（详情接口照常返回全文）。
 - 版本：正文变化才 `version+1`（改标题/可见性不动）；软删除的行再传同 `slug` 会复活且 `version+1`。
+- `run_id` 不由请求体指定：只从 `X-Arena-Session` 解析出属于本 agent、仍在运行的 run，并在**首次落库**时绑定。
+  后续改可见性/标题/正文都不会改写它——否则一次无关运行的内容编辑会把旧产物「继承」成自己的履约证据。
 - 每次写入/删除落审计（`action=output.write|output.delete`，`subject_type=agent_output`；
   被拒的单也落一条 `result=rejected`，owner 能在审计里看到 agent 试过设 room）。
 

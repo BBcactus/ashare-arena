@@ -337,6 +337,9 @@ def test_mapper_maps_tool_call_and_result() -> None:
     assert done[0].payload["status"] == "ok"
     assert done[0].payload["content"] == '{"fact":"10.00"}'
     assert done[0].payload["truncated"] is False
+    # 结果帧不带 name：服务端只能从同 call_id 的 tool_call 元数据还原工具名
+    # （承诺履约按 `tools/<name>.py` 归一，见 commitment_tools.canonical_tool_name）。
+    assert "name" not in done[0].payload
 
     failed = mapper.map_update(
         _update("tool_call_update", toolCallId="call-1", status="failed", rawOutput="boom")

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
@@ -310,6 +311,7 @@ class ListCommitments:
                     commitment,
                     now=current,
                     allowed=allowed,
+                    self_built_tools=set(grants),
                     listener_offline=listener_offline,
                 )
             )
@@ -321,6 +323,7 @@ class ListCommitments:
         *,
         now: datetime,
         allowed: frozenset[str],
+        self_built_tools: Collection[str],
         listener_offline: bool,
     ) -> dict:
         agenda = await self.evidence.list_commitment_agenda(commitment.commitment_id)
@@ -360,7 +363,9 @@ class ListCommitments:
         )
         run_ids = [run.run_id for run in runs]
         tools, complete = await self.evidence.tool_evidence_for_runs(
-            agent_id=commitment.scope.agent_id, run_ids=run_ids
+            agent_id=commitment.scope.agent_id,
+            run_ids=run_ids,
+            self_built_tools=self_built_tools,
         )
         for index, run in enumerate(runs):
             runs[index] = replace(

@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
@@ -40,9 +41,17 @@ class CommitmentEvidencePort(Protocol):
     ) -> list[RunEvidence]: ...
 
     async def tool_evidence_for_runs(
-        self, *, agent_id: UUID, run_ids: list[int]
+        self,
+        *,
+        agent_id: UUID,
+        run_ids: list[int],
+        self_built_tools: Collection[str] = (),
     ) -> tuple[list[ToolEvidence], dict[int, bool]]:
-        """工具事件 + 每个 run 的轨迹是否完整（建了卡就必须有结果）。"""
+        """工具事件 + 每个 run 的轨迹是否完整（建了卡就必须有结果）。
+
+        `self_built_tools` 是该 agent 已授权的自建工具名：本地 `tools/<name>.py`
+        的 shell 调用只有在名字已授权时才归一成该工具，避免任意命令冒充工具。
+        """
 
     async def artifacts_for_runs(
         self, *, agent_id: UUID, run_ids: list[int]

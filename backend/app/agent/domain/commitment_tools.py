@@ -13,7 +13,21 @@
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+import re
+import shlex
+from collections.abc import Collection, Iterable, Mapping, Sequence
+
+#: ACP 里本地命令工具的常见名字。它们本身不是「工具名」：真正的工具由
+#: `rawInput.command` 指向的脚本决定（Claude Code 报 `Bash`，Codex 报 `shell`）。
+SHELL_TOOL_NAMES: frozenset[str] = frozenset(
+    {"bash", "shell", "exec", "execute", "run_command", "command"}
+)
+_LOCAL_INTERPRETERS: frozenset[str] = frozenset(
+    {"python", "python3", "py", "node", "nodejs", "bash", "sh", "zsh"}
+)
+_LOCAL_EXTENSIONS: frozenset[str] = frozenset({".py", ".js", ".mjs", ".cjs", ".sh"})
+#: 一条命令里出现这些字符就不当成「只跑一个脚本」：可能是串联、重定向或命令替换。
+_SHELL_META = re.compile(r"[;&|<>`$\n\r]")
 
 #: 平台内置、只读、可在承诺里引用的 MCP 工具。新增条目前先确认工具本身无写副作用。
 READ_ONLY_MCP_TOOLS: frozenset[str] = frozenset(
@@ -91,3 +105,80 @@ def unauthorized_tool_names(
     """不在授权集合里的名字（保序去重）；空名字也算未授权。"""
     allowed = set(authorized)
     return tuple(name for name in dict.fromkeys(names) if name not in allowed)
+
+
+def _command_argv(tool_input: object) -> list[str] | None:
+    """把 listener 记下的 `rawInput` 还原成 argv；不能确定是单条命令就返回 None。"""
+    if isinstance(tool_input, Mapping):
+        return _command_argv(tool_input.get("command") or tool_input.get("cmd"))
+    if isinstance(tool_input, str):
+        if _SHELL_META.search(tool_input):
+            return None
+        try:
+            return shlex.split(tool_input, posix=True)
+        except ValueError:
+            return None
+    if isinstance(tool_input, (list, tuple)) and all(
+        isinstance(part, str) for part in tool_input
+    ):
+        argv = [str(part) for part in tool_input]
+        # Codex 常用 `["bash", "-lc", "python tools/x.py"]`：内层再按单条命令解析，
+        # 外层一旦带管道/分号仍会被 `_SHELL_META` 挡掉。
+        if (
+            len(argv) >= 3
+            and argv[0].rsplit("/", 1)[-1] in {"bash", "sh", "zsh"}
+            and argv[1] in {"-c", "-lc"}
+        ):
+            return _command_argv(argv[2])
+        if any(_SHELL_META.search(part) for part in argv):
+            return None
+        return argv
+    return None
+
+
+def _local_script_name(
+    argv: Sequence[str], self_built_tools: Collection[str]
+) -> str | None:
+    """`python tools/foo.py` → `foo`；只认 owner 已授权、且不是内置名的脚本。"""
+    if len(argv) < 2:
+        return None
+    interpreter = argv[0].replace("\\", "/").rsplit("/", 1)[-1]
+    interpreter = interpreter.removesuffix(".exe")
+    if interpreter not in _LOCAL_INTERPRETERS:
+        return None
+    path = argv[1].replace("\\", "/")
+    path = path.removeprefix("./")
+    if not path.startswith("tools/"):
+        return None
+    rest = path[len("tools/") :]
+    stem, dot, extension = rest.rpartition(".")
+    if not dot or f".{extension}" not in _LOCAL_EXTENSIONS:
+        return None
+    if not stem or "/" in stem:
+        return None
+    # 内置工具名不能由本地同名脚本冒名顶替：`tools/emotion_get.py` 永远不算
+    # 调用了平台 `emotion_get`，否则 agent 可以自写脚本伪造数据时点。
+    if stem in READ_ONLY_MCP_TOOLS or stem not in set(self_built_tools):
+        return None
+    return stem
+
+
+def canonical_tool_name(
+    raw_name: str,
+    tool_input: object = None,
+    self_built_tools: Collection[str] = (),
+) -> str:
+    """把一次工具事件归一到承诺可引用的名字。
+
+    - `mcp__server__emotion_get` → `emotion_get`（与 listener 同口径）；
+    - `Bash` + `python tools/emotion_probe.py` → `emotion_probe`，但仅当 owner
+      已授权该名字；其他 shell 命令保持 `Bash`，不会因为跑过命令就算调了工具。
+    """
+    name = raw_name.rsplit("__", 1)[-1].strip().replace(".", "_")
+    if name.lower() in SHELL_TOOL_NAMES:
+        argv = _command_argv(tool_input)
+        if argv is not None:
+            local = _local_script_name(argv, self_built_tools)
+            if local is not None:
+                return local
+    return name
