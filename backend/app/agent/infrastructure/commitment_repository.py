@@ -318,14 +318,18 @@ class SqlCommitmentEvidenceRepository:
             from app.agent.infrastructure.models import AgendaItem as AgendaRow
             from app.agent.infrastructure.models import Note as NoteRow
 
-            agenda_rows = (
-                await self.session.execute(
-                    select(AgendaRow).where(
-                        AgendaRow.id.in_(agenda_ids),
-                        AgendaRow.agent_id == commitment.scope.agent_id,
+            # 先物化成 list：下面要用它两遍（先收集 note_id，再生成声明），
+            # ScalarResult 只能迭代一次，第二遍会静默变成空。
+            agenda_rows = list(
+                (
+                    await self.session.execute(
+                        select(AgendaRow).where(
+                            AgendaRow.id.in_(agenda_ids),
+                            AgendaRow.agent_id == commitment.scope.agent_id,
+                        )
                     )
-                )
-            ).scalars()
+                ).scalars()
+            )
             note_ids = [
                 row.result_note_id
                 for row in agenda_rows

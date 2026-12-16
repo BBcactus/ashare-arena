@@ -31,7 +31,11 @@ from app.agent.application.commitments import (
     RescheduleCommitment,
 )
 from app.agent.application.wake import AgendaDispatcher
-from app.agent.domain.commitment import Cadence, FulfillmentStatus
+from app.agent.domain.commitment import (
+    REASON_AGENDA_DONE_NOT_SUFFICIENT,
+    Cadence,
+    FulfillmentStatus,
+)
 from app.agent.infrastructure.commitment_repository import (
     SqlCommitmentEvidenceRepository,
 )
@@ -404,6 +408,13 @@ async def _list(env: Env, *, now: datetime, owner: uuid.UUID | None = OWNER_ID) 
         ).execute(agent_id=env.agent_id, owner_user_id=owner, now=now)
 
 
+def _item(fact: dict, *, commitment_id: str) -> dict:
+    for item in fact["items"]:
+        if item["commitment"]["commitment_id"] == commitment_id:
+            return item
+    raise AssertionError(f"没有承诺 {commitment_id}：{fact['items']!r}")
+
+
 def _occurrence(fact: dict, *, at: datetime) -> dict:
     for item in fact["items"]:
         for occurrence in item["occurrences"]:
@@ -664,3 +675,118 @@ async def test_ordinary_agenda_regression_keeps_old_dispatch_behavior(env: Env) 
     # 普通议程没有 required_tools / cadence，不进入承诺履约判定。
     fact = await _list(env, now=DAY1_TRIGGER + timedelta(minutes=1))
     assert fact["items"] == []
+
+
+async def test_one_run_cannot_borrow_evidence_for_another_occurrence(env: Env) -> None:
+    """同一轮 / 同一批里若干触发共用一个 run 时，工具与产物只归它的根触发。
+
+    认领层把 `agent.agenda_due` 当独立唤醒，但运行层仍可能承载多个触发（批次根 +
+    成员）。`run_record.trigger_event_id` 只记根；另一条承诺实例没有自己的 run，
+    即使同一轮真调了同名工具、写了同种产物，也不能借来算完成。
+    """
+    await _online(env, at=DAY1 - timedelta(seconds=10))
+    first = await _create(env, now=DAY1, due_at=DAY1_TRIGGER)
+    second = await _create(env, now=DAY1, due_at=DAY1_TRIGGER)
+    first_id = first["commitment"]["commitment_id"]
+    second_id = second["commitment"]["commitment_id"]
+
+    assert await _dispatch(env, now=DAY1_TRIGGER) == 2
+    rows = await _agenda_rows(env.agent_id)
+    triggers = {
+        str(row["commitment_id"]): int(row["trigger_event_id"]) for row in rows
+    }
+    assert set(triggers) == {first_id, second_id}
+    assert triggers[first_id] != triggers[second_id]
+
+    run_id = await _run(
+        env,
+        trigger_event_id=triggers[first_id],
+        started_at=DAY1_TRIGGER + timedelta(minutes=1),
+        ended_at=DAY1_TRIGGER + timedelta(minutes=12),
+    )
+    await _tool_pair(
+        env,
+        run_id=run_id,
+        call_id="call-shared-turn",
+        name="mcp__ashare-arena__emotion_get",
+        at=DAY1_TRIGGER + timedelta(minutes=2),
+        as_of=DAY1_TRIGGER,
+    )
+    await _output(
+        env,
+        run_id=run_id,
+        slug="premarket-note-shared-turn",
+        created_at=DAY1_TRIGGER + timedelta(minutes=10),
+    )
+
+    fact = await _list(env, now=DAY1_TRIGGER + timedelta(minutes=20))
+    owner = _item(fact, commitment_id=first_id)
+    other = _item(fact, commitment_id=second_id)
+    assert owner["occurrences"][0]["status"] == FulfillmentStatus.FULFILLED.value
+    assert owner["occurrences"][0]["tool_call_ids"] == ["call-shared-turn"]
+    assert len(owner["occurrences"][0]["artifact_ids"]) == 1
+
+    borrowed = other["occurrences"][0]
+    assert borrowed["status"] != FulfillmentStatus.FULFILLED.value
+    assert borrowed["verified"] is False
+    assert borrowed["run_ids"] == []
+    assert borrowed["tool_call_ids"] == []
+    assert borrowed["artifact_ids"] == []
+
+
+async def test_expired_history_is_not_replayed_and_late_same_tool_does_not_count(
+    env: Env,
+) -> None:
+    """静默 / 停机跨过执行窗：只收尾不补投；事后同名工具与 agenda_done 都不算执行。"""
+    created = await _create(env, now=DAY1, due_at=DAY1_TRIGGER)
+    commitment_id = created["commitment"]["commitment_id"]
+    expired_at = DAY1_TRIGGER + timedelta(hours=2)
+
+    # 超过执行窗才扫到：不重放旧动作，也不补投事件。
+    assert await _dispatch(env, now=expired_at) == 0
+    rows = await _agenda_rows(env.agent_id)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "done"
+    assert rows[0]["trigger_event_id"] is None
+
+    # 之后另一个触发跑了同名工具、写了同种产物：没有持久化引用，不能归到这次承诺。
+    late_run = await _run(
+        env,
+        trigger_event_id=10_000_000 + int(rows[0]["id"]),
+        started_at=expired_at + timedelta(minutes=1),
+        ended_at=expired_at + timedelta(minutes=5),
+    )
+    await _tool_pair(
+        env,
+        run_id=late_run,
+        call_id="call-late-same-tool",
+        name="mcp__ashare-arena__emotion_get",
+        at=expired_at + timedelta(minutes=2),
+        as_of=expired_at,
+    )
+    await _output(
+        env,
+        run_id=late_run,
+        slug="premarket-note-late",
+        created_at=expired_at + timedelta(minutes=3),
+    )
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "update agenda_item set status = 'done', dispatched_at = :at "
+                "where id = :id"
+            ),
+            {"id": rows[0]["id"], "at": DAY1_TRIGGER},
+        )
+        await session.commit()
+
+    await _online(env, at=expired_at - timedelta(seconds=10))
+    fact = await _list(env, now=expired_at)
+    occurrence = _item(fact, commitment_id=commitment_id)["occurrences"][0]
+    assert occurrence["status"] == FulfillmentStatus.MISSED.value
+    assert occurrence["verified"] is False
+    assert occurrence["run_ids"] == []
+    assert occurrence["tool_call_ids"] == []
+    assert occurrence["artifact_ids"] == []
+    assert "agenda_done" in occurrence["claims"]
+    assert REASON_AGENDA_DONE_NOT_SUFFICIENT in occurrence["reasons"]
