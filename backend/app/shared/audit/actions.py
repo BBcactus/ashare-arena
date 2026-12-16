@@ -116,6 +116,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "note.write": "写笔记",
     "memory.write": "上传记忆文件快照",
     "memory.delete": "删除记忆文件快照",
+    "agent.memory.digest.retry": "手动重试会话摘要",
     "output.write": "写入 Agent 产出",
     "output.delete": "删除 Agent 产出",
     "plan.create": "新建交易计划",

@@ -34,6 +34,7 @@ from app.agent.domain.memory_files import (
     normalize_memory_path,
     sha256_of,
 )
+from app.agent.domain.session_digest import is_session_path
 from app.agent.listener.client import MemoryFileConflict
 from app.shared.kernel.errors import InvalidArgument
 
@@ -167,6 +168,9 @@ def scan_local_memory(agent_dir: Path) -> tuple[dict[str, str], list[str]]:
             if not full.is_file():
                 continue
             rel = full.relative_to(agent_dir).as_posix()
+            if is_session_path(rel):
+                # 摘要由服务端生成、只读下发；上传会把撤回前/失权前的旧副本写回。
+                continue
             if rel.endswith(MEMORY_SERVER_SUFFIX) or _has_hidden_segment(rel):
                 continue
             if _validated_memory_path(rel) is None:
@@ -240,7 +244,13 @@ def memory_index_from_files(
             f"**记忆索引**（`{MEMORY_ROOT_PATH}`{root_version} 的小节；全文用 Read 打开，别凭索引猜）："
         )
         lines.extend(_outline(root_content))
-    others = sorted(path for path in files if path.startswith(MEMORY_DIR_PREFIX))
+    # `memory/session/**` 是切会话摘要的派生材料，按设计不进默认唤醒索引（§8/§11）；
+    # 要用时显式 `memory_search(source="session")` 或直接 Read。
+    others = sorted(
+        path
+        for path in files
+        if path.startswith(MEMORY_DIR_PREFIX) and not path.startswith("memory/session/")
+    )
     if others:
         if not lines:
             lines.append("**记忆索引**（全文用 Read 打开，别凭索引猜）：")
@@ -329,11 +339,13 @@ async def sync_from_server(
         return result
     meta = load_meta(agent_dir)
     changed = False
+    seen: set[str] = set()
     for item in listing:
         path = _validated_memory_path(str(item.get("path") or ""))
         content = item.get("content")
         if path is None or not isinstance(content, str):
             continue
+        seen.add(path)
         try:
             version = int(item.get("version") or 0)
         except (TypeError, ValueError):
@@ -365,6 +377,16 @@ async def sync_from_server(
             meta["conflicts"].pop(path, None)
             result.synced.append(path)
             changed = True
+    # 服务端不再下发的摘要（撤回后正文已清、失权后整份被删）必须从本地删掉：
+    # 否则 agent 仍能读到旧副本，普通同步也不会再上传它。
+    for path in sorted(meta["files"]):
+        if path in seen or not is_session_path(path):
+            continue
+        if (agent_dir / path).is_file():
+            (agent_dir / path).unlink()
+        meta["files"].pop(path, None)
+        meta["conflicts"].pop(path, None)
+        changed = True
     if changed:
         save_meta(agent_dir, meta)
     return result
@@ -476,6 +498,9 @@ async def _propagate_deletions(
     dirty = False
     for path in sorted(meta["files"]):
         if path in present or _validated_memory_path(path) is None:
+            continue
+        if is_session_path(path):
+            # 摘要只随服务端下发/收回；本地缺失不代表要删服务端证据。
             continue
         if (agent_dir / path).exists():
             continue

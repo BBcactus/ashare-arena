@@ -603,14 +603,21 @@ class SetRoomReplyMode:
 
 
 class DissolveRoom:
-    """解散 = 软删（`archived_at`），历史消息保留可审计。"""
+    """解散 = 软删（`archived_at`），历史消息保留可审计；成员摘要同步清理。"""
 
-    def __init__(self, repo: RoomRepositoryPort) -> None:
+    def __init__(self, repo: RoomRepositoryPort, digests=None) -> None:
         self.repo = repo
+        self.digests = digests
 
     async def execute(self, *, room_id: int, owner_user_id: UUID) -> dict:
-        await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
-        await self.repo.update_room(room_id=room_id, archived_at=datetime.now(UTC))
+        room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
+        now = datetime.now(UTC)
+        await self.repo.update_room(room_id=room_id, archived_at=now)
+        if self.digests is not None:
+            for agent_id in room.agent_ids:
+                await self.digests.revoke_line(
+                    agent_id=agent_id, line=f"room:{room_id}", now=now
+                )
         return {"room_id": room_id, "archived": True}
 
 
@@ -638,10 +645,14 @@ class AddRoomMembers:
 
 
 class RemoveRoomMembers:
-    """移除成员：只影响之后的唤醒，历史消息与引用不受影响。"""
+    """移除成员：只影响之后的唤醒，历史消息与引用不受影响。
 
-    def __init__(self, repo: RoomRepositoryPort) -> None:
+    摘要例外：摘要来自房间原话，成员失去房间访问后必须同步失去这份派生材料。
+    """
+
+    def __init__(self, repo: RoomRepositoryPort, digests=None) -> None:
         self.repo = repo
+        self.digests = digests
 
     async def execute(
         self,
@@ -658,6 +669,12 @@ class RemoveRoomMembers:
         if len(room.agent_ids) - len(drop) < 1:
             raise InvalidArgument("房间至少要留一个 agent")
         await self.repo.remove_members(room_id=room_id, agent_ids=drop)
+        if self.digests is not None:
+            now = datetime.now(UTC)
+            for agent_id in drop:
+                await self.digests.revoke_line(
+                    agent_id=agent_id, line=f"room:{room_id}", now=now
+                )
         room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
         return _room_fact(room, agent_names)
 
@@ -1058,8 +1075,10 @@ class RecallRoomMessage:
     - 越权与不存在同一个答案（404 `room.message_not_found`），不拿 id 探别人房间。
     """
 
-    def __init__(self, repo: RoomRepositoryPort) -> None:
+    def __init__(self, repo: RoomRepositoryPort, digests=None) -> None:
         self.repo = repo
+        # 可选：摘要仓储。群消息撤回后重写所有成员在该房间线上的摘要。
+        self.digests = digests
 
     async def execute(
         self,
@@ -1084,6 +1103,10 @@ class RecallRoomMessage:
         await self.repo.recall_message(
             room_id=room_id, message_id=message_id, at=moment, recalled_by=actor.audit_label
         )
+        if self.digests is not None:
+            await self.digests.redact_room_message(
+                room_id=room_id, seq=message_id, now=moment
+            )
         return {"message_id": message_id, "recalled_at": to_beijing_iso(moment)}
 
 

@@ -653,3 +653,89 @@ class ScreenRequest(Base):
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
     )
     expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+
+
+class AgentSessionDigest(Base):
+    """每条会话线一行的摘要水位与任务状态（`docs/design/agent-proactive-memory.md` §8）。
+
+    这是**任务状态**，不是记忆表：摘要正文仍写 `agent_memory_file`（`memory/session/**`），
+    这里只记「摘要到哪了、下一次该从哪开始、上次为什么失败」。一条线 = 私聊（`line=''`）
+    或一个群房间（`line='room:<id>'`）；群聊按房间分线，水不共享。
+
+    - `last_seq`：已成功摘要到哪条 seq（水位）；`pending_to_seq`：已登记但未完成的区间上界。
+    - `state`：`pending` / `running` / `failed` / `idle`；`lease_until` 防两个 worker 重复跑。
+    - 失败不丢水位：`attempts` / `next_attempt_at` / `last_error` 供 Admin 展示与重试。
+    """
+
+    __tablename__ = "agent_session_digest"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "line", name="uq_agent_session_digest_agent_line"),
+        Index("ix_agent_session_digest_due", "state", "next_attempt_at"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    #: 空串 = 私聊主线；`room:<id>` = 某个群聊。
+    line: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    room_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    visibility: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'private'")
+    )
+    last_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    pending_to_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    state: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'idle'")
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    last_digest_path: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    last_digest_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    last_dedupe_key: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    failure_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    superseded_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentSessionDigestItem(Base):
+    """一份已落库的会话摘要（一个消息区间一行），对应 `memory/session/<file>.md`。
+
+    单独建表只是为了查得动（按线/区间/状态），正文与主题快照同一份：摘要文件也写进
+    `agent_memory_file`，owner 侧文件视图与版本语义与其它记忆一致。`dedupe_key` 唯一，
+    保证同一区间重投/重启只产生一条；新摘要覆盖时旧行标 `superseded` 而不是删除。
+    """
+
+    __tablename__ = "agent_session_digest_item"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_agent_session_digest_item_dedupe"),
+        Index("ix_agent_session_digest_item_line", "agent_id", "line", desc("end_seq")),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    line: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    room_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    visibility: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'private'")
+    )
+    start_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    path: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 摘要正文（与 `agent_memory_file` 同步写；这里留一份便于按区间直接查）。
+    content: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'active'")
+    )
+    generator: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'structural'")
+    )
+    dedupe_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )

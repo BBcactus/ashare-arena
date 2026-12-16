@@ -5,6 +5,7 @@ import { toast } from "sonner";
 
 import { AcpSessionPicker } from "@/components/chat/acp-session-picker";
 import { AgentChat, AgentChatSkeleton } from "@/components/chat/agent-chat";
+import { ChatRecallSheet } from "@/components/chat/chat-recall-sheet";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { INITIAL_PAGE_SIZE } from "@/lib/chat-history";
 import { InputBar } from "@/components/chat/input-bar";
@@ -19,6 +20,7 @@ import {
   useUploadChatAttachment,
 } from "@/lib/agent-queries";
 import type { UploadedAttachment } from "@/lib/room-types";
+import { fetchAgentSessionSearch } from "@/lib/user-auth";
 import { useMarkDmRead } from "@/lib/user-queries";
 
 export interface DmViewProps {
@@ -146,6 +148,10 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
             </div>
           )}
         </div>
+        <ChatRecallSheet
+          title="找原话"
+          load={(q) => fetchAgentSessionSearch(agentId, { q })}
+        />
       </div>
 
       <div

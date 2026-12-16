@@ -421,8 +421,10 @@ class RecallDirectMessage:
     - 窗口固定 2 分钟（`RECALL_WINDOW_SECONDS`），超窗口 400 `chat.recall_expired`。
     """
 
-    def __init__(self, repo: AgentRepositoryPort) -> None:
+    def __init__(self, repo: AgentRepositoryPort, digests=None) -> None:
         self.repo = repo
+        # 可选：摘要仓储。撤回后要重写已生成的摘要，不能只在生成时过滤。
+        self.digests = digests
 
     async def execute(
         self,
@@ -448,4 +450,8 @@ class RecallDirectMessage:
         await self.repo.recall_chat_message(
             message_id=message_id, at=moment, recalled_by=actor.audit_label
         )
+        if self.digests is not None:
+            await self.digests.redact_private_message(
+                agent_id=message.agent_id, seq=message_id, now=moment
+            )
         return {"message_id": message_id, "recalled_at": to_beijing_iso(moment)}

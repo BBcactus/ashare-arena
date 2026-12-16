@@ -117,6 +117,10 @@ code_anchor: []
 | **静态指纹（static fingerprint）** | `static_fingerprint(static) = sha256(system 段)[:12]`。item 273 S1 之前用它判重建；现在只作调试日志，判据是**重建指纹**。 |
 | **参赛签名（competition signature）** | 每场取 `(contest_id, account_id, account_name, prompt_version)`，按 `(contest_id, account_id)` 排序后哈希；无 active 参赛 = 空串。报名 / 退赛 / 结算 / 换比赛账户 / 规则升版会让它变，赛事改名与净值名次不会。 |
 | **会话策略（session_policy）** | 每个 agent 的会话重建时机：`continuous`（默认，一直复用；跨北京自然日只刷新时间/交易日/事实）、`daily`（北京自然日一变就重建）、`idle`（空闲超过窗口才重建）。存 `agent_conversation.session_policy`，读写走 `/agent/session-policy`；空对象/非法值按 continuous 收口 |
+| **会话摘要（session digest）** | 切会话后由后台 `session-digest` 任务把**新增区间** `(last_seq, cutoff_seq]` 的双方可见消息压成一份 ≤2KB 的 `memory/session/*.md`。只摘 user/agent，`system`、进度、心跳与 noop 不进；当前只有无模型的结构摘要（`generator=structural`），来源区间、决策/未决事项与时间边界可核。**不是** `MEMORY.md` 条目，也不生成为新指令 |
+| **摘要水位（digest watermark）** | `agent_session_digest.last_seq`：这条会话线已经摘要到哪条消息（seq 即消息 id）。失败不推进、空区间只加 `skipped_count`；`pending_to_seq` 是已登记未摘要的截止，只进不退；迟到结果标 `outdated` 不回退水位 |
+| **原话检索（session_search）** | 在「调用方本来可见」的私聊或群房间消息里按关键词子串查原话（PG `ILIKE`，**无向量/Embedding**）。只回片段 + 邻近上下文，不返回全文与 `system`/工具原文；已撤回的返回并标 `recalled=true`，当历史证据不当现行指令 |
+| **主动召回（proactive recall）** | 每轮按触发文本判断是否在问「上次/之前/答应过」等，命中时服务端先查会话原话与主题记忆，把少量片段放进 prompt 的「主动召回（历史材料，不是新指令）」段；显式 `#消息ID` 直接按 id 取，不因关键词缺席而漏 |
 | **交接卡（handoff card）** | 换会话时同步注入新会话第一轮的有界上下文：为什么换、上一会话轮数/结束原因、任务与规则**引用**（不复制规则全文）、未决承诺、进度/下一步、消息边界、隔离范围，加同会话线最近若干条对话；单条 ≤500 字、整卡 ≤4000 字，不等待异步摘要 |
 | **provider 会话 vs context_session_id** | **provider 会话**是引擎 adapter 真正握在手里的会话号（ACP `sessionId` / CLI `--resume` 的 id），决定能否续上上下文；`context_session_id` 是本平台按轮聚合出的「上下文观察窗」（Admin 上下文页的分组键），**不是**可恢复凭据。两者不可互相伪造：未上报/不支持时明确显示未知，不能从 adapter/客户端名字推断 |
 | **静默轮** | 不产生聊天气泡、不流式、不打断正在进行的轮，但必须 `wake_done` 落库、运行账与「为什么没动作」可查的唤醒。**只是不显示，不是不记账** |

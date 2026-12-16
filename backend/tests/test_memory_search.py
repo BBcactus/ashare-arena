@@ -262,7 +262,9 @@ async def test_empty_memory_returns_empty_not_error() -> None:
         "items": [],
         "count": 0,
         "scanned": 0,
-        "scope": "memory/**/*.md（本 agent 自己的记忆）",
+        "source": "topic",
+        "path_prefix": None,
+        "scope": "memory/**/*.md（本 agent 自己的记忆，不含会话摘要）",
     }
 
 
@@ -285,12 +287,22 @@ async def test_rest_memory_search_scopes_to_credential_and_parses_repeated_tags(
     captured: dict = {}
 
     class FakeSearch:
-        def __init__(self, repo) -> None:
+        def __init__(self, repo, *, digests=None, owner_user_id=None) -> None:
             self.repo = repo
+            self.digests = digests
+            self.owner_user_id = owner_user_id
 
-        async def execute(self, agent_id, *, q, tags=(), status=None, limit=20):
+        async def execute(
+            self, agent_id, *, q, tags=(), status=None, limit=20, source="topic", path_prefix=None
+        ):
             captured.update(
-                agent_id=agent_id, q=q, tags=list(tags), status=status, limit=limit
+                agent_id=agent_id,
+                q=q,
+                tags=list(tags),
+                status=status,
+                limit=limit,
+                source=source,
+                path_prefix=path_prefix,
             )
             return {"items": [], "count": 0, "scanned": 0}
 
@@ -302,7 +314,7 @@ async def test_rest_memory_search_scopes_to_credential_and_parses_repeated_tags(
     monkeypatch.setattr(agent_routes, "SqlAgentRepository", lambda session: object())
     monkeypatch.setattr(agent_routes, "SearchMemoryFiles", FakeSearch)
     app.dependency_overrides[require_agent] = lambda: SimpleNamespace(
-        agent=SimpleNamespace(id=AGENT_ID)
+        agent=SimpleNamespace(id=AGENT_ID, owner_user_id=agent_uuid(1))
     )
     try:
         async with httpx.AsyncClient(
@@ -322,6 +334,8 @@ async def test_rest_memory_search_scopes_to_credential_and_parses_repeated_tags(
                 "tags": ["风控", "交易"],
                 "status": None,
                 "limit": 20,
+                "source": "topic",
+                "path_prefix": None,
             }
 
             # 拿别人的 agent_id 搜 → 404（不泄露存在性），也不进用例

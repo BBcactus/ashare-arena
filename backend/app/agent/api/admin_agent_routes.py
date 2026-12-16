@@ -1277,7 +1277,7 @@ async def admin_agent_memory(
 async def admin_agent_memory_graph(
     admin: _AdminDep,
     agent_id: UUID,
-    status: Literal["active", "archived", "outdated"] | None = Query(
+    status: Literal["active", "archived", "outdated", "superseded"] | None = Query(
         None, description="按状态过滤；缺省全部"
     ),
 ):

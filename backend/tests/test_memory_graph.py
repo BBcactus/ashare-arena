@@ -223,6 +223,25 @@ async def test_scope_only_counts_topic_files() -> None:
     assert fact["index_path"] == "MEMORY.md"
 
 
+async def test_session_digests_are_not_in_default_graph() -> None:
+    """摘要只做显式检索，默认图谱不把 `memory/session/` 当主题记忆节点。"""
+    repo = FakeRepo(
+        {
+            "memory/topic.md": _file(
+                "memory/topic.md", "---\ntags: [主题]\n---\n# 主题记忆\n"
+            ),
+            "memory/session/main-0001-0009.md": _file(
+                "memory/session/main-0001-0009.md",
+                "---\ntags: [会话摘要]\nstatus: active\n---\n# 会话摘要\n",
+            ),
+        }
+    )
+    fact = await GetMemoryGraph(repo).execute(AGENT_ID)
+    assert fact["scanned"] == 1
+    assert [node["slug"] for node in fact["nodes"]] == ["topic"]
+    assert [tag["tag"] for tag in fact["tags"]] == ["主题"]
+
+
 async def test_empty_memory_returns_empty_graph() -> None:
     fact = await GetMemoryGraph(FakeRepo({})).execute(AGENT_ID)
     assert fact["nodes"] == []

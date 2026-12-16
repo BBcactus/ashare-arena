@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import logging
+import re
 from dataclasses import replace
 from typing import Any
 from uuid import uuid4
@@ -11,13 +13,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.agent.application.chat import ListMessages
+from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.prompt_report import ReportPrompt
+from app.agent.application.session_digest import EnqueueSessionDigest
+from app.agent.application.session_settings import NEW_SESSION_REASON
 from app.agent.domain.models import AgendaStatus
+from app.agent.domain.session_recall import (
+    RecallMessage,
+    has_message_reference,
+    needs_recall,
+    recall_terms,
+    render_recall_block,
+)
 from app.agent.domain.tool_capabilities import tool_item
 from app.agent.infrastructure.models import RunPrompt
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
-from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
+from app.agent.infrastructure.sql_repository import (
+    SqlAgentRepository,
+    SqlConversationRepository,
+)
 from app.agent.listener.acp.session_reuse import (
     SessionRecord,
     build_handoff_summary,
@@ -55,6 +71,9 @@ from app.shared.kernel.errors import Conflict, Forbidden, NotFound
 from app.shared.kernel.prompt_key import competition_signature
 from app.shared.kernel.result import jsonable
 from app.shared.kernel.time import now_cn
+
+logger = logging.getLogger(__name__)
+
 
 
 async def locked_prompt_run(
@@ -310,8 +329,28 @@ async def issue_prompt(
             rebuild_key=str(previous.get("rebuild_key") or candidate_key),
             owner_scope=str(previous.get("owner_scope") or ""),
         )
+    # 换会话标记：`/new` 会清空记录，listener 恢复失败/策略重建则在换完后才上报；
+    # 两条路都要让「切换后的下一轮」登记一次摘要。标记由服务端落库、这里只消费一次，
+    # 且必须匹配当前会话线（默认线标记不能被群聊轮吃掉）。普通续用没有标记，不会反复登记。
+    switch_note = ""
+    if not rotation_reason:
+        conversations = SqlConversationRepository(session)
+        settings = await conversations.get_session_settings(agent_id=agent.id)
+        last_switch = settings.get("last_switch")
+        if isinstance(last_switch, dict):
+            marker_line = str(last_switch.get("line") or "")
+            marker_reason = str(last_switch.get("reason") or "")
+            if marker_line == line and marker_reason:
+                switch_note = marker_reason
+                await conversations.set_session_last_switch(agent_id=agent.id, info=None)
+    digest_reason = switch_note
     rotate_reason = ""
-    if rotation_reason or not decision_record:
+    if switch_note == NEW_SESSION_REASON:
+        # `/new` 的记录已被清空，给本轮一个可审计的原因；listener 没有旧记录可接，
+        # 本来就会新开。其它「已经换过」的标记只用于登记摘要，不能再让 listener 换一次。
+        decision_reason = switch_note
+        rotation_reason = switch_note
+    elif rotation_reason or not decision_record:
         decision_reason = rotation_reason
         if not decision_record and not policy.reuse_enabled:
             decision_reason = "会话复用已关闭（agent 设置或 ARENA_ACP_REUSE=0）"
@@ -375,7 +414,64 @@ async def issue_prompt(
         memory = memory_index_from_files(
             {f.path: f.content for f in files}, notices=memory_notices, versions=versions
         )
-    common = {"owner_notes": owner_notes, "event_delta": delta, "memory_index": memory}
+    # 切会话时**只登记**摘要区间，不等生成：cutoff 用该线最新可见消息（后台唤醒可能没有
+    # message_id，交接卡边界才用它）。真正的摘要在调度器里低优先跑，失败不阻塞交接。
+    if memory_enabled and (digest_reason or decision_reason):
+        # 摘要登记是派生材料的「待办」，失败只记日志：交接卡和本轮 prompt 必须照发。
+        try:
+            digest_repo = SqlSessionDigestRepository(session)
+            cutoff = await digest_repo.latest_seq(agent_id=agent.id, line=line)
+            if cutoff:
+                await EnqueueSessionDigest(digest_repo).execute(
+                    agent_id=agent.id,
+                    line=line,
+                    room_id=int(room.room_id) if room is not None else None,
+                    visibility="room" if room is not None else "private",
+                    cutoff_seq=cutoff,
+                    now=now,
+                )
+        except Exception:
+            logger.warning(
+                "session digest enqueue failed agent=%s: %s",
+                agent.id,
+                line or "main",
+                exc_info=True,
+            )
+    # 用户在问过去（「上次你答应我什么」/显式引用消息 id）时主动召回双方原话；
+    # 与交接卡独立——交接是「上一轮的必要上下文」，召回是「按需追问历史」。
+    recall = ""
+    if memory_enabled:
+        # 召回是可选增强：查询失败退回「没有召回」，不能把整轮唤醒卡死。
+        try:
+            trigger = event_payload.get("message_id")
+            exclude_seq = (
+                int(trigger)
+                if isinstance(trigger, int)
+                else int(trigger)
+                if isinstance(trigger, str) and trigger.isdigit()
+                else None
+            )
+            recall = await _recall_section(
+                session,
+                agent_id=agent.id,
+                owner_user_id=agent.owner_user_id,
+                line=line,
+                text=_trigger_text(event_payload),
+                exclude_seq=exclude_seq,
+            )
+        except Exception:
+            logger.warning(
+                "session recall failed agent=%s: %s",
+                agent.id,
+                line or "main",
+                exc_info=True,
+            )
+    common = {
+        "owner_notes": owner_notes,
+        "event_delta": delta,
+        "memory_index": memory,
+        "recall": recall,
+    }
     full = split_prompt(ctx, handoff=handoff, **common)
     resume = split_sections(
         build_resume_sections(
@@ -428,6 +524,105 @@ async def issue_prompt(
         )
     run.prompt_snapshot = snapshot
     return snapshot
+
+
+def _trigger_text(payload: dict) -> str:
+    """本轮唤醒的触发文本：群聊 `content`，私聊可能是合并后的 `directives`。"""
+    content = payload.get("content")
+    if isinstance(content, str) and content.strip():
+        return content
+    directives = payload.get("directives")
+    if isinstance(directives, list):
+        parts: list[str] = []
+        for item in directives:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("content"), str):
+                parts.append(item["content"])
+        return "\n".join(part for part in parts if part.strip())
+    return ""
+
+
+async def _recall_section(
+    session: AsyncSession,
+    *,
+    agent_id: Any,
+    owner_user_id: Any,
+    line: str,
+    text: str,
+    exclude_seq: int | None = None,
+) -> str:
+    """问过去时取双方可见原话 + 相关记忆片段；结果有界，且明确标成历史材料。
+
+    `exclude_seq` 是本轮触发消息：它已经在 event_delta 里，不能再当「历史」重复一遍。
+    """
+    if not text.strip():
+        return ""
+    reference = has_message_reference(text)
+    if not needs_recall(text, has_reference=reference):
+        return ""
+    repo = SqlSessionDigestRepository(session)
+    terms = recall_terms(text)
+    collected: dict[int, Any] = {}
+    if reference:
+        # 显式引用消息 id：直接按 id 取，不靠关键词。私聊与房间各查各的表，
+        # 房间还要 owner+成员双校验，不能拿别的群的消息 id 来试。
+        room_id = int(line.split(":", 1)[1]) if line.startswith("room:") else None
+        for number in re.findall(r"\d{1,9}", text):
+            hit = (
+                await repo.find_room_message(
+                    agent_id=agent_id,
+                    owner_user_id=owner_user_id,
+                    room_id=room_id,
+                    message_id=int(number),
+                )
+                if room_id is not None
+                else await repo.find_private_message(
+                    agent_id=agent_id, message_id=int(number)
+                )
+            )
+            if hit is not None and hit.seq != exclude_seq:
+                collected.setdefault(hit.seq, hit)
+    for term in terms[:4]:
+        rows = await repo.search_messages(
+            agent_id=agent_id, query=term, line=line, limit=4
+        )
+        for row in rows:
+            if row.seq != exclude_seq:
+                collected.setdefault(row.seq, row)
+    if not collected:
+        # 抽不出词也别空手：「上次你答应我什么」这种问句用该线最近原话兜底。
+        for row in await repo.recent_messages(agent_id=agent_id, line=line, limit=6):
+            if row.seq != exclude_seq:
+                collected.setdefault(row.seq, row)
+    ordered = sorted(
+        collected.values(), key=lambda row: (row.created_at, row.seq), reverse=True
+    )[:8]
+    memory_hits: list[tuple[str, str]] = []
+    if terms:
+        result = await SearchMemoryFiles(
+            SqlAgentRepository(session),
+            digests=repo,
+            owner_user_id=owner_user_id,
+        ).execute(agent_id, q=terms[0], limit=3)
+        memory_hits = [
+            (item["path"], item["snippet"]) for item in result.get("items", [])
+        ]
+    return render_recall_block(
+        messages=[
+            RecallMessage(
+                seq=row.seq,
+                role=row.role,
+                content=row.content,
+                created_at=row.created_at,
+                recalled=row.recalled,
+            )
+            for row in ordered
+        ],
+        memory_hits=memory_hits,
+        terms=terms,
+        line=line,
+    )
 
 
 async def record_delivery(

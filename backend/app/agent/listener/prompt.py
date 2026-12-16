@@ -39,6 +39,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.agent.domain.session_recall import RECALL_TITLE
 from app.agent.listener.config_snapshot import CURRENT_CONFIG_TITLE, current_config_text
 from app.agent.listener.handoff import HANDOFF_TITLE
 from app.agent.listener.market_bulletin import batch_lines, market_lines
@@ -287,6 +288,7 @@ DYNAMIC_SECTION_KEYS: tuple[str, ...] = (
     "situation",
     "current_config",
     "memory",
+    "recall",
     "market_stream",
     "event_delta",
     "config_delta",
@@ -524,6 +526,7 @@ SECTION_SOURCES: dict[str, str] = {
     "playbook": "listener 内置事件打法模板（角色可覆盖）",
     "owner.notes": "owner 维护的持久指令",
     "session.handoff": "上一会话的交接摘要（轮换轮才有）",
+    "session.recall": "按需召回的双方原话与相关记忆片段（问过去时才有）",
 }
 
 
@@ -2932,6 +2935,7 @@ def build_resume_sections(
     owner_notes: str = "",
     event_delta: EventDelta | None = None,
     memory_index: str = "",
+    recall: str = "",
     last_notes_hash: str = "",
 ) -> list[PromptSection]:
     """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
@@ -3066,6 +3070,17 @@ def build_resume_sections(
             sections.append(
                 PromptSection(key=key, title=title, source="event.payload", text=text)
             )
+    # 主动召回（问过去时才有）：续用轮同样要补——上一轮会话里没有这段，而它只在这类
+    # 唤醒出现；内容是历史材料，不是新指令。
+    if recall.strip():
+        sections.append(
+            PromptSection(
+                key="recall",
+                title=RECALL_TITLE,
+                source="session.recall",
+                text=recall.strip(),
+            )
+        )
     notes_unchanged = (
         bool(owner_notes.strip())
         and bool(ctx.notes_hash)
@@ -3089,6 +3104,7 @@ def build_resume_prompt(
     owner_notes: str = "",
     event_delta: EventDelta | None = None,
     memory_index: str = "",
+    recall: str = "",
     last_notes_hash: str = "",
 ) -> str:
     """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
@@ -3098,6 +3114,7 @@ def build_resume_prompt(
             owner_notes=owner_notes,
             event_delta=event_delta,
             memory_index=memory_index,
+            recall=recall,
             last_notes_hash=last_notes_hash,
         )
     )
@@ -3156,6 +3173,7 @@ def build_prompt_sections(
     owner_notes: str = "",
     event_delta: EventDelta | None = None,
     memory_index: str = "",
+    recall: str = "",
 ) -> list[PromptSection]:
     """拼出一次唤醒的完整 prompt 分段（system 12 段 + 动态段）。
 
@@ -3313,6 +3331,17 @@ def build_prompt_sections(
             )
         )
     sections.append(_session_memory(ctx, memory_index))
+    # 主动召回（设计 §7）：用户问「上次答应我什么」时，把双方可见原话按需带一段。
+    # 只有真的召回出东西才出现；历史材料，不是新指令，也不进静态段。
+    if recall.strip():
+        sections.append(
+            PromptSection(
+                key="recall",
+                title=RECALL_TITLE,
+                source="session.recall",
+                text=recall.strip(),
+            )
+        )
     # 增量段（item 273-S3）：`event_delta`（自上次唤醒新增了什么）与 `market_stream`
     # （自上次唤醒以来的行情流条目）跟在同一处——先给现状再给变化。两段都是 user_prompt
     # 通道的动态段（**不能**进 STATIC_SECTION_KEYS，否则每轮都破前缀缓存）；没有内容时
@@ -3363,6 +3392,7 @@ def build_prompt(
     owner_notes: str = "",
     event_delta: EventDelta | None = None,
     memory_index: str = "",
+    recall: str = "",
 ) -> str:
     """拼出一次唤醒的完整 prompt 字符串（薄壳，内容由 `build_prompt_sections` 决定）。"""
     return render(
@@ -3371,6 +3401,7 @@ def build_prompt(
             owner_notes=owner_notes,
             event_delta=event_delta,
             memory_index=memory_index,
+            recall=recall,
         )
     )
 
@@ -3430,6 +3461,7 @@ def split_prompt(
     event_delta: EventDelta | None = None,
     handoff: str = "",
     memory_index: str = "",
+    recall: str = "",
 ) -> PromptSplit:
     """拼出一次唤醒的两层 prompt（item 227）。
 
@@ -3442,6 +3474,7 @@ def split_prompt(
             owner_notes=owner_notes,
             event_delta=event_delta,
             memory_index=memory_index,
+            recall=recall,
         )
     )
     full = render(sections)

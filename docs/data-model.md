@@ -1427,7 +1427,7 @@ PRIMARY KEY (agent_id, playbook_id)   -- 同时挡住重复绑定
 > 没历史 → 硬删，行消失、私有 `role`/`playbook`/`trade_rule`（`agent_id` 非空）一起清、运行时行清空。
 > 两条路都不碰 `audit_log` / `event`（append-only 是审计底线）。
 > **P2-5 清单补齐（2026-12-16）**：全库 `*agent_id*` 列扫描后把此前漏登记的表补进清单：
-> `HISTORY_TABLES` += `run_prompt` / `agent_memory_file` / `agent_output` / `agent_task`
+> `HISTORY_TABLES` += `run_prompt` / `agent_memory_file` / `agent_session_digest` / `agent_session_digest_item` / `agent_output` / `agent_task`
 > （`from_agent_id` / `to_agent_id` 双向归属）/ `agent_config_request` / `oms_order_trigger` /
 > `oms_order_reject` / `leaderboard_snapshot` / `screen_request`；`OWNED_TABLES` += `trade_rule`；
 > `RUNTIME_TABLES` += `news_batch_event` / `chat_dm_read`。`DeleteAgent` 的运行时清理与
@@ -1865,6 +1865,52 @@ updated_at      timestamptz default now()
 检查 version >= 1；size >= 0
 ```
 > **为什么要有这张表，而不用现有的四张表**：agent 用 Read/Write/Grep 直接改文件最顺手，也天然带上下文；服务端只做跨机器、跨 workdir 的快照与审计。`desk` / `note` / `plan` / `agenda_item` 仍是**结构化**记忆，职责不变，这张表**不替代也不镜像**它们。冲突口径是 owner 定的「保留两份」：上传带 `base_version`，对不上 409，listener 把服务端正文另存成本地 `MEMORY.server.md`，本地版本原样保留，谁也不自动覆盖（见 `docs/agent-memory.md` §7）。口径细节：`docs/agent-memory.md` §3。
+
+### agent_session_digest（每条会话线的摘要水位，主动记忆第二片）
+```
+agent_session_digest     -- 一条会话线一行：摘要做到哪、失败几次、下次什么时候重试
+id                bigint PK
+agent_id          uuid      -- 归属 agent
+line              text default ''   -- 会话线：私聊 ''；群聊 'room:<room_id>'
+room_id           bigint NULL
+visibility        text default 'private'  -- private | room
+last_seq          bigint default 0  -- 已摘要到哪条消息（seq = chat_message.id / chat_room_message.id）
+pending_to_seq    bigint NULL       -- 已登记但还没摘要到的截止 seq（只进不退）
+state             text default 'idle'   -- idle | pending | running | failed
+attempts          integer default 0 -- 连续失败次数（成功后清零）
+next_attempt_at   timestamptz NULL  -- 退避到期时间
+lease_until       timestamptz NULL  -- worker 租约（防同一条线双跑）
+last_error        text NULL         -- 最近一次失败原因（有界）
+last_digest_path  text NULL         -- 最近成功写入的 memory/session/ 文件
+last_digest_at    timestamptz NULL
+skipped_count     integer default 0 -- 空区间跳过次数（无新消息不写文件）
+failure_count     integer default 0 -- 累计失败次数
+superseded_count  integer default 0 -- 被更新的摘要替代的旧文件数
+updated_at        timestamptz default now()
+唯一 (agent_id, line)
+索引 (state, next_attempt_at)
+```
+> 水位表只记「做到哪」，摘要正文仍写 `agent_memory_file`（路径 `memory/session/*.md`），不新增记忆表。区间口径 `(last_seq, pending_to_seq]`，cutoff 在登记时冻结；空区间只加 `skipped_count` 不写文件；失败保留水位与 `pending_to_seq`，按指数退避重试；旧任务迟到的结果写 `outdated`，不回退水位。
+
+### agent_session_digest_item（摘要条目索引与幂等键）
+```
+agent_session_digest_item  -- 每次成功摘要一行（幂等键唯一）
+id              bigint PK
+agent_id        uuid
+line            text default ''
+room_id         bigint NULL
+start_seq       bigint      -- 区间左开：start_seq 是上一条已摘要 seq
+end_seq         bigint      -- 区间右闭
+dedupe_key      text        -- session_digest:{agent_id}:{line}:{start_seq}:{end_seq}
+path            text        -- memory/session/**.md
+content         text        -- 摘要正文（≤2KB，与 agent_memory_file 同内容）
+status          text default 'active'  -- active | superseded | outdated
+generator       text default 'structural'  -- 当前只有无模型的结构摘要
+created_at      timestamptz default now()
+唯一 (dedupe_key)
+索引 (agent_id, line, end_seq DESC)
+```
+> 重投/重启用 `dedupe_key` 去重；同一线更新区间成功后，把旧的 `active` 摘要标 `superseded`（`agent_memory_file` 里旧文件同步归档），迟到的结果标 `outdated` 且不覆盖新水位。
 
 ### agent_output（agent 产出的服务端索引 + 正文快照，item 243 S5）
 ```

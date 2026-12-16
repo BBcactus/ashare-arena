@@ -134,6 +134,9 @@ EXPECTED_TABLES = {
     "agent_memory_file",
     # agent 产出的服务端索引 + 正文快照（item 243 S5）
     "agent_output",
+    # 会话摘要水位与条目（主动记忆第二片）
+    "agent_session_digest",
+    "agent_session_digest_item",
     # 群聊房间：房间/成员/消息，消息时间即 created_at（无 ingested_at）
     "chat_room",
     "chat_room_member",
@@ -228,6 +231,9 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "agent_memory_file",
     # 产出的 as_of 由 agent 报（内容对应的市场时点），不来自采集器
     "agent_output",
+    # 摘要水位/条目按写入时刻记时间，无外部采集口径
+    "agent_session_digest",
+    "agent_session_digest_item",
     "watch_item",
     # 群聊房间同属 agent 领域，消息用 created_at
     "chat_room",
