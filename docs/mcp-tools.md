@@ -410,14 +410,14 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 44 | `plan_list` | status?, limit=50 | 我的计划列表；status 省略=全部，limit 1–200 |
 | 45 | `note_list` | subject?, limit=50 | 我的笔记（append-only，时间倒序）；limit 1–200 |
 | 46 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不返回 done/dropped，给 status 时精确筛（忽略 include_closed） |
-| 47 | `memory_search` | q, tags?, status?, limit=20, source=topic, path_prefix? | 检索**自己**的 `memory/**/*.md`：q 子串匹配标题/description/正文（不区分大小写）；tags 多标签 AND；status 默认 active（`archived`/`outdated` 是旧结论，回看旧账才显式传）；只读、不返回全文（snippet 是命中点上下文，全文自己 Read `path`）。`source=topic`（默认）只看主题记忆，**不含会话摘要**；`session` 只看 `memory/session/`；`all` 两者都看。`path_prefix` 可再收窄到某个目录 |
+| 47 | `memory_search` | q, tags?, status?, limit=20, source=topic, path_prefix? | 检索**自己**的 `memory/**/*.md`：q 子串匹配标题/description/正文（不区分大小写）；tags 多标签 AND；status 默认 active（`archived`/`outdated`/`superseded` 是旧结论，回看旧账才显式传；`superseded` 只出现在会话摘要）；只读、不返回全文（snippet 是命中点上下文，全文自己 Read `path`）。`source=topic`（默认）只看主题记忆，**不含会话摘要**；`session` 只看 `memory/session/`；`all` 两者都看。`path_prefix` 可再收窄到某个目录 |
 | 99 | `session_search` | q, scope=private, room_id?, since?, until?, role?, limit=20, offset=0, context=1 | 在**自己本来可见**的对话里按原话检索：`scope=private` 查与 owner 的私聊，`scope=room` 查指定群房间（必须是该房间成员，否则 404）。返回 `message_id`/`role`/`created_at`/`snippet`/`line`/`conversation_id`/`room_id`/`recalled`/`context_count` + 邻近上下文片段；**只给片段不给全文**，`system`、进度与内部工具原文不在检索范围。已撤回的标 `recalled=true`，属历史证据，不能当现行指令。关键词是 PG 子串匹配（中文可用），**无向量/Embedding** |
 | 48 | `memory_file_delete` | path | 删除**自己**的一份记忆文件服务端快照（幂等）：`deleted=false` 表示服务端本来就没有，仍算成功、不要重试；只删快照不碰本地文件，归档到 `memory/archive/` 后调它，下次唤醒才不会把原文补回来 |
 
 参数边界：
 - `watch_create.code`：6 位个股 / 指数短键 / `market`；其它 400 不落库，非个股 `conditions` 必填。
 - 自省类工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
-- `memory_search` 只搜 `memory/**/*.md` 主题记忆（不含 `MEMORY.md` 索引、`AGENTS.md` / `SOUL.md` 工作区约定、`*.server.md` 冲突副本）；status 缺省 `active`，传 `archived` / `outdated` 才回看旧结论；空 `items` 表示没记过这件事，不是接口错误。关键词匹配是**确定性**的（子串，不做语义/向量检索），同样查询永远同样结果。会话摘要在 `memory/session/`，默认索引与主题检索都**不**包含它；显式 `source=session` 才查（摘要只是派生材料，原话用 `session_search`）。
+- `memory_search` 只搜 `memory/**/*.md` 主题记忆（不含 `MEMORY.md` 索引、`AGENTS.md` / `SOUL.md` 工作区约定、`*.server.md` 冲突副本）；status 缺省 `active`，传 `archived` / `outdated` / `superseded` 才回看旧结论（最后一项只出现在摘要）；空 `items` 表示没记过这件事，不是接口错误。关键词匹配是**确定性**的（子串，不做语义/向量检索），同样查询永远同样结果。会话摘要在 `memory/session/`，默认索引与主题检索都**不**包含它；显式 `source=session` 才查（摘要只是派生材料，原话用 `session_search`）。
 - `session_search` 的服务端作用域先于关键词：私聊只查当前 agent 自己的 `chat_message`，群聊先校验「房间属于该 owner 且 agent 是成员」，缺失/伪造 `room_id` 一律 404；`since`/`until` 是消息时间边界，`role` 只接受 `user`/`agent`，`limit` ≤50、`context` 0–2。
 - `watchlist_get.source`：`agent` / `user`，省略=全部。
 - `agenda_list.include_closed=false` 时先取满 200 条再过滤已关闭项、裁到 `limit`；`status` 只能是 `pending|due|done|dropped`。

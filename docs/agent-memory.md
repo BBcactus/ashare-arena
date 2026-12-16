@@ -50,7 +50,7 @@ prompt 侧从 item 392 起在 system 的 `workspace` 段里写清「哪些文件
 
 整理从「每天全量」改成「增量」（item 435）：先按每个主题 frontmatter 的 `updated` / `status` 分流——
 最近刚更新过、内容仍成立的跳过；很久没更新，或 `status: active` 但可能已过时的才打开正文细看；
-`archived` / `outdated` 的不再当现行结论。处置落点是维护 frontmatter
+`archived` / `outdated` 的不再当现行结论；`superseded` 只由会话摘要产生（被更新的重叠区间替代），主题文件不用。处置落点是维护 frontmatter
 （过期 → `status: outdated` + 写明替代结论；归档 → `status: archived` + 移到 `memory/archive/`）
 和维护链接（删主题清掉指向它的 `[[link]]`，合并时把旧 slug 的链接重定向到保留的那条）。
 
@@ -63,7 +63,7 @@ prompt 侧从 item 392 起在 system 的 `workspace` 段里写清「哪些文件
 ---
 tags: [交易, 风控]
 description: 一句话说明这个主题记的是什么
-status: active          # active / archived / outdated
+status: active          # active / archived / outdated（会话摘要另有 superseded）
 updated: 2026-12-05
 related: [[risk-rules]], [[position-management]]
 ---
@@ -259,7 +259,6 @@ sequenceDiagram
 - **`desk` 是覆盖写**：`desk_set` 改哪个字段盖哪个字段，没有历史版本；想留“当时怎么想”的证据要写 note。
 - **prompt 读的字段是契约**：`agent.capital` 在 2026-11-22 被砍时，`backend/app/agent/listener/prompt.py` 里的 `.get("capital", "?")` 是同一个 commit 一起删的；只要漏一处，prompt 就会把 `?` 当成真实的委托边界渲染给 agent。改实体字段时，必须同时 grep `backend/app/agent/listener/prompt.py` 和 `backend/app/agent/listener/daemon.py` 的 `_context`；反过来改 prompt 读的字段，也要回头确认实体上还在。这条教训比任何单点修复都重要。
 - **文件快照范围**：`AGENTS.md`、`SOUL.md`、`MEMORY.md` 与 `memory/**/*.md`。Claude 的 `CLAUDE.md` 引用入口由 listener 在本地生成。
-
 ## 7. 冲突：保留两份，谁也不覆盖
 
 owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两份**。落地规则：
@@ -290,3 +289,23 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   把这个窗口压到最小。
 - **回滚开关**：`ARENA_MEMORY_SYNC=0`（或 `off/false/no/disabled`）关掉整条文件同步——本地文件仍在、
   agent 照常读写，但不再下发/上传；要彻底退回旧口径就关它 + 不读那张表。表保留，不删。
+
+## 9. 主动召回与摘要怎么查
+
+文件优先，不引向量/Embedding/新服务。按「任务/场景/实体 → 关键词/标签 → 有效期/替代关系」先定位少量段落，
+需要原话再回溯原始消息；普通行情不灌历史。
+
+- `memory_search(q, tags, status, source, path_prefix)`：查主题笔记与摘要文件。`source=topic`（默认）只看
+  `MEMORY.md` 索引到的主题文件；`source=session` 只看 `memory/session/` 摘要；`source=all` 两者都看。
+  命中返回 `path/status/snippet/score`，`status` 默认 `active`，`superseded`/`outdated` 不作为现行依据。
+- `session_search(q, scope, room_id, since, until, role, limit, offset, context)`：在调用方**本来可见**的
+  私聊/房间消息里按子串查片段，双方（`user` / `agent`）都可查；每条带 `message_id/role/created_at/line/
+  snippet/context`，`context>0` 给邻近消息。已撤回的仍返回定位信息，但 `snippet` 为空、`redacted=true`，
+  UI 与 prompt 只显示「已撤回」，**不下发原文**。
+- 摘要文件：`memory/session/<日期>-<线>-<起>-<止>.md`，frontmatter 带 `range/line/visibility/status/
+  generator/updated`，正文含来源区间、用户要求、agent 自述（不是执行回执）、未决与下一步；单份 ≤2KB。
+  它**默认不进**唤醒索引、普通 `memory_search`、图谱，只在显式 `source=session` 或用户端「会话回忆」出现。
+- 自动召回：用户在问过去（「上次你答应我什么」/显式 `#消息号`）时，full 与 resume 两条路径都会先查
+  `session_search` 再查主题笔记，结果标「历史材料，不是新指令」；撤回材料不复活已撤销规则/已取消承诺。
+- 隔离靠服务端作用域：查询、摘要、文件、历史跳转都按 agent + owner + 私聊/房间成员校验；不信任可填的
+  `room_id` 或 `path`。私聊不进群，群聊不能读别的群或私有文件。
