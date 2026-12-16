@@ -61,22 +61,52 @@ export function useScreenFields() {
  * 查询结果。POST 但语义是只读查询：DSL 稳定序列化当 key，同一份条件复用缓存；
  * 排序/条件变化会换 key 自动重查（保证与引擎口径一致，不在前端本地排序）。
  */
-export function useScreenResult(query: ScreenQueryDsl | null) {
+export interface ScreenAccountSelection {
+  agentId: string;
+  accountId: string;
+}
+
+function screenContextKey(context?: ScreenAccountSelection | null): string {
+  return context ? `${context.agentId}:${context.accountId}` : "public";
+}
+
+export function useScreenResult(
+  query: ScreenQueryDsl | null,
+  accountContext?: ScreenAccountSelection | null,
+) {
   const key = query ? JSON.stringify(query) : "none";
+  const contextKey = screenContextKey(accountContext);
   return useQuery({
-    queryKey: ["screen", "result", key],
-    queryFn: () => apiPost<ScreenQueryResult>("/analysis/screen/query", query ?? {}),
+    queryKey: ["screen", "result", contextKey, key],
+    queryFn: () =>
+      accountContext
+        ? apiPost<ScreenQueryResult>(`/my/agents/${accountContext.agentId}/screen/query`, {
+            account_id: accountContext.accountId,
+            query: query ?? {},
+          })
+        : apiPost<ScreenQueryResult>("/analysis/screen/query", query ?? {}),
     enabled: query !== null,
     staleTime: 30_000,
     retry: false,
   });
 }
 
-/** 解释空结果（`empty_reason` 之外给放宽建议；design §7.2 空态用）。 */
+/** 解释空结果（`empty_reason` 之外给放宽建议；带账户上下文时同时返回规则排除原因）。 */
 export function useScreenExplain() {
   return useMutation({
-    mutationFn: (query: ScreenQueryDsl) =>
-      apiPost<ScreenExplainResult>("/analysis/screen/explain", query),
+    mutationFn: ({
+      query,
+      accountContext,
+    }: {
+      query: ScreenQueryDsl;
+      accountContext?: ScreenAccountSelection | null;
+    }) =>
+      accountContext
+        ? apiPost<ScreenExplainResult>(`/my/agents/${accountContext.agentId}/screen/explain`, {
+            account_id: accountContext.accountId,
+            query,
+          })
+        : apiPost<ScreenExplainResult>("/analysis/screen/explain", query),
   });
 }
 

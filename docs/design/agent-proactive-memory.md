@@ -190,7 +190,7 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 后台摘要 / `memory/session/` | P1，未实现 | §8；本片留水位/幂等/交接优先的接点 |
 | `session_search` / 原话检索 | P1，未实现 | §9 |
 | 核心记忆常驻/场景必取 | 本分支实现（PR 待合并） | §4；`agent/domain/discipline.py`（`memory/disciplines/*.md` 四类记录 + 版本/撤回/过期/替代）、`/agents/{id}/memory/scene`、`memory_scene` / `discipline_list` / `discipline_propose` 工具、prompt 指针；常驻仍以文件可见，不新增记忆表 |
-| 60 日涨停评估器 + 选股/买入入口 | 本分支实现（PR 待合并） | §7；`analysis/domain/limit_up_history.py` + 只读批量端口；选股字段 `limit_up_seal_60d`；交易规则 `no_buy_if_limit_up_within`（`days/min_times/account_ids`，只拦 BUY）；复盘提议→owner 确认→撤销闭环见 `/my/agents/{id}/disciplines` |
+| 60 日涨停评估器 + 选股/买入入口 | 本分支实现（PR 待合并） | §7；`analysis/domain/limit_up_history.py` + 只读批量端口；选股字段 `limit_up_seal_60d`；交易规则 `require_limit_up_within`（正向必要条件：`days/min_times/account_ids`，只作用显式选择的已绑定账户，只拦 BUY；`hit` 放行、`complete_no_hit` 拒 `not_met`、`unknown` 拒 `unverified`）；账户上下文选股 `/my/agents/{id}/screen/query|explain` 与 `/analysis/screen/account/query|explain` 自动套用；复盘提议→owner 确认→撤销闭环见 `/my/agents/{id}/disciplines` |
 | 承诺执行证据 | P1，未实现 | §6 |
 
 ### 2.7 静默补看与异构合批（设计契约，交事件分支实现）
@@ -539,16 +539,17 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 | 结果 | 条件 | 候选筛选 | 买入前复核 |
 |---|---|---|---|
-| **有证据命中** | 窗口完整，至少一次收盘封板 | 标记命中，按用户要求排除 | 拒绝买入/加仓，返回可读原因和证据日期 |
-| **完整历史且不满足** | 窗口完整，没有任何一次收盘封板 | 标记不命中，可放行 | 放行 |
-| **未知 / 缺数据** | 应有数据缺失、窗口不完整、未上市满 60 日、数据源失败 | 标记“待核实”，不能标“不命中” | 硬性要求下**不默认放行**；返回 `gap` 并转待核实/人工确认 |
+| **有证据命中** | 窗口完整，至少 `min_times` 次收盘封板 | 命中，保留 | **放行**（唯一满足条件的状态；别日未知不推翻已有完备正证据） |
+| **完整历史且不满足** | 窗口内每个交易日可判定，收盘封板次数不足 | 不符合，排除 | **拒绝** `rule.require_limit_up_within.not_met`（完整无命中是明确负证据） |
+| **未知 / 缺数据** | 应有数据缺失、窗口不完整、未上市满 60 日、数据源失败 | 待核实，排除并给缺失理由 | **拒绝** `rule.require_limit_up_within.unverified`，返回 `gap` 并待核实/人工确认；未知不等于“没有涨停”，不能声称完整无命中 |
 
 关键约束：
 
 - **不能把“没查到”当 0**。缺数据是 `gap`，不是“没有涨停”。
+- **正向必要条件**：`require_limit_up_within` 只允许 `hit` 买入；完整无命中（`complete_no_hit`）与未知（`unknown`）都拒绝但错误码不同；只有可靠正证据（至少 `min_times` 个封板日期）才放行，命中后不因别日缺失推翻。
 - **已知停牌不是未知缺口**。停牌日该股没有交易，不能算作封板；只要停牌本身有记录、其余数据齐全，
   仍可给出“完整历史且不满足”。只有应有数据缺失才转 `unknown`。
-- **硬性要求下不能默认放行**。如果用户明确说“只做没有近 60 日涨停的”，未知结果不能当作满足条件。
+- **硬性要求下不能默认放行**。如果用户明确说“只做近 60 日有收盘涨停的”，未知结果不能当作满足条件。
 - **不能判为“股性差”**。未知只是未知，不是负面结论。
 - **不影响卖出**。任何情况下卖出都放行；只拦买入和加仓（两者都是 `Side.BUY`）。
 
@@ -566,7 +567,8 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 **结论：当前不支持“近 60 日曾涨停”的独立筛选和买入前硬拦截。** 设计稿只能把它标为待扩展，
 （2026-12-16 更新：本分支已补上评估器、筛选字段 `limit_up_seal_60d` 与买入前规则
-`no_buy_if_limit_up_within`，默认不启用；账户级限定用 `account_ids` 只在当前 agent 已绑定账户内生效。）
+`require_limit_up_within`（正向必要条件：窗口内有足够收盘涨停才放行），默认不启用；
+`account_ids` 必填非空且只作用当前 agent 已绑定账户；账户上下文筛选在排序分页前自动套用。）
 不能写成“已有能力”。
 
 ### 7.5 提案：一个定义，两个入口【提案】
@@ -579,7 +581,7 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 2. **一个选股条件/字段**：例如 `limit_up_within(days=60, mode=seal, min_times=1)`，
    在 `screen_query` 中可用；结果带 `status` / `evidence_dates` / `gap`，不能只返回布尔。
 3. **一个买入前检查**：在 `order_place` 的 BUY 路径上调用同一个评估器。若要硬拦截，
-   增加一种 `trade_rule` 类型（例如 `no_buy_if_limit_up_within`，参数 `days` / `mode` / `min_times`），
+   增加一种 `trade_rule` 类型（例如 `require_limit_up_within`，参数 `days` / `min_times` / `account_ids`），
    由现有 `check_agent_rules` 执行；卖出路径不经过。
 4. **一个版本引用**：记忆主题只写“为什么”和“引用哪条规则/条件版本”，不复制参数；
    规则停用/修改后，记忆文件引用新版本或标 `outdated`。

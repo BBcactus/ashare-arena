@@ -11,10 +11,12 @@ import { Pencil, Plus, Trash2 } from "lucide-react";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ScreenDialog, type SavedScreen } from "@/components/screen/screen-dialog";
 import { ScreenResultView } from "@/components/screen/result-table";
 import { ManualGroupEditor } from "@/components/screen/manual-group-editor";
+import { useAgentAccounts } from "@/lib/account-queries";
 import { useScreenFields } from "@/lib/screen-queries";
 import { useScreenGroups } from "@/lib/screen-groups";
 import { buildScreenQuery, conditionText, toggleSort } from "@/lib/screen-conditions";
@@ -24,6 +26,12 @@ import { formatBeijingTime } from "@/lib/time";
 export function ScreenTab({ mode, agents }: { mode: "ask" | "manual"; agents: MyAgent[] }) {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [accountAgentId, setAccountAgentId] = useState("");
+  const [accountId, setAccountId] = useState("");
+  const accountsQuery = useAgentAccounts(accountAgentId || null);
+  const bindings = accountsQuery.data?.items ?? [];
+  const accountContext =
+    accountAgentId && accountId ? { agentId: accountAgentId, accountId } : null;
   const fields = useScreenFields();
   const groups = useScreenGroups((state) => state.groups);
   const addGroup = useScreenGroups((state) => state.add);
@@ -61,12 +69,45 @@ export function ScreenTab({ mode, agents }: { mode: "ask" | "manual"; agents: My
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-sm text-muted-foreground">{modeGroups.length} 组</span>
-        <Button variant="outline" size="sm" onClick={() => setDialogOpen(true)}>
-          <Plus />
-          {actionLabel}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            aria-label="选股 Agent"
+            className="h-8 w-auto max-w-40"
+            value={accountAgentId}
+            onChange={(event) => {
+              setAccountAgentId(event.target.value);
+              setAccountId("");
+            }}
+          >
+            <option value="">通用选股</option>
+            {agents.map((agent) => (
+              <option key={agent.agent_id} value={agent.agent_id}>
+                {agent.name}
+              </option>
+            ))}
+          </Select>
+          {accountAgentId ? (
+            <Select
+              aria-label="选股账户"
+              className="h-8 w-auto max-w-40"
+              value={accountId}
+              onChange={(event) => setAccountId(event.target.value)}
+            >
+              <option value="">选择账户</option>
+              {bindings.map((binding) => (
+                <option key={binding.account_id} value={binding.account_id}>
+                  {binding.name}
+                </option>
+              ))}
+            </Select>
+          ) : null}
+          <Button variant="outline" size="sm" onClick={() => setDialogOpen(true)}>
+            <Plus />
+            {actionLabel}
+          </Button>
+        </div>
       </div>
 
       {modeGroups.length === 0 ? (
@@ -158,6 +199,7 @@ export function ScreenTab({ mode, agents }: { mode: "ask" | "manual"; agents: My
           <ScreenResultView
             query={group.query}
             fields={fieldMap}
+            accountContext={accountContext}
             onSort={(column) =>
               updateQuery(group.id, {
                 ...group.query,

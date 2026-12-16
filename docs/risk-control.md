@@ -433,12 +433,18 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
 | `forbid_board_buy` | `{"boards": ["gem","star"]}` | `board_of(code)` 命中即拒（中英文板块名都收） | `rule.forbid_board_buy` |
 | `stop_loss` | `{"pct": 8}` | 已有持仓且现价 ≤ 成本×(1−pct%) 时拒加仓 | `rule.stop_loss` |
 | `max_orders_per_day` | `{"max_orders": 10}` | 该 agent **当日全部账户**已入队委托数 ≥ N 即拒 | `rule.max_orders_per_day` |
-| `no_buy_if_limit_up_within` | `{"days": 60, "min_times": 1, "account_ids": []}` | 近 N 个已结束交易日（按交易日历、不含买入当日，盘中不算当天）收盘封板 ≥ min_times 次即拒；资料不足（窗口不可判定/上市不足/数据缺口）也拒；`complete_no_hit` 放行；`account_ids` 限定时只作用该 agent 已绑定的指定账户 | `rule.no_buy_if_limit_up_within` |
+| `require_limit_up_within` | `{"days": 60, "min_times": 1, "account_ids": ["<已绑定账户id>"]}` | 近 N 个已结束交易日（按交易日历、不含买入当日，盘中不算当天）收盘封板 ≥ min_times 次才放行；`complete_no_hit` 拒 `rule.require_limit_up_within.not_met`；资料不足（窗口不可判定/上市不足/数据缺口）拒 `rule.require_limit_up_within.unverified`；`account_ids` 必填非空，只作用该 agent 已绑定的指定账户，不传/空/未绑定 422 | `rule.require_limit_up_within.not_met` / `rule.require_limit_up_within.unverified` |
 
 - **近 60 日收盘涨停口径（2026-12-16）**：评估器 `analysis/domain/limit_up_history.py` 只读
   `zt_pool`（收盘封板）与 `zb_pool`（触板，仅 `touch` 模式）；缺失/停牌/上市前日分开判定，
   命中是完备正证据，不因别日未知推翻；不重算涨跌停价。选股字段 `limit_up_seal_60d` 与买入前检查
   共用同一评估器与批量事实端口；检查习惯的结果只提示并写 `memory.prepare_check` 审计，不阻断。
+  选股侧 `screen_query(query, account_id=...)` / `screen_explain` 与 owner 的
+  `/my/agents/{id}/screen/query|explain` 会先校验账户绑定，再把该账户已启用的
+  `require_limit_up_within` 作为必要条件套用（全 universe 分批取事实后、全局排序分页前过滤），
+  返回 `fact.account_context`、`fact.account_constraints`、`items[].account_constraints`；
+  被排除项诊断见 explain 的 `excluded_by_account_constraints[]`。规则修改/停用/删除/解绑账户后
+  下一次筛选/下单立即按最新有效约束执行；不传 `account_id` 的通用筛选不套任何账户规则。
 
 - **确定性**：只做预定义类型 + 严格参数校验（未知键 422 `rule.invalid_params`），不做自然语言规则
   ——LLM 判命中不可复现，会破坏「硬约束」。

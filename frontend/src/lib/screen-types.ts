@@ -160,6 +160,60 @@ export interface ScreenMatchedLeaf {
 }
 
 /** 结果行：identity + `DEFAULT_DISPLAY` 字段 + 未取到的字段 + 逐条命中原因。 */
+export interface ScreenAccountLimitUpEvidence {
+  rule_id: number | null;
+  kind?: string;
+  text?: string;
+  status?: string;
+  passed?: boolean;
+  failure_reason?: "not_met" | "unverified" | string;
+  days?: number;
+  min_times?: number;
+  as_of?: string | null;
+  window_start?: string | null;
+  window_end?: string | null;
+  hit_dates?: string[];
+  unknown_days?: number;
+  suspended_days?: number;
+  listed_date?: string | null;
+  insufficient_history?: boolean | null;
+  gap?: string | null;
+  reason?: string | null;
+}
+
+export interface ScreenAccountConstraintSummary {
+  rule_id: number | null;
+  kind?: string;
+  text?: string;
+  days?: number;
+  min_times?: number;
+  account_id?: string | null;
+  agent_id?: string | null;
+  source?: string | null;
+  note?: string | null;
+  as_of?: string | null;
+  window?: { start?: string | null; end?: string | null; days?: number } | null;
+  gap?: string | null;
+  scanned?: number;
+  batches?: number;
+  hit?: number;
+  complete_no_hit?: number;
+  unknown?: number;
+}
+
+export interface ScreenAccountConstraintsFact {
+  applied: number;
+  constraints: ScreenAccountConstraintSummary[];
+  excluded_count: number;
+}
+
+export interface ScreenAccountContext {
+  agent_id: string;
+  account_id: string;
+  constraints_applied: number;
+  rule_ids: number[];
+}
+
 export interface ScreenItem {
   code: string;
   name: string;
@@ -171,6 +225,7 @@ export interface ScreenItem {
   volume_ratio?: number | string | null;
   missing?: string[];
   matched?: ScreenMatchedLeaf[];
+  account_constraints?: ScreenAccountLimitUpEvidence[];
   [field: string]: unknown;
 }
 
@@ -192,6 +247,8 @@ export interface ScreenQueryFact {
   /** `universe.empty` / `data.not_ready` / `filter.too_strict`；命中时 null。 */
   empty_reason: string | null;
   conditions: string[];
+  account_context?: ScreenAccountContext;
+  account_constraints?: ScreenAccountConstraintsFact;
 }
 
 export interface ScreenExplainCondition {
@@ -200,6 +257,7 @@ export interface ScreenExplainCondition {
   field: string;
   passed: number;
   missing: number;
+  kind?: string;
 }
 
 export interface ScreenExplainFact {
@@ -211,6 +269,9 @@ export interface ScreenExplainFact {
   per_condition: ScreenExplainCondition[];
   near_miss: Record<string, unknown>[];
   suggested_relaxations: string[];
+  account_context?: ScreenAccountContext;
+  account_constraints?: ScreenAccountConstraintsFact;
+  excluded_by_account_constraints?: ScreenAccountLimitUpEvidence[];
 }
 
 export type ScreenRequestStatus =

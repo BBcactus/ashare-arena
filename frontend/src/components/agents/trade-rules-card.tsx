@@ -23,6 +23,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAgentAccounts } from "@/lib/account-queries";
+import type { AgentAccountBinding } from "@/lib/account-types";
 import {
   useCreateOwnerRule,
   useDeleteOwnerRule,
@@ -48,11 +50,11 @@ interface RuleForm {
   boards: string[];
   days: string;
   minTimes: string;
-  accountIds: string;
+  accountIds: string[];
 }
 
 const EMPTY_RULE_FORM: RuleForm = {
-  rule_type: "no_buy_if_limit_up_within",
+  rule_type: "require_limit_up_within",
   note: "",
   maxPct: "20",
   pct: "8",
@@ -60,7 +62,7 @@ const EMPTY_RULE_FORM: RuleForm = {
   boards: ["star", "bse"],
   days: "60",
   minTimes: "1",
-  accountIds: "",
+  accountIds: [],
 };
 
 function formFromRule(rule: TradeRule): RuleForm {
@@ -76,7 +78,7 @@ function formFromRule(rule: TradeRule): RuleForm {
     boards: Array.isArray(p.boards) ? p.boards.map(String) : [],
     days: numbers("days", "60"),
     minTimes: numbers("min_times", "1"),
-    accountIds: Array.isArray(p.account_ids) ? p.account_ids.map(String).join(", ") : "",
+    accountIds: Array.isArray(p.account_ids) ? p.account_ids.map(String) : [],
   };
 }
 
@@ -90,17 +92,12 @@ function buildParams(form: RuleForm, current?: TradeRule): Record<string, unknow
       return { max_orders: Number(form.maxOrders) };
     case "forbid_board_buy":
       return { boards: form.boards };
-    case "no_buy_if_limit_up_within": {
-      const accountIds = form.accountIds
-        .split(/[,，\s]+/)
-        .map((item) => item.trim())
-        .filter(Boolean);
+    case "require_limit_up_within":
       return {
         days: Number(form.days),
         min_times: Number(form.minTimes),
-        account_ids: accountIds,
+        account_ids: form.accountIds,
       };
-    }
     default:
       return current?.params ?? {};
   }
@@ -109,11 +106,17 @@ function buildParams(form: RuleForm, current?: TradeRule): Record<string, unknow
 function RuleFields({
   form,
   setForm,
-  editing,
+  accounts,
+  accountsLoading,
+  accountsError,
+  onRetryAccounts,
 }: {
   form: RuleForm;
   setForm: (update: (prev: RuleForm) => RuleForm) => void;
-  editing: boolean;
+  accounts: AgentAccountBinding[];
+  accountsLoading: boolean;
+  accountsError: string | null;
+  onRetryAccounts: () => void;
 }) {
   if (form.rule_type === "no_buy_after_limit_up") return null;
   if (form.rule_type === "max_position_pct") {
@@ -219,18 +222,66 @@ function RuleFields({
           />
         </div>
       </div>
-      <div className="space-y-1">
-        <Label htmlFor="rule-accounts">限定账户 ID（留空为全部绑定账户）</Label>
-        <Input
-          id="rule-accounts"
-          value={form.accountIds}
-          disabled={editing}
-          placeholder="逗号分隔"
-          onChange={(event) =>
-            setForm((prev) => ({ ...prev, accountIds: event.target.value }))
-          }
-        />
-      </div>
+      <fieldset className="space-y-1">
+        <legend className="text-sm font-medium">作用账户（至少选一个）</legend>
+        {accountsLoading ? (
+          <Skeleton className="h-8 w-full" />
+        ) : accountsError ? (
+          <div className="flex items-center gap-2 text-xs text-destructive">
+            <span>{accountsError}</span>
+            <Button size="sm" variant="outline" onClick={onRetryAccounts}>
+              重试
+            </Button>
+          </div>
+        ) : accounts.length === 0 ? (
+          <EmptyState inline message="该 Agent 还没有绑定账户" />
+        ) : (
+          <div className="flex max-h-36 flex-col gap-1.5 overflow-y-auto">
+            {accounts.map((account) => {
+              const id = String(account.account_id);
+              const checked = form.accountIds.includes(id);
+              return (
+                <label key={id} className="flex items-center gap-1.5 text-sm">
+                  <Checkbox
+                    checked={checked}
+                    onChange={(event) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        accountIds: event.target.checked
+                          ? [...prev.accountIds, id]
+                          : prev.accountIds.filter((item) => item !== id),
+                      }))
+                    }
+                  />
+                  <span className="min-w-0 truncate">
+                    {account.name}
+                    {account.archived ? "（已归档）" : ""}
+                    <span className="ml-1 font-mono text-[11px] text-muted-foreground">
+                      {id.slice(0, 8)}
+                    </span>
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        )}
+        {form.accountIds
+          .filter((id) => !accounts.some((account) => String(account.account_id) === id))
+          .map((id) => (
+            <label key={id} className="flex items-center gap-1.5 text-sm text-muted-foreground">
+              <Checkbox
+                checked
+                onChange={() =>
+                  setForm((prev) => ({
+                    ...prev,
+                    accountIds: prev.accountIds.filter((item) => item !== id),
+                  }))
+                }
+              />
+              未绑定账户 {id.slice(0, 8)}
+            </label>
+          ))}
+      </fieldset>
     </div>
   );
 }
@@ -241,6 +292,8 @@ function RuleFields({
  */
 export function TradeRulesCard({ agentId }: { agentId: AgentId }) {
   const query = useAgentTradeRules(agentId);
+  const accountsQuery = useAgentAccounts(agentId);
+  const bindings = accountsQuery.data?.items ?? [];
   const create = useCreateOwnerRule(agentId);
   const update = useUpdateOwnerRule(agentId);
   const remove = useDeleteOwnerRule(agentId);
@@ -269,6 +322,26 @@ export function TradeRulesCard({ agentId }: { agentId: AgentId }) {
   };
 
   const save = async () => {
+    if (form.rule_type === "require_limit_up_within") {
+      const days = Number(form.days);
+      const minTimes = Number(form.minTimes);
+      if (!Number.isInteger(days) || days < 1 || days > 250) {
+        setError("已结束交易日数需为 1–250 的整数");
+        return;
+      }
+      if (!Number.isInteger(minTimes) || minTimes < 1 || minTimes > 20) {
+        setError("最少收盘涨停次数需为 1–20 的整数");
+        return;
+      }
+      if (minTimes > days) {
+        setError("最少收盘涨停次数不能大于交易日数");
+        return;
+      }
+      if (form.accountIds.length === 0) {
+        setError("请至少选择一个作用账户");
+        return;
+      }
+    }
     const params = buildParams(form, editing ?? undefined);
     setPending(true);
     setError(null);
@@ -430,7 +503,12 @@ export function TradeRulesCard({ agentId }: { agentId: AgentId }) {
             <RuleFields
               form={form}
               setForm={setForm}
-              editing={editing !== null}
+              accounts={bindings}
+              accountsLoading={accountsQuery.isLoading}
+              accountsError={
+                accountsQuery.error ? (accountsQuery.error as Error).message : null
+              }
+              onRetryAccounts={() => void accountsQuery.refetch()}
             />
             <div className="space-y-1">
               <Label htmlFor="rule-note">备注</Label>

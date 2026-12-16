@@ -349,6 +349,8 @@ export function emptyReasonText(reason: string | null | undefined): string {
       return "当日行情还没就绪，稍后再查";
     case "universe.empty":
       return "当日没有可筛选的股票";
+    case "account_constraint.excluded":
+      return "候选被当前账户规则排除";
     case null:
     case undefined:
     case "":

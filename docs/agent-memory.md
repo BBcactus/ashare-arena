@@ -140,9 +140,13 @@ related: [[risk-rules]], [[position-management]]
   `effective_disciplines` 读取时过滤，不靠归档。
 - 场景必取：`POST /api/v1/agents/{id}/memory/scene`（工具 `memory_scene`）直接读有效项并分组；
   带 `codes` 时对 `check_habit` 一次批量执行检查，与选股/买入规则共用同一评估器与事实快照。
-- 硬约束：`active_constraint` 必须引用 `trade_rule.id`；实际拦截由 `no_buy_if_limit_up_within`
-  在 `place_order`/`replace_order` 的 BUY 闸门执行（SELL 不经过）。检查习惯的结果只作提示并记录，
-  不阻断买入。
+- 硬约束：`active_constraint` 必须引用 `trade_rule.id`；实际拦截由 `require_limit_up_within`
+  在 `place_order`/`replace_order` 的 BUY 闸门执行（SELL 不经过）：近 N 个已结束交易日收盘涨停
+  ≥ min_times 次才放行，完整无命中拒 `not_met`、资料不足/上市不足拒 `unverified`，只作用规则
+  `account_ids` 里本 agent 已绑定的账户。检查习惯的结果只作提示并记录，不阻断买入。
+- 保留命名空间：`memory/disciplines/*.md` 只由纪律用例经 owner/复盘入口写入；普通
+  `/memory/files` 写/删与 listener 本地扫描/删除传播都不能改写或撤销这些文件（`memory.reserved_path`），
+  listener 同步始终以服务端权威版本（含 withdrawn 墓碑）覆盖本地，避免旧笔记复活已撤销项。
 - agent 工具：`discipline_list`、`discipline_propose`、`memory_scene`；`review` 场景唤醒时先用
   `memory_scene(scene=review)` 取有效项，再用 `discipline_propose` 落待验证结论与证据。
 
