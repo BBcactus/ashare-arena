@@ -2,7 +2,7 @@
 title: Agent 主动记忆设计（定稿）
 aliases: [agent-proactive-memory, 主动记忆, 核心记忆, 机械记忆, 程序记忆, 会话摘要, 承诺执行, 会话续用, 静默补看]
 status: stable
-updated: 2026-12-17
+updated: 2026-12-16
 tags: [domain/agent, doc/design, doc/research, doc/memory]
 code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/agent/listener/prompt.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_graph.py, backend/app/agent/api/mcp_server.py, backend/app/agent/infrastructure/models.py, backend/app/shared/events/domain/catalog.py, backend/app/shared/events/domain/budget.py, backend/app/trading/domain/trade_rule.py, backend/app/trading/application/rules.py, backend/app/analysis/domain/patterns.py, backend/app/analysis/domain/screen_fields.py, frontend/src/components/agents/agent-memory-tab.tsx, frontend/src/pages/AgentMemoryTopicPage.tsx]
 ---
@@ -11,8 +11,8 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 > **状态：设计定稿 / 分片实施中（2026-12-17）。** 决策已确定，不等于功能已全部上线；
 > 每片的实现状态见 §2.6 的进度表。文中 **【现状】** 在 2026-12-16 按 `develop` 源码核对，
-> **【本片】** 指 `BBcactus/agent-session-continuity` 这一片实际落地的代码，
-> **【提案】** 仍未实现。设计稿不替代源码查证：判断某能力是否可用，以当前代码、测试和
+> **【本片】** 指 `BBcactus/agent-session-continuity`（第一片）与
+> `BBcactus/agent-memory-recall`（第二片）实际落地的代码，**【提案】** 仍未实现。设计稿不替代源码查证：判断某能力是否可用，以当前代码、测试和
 > 实际传输为准，不以本文的愿望为准。
 
 ## 0. 一页：先分清「重要到什么程度」和「遇到什么该做什么」
@@ -187,8 +187,9 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | `session_rotate` 幂等 / 消费 / 重启不重播 | 本片实现 | `RequestSessionRotate(..., request_id, line)`、`ConsumeSessionRotate`、`test_acp_session_rotation.py`、`/resume` 剥离 |
 | inline / 降级通道不反复重建 | 本片实现 | CLI inline 发全量并保存指纹；ACP 记录通道 |
 | 静默补看 + 异构合批 | **另一分支实现**；本片只定契约与接点 | §2.7；本片不改事件 publish/claim、合批、静默、`wake_done`、事件 UI |
-| 后台摘要 / `memory/session/` | P1，未实现 | §8；本片留水位/幂等/交接优先的接点 |
-| `session_search` / 原话检索 | P1，未实现 | §9 |
+| 后台摘要 / `memory/session/` | 本片实现（无模型的结构摘要） | `application/session_digest.py` + `infrastructure/session_digest_repository.py`、`agent_session_digest{,_item}`、`session-digest` interval job、用户端「会话回忆」/ Admin 摘要健康 |
+| `session_search` / 原话检索 | 本片实现（PG 子串，无向量） | `application/conversation_search.py`、`/my/agents/{id}/session/search`、`/rooms/{id}/session/search`、MCP `session_search`、聊天页「找原话」 |
+| 主动召回（按需取相关片段） | 本片实现 | `domain/session_recall.py`、prompt `recall` 动态段（full 与 resume 两路） |
 | 核心记忆常驻/场景必取 | P0 约定 + P1 工具 | §4；本片只落 prompt 接点 |
 | 60 日涨停评估器 | P1，未实现 | §7 |
 | 承诺执行证据 | P1，未实现 | §6 |
@@ -982,3 +983,21 @@ session_search(
 - [事件目录](../event-catalog.md)：`schedule.*`、`agent.agenda_due` 等事件类型。
 - [时间语义](../time-semantics.md)：交易日、时点、采集对齐。
 - [术语表](../glossary.md)：交易规则、账户规则、会话、轻唤醒等术语。
+
+---
+
+## 14. 第二片落地对照（2026-12-16，`BBcactus/agent-memory-recall`）
+
+| 契约（§8–§11） | 实际落点 | 说明 |
+|---|---|---|
+| 摘要只写 `memory/session/`，不新增记忆表 | 正文仍进 `agent_memory_file`；新增 `agent_session_digest`（水位）+ `agent_session_digest_item`（条目/幂等键） | 水位与文件分离：文件丢了能重建，水位丢了会重复摘要（幂等键兜住） |
+| 切换后低优先、不阻塞交接 | `prompt_snapshot` 只登记 `EnqueueSessionDigest`；`session-digest` interval job（60s）用 `FOR UPDATE SKIP LOCKED` 取线 | 登记走当前请求事务，生成不占本轮唤醒 |
+| 有界、可追溯、无模型也能用 | `build_structural_digest`：来源区间 + 双方原话摘要 + 状态；≤2KB，超限截断并留标记 | `generator=structural` 明示不是模型摘要；缺模型不拼 transcript |
+| 失败保留水位可重试 | `state=failed` + `attempts` + 指数退避（60s→1800s）+ `last_error`；Admin 可手动清退避 | 失败不推进 `last_seq`，下一轮从旧水位重跑 |
+| 快速连续切换 / 重启 / 乱序 | `pending_to_seq` 只进不退、`dedupe_key` 唯一、租约 `lease_until`、迟到结果 `outdated` | 旧任务不覆盖新摘要，不产生重复文件 |
+| 摘要不进默认记忆面 | `memory_search` 默认 `source=topic`（排除 `memory/session/`）、`memory_index_from_files` 跳过 session、图谱沿用同一过滤 | 只有显式 `source=session` 或摘要接口能取到 |
+| 原话检索返回双方可见消息 | `SearchConversations` 只查 `chat_message`（user/agent）与 `chat_room_message`（owner+成员校验），`system` 不进检索 | 返回片段 + 邻近上下文；撤回返回但标 `recalled=true` |
+| 隔离不靠 prompt | 用户端每个 `/my/...` 先 `GetMyAgent`；Agent 端 `_require_own_agent`；房间 `room_visible_to_agent` 双校验；Admin 默认无正文 | 作用域缺失/伪造 → 404，不提权 |
+| 后台无模型时的退化 | 结构摘要（`## 来源` / `## 摘要` / `## 状态`） | 不是"假实现"：有来源、区间、决策/未决事项，能被检索与核对 |
+
+**本片未做**：模型生成摘要（等 provider 能力）、静默补看/合批（#363）、核心记忆常驻与 60 日涨停示例（P1）。

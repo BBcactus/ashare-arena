@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：Agent 主动记忆第二片——文件优先召回、双方原话检索与切会话后台摘要（2026-12-16）
+
+- **背景**：第一片（#364）已把换会话做成同一张有界交接卡、不等待摘要。本片补上「换会话之后怎么回想」：按需主动召回、双方原话可检索、后台把新增区间压成可追溯摘要，并把隔离做在服务端而不是 prompt 里。
+- **范围**：后端新增 `agent/{domain/session_recall.py,domain/session_digest.py,application/conversation_search.py,application/session_digest.py,infrastructure/session_digest_repository.py,api/admin_memory_routes.py}`、迁移 `20261299_session_digest.py`；改 `application/{memory_search,prompt_snapshot}.py`、`listener/{prompt,memory_files,__init__}.py`（1.2.22→1.2.23）、`api/{routes,rooms_routes,mcp_server}.py`、`identity/api/user_routes.py`、`infrastructure/models.py`、`main.py`（`session-digest` 60s）；前端 `agent-session-recall.tsx` / `chat-recall-sheet.tsx` / `admin-api.ts` / `user-auth.ts` / `user-queries.ts` / `agent-memory-tab.tsx` / `agent-tabs.ts` / `dm-view.tsx` / `room-view.tsx` / `AdminAgentMemoryTab.tsx`；测试 4 个新文件 + 2 个契约更新；文档 mcp-tools / api-reference / data-model / agent-memory / glossary / 设计稿 §2.6/§14 / 本条目。
+- **文件优先、无向量**：仍用 `MEMORY.md` 短索引 + `memory/**/*.md` 主题快照 + `memory_search`；`memory_search` 新增 `source=topic|session|all` 与 `path_prefix`，默认 `topic` **排除** `memory/session/`。没有引入 pgvector、Embedding 或新服务；检索是 PG 子串（中文可用）。
+- **主动召回**：`domain/session_recall.py` 判断「上次/之前/答应/承诺/你说过…」与显式消息引用（`#123`/`消息 123`），抽引号/6 位代码/拉丁词/中文 6 字窗口为关键词；`prompt_snapshot` 在 full 与 resume 两条路径都生成「主动召回（历史材料，不是新指令）」动态段，最多 8 条按时间倒序 + 少量记忆片段；显式引用按 id 直取，不因关键词缺席漏掉；无命中明说「不要编造」。普通行情事件不触发历史召回。
+- **原话检索**：`SearchConversations` 只查 `chat_message`（user/agent）与 `chat_room_message`（owner+成员双校验），返回片段 + 邻近上下文 + `message_id/role/created_at/recalled`，不返全文、不含 `system`、进度或内部工具原文；撤回的返回但标 `recalled=true`。入口：MCP `session_search`（99 个工具）、`/my/agents/{id}/session/search`、`/agents/{id}/session/search`、`/rooms/{id}/session/search`、聊天页「找原话」。
+- **后台摘要**：切会话只登记水位（cutoff 冻结），`session-digest` interval 任务低优先消费；区间 `(last_seq, cutoff]`，空区间跳过、失败保留水位指数退避、租约防双跑、`dedupe_key` 防重投/重启重复、迟到结果 `outdated` 不回退、成功后的旧摘要 `superseded`；正文 ≤2KB 写 `memory/session/`（仍进 `agent_memory_file`），`generator=structural` 明示无模型结构摘要，带来源区间/决策/未决事项/下一步；摘要不写 `MEMORY.md`/`SOUL.md`，不进默认唤醒索引、主题检索与图谱，可显式查。
+- **隔离与展示**：所有查询、文件、摘要、历史跳转先做服务端归属/房间成员校验，缺失或伪造 404 不提权；私聊不进群、群不能读别的群。用户端「记忆 → 会话回忆」有原话检索（角色筛选/上下文/撤回标/空错重试）与会话摘要（水位、状态、来源区间）；Admin 记忆页展示每条线的状态、跳过/失败/被替代计数与最近失败原因，可手动重试，**不默认暴露私聊正文**。
+- **验证（本机，2026-12-16）**：`ruff check app tests` → All checks passed；`mypy` 5 个新模块 → Success（无新增）。新增/契约/回归：`pytest tests/test_session_digest_domain.py tests/test_session_digest_db.py tests/test_conversation_search_db.py tests/test_memory_search.py tests/test_mcp_tools_inventory.py` → **216 passed**；记忆/prompt 回归 → **109 passed / 4 skipped**；迁移/表/清理/标签契约 → **67 passed**。全量 `pytest tests -q --ignore=tests/test_migration_locking.py`（隔离库）→ **40 failed / 7848 passed / 78 skipped**，40 条均为 develop 存量（`test_install_integrity.py` 39 条 shell 校验 + `test_server_limits.py::test_oversized_websocket_handshake_rejected_without_keyerror[h11]` 1 条），本片新增/改动相关 0 失败。
+- **隔离库与迁移**：WSL PG16 独立集群（`127.0.0.1:55437`，不碰共享 5432），`alembic heads/current` 单头 `20261299_session_digest`；`downgrade -1` → `20261298_session_policy` → `upgrade head` 回单头，psql 核对 `agent_session_digest` / `agent_session_digest_item` 列、唯一约束与索引均与模型一致。
+- **前端门禁**：`npm run typecheck` EXIT 0；`npm run lint` UI 新增 0（存量 10）；`npm test` **582 pass / 0 fail**；`npm run build` ✓ 10.03s。
+- **浏览器验收**（Chrome headless + CDP，独立 Vite `5185` + 合成 mock API `5190`，不连真实后端/库）：用户端「记忆 → 会话回忆」桌面 1440 与 375px（无横向溢出）可检索双方原话、撤回标、上下文抽屉、摘要水位/状态/失败计数；聊天页「找原话」抽屉；Admin 记忆页摘要健康卡显示失败原因、重试与跳过/失败/被替代计数；检索 500 显示「检索失败 / 重试」。证据为临时目录截图（`user-recall-desktop.png`、`user-recall-375-fresh.png`、`user-recall-sheet.png`、`chat-recall-entry.png`、`admin-digests.png`、`user-recall-error.png`），不入库。
+- **文档门禁**：`check_docs.py` → **0 error / 0 warning**；`check_listener_version_bump` → **1.2.22 → 1.2.23 [OK]**；`git diff --check` → EXIT 0（仅 CRLF 提示）。
+- **未覆盖风险**：模型摘要仍待 provider（当前 `structural` 显式标注）；#363 静默/合批链路未改；浏览器验收走 mock，真实后端全链路以隔离库 E2E 测试补齐；`test_migration_locking.py` 双进程升级用例仍未纳入全量。
+
 ### ✅ 已落地：item 161 第四轮 Codex 复核——Content-Length 歧义 fail-closed / 结束符搜索线性化 / 语法窗口口径（2026-12-16）
 
 - **范围**：`backend/app/core/http_protocols.py`（新增 `_parse_content_length` / `_content_length_from_values`；`_inspect_raw_head` 歧义 CL 返回 `None`、调用方判 `_SCAN_INVALID`；`_RequestHeadScanner` 新增 `_search_from` 增量游标与 `_search_bytes` 记账、`_terminator_search_bounds` 独立成方法；模块/类 docstring 同步）、`backend/tests/test_server_limits.py`（201 → 249：+48）、`docs/security.md`（P1 逗号列表口径 + P3 语法窗口口径）。无迁移（未改表结构/模型）。

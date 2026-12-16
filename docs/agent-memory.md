@@ -128,6 +128,15 @@ related: [[risk-rules]], [[position-management]]
 - 谁读：`agenda_list`（默认不含 `done`/`dropped`）、前端「记忆」tab 的「惦记着的事」；**唤醒 prompt 不读议程**，到点靠事件本身。
 - 失效：到点不会自动消失，必须 `agenda_done` 收口；`result_note_id` **可以为空**——没留下结论 note 也能收尾，或先收尾再补笔记（补了也不会回填到这条议程）。`dropped` 目前只在 REST `/agenda/{id}/close` 暴露，MCP 面只有 `agenda_done`。
 
+### 会话摘要与水位 —— “切过会话之后，之前说过什么”（主动记忆第二片）
+
+- 一句话：每次换会话，后台把**新增区间**的双方可见消息压成一份 ≤2KB 的 `memory/session/*.md`，水位记在 `agent_session_digest`，条目与幂等键记在 `agent_session_digest_item`。
+- 什么时候生成：`prompt_snapshot` 判定要换会话时只**登记**（`pending_to_seq`，cutoff 冻结）；`session-digest` interval 任务（60s，`FOR UPDATE SKIP LOCKED` + 租约）低优先消费，不占本轮唤醒，也不等它。
+- 区间与水位：`(last_seq, pending_to_seq]`；空区间只加 `skipped_count` 不写文件；失败保留水位与 `pending_to_seq`、按指数退避重试（60s→1800s），Admin 可手动清退避；迟到的旧任务写 `outdated` 且不回退水位，成功后再把同一线旧的 `active` 标 `superseded`。
+- 内容与边界：只有 `user`/`agent` 消息；`system`、进度、心跳、noop 不进；撤回的正文保留但标「已撤回」且不进「下一步」；结构摘要带来源区间与状态，`generator=structural` 明确「不是模型摘要」。
+- 怎么查：摘要文件仍存 `agent_memory_file`（`memory/session/`），但**默认唤醒索引、`memory_search`（`source=topic`）与图谱都排除它**；显式 `source=session`、`/my/agents/{id}/memory/digests` / `memory/digest?path=` 或用户端「记忆 → 会话回忆」才看得到。
+- 原话检索：`session_search`（MCP）与 `/my/agents/{id}/session/search` / `/rooms/{id}/session/search` 在本来可见的对话里按子串查片段 + 邻近上下文；只返回 user/agent，已撤回标 `recalled=true`；中文走 PG 现有 `ILIKE`，不引向量。
+
 ### agent_memory_file（文件快照）—— “我那几份文件上次长什么样”
 
 - 一句话：workdir 里每份记忆文件的最近一次上传全文，`(agent_id, path)` 一行，`version` 是乐观锁。
@@ -269,6 +278,8 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
 6. `*.server.md` **不扫描、不上传、不参与索引正文**，它只是给 agent 看的一份旁证。
 
 ## 8. 已知缺口（写清楚，别当行为正确）
+
+- **摘要没有模型生成**：当前只有 `generator=structural` 的确定性结构摘要（来源区间 + 双方原话要点 + 状态）；有 provider 后再加模型概要，但摘要始终不能成为唤醒索引或指令来源。
 
 - **删除的边界**：`MEMORY.md` / `AGENTS.md` / `SOUL.md` 与 `memory/**/*.md` 的删除会传播；但 `memory/`
   整个目录消失、或本地一份记忆都扫不到时，listener 会跳过删除（分不清「挪走了」还是「挂载丢了」）。

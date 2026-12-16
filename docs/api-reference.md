@@ -133,6 +133,9 @@ code_anchor: [backend/app]
 | GET | `/my/agents/{agent_id}/memory/files` | Owner 只读记忆文件清单（`items/count/total_size`），条目为 `path/sha256/size/version/updated_at/source=server`，不含正文 |
 | GET | `/my/agents/{agent_id}/memory/file?path=` | Owner 只读单文件完整服务端快照，`path` 必填；返回 `path/content/sha256/size/version/updated_at/source=server`。先验证 agent 归属；合法根文件与嵌套 `memory/**/*.md`，非法路径 422 `memory.invalid_path`，未上传 404 `memory.not_found`。不读本机文件、不写入、不共享到产出 |
 | GET | `/my/agents/{agent_id}/memory/graph?status=` | Owner 只读记忆图谱：`memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 由服务端解析成 `nodes`（slug/path/title/description/tags/status/updated/related/links/backlinks/degree）+ `edges`（source→target）+ `tags`（tag → slugs）+ `scanned/count/statuses/scope/index_path`。`status` ∈ `active/archived/outdated`，不传不过滤、原样回显；非法值 422 `memory.graph.bad_status`。**不返回正文**，正文走上面的 `memory/file`。先验证 agent 归属（别人的 agent 404） |
+| GET | `/my/agents/{agent_id}/session/search?q=&scope=private&since=&until=&role=&limit=&offset=&context=` | Owner 在**自己与 agent 的可见对话**里按原话检索：`q` 子串（1–200 字），`scope` 只接受 `private`（群房间走 `/rooms/{room_id}/session/search`），`role` ∈ `user/agent`，`limit` ≤50、`offset` ≥0、`context` 0–2。返回 `{query,scope,line,room_id,count,limit,offset,has_more,items,note}`，条目 `message_id/role/created_at/snippet/line/conversation_id/room_id/recalled/context_count/context[]`；**只给片段与邻近上下文，不返回全文**，`system`/进度/内部工具原文不进检索。已撤回的仍返回并 `recalled=true`（历史证据，不是现行指令）。先 `GetMyAgent` 校验归属（别人的 agent 404） |
+| GET | `/my/agents/{agent_id}/memory/digests?line=&limit=` | Owner 只读会话摘要水位与条目索引：`lines[]`（`line/room_id/visibility/state/last_seq/pending_to_seq/attempts/next_attempt_at/last_error/last_digest_path/last_digest_at/skipped_count/failure_count/superseded_count`）+ `items[]`（`path/line/start_seq/end_seq/status/generator/created_at`），**不含正文** |
+| GET | `/my/agents/{agent_id}/memory/digest?path=` | Owner 读一份 `memory/session/` 摘要正文：`path/content/sha256/size/version/updated_at` + `digest`（来源区间与状态，路径不是摘要时 `digest=null`） |
 | GET | `/my/agents/{agent_id}/connect` | 接入总览：`base_url`、`urls{install_md, skill_md, stream}`、`mcp_config`（apikey 占位）、`onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt`。**用户通道**（JWT）+ 归属校验：只能签自己名下未软删 agent，他人/软删 404 `agent.not_owned`；停用 agent 409 `agent.disabled`（与直发 apikey 同口径）。重置口令（默认轮换 agent 凭据）后未兑换的码 403 `auth.pairing_code_stale` |
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256；停用 agent 409 `agent.disabled`、软删 404 `agent.not_owned`。重置口令（默认轮换 agent 凭据）后该用户名下旧 key 一律 401 `auth.apikey_stale`，用新登录会话重签即恢复 |
@@ -597,7 +600,12 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/agents/{agent_id}/memory/files` | 列全部记忆快照（含正文），每条带 `version` / `sha256` / `size`；listener 唤醒时拉它决定要不要下发 |
 | POST | `/agents/{agent_id}/memory/files` | 上传一份快照 `{path, content, base_version}`；`base_version` 对不上返回 **409**，`data.detail.current` 带服务端当前那份（含正文），调用方另存成本地 `*.server.md`，两边都不覆盖 |
 | DELETE | `/agents/{agent_id}/memory/files?path=` | 删除一份服务端快照（幂等）：`fact={path, deleted}`，`deleted=false` 表示本来就没有；listener 轮末把「以前同步过、现在本地已删/已归档」的路径推到这里，删了下次唤醒才不会补回原文；不动本地文件，落 `memory.delete` 审计 |
+| GET | `/agents/{agent_id}/session/search?q=&scope=room&room_id=` | Agent 侧原话检索（与 `/my/...` 同构，`_require_own_agent`）：私聊只查自己的 `chat_message`；`scope=room` 必须给 `room_id`，服务端校验「房间属于该 owner 且自己是成员」，否则 404 |
+| GET | `/agents/{agent_id}/memory/digests?line=&limit=` | Agent 侧只读摘要水位与条目索引（不含正文） |
 | GET | `/admin/agents/{agent_id}/memory/graph?status=` | 管理后台只读记忆图谱（与 `/my/...` 同构，`agent:agent:read`）：节点 + 互引边 + 标签聚合，不返回正文 |
+| GET | `/admin/agents/{agent_id}/memory/digests?line=&limit=` | 管理后台只读单个 agent 的摘要水位与条目索引（`agent:agent:read`），**不含摘要正文、不含私聊消息** |
+| POST | `/admin/agents/{agent_id}/memory/digests/retry` | `{line}` 清掉退避与租约，让 worker 下一轮立刻重试（`task:job:run`）；不直接生成，落 `agent.memory.digest.retry` 审计（detail 只有 agent/line） |
+| GET | `/admin/memory/digests/health?limit=` | 全站会话摘要任务健康总览（`agent:agent:read`）：失败/待跑/运行中计数 + 每条线水位与最近失败原因，无正文 |
 | GET | `/admin/agents/{agent_id}/memory/file?path=` | 管理后台只读单文件快照（与 `/my/...` 同构，`agent:agent:read`），返回 `path/content/sha256/size/version/updated_at/source=server` |
 | GET | `/admin/agents/{agent_id}/rules` | agent 自设交易规则（与 `/my/...` 同构，`agent:agent:read`）：同 `rules/count/enabled_count/supported_types`，用于后台解释「这单为什么被 agent 自己的纪律拒了」。只读——后台不提供改/删 |
 
