@@ -29,10 +29,10 @@ depends_on = None
 def upgrade() -> None:
     op.create_table(
         "agent_session_digest",
-        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
+        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
         sa.Column("agent_id", sa.Uuid(), nullable=False),
         sa.Column("line", sa.Text(), nullable=False, server_default=sa.text("''")),
-        sa.Column("room_id", sa.Integer(), nullable=True),
+        sa.Column("room_id", sa.BigInteger(), nullable=True),
         sa.Column(
             "visibility", sa.Text(), nullable=False, server_default=sa.text("'private'")
         ),
@@ -77,10 +77,10 @@ def upgrade() -> None:
     )
     op.create_table(
         "agent_session_digest_item",
-        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
+        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
         sa.Column("agent_id", sa.Uuid(), nullable=False),
         sa.Column("line", sa.Text(), nullable=False, server_default=sa.text("''")),
-        sa.Column("room_id", sa.Integer(), nullable=True),
+        sa.Column("room_id", sa.BigInteger(), nullable=True),
         sa.Column(
             "visibility", sa.Text(), nullable=False, server_default=sa.text("'private'")
         ),
