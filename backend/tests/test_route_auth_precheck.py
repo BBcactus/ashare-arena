@@ -26,8 +26,10 @@ body 并复用预检结果。这里锁定：
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
+import logging
 import re
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
@@ -35,8 +37,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi import routing as fastapi_routing
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
+from pydantic import BaseModel
 from starlette.routing import Match
 
 from app.core.config import settings
@@ -57,6 +61,13 @@ from tests.identity_fixtures import agent_uuid
 LIMIT = 12 * 1024 * 1024
 #: 单个共享大块（恰好压在全局上限上）：测试里所有「匿名大 body」复用，不重复分配。
 BIG_BODY = b"x" * LIMIT
+
+
+class _RequiredNameBody(BaseModel):
+    """合成预检用例的 body 模型（模块级：FastAPI 按模块 globals 解析注解）。"""
+
+    name: str
+
 
 #: 带 body 但没有鉴权依赖（完全公开）的路由：精确 (方法, 路径) -> 理由。
 PUBLIC_BODY_ROUTES: dict[tuple[str, str], str] = {
@@ -1174,10 +1185,11 @@ async def test_duplicate_trace_header_uses_first_valid_value_everywhere() -> Non
     assert response_headers.get(b"x-trace-id") == b"trace-valid-second"
 
 
-# ---------------------------------------------------------------- P2-B：副作用延后到 body 校验后
+# ---------------------------------------------------------------- P2-B：副作用延后到响应阶段（2xx/3xx）
 
 #: 修复目标：凭证有效 + body 畸形（422）时，预检只做只读身份校验；apikey
-#: `last_used_at` 与管理员会话滑动续期必须等 body 校验通过、真实依赖求解时才写。
+#: `last_used_at` 与管理员会话滑动续期必须等请求通过校验、响应为 2xx/3xx 时才写
+#: （依赖求解阶段只登记；FastAPI 先求解依赖、后校验 body 字段，item 161 R2）。
 
 
 def _install_fake_apikey_auth(
@@ -1247,12 +1259,14 @@ async def test_valid_apikey_malformed_body_does_not_touch_last_used(
     assert touches == []
 
 
-async def test_valid_apikey_well_formed_body_touches_after_read(
+async def test_valid_apikey_schema_invalid_body_does_not_touch_last_used(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """合法 JSON（缺必填字段）→ body 校验通过后依赖求解命中缓存并补写 touch。
+    """有效 apikey + 合法 JSON 但缺必填字段（`{}`）→ 422，且 `last_used_at` 不写（R2）。
 
-    对照上一条：touch 发生在读 body **之后**，语义是「凭证被一个被受理的请求使用」。
+    FastAPI 在 `solve_dependencies` 里先求解依赖、后校验 body 字段：若在依赖里
+    flush，`{}` 的 422 仍会 touch。现在 flush 挪到响应阶段（2xx/3xx 才执行），
+    422 不写；畸形 JSON（解析失败）与字段非法两条路径语义一致。
     """
     events: list[Any] = []
     touches: list[Any] = []
@@ -1269,8 +1283,348 @@ async def test_valid_apikey_well_formed_body_touches_after_read(
 
     assert got_status == 422, (got_status, body[:200])
     assert consumed == [2]
-    assert events == [("verify", False), "read", "touch"]
-    assert touches == [4242]
+    assert events == [("verify", False), "read"]
+    assert touches == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_status", "expected_effects"),
+    [
+        pytest.param(b"{}", 422, [], id="schema-422"),
+        pytest.param(b'{"name":"x"}', 200, ["flush"], id="accepted-200"),
+    ],
+)
+async def test_side_effects_flush_only_on_accepted_response(
+    payload: bytes, expected_status: int, expected_effects: list[str]
+) -> None:
+    """响应阶段才 flush：schema 422 不执行，2xx 恰好执行一次（item 161 R2）。"""
+    from app.shared.security.auth_dependency import run_auth_side_effect
+
+    effects: list[str] = []
+
+    async def _dep(request: Request) -> None:
+        async def _effect() -> None:
+            effects.append("flush")
+
+        await run_auth_side_effect(_effect)
+
+    dep = auth_dependency(_dep)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/flush")
+    async def flush_endpoint(
+        body: _RequiredNameBody, _dep_value: str = Depends(dep)
+    ) -> dict[str, str]:
+        return {"name": body.name}
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    got_status, _headers, body, consumed = await _call_asgi(
+        middleware,
+        method="POST",
+        path="/api/v1/mutant/flush",
+        headers={
+            "host": "test",
+            "content-type": "application/json",
+            "content-length": str(len(payload)),
+        },
+        chunks=[payload],
+    )
+
+    assert got_status == expected_status, (got_status, body[:200])
+    assert consumed == [len(payload)]
+    assert effects == expected_effects
+
+
+async def test_mutation_flush_on_any_status_touches_on_422(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：flush 不看响应状态（恢复旧的「依赖求解即写」口径）→ `{}` 的 422 也 touch。"""
+    from app.core import route_auth_precheck
+    from app.shared.security.auth_dependency import run_auth_side_effect
+
+    monkeypatch.setattr(
+        route_auth_precheck, "_should_flush_side_effects", lambda status: True
+    )
+
+    effects: list[str] = []
+
+    async def _dep(request: Request) -> None:
+        async def _effect() -> None:
+            effects.append("flush")
+
+        await run_auth_side_effect(_effect)
+
+    dep = auth_dependency(_dep)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/flush-any-status")
+    async def flush_endpoint(
+        body: _RequiredNameBody, _dep_value: str = Depends(dep)
+    ) -> dict[str, str]:
+        return {"name": body.name}
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    payload = b"{}"
+    got_status, _headers, _body, _consumed = await _call_asgi(
+        middleware,
+        method="POST",
+        path="/api/v1/mutant/flush-any-status",
+        headers={
+            "host": "test",
+            "content-type": "application/json",
+            "content-length": str(len(payload)),
+        },
+        chunks=[payload],
+    )
+
+    assert got_status == 422
+    assert effects == ["flush"], "变异应当复现「422 也写」的旧行为"
+
+
+def _flush_effect_app() -> tuple[FastAPI, list[str]]:
+    """一条标记鉴权依赖 + 一组按状态码区分的路由（副作用只登记、响应阶段 flush）。"""
+    from app.shared.security.auth_dependency import run_auth_side_effect
+
+    effects: list[str] = []
+
+    async def _dep(request: Request) -> None:
+        async def _effect() -> None:
+            effects.append("flush")
+
+        await run_auth_side_effect(_effect)
+
+    dep = auth_dependency(_dep)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/status/200", dependencies=[Depends(dep)])
+    async def ok200(body: _RequiredNameBody) -> dict[str, str]:
+        return {"name": body.name}
+
+    @synthetic.post("/api/v1/mutant/status/201", dependencies=[Depends(dep)])
+    async def ok201(body: _RequiredNameBody) -> Response:
+        return Response(
+            status_code=201, content=b'{"name":"x"}', media_type="application/json"
+        )
+
+    @synthetic.post("/api/v1/mutant/status/204", dependencies=[Depends(dep)])
+    async def ok204(body: _RequiredNameBody) -> Response:
+        return Response(status_code=204)
+
+    @synthetic.post("/api/v1/mutant/status/307", dependencies=[Depends(dep)])
+    async def ok307(body: _RequiredNameBody) -> Response:
+        return RedirectResponse(url="/other", status_code=307)
+
+    @synthetic.post("/api/v1/mutant/status/sse", dependencies=[Depends(dep)])
+    async def ok_sse(body: _RequiredNameBody) -> StreamingResponse:
+        async def events() -> Iterable[bytes]:
+            yield b"data: one\n\n"
+            yield b"data: two\n\n"
+
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    for code in (401, 403, 404, 409, 422, 500):
+
+        def _make_endpoint(status: int) -> Any:
+            async def endpoint(body: _RequiredNameBody) -> dict[str, str]:
+                raise HTTPException(status_code=status, detail="nope")
+
+            return endpoint
+
+        synthetic.add_api_route(
+            f"/api/v1/mutant/status/{code}",
+            _make_endpoint(code),
+            methods=["POST"],
+            dependencies=[Depends(dep)],
+        )
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    return middleware, effects
+
+
+async def _call_asgi_streaming(
+    target: Any, *, method: str, path: str, payload: bytes, timeout: float = 10.0
+) -> list[dict[str, Any]]:
+    """打流式响应：body 读完后 `receive` 挂起（真实连接不立刻断开）。
+
+    普通 `_call_asgi` 的 receive 每次立即返回 `http.request`——`StreamingResponse`
+    的断开监听会拿它空转（不 yield），CPU 打满、用例挂死；这里 body 之后改为
+    永不完成的 `Event.wait()`，由流结束时任务组取消。
+    """
+    pending = [payload]
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        if pending:
+            chunk = pending.pop(0)
+            return {"type": "http.request", "body": chunk, "more_body": False}
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"test"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(payload)).encode()),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("test", 80),
+        "state": {},
+    }
+    await asyncio.wait_for(target(scope, receive, send), timeout)
+    return sent
+
+
+async def _post_status(target: Any, path: str) -> tuple[int, bytes, list[int]]:
+    payload = b'{"name":"x"}'
+    status, _headers, body, consumed = await _call_asgi(
+        target,
+        method="POST",
+        path=path,
+        headers={
+            "host": "test",
+            "content-type": "application/json",
+            "content-length": str(len(payload)),
+        },
+        chunks=[payload],
+    )
+    return status, body, consumed
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_status"),
+    [
+        ("/api/v1/mutant/status/200", 200),
+        ("/api/v1/mutant/status/201", 201),
+        ("/api/v1/mutant/status/204", 204),
+        ("/api/v1/mutant/status/307", 307),
+        ("/api/v1/mutant/status/sse", 200),
+    ],
+)
+async def test_side_effects_flush_exactly_once_for_accepted_responses(
+    path: str, expected_status: int
+) -> None:
+    """P2-D：2xx/3xx/流式响应在 `http.response.start` 时 flush **恰好一次**。"""
+    middleware, effects = _flush_effect_app()
+    if path.endswith("/sse"):
+        sent = await _call_asgi_streaming(
+            middleware, method="POST", path=path, payload=b'{"name":"x"}'
+        )
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        assert int(start["status"]) == expected_status
+        body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        assert b"data: one" in body and b"data: two" in body
+    else:
+        got_status, _body, _consumed = await _post_status(middleware, path)
+        assert got_status == expected_status
+    assert effects == ["flush"]
+
+
+@pytest.mark.parametrize("code", [401, 403, 404, 409, 422, 500])
+async def test_side_effects_not_flushed_for_rejected_responses(code: int) -> None:
+    """P2-D：401/403/404/409/422/500 一律不 flush（语义收窄到「被受理的请求」）。"""
+    middleware, effects = _flush_effect_app()
+    got_status, _body, _consumed = await _post_status(
+        middleware, f"/api/v1/mutant/status/{code}"
+    )
+    assert got_status == code
+    assert effects == []
+
+
+async def test_flush_failure_keeps_2xx_and_logs_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P2-D：flush 抛错 → 已确定的 2xx 不被覆盖成 500，只记 warning、业务写不回滚。"""
+    from app.shared.security.auth_dependency import run_auth_side_effect
+
+    business: list[str] = []
+    attempts: list[str] = []
+
+    async def _dep(request: Request) -> None:
+        async def _effect() -> None:
+            attempts.append("flush")
+            raise RuntimeError("db down")
+
+        await run_auth_side_effect(_effect)
+
+    dep = auth_dependency(_dep)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/flush-fail", dependencies=[Depends(dep)])
+    async def endpoint(body: _RequiredNameBody) -> dict[str, str]:
+        business.append("written")  # handler 业务写（已提交，不回滚）
+        return {"name": body.name}
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    caplog.set_level(logging.WARNING, logger="app.core.route_auth_precheck")
+    got_status, _body, _consumed = await _post_status(
+        middleware, "/api/v1/mutant/flush-fail"
+    )
+    assert got_status == 200
+    assert business == ["written"]
+    assert attempts == ["flush"]
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("auth_side_effects.flush_failed" in message for message in messages), (
+        messages
+    )
+
+
+async def test_mutation_uncaught_flush_failure_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：去掉 flush 的降级 try/except（恢复旧「异常沿响应链上抛」）→ 2xx 作废。"""
+    from app.core import route_auth_precheck
+    from app.shared.security.auth_dependency import (
+        flush_auth_side_effects,
+        run_auth_side_effect,
+    )
+
+    async def legacy_flush(state: Any, **_kwargs: Any) -> None:
+        await flush_auth_side_effects(state)
+
+    monkeypatch.setattr(
+        route_auth_precheck, "_flush_side_effects_after_start", legacy_flush
+    )
+
+    async def _dep(request: Request) -> None:
+        async def _effect() -> None:
+            raise RuntimeError("db down")
+
+        await run_auth_side_effect(_effect)
+
+    dep = auth_dependency(_dep)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/flush-fail-legacy", dependencies=[Depends(dep)])
+    async def endpoint(body: _RequiredNameBody) -> dict[str, str]:
+        return {"name": body.name}
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    with pytest.raises(RuntimeError):
+        await _post_status(middleware, "/api/v1/mutant/flush-fail-legacy")
 
 
 async def test_mutation_touch_inside_precheck_updates_before_body(
@@ -1392,10 +1746,13 @@ async def test_valid_admin_cookie_malformed_body_does_not_slide_session(
     assert slides == []
 
 
-async def test_valid_admin_cookie_well_formed_body_slides_after_read(
+async def test_valid_admin_cookie_schema_invalid_body_does_not_slide_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """合法 JSON → 依赖求解时 flush 滑动续期（读 body 之后，且只写一次）。"""
+    """管理员 Cookie 有效 + 合法 JSON 缺必填字段（`{}`）→ 422，不续期（item 161 R2）。
+
+    FastAPI 先求解依赖、后校验 body 字段；flush 在响应阶段才发生，422 不写。
+    """
     events: list[Any] = []
     slides: list[Any] = []
     _install_fake_admin_auth(monkeypatch, events, slides)
@@ -1412,7 +1769,7 @@ async def test_valid_admin_cookie_well_formed_body_slides_after_read(
     assert got_status == 422, (got_status, body[:200])
     assert consumed == [2]
     assert events == [("admin-verify", True), "read"]
-    assert slides == [("deferred", "session-1")]
+    assert slides == []
 
 
 async def test_mutation_admin_inline_slide_updates_before_body(
@@ -1441,3 +1798,86 @@ async def test_mutation_admin_inline_slide_updates_before_body(
     assert got_status == 422
     assert slides == ["inline"]
     assert events.index(("admin-verify", False)) < events.index("read")
+
+
+async def test_flush_runs_after_response_start_sent() -> None:
+    """P3：flush 顺序——`http.response.start` 先交给外层，之后才 flush 副作用。"""
+    from app.shared.security.auth_dependency import auth_dependency, run_auth_side_effect
+
+    order: list[str] = []
+
+    async def _dep(request: Request) -> None:
+        async def _effect() -> None:
+            order.append("flush")
+
+        await run_auth_side_effect(_effect)
+
+    dep = auth_dependency(_dep)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/order", dependencies=[Depends(dep)])
+    async def endpoint(body: _RequiredNameBody) -> dict[str, str]:
+        return {"name": body.name}
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    payload = b'{"name":"x"}'
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            order.append("send-start")
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/v1/mutant/order",
+        "raw_path": b"/api/v1/mutant/order",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"test"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(payload)).encode()),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("test", 80),
+        "state": {},
+    }
+    await middleware(scope, receive, send)
+    assert order == ["send-start", "flush"], order
+
+
+async def test_flush_failed_log_escapes_path_and_method(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """P3：flush 失败 warning 的 path/method 用 `json.dumps` 转义，防日志注入。"""
+    from app.core import route_auth_precheck as rap
+
+    async def boom(state: Any) -> None:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(rap, "flush_auth_side_effects", boom)
+    caplog.set_level(logging.WARNING, logger="app.core.route_auth_precheck")
+    await rap._flush_side_effects_after_start(
+        object(),
+        trace_id="t-order",
+        status=200,
+        method="GET\nFAKE-METHOD",
+        path="/x\nFAKE-LOG-LINE " + "p" * 300,
+    )
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert "auth_side_effects.flush_failed" in message
+    assert "GET\\nFAKE-METHOD" in message
+    assert "/x\\nFAKE-LOG-LINE" in message
+    assert "\nFAKE" not in message
+    # path 截断到 200 字符后再转义。
+    assert '"' + "/x" in message.split("path=", 1)[1]
+    assert len(message.split("path=", 1)[1]) < 260

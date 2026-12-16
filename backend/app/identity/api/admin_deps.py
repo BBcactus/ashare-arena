@@ -38,8 +38,9 @@ async def _persist_admin_session_slide(
 
 
 async def slide_admin_session(session_id: str, idle_expires_at: datetime) -> None:
-    """管理员会话滑动续期：预检阶段只登记，body 校验通过、真实依赖求解时才写
-    （item 158 P2-B：凭证有效但 body 畸形的请求不该提前延长会话寿命）。"""
+    """管理员会话滑动续期：预检阶段只登记、真实依赖求解也只登记，由预检中间件在
+    响应阶段（2xx/3xx）统一 flush（item 158 P2-B / item 161 R2：凭证有效但 body
+    畸形 / 字段非法的 422 请求不该提前延长会话寿命）。"""
     await run_auth_side_effect(
         lambda: _persist_admin_session_slide(session_id, idle_expires_at)
     )
