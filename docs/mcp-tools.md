@@ -463,7 +463,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 107 | `commitment_tools` | — | 可用于承诺的只读工具：内置只读清单 + owner 已授权的自建工具名。commit 前先查，未登记 / 未授权会被拒，不会执行聊天里的任意命令 |
 
 参数边界：
-- `commitment_add.due_at` 必须是未来时间（同 `agenda_add`，省略时区按 +08:00），最远 30 天；`once` 落在非交易日 → 422 `commitment.due_not_trading_day`。
+- `commitment_add.due_at` 必须是未来时间（同 `agenda_add`，省略时区按 +08:00），最远 30 天；`once` 落在非交易日 → 422 `commitment.trigger_not_trading_day`。
 - `execution_window_seconds` 是触发后的可执行窗口（60–86400 秒）：窗口外才出现的工具调用不算这次履约。
 - `required_tools` / `required_artifacts` 都可省略：没有指定工具的普通承诺仍按议程完成口径判定，不被证据规则改变。
 - 取消 / 改期后，旧议程不会被重新投递；重复回执、重连或上一轮迟到不能覆盖新实例的判定（`commitment_list` 以当前 scope + 承诺实例 + 触发时点为准）。

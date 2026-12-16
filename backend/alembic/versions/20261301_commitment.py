@@ -1,6 +1,6 @@
 """承诺履约：父记录、每次议程实例、可信运行/产物连接。
 
-`docs/design/agent-proactive-memory.md` 第二片。最小持久化：
+`docs/design/agent-proactive-memory.md` 第二片（承诺履约）。最小持久化：
 
 - `agent_commitment`：一条明确承诺（一次 / 每交易日），只存结构化事实；
 - `agenda_item.commitment_id / trigger_event_id / dispatched_at`：每次实际排程与派发证据；
@@ -9,8 +9,8 @@
 
 所有新列可空、新表无存量回填；升降级只动本片对象。
 
-Revision ID: 20261300_commitment
-Revises: 20261299_quiet_backlog
+Revision ID: 20261301_commitment
+Revises: 20261300_session_digest
 """
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision = "20261300_commitment"
-down_revision = "20261299_quiet_backlog"
+revision = "20261301_commitment"
+down_revision = "20261300_session_digest"
 branch_labels = None
 depends_on = None
 

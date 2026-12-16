@@ -9,11 +9,13 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from app.agent.domain.commitment import (
     Cadence,
@@ -96,6 +98,64 @@ def _scope_matches(commitment: Commitment, *, owner_user_id: UUID | None, agent_
     )
 
 
+def _first_trigger_for(commitment: Commitment) -> datetime:
+    """幂等重试只补回**原请求那一次**的 agenda，不替调度器排新的一轮。
+
+    每交易日承诺的「下一次」由 `AgendaDispatcher` 在本次触发后单独落库；重试如果
+    发生在触发之后，今天/明天的行已经存在，按原 `due_at` 回查即可。这里绝不能
+    顺手 `next_occurrence_at`，否则一次重试会多排一天。
+    """
+    return commitment.due_at
+
+
+def _commitment_id_for(
+    *,
+    agent_id: UUID,
+    owner_user_id: UUID | None,
+    room_id: int | None,
+    title: str,
+    due_at: datetime,
+    cadence: Cadence,
+    execution_window: timedelta,
+    required_tools: tuple[str, ...],
+    required_artifacts: tuple[str, ...],
+    data_window_start: datetime | None,
+    data_window_end: datetime | None,
+    source_message_id: int | None,
+    reply_message_id: int | None,
+) -> str:
+    """同一承诺请求得到同一 id：MCP / REST 超时重试不会多出一份。
+
+    不能用随机 id 再靠去重查询兜——两个并发重试会各自查到「还没有」然后各插一行。
+    这里把**服务端归一后的请求内容**（不含 now）做成稳定摘要，数据库主键就是
+    幂等键；两次完全相同的请求第二次直接命中已有行。内容真的改了（时刻、工具、
+    节奏）就是另一条承诺，不会被误合并。
+    """
+    body = {
+        "agent_id": str(agent_id),
+        "owner_user_id": str(owner_user_id) if owner_user_id is not None else None,
+        "room_id": room_id,
+        "title": title,
+        "due_at": due_at.isoformat(),
+        "cadence": cadence.value,
+        "execution_window_seconds": int(execution_window.total_seconds()),
+        "required_tools": list(required_tools),
+        "required_artifacts": list(required_artifacts),
+        "data_window_start": (
+            data_window_start.isoformat() if data_window_start is not None else None
+        ),
+        "data_window_end": (
+            data_window_end.isoformat() if data_window_end is not None else None
+        ),
+        "source_message_id": source_message_id,
+        "reply_message_id": reply_message_id,
+    }
+    digest = hashlib.sha256(
+        json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return f"cm_{digest[:32]}"
+
+
 @dataclass(slots=True)
 class CreateCommitment:
     agents: AgentRepositoryPort
@@ -174,7 +234,81 @@ class CreateCommitment:
             expected_role=ChatRole.AGENT,
         )
 
-        commitment_id = f"cm_{uuid4().hex}"
+        commitment_id = _commitment_id_for(
+            agent_id=agent_id,
+            owner_user_id=owner_user_id,
+            room_id=room_id,
+            title=title_text,
+            due_at=due,
+            cadence=cadence_value,
+            execution_window=execution_window,
+            required_tools=tools,
+            required_artifacts=artifacts,
+            data_window_start=data_window_start,
+            data_window_end=data_window_end,
+            source_message_id=source_message_id,
+            reply_message_id=reply_message_id,
+        )
+        existing = await self.agents.get_commitment(commitment_id)
+        if existing is not None:
+            if not _scope_matches(
+                existing, owner_user_id=owner_user_id, agent_id=agent_id
+            ):
+                # 摘要里已经带了 agent/owner；走到这里说明存储行被篡改或碰撞，
+                # 绝不能把别人的承诺当成自己的幂等命中返回。
+                raise Forbidden("承诺不属于当前 agent", code="commitment.scope_mismatch")
+            if existing.canceled_at is not None or existing.superseded_by:
+                if commit:
+                    await self.agents.commit()
+                verdict = assess_scheduling(
+                    existing,
+                    None,
+                    now=current,
+                    authorized_read_only_tools=allowed,
+                )
+                return {
+                    "commitment": _commitment_dict(existing),
+                    "scheduled": verdict.scheduled,
+                    "scheduling_status": verdict.status.value,
+                    "next_trigger_at": _iso(verdict.next_trigger_at),
+                    "reasons": list(verdict.reasons),
+                    "reason_text": [reason_text(code) for code in verdict.reasons],
+                    "agenda_id": None,
+                    "idempotent_replay": True,
+                }
+            agenda = await self.agents.ensure_commitment_agenda(
+                agent_id=agent_id,
+                commitment_id=commitment_id,
+                kind=AgendaKind.PLAN,
+                question=existing.title,
+                due_at=_first_trigger_for(existing),
+                priority=2,
+                created_by=f"commitment:{commitment_id}",
+            )
+            if commit:
+                await self.agents.commit()
+            verdict = assess_scheduling(
+                existing,
+                PersistenceReceipt(
+                    kind=ReceiptKind.AGENDA_ITEM,
+                    agenda_id=agenda.id,
+                    stored_due_at=agenda.due_at,
+                    cadence=existing.cadence,
+                    next_trigger_at=agenda.due_at,
+                ),
+                now=current,
+                authorized_read_only_tools=allowed,
+            )
+            return {
+                "commitment": _commitment_dict(existing),
+                "scheduled": verdict.scheduled,
+                "scheduling_status": verdict.status.value,
+                "next_trigger_at": _iso(verdict.next_trigger_at),
+                "reasons": list(verdict.reasons),
+                "reason_text": [reason_text(code) for code in verdict.reasons],
+                "agenda_id": agenda.id,
+                "idempotent_replay": True,
+            }
         commitment = Commitment(
             commitment_id=commitment_id,
             scope=CommitmentScope(

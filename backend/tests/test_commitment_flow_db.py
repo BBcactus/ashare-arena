@@ -184,13 +184,14 @@ async def _create(
     tools: list[str] | None = None,
     artifacts: list[str] | None = None,
     source_message_id: int | None = None,
+    title: str = "盘前必看市场情绪，并写一条盘前笔记",
 ) -> dict:
     async with session_scope() as session:
         return await CreateCommitment(SqlAgentRepository(session)).execute(
             agent_id=env.agent_id,
             owner_user_id=OWNER_ID,
             room_id=None,
-            title="盘前必看市场情绪，并写一条盘前笔记",
+            title=title,
             due_at=due_at,
             cadence=cadence,
             execution_window=timedelta(hours=1),
@@ -412,6 +413,38 @@ async def _output(
         await session.commit()
 
 
+async def _subscribe(
+    env: Env, *, on: list[str], budget: dict | None = None
+) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "insert into wake_policy (agent_id, \"on\", \"where\", priority, budget) "
+                "values (:agent, cast(:on as jsonb), '{}'::jsonb, 2, cast(:budget as jsonb)) "
+                "on conflict (agent_id) do update set \"on\" = excluded.\"on\", "
+                "budget = excluded.budget"
+            ),
+            {
+                "agent": env.agent_id,
+                "on": json.dumps(on),
+                "budget": json.dumps(budget or {}),
+            },
+        )
+        await session.commit()
+
+
+async def _wake_count(env: Env) -> int:
+    async with session_scope() as session:
+        return int(
+            (
+                await session.execute(
+                    text("select count(*) from wake_queue where agent_id = :agent"),
+                    {"agent": env.agent_id},
+                )
+            ).scalar_one()
+        )
+
+
 async def _list(env: Env, *, now: datetime, owner: uuid.UUID | None = OWNER_ID) -> dict:
     async with session_scope() as session:
         return await ListCommitments(
@@ -432,6 +465,74 @@ def _occurrence(fact: dict, *, at: datetime) -> dict:
             if datetime.fromisoformat(occurrence["occurrence_at"]) == at:
                 return occurrence
     raise AssertionError(f"没有 {at} 这次 occurrence：{fact['items']!r}")
+
+
+async def test_duplicate_create_request_keeps_one_commitment_and_one_agenda(
+    env: Env,
+) -> None:
+    """MCP / REST 超时重试同一请求，不能多出第二份承诺或第二条同刻议程。"""
+    source_id = await _chat(env, role="user", content="明天盘前看情绪，别重复排。")
+    first = await _create(
+        env,
+        now=DAY1,
+        due_at=DAY1_TRIGGER,
+        source_message_id=source_id,
+    )
+    second = await _create(
+        env,
+        now=DAY1 + timedelta(seconds=5),
+        due_at=DAY1_TRIGGER,
+        source_message_id=source_id,
+    )
+
+    assert first["commitment"]["commitment_id"] == second["commitment"]["commitment_id"]
+    assert second["idempotent_replay"] is True
+    assert second["agenda_id"] == first["agenda_id"]
+    rows = await _agenda_rows(env.agent_id)
+    assert len([row for row in rows if row["commitment_id"]]) == 1
+
+    async with session_scope() as session:
+        count = (
+            await session.execute(
+                text("select count(*) from agent_commitment where agent_id = :agent"),
+                {"agent": env.agent_id},
+            )
+        ).scalar_one()
+    assert count == 1
+
+
+async def test_canceled_commitment_retry_does_not_resurrect_agenda(env: Env) -> None:
+    source_id = await _chat(env, role="user", content="取消后重试不能自己复活。")
+    created = await _create(
+        env,
+        now=DAY1,
+        due_at=DAY1_TRIGGER,
+        source_message_id=source_id,
+    )
+    commitment_id = created["commitment"]["commitment_id"]
+    async with session_scope() as session:
+        await CancelCommitment(
+            SqlAgentRepository(session), SqlCommitmentEvidenceRepository(session)
+        ).execute(
+            commitment_id=commitment_id,
+            agent_id=env.agent_id,
+            owner_user_id=OWNER_ID,
+            now=DAY1 + timedelta(minutes=1),
+        )
+        await session.commit()
+
+    replay = await _create(
+        env,
+        now=DAY1 + timedelta(minutes=2),
+        due_at=DAY1_TRIGGER,
+        source_message_id=source_id,
+    )
+
+    assert replay["commitment"]["commitment_id"] == commitment_id
+    assert replay["idempotent_replay"] is True
+    assert replay["scheduled"] is False
+    rows = await _agenda_rows(env.agent_id)
+    assert [row for row in rows if row["status"] == "pending"] == []
 
 
 async def test_daily_commitment_survives_new_session_and_fulfills_from_durable_evidence(
@@ -760,7 +861,12 @@ async def test_one_run_cannot_borrow_evidence_for_another_occurrence(env: Env) -
     """
     await _online(env, at=DAY1 - timedelta(seconds=10))
     first = await _create(env, now=DAY1, due_at=DAY1_TRIGGER)
-    second = await _create(env, now=DAY1, due_at=DAY1_TRIGGER)
+    second = await _create(
+        env,
+        now=DAY1,
+        due_at=DAY1_TRIGGER,
+        title="盘前再看一眼板块资金，并写一条盘前笔记",
+    )
     first_id = first["commitment"]["commitment_id"]
     second_id = second["commitment"]["commitment_id"]
 
@@ -931,3 +1037,65 @@ async def test_output_edits_never_clear_or_steal_original_run(env: Env) -> None:
         assert action == "updated" and later is not None
         assert later.run_id == 101
         await session.commit()
+
+
+async def test_quiet_hours_0730_is_missed_without_replay_and_next_day_persisted(
+    env: Env,
+) -> None:
+    """07:30 落在静默期：不叫醒、不伪造完成；过截止后只标 missed，下一天已铺好。"""
+    quiet_start = datetime(2026, 12, 15, 6, 0, tzinfo=CN_TZ)
+    premarket = datetime(2026, 12, 15, 7, 30, tzinfo=CN_TZ)
+    next_premarket = datetime(2026, 12, 16, 7, 30, tzinfo=CN_TZ)
+    expired = premarket + timedelta(hours=1, minutes=1)
+    await _subscribe(
+        env,
+        on=["agent.agenda_due"],
+        budget={"quiet_hours": [23, 8]},
+    )
+    created = await _create(
+        env,
+        now=quiet_start,
+        due_at=premarket,
+        cadence=Cadence.EVERY_TRADING_DAY,
+        title="静默期盘前情绪",
+    )
+    commitment_id = created["commitment"]["commitment_id"]
+    assert created["scheduled"] is True
+    await _online(env, at=premarket + timedelta(seconds=30))
+
+    assert await _dispatch(env, now=premarket) == 1
+    assert await _wake_count(env) == 0
+
+    rows = await _agenda_rows(env.agent_id)
+    current = next(row for row in rows if row["commitment_id"])
+    following = next(
+        row for row in rows if row["commitment_id"] and row["id"] != current["id"]
+    )
+    # 事件已派发但没唤醒：议程停在 due，等下一次普通唤醒补看时由 agent 收尾。
+    assert current["status"] == "due"
+    assert current["trigger_event_id"] is not None
+    assert following["status"] == "pending"
+    assert following["due_at"] == next_premarket
+    payload = await _event_payload(current["trigger_event_id"])
+    assert payload["commitment_id"] == commitment_id
+    assert payload["agenda_id"] == current["id"]
+
+    # 下一个普通唤醒之前：仍可行动，但不能说已兑现（没有 run / 工具 / 产物）。
+    before = _occurrence(
+        await _list(env, now=premarket + timedelta(minutes=1)), at=premarket
+    )
+    assert before["status"] == FulfillmentStatus.DUE.value
+    assert before["actionable"] is True
+    assert before["verified"] is False
+    assert before["run_ids"] == []
+
+    # 过了执行截止：静默补看只解释，不重放动作；下一次已持久化。
+    await _online(env, at=expired - timedelta(seconds=10))
+    after = _occurrence(await _list(env, now=expired), at=premarket)
+    assert after["status"] == FulfillmentStatus.MISSED.value
+    assert after["actionable"] is False
+    assert after["replay_allowed"] is False
+    assert after["verified"] is False
+    assert after["next_occurrence_at"] is not None
+    assert datetime.fromisoformat(after["next_occurrence_at"]) == next_premarket
+    assert await _wake_count(env) == 0

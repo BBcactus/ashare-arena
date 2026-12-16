@@ -1618,7 +1618,7 @@ created_at      timestamptz
 > 再加 `;nowake` 后缀表示「只占日历，到点静默收掉」（派发时直接置 `done`，不投事件）。
 > `body` 列是为它加的（迁移 `20261216_owner_agenda_body`），agent 自己排的议程不写该列。
 >
-> `commitment_id` 只在「可核验承诺」的议程上写（迁移 `20261300_commitment`）。每次实际排程
+> `commitment_id` 只在「可核验承诺」的议程上写（迁移 `20261301_commitment`）。每次实际排程
 > 都是一行独立议程，`(commitment_id, due_at)` 有部分唯一索引（`WHERE commitment_id IS NOT NULL`），
 > 并发派发 / 重启 / 重投不会多落一行；`trigger_event_id` + `dispatched_at` 是派发回执，
 > 判定「这次到底有没有被叫醒」只看这两列，不看自由文本。**`every_trading_day` 由调度层为下一次
