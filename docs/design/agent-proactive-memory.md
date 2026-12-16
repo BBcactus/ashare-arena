@@ -2,7 +2,7 @@
 title: Agent 主动记忆设计（定稿）
 aliases: [agent-proactive-memory, 主动记忆, 核心记忆, 机械记忆, 程序记忆, 会话摘要, 承诺执行, 会话续用, 静默补看]
 status: stable
-updated: 2026-12-16
+updated: 2026-12-17
 tags: [domain/agent, doc/design, doc/research, doc/memory]
 code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/agent/listener/prompt.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_graph.py, backend/app/agent/api/mcp_server.py, backend/app/agent/infrastructure/models.py, backend/app/shared/events/domain/catalog.py, backend/app/shared/events/domain/budget.py, backend/app/trading/domain/trade_rule.py, backend/app/trading/application/rules.py, backend/app/analysis/domain/patterns.py, backend/app/analysis/domain/screen_fields.py, frontend/src/components/agents/agent-memory-tab.tsx, frontend/src/pages/AgentMemoryTopicPage.tsx]
 ---
@@ -963,9 +963,13 @@ session_search(
 - **那次漏跑的确切原因未知**：可能是没排程、没投递、被静默/预算跳过、消费了没调工具、调用了失败、
   或结果没显示。没有实际事件、队列、工具轨迹和回执，不能从对话断定。
 - **现场原生记忆是否开启未知**：仓库只能说明接入路径与能力标记，不能说明用户机器上某个 CLI 的实际配置。
-- **60 日窗口的数据完整性未知**：生产数据里 `zt_pool` 是否有缺日、停牌怎么表示，需要按实际数据核对；
-  本文只给出“缺数据不能当 0”的验收要求。
-- **账户级规则范围未支持**：现有 `trade_rule` 是 per-agent；如果用户要求只针对某个账户，需要扩展或明确降级为人工复核。
+- **60 日窗口的数据完整性靠 `task_run` 调度凭据**：`task_run(task_name='pools', status='ok')` 于
+  2026-11-22 才加入代码（迁移 `20261127_taskrun01`），以 append-only 保存
+  `result.pools.fact.{trade_date,written,gaps}`，无保留清理；只有带 `zt` 全量写入凭据且库内行数不少于
+  写入数的交易日可判「完整无命中」。部署前历史日、CLI 手动回填、空池或部分失败日历史证据不足，只能判
+  `unknown`（命中正证据仍 `hit`），不能写成确定无涨停；未连生产库实测缺日分布。
+- **账户级规则范围已按 `account_ids` 绑定支持**：`require_limit_up_within` 必须显式绑定当前账户，解绑期间
+  不生效、同一账户重绑恢复；其它交易规则类型仍 per-agent，不自动扩账户范围。
 - **中文全文检索能力未核实**：PostgreSQL 是否装了中文分词扩展、`pg_trgm` 是否可用，本文没有实测；
   实现前要先确认，不能假设。
 - **`memory/session/` 的 UI 行为未实测**：路径白名单允许、同步会扫描、索引和图谱会包含，这些是代码事实；

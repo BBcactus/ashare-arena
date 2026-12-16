@@ -2,7 +2,7 @@
 title: 记忆
 aliases: [agent-memory, 记忆分层, 记忆丢失边界, 记忆文件, 记忆快照]
 status: implemented
-updated: 2026-12-11
+updated: 2026-12-17
 tags: [domain/agent, doc/design]
 code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_files.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_files.py, backend/app/agent/application/housekeeping.py, backend/app/agent/infrastructure/models.py, backend/app/agent/api/routes.py, frontend/src/components/agents]
 ---
@@ -294,6 +294,11 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   把这个窗口压到最小。
 - **回滚开关**：`ARENA_MEMORY_SYNC=0`（或 `off/false/no/disabled`）关掉整条文件同步——本地文件仍在、
   agent 照常读写，但不再下发/上传；要彻底退回旧口径就关它 + 不读那张表。表保留，不删。
+- **60 日涨停完整无命中依赖 `task_run` 覆盖凭据**：只有每日 `pools` 调度成功记录（`written.zt>0`、无 `zt`
+  失败、完成 ≥15:05）且库内行数不少于写入数，某日才可判「完整无命中」；`task_run` 于 2026-11-22 才加入
+  代码（迁移 `20261127_taskrun01`），部署前历史日、CLI 手动回填（不写 `task_run`）、空池（记 `gap` 不写
+  `zt` 行）与 `task_run` 落库失败都没有凭据，只能判 `unknown`，不能写成确定无涨停；命中当日有 `zt_pool`
+  行仍可 `hit`。历史窗口因此可能长期无法给出 `complete_no_hit`，这是保守口径而非数据补零。
 
 ## 9. 主动召回与摘要怎么查
 

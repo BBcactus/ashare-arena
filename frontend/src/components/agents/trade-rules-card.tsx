@@ -282,6 +282,9 @@ function RuleFields({
               已解绑账户 {id.slice(0, 8)}（不生效）
             </label>
           ))}
+        <p className="text-[11px] text-muted-foreground">
+          解绑期间暂不生效；同一账户重新绑定会恢复尚未停用或删除的规则。永久排除请取消勾选该账户。
+        </p>
       </fieldset>
     </div>
   );
@@ -493,6 +496,11 @@ export function TradeRulesCard({ agentId }: { agentId: AgentId }) {
             })}
           </ul>
         )}
+        {rules.some((rule) => rule.rule_type === "require_limit_up_within") ? (
+          <p className="text-[11px] text-muted-foreground">
+            解绑期间作用账户不生效；同一账户重新绑定会恢复尚未停用或删除的规则，要永久排除请修改作用账户取消勾选。
+          </p>
+        ) : null}
       </CardContent>
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>

@@ -24,6 +24,7 @@ import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { disciplineStanding } from "@/lib/discipline-status";
 import {
   DISCIPLINE_KIND_LABEL,
   SCENE_LABEL,
@@ -123,12 +124,10 @@ function toPayload(form: FormState): DisciplineCreateInput {
 }
 
 function statusBadge(item: DisciplineItem) {
-  if (item.status === "withdrawn") return <Badge variant="outline">已撤销</Badge>;
-  if (item.expired) return <Badge variant="outline">已过期</Badge>;
-  if (!item.effective) return <Badge variant="outline">已替代</Badge>;
+  const standing = disciplineStanding(item);
   return (
-    <Badge variant="secondary" className="text-[10px]">
-      生效
+    <Badge variant={standing.variant} className="text-[10px]">
+      {standing.label}
     </Badge>
   );
 }

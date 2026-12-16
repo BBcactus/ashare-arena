@@ -19,6 +19,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { formatRecordTime } from "@/components/agents/agent-record-sheet";
+import { disciplineStanding, formatDisciplineSummary } from "@/lib/discipline-status";
 import { listAdminAgentDisciplines } from "@/lib/admin-api";
 import { DISCIPLINE_KIND_LABEL, SCENE_LABEL } from "@/lib/disciplines";
 import { describeRule } from "@/lib/trade-rule-format";
@@ -45,7 +46,7 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
           纪律与习惯
           {query.data && query.data.count > 0 ? (
             <span className="ml-2 text-[11px] font-normal text-muted-foreground">
-              {query.data.active_count}/{query.data.count} 生效
+              {formatDisciplineSummary(items)}
             </span>
           ) : null}
         </CardTitle>
@@ -133,23 +134,14 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
                       )}
                     </TableCell>
                     <TableCell label="状态">
-                      {item.status === "withdrawn" ? (
-                        <Badge variant="outline" className="text-[10px]">
-                          已撤销
-                        </Badge>
-                      ) : item.expired ? (
-                        <Badge variant="outline" className="text-[10px]">
-                          已过期
-                        </Badge>
-                      ) : item.effective ? (
-                        <Badge variant="secondary" className="text-[10px]">
-                          生效
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline" className="text-[10px]">
-                          已替代
-                        </Badge>
-                      )}
+                      {(() => {
+                        const standing = disciplineStanding(item);
+                        return (
+                          <Badge variant={standing.variant} className="text-[10px]">
+                            {standing.label}
+                          </Badge>
+                        );
+                      })()}
                     </TableCell>
                   </TableRow>
                 );
