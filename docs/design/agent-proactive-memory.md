@@ -279,7 +279,7 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | CLI inline / ACP 降级 | 静态段不丢；不每轮误判“配置变更”；`load_failed` 原因可见 | `test_prompt_system_channel.py`、`test_session_policy_runtime.py` |
 | 交接隔离 | 私聊/房间/用户不串；清空后不复活 | `test_handoff.py`、`test_room_agent_isolation.py`（跨 owner/不在房内 404、system 过滤、无附件） |
 | 恢复 / 原生记忆能力 | 支持/启用/最近传输可判定；原生记忆无事实为 unknown，不从 cli 名推断 | `test_session_settings.py` |
-| 前端 | 可配置策略、看到有效值与最近原因；Admin 能定位原因 | `agent-settings-sheet` / `AdminContextSessionPage`（typecheck/build/lint 通过；浏览器验收未执行，见 changelog 未覆盖） |
+| 前端 | 可配置策略、看到有效值与最近原因；Admin 能定位原因 | `agent-settings-sheet` / `AdminContextSessionPage`（`node --test` 579 通过；typecheck/build/lint EXIT 0；浏览器 mock 验收桌面/375px 抽屉可改 `daily` 并刷新读回，Admin 显示策略、最近原因、传输与 `config_version`；证据见 `docs/changelog.md` PR #364 条目） |
 
 ---
 
