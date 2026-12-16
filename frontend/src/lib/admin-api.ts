@@ -7,6 +7,7 @@ import {
 } from "@/lib/context-audit";
 import { promptListSearch, type AdminPromptListParams } from "@/lib/prompt-audit";
 import type { AccountRules } from "@/lib/account-types";
+import type { CommitmentListFact } from "@/lib/commitment-api";
 import type { TradeRulesPayload } from "@/lib/trade-rule-format";
 import type { DisciplinesPayload } from "@/lib/disciplines";
 import type {
@@ -868,6 +869,14 @@ export function listAdminAgentPage(params: {
 
 export function getAdminAgent(agentId: AgentId) {
   return adminRequest<AdminAgentDetail>("GET", `/admin/agents/${agentId}`);
+}
+
+/** 承诺与履约证据：和用户端同一份 domain verdict，后台只读。 */
+export function listAdminAgentCommitments(agentId: AgentId, limit = 50) {
+  return adminRequest<CommitmentListFact>(
+    "GET",
+    `/admin/agents/${agentId}/commitments?limit=${limit}`
+  );
 }
 
 export function listAdminAgentRuns(agentId: AgentId, page = 1, pageSize = 20) {

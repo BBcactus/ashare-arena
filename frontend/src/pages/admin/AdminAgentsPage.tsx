@@ -17,6 +17,7 @@ import { Markdown } from "@/components/ui/markdown";
 import { AgentRecordSheet, RecordField, RecordSection, formatRecordTime, durationText } from "@/components/agents/agent-record-sheet";
 import { AdminAgentAutonomyTab } from "@/pages/admin/AdminAgentAutonomyTab";
 import { AdminAgentChannelsTab } from "@/pages/admin/AdminAgentChannelsTab";
+import { AdminAgentCommitmentsTab } from "@/pages/admin/AdminAgentCommitmentsTab";
 import { AdminAgentOutputsTab } from "@/pages/admin/AdminAgentOutputsTab";
 import { AdminAgentMemoryTab } from "@/pages/admin/AdminAgentMemoryTab";
 import { AdminAgentSubscriptionsTab } from "@/pages/admin/AdminAgentSubscriptionsTab";
@@ -1046,6 +1047,7 @@ const AGENT_DETAIL_TABS = [
   "outputs",
   "rules",
   "channels",
+  "commitments",
   "apikeys",
   "runs",
   "cost",
@@ -1131,6 +1133,7 @@ export function AdminAgentDetailPage() {
             <TabsTrigger value="outputs">产出</TabsTrigger>
             <TabsTrigger value="rules">规则</TabsTrigger>
             <TabsTrigger value="channels">渠道</TabsTrigger>
+            <TabsTrigger value="commitments">承诺</TabsTrigger>
             <TabsTrigger value="apikeys">凭据</TabsTrigger>
             <TabsTrigger value="runs">运行账</TabsTrigger>
             <TabsTrigger value="cost">成本</TabsTrigger>
@@ -1160,6 +1163,9 @@ export function AdminAgentDetailPage() {
             </TabsContent>
             <TabsContent value="channels" className="mt-0">
               <AdminAgentChannelsTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="commitments" className="mt-0">
+              <AdminAgentCommitmentsTab agentId={detail.data.id} />
             </TabsContent>
             <TabsContent value="apikeys" className="mt-0">
               <ApiKeysTab agentId={detail.data.id} />
