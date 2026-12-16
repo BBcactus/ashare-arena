@@ -21,6 +21,7 @@ from app.agent.application.session_settings import ReportSessionSwitch
 from app.agent.infrastructure.models import ChatMessage, RunPrompt
 from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import SqlConversationRepository
+from app.agent.listener import __version__ as listener_version
 from app.agent.listener.acp.session_reuse import SessionRecord, encode_record, workdir_key
 from app.agent.listener.config_snapshot import CURRENT_CONFIG_TITLE
 from app.agent.listener.handoff import HANDOFF_TITLE
@@ -67,6 +68,12 @@ def section_text(bundle, key):
     """取快照里某一段的真实文本投影（按上报的 [start, end) 区间切片）。"""
     section = next(item for item in bundle["sections"] if item["key"] == key)
     return bundle["inline"][section["start"] : section["end"]]
+
+
+def row_section_text(row, key):
+    """落库的 prompt 行同样带 sections 与正文：按同一口径切出某一真实段。"""
+    section = next(item for item in row.sections if item["key"] == key)
+    return row.content[section["start"] : section["end"]]
 
 
 @pytest.mark.skipif(
@@ -413,7 +420,7 @@ for line in sys.stdin:
 )
 @pytest.mark.asyncio(loop_scope="session")
 async def test_installed_listener_machine_replacement(tmp_path, monkeypatch):
-    agent_id, headers = await create_agent()
+    agent_id, _ = await create_agent()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -424,14 +431,14 @@ async def test_installed_listener_machine_replacement(tmp_path, monkeypatch):
                 while not server.started:
                     await asyncio.sleep(0.05)
             await exercise_installed_listener(
-                tmp_path, agent_id, headers, f"http://127.0.0.1:{port}", monkeypatch
+                tmp_path, agent_id, f"http://127.0.0.1:{port}", monkeypatch
             )
         finally:
             server.should_exit = True
             await task
 
 
-async def exercise_installed_listener(tmp_path, agent_id, headers, base, monkeypatch):
+async def exercise_installed_listener(tmp_path, agent_id, base, monkeypatch):
     from app.agent.api.mcp_server import server as registry
 
     home = tmp_path / "home"
@@ -443,10 +450,28 @@ async def exercise_installed_listener(tmp_path, agent_id, headers, base, monkeyp
         response = await client.get("/api/v1/listener/package")
         response.raise_for_status()
 
+    async def enroll():
+        """这台机器独占 HOME 下另签一份身份，落盘路径与权限和当前安装器一致。
+
+        每台机器一份：A 的 key 随整个 home 一起退休，B 只认自己那份。
+        """
+        async with session_scope() as session:
+            key, _ = await IssueApiKey(SqlIdentityRepository(session)).execute(agent_id=agent_id)
+        key_path = agent_dir / "api-key"
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        key_path.write_text(key.strip() + "\n", encoding="utf-8")
+        key_path.chmod(0o600)
+        return key_path
+
     async def install(machine):
         package = tmp_path / machine
         with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
             archive.extractall(package)
+        # 包里的 listener 版本必须就是本仓库这一份：证明跑的是打包源码，不是碰巧能 import 的旧副本。
+        packaged_init = (package / "app" / "agent" / "listener" / "__init__.py").read_text(
+            encoding="utf-8"
+        )
+        assert f'__version__ = "{listener_version}"' in packaged_init
         await run(sys.executable, "-m", "venv", str(package / "env"))
         python = package / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         await run(python, "-m", "pip", "install", "-r", str(package / "requirements.txt"))
@@ -460,10 +485,10 @@ async def exercise_installed_listener(tmp_path, agent_id, headers, base, monkeyp
             encoding="utf-8",
         )
         wrapper.chmod(0o755)
-        return package, python, wrapper
+        return package, python, wrapper, await enroll()
 
     async def wake(machine, installation, cli, *, issuance_failure=False):
-        package, python, wrapper = installation
+        package, python, wrapper, key_path = installation
         home.mkdir(exist_ok=True)
         transcript = package / "transcript"
         transcript.write_text("", encoding="utf-8")
@@ -473,7 +498,6 @@ async def exercise_installed_listener(tmp_path, agent_id, headers, base, monkeyp
             USERPROFILE=str(home),
             PYTHONUTF8="1",
             PYTHONPATH="",
-            ARENA_API_KEY=headers["Authorization"].split()[1],
             TEST_MACHINE=machine,
             TEST_TRANSCRIPT=str(transcript),
         )
@@ -491,6 +515,9 @@ async def exercise_installed_listener(tmp_path, agent_id, headers, base, monkeyp
             str(wrapper),
             "--workdir",
             str(work),
+            # 凭据只走文件：命令行和 env 都不出现明文 key。
+            "--api-key-file",
+            str(key_path),
             "--once",
             "--no-sse",
             "--no-auto-update",
@@ -515,6 +542,8 @@ async def exercise_installed_listener(tmp_path, agent_id, headers, base, monkeyp
                 select(RunPrompt).where(RunPrompt.run_id == record.id, RunPrompt.used)
             )
             assert report and report.session_info["status"] == "completed", output[-5000:]
+            # 真实跑起来的是包里那份 listener（版本随 prompt 上报落库），不是仓库里可直接 import 的副本。
+            assert report.listener_version == listener_version, output[-5000:]
             reply = await session.scalar(
                 select(ChatMessage.content).where(
                     ChatMessage.batch_id == report.batch_id,
@@ -600,17 +629,23 @@ async def exercise_installed_listener(tmp_path, agent_id, headers, base, monkeyp
         }
     rotated, trace = await wake("B", b, "claude")
     assert (
-        rotated.rotated and "交接摘要" in trace[-1]["user"] and "adapter reply" in trace[-1]["user"]
+        rotated.rotated
+        and HANDOFF_TITLE in trace[-1]["user"]
+        and "adapter reply" in trace[-1]["user"]
     )
     async with session_scope() as session:
         agent = await session.get(Agent, agent_id)
         agent.role = "稳健打板"
     switched, trace = await wake("B", b, "claude")
-    assert switched.session_info["rebuild_key"] != report.session_info["rebuild_key"]
-    assert "session/load" not in [r["method"] for r in trace]
-    assert "稳健打板" in json.dumps(
-        next(r["system"] for r in trace if "system" in r), ensure_ascii=False
-    )
+    # 软配置（角色文案）不重建会话：硬键不变、续用上一会话；新角色由每轮动态
+    # current_config 段覆盖旧 system 文案（#370 的软/硬配置契约）。
+    assert switched.session_info["rebuild_key"] == report.session_info["rebuild_key"]
+    methods = [r["method"] for r in trace]
+    assert "session/load" in methods and "session/new" not in methods
+    old_config = row_section_text(report, "current_config")
+    new_config = row_section_text(switched, "current_config")
+    assert new_config.startswith(CURRENT_CONFIG_TITLE) and new_config != old_config
+    assert "角色：稳健打板" in new_config and "趋势跟随" not in new_config
 
     def snapshot_test_tool() -> str:
         """Runtime registration probe."""
@@ -620,7 +655,9 @@ async def exercise_installed_listener(tmp_path, agent_id, headers, base, monkeyp
     try:
         added, trace = await wake("B", b, "claude")
         assert added.session_info["rebuild_key"] != switched.session_info["rebuild_key"]
-        assert "snapshot_test_tool" in str(trace) and "Runtime registration probe." in str(trace)
+        # 工具段只渲染工具名（item 368 片 1）；描述只进重建签名，不进常驻 prompt。
+        assert "snapshot_test_tool" in str(trace)
+        assert "Runtime registration probe." not in row_section_text(added, "tools")
     finally:
         registry.remove_tool("snapshot_test_tool")
     removed, trace = await wake("B", b, "claude")
