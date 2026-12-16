@@ -1015,3 +1015,39 @@ def test_existing_heartbeat_never_yields_empty_baseline(tmp_path: Path) -> None:
         env_file, f'sleep() {{ :; }}\nwait_online 1.0.0 "{T0}"; echo "online_rc=$?"', env=env
     )
     assert "online_rc=0" in out.stdout, f"新心跳应通过水位验证：{out.stdout}{out.stderr}"
+
+
+# ---------------------------------------------------------------- listener 2.0 迁移提示
+
+
+def test_both_installers_print_the_workspace_migration_notice() -> None:
+    """listener 2.0（review P2）：安装/重装成功路径必须打印迁移边界。
+
+    工作区同步只接回「已上传」的 AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件与
+    服务端会话摘要；tools/ 自建脚本、自建 Skill、runs/、outputs/、程序依赖与 CLI 原生
+    会话不迁移。这条提示只在文档里等于没有——换机的人不会去读文档。
+    """
+    from app.agent.listener.install_scripts import PS1
+
+    # POSIX：提示函数存在，且调用点在「写 install.json 之后、回滚 else 之前」的成功分支里
+    body = _extract_function("do_install")
+    assert "print_migration_notice" in body
+    write_at = body.index('> "$INSTALL_FILE"')
+    notice_at = body.index("\n    print_migration_notice")
+    rollback_at = body.index("没连上服务端，已回滚")
+    assert write_at < notice_at < rollback_at, "迁移提示必须在成功分支里、报告成功之前打印"
+    notice = _extract_function("print_migration_notice")
+    for line in ("会接回", "不会迁移", "memory/archive/"):
+        assert line in notice, f"迁移提示缺少「{line}」"
+
+    # Windows：同一份边界，调用点在 Invoke-Install 报告成功之后
+    assert "function Show-MigrationNotice" in PS1
+    assert "    Show-MigrationNotice" in PS1
+    ps_notice = PS1[PS1.index("function Show-MigrationNotice") :]
+    ps_notice = ps_notice[: ps_notice.index("\n}")]
+    for line in ("会接回", "不会迁移", "memory/archive/"):
+        assert line in ps_notice, f"PowerShell 迁移提示缺少「{line}」"
+    # 调用点必须落在 Invoke-Install 里（而不是 Show-Status 之类的只读命令）
+    invoke = PS1[PS1.index("function Invoke-Install") :]
+    invoke = invoke[: invoke.index("\nfunction Show-Status")]
+    assert "Show-MigrationNotice" in invoke

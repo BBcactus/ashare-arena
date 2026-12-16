@@ -58,6 +58,16 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 
 function Say([string]$Text, [string]$Color = "Gray") { Write-Host $Text -ForegroundColor $Color }
 function Section([string]$Text) { Write-Host ""; Write-Host "== $Text ==" -ForegroundColor Cyan }
+# listener 2.0：安装/重装成功后打印迁移边界。工作区同步只接回「已上传」的
+# AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件与服务端会话摘要；本地自建资产
+# 不自动迁移，必须让用户看见，否则换机时会在不知情的情况下丢东西。
+function Show-MigrationNotice {
+    Say ""
+    Say "换机 / 重装提示（listener 2.0）：" "Yellow"
+    Say "  会接回：已上传的 AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件 + 服务端会话摘要（服务端优先，新模板不覆盖）"
+    Say "  不会迁移：tools/ 下的自建脚本、自建 Skill、runs/、outputs/、程序依赖、CLI 原生会话"
+    Say "  要保留的本地资产请自己带走；备份留档在 memory/archive/，不进普通记忆索引与场景召回"
+}
 
 function Assert-BaseUrl([string]$Url, [switch]$RequireHttps) {
     # 校验 -BaseUrl：只接受 http(s)://host[:port][/safe/path]，拒绝 userinfo（@）、
@@ -681,6 +691,7 @@ function Invoke-Install([bool]$IsUpdate) {
     Say "已连上：agent=$($status.agent_name) id=$AgentId v$($status.listener_version)" "Green"
     Say "开机自启已注册（任务计划 $TaskName）；日志 $LogFile"
     Say "apikey 文件：$KeyFile（已限制为当前用户）"
+    Show-MigrationNotice
 }
 
 function Show-Status {
@@ -837,6 +848,16 @@ fi
 
 say()  { printf '%s\n' "$*"; }
 section() { printf '\n== %s ==\n' "$*"; }
+# listener 2.0：安装/重装成功后打印迁移边界。工作区同步只接回「已上传」的
+# AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件与服务端会话摘要；本地自建资产
+# 不自动迁移，必须让用户看见，否则换机时会在不知情的情况下丢东西。
+print_migration_notice() {
+  say ""
+  say "换机 / 重装提示（listener 2.0）："
+  say "  会接回：已上传的 AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件 + 服务端会话摘要（服务端优先，新模板不覆盖）"
+  say "  不会迁移：tools/ 下的自建脚本、自建 Skill、runs/、outputs/、程序依赖、CLI 原生会话"
+  say "  要保留的本地资产请自己带走；备份留档在 memory/archive/，不进普通记忆索引与场景召回"
+}
 
 validate_base_url() {
   # 校验并规范化 --base-url：只接受 http(s)://host[:port][/safe/path]；
@@ -1491,6 +1512,7 @@ EOF
     say "已连上服务端（agent $AGENT_ID）"
     printf '{"version":"%s","cli":"%s","base_url":"%s","agent_id":"%s","workdir":"%s","key_file":"%s","unit_name":"%s","run_timeout":%s,"installed_at":"%s"}\n' \
       "$pkg_version" "$CLI" "$BASE_URL" "$AGENT_ID" "$WORK_DIR" "$KEY_FILE" "$UNIT_NAME" "$RUN_TIMEOUT" "$(date -u +%FT%TZ)" > "$INSTALL_FILE"
+    print_migration_notice
   else
     stop_listener
     say "没连上服务端，已回滚。日志：$LOG_FILE"; tail -20 "$LOG_FILE" 2>/dev/null || true

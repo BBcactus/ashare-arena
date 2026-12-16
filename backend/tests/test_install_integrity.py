@@ -1535,6 +1535,9 @@ def test_ps1_invoke_install_reinstall_waits_for_new_heartbeat_after_stopping_old
         assert result.returncode == 0, result.stdout + result.stderr
         assert _install_result_line(result.stdout) == "OK", result.stdout + result.stderr
         assert "已连上" in result.stdout
+        # listener 2.0（review P2）：成功路径必须打印迁移边界，否则换机会静默丢本地自建资产
+        assert "换机 / 重装提示（listener 2.0）" in result.stdout
+        assert "不会迁移" in result.stdout
         paths = server.paths
         status_positions = [
             index for index, path in enumerate(paths) if path.startswith("/api/v1/listener/status")
