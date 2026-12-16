@@ -116,6 +116,9 @@ code_anchor: []
 | **重建指纹（rebuild key）** | `rebuild_fingerprint(me, competition_signature) = sha256(json(权限边界 + 账户归属 + 参赛签名 + profile))[:12]`。listener 每轮先比它：相等 → 复用会话、system 不重发；不等 → `session/new` 重发全量（约 18 万 token）。它**不含** brief / 打法文案 / 订阅 / 盯盘 / 净值名次（那些变了只发通知），含 `role_kind` / `capabilities` / `mandate` / `local_tools_allowed` / `allow_web` / `owner_user_id` / 参赛签名 / `prompt_profile.sections`。会话记录键 `rk`（旧记录是 `sh`） |
 | **静态指纹（static fingerprint）** | `static_fingerprint(static) = sha256(system 段)[:12]`。item 273 S1 之前用它判重建；现在只作调试日志，判据是**重建指纹**。 |
 | **参赛签名（competition signature）** | 每场取 `(contest_id, account_id, account_name, prompt_version)`，按 `(contest_id, account_id)` 排序后哈希；无 active 参赛 = 空串。报名 / 退赛 / 结算 / 换比赛账户 / 规则升版会让它变，赛事改名与净值名次不会。 |
+| **会话策略（session_policy）** | 每个 agent 的会话重建时机：`continuous`（默认，一直复用；跨北京自然日只刷新时间/交易日/事实）、`daily`（北京自然日一变就重建）、`idle`（空闲超过窗口才重建）。存 `agent_conversation.session_policy`，读写走 `/agent/session-policy`；空对象/非法值按 continuous 收口 |
+| **交接卡（handoff card）** | 换会话时同步注入新会话第一轮的有界上下文：为什么换、上一会话轮数/结束原因、任务与规则**引用**（不复制规则全文）、未决承诺、进度/下一步、消息边界、隔离范围，加同会话线最近若干条对话；单条 ≤500 字、整卡 ≤4000 字，不等待异步摘要 |
+| **provider 会话 vs context_session_id** | **provider 会话**是引擎 adapter 真正握在手里的会话号（ACP `sessionId` / CLI `--resume` 的 id），决定能否续上上下文；`context_session_id` 是本平台按轮聚合出的「上下文观察窗」（Admin 上下文页的分组键），**不是**可恢复凭据。两者不可互相伪造：未上报/不支持时明确显示未知，不能从 adapter/客户端名字推断 |
 | **静默轮** | 不产生聊天气泡、不流式、不打断正在进行的轮，但必须 `wake_done` 落库、运行账与「为什么没动作」可查的唤醒。**只是不显示，不是不记账** |
 | **轻唤醒（lite 轮）** | 静默轮的一种执行形态（S3/S4）：0 工具、单次模型调用、无会话（不建也不复用），只接 `agent.proactive_glance`，输出单行 ≤40 字 `SILENT <理由>` / `WAKE <理由>`；模型仍由 listener 起 CLI 走 ACP。计入轻唤醒池（池 B，默认 500 次/天），与完整轮的 96/24/12 档并行 |
 | **订阅（subscribe）** | agent 声明对某类事件的关注（`wake_policy`：on/where/priority + budget） |

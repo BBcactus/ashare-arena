@@ -17,6 +17,7 @@ import type { UploadedAttachment } from "@/lib/room-types";
 import type {
   AcpReuseResult,
   AcpSessionListResult,
+  SessionPolicyResult,
   ActivityCategory,
   ActivityFact,
   ActiveTurnResult,
@@ -548,6 +549,34 @@ export function useSetAcpReuse(agentId: AgentId) {
     mutationFn: (enabled: boolean) =>
       apiPut<ToolResult<AcpReuseResult>>("/chat/acp-reuse", { enabled }, { agentId }).then((result) => result.fact!),
     onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "acp-reuse", agentId] });
+    },
+  });
+}
+
+/** 有效会话策略 + 最近一次换会话原因；与 listener 读同一份配置。 */
+export function useSessionPolicy(agentId: AgentId | null) {
+  return useQuery({
+    queryKey: ["agent", "session-policy", agentId],
+    queryFn: () =>
+      apiGet<ToolResult<SessionPolicyResult>>("/agent/session-policy", undefined, { agentId }).then(
+        (result) => result.fact!,
+      ),
+    enabled: agentId != null,
+    staleTime: 30_000,
+  });
+}
+
+/** 改策略只影响下一轮；复用开关在另一份配置里，这里一并刷新有效态。 */
+export function useSetSessionPolicy(agentId: AgentId) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (policy: Partial<SessionPolicyResult["policy"]>) =>
+      apiPut<ToolResult<SessionPolicyResult>>("/agent/session-policy", policy, { agentId }).then(
+        (result) => result.fact!,
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "session-policy", agentId] });
       void qc.invalidateQueries({ queryKey: ["agent", "acp-reuse", agentId] });
     },
   });

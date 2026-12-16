@@ -37,6 +37,8 @@ class FakeClient:
         self.batches: list[tuple[str, dict]] = []
         #: 平台上用户点了「中断」（`turn_cancel_requested` 的返回值）
         self.cancel_requested = False
+        self.switch_reports: list[dict[str, str]] = []
+        self.consumed_rotates: list[dict[str, Any]] = []
 
     async def turn_state(self, batch_id: str) -> dict[str, bool]:
         return {"cancelled": False, "finished": False}
@@ -63,6 +65,34 @@ class FakeClient:
 
     async def finish_message(self, message_id: Any) -> None:
         return None
+
+    async def chat_messages(self, limit: int = 8) -> list[dict[str, Any]]:
+        return []
+
+    async def report_session_switch(
+        self,
+        *,
+        reason: str,
+        mode: str = "",
+        transport: str = "",
+        session_id: str = "",
+    ) -> None:
+        self.switch_reports.append(
+            {
+                "reason": reason,
+                "mode": mode,
+                "transport": transport,
+                "session_id": session_id,
+            }
+        )
+
+    async def consume_session_rotate(
+        self, *, request_id: str = "", requested_at: float = 0.0, line: str = ""
+    ) -> dict[str, Any]:
+        self.consumed_rotates.append(
+            {"request_id": request_id, "requested_at": requested_at, "line": line}
+        )
+        return {"consumed": True}
 
     async def cli_session(self, cli: str) -> str:
         return self.session_id

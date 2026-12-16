@@ -50,6 +50,14 @@ Object.assign(globalThis, {
       refetch() {},
     }),
     useSetAcpReuse: () => ({ mutate() {}, isPending: false, error: null }),
+    useSessionPolicy: () => ({
+      data: undefined,
+      isLoading: false,
+      isError: false,
+      error: null,
+      refetch() {},
+    }),
+    useSetSessionPolicy: () => ({ mutate() {}, isPending: false, error: null }),
   },
 });
 
@@ -76,7 +84,7 @@ const queriesStub =
 const agentQueriesStub =
   "data:text/javascript," +
   encodeURIComponent(
-    "const s = globalThis.sheetTestStubs; export const useAcpReuse = s.useAcpReuse, useSetAcpReuse = s.useSetAcpReuse;",
+    "const s = globalThis.sheetTestStubs; export const useAcpReuse = s.useAcpReuse, useSetAcpReuse = s.useSetAcpReuse, useSessionPolicy = s.useSessionPolicy, useSetSessionPolicy = s.useSetSessionPolicy;",
   );
 
 const connectCardStub = "data:text/javascript,export const AgentConnectCard = globalThis.sheetTestConnectCard;";

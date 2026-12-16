@@ -15,8 +15,8 @@
 
 可空、无回填、无默认值：历史行都是「没补看过」，语义就是 NULL。
 
-Revision ID: 20261298_quiet_backlog
-Revises: 20261297_trading_checks
+Revision ID: 20261299_quiet_backlog
+Revises: 20261298_session_policy
 Create Date: 2026-12-16 15:10:00.000000
 """
 
@@ -27,8 +27,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision: str = "20261298_quiet_backlog"
-down_revision: str | None = "20261297_trading_checks"
+revision: str = "20261299_quiet_backlog"
+down_revision: str | None = "20261298_session_policy"
 branch_labels = None
 depends_on = None
 

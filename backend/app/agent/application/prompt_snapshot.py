@@ -3,30 +3,43 @@
 import hashlib
 import json
 from dataclasses import replace
+from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import column, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.agent.application.chat import ListMessages
 from app.agent.application.prompt_report import ReportPrompt
+from app.agent.domain.models import AgendaStatus
 from app.agent.domain.tool_capabilities import tool_item
 from app.agent.infrastructure.models import RunPrompt
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
+from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
-from app.agent.listener.acp.session_reuse import build_handoff_summary, decode_record
+from app.agent.listener.acp.session_reuse import (
+    SessionRecord,
+    build_handoff_summary,
+    decode_record,
+    line_key,
+    owner_scope_key,
+    session_reuse_decision,
+)
+from app.agent.listener.config_snapshot import config_fingerprint
 from app.agent.listener.memory_files import memory_index_from_files
 from app.agent.listener.prompt import (
     EventDelta,
     build_resume_sections,
     rebuild_fingerprint,
+    room_context_from_payload,
     room_prompt_signature,
     section_spans,
     split_prompt,
     split_sections,
     wake_context,
 )
+from app.agent.listener.session_policy import context_refresh_text, parse_policy
 from app.identity.application.agent_environment import (
     contest_rows,
     environment_snapshot,
@@ -62,6 +75,123 @@ async def locked_prompt_run(
     return run
 
 
+_TRADE_RULES = table(
+    "trade_rule",
+    column("id"),
+    column("agent_id"),
+    column("rule_type"),
+    column("enabled"),
+)
+
+
+async def _handoff_agenda(session: AsyncSession, agent_id) -> list[dict]:
+    """未决承诺引用（id/问题/到期），不复制正文；读取失败留给表格空值不阻塞 prompt。"""
+    try:
+        rows = await SqlAgentRepository(session).list_agenda(agent_id=agent_id, limit=50)
+    except Exception:  # noqa: BLE001 - 交接引用是辅助信息，读取失败不阻塞签发
+        return []
+    out: list[dict] = []
+    for item in rows:
+        if item.status not in (AgendaStatus.PENDING, AgendaStatus.DUE):
+            continue
+        out.append(
+            {
+                "id": item.id,
+                "title": item.question,
+                "due_at": item.due_at.strftime("%Y-%m-%d %H:%M") if item.due_at else "",
+            }
+        )
+    return out[:12]
+
+
+async def _handoff_rules(session: AsyncSession, agent_id) -> list[dict]:
+    """有效交易规则引用（只读投影，不 import trading ORM；只给 id/类型）。"""
+    try:
+        rows = (
+            await session.execute(
+                select(_TRADE_RULES.c.id, _TRADE_RULES.c.rule_type).where(
+                    _TRADE_RULES.c.agent_id == agent_id,
+                    _TRADE_RULES.c.enabled.is_(True),
+                )
+            )
+        ).all()
+    except Exception:  # noqa: BLE001 - 同上
+        return []
+    return [{"id": row.id, "rule_type": row.rule_type} for row in rows[:12]]
+
+
+async def _handoff_messages(
+    session: AsyncSession,
+    *,
+    agent,
+    payload: dict,
+    handoff_limit: int,
+    previous_owner_scope: str,
+    line: str,
+) -> tuple[list[dict], str, str]:
+    """按会话线/归属取有界最近消息；返回 `(messages, scope_text, scope_note)`。"""
+    if handoff_limit <= 0:
+        return [], "", ""
+    room = room_context_from_payload(payload)
+    try:
+        before_id = int(payload.get("message_id") or 0)
+    except (TypeError, ValueError):
+        before_id = 0
+    if room is not None:
+        scope = f"本卡属于群聊房间 #{room.room_id} 的会话线；只含该房间可见消息，不复制私聊。"
+        current_scope = owner_scope_key(agent.owner_user_id, line_key(room.room_id))
+        if previous_owner_scope and previous_owner_scope != current_scope:
+            return [], scope, "（上一会话归属已变化，旧消息未复制）"
+        repo = SqlRoomRepository(session)
+        room_row = await repo.get_room(room_id=int(room.room_id))
+        if (
+            room_row is None
+            or room_row.owner_user_id != agent.owner_user_id
+            or agent.id not in room_row.agent_ids
+        ):
+            # 不是当前 owner 的房、或本 agent 已不在房内：不复制任何房间消息（404 口径）
+            return [], scope, "（当前已不可见该房间会话，旧消息未复制）"
+        rows = await repo.list_messages(
+            room_id=int(room.room_id), limit=min(handoff_limit + 1, 51)
+        )
+        messages = [
+            {
+                "id": row.id,
+                "role": row.sender.value,
+                "content": row.content,
+                "recalled_at": row.recalled_at,
+            }
+            for row in rows
+            if row.sender.value in ("user", "agent")
+        ]
+        if before_id:
+            messages = [m for m in messages if int(m.get("id") or 0) < before_id]
+        return messages[-handoff_limit:], scope, ""
+    scope = "本卡属于当前 agent 与 owner 的私聊会话线；不跨房间、不带走群聊内容。"
+    current_scope = owner_scope_key(agent.owner_user_id, "")
+    if not previous_owner_scope or previous_owner_scope != current_scope:
+        # 老记录没有归属摘要 / owner 已换绑：不复制旧私聊（宁可少给背景，也不泄漏给换人后的 owner）
+        return [], scope, "（上一会话归属未知或已变化，旧私聊未复制）"
+    page = await ListMessages(SqlAgentRepository(session)).execute(
+        agent_id=agent.id,
+        before_id=before_id or None,
+        limit=min(handoff_limit + 1, 51),
+    )
+    messages = [
+        {
+            "id": item.get("id"),
+            "role": item.get("role"),
+            "content": item.get("content"),
+            "recalled_at": item.get("created_at") if item.get("recalled") else None,
+        }
+        for item in page.get("items", [])
+        if item.get("role") in ("user", "agent")
+    ]
+    if before_id:
+        messages = [m for m in messages if int(m.get("id") or 0) < before_id]
+    return messages[-handoff_limit:], scope, ""
+
+
 async def issue_prompt(
     session: AsyncSession,
     identity: AgentIdentity,
@@ -76,6 +206,9 @@ async def issue_prompt(
     event_cursor: int | None,
     memory_enabled: bool,
     memory_notices: list[str],
+    session_policy: dict | None = None,
+    previous_session: dict | None = None,
+    workdir: str = "",
 ) -> dict:
     from app.agent.api.mcp_server import registered_tools
 
@@ -131,18 +264,109 @@ async def issue_prompt(
     )
     handoff = ""
     record = decode_record(candidate_record)
-    if candidate_key == key and rotation_reason and record and record.rebuild_key == key:
-        messages = []
-        if handoff_limit:
-            page = await ListMessages(SqlAgentRepository(session)).execute(
-                agent_id=agent.id,
-                before_id=ctx.event_payload.get("message_id") or None,
-                limit=handoff_limit,
-            )
-            messages = page["items"]
-        handoff = build_handoff_summary(
-            record, messages, reason=rotation_reason, limit=handoff_limit
+    payload = run.prompt_claim or {}
+    event_payload = payload.get("event_payload") if isinstance(payload, dict) else {}
+    event_payload = event_payload if isinstance(event_payload, dict) else {}
+    room = room_context_from_payload(event_payload)
+    line = line_key(room.room_id) if room is not None else ""
+    # 上一会话摘要：ACP 用候选记录；CLI 没有记录对象，由 listener 传 previous_session。
+    previous: dict[str, Any] = {
+        key_: value
+        for key_, value in (previous_session or {}).items()
+        if value is not None
+    }
+    if record is not None:
+        previous.setdefault("session_id", record.session_id)
+        previous.setdefault("turns", record.turns)
+        previous.setdefault("total_tokens", record.total_tokens)
+        previous.setdefault("stop_reason", record.stop_reason)
+        previous.setdefault("ended_at", record.ended_at)
+        previous.setdefault("rebuild_key", record.rebuild_key)
+        if record.owner_scope:
+            previous.setdefault("owner_scope", record.owner_scope)
+    if not candidate_key and record is not None:
+        candidate_key = record.rebuild_key
+    # 统一判定（服务端与 listener 本地共用 session_reuse_decision）：ACP 用候选记录，
+    # CLI 用 listener 传来的 previous_session 合成同形记录（allow_rotate=False）。
+    policy_data = session_policy if isinstance(session_policy, dict) else {}
+    policy = parse_policy(
+        policy_data,
+        enabled=policy_data.get("reuse_enabled") is not False,
+        env={},
+        default_rotate_tokens=int(policy_data.get("rotate_tokens") or 0),
+        default_handoff_turns=handoff_limit,
+    )
+    if not workdir:
+        workdir = record.workdir if record is not None else str(previous.get("workdir") or "")
+    decision_record: SessionRecord | None = record
+    if decision_record is None and str(previous.get("session_id") or "").strip():
+        decision_record = SessionRecord(
+            session_id=str(previous.get("session_id")),
+            workdir=workdir,
+            ended_at=float(previous.get("ended_at") or 0),
+            stop_reason=str(previous.get("stop_reason") or "end_turn"),
+            turns=int(previous.get("turns") or 0),
+            total_tokens=int(previous.get("total_tokens") or 0),
+            rebuild_key=str(previous.get("rebuild_key") or candidate_key),
+            owner_scope=str(previous.get("owner_scope") or ""),
         )
+    rotate_reason = ""
+    if rotation_reason or not decision_record:
+        decision_reason = rotation_reason
+        if not decision_record and not policy.reuse_enabled:
+            decision_reason = "会话复用已关闭（agent 设置或 ARENA_ACP_REUSE=0）"
+    else:
+        decision_reason, rotate_reason = session_reuse_decision(
+            decision_record,
+            rebuild_key=key,
+            workdir=workdir,
+            now=now.timestamp(),
+            policy=policy,
+            allow_rotate=record is not None,
+        )
+        rotation_reason = decision_reason
+    # 确定会复用（硬键一致且没有重建原因）才补跨日刷新；daily/idle/配置重建由交接卡说明。
+    reuse_possible = bool(decision_record) and not decision_reason
+    # 交接卡只在**确定换会话**时生成：复用命中不预置（每轮预置会白烧 token，且会让
+    # agent 误以为自己是新会话）；`session/load` 未预期失败由传输层补一行降级说明。
+    if handoff_limit > 0 and decision_record and decision_reason:
+        messages, scope_text, scope_note = await _handoff_messages(
+            session,
+            agent=agent,
+            payload=event_payload,
+            handoff_limit=handoff_limit,
+            previous_owner_scope=str(previous.get("owner_scope") or ""),
+            line=line,
+        )
+        agenda = await _handoff_agenda(session, agent.id)
+        rules = await _handoff_rules(session, agent.id)
+        trigger_id = event_payload.get("message_id")
+        boundary = (
+            f"触发消息 id={trigger_id}；只处理它和之后的新消息，上一会话已回执的指令不重播。"
+            if trigger_id is not None
+            else "只处理本轮唤醒事件；上一会话已回执的指令不重播。"
+        )
+        handoff = build_handoff_summary(
+            previous,
+            messages,
+            reason=decision_reason,
+            limit=handoff_limit,
+            agenda=agenda,
+            rules=rules,
+            boundary=boundary,
+            scope=scope_text,
+            line=line,
+            scope_note=scope_note,
+            now=now.timestamp(),
+        )
+    if reuse_possible and previous.get("ended_at"):
+        try:
+            prior_ended = float(previous["ended_at"])
+        except (TypeError, ValueError):
+            prior_ended = 0.0
+        refresh = context_refresh_text(prior_ended, now=now.timestamp())
+        if refresh:
+            ctx = replace(ctx, context_refresh=refresh)
     versions = {}
     memory = ""
     if memory_enabled:
@@ -167,6 +391,14 @@ async def issue_prompt(
         ),
         "local_tools_allowed": ctx.local_tools_allowed,
         "allow_web": ctx.allow_web,
+        "session_policy": session_policy or {},
+        "owner_user_id": str(agent.owner_user_id) if agent.owner_user_id else "",
+        "session_decision": {
+            "reason": decision_reason,
+            "rotate_reason": rotate_reason,
+            "reuse_hit": reuse_possible,
+        },
+        "config_version": config_fingerprint(ctx),
         "system": full.static,
     }
     for variant, parts in (("full", full), ("resume", resume)):

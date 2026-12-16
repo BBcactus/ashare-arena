@@ -1,17 +1,19 @@
 ---
-title: Agent 主动记忆设计（讨论稿）
-aliases: [agent-proactive-memory, 主动记忆, 核心记忆, 机械记忆, 程序记忆, 会话摘要, 承诺执行]
-status: draft
-updated: 2026-12-16
+title: Agent 主动记忆设计（定稿）
+aliases: [agent-proactive-memory, 主动记忆, 核心记忆, 机械记忆, 程序记忆, 会话摘要, 承诺执行, 会话续用, 静默补看]
+status: stable
+updated: 2026-12-17
 tags: [domain/agent, doc/design, doc/research, doc/memory]
 code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/agent/listener/prompt.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_graph.py, backend/app/agent/api/mcp_server.py, backend/app/agent/infrastructure/models.py, backend/app/shared/events/domain/catalog.py, backend/app/shared/events/domain/budget.py, backend/app/trading/domain/trade_rule.py, backend/app/trading/application/rules.py, backend/app/analysis/domain/patterns.py, backend/app/analysis/domain/screen_fields.py, frontend/src/components/agents/agent-memory-tab.tsx, frontend/src/pages/AgentMemoryTopicPage.tsx]
 ---
 
-# Agent 主动记忆设计（讨论稿）
+# Agent 主动记忆设计（定稿）
 
-> **状态：讨论稿 / 未实施。** 本文不是现有功能说明，也不授权改代码。
-> 文中 **【现状】** 都按 2026-12-16 的 `develop` 源码当场核对过；**【提案】** 都还没有对应实现。
-> 没有标注的段落是背景与设计理由。讨论稿优先让人读懂、能反驳、能沿现有能力分片，不以“系统完整”为目标。
+> **状态：设计定稿 / 分片实施中（2026-12-17）。** 决策已确定，不等于功能已全部上线；
+> 每片的实现状态见 §2.6 的进度表。文中 **【现状】** 在 2026-12-16 按 `develop` 源码核对，
+> **【本片】** 指 `BBcactus/agent-session-continuity` 这一片实际落地的代码，
+> **【提案】** 仍未实现。设计稿不替代源码查证：判断某能力是否可用，以当前代码、测试和
+> 实际传输为准，不以本文的愿望为准。
 
 ## 0. 一页：先分清「重要到什么程度」和「遇到什么该做什么」
 
@@ -89,16 +91,16 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 | 事实 | 位置 | 对设计的意义 |
 |---|---|---|
-| ACP 每个 agent 每个 CLI 记一个会话号，默认复用；**跨北京自然日必换新**；上轮不是 `end_turn`、workdir 不同、`rebuild_key` 不同、显式空闲窗口过期都不复用 | `backend/app/agent/listener/acp/session_reuse.py:307-345` | “每天换一次”是既有行为，不能把跨日重建当成故障；交接要覆盖这条路径 |
-| `session/load` 失败一律降级 `session/new`，轮次不失败 | `backend/app/agent/listener/acp/session_reuse.py`、`backend/app/agent/listener/acp/transport.py` | 恢复失败是正常降级，不是“会话没坏就不用交接” |
-| 交接摘要只在 ACP 分支的显式 `session_rotate` / token 阈值轮换、且本轮没有服务端 prompt 时生成；手动 `/new`、跨北京自然日自动换新、`rebuild_key` 变化重建、`load` 失败降级新建都不走同一段交接 | `backend/app/agent/listener/daemon.py:1846` 起 | 手动开新会话、自动跨日、配置重建、恢复失败是不同路径；不能因为都叫“换会话”就假定有同一份交接 |
-| `session_rotate` 服务端只写 `ra` / `rr`，当前核对到的消费点是 ACP 复用路径；CLI 路径没有对应消费点 | `backend/app/agent/api/mcp_server.py:3788`、`backend/app/agent/listener/daemon.py:1765-1860` | “写了轮换标记”不等于“下一轮真的换了”，验收要按实际传输看 |
-| 后台/配置变更提示不等于实际重建：listener 下轮比较已存 `stored_key` 与当前 `rebuild_key`，不同才换新会话 | `backend/app/agent/listener/daemon.py:1734-1745` | 配置事件到了、界面提示“需要重建”，都不能当成“已经重建”；要看下轮实际会话号 |
-| 手动 `/new` / `/resume` 是用户操作，和自动跨日、`rebuild_key` 重建不同；`/resume` 回填历史记录也不保证下轮一定复用 | 按实际传输核对 | 用户手动换会话 ≠ 自动轮换；能恢复历史 ≠ 会自动续用 |
-| 静态 prompt 只放 who / tools / closing；动态段放现在、owner 指令、事件增量、记忆索引、交接摘要；续用轮只发增量 | `backend/app/agent/listener/prompt.py:286-295`、`backend/app/agent/listener/prompt.py:2829-2844` | 新增的“核心约束 / 本场景必读”应落在动态段，不能塞进静态段 |
-| owner 持久指令文件由 listener 读取；首轮/内容变化时注入，续用轮按内容哈希门控，没变就省略 | `backend/app/agent/listener/daemon.py:1461-1468` | 这是现成的“身份级常驻锚点”，不需要新表 |
-| 系统提示走 system 通道还是 inline 会影响能否跨轮 resume；Codex CLI 的 inline 路径和关闭系统提示通道的 Claude CLI 都明确不续用 | `backend/app/agent/listener/daemon.py:1725-1854`、`backend/tests/test_prompt_rebuild_key.py:488-529` | 这是本项目的接入实现，不是外部客户端“天生不支持”；不能把“能否恢复历史”和“怎么交付静态规则”混为一谈 |
-| `SystemPromptState.system_channel` 取值 `inline` / `cli_flag` / `acp_session_new` / `reused`，并上报 `context_session_id`、`session.load_failed` | `backend/app/agent/listener/acp/transport.py`、`backend/app/agent/listener/daemon.py` | 可以拿它当“本轮实际通道”的证据，但不能拿它判断客户端原生记忆是否开启 |
+| ACP 每个 agent 每个 CLI 记一个会话号；上轮不是 `end_turn`、workdir 不同、`rebuild_key` 不同、显式空闲窗口过期都不复用。**旧实现跨北京自然日无条件换新；本片改为按 Agent 策略：默认持续复用，可选“每日重置”或“空闲后重置”** | `backend/app/agent/listener/acp/session_reuse.py`、`backend/app/agent/listener/session_policy.py` | “每天换一次”不再是默认；跨日靠动态段刷新时间/交易日/事实，而不是靠丢上下文。需要每日重置的 Agent 自己配 |
+| `session/load` 失败一律降级 `session/new`，轮次不失败 | `backend/app/agent/listener/acp/transport.py` | 恢复失败是正常降级；降级原因要可见（`load_failed`），且新会话必须拿到完整静态段 |
+| 交接只在 ACP 显式轮换 / token 阈值轮换且无服务端 prompt 时生成；**本片把同一张最小交接卡接到配置重建、跨日刷新、`session/load` 降级、`/new`、`/resume` 失败等所有“换会话”路径**；异步摘要仍后置 | `backend/app/agent/listener/daemon.py`、`backend/app/agent/listener/handoff.py`、`backend/app/agent/application/prompt_snapshot.py` | 换会话的路径不同，交接契约要相同；交接卡不等待摘要 |
+| `session_rotate` 服务端写 `ra`/`rr`；**本片补请求幂等键、服务端消费确认与 `/resume` 剥离旧请求**，listener 在判定轮换时先清除待轮换记录，成功/失败/重启都不重播 | `backend/app/agent/api/mcp_server.py`、`backend/app/agent/application/acp_sessions.py`、`backend/app/agent/listener/daemon.py` | “写了轮换标记”不等于“下一轮真的换了”；“换了一次”不等于“不会在重启后再换一次” |
+| 后台/配置变更提示不等于实际重建：listener 下轮比较已存 `stored_key` 与当前 `rebuild_key`，不同才换新会话。**本片把软配置（brief/style/playbook/订阅/显示名/额度文案）移出重建指纹，改为每轮下发“当前有效配置”动态段；硬变化（权限/身份/适配器不兼容）仍重建** | `backend/app/agent/listener/prompt.py`、`backend/app/shared/events/domain/config_diff.py`、`backend/app/agent/application/prompt_snapshot.py` | 不能靠“删指纹”让旧 system 文本永不更新：软配置必须有每轮可对账的权威来源 |
+| 手动 `/new` / `/resume` 是用户操作：`/new` 无条件重建并按北京自然日计时；`/resume` 写回历史记录前剥掉旧 `ra`/`rr`，避免恢复旧轮换请求 | `backend/app/agent/application/acp_sessions.py` | 用户手动换会话 ≠ 自动轮换；恢复历史 ≠ 自动续用 |
+| 静态 prompt 只放跨轮不变的身份/权限/工具契约；动态段放现在、交易日刷新、owner 指令、事件增量、配置增量、记忆索引、交接卡；续用轮只发增量 | `backend/app/agent/listener/prompt.py` | “核心约束 / 本场景必读”落动态段；软配置每轮取当前值，不塞进静态段 |
+| owner 持久指令文件由 listener 读取；首轮/内容变化时注入，续用轮按内容哈希门控，没变就省略 | `backend/app/agent/listener/daemon.py` | 这是现成的“身份级常驻锚点”，不需要新表 |
+| 系统提示走 system 通道还是 inline 会影响能否跨轮 resume；**本片修复 inline/降级路径：CLI inline 续用仍发全量（静态段不丢），并保存重建指纹；ACP 记录通道，inline 会话续用时发全量；不再因“没存指纹”每轮误判配置变更** | `backend/app/agent/listener/transport.py`、`backend/app/agent/listener/acp/transport.py`、`backend/app/agent/listener/daemon.py` | 这是本项目的接入实现，不是外部客户端“天生不支持”；降级不能以牺牲静态规则为代价 |
+| `SystemPromptState.system_channel` 取值 `inline` / `cli_flag` / `acp_session_new` / `reused`，并上报 `context_session_id`、`session.load_failed` | `backend/app/agent/listener/acp/transport.py`、`backend/app/agent/listener/daemon.py` | 可以拿它当“本轮实际通道”的证据，但不能拿它判断客户端原生记忆是否开启；`context_session_id` 是审计分组键，不等于“可复用的 provider session” |
 
 **不能从仓库断定的事：** 某次实际运行到底走了哪条路径、现场 listener 是否开启了客户端原生记忆、
 用户那次漏跑是否发生在静默时段。这些都要看实际传输、事件、队列和回执，不能只看对话。
@@ -148,6 +150,136 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 文档里的 `limit_up_days_20`（近 20 交易日涨停次数）仍是 P1 设计，尚未实现 | [选股设计](stock-screener-design.md):308、`:393` | 60 日窗口可以把 N 做成参数，但当前没有这个字段 |
 | `screen_query` 筛候选，`candidate_get` 读候选，`order_place` 下单，`rule_add` / `rule_list` / `rule_remove` 管理交易规则 | `backend/app/agent/api/mcp_server.py:3904`、`:2573`、`:794`、`:3823` | 候选筛选和买入前复核是两个入口，目前没有共享的“涨停历史”判据 |
 | `zt_pool` 是收盘封板池，`zb_pool` 是“曾触及涨停但收盘未封住” | [术语表](../glossary.md) | “触板”和“封板”必须分开命名，不能用一个布尔混过去 |
+
+---
+
+### 2.6 定稿决议与实施状态（2026-12-17）
+
+**决议（不再反复）**
+
+| # | 决议 | 理由 |
+|---|---|---|
+| D1 | 不新增记忆表、不训练打分器、不把向量设为依赖。文件 + 现有四表 + 事件/任务为主 | 可审计、可回滚、无新外部依赖；召回不足时再用指标证明要不要加向量 |
+| D2 | 核心记忆（重要到什么程度）与机械记忆（遇到什么做什么）两个正交维度分开 | 混成一个“重要等级”会让硬约束被当成可淡忘的偏好 |
+| D3 | 硬约束必须落 `trade_rule` / 账户 `rules` / 平台闸门；“记住”不等于“会拦” | 数字归工具、判断归 agent、执行归风控 |
+| D4 | **会话默认持续复用**；跨北京自然日只刷新时间/交易日/事实，不无条件丢上下文。每日重置或空闲后重置是 per-agent 可选项 | 跨日不是换会话的理由；上下文连续性本身有价值 |
+| D5 | 软配置（brief/style/playbook/订阅/预算/autoexec/盯盘/显示名）不进重建指纹，每轮下发“当前有效配置”并声明覆盖旧快照；硬变化（权限/身份/owner/比赛/工具契约/房间）才重建 | 普通变更不能靠换会话生效，也不能让旧 system 文本永久滞后 |
+| D6 | 连续编辑只取最终有效状态：每轮整份当前配置，不依赖增量事件是否送达；事件只做通知/审计 | 事件会丢、会乱序；对账必须有一个幂等的权威来源 |
+| D7 | 任何“换会话”路径都走同一张最小有界交接卡（正常轮换 / 配置重建 / 跨日刷新 / load 降级 / `/new` / 恢复失败）；交接卡不等待异步摘要 | 新会话开工不能靠“事后摘要”；失败路径同样需要上下文 |
+| D8 | 交接卡严格按用户/房间/会话范围隔离，只给任务与约束引用、未决承诺、进度/下一步、消息边界；不复制大段历史与过期行情 | 隐私边界不能因为“交接方便”被打破 |
+| D9 | provider session 与 `context_session_id` 分开：前者是可 `load` 的真实会话，后者是审计分组键；不伪造复用，真实不支持要显式显示“不支持/未知” | 否则界面上“有会话号”会被误读成“能恢复” |
+| D10 | 原生记忆状态分“支持 / 实际启用 / 未知”，按适配器探测，不从客户端名字推断 | 同一客户端不同版本/配置能力不同 |
+| D11 | 静默补看由服务端按作用域生成原子批次，Listener 一轮呈现、按事件 ID 回执；静默期普通匹配事件不打扰，下一次合适唤醒主动看；P0/人类高优/隔离例外 | 防打扰不等于丢事件；合批必须有明确责任方和回执 |
+| D12 | 60 日收盘涨停只作为**可选规则示例**（一个评估器、选股与买入前两个入口），本片不启用任何真实条件 | 示例用于验证契约，不等于替用户做交易决策 |
+
+**实施状态（本仓库当前分支）**
+
+> “本片实现”= 代码、测试与用户/Admin 入口同 PR 落地；“另一分支/P1”= 只有契约与接点，
+> 未在本分支运行验证，不按已实现对外宣称。
+
+| 能力 | 状态 | 证据 / 接点 |
+|---|---|---|
+| 会话策略（持续 / 每日 / 空闲后重置）+ 每 agent 配置 | 本片实现 | `listener/session_policy.py` + `application/session_settings.py`、`agent_conversation.session_policy`、Agent 管理页 / Admin 会话详情 |
+| 跨日刷新（时间/交易日/事实，不丢上下文） | 本片实现 | 续用轮 `context_refresh` 动态段 + 工具 `as_of` 口径 |
+| 软配置每轮权威下发 / 硬变化才重建 | 本片实现 | `config_fingerprint`（软）与 `rebuild_fingerprint`（硬）分离；`current_config` 动态段 |
+| 恢复 / 原生记忆能力三态 | 本片实现状态投影（原生记忆真实探测仍 P1） | `session_settings._capabilities`：恢复支持/启用/最近传输可判定，原生记忆没有适配器事实就 `unknown`，不从 cli 名推断；Admin 会话详情展示 |
+| 最小有界交接卡 | 本片实现 | `listener/handoff.py`、`prompt_snapshot.issue_prompt`、`test_handoff.py` |
+| `session_rotate` 幂等 / 消费 / 重启不重播 | 本片实现 | `RequestSessionRotate(..., request_id, line)`、`ConsumeSessionRotate`、`test_acp_session_rotation.py`、`/resume` 剥离 |
+| inline / 降级通道不反复重建 | 本片实现 | CLI inline 发全量并保存指纹；ACP 记录通道 |
+| 静默补看 + 异构合批 | **另一分支实现**；本片只定契约与接点 | §2.7；本片不改事件 publish/claim、合批、静默、`wake_done`、事件 UI |
+| 后台摘要 / `memory/session/` | P1，未实现 | §8；本片留水位/幂等/交接优先的接点 |
+| `session_search` / 原话检索 | P1，未实现 | §9 |
+| 核心记忆常驻/场景必取 | P0 约定 + P1 工具 | §4；本片只落 prompt 接点 |
+| 60 日涨停评估器 | P1，未实现 | §7 |
+| 承诺执行证据 | P1，未实现 | §6 |
+
+### 2.7 静默补看与异构合批（设计契约，交事件分支实现）
+
+**问题**：静默期收到多条类型不同、价值不同的匹配事件（涨停、规则、资讯、行情），
+当前链路只会各自排队/各自唤醒，容易出现“处理 1 条时又错过 2 条”，或者静默结束后
+只看到最后一条。反过来，若静默期每条都唤醒，就退化成打扰。
+
+**契约**
+
+1. **作用域与原子批次由服务端负责**：同一 `(agent_id, 会话线 room_id)` 的就绪事件，
+   由服务端按“下一轮唤醒”生成一个原子批次；批次内的成员、顺序、去重键一次定死，
+   Listener 不做二次挑选。
+2. **Listener 一轮呈现**：一个批次只触发一轮 CLI/ACP；prompt 里按“先任务、后背景”
+   呈现，明确哪些是待办、哪些只是背景。
+3. **按事件 ID 回执**：Listener 完成后按批次内每个事件的 `event_id` 逐条回执
+   （已处理 / 跳过及原因），不能只回一个批次总数；漏执行必须能从回执查到原因。
+4. **积压合并顺序**：处理 1 时积压了 2 涨停、3 规则、4 资讯、5 行情 → 下一轮合并为
+   一个批次；顺序按“硬约束/任务 > 涨停 > 规则变更 > 资讯 > 行情”，同一优先级按事件时间。
+5. **静默期普通匹配事件不打扰**：进入就绪队列，不立即唤醒；下一次合适唤醒
+   （静默结束、用户指令、P0）主动“补看”，并可追溯到批次与回执。
+6. **不重播旧指令**：已经回执/消费的指令不再作为“新任务”出现；历史只在
+   “上次做到哪”里以边界形式出现。
+7. **例外**：P0 事件、人类高优指令、隔离/安全事件不进入合批延迟，立即唤醒；
+   批次与回执仍要记录，便于审计。
+
+**本片的接点**（不改实现，只暴露可接的地方）：`WakeContext.quote_snapshot` /
+`quiet_news_digest` 已有“静默后首轮附一次”的语义；`config_changed` 已有 `dedupe_key`；
+`event_delta` 已有 `event_cursor`。事件分支在此之上实现批次与逐条回执，本片不重复造。
+
+### 2.8 会话续用、配置生效与交接（本片实现契约）
+
+**会话策略**（`listener/session_policy.py`，服务端 `agent_conversation.session_policy`）
+
+- `mode=continuous`（默认）：同一 agent、同一 CLI、同一工作区、同一会话线，上轮正常结束即可复用；
+  **跨北京自然日不重建**。
+- `mode=daily`：按北京自然日重置（用户显式选择；不是默认）。
+- `mode=idle`：空闲超过 `idle_minutes` 后重置（0 = 不按空闲重置）。
+- 不论哪种模式：上轮非 `end_turn`、workdir 变化、硬 `rebuild_key` 变化、`reuse_enabled=false`
+  都不复用；原因写进 progress 与会话审计。
+- CLI 与 ACP 使用同一份策略；CLI 裸会话号与 ACP 记录各自存储，不互相冒充。
+
+**跨日刷新**：复用命中但记录结束时间与当前不在同一北京自然日时，续用轮追加
+`context_refresh` 段：明确“上一轮结束于 X、现在是 Y、今天是否交易日”，并要求
+交易事实（日期/持仓/资金/涨停/规则）以本轮工具 `as_of` 为准；不复制昨日行情。
+
+**配置生效**：
+
+- `rebuild_fingerprint` 只含硬字段：`role_kind/trading_enabled/capabilities/mandate/
+  local_tools_allowed/allow_web/owner_user_id/competition/room/sections/max_chars`。
+- `config_fingerprint` 含软字段：`name/role/brief/style/horizon/allowed_playbooks/
+  forbidden/playbook/additional_playbooks/subscriptions/budget/autoexec_enabled/watch_count`。
+- 每轮（full 与 resume 都）追加 `current_config` 动态段，内容是服务端当前完整软配置，
+  首行声明“本段覆盖会话里可能过期的同类内容”；事件丢失也能对账，连续编辑只映射最终状态。
+- 硬变化仍重建；软变化**不重建**，也不靠删指纹让旧文本“自然过期”。
+
+**最小有界交接卡**（`listener/handoff.py`）：
+
+| 字段 | 来源 | 边界 |
+|---|---|---|
+| 为什么换 / 何时换 | 轮换原因、`session_rotate` 请求、配置差异、load 失败 | 原因必须可读，不写“系统需要” |
+| 任务与有效规则引用 | 当前唤醒事件、`agenda_item`、`trade_rule` 的 id/标题 | **引用 id，不复制全文**；不复制大段历史 |
+| 未决承诺 | 当前 agent 的未完成 agenda/承诺（有则列 id 与到期） | 没有就写“无”，不编 |
+| 进度 / 下一步 | 上一轮 stop_reason、已完成/未完成 | 只给“做到哪、接着做什么” |
+| 消息边界 | 触发消息 id / event_cursor | 防止把已处理指令当新任务重播 |
+| 隔离 | `agent_id + owner_user_id + room_id` | 不跨用户/房间/私聊；显式清空/忘记后不得从旧卡复活 |
+
+交接卡在**同步路径**生成并随本轮 prompt 下发；异步摘要（P1）只能补充，不能成为下一轮
+开工的前置条件。
+
+**轮换消费**：`RequestSessionRotate` 带 `request_id`（幂等）；listener 判定轮换时先
+`ConsumeSessionRotate(request_id)` 清除待轮换标记（CAS），再启动新会话；失败/重启不会
+重播同一请求；重复请求返回同一状态；非 ACP 明确 `applied=false`，不假成功。
+
+### 2.9 本片验收增量
+
+| 场景 | 期望 | 测试层 |
+|---|---|---|
+| 默认跨日 | 复用同一 provider session；prompt 有 `context_refresh`，无昨日行情复制 | `test_session_policy.py`、`test_session_policy_runtime.py` |
+| `daily` / `idle` | 到期才重建；未到期不重建；原因可见 | 同上 + daemon 闸门测试 |
+| 普通配置变更两轮 | 不重建；第二轮 `current_config` 是新值；system 旧文本不生效 | `test_prompt_rebuild_key.py`（role / 订阅 / 显示名两轮） |
+| 连续改订阅/角色文案 | 只取最终状态；即使中途事件丢失也能对账 | 同上 |
+| 硬权限变化 | 重建；服务端权限校验仍拒越权 | `test_prompt_rebuild_key.py` + `test_chat_directive_auth.py` |
+| `/resume` 带旧轮换请求 | 请求被剥离，不重播 | `test_acp_session_rotation.py` |
+| 重复/并发 `session_rotate` | 只切一次；重复请求幂等；重启不重播 | 同上 |
+| CLI inline / ACP 降级 | 静态段不丢；不每轮误判“配置变更”；`load_failed` 原因可见 | `test_prompt_system_channel.py`、`test_session_policy_runtime.py` |
+| 交接隔离 | 私聊/房间/用户不串；清空后不复活 | `test_handoff.py`、`test_room_agent_isolation.py`（跨 owner/不在房内 404、system 过滤、无附件） |
+| 恢复 / 原生记忆能力 | 支持/启用/最近传输可判定；原生记忆无事实为 unknown，不从 cli 名推断 | `test_session_settings.py` |
+| 前端 | 可配置策略、看到有效值与最近原因；Admin 能定位原因 | `agent-settings-sheet` 支持持续/每日/空闲与关闭复用；非法空闲窗口在提交前拦截，保存失败保留输入并可重试，刷新后读回有效策略，375px 不横向溢出。`AdminContextSessionPage` 展示有效策略、最近切换原因、实际传输与配置版本，不展示私聊正文 |
 
 ---
 
@@ -742,7 +874,7 @@ session_search(
 
 ### 11.3 Prompt【提案】
 
-- 静态段主要放 who / tools / closing；核心约束、场景必读、交接摘要走动态段。
+- 静态段主要放 who / tools / closing；核心约束、场景必读、每轮生效配置、交接卡走动态段。
 - `MEMORY.md` 的 `## 常驻` 小节自动进入索引；不需要把 `SOUL.md` 全文塞进 prompt。
 - 盘前/复盘/买入前的 prompt 只加“必读指针 + 期望产物”，不复制主题全文。
 - 续用轮只发增量；新会话或重建轮发交接卡。不能让“摘要生成”成为 prompt 的前置条件。
@@ -771,7 +903,7 @@ session_search(
 
 | 阶段 | 交付 | 验收 | 不包含 |
 |---|---|---|---|
-| **P0 约定与指针** | `MEMORY.md` 的 `## 常驻` 小节约定；housekeeping 的“冷门不归档”规则；盘前/复盘/买入前 prompt 的必读指针；交接卡内容约定 | 新会话能看到锚点；复盘能看到上次教训；不靠摘要也能开工 | 不改表、不加向量、不做摘要任务 |
+| **P0 约定与指针** | 会话续用策略（默认持续、跨日刷新而非遗忘）+ 软配置每轮权威下发 + 最小交接卡；`MEMORY.md` 的 `## 常驻` 小节约定；housekeeping 的“冷门不归档”规则；盘前/复盘/买入前 prompt 的必读指针 | 新会话能看到锚点；复盘能看到上次教训；不靠摘要也能开工 | 不改表（会话策略列除外）、不加向量、不做摘要任务 |
 | **P1 执行闭环** | 承诺绑定任务与产物；执行回执分类；`session_search`；`memory/session/` 摘要任务（首次引入即排除出唤醒索引、普通主题检索和图谱）；60 日涨停共用一个评估器 + 选股条件 + 买入前检查 | 反向验收全部通过；60 日案例 A1–A12；摘要失败不阻塞新会话 | 不做账户级规则范围、不做原生记忆强依赖 |
 | **P2 适配与可选增强** | 原生能力探测与展示；中文改写问题的检索评测；必要时 pgvector 实验 | 按 adapter 的恢复/降级矩阵；向量只在指标证明需要时引入 | 不以向量为必经路径 |
 
@@ -779,7 +911,7 @@ session_search(
 
 | 场景 | 期望 |
 |---|---|
-| 跨日 | 会话换新；交接卡可用；新会话不靠旧行情 |
+| 跨日 | 默认续用同一会话；prompt 刷新时间/交易日/事实；不复制昨日行情；配了 `daily` 的才换新并给交接卡 |
 | 显式轮换 / token 阈值轮换 | 只切一次；交接成功；失败有可见原因 |
 | 连续改配置 | 该重建的重建；不该重建的不误切；用户能看到原因 |
 | 断线重启 | 未完成承诺仍能查到；未执行要显示失败/错过 |
@@ -828,7 +960,11 @@ session_search(
   实现前要先确认，不能假设。
 - **`memory/session/` 的 UI 行为未实测**：路径白名单允许、同步会扫描、索引和图谱会包含，这些是代码事实；
   但实际写入后的页面表现、索引截断情况没有跑过。
-- **本文没有运行测试**：这是纯文档讨论稿，所有“现状”来自源码与文档核对，不代表运行时验证。
+- **跨日复用的真实收益未量化**：本片按“默认持续复用”落地，收益（缓存命中、token 成本、连续性）要等
+  会话审计积累后再评估；如果实测显示跨日复用的成本更高，改回 `daily` 只是改一个 Agent 配置项。
+- **静默补看批次未在本分支实测**：§2.7 是设计契约，事件侧的批次/回执由另一分支实现并出实测证据；
+  本分支只保留 `event_cursor` / `dedupe_key` / `quiet_news_digest` 接点。
+- **本文的“现状”来自源码与文档核对**：除 §2.8 的会话策略与交接卡外，其余标注为“未实现”的能力都没有运行验证。
 
 ---
 

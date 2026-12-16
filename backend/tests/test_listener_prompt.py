@@ -140,8 +140,10 @@ def test_prompt_skips_empty_role_text_but_keeps_account_limits() -> None:
     """
     prompt = build_prompt(_ctx())
 
+    # 角色段用加粗标签；动态「本轮生效配置」里的「禁止：无」是每轮对账的权威行，
+    # 不是角色段多出来的空壳，所以这里只钉角色段的空标签。
     for label in ("人设", "买入逻辑", "卖出逻辑", "风控纪律", "注意事项", "风格", "持有周期", "禁止"):
-        assert label not in prompt
+        assert f"- **{label}**：" not in prompt
     assert "**角色设定**" in prompt
     assert "- **允许板块**：主板" in prompt
     assert "- **允许打法**：不限" in prompt
@@ -157,7 +159,7 @@ def test_prompt_renders_partial_role_description_only() -> None:
     assert "买入逻辑" not in prompt
     assert "- **允许板块**：主板" in prompt
     assert "- **允许打法**：不限" in prompt
-    assert "禁止" not in prompt
+    assert "- **禁止**：" not in prompt
 
 
 def test_non_trader_prompt_keeps_brief_but_drops_playbooks() -> None:

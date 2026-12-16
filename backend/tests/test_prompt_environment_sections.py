@@ -311,12 +311,16 @@ def test_rebuild_fingerprint_includes_competition_signature() -> None:
     assert rebuild_fingerprint(me, "sig-a") != rebuild_fingerprint(me, "sig-b")
     # v7（工具全放开 · S1）：tools 段改为全量渲染，存量会话要重建一次
     # v8（工具全放开 · S2）：清掉「不在工具清单里」的旧可见性文案，同样要重建
-    # v9（渠道身份 · 审计缺口 #8）：能力段补 IM 身份与 open_id 归并口径
-    assert PROMPT_BUILD_VERSION == 9
+    # v10（主动记忆第一片）：每轮追加「本轮生效配置」动态段，软配置不再靠重建感知。
+    assert PROMPT_BUILD_VERSION == 10
 
 
-def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:
-    """注入 system 的角色或打法名称变化时必须重建会话。"""
+def test_rebuild_fingerprint_ignores_soft_role_and_playbook_copy() -> None:
+    """软文案（brief/打法名/订阅/盯盘数）不进重建指纹，交给每轮 current_config 对账。
+
+    第一片的设计（`docs/design/agent-proactive-memory.md` §2.8）把「普通文案变更」与
+    「权限/身份硬变更」拆开：改人设、改订阅、改显示名不换会话；权限边界一变必须换。
+    """
     base = _me()
     copy_changed = _me(
         brief={"tagline": "进取"},
@@ -325,7 +329,7 @@ def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:
         watch_count=9,
     )
     assert base != copy_changed  # 字段确实多出来了
-    assert rebuild_fingerprint(base, "sig") != rebuild_fingerprint(copy_changed, "sig")
+    assert rebuild_fingerprint(base, "sig") == rebuild_fingerprint(copy_changed, "sig")
     # 权限边界一变就必须重建
     assert rebuild_fingerprint(base, "sig") != rebuild_fingerprint(
         _me(mandate={"max_position_pct": 0.1}), "sig"

@@ -332,6 +332,59 @@ export interface AcpReuseResult {
   retention: number;
 }
 
+/** 会话策略的三档（与 listener `session_policy.py` 同口径）。 */
+export type SessionMode = "continuous" | "daily" | "idle";
+
+export interface SessionPolicySettings {
+  mode: SessionMode;
+  idle_minutes: number;
+  rotate_tokens: number;
+  handoff_turns: number;
+}
+
+/** listener 真正换会话后上报的短原因（不含私聊正文）。 */
+export interface SessionSwitchInfo {
+  /** epoch 秒 */
+  at: number;
+  reason: string;
+  mode: string;
+  transport: "acp" | "cli" | string;
+  session_id: string;
+  line: string;
+}
+
+export type CapabilitySupport = "supported" | "unsupported" | "unknown";
+
+export interface SessionCapabilities {
+  session_recovery: {
+    supported: CapabilitySupport;
+    enabled: "enabled" | "disabled" | "unknown";
+    observed_transport: string;
+    reason: string;
+  };
+  native_memory: {
+    supported: CapabilitySupport;
+    enabled: "enabled" | "disabled" | "unknown";
+    reason: string;
+  };
+}
+
+export interface SessionPolicyResult {
+  policy: SessionPolicySettings;
+  effective: SessionPolicySettings & {
+    mode_label: string;
+    reuse_enabled: boolean;
+  };
+  supported: boolean;
+  cli: string;
+  supported_reason: string;
+  last_switch: SessionSwitchInfo | null;
+  modes: { value: SessionMode; label: string }[];
+  /** GET 带上；PUT 只回 policy/effective，不重复能力探测 */
+  capabilities?: SessionCapabilities;
+  message?: string;
+}
+
 /** 活动分类（后端 `ActivityCategory` 同一套取值） */
 export type ActivityCategory =
   | "trade"

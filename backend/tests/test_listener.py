@@ -423,6 +423,21 @@ class FakeTurnClient:
         self.messages: list[dict] = []
         # batch → turn 状态（重投幂等检查用；默认「没跑过、没取消」）
         self.turn_states: dict[str, dict[str, bool]] = {}
+        # 会话策略/换会话上报/轮换消费：默认按「服务端未配置、消费成功」返回，
+        # 具体行为由各个用例覆盖（见 test_session_policy / test_acp_session_rotation）。
+        self.switch_reports: list[dict] = []
+        self.consumed_rotates: list[dict] = []
+        self.cas_conflicts = 0
+
+    async def session_policy(self) -> dict:
+        return {}
+
+    async def report_session_switch(self, **info: object) -> None:
+        self.switch_reports.append(dict(info))
+
+    async def consume_session_rotate(self, **info: object) -> dict:
+        self.consumed_rotates.append(dict(info))
+        return {"consumed": True}
 
     async def turn_state(self, batch_id: str) -> dict[str, bool]:
         return self.turn_states.get(
@@ -465,6 +480,20 @@ class FakeTurnClient:
         self.session_batch_id = batch_id
         self.session_id = session_id
         self.session_writes.append(session_id)
+
+    async def set_cli_session_cas(
+        self,
+        cli: str,
+        session_id: str,
+        *,
+        expected: str,
+        batch_id: str = "",
+    ) -> bool:
+        if expected != self.session_id:
+            self.cas_conflicts += 1
+            return False
+        await self.set_cli_session(cli, session_id, batch_id=batch_id)
+        return True
 
     async def done(
         self,
@@ -570,7 +599,8 @@ async def test_run_session_uses_turn_events_when_batch_present(
     assert client.kinds() == ["reset", "progress", "delta", "done"]
     assert client.batches[-1][1]["payload"]["text"] == "PONG"
     assert client.batches[-1][1]["payload"]["timing"]["resumed"] is False
-    assert client.session_writes == ["sid-1"]  # 会话号落库，下一轮可续用
+    # 会话号落库，下一轮可续用；同轮还会写重建键与结束时间元数据（JSON），不是会话号
+    assert [row for row in client.session_writes if not row.startswith("{")] == ["sid-1"]
 
 
 async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypatch) -> None:
@@ -2087,7 +2117,7 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     assert "## 你是谁" not in str(seen["prompt"])
     # 工作目录稳定在 agent 级（否则 --resume 找不到会话）
     assert str(seen["cwd"]).endswith("agent-d51d9b8e-4a3b-4733-9f2c-000000000007")
-    assert client.session_writes == ["sid-new"]
+    assert [row for row in client.session_writes if not row.startswith("{")] == ["sid-new"]
 
 
 async def test_run_session_retries_full_prompt_when_resume_fails(
@@ -2145,7 +2175,7 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     assert "## 你是谁" in commands[1][-1]
     assert "## 现在什么情况" in prompts[1]
     # 先清掉坏会话号，再写入新一轮的
-    assert client.session_writes == ["", "sid-2"]
+    assert [row for row in client.session_writes if not row.startswith("{")] == ["", "sid-2"]
     assert client.kinds().count("reset") == 2  # 重跑前 reset，覆盖半截内容
     assert client.batches[-1][1]["payload"]["text"] == "重跑成功"
 

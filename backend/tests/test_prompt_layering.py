@@ -276,7 +276,7 @@ def test_required_sections_survive_minimal_profile() -> None:
     split = split_prompt(_full_ctx(prompt_profile={"sections": ["situation"]}))
     keys = [section.key for section in split.sections]
 
-    assert keys == [*PROMPT_SECTION_KEYS, "situation", "memory"]
+    assert keys == [*PROMPT_SECTION_KEYS, "situation", "current_config", "memory"]
     assert split.static == _static(_full_ctx())
 
 
@@ -319,6 +319,7 @@ def test_resolve_prompt_profile_defaults_and_clamps() -> None:
     default = resolve_prompt_profile({})
     assert default["sections"] == list(PROMPT_SECTION_KEYS) + [
         "situation",
+        "current_config",
         "memory",
         "market_stream",
         "event_delta",
@@ -381,7 +382,9 @@ def test_allowed_boards_render_in_role_section() -> None:
     assert "- **允许板块**：主板 / 创业板 / 科创板 / 北交所" in split.full
     role = next(section for section in split.sections if section.key == "role")
     assert "允许板块" in role.text
-    assert "允许板块" not in split.dynamic
+    # 动态「本轮生效配置」只说明「权限、mandate、允许板块不在此段」；具体板块只在 role。
+    assert "允许板块：主板" not in split.dynamic
+    assert "- **允许板块**" not in split.dynamic
 
 
 def test_empty_allowed_boards_default_to_main() -> None:

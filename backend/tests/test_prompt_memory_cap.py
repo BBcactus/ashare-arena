@@ -88,6 +88,7 @@ def test_prompt_has_no_memory_or_recent_sections() -> None:
         "config",
         "closing",
         "situation",
+        "current_config",
         "memory",
         "event_delta",
         "owner_notes",

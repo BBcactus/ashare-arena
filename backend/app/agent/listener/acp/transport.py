@@ -858,6 +858,12 @@ def spawn_argv(command: str | Sequence[str]) -> tuple[str, ...]:
     return argv
 
 
+LOAD_FAILED_NOTICE = (
+    "\n\n（上一轮会话恢复失败，本轮已新开会话；"
+    "以上为本轮最新事实，旧会话未完成的步骤以本轮任务为准。）"
+)
+
+
 async def run_acp_streaming(
     *,
     cli: str,
@@ -867,6 +873,9 @@ async def run_acp_streaming(
     session_id: str = "",
     resume_session_id: str = "",
     resume_prompt: str = "",
+    #: 上一轮复用的会话里是否真有 system 段（上一轮 channel != inline）。False 时
+    #: 本轮即使 `session/load` 成功，用户消息也必须带全量 prompt，否则角色/权限契约丢失。
+    resume_has_system: bool = True,
     system_prompt: str = "",
     prompt_dynamic: str = "",
     resume_prompt_dynamic: str = "",
@@ -1394,23 +1403,44 @@ async def run_acp_streaming(
         # item 227：通道已定（static 上 system / 动态段留用户消息），先回调给审计侧。
         # item 243 S1b：连「本轮实际用了哪个会话」一起回传——审计要按会话聚合，
         # 而会话号只有这里（`session/new` / `session/load` 的返回）才知道。
+        used_resume = bool(status["session_reused"] and resume_prompt)
+        # 上一轮是 inline（system 从没注入过）：会话可以续，但静态段必须整份补在
+        # 用户消息里。否则续用轮只发增量的「新的一轮」，agent 整轮没有角色契约。
+        resumed_without_system = used_resume and not resume_has_system
         if on_system_prompt is not None:
             await on_system_prompt(
                 SystemPromptState(
-                    channel=system_channel,
+                    # 上轮没有 system 的续用轮实际把静态段放进用户消息：通道记 inline，
+                    # 不再假装是 reused（Admin 才能看懂「复用了会话但 system 不在会话里」）。
+                    channel=(
+                        SYSTEM_CHANNEL_INLINE
+                        if resumed_without_system
+                        else system_channel
+                    ),
                     context_session_id=acp_session_id,
                     load_failed=load_failed,
+                    session_reused=bool(status["session_reused"]),
+                    resume_supported=bool(
+                        isinstance(capabilities, Mapping)
+                        and capabilities.get("loadSession") is True
+                    ),
                 )
             )
-        used_resume = bool(status["session_reused"] and resume_prompt)
-        prompt_text = resume_prompt if used_resume else prompt
-        if system_channel != SYSTEM_CHANNEL_INLINE:
+        prompt_text = prompt if resumed_without_system else (
+            resume_prompt if used_resume else prompt
+        )
+        if system_channel != SYSTEM_CHANNEL_INLINE and not resumed_without_system:
             # 静态段已经在会话的 system 里（本轮新注入，或上一轮遗留），用户消息只发动态段；
             # 动态段为空时只发一个短触发语，绝不能把 system prompt 再塞进用户消息。
             dynamic_text = (
                 resume_prompt_dynamic if used_resume else prompt_dynamic
             )
             prompt_text = dynamic_text or "请根据会话中的 system prompt 处理本轮唤醒。"
+        if load_failed:
+            # 复用判定通过但 load 真的失败：本轮按新会话全量跑，交接卡（只在计划换会话时
+            # 生成）没有预置。补一行可读的降级说明，避免 agent 把旧会话的进度当仍然有效。
+            # 必须放在动态段选择之后：否则 system 通道成功时会用 prompt_dynamic 覆盖掉它。
+            prompt_text = f"{prompt_text}{LOAD_FAILED_NOTICE}"
         prompt_future = asyncio.ensure_future(
             request(
                 "session/prompt",
@@ -1528,6 +1558,7 @@ async def run_acp_streaming(
             cancelled=cancelled,
         ),
         session_reused=bool(status["session_reused"]),
+        load_failed=load_failed,
         error_code=str(status["error_code"]),
     )
 

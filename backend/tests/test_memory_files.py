@@ -542,6 +542,8 @@ def test_prompt_carries_index_only() -> None:
         "config",
         "closing",
         "situation",
+        # 软配置每轮权威下发（续用轮也要对账；空配置也给版本与最少事实）
+        "current_config",
         "memory",
         "event_delta",
     ]

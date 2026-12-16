@@ -183,6 +183,15 @@ class AgentConversation(Base):
     acp_reuse_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
     )
+    #: 会话策略（`docs/design/agent-proactive-memory.md` §2.8）：
+    #: `{mode: continuous|daily|idle, idle_minutes, rotate_tokens, handoff_turns}`。
+    #: 复用开关仍走 `acp_reuse_enabled`（老字段保留兼容），这里只管「何时重建」。
+    session_policy: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: listener 上报的最近一次换会话原因：`{at, reason, mode, transport, session_id}`。
+    #: 只写短原因，不复制 prompt/私聊正文；用户端与 Admin 用它回答「为什么换了」。
+    session_last_switch: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
