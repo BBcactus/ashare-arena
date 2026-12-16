@@ -404,7 +404,11 @@ def test_admin_cookie_secure_effective_derives_from_https_base() -> None:
 
 def test_admin_cookie_secure_dev_defaults_off_even_with_https_base() -> None:
     """dev 本地 http://localhost 登录：留空不能推导出 Secure，否则登录态发不出去。"""
-    dev = Settings(app_env="dev", public_base_url="https://ashare-arena.cn")
+    # 本机 `.env` 可能显式写了 ADMIN_COOKIE_SECURE=false，显式钉住「留空」这一路径，
+    # 否则用例验的是环境而不是推导规则。
+    dev = Settings(
+        app_env="dev", public_base_url="https://ashare-arena.cn", admin_cookie_secure=None
+    )
     assert dev.admin_cookie_secure is None
     assert admin_cookie_secure_effective(dev) is False
 
