@@ -16,6 +16,11 @@ from dataclasses import dataclass, field
 from datetime import date, time
 from typing import Any, Protocol
 
+from app.analysis.application.limit_up_history_query import (
+    EvaluateLimitUpHistory,
+    LimitUpHistoryPort,
+    LimitUpHistoryRequest,
+)
 from app.analysis.domain.indicators import MATERIALIZED_TYPES
 from app.analysis.domain.screen_dsl import (
     Condition,
@@ -33,12 +38,14 @@ from app.analysis.domain.screen_fields import (
     FIELD_SPECS,
     IDENTITY_FIELDS,
     LHB_FIELD_NAMES,
+    LIMIT_UP_HISTORY_FIELD_NAME,
+    LIMIT_UP_HISTORY_WINDOW_DAYS,
     WINDOW_FIELD_NAMES,
     FieldSpec,
 )
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
-from app.shared.kernel.time import KLINE_READY, snapshot_as_of
+from app.shared.kernel.time import KLINE_READY, now_cn, snapshot_as_of
 
 EVIDENCE = (
     "选股引擎 analysis/screen：kline_daily（不复权）+ stock_flow + fact_valuation + "
@@ -117,13 +124,24 @@ class _Run:
     universe: ScreenUniverse
     matched: list[tuple[Values, list[_Leaf]]] = field(default_factory=list)
     leaf_results: dict[str, list[_Leaf]] = field(default_factory=dict)
+    #: 用到 `limit_up_seal_60d` 时：本次批量评估的窗口与计数（事实证据，不含逐票正文）。
+    limit_up_history_meta: dict[str, Any] | None = None
 
 
 class ScreenQuery:
     """结构化选股用例。构造注入读适配器，执行只做计算与投影。"""
 
-    def __init__(self, market: ScreenMarketPort) -> None:
+    def __init__(
+        self,
+        market: ScreenMarketPort,
+        *,
+        limit_up_history: LimitUpHistoryPort | None = None,
+        now: Any = None,
+    ) -> None:
         self._market = market
+        #: 近 60 日收盘涨停的只读事实端口；只有查询用到该字段时才批量读一次。
+        self._limit_up_history = limit_up_history
+        self._now = now or now_cn
 
     # -- 公共入口 -----------------------------------------------------------
     async def execute(self, payload: Any) -> ToolResult:
@@ -141,6 +159,8 @@ class ScreenQuery:
             "empty_reason": _empty_reason(run),
             "conditions": [condition.text for condition in parsed.conditions],
         }
+        if run.limit_up_history_meta is not None:
+            fact["limit_up_history"] = run.limit_up_history_meta
         if parsed.group_by:
             fact["groups"] = _groups(run)
         return ok(
@@ -178,6 +198,8 @@ class ScreenQuery:
             "near_miss": _near_miss(run),
             "suggested_relaxations": _relaxations(per_condition, len(run.universe.rows)),
         }
+        if run.limit_up_history_meta is not None:
+            fact["limit_up_history"] = run.limit_up_history_meta
         return ok(
             fact,
             evidence=EVIDENCE,
@@ -199,8 +221,9 @@ class ScreenQuery:
             raise _no_data(resolved)
         _ensure_fields_available(parsed, universe)
         _ensure_indicators_ready(parsed, universe)
-
         run = _Run(parsed=parsed, universe=universe)
+        if LIMIT_UP_HISTORY_FIELD_NAME in _query_fields(parsed):
+            await self._fill_limit_up_history(parsed, universe, run)
         for row in universe.rows:
             leaves = [
                 _Leaf(condition=condition, result=match_condition(condition, row))
@@ -211,6 +234,68 @@ class ScreenQuery:
             if evaluate(parsed.where, row) is True:
                 run.matched.append((row, leaves))
         return run
+
+    async def _fill_limit_up_history(
+        self, parsed: ParsedQuery, universe: ScreenUniverse, run: _Run
+    ) -> None:
+        """一次批量评估全 universe 的「扫描日之前近 60 个已结束交易日收盘涨停」。
+
+        与买入前复核共用 `EvaluateLimitUpHistory`（同一 as_of / 窗口 / 口径），
+        因此筛选和下单看到的三态结果逐票一致。未知不写 0：行值是 `unknown`，
+        条件 `= hit` / `= complete_no_hit` 都不会命中，证据写进 `items[].limit_up_history`。
+        """
+        if self._limit_up_history is None:
+            raise InvalidArgument(
+                f"字段 {LIMIT_UP_HISTORY_FIELD_NAME} 需要历史涨停事实端口（limit_up_history）",
+                code="screen.field_unavailable",
+                detail={"field": LIMIT_UP_HISTORY_FIELD_NAME, "table": "zt_pool"},
+            )
+        codes = tuple(str(row.get("code")) for row in universe.rows if row.get("code"))
+        result = await EvaluateLimitUpHistory(
+            self._limit_up_history, now=self._now
+        ).execute(
+            LimitUpHistoryRequest(
+                codes=codes,
+                as_of=universe.trade_date,
+                window_days=LIMIT_UP_HISTORY_WINDOW_DAYS,
+            )
+        )
+        fact = result.fact or {}
+        by_code = {str(item["code"]): item for item in fact.get("items", [])}
+        for row in universe.rows:
+            item = by_code.get(str(row.get("code")))
+            if item is None:
+                row[LIMIT_UP_HISTORY_FIELD_NAME] = None
+                row["_limit_up_history"] = None
+                continue
+            row[LIMIT_UP_HISTORY_FIELD_NAME] = item.get("status")
+            window = item.get("window") or {}
+            row["_limit_up_history"] = {
+                "status": item.get("status"),
+                "as_of": item.get("as_of"),
+                "window_start": window.get("start"),
+                "window_end": window.get("end"),
+                "window_days": window.get("days"),
+                "mode": item.get("mode"),
+                "min_times": item.get("min_times"),
+                "hit_dates": list(item.get("hit_dates") or ()),
+                "suspended_days": list(item.get("suspended_days") or ()),
+                "unknown_days": list(item.get("unknown_days") or ()),
+                "listed_date": item.get("listed_date"),
+                "insufficient_history": item.get("insufficient_history"),
+                "reason": item.get("reason"),
+                "gap": item.get("gap"),
+                "source": "zt_pool",
+            }
+        run.limit_up_history_meta = {
+            "field": LIMIT_UP_HISTORY_FIELD_NAME,
+            "as_of": fact.get("as_of"),
+            "window": fact.get("window"),
+            "counts": fact.get("counts"),
+            "gap": result.gap,
+            "evidence": result.evidence,
+            "scanned": len(codes),
+        }
 
     def _items(self, run: _Run) -> list[dict[str, Any]]:
         parsed = run.parsed
@@ -249,6 +334,14 @@ class ScreenQuery:
             ):
                 missing.append("lhb.not_collected")
             item["missing"] = missing
+            if LIMIT_UP_HISTORY_FIELD_NAME in _query_fields(parsed):
+                evidence = row.get("_limit_up_history")
+                if evidence is not None:
+                    item["limit_up_history"] = evidence
+                    if evidence.get("status") == "unknown":
+                        marker = f"{LIMIT_UP_HISTORY_FIELD_NAME}.unknown"
+                        if marker not in missing:
+                            missing.append(marker)
             if run.universe.sector_membership_fallback and _needs_sector(parsed):
                 marker = "sector.membership_as_of_today"
                 if marker not in missing:

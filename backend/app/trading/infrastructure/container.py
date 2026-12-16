@@ -6,6 +6,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 
+from app.analysis.infrastructure.limit_up_history_repository import (
+    SqlLimitUpHistorySessionMarket,
+)
 from app.core.config import Settings
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.infra.db import session_scope
@@ -33,6 +36,8 @@ class TradingContainer:
     trigger_engine: TriggerEngine
     #: principal → agent 档案（熔断巡检要 agent_id + 该 agent 的 mandate 阈值）
     agents: SqlAgentProfileAdapter
+    #: 买单前 agent 规则 `no_buy_if_limit_up_within` 用的只读历史涨停事实端口
+    limit_up_history: SqlLimitUpHistorySessionMarket
 
     @classmethod
     def build(
@@ -78,6 +83,7 @@ class TradingContainer:
             matcher=matcher,
             trigger_engine=trigger_engine,
             agents=SqlAgentProfileAdapter(),
+            limit_up_history=SqlLimitUpHistorySessionMarket(),
         )
 
     @asynccontextmanager

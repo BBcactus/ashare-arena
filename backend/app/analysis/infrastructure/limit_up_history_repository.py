@@ -25,6 +25,7 @@ from sqlalchemy.sql import TableClause
 from app.analysis.application.limit_up_history_query import LimitUpHistoryFacts
 from app.analysis.domain.limit_up_history import DayFact
 from app.shared.infra.columns import TEXT, TZ
+from app.shared.infra.db import session_scope
 
 # -- 跨域只读投影（analysis → marketdata）：列名与对端表一致，不 import 对端 ORM -------
 _KLINE_DAILY = table(
@@ -211,3 +212,17 @@ class SqlLimitUpHistoryMarket:
             )
         ).all()
         return {trade_date: int(count) for trade_date, count in rows}
+
+
+class SqlLimitUpHistorySessionMarket:
+    """自开短会话的只读端口：给下单前复核等持有自己事务的调用方用。
+
+    每次 `load` 开一条独立只读会话，不加入调用方的写事务、不持有行锁；
+    批量语义与 `SqlLimitUpHistoryMarket` 完全一致（同一份实现）。
+    """
+
+    async def load(
+        self, codes: list[str] | tuple[str, ...], dates: list[date] | tuple[date, ...]
+    ) -> LimitUpHistoryFacts:
+        async with session_scope() as session:
+            return await SqlLimitUpHistoryMarket(session).load(codes, dates)

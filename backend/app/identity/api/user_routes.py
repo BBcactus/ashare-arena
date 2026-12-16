@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.application.activity import ListMyActivity
@@ -488,6 +488,133 @@ async def my_agent_rules(user: UserDep, agent_id: UUID):
     async with trading_repo_scope() as repo:
         rules = await rules_uc.list_rules(repo, agent_id=agent.id)
     return api_ok({"agent_id": agent.id, **rules_uc.rules_payload(rules)})
+
+
+class OwnerRuleBody(BaseModel):
+    """owner 自己确认的一条硬约束（source=owner）。
+
+    与 agent 自己 `rule_add` 的规则分开记来源：owner 只能改/撤自己设的，
+    agent 复盘出来的纪律 owner 仍只看不改（「谁定的纪律谁负责」）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    rule_type: str = Field(..., min_length=1, max_length=64)
+    params: dict = Field(default_factory=dict)
+    note: str = Field("", max_length=200)
+
+
+class OwnerRulePatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    params: dict | None = None
+    enabled: StrictBool | None = None
+    note: str | None = Field(None, max_length=200)
+
+
+async def _require_owned_agent(user: UserDep, agent_id: UUID) -> UUID:
+    """规则写入口的归属校验：不是自己的 agent 一律 404（不泄露存在性）。"""
+    async with session_scope() as session:
+        agent = await _owned_agent(session, user, agent_id, include_deleted=True)
+    return agent.id
+
+
+def _rule_audit(
+    *, user: UserDep, action: str, rule: rules_uc.TradeRule, detail: dict
+) -> AuditRecord:
+    return AuditRecord(
+        actor_type="owner",
+        actor_id=user.username,
+        action=action,
+        subject_type="trade_rule",
+        subject_id=str(rule.id),
+        result="success",
+        detail={"agent_id": str(rule.agent_id), "rule_type": rule.rule_type.value, **detail},
+    )
+
+
+@router.post("/my/agents/{agent_id}/rules")
+async def my_agent_rule_add(user: UserDep, agent_id: UUID, body: OwnerRuleBody):
+    """owner 确认一条作用范围明确的硬约束（如「近 60 个已结束交易日收盘涨停过不买」）。
+
+    立即生效：下一次买入（直买/加仓/改单）按该规则复核，卖出不受影响。
+    `params.account_ids` 只能填该 agent 当前绑定的账户；不填 = 该 agent 全部账户。
+    """
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rule = await rules_uc.add_rule(
+            repo,
+            agent_id=owned,
+            rule_type=body.rule_type,
+            params=body.params,
+            note=body.note,
+            source="owner",
+        )
+        await audit_record(
+            repo.session,
+            _rule_audit(
+                user=user,
+                action="rule_add",
+                rule=rule,
+                detail={"params": rule.params, "note": rule.note, "source": rule.source},
+            ),
+        )
+        await repo.commit()
+    return api_ok(rule.to_payload())
+
+
+@router.patch("/my/agents/{agent_id}/rules/{rule_id}")
+async def my_agent_rule_update(
+    user: UserDep, agent_id: UUID, rule_id: int, body: OwnerRulePatchBody
+):
+    """改参数 / 启停 / 备注。只能改 owner 自己设的规则；agent 自设规则只读。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rule = await rules_uc.update_rule(
+            repo,
+            agent_id=owned,
+            rule_id=rule_id,
+            params=body.params,
+            enabled=body.enabled,
+            note=body.note,
+            require_source="owner",
+        )
+        await audit_record(
+            repo.session,
+            _rule_audit(
+                user=user,
+                action="rule_update",
+                rule=rule,
+                detail={
+                    "params": rule.params,
+                    "enabled": rule.enabled,
+                    "note": rule.note,
+                },
+            ),
+        )
+        await repo.commit()
+    return api_ok(rule.to_payload())
+
+
+@router.delete("/my/agents/{agent_id}/rules/{rule_id}")
+async def my_agent_rule_remove(user: UserDep, agent_id: UUID, rule_id: int):
+    """撤销 owner 自己设的约束（只删 source=owner；agent 纪律仍由 agent 自己维护）。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rule = await rules_uc.remove_rule(
+            repo, agent_id=owned, rule_id=rule_id, require_source="owner"
+        )
+        await audit_record(
+            repo.session,
+            _rule_audit(
+                user=user,
+                action="rule_remove",
+                rule=rule,
+                detail={"params": rule.params, "source": rule.source},
+            ),
+        )
+        await repo.commit()
+    return api_ok({"rule_id": rule_id, "removed": True})
 
 
 @router.get("/my/agents/{agent_id}/history")

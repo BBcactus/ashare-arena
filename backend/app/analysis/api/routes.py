@@ -31,6 +31,7 @@ from app.analysis.application.scoring import (
 )
 from app.analysis.application.screen_query import ScreenQuery, fields_catalog
 from app.analysis.domain.patterns import PatternOptions
+from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHistoryMarket
 from app.analysis.infrastructure.live_screen_store import SqlLiveScreenStore
 from app.analysis.infrastructure.pattern_repository import SqlPatternMarket
 from app.analysis.infrastructure.repository import SqlCandidateRepository
@@ -165,7 +166,10 @@ async def screen_query(
     `group_by`、`limit/offset`、`include`。字段清单走 `GET /screen/fields`；
     字段为 null 时任何条件都不命中，会记进 `items[].missing`。
     """
-    result = await ScreenQuery(SqlScreenMarket(session)).execute(query)
+    result = await ScreenQuery(
+        SqlScreenMarket(session),
+        limit_up_history=SqlLimitUpHistoryMarket(session),
+    ).execute(query)
     return api_ok(result.to_dict())
 
 
@@ -178,7 +182,10 @@ async def screen_explain(
 
     不返回个股列表（要列表用 `screen_query`），用于 agent 自查条件是否写得太严。
     """
-    result = await ScreenQuery(SqlScreenMarket(session)).explain(query)
+    result = await ScreenQuery(
+        SqlScreenMarket(session),
+        limit_up_history=SqlLimitUpHistoryMarket(session),
+    ).explain(query)
     return api_ok(result.to_dict())
 
 

@@ -16,6 +16,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from uuid import UUID
 
+from app.analysis.application.limit_up_history_query import LimitUpHistoryPort
 from app.core.config import Settings
 from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.audit.records import FULL_ACCESS, HELD_ACCESS, ORDER_ACCESS_KEY, AuditRecord
@@ -575,6 +576,7 @@ async def _buy_risk_gates(
     quote: QuoteView,
     today: date,
     now: datetime,
+    limit_up_history: LimitUpHistoryPort | None = None,
 ) -> None:
     """买单的平台授权/风控闸门（place_order 与 replace_order 共用）。
 
@@ -686,6 +688,9 @@ async def _buy_risk_gates(
         position=position,
         equity=snapshot.equity,
         today=today,
+        account_id=account_id,
+        limit_up_history=limit_up_history,
+        now=now,
     )
     if violation is not None:
         raise Forbidden(violation.message, code=violation.code, detail=violation.to_detail())
@@ -747,6 +752,7 @@ async def place_order(
     principal_id: UUID | None = None,
     now: datetime | None = None,
     protection_health: Callable[[], dict] | None = None,
+    limit_up_history: LimitUpHistoryPort | None = None,
 ) -> ToolResult:
     now = now or now_cn()
     side = parse_side(cmd.side)
@@ -991,6 +997,7 @@ async def place_order(
                 quote=quote,
                 today=today,
                 now=now,
+                limit_up_history=limit_up_history,
             )
 
         # ---- 入队 + 冻结（冻结按限价算，成交按实际价算） ----
@@ -1316,6 +1323,7 @@ async def replace_order(
     session_access: str = FULL_ACCESS,
     session_id: str | None = None,
     now: datetime | None = None,
+    limit_up_history: LimitUpHistoryPort | None = None,
 ) -> ToolResult:
     """改单：单事务原子「撤旧 + 建新」（执行链 §7.1）。
 
@@ -1631,6 +1639,7 @@ async def replace_order(
                 quote=quote,
                 today=today,
                 now=now,
+                limit_up_history=limit_up_history,
             )
 
         if order.filled_qty == qty:

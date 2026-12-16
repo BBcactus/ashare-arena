@@ -12,18 +12,24 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import date, time
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
-from app.shared.kernel.time import combine_cn
+from app.analysis.application.limit_up_history_query import (
+    EvaluateLimitUpHistory,
+    LimitUpHistoryPort,
+    LimitUpHistoryRequest,
+)
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.time import combine_cn, now_cn
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.models import Position
 from app.trading.domain.ports import TradingRepository
 from app.trading.domain.trade_rule import (
     CODE_UNKNOWN_TYPE,
+    LIMIT_UP_WITHIN_DEFAULT_DAYS,
     MAX_RULES_PER_AGENT,
     RuleContext,
     RuleType,
@@ -38,6 +44,8 @@ CODE_DUPLICATE = "rule.duplicate"
 CODE_LIMIT = "rule.limit"
 CODE_NOT_FOUND = "rule.not_found"
 CODE_BAD_SOURCE = "rule.bad_source"
+CODE_BAD_ACCOUNT_SCOPE = "rule.bad_account_scope"
+CODE_SOURCE_READONLY = "rule.source_readonly"
 
 SOURCES: frozenset[str] = frozenset({"agent", "owner"})
 
@@ -68,6 +76,7 @@ async def add_rule(
         )
     kind = parse_rule_type(rule_type)
     canonical = parse_rule_params(kind, params)
+    await ensure_rule_accounts_bound(repo, agent_id=agent_id, kind=kind, params=canonical)
     existing = await repo.get_rule_by_agent_type(agent_id, kind)
     if existing is not None:
         raise Conflict(
@@ -113,12 +122,86 @@ def rules_payload(rules: Sequence[TradeRule]) -> dict[str, Any]:
     }
 
 
-async def remove_rule(repo: TradingRepository, *, agent_id: UUID, rule_id: int) -> TradeRule:
+async def ensure_rule_accounts_bound(
+    repo: TradingRepository,
+    *,
+    agent_id: UUID,
+    kind: RuleType,
+    params: dict[str, Any],
+) -> None:
+    """规则 `account_ids` 非空时，每个账户必须是该 agent 当前有效绑定的账户。
+
+    防止把硬约束挂到别人的账户上（跨 owner/agent 隔离）；空数组表示该 agent 的
+    全部绑定账户，不需要逐个校验。
+    """
+    account_ids = [str(item) for item in params.get("account_ids") or ()]
+    if kind is not RuleType.NO_BUY_IF_LIMIT_UP_WITHIN or not account_ids:
+        return
+    bindings = await repo.list_bindings_by_agent(agent_id, active_only=True)
+    bound = {str(binding.account_id) for binding in bindings}
+    unknown = [item for item in account_ids if item not in bound]
+    if unknown:
+        raise InvalidArgument(
+            f"account_ids 含未绑定到该 agent 的账户：{unknown}；只能限定在自己当前绑定的账户",
+            code=CODE_BAD_ACCOUNT_SCOPE,
+            detail={"account_ids": unknown},
+        )
+
+
+async def remove_rule(
+    repo: TradingRepository,
+    *,
+    agent_id: UUID,
+    rule_id: int,
+    require_source: str | None = None,
+) -> TradeRule:
     rule = await repo.get_rule(rule_id)
     if rule is None or rule.agent_id != agent_id:
         raise NotFound(f"规则 {rule_id} 不存在", code=CODE_NOT_FOUND)
+    if require_source is not None and rule.source != require_source:
+        raise Forbidden(
+            f"规则 {rule_id} 由 {rule.source} 设定，只能由设定方修改或撤销",
+            code=CODE_SOURCE_READONLY,
+        )
     await repo.delete_rule(rule_id)
     return rule
+
+
+async def update_rule(
+    repo: TradingRepository,
+    *,
+    agent_id: UUID,
+    rule_id: int,
+    params: dict[str, Any] | None = None,
+    enabled: bool | None = None,
+    note: str | None = None,
+    require_source: str | None = None,
+) -> TradeRule:
+    """修改参数 / 启停 / 备注；`require_source` 限定只有设定方（如 owner）能改。"""
+    rule = await repo.get_rule(rule_id)
+    if rule is None or rule.agent_id != agent_id:
+        raise NotFound(f"规则 {rule_id} 不存在", code=CODE_NOT_FOUND)
+    if require_source is not None and rule.source != require_source:
+        raise Forbidden(
+            f"规则 {rule_id} 由 {rule.source} 设定，只能由设定方修改或撤销",
+            code=CODE_SOURCE_READONLY,
+        )
+    canonical = parse_rule_params(rule.rule_type, params) if params is not None else rule.params
+    await ensure_rule_accounts_bound(
+        repo, agent_id=agent_id, kind=rule.rule_type, params=canonical
+    )
+    updated = TradeRule(
+        id=rule.id,
+        agent_id=rule.agent_id,
+        rule_type=rule.rule_type,
+        params=canonical,
+        enabled=rule.enabled if enabled is None else enabled,
+        source=rule.source,
+        note=rule.note if note is None else note.strip(),
+        created_at=rule.created_at,
+    )
+    await repo.save_rule(updated)
+    return updated
 
 
 async def set_rule_enabled(
@@ -155,11 +238,18 @@ async def check_agent_rules(
     position: Position | None,
     equity: Decimal,
     today: date,
+    account_id: UUID | None = None,
+    limit_up_history: LimitUpHistoryPort | None = None,
+    now: datetime | None = None,
 ) -> RuleViolation | None:
     """下单前的规则闸门：无规则 / 非 BUY / 脚本路径（无 agent）一律放行。
 
     `orders_today` 只在存在启用的日频规则时才查库，避免每笔买单都多一次 count；
     日频按 **agent** 计（跨账户），否则多账户会绕开自设上限。
+
+    `no_buy_if_limit_up_within` 需要历史涨停事实：只有存在**作用到本账户**的该类型规则时，
+    才用 analysis 的公开评估器批量查一次（同一 as_of / 窗口 / 口径与选股字段一致）。
+    端口缺失时按 `unknown` 交给规则拒买（资料不足不默认放行），而不是静默放行。
     """
     if side is not Side.BUY or agent_id is None:
         return None
@@ -170,6 +260,20 @@ async def check_agent_rules(
     if any(rule.rule_type is RuleType.MAX_ORDERS_PER_DAY for rule in rules):
         orders_today = await repo.count_agent_orders_since(
             agent_id, combine_cn(today, time.min)
+        )
+    limit_up_within: dict[str, Any] | None = None
+    limit_rule = next(
+        (
+            rule
+            for rule in rules
+            if rule.rule_type is RuleType.NO_BUY_IF_LIMIT_UP_WITHIN
+            and _rule_applies_to_account(rule, account_id)
+        ),
+        None,
+    )
+    if limit_rule is not None:
+        limit_up_within = await _limit_up_within_facts(
+            limit_rule, code=code, as_of=today, port=limit_up_history, now=now
         )
     context = RuleContext(
         side=side,
@@ -183,5 +287,80 @@ async def check_agent_rules(
         position_value=position.market_value if position is not None else Decimal(0),
         equity=equity,
         orders_today=orders_today,
+        account_id=account_id,
+        limit_up_within=limit_up_within,
     )
     return evaluate_rules(rules, context)
+
+
+def _rule_applies_to_account(rule: TradeRule, account_id: UUID | None) -> bool:
+    scope = {str(item) for item in rule.params.get("account_ids") or ()}
+    return not scope or (account_id is not None and str(account_id) in scope)
+
+
+async def _limit_up_within_facts(
+    rule: TradeRule,
+    *,
+    code: str,
+    as_of: date,
+    port: LimitUpHistoryPort | None,
+    now: datetime | None,
+) -> dict[str, Any]:
+    """用与选股字段同一评估器核实单票窗口；查不到也回带证据的 `unknown`，不抛。"""
+    days = int(rule.params.get("days", LIMIT_UP_WITHIN_DEFAULT_DAYS))
+    min_times = int(rule.params.get("min_times", 1))
+    if port is None:
+        return {
+            "status": "unknown",
+            "as_of": as_of.isoformat(),
+            "window_start": None,
+            "window_end": None,
+            "hit_dates": [],
+            "gap": "rule.check_unavailable",
+            "reason": "本进程未装配历史涨停事实端口，无法核实窗口",
+        }
+    try:
+        clock = now_cn if now is None else (lambda: now)
+        result = await EvaluateLimitUpHistory(port, now=clock).execute(
+            LimitUpHistoryRequest(
+                codes=(code,),
+                as_of=as_of,
+                window_days=days,
+                min_times=min_times,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - 读库失败必须变成可解释的拒买，不是 500
+        return {
+            "status": "unknown",
+            "as_of": as_of.isoformat(),
+            "window_start": None,
+            "window_end": None,
+            "hit_dates": [],
+            "gap": "rule.check_failed",
+            "reason": f"核实历史涨停时读取失败：{exc}",
+        }
+    fact = result.fact or {}
+    items = fact.get("items") or []
+    item = next((row for row in items if str(row.get("code")) == code), None)
+    if item is None:
+        return {
+            "status": "unknown",
+            "as_of": as_of.isoformat(),
+            "window_start": (fact.get("window") or {}).get("start"),
+            "window_end": (fact.get("window") or {}).get("end"),
+            "hit_dates": [],
+            "gap": "rule.check_no_fact",
+            "reason": result.gap or "评估器没有返回该标的的窗口事实",
+        }
+    return {
+        "status": item.get("status") or "unknown",
+        "as_of": item.get("as_of") or fact.get("as_of"),
+        "window_start": item.get("window_start"),
+        "window_end": item.get("window_end"),
+        "hit_dates": list(item.get("hit_dates") or ()),
+        "unknown_days": item.get("unknown_days"),
+        "suspended_days": item.get("suspended_days"),
+        "insufficient_history": item.get("insufficient_history"),
+        "reason": item.get("reason"),
+        "gap": item.get("gap") or result.gap,
+    }
