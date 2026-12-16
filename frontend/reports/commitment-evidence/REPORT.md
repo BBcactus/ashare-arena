@@ -1,25 +1,25 @@
 # 盘前承诺履约验收报告（脱敏）
 
-日期：2026-12-17 · 分支：`BBcactus/agenda-commitment-evidence` · PR #368（未合并）
+日期：2026-12-17 · 分支：`BBcactus/agenda-commitment-evidence` · PR #368
 
 ## 1. 基线与工作区
 
 | 项 | 实际值 |
 |---|---|
 | 工作区 | `C:\Users\Administrator\orca\workspaces\ashare-arena\agenda-commitment-evidence`（独立 worktree） |
-| 任务交接时分支 tip | `2803f75c`（任务描述引用的上一轮 head 为 `7eadcc1f`） |
-| 本次 rebase 的 develop 基线 | `80f1ffaa31ad77dd7b68f0702389485cf1554aff`（`origin/develop`，含 #364/#365/#370） |
-| 当前 HEAD | `7290356a3e281ad64b70c4cb65281e6b782726ac` |
-| 领先 develop | 13 个提交（本功能累计，非本轮新增 13 个） |
+| 任务交接时分支 tip | `58837c19` |
+| 本次复核对齐的 develop 基线 | `80f1ffaa31ad77dd7b68f0702389485cf1554aff`（`origin/develop`，已含 #366/#370/#371） |
+| 复核修复提交 | `79197a46`（改期/取消/撤权收口 + listener 1.2.28；随后仅文档与报告更新） |
 | 迁移单头 | `20261301_commitment`，`down_revision=20261300_session_digest`，`alembic heads` 仅一个 |
-| 未合入前置 | #366 仍未合；本轮未提前合入、未轮询 |
+| 前置 PR | #366 已合入本次基线；#368 不再依赖未合分支 |
 
-本轮新增提交（rebase 后）：
+本轮新增提交：
 
 - `a222bcdf feat(agent): 承诺到点提示执行工具并修正多议程唤醒合并`
 - `7290356a feat(frontend): 承诺详情区分排程、自称与可核验证据`
+- `79197a46 fix(agent): 收口承诺改期/取消/撤权后的旧授权派发`
 
-未触碰主 checkout、共享数据库、真实 listener、行情/账户服务；未安装真实 Listener、未改系统配置、未推送前未合并。
+未触碰主 checkout、共享数据库、真实 listener、行情/账户服务；未安装真实 Listener、未改系统配置。
 
 ## 2. 用户链路：哪一步由谁决定
 
@@ -81,6 +81,16 @@ owner 口头交代
 - `docs/mcp-tools.md`、`backend/app/identity/api/SKILL.md`、技能包 `references/tools-commitments.md` 同步
 - Skill 明确：到点必须实际调工具/交产物才用承诺；先 `commitment_tools` 查授权；`scheduled=false` 不得说已安排；自称、`agenda_done` 都不是完成
 
+### 3.6 复核修复（`79197a46`）
+
+- **相同参数改期**：幂等内容哈希相同会得到同一个 `cm_*`，原实现随后无条件 `supersede_commitment`，把承诺标成「被自己替代」并删掉 PENDING 议程。现在 `new_id == 旧 id` 时按幂等重放返回 `unchanged=true`，保留原行与议程。
+- **改期到终态孪生**：若改期参数与一条已取消/已替代的承诺完全相同，会命中那个终态 id；现在直接 `Conflict(commitment.reschedule_target_terminal)`，不把旧承诺 supersede 到死记录上。
+- **答复证据**：`RescheduleBody.reply_message_id` 之前被路由丢弃；现在透传，未显式给新值则沿用旧承诺的答复。
+- **撤权后到点**：`AgendaDispatcher` 在投事件前复核 `authorized_read_only_tools`，缺任一 `required_tool` 只收尾并排下一次，不按旧授权派发。
+- **已投未认领**：取消/改期/撤权会调用 `discard_queued_wakes`，把仍为 `queued` 的唤醒置 `skipped`；已 `claimed/running` 的不动。
+- **listener 版本**：本 PR 改了 `listener/prompt.py` 但版本仍是 1.2.27，`check_listener_version_bump` 会失败；已 bump 到 **1.2.28** 并同步 `docs/agent-listener.md`。
+- **回归**：`test_commitment_flow_db.py` 新增 5 条（自替代、答复保留、撤权队列丢弃、取消与 claim 之间丢弃、终态孪生拒绝）。
+
 ## 4. 真实入口 E2E
 
 文件：`backend/tests/test_commitment_e2e_db.py`（8 条）
@@ -141,32 +151,36 @@ happy 单轮实际工具调用 **3 次**：
 
 ## 7. 验证命令与结果
 
-隔离 PG：WSL PG16，专用端口 **55463**（未复用 55439/55461），数据目录 `/tmp/commitment_final_pg_55463`，库 `commitment_final`，仅本任务使用。
+隔离环境：WSL PG16 独立集群，端口 **55471**（socket `/tmp/pgsock_recheck`），库 `commitment_recheck` / `commitment_full_verify` / `commitment_final_verify`；未连接共享开发库、真实账户或行情源。最终 HEAD 的全量在 `commitment_final_verify` 上跑，基线与分支各用独立空库。
 
 | 命令 | 结果 | RC |
 |---|---|---|
-| `alembic upgrade head` | 到 `20261301_commitment` | 0 |
+| `alembic upgrade head`（fresh `commitment_final_verify`） | 到 `20261301_commitment` | 0 |
 | `alembic downgrade 20261300_session_digest` | 回退成功 | 0 |
 | `alembic upgrade head` | 再升级成功 | 0 |
 | `alembic heads` | 仅 `20261301_commitment (head)` | 0 |
-| `pytest tests/test_commitment_evidence.py --noconftest -q` | 86 passed | 0 |
-| `pytest tests/test_commitment_flow_db.py tests/test_commitment_e2e_db.py tests/test_listener_prompt.py tests/test_wake_priority.py -q -p no:randomly` | 48 passed in 54.06s | 0 |
-| `pytest tests/test_mcp_tools_inventory.py tests/test_skill_package.py -q -p no:randomly` | 201 passed in 7.10s | 0 |
-| `pytest tests -q -p no:randomly --tb=no` | **40 failed / 8322 passed / 82 skipped in 405.85s** | 1 |
-| `ruff check app tests` | All checks passed | 0 |
+| `pytest tests/test_commitment_evidence.py tests/test_commitment_flow_db.py -q` | 104 passed | 0 |
+| 20 文件定向套件（e2e/agenda/wake/prompt/MCP/event） | 388 passed in 62s | 0 |
+| `pytest tests/test_listener_prompt.py tests/test_agent_prompt_audit.py tests/test_listener_distribution.py -q` | 53 passed（版本 bump 后） | 0 |
+| `pytest tests -q -p no:randomly`（最终 HEAD，隔离库） | **40 failed / 8334 passed / 75 skipped in 398.53s** | 1 |
+| 同命令 `origin/develop` 基线（独立空库） | **40 failed / 8219 passed / 75 skipped** | 1 |
+| 失败节点集合 `diff` | **完全一致**（40 条逐节点相同） | 0 |
+| `ruff check app/agent tests/test_commitment_flow_db.py` | All checks passed | 0 |
+| `python -m scripts.check_listener_version_bump` | `1.2.27 → 1.2.28` [OK] | 0 |
 | `python scripts/check_docs.py` | 0 error / 0 warning | 0 |
-| `python -m scripts.check_changelog_monotonic` | 基线 646 → HEAD 647，原有段落不缺 | 0 |
+| `python -m scripts.check_changelog_monotonic` | 原有段落不缺 | 0 |
 | `npm run test` | 603 passed / 0 failed | 0 |
 | `npm run typecheck` | 通过 | 0 |
 | `npm run lint` | 通过（UI 标准存量 10，新增 0） | 0 |
 | `npm run build` | 通过（仅 chunk 体积 warning） | 0 |
-| `node reports/commitment-evidence/check.mjs` | 生成 11 张截图 | 0 |
 | `git diff --check` | 无空白错误 | 0 |
 
-全量 40 条失败均为**既有环境失败**，与本片无关：
+全量 40 条失败在基线与本分支**逐节点相同**，均为环境失败：
 
 - 39 条 `tests/test_install_integrity.py`：Windows Git Bash 缺 PowerShell 提取/编码
 - 1 条 `tests/test_migration_locking.py::test_lock_connection_server_keepalive_readback`：WSL PG 的 `tcp_user_timeout` 回读 -1
+
+GitHub Actions 未在该仓库启用，PR 无 checks；以上结果为本地隔离环境实测，不宣称 CI 通过。
 
 ## 8. 数据与入口（接线用）
 
@@ -198,8 +212,9 @@ happy 单轮实际工具调用 **3 次**：
 - 真实模型遵从度未验证；需要真实 listener 接入后观察 `unproven`/`failed` 比例。
 - 没有安装或驱动真实 Listener；没有真实行情/交易账户。
 - 真实自建工具的执行端在 listener 本机，平台只核验授权名与工具事件；listener 侧是否真的执行本地脚本，不在本 E2E 范围（E2E 用标准 MCP server 代替）。
+- 取消/改期/撤权只丢弃尚未 `claimed` 的唤醒；已经 claim 的一轮不会被强杀。取消与 dispatcher 检查之间若发生极小竞态，仍可能投出一个已失效事件，该 run 的最终 verdict 为取消/替代终态，不会被算成完成。
 - Skill 2.0.0、AGENTS.md、全局系统提示的大版本统一留给事项 524，本轮未提前改版本。
-- #366 未合；若其迁移或 MCP 清单与本分支相交，合入前需再对一次单头与编号。
+- #366 已合入本次基线 `80f1ffaa`；合入前已重新核对迁移单头与 MCP 编号。
 
 ## 10. 结论
 

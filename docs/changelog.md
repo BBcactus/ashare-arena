@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：承诺履约复核——改期/取消/撤权的旧授权收口与 listener 1.2.28（2026-12-17）
+
+- **范围**：`backend/app/agent/application/{commitments,wake}.py`、`backend/app/agent/domain/commitment_ports.py`、`backend/app/agent/infrastructure/commitment_repository.py`、`backend/app/agent/api/commitment_routes.py`、`backend/app/agent/listener/__init__.py`（1.2.27→1.2.28）；测试 `backend/tests/test_commitment_flow_db.py`；文档 `docs/agent-listener.md`、`frontend/reports/commitment-evidence/REPORT.md`、本条。迁移仍单头 `20261301_commitment`。
+- **改期**：相同内容改期会得到与旧承诺相同的 `cm_*`，原实现随后无条件 supersede，把承诺标成「被自己替代」并删掉 PENDING 议程。现在 `new_id == 旧 id` 按幂等重放返回 `unchanged=true`；改期命中已取消/已替代的同内容记录直接 `Conflict(commitment.reschedule_target_terminal)`；`reply_message_id` 未显式传新值时沿用旧答复并透传路由。
+- **撤权**：`AgendaDispatcher` 在投事件前复核 `authorized_read_only_tools`，缺任一 `required_tool` 只收尾并排下一次；取消/改期/撤权调用 `CommitmentEvidencePort.discard_queued_wakes`，把仍为 `queued` 的唤醒置 `skipped`，已 `claimed/running` 的不动。
+- **版本门禁**：本 PR 改了 `listener/prompt.py` 但漏 bump，`check_listener_version_bump` 报错；已提到 1.2.28 并同步 `docs/agent-listener.md` 的发布版本与说明。
+- **回归**：flow 新增 5 条——自替代、答复保留、撤权后队列丢弃、取消与 claim 之间丢弃、终态孪生改期拒绝；`test_commitment_evidence.py` + `test_commitment_flow_db.py` **104 passed**，20 文件定向套件 **388 passed**，listener prompt/审计/分发 **53 passed**。
+- **验证**：WSL PG16 独占集群端口 55471（库 `commitment_recheck` / `commitment_full_verify` / `commitment_final_verify`，未碰共享库/真实账户/行情）；最终库 `upgrade head` → `downgrade 20261300_session_digest` → `upgrade head` 全 RC=0，`alembic heads` 单头；最终 HEAD 全量 `pytest tests -q -p no:randomly` **40 failed / 8334 passed / 75 skipped in 398.53s**，同环境 `origin/develop` 基线 **40 failed / 8219 passed / 75 skipped**，失败节点集合 `diff` 完全一致（39 条 `test_install_integrity` Windows Git Bash 环境 + 1 条 `test_migration_locking` WSL `tcp_user_timeout` 回读）；`ruff check app/agent tests/test_commitment_flow_db.py` 通过；`check_listener_version_bump` [OK]；`check_docs.py` 0 error/0 warning；前端 `npm run test` **603 passed**、typecheck/lint/build RC=0（UI 标准存量 10、新增 0）；`git diff --check` 干净。GitHub Actions 未启用，无 checks，不宣称 CI 通过。
+- **未覆盖**：真实模型/行情/账户不是本任务验收目标；E2E 的 ACP 与自建工具仍是受控假适配器/合成返回；已 claim 的轮次不强杀，取消与 dispatcher 检查之间的极小竞态仍可能投出已失效事件（终态不会算完成）。
+
 ### ✅ 已落地：盘前承诺第三片——到点执行信息、幂等重试与真实入口证据回归（2026-12-17）
 
 - **范围**：`backend/app/agent/listener/prompt.py`（承诺任务动态段）、`backend/app/agent/application/commitments.py`（稳定幂等 id 与重试读回）、`backend/app/shared/events/application/publish.py`（`agent.agenda_due` 不合并）、`backend/app/identity/api/SKILL.md` 与技能包 `tools-commitments.md`；测试 `test_commitment_e2e_db.py`、`test_commitment_flow_db.py`、`test_listener_prompt.py`、`test_wake_priority.py`、`test_mcp_tools_inventory.py`；前端 `commitment-display.ts/.test.ts`、`agent-commitments-card.tsx`、`AdminAgentCommitmentsTab.tsx` 与 `frontend/reports/commitment-evidence/` 验收脚本/脱敏截图；文档 `data-model.md`、`mcp-tools.md`、本条。迁移仍为单头 `20261301_commitment`。
