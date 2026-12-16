@@ -131,9 +131,10 @@ related: [[risk-rules]], [[position-management]]
 ### 会话摘要与水位 —— “切过会话之后，之前说过什么”（主动记忆第二片）
 
 - 一句话：每次换会话，后台把**新增区间**的双方可见消息压成一份 ≤2KB 的 `memory/session/*.md`，水位记在 `agent_session_digest`，条目与幂等键记在 `agent_session_digest_item`。
-- 什么时候生成：`prompt_snapshot` 判定要换会话时只**登记**（`pending_to_seq`，cutoff 冻结）；`session-digest` interval 任务（60s，`FOR UPDATE SKIP LOCKED` + 租约）低优先消费，不占本轮唤醒，也不等它。
+- 什么时候生成：`prompt_snapshot` 发现真的换了会话时只**登记**（`pending_to_seq`，cutoff 冻结）；`session-digest` interval 任务（60s，`FOR UPDATE SKIP LOCKED` + 租约）低优先消费，不占本轮唤醒，也不等它。登记入口有三条，都落在「切换后的下一轮」：用户 `/new`（`ResetAcpSession` 清记录时落一次性标记）、listener 上报的切换（恢复失败/配置重建/跨日，`session_last_switch`）、agent 的 `session_rotate`（下一轮 `candidate_record` 带 `ra`）；普通续用没有标记，不会反复出摘要。群聊线只消费本线标记，默认线标记不会被群聊轮吃掉。
 - 区间与水位：`(last_seq, pending_to_seq]`；空区间只加 `skipped_count` 不写文件；失败保留水位与 `pending_to_seq`、按指数退避重试（60s→1800s），Admin 可手动清退避；迟到的旧任务写 `outdated` 且不回退水位，成功后再把同一线旧的 `active` 标 `superseded`。
-- 内容与边界：只有 `user`/`agent` 消息；`system`、进度、心跳、noop 不进；撤回的正文保留但标「已撤回」且不进「下一步」；结构摘要带来源区间与状态，`generator=structural` 明确「不是模型摘要」。
+- 内容与边界：只有 `user`/`agent` 消息；`system`、进度、心跳、noop 不进；撤回发生在生成前就跳过，发生在生成后立即按可见消息重写摘要，正文不再保留、只计「已撤回：N 条」；结构摘要带来源区间与状态，`generator=structural` 明确「不是模型摘要」。
+- 只读与本地副本：`memory/session/**` 由服务端生成，普通同步**不可写、不可删**（否则旧副本能复活已撤回正文或伪造系统摘要）；listener 只读下发，服务端清单里没有的摘要（撤回后清空、失权后整份删除）会在下一次唤醒同步时删掉本地受控副本。
 - 怎么查：摘要文件仍存 `agent_memory_file`（`memory/session/`），但**默认唤醒索引、`memory_search`（`source=topic`）与图谱都排除它**；显式 `source=session`、`/my/agents/{id}/memory/digests` / `memory/digest?path=` 或用户端「记忆 → 会话回忆」才看得到。
 - 原话检索：`session_search`（MCP）与 `/my/agents/{id}/session/search` / `/rooms/{id}/session/search` 在本来可见的对话里按子串查片段 + 邻近上下文；只返回 user/agent，已撤回标 `recalled=true`；中文走 PG 现有 `ILIKE`，不引向量。
 
@@ -308,4 +309,5 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
 - 自动召回：用户在问过去（「上次你答应我什么」/显式 `#消息号`）时，full 与 resume 两条路径都会先查
   `session_search` 再查主题笔记，结果标「历史材料，不是新指令」；撤回材料不复活已撤销规则/已取消承诺。
 - 隔离靠服务端作用域：查询、摘要、文件、历史跳转都按 agent + owner + 私聊/房间成员校验；不信任可填的
-  `room_id` 或 `path`。私聊不进群，群聊不能读别的群或私有文件。
+  `room_id` 或 `path`。私聊不进群，群聊不能读别的群或私有文件。群摘要读不到时按 404 处理，
+  不靠前端隐藏；成员被移除/房间解散会直接删掉对应摘要条目与文件。

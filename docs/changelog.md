@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：主动记忆第二片收尾——真实切换入口登记、生成后撤回与 #367 集成（listener 1.2.26，2026-12-16）
+
+- **范围**：`application/{acp_sessions,session_settings,prompt_snapshot,memory_files,memory_search,session_digest,chat,rooms}.py`、`domain/session_digest.py`、`infrastructure/session_digest_repository.py`、`listener/memory_files.py`（1.2.25→1.2.26）、`api/{routes,rooms_routes}.py`、`identity/api/user_routes.py`；测试 `test_acp_sessions.py` / `test_memory_files.py` / `test_server_prompt_snapshot.py` / `test_session_digest_db.py`；文档 `agent-memory.md`、`design/agent-proactive-memory.md`、`agent-listener.md`、本条目。无新迁移。
+- **真实入口登记**：不再只靠测试直接入队证明。`/new` 由 `ResetAcpSession` 清记录时落一次性 `session_last_switch`，下一轮 `issue_prompt` 消费；listener 的恢复失败/配置重建等切换由 `ReportSessionSwitch` 落同一标记，下一轮登记；agent `session_rotate` 走 `candidate_record` 的 `ra/rr`。三条入口都只登记一次，普通续用没有标记、不重复出摘要；群聊线只消费本线标记，默认线标记不会被群聊轮吃掉。新增隔离库测试 `test_new_switch_registers_digest_once_not_every_prompt`、`test_listener_reported_switch_registers_digest_once`、`test_agent_rotate_request_registers_digest_on_next_prompt`，走真实 `ResetAcpSession` / `ReportSessionSwitch` / `RequestSessionRotate` + HTTP claim/prompt，不直接替生产代码入队或造水位。
+- **动态 prompt 原话召回**：`/new` 测试用真实合成措辞「明天盘前用你写的工具抓市场情绪」/「好，我会在开盘前运行它，把结果记在复盘里。」+ 无关轮，触发「你上次答应我什么？」（无消息号、无「答应」以外的盘前关键词）；断言 full 与 resume 两条动态 prompt 都带回双方原话与来源，结构摘要仍为默认，无向量/远程模型。
+- **生成后撤回/失权**：撤回发生在摘要生成之后时，`redact_private_message` / `redact_room_message` 立即按当前可见消息重写该线摘要，正文不再保留；成员被移除/房间解散 `revoke_line` 删条目与 `agent_memory_file`。读侧 `ListMemoryFiles` / `ReadMemoryFile` / `SearchMemoryFiles` / `ReadSessionDigest` 按 room 成员与 owner 过滤，缺权限按 404。`memory/session/**` 改为服务端只读：普通文件同步不可写/删（`memory.server_generated`），listener 不再上传该目录，并在服务端清单不再下发时删除本地受控副本，避免旧正文在本地复活。
+- **#367/#369 集成**：`#367` 已合 `9f2031af`（listener 1.2.25），`#369` 为静默回归时钟修正 `21aeae92`；本分支合并最新 `origin/develop` 保留双方改动，listener 版本提升到 **1.2.26**，迁移仍单头 `20261300_session_digest`。
+- **验证**：`ruff check app tests` → All checks passed；定向 7 文件 → **174 passed / 1 skipped / 1 failed**，唯一失败为 `test_server_prompt_snapshot.py::test_claim_issue_replay_deliver_close` 的 `rebuild_key` 断言（该测试在同一用例内先断言改角色后快照完全相同，后又要求重建 key 不同；`PROMPT_BUILD_VERSION=10` 已把角色移出重建指纹，断言自相矛盾，属 develop 存量，非本片改动）；其余入口/召回/撤回/失权测试全过。全量与前端门禁见最终交付记录。
+- **风险/边界**：摘要仍是 `generator=structural`（无模型 provider）；`#363` 静默/合批链路未改；本机浏览器验收仍走独立 mock，真实后端以隔离库 E2E 为准。
+
 ### ✅ 已落地：ACP 早期握手失败不再被未绑定变量掩盖（listener 1.2.25，2026-12-16）
 
 - **范围**：`backend/app/agent/listener/acp/transport.py`（`load_failed` 初值前移到 `try` 之前；新增 `SESSION_LOAD_TIMEOUT_SECONDS` 作为 `session/load` 的独立阶段阈值；握手超时日志区分 `initialize` / `session/new`，回调超时不误标）、`backend/tests/test_acp_session_reuse.py`（新增 4 条回归用例，load 超时用例改压 load 阈值）、`backend/app/agent/listener/__init__.py`（1.2.24 → 1.2.25）、`docs/agent-listener.md` §13.8.1。无迁移。
