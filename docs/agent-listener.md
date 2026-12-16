@@ -1257,7 +1257,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **1.2.24**（1.2.24：批成员正文被截断时在 prompt 里自称「已截断」并给出 `event_list(event_ids=[...])` 取详情入口；1.2.22：混合批次逐条渲染所有成员的类型/关键信息与行情成员 event_id、上下文预算超限时明确列出剩余成员待续批、prompt 支持静默期未读普通事件补看段）。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  当前发布版本 **1.2.27**（1.2.27：`memory/disciplines/` 纪律与习惯保留命名空间只随服务端同步并权威覆盖本地（本地手改/删除不上传、不复活 withdrawn 墓碑），普通记忆同步不能写/删该目录；配置快照与复盘提示接入 `discipline_list`/`discipline_propose`/`memory_scene`，唤醒工具分组带上主动记忆工具；1.2.26：`memory/session/` 摘要只读下发，普通同步不上传/不删除，撤回或失权后服务端不再下发的本地副本会在下次唤醒同步时删除；1.2.25：主动回忆段对撤回消息只给标识/时间、交接卡与摘要不抄撤回正文；1.2.24：批成员正文被截断时在 prompt 里自称「已截断」并给出 `event_list(event_ids=[...])` 取详情入口；1.2.22：混合批次逐条渲染所有成员的类型/关键信息与行情成员 event_id、上下文预算超限时明确列出剩余成员待续批、prompt 支持静默期未读普通事件补看段）。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
   `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。扫描按版本号 token 匹配
@@ -1762,4 +1762,4 @@ ACP 的 JSON-RPC 走管道，CLI 的 prompt 也走管道，语义不变
 
 ### 2026-12-03 运行包版本门禁
 
-`python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 1.2.22。
+`python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 1.2.27。

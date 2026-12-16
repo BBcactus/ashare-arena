@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID
 
+from app.agent.application.session_settings import NEW_SESSION_REASON
 from app.agent.domain.ports import AgentRepositoryPort, ConversationRepositoryPort
 
 #: 每个 `(agent, cli)` 保留的历史条数。够看清"最近做过什么"，又不会把 JSONB 撑大。
@@ -454,6 +455,20 @@ class ResetAcpSession:
             await self.conversations.set_cli_session(
                 agent_id=agent_id, cli=key, session_id=""
             )
+        # 一次性标记：下一轮 prompt 据此知道「这是显式换过的会话」，登记摘要并解释
+        # 快照的 session_decision。不靠 listener 的 rotation_reason：记录已被清空，
+        # 下一轮没有候选记录，listener 无从判断换过会话。
+        await self.conversations.set_session_last_switch(
+            agent_id=agent_id,
+            info={
+                "at": round(time.time(), 3),
+                "reason": NEW_SESSION_REASON,
+                "mode": "new",
+                "transport": "",
+                "session_id": "",
+                "line": "",
+            },
+        )
         return {
             "command": "new",
             "applied": True,

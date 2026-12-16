@@ -15,6 +15,7 @@ import { RoomComposer, type ReplyTarget } from "@/components/chat/room-composer"
 import { formatBytes } from "@/components/chat/attachments";
 import { ChatDisplayToggle } from "@/components/chat/chat-display";
 import { ReplyRuleBadge } from "@/components/chat/reply-rule-badge";
+import { ChatRecallSheet } from "@/components/chat/chat-recall-sheet";
 import { RoomThread } from "@/components/chat/room-thread";
 import { AgentConnectDialog } from "@/components/agents/agent-connect-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -64,7 +65,7 @@ import {
 import type { RoomTurnTarget } from "@/lib/room-turn-targets";
 import { useRoomTurnStreams } from "@/lib/room-turn-stream";
 import type { MyAgent } from "@/lib/user-auth";
-import { engineLabel } from "@/lib/user-auth";
+import { engineLabel, searchRoomMessages } from "@/lib/user-auth";
 
 export interface RoomViewProps {
   roomId: number;
@@ -312,6 +313,10 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
         </div>
 
         <div className="ml-auto flex items-center gap-1">
+          <ChatRecallSheet
+            title="找原话"
+            load={(q) => searchRoomMessages(roomId, { q })}
+          />
           <ChatDisplayToggle />
           <Button
             type="button"

@@ -41,6 +41,7 @@ from app.agent.application.chat import (
     SendDirective,
 )
 from app.agent.application.content_guard import ensure_plain_text
+from app.agent.application.conversation_search import SearchConversations
 from app.agent.application.disciplines import (
     ListDisciplines,
     PrepareSceneMemory,
@@ -64,6 +65,7 @@ from app.agent.application.outputs import (
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.prompt_snapshot import issue_prompt, record_delivery
 from app.agent.application.rooms import CreateRoomMention
+from app.agent.application.session_digest import ListSessionDigests
 from app.agent.application.session_settings import (
     GetSessionPolicy,
     ReportSessionSwitch,
@@ -123,6 +125,7 @@ from app.agent.infrastructure.feed_repository import SqlAgentActionRepository
 from app.agent.infrastructure.output_store import OutputFileStore
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
+from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import (
     SqlAgentRepository,
     SqlConversationRepository,
@@ -1069,7 +1072,9 @@ async def recall_chat_message(message_id: int, identity: AgentIdentityDep):
             )
         else:
             actor = RecallActor(agent_id=identity.agent.id)
-        fact = await RecallDirectMessage(SqlAgentRepository(session)).execute(
+        fact = await RecallDirectMessage(
+            SqlAgentRepository(session), SqlSessionDigestRepository(session)
+        ).execute(
             message_id=message_id, actor=actor
         )
         await session.commit()
@@ -1292,7 +1297,11 @@ class MemoryFileBody(BaseModel):
 async def list_memory_files(agent_id: UUID, identity: AgentIdentityDep):
     _require_own_agent(identity, agent_id)
     async with session_scope() as session:
-        fact = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
+        fact = await ListMemoryFiles(
+            SqlAgentRepository(session),
+            digests=SqlSessionDigestRepository(session),
+            owner_user_id=identity.agent.owner_user_id,
+        ).execute(agent_id)
     return ok(fact=fact, evidence="agent_memory_file（服务端快照；正文以本地文件为准）")
 
 
@@ -1306,17 +1315,94 @@ async def search_memory_files(
         str | None, Query(description="active / archived / outdated，缺省 active")
     ] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    source: Annotated[
+        str, Query(description="topic（默认，不含会话摘要）/ session / all")
+    ] = "topic",
+    path_prefix: Annotated[
+        str | None, Query(max_length=200, description="按路径前缀过滤，如 memory/session/")
+    ] = None,
 ):
-    """按关键词/标签/状态检索该 agent 自己的 `memory/**/*.md`（只读，不返回全文）。"""
+    """按关键词/标签/状态检索该 agent 自己的 `memory/**/*.md`（只读，不返回全文）。
+
+    会话摘要（`memory/session/`）默认不参与普通主题检索；要查就显式 `source=session`。
+    """
     _require_own_agent(identity, agent_id)
+    if source not in {"topic", "session", "all"}:
+        raise InvalidArgument("source 只能是 topic / session / all", code="memory.bad_source")
     async with session_scope() as session:
-        fact = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
-            agent_id, q=q, tags=tags or (), status=status, limit=limit
+        fact = await SearchMemoryFiles(
+            SqlAgentRepository(session),
+            digests=SqlSessionDigestRepository(session),
+            owner_user_id=identity.agent.owner_user_id,
+        ).execute(
+            agent_id,
+            q=q,
+            tags=tags or (),
+            status=status,
+            limit=limit,
+            source=source,
+            path_prefix=path_prefix,
         )
     return ok(
         fact=fact,
         evidence="agent_memory_file 服务端快照；只搜 memory/**/*.md（不含 MEMORY.md/AGENTS.md/SOUL.md/*.server.md）",
     )
+
+
+@router.get("/agents/{agent_id}/session/search")
+async def session_search(
+    agent_id: UUID,
+    identity: AgentIdentityDep,
+    q: Annotated[str, Query(min_length=1, max_length=200, description="原话关键词，子串匹配")],
+    scope: Annotated[str, Query(description="private（私聊主线）/ room（群聊房间）")] = "private",
+    room_id: Annotated[int | None, Query(ge=1)] = None,
+    since: Annotated[datetime | None, Query(description="起始时间（含）")] = None,
+    until: Annotated[datetime | None, Query(description="结束时间（含）")] = None,
+    role: Annotated[str | None, Query(description="user / agent")] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    context: Annotated[int, Query(ge=0, le=2, description="每条命中带几条邻近上下文")] = 1,
+):
+    """在**你本来可见**的已保存对话里按原话检索（双方 user/agent 消息，片段不返回全文）。"""
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        fact = await SearchConversations(SqlSessionDigestRepository(session)).execute(
+            agent_id,
+            owner_user_id=identity.agent.owner_user_id,
+            q=q,
+            scope=scope,
+            room_id=room_id,
+            since=since,
+            until=until,
+            role=role,
+            limit=limit,
+            offset=offset,
+            context=context,
+        )
+    return ok(
+        fact=fact,
+        evidence="chat_message / chat_room_message（当前 agent 的可见会话线；已撤回标 recalled）",
+    )
+
+
+@router.get("/agents/{agent_id}/memory/digests")
+async def list_session_digests(
+    agent_id: UUID,
+    identity: AgentIdentityDep,
+    line: Annotated[str | None, Query(max_length=64, description="会话线，缺省全部")] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+):
+    """会话摘要水位与条目索引（正文按 `path` 用记忆文件接口另取；只读）。"""
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        fact = await ListSessionDigests(SqlSessionDigestRepository(session)).execute(
+            agent_id,
+            line=line,
+            limit=limit,
+            owner_user_id=identity.agent.owner_user_id,
+            enforce_room_access=True,
+        )
+    return ok(fact=fact, evidence="agent_session_digest / agent_session_digest_item")
 
 
 @router.post("/agents/{agent_id}/memory/files")

@@ -47,8 +47,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-10 竞价过程 S5：auction_process_get（读 auction_frame 帧序列）：94 → 95。
 #: 2026-12-11 记忆删除传播：memory_file_delete（删服务端快照，幂等）：95 → 96。
 #: 2026-12-15 执行链 S3：order_replace / order_cancel_all：96 → 98。
-#: 2026-12-16 核心记忆与习惯：discipline_list / discipline_propose / memory_scene：98 → 101。
-EXPECTED_TOOL_COUNT = 101
+#: 2026-12-16 主动记忆第二片：session_search（双方可见原话检索，无向量）：98 → 99。
+#: 2026-12-16 核心记忆与习惯：discipline_list / discipline_propose / memory_scene：99 → 102。
+EXPECTED_TOOL_COUNT = 102
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -253,7 +254,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 101
+    assert EXPECTED_TOOL_COUNT == 102
 
 
 async def test_all_new_tools_registered() -> None:

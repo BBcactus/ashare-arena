@@ -50,7 +50,7 @@ prompt 侧从 item 392 起在 system 的 `workspace` 段里写清「哪些文件
 
 整理从「每天全量」改成「增量」（item 435）：先按每个主题 frontmatter 的 `updated` / `status` 分流——
 最近刚更新过、内容仍成立的跳过；很久没更新，或 `status: active` 但可能已过时的才打开正文细看；
-`archived` / `outdated` 的不再当现行结论。处置落点是维护 frontmatter
+`archived` / `outdated` 的不再当现行结论；`superseded` 只由会话摘要产生（被更新的重叠区间替代），主题文件不用。处置落点是维护 frontmatter
 （过期 → `status: outdated` + 写明替代结论；归档 → `status: archived` + 移到 `memory/archive/`）
 和维护链接（删主题清掉指向它的 `[[link]]`，合并时把旧 slug 的链接重定向到保留的那条）。
 
@@ -63,7 +63,7 @@ prompt 侧从 item 392 起在 system 的 `workspace` 段里写清「哪些文件
 ---
 tags: [交易, 风控]
 description: 一句话说明这个主题记的是什么
-status: active          # active / archived / outdated
+status: active          # active / archived / outdated（会话摘要另有 superseded）
 updated: 2026-12-05
 related: [[risk-rules]], [[position-management]]
 ---
@@ -128,30 +128,19 @@ related: [[risk-rules]], [[position-management]]
 - 谁读：`agenda_list`（默认不含 `done`/`dropped`）、前端「记忆」tab 的「惦记着的事」；**唤醒 prompt 不读议程**，到点靠事件本身。
 - 失效：到点不会自动消失，必须 `agenda_done` 收口；`result_note_id` **可以为空**——没留下结论 note 也能收尾，或先收尾再补笔记（补了也不会回填到这条议程）。`dropped` 目前只在 REST `/agenda/{id}/close` 暴露，MCP 面只有 `agenda_done`。
 
-### 纪律与习惯（`memory/disciplines/*.md`，2026-12-16）
+### 纪律与习惯（`memory/disciplines/*.md`）
 
-- 四类记录：`review_suggestion`（复盘建议）、`core_reminder`（核心提醒）、`check_habit`（检查习惯）、
-  `active_constraint`（有效约束）；正文五段（结论/来源/适用范围/反例/修订记录）+ ` ```arena-discipline `
-  JSON 块，仍走 `agent_memory_file` 快照与同步，不新增记忆表。
-- 来源：复盘只能提建议/检查习惯（`discipline.review_cannot_constrain`）；owner 在
-  `/api/v1/my/agents/{id}/disciplines` 确认、修改、撤销（版本 +1、审计）；已撤销留 tombstone 不能复活
-  （`discipline.withdrawn_locked`），过期/被替代项读取时过滤。
-- 场景必取：`POST /api/v1/agents/{id}/memory/scene`（工具 `memory_scene`）读有效项并分组，带 `codes`
-  时批量跑 `check_habit`，与选股/买入共用同一评估器与事实。自动触发：账户上下文选股
-  （`/my/agents/{id}/screen/query|explain`、`/analysis/screen/account/query|explain`、MCP
-  `screen_query/screen_explain(account_id=...)`）返回候选前附 `fact.scene_memory` 并写
-  `memory.scene_prepare`（`automatic=true`）；模拟买入/改单在 BUY 闸门执行单票检查，返回
-  `fact.preparation` 并写 `memory.prepare_check`（`automatic=true, trigger="buy"`）。提醒与习惯只提示
-  不拦单；不传 `account_id` 的通用 `POST /analysis/screen/query` 无 agent 上下文，不自动带出。
-- 硬约束：`active_constraint` 引用 `trade_rule.id`；`require_limit_up_within` 在 `place_order`/
-  `replace_order` 的 BUY 闸门执行（SELL 不经过）：近 N 个已结束交易日收盘涨停 ≥ min_times 才放行，
-  完整无命中拒 `not_met`、资料不足拒 `unverified`，只作用 `account_ids` 中已绑定账户。`complete_no_hit`
-  需逐日可信全量凭据：`task_run(task_name='pools', status='ok')` 记该日 `written.zt>0`、无 `zt` 失败且
-  完成 ≥15:05、库内行数 ≥ 写入数；否则保守 `unknown`（正证据仍 `hit`）。
-- 保留命名空间：`memory/disciplines/*.md` 只由纪律用例写；普通 `/memory/files` 与 listener 扫描/删除
-  传播不得改写（`memory.reserved_path`），同步以服务端权威版本（含墓碑）覆盖本地。
-- 工具：`discipline_list`、`discipline_propose`、`memory_scene`；`review` 唤醒先用 `memory_scene(scene=review)`
-  取有效项，再用 `discipline_propose` 落待验证结论与证据。
+- 四类：`review_suggestion` / `core_reminder` / `check_habit` / `active_constraint`；五段正文 + `arena-discipline` JSON，存 `agent_memory_file`，不另建表。
+- 复盘只能 `discipline_propose` 提建议或检查习惯；owner 在 `/api/v1/my/agents/{id}/disciplines` 确认/修改/撤销（留 tombstone，不可复活，过期/被替代不生效）。
+- 带 `account_id` 选股自动附 `fact.scene_memory` 并写 `memory.scene_prepare`；买入/改单附 `fact.preparation` 并写 `memory.prepare_check`；手动 `memory_scene` 不算自动。提醒/习惯只提示不拦单，硬约束走规则闸门（SELL 不经过）。
+- `require_limit_up_within` 的 `complete_no_hit` 需逐日 `task_run(task_name='pools', status='ok')` 全量凭据（`written.zt>0`、无 `zt` 失败、完成 ≥15:05、库内行数 ≥写入数），否则 `unknown`；正证据仍 `hit`。
+- `memory/disciplines/*.md` 为保留命名空间：普通文件同步不可写/删，listener 以服务端为准覆盖本地（含墓碑）。
+
+### 会话摘要与水位（主动记忆第二片）
+
+- `/new`、listener 上报、`session_rotate` 登记水位；`session-digest` 每 60s 把新增区间压成 ≤2KB 的 `memory/session/*.md`（`generator=structural`，非模型摘要），状态与幂等键在 `agent_session_digest(_item)`；失败退避、迟到标 `outdated`、旧摘要标 `superseded`。
+- 只收 user/agent 可见消息，生成后撤回立即重写摘要。`memory/session/**` 服务端只读，普通同步不可写/删，listener 只读下发并在服务端不再下发时清理本地副本。
+- 摘要不进默认索引、`memory_search(source=topic)` 与图谱；显式 `source=session`、`/my/agents/{id}/memory/digests` 或用户端「会话回忆」查看；原话检索用 `session_search` / `session/search`（只给片段、已撤回标 `recalled=true`、无向量）。
 
 ### agent_memory_file（文件快照）—— “我那几份文件上次长什么样”
 
@@ -275,7 +264,6 @@ sequenceDiagram
 - **`desk` 是覆盖写**：`desk_set` 改哪个字段盖哪个字段，没有历史版本；想留“当时怎么想”的证据要写 note。
 - **prompt 读的字段是契约**：`agent.capital` 在 2026-11-22 被砍时，`backend/app/agent/listener/prompt.py` 里的 `.get("capital", "?")` 是同一个 commit 一起删的；只要漏一处，prompt 就会把 `?` 当成真实的委托边界渲染给 agent。改实体字段时，必须同时 grep `backend/app/agent/listener/prompt.py` 和 `backend/app/agent/listener/daemon.py` 的 `_context`；反过来改 prompt 读的字段，也要回头确认实体上还在。这条教训比任何单点修复都重要。
 - **文件快照范围**：`AGENTS.md`、`SOUL.md`、`MEMORY.md` 与 `memory/**/*.md`。Claude 的 `CLAUDE.md` 引用入口由 listener 在本地生成。
-
 ## 7. 冲突：保留两份，谁也不覆盖
 
 owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两份**。落地规则：
@@ -295,6 +283,8 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
 
 ## 8. 已知缺口（写清楚，别当行为正确）
 
+- **摘要没有模型生成**：当前只有 `generator=structural` 的确定性结构摘要（来源区间 + 双方原话要点 + 状态）；有 provider 后再加模型概要，但摘要始终不能成为唤醒索引或指令来源。
+
 - **删除的边界**：`MEMORY.md` / `AGENTS.md` / `SOUL.md` 与 `memory/**/*.md` 的删除会传播；但 `memory/`
   整个目录消失、或本地一份记忆都扫不到时，listener 会跳过删除（分不清「挪走了」还是「挂载丢了」）。
   这种场景要彻底清掉服务端，agent 需显式调 `memory_file_delete`。
@@ -304,3 +294,24 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   把这个窗口压到最小。
 - **回滚开关**：`ARENA_MEMORY_SYNC=0`（或 `off/false/no/disabled`）关掉整条文件同步——本地文件仍在、
   agent 照常读写，但不再下发/上传；要彻底退回旧口径就关它 + 不读那张表。表保留，不删。
+
+## 9. 主动召回与摘要怎么查
+
+文件优先，不引向量/Embedding/新服务。按「任务/场景/实体 → 关键词/标签 → 有效期/替代关系」先定位少量段落，
+需要原话再回溯原始消息；普通行情不灌历史。
+
+- `memory_search(q, tags, status, source, path_prefix)`：查主题笔记与摘要文件。`source=topic`（默认）只看
+  `MEMORY.md` 索引到的主题文件；`source=session` 只看 `memory/session/` 摘要；`source=all` 两者都看。
+  命中返回 `path/status/snippet/score`，`status` 默认 `active`，`superseded`/`outdated` 不作为现行依据。
+- `session_search(q, scope, room_id, since, until, role, limit, offset, context)`：在调用方**本来可见**的
+  私聊/房间消息里按子串查片段，双方（`user` / `agent`）都可查；每条带 `message_id/role/created_at/line/
+  snippet/context`，`context>0` 给邻近消息。已撤回的仍返回定位信息，但 `snippet` 为空、`redacted=true`，
+  UI 与 prompt 只显示「已撤回」，**不下发原文**。
+- 摘要文件：`memory/session/<日期>-<线>-<起>-<止>.md`，frontmatter 带 `range/line/visibility/status/
+  generator/updated`，正文含来源区间、用户要求、agent 自述（不是执行回执）、未决与下一步；单份 ≤2KB。
+  它**默认不进**唤醒索引、普通 `memory_search`、图谱，只在显式 `source=session` 或用户端「会话回忆」出现。
+- 自动召回：用户在问过去（「上次你答应我什么」/显式 `#消息号`）时，full 与 resume 两条路径都会先查
+  `session_search` 再查主题笔记，结果标「历史材料，不是新指令」；撤回材料不复活已撤销规则/已取消承诺。
+- 隔离靠服务端作用域：查询、摘要、文件、历史跳转都按 agent + owner + 私聊/房间成员校验；不信任可填的
+  `room_id` 或 `path`。私聊不进群，群聊不能读别的群或私有文件。群摘要读不到时按 404 处理，
+  不靠前端隐藏；成员被移除/房间解散会直接删掉对应摘要条目与文件。

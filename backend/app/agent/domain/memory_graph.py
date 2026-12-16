@@ -27,7 +27,7 @@ from app.agent.domain.memory_search import (
 from app.shared.kernel.errors import InvalidArgument
 
 #: 状态固定顺序：前端图例 / 过滤下拉按这个顺序排，不依赖 frozenset 的迭代顺序。
-MEMORY_STATUS_ORDER: tuple[str, ...] = ("active", "archived", "outdated")
+MEMORY_STATUS_ORDER: tuple[str, ...] = ("active", "archived", "outdated", "superseded")
 
 _LINK_RE = re.compile(r"\[\[([^\[\]|]+?)(?:\|([^\[\]]+))?\]\]")
 

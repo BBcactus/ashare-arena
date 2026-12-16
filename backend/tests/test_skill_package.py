@@ -94,6 +94,7 @@ def test_package_top_level_is_the_skill_directory() -> None:
         "references/session.md",
         "references/memory.md",
         "references/memory-flow.md",
+        "references/memory-recall.md",
         "references/playbooks.md",
         "scripts/install-listener.ps1",
         "scripts/install-listener.sh",
@@ -193,6 +194,7 @@ def test_every_reference_stays_within_the_size_budget() -> None:
         "references/session.md",
         "references/memory.md",
         "references/memory-flow.md",
+        "references/memory-recall.md",
         "references/playbooks.md",
     ):
         size = len(_read(path).encode("utf-8"))
@@ -211,6 +213,21 @@ def test_memory_reference_covers_the_four_tables() -> None:
         "agent_memory_file（文件快照）",
     ):
         assert marker in text, f"references/memory.md 缺 §3 的表：{marker}"
+    assert len(text.encode("utf-8")) <= REFERENCE_SIZE_BUDGET
+
+
+def test_memory_recall_reference_covers_original_quotes_and_digests() -> None:
+    text = _read("references/memory-recall.md")
+    for marker in (
+        "session_search",
+        "memory_search",
+        "source=session",
+        "redacted",
+        "本来可见",
+        "历史材料",
+        "不引向量",
+    ):
+        assert marker in text, f"references/memory-recall.md 缺：{marker}"
     assert len(text.encode("utf-8")) <= REFERENCE_SIZE_BUDGET
 
 
@@ -244,6 +261,7 @@ def test_references_are_not_empty() -> None:
         "session.md",
         "memory.md",
         "memory-flow.md",
+        "memory-recall.md",
         "playbooks.md",
     ):
         assert len(_read(f"references/{name}").strip()) > 500, name

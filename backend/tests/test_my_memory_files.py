@@ -27,8 +27,9 @@ async def test_owner_memory_files_checks_ownership_before_listing(monkeypatch, o
                 raise NotFound("agent not owned", code="agent.not_owned")
 
     class ListMemoryFiles:
-        def __init__(self, repo):
-            pass
+        def __init__(self, repo, *, digests=None, owner_user_id=None):
+            self.digests = digests
+            self.owner_user_id = owner_user_id
 
         async def execute(self, agent_id):
             calls.append(("list", agent_id))

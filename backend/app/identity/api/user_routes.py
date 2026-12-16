@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.application.activity import ListMyActivity
+from app.agent.application.conversation_search import SearchConversations
 from app.agent.application.disciplines import (
     CreateDiscipline,
     ListDisciplines,
@@ -31,6 +32,7 @@ from app.agent.application.feed import (
 from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
 from app.agent.application.memory_files import ListMemoryFiles, ReadMemoryFile
 from app.agent.application.memory_graph import GetMemoryGraph
+from app.agent.application.session_digest import ListSessionDigests, ReadSessionDigest
 from app.agent.application.workspace import (
     AddOwnerAgenda,
     CloseAgenda,
@@ -45,6 +47,7 @@ from app.agent.infrastructure.feed_repository import (
     SqlAgentEventRepository,
 )
 from app.agent.infrastructure.history_repository import SqlAgentHistoryRepository
+from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
 from app.analysis.application.screen_query import ScreenQuery
@@ -1035,7 +1038,11 @@ async def my_agent_memory_files(user: UserDep, agent_id: UUID):
     """Owner 只读服务端快照清单；listener 本地文件尚未上报。"""
     async with session_scope() as session:
         await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id, include_deleted=True)
-        listing = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
+        listing = await ListMemoryFiles(
+            SqlAgentRepository(session),
+            digests=SqlSessionDigestRepository(session),
+            owner_user_id=user.user.id,
+        ).execute(agent_id)
     return api_ok({
         **listing,
         "items": [
@@ -1051,7 +1058,11 @@ async def my_agent_memory_file(user: UserDep, agent_id: UUID, path: str = Query(
     """Owner 按路径预览完整快照；先校验归属，不读取 listener 本机文件。"""
     async with session_scope() as session:
         await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id, include_deleted=True)
-        file = await ReadMemoryFile(SqlAgentRepository(session)).execute(agent_id, path)
+        file = await ReadMemoryFile(
+            SqlAgentRepository(session),
+            digests=SqlSessionDigestRepository(session),
+            owner_user_id=user.user.id,
+        ).execute(agent_id, path)
     return api_ok({**file, "source": "server"})
 
 
@@ -1059,7 +1070,7 @@ async def my_agent_memory_file(user: UserDep, agent_id: UUID, path: str = Query(
 async def my_agent_memory_graph(
     user: UserDep,
     agent_id: UUID,
-    status: Literal["active", "archived", "outdated"] | None = Query(
+    status: Literal["active", "archived", "outdated", "superseded"] | None = Query(
         None, description="按状态过滤；缺省全部"
     ),
 ):
@@ -1069,6 +1080,82 @@ async def my_agent_memory_graph(
         fact = await GetMemoryGraph(SqlAgentRepository(session)).execute(
             agent_id, status=status
         )
+    return api_ok(fact)
+
+
+@router.get("/my/agents/{agent_id}/session/search")
+async def my_agent_session_search(
+    user: UserDep,
+    agent_id: UUID,
+    q: Annotated[str, Query(min_length=1, max_length=200, description="原话关键词，子串匹配")],
+    scope: Annotated[Literal["private", "room"], Query(description="私聊 / 群聊房间")] = "private",
+    room_id: Annotated[int | None, Query(ge=1)] = None,
+    since: Annotated[datetime | None, Query()] = None,
+    until: Annotated[datetime | None, Query()] = None,
+    role: Annotated[Literal["user", "agent"] | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    context: Annotated[int, Query(ge=0, le=2)] = 1,
+):
+    """Owner 在自己名下这个 agent 的可见对话里按原话检索（片段，不返回全文）。"""
+    async with session_scope() as session:
+        await GetMyAgent(SqlIdentityRepository(session)).execute(
+            user.user.id, agent_id, include_deleted=True
+        )
+        fact = await SearchConversations(
+            SqlSessionDigestRepository(session)
+        ).execute(
+            agent_id,
+            owner_user_id=user.user.id,
+            q=q,
+            scope=scope,
+            room_id=room_id,
+            since=since,
+            until=until,
+            role=role,
+            limit=limit,
+            offset=offset,
+            context=context,
+        )
+    return api_ok(fact)
+
+
+@router.get("/my/agents/{agent_id}/memory/digests")
+async def my_agent_memory_digests(
+    user: UserDep,
+    agent_id: UUID,
+    line: Annotated[str | None, Query(max_length=64)] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+):
+    """会话摘要水位与索引（只读；正文用 `/memory/digest?path=` 按需取）。"""
+    async with session_scope() as session:
+        await GetMyAgent(SqlIdentityRepository(session)).execute(
+            user.user.id, agent_id, include_deleted=True
+        )
+        fact = await ListSessionDigests(
+            SqlSessionDigestRepository(session)
+        ).execute(
+            agent_id,
+            line=line,
+            limit=limit,
+            owner_user_id=user.user.id,
+            enforce_room_access=True,
+        )
+    return api_ok(fact)
+
+
+@router.get("/my/agents/{agent_id}/memory/digest")
+async def my_agent_memory_digest(user: UserDep, agent_id: UUID, path: str = Query(...)):
+    """按路径预览一份会话摘要正文 + 它的来源区间（只读，先校验归属）。"""
+    async with session_scope() as session:
+        await GetMyAgent(SqlIdentityRepository(session)).execute(
+            user.user.id, agent_id, include_deleted=True
+        )
+        fact = await ReadSessionDigest(
+            SqlSessionDigestRepository(session),
+            SqlAgentRepository(session),
+            owner_user_id=user.user.id,
+        ).execute(agent_id, path)
     return api_ok(fact)
 
 

@@ -28,6 +28,7 @@ from app.agent.domain.memory_files import (
     sha256_of,
 )
 from app.agent.domain.ports import AgentRepositoryPort
+from app.agent.domain.session_digest import digest_line_of, is_session_path
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import to_beijing_iso
 
@@ -46,12 +47,53 @@ def memory_file_dict(file: MemoryFile) -> dict:
     }
 
 
+async def visible_memory_files(
+    files,
+    *,
+    digests=None,
+    owner_user_id: UUID | None = None,
+):
+    """去掉调用方已失去访问的群聊摘要（`memory/session/room-*.md`）。
+
+    私聊摘要与主题文件不受影响。没有摘要仓储/owner 的旧调用保持原样；读侧入口要传，
+    这样成员被移除后即使本地还留着旧副本，也不会再从服务端清单/检索里下发。
+    """
+    if digests is None or owner_user_id is None:
+        return list(files)
+    picked = []
+    for file in files:
+        if not is_session_path(file.path):
+            picked.append(file)
+            continue
+        line = digest_line_of(file.content)
+        if line is None:
+            # 服务端生成的摘要一定有 line；缺失说明文件被外部改坏，按不可见处理（不猜权限）。
+            continue
+        if line.startswith("room:"):
+            try:
+                room_id = int(line.split(":", 1)[1])
+            except ValueError:
+                continue
+            if not await digests.room_visible_to_agent(
+                room_id=room_id, agent_id=file.agent_id, owner_user_id=owner_user_id
+            ):
+                continue
+        picked.append(file)
+    return picked
+
+
 @dataclass(slots=True)
 class ListMemoryFiles:
     repo: AgentRepositoryPort
+    digests: object | None = None
+    owner_user_id: UUID | None = None
 
     async def execute(self, agent_id: UUID) -> dict:
-        files = await self.repo.list_memory_files(agent_id)
+        files = await visible_memory_files(
+            await self.repo.list_memory_files(agent_id),
+            digests=self.digests,
+            owner_user_id=self.owner_user_id,
+        )
         return {
             "items": [memory_file_dict(file) for file in files],
             "count": len(files),
@@ -64,12 +106,20 @@ class ReadMemoryFile:
     """读取指定文件的完整快照；Owner 归属由调用入口先校验。"""
 
     repo: AgentRepositoryPort
+    digests: object | None = None
+    owner_user_id: UUID | None = None
 
     async def execute(self, agent_id: UUID, path: str) -> dict:
         path = normalize_memory_path(path)
         file = await self.repo.get_memory_file(agent_id, path)
         if file is None:
             raise NotFound("尚无该文件的服务端快照", code="memory.not_found")
+        if self.digests is not None and self.owner_user_id is not None:
+            visible = await visible_memory_files(
+                [file], digests=self.digests, owner_user_id=self.owner_user_id
+            )
+            if not visible:
+                raise NotFound("尚无该文件的服务端快照", code="memory.not_found")
         return memory_file_dict(file)
 
 
@@ -88,6 +138,13 @@ class WriteMemoryFile:
     ) -> dict:
         path = normalize_memory_path(path)
         ensure_memory_path_writable(path, allow_reserved=allow_reserved)
+        if is_session_path(path):
+            # 会话摘要由服务端 worker 生成；普通同步若可写这里，旧副本就能把已撤回
+            # 正文或伪造的“系统摘要”写回来。只读下发，不接受客户端写入/删除。
+            raise InvalidArgument(
+                "memory/session/ 下的会话摘要由服务端生成，不接受客户端写入",
+                code="memory.server_generated",
+            )
         size = byte_size(content)
         if size > MAX_MEMORY_FILE_BYTES:
             raise InvalidArgument(
@@ -154,6 +211,11 @@ class DeleteMemoryFile:
     ) -> dict:
         path = normalize_memory_path(path)
         ensure_memory_path_writable(path, allow_reserved=allow_reserved)
+        if is_session_path(path):
+            raise InvalidArgument(
+                "memory/session/ 下的会话摘要由服务端生成，不接受客户端删除",
+                code="memory.server_generated",
+            )
         deleted = await self.repo.delete_memory_file(agent_id, path)
         if deleted:
             await self.repo.commit()
