@@ -201,9 +201,17 @@ class Commitment:
     required_artifacts: tuple[str, ...] = ()
     data_window: TimeWindow | None = None
     source_message_id: int | None = None
+    #: agent 答复的聊天消息 id：对话收尾前拿不到，落库后单独关联；不猜「最近一句」。
+    reply_message_id: int | None = None
     canceled_at: datetime | None = None
     superseded_by: str | None = None
     superseded_at: datetime | None = None
+    #: 用户可读的承诺内容（「盘前看情绪并产出结论」）；只用于展示与审计，
+    #: 判定只看上面的结构化字段，不从这段文字猜工具或时点。
+    title: str = ""
+    #: 创建来源：agent / owner / admin；只用于展示，不参与判定。
+    created_by: str = "agent"
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -817,13 +825,15 @@ def _evaluate_bound(
 
     if not matched:
         if current < occurrence_at:
+            # 还没到点：离线/没有唤醒轨迹都不构成「这次要怎么办」的判断，
+            # 写进来只会让界面同时显示「未到期」与「离线无法核实」，自相矛盾。
             return _verdict(
                 commitment,
                 occurrence,
                 FulfillmentStatus.PENDING,
                 actionable=False,
                 replay_allowed=False,
-                reasons=[REASON_NOT_DUE, *base_reasons()],
+                reasons=[REASON_NOT_DUE],
                 claims=claims,
                 next_at=next_at,
             )

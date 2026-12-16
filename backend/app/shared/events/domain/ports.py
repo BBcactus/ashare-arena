@@ -440,6 +440,7 @@ class EventStorePort(Protocol):
         origin: str = "",
         access: str = "held",
         room_id: int | None = None,
+        trigger_event_id: int | None = None,
     ) -> RunRecord: ...
 
     async def close_run(

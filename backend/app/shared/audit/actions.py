@@ -247,6 +247,7 @@ AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
     "agenda": "议程",
     "agent": "Agent",
     "agent_config_request": "配置申请",
+    "agent_commitment": "承诺",
     "agent_conversation": "Agent 对话",
     "agent_discipline": "纪律与习惯",
     "agent_scene": "场景必取",

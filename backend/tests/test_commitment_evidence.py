@@ -911,7 +911,7 @@ def test_before_trigger_is_pending() -> None:
     verdict = evaluate(now=cn(3, 2, 8, 50))
     assert verdict.status is FulfillmentStatus.PENDING
     assert verdict.actionable is False
-    assert REASON_NOT_DUE in verdict.reasons
+    assert verdict.reasons == (REASON_NOT_DUE,)
 
 
 def test_wake_consumed_without_a_run_stays_due() -> None:

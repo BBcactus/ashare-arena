@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -12,6 +12,12 @@ from sqlalchemy import Select, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.domain.commitment import (
+    Cadence,
+    Commitment,
+    CommitmentScope,
+    TimeWindow,
+)
 from app.agent.domain.memory_files import MemoryFile
 from app.agent.domain.models import (
     ActiveTurn,
@@ -39,6 +45,9 @@ from app.agent.infrastructure.models import (
     AgendaItem as AgendaRow,
 )
 from app.agent.infrastructure.models import (
+    AgentCommitment as CommitmentRow,
+)
+from app.agent.infrastructure.models import (
     AgentConversation as ConversationRow,
 )
 from app.agent.infrastructure.models import (
@@ -49,6 +58,9 @@ from app.agent.infrastructure.models import (
 )
 from app.agent.infrastructure.models import (
     AgentOutput as OutputRow,
+)
+from app.agent.infrastructure.models import (
+    AgentReadOnlyTool as ReadOnlyToolRow,
 )
 from app.agent.infrastructure.models import (
     ChatDmRead as ChatDmReadRow,
@@ -150,6 +162,39 @@ def _agenda(row: AgendaRow) -> AgendaItem:
         result_note_id=row.result_note_id,
         created_at=row.created_at,
         body=row.body,
+        commitment_id=row.commitment_id,
+        trigger_event_id=row.trigger_event_id,
+        dispatched_at=row.dispatched_at,
+    )
+
+
+def _commitment(row: CommitmentRow) -> Commitment:
+    data_window = None
+    if row.data_window_start is not None and row.data_window_end is not None:
+        data_window = TimeWindow(
+            start=row.data_window_start, end=row.data_window_end
+        )
+    return Commitment(
+        commitment_id=row.id,
+        scope=CommitmentScope(
+            owner_user_id=row.owner_user_id,
+            agent_id=row.agent_id,
+            room_id=row.room_id,
+        ),
+        due_at=row.due_at,
+        execution_window=timedelta(seconds=int(row.execution_window_seconds)),
+        cadence=Cadence(row.cadence),
+        required_tools=tuple(row.required_tools or ()),
+        required_artifacts=tuple(row.required_artifacts or ()),
+        data_window=data_window,
+        source_message_id=row.source_message_id,
+        reply_message_id=row.reply_message_id,
+        canceled_at=row.canceled_at,
+        superseded_by=row.superseded_by,
+        superseded_at=row.superseded_at,
+        title=row.title,
+        created_by=row.created_by,
+        created_at=row.created_at,
     )
 
 
@@ -198,6 +243,7 @@ def _output(row: OutputRow) -> AgentOutput:
         created_at=row.created_at,
         updated_at=row.updated_at,
         deleted_at=row.deleted_at,
+        run_id=row.run_id,
     )
 
 
@@ -325,6 +371,142 @@ class SqlAgentRepository:
         row = (await self.session.execute(stmt)).scalar_one()
         return _desk(row)
 
+    # -- commitment -------------------------------------------------------
+
+    async def create_commitment(
+        self,
+        *,
+        commitment_id: str,
+        agent_id: UUID,
+        owner_user_id: UUID | None,
+        room_id: int | None,
+        title: str,
+        cadence: Cadence | str,
+        due_at: datetime,
+        execution_window_seconds: int,
+        required_tools: Sequence[str] = (),
+        required_artifacts: Sequence[str] = (),
+        data_window_start: datetime | None = None,
+        data_window_end: datetime | None = None,
+        source_message_id: int | None = None,
+        reply_message_id: int | None = None,
+        created_by: str = "agent",
+    ) -> Commitment:
+        row = CommitmentRow(
+            id=commitment_id,
+            agent_id=agent_id,
+            owner_user_id=owner_user_id,
+            room_id=room_id,
+            title=title,
+            cadence=str(cadence),
+            due_at=due_at,
+            execution_window_seconds=execution_window_seconds,
+            required_tools=list(required_tools),
+            required_artifacts=list(required_artifacts),
+            data_window_start=data_window_start,
+            data_window_end=data_window_end,
+            source_message_id=source_message_id,
+            reply_message_id=reply_message_id,
+            created_by=created_by,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _commitment(row)
+
+    async def get_commitment(self, commitment_id: str) -> Commitment | None:
+        row = await self.session.get(CommitmentRow, commitment_id)
+        return _commitment(row) if row is not None else None
+
+    async def list_commitments(
+        self, *, agent_id: UUID, limit: int = 50
+    ) -> list[Commitment]:
+        stmt = (
+            select(CommitmentRow)
+            .where(CommitmentRow.agent_id == agent_id)
+            .order_by(CommitmentRow.due_at.desc(), CommitmentRow.id)
+            .limit(limit)
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_commitment(row) for row in rows]
+
+    async def link_commitment_reply(
+        self, commitment_id: str, *, reply_message_id: int
+    ) -> None:
+        await self.session.execute(
+            update(CommitmentRow)
+            .where(CommitmentRow.id == commitment_id)
+            .values(reply_message_id=reply_message_id)
+        )
+
+    async def cancel_commitment(
+        self, commitment_id: str, *, canceled_at: datetime
+    ) -> None:
+        await self.session.execute(
+            update(CommitmentRow)
+            .where(CommitmentRow.id == commitment_id, CommitmentRow.canceled_at.is_(None))
+            .values(canceled_at=canceled_at)
+        )
+
+    async def supersede_commitment(
+        self,
+        commitment_id: str,
+        *,
+        superseded_by: str,
+        superseded_at: datetime,
+    ) -> None:
+        await self.session.execute(
+            update(CommitmentRow)
+            .where(CommitmentRow.id == commitment_id)
+            .values(superseded_by=superseded_by, superseded_at=superseded_at)
+        )
+
+    async def list_readonly_tool_names(self, agent_id: UUID) -> list[str]:
+        stmt = (
+            select(ReadOnlyToolRow.name)
+            .where(
+                ReadOnlyToolRow.agent_id == agent_id,
+                ReadOnlyToolRow.revoked_at.is_(None),
+            )
+            .order_by(ReadOnlyToolRow.name)
+        )
+        return list((await self.session.execute(stmt)).scalars())
+
+    async def grant_readonly_tool(
+        self,
+        *,
+        agent_id: UUID,
+        owner_user_id: UUID | None,
+        name: str,
+        label: str = "",
+    ) -> None:
+        stmt = (
+            pg_insert(ReadOnlyToolRow)
+            .values(
+                agent_id=agent_id,
+                owner_user_id=owner_user_id,
+                name=name,
+                label=label,
+            )
+            .on_conflict_do_update(
+                constraint="uq_agent_readonly_tool_agent_name",
+                set_={"label": label, "revoked_at": None},
+            )
+        )
+        await self.session.execute(stmt)
+
+    async def revoke_readonly_tool(
+        self, agent_id: UUID, name: str, *, revoked_at: datetime
+    ) -> None:
+        await self.session.execute(
+            update(ReadOnlyToolRow)
+            .where(
+                ReadOnlyToolRow.agent_id == agent_id,
+                ReadOnlyToolRow.name == name,
+                ReadOnlyToolRow.revoked_at.is_(None),
+            )
+            .values(revoked_at=revoked_at)
+        )
+
     # -- agenda -----------------------------------------------------------
 
     async def create_agenda(
@@ -337,6 +519,7 @@ class SqlAgentRepository:
         priority: int = 2,
         created_by: str = "agent",
         body: str | None = None,
+        commitment_id: str | None = None,
     ) -> AgendaItem:
         row = AgendaRow(
             agent_id=agent_id,
@@ -347,10 +530,81 @@ class SqlAgentRepository:
             status=AgendaStatus.PENDING.value,
             created_by=created_by,
             body=body,
+            commitment_id=commitment_id,
         )
         self.session.add(row)
         await self.session.flush()
         return _agenda(row)
+
+    async def find_commitment_agenda(
+        self, *, commitment_id: str, due_at: datetime
+    ) -> AgendaItem | None:
+        """同一承诺同一次触发的已有行；用于派发补行时的幂等回查。"""
+        stmt = select(AgendaRow).where(
+            AgendaRow.commitment_id == commitment_id, AgendaRow.due_at == due_at
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _agenda(row) if row is not None else None
+
+    async def ensure_commitment_agenda(
+        self,
+        *,
+        agent_id: UUID,
+        commitment_id: str,
+        kind: AgendaKind | str,
+        question: str,
+        due_at: datetime,
+        priority: int = 2,
+        created_by: str = "agent",
+        body: str | None = None,
+    ) -> AgendaItem:
+        """为「这一次」落议程行；已存在则原样返回。
+
+        `ON CONFLICT DO NOTHING` 走部分唯一索引 `uq_agenda_item_commitment_due`：
+        并发派发 / 重启 / 重复请求都只会有一行，且不会把事务打挂。
+        """
+        stmt = (
+            pg_insert(AgendaRow)
+            .values(
+                agent_id=agent_id,
+                kind=str(kind),
+                question=question,
+                due_at=due_at,
+                priority=priority,
+                status=AgendaStatus.PENDING.value,
+                created_by=created_by,
+                body=body,
+                commitment_id=commitment_id,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[AgendaRow.commitment_id, AgendaRow.due_at],
+                index_where=text("commitment_id IS NOT NULL"),
+            )
+        )
+        await self.session.execute(stmt)
+        found = await self.find_commitment_agenda(
+            commitment_id=commitment_id, due_at=due_at
+        )
+        if found is None:  # 理论上不可能；宁可直接报错，不返回一条假行
+            raise RuntimeError("commitment agenda insert conflicted without a row")
+        return found
+
+    async def mark_agenda_dispatched(
+        self,
+        agenda_id: int,
+        *,
+        trigger_event_id: int,
+        dispatched_at: datetime,
+    ) -> None:
+        await self.session.execute(
+            update(AgendaRow)
+            .where(AgendaRow.id == agenda_id)
+            .values(
+                trigger_event_id=trigger_event_id,
+                dispatched_at=dispatched_at,
+                status=AgendaStatus.DUE.value,
+            )
+        )
 
     async def get_agenda(self, agenda_id: int) -> AgendaItem | None:
         row = await self.session.get(AgendaRow, agenda_id)
@@ -818,6 +1072,7 @@ class SqlAgentRepository:
         as_of: datetime,
         trace_id: str | None,
         size_bytes: int,
+        run_id: int | None = None,
     ) -> tuple[AgentOutput | None, str]:
         """按 `(agent_id, slug)` upsert，返回 `(行, created|updated|unchanged)`。
 
@@ -851,6 +1106,7 @@ class SqlAgentRepository:
                         trace_id=trace_id,
                         version=1,
                         size_bytes=size_bytes,
+                        run_id=run_id,
                         created_at=now,
                         updated_at=now,
                     )
@@ -883,6 +1139,7 @@ class SqlAgentRepository:
         row.as_of = as_of
         row.trace_id = trace_id
         row.size_bytes = size_bytes
+        row.run_id = run_id
         row.deleted_at = None
         row.updated_at = now
         if changed:

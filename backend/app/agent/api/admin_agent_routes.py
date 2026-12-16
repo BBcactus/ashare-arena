@@ -46,6 +46,7 @@ from app.agent.application.autonomy import (
     summarize_audit,
     summarize_event,
 )
+from app.agent.application.commitments import ListCommitments
 from app.agent.application.disciplines import ListDisciplines, diagnose_disciplines
 from app.agent.application.memory_files import ReadMemoryFile
 from app.agent.application.memory_graph import GetMemoryGraph
@@ -55,6 +56,9 @@ from app.agent.domain.outputs import OUTPUT_KINDS
 from app.agent.domain.tool_capabilities import tool_item as _tool_item
 from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
+from app.agent.infrastructure.commitment_repository import (
+    SqlCommitmentEvidenceRepository,
+)
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
 from app.agent.infrastructure.output_store import OutputFileStore
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
@@ -1329,6 +1333,27 @@ async def admin_agent_memory_file(
             raise NotFound("agent 不存在", code="agent.not_found")
         file = await ReadMemoryFile(SqlAgentRepository(session)).execute(agent_id, path)
     return api_ok({**file, "source": "server"})
+
+
+@router.get("/agents/{agent_id}/commitments")
+async def admin_agent_commitments(
+    admin: _AdminDep,
+    agent_id: UUID,
+    limit: int = Query(20, ge=1, le=100),
+):
+    """该 agent 的跨轮承诺与每次履约证据（只读）。
+
+    判定全部由 `ListCommitments` 复用用户端同一份 domain verdict；后台不另算一套，
+    否则同一时刻用户看到「已完成」、后台看到「未证实」。
+    """
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        agents = SqlAgentRepository(session)
+        fact = await ListCommitments(
+            agents, SqlCommitmentEvidenceRepository(session)
+        ).execute(agent_id=agent_id, owner_user_id=None, limit=limit)
+    return api_ok(fact)
 
 
 @router.get("/agents/{agent_id}/audit")

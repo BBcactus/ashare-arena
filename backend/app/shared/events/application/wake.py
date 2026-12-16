@@ -191,6 +191,7 @@ class ClaimWakes:
                 origin=origin,
                 access=access_for_origin(origin).value,
                 room_id=room_id,
+                trigger_event_id=wake.event_id,
             )
             await self.store.update_wake(wake.id, status="running")
             result.append((wake, run))

@@ -257,6 +257,8 @@ class RunRecord:
     usage_source: str = ""
     #: 群聊轮次的房间号（从 `human.directive` 载荷带下来，单 room 日限额靠它汇总）
     room_id: int | None = None
+    #: 认领时对应的事件 id；承诺履约靠它把 run 钉到「这一次」触发，旧行为 None。
+    trigger_event_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

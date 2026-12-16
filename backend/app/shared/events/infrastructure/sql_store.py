@@ -200,6 +200,7 @@ def _run(row: RunRecordRow) -> RunRecord:
         token_live=int(row.token_live or 0),
         usage_source=row.usage_source or "",
         room_id=row.room_id,
+        trigger_event_id=row.trigger_event_id,
     )
 
 
@@ -1740,6 +1741,7 @@ class SqlEventStore:
         origin: str = "",
         access: str = "held",
         room_id: int | None = None,
+        trigger_event_id: int | None = None,
     ) -> RunRecord:
         row = RunRecordRow(
             agent_id=agent_id,
@@ -1748,6 +1750,7 @@ class SqlEventStore:
             origin=origin,
             access=access,
             room_id=room_id,
+            trigger_event_id=trigger_event_id,
         )
         self.session.add(row)
         await self.session.flush()

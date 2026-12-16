@@ -1746,7 +1746,9 @@ async def read_agent_output(scope: AgentScopeDep, slug: str):
 
 
 @router.post("/agents/{agent_id}/outputs")
-async def write_agent_output(scope: AgentScopeDep, body: OutputWriteBody):
+async def write_agent_output(
+    request: Request, scope: AgentScopeDep, body: OutputWriteBody
+):
     """写入产出（按 `(agent_id, slug)` upsert）。agent 通道也走这里。"""
     if body.visibility is not None and body.visibility not in OUTPUT_VISIBILITIES:
         raise InvalidArgument(
@@ -1755,6 +1757,17 @@ async def write_agent_output(scope: AgentScopeDep, body: OutputWriteBody):
         )
     actor_type, actor_id = _output_actor(scope)
     async with session_scope() as session:
+        run_id: int | None = None
+        session_id = request.headers.get(SESSION_HEADER, "").strip()
+        if session_id:
+            # 只认服务端会话头解析出的、属于本 agent 且仍在运行的 run；客户端不能自报 run_id。
+            run = await SqlEventStore(session).get_run_by_session(session_id)
+            if (
+                run is not None
+                and run.agent_id == scope.agent_id
+                and run.state == "running"
+            ):
+                run_id = run.id
         try:
             fact = await WriteOutput(
                 SqlAgentRepository(session), OutputFileStore()
@@ -1771,6 +1784,7 @@ async def write_agent_output(scope: AgentScopeDep, body: OutputWriteBody):
                 as_of=body.as_of,
                 trace_id=body.trace_id or get_trace_id(),
                 confirm_share=body.confirm_share,
+                run_id=run_id,
             )
         except DomainError as exc:
             # 拒单也是事实：可见性越权 / research 未确认，留痕给 owner 查。

@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from app.agent.domain.calendar import CalendarEntry, DayStats, EquityPoint
+from app.agent.domain.commitment import Commitment
 from app.agent.domain.memory_files import MemoryFile
 from app.agent.domain.models import (
     DIGEST_WINDOW_SECONDS,
@@ -72,6 +73,65 @@ class AgentRepositoryPort(Protocol):
         last_review: date | None = None,
     ) -> Desk: ...
 
+    # -- commitment -------------------------------------------------------
+
+    async def create_commitment(
+        self,
+        *,
+        commitment_id: str,
+        agent_id: UUID,
+        owner_user_id: UUID | None,
+        room_id: int | None,
+        title: str,
+        cadence: str,
+        due_at: datetime,
+        execution_window_seconds: int,
+        required_tools: Sequence[str] = (),
+        required_artifacts: Sequence[str] = (),
+        data_window_start: datetime | None = None,
+        data_window_end: datetime | None = None,
+        source_message_id: int | None = None,
+        reply_message_id: int | None = None,
+        created_by: str = "agent",
+    ) -> Commitment: ...
+
+    async def get_commitment(self, commitment_id: str) -> Commitment | None: ...
+
+    async def list_commitments(
+        self, *, agent_id: UUID, limit: int = 50
+    ) -> list[Commitment]: ...
+
+    async def link_commitment_reply(
+        self, commitment_id: str, *, reply_message_id: int
+    ) -> None: ...
+
+    async def cancel_commitment(
+        self, commitment_id: str, *, canceled_at: datetime
+    ) -> None: ...
+
+    async def supersede_commitment(
+        self,
+        commitment_id: str,
+        *,
+        superseded_by: str,
+        superseded_at: datetime,
+    ) -> None: ...
+
+    async def list_readonly_tool_names(self, agent_id: UUID) -> list[str]: ...
+
+    async def grant_readonly_tool(
+        self,
+        *,
+        agent_id: UUID,
+        owner_user_id: UUID | None,
+        name: str,
+        label: str = "",
+    ) -> None: ...
+
+    async def revoke_readonly_tool(
+        self, agent_id: UUID, name: str, *, revoked_at: datetime
+    ) -> None: ...
+
     # -- agenda -----------------------------------------------------------
 
     async def create_agenda(
@@ -84,7 +144,33 @@ class AgentRepositoryPort(Protocol):
         priority: int = 2,
         created_by: str = "agent",
         body: str | None = None,
+        commitment_id: str | None = None,
     ) -> AgendaItem: ...
+
+    async def find_commitment_agenda(
+        self, *, commitment_id: str, due_at: datetime
+    ) -> AgendaItem | None: ...
+
+    async def ensure_commitment_agenda(
+        self,
+        *,
+        agent_id: UUID,
+        commitment_id: str,
+        kind: AgendaKind | str,
+        question: str,
+        due_at: datetime,
+        priority: int = 2,
+        created_by: str = "agent",
+        body: str | None = None,
+    ) -> AgendaItem: ...
+
+    async def mark_agenda_dispatched(
+        self,
+        agenda_id: int,
+        *,
+        trigger_event_id: int,
+        dispatched_at: datetime,
+    ) -> None: ...
 
     async def get_agenda(self, agenda_id: int) -> AgendaItem | None: ...
 
@@ -244,6 +330,7 @@ class AgentRepositoryPort(Protocol):
         as_of: datetime,
         trace_id: str | None,
         size_bytes: int,
+        run_id: int | None = None,
     ) -> tuple[AgentOutput | None, str]:
         """按 `(agent_id, slug)` upsert，返回 `(行, created|updated|unchanged)`。
 

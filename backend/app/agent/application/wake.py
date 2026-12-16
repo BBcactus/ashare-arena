@@ -24,6 +24,11 @@ from app.agent.domain.agenda_origin import (
     schedule_origin,
     scheduled_event_type,
 )
+from app.agent.domain.commitment import (
+    Cadence,
+    Commitment,
+    next_occurrence_at,
+)
 from app.agent.domain.models import AgendaKind, AgendaStatus
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.domain.catalog import (
@@ -36,7 +41,7 @@ from app.shared.events.domain.catalog import (
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import InvalidArgument, RateLimited
-from app.shared.kernel.time import CN_TZ, now_utc, to_beijing_iso
+from app.shared.kernel.time import CN_TZ, now_utc, to_beijing_iso, to_cn
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +204,26 @@ class AgendaDispatcher:
                 await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
                 changed += 1
                 continue
+            commitment: Commitment | None = None
+            if item.commitment_id:
+                commitment = await self.agents.get_commitment(item.commitment_id)
+                if commitment is None:
+                    # 父记录被删（目前无接口会删，防御性）：不投一条无法核验的唤醒。
+                    logger.warning("议程 %s 的承诺 %s 不存在", item.id, item.commitment_id)
+                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    changed += 1
+                    continue
+                if commitment.canceled_at is not None or commitment.superseded_by:
+                    # 取消 / 替代先于旧任务重试：在途的旧行只收尾，不投事件、不补下一次。
+                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    changed += 1
+                    continue
+                if to_cn(now) > to_cn(item.due_at) + commitment.execution_window:
+                    # 长期离线 / 进程中断后补看：过期这一次不重放动作，只收尾并排下一次。
+                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await self._ensure_next(commitment, item.due_at, now)
+                    changed += 1
+                    continue
             payload = {
                 "agenda_id": item.id,
                 "agent_id": item.agent_id,
@@ -211,6 +236,23 @@ class AgendaDispatcher:
             if item.body:
                 # owner 写的正文整段交给 agent：listener 把 payload 直接铺进提示词
                 payload["body"] = item.body
+            if commitment is not None:
+                # 任务到时**明确携带**本次实例与要求，靠 id 精确下发，不依赖会话记忆 / 相似度。
+                payload |= {
+                    "commitment_id": commitment.commitment_id,
+                    "occurrence_at": to_beijing_iso(item.due_at),
+                    "deadline": to_beijing_iso(
+                        item.due_at + commitment.execution_window
+                    ),
+                    "cadence": commitment.cadence.value,
+                    "required_tools": list(commitment.required_tools),
+                    "required_artifacts": list(commitment.required_artifacts),
+                }
+                if commitment.data_window is not None:
+                    payload["data_window"] = {
+                        "start": to_beijing_iso(commitment.data_window.start),
+                        "end": to_beijing_iso(commitment.data_window.end),
+                    }
             event_type = scheduled_event_type(item.created_by)
             if event_type is not None and event_type not in SCHEDULE_TYPES:
                 # 声明时校验过，这里不认只可能是 catalog 后来改了：降级成普通议程，
@@ -243,13 +285,47 @@ class AgendaDispatcher:
                     severity=severity_of(event_type),
                     as_of=now,
                 )
-            await publisher.execute(event, now=now)
-            await self.agents.update_agenda(item.id, status=AgendaStatus.DUE)
+            # 同事务：投事件 + 回写 trigger_event_id + 补下一次，失败一起回滚。
+            receipt = await publisher.execute(event, now=now, commit=False)
+            await self.agents.mark_agenda_dispatched(
+                item.id,
+                trigger_event_id=receipt.event.id,
+                dispatched_at=now,
+            )
+            if commitment is not None:
+                await self._ensure_next(commitment, item.due_at, now)
             dispatched += 1
             changed += 1
         if changed:
             await self.agents.commit()
         return dispatched
+
+    async def _ensure_next(
+        self, commitment: Commitment, current_due: datetime, now: datetime
+    ) -> None:
+        """为每交易日承诺补下一次；一次性承诺不补。
+
+        `after=max(now, current_due)`：迟到 / 停机后只补**下一次未来**，不重放历史，
+        也不无限补行；唯一索引兜底并发重复。
+        """
+        if commitment.cadence != Cadence.EVERY_TRADING_DAY:
+            return
+        if commitment.canceled_at is not None or commitment.superseded_by:
+            return
+        next_at = next_occurrence_at(
+            commitment, after=max(to_cn(now), to_cn(current_due))
+        )
+        if next_at is None:
+            return
+        await self.agents.ensure_commitment_agenda(
+            agent_id=commitment.scope.agent_id,
+            commitment_id=commitment.commitment_id,
+            kind=AgendaKind.PLAN,
+            question=commitment.title or commitment.commitment_id,
+            due_at=next_at,
+            priority=2,
+            created_by=f"commitment:{commitment.commitment_id}",
+        )
 
 
 @dataclass(slots=True)

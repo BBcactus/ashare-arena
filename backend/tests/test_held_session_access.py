@@ -82,6 +82,7 @@ def run_db(tmp_path, monkeypatch: pytest.MonkeyPatch):
                 "CREATE TABLE run_record ("
                 "id BIGINT PRIMARY KEY, agent_id CHAR(32) NOT NULL, "
                 "session_id VARCHAR(128) NOT NULL, state VARCHAR(16) NOT NULL, "
+                "trigger_event_id BIGINT, "
                 "outcome VARCHAR(16), failure_reason VARCHAR(255), "
                 "token_used BIGINT NOT NULL DEFAULT 0, "
                 # 成本列（item 111 / S1）：`_run()` 的 SELECT 会读到，缺列整条查询报错

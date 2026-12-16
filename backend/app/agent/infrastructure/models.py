@@ -49,12 +49,85 @@ class Desk(Base):
     )
 
 
+class AgentCommitment(Base):
+    """一条明确承诺的父记录（承诺履约链路，`docs/design/agent-proactive-memory.md`）。
+
+    子行是 `agenda_item` 的**具体一次**（一次承诺一行；每交易日承诺每个交易日一行）。
+    只有父记录 + 持久化 agenda 回执同时存在，才允许对用户说「已安排」；只写文件 / 口头
+    答应 / 预览都没有这个父记录。判定逻辑在 `agent/domain/commitment.py`，这里只存事实。
+    """
+
+    __tablename__ = "agent_commitment"
+    __table_args__ = (
+        Index("ix_agent_commitment_agent_due", "agent_id", "due_at"),
+        Index("ix_agent_commitment_agent_owner", "agent_id", "owner_user_id"),
+    )
+
+    id: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    #: 创建时的归属用户快照；NULL = 平台公共 agent。
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    room_id: Mapped[int | None] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(TEXT, nullable=False)
+    cadence: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 一次性 = 触发时刻；每交易日 = 首日日期 + 每日时刻（北京时间解释）。
+    due_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    execution_window_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("3600")
+    )
+    required_tools: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    required_artifacts: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    data_window_start: Mapped[datetime | None] = mapped_column(TZ)
+    data_window_end: Mapped[datetime | None] = mapped_column(TZ)
+    source_message_id: Mapped[int | None] = mapped_column(ID)
+    reply_message_id: Mapped[int | None] = mapped_column(ID)
+    created_by: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'agent'"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    canceled_at: Mapped[datetime | None] = mapped_column(TZ)
+    superseded_by: Mapped[str | None] = mapped_column(TEXT)
+    superseded_at: Mapped[datetime | None] = mapped_column(TZ)
+
+
+class AgentReadOnlyTool(Base):
+    """owner 授权的自建只读工具**引用**（只存名字，不存命令 / 脚本 / URL）。"""
+
+    __tablename__ = "agent_readonly_tool"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "name", name="uq_agent_readonly_tool_agent_name"),
+        Index("ix_agent_readonly_tool_agent", "agent_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    label: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    revoked_at: Mapped[datetime | None] = mapped_column(TZ)
+
+
 class AgendaItem(Base):
     """议程：到点要回答的问题（唤醒来源之一）。"""
 
     __tablename__ = "agenda_item"
     __table_args__ = (
         Index("ix_agenda_item_agent_due", "agent_id", "status", "due_at"),
+        # 同一承诺同一次触发只能有一行：并发派发 / 重启 / 重复请求由数据库兜底。
+        Index(
+            "uq_agenda_item_commitment_due",
+            "commitment_id",
+            "due_at",
+            unique=True,
+            postgresql_where=text("commitment_id IS NOT NULL"),
+        ),
+        Index("ix_agenda_item_commitment", "commitment_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -71,6 +144,11 @@ class AgendaItem(Base):
     body: Mapped[str | None] = mapped_column(TEXT)
     result_note_id: Mapped[int | None] = mapped_column(ID)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    #: 非空 = 这条议程是某条承诺的一次实例；普通议程恒 NULL，行为完全不变。
+    commitment_id: Mapped[str | None] = mapped_column(TEXT)
+    #: dispatcher 实际投出的事件 id；NULL + 已过期 = 确知没有可重放的唤醒。
+    trigger_event_id: Mapped[int | None] = mapped_column(ID)
+    dispatched_at: Mapped[datetime | None] = mapped_column(TZ)
 
 
 class Note(Base):
@@ -568,10 +646,14 @@ class AgentOutput(Base):
         CheckConstraint("version >= 1", name="version_positive"),
         CheckConstraint("size_bytes >= 0", name="size_bytes_non_negative"),
         Index("ix_agent_output_agent_created", "agent_id", "created_at"),
+        Index("ix_agent_output_run", "run_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    #: 写入时的有效 run（由 `X-Arena-Session` 服务端解析，不接受客户端自报）；
+    #: 承诺履约用它把产物钉到某一次触发，不靠时间接近或同名文件。
+    run_id: Mapped[int | None] = mapped_column(ID)
     #: `diary | plan_review | daily_review | research | note`（domain 层校验）。
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)
     title: Mapped[str] = mapped_column(TEXT, nullable=False)
