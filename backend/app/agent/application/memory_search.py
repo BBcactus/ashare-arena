@@ -9,6 +9,8 @@ agent 自己按命中 `path` 去 Read 本地文件（`docs/agent-memory.md` §3�
 - 路径：只取 `memory/` 前缀的 `.md`；`MEMORY.md`（索引）/ `AGENTS.md` / `SOUL.md`
   是工作区约定不是主题资料，不进命中；`*.server.md` 是冲突另存的副本，不参与检索
   （否则同一个结论会命中两次，agent 分不清哪份为准）。
+- 摘要：`memory/session/**` 是切会话后的派生摘要，**默认不参与**普通主题检索与图谱
+  （设计 §11）；要查它们用 `source="session"` 或显式 `path_prefix="memory/session/"`。
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ from app.agent.domain.memory_search import (
     search_memory_documents,
 )
 from app.agent.domain.ports import AgentRepositoryPort
+from app.agent.domain.session_digest import SESSION_DIGEST_DIR, is_session_path
 
 MEMORY_INDEX_PATH = "MEMORY.md"
 
@@ -63,9 +66,11 @@ class SearchMemoryFiles:
         tags: Sequence[str] = (),
         status: str | None = None,
         limit: int = 20,
+        source: str = "topic",
+        path_prefix: str | None = None,
     ) -> dict:
         files = await self.repo.list_memory_files(agent_id)
-        documents = memory_documents(files)
+        documents = memory_documents(files, source=source, path_prefix=path_prefix)
         hits = search_memory_documents(
             documents, q=q, tags=tags, status=status, limit=limit
         )
@@ -76,19 +81,44 @@ class SearchMemoryFiles:
             "items": [memory_hit_dict(hit) for hit in hits],
             "count": len(hits),
             "scanned": len(documents),
-            "scope": f"{MEMORY_DIR_PREFIX}**/*.md（本 agent 自己的记忆）",
+            "source": source,
+            "path_prefix": path_prefix,
+            "scope": _scope_text(source, path_prefix),
         }
 
 
-def topic_memory_files(files: Sequence[MemoryFile]) -> list[MemoryFile]:
-    """主题记忆文件：`memory/` 下的 `.md`，排除 `.server.md` 冲突副本。"""
-    return [
-        file
-        for file in files
-        if file.path.startswith(MEMORY_DIR_PREFIX)
-        and file.path.endswith(".md")
-        and not file.path.endswith(MEMORY_SERVER_SUFFIX)
-    ]
+def _scope_text(source: str, path_prefix: str | None) -> str:
+    if source == "session":
+        return f"{SESSION_DIGEST_DIR}**/*.md（本 agent 的会话摘要，派生材料）"
+    if source == "all":
+        return f"{MEMORY_DIR_PREFIX}**/*.md（本 agent 自己的记忆，含会话摘要）"
+    if path_prefix:
+        return f"{path_prefix}（本 agent 自己的记忆）"
+    return f"{MEMORY_DIR_PREFIX}**/*.md（本 agent 自己的记忆，不含会话摘要）"
+
+
+def topic_memory_files(
+    files: Sequence[MemoryFile],
+    *,
+    source: str = "topic",
+    path_prefix: str | None = None,
+) -> list[MemoryFile]:
+    """主题记忆文件：`memory/` 下的 `.md`，排除 `.server.md`；默认排除会话摘要。"""
+    picked: list[MemoryFile] = []
+    for file in files:
+        if not file.path.startswith(MEMORY_DIR_PREFIX) or not file.path.endswith(".md"):
+            continue
+        if file.path.endswith(MEMORY_SERVER_SUFFIX):
+            continue
+        session = is_session_path(file.path)
+        if source == "topic" and session:
+            continue
+        if source == "session" and not session:
+            continue
+        if path_prefix and not file.path.startswith(path_prefix):
+            continue
+        picked.append(file)
+    return picked
 
 
 def memory_index_of(files: Sequence[MemoryFile]) -> dict[str, MemoryIndexEntry]:
@@ -99,11 +129,16 @@ def memory_index_of(files: Sequence[MemoryFile]) -> dict[str, MemoryIndexEntry]:
     return {}
 
 
-def memory_documents(files: Sequence[MemoryFile]) -> list[MemoryDocument]:
+def memory_documents(
+    files: Sequence[MemoryFile],
+    *,
+    source: str = "topic",
+    path_prefix: str | None = None,
+) -> list[MemoryDocument]:
     """把主题文件解析成 `MemoryDocument`（索引只用来兜底标题与描述）。"""
     index = memory_index_of(files)
     return [
         build_memory_document(file.path, file.content, index=index)
-        for file in topic_memory_files(files)
+        for file in topic_memory_files(files, source=source, path_prefix=path_prefix)
     ]
 

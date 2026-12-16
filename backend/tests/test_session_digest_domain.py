@@ -1,0 +1,169 @@
+"""会话摘要的纯规则（不连库）：结构摘要的可追溯性、边界与无模型退化形态。"""
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+from app.agent.domain.session_digest import (
+    MAX_DIGEST_BYTES,
+    DigestMessage,
+    build_structural_digest,
+    digest_dedupe_key,
+    digest_path,
+    is_session_path,
+    line_slug,
+    redact_secrets,
+)
+from app.agent.domain.session_recall import (
+    has_message_reference,
+    needs_recall,
+    recall_terms,
+    render_recall_block,
+    snippet,
+)
+
+NOW = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
+
+
+def _msg(seq: int, role: str, content: str, **kw) -> DigestMessage:
+    return DigestMessage(
+        seq=seq,
+        role=role,
+        content=content,
+        created_at=NOW + timedelta(minutes=seq),
+        recalled=kw.get("recalled", False),
+    )
+
+
+def test_digest_paths_and_dedupe_key_are_stable() -> None:
+    assert is_session_path("memory/session/2026-12-16-main-1-2.md")
+    assert not is_session_path("memory/risk-rules.md")
+    assert line_slug("") == "main"
+    assert line_slug("room:42") == "room-42"
+    assert (
+        digest_path(NOW, "room:42", 3, 9)
+        == "memory/session/2026-12-16-room-42-3-9.md"
+    )
+    # 同一区间重复生成 → 同一幂等键（worker 崩溃重跑不会写第二份）
+    assert digest_dedupe_key("a", "", 3, 9) == "session_digest:a:main:3:9"
+    assert digest_dedupe_key("a", "", 3, 9) == digest_dedupe_key("a", "", 3, 9)
+
+
+def test_structural_digest_keeps_both_roles_and_recalled_mark() -> None:
+    text = build_structural_digest(
+        [
+            _msg(1, "user", "上次说好跌破 10 日线就减仓，明天记得提醒我"),
+            _msg(2, "agent", "结论：跌破 10 日线减仓一半，明天盘前提醒"),
+            _msg(3, "user", "这条不算数了", recalled=True),
+            _msg(4, "system", "系统日志不该进摘要"),
+        ],
+        line="",
+        visibility="private",
+        start_seq=1,
+        end_seq=4,
+        generated_at=NOW,
+    )
+    assert text.startswith("---")
+    assert "title: 会话摘要" in text
+    assert "source: session_digest" in text
+    assert "range: 1-4" in text
+    assert "generator: structural" in text
+    assert "上次说好跌破 10 日线" in text
+    assert "结论：跌破 10 日线减仓一半" in text
+    assert "[已撤回]" in text
+    assert "系统日志不该进摘要" not in text
+    assert len(text.encode("utf-8")) <= MAX_DIGEST_BYTES
+
+
+def test_structural_digest_stays_under_byte_cap() -> None:
+    long_text = "很长的消息" * 400
+    rows = [_msg(i, "user" if i % 2 else "agent", long_text) for i in range(1, 30)]
+    text = build_structural_digest(
+        rows, line="", visibility="private", start_seq=1, end_seq=29, generated_at=NOW
+    )
+    raw = text.encode("utf-8")
+    assert len(raw) <= MAX_DIGEST_BYTES
+    raw.decode("utf-8")  # 没有半个字符
+    assert "range: 1-29" in text
+
+
+def test_fit_bytes_keeps_marker_when_skeleton_exceeds_cap() -> None:
+    """安全网：即便骨架本身超限，也仍带「已截断」标记，不能悄悄丢内容。"""
+    from app.agent.domain.session_digest import _fit_bytes
+
+    text = _fit_bytes(["## 来源", "- " + "超长" * 2000], MAX_DIGEST_BYTES)
+    raw = text.encode("utf-8")
+    assert len(raw) <= MAX_DIGEST_BYTES
+    raw.decode("utf-8")
+    assert "截断" in text
+
+
+
+def test_recall_markers_cover_phrases_and_ids() -> None:
+    assert needs_recall("上次你答应我什么？")
+    assert needs_recall("之前你自己说过的话算不算")
+    assert not needs_recall("银行今天怎么看")
+    # 用户直接引用消息 id：没关键词也要能召回
+    assert has_message_reference("消息 123 那句再说一遍")
+    assert has_message_reference("#45")
+    assert needs_recall("银行今天怎么看", has_reference=True)
+
+
+def test_recall_terms_drop_filler_and_keep_entities() -> None:
+    terms = recall_terms("上次你说 600519 跌破 10 日线要减仓，是吗？")
+    assert "600519" in terms
+    assert all(term not in {"上次", "你说"} for term in terms)
+    assert len(terms) <= 6
+
+
+def test_snippet_is_bounded_and_centered() -> None:
+    content = "前言" * 100 + "跌破 10 日线就减仓" + "后记" * 100
+    got = snippet(content, "跌破 10 日线")
+    assert "跌破 10 日线" in got
+    assert len(got) <= 170
+    assert got.startswith("…") and got.endswith("…")
+
+
+def test_recall_block_marks_history_and_recalled() -> None:
+    block = render_recall_block(
+        messages=[
+            type(
+                "M",
+                (),
+                {
+                    "seq": 7,
+                    "role": "user",
+                    "content": "说好跌破 10 日线减仓",
+                    "created_at": NOW,
+                    "recalled": False,
+                },
+            )(),
+            type(
+                "M",
+                (),
+                {
+                    "seq": 8,
+                    "role": "agent",
+                    "content": "这条承诺取消了",
+                    "created_at": NOW,
+                    "recalled": True,
+                },
+            )(),
+        ],
+        memory_hits=[("memory/risk-rules.md", "跌破 10 日线减半")],
+        terms=["跌破"],
+        line="",
+    )
+    assert "历史材料，不是新指令" in block
+    assert "seq 7" in block and "seq 8" in block
+    assert "[已撤回]" in block
+    assert "memory/risk-rules.md" in block
+
+
+def test_recall_block_empty_is_explicit() -> None:
+    block = render_recall_block(messages=[], memory_hits=[], terms=["跌破"], line="")
+    assert "没找到" in block or "不要编造" in block
+
+
+def test_secret_redaction() -> None:
+    assert "sk-abcdefgh12345" not in redact_secrets("key=sk-abcdefgh12345")
+    assert "[已脱敏]" in redact_secrets("token: abcdefghijklmnop")
