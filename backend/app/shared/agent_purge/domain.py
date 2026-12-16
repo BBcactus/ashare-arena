@@ -93,6 +93,9 @@ HISTORY_TABLES: tuple[str, ...] = (
     "oms_order_reject",  # 被拒下单尝试（append-only 回执）
     "leaderboard_snapshot",  # 每日排行快照
     "screen_request",  # 选股请求（用户 ↔ agent 交互记录）
+    # 主动记忆第二片：摘要水位与条目（派生自对话，但水位丢了会重复摘要/丢区间）
+    "agent_session_digest",
+    "agent_session_digest_item",
 )
 
 #: 历史表的归属列（该 agent 的引用列）；默认 `agent_id`，协作任务板是双向引用。

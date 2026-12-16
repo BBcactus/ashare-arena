@@ -3084,16 +3084,77 @@ async def memory_search(
         str | None, Field(description="active / archived / outdated；省略=active")
     ] = None,
     limit: Annotated[int, Field(description="最多几条，默认 20，上限 100", ge=1, le=100)] = 20,
+    source: Annotated[
+        str,
+        Field(description="topic（默认，主题记忆）/ session（会话摘要）/ all"),
+    ] = "topic",
+    path_prefix: Annotated[
+        str | None,
+        Field(description="按路径前缀过滤，如 memory/session/；省略=不限", max_length=200),
+    ] = None,
 ) -> dict[str, Any]:
     try:
         agent_id = await _my_agent_id()
-        params: dict[str, Any] = {"q": q, "limit": limit}
+        params: dict[str, Any] = {"q": q, "limit": limit, "source": source}
         if tags:
             params["tags"] = [tag for tag in tags if tag.strip()]
         if status:
             params["status"] = status
+        if path_prefix:
+            params["path_prefix"] = path_prefix
         return await _request(
             "GET", f"/api/v1/agents/{agent_id}/memory/search", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="在你**本来可见**的已保存对话里按原话检索（`chat_message` / `chat_room_message`）。"
+    "何时用：用户问「上次你答应我什么」「之前你自己说过」、或你要核对某句原话/某个决定时；"
+    "和 `memory_search` 分工：那个查你写的主题记忆（结论/口径），这个查当时的原始对话（谁说、什么时候、原句片段）。"
+    "参数：q 必填，子串匹配（中文直接用，不做语义检索）；scope=private 查你与 owner 的私聊主线，"
+    "scope=room 查指定群房间（要给 room_id，且你必须是该房间成员）；"
+    "since/until 按时间收窄；role=user 只看用户说的、role=agent 只看你自己说的；"
+    "limit 默认 20、上限 50，offset 翻页；context 每条命中带几条邻近上下文（0–2，默认 1）。"
+    "返回：fact.items[]（message_id/role/created_at/snippet/line/room_id/recalled/context[]）"
+    "+ count + has_more + offset。snippet 是片段不是全文；recalled=true 表示已撤回——"
+    "仍可作为历史证据，但不能当成现行指令或已经成立的承诺。"
+    "失败：空 items 就是没搜到，不是接口错误；越权房间一律 404（不泄露是否存在）。"
+    "只读，不写任何消息、不触发唤醒、不改记忆。"
+)
+async def session_search(
+    q: Annotated[
+        str, Field(description="原话关键词，子串匹配", min_length=1, max_length=200)
+    ],
+    scope: Annotated[str, Field(description="private（私聊）/ room（群聊房间）")] = "private",
+    room_id: Annotated[int | None, Field(description="scope=room 时必填", ge=1)] = None,
+    since: Annotated[str | None, Field(description="起始时间 ISO8601，含")] = None,
+    until: Annotated[str | None, Field(description="结束时间 ISO8601，含")] = None,
+    role: Annotated[str | None, Field(description="user / agent")] = None,
+    limit: Annotated[int, Field(description="最多几条，默认 20，上限 50", ge=1, le=50)] = 20,
+    offset: Annotated[int, Field(description="翻页偏移", ge=0)] = 0,
+    context: Annotated[int, Field(description="邻近上下文条数 0–2", ge=0, le=2)] = 1,
+) -> dict[str, Any]:
+    try:
+        agent_id = await _my_agent_id()
+        params: dict[str, Any] = {
+            "q": q,
+            "scope": scope,
+            "limit": limit,
+            "offset": offset,
+            "context": context,
+        }
+        if room_id is not None:
+            params["room_id"] = room_id
+        if since:
+            params["since"] = since
+        if until:
+            params["until"] = until
+        if role:
+            params["role"] = role
+        return await _request(
+            "GET", f"/api/v1/agents/{agent_id}/session/search", params=params
         )
     except ArenaError as exc:
         return _gap(exc)

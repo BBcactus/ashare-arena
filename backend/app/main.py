@@ -30,6 +30,7 @@ from starlette.types import ASGIApp
 
 from app.agent.api.admin_agent_routes import router as admin_agent_router
 from app.agent.api.admin_context_routes import router as admin_context_router
+from app.agent.api.admin_memory_routes import router as admin_memory_router
 from app.agent.api.admin_prompt_routes import router as admin_prompt_router
 from app.agent.api.calendar_routes import router as calendar_router
 from app.agent.api.listener_routes import router as listener_router
@@ -46,6 +47,7 @@ from app.agent.application.attachments import AttachmentStore
 from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.housekeeping import DispatchMemoryHousekeeping
 from app.agent.application.screen_requests import ExpireScreenRequests
+from app.agent.application.session_digest import RunSessionDigests
 from app.agent.application.trading_review import DispatchTradingReview
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
@@ -59,6 +61,7 @@ from app.agent.infrastructure.local_tools import ensure_local_tools_entry
 from app.agent.infrastructure.screen_request_repository import (
     SqlScreenRequestRepository,
 )
+from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.trading_review_repository import (
     SqlTradingReviewRepository,
@@ -525,6 +528,13 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_interval_job("agenda-dispatch", 30.0, _dispatch_agenda)
     scheduler.add_interval_job("wake-reap", 60.0, _reap_wakes)
+
+    # 会话摘要（主动记忆 §8）：切会话时只登记区间，这里低优先增量生成。每条线一个事务，
+    # 失败退避不影响别的线；不投事件、不唤醒 agent、不调模型，产物写 memory/session/。
+    async def _digest_sessions() -> dict:
+        return await RunSessionDigests(SqlSessionDigestRepository).execute()
+
+    scheduler.add_interval_job("session-digest", 60.0, _digest_sessions)
     scheduler.add_interval_job("plan-expire", 300.0, _expire_plans)
     # 选股请求 10 分钟 TTL：pending 过期置 expired（不删行），设计 §6.4
     scheduler.add_interval_job("screen-request-expire", 300.0, _expire_screen_requests)
@@ -1389,6 +1399,7 @@ app.include_router(subscription_router)
 app.include_router(identity_router)
 app.include_router(user_router)
 app.include_router(admin_router)
+app.include_router(admin_memory_router)
 app.include_router(admin_user_router)
 # 后台管理员账号管理（仅 super_admin：增删改查 / 角色 / 启停用 / 重置密码 / 强制登出），见 docs/admin-console.md §3.9
 app.include_router(admin_admin_router)

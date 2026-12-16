@@ -240,7 +240,13 @@ def memory_index_from_files(
             f"**记忆索引**（`{MEMORY_ROOT_PATH}`{root_version} 的小节；全文用 Read 打开，别凭索引猜）："
         )
         lines.extend(_outline(root_content))
-    others = sorted(path for path in files if path.startswith(MEMORY_DIR_PREFIX))
+    # `memory/session/**` 是切会话摘要的派生材料，按设计不进默认唤醒索引（§8/§11）；
+    # 要用时显式 `memory_search(source="session")` 或直接 Read。
+    others = sorted(
+        path
+        for path in files
+        if path.startswith(MEMORY_DIR_PREFIX) and not path.startswith("memory/session/")
+    )
     if others:
         if not lines:
             lines.append("**记忆索引**（全文用 Read 打开，别凭索引猜）：")

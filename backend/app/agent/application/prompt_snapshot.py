@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from dataclasses import replace
 from typing import Any
 from uuid import uuid4
@@ -11,12 +12,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.agent.application.chat import ListMessages
+from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.prompt_report import ReportPrompt
+from app.agent.application.session_digest import EnqueueSessionDigest
 from app.agent.domain.models import AgendaStatus
+from app.agent.domain.session_recall import (
+    RecallMessage,
+    has_message_reference,
+    needs_recall,
+    recall_terms,
+    render_recall_block,
+)
 from app.agent.domain.tool_capabilities import tool_item
 from app.agent.infrastructure.models import RunPrompt
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
+from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.listener.acp.session_reuse import (
     SessionRecord,
@@ -375,7 +386,35 @@ async def issue_prompt(
         memory = memory_index_from_files(
             {f.path: f.content for f in files}, notices=memory_notices, versions=versions
         )
-    common = {"owner_notes": owner_notes, "event_delta": delta, "memory_index": memory}
+    # 切会话时**只登记**摘要区间，不等生成：cutoff 用该线最新可见消息（后台唤醒可能没有
+    # message_id，交接卡边界才用它）。真正的摘要在调度器里低优先跑，失败不阻塞交接。
+    if memory_enabled and decision_reason:
+        digest_repo = SqlSessionDigestRepository(session)
+        cutoff = await digest_repo.latest_seq(agent_id=agent.id, line=line)
+        if cutoff:
+            await EnqueueSessionDigest(digest_repo).execute(
+                agent_id=agent.id,
+                line=line,
+                room_id=room.room_id if room is not None else None,
+                visibility="room" if room is not None else "private",
+                cutoff_seq=cutoff,
+                now=now,
+            )
+    # 用户在问过去（「上次你答应我什么」/显式引用消息 id）时主动召回双方原话；
+    # 与交接卡独立——交接是「上一轮的必要上下文」，召回是「按需追问历史」。
+    recall = (
+        await _recall_section(
+            session, agent_id=agent.id, line=line, text=_trigger_text(event_payload)
+        )
+        if memory_enabled
+        else ""
+    )
+    common = {
+        "owner_notes": owner_notes,
+        "event_delta": delta,
+        "memory_index": memory,
+        "recall": recall,
+    }
     full = split_prompt(ctx, handoff=handoff, **common)
     resume = split_sections(
         build_resume_sections(
@@ -428,6 +467,81 @@ async def issue_prompt(
         )
     run.prompt_snapshot = snapshot
     return snapshot
+
+
+def _trigger_text(payload: dict) -> str:
+    """本轮唤醒的触发文本：群聊 `content`，私聊可能是合并后的 `directives`。"""
+    content = payload.get("content")
+    if isinstance(content, str) and content.strip():
+        return content
+    directives = payload.get("directives")
+    if isinstance(directives, list):
+        parts: list[str] = []
+        for item in directives:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("content"), str):
+                parts.append(item["content"])
+        return "\n".join(part for part in parts if part.strip())
+    return ""
+
+
+async def _recall_section(
+    session: AsyncSession, *, agent_id: Any, line: str, text: str
+) -> str:
+    """问过去时取双方可见原话 + 相关记忆片段；结果有界，且明确标成历史材料。"""
+    if not text.strip():
+        return ""
+    reference = has_message_reference(text)
+    if not needs_recall(text, has_reference=reference):
+        return ""
+    repo = SqlSessionDigestRepository(session)
+    terms = recall_terms(text)
+    collected: dict[int, Any] = {}
+    if reference and not line:
+        # 显式引用消息 id：直接按 id 取，不靠关键词（私聊 id 全局唯一）。
+        for number in re.findall(r"\d{1,9}", text):
+            hit = await repo.find_private_message(
+                agent_id=agent_id, message_id=int(number)
+            )
+            if hit is not None:
+                collected.setdefault(hit.seq, hit)
+    for term in terms[:4]:
+        rows = await repo.search_messages(
+            agent_id=agent_id, query=term, line=line, limit=4
+        )
+        for row in rows:
+            collected.setdefault(row.seq, row)
+    if not collected:
+        # 抽不出词也别空手：「上次你答应我什么」这种问句用该线最近原话兜底。
+        for row in await repo.recent_messages(agent_id=agent_id, line=line, limit=6):
+            collected.setdefault(row.seq, row)
+    ordered = sorted(
+        collected.values(), key=lambda row: (row.created_at, row.seq), reverse=True
+    )[:8]
+    memory_hits: list[tuple[str, str]] = []
+    if terms:
+        result = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
+            agent_id, q=terms[0], limit=3
+        )
+        memory_hits = [
+            (item["path"], item["snippet"]) for item in result.get("items", [])
+        ]
+    return render_recall_block(
+        messages=[
+            RecallMessage(
+                seq=row.seq,
+                role=row.role,
+                content=row.content,
+                created_at=row.created_at,
+                recalled=row.recalled,
+            )
+            for row in ordered
+        ],
+        memory_hits=memory_hits,
+        terms=terms,
+        line=line,
+    )
 
 
 async def record_delivery(

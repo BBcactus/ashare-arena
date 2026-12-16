@@ -5,6 +5,7 @@ agent 侧回灌走 apikey（`AgentIdentityDep`），与 turn 事件同一条鉴�
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -19,6 +20,7 @@ from app.agent.application.attachments import (
     room_scope,
 )
 from app.agent.application.chat import ListDmInbox, MarkDmRead
+from app.agent.application.conversation_search import SearchConversations
 from app.agent.application.rooms import (
     AddRoomMembers,
     AppendRoomAgentReply,
@@ -39,6 +41,7 @@ from app.agent.application.rooms import (
 from app.agent.domain.models import RecallActor
 from app.agent.infrastructure.models import ChatRoomMessage as ChatRoomMessageRow
 from app.agent.infrastructure.room_repository import SqlRoomRepository
+from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.identity.api.deps import AgentIdentityDep, UserDep
 from app.identity.domain.models import AgentStatus, AutoLevel
@@ -372,6 +375,40 @@ async def list_agent_room_messages(
             limit=limit,
         )
     return ok(fact=fact, evidence="chat_room_message（同房间可见；不含附件/成员）")
+
+
+@router.get("/rooms/{room_id}/session/search")
+async def search_room_messages(
+    room_id: int,
+    user: UserDep,
+    q: Annotated[str, Query(min_length=1, max_length=200, description="原话关键词，子串匹配")],
+    since: Annotated[datetime | None, Query(description="起始时间（含）")] = None,
+    until: Annotated[datetime | None, Query(description="结束时间（含）")] = None,
+    role: Annotated[str | None, Query(description="user / agent")] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    context: Annotated[int, Query(ge=0, le=2)] = 1,
+):
+    """Owner 在自己房间的对话里按原话检索（片段不返回全文；非本房一律 404）。"""
+    async with session_scope() as session:
+        # 先按 owner 口径查一遍房间归属：不属于自己的房间返回 404，不泄露存在性。
+        fact = await SearchConversations(
+            SqlSessionDigestRepository(session)
+        ).execute(
+            # 房间检索不绑定单个 agent：owner 校验「房间属于自己」即可（房间可以没有 agent）。
+            agent_id=None,
+            owner_user_id=user.user.id,
+            q=q,
+            scope="room",
+            room_id=room_id,
+            since=since,
+            until=until,
+            role=role,
+            limit=limit,
+            offset=offset,
+            context=context,
+        )
+    return ok(fact=fact, evidence="chat_room_message（owner 自己的房间）")
 
 
 @router.post("/rooms/{room_id}/messages")
