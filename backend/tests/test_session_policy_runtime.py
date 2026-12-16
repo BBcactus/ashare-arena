@@ -210,3 +210,122 @@ async def test_recover_failure_is_visible_and_not_faked_as_reuse(
     assert client.switch_reports
     assert "恢复失败" in client.switch_reports[-1]["reason"]
     assert client.switch_reports[-1]["transport"] == "acp"
+
+
+async def test_two_turns_pass_the_same_provider_session_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """连续两轮真实走 daemon→transport 参数：第二轮拿到的就是第一轮存下的 provider id。"""
+    from app.agent.listener import daemon as listener_mod
+
+    client = _client(tmp_path, {}, ended_at=time.time() - 60, turns=2)
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(
+            calls,
+            [
+                _result(reused=True, session_id="sess-old", tokens=5),
+                _result(reused=True, session_id="sess-old", tokens=6),
+            ],
+        ),
+    )
+
+    await listener._run_session(_ITEM)
+    await listener._run_session(_ITEM)
+
+    assert [call["resume_session_id"] for call in calls] == ["sess-old", "sess-old"]
+    assert all("## 本轮生效配置" in call["prompt"] for call in calls)
+    assert all("## 本轮生效配置" in call["resume_prompt"] for call in calls)
+
+
+async def test_soft_config_change_takes_effect_next_resume_without_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """brief/style 连续修改不重建会话；下一轮 resume 只带最终有效值，不读事件。"""
+    from app.agent.listener import daemon as listener_mod
+    from app.agent.listener.prompt import EventDelta
+    from tests.test_listener import _ctx
+
+    client = _client(tmp_path, {}, ended_at=time.time() - 60, turns=2)
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    contexts = [
+        _ctx(
+            agent_name="阿武",
+            brief={"persona": "旧人设：只做主板"},
+            style="旧风格",
+            subscriptions={"on": ["market.limit_up"], "where": {"board": "main"}, "priority": 2},
+        ),
+        _ctx(
+            agent_name="阿武（新显示名）",
+            brief={"persona": "最终人设：只做龙头"},
+            style="最终风格：低频",
+            subscriptions={"on": ["market.limit_up", "news.flash"], "where": {"board": "all"}, "priority": 1},
+        ),
+    ]
+
+    async def fake_context(item):
+        return (
+            contexts.pop(0),
+            EventDelta(window=1, new=1, since_last_wake=True),
+            _rebuild_key(),
+        )
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(
+            calls,
+            [
+                _result(reused=True, session_id="sess-old", tokens=5),
+                _result(reused=True, session_id="sess-old", tokens=6),
+            ],
+        ),
+    )
+
+    await listener._run_session(_ITEM)
+    await listener._run_session(_ITEM)
+
+    assert [call["resume_session_id"] for call in calls] == ["sess-old", "sess-old"]
+    assert "旧人设：只做主板" in calls[0]["resume_prompt"]
+    assert "最终人设：只做龙头" in calls[1]["resume_prompt"]
+    assert "旧人设" not in calls[1]["resume_prompt"]
+    assert "最终风格：低频" in calls[1]["resume_prompt"]
+    assert "`news.flash`" in calls[1]["resume_prompt"]
+    assert "阿武（新显示名）" in calls[1]["resume_prompt"]
+
+
+async def test_hard_permission_change_rebuilds_even_with_continuous_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """硬字段（重建键）变化必须立即换会话，不能被 continuous 的软配置路径兜住。"""
+    from app.agent.listener import daemon as listener_mod
+    from app.agent.listener.prompt import EventDelta
+    from tests.test_listener import _ctx
+
+    client = _client(tmp_path, {}, ended_at=time.time() - 60, turns=2)
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+
+    async def fake_context(item):
+        return (
+            _ctx(role_kind="research", trading_enabled=False, capabilities=()),
+            EventDelta(window=1, new=1, since_last_wake=True),
+            "rk:permission-changed",
+        )
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(tokens=3)]),
+    )
+
+    await listener._run_session(_ITEM)
+
+    assert calls[0]["resume_session_id"] == ""
+    assert "配置需要重建会话" in client.switch_reports[-1]["reason"]

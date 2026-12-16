@@ -311,15 +311,23 @@ def encode_record(record: SessionRecord) -> str:
         return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
     encoded = _encode()
-    # 超 200 时的收缩顺序：不影响续用正确性的先丢，幂等键尽量保留到最后。
-    for key in ("rr", "oh", "nh", "u", "n"):
+    # 超 200 时的收缩顺序：先丢纯展示字段（上下文占用/轮数），再丢「省 token」的
+    # 可选优化（笔记哈希），然后缩短轮换原因。`oh` 是隔离摘要，丢了只会让下一轮
+    # 不复制旧对话（宁缺不泄漏），所以排在原因之后。幂等键 `rq` 留到最后。
+    for key in ("u", "n", "nh"):
         if len(encoded) <= RECORD_MAX_CHARS:
             break
-        if key == "rr" and isinstance(data.get(key), str) and len(data[key]) > 8:
-            data[key] = data[key][:8]
-            encoded = _encode()
-            continue
         data.pop(key, None)
+        encoded = _encode()
+    if len(encoded) > RECORD_MAX_CHARS and isinstance(data.get("rr"), str):
+        if len(data["rr"]) > 8:
+            data["rr"] = data["rr"][:8]
+            encoded = _encode()
+        if len(encoded) > RECORD_MAX_CHARS:
+            data.pop("rr", None)
+            encoded = _encode()
+    if len(encoded) > RECORD_MAX_CHARS:
+        data.pop("oh", None)
         encoded = _encode()
     if len(encoded) > RECORD_MAX_CHARS and isinstance(data.get("rq"), str):
         # 极端长会话号：幂等键缩到 8 位（仍能识别同一请求的重复投递）

@@ -476,6 +476,21 @@ class ConversationRepositoryPort(Protocol):
         """记录 CLI 会话号；`session_id` 为空 = 清掉（续用失败时降级）。"""
         ...
 
+    async def compare_and_set_cli_session(
+        self,
+        *,
+        agent_id: UUID,
+        cli: str,
+        expected: str,
+        session_id: str,
+    ) -> bool:
+        """仅当该键当前值仍等于 `expected` 时写入，返回是否写入（原子 CAS）。
+
+        轮换消费必须用它：先读记录判断、再无条件写回会让并发到达的新请求被旧值
+        覆盖（`ra/rr` 丢失）。数据库层一条条件 UPDATE 完成比较与写入。
+        """
+        ...
+
     async def get_acp_reuse_enabled(self, *, agent_id: UUID) -> bool:
         """服务端配置的 ACP 会话复用开关（默认开；`ARENA_ACP_REUSE` 是本机覆盖）。"""
         ...

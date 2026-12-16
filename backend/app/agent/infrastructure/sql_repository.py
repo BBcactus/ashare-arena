@@ -1606,6 +1606,29 @@ class SqlConversationRepository:
             .values(cli_sessions=expression, updated_at=func.now())
         )
 
+    async def compare_and_set_cli_session(
+        self,
+        *,
+        agent_id: UUID,
+        cli: str,
+        expected: str,
+        session_id: str,
+    ) -> bool:
+        expression = (
+            ConversationRow.cli_sessions.op("||")(func.jsonb_build_object(cli, session_id))
+            if session_id
+            else ConversationRow.cli_sessions.op("-")(cli)
+        )
+        result = await self.session.execute(
+            update(ConversationRow)
+            .where(
+                ConversationRow.agent_id == agent_id,
+                ConversationRow.cli_sessions.op("->>")(cli) == expected,
+            )
+            .values(cli_sessions=expression, updated_at=func.now())
+        )
+        return bool(result.rowcount)
+
     async def get_acp_reuse_enabled(self, *, agent_id: UUID) -> bool:
         # 只读：listener 每轮开跑前都会问一次（经 `GetCliSession`），
         # 不能为了读一个默认值顺手 upsert 一行会话

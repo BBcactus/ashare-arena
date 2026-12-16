@@ -654,11 +654,16 @@ class ConsumeSessionRotate:
         data.pop("ra", None)
         data.pop("rr", None)
         # `rq` 保留为最近已应用请求 id（幂等记忆），不随消费清掉
-        await self.conversations.set_cli_session(
+        cleared = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        # 比较与写入必须在一条 SQL 里完成：先读后写会让并发到达的新请求被旧值覆盖。
+        written = await self.conversations.compare_and_set_cli_session(
             agent_id=agent_id,
             cli=key,
-            session_id=json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+            expected=record["raw"],
+            session_id=cleared,
         )
+        if not written:
+            return {"consumed": False, "reason": "记录已被并发更新，保留新请求"}
         return {
             "consumed": True,
             "line": normalized_line,

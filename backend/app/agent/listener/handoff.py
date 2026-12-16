@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -170,7 +170,7 @@ def _record_bits(record: Any) -> tuple[str, str, str]:
 
 def build_handoff_summary(
     record: Any,
-    messages: Sequence[Mapping[str, Any]] | None,
+    messages: Iterable[Mapping[str, Any]] | None,
     *,
     reason: str = "",
     limit: int = DEFAULT_HANDOFF_TURNS,

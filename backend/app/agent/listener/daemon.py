@@ -2046,21 +2046,9 @@ class Listener:
                 current_owner_scope=owner_scope_key(ctx.owner_user_id, line),
                 previous_owner_scope=previous_scope,
             )
-        # 轮换消费：判定要轮换后**先** CAS 清掉待轮换标记，再启动新会话。清成功 = 这条
-        # 请求已兑现，重启/失败都不再重播同一请求；并发到达的新请求有更新的 `ra`/`rq`，
-        # CAS 按 request_id+时间戳不匹配会保留，下一轮再消费。非 ACP 服务端回
-        # `applied=false`，这里也只记日志——不假成功。
-        if rotation is not None and rotation.rotate_request_id:
-            consumed = await self.client.consume_session_rotate(
-                request_id=rotation.rotate_request_id,
-                requested_at=rotation.rotate_requested_at,
-                line=line,
-            )
-            logger.info(
-                "acp.session rotate_consume request=%s consumed=%s",
-                rotation.rotate_request_id,
-                bool(consumed.get("consumed")),
-            )
+        # 轮换消费放在本轮真正跑完之后（见下方 `rotation_done`）：先消费再启动，新会话
+        # 创建失败/进程重启会把请求永久吞掉，下一轮既不重试也不再换会话。新请求的
+        # 并发合并也在写回前做，避免旧记录上的 `ra/rr` 被本轮新记录覆盖。
         attempt = 0
         # 本轮最终走通的静态段通道：由传输层回调写入，重试/降级以最后一次运行为准。
         # 默认 inline = 没注入过（握手前就失败的轮次也保持这个值）。
@@ -2468,6 +2456,53 @@ class Listener:
                     owner_scope=owner_scope_key(ctx.owner_user_id, line),
                 ),
             )
+        # 轮换请求只在新会话**真正跑起来**之后消费：新会话创建失败/启动即崩
+        # （result.session_id 为空）时保留旧记录的 `ra/rr`，下一轮仍会重试，
+        # 不会被一次失败静默吞掉。消费后再读一次旧记录，把本轮运行期间并发到达的
+        # 更新请求带到新记录上，避免写回时覆盖掉它（服务端 CAS 已保证消费旧请求
+        # 不会清掉新请求，这里负责不把新请求随旧记录一起丢掉）。
+        rotation_done = bool(
+            rotation is not None and result.ok and result.session_id
+        )
+        pending_rotate: SessionRecord | None = None
+        if rotation_done and rotation is not None and rotation.rotate_request_id:
+            try:
+                consumed = await self.client.consume_session_rotate(
+                    request_id=rotation.rotate_request_id,
+                    requested_at=rotation.rotate_requested_at,
+                    line=line,
+                )
+            except Exception:
+                # 请求已兑现但回执没送到：把请求带进新记录，下一轮再消费一次（服务端
+                # 幂等，重复消费不会多换一次）；不能因为回执失败把「换过会话」当成没发生。
+                logger.warning(
+                    "acp.session rotate_consume_failed request=%s，下一轮重试",
+                    rotation.rotate_request_id,
+                    exc_info=True,
+                )
+                pending_rotate = rotation
+            else:
+                logger.info(
+                    "acp.session rotate_consume request=%s consumed=%s",
+                    rotation.rotate_request_id,
+                    bool(consumed.get("consumed")),
+                )
+                current_raw = await self.client.cli_session(
+                    session_reuse.session_key(cli, line)
+                )
+                current = decode_record(current_raw)
+                if (
+                    current is not None
+                    and current.rotate_requested_at > 0
+                    and (
+                        current.rotate_request_id != rotation.rotate_request_id
+                        or abs(
+                            current.rotate_requested_at - rotation.rotate_requested_at
+                        )
+                        > 0.001
+                    )
+                ):
+                    pending_rotate = current
         if use_acp:
             # ACP 会话号落库（`acp:<cli>` 键），下一轮先试 session/load。只有「正常说完」
             # 的会话才值得续：失败/取消/超时/撞 token 上限留下的都是半截会话，续上只会
@@ -2498,30 +2533,42 @@ class Listener:
                             + result.token_usage.total,
                             # 轮换标记跟着会话走；新开会话（load 失败/未复用）不继承
                             rotate_requested_at=(
-                                acp_rotate_requested_at if result.session_reused else 0.0
+                                pending_rotate.rotate_requested_at
+                                if pending_rotate is not None
+                                else (
+                                    acp_rotate_requested_at
+                                    if result.session_reused
+                                    else 0.0
+                                )
                             ),
                             rotate_reason=(
-                                acp_rotate_reason if result.session_reused else ""
+                                pending_rotate.rotate_reason
+                                if pending_rotate is not None
+                                else (
+                                    acp_rotate_reason if result.session_reused else ""
+                                )
                             ),
-                            # 请求号只跟着同一会话走：新开会话不继承，避免把上一次
-                            # 已消费的轮换请求反复带进下一次记录（幂等回执靠服务端 rq）。
+                            # 请求号只跟着尚有未消费请求的会话走：本轮已消费的 rq 不带进
+                            # 新记录（服务端保留 rq 做幂等回执）；并发到达的新请求要带过去，
+                            # 下一轮由它触发换会话。
                             rotate_request_id=(
-                                acp_rotate_request_id if result.session_reused else ""
+                                pending_rotate.rotate_request_id
+                                if pending_rotate is not None
+                                else (
+                                    acp_rotate_request_id
+                                    if result.session_reused
+                                    else ""
+                                )
                             ),
                             # 本轮静态段实际走通的通道：下一轮续用时据此决定是否必须
                             # 重发全量 prompt（inline 会话没把静态段写进 provider 历史）。
                             system_channel=resolved_channel,
                             # system 段指纹跟着会话走：下一轮拿它判断能不能复用。
-                            # 只有真注入过（session/new 带 systemPrompt 且 adapter
-                            # 接受，或上一轮注入后本轮 reused）才记；inline 轮记了
-                            # 会让下一轮把「没注入过」当成「注入过、可复用」，复用
-                            # 路径又刻意不带 systemPrompt——等于两轮都拿不到契约
-                            # （item 227 追加）。
-                            rebuild_key=(
-                                rebuild_key
-                                if resolved_channel != SYSTEM_CHANNEL_INLINE
-                                else ""
-                            ),
+                            # inline 轮也必须记：静态段虽没进 provider 历史，但会话本身
+                            # 仍可续（下一轮 `prior_system_channel=inline` 会重发全量
+                            # prompt）。记空会让每一轮都被判成「配置变了」而反复重建，
+                            # 正好是本片要修的降级抖动；硬配置是否变仍由这个指纹判。
+                            rebuild_key=rebuild_key,
                             # 笔记哈希（item 273-S3）：下一轮笔记没变就省略 owner_notes 段。
                             notes_hash=notes_hash,
                             # 归属摘要（owner + 会话线）：交接卡跨 owner/房间时不复制旧对话。
@@ -2531,11 +2578,27 @@ class Listener:
                     batch_id=batch_id,
                 )
             else:
-                await self.client.set_cli_session(
-                    session_reuse.session_key(cli, line), ""
-                )
-        elif started_acp and acp_record_raw:
-            # 本轮从 ACP 降级到 cli：这一轮的对话不在 adapter 会话里，旧会话不再连续
+                if rotation is not None and (
+                    not rotation_done or pending_rotate is not None
+                ):
+                    # 新会话没跑成，或轮换回执/并发请求还没落进新记录：保留旧记录
+                    # （含未消费的 `ra/rr`），下一轮重试。这里清空会把「换会话」
+                    # 请求和可续用的旧会话一起丢掉。
+                    logger.warning(
+                        "轮换轮未完成（session=%s），保留旧记录待下一轮重试",
+                        rotation.session_id,
+                    )
+                else:
+                    await self.client.set_cli_session(
+                        session_reuse.session_key(cli, line), ""
+                    )
+        # 本轮从 ACP 降级到 cli：这一轮的对话不在 adapter 会话里，旧会话不再连续。
+        # 但轮换请求还没兑现，旧记录要留着给下一轮 ACP 重试，不能顺手清掉。
+        elif (
+            started_acp
+            and acp_record_raw
+            and (rotation is None or (rotation_done and pending_rotate is None))
+        ):
             await self.client.set_cli_session(
                 session_reuse.session_key(cli, line), ""
             )

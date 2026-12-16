@@ -1411,8 +1411,8 @@ def _config_lines(ctx: WakeContext) -> str:
     if ctx.watch_count is not None:
         lines.append(f"- 盯盘：{ctx.watch_count} 个（明细用 `watchlist_get` 查）")
     lines.append(
-        "- 本段是会话创建时的快照；之后配置变更以 `agent.config_changed` 事件为准，"
-        "权限与额度以平台实际校验为准。"
+        "- 本段是会话创建时的快照；可变配置（文案/订阅/预算/显示名等）以每轮 prompt 末尾的"
+        "「本轮生效配置」为准，配置事件丢失也会在下一轮对账；权限与额度以平台实际校验为准。"
     )
     return "\n".join(lines)
 

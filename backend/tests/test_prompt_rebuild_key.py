@@ -14,7 +14,9 @@ owner 的要求没变（item 227 原话）：「每次新会话或切换会话�
 1. 第二次唤醒走复用且 **ACP 请求里没有** `systemPrompt`（复用轮 `system_channel=reused`）；
 2. 重建键变 → 下一次唤醒换新会话并注入，`progress` 里有说明；
 3. 重建键不变但静态文本变了 → **继续复用**（owner 拍板的「通知不重建」）；
-4. 没真注入过 system 段的轮次（inline）不写重建键。
+4. inline 轮也要写重建键：下一轮仍复用同一个 provider 会话，但因为上一轮没真注入
+   system 段，复用请求必须重发全量 prompt（`resume_has_system=False`），不能靠换会话
+   来「重新注入」——那会每轮丢掉上下文并反复重建。
 """
 from __future__ import annotations
 
@@ -398,21 +400,22 @@ def test_legacy_static_hash_records_never_match() -> None:
     assert verdict.startswith("配置需要重建会话")
 
 
-# -- 没有真注入过的轮次不许写重建键 -------------------------------------------
+# -- inline 轮也写键：复用同一会话，但重发全量 prompt ---------------------------
 
 
-async def test_inline_round_does_not_record_rebuild_key(
+async def test_inline_round_records_rebuild_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """inline 轮（本轮没往 session/new 带 systemPrompt）落库不写重建键。
+    """inline 轮（本轮没往 session/new 带 systemPrompt）也要落重建键。
 
-    会话记录里的键是「这个会话里已经有 system 提示词」的凭据；inline 轮根本没注入过，
-    记了就会让下一轮把「没注入」当成「注入过、可复用」，而复用路径刻意不带
-    systemPrompt——两轮都拿不到角色契约（agent 4 / codex 的事故）。
+    键表示「这个 provider 会话用的配置版本」，不是「system 已注入」。inline 轮没走
+    system 通道，下一轮按 `resume_has_system=False` 重发全量 prompt；不写键会让下一轮
+    误判「配置变了」而换会话，连续 inline 就变成每轮重建（第一片修掉的回归）。
     """
     ctx = _ctx(event_payload={"batch_id": "turn-s4"})
+    key = _key(ctx)
     listener, client = _listener(
-        tmp_path, transport="acp", rounds=[(ctx, _key(ctx))], cli="codex"
+        tmp_path, transport="acp", rounds=[(ctx, key)], cli="codex"
     )
     calls: list[dict] = []
     channels: list[str] = []
@@ -424,17 +427,14 @@ async def test_inline_round_does_not_record_rebuild_key(
 
     record = decode_record(client.session_id)
     assert record is not None and record.session_id == "sess-acp"
-    assert record.rebuild_key == ""
+    assert record.rebuild_key == key
+    assert record.system_channel == SYSTEM_CHANNEL_INLINE
 
 
-async def test_inline_round_then_capable_round_opens_new_session(
+async def test_inline_round_then_capable_round_resumes_and_resends_full_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """inline 轮没写键 → 下一轮能力恢复时必须判「配置变了」并新开会话。
-
-    复现线上时序：19:53 inline 轮（旧探测误判 codex 不支持 systemPrompt）落了键，
-    20:06 拿相同键 session/load 复用，复用不带 systemPrompt → 整轮丢契约。
-    """
+    """inline 轮之后，同一配置继续复用同一 provider 会话，并重发全量 prompt。"""
     ctx = _ctx(event_payload={"batch_id": "turn-s5"})
     key = _key(ctx)
     listener, client = _listener(
@@ -443,22 +443,26 @@ async def test_inline_round_then_capable_round_opens_new_session(
     calls: list[dict] = []
     channels: list[str] = []
     _install_fake_acp(
-        monkeypatch, calls, channels, scripted_channels=[SYSTEM_CHANNEL_INLINE]
+        monkeypatch,
+        calls,
+        channels,
+        scripted_channels=[SYSTEM_CHANNEL_INLINE, SYSTEM_CHANNEL_INLINE],
     )
 
     item = _run_item("turn-s5")
     await listener._run_session(item)
     first = decode_record(client.session_id)
-    assert first is not None and first.rebuild_key == ""
+    assert first is not None and first.rebuild_key == key
 
     await listener._run_session(item)
 
-    # 上一轮没注入过 → 不能复用；这一轮按新会话走，真正注入 system 段
-    assert calls[1]["resume_session_id"] == ""
-    assert channels == [SYSTEM_CHANNEL_INLINE, SYSTEM_CHANNEL_ACP_NEW]
-    assert any(
-        "配置需要重建会话" in message and "已换新会话" in message
-        for message in _progress_messages(client)
+    # 同一 provider 会话、同一配置：复用，不换新会话；上一轮没注入 system，
+    # 所以本轮必须重发全量 prompt（transport 由 resume_has_system=False 决定）。
+    assert calls[1]["resume_session_id"] == "sess-acp"
+    assert calls[1]["resume_has_system"] is False
+    assert channels == [SYSTEM_CHANNEL_INLINE, SYSTEM_CHANNEL_INLINE]
+    assert not any(
+        "配置需要重建会话" in message for message in _progress_messages(client)
     )
     fresh = decode_record(client.session_id)
     assert fresh is not None and fresh.rebuild_key == key

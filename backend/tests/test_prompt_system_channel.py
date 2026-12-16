@@ -834,9 +834,11 @@ async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
         "mode": "append",
         "content": [{"type": "text", "text": static}],
     }
-    assert json.loads(prompt_text.read_text(encoding="utf-8"))["prompt"] == [
-        {"type": "text", "text": full_dynamic}
-    ]
+    actual = json.loads(prompt_text.read_text(encoding="utf-8"))["prompt"][0]["text"]
+    # 动态段不能被降级说明覆盖：load 失败的新会话也要知道旧进度不作数
+    from app.agent.listener.acp.transport import LOAD_FAILED_NOTICE
+
+    assert actual == f"{full_dynamic}{LOAD_FAILED_NOTICE}"
     assert channels == [SYSTEM_CHANNEL_ACP_NEW]
     # 回退的新会话照样有 id，但 `load_failed` 必须置真——它是回退率的分子
     assert states[0].context_session_id == "sess-sys-1"

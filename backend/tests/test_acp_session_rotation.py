@@ -31,6 +31,7 @@ from app.agent.listener.acp.session_reuse import (
     SessionRecord,
     build_handoff_summary,
     decode_record,
+    encode_record,
     format_tokens,
     handoff_turns,
     owner_scope_key,
@@ -279,7 +280,93 @@ async def test_daemon_rotates_on_agent_request_and_hands_off_summary(
     assert stored is not None
     assert stored.session_id == "sess-new" and stored.turns == 1
     assert stored.total_tokens == 50 and stored.rotate_requested_at == 0.0
+    assert stored.rotate_request_id == ""
     assert client.sessions[history_key("claude")] != old_raw
+
+
+async def test_daemon_keeps_rotation_request_when_new_session_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新会话没跑成：不能消费请求，也不能把旧记录清掉——下一轮还要重试。"""
+    from app.agent.listener import daemon as listener_mod
+
+    client = _seeded_client(
+        tmp_path,
+        turns=3,
+        total_tokens=12_000,
+        rotate_requested_at=time.time() - 5,
+        rotate_request_id="req-keep",
+        rotate_reason="话题换了",
+        owner_scope=owner_scope_key(None, ""),
+    )
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp([], [_result(exit_code=1, session_id="", stderr="新会话没起来")]),
+    )
+
+    await listener._run_session(_ITEM)
+
+    stored = decode_record(client.sessions[session_key("claude")])
+    assert stored is not None
+    assert stored.session_id == "sess-old"
+    assert stored.rotate_request_id == "req-keep"
+    assert stored.rotate_requested_at > 0
+    # 没跑起来就没有「成功消费」这回事
+    assert client.consumed_rotates == []
+
+
+async def test_concurrent_rotate_request_survives_the_new_session_writeback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本轮运行期间到达的新请求不能被旧记录覆盖；旧请求消费、新请求留给下一轮。"""
+    from app.agent.listener import daemon as listener_mod
+
+    client = _seeded_client(
+        tmp_path,
+        turns=3,
+        total_tokens=12_000,
+        rotate_requested_at=time.time() - 5,
+        rotate_request_id="req-old",
+        rotate_reason="旧请求",
+        owner_scope=owner_scope_key(None, ""),
+    )
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    new_at = time.time() - 1
+
+    async def fake(**kwargs):
+        # 模拟本轮 run 期间 MCP 又写了一条请求（服务端 CAS 只清旧请求）
+        current = decode_record(client.sessions[session_key("claude")])
+        assert current is not None
+        client.sessions[session_key("claude")] = encode_record(
+            SessionRecord(
+                session_id=current.session_id,
+                workdir=current.workdir,
+                ended_at=current.ended_at,
+                stop_reason=current.stop_reason,
+                turns=current.turns,
+                total_tokens=current.total_tokens,
+                rotate_requested_at=new_at,
+                rotate_reason="新请求",
+                rotate_request_id="req-new",
+            )
+        )
+        await kwargs["on_text"]("ok")
+        return _result(tokens=5)
+
+    monkeypatch.setattr(listener_mod, "run_acp_streaming", fake)
+
+    await listener._run_session(_ITEM)
+
+    assert [item["request_id"] for item in client.consumed_rotates] == ["req-old"]
+    stored = decode_record(client.sessions[session_key("claude")])
+    assert stored is not None
+    # 新会话本身从零累计，但并发到达的请求要带过去，下一轮还会换
+    assert stored.session_id == "sess-new"
+    assert stored.rotate_request_id == "req-new"
+    assert stored.rotate_reason == "新请求", client.sessions[session_key("claude")]
+    assert abs(stored.rotate_requested_at - new_at) < 0.001
 
 
 async def test_daemon_rotates_when_total_crosses_configured_threshold(

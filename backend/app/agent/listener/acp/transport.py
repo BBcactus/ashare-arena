@@ -1429,10 +1429,6 @@ async def run_acp_streaming(
         prompt_text = prompt if resumed_without_system else (
             resume_prompt if used_resume else prompt
         )
-        if load_failed:
-            # 复用判定通过但 load 真的失败：本轮按新会话全量跑，交接卡（只在计划换会话时
-            # 生成）没有预置。补一行可读的降级说明，避免 agent 把旧会话的进度当仍然有效。
-            prompt_text = f"{prompt_text}{LOAD_FAILED_NOTICE}"
         if system_channel != SYSTEM_CHANNEL_INLINE and not resumed_without_system:
             # 静态段已经在会话的 system 里（本轮新注入，或上一轮遗留），用户消息只发动态段；
             # 动态段为空时只发一个短触发语，绝不能把 system prompt 再塞进用户消息。
@@ -1440,6 +1436,11 @@ async def run_acp_streaming(
                 resume_prompt_dynamic if used_resume else prompt_dynamic
             )
             prompt_text = dynamic_text or "请根据会话中的 system prompt 处理本轮唤醒。"
+        if load_failed:
+            # 复用判定通过但 load 真的失败：本轮按新会话全量跑，交接卡（只在计划换会话时
+            # 生成）没有预置。补一行可读的降级说明，避免 agent 把旧会话的进度当仍然有效。
+            # 必须放在动态段选择之后：否则 system 通道成功时会用 prompt_dynamic 覆盖掉它。
+            prompt_text = f"{prompt_text}{LOAD_FAILED_NOTICE}"
         prompt_future = asyncio.ensure_future(
             request(
                 "session/prompt",
