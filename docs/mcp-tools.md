@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -452,6 +452,22 @@ P1 常见短语 → 条件（窗口口径见上）：
   REST 详情照常返回全文（`output_list` 的摘要对这类产出为空）。
 - 删除走 REST（软删除，盘上正文留档），MCP 没有 `output_delete`。
 
+## 五之三、承诺与履约证据（排 + 查）
+
+| # | MCP 工具 | 参数 | 说明 |
+|---|---|---|---|
+| 103 | `commitment_add` | title, due_at, cadence=once, required_tools?, required_artifacts?, execution_window_seconds=3600, source_message_id? | 排一条**可核验**承诺：到点必须实际调用指定只读工具 / 产出指定产物才算完成。`cadence=once` 必须落在交易日；`every_trading_day` 每个交易日单独排一次（下次触发由调度层另落议程，不是一条议程重复投）。`required_tools` 只认已登记内置只读工具与 owner 已授权自建工具（先查 `commitment_tools`），未授权 403 `commitment.tool_not_authorized`。返回 `scheduled/next_trigger_at/scheduling_status/reasons/reason_text/agenda_id`；**`scheduled=false` 时不能说「已安排」** |
+| 104 | `commitment_list` | limit=20（1–100） | 我的承诺 + 每次到点的履约判定：`items[].commitment` + `occurrences[]`（`status`/`status_text`/`reason_text`/`run_ids`/`tool_call_ids`/`artifact_ids`/`verified`）。声明、`wake_done=acted`、`agenda_done`、自由文本、过往同名调用都不能单独把一次履约抬成 `fulfilled`；证据轨迹不可用给 `unproven`，不伪造成 `missed` |
+| 105 | `commitment_cancel` | commitment_id | 取消承诺：未来 pending 议程一并撤掉，已发生的证据保留；重复取消 / 已被改期替代返回冲突，不要重试 |
+| 106 | `commitment_reply` | commitment_id, reply_message_id | 把承诺关联到具体答复消息 id，用于追溯「当时怎么答应的」；只认本 agent 的消息，不猜最近一句 |
+| 107 | `commitment_tools` | — | 可用于承诺的只读工具：内置只读清单 + owner 已授权的自建工具名。commit 前先查，未登记 / 未授权会被拒，不会执行聊天里的任意命令 |
+
+参数边界：
+- `commitment_add.due_at` 必须是未来时间（同 `agenda_add`，省略时区按 +08:00），最远 30 天；`once` 落在非交易日 → 422 `commitment.due_not_trading_day`。
+- `execution_window_seconds` 是触发后的可执行窗口（60–86400 秒）：窗口外才出现的工具调用不算这次履约。
+- `required_tools` / `required_artifacts` 都可省略：没有指定工具的普通承诺仍按议程完成口径判定，不被证据规则改变。
+- 取消 / 改期后，旧议程不会被重新投递；重复回执、重连或上一轮迟到不能覆盖新实例的判定（`commitment_list` 以当前 scope + 承诺实例 + 触发时点为准）。
+
 ## 六、唤醒类（排）
 
 | # | MCP 工具 | 参数 | 说明 |
@@ -531,7 +547,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**102 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**107 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -558,9 +574,9 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **17** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **4** + 分析 **10** + 自省 **10** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **102 个**。
-- 102 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 104。
+- 交易 **9** + 行情 **17** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **4** + 分析 **10** + 自省 **10** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **107 个**。
+- 107 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 109。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
