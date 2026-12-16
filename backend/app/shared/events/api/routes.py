@@ -354,6 +354,9 @@ async def list_events(
     subject_id: Annotated[str | None, Query()] = None,
     since: Annotated[datetime | None, Query(description="只要该时间（含）之后的事件")] = None,
     after_id: Annotated[int | None, Query(ge=1, description="只要 id 大于该值的事件")] = None,
+    event_ids: Annotated[
+        list[int] | None, Query(description="按事件 id 取回（可多值），仍受可见性过滤")
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
@@ -374,6 +377,7 @@ async def list_events(
             subject_id=subject_id,
             since=since,
             after_id=after_id,
+            ids=event_ids,
             viewer_agent_id=identity.agent.id,
             viewer_room_ids=room_ids,
             limit=limit,

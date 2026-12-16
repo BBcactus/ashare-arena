@@ -7,12 +7,16 @@ from typing import Any
 
 from app.shared.events.domain.render import render_event
 
-#: 一轮批次 prompt 里事件明细的字符预算。服务端已把成员数封顶（`MAX_BATCH_MEMBERS`），
-#: 这里是第二道保险：超预算时不静默丢成员，而是把剩余成员的 event_id/类型/时点压成一行
-#: 列出来，并说明可用 `event_list` 查详情、未确认项会由平台下一轮续批。
+#: 一轮批次 prompt 里事件明细的字符预算。服务端已把成员数和 payload 封顶
+#: （`MAX_BATCH_MEMBERS` / `MAX_BATCH_PAYLOAD_CHARS`），这里是第二道保险：超预算时
+#: 不静默丢成员，而是把剩余成员的 event_id/类型/时点压成一行，要求先用
+#: `event_list(event_ids=[...], limit=100)` 取回完整 payload 再逐条判断；未确认项仍会回到下一批。
 BATCH_CONTEXT_MAX_CHARS = 12_000
 #: 单条兜底 JSON 的最大长度（不认识的事件类型只留关键字段，不把整包 dict 塞进 prompt）。
 BATCH_RAW_MAX_CHARS = 300
+#: 单条标题/摘要的最大长度：防止一条超长事件把整个批次预算吃光，导致后面的成员
+#: 连 event_id 都排不进去。完整正文由 `event_list(event_ids=[...], limit=100)` 按需取回。
+BATCH_TEXT_MAX_CHARS = 600
 
 
 def _n(value: Any) -> str:
@@ -116,18 +120,18 @@ def _event_detail_lines(event: dict) -> list[str]:
     data = data if isinstance(data, dict) else {}
     lines = [f"- #{event.get('event_id')} {kind} · {event.get('as_of')}"]
     if kind == "market.news_flash":
-        lines.append(f"  {data.get('source', '')} · {data.get('title', '')}")
+        lines.append(f"  {data.get('source', '')} · {_clip(str(data.get('title', '')), BATCH_TEXT_MAX_CHARS)}")
         if data.get("summary"):
-            lines.append("  " + str(data["summary"]))
+            lines.append("  " + _clip(str(data["summary"]), BATCH_TEXT_MAX_CHARS))
         return lines
     if kind == "trading.auction_settled":
         lines.append("  " + _auction_settled_summary(data))
         return lines
     title, summary = render_event(kind, data)
     if title:
-        lines.append(f"  {title}")
+        lines.append(f"  {_clip(title, BATCH_TEXT_MAX_CHARS)}")
     if summary:
-        lines.append(f"  {summary}")
+        lines.append(f"  {_clip(summary, BATCH_TEXT_MAX_CHARS)}")
     raw = json.dumps(data, ensure_ascii=False)
     if raw not in ("{}", "null", "[]"):
         if len(raw) > BATCH_RAW_MAX_CHARS:
@@ -163,8 +167,8 @@ def batch_lines(payload: dict) -> list[str]:
         rest = [e for e in events[truncated_at:] if e.get("type") != "market.minute"]
         if rest:
             lines.append(
-                f"- 上下文预算内未展开剩余 {len(rest)} 条（仍需逐条确认；详情可用 "
-                "`event_list` 按类型/时间查；未确认项会由平台在下一轮续批）："
+                f"- 上下文预算内未展开剩余 {len(rest)} 条（仍需逐条确认；先用 "
+                "`event_list(event_ids=[...], limit=100)` 按下面的编号取完整 payload，再判断）："
                 + "、".join(
                     f"#{e.get('event_id')} {e.get('type')} {e.get('as_of')}" for e in rest
                 )

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -16,6 +17,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     ColumnElement,
+    Text,
     and_,
     case,
     column,
@@ -64,6 +66,7 @@ from app.shared.events.domain.usage import TokenUsage, UsageSummary
 from app.shared.events.domain.visibility import visible_to_agent
 from app.shared.events.infrastructure.batch_delivery import (
     MAX_BATCH_MEMBERS,
+    MAX_BATCH_PAYLOAD_CHARS,
     expire_quotes,
     freeze_members,
 )
@@ -634,6 +637,7 @@ class SqlEventStore:
         since: datetime | None = None,
         until: datetime | None = None,
         after_id: int | None = None,
+        ids: Sequence[int] | None = None,
         viewer_agent_id: UUID | None = None,
         viewer_room_ids: Sequence[int] | None = None,
         limit: int = 100,
@@ -652,6 +656,8 @@ class SqlEventStore:
             stmt = stmt.where(Event.created_at <= until)
         if after_id is not None:
             stmt = stmt.where(Event.id > after_id)
+        if ids is not None:
+            stmt = stmt.where(Event.id.in_(list(ids)))
         if viewer_agent_id is not None:
             # agent 只该看到「与自己有关」的事件（`docs/agent-bridge.md` §4）：
             # subject 是别的 agent、或 payload.agent_id 是别人的，都不返回。
@@ -853,6 +859,23 @@ class SqlEventStore:
         ).order_by(WakeQueue.priority.desc(), WakeQueue.id).limit(1).with_for_update(of=WakeQueue))
         if wake is None:
             return True, False
+        used_chars = int(
+            await self.session.scalar(
+                select(
+                    func.coalesce(
+                        func.sum(func.length(func.cast(Event.payload, Text))), 0
+                    )
+                )
+                .select_from(NewsBatchEvent)
+                .join(Event, Event.id == NewsBatchEvent.event_id)
+                .where(NewsBatchEvent.wake_id == wake.id)
+            )
+            or 0
+        )
+        cost = len(json.dumps(event.payload, ensure_ascii=False, separators=(",", ":")))
+        if used_chars + cost > MAX_BATCH_PAYLOAD_CHARS:
+            # 既有批次已接近 prompt 预算：这条落新队列，下一轮独立成批（续批）。
+            return True, False
         await self.session.execute(pg_insert(NewsBatchEvent).values(
             wake_id=wake.id, agent_id=agent_id, event_id=wake.event_id).on_conflict_do_nothing())
         await self._add_news_member(wake.id, agent_id, event.id)
@@ -1043,7 +1066,9 @@ class SqlEventStore:
             range_end=range_end,
             total=int(total),
             items=items,
-            pending_event_ids=tuple(row.id for row in rows),
+            # 只有 prompt 里真正逐条给出的前 `limit` 条才算送达；扫描窗口里的
+            # 其余行保持未读，下一次唤醒继续补看（不能没展示就标已读）。
+            pending_event_ids=tuple(row.id for row in rows[:limit]),
             retrieve_since=retrieve_since,
             retrieve_until=retrieve_until,
         )
@@ -1111,7 +1136,7 @@ class SqlEventStore:
                 )
                 .values(digest_delivered_at=now)
             )
-            marked = int(result.rowcount or 0)
+            marked = int(getattr(result, "rowcount", 0) or 0)
         # 保留运行账（这次到底给了模型哪些未读 + 何时入账），供管理端 / 运行记录追溯。
         await self.session.execute(
             update(RunRecordRow)

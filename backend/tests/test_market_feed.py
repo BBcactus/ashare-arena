@@ -157,7 +157,8 @@ def test_batch_lines_context_budget_lists_remaining_ids_explicitly():
     lines = batch_lines({"receipt_run_id": 902, "events": events})
     text = "\n".join(lines)
     assert "上下文预算内未展开剩余" in text
-    assert "下一轮续批" in text
+    assert "event_list(event_ids=[...], limit=100)" in text
+    assert "按下面的编号取完整 payload" in text
     assert len(text) <= BATCH_CONTEXT_MAX_CHARS + 2000
     # 没展开的成员也必须保留 event_id，不能静默吞掉
     for event in events:

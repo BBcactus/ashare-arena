@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import insert, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.listener.prompt import (
@@ -138,7 +138,9 @@ async def _seed_event(session: AsyncSession, agent_id: UUID, *, event_type: str,
     return int(row)
 
 
-async def _pending_skips(session: AsyncSession, agent_id: UUID) -> list[tuple[int, str, str | None]]:
+async def _pending_skips(
+    session: AsyncSession, agent_id: UUID
+) -> list[tuple[int, str, datetime | None]]:
     rows = (
         await session.execute(
             select(SubscriptionSkip.event_id, SubscriptionSkip.reason, SubscriptionSkip.digest_delivered_at)
@@ -213,7 +215,7 @@ def _backlog_payload(total: int = 3, shown: int = 2, *, remaining: int = 0) -> d
 
 
 def test_quiet_backlog_prompt_marks_history_and_retrieval() -> None:
-    payload = _backlog_payload(total=13, shown=2, remaining=4)
+    payload = _backlog_payload(total=13, shown=2, remaining=11)
     item = {
         "agent_id": str(uuid4()), "session_id": "wake:1", "origin": "rule",
         "event_type": "market.limit_up", "event_payload": {},
@@ -226,11 +228,12 @@ def test_quiet_backlog_prompt_marks_history_and_retrieval() -> None:
         assert QUIET_BACKLOG_TITLE in rendered
         assert "**13** 条普通事件" in rendered
         assert "前 2 条" in rendered
-        assert "其余 11 条只计数" in rendered
+        assert "其余 11 条本次没有展开、仍保持未读" in rendered
+        assert "下一次唤醒继续补看" in rendered
         assert "#800" in rendered and "#801" in rendered
         assert "600000 浦东金桥 涨停" in rendered
         assert "封板价 10.5 元" in rendered
-        assert "另有 4 条未纳入本次补看扫描" in rendered
+        assert "另有" not in rendered
         assert "历史事件，不是刚发生的实时信号" in rendered
         assert 'wake_skip_list(since="' in rendered
         assert "按返回项的 `reason` 字段" in rendered and "`quiet_hours`" in rendered
@@ -399,7 +402,7 @@ async def test_quiet_news_has_own_digest_and_is_not_repeated_in_backlog() -> Non
                                             "source": "cls", "target_agent_id": str(agent_id)},
         )
         await session.execute(
-            SubscriptionSkip.__table__.insert().values(
+            insert(SubscriptionSkip).values(
                 agent_id=agent_id, event_id=legacy_news_id, reason="quiet_hours"
             )
         )
@@ -537,7 +540,7 @@ async def test_quiet_backlog_multi_window_budget_and_scan_continuation(monkeypat
                     payload={"code": f"60000{day_index}{index}", "name": f"票{day_index}{index}"},
                 )
                 events.append(receipt.event)
-        # 只展示前 2 条，但这次扫描把 4 条都记到运行账上
+        # 只展示前 2 条：只有这 2 条记到运行账上，另 2 条仍保持未读
         await _publish(publisher, agent_id, _at(DAY2 + timedelta(days=1), 8, 5),
                        event_type="schedule.pre_plan", key="morning")
         claimed = await ClaimWakes(store).execute(
@@ -552,13 +555,40 @@ async def test_quiet_backlog_multi_window_budget_and_scan_continuation(monkeypat
         assert backlog.total == 4 and backlog.shown == 2 and backlog.omitted == 2
         assert backlog.range_start == _at(DAY1, 23, 30)
         assert backlog.range_end == _at(DAY2, 23, 32)
-        assert len(backlog.pending_event_ids) == 4
+        assert len(backlog.pending_event_ids) == 2
         payload = backlog.to_payload()
         assert {item["event_id"] for item in payload["items"]} == {events[0].id, events[1].id}
-        assert payload["omitted"] == 2 and payload["remaining"] == 0
+        assert payload["omitted"] == 2 and payload["remaining"] == 2
         await CompleteWake(store).execute(
             session_id=f"wake:{wake.id}", outcome="noop", expected_run_id=run.id,
             now=_at(DAY2 + timedelta(days=1), 8, 6),
+        )
+        delivered = {
+            eid: delivered for eid, _, delivered in await _pending_skips(session, agent_id)
+        }
+        # 没展示的 2 条不能被这一轮成功收尾顺手标已读。
+        assert delivered[events[0].id] is not None
+        assert delivered[events[1].id] is not None
+        assert delivered[events[2].id] is None
+        assert delivered[events[3].id] is None
+        # 下一次正常唤醒继续补看剩余 2 条，不重放已确认的那 2 条。
+        await _publish(
+            publisher, agent_id, _at(DAY2 + timedelta(days=1), 8, 10),
+            event_type="schedule.pre_plan", key="morning-again",
+        )
+        claimed_again = await ClaimWakes(store).execute(
+            now=_at(DAY2 + timedelta(days=1), 8, 10), agent_id=agent_id, commit=False
+        )
+        wake_again, run_again = claimed_again[0]
+        second = await ClaimQuietBacklog(store, max_items=2).execute(
+            agent_id, run_id=run_again.id, now=_at(DAY2 + timedelta(days=1), 8, 10)
+        )
+        assert second is not None
+        assert second.total == 2 and second.shown == 2
+        assert {item.event_id for item in second.items} == {events[2].id, events[3].id}
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake_again.id}", outcome="noop", expected_run_id=run_again.id,
+            now=_at(DAY2 + timedelta(days=1), 8, 11),
         )
         delivered = {
             eid: delivered for eid, _, delivered in await _pending_skips(session, agent_id)
@@ -772,3 +802,68 @@ async def test_claim_route_attaches_quiet_backlog_and_wake_done_settles(api_clie
 
 
 agent_id_holder: dict[str, UUID] = {}
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_quiet_backlog_default_display_limit_keeps_tail_unread() -> None:
+    """默认展示 10 条时，第 11–15 条不随成功收尾被吞，下一轮继续补看。"""
+    agent_id = uuid4()
+    async with _session() as session:
+        store = SqlEventStore(session, event_receipts=True)
+        await _subscribe(store, agent_id)
+        publisher = PublishEvent(store, wake_cooldowns={"market.news_flash": 900})
+        ids = []
+        for index in range(15):
+            receipt = await _publish(
+                publisher, agent_id, _at(DAY1, 23, 30) + timedelta(minutes=index),
+                event_type="market.limit_up", key=f"limit-{index}",
+                payload={"code": f"600{index:03d}", "name": f"票{index}"},
+            )
+            ids.append(receipt.event.id)
+        await _publish(
+            publisher, agent_id, _at(DAY2, 8, 5),
+            event_type="schedule.pre_plan", key="default-limit-morning",
+        )
+        claimed = await ClaimWakes(store).execute(
+            now=_at(DAY2, 8, 5), agent_id=agent_id, commit=False
+        )
+        wake, run = claimed[0]
+        first = await ClaimQuietBacklog(store).execute(
+            agent_id, run_id=run.id, now=_at(DAY2, 8, 5)
+        )
+        assert first is not None
+        assert first.total == 15 and first.shown == 10
+        assert first.omitted == 5 and first.remaining == 5
+        assert first.pending_event_ids == tuple(ids[:10])
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake.id}", outcome="noop", expected_run_id=run.id,
+            now=_at(DAY2, 8, 6),
+        )
+        delivered = {
+            eid: delivered for eid, _, delivered in await _pending_skips(session, agent_id)
+        }
+        assert all(delivered[event_id] is not None for event_id in ids[:10])
+        assert all(delivered[event_id] is None for event_id in ids[10:])
+
+        await _publish(
+            publisher, agent_id, _at(DAY2, 8, 10),
+            event_type="schedule.pre_plan", key="default-limit-morning-2",
+        )
+        claimed2 = await ClaimWakes(store).execute(
+            now=_at(DAY2, 8, 10), agent_id=agent_id, commit=False
+        )
+        wake2, run2 = claimed2[0]
+        second = await ClaimQuietBacklog(store).execute(
+            agent_id, run_id=run2.id, now=_at(DAY2, 8, 10)
+        )
+        assert second is not None
+        assert second.total == 5 and second.shown == 5
+        assert second.pending_event_ids == tuple(ids[10:])
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake2.id}", outcome="noop", expected_run_id=run2.id,
+            now=_at(DAY2, 8, 11),
+        )
+        delivered = {
+            eid: delivered for eid, _, delivered in await _pending_skips(session, agent_id)
+        }
+        assert all(delivered[event_id] is not None for event_id in ids)

@@ -412,7 +412,7 @@ class RequeueUnexecutedWake:
         wake_id = _wake_id(session_id)
         wake = await self.store.lock_wake(wake_id) if wake_id is not None else None
         run_closed = run is not None and run.state == RunState.RUNNING.value
-        if run_closed:
+        if run_closed and run is not None:
             await self.store.close_run(
                 run.id,
                 state=RunState.FAILED.value,

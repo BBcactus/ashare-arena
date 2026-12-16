@@ -34,9 +34,9 @@
   去追单、或把过期风控通知当实时指令执行。
 - **展示条数上限**（`quiet_backlog_max_items`）：超出的只给计数 + 可实际取回的范围
   （`wake_skip_list` 按 `since`/`until` 拉），不把整窗口塞进 prompt。
-- **扫描上限**（`MAX_QUIET_BACKLOG_SCAN`）：一次最多把这么多条记到本轮运行账上（含计数
-  未逐条列出的部分）；更多未读保持 `digest_delivered_at IS NULL`，下一次唤醒继续补看，
-  不会被吞。
+- **扫描上限**（`MAX_QUIET_BACKLOG_SCAN`）：一次最多扫描这么多行，但只有**真正列进
+  prompt 的前 N 条**（`items`）会挂到本轮运行账上；第 N+1 条起仍保持
+  `digest_delivered_at IS NULL`，下一次唤醒继续补看，不会「没展示却标已读」。
 
 与 `quiet_news.py` 的差别只在「什么时候算已补投」：资讯摘要认领即标记（item 323 既有
 语义）；本摘要**认领时只把这一批条目的 id 挂到本轮运行账上（`run_record.quiet_backlog`），
@@ -80,10 +80,9 @@ class QuietBacklog:
     """静默期攒下、还没补看过的普通事件摘要。
 
     `total` 是**全部**待补条数，`items` 只含前 N 条（`omitted = total - shown` 是只给
-    计数的那部分）。`pending_event_ids` 是本次记到运行账、收尾成功后要标已读的事件 id
-    （含计数未逐条列出的部分，受 `MAX_QUIET_BACKLOG_SCAN` 限制）；`remaining`
-    是这次扫描上限之外仍留待下一次唤醒的条数（`total - len(pending_event_ids)`），
-    收尾后仍保持未读，下一轮继续补看。
+    计数的那部分）。`pending_event_ids` 只含**本次真正列进 prompt 的条目**，收尾成功后
+    才标已读；`remaining` 是仍未展示、留待下一次唤醒的条数
+    （`total - len(pending_event_ids)`），收尾后仍保持未读，下一轮继续补看。
     """
 
     range_start: datetime

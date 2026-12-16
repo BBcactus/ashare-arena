@@ -13,7 +13,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { labelOf, WAKE_STATUS_LABEL } from "@/lib/labels";
-import { gateReasonLabel } from "@/lib/wake-labels";
+import { gateReasonLabel, quietBacklogDeliveryLabel } from "@/lib/wake-labels";
 import { formatBeijingTime } from "@/lib/time";
 import {
   useSubscriptionDeliveries, useUpdateSubscriptionType,
@@ -60,9 +60,7 @@ function DeliveryRow({ item }: { item: SubscriptionDelivery }) {
         {item.claimed_at && <p>认领 {timestamp(item.claimed_at)}</p>}
         {item.skip_reason && item.skip_reason === "quiet_hours" ? (
           <p>
-            静默期未读 · {item.backlog_delivered_at
-              ? `已在 ${timestamp(item.backlog_delivered_at)} 随唤醒补看`
-              : "待静默结束后的下一次普通唤醒补看"}
+            静默期未读 · {quietBacklogDeliveryLabel(item.backlog_delivered_at, timestamp)}
           </p>
         ) : (
           item.skip_reason && <p>发布时未单独唤醒 · {gateReasonLabel(item.skip_reason)}</p>

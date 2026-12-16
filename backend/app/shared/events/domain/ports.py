@@ -153,6 +153,7 @@ class EventStorePort(Protocol):
         since: datetime | None = None,
         until: datetime | None = None,
         after_id: int | None = None,
+        ids: Sequence[int] | None = None,
         viewer_agent_id: UUID | None = None,
         viewer_room_ids: Sequence[int] | None = None,
         limit: int = 100,
@@ -169,6 +170,8 @@ class EventStorePort(Protocol):
 
         `since`（含）与 `after_id`（`id > after_id`）是增量拉取的两个入口：给 `after_id`
         不会因时钟偏差漏事件，给 `since` 不用先知道 id。两个同时给是**交集**。
+        `ids` 是按编号取回（批次里只显示了编号的成员走这条），仍受 `viewer_agent_id`
+        的可见性过滤——不能借这个参数读到别人的事件。
         """
 
     async def list_events_by_ids(self, ids: Sequence[int]) -> list[EventRecord]:

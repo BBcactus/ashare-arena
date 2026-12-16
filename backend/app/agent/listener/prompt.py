@@ -2062,7 +2062,8 @@ def _quiet_backlog_text(ctx: WakeContext) -> str:
         if total > shown:
             headline = (
                 f"- 静默期{span}累计 **{total}** 条普通事件未在发生时唤醒你，"
-                f"下面按重要度列前 {shown} 条；其余 {omitted} 条只计数。"
+                f"下面按重要度列前 {shown} 条；其余 {omitted} 条本次没有展开、仍保持未读，"
+                "下一次唤醒继续补看。"
             )
         else:
             headline = (
@@ -2087,9 +2088,12 @@ def _quiet_backlog_text(ctx: WakeContext) -> str:
             if len(summary) > QUIET_BACKLOG_SUMMARY_MAX_CHARS:
                 summary = summary[: QUIET_BACKLOG_SUMMARY_MAX_CHARS - 1] + "…"
             lines.append(f"    {summary}")
-    if remaining > 0:
+    if remaining > omitted:
+        # 正常情况下 remaining == omitted（列出的条目都会挂运行账）；这里只在服务端
+        # 因异常少挂账时补一句，避免同一条“未展开”在 prompt 里说两遍。
         lines.append(
-            f"- 另有 {remaining} 条未纳入本次补看扫描，仍保持未读，下一次唤醒继续补看。"
+            f"- 另有 {remaining} 条仍保持未读，下一次唤醒继续补看"
+            "（不会把没看到的内容标成已读）。"
         )
     lines.append(
         "- **这些是静默期间已经发生的历史事件，不是刚发生的实时信号**：不要据此追涨杀跌、"

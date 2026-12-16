@@ -13,6 +13,7 @@ import contextlib
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from uuid import UUID
 
 from app.shared.events.api import routes
 from app.shared.events.domain.models import EventRecord
@@ -60,6 +61,7 @@ class FakeStore:
         since=None,
         until=None,
         after_id=None,
+        ids=None,
         viewer_agent_id=None,
         viewer_room_ids=None,
         limit: int = 100,
@@ -78,6 +80,9 @@ class FakeStore:
             rows = [e for e in rows if e.created_at <= until]
         if after_id is not None:
             rows = [e for e in rows if e.id > after_id]
+        if ids is not None:
+            wanted = set(ids)
+            rows = [e for e in rows if e.id in wanted]
         if viewer_agent_id is not None:
             room_ids = frozenset(viewer_room_ids or ())
             rows = [
@@ -106,7 +111,7 @@ class FakeRooms:
 async def _read_as(
     monkeypatch,
     events: list[EventRecord],
-    agent_id: int,
+    agent_id: UUID,
     *,
     room_ids: tuple[int, ...] = (),
     **kwargs,
@@ -234,3 +239,16 @@ async def test_agent_only_sees_events_of_joined_rooms(monkeypatch) -> None:
 
     assert [row["id"] for row in member] == [1]
     assert outsider == []
+
+
+async def test_event_ids_still_apply_agent_scope(monkeypatch) -> None:
+    """`event_list(event_ids=...)` 是详情入口，不能绕过读侧可见性。"""
+    events = [
+        _record(3, "agent.status_changed", subject_id=str(agent_uuid(3))),
+        _record(4, "agent.deleted", subject_id=str(agent_uuid(71)),
+                payload={"agent_id": str(agent_uuid(71))}),
+    ]
+
+    rows = await _read_as(monkeypatch, events, agent_id=agent_uuid(3), event_ids=[3, 4])
+
+    assert [row["id"] for row in rows] == [3]

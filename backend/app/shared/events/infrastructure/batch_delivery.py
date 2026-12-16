@@ -1,5 +1,6 @@
 """Transactional membership and per-event acknowledgements for one listener attempt."""
 
+import json
 from datetime import datetime
 from uuid import UUID
 
@@ -23,6 +24,12 @@ from app.shared.kernel.time import to_cn
 #: listener 侧另有一份上下文预算（`market_bulletin.BATCH_CONTEXT_MAX_CHARS`），
 #: 两处一起保证超大批次不会把 prompt 撑爆或吞掉成员。
 MAX_BATCH_MEMBERS = 32
+
+#: 一个批次成员 payload 的粗估字符预算。与 listener 的 prompt 预算
+#: （`market_bulletin.BATCH_CONTEXT_MAX_CHARS`）配套：超过预算的候选留在队列里，
+#: 下一次认领再作为独立批次（真实续批），而不是塞进 prompt 后只显示 ID。
+#: 根事件即使自身超预算也单独成批——单条详情走 `event_list(event_ids=...)`。
+MAX_BATCH_PAYLOAD_CHARS = 10_000
 
 
 def compatible(event: Event) -> bool:
@@ -88,6 +95,25 @@ async def expire_quotes(session: AsyncSession, agent_id: UUID, now: datetime) ->
             )
 
 
+async def _member_payloads(
+    session: AsyncSession, wake_ids: list[int]
+) -> dict[int, dict[int, dict]]:
+    """按 wake 取回已有成员的 payload；成员数/预算都以这份实际快照为准。"""
+    if not wake_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(Member.wake_id, Member.event_id, Event.payload)
+            .join(Event, Event.id == Member.event_id)
+            .where(Member.wake_id.in_(wake_ids))
+        )
+    ).all()
+    out: dict[int, dict[int, dict]] = {wake_id: {} for wake_id in wake_ids}
+    for wake_id, event_id, payload in rows:
+        out.setdefault(wake_id, {})[event_id] = payload or {}
+    return out
+
+
 async def freeze_members(session: AsyncSession, wake_id: int, now: datetime) -> bool:
     """Called under the per-agent claim lock. Only absorb never-claimed, ready wakes."""
     root = await session.get(WakeQueue, wake_id)
@@ -95,9 +121,11 @@ async def freeze_members(session: AsyncSession, wake_id: int, now: datetime) -> 
     anchor = await session.get(Event, root.event_id)
     if root.attempts or root.claimed_at is not None or not anchor or not compatible(anchor):
         return True
-    existing_ids = set(
-        await session.scalars(select(Member.event_id).where(Member.wake_id == root.id))
-    )
+    # 目标批次可能已经是一个资讯批：按**实际成员**算占用，不能只算根事件。
+    # 同理，下面的候选也可能自带成员（一个 queued 资讯批），合入时要把它们一起算进来，
+    # 否则「根 + 1」会突破 MAX_BATCH_MEMBERS，prompt 里也被悄悄截掉。
+    member_payloads = await _member_payloads(session, [root.id])
+    existing_ids = set(member_payloads[root.id])
     # Only combine notifications with the same account scope. All candidates have held access.
     candidates = (
         await session.execute(
@@ -121,6 +149,13 @@ async def freeze_members(session: AsyncSession, wake_id: int, now: datetime) -> 
     ).all()
     roots = {root.id: root}
     member_ids = set(existing_ids) | {root.event_id}
+    used_chars = sum(_payload_chars(payload) for payload in member_payloads[root.id].values())
+    if root.event_id not in member_payloads[root.id]:
+        used_chars += _payload_chars(anchor.payload)
+    # 候选批次自带的成员（queued 资讯批）也要算进成员数、payload 预算；先一次查回，
+    # 避免循环里逐候选查库。
+    candidate_ids = [candidate.id for candidate, _ in candidates if candidate.id != root.id]
+    candidate_payloads = await _member_payloads(session, candidate_ids) if candidate_ids else {}
     for candidate, event in candidates:
         if not (
             compatible(event)
@@ -129,11 +164,19 @@ async def freeze_members(session: AsyncSession, wake_id: int, now: datetime) -> 
             continue
         if event.id in member_ids:
             continue
-        if len(member_ids) >= MAX_BATCH_MEMBERS:
+        cand_members = dict(candidate_payloads.get(candidate.id) or {})
+        cand_members.setdefault(event.id, event.payload)
+        new_ids = set(cand_members) - member_ids
+        cost = sum(_payload_chars(cand_members[event_id]) for event_id in new_ids)
+        if used_chars + cost > MAX_BATCH_PAYLOAD_CHARS:
+            # 超预算的候选保持 queued：本轮结束后下一次认领再合并（真实续批）。
+            break
+        if len(member_ids) + len(new_ids) > MAX_BATCH_MEMBERS:
             # 超上限的候选保持 queued：本轮结束后下一次认领再合并（续批）。
             break
         roots[candidate.id] = candidate
-        member_ids.add(event.id)
+        member_ids |= new_ids
+        used_chars += cost
     # Scheduler and news timers are independent. Briefly wait for the matching slot,
     # but proceed with news if the market collector is unavailable.
     if anchor.type == "market.news_flash" and root.run_after and not root.item_receipts:
@@ -180,6 +223,13 @@ async def freeze_members(session: AsyncSession, wake_id: int, now: datetime) -> 
     root.item_receipts = True
     await session.flush()
     return True
+
+
+def _payload_chars(payload: object) -> int:
+    try:
+        return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    except (TypeError, ValueError):
+        return 0
 
 
 def aggregate(outcomes: list[str]) -> str:
