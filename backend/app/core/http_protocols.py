@@ -42,26 +42,45 @@
   本层的原始字节扫描器统一封顶，超限直接写 431 `request.headers_too_large`
   并关连接（同一连接上还有别的在途响应时只关连接、不写裸 431，见下「431 与
   在途响应」）。
-- **原始字节扫描器（item 161 R3，替代 item 158 的回调累计/切段）**：回调求和
+- **有界块扫描器（item 161 R4，替代 item 161 R3 的逐行状态机）**：回调求和
   **不是**线上字节数——llhttp 会剥掉 header 值冒号后的前导 OWS、`on_url` 按片段
   回调、`on_header` 只在整行到达后才回调。现在两套协议共用
-  `_RequestHeadScanner`：一次 read **整块**喂给解析器（解析器对任意切分无状态
-  差异，整块喂不会逐 CRLF 放大 CPU），扫描器在喂之前按线上字节独立记账：
-  - header 区域以「请求行首字节 → 结束空行」为界，**跨 read 的 CRLF 也能识别**
-    （保留 3 字节重叠回扫），因此「上一请求尾 + 下一条 pipelined 请求」同 read
-    不会把上一条的头/体算进下一条；前导 OWS、CRLF、空行全部计入 ≥16KiB 即 431；
-  - 报文体按原始头里的 `Content-Length`（取最大）整段跳过，`\r\n\r\n` 出现在
+  `_RequestHeadScanner`：一次 read 内部按 64KB 块喂给扫描器（大 body 立即消费、
+  不在缓冲里累积），扫描器在喂解析器**之前**按线上字节独立记账：
+  - 分帧单位是「请求行首字节 → `\r\n\r\n`」整块，跨 read 由持久缓冲自然衔接，
+    **没有逐行 CR 状态机、没有重叠回扫**；因此不存在「前导孤立 CR 永久停摆 →
+    缓冲无界增长 / 16KiB 封顶失效」的死锁。找不到结束空行且已用满预算 → 431；
+  - 报文体按原始头里的 `Content-Length`（取最大）精确跳过，`\r\n\r\n` 出现在
     body 里不会被当作下一请求的 header 边界；请求行前的空行（RFC 9112 §2.2）
-    逐对剥离并计入上限，另有条数上限（见 `MAX_LEADING_BLANK_LINES`）；
+    逐对剥离并计入上限，另有条数/字节上限（见 `MAX_LEADING_BLANK_LINES`）；
+  - **语法与解析器对齐（P2）**：裸 CR/LF（未组成 CRLF）与折行续行（obs-fold）
+    直接 400 `request.invalid_header_syntax`。h11 接受裸 LF 作行终止符、把折行
+    并入上一头值，若扫描器按 CRLF + 宽松解析分帧，两者会分道扬镳（折行
+    `Content-Length` 可让扫描器跳体、h11 认为无 body，从而把 >16KiB 的后续请求
+    藏起来）。严格拒绝后两套协议看到同一份分帧；HTTP/1.1 客户端（httpx/curl/
+    浏览器）本就只发 CRLF，不受影响。
   - 解析器看到的仍是原始字节（扫描器只读），所以 `on_body` 等回调不变。
   回归（item 158 P2-1）：两条各 9KB Cookie 的合法请求一次 write、24 条
   pipelined 请求、上一条 body 尾 + 下一条头同 read 都不得误 431。
+  **已接受行为**：同一条 read 里「合法 A + 超限/chunked B」整段拒绝（客户端拿不到
+  A 的 200，只拿 431/411 + 关连接）——扫描在喂解析器之前完成，宁可整段拒绝也不
+  放行 B；要保住 A 的 200 需要「喂到 A 为止」，属另一个改动。
 
 - **431 与在途响应（item 158 P2-2）**：拒绝超大请求头前若同一连接上还有**别的**在途
   请求/响应（pipelined 下一请求在上一响应未完成时被解析），绝不把裸 431 写进在途
   响应流（否则慢请求的 200 会被顶掉/截断）；与读头超时 `_fire_header_timeout` 同口径：
   置拒绝标记、只关连接。没有其它在途响应时才写 431 并关连接（h11 的「本请求自己的
-  cycle」不算在途的别的请求）。
+  cycle」不算在途的别的请求）。400 `request.invalid_header_syntax` 与 411 同口径。
+- **升级不靠 header 猜测（item 161 R4 / P1-2）**：旧实现「任一 `Connection` 含
+  upgrade + `Upgrade` 含 `websocket` 子串」即停止扫描，于是
+  `Connection: upgrade` + `Connection: keep-alive` + `Upgrade: websocket` 或
+  `Upgrade: websocket, h2c` 这类 lookalike 让扫描器对整条连接永久停扫（后续
+  17KB/1MB 头 200）。现在 `_inspect_raw_head` **严格镜像** uvicorn
+  `_get_upgrade`：同名头后者覆盖前者、最后一条 `Connection` 的逗号 token 含
+  `upgrade`、最后一条 `Upgrade` 转小写后精确等于 `websocket`，且
+  `ws_protocol_class` 存在；只有满足这些条件才暂停扫描。协议层在解析器**真正升级**
+  （`handle_websocket_upgrade` → `_upgraded=True`）后 `stop()`；若扫描器判为升级而
+  解析器没升级（理论上不应发生）则 fail-closed 关连接，绝不让停扫状态成为绕过路径。
 - **chunked 协议层早拒（item 161 R3）**：请求头收齐即发现 `Transfer-Encoding:
   chunked` 就回 411 `request.chunked_not_allowed` 并关连接，不再逐帧读/解析 chunk
   体（应用层 `RequestBodyLimitMiddleware` 本就一律 411）。这样逐帧喂解析器的 CPU
@@ -72,7 +91,7 @@
   （`MAX_LEADING_BLANK_BYTES = 1024`），超出即 431；不限制的话，数 MB 的 CRLF
   可以把连接拖到读头超时（实测 2MB 空行烧满一核 5s）。httptools（llhttp）容忍
   前导空行；h11 自身把前导空行当非法请求行回 400，本层不改变该行为（两端一致
-  的是「超限快速 431」）。
+  的是「超限快速 431」）。前导孤立 CR 不再死等：CR 后不是 LF 就 400。
 - **`Expect: 100-continue` 的 body 预算起点（P2-C）**：body 截止表示「客户端上传 body
   的总时长」。带 Expect 的客户端在收到 100 之前一个字节都不发；而预检可能正在做鉴权
   （慢 DB 时可达数十秒）。旧逻辑在头收齐时就武装预算，慢鉴权会先把「等待 100」的时间
@@ -120,6 +139,14 @@ HEADERS_TOO_LARGE_CODE = "request.headers_too_large"
 HEADERS_TOO_LARGE_STATUS = 431
 HEADERS_TOO_LARGE_MESSAGE = "请求头超过大小上限"
 
+#: 请求头语法与解析器不一致（裸 CR/LF、折行续行）时协议层直接拒绝（item 161 R4）。
+#: 为什么不用 431：这两类字节**未必**超限，但会让扫描器的分帧与 h11/llhttp 的分帧
+#: 分道扬镳（h11 接受裸 LF、把折行并入上一头值），从而把后续请求藏进「body」或
+#: 让其不被计数。RFC 9112 只要求 CRLF；严格拒绝可让两套协议看到同一份分帧。
+INVALID_HEADER_SYNTAX_CODE = "request.invalid_header_syntax"
+INVALID_HEADER_SYNTAX_STATUS = 400
+INVALID_HEADER_SYNTAX_MESSAGE = "请求头语法非法（裸 CR/LF 或折行续行）"
+
 #: chunked 请求体在协议层直接拒绝（与 `RequestBodyLimitMiddleware` 同一稳定错误码，
 #: 应用层对所有路由本就 411；协议层早拒消除逐帧解析的 CPU 放大）。
 CHUNKED_NOT_ALLOWED_CODE = "request.chunked_not_allowed"
@@ -139,6 +166,8 @@ MAX_LEADING_BLANK_BYTES = 1024
 _SCAN_OK = "ok"
 _SCAN_TOO_LARGE = "too_large"
 _SCAN_CHUNKED = "chunked"
+_SCAN_INVALID = "invalid"
+_SCAN_UPGRADE = "upgrade"
 
 _HEAD_TERMINATOR = b"\r\n\r\n"
 
@@ -179,6 +208,11 @@ _BODY_TIMEOUT_RESPONSE = _error_response(
 )
 _HEADERS_TOO_LARGE_RESPONSE = _error_response(
     HEADERS_TOO_LARGE_STATUS, HEADERS_TOO_LARGE_CODE, HEADERS_TOO_LARGE_MESSAGE
+)
+_INVALID_HEADER_SYNTAX_RESPONSE = _error_response(
+    INVALID_HEADER_SYNTAX_STATUS,
+    INVALID_HEADER_SYNTAX_CODE,
+    INVALID_HEADER_SYNTAX_MESSAGE,
 )
 _CHUNKED_NOT_ALLOWED_RESPONSE = _error_response(
     CHUNKED_NOT_ALLOWED_STATUS, CHUNKED_NOT_ALLOWED_CODE, CHUNKED_NOT_ALLOWED_MESSAGE
@@ -230,177 +264,243 @@ def _header_wire_too_large(raw_head: bytes, wire_bytes: int) -> bool:
     return wire_bytes > MAX_REQUEST_HEADER_BYTES
 
 
-def _terminator_search_start(scan_from: int, region_start: int) -> int:
-    """`\\r\\n\\r\\n` 回扫起点：保留 3 字节重叠，跨 read 的空行也能识别。
+def _head_block_budget(blank_bytes: int) -> int:
+    """当前请求头可用的线上字节预算：请求行首字节 → 结束空行（含前导空行）。
 
-    独立成函数是为了变异测试：去掉重叠（`max(scan_from, region_start)`）等价于
-    旧切段口径漏看「上一条 read 末尾的 `\\r` + 下一条 read 的首字节 `\\n`」，
-    P2-A 的 16,382/3/4B 合法头会被下一条 pipelined 请求的请求行顶成 431。
+    前导空行也计入 16KiB（与旧口径一致），所以预算要扣掉已消费的前导空行字节。
+    独立成函数是为了变异测试：把预算改小 → 16,383B 的合法头被误 431。
     """
-    return max(scan_from - 3, region_start)
+    return MAX_REQUEST_HEADER_BYTES - blank_bytes
+
+
+#: `_buf` 的硬上限：正常路径下 `_process` 只会留下未收齐的请求头（≤ budget），
+#: 这里再加一层兜底，任何路径都不得让缓冲无界增长。
+_HARD_BUFFER_CAP = MAX_REQUEST_HEADER_BYTES + 4
+
+#: 一次 `feed` 内部按块处理输入，避免一条超大 read 整体进 `_buf`（body 可被立即消费）。
+_FEED_CHUNK_BYTES = 64 * 1024
+
+
+def _head_has_invalid_syntax(raw_head: bytes) -> bool:
+    """header 段是否含扫描器无法与解析器对齐的语法（item 161 R4）。
+
+    - 裸 CR / 裸 LF（未组成 CRLF）：h11 接受裸 LF 作行终止符，llhttp 的处理不同；
+      扫描器只认 CRLF，两者分帧会不一致（后续请求可被藏进「body」或漏计）。
+    - 折行续行（obs-fold，行首 SP/HT）：h11 把续行并入上一头值，扫描器会把它当成
+      一条独立 header 解析（例如伪造 `Content-Length` 跳体）。RFC 9112 已废弃该写法。
+    两种都直接拒绝（400 `request.invalid_header_syntax`），让两套协议看到同一份分帧。
+    """
+    lines = raw_head.split(b"\r\n")
+    # split 已经把合法的 CRLF 分隔符拿掉；剩下的 CR/LF 就是裸字节。
+    if any(b"\r" in line or b"\n" in line for line in lines):
+        return True
+    for line in lines[1:]:
+        if line[:1] in (b" ", b"\t"):
+            return True
+    return False
 
 
 class _RequestHeadScanner:
-    """协议无关的请求头原始字节扫描器（httptools 与 h11 共用）。
+    """协议无关的有界块扫描器（httptools 与 h11 共用，item 161 R4）。
 
-    `feed(data)` 在数据喂给解析器**之前**扫一遍，只做四件事：
+    `feed(data)` 在数据喂给解析器**之前**扫一遍，只做五件事：
 
-    1. 头区域封顶：从「请求行首字节」到「header 结束空行」的线上字节数
-       > `MAX_REQUEST_HEADER_BYTES` → `too_large`（含前导 OWS/CRLF/空行）。
-       保留 3 字节重叠回扫，`\r\n\r\n` 跨 read 也能识别；
-    2. 报文体跳过：按原始头里的 `Content-Length`（取最大）整段跳过，body 里的
-       `\r\n\r\n` 不会被当成下一条请求的 header 边界；定长 body 的跳过与
-       `Content-Length` 对齐（无长度 = 无 body）；
-    3. chunked 早拒：`Transfer-Encoding: chunked` → `chunked`（协议层回 411，
-       不再逐帧读 body）；
-    4. 前导空行限制：请求行前的 CRLF 逐对剥离并计入上限，条数/字节超限
-       → `too_large`（不限制时数 MB 空行能把连接拖到读头超时）。
+    1. 头区域封顶：从「请求行首字节」到 `\\r\\n\\r\\n`（含）的线上字节数
+       > `MAX_REQUEST_HEADER_BYTES` → `too_large`；找不到结束空行且已用满预算
+       也 `too_large`。**分帧单位是「块」而不是逐行**，所以不存在逐行 CR 状态机、
+       跨 read 回扫或孤立 CR 死锁；未识别的字节同样计入块长度。
+    2. 语法一致：裸 CR/LF 与折行续行 → `invalid`（400），见 `_head_has_invalid_syntax`。
+    3. 报文体跳过：按原始头里的 `Content-Length`（取最大）精确跳过，body 里的
+       `\\r\\n\\r\\n` 不会被当成下一请求的 header 边界。
+    4. chunked 早拒：`Transfer-Encoding: chunked` → `chunked`（协议层 411）。
+    5. 前导空行限制：请求行前的 CRLF 逐对剥离并计入上限，条数/字节超限 → `too_large`。
 
-    扫描器只读字节、不改写待喂数据；解析器看到的仍是原始流。解析器对畸形流
-    （bare LF、非法 header 等）自己回 400，扫描器的宽松识别不会把这些放行。
+    **升级不在这里靠 header 猜测**：只有头段严格镜像 uvicorn 的升级判定
+    （最后一条 `Connection` 的 token 含 `upgrade`、最后一条 `Upgrade` 精确等于
+    `websocket`、且 `ws_protocol_class` 存在）时返回 `upgrade` 并停止扫描；协议层
+    在解析器**真正升级**（`_upgraded` 置位）后继续停扫，否则关连接 fail-closed。
+    lookalike 升级（`Upgrade: websocket, h2c`、重复 `Connection` 但最后一条不是
+    upgrade）不满足镜像，继续按普通请求计后续头大小。
 
-    实现备注：`_buf` 是「已收到但尚未扫描完」的字节，`_process` 用**游标**推进
-    （一条 read 里成千上万条 pipelined 请求也不会反复 memmove），一次 `feed`
-    只在结尾压缩一次。`_region_start` 是当前请求行首字节在 `_buf` 中的下标，
-    `None` 表示还没越过前导空行。
+    内存：`_buf` 只保留「未收齐的当前请求头」（≤ 16KiB），body 字节按块消费、
+    不在缓冲里累积；`_HARD_BUFFER_CAP` 是最后兜底。
     """
 
     __slots__ = (
+        "_allow_upgrade",
         "_blank_bytes",
         "_blank_lines",
         "_body_remaining",
         "_buf",
         "_in_body",
-        "_region_start",
-        "_scan_from",
+        "_leading",
         "_stopped",
+        "_validated_bytes",
     )
 
     def __init__(self) -> None:
         self._buf = bytearray()
+        self._allow_upgrade = False
         self.reset()
 
     def reset(self) -> None:
         self._buf.clear()
-        self._region_start: int | None = None
-        self._scan_from = 0
+        self._leading = True
         self._blank_lines = 0
         self._blank_bytes = 0
         self._body_remaining = 0
         self._in_body = False
         self._stopped = False
+        self._validated_bytes = 0
+
+    def set_allow_upgrade(self, allow: bool) -> None:
+        """`uvicorn` 是否配置了 WebSocket 协议（`ws_protocol_class is not None`）。"""
+        self._allow_upgrade = allow
+
+    def stop(self) -> None:
+        """解析器已真正升级：到此为止，后续字节（WS 帧）不再参与 HTTP 计数。"""
+        self._stopped = True
+        self._buf.clear()
+        self._validated_bytes = 0
 
     def feed(self, data: bytes) -> str:
-        """扫描一条 read；返回 `ok` / `too_large` / `chunked`（升级后恒 `ok`）。"""
+        """扫描一条 read；返回 `ok` / `too_large` / `chunked` / `invalid` / `upgrade`。"""
         if self._stopped:
             return _SCAN_OK
-        self._buf += data
-        outcome = self._process()
-        if outcome != _SCAN_OK or self._stopped:
-            self._buf.clear()
-        return outcome
+        offset = 0
+        total = len(data)
+        while offset < total:
+            chunk = data[offset : offset + _FEED_CHUNK_BYTES]
+            offset += len(chunk)
+            self._buf += chunk
+            outcome = self._process()
+            if outcome != _SCAN_OK:
+                self._buf.clear()
+                if outcome == _SCAN_UPGRADE:
+                    self._stopped = True
+                return outcome
+            if len(self._buf) > _HARD_BUFFER_CAP:  # pragma: no cover - 防御兜底
+                self._buf.clear()
+                return _SCAN_TOO_LARGE
+        return _SCAN_OK
+
+    def _reset_head_state(self) -> None:
+        self._leading = True
+        self._blank_lines = 0
+        self._blank_bytes = 0
+        self._validated_bytes = 0
+
+    def _validate_head_prefix(self, pos: int, total: int) -> bool:
+        """增量校验当前未完成的头段是否只有合法 CRLF（裸 LF/CR 立即判非法）。"""
+        buf = self._buf
+        index = self._validated_bytes
+        limit = total - pos
+        while index < limit:
+            byte = buf[pos + index]
+            if byte == 0x0A:
+                if index == 0 or buf[pos + index - 1] != 0x0D:
+                    return False
+                index += 1
+                continue
+            if byte == 0x0D:
+                if index + 1 >= limit:
+                    # 可能是跨 read 的 `\r\n` 前半：保留到最后再判。
+                    break
+                if buf[pos + index + 1] != 0x0A:
+                    return False
+                index += 2
+                continue
+            index += 1
+        self._validated_bytes = index
+        return True
 
     def _process(self) -> str:
         buf = self._buf
         pos = 0
+        total = len(buf)
         while True:
             if self._in_body:
-                if pos >= len(buf):
-                    # 本 read 没有更多字节：等下一次 feed（余量保留在 `_body_remaining`）。
-                    break
-                step = min(self._body_remaining, len(buf) - pos)
+                step = min(self._body_remaining, total - pos)
                 pos += step
                 self._body_remaining -= step
                 if self._body_remaining == 0:
                     self._in_body = False
-                    self._region_start = None
-                    self._scan_from = 0
-                    self._blank_lines = 0
-                    self._blank_bytes = 0
-                continue
-            outcome, pos = self._scan_head(pos)
-            if outcome == _SCAN_TOO_LARGE or outcome == _SCAN_CHUNKED:
-                return outcome
-            if outcome == "upgrade":
-                self._stopped = True
-                return _SCAN_OK
-            if outcome == "complete":
-                continue
-            # "incomplete"：本 read 到此为止，未扫描的字节留在 `_buf`。
-            break
-        shift = pos
-        if shift:
-            del buf[:shift]
-            if self._region_start is not None:
-                self._region_start -= shift
-            self._scan_from = max(0, self._scan_from - shift)
-        return _SCAN_OK
-
-    def _scan_head(self, pos: int) -> tuple[str, int]:
-        """从 `pos` 扫描一个 header 区域；返回 `(结果, 已消费到的下标)`。"""
-        buf = self._buf
-        total = len(buf)
-        if self._region_start is None:
-            while True:
-                if pos + 1 < total and buf[pos] == 0x0D and buf[pos + 1] == 0x0A:
-                    pos += 2
-                    self._blank_lines += 1
-                    self._blank_bytes += 2
-                    if (
-                        self._blank_lines > MAX_LEADING_BLANK_LINES
-                        or self._blank_bytes > MAX_LEADING_BLANK_BYTES
-                    ):
-                        return _SCAN_TOO_LARGE, pos
-                    continue
+                    self._reset_head_state()
                 if pos >= total:
-                    return "incomplete", pos
-                if buf[pos] == 0x0D:
-                    # 孤立 CR：可能是跨 read 的 `\r\n` 前半，等下一条 read。
-                    return "incomplete", pos
-                self._region_start = pos
-                self._scan_from = pos
+                    break
+                continue
+            if self._leading:
+                while pos < total:
+                    byte = buf[pos]
+                    if byte == 0x0D:
+                        if pos + 1 >= total:
+                            break  # 孤立 CR：可能跨 read，等下一条 read 再判
+                        if buf[pos + 1] != 0x0A:
+                            return _SCAN_INVALID
+                        pos += 2
+                        self._blank_lines += 1
+                        self._blank_bytes += 2
+                        if (
+                            self._blank_lines > MAX_LEADING_BLANK_LINES
+                            or self._blank_bytes > MAX_LEADING_BLANK_BYTES
+                        ):
+                            return _SCAN_TOO_LARGE
+                        continue
+                    if byte == 0x0A:
+                        return _SCAN_INVALID  # 裸 LF
+                    self._leading = False
+                    self._validated_bytes = 0
+                    break
+                if self._leading:
+                    break
+                continue
+            budget = _head_block_budget(self._blank_bytes)
+            if budget <= 0:
+                return _SCAN_TOO_LARGE
+            # 只允许完整结束空行落在预算内（结束空行在 [pos, pos+budget) 内闭合）。
+            index = buf.find(_HEAD_TERMINATOR, pos, pos + budget)
+            if index < 0:
+                if not self._validate_head_prefix(pos, total):
+                    return _SCAN_INVALID
+                if total - pos >= budget:
+                    return _SCAN_TOO_LARGE
                 break
-        start = _terminator_search_start(self._scan_from, pos)
-        index = buf.find(_HEAD_TERMINATOR, start)
-        if index < 0:
-            self._scan_from = total
-            if (
-                self._blank_bytes + (total - pos)
-                > MAX_REQUEST_HEADER_BYTES
-            ):
-                return _SCAN_TOO_LARGE, pos
-            return "incomplete", pos
-        raw_head = bytes(buf[pos:index])
-        raw_size = self._blank_bytes + (index + 4 - pos)
-        if _header_wire_too_large(raw_head, raw_size):
-            return _SCAN_TOO_LARGE, pos
-        chunked, length, upgrade = _inspect_raw_head(raw_head)
-        new_pos = index + 4
-        self._region_start = None
-        self._scan_from = 0
-        self._blank_lines = 0
-        self._blank_bytes = 0
-        if chunked:
-            return _SCAN_CHUNKED, new_pos
-        if upgrade:
-            self._stopped = True
-            return "upgrade", new_pos
-        self._body_remaining = length
-        self._in_body = length > 0
-        return "complete", new_pos
+            raw_head = bytes(buf[pos:index])
+            raw_size = self._blank_bytes + (index + 4 - pos)
+            pos = index + 4
+            self._reset_head_state()
+            if _head_has_invalid_syntax(raw_head):
+                return _SCAN_INVALID
+            if _header_wire_too_large(raw_head, raw_size):
+                return _SCAN_TOO_LARGE
+            chunked, length, upgrade = _inspect_raw_head(raw_head)
+            if chunked:
+                return _SCAN_CHUNKED
+            if upgrade and self._allow_upgrade:
+                return _SCAN_UPGRADE
+            if length > 0:
+                self._in_body = True
+                self._body_remaining = length
+            # 无 body：下一条请求从紧随处开始（继续循环）。
+        if pos:
+            del buf[:pos]
+        return _SCAN_OK
 
 
 def _inspect_raw_head(raw: bytes) -> tuple[bool, int, bool]:
     """从原始 header 段（不含结束空行）取 `(chunked, content_length, upgrade)`。
 
     只用于扫描器的分帧/早拒，不做完整校验：非法行/非法长度忽略，交给解析器 400。
-    请求行（首行）不参与；`upgrade` 需要 `Upgrade` 与 `Connection: upgrade` 同时
-    出现（与 uvicorn `_should_upgrade` 同口径），避免误把普通请求当升级而停止扫描。
+    请求行（首行）不参与。`upgrade` **严格镜像** uvicorn `_get_upgrade`：
+    同名头后者覆盖前者（最后一条 `Connection` 的逗号 token 含 `upgrade`，最后一条
+    `Upgrade` 的值转小写后精确等于 `websocket`）。旧实现用「任一 Connection 含
+    upgrade + Upgrade 含 websocket 子串」，`Upgrade: websocket, h2c` 这类 lookalike
+    会骗扫描器永久停扫（P1-2）。
     """
     chunked = False
     length = 0
-    upgrade_token = False
     connection_upgrade = False
+    upgrade_value: bytes | None = None
     lines = raw.split(b"\r\n")
     for line in lines[1:]:
         name, separator, value = line.partition(b":")
@@ -419,13 +519,11 @@ def _inspect_raw_head(raw: bytes) -> tuple[bool, int, bool]:
                 continue
             length = max(length, parsed)
         elif lowered == b"connection":
-            if any(
-                token.strip().lower() == b"upgrade" for token in value.split(b",")
-            ):
-                connection_upgrade = True
-        elif lowered == b"upgrade" and b"websocket" in value.strip().lower():
-            upgrade_token = True
-    return chunked, length, upgrade_token and connection_upgrade
+            tokens = [token.strip().lower() for token in value.split(b",")]
+            connection_upgrade = b"upgrade" in tokens
+        elif lowered == b"upgrade":
+            upgrade_value = value.strip().lower()
+    return chunked, length, connection_upgrade and upgrade_value == b"websocket"
 
 
 class _Deadline:
@@ -646,6 +744,38 @@ def _reject_chunked(protocol: Any, *, own_cycle: Any = None) -> None:
     _write_and_close(protocol, _CHUNKED_NOT_ALLOWED_RESPONSE)
 
 
+def _reject_invalid_headers(protocol: Any, *, own_cycle: Any = None) -> None:
+    """请求头语法与解析器不一致（裸 CR/LF、折行续行）的协议层拒绝（400）。
+
+    与 431/411 同一「在途响应」口径：连接上还有别的在途请求/响应时只关连接，
+    绝不把裸 400 写进在途响应流。早于解析器发生，所以 handler 一次都不执行。
+    """
+    if getattr(protocol, "_arena_rejected", False):
+        return
+    protocol._arena_rejected = True
+    logger.warning(
+        "request_header.rejected status=%s code=%s client=%s",
+        INVALID_HEADER_SYNTAX_STATUS,
+        INVALID_HEADER_SYNTAX_CODE,
+        protocol.client,
+    )
+    if _foreign_in_flight_cycles(protocol, own_cycle):
+        _close_connection(protocol)
+        return
+    _write_and_close(protocol, _INVALID_HEADER_SYNTAX_RESPONSE)
+
+
+def _close_if_upgrade_not_realized(protocol: Any, action: str) -> None:
+    """扫描器按严格镜像判为升级、解析器却没有升级时 fail-closed。
+
+    理论上不应发生（镜像与 uvicorn `_should_upgrade` 同口径）；一旦发生，扫描器已
+    `stop()`、后续请求不会再被计数——这里直接关连接，绝不让停扫状态成为绕过路径。
+    独立成函数是为了变异测试：改成 no-op 等价于旧「凭 header 猜测停扫」的实现。
+    """
+    if action == _SCAN_UPGRADE and not getattr(protocol, "_upgraded", False):
+        _close_connection(protocol)
+
+
 if _HAS_HTTPTOOLS:
 
     class HeaderTimeoutHttpToolsProtocol(HttpToolsProtocol):
@@ -668,9 +798,10 @@ if _HAS_HTTPTOOLS:
             self._body_timeout_cycle: Any = None
             self._arena_cycles: list[Any] = []
             self._awaiting_headers = False
-            # item 161 R3：原始字节封顶 / chunked 早拒 / 报文体跳过统一交给
-            # 协议无关的 `_RequestHeadScanner`（解析器收到的是整条 read，不再切段）。
+            # item 161 R3/R4：有界块扫描器负责原始字节封顶 / chunked 早拒 / 报文体跳过 /
+            # 语法一致；升级只在头段严格镜像 uvicorn 判定时暂停（见 `_inspect_raw_head`）。
             self._scanner = _RequestHeadScanner()
+            self._scanner.set_allow_upgrade(self.ws_protocol_class is not None)
             self._arena_rejected = False
             self._upgraded = False
 
@@ -717,6 +848,7 @@ if _HAS_HTTPTOOLS:
                 return
             self._upgraded = True
             self._arena_rejected = True
+            self._scanner.stop()
             self._header_deadline.cancel()
             self._body_deadline.cancel()
             self._body_timeout_cycle = None
@@ -734,9 +866,13 @@ if _HAS_HTTPTOOLS:
             if action == _SCAN_CHUNKED:
                 _reject_chunked(self)
                 return
+            if action == _SCAN_INVALID:
+                _reject_invalid_headers(self)
+                return
             # 整条 read 一次喂解析器：解析器对任意切分无状态差异，逐 CRLF 切段只会
             # 放大 CPU（chunked/空行路径），精确边界由扫描器负责。
             super().data_received(data)
+            _close_if_upgrade_not_realized(self, action)
 
         def send_400_response(self, msg: str) -> None:
             if self._arena_rejected or self._upgraded:
@@ -850,9 +986,10 @@ class HeaderTimeoutH11Protocol(H11Protocol):
         self._body_deadline = _Deadline(self)
         self._body_timeout_cycle: Any = None
         self._awaiting_headers = False
-        # item 161 R3：与 httptools 共用同一个原始字节扫描器。h11 也拿到整条 read，
+        # item 161 R3/R4：与 httptools 共用同一个有界块扫描器。h11 也拿到整条 read，
         # 不再依赖 h11 私有的 `_receive_buffer` 长度差（h11 版本升级也不会悄悄失真）。
         self._scanner = _RequestHeadScanner()
+        self._scanner.set_allow_upgrade(self.ws_protocol_class is not None)
         self._arena_rejected = False
         self._upgraded = False
 
@@ -891,6 +1028,7 @@ class HeaderTimeoutH11Protocol(H11Protocol):
     def handle_websocket_upgrade(self, event: Any) -> None:
         self._upgraded = True
         self._arena_rejected = True
+        self._scanner.stop()
         self._header_deadline.cancel()
         self._body_deadline.cancel()
         self._body_timeout_cycle = None
@@ -908,7 +1046,11 @@ class HeaderTimeoutH11Protocol(H11Protocol):
         if action == _SCAN_CHUNKED:
             _reject_chunked(self)
             return
+        if action == _SCAN_INVALID:
+            _reject_invalid_headers(self)
+            return
         super().data_received(data)
+        _close_if_upgrade_not_realized(self, action)
 
     def handle_events(self) -> None:
         previous_scope = self.scope
@@ -1035,6 +1177,8 @@ __all__ = [
     "HEADERS_TOO_LARGE_STATUS",
     "HEADER_TIMEOUT_CODE",
     "HEADER_TIMEOUT_STATUS",
+    "INVALID_HEADER_SYNTAX_CODE",
+    "INVALID_HEADER_SYNTAX_STATUS",
     "MAX_LEADING_BLANK_BYTES",
     "MAX_LEADING_BLANK_LINES",
     "MAX_REQUEST_HEADER_BYTES",

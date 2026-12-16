@@ -44,6 +44,7 @@ SSE / 流式响应 / 长下载没有 body 读取阶段，不受影响。MCP 挂�
 """
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterator, Sequence
 from contextlib import AsyncExitStack
@@ -76,6 +77,9 @@ from app.shared.security.auth_dependency import (
 
 logger = logging.getLogger(__name__)
 
+#: `path` 的客户端可控长度上限（同 `request_body_limit._PATH_MAX_CHARS`）。
+_LOG_PATH_MAX_CHARS = 200
+
 
 def _should_flush_side_effects(status: int) -> bool:
     """请求是否被受理到值得记一次「凭证使用」：响应 2xx/3xx 才 flush。
@@ -103,12 +107,16 @@ async def _flush_side_effects_after_start(
     try:
         await flush_auth_side_effects(state)
     except Exception:
+        # `path` 是客户端可控的原始路径（`%0a` 会被 uvicorn 解码成真换行）：用
+        # `json.dumps` 转义控制字符并截断，避免伪造日志行（CWE-117，同
+        # `request_body_limit._log_rejection`）。`method` 同样转义。
+        path = str(path)[:_LOG_PATH_MAX_CHARS]
         logger.warning(
             "auth_side_effects.flush_failed trace_id=%s status=%s method=%s path=%s",
             trace_id,
             status,
-            method,
-            path,
+            json.dumps(str(method), ensure_ascii=True),
+            json.dumps(path, ensure_ascii=True),
             exc_info=True,
         )
 

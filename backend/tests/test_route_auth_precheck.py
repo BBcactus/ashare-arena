@@ -1798,3 +1798,86 @@ async def test_mutation_admin_inline_slide_updates_before_body(
     assert got_status == 422
     assert slides == ["inline"]
     assert events.index(("admin-verify", False)) < events.index("read")
+
+
+async def test_flush_runs_after_response_start_sent() -> None:
+    """P3：flush 顺序——`http.response.start` 先交给外层，之后才 flush 副作用。"""
+    from app.shared.security.auth_dependency import auth_dependency, run_auth_side_effect
+
+    order: list[str] = []
+
+    async def _dep(request: Request) -> None:
+        async def _effect() -> None:
+            order.append("flush")
+
+        await run_auth_side_effect(_effect)
+
+    dep = auth_dependency(_dep)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/order", dependencies=[Depends(dep)])
+    async def endpoint(body: _RequiredNameBody) -> dict[str, str]:
+        return {"name": body.name}
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    payload = b'{"name":"x"}'
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            order.append("send-start")
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/v1/mutant/order",
+        "raw_path": b"/api/v1/mutant/order",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"test"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(payload)).encode()),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("test", 80),
+        "state": {},
+    }
+    await middleware(scope, receive, send)
+    assert order == ["send-start", "flush"], order
+
+
+async def test_flush_failed_log_escapes_path_and_method(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """P3：flush 失败 warning 的 path/method 用 `json.dumps` 转义，防日志注入。"""
+    from app.core import route_auth_precheck as rap
+
+    async def boom(state: Any) -> None:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(rap, "flush_auth_side_effects", boom)
+    caplog.set_level(logging.WARNING, logger="app.core.route_auth_precheck")
+    await rap._flush_side_effects_after_start(
+        object(),
+        trace_id="t-order",
+        status=200,
+        method="GET\nFAKE-METHOD",
+        path="/x\nFAKE-LOG-LINE " + "p" * 300,
+    )
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert "auth_side_effects.flush_failed" in message
+    assert "GET\\nFAKE-METHOD" in message
+    assert "/x\\nFAKE-LOG-LINE" in message
+    assert "\nFAKE" not in message
+    # path 截断到 200 字符后再转义。
+    assert '"' + "/x" in message.split("path=", 1)[1]
+    assert len(message.split("path=", 1)[1]) < 260
