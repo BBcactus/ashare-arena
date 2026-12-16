@@ -764,6 +764,15 @@ class SceneMemorySnapshot:
 
 
 class SceneMemoryPort(Protocol):
-    """买入前读取 agent 的适用习惯/提醒（由 trading/infrastructure 适配）。"""
+    """选股/买入前读取 agent 适用习惯/提醒（由 trading/infrastructure 适配）。
 
-    async def load_buy_scene(self, agent_id: UUID) -> SceneMemorySnapshot: ...
+    `today` 由调用方业务时钟传入（不传才退回墙钟），保证固定时点回放/测试与下单同日同口径。
+    """
+
+    async def load_buy_scene(
+        self, agent_id: UUID, today: date | None = None
+    ) -> SceneMemorySnapshot: ...
+
+    async def load_screen_scene(
+        self, agent_id: UUID, today: date | None = None
+    ) -> SceneMemorySnapshot: ...

@@ -275,7 +275,7 @@ def evaluate_limit_up_history(
         else:
             gap = (
                 f"上市不足 {len(dates)} 个交易日"
-                f"（listed_date={listed_date.isoformat()}，窗口从 "
+                f"（上市日 {listed_date.isoformat()}，窗口从 "
                 f"{window_start.isoformat()} 起），只能确认上市后无命中"
             )
         return _result(STATUS_UNKNOWN, gap=gap)

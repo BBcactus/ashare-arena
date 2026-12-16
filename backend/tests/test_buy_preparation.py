@@ -51,8 +51,7 @@ class FakeSceneMemory:
         self.error = error
         self.calls: list = []
 
-    async def load_buy_scene(self, agent_id):
-        self.calls.append(agent_id)
+    def _snapshot(self):
         if self.error is not None:
             raise self.error
         return SceneMemorySnapshot(
@@ -61,6 +60,14 @@ class FakeSceneMemory:
             suggestions=tuple(self.suggestions),
             constraints=tuple(self.constraints),
         )
+
+    async def load_buy_scene(self, agent_id, today=None):
+        self.calls.append(agent_id)
+        return self._snapshot()
+
+    async def load_screen_scene(self, agent_id, today=None):
+        self.calls.append(agent_id)
+        return self._snapshot()
 
 
 def _habit(item_id: str = "d-habit", days: int = 60) -> SceneCheckHabit:

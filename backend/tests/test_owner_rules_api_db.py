@@ -9,9 +9,10 @@
 """
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator
-from datetime import date
+from datetime import date, time
 from typing import NamedTuple
 
 import pytest
@@ -22,6 +23,7 @@ from sqlalchemy import text
 from app.core.config import settings
 from app.shared.infra.db import session_scope
 from app.shared.kernel.jwt import encode_token
+from app.shared.kernel.time import combine_cn
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -347,11 +349,55 @@ async def _seed_limit_up_history() -> None:
                 ),
                 {"c": code, "d": day},
             )
+        # 每个交易日都有 15:05 后完成的全量 pools 采集凭据，zt 写入数覆盖当日 zt_pool 行数。
+        for day in trade_days:
+            zt_written = (
+                2
+                if day in (hit_a, hit_b)
+                else (1 if day in window else 0)
+            )
+            started = combine_cn(day, time(15, 5))
+            finished = combine_cn(day, time(15, 10))
+            await session.execute(
+                text(
+                    "INSERT INTO task_run (task_name, status, trigger, started_at, finished_at, duration_ms, result) "
+                    "VALUES ('pools', 'ok', 'schedule', :st, :fin, 1000, CAST(:res AS jsonb))"
+                ),
+                {
+                    "st": started,
+                    "fin": finished,
+                    "res": json.dumps(
+                        {
+                            "pools": {
+                                "fact": {
+                                    "trade_date": day.isoformat(),
+                                    "written": {"zt": zt_written, "zb": 1, "dt": 0},
+                                    "gaps": [],
+                                },
+                                "gap": None,
+                                "evidence": "test",
+                                "as_of": finished.isoformat(),
+                            }
+                        }
+                    ),
+                },
+            )
         await session.commit()
 
 
 async def _unseed_limit_up_history() -> None:
+    from app.analysis.application.limit_up_history_query import trading_days_before
+
+    all_days = trading_days_before(_AS_OF, 62)
+    seeded_days = [*all_days, _AS_OF]
     async with session_scope() as session:
+        await session.execute(
+            text(
+                "DELETE FROM task_run WHERE task_name = 'pools' "
+                "AND result -> 'pools' -> 'fact' ->> 'trade_date' = ANY(:days)"
+            ),
+            {"days": [d.isoformat() for d in seeded_days]},
+        )
         await session.execute(
             text("DELETE FROM zt_pool WHERE trade_date <= :d"),
             {"d": _AS_OF},
@@ -407,12 +453,17 @@ async def test_account_context_screen_applies_confirmed_rule_and_isolation(
         assert owner_resp.status_code == 200, owner_resp.text
         fact = owner_resp.json()["data"]["fact"]
         assert [item["code"] for item in fact["items"]] == ["609101"]
-        assert fact["account_context"] == {
+        context = fact["account_context"]
+        assert {
+            key: context[key]
+            for key in ("agent_id", "account_id", "constraints_applied", "rule_ids")
+        } == {
             "agent_id": str(fixture.agent_id),
             "account_id": str(fixture.account_id),
             "constraints_applied": 1,
             "rule_ids": [rule["id"]],
         }
+        assert context["account_name"]
         assert fact["items"][0]["limit_up_history"]["status"] == "hit"
         assert fact["items"][0]["account_constraints"][0]["passed"] is True
         summary = fact["account_constraints"]["constraints"][0]

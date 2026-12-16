@@ -8,8 +8,13 @@
 「`securities.status='active'` 且当日 `kline_daily` 无 bar」
 （`analysis/domain/screen_fields.py`）。这里只在**当日全市场日线与涨停池都有数据**
 时，才把「该股当日无任何记录」判为已知停牌；市场级采集失败/涨停池没采到记
-`missing`（unknown），不混成停牌。当日 `zt_pool` 一行都没有也按 unknown 处理：
-没有逐日采集标记时，分不清「真零涨停」和「采集失败」，不能拿 0 当结论。
+`missing`（unknown），不混成停牌。「当日完整无命中」还必须有一份可信的全量采集凭据：`task_run` 里当日
+`pools` 任务成功、且 `written.zt` 记录了一次完整写入（未落在 `gaps` 的 zt 失败
+列表里，完成时刻在当日 15:05 之后）。仅凭 `zt_pool` 里另一只票有记录不能证明
+全市场名单完整——部分采集失败时 `SyncPools` 仍返回 ok 且不写 `pools` 缺口行。
+没有凭据或写入数与库内行数对不上时一律 unknown（保守待核实），不拿 0 当结论。
+正面命中证据（`zt_pool` 有该股当日行）始终是 hit 的充分证据，不受其它日
+unknown 影响。
 已知局限：个股级采集失败且没有 `market_data_gap` 行时仍会被当作停牌
 （设计稿 §14 待核实项）。
 """
@@ -20,6 +25,7 @@ from collections.abc import Sequence
 from datetime import date
 
 from sqlalchemy import Date, column, func, or_, select, table
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import TableClause
 
@@ -27,6 +33,7 @@ from app.analysis.application.limit_up_history_query import LimitUpHistoryFacts
 from app.analysis.domain.limit_up_history import DayFact
 from app.shared.infra.columns import TEXT, TZ
 from app.shared.infra.db import session_scope
+from app.shared.kernel.time import ZT_POOL_READY, combine_cn, to_cn
 
 # -- 跨域只读投影（analysis → marketdata）：列名与对端表一致，不 import 对端 ORM -------
 _KLINE_DAILY = table(
@@ -56,6 +63,15 @@ _MARKET_DATA_GAP = table(
     column("data_point", TEXT),
     column("code", TEXT),
     column("resolved_at", TZ),
+)
+#: 跨域只读投影：`task_run` 归 system 域，只取 `pools` 结果的写入凭据。
+_TASK_RUN = table(
+    "task_run",
+    column("task_name", TEXT),
+    column("status", TEXT),
+    column("started_at", TZ),
+    column("finished_at", TZ),
+    column("result", JSONB),
 )
 
 
@@ -133,6 +149,10 @@ class SqlLimitUpHistoryMarket:
             else:
                 kline_gap_days.add(trade_date)
 
+        complete_written, partial_failure = await self._pool_coverage(
+            date_list, zt_counts
+        )
+
         # 当日「外围事实」是否齐：缺任何一层都不能对「没涨停」下结论。
         unavailable: dict[date, str] = {}
         for day in date_list:
@@ -142,6 +162,15 @@ class SqlLimitUpHistoryMarket:
                 unavailable[day] = "当日涨停池未采集（market_data_gap: pools）"
             elif zt_counts.get(day, 0) == 0:
                 unavailable[day] = "当日涨停池无任何记录，无法确认收盘封板"
+            elif day not in complete_written:
+                unavailable[day] = partial_failure.get(
+                    day,
+                    "当日缺少可信的涨停池全量采集凭据，无法确认收盘封板名单完整",
+                )
+            elif zt_counts[day] < complete_written[day]:
+                unavailable[day] = (
+                    "当日涨停池库内行数少于完整采集写入数，无法确认收盘封板名单完整"
+                )
 
         facts: dict[str, dict[date, DayFact]] = {}
         for code in code_list:
@@ -189,6 +218,87 @@ class SqlLimitUpHistoryMarket:
             facts[code] = rows
 
         return LimitUpHistoryFacts(facts=facts, listed_dates=listed_dates)
+
+
+    async def _pool_coverage(
+        self, dates: Sequence[date], zt_counts: dict[date, int]
+    ) -> tuple[dict[date, int], dict[date, str]]:
+        """从 `task_run`（task_name=pools, status=ok）提取逐日完整写入凭据。
+
+        返回 `(complete_written, partial_failure)`：
+        - `complete_written[day]`：一次在当日 15:05 之后完成、`written.zt > 0` 且
+          `gaps` 里没有 zt 失败的写入数量（多次完整成功取最大写入数，库内行数须
+          不少于它）；
+        - `partial_failure[day]`：有明确记录但 zt 未完成全量写入时的缺口说明。
+
+        这里只读已有采集结果，不改采集链路，也不新增回填。
+        """
+        date_set = set(dates)
+        iso_dates = [day.isoformat() for day in dates]
+        rows = (
+            await self._session.execute(
+                select(
+                    _TASK_RUN.c.started_at,
+                    _TASK_RUN.c.finished_at,
+                    _TASK_RUN.c.result,
+                )
+                .where(_TASK_RUN.c.task_name == "pools")
+                .where(_TASK_RUN.c.status == "ok")
+                .where(
+                    _TASK_RUN.c.result[("pools", "fact", "trade_date")].astext.in_(
+                        iso_dates
+                    )
+                )
+            )
+        ).all()
+
+        complete_written: dict[date, int] = {}
+        partial_failure: dict[date, str] = {}
+        for started_at, finished_at, result in rows:
+            payload = result.get("pools") if isinstance(result, dict) else None
+            fact = payload.get("fact") if isinstance(payload, dict) else None
+            if not isinstance(fact, dict):
+                continue
+            raw_day = fact.get("trade_date")
+            try:
+                day = date.fromisoformat(str(raw_day))
+            except (TypeError, ValueError):
+                continue
+            if day not in date_set:
+                continue
+            finished = finished_at or started_at
+            if finished is None or to_cn(finished) < combine_cn(day, ZT_POOL_READY):
+                # 盘中/未到涨停池定格时点写入的名单不能当收盘全量事实。
+                if day not in complete_written:
+                    partial_failure[day] = (
+                        "当日涨停池采集完成时刻早于 15:05，无法确认收盘封板名单完整"
+                    )
+                continue
+            written = fact.get("written")
+            written = written if isinstance(written, dict) else {}
+            gaps = fact.get("gaps")
+            gaps = gaps if isinstance(gaps, list) else []
+            zt_gap = any(
+                isinstance(gap, str) and gap.split(":", 1)[0].strip() == "zt"
+                for gap in gaps
+            )
+            zt_written = written.get("zt")
+            if (
+                not zt_gap
+                and isinstance(zt_written, int)
+                and not isinstance(zt_written, bool)
+                and zt_written > 0
+            ):
+                complete_written[day] = max(
+                    complete_written.get(day, 0), zt_written
+                )
+                partial_failure.pop(day, None)
+            elif day not in complete_written:
+                partial_failure[day] = (
+                    "当日涨停池采集不完整或失败（task_run 未记录 zt 全量写入），"
+                    "无法确认收盘封板名单完整"
+                )
+        return complete_written, partial_failure
 
     async def _pairs(
         self, target: TableClause, codes: list[str], dates: list[date]

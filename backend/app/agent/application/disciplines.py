@@ -482,6 +482,8 @@ def diagnose_disciplines(
         action = str(log.get("action") or "")
         detail = log.get("detail") or {}
         checked_at = log.get("created_at")
+        automatic = bool(detail.get("automatic"))
+        trigger = detail.get("trigger") or ("automatic" if automatic else "manual")
         if action == "memory.prepare_check":
             prep = detail.get("preparation") or {}
             code = detail.get("code")
@@ -489,16 +491,35 @@ def diagnose_disciplines(
                 recent_checks.setdefault(check["item_id"], []).append(
                     {
                         "checked_at": checked_at,
-                        "scene": "buy",
+                        "scene": detail.get("scene") or "buy",
                         "code": check.get("code") or code,
                         "status": check.get("status"),
                         "reason": check.get("reason"),
                         "gap": check.get("gap"),
                         "hit_dates": check.get("hit_dates") or [],
+                        "automatic": automatic,
+                        "trigger": trigger,
                     }
                 )
         elif action == "memory.scene_prepare":
             for check in detail.get("checks") or []:
+                results = check.get("results")
+                if results:
+                    for result in results:
+                        recent_checks.setdefault(check["item_id"], []).append(
+                            {
+                                "checked_at": checked_at,
+                                "scene": detail.get("scene"),
+                                "code": result.get("code"),
+                                "status": result.get("status"),
+                                "reason": result.get("reason"),
+                                "gap": result.get("gap") or check.get("gap"),
+                                "hit_dates": result.get("hit_dates") or [],
+                                "automatic": automatic,
+                                "trigger": trigger,
+                            }
+                        )
+                    continue
                 statuses = check.get("statuses") or {}
                 for code, status in statuses.items():
                     recent_checks.setdefault(check["item_id"], []).append(
@@ -510,6 +531,8 @@ def diagnose_disciplines(
                             "reason": None,
                             "gap": check.get("gap"),
                             "hit_dates": [],
+                            "automatic": automatic,
+                            "trigger": trigger,
                         }
                     )
     items: list[dict[str, Any]] = []
@@ -521,6 +544,7 @@ def diagnose_disciplines(
             {
                 "id": rule.get("id"),
                 "rule_type": rule.get("rule_type"),
+                "label": rule.get("label"),
                 "params": rule.get("params"),
                 "enabled": rule.get("enabled"),
                 "source": rule.get("source"),

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 
 import pytest
@@ -24,7 +24,8 @@ from app.marketdata.infrastructure.models import (
     ZtPool,
 )
 from app.shared.infra.db import session_scope
-from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.time import CN_TZ, combine_cn
+from app.system.infrastructure.models import TaskRunRow
 
 D1, D2, D3, D4, D5, D6, D7 = (
     date(2099, 1, 5),
@@ -38,7 +39,16 @@ D1, D2, D3, D4, D5, D6, D7 = (
 DATES = (D1, D2, D3, D4, D5, D6, D7)
 #: 只在「当日 zt_pool 一行都没有」用例里请求，避免影响其它用例的窗口。
 D8 = date(2099, 1, 15)
-CLEAN_DATES = (*DATES, D8)
+#: 覆盖凭据边界：仅他票记录 / 明确部分失败 / 完整且其他池失败 / 行数不符 / 正证据 / 盘中完成。
+D9, D10, D11, D12, D13, D14 = (
+    date(2099, 1, 16),
+    date(2099, 1, 19),
+    date(2099, 1, 20),
+    date(2099, 1, 21),
+    date(2099, 1, 22),
+    date(2099, 1, 23),
+)
+CLEAN_DATES = (*DATES, D8, D9, D10, D11, D12, D13, D14)
 A = "600981"  # 封板 / 触板 / 停牌 / 个股缺口
 B = "600982"  # 正常有 bar 的对照票
 N = "600983"  # 窗口中途上市
@@ -60,6 +70,41 @@ def _bar(code: str, day: date) -> KlineDaily:
         volume=1_000_000,
         amount=Decimal(10_000_000),
         change_pct=Decimal("0.01"),
+    )
+
+
+def _pool_run(
+    day: date,
+    *,
+    zt_written: int | None = 1,
+    gaps: list[str] | None = None,
+    finished_at: datetime | None = None,
+) -> TaskRunRow:
+    """合成一条 `pools` 全量采集的 task_run 凭据。"""
+    started = combine_cn(day, time(15, 5))
+    finished = finished_at or combine_cn(day, time(15, 10))
+    written: dict[str, int] = {"zb": 1, "dt": 0}
+    if zt_written is not None:
+        written["zt"] = zt_written
+    return TaskRunRow(
+        task_name="pools",
+        status="ok",
+        trigger="schedule",
+        started_at=started,
+        finished_at=finished,
+        duration_ms=1000,
+        result={
+            "pools": {
+                "fact": {
+                    "trade_date": day.isoformat(),
+                    "written": written,
+                    "gaps": gaps if gaps is not None else [],
+                },
+                "gap": None,
+                "evidence": "test",
+                "as_of": finished.isoformat(),
+            }
+        },
     )
 
 
@@ -137,6 +182,12 @@ async def _seed(session) -> None:
             _gap(D7, "pools", code=Z),
             # 已解决的旧缺口不能继续把当天判成缺失（D3 的 A 应是已知停牌）。
             _gap(D3, "kline", code=A, resolved=True),
+            # 完整采集凭据：D1/D2/D3/D6/D7 的 zt 池均有一次 15:05 之后的完整写入。
+            _pool_run(D1, zt_written=1),
+            _pool_run(D2, zt_written=1),
+            _pool_run(D3, zt_written=1),
+            _pool_run(D6, zt_written=1),
+            _pool_run(D7, zt_written=1),
         ]
     )
 
@@ -153,6 +204,13 @@ async def _cleanup(session) -> None:
         delete(MarketDataGap).where(
             MarketDataGap.trade_date.in_(CLEAN_DATES),
             MarketDataGap.code.in_((*codes, "")),
+        )
+    )
+    await session.execute(
+        delete(TaskRunRow).where(
+            TaskRunRow.task_name == "pools",
+            TaskRunRow.started_at >= datetime(2099, 1, 1, tzinfo=CN_TZ),
+            TaskRunRow.started_at < datetime(2099, 2, 1, tzinfo=CN_TZ),
         )
     )
     await session.execute(delete(Security).where(Security.code.in_(codes)))
@@ -255,6 +313,95 @@ async def test_empty_zt_pool_day_is_unknown_even_with_bar_or_touch(
     assert "涨停池无任何记录" in (a8.gap or "")
     assert b8.missing is True
     assert b8.touched is False
+
+
+async def test_complete_no_hit_needs_full_write_proof_not_other_rows(
+    seeded: None,
+) -> None:
+    """仅有另一只票的 zt_pool 记录、没有可信全量凭据 → unknown（不是无命中）。"""
+    async with session_scope() as session:
+        session.add_all(
+            [
+                _bar(A, D9),
+                _bar(B, D9),
+                ZtPool(code=L, trade_date=D9, limit_days=1),
+            ]
+        )
+    async with session_scope() as session:
+        loaded = await SqlLimitUpHistoryMarket(session).load(
+            (A, B), (*DATES, D9)
+        )
+    for code in (A, B):
+        fact = loaded.facts[code][D9]
+        assert fact.missing is True
+        assert fact.suspended is False
+        assert fact.has_bar is False
+        assert "缺少可信的涨停池全量采集凭据" in (fact.gap or "")
+
+
+async def test_partial_failure_and_incomplete_proof_stay_unknown(
+    seeded: None,
+) -> None:
+    """明确截断/失败、行数不符、早于 15:05 的完成都不能当完整；正证据仍 hit。"""
+    before_ready = combine_cn(D14, time(15, 4))
+    async with session_scope() as session:
+        session.add_all(
+            [
+                _bar(A, D10),
+                _bar(B, D10),
+                _bar(A, D11),
+                _bar(B, D11),
+                _bar(A, D12),
+                _bar(B, D12),
+                _bar(A, D13),
+                _bar(B, D13),
+                _bar(A, D14),
+                _bar(B, D14),
+                ZtPool(code=L, trade_date=D10, limit_days=1),
+                ZtPool(code=L, trade_date=D11, limit_days=1),
+                ZtPool(code=L, trade_date=D12, limit_days=1),
+                # D13: A 本身封板，是正证据；没有 task_run 凭据也不能被推翻。
+                ZtPool(code=A, trade_date=D13, limit_days=1),
+                ZtPool(code=L, trade_date=D14, limit_days=1),
+                # 明确部分失败：只写了 zb，zt 在 gaps 里。
+                _pool_run(
+                    D10,
+                    zt_written=None,
+                    gaps=["zt: 空池（非交易日或数据未就绪）"],
+                ),
+                # zt 完整，zb 失败不影响涨停池完整性。
+                _pool_run(D11, zt_written=1, gaps=["zb: 上游超时"]),
+                # 任务记录写入 2 行，但库里只有 1 行（行数对不上）。
+                _pool_run(D12, zt_written=2),
+                # 完成时刻早于 15:05：不能当收盘全量。
+                _pool_run(D14, zt_written=1, finished_at=before_ready),
+            ]
+        )
+    async with session_scope() as session:
+        loaded = await SqlLimitUpHistoryMarket(session).load(
+            (A, B), (*DATES, D9, D10, D11, D12, D13, D14)
+        )
+    a, b = loaded.facts[A], loaded.facts[B]
+
+    assert a[D10].missing is True
+    assert "不完整或失败" in (a[D10].gap or "")
+    assert b[D10].missing is True
+
+    # 完整采集凭据 + 其他池失败：有 bar 的票可判「当日无封板」（非 missing、非停牌）。
+    assert a[D11].missing is False
+    assert a[D11].has_bar is True
+    assert a[D11].suspended is False
+    assert b[D11].has_bar is True
+
+    assert a[D12].missing is True
+    assert "少于完整采集写入数" in (a[D12].gap or "")
+
+    assert a[D13].sealed is True
+    assert b[D13].missing is True
+    assert "缺少可信" in (b[D13].gap or "")
+
+    assert a[D14].missing is True
+    assert "早于 15:05" in (a[D14].gap or "")
 
 
 async def test_empty_request_does_not_touch_db() -> None:

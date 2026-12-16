@@ -6,12 +6,14 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.agent.domain.discipline import SCENE_SCREEN
 from app.analysis.application.screen_query import ScreenQuery
 from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHistoryMarket
 from app.analysis.infrastructure.screen_repository import SqlScreenMarket
@@ -20,7 +22,12 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.query import reject_unknown_query_params
+from app.shared.kernel.time import now_cn
 from app.trading.application import rules as rules_uc
+from app.trading.application.preparation import (
+    run_screen_preparation_checks,
+    scene_audit_detail,
+)
 from app.trading.domain.trade_rule import TradeRule
 
 router = APIRouter(
@@ -134,7 +141,23 @@ async def screen_query_for_account(
             limit_up_history=SqlLimitUpHistoryMarket(repo.session),
             constraints=constraints,
         ).execute(body.query)
-        return api_ok(_with_account_context(result.to_dict(), identity.agent.id, body.account_id, constraints))
+        account = await repo.get_account(body.account_id)
+        payload = _with_account_context(
+            result.to_dict(),
+            identity.agent.id,
+            body.account_id,
+            constraints,
+            account_name=account.name if account else "",
+        )
+        payload = await _attach_screen_scene_memory(
+            repo,
+            payload,
+            agent_id=identity.agent.id,
+            scene_memory=container.scene_memory,
+            actor_type="agent",
+            actor_id=str(identity.agent.id),
+        )
+        return api_ok(payload)
 
 
 @router.post("/analysis/screen/account/explain")
@@ -152,16 +175,100 @@ async def screen_explain_for_account(
             limit_up_history=SqlLimitUpHistoryMarket(repo.session),
             constraints=constraints,
         ).explain(body.query)
-        return api_ok(_with_account_context(result.to_dict(), identity.agent.id, body.account_id, constraints))
+        account = await repo.get_account(body.account_id)
+        payload = _with_account_context(
+            result.to_dict(),
+            identity.agent.id,
+            body.account_id,
+            constraints,
+            account_name=account.name if account else "",
+        )
+        payload = await _attach_screen_scene_memory(
+            repo,
+            payload,
+            agent_id=identity.agent.id,
+            scene_memory=container.scene_memory,
+            actor_type="agent",
+            actor_id=str(identity.agent.id),
+        )
+        return api_ok(payload)
+
+
+async def _attach_screen_scene_memory(
+    repo: Any,
+    payload: dict[str, Any],
+    *,
+    agent_id: UUID,
+    scene_memory: Any,
+    actor_type: str,
+    actor_id: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """选股命中后自动带出适用提醒并批量执行检查习惯，结果随响应返回并落审计。
+
+    与手动 `memory_scene` 共用同一套场景直取与评估器；不依赖向量/会话历史。
+    习惯只是提示，不改变入选；硬约束仍由 `account_constraints` 规则闸门执行。
+    """
+    fact = dict(payload.get("fact") or {})
+    raw_day = fact.get("trade_date")
+    if isinstance(raw_day, date):
+        day = raw_day
+    elif raw_day:
+        day = date.fromisoformat(str(raw_day)[:10])
+    else:
+        day = now_cn().date()
+    codes = [
+        str(item.get("code"))
+        for item in fact.get("items") or []
+        if str(item.get("code") or "").strip()
+    ]
+    current = now or now_cn()
+    prep = await run_screen_preparation_checks(
+        scene_memory,
+        agent_id=agent_id,
+        codes=codes,
+        today=day,
+        now=current,
+        limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+    )
+    if prep is None:
+        return payload
+    if any(
+        prep.get(key)
+        for key in ("checks", "reminders", "suggestions", "constraints", "error")
+    ):
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type=actor_type,
+                actor_id=actor_id,
+                action="memory.scene_prepare",
+                subject_type="agent_scene",
+                subject_id=SCENE_SCREEN,
+                result="success",
+                detail=scene_audit_detail(
+                    prep, agent_id=agent_id, scene=SCENE_SCREEN, automatic=True
+                ),
+            ),
+        )
+        await repo.commit()
+    fact["scene_memory"] = prep
+    return {**payload, "fact": fact}
 
 
 def _with_account_context(
-    payload: dict[str, Any], agent_id: UUID, account_id: UUID, constraints: list[Any]
+    payload: dict[str, Any],
+    agent_id: UUID,
+    account_id: UUID,
+    constraints: list[Any],
+    *,
+    account_name: str = "",
 ) -> dict[str, Any]:
     fact = dict(payload.get("fact") or {})
     fact["account_context"] = {
         "agent_id": str(agent_id),
         "account_id": str(account_id),
+        "account_name": account_name,
         "constraints_applied": len(constraints),
         "rule_ids": [item.rule_id for item in constraints],
     }

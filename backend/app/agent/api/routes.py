@@ -1549,6 +1549,16 @@ async def prepare_scene_memory(
                 "statuses": {
                     r["code"]: r.get("status") for r in check.get("results", [])
                 },
+                "results": [
+                    {
+                        "code": r.get("code"),
+                        "status": r.get("status"),
+                        "reason": r.get("reason"),
+                        "gap": r.get("gap"),
+                        "hit_dates": r.get("hit_dates") or [],
+                    }
+                    for r in check.get("results", [])
+                ],
                 "gap": check.get("gap"),
             }
             for check in fact.get("checks", [])
@@ -1565,6 +1575,8 @@ async def prepare_scene_memory(
                 detail={
                     "agent_id": str(agent_id),
                     "scene": body.scene,
+                    "automatic": False,
+                    "trigger": "manual",
                     "codes": list(body.codes),
                     "item_ids": [it["id"] for it in fact.get("items", [])],
                     "checks": summary,

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from uuid import uuid4
 
@@ -27,7 +27,8 @@ from app.analysis.application.screen_query import ScreenQuery
 from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHistoryMarket
 from app.marketdata.infrastructure.models import KlineDaily, Security, ZtPool
 from app.shared.infra.db import session_scope
-from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.time import CN_TZ, combine_cn
+from app.system.infrastructure.models import TaskRunRow
 from tests.test_screen_query import FakeMarket, _row
 
 AS_OF = date(2026, 11, 24)
@@ -71,6 +72,32 @@ async def _seed() -> None:
                 session.add(ZtPool(code=FILLER, trade_date=day, limit_days=1))
         # 窗口最左端（第 60 个已结束交易日）A 收盘封板。
         session.add(ZtPool(code=A, trade_date=WINDOW[0], limit_days=1))
+        # 每个窗口交易日都有 15:05 后完成的全量涨停池采集凭据（zb/dt 也完整写入）。
+        for day in WINDOW:
+            started = combine_cn(day, time(15, 5))
+            finished = combine_cn(day, time(15, 10))
+            session.add(
+                TaskRunRow(
+                    task_name="pools",
+                    status="ok",
+                    trigger="schedule",
+                    started_at=started,
+                    finished_at=finished,
+                    duration_ms=1000,
+                    result={
+                        "pools": {
+                            "fact": {
+                                "trade_date": day.isoformat(),
+                                "written": {"zt": 1, "zb": 0, "dt": 0},
+                                "gaps": [],
+                            },
+                            "gap": None,
+                            "evidence": "test",
+                            "as_of": finished.isoformat(),
+                        }
+                    },
+                )
+            )
 
 
 async def _cleanup() -> None:
@@ -80,6 +107,13 @@ async def _cleanup() -> None:
                 delete(model).where(model.code.in_(CODES), model.trade_date.in_(WINDOW))
             )
         await session.execute(delete(Security).where(Security.code.in_(CODES)))
+        await session.execute(
+            text(
+                "DELETE FROM task_run WHERE task_name = 'pools' "
+                "AND result -> 'pools' -> 'fact' ->> 'trade_date' = ANY(:days)"
+            ),
+            {"days": [d.isoformat() for d in WINDOW]},
+        )
 
 
 @pytest.fixture

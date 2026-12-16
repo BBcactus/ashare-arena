@@ -37,6 +37,7 @@ from app.agent.application.workspace import (
     DeleteOwnerAgenda,
     WriteNote,
 )
+from app.agent.domain.discipline import SCENE_SCREEN
 from app.agent.domain.models import AgendaStatus
 from app.agent.domain.tool_capabilities import tool_item
 from app.agent.infrastructure.feed_repository import (
@@ -127,8 +128,12 @@ from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.query import reject_unknown_query_params
-from app.shared.kernel.time import now_utc, to_beijing_iso
+from app.shared.kernel.time import now_cn, now_utc, to_beijing_iso
 from app.trading.application import rules as rules_uc
+from app.trading.application.preparation import (
+    run_screen_preparation_checks,
+    scene_audit_detail,
+)
 from app.trading.infrastructure.sql_repository import trading_repo_scope
 
 router = APIRouter(
@@ -483,7 +488,12 @@ async def my_agent_tools(user: UserDep, agent_id: UUID):
 
 
 async def _owner_account_screen(
-    *, user: UserDep, agent_id: UUID, body: OwnerAccountScreenBody, explain: bool
+    *,
+    user: UserDep,
+    agent_id: UUID,
+    body: OwnerAccountScreenBody,
+    explain: bool,
+    request: Request,
 ):
     owned = await _require_owned_agent(user, agent_id)
     async with trading_repo_scope() as repo:
@@ -498,25 +508,80 @@ async def _owner_account_screen(
         result = await (screen.explain(body.query) if explain else screen.execute(body.query))
         payload = result.to_dict()
         fact = dict(payload.get("fact") or {})
+        account = await repo.get_account(body.account_id)
         fact["account_context"] = {
             "agent_id": str(owned),
             "account_id": str(body.account_id),
+            "account_name": account.name if account else "",
             "constraints_applied": len(constraints),
             "rule_ids": [item.rule_id for item in constraints],
         }
-        return api_ok({**payload, "fact": fact})
+        payload = {**payload, "fact": fact}
+        trading = getattr(request.app.state, "trading", None)
+        scene_memory = getattr(trading, "scene_memory", None)
+        if scene_memory is not None:
+            raw_day = fact.get("trade_date")
+            if isinstance(raw_day, date):
+                day = raw_day
+            elif raw_day:
+                day = date.fromisoformat(str(raw_day)[:10])
+            else:
+                day = now_cn().date()
+            codes = [
+                str(item.get("code"))
+                for item in fact.get("items") or []
+                if str(item.get("code") or "").strip()
+            ]
+            prep = await run_screen_preparation_checks(
+                scene_memory,
+                agent_id=owned,
+                codes=codes,
+                today=day,
+                now=now_cn(),
+                limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+            )
+            if prep is not None:
+                if any(
+                    prep.get(key)
+                    for key in ("checks", "reminders", "suggestions", "constraints", "error")
+                ):
+                    await audit_record(
+                        repo.session,
+                        AuditRecord(
+                            actor_type="owner",
+                            actor_id=str(user.user.id),
+                            action="memory.scene_prepare",
+                            subject_type="agent_scene",
+                            subject_id=SCENE_SCREEN,
+                            result="success",
+                            detail=scene_audit_detail(
+                                prep, agent_id=owned, scene=SCENE_SCREEN, automatic=True
+                            ),
+                        ),
+                    )
+                    await repo.commit()
+                fact["scene_memory"] = prep
+        return api_ok(payload)
 
 
 @router.post("/my/agents/{agent_id}/screen/query")
-async def my_agent_screen_query(user: UserDep, agent_id: UUID, body: OwnerAccountScreenBody):
+async def my_agent_screen_query(
+    user: UserDep, agent_id: UUID, body: OwnerAccountScreenBody, request: Request
+):
     """owner 端选股：自动应用作用到所选绑定账户的已启用买入必要条件（排序分页前过滤）。"""
-    return await _owner_account_screen(user=user, agent_id=agent_id, body=body, explain=False)
+    return await _owner_account_screen(
+        user=user, agent_id=agent_id, body=body, explain=False, request=request
+    )
 
 
 @router.post("/my/agents/{agent_id}/screen/explain")
-async def my_agent_screen_explain(user: UserDep, agent_id: UUID, body: OwnerAccountScreenBody):
+async def my_agent_screen_explain(
+    user: UserDep, agent_id: UUID, body: OwnerAccountScreenBody, request: Request
+):
     """owner 端选股解释：展示必要条件的命中/不符合/待核实原因与排除诊断。"""
-    return await _owner_account_screen(user=user, agent_id=agent_id, body=body, explain=True)
+    return await _owner_account_screen(
+        user=user, agent_id=agent_id, body=body, explain=True, request=request
+    )
 
 
 @router.get("/my/agents/{agent_id}/rules")

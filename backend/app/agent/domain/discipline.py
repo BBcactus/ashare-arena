@@ -56,6 +56,7 @@ SCENE_SCREEN = "screen"
 SCENE_BUY = "buy"
 SCENE_REVIEW = "review"
 DISCIPLINE_SCENES = (SCENE_SCREEN, SCENE_BUY, SCENE_REVIEW)
+SCENE_LABELS = {SCENE_SCREEN: "选股", SCENE_BUY: "买入", SCENE_REVIEW: "复盘"}
 
 CHECK_LIMIT_UP_SEAL_WITHIN = "limit_up_seal_within"
 SUPPORTED_CHECKS = (CHECK_LIMIT_UP_SEAL_WITHIN,)
@@ -192,7 +193,7 @@ class DisciplineItem:
     def to_payload(self) -> dict[str, Any]:
         payload = self.to_json()
         payload["kind_label"] = KIND_LABELS[self.kind]
-        payload["scene_labels"] = list(self.scenes)
+        payload["scene_labels"] = [SCENE_LABELS[scene] for scene in self.scenes]
         return payload
 
 
@@ -307,7 +308,7 @@ def render_discipline_file(item: DisciplineItem) -> str:
     lines = [
         "---",
         f"title: {item.title}",
-        f"description: {KIND_LABELS[item.kind]} · {', '.join(item.scenes)}",
+        f"description: {KIND_LABELS[item.kind]} · {'、'.join(SCENE_LABELS[scene] for scene in item.scenes)}",
         f"status: {status}",
         f"updated: {updated_day}",
         f"tags: [discipline, {item.kind}]",

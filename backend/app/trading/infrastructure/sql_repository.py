@@ -1956,6 +1956,7 @@ class SqlTradingRepository:
         row = await self.session.get(TradeRuleRow, rule.id)
         if row is None:
             raise NotFound(f"规则 {rule.id} 不存在", code="rule.not_found")
+        row.params = dict(rule.params)
         row.enabled = rule.enabled
         row.note = rule.note
         await self.session.flush()

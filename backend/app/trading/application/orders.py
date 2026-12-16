@@ -1024,6 +1024,8 @@ async def place_order(
                     subject_id=code,
                     detail={
                         "scene": "buy",
+                        "automatic": True,
+                        "trigger": "buy",
                         "account_id": str(account.id),
                         "agent_id": str(cmd.agent_id) if cmd.agent_id else None,
                         "code": code,
@@ -1689,6 +1691,8 @@ async def replace_order(
                     subject_id=code,
                     detail={
                         "scene": "buy",
+                        "automatic": True,
+                        "trigger": "buy",
                         "account_id": str(account.id),
                         "agent_id": str(order.agent_id) if order.agent_id else None,
                         "code": code,
