@@ -287,8 +287,10 @@ async def test_rest_memory_search_scopes_to_credential_and_parses_repeated_tags(
     captured: dict = {}
 
     class FakeSearch:
-        def __init__(self, repo) -> None:
+        def __init__(self, repo, *, digests=None, owner_user_id=None) -> None:
             self.repo = repo
+            self.digests = digests
+            self.owner_user_id = owner_user_id
 
         async def execute(
             self, agent_id, *, q, tags=(), status=None, limit=20, source="topic", path_prefix=None
@@ -312,7 +314,7 @@ async def test_rest_memory_search_scopes_to_credential_and_parses_repeated_tags(
     monkeypatch.setattr(agent_routes, "SqlAgentRepository", lambda session: object())
     monkeypatch.setattr(agent_routes, "SearchMemoryFiles", FakeSearch)
     app.dependency_overrides[require_agent] = lambda: SimpleNamespace(
-        agent=SimpleNamespace(id=AGENT_ID)
+        agent=SimpleNamespace(id=AGENT_ID, owner_user_id=agent_uuid(1))
     )
     try:
         async with httpx.AsyncClient(

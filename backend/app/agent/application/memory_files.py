@@ -66,7 +66,7 @@ async def visible_memory_files(
             continue
         line = digest_line_of(file.content)
         if line is None:
-            picked.append(file)
+            # 服务端生成的摘要一定有 line；缺失说明文件被外部改坏，按不可见处理（不猜权限）。
             continue
         if line.startswith("room:"):
             try:

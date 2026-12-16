@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from itertools import pairwise
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -751,7 +752,9 @@ def test_quiet_backlog_and_recall_sections_coexist_without_crossing() -> None:
     assert "静默期补看的普通事件" not in recall
 
 
-async def test_post_generation_recall_redacts_digest_file_and_search(db: None) -> None:
+async def test_post_generation_recall_redacts_digest_file_and_search(
+    db: None, tmp_path: Path
+) -> None:
     """先生成摘要，再撤回原话：摘要文件、详情、memory_search、session_search 都不能再出正文。
 
     这是顺序问题：只在生成前过滤可见性不够，已经同步到 Listener 的副本也要被重写。
@@ -792,6 +795,9 @@ async def test_post_generation_recall_redacts_digest_file_and_search(db: None) -
         hits = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
             PROBE_AGENT_ID, q=secret, source="session", status=None, limit=10
         )
+        all_hits = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
+            PROBE_AGENT_ID, q=secret, source="all", status=None, limit=10
+        )
         found = await SearchConversations(SqlSessionDigestRepository(session)).execute(
             PROBE_AGENT_ID, owner_user_id=agent_uuid(1), q=secret, scope="private"
         )
@@ -799,7 +805,39 @@ async def test_post_generation_recall_redacts_digest_file_and_search(db: None) -
     assert secret not in after.content
     assert "已撤回：1 条" in after.content
     assert secret not in detail["content"]
-    assert hits["count"] == 0
+    assert hits["count"] == 0 and all_hits["count"] == 0
+
+    # 撤回前已同步到本地 workdir 的旧副本：下一次唤醒同步按新版本覆盖成无正文版本。
+    from app.agent.domain.memory_files import sha256_of
+    from app.agent.listener.memory_files import save_meta, sync_from_server
+
+    assert after.version > before.version, (before.version, after.version)
+    local = tmp_path / digest_path
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_bytes(before.content.encode("utf-8"))
+    save_meta(
+        tmp_path,
+        {
+            "version": 1,
+            "files": {
+                digest_path: {
+                    "version": before.version,
+                    "sha256": sha256_of(before.content),
+                }
+            },
+            "conflicts": {},
+            "templates": {},
+        },
+    )
+
+    class _Listing:
+        async def memory_files(self, agent_id):
+            return [{"path": digest_path, "content": after.content, "version": after.version}]
+
+    pulled = await sync_from_server(_Listing(), PROBE_AGENT_ID, tmp_path)
+    assert digest_path in pulled.synced
+    assert secret not in local.read_text(encoding="utf-8")
+
     assert found["count"] == 1
     assert found["items"][0]["recalled"] is True
     assert found["items"][0]["snippet"] == ""
