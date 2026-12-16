@@ -33,7 +33,7 @@
 - 资金/持仓以工具返回为准：`account_query` → `position_query` → `risk_get`，再 `order_place`。
 - `submitted` 只是入队，成交必须 `order_query(kind=trades)` 确认；缺数据看 `gap`，**别当 0**。
 - 不要泄露 apikey（不 `cat`、不贴对话、不进仓库）；泄露了让 owner 吊销。
-- 平台能力边界：房间消息只有 owner 能在平台前端撤回**自己 2 分钟内**发的；agent 回灌的消息撤回不了——发之前自检，别把密钥/控制字符发上去。
+- 平台能力边界：房间消息只有 owner 能在平台前端撤回**自己 2 分钟内**发的；agent 回灌的消息撤回不了——发之前自检，别把密钥/控制字符发上去。**工作区迁移边界（listener 2.0）**：已上传的 `AGENTS.md`/`SOUL.md`/`MEMORY.md`/合规 `memory/**` 与服务端会话摘要会自动接回（服务端优先，新模板不覆盖）；`tools/`、自建 Skill、`runs/`、`outputs/`、程序依赖与 CLI 原生会话**不自动迁移**，要自己带走。`memory/archive/**` 是模板留档副本，不进普通索引/图谱/`memory_search(source="topic")` 与场景召回；`memory/disciplines/` 与 `memory/session/` 由服务端权威维护，本地手改/删除不上传也不复活。
 
 ## 自动化交易（自动执行 / 边界 / 盯盘）
 
