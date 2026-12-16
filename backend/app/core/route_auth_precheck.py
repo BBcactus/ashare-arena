@@ -259,9 +259,12 @@ class RouteAuthPrecheckMiddleware:
             await self.app(scope, receive, send)
             return
         entry, child_scope = matched
-        with auth_result_cache():
+        with auth_result_cache() as state:
             rejection = await self._precheck(scope, entry, child_scope)
             if rejection is not None:
                 await rejection(scope, receive, send)
                 return
+            # 预检通过：读取 body、真实依赖求解时执行预检登记的鉴权副作用
+            # （apikey touch / 管理员会话滑动，见 item 158 P2-B）。
+            state.deferring = False
             await self.app(scope, receive, send)

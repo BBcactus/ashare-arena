@@ -207,7 +207,7 @@ async def test_export_requires_export_permission(monkeypatch: pytest.MonkeyPatch
         def __init__(self, repo) -> None:
             self.repo = repo
 
-        async def execute(self, token, *, policy=None) -> AdminPrincipal:
+        async def execute(self, token, *, policy=None, slide=None) -> AdminPrincipal:
             user = AdminUser(
                 id="u-1",
                 username="analyst",

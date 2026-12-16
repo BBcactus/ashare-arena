@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Annotated
+from datetime import datetime
+from typing import Annotated, Any
 
 from fastapi import Depends, Request
 
@@ -16,10 +17,49 @@ from app.identity.domain.admin import AdminPrincipal
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Forbidden, Unauthorized
-from app.shared.security.auth_dependency import auth_dependency
+from app.shared.security.auth_dependency import (
+    auth_dependency,
+    auth_side_effects_managed,
+    run_auth_side_effect,
+)
 
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 CSRF_HEADER = "x-admin-request"
+
+
+async def _persist_admin_session_slide(
+    session_id: str, idle_expires_at: datetime
+) -> None:
+    """开独立小事务写会话滑动续期（延后执行时预检的会话早已关闭）。"""
+    async with session_scope() as session:
+        repo = SqlAdminRepository(session)
+        await repo.touch_session(session_id, idle_expires_at)
+        await repo.commit()
+
+
+async def slide_admin_session(session_id: str, idle_expires_at: datetime) -> None:
+    """管理员会话滑动续期：预检阶段只登记，body 校验通过、真实依赖求解时才写
+    （item 158 P2-B：凭证有效但 body 畸形的请求不该提前延长会话寿命）。"""
+    await run_auth_side_effect(
+        lambda: _persist_admin_session_slide(session_id, idle_expires_at)
+    )
+
+
+def admin_session_slide_callback() -> (
+    Callable[[str, datetime], Awaitable[None]] | None
+):
+    """`AuthenticateAdminSession(slide=...)` 用：预检缓存管理时延后，否则同事务写。"""
+    return slide_admin_session if auth_side_effects_managed() else None
+
+
+def admin_session_auth_kwargs() -> dict[str, Any]:
+    """`AuthenticateAdminSession.execute` 的额外关键字参数。
+
+    只有预检缓存启用时才传 `slide`：没有缓存（GET/直调依赖/测试里的假实现）时
+    完全不传，保持调用形状与改造前一致。
+    """
+    slide = admin_session_slide_callback()
+    return {"slide": slide} if slide is not None else {}
 
 
 def admin_auth_policy() -> AdminAuthPolicy:
@@ -53,7 +93,9 @@ def require_admin(
             raise Unauthorized("未登录管理后台")
         async with session_scope() as session:
             principal = await AuthenticateAdminSession(SqlAdminRepository(session)).execute(
-                token, policy=admin_auth_policy()
+                token,
+                policy=admin_auth_policy(),
+                **admin_session_auth_kwargs(),
             )
         if principal is None:
             raise Unauthorized("管理后台会话已过期，请重新登录")

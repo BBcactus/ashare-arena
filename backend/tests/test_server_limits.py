@@ -1268,3 +1268,263 @@ async def test_request_header_size_cap(
                 await writer.wait_closed()
             except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
                 pass
+
+
+# ---------------------------------------------------------------- P2-A：请求头原始字节（item 158）
+
+#: 未完成 header 行（无 CRLF）：httptools 的 on_header 直到整行到达才回调，旧逻辑
+#: 在解析器内部静默缓冲；h11 由内置 16KiB 不完整事件上限先拒。
+_INCOMPLETE_HEADER = (
+    b"GET /ok HTTP/1.1\r\nHost: localhost\r\nX-Big: "
+    + b"a" * (MAX_REQUEST_HEADER_BYTES + 1024)
+)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_incomplete_header_line_is_capped_before_parsing(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """未完成的长 header 行（没有 CRLF）也受 16KiB 封顶（P2-A）。
+
+    修复前 httptools 一个字节都不计：解析器静默缓冲到读头超时；h11 早按不完整事件
+    回 400。修复后 httptools 在本次 read 收完即回 431 并关连接。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(_INCOMPLETE_HEADER)
+            await writer.drain()
+            status, headers, body = await _read_response(reader, timeout=2.0)
+            assert status in (HEADERS_TOO_LARGE_STATUS, 400), (status, body[:200])
+            if protocol is not HeaderTimeoutH11Protocol:
+                assert status == HEADERS_TOO_LARGE_STATUS == 431
+                assert _code(body) == HEADERS_TOO_LARGE_CODE
+            assert headers.get("connection", "").lower() == "close"
+            await _assert_eof(reader)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+
+async def test_mutation_raw_header_accounting_off_buffers_incomplete_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：关掉原始字节累计（回到修复前口径）→ 未完成 header 行不再被拒（超时）。"""
+    assert HeaderTimeoutHttpToolsProtocol is not None
+    monkeypatch.setattr(
+        HeaderTimeoutHttpToolsProtocol,
+        "_account_raw_header_bytes",
+        lambda self, data, *, was_open: None,
+    )
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    async with _run_uvicorn(_make_test_app()) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(_INCOMPLETE_HEADER)
+            await writer.drain()
+            with pytest.raises(TimeoutError):
+                await _read_response(reader, timeout=1.0)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize(
+    "head",
+    [
+        pytest.param(b"A" * 20000 + b" /ok HTTP/1.1\r\nHost: localhost\r\n\r\n", id="long-method"),
+        pytest.param(b"GET /" + b"a" * 20000 + b" HTTP/1.1\r\nHost: localhost\r\n\r\n", id="long-url"),
+        pytest.param(
+            b"GET /ok HTTP/1.1\r\nHost: localhost\r\nX-Big: " + b"a" * 20000 + b"\r\n\r\n",
+            id="long-header",
+        ),
+    ],
+)
+async def test_oversized_request_line_rejected(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any, head: bytes
+) -> None:
+    """超长方法 / URL / header 一律在读 body 前拒绝并关连接（httptools 与 h11 一致）。
+
+    httptools 的 llhttp 对未知方法直接 400（超长方法根本到不了 ASGI）；h11 由
+    `_request_header_bytes`（含 method）回 431。两者都必须关闭连接。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        status, headers, body = await _request(port, head, timeout=3.0)
+        assert status in (400, HEADERS_TOO_LARGE_STATUS), (status, body[:200])
+        assert headers.get("connection", "").lower() == "close"
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_headers_near_cap_pass_and_over_cap_rejected(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """16KiB 边界：接近上限的正常大 header 不误杀，超过才拒（P2-A 不制造假阳性）。"""
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        ok_value = b"a" * (MAX_REQUEST_HEADER_BYTES - 200)
+        status, _headers, body = await _request(
+            port,
+            b"GET /ok HTTP/1.1\r\nHost: localhost\r\nCookie: big=" + ok_value + b"\r\n\r\n",
+            timeout=3.0,
+        )
+        assert status == 200, (status, body[:200])
+        assert json.loads(body) == {"ok": True}
+
+        over_value = b"a" * (MAX_REQUEST_HEADER_BYTES + 100)
+        status2, _headers2, body2 = await _request(
+            port,
+            b"GET /ok HTTP/1.1\r\nHost: localhost\r\nCookie: big=" + over_value + b"\r\n\r\n",
+            timeout=3.0,
+        )
+        assert status2 in (400, HEADERS_TOO_LARGE_STATUS), (status2, body2[:200])
+
+
+# ---------------------------------------------------------------- P2-C：Expect + 慢鉴权
+
+
+def _slow_auth_dependency(monkeypatch: pytest.MonkeyPatch, *, seconds: float) -> None:
+    """把 apikey 鉴权注入人为延迟（模拟慢 DB）；返回的 identity 不带 api_key_id。"""
+    from uuid import UUID
+
+    from app.identity.api import deps as identity_deps
+
+    async def slow_authenticate(key: str) -> Any:
+        await asyncio.sleep(seconds)
+        return SimpleNamespace(agent=SimpleNamespace(id=UUID(agent_uuid_str)))
+
+    monkeypatch.setattr(identity_deps, "authenticate_key", slow_authenticate)
+
+
+agent_uuid_str = "d51d9b8e-4a3b-4733-9f2c-000000000001"
+
+
+def _expect_continue_head(*, content_length: int = 2) -> bytes:
+    return (
+        b"POST /api/v1/watchlist HTTP/1.1\r\nHost: localhost\r\n"
+        b"Authorization: Bearer zt_slow_auth\r\nContent-Type: application/json\r\n"
+        + f"Content-Length: {content_length}\r\n".encode()
+        + b"Expect: 100-continue\r\nConnection: close\r\n\r\n"
+    )
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_expect_100_slow_auth_sends_100_before_body_budget(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """慢鉴权 + `Expect: 100-continue`：先回 100（不先 408），body 校验才走（P2-C）。
+
+    修复前 body 截止在头收齐时起算，鉴权（1.0s）> 预算（0.3s）时客户端先收到
+    408、100 从未发出。
+    """
+    from app.main import app as real_app
+
+    monkeypatch.setattr(settings, "max_request_body_seconds", 0.3)
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", False)
+    monkeypatch.setattr(settings, "zt_owner_key", "")
+    _slow_auth_dependency(monkeypatch, seconds=1.0)
+
+    async with _run_uvicorn(real_app, protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            started = time.monotonic()
+            writer.write(_expect_continue_head())
+            await writer.drain()
+            line = await asyncio.wait_for(reader.readline(), timeout=3.0)
+            elapsed = time.monotonic() - started
+            assert line.startswith(b"HTTP/1.1 100"), (line, elapsed)
+            assert await asyncio.wait_for(reader.readline(), timeout=3.0) in (b"\r\n", b"\n")
+            assert elapsed >= 0.9, f"100 应在鉴权完成后才发，实际 {elapsed:.2f}s"
+
+            writer.write(b"{}")  # 合法 JSON、缺必填字段 → 依赖求解后 422
+            await writer.drain()
+            status, _headers, body = await _read_response(reader, timeout=3.0)
+            assert status == 422, (status, body[:200])
+            await _assert_eof(reader)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_expect_100_client_never_sends_body_times_out_after_100(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """拿到 100 后不发 body：预算从 100 起算（恢复 P2-2 的钉死防护，不是无限等）。"""
+    from app.main import app as real_app
+
+    monkeypatch.setattr(settings, "max_request_body_seconds", 0.3)
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", False)
+    monkeypatch.setattr(settings, "zt_owner_key", "")
+    _slow_auth_dependency(monkeypatch, seconds=0.6)
+
+    async with _run_uvicorn(real_app, protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            started = time.monotonic()
+            writer.write(_expect_continue_head())
+            await writer.drain()
+            line = await asyncio.wait_for(reader.readline(), timeout=3.0)
+            assert line.startswith(b"HTTP/1.1 100"), line
+            await asyncio.wait_for(reader.readline(), timeout=3.0)
+            status, _headers, body = await _read_response(reader, timeout=3.0)
+            elapsed = time.monotonic() - started
+            assert status == BODY_TIMEOUT_STATUS == 408
+            assert _code(body) == BODY_TIMEOUT_CODE
+            # 0.6s 鉴权 + 0.3s 预算；修复前会在 0.3s 就 408（100 都没发）
+            assert 0.8 <= elapsed < 2.5, elapsed
+            await _assert_eof(reader)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass
+
+
+async def test_mutation_immediate_body_deadline_reintroduces_pre_100_408(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：body 截止改回头收齐即武装 → 慢鉴权 + Expect 先 408、100 从未发出。"""
+    from app.core import http_protocols
+    from app.main import app as real_app
+
+    def immediate_arm(protocol: Any, cycle: Any, budget: float) -> None:
+        protocol._body_timeout_cycle = cycle
+        protocol._body_deadline.arm(budget, protocol._on_body_timeout)
+
+    monkeypatch.setattr(
+        http_protocols, "_arm_body_deadline_on_receive", immediate_arm
+    )
+    monkeypatch.setattr(settings, "max_request_body_seconds", 0.3)
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    monkeypatch.setattr(settings, "dev_anonymous_fallback", False)
+    monkeypatch.setattr(settings, "zt_owner_key", "")
+    _slow_auth_dependency(monkeypatch, seconds=1.0)
+
+    async with _run_uvicorn(real_app) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(_expect_continue_head())
+            await writer.drain()
+            line = await asyncio.wait_for(reader.readline(), timeout=3.0)
+            assert line.startswith(b"HTTP/1.1 408"), line
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):  # pragma: no cover
+                pass

@@ -168,7 +168,7 @@ def _install_fake_auth(monkeypatch: pytest.MonkeyPatch, permissions: tuple[str, 
         def __init__(self, repo) -> None:
             self.repo = repo
 
-        async def execute(self, token, *, policy=None) -> AdminPrincipal:
+        async def execute(self, token, *, policy=None, slide=None) -> AdminPrincipal:
             return _principal(permissions)
 
     monkeypatch.setattr(admin_deps, "SqlAdminRepository", FakeRepo)

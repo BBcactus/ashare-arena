@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：item 158 Codex 最终复核 3 条 P2——逐条验证/修复（2026-12-16）
+
+- **范围**：`backend/app/core/http_protocols.py`（httptools header 原始字节累计 + 方法计数；`Expect: 100-continue` 的 body 预算改到首次 `receive()` 起算）、`backend/app/shared/security/auth_dependency.py`（请求级状态扩成「结果缓存 + 待执行写副作用 + deferring 阶段」；`run_auth_side_effect`）、`backend/app/core/route_auth_precheck.py`（预检通过后置 `deferring=False`）、`backend/app/identity/api/deps.py` / `admin_deps.py` / `application/admin_auth.py` / `strategy/api/routes.py`（apikey touch 与管理员会话滑动续期延后到 body 校验通过）、13 个 admin 路由测试的假认证签名补 `slide=None`、`backend/tests/test_server_limits.py` / `test_route_auth_precheck.py`（P2-A/C/B 红→绿 + 变异）、`docs/security.md`。无迁移（未改表结构/模型）。
+- **P2-A（已验证并修复）**：真实 uvicorn 探针复现 httptools 对无 CRLF 的 20KB header 行静默缓冲至读头超时（h11 早回 400）；超长方法实测被 llhttp 直接 400（方法长度实际有界，计数补齐只是与 h11 口径对齐），超长 URL/header 已被原 `on_url/on_header` 计数拒。修复：header 段未收齐时按原始字节累计（扣掉同 read 的 on_body 字节）并在完成时补方法 +12；变异关掉 `_account_raw_header_bytes` → 未完成行不再被拒（超时）。双协议回归：未完成行/超长方法/URL/header、16KiB±边界、正常大 cookie 不误杀，94 条 server_limits 全绿。
+- **P2-B（已验证并修复）**：一次性库真链路探针（有效 apikey + 畸形 JSON）修复前 `apikey.last_used_at` 在 422 前被写、去掉预检则不写；修复后畸形 JSON/multipart 不写、合法 JSON 缺必填字段（422）在读 body 后才写。管理员会话同理（`AuthenticateAdminSession(slide=...)`，延后到真实依赖求解时执行）。CSRF/401/403 形状、CORS/安全头不变；变异恢复「预检内 touch / 同事务续期」→ 副作用断言红。
+- **P2-C（已验证并修复）**：真实 uvicorn + 受保护 body 路由 + 注入 1.5s 慢鉴权 + `Expect: 100-continue` + `max_request_body_seconds=0.3`，修复前双协议 0.3–0.43s 先回 408 且 100 从未发出；修复后 100 在鉴权完成后发出、随后发 body 得正常 422，拿到 100 不发 body 仍在预算后 408（不回到钉死）。变异把 body 截止改回头收齐即武装 → 重现先 408。双协议正常 Expect/SSE/WS/慢 body/EOF 回归全绿。
+- **门禁**：全量 pytest（一次性库、先 `alembic upgrade head`）与定向 5 文件、ruff、mypy、文档/layering/migration/alembic 结果见 PR 描述；无新增迁移。
+
 ### ✅ 已落地：item 153 复评修复——协议层请求体总截止 / 流水线读头安全 / 请求头大小上限 / 守卫补强（2026-12-16）
 
 - **范围**：`backend/app/core/http_protocols.py`（重写：`_Deadline`、流水线在途感知读头计时与 h11 PAUSED 补武装、协议层请求体总截止与响应完成关连接、`MAX_REQUEST_HEADER_BYTES=16KiB` 431、`_apply_server_limit_settings` 保留 Config 显式 `timeout_keep_alive`）、`backend/app/core/config.py`（`SERVER_LIMIT_CONCURRENCY` 合法下限改 2，错误信息与注释说明 uvicorn 计入自身 → 有效 N−1、半开连接占位）、`backend/app/shared/kernel/trace.py` + `backend/app/core/middleware.py`（新增 `trace_id_from_headers`：重复 `X-Trace-Id` 取首个合法值，`TraceMiddleware` 与预检/body 上限统一）；测试 `backend/tests/test_server_limits.py`（+29）、`backend/tests/test_route_auth_precheck.py`（+7）；文档/配置 `docs/security.md`、`docs/deployment.md`、`docs/api-reference.md`、`backend/.env.example`、`deploy/nginx.conf`（仅注释）。无迁移（未改表结构/模型）。

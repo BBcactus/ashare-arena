@@ -30,6 +30,7 @@ import inspect
 import json
 import re
 from collections.abc import Iterable
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -1171,3 +1172,272 @@ async def test_duplicate_trace_header_uses_first_valid_value_everywhere() -> Non
     )
     assert status == 200
     assert response_headers.get(b"x-trace-id") == b"trace-valid-second"
+
+
+# ---------------------------------------------------------------- P2-B：副作用延后到 body 校验后
+
+#: 修复目标：凭证有效 + body 畸形（422）时，预检只做只读身份校验；apikey
+#: `last_used_at` 与管理员会话滑动续期必须等 body 校验通过、真实依赖求解时才写。
+
+
+def _install_fake_apikey_auth(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[Any],
+    touches: list[Any],
+) -> None:
+    """用假 Authenticate 记录「校验发生在哪一步」，避免测试依赖真库。"""
+
+    @asynccontextmanager
+    async def fake_session_scope() -> Any:
+        yield None
+
+    class FakeAuthenticate:
+        def __init__(self, repo: Any, touch: bool = True) -> None:
+            self.touch = touch
+
+        async def execute(self, key: str, now: Any = None) -> Any:
+            events.append(("verify", self.touch))
+            return SimpleNamespace(
+                agent=SimpleNamespace(id=agent_uuid(9)), api_key_id=4242
+            )
+
+    async def fake_touch(key_id: int, at: Any) -> None:
+        events.append("touch")
+        touches.append(key_id)
+
+    monkeypatch.setattr(identity_deps, "session_scope", fake_session_scope)
+    monkeypatch.setattr(identity_deps, "Authenticate", FakeAuthenticate)
+    monkeypatch.setattr(identity_deps, "_touch_api_key_used", fake_touch)
+
+
+def _apikey_headers(length: str) -> dict[str, str]:
+    return {
+        "host": "test",
+        "content-type": "application/json",
+        "authorization": "Bearer zt_fake_key",
+        "content-length": length,
+    }
+
+
+async def test_valid_apikey_malformed_body_does_not_touch_last_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """有效 apikey + 畸形 JSON → 422，且 `last_used_at` 不被提前写（P2-B 修复点）。
+
+    修复前 `Authenticate(touch=True)` 在预检里就 touch（明文凭证有效即写使用痕迹），
+    修复后预检只做只读校验，副作用在 body 校验通过后由真实依赖求解时执行。
+    """
+    events: list[Any] = []
+    touches: list[Any] = []
+    _install_fake_apikey_auth(monkeypatch, events, touches)
+
+    got_status, _, body, consumed = await _call_asgi(
+        app,
+        method="POST",
+        path="/api/v1/watchlist",
+        headers=_apikey_headers("6"),
+        chunks=[b"{bad j"],
+        events=events,
+    )
+
+    assert got_status == 422, (got_status, body[:200])
+    assert consumed == [6]
+    # 只读校验（touch=False），且发生在读 body 之前；没有任何 touch 副作用
+    assert events == [("verify", False), "read"]
+    assert touches == []
+
+
+async def test_valid_apikey_well_formed_body_touches_after_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """合法 JSON（缺必填字段）→ body 校验通过后依赖求解命中缓存并补写 touch。
+
+    对照上一条：touch 发生在读 body **之后**，语义是「凭证被一个被受理的请求使用」。
+    """
+    events: list[Any] = []
+    touches: list[Any] = []
+    _install_fake_apikey_auth(monkeypatch, events, touches)
+
+    got_status, _, body, consumed = await _call_asgi(
+        app,
+        method="POST",
+        path="/api/v1/watchlist",
+        headers=_apikey_headers("2"),
+        chunks=[b"{}"],
+        events=events,
+    )
+
+    assert got_status == 422, (got_status, body[:200])
+    assert consumed == [2]
+    assert events == [("verify", False), "read", "touch"]
+    assert touches == [4242]
+
+
+async def test_mutation_touch_inside_precheck_updates_before_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：让预检恢复「校验即 touch」（旧口径）→ 畸形 body 也会在读 body 前写。"""
+    events: list[Any] = []
+    touches: list[Any] = []
+    _install_fake_apikey_auth(monkeypatch, events, touches)
+    monkeypatch.setattr(identity_deps, "auth_side_effects_managed", lambda: False)
+
+    got_status, _, _body, _consumed = await _call_asgi(
+        app,
+        method="POST",
+        path="/api/v1/watchlist",
+        headers=_apikey_headers("6"),
+        chunks=[b"{bad j"],
+        events=events,
+    )
+
+    assert got_status == 422
+    assert ("verify", True) in events
+    assert events.index(("verify", True)) < events.index("read")
+
+
+def _fake_admin_principal() -> Any:
+    from app.identity.domain.admin import (
+        AdminPrincipal,
+        AdminRole,
+        AdminStatus,
+        AdminUser,
+    )
+
+    return AdminPrincipal(
+        user=AdminUser(
+            id="admin-1",
+            username="ops",
+            display_name=None,
+            role="super_admin",
+            status=AdminStatus.ACTIVE,
+            failed_attempts=0,
+            locked_until=None,
+            must_change_password=False,
+            last_login_at=None,
+        ),
+        role=AdminRole(name="super_admin", description=None, permissions=("*",)),
+        session_id="session-1",
+        permissions=("*",),
+    )
+
+
+def _install_fake_admin_auth(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[Any],
+    slides: list[Any],
+) -> None:
+    class FakeAdminSessionAuth:
+        def __init__(self, repo: Any) -> None:
+            pass
+
+        async def execute(
+            self,
+            token: str,
+            *,
+            policy: Any,
+            now: Any = None,
+            slide: Any = None,
+        ) -> Any:
+            events.append(("admin-verify", slide is not None))
+            if slide is None:
+                slides.append("inline")
+            else:
+                from app.shared.kernel.time import now_utc
+
+                await slide("session-1", now_utc())
+            return _fake_admin_principal()
+
+    async def fake_persist(session_id: str, idle_expires_at: Any) -> None:
+        slides.append(("deferred", session_id))
+
+    from app.identity.api import admin_deps as identity_admin_deps
+
+    monkeypatch.setattr(
+        identity_admin_deps, "AuthenticateAdminSession", FakeAdminSessionAuth
+    )
+    monkeypatch.setattr(
+        identity_admin_deps, "_persist_admin_session_slide", fake_persist
+    )
+
+
+_ADMIN_HEADERS = {
+    "host": "test",
+    "content-type": "application/json",
+    "cookie": "admin_session=cookie-value",
+    "x-admin-request": "1",
+}
+
+
+async def test_valid_admin_cookie_malformed_body_does_not_slide_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """管理员 Cookie 有效 + 畸形 body → 422，会话滑动续期不发生（P2-B）。"""
+    events: list[Any] = []
+    slides: list[Any] = []
+    _install_fake_admin_auth(monkeypatch, events, slides)
+
+    got_status, _, body, consumed = await _call_asgi(
+        app,
+        method="POST",
+        path="/api/v1/admin/risk/kill-switch",
+        headers={**_ADMIN_HEADERS, "content-length": "6"},
+        chunks=[b"{bad j"],
+        events=events,
+    )
+
+    assert got_status == 422, (got_status, body[:200])
+    assert consumed == [6]
+    assert events == [("admin-verify", True), "read"]
+    assert slides == []
+
+
+async def test_valid_admin_cookie_well_formed_body_slides_after_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """合法 JSON → 依赖求解时 flush 滑动续期（读 body 之后，且只写一次）。"""
+    events: list[Any] = []
+    slides: list[Any] = []
+    _install_fake_admin_auth(monkeypatch, events, slides)
+
+    got_status, _, body, consumed = await _call_asgi(
+        app,
+        method="POST",
+        path="/api/v1/admin/risk/kill-switch",
+        headers={**_ADMIN_HEADERS, "content-length": "2"},
+        chunks=[b"{}"],
+        events=events,
+    )
+
+    assert got_status == 422, (got_status, body[:200])
+    assert consumed == [2]
+    assert events == [("admin-verify", True), "read"]
+    assert slides == [("deferred", "session-1")]
+
+
+async def test_mutation_admin_inline_slide_updates_before_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：管理员依赖恢复同事务内滑动（旧口径）→ 畸形 body 也会提前续期。"""
+    events: list[Any] = []
+    slides: list[Any] = []
+    _install_fake_admin_auth(monkeypatch, events, slides)
+
+    from app.identity.api import admin_deps as identity_admin_deps
+
+    monkeypatch.setattr(
+        identity_admin_deps, "admin_session_slide_callback", lambda: None
+    )
+
+    got_status, _, _body, _consumed = await _call_asgi(
+        app,
+        method="POST",
+        path="/api/v1/admin/risk/kill-switch",
+        headers={**_ADMIN_HEADERS, "content-length": "6"},
+        chunks=[b"{bad j"],
+        events=events,
+    )
+
+    assert got_status == 422
+    assert slides == ["inline"]
+    assert events.index(("admin-verify", False)) < events.index("read")

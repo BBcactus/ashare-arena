@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import NoReturn
@@ -344,7 +345,11 @@ class LoginAdmin:
 
 @dataclass(slots=True)
 class AuthenticateAdminSession:
-    """Cookie token → 管理员身份；空闲会话滑动续期（每次最多写一次/30s）。"""
+    """Cookie token → 管理员身份；空闲会话滑动续期（每次最多写一次/30s）。
+
+    `slide` 可选：预检缓存管理的请求把「写续期」延后到 body 校验通过（item 158
+    P2-B），由调用方传入一个零 DB 会话依赖的回调；不传时按原行为在本事务内写。
+    """
 
     repo: AdminRepositoryPort
 
@@ -354,6 +359,7 @@ class AuthenticateAdminSession:
         *,
         policy: AdminAuthPolicy,
         now: datetime | None = None,
+        slide: Callable[[str, datetime], Awaitable[None]] | None = None,
     ) -> AdminPrincipal | None:
         if not token:
             return None
@@ -373,8 +379,11 @@ class AuthenticateAdminSession:
 
         refreshed = min(now + timedelta(minutes=policy.idle_minutes), session.expires_at)
         if refreshed - session.idle_expires_at > timedelta(seconds=30):
-            await self.repo.touch_session(session.id, refreshed)
-            await self.repo.commit()
+            if slide is None:
+                await self.repo.touch_session(session.id, refreshed)
+                await self.repo.commit()
+            else:
+                await slide(session.id, refreshed)
 
         return AdminPrincipal(
             user=user,

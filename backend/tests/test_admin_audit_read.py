@@ -247,7 +247,7 @@ async def test_audit_read_denies_role_without_permission(monkeypatch: pytest.Mon
         def __init__(self, repo) -> None:
             self.repo = repo
 
-        async def execute(self, token, *, policy=None) -> AdminPrincipal:
+        async def execute(self, token, *, policy=None, slide=None) -> AdminPrincipal:
             user = AdminUser(
                 id="u-1",
                 username="analyst",
