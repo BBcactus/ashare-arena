@@ -38,8 +38,42 @@
   只在响应**完成后**武装；WebSocket 升级时取消所有计时器并交棒给 WS 协议。
 - 请求头总字节上限 `MAX_REQUEST_HEADER_BYTES`（16KiB，与 h11 默认一致）：httptools
   默认无上限，本层累计请求行+头字节，超限直接写 431 `request.headers_too_large`
-  并关连接；h11 的不完整事件由其 `DEFAULT_MAX_INCOMPLETE_EVENT_SIZE` 拒（uvicorn 回
+  并关连接（同一连接上还有别的在途响应时只关连接、不写裸 431，见下「431 与
+  在途响应」）；h11 的不完整事件由其 `DEFAULT_MAX_INCOMPLETE_EVENT_SIZE` 拒（uvicorn 回
   400），完整到达的超大请求头由本层 `_request_header_bytes` 拒并回 431。
+- **原始字节累计（P2-A / item 158 P2-1）**：httptools 的 `on_url` 会按片段回调，但
+  `on_header` 只在整行（含 CRLF）到达后才回调——一个 16KiB+ 的未完成 header 行
+  （没有 CRLF）在解析器内部缓冲，旧逻辑一个字节都不计（实测 20KB 无 CRLF 的 header
+  值：httptools 静默缓冲到读头超时，h11 早按 16KiB 回 400）。现在在 `data_received`
+  里对「header 段未收齐」期间的原始字节累计，超上限即 431；同时
+  `on_headers_complete` 把请求方法 + 请求行分隔符/版本 + 头结束空行计入
+  `_request_header_bytes`（httptools 回调只给 URL/header 名值，方法在收齐时才可得），
+  计数等于线上请求头段的字节数（h11 同口径 `method + 14`）。
+  按报文切分（item 158 P2-1 两路评审回归）：一条 socket read 里可能同时有「上一请求
+  尾 + 下一请求（pipelined）」，把整条 read 记到下一请求会把上一条的头/体算进去
+  （两条各 9KB 的合法请求一次 write 就误 431）。现在 `on_url/on_header/
+  on_headers_complete/on_body` 各自维护 `_read_consumed`（本条 read 已消耗字节数），
+  `on_message_begin` 记下当前 header 段在 read 内的起点 `_header_section_start`；read
+  结束时若 header 段未收齐，只计 `len(data) − start`（该报文自己的头段，含未完成行），
+  上一条报文的字节不计——「上一请求尾 + 下一条 pipelined 请求」不再有任何放宽；
+  只剩下方两处有界近似（chunked 帧 / 前导 OWS）。
+  chunked 的 chunk 帧（size line / CRLF / trailer）不经过 `on_body`：chunked 报文
+  本身的 header 段早已收齐、不进原始累计；只有「chunked 报文尾 + 下一报文头」同处
+  一条 read 时，下一报文起点偏移会因未计的 chunk 帧而偏小，其原始字节略微多计
+  （多计 = 同 read 内 chunk 帧字节数，只会更早拒绝）。本服务对 chunked 上传回 411，
+  正常分块（8KiB）开销可忽略。
+
+- **431 与在途响应（item 158 P2-2）**：拒绝超大请求头前若同一连接上还有**别的**在途
+  请求/响应（pipelined 下一请求在上一响应未完成时被解析），绝不把裸 431 写进在途
+  响应流（否则慢请求的 200 会被顶掉/截断）；与读头超时 `_fire_header_timeout` 同口径：
+  置拒绝标记、只关连接。没有其它在途响应时才写 431 并关连接（h11 的「本请求自己的
+  cycle」不算在途的别的请求）。
+- **`Expect: 100-continue` 的 body 预算起点（P2-C）**：body 截止表示「客户端上传 body
+  的总时长」。带 Expect 的客户端在收到 100 之前一个字节都不发；而预检可能正在做鉴权
+  （慢 DB 时可达数十秒）。旧逻辑在头收齐时就武装预算，慢鉴权会先把「等待 100」的时间
+  烧掉，鉴权一超预算就先回 408、100 从未发出。现在带 Expect 的请求改为在**首次
+  `receive()`**（uvicorn 在此写 100 Continue）时武装预算，等 100 期间不计时；仍用
+  `_body_pending` 兜底：body 已收齐不武装，响应先完成则由 `on_response_complete` 关连接。
 """
 from __future__ import annotations
 
@@ -206,6 +240,27 @@ def _body_pending(cycle: Any) -> bool:
     return bool(getattr(cycle, "_arena_body_pending", False))
 
 
+def _arm_body_deadline_on_receive(protocol: Any, cycle: Any, budget: float) -> None:
+    """`Expect: 100-continue`：首次 `receive()`（uvicorn 此时才写 100）再武装 body 预算。
+
+    带 Expect 的客户端在上传前等 100；等待期间可能正在做鉴权（慢 DB），这段不该计入
+    「上传 body 的时长」。武装前仍检查 `_body_pending`：body 已收齐（客户端没等 100
+    就发了）或响应已开始时不武装，避免对这个请求写下永不取消的截止。
+    """
+    original_receive = cycle.receive
+    state = {"armed": False}
+
+    async def receive() -> Any:
+        if not state["armed"]:
+            state["armed"] = True
+            if _body_pending(cycle) and not getattr(cycle, "response_started", False):
+                protocol._body_timeout_cycle = cycle
+                protocol._body_deadline.arm(budget, protocol._on_body_timeout)
+        return await original_receive()
+
+    cast(Any, cycle).receive = receive
+
+
 def _apply_server_limit_settings(protocol: Any) -> None:
     """每次建连时读当前 Settings：测试可 monkeypatch 字段，无需重编参数。"""
     if protocol.limit_concurrency is None:
@@ -279,7 +334,25 @@ def _fire_body_timeout(
     _close_connection(protocol)
 
 
-def _reject_large_headers(protocol: Any) -> None:
+def _foreign_in_flight_cycles(protocol: Any, own_cycle: Any) -> list[Any]:
+    """同一连接上除 `own_cycle`（本次超限请求自己的 cycle）外仍未完成的请求/响应。
+
+    独立成函数是为了变异测试：把它强制为 `[]` 等价于「431 不看其它在途响应」。
+    """
+    return [c for c in protocol._active_cycles() if c is not own_cycle]
+
+
+def _reject_large_headers(protocol: Any, *, own_cycle: Any = None) -> None:
+    """请求头超限的协议层拒绝（431）。
+
+    `own_cycle` 是「本请求自己的 cycle」（h11 在完整头到达后才有 cycle；httptools
+    的 on_url/on_header/原始字节路径上本请求还没有 cycle，传 None）。
+
+    P2-2：若连接上还有**别的**在途请求/响应（pipelined 下一请求在上一响应流中间
+    被解析），裸 431 会插进在途响应、把慢请求的 200 顶掉。此时与读头超时
+    `_fire_header_timeout` 同口径：置拒绝标记 + 只关连接，绝不写协议层响应
+    （在途响应可能被截断，但不会收到一条张冠李戴的 431）。
+    """
     if getattr(protocol, "_arena_rejected", False):
         return
     protocol._arena_rejected = True
@@ -289,6 +362,9 @@ def _reject_large_headers(protocol: Any) -> None:
         HEADERS_TOO_LARGE_CODE,
         protocol.client,
     )
+    if _foreign_in_flight_cycles(protocol, own_cycle):
+        _close_connection(protocol)
+        return
     _write_and_close(protocol, _HEADERS_TOO_LARGE_RESPONSE)
 
 
@@ -315,6 +391,14 @@ if _HAS_HTTPTOOLS:
             self._arena_cycles: list[Any] = []
             self._awaiting_headers = False
             self._request_header_bytes = 0
+            # P2-A：header 段未收齐期间的原始字节累计（未完成的行不触发回调）。
+            # 只累计**当前报文**：`_read_consumed` 是本条 read 已由回调消耗的字节数，
+            # `_header_section_start` 是当前 header 段在 read 内的起点偏移（P2-1）。
+            self._header_section_open = False
+            self._header_section_start: int | None = None
+            self._raw_header_bytes = 0
+            self._read_consumed = 0
+            self._completed_this_read = False
             self._arena_rejected = False
             self._upgraded = False
 
@@ -337,6 +421,7 @@ if _HAS_HTTPTOOLS:
             self, transport: asyncio.Transport
         ) -> None:
             super().connection_made(transport)
+            self._header_section_open = True
             # 新连接：从建连起就限制「拿到完整请求头」的总时间（含半开/零字节连接）。
             self._header_deadline.arm(
                 self._header_timeout_seconds, self._on_header_timeout
@@ -346,21 +431,78 @@ if _HAS_HTTPTOOLS:
             self._header_deadline.cancel()
             self._body_deadline.cancel()
             self._body_timeout_cycle = None
+            self._header_section_open = False
             self._arena_cycles.clear()
             super().connection_lost(exc)
 
         def handle_websocket_upgrade(self) -> None:
+            scope = getattr(self, "scope", None)
+            if self._arena_rejected or not isinstance(scope, dict) or "method" not in scope:
+                # 升级请求已因超限/超时被拒：本层在 on_headers_complete 里提前返回，
+                # scope 缺 method/path，uvicorn 的升级重建会 `scope["method"]` KeyError
+                # （item 158 P3，base 同样可复现）。431 已由拒绝路径写出，这里只关连接。
+                _close_connection(self)
+                return
             self._upgraded = True
             self._arena_rejected = True
             self._header_deadline.cancel()
             self._body_deadline.cancel()
             self._body_timeout_cycle = None
+            self._header_section_open = False
             super().handle_websocket_upgrade()
 
         def data_received(self, data: bytes) -> None:
             if self._arena_rejected or self._upgraded:
                 return
+            was_open = self._header_section_open
+            self._read_consumed = 0
+            self._completed_this_read = False
+            self._header_section_start = None
             super().data_received(data)
+            if self._arena_rejected or self._upgraded:
+                return
+            self._account_raw_header_bytes(data, was_open=was_open)
+
+        def _account_raw_header_bytes(self, data: bytes, *, was_open: bool) -> None:
+            """header 段仍未收齐：只累计**当前报文**的原始字节并封顶（P2-A / P2-1）。
+
+            httptools 只在整行（含 CRLF）到达后才回调 on_header，未完成的长 header
+            行在解析器内部缓冲、旧逻辑不计。但一条 socket read 里可能同时有「上一
+            请求尾 + 下一请求（pipelined）」：把整条 read 记到下一请求会多计、
+            误 431（item 158 两路评审复现：两条各 9KB Cookie 的请求一次 write 就
+            被拒；24 条 pipelined 只有第一条被解析）。
+
+            现在按报文切分：`_read_consumed` 是**本 read 已由回调消耗的字节数**
+            （`on_url` / `on_header` / `on_headers_complete` 的 method+14 /
+            `on_body` 各自累加），`on_message_begin` 把它记成
+            `_header_section_start`——即当前 header 段在 read 内的起点偏移。read
+            结束时若 header 段仍未收齐，本请求头段在本 read 内的字节数 =
+            `len(data) - start`，上一报文的头/体字节不会被算进来。
+
+            边界（见 docs/security.md）：chunked 的 chunk 帧（size line / CRLF /
+            trailer）不经过 on_body，`_read_consumed` 对 chunked 报文会略滞后；
+            「chunked 报文尾 + 下一报文头」同 read 时，下一报文起点偏移偏小、原始
+            计数多计同 read 内的 chunk 帧字节（只会更早拒绝，不放大资源占用；本服务
+            对 chunked 上传本就回 411）。另一处有界残余少计：llhttp 会剥掉 header
+            值冒号后的前导 OWS，这些字节不进任何回调；若带大量前导空白的 header 行
+            在同一条 read 内开始并结束，该段不计——最多少计一条 socket read（asyncio
+            单次 recv ≤256KiB；实测约 ≤100KB 的空白行仍可通过，跨 read 时照常累计
+            封顶）。独立方法便于变异测试（恢复整条 read 累计 → 用例红）。
+            """
+            if not self._header_section_open:
+                return
+            start = self._header_section_start
+            if start is not None:
+                # 本 read 内开始了新报文：只计该报文头段（含未完成行）的字节。
+                self._raw_header_bytes = len(data) - start
+            elif self._completed_this_read:
+                # 本 read 里报文已收完、正在等下一请求首字节：没有待计字节。
+                self._raw_header_bytes = 0
+            elif was_open:
+                # header 段从上一个 read 延续（未完成的行跨 read 送达）。
+                self._raw_header_bytes += len(data)
+            if self._raw_header_bytes > MAX_REQUEST_HEADER_BYTES:
+                _reject_large_headers(self)
 
         def send_400_response(self, msg: str) -> None:
             if self._arena_rejected or self._upgraded:
@@ -372,6 +514,10 @@ if _HAS_HTTPTOOLS:
                 return
             super().on_message_begin()
             self._request_header_bytes = 0
+            self._raw_header_bytes = 0
+            # 当前 header 段在本 read 内的起点（pipelined 时 = 上一报文结束处）。
+            self._header_section_start = self._read_consumed
+            self._header_section_open = True
             self._awaiting_headers = True
             # 只有没有在途请求/响应时才武装读头计时器；pipelined 下一请求在
             # 上一响应未完成期间不武装（否则会在其响应流中间写 408）。
@@ -384,6 +530,7 @@ if _HAS_HTTPTOOLS:
         def on_url(self, url: bytes) -> None:
             if self._arena_rejected or self._upgraded:
                 return
+            self._read_consumed += len(url)
             self._request_header_bytes += len(url)
             if self._request_header_bytes > MAX_REQUEST_HEADER_BYTES:
                 _reject_large_headers(self)
@@ -393,6 +540,7 @@ if _HAS_HTTPTOOLS:
         def on_header(self, name: bytes, value: bytes) -> None:
             if self._arena_rejected or self._upgraded:
                 return
+            self._read_consumed += len(name) + len(value) + 4
             self._request_header_bytes += len(name) + len(value) + 4
             if self._request_header_bytes > MAX_REQUEST_HEADER_BYTES:
                 _reject_large_headers(self)
@@ -402,8 +550,19 @@ if _HAS_HTTPTOOLS:
         def on_headers_complete(self) -> None:
             if self._arena_rejected or self._upgraded:
                 return
+            method_length = len(self.parser.get_method())
             self._awaiting_headers = False
+            self._header_section_open = False
+            self._header_section_start = None
             self._header_deadline.cancel()
+            # 方法 + 请求行分隔符/版本（12）+ 头结束空行（2）不在 on_url/on_header
+            # 回调里（方法收齐时才可得）：这里补上，计数等于线上请求头段的精确
+            # 字节数（h11 同口径），超限在读 body 前拒绝。
+            self._read_consumed += method_length + 14
+            self._request_header_bytes += method_length + 14
+            if self._request_header_bytes > MAX_REQUEST_HEADER_BYTES:
+                _reject_large_headers(self)
+                return
             is_upgrade = bool(
                 self.parser.should_upgrade() and self._should_upgrade()
             )
@@ -420,18 +579,28 @@ if _HAS_HTTPTOOLS:
             if has_body:
                 budget = _body_budget_seconds(declared)
                 if budget > 0:
-                    self._body_timeout_cycle = cycle
-                    self._body_deadline.arm(budget, self._on_body_timeout)
+                    if getattr(cycle, "waiting_for_100_continue", False):
+                        # 客户端在等 100（可能正在鉴权）：首次 receive 发出 100 时再起算。
+                        _arm_body_deadline_on_receive(self, cycle, budget)
+                    else:
+                        self._body_timeout_cycle = cycle
+                        self._body_deadline.arm(budget, self._on_body_timeout)
 
         def on_body(self, body: bytes) -> None:
             if self._arena_rejected or self._upgraded:
                 return
+            self._read_consumed += len(body)
             super().on_body(body)
 
         def on_message_complete(self) -> None:
             if self._arena_rejected or self._upgraded:
                 return
             super().on_message_complete()
+            # 下一个字节起是新请求的 header 段（keep-alive；pipelined 同样）。
+            self._header_section_open = True
+            self._raw_header_bytes = 0
+            self._header_section_start = None
+            self._completed_this_read = True
             cycle = self.cycle
             if cycle is not None:
                 _set_body_pending(cycle, False)
@@ -494,13 +663,17 @@ class HeaderTimeoutH11Protocol(H11Protocol):
         return [cycle]
 
     def _request_header_bytes(self) -> int:
-        """请求行 + 请求头的近似字节数（与 httptools 计数口径一致）。"""
+        """请求行 + 请求头的近似字节数（与 httptools 计数口径一致）。
+
+        `+14` = 请求行两个 SP + `HTTP/1.x`（8）+ 行 CRLF（2）+ 头结束空行 CRLF（2）；
+        `query_string` 前的 `?` 未计（与改造前的近似口径一致，`?` 至多 1 字节）。
+        """
         scope = self.scope or {}
         total = (
             len(str(scope.get("method", "")).encode("ascii", "ignore"))
             + len(scope.get("raw_path", b"") or b"")
             + len(scope.get("query_string", b"") or b"")
-            + 12
+            + 14
         )
         for name, value in self.headers or ():
             total += len(name) + len(value) + 4
@@ -567,7 +740,8 @@ class HeaderTimeoutH11Protocol(H11Protocol):
                 # 这里补封顶（与 httptools 统一 431），并让已调度的 ASGI 任务静默退出。
                 cycle.disconnected = True
                 self.cycle.message_event.set()
-                _reject_large_headers(self)
+                # 本请求自己的 cycle 不算「在途的别的请求」：无其它在途响应时照常回 431。
+                _reject_large_headers(self, own_cycle=cycle)
                 self._awaiting_headers = False
                 return
             self._header_deadline.cancel()
@@ -580,8 +754,12 @@ class HeaderTimeoutH11Protocol(H11Protocol):
                 _, declared = _declared_request_body(self.headers)
                 budget = _body_budget_seconds(declared)
                 if budget > 0:
-                    self._body_timeout_cycle = cycle
-                    self._body_deadline.arm(budget, self._on_body_timeout)
+                    if getattr(cycle, "waiting_for_100_continue", False):
+                        # Expect: 100-continue：等 100 期间（可能是鉴权）不计 body 预算。
+                        _arm_body_deadline_on_receive(self, cycle, budget)
+                    else:
+                        self._body_timeout_cycle = cycle
+                        self._body_deadline.arm(budget, self._on_body_timeout)
         else:
             cycle = self.cycle
             if (

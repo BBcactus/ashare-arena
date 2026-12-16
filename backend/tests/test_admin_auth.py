@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -511,3 +511,36 @@ async def test_bootstrap_only_when_no_admin_exists() -> None:
         is None
     )
     assert await ensure_bootstrap_admin(repo, username="", password="", policy=policy) is None
+
+
+async def test_admin_session_slide_can_be_deferred_until_body_accepted() -> None:
+    """P2-B：`slide=` 回调把续期交给调用方延后执行；不传时保持同事务写。"""
+    repo = FakeAdminRepo()
+    policy = AdminAuthPolicy(idle_minutes=30)
+    await CreateAdmin(repo).execute(username="ops", password=PASSWORD, policy=policy)
+    result = await _login_admin(repo).execute(
+        username="ops", password=PASSWORD, ip=None, user_agent=None, policy=policy
+    )
+    original = repo.sessions[result.session.id].idle_expires_at
+
+    deferred: list[tuple[str, datetime]] = []
+
+    async def slide(session_id: str, idle_expires_at: datetime) -> None:
+        deferred.append((session_id, idle_expires_at))
+
+    principal = await AuthenticateAdminSession(repo).execute(
+        result.token, policy=policy, now=now_utc() + timedelta(minutes=1), slide=slide
+    )
+    assert principal is not None
+    assert deferred and deferred[0][0] == result.session.id
+    assert deferred[0][1] > original
+    # 预检阶段只登记，仓储尚未被写
+    assert repo.sessions[result.session.id].idle_expires_at == original
+
+    # 无回调（无预检缓存的请求）：同事务写，行为与改造前一致。
+    later = now_utc() + timedelta(minutes=1)
+    principal2 = await AuthenticateAdminSession(repo).execute(
+        result.token, policy=policy, now=later
+    )
+    assert principal2 is not None
+    assert repo.sessions[result.session.id].idle_expires_at > original

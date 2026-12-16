@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import secrets
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -35,7 +36,11 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Forbidden, NotFound, Unauthorized
 from app.shared.kernel.jwt import TokenError, decode_token
 from app.shared.kernel.time import now_utc
-from app.shared.security.auth_dependency import auth_dependency
+from app.shared.security.auth_dependency import (
+    auth_dependency,
+    auth_side_effects_managed,
+    run_auth_side_effect,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +63,30 @@ def extract_key(request: Request) -> str:
 
 
 async def authenticate_key(key: str) -> AgentIdentity | None:
+    """apikey → 身份。
+
+    `last_used_at`（touch）在预检缓存管理的请求里**延后**到 body 校验通过后再写：
+    预检只做只读校验，避免「凭证有效 + 畸形 body」的 422 请求提前留下使用痕迹
+    （item 158 P2-B）。无预检缓存的请求保持原来的「同一事务内 touch」。
+    """
+    defer_touch = auth_side_effects_managed()
     async with session_scope() as session:
-        return await Authenticate(SqlIdentityRepository(session)).execute(key)
+        identity = await Authenticate(
+            SqlIdentityRepository(session), touch=not defer_touch
+        ).execute(key)
+    if defer_touch and identity is not None:
+        key_id = getattr(identity, "api_key_id", None)
+        if key_id is not None:
+            at = now_utc()
+            await run_auth_side_effect(lambda: _touch_api_key_used(key_id, at))
+    return identity
+
+
+async def _touch_api_key_used(key_id: int, at: datetime) -> None:
+    """延后的 apikey `last_used_at` 写入（body 校验通过后执行，独立小事务）。"""
+    async with session_scope() as session:
+        await SqlIdentityRepository(session).touch_api_key(key_id, at)
+        await session.commit()
 
 
 async def dev_identity() -> AgentIdentity:

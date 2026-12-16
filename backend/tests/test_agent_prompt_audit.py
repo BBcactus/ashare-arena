@@ -424,7 +424,7 @@ class _FakeAuth:
     def __call__(self, repo):
         return self
 
-    async def execute(self, token, *, policy=None) -> AdminPrincipal:
+    async def execute(self, token, *, policy=None, slide=None) -> AdminPrincipal:
         return self.principal
 
 

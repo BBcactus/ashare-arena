@@ -757,7 +757,7 @@ def _admin_client(monkeypatch) -> TestClient:
         def __init__(self, repo) -> None:
             pass
 
-        async def execute(self, token, *, policy=None):
+        async def execute(self, token, *, policy=None, slide=None):
             return principal
 
     class _FakeRepo:

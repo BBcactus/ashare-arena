@@ -20,7 +20,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.identity.api.admin_deps import admin_auth_policy, require_csrf
+from app.identity.api.admin_deps import (
+    admin_auth_policy,
+    admin_session_auth_kwargs,
+    require_csrf,
+)
 from app.identity.api.deps import require_agent, require_user
 from app.identity.application.admin_auth import AuthenticateAdminSession
 from app.identity.domain.admin import AdminPrincipal
@@ -86,7 +90,9 @@ async def _admin_principal(request: Request) -> AdminPrincipal | None:
         return None
     async with session_scope() as session:
         return await AuthenticateAdminSession(SqlAdminRepository(session)).execute(
-            token, policy=admin_auth_policy()
+            token,
+            policy=admin_auth_policy(),
+            **admin_session_auth_kwargs(),
         )
 
 

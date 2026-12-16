@@ -500,7 +500,7 @@ class _FakeAuth:
     def __call__(self, repo):
         return self
 
-    async def execute(self, token, *, policy=None):
+    async def execute(self, token, *, policy=None, slide=None):
         return self.principal
 
 
