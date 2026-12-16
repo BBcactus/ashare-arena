@@ -50,6 +50,7 @@ from app.core.config import (
 from app.core.http_protocols import (
     BODY_TIMEOUT_STATUS,
     CHUNKED_NOT_ALLOWED_CODE,
+    CHUNKED_NOT_ALLOWED_STATUS,
     HEADER_TIMEOUT_CODE,
     HEADER_TIMEOUT_STATUS,
     HEADERS_TOO_LARGE_CODE,
@@ -3091,6 +3092,140 @@ async def test_conflicting_duplicate_content_length_rejected(
         assert status == INVALID_HEADER_SYNTAX_STATUS == 400, (status, body[:200])
         assert _code(body) == INVALID_HEADER_SYNTAX_CODE
         assert headers.get("connection", "").lower() == "close"
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_chunked_takes_priority_over_ambiguous_content_length(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """chunked + 歧义 CL：chunked 优先 → 411 `chunked_not_allowed`（不是 400）。
+
+    RFC 9112 §6.1「Transfer-Encoding 覆盖 Content-Length」：带 chunked 的报文按
+    chunked 分帧、CL 被忽略。扫描器先判 chunked（`_inspect_raw_head` 回
+    `chunked=True`）→ `_SCAN_CHUNKED`（411），根本不做 CL 分帧，所以
+    `Content-Length: 80, 80` 这类歧义值不再先触发 400。两种都是拒绝 + 关连接，
+    411 是本项目对 chunked 的统一口径（P3-3；与 `security.md` 一致）。
+    变异：把 CL 校验改回 chunked 之前 → 本用例拿 400（红）。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    request = (
+        b"POST /echo HTTP/1.1\r\nHost: x\r\n"
+        b"Transfer-Encoding: chunked\r\nContent-Length: 80, 80\r\n\r\n"
+        b"4\r\nXXXX\r\n0\r\n\r\n"
+    )
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        status, headers, body = await _request(port, request, timeout=3.0)
+        assert status == CHUNKED_NOT_ALLOWED_STATUS == 411, (status, body[:200])
+        assert _code(body) == CHUNKED_NOT_ALLOWED_CODE
+        assert headers.get("connection", "").lower() == "close"
+    # 同 read「chunked + 歧义 CL + 后续 17KB 头」：扫描器在第一个头就判 chunked 并整段
+    # 拒绝（411），后续超限头不被分帧、也不进 ASGI（app 侧零请求）。
+    hits: list[str] = []
+    app = _hit_counting_app(hits)
+    async with _run_uvicorn(app, protocol=protocol) as (_server, port):
+        raw, reset, _elapsed = await _burst_and_capture(
+            port, request + _padded_head(17 * 1024)
+        )
+        assert b"HTTP/1.1 200" not in raw, raw[:200]
+        assert raw.startswith(b"HTTP/1.1 411") or reset, (raw[:120], reset)
+        if not reset:
+            assert _code(raw.split(b"\r\n\r\n", 1)[-1]) == CHUNKED_NOT_ALLOWED_CODE
+    assert hits == [], hits
+
+
+#: 冒号前 OWS / 头名首尾空白的写法：解析器（h11/llhttp）一律拒绝，扫描器 `name.strip()`
+#: 仍认头名（更宽松）。列为事实锚点——扫描器宽容、解析器兜底（P3-2）。
+_OWS_NAME_VARIANTS = [
+    pytest.param(
+        b"POST /e HTTP/1.1\r\nHost: x\r\nContent-Length : 80",
+        (False, 80, False),
+        id="cl-space-before-colon",
+    ),
+    pytest.param(
+        b"POST /e HTTP/1.1\r\nHost: x\r\nContent-Length\t: 80",
+        (False, 80, False),
+        id="cl-tab-before-colon",
+    ),
+    pytest.param(
+        b"GET /e HTTP/1.1\r\nHost: x\r\nConnection : upgrade\r\nUpgrade : websocket",
+        (False, 0, True),
+        id="upgrade-space-before-colon",
+    ),
+    pytest.param(
+        b"POST /e HTTP/1.1\r\nHost: x\r\nTransfer-Encoding : chunked",
+        (True, 0, False),
+        id="te-space-before-colon",
+    ),
+    pytest.param(
+        b"POST /e HTTP/1.1\r\nHost: x\r\n : 80",
+        (False, 0, False),
+        id="empty-name-space-before-colon",
+    ),
+]
+
+
+@pytest.mark.parametrize(("raw", "expected"), _OWS_NAME_VARIANTS)
+def test_inspect_raw_head_ows_name_variants_lenient(
+    raw: bytes, expected: tuple[bool, int, bool]
+) -> None:
+    """P3-2 自查：扫描器 `name.strip()` 对头名比解析器宽松（这些行解析器会拒）。
+
+    结论：`name.strip()` 只让扫描器**多认**头名变体（冒号前 OWS 的非法行），而能通过
+    解析器的头名不含首尾空白（RFC 7230 `field-name = token`），此时 strip 是恒等变换、
+    两者识别完全一致——**没有任何变体会让扫描器比解析器更严格**误拒合法请求，因此
+    不需要修；安全性由解析器兜底（这些非法行解析器直接 400 关连接，见
+    `test_ows_before_colon_content_length_parser_rejects_no_bypass`）。
+    - 空头名（` : 80` / `: 80`）：strip 后为空 → 扫描器**不认**（当未知头忽略）；
+      h11 接受 ` : 80` 为「空名头」（llhttp 拒绝），但两者都不当 CL，分帧一致、无绕过。
+    - 前导空白（行首 SP/HT）是 obs-fold：`_head_has_invalid_syntax` 先判非法，根本到
+      不了 `_inspect_raw_head`——所以「前导空白」不是扫描器的宽松点，而是硬拒。
+    变异：把 `name.strip()` 改成严格匹配 → 本用例红（识别不到 CL/TE/upgrade）。
+    """
+    from app.core import http_protocols as hp
+
+    assert hp._inspect_raw_head(raw) == expected
+    assert hp._head_has_invalid_syntax(
+        b"POST /e HTTP/1.1\r\nHost: x\r\n Content-Length: 80"
+    ) is True
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_ows_before_colon_content_length_parser_rejects_no_bypass(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """`Content-Length : 80`（冒号前 OWS）：扫描器宽容、解析器拒绝，安全由解析器兜底。
+
+    扫描器用 `name.strip()` 认头名，把 `Content-Length : 80` 当 CL=80——比 h11/llhttp
+    宽松（两者都按 `illegal header line` / `Invalid header field char` 拒该行，实测）。
+    今天不构成绕过：解析器直接关连接，body 与后续字节一条都不进 ASGI。用例钉住当前
+    事实：(1) 简单形态由**解析器**的纯文本 400 拒绝（`_code(body) is None`，不是扫描器
+    的 JSON 400）；(2) 后随 17KB 头时，扫描器按已识别的 CL=80 跳过 body、随后自己的
+    16KiB 封顶先 431，超限头一条都不进 ASGI。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    hits: list[str] = []
+    app = _hit_counting_app(hits)
+    async with _run_uvicorn(app, protocol=protocol) as (_server, port):
+        status, headers, body = await _request(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length : 80\r\n\r\n"
+            + b"P" * 80,
+            timeout=3.0,
+        )
+        assert status == 400, (status, body[:200])
+        # 解析器的纯文本 400（无 `data.code`），证明扫描器**没有**把它判成 invalid
+        # （扫描器若拒会回 JSON `request.invalid_header_syntax`，`_code` 非 None）。
+        assert _code(body) is None, body[:200]
+        assert headers.get("connection", "").lower() == "close"
+        raw, reset, _elapsed = await _burst_and_capture(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length : 80\r\n\r\n"
+            + b"P" * 80
+            + _padded_head(17 * 1024),
+        )
+        assert b"HTTP/1.1 200" not in raw, raw[:200]
+        assert raw.startswith(b"HTTP/1.1 431") or reset, (raw[:120], reset)
+    assert hits == [], hits
 
 
 async def test_duplicate_equal_content_length_h11_ok(

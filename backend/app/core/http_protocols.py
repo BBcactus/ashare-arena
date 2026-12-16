@@ -58,8 +58,12 @@
     `request.invalid_header_syntax` 并关连接，绝不再退化成「无 body」——h11 会把
     值相同的逗号列表归一化成单值，扫描器若按无 body 分帧，伪造 body 里的头就能
     让扫描器跳过一个伪造长度，吞掉紧随其后的真实请求头（16KiB 封顶被绕过）；
-    重复头值全等 → 用该值（与 h11 一致）。请求行前的空行（RFC 9112 §2.2）
-    逐对剥离并计入上限，另有条数/字节上限（见 `MAX_LEADING_BLANK_LINES`）；
+    重复头值全等 → 用该值（与 h11 一致）。其中**逗号列表与前导零是主动收紧**：
+    h11/llhttp 对部分写法（如 `0004`）实际会接受，但标准客户端（httpx/curl/浏览器）
+    都不发这类值，本层统一 fail-closed（P3-1）。**chunked 优先于 CL 校验（P3-3）**：
+    带 `Transfer-Encoding: chunked` 时不做 CL 分帧，歧义 CL 也回 411 而非 400
+    （RFC 9112 §6.1「Transfer-Encoding 覆盖 Content-Length」）。请求行前的空行
+    （RFC 9112 §2.2）逐对剥离并计入上限，另有条数/字节上限（见 `MAX_LEADING_BLANK_LINES`）；
   - **语法与解析器对齐（P2）**：裸 CR/LF（未组成 CRLF）与折行续行（obs-fold）
     直接 400 `request.invalid_header_syntax`。h11 接受裸 LF 作行终止符、把折行
     并入上一头值，若扫描器按 CRLF + 宽松解析分帧，两者会分道扬镳（折行
@@ -336,6 +340,8 @@ class _RequestHeadScanner:
        （逗号列表/非数字/正负号/前导零/多值不等 → `invalid` 400），绝不退化成
        「无 body」——那会让 body 被当成下一请求头、吞掉真实请求头（P1）。
     4. chunked 早拒：`Transfer-Encoding: chunked` → `chunked`（协议层 411）。
+       **chunked 优先于 CL 校验**：带 chunked 时不做 CL 分帧，歧义 CL 也回 411
+       （RFC 9112 §6.1「Transfer-Encoding 覆盖 Content-Length」；见 `_inspect_raw_head`）。
     5. 前导空行限制：请求行前的 CRLF 逐对剥离并计入上限，条数/字节超限 → `too_large`。
 
     **升级不在这里靠 header 猜测**：只有头段严格镜像 uvicorn 的升级判定
@@ -611,6 +617,19 @@ def _inspect_raw_head(raw: bytes) -> tuple[bool, int, bool] | None:
     `Upgrade` 的值转小写后精确等于 `websocket`）。旧实现用「任一 Connection 含
     upgrade + Upgrade 含 websocket 子串」，`Upgrade: websocket, h2c` 这类 lookalike
     会骗扫描器永久停扫（P1-2）。
+
+    **chunked 优先于 CL 校验（P3-3 口径）**：`Transfer-Encoding: chunked` 存在时，
+    即便 `Content-Length` 是歧义值也返回 `chunked=True`（不回 `None`）。理由：RFC 9112
+    §6.1「Transfer-Encoding 覆盖 Content-Length」——带 chunked 的报文按 chunked 分帧，
+    CL 被忽略；本项目对 chunked 统一 411（`_SCAN_CHUNKED`，不做 body 分帧），CL 歧义
+    与否都不影响分帧。因此「歧义 CL + chunked」回 411 `request.chunked_not_allowed`，
+    而不是 400 `request.invalid_header_syntax`（两者都拒绝、都关连接，411 是 chunked
+    的统一口径）。
+
+    头名用 `name.strip()` 识别：这比解析器**宽松**（`Content-Length : 80` 这类冒号前
+    OWS 的非法行解析器会拒，扫描器仍认得），但能通过解析器的头名不含首尾空白
+    （RFC 7230 `field-name = token`），此时 strip 是恒等变换，两者识别一致——所以
+    扫描器不会因此**比解析器更严格**误拒合法请求，安全由解析器兜底（P3-2）。
     """
     chunked = False
     connection_upgrade = False
@@ -635,9 +654,11 @@ def _inspect_raw_head(raw: bytes) -> tuple[bool, int, bool] | None:
         elif lowered == b"upgrade":
             upgrade_value = value.strip().lower()
     length = _content_length_from_values(content_lengths)
-    if length is None:
+    # chunked 优先：带 chunked 时不因 CL 歧义回 None（见 docstring）。chunked 时
+    # length 不参与分帧（调用方直接 `_SCAN_CHUNKED`），保留真实值只为可读性。
+    if length is None and not chunked:
         return None
-    return chunked, length, connection_upgrade and upgrade_value == b"websocket"
+    return chunked, (length or 0), connection_upgrade and upgrade_value == b"websocket"
 
 
 class _Deadline:
