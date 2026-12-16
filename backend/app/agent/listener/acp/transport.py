@@ -60,11 +60,11 @@ logger = logging.getLogger(__name__)
 
 #: ACP 协议版本：只实现 v1（v2 仍是 Preview，不声明即不会被协商）
 ACP_PROTOCOL_VERSION = 1
-#: 握手（initialize / session/new）超时：adapter 起不来不该让用户等满整轮 run_timeout。
+#: 握手（initialize / session/new）阈值：adapter 起不来不该让用户等满整轮 run_timeout。
 #: 这一段包含进程启动，慢机器上偶尔要几秒，所以只覆盖「第一次说话」。
 HANDSHAKE_TIMEOUT_SECONDS = 60.0
-#: `session/load` 超时：与握手分开——load 只发生在 adapter 已经回过 initialize 之后，
-#: 不该再和进程启动共额度（否则慢启动会被误判成「复用超时」并多换一次进程）。
+#: `session/load` 阈值：每个 RPC 各自 `wait_for` 一次、各拿一份完整预算，与握手互不扣减；
+#: 拆成独立常量是为了能单独调/单独测，默认值仍与握手阈值相同。
 SESSION_LOAD_TIMEOUT_SECONDS = 60.0
 #: 已发 session/cancel 后等 adapter 自己收尾的宽限期
 CANCEL_GRACE_SECONDS = 5.0
@@ -163,6 +163,28 @@ class AcpReuseTimeout(RuntimeError):
 
     由 daemon 换一个新进程、不带复用号重跑本轮（复用只是优化，不能把轮次拖死）。
     """
+
+
+class _AcpHandshakeTimeout(TimeoutError):
+    """握手（initialize / session/new）超时，带阶段与本次预算。
+
+    每个握手 RPC 各自 `wait_for` 一次、各拿一份完整预算，不存在「扣掉前面用掉的
+    剩余时间」。区分出这个类型只为一件事：收场日志能准确写清是哪一段超时，不会把
+    `on_progress` / `on_system_prompt` 这类回调抛出的 TimeoutError 误标成握手。
+    """
+
+    def __init__(self, phase: str, budget: float) -> None:
+        super().__init__(f"{phase} 未在 {budget:.1f}s 内返回")
+        self.phase = phase
+        self.budget = budget
+
+
+async def _wait_handshake(awaitable: Awaitable[Any], *, phase: str, budget: float) -> Any:
+    """等一个握手 RPC：超时转成带阶段的 `_AcpHandshakeTimeout`，时限本身不动。"""
+    try:
+        return await asyncio.wait_for(awaitable, timeout=budget)
+    except TimeoutError as exc:
+        raise _AcpHandshakeTimeout(phase, budget) from exc
 
 
 class _AcpRpcError(RuntimeError):
@@ -1242,10 +1264,8 @@ async def run_acp_streaming(
     # 真实的超时/崩溃原因整个盖掉，用户只看到「这轮失败」）。
     # item 243 S1b：`session/load` 失败、已退回 `session/new` 全量（回退率要能算）。
     load_failed = False
-    # 只用于握手超时归因：initialize 与 session/new 是两段，日志不能都写「握手」。
-    handshake_phase = "initialize"
     try:
-        init = await asyncio.wait_for(
+        init = await _wait_handshake(
             request(
                 "initialize",
                 {
@@ -1257,7 +1277,8 @@ async def run_acp_streaming(
                     "clientInfo": {"name": "ashare-arena-listener", "version": __version__},
                 },
             ),
-            timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+            phase="initialize",
+            budget=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
         )
         protocol_version = init.get("protocolVersion")
         if protocol_version not in (None, ACP_PROTOCOL_VERSION):
@@ -1354,7 +1375,6 @@ async def run_acp_streaming(
                     if on_progress is not None:
                         await on_progress("上一轮会话不可用，已新开本轮会话")
         if not acp_session_id:
-            handshake_phase = "session/new"
             new_params: dict[str, Any] = {"cwd": str(cwd), "mcpServers": servers}
             try:
                 new_channel = system_prompt_channel(
@@ -1368,9 +1388,10 @@ async def run_acp_streaming(
             if new_channel != SYSTEM_CHANNEL_INLINE:
                 new_params["systemPrompt"] = system_prompt_params(system_prompt)
             try:
-                new_session = await asyncio.wait_for(
+                new_session = await _wait_handshake(
                     request("session/new", new_params),
-                    timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                    phase="session/new",
+                    budget=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
                 )
             except (
                 _AcpRpcError,
@@ -1388,9 +1409,10 @@ async def run_acp_streaming(
                 )
                 new_params.pop("systemPrompt")
                 new_channel = SYSTEM_CHANNEL_INLINE
-                new_session = await asyncio.wait_for(
+                new_session = await _wait_handshake(
                     request("session/new", new_params),
-                    timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                    phase="session/new",
+                    budget=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
                 )
             acp_session_id = str(
                 new_session.get("sessionId") or new_session.get("session_id") or ""
@@ -1503,18 +1525,25 @@ async def run_acp_streaming(
         # 复用超时不是本轮失败：daemon 看到这个 code 会换新进程、不带复用号重跑
         status["error"] = redact_secrets(str(exc))
         status["error_code"] = "reuse_timeout"
-    except TimeoutError:
-        # 走到这里只可能是握手（initialize / session/new）：session/load 超时在上面已经
-        # 转成 AcpReuseTimeout，prompt 超时在更内层单独处理。按 timed_out 收场，不写
-        # error_code（不是 crash/protocol，也不该让 daemon 当成复用失败去换会话）。
+    except TimeoutError as exc:
+        # 握手超时（initialize / session/new）由 `_wait_handshake` 标好阶段；其余
+        # TimeoutError 可能来自 `on_progress` / `on_system_prompt` 等回调，不能写成
+        # 「握手超时」。`session/load` 与 prompt 超时在各自内层已处理，到不了这里。
         status["timed_out"] = True
         status["stop_reason"] = "timeout"
-        logger.warning(
-            "ACP 握手超时（%s 未在 %.1fs 内返回，cli=%s），本轮按超时收场",
-            handshake_phase,
-            min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
-            cli,
-        )
+        if isinstance(exc, _AcpHandshakeTimeout):
+            logger.warning(
+                "ACP 握手超时（%s 未在 %.1fs 内返回，cli=%s），本轮按超时收场",
+                exc.phase,
+                exc.budget,
+                cli,
+            )
+        else:
+            logger.warning(
+                "ACP 非握手阶段超时（cli=%s，%s），本轮按超时收场",
+                cli,
+                exc.__class__.__name__,
+            )
         await _kill_tree(process)
     except (OSError, ValueError) as exc:
         status["error"] = redact_secrets(f"ACP 协议失败：{exc}")

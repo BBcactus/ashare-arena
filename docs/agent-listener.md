@@ -862,13 +862,14 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
    - 超时：adapter 可能已经卡死，杀进程树后重跑一次（`error_code=reuse_timeout` → daemon 清
      复用号、`attempt=1`、重发全量 prompt），progress 同一句话。
 
-   两段超时预算**分开计时**：`initialize` / `session/new` 用 `HANDSHAKE_TIMEOUT_SECONDS`
-   （含进程启动，慢机器上偶尔要几秒），`session/load` 用 `SESSION_LOAD_TIMEOUT_SECONDS`
-   （只覆盖 adapter 已就绪后的加载，不与进程启动共额度）。握手阶段失败按原分类收场：
-   超时 → `timed_out`（不写 `error_code`），RPC 错误 → `protocol`，进程退出 → `crash`；
-   这三种都不会写 `reuse_timeout`、不会置 `load_failed`，也不会出现「复用失败」的用户文案。
-   旧实现把 `load_failed` 初值放在 `session/load` 之前，握手先失败时收尾会读未绑定变量抛
-   `UnboundLocalError`，把真实原因盖成「这轮莫名失败」（listener 1.2.25 修）。
+   两段阈值**各自独立**：每次 RPC 都有自己的 `wait_for` 与完整时限，互不扣减。
+   `initialize` / `session/new` 用 `HANDSHAKE_TIMEOUT_SECONDS`（含进程启动，慢机器上偶尔要
+   几秒），`session/load` 用 `SESSION_LOAD_TIMEOUT_SECONDS`；拆开只是让两段能分别调、分别测，
+   默认值都是 60s。握手阶段失败按原分类收场：超时 → `timed_out`（不写 `error_code`），
+   RPC 错误 → `protocol`，进程退出 → `crash`；这三种都不会写 `reuse_timeout`、不会置
+   `load_failed`，也不会出现「复用失败」的用户文案。旧实现把 `load_failed` 初值放在
+   `session/load` 之前，握手先失败时收尾会读未绑定变量抛 `UnboundLocalError`（两个新增用例
+   在基线上确定性复现），把真实原因盖成「这轮莫名失败」（listener 1.2.25 修）。
 
 **可观测**：`turn.timing.acp_session_reused`（true/false）＋ listener 一行
 `acp.session session=<id> cli=<cli> reused=<bool> reason=<原因>`。日志不打印会话号之外的上下文内容。
