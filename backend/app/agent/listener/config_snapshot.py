@@ -217,6 +217,11 @@ def current_config_text(ctx: Any) -> str:
             account_parts.append(label)
         lines.append("- 账户（显示与软打法）：" + "；".join(account_parts))
     lines.append(
+        "- 纪律与习惯：选股/买入/复盘前用 `memory_scene`（scene=screen/buy/review，"
+        "或 `discipline_list`）直取有效核心提醒/检查习惯/有效约束；近 60 日收盘涨停筛选是"
+        "可选条件 `limit_up_seal_60d`，默认不启用，只有明确配置才生效。"
+    )
+    lines.append(
         "- 本段每轮按服务端当前值整份下发，**优先于会话里较早的 system / 配置 / 订阅 / "
         "角色文案**：连续修改只反映最终有效值，配置事件丢失也会在下一轮对账。"
         "权限、mandate、允许板块与工具契约不在此段；它们变了会重建会话并在交接卡里说明。"

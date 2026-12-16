@@ -49,6 +49,7 @@ from app.trading.application.contest_gate import ensure_contest_trading_open
 from app.trading.application.events import order_event, rejected_event
 from app.trading.application.kill_switch import ensure_not_killed
 from app.trading.application.mandate import ensure_day_start_equity
+from app.trading.application.preparation import run_buy_preparation_checks
 from app.trading.application.protection import (
     build_protection_triggers,
     cancel_triggers,
@@ -86,7 +87,7 @@ from app.trading.domain.models import (
     money,
     replace_delta,
 )
-from app.trading.domain.ports import MarketReadPort, TradingRepository
+from app.trading.domain.ports import MarketReadPort, SceneMemoryPort, TradingRepository
 from app.trading.domain.price_band import check_price
 from app.trading.domain.rejections import scope_of
 from app.trading.domain.scope import READ_SCOPE_OWNER, ReadScope
@@ -577,7 +578,8 @@ async def _buy_risk_gates(
     today: date,
     now: datetime,
     limit_up_history: LimitUpHistoryPort | None = None,
-) -> None:
+    scene_memory: SceneMemoryPort | None = None,
+) -> dict | None:
     """买单的平台授权/风控闸门（place_order 与 replace_order 共用）。
 
     调用方必须已持有账户 advisory + 账户行锁，并在锁内调用：这里会读持仓快照、
@@ -730,6 +732,14 @@ async def _buy_risk_gates(
                 "violations": [v.code for v in violations],
             },
         )
+    return await run_buy_preparation_checks(
+        scene_memory,
+        agent_id=agent_id,
+        code=code,
+        today=today,
+        now=now,
+        limit_up_history=limit_up_history,
+    )
 
 
 class _IdempotencyReplayConflict(Conflict):
@@ -753,6 +763,7 @@ async def place_order(
     now: datetime | None = None,
     protection_health: Callable[[], dict] | None = None,
     limit_up_history: LimitUpHistoryPort | None = None,
+    scene_memory: SceneMemoryPort | None = None,
 ) -> ToolResult:
     now = now or now_cn()
     side = parse_side(cmd.side)
@@ -792,6 +803,7 @@ async def place_order(
                 duplicate=True,
             )
 
+    preparation: dict[str, object] | None = None
     try:
         # ---- 保护可用性闸门（§5.12 风险第 1 行）----
         # 放在身份/比赛/行情判定之前：引擎 stale 是平台自身故障，先拒可以避免
@@ -986,7 +998,7 @@ async def place_order(
                 )
 
         if side is Side.BUY and not risk_trigger:
-            await _buy_risk_gates(
+            preparation = await _buy_risk_gates(
                 repo,
                 account=account,
                 agent_id=cmd.agent_id,
@@ -998,7 +1010,26 @@ async def place_order(
                 today=today,
                 now=now,
                 limit_up_history=limit_up_history,
+                scene_memory=scene_memory,
             )
+            if preparation is not None and (
+                preparation.get("checks") or preparation.get("error")
+            ):
+                await _audit(
+                    repo,
+                    action="memory.prepare_check",
+                    result="success",
+                    actor_id=actor_id,
+                    subject_type="preparation",
+                    subject_id=code,
+                    detail={
+                        "scene": "buy",
+                        "account_id": str(account.id),
+                        "agent_id": str(cmd.agent_id) if cmd.agent_id else None,
+                        "code": code,
+                        "preparation": preparation,
+                    },
+                )
 
         # ---- 入队 + 冻结（冻结按限价算，成交按实际价算） ----
         order = Order(
@@ -1082,6 +1113,7 @@ async def place_order(
                 # 只用于事后复盘/归因，不再参与任何额度计算（item 480）。
                 ORDER_ACCESS_KEY: access_value,
                 "session_id": cmd.session_id,
+                "preparation": preparation,
             },
         )
         await repo.commit()
@@ -1099,14 +1131,15 @@ async def place_order(
                 f"；{window.phase.value} 排队单：参考价用最近可得行情"
                 f"（as_of={quote.as_of.isoformat()}，age≈{age:.0f}s）"
             )
+        fact_extra: dict[str, object] = {
+            "quote": _quote_payload(quote),
+            "gaps": [book_gap] if book_gap else [],
+            "protection": protection,
+        }
+        if preparation is not None:
+            fact_extra["preparation"] = preparation
         return ok(
-            _order_fact(
-                order,
-                account,
-                quote=_quote_payload(quote),
-                gaps=[book_gap] if book_gap else [],
-                protection=protection,
-            ),
+            _order_fact(order, account, **fact_extra),
             evidence=evidence,
             as_of=quote.as_of,
         )
@@ -1324,6 +1357,7 @@ async def replace_order(
     session_id: str | None = None,
     now: datetime | None = None,
     limit_up_history: LimitUpHistoryPort | None = None,
+    scene_memory: SceneMemoryPort | None = None,
 ) -> ToolResult:
     """改单：单事务原子「撤旧 + 建新」（执行链 §7.1）。
 
@@ -1509,6 +1543,7 @@ async def replace_order(
     )
 
     mutated = False
+    preparation: dict[str, object] | None = None
     try:
         if not await repo.try_lock_account(account.id):
             raise Conflict("账户正在记账，请稍后重试", code="account.busy")
@@ -1627,7 +1662,7 @@ async def replace_order(
         # 买单不再区分「加仓还是减仓」：减量/降价同样过闸，口径与 place_order
         # 一致（design §7.8 已显式记录这一取舍）。
         if side is Side.BUY:
-            await _buy_risk_gates(
+            preparation = await _buy_risk_gates(
                 repo,
                 account=account,
                 # 新单仍归属原委托的 agent：授权/日频按「这笔单是谁的」判。
@@ -1640,7 +1675,26 @@ async def replace_order(
                 today=today,
                 now=now,
                 limit_up_history=limit_up_history,
+                scene_memory=scene_memory,
             )
+            if preparation is not None and (
+                preparation.get("checks") or preparation.get("error")
+            ):
+                await _audit(
+                    repo,
+                    action="memory.prepare_check",
+                    result="success",
+                    actor_id=actor_id,
+                    subject_type="preparation",
+                    subject_id=code,
+                    detail={
+                        "scene": "buy",
+                        "account_id": str(account.id),
+                        "agent_id": str(order.agent_id) if order.agent_id else None,
+                        "code": code,
+                        "preparation": preparation,
+                    },
+                )
 
         if order.filled_qty == qty:
             new_status = OrderStatus.FILLED
@@ -1732,6 +1786,7 @@ async def replace_order(
                 "cancelled_reason": REPLACE_CANCEL_REASON,
                 "replaced_by_order_id": new_order.id,
                 "reason": reason,
+                "preparation": preparation,
             },
         )
         await repo.commit()
@@ -1814,6 +1869,7 @@ async def replace_order(
             "last_match_skip": new_order.last_match_skip,
             "last_match_at": new_order.last_match_at,
             "submitted_at": new_order.submitted_at,
+            **({"preparation": preparation} if preparation is not None else {}),
         },
         evidence=evidence,
         as_of=now,

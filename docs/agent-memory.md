@@ -128,6 +128,24 @@ related: [[risk-rules]], [[position-management]]
 - 谁读：`agenda_list`（默认不含 `done`/`dropped`）、前端「记忆」tab 的「惦记着的事」；**唤醒 prompt 不读议程**，到点靠事件本身。
 - 失效：到点不会自动消失，必须 `agenda_done` 收口；`result_note_id` **可以为空**——没留下结论 note 也能收尾，或先收尾再补笔记（补了也不会回填到这条议程）。`dropped` 目前只在 REST `/agenda/{id}/close` 暴露，MCP 面只有 `agenda_done`。
 
+### 纪律与习惯（`memory/disciplines/*.md`，2026-12-16）
+
+- 四类记录共用主题文件格式：`review_suggestion`（复盘建议）、`core_reminder`（核心提醒）、
+  `check_habit`（检查习惯）、`active_constraint`（有效约束）；正文固定五段（结论 / 来源 / 适用范围 /
+  反例 / 修订记录）+ 机器可读的 ` ```arena-discipline ` JSON 块。文件仍走 `agent_memory_file` 快照与
+  同步，不新增记忆表。
+- 来源与生效：复盘只许提出待验证建议/检查习惯，不能直接建约束（`discipline.review_cannot_constrain`）；
+  owner 在 `/api/v1/my/agents/{id}/disciplines` 确认、修改、撤销，写入带版本号与审计。已撤销留
+  tombstone，旧文件/旧摘要/相似记忆都不能复活（`discipline.withdrawn_locked`）；过期或被替代项在
+  `effective_disciplines` 读取时过滤，不靠归档。
+- 场景必取：`POST /api/v1/agents/{id}/memory/scene`（工具 `memory_scene`）直接读有效项并分组；
+  带 `codes` 时对 `check_habit` 一次批量执行检查，与选股/买入规则共用同一评估器与事实快照。
+- 硬约束：`active_constraint` 必须引用 `trade_rule.id`；实际拦截由 `no_buy_if_limit_up_within`
+  在 `place_order`/`replace_order` 的 BUY 闸门执行（SELL 不经过）。检查习惯的结果只作提示并记录，
+  不阻断买入。
+- agent 工具：`discipline_list`、`discipline_propose`、`memory_scene`；`review` 场景唤醒时先用
+  `memory_scene(scene=review)` 取有效项，再用 `discipline_propose` 落待验证结论与证据。
+
 ### agent_memory_file（文件快照）—— “我那几份文件上次长什么样”
 
 - 一句话：workdir 里每份记忆文件的最近一次上传全文，`(agent_id, path)` 一行，`version` 是乐观锁。

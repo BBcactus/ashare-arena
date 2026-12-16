@@ -189,8 +189,8 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 静默补看 + 异构合批 | **另一分支实现**；本片只定契约与接点 | §2.7；本片不改事件 publish/claim、合批、静默、`wake_done`、事件 UI |
 | 后台摘要 / `memory/session/` | P1，未实现 | §8；本片留水位/幂等/交接优先的接点 |
 | `session_search` / 原话检索 | P1，未实现 | §9 |
-| 核心记忆常驻/场景必取 | P0 约定 + P1 工具 | §4；本片只落 prompt 接点 |
-| 60 日涨停评估器 | P1，未实现 | §7 |
+| 核心记忆常驻/场景必取 | 本分支实现（PR 待合并） | §4；`agent/domain/discipline.py`（`memory/disciplines/*.md` 四类记录 + 版本/撤回/过期/替代）、`/agents/{id}/memory/scene`、`memory_scene` / `discipline_list` / `discipline_propose` 工具、prompt 指针；常驻仍以文件可见，不新增记忆表 |
+| 60 日涨停评估器 + 选股/买入入口 | 本分支实现（PR 待合并） | §7；`analysis/domain/limit_up_history.py` + 只读批量端口；选股字段 `limit_up_seal_60d`；交易规则 `no_buy_if_limit_up_within`（`days/min_times/account_ids`，只拦 BUY）；复盘提议→owner 确认→撤销闭环见 `/my/agents/{id}/disciplines` |
 | 承诺执行证据 | P1，未实现 | §6 |
 
 ### 2.7 静默补看与异构合批（设计契约，交事件分支实现）
@@ -565,6 +565,8 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 数据源 | `zt_pool` 收盘封板池、`zb_pool` 触板池；`is_limit_up`、`board_count` | 窗口内缺日没有统一完整性检查；`pullback_to_ma` 在窗口不足时返回 `insufficient`，但“已知停牌”和“真实缺数据”是否区分要按实现核对；提案要求区分，不能假定已覆盖 |
 
 **结论：当前不支持“近 60 日曾涨停”的独立筛选和买入前硬拦截。** 设计稿只能把它标为待扩展，
+（2026-12-16 更新：本分支已补上评估器、筛选字段 `limit_up_seal_60d` 与买入前规则
+`no_buy_if_limit_up_within`，默认不启用；账户级限定用 `account_ids` 只在当前 agent 已绑定账户内生效。）
 不能写成“已有能力”。
 
 ### 7.5 提案：一个定义，两个入口【提案】

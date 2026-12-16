@@ -1851,6 +1851,13 @@ created_at       timestamptz
 > 报错头是什么」，置空后这些都看不到。`chat_message`（owner 对话）不在清理范围。
 
 ### agent_memory_file（记忆文件的服务端快照，item 243 S4）
+> 纪律与习惯不新增表：四类记录（复盘建议 / 核心提醒 / 检查习惯 / 有效约束）以
+> `memory/disciplines/<id>.md` 主题文件保存，正文带五段（结论 / 来源 / 适用范围 / 反例 / 修订记录）
+> 与受校验的 ` ```arena-discipline ` JSON 块；`status` 为 `active`/`withdrawn`（撤回留 tombstone，
+> 场景读取与复盘提议都不能复活它），过期与替代在读取时按 `expires_on` / `supersedes` 计算。
+> 有效约束只引用 `trade_rule.id`，执行仍走交易规则闸门。写入/确认/撤销落审计
+> `discipline.propose` / `discipline.update` / `discipline.withdraw`，场景必取与买入前检查落
+> `memory.scene_prepare` / `memory.prepare_check`。
 ```
 agent_memory_file      -- 一份文件一行：workdir 里的 MEMORY.md / memory/**.md 的最近快照
 id              bigint PK

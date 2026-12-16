@@ -90,6 +90,8 @@ def _ctx(**overrides) -> WakeContext:
 #: 主动记忆第一片再重生成一次：full 与 resume 都新增「本轮生效配置」动态段（软配置每轮
 #: 按服务端当前值下发，旧会话里的同类文本不再可信）。这是有意的行为变更，不是字节漂移；
 #: 除该段外其余段落未动（可用 `git diff` 对照旧 golden 验证）。
+#: 主动记忆第二片再重生成一次：新增 discipline_list / discipline_propose / memory_scene 工具行，
+#: 本轮生效配置段追加纪律指针；有意行为变更，不是字节漂移。
 CASES = {
     "trading_held_full_context": (
         _ctx(),

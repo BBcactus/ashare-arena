@@ -2276,8 +2276,11 @@ def _trading_review(ctx: WakeContext) -> str:
         "「我当时依据什么、下次同样依据还成立吗」的，才算可复制的经验。\n"
         "3. **提炼 1–2 条能照着做的规则**：写成「什么条件下做什么/不做什么」，"
         "带今天的成交或数据作证据；空泛的「要谨慎」不算教训。\n"
-        "4. **落教训**：把结论写进你的长期记忆（主题文件 + `MEMORY.md` 索引）；"
-        "如果 write 进记忆不够硬，把能机械执行的判据用 `rule_add` 写成规则。\n"
+        "4. **落教训**：先调 `memory_scene`（scene=review）看已有提醒/习惯/约束。"
+        "把结论写进你的长期记忆（主题文件 + `MEMORY.md` 索引），并用 `discipline_propose` "
+        "落成**待验证提醒或检查习惯**（带 date/标的结果等 evidence 与反例）；"
+        "一次亏损不能自动升级为交易禁令——更硬的约束必须由授权用户确认范围后建立，"
+        "不要因为单次亏损直接 `rule_add` 成禁令。\n"
         "5. **收尾**：用 `wake_done` 收尾。复盘有产出用 `outcome=acted`，summary 写"
         "「今日 N 笔、收益 X%、提炼 K 条教训」；看了一遍但今天确实没有值得总结的，"
         "`outcome=noop` 也可以——复盘不强迫你写结论，但不要为了交差编一条。"
@@ -2802,6 +2805,9 @@ _TOOL_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
                 "event_list",
                 "task_list",
                 "memory_search",
+                "discipline_list",
+                "discipline_propose",
+                "memory_scene",
                 "desk_set",
                 "agenda_add",
                 "agenda_done",

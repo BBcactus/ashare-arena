@@ -433,6 +433,12 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
 | `forbid_board_buy` | `{"boards": ["gem","star"]}` | `board_of(code)` 命中即拒（中英文板块名都收） | `rule.forbid_board_buy` |
 | `stop_loss` | `{"pct": 8}` | 已有持仓且现价 ≤ 成本×(1−pct%) 时拒加仓 | `rule.stop_loss` |
 | `max_orders_per_day` | `{"max_orders": 10}` | 该 agent **当日全部账户**已入队委托数 ≥ N 即拒 | `rule.max_orders_per_day` |
+| `no_buy_if_limit_up_within` | `{"days": 60, "min_times": 1, "account_ids": []}` | 近 N 个已结束交易日（按交易日历、不含买入当日，盘中不算当天）收盘封板 ≥ min_times 次即拒；资料不足（窗口不可判定/上市不足/数据缺口）也拒；`complete_no_hit` 放行；`account_ids` 限定时只作用该 agent 已绑定的指定账户 | `rule.no_buy_if_limit_up_within` |
+
+- **近 60 日收盘涨停口径（2026-12-16）**：评估器 `analysis/domain/limit_up_history.py` 只读
+  `zt_pool`（收盘封板）与 `zb_pool`（触板，仅 `touch` 模式）；缺失/停牌/上市前日分开判定，
+  命中是完备正证据，不因别日未知推翻；不重算涨跌停价。选股字段 `limit_up_seal_60d` 与买入前检查
+  共用同一评估器与批量事实端口；检查习惯的结果只提示并写 `memory.prepare_check` 审计，不阻断。
 
 - **确定性**：只做预定义类型 + 严格参数校验（未知键 422 `rule.invalid_params`），不做自然语言规则
   ——LLM 判命中不可复现，会破坏「硬约束」。
@@ -444,14 +450,16 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
   owner 管理端后续停用，本轮只落字段与 `set_rule_enabled` 用例，不开管理端页面。
 - **感知面（2026-12-07 补齐，审计缺口 #6）**：规则以前只有 agent 自己看得到——被拒的人（owner）
   和后台都不知道撞了 agent 哪条纪律。现在三处都能看见，写入口仍只有 agent 自己的
-  `rule_add` / `rule_remove`（owner 替 agent 改纪律会让「复盘出来的约束」失去意义）：
+  `rule_add` / `rule_remove`，或 owner 对自己 agent 用 `/api/v1/my/agents/{id}/rules` 的
+  POST/PATCH/DELETE 管理 `source=owner` 的规则（agent 自设的 `source=agent` 规则 owner 只读，
+  改/撤返回 403 `rule.source_readonly`）：
   - agent：`rule_list`（工具返回 `{rules, count, enabled_count, supported_types}`）；
   - owner：`GET /api/v1/my/agents/{agent_id}/rules`（归属校验，非本人 404），用户端 agent 概览「交易规则」卡；
   - admin：`GET /api/v1/admin/agents/{agent_id}/rules`（权限点 `agent:agent:read`），后台 agent 详情的「规则」页。
   三处共用 `rules_payload()`（`backend/app/trading/application/rules.py`），字段、中文名、类型目录同一份，
   否则「为什么被拒」会对不上。账户级 `AccountRules`（板块 / 打法 / 禁买）另有感知面：用户端账户详情
   「执行边界」只读卡、admin 账户明细读写（`PATCH /admin/accounts/{id}/rules`）。
-- **测试**：`backend/tests/test_trade_rules.py`（五类规则的通过/拒绝/边界、CRUD 归属、下单链拦截）。
+- **测试**：`backend/tests/test_trade_rules.py`、`test_trade_rules_limit_up.py`（六类规则的通过/拒绝/边界、CRUD 归属、下单链拦截、盘中与资料不足边界）。
 
 ## 六、四闸门（**不建设**，2026-11-22 决策）
 

@@ -741,3 +741,29 @@ class TradingRepository(Protocol):
     async def rollback(self) -> None: ...
 
     async def flush(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SceneCheckHabit:
+    """买入场景适用的检查习惯（来自 `memory/disciplines/` 有效记录，非硬约束）。"""
+
+    item_id: str
+    title: str
+    check: str
+    check_params: dict[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class SceneMemorySnapshot:
+    """场景直取的有效项快照：只含 active/未过期/未撤销，不注入历史。"""
+
+    reminders: tuple[str, ...] = ()
+    check_habits: tuple[SceneCheckHabit, ...] = ()
+    suggestions: tuple[str, ...] = ()
+    constraints: tuple[dict[str, object], ...] = ()
+
+
+class SceneMemoryPort(Protocol):
+    """买入前读取 agent 的适用习惯/提醒（由 trading/infrastructure 适配）。"""
+
+    async def load_buy_scene(self, agent_id: UUID) -> SceneMemorySnapshot: ...

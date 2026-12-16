@@ -128,10 +128,17 @@ code_anchor: [backend/app]
 | GET | `/my/agents/{agent_id}/events?page=&page_size=&category=` | 事件时间线（关于它的 ∪ 投递给它的）；`category` ∈ `trade/market/risk/plan/memory/system`，非法值 400 |
 | GET | `/my/agents/{agent_id}/actions?page=&page_size=` | 每轮执行：唤醒源、耗时、结果、token + 该轮时间窗内落库的 `note/plan/agenda` 产出 |
 | GET | `/my/agents/{agent_id}/notes?page=&page_size=` | 日记（`note` 表时间倒序分页，字段同 `ListNotes` 工具） |
-| GET | `/my/agents/{agent_id}/rules` | agent 自设交易规则（`trade_rule`，**只读**）：`{agent_id, rules[], count, enabled_count, supported_types[]}`，每条 `{id, agent_id, rule_type, label, params, enabled, source, note, created_at}`，`supported_types` 是五类规则的类型目录（含 `semantics`）。写入口仍只有 agent 自己的 `rule_add` / `rule_remove`——owner 替 agent 改纪律会让「复盘出来的约束」失去意义。别人的 agent **404** `agent.not_owned`。口径见 `risk-control.md` §五·补五 |
+| GET | `/my/agents/{agent_id}/rules` | 该 agent 的交易规则（`trade_rule`）：`{agent_id, rules[], count, enabled_count, supported_types[]}`，每条 `{id, agent_id, rule_type, label, params, enabled, source, note, created_at}`，`supported_types` 是六类规则目录（含 `semantics`）。`source` ∈ `agent`（agent 经 `rule_add` 自设）/ `owner`（owner 在用户端设置）。别人的 agent **404** `agent.not_owned`。口径见 `risk-control.md` §五·补五 |
+| POST | `/my/agents/{agent_id}/rules` | owner 新建规则 `{rule_type, params, note?}`（`source=owner`，写 `rule_add` 审计）；参数走同一套严格校验，`account_ids` 必须属于本 agent 已绑定账户（422 `rule.bad_account_scope`），同类型重复 409 `rule.duplicate` |
+| PATCH | `/my/agents/{agent_id}/rules/{rule_id}` | owner 修改 `source=owner` 规则的 `params` / `enabled` / `note`（`rule_update` 审计）；改/撤 `source=agent` 返回 403 `rule.source_readonly`；不是该 agent 的规则 404 |
+| DELETE | `/my/agents/{agent_id}/rules/{rule_id}` | owner 删除 `source=owner` 规则（`rule_remove` 审计）；`source=agent` 同样 403 `rule.source_readonly` |
 | GET | `/my/agents/{agent_id}/memory` | 记忆快照：`desk` + 活着的 `plan` + `agenda_item`（待办在前、最近收尾的在后，带结论摘要）+ `agenda_totals`（`{open: pending+due, closed: done}`，**独立 `count(*)` 全量数**，列表本身按 10 条截断，别拿 `agenda.length` 当总数）+ `notes.count`（空 agent 返回空值，不编造） |
 | GET | `/my/agents/{agent_id}/memory/files` | Owner 只读记忆文件清单（`items/count/total_size`），条目为 `path/sha256/size/version/updated_at/source=server`，不含正文 |
 | GET | `/my/agents/{agent_id}/memory/file?path=` | Owner 只读单文件完整服务端快照，`path` 必填；返回 `path/content/sha256/size/version/updated_at/source=server`。先验证 agent 归属；合法根文件与嵌套 `memory/**/*.md`，非法路径 422 `memory.invalid_path`，未上传 404 `memory.not_found`。不读本机文件、不写入、不共享到产出 |
+| GET | `/my/agents/{agent_id}/disciplines` | 该 agent 的纪律与习惯（`memory/disciplines/*.md`）：`{agent_id, items[], count, active_count, by_kind, kind_labels}`。每条含 `id/version/kind/title/status/source/scenes/reason/counterexample/evidence/check/check_params/rule_id/confirmed_by/expires_on/effective/expired`，并附 `rule`（引用的 trade_rule 状态或 null）、`rule_missing`、`recent_checks[]`（来自 `memory.prepare_check` / `memory.scene_prepare` 审计，最多 10 条） |
+| POST | `/my/agents/{agent_id}/disciplines` | owner 新建纪律/习惯（四类任选；`active_constraint` 必须带属于该 agent 的 `rule_id`，否则 422 `discipline.bad_rule_ref`），写 `discipline.update` 审计 |
+| PATCH | `/my/agents/{agent_id}/disciplines/{item_id}` | owner 确认、修改或停用/撤销：可改 `kind/title/scenes/reason/counterexample/evidence/check/check_params/rule_id/supersedes/expires_on/status`，版本 +1；`status=withdrawn` 写 `discipline.withdraw` 审计，其余写 `discipline.update` |
+| DELETE | `/my/agents/{agent_id}/disciplines/{item_id}` | owner 撤销（留 withdrawn tombstone，之后旧文件/相似记忆/复盘提议都不能复活），写 `discipline.withdraw` 审计 |
 | GET | `/my/agents/{agent_id}/memory/graph?status=` | Owner 只读记忆图谱：`memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 由服务端解析成 `nodes`（slug/path/title/description/tags/status/updated/related/links/backlinks/degree）+ `edges`（source→target）+ `tags`（tag → slugs）+ `scanned/count/statuses/scope/index_path`。`status` ∈ `active/archived/outdated`，不传不过滤、原样回显；非法值 422 `memory.graph.bad_status`。**不返回正文**，正文走上面的 `memory/file`。先验证 agent 归属（别人的 agent 404） |
 | GET | `/my/agents/{agent_id}/connect` | 接入总览：`base_url`、`urls{install_md, skill_md, stream}`、`mcp_config`（apikey 占位）、`onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt`。**用户通道**（JWT）+ 归属校验：只能签自己名下未软删 agent，他人/软删 404 `agent.not_owned`；停用 agent 409 `agent.disabled`（与直发 apikey 同口径）。重置口令（默认轮换 agent 凭据）后未兑换的码 403 `auth.pairing_code_stale` |
@@ -435,8 +442,8 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/analysis/screen/query` | 结构化选股（DSL）。body 即 DSL 对象：`trade_date`?、`where`（`and`/`or`/`not` 嵌套 + `{field,op,value}`）、`order_by`、`group_by`、`limit`(默认 50，上限 200)、`offset`、`include`、`sector_kind`?（`concept`/`industry`，缺省 `concept`）、`sector_name`?（锁定板块名，未命中回 `indicator.sector_ambiguous`）。返回 `fact.{trade_date,is_exact_date,data_version,universe_count,matched_count,items[],pagination,empty_reason}`，每条含 identity + 字段 + `matched[]` + `missing[]` |
-| POST | `/analysis/screen/explain` | 同一份 DSL，解释命中情况：`fact.{per_condition[],near_miss[],suggested_relaxations[],universe_count,matched_count,empty_reason}`（不返回个股列表） |
+| POST | `/analysis/screen/query` | 结构化选股（DSL）。body 即 DSL 对象：`trade_date`?、`where`（`and`/`or`/`not` 嵌套 + `{field,op,value}`）、`order_by`、`group_by`、`limit`(默认 50，上限 200)、`offset`、`include`、`sector_kind`?（`concept`/`industry`，缺省 `concept`）、`sector_name`?（锁定板块名，未命中回 `indicator.sector_ambiguous`）。返回 `fact.{trade_date,is_exact_date,data_version,universe_count,matched_count,items[],pagination,empty_reason}`，每条含 identity + 字段 + `matched[]` + `missing[]`。用到 P1 字段 `limit_up_seal_60d`（近 60 个已结束交易日收盘涨停：`hit`/`complete_no_hit`/`unknown`）时全 universe 一次批量评估，`fact.limit_up_history` 给窗口/计数/缺口，`items[].limit_up_history` 给命中日期或缺失理由；`unknown` 不命中并在 `missing` 记 `limit_up_seal_60d.unknown`。过滤先于全局排序/分页 |
+| POST | `/analysis/screen/explain` | 同一份 DSL，解释命中情况：`fact.{per_condition[],near_miss[],suggested_relaxations[],universe_count,matched_count,empty_reason,limit_up_history?}`（不返回个股列表） |
 | GET | `/analysis/screen/fields?category=&phase=` | 字段目录（92 项 = P0 45 + P1 47；`phase` 缺省只返回 P0）：`{name,label,category,type,unit,ops,params,source:{table,column},phase,queryable,sortable,groupable,description}`；`category` ∈ `quote`/`flow`/`valuation`/`sector`/`profile`，`phase` ∈ `P0`/`P1`/`P2` |
 
 > 参数名、算子、单位与空值语义见 [mcp-tools](mcp-tools.md) §三之八；`ratio` 一律小数（`0.05` = 5%），字段为 `null` 时任何条件都不命中并记进 `items[].missing`。错误码统一 `screen.*`（HTTP 422，走 `data.code`）。MCP 的 `screen_query`/`screen_explain`/`screen_fields` 只转这三个端点。
@@ -597,9 +604,12 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/agents/{agent_id}/memory/files` | 列全部记忆快照（含正文），每条带 `version` / `sha256` / `size`；listener 唤醒时拉它决定要不要下发 |
 | POST | `/agents/{agent_id}/memory/files` | 上传一份快照 `{path, content, base_version}`；`base_version` 对不上返回 **409**，`data.detail.current` 带服务端当前那份（含正文），调用方另存成本地 `*.server.md`，两边都不覆盖 |
 | DELETE | `/agents/{agent_id}/memory/files?path=` | 删除一份服务端快照（幂等）：`fact={path, deleted}`，`deleted=false` 表示本来就没有；listener 轮末把「以前同步过、现在本地已删/已归档」的路径推到这里，删了下次唤醒才不会补回原文；不动本地文件，落 `memory.delete` 审计 |
-| GET | `/admin/agents/{agent_id}/memory/graph?status=` | 管理后台只读记忆图谱（与 `/my/...` 同构，`agent:agent:read`）：节点 + 互引边 + 标签聚合，不返回正文 |
-| GET | `/admin/agents/{agent_id}/memory/file?path=` | 管理后台只读单文件快照（与 `/my/...` 同构，`agent:agent:read`），返回 `path/content/sha256/size/version/updated_at/source=server` |
-| GET | `/admin/agents/{agent_id}/rules` | agent 自设交易规则（与 `/my/...` 同构，`agent:agent:read`）：同 `rules/count/enabled_count/supported_types`，用于后台解释「这单为什么被 agent 自己的纪律拒了」。只读——后台不提供改/删 |
+| GET | `/agents/{agent_id}/memory/disciplines` | agent 查看自己的纪律与习惯（四类记录、生效/过期/已撤销、检查参数与引用规则 id），口径同 owner `GET /my/agents/{id}/disciplines`（不含 owner 专属的规则水化与最近复核） |
+| POST | `/agents/{agent_id}/memory/disciplines/proposals` | 复盘/agent 提出待验证记录 `{id, kind, title, scenes, reason, counterexample?, evidence?, check?, check_params?, source_ref?, supersedes?, expires_on?}`：`kind` 只许 `review_suggestion` / `check_habit`（不能直接建 `active_constraint` 或 `core_reminder`，422 `discipline.review_cannot_constrain`）；同 id 覆盖为 version+1，但不能覆盖 owner 记录（403 `discipline.owner_only`）或复活已撤销项（403 `discipline.withdrawn_locked`）；写 `discipline.propose` 审计 |
+| DELETE | `/agents/{agent_id}/memory/disciplines/{item_id}` | agent 撤销自己提出的记录（`status=withdrawn`，留 tombstone，写 `discipline.withdraw` 审计）；owner 记录或已确认记录返回 403 `discipline.owner_only` |
+| POST | `/agents/{agent_id}/memory/scene` | 场景必取 `{scene: screen\|buy\|review, codes?: [...≤500], as_of?}`：直接读有效纪律并按四类分组；有 `codes` 时对 `check_habit` 一次批量执行 `limit_up_seal_within` 检查，每条给每个标的 `status/reason/as_of/window/hit_dates/unknown_days/suspended_days/gap`；无数据端口时状态 `unknown` 带 `memory.check_unavailable`。写 `memory.scene_prepare` 审计 |
+| GET | `/admin/agents/{agent_id}/rules` | 该 agent 的交易规则（与 `/my/...` 同构，`agent:agent:read`）：同 `rules/count/enabled_count/supported_types`，用于后台解释「这单为什么被规则拒了」。只读——后台不提供改/删 |
+| GET | `/admin/agents/{agent_id}/disciplines` | 后台只读纪律/习惯诊断（`agent:agent:read`）：同 owner 列表结构（含 `rule`/`rule_missing`/`recent_checks`），不返回聊天转储 |
 
 - 路径只允许 `MEMORY.md` 或 `memory/**/*.md`（`400/422`，`code=memory.invalid_path`）；单文件 ≤256KB、单 agent 总量 ≤2MB（`422`，`code=memory.too_large`）。
 - 内容没变返回 `changed=false` 且版本不动；每次**内容变化** `version+1`。

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import contextlib
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -16,6 +16,12 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.application.activity import ListMyActivity
+from app.agent.application.disciplines import (
+    CreateDiscipline,
+    ListDisciplines,
+    UpdateDiscipline,
+    diagnose_disciplines,
+)
 from app.agent.application.feed import (
     GetAgentMemory,
     ListAgentActions,
@@ -103,6 +109,7 @@ from app.identity.infrastructure.throttle import SqlAuthThrottle
 from app.shared.agent_purge.sql_store import SqlAgentPurge
 from app.shared.audit.context import rate_limit_client_ip
 from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import list_audit
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -615,6 +622,179 @@ async def my_agent_rule_remove(user: UserDep, agent_id: UUID, rule_id: int):
         )
         await repo.commit()
     return api_ok({"rule_id": rule_id, "removed": True})
+
+
+class OwnerDisciplineCreateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(None, min_length=1, max_length=64)
+    kind: Literal["review_suggestion", "core_reminder", "check_habit", "active_constraint"]
+    title: str = Field(..., min_length=1, max_length=2000)
+    scenes: list[Literal["screen", "buy", "review"]] = Field(..., min_length=1, max_length=3)
+    reason: str = Field("", max_length=2000)
+    counterexample: str = Field("", max_length=2000)
+    evidence: list[str] = Field(default_factory=list, max_length=20)
+    check: str | None = None
+    check_params: dict[str, int] = Field(default_factory=dict)
+    rule_id: str | None = None
+    supersedes: list[str] = Field(default_factory=list, max_length=20)
+    expires_on: date | None = None
+    source_ref: str = Field("", max_length=2000)
+
+
+class OwnerDisciplinePatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[
+        "review_suggestion", "core_reminder", "check_habit", "active_constraint"
+    ] | None = None
+    title: str | None = Field(None, min_length=1, max_length=2000)
+    scenes: list[Literal["screen", "buy", "review"]] | None = Field(None, min_length=1, max_length=3)
+    reason: str | None = Field(None, max_length=2000)
+    counterexample: str | None = Field(None, max_length=2000)
+    evidence: list[str] | None = Field(None, max_length=20)
+    check: str | None = None
+    check_params: dict[str, int] | None = None
+    rule_id: str | None = None
+    supersedes: list[str] | None = Field(None, max_length=20)
+    expires_on: date | None = None
+    status: Literal["active", "withdrawn"] | None = None
+
+
+def _discipline_audit(
+    *, user: UserDep, action: str, agent_id: UUID, item: dict, detail: dict | None = None
+) -> AuditRecord:
+    return AuditRecord(
+        actor_type="owner",
+        actor_id=user.username,
+        action=action,
+        subject_type="agent_discipline",
+        subject_id=str(item["id"]),
+        result="success",
+        detail={
+            "agent_id": str(agent_id),
+            "kind": item["kind"],
+            "title": item["title"],
+            "version": item["version"],
+            "status": item["status"],
+            "source": item["source"],
+            **(detail or {}),
+        },
+    )
+
+
+def _check_rule_ref(rule_ids: set[str]):
+    def check(rule_id: str) -> None:
+        if str(rule_id) not in rule_ids:
+            raise InvalidArgument(
+                "rule_id 不存在或不属于该 agent 的规则", code="discipline.bad_rule_ref"
+            )
+
+    return check
+
+
+@router.get("/my/agents/{agent_id}/disciplines")
+async def my_agent_disciplines(user: UserDep, agent_id: UUID):
+    """核心提醒 / 检查习惯 / 有效约束 / 复盘建议，附最近复核结果与引用规则状态。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=owned)
+    async with session_scope() as session:
+        fact = await ListDisciplines(SqlAgentRepository(session)).execute(owned)
+        logs = []
+        for action in ("memory.scene_prepare", "memory.prepare_check"):
+            logs.extend(await list_audit(session, action=action, limit=200))
+    logs = [log for log in logs if str((log.get("detail") or {}).get("agent_id")) == str(owned)]
+    fact = diagnose_disciplines(fact, rules=rules, audit_logs=logs)
+    return api_ok({"agent_id": owned, **fact})
+
+
+@router.post("/my/agents/{agent_id}/disciplines")
+async def my_agent_discipline_create(
+    user: UserDep, agent_id: UUID, body: OwnerDisciplineCreateBody
+):
+    """授权用户新建核心提醒 / 检查习惯 / 有效约束（明确条件第一次生效即执行）。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=owned)
+    rule_ids = {str(r.id) for r in rules}
+    payload = body.model_dump()
+    if body.id is None:
+        payload.pop("id", None)
+    async with session_scope() as session:
+        item = await CreateDiscipline(SqlAgentRepository(session)).execute(
+            owned,
+            payload,
+            actor=user.username,
+            rule_id_check=_check_rule_ref(rule_ids),
+        )
+        await audit_record(
+            session,
+            _discipline_audit(
+                user=user,
+                action="discipline.update",
+                agent_id=owned,
+                item=item,
+                detail={"created": True, "rule_id": item.get("rule_id")},
+            ),
+        )
+        await session.commit()
+    return api_ok(item)
+
+
+@router.patch("/my/agents/{agent_id}/disciplines/{item_id}")
+async def my_agent_discipline_update(
+    user: UserDep, agent_id: UUID, item_id: str, body: OwnerDisciplinePatchBody
+):
+    """确认/升级/改范围/撤销：旧版本保留在修订记录，撤销写 tombstone 防复活。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=owned)
+    rule_ids = {str(r.id) for r in rules}
+    patch = body.model_dump(exclude_unset=True)
+    async with session_scope() as session:
+        item = await UpdateDiscipline(SqlAgentRepository(session)).execute(
+            owned,
+            item_id,
+            patch,
+            actor=user.username,
+            rule_id_check=_check_rule_ref(rule_ids),
+        )
+        action = "discipline.withdraw" if item["status"] == "withdrawn" else "discipline.update"
+        await audit_record(
+            session,
+            _discipline_audit(
+                user=user,
+                action=action,
+                agent_id=owned,
+                item=item,
+                detail={"changed": sorted(patch.keys()), "rule_id": item.get("rule_id")},
+            ),
+        )
+        await session.commit()
+    return api_ok(item)
+
+
+@router.delete("/my/agents/{agent_id}/disciplines/{item_id}")
+async def my_agent_discipline_withdraw(user: UserDep, agent_id: UUID, item_id: str):
+    """撤销一条纪律/习惯：写更高版本的 withdrawn 记录，旧笔记/摘要不能让它复活。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with session_scope() as session:
+        item = await UpdateDiscipline(SqlAgentRepository(session)).execute(
+            owned, item_id, {"status": "withdrawn"}, actor=user.username
+        )
+        await audit_record(
+            session,
+            _discipline_audit(
+                user=user,
+                action="discipline.withdraw",
+                agent_id=owned,
+                item=item,
+                detail={"changed": ["status"]},
+            ),
+        )
+        await session.commit()
+    return api_ok(item)
 
 
 @router.get("/my/agents/{agent_id}/history")

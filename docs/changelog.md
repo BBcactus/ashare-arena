@@ -34,6 +34,12 @@ code_anchor: []
 - **未覆盖 / 已知边界（取代本日志上文 #363 首轮条目里「`attach_ready_market_event` 只统计既有成员、不含根 payload」的说法——该边界本轮已修）**：① 已冻结（`attempts>0`）的超上限批不拆分，靠渲染预算 + 明细入口保证可操作（协议原子性，见上）；② 单个事件自身超 10000 字符正文时正文必然超出渲染预算，prompt 只给摘要 + ID；③ 修复前已残留的 33 条未领取批要到下次认领才拆分（无需数据修复，拆分幂等）；④ 本机 `public.alembic_version` 是仓库里已不存在的 `20261298_quiet_backlog`（#364 合并后改名 `20261299_quiet_backlog`），任何对 `ashare_arena_test.public` 的 `alembic upgrade head` 会先报找不到 revision，需 owner 自行 `alembic stamp`（本 PR 未触碰共享库）。
 
 
+### ✅ 已落地：主动记忆 P1——近 60 日收盘涨停筛选/买入复核 + 纪律与习惯闭环（2026-12-16）
+
+- **范围**：`backend/app/analysis/{domain/limit_up_history.py,application/limit_up_history_query.py,infrastructure/limit_up_history_repository.py}`（纯评估器 + 只读批量端口 + `zt_pool`/`zb_pool`/`kline_daily`/`securities`/`market_data_gap` 投影）、`analysis/domain/screen_fields.py` + `application/screen_query.py`（P1 字段 `limit_up_seal_60d`，一次批量、过滤先于排序分页）、`trading/{domain/trade_rule.py,application/rules.py,application/orders.py,application/preparation.py,infrastructure/scene_memory.py}`（第 6 类规则 `no_buy_if_limit_up_within {days,min_times,account_ids}`，只拦 BUY，覆盖直买/加仓/改单；检查习惯只提示不阻断）、`agent/{domain/discipline.py,application/disciplines.py,api/routes.py,api/mcp_server.py}`（`memory/disciplines/*.md` 四类记录、版本/撤销/过期/替代、`/memory/scene`）、`identity/api/user_routes.py`（owner 规则写入口 + 纪律确认/修改/撤销 + 最近复核）、`admin_agent_routes.py`（只读诊断）、`listener` prompt/config 指针（1.2.22→1.2.23）、MCP 工具 98→101、前端用户端规则卡/纪律面板与管理端诊断卡。无迁移（不新增表）。
+- **为什么**：设计定稿 §7 的近 60 个已结束交易日收盘涨停此前只有独立的纯判断（8f198103），没有入口；本片把它接成「默认不启用」的可选筛选条件与交易规则，并把复盘建议→owner 确认→筛选/买入共同复核→撤销不复活串成轻量纪律/习惯闭环，避免一次亏损或旧笔记自动升级为禁令。
+- **口径**：窗口 `[T-60, T-1]` 按交易日历且盘中不计当天；命中只认 `zt_pool` 收盘封板（`zb_pool` 触板仅在显式 `touch` 模式命中）；停牌/上市前/缺数据分开，`hit`/`complete_no_hit`/`unknown` 三态，硬规则下 `unknown` 不默认放行，检查习惯的 `unknown` 只提示并注明 gap。
+- **验证**：隔离临时 PG16（WSL Ubuntu-24.04，端口 55432，库 `arena_it_limits`，`alembic upgrade head` 至 `20261298_session_policy` 单头）上相关回归与行为用例 266 passed；全量/ruff/mypy/check_docs/check_holidays/前端 lint/typecheck/test/build 结果见 PR 说明。
 ### ✅ 已落地：item 161 第四轮 Codex 复核——Content-Length 歧义 fail-closed / 结束符搜索线性化 / 语法窗口口径（2026-12-16）
 
 - **范围**：`backend/app/core/http_protocols.py`（新增 `_parse_content_length` / `_content_length_from_values`；`_inspect_raw_head` 歧义 CL 返回 `None`、调用方判 `_SCAN_INVALID`；`_RequestHeadScanner` 新增 `_search_from` 增量游标与 `_search_bytes` 记账、`_terminator_search_bounds` 独立成方法；模块/类 docstring 同步）、`backend/tests/test_server_limits.py`（201 → 249：+48）、`docs/security.md`（P1 逗号列表口径 + P3 语法窗口口径）。无迁移（未改表结构/模型）。

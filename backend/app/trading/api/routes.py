@@ -385,6 +385,7 @@ async def replace_order(
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
             limit_up_history=container.limit_up_history,
+            scene_memory=container.scene_memory,
         )
     return api_ok(result.to_dict())
 
@@ -443,6 +444,7 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
             principal_id=identity.principal.id,
             protection_health=container.trigger_engine.health,
             limit_up_history=container.limit_up_history,
+            scene_memory=container.scene_memory,
         )
     return api_ok(result.to_dict())
 

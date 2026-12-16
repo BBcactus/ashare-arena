@@ -412,6 +412,9 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 46 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不返回 done/dropped，给 status 时精确筛（忽略 include_closed） |
 | 47 | `memory_search` | q, tags?, status?, limit=20 | 检索**自己**的 `memory/**/*.md`：q 子串匹配标题/description/正文（不区分大小写）；tags 多标签 AND；status 默认 active（`archived`/`outdated` 是旧结论，回看旧账才显式传）；只读、不返回全文（snippet 是命中点上下文，全文自己 Read `path`） |
 | 48 | `memory_file_delete` | path | 删除**自己**的一份记忆文件服务端快照（幂等）：`deleted=false` 表示服务端本来就没有，仍算成功、不要重试；只删快照不碰本地文件，归档到 `memory/archive/` 后调它，下次唤醒才不会把原文补回来 |
+| 99 | `discipline_list` | 无 | 列出自己的纪律与习惯规范记录（`memory/disciplines/*.md`）：核心提醒 / 检查习惯 / 有效约束 / 待验证复盘建议；`effective` 按 active、未过期、未被替代计算；有效约束只引用 `rule_id`，执行归交易规则闸门 |
+| 100 | `discipline_propose` | id, title, scenes, kind?, reason?, counterexample?, evidence?, check?, check_params?, source_ref?, supersedes?, expires_on? | 复盘提出待验证提醒或检查习惯（`kind` 仅 `review_suggestion` / `check_habit`，不能写 `core_reminder` / `active_constraint` / `rule_id`）；一次亏损不能自动升级为禁令，撤销后同 id 不能由复盘复活 |
+| 101 | `memory_scene` | **scene**（screen/buy/review）, codes?, as_of? | 场景必取有效项（不依赖向量/历史相似度），有标的时执行检查习惯并按与筛选/买入规则相同口径返回 hit / complete_no_hit / unknown；检查结果是提示不拦截下单 |
 
 参数边界：
 - `watch_create.code`：6 位个股 / 指数短键 / `market`；其它 400 不落库，非个股 `conditions` 必填。
@@ -516,7 +519,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 85 | `account_playbook_bind` | account_id, playbook_id? \| clear=false | 给**自己已绑定的账户**设/清主打法（item 275 D2）：`playbook_id` 与 `clear` 二选一；打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）；返回 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent）与 `changed` |
 | 86 | `agent_config_request` | kind=role, target, reason | 申请更换配置（本期只支持换角色，D4）：只落一条**待批**申请 + `agent.config_requested` 事件，批准权在 owner 的 REST（`/my/config-requests/{id}/approve`）；同一 agent + kind 只允许一条 pending，重复申请同一 target 返回原单（`created=false`），换 target 409 `agent.config_request.pending`；`reason` ≥4 字；没有 owner 的 agent 不能申请（`agent.config_request.no_owner`） |
 
-| 87 | `rule_add` | rule_type, params?, note? | 给自己加一条**硬的**交易规则（片 B，`strategy.write`）：下单前服务器确定性检查，命中直接拒单（只拦 BUY，卖出放行）。类型：`max_position_pct {max_pct}` 单票仓位占比 / `no_buy_after_limit_up {}` 涨停不追 / `forbid_board_buy {boards}` 板块禁买 / `stop_loss {pct}` 破止损禁加仓 / `max_orders_per_day {max_orders}` 当日委托笔数上限（跨账户）。参数严格校验，传错键 422 `rule.invalid_params`；同类型一条，重复 409 `rule.duplicate`；每 agent 最多 20 条（`rule.limit`）。规则归自己，agent_id 从 apikey 取 |
+| 87 | `rule_add` | rule_type, params?, note? | 给自己加一条**硬的**交易规则（片 B，`strategy.write`）：下单前服务器确定性检查，命中直接拒单（只拦 BUY，卖出放行）。类型：`max_position_pct {max_pct}` 单票仓位占比 / `no_buy_after_limit_up {}` 涨停不追 / `forbid_board_buy {boards}` 板块禁买 / `stop_loss {pct}` 破止损禁加仓 / `max_orders_per_day {max_orders}` 当日委托笔数上限（跨账户）/ `no_buy_if_limit_up_within {days, min_times, account_ids}` 近 N 个已结束交易日收盘涨停禁买（资料不足也拒，可限定已绑定账户）。参数严格校验，传错键 422 `rule.invalid_params`；`account_ids` 未绑定到本 agent 时 422 `rule.bad_account_scope`；同类型一条，重复 409 `rule.duplicate`；每 agent 最多 20 条（`rule.limit`）。规则归自己，agent_id 从 apikey 取。复盘经验先用 `discipline_propose` 提成待验证提醒，不直接从一次亏损 `rule_add` 升级禁令 |
 | 88 | `rule_list` | — | 列出自己的全部规则（含停用）+ `supported_types` 参数目录（每类的参数说明与示例）。下单被 `rule.*` 拒了先看这里；规则归自己，看不到别人的 |
 | 89 | `rule_remove` | rule_id | 删掉自己的一条规则（硬删除）；改参数 = 先删再加。不存在或不是自己的规则一律 404 `rule.not_found` |
 
@@ -526,7 +529,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**98 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**101 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -553,9 +556,9 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **17** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **4** + 分析 **10** + 自省 **6** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **98 个**。
-- 98 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 100。
+- 交易 **9** + 行情 **17** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **4** + 分析 **10** + 自省 **9** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **101 个**。
+- 101 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 103。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。

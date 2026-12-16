@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date
 
 from sqlalchemy import Date, column, func, or_, select, table
@@ -65,7 +66,7 @@ class SqlLimitUpHistoryMarket:
         self._session = session
 
     async def load(
-        self, codes: list[str] | tuple[str, ...], dates: list[date] | tuple[date, ...]
+        self, codes: Sequence[str], dates: Sequence[date]
     ) -> LimitUpHistoryFacts:
         code_list = list(dict.fromkeys(codes))
         date_list = list(dict.fromkeys(dates))
@@ -222,7 +223,7 @@ class SqlLimitUpHistorySessionMarket:
     """
 
     async def load(
-        self, codes: list[str] | tuple[str, ...], dates: list[date] | tuple[date, ...]
+        self, codes: Sequence[str], dates: Sequence[date]
     ) -> LimitUpHistoryFacts:
         async with session_scope() as session:
             return await SqlLimitUpHistoryMarket(session).load(codes, dates)

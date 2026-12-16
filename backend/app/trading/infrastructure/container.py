@@ -22,6 +22,7 @@ from app.trading.infrastructure.quote_identity import (
     QuoteIdentityPolicy,
     SqlCloseAnchor,
 )
+from app.trading.infrastructure.scene_memory import SqlSceneMemorySessionReader
 from app.trading.infrastructure.sql_repository import (
     SqlTradingRepository,
     trading_repo_scope,
@@ -38,6 +39,8 @@ class TradingContainer:
     agents: SqlAgentProfileAdapter
     #: 买单前 agent 规则 `no_buy_if_limit_up_within` 用的只读历史涨停事实端口
     limit_up_history: SqlLimitUpHistorySessionMarket
+    #: 买入前检查习惯（机械记忆）的只读场景端口
+    scene_memory: SqlSceneMemorySessionReader
 
     @classmethod
     def build(
@@ -84,6 +87,7 @@ class TradingContainer:
             trigger_engine=trigger_engine,
             agents=SqlAgentProfileAdapter(),
             limit_up_history=SqlLimitUpHistorySessionMarket(),
+            scene_memory=SqlSceneMemorySessionReader(),
         )
 
     @asynccontextmanager
