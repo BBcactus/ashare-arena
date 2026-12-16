@@ -20,6 +20,12 @@
   body 并再次求解依赖）。被标记的鉴权依赖通过 `shared.security.auth_dependency`
   的请求级缓存复用预检结果，**不会重复查库 / 重复 touch**；其余依赖（如
   `reject_unknown_query_params`）与 body 校验仍在原位置、原顺序执行。
+- **副作用在响应阶段才落库（item 158 P2-B / item 161 R2）**：预检与真实依赖求解
+  阶段只登记（apikey `last_used_at`、管理员会话滑动续期）。本层包装 `send`，看到
+  `http.response.start` 且状态为 2xx/3xx 时才 flush——FastAPI 的 body **字段**校验
+  发生在依赖求解之后，`{}`（合法 JSON、缺必填字段）的 422 由此不再记一次凭证使用；
+  401/403/422/其它 4xx/5xx、以及根本没走到响应的请求都不写。flush 异常沿响应链
+  上抛（与改造前依赖内写失败同样转 500）；待执行项先整体摘下，不会重复执行。
 
 不改变公开端点：分析选股只读两个 POST、登录、配对码兑换等没有鉴权依赖的
 body 路由不入索引，行为不变；`POST /admin/auth/login`（CSRF 依赖）与
@@ -60,10 +66,21 @@ from app.shared.kernel.errors import DomainError
 from app.shared.kernel.trace import trace_id_for_headers
 from app.shared.security.auth_dependency import (
     auth_result_cache,
+    flush_auth_side_effects,
     is_auth_dependency,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _should_flush_side_effects(status: int) -> bool:
+    """请求是否被受理到值得记一次「凭证使用」：响应 2xx/3xx 才 flush。
+
+    独立成函数便于变异测试（改成恒 True = 旧的「依赖求解即写」，`{}` 的 422 也会
+    touch）。401/403/422 是校验/鉴权拒绝；413 是 body 上限；其它 4xx/5xx 也不是
+    「被受理的请求」。
+    """
+    return 200 <= status < 400
 
 
 async def _forbidden_receive() -> Message:
@@ -264,7 +281,20 @@ class RouteAuthPrecheckMiddleware:
             if rejection is not None:
                 await rejection(scope, receive, send)
                 return
-            # 预检通过：读取 body、真实依赖求解时执行预检登记的鉴权副作用
-            # （apikey touch / 管理员会话滑动，见 item 158 P2-B）。
-            state.deferring = False
-            await self.app(scope, receive, send)
+            # 预检通过：读取 body、求解真实依赖时副作用只登记（item 158 P2-B /
+            # item 161 R2）。FastAPI 的 body 字段校验发生在依赖求解**之后**，在
+            # 依赖里 flush 仍会让「{}（合法 JSON、缺必填字段）」的 422 记一次凭证
+            # 使用；所以 flush 挪到响应阶段：只有请求被受理（2xx/3xx）才执行。
+            flush_state = {"attempted": False}
+
+            async def send_with_side_effects(message: Message) -> None:
+                if message["type"] == "http.response.start" and not flush_state[
+                    "attempted"
+                ]:
+                    flush_state["attempted"] = True
+                    status = int(message.get("status", 500))
+                    if _should_flush_side_effects(status):
+                        await flush_auth_side_effects(state)
+                await send(message)
+
+            await self.app(scope, receive, send_with_side_effects)

@@ -10,15 +10,18 @@
 一等鉴权依赖；成功结果写入本请求的 ContextVar 缓存。随后 FastAPI 正常解析 body、
 再次求解依赖时，被标记的依赖直接命中缓存返回同一个结果——不会重复查库。
 
-**副作用延后（item 158 P2-B）**：预检只做**只读**身份校验。凭证有效时鉴权依赖
-本来会写副作用（apikey `last_used_at`、管理员会话滑动续期）。若预检阶段就写，
+**副作用延后（item 158 P2-B / item 161 R2）**：预检只做**只读**身份校验。凭证有效时
+鉴权依赖本来会写副作用（apikey `last_used_at`、管理员会话滑动续期）。若预检阶段就写，
 「凭证有效 + 畸形 body」的请求会在 422 之前留下副作用——等于说「凭证被用过」
 发生过一次请求根本没被受理。现在这些写操作通过 :func:`run_auth_side_effect`
-登记为「本请求待执行副作用」：预检阶段只登记（`deferring=True`），真实依赖在
-body 校验通过后求解时（缓存命中或未命中都会先 flush）才执行。body 解析失败
-（422）时依赖不再求解，副作用随请求丢弃。没有预检缓存的请求（GET/公开路由/
-直接调用依赖函数/测试里绕过中间件）`_AUTH_REQUEST_STATE` 未激活，
-:func:`run_auth_side_effect` 立即执行，行为与原来完全一致。
+登记为「本请求待执行副作用」：预检阶段登记（当时只有只读校验），真实依赖求解时
+也只登记（**不在依赖求解时执行**——FastAPI 在 `solve_dependencies` 里先跑依赖、
+后校验 body 字段，若在依赖里 flush，`{}` 这类「合法 JSON 但缺必填字段」的 422
+仍会 touch）。真正的 flush 由 `RouteAuthPrecheckMiddleware` 在响应阶段做：只有
+响应状态 2xx/3xx（请求通过校验、被正常受理）才执行；401/403/422 与其它 4xx/5xx
+都不执行。没有预检缓存的请求（GET/公开路由/直接调用依赖函数/测试里绕过中间件）
+`_AUTH_REQUEST_STATE` 未激活，:func:`run_auth_side_effect` 立即执行，行为与原来
+完全一致。
 
 `functools.wraps` 保留 `__module__/__name__/__qualname__` 与 `__wrapped__`
 （FastAPI 解析依赖签名与 `core/openapi_security.py` 的映射都依赖它们）。
@@ -42,14 +45,13 @@ class AuthRequestState:
     """一次请求内的鉴权缓存状态（由预检中间件持有）。
 
     - `cache`：`id(wrapper) -> 已验证结果`；
-    - `pending_effects`：预检阶段登记的写副作用（提交待执行）；
-    - `deferring`：True = 预检阶段（只读校验、副作用只登记）；预检通过后置 False，
-      真实依赖求解时 flush。
+    - `pending_effects`：预检/依赖求解阶段登记的写副作用（提交待执行）；真正的
+      flush 在**响应阶段**（`RouteAuthPrecheckMiddleware` 看到 2xx/3xx
+      `http.response.start`）才执行，见 :func:`flush_auth_side_effects`。
     """
 
     cache: dict[int, Any] = field(default_factory=dict)
     pending_effects: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
-    deferring: bool = True
 
 
 #: 当前请求的鉴权缓存状态；`None` = 请求不经过预检（或已离开作用域）。
@@ -70,23 +72,27 @@ def auth_side_effects_managed() -> bool:
 
 
 async def run_auth_side_effect(effect: Callable[[], Awaitable[None]]) -> None:
-    """执行鉴权副作用：预检阶段只登记，真实依赖求解时执行；无预检缓存立即执行。
+    """登记鉴权副作用；无预检缓存（状态未激活）时立即执行。
 
     `effect` 是零参协程工厂（不捕获已关闭的 DB 会话——延后执行时要自己开新会话）。
+    有预检缓存时**只登记**：执行时机由请求受理结果决定（响应 2xx/3xx 才 flush），
+    见 :func:`flush_auth_side_effects`。
     """
     state = _AUTH_REQUEST_STATE.get()
-    if state is not None and state.deferring:
+    if state is not None:
         state.pending_effects.append(effect)
         return
     await effect()
 
 
-async def _flush_side_effects(state: AuthRequestState) -> None:
-    """把预检阶段登记的副作用按登记顺序执行（只执行一次；异常向上抛）。"""
-    if state.deferring:
-        return
-    while state.pending_effects:
-        effect = state.pending_effects.pop(0)
+async def flush_auth_side_effects(state: AuthRequestState) -> None:
+    """执行本请求登记的副作用（由预检中间件在响应阶段调用；只执行一次）。
+
+    先把待执行项整体摘下再逐个 await：中途异常不会留下半份列表被二次 flush。
+    """
+    effects = state.pending_effects
+    state.pending_effects = []
+    for effect in effects:
         await effect()
 
 
@@ -113,8 +119,9 @@ def auth_dependency[F: Callable[..., Any]](func: F) -> F:
             state = _AUTH_REQUEST_STATE.get()
             if state is None:
                 return await func(*args, **kwargs)
-            # 真实求解阶段（预检已通过）先 flush 预检登记的副作用，再取结果。
-            await _flush_side_effects(state)
+            # 只读校验/缓存复用；副作用已在函数内通过 run_auth_side_effect 登记，
+            # 由响应阶段统一 flush（不在依赖求解时执行——FastAPI 的 body 字段
+            # 校验发生在依赖求解之后，见模块 docstring item 161 R2）。
             key = id(async_wrapper)
             hit, value = _lookup(state.cache, key)
             if hit:
@@ -149,8 +156,8 @@ def auth_dependency[F: Callable[..., Any]](func: F) -> F:
 def auth_result_cache() -> Iterator[AuthRequestState]:
     """为当前请求开启鉴权结果缓存作用域（预检中间件持有）。
 
-    初始 `deferring=True`（预检阶段）；预检通过后由中间件置 False，让真实依赖
-    求解时执行预检登记的副作用。
+    作用域只负责结果缓存与待执行副作用登记；副作用由中间件在响应阶段调用
+    :func:`flush_auth_side_effects` 执行（预检拒绝时随作用域丢弃）。
     """
     state = AuthRequestState()
     context_handle = _AUTH_REQUEST_STATE.set(state)

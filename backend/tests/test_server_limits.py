@@ -1314,12 +1314,19 @@ async def test_incomplete_header_line_is_capped_before_parsing(
 async def test_mutation_raw_header_accounting_off_buffers_incomplete_line(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """变异：关掉原始字节累计（回到修复前口径）→ 未完成 header 行不再被拒（超时）。"""
+    """变异：关掉绝对偏移记账（`_message_start` 恒为 None）→ 未完成 header 行不再
+    被拒（回调给的字节不足，解析器静默缓冲到读头超时）。"""
     assert HeaderTimeoutHttpToolsProtocol is not None
+    original_on_message_begin = HeaderTimeoutHttpToolsProtocol.on_message_begin
+
+    def on_message_begin_without_start(protocol: Any) -> None:
+        original_on_message_begin(protocol)
+        protocol._message_start = None
+
     monkeypatch.setattr(
         HeaderTimeoutHttpToolsProtocol,
-        "_account_raw_header_bytes",
-        lambda self, data, *, was_open: None,
+        "on_message_begin",
+        on_message_begin_without_start,
     )
     monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
     async with _run_uvicorn(_make_test_app()) as (_server, port):
@@ -1387,6 +1394,248 @@ async def test_headers_near_cap_pass_and_over_cap_rejected(
             timeout=3.0,
         )
         assert status2 in (400, HEADERS_TOO_LARGE_STATUS), (status2, body2[:200])
+
+
+# ---------------------------------------------------------------- 原始头字节精确封顶（item 161）
+
+#: 16KiB 是「请求行首字节 → header 结束空行」的线上字节数。llhttp/h11 都会剥掉
+#: header 值冒号后的前导 OWS，旧口径（回调求和）看不见这段字节，从而导致
+#: 「一次 read 内完成的大白空格头」绕过上限（Codex item 161 R1）。
+
+
+def _ows_head(spaces: int, *, version: bytes = b"HTTP/1.1", method: bytes = b"GET") -> bytes:
+    """一条 header 值里有 `spaces` 个前导空格的请求（行本身以 CRLF 结束）。"""
+    return (
+        method
+        + b" /ok "
+        + version
+        + b"\r\nHost: localhost\r\nX-Big: "
+        + b" " * spaces
+        + b"a\r\n\r\n"
+    )
+
+
+def _raw_head_bytes(spaces: int) -> int:
+    return len(_ows_head(spaces))
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_leading_ows_header_over_cap_rejected_in_one_read(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """单次 read 内完成的「前导空白大头」按**原始字节**拒绝（R1-a）。"""
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    spaces = MAX_REQUEST_HEADER_BYTES + 2048
+    head = _ows_head(spaces)
+    assert _raw_head_bytes(spaces) > MAX_REQUEST_HEADER_BYTES
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(head)
+            await writer.drain()
+            status, headers, body = await _read_response(reader, timeout=3.0)
+            assert status == HEADERS_TOO_LARGE_STATUS == 431, (status, body[:200])
+            assert headers.get("connection", "").lower() == "close"
+            await _assert_eof(reader)
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_leading_ows_header_over_cap_rejected_across_reads(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """header 行跨 read 送达、最后一段才收齐：累计原始字节仍超限（R1-b）。"""
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    spaces = MAX_REQUEST_HEADER_BYTES + 2048
+    first = b"GET /ok HTTP/1.1\r\nHost: localhost\r\nX-Big: " + b" " * 8192
+    second = b" " * (spaces - 8192) + b"a\r\n\r\n"
+    assert len(first) + len(second) > MAX_REQUEST_HEADER_BYTES
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(first)
+            await writer.drain()
+            await asyncio.sleep(0.05)
+            writer.write(second)
+            await writer.drain()
+            status, headers, body = await _read_response(reader, timeout=3.0)
+            assert status == HEADERS_TOO_LARGE_STATUS == 431, (status, body[:200])
+            assert headers.get("connection", "").lower() == "close"
+            await _assert_eof(reader)
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize("version", [b"HTTP/1.1", b"HTTP/1.0"])
+async def test_leading_ows_header_near_cap_still_passes(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any, version: bytes
+) -> None:
+    """原始字节压在 16KiB 以内的前导空白头不得误杀（HTTP/1.1 与 1.0）。"""
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    spaces = MAX_REQUEST_HEADER_BYTES - 100
+    head = _ows_head(spaces, version=version)
+    assert _raw_head_bytes(spaces) < MAX_REQUEST_HEADER_BYTES
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        status, _headers, body = await _request(port, head, timeout=3.0)
+        assert status == 200, (status, body[:200])
+        assert json.loads(body) == {"ok": True}
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_pipelined_next_request_ows_header_rejected_after_response(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """上一请求响应已完成后，同连接下一请求的前导空白大头仍 431（R1-c）。"""
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            await writer.drain()
+            status1, _headers1, body1 = await _read_response(reader, timeout=3.0)
+            assert status1 == 200, (status1, body1[:200])
+
+            writer.write(_ows_head(MAX_REQUEST_HEADER_BYTES + 4096))
+            await writer.drain()
+            status2, headers2, body2 = await _read_response(reader, timeout=3.0)
+            assert status2 == HEADERS_TOO_LARGE_STATUS == 431, (status2, body2[:200])
+            assert headers2.get("connection", "").lower() == "close"
+            await _assert_eof(reader)
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_same_read_pipelined_ows_header_cannot_bypass(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """同一条 write 里「合法请求 A + 前导空白大头 B」：B 不得被放行（R1-a/c）。
+
+    h11 等 A 的响应完成后才解析 B（A 200、B 431）；httptools 在同一次 read 里解析
+    两条，B 超限时 A 也在途，按 P2-2 口径只关连接、不写裸 431——关键是客户端
+    **拿不到** B 的成功响应。
+    """
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    first = b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    second = _ows_head(MAX_REQUEST_HEADER_BYTES + 4096)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(first + second)
+            await writer.drain()
+            raw, eof = await _read_raw_until_eof(reader, timeout=3.0)
+            assert eof, raw[:200]
+            if protocol is HeaderTimeoutH11Protocol:
+                # h11 等 A 的响应完成后才解析 B：A 得到 200，B 得到 431。
+                assert raw.count(b"HTTP/1.1 200") == 1, raw[:400]
+                assert raw.count(b"HTTP/1.1 431") == 1, raw[:400]
+            else:
+                # httptools 同一次 read 里解析两条：B 超限时 A 也在途，按 P2-2
+                # 只关连接；客户端拿不到任何成功响应（B 绝不放行）。
+                assert b"HTTP/1.1 200" not in raw, raw[:200]
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_body_tail_and_ows_header_same_read_cannot_bypass(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """上一条 body 尾 + 下一条前导空白大头同 read：大头仍被拒（R1-d）。"""
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    body = b"XXXX"
+    first = (
+        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n" + body
+    )
+    second = _ows_head(MAX_REQUEST_HEADER_BYTES + 4096)
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(first + second)
+            await writer.drain()
+            raw, eof = await _read_raw_until_eof(reader, timeout=3.0)
+            assert eof, raw[:200]
+            if protocol is HeaderTimeoutH11Protocol:
+                assert raw.count(b"HTTP/1.1 431") == 1, raw[:400]
+            else:
+                assert b"HTTP/1.1 200" not in raw, raw[:200]
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_chunked_ows_header_over_cap_rejected_before_411(
+    monkeypatch: pytest.MonkeyPatch, protocol: Any
+) -> None:
+    """chunked 请求的头段同样先按原始字节封顶（431，早于 body 层的 411）。"""
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    head = (
+        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n"
+        b"X-Big: " + b" " * (MAX_REQUEST_HEADER_BYTES + 1024) + b"a\r\n\r\n"
+        b"0\r\n\r\n"
+    )
+    async with _run_uvicorn(_make_test_app(), protocol=protocol) as (_server, port):
+        reader, writer = await _connect(port)
+        try:
+            writer.write(head)
+            await writer.drain()
+            status, headers, body = await _read_response(reader, timeout=3.0)
+            assert status == HEADERS_TOO_LARGE_STATUS == 431, (status, body[:200])
+            assert headers.get("connection", "").lower() == "close"
+        finally:
+            await _close_writer(writer)
+
+
+async def test_mutation_offsets_off_lets_single_read_ows_header_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：关掉绝对偏移记账（回到回调求和口径）→ 单 read 的前导空白大头 200。"""
+    assert HeaderTimeoutHttpToolsProtocol is not None
+    original_on_message_begin = HeaderTimeoutHttpToolsProtocol.on_message_begin
+
+    def on_message_begin_without_start(protocol: Any) -> None:
+        original_on_message_begin(protocol)
+        protocol._message_start = None
+
+    monkeypatch.setattr(
+        HeaderTimeoutHttpToolsProtocol,
+        "on_message_begin",
+        on_message_begin_without_start,
+    )
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    async with _run_uvicorn(_make_test_app()) as (_server, port):
+        status, _headers, body = await _request(
+            port, _ows_head(MAX_REQUEST_HEADER_BYTES + 2048), timeout=3.0
+        )
+        assert status == 200, (status, body[:200])
+
+
+async def test_mutation_h11_exact_buffer_measure_off_lets_ows_header_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：h11 退回回调求和口径（不用接收缓冲长度差）→ 前导空白大头 200。"""
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+
+    def legacy_handle_events(protocol: Any) -> None:
+        previous_scope = protocol.scope
+        previous_cycle = protocol.cycle
+        protocol._exact_header_measure = False
+        H11Protocol.handle_events(protocol)
+        protocol._after_handle_events(previous_scope, previous_cycle)
+
+    monkeypatch.setattr(
+        HeaderTimeoutH11Protocol, "handle_events", legacy_handle_events
+    )
+    monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
+    async with _run_uvicorn(
+        _make_test_app(), protocol=HeaderTimeoutH11Protocol
+    ) as (_server, port):
+        status, _headers, body = await _request(
+            port, _ows_head(MAX_REQUEST_HEADER_BYTES + 2048), timeout=3.0
+        )
+        assert status == 200, (status, body[:200])
 
 
 # ---------------------------------------------------------------- P2-1/P2-2：pipelined / 在途响应（item 158）
@@ -1511,25 +1760,23 @@ async def test_previous_body_tail_and_next_header_in_one_read_not_431(
             await _close_writer(writer)
 
 
-async def test_mutation_whole_read_raw_accounting_reintroduces_false_431(
+async def test_mutation_whole_read_accounting_reintroduces_false_431(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """变异：恢复「整条 read 累计」（修复前口径）→ 两条 9KB 请求一次 write 变 431。"""
-    from app.core import http_protocols
+    """变异：整条 read 一次喂解析器并把 read 末尾当 header 段结束（旧「整条 read
+    累计」口径）→ 两条 9KB 请求一次 write 变 431（或一条响应都拿不到）。"""
+    from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 
     assert HeaderTimeoutHttpToolsProtocol is not None
 
-    def legacy_account(
-        protocol: Any, data: bytes, *, was_open: bool
-    ) -> None:
-        if not (was_open and protocol._header_section_open):
-            return
-        protocol._raw_header_bytes += len(data)
-        if protocol._raw_header_bytes > MAX_REQUEST_HEADER_BYTES:
-            http_protocols._reject_large_headers(protocol)
+    def whole_read_feed(protocol: Any, data: bytes) -> None:
+        protocol._segment_start = protocol._bytes_fed
+        protocol._segment_end = protocol._bytes_fed + len(data)
+        HttpToolsProtocol.data_received(protocol, data)
+        protocol._bytes_fed += len(data)
 
     monkeypatch.setattr(
-        HeaderTimeoutHttpToolsProtocol, "_account_raw_header_bytes", legacy_account
+        HeaderTimeoutHttpToolsProtocol, "_feed_segmented", whole_read_feed
     )
     monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
     request = _cookie_request(9 * 1024)
@@ -1633,12 +1880,12 @@ async def test_mutation_large_header_reject_ignores_in_flight_response(
 async def test_oversized_websocket_handshake_rejected_without_keyerror(
     monkeypatch: pytest.MonkeyPatch, protocol: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """超限 WebSocket 握手被拒且不抛 KeyError:'method'（item 158 P3）。
+    """超限 WebSocket 握手被拒且不抛 KeyError:'method'（item 158 P3 / item 161）。
 
     httptools 上 `on_header` 先写 431 并关连接；随后 llhttp 仍抛 `HttpParserUpgrade`，
     旧代码直接进 uvicorn 的升级重建，`self.scope["method"]`（本层提前返回、没设）
-    → KeyError，协议回调致命错误。修后 scope 不完整时只关连接。h11 上握手超限由
-    websockets 库自己回 431 明文，不受影响。
+    → KeyError，协议回调致命错误。修后 scope 不完整时只关连接。h11 现在也在
+    `Request` 事件的缓冲长度差上先拒（431 JSON），不再落到 websockets 库的明文 431。
     """
     monkeypatch.setattr(settings, "server_timeout_header_seconds", 5.0)
     caplog.set_level(logging.ERROR)

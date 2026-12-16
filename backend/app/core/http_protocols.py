@@ -37,31 +37,24 @@
 - 响应阶段（SSE 聊天流/行情流、长下载、WebSocket）没有本层计时器：keep-alive 定时器
   只在响应**完成后**武装；WebSocket 升级时取消所有计时器并交棒给 WS 协议。
 - 请求头总字节上限 `MAX_REQUEST_HEADER_BYTES`（16KiB，与 h11 默认一致）：httptools
-  默认无上限，本层累计请求行+头字节，超限直接写 431 `request.headers_too_large`
+  默认无上限，本层按原始字节记账，超限直接写 431 `request.headers_too_large`
   并关连接（同一连接上还有别的在途响应时只关连接、不写裸 431，见下「431 与
   在途响应」）；h11 的不完整事件由其 `DEFAULT_MAX_INCOMPLETE_EVENT_SIZE` 拒（uvicorn 回
-  400），完整到达的超大请求头由本层 `_request_header_bytes` 拒并回 431。
-- **原始字节累计（P2-A / item 158 P2-1）**：httptools 的 `on_url` 会按片段回调，但
-  `on_header` 只在整行（含 CRLF）到达后才回调——一个 16KiB+ 的未完成 header 行
-  （没有 CRLF）在解析器内部缓冲，旧逻辑一个字节都不计（实测 20KB 无 CRLF 的 header
-  值：httptools 静默缓冲到读头超时，h11 早按 16KiB 回 400）。现在在 `data_received`
-  里对「header 段未收齐」期间的原始字节累计，超上限即 431；同时
-  `on_headers_complete` 把请求方法 + 请求行分隔符/版本 + 头结束空行计入
-  `_request_header_bytes`（httptools 回调只给 URL/header 名值，方法在收齐时才可得），
-  计数等于线上请求头段的字节数（h11 同口径 `method + 14`）。
-  按报文切分（item 158 P2-1 两路评审回归）：一条 socket read 里可能同时有「上一请求
-  尾 + 下一请求（pipelined）」，把整条 read 记到下一请求会把上一条的头/体算进去
-  （两条各 9KB 的合法请求一次 write 就误 431）。现在 `on_url/on_header/
-  on_headers_complete/on_body` 各自维护 `_read_consumed`（本条 read 已消耗字节数），
-  `on_message_begin` 记下当前 header 段在 read 内的起点 `_header_section_start`；read
-  结束时若 header 段未收齐，只计 `len(data) − start`（该报文自己的头段，含未完成行），
-  上一条报文的字节不计——「上一请求尾 + 下一条 pipelined 请求」不再有任何放宽；
-  只剩下方两处有界近似（chunked 帧 / 前导 OWS）。
-  chunked 的 chunk 帧（size line / CRLF / trailer）不经过 `on_body`：chunked 报文
-  本身的 header 段早已收齐、不进原始累计；只有「chunked 报文尾 + 下一报文头」同处
-  一条 read 时，下一报文起点偏移会因未计的 chunk 帧而偏小，其原始字节略微多计
-  （多计 = 同 read 内 chunk 帧字节数，只会更早拒绝）。本服务对 chunked 上传回 411，
-  正常分块（8KiB）开销可忽略。
+  400），完整到达的超大请求头同样由本层的原始字节记账拒绝并回 431。
+- **原始字节累计（P2-A / item 158 P2-1 / item 161）**：httptools 的 `on_url`
+  会按片段回调，`on_header` 只在整行（含 CRLF）到达后才回调，且 llhttp 会剥掉
+  header 值冒号后的前导 OWS——所以回调求和**不是**线上字节数。现在两套协议都按
+  **原始字节**封顶：任一请求「请求行首字节 → header 结束空行」超过 16KiB 一律
+  431（h11 不完整事件仍由其内置 16KiB 上限先回 400）。
+  - httptools：`data_received` 把一次 read 切成段再喂解析器（普通段在 CRLF 处切，
+    报文体按 `Content-Length`/chunked 帧边界切），`on_message_begin` 记下请求首
+    字节的绝对偏移、`on_headers_complete` 时的段尾就是 header 段结束偏移，差值
+    即线上字节数——前导 OWS、CRLF、空行全部计入，pipelined 上一条的头/体也不会
+    算进下一条。`on_url/on_header` 的回调累计只留作二道防线。
+  - h11：Request 事件从接收缓冲里恰好取走整段请求头，`next_event` 前后缓冲长度差
+    即线上字节数；在 uvicorn 建 cycle / 起 ASGI 任务**之前**超限即 431 并关连接。
+  - 回归（item 158 P2-1）：两条各 9KB Cookie 的合法请求一次 write、24 条
+    pipelined 请求、上一条 body 尾 + 下一条头同 read 都不得误 431。
 
 - **431 与在途响应（item 158 P2-2）**：拒绝超大请求头前若同一连接上还有**别的**在途
   请求/响应（pipelined 下一请求在上一响应未完成时被解析），绝不把裸 431 写进在途
@@ -391,14 +384,17 @@ if _HAS_HTTPTOOLS:
             self._arena_cycles: list[Any] = []
             self._awaiting_headers = False
             self._request_header_bytes = 0
-            # P2-A：header 段未收齐期间的原始字节累计（未完成的行不触发回调）。
-            # 只累计**当前报文**：`_read_consumed` 是本条 read 已由回调消耗的字节数，
-            # `_header_section_start` 是当前 header 段在 read 内的起点偏移（P2-1）。
-            self._header_section_open = False
-            self._header_section_start: int | None = None
-            self._raw_header_bytes = 0
-            self._read_consumed = 0
-            self._completed_this_read = False
+            # P2-A / item 161：请求头原始字节的上限按**绝对流偏移**记账。
+            # `data_received` 把一次 read 切成段后再喂解析器：普通段在 CRLF 处切
+            # （请求行/每个 header 各一段、头结束空行单独一段），报文体的段按
+            # `Content-Length` 或 chunked 的 CRLF 帧边界切。于是「请求方法首字节
+            # 到 header 结束空行」的线上字节数 = `_segment_end − _message_start`，
+            # 与解析器回调口径无关，llhttp 剥掉的前导 OWS 也一并计入。
+            self._message_start: int | None = None
+            self._bytes_fed = 0
+            self._segment_start = 0
+            self._segment_end = 0
+            self._body_remaining = 0
             self._arena_rejected = False
             self._upgraded = False
 
@@ -421,7 +417,11 @@ if _HAS_HTTPTOOLS:
             self, transport: asyncio.Transport
         ) -> None:
             super().connection_made(transport)
-            self._header_section_open = True
+            self._message_start = None
+            self._bytes_fed = 0
+            self._segment_start = 0
+            self._segment_end = 0
+            self._body_remaining = 0
             # 新连接：从建连起就限制「拿到完整请求头」的总时间（含半开/零字节连接）。
             self._header_deadline.arm(
                 self._header_timeout_seconds, self._on_header_timeout
@@ -431,7 +431,8 @@ if _HAS_HTTPTOOLS:
             self._header_deadline.cancel()
             self._body_deadline.cancel()
             self._body_timeout_cycle = None
-            self._header_section_open = False
+            self._message_start = None
+            self._body_remaining = 0
             self._arena_cycles.clear()
             super().connection_lost(exc)
 
@@ -448,61 +449,78 @@ if _HAS_HTTPTOOLS:
             self._header_deadline.cancel()
             self._body_deadline.cancel()
             self._body_timeout_cycle = None
-            self._header_section_open = False
             super().handle_websocket_upgrade()
 
         def data_received(self, data: bytes) -> None:
             if self._arena_rejected or self._upgraded:
                 return
-            was_open = self._header_section_open
-            self._read_consumed = 0
-            self._completed_this_read = False
-            self._header_section_start = None
-            super().data_received(data)
+            if not data:
+                return
+            self._feed_segmented(data)
             if self._arena_rejected or self._upgraded:
                 return
-            self._account_raw_header_bytes(data, was_open=was_open)
-
-        def _account_raw_header_bytes(self, data: bytes, *, was_open: bool) -> None:
-            """header 段仍未收齐：只累计**当前报文**的原始字节并封顶（P2-A / P2-1）。
-
-            httptools 只在整行（含 CRLF）到达后才回调 on_header，未完成的长 header
-            行在解析器内部缓冲、旧逻辑不计。但一条 socket read 里可能同时有「上一
-            请求尾 + 下一请求（pipelined）」：把整条 read 记到下一请求会多计、
-            误 431（item 158 两路评审复现：两条各 9KB Cookie 的请求一次 write 就
-            被拒；24 条 pipelined 只有第一条被解析）。
-
-            现在按报文切分：`_read_consumed` 是**本 read 已由回调消耗的字节数**
-            （`on_url` / `on_header` / `on_headers_complete` 的 method+14 /
-            `on_body` 各自累加），`on_message_begin` 把它记成
-            `_header_section_start`——即当前 header 段在 read 内的起点偏移。read
-            结束时若 header 段仍未收齐，本请求头段在本 read 内的字节数 =
-            `len(data) - start`，上一报文的头/体字节不会被算进来。
-
-            边界（见 docs/security.md）：chunked 的 chunk 帧（size line / CRLF /
-            trailer）不经过 on_body，`_read_consumed` 对 chunked 报文会略滞后；
-            「chunked 报文尾 + 下一报文头」同 read 时，下一报文起点偏移偏小、原始
-            计数多计同 read 内的 chunk 帧字节（只会更早拒绝，不放大资源占用；本服务
-            对 chunked 上传本就回 411）。另一处有界残余少计：llhttp 会剥掉 header
-            值冒号后的前导 OWS，这些字节不进任何回调；若带大量前导空白的 header 行
-            在同一条 read 内开始并结束，该段不计——最多少计一条 socket read（asyncio
-            单次 recv ≤256KiB；实测约 ≤100KB 的空白行仍可通过，跨 read 时照常累计
-            封顶）。独立方法便于变异测试（恢复整条 read 累计 → 用例红）。
-            """
-            if not self._header_section_open:
+            transport = self.transport
+            if transport is None or transport.is_closing():
                 return
-            start = self._header_section_start
-            if start is not None:
-                # 本 read 内开始了新报文：只计该报文头段（含未完成行）的字节。
-                self._raw_header_bytes = len(data) - start
-            elif self._completed_this_read:
-                # 本 read 里报文已收完、正在等下一请求首字节：没有待计字节。
-                self._raw_header_bytes = 0
-            elif was_open:
-                # header 段从上一个 read 延续（未完成的行跨 read 送达）。
-                self._raw_header_bytes += len(data)
-            if self._raw_header_bytes > MAX_REQUEST_HEADER_BYTES:
+            # header 段仍未收齐：从请求首字节到本 read 结束的原始字节（未完成行
+            # 在解析器内部缓冲、回调一个字节都不给，但绝对偏移照样累计）。
+            if (
+                self._awaiting_headers
+                and self._message_start is not None
+                and self._bytes_fed - self._message_start > MAX_REQUEST_HEADER_BYTES
+            ):
                 _reject_large_headers(self)
+
+        def _feed_segmented(self, data: bytes) -> None:
+            """按报文结构切段喂解析器，让 header 段有**精确**的绝对起止偏移。
+
+            段边界：
+            - 普通段在 `CRLF` 处切（含 CRLF）：请求行一段、每个 header 行一段、
+              头结束空行单独一段——`on_headers_complete` 只会在空行段喂完时触发，
+              此时的段尾就是线上 header 段的结束位置；
+            - 报文体按 `Content-Length` 一次跳过（不切 CRLF），体结束处正好切出
+              下一报文的首字节（pipelined 时下一条请求的起点不会落在段中间）；
+            - chunked 报文按 CRLF 切（chunk 帧都是行结构，报文尾必落在 CRLF 边界）。
+
+            这样 `_message_start`（`on_message_begin` 时的段起点）到空行段尾的
+            `_bytes_fed` 差值就是这一请求 header 段的原始字节数，llhttp 剥掉的
+            前导 OWS 也计入。上一报文的尾/体不会混进下一报文。
+
+            注意：解析器本身对任意切分都无状态差异（HTTP/1.x 字节流），切段只
+            改变喂入节奏；`HttpParserError` / `HttpParserUpgrade` 仍由 uvicorn
+            的 `data_received` 统一处理，命中后本循环在下一次检查时停止。
+            """
+            view = memoryview(data)
+            cursor = 0
+            total = len(data)
+            while cursor < total:
+                if self._arena_rejected or self._upgraded:
+                    return
+                transport = self.transport
+                if transport is None or transport.is_closing():
+                    return
+                is_body_segment = self._body_remaining > 0
+                if is_body_segment:
+                    step = min(self._body_remaining, total - cursor)
+                else:
+                    boundary = data.find(b"\r\n", cursor)
+                    step = (
+                        boundary + 2 - cursor
+                        if boundary >= 0
+                        else total - cursor
+                    )
+                end = cursor + step
+                self._segment_start = self._bytes_fed
+                self._segment_end = self._bytes_fed + step
+                # httptools 的 `feed_data` 接受任意 buffer 协议对象（`parser.pyx` 显式支持
+                # memoryview，零拷贝）；uvicorn 的签名只写了 `bytes`。
+                super().data_received(cast(bytes, view[cursor:end]))
+                self._bytes_fed += step
+                if is_body_segment:
+                    # `_body_remaining` 可能在本次 feed 里被 on_message_complete
+                    # 清零；这里按喂之前的余量扣减，不重复扣 header 段。
+                    self._body_remaining = max(0, self._body_remaining - step)
+                cursor = end
 
         def send_400_response(self, msg: str) -> None:
             if self._arena_rejected or self._upgraded:
@@ -514,10 +532,9 @@ if _HAS_HTTPTOOLS:
                 return
             super().on_message_begin()
             self._request_header_bytes = 0
-            self._raw_header_bytes = 0
-            # 当前 header 段在本 read 内的起点（pipelined 时 = 上一报文结束处）。
-            self._header_section_start = self._read_consumed
-            self._header_section_open = True
+            # 段起点即请求行首字节（上一报文结束/空行都是段边界）。
+            self._message_start = self._segment_start
+            self._body_remaining = 0
             self._awaiting_headers = True
             # 只有没有在途请求/响应时才武装读头计时器；pipelined 下一请求在
             # 上一响应未完成期间不武装（否则会在其响应流中间写 408）。
@@ -530,7 +547,6 @@ if _HAS_HTTPTOOLS:
         def on_url(self, url: bytes) -> None:
             if self._arena_rejected or self._upgraded:
                 return
-            self._read_consumed += len(url)
             self._request_header_bytes += len(url)
             if self._request_header_bytes > MAX_REQUEST_HEADER_BYTES:
                 _reject_large_headers(self)
@@ -540,7 +556,6 @@ if _HAS_HTTPTOOLS:
         def on_header(self, name: bytes, value: bytes) -> None:
             if self._arena_rejected or self._upgraded:
                 return
-            self._read_consumed += len(name) + len(value) + 4
             self._request_header_bytes += len(name) + len(value) + 4
             if self._request_header_bytes > MAX_REQUEST_HEADER_BYTES:
                 _reject_large_headers(self)
@@ -550,17 +565,19 @@ if _HAS_HTTPTOOLS:
         def on_headers_complete(self) -> None:
             if self._arena_rejected or self._upgraded:
                 return
-            method_length = len(self.parser.get_method())
             self._awaiting_headers = False
-            self._header_section_open = False
-            self._header_section_start = None
             self._header_deadline.cancel()
-            # 方法 + 请求行分隔符/版本（12）+ 头结束空行（2）不在 on_url/on_header
-            # 回调里（方法收齐时才可得）：这里补上，计数等于线上请求头段的精确
-            # 字节数（h11 同口径），超限在读 body 前拒绝。
-            self._read_consumed += method_length + 14
-            self._request_header_bytes += method_length + 14
-            if self._request_header_bytes > MAX_REQUEST_HEADER_BYTES:
+            start = self._message_start
+            raw_header_bytes = (
+                self._segment_end - start if start is not None else 0
+            )
+            # 回调累计（method + 14 补请求行/空行）只作二道防线；主判据是上面的
+            # 绝对偏移（含 llhttp 回调剥掉的前导 OWS，item 161）。
+            self._request_header_bytes += len(self.parser.get_method()) + 14
+            if (
+                raw_header_bytes > MAX_REQUEST_HEADER_BYTES
+                or self._request_header_bytes > MAX_REQUEST_HEADER_BYTES
+            ):
                 _reject_large_headers(self)
                 return
             is_upgrade = bool(
@@ -577,6 +594,10 @@ if _HAS_HTTPTOOLS:
             has_body, declared = _declared_request_body(self.headers)
             _set_body_pending(cycle, has_body)
             if has_body:
+                if declared is not None and declared > 0:
+                    # chunked（declared is None）没有定长：按 CRLF 段边界切即可，
+                    # chunked 报文尾必落在 CRLF 段边界上。
+                    self._body_remaining = declared
                 budget = _body_budget_seconds(declared)
                 if budget > 0:
                     if getattr(cycle, "waiting_for_100_continue", False):
@@ -589,7 +610,6 @@ if _HAS_HTTPTOOLS:
         def on_body(self, body: bytes) -> None:
             if self._arena_rejected or self._upgraded:
                 return
-            self._read_consumed += len(body)
             super().on_body(body)
 
         def on_message_complete(self) -> None:
@@ -597,10 +617,8 @@ if _HAS_HTTPTOOLS:
                 return
             super().on_message_complete()
             # 下一个字节起是新请求的 header 段（keep-alive；pipelined 同样）。
-            self._header_section_open = True
-            self._raw_header_bytes = 0
-            self._header_section_start = None
-            self._completed_this_read = True
+            self._message_start = None
+            self._body_remaining = 0
             cycle = self.cycle
             if cycle is not None:
                 _set_body_pending(cycle, False)
@@ -653,6 +671,10 @@ class HeaderTimeoutH11Protocol(H11Protocol):
         self._body_deadline = _Deadline(self)
         self._body_timeout_cycle: Any = None
         self._awaiting_headers = False
+        # item 161：h11 的 Request 事件从接收缓冲里**恰好**取走整段请求头，
+        # 用 `next_event` 前后的缓冲长度差可得线上 header 段字节数（含 OWS）。
+        # 缓冲内部结构不可见时退回原来的回调求和口径（二道防线）。
+        self._exact_header_measure = True
         self._arena_rejected = False
         self._upgraded = False
 
@@ -714,7 +736,44 @@ class HeaderTimeoutH11Protocol(H11Protocol):
     def handle_events(self) -> None:
         previous_scope = self.scope
         previous_cycle = self.cycle
-        super().handle_events()
+        conn = self.conn
+        restore_conn: Any = None
+        if conn is not None and hasattr(conn, "_receive_buffer"):
+            original_next_event = conn.next_event
+            had_instance_override = "next_event" in getattr(conn, "__dict__", {})
+            protocol = self
+
+            def next_event() -> Any:
+                before = len(conn._receive_buffer)
+                event = original_next_event()
+                after = len(conn._receive_buffer)
+                if (
+                    isinstance(event, h11.Request)
+                    and before - after > MAX_REQUEST_HEADER_BYTES
+                    and not protocol._arena_rejected
+                    and not protocol._upgraded
+                ):
+                    # 超限请求在读 body / 建 cycle 前拒绝：431 已写出并关连接，
+                    # 返回 PAUSED 让 uvicorn 停止解析、不创建 ASGI 任务。
+                    _reject_large_headers(protocol)
+                    return h11.PAUSED
+                return event
+
+            conn.next_event = next_event  # type: ignore[method-assign]
+            restore_conn = conn
+        else:  # pragma: no cover - h11 0.16 的接收缓冲一直在
+            self._exact_header_measure = False
+        try:
+            super().handle_events()
+        finally:
+            if restore_conn is not None:
+                if had_instance_override:
+                    restore_conn.next_event = original_next_event
+                else:
+                    try:
+                        del restore_conn.next_event
+                    except AttributeError:  # pragma: no cover - 防御
+                        pass
         self._after_handle_events(previous_scope, previous_cycle)
 
     def _after_handle_events(
@@ -735,7 +794,11 @@ class HeaderTimeoutH11Protocol(H11Protocol):
                 self._body_timeout_cycle = None
                 self._awaiting_headers = False
                 return
-            if self._request_header_bytes() > MAX_REQUEST_HEADER_BYTES:
+            if not self._exact_header_measure and (
+                self._request_header_bytes() > MAX_REQUEST_HEADER_BYTES
+            ):
+                # 二道防线：拿不到 h11 接收缓冲时退回回调求和口径（会少计 OWS，
+                # 只在私有属性缺失的 h11 版本上使用）。
                 # h11 只在「事件不完整」时按 16KiB 拒；完整到达的超大请求头要在
                 # 这里补封顶（与 httptools 统一 431），并让已调度的 ASGI 任务静默退出。
                 cycle.disconnected = True

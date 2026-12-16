@@ -37,6 +37,7 @@ from typing import Any
 import pytest
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi import routing as fastapi_routing
+from pydantic import BaseModel
 from starlette.routing import Match
 
 from app.core.config import settings
@@ -57,6 +58,13 @@ from tests.identity_fixtures import agent_uuid
 LIMIT = 12 * 1024 * 1024
 #: 单个共享大块（恰好压在全局上限上）：测试里所有「匿名大 body」复用，不重复分配。
 BIG_BODY = b"x" * LIMIT
+
+
+class _RequiredNameBody(BaseModel):
+    """合成预检用例的 body 模型（模块级：FastAPI 按模块 globals 解析注解）。"""
+
+    name: str
+
 
 #: 带 body 但没有鉴权依赖（完全公开）的路由：精确 (方法, 路径) -> 理由。
 PUBLIC_BODY_ROUTES: dict[tuple[str, str], str] = {
@@ -1174,10 +1182,11 @@ async def test_duplicate_trace_header_uses_first_valid_value_everywhere() -> Non
     assert response_headers.get(b"x-trace-id") == b"trace-valid-second"
 
 
-# ---------------------------------------------------------------- P2-B：副作用延后到 body 校验后
+# ---------------------------------------------------------------- P2-B：副作用延后到响应阶段（2xx/3xx）
 
 #: 修复目标：凭证有效 + body 畸形（422）时，预检只做只读身份校验；apikey
-#: `last_used_at` 与管理员会话滑动续期必须等 body 校验通过、真实依赖求解时才写。
+#: `last_used_at` 与管理员会话滑动续期必须等请求通过校验、响应为 2xx/3xx 时才写
+#: （依赖求解阶段只登记；FastAPI 先求解依赖、后校验 body 字段，item 161 R2）。
 
 
 def _install_fake_apikey_auth(
@@ -1247,12 +1256,14 @@ async def test_valid_apikey_malformed_body_does_not_touch_last_used(
     assert touches == []
 
 
-async def test_valid_apikey_well_formed_body_touches_after_read(
+async def test_valid_apikey_schema_invalid_body_does_not_touch_last_used(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """合法 JSON（缺必填字段）→ body 校验通过后依赖求解命中缓存并补写 touch。
+    """有效 apikey + 合法 JSON 但缺必填字段（`{}`）→ 422，且 `last_used_at` 不写（R2）。
 
-    对照上一条：touch 发生在读 body **之后**，语义是「凭证被一个被受理的请求使用」。
+    FastAPI 在 `solve_dependencies` 里先求解依赖、后校验 body 字段：若在依赖里
+    flush，`{}` 的 422 仍会 touch。现在 flush 挪到响应阶段（2xx/3xx 才执行），
+    422 不写；畸形 JSON（解析失败）与字段非法两条路径语义一致。
     """
     events: list[Any] = []
     touches: list[Any] = []
@@ -1269,8 +1280,106 @@ async def test_valid_apikey_well_formed_body_touches_after_read(
 
     assert got_status == 422, (got_status, body[:200])
     assert consumed == [2]
-    assert events == [("verify", False), "read", "touch"]
-    assert touches == [4242]
+    assert events == [("verify", False), "read"]
+    assert touches == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_status", "expected_effects"),
+    [
+        pytest.param(b"{}", 422, [], id="schema-422"),
+        pytest.param(b'{"name":"x"}', 200, ["flush"], id="accepted-200"),
+    ],
+)
+async def test_side_effects_flush_only_on_accepted_response(
+    payload: bytes, expected_status: int, expected_effects: list[str]
+) -> None:
+    """响应阶段才 flush：schema 422 不执行，2xx 恰好执行一次（item 161 R2）。"""
+    from app.shared.security.auth_dependency import run_auth_side_effect
+
+    effects: list[str] = []
+
+    async def _dep(request: Request) -> None:
+        async def _effect() -> None:
+            effects.append("flush")
+
+        await run_auth_side_effect(_effect)
+
+    dep = auth_dependency(_dep)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/flush")
+    async def flush_endpoint(
+        body: _RequiredNameBody, _dep_value: str = Depends(dep)
+    ) -> dict[str, str]:
+        return {"name": body.name}
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    got_status, _headers, body, consumed = await _call_asgi(
+        middleware,
+        method="POST",
+        path="/api/v1/mutant/flush",
+        headers={
+            "host": "test",
+            "content-type": "application/json",
+            "content-length": str(len(payload)),
+        },
+        chunks=[payload],
+    )
+
+    assert got_status == expected_status, (got_status, body[:200])
+    assert consumed == [len(payload)]
+    assert effects == expected_effects
+
+
+async def test_mutation_flush_on_any_status_touches_on_422(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """变异：flush 不看响应状态（恢复旧的「依赖求解即写」口径）→ `{}` 的 422 也 touch。"""
+    from app.core import route_auth_precheck
+    from app.shared.security.auth_dependency import run_auth_side_effect
+
+    monkeypatch.setattr(
+        route_auth_precheck, "_should_flush_side_effects", lambda status: True
+    )
+
+    effects: list[str] = []
+
+    async def _dep(request: Request) -> None:
+        async def _effect() -> None:
+            effects.append("flush")
+
+        await run_auth_side_effect(_effect)
+
+    dep = auth_dependency(_dep)
+    synthetic = FastAPI()
+
+    @synthetic.post("/api/v1/mutant/flush-any-status")
+    async def flush_endpoint(
+        body: _RequiredNameBody, _dep_value: str = Depends(dep)
+    ) -> dict[str, str]:
+        return {"name": body.name}
+
+    middleware = RouteAuthPrecheckMiddleware(
+        synthetic, dependency_overrides_provider=synthetic
+    )
+    payload = b"{}"
+    got_status, _headers, _body, _consumed = await _call_asgi(
+        middleware,
+        method="POST",
+        path="/api/v1/mutant/flush-any-status",
+        headers={
+            "host": "test",
+            "content-type": "application/json",
+            "content-length": str(len(payload)),
+        },
+        chunks=[payload],
+    )
+
+    assert got_status == 422
+    assert effects == ["flush"], "变异应当复现「422 也写」的旧行为"
 
 
 async def test_mutation_touch_inside_precheck_updates_before_body(
@@ -1392,10 +1501,13 @@ async def test_valid_admin_cookie_malformed_body_does_not_slide_session(
     assert slides == []
 
 
-async def test_valid_admin_cookie_well_formed_body_slides_after_read(
+async def test_valid_admin_cookie_schema_invalid_body_does_not_slide_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """合法 JSON → 依赖求解时 flush 滑动续期（读 body 之后，且只写一次）。"""
+    """管理员 Cookie 有效 + 合法 JSON 缺必填字段（`{}`）→ 422，不续期（item 161 R2）。
+
+    FastAPI 先求解依赖、后校验 body 字段；flush 在响应阶段才发生，422 不写。
+    """
     events: list[Any] = []
     slides: list[Any] = []
     _install_fake_admin_auth(monkeypatch, events, slides)
@@ -1412,7 +1524,7 @@ async def test_valid_admin_cookie_well_formed_body_slides_after_read(
     assert got_status == 422, (got_status, body[:200])
     assert consumed == [2]
     assert events == [("admin-verify", True), "read"]
-    assert slides == [("deferred", "session-1")]
+    assert slides == []
 
 
 async def test_mutation_admin_inline_slide_updates_before_body(
