@@ -17,6 +17,7 @@ from sqlalchemy import text
 from app.agent.application import conversation_search as search_module
 from app.agent.application.conversation_search import SearchConversations
 from app.agent.application.memory_search import SearchMemoryFiles
+from app.agent.application.prompt_snapshot import _recall_section
 from app.agent.application.session_digest import EnqueueSessionDigest, RunSessionDigests
 from app.agent.infrastructure import session_digest_repository as repo_module
 from app.agent.infrastructure.models import ChatMessage as ChatRow
@@ -334,3 +335,30 @@ async def test_rotation_digest_then_new_session_can_recall_both_sides(db: None) 
     ]
     assert all("embedding" not in line.lower() for line in imports)
     assert all("pgvector" not in line.lower() for line in imports)
+
+
+async def test_recall_section_resolves_explicit_room_message_id(db: None) -> None:
+    """房间里显式引用 #id 也要直取，且只有 owner+成员能拿到；换 Agent 不能偷看。"""
+    room = await _room("显式引用")
+    await _join(room, AGENT_A)
+    mid = await _room_say(
+        room, "agent", "我之前说过：不碰连板高位股", sender_id=AGENT_A
+    )
+    async with session_scope() as session:
+        section = await _recall_section(
+            session,
+            agent_id=AGENT_A,
+            owner_user_id=OWNER,
+            line=f"room:{room}",
+            text=f"你 # {mid} 说过什么",
+        )
+        foreign = await SqlSessionDigestRepository(session).find_room_message(
+            agent_id=AGENT_B,
+            owner_user_id=OWNER,
+            room_id=room,
+            message_id=mid,
+        )
+    assert "不碰连板高位股" in section
+    assert f"seq {mid}" in section
+    assert "历史材料" in section
+    assert foreign is None

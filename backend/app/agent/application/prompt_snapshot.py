@@ -395,7 +395,7 @@ async def issue_prompt(
             await EnqueueSessionDigest(digest_repo).execute(
                 agent_id=agent.id,
                 line=line,
-                room_id=room.room_id if room is not None else None,
+                room_id=int(room.room_id) if room is not None else None,
                 visibility="room" if room is not None else "private",
                 cutoff_seq=cutoff,
                 now=now,
@@ -404,7 +404,11 @@ async def issue_prompt(
     # 与交接卡独立——交接是「上一轮的必要上下文」，召回是「按需追问历史」。
     recall = (
         await _recall_section(
-            session, agent_id=agent.id, line=line, text=_trigger_text(event_payload)
+            session,
+            agent_id=agent.id,
+            owner_user_id=agent.owner_user_id,
+            line=line,
+            text=_trigger_text(event_payload),
         )
         if memory_enabled
         else ""
@@ -487,7 +491,12 @@ def _trigger_text(payload: dict) -> str:
 
 
 async def _recall_section(
-    session: AsyncSession, *, agent_id: Any, line: str, text: str
+    session: AsyncSession,
+    *,
+    agent_id: Any,
+    owner_user_id: Any,
+    line: str,
+    text: str,
 ) -> str:
     """问过去时取双方可见原话 + 相关记忆片段；结果有界，且明确标成历史材料。"""
     if not text.strip():
@@ -498,11 +507,22 @@ async def _recall_section(
     repo = SqlSessionDigestRepository(session)
     terms = recall_terms(text)
     collected: dict[int, Any] = {}
-    if reference and not line:
-        # 显式引用消息 id：直接按 id 取，不靠关键词（私聊 id 全局唯一）。
+    if reference:
+        # 显式引用消息 id：直接按 id 取，不靠关键词。私聊与房间各查各的表，
+        # 房间还要 owner+成员双校验，不能拿别的群的消息 id 来试。
+        room_id = int(line.split(":", 1)[1]) if line.startswith("room:") else None
         for number in re.findall(r"\d{1,9}", text):
-            hit = await repo.find_private_message(
-                agent_id=agent_id, message_id=int(number)
+            hit = (
+                await repo.find_room_message(
+                    agent_id=agent_id,
+                    owner_user_id=owner_user_id,
+                    room_id=room_id,
+                    message_id=int(number),
+                )
+                if room_id is not None
+                else await repo.find_private_message(
+                    agent_id=agent_id, message_id=int(number)
+                )
             )
             if hit is not None:
                 collected.setdefault(hit.seq, hit)

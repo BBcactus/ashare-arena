@@ -689,6 +689,31 @@ class SqlSessionDigestRepository:
             return None
         return _visible(row, room=False)
 
+    async def find_room_message(
+        self,
+        *,
+        agent_id: UUID,
+        owner_user_id: UUID,
+        room_id: int,
+        message_id: int,
+    ) -> VisibleMessage | None:
+        """按 id 取本房间的一条可见原话；owner + 成员双校验，别群/非成员一律 None。"""
+        row = (
+            await self.session.execute(
+                select(MessageRow)
+                .join(ChatRoomRow, ChatRoomRow.id == MessageRow.room_id)
+                .join(ChatRoomMember, ChatRoomMember.room_id == ChatRoomRow.id)
+                .where(
+                    MessageRow.id == message_id,
+                    MessageRow.room_id == room_id,
+                    MessageRow.sender_type.in_(VISIBLE_ROLES),
+                    ChatRoomRow.owner_user_id == owner_user_id,
+                    ChatRoomMember.agent_id == agent_id,
+                )
+            )
+        ).scalar_one_or_none()
+        return _visible(row, room=True) if row is not None else None
+
     async def room_visible_to_agent(
         self, *, room_id: int, agent_id: UUID, owner_user_id: UUID
     ) -> bool:
