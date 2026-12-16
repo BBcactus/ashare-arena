@@ -591,10 +591,10 @@ def _rule_audit(
 
 @router.post("/my/agents/{agent_id}/rules")
 async def my_agent_rule_add(user: UserDep, agent_id: UUID, body: OwnerRuleBody):
-    """owner 确认一条作用范围明确的硬约束（如「近 60 个已结束交易日收盘涨停过不买」）。
+    """owner 确认一条作用范围明确的硬约束（如「近 60 个已结束交易日收盘涨停才可买入」）。
 
     立即生效：下一次买入（直买/加仓/改单）按该规则复核，卖出不受影响。
-    `params.account_ids` 只能填该 agent 当前绑定的账户；不填 = 该 agent 全部账户。
+    `params.account_ids` 必填非空，只能填该 agent 当前绑定的账户；空范围不生效。
     """
     owned = await _require_owned_agent(user, agent_id)
     async with trading_repo_scope() as repo:
