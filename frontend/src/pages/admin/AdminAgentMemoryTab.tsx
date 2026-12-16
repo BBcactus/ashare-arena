@@ -2,7 +2,7 @@ import { adminErrorMessage } from "@/lib/admin-errors";
 import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { AgentMemoryGraphPanel } from "@/components/agents/agent-memory-graph";
 import { AgentRecordSheet, JsonBlock, RecordField, RecordRow, RecordSection, formatRecordTime } from "@/components/agents/agent-record-sheet";
@@ -13,6 +13,8 @@ import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   getAdminAgentMemory,
+  getAdminAgentSessionDigests,
+  retryAdminAgentSessionDigest,
   type AdminAgentMemory,
 } from "@/lib/admin-api";
 import { PLAN_STATUS_LABEL, labelOf } from "@/lib/labels";
@@ -30,6 +32,7 @@ export function AdminAgentMemoryTab({ agentId }: { agentId: AgentId }) {
   const navigate = useNavigate();
   return (
     <div className="space-y-4 text-sm">
+      <SessionDigestHealthCard agentId={agentId} />
       <Card>
         <CardHeader>
           <CardTitle className="text-sm">记忆网络</CardTitle>
@@ -48,6 +51,87 @@ export function AdminAgentMemoryTab({ agentId }: { agentId: AgentId }) {
       </Card>
       <DeskMemoryCards agentId={agentId} />
     </div>
+  );
+}
+
+const DIGEST_STATE_LABEL: Record<string, string> = {
+  idle: "已跟上",
+  pending: "待摘要",
+  running: "生成中",
+  failed: "失败",
+};
+
+/** 摘要任务健康：水位、跳过/失败/被替代计数与最近一次失败原因；不展示正文。 */
+function SessionDigestHealthCard({ agentId }: { agentId: AgentId }) {
+  const queryClient = useQueryClient();
+  const digests = useQuery({
+    queryKey: ["admin", "agent", agentId, "memory", "digests"],
+    queryFn: () => getAdminAgentSessionDigests(agentId),
+  });
+  const retry = useMutation({
+    mutationFn: (line: string) => retryAdminAgentSessionDigest(agentId, line),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["admin", "agent", agentId, "memory", "digests"],
+      });
+    },
+  });
+  const lines = digests.data?.lines ?? [];
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm">会话摘要</CardTitle>
+      </CardHeader>
+      <CardContent>
+        {digests.isLoading ? (
+          <Skeleton className="h-16 w-full" />
+        ) : digests.isError ? (
+          <p className="text-sm text-destructive">{adminErrorMessage(digests.error)}</p>
+        ) : lines.length === 0 ? (
+          <EmptyState message="切换会话后会在后台生成摘要" inline />
+        ) : (
+          <div className="divide-y">
+            {lines.map((line) => (
+              <div key={`${line.line}:${line.room_id ?? ""}`} className="space-y-1 py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 flex-1 truncate text-sm">
+                    {line.line || "私聊主线"}
+                    {line.room_id != null ? ` · #${line.room_id}` : ""}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <Badge variant={line.state === "failed" ? "destructive" : "outline"}>
+                      {DIGEST_STATE_LABEL[line.state] ?? line.state}
+                    </Badge>
+                    {line.state === "failed" ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={retry.isPending}
+                        onClick={() => retry.mutate(line.line)}
+                      >
+                        重试
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+                <p className="text-xs text-muted-foreground tabular-nums">
+                  seq {line.last_seq}
+                  {line.pending_to_seq != null ? ` → ${line.pending_to_seq}` : ""}
+                  {` · 失败 ${line.failure_count} · 空区间 ${line.skipped_count} · 被替代 ${line.superseded_count}`}
+                  {line.next_attempt_at ? ` · 下次 ${formatRecordTime(line.next_attempt_at)}` : ""}
+                </p>
+                {line.last_error ? (
+                  <p className="text-xs text-destructive">{line.last_error}</p>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )}
+        {retry.isError ? (
+          <p className="mt-2 text-xs text-destructive">{adminErrorMessage(retry.error)}</p>
+        ) : null}
+      </CardContent>
+    </Card>
   );
 }
 

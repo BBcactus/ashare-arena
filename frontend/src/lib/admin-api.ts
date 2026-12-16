@@ -29,7 +29,7 @@ import type {
   TradeItem,
   TriggerItem,
 } from "@/lib/types";
-import type { AgentMemoryFileDetail } from "@/lib/user-auth";
+import type { AgentMemoryFileDetail, AgentSessionDigests } from "@/lib/user-auth";
 
 export class AdminApiError extends Error {
   status: number;
@@ -897,6 +897,24 @@ export function getAdminAgentMemoryFile(agentId: AgentId, path: string) {
   return adminRequest<AgentMemoryFileDetail>(
     "GET",
     `/admin/agents/${agentId}/memory/file?path=${encodeURIComponent(path)}`,
+  );
+}
+
+/** 会话摘要任务健康：只回水位/状态/计数，**不含摘要正文与私聊消息**。 */
+export function getAdminAgentSessionDigests(agentId: AgentId, line?: string | null) {
+  const query = line ? `?line=${encodeURIComponent(line)}` : "";
+  return adminRequest<AgentSessionDigests>(
+    "GET",
+    `/admin/agents/${agentId}/memory/digests${query}`,
+  );
+}
+
+/** 手动重试一条会话线：清退避与租约，下一轮 worker 捡起来，不直接生成。 */
+export function retryAdminAgentSessionDigest(agentId: AgentId, line: string) {
+  return adminRequest<{ line: string; retried: boolean }>(
+    "POST",
+    `/admin/agents/${agentId}/memory/digests/retry`,
+    { line },
   );
 }
 

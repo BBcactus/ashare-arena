@@ -35,12 +35,12 @@ export const DYNAMIC_FILTERS = [
 
 export type DynamicFilter = (typeof DYNAMIC_FILTERS)[number]["value"];
 
-/** 「记忆」tab 内层视图：记忆文件（原文）/ 图谱（互引网络 + 标签墙 + 列表）。 */
-export const MEMORY_VIEWS = ["files", "graph"] as const;
+/** 「记忆」tab 内层视图：记忆文件（原文）/ 图谱（互引网络）/ 会话回忆（原话 + 摘要）。 */
+export const MEMORY_VIEWS = ["files", "graph", "recall"] as const;
 export type MemoryView = (typeof MEMORY_VIEWS)[number];
 
 export function resolveMemoryView(raw: string | null | undefined): MemoryView {
-  return raw === "graph" ? "graph" : "files";
+  return MEMORY_VIEWS.find((value) => value === raw) ?? "files";
 }
 
 /** 图谱的状态筛选进 URL，点开主题再返回时能还原。 */

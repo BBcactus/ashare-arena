@@ -542,6 +542,130 @@ export function fetchAgentMemoryFile(agentId: AgentId, path: string) {
   return apiGet<AgentMemoryFileDetail>(`/my/agents/${agentId}/memory/file`, { path });
 }
 
+export interface SessionSearchContext {
+  message_id: number;
+  role: "user" | "agent";
+  created_at: string;
+  snippet: string;
+  recalled: boolean;
+}
+
+export interface SessionSearchHit {
+  message_id: number;
+  role: "user" | "agent";
+  created_at: string;
+  snippet: string;
+  line: string;
+  conversation_id: string | null;
+  room_id: number | null;
+  recalled: boolean;
+  context_count: number;
+  context?: SessionSearchContext[];
+}
+
+export interface SessionSearchResult {
+  query: string;
+  scope: "private" | "room";
+  line: string;
+  room_id: number | null;
+  count: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  items: SessionSearchHit[];
+  note: string;
+}
+
+/** 在「自己本来可见」的对话里按原话检索（片段，不返回全文）。 */
+export function fetchAgentSessionSearch(
+  agentId: AgentId,
+  params: {
+    q: string;
+    scope?: "private" | "room";
+    room_id?: number | null;
+    role?: "user" | "agent" | null;
+    limit?: number;
+    offset?: number;
+    context?: number;
+  }
+) {
+  return apiGet<SessionSearchResult>(`/my/agents/${agentId}/session/search`, {
+    q: params.q,
+    scope: params.scope ?? "private",
+    room_id: params.room_id ?? undefined,
+    role: params.role ?? undefined,
+    limit: params.limit ?? 20,
+    offset: params.offset ?? 0,
+    context: params.context ?? 1,
+  });
+}
+
+/** 群房间原话检索：owner 只能查自己的房间（服务端 404 不泄露存在性）。 */
+export function searchRoomMessages(
+  roomId: number,
+  params: { q: string; role?: "user" | "agent" | null; limit?: number; offset?: number; context?: number }
+) {
+  return apiGet<SessionSearchResult>(`/rooms/${roomId}/session/search`, {
+    q: params.q,
+    role: params.role ?? undefined,
+    limit: params.limit ?? 20,
+    offset: params.offset ?? 0,
+    context: params.context ?? 1,
+  });
+}
+
+export interface AgentSessionDigestState {
+  agent_id: string;
+  line: string;
+  room_id: number | null;
+  visibility: "private" | "room";
+  state: string;
+  last_seq: number;
+  pending_to_seq: number | null;
+  attempts: number;
+  next_attempt_at: string | null;
+  last_error: string | null;
+  last_digest_path: string | null;
+  last_digest_at: string | null;
+  skipped_count: number;
+  failure_count: number;
+  superseded_count: number;
+}
+
+export interface AgentSessionDigestItem {
+  path: string;
+  line: string;
+  room_id: number | null;
+  visibility: "private" | "room";
+  start_seq: number;
+  end_seq: number;
+  status: "active" | "superseded" | "outdated";
+  generator: string;
+  created_at: string;
+}
+
+export interface AgentSessionDigests {
+  lines: AgentSessionDigestState[];
+  items: AgentSessionDigestItem[];
+  count: number;
+}
+
+export function fetchAgentSessionDigests(agentId: AgentId, line?: string | null) {
+  return apiGet<AgentSessionDigests>(`/my/agents/${agentId}/memory/digests`, {
+    line: line ?? undefined,
+    limit: 20,
+  });
+}
+
+/** 一份会话摘要的正文 + 来源区间（`digest` 为空表示这不是摘要文件）。 */
+export function fetchAgentSessionDigest(agentId: AgentId, path: string) {
+  return apiGet<
+    AgentMemoryFileDetail & {
+      digest: (Omit<AgentSessionDigestItem, "path"> & { path: string }) | null;
+    }
+  >(`/my/agents/${agentId}/memory/digest`, { path });
+}
+
 /** 记忆图谱（只读聚合）：节点 + 互引边 + 标签墙，`status` 由服务端过滤。 */
 export function fetchAgentMemoryGraph(agentId: AgentId, status?: MemoryStatus) {
   return apiGet<AgentMemoryGraph>(`/my/agents/${agentId}/memory/graph`, { status });

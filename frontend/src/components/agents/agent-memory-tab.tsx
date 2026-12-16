@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 
 import { AgentMemoryGraphPanel } from "@/components/agents/agent-memory-graph";
+import { AgentSessionRecall } from "@/components/agents/agent-session-recall";
 import { AgentRecordSheet } from "@/components/agents/agent-record-sheet";
 import {
   MemoryFilesCard,
@@ -58,7 +59,8 @@ function MemoryFiles({ agentId }: { agentId: AgentId }) {
 }
 
 /**
- * 「记忆」tab 的内层结构：记忆文件（原文）/ 图谱（互引网络 + 标签墙 + 列表）。
+ * 「记忆」tab 的内层结构：记忆文件（原文）/ 图谱（互引网络 + 标签墙 + 列表）/
+ * 会话回忆（按原话检索双方可见消息 + 后台会话摘要）。
  *
  * 两个视图都进 URL（`?tab=memory&view=files|graph&status=active`），点开主题跳到
  * 独立详情页再返回时，视图与状态筛选都还原。立场 / 计划 / 议程已经拆到「动态」与
@@ -97,6 +99,7 @@ export function AgentMemoryTab({ agentId }: { agentId: AgentId }) {
       <TabsList>
         <TabsTrigger value="files">记忆文件</TabsTrigger>
         <TabsTrigger value="graph">图谱</TabsTrigger>
+        <TabsTrigger value="recall">会话回忆</TabsTrigger>
       </TabsList>
       <TabsContent value="files">
         <MemoryFiles agentId={agentId} />
@@ -109,6 +112,9 @@ export function AgentMemoryTab({ agentId }: { agentId: AgentId }) {
           onStatusChange={changeStatus}
           onOpenTopic={openTopic}
         />
+      </TabsContent>
+      <TabsContent value="recall">
+        <AgentSessionRecall agentId={agentId} />
       </TabsContent>
     </Tabs>
   );

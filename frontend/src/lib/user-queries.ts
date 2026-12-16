@@ -20,6 +20,9 @@ import {
   fetchAgentMemory,
   fetchAgentMemoryFile,
   fetchAgentMemoryFiles,
+  fetchAgentSessionDigest,
+  fetchAgentSessionDigests,
+  fetchAgentSessionSearch,
   fetchAgentNotes,
   fetchConnect,
   fetchListenerStatus,
@@ -220,6 +223,50 @@ export function useAgentMemoryFile(agentId: AgentId | null, path: string | null)
   return useQuery({
     queryKey: ["user", "agent", agentId, "memory", "file", path],
     queryFn: () => fetchAgentMemoryFile(agentId!, path!),
+    enabled: Boolean(token) && agentId != null && path != null,
+    retry: false,
+    staleTime: 0,
+  });
+}
+
+/** 会话原话检索：空查询不发请求；同一关键词 + 过滤条件走缓存，避免抖手重复打。 */
+export function useAgentSessionSearch(
+  agentId: AgentId | null,
+  params: { q: string; scope?: "private" | "room"; room_id?: number | null }
+) {
+  const token = useSession();
+  const q = params.q.trim();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "session", "search", q, params.scope, params.room_id],
+    queryFn: () =>
+      fetchAgentSessionSearch(agentId!, {
+        q,
+        scope: params.scope,
+        room_id: params.room_id,
+      }),
+    enabled: Boolean(token) && agentId != null && q.length > 0,
+    retry: false,
+    staleTime: 5_000,
+  });
+}
+
+/** 会话摘要水位与索引（不含正文；正文点开才取）。 */
+export function useAgentSessionDigests(agentId: AgentId | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "session", "digests"],
+    queryFn: () => fetchAgentSessionDigests(agentId!),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
+export function useAgentSessionDigest(agentId: AgentId | null, path: string | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "session", "digest", path],
+    queryFn: () => fetchAgentSessionDigest(agentId!, path!),
     enabled: Boolean(token) && agentId != null && path != null,
     retry: false,
     staleTime: 0,
