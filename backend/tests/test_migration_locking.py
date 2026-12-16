@@ -15,7 +15,9 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import uuid
+from typing import IO
 
 import asyncpg
 import pytest
@@ -71,7 +73,16 @@ def _run_state_check(url: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _spawn_upgrade(url: str, *, wait_ms: int = 900_000) -> subprocess.Popen[str]:
+def _spawn_upgrade(
+    url: str, *, stdout: IO[str], wait_ms: int = 900_000
+) -> subprocess.Popen[str]:
+    """启动一路升级，输出写到调用方给的临时文件而不是 PIPE。
+
+    Windows 上 venv 的 `python.exe` 是启动器，会再起一个真正的解释器子进程；
+    两路都继承 PIPE 时曾出现父进程等启动器、启动器等孙进程、孙进程等管道被读的
+    死锁（DB 里能看到一路停在 `idle in transaction`，两路都不退出）。临时文件
+    不依赖读端持续消费，断言仍读完整输出。
+    """
     return subprocess.Popen(
         [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "head"],
         cwd=BACKEND,
@@ -82,7 +93,7 @@ def _spawn_upgrade(url: str, *, wait_ms: int = 900_000) -> subprocess.Popen[str]
             "ALL_PROXY": "",
             "all_proxy": "",
         },
-        stdout=subprocess.PIPE,
+        stdout=stdout,
         stderr=subprocess.STDOUT,
         text=True,
     )
@@ -128,9 +139,26 @@ def test_two_concurrent_upgrades_both_succeed(scratch_db: str) -> None:
     升完后还要满足 `start-dev` 的续跑前提：`check_alembic_at_head` 必须判定「已在
     head」——否则退出码 3 之后脚本会拒绝启动。
     """
-    procs = [_spawn_upgrade(scratch_db) for _ in range(2)]
-    outputs = [proc.communicate(timeout=1800)[0] for proc in procs]
-    codes = [proc.returncode for proc in procs]
+    with (
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log1,
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log2,
+    ):
+        procs = [
+            _spawn_upgrade(scratch_db, stdout=log1),
+            _spawn_upgrade(scratch_db, stdout=log2),
+        ]
+        outputs: list[str] = []
+        codes: list[int] = []
+        for proc, log in zip(procs, (log1, log2), strict=True):
+            try:
+                code = proc.wait(timeout=900)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=30)
+                code = 124
+            log.seek(0)
+            outputs.append(log.read())
+            codes.append(code)
     assert codes == [0, 0], "\n".join(outputs)
     combined = "\n".join(outputs)
     for marker in ("UniqueViolation", "deadlock detected", "already exists"):

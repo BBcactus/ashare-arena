@@ -1,5 +1,6 @@
 import type { AgentId } from "@/lib/identity-ids";
 /** 页头齿轮抽屉：运行配置、接入与危险操作。 */
+import { useEffect, useState } from "react";
 import { Link2, Pause, Play, ShieldAlert, Trash2, Unlink } from "lucide-react";
 
 import { AgentConnectCard } from "@/components/agents/agent-connect-card";
@@ -8,6 +9,7 @@ import { AgentWebAccess } from "@/components/agents/agent-web-access";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import {
   Sheet,
   SheetContent,
@@ -24,6 +26,12 @@ import {
   useSetAcpReuse,
   useSetSessionPolicy,
 } from "@/lib/agent-queries";
+import type { SessionPolicySettings } from "@/lib/agent-types";
+import {
+  MAX_IDLE_MINUTES,
+  sameSessionPolicy,
+  validateSessionPolicy,
+} from "@/lib/session-policy";
 import { formatBeijingTime } from "@/lib/time";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { useSetAgentStatus, useUpdateMyAgent } from "@/lib/user-queries";
@@ -234,8 +242,6 @@ function AutoexecToggle({ agent }: { agent: MyAgentDetail }) {
  * 会话复用（item 202）：服务端开关，默认开。关掉只影响下一轮（每轮 `session/new`），
  * 已存的会话记录不清——再打开还能接上；`/new`、`/resume` 是它的人工入口。
  */
-const IDLE_MINUTE_CHOICES = [30, 60, 120, 240, 720];
-
 function AcpReuseToggle({ agent }: { agent: MyAgentDetail }) {
   const query = useAcpReuse(agent.agent_id);
   const mutation = useSetAcpReuse(agent.agent_id);
@@ -246,13 +252,42 @@ function AcpReuseToggle({ agent }: { agent: MyAgentDetail }) {
   const enabled = query.data?.enabled ?? true;
   const policy = policyQuery.data?.policy;
   const modes = policyQuery.data?.modes ?? [];
-  const savePolicy = (next: Partial<NonNullable<typeof policy>>) => {
-    if (!policy || policyMutation.isPending) return;
-    policyMutation.mutate({ ...policy, ...next });
+  // 表单用本地草稿：保存失败时必须保留用户刚选的模式和窗口，不能被旧查询数据冲掉。
+  const [draft, setDraft] = useState<SessionPolicySettings | null>(null);
+  const [savedPolicy, setSavedPolicy] = useState<SessionPolicySettings | null>(null);
+  const [saveError, setSaveError] = useState("");
+  useEffect(() => {
+    // 只在服务端数据真的换了一份时回填；失败/重试不会触发查询更新，草稿得以保留。
+    if (policy) {
+      setDraft(policy);
+      setSavedPolicy(policy);
+    }
+  }, [policy]);
+  const baseline = savedPolicy ?? policy;
+  const changed = !!draft && !!baseline && !sameSessionPolicy(draft, baseline);
+  const updateDraft = (next: Partial<SessionPolicySettings>) => {
+    setSaveError("");
+    setDraft((current) => (current ? { ...current, ...next } : current));
   };
-  const idleChoices = policy?.idle_minutes && !IDLE_MINUTE_CHOICES.includes(policy.idle_minutes)
-    ? [...IDLE_MINUTE_CHOICES, policy.idle_minutes].sort((a, b) => a - b)
-    : IDLE_MINUTE_CHOICES;
+  const saveDraft = () => {
+    if (!draft) return;
+    const invalid = validateSessionPolicy(draft);
+    if (invalid) {
+      setSaveError(invalid);
+      return;
+    }
+    setSaveError("");
+    policyMutation.mutate(draft, {
+      onSuccess: (fact) => {
+        if (fact?.policy) {
+          setDraft(fact.policy);
+          setSavedPolicy(fact.policy);
+        }
+      },
+      onError: (error) => setSaveError(error.message || "保存失败，请重试"),
+    });
+  };
+  const errorText = saveError;
 
   return (
     <div className="space-y-2 rounded-md border p-3">
@@ -316,41 +351,82 @@ function AcpReuseToggle({ agent }: { agent: MyAgentDetail }) {
         </p>
       ) : null}
       {supported ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <Select
-            aria-label="会话重建时机"
-            className="h-8 w-auto"
-            value={policy?.mode ?? "continuous"}
-            disabled={policyQuery.isPending || !policy || policyMutation.isPending}
-            onChange={(event) => {
-              const mode = event.target.value as NonNullable<typeof policy>["mode"];
-              // idle 没有窗口会被服务端安全收回 continuous；切过去时补一个可执行默认
-              savePolicy({
-                mode,
-                ...(mode === "idle" && !policy?.idle_minutes ? { idle_minutes: 30 } : {}),
-              });
-            }}
-          >
-            {(modes.length ? modes : [{ value: "continuous", label: "持续复用" }]).map((mode) => (
-              <option key={mode.value} value={mode.value}>
-                {mode.label}
-              </option>
-            ))}
-          </Select>
-          {policy?.mode === "idle" ? (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Select
-              aria-label="空闲多少分钟后重建"
+              aria-label="会话重建时机"
               className="h-8 w-auto"
-              value={String(policy.idle_minutes)}
-              disabled={policyMutation.isPending}
-              onChange={(event) => savePolicy({ idle_minutes: Number(event.target.value) })}
+              value={draft?.mode ?? "continuous"}
+              disabled={policyQuery.isPending || !draft || policyMutation.isPending}
+              onChange={(event) => {
+                const mode = event.target.value as SessionPolicySettings["mode"];
+                // idle 没有窗口会被服务端安全收回 continuous；切过去时补一个可执行默认
+                updateDraft({
+                  mode,
+                  ...(mode === "idle" && !draft?.idle_minutes
+                    ? { idle_minutes: 30 }
+                    : {}),
+                });
+              }}
             >
-              {idleChoices.map((minutes) => (
-                <option key={minutes} value={minutes}>
-                  空闲 {minutes >= 60 ? `${minutes / 60} 小时` : `${minutes} 分钟`}
+              {(modes.length
+                ? modes
+                : [{ value: "continuous", label: "持续复用" }]
+              ).map((mode) => (
+                <option key={mode.value} value={mode.value}>
+                  {mode.label}
                 </option>
               ))}
             </Select>
+            {draft?.mode === "idle" ? (
+              <Input
+                aria-label="空闲多少分钟后重建"
+                className="h-8 w-28"
+                type="number"
+                min={1}
+                max={MAX_IDLE_MINUTES}
+                step={1}
+                value={draft.idle_minutes || ""}
+                disabled={policyMutation.isPending}
+                onChange={(event) =>
+                  updateDraft({
+                    idle_minutes:
+                      event.target.value === ""
+                        ? 0
+                        : Number(event.target.value),
+                  })
+                }
+              />
+            ) : null}
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!changed || policyMutation.isPending}
+              onClick={saveDraft}
+            >
+              {policyMutation.isPending ? "保存中…" : "保存策略"}
+            </Button>
+            {changed && !policyMutation.isPending ? (
+              <span className="text-[11px] text-muted-foreground">未保存</span>
+            ) : null}
+          </div>
+          {!enabled ? (
+            <p className="text-[11px] text-muted-foreground">
+              会话复用已关闭；策略保存后会在重新打开复用后生效。
+            </p>
+          ) : null}
+          {errorText ? (
+            <p className="text-[11px] text-destructive">
+              保存失败：{errorText}
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={policyMutation.isPending || !draft}
+                onClick={saveDraft}
+              >
+                重试
+              </Button>
+            </p>
           ) : null}
         </div>
       ) : null}
@@ -362,9 +438,9 @@ function AcpReuseToggle({ agent }: { agent: MyAgentDetail }) {
           })}
         </p>
       ) : null}
-      {mutation.error || policyMutation.error ? (
+      {mutation.error ? (
         <p className="text-[11px] text-destructive">
-          {((mutation.error ?? policyMutation.error) as Error).message}
+          {(mutation.error as Error).message}
         </p>
       ) : null}
     </div>

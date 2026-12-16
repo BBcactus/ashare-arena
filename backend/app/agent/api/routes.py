@@ -1621,6 +1621,8 @@ class CliSessionBody(BaseModel):
     session_id: str = Field("", max_length=200)
     #: 产生这条记录的那一轮（`/resume` 历史摘要用；老 listener 不传）
     batch_id: str = Field("", max_length=200)
+    #: CAS 期望的旧记录；只有 ACP 轮换写回会传。老 listener 不传 = 保持原有无条件写。
+    expected: str | None = Field(None, max_length=200)
 
 
 class SessionRotateBody(BaseModel):
@@ -1681,6 +1683,7 @@ async def set_cli_session(body: CliSessionBody, identity: AgentIdentityDep):
             cli=body.cli,
             session_id=body.session_id,
             batch_id=body.batch_id,
+            expected=body.expected,
         )
         await session.commit()
     return ok(fact=fact, evidence="agent_conversation.cli_sessions 已更新")

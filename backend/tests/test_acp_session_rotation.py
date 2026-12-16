@@ -369,6 +369,91 @@ async def test_concurrent_rotate_request_survives_the_new_session_writeback(
     assert abs(stored.rotate_requested_at - new_at) < 0.001
 
 
+async def test_writeback_merges_request_that_arrives_after_consume_reread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """消费后重读与写回之间到达的新请求不能被盲写覆盖。
+
+    这里把新请求卡在第一次 CAS 写回时注入：第一次 CAS 必须失败，daemon 重读、
+    合并后再写，最终新记录既带新会话也带未执行的新请求。
+    """
+    from app.agent.listener import daemon as listener_mod
+
+    client = _seeded_client(
+        tmp_path,
+        turns=3,
+        total_tokens=12_000,
+        rotate_requested_at=time.time() - 5,
+        rotate_request_id="req-old",
+        rotate_reason="旧请求",
+        owner_scope=owner_scope_key(None, ""),
+    )
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    new_at = time.time() - 1
+    calls = 0
+    original_cas = client.set_cli_session_cas
+
+    async def racing_cas(cli: str, session_id: str, *, expected: str, batch_id: str = ""):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            current = decode_record(client.sessions[cli])
+            assert current is not None
+            client.sessions[cli] = encode_record(
+                SessionRecord(
+                    session_id=current.session_id,
+                    workdir=current.workdir,
+                    ended_at=current.ended_at,
+                    stop_reason=current.stop_reason,
+                    turns=current.turns,
+                    total_tokens=current.total_tokens,
+                    rotate_requested_at=new_at,
+                    rotate_reason="新请求",
+                    rotate_request_id="req-new",
+                )
+            )
+            return False
+        return await original_cas(
+            cli, session_id, expected=expected, batch_id=batch_id
+        )
+
+    client.set_cli_session_cas = racing_cas  # type: ignore[method-assign]
+    monkeypatch.setattr(listener_mod, "run_acp_streaming", _fake_acp([], [_result(tokens=5)]))
+
+    await listener._run_session(_ITEM)
+
+    assert calls == 2
+    stored = decode_record(client.sessions[session_key("claude")])
+    assert stored is not None
+    assert stored.session_id == "sess-new"
+    assert stored.rotate_request_id == "req-new"
+    assert stored.rotate_reason == "新请求"
+    assert abs(stored.rotate_requested_at - new_at) < 0.001
+
+
+async def test_set_cli_session_cas_does_not_write_history_on_conflict() -> None:
+    from app.agent.application.turns import SetCliSession
+
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1")
+    fresh = encode_record(_record(session_id="sess-2"))
+
+    applied = await SetCliSession(conversations).execute(
+        agent_id=AGENT, cli="acp:claude", session_id=fresh, expected=record("sess-1")
+    )
+    assert applied["applied"] is True
+    assert conversations.sessions[(AGENT, "acp:claude")] == fresh
+
+    stale = await SetCliSession(conversations).execute(
+        agent_id=AGENT, cli="acp:claude", session_id=fresh, expected=record("sess-1")
+    )
+    assert stale["applied"] is False
+    assert conversations.sessions[(AGENT, "acp:claude")] == fresh
+    # 冲突时不追加历史：否则 `/resume` 会重复列出同一条会话
+    history = decode_history(conversations.sessions[(AGENT, "acp:claude:history")])
+    assert [item["session_id"] for item in history] == ["sess-2"]
+
+
 async def test_daemon_rotates_when_total_crosses_configured_threshold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -538,6 +538,20 @@ class ReuseClient(FakeTurnClient):
         self.session_writes.append(session_id)
         self.session_keys.append(cli)
 
+    async def set_cli_session_cas(
+        self,
+        cli: str,
+        session_id: str,
+        *,
+        expected: str,
+        batch_id: str = "",
+    ) -> bool:
+        if self.sessions.get(cli, "") != expected:
+            self.cas_conflicts += 1
+            return False
+        await self.set_cli_session(cli, session_id, batch_id=batch_id)
+        return True
+
 
 def _daemon(
     monkeypatch: pytest.MonkeyPatch,

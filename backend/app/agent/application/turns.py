@@ -630,11 +630,35 @@ class SetCliSession:
         self.conversations = conversations
 
     async def execute(
-        self, *, agent_id: UUID, cli: str, session_id: str, batch_id: str = ""
+        self,
+        *,
+        agent_id: UUID,
+        cli: str,
+        session_id: str,
+        batch_id: str = "",
+        expected: str | None = None,
     ) -> dict:
-        await self.conversations.set_cli_session(
-            agent_id=agent_id, cli=cli, session_id=session_id
-        )
+        if expected is None:
+            await self.conversations.set_cli_session(
+                agent_id=agent_id, cli=cli, session_id=session_id
+            )
+        else:
+            # 轮换轮的写回必须带 CAS：listener 读记录、跑完一轮、再写回之间，
+            # agent 可能又登记了新的轮换请求。无条件覆盖会把 `ra/rr` 丢掉，
+            # 让那次请求永远不执行。
+            written = await self.conversations.compare_and_set_cli_session(
+                agent_id=agent_id,
+                cli=cli,
+                expected=expected,
+                session_id=session_id,
+            )
+            if not written:
+                return {
+                    "cli": cli,
+                    "session_id": session_id,
+                    "applied": False,
+                    "reason": "记录已被并发更新，未覆盖",
+                }
         if (
             session_id
             and cli.startswith(ACP_KEY_PREFIX)
@@ -654,7 +678,7 @@ class SetCliSession:
                     history, session_id, batch_id=batch_id, limit=HISTORY_LIMIT
                 ),
             )
-        return {"cli": cli, "session_id": session_id}
+        return {"cli": cli, "session_id": session_id, "applied": True}
 
 
 def _interruption_marks(done_payload: dict) -> dict:

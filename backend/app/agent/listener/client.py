@@ -224,6 +224,34 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 记不住只是下一轮慢一点
             logger.warning("写 cli_session 失败（cli=%s）", cli)
 
+    async def set_cli_session_cas(
+        self,
+        cli: str,
+        session_id: str,
+        *,
+        expected: str,
+        batch_id: str = "",
+    ) -> bool:
+        """带 CAS 的 ACP 记录写回：只有服务端当前值仍是 `expected` 才写入。
+
+        返回 False 表示记录已被并发更新（通常是新的 `session_rotate` 请求），
+        调用方必须重读、合并后再试，不能把新请求覆盖掉。网络失败也返回 False：
+        本轮写不进去只是下一轮重新加载，丢请求会让用户以为换过了会话。
+        """
+        body: dict[str, Any] = {
+            "cli": cli,
+            "session_id": session_id,
+            "expected": expected,
+        }
+        if batch_id:
+            body["batch_id"] = batch_id
+        try:
+            fact = (await self._put("/cli-session", body)).get("fact") or {}
+        except Exception:  # noqa: BLE001 - 写回失败由调用方决定是否重试
+            logger.warning("CAS 写 cli_session 失败（cli=%s）", cli)
+            return False
+        return bool(fact.get("applied", True))
+
     async def _put(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         response = await self._shared().put(
             self._url(path), json=body, headers=self._headers

@@ -427,6 +427,7 @@ class FakeTurnClient:
         # 具体行为由各个用例覆盖（见 test_session_policy / test_acp_session_rotation）。
         self.switch_reports: list[dict] = []
         self.consumed_rotates: list[dict] = []
+        self.cas_conflicts = 0
 
     async def session_policy(self) -> dict:
         return {}
@@ -479,6 +480,20 @@ class FakeTurnClient:
         self.session_batch_id = batch_id
         self.session_id = session_id
         self.session_writes.append(session_id)
+
+    async def set_cli_session_cas(
+        self,
+        cli: str,
+        session_id: str,
+        *,
+        expected: str,
+        batch_id: str = "",
+    ) -> bool:
+        if expected != self.session_id:
+            self.cas_conflicts += 1
+            return False
+        await self.set_cli_session(cli, session_id, batch_id=batch_id)
+        return True
 
     async def done(
         self,

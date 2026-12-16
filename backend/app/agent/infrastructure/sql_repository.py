@@ -1623,7 +1623,11 @@ class SqlConversationRepository:
             update(ConversationRow)
             .where(
                 ConversationRow.agent_id == agent_id,
-                ConversationRow.cli_sessions.op("->>")(cli) == expected,
+                # 键不存在时按空串比较：轮换轮第一次写回（expected=""）也要能命中。
+                func.coalesce(
+                    ConversationRow.cli_sessions.op("->>")(cli), ""
+                )
+                == expected,
             )
             .values(cli_sessions=expression, updated_at=func.now())
         )

@@ -2465,6 +2465,9 @@ class Listener:
             rotation is not None and result.ok and result.session_id
         )
         pending_rotate: SessionRecord | None = None
+        # 轮换消费成功后服务端记录已经变成 current_raw；写回新会话必须以它为
+        # CAS 期望值，否则会把消费结果当成并发冲突，重试也永远不收敛。
+        rotation_expected_raw: str | None = None
         if rotation_done and rotation is not None and rotation.rotate_request_id:
             try:
                 consumed = await self.client.consume_session_rotate(
@@ -2490,6 +2493,7 @@ class Listener:
                 current_raw = await self.client.cli_session(
                     session_reuse.session_key(cli, line)
                 )
+                rotation_expected_raw = current_raw
                 current = decode_record(current_raw)
                 if (
                     current is not None
@@ -2515,68 +2519,100 @@ class Listener:
                 and result.stop_reason in REUSABLE_STOP_REASONS
             )
             if reusable:
-                await self.client.set_cli_session(
-                    session_reuse.session_key(cli, line),
-                    encode_record(
-                        SessionRecord(
-                            session_id=result.session_id,
-                            workdir=acp_workdir,
-                            ended_at=time.time(),
-                            stop_reason=result.stop_reason,
-                            # 真复用了才把上一轮计数接上；load 失败新开的会话从 1 重新数
-                            turns=(acp_session_turns if result.session_reused else 0) + 1,
-                            # 上下文占用 = 最近一轮；累计吞吐 = 每轮 total 相加（含缓存输入）
-                            context_tokens=result.token_usage.total,
-                            total_tokens=(
-                                acp_total_tokens if result.session_reused else 0
-                            )
-                            + result.token_usage.total,
-                            # 轮换标记跟着会话走；新开会话（load 失败/未复用）不继承
-                            rotate_requested_at=(
-                                pending_rotate.rotate_requested_at
-                                if pending_rotate is not None
-                                else (
-                                    acp_rotate_requested_at
-                                    if result.session_reused
-                                    else 0.0
-                                )
-                            ),
-                            rotate_reason=(
-                                pending_rotate.rotate_reason
-                                if pending_rotate is not None
-                                else (
-                                    acp_rotate_reason if result.session_reused else ""
-                                )
-                            ),
-                            # 请求号只跟着尚有未消费请求的会话走：本轮已消费的 rq 不带进
-                            # 新记录（服务端保留 rq 做幂等回执）；并发到达的新请求要带过去，
-                            # 下一轮由它触发换会话。
-                            rotate_request_id=(
-                                pending_rotate.rotate_request_id
-                                if pending_rotate is not None
-                                else (
-                                    acp_rotate_request_id
-                                    if result.session_reused
-                                    else ""
-                                )
-                            ),
-                            # 本轮静态段实际走通的通道：下一轮续用时据此决定是否必须
-                            # 重发全量 prompt（inline 会话没把静态段写进 provider 历史）。
-                            system_channel=resolved_channel,
-                            # system 段指纹跟着会话走：下一轮拿它判断能不能复用。
-                            # inline 轮也必须记：静态段虽没进 provider 历史，但会话本身
-                            # 仍可续（下一轮 `prior_system_channel=inline` 会重发全量
-                            # prompt）。记空会让每一轮都被判成「配置变了」而反复重建，
-                            # 正好是本片要修的降级抖动；硬配置是否变仍由这个指纹判。
-                            rebuild_key=rebuild_key,
-                            # 笔记哈希（item 273-S3）：下一轮笔记没变就省略 owner_notes 段。
-                            notes_hash=notes_hash,
-                            # 归属摘要（owner + 会话线）：交接卡跨 owner/房间时不复制旧对话。
-                            owner_scope=owner_scope_key(ctx.owner_user_id, line),
+                desired = SessionRecord(
+                    session_id=result.session_id,
+                    workdir=acp_workdir,
+                    ended_at=time.time(),
+                    stop_reason=result.stop_reason,
+                    # 真复用了才把上一轮计数接上；load 失败新开的会话从 1 重新数
+                    turns=(acp_session_turns if result.session_reused else 0) + 1,
+                    # 上下文占用 = 最近一轮；累计吞吐 = 每轮 total 相加（含缓存输入）
+                    context_tokens=result.token_usage.total,
+                    total_tokens=(
+                        acp_total_tokens if result.session_reused else 0
+                    )
+                    + result.token_usage.total,
+                    # 轮换标记跟着会话走；新开会话（load 失败/未复用）不继承
+                    rotate_requested_at=(
+                        pending_rotate.rotate_requested_at
+                        if pending_rotate is not None
+                        else (
+                            acp_rotate_requested_at if result.session_reused else 0.0
                         )
                     ),
-                    batch_id=batch_id,
+                    rotate_reason=(
+                        pending_rotate.rotate_reason
+                        if pending_rotate is not None
+                        else (acp_rotate_reason if result.session_reused else "")
+                    ),
+                    # 请求号只跟着尚有未消费请求的会话走：本轮已消费的 rq 不带进
+                    # 新记录（服务端保留 rq 做幂等回执）；并发到达的新请求要带过去，
+                    # 下一轮由它触发换会话。
+                    rotate_request_id=(
+                        pending_rotate.rotate_request_id
+                        if pending_rotate is not None
+                        else (acp_rotate_request_id if result.session_reused else "")
+                    ),
+                    # 本轮静态段实际走通的通道：下一轮续用时据此决定是否必须
+                    # 重发全量 prompt（inline 会话没把静态段写进 provider 历史）。
+                    system_channel=resolved_channel,
+                    # system 段指纹跟着会话走：下一轮拿它判断能不能复用。
+                    # inline 轮也必须记：静态段虽没进 provider 历史，但会话本身
+                    # 仍可续（下一轮 `prior_system_channel=inline` 会重发全量
+                    # prompt）。记空会让每一轮都被判成「配置变了」而反复重建，
+                    # 正好是本片要修的降级抖动；硬配置是否变仍由这个指纹判。
+                    rebuild_key=rebuild_key,
+                    # 笔记哈希（item 273-S3）：下一轮笔记没变就省略 owner_notes 段。
+                    notes_hash=notes_hash,
+                    # 归属摘要（owner + 会话线）：交接卡跨 owner/房间时不复制旧对话。
+                    owner_scope=owner_scope_key(ctx.owner_user_id, line),
                 )
+                # 写回也用 CAS：从「读记录」到「写新记录」之间可能又来了
+                # `session_rotate`。无条件覆盖会把它丢掉，于是用户看到「已登记」
+                # 但下一轮根本没换。CAS 失败就重读，把新的待处理请求并进 desired
+                # 再试；连续冲突只记日志，绝不盲写。
+                expected_raw = (
+                    rotation_expected_raw
+                    if rotation_expected_raw is not None
+                    else acp_record_raw
+                )
+                key = session_reuse.session_key(cli, line)
+                for _attempt in range(4):
+                    written = await self.client.set_cli_session_cas(
+                        key,
+                        encode_record(desired),
+                        expected=expected_raw,
+                        batch_id=batch_id,
+                    )
+                    if written:
+                        break
+                    latest_raw = await self.client.cli_session(key)
+                    latest = decode_record(latest_raw)
+                    if latest is not None and latest.rotate_requested_at > 0:
+                        newer = latest.rotate_requested_at > (
+                            desired.rotate_requested_at + 0.001
+                        ) or (
+                            abs(latest.rotate_requested_at - desired.rotate_requested_at)
+                            <= 0.001
+                            and latest.rotate_request_id
+                            != desired.rotate_request_id
+                        )
+                        if newer:
+                            desired = replace(
+                                desired,
+                                rotate_requested_at=latest.rotate_requested_at,
+                                rotate_reason=latest.rotate_reason,
+                                rotate_request_id=latest.rotate_request_id,
+                            )
+                    expected_raw = latest_raw
+                else:
+                    logger.warning(
+                        "acp.session writeback_cas_failed cli=%s line=%s session=%s，"
+                        "保留服务端记录，下一轮重读",
+                        cli,
+                        line or "-",
+                        result.session_id,
+                    )
             else:
                 if rotation is not None and (
                     not rotation_done or pending_rotate is not None
