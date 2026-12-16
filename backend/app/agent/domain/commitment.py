@@ -19,7 +19,8 @@
 接入映射（本模块刻意不依赖 ORM，由 application 层投影）：
 - `Commitment` ← `agenda_item` 行（id / agent_id / due_at / created_by / body）加上
   解析出的节奏、工具、产物、执行窗；`source_message_id` 指回原消息。
-- `PersistenceReceipt` ← `AddAgenda` 成功后的 `agenda_item` 行 + 可计算的下次触发。
+- `PersistenceReceipt` ← `AddAgenda` 成功后的 `agenda_item` 行；该行的 `due_at` 必须
+  就是下一次触发本身（现有 dispatcher 对一条议程只派发一次）。
 - `CommitmentOccurrence` ← 事件中枢的唤醒事件 id + 到期时刻 + 执行窗。
 - `RunEvidence` ← `RunRecord` + 唤醒事件绑定；`ToolEvidence` ←
   `agent_conversation_events` 的 tool_call / tool_result（按 call_id 配对）。
@@ -27,8 +28,9 @@
 
 接线时 `agenda_item` 至少要让下列信息可持久化（列名以迁移评审为准，本片不改 schema）：
 `cadence`、`required_tools`、`required_artifacts`、`execution_window`、
-`source_message_id`、取消 / 替代关系。`next_trigger_at` 可由 `due_at + cadence` 计算，
-不必新增冗余列。
+`source_message_id`、取消 / 替代关系。`next_trigger_at` 不单独存冗余列：回执里的
+`stored_due_at` 就是下一次触发；每交易日承诺由接线层在派发后为下一次单独落一条
+`agenda_item`，否则本模块会（正确地）判为没有未来的触发。
 """
 from __future__ import annotations
 
@@ -451,8 +453,9 @@ def assess_scheduling(
     """判断一条承诺是否真的「已安排」。
 
     依次校验：定义有效 → 工具引用已授权 → 持久化来源是 `agenda_item` → 回执里的
-    节奏 / 触发时刻与承诺一致 → 能给出严格未来的下一次触发时点。任何一步不满足都
-    不能对用户说「已安排」。
+    节奏 / 触发时刻与承诺一致 → 该 `agenda_item` 行本身是严格未来的下一次触发。
+    任何一步不满足都不能对用户说「已安排」；「每交易日」不能拿一条已过去的行 +
+    计算出来的下一天来充数。
     """
     current = to_cn(now)
     if _invalid_definition(commitment):
@@ -517,23 +520,20 @@ def assess_scheduling(
             commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
         )
 
-    next_at: datetime | None
+    next_at: datetime | None = None
     if receipt.next_trigger_at is not None:
         next_at = to_cn(receipt.next_trigger_at)
-    elif stored > current:
-        # 持久化行本身就是下一次触发（每交易日承诺可能是未来的某一交易日）。
-        next_at = stored
-    else:
-        next_at = next_occurrence_at(commitment, after=current)
-    if next_at is None:
+        if next_at <= current:
+            return _scheduling(
+                commitment, SchedulingStatus.STALE, REASON_SCHEDULING_ALREADY_DUE
+            )
+    # 现有 dispatcher 对一条 agenda 只派发一次：回执指向的行必须本身还在未来。
+    # 每交易日承诺由接线层为「下一次」单独落一条 agenda（或在派发后补下一条），
+    # 不能用一条已经过去的行 + 计算出来的下一天冒充已安排。
+    if stored <= current:
         return _scheduling(commitment, SchedulingStatus.STALE, REASON_SCHEDULING_NO_NEXT_TRIGGER)
-    if stored > current and next_at != stored:
-        # 持久化行本身还在未来，回执却给了另一个「下次」：两者矛盾，不能算已安排。
-        return _scheduling(
-            commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
-        )
-    if next_at <= current:
-        return _scheduling(commitment, SchedulingStatus.STALE, REASON_SCHEDULING_ALREADY_DUE)
+    if next_at is None:
+        next_at = stored
     if commitment.cadence == Cadence.ONCE:
         if next_at != promised:
             return _scheduling(
@@ -556,6 +556,11 @@ def assess_scheduling(
             return _scheduling(
                 commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
             )
+    if next_at != stored:
+        # 回执里的 agenda 行和「下次触发」必须是同一个时点，不能各说各的。
+        return _scheduling(
+            commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
+        )
 
     return SchedulingVerdict(
         status=SchedulingStatus.SCHEDULED,

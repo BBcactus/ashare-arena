@@ -431,7 +431,7 @@ def test_daily_commitment_rolls_over_weekend() -> None:
     receipt = PersistenceReceipt(
         kind=ReceiptKind.AGENDA_ITEM,
         agenda_id=12,
-        stored_due_at=cn(3, 6, 9, 5),
+        stored_due_at=cn(3, 9, 9, 5),
         cadence=Cadence.EVERY_TRADING_DAY,
     )
     verdict = assess_scheduling(
@@ -449,7 +449,7 @@ def test_daily_commitment_rolls_over_national_holiday() -> None:
     receipt = PersistenceReceipt(
         kind=ReceiptKind.AGENDA_ITEM,
         agenda_id=12,
-        stored_due_at=cn(9, 30, 9, 5),
+        stored_due_at=cn(10, 9, 9, 5),
         cadence=Cadence.EVERY_TRADING_DAY,
     )
     verdict = assess_scheduling(
@@ -478,6 +478,26 @@ def test_daily_commitment_rejects_non_trading_anchor() -> None:
     )
     assert verdict.scheduled is False
     assert verdict.reasons == (REASON_SCHEDULING_TRIGGER_NOT_TRADING,)
+
+
+def test_consumed_daily_row_is_not_a_next_trigger() -> None:
+    """今天那条已经到点/派发过，不能拿「明天再算一次」冒充已经排上明天。"""
+    commitment = daily_commitment(due_at=cn(3, 6, 9, 5))
+    receipt = PersistenceReceipt(
+        kind=ReceiptKind.AGENDA_ITEM,
+        agenda_id=12,
+        stored_due_at=cn(3, 6, 9, 5),
+        cadence=Cadence.EVERY_TRADING_DAY,
+    )
+    verdict = assess_scheduling(
+        commitment,
+        receipt,
+        now=cn(3, 6, 10, 0),
+        authorized_read_only_tools=AUTHORIZED,
+    )
+    assert verdict.status is SchedulingStatus.STALE
+    assert verdict.scheduled is False
+    assert verdict.reasons == (REASON_SCHEDULING_NO_NEXT_TRIGGER,)
 
 
 def test_daily_receipt_may_store_a_later_trading_day() -> None:
@@ -523,7 +543,7 @@ def test_daily_next_trigger_cannot_skip_a_trading_day() -> None:
     receipt = PersistenceReceipt(
         kind=ReceiptKind.AGENDA_ITEM,
         agenda_id=12,
-        stored_due_at=cn(3, 6, 9, 5),
+        stored_due_at=cn(3, 9, 9, 5),
         cadence=Cadence.EVERY_TRADING_DAY,
         next_trigger_at=cn(3, 10, 9, 5),
     )
@@ -542,7 +562,7 @@ def test_daily_next_trigger_must_keep_the_daily_clock() -> None:
     receipt = PersistenceReceipt(
         kind=ReceiptKind.AGENDA_ITEM,
         agenda_id=12,
-        stored_due_at=cn(3, 6, 9, 5),
+        stored_due_at=cn(3, 9, 9, 5),
         cadence=Cadence.EVERY_TRADING_DAY,
         next_trigger_at=cn(3, 9, 10, 0),
     )
@@ -561,7 +581,7 @@ def test_daily_next_trigger_must_be_a_trading_day() -> None:
     receipt = PersistenceReceipt(
         kind=ReceiptKind.AGENDA_ITEM,
         agenda_id=12,
-        stored_due_at=cn(3, 6, 9, 5),
+        stored_due_at=cn(3, 9, 9, 5),
         cadence=Cadence.EVERY_TRADING_DAY,
         next_trigger_at=cn(3, 7, 9, 5),
     )
