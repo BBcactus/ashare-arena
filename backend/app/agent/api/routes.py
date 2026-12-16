@@ -1062,7 +1062,9 @@ async def recall_chat_message(message_id: int, identity: AgentIdentityDep):
             )
         else:
             actor = RecallActor(agent_id=identity.agent.id)
-        fact = await RecallDirectMessage(SqlAgentRepository(session)).execute(
+        fact = await RecallDirectMessage(
+            SqlAgentRepository(session), SqlSessionDigestRepository(session)
+        ).execute(
             message_id=message_id, actor=actor
         )
         await session.commit()
@@ -1285,7 +1287,11 @@ class MemoryFileBody(BaseModel):
 async def list_memory_files(agent_id: UUID, identity: AgentIdentityDep):
     _require_own_agent(identity, agent_id)
     async with session_scope() as session:
-        fact = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
+        fact = await ListMemoryFiles(
+            SqlAgentRepository(session),
+            digests=SqlSessionDigestRepository(session),
+            owner_user_id=identity.agent.owner_user_id,
+        ).execute(agent_id)
     return ok(fact=fact, evidence="agent_memory_file（服务端快照；正文以本地文件为准）")
 
 
@@ -1314,7 +1320,11 @@ async def search_memory_files(
     if source not in {"topic", "session", "all"}:
         raise InvalidArgument("source 只能是 topic / session / all", code="memory.bad_source")
     async with session_scope() as session:
-        fact = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
+        fact = await SearchMemoryFiles(
+            SqlAgentRepository(session),
+            digests=SqlSessionDigestRepository(session),
+            owner_user_id=identity.agent.owner_user_id,
+        ).execute(
             agent_id,
             q=q,
             tags=tags or (),
@@ -1376,7 +1386,11 @@ async def list_session_digests(
     _require_own_agent(identity, agent_id)
     async with session_scope() as session:
         fact = await ListSessionDigests(SqlSessionDigestRepository(session)).execute(
-            agent_id, line=line, limit=limit
+            agent_id,
+            line=line,
+            limit=limit,
+            owner_user_id=identity.agent.owner_user_id,
+            enforce_room_access=True,
         )
     return ok(fact=fact, evidence="agent_session_digest / agent_session_digest_item")
 

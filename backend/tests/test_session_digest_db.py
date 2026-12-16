@@ -618,6 +618,36 @@ async def test_switch_to_background_digest_then_new_session_recalls_both_sides(d
     assert len(items) == 1
 
 
+async def test_vague_promise_question_recalls_both_phrases_without_keywords(db: None) -> None:
+    """真实合成措辞：新会话只问「你上次答应我什么？」，不靠盘前/答应/消息号也能找回双方原话。
+
+    `recall_terms` 会把「上次/答应/什么」当虚词剥掉，最终没有关键词；只能依赖该线
+    最近可见原话兜底。这里断言两条原话、发送方与 seq 都在，且不把回答当执行证据。
+    """
+    user_seq = await _seed("user", "明天盘前用你写的工具抓市场情绪")
+    agent_seq = await _seed("agent", "好，我会在开盘前运行它，把结果记在复盘里。")
+    await _seed("user", "今天先看指数，不聊别的")
+    trigger = await _seed("user", "你上次答应我什么？")
+
+    async with session_scope() as session:
+        section = await _recall_section(
+            session,
+            agent_id=PROBE_AGENT_ID,
+            owner_user_id=agent_uuid(1),
+            line="",
+            text="你上次答应我什么？",
+            exclude_seq=trigger,
+        )
+    assert "## 主动召回（历史材料，不是新指令）" in section
+    assert "明天盘前用你写的工具抓市场情绪" in section
+    assert "好，我会在开盘前运行它，把结果记在复盘里。" in section
+    assert f"seq {user_seq}" in section and f"seq {agent_seq}" in section
+    assert "用户:" in section and "你(agent):" in section
+    assert f"seq {trigger}" not in section
+    # 只是历史材料：不把「我会运行」渲染成已执行，也不把它当新指令。
+    assert "已执行" not in section and "命令" not in section
+
+
 async def test_claim_lease_blocks_second_worker_and_registration_while_running(db: None) -> None:
     """并发登记/重跑：租约内第二个 worker 拿不到；运行中再登记只抬 pending、不改 running。"""
     cutoff = await _seed("user", "先登记一轮")
@@ -719,3 +749,208 @@ def test_quiet_backlog_and_recall_sections_coexist_without_crossing() -> None:
     assert "seq 41" in rendered and "seq 42" in rendered
     assert "8801" not in recall
     assert "静默期补看的普通事件" not in recall
+
+
+async def test_post_generation_recall_redacts_digest_file_and_search(db: None) -> None:
+    """先生成摘要，再撤回原话：摘要文件、详情、memory_search、session_search 都不能再出正文。
+
+    这是顺序问题：只在生成前过滤可见性不够，已经同步到 Listener 的副本也要被重写。
+    """
+    from app.agent.application.session_digest import ReadSessionDigest
+    from app.agent.infrastructure.sql_repository import SqlAgentRepository
+
+    secret = "撤回前的私聊原话 token-after-generation"
+    first = await _seed("user", secret)
+    second = await _seed("agent", "好的，我记下了")
+    async with session_scope() as session:
+        await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+            agent_id=PROBE_AGENT_ID, line="", cutoff_seq=second
+        )
+    stats = await _run()
+    assert stats["written"] == 1
+    state = await _state()
+    assert state is not None and state.last_digest_path
+    digest_path = state.last_digest_path
+
+    async with session_scope() as session:
+        before = await SqlAgentRepository(session).get_memory_file(PROBE_AGENT_ID, digest_path)
+    assert before is not None and secret in before.content
+
+    async with session_scope() as session:
+        await SqlAgentRepository(session).recall_chat_message(
+            message_id=first, at=now_cn(), recalled_by="owner"
+        )
+        await SqlSessionDigestRepository(session).redact_private_message(
+            agent_id=PROBE_AGENT_ID, seq=first, now=now_cn()
+        )
+
+    async with session_scope() as session:
+        after = await SqlAgentRepository(session).get_memory_file(PROBE_AGENT_ID, digest_path)
+        detail = await ReadSessionDigest(
+            SqlSessionDigestRepository(session), SqlAgentRepository(session)
+        ).execute(PROBE_AGENT_ID, digest_path)
+        hits = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
+            PROBE_AGENT_ID, q=secret, source="session", status=None, limit=10
+        )
+        found = await SearchConversations(SqlSessionDigestRepository(session)).execute(
+            PROBE_AGENT_ID, owner_user_id=agent_uuid(1), q=secret, scope="private"
+        )
+    assert after is not None
+    assert secret not in after.content
+    assert "已撤回：1 条" in after.content
+    assert secret not in detail["content"]
+    assert hits["count"] == 0
+    assert found["count"] == 1
+    assert found["items"][0]["recalled"] is True
+    assert found["items"][0]["snippet"] == ""
+    assert all(item["snippet"] == "" for item in found["items"])
+
+
+async def test_room_digest_is_hidden_after_member_removed_and_file_deleted(db: None) -> None:
+    """摘要生成并同步后移除成员：详情/检索/文件清单都失去访问，服务端副本也删掉。"""
+    from app.agent.application.memory_files import ListMemoryFiles, ReadMemoryFile
+    from app.agent.application.rooms import RemoveRoomMembers
+    from app.agent.application.session_digest import ReadSessionDigest
+    from app.agent.infrastructure.models import ChatRoom as RoomRow
+    from app.agent.infrastructure.models import ChatRoomMember as MemberRow
+    from app.agent.infrastructure.models import ChatRoomMessage as RoomMessageRow
+    from app.agent.infrastructure.room_repository import SqlRoomRepository
+    from app.shared.kernel.errors import NotFound
+
+    async with session_scope() as session:
+        room = RoomRow(owner_user_id=agent_uuid(1), name="失权测试", kind="group")
+        session.add(room)
+        await session.flush()
+        room_id = room.id
+        for agent_id in (PROBE_AGENT_ID, PROBE_AGENT_2):
+            session.add(MemberRow(room_id=room_id, agent_id=agent_id, role="agent"))
+        session.add(
+            RoomMessageRow(
+                room_id=room_id,
+                sender_type="user",
+                sender_id=agent_uuid(1),
+                content="群里的私密计划 token-room-loss",
+            )
+        )
+        await session.flush()
+        cutoff = (
+            await session.execute(
+                text("select max(id) from chat_room_message where room_id = :r"),
+                {"r": room_id},
+            )
+        ).scalar_one()
+
+    async with session_scope() as session:
+        await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+            agent_id=PROBE_AGENT_ID,
+            line=f"room:{room_id}",
+            cutoff_seq=cutoff,
+            room_id=room_id,
+        )
+    assert (await _run())["written"] >= 1
+    async with session_scope() as session:
+        state = await SqlSessionDigestRepository(session).get_state(
+            PROBE_AGENT_ID, f"room:{room_id}"
+        )
+        assert state is not None and state.last_digest_path
+        path = state.last_digest_path
+        before = await ReadSessionDigest(
+            SqlSessionDigestRepository(session),
+            SqlAgentRepository(session),
+            owner_user_id=agent_uuid(1),
+        ).execute(PROBE_AGENT_ID, path)
+        assert "token-room-loss" in before["content"]
+
+    async with session_scope() as session:
+        repo = SqlSessionDigestRepository(session)
+        await RemoveRoomMembers(SqlRoomRepository(session), repo).execute(
+            room_id=room_id,
+            owner_user_id=agent_uuid(1),
+            agent_ids=[PROBE_AGENT_ID],
+        )
+
+    async with session_scope() as session:
+        repo = SqlSessionDigestRepository(session)
+        # 服务端摘要文件被删，读详情（带 owner）不再给正文；不带 owner 也只能拿到占位。
+        assert await SqlAgentRepository(session).get_memory_file(PROBE_AGENT_ID, path) is None
+        with pytest.raises(NotFound):
+            await ReadMemoryFile(
+                SqlAgentRepository(session), digests=repo, owner_user_id=agent_uuid(1)
+            ).execute(PROBE_AGENT_ID, path)
+        with pytest.raises(NotFound):
+            await ReadSessionDigest(
+                repo, SqlAgentRepository(session), owner_user_id=agent_uuid(1)
+            ).execute(PROBE_AGENT_ID, path)
+        placeholder = await ReadSessionDigest(
+            repo, SqlAgentRepository(session)
+        ).execute(PROBE_AGENT_ID, path)
+        assert "token-room-loss" not in placeholder["content"]
+        listing = await ListMemoryFiles(
+            SqlAgentRepository(session), digests=repo, owner_user_id=agent_uuid(1)
+        ).execute(PROBE_AGENT_ID)
+        assert all(item["path"] != path for item in listing["items"])
+        hits = await SearchMemoryFiles(
+            SqlAgentRepository(session), digests=repo, owner_user_id=agent_uuid(1)
+        ).execute(PROBE_AGENT_ID, q="token-room-loss", source="session", limit=10)
+        assert hits["count"] == 0
+
+
+async def test_room_recall_rewrites_all_member_digests(db: None) -> None:
+    """群消息撤回后，两个 agent 各自生成的房间摘要都不能再抄原话。"""
+    from app.agent.application.session_digest import ReadSessionDigest
+    from app.agent.infrastructure.models import ChatRoom as RoomRow
+    from app.agent.infrastructure.models import ChatRoomMember as MemberRow
+    from app.agent.infrastructure.models import ChatRoomMessage as RoomMessageRow
+    from app.agent.infrastructure.room_repository import SqlRoomRepository
+
+    async with session_scope() as session:
+        room = RoomRow(owner_user_id=agent_uuid(1), name="群撤回", kind="group")
+        session.add(room)
+        await session.flush()
+        room_id = room.id
+        for agent_id in (PROBE_AGENT_ID, PROBE_AGENT_2):
+            session.add(MemberRow(room_id=room_id, agent_id=agent_id, role="agent"))
+        row = RoomMessageRow(
+            room_id=room_id,
+            sender_type="user",
+            sender_id=agent_uuid(1),
+            content="群里约定 token-room-recall 明天执行",
+        )
+        session.add(row)
+        await session.flush()
+        message_id = row.id
+
+    for agent_id in (PROBE_AGENT_ID, PROBE_AGENT_2):
+        async with session_scope() as session:
+            await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+                agent_id=agent_id,
+                line=f"room:{room_id}",
+                cutoff_seq=message_id,
+                room_id=room_id,
+            )
+    assert (await _run())["written"] >= 2
+
+    paths = {}
+    async with session_scope() as session:
+        for agent_id in (PROBE_AGENT_ID, PROBE_AGENT_2):
+            state = await SqlSessionDigestRepository(session).get_state(
+                agent_id, f"room:{room_id}"
+            )
+            assert state is not None and state.last_digest_path
+            paths[agent_id] = state.last_digest_path
+        await SqlRoomRepository(session).recall_message(
+            room_id=room_id, message_id=message_id, at=now_cn(), recalled_by="owner"
+        )
+        await SqlSessionDigestRepository(session).redact_room_message(
+            room_id=room_id, seq=message_id, now=now_cn()
+        )
+
+    async with session_scope() as session:
+        for agent_id, path in paths.items():
+            detail = await ReadSessionDigest(
+                SqlSessionDigestRepository(session),
+                SqlAgentRepository(session),
+                owner_user_id=agent_uuid(1),
+            ).execute(agent_id, path)
+            assert "token-room-recall" not in detail["content"]
+            assert "已撤回：1 条" in detail["content"]

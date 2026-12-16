@@ -30,6 +30,9 @@ MODE_LABELS = {
 DEFAULT_SESSION_MODE = "continuous"
 MAX_IDLE_MINUTES = 7 * 24 * 60
 MAX_SWITCH_REASON_CHARS = 120
+#: `/new` 是用户显式换会话：落一条一次性标记，下一轮 prompt 消费它登记摘要。
+#: 不能靠 listener 的 rotation_reason——`/new` 已把记录清空，下一轮拿不到候选记录。
+NEW_SESSION_REASON = "用户 /new 切换会话"
 
 
 def normalize_policy(payload: dict[str, Any] | None) -> dict[str, Any]:

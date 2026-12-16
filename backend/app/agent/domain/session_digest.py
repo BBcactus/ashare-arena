@@ -125,6 +125,23 @@ def is_session_path(path: str) -> bool:
     return path.startswith(SESSION_DIGEST_DIR)
 
 
+def digest_line_of(content: str) -> str | None:
+    """从摘要 frontmatter 取会话线；`main` → 主线空串，缺字段返回 None。
+
+    仅用于读侧可见性：摘要正文可能已被同步到本地，不能靠调用方自觉按行过滤。
+    """
+    text = content or ""
+    if not text.startswith("---"):
+        return None
+    for raw in text.splitlines()[1:]:
+        if raw.strip() == "---":
+            break
+        if raw.startswith("line:"):
+            value = raw.split(":", 1)[1].strip().strip('"').strip("'")
+            return "" if value in {"", "main"} else value
+    return None
+
+
 def line_slug(line: str) -> str:
     """会话线 → 文件名片段：空串是主线 `main`，`room:42` 是 `room-42`。"""
     text = (line or "").strip()

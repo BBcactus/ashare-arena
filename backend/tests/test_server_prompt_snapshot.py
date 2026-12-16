@@ -15,7 +15,12 @@ import pytest
 import uvicorn
 from sqlalchemy import select
 
+from app.agent.application.acp_sessions import RequestSessionRotate, ResetAcpSession
+from app.agent.application.session_digest import RunSessionDigests
+from app.agent.application.session_settings import ReportSessionSwitch
 from app.agent.infrastructure.models import ChatMessage, RunPrompt
+from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
+from app.agent.infrastructure.sql_repository import SqlConversationRepository
 from app.identity.application.agents import IssueApiKey
 from app.identity.infrastructure.models import Agent, Principal
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -539,3 +544,256 @@ async def run(*command, **kwargs):
     )
     assert completed.returncode == 0, completed.stderr[-3000:]
     return completed.stdout + completed.stderr
+
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
+)
+@pytest.mark.asyncio(loop_scope="session")
+async def test_new_switch_registers_digest_once_not_every_prompt():
+    """`/new` 走真实产品用例 → 下一轮 prompt 登记摘要；普通续用不重复登记。
+
+    这里不直接调 `EnqueueSessionDigest`：切会话标记由 `ResetAcpSession`（`/chat/commands`
+    调用的同一个用例）落库，prompt 走真实的 `/agent/runs/{id}/prompt`。
+    """
+    agent_id, headers = await create_agent()
+    async with session_scope() as session:
+        agent = await session.get(Agent, agent_id)
+        agent.capabilities_override = ["market.read"]
+        session.add(ChatMessage(agent_id=agent_id, role="user", content="明天盘前用你写的工具抓市场情绪"))
+        session.add(
+            ChatMessage(
+                agent_id=agent_id,
+                role="agent",
+                content="好，我会在开盘前运行它，把结果记在复盘里。",
+            )
+        )
+        session.add(ChatMessage(agent_id=agent_id, role="user", content="今天先看指数"))
+        await session.flush()
+        await SqlConversationRepository(session).set_cli_session(
+            agent_id=agent_id,
+            cli="acp:claude",
+            session_id=json.dumps(
+                {
+                    "s": "old-session",
+                    "d": "workdir",
+                    "t": 1_800_000_000.0,
+                    "r": "end_turn",
+                    "n": 2,
+                    "u": 100,
+                    "c": 200,
+                },
+                separators=(",", ":"),
+            ),
+        )
+        # `/chat/commands` 的 `/new` 分支调的就是这个用例；标记必须在这里落库。
+        fact = await ResetAcpSession(SqlConversationRepository(session)).execute(
+            agent_id=agent_id, cli="claude"
+        )
+        assert fact["applied"] is True
+        await session.commit()
+
+    await enqueue(agent_id, content="你上次答应我什么？")
+    base = "http://test/api/v1"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+        async def claim():
+            result = await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+            result.raise_for_status()
+            return result.json()["data"]["items"][0]
+
+        async def prompt(run_id):
+            result = await client.post(
+                f"agent/runs/{run_id}/prompt", headers=headers, json={}
+            )
+            result.raise_for_status()
+            return result.json()["data"]
+
+        item = await claim()
+        snapshot = await prompt(item["run_id"])
+        # 没有消息号、也没有“答应”这个词：full/resume 两条动态 prompt 都要带回双方原话。
+        for variant in ("full", "resume"):
+            text = snapshot[variant]["user"]
+            assert "明天盘前用你写的工具抓市场情绪" in text
+            assert "好，我会在开盘前运行它，把结果记在复盘里。" in text
+        # `/new` 的下一轮：登记一次，cutoff 是本轮触发前的最后一条可见消息。
+        async with session_scope() as session:
+            repo = SqlSessionDigestRepository(session)
+            state = await repo.get_state(agent_id, "")
+            items = await repo.list_items(agent_id, line="", limit=10)
+        assert state is not None
+        assert state.pending_to_seq is not None and state.pending_to_seq > 0
+        pending = state.pending_to_seq
+        assert items == []
+        assert snapshot["session_decision"]["reason"] == "用户 /new 切换会话"
+
+        done = await client.post(
+            "agent/wake/done",
+            headers=headers,
+            json={"session_id": item["session_id"], "outcome": "acted", "summary": "完成"},
+        )
+        done.raise_for_status()
+
+        # 真实消费一次：结构摘要落到 memory/session/，水位推进。
+        stats = await RunSessionDigests(SqlSessionDigestRepository).execute()
+        assert stats["written"] >= 1
+        async with session_scope() as session:
+            repo = SqlSessionDigestRepository(session)
+            state = await repo.get_state(agent_id, "")
+            items = await repo.list_items(agent_id, line="", limit=10)
+            first_count = len(items)
+        assert state is not None and state.last_seq == pending
+        assert first_count == 1
+
+        # 普通续用（没有 candidate、也没有 /new 标记）不能再登记一次。
+        await enqueue(agent_id, content="继续看盘")
+        item2 = await claim()
+        await prompt(item2["run_id"])
+        async with session_scope() as session:
+            repo = SqlSessionDigestRepository(session)
+            after = await repo.list_items(agent_id, line="", limit=10)
+            state2 = await repo.get_state(agent_id, "")
+        assert len(after) == first_count
+        assert state2 is not None and state2.pending_to_seq is None
+
+
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
+)
+@pytest.mark.asyncio(loop_scope="session")
+async def test_agent_rotate_request_registers_digest_on_next_prompt():
+    """Agent 的 `session_rotate` 请求 → listener 下一轮拿到轮换决定 → 登记一次摘要。"""
+    agent_id, headers = await create_agent()
+    async with session_scope() as session:
+        session.add(ChatMessage(agent_id=agent_id, role="user", content="今天先看指数"))
+        session.add(ChatMessage(agent_id=agent_id, role="agent", content="好，先看指数。"))
+        await session.flush()
+
+    await enqueue(agent_id)
+    base = "http://test/api/v1"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+        async def claim():
+            result = await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+            result.raise_for_status()
+            return result.json()["data"]["items"][0]
+
+        async def prompt(run_id, body=None):
+            result = await client.post(
+                f"agent/runs/{run_id}/prompt", headers=headers, json=body or {}
+            )
+            result.raise_for_status()
+            return result.json()["data"]
+
+        # 先签发一轮拿到本 agent 的 rebuild_key；轮换候选记录必须与它一致，
+        # 否则会先命中「配置重建」，测不到 rotate。
+        first = await claim()
+        first_snapshot = await prompt(first["run_id"])
+        await client.post(
+            "agent/wake/done",
+            headers=headers,
+            json={"session_id": first["session_id"], "outcome": "acted", "summary": "完成"},
+        )
+        async with session_scope() as session:
+            conversations = SqlConversationRepository(session)
+            raw = json.dumps(
+                {
+                    "s": "old-session",
+                    "d": "workdir",
+                    "t": 1_760_000_000.0,
+                    "r": "end_turn",
+                    "n": 2,
+                    "u": 100,
+                    "c": 200,
+                    "rk": first_snapshot["rebuild_key"],
+                },
+                separators=(",", ":"),
+            )
+            await conversations.set_cli_session(
+                agent_id=agent_id, cli="acp:claude", session_id=raw
+            )
+            # MCP `session_rotate` 的落点；真实 listener 在下一轮把它变成轮换决定。
+            rotated = await RequestSessionRotate(conversations).execute(
+                agent_id=agent_id, cli="claude", reason="上下文太长了", request_id="req-1"
+            )
+            assert rotated["applied"] is True
+            # listener 下一轮读到的是服务端写入 ra/rr 后的记录，不是轮换前的副本。
+            raw = await conversations.get_cli_session(agent_id=agent_id, cli="acp:claude")
+            assert raw is not None and "\"ra\"" in raw
+
+        await enqueue(agent_id, content="继续")
+        item = await claim()
+        snapshot = await prompt(item["run_id"], {"candidate_record": raw})
+        assert snapshot["session_decision"]["reason"] == "会话轮换：agent 请求：上下文太长了"
+        assert snapshot["session_decision"]["rotate_reason"] == "agent 请求：上下文太长了"
+        async with session_scope() as session:
+            state = await SqlSessionDigestRepository(session).get_state(agent_id, "")
+        assert state is not None and state.pending_to_seq is not None
+
+
+
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
+)
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_reported_switch_registers_digest_once():
+    """listener 真的换完会话后上报 → 下一轮登记摘要一次，再下一轮不重复。
+
+    listener 在 prompt 之后才 `POST /agent/session/switch`，所以标记只能在下一次
+    签发时消费；这类切换不能反过来再让 listener 换一次会话。
+    """
+    agent_id, headers = await create_agent()
+    async with session_scope() as session:
+        session.add(ChatMessage(agent_id=agent_id, role="user", content="先记一下今天的计划"))
+        session.add(ChatMessage(agent_id=agent_id, role="agent", content="收到，按计划执行。"))
+        await session.flush()
+        await ReportSessionSwitch(SqlConversationRepository(session)).execute(
+            agent_id=agent_id,
+            reason="上一轮会话恢复失败（session/load），已新开会话",
+            mode="continuous",
+            transport="acp",
+            session_id="new-session",
+        )
+
+    await enqueue(agent_id)
+    base = "http://test/api/v1"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+        async def claim():
+            result = await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+            result.raise_for_status()
+            return result.json()["data"]["items"][0]
+
+        async def prompt(run_id):
+            result = await client.post(
+                f"agent/runs/{run_id}/prompt", headers=headers, json={}
+            )
+            result.raise_for_status()
+            return result.json()["data"]
+
+        item = await claim()
+        snapshot = await prompt(item["run_id"])
+        async with session_scope() as session:
+            repo = SqlSessionDigestRepository(session)
+            state = await repo.get_state(agent_id, "")
+        assert state is not None and state.pending_to_seq is not None
+        # 摘要登记不等于让 listener 再换一次会话：session_decision 仍是复用/无原因。
+        assert snapshot["session_decision"]["reason"] == ""
+        assert snapshot["session_decision"]["rotate_reason"] == ""
+        await client.post(
+            "agent/wake/done",
+            headers=headers,
+            json={"session_id": item["session_id"], "outcome": "acted", "summary": "完成"},
+        )
+        # 先让后台真正消费掉第一次登记，才能判断第二轮的 pending 是新登记还是旧水位。
+        assert (await RunSessionDigests(SqlSessionDigestRepository).execute())["written"] >= 1
+
+        await enqueue(agent_id, content="继续")
+        item2 = await claim()
+        await prompt(item2["run_id"])
+        async with session_scope() as session:
+            repo = SqlSessionDigestRepository(session)
+            state2 = await repo.get_state(agent_id, "")
+        assert state2 is not None and state2.pending_to_seq is None

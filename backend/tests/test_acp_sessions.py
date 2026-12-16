@@ -28,6 +28,7 @@ from app.agent.application.acp_sessions import (
     parse_chat_command,
     upsert_history,
 )
+from app.agent.application.session_settings import NEW_SESSION_REASON
 from app.agent.application.turns import GetCliSession, SetCliSession
 
 AGENT = 7
@@ -64,6 +65,7 @@ class FakeConversations:
         self.open_batch: dict | None = None
         self.last_batch = ""
         self.text_by_batch: dict[str, str] = {}
+        self.last_switch: dict | None = None
 
     async def get_cli_session(self, *, agent_id: int, cli: str) -> str:
         return self.sessions.get((agent_id, cli), "")
@@ -101,6 +103,12 @@ class FakeConversations:
 
     async def latest_batch_id(self, *, agent_id: int) -> str:
         return self.last_batch
+
+    async def get_session_settings(self, *, agent_id: int) -> dict:
+        return {"policy": {}, "reuse_enabled": self.reuse, "last_switch": self.last_switch}
+
+    async def set_session_last_switch(self, *, agent_id: int, info: dict | None) -> None:
+        self.last_switch = info
 
 
 class FakeChat:
@@ -143,6 +151,10 @@ async def test_new_clears_both_keys_and_archives_current_record() -> None:
     )
     assert [item["session_id"] for item in history] == ["sess-1"]
     assert history[0]["batch_id"] == "turn-abc"
+    # 下一轮 prompt 靠这条一次性标记知道「换过会话」，否则清空记录后无从判断。
+    assert conversations.last_switch is not None
+    assert conversations.last_switch["reason"] == NEW_SESSION_REASON
+    assert conversations.last_switch["mode"] == "new"
 
 
 async def test_new_without_usable_record_still_clears() -> None:
@@ -176,6 +188,7 @@ async def test_new_refused_while_turn_is_running() -> None:
     assert await conversations.get_cli_session(agent_id=AGENT, cli="acp:claude") == record(
         "sess-1"
     )
+    assert conversations.last_switch is None
 
 
 async def test_stale_open_batch_does_not_block() -> None:

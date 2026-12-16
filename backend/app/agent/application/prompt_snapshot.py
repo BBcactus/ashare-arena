@@ -16,6 +16,7 @@ from app.agent.application.chat import ListMessages
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.session_digest import EnqueueSessionDigest
+from app.agent.application.session_settings import NEW_SESSION_REASON
 from app.agent.domain.models import AgendaStatus
 from app.agent.domain.session_recall import (
     RecallMessage,
@@ -29,7 +30,10 @@ from app.agent.infrastructure.models import RunPrompt
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
-from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.sql_repository import (
+    SqlAgentRepository,
+    SqlConversationRepository,
+)
 from app.agent.listener.acp.session_reuse import (
     SessionRecord,
     build_handoff_summary,
@@ -325,8 +329,28 @@ async def issue_prompt(
             rebuild_key=str(previous.get("rebuild_key") or candidate_key),
             owner_scope=str(previous.get("owner_scope") or ""),
         )
+    # 换会话标记：`/new` 会清空记录，listener 恢复失败/策略重建则在换完后才上报；
+    # 两条路都要让「切换后的下一轮」登记一次摘要。标记由服务端落库、这里只消费一次，
+    # 且必须匹配当前会话线（默认线标记不能被群聊轮吃掉）。普通续用没有标记，不会反复登记。
+    switch_note = ""
+    if not rotation_reason:
+        conversations = SqlConversationRepository(session)
+        settings = await conversations.get_session_settings(agent_id=agent.id)
+        last_switch = settings.get("last_switch")
+        if isinstance(last_switch, dict):
+            marker_line = str(last_switch.get("line") or "")
+            marker_reason = str(last_switch.get("reason") or "")
+            if marker_line == line and marker_reason:
+                switch_note = marker_reason
+                await conversations.set_session_last_switch(agent_id=agent.id, info=None)
+    digest_reason = switch_note
     rotate_reason = ""
-    if rotation_reason or not decision_record:
+    if switch_note == NEW_SESSION_REASON:
+        # `/new` 的记录已被清空，给本轮一个可审计的原因；listener 没有旧记录可接，
+        # 本来就会新开。其它「已经换过」的标记只用于登记摘要，不能再让 listener 换一次。
+        decision_reason = switch_note
+        rotation_reason = switch_note
+    elif rotation_reason or not decision_record:
         decision_reason = rotation_reason
         if not decision_record and not policy.reuse_enabled:
             decision_reason = "会话复用已关闭（agent 设置或 ARENA_ACP_REUSE=0）"
@@ -392,7 +416,7 @@ async def issue_prompt(
         )
     # 切会话时**只登记**摘要区间，不等生成：cutoff 用该线最新可见消息（后台唤醒可能没有
     # message_id，交接卡边界才用它）。真正的摘要在调度器里低优先跑，失败不阻塞交接。
-    if memory_enabled and decision_reason:
+    if memory_enabled and (digest_reason or decision_reason):
         # 摘要登记是派生材料的「待办」，失败只记日志：交接卡和本轮 prompt 必须照发。
         try:
             digest_repo = SqlSessionDigestRepository(session)
@@ -576,9 +600,11 @@ async def _recall_section(
     )[:8]
     memory_hits: list[tuple[str, str]] = []
     if terms:
-        result = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
-            agent_id, q=terms[0], limit=3
-        )
+        result = await SearchMemoryFiles(
+            SqlAgentRepository(session),
+            digests=repo,
+            owner_user_id=owner_user_id,
+        ).execute(agent_id, q=terms[0], limit=3)
         memory_hits = [
             (item["path"], item["snippet"]) for item in result.get("items", [])
         ]

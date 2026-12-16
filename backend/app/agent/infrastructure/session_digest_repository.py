@@ -15,15 +15,17 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.domain.session_digest import (
     MAX_DIGEST_MESSAGES,
+    DigestMessage,
     DigestRecord,
     DigestState,
     VisibleMessage,
+    build_structural_digest,
     is_session_path,
 )
 from app.agent.infrastructure.models import (
@@ -754,6 +756,141 @@ class SqlSessionDigestRepository:
             ChatRoomRow.id == room_id, ChatRoomRow.owner_user_id == owner_user_id
         )
         return (await self.session.execute(stmt)).scalar_one_or_none() is not None
+
+    # -- 撤回/失权后的派生摘要清理 ----------------------------------------
+
+    async def redact_private_message(
+        self, *, agent_id: UUID, seq: int, now: datetime
+    ) -> int:
+        """单聊消息撤回后重写含它的摘要：原话不再留在摘要文件/条目里。"""
+        return await self._redact_line(agent_id=agent_id, line="", seq=seq, now=now)
+
+    async def redact_room_message(
+        self, *, room_id: int, seq: int, now: datetime
+    ) -> int:
+        """群消息撤回后重写所有 agent 在该房间线上的摘要（调用方已校验房间归属）。"""
+        line = f"room:{room_id}"
+        agents = (
+            await self.session.execute(
+                select(AgentSessionDigestItem.agent_id)
+                .where(
+                    AgentSessionDigestItem.line == line,
+                    AgentSessionDigestItem.start_seq <= seq,
+                    AgentSessionDigestItem.end_seq >= seq,
+                )
+                .distinct()
+            )
+        ).scalars()
+        total = 0
+        for agent_id in list(agents):
+            total += await self._redact_line(
+                agent_id=agent_id, line=line, seq=seq, now=now
+            )
+        return total
+
+    async def revoke_line(
+        self, *, agent_id: UUID, line: str, now: datetime
+    ) -> int:
+        """成员被移出房间/房间解散：删掉该线的摘要文件，条目只留无正文占位。"""
+        rows = list(
+            (
+                await self.session.execute(
+                    select(AgentSessionDigestItem)
+                    .where(
+                        AgentSessionDigestItem.agent_id == agent_id,
+                        AgentSessionDigestItem.line == line,
+                    )
+                    .with_for_update()
+                )
+            ).scalars()
+        )
+        for row in rows:
+            row.content = self._revoked_content(row, now)
+            row.status = "outdated"
+            row.updated_at = now
+            await self.session.execute(
+                delete(AgentMemoryFileRow).where(
+                    AgentMemoryFileRow.agent_id == agent_id,
+                    AgentMemoryFileRow.path == row.path,
+                )
+            )
+        await self.session.flush()
+        return len(rows)
+
+    async def _redact_line(
+        self, *, agent_id: UUID, line: str, seq: int, now: datetime
+    ) -> int:
+        rows = list(
+            (
+                await self.session.execute(
+                    select(AgentSessionDigestItem)
+                    .where(
+                        AgentSessionDigestItem.agent_id == agent_id,
+                        AgentSessionDigestItem.line == line,
+                        AgentSessionDigestItem.start_seq <= seq,
+                        AgentSessionDigestItem.end_seq >= seq,
+                    )
+                    .with_for_update()
+                )
+            ).scalars()
+        )
+        for row in rows:
+            messages = await self.visible_messages(
+                agent_id=agent_id,
+                line=line,
+                start_seq=row.start_seq - 1,
+                end_seq=row.end_seq,
+                limit=MAX_DIGEST_MESSAGES,
+            )
+            status = "outdated" if not messages else (
+                "superseded" if row.status == "superseded" else "active"
+            )
+            content = build_structural_digest(
+                [
+                    DigestMessage(
+                        seq=message.seq,
+                        role=message.role,
+                        content=message.content,
+                        created_at=message.created_at,
+                        recalled=message.recalled,
+                    )
+                    for message in messages
+                ],
+                line=line,
+                visibility=row.visibility,
+                start_seq=row.start_seq,
+                end_seq=row.end_seq,
+                generated_at=now,
+                status=status,
+            )
+            if content == row.content and row.status == status:
+                continue
+            row.content = content
+            row.status = status
+            row.updated_at = now
+            await self._write_memory_file(
+                agent_id=agent_id, path=row.path, content=content, now=now
+            )
+        await self.session.flush()
+        return len(rows)
+
+    @staticmethod
+    def _revoked_content(row: AgentSessionDigestItem, now: datetime) -> str:
+        return (
+            "---\n"
+            f"title: 会话摘要（{row.line or 'main'} {row.start_seq}-{row.end_seq}）\n"
+            "description: 该会话已不可见\n"
+            "tags: [session, digest]\n"
+            "status: outdated\n"
+            f"updated: {now.strftime('%Y-%m-%dT%H:%M:%S')}\n"
+            "source: session_digest\n"
+            f"visibility: {row.visibility}\n"
+            f"line: {row.line or 'main'}\n"
+            f"range: {row.start_seq}-{row.end_seq}\n"
+            "generator: structural\n"
+            "---\n\n"
+            "## 摘要\n- 该会话已不可见（成员移除/房间解散），正文已清理；原话不可再检索。\n"
+        )
 
     # -- 记忆文件 ----------------------------------------------------------
 

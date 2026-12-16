@@ -297,7 +297,9 @@ async def set_room_reply_mode(room_id: int, body: RoomReplyModeBody, user: UserD
 async def dissolve_room(room_id: int, user: UserDep):
     """解散房间（软删，历史消息保留）。"""
     async with session_scope() as session:
-        fact = await DissolveRoom(SqlRoomRepository(session)).execute(
+        fact = await DissolveRoom(
+            SqlRoomRepository(session), SqlSessionDigestRepository(session)
+        ).execute(
             room_id=room_id, owner_user_id=user.user.id
         )
         await session.commit()
@@ -326,7 +328,9 @@ async def remove_room_member(room_id: int, agent_id: UUID, user: UserDep):
     async with session_scope() as session:
         # 软删 agent 也应能被移出房间：这是清理，不是复活。
         names = await _owned_agents(session, user.user.id, include_deleted=True)
-        fact = await RemoveRoomMembers(SqlRoomRepository(session)).execute(
+        fact = await RemoveRoomMembers(
+            SqlRoomRepository(session), SqlSessionDigestRepository(session)
+        ).execute(
             room_id=room_id,
             owner_user_id=user.user.id,
             agent_ids=[agent_id],
@@ -532,7 +536,9 @@ async def recall_room_message(room_id: int, message_id: int, user: UserDep):
         agents = await SqlIdentityRepository(session).list_agents_by_owner(
             user.user.id, include_deleted=True
         )
-        fact = await RecallRoomMessage(SqlRoomRepository(session)).execute(
+        fact = await RecallRoomMessage(
+            SqlRoomRepository(session), SqlSessionDigestRepository(session)
+        ).execute(
             room_id=room_id,
             owner_user_id=user.user.id,
             actor=RecallActor(
@@ -612,7 +618,9 @@ async def recall_room_message_as_agent(
         room = await repo.get_room(room_id=room_id)
         if room is None or identity.agent.id not in room.agent_ids:
             raise NotFound("房间不存在", code="room.not_found")
-        fact = await RecallRoomMessage(repo).execute(
+        fact = await RecallRoomMessage(
+            repo, SqlSessionDigestRepository(session)
+        ).execute(
             room_id=room_id,
             owner_user_id=room.owner_user_id,
             actor=RecallActor(agent_id=identity.agent.id),

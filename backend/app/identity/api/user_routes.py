@@ -617,7 +617,11 @@ async def my_agent_memory_files(user: UserDep, agent_id: UUID):
     """Owner 只读服务端快照清单；listener 本地文件尚未上报。"""
     async with session_scope() as session:
         await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id, include_deleted=True)
-        listing = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
+        listing = await ListMemoryFiles(
+            SqlAgentRepository(session),
+            digests=SqlSessionDigestRepository(session),
+            owner_user_id=user.user.id,
+        ).execute(agent_id)
     return api_ok({
         **listing,
         "items": [
@@ -633,7 +637,11 @@ async def my_agent_memory_file(user: UserDep, agent_id: UUID, path: str = Query(
     """Owner 按路径预览完整快照；先校验归属，不读取 listener 本机文件。"""
     async with session_scope() as session:
         await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id, include_deleted=True)
-        file = await ReadMemoryFile(SqlAgentRepository(session)).execute(agent_id, path)
+        file = await ReadMemoryFile(
+            SqlAgentRepository(session),
+            digests=SqlSessionDigestRepository(session),
+            owner_user_id=user.user.id,
+        ).execute(agent_id, path)
     return api_ok({**file, "source": "server"})
 
 
@@ -705,7 +713,13 @@ async def my_agent_memory_digests(
         )
         fact = await ListSessionDigests(
             SqlSessionDigestRepository(session)
-        ).execute(agent_id, line=line, limit=limit)
+        ).execute(
+            agent_id,
+            line=line,
+            limit=limit,
+            owner_user_id=user.user.id,
+            enforce_room_access=True,
+        )
     return api_ok(fact)
 
 
@@ -717,7 +731,9 @@ async def my_agent_memory_digest(user: UserDep, agent_id: UUID, path: str = Quer
             user.user.id, agent_id, include_deleted=True
         )
         fact = await ReadSessionDigest(
-            SqlSessionDigestRepository(session), SqlAgentRepository(session)
+            SqlSessionDigestRepository(session),
+            SqlAgentRepository(session),
+            owner_user_id=user.user.id,
         ).execute(agent_id, path)
     return api_ok(fact)
 

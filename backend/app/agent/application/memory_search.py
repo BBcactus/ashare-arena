@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
+from app.agent.application.memory_files import visible_memory_files
 from app.agent.domain.memory_files import (
     MEMORY_DIR_PREFIX,
     MEMORY_SERVER_SUFFIX,
@@ -57,6 +58,8 @@ class SearchMemoryFiles:
     """检索该 agent 的 `memory/**/*.md`：关键词 + tags(AND) + status。"""
 
     repo: AgentRepositoryPort
+    digests: object | None = None
+    owner_user_id: UUID | None = None
 
     async def execute(
         self,
@@ -69,7 +72,11 @@ class SearchMemoryFiles:
         source: str = "topic",
         path_prefix: str | None = None,
     ) -> dict:
-        files = await self.repo.list_memory_files(agent_id)
+        files = await visible_memory_files(
+            await self.repo.list_memory_files(agent_id),
+            digests=self.digests,
+            owner_user_id=self.owner_user_id,
+        )
         documents = memory_documents(files, source=source, path_prefix=path_prefix)
         hits = search_memory_documents(
             documents, q=q, tags=tags, status=status, limit=limit

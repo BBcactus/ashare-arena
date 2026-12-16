@@ -990,3 +990,38 @@ async def test_session_digest_not_deleted_before_first_pull(tmp_path: Path) -> N
     assert "memory/session/2026-12-16-main-1-2.md" in client.server
     synced = await sync_from_server(client, AGENT_ID, tmp_path)
     assert synced.synced == ["memory/session/2026-12-16-main-1-2.md"]
+
+
+async def test_session_digest_is_read_only_for_normal_sync(tmp_path: Path) -> None:
+    """普通同步不能写/删摘要；服务端不再下发时本地旧副本必须被清掉。"""
+    digest = "---\ntitle: 会话摘要\n---\n\n## 摘要\n- 旧正文\n"
+    client = FakeClient([_server_item("memory/session/2026-12-16-main-1-2.md", digest, 1)])
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    local = tmp_path / "memory/session/2026-12-16-main-1-2.md"
+    assert local.is_file()
+
+    # 本地被改写也不能上传（普通同步不得伪造系统摘要）。
+    local.write_text("---\ntitle: 伪造\n---\n\n## 摘要\n- 伪造\n", encoding="utf-8")
+    uploaded = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert uploaded.uploaded == [] and uploaded.deleted == []
+    assert client.server["memory/session/2026-12-16-main-1-2.md"]["content"] == digest
+
+    # 撤回/失权后服务端清单里没有这份摘要：本地受控副本一起删掉，不能再被读到。
+    client.listing = []
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert not local.exists()
+    assert "memory/session/2026-12-16-main-1-2.md" not in load_meta(tmp_path)["files"]
+
+
+async def test_write_and_delete_reject_server_generated_digest_paths() -> None:
+    """即使绕过 listener 直接调 HTTP 用例，也不能覆盖或删除服务端摘要。"""
+    repo = FakeRepo()
+    with pytest.raises(InvalidArgument) as raised:
+        await WriteMemoryFile(repo).execute(
+            agent_id=AGENT_ID, path="memory/session/x.md", content="伪造"
+        )
+    assert raised.value.code == "memory.server_generated"
+    with pytest.raises(InvalidArgument) as raised:
+        await DeleteMemoryFile(repo).execute(agent_id=AGENT_ID, path="memory/session/x.md")
+    assert raised.value.code == "memory.server_generated"
+    assert repo.files == {}

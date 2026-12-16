@@ -33,6 +33,7 @@ from app.agent.domain.session_digest import (
     DigestState,
     build_structural_digest,
     digest_dedupe_key,
+    digest_line_of,
     digest_path,
     line_slug,
     one_line,
@@ -116,6 +117,18 @@ class SessionDigestRepository(Protocol):
     ) -> list[DigestRecord]: ...
     async def get_item(self, agent_id: UUID, path: str) -> DigestRecord | None: ...
     async def retry_now(self, agent_id: UUID, line: str, now: datetime) -> bool: ...
+    async def room_visible_to_agent(
+        self, *, room_id: int, agent_id: UUID, owner_user_id: UUID
+    ) -> bool: ...
+    async def redact_private_message(
+        self, *, agent_id: UUID, seq: int, now: datetime
+    ) -> int: ...
+    async def redact_room_message(
+        self, *, room_id: int, seq: int, now: datetime
+    ) -> int: ...
+    async def revoke_line(
+        self, *, agent_id: UUID, line: str, now: datetime
+    ) -> int: ...
 
 
 def state_dict(state: DigestState) -> dict:
@@ -295,9 +308,31 @@ class ReadSessionDigest:
 
     repo: SessionDigestRepository
     files: AgentRepositoryPort
+    owner_user_id: UUID | None = None
 
     async def execute(self, agent_id: UUID, path: str) -> dict:
         record = await self.repo.get_item(agent_id, path)
+        line = record.line if record is not None else None
+        if line is None:
+            try:
+                file_probe = await ReadMemoryFile(self.files).execute(agent_id, path)
+            except NotFound:
+                file_probe = None
+            if file_probe is not None:
+                line = digest_line_of(file_probe["content"])
+        if (
+            self.owner_user_id is not None
+            and line is not None
+            and line.startswith("room:")
+        ):
+            try:
+                room_id = int(line.split(":", 1)[1])
+            except ValueError:
+                raise NotFound("尚无该文件的服务端快照", code="memory.not_found") from None
+            if not await self.repo.room_visible_to_agent(
+                room_id=room_id, agent_id=agent_id, owner_user_id=self.owner_user_id
+            ):
+                raise NotFound("尚无该文件的服务端快照", code="memory.not_found")
         try:
             file = await ReadMemoryFile(self.files).execute(agent_id, path)
             source = "server"
@@ -338,15 +373,47 @@ class ListSessionDigests:
     repo: SessionDigestRepository
 
     async def execute(
-        self, agent_id: UUID, *, line: str | None = None, limit: int = 20
+        self,
+        agent_id: UUID,
+        *,
+        line: str | None = None,
+        limit: int = 20,
+        owner_user_id: UUID | None = None,
+        enforce_room_access: bool = False,
     ) -> dict:
         states = await self.repo.list_states(agent_id)
         items = await self.repo.list_items(agent_id, line=line, limit=limit)
+        if enforce_room_access:
+            states = [
+                state
+                for state in states
+                if await self._visible(state.line, agent_id, owner_user_id)
+            ]
+            items = [
+                item
+                for item in items
+                if await self._visible(item.line, agent_id, owner_user_id)
+            ]
         return {
             "lines": [state_dict(state) for state in states],
             "items": [record_dict(item) for item in items],
             "count": len(items),
         }
+
+    async def _visible(
+        self, line: str, agent_id: UUID, owner_user_id: UUID | None
+    ) -> bool:
+        if not line.startswith("room:"):
+            return True
+        if owner_user_id is None:
+            return False
+        try:
+            room_id = int(line.split(":", 1)[1])
+        except ValueError:
+            return False
+        return await self.repo.room_visible_to_agent(
+            room_id=room_id, agent_id=agent_id, owner_user_id=owner_user_id
+        )
 
 
 @dataclass(slots=True)
