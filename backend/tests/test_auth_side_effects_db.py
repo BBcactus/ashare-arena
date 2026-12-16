@@ -18,6 +18,7 @@ import json
 import secrets
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -130,6 +131,36 @@ async def agent_key() -> AsyncIterator[tuple[str, int]]:
             )
 
 
+def _count_touch_api_key(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, datetime]]:
+    """在 repo 层记账 `touch_api_key` 调用次数（`last_used_at is not None` 无法区分 1 次/2 次）。"""
+    from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+
+    calls: list[tuple[int, datetime]] = []
+    original = SqlIdentityRepository.touch_api_key
+
+    async def spy(self: Any, key_id: int, at: datetime) -> None:
+        calls.append((key_id, at))
+        await original(self, key_id, at)
+
+    monkeypatch.setattr(SqlIdentityRepository, "touch_api_key", spy)
+    return calls
+
+
+def _count_touch_session(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, datetime]]:
+    """在 repo 层记账 `touch_session` 调用次数（滑动续期恰好一次）。"""
+    from app.identity.infrastructure.admin_repository import SqlAdminRepository
+
+    calls: list[tuple[str, datetime]] = []
+    original = SqlAdminRepository.touch_session
+
+    async def spy(self: Any, session_id: str, idle_expires_at: datetime) -> None:
+        calls.append((session_id, idle_expires_at))
+        await original(self, session_id, idle_expires_at)
+
+    monkeypatch.setattr(SqlAdminRepository, "touch_session", spy)
+    return calls
+
+
 async def _last_used_at(key_id: int) -> datetime | None:
     async with session_scope() as session:
         return (
@@ -149,10 +180,14 @@ async def _last_used_at(key_id: int) -> datetime | None:
     ],
 )
 async def test_rejected_body_does_not_touch_apikey(
-    agent_key: tuple[str, int], payload: bytes, expected_status: int
+    agent_key: tuple[str, int],
+    payload: bytes,
+    expected_status: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """畸形 JSON 与「合法 JSON 但缺必填字段」都不写 `last_used_at`（R2 核心）。"""
     plain, key_id = agent_key
+    calls = _count_touch_api_key(monkeypatch)
     app = _make_app()
     async with _client(app) as client:
         response = await client.post(
@@ -161,15 +196,17 @@ async def test_rejected_body_does_not_touch_apikey(
             headers={"authorization": f"Bearer {plain}", "content-type": "application/json"},
         )
     assert response.status_code == expected_status, response.text
+    assert calls == []
     assert await _last_used_at(key_id) is None
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 async def test_accepted_body_touches_apikey_exactly_once(
-    agent_key: tuple[str, int],
+    agent_key: tuple[str, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """合法 body → 200，`last_used_at` 写一次（null → 时间戳）。"""
+    """合法 body → 200，`touch_api_key` 恰好写一次（repo 层计数，不只看非 None）。"""
     plain, key_id = agent_key
+    calls = _count_touch_api_key(monkeypatch)
     app = _make_app()
     async with _client(app) as client:
         response = await client.post(
@@ -178,6 +215,7 @@ async def test_accepted_body_touches_apikey_exactly_once(
             headers={"authorization": f"Bearer {plain}", "content-type": "application/json"},
         )
     assert response.status_code == 200, response.text
+    assert [call[0] for call in calls] == [key_id]
     touched = await _last_used_at(key_id)
     assert touched is not None
     assert touched.tzinfo is not None
@@ -267,9 +305,11 @@ async def test_rejected_body_does_not_slide_admin_session(
     admin_session_cookie: tuple[str, str],
     payload: bytes,
     expected_status: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """管理员会话：422（解析失败 / 字段非法）都不延长 `idle_expires_at`。"""
     token, session_id = admin_session_cookie
+    calls = _count_touch_session(monkeypatch)
     before = await _idle_expires_at(session_id)
     app = _make_app()
     async with _client(app) as client:
@@ -277,15 +317,17 @@ async def test_rejected_body_does_not_slide_admin_session(
             "/api/v1/test/admin-body", content=payload, headers=_admin_headers(token)
         )
     assert response.status_code == expected_status, response.text
+    assert calls == []
     assert await _idle_expires_at(session_id) == before
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 async def test_accepted_body_slides_admin_session(
-    admin_session_cookie: tuple[str, str],
+    admin_session_cookie: tuple[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """管理员会话：合法 body → 200，滑动续期发生（idle_expires_at 前进）。"""
+    """管理员会话：合法 body → 200，`touch_session` 恰好一次（idle_expires_at 前进）。"""
     token, session_id = admin_session_cookie
+    calls = _count_touch_session(monkeypatch)
     before = await _idle_expires_at(session_id)
     app = _make_app()
     async with _client(app) as client:
@@ -295,5 +337,6 @@ async def test_accepted_body_slides_admin_session(
             headers=_admin_headers(token),
         )
     assert response.status_code == 200, response.text
+    assert [call[0] for call in calls] == [session_id]
     after = await _idle_expires_at(session_id)
     assert after > before

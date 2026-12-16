@@ -19,7 +19,9 @@
 后校验 body 字段，若在依赖里 flush，`{}` 这类「合法 JSON 但缺必填字段」的 422
 仍会 touch）。真正的 flush 由 `RouteAuthPrecheckMiddleware` 在响应阶段做：只有
 响应状态 2xx/3xx（请求通过校验、被正常受理）才执行；401/403/422 与其它 4xx/5xx
-都不执行。没有预检缓存的请求（GET/公开路由/直接调用依赖函数/测试里绕过中间件）
+都不执行。flush 在 `http.response.start` **之后**发生，写失败降级成
+`auth_side_effects.flush_failed` warning，不把已确定的响应改成 500。没有预检缓存的
+请求（GET/公开路由/直接调用依赖函数/测试里绕过中间件）
 `_AUTH_REQUEST_STATE` 未激活，:func:`run_auth_side_effect` 立即执行，行为与原来
 完全一致。
 
@@ -89,6 +91,7 @@ async def flush_auth_side_effects(state: AuthRequestState) -> None:
     """执行本请求登记的副作用（由预检中间件在响应阶段调用；只执行一次）。
 
     先把待执行项整体摘下再逐个 await：中途异常不会留下半份列表被二次 flush。
+    本函数把异常原样抛出，由调用方（预检中间件，此时响应已开始）降级为 warning。
     """
     effects = state.pending_effects
     state.pending_effects = []
