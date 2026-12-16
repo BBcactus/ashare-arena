@@ -2,7 +2,7 @@
 title: 唤醒流转与会话管理
 aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
 status: implemented
-updated: 2026-12-13
+updated: 2026-12-16
 tags: [domain/agent, domain/events, doc/design]
 code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
 ---
@@ -467,6 +467,22 @@ fallback_reason` 三个字段（`backend/app/analysis/domain/wake_snapshot.py`�
   只会让那一条通知消失，事件与唤醒照常提交。排障时看到「有事件、没通知」先查这里。
 - **`wake_done` 不产生事件**。收尾只改 `run_record` + `wake_queue`。想看「这轮干了什么」读
   `run_record.outcome` 和 agent 自己写的 `note` / `audit_log`，事件流里没有收尾事件。
+
+### 3.3 什么时候换会话
+
+外部 CLI 的 provider session 由 listener 按 `agent_conversation.cli_sessions` 续用；`context_session_id`
+只是平台审计分组键，不等于 provider 会话。默认（`continuous`）跨北京自然日**不换会话**，靠每轮
+prompt 的「跨日刷新」和工具 `as_of` 更新交易日/时间/事实；owner 可在 Agent 设置里改成 `daily`
+（每天第一轮换）或 `idle`（空闲超过 N 分钟后换），换会话原因会写进 `/agent/session-policy`
+的 `last_switch`，用户端和 Admin 都能看到。
+
+- agent 自己需要换话题/卸上下文时用 MCP `session_rotate`：只对**当前会话线**的**下一轮**生效一次；
+  同一 `request_id` 重复投递是幂等的，重启不重播；最近提示词实际走 CLI 或非 ACP 传输时返回
+  `applied=false`，不是错误。
+- 换会话轮带最小交接卡：任务/规则/议程只给引用，附未决承诺、进度与消息边界；不复制大段历史，
+  私聊、房间、用户与权限严格隔离；显式清空或换 owner 不复活旧内容。
+- 普通配置（显示名、brief、打法文案、订阅、预算）不换会话，下一轮按服务端当前值覆盖；身份、权限、
+  工具契约等硬变化才重建。agent 不需要自己维护会话号。
 
 ## 4. Prompt 拼接
 
