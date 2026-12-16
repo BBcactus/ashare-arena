@@ -331,8 +331,10 @@ class _RequestHeadScanner:
        也 `too_large`。**分帧单位是「块」而不是逐行**，所以不存在逐行 CR 状态机、
        跨 read 回扫或孤立 CR 死锁；未识别的字节同样计入块长度。
     2. 语法一致：裸 CR/LF 与折行续行 → `invalid`（400），见 `_head_has_invalid_syntax`。
-    3. 报文体跳过：按原始头里的 `Content-Length`（取最大）精确跳过，body 里的
-       `\\r\\n\\r\\n` 不会被当成下一请求的 header 边界。
+    3. 报文体跳过：按原始头里的 `Content-Length` 精确跳过，body 里的
+       `\\r\\n\\r\\n` 不会被当成下一请求的 header 边界。**歧义值 fail-closed**
+       （逗号列表/非数字/正负号/前导零/多值不等 → `invalid` 400），绝不退化成
+       「无 body」——那会让 body 被当成下一请求头、吞掉真实请求头（P1）。
     4. chunked 早拒：`Transfer-Encoding: chunked` → `chunked`（协议层 411）。
     5. 前导空行限制：请求行前的 CRLF 逐对剥离并计入上限，条数/字节超限 → `too_large`。
 
