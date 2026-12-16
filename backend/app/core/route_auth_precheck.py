@@ -20,6 +20,16 @@
   body 并再次求解依赖）。被标记的鉴权依赖通过 `shared.security.auth_dependency`
   的请求级缓存复用预检结果，**不会重复查库 / 重复 touch**；其余依赖（如
   `reject_unknown_query_params`）与 body 校验仍在原位置、原顺序执行。
+- **副作用在响应阶段才落库（item 158 P2-B / item 161 R2/R3）**：预检与真实依赖
+  求解阶段只登记（apikey `last_used_at`、管理员会话滑动续期）。本层包装 `send`，看到
+  `http.response.start` 且状态为 2xx/3xx 时，**先把响应头交出去、再 flush**——FastAPI
+  的 body **字段**校验发生在依赖求解之后，`{}`（合法 JSON、缺必填字段）的 422 由此
+  不再记一次凭证使用；401/403/422/其它 4xx/5xx、以及根本没走到响应的请求都不写。
+  flush 失败**降级**为 `auth_side_effects.flush_failed` warning（含 trace_id），不把
+  已经确定的 2xx 覆盖成 500：响应状态在 flush 之前就已提交，handler 的业务写也已
+  完成，flush 只影响「凭证使用时间戳 / 会话滑动」这一项。待执行项先整体摘下，
+  不会重复执行。流式响应（SSE）在 `response.start` 时 flush 一次，之后各
+  `response.body` 不再触发。
 
 不改变公开端点：分析选股只读两个 POST、登录、配对码兑换等没有鉴权依赖的
 body 路由不入索引，行为不变；`POST /admin/auth/login`（CSRF 依赖）与
@@ -34,6 +44,7 @@ SSE / 流式响应 / 长下载没有 body 读取阶段，不受影响。MCP 挂�
 """
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterator, Sequence
 from contextlib import AsyncExitStack
@@ -60,15 +71,54 @@ from app.shared.kernel.errors import DomainError
 from app.shared.kernel.trace import trace_id_for_headers
 from app.shared.security.auth_dependency import (
     auth_result_cache,
+    flush_auth_side_effects,
     is_auth_dependency,
 )
 
 logger = logging.getLogger(__name__)
 
+#: `path` 的客户端可控长度上限（同 `request_body_limit._PATH_MAX_CHARS`）。
+_LOG_PATH_MAX_CHARS = 200
+
+
+def _should_flush_side_effects(status: int) -> bool:
+    """请求是否被受理到值得记一次「凭证使用」：响应 2xx/3xx 才 flush。
+
+    独立成函数便于变异测试（改成恒 True = 旧的「依赖求解即写」，`{}` 的 422 也会
+    touch）。401/403/422 是校验/鉴权拒绝；413 是 body 上限；其它 4xx/5xx 也不是
+    「被受理的请求」。
+    """
+    return 200 <= status < 400
+
 
 async def _forbidden_receive() -> Message:
     """预检阶段任何对 body 的读取都是实现错误（必须保持零读取）。"""
     raise RuntimeError("route_auth_precheck: 鉴权预检不得读取请求体")
+
+
+async def _flush_side_effects_after_start(
+    state: Any, *, trace_id: str, status: int, method: Any, path: Any
+) -> None:
+    """响应头已经交给外层之后才执行鉴权副作用（item 161 R3 / P2-D）。
+
+    独立成函数是为了变异测试：去掉这里的 try/except（恢复「flush 异常沿响应链
+    上抛」的旧行为）→ flush 失败会把已经确定的 2xx 覆盖成 500。
+    """
+    try:
+        await flush_auth_side_effects(state)
+    except Exception:
+        # `path` 是客户端可控的原始路径（`%0a` 会被 uvicorn 解码成真换行）：用
+        # `json.dumps` 转义控制字符并截断，避免伪造日志行（CWE-117，同
+        # `request_body_limit._log_rejection`）。`method` 同样转义。
+        path = str(path)[:_LOG_PATH_MAX_CHARS]
+        logger.warning(
+            "auth_side_effects.flush_failed trace_id=%s status=%s method=%s path=%s",
+            trace_id,
+            status,
+            json.dumps(str(method), ensure_ascii=True),
+            json.dumps(path, ensure_ascii=True),
+            exc_info=True,
+        )
 
 
 @dataclass(frozen=True)
@@ -259,12 +309,41 @@ class RouteAuthPrecheckMiddleware:
             await self.app(scope, receive, send)
             return
         entry, child_scope = matched
+        trace_id = trace_id_for_headers(scope.get("headers", []))
         with auth_result_cache() as state:
             rejection = await self._precheck(scope, entry, child_scope)
             if rejection is not None:
                 await rejection(scope, receive, send)
                 return
-            # 预检通过：读取 body、真实依赖求解时执行预检登记的鉴权副作用
-            # （apikey touch / 管理员会话滑动，见 item 158 P2-B）。
-            state.deferring = False
-            await self.app(scope, receive, send)
+            # 预检通过：读取 body、求解真实依赖时副作用只登记（item 158 P2-B /
+            # item 161 R2）。FastAPI 的 body 字段校验发生在依赖求解**之后**，在
+            # 依赖里 flush 仍会让「{}（合法 JSON、缺必填字段）」的 422 记一次凭证
+            # 使用；所以 flush 挪到响应阶段：只有请求被受理（2xx/3xx）才执行。
+            #
+            # item 161 R3（P2-D）：flush 在 `http.response.start` **之后**执行。
+            # 响应状态一旦交给外层（日志/CORS/连接复用都已按 2xx 决策），副作用
+            # 写失败就只能降级——记 `auth_side_effects.flush_failed` warning 后
+            # 继续把响应送完，绝不把已经确定的 2xx 覆盖成 500（handler 的业务写
+            # 早已提交/回滚完毕，flush 只是凭证使用时间戳/会话滑动）。
+            flush_state = {"attempted": False}
+
+            async def send_with_side_effects(message: Message) -> None:
+                if message["type"] != "http.response.start" or flush_state[
+                    "attempted"
+                ]:
+                    await send(message)
+                    return
+                flush_state["attempted"] = True
+                status = int(message.get("status", 500))
+                await send(message)
+                if not _should_flush_side_effects(status):
+                    return
+                await _flush_side_effects_after_start(
+                    state,
+                    trace_id=trace_id,
+                    status=status,
+                    method=scope.get("method"),
+                    path=scope.get("path"),
+                )
+
+            await self.app(scope, receive, send_with_side_effects)

@@ -65,9 +65,10 @@ def extract_key(request: Request) -> str:
 async def authenticate_key(key: str) -> AgentIdentity | None:
     """apikey → 身份。
 
-    `last_used_at`（touch）在预检缓存管理的请求里**延后**到 body 校验通过后再写：
-    预检只做只读校验，避免「凭证有效 + 畸形 body」的 422 请求提前留下使用痕迹
-    （item 158 P2-B）。无预检缓存的请求保持原来的「同一事务内 touch」。
+    `last_used_at`（touch）在预检缓存管理的请求里**延后**到请求被受理后再写：
+    预检只做只读校验，真实依赖求解也只登记，由预检中间件在响应阶段（2xx/3xx）
+    统一 flush——避免「凭证有效 + 畸形 body / 字段非法」的 422 提前留下使用痕迹
+    （item 158 P2-B / item 161 R2）。无预检缓存的请求保持原来的「同一事务内 touch」。
     """
     defer_touch = auth_side_effects_managed()
     async with session_scope() as session:
@@ -83,7 +84,7 @@ async def authenticate_key(key: str) -> AgentIdentity | None:
 
 
 async def _touch_api_key_used(key_id: int, at: datetime) -> None:
-    """延后的 apikey `last_used_at` 写入（body 校验通过后执行，独立小事务）。"""
+    """延后的 apikey `last_used_at` 写入（预检中间件在响应阶段执行，独立小事务）。"""
     async with session_scope() as session:
         await SqlIdentityRepository(session).touch_api_key(key_id, at)
         await session.commit()

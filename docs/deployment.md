@@ -338,13 +338,16 @@ server {
   **响应完成即关连接**，不允许复用或继续占并发名额。正常预算内慢上传、无 body 的 GET/SSE/WebSocket、
   body 读完后的 keep-alive 复用、合法 `Expect: 100-continue` 不受影响；公开路由慢 body 仍由
   `RequestBodyLimitMiddleware` 用同一预算负责（两者都回 `request.body_timeout`）。
-- **请求头大小上限**：`MAX_REQUEST_HEADER_BYTES = 16KiB` 固定常量；httptools 超限由本层写 431
-  `request.headers_too_large` 并关连接，h11 不完整事件走内置 16KiB（uvicorn 400）、完整大头同样由本层 431。
-- 协议层拒绝（慢头/请求体截止 408、请求头过大 431、并发超限 uvicorn 503）不经过应用中间件，
-  **不带安全响应头与 `X-Trace-Id`**（与 uvicorn 协议层 400 同口径），分别记 `request_header.rejected` /
-  `request_body.rejected` warning；nginx 边缘自己生成的 503 是 HTML 错误页。若命令行显式传
-  `--limit-concurrency` / 非默认 `--timeout-keep-alive`，以命令行为准（协议类只在 Config 未传/为默认时读 Settings）。
-  **chunked 匿名打受保护路由**因鉴权预检在请求体上限层外层，得到 401/403 而不是 411。
+- **请求头大小上限**：`MAX_REQUEST_HEADER_BYTES = 16KiB` 固定常量；httptools 与 h11 共用同一个
+  有界块扫描器（item 161 R4），超限统一由本层写 431 `request.headers_too_large` 并关连接
+  （h11 内置的 16KiB 不完整事件上限不再是主判据）。裸 CR/LF / 折行续行由本层 400
+  `request.invalid_header_syntax` 拒绝；缓冲有硬上限（≤ 16KiB + 4），任何路径都不得无界增长。
+- 协议层拒绝（慢头/请求体截止 408、请求头过大 431、头语法 400、chunked 411、并发超限 uvicorn 503）
+  不经过应用中间件，**不带安全响应头与 `X-Trace-Id`**（与 uvicorn 协议层 400 同口径），分别记
+  `request_header.rejected` / `request_body.rejected` warning；nginx 边缘自己生成的 503 是 HTML 错误页。
+  若命令行显式传 `--limit-concurrency` / 非默认 `--timeout-keep-alive`，以命令行为准（协议类只在
+  Config 未传/为默认时读 Settings）。**chunked 匿名打受保护路由**现在在协议层就 411（早于鉴权预检），
+  不是 401/403，也不带应用安全头。
 - SSE / 慢下载 / WebSocket 升级后没有读头或空闲计时器（keep-alive 只在响应完成后武装），不会被误杀。
 - 开发直连（不走 nginx）只有应用层这道；`backend/run.py` 已在开发热重启器里传 `--http`，本机同端口同样生效。
 
