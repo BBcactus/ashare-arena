@@ -96,12 +96,14 @@ def _handoff_line(message: Mapping[str, Any], char_limit: int) -> str:
     if role not in ("user", "agent"):
         return ""
     label = "user" if role == "user" else "agent"
+    recalled = bool(message.get("recalled_at") or message.get("recalled"))
+    if recalled:
+        # 交接卡只带标识，不把撤回正文抄进新会话。
+        return f"- [{label}] {_RECALLED_NOTE}（正文不展示）"
     content = _single_line(message.get("content"), char_limit)
     if not content:
         return ""
-    recalled = bool(message.get("recalled_at") or message.get("recalled"))
-    prefix = f"{_RECALLED_NOTE} " if recalled else ""
-    return f"- [{label}] {prefix}{content}"
+    return f"- [{label}] {content}"
 
 
 def _rule_line(rules: Any) -> str:

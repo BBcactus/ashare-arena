@@ -28,6 +28,8 @@ DIGEST_STATUSES = ("active", "superseded", "outdated")
 DIGEST_VISIBILITIES = ("private", "room")
 #: 单份摘要的字节上限（设计 §8.2 建议 ≤2KB）。超出时按条目裁剪，不截断半个字符。
 MAX_DIGEST_BYTES = 2048
+#: 一次 worker 最多处理的可见消息数；长区间按页推进，水位只到实际处理到的 seq。
+MAX_DIGEST_MESSAGES = 400
 #: 每条摘录的字符上限；区间再长也只摘「第一句/决定句」，不转储 transcript。
 MAX_ITEM_CHARS = 56
 #: 各类摘录条数上限。合起来远小于 2KB，留出头部与来源段。
@@ -165,13 +167,17 @@ def _bullets(
 ) -> list[str]:
     items: list[str] = []
     for message in messages:
+        # 撤回正文只留在原消息表做审计；摘要/召回/检索都不能把正文再抄一遍。
+        if message.recalled:
+            continue
         text = one_line(message.content)
         if not text:
             continue
         if markers and not any(marker in text for marker in markers):
             continue
-        mark = " [已撤回]" if message.recalled else ""
-        items.append(f"- seq {message.seq}{mark}：{text}")
+        items.append(
+            f"- seq {message.seq}（{message.created_at.strftime('%m-%d %H:%M')}）：{text}"
+        )
         if len(items) >= limit:
             break
     return items
@@ -190,8 +196,8 @@ def build_structural_digest(
 ) -> str:
     """把一段可见消息压成有界、可追溯的结构摘要（确定性，重复生成结果稳定）。
 
-    输入必须已经过可见范围校验；这里不再判断归属。撤回消息仍保留为历史证据，但
-    一律标「已撤回」，并且**不进入**「下一步」——避免迟到摘要把旧指令复活。
+    输入必须已经过可见范围校验；这里不再判断归属。撤回消息只计数量、**不抄正文**，
+    也不进入「下一步」——避免迟到摘要把旧指令复活。
     """
     ordered = sorted(messages, key=lambda item: item.seq)
     users = [m for m in ordered if m.role == "user"]

@@ -26,7 +26,7 @@ from app.agent.application.feed import (
 from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
 from app.agent.application.memory_files import ListMemoryFiles, ReadMemoryFile
 from app.agent.application.memory_graph import GetMemoryGraph
-from app.agent.application.session_digest import ListSessionDigests
+from app.agent.application.session_digest import ListSessionDigests, ReadSessionDigest
 from app.agent.application.workspace import (
     AddOwnerAgenda,
     CloseAgenda,
@@ -641,7 +641,7 @@ async def my_agent_memory_file(user: UserDep, agent_id: UUID, path: str = Query(
 async def my_agent_memory_graph(
     user: UserDep,
     agent_id: UUID,
-    status: Literal["active", "archived", "outdated"] | None = Query(
+    status: Literal["active", "archived", "outdated", "superseded"] | None = Query(
         None, description="按状态过滤；缺省全部"
     ),
 ):
@@ -716,26 +716,10 @@ async def my_agent_memory_digest(user: UserDep, agent_id: UUID, path: str = Quer
         await GetMyAgent(SqlIdentityRepository(session)).execute(
             user.user.id, agent_id, include_deleted=True
         )
-        repo = SqlSessionDigestRepository(session)
-        record = await repo.get_item(agent_id, path)
-        file = await ReadMemoryFile(SqlAgentRepository(session)).execute(agent_id, path)
-    return api_ok(
-        {
-            **file,
-            "source": "server",
-            "digest": None
-            if record is None
-            else {
-                "path": record.path,
-                "line": record.line,
-                "start_seq": record.start_seq,
-                "end_seq": record.end_seq,
-                "status": record.status,
-                "generator": record.generator,
-                "created_at": record.created_at.isoformat(),
-            },
-        }
-    )
+        fact = await ReadSessionDigest(
+            SqlSessionDigestRepository(session), SqlAgentRepository(session)
+        ).execute(agent_id, path)
+    return api_ok(fact)
 
 
 class DoneMyAgendaBody(BaseModel):

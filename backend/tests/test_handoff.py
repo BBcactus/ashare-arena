@@ -67,7 +67,8 @@ def test_handoff_marks_recalled_messages_and_drops_system_rows() -> None:
     )
 
     assert "system 不该进来" not in text
-    assert "[user] [已撤回] 这条已经撤回" in text
+    assert "[user] [已撤回]（正文不展示）" in text
+    assert "这条已经撤回" not in text
     assert "[agent] 旧结论" in text
 
 

@@ -5,7 +5,7 @@
 
 - 关键词：子串匹配（case-insensitive），命中**标题 / description / 正文**任一即入选；
 - tags：多标签 **AND**（全部命中才算），大小写不敏感；
-- status：默认只回 `active`——`archived` / `outdated` 的结论不再当现行依据；
+- status：默认只回 `active`——`archived` / `outdated` / `superseded` 的结论不再当现行依据；
 - 排序：score 降序（标题命中 5 / description 命中 3 / 正文命中次数封顶 10），同分按 path；
 - 片段：正文首个命中点前后各 `SNIPPET_RADIUS` 字（折叠空白），没有正文命中回 description。
 
@@ -20,8 +20,11 @@ from dataclasses import dataclass
 
 from app.shared.kernel.errors import InvalidArgument
 
-#: `docs/agent-memory.md` 固定的三档状态；缺省或无法识别按 `active`（宁可见不可藏）。
-MEMORY_STATUSES: frozenset[str] = frozenset({"active", "archived", "outdated"})
+#: `docs/agent-memory.md` 的状态档；`superseded` 只由会话摘要产生（被更新的重叠区间替代）。
+#: 缺省或无法识别按 `active`（宁可见不可藏）。
+MEMORY_STATUSES: frozenset[str] = frozenset(
+    {"active", "archived", "outdated", "superseded"}
+)
 MEMORY_STATUS_DEFAULT = "active"
 
 #: 命中片段：正文命中点前后各取多少字，最终折叠后最多多少字。

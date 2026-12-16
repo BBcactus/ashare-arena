@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,8 +23,11 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID
 
+from app.agent.application.memory_files import ReadMemoryFile
+from app.agent.domain.ports import AgentRepositoryPort
 from app.agent.domain.session_digest import (
     DIGEST_GENERATOR,
+    MAX_DIGEST_MESSAGES,
     DigestMessage,
     DigestRecord,
     DigestState,
@@ -34,7 +38,8 @@ from app.agent.domain.session_digest import (
     one_line,
 )
 from app.shared.infra.db import session_scope
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.errors import NotFound
+from app.shared.kernel.time import now_cn, to_beijing_iso
 
 logger = logging.getLogger(__name__)
 
@@ -214,13 +219,20 @@ class RunSessionDigests:
                 cutoff = claimed.pending_to_seq or claimed.last_seq
                 start = claimed.last_seq
                 messages = await repo.visible_messages(
-                    agent_id=agent_id, line=line, start_seq=start, end_seq=cutoff
+                    agent_id=agent_id,
+                    line=line,
+                    start_seq=start,
+                    end_seq=cutoff,
+                    limit=MAX_DIGEST_MESSAGES,
                 )
                 if not messages:
                     await repo.mark_skipped(
                         agent_id=agent_id, line=line, cutoff_seq=cutoff, now=moment
                     )
                     return "skipped"
+                # 水位只推进到**这一页实际处理到的最后一条可见消息**。长区间留给下一轮
+                # 继续分页；否则只读了前 400 条却把 cutoff 记成已摘要，后面的消息永远漏掉。
+                end = messages[-1].seq
                 content = build_structural_digest(
                     [
                         DigestMessage(
@@ -235,22 +247,22 @@ class RunSessionDigests:
                     line=line,
                     visibility=claimed.visibility,
                     start_seq=start + 1,
-                    end_seq=cutoff,
+                    end_seq=end,
                     generated_at=moment,
                     generator=DIGEST_GENERATOR,
                 )
-                path = digest_path(messages[0].created_at, line, start + 1, cutoff)
+                path = digest_path(messages[0].created_at, line, start + 1, end)
                 _, stale = await repo.finish(
                     agent_id=agent_id,
                     line=line,
                     room_id=claimed.room_id,
                     visibility=claimed.visibility,
                     start_seq=start + 1,
-                    end_seq=cutoff,
+                    end_seq=end,
                     path=path,
                     content=content,
                     generator=DIGEST_GENERATOR,
-                    dedupe_key=digest_dedupe_key(agent_id, line, start + 1, cutoff),
+                    dedupe_key=digest_dedupe_key(agent_id, line, start + 1, end),
                     now=moment,
                 )
                 return "superseded" if stale else "written"
@@ -275,6 +287,48 @@ class RunSessionDigests:
     def _retry_at(moment: datetime, attempts: int) -> datetime:
         delay = min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** min(attempts, 5)))
         return moment + timedelta(seconds=delay)
+
+
+@dataclass(slots=True)
+class ReadSessionDigest:
+    """读取一份摘要：优先物理快照；迟到/被替代条目没有文件时回退到条目正文。"""
+
+    repo: SessionDigestRepository
+    files: AgentRepositoryPort
+
+    async def execute(self, agent_id: UUID, path: str) -> dict:
+        record = await self.repo.get_item(agent_id, path)
+        try:
+            file = await ReadMemoryFile(self.files).execute(agent_id, path)
+            source = "server"
+        except NotFound:
+            if record is None:
+                raise
+            raw = record.content.encode("utf-8")
+            file = {
+                "path": record.path,
+                "content": record.content,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "version": 0,
+                "size": len(raw),
+                "updated_at": to_beijing_iso(record.created_at),
+            }
+            source = "digest"
+        return {
+            **file,
+            "source": source,
+            "digest": None
+            if record is None
+            else {
+                "path": record.path,
+                "line": record.line,
+                "start_seq": record.start_seq,
+                "end_seq": record.end_seq,
+                "status": record.status,
+                "generator": record.generator,
+                "created_at": record.created_at.isoformat(),
+            },
+        }
 
 
 @dataclass(slots=True)

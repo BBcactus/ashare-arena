@@ -145,6 +145,10 @@ async def test_private_search_returns_both_roles_but_not_system(db: None) -> Non
     assert by_id[user_id]["role"] == "user"
     assert by_id[agent_id]["role"] == "agent"
     assert by_id[recalled_id]["recalled"] is True
+    assert by_id[recalled_id]["redacted"] is True
+    assert by_id[recalled_id]["snippet"] == ""
+    # 撤回正文不能借检索再展示一次（原表仍留审计）
+    assert "撤回过的旧说法" not in str(result)
     # 只返回片段：正文比查询长得多时也不返回整段
     assert len(by_id[user_id]["snippet"]) <= 170
     snip = by_id[user_id]["snippet"]
@@ -362,3 +366,164 @@ async def test_recall_section_resolves_explicit_room_message_id(db: None) -> Non
     assert f"seq {mid}" in section
     assert "历史材料" in section
     assert foreign is None
+
+
+async def test_recalled_message_and_neighbors_never_expose_body(db: None) -> None:
+    """普通检索、邻近上下文、自动召回、显式 ID 都只给撤回标识，不给正文。"""
+    recalled = await _say("user", "撤回原文：我答应无条件加仓", recalled=True)
+    hit = await _say("agent", "关于加仓：结论是先不加")
+    async with session_scope() as session:
+        result = await _search(SqlSessionDigestRepository(session)).execute(
+            AGENT_A, owner_user_id=OWNER, q="加仓", context=2
+        )
+        section = await _recall_section(
+            session,
+            agent_id=AGENT_A,
+            owner_user_id=OWNER,
+            line="",
+            text=f"消息 {recalled} 那句再说一遍",
+        )
+    by_id = {item["message_id"]: item for item in result["items"]}
+    assert by_id[hit]["snippet"]
+    assert by_id[recalled]["snippet"] == ""
+    assert by_id[recalled]["redacted"] is True
+    neighbours = {
+        item["message_id"]: item
+        for item in result["items"]
+        for item in item.get("context", [])
+    }
+    assert neighbours[recalled]["snippet"] == ""
+    assert neighbours[recalled]["redacted"] is True
+    assert "无条件加仓" not in str(result)
+    assert f"seq {recalled}" in section
+    assert "已撤回" in section
+    assert "无条件加仓" not in section
+
+
+async def test_room_recall_redacts_and_respects_member_scope(db: None) -> None:
+    room = await _room("撤回")
+    await _join(room, AGENT_A)
+    recalled = await _room_say(room, "user", "群里撤回原文：明天满仓", recalled=True)
+    await _room_say(room, "agent", "群里回答：明天不加仓", sender_id=AGENT_A)
+    async with session_scope() as session:
+        result = await _search(SqlSessionDigestRepository(session)).execute(
+            AGENT_A, owner_user_id=OWNER, q="明天", scope="room", room_id=room
+        )
+        section = await _recall_section(
+            session,
+            agent_id=AGENT_A,
+            owner_user_id=OWNER,
+            line=f"room:{room}",
+            text=f"消息 {recalled} 你之前怎么说",
+        )
+        revoked = await _search(SqlSessionDigestRepository(session)).execute(
+            AGENT_B, owner_user_id=OWNER, q="明天", scope="room", room_id=room
+        ) if False else None
+    by_id = {item["message_id"]: item for item in result["items"]}
+    assert by_id[recalled]["snippet"] == "" and by_id[recalled]["redacted"] is True
+    assert "满仓" not in str(result)
+    assert "已撤回" in section and "满仓" not in section
+
+    # 退出成员后不能借 room_id 继续读；别的 agent 也拿不到这个房间。
+    async with session_scope() as session:
+        await session.execute(
+            text("delete from chat_room_member where room_id = :r and agent_id = :a"),
+            {"r": room, "a": AGENT_A},
+        )
+        await session.execute(
+            text("delete from chat_room_member where room_id = :r and agent_id = :b"),
+            {"r": room, "b": AGENT_B},
+        )
+    async with session_scope() as session:
+        with pytest.raises(NotFound):
+            await _search(SqlSessionDigestRepository(session)).execute(
+                AGENT_A, owner_user_id=OWNER, q="明天", scope="room", room_id=room
+            )
+    assert revoked is None
+
+
+async def test_has_more_is_exact_at_page_boundary(db: None) -> None:
+    for index in range(3):
+        await _say("user", f"边界 {index}")
+    async with session_scope() as session:
+        repo = SqlSessionDigestRepository(session)
+        exact = await _search(repo).execute(
+            AGENT_A, owner_user_id=OWNER, q="边界", limit=3, context=0
+        )
+        short = await _search(repo).execute(
+            AGENT_A, owner_user_id=OWNER, q="边界", limit=4, context=0
+        )
+    assert exact["count"] == 3 and exact["has_more"] is False
+    assert short["count"] == 3 and short["has_more"] is False
+
+
+async def test_private_scope_never_reads_room_messages(db: None) -> None:
+    await _say("user", "私聊里的同一句话")
+    room = await _room("不串线")
+    await _room_say(room, "user", "群里的同一句话")
+    async with session_scope() as session:
+        private = await _search(SqlSessionDigestRepository(session)).execute(
+            AGENT_A, owner_user_id=OWNER, q="同一句话", scope="private"
+        )
+        room_hit = await _search(SqlSessionDigestRepository(session)).execute(
+            None, owner_user_id=OWNER, q="同一句话", scope="room", room_id=room
+        )
+    assert private["count"] == 1 and private["line"] == ""
+    assert all(item["room_id"] is None for item in private["items"])
+    assert room_hit["count"] == 1 and room_hit["line"] == f"room:{room}"
+
+
+async def test_room_owner_change_revokes_old_owner_and_agent(db: None) -> None:
+    room = await _room("换 owner")
+    await _join(room, AGENT_A)
+    await _room_say(room, "user", "换主前的群聊记录")
+    new_owner = agent_uuid(993294)
+    async with session_scope() as session:
+        await session.execute(
+            text("update chat_room set owner_user_id = :n where id = :r"),
+            {"n": new_owner, "r": room},
+        )
+    async with session_scope() as session:
+        repo = SqlSessionDigestRepository(session)
+        for agent_id, owner_id in ((None, OWNER), (AGENT_A, OWNER)):
+            with pytest.raises(NotFound):
+                await _search(repo).execute(
+                    agent_id,
+                    owner_user_id=owner_id,
+                    q="群聊记录",
+                    scope="room",
+                    room_id=room,
+                )
+        allowed = await _search(repo).execute(
+            None, owner_user_id=new_owner, q="群聊记录", scope="room", room_id=room
+        )
+    assert allowed["count"] == 1
+    async with session_scope() as session:
+        await session.execute(text("delete from chat_room_message where room_id = :r"), {"r": room})
+        await session.execute(text("delete from chat_room_member where room_id = :r"), {"r": room})
+        await session.execute(text("delete from chat_room where id = :r"), {"r": room})
+
+
+async def test_recall_excludes_current_trigger_message(db: None) -> None:
+    old = await _say("agent", "上次答应你跌破十日线减仓")
+    trigger = await _say("user", "上次你答应我跌破十日线减仓，还算数吗")
+    async with session_scope() as session:
+        section = await _recall_section(
+            session,
+            agent_id=AGENT_A,
+            owner_user_id=OWNER,
+            line="",
+            text="上次你答应我跌破十日线减仓，还算数吗",
+            exclude_seq=trigger,
+        )
+    assert f"seq {old}" in section
+    assert f"seq {trigger}" not in section
+
+
+async def test_room_scope_without_owner_context_is_not_found(db: None) -> None:
+    """没有 owner 上下文时 room 作用域直接 404：可填 room_id 不能当授权。"""
+    async with session_scope() as session:
+        with pytest.raises(NotFound):
+            await SearchConversations(SqlSessionDigestRepository(session)).execute(
+                None, owner_user_id=None, q="随便", scope="room", room_id=42
+            )

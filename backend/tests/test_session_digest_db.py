@@ -7,12 +7,15 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from datetime import timedelta
+from itertools import pairwise
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
 
+from app.agent.application.conversation_search import SearchConversations
 from app.agent.application.memory_search import SearchMemoryFiles
+from app.agent.application.prompt_snapshot import _recall_section
 from app.agent.application.session_digest import (
     EnqueueSessionDigest,
     ListSessionDigests,
@@ -110,7 +113,8 @@ async def test_worker_writes_session_digest_and_advances_watermark(db: None) -> 
     assert "上次说好跌破 10 日线" in content
     assert "结论：跌破 10 日线减仓一半" in content
     assert "心跳日志不该进摘要" not in content
-    assert "[已撤回]" in content
+    assert "已撤回：1 条" in content
+    assert "这条不算数了" not in content
     # 区间口径是开区间 (last_seq, cutoff]：首次摘要从 seq 1 起，不按首条消息号裁
     assert f"range: 1-{last}" in content
     assert f"seq {first}" in content
@@ -160,11 +164,12 @@ async def test_rerun_is_idempotent_and_only_new_range_is_digested(db: None) -> N
     starts = sorted(item.start_seq for item in items)
     assert starts == [1, cutoff1 + 1]
     statuses = {item.start_seq: item.status for item in items}
-    assert statuses[1] == "superseded"
+    # 两段区间互不重叠：第二段不能把第一段误标成 superseded。
+    assert statuses[1] == "active"
     assert statuses[cutoff1 + 1] == "active"
     async with session_scope() as session:
         state = await SqlSessionDigestRepository(session).get_state(PROBE_AGENT_ID, "")
-    assert state is not None and state.superseded_count == 1
+    assert state is not None and state.superseded_count == 0
     # 第二份只覆盖新增区间，不重放第一轮
     async with session_scope() as session:
         latest = await SqlSessionDigestRepository(session).get_item(
@@ -333,3 +338,314 @@ async def test_retry_backoff_is_bounded() -> None:
     assert delays == sorted(delays)
     assert max(delays) == 1800
     assert worker._retry_at(moment, 0) == moment + timedelta(seconds=60)
+
+
+async def _seed_many(count: int, *, agent_id=PROBE_AGENT_ID) -> list[int]:
+    async with session_scope() as session:
+        rows = [
+            ChatRow(
+                agent_id=agent_id,
+                role="user" if index % 2 == 0 else "agent",
+                content=f"第 {index + 1} 条原话 token-{index + 1}",
+            )
+            for index in range(count)
+        ]
+        session.add_all(rows)
+        await session.flush()
+        return [row.id for row in rows]
+
+
+@pytest.mark.parametrize("count", [399, 400, 401, 801])
+async def test_long_interval_advances_only_processed_page(db: None, count: int) -> None:
+    """长区间按页推进：水位只到实际处理到的最后一条，序号可不连续但不漏不重。"""
+    ids = await _seed_many(count)
+    cutoff = ids[-1]
+    async with session_scope() as session:
+        await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+            agent_id=PROBE_AGENT_ID, line="", cutoff_seq=cutoff
+        )
+
+    pages = (count + 399) // 400
+    for page in range(pages):
+        stats = await _run()
+        assert stats["written"] == 1
+        state = await _state()
+        assert state is not None
+        expected_end = ids[min((page + 1) * 400, count) - 1]
+        assert state.last_seq == expected_end
+        assert state.pending_to_seq == (cutoff if page + 1 < pages else None)
+
+    async with session_scope() as session:
+        items = await SqlSessionDigestRepository(session).list_items(PROBE_AGENT_ID, line="", limit=10)
+    items = sorted(items, key=lambda item: item.start_seq)
+    assert len(items) == pages
+    assert [item.status for item in items] == ["active"] * pages
+    assert items[0].start_seq == 1
+    for earlier, later in pairwise(items):
+        assert earlier.end_seq < later.start_seq  # 非重叠，后一段不替代前一段
+    assert items[-1].end_seq == cutoff
+
+    # 每页都有实际内容，且只覆盖自己的区间（不重放前一段）
+    async with session_scope() as session:
+        state = await SqlSessionDigestRepository(session).get_state(PROBE_AGENT_ID, "")
+        assert state is not None and state.superseded_count == 0
+        repo = SqlAgentRepository(session)
+        for index, item in enumerate(items):
+            row = await repo.get_memory_file(PROBE_AGENT_ID, item.path)
+            assert row is not None
+            own = (index * 400) + 1
+            assert f"token-{own}" in row.content
+            assert "status: active" in row.content
+            if index:
+                assert f"token-{(index - 1) * 400 + 1}" not in row.content
+
+
+async def test_page_failure_keeps_processed_watermark_and_retry_finishes(db: None) -> None:
+    """第二页失败：第一页已落盘的水位不动，重试只补剩余页，不重写第一页。"""
+    ids = await _seed_many(401)
+    cutoff = ids[-1]
+    async with session_scope() as session:
+        await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+            agent_id=PROBE_AGENT_ID, line="", cutoff_seq=cutoff
+        )
+    assert (await _run())["written"] == 1
+    first = await _state()
+    assert first is not None and first.last_seq == ids[399]
+
+    class _Broken(SqlSessionDigestRepository):
+        async def finish(self, **kwargs):  # type: ignore[override]
+            raise RuntimeError("page 2 boom")
+
+    assert (await RunSessionDigests(_Broken).execute())["failed"] == 1
+    failed = await _state()
+    assert failed is not None
+    assert failed.last_seq == ids[399]
+    assert failed.pending_to_seq == cutoff
+    assert failed.failure_count == 1
+
+    async with session_scope() as session:
+        assert await RetrySessionDigest(SqlSessionDigestRepository(session)).execute(
+            PROBE_AGENT_ID, ""
+        )
+    assert (await _run())["written"] == 1
+    async with session_scope() as session:
+        items = await SqlSessionDigestRepository(session).list_items(PROBE_AGENT_ID, line="", limit=10)
+    assert len(items) == 2
+    assert sorted(item.status for item in items) == ["active", "active"]
+    assert min(item.end_seq for item in items) == ids[399]
+
+
+async def test_overlapping_digest_supersedes_and_file_header_follows(db: None) -> None:
+    """只有重叠区间才替代；被替代摘要的文件头必须同步成 superseded。"""
+    await _seed("user", "旧结论 token-old")
+    await _seed("agent", "旧回复 token-old-reply")
+    cutoff = await _seed("user", "新补充 token-new")
+    async with session_scope() as session:
+        await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+            agent_id=PROBE_AGENT_ID, line="", cutoff_seq=cutoff
+        )
+    assert (await _run())["written"] == 1
+    later = await _seed("agent", "后续 token-later")
+    async with session_scope() as session:
+        old = (await SqlSessionDigestRepository(session).list_items(PROBE_AGENT_ID, line="", limit=1))[0]
+        assert old.status == "active"
+
+    from app.agent.domain.session_digest import DigestMessage, build_structural_digest
+
+    async with session_scope() as session:
+        repo = SqlSessionDigestRepository(session)
+        content = build_structural_digest(
+            [
+                DigestMessage(
+                    seq=2, role="agent", content="重跑 token-retry", created_at=now_cn(), recalled=False
+                ),
+                DigestMessage(
+                    seq=3, role="user", content="新补充 token-new", created_at=now_cn(), recalled=False
+                ),
+            ],
+            line="",
+            visibility="private",
+            start_seq=2,
+            end_seq=later,
+            generated_at=now_cn(),
+        )
+        record, stale = await repo.finish(
+            agent_id=PROBE_AGENT_ID,
+            line="",
+            room_id=None,
+            visibility="private",
+            start_seq=2,
+            end_seq=later,
+            path="memory/session/2026-12-16-main-2-4.md",
+            content=content,
+            generator="structural",
+            dedupe_key=f"session_digest:{PROBE_AGENT_ID}:main:2:{later}",
+            now=now_cn(),
+        )
+        assert stale is False and record.status == "active"
+        state = await repo.get_state(PROBE_AGENT_ID, "")
+        assert state is not None and state.superseded_count == 1
+        old_after = await repo.get_item(PROBE_AGENT_ID, old.path)
+        assert old_after is not None and old_after.status == "superseded"
+        old_file = await SqlAgentRepository(session).get_memory_file(PROBE_AGENT_ID, old.path)
+        assert old_file is not None and "status: superseded" in old_file.content
+        # 同一份状态也要反映到检索：默认只看 active，旧摘要不再被当成现行。
+        session_hits = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
+            PROBE_AGENT_ID, q="token-old", source="session", limit=10
+        )
+        assert session_hits["count"] == 0
+        # 旧摘要仍可显式按 superseded 查，但默认 list/detail/search 都当历史材料。
+        old_hits = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
+            PROBE_AGENT_ID, q="token-old", source="session", status="superseded", limit=10
+        )
+        assert old_hits["count"] == 1 and old_hits["items"][0]["status"] == "superseded"
+        new_hits = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
+            PROBE_AGENT_ID, q="token-new", source="session", limit=10
+        )
+        assert new_hits["count"] == 1
+
+
+async def test_outdated_item_without_file_still_readable(db: None) -> None:
+    """review 2：outdated 条目没有物理文件，详情也必须返回条目正文，不能 404。"""
+    await _seed("user", "迟到区间 token-late")
+    await _seed("agent", "迟到回复")
+
+    from app.agent.application.session_digest import ReadSessionDigest
+    from app.agent.domain.session_digest import DigestMessage, build_structural_digest
+
+    async with session_scope() as session:
+        repo = SqlSessionDigestRepository(session)
+        state = await repo.ensure_state(
+            agent_id=PROBE_AGENT_ID, line="", room_id=None, visibility="private", now=now_cn()
+        )
+        assert state.last_seq == 0
+        # 先制造一个更远的水位，让下面这份旧区间成为迟到结果。
+        await repo.mark_skipped(agent_id=PROBE_AGENT_ID, line="", cutoff_seq=10, now=now_cn())
+        content = build_structural_digest(
+            [
+                DigestMessage(
+                    seq=1, role="user", content="迟到区间 token-late", created_at=now_cn(), recalled=False
+                )
+            ],
+            line="",
+            visibility="private",
+            start_seq=1,
+            end_seq=1,
+            generated_at=now_cn(),
+        )
+        record, stale = await repo.finish(
+            agent_id=PROBE_AGENT_ID,
+            line="",
+            room_id=None,
+            visibility="private",
+            start_seq=1,
+            end_seq=1,
+            path="memory/session/1999-01-01-main-1-1-late.md",
+            content=content,
+            generator="structural",
+            dedupe_key=f"session_digest:{PROBE_AGENT_ID}:main:1:1:late",
+            now=now_cn(),
+        )
+        assert stale is True and record.status == "outdated"
+        detail = await ReadSessionDigest(repo, SqlAgentRepository(session)).execute(
+            PROBE_AGENT_ID, record.path
+        )
+    assert detail["source"] == "digest"
+    assert "token-late" in detail["content"]
+    assert detail["digest"] is not None and detail["digest"]["status"] == "outdated"
+
+
+async def test_switch_to_background_digest_then_new_session_recalls_both_sides(db: None) -> None:
+    """端到端：切会话登记 → 后台实际消费 → 成文 → 新会话按「上次答应」查回双方原话。
+
+    全程只用隔离库 + 结构摘要，不依赖向量/Embedding，也不触发任何交易或事件副作用。
+    """
+    ask = await _seed("user", "盘前帮我自建一个工具，提醒我跌破十日线减仓")
+    promise = await _seed("agent", "我答应你：明天盘前先把减仓提醒工具建好，再向你汇报")
+    async with session_scope() as session:
+        await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+            agent_id=PROBE_AGENT_ID, line="", cutoff_seq=promise
+        )
+    stats = await _run()
+    assert stats["written"] == 1
+    state = await _state()
+    assert state is not None and state.last_seq == promise and state.last_digest_path
+    async with session_scope() as session:
+        file = await SqlAgentRepository(session).get_memory_file(
+            PROBE_AGENT_ID, state.last_digest_path
+        )
+    assert file is not None
+    assert "盘前帮我自建一个工具" in file.content and "我答应你" in file.content
+    assert f"seq {ask}" in file.content and f"seq {promise}" in file.content
+
+    trigger = await _seed("user", "上次你答应我盘前自建工具，进度呢")
+    async with session_scope() as session:
+        recall = await _recall_section(
+            session,
+            agent_id=PROBE_AGENT_ID,
+            owner_user_id=agent_uuid(1),
+            line="",
+            text="上次你答应我盘前自建工具，进度呢",
+            exclude_seq=trigger,
+        )
+    assert "上次你答应我盘前自建工具，进度呢" not in recall
+    assert "我答应你：明天盘前先把减仓提醒工具建好" in recall
+    assert "盘前帮我自建一个工具" in recall
+    assert f"seq {trigger}" not in recall
+
+    async with session_scope() as session:
+        hits = await SearchConversations(SqlSessionDigestRepository(session)).execute(
+            PROBE_AGENT_ID,
+            owner_user_id=agent_uuid(1),
+            q="盘前",
+            scope="private",
+        )
+    roles = {item["role"] for item in hits["items"]}
+    assert roles == {"user", "agent"}
+    assert all(item["snippet"] for item in hits["items"])
+
+    # 没有新消息再跑：不重播、不重复写文件。
+    assert (await _run())["due"] == 0
+    async with session_scope() as session:
+        items = await SqlSessionDigestRepository(session).list_items(PROBE_AGENT_ID, limit=10)
+    assert len(items) == 1
+
+
+async def test_claim_lease_blocks_second_worker_and_registration_while_running(db: None) -> None:
+    """并发登记/重跑：租约内第二个 worker 拿不到；运行中再登记只抬 pending、不改 running。"""
+    cutoff = await _seed("user", "先登记一轮")
+    async with session_scope() as session:
+        await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+            agent_id=PROBE_AGENT_ID, line="", cutoff_seq=cutoff
+        )
+    moment = now_cn()
+    async with session_scope() as session:
+        claimed = await SqlSessionDigestRepository(session).claim(
+            PROBE_AGENT_ID, "", moment, lease_seconds=90
+        )
+    assert claimed is not None and claimed.state == "running"
+
+    # 运行中又来了新消息并登记：仍是 running，pending 取更大值，不会把本轮顶回 pending。
+    newer = await _seed("agent", "运行中又登记一条")
+    async with session_scope() as session:
+        await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+            agent_id=PROBE_AGENT_ID, line="", cutoff_seq=newer
+        )
+    running = await _state()
+    assert running is not None
+    assert running.state == "running" and running.pending_to_seq == newer
+
+    # 租约未到期：第二个 worker claim 不到（不重跑）。
+    async with session_scope() as session:
+        blocked = await SqlSessionDigestRepository(session).claim(
+            PROBE_AGENT_ID, "", moment + timedelta(seconds=30), lease_seconds=90
+        )
+    assert blocked is None
+
+    # 租约到期后可被重新领取；pending 没丢。
+    async with session_scope() as session:
+        retaken = await SqlSessionDigestRepository(session).claim(
+            PROBE_AGENT_ID, "", moment + timedelta(seconds=91), lease_seconds=90
+        )
+    assert retaken is not None and retaken.state == "running"
+    assert retaken.pending_to_seq == newer

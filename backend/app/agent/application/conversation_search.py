@@ -64,11 +64,13 @@ def hit_dict(hit: VisibleMessage, *, line: str, query: str) -> dict:
         "message_id": hit.seq,
         "role": hit.role,
         "created_at": hit.created_at.isoformat(),
-        "snippet": snippet(hit.content, query),
+        # 撤回消息只回标识与状态；正文留在原表做审计，读侧一律不下发。
+        "snippet": "" if hit.recalled else snippet(hit.content, query),
         "line": line,
         "conversation_id": hit.conversation_id,
         "room_id": hit.room_id,
         "recalled": hit.recalled,
+        "redacted": hit.recalled,
     }
 
 
@@ -83,7 +85,7 @@ class SearchConversations:
         self,
         agent_id: UUID | None,
         *,
-        owner_user_id: UUID,
+        owner_user_id: UUID | None,
         q: str,
         scope: str = "private",
         room_id: int | None = None,
@@ -114,6 +116,9 @@ class SearchConversations:
         if scope == "room":
             if room_id is None:
                 raise InvalidArgument("scope=room 需要 room_id")
+            if owner_user_id is None:
+                # 没有 owner 上下文就无法做房间归属校验；按不存在处理，不靠可填 room_id 授权。
+                raise NotFound("房间不存在")
             visible = (
                 await self.repo.room_visible_to_agent(
                     room_id=room_id, agent_id=agent_id, owner_user_id=owner_user_id
@@ -145,9 +150,12 @@ class SearchConversations:
             since=since,
             until=until,
             role=role,
-            limit=limit,
+            # 多取一条只用于判断 `has_more`：刚好整除时不能把「没有下一页」报成有。
+            limit=limit + 1,
             offset=offset,
         )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
         items: list[dict] = []
         for row in rows:
             item = hit_dict(row, line=resolved_line, query=query)
@@ -164,8 +172,11 @@ class SearchConversations:
                         "message_id": neighbour.seq,
                         "role": neighbour.role,
                         "created_at": neighbour.created_at.isoformat(),
-                        "snippet": snippet(neighbour.content, "", max_chars=80),
+                        "snippet": ""
+                        if neighbour.recalled
+                        else snippet(neighbour.content, "", max_chars=80),
                         "recalled": neighbour.recalled,
+                        "redacted": neighbour.recalled,
                     }
                     for neighbour in around
                 ]
@@ -179,7 +190,7 @@ class SearchConversations:
             "count": len(items),
             "limit": limit,
             "offset": offset,
-            "has_more": len(items) == limit,
+            "has_more": has_more,
             "items": items,
-            "note": "只含你本来可见的 user/agent 消息片段；已撤回的标 recalled，仍属历史材料。",
+            "note": "只含你本来可见的 user/agent 消息片段；已撤回的只给标识与时间，正文不展示。",
         }

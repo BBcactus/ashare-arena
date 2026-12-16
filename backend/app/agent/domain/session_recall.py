@@ -215,7 +215,9 @@ def render_recall_block(
             mark = " [已撤回]" if item.recalled else ""
             stamp = item.created_at.strftime("%Y-%m-%d %H:%M")
             who = "用户" if item.role == "user" else "你(agent)"
-            lines.append(f"- seq {item.seq} | {stamp} | {who}{mark}: {_clip(item.content)}")
+            # 撤回只保留标识与时间；正文留在原消息表做审计，不能借召回再展示一次。
+            body = "（正文不展示；按消息号回查原消息与撤回状态）" if item.recalled else _clip(item.content)
+            lines.append(f"- seq {item.seq} | {stamp} | {who}{mark}: {body}")
     else:
         lines.append("这条会话线上没找到可引用的原话；不要编造之前说过什么。")
     hits = [(path, snippet) for path, snippet in memory_hits if path]

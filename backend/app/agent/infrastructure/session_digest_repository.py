@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -19,6 +20,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.domain.session_digest import (
+    MAX_DIGEST_MESSAGES,
     DigestRecord,
     DigestState,
     VisibleMessage,
@@ -44,7 +46,6 @@ from app.agent.infrastructure.models import (
 
 VISIBLE_ROLES = ("user", "agent")
 DEFAULT_LEASE_SECONDS = 90
-MAX_DIGEST_MESSAGES = 400
 
 
 def _like(query: str) -> str:
@@ -314,6 +315,8 @@ class SqlSessionDigestRepository:
         await self.session.flush()
         if not stale:
             await self._write_memory_file(agent_id=agent_id, path=path, content=content, now=now)
+            # 只有**区间重叠**才替代；按页推进出来的 [1,400]、[401,800] 是两段
+            # 互不重叠的新内容，必须同时有效，不能被后一段顶成 superseded。
             superseded = await self.session.execute(
                 update(AgentSessionDigestItem)
                 .where(
@@ -322,11 +325,21 @@ class SqlSessionDigestRepository:
                     AgentSessionDigestItem.id != row.id,
                     AgentSessionDigestItem.status == "active",
                     AgentSessionDigestItem.path != path,
+                    AgentSessionDigestItem.start_seq <= end_seq,
+                    AgentSessionDigestItem.end_seq >= start_seq,
                 )
                 .values(status="superseded", updated_at=now)
-                .returning(AgentSessionDigestItem.id)
+                .returning(AgentSessionDigestItem.id, AgentSessionDigestItem.path)
             )
-            superseded_count = len(list(superseded.scalars()))
+            superseded_rows = list(superseded)
+            # 条目状态与 `agent_memory_file` 的 frontmatter 必须同步：`memory_search`
+            # 读的是文件头，只改条目会让旧摘要继续以 status: active 被当成现行。
+            for old_path in {item.path for item in superseded_rows}:
+                if old_path != path:
+                    await self._set_memory_file_status(
+                        agent_id=agent_id, path=old_path, status="superseded", now=now
+                    )
+            superseded_count = len(superseded_rows)
             if state is not None:
                 state.last_seq = max(state.last_seq, end_seq)
                 # 任务跑的时候可能又登记了更远的区间（cutoff 冻结在 claim 时刻）：
@@ -561,7 +574,7 @@ class SqlSessionDigestRepository:
     async def search_messages(
         self,
         *,
-        agent_id: UUID,
+        agent_id: UUID | None,
         query: str,
         line: str,
         since: datetime | None = None,
@@ -641,7 +654,13 @@ class SqlSessionDigestRepository:
         return [_visible(row, room=False) for row in reversed(list(chat_rows))]
 
     async def neighbors(
-        self, *, agent_id: UUID, line: str, seq: int, before: int = 1, after: int = 1
+        self,
+        *,
+        agent_id: UUID | None,
+        line: str,
+        seq: int,
+        before: int = 1,
+        after: int = 1,
     ) -> list[VisibleMessage]:
         """命中消息的邻近上下文（同一条线、同样只取可见角色）。"""
         if line.startswith("room:"):
@@ -766,3 +785,32 @@ class SqlSessionDigestRepository:
             )
         )
         await self.session.execute(stmt)
+
+    async def _set_memory_file_status(
+        self, *, agent_id: UUID, path: str, status: str, now: datetime
+    ) -> None:
+        """把已被替代摘要的文件头改成 `status: superseded`，与条目状态保持一致。"""
+        row = (
+            await self.session.execute(
+                select(AgentMemoryFileRow)
+                .where(
+                    AgentMemoryFileRow.agent_id == agent_id,
+                    AgentMemoryFileRow.path == path,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return
+        content = re.sub(
+            r"(?m)^status:\s*\S+\s*$", f"status: {status}", row.content, count=1
+        )
+        if content == row.content:
+            return
+        raw = content.encode("utf-8")
+        row.content = content
+        row.sha256 = hashlib.sha256(raw).hexdigest()
+        row.size = len(raw)
+        row.version = row.version + 1
+        row.updated_at = now
+        await self.session.flush()
