@@ -85,10 +85,10 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
                         <div className="font-medium">{item.title}</div>
                         <div className="text-[11px] text-muted-foreground">
                           {item.source === "owner"
-                            ? "owner 设置"
+                            ? "用户设置"
                             : item.source === "review"
                               ? "复盘提出"
-                              : "agent 自设"}
+                              : "Agent 自设"}
                           {item.source_ref ? ` · ${item.source_ref}` : ""} · v{item.version}
                         </div>
                         {item.reason ? (
@@ -105,7 +105,9 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
                     <TableCell label="引用规则">
                       {item.rule ? (
                         <span className="text-[11px] text-muted-foreground">
-                          {item.rule.label} · {describeRule(item.rule)}
+                          {[item.rule.label, describeRule(item.rule)]
+                            .filter(Boolean)
+                            .join(" · ")}
                           {item.rule.enabled ? "" : "（已停用）"}
                         </span>
                       ) : item.rule_missing ? (

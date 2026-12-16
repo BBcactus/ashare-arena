@@ -35,7 +35,7 @@ import {
   useScreenResult,
   type ScreenAccountSelection,
 } from "@/lib/screen-queries";
-import { accountLimitUpEvidenceText } from "@/lib/screen-account";
+import { accountLimitUpEvidenceText, screenMatchSummary } from "@/lib/screen-account";
 import { relaxationHints } from "@/lib/screen-explain";
 import type {
   ScreenAccountLimitUpEvidence,
@@ -122,7 +122,17 @@ export function ScreenResultView({
       ? `命中 ${fact.matched_count} / 全市场 ${fact.universe_count}`
       : null;
   const constraintParts: string[] = [];
-  if (appliedConstraints > 0) constraintParts.push(`已套用 ${appliedConstraints} 条账户规则`);
+  const accountContext = fact.account_context;
+  if (accountContext) {
+    const accountLabel =
+      accountContext.account_name?.trim() || accountContext.account_id.slice(0, 8);
+    constraintParts.push(`适用账户 ${accountLabel}`);
+    constraintParts.push(
+      appliedConstraints > 0 ? `已套用 ${appliedConstraints} 条账户规则` : "未套用账户规则",
+    );
+  } else if (appliedConstraints > 0) {
+    constraintParts.push(`已套用 ${appliedConstraints} 条账户规则`);
+  }
   if (constraintsMeta?.excluded_count) {
     constraintParts.push(`规则排除 ${constraintsMeta.excluded_count} 只`);
   }
@@ -205,7 +215,7 @@ export function ScreenResultView({
                     </TableHead>
                   );
                 })}
-                <TableHead className="text-right">命中</TableHead>
+                <TableHead className="text-right">匹配情况</TableHead>
                 <TableHead className="w-8" />
               </TableRow>
             </TableHeader>
@@ -240,7 +250,11 @@ export function ScreenResultView({
                 <Stat label="现价" value={formatPrice(item.close)} />
                 <Stat label="换手" value={formatRatioPct(item.turnover_rate, 2, false)} />
                 <Stat label="量比" value={formatVolumeRatio(item.volume_ratio)} />
-                <Stat label="命中" value={`${item.matched?.length ?? 0} 条`} />
+                <Stat label="指标条件" value={screenMatchSummary(item).mobileMetric} />
+                <Stat
+                  label="账户规则"
+                  value={screenMatchSummary(item).mobileAccount}
+                />
                 <Stat label="缺口" value={`${item.missing?.length ?? 0} 项`} />
               </div>
               <Button
@@ -293,7 +307,7 @@ function RowWithEvidence({
         </TableCell>
         <TableCell className="text-right tabular-nums">{formatVolumeRatio(item.volume_ratio)}</TableCell>
         <TableCell className="text-right text-xs text-muted-foreground">
-          {item.matched?.length ?? 0} 条
+          <MatchSummary item={item} />
         </TableCell>
         <TableCell>
           <Button variant="ghost" size="icon" className="size-7" aria-label={open ? "收起命中原因" : "展开命中原因"} onClick={onToggle}>
@@ -312,37 +326,56 @@ function RowWithEvidence({
   );
 }
 
-/** 命中原因：每条 `matched` 一行（条件 / 实际值 / 通过与否）+ 未取到的字段。 */
+/** 命中原因：指标条件与账户规则分组展示，避免把「指标 0 条但账户规则通过」误读为不符合。 */
 function Evidence({ item, fields }: { item: ScreenItem; fields: Map<string, ScreenFieldSpec> }) {
   const matched = item.matched ?? [];
   const missing = item.missing ?? [];
   const constraints = item.account_constraints ?? [];
   return (
     <div className="flex flex-col gap-1.5 text-xs">
-      {constraints.map((evidence, index) => (
-        <div
-          key={`${evidence.rule_id ?? "rule"}-${index}`}
-          className="flex flex-wrap items-center gap-x-2 gap-y-1"
-        >
-          {evidence.passed ? (
-            <Check className="size-3.5 text-emerald-600" aria-label="账户规则通过" />
-          ) : (
-            <X className="size-3.5 text-destructive" aria-label="账户规则未通过" />
-          )}
-          <span>{accountLimitUpEvidenceText(evidence)}</span>
+      {constraints.length > 0 ? (
+        <div className="space-y-1">
+          <div className="text-[11px] font-medium text-muted-foreground">账户规则</div>
+          {constraints.map((evidence, index) => (
+            <div
+              key={`${evidence.rule_id ?? "rule"}-${index}`}
+              className="flex flex-wrap items-center gap-x-2 gap-y-1"
+            >
+              {evidence.passed ? (
+                <Check className="size-3.5 text-emerald-600" aria-label="账户规则通过" />
+              ) : (
+                <X className="size-3.5 text-destructive" aria-label="账户规则未通过" />
+              )}
+              <span>{accountLimitUpEvidenceText(evidence)}</span>
+            </div>
+          ))}
         </div>
-      ))}
+      ) : null}
+      {matched.length > 0 ? (
+        <div className="space-y-1">
+          <div className="text-[11px] font-medium text-muted-foreground">指标条件</div>
+          {matched.map((leaf, index) => (
+            <MiniCondition key={`${leaf.field}-${index}`} leaf={leaf} fields={fields} />
+          ))}
+        </div>
+      ) : null}
       {matched.length === 0 && constraints.length === 0 ? (
         <span className="text-muted-foreground">没有命中明细</span>
-      ) : (
-        matched.map((leaf, index) => (
-          <MiniCondition key={`${leaf.field}-${index}`} leaf={leaf} fields={fields} />
-        ))
-      )}
+      ) : null}
       {missing.length > 0 ? (
         <span className="text-muted-foreground">未取到数据：{missing.join("、")}</span>
       ) : null}
     </div>
+  );
+}
+
+function MatchSummary({ item }: { item: ScreenItem }) {
+  const summary = screenMatchSummary(item);
+  const passed = summary.accountRuleCount > 0 && summary.accountRulePassed === summary.accountRuleCount;
+  return (
+    <span className={passed && summary.metricCount === 0 ? "text-emerald-700" : undefined}>
+      {summary.label}
+    </span>
   );
 }
 

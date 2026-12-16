@@ -82,3 +82,39 @@ export function describeRule(rule: TradeRule): string {
       return JSON.stringify(p);
   }
 }
+
+export interface RuleScopeAccount {
+  account_id: string;
+  name: string;
+  archived?: boolean;
+}
+
+/**
+ * 必要条件规则的作用账户读数：把 `account_ids` 翻成当前绑定账户名，
+ * 明确哪些仍生效、哪些已解绑失效（历史保留但不扩大范围）。
+ */
+export function describeRuleAccountScope(
+  rule: TradeRule,
+  accounts: RuleScopeAccount[],
+): string | null {
+  if (rule.rule_type !== "require_limit_up_within") return null;
+  const raw = Array.isArray(rule.params?.account_ids) ? rule.params.account_ids : [];
+  const ids = raw.map(String);
+  if (ids.length === 0) return "作用账户：未指定（不生效）";
+  const byId = new Map(accounts.map((account) => [String(account.account_id), account]));
+  const bound = ids.filter((id) => byId.has(id));
+  const unbound = ids.filter((id) => !byId.has(id));
+  const parts: string[] = [];
+  for (const id of bound) {
+    const account = byId.get(id)!;
+    parts.push(`${account.name}${account.archived ? "（已归档）" : ""}`);
+  }
+  for (const id of unbound) parts.push(`已解绑账户 ${id.slice(0, 8)}（不生效）`);
+  const suffix =
+    unbound.length > 0
+      ? bound.length > 0
+        ? `；当前生效 ${bound.length} 个，已失效 ${unbound.length} 个`
+        : "；均已解绑，当前不生效"
+      : "";
+  return `作用账户：${parts.join("、")}${suffix}`;
+}

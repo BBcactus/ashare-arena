@@ -37,6 +37,7 @@ import {
   useAgentTradeRules,
   type TradeRule,
 } from "@/lib/trade-rules";
+import { describeRuleAccountScope } from "@/lib/trade-rule-format";
 
 const RULE_TYPES = Object.keys(RULE_TYPE_LABEL);
 const BOARDS = Object.entries(BOARD_LABEL);
@@ -278,7 +279,7 @@ function RuleFields({
                   }))
                 }
               />
-              未绑定账户 {id.slice(0, 8)}
+              已解绑账户 {id.slice(0, 8)}（不生效）
             </label>
           ))}
       </fieldset>
@@ -340,6 +341,18 @@ export function TradeRulesCard({ agentId }: { agentId: AgentId }) {
       if (form.accountIds.length === 0) {
         setError("请至少选择一个作用账户");
         return;
+      }
+      if (!accountsQuery.isLoading && !accountsQuery.error) {
+        const boundIds = new Set(bindings.map((account) => String(account.account_id)));
+        const unboundSelected = form.accountIds.filter((id) => !boundIds.has(id));
+        if (unboundSelected.length > 0) {
+          setError("含已解绑账户，请取消勾选已失效账户后再保存");
+          return;
+        }
+        if (!form.accountIds.some((id) => boundIds.has(id))) {
+          setError("请至少保留一个当前已绑定的作用账户");
+          return;
+        }
       }
     }
     const params = buildParams(form, editing ?? undefined);
@@ -423,7 +436,7 @@ export function TradeRulesCard({ agentId }: { agentId: AgentId }) {
                         <ShieldCheck className="size-3.5 text-muted-foreground" />
                         {rule.label}
                         <Badge variant="outline" className="text-[10px]">
-                          {ownerMaintained ? "owner 设置" : "agent 自设"}
+                          {ownerMaintained ? "用户设置" : "Agent 自设"}
                         </Badge>
                         {!rule.enabled && (
                           <Badge variant="outline" className="text-[10px]">
@@ -434,6 +447,11 @@ export function TradeRulesCard({ agentId }: { agentId: AgentId }) {
                       <p className="text-xs tabular-nums text-muted-foreground">
                         {describeRule(rule)}
                       </p>
+                      {describeRuleAccountScope(rule, bindings) ? (
+                        <p className="text-[11px] text-muted-foreground">
+                          {describeRuleAccountScope(rule, bindings)}
+                        </p>
+                      ) : null}
                       {rule.note && (
                         <p className="text-[11px] text-muted-foreground">{rule.note}</p>
                       )}

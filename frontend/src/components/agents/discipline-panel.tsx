@@ -135,7 +135,7 @@ function statusBadge(item: DisciplineItem) {
 
 function sourceText(item: DisciplineItem) {
   const base =
-    item.source === "owner" ? "owner 设置" : item.source === "review" ? "复盘提出" : "agent 自设";
+    item.source === "owner" ? "用户设置" : item.source === "review" ? "复盘提出" : "Agent 自设";
   return item.source_ref ? `${base} · ${item.source_ref}` : base;
 }
 
@@ -339,7 +339,9 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                         ) : null}
                         {item.rule ? (
                           <p className="mt-1 text-[11px] text-muted-foreground">
-                            引用规则：{item.rule.label} · {describeRule(item.rule)}
+                            引用规则：{[item.rule.label, describeRule(item.rule)]
+                              .filter(Boolean)
+                              .join(" · ")}
                             {item.rule.enabled ? "" : "（已停用）"}
                           </p>
                         ) : item.rule_missing ? (

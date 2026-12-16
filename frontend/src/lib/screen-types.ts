@@ -210,6 +210,7 @@ export interface ScreenAccountConstraintsFact {
 export interface ScreenAccountContext {
   agent_id: string;
   account_id: string;
+  account_name?: string;
   constraints_applied: number;
   rule_ids: number[];
 }

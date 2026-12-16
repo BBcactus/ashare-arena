@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { accountLimitUpEvidenceText } from "./screen-account.ts";
+import { accountLimitUpEvidenceText, screenMatchSummary } from "./screen-account.ts";
 
 test("账户规则证据区分命中、完整无命中与资料不足", () => {
   assert.equal(
@@ -39,4 +39,24 @@ test("账户规则证据区分命中、完整无命中与资料不足", () => {
     }),
     "近 60 个已结束交易日收盘涨停 ≥2 次：待核实，上市不足窗口长度",
   );
+});
+
+test("结果行区分指标条件与账户规则通过，不把账户过滤误读为命中 0 条", () => {
+  const onlyRule = screenMatchSummary({
+    matched: [],
+    account_constraints: [{ passed: true }],
+  });
+  assert.equal(onlyRule.label, "账户规则已通过");
+  assert.equal(onlyRule.mobileMetric, "0 条");
+  assert.equal(onlyRule.mobileAccount, "已通过 1 条");
+
+  const both = screenMatchSummary({
+    matched: [{ field: "limit_up_seal_60d" }, { field: "amount" }],
+    account_constraints: [{ passed: true }],
+  });
+  assert.equal(both.label, "指标条件 2 条 · 账户规则已通过");
+
+  const metricOnly = screenMatchSummary({ matched: [{ field: "amount" }] });
+  assert.equal(metricOnly.label, "指标条件 1 条");
+  assert.equal(metricOnly.mobileAccount, "未套用");
 });

@@ -12,6 +12,7 @@ import {
   BOARD_LABEL,
   RULE_TYPE_LABEL,
   describeRule,
+  describeRuleAccountScope,
 } from "./trade-rule-format.ts";
 import type { TradeRule } from "./trade-rule-format.ts";
 
@@ -84,4 +85,26 @@ test("板块禁买把代码翻成中文，多板块按序拼", () => {
 test("板块词表只有四个板块，ST 是戴帽状态不在这里", () => {
   assert.deepEqual(Object.keys(BOARD_LABEL).sort(), ["bse", "gem", "main", "star"]);
   assert.ok(!Object.values(BOARD_LABEL).includes("ST"));
+});
+
+test("作用账户读数区分有效绑定与已解绑历史，不扩大作用范围", () => {
+  const base = rule("require_limit_up_within", {
+    days: 60,
+    min_times: 1,
+    account_ids: ["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"],
+  });
+  assert.equal(
+    describeRuleAccountScope(base, [
+      { account_id: "11111111-1111-1111-1111-111111111111", name: "主账户" },
+    ]),
+    "作用账户：主账户、已解绑账户 22222222（不生效）；当前生效 1 个，已失效 1 个",
+  );
+  assert.equal(
+    describeRuleAccountScope(
+      rule("require_limit_up_within", { account_ids: ["22222222-2222-2222-2222-222222222222"] }),
+      [{ account_id: "11111111-1111-1111-1111-111111111111", name: "主账户" }],
+    ),
+    "作用账户：已解绑账户 22222222（不生效）；均已解绑，当前不生效",
+  );
+  assert.equal(describeRuleAccountScope(rule("stop_loss", { pct: 8 }), []), null);
 });
