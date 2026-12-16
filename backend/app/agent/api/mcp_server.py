@@ -2733,7 +2733,8 @@ async def event_create(
     description="读事件流。参数：types 逗号分隔；subject_id 过滤单个标的；limit 默认 20、上限 100；"
     "since 只要该 ISO 时间（含）之后的事件；after_id 只要 id 大于该值的事件（拿自上次以来的增量用）。"
     "since 与 after_id 同时给时两个条件都生效（交集），一般只给 after_id。"
-    "返回按时间倒序：fact.items[]（type/subject/payload/created_at）、count。"
+    "event_ids 逗号分隔按编号取回（批次里只显示了编号的成员用这个取完整 payload；"
+    "此时 limit 至少为 id 数，最多 100），仍受可见性过滤。返回按时间倒序：fact.items[]（type/subject/payload/created_at）、count。"
     "失败：空列表 = 该条件下没有事件，不是接口坏了；放宽 types / 去掉 since 再查。"
 )
 async def event_list(
@@ -2746,6 +2747,9 @@ async def event_list(
     after_id: Annotated[
         int | None, Field(description="只要 id 大于该值的事件（增量拉取，推荐）", gt=0)
     ] = None,
+    event_ids: Annotated[
+        str, Field(description="按事件 id 逐个取回，逗号分隔，如 123,456；批次里只显示了编号的成员用这个取完整 payload")
+    ] = "",
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"limit": limit}
     if types:
@@ -2756,6 +2760,18 @@ async def event_list(
         params["since"] = since
     if after_id is not None:
         params["after_id"] = after_id
+    if event_ids:
+        try:
+            ids = [int(part.strip()) for part in event_ids.split(",") if part.strip()]
+        except ValueError:
+            return _gap(ValueError("event_ids 必须是逗号分隔的整数，如 123,456"))
+        if any(event_id <= 0 for event_id in ids):
+            return _gap(ValueError("event_ids 必须是正整数"))
+        if ids:
+            params["event_ids"] = ids
+            # 按 id 取详情时，limit 是「至少返回这么多」：调用方通常只传 event_ids，
+            # 默认 20 会让 21–32 条批次里后面的成员取不到详情。上限仍是 100。
+            params["limit"] = min(100, max(limit, len(ids)))
     try:
         data = await _request("GET", "/api/v1/events", params=params)
     except ArenaError as exc:

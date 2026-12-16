@@ -61,6 +61,8 @@ def sqlite_session(tmp_path):
                 "token_live BIGINT NOT NULL DEFAULT 0, "
                 "usage_source TEXT NOT NULL DEFAULT '', room_id BIGINT, "
                 "origin TEXT NOT NULL DEFAULT '', access TEXT NOT NULL DEFAULT 'held', "
+                # 静默补看运行账（迁移 20261298）：`_run()` 读整行时会 select 到
+                "quiet_backlog JSON, "
                 "started_at TIMESTAMP, last_heartbeat_at TIMESTAMP, ended_at TIMESTAMP)"
             )
         )

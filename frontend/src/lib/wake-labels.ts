@@ -43,3 +43,5 @@ export const DELIVERY_BUCKET_LABEL = {
 } as const;
 
 export type DeliveryBucket = keyof typeof DELIVERY_BUCKET_LABEL;
+
+export { quietBacklogDeliveryLabel } from "@/lib/quiet-backlog-label";

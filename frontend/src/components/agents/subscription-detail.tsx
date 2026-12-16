@@ -13,7 +13,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { labelOf, WAKE_STATUS_LABEL } from "@/lib/labels";
-import { gateReasonLabel } from "@/lib/wake-labels";
+import { gateReasonLabel, quietBacklogDeliveryLabel } from "@/lib/wake-labels";
 import { formatBeijingTime } from "@/lib/time";
 import {
   useSubscriptionDeliveries, useUpdateSubscriptionType,
@@ -58,7 +58,11 @@ function DeliveryRow({ item }: { item: SubscriptionDelivery }) {
         {item.news_batch_size > 0 && <p>同批事件 {item.news_batch_size} 条{item.wake_status === "queued" && item.run_after && ` · 最早投递 ${timestamp(item.run_after)}`}</p>}
         {item.event_receipt && <p>本条结果 · {labelOf(OUTCOME, item.event_receipt.outcome)} {item.event_receipt.summary}</p>}
         {item.claimed_at && <p>认领 {timestamp(item.claimed_at)}</p>}
-        {item.skip_reason && <p>发布时未单独唤醒 · {gateReasonLabel(item.skip_reason)}</p>}
+        {item.skip_reason && item.skip_reason === "quiet_hours" ? (
+          <p>{quietBacklogDeliveryLabel(item.backlog_delivered_at, timestamp)}</p>
+        ) : (
+          item.skip_reason && <p>发布时未单独唤醒 · {gateReasonLabel(item.skip_reason)}</p>
+        )}
         <JsonBlock value={item.payload} />
       </div>
     </details>

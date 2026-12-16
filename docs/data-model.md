@@ -1217,7 +1217,7 @@ budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000
 
 以 `(agent_id, event_id)` 为主键，`reason` 保存发布时已匹配该 Agent 却未单独唤醒的原因。只记录属于该 Agent 投递范围的事件，与事件同事务写入。队列状态继续从 `wake_queue` 读取。历史跳过原因不回填。
 
-`digest_delivered_at`（`timestamptz`，可空）是静默期资讯摘要的「已补投」标记：`reason='quiet_hours'` 且该列为 NULL 的行，会在静默窗口结束后的第一次唤醒里被收进摘要，认领时整批置为认领时刻（同一窗口每个 agent 只附一次）。非 `quiet_hours` 行永远为 NULL，不参与摘要。查询走部分索引 `ix_subscription_skip_quiet_pending`（`WHERE reason = 'quiet_hours' AND digest_delivered_at IS NULL`），见 `docs/event-subscription-flow.md` §静默期资讯摘要。
+`digest_delivered_at`（`timestamptz`，可空）是静默期补看的「已补投」标记：`reason='quiet_hours'` 且该列为 NULL 的行会在静默窗口外的下一次普通唤醒被补看。资讯（`market.news_flash`）走静默期资讯摘要，**认领即**整批置为认领时刻；其余普通事件（不含 `market.minute` / 群聊 / P0）走 `run_record.quiet_backlog` 账，**本轮成功收尾**才按账置位（认领后崩溃 / 失败 / 超时重投不标，下一轮还能补）。非 `quiet_hours` 行永远为 NULL，不参与补看。查询走部分索引 `ix_subscription_skip_quiet_pending`（`WHERE reason = 'quiet_hours' AND digest_delivered_at IS NULL`），见 `docs/event-subscription-flow.md` §静默期补看。
 
 ### news_batch_event（资讯批次成员）
 
@@ -1254,6 +1254,7 @@ token_billed          bigint      -- = token_used，预算求和只读这一列
 token_live            bigint      -- 心跳上报的进行中累计（进度展示，不参与预算；item 111/S3）
 usage_source          text        -- claude-result / claude-stream / codex-turn / cutoff:* / unmeasured / legacy
 room_id               bigint NULL -- 群聊唤醒所属房间（私聊与平台事件为 null）
+quiet_backlog         jsonb NULL  -- 本轮认领附带的静默期未读普通事件账：{event_ids, claimed_at, settled_at, marked_count}；成功收尾补 settled_at，失败/超时清空
 started_at / ended_at
 last_heartbeat_at     timestamptz
 CREATE INDEX ix_run_record_room_started (room_id, started_at)   -- 单房间日预算

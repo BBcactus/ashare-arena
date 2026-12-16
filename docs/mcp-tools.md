@@ -452,10 +452,10 @@ P1 常见短语 → 条件（窗口口径见上）：
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
 | 52 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
-| 53 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at? | 每轮必须收尾，超时仅重投未确认项 |
+| 53 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at? | 每轮必须收尾；混合批次逐项确认（遗漏项保留待确认、平台下一轮只补投剩余项），普通轮传 outcome。成功收尾才把本轮附带的静默期补看标为已读 |
 | 54 | `event_create` | subject_type, subject_id, payload?, reason?, room_id?, content? | 自建事件（防自激每天 ≤3 条）；带 room_id 改走群聊 @ 通道（不计日限，按每房间每小时配额） |
-| 55 | `event_list` | types?, subject_id?, limit=20, since?, after_id? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集 |
-| 56 | `wake_skip_list` | event_type?, since?, until?, limit=20 | 查「为什么没叫醒我」：读发布时被闸门拦下、没进唤醒队列的事件（`subscription_skip`），按发布时刻倒序返回 event_id/type/title/severity/subject/as_of/created_at/reason；`event_type` 支持精确（`market.limit_up`）或 `域.*`（`market.*`），`since`/`until` 按发布时刻过滤、含边界。空结果看 `gap`：未订阅/定向排除/级别上限/赛内收敛四类不落表，没有订阅策略时也没有记录 |
+| 55 | `event_list` | types?, subject_id?, limit=20, since?, after_id?, event_ids? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集；`event_ids` 逗号分隔按编号取回（此时 `limit` 至少为 id 数，最多 100；仍受可见性过滤） |
+| 56 | `wake_skip_list` | event_type?, since?, until?, limit=20 | 查「为什么没叫醒我」：读发布时被闸门拦下、没进唤醒队列的事件（`subscription_skip`），按发布时刻倒序返回 event_id/type/title/severity/subject/as_of/created_at/reason；`event_type` 支持精确（`market.limit_up`）或 `域.*`（`market.*`），`since`/`until` 按发布时刻过滤、含边界。静默期普通事件补看摘要里给的 `retrieve_since/retrieve_until` 就是用来按这个入口取回明细（返回项的 `reason` 为 `quiet_hours`）。空结果看 `gap`：未订阅/定向排除/级别上限/赛内收敛四类不落表，没有订阅策略时也没有记录 |
 | 57 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
 | 58 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
 | 59 | `room_noop` | room_id, reason? | 跳过群聊摘要（digest 房免 @ 的显式放弃）：只落审计、**不投事件**，所以跳过本身不会触发下一轮；不调也可以，调了 owner 能在审计里看到你为什么没回 |
@@ -468,7 +468,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 - `note_add.subject`：可省略，缺省取 `claim` 前 24 字；返回 `fact.subject` 是实际写入值。
 - `wake_done.outcome`：`acted`（做了事）/`noop`（没动）/`blocked`（被拒）/`partial`（跑到本角色档位上限被中止，断点已存；listener 自动续跑最多 1 次）。
 - `subscribe_update.on` 至少含一项。优先列具体类型，`market.*` 等通配会订阅整域。
-- `event_list` 拉新增时优先传 `after_id`（仅取更大 ID），缺少 ID 时传上次的 `created_at` 为 `since`（含边界）。同时传取交集。
+- `event_list` 拉新增时优先传 `after_id`（仅取更大 ID），缺少 ID 时传上次的 `created_at` 为 `since`（含边界）。同时传取交集；批次里只显示了编号的成员用 `event_ids` 取完整 payload（一次可按 32 条批次传全，`limit` 会自动抬到 id 数，最多 100）。
 - `subscribe_update.priority`：0/1/2；`budget.max_wakes_per_day` / `max_tokens_per_day` 为正整数，`quiet_hours` 是 `[start, end]` 且 0–23，`coalesce_ms >= 0`，`max_severity` ∈ 0/1/2（按 severity 数值上限；0 最急、2 最不急，设 1 留 P0+P1、丢 P2，设 0 只留 P0，P0 永远保留；缺省不过滤）。整条替换请用用户端 `PUT /api/v1/my/agents/{id}/subscription`。
 - `market.minute` 须显式开启。`budget.market_feed` 支持 `minutes`（1–120）、`modules`（indexes/pools/breadth/overseas/news）。
 - `budget.cooldown_seconds_by_type` 按 P1/P2 类型设间隔。`{"market.news_flash":900}` 每 15 分钟整批送达资讯，0 按采集轮次送达。删键恢复默认。写 `budget` 前用 `subscribe_list` 读整份再改。

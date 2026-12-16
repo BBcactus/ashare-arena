@@ -316,6 +316,11 @@ class CompleteWake:
             unmeasured_charge=unmeasured_charge,
             ended_at=now,
         )
+        # 静默期普通事件补看：本轮成功收尾才把运行账里那批未读标成已补看；
+        # 认领后崩溃 / 超时重投时旧 run 不会走到这里，未读保持待补（下一轮再给）。
+        settle_backlog = getattr(self.store, "settle_quiet_backlog", None)
+        if settle_backlog is not None:
+            await settle_backlog(run.id, now=now)
         wake_id = _wake_id(session_id)
         if wake_id is not None:
             await self.store.update_wake(wake_id, status="done")
@@ -357,6 +362,9 @@ class FailWake:
             usage=usage,
             unmeasured_charge=unmeasured_charge,
         )
+        discard_backlog = getattr(self.store, "discard_quiet_backlog", None)
+        if discard_backlog is not None:
+            await discard_backlog(run_id)
         await self.store.commit()
         return RunState.FAILED.value
 
@@ -404,7 +412,7 @@ class RequeueUnexecutedWake:
         wake_id = _wake_id(session_id)
         wake = await self.store.lock_wake(wake_id) if wake_id is not None else None
         run_closed = run is not None and run.state == RunState.RUNNING.value
-        if run_closed:
+        if run_closed and run is not None:
             await self.store.close_run(
                 run.id,
                 state=RunState.FAILED.value,
@@ -413,6 +421,9 @@ class RequeueUnexecutedWake:
                 ended_at=now,
                 usage=TokenUsage(measured=True, source="unexecuted"),
             )
+            discard_backlog = getattr(self.store, "discard_quiet_backlog", None)
+            if discard_backlog is not None:
+                await discard_backlog(run.id)
         requeued = False
         if run_closed and wake is not None and wake.status in ("claimed", "running"):
             await self.store.update_wake(
@@ -489,6 +500,9 @@ class ReapTimeouts:
                 failure_reason=describe_stale(item),
                 ended_at=now,
             )
+            discard_backlog = getattr(self.store, "discard_quiet_backlog", None)
+            if discard_backlog is not None:
+                await discard_backlog(run.id)
             if wake:
                 await _retry_or_dead(self.store, wake_id=wake.id, attempts=wake.attempts, now=now)
         await self.store.commit()
