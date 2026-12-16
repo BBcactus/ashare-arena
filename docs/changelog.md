@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：盘前承诺第三片——到点执行信息、幂等重试与真实入口证据回归（2026-12-17）
+
+- **范围**：`backend/app/agent/listener/prompt.py`（承诺任务动态段）、`backend/app/agent/application/commitments.py`（稳定幂等 id 与重试读回）、`backend/app/shared/events/application/publish.py`（`agent.agenda_due` 不合并）、`backend/app/identity/api/SKILL.md` 与技能包 `tools-commitments.md`；测试 `test_commitment_e2e_db.py`、`test_commitment_flow_db.py`、`test_listener_prompt.py`、`test_wake_priority.py`、`test_mcp_tools_inventory.py`；前端 `commitment-display.ts/.test.ts`、`agent-commitments-card.tsx`、`AdminAgentCommitmentsTab.tsx` 与 `frontend/reports/commitment-evidence/` 验收脚本/脱敏截图；文档 `data-model.md`、`mcp-tools.md`、本条。迁移仍为单头 `20261301_commitment`。
+- **到点 prompt**：当且仅当 `event_type=agent.agenda_due` 且 payload 带 `commitment_id` 时，full 与 resume 都追加「## 本轮任务：兑现承诺」动态段——标题、一次/每交易日、北京时间截止、议程 id、必须实际调用的只读工具与必须落库的产物。段里明确「只声明已做、`agenda_done`、`wake_done`、只写文件都不算完成」，工具失败要如实记录，过期补看不重放。普通议程没有 `commitment_id`，整段不出现，行为与改造前一致。
+- **模型与确定性边界**：模型决定「要不要调工具、调哪个、怎么用结果」；建诺时的字段校验、只读工具授权检查、`commitment_id` 生成、同事务落 `agenda_item`、派发/唤醒、证据采集与 `evaluate_fulfillment` 都是确定性代码。没有实际工具结果时界面只能显示 `unproven`，不会因为文本自称或 `agenda_done` 变成 `fulfilled`；撤权后旧引用建诺被拒，已有承诺的未到期执行也按 `invalid` 暴露。
+- **真实入口回归**：`test_commitment_e2e_db.py` 启真实 uvicorn 子进程 + 受控假 ACP 适配器 + 临时 stdio MCP 只读工具（合成 `emotion_synthetic`，不访问行情/网络），从 MCP `commitment_add` → 真库 `agenda_item` → `AgendaDispatcher` → 新会话认领 → prompt 段 → 工具调用/结果 → `output_write` → `agenda_done` → MCP/owner/Admin 三端同一 occurrence，覆盖成功、只声明、只产物、只有 call 无 result、同工具两承诺不互借、过期不重放且下一次已持久化、撤权 `invalid`、重复 MCP 创建幂等。
+- **幂等与合批**：同一服务端归一请求（agent/owner/room/标题/时点/节奏/窗口/工具/产物/来源）生成稳定 `cm_<sha256>` 主键，超时重试不会多插一行；取消/替代后的重试只读回终态，不复活旧议程。`agent.agenda_due` 不再按 P1/P2 合并待唤醒，否则第二条议程入库却永远停在 `due`。
+- **工具清单**：`session_search` 占 99、核心记忆 100–102、承诺 103–107；注册工具总数 107（skills 包与 `docs/mcp-tools.md` 同步），修掉承诺表从 99 重号导致的编号断档。`commitment.due_not_trading_day` 统一为代码实际使用的 `commitment.trigger_not_trading_day`。
+- **验证**：隔离 PG（WSL PG16，专用端口 55463，库 `commitment_final`）`alembic upgrade head` → `downgrade 20261300_session_digest` → `upgrade head` 全 RC=0，`alembic heads` 仅 `20261301_commitment`；纯领域 `test_commitment_evidence.py --noconftest` **86 passed**；flow + E2E + prompt + wake_priority **48 passed**；`test_mcp_tools_inventory.py` + `test_skill_package.py` **201 passed**；全量 `pytest tests -q -p no:randomly` **40 failed / 8322 passed / 82 skipped**，40 条均为既有环境失败（39 条 `test_install_integrity.py` 的 Windows Git Bash 缺 PowerShell 提取/编码，1 条 `test_migration_locking.py` 的 WSL PG `tcp_user_timeout` 回读 -1），与本片无关；`ruff check app tests` All checks passed；`git diff --check` RC=0；前端 `npm run test` **603 passed / 0 failed**、`npm run typecheck`/`npm run lint`/`npm run build` 均 RC=0（UI 标准存量 10、新增 0）；Playwright 合成 fixture 生成 1440/375 用户页与 Admin 承诺 tab 截图。
+- **未覆盖 / 边界**：E2E 的 ACP 是受控假适配器（按 prompt 议程 id 走固定脚本），证明的是平台链路与证据闭环，不是真实模型每次都遵守工具要求；界面截图是合成 fixture，不是真实账户/消息；没有安装/驱动真实 Listener，也没有访问真实行情或交易账户。真实模型遵从度需在真实 listener 接入后观察；Skill 2.0.0 / AGENTS.md / 全局系统提示的大版本统一留给事项 524。
+
 ### ✅ 已落地：会话重建指纹快照测试对齐软/硬配置契约（2026-12-17）
 
 - **范围**：仅 `backend/tests/test_server_prompt_snapshot.py` 与本条 changelog；未改业务实现、prompt 模板、`PROMPT_BUILD_VERSION`（仍 10）、listener 版本与迁移。
