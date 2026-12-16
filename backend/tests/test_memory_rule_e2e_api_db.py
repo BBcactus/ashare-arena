@@ -690,10 +690,32 @@ async def test_core_reminder_and_check_habit_run_automatically_and_are_visible(
             created = await api_client.post(owner_base, json=body, headers=f.owner_headers)
             assert created.status_code == 200, created.text
 
-        # 不调用 /memory/scene：直接进入选股动作 → 自动带出提醒并批量复核
+        # 仅开启检查习惯与核心提醒，不开启任何硬规则（60 日只是示例条件，不是默认规则）
+        async with session_scope() as session:
+            rule_count_before = int(
+                (
+                    await session.execute(
+                        text("SELECT count(*) FROM trade_rule WHERE agent_id = :a"),
+                        {"a": f.gate.agent_id},
+                    )
+                ).scalar_one()
+            )
+        assert rule_count_before == 0
+
+        # 不传 account_id 的通用选股没有 agent/账户上下文：不自动带出场景记忆（未覆盖路径）
         before_scene_audit = await _audit_count(
             "memory.scene_prepare", agent_id=f.gate.agent_id, automatic=True
         )
+        generic = await api_client.post("/api/v1/analysis/screen/query", json=_QUERY)
+        assert generic.status_code == 200, generic.text
+        generic_fact = generic.json()["data"]["fact"]
+        assert "scene_memory" not in generic_fact
+        assert (
+            await _audit_count("memory.scene_prepare", agent_id=f.gate.agent_id, automatic=True)
+            == before_scene_audit
+        )
+
+        # 不调用 /memory/scene：直接进入账户上下文选股 → 第一份候选返回前已自动带出提醒并批量复核
         fact = await _owner_screen(api_client, f, f.account_id)
         scene = fact["scene_memory"]
         assert "开盘不追秒板（核心提醒）" in scene["reminders"]

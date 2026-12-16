@@ -130,31 +130,34 @@ related: [[risk-rules]], [[position-management]]
 
 ### 纪律与习惯（`memory/disciplines/*.md`，2026-12-16）
 
-- 四类记录共用主题文件格式：`review_suggestion`（复盘建议）、`core_reminder`（核心提醒）、
-  `check_habit`（检查习惯）、`active_constraint`（有效约束）；正文固定五段（结论 / 来源 / 适用范围 /
-  反例 / 修订记录）+ 机器可读的 ` ```arena-discipline ` JSON 块。文件仍走 `agent_memory_file` 快照与
-  同步，不新增记忆表。
-- 来源与生效：复盘只许提出待验证建议/检查习惯，不能直接建约束（`discipline.review_cannot_constrain`）；
-  owner 在 `/api/v1/my/agents/{id}/disciplines` 确认、修改、撤销，写入带版本号与审计。已撤销留
-  tombstone，旧文件/旧摘要/相似记忆都不能复活（`discipline.withdrawn_locked`）；过期或被替代项在
-  `effective_disciplines` 读取时过滤，不靠归档。
-- 场景必取：`POST /api/v1/agents/{id}/memory/scene`（工具 `memory_scene`）直接读有效项并分组；
-  带 `codes` 时对 `check_habit` 一次批量执行检查，与选股/买入规则共用同一评估器与事实快照。
-- 硬约束：`active_constraint` 必须引用 `trade_rule.id`；实际拦截由 `require_limit_up_within`
-  在 `place_order`/`replace_order` 的 BUY 闸门执行（SELL 不经过）：近 N 个已结束交易日收盘涨停
-  ≥ min_times 次才放行，完整无命中拒 `not_met`、资料不足/上市不足拒 `unverified`，只作用规则
-  `account_ids` 里本 agent 已绑定的账户。检查习惯的结果只作提示并记录，不阻断买入。
-- 保留命名空间：`memory/disciplines/*.md` 只由纪律用例经 owner/复盘入口写入；普通
-  `/memory/files` 写/删与 listener 本地扫描/删除传播都不能改写或撤销这些文件（`memory.reserved_path`），
-  listener 同步始终以服务端权威版本（含 withdrawn 墓碑）覆盖本地，避免旧笔记复活已撤销项。
-- agent 工具：`discipline_list`、`discipline_propose`、`memory_scene`；`review` 场景唤醒时先用
-  `memory_scene(scene=review)` 取有效项，再用 `discipline_propose` 落待验证结论与证据。
+- 四类记录：`review_suggestion`（复盘建议）、`core_reminder`（核心提醒）、`check_habit`（检查习惯）、
+  `active_constraint`（有效约束）；正文五段（结论/来源/适用范围/反例/修订记录）+ ` ```arena-discipline `
+  JSON 块，仍走 `agent_memory_file` 快照与同步，不新增记忆表。
+- 来源：复盘只能提建议/检查习惯（`discipline.review_cannot_constrain`）；owner 在
+  `/api/v1/my/agents/{id}/disciplines` 确认、修改、撤销（版本 +1、审计）；已撤销留 tombstone 不能复活
+  （`discipline.withdrawn_locked`），过期/被替代项读取时过滤。
+- 场景必取：`POST /api/v1/agents/{id}/memory/scene`（工具 `memory_scene`）读有效项并分组，带 `codes`
+  时批量跑 `check_habit`，与选股/买入共用同一评估器与事实。自动触发：账户上下文选股
+  （`/my/agents/{id}/screen/query|explain`、`/analysis/screen/account/query|explain`、MCP
+  `screen_query/screen_explain(account_id=...)`）返回候选前附 `fact.scene_memory` 并写
+  `memory.scene_prepare`（`automatic=true`）；模拟买入/改单在 BUY 闸门执行单票检查，返回
+  `fact.preparation` 并写 `memory.prepare_check`（`automatic=true, trigger="buy"`）。提醒与习惯只提示
+  不拦单；不传 `account_id` 的通用 `POST /analysis/screen/query` 无 agent 上下文，不自动带出。
+- 硬约束：`active_constraint` 引用 `trade_rule.id`；`require_limit_up_within` 在 `place_order`/
+  `replace_order` 的 BUY 闸门执行（SELL 不经过）：近 N 个已结束交易日收盘涨停 ≥ min_times 才放行，
+  完整无命中拒 `not_met`、资料不足拒 `unverified`，只作用 `account_ids` 中已绑定账户。`complete_no_hit`
+  需逐日可信全量凭据：`task_run(task_name='pools', status='ok')` 记该日 `written.zt>0`、无 `zt` 失败且
+  完成 ≥15:05、库内行数 ≥ 写入数；否则保守 `unknown`（正证据仍 `hit`）。
+- 保留命名空间：`memory/disciplines/*.md` 只由纪律用例写；普通 `/memory/files` 与 listener 扫描/删除
+  传播不得改写（`memory.reserved_path`），同步以服务端权威版本（含墓碑）覆盖本地。
+- 工具：`discipline_list`、`discipline_propose`、`memory_scene`；`review` 唤醒先用 `memory_scene(scene=review)`
+  取有效项，再用 `discipline_propose` 落待验证结论与证据。
 
 ### agent_memory_file（文件快照）—— “我那几份文件上次长什么样”
 
 - 一句话：workdir 里每份记忆文件的最近一次上传全文，`(agent_id, path)` 一行，`version` 是乐观锁。
 - 真实列：`id` / `agent_id` / `path`(text，`AGENTS.md`、`SOUL.md`、`MEMORY.md` 或 `memory/**/*.md`) / `content`(text) / `sha256`(char 64) / `version`(int，默认 1) / `size`(int，UTF-8 字节) / `updated_at`。
-- 谁写：只有 listener 轮末上传（`POST /api/v1/agents/{id}/memory/files`），带 `base_version`；内容没变 `changed=false` 且版本不动。
+- 谁写：只有 listener 轮末上传（`POST /api/v1/agents/{id}/memory/files`），带 `base_version`；内容没变 `changed=false` 且版本不动。`memory/disciplines/*.md` 是保留命名空间，普通写/删拒绝，只能走上述纪律用例。
 - 谁读：listener 唤醒时 `GET` 同一路径决定要不要下发。Owner 在“记忆”tab 通过只读清单 `GET /my/agents/{id}/memory/files` 查看元数据，打开单文件时再请求 `GET /my/agents/{id}/memory/file?path=...` 预览 Markdown/原文和复制全文。预览明确标记为服务端快照，不能代表本机未上传的改动。
 - 怎么串起来：`GET /my/agents/{id}/memory/graph`（管理后台 `/admin/agents/{id}/memory/graph` 同构）把 `memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 在服务端解析成 `nodes` + `edges` + `tags` 聚合，**只带元数据不带正文**；悬空引用与自引用不建边，`backlinks` 由入边反推，标签按 casefold 聚合。前端记忆页（图谱 / 标签墙 / 列表 / 详情四个 tab）只做展示与筛选，不重复解析 markdown。
 - 限额：单文件 ≤256KB、单 agent 总量 ≤2MB，超了 422（`code=memory.too_large`）并提示拆分；路径不在白名单同样 422（`code=memory.invalid_path`）。

@@ -568,7 +568,11 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 **结论：当前不支持“近 60 日曾涨停”的独立筛选和买入前硬拦截。** 设计稿只能把它标为待扩展，
 （2026-12-16 更新：本分支已补上评估器、筛选字段 `limit_up_seal_60d` 与买入前规则
 `require_limit_up_within`（正向必要条件：窗口内有足够收盘涨停才放行），默认不启用；
-`account_ids` 必填非空且只作用当前 agent 已绑定账户；账户上下文筛选在排序分页前自动套用。）
+`account_ids` 必填非空且只作用当前 agent 已绑定账户；账户上下文筛选在排序分页前自动套用。
+完整无命中要求逐日可信覆盖凭据：复用 `task_run(task_name='pools', status='ok')` 的全量写入记录
+（`written.zt>0`、无 `zt` 失败、完成时间 ≥ 15:05、库内行数 ≥ 写入数），缺凭据/部分失败/只有他票记录
+均保守判 `unknown`，正证据仍 `hit`；不新增采集或回填。账户上下文选股与 BUY 闸门自动执行场景提醒与
+检查习惯并写 `automatic=true` 审计；不传 `account_id` 的通用选股无 agent 上下文，不在覆盖范围。）
 不能写成“已有能力”。
 
 ### 7.5 提案：一个定义，两个入口【提案】

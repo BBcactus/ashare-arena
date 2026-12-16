@@ -349,7 +349,12 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                         ) : null}
                         {latest ? (
                           <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">
-                            最近复核 {formatRecordTime(latest.checked_at)} ·{" "}
+                            最近复核{latest.automatic || latest.trigger === "automatic"
+                              ? "（自动）"
+                              : latest.trigger === "manual"
+                                ? "（手动）"
+                                : ""}{" "}
+                            {formatRecordTime(latest.checked_at)} ·{" "}
                             {SCENE_LABEL[latest.scene ?? ""] ?? latest.scene} {latest.code} ·{" "}
                             {STATUS_LABEL[latest.status ?? ""] ?? latest.status}
                             {latest.gap ? `（${latest.gap}）` : ""}

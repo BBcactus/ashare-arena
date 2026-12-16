@@ -119,6 +119,11 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
                     <TableCell label="最近复核">
                       {latest ? (
                         <span className="text-[11px] tabular-nums text-muted-foreground">
+                          {latest.automatic || latest.trigger === "automatic"
+                            ? "自动 · "
+                            : latest.trigger === "manual"
+                              ? "手动 · "
+                              : ""}
                           {formatRecordTime(latest.checked_at)} · {latest.code} ·{" "}
                           {STATUS_LABEL[latest.status ?? ""] ?? latest.status}
                           {latest.gap ? `（${latest.gap}）` : ""}

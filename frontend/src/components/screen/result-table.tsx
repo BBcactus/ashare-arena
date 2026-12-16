@@ -122,10 +122,10 @@ export function ScreenResultView({
       ? `命中 ${fact.matched_count} / 全市场 ${fact.universe_count}`
       : null;
   const constraintParts: string[] = [];
-  const accountContext = fact.account_context;
-  if (accountContext) {
+  const factAccountContext = fact.account_context;
+  if (factAccountContext) {
     const accountLabel =
-      accountContext.account_name?.trim() || accountContext.account_id.slice(0, 8);
+      factAccountContext.account_name?.trim() || factAccountContext.account_id.slice(0, 8);
     constraintParts.push(`适用账户 ${accountLabel}`);
     constraintParts.push(
       appliedConstraints > 0 ? `已套用 ${appliedConstraints} 条账户规则` : "未套用账户规则",

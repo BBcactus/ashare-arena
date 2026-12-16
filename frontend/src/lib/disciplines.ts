@@ -26,6 +26,8 @@ export interface DisciplineRecentCheck {
   reason: string | null;
   gap: string | null;
   hit_dates: string[];
+  automatic?: boolean;
+  trigger?: string | null;
 }
 
 export interface DisciplineItem {
