@@ -290,7 +290,7 @@ async def my_subscription_events(
         )
         receipts = await SqlEventStore(session).event_receipts_for(agent_id, [r[0].id for r in rows[:limit]])
     items = []
-    for event, wake, reason, batch_size in rows[:limit]:
+    for event, wake, reason, batch_size, digest_delivered_at in rows[:limit]:
         title, summary = render_event(event.type, event.payload)
         items.append({
             "event_id": event.id, "title": title, "summary": summary,
@@ -298,6 +298,8 @@ async def my_subscription_events(
             "wake_id": wake.id if wake else None, "wake_status": wake.status if wake else None,
             "queued_at": wake.created_at if wake else None, "claimed_at": wake.claimed_at if wake else None,
             "skip_reason": reason,
+            # 静默期（quiet_hours）跳过的事件上次补看时间：NULL=还没补看（或非静默跳过）。
+            "backlog_delivered_at": digest_delivered_at,
             "event_receipt": receipts.get(event.id),
             "news_batch_size": batch_size, "run_after": wake.run_after if wake else None,
         })

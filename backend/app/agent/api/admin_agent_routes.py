@@ -20,6 +20,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import and_, func, select
+from sqlalchemy.orm import undefer
 
 from app.agent.application.admin_agent_ops import (
     CapabilitiesChange,
@@ -901,6 +902,7 @@ async def admin_agent_runs(
             (
                 await session.execute(
                     select(RunRecord)
+                    .options(undefer(RunRecord.quiet_backlog))
                     .where(RunRecord.agent_id == agent_id)
                     .order_by(RunRecord.started_at.desc(), RunRecord.id.desc())
                     .offset((page - 1) * page_size)
@@ -960,6 +962,8 @@ async def admin_agent_runs(
             "token_billed": int(r.token_billed),
             "usage_source": r.usage_source or "",
             "room_id": r.room_id,
+            # 静默期未读普通事件补看账：这一轮附带了哪些 event_id、何时标记已读。
+            "quiet_backlog": r.quiet_backlog,
             "started_at": _iso(r.started_at),
             "ended_at": _iso(r.ended_at),
             "last_heartbeat_at": _iso(r.last_heartbeat_at),

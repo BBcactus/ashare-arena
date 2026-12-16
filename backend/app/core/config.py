@@ -331,6 +331,10 @@ class Settings(BaseSettings):
     # 其余只给计数——正文让 agent 用 `news_get` 按编号拉，别把 100+ 条塞进 prompt。
     # 0 = 只给「静默期累计 N 条」的计数，不列具体条目。
     quiet_news_digest_max_items: int = 10
+    # 静默期**普通事件**补看（owner 2026-12-16）：静默窗口外第一次正常唤醒附
+    # 「静默期未读 N 条 + 前 M 条明细」。静默里跳过的涨停 / 规则 / 风控通知原先只有一句
+    # 「新增 N 条」，agent 不知道哪些是静默积压、该按什么范围取。0 = 关闭补看（不加该段）。
+    quiet_backlog_max_items: int = 10
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
     # 集合竞价**过程**多帧采集（auction_frame，S3）：09:15–09:25 按 20 秒节律抓全市场

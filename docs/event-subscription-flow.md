@@ -173,7 +173,7 @@ flowchart LR
 - **不占当日额度**：累计时跳过发布侧的当日唤醒笔数与 token 闸（这两道闸按自然日计，今天耗尽的额度不能吞掉明早才投的资讯）；认领侧 token 硬闸仍然生效。
 - **跨窗口合并**：静默开始前那个窗口建的资讯批（`run_after` 早于静默结束）只要还没被认领，静默期资讯直接并进去，不再新开一条——否则窗口结束要投两次。
 
-非资讯事件（行情、风控、交易等）静默期行为不变：只落库、不叫醒、不累计。静默结束时刻已在交易时段内时，到期的行情 tick 会并入这条资讯批（见下节），不会另开一条唤醒把资讯顶掉。
+非资讯事件（行情、风控、交易等）静默期仍不单独叫醒、不入队，只落库并写一行 `subscription_skip(reason='quiet_hours')`；窗口外下一次普通唤醒会通过「静默期未读事件补看」把其中非行情、非群聊的普通事件带出来（见下节）。静默结束时刻已在交易时段内时，到期的行情 tick 会并入这条资讯批（见下节），不会另开一条唤醒把资讯顶掉。
 
 ### 静默期资讯摘要
 
@@ -192,6 +192,23 @@ flowchart LR
 摘要段必须写明「静默期累计、历史非实时」：这些是昨晚的新闻，拿它追涨杀跌就是拿旧消息做决策。
 
 查询走部分索引 `ix_subscription_skip_quiet_pending`（`WHERE reason='quiet_hours' AND digest_delivered_at IS NULL`），不随 `subscription_skip` 表增长变慢；认领侧同一 agent 的并发由 advisory lock 串行化，不会重复摘。
+
+### 静默期普通事件补看
+
+**为什么要有这一段**：静默期内除资讯外的普通事件（涨停 / 风控 / 交易通知…）发布时只落库并写 `subscription_skip(reason='quiet_hours')`，此前静默结束后没有任何入口让 agent 看见它们。补看把这些行攒到静默窗口外的**下一次普通唤醒**，随认领回执的顶层字段 `quiet_backlog` 附给 listener（不进 `event_payload`），不凭空新建唤醒。
+
+| 项 | 口径 |
+|---|---|
+| 数据源 | `subscription_skip.reason='quiet_hours'` 且 `digest_delivered_at IS NULL`，join `event`；**排除** `market.news_flash`（走资讯摘要/资讯批）、`market.minute`（旧行情不是实时信号）、`payload.room_id` 非空（群聊不混默认线）、`severity=0`（P0 不补看）、已有 `wake_queue` 行的事件（已重新投递/重放） |
+| 触发时机 | 认领（`POST /wakes/claim`）时，且**当前不在静默窗口内**、本轮是普通唤醒（非 P0、非生命周期、非群聊）；同一 agent 一次认领只附一次，已有 `running` 且带未结算补看账的 run 时不重复附 |
+| 只附一次 / 崩溃恢复 | 认领只把 `event_ids` 写进 `run_record.quiet_backlog`（`claimed_at`）；**成功收尾**（`CompleteWake`）才把这些 `subscription_skip.digest_delivered_at` 置位并补 `settled_at`（保留账供追溯）。失败 / 超时 / 回收重投时清空运行账，未读保持 NULL，下一轮再补看 |
+| 内容 | 时间范围（`as_of` 最小/最大）+ 总条数 + 按 `severity` 升序、`as_of` 正序的前 N 条（event_id / 类型 / 严重度 / as_of / 标题 / 摘要）；`range_start/range_end` 是事实时点范围，`retrieve_since/retrieve_until` 是发布时刻范围 |
+| 展示与扫描上限 | `quiet_backlog_max_items`（默认 10，0 = 关闭补看、不标已读）；一次最多扫描 `MAX_QUIET_BACKLOG_SCAN=500` 条记到本轮账，超出部分 `remaining` 保持未读，下一次唤醒继续补看 |
+| 落地位置 | 回执 item 顶层 `quiet_backlog` → listener `WakeContext.quiet_backlog` → prompt 的「## 静默期未读事件补看（历史，非实时）」段（全量 + 续用两条路都带） |
+| 取明细 | prompt 指明用 `wake_skip_list(since=retrieve_since, until=retrieve_until, limit=100)` 按发布时刻取回跳过明细，按返回项的 `reason` 筛出 `quiet_hours`；需要完整 payload 时再用 `event_list(since/after_id/types)` |
+| 安全边界 | 仅 `quiet_hours` 跳过行（未订阅 / 定向排除 / 级别上限 / 越权收敛不落表），不会把未匹配或越权事件补出来；P0 与 human 不挂补看，紧急行为不变 |
+
+补看只是**历史提示**，不是实时指令：prompt 明确写「静默期间已经发生的历史事件，不是刚发生的实时信号」，旧行情不进补看，避免 agent 拿旧涨停追单或执行过期动作。认领后标记由 `CompleteWake` 完成，`/wakes/claim` 与 `run_record.quiet_backlog` 的运行记录可在管理端 Agent Runs 里查。
 
 
 ### 实时行情开着时，资讯与行情同批

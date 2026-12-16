@@ -19,6 +19,7 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakePolicyRecord,
 )
+from app.shared.events.domain.quiet_backlog import QuietBacklog
 from app.shared.events.domain.quiet_news import QuietNewsDigest
 from app.shared.events.domain.usage import TokenUsage, UsageSummary
 
@@ -152,6 +153,7 @@ class EventStorePort(Protocol):
         since: datetime | None = None,
         until: datetime | None = None,
         after_id: int | None = None,
+        ids: Sequence[int] | None = None,
         viewer_agent_id: UUID | None = None,
         viewer_room_ids: Sequence[int] | None = None,
         limit: int = 100,
@@ -168,6 +170,8 @@ class EventStorePort(Protocol):
 
         `since`（含）与 `after_id`（`id > after_id`）是增量拉取的两个入口：给 `after_id`
         不会因时钟偏差漏事件，给 `since` 不用先知道 id。两个同时给是**交集**。
+        `ids` 是按编号取回（批次里只显示了编号的成员走这条），仍受 `viewer_agent_id`
+        的可见性过滤——不能借这个参数读到别人的事件。
         """
 
     async def list_events_by_ids(self, ids: Sequence[int]) -> list[EventRecord]:
@@ -295,6 +299,42 @@ class EventStorePort(Protocol):
         的 `market.news_flash` 事件；按 `severity` 升序、`as_of` 正序取前 `limit` 条，
         计数与时间范围是**全部**待补行。没有待补行返回 `None`（调用方一个字都不加）。
         """
+
+    async def scan_quiet_backlog(
+        self, agent_id: UUID, *, limit: int, scan_limit: int
+    ) -> QuietBacklog | None:
+        """扫描「静默期跳过、尚未补看」的普通事件，**不写任何状态**。
+
+        只认 `subscription_skip.reason='quiet_hours'` 且 `digest_delivered_at IS NULL`
+        的非资讯、非行情、非群聊、非 P0 事件；按 `severity` 升序、`as_of` 正序取前
+        `limit` 条展示，`pending_event_ids` 最多带 `scan_limit` 条（其余保持未读）。
+        若同一 agent 已有一轮 `running` 的 run 带着未结算的补看账，返回 `None`
+        （同一批未读不能同时挂到两轮上重复投递）。没有待补行返回 `None`。
+        """
+
+    async def claim_quiet_backlog_for_run(
+        self,
+        run_id: int,
+        *,
+        agent_id: UUID,
+        event_ids: Sequence[int],
+        now: datetime,
+    ) -> None:
+        """把本次补看的 event_id 清单记到 `run_record.quiet_backlog`（认领事务内）。
+
+        只是「给过模型哪些未读」的运行账，**不改** `subscription_skip`；收尾成功才结算。
+        """
+
+    async def settle_quiet_backlog(self, run_id: int, *, now: datetime) -> int:
+        """本轮成功收尾时按运行账把对应 `subscription_skip.digest_delivered_at` 置位。
+
+        只处理 `run_record.state='ok'`；同一 run 重复调用幂等（按运行账里的
+        `settled_at` 跳过）。返回本次真正标记的行数。运行账保留（附 `settled_at`
+        供事后追溯），失败/超时由 `discard_quiet_backlog` 清掉。
+        """
+
+    async def discard_quiet_backlog(self, run_id: int) -> None:
+        """本轮失败 / 超时 / 未执行：清掉取消失效 run 的补看账，未读保持待补。"""
 
     async def sum_tokens_since(self, agent_id: UUID, since: datetime) -> int:
         """`since` 之后这个 agent 计入预算的 token 总数（`run_record.token_billed` 求和）。

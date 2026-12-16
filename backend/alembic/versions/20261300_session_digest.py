@@ -11,8 +11,8 @@
 
 两表都能空表创建、无回填；降级直接删表（摘要是可重建的派生材料）。
 
-Revision ID: 20261299_session_digest
-Revises: 20261298_session_policy
+Revision ID: 20261300_session_digest
+Revises: 20261299_quiet_backlog
 """
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "20261299_session_digest"
-down_revision = "20261298_session_policy"
+revision = "20261300_session_digest"
+down_revision = "20261299_quiet_backlog"
 branch_labels = None
 depends_on = None
 

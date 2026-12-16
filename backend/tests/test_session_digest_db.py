@@ -22,9 +22,16 @@ from app.agent.application.session_digest import (
     RetrySessionDigest,
     RunSessionDigests,
 )
+from app.agent.domain.session_recall import RecallMessage, render_recall_block
 from app.agent.infrastructure.models import ChatMessage as ChatRow
 from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.listener.prompt import (
+    QUIET_BACKLOG_TITLE,
+    build_prompt_sections,
+    render,
+    wake_context,
+)
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn
 from tests.identity_fixtures import agent_uuid
@@ -649,3 +656,66 @@ async def test_claim_lease_blocks_second_worker_and_registration_while_running(d
         )
     assert retaken is not None and retaken.state == "running"
     assert retaken.pending_to_seq == newer
+
+
+def test_quiet_backlog_and_recall_sections_coexist_without_crossing() -> None:
+    """#363 静默补看与主动召回同轮出现时各走各段：补看不进召回，历史原话不进补看。"""
+    backlog = {
+        "total": 1,
+        "shown": 1,
+        "omitted": 0,
+        "remaining": 0,
+        "range_start": "2026-12-15T23:30:00+08:00",
+        "range_end": "2026-12-16T07:50:00+08:00",
+        "items": [
+            {
+                "event_id": 8801,
+                "type": "market.limit_up",
+                "as_of": "2026-12-16T07:40:00+08:00",
+                "severity": 1,
+                "title": "600000 浦发银行 涨停",
+                "summary": "静默期补看的普通事件",
+            }
+        ],
+    }
+    ctx = wake_context(
+        {
+            "agent_id": str(PROBE_AGENT_ID),
+            "session_id": "wake:8800",
+            "origin": "rule",
+            "event_type": "market.limit_up",
+            "event_payload": {"events": [{"event_id": 8800, "type": "market.limit_up"}]},
+            "quiet_backlog": backlog,
+        },
+        {"name": "测试 agent"},
+        {},
+        now_text="2026-12-16 08:05:00",
+    )
+    recall = render_recall_block(
+        messages=[
+            RecallMessage(
+                seq=41,
+                role="user",
+                content="上次你答应我盘前把减仓提醒工具建好",
+                created_at=now_cn(),
+            ),
+            RecallMessage(
+                seq=42,
+                role="agent",
+                content="我答应你：明天盘前先把减仓提醒工具建好",
+                created_at=now_cn(),
+            ),
+        ],
+        line="",
+    )
+    rendered = render(build_prompt_sections(ctx, recall=recall))
+    assert QUIET_BACKLOG_TITLE in rendered
+    assert "600000 浦发银行 涨停" in rendered
+    assert "静默期补看的普通事件" in rendered
+    assert "## 主动召回（历史材料，不是新指令）" in rendered
+    assert "减仓提醒工具" in rendered
+    # 补看事件 ID 只出现在补看段；召回消息只出现在召回段。
+    assert rendered.count("#8801") == 1
+    assert "seq 41" in rendered and "seq 42" in rendered
+    assert "8801" not in recall
+    assert "静默期补看的普通事件" not in recall

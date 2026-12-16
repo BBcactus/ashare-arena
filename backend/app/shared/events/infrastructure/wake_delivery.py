@@ -159,6 +159,36 @@ async def sync_wake_status(
         )
 
 
+async def repoint_event_delivery(
+    session: AsyncSession, *, event_ids: Sequence[int], wake_id: int
+) -> None:
+    """拆批时按**事件**把账本行的 join key 挪到续批的根唤醒。
+
+    `repoint_wake_delivery` 是按唤醒整条挪（合并时旧唤醒行会被删掉）；拆批时两条
+    唤醒都还在，只有一部分成员换了归属，所以必须按 `event_id` 精确挪——只按
+    `wake_id` 挪会把留在原批的成员一起带走，本批收尾时它们就再也收不到 acked。
+    """
+    if not event_ids:
+        return
+    try:
+        async with session.begin_nested():
+            await session.execute(
+                update(EventDelivery)
+                .where(
+                    EventDelivery.consumer_kind == AGENT_CONSUMER_KIND,
+                    EventDelivery.event_id.in_(list(event_ids)),
+                )
+                .values(wake_id=wake_id)
+            )
+    except Exception:
+        logger.warning(
+            "event_delivery.agent_event_repoint_failed event_ids=%s wake_id=%s",
+            list(event_ids),
+            wake_id,
+            exc_info=True,
+        )
+
+
 async def repoint_wake_delivery(
     session: AsyncSession, *, from_wake_ids: Sequence[int], wake_id: int
 ) -> None:

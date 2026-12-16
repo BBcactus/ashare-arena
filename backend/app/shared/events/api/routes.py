@@ -41,6 +41,7 @@ from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
+from app.shared.events.application.quiet_backlog import ClaimQuietBacklog
 from app.shared.events.application.quiet_news_digest import ClaimQuietNewsDigest
 from app.shared.events.application.wake import (
     ClaimWakes,
@@ -353,6 +354,9 @@ async def list_events(
     subject_id: Annotated[str | None, Query()] = None,
     since: Annotated[datetime | None, Query(description="只要该时间（含）之后的事件")] = None,
     after_id: Annotated[int | None, Query(ge=1, description="只要 id 大于该值的事件")] = None,
+    event_ids: Annotated[
+        list[int] | None, Query(description="按事件 id 取回（可多值），仍受可见性过滤")
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
@@ -373,6 +377,7 @@ async def list_events(
             subject_id=subject_id,
             since=since,
             after_id=after_id,
+            ids=event_ids,
             viewer_agent_id=identity.agent.id,
             viewer_room_ids=room_ids,
             limit=limit,
@@ -676,6 +681,26 @@ def run_limits(profile: dict[str, Any] | None, *, cap_seconds: int) -> dict[str,
     }
 
 
+#: 静默补看不跟在生命周期/状态通知轮后面（那些轮不改业务上下文，也不需要看历史积压）。
+_QUIET_BACKLOG_SKIP_EVENT_TYPES = frozenset(
+    {"agent.deleted", "agent.unbound", "agent.status_changed"}
+)
+
+
+def _quiet_backlog_eligible(event: Any) -> bool:
+    """这一轮是否适合顺带展示「静默期未读普通事件」。
+
+    - P0（`severity=0`）不挂：风控/止损/人类指令的紧急语义不能被历史摘要稀释；
+    - 群聊轮（payload 带 `room_id`）不挂：静默补看只走默认会话线，群聊/私聊不混；
+    - 生命周期通知不挂；其余普通唤醒（含资讯批、任务、规则事件）都可由静默摘要随行。
+    """
+    if event is None:
+        return False
+    if int(event.severity) == 0:
+        return False
+    return event.type not in _QUIET_BACKLOG_SKIP_EVENT_TYPES and not event.payload.get("room_id")
+
+
 @router.post("/wakes/claim")
 async def claim_wakes(
     request: Request,
@@ -709,7 +734,13 @@ async def claim_wakes(
         digest_claim = ClaimQuietNewsDigest(
             store, max_items=settings.quiet_news_digest_max_items
         )
+        # 静默期普通事件补看（owner 2026-12-16）：静默窗口外下一次普通唤醒附摘要；
+        # 认领只挂运行账，成功收尾才标已读（见 ClaimQuietBacklog / settle_quiet_backlog）。
+        backlog_claim = ClaimQuietBacklog(
+            store, max_items=settings.quiet_backlog_max_items
+        )
         claimed = await claimer.execute(limit=limit, agent_id=agent_id, commit=False)
+        backlog_agents: set[UUID] = set()
         # 每个 agent 只查一次角色档案（一次认领里常见的是同一个 agent 的多条唤醒）
         profiles: dict[int, dict[str, Any] | None] = {}
         for wake, _run in claimed:
@@ -830,6 +861,15 @@ async def claim_wakes(
             digest = await digest_claim.execute(wake.agent_id, now=now_utc())
             if digest is not None:
                 item["quiet_news_digest"] = digest.to_payload()
+            # 静默期未读普通事件：只附在普通（非 P0、非群聊、非生命周期）唤醒上，
+            # 同一 agent 一次认领只给一次；静默期内 / 已有在途补看时应用层返回 None。
+            if wake.agent_id not in backlog_agents and _quiet_backlog_eligible(event):
+                backlog = await backlog_claim.execute(
+                    wake.agent_id, run_id=run.id, now=now_utc()
+                )
+                if backlog is not None:
+                    item["quiet_backlog"] = backlog.to_payload()
+                    backlog_agents.add(wake.agent_id)
             if request.headers.get("x-arena-prompt-snapshot") == "1":
                 # 行情快照在**这一层**装配：认领路由是这条链路的组合根，它已经握着
                 # session 与 `app.state.marketdata`。`agent/application` 只收算好的
