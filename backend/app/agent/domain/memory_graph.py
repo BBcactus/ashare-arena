@@ -19,6 +19,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from app.agent.domain.memory_files import is_archive_path
 from app.agent.domain.memory_search import (
     MEMORY_STATUS_DEFAULT,
     MEMORY_STATUSES,
@@ -99,11 +100,10 @@ def extract_memory_links(body: str) -> tuple[str, ...]:
 
 
 def _is_preferred(candidate: MemoryDocument, current: MemoryDocument) -> bool:
-    """同 slug 时谁代表这个主题：正本优先于归档副本，再比 updated，最后比 path。"""
-    candidate_archived = "/archive/" in candidate.path
-    current_archived = "/archive/" in current.path
-    if candidate_archived != current_archived:
-        return not candidate_archived
+    """同 slug 时谁代表这个主题：先比 updated（新的优先），再比 path 字典序。
+
+    归档副本在构图前已被 `build_memory_graph` 过滤，这里不用再比「正本优先」。
+    """
     candidate_updated = candidate.updated or ""
     current_updated = current.updated or ""
     if candidate_updated != current_updated:
@@ -114,7 +114,7 @@ def _is_preferred(candidate: MemoryDocument, current: MemoryDocument) -> bool:
 def _dedupe_by_slug(documents: Sequence[MemoryDocument]) -> list[MemoryDocument]:
     """同名主题只留一份（保持原顺序）。
 
-    `slug` 是文件名去扩展名，`memory/x.md` 与 `memory/archive/x.md` 会撞成同一个
+    `slug` 是文件名去扩展名，`memory/x.md` 与更深的 `memory/notes/x.md` 会撞成同一个
     slug；图谱拿 slug 当节点 id，重复节点会让前端图的节点数组比数据条数少一条，
     ECharts 布局时对 `undefined` 写 `dataIndex` 直接抛 TypeError，整页白屏。
     """
@@ -136,10 +136,18 @@ def _dedupe_by_slug(documents: Sequence[MemoryDocument]) -> list[MemoryDocument]
 def build_memory_graph(
     documents: Sequence[MemoryDocument], *, status: str | None = None
 ) -> MemoryGraph:
-    """把主题记忆组成图谱；`status` 过滤只影响节点集合，两端都在集合内的边才保留。"""
+    """把主题记忆组成图谱；`status` 过滤只影响节点集合，两端都在集合内的边才保留。
+
+    归档备份命名空间（`memory/archive/**`）不进图谱：它是平台模板被改过时的留档副本，
+    不是现行结论；`status: archived` 的主题（正本仍在 `memory/` 下）照常参与。
+    """
     wanted = _parse_graph_status(status)
-    selected = [doc for doc in documents if wanted is None or doc.status == wanted]
-    # 同名主题只留一份：`memory/x.md` 与 `memory/archive/x.md` 是同一个 slug。
+    selected = [
+        doc
+        for doc in documents
+        if (wanted is None or doc.status == wanted) and not is_archive_path(doc.path)
+    ]
+    # 同名主题只留一份：`memory/x.md` 与更深层的 `x.md` 是同一个 slug。
     selected = _dedupe_by_slug(selected)
     by_slug = {doc.slug: doc for doc in selected}
     outgoing: dict[str, tuple[str, ...]] = {}

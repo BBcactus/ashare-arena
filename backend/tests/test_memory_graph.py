@@ -398,13 +398,26 @@ def test_same_slug_from_archive_copy_collapses_into_one_node() -> None:
     ]
 
 
-def test_same_slug_prefers_updated_when_both_are_archived() -> None:
-    """都在 archive/ 下时比 updated；updated 相同再按 path 字典序，保证确定性。"""
+def test_archive_namespace_nodes_are_excluded() -> None:
+    """归档备份命名空间（`memory/archive/**`）不进图谱：它是留档副本，不是现行结论。"""
+    live = build_memory_document(
+        "memory/risk-rules.md", "---\nupdated: 2026-12-09\n---\n# 现行\n"
+    )
+    archived = build_memory_document(
+        "memory/archive/AGENTS.md.bak-20261201.md",
+        "---\nupdated: 2026-12-01\n---\n# 旧模板副本\n",
+    )
+    graph = _graph(live, archived)
+    assert [node.path for node in graph.nodes] == ["memory/risk-rules.md"]
+
+
+def test_same_slug_prefers_updated_when_paths_differ() -> None:
+    """同名主题（不同目录）比 updated；updated 相同再按 path 字典序，保证确定性。"""
     older = build_memory_document(
-        "memory/archive/a/risk-rules.md", "---\nupdated: 2026-12-01\n---\n# 旧版本\n"
+        "memory/notes/risk-rules.md", "---\nupdated: 2026-12-01\n---\n# 旧版本\n"
     )
     newer = build_memory_document(
-        "memory/archive/b/risk-rules.md", "---\nupdated: 2026-12-09\n---\n# 新版本\n"
+        "memory/deep/risk-rules.md", "---\nupdated: 2026-12-09\n---\n# 新版本\n"
     )
     graph = _graph(older, newer)
-    assert [node.path for node in graph.nodes] == ["memory/archive/b/risk-rules.md"]
+    assert [node.path for node in graph.nodes] == ["memory/deep/risk-rules.md"]

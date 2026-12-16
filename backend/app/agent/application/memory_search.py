@@ -23,6 +23,7 @@ from app.agent.domain.memory_files import (
     MEMORY_DIR_PREFIX,
     MEMORY_SERVER_SUFFIX,
     MemoryFile,
+    is_archive_path,
 )
 from app.agent.domain.memory_search import (
     MemoryDocument,
@@ -110,12 +111,19 @@ def topic_memory_files(
     source: str = "topic",
     path_prefix: str | None = None,
 ) -> list[MemoryFile]:
-    """主题记忆文件：`memory/` 下的 `.md`，排除 `.server.md`；默认排除会话摘要。"""
+    """主题记忆文件：`memory/` 下的 `.md`，排除 `.server.md` 与会话摘要。
+
+    归档备份命名空间（`memory/archive/**`）默认排除——它是平台模板留档副本，不是现行
+    主题记忆；只有显式给出 `path_prefix="memory/archive/"` 时才回看。
+    """
     picked: list[MemoryFile] = []
+    archive_explicit = bool(path_prefix and path_prefix.startswith("memory/archive/"))
     for file in files:
         if not file.path.startswith(MEMORY_DIR_PREFIX) or not file.path.endswith(".md"):
             continue
         if file.path.endswith(MEMORY_SERVER_SUFFIX):
+            continue
+        if is_archive_path(file.path) and not archive_explicit:
             continue
         session = is_session_path(file.path)
         if source == "topic" and session:

@@ -328,6 +328,23 @@ async def test_first_dispatch_writes_missing_files(tmp_path: Path) -> None:
     assert meta["files"]["MEMORY.md"]["version"] == 2
 
 
+async def test_fresh_workspace_server_agents_wins_over_template(tmp_path: Path) -> None:
+    """listener 2.0：空目录接回同一 Agent 时，服务端已有的 AGENTS.md 不能被新模板抢先覆盖。
+
+    初始化先写平台模板，首次同步必须用服务端版本覆盖它（并且不留下 `.server.md` 冲突副本）。
+    """
+    server_agents = "# 阿武\n\n这是 owner 在另一台机器上改过的协作约定。\n"
+    client = FakeClient([_server_item("AGENTS.md", server_agents, 5)])
+    initialize_workspace_files(tmp_path, "claude", "阿武")
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") != server_agents  # 模板先落
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == server_agents  # 服务端权威
+    assert not (tmp_path / "AGENTS.server.md").exists()
+    # 再重启一次初始化也不能把服务端内容刷回模板
+    initialize_workspace_files(tmp_path, "claude", "阿武")
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == server_agents
+
+
 async def test_higher_version_overwrites_untouched_local(tmp_path: Path) -> None:
     (tmp_path / "MEMORY.md").write_text("旧版", encoding="utf-8")
     old = _server_item("MEMORY.md", "旧版", 2)
@@ -493,6 +510,19 @@ def test_index_plain_text_without_headings(tmp_path: Path) -> None:
     (tmp_path / "MEMORY.md").write_text("没有标题的日记\n第二行\n", encoding="utf-8")
     index = build_memory_index(tmp_path)
     assert "没有标题的日记" in index
+
+
+def test_index_excludes_archive_backup_namespace(tmp_path: Path) -> None:
+    """listener 2.0：`memory/archive/**` 是模板留档副本，不进普通记忆索引。"""
+    (tmp_path / "memory").mkdir()
+    (tmp_path / "memory" / "notes.md").write_text("现行笔记\n", encoding="utf-8")
+    (tmp_path / "memory" / "archive").mkdir()
+    (tmp_path / "memory" / "archive" / "AGENTS.md.bak-20261201.md").write_text(
+        "# 归档副本\n", encoding="utf-8"
+    )
+    index = build_memory_index(tmp_path)
+    assert "memory/notes.md" in index
+    assert "memory/archive" not in index
 
 
 def test_server_copy_path() -> None:

@@ -233,14 +233,22 @@ async def test_scope_only_this_agents_memory_topic_files() -> None:
         }
     )
     fact = await SearchMemoryFiles(repo).execute(AGENT_ID, q="熔断")
-    assert fact["scanned"] == 2  # 只数主题文件：risk-rules + archive/old（旧结论）
+    # 只数主题文件：archive/ 是留档副本，默认 excluded（listener 2.0）
+    assert fact["scanned"] == 1
     assert fact["count"] == 1
     assert [item["path"] for item in fact["items"]] == ["memory/risk-rules.md"]
     # 索引只用于兜底描述，自身不出现在命中里
     assert fact["scope"].startswith("memory/")
 
+    # 归档副本默认不出现（即使 status 命中）
     archived = await SearchMemoryFiles(repo).execute(AGENT_ID, q="熔断", status="outdated")
-    assert [item["path"] for item in archived["items"]] == ["memory/archive/old.md"]
+    assert [item["path"] for item in archived["items"]] == []
+
+    # 显式指定归档前缀时才回看
+    explicit = await SearchMemoryFiles(repo).execute(
+        AGENT_ID, q="熔断", source="topic", path_prefix="memory/archive/", status="outdated"
+    )
+    assert [item["path"] for item in explicit["items"]] == ["memory/archive/old.md"]
 
 
 async def test_search_is_read_only() -> None:
