@@ -10,8 +10,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { formatRecordTime } from "@/components/agents/agent-record-sheet";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import type { SessionSearchResult } from "@/lib/user-auth";
+import {
+  RECALL_ROLE_LABEL,
+  recallBody,
+  recallMessageRef,
+} from "@/lib/session-recall-display";
 
-const ROLE_LABEL = { user: "用户", agent: "agent" } as const;
+const ROLE_LABEL = RECALL_ROLE_LABEL;
 
 /**
  * 聊天页的「找原话」抽屉：只在当前这条会话里查（私聊 / 单个房间），
@@ -79,7 +84,7 @@ export function ChatRecallSheet({
                 <Skeleton className="h-24 w-full" />
               ) : search.isError ? (
                 <ErrorState
-                  message={(search.error as Error).message}
+                  message="检索失败，请稍后重试"
                   onRetry={() => void search.refetch()}
                 />
               ) : (search.data?.items.length ?? 0) === 0 ? (
@@ -94,18 +99,19 @@ export function ChatRecallSheet({
                           {formatRecordTime(hit.created_at)}
                         </span>
                       </div>
-                      <p className="text-sm">{hit.snippet}</p>
+                      <p className="text-sm">
+                        {recallBody(hit.snippet, hit.recalled)}
+                      </p>
                       <div className="flex items-center gap-2 text-xs text-muted-foreground">
                         {hit.recalled ? <Badge variant="destructive">已撤回</Badge> : null}
-                        <span className="tabular-nums">#{hit.message_id}</span>
+                        <span className="tabular-nums">{recallMessageRef(hit.message_id)}</span>
                       </div>
                       {(hit.context ?? []).length > 0 ? (
                         <div className="space-y-1 border-l-2 pl-2 text-xs text-muted-foreground">
                           {(hit.context ?? []).map((item) => (
                             <p key={item.message_id}>
                               <span className="tabular-nums">{ROLE_LABEL[item.role]}</span>{" "}
-                              {item.snippet}
-                              {item.recalled ? "（已撤回）" : ""}
+                              {recallBody(item.snippet, item.recalled)}
                             </p>
                           ))}
                         </div>

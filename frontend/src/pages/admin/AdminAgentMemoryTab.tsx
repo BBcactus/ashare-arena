@@ -20,6 +20,7 @@ import {
 import { PLAN_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { adminMemoryGraphClient } from "@/lib/memory-graph-client";
 import { formatRatioPct } from "@/lib/format";
+import { recallLineLabel } from "@/lib/session-recall-display";
 
 type Selection = { kind: "desk" } | { kind: "note"; item: AdminAgentMemory["notes"][number] }
   | { kind: "agenda"; item: AdminAgentMemory["agenda"][number] }
@@ -95,8 +96,7 @@ function SessionDigestHealthCard({ agentId }: { agentId: AgentId }) {
               <div key={`${line.line}:${line.room_id ?? ""}`} className="space-y-1 py-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="min-w-0 flex-1 truncate text-sm">
-                    {line.line || "私聊主线"}
-                    {line.room_id != null ? ` · #${line.room_id}` : ""}
+                    {recallLineLabel(line.line)}
                   </span>
                   <div className="flex shrink-0 items-center gap-2">
                     <Badge variant={line.state === "failed" ? "destructive" : "outline"}>
@@ -115,8 +115,8 @@ function SessionDigestHealthCard({ agentId }: { agentId: AgentId }) {
                   </div>
                 </div>
                 <p className="text-xs text-muted-foreground tabular-nums">
-                  seq {line.last_seq}
-                  {line.pending_to_seq != null ? ` → ${line.pending_to_seq}` : ""}
+                  已摘要到消息 {line.last_seq}
+                  {line.pending_to_seq != null ? ` · 待处理到 ${line.pending_to_seq}` : ""}
                   {` · 失败 ${line.failure_count} · 空区间 ${line.skipped_count} · 被替代 ${line.superseded_count}`}
                   {line.next_attempt_at ? ` · 下次 ${formatRecordTime(line.next_attempt_at)}` : ""}
                 </p>

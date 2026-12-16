@@ -548,6 +548,7 @@ export interface SessionSearchContext {
   created_at: string;
   snippet: string;
   recalled: boolean;
+  redacted?: boolean;
 }
 
 export interface SessionSearchHit {
@@ -559,6 +560,7 @@ export interface SessionSearchHit {
   conversation_id: string | null;
   room_id: number | null;
   recalled: boolean;
+  redacted?: boolean;
   context_count: number;
   context?: SessionSearchContext[];
 }

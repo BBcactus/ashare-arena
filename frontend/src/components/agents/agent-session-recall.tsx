@@ -21,17 +21,15 @@ import {
   useAgentSessionSearch,
 } from "@/lib/user-queries";
 import type { SessionSearchHit } from "@/lib/user-auth";
+import {
+  DIGEST_STATUS_LABEL,
+  RECALL_ROLE_LABEL,
+  recallBody,
+  recallLineLabel,
+} from "@/lib/session-recall-display";
 
-const ROLE_LABEL: Record<SessionSearchHit["role"], string> = {
-  user: "用户",
-  agent: "agent",
-};
-
-const DIGEST_STATUS_LABEL: Record<string, string> = {
-  active: "现行",
-  superseded: "已被替代",
-  outdated: "迟到",
-};
+const ROLE_LABEL = RECALL_ROLE_LABEL;
+const lineLabel = recallLineLabel;
 
 const DIGEST_STATE_LABEL: Record<string, string> = {
   idle: "已跟上",
@@ -123,7 +121,7 @@ function SessionSearchCard({ agentId }: { agentId: AgentId }) {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline justify-between gap-3">
                     <p className="min-w-0 flex-1 truncate text-sm">
-                      {hit.snippet}
+                      {recallBody(hit.snippet, hit.recalled)}
                     </p>
                     <span className="shrink-0 text-xs text-muted-foreground">
                       {formatRecordTime(hit.created_at)}
@@ -134,9 +132,9 @@ function SessionSearchCard({ agentId }: { agentId: AgentId }) {
                     {hit.recalled ? (
                       <Badge variant="destructive">已撤回</Badge>
                     ) : null}
-                    <span className="tabular-nums">#{hit.message_id}</span>
+                    <span className="tabular-nums">消息 #{hit.message_id}</span>
                     {hit.context_count > 0 ? (
-                      <span>上下文 {hit.context_count} 条</span>
+                      <span>邻近 {hit.context_count} 条</span>
                     ) : null}
                   </div>
                 </div>
@@ -156,7 +154,7 @@ function SessionSearchCard({ agentId }: { agentId: AgentId }) {
         badges={
           selected ? (
             <>
-              <Badge variant="outline">#{selected.message_id}</Badge>
+              <Badge variant="outline">消息 #{selected.message_id}</Badge>
               {selected.recalled ? (
                 <Badge variant="destructive">已撤回</Badge>
               ) : null}
@@ -167,7 +165,9 @@ function SessionSearchCard({ agentId }: { agentId: AgentId }) {
         {selected ? (
           <div className="space-y-4">
             <RecordSection title="命中片段">
-              <p className="whitespace-pre-wrap text-sm">{selected.snippet}</p>
+              <p className="whitespace-pre-wrap text-sm">
+                {recallBody(selected.snippet, selected.recalled)}
+              </p>
             </RecordSection>
             <RecordSection title="邻近上下文">
               {(selected.context ?? []).length === 0 ? (
@@ -177,9 +177,9 @@ function SessionSearchCard({ agentId }: { agentId: AgentId }) {
                   {(selected.context ?? []).map((item) => (
                     <p key={item.message_id} className="text-sm">
                       <span className="mr-2 text-xs text-muted-foreground">
-                        {ROLE_LABEL[item.role]} #{item.message_id}
+                        {ROLE_LABEL[item.role]} 消息 #{item.message_id}
                       </span>
-                      {item.snippet}
+                      {recallBody(item.snippet, item.recalled)}
                       {item.recalled ? (
                         <Badge variant="destructive" className="ml-2">
                           已撤回
@@ -191,8 +191,8 @@ function SessionSearchCard({ agentId }: { agentId: AgentId }) {
               )}
             </RecordSection>
             <RecordSection title="来源">
-              <RecordField label="会话线">
-                {selected.line || "私聊主线"}
+              <RecordField label="会话">
+                {lineLabel(selected.line)}
               </RecordField>
               {selected.room_id != null ? (
                 <RecordField label="房间">#{selected.room_id}</RecordField>
@@ -237,8 +237,7 @@ function SessionDigestCard({ agentId }: { agentId: AgentId }) {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline justify-between gap-3">
                     <p className="min-w-0 flex-1 truncate text-sm">
-                      {item.line ? `${item.line}` : "私聊主线"} · seq{" "}
-                      {item.start_seq}–{item.end_seq}
+                      {lineLabel(item.line)} · 消息 {item.start_seq}–{item.end_seq}
                     </p>
                     <span className="shrink-0 text-xs text-muted-foreground">
                       {formatRecordTime(item.created_at)}
@@ -270,8 +269,8 @@ function SessionDigestCard({ agentId }: { agentId: AgentId }) {
                 key={`${line.line}:${line.room_id ?? ""}`}
                 className="tabular-nums"
               >
-                {line.line || "私聊主线"} ·{" "}
-                {DIGEST_STATE_LABEL[line.state] ?? line.state} · seq{" "}
+                {lineLabel(line.line)} ·{" "}
+                {DIGEST_STATE_LABEL[line.state] ?? line.state} · 已摘要到消息{" "}
                 {line.last_seq}
                 {line.failure_count > 0 ? ` · 失败 ${line.failure_count}` : ""}
                 {line.skipped_count > 0
@@ -293,7 +292,7 @@ function SessionDigestCard({ agentId }: { agentId: AgentId }) {
         badges={
           preview.data?.digest ? (
             <Badge variant="outline">
-              seq {preview.data.digest.start_seq}–{preview.data.digest.end_seq}
+              消息 {preview.data.digest.start_seq}–{preview.data.digest.end_seq}
             </Badge>
           ) : null
         }
@@ -314,7 +313,7 @@ function SessionDigestCard({ agentId }: { agentId: AgentId }) {
                   {preview.data.digest.path}
                 </RecordField>
                 <RecordField label="区间">
-                  seq {preview.data.digest.start_seq}–
+                  消息 {preview.data.digest.start_seq}–
                   {preview.data.digest.end_seq}
                 </RecordField>
                 <RecordField label="状态">
