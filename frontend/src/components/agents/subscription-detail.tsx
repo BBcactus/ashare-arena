@@ -58,7 +58,15 @@ function DeliveryRow({ item }: { item: SubscriptionDelivery }) {
         {item.news_batch_size > 0 && <p>同批事件 {item.news_batch_size} 条{item.wake_status === "queued" && item.run_after && ` · 最早投递 ${timestamp(item.run_after)}`}</p>}
         {item.event_receipt && <p>本条结果 · {labelOf(OUTCOME, item.event_receipt.outcome)} {item.event_receipt.summary}</p>}
         {item.claimed_at && <p>认领 {timestamp(item.claimed_at)}</p>}
-        {item.skip_reason && <p>发布时未单独唤醒 · {gateReasonLabel(item.skip_reason)}</p>}
+        {item.skip_reason && item.skip_reason === "quiet_hours" ? (
+          <p>
+            静默期未读 · {item.backlog_delivered_at
+              ? `已在 ${timestamp(item.backlog_delivered_at)} 随唤醒补看`
+              : "待静默结束后的下一次普通唤醒补看"}
+          </p>
+        ) : (
+          item.skip_reason && <p>发布时未单独唤醒 · {gateReasonLabel(item.skip_reason)}</p>
+        )}
         <JsonBlock value={item.payload} />
       </div>
     </details>

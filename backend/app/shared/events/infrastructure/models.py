@@ -241,6 +241,12 @@ class RunRecord(Base):
     )  # running/ok/failed/timeout
     prompt_claim: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
     prompt_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
+    #: 本轮认领时附带的「静默期未读」事件 id 清单（owner 2026-12-16）。
+    #: 认领时写（`claim_quiet_backlog_for_run`），**收尾成功才**按它给
+    #: `subscription_skip` 落已读标记，并补 `settled_at` 保留为「这一轮到底给了模型
+    #: 哪些未读条目」的账（管理端运行记录可查）；失败 / 超时 / 回收重投时清空，未读保持
+    #: 待补，下一轮还能再看到同一批，不会「一 claim 就永久吃掉未读」。
+    quiet_backlog: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
     outcome: Mapped[str | None] = mapped_column(TEXT)  # acted/noop/blocked/partial
     #: 失败原因（`FailWake(reason=...)` / 超时代关的判据）。只在 failed/timeout 上有值；
     #: 空串转 NULL——「没给原因」与「原因为空」不该在事后查询里长得一样。

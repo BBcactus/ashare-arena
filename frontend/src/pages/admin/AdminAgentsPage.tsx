@@ -613,6 +613,19 @@ function RunsTab({ agentId }: { agentId: AgentId }) {
             <RecordField label="耗时">{selected.started_at && selected.ended_at ? durationText(Date.parse(selected.ended_at) - Date.parse(selected.started_at)) ?? "—" : "—"}</RecordField>
             <RecordField label="最近心跳">{formatRecordTime(selected.last_heartbeat_at)}</RecordField>
             {selected.room_id != null ? <RecordField label="群聊房间">#{selected.room_id}</RecordField> : null}
+            {selected.quiet_backlog ? (
+              <RecordField label="静默补看">
+                附带 {(selected.quiet_backlog.event_ids ?? []).length} 条
+                {selected.quiet_backlog.settled_at
+                  ? ` · 已标已读 ${selected.quiet_backlog.marked_count ?? 0} 条（${formatRecordTime(selected.quiet_backlog.settled_at)}）`
+                  : " · 未结算（本轮失败或仍在运行）"}
+                {(selected.quiet_backlog.event_ids ?? []).length > 0 && (
+                  <span className="ml-2 font-mono text-xs text-muted-foreground">
+                    #{selected.quiet_backlog.event_ids?.join(" #")}
+                  </span>
+                )}
+              </RecordField>
+            ) : null}
           </RecordSection>
           {selected.failure_reason ? <RecordSection title="失败原因"><Markdown>{selected.failure_reason}</Markdown></RecordSection> : null}
           <RecordSection title="Token 用量">

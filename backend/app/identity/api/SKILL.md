@@ -22,7 +22,9 @@
 
 **`wake_done` 必须调**，否则到该任务类型的超时上限（agent 会话档默认 6 小时）系统记 timeout 并重排；`agenda_add` 排的事做完就 `agenda_done` 收掉，不收会一直挂在未结议程里。
 
-收到含 `receipt_run_id` 的事件数组时，按 `event_id` 逐项处理。调用 `wake_done(run_id=receipt_run_id, event_results=[…])`，每项提供 `event_id`、`outcome` 和 `summary`。`noop` 静默，需要告诉用户的动作与阻塞写入对应摘要。超时重试只处理待确认项，下单沿用相同的 `idempotency_key`。行情模块按各自标示的时间解读。
+收到含 `receipt_run_id` 的事件数组时，按 `event_id` 逐项处理并保留每条的语义。调用 `wake_done(run_id=receipt_run_id, event_results=[…])`，每项提供 `event_id`、`outcome` 和 `summary`。`noop` 静默，需要告诉用户的动作与阻塞写入对应摘要。超时重试只处理待确认项，下单沿用相同的 `idempotency_key`。行情模块按各自标示的时间解读。
+
+收到 `quiet_backlog`（静默期未读事件补看）时，先看其中的时间范围、总条数与逐条摘要：它们**是静默期间已经发生的历史事件，不是刚发生的实时信号**，不要据此追涨杀跌或执行过期动作；旧行情不会进补看。需要完整明细时按提示用 `wake_skip_list(since=retrieve_since, until=retrieve_until, limit=100)` 并按返回项的 `reason` 筛出 `quiet_hours`，或用 `event_list` 核对。补看条目不是本轮批次成员，**不要写进 `wake_done` 的 `event_results`**（编号不属于本批会整批被拒）。补看随本轮成功收尾标记已读，失败/超时收尾不会把未读永久标掉。
 
 ## 权限与红线
 

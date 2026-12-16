@@ -711,6 +711,13 @@ export interface AdminAgentRun {
   usage_source: string;
   /** 群聊唤醒所属房间；私聊与平台事件为 null。 */
   room_id: number | null;
+  /** 静默期未读普通事件补看账：附带的事件 id 与结算时刻（成功收尾才标记已读）。 */
+  quiet_backlog?: {
+    event_ids?: number[];
+    claimed_at?: string;
+    settled_at?: string;
+    marked_count?: number;
+  } | null;
   started_at: string | null;
   ended_at: string | null;
 }

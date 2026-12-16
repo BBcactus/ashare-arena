@@ -621,6 +621,11 @@ class WakeContext:
     #: 都不加，与改造前逐字节一致）。结构见
     #: `app/shared/events/domain/quiet_news.py` 的 `QuietNewsDigest.to_payload()`。
     quiet_news_digest: dict[str, Any] | None = None
+    #: 静默期未读**普通事件**补看（owner 2026-12-16）：服务端在认领回执里预置，只在
+    #: 静默窗口外的普通唤醒上出现；认领只挂运行账、成功收尾才标已读。`None` = 没有待补
+    #: 普通事件（prompt 一个字都不加）。结构见 `domain/quiet_backlog.py` 的
+    #: `QuietBacklog.to_payload()`。
+    quiet_backlog: dict[str, Any] | None = None
     #: 环境快照（item 273 S1，`GET /agent/environment`）：owner / 账户数 / 本金池 / 比赛 /
     #: 订阅 / 玩法配置。只在**组装 system** 时取（daemon 按 `rebuild_key` 缓存，配置类
     #: 变更不重建就继续用旧快照，由 S2a 的 `config_delta` 通知纠正）。老服务端不回这些键
@@ -710,6 +715,11 @@ def wake_context(
         quiet_news_digest=(
             item.get("quiet_news_digest")
             if isinstance(item.get("quiet_news_digest"), dict)
+            else None
+        ),
+        quiet_backlog=(
+            item.get("quiet_backlog")
+            if isinstance(item.get("quiet_backlog"), dict)
             else None
         ),
         owner_user_id=me.get("owner_user_id"),
@@ -2016,6 +2026,91 @@ def _quiet_news_text(ctx: WakeContext) -> str:
     return "\n".join(lines)
 
 
+#: 静默期普通事件补看段（owner 2026-12-16）。只在有待补普通事件时出现；没有时
+#: `_quiet_backlog_text` 返回空串，prompt 与改造前逐字节一致，不多花一个 token。
+QUIET_BACKLOG_TITLE = "## 静默期未读事件补看（历史，非实时）"
+QUIET_BACKLOG_TITLE_MAX_CHARS = 60
+QUIET_BACKLOG_SUMMARY_MAX_CHARS = 160
+
+
+def _backlog_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _quiet_backlog_text(ctx: WakeContext) -> str:
+    """「静默期攒下、还没补看的普通事件」摘要段。
+
+    只消费服务端认领回执里的 `quiet_backlog`（标题/摘要已由服务端统一渲染，listener
+    不二次加工业务）。必须写明「历史、非实时」与「先看再动」，并给出真实可用的取回
+    入口：`wake_skip_list(since/until)` 按发布时刻取回这段窗口的跳过明细；正文不在
+    prompt 里，按需查。
+    """
+    digest = ctx.quiet_backlog or {}
+    items = [item for item in (digest.get("items") or []) if isinstance(item, dict)]
+    total = _backlog_int(digest.get("total"))
+    if total <= 0 and not items:
+        return ""
+    total = max(total, len(items))
+    shown = len(items)
+    omitted = max(_backlog_int(digest.get("omitted"), total - shown), 0)
+    remaining = max(_backlog_int(digest.get("remaining")), 0)
+    span = _quiet_range(digest)
+    if shown:
+        if total > shown:
+            headline = (
+                f"- 静默期{span}累计 **{total}** 条普通事件未在发生时唤醒你，"
+                f"下面按重要度列前 {shown} 条；其余 {omitted} 条只计数。"
+            )
+        else:
+            headline = (
+                f"- 静默期{span}累计 **{total}** 条普通事件未在发生时唤醒你，"
+                "全部列在下面（按重要度）。"
+            )
+    else:
+        headline = (
+            f"- 静默期{span}累计 **{total}** 条普通事件未在发生时唤醒你（本次不逐条展开）。"
+        )
+    lines = [QUIET_BACKLOG_TITLE, "", headline]
+    for item in items:
+        event_id = item.get("event_id")
+        event_type = str(item.get("type") or "").strip() or "未知类型"
+        severity = _backlog_int(item.get("severity"), 2)
+        clock = f"{_fmt_day(item.get('as_of'))} {_fmt_clock(item.get('as_of'))}".strip()
+        title = str(item.get("title") or "").strip() or "（无标题）"
+        title = title[:QUIET_BACKLOG_TITLE_MAX_CHARS]
+        lines.append(f"  - #{event_id} [P{severity}] {event_type} · {clock} · {title}")
+        summary = str(item.get("summary") or "").strip()
+        if summary:
+            if len(summary) > QUIET_BACKLOG_SUMMARY_MAX_CHARS:
+                summary = summary[: QUIET_BACKLOG_SUMMARY_MAX_CHARS - 1] + "…"
+            lines.append(f"    {summary}")
+    if remaining > 0:
+        lines.append(
+            f"- 另有 {remaining} 条未纳入本次补看扫描，仍保持未读，下一次唤醒继续补看。"
+        )
+    lines.append(
+        "- **这些是静默期间已经发生的历史事件，不是刚发生的实时信号**：不要据此追涨杀跌、"
+        "不要把过期提醒当成立即执行的指令；静默期跳过的旧行情不在补看范围。"
+    )
+    lines.append(
+        "- 补看条目**不是本轮批次成员**：不要把它们写进 `wake_done` 的 `event_results`"
+        "（事件编号不属于本批会整批被拒）；收尾只确认本轮主事件或批次成员。"
+    )
+    start = str(digest.get("retrieve_since") or digest.get("range_start") or "")
+    end = str(digest.get("retrieve_until") or digest.get("range_end") or "")
+    if start and end:
+        lines.append(
+            f"- **先看再动**：用 `wake_skip_list(since=\"{start}\", until=\"{end}\", "
+            "limit=100)` 按发布时刻取回这段窗口的跳过明细，按返回项的 `reason` 字段"
+            "筛出 `quiet_hours`（其它 reason 是同期的合并或冷却，不属于本次补看）；"
+            "需要完整 payload 时再用 `event_list(since=..., types=...)` 按类型核对。"
+        )
+    return "\n".join(lines)
+
+
 #: 平台排定的记忆整理轮（owner 2026-12-05）。**必须走动态段**：`schedule.housekeeping`
 #: 多半落在已存在的会话上（`--resume` 只发动态段），而静态 playbook 只在建会话时注入
 #: 一次，续用轮不会再发——写进 `EVENT_PLAYBOOKS` 等于只在第一次整理时生效。
@@ -2918,6 +3013,18 @@ def build_resume_sections(
                 text=quiet_news_text,
             )
         )
+    # 静默期未读普通事件补看（owner 2026-12-16）：与资讯摘要同理——续用轮只发动态段，
+    # 这段历史不在上一轮会话里，必须补；没有待补时整段不出现。
+    quiet_backlog_text = _quiet_backlog_text(ctx)
+    if quiet_backlog_text:
+        sections.append(
+            PromptSection(
+                key="quiet_backlog",
+                title=QUIET_BACKLOG_TITLE,
+                source="wake.claim",
+                text=quiet_backlog_text,
+            )
+        )
     # 增量段（item 273-S3）：事件增量与行情流跟在同一处——续用轮只发「自上次唤醒以来
     # 新增的东西」，没有内容时整段省略（不写「无新增」「无行情流」占行）。
     for key, title, text in (
@@ -3162,6 +3269,17 @@ def build_prompt_sections(
                 QUIET_NEWS_DIGEST_TITLE,
                 "wake.claim",
                 quiet_news_text,
+            )
+        )
+    # 静默期未读普通事件补看（owner 2026-12-16）：只在有待补行时出现，同 quiet_news。
+    quiet_backlog_text = _quiet_backlog_text(ctx)
+    if quiet_backlog_text:
+        sections.append(
+            PromptSection(
+                "quiet_backlog",
+                QUIET_BACKLOG_TITLE,
+                "wake.claim",
+                quiet_backlog_text,
             )
         )
     sections.append(_session_memory(ctx, memory_index))

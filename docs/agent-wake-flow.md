@@ -56,9 +56,10 @@ sequenceDiagram
 - **通知**。SSE 建连时检查 Agent 状态，此后每 2 秒查询该 Agent 已到期的排队项，最多取 5 条。非空 ID 列表有变化才推送，空闲时约每 15 秒发 ping。收到提示后 listener 尝试认领。**人类消息落队即推**：`human.directive` 入队成功后进程内广播（`application/wake_signal.py`）打断 SSE 的 2 秒等待立刻推送；信号仅限本进程，多进程退化为轮询。断线按 1、5、30、60 秒退避重连，主循环仍按默认 120 秒轮询。
 - **认领**。使用凭证时，服务端按解析出的 Agent 身份限定 claim/SSE 的队列。非 active 的身份在 claim 收到 `paused=true` 与空列表；已排队项可在恢复后领取。本机 listener 每次请求 `limit=1`，运行结束后再取下一项，一次 drain 最多处理 20 条。
 - **并发**。SQL 按 `urgent DESC, priority DESC, created_at, id` 选择已到期的 queued 行（`urgent` = 该行事件 severity 0），行锁使用 `FOR UPDATE SKIP LOCKED`。`priority` 是队列刻度、**越大越急**（0 低 / 1 中 / 2 高），入队时由 P 级换算 `2 - min(policy.priority, severity)`，`human.directive` 固定 2，永远排在行情/定时批前面；合并（`attach_ready_market_event`、资讯批候选）取 `max`，不会被后来的低档事件降回来。指定 Agent 的认领事务使用该 Agent 的 advisory 事务锁。资讯批次还要求本 Agent 没有 claimed/running 项，而且同批认领不会把资讯批次和本 Agent 的其他项一起取走。普通唤醒依赖本机 listener 串行执行；多个 listener 仍能分别领到同一 Agent 的不同普通项。
-- **忙碌时**。`busy`（本 Agent 有 claimed/running 项）只挡资讯批次，所以当前 run 结束后下一个认领的一定是人类消息，但不插进正在跑的那一轮（真并发见 `docs/design/agent-concurrency.md` 阶段 2）。
+- **忙碌时**。`busy`（本 Agent 有 claimed/running 项）只挡资讯批次，所以当前 run 结束后下一个认领的一定是人类消息，但不插进正在跑的那一轮（真并发见 `docs/design/agent-concurrency.md` 阶段 2）。**服务端合批**：1 在跑时，2 涨停 / 3 规则 / 4 资讯 / 5 行情各自入队；已到期的普通后台事件发布时能挂已有待领批就挂，否则新建。1 收尾后下一次认领只开一条 run、一条逻辑批次，逐项回执；超过 32 条或未到期的留队列下一轮续批。
 - **认领预算**。有 `room_id` 时先查房间日 token，其次查 Agent 日 token，使用平台配置、上海自然日。`human.directive`、`risk.*`、`system.kill_switch`、`contest.eliminated` 豁免 Agent 日档，房间日档仍生效。超限的 wake 落 `skipped`，HTTP 回执 `rejected[]` 带级别与用量，并尝试按 Agent、级别、日期发布一次 `budget.exceeded`。
-- **实际载荷**。普通项带触发事件的 payload。规则产生的资讯汇总批次带 `{count, events: [...]}`，成员按事实时点和事件 ID 排序；认领冻结成员，重试沿用它们。listener 一次处理全批。成功收尾已完成的批次时，接口额外返回属于该 Agent 的 `acknowledged_event_ids`。
+- **实际载荷**。普通项带触发事件的 payload。规则产生的资讯汇总批次带 `{count, events: [...]}`，成员按事实时点和事件 ID 排序；认领冻结成员，重试沿用它们。带逐项回执能力的 listener 认领的混合批次带 `event_receipts: true` 与 `{receipt_run_id, events: [{event_id,type,as_of,data}]}`；服务端把同 Agent、同账户、已就绪的普通后台积压（`market.*` / `trading.*` / `risk.*`，非 P0、非群聊）合成一个逻辑批次（上限 `MAX_BATCH_MEMBERS=32`，超出续批）；P0 / human / 群聊 / 任务语义轮各独立一轮。listener 逐条展示成员并一次 `wake_done(event_results=[…])`。成功收尾已完成的批次时，接口额外返回属于该 Agent 的 `acknowledged_event_ids`。
+- **静默期补看**：`quiet_hours` 暂缓的普通事件（排除资讯/旧行情/群聊/P0）随下一次唤醒的 `quiet_backlog` 附摘要，不新建唤醒；认领只记 `run_record.quiet_backlog`，收尾才置 `digest_delivered_at`，失败/超时清账。
 
 服务端入口、队列操作和执行端主循环分别见 [events/api/routes.py](../backend/app/shared/events/api/routes.py)、[SqlEventStore](../backend/app/shared/events/infrastructure/sql_store.py)、[listener/daemon.py](../backend/app/agent/listener/daemon.py)。
 
@@ -90,7 +91,7 @@ stateDiagram-v2
 | 场景 | 服务端结果与下一步 |
 |---|---|
 | CLI 正常退出但业务受阻，或执行失败且 listener 仍能上报 | listener 通常回 `blocked`；执行端墙钟超时、允许的本轮续跑已用尽时可回 `partial`。这些都是正常收尾。 |
-| 丢失收尾，run 一直 running | 启用调度器时 `wake-reap` 每 60 秒扫描。声明 `run_liveness` 的 listener 超过 90 秒未给该 run 报活即可回收（尚无心跳从 `started_at` 算）。所有 run 都受类型硬上限约束（§1.5）。回收将该次 run 标为 `timeout`、保存原因，原 wake 在前 3 次分别等待 5、30、120 秒再可领，第 4 次进 `dead`。 |
+| 丢失收尾，run 一直 running | 启用调度器时 `wake-reap` 每 60 秒扫描。声明 `run_liveness` 的 listener 超过 90 秒未给该 run 报活即可回收（尚无心跳从 `started_at` 算）。所有 run 都受类型硬上限约束（§1.5）。回收将该次 run 标为 `timeout`、保存原因，原 wake 在前 3 次分别等待 5、30、120 秒再可领，第 4 次进 `dead`。静默补看账随旧 run 清空，未读保留到下一轮。 |
 | 遗留 claimed 行 | `ReapStaleClaims` 对租约超 120 秒或无 claimed_at、且无 running run 的行回队，回减一次 attempts。普通 claim 在同一个事务里完成 claimed 和开 run。 |
 | Agent 已物理消失 | `ReapOrphanWakes` 以 Agent 行是否存在判孤儿，清理关联队列、订阅、运行账。软删除行仍存在时不满足这个判据。 |
 | 人工处理 | `POST /wakes/reap?timeout_seconds=N` 可覆盖回收阈值（item 92 起需 owner key `X-ZT-Key` 或服务间 token `X-Arena-Service-Token`）。管理端 `/admin/events/dead-letters/{wake_id}/requeue` 或 `/discard` 分别将死信原行清零次数后再投，或保留原行、标为 `discarded` 并记审计。 |
@@ -477,7 +478,8 @@ fallback_reason` 三个字段（`backend/app/analysis/domain/wake_snapshot.py`�
 
 listener 从 claim 取得触发事实、会话号和当次权限，再调用身份、环境、重建键和近期事件接口，生成本轮 `WakeContext`。全量 prompt 的静态段按平台、身份、owner、比赛、角色、打法、能力、工具、订阅、当前配置、收尾契约排列，部分段有内容时才出现。动态段带本轮事件、当次授权、事件增量、行情变化和 owner 留言等。续用会话发送增量；上下文边界改变时可重建，轮换时可以附交接摘要。[上下文组装](../backend/app/agent/listener/daemon.py) · [提示词分段和裁剪](../backend/app/agent/listener/prompt.py)
 
-- 触发本轮的事实直接取自 `event_payload`。资讯批次逐条显示来源、标题等信息，并提示全批调用一次 `wake_done`。
+- 触发本轮的事实直接取自 `event_payload`。资讯批次逐条显示来源、标题等信息，并提示全批调用一次 `wake_done`。混合批次（`event_receipts`）逐条列出成员 `event_id`、类型、时点与关键信息（涨停 / 止盈提醒 / 委托 / 资讯等复用统一渲染器），并提示一次 `wake_done(run_id=receipt_run_id, event_results=[...])`；上下文预算（`BATCH_CONTEXT_MAX_CHARS=12000`）内未展开的成员保留 event_id 列表并明确说明下一轮续批。
+- 静默期未读普通事件以 `quiet_backlog` 顶层字段进入 prompt 的「## 静默期未读事件补看（历史，非实时）」段（全量与续用都补）：给时间范围 / 总数 / 前 N 条明细 + `wake_skip_list` 取明细范围；没有待补时整段不出现，prompt 与改造前逐字节一致。
 - 其他近期事件只提示增量与 `event_list` 查询入口。进程内游标记录上轮见过的最大事件 ID，窗口最多 10 条。desk 和笔记由 Agent 按需读取，记忆文件在有索引时提供入口。
 - 静态段由传输能力决定如何注入。全量长度检查由 `ARENA_PROMPT_MAX_CHARS` 配置（默认 100,000 字符）；实际快照可在运行账的 Prompt 审计中查看。[Prompt 管理](prompt-management.md)
 

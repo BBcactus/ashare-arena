@@ -620,6 +620,7 @@ export interface SubscriptionDelivery {
   queued_at: string | null;
   claimed_at: string | null;
   skip_reason: string | null;
+  backlog_delivered_at?: string | null;
   news_batch_size: number;
   event_receipt?: { outcome: string; summary: string } | null;
   run_after: string | null;

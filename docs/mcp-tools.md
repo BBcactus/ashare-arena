@@ -452,10 +452,10 @@ P1 常见短语 → 条件（窗口口径见上）：
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
 | 52 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
-| 53 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at? | 每轮必须收尾，超时仅重投未确认项 |
+| 53 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at? | 每轮必须收尾；混合批次逐项确认（遗漏项保留待确认、平台下一轮只补投剩余项），普通轮传 outcome。成功收尾才把本轮附带的静默期补看标为已读 |
 | 54 | `event_create` | subject_type, subject_id, payload?, reason?, room_id?, content? | 自建事件（防自激每天 ≤3 条）；带 room_id 改走群聊 @ 通道（不计日限，按每房间每小时配额） |
 | 55 | `event_list` | types?, subject_id?, limit=20, since?, after_id? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集 |
-| 56 | `wake_skip_list` | event_type?, since?, until?, limit=20 | 查「为什么没叫醒我」：读发布时被闸门拦下、没进唤醒队列的事件（`subscription_skip`），按发布时刻倒序返回 event_id/type/title/severity/subject/as_of/created_at/reason；`event_type` 支持精确（`market.limit_up`）或 `域.*`（`market.*`），`since`/`until` 按发布时刻过滤、含边界。空结果看 `gap`：未订阅/定向排除/级别上限/赛内收敛四类不落表，没有订阅策略时也没有记录 |
+| 56 | `wake_skip_list` | event_type?, since?, until?, limit=20 | 查「为什么没叫醒我」：读发布时被闸门拦下、没进唤醒队列的事件（`subscription_skip`），按发布时刻倒序返回 event_id/type/title/severity/subject/as_of/created_at/reason；`event_type` 支持精确（`market.limit_up`）或 `域.*`（`market.*`），`since`/`until` 按发布时刻过滤、含边界。静默期普通事件补看摘要里给的 `retrieve_since/retrieve_until` 就是用来按这个入口取回明细（返回项的 `reason` 为 `quiet_hours`）。空结果看 `gap`：未订阅/定向排除/级别上限/赛内收敛四类不落表，没有订阅策略时也没有记录 |
 | 57 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
 | 58 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
 | 59 | `room_noop` | room_id, reason? | 跳过群聊摘要（digest 房免 @ 的显式放弃）：只落审计、**不投事件**，所以跳过本身不会触发下一轮；不调也可以，调了 owner 能在审计里看到你为什么没回 |

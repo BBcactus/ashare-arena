@@ -18,6 +18,12 @@ from app.shared.events.infrastructure.wake_delivery import (
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import to_cn
 
+#: 一个逻辑批次最多带多少条成员（服务端权威上限，含根事件）。超出的留在队列里：
+#: 本轮收尾后下一次认领再合并成下一批（明确续批），不拆开 2–5 条的常规场景。
+#: listener 侧另有一份上下文预算（`market_bulletin.BATCH_CONTEXT_MAX_CHARS`），
+#: 两处一起保证超大批次不会把 prompt 撑爆或吞掉成员。
+MAX_BATCH_MEMBERS = 32
+
 
 def compatible(event: Event) -> bool:
     # Human requests, room threads, schedules and P0s have their own execution contracts.
@@ -89,6 +95,9 @@ async def freeze_members(session: AsyncSession, wake_id: int, now: datetime) -> 
     anchor = await session.get(Event, root.event_id)
     if root.attempts or root.claimed_at is not None or not anchor or not compatible(anchor):
         return True
+    existing_ids = set(
+        await session.scalars(select(Member.event_id).where(Member.wake_id == root.id))
+    )
     # Only combine notifications with the same account scope. All candidates have held access.
     candidates = (
         await session.execute(
@@ -106,16 +115,25 @@ async def freeze_members(session: AsyncSession, wake_id: int, now: datetime) -> 
             )
             # 队列刻度越大越急（`domain/priority.py`）：先合并最急的那些候选
             .order_by(WakeQueue.priority.desc(), WakeQueue.created_at, WakeQueue.id)
-            .limit(64)
+            .limit(MAX_BATCH_MEMBERS + 1)
             .with_for_update(of=WakeQueue)
         )
     ).all()
     roots = {root.id: root}
+    member_ids = set(existing_ids) | {root.event_id}
     for candidate, event in candidates:
-        if compatible(event) and event.payload.get("account_id") == anchor.payload.get(
-            "account_id"
+        if not (
+            compatible(event)
+            and event.payload.get("account_id") == anchor.payload.get("account_id")
         ):
-            roots[candidate.id] = candidate
+            continue
+        if event.id in member_ids:
+            continue
+        if len(member_ids) >= MAX_BATCH_MEMBERS:
+            # 超上限的候选保持 queued：本轮结束后下一次认领再合并（续批）。
+            break
+        roots[candidate.id] = candidate
+        member_ids.add(event.id)
     # Scheduler and news timers are independent. Briefly wait for the matching slot,
     # but proceed with news if the market collector is unavailable.
     if anchor.type == "market.news_flash" and root.run_after and not root.item_receipts:
