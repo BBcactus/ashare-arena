@@ -484,6 +484,28 @@ class ConversationRepositoryPort(Protocol):
         """改复用开关；关掉**不清**已存会话，重开还能接上（与 listener 本地开关口径一致）。"""
         ...
 
+    async def get_session_settings(self, *, agent_id: UUID) -> dict:
+        """会话策略 + 复用开关 + 最近一次换会话原因（只读，不 upsert 空行）。
+
+        返回 `{policy: dict, reuse_enabled: bool, last_switch: dict | None}`；老行没有
+        策略时 `policy={}`，由 listener 按 `continuous` 收口。
+        """
+        ...
+
+    async def set_session_policy(self, *, agent_id: UUID, policy: dict) -> None:
+        """写会话策略（用户端 Agent 管理页）；只影响下一轮，不打断当前轮。"""
+        ...
+
+    async def set_session_last_switch(
+        self, *, agent_id: UUID, info: dict | None
+    ) -> None:
+        """记最近一次换会话原因（listener 上报，短原因，不含私聊正文）。"""
+        ...
+
+    async def latest_prompt_transport(self, *, agent_id: UUID) -> str:
+        """最近一次 prompt 上报的实际传输（`acp` / `cli`）；没有记录时返回空串。"""
+        ...
+
     async def latest_open_batch(self, *, agent_id: UUID) -> dict | None:
         """最近一个没有 done/error 的 batch：`{batch_id, last_at}`；没有则 None。"""
         ...

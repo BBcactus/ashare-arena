@@ -174,13 +174,17 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 **实施状态（本仓库当前分支）**
 
+> “本片实现”= 代码、测试与用户/Admin 入口同 PR 落地；“另一分支/P1”= 只有契约与接点，
+> 未在本分支运行验证，不按已实现对外宣称。
+
 | 能力 | 状态 | 证据 / 接点 |
 |---|---|---|
-| 会话策略（持续 / 每日 / 空闲后重置）+ 每 agent 配置 | 本片实现 | `listener/session_policy.py`、`agent_conversation.session_policy`、Agent 管理页 |
+| 会话策略（持续 / 每日 / 空闲后重置）+ 每 agent 配置 | 本片实现 | `listener/session_policy.py` + `application/session_settings.py`、`agent_conversation.session_policy`、Agent 管理页 / Admin 会话详情 |
 | 跨日刷新（时间/交易日/事实，不丢上下文） | 本片实现 | 续用轮 `context_refresh` 动态段 + 工具 `as_of` 口径 |
 | 软配置每轮权威下发 / 硬变化才重建 | 本片实现 | `config_fingerprint`（软）与 `rebuild_fingerprint`（硬）分离；`current_config` 动态段 |
-| 最小有界交接卡 | 本片实现 | `listener/handoff.py`、`prompt_snapshot.issue_prompt` |
-| `session_rotate` 幂等 / 消费 / 重启不重播 | 本片实现 | `RequestSessionRotate(..., request_id)`、`ConsumeSessionRotate`、`/resume` 剥离 |
+| 恢复 / 原生记忆能力三态 | 本片实现状态投影（原生记忆真实探测仍 P1） | `session_settings._capabilities`：恢复支持/启用/最近传输可判定，原生记忆没有适配器事实就 `unknown`，不从 cli 名推断；Admin 会话详情展示 |
+| 最小有界交接卡 | 本片实现 | `listener/handoff.py`、`prompt_snapshot.issue_prompt`、`test_handoff.py` |
+| `session_rotate` 幂等 / 消费 / 重启不重播 | 本片实现 | `RequestSessionRotate(..., request_id, line)`、`ConsumeSessionRotate`、`test_acp_session_rotation.py`、`/resume` 剥离 |
 | inline / 降级通道不反复重建 | 本片实现 | CLI inline 发全量并保存指纹；ACP 记录通道 |
 | 静默补看 + 异构合批 | **另一分支实现**；本片只定契约与接点 | §2.7；本片不改事件 publish/claim、合批、静默、`wake_done`、事件 UI |
 | 后台摘要 / `memory/session/` | P1，未实现 | §8；本片留水位/幂等/交接优先的接点 |
@@ -265,16 +269,17 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 | 场景 | 期望 | 测试层 |
 |---|---|---|
-| 默认跨日 | 复用同一 provider session；prompt 有 `context_refresh`，无昨日行情复制 | `test_session_policy.py`、`test_prompt_continuity.py` |
+| 默认跨日 | 复用同一 provider session；prompt 有 `context_refresh`，无昨日行情复制 | `test_session_policy.py`、`test_session_policy_runtime.py` |
 | `daily` / `idle` | 到期才重建；未到期不重建；原因可见 | 同上 + daemon 闸门测试 |
-| 普通配置变更两轮 | 不重建；第二轮 `current_config` 是新值；system 旧文本不生效 | `test_prompt_config_refresh.py` |
+| 普通配置变更两轮 | 不重建；第二轮 `current_config` 是新值；system 旧文本不生效 | `test_prompt_rebuild_key.py`（role / 订阅 / 显示名两轮） |
 | 连续改订阅/角色文案 | 只取最终状态；即使中途事件丢失也能对账 | 同上 |
-| 硬权限变化 | 重建；服务端权限校验仍拒越权 | `test_prompt_rebuild_key.py` + 权限用例 |
+| 硬权限变化 | 重建；服务端权限校验仍拒越权 | `test_prompt_rebuild_key.py` + `test_chat_directive_auth.py` |
 | `/resume` 带旧轮换请求 | 请求被剥离，不重播 | `test_acp_session_rotation.py` |
 | 重复/并发 `session_rotate` | 只切一次；重复请求幂等；重启不重播 | 同上 |
-| CLI inline / ACP 降级 | 静态段不丢；不每轮误判“配置变更” | `test_prompt_channels.py`、`test_listener.py` |
-| 交接隔离 | 私聊/房间/用户不串；清空后不复活 | `test_handoff.py` |
-| 前端 | 可配置策略、看到有效值与最近原因；Admin 能定位原因 | `agent-settings-sheet` / `AdminContextSessionPage` 测试 |
+| CLI inline / ACP 降级 | 静态段不丢；不每轮误判“配置变更”；`load_failed` 原因可见 | `test_prompt_system_channel.py`、`test_session_policy_runtime.py` |
+| 交接隔离 | 私聊/房间/用户不串；清空后不复活 | `test_handoff.py`、`test_room_agent_isolation.py`（跨 owner/不在房内 404、system 过滤、无附件） |
+| 恢复 / 原生记忆能力 | 支持/启用/最近传输可判定；原生记忆无事实为 unknown，不从 cli 名推断 | `test_session_settings.py` |
+| 前端 | 可配置策略、看到有效值与最近原因；Admin 能定位原因 | `agent-settings-sheet` / `AdminContextSessionPage`（typecheck/build/lint 通过；浏览器验收未执行，见 changelog 未覆盖） |
 
 ---
 
@@ -869,7 +874,7 @@ session_search(
 
 ### 11.3 Prompt【提案】
 
-- 静态段主要放 who / tools / closing；核心约束、场景必读、交接摘要走动态段。
+- 静态段主要放 who / tools / closing；核心约束、场景必读、每轮生效配置、交接卡走动态段。
 - `MEMORY.md` 的 `## 常驻` 小节自动进入索引；不需要把 `SOUL.md` 全文塞进 prompt。
 - 盘前/复盘/买入前的 prompt 只加“必读指针 + 期望产物”，不复制主题全文。
 - 续用轮只发增量；新会话或重建轮发交接卡。不能让“摘要生成”成为 prompt 的前置条件。

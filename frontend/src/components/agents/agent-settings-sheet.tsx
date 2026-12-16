@@ -15,9 +15,16 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { autoexecBadgeLabel, autoexecHelpText } from "@/lib/autoexec";
-import { useAcpReuse, useSetAcpReuse } from "@/lib/agent-queries";
+import {
+  useAcpReuse,
+  useSessionPolicy,
+  useSetAcpReuse,
+  useSetSessionPolicy,
+} from "@/lib/agent-queries";
+import { formatBeijingTime } from "@/lib/time";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { useSetAgentStatus, useUpdateMyAgent } from "@/lib/user-queries";
 import { engineLabel, type MyAgentDetail } from "@/lib/user-auth";
@@ -227,12 +234,25 @@ function AutoexecToggle({ agent }: { agent: MyAgentDetail }) {
  * 会话复用（item 202）：服务端开关，默认开。关掉只影响下一轮（每轮 `session/new`），
  * 已存的会话记录不清——再打开还能接上；`/new`、`/resume` 是它的人工入口。
  */
+const IDLE_MINUTE_CHOICES = [30, 60, 120, 240, 720];
+
 function AcpReuseToggle({ agent }: { agent: MyAgentDetail }) {
   const query = useAcpReuse(agent.agent_id);
   const mutation = useSetAcpReuse(agent.agent_id);
+  const policyQuery = useSessionPolicy(agent.agent_id);
+  const policyMutation = useSetSessionPolicy(agent.agent_id);
   // 未绑定执行端 / 执行端不是 claude / codex 时，开关没有意义
   const supported = query.data?.supported ?? false;
   const enabled = query.data?.enabled ?? true;
+  const policy = policyQuery.data?.policy;
+  const modes = policyQuery.data?.modes ?? [];
+  const savePolicy = (next: Partial<NonNullable<typeof policy>>) => {
+    if (!policy || policyMutation.isPending) return;
+    policyMutation.mutate({ ...policy, ...next });
+  };
+  const idleChoices = policy?.idle_minutes && !IDLE_MINUTE_CHOICES.includes(policy.idle_minutes)
+    ? [...IDLE_MINUTE_CHOICES, policy.idle_minutes].sort((a, b) => a - b)
+    : IDLE_MINUTE_CHOICES;
 
   return (
     <div className="space-y-2 rounded-md border p-3">
@@ -283,9 +303,68 @@ function AcpReuseToggle({ agent }: { agent: MyAgentDetail }) {
           下一轮从空白上下文开始
         </p>
       )}
-      {mutation.error ? (
+      {supported && policyQuery.isError ? (
         <p className="text-[11px] text-destructive">
-          {(mutation.error as Error).message}
+          策略读取失败：{policyQuery.error.message}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void policyQuery.refetch()}
+          >
+            重试
+          </Button>
+        </p>
+      ) : null}
+      {supported ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            aria-label="会话重建时机"
+            className="h-8 w-auto"
+            value={policy?.mode ?? "continuous"}
+            disabled={policyQuery.isPending || !policy || policyMutation.isPending}
+            onChange={(event) => {
+              const mode = event.target.value as NonNullable<typeof policy>["mode"];
+              // idle 没有窗口会被服务端安全收回 continuous；切过去时补一个可执行默认
+              savePolicy({
+                mode,
+                ...(mode === "idle" && !policy?.idle_minutes ? { idle_minutes: 30 } : {}),
+              });
+            }}
+          >
+            {(modes.length ? modes : [{ value: "continuous", label: "持续复用" }]).map((mode) => (
+              <option key={mode.value} value={mode.value}>
+                {mode.label}
+              </option>
+            ))}
+          </Select>
+          {policy?.mode === "idle" ? (
+            <Select
+              aria-label="空闲多少分钟后重建"
+              className="h-8 w-auto"
+              value={String(policy.idle_minutes)}
+              disabled={policyMutation.isPending}
+              onChange={(event) => savePolicy({ idle_minutes: Number(event.target.value) })}
+            >
+              {idleChoices.map((minutes) => (
+                <option key={minutes} value={minutes}>
+                  空闲 {minutes >= 60 ? `${minutes / 60} 小时` : `${minutes} 分钟`}
+                </option>
+              ))}
+            </Select>
+          ) : null}
+        </div>
+      ) : null}
+      {policyQuery.data?.last_switch ? (
+        <p className="text-[11px] text-muted-foreground">
+          最近换会话：{policyQuery.data.last_switch.reason || "未记录原因"} ·{" "}
+          {formatBeijingTime(new Date(policyQuery.data.last_switch.at * 1000).toISOString(), {
+            date: true,
+          })}
+        </p>
+      ) : null}
+      {mutation.error || policyMutation.error ? (
+        <p className="text-[11px] text-destructive">
+          {((mutation.error ?? policyMutation.error) as Error).message}
         </p>
       ) : null}
     </div>

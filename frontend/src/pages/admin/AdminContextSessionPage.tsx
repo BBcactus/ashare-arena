@@ -382,6 +382,16 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
             加载失败
           </Badge>
         ) : null}
+        {turn.config_version ? (
+          <Badge variant="outline" className="font-mono text-[10px] font-normal">
+            配置 {turn.config_version}
+          </Badge>
+        ) : null}
+        {turn.session_decision?.reason || turn.session_decision?.rotate_reason ? (
+          <span className="text-xs text-muted-foreground">
+            {turn.session_decision.reason || turn.session_decision.rotate_reason}
+          </span>
+        ) : null}
       </div>
 
       <ContextTokenStats usage={data.run?.tokens} />
@@ -695,6 +705,54 @@ export function AdminContextSessionPage() {
           </div>
           <Separator />
           <ContextTokenStats usage={detail.session.usage} />
+          {detail.session_policy ? (
+            <>
+              <Separator />
+              <div className="flex flex-wrap gap-x-6 gap-y-2 text-xs">
+                <span>
+                  会话策略：{detail.session_policy.effective.mode_label}
+                  <span className="ml-1 text-muted-foreground">
+                    {detail.session_policy.effective.reuse_enabled ? "复用开" : "复用关"}
+                  </span>
+                </span>
+                {detail.session_policy.last_switch ? (
+                  <span className="text-muted-foreground">
+                    最近换会话：{detail.session_policy.last_switch.reason || "未记录原因"} ·{" "}
+                    {timeLabel(
+                      new Date(detail.session_policy.last_switch.at * 1000).toISOString(),
+                    )}
+                    {detail.session_policy.last_switch.transport
+                      ? ` · ${detail.session_policy.last_switch.transport}`
+                      : ""}
+                  </span>
+                ) : null}
+                {detail.session_policy.capabilities ? (
+                  <span className="text-muted-foreground">
+                    原生记忆：
+                    {detail.session_policy.capabilities.native_memory.enabled === "unknown"
+                      ? "未知"
+                      : detail.session_policy.capabilities.native_memory.enabled ===
+                          "enabled"
+                        ? "已启用"
+                        : "未启用"}
+                    {" · 会话恢复："}
+                    {detail.session_policy.capabilities.session_recovery.supported ===
+                    "supported"
+                      ? "支持"
+                      : detail.session_policy.capabilities.session_recovery.supported ===
+                          "unsupported"
+                        ? "不支持"
+                        : "未知"}
+                    {detail.session_policy.capabilities.session_recovery.observed_transport &&
+                    detail.session_policy.capabilities.session_recovery
+                      .observed_transport !== "unknown"
+                      ? ` · 最近 ${detail.session_policy.capabilities.session_recovery.observed_transport}`
+                      : ""}
+                  </span>
+                ) : null}
+              </div>
+            </>
+          ) : null}
           <Separator />
           <div className="flex flex-wrap justify-between gap-x-6 gap-y-3 text-xs">
             <div className="space-y-1">

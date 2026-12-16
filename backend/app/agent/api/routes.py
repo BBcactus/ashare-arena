@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.agent.api.uploads import read_single_upload
 from app.agent.application.acp_sessions import (
+    ConsumeSessionRotate,
     GetAcpReuse,
     ListAcpSessions,
     RequestSessionRotate,
@@ -57,6 +58,11 @@ from app.agent.application.outputs import (
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.prompt_snapshot import issue_prompt, record_delivery
 from app.agent.application.rooms import CreateRoomMention
+from app.agent.application.session_settings import (
+    GetSessionPolicy,
+    ReportSessionSwitch,
+    SetSessionPolicy,
+)
 from app.agent.application.turns import (
     WEB_EGRESS_NOTE,
     AppendTurnEvents,
@@ -754,6 +760,12 @@ class PromptInputs(BaseModel):
     event_cursor: int | None = Field(None, ge=0)
     memory_enabled: bool = True
     memory_notices: list[Annotated[str, Field(max_length=512)]] = Field(default_factory=list, max_length=32)
+    #: 本轮生效的会话策略（listener 已解析好的稳定形状）；老 listener 不发 → 空 dict，
+    #: 服务端只少一个「跨日刷新」判断，不编造策略。
+    session_policy: dict = Field(default_factory=dict)
+    #: 上一会话摘要（CLI 没有 ACP 记录对象时由 listener 给：session_id/turns/total_tokens/
+    #: stop_reason/ended_at/rebuild_key/owner_scope）。服务端据此生成交接卡与判定跨日刷新。
+    previous_session: dict = Field(default_factory=dict)
 
 
 @router.post("/agent/runs/{run_id}/prompt")
@@ -1614,6 +1626,29 @@ class CliSessionBody(BaseModel):
 class SessionRotateBody(BaseModel):
     #: 为什么换：会截到 24 字符写进记录、在 progress/日志里给人看
     reason: str = Field("", max_length=200)
+    #: 幂等键：同一请求重复投递不重复登记；缺省时按「每次都是新请求」处理
+    request_id: str = Field("", max_length=64)
+
+
+class SessionPolicyBody(BaseModel):
+    mode: str = Field("continuous", max_length=16)
+    idle_minutes: int = Field(0, ge=0, le=7 * 24 * 60)
+    rotate_tokens: int = Field(0, ge=0, le=1_000_000_000)
+    handoff_turns: int = Field(0, ge=0, le=50)
+
+
+class SessionSwitchBody(BaseModel):
+    reason: str = Field("", max_length=200)
+    mode: str = Field("", max_length=16)
+    transport: str = Field("", max_length=16)
+    session_id: str = Field("", max_length=200)
+    line: str = Field("", max_length=32)
+
+
+class SessionRotateConsumeBody(BaseModel):
+    request_id: str = Field("", max_length=64)
+    requested_at: float = Field(0.0, ge=0)
+    line: str = Field("", max_length=32)
 
 
 class ChatCommandBody(BaseModel):
@@ -1706,18 +1741,124 @@ async def set_acp_reuse(body: AcpReuseBody, identity: OwnerIdentityDep):
     return ok(fact=fact, evidence="agent_conversation.acp_reuse_enabled 已更新")
 
 
+@router.get("/agent/session-policy")
+async def get_session_policy(identity: AgentIdentityDep):
+    """有效会话策略 + 最近一次换会话原因（用户端与 listener 共读）。"""
+    async with session_scope() as session:
+        fact = await GetSessionPolicy(SqlConversationRepository(session)).execute(
+            agent_id=identity.agent.id, cli=_agent_cli(identity)
+        )
+    return ok(fact=fact, evidence="agent_conversation.session_policy/session_last_switch")
+
+
+@router.put("/agent/session-policy")
+async def set_session_policy(body: SessionPolicyBody, identity: OwnerIdentityDep):
+    """改会话重建策略：只影响下一轮，不打断当前轮，不清已存会话。
+
+    只认人的凭证（与 `/chat/acp-reuse` 同一口径）：agent apikey 不能替 owner
+    决定「何时丢上下文」，否则审计会记成 owner 的操作。
+    """
+    async with session_scope() as session:
+        agent_id = identity.agent.id
+        fact = await SetSessionPolicy(SqlConversationRepository(session)).execute(
+            agent_id=agent_id, payload=body.model_dump()
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(agent_id),
+                action="chat.session_policy",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail=fact["policy"],
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_conversation.session_policy 已更新")
+
+
+@router.post("/agent/session/switch")
+async def report_session_switch(body: SessionSwitchBody, identity: AgentIdentityDep):
+    """listener 每次真正换会话后上报短原因（不含私聊正文），供用户端/Admin 解释。"""
+    async with session_scope() as session:
+        info = await ReportSessionSwitch(
+            SqlConversationRepository(session)
+        ).execute(
+            agent_id=identity.agent.id,
+            reason=body.reason,
+            mode=body.mode,
+            transport=body.transport,
+            session_id=body.session_id,
+            line=body.line,
+        )
+        await session.commit()
+    return ok(fact=info, evidence="agent_conversation.session_last_switch 已更新")
+
+
+@router.post("/agent/session/rotate/consume")
+async def consume_session_rotate(
+    body: SessionRotateConsumeBody, identity: AgentIdentityDep
+):
+    """listener 换会话成功后消费轮换标记（CAS）；重复调用返回 consumed=false。"""
+    async with session_scope() as session:
+        fact = await ConsumeSessionRotate(
+            SqlConversationRepository(session)
+        ).execute(
+            agent_id=identity.agent.id,
+            cli=_agent_cli(identity),
+            request_id=body.request_id,
+            requested_at=body.requested_at,
+            line=body.line,
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_conversation.cli_sessions.ra/rr/rq")
+
+
+async def _session_line_from_request(session, request: Request, identity: AgentIdentity) -> str:
+    """从 `X-Arena-Session` 解析当前唤醒所在会话线（群聊轮= `room:<id>`，其余默认线）。
+
+    只信服务端自己签发的 run：run 不存在或不属于当前 agent 时回默认线，不按请求体里的
+    `room_id`/`line` 猜测（agent 不能替另一个房间请求轮换）。
+    """
+    from app.agent.listener.acp.session_reuse import line_key
+    from app.agent.listener.prompt import room_context_from_payload
+
+    sid = request.headers.get(SESSION_HEADER) or ""
+    if not sid:
+        return ""
+    run = await SqlEventStore(session).get_run_by_session(sid)
+    if run is None or getattr(run, "agent_id", None) != identity.agent.id:
+        return ""
+    claim = run.prompt_claim if isinstance(run.prompt_claim, dict) else {}
+    payload = claim.get("event_payload") if isinstance(claim.get("event_payload"), dict) else {}
+    room = room_context_from_payload(payload)
+    return line_key(room.room_id) if room is not None else ""
+
+
 @router.post("/agent/session/rotate")
-async def request_session_rotate(body: SessionRotateBody, identity: AgentIdentityDep):
+async def request_session_rotate(
+    body: SessionRotateBody, request: Request, identity: AgentIdentityDep
+):
     """agent 请求在**下一个轮次边界**换新 ACP 会话（MCP `session_rotate` 的落点）。
 
-    只写记录里的 `ra`/`rr`：不清理会话、不投事件、不打断当前轮；真正执行在 listener
-    每轮 `active.run()` 之前的复用闸。非 ACP 传输返回 `applied=false` + 原因。
+    只写**当前会话线**记录里的 `ra`/`rr`/`rq`：不清理会话、不投事件、不打断当前轮；
+    真正执行在 listener 每轮 `active.run()` 之前的复用闸。组内轮次按 `X-Arena-Session`
+    定位 `acp:<cli>:room:<id>`，不会误轮换私聊会话；非 ACP 传输返回 `applied=false` + 原因。
     """
     agent_id = identity.agent.id
     async with session_scope() as session:
+        line = await _session_line_from_request(session, request, identity)
         fact = await RequestSessionRotate(
             SqlConversationRepository(session)
-        ).execute(agent_id=agent_id, cli=_agent_cli(identity), reason=body.reason)
+        ).execute(
+            agent_id=agent_id,
+            cli=_agent_cli(identity),
+            reason=body.reason,
+            request_id=body.request_id,
+            line=line,
+        )
         await audit_record(
             session,
             AuditRecord(

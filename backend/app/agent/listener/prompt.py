@@ -39,6 +39,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.agent.listener.config_snapshot import CURRENT_CONFIG_TITLE, current_config_text
+from app.agent.listener.handoff import HANDOFF_TITLE
 from app.agent.listener.market_bulletin import batch_lines, market_lines
 from app.shared.events.domain.catalog import (
     HOUSEKEEPING_EVENT_TYPE,
@@ -248,10 +250,6 @@ EVENT_PLAYBOOK_TITLE = "## 这一轮怎么打"
 #: 角色设定段的标题（system 段，延续「你是谁」的正文，所以不带 `##` 编号）。
 ROLE_SECTION_TITLE = "**角色设定**"
 
-#: 交接摘要的标题（`acp/session_reuse.py` 的 `build_handoff_summary` 首行）。
-#: 单独导出是因为 daemon 把摘要作为一段 append 进 sections 时要用它当 title。
-HANDOFF_TITLE = "## 交接摘要（上一会话已轮换，你是接手的新会话）"
-
 #: 群聊房间段的键（`docs/design/agent-room-event-hub.md` §3.3）。它**不在**
 #: `PROMPT_SECTION_KEYS` 里：room 层不是角色档位可配的 agent 人设，而是按本轮唤醒
 #: origin 条件注入的房间语境（房间身份 / 成员 / @ 规则），只有 room origin 才有。
@@ -287,6 +285,7 @@ PROMPT_SECTION_KEYS: tuple[str, ...] = (
 #: `handoff` 只出现在轮换轮，由 `split_prompt` 追加）。
 DYNAMIC_SECTION_KEYS: tuple[str, ...] = (
     "situation",
+    "current_config",
     "memory",
     "market_stream",
     "event_delta",
@@ -369,25 +368,29 @@ def static_fingerprint(static_text: str) -> str:
 #: 「工具全可见，能不能开仓由角色闸门判」—— 文本变了，存量会话要重建一次。
 #: v8（工具全放开 · S2）：清掉「order_* 不在工具清单里」「工具清单里没有就直接用」这类
 #: 旧可见性文案，统一成「看得见、但执行被闸门拒」；工具段函数合并成 `_tool_list`。
-#: v9（渠道身份 · 审计缺口 #8）：能力段补「你的 IM 身份」（哪个应用 / 哪些会话 /
-#: open_id 归并口径），唤醒来源多认 `feishu:` —— 文本变了，存量会话要重建一次。
-PROMPT_BUILD_VERSION = 9
+#: v10（主动记忆 · 会话续用）：软配置移出重建指纹（角色文案/打法/订阅/预算等改为
+#: 每轮 `current_config` 动态段权威下发），重建指纹只保留身份/权限/工具契约等硬字段；
+#: inline 通道也能安全续用（续用轮发全量 prompt）。payload 结构变了，存量会话重建一次。
+PROMPT_BUILD_VERSION = 10
 
 
 def rebuild_fingerprint(
     me: Mapping[str, Any], competition_sig: str, room_sig: str = ""
 ) -> str:
-    """会话重建指纹（`docs/design/system-prompt-composition.md` §5.2）。
+    """会话重建指纹（硬字段）：只有权限/身份/工具契约/房间等变化才换新会话。
 
-    只哈希「会改变 system 段或权限口径」的字段：role / role_kind / trading_enabled /
-    capabilities / mandate / local_tools_allowed / allow_web / owner_user_id /
-    competition / prompt_profile.sections / max_chars / room。角色说明与打法也参与计算，
-    以便控制台调整角色后，下一轮重新注入配置。订阅与盯盘数走增量通知。
+    `docs/design/agent-proactive-memory.md` §2.8：
+    - 硬字段：`role_kind / trading_enabled / capabilities / mandate /
+      local_tools_allowed / allow_web / owner_user_id / competition / room /
+      prompt_profile.sections / max_chars`，加上调用方拼进 `competition_sig` 的
+      账户权限签名与工具描述签名；
+    - 软字段（`name / role / brief / style / horizon / allowed_playbooks / forbidden /
+      playbook / additional_playbooks / subscriptions / budget / autoexec_enabled /
+      watch_count`）**不进这里**：它们由每轮 `current_config` 动态段覆盖旧快照，
+      普通变更不重建会话，也不会让旧 system 文本永远不更新。
 
-    `room_sig`（`docs/design/agent-room-event-hub.md` §3.3 Phase 1 第 2 条）：room 段
-    在静态层，换房间 / 成员变了必须换会话重建，否则 agent 会拿着旧房间的成员表 @ 人。
-    DM / 交易轮没有 room 段，传空串——空串的哈希与不带这个字段**不同**，所以升 build
-    version 让存量会话重建一次（一次性成本，见 `PROMPT_BUILD_VERSION`）。
+    `room_sig`（`docs/design/agent-room-event-hub.md` §3.3）：换房间/成员变了必须
+    重建，否则旧房间成员表会继续被拿来 @ 人。DM/交易轮传空串。
 
     旧记录存的是静态文本哈希（键 `"sh"`），与新指纹算法不同，读出来必然不一致 →
     首次唤醒重建一次会话。一次性成本，好过让旧会话带着过期契约继续跑。
@@ -401,18 +404,6 @@ def rebuild_fingerprint(
         section_keys = [str(item) for item in sections]
     payload = {
         "v": PROMPT_BUILD_VERSION,
-        "role": str(me.get("role") or ""),
-        "role_description": {
-            "brief": me.get("brief") or {},
-            "style": me.get("style") or "",
-            "horizon": me.get("horizon") or "",
-            "allowed_playbooks": me.get("allowed_playbooks") or [],
-            "forbidden": me.get("forbidden") or [],
-        },
-        "playbooks": {
-            "main": me.get("playbook") or {},
-            "additional": me.get("additional_playbooks") or [],
-        },
         "role_kind": str(me.get("role_kind") or ""),
         "trading_enabled": me.get("trading_enabled") is not False,
         "capabilities": sorted(str(item) for item in (me.get("capabilities") or [])),
@@ -448,6 +439,12 @@ class SystemPromptState:
     channel: str
     context_session_id: str = ""
     load_failed: bool = False
+    #: 本轮是否真的复用了上一轮 provider session（ACP `session/load` 成功 / CLI `--resume`
+    #: 带旧会话号）。与 `channel=reused` 区分：inline 会话续用上轮没有 system 时会发全量，
+    #: 但 provider session 确实复用了；Admin 用这两个事实分别判断。
+    session_reused: bool = False
+    #: 执行端/适配器是否支持恢复会话（CLI `--resume` 或 ACP `loadSession`）；None = 未知。
+    resume_supported: bool | None = None
 
 
 class PromptSystemUnavailable(RuntimeError):
@@ -519,6 +516,7 @@ class PromptSection:
 #: 段来源枚举（后台按来源解释「这段为什么长这样」）
 SECTION_SOURCES: dict[str, str] = {
     "agent.me": "agent 身份 / 角色设定 / mandate / 配置",
+    "agent.current": "本轮生效软配置（每轮按服务端当前值覆盖旧快照）",
     "agent.environment": "owner / 账户 / 本金池 / 订阅快照（组装 system 时取）",
     "contest.snapshot": "比赛规则快照（contest.prompt_text）",
     "wake.claim": "本轮唤醒事实（来源/事件/时权）",
@@ -669,6 +667,10 @@ class WakeContext:
     #: 「非交易日，不能下单」，agent 不用把「休市」再翻译成能不能交易。None = 老调用方
     #: 没传，按原来的「只带时段」渲染（升级 listener 前后都能跑）。
     is_trading_day: bool | None = None
+    #: 跨日续用要显式刷新的事实（`session_policy.context_refresh_text`）：上一会话结束
+    #: 时间 / 现在 / 交易日边界，并声明旧判断作废、以本轮工具 `as_of` 为准。空 = 同一
+    #: 北京日或没有上一会话记录，此时续用轮与改造前逐字节一致。
+    context_refresh: str = ""
 
 
 def wake_context(
@@ -2417,6 +2419,8 @@ def _situation(ctx: WakeContext) -> str:
         f"- 会话号：`{ctx.session_id}`",
         f"- 现在：{now_text}",
     ]
+    if ctx.context_refresh.strip():
+        lines.append(ctx.context_refresh.strip())
     lines.extend(_directive_lines(ctx))
     lines.append("")
     if not is_trader(ctx):
@@ -2851,6 +2855,8 @@ def build_resume_sections(
         f"- 会话号：`{ctx.session_id}`",
         f"- 现在：{_now_text(ctx, fallback='以 MCP 工具返回的 as_of 为准')}",
     ]
+    if ctx.context_refresh.strip():
+        delta_lines.append(ctx.context_refresh.strip())
     delta_lines.extend(_directive_lines(ctx))
     if memory_index.strip():
         delta_lines.append("")
@@ -2883,6 +2889,16 @@ def build_resume_sections(
             ),
         )
     ]
+    # 软配置每轮权威下发（续用轮也补）：旧 system 里的角色文案/订阅/预算可能已过期，
+    # 事件丢失时靠这一段对账；硬字段变化会重建会话，不靠这里。
+    sections.append(
+        PromptSection(
+            key="current_config",
+            title=CURRENT_CONFIG_TITLE,
+            source="agent.current",
+            text=current_config_text(ctx),
+        )
+    )
     # 记忆整理（owner 2026-12-05）：续用轮必须补——这段不在上一轮会话里，
     # 而它恰好只在这一类唤醒出现。放在 delta 之后、资讯摘要之前，先给任务再给背景。
     housekeeping_text = _memory_housekeeping(ctx)
@@ -3128,6 +3144,16 @@ def build_prompt_sections(
                 _situation(ctx),
             )
         )
+    # 软配置每轮权威下发（full 也带）：即使用户改了文案/订阅/角色说明没触发重建，
+    # 本轮也能覆盖会话创建时 system 里的旧快照；与 resume 使用同一个渲染函数。
+    sections.append(
+        PromptSection(
+            "current_config",
+            CURRENT_CONFIG_TITLE,
+            "agent.current",
+            current_config_text(ctx),
+        )
+    )
     # 记忆整理（owner 2026-12-05）：只在这一轮是 `schedule.housekeeping` 时出现。
     # 不受 `prompt_profile.sections` 门控——它是平台排定的当轮任务，不是可关的人设段。
     housekeeping_text = _memory_housekeeping(ctx)

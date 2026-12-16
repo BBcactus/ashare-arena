@@ -69,6 +69,9 @@ from app.agent.infrastructure.models import (
     Plan as PlanRow,
 )
 from app.agent.infrastructure.models import (
+    RunPrompt as RunPromptRow,
+)
+from app.agent.infrastructure.models import (
     WatchItem as WatchRow,
 )
 from app.shared.audit.records import AuditRecord
@@ -1620,6 +1623,58 @@ class SqlConversationRepository:
             .where(ConversationRow.id == conversation.id)
             .values(acp_reuse_enabled=enabled, updated_at=func.now())
         )
+
+    async def get_session_settings(self, *, agent_id: UUID) -> dict:
+        row = (
+            await self.session.execute(
+                select(
+                    ConversationRow.session_policy,
+                    ConversationRow.session_last_switch,
+                    ConversationRow.acp_reuse_enabled,
+                ).where(ConversationRow.agent_id == agent_id)
+            )
+        ).first()
+        if row is None:
+            return {"policy": {}, "reuse_enabled": True, "last_switch": None}
+        policy = row.session_policy if isinstance(row.session_policy, dict) else {}
+        last_switch = row.session_last_switch if isinstance(row.session_last_switch, dict) else None
+        return {
+            "policy": policy,
+            "reuse_enabled": bool(row.acp_reuse_enabled),
+            "last_switch": last_switch,
+        }
+
+    async def set_session_policy(self, *, agent_id: UUID, policy: dict) -> None:
+        conversation = await self.get_or_create_conversation(agent_id=agent_id)
+        await self.session.execute(
+            update(ConversationRow)
+            .where(ConversationRow.id == conversation.id)
+            .values(session_policy=policy, updated_at=func.now())
+        )
+
+    async def set_session_last_switch(
+        self, *, agent_id: UUID, info: dict | None
+    ) -> None:
+        conversation = await self.get_or_create_conversation(agent_id=agent_id)
+        await self.session.execute(
+            update(ConversationRow)
+            .where(ConversationRow.id == conversation.id)
+            .values(session_last_switch=info, updated_at=func.now())
+        )
+
+    async def latest_prompt_transport(self, *, agent_id: UUID) -> str:
+        value = (
+            await self.session.execute(
+                select(RunPromptRow.transport)
+                .where(
+                    RunPromptRow.agent_id == agent_id,
+                    RunPromptRow.transport != "",
+                )
+                .order_by(RunPromptRow.reported_at.desc(), RunPromptRow.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return str(value or "")
 
     async def latest_open_batch(self, *, agent_id: UUID) -> dict | None:
         """最近一个没有 done/error 的 batch；按最后一条事件时间取，不扫全表。

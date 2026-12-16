@@ -51,8 +51,25 @@ def acp_key(cli: str) -> str:
     return f"{ACP_KEY_PREFIX}{cli}"
 
 
+def session_store_key(cli: str, line: str = "") -> str:
+    """会话记录落库键：默认线 `acp:<cli>`，群聊线 `acp:<cli>:room:<id>`。"""
+    base = acp_key(cli)
+    return f"{base}:{line}" if line else base
+
+
 def history_key(cli: str) -> str:
     return f"{ACP_KEY_PREFIX}{cli}:history"
+
+
+def normalize_line(line: object) -> str:
+    """只接受空串或 `room:<正整数>`；其它值一律拒绝（防止拼任意 cli_session 键）。"""
+    text = str(line or "").strip()
+    if not text:
+        return ""
+    prefix, _, rest = text.partition(":")
+    if prefix != "room" or not rest.isdigit() or int(rest) <= 0:
+        return "__invalid__"
+    return f"room:{int(rest)}"
 
 
 def _positive_int(value: object) -> int:
@@ -105,7 +122,25 @@ def decode_session(raw: object) -> dict[str, Any] | None:
         "total_tokens": _positive_int(data.get("c")),
         "rotate_requested_at": _timestamp(data.get("ra")),
         "rotate_reason": _short_str(data.get("rr"), limit=200),
+        "rotate_request_id": _short_str(data.get("rq"), limit=16),
     }
+
+
+def _strip_rotate_flags(raw: str) -> str:
+    """去掉**待处理的**轮换标记（`ra`/`rr`）；`rq` 保留为「最近已应用请求 id」。
+
+    历史记录里原样带着归档时的轮换请求；`/resume` 写回时若不剥掉，下一轮会立刻再轮换
+    一次。保留 `rq` 是为了同一请求的重复投递仍被识别为 duplicate（幂等不复活）。
+    """
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    for key in ("ra", "rr"):
+        data.pop(key, None)
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 def decode_history(raw: object) -> list[dict[str, Any]]:
@@ -354,8 +389,11 @@ class ResumeAcpSession:
                     "reason": "匹配到多个会话，请输入更长的 id",
                 }
         assert selected is not None
+        # 历史记录可能带着归档时的轮换标记（`/new`、轮换都会进历史）。原样写回会让
+        # `/resume` 下一轮立刻又轮换一次，用户想要的「回到那条会话」变成「再换一条」。
+        raw = _strip_rotate_flags(selected["raw"])
         await self.conversations.set_cli_session(
-            agent_id=agent_id, cli=acp_key(cli), session_id=selected["raw"]
+            agent_id=agent_id, cli=acp_key(cli), session_id=raw
         )
         return {
             "command": "resume",
@@ -410,10 +448,12 @@ class ResetAcpSession:
         await self.conversations.set_cli_session(
             agent_id=agent_id, cli=acp_key(cli), session_id=""
         )
-        # CLI 传输的 `--resume` 键与 ACP 分开存，但 `/new` 对用户是同一个语义
-        await self.conversations.set_cli_session(
-            agent_id=agent_id, cli=cli, session_id=""
-        )
+        # CLI 传输的 `--resume` 键与 ACP 分开存，但 `/new` 对用户是同一个语义；
+        # 同时清掉默认线的重建指纹与空闲/策略元数据（新会话不能继承旧策略时钟）。
+        for key in (cli, f"rk:{cli}", f"rm:{cli}"):
+            await self.conversations.set_cli_session(
+                agent_id=agent_id, cli=key, session_id=""
+            )
         return {
             "command": "new",
             "applied": True,
@@ -464,9 +504,13 @@ class GetAcpReuse:
 class RequestSessionRotate:
     """agent 请求「下一个轮次边界换新会话」（MCP `session_rotate` 落点）。
 
-    只写 `ra`/`rr` 两个字段，**不清理会话、不投事件、不打断当前轮**：真正执行在
+    只写 `ra`/`rr`/`rq` 三个字段，**不清理会话、不投事件、不打断当前轮**：真正执行在
     listener 的 `rotate_verdict`（每轮 `active.run()` 之前的复用闸）。非 ACP 传输
     没有「会话」可换，返回 `applied=false` 并说明，不制造假成功。
+
+    `request_id` 是幂等键：重复投递同一次请求（listener 超时重试、agent 重发）不会再
+    写一遍；不同 id 的新请求覆盖旧请求（以最新的原因为准）。请求消费由 listener 在
+    成功换会话后调用 `ConsumeSessionRotate` 清掉，重启后不会重播旧指令。
     """
 
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
@@ -478,6 +522,8 @@ class RequestSessionRotate:
         agent_id: UUID,
         cli: str | None,
         reason: str = "",
+        request_id: str = "",
+        line: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         if not cli:
@@ -487,44 +533,137 @@ class RequestSessionRotate:
                 "applied": False,
                 "reason": f"非 ACP 传输（cli={cli}），没有可轮换的 ACP 会话",
             }
+        normalized_line = normalize_line(line)
+        if normalized_line == "__invalid__":
+            return {"applied": False, "reason": "会话线格式非法"}
+        # 真实传输以最近一次提示词上报为准：CLI 传输没有 ACP 会话可换，不能假成功。
+        latest_transport = getattr(self.conversations, "latest_prompt_transport", None)
+        if callable(latest_transport):
+            transport = await latest_transport(agent_id=agent_id)
+            if transport == "cli":
+                return {
+                    "applied": False,
+                    "reason": "当前按 CLI 传输运行，没有可轮换的 ACP 会话",
+                }
         if not await self.conversations.get_acp_reuse_enabled(agent_id=agent_id):
             return {
                 "applied": False,
                 "reason": "ACP 会话复用已关闭，下一轮本来就是新会话",
             }
-        raw = await self.conversations.get_cli_session(
-            agent_id=agent_id, cli=acp_key(cli)
-        )
+        key = session_store_key(cli, normalized_line)
+        raw = await self.conversations.get_cli_session(agent_id=agent_id, cli=key)
         record = decode_session(raw)
         if record is None:
             return {
                 "applied": False,
                 "reason": "没有可轮换的会话记录（下一轮本来就是新会话）",
             }
-        # decode_session 已保证是 dict；原样改两个键，别让服务端重编码整条记录
+        token = " ".join(str(request_id or "").split())[:16]
+        # 幂等：同一个 request_id 即使已经消费（ra 已清、rq 留作最后应用 id）也算重复，
+        # 不能因为消费后记录里没有 ra 就重新激活一次轮换。
+        if token and record.get("rotate_request_id") == token:
+            return {
+                "applied": True,
+                "duplicate": True,
+                "line": normalized_line,
+                "request_id": token,
+                "session_id": record["session_id"],
+                "turns": record["turns"],
+                "total_tokens": record["total_tokens"],
+                "rotate_requested_at": _iso(record["rotate_requested_at"]),
+                "rotate_reason": record["rotate_reason"],
+                "message": (
+                    "同一请求已登记/已应用；下一个轮次边界只生效一次"
+                    if record["rotate_requested_at"] <= 0
+                    else "同一请求已登记过；下一个轮次边界换新会话"
+                ),
+            }
         data = json.loads(record["raw"])
         text = " ".join(str(reason or "").split())[:ROTATE_REASON_CHARS]
         stamp = time.time() if now is None else float(now)
         data["ra"] = round(stamp, 3)
         data["rr"] = text
+        if token:
+            data["rq"] = token
         encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         if len(encoded) > CLI_SESSION_CHARS:
-            # 原因占的空间换不回来就丢原因，标记本身比理由重要
             data["rr"] = ""
+            encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) > CLI_SESSION_CHARS and token:
+            # 原因/会话号太长时幂等键截短，但必须保留——否则重复投递会再切一次
+            data["rq"] = token[:8]
             encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         if len(encoded) > CLI_SESSION_CHARS:
             return {"applied": False, "reason": "会话记录过长，无法写入轮换标记"}
         await self.conversations.set_cli_session(
-            agent_id=agent_id, cli=acp_key(cli), session_id=encoded
+            agent_id=agent_id, cli=key, session_id=encoded
         )
         return {
             "applied": True,
+            "duplicate": False,
+            "line": normalized_line,
+            "request_id": token,
             "session_id": record["session_id"],
             "turns": record["turns"],
             "total_tokens": record["total_tokens"],
             "rotate_requested_at": _iso(stamp),
             "rotate_reason": text,
             "message": "已登记；下一个轮次边界换新会话，当前轮不中断",
+        }
+
+
+class ConsumeSessionRotate:
+    """listener 成功换会话后清掉**待处理**标记 `ra`/`rr`（CAS），保留 `rq` 供幂等。
+
+    - 只清当前记录仍等于目标请求的那一份：若期间来了更新的请求（不同 id 或不同时间），
+      返回 `consumed=false` 并保留新请求；
+    - `rq` 不清：作为「最近已应用的请求 id」，之后同一请求的重复投递返回 duplicate
+      而不会再切一次；新的不同 id 请求会覆盖它并重新登记。
+    """
+
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(
+        self,
+        *,
+        agent_id: UUID,
+        cli: str | None,
+        request_id: str = "",
+        requested_at: float = 0.0,
+        line: str = "",
+    ) -> dict[str, Any]:
+        if not cli or cli not in ACP_REUSE_CLIS:
+            return {"consumed": False, "reason": "非 ACP 传输"}
+        normalized_line = normalize_line(line)
+        if normalized_line == "__invalid__":
+            return {"consumed": False, "reason": "会话线格式非法"}
+        key = session_store_key(cli, normalized_line)
+        raw = await self.conversations.get_cli_session(agent_id=agent_id, cli=key)
+        record = decode_session(raw)
+        if record is None:
+            return {"consumed": False, "reason": "没有会话记录"}
+        if record["rotate_requested_at"] <= 0:
+            return {"consumed": False, "reason": "没有待消费的轮换请求"}
+        token = " ".join(str(request_id or "").split())[:16]
+        if token and record.get("rotate_request_id") and record.get("rotate_request_id") != token:
+            return {"consumed": False, "reason": "记录里是另一个更新请求，保留"}
+        if requested_at > 0 and abs(record["rotate_requested_at"] - float(requested_at)) > 0.001:
+            return {"consumed": False, "reason": "记录已被更新，保留"}
+        data = json.loads(record["raw"])
+        data.pop("ra", None)
+        data.pop("rr", None)
+        # `rq` 保留为最近已应用请求 id（幂等记忆），不随消费清掉
+        await self.conversations.set_cli_session(
+            agent_id=agent_id,
+            cli=key,
+            session_id=json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+        )
+        return {
+            "consumed": True,
+            "line": normalized_line,
+            "session_id": record["session_id"],
+            "request_id": record.get("rotate_request_id") or token,
         }
 
 

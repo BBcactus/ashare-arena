@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date
 from typing import Annotated, Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi.encoders import jsonable_encoder
@@ -3773,17 +3773,20 @@ async def output_read(
 
 
 @server.tool(
-    description="请求在**下一个轮次开始时**换一个新会话（ACP 传输专用）。"
-    "不会打断当前轮：这里只给服务端会话记录打标记（ra/rr），listener 在本轮收尾后的"
-    "下一个轮次边界执行「归档旧会话 → 清记录 → 新开会话」，新会话第一轮带交接摘要。"
+    description="请求在**下一个轮次开始时**换一个新会话（ACP 传输专用，只作用于当前会话线）。"
+    "不会打断当前轮：服务端只给当前线路（私聊默认线或当前群聊房间线，按本轮会话定位）的"
+    "会话记录打标记（ra/rr/rq），listener 在本轮收尾后的下一个轮次边界执行「归档旧会话 → "
+    "新开会话」，新会话第一轮带最小有界交接卡（任务/规则引用、未决承诺、进度/消息边界）。"
+    "只在请求后的**下一轮生效一次**：成功换会话后服务端消费标记并保留请求 id，重启/重复投递/"
+    "同一 request_id 重试都不会再切一次；新会话本身带交接卡，不需要你再复述历史。"
     "何时用：话题彻底换了、旧上下文只会干扰判断时；或你判断这条会话已经太长。"
-    "不用为了省 token 频繁调——累计吞吐到 200M 有自动保险丝（listener 侧阈值可配）。"
     "参数：reason 可选，一句话说明为什么换（最多 24 字符会进记录、进度与日志）。"
     "返回：fact.applied=true + session_id/turns/total_tokens/rotate_requested_at/"
-    "rotate_reason/message（已登记，下一轮生效）。"
-    "不适用时 applied=false + fact.reason：非 ACP 传输（cli 传输没有会话可换）/ 没有可轮换的"
-    "会话记录（下一轮本来就是新会话）/ ACP 会话复用已关闭。这些不是错误，不要重试。"
-    "失败：走 gap；标记一次就够，重复调用只是刷新时间戳与原因。"
+    "rotate_reason/request_id/duplicate/message；同一请求重复投递返回 duplicate=true。"
+    "不适用时 applied=false + fact.reason：非 ACP 传输（CLI 传输或非 claude/codex）/ 当前按 CLI "
+    "传输运行 / 没有可轮换的会话记录 / ACP 会话复用已关闭。这些不是错误，不要重试，也不要"
+    "假装已换；新会话本来就靠交接卡接续。"
+    "失败：走 gap。"
 )
 async def session_rotate(
     reason: Annotated[
@@ -3796,7 +3799,9 @@ async def session_rotate(
 ) -> dict[str, Any]:
     try:
         return await _request(
-            "POST", "/api/v1/agent/session/rotate", json={"reason": reason}
+            "POST",
+            "/api/v1/agent/session/rotate",
+            json={"reason": reason, "request_id": uuid4().hex[:16]},
         )
     except ArenaError as exc:
         return _gap(exc)

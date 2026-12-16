@@ -1826,6 +1826,8 @@ last_sequence  bigint  -- 事件序号水位，UPDATE ... RETURNING 原子分配
 cli_sessions   jsonb   -- {cli_name: session_id}，listener 下一轮 --resume 续用；
                        -- ACP 记录键 acp:<cli>，历史键 acp:<cli>:history（最近 10 条，最新在前）
 acp_reuse_enabled boolean NOT NULL DEFAULT true  -- 会话复用开关（item 202，服务端配置；ARENA_ACP_REUSE 是本机覆盖）
+session_policy  jsonb NOT NULL DEFAULT '{}'  -- {mode, idle_minutes, rotate_tokens, handoff_turns}；模式 continuous/daily/idle（#362）
+session_last_switch jsonb NULL  -- listener 最近一次真正换会话：{at, reason, mode, transport, session_id 前缀, line}
 created_at / updated_at  timestamptz
 ```
 

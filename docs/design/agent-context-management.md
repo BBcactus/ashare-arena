@@ -145,7 +145,7 @@ owner 发言（origin=human:N → access=full）
 
 ### 2.5 会话轮换（item 203）算不算？
 
-不算。轮换阈值默认 200,000,000 token（`backend/app/agent/listener/acp/session_reuse.py:66`、`:326-352`），实测会话累计 token 约 1.3M，远未触发；63 行里 `rotated=false` 全量成立，交接摘要（`daemon.py:1328-1335`）一次都没出现过。**轮换是「很久才一次」的兜底，不是「每 2 轮」的原因。**
+不算。轮换阈值默认 200,000,000 token（`backend/app/agent/listener/acp/session_reuse.py:66`、`:326-352`），实测会话累计 token 约 1.3M，远未触发；63 行里 `rotated=false` 全量成立，交接卡（`daemon.py` / `handoff.py`）一次都没出现过。**轮换是「很久才一次」的兜底，不是「每 2 轮」的原因。**
 
 ### 2.6 实际序列（agent 3，used=true，节选）
 
@@ -184,7 +184,7 @@ owner 发言（origin=human:N → access=full）
 | 最近事件 | `recent` | `event.recent` | ✅ | ❌ | 有新事件就变 | `event.id` / `created_at` |
 | owner 持久指令 | `owner_notes` | `owner.notes` | ✅ | ✅ | 只在 owner 编辑时变；但续用轮每轮重发 | owner notes `updated_at` |
 | 收尾规则 | `closing` | `static.prompt` | ✅ | ✅→被 system 通道分走 | 永不变 | 代码版本 |
-| 交接摘要 | `handoff` | 轮换时 `rotation_handoff` | ✅（仅轮换） | ❌ | 轮换时变 | `rotated=true` + `rotate_reason` |
+| 交接卡 | `handoff` | 换会话时 `rotation_handoff` | ✅（仅换会话轮） | ❌ | 换会话时变 | `rotated=true` + `rotate_reason` / `session_decision.reason` |
 
 **边界建议：**
 
@@ -295,7 +295,7 @@ owner 发言（origin=human:N → access=full）
 | 端点 | 用途 | 备注 |
 |---|---|---|
 | `GET /api/v1/admin/agents/{agent_id}/context-sessions` | session 列表 | 参数 `page/page_size/from/to/cli/transport`；返回 `context_session_id`、起止、轮数、新会话/续用次数、token、来源分布、最后 verdict、listener_version、`reported` |
-| `GET /api/v1/admin/agents/{agent_id}/context-sessions/{sid}` | session 详情 | header + `turns[]`（run_id、used 变体、prompt_id、origin/access、state/outcome、chars、tool_call 数、起止） |
+| `GET /api/v1/admin/agents/{agent_id}/context-sessions/{sid}` | session 详情 | header + `session_policy`（有效重建策略、最近换会话原因、恢复/原生记忆能力三态，不含正文）+ `turns[]`（run_id、used 变体、prompt_id、origin/access、state/outcome、chars、`config_version`、`session_decision`、tool_call 数、起止） |
 | `GET /api/v1/admin/runs/{run_id}/context` | 单轮详情 | prompt 变体 + 分段正文 + 事件摘要 + user/assistant 消息 + usage；`?include=content` 控制正文 |
 | `GET /api/v1/admin/runs/{run_id}/events` | 单轮事件分页 | `kind` 过滤、游标分页、默认不带全文 |
 | 保留 `GET /admin/prompts/{id}` / `GET /admin/prompts/diff` | 原始 prompt / 两轮 diff | 新页面可直接复用 |

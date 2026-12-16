@@ -1,0 +1,212 @@
+"""daemon 轮次边界执行会话策略（#362 定稿 §2.8）：跨日复用 / 每日重建 / 空闲重建。
+
+这些用例走真实 `_run_session` 路径，但 ACP 进程用假传输，时间由种子记录的
+`ended_at` 控制，不碰真实 listener、真实会话或共享库。
+"""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.agent.listener.acp.session_reuse import (
+    SessionRecord,
+    encode_record,
+    session_key,
+    workdir_key,
+)
+from tests.listener_uuid_fixtures import AGENT_7
+from tests.test_acp_session_reuse import (
+    _ITEM,
+    ReuseClient,
+    _daemon,
+    _fake_acp,
+    _rebuild_key,
+    _result,
+)
+
+
+class PolicyClient(ReuseClient):
+    """在 ReuseClient 上补一份固定会话策略；其余行为保持真实。"""
+
+    def __init__(self, sessions: dict[str, str], policy: dict[str, Any], *, enabled: bool = True) -> None:
+        super().__init__(sessions)
+        self.policy = dict(policy)
+        self.policy_enabled = enabled
+
+    async def session_policy(self) -> dict[str, Any]:
+        return {
+            "policy": dict(self.policy),
+            "effective": {"reuse_enabled": self.policy_enabled},
+        }
+
+
+def _client(tmp_path: Path, policy: dict[str, Any], *, ended_at: float, **over: Any) -> PolicyClient:
+    record = SessionRecord(
+        session_id="sess-old",
+        workdir=workdir_key(tmp_path / f"agent-{AGENT_7}"),
+        ended_at=ended_at,
+        stop_reason="end_turn",
+        rebuild_key=_rebuild_key(),
+        **over,
+    )
+    return PolicyClient({session_key("claude"): encode_record(record)}, policy)
+
+
+async def test_continuous_policy_reuses_across_days_and_refreshes_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """默认 continuous：跨北京自然日也不换会话，但下一轮必须显式声明事实过期。"""
+    from app.agent.listener import daemon as listener_mod
+
+    now = time.time()
+    client = _client(tmp_path, {}, ended_at=now - 2 * 86400, turns=4, total_tokens=1000)
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(reused=True, session_id="sess-old", tokens=3)]),
+    )
+
+    outcome = await listener._run_session(_ITEM)
+
+    assert outcome is not None and outcome.outcome == "acted"
+    assert calls[0]["resume_session_id"] == "sess-old"
+    assert "跨日刷新" in calls[0]["prompt"]
+    assert "as_of" in calls[0]["prompt"]
+    # 没有真的换会话，就不该上报「换会话原因」
+    assert client.switch_reports == []
+
+
+async def test_daily_policy_rebuilds_across_day_and_reports_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.agent.listener import daemon as listener_mod
+
+    client = _client(
+        tmp_path, {"mode": "daily"}, ended_at=time.time() - 2 * 86400, turns=4
+    )
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(tokens=3)]),
+    )
+
+    await listener._run_session(_ITEM)
+
+    assert calls[0]["resume_session_id"] == ""
+    assert "交接卡（上一会话已切换，你是接手的新会话）" in calls[0]["prompt"]
+    assert "每日重建" in calls[0]["prompt"]
+    assert client.switch_reports
+    assert "北京自然日" in client.switch_reports[-1]["reason"]
+    assert client.switch_reports[-1]["mode"] == "daily"
+
+
+async def test_daily_policy_keeps_session_within_same_beijing_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """daily 不是「每轮重建」：同一天内仍复用，只是跨日才换。"""
+    from app.agent.listener import daemon as listener_mod
+
+    client = _client(tmp_path, {"mode": "daily"}, ended_at=time.time() - 60, turns=4)
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(reused=True, session_id="sess-old", tokens=3)]),
+    )
+
+    await listener._run_session(_ITEM)
+
+    assert calls[0]["resume_session_id"] == "sess-old"
+    assert "交接卡（上一会话已切换，你是接手的新会话）" not in calls[0]["prompt"]
+    assert client.switch_reports == []
+
+
+async def test_idle_policy_rebuilds_only_after_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.agent.listener import daemon as listener_mod
+
+    client = _client(
+        tmp_path,
+        {"mode": "idle", "idle_minutes": 30},
+        ended_at=time.time() - 31 * 60,
+        turns=4,
+    )
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(tokens=3)]),
+    )
+
+    await listener._run_session(_ITEM)
+
+    assert calls[0]["resume_session_id"] == ""
+    assert client.switch_reports and "空闲后重建" in client.switch_reports[-1]["reason"]
+
+
+async def test_rotate_request_is_consumed_on_current_line_after_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agent 请求轮换：换会话成功后按当前会话线消费，重复投递不会下一轮再切。"""
+    from app.agent.listener import daemon as listener_mod
+
+    client = _client(
+        tmp_path,
+        {},
+        ended_at=time.time() - 60,
+        turns=2,
+        rotate_requested_at=time.time() - 5,
+        rotate_reason="换话题",
+        rotate_request_id="req-1",
+    )
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(tokens=3)]),
+    )
+
+    await listener._run_session(_ITEM)
+
+    assert calls[0]["resume_session_id"] == ""
+    assert client.consumed_rotates == [
+        {"request_id": "req-1", "requested_at": client.consumed_rotates[0]["requested_at"], "line": ""}
+    ]
+    assert client.switch_reports and "agent 请求" in client.switch_reports[-1]["reason"]
+
+
+async def test_recover_failure_is_visible_and_not_faked_as_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """复用判定通过但 session/load 失败：新开会话、原因可查，prompt 明确说旧步骤不作数。"""
+    from app.agent.listener import daemon as listener_mod
+
+    client = _client(tmp_path, {}, ended_at=time.time() - 60, turns=2)
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(session_id="sess-new", tokens=3, load_failed=True)]),
+    )
+
+    await listener._run_session(_ITEM)
+
+    from app.agent.listener.acp.transport import LOAD_FAILED_NOTICE
+
+    # 提示语由 transport 在真正发给 adapter 的 prompt 末尾追加（见 LOAD_FAILED_NOTICE）
+    assert "会话恢复失败" in LOAD_FAILED_NOTICE
+    assert client.switch_reports
+    assert "恢复失败" in client.switch_reports[-1]["reason"]
+    assert client.switch_reports[-1]["transport"] == "acp"

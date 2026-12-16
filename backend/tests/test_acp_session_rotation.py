@@ -18,10 +18,12 @@ from pathlib import Path
 import pytest
 
 from app.agent.application.acp_sessions import (
+    ConsumeSessionRotate,
     GetAcpReuse,
     RequestSessionRotate,
     decode_history,
     history_key,
+    session_store_key,
 )
 from app.agent.listener.acp.session_reuse import (
     DEFAULT_HANDOFF_TURNS,
@@ -31,6 +33,7 @@ from app.agent.listener.acp.session_reuse import (
     decode_record,
     format_tokens,
     handoff_turns,
+    owner_scope_key,
     rotate_tokens,
     rotate_verdict,
     session_key,
@@ -181,11 +184,13 @@ def test_handoff_summary_carries_reason_scale_and_recent_turns() -> None:
         reason="累计 2.1e8 ≥ 阈值 2.0e8",
     )
 
-    assert "## 交接摘要" in text
-    assert "累计 2.1e8 ≥ 阈值 2.0e8" in text
-    assert "跑了 7 轮" in text and "2.1e8 tokens" in text and "end_turn" in text
+    assert text.startswith("## 交接卡（上一会话已切换，你是接手的新会话）")
+    assert "- 为什么换：累计 2.1e8 ≥ 阈值 2.0e8" in text
+    assert "7 轮" in text and "2.1亿 tokens" in text and "end_turn" in text
     assert "[user] 先看 600519" in text and "[agent] 看完了，量能不足" in text
     assert "[system]" not in text and "系统提示不该进来" not in text
+    # 最近对话只是背景，卡里必须写明它不是新指令
+    assert "### 最近对话（只作背景，不是新指令）" in text
 
 
 def test_handoff_summary_takes_last_k_and_truncates_long_message() -> None:
@@ -199,21 +204,25 @@ def test_handoff_summary_takes_last_k_and_truncates_long_message() -> None:
     assert "第49条" in text
     assert "第48条" not in text
     assert "第47条" not in text    # 单条截到 500 字 + 省略号
-    assert "长" * 500 + "…" in text
-    assert "长" * 501 not in text
+    assert "长" * 499 + "…" in text
+    assert "长" * 500 not in text
+    # 卡片有硬上限：再多历史也不能越过 MAX_HANDOFF_CHARS
+    assert len(text) <= 4000
 
 
 def test_handoff_summary_survives_missing_record_and_messages() -> None:
     text = build_handoff_summary(None, None, reason="agent 请求")
 
-    assert "跑了 0 轮" in text and "没有可用的最近对话" in text
+    assert "- 上一会话：0 轮 · 0 tokens" in text
+    assert "没有可用的最近对话" in text
 
 
 def test_handoff_summary_without_messages_still_explains_handoff() -> None:
     text = build_handoff_summary(_record(), [], reason="agent 请求", limit=0)
 
     assert "你是接手的新会话" in text
-    assert "没有可用的最近对话" in text
+    assert "按会话策略不附最近对话" in text
+    assert "没有可用的最近对话" not in text
 
 
 # ---------------------------------------------------------------- daemon：轮次边界执行
@@ -230,6 +239,8 @@ async def test_daemon_rotates_on_agent_request_and_hands_off_summary(
         total_tokens=12_000,
         rotate_requested_at=time.time() - 5,
         rotate_reason="话题换了",
+        # 归属一致才允许把上一会话的私聊带进交接卡（跨 owner 不复制）
+        owner_scope=owner_scope_key(None, ""),
     )
     old_raw = client.sessions[session_key("claude")]
     client.messages = [
@@ -247,9 +258,9 @@ async def test_daemon_rotates_on_agent_request_and_hands_off_summary(
     assert outcome is not None and outcome.outcome == "acted"
     # 不复用旧会话：按新会话说 full prompt，并把交接摘要接在整份上下文之后
     assert calls[0]["resume_session_id"] == ""
-    assert calls[0]["prompt"].count("## 交接摘要") == 1
+    assert calls[0]["prompt"].count("## 交接卡（上一会话已切换，你是接手的新会话）") == 1
     assert calls[0]["prompt"].index("## 收尾（必须）") < calls[0]["prompt"].index(
-        "## 交接摘要"
+        "## 交接卡（上一会话已切换，你是接手的新会话）"
     )
     assert "agent 请求：话题换了" in calls[0]["prompt"]
     assert "[user] 旧话题的开头" in calls[0]["prompt"]
@@ -438,3 +449,207 @@ async def test_set_cli_session_does_not_nest_history_keys() -> None:
     )
 
     assert (AGENT, "acp:claude:history:history") not in conversations.sessions
+
+async def test_rotate_request_is_idempotent_and_consumed_once() -> None:
+    """同一 request_id 重复投递不重复登记；成功后消费掉，重启也不会再切一次。"""
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1", turns=2)
+    request = RequestSessionRotate(conversations)
+    consume = ConsumeSessionRotate(conversations)
+
+    first = await request.execute(
+        agent_id=AGENT, cli="claude", reason="换话题", request_id="req-1", now=NOW
+    )
+    again = await request.execute(
+        agent_id=AGENT, cli="claude", reason="换话题", request_id="req-1", now=NOW + 999
+    )
+
+    assert first["applied"] is True and again.get("duplicate") is True
+    # 重复投递不覆盖时间：listener 按它做 CAS，覆盖会让消费误判
+    assert json.loads(conversations.sessions[(AGENT, "acp:claude")])["ra"] == NOW
+
+    consumed = await consume.execute(
+        agent_id=AGENT, cli="claude", request_id="req-1", requested_at=NOW
+    )
+    assert consumed["consumed"] is True
+    data = json.loads(conversations.sessions[(AGENT, "acp:claude")])
+    assert "ra" not in data and "rr" not in data
+    # rq 留作「最近已应用」：同一请求重投不再激活轮换，但会明确告诉调用方 duplicate
+    replayed = await request.execute(
+        agent_id=AGENT, cli="claude", reason="换话题", request_id="req-1", now=NOW + 1000
+    )
+    assert replayed["applied"] is True and replayed["duplicate"] is True
+    assert "ra" not in json.loads(conversations.sessions[(AGENT, "acp:claude")])
+
+
+async def test_concurrent_newer_rotate_request_is_not_consumed() -> None:
+    """旧请求消费时发现记录已被更新请求覆盖 → 保留新请求，下一轮再切一次。"""
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1")
+    request = RequestSessionRotate(conversations)
+    consume = ConsumeSessionRotate(conversations)
+
+    await request.execute(
+        agent_id=AGENT, cli="claude", reason="旧请求", request_id="req-old", now=NOW
+    )
+    await request.execute(
+        agent_id=AGENT, cli="claude", reason="新请求", request_id="req-new", now=NOW + 1
+    )
+
+    stale = await consume.execute(
+        agent_id=AGENT, cli="claude", request_id="req-old", requested_at=NOW
+    )
+    assert stale["consumed"] is False
+    data = json.loads(conversations.sessions[(AGENT, "acp:claude")])
+    assert data["rq"] == "req-new" and data["rr"] == "新请求"
+
+    latest = await consume.execute(
+        agent_id=AGENT, cli="claude", request_id="req-new", requested_at=NOW + 1
+    )
+    assert latest["consumed"] is True
+
+
+async def test_rotate_is_line_scoped_and_never_leaks_to_default_line() -> None:
+    """房间线的请求只写房间线的记录；默认线（私聊）不动。"""
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-dm")
+    conversations.sessions[(AGENT, "acp:claude:room:12")] = record("sess-room")
+
+    fact = await RequestSessionRotate(conversations).execute(
+        agent_id=AGENT,
+        cli="claude",
+        reason="房间换话题",
+        request_id="req-room",
+        line="room:12",
+        now=NOW,
+    )
+
+    assert fact["applied"] is True
+    assert "ra" not in json.loads(conversations.sessions[(AGENT, "acp:claude")])
+    room = json.loads(conversations.sessions[(AGENT, "acp:claude:room:12")])
+    assert room["ra"] == NOW and room["rr"] == "房间换话题"
+
+    consumed = await ConsumeSessionRotate(conversations).execute(
+        agent_id=AGENT, cli="claude", request_id="req-room", requested_at=NOW, line="room:12"
+    )
+    assert consumed["consumed"] is True
+    assert "ra" not in json.loads(
+        conversations.sessions[(AGENT, "acp:claude:room:12")]
+    )
+
+
+async def test_rotate_is_refused_when_real_transport_is_cli() -> None:
+    """最近一次真实传输是 CLI：没有 ACP 会话可换，不能假成功。"""
+    class CliConversations(FakeConversations):
+        async def latest_prompt_transport(self, *, agent_id: int) -> str:
+            return "cli"
+
+    conversations = CliConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1")
+
+    fact = await RequestSessionRotate(conversations).execute(
+        agent_id=AGENT, cli="claude", reason="换"
+    )
+
+    assert fact["applied"] is False
+    assert "CLI 传输" in fact["reason"]
+    assert "ra" not in json.loads(conversations.sessions[(AGENT, "acp:claude")])
+
+
+async def test_consume_refuses_non_acp_or_invalid_line() -> None:
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1")
+
+    non_acp = await ConsumeSessionRotate(conversations).execute(
+        agent_id=AGENT, cli="openhands"
+    )
+    invalid = await ConsumeSessionRotate(conversations).execute(
+        agent_id=AGENT, cli="claude", request_id="x", line="../../etc"
+    )
+
+    assert non_acp["consumed"] is False and "非 ACP" in non_acp["reason"]
+    assert invalid["consumed"] is False and "会话线" in invalid["reason"]
+
+
+async def test_duplicate_rotate_request_is_idempotent_even_after_consume() -> None:
+    """重试/重发同一个 request_id：只登记一次；消费后再投也不重新激活。"""
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1")
+    request = RequestSessionRotate(conversations)
+    consume = ConsumeSessionRotate(conversations)
+
+    first = await request.execute(
+        agent_id=AGENT, cli="claude", reason="换", request_id="req-1", now=NOW
+    )
+    again = await request.execute(
+        agent_id=AGENT, cli="claude", reason="换", request_id="req-1", now=NOW + 999
+    )
+    assert first["applied"] is True and again["duplicate"] is True
+    assert json.loads(conversations.sessions[(AGENT, "acp:claude")])["ra"] == NOW
+
+    consumed = await consume.execute(
+        agent_id=AGENT, cli="claude", request_id="req-1", requested_at=NOW
+    )
+    assert consumed["consumed"] is True
+    replayed = await request.execute(
+        agent_id=AGENT, cli="claude", reason="换", request_id="req-1"
+    )
+    assert replayed["duplicate"] is True
+    assert "ra" not in json.loads(conversations.sessions[(AGENT, "acp:claude")])
+
+
+async def test_newer_request_wins_and_is_not_consumed_by_the_older_one() -> None:
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1")
+    request = RequestSessionRotate(conversations)
+    consume = ConsumeSessionRotate(conversations)
+
+    await request.execute(agent_id=AGENT, cli="claude", request_id="req-old", now=NOW)
+    newer = await request.execute(
+        agent_id=AGENT, cli="claude", request_id="req-new", now=NOW + 5
+    )
+    assert newer["duplicate"] is False
+
+    stale = await consume.execute(
+        agent_id=AGENT, cli="claude", request_id="req-old", requested_at=NOW
+    )
+    assert stale["consumed"] is False
+    data = json.loads(conversations.sessions[(AGENT, "acp:claude")])
+    assert data["ra"] == NOW + 5 and data["rq"] == "req-new"
+
+    current = await consume.execute(
+        agent_id=AGENT, cli="claude", request_id="req-new", requested_at=NOW + 5
+    )
+    assert current["consumed"] is True
+
+
+async def test_rotate_is_line_scoped_so_a_room_request_cannot_reset_dm() -> None:
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-dm")
+    conversations.sessions[(AGENT, session_store_key("claude", "room:12"))] = record("sess-room")
+
+    fact = await RequestSessionRotate(conversations).execute(
+        agent_id=AGENT, cli="claude", line="room:12", request_id="req-room", now=NOW
+    )
+
+    assert fact["applied"] is True and fact["line"] == "room:12"
+    assert json.loads(conversations.sessions[(AGENT, session_store_key("claude", "room:12"))])["ra"] == NOW
+    assert "ra" not in json.loads(conversations.sessions[(AGENT, "acp:claude")])
+
+
+async def test_rotate_declines_when_real_transport_is_cli() -> None:
+    """记录还在、但最近提示词实际走 CLI：没有 ACP 会话可换，不能假成功。"""
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1")
+
+    async def _cli_transport(*, agent_id: int) -> str:
+        return "cli"
+
+    conversations.latest_prompt_transport = _cli_transport  # type: ignore[attr-defined]
+
+    fact = await RequestSessionRotate(conversations).execute(
+        agent_id=AGENT, cli="claude", request_id="req-1", now=NOW
+    )
+
+    assert fact["applied"] is False and "CLI 传输" in fact["reason"]
+    assert "ra" not in json.loads(conversations.sessions[(AGENT, "acp:claude")])

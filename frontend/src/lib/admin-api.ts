@@ -20,6 +20,7 @@ import type {
   AgentOutputsFact,
   OutputKind,
 } from "@/lib/agent-types";
+import type { SessionPolicyResult } from "@/lib/agent-types";
 import type { AgentTaskItem } from "@/lib/user-queries";
 import type {
   OrderItem,
@@ -3027,11 +3028,17 @@ export interface AdminContextTurn {
   total_tokens: number | null;
   usage?: ContextTokenUsage | null;
   load_failed: boolean;
+  /** 本轮软配置指纹（brief/style/订阅等变一次换一个版本，不触发重建）。 */
+  config_version?: string;
+  /** 本轮续用/重建判定：reason 非空 = 换会话原因；rotate_reason = 轮换原因。 */
+  session_decision?: { reason?: string; rotate_reason?: string; reuse_hit?: boolean };
   tool_calls: number | null;
 }
 
 export interface AdminContextSessionDetail {
   session: AdminContextSessionItem;
+  /** 有效会话策略与最近一次换会话原因（listener 上报，不含私聊正文）。 */
+  session_policy?: SessionPolicyResult | null;
   turns: AdminContextTurn[];
   turns_total: number;
 }

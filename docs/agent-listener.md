@@ -730,19 +730,28 @@ adapter 与 CLI 共用同一份凭据与上游，认证被拒时降级只是把�
 | 回复里夹着 `> **Warning:** We're changing auto mode …` | CLI 自己往 assistant 文本流里插的公告（不是 agent 写的），见 §13.9 | 已在事件层剥掉；历史上落库的旧事件不会追溯清洗 |
 | 每轮一句 `[codex-acp] MCP server ashare-arena was not started, because the Codex config already defines an MCP server with this name.` | codex 配置里已有同名 MCP，codex 整轮丢掉我们这份，见 §13.10 | 已改名避让（`ashare-arena-agent` 照传）；红的工具卡也不再出现 |
 
-#### 13.8.1 跨轮会话复用（一个 agent 一个会话，按自然日切换）
+#### 13.8.1 跨轮会话复用（每 agent 每条线一个会话，按策略重建）
 
 ACP 每轮都能 `session/new`，但那样跨轮没有会话级记忆、每轮重灌全量上下文。现在与 CLI 传输
-对齐：**每个 agent 的每个 CLI 只记一个会话号，默认一直复用，但跨北京自然日必换新**，其余只有
-明确的失效信号才重开。按自然日（不是交易日）切，是因为 owner 要「每天至少换一次 session」：
-跨交易日必然跨自然日，自然日判据不依赖 `holidays.json`、可预测、可单测。
+对齐：**每个 agent 的每个 CLI、每条会话线只记一个会话号，默认持续复用**。跨北京自然日
+**不再默认重建**——续用轮带「跨日刷新」段，时间、交易日与事实一律以本轮工具 `as_of` 为准。
+要每天换或空闲后换的 agent 在 Agent 管理页选策略（`session_policy`，服务端存
+`agent_conversation.session_policy`，见 `docs/design/agent-proactive-memory.md` §2.8）：
+
+| 策略 | 默认？ | 语义 |
+|---|---|---|
+| `continuous` | 是 | 一直复用；跨日只刷新事实，不丢上下文 |
+| `daily` | 否 | 北京自然日一变就重建，0 点后第一轮带最小交接卡 |
+| `idle` | 否 | 空闲超过 `idle_minutes` 分钟才重建；窗口为 0 时退回 continuous |
+
+环境变量只做**本机排障覆盖**，不替代 agent 自己的策略：
 
 | 开关 | 默认 | 语义 |
 |---|---|---|
-| `ARENA_ACP_REUSE` | 开 | `0` / `false` / `off` / `no` 关闭复用（下一轮 `session/new`）。关开关**不清**已存记录，重开还能接上 |
-| `ARENA_ACP_REUSE_MINUTES` | `0` | `0`＝不设空闲窗口（同日长期复用）；显式 `>0` 才按「距上轮结束超过 N 分钟就重开」执行。**跨自然日闸不受它影响**，关不掉 |
+| `ARENA_ACP_REUSE` | 开 | `0` / `false` / `off` / `no` 关闭复用（下一轮 `session/new`）。账户设置已关时**不能**被它重新打开；关开关**不清**已存记录，重开还能接上 |
+| `ARENA_ACP_REUSE_MINUTES` | `0` | `0`＝不设本机空闲窗口；显式 `>0` 时额外按「距上轮结束超过 N 分钟就重开」执行，仅供排障 |
 | `ARENA_ACP_ROTATE_TOKENS` | `200000000` | 自动轮换阈值（累计吞吐，含缓存输入）。`0` 关闭**自动**轮换，agent 主动请求仍生效；配错按默认，不拆保险丝 |
-| `ARENA_ACP_HANDOFF_TURNS` | `8` | 轮换时交接摘要带几条最近对话（`0`＝不带对话，超过服务端上限 200 按 200 截断） |
+| `ARENA_ACP_HANDOFF_TURNS` | `8` | 交接卡带几条最近对话（`0`＝不带对话；策略里的 `handoff_turns` 优先） |
 
 优先级：环境变量（`ARENA_ACP_REUSE`）> 服务端 agent 配置（`agent_conversation.acp_reuse_enabled`，
 前端设置抽屉里那个开关）> 默认值（开）。任一为关即不复用，但**都不清**已存记录。
@@ -778,7 +787,7 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
 |---|---|---|
 | `s` | session_id | `session/load` 的 `sessionId` |
 | `d` | workdir 摘要 | 复用闸之一（同 agent、同工作目录）；`os.path.normcase(abspath())` 后 sha1，大小写/斜杠不同也算同一个目录 |
-| `t` | 结束时间（epoch 秒） | 空闲窗口判定；跨自然日判定（`Asia/Shanghai` 日期，与 `now` 不同日即不复用） |
+| `t` | 结束时间（epoch 秒） | 空闲窗口与 `daily` 策略的北京日期判定；`continuous` 下跨日仍复用，只触发 prompt 的「跨日刷新」段 |
 | `r` | 结束原因 | 只有 `end_turn` 可复用；`error` / `cancel` / `timeout`（含被取消）以及将来的客户端主动切换（`switched`）都写各自的 reason，读到就不复用并清记录 |
 | `n` | 已跑轮数 | 命中时继承上一轮的值 +1，新开会话从 1 重新数 |
 | `u` | 最近一次 usage 的上下文用量 | 取本轮 `TokenUsage.total`（ACP `usage_update` 的 `totalTokens` 与平台 usage payload 的 `total_tokens` 是同一个量），换成新会话就跟着归零、不从旧会话继承 |
@@ -789,7 +798,7 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
 老记录没有 `n` / `u` / `c` / `ra` / `rr` 时按 0 / 空读，升级不用迁移；字段写了但类型不对
 （bool、负数、非整数、原因不是字符串）按脏数据处理＝不复用并清掉。
 
-**轮换（item 203）**：动态会话轮换，**只在轮次边界执行**——判断点在每轮
+**轮换（item 203 / #362）**：动态会话轮换，**只在轮次边界执行**——判断点在每轮
 `run_acp_streaming` 之前（daemon 的复用闸），本轮任何会话操作都在 `run_acp_streaming` 返回
 之后才落库，**绝不取消/打断正在跑的轮**。
 
@@ -809,25 +818,37 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
    去重——不另存一份历史）；
 2. 清 `acp:<cli>`（只清 ACP 键，CLI 裸键不动）；
 3. 写一条 `progress` 事件：`会话轮换：<原因>`；
-4. 按新开会话走：`resume_session_id=""`、全量 `build_prompt` + 交接摘要追加在整份上下文之后。
+4. 按新开会话走：`resume_session_id=""`、全量 `build_prompt` + 交接卡追加在整份上下文之后。
 
-**交接摘要**（纯函数 `build_handoff_summary`）让新会话不是从零开始：为什么换、上一会话跑了多少轮
-/累计多少 tokens/结束原因，再加最近 K 条对话（`ARENA_ACP_HANDOFF_TURNS`，默认 8；只留
-`user`/`agent` 两种角色，单条截到 500 字）。数据从服务端 `GET /api/v1/agent/chat/messages`
-取（listener 的 `ArenaClient.chat_messages`），**不读本地 sqlite/文件**；取不到就只带前三行，
-不阻断轮次。
+**交接卡**（纯函数 `build_handoff_summary`，`listener/handoff.py`）让新会话不是从零开始：
+为什么换、上一会话轮数/累计 tokens/结束原因、任务与规则引用（只给 id，不复制参数）、
+未决议程、进度/下一步、消息边界、隔离范围，加最近 K 条对话（`handoff_turns`，默认 8；
+只留 `user`/`agent`，单条截到 500 字，整卡 ≤4000 字）。数据从服务端按会话线取：群聊线只读
+房间消息；私聊线仅在 `owner_scope` 一致时读 `chat/messages`，归属变化不复制旧私聊；被撤回
+消息标 `[已撤回]`。取不到就只带结构字段，不阻断轮次；**不等待异步摘要**。
 
-**服务端只登记标记**：`RequestSessionRotate`（`agent/application/acp_sessions.py`）把 `ra`/`rr`
-写进 `acp:<cli>` 记录，不做任何会话操作；非 ACP 传输 / 复用已关 / 没有记录时返回
-`applied=false` + 原因（对 agent 不是错误，别重试）。
+**服务端只登记标记**：`RequestSessionRotate`（`agent/application/acp_sessions.py`）把
+`ra`/`rr`/`rq` 写进**当前会话线**的记录（`X-Arena-Session` 解析，非法/不属于本 agent 回默认线），
+不做任何会话操作；非 ACP 传输 / 最近一次提示词实际走 CLI / 复用已关 / 没有记录时返回
+`applied=false` + 原因（对 agent 不是错误，别重试）。`request_id` 是幂等键：重复投递同一次
+请求返回 `duplicate=true`，不会下一轮再切一次；listener 成功换会话后调
+`POST /api/v1/agent/session/rotate/consume`（CAS，`request_id + requested_at`）清掉待处理标记，
+**重启不会重播**；期间来了更新请求则 `consumed=false` 并保留新请求。
 
-**可观测**：`GET /api/v1/agent/chat/acp-reuse` 的 `current` 给当前会话快照
-（`session_id` / `turns` / `context_tokens` / `total_tokens` / `rotate_requested` /
-`rotate_reason` / `ended_at` / `stop_reason`），`null`＝当前没有可复用会话。
+**可观测**：
+- `GET /api/v1/agent/chat/acp-reuse` 的 `current` 给当前会话快照（`session_id` / `turns` /
+  `context_tokens` / `total_tokens` / `rotate_requested` / `rotate_reason` / `ended_at` /
+  `stop_reason`），`null`＝当前没有可复用会话。
+- `GET /api/v1/agent/session-policy` 给有效策略、`supported` 与最近一次换会话原因
+  （`session_last_switch`，不含私聊正文）；listener 每次真正换会话后
+  `POST /api/v1/agent/session/switch` 上报短原因、模式、实际传输和会话号前缀。
+- Admin 上下文会话详情带同一份 `session_policy`，每轮摘要带 `config_version` 与
+  `session_decision`（换会话原因 / 轮换原因），用来解释「这轮为什么换/没换」。
 
 **复用闸**（`backend/app/agent/listener/acp/session_reuse.py` 的 `reuse_verdict`，不满足的原因
 都会进日志与 `turn.timing`）：复用总开关打开 → 有记录 → 同 workdir → 上轮 `end_turn` →
-未跨北京自然日 →（可选的）空闲窗口未超。命中后：
+`rebuild_key` 未变 → 时间记录可信 → 按 `session_policy` 判定（`daily` 跨北京日 / `idle` 超窗才
+重建，`continuous` 跨日不重建）。命中后：
 
 1. `session/load`（参数 `{sessionId, cwd, mcpServers}`，以 adapter 协议定义为准）在读到的
    `agentCapabilities.loadSession === true` 时才发；未声明就跳过，直接 `session/new`。
@@ -1585,7 +1606,7 @@ acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17）�
 > 详细取舍见 `docs/prompt-management.md` §15.2。
 
 一轮唤醒的 prompt 分两份：**static**（`## 一、你是谁` / `## 三、你能用什么工具` / `## 收尾（必须）`）
-与 **dynamic**（`## 二、现在什么情况` / `## 四、owner 的持久指令` / 交接摘要）。static 跨唤醒不变，
+与 **dynamic**（`## 二、现在什么情况` / `## 四、owner 的持久指令` / `## 本轮生效配置` / 交接卡）。static 跨唤醒不变，
 dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N 条事件」的计数与 `event_list` 入口，
 不再贴事件内容（原先的 `## 最近事件` 段）也不再贴记忆（`## 上次你留了什么` 段）。
 

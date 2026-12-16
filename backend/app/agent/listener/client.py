@@ -231,6 +231,82 @@ class ArenaClient:
         response.raise_for_status()
         return self._unwrap(response.json())
 
+    async def session_policy(self) -> dict[str, Any]:
+        """读服务端下发的会话策略；失败返回空 dict（按默认 `continuous` 跑）。
+
+        策略是优化，不是安全边界：拿不到时不能因此拒绝唤醒，也不能伪造「已重建」。
+        """
+        try:
+            response = await self._shared().get(
+                self._url("/agent/session-policy"), headers=self._headers
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            return fact if isinstance(fact, dict) else {}
+        except Exception:  # noqa: BLE001 - 服务端不可达时退回默认策略
+            logger.warning("读取 session_policy 失败，按默认策略继续")
+            return {}
+
+    async def report_session_switch(
+        self,
+        *,
+        reason: str,
+        mode: str = "",
+        transport: str = "",
+        session_id: str = "",
+    ) -> None:
+        """上报最近一次换会话原因（短句）；失败只记日志，不影响轮次。"""
+        try:
+            await self._post(
+                "/agent/session/switch",
+                {
+                    "reason": reason,
+                    "mode": mode,
+                    "transport": transport,
+                    "session_id": session_id,
+                },
+            )
+        except Exception:  # noqa: BLE001 - 只是解释性信息
+            logger.warning("上报 session switch 失败（reason=%s）", reason)
+
+    async def consume_session_rotate(
+        self, *, request_id: str = "", requested_at: float = 0.0, line: str = ""
+    ) -> dict[str, Any]:
+        """消费轮换标记（成功换会话后调用）；失败返回空 dict，下一轮会再尝试。"""
+        try:
+            response = await self._shared().post(
+                self._url("/agent/session/rotate/consume"),
+                json={"request_id": request_id, "requested_at": requested_at, "line": line},
+                headers=self._headers,
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            return fact if isinstance(fact, dict) else {}
+        except Exception:  # noqa: BLE001 - 消费失败不是轮次失败
+            logger.warning("消费 session rotate 失败（request_id=%s）", request_id)
+            return {}
+
+    async def room_messages(
+        self, room_id: int, *, limit: int = 8, before_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """取当前房间会话线最近几条消息（交接卡用；只返回本房间可见消息）。"""
+        try:
+            params: dict[str, Any] = {"limit": max(1, min(int(limit), 50))}
+            if before_id is not None:
+                params["before_id"] = int(before_id)
+            response = await self._shared().get(
+                self._url(f"/agent/rooms/{int(room_id)}/messages"),
+                params=params,
+                headers=self._headers,
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            items = fact.get("items") if isinstance(fact, dict) else None
+            return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+        except Exception:  # noqa: BLE001 - 交接取不到就只给元数据，不能让轮次失败
+            logger.warning("读取房间 %s 消息失败（交接卡只给元数据）", room_id)
+            return []
+
     # -- 记忆文件快照（item 243 S4，`docs/agent-memory.md` §3）-------------
 
     async def memory_files(self, agent_id: str) -> list[dict[str, Any]] | None:

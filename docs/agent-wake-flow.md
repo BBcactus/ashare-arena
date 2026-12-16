@@ -475,7 +475,7 @@ fallback_reason` 三个字段（`backend/app/analysis/domain/wake_snapshot.py`�
 
 ### 4.1 实际结构
 
-listener 从 claim 取得触发事实、会话号和当次权限，再调用身份、环境、重建键和近期事件接口，生成本轮 `WakeContext`。全量 prompt 的静态段按平台、身份、owner、比赛、角色、打法、能力、工具、订阅、当前配置、收尾契约排列，部分段有内容时才出现。动态段带本轮事件、当次授权、事件增量、行情变化和 owner 留言等。续用会话发送增量；上下文边界改变时可重建，轮换时可以附交接摘要。[上下文组装](../backend/app/agent/listener/daemon.py) · [提示词分段和裁剪](../backend/app/agent/listener/prompt.py)
+listener 从 claim 取得触发事实、会话号和当次权限，再调用身份、环境、重建键和近期事件接口，生成本轮 `WakeContext`。全量 prompt 的静态段按平台、身份、owner、比赛、角色、打法、能力、工具、订阅、当前配置、收尾契约排列，部分段有内容时才出现。动态段带本轮事件、当次授权、事件增量、行情变化和 owner 留言等。续用会话发送增量；上下文边界改变时可重建，换会话轮附最小交接卡。[上下文组装](../backend/app/agent/listener/daemon.py) · [提示词分段和裁剪](../backend/app/agent/listener/prompt.py)
 
 - 触发本轮的事实直接取自 `event_payload`。资讯批次逐条显示来源、标题等信息，并提示全批调用一次 `wake_done`。
 - 其他近期事件只提示增量与 `event_list` 查询入口。进程内游标记录上轮见过的最大事件 ID，窗口最多 10 条。desk 和笔记由 Agent 按需读取，记忆文件在有索引时提供入口。

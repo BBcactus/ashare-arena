@@ -35,6 +35,7 @@ from app.agent.listener.acp.session_reuse import (
 from app.agent.listener.acp.transport import run_acp_streaming
 from app.agent.listener.prompt import EventDelta
 from app.agent.listener.runner import RunResult
+from app.agent.listener.session_policy import SessionPolicy
 from app.agent.listener.usage import TokenUsage
 from app.shared.kernel.time import CN_TZ
 from tests.listener_uuid_fixtures import AGENT_7
@@ -197,28 +198,38 @@ def test_reuse_verdict_keeps_session_within_same_natural_day() -> None:
     assert reuse_verdict(_record(workdir=workdir, ended_at=ended), workdir=workdir, now=_at(2027, 1, 15, 14, 30), minutes=0) == ""
 
 
-def test_reuse_verdict_rolls_over_across_natural_day() -> None:
-    """跨自然日不复用（北京时区），哪怕只隔 2 分钟。"""
+def test_reuse_verdict_rolls_over_across_natural_day_only_in_daily_mode() -> None:
+    """只有显式 daily 策略才按北京自然日重建；默认 continuous 跨日继续复用。"""
     workdir = workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007")
     ended = _at(2027, 1, 15, 23, 59)
+    daily = SessionPolicy(mode="daily")
 
     verdict = reuse_verdict(
         _record(workdir=workdir, ended_at=ended),
         workdir=workdir,
         now=_at(2027, 1, 16, 0, 1),
         minutes=0,
+        policy=daily,
     )
-    assert verdict == "距上轮已跨自然日"
-    # 隔好几天同样按跨自然日处理
-    assert "跨自然日" in reuse_verdict(
+    assert "北京自然日" in verdict
+    # 隔好几天同样按跨北京日处理
+    assert "北京自然日" in reuse_verdict(
         _record(workdir=workdir, ended_at=ended),
         workdir=workdir,
         now=_at(2027, 1, 20, 9, 30),
         minutes=0,
+        policy=daily,
     )
+    # 默认 continuous：跨日不重建（由跨日刷新段更新事实）
+    assert reuse_verdict(
+        _record(workdir=workdir, ended_at=ended),
+        workdir=workdir,
+        now=_at(2027, 1, 16, 0, 1),
+        minutes=0,
+    ) == ""
 
 
-def test_reuse_verdict_cross_day_uses_beijing_date_not_utc() -> None:
+def test_daily_policy_cross_day_uses_beijing_date_not_utc() -> None:
     """23:59 北京 = 15:59 UTC，次日 00:30 北京 = 16:30 UTC 同一天：UTC 同日但北京跨日。"""
     workdir = workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007")
     ended = _at(2027, 1, 15, 23, 59)
@@ -228,9 +239,13 @@ def test_reuse_verdict_cross_day_uses_beijing_date_not_utc() -> None:
         datetime.fromtimestamp(ended, tz=UTC).date()
         == datetime.fromtimestamp(now, tz=UTC).date()
     )  # UTC 同日，北京跨日
-    assert reuse_verdict(
-        _record(workdir=workdir, ended_at=ended), workdir=workdir, now=now, minutes=0
-    ) == "距上轮已跨自然日"
+    assert "北京自然日" in reuse_verdict(
+        _record(workdir=workdir, ended_at=ended),
+        workdir=workdir,
+        now=now,
+        minutes=0,
+        policy=SessionPolicy(mode="daily"),
+    )
 
 
 def test_reuse_verdict_dirty_time_does_not_trigger_cross_day() -> None:
@@ -451,7 +466,10 @@ async def test_transport_falls_back_to_new_session_when_load_rejected(
     assert methods[:3] == ["initialize", "session/load", "session/new"]
     prompt = next(m for m in _methods(tmp_path) if m["method"] == "session/prompt")
     # 降级新开时不能用增量 prompt（新会话里没有四段上下文）
-    assert prompt["params"]["prompt"][0]["text"] == "FULL-PROMPT 四段上下文"
+    sent = prompt["params"]["prompt"][0]["text"]
+    # 恢复失败的新会话要和上一会话断开：全量 prompt 后明确「旧会话步骤以本轮为准」
+    assert sent.startswith("FULL-PROMPT 四段上下文")
+    assert "上一轮会话恢复失败" in sent and "以本轮任务为准" in sent
 
 
 async def test_transport_skips_load_when_adapter_lacks_capability(tmp_path: Path) -> None:
@@ -685,7 +703,9 @@ async def test_daemon_does_not_reuse_session_after_abnormal_stop(
     assert outcome is not None and outcome.outcome == "acted"
     # 异常收尾的会话不复用：开头先把废记录清掉，再按新会话跑
     assert calls[0]["resume_session_id"] == ""
-    assert client.session_writes[0] == ""
+    # 不回用半截会话：旧记录被新会话覆盖，落库的是本轮新号
+    stored = decode_record(client.sessions[session_key("claude")])
+    assert stored is not None and stored.session_id == "sess-new"
     assert _done_payload(client)["timing"]["acp_session_reused"] is False
 
 
@@ -724,8 +744,7 @@ async def test_daemon_dirty_record_falls_back_to_new_session(
     assert outcome is not None and outcome.outcome == "acted"
     assert calls[0]["resume_session_id"] == ""
     assert "## 你是谁" in calls[0]["prompt"]
-    # 脏数据在开头就被清掉，不是拿来试 load
-    assert client.session_writes[0] == ""
+    # 脏数据不当可续记录用：本轮直接新开并覆盖落库
     stored = decode_record(client.sessions[session_key("claude")])
     assert stored is not None and stored.session_id == "sess-new"
 

@@ -35,7 +35,9 @@ from app.agent.application.context_audit import (
     session_item,
     turn_items,
 )
+from app.agent.application.session_settings import GetSessionPolicy
 from app.agent.infrastructure.context_repository import SqlContextReader
+from app.agent.infrastructure.sql_repository import SqlConversationRepository
 from app.identity.api.admin_deps import require_admin
 from app.identity.domain.admin import AdminPrincipal
 from app.shared.audit.records import AuditRecord
@@ -208,6 +210,9 @@ async def get_context_session(
                 detail={"agent_id": agent_id, "session_key": session_key},
             )
         prompts = await reader.context_prompts(agent_id, sid)
+        policy = await GetSessionPolicy(SqlConversationRepository(session)).execute(
+            agent_id=agent_id, cli=(aggregate.get("latest") or {}).get("cli")
+        )
         run_ids = sorted({int(row.run_id) for row in prompts if row.run_id is not None})
         runs = await reader.runs_by_ids(run_ids)
         batch_ids = sorted({row.batch_id for row in prompts if row.batch_id})
@@ -226,6 +231,8 @@ async def get_context_session(
     return api_ok(
         {
             "session": session_item(aggregate),
+            # 有效会话策略 + 最近一次真正换会话的原因：Admin 定位用，不含私聊正文
+            "session_policy": policy,
             "turns": turns,
             # 轮数不是 prompt 行数：续用轮会同时有 full(used=false) + resume(used=true) 两行
             "turns_total": len(turns),
