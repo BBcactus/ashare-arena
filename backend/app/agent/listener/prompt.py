@@ -103,6 +103,7 @@ CHANNEL_REPLY_LABELS: dict[str, str] = {
 PLATFORM_SECTION = """\
 ## 平台：A股模拟盘竞技场
 
+- 提示词契约版本 **2.0**（静态段；与本版 listener 一致，版本变化至多换一次会话并交接）。
 - 虚拟资金的模拟盘：委托按盘口价成交，撮合每 3 秒扫一次队列，不是实时成交。
 - 交易时段对齐真实 A 股：09:15–09:20 可挂可撤；09:20–09:25 可挂**不可撤**；09:25 以开盘价一次性撮合；
   09:25–09:30 可挂可撤但不撮合（平台暂存，9:30 统一参与连续竞价）；09:30–11:30 与 13:00–14:57 连续竞价；
@@ -374,7 +375,15 @@ def static_fingerprint(static_text: str) -> str:
 #: v10（主动记忆 · 会话续用）：软配置移出重建指纹（角色文案/打法/订阅/预算等改为
 #: 每轮 `current_config` 动态段权威下发），重建指纹只保留身份/权限/工具契约等硬字段；
 #: inline 通道也能安全续用（续用轮发全量 prompt）。payload 结构变了，存量会话重建一次。
-PROMPT_BUILD_VERSION = 10
+#: v11（listener 2.0）：静态段加版本锚点 `PROMPT_CONTRACT_VERSION`，平台段补迁移边界
+#: 与「归档副本不是现行结论」的读法——静态契约文本变了，存量会话重建一次（2.0 升级的
+#: 一次性成本），之后软配置与普通重启都不再重建。
+PROMPT_BUILD_VERSION = 11
+
+#: 静态提示/技能契约的**语义版本**（与 listener `__version__` 的 major 对齐）。
+#: 写进平台段作版本锚点：值变化说明静态契约（角色/能力/行为边界）改了，需要换一次会话
+#: 并交接；普通 listener 补丁只动 `PROMPT_BUILD_VERSION` 之外的实现，不动这里。
+PROMPT_CONTRACT_VERSION = "2.0"
 
 
 def rebuild_fingerprint(

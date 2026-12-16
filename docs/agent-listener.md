@@ -1257,7 +1257,13 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **1.2.28**（1.2.28：到点承诺的 full/resume prompt 补「本轮任务：兑现承诺」动态段——只读工具、产物、北京截止与议程 id；1.2.27：`memory/disciplines/` 纪律与习惯保留命名空间只随服务端同步并权威覆盖本地（本地手改/删除不上传、不复活 withdrawn 墓碑），普通记忆同步不能写/删该目录；配置快照与复盘提示接入 `discipline_list`/`discipline_propose`/`memory_scene`，唤醒工具分组带上主动记忆工具；1.2.26：`memory/session/` 摘要只读下发，普通同步不上传/不删除，撤回或失权后服务端不再下发的本地副本会在下次唤醒同步时删除；1.2.25：主动回忆段对撤回消息只给标识/时间、交接卡与摘要不抄撤回正文；1.2.24：批成员正文被截断时在 prompt 里自称「已截断」并给出 `event_list(event_ids=[...])` 取详情入口；1.2.22：混合批次逐条渲染所有成员的类型/关键信息与行情成员 event_id、上下文预算超限时明确列出剩余成员待续批、prompt 支持静默期未读普通事件补看段）。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  当前发布版本 **2.0.0**（2.0.0：**工作区迁移契约**——新机/重装时安装器只接回「已上传的
+  AGENTS/SOUL/MEMORY/合规 memory 文件 + 服务端会话摘要」，平台模板被 agent/owner 改过时先备份进
+  `memory/archive/` 再升级，归档副本不进普通记忆索引、图谱、`memory_search(source="topic")` 与场景召回；
+  自建资产（`tools/`、自建 Skill、`runs/`、`outputs/`、程序依赖、CLI 原生会话）只给可见迁移提示、
+  不伪称自动恢复。静态提示/技能契约加版本锚点 `PROMPT_CONTRACT_VERSION`，2.0 的硬契约变化
+  **至多触发一次**带原因与交接卡的会话重建，之后重启/重连稳定续用；`workspace_migration` 能力位
+  让服务端识别「这一版 listener 懂迁移边界」。1.2.28：到点承诺的 full/resume prompt 补「本轮任务：兑现承诺」动态段——只读工具、产物、北京截止与议程 id；1.2.27：`memory/disciplines/` 纪律与习惯保留命名空间只随服务端同步并权威覆盖本地（本地手改/删除不上传、不复活 withdrawn 墓碑），普通记忆同步不能写/删该目录；配置快照与复盘提示接入 `discipline_list`/`discipline_propose`/`memory_scene`，唤醒工具分组带上主动记忆工具；1.2.26：`memory/session/` 摘要只读下发，普通同步不上传/不删除，撤回或失权后服务端不再下发的本地副本会在下次唤醒同步时删除；1.2.25：主动回忆段对撤回消息只给标识/时间、交接卡与摘要不抄撤回正文；1.2.24：批成员正文被截断时在 prompt 里自称「已截断」并给出 `event_list(event_ids=[...])` 取详情入口；1.2.22：混合批次逐条渲染所有成员的类型/关键信息与行情成员 event_id、上下文预算超限时明确列出剩余成员待续批、prompt 支持静默期未读普通事件补看段）。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
   `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。扫描按版本号 token 匹配
@@ -1380,6 +1386,37 @@ Set-Content .\api-key.txt -Value '<key>' -NoNewline -Encoding ascii
 - **版本号没变 ≠ 更新失败**：自动更新是「先退出（退出码 75）再被启动器拉起来」，`listener_version` 仍是旧的
   说明它还没重启过（`_busy` 时只在下一轮心跳切），等空闲或手动 `-Action update`。
 - 四条运维命令（`install` / `update` / `status` / `uninstall`）与退出码约定见 §13.1、§15。
+
+### 15.4 工作区迁移与升级保护（listener 2.0）
+
+`2.0.0` 起把「换机器 / 重装 listener 之后什么会回来」写成可核对的契约，而不是口头承诺：
+
+| 资产 | 会不会自动接回 | 说明 |
+|---|---|---|
+| 已上传的 `AGENTS.md` / `SOUL.md` / `MEMORY.md` | ✅ | 服务端快照权威；空工作区**先拉服务端文件再决定写不写模板**，新模板不会抢先覆盖 owner 内容 |
+| 合规 `memory/**` 文件 | ✅ | 只补不动；本地改过未上传的走 409 保留两份（`*.server.md`） |
+| 服务端会话摘要（`memory/session/`） | ✅ | 只读下发，本地手改/删除不上传、不复活 |
+| `memory/disciplines/` 纪律/习惯 | ✅ | 保留命名空间，服务端权威；改纪律走 `discipline_propose` |
+| 本地改过但没上传的那一轮 | ❌ | 快照语义的必然代价；`wake/done` 之前上传是为了把窗口压到最小 |
+| `tools/` 下自建脚本、自建 Skill | ❌ | installer 只给**可见迁移提示**，不伪称已恢复 |
+| `runs/`、`outputs/`、程序依赖、CLI 原生会话 | ❌ | 同上；要保留自己带走 |
+
+- **模板升级保护**：`AGENTS_TEMPLATE_VERSION` 变高时，若 `AGENTS.md` 被 agent/owner 改过
+  （当前 sha ≠ 上次下发 sha），先把原文备份到 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`
+  （同日再改 `-2`/`-3`）再写新模板；`SOUL.md` / `MEMORY.md` 永不覆盖。首次空目录接回同一
+  agent 时先拉服务端文件，再决定是否写模板——服务端优先，新模板不抢先覆盖。
+- **归档不是现行结论**：`memory/archive/**` 是留档副本，**不进**普通记忆索引、记忆图谱、
+  `memory_search(source="topic")` 与场景召回；回看用 Read 或显式
+  `memory_search(source="topic", path_prefix="memory/archive/")`。这条排除由
+  `domain/memory_files.py::is_archive_path()` 统一判定（索引 / 图谱 / 搜索三处同源）。
+- **提示词版本锚点**：静态段写「提示词契约版本 **2.0**」（`prompt.PROMPT_CONTRACT_VERSION`，
+  与 `__version__` major 对齐）。硬契约变化**至多触发一次**带原因与最小有界交接卡的会话重建，
+  之后普通重启、软配置（brief / 打法 / 订阅 / 盯盘 / 显示名）变化都不换会话。
+- **能力位**：`CAPABILITIES` 里的 `workspace_migration` 让服务端识别「这一版 listener 懂迁移
+  边界」，前端据此显示升级/迁移提示；老 listener 没有这一位时按「未知」处理，不误报。
+- **验收**：`backend/tests/test_memory_files.py`（首装 / 重装 / 归档排除 / 服务端优先）、
+  `test_prompt_rebuild_key.py`（重启续用 / 硬契约一次重建 / 软配置不换会话）与
+  `test_install_integrity.py`（安装器心跳安全）共同钉死；隔离 A/B 见 Item 524 交付报告。
 
 ## 16. 技能包自动同步（item 199）
 
@@ -1651,7 +1688,16 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   `data.get("rk", data.get("sh", ""))`——老记录存的是静态文本哈希，算法不同必然不等，**每个 agent 首次唤醒
   换一次会话**。`rebuild-key` 由 `GET /api/v1/agent/environment/rebuild-key` 每轮提供（轻查询，
   `GET /api/v1/agent/environment` 才是组装时才调的完整快照）。
-- **长度守卫**：static ≥ 20000 字一律退回 inline 并打 warning（常量段涨这么大说明有人塞了动态内容）。
+- **契约版本锚点 `PROMPT_CONTRACT_VERSION`（listener 2.0）**：静态段首行写「提示词契约版本 **2.0**」，
+  对应 `prompt.py` 的 `PROMPT_CONTRACT_VERSION`（与 `listener/__init__.py` 的 `__version__` major 对齐）。
+  它和 `PROMPT_BUILD_VERSION` 是两件事：`PROMPT_BUILD_VERSION`（当前 11）是**缓存键**——只在静态段结构/文案
+  真变时 +1，触发一次性的会话重建；`PROMPT_CONTRACT_VERSION` 是**给人看的语义版本**，用来解释「为什么这一轮
+  换了会话」。硬契约变化（如 2.0 的迁移边界、分层提醒）**至多触发一次**带原因（progress「配置需要重建会话
+  （old→new）」）与最小有界交接卡的重建，之后普通重启、软配置（brief / 打法 / 订阅 / 盯盘 / 显示名）变化
+  **都不换会话**，同一会话重启/重连稳定续用（`test_rebuild_key.py` / `test_prompt_rebuild_key.py` 钉死）。
+  不要把每次小补丁都做成重建——`rebuild_key` 只看硬边界，软配置走每轮动态 `current_config` 段。
+- **长度守卫**：static ≥ 100000 字（`STATIC_PROMPT_MAX_CHARS`）一律退回 inline 并打 warning（常量段涨这么大
+  说明有人塞了动态内容）。
 - **审计**：这一轮走哪条通道会随 prompt 快照上报（`run_prompt.system_channel` / `system_chars`，
   通道取值 `inline` / `cli_flag` / `acp_session_new` / `reused`），后台 Prompt 审计 tab 的徽章就来自这两列；
   老 listener 不传时为空，页面不画徽章。**同一份快照还带 `context_session_id`（item 243 S1b）**——

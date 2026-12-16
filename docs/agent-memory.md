@@ -283,6 +283,13 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
 
 ## 8. 已知缺口（写清楚，别当行为正确）
 
+- **归档命名空间 `memory/archive/`**：平台模板升级（`AGENTS_TEMPLATE_VERSION` 变高）覆盖前，会把
+  agent/owner 改过的 `AGENTS.md` 备份到 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`（同日再改追加
+  `-2`/`-3`）。归档副本**不进**普通记忆索引、记忆图谱、`memory_search(source="topic")` 与场景召回——
+  它是「回看用」，不是「当前该照做的」。要显式回看归档，用
+  `memory_search(source="topic", path_prefix="memory/archive/")` 或直接 Read 具体文件。这条排除由
+  `is_archive_path()`（`domain/memory_files.py`）统一判定，索引、图谱、搜索三处同源，不要再各写一份前缀判断。
+
 - **摘要没有模型生成**：当前只有 `generator=structural` 的确定性结构摘要（来源区间 + 双方原话要点 + 状态）；有 provider 后再加模型概要，但摘要始终不能成为唤醒索引或指令来源。
 
 - **删除的边界**：`MEMORY.md` / `AGENTS.md` / `SOUL.md` 与 `memory/**/*.md` 的删除会传播；但 `memory/`

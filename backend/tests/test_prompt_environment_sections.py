@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from app.agent.listener.prompt import (
     PROMPT_BUILD_VERSION,
+    PROMPT_CONTRACT_VERSION,
     PROMPT_SECTION_KEYS,
     build_prompt,
     rebuild_fingerprint,
@@ -312,7 +313,21 @@ def test_rebuild_fingerprint_includes_competition_signature() -> None:
     # v7（工具全放开 · S1）：tools 段改为全量渲染，存量会话要重建一次
     # v8（工具全放开 · S2）：清掉「不在工具清单里」的旧可见性文案，同样要重建
     # v10（主动记忆第一片）：每轮追加「本轮生效配置」动态段，软配置不再靠重建感知。
-    assert PROMPT_BUILD_VERSION == 10
+    # v11（listener 2.0）：静态段加版本锚点与迁移边界，存量会话重建一次。
+    assert PROMPT_BUILD_VERSION == 11
+
+
+def test_prompt_contract_version_anchor_is_in_static_section() -> None:
+    """listener 2.0：静态段必须带契约版本锚点，且 major 与 listener `__version__` 对齐。
+
+    锚点给人看（解释「为什么这一轮换了会话」），`PROMPT_BUILD_VERSION` 给缓存用（只在静态段
+    真变时 +1）。两者都从同一份发布版本派生，不能各写各的。
+    """
+    from app.agent.listener import __version__ as listener_version
+
+    assert PROMPT_CONTRACT_VERSION.split(".")[0] == listener_version.split(".")[0]
+    prompt = build_prompt(_ctx())
+    assert f"提示词契约版本 **{PROMPT_CONTRACT_VERSION}**" in prompt
 
 
 def test_rebuild_fingerprint_ignores_soft_role_and_playbook_copy() -> None:

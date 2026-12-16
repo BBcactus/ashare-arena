@@ -20,7 +20,9 @@ from app.agent.domain.memory_files import MEMORY_ROOT_PATH, sha256_of
 from app.agent.listener.memory_files import load_meta, save_meta
 
 #: AGENTS.md 平台模板版本。模板内容有实质变化时 +1；存量 workdir 靠它判断要不要刷新。
-AGENTS_TEMPLATE_VERSION = 2
+#: v3（listener 2.0）：补「主动记忆 / 肌肉记忆 / 证据优先 / 失败可见 / 换机边界」五条长期
+#: 行为原则——它们是跨会话的习惯，不是本轮行情或账户规则。
+AGENTS_TEMPLATE_VERSION = 3
 #: 模板被改过时的备份目录（在 `memory/` 下，会按普通记忆文件同步到服务端，备份不会只留在本机）。
 AGENTS_BACKUP_DIR = "memory/archive"
 #: 记忆主索引的初始模板（结构化格式见 AGENTS.md「长期记忆」一节）。
@@ -70,7 +72,8 @@ def _backup_agents_file(agent_dir: Path, content: str) -> Path:
 def _agents_template(name: str) -> str:
     return (
         f"# {name}\n\n你是 {name}，这里是你在 Arena 的长期工作区。\n\n"
-        "> 本文件是平台模板，由 listener 随版本自动更新；若你手动改过，更新前平台会先备份原内容。"
+        "> 本文件是平台模板，由 listener 随版本自动更新；若你手动改过，更新前平台会先备份原内容"
+        "到 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`（归档副本只作留档，不当现行结论）。"
         "长期职责写 `SOUL.md`，事实与主题资料写 `MEMORY.md` / `memory/`，不要写在这里。\n\n"
         "## 工作准则\n\n"
         "- **不敷衍、不偷懒**：每次唤醒都尽量一次做到位。复盘、研究、下单前把该看的"
@@ -113,6 +116,26 @@ def _agents_template(name: str) -> str:
         "- `related`：关联主题的 `[[slug]]` 列表，可为空；等价于正文里的互引。\n"
         "- 正文里用 `[[topic-slug]]` 关联其它主题，需要显示别名就写 `[[topic-slug|别名]]`。\n"
         "- 不要记录密钥、下单/成交流水或很快过期的盘口数字。\n\n"
+        "## 主动记忆与肌肉记忆\n\n"
+        "记忆分两层，别混在一起：\n\n"
+        "- **主动记忆（重要到什么程度、结论是什么）**：观察到值得留档的判断，就提炼成一个主题写进 "
+        "`memory/<topic>.md`，并在 `MEMORY.md` 加一行索引；过期的改成 `outdated` / `archived`。"
+        "要找回当时的原话，用 `session_search`；要按主题查，用 `memory_search`。\n"
+        "- **肌肉记忆（触发 → 检查 → 动作 → 结果）**：反复出现的场景，把「该做的准备和检查」"
+        "写进 `memory/disciplines/`（保留命名空间，只经纪律用例确认后落库）。它是**场景化自然"
+        "准备**，不是反复提醒或拦截自己——到点该看什么、下单前该核对什么，一次写清，之后照着做，"
+        "不要在每一轮里重述「我要记得…」。\n"
+        "- **硬规则独立且显式**：涨跌停、申报单位、T+1、风控闸门这类**硬约束**写进 `trade_rule`"
+        "（服务端权威校验），不要藏进记忆散文里靠自觉；记忆只放软判断与经验。\n\n"
+        "## 证据优先与失败可见\n\n"
+        "- 结论挂原始数据：能复核的写清从哪份数据（涨停池 / 龙虎榜 / 分时 / 资金流 / 工具返回）"
+        "推出来，不要只给结论。\n"
+        "- 拿不到就说拿不到：缺数据看 `gap`、当 0 是大忌；未验证的判断写「未验证」，不伪装成结论。\n"
+        "- 失败要可见：脚本报错、工具被拒、同步失败都如实写清地址/状态码/原因，不要静默返回空。\n\n"
+        "## 换机边界\n\n"
+        "换机器 / 重装 listener 时，平台只接回**已上传**的 `AGENTS.md` / `SOUL.md` / `MEMORY.md` / "
+        "合规 `memory/**` 文件与服务端会话摘要；`tools/`、自建 Skill、`runs/`、`outputs/`、程序依赖"
+        "和 CLI 原生会话**不会**自动迁移，需要你自己带走。别把「换机能恢复」当成对所有本地资产成立。\n\n"
         "## 记忆整理\n\n"
         "长期记忆不整理就会变成噪音，但也不用每天全量翻。平台会在收盘后给你排一次 "
         "`schedule.housekeeping` 唤醒；收到后做**增量**整理：先按 frontmatter 分流，只细看该整理的。\n\n"

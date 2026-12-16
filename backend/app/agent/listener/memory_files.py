@@ -31,6 +31,7 @@ from app.agent.domain.memory_files import (
     MEMORY_ROOT_PATH,
     MEMORY_SERVER_SUFFIX,
     WORKSPACE_SYNC_ROOT_PATHS,
+    is_archive_path,
     is_reserved_memory_path,
     normalize_memory_path,
     sha256_of,
@@ -250,11 +251,15 @@ def memory_index_from_files(
         )
         lines.extend(_outline(root_content))
     # `memory/session/**` 是切会话摘要的派生材料，按设计不进默认唤醒索引（§8/§11）；
-    # 要用时显式 `memory_search(source="session")` 或直接 Read。
+    # 要用时显式 `memory_search(source="session")` 或直接 Read。`memory/archive/**` 是
+    # 平台模板被改过时的留档副本（listener 2.0），同样不进索引——否则「归档」会被当成
+    # 现行结论读回来。回看用 Read 打开具体文件。
     others = sorted(
         path
         for path in files
-        if path.startswith(MEMORY_DIR_PREFIX) and not path.startswith("memory/session/")
+        if path.startswith(MEMORY_DIR_PREFIX)
+        and not path.startswith("memory/session/")
+        and not is_archive_path(path)
     )
     if others:
         if not lines:

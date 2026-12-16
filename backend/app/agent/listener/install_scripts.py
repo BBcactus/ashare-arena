@@ -58,6 +58,16 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 
 function Say([string]$Text, [string]$Color = "Gray") { Write-Host $Text -ForegroundColor $Color }
 function Section([string]$Text) { Write-Host ""; Write-Host "== $Text ==" -ForegroundColor Cyan }
+# listener 2.0：安装/重装成功后打印迁移边界。工作区同步只接回「已上传」的
+# AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件与服务端会话摘要；本地自建资产
+# 不自动迁移，必须让用户看见，否则换机时会在不知情的情况下丢东西。
+function Show-MigrationNotice {
+    Say ""
+    Say "换机 / 重装提示（listener 2.0）：" "Yellow"
+    Say "  会接回：已上传的 AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件 + 服务端会话摘要（服务端优先，新模板不覆盖）"
+    Say "  不会迁移：tools/ 下的自建脚本、自建 Skill、runs/、outputs/、程序依赖、CLI 原生会话"
+    Say "  要保留的本地资产请自己带走；备份留档在 memory/archive/，不进普通记忆索引与场景召回"
+}
 
 function Assert-BaseUrl([string]$Url, [switch]$RequireHttps) {
     # 校验 -BaseUrl：只接受 http(s)://host[:port][/safe/path]，拒绝 userinfo（@）、
@@ -165,6 +175,75 @@ function Get-AgentStatus {
         return Invoke-RestMethod -Uri "$BaseUrl/api/v1/listener/status" -Headers @{ Authorization = "Bearer $ApiKey" } -TimeoutSec 20 -ErrorAction Stop
     } catch {
         return $null
+    }
+}
+
+function ConvertTo-HeartbeatTime([object]$Value) {
+    # 心跳时间按时间偏移换算成实际瞬间再比较，不能拿字符串字典序比（+08:00 与 Z 混用会错）。
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTimeOffset]) { return $Value }
+    if ($Value -is [DateTime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Unspecified) {
+            return [DateTimeOffset]::new($Value, [TimeSpan]::Zero)
+        }
+        return [DateTimeOffset]$Value
+    }
+    $text = ([string]$Value).Trim()
+    if (-not $text) { return $null }
+    $parsed = [DateTimeOffset]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AllowWhiteSpaces -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    if ([DateTimeOffset]::TryParse($text, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+        return $parsed
+    }
+    return $null
+}
+
+function Test-HeartbeatAfter([object]$Status, [string]$After = "") {
+    # 首装允许空基线，但仍要求服务端给出可解析的心跳时间；重装必须严格晚于停止旧实例后的水位。
+    # 只有空串是「首装无水位」；空白串、非法基线一律拒绝，不能退化成任意心跳通过。
+    if (-not $Status -or -not $Status.data) { return $false }
+    $candidate = ConvertTo-HeartbeatTime $Status.data.last_seen_at
+    if ($null -eq $candidate) { return $false }
+    if ($After -eq "") { return $true }
+    $baseline = ConvertTo-HeartbeatTime $After
+    if ($null -eq $baseline) { return $false }
+    return ($candidate.UtcDateTime.Ticks -gt $baseline.UtcDateTime.Ticks)
+}
+
+function Read-BaselineLastSeen([bool]$Reinstall) {
+    # 必须在停止旧实例之后、启动新实例之前取水位。
+    # 只有一次成功的权威响应明确返回 null/缺字段/空串（确认该 agent 从未有在线记录）才算空水位；
+    # 请求失败、畸形响应、时间不可解析一律重试 3 次后中止。不能因为本机看起来是「首次安装」
+    # 就降级成空水位：服务端可能仍有另一台机器/旧实例的在线心跳，空水位会让任意旧心跳通过验证，
+    # 新机就会在自身实例没连上的情况下假报安装成功。
+    $scope = if ($Reinstall) { "重装" } else { "首次安装" }
+    $attempts = 0
+    while ($true) {
+        $status = Get-AgentStatus
+        $reason = "服务端状态不可用"
+        if ($status -and $status.data) {
+            $raw = $status.data.last_seen_at
+            if ($null -eq $raw) { return "" }
+            if ($raw -is [string]) {
+                # 服务端无心跳时输出 null；空串沿用「已确认无历史」。空白串/非法时间属于畸形响应，
+                # 不能当「无历史」放行（否则重装时旧心跳仍在 TTL 内会被误认）。
+                if ($raw -eq "") { return "" }
+                $text = $raw.Trim()
+                if ($text -and ($null -ne (ConvertTo-HeartbeatTime $text))) { return $text }
+            } else {
+                # PowerShell 7 的 ConvertFrom-Json 会把 ISO 时间转成 DateTime，统一回带偏移的 ISO 串。
+                $parsedRaw = ConvertTo-HeartbeatTime $raw
+                if ($null -ne $parsedRaw) {
+                    return $parsedRaw.ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+                }
+            }
+            $reason = "服务端心跳水位无法解析"
+        }
+        $attempts++
+        if ($attempts -ge 3) {
+            throw "读不到服务端心跳水位（$reason；$scope 也不能退化为「任意心跳通过」，避免把旧心跳或别的机器心跳当成本次安装）；现有 listener 已停止，重跑安装即可。日志：$LogFile"
+        }
+        Start-Sleep -Seconds 2
     }
 }
 
@@ -322,7 +401,24 @@ function Get-ListenerProcs([string]$Work) {
         }
 }
 
-function Stop-Listener {
+function Get-SupervisorProcs([string]$Run) {
+    # run.cmd 的 cmd.exe 守护循环不在 python 进程列表里；崩溃重试的 5 秒窗口内 python 可能不在，
+    # 只查 python 会把已有 Listener 误判成首次安装。命令行继续按路径边界匹配，避免误认别的 agent。
+    Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { Test-CommandLineHasPath $_.CommandLine $Run }
+}
+
+function Test-ExistingListener {
+    # 「确证首次安装」：四类本机标记都没有。install.json 按文件存在判定（与 POSIX [ -f ] 对齐，
+    # 不依赖内容是否为真值）；计划任务已注册、cmd 守护循环还在、python 还在跑都算已有实例。
+    if (Test-Path $InstallFile) { return $true }
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) { return $true }
+    if (@(Get-SupervisorProcs $RunScript).Count -gt 0) { return $true }
+    if (@(Get-ListenerProcs -Work $WorkDir).Count -gt 0) { return $true }
+    return $false
+}
+
+function Stop-Listener([int]$WaitSeconds = 10) {
     # 用 ScheduledTasks 模块而不是 schtasks.exe：后者传 /TR 时要手工拼嵌套引号，
     # 在 PowerShell 里极易把 /SC 吞进参数值（实测报 "Mandatory option 'sc' is missing"）。
     Stop-ScheduledTask   -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -330,10 +426,28 @@ function Stop-Listener {
     # 只停任务不够：python 可能是残留孤儿，且任务会被系统当成「仍在运行」而跳过下次启动。
     # 先杀守护循环的 cmd.exe（它不在 python 列表里，漏了就一直在旧目录里反复拉起进程），
     # 再杀 python；顺序反了会被循环立刻补一个回来。
-    Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { Test-CommandLineHasPath $_.CommandLine $RunScript } |
-        ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
-    Get-ListenerProcs -Work $WorkDir | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
+    # taskkill 返回不代表进程已经消失：读服务端水位前必须有界等待并确认它们都退出，
+    # 否则旧实例的在途心跳会越过水位，或残留进程占着单实例锁让新实例起不来。
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    while ($true) {
+        $remaining = @()
+        $remaining += @(Get-SupervisorProcs $RunScript)
+        $remaining += @(Get-ListenerProcs -Work $WorkDir)
+        if ($remaining.Count -eq 0) { return }
+        foreach ($proc in $remaining) {
+            taskkill /F /T /PID $proc.ProcessId 2>$null | Out-Null
+        }
+        if ((Get-Date) -ge $deadline) {
+            # 超时前最后确认一次：可能刚退出
+            $still = @()
+            $still += @(Get-SupervisorProcs $RunScript)
+            $still += @(Get-ListenerProcs -Work $WorkDir)
+            if ($still.Count -eq 0) { return }
+            $pids = @($still | ForEach-Object { $_.ProcessId }) -join ', '
+            throw "停止旧 Listener 超时（${WaitSeconds}s）：仍有进程未退出（PID: $pids）。为避免旧心跳被当成本次新心跳，已中止安装；请手工结束进程后重跑"
+        }
+        Start-Sleep -Seconds 1
+    }
 }
 
 function Install-Package([string]$Version) {
@@ -466,15 +580,17 @@ WScript.Quit rc
     Set-Content -Path $Launcher -Value $vbs -Encoding Unicode
 }
 
-function Wait-Online([int]$Seconds = 60, [string]$Expect = "") {
+function Wait-Online([int]$Seconds = 60, [string]$Expect = "", [string]$After = "") {
     # 必须同时满足版本：上一个实例的在线状态有 90 秒 TTL，只看 online 会把旧实例当成新的连上了。
     # 也校验 agent_id：两个 agent 同时装时，别把另一个实例的心跳当成自己的。
+    # 同版本重装还必须比对停止旧实例后读到的服务端心跳水位：旧心跳在线也会满足版本/身份条件。
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         $status = Get-AgentStatus
         if ($status -and $status.data -and $status.data.online -and
             [string]$status.data.agent_id -eq $AgentId -and
-            (-not $Expect -or $status.data.listener_version -eq $Expect)) { return $status.data }
+            (-not $Expect -or $status.data.listener_version -eq $Expect) -and
+            (Test-HeartbeatAfter -Status $status -After $After)) { return $status.data }
         Start-Sleep -Seconds 3
     }
     return $null
@@ -489,6 +605,9 @@ function Invoke-Install([bool]$IsUpdate) {
     # 兜底档位（平台按角色下发 run_timeout_seconds 覆盖它）：落到 run.cmd，记进 install.json，
     # 这样 -Action update 不传 -RunTimeout 时也不会把它退回 900
     $local = Read-Install
+    # 本机是否已有 Listener（install.json 任意内容、计划任务、cmd 守护循环、python 进程）
+    # 只用于失败提示；水位是否为空由服务端权威响应决定，不靠本机标记。
+    $reinstall = Test-ExistingListener
     if ($RunTimeout -le 0 -and $local -and $local.run_timeout) {
         $RunTimeout = [int]$local.run_timeout
     }
@@ -516,6 +635,12 @@ function Invoke-Install([bool]$IsUpdate) {
 
     Section "自启"
     Stop-Listener
+    try {
+        $baselineLastSeen = Read-BaselineLastSeen $reinstall
+    } catch {
+        Say $_.Exception.Message "Red"
+        throw
+    }
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
     Write-KeyFile
     Write-RunScript
@@ -534,7 +659,7 @@ function Invoke-Install([bool]$IsUpdate) {
     Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
 
     Section "验证"
-    $status = Wait-Online 60 $remote.data.version
+    $status = Wait-Online 60 $remote.data.version $baselineLastSeen
     if (-not $status) {
         Stop-Listener
         Say "没连上服务端。日志：$LogFile" "Red"
@@ -566,6 +691,7 @@ function Invoke-Install([bool]$IsUpdate) {
     Say "已连上：agent=$($status.agent_name) id=$AgentId v$($status.listener_version)" "Green"
     Say "开机自启已注册（任务计划 $TaskName）；日志 $LogFile"
     Say "apikey 文件：$KeyFile（已限制为当前用户）"
+    Show-MigrationNotice
 }
 
 function Show-Status {
@@ -722,6 +848,16 @@ fi
 
 say()  { printf '%s\n' "$*"; }
 section() { printf '\n== %s ==\n' "$*"; }
+# listener 2.0：安装/重装成功后打印迁移边界。工作区同步只接回「已上传」的
+# AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件与服务端会话摘要；本地自建资产
+# 不自动迁移，必须让用户看见，否则换机时会在不知情的情况下丢东西。
+print_migration_notice() {
+  say ""
+  say "换机 / 重装提示（listener 2.0）："
+  say "  会接回：已上传的 AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件 + 服务端会话摘要（服务端优先，新模板不覆盖）"
+  say "  不会迁移：tools/ 下的自建脚本、自建 Skill、runs/、outputs/、程序依赖、CLI 原生会话"
+  say "  要保留的本地资产请自己带走；备份留档在 memory/archive/，不进普通记忆索引与场景召回"
+}
 
 validate_base_url() {
   # 校验并规范化 --base-url：只接受 http(s)://host[:port][/safe/path]；
@@ -826,19 +962,16 @@ read_baseline_last_seen() {
   # 心跳水位。必须在 stop_listener 返回之后调用（复审 F-C）：旧实例已确认退出，
   # 之后任何严格晚于水位的心跳只可能来自新实例；反之若水位读在 stop 之前，旧实例
   # 软收尾期间的在途心跳也会「严格晚于水位」，新 python 崩溃循环会被误判成功。
-  # $1 = 1 表示重装（本机有 install.json 或刚才有实例在跑）：此时服务端可能存着旧
-  # 心跳，读水位失败必须重试，重试仍失败返回 1 由调用方中止安装——不允许退化为
-  # 「任意心跳通过」（旧心跳会被当新心跳）。$1 = 0 首装：问不到也不存在会被误认的
-  # 旧心跳，允许空水位（「存在一条心跳」口径）。
-  reinstall="$1"
+  # 只有 status_last_seen 成功（一次权威服务端响应）才返回水位；请求/解析失败一律
+  # 重试 3 次后返回 1 由调用方中止。不能因为本机看起来是「首次安装」就返回空水位：
+  # 服务端可能仍有另一台机器/旧实例的在线心跳，空水位会让任意旧心跳通过验证，
+  # 新机就会在自身实例没连上的情况下假报安装成功。
+  # $1 是 reinstall 标记（既有调用点契约）；本函数刻意不读它：首次安装和重装都必须
+  # fail closed，本机标记不能决定服务端水位是否可为空。
   attempts=0
   while :; do
     if baseline_seen=$(status_last_seen); then
       printf '%s' "$baseline_seen"
-      return 0
-    fi
-    if [ "$reinstall" != "1" ]; then
-      printf '%s' ""
       return 0
     fi
     attempts=$((attempts + 1))
@@ -872,9 +1005,18 @@ except (AttributeError, ValueError):
 }
 
 json_last_seen_at() {
-  # 输出 last_seen_at（JSON null / 缺字段 → 空串）。响应不是合法 status JSON 时
-  # 退出 1，让 status_last_seen 能与「服务端确认没有心跳」区分开（复审 F-C）。
+  # 输出 last_seen_at（JSON null / 缺字段 / 空串 → 空串）。响应不是合法 status JSON，
+  # 或 last_seen_at 是空白/非字符串/不可解析的时间时退出 1，让 status_last_seen 重试并
+  # 在重装时 fail closed（复审 F-C）。naive 时间按 UTC 归一，与 Windows 解析口径一致。
   "$PYTHON" -c 'import json, sys
+from datetime import datetime, timezone
+
+def parse(text):
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
 try:
     payload = json.load(sys.stdin)
 except ValueError:
@@ -882,31 +1024,66 @@ except ValueError:
 data = payload.get("data") if isinstance(payload, dict) else None
 if not isinstance(data, dict):
     sys.exit(1)
-print(data.get("last_seen_at") or "")'
+raw = data.get("last_seen_at")
+if raw is None or raw == "":
+    print("")
+    sys.exit(0)
+if not isinstance(raw, str):
+    sys.exit(1)
+text = raw.strip()
+if not text:
+    sys.exit(1)
+try:
+    parse(text)
+except ValueError:
+    sys.exit(1)
+print(text)'
 }
 
 json_heartbeat_after() {
-  # stdin 是 status 响应，$1 是安装开始前记下的心跳水位（空 = 之前从没心跳过）。
+  # stdin 是 status 响应，$1 是安装开始前记下的心跳水位（仅空串 = 首次安装没有水位）。
   # 输出 1/0。last_seen_at 是服务端时钟，绝不拿本机时钟比较（复审 F-B）。
+  # 水位或候选时间必须是合法 ISO 时间：解析失败、空白串、非字符串一律输出 0（fail closed），
+  # 不能退回字符串字典序比较，也不能在空水位时放行畸形时间。
   "$PYTHON" -c 'import json, sys
-from datetime import datetime
+from datetime import datetime, timezone
 
-baseline = sys.argv[1]
+def parse(text):
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+raw_baseline = sys.argv[1]
 try:
     payload = json.load(sys.stdin)
-    value = (payload.get("data") or {}).get("last_seen_at") or ""
-except (AttributeError, ValueError):
-    value = ""
-if not value:
+    data = payload.get("data") if isinstance(payload, dict) else None
+    value = data.get("last_seen_at") if isinstance(data, dict) else None
+except ValueError:
+    value = None
+if not isinstance(value, str):
     print("0")
-elif not baseline:
+    sys.exit(0)
+candidate = value.strip()
+if not candidate:
+    print("0")
+    sys.exit(0)
+try:
+    parsed_candidate = parse(candidate)
+except ValueError:
+    print("0")
+    sys.exit(0)
+if raw_baseline == "":
     print("1")
-else:
-    try:
-        parse = lambda text: datetime.fromisoformat(text.replace("Z", "+00:00"))
-        print("1" if parse(value) > parse(baseline) else "0")
-    except (TypeError, ValueError):
-        print("1" if value > baseline else "0")' "$1"
+    sys.exit(0)
+baseline = raw_baseline.strip()
+if not baseline:
+    print("0")
+    sys.exit(0)
+try:
+    print("1" if parsed_candidate > parse(baseline) else "0")
+except ValueError:
+    print("0")' "$1"
 }
 
 installed_agent_ids() {
@@ -1282,8 +1459,8 @@ do_install() {
   section "自启"
   write_key_file
   mkdir -p "$WORK_DIR"
-  # 重装判定必须在 stop 之前做：本机有安装记录 / 刚才就有实例在跑，服务端就可能
-  # 存着旧心跳，读水位失败时不能退化为「任意心跳通过」（复审 F-C）。
+  # 本机是否已有 Listener（安装记录 / supervisor pidfile / python 进程）只用于失败提示；
+  # 水位是否为空由服务端权威响应决定，不靠本机标记。
   reinstall=0
   if [ -f "$INSTALL_FILE" ] || [ -f "$SUPERVISOR_PID_FILE" ] || listener_python_alive; then
     reinstall=1
@@ -1294,7 +1471,8 @@ do_install() {
   # 任何严格晚于水位的心跳只可能来自新实例。last_seen_at 是服务端时钟，不比较本机时钟。
   stop_listener
   baseline_last_seen="$(read_baseline_last_seen "$reinstall")" || {
-    say "读不到服务端心跳水位（重装场景不能退化为「任意心跳通过」，避免把旧心跳当新心跳）；现有 listener 已停止，重跑安装即可。日志：$LOG_FILE" "Red"
+    scope="首次安装"; [ "$reinstall" = "1" ] && scope="重装"
+    say "读不到服务端心跳水位（${scope}也不能退化为「任意心跳通过」，避免把旧心跳或别的机器心跳当成本次安装）；现有 listener 已停止，重跑安装即可。日志：$LOG_FILE" "Red"
     exit 1
   }
   write_run_script
@@ -1334,6 +1512,7 @@ EOF
     say "已连上服务端（agent $AGENT_ID）"
     printf '{"version":"%s","cli":"%s","base_url":"%s","agent_id":"%s","workdir":"%s","key_file":"%s","unit_name":"%s","run_timeout":%s,"installed_at":"%s"}\n' \
       "$pkg_version" "$CLI" "$BASE_URL" "$AGENT_ID" "$WORK_DIR" "$KEY_FILE" "$UNIT_NAME" "$RUN_TIMEOUT" "$(date -u +%FT%TZ)" > "$INSTALL_FILE"
+    print_migration_notice
   else
     stop_listener
     say "没连上服务端，已回滚。日志：$LOG_FILE"; tail -20 "$LOG_FILE" 2>/dev/null || true
