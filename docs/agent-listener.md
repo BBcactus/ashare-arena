@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -857,10 +857,19 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
 3. 复用命中时本轮 prompt 用 `build_resume_prompt`（增量：来源/事件/会话号/现在/指令/授权），
    不重灌 `build_prompt` 的全量上下文；未命中走全量。两个版本都落 `runs/<session>/prompt.md`
    与 `prompt.full.md`，复用失败时能对账「实际发了什么」。
-4. load 失败（不支持、会话不存在、协议错、超时）**一律降级 `session/new`**，轮次不失败：
+4. load 失败（不支持、会话不存在、协议错、超时）**一律降级新会话**，轮次不失败：
    - 普通失败：同一个 adapter 进程直接新开，发一条 progress「上一轮会话不可用，已新开本轮会话」；
    - 超时：adapter 可能已经卡死，杀进程树后重跑一次（`error_code=reuse_timeout` → daemon 清
      复用号、`attempt=1`、重发全量 prompt），progress 同一句话。
+
+   两段阈值**各自独立**：每次 RPC 都有自己的 `wait_for` 与完整时限，互不扣减。
+   `initialize` / `session/new` 用 `HANDSHAKE_TIMEOUT_SECONDS`（含进程启动，慢机器上偶尔要
+   几秒），`session/load` 用 `SESSION_LOAD_TIMEOUT_SECONDS`；拆开只是让两段能分别调、分别测，
+   默认值都是 60s。握手阶段失败按原分类收场：超时 → `timed_out`（不写 `error_code`），
+   RPC 错误 → `protocol`，进程退出 → `crash`；这三种都不会写 `reuse_timeout`、不会置
+   `load_failed`，也不会出现「复用失败」的用户文案。旧实现把 `load_failed` 初值放在
+   `session/load` 之前，握手先失败时收尾会读未绑定变量抛 `UnboundLocalError`（两个新增用例
+   在基线上确定性复现），把真实原因盖成「这轮莫名失败」（listener 1.2.25 修）。
 
 **可观测**：`turn.timing.acp_session_reused`（true/false）＋ listener 一行
 `acp.session session=<id> cli=<cli> reused=<bool> reason=<原因>`。日志不打印会话号之外的上下文内容。
