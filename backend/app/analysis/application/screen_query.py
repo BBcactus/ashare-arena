@@ -334,6 +334,7 @@ class ScreenQuery:
                 code="screen.field_unavailable",
                 detail={"field": LIMIT_UP_HISTORY_FIELD_NAME, "table": "zt_pool"},
             )
+        port = self._limit_up_history
         codes = [str(row.get("code")) for row in universe.rows if row.get("code")]
         # 同一 (days, min_times) 只查一次库：字段评估与账户条件、以及参数相同的多条规则共用结果。
         cache: dict[tuple[int, int], dict[str, Any]] = {}
@@ -342,7 +343,7 @@ class ScreenQuery:
             key = (days, min_times)
             if key not in cache:
                 cache[key] = await _evaluate_batched(
-                    self._limit_up_history,
+                    port,
                     now=self._now,
                     codes=codes,
                     as_of=universe.trade_date,

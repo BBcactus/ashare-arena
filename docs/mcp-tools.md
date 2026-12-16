@@ -270,8 +270,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
 | 94 | `screen_fields` | category?（quote/flow/valuation/sector/profile）、phase?（P0/P1/P2） | fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/queryable/sortable/groupable/description）+ count + value_notes |
-| 95 | `screen_query` | **query**（DSL 对象）、account_id?（已绑定账户 UUID） | fact.trade_date/is_exact_date/data_version/universe_count/matched_count/items[]/pagination/empty_reason（+ group_by 时的 groups[]）。传 `account_id` 时走认证后的 `/analysis/screen/account/query`，自动套用该账户已启用的 `require_limit_up_within` 约束（分批批量取事实、全局排序分页前过滤）：`fact.account_context` 给 agent/account/rule_ids/constraints_applied，`fact.account_constraints` 给各约束命中/不符合/待核实计数，`items[].account_constraints` 给每只票证据；不传为通用公开筛选，不套账户规则、不泄漏约束 |
-| 96 | `screen_explain` | **query**（同一份 DSL）、account_id?（已绑定账户 UUID） | fact.per_condition[]（index/text/field/passed/missing，含 `kind=account_constraint` 合成项）、near_miss[]（code/name/failed_condition/actual，≤20，仅顶层 and）、suggested_relaxations[]、universe_count/matched_count/empty_reason；传 `account_id` 时附 `account_context`、`account_constraints` 与 `excluded_by_account_constraints[]`（code/name/rule_id/status/failure_reason not_met|unverified/窗口起止/hit_dates/unknown_days/gap/reason/listed_date/insufficient_history），`empty_reason=account_constraint.excluded` 表示候选被账户规则排除 |
+| 95 | `screen_query` | **query**、account_id? | 传 account_id 走认证套用该账户 require_limit_up_within（account_context/account_constraints/items[].account_constraints）；不传不套规则；limit_up_seal_60d 三态 |
+| 96 | `screen_explain` | **query**、account_id? | 传 account_id 附 account_context/account_constraints/excluded_by_account_constraints[]（not_met|unverified、窗口、hit_dates、gap/reason），empty_reason=account_constraint.excluded |
 | 97 | `screen_result_submit` | **request_id**、**status**（parsed/rejected/failed）、query?（DSL）、conditions?、unparsed?、confidence?、note? | 更新后的 `screen_request` 单条（status/query/conditions/unparsed/…）+ `deduped`；rejected 缺 unparsed 422，内容不同重复提交 409 |
 
 DSL 形状（`query` 的内容）：
