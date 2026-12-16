@@ -22,8 +22,10 @@
 
 - 水位在 `stop_listener` **之后**读（旧实例已确认退出，之后的心跳只可能来自新实例；
   读在 stop 之前时，软收尾期间的在途心跳会越过水位、掩盖新实例的崩溃循环）；
-- 重装场景（有 install.json / 刚才有实例在跑）读水位失败必须重试，仍失败中止安装，
-  不退化为「任意心跳通过」；只有首装允许空水位（「存在心跳」口径）。
+- 读水位失败（网络 / HTTP / JSON / 格式错误）必须重试，仍失败时首装与重装都中止安装
+  （fail closed），不能退化为「任意心跳通过」或空水位；
+- 只有一次成功的权威服务端响应明确表示从未有心跳（`data.last_seen_at` 为 null / 缺字段 /
+  空串）才允许建立空基线；空基线仍要求存在一条合法心跳；已有旧心跳时必须把旧水位记为基线。
 
 本文件两部分：
 
@@ -823,14 +825,13 @@ def test_old_heartbeat_during_stop_does_not_mask_crashing_new_python(tmp_path: P
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX install script")
-def test_watermark_request_failure_on_reinstall_does_not_degrade_to_any_heartbeat(
+def test_watermark_request_failure_retries_then_fails_closed_for_both_scopes(
     tmp_path: Path,
 ) -> None:
-    """F-C 路径 b：重装时水位请求瞬时失败必须重试，不能退化成「任意心跳通过」。
+    """F-C 路径 b：水位请求失败必须重试，耗尽后首装与重装都中止（fail closed）。
 
-    旧实现读失败输出空串（首装口径）：wait_online 会把旧心跳 T0 当成新心跳 → 假成功。
-    修复后重试取到 T0 作水位；新实例从未心跳时判失败。重试仍失败则中止安装（返回 1）；
-    只有首装允许空水位。
+    旧实现把读失败当成首装空水位：wait_online 会把旧心跳 T0 当成新心跳 → 假成功。
+    现在只有「一次成功的权威响应明确没有心跳」才能建立空基线；网络/HTTP 失败不是无历史。
     """
     env_file = _write_harness(tmp_path)
     bin_dir = _flaky_curl_stub(tmp_path)
@@ -844,9 +845,9 @@ def test_watermark_request_failure_on_reinstall_does_not_degrade_to_any_heartbea
         "CURL_FAIL_TIMES": "1",
     }
     driver = (
+        "sleep() { :; }\n"
         'if baseline=$(read_baseline_last_seen 1); then echo "read_rc=0 baseline=$baseline"; '
         'else echo "read_rc=1"; fi\n'
-        "sleep() { :; }\n"
         'wait_online 1.0.0 "$baseline"; echo "online_rc=$?"'
     )
     out = _sh_call(env_file, driver, env=env)
@@ -859,39 +860,158 @@ def test_watermark_request_failure_on_reinstall_does_not_degrade_to_any_heartbea
         f"旧心跳不能让「新实例从未心跳」假成功：{out.stdout}{out.stderr}"
     )
 
-    # 一直失败：重装必须中止（读水位返回 1），首装才允许空水位
-    count_file.unlink()
+    # 一直失败：首装与重装都必须 fail closed（返回 1），各重试 3 次，绝不退化为空水位
     env["CURL_FAIL_TIMES"] = "99"
-    out = _sh_call(
-        env_file,
-        'if baseline=$(read_baseline_last_seen 1); then echo "reinstall_rc=0"; '
-        'else echo "reinstall_rc=1"; fi\n'
-        'if baseline=$(read_baseline_last_seen 0); then echo "first_install_rc=0 empty=${baseline:-yes}"; '
-        'else echo "first_install_rc=1"; fi',
-        env=env,
-    )
-    assert "reinstall_rc=1" in out.stdout, (
-        f"重装读不到水位必须判安装失败，不能退化为任意心跳：{out.stdout}{out.stderr}"
-    )
-    assert "first_install_rc=0 empty=yes" in out.stdout, (
-        f"首装问不到状态时允许空水位：{out.stdout}{out.stderr}"
-    )
+    for scope in (1, 0):
+        count_file.unlink(missing_ok=True)
+        out = _sh_call(
+            env_file,
+            "sleep() { :; }\n"
+            f"if baseline=$(read_baseline_last_seen {scope}); then "
+            'echo "rc=0 baseline=<$baseline>"; else echo "rc=1"; fi',
+            env=env,
+        )
+        assert "rc=1" in out.stdout and "rc=0" not in out.stdout, (
+            f"scope={scope} 读不到水位必须中止安装，不能退化为任意心跳/空水位："
+            f"{out.stdout}{out.stderr}"
+        )
+        assert int(count_file.read_text(encoding="utf-8")) == 3, (
+            f"scope={scope} 必须重试到 3 次耗尽：{out.stdout}{out.stderr}"
+        )
 
-    # 首装瞬时失败 → 空水位；新实例写出新心跳后 wait_online 成功（首装口径不回归）
-    count_file.unlink()
-    env["CURL_FAIL_TIMES"] = "1"
-    status.write_text(_status_json("1.0.0", T0), encoding="utf-8")
-    out = _sh_call(
-        env_file,
-        'if baseline=$(read_baseline_last_seen 0); then echo "first_read_rc=0 empty=${baseline:-yes}"; '
-        'else echo "first_read_rc=1"; fi',
-        env=env,
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX install script")
+def test_watermark_confirmed_no_history_establishes_empty_baseline(tmp_path: Path) -> None:
+    """只有一次成功的权威响应明确无历史（null / 缺字段 / 空串）才允许空基线。"""
+    env_file = _write_harness(tmp_path)
+    bin_dir = _flaky_curl_stub(tmp_path)
+    status = tmp_path / "status.json"
+    count_file = tmp_path / "curl.count"
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "CURL_RESPONSE_FILE": str(status),
+        "CURL_COUNT": str(count_file),
+        "CURL_FAIL_TIMES": "0",
+    }
+    missing_field = (
+        f'{{"data": {{"online": false, "agent_id": "{AGENT_ID}", "listener_version": "1.0.0"}}}}'
     )
-    assert "first_read_rc=0 empty=yes" in out.stdout, f"首装空水位：{out.stdout}{out.stderr}"
+    payloads = [
+        ("null", _status_json("1.0.0", None)),
+        ("missing", missing_field),
+        ("empty", _status_json("1.0.0", "")),
+    ]
+    for scope in (0, 1):
+        for label, payload in payloads:
+            status.write_text(payload, encoding="utf-8")
+            count_file.unlink(missing_ok=True)
+            out = _sh_call(
+                env_file,
+                "sleep() { :; }\n"
+                f"if baseline=$(read_baseline_last_seen {scope}); then "
+                'printf "rc=0 baseline=<%s>\\n" "$baseline"; else echo "rc=1"; fi',
+                env=env,
+            )
+            assert "rc=0 baseline=<>" in out.stdout, (
+                f"{label} scope={scope} 权威无历史应建立空基线：{out.stdout}{out.stderr}"
+            )
+            assert int(count_file.read_text(encoding="utf-8")) == 1, (
+                f"{label} scope={scope} 一次成功不应重试：{out.stdout}{out.stderr}"
+            )
+
+    # 空基线仍要求存在合法心跳：仍无心跳（null）失败，新心跳 T1 成功
+    status.write_text(_status_json("1.0.0", None), encoding="utf-8")
+    out = _sh_call(
+        env_file, 'sleep() { :; }\nwait_online 1.0.0 ""; echo "online_rc=$?"', env=env
+    )
+    assert "online_rc=1" in out.stdout, f"空基线不能接受无心跳：{out.stdout}{out.stderr}"
     status.write_text(_status_json("1.0.0", T1), encoding="utf-8")
     out = _sh_call(
-        env_file,
-        'sleep() { :; }\nwait_online 1.0.0 ""; echo "online_rc=$?"',
-        env=env,
+        env_file, 'sleep() { :; }\nwait_online 1.0.0 ""; echo "online_rc=$?"', env=env
     )
-    assert "online_rc=0" in out.stdout, f"首条心跳应判成功：{out.stdout}{out.stderr}"
+    assert "online_rc=0" in out.stdout, f"空基线应接受首条合法心跳：{out.stdout}{out.stderr}"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX install script")
+def test_watermark_malformed_responses_retry_then_fail_closed(tmp_path: Path) -> None:
+    """HTTP/JSON/格式错误不是「无历史」：重试 3 次后按失败关闭处理。"""
+    env_file = _write_harness(tmp_path)
+    bin_dir = _flaky_curl_stub(tmp_path)
+    status = tmp_path / "status.json"
+    count_file = tmp_path / "curl.count"
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "CURL_RESPONSE_FILE": str(status),
+        "CURL_COUNT": str(count_file),
+        "CURL_FAIL_TIMES": "0",
+    }
+    malformed = [
+        ("invalid-json", "not-json"),
+        ("empty-body", ""),
+        ("non-dict", "[]"),
+        ("missing-data", '{"code": 0}'),
+        ("data-not-dict", '{"data": []}'),
+        ("non-string-watermark", '{"data": {"last_seen_at": 123}}'),
+        ("invalid-watermark", _status_json("1.0.0", "not-a-time")),
+        ("whitespace-watermark", _status_json("1.0.0", "   ")),
+    ]
+    for scope in (0, 1):
+        for label, payload in malformed:
+            status.write_text(payload, encoding="utf-8")
+            count_file.unlink(missing_ok=True)
+            out = _sh_call(
+                env_file,
+                "sleep() { :; }\n"
+                f"if baseline=$(read_baseline_last_seen {scope}); then "
+                'echo "rc=0 baseline=<$baseline>"; else echo "rc=1"; fi',
+                env=env,
+            )
+            assert "rc=1" in out.stdout and "rc=0" not in out.stdout, (
+                f"{label} scope={scope} 畸形响应不能伪装无历史：{out.stdout}{out.stderr}"
+            )
+            assert int(count_file.read_text(encoding="utf-8")) == 3, (
+                f"{label} scope={scope} 必须重试到耗尽：{out.stdout}{out.stderr}"
+            )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX install script")
+def test_existing_heartbeat_never_yields_empty_baseline(tmp_path: Path) -> None:
+    """已有旧心跳时必须把旧水位记为基线，不能放空；旧心跳不能通过水位验证。"""
+    env_file = _write_harness(tmp_path)
+    bin_dir = _flaky_curl_stub(tmp_path)
+    status = tmp_path / "status.json"
+    count_file = tmp_path / "curl.count"
+    status.write_text(_status_json("1.0.0", T0), encoding="utf-8")
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "CURL_RESPONSE_FILE": str(status),
+        "CURL_COUNT": str(count_file),
+        "CURL_FAIL_TIMES": "0",
+    }
+    for scope in (0, 1):
+        count_file.unlink(missing_ok=True)
+        out = _sh_call(
+            env_file,
+            "sleep() { :; }\n"
+            f"if baseline=$(read_baseline_last_seen {scope}); then "
+            'printf "rc=0 baseline=<%s>\\n" "$baseline"; else echo "rc=1"; fi\n'
+            'echo "read_count=$(cat "$CURL_COUNT")"\n'
+            'wait_online 1.0.0 "$baseline"; echo "online_rc=$?"',
+            env=env,
+        )
+        assert f"rc=0 baseline=<{T0}>" in out.stdout, (
+            f"scope={scope} 旧心跳必须记为水位：{out.stdout}{out.stderr}"
+        )
+        assert "read_count=1" in out.stdout, (
+            f"scope={scope} 成功读到水位不应重试：{out.stdout}{out.stderr}"
+        )
+        assert "online_rc=1" in out.stdout, (
+            f"scope={scope} 旧心跳不能通过水位验证：{out.stdout}{out.stderr}"
+        )
+
+    # 对照：新实例把心跳推进到 T1 后，同一条水位校验必须成功
+    status.write_text(_status_json("1.0.0", T1), encoding="utf-8")
+    out = _sh_call(
+        env_file, f'sleep() {{ :; }}\nwait_online 1.0.0 "{T0}"; echo "online_rc=$?"', env=env
+    )
+    assert "online_rc=0" in out.stdout, f"新心跳应通过水位验证：{out.stdout}{out.stderr}"
