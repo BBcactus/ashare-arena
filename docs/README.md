@@ -116,6 +116,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [marketdata-batch-path-reconcile](design/marketdata-batch-path-reconcile.md) | P5 收编清单（draft 调研）：137 的 4 处热修 + 7 条建议对账 / 4 已覆盖·6 需适配·1 无等价源 / 批量直连未过能力路由 / 日线混源前置修 provenance / P5.1–P5.7 |
 | [live-market-screen](design/live-market-screen.md) | 盘中全市场选股扫描（draft）：漏检=今日无日线 / 箱体从 `kline_daily` 现算最近 20 根完成日线（「物化行 + 补一天」会多一根，漏报）/ 今日价量走 ulist 批量 f2·f3·f5·f6·f10 / 新表 `screen_live_hit` + 事件 `market.box_breakout`(P1, dedupe `screen:{pattern}:{day}:{code}`) / 180s 连续竞价 / S0–S3 与门禁 |
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |
+| [agent-proactive-memory](design/agent-proactive-memory.md) | 主动记忆（draft 讨论稿）：核心锚点与场景必取 / 机械记忆触发→检查→动作→结果 / 近 60 日涨停案例现状与缺口 / `memory/session/` 异步摘要与水位 / 原话检索与原生能力检测 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 / 安装器五项体检 / ACP adapter 与传输降级（§13.8） |
 | [cost-budget](cost-budget.md) | token 计量口径 / 三级硬闸（单 run·单 agent 日·单 room 日）/ 成本视图 |
 | [agent-lifecycle](agent-lifecycle.md) | agent 身份与状态迁移 |
