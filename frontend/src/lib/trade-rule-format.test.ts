@@ -29,7 +29,7 @@ function rule(rule_type: string, params: Record<string, unknown> = {}): TradeRul
   };
 }
 
-test("五种规则各有自己的读数，不落回 JSON", () => {
+test("六种规则各有自己的读数，不落回 JSON", () => {
   assert.equal(
     describeRule(rule("max_position_pct", { max_pct: 20 })),
     "单票不超过权益 20%",
@@ -42,6 +42,26 @@ test("五种规则各有自己的读数，不落回 JSON", () => {
   assert.equal(
     describeRule(rule("max_orders_per_day", { max_orders: 3 })),
     "当日最多 3 笔委托（全部账户合计）",
+  );
+  assert.equal(
+    describeRule(
+      rule("no_buy_if_limit_up_within", { days: 60, min_times: 1, account_ids: [] }),
+    ),
+    "近 60 个已结束交易日收盘涨停 ≥1 次不买；资料不足也不买",
+  );
+  assert.equal(
+    describeRule(rule("no_buy_if_limit_up_within", { days: 60, min_times: 1 })),
+    "近 60 个已结束交易日收盘涨停 ≥1 次不买；资料不足也不买",
+  );
+  assert.equal(
+    describeRule(
+      rule("no_buy_if_limit_up_within", {
+        days: 30,
+        min_times: 2,
+        account_ids: ["a", "b"],
+      }),
+    ),
+    "近 30 个已结束交易日收盘涨停 ≥2 次不买；资料不足也不买（仅 2 个指定账户）",
   );
 });
 

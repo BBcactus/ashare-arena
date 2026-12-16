@@ -12,6 +12,7 @@ export const RULE_TYPE_LABEL: Record<string, string> = {
   forbid_board_buy: "板块禁买",
   stop_loss: "止损线",
   max_orders_per_day: "日频上限",
+  no_buy_if_limit_up_within: "近N日收盘涨停禁买",
 };
 
 /** 板块按代码判（`shared/kernel/trading_rules.board_of`）；ST 是戴帽状态，不在这里。 */
@@ -67,6 +68,14 @@ export function describeRule(rule: TradeRule): string {
       return `持仓跌破成本 ${Number(p.pct ?? 0)}% 不再加仓`;
     case "max_orders_per_day":
       return `当日最多 ${Number(p.max_orders ?? 0)} 笔委托（全部账户合计）`;
+    case "no_buy_if_limit_up_within": {
+      const days = Number(p.days ?? 60);
+      const minTimes = Number(p.min_times ?? 1);
+      const accountIds = Array.isArray(p.account_ids) ? p.account_ids : [];
+      const scope =
+        accountIds.length > 0 ? `（仅 ${accountIds.length} 个指定账户）` : "";
+      return `近 ${days} 个已结束交易日收盘涨停 ≥${minTimes} 次不买；资料不足也不买${scope}`;
+    }
     default:
       return JSON.stringify(p);
   }

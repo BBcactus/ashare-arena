@@ -1044,6 +1044,7 @@ const AGENT_DETAIL_TABS = [
   "tools",
   "subscriptions",
   "outputs",
+  "rules",
   "channels",
   "apikeys",
   "runs",
