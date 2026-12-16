@@ -21,6 +21,9 @@ from app.agent.application.session_settings import ReportSessionSwitch
 from app.agent.infrastructure.models import ChatMessage, RunPrompt
 from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import SqlConversationRepository
+from app.agent.listener.acp.session_reuse import SessionRecord, encode_record, workdir_key
+from app.agent.listener.config_snapshot import CURRENT_CONFIG_TITLE
+from app.agent.listener.handoff import HANDOFF_TITLE
 from app.identity.application.agents import IssueApiKey
 from app.identity.infrastructure.models import Agent, Principal
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -58,6 +61,12 @@ async def enqueue(agent_id, content="本轮测试指令", event_type="human.dire
         session.add(event)
         await session.flush()
         session.add(WakeQueue(agent_id=agent_id, event_id=event.id, run_after=now_utc()))
+
+
+def section_text(bundle, key):
+    """取快照里某一段的真实文本投影（按上报的 [start, end) 区间切片）。"""
+    section = next(item for item in bundle["sections"] if item["key"] == key)
+    return bundle["inline"][section["start"] : section["end"]]
 
 
 @pytest.mark.skipif(
@@ -195,11 +204,56 @@ async def test_claim_issue_replay_deliver_close(monkeypatch):
             assert current.state == "running", "过期回执不许关当前 run"
             late_wake = await session.get(WakeQueue, item["wake_id"])
             assert late_wake.status != "done", "过期回执不许把唤醒落终态"
+        # 软配置变更（角色文案）不重建会话：下一轮带上旧会话记录，硬键应相同；
+        # 服务端当前软配置通过 full/resume 的 current_config 动态段覆盖旧 system 文案。
+        old_current_config = section_text(snapshot["full"], "current_config")
+        assert old_current_config.startswith(CURRENT_CONFIG_TITLE)
+        assert f"配置版本：`{snapshot['config_version']}`" in old_current_config
+        assert "角色：趋势跟随" in old_current_config
+        candidate_record = encode_record(
+            SessionRecord(
+                session_id="acp-old-soft-session-1",
+                workdir=workdir_key("acp-test-workdir"),
+                ended_at=1_760_000_000.0,
+                stop_reason="end_turn",
+                turns=2,
+                context_tokens=100,
+                total_tokens=200,
+                rebuild_key=snapshot["rebuild_key"],
+            )
+        )
+        new_run_path = f"agent/runs/{item['run_id']}/prompt"
+        # 旧快照标识不能跨 run 混用：投递仍指向上一轮签发的 snapshot_id 必须 404。
+        stale = await client.post(
+            new_run_path + "/delivery", headers=headers, json=delivery
+        )
+        assert stale.status_code == 404
+        assert stale.json()["message"] == "prompt 快照不存在"
         new = (
-            await client.post(f"agent/runs/{item['run_id']}/prompt", headers=headers, json={})
+            await client.post(
+                new_run_path,
+                headers=headers,
+                json={"candidate_record": candidate_record},
+            )
         ).json()["data"]
-        assert new["rebuild_key"] != snapshot["rebuild_key"]
+        assert new["snapshot_id"] != snapshot["snapshot_id"]
+        assert new["rebuild_key"] == snapshot["rebuild_key"]
+        assert new["config_version"] != snapshot["config_version"]
+        assert new["session_decision"] == {
+            "reason": "",
+            "rotate_reason": "",
+            "reuse_hit": True,
+        }
+        # 静态 system 也按当前值重算，供真正需要重建时使用；续用轮不重注入旧 system，
+        # 权威值在每轮都携带的动态 current_config 段里。
         assert "稳健打板" in new["system"]
+        for variant in ("full", "resume"):
+            current = section_text(new[variant], "current_config")
+            assert current.startswith(CURRENT_CONFIG_TITLE)
+            assert f"配置版本：`{new['config_version']}`" in current
+            assert "角色：稳健打板" in current
+            assert "趋势跟随" not in current
+            assert "优先于会话里较早的 system / 配置 / 订阅 / 角色文案" in current
         delivery["snapshot_id"] = new["snapshot_id"]
         (
             await client.post(
@@ -216,6 +270,48 @@ async def test_claim_issue_replay_deliver_close(monkeypatch):
                 snapshot["snapshot_id"],
                 new["snapshot_id"],
             }
+        # 硬授权边界变化（capabilities_override）必须改变重建键、拒绝复用并生成交接卡。
+        done = await client.post(
+            "agent/wake/done",
+            headers=headers,
+            json={"session_id": item["session_id"], "outcome": "acted", "summary": "完成"},
+        )
+        done.raise_for_status()
+        await enqueue(agent_id, content="授权边界变化")
+        hard_item = await claim()
+        async with session_scope() as session:
+            agent = await session.get(Agent, agent_id)
+            agent.capabilities_override = ["market.read", "account.read"]
+        hard = (
+            await client.post(
+                f"agent/runs/{hard_item['run_id']}/prompt",
+                headers=headers,
+                json={"candidate_record": candidate_record},
+            )
+        ).json()["data"]
+        assert hard["snapshot_id"] != new["snapshot_id"]
+        assert hard["rebuild_key"] != new["rebuild_key"]
+        assert hard["session_decision"] == {
+            "reason": (
+                f"配置需要重建会话（{snapshot['rebuild_key']}→{hard['rebuild_key']}）"
+            ),
+            "rotate_reason": "",
+            "reuse_hit": False,
+        }
+        handoff_bundle = hard["full"]
+        handoff = section_text(handoff_bundle, "handoff")
+        assert handoff.startswith(HANDOFF_TITLE)
+        assert "为什么换：配置需要重建会话" in handoff
+        # 旧会话只作为交接卡里的上一会话背景出现，不会被新 run 当作当前会话复用。
+        assert "会话 `acp-old-soft…`" in handoff
+        assert "角色：稳健打板" in section_text(handoff_bundle, "current_config")
+        stale_after_hard = await client.post(
+            f"agent/runs/{hard_item['run_id']}/prompt/delivery",
+            headers=headers,
+            json=delivery,
+        )
+        assert stale_after_hard.status_code == 404
+        assert stale_after_hard.json()["message"] == "prompt 快照不存在"
 
 
 @pytest.mark.skipif(
