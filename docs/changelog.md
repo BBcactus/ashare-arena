@@ -11,7 +11,7 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
-### ✅ 已落地：Agent 主动记忆第一片——会话续用策略、软配置每轮生效与可靠交接（#362，2026-12-16）
+### ✅ 已落地：Agent 主动记忆第一片——会话续用策略、软配置每轮生效与可靠交接（#364，2026-12-16）
 
 - **背景**：`1e32ef43` 已合并主动记忆讨论稿，`a58e82b9` 把设计定稿（决策确定不等于功能上线）。本片在最新 `origin/develop`（`1e32ef43`）的独立分支实现第一片：会话何时重建从「跨北京自然日写死 + 本机 env」改为按 agent 的策略；普通配置变化不再靠删重建指纹，而是每轮下发权威快照；换会话有有界、可追溯、不泄漏的最小交接卡；`session_rotate` 做到当前会话线、下一轮一次、失败不假成功。
 - **范围**：`backend/app/agent/listener/{session_policy,config_snapshot,handoff}.py`（新）、`listener/{daemon,prompt,runner,client,transport}.py`、`listener/acp/{session_reuse,transport}.py`、`application/{session_settings,prompt_snapshot,rooms}.py`、`api/{routes,rooms_routes,admin_context_routes}.py`、`application/context_audit.py`、`domain/ports.py`、`infrastructure/{models,sql_repository}.py`、`identity/infrastructure/agent_environment.py`、`shared/audit/actions.py`、迁移 `20261298_session_policy.py`；前端 `agent-settings-sheet.tsx` / `agent-queries.ts` / `agent-types.ts` / `admin-api.ts` / `AdminContextSessionPage.tsx`；文档 10 篇 + 本条目。事件 publish/claim、合批/静默、`wake_done`、事件 UI 未改。
