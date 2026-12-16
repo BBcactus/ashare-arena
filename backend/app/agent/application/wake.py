@@ -29,6 +29,7 @@ from app.agent.domain.commitment import (
     Commitment,
     next_occurrence_at,
 )
+from app.agent.domain.commitment_tools import authorized_read_only_tools
 from app.agent.domain.models import AgendaKind, AgendaStatus
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.domain.catalog import (
@@ -218,6 +219,13 @@ class AgendaDispatcher:
                     await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
                     changed += 1
                     continue
+                if await self._tools_revoked(commitment):
+                    # 建诺后 owner 撤了必需工具：这次不投旧授权，只收尾并保留后续节律
+                    # （重新授权后下一次还能正常到点）。
+                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await self._ensure_next(commitment, item.due_at, now)
+                    changed += 1
+                    continue
                 if to_cn(now) > to_cn(item.due_at) + commitment.execution_window:
                     # 长期离线 / 进程中断后补看：过期这一次不重放动作，只收尾并排下一次。
                     await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
@@ -299,6 +307,19 @@ class AgendaDispatcher:
         if changed:
             await self.agents.commit()
         return dispatched
+
+    async def _tools_revoked(self, commitment: Commitment) -> bool:
+        """承诺要求的只读工具现在是否已撤权/未登记。
+
+        创建时校验过，但 owner 可以在两次到点之间撤权；照着旧授权派发等于让 agent
+        去调一个已经不被允许的工具，所以到点前再核一次授权事实。
+        """
+        if not commitment.required_tools:
+            return False
+        authorized = authorized_read_only_tools(
+            await self.agents.list_readonly_tool_names(commitment.scope.agent_id)
+        )
+        return any(name not in authorized for name in commitment.required_tools)
 
     async def _ensure_next(
         self, commitment: Commitment, current_due: datetime, now: datetime

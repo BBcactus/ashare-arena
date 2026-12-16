@@ -1,4 +1,4 @@
-"""承诺履约的证据读取端口（只读；由 infrastructure 实现）。
+"""承诺履约的证据读取端口（以只读为主；由 infrastructure 实现）。
 
 判定本身在 `domain/commitment.py`，这里只把「已落库的轨迹」取出来：
 - 每次 occurrence 对应的 agenda 行（trigger_event_id / dispatched_at）
@@ -9,7 +9,12 @@
 - agenda_done / wake_done 的声明
 
 任何一项查不到时返回**空**并让调用方标 `coverage=False`，不要合成「没跑」。
+
+唯一的写操作是 `discard_queued_wakes`：取消 / 替代 / 撤权发生在「事件已投、唤醒尚未
+被认领」之间时，把队列里还没认领的唤醒丢掉。它不改承诺、议程或事件事实，只是阻止
+一个已经被撤销的旧授权继续唤醒 agent。
 """
+
 from __future__ import annotations
 
 from collections.abc import Collection
@@ -57,9 +62,14 @@ class CommitmentEvidencePort(Protocol):
         self, *, agent_id: UUID, run_ids: list[int]
     ) -> tuple[list[ArtifactEvidence], bool]: ...
 
-    async def wake_delivered_at(
-        self, *, event_ids: list[int]
-    ) -> dict[int, datetime]: ...
+    async def wake_delivered_at(self, *, event_ids: list[int]) -> dict[int, datetime]: ...
+
+    async def discard_queued_wakes(self, *, event_ids: list[int]) -> int:
+        """把这些事件**尚未认领**的唤醒置为 skipped；返回真正改动的行数。
+
+        已 claimed/running 的唤醒不动：那一轮已经在执行，强行改状态只会制造
+        「run 在跑、唤醒却显示没投」的假账。取消后不再放行的是队列里还没被认领的。
+        """
 
     async def listener_last_seen(self, agent_id: UUID) -> datetime | None: ...
 

@@ -30,6 +30,7 @@ from app.agent.application.commitments import (
     GrantReadOnlyTool,
     ListCommitments,
     RescheduleCommitment,
+    RevokeReadOnlyTool,
 )
 from app.agent.application.wake import AgendaDispatcher
 from app.agent.domain.commitment import (
@@ -43,7 +44,7 @@ from app.agent.infrastructure.commitment_repository import (
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import Conflict, NotFound
 from app.shared.kernel.time import CN_TZ
 
 LOOP_SCOPE = "session"
@@ -68,8 +69,7 @@ async def _spawn() -> Env:
         principal_id = (
             await session.execute(
                 text(
-                    "insert into principal (kind, display_name) "
-                    "values ('agent', :tag) returning id"
+                    "insert into principal (kind, display_name) values ('agent', :tag) returning id"
                 ),
                 {"tag": tag},
             )
@@ -184,6 +184,7 @@ async def _create(
     tools: list[str] | None = None,
     artifacts: list[str] | None = None,
     source_message_id: int | None = None,
+    reply_message_id: int | None = None,
     title: str = "盘前必看市场情绪，并写一条盘前笔记",
 ) -> dict:
     async with session_scope() as session:
@@ -198,6 +199,7 @@ async def _create(
             required_tools=tools if tools is not None else ["emotion_get"],
             required_artifacts=artifacts if artifacts is not None else ["note"],
             source_message_id=source_message_id,
+            reply_message_id=reply_message_id,
             now=now,
         )
 
@@ -207,6 +209,49 @@ async def _grant(env: Env, name: str) -> None:
         await GrantReadOnlyTool(SqlAgentRepository(session)).execute(
             agent_id=env.agent_id, owner_user_id=OWNER_ID, name=name
         )
+
+
+async def _revoke(env: Env, name: str) -> dict:
+    async with session_scope() as session:
+        fact = await RevokeReadOnlyTool(
+            SqlAgentRepository(session), SqlCommitmentEvidenceRepository(session)
+        ).execute(agent_id=env.agent_id, name=name)
+        await session.commit()
+    return fact
+
+
+async def _reschedule(
+    env: Env,
+    *,
+    commitment_id: str,
+    now: datetime,
+    due_at: datetime,
+    title: str = "盘前必看市场情绪，并写一条盘前笔记",
+    cadence: Cadence = Cadence.ONCE,
+    tools: list[str] | None = None,
+    artifacts: list[str] | None = None,
+    reply_message_id: int | None = None,
+) -> dict:
+    async with session_scope() as session:
+        repo = SqlAgentRepository(session)
+        fact = await RescheduleCommitment(
+            repo, SqlCommitmentEvidenceRepository(session), CreateCommitment(repo)
+        ).execute(
+            commitment_id=commitment_id,
+            agent_id=env.agent_id,
+            owner_user_id=OWNER_ID,
+            room_id=None,
+            title=title,
+            due_at=due_at,
+            cadence=cadence,
+            execution_window=timedelta(hours=1),
+            required_tools=tools if tools is not None else ["emotion_get"],
+            required_artifacts=artifacts if artifacts is not None else ["note"],
+            reply_message_id=reply_message_id,
+            now=now,
+        )
+        await session.commit()
+    return fact
 
 
 async def _dispatch(env: Env, *, now: datetime) -> int:
@@ -413,15 +458,13 @@ async def _output(
         await session.commit()
 
 
-async def _subscribe(
-    env: Env, *, on: list[str], budget: dict | None = None
-) -> None:
+async def _subscribe(env: Env, *, on: list[str], budget: dict | None = None) -> None:
     async with session_scope() as session:
         await session.execute(
             text(
-                "insert into wake_policy (agent_id, \"on\", \"where\", priority, budget) "
+                'insert into wake_policy (agent_id, "on", "where", priority, budget) '
                 "values (:agent, cast(:on as jsonb), '{}'::jsonb, 2, cast(:budget as jsonb)) "
-                "on conflict (agent_id) do update set \"on\" = excluded.\"on\", "
+                'on conflict (agent_id) do update set "on" = excluded."on", '
                 "budget = excluded.budget"
             ),
             {
@@ -442,6 +485,18 @@ async def _wake_count(env: Env) -> int:
                     {"agent": env.agent_id},
                 )
             ).scalar_one()
+        )
+
+
+async def _wake_statuses(env: Env) -> list[str]:
+    async with session_scope() as session:
+        return list(
+            (
+                await session.execute(
+                    text("select status from wake_queue where agent_id = :agent order by id"),
+                    {"agent": env.agent_id},
+                )
+            ).scalars()
         )
 
 
@@ -810,15 +865,127 @@ async def test_cancel_and_reschedule_converge_future_rows_and_enforce_scope(
     assert other["items"] == []
 
 
+async def test_reschedule_with_identical_fields_does_not_supersede_itself(
+    env: Env,
+) -> None:
+    created = await _create(env, now=DAY1, due_at=DAY1_TRIGGER)
+    commitment_id = created["commitment"]["commitment_id"]
+
+    fact = await _reschedule(env, commitment_id=commitment_id, now=DAY1, due_at=DAY1_TRIGGER)
+
+    # 幂等键相同 → 新 id 就是旧 id；不能再 supersede 自己把承诺和议程一起弄没。
+    assert fact["commitment"]["commitment_id"] == commitment_id
+    assert fact["unchanged"] is True
+    assert fact["superseded"] is None
+    rows = await _agenda_rows(env.agent_id)
+    assert len(rows) == 1 and rows[0]["status"] == "pending"
+    async with session_scope() as session:
+        stored = await SqlAgentRepository(session).get_commitment(commitment_id)
+    assert stored is not None and stored.superseded_by is None
+    item = _item(await _list(env, now=DAY1), commitment_id=commitment_id)
+    assert item["scheduled"] is True
+
+
+async def test_reschedule_keeps_original_reply_evidence(env: Env) -> None:
+    reply_id = await _chat(env, role="agent", content="我先安排到 12-15 盘前")
+    created = await _create(env, now=DAY1, due_at=DAY1_TRIGGER, reply_message_id=reply_id)
+    commitment_id = created["commitment"]["commitment_id"]
+
+    fact = await _reschedule(env, commitment_id=commitment_id, now=DAY1, due_at=DAY2_TRIGGER)
+
+    assert fact["commitment"]["commitment_id"] != commitment_id
+    # 改期没传新答复时沿用原答复：旧承诺被替代，答复证据不能跟着丢。
+    assert fact["commitment"]["reply_message_id"] == reply_id
+
+
+async def test_revoke_blocks_dispatch_and_discards_queued_wake(env: Env) -> None:
+    await _subscribe(env, on=["agent.agenda_due"])
+    await _grant(env, "local_notes")
+    created = await _create(
+        env,
+        now=DAY1,
+        due_at=DAY1_TRIGGER,
+        cadence=Cadence.EVERY_TRADING_DAY,
+        tools=["local_notes"],
+    )
+    assert created["scheduled"] is True
+    assert await _dispatch(env, now=DAY1_TRIGGER) == 1
+    assert await _wake_statuses(env) == ["queued"]
+
+    fact = await _revoke(env, "local_notes")
+
+    # 已投未认领的唤醒被撤掉；再授权前不会按旧授权唤起。
+    assert fact["discarded_wakes"] == 1
+    assert await _wake_statuses(env) == ["skipped"]
+    assert await _dispatch(env, now=DAY2_TRIGGER) == 0
+    rows = await _agenda_rows(env.agent_id)
+    # DAY1 已派发（due 留作证据），DAY2 被撤权拦下（done、无 trigger），DAY3 保留节律。
+    assert [row["status"] for row in rows] == ["due", "done", "pending"]
+    assert rows[1]["trigger_event_id"] is None
+    occurrence = _occurrence(
+        await _list(env, now=DAY2_TRIGGER + timedelta(minutes=5)),
+        at=DAY2_TRIGGER,
+    )
+    assert occurrence["status"] == "invalid"
+
+
+async def test_cancel_between_dispatch_and_claim_discards_queued_wake(
+    env: Env,
+) -> None:
+    await _subscribe(env, on=["agent.agenda_due"])
+    created = await _create(env, now=DAY1, due_at=DAY1_TRIGGER)
+    commitment_id = created["commitment"]["commitment_id"]
+    assert await _dispatch(env, now=DAY1_TRIGGER) == 1
+    assert await _wake_statuses(env) == ["queued"]
+
+    async with session_scope() as session:
+        await CancelCommitment(
+            SqlAgentRepository(session), SqlCommitmentEvidenceRepository(session)
+        ).execute(
+            commitment_id=commitment_id,
+            agent_id=env.agent_id,
+            owner_user_id=OWNER_ID,
+            now=DAY1_TRIGGER + timedelta(minutes=1),
+        )
+        await session.commit()
+
+    # 事件已经投出但还没被认领：取消要把这条唤醒一起撤掉，不能让 agent 照旧跑一轮。
+    assert await _wake_statuses(env) == ["skipped"]
+
+
+async def test_reschedule_never_repoints_to_a_terminal_twin(env: Env) -> None:
+    first = await _create(env, now=DAY1, due_at=DAY1_TRIGGER)
+    first_id = first["commitment"]["commitment_id"]
+    async with session_scope() as session:
+        await CancelCommitment(
+            SqlAgentRepository(session), SqlCommitmentEvidenceRepository(session)
+        ).execute(
+            commitment_id=first_id,
+            agent_id=env.agent_id,
+            owner_user_id=OWNER_ID,
+            now=DAY1,
+        )
+        await session.commit()
+    second = await _create(env, now=DAY1, due_at=DAY1_TRIGGER, title="另一条盘前任务")
+    second_id = second["commitment"]["commitment_id"]
+    assert second_id != first_id
+
+    # 改期到与「已取消的那条」完全相同的内容：幂等键命中终态记录，不能把第二条
+    # supersede 到一个已取消的 id 上（否则两条都从活动列表消失）。
+    with pytest.raises(Conflict):
+        await _reschedule(env, commitment_id=second_id, now=DAY1, due_at=DAY1_TRIGGER)
+    async with session_scope() as session:
+        stored = await SqlAgentRepository(session).get_commitment(second_id)
+    assert stored is not None and stored.superseded_by is None
+
+
 async def test_weekend_anchor_rolls_daily_commitment_to_next_trading_day(
     env: Env,
 ) -> None:
     friday = datetime(2026, 12, 18, 9, 0, tzinfo=CN_TZ)
     saturday = datetime(2026, 12, 19, 9, 30, tzinfo=CN_TZ)
     monday = datetime(2026, 12, 21, 9, 30, tzinfo=CN_TZ)
-    created = await _create(
-        env, now=friday, due_at=saturday, cadence=Cadence.EVERY_TRADING_DAY
-    )
+    created = await _create(env, now=friday, due_at=saturday, cadence=Cadence.EVERY_TRADING_DAY)
     assert created["scheduled"] is True
     rows = await _agenda_rows(env.agent_id)
     assert [row["due_at"] for row in rows] == [monday]
@@ -952,10 +1119,7 @@ async def test_expired_history_is_not_replayed_and_late_same_tool_does_not_count
     )
     async with session_scope() as session:
         await session.execute(
-            text(
-                "update agenda_item set status = 'done', dispatched_at = :at "
-                "where id = :id"
-            ),
+            text("update agenda_item set status = 'done', dispatched_at = :at where id = :id"),
             {"id": rows[0]["id"], "at": DAY1_TRIGGER},
         )
         await session.commit()

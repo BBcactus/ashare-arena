@@ -92,10 +92,7 @@ def _normalize_artifacts(values: list[str] | None) -> tuple[str, ...]:
 
 def _scope_matches(commitment: Commitment, *, owner_user_id: UUID | None, agent_id: UUID) -> bool:
     """服务端算出来的 owner/agent 必须与落库时逐字一致。"""
-    return (
-        commitment.scope.agent_id == agent_id
-        and commitment.scope.owner_user_id == owner_user_id
-    )
+    return commitment.scope.agent_id == agent_id and commitment.scope.owner_user_id == owner_user_id
 
 
 def _first_trigger_for(commitment: Commitment) -> datetime:
@@ -429,15 +426,11 @@ class ListCommitments:
         current = to_cn(now or now_utc())
         rows = await self.agents.list_commitments(agent_id=agent_id, limit=limit)
         if owner_user_id is not None:
-            rows = [
-                row for row in rows if row.scope.owner_user_id == owner_user_id
-            ]
+            rows = [row for row in rows if row.scope.owner_user_id == owner_user_id]
         grants = await self.agents.list_readonly_tool_names(agent_id)
         allowed = authorized_read_only_tools(grants)
         last_seen = await self.evidence.listener_last_seen(agent_id)
-        listener_offline = (
-            last_seen is None or current - last_seen > _LISTENER_ONLINE_TTL
-        )
+        listener_offline = last_seen is None or current - last_seen > _LISTENER_ONLINE_TTL
         views = []
         for commitment in rows:
             views.append(
@@ -595,7 +588,9 @@ class CancelCommitment:
         if commitment.superseded_by:
             raise Conflict("承诺已被替代，不能再取消", code="commitment.already_superseded")
         await self.agents.cancel_commitment(commitment_id, canceled_at=current)
-        await self._drop_pending(commitment_id=commitment_id)
+        items = await self.evidence.list_commitment_agenda(commitment_id)
+        await self._drop_pending(items)
+        await self._discard_queued(items)
         await self.agents.commit()
         updated = await self.agents.get_commitment(commitment_id)
         return {
@@ -603,13 +598,19 @@ class CancelCommitment:
             "canceled_at": _iso(current),
         }
 
-    async def _drop_pending(self, *, commitment_id: str) -> None:
+    async def _drop_pending(self, items: list[AgendaItem]) -> None:
         # pending = 还没派发的行（包括已过期但尚未扫到的）；全部撤掉，防止取消后被补派。
         # 已派发的行是 DUE/DONE，保留作证据。
-        items = await self.evidence.list_commitment_agenda(commitment_id)
         for item in items:
             if item.status == AgendaStatus.PENDING:
                 await self.agents.delete_agenda(item.id)
+
+    async def _discard_queued(self, items: list[AgendaItem]) -> None:
+        # 取消/替代可能发生在「事件已投、唤醒还没被认领」之间：只收议程不改队列的话，
+        # listener 仍会拿旧授权跑一轮。这里把尚未认领的唤醒置 skipped（已 claimed 的不动）。
+        event_ids = [item.trigger_event_id for item in items if item.trigger_event_id]
+        if event_ids:
+            await self.evidence.discard_queued_wakes(event_ids=event_ids)
 
 
 @dataclass(slots=True)
@@ -635,14 +636,13 @@ class RescheduleCommitment:
         required_artifacts: list[str] | None = None,
         data_window_start: datetime | None = None,
         data_window_end: datetime | None = None,
+        reply_message_id: int | None = None,
         created_by: str = "agent",
         now: datetime | None = None,
     ) -> dict:
         current = to_cn(now or now_utc())
         old = await self.agents.get_commitment(commitment_id)
-        if old is None or not _scope_matches(
-            old, owner_user_id=owner_user_id, agent_id=agent_id
-        ):
+        if old is None or not _scope_matches(old, owner_user_id=owner_user_id, agent_id=agent_id):
             raise NotFound("承诺不存在", code="commitment.not_found")
         if old.canceled_at is not None:
             raise Conflict("承诺已取消，不能修改", code="commitment.canceled")
@@ -661,18 +661,41 @@ class RescheduleCommitment:
             data_window_start=data_window_start,
             data_window_end=data_window_end,
             source_message_id=old.source_message_id,
+            reply_message_id=(
+                reply_message_id if reply_message_id is not None else old.reply_message_id
+            ),
             created_by=created_by,
             now=current,
             commit=False,
         )
         new_id = str(created["commitment"]["commitment_id"])
+        target = created["commitment"]
+        if target["canceled_at"] or target["superseded_by"]:
+            # 改期到「内容完全相同」时命中的可能是早已取消/替代的同 id 记录；
+            # 把旧承诺 supersede 到一个终态记录上会让两条都消失，直接拒绝。
+            raise Conflict(
+                "改期目标已被取消或替代，不能复用",
+                code="commitment.reschedule_target_terminal",
+            )
+        if new_id == commitment_id:
+            # 改期参数与原承诺完全相同：幂等键相同 → 新 id 就是旧 id。再无脑 supersede
+            # 会把承诺标成「被自己替代」并删掉它的 pending 议程，承诺凭空消失。
+            # 这种情况什么都不用动，按幂等重放返回（旧行与议程保持原样）。
+            await self.agents.commit()
+            created["superseded"] = None
+            created["unchanged"] = True
+            return created
+        items = await self.evidence.list_commitment_agenda(commitment_id)
         await self.agents.supersede_commitment(
             commitment_id, superseded_by=new_id, superseded_at=current
         )
-        items = await self.evidence.list_commitment_agenda(commitment_id)
         for item in items:
             if item.status == AgendaStatus.PENDING:
                 await self.agents.delete_agenda(item.id)
+        # 旧承诺可能已经投出事件但还没被认领：别让 listener 拿旧授权再跑一轮。
+        event_ids = [item.trigger_event_id for item in items if item.trigger_event_id]
+        if event_ids:
+            await self.evidence.discard_queued_wakes(event_ids=event_ids)
         await self.agents.commit()
         created["superseded"] = commitment_id
         return created
@@ -696,18 +719,12 @@ class LinkCommitmentReply:
         ):
             raise NotFound("承诺不存在", code="commitment.not_found")
         message = await self.agents.get_chat_message(message_id=reply_message_id)
-        if (
-            message is None
-            or message.agent_id != agent_id
-            or message.role != ChatRole.AGENT
-        ):
+        if message is None or message.agent_id != agent_id or message.role != ChatRole.AGENT:
             raise InvalidArgument(
                 "reply_message_id 必须是本 agent 的答复消息",
                 code="commitment.invalid_reply_message",
             )
-        await self.agents.link_commitment_reply(
-            commitment_id, reply_message_id=reply_message_id
-        )
+        await self.agents.link_commitment_reply(commitment_id, reply_message_id=reply_message_id)
         await self.agents.commit()
         return {"commitment_id": commitment_id, "reply_message_id": reply_message_id}
 
@@ -743,6 +760,7 @@ class GrantReadOnlyTool:
 @dataclass(slots=True)
 class RevokeReadOnlyTool:
     agents: AgentRepositoryPort
+    evidence: CommitmentEvidencePort
 
     async def execute(
         self,
@@ -751,11 +769,28 @@ class RevokeReadOnlyTool:
         name: str,
         now: datetime | None = None,
     ) -> dict:
-        await self.agents.revoke_readonly_tool(
-            agent_id, name, revoked_at=to_cn(now or now_utc())
-        )
+        await self.agents.revoke_readonly_tool(agent_id, name, revoked_at=to_cn(now or now_utc()))
+        # 撤权前已经派发、但还没被认领的承诺唤醒也要撤掉：否则 listener 仍会按旧授权
+        # 唤起一轮（dispatcher 只能拦住此后到点的，拦不住已入队的）。
+        event_ids: list[int] = []
+        for commitment in await self.agents.list_commitments(agent_id=agent_id, limit=200):
+            if commitment.canceled_at or commitment.superseded_by:
+                continue
+            if name not in commitment.required_tools:
+                continue
+            for item in await self.evidence.list_commitment_agenda(commitment.commitment_id):
+                if item.status == AgendaStatus.DUE and item.trigger_event_id:
+                    event_ids.append(item.trigger_event_id)
+        discarded = 0
+        if event_ids:
+            discarded = await self.evidence.discard_queued_wakes(event_ids=event_ids)
         await self.agents.commit()
-        return {"agent_id": str(agent_id), "name": name, "revoked": True}
+        return {
+            "agent_id": str(agent_id),
+            "name": name,
+            "revoked": True,
+            "discarded_wakes": discarded,
+        }
 
 
 @dataclass(slots=True)

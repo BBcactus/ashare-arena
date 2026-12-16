@@ -314,6 +314,24 @@ class SqlCommitmentEvidenceRepository:
             if claimed_at is not None
         }
 
+    async def discard_queued_wakes(self, *, event_ids: list[int]) -> int:
+        """把尚未认领的唤醒置 skipped；已 claimed/running 的不动（那一轮已经在跑）。"""
+        if not event_ids:
+            return 0
+        from sqlalchemy import update
+
+        from app.shared.events.infrastructure.models import WakeQueue as WakeRow
+
+        result = await self.session.execute(
+            update(WakeRow)
+            .where(
+                WakeRow.event_id.in_(event_ids),
+                WakeRow.status == "queued",
+            )
+            .values(status="skipped")
+        )
+        return int(getattr(result, "rowcount", 0) or 0)
+
     async def listener_last_seen(self, agent_id: UUID) -> datetime | None:
         from sqlalchemy import Column, DateTime, Uuid, func, select, table
 
@@ -370,14 +388,16 @@ class SqlCommitmentEvidenceRepository:
                 for row in agenda_rows
                 if row.status == AgendaStatus.DONE.value and row.result_note_id
             ]
-            notes = {
-                note.id: note
-                for note in (
-                    await self.session.execute(
-                        select(NoteRow).where(NoteRow.id.in_(note_ids))
-                    )
-                ).scalars()
-            } if note_ids else {}
+            notes = (
+                {
+                    note.id: note
+                    for note in (
+                        await self.session.execute(select(NoteRow).where(NoteRow.id.in_(note_ids)))
+                    ).scalars()
+                }
+                if note_ids
+                else {}
+            )
             for row in agenda_rows:
                 if row.status != AgendaStatus.DONE.value:
                     continue

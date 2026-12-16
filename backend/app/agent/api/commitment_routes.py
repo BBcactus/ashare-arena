@@ -195,6 +195,7 @@ async def reschedule_commitment(
             required_artifacts=body.required_artifacts,
             data_window_start=body.data_window_start,
             data_window_end=body.data_window_end,
+            reply_message_id=body.reply_message_id,
         )
         await audit_record(
             session,
@@ -261,9 +262,9 @@ async def revoke_readonly_tool(agent_id: UUID, name: str, scope: AgentScopeDep):
 
         raise Forbidden("只有 owner 能撤销自建只读工具", code="commitment.owner_required")
     async with session_scope() as session:
-        fact = await RevokeReadOnlyTool(SqlAgentRepository(session)).execute(
-            agent_id=scope.agent_id, name=name
-        )
+        fact = await RevokeReadOnlyTool(
+            SqlAgentRepository(session), SqlCommitmentEvidenceRepository(session)
+        ).execute(agent_id=scope.agent_id, name=name)
         await audit_record(
             session,
             AuditRecord(
