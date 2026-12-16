@@ -2369,6 +2369,104 @@ async def agenda_add(
 
 
 @server.tool(
+    description="排一条**可核验**的承诺：到点必须真的调用指定只读工具/产出指定产物才算完成。"
+    "何时用：用户交代「盘前跑一下情绪工具再告诉我」这类必须实际执行的事；普通惦记用 agenda_add。"
+    "required_tools 只能写已登记的内置只读工具或 owner 已授权的自建只读工具（用 commitment_tools 查）；"
+    "required_artifacts 取 note/plan/research/report 等产出种类。cadence=once 必须落在交易日，"
+    "every_trading_day 会在每个交易日单独排一次。返回 scheduled/next_trigger_at；"
+    "scheduled=false 或 tool_not_authorized 时不要宣称已安排，先看 reason_text。"
+)
+async def commitment_add(
+    title: Annotated[str, Field(description="答应要做什么（用户能看懂的一句话）", min_length=1, max_length=200)],
+    due_at: Annotated[str, Field(description="首次触发时间，ISO 8601，未来 30 天内")],
+    cadence: Annotated[str, Field(description="once（一次）或 every_trading_day")] = "once",
+    required_tools: Annotated[
+        list[str] | None, Field(description="必须实际调用的只读工具名，如 emotion_get")
+    ] = None,
+    required_artifacts: Annotated[
+        list[str] | None, Field(description="必须产出的产物种类，如 note/research")
+    ] = None,
+    execution_window_seconds: Annotated[
+        int, Field(description="触发后允许执行的窗口秒数，默认 3600", ge=60, le=86400)
+    ] = 3600,
+    source_message_id: Annotated[
+        int | None, Field(description="用户原话消息 id（可选，用于追溯）")
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "title": title,
+        "due_at": due_at,
+        "cadence": cadence,
+        "execution_window_seconds": execution_window_seconds,
+        "required_tools": required_tools or [],
+        "required_artifacts": required_artifacts or [],
+    }
+    if source_message_id is not None:
+        body["source_message_id"] = source_message_id
+    try:
+        return await _request("POST", "/api/v1/commitments", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="我的承诺与每次履约证据（原话、下一次实际排程、历次 acted/missed/unproven 与原因）。"
+    "何时用：接手新会话、用户问「上次答应的事做了没」、或收尾前核对；先看这里再解释。"
+    "返回 items[].commitment + occurrences[]（status/reason_text/run_ids/tool_call_ids）；"
+    "scheduled=false 表示当前没有已持久化的下一次触发，不要说已安排。"
+)
+async def commitment_list(
+    limit: Annotated[int, Field(description="最多几条，默认 20，上限 100", ge=1, le=100)] = 20,
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/commitments", params={"limit": limit})
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="取消一条承诺：未来 pending 议程一并撤掉，已发生的证据保留。"
+    "何时用：用户说「这件事不用做了」；重复取消/已替代会报冲突，不要重试。"
+)
+async def commitment_cancel(
+    commitment_id: Annotated[str, Field(description="commitment_list 返回的 commitment_id")],
+) -> dict[str, Any]:
+    try:
+        return await _request("POST", f"/api/v1/commitments/{commitment_id}/cancel")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="把一条承诺关联到具体答复消息 id（用于追溯「我当时怎么答应的」）。"
+    "何时用：答复消息已经落库、拿到 message id 之后；不要猜最近一句。"
+)
+async def commitment_reply(
+    commitment_id: Annotated[str, Field(description="commitment_list 返回的 commitment_id")],
+    reply_message_id: Annotated[int, Field(description="本 agent 的答复消息 id", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/commitments/{commitment_id}/reply",
+            json={"reply_message_id": reply_message_id},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="查看可用于承诺的只读工具：内置只读清单 + owner 已授权的自建工具名。"
+    "何时用：承诺 required_tools 前先查；未登记/未授权会被拒绝，不会执行聊天里的任意命令。"
+)
+async def commitment_tools() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/commitments/readonly-tools")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="收尾一件惦记的事：pending/due → done。执行完一件议程就立刻调这个，"
     "否则它会一直挂在未结议程里，还会一直占据记忆快照（agent.agenda_due 同一条议程只唤醒一次，"
     "错过了不会自动再提醒，不调这个就永远关不掉）。"

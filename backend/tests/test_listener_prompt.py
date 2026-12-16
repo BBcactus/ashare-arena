@@ -44,6 +44,39 @@ def test_full_and_resume_prompts_include_each_news_item() -> None:
         assert "处理完本批后调用一次" in prompt
 
 
+def test_commitment_wake_names_task_tools_and_deadline() -> None:
+    """承诺到点必须让模型看见「做什么 / 调什么 / 截止」；普通议程不出现这段。"""
+    payload = {
+        "agent_id": AGENT_3,
+        "agenda_id": 88,
+        "commitment_id": "cm_abc",
+        "question": "盘前跑市场情绪并写笔记",
+        "deadline": "2026-12-16T10:30:00+08:00",
+        "cadence": "every_trading_day",
+        "required_tools": ["emotion_get", "sector_flow_get"],
+        "required_artifacts": ["note"],
+    }
+    ctx = replace(_ctx(), event_payload=payload)
+
+    for prompt in (build_prompt(ctx), build_resume_prompt(ctx)):
+        assert "## 本轮任务：兑现承诺" in prompt
+        assert "盘前跑市场情绪并写笔记" in prompt
+        assert "`emotion_get`" in prompt and "`sector_flow_get`" in prompt
+        assert "**2026-12-16 10:30**（北京时间）" in prompt
+        assert "`note`" in prompt
+        assert "`wake_done`" in prompt
+        assert "都不算完成" in prompt
+        assert "每个交易日一次" in prompt
+        assert "议程 id：`88`" in prompt and "`agenda_done` 收尾" in prompt
+
+
+def test_plain_agenda_has_no_commitment_task_section() -> None:
+    """普通议程没有 commitment_id：不能因为同一事件类型就被塞承诺规则。"""
+    prompt = build_prompt(_ctx())
+
+    assert "## 本轮任务：兑现承诺" not in prompt
+
+
 def test_prompt_never_mentions_capital() -> None:
     """`agent.capital` 已删：prompt 里不该再有「本金」字段（包括占位的 `本金 ?`）。"""
     prompt = build_prompt(_ctx())

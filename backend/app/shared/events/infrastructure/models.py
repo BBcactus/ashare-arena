@@ -231,11 +231,15 @@ class RunRecord(Base):
         ),
         # 群聊房间按时间回查运行账（迁移 `20261226_run_token_usage` 建）
         Index("ix_run_record_room_started", "room_id", "started_at"),
+        Index("ix_run_record_trigger_event", "trigger_event_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 认领时对应的事件 id（`wake.event_id`）。承诺履约用它把 run 钉到某一次触发；
+    #: 旧行 / 非事件来源为 NULL，判定时不会拿「时间接近」补。
+    trigger_event_id: Mapped[int | None] = mapped_column(ID)
     state: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'running'")
     )  # running/ok/failed/timeout

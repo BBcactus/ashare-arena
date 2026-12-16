@@ -445,6 +445,23 @@ class FakeAgentRepo:
     async def get_agenda(self, agenda_id: int) -> AgendaItem | None:
         return self.agenda.get(agenda_id)
 
+    async def mark_agenda_dispatched(
+        self,
+        agenda_id: int,
+        *,
+        trigger_event_id: int,
+        dispatched_at: datetime,
+    ) -> None:
+        item = self.agenda.get(agenda_id)
+        if item is None:
+            return
+        self.agenda[agenda_id] = replace(
+            item,
+            status=AgendaStatus.DUE,
+            trigger_event_id=trigger_event_id,
+            dispatched_at=dispatched_at,
+        )
+
     async def list_agenda(
         self,
         *,

@@ -87,6 +87,7 @@ HISTORY_TABLES: tuple[str, ...] = (
     "run_prompt",  # prompt 快照（只增不改；硬删会悬空 agent_id）
     "agent_memory_file",  # 记忆文件服务端快照
     "agent_output",  # 产出（日记 / 复盘 / 研究）索引与正文
+    "agent_commitment",  # 跨轮承诺：承诺与履约证据是 agent 的行为记录
     "agent_task",  # 任务板（from_agent_id / to_agent_id 双向引用）
     "agent_config_request",  # 配置变更申请：模型注明硬删时也要留档 → 走软删保留
     "oms_order_trigger",  # 触发单意图（未触发不是委托，但仍是 agent 的行为记录）
@@ -126,6 +127,8 @@ RUNTIME_TABLES: tuple[str, ...] = (
     "news_batch_event",
     "principal_session",
     "chat_dm_read",
+    # 只读工具授权是可重建配置，随 agent 硬删清掉
+    "agent_readonly_tool",
 )
 
 # 少数运行时表没有 `agent_id`，只能经 agent 的 principal 间接归属（item 151）。

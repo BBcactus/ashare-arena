@@ -497,6 +497,7 @@ listener 从 claim 取得触发事实、会话号和当次权限，再调用身�
 - 触发本轮的事实直接取自 `event_payload`。资讯批次逐条显示来源、标题等信息，并提示全批调用一次 `wake_done`。混合批次（`event_receipts`）逐条列出成员 `event_id`、类型、时点与关键信息（涨停 / 止盈提醒 / 委托 / 资讯等复用统一渲染器），并提示一次 `wake_done(run_id=receipt_run_id, event_results=[...])`；渲染预算（`BATCH_CONTEXT_MAX_CHARS=12000`，单条摘要 600、原始字段 300）与冻结预算是两件事：**已入本批**但未展开的成员仍要本轮回执，prompt 只列 `event_id`，用 `event_list(event_ids=[...], limit=100)` 取完整 payload 再逐条确认；未回执的成员不写已读（`wake_done` 返回 `run_closed: false` 与 `pending_event_ids`，靠重投 / 续领前进）。
 - 静默期未读普通事件以 `quiet_backlog` 顶层字段进入 prompt 的「## 静默期未读事件补看（历史，非实时）」段（全量与续用都补）：给时间范围 / 总数 / 前 N 条明细 + `wake_skip_list` 取明细范围；没有待补时整段不出现，prompt 与改造前逐字节一致。
 - 其他近期事件只提示增量与 `event_list` 查询入口。进程内游标记录上轮见过的最大事件 ID，窗口最多 10 条。desk 和笔记由 Agent 按需读取，记忆文件在有索引时提供入口。
+- 承诺到点（`agent.agenda_due` 且 payload 带 `commitment_id`）在 full 与 resume 都追加「## 本轮任务：兑现承诺」动态段：标题、一次/每交易日、北京时间截止、议程 id、必须实际调用的只读工具与必须落库的产物；明确自称完成、`agenda_done`、`wake_done`、只写文件都不算完成。普通议程没有该字段，整段不出现。
 - 静态段由传输能力决定如何注入。全量长度检查由 `ARENA_PROMPT_MAX_CHARS` 配置（默认 100,000 字符）；实际快照可在运行账的 Prompt 审计中查看。[Prompt 管理](prompt-management.md)
 
 ### 4.2 旧版 prompt 样例（历史对照）

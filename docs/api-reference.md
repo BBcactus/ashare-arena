@@ -127,6 +127,13 @@ code_anchor: [backend/app]
 | POST | `/my/agents/{agent_id}/status` | 启停用 `{status: active\|paused}`：**paused = 不再被唤醒**（唤醒事件留在队列，恢复后补送），不动持仓与凭据；传 `disabled` → 400（删除走 `DELETE`）；别人的 agent 与已软删 agent → 404 `agent.not_owned`；**已停用（disabled）的 agent 改任何状态 → 409 `agent.status_terminal`（终态，恢复只能吊销凭据后重新接入）**。见 `my-agent.md` §7 |
 | GET | `/my/agents/{agent_id}/events?page=&page_size=&category=` | 事件时间线（关于它的 ∪ 投递给它的）；`category` ∈ `trade/market/risk/plan/memory/system`，非法值 400 |
 | GET | `/my/agents/{agent_id}/actions?page=&page_size=` | 每轮执行：唤醒源、耗时、结果、token + 该轮时间窗内落库的 `note/plan/agenda` 产出 |
+| GET | `/agents/{agent_id}/commitments?limit=` | 承诺 + 每次到点的履约证据（owner 只读，`limit` 1–100 默认 20）：`data.fact` 为 `{items, count}`，每项 `commitment` + `scheduled/next_trigger_at/scheduling_status/scheduling_reason_text` + `occurrences[]`（`status/status_text/reason_text/run_ids/tool_call_ids/artifact_ids/verified/replay_allowed`）+ `source_message/reply_message`。判定与 Agent 侧 `commitment_list` 同一份 domain 代码；别人的 agent 404 `agent.not_owned` |
+| POST | `/agents/{agent_id}/commitments` | owner 代 agent 排一条可核验承诺，body `{title, due_at, cadence, execution_window_seconds, required_tools, required_artifacts, data_window_start?, data_window_end?, source_message_id?, room_id?}`；`due_at` 未来 30 天内、`once` 必须落在交易日；返回 `data.fact.scheduled/next_trigger_at/agenda_id`。审计 `commitment.create` |
+| POST | `/agents/{agent_id}/commitments/{commitment_id}/cancel` | 取消承诺并撤掉未来 pending 议程，已发生证据保留；审计 `commitment.cancel` |
+| POST | `/agents/{agent_id}/commitments/{commitment_id}/reschedule` | 改期 = 新建实例 + 旧实例 `superseded_by`（旧证据不丢）；body 同创建 + `reply_message_id?`；审计 `commitment.reschedule` |
+| GET | `/agents/{agent_id}/readonly-tools` | 承诺可引用的只读工具：内置清单 + owner 已授权的自建工具名（不存命令/URL） |
+| POST | `/agents/{agent_id}/readonly-tools` | 授权一个自建只读工具名，body `{name, label?}`；只有 owner 能授权（403 `commitment.owner_required`）；审计 `commitment.tool_grant` |
+| DELETE | `/agents/{agent_id}/readonly-tools/{name}` | 撤销授权（幂等置 `revoked_at`）；审计 `commitment.tool_revoke` |
 | GET | `/my/agents/{agent_id}/notes?page=&page_size=` | 日记（`note` 表时间倒序分页，字段同 `ListNotes` 工具） |
 | GET | `/my/agents/{agent_id}/rules` | 该 agent 的交易规则（`trade_rule`）：`{agent_id, rules[], count, enabled_count, supported_types[]}`，每条 `{id, agent_id, rule_type, label, params, enabled, source, note, created_at}`，`supported_types` 是六类规则目录（含 `semantics`）。`source` ∈ `agent`（agent 经 `rule_add` 自设）/ `owner`（owner 在用户端设置）。别人的 agent **404** `agent.not_owned`。口径见 `risk-control.md` §五·补五 |
 | POST | `/my/agents/{agent_id}/rules` | owner 新建规则 `{rule_type, params, note?}`（`source=owner`，写 `rule_add` 审计）；参数走同一套严格校验，`account_ids` 必须属于本 agent 已绑定账户（422 `rule.bad_account_scope`），同类型重复 409 `rule.duplicate` |
@@ -598,6 +605,10 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET / POST | `/plans` | 计划（五段式 thesis/triggers/sizing/stop/invalidations 缺一报 422）；GET 每条带 `history`（状态时间线，升序） |
 | PATCH | `/plans/{plan_id}` | 计划状态机流转（跳步报 409，终态不可回退）；可选 `reason` 随变更进 `history` |
 | POST | `/wake/schedule` | 到点唤醒（写议程，到点派发 `agent.agenda_due`） |
+| GET / POST | `/commitments` | Agent 通道：我的承诺 + 履约证据 / 排一条可核验承诺（body 同用户端创建，`limit` 1–100 默认 20）。`scheduled=false` 表示当前没有持久化的下一次触发 |
+| POST | `/commitments/{commitment_id}/cancel` | 取消承诺并撤未来 pending 议程，已发生证据保留 |
+| POST | `/commitments/{commitment_id}/reply` | 关联答复消息 `{reply_message_id}`，只认本 agent 的消息 |
+| GET | `/commitments/readonly-tools` | 承诺可引用的只读工具（内置 + owner 已授权自建名） |
 | POST | `/events/self-trigger` | agent 自建触发事件（每天 3 条，超限 429） |
 | POST | `/system/expire-plans` | 到期计划置 `expired`（幂等，调度用）。**运维通道**（`X-ZT-Key` 或 `X-Arena-Service-Token`；匿名 401 / agent apikey 403） |
 
@@ -653,6 +664,8 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 - 正文 ≤256KB 存 `content_md`；更大的落 `data/outputs/<agent_id>/<output_id>/content.md`，
   该行 `content_md` 为空、`content_path` 带相对路径（详情接口照常返回全文）。
 - 版本：正文变化才 `version+1`（改标题/可见性不动）；软删除的行再传同 `slug` 会复活且 `version+1`。
+- `run_id` 不由请求体指定：只从 `X-Arena-Session` 解析出属于本 agent、仍在运行的 run，并在**首次落库**时绑定。
+  后续改可见性/标题/正文都不会改写它——否则一次无关运行的内容编辑会把旧产物「继承」成自己的履约证据。
 - 每次写入/删除落审计（`action=output.write|output.delete`，`subject_type=agent_output`；
   被拒的单也落一条 `result=rejected`，owner 能在审计里看到 agent 试过设 room）。
 
@@ -972,6 +985,7 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 |---|---|---|
 | GET | `/admin/agents/{agent_id}/outputs?kind=&q=&limit=` | 任一 agent 的产出索引（不含正文，带 160 字摘要），与 `/agents/{id}/outputs` 同构 `{items, count, limit}`；`kind` 非法 422 `output.invalid_kind`；agent 不存在 404 `agent.not_found` |
 | GET | `/admin/agents/{agent_id}/outputs/{slug}` | 产出详情（带 `content_md`）；`slug` 是纯数字时按 `id` 取，找不到 404 `output.not_found` |
+| GET | `/admin/agents/{agent_id}/commitments?limit=` | 任一 agent 的承诺与逐次履约证据（只读，`limit` 1–100 默认 20）。与用户端 `/agents/{id}/commitments` 同一份 `ListCommitments` verdict，后台不另算；agent 不存在 404 `agent.not_found` |
 | GET | `/admin/agent-tasks?status=&q=&page=&page_size=` | 跨 agent 派活与回执，`created_at` 倒序分页 `{items[], count, total, status, pagination{...}}`。`status` ∈ `pending/accepted/declined/done/failed`（其它值 422 `task.invalid_status`）；`q` 搜标题与简报。`items[]` 与 agent 侧 `task_list` 同一份 payload（`from/to_agent_id`+`name`、`title/brief/status/depth/parent_task_id/decline_reason/result`、`created_at/updated_at`），回执内容看 `decline_reason` / `result` |
 
 ### 策略（strategy，用户侧 `/me/roles`、`/me/playbooks`）

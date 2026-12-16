@@ -92,6 +92,12 @@ class AgendaItem:
     created_at: datetime | None = None
     #: owner 在日历上留的正文（agent 自排的议程没有正文，恒 None）；到点随唤醒 payload 带给 agent
     body: str | None = None
+    #: 承诺履约接线：绑定 `agent_commitment` 的实例行；普通议程恒 None（行为不改）。
+    commitment_id: str | None = None
+    #: dispatcher 实际投出的唤醒事件 id；未派发 / 过期未投时为 None，是「确知没跑」与
+    #: 「没能核实」的分界证据。
+    trigger_event_id: int | None = None
+    dispatched_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -85,7 +85,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py, backend/app/shared/ev
 
 | type | 中文名 | 级别 | 生产者与触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `agent.agenda_due` | 议程到期 | P1 | `AgendaDispatcher` 扫到普通到期议程。Owner 留言可带正文；标记 `;nowake` 的到期后直接完成 | `agenda_id, agent_id, kind, question, due_at, created_by, from_owner, body?` | 议程所属 Agent | `agenda_due:{agenda_id}` |
+| `agent.agenda_due` | 议程到期 | P1 | `AgendaDispatcher` 扫到普通到期议程。Owner 留言可带正文；标记 `;nowake` 的到期后直接完成。承诺议程另带核验要求（`commitment_id` / `occurrence_at` / `deadline` / `cadence` / `required_tools` / `required_artifacts`，有数据窗也带），取消或已被替代的承诺不再投 | `agenda_id, agent_id, kind, question, due_at, created_by, from_owner, body?, commitment_id?, occurrence_at?, deadline?, cadence?, required_tools?, required_artifacts?, data_window?` | 议程所属 Agent | `agenda_due:{agenda_id}` |
 | `agent.unbound` | 解绑引擎 | P1 | `UnbindEngine` 解除 CLI 绑定 | `agent_id, engine, reason, target_agent_id` | 目标 Agent，受订阅和凭据状态约束 | `agent.unbound:{agent}:{as_of}` |
 | `agent.deleted` | Agent 已删除 | P0 | `DeleteAgent` 依历史情况执行软删或硬删，先发布事件，再清理运行数据 | `agent_id, name, engine, target_agent_id, mode` | 目标 Agent 的队列随删除清理，保留事件供审计 | `agent.deleted:{agent}` |
 | `agent.status_changed` | Agent 启停 | P1 | `SetAgentStatus` 暂停或恢复 | `agent_id, from, to, target_agent_id` | 目标 Agent，暂停会影响后续认领 | `agent.status_changed:{agent}:{as_of}` |

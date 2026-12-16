@@ -1255,6 +1255,7 @@ token_live            bigint      -- 心跳上报的进行中累计（进度展�
 usage_source          text        -- claude-result / claude-stream / codex-turn / cutoff:* / unmeasured / legacy
 room_id               bigint NULL -- 群聊唤醒所属房间（私聊与平台事件为 null）
 quiet_backlog         jsonb NULL  -- 本轮认领附带的静默期未读普通事件账：{event_ids, claimed_at, settled_at, marked_count}；成功收尾补 settled_at，失败/超时清空
+trigger_event_id      bigint NULL -- 本次运行由哪条事件触发（承诺履约把它当「有效 run」的锚点）
 started_at / ended_at
 last_heartbeat_at     timestamptz
 CREATE INDEX ix_run_record_room_started (room_id, started_at)   -- 单房间日预算
@@ -1601,6 +1602,9 @@ priority        smallint
 status          text        -- pending 待办 / due 已到点 / done 完成 / dropped 不做（代码枚举 AgendaStatus）
 created_by      text        -- 谁排的：agent（agenda_add）/ agent:{id}（wake_schedule）/ agent:{id};schedule=schedule.reflect（wake_schedule 带 event_type，item 114）/ owner:{user_id}（owner 在日历上留的，item 127）
 result_note_id  bigint NULL -- 结果落到哪条 note；收尾时没挂结论就是 NULL
+commitment_id   text NULL   -- 承诺实例（agent_commitment.id）；普通议程为 NULL
+trigger_event_id bigint NULL -- 这次议程实际派发出去的事件 id（调度回执）
+dispatched_at   timestamptz NULL -- 派发时刻；NULL = 还没派发
 created_at      timestamptz
 ```
 
@@ -1613,6 +1617,54 @@ created_at      timestamptz
 > （payload 多 `from_owner=true` 与完整 `body`，渲染成「用户留言 · …」），所以**没有第二套定时器**；
 > 再加 `;nowake` 后缀表示「只占日历，到点静默收掉」（派发时直接置 `done`，不投事件）。
 > `body` 列是为它加的（迁移 `20261216_owner_agenda_body`），agent 自己排的议程不写该列。
+>
+> `commitment_id` 只在「可核验承诺」的议程上写（迁移 `20261301_commitment`）。每次实际排程
+> 都是一行独立议程，`(commitment_id, due_at)` 有部分唯一索引（`WHERE commitment_id IS NOT NULL`），
+> 并发派发 / 重启 / 重投不会多落一行；`trigger_event_id` + `dispatched_at` 是派发回执，
+> 判定「这次到底有没有被叫醒」只看这两列，不看自由文本。**`every_trading_day` 由调度层为下一次
+> 单独落议程**，不是同一条议程反复投。
+
+### agent_commitment（跨轮承诺，item 盘前承诺第一片）
+```
+id                       text PK        -- commitment_id
+agent_id                 uuid
+owner_user_id            uuid NULL      -- 适用范围；NULL = 没有 owner 的 agent
+room_id                  integer NULL   -- 群聊范围
+title                    text           -- 答应要做什么（≤200 字，用户能看懂的一句话）
+cadence                  text           -- once | every_trading_day
+due_at                   timestamptz    -- 首次触发
+execution_window_seconds integer        -- 触发后允许执行的窗口（60–86400）
+required_tools           jsonb          -- 必须实际调用的只读工具名
+required_artifacts       jsonb          -- 必须产出的产物种类
+data_window_start/end    timestamptz NULL -- 数据必须覆盖的时点（缺省不限制）
+source_message_id        bigint NULL    -- 用户原话消息
+reply_message_id         bigint NULL    -- agent 当时答复消息
+created_by               text           -- agent / owner:{id}（展示与审计）
+created_at / updated_at  timestamptz
+canceled_at              timestamptz NULL
+superseded_by            text NULL      -- 改期后指向新承诺实例
+superseded_at            timestamptz NULL
+INDEX (agent_id, due_at)
+INDEX (agent_id, owner_user_id)
+```
+> 这张表只存**结构化承诺事实**，不放议程、不另做调度：真正到点仍走 `agenda_item` +
+> `AgendaDispatcher`。改期不是原地改 `due_at`，而是新建一条 + 把旧实例标 `superseded_by`，
+> 这样旧实例已发生的履约证据仍在。判定由 `backend/app/agent/domain/commitment.py` 的纯函数做，
+> 仓储与页面只消费结论。
+
+### agent_readonly_tool（自建只读工具授权引用）
+```
+id            bigint PK
+agent_id      uuid
+owner_user_id uuid NULL
+name          text          -- 只存工具名
+label         text
+created_at    timestamptz
+revoked_at    timestamptz NULL
+唯一 (agent_id, name)
+```
+> 只存**名字**，不存命令 / 脚本 / URL：承诺的 `required_tools` 只能引用已登记内置只读工具或这里
+> 授权的名字，避免把聊天里的任意命令变成系统任务。授权与撤销归 owner / Admin。
 
 ### note（笔记，带证据和置信度）
 ```
@@ -1935,6 +1987,7 @@ visibility      text default 'private'  -- private | owner | room
 room_id         bigint NULL -- visibility=room 时的房间
 as_of           timestamptz -- 内容对应的市场时点（agent 报，缺省写入时刻）
 trace_id        text NULL
+run_id          bigint NULL     -- 产出首次落库的 run（承诺产物核验靠它；后续改可见性/正文不改写）
 version         integer default 1  -- 正文变化才 +1（改标题/可见性不动）
 size_bytes      bigint default 0   -- UTF-8 字节数
 created_at / updated_at timestamptz

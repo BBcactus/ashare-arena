@@ -137,6 +137,9 @@ EXPECTED_TABLES = {
     # 会话摘要水位与条目（主动记忆第二片）
     "agent_session_digest",
     "agent_session_digest_item",
+    # 跨轮承诺与只读工具授权引用（盘前承诺）
+    "agent_commitment",
+    "agent_readonly_tool",
     # 群聊房间：房间/成员/消息，消息时间即 created_at（无 ingested_at）
     "chat_room",
     "chat_room_member",
@@ -234,6 +237,9 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     # 摘要水位/条目按写入时刻记时间，无外部采集口径
     "agent_session_digest",
     "agent_session_digest_item",
+    # 承诺配置与工具授权是 agent 自述/owner 授权，用 created_at 记录写入
+    "agent_commitment",
+    "agent_readonly_tool",
     "watch_item",
     # 群聊房间同属 agent 领域，消息用 created_at
     "chat_room",

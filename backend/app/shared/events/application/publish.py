@@ -117,6 +117,11 @@ SKIP_WAKE_COOLDOWN = "wake_cooldown"
 #: 不加这一条，owner 离线连发 5 条 = agent 回来跑 5 轮 CLI。
 COALESCED_WAKE_TYPES = frozenset({HUMAN_DIRECTIVE})
 
+#: 即使同为 P1/P2 也**不合并**唤醒的事件类型：每一条 `agent.agenda_due` 是一个独立的
+#: 议程实例（承诺还要按它逐次核验证据）。合并掉待唤醒的那条会让另一条议程永远停在
+#: `due`——事件入了库，却没有任何唤醒去认领它。宁可让 agent 顺序处理，也不能静默吞掉。
+NON_COALESCED_WAKE_TYPES = frozenset({"agent.agenda_due"})
+
 # 事件落库后的旁路钩子（(store, event) -> None）。辅助链路必须自己兜异常：
 # 事件中枢是核心链路，一个通知失败不能让整条业务链回滚。
 EventHook = Callable[[EventStorePort, EventRecord], Awaitable[None]]
@@ -453,7 +458,9 @@ class PublishEvent:
             # P1/P2 无差别合并；单聊 `human.directive` 也合并——agent 离线时连发多条，
             # 醒来由 listener 合并成一轮，队列里只留一条唤醒（否则 N 条消息 = N 轮 CLI）。
             # 群聊 directive 带 `room_id`（语义是「这条消息 @ 了你」），不能并。
-            coalesce = record.severity != 0 or (
+            coalesce = (
+                record.severity != 0 and record.type not in NON_COALESCED_WAKE_TYPES
+            ) or (
                 record.type in COALESCED_WAKE_TYPES and not record.payload.get("room_id")
             )
             if (not accepts_receipts and record.type != MARKET_FEED and not news_batch and coalesce

@@ -142,6 +142,7 @@ class FakeStore:
         origin: str,
         access: str,
         room_id: int | None = None,
+        trigger_event_id: int | None = None,
     ) -> RunRecord:
         run = RunRecord(
             id=self._next_run,

@@ -37,6 +37,7 @@ import logging
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.agent.domain.session_recall import RECALL_TITLE
@@ -2291,6 +2292,85 @@ def _trading_review(ctx: WakeContext) -> str:
     return "\n".join(lines)
 
 
+#: 承诺到点轮（owner 2026-12-17）。与 housekeeping/trading_review 一样必须走动态段：
+#: `agent.agenda_due` 通常落在已有会话上，只写静态 playbook 等于没告诉这一轮该做什么。
+COMMITMENT_TASK_TITLE = "## 本轮任务：兑现承诺"
+
+
+def _commitment_deadline_text(raw: Any) -> str:
+    """把服务端的 ISO 截止时间换成北京时间 `YYYY-MM-DD HH:MM`；坏值原样返回。"""
+    text = str(raw or "").strip()
+    if not text:
+        return "未提供"
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone(timedelta(hours=8)))
+    return value.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+
+
+def _commitment_task(ctx: WakeContext) -> str:
+    """承诺到点的执行指令：本次做什么、必须调什么工具、截止到几点。
+
+    这一段只把服务端 payload 里已有的事实讲清楚，不在这里判定履约；判定仍由
+    `app/agent/domain/commitment.py` 按 run/工具/产物证据做。普通议程没有
+    `commitment_id`，整段不出现，行为与改造前一致。
+    """
+    if ctx.event_type != "agent.agenda_due":
+        return ""
+    payload = ctx.event_payload if isinstance(ctx.event_payload, dict) else {}
+    commitment_id = str(payload.get("commitment_id") or "").strip()
+    if not commitment_id:
+        return ""
+    title = str(payload.get("question") or payload.get("title") or "（未命名承诺）")
+    tools = [
+        str(name).strip()
+        for name in (payload.get("required_tools") or [])
+        if str(name).strip()
+    ]
+    artifacts = [
+        str(kind).strip()
+        for kind in (payload.get("required_artifacts") or [])
+        if str(kind).strip()
+    ]
+    deadline = _commitment_deadline_text(payload.get("deadline"))
+    cadence = str(payload.get("cadence") or "once")
+    cadence_text = "每个交易日一次" if cadence == "every_trading_day" else "一次性承诺"
+    lines = [
+        f"{COMMITMENT_TASK_TITLE}\n",
+        f"**{title}**",
+        f"- 承诺 `{commitment_id}`（{cadence_text}），本次截止 **{deadline}**（北京时间）。",
+    ]
+    agenda_id = payload.get("agenda_id")
+    if isinstance(agenda_id, int) and not isinstance(agenda_id, bool):
+        lines.append(f"- 本次议程 id：`{agenda_id}`（执行完用它 `agenda_done` 收尾）。")
+    if tools:
+        lines.append(
+            "- 必须实际调用这些只读工具并拿到结果："
+            + "、".join(f"`{name}`" for name in tools)
+            + "。只声明「已做」、`agenda_done`、`wake_done` 或只写文件都不算完成。"
+        )
+    else:
+        lines.append(
+            "- 这条承诺没有指定工具；按任务本身执行，但要留下本轮可核验的结果，"
+            "不能只用文字宣称完成。"
+        )
+    if artifacts:
+        lines.append(
+            "- 必须产出的产物种类："
+            + "、".join(f"`{kind}`" for kind in artifacts)
+            + "（用 `output_write` 落库，不要只写本地文件）。"
+        )
+    if tools:
+        lines.append(
+            "- 工具失败就如实记录失败原因；过期后才看到的补看轮不要重放动作，直接说明错过。"
+            "本轮成功执行后，再用 `note_add` / `output_write` 留结论并 `agenda_done` 收尾。"
+        )
+    return "\n".join(lines)
+
+
 def _daily_label(items: list[dict[str, Any]]) -> str:
     """日线类数据（板块）的时点：**全部同一个交易日**就只标一次。
 
@@ -3008,6 +3088,18 @@ def build_resume_sections(
             text=current_config_text(ctx),
         )
     )
+    # 承诺到点（owner 2026-12-17）：续用轮只发动态段，任务/工具/截止必须在这里补，
+    # 否则提前建好的会话里只有一句 dict repr。普通议程该函数返回空串。
+    commitment_text = _commitment_task(ctx)
+    if commitment_text:
+        sections.append(
+            PromptSection(
+                key="commitment_task",
+                title=COMMITMENT_TASK_TITLE,
+                source="wake.claim",
+                text=commitment_text,
+            )
+        )
     # 记忆整理（owner 2026-12-05）：续用轮必须补——这段不在上一轮会话里，
     # 而它恰好只在这一类唤醒出现。放在 delta 之后、资讯摘要之前，先给任务再给背景。
     housekeeping_text = _memory_housekeeping(ctx)
@@ -3289,6 +3381,18 @@ def build_prompt_sections(
             current_config_text(ctx),
         )
     )
+    # 承诺到点（owner 2026-12-17）：与 housekeeping 同理，是平台排定的当轮任务。
+    # 不受 `prompt_profile.sections` 门控；普通议程不出现。
+    commitment_text = _commitment_task(ctx)
+    if commitment_text:
+        sections.append(
+            PromptSection(
+                "commitment_task",
+                COMMITMENT_TASK_TITLE,
+                "wake.claim",
+                commitment_text,
+            )
+        )
     # 记忆整理（owner 2026-12-05）：只在这一轮是 `schedule.housekeeping` 时出现。
     # 不受 `prompt_profile.sections` 门控——它是平台排定的当轮任务，不是可关的人设段。
     housekeeping_text = _memory_housekeeping(ctx)

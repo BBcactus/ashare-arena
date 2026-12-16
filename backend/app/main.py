@@ -33,6 +33,7 @@ from app.agent.api.admin_context_routes import router as admin_context_router
 from app.agent.api.admin_memory_routes import router as admin_memory_router
 from app.agent.api.admin_prompt_routes import router as admin_prompt_router
 from app.agent.api.calendar_routes import router as calendar_router
+from app.agent.api.commitment_routes import router as commitment_router
 from app.agent.api.listener_routes import router as listener_router
 from app.agent.api.mcp_http import McpPathMiddleware
 from app.agent.api.mcp_http import account_app as account_mcp_app
@@ -1408,6 +1409,7 @@ app.include_router(admin_prompt_router)
 app.include_router(admin_context_router)
 app.include_router(agent_router)
 app.include_router(calendar_router)
+app.include_router(commitment_router)
 app.include_router(rooms_router)
 # agent 任务板（派发/收件箱/接受/拒绝/完成 + owner 可见），见 docs/proposal-agent-collaboration.md §2.4
 app.include_router(tasks_router)

@@ -279,6 +279,12 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`output_write` `output_list` `output_read`",
     ),
     (
+        "tools-commitments.md",
+        "承诺与履约证据",
+        "到点真做了才算完成；声明、议程回执不算",
+        "`commitment_add` `commitment_list` `commitment_cancel`",
+    ),
+    (
         "tools-strategy.md",
         "身份、比赛与策略",
         "我是谁、报名/查看比赛与排行榜、角色与打法、资金池",
@@ -376,6 +382,12 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
             "可见性口径（agent 不能设 room / research 需 owner 确认）写在文内。"
         ),
         ("五之二、产出",),
+    ),
+    (
+        "tools-commitments.md",
+        "承诺与履约证据工具",
+        "排一条必须实际调用指定工具/产出指定产物才算完成的承诺；回看每次到点到底做没做、证据是什么。",
+        ("五之三、承诺与履约证据",),
     ),
     (
         "tools-strategy.md",

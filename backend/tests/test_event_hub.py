@@ -290,6 +290,7 @@ class FakeStore(RecordingSubscriptionSkips):
         origin: str = "",
         access: str = "held",
         room_id: int | None = None,
+        trigger_event_id: int | None = None,
     ) -> RunRecord:
         run = RunRecord(
             id=self._next_run,

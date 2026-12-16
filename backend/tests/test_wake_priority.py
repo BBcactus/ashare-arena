@@ -121,6 +121,37 @@ async def test_coalescing_keeps_the_pending_top_priority() -> None:
     assert [(w.event_id, w.priority) for w in store.wakes] == [(store.events[0].id, MAX_WAKE_PRIORITY)]
 
 
+@pytest.mark.asyncio
+async def test_agenda_due_wakes_are_not_coalesced() -> None:
+    """每条议程是一个独立实例：第二条不能被「同类合并」吃掉，否则它永远停在 due。"""
+    store = FakeStore()
+    store.policies[AGENT] = WakePolicyRecord(
+        agent_id=AGENT,
+        subscribe_on=["agent.agenda_due"],
+        subscribe_where={},
+        priority=2,
+        budget={},
+    )
+    publisher = PublishEvent(store)
+    for agenda_id in (101, 102):
+        await publisher.execute(
+            NewEvent(
+                type="agent.agenda_due",
+                severity=1,
+                subject_type="agent",
+                subject_id=str(AGENT),
+                payload={"target_agent_id": str(AGENT), "agenda_id": agenda_id},
+                dedupe_key=f"agenda_due:{agenda_id}",
+                origin="rule",
+                trace_id="t",
+            ),
+            now=NOW,
+        )
+
+    assert [w.event_id for w in store.wakes] == [store.events[0].id, store.events[1].id]
+    assert "coalesced" not in store.subscription_skips.values()
+
+
 # ------------------------------------------------------------------ 认领排序（真库）
 
 

@@ -107,6 +107,7 @@ class FakeOutputRepository:
         as_of: datetime,
         trace_id: str | None,
         size_bytes: int,
+        run_id: int | None = None,
     ) -> tuple[AgentOutput | None, str]:
         key = (agent_id, slug)
         now = datetime.now(UTC)
