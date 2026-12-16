@@ -257,6 +257,9 @@ class RunResult:
     #: 本轮 ACP 是否**真的**复用了上一轮 adapter 会话（`session/load` 成功）；
     #: CLI 传输恒为 False（它有自己的 `--resume`，语义不混）
     session_reused: bool = False
+    #: 复用判定通过、但 `session/load` 未预期失败（adapter 不支持/报错），本轮已退回
+    #: `session/new` 全量。daemon 用它上报「恢复失败降级原因」，不让复用失败静默。
+    load_failed: bool = False
     #: 传输层内部的错误分类（auth / rate_limit / timeout / crash / protocol），供事件 code
     error_code: str = ""
     #: 本轮被**软超时**请求收尾（非对话轮到点主动请求退出，产出按 partial 落库）。

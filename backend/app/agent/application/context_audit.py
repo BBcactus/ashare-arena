@@ -231,6 +231,9 @@ def turn_items(
                 "total_tokens": info.get("total_tokens"),
                 "usage": (run_payload(run) or {}).get("tokens"),
                 "load_failed": bool(info.get("load_failed")),
+                # 软配置每轮重算的版本与续用/重建判定：Admin 靠它解释「为什么这轮换/没换会话」
+                "config_version": info.get("config_version") or "",
+                "session_decision": info.get("session_decision") or {},
                 "tool_calls": tool_counts.get(batch_id),
             }
         )

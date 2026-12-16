@@ -27,6 +27,7 @@ from app.agent.application.rooms import (
     DissolveRoom,
     GetRoom,
     ListRoomMessages,
+    ListRoomMessagesForAgent,
     ListRooms,
     MarkRoomRead,
     RecallRoomMessage,
@@ -352,6 +353,25 @@ async def list_room_messages(
             agent_names=names,
         )
     return ok(fact=fact, evidence="chat_room_message（append-only）")
+
+
+@router.get("/agent/rooms/{room_id}/messages")
+async def list_agent_room_messages(
+    room_id: int,
+    identity: AgentIdentityDep,
+    before_id: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 8,
+):
+    """agent 侧只读房间消息（交接卡用）：只读自己所在且同 owner 的房间，越权 404。"""
+    async with session_scope() as session:
+        fact = await ListRoomMessagesForAgent(SqlRoomRepository(session)).execute(
+            agent_id=identity.agent.id,
+            owner_user_id=identity.agent.owner_user_id,
+            room_id=room_id,
+            before_id=before_id,
+            limit=limit,
+        )
+    return ok(fact=fact, evidence="chat_room_message（同房间可见；不含附件/成员）")
 
 
 @router.post("/rooms/{room_id}/messages")

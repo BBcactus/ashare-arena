@@ -154,6 +154,9 @@ class TurnRequest:
     #: 各自只读自己那份；同时它是 `run_prompt.context_session_id` 的来源（item 243）。
     resume_session_id: str = ""
     resume_prompt: str = ""
+    #: 上一轮复用记录里 system 段是真的注入过（`system_channel != inline`）。False 时
+    #: ACP 续用轮改发全量 prompt，把角色/权限契约补回用户消息，而不是假装还在。
+    resume_has_system: bool = True
     mcp_servers: Sequence[Mapping[str, Any]] = ()
     turn_id: str = ""
     #: 本轮要上 system 通道的静态段（item 227）。为空 = 没有可上通道的内容。
@@ -275,10 +278,17 @@ class CliTransport:
                 SystemPromptState(
                     channel=channel,
                     context_session_id=request.resume_session_id,
+                    session_reused=bool(request.resume_session_id),
+                    resume_supported=bool(self._preset.resume),
                 )
             )
         prompt = request.prompt
-        if channel != SYSTEM_CHANNEL_INLINE and request.prompt_dynamic:
+        if channel == SYSTEM_CHANNEL_INLINE:
+            # 没有 system 入口的客户端只能把静态段放用户消息：续用轮也一样发全量，
+            # 否则 `--resume` + 增量 prompt = 整个会话没有角色契约（旧 bug：inline 轮
+            # 落库指纹为空 → 每轮都被判定「配置变了」再重建一次）。
+            prompt = request.full_prompt or request.prompt
+        elif request.prompt_dynamic:
             # 静态段已经在 system 里，用户消息只发动态段
             prompt = request.prompt_dynamic
         base_command = request.command or self._preset.command
@@ -372,6 +382,7 @@ class AcpTransport:
             prompt=request.prompt_for_acp(),
             resume_session_id=request.resume_session_id,
             resume_prompt=request.resume_prompt,
+            resume_has_system=request.resume_has_system,
             # item 227：ACP 自己按 initialize 广播的能力决定走通道还是 inline；
             # system 段只在 session/new 注入一次，复用轮一个字节都不发。
             system_prompt=request.system_prompt,

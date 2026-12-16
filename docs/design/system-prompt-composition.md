@@ -188,7 +188,7 @@ ALL_SECTION_KEYS = PROMPT_SECTION_KEYS + DYNAMIC_SECTION_KEYS
 | `config_delta` | `## 配置变更（增量）` | `agent.config_changed` 的变更项：字段、旧值→新值、以本条为准 | 有变更才发 |
 | `capital_delta` | `## 资金与比赛变化（增量）` | `trading.capital_changed`、`contest.status_changed` 等：账户、金额、时间、来源 | 有事件才发；金额必须带 as_of |
 | `owner_notes` | `## owner 的持久指令（只读，不许改）` | 本机 notes 文件 | 内容哈希变了才发；全量轮必发 |
-| `handoff` | `## 交接摘要…` | 上一会话摘要 | 仅轮换轮 |
+| `handoff` | `## 交接卡…` | 上一会话最小交接 | 仅换会话轮 |
 
 ```python
 DYNAMIC_SECTION_KEYS = (
@@ -664,7 +664,7 @@ harness 自带（约 2.6 万 token，含工具 schema）
 |---|---|---|---|
 | **全量轮** full | 新会话 / `rebuild_key` 不一致 / 复用关闭 | 12 段 system（`competition` 按需）+ 全量 `situation`（+ 其它有内容的动态块） | `build_prompt_sections`（`prompt.py:1188`） |
 | **续用轮** resume | 同会话、`rebuild_key` 一致、轮换闸未触发 | 只发本轮增量块 | `build_resume_sections`（`:1045`） |
-| **轮换轮** rotation | `turns`/`total_tokens` 到阈值，或 agent 请求轮换 | 交接摘要 + 全部动态块（新会话要能独立读懂） | `build_handoff_summary`（`session_reuse.py`） |
+| **换会话轮** rotation | 轮换阈值/agent 请求，或每日/空闲策略、硬配置变化、恢复失败 | 交接卡 + 全部动态块（新会话要能独立读懂） | `build_handoff_summary`（`handoff.py`） |
 
 ### 4.3 三类增量来源（owner 要求并列）
 
@@ -699,7 +699,7 @@ harness 自带（约 2.6 万 token，含工具 schema）
 | `owner_notes` | 哈希变了才发 | 逐字不变；复用时会话里已有 | `owner_notes` |
 | 持仓/委托/成交变化 | 计数（见 §4.6） | 明细用 `position_query`/`order_query`/`trade_query` | `event_delta` |
 | 账户权益/日盈亏 | 查工具（P1） | 每轮变、无信息量；`account_query` 已有 | — |
-| 交接摘要 | 仅轮换轮 | 新会话需要上下文 | `handoff` |
+| 交接卡 | 仅换会话轮 | 新会话需要上下文 | `handoff` |
 
 ### 4.5 `owner_notes` 的内容哈希门控
 

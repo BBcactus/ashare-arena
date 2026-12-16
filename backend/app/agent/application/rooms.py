@@ -704,6 +704,60 @@ class ListRoomMessages:
         }
 
 
+class ListRoomMessagesForAgent:
+    """agent 侧只读房间消息（交接卡用）：只返回自己所在、且归属同一 owner 的房间。
+
+    不是用户 `/rooms/{id}/messages` 的数据面：不返回附件、不返回成员信息；房间不存在/
+    不属于该 owner/本 agent 已不在房内一律 404，防止 agent 借 apikey 枚举或读别的房。
+    """
+
+    def __init__(self, repo: RoomRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(
+        self,
+        *,
+        agent_id: UUID,
+        owner_user_id: UUID | None,
+        room_id: int,
+        before_id: int | None = None,
+        limit: int = 8,
+    ) -> dict:
+        if owner_user_id is None:
+            raise NotFound("房间不存在", code="room.not_found")
+        if limit < 1 or limit > 50:
+            raise InvalidArgument("limit 必须在 1..50")
+        room = await self.repo.get_room(room_id=room_id)
+        if (
+            room is None
+            or room.owner_user_id != owner_user_id
+            or agent_id not in room.agent_ids
+        ):
+            raise NotFound("房间不存在", code="room.not_found")
+        messages = await self.repo.list_messages(
+            room_id=room_id, before_id=before_id, limit=limit
+        )
+        return {
+            "room_id": room.id,
+            "room_name": room.name,
+            "items": [
+                {
+                    "id": message.id,
+                    "role": message.sender.value,
+                    "content": message.content,
+                    "created_at": (
+                        to_beijing_iso(message.created_at)
+                        if message.created_at
+                        else None
+                    ),
+                    "recalled": message.recalled_at is not None,
+                }
+                for message in messages
+                if message.sender.value in ("user", "agent")
+            ],
+        }
+
+
 class MarkRoomRead:
     """已读：推进游标到给定 id（只前进不后退，重复调用幂等）。"""
 

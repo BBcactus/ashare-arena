@@ -74,6 +74,22 @@ class FakeConversations:
         else:
             self.sessions.pop((agent_id, cli), None)
 
+    async def compare_and_set_cli_session(
+        self,
+        *,
+        agent_id: int,
+        cli: str,
+        expected: str,
+        session_id: str,
+    ) -> bool:
+        if self.sessions.get((agent_id, cli), "") != expected:
+            return False
+        if session_id:
+            self.sessions[(agent_id, cli)] = session_id
+        else:
+            self.sessions.pop((agent_id, cli), None)
+        return True
+
     async def get_acp_reuse_enabled(self, *, agent_id: int) -> bool:
         return self.reuse
 

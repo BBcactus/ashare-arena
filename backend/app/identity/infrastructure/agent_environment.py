@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
 
@@ -636,14 +637,34 @@ async def prompt_environment_signature(
     owner_user_id: UUID | None = None,
     config: Settings | None = None,
 ) -> str:
-    """签署会话静态 prompt 用到的账户规则、打法模板、订阅与 IM 渠道身份。
+    """签署会话静态段里的**硬环境**：账户权限边界 + IM 渠道身份。
 
-    渠道身份进签名：换绑 / 改名 / 换应用后 system 段会变，必须换会话（否则旧会话
-    里那段「你在飞书有哪些会话」永远停在旧值）。
+    `docs/design/agent-proactive-memory.md` §2.8（D5/D6）：
+    - 进签名（硬）：账户集合与结构、mandate 四项、允许板块、IM 渠道绑定/应用身份；
+      这些变了旧会话的权限口径或渠道身份就是错的，必须重建；
+    - 不进签名（软）：订阅、唤醒预算、盯盘数、账户显示名、账户/角色打法名与模板、
+      `allowed_playbooks` / `forbidden` 文案——它们每轮由 `current_config` 动态段按
+      当前值整份下发，普通变更不重建会话；配置事件丢失也能在下一轮对账。
     """
+    accounts = []
+    for account in await _accounts(session, agent_id=agent_id):
+        rules = account.get("rules") if isinstance(account.get("rules"), Mapping) else {}
+        accounts.append(
+            {
+                "id": account.get("id"),
+                "contest_id": account.get("contest_id"),
+                "is_default": account.get("is_default"),
+                "rules": {
+                    "max_position_pct": rules.get("max_position_pct"),
+                    "max_gross_pct": rules.get("max_gross_pct"),
+                    "max_daily_loss_pct": rules.get("max_daily_loss_pct"),
+                    "max_trades_per_day": rules.get("max_trades_per_day"),
+                    "allowed_boards": list(rules.get("allowed_boards") or []),
+                },
+            }
+        )
     payload = {
-        "accounts": await _accounts(session, agent_id=agent_id),
-        "subscriptions": await _subscriptions(session, agent_id=agent_id),
+        "accounts": accounts,
         "channels": await _channels(
             session, agent_id=agent_id, owner_user_id=owner_user_id, config=config
         ),
