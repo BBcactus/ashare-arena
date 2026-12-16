@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import insert, select, text
+from sqlalchemy import insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.listener.prompt import (
@@ -35,13 +35,19 @@ from app.shared.events.application import wake as wake_application
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.quiet_backlog import ClaimQuietBacklog
 from app.shared.events.application.quiet_news_digest import ClaimQuietNewsDigest
-from app.shared.events.application.wake import ClaimWakes, CompleteWake, FailWake, ReapTimeouts
+from app.shared.events.application.wake import (
+    ClaimWakes,
+    CompleteWake,
+    FailWake,
+    ReapTimeouts,
+    expired_receipt_fact,
+)
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.quiet_news import QuietNewsDigest, QuietNewsItem
 from app.shared.events.infrastructure.models import RunRecord, SubscriptionSkip
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import get_engine
-from app.shared.kernel.time import CN_TZ, now_utc
+from app.shared.kernel.time import CN_TZ
 from tests.identity_fixtures import user_uuid
 
 DAY1 = datetime(2026, 12, 16, tzinfo=CN_TZ)
@@ -480,8 +486,106 @@ async def test_quiet_backlog_in_quiet_and_p0_are_not_attached() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_quiet_backlog_window_boundaries_and_next_ordinary_wake_resumes() -> None:
+    """静默窗口边界：22:59 可主动唤醒，23:00/跨日 00:00/07:59 只暂缓；08:00 后仍只在
+    下一次适用普通唤醒时补看，不凭空伪造 08:00 定时唤醒。"""
+    agent_id = uuid4()
+    async with _session() as session:
+        store = SqlEventStore(session, event_receipts=True)
+        await _subscribe(store, agent_id)
+        publisher = PublishEvent(store, wake_cooldowns={"market.news_flash": 900})
+
+        # 22:59 窗口外：普通事件立刻唤醒，不落 skip
+        before = await _publish(
+            publisher, agent_id, _at(DAY1, 22, 59), event_type="market.limit_up", key="b-2259",
+            payload={"code": "600000", "name": "浦发银行"},
+        )
+        assert before.woken_agents == [agent_id]
+        claimed_before = await ClaimWakes(store).execute(
+            now=_at(DAY1, 22, 59), agent_id=agent_id, commit=False
+        )
+        wake_before, run_before = claimed_before[0]
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake_before.id}", outcome="noop", expected_run_id=run_before.id,
+            now=_at(DAY1, 22, 59) + timedelta(seconds=30),
+        )
+
+        # 23:00 进入静默 / 跨日 00:00 / 07:59 窗口内最后一分钟：只落 skip、不建唤醒
+        quiet = []
+        for when, key in (
+            (_at(DAY1, 23, 0), "q-2300"),
+            (_at(DAY2, 0, 0), "q-0000"),
+            (_at(DAY2, 7, 59), "q-0759"),
+        ):
+            receipt = await _publish(
+                publisher, agent_id, when, event_type="market.limit_up", key=key,
+                payload={"code": "600000", "name": "浦发银行"},
+            )
+            assert receipt.woken_agents == []
+            quiet.append(receipt)
+        assert await store.list_wakes(agent_id=agent_id, status="queued") == []
+        skips = await _pending_skips(session, agent_id)
+        assert {eid for eid, reason, _ in skips if reason == "quiet_hours"} == {
+            receipt.event.id for receipt in quiet
+        }
+        assert all(delivered is None for _, _, delivered in skips)
+
+        # P0 安全链路不受静默限制，但静默中即使已有运行中的 run 也不补看
+        p0 = await _publish(
+            publisher, agent_id, _at(DAY2, 7, 59), event_type="risk.stop_loss", key="p0-0759",
+            payload={"code": "600000", "return_pct": -0.08, "price": 9.2},
+        )
+        assert p0.woken_agents == [agent_id]
+        claimed_p0 = await ClaimWakes(store).execute(
+            now=_at(DAY2, 7, 59), agent_id=agent_id, commit=False
+        )
+        wake_p0, run_p0 = claimed_p0[0]
+        claim_backlog = ClaimQuietBacklog(store, max_items=10)
+        assert await claim_backlog.execute(agent_id, run_id=run_p0.id, now=_at(DAY2, 7, 59)) is None
+        assert await claim_backlog.execute(
+            agent_id, run_id=run_p0.id, now=_at(DAY2, 7, 59) + timedelta(seconds=59)
+        ) is None  # 07:59:59 仍在静默窗口内
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake_p0.id}", outcome="acted", expected_run_id=run_p0.id,
+            now=_at(DAY2, 7, 59) + timedelta(seconds=59),
+        )
+
+        # 07:59 → 08:00：窗口结束不会凭空伪造定时唤醒
+        assert await store.list_wakes(agent_id=agent_id, status="queued") == []
+        # 只有下一次适用普通唤醒（真实普通事件）才把 3 条静默事件一起补看
+        morning = await _publish(
+            publisher, agent_id, _at(DAY2, 8, 0), event_type="market.limit_up", key="b-0800",
+            payload={"code": "600001", "name": "浦发银行"},
+        )
+        assert morning.woken_agents == [agent_id]
+        claimed_morning = await ClaimWakes(store).execute(
+            now=_at(DAY2, 8, 0), agent_id=agent_id, commit=False
+        )
+        wake_morning, run_morning = claimed_morning[0]
+        backlog = await claim_backlog.execute(agent_id, run_id=run_morning.id, now=_at(DAY2, 8, 0))
+        assert backlog is not None and backlog.total == 3
+        assert {item.event_id for item in backlog.items} == {r.event.id for r in quiet}
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake_morning.id}", outcome="noop", expected_run_id=run_morning.id,
+            now=_at(DAY2, 8, 1),
+        )
+        by_id = {eid: delivered for eid, _, delivered in await _pending_skips(session, agent_id)}
+        assert all(by_id[r.event.id] is not None for r in quiet)
+        # 非静默事件不混进补看
+        assert before.event.id not in by_id
+        assert p0.event.id not in by_id
+        assert morning.event.id not in by_id
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_quiet_backlog_survives_claim_crash_and_timeout() -> None:
-    """认领后进程崩溃（run 超时回收）：未读不被吃掉，下一轮重新补看。"""
+    """认领后进程崩溃（run 超时回收）：未读不被吃掉，下一轮重新补看。
+
+    回收与重投全程用用例自己的固定时间线（DAY2 08:05 起），不混入真实 wall clock：
+    `run_record.started_at` 的库默认值是真实时钟，这里显式对齐到同一固定时刻，
+    否则在真实北京时间 23:00–08:00 跑用例时 `retry_now` 会落进静默窗口，
+    `ClaimQuietBacklog` 按设计返回 None，导致假红。
+    """
     agent_id = uuid4()
     async with _session() as session:
         store = SqlEventStore(session, event_receipts=True)
@@ -492,14 +596,19 @@ async def test_quiet_backlog_survives_claim_crash_and_timeout() -> None:
             payload={"code": "600000", "name": "浦发银行"},
         )
         await _publish(publisher, agent_id, _at(DAY2, 8, 5), event_type="schedule.pre_plan", key="morning")
-        claimed = await ClaimWakes(store).execute(now=_at(DAY2, 8, 5), agent_id=agent_id, commit=False)
+        claimed_at = _at(DAY2, 8, 5)
+        claimed = await ClaimWakes(store).execute(now=claimed_at, agent_id=agent_id, commit=False)
         _wake, run = claimed[0]
+        # 库默认写真实时钟；对齐到固定时间线后，reaper 的判定才与显式 now 同一条线。
+        await session.execute(
+            update(RunRecord).where(RunRecord.id == run.id).values(started_at=claimed_at)
+        )
         claim_backlog = ClaimQuietBacklog(store, max_items=10)
-        first = await claim_backlog.execute(agent_id, run_id=run.id, now=_at(DAY2, 8, 5))
+        first = await claim_backlog.execute(agent_id, run_id=run.id, now=claimed_at)
 
         assert first is not None and first.total == 1
-        # 认领后没有收尾：模拟心跳超时被系统回收（reaper 按真实时钟判活，这里给它足够靠后的 now）
-        reap_now = now_utc() + timedelta(seconds=30)
+        # 认领后没有收尾：模拟心跳超时被系统回收（固定时间线推 30s，timeout_seconds=1 必收）
+        reap_now = claimed_at + timedelta(seconds=30)
         reaped = await ReapTimeouts(store, timeout_seconds=1).execute(now=reap_now)
         assert any(item.run.id == run.id for item in reaped)
         # 旧 run 的补看账被清掉、skip 仍未标已读
@@ -508,15 +617,22 @@ async def test_quiet_backlog_survives_claim_crash_and_timeout() -> None:
         )
         assert old_payload is None
         assert all(delivered is None for _, _, delivered in await _pending_skips(session, agent_id))
-        # 重投后的下一轮还能再看到同一条（此时真实时钟不在静默窗口）
+        # 重投后的下一轮还能再看到同一条（固定时刻在静默窗口外）
         retry_now = reap_now + timedelta(seconds=30)
         retried = await ClaimWakes(store).execute(now=retry_now, agent_id=agent_id, commit=False)
         wake_retry, run_retry = retried[0]
+        # 旧 run 的迟到回执不关掉正在跑的新一轮、也不结算未读
+        late = await CompleteWake(store).execute(
+            session_id=f"wake:{wake_retry.id}", outcome="noop", expected_run_id=run.id,
+            now=retry_now + timedelta(seconds=1),
+        )
+        assert late == expired_receipt_fact()
+        assert all(delivered is None for _, _, delivered in await _pending_skips(session, agent_id))
         second = await claim_backlog.execute(agent_id, run_id=run_retry.id, now=retry_now)
         assert second is not None and [item.event_id for item in second.items] == [up.event.id]
         await CompleteWake(store).execute(
             session_id=f"wake:{wake_retry.id}", outcome="noop", expected_run_id=run_retry.id,
-            now=retry_now + timedelta(seconds=1),
+            now=retry_now + timedelta(seconds=2),
         )
         by_id = {eid: delivered for eid, _, delivered in await _pending_skips(session, agent_id)}
         assert by_id[up.event.id] is not None
