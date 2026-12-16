@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：Listener 2.0.0 统一收口——工作区迁移契约、提示词 2.0 与安装器心跳安全（2026-12-17）
+
+- **范围**：`backend/app/agent/listener/{__init__,prompt,workspace_files,memory_files,install_scripts}.py`、`backend/app/agent/domain/{memory_files,memory_graph}.py`、`backend/app/agent/application/memory_search.py`、`backend/app/identity/api/SKILL.md`；测试 `test_install_integrity.py`、`test_listener_posix_supervisor.py`、`test_memory_{files,graph,search}.py`、`test_prompt_environment_sections.py`、`prompt_golden.json`；文档 `docs/agent-listener.md`、`docs/agent-memory.md`、本条。迁移无改动，仍单头 `20261301_commitment`。
+- **版本唯一真相 1.2.28 → 2.0.0**：`listener/__init__.py` 的 `__version__` 提到 `2.0.0`，`CAPABILITIES` 末尾加 `workspace_migration`（服务端据此识别「这一版 listener 懂迁移边界」）。运行包、`/api/v1/listener/version`、心跳上报、Skill 包 `package_version()`（`<listener 版本>.<内容摘要>`）、`check_listener_version_bump` 门禁全部从这一处取，四者一致。
+- **提示词 2.0（静态/动态分层 + 版本锚点）**：`prompt.py` 新增 `PROMPT_CONTRACT_VERSION = "2.0"`（静态段首行「提示词契约版本 **2.0**」，与 `__version__` major 对齐），`PROMPT_BUILD_VERSION` 10 → 11（静态层结构变化，存量会话至多重建一次）。System 段只放稳定角色/能力/行为契约与版本锚点；事件窗口、行情、记忆场景、纪律提醒、承诺 payload、静默合批、工具证据要求仍走每轮动态段。`#519` 核心提醒/检查习惯（非硬风控）、`#520` 承诺任务/工具/产物要求、`#363` 静默补看与异构事件批次、`#365` 文件优先召回 + `session_search` 都已接到真实 prompt/skill/tool 清单；60 日涨停仍是可选示例，不作全局默认。
+- **会话重建契约**：`rebuild_fingerprint` 只哈希硬边界（`role_kind/trading_enabled/capabilities/mandate/local_tools_allowed/allow_web`、`owner_user_id`、比赛签名、静态 `sections/max_chars`、群聊 `room_sig`），软配置（brief / 打法 / 订阅 / 盯盘 / 显示名）走每轮动态 `current_config` 段。2.0 的静态契约变化**至多触发一次**带原因（progress「配置需要重建会话（old→new）」）与最小有界交接卡的重建；普通 listener 重启、软配置变化、第二/第三轮唤醒稳定 resume 同一会话。`prompt_golden.json` 重生成（仅 full/resume 文本与 sha 变动）。
+- **工作区升级保护（不静默覆盖用户内容）**：`AGENTS_TEMPLATE_VERSION` 2 → 3，模板补「主动记忆与肌肉记忆」「证据优先与失败可见」「换机边界」三节（只写长期行为原则，不写本轮数据/账户规则）。agent/owner 改过的 `AGENTS.md` 在模板升级前先备份进 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`（同日再改 `-2`/`-3`）；`SOUL.md` / `MEMORY.md` 永不覆盖。**归档命名空间统一排除**：`domain/memory_files.py` 新增 `ARCHIVE_MEMORY_DIR = "memory/archive/"` 与 `is_archive_path()`，记忆索引（`listener/memory_files.py`）、记忆图谱（`domain/memory_graph.py`）、`memory_search(source="topic")`（`application/memory_search.py`）三处同源过滤——归档只是回看用，不进普通索引/图谱/场景召回，显式 `path_prefix="memory/archive/"` 才可查。空工作区接回同一 agent 时**先拉服务端已有文件再决定写不写模板**（服务端优先，新模板不抢先覆盖）。
+- **迁移范围诚实**：只接回「已上传的 `AGENTS/SOUL/MEMORY` + 合规 `memory/**` + 服务端会话摘要」；未上传本地修改、`tools/`、自建 Skill、`runs/`、`outputs/`、程序依赖与 CLI 原生会话**不宣称自动迁移**，installer 只给可见迁移提示。`memory/session/` 摘要与 `memory/disciplines/` 仍按既有保留命名空间规则：服务端权威、本地手改/删除不上传不复活。
+- **安装器心跳安全（沿用并整合 WIP）**：PowerShell 侧 `ConvertTo-HeartbeatTime` / `Test-HeartbeatAfter` / `Read-BaselineLastSeen`——只有权威响应明确 `null`/缺字段/空串才代表无历史，请求失败或时间格式畸形重试 3 次后 `throw`，绝不退化为「任意心跳通过」；`Stop-Listener([int]$WaitSeconds=10)` 有界等待超时 `throw`，不报成功。POSIX 侧 `read_baseline_last_seen` 首装/重装都 fail closed，`json_last_seen_at` / `json_heartbeat_after` 畸形 `exit 1`，naive 时间按 UTC 归一。同一 agent 多机仍以服务端按 agent 汇总为准，客户端不承担跨机去重。
+- **SKILL.md**：在「平台能力边界」追加工作区迁移边界（自动接回 vs 不自动迁移、`memory/archive/**` 不进索引/图谱/搜索、`memory/disciplines` 与 `memory/session` 服务端权威），正文仍在 60 行预算内；references 由构建期从 `docs/mcp-tools.md` 等现取，无需手改。
+- **验证**：见下方「验证（本机真实退出码）」段与 Item 524 交付报告。
+
+
 ### ✅ 已落地：承诺履约复核——改期/取消/撤权的旧授权收口与 listener 1.2.28（2026-12-17）
 
 - **范围**：`backend/app/agent/application/{commitments,wake}.py`、`backend/app/agent/domain/commitment_ports.py`、`backend/app/agent/infrastructure/commitment_repository.py`、`backend/app/agent/api/commitment_routes.py`、`backend/app/agent/listener/__init__.py`（1.2.27→1.2.28）；测试 `backend/tests/test_commitment_flow_db.py`；文档 `docs/agent-listener.md`、`frontend/reports/commitment-evidence/REPORT.md`、本条。迁移仍单头 `20261301_commitment`。
