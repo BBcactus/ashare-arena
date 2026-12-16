@@ -26,12 +26,22 @@ from app.agent.listener.prompt import (
     wake_context,
 )
 from app.shared.events.application.publish import PublishEvent
-from app.shared.events.application.wake import ClaimWakes, CompleteWake
+from app.shared.events.application.wake import (
+    ClaimWakes,
+    CompleteWake,
+    ReapTimeouts,
+)
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
-from app.shared.events.infrastructure.batch_delivery import MAX_BATCH_MEMBERS, record_results
+from app.shared.events.infrastructure.batch_delivery import (
+    MAX_BATCH_MEMBERS,
+    MAX_BATCH_PAYLOAD_CHARS,
+    freeze_members,
+    payload_chars,
+    record_results,
+)
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import get_engine
-from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.time import CN_TZ, now_utc
 
 # 2026-12-16 是周三（交易日），盘中 10:00 起跑，不跨静默窗口。
 DAY = datetime(2026, 12, 16, tzinfo=CN_TZ)
@@ -591,12 +601,15 @@ async def test_listener_drain_renders_batch_and_late_event_stays_next_turn(tmp_p
 
 async def _publish_news_group(
     publisher: PublishEvent, agent_id: UUID, now: datetime, prefix: str, count: int,
-) -> None:
+) -> list[int]:
+    ids: list[int] = []
     for i in range(count):
-        await _publish(
+        receipt = await _publish(
             publisher, agent_id, now, event_type="market.news_flash",
             key=f"{prefix}-{i}", payload={"title": f"{prefix} 第 {i} 条"},
         )
+        ids.append(receipt.event.id)
+    return ids
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -604,8 +617,9 @@ async def test_freeze_counts_candidate_batch_members_not_just_root() -> None:
     """候选本身是资讯批时，成员数/预算按整批算，不能只算根事件。
 
     根 1 条 + 候选 A 20 条 + 候选 B 20 条 + 候选 C 33 条：A 合入后 21 条；
-    B/C 都不能再合入（32 上限），必须留在队列里下一轮可领。C 自身已超 32，
-    也不能被拆散或吞掉。
+    B/C 都不能再合入（32 上限），必须留在队列里下一轮可领。C 自身已超 32
+    （静默期 `append_to_news_batch` 没有上限），认领时按 32 冻结、超出的 1 条
+    真实续批——不截断、不吞成员、不提前写回执。
     """
     agent_id = uuid4()
     async with _session() as session:
@@ -619,7 +633,7 @@ async def test_freeze_counts_candidate_batch_members_not_just_root() -> None:
         await _publish(publisher, agent_id, _at(10, 0), event_type="trading.order_filled", key="root")
         await _publish_news_group(publisher, agent_id, _at(10, 1), "A", 20)
         await _publish_news_group(publisher, agent_id, _at(10, 2), "B", 20)
-        await _publish_news_group(publisher, agent_id, _at(10, 3), "C", 33)
+        c_ids = await _publish_news_group(publisher, agent_id, _at(10, 3), "C", 33)
 
         first = await _claim(store, agent_id, _at(10, 5))
         wake1, run1 = first[0]
@@ -656,20 +670,41 @@ async def test_freeze_counts_candidate_batch_members_not_just_root() -> None:
         third = await _claim(store, agent_id, _at(10, 7))
         wake3, run3 = third[0]
         members3 = await store.news_batch_events(wake3.id)
-        assert len(members3) == 33
+        assert len(members3) == MAX_BATCH_MEMBERS, "C 自身 33 条超上限：冻结时必须按 32 条拆"
         assert all(m.id not in {x.id for x in members1 + members2} for m in members3)
         results3 = [{"event_id": m.id, "outcome": "noop", "summary": ""} for m in members3]
         missing3, outcome3, summary3 = await record_results(session, wake3, run3.id, results3)
         assert missing3 == []
+        # 拆出去的成员不能跟着本批一起被标成 acked（账本 join key 必须按事件重指）。
+        tail_ids = set(c_ids) - {m.id for m in members3}
+        assert len(tail_ids) == 1
+        acknowledged = await store.event_receipts_for(agent_id, c_ids)
+        assert tail_ids.isdisjoint(acknowledged), "拆出去的成员不能跟着本批被标成已回执"
         await CompleteWake(store).execute(
             session_id=f"wake:{wake3.id}", outcome=outcome3, summary=summary3,
             expected_run_id=run3.id, now=_at(10, 8),
         )
-        all_members = members1 + members2 + members3
+
+        fourth = await _claim(store, agent_id, _at(10, 8))
+        wake4, run4 = fourth[0]
+        members4 = await store.news_batch_events(wake4.id)
+        assert len(members4) == 1, "超出的那条必须真实续批，不能被截断丢掉"
+        results4 = [{"event_id": m.id, "outcome": "noop", "summary": ""} for m in members4]
+        missing4, outcome4, summary4 = await record_results(session, wake4, run4.id, results4)
+        assert missing4 == []
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake4.id}", outcome=outcome4, summary=summary4,
+            expected_run_id=run4.id, now=_at(10, 9),
+        )
+        # 33 条按入库顺序拆成 32 + 1：不重、不漏、不跳号。
+        assert [m.id for m in members3 + members4] == sorted(c_ids)
+        assert [m.id for m in members3 + members4] == c_ids
+        all_members = members1 + members2 + members3 + members4
         receipts = await store.event_receipts_for(agent_id, [m.id for m in all_members])
         assert {m.id for m in all_members} <= set(receipts)
         assert all(receipts[m.id]["outcome"] is not None for m in all_members)
         assert len({m.id for m in all_members}) == len(all_members)
+        assert await store.list_wakes(agent_id=agent_id, status="queued") == []
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -728,3 +763,316 @@ async def test_payload_budget_splits_large_members_without_losing_events() -> No
         assert sorted(claimed_ids) == sorted(published)
         assert len(claimed_ids) == len(set(claimed_ids)) == 4
         assert rounds == 4, "超预算的成员必须分轮可领，不能硬塞进同一批"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("count", [33, 64, 65])
+async def test_preexisting_news_batch_splits_within_caps(count: int) -> None:
+    """静默期累积出来的资讯批在认领时按真实成员收敛：每轮 ≤32 条、正文 ≤ 预算。
+
+    `append_to_news_batch` 在生产链路上没有上限（静默期只是不投递），所以「一个已经
+    成批的根批 33/64/65 条」是真实可达的。冻结时必须按成员上限拆成续批：不截断、
+    不丢成员、不重复回执，逐轮都能前进（最终队列无饥饿）。
+    """
+    agent_id = uuid4()
+    async with _session() as session:
+        store = SqlEventStore(session, event_receipts=True)
+        await _subscribe(store, agent_id, on=["market.*", "trading.*", "risk.*", "schedule.*"])
+        await _capability(session, agent_id)
+        publisher = PublishEvent(store, wake_cooldowns={"market.news_flash": 0})
+        published = await _publish_news_group(publisher, agent_id, _at(10, 1), "N", count)
+        # 一条根唤醒里装下了整批（静默期没有上限）。
+        assert len(await store.list_wakes(agent_id=agent_id, status="queued")) == 1
+
+        claimed: list[int] = []
+        round_sizes: list[int] = []
+        for round_index in range(8):
+            now = _at(10, 5 + round_index)
+            batch = await _claim(store, agent_id, now)
+            if not batch:
+                break
+            assert len(batch) == 1, "一次只开一轮模型调用"
+            wake, run = batch[0]
+            members = await store.news_batch_events(wake.id)
+            assert len(members) <= MAX_BATCH_MEMBERS
+            assert (
+                sum(payload_chars(m.payload) for m in members) <= MAX_BATCH_PAYLOAD_CHARS
+            ), "冻结的批不能超过正文预算"
+            round_sizes.append(len(members))
+            results = [
+                {"event_id": m.id, "outcome": "noop", "summary": ""} for m in members
+            ]
+            missing, outcome, summary = await record_results(session, wake, run.id, results)
+            assert missing == []
+            await CompleteWake(store).execute(
+                session_id=f"wake:{wake.id}", outcome=outcome, summary=summary,
+                expected_run_id=run.id, now=now + timedelta(seconds=1),
+            )
+            claimed.extend(m.id for m in members)
+
+        assert claimed == published, "原始 ID 与入库顺序必须完整保留（不重不漏）"
+        assert round_sizes == [MAX_BATCH_MEMBERS] * (count // MAX_BATCH_MEMBERS) + (
+            [count % MAX_BATCH_MEMBERS] if count % MAX_BATCH_MEMBERS else []
+        )
+        assert await store.list_wakes(agent_id=agent_id, status="queued") == []
+        receipts = await store.event_receipts_for(agent_id, published)
+        assert set(published) <= set(receipts)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_single_over_budget_event_advances_alone() -> None:
+    """单条 payload 自己就超正文预算：单独成批前进（不拆散、不吞掉），详情按 ID 取。
+
+    预算不能靠「拆」解决单条超大的事件（拆不出更小的一条），所以它的批只有自己一条；
+    后面的事件不能被塞进来（塞进来就必然超预算），只能等下一轮。prompt 里正文按
+    渲染预算截断，完整内容走 `event_list(event_ids=...)`。
+    """
+    agent_id = uuid4()
+    async with _session() as session:
+        store = SqlEventStore(session, event_receipts=True)
+        await _subscribe(store, agent_id)
+        publisher = PublishEvent(store)
+        big = await _publish(
+            publisher, agent_id, _at(10, 0), event_type="market.news_flash",
+            key="big", payload={"title": "超大 payload 资讯", "blob": "x" * 12_000},
+        )
+        small = await _publish(
+            publisher, agent_id, _at(10, 1), event_type="risk.take_profit",
+            key="small", payload={"code": "600000"},
+        )
+        assert payload_chars(big.event.payload) > MAX_BATCH_PAYLOAD_CHARS
+
+        first = await _claim(store, agent_id, _at(10, 5))
+        assert len(first) == 1, "一次只开一轮模型调用"
+        wake1, run1 = first[0]
+        members1 = await store.news_batch_events(wake1.id)
+        assert [m.id for m in members1] == [big.event.id], "超预算的单条必须自己成批前进"
+        prompt, _ = _listener_prompt(agent_id, wake1, run1, members1)
+        assert f"#{big.event.id}" in prompt
+        assert len(prompt) < MAX_BATCH_PAYLOAD_CHARS, "prompt 不能把整条大 payload 塞进去"
+        # 详情入口：按 event_id 取回完整 payload（listener 的 event_list 工具走同一条）。
+        detail = await store.list_events(ids=[big.event.id], limit=100)
+        assert [e.id for e in detail] == [big.event.id]
+        assert len(detail[0].payload["blob"]) == 12_000
+        # 后一条没被吞进超预算的批：还在队列里，下一轮能领到。
+        assert [w.event_id for w in await store.list_wakes(agent_id=agent_id, status="queued")] == [
+            small.event.id
+        ]
+
+        results = [{"event_id": m.id, "outcome": "noop", "summary": ""} for m in members1]
+        missing, outcome, summary = await record_results(session, wake1, run1.id, results)
+        assert missing == []
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake1.id}", outcome=outcome, summary=summary,
+            expected_run_id=run1.id, now=_at(10, 6),
+        )
+
+        second = await _claim(store, agent_id, _at(10, 6))
+        wake2, run2 = second[0]
+        # 后一条是普通单事件唤醒（不是批），成员就是它自己。
+        assert wake2.event_id == small.event.id
+        assert wake2.item_receipts is False
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake2.id}", outcome="noop", summary="",
+            expected_run_id=run2.id, now=_at(10, 7),
+        )
+        assert await store.list_wakes(agent_id=agent_id, status="queued") == []
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_duplicate_publish_keeps_one_member_and_one_receipt() -> None:
+    """同一条事件被重复发布（dedupe_key 相同）只能是一个成员、一份回执。"""
+    agent_id = uuid4()
+    async with _session() as session:
+        store = SqlEventStore(session, event_receipts=True)
+        await _subscribe(store, agent_id)
+        publisher = PublishEvent(store)
+        first = await _publish(
+            publisher, agent_id, _at(10, 0), event_type="market.limit_up",
+            key="dup", payload={"code": "600000"},
+        )
+        other = await _publish(
+            publisher, agent_id, _at(10, 1), event_type="risk.take_profit",
+            key="other", payload={"code": "600001"},
+        )
+        again = await _publish(
+            publisher, agent_id, _at(10, 2), event_type="market.limit_up",
+            key="dup", payload={"code": "600000"},
+        )
+        assert again.created is False, "同 dedupe_key 的重复发布必须命中幂等，不再入队"
+        assert again.event.id == first.event.id
+
+        batch = await _claim(store, agent_id, _at(10, 5))
+        wake, run = batch[0]
+        members = await store.news_batch_events(wake.id)
+        assert [m.id for m in members] == [first.event.id, other.event.id], "重复发布不能多出成员"
+        results = [{"event_id": m.id, "outcome": "acted", "summary": "已记录"} for m in members]
+        missing, outcome, summary = await record_results(session, wake, run.id, results)
+        assert missing == [] and outcome == "acted"
+        # 重复提交同一份回执是幂等的，不会报「重复事件编号」。
+        missing_again, outcome_again, _ = await record_results(session, wake, run.id, results)
+        assert missing_again == [] and outcome_again == "acted"
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake.id}", outcome=outcome_again, summary=summary,
+            expected_run_id=run.id, now=_at(10, 6),
+        )
+        assert await store.list_wakes(agent_id=agent_id, status="queued") == []
+        receipts = await store.event_receipts_for(agent_id, [first.event.id, other.event.id])
+        assert set(receipts) >= {first.event.id, other.event.id}
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_claimed_batch_members_are_frozen_until_lease_reap() -> None:
+    """租约中的批不再吸收新成员；超时重投后成员不变，迟到事件下一轮单独前进。"""
+    agent_id = uuid4()
+    async with _session() as session:
+        store = SqlEventStore(session, event_receipts=True)
+        await _subscribe(store, agent_id)
+        publisher = PublishEvent(store)
+        # 同类型 P1 会被 publish 层的 coalesce 合掉（只留一条待唤醒），所以用不同类型。
+        frozen: list[int] = []
+        for index, event_type in enumerate(
+            ("market.limit_up", "risk.take_profit", "trading.order_filled")
+        ):
+            receipt = await _publish(
+                publisher, agent_id, _at(10, index), event_type=event_type,
+                key=f"frozen-{index}", payload={"code": f"60000{index}"},
+            )
+            frozen.append(receipt.event.id)
+
+        batch = await _claim(store, agent_id, _at(10, 5))
+        assert len(batch) == 1
+        wake, run = batch[0]
+        assert [m.id for m in await store.news_batch_events(wake.id)] == frozen
+        assert wake.attempts == 1
+
+        late = await _publish(
+            publisher, agent_id, _at(10, 5, 30), event_type="market.limit_down",
+            key="late", payload={"code": "600004"},
+        )
+        # 租约里再冻一次（另一个 claim 撞上同一 wake）：成员不能变。
+        assert await freeze_members(session, wake.id, _at(10, 5, 40)) is True
+        assert [m.id for m in await store.news_batch_events(wake.id)] == frozen
+        assert [w.event_id for w in await store.list_wakes(agent_id=agent_id, status="queued")] == [
+            late.event.id
+        ]
+
+        # 认领后进程崩了：run 一直 running 没有回执，超时兜底回收（started_at 是真实
+        # 时钟，所以回收用真实 now 往后推；退避的 run_after 也从这里算）。
+        reaped = await ReapTimeouts(store, timeout_seconds=1).execute(
+            now=now_utc() + timedelta(seconds=120)
+        )
+        assert run.id in {item.run.id for item in reaped}
+        current = await store.get_run_by_session(f"wake:{wake.id}")
+        assert current is not None and current.state == "timeout"
+        requeued = await store.get_wake(wake.id)
+        assert requeued is not None and requeued.status == "queued"
+        assert requeued.attempts == 1, "超时重投不重复计次"
+        assert requeued.run_after is not None
+
+        # 退避到点后重领：还是同一批成员（租约里没被改），不重不漏。
+        retry_now = requeued.run_after + timedelta(seconds=1)
+        retry = await _claim(store, agent_id, retry_now)
+        wake2, run2 = retry[0]
+        assert wake2.id == wake.id, "重投的是同一条唤醒，不新开批次"
+        members = await store.news_batch_events(wake2.id)
+        assert [m.id for m in members] == frozen, "重试不能丢成员、不能多成员"
+        results = [{"event_id": m.id, "outcome": "noop", "summary": ""} for m in members]
+        missing, outcome, summary = await record_results(session, wake2, run2.id, results)
+        assert missing == []
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake2.id}", outcome=outcome, summary=summary,
+            expected_run_id=run2.id, now=retry_now + timedelta(seconds=1),
+        )
+
+        # 迟到的那条下一轮单独前进（不饥饿）。
+        third = await _claim(store, agent_id, retry_now + timedelta(seconds=10))
+        wake3, run3 = third[0]
+        assert wake3.event_id == late.event.id
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake3.id}", outcome="noop", summary="",
+            expected_run_id=run3.id, now=retry_now + timedelta(seconds=11),
+        )
+        assert await store.list_wakes(agent_id=agent_id, status="queued") == []
+        # 批次成员逐条回执；迟到的单事件唤醒按「整条唤醒完成」收尾（没有成员行）。
+        receipts = await store.event_receipts_for(agent_id, frozen)
+        assert set(receipts) >= set(frozen)
+        finished = await store.get_wake(wake3.id)
+        assert finished is not None and finished.status == "done"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_frozen_over_cap_batch_keeps_members_and_renders_details() -> None:
+    """已冻结的超上限批不再拆成员：正文走渲染预算，明细按 event_id 取回。
+
+    `append_to_news_batch` 在静默期没有上限，历史数据（或修复前就认领过、
+    attempts>0 的重试批）确实可能存在 33 条以上的已冻结批次。这类批次不能拆：
+    成员与该 run 的回执集绑定，把成员移走会让「谁确认过哪一条」失去依据
+    （`freeze_members` 在 `attempts or claimed_at` 时直接放行）。
+    安全的替代是渲染预算——prompt 只展开预算内的成员，其余按 event_id 列出并给出
+    `event_list(event_ids=[...], limit=100)` 明细入口；33 条逐条回执全部可落账，
+    不丢、不重、不饥饿。
+    """
+    agent_id = uuid4()
+    async with _session() as session:
+        store = SqlEventStore(session, event_receipts=True)
+        # 不订实时行情：资讯走独立的资讯批（否则 feed_ride 会把每条都并进行情唤醒）。
+        await _subscribe(store, agent_id, on=["market.*", "trading.*", "risk.*", "schedule.*"])
+        await _capability(session, agent_id)
+        publisher = PublishEvent(store, wake_cooldowns={"market.news_flash": 0})
+
+        ids: list[int] = []
+        for index in range(MAX_BATCH_MEMBERS + 1):
+            receipt = await _publish(
+                publisher, agent_id, _at(10, 0), event_type="market.news_flash",
+                key=f"frozen-{index}",
+                payload={
+                    "title": f"冻结批第 {index} 条 " + "标" * 200,
+                    "summary": "摘" * 700,
+                    "blob": "y" * 3_000,
+                },
+            )
+            ids.append(receipt.event.id)
+
+        # 模拟「修复前就已认领过」：attempts>0 的批属于重试，成员必须原样保留。
+        wake_id = (
+            await session.execute(
+                text("SELECT wake_id FROM news_batch_event WHERE event_id = :eid"),
+                {"eid": ids[0]},
+            )
+        ).scalar_one()
+        await session.execute(
+            text("UPDATE wake_queue SET attempts = 1 WHERE id = :wid"), {"wid": wake_id}
+        )
+
+        claimed = await _claim(store, agent_id, _at(10, 5))
+        assert len(claimed) == 1, "一次只开一轮模型调用"
+        wake, run = claimed[0]
+        members = await store.news_batch_events(wake.id)
+        assert [m.id for m in members] == ids, "已冻结批的成员与原顺序不能被改动"
+        assert len(members) > MAX_BATCH_MEMBERS, "重试批按协议放行（成员不搬走）"
+        assert await store.list_wakes(agent_id=agent_id, status="queued") == [], "不额外造排队批"
+
+        # 正文预算：超出的成员只列 event_id，且都指向明细入口。
+        prompt, _ = _listener_prompt(agent_id, wake, run, members)
+        assert "上下文预算内未展开" in prompt
+        unrendered = [eid for eid in ids if f"#{eid} " in prompt]
+        assert set(unrendered) == set(ids), "33 条都要能在 prompt 里按编号找到"
+        assert "event_list(event_ids=[...], limit=100)" in prompt
+
+        # 明细入口：按 ID 取回完整 payload（listener 的 event_list 工具走同一条）。
+        detail = await store.list_events(ids=ids, limit=100)
+        assert {e.id for e in detail} == set(ids)
+        assert all(len(e.payload["blob"]) == 3_000 for e in detail)
+
+        results = [{"event_id": m.id, "outcome": "noop", "summary": ""} for m in members]
+        missing, outcome, summary = await record_results(session, wake, run.id, results)
+        assert missing == [], "33 条逐项回执都要能落账"
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake.id}", outcome=outcome, summary=summary,
+            expected_run_id=run.id, now=_at(10, 6),
+        )
+        receipts = await store.event_receipts_for(agent_id, ids)
+        assert set(receipts) == set(ids), "每条都拿到了自己的回执，不重不漏"
+        finished = await store.get_wake(wake.id)
+        assert finished is not None and finished.status == "done"

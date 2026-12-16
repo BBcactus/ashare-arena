@@ -135,7 +135,12 @@ def _event_detail_lines(event: dict) -> list[str]:
     raw = json.dumps(data, ensure_ascii=False)
     if raw not in ("{}", "null", "[]"):
         if len(raw) > BATCH_RAW_MAX_CHARS:
-            raw = raw[: BATCH_RAW_MAX_CHARS - 1] + "…"
+            # 截断必须自己说出来，并给出按 ID 取全文的入口：只看被截的 JSON 会漏字段，
+            # 尤其是「一条事件自己就超预算」的单成员批——那时没有别的成员能提示它。
+            raw = (
+                raw[: BATCH_RAW_MAX_CHARS - 1]
+                + f"…（已截断，完整字段用 event_list(event_ids=[{event.get('event_id')}]) 取回）"
+            )
         lines.append("  原始字段：" + raw)
     return lines
 
@@ -147,6 +152,7 @@ def batch_lines(payload: dict) -> list[str]:
             f"- 本批 {len(events)} 条。逐条判断，调用一次 wake_done(run_id={payload['receipt_run_id']}, "
             "event_results=[{event_id,outcome,summary}, …])。已处理项也可提前确认。"
             "noop 静默，需对用户说明的动作或阻塞写入对应 summary。下单使用稳定的 idempotency_key（会话号-事件ID-操作序号），重试沿用。"
+            "成员正文被截断或未展开时，用 event_list(event_ids=[...], limit=100) 按编号取回完整 payload。"
         )
     ]
     used_chars = len(lines[0])

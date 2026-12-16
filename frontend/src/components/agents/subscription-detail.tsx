@@ -59,9 +59,7 @@ function DeliveryRow({ item }: { item: SubscriptionDelivery }) {
         {item.event_receipt && <p>本条结果 · {labelOf(OUTCOME, item.event_receipt.outcome)} {item.event_receipt.summary}</p>}
         {item.claimed_at && <p>认领 {timestamp(item.claimed_at)}</p>}
         {item.skip_reason && item.skip_reason === "quiet_hours" ? (
-          <p>
-            静默期未读 · {quietBacklogDeliveryLabel(item.backlog_delivered_at, timestamp)}
-          </p>
+          <p>{quietBacklogDeliveryLabel(item.backlog_delivered_at, timestamp)}</p>
         ) : (
           item.skip_reason && <p>发布时未单独唤醒 · {gateReasonLabel(item.skip_reason)}</p>
         )}

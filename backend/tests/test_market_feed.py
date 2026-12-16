@@ -4,7 +4,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.agent.listener.market_bulletin import BATCH_CONTEXT_MAX_CHARS, batch_lines
+from app.agent.listener.market_bulletin import (
+    BATCH_CONTEXT_MAX_CHARS,
+    BATCH_RAW_MAX_CHARS,
+    batch_lines,
+)
 from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.trading_days import is_trading_day
@@ -145,6 +149,28 @@ def test_batch_lines_render_each_member_type_and_key_info():
         "浦发银行", "止盈提醒", "央行公开市场净投放 2000 亿", "上证指数",
     ):
         assert word in text
+
+
+def test_batch_lines_marks_truncated_payload_with_detail_entry():
+    """单条正文超上限时必须自称「已截断」并给出按 ID 取详情的入口。
+
+    只看半截 JSON 的模型不知道自己漏了字段；当这条事件自己就超预算、批次里没有别的
+    成员能提示它时，这句说明是唯一线索。
+    """
+    payload = {
+        "receipt_run_id": 903,
+        "events": [
+            {"event_id": 21, "type": "market.limit_up",
+             "as_of": "2026-12-16T10:05:00+08:00",
+             "data": {"code": "600000", "blob": "x" * 5000}},
+        ],
+    }
+    text = "\n".join(batch_lines(payload))
+    assert "已截断" in text
+    assert "event_list(event_ids=[21])" in text
+    assert "#21" in text
+    assert "x" * BATCH_RAW_MAX_CHARS not in text
+    assert len(text) < BATCH_CONTEXT_MAX_CHARS
 
 
 def test_batch_lines_context_budget_lists_remaining_ids_explicitly():

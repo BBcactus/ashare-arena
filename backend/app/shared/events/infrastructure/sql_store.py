@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -17,7 +16,6 @@ from uuid import UUID
 
 from sqlalchemy import (
     ColumnElement,
-    Text,
     and_,
     case,
     column,
@@ -67,8 +65,10 @@ from app.shared.events.domain.visibility import visible_to_agent
 from app.shared.events.infrastructure.batch_delivery import (
     MAX_BATCH_MEMBERS,
     MAX_BATCH_PAYLOAD_CHARS,
+    batch_usage,
     expire_quotes,
     freeze_members,
+    payload_chars,
 )
 from app.shared.events.infrastructure.models import (
     Event,
@@ -295,6 +295,28 @@ _ORPHAN_TABLES: tuple[tuple[str, Any, Any], ...] = (
     ("wake_policy", WakePolicy, WakePolicy.agent_id),
     ("run_record", RunRecordRow, RunRecordRow.agent_id),
 )
+
+
+def _batch_member_count() -> ColumnElement[int]:
+    """批次里**实际**成员数的 SQL 版（含根事件，根事件不一定已在成员表里）。
+
+    只用于「挑一只有空位的批次」这一层预筛；权威判定在 `batch_usage()`
+    （同一口径：成员表 + 根事件，按事件 ID 去重），两者对同一行给出同一个数，
+    不会出现「SQL 说还有空位、冻结时才发现超限」的分叉。
+    """
+    member_count = (
+        select(func.count(NewsBatchEvent.event_id))
+        .where(NewsBatchEvent.wake_id == WakeQueue.id)
+        .correlate(WakeQueue)
+        .scalar_subquery()
+    )
+    root_member = exists(
+        select(NewsBatchEvent.event_id).where(
+            NewsBatchEvent.wake_id == WakeQueue.id,
+            NewsBatchEvent.event_id == WakeQueue.event_id,
+        )
+    )
+    return member_count + case((root_member, 0), else_=1)
 
 
 def _purge_agent_wakes_stmt(agent_id: UUID):
@@ -836,18 +858,6 @@ class SqlEventStore:
         await self.session.execute(select(WakePolicy.agent_id).where(WakePolicy.agent_id == agent_id).with_for_update())
         scope = Event.payload["account_id"].astext
         account = event.payload.get("account_id")
-        member_count = (
-            select(func.count(NewsBatchEvent.event_id))
-            .where(NewsBatchEvent.wake_id == WakeQueue.id)
-            .correlate(WakeQueue)
-            .scalar_subquery()
-        )
-        root_member = exists(
-            select(NewsBatchEvent.event_id).where(
-                NewsBatchEvent.wake_id == WakeQueue.id,
-                NewsBatchEvent.event_id == WakeQueue.event_id,
-            )
-        )
         wake = await self.session.scalar(select(WakeQueue).join(Event, Event.id == WakeQueue.event_id).where(
             WakeQueue.agent_id == agent_id, WakeQueue.status == "queued", WakeQueue.attempts == 0,
             WakeQueue.claimed_at.is_(None), WakeQueue.run_after <= due,
@@ -855,26 +865,16 @@ class SqlEventStore:
             func.split_part(Event.type, ".", 1).in_(("market", "trading", "risk")),
             scope.is_(None) if account is None else scope == str(account),
             # 已满员的批次不再接收新成员：事件落新队列，下一轮续批（不吞成员）。
-            member_count + case((root_member, 0), else_=1) + 1 <= MAX_BATCH_MEMBERS,
+            # 成员数与正文预算都走 `batch_usage`（含根事件、按事件 ID 去重），
+            # 与认领时的冻结口径同一份，不再这里另算一份。
+            _batch_member_count() + 1 <= MAX_BATCH_MEMBERS,
         ).order_by(WakeQueue.priority.desc(), WakeQueue.id).limit(1).with_for_update(of=WakeQueue))
         if wake is None:
             return True, False
-        used_chars = int(
-            await self.session.scalar(
-                select(
-                    func.coalesce(
-                        func.sum(func.length(func.cast(Event.payload, Text))), 0
-                    )
-                )
-                .select_from(NewsBatchEvent)
-                .join(Event, Event.id == NewsBatchEvent.event_id)
-                .where(NewsBatchEvent.wake_id == wake.id)
-            )
-            or 0
-        )
-        cost = len(json.dumps(event.payload, ensure_ascii=False, separators=(",", ":")))
-        if used_chars + cost > MAX_BATCH_PAYLOAD_CHARS:
-            # 既有批次已接近 prompt 预算：这条落新队列，下一轮独立成批（续批）。
+        usage = await batch_usage(self.session, wake_id=wake.id, root_event_id=wake.event_id)
+        cost = payload_chars(event.payload)
+        if usage.payload_chars + cost > MAX_BATCH_PAYLOAD_CHARS:
+            # 既有批次已经装不下：这条落新队列，下一轮独立成批（续批）。
             return True, False
         await self.session.execute(pg_insert(NewsBatchEvent).values(
             wake_id=wake.id, agent_id=agent_id, event_id=wake.event_id).on_conflict_do_nothing())

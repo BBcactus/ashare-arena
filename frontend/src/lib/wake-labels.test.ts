@@ -15,12 +15,12 @@ const stamp = (value: string) => `T(${value})`;
 test("已补看：带上补看时刻", () => {
   assert.equal(
     quietBacklogDeliveryLabel("2026-12-16T08:10:04+08:00", stamp),
-    "已在 T(2026-12-16T08:10:04+08:00) 随唤醒补看",
+    "静默期跳过 · 已在 T(2026-12-16T08:10:04+08:00) 随唤醒补看",
   );
 });
 
 test("待补看：null 与 undefined 都落到「下一次普通唤醒」", () => {
-  const expected = "待静默结束后的下一次普通唤醒补看";
+  const expected = "静默期未读 · 待静默结束后的下一次普通唤醒补看";
   assert.equal(quietBacklogDeliveryLabel(null, stamp), expected);
   assert.equal(quietBacklogDeliveryLabel(undefined, stamp), expected);
 });
@@ -28,6 +28,6 @@ test("待补看：null 与 undefined 都落到「下一次普通唤醒」", () =
 test("空字符串按未补看处理，不渲染出空时间", () => {
   assert.equal(
     quietBacklogDeliveryLabel("", stamp),
-    "待静默结束后的下一次普通唤醒补看",
+    "静默期未读 · 待静默结束后的下一次普通唤醒补看",
   );
 });

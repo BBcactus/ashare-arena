@@ -9,7 +9,8 @@ export function quietBacklogDeliveryLabel(
   backlogDeliveredAt: string | null | undefined,
   formatTime: (value: string) => string,
 ): string {
+  // 前缀跟着状态走：已送达还写「静默期未读」自相矛盾（用户会以为没补看）。
   return backlogDeliveredAt
-    ? `已在 ${formatTime(backlogDeliveredAt)} 随唤醒补看`
-    : "待静默结束后的下一次普通唤醒补看";
+    ? `静默期跳过 · 已在 ${formatTime(backlogDeliveredAt)} 随唤醒补看`
+    : "静默期未读 · 待静默结束后的下一次普通唤醒补看";
 }
