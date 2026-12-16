@@ -737,6 +737,74 @@ async def test_agent_rotate_request_registers_digest_on_next_prompt():
     os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
 )
 @pytest.mark.asyncio(loop_scope="session")
+async def test_policy_token_switch_registers_digest_on_next_prompt():
+    """策略自动轮换（累计吞吐到阈值）→ 下一轮签发登记一次摘要，不靠测试手动入队。"""
+    agent_id, headers = await create_agent()
+    async with session_scope() as session:
+        session.add(ChatMessage(agent_id=agent_id, role="user", content="继续盯盘"))
+        session.add(ChatMessage(agent_id=agent_id, role="agent", content="好。"))
+        await session.flush()
+
+    await enqueue(agent_id)
+    base = "http://test/api/v1"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+        async def claim():
+            result = await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+            result.raise_for_status()
+            return result.json()["data"]["items"][0]
+
+        async def prompt(run_id, body=None):
+            result = await client.post(
+                f"agent/runs/{run_id}/prompt", headers=headers, json=body or {}
+            )
+            result.raise_for_status()
+            return result.json()["data"]
+
+        first = await claim()
+        first_snapshot = await prompt(first["run_id"])
+        await client.post(
+            "agent/wake/done",
+            headers=headers,
+            json={"session_id": first["session_id"], "outcome": "acted", "summary": "完成"},
+        )
+        async with session_scope() as session:
+            conversations = SqlConversationRepository(session)
+            raw = json.dumps(
+                {
+                    "s": "old-session",
+                    "d": "workdir",
+                    "t": 1_760_000_000.0,
+                    "r": "end_turn",
+                    "n": 2,
+                    "u": 100,
+                    "c": 200,
+                    "rk": first_snapshot["rebuild_key"],
+                },
+                separators=(",", ":"),
+            )
+            await conversations.set_cli_session(
+                agent_id=agent_id, cli="acp:claude", session_id=raw
+            )
+
+        await enqueue(agent_id, content="继续")
+        item = await claim()
+        snapshot = await prompt(
+            item["run_id"],
+            {"candidate_record": raw, "session_policy": {"rotate_tokens": 100}},
+        )
+        assert snapshot["session_decision"]["reason"] == "会话轮换：累计 200 ≥ 阈值 100"
+        assert snapshot["session_decision"]["rotate_reason"] == "累计 200 ≥ 阈值 100"
+        async with session_scope() as session:
+            state = await SqlSessionDigestRepository(session).get_state(agent_id, "")
+        assert state is not None and state.pending_to_seq is not None
+
+
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
+)
+@pytest.mark.asyncio(loop_scope="session")
 async def test_listener_reported_switch_registers_digest_once():
     """listener 真的换完会话后上报 → 下一轮登记摘要一次，再下一轮不重复。
 
