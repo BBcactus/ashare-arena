@@ -23,6 +23,7 @@ from app.agent.domain.memory_files import (
     MAX_MEMORY_TOTAL_BYTES,
     MemoryFile,
     byte_size,
+    ensure_memory_path_writable,
     normalize_memory_path,
     sha256_of,
 )
@@ -83,8 +84,10 @@ class WriteMemoryFile:
         path: str,
         content: str,
         base_version: int = 0,
+        allow_reserved: bool = False,
     ) -> dict:
         path = normalize_memory_path(path)
+        ensure_memory_path_writable(path, allow_reserved=allow_reserved)
         size = byte_size(content)
         if size > MAX_MEMORY_FILE_BYTES:
             raise InvalidArgument(
@@ -146,8 +149,11 @@ class DeleteMemoryFile:
 
     repo: AgentRepositoryPort
 
-    async def execute(self, *, agent_id: UUID, path: str) -> dict:
+    async def execute(
+        self, *, agent_id: UUID, path: str, allow_reserved: bool = False
+    ) -> dict:
         path = normalize_memory_path(path)
+        ensure_memory_path_writable(path, allow_reserved=allow_reserved)
         deleted = await self.repo.delete_memory_file(agent_id, path)
         if deleted:
             await self.repo.commit()

@@ -25,9 +25,11 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
 
+from app.agent.domain.memory_files import RESERVED_MEMORY_DIR
 from app.shared.kernel.errors import InvalidArgument
 
-DISCIPLINE_DIR = "memory/disciplines/"
+#: 保留命名空间常量唯一来源在 `domain/memory_files.py`（普通写入守卫共用同一份）。
+DISCIPLINE_DIR = RESERVED_MEMORY_DIR
 
 KIND_REVIEW_SUGGESTION = "review_suggestion"
 KIND_CORE_REMINDER = "core_reminder"
@@ -113,7 +115,7 @@ def _normalize_evidence(raw: Any) -> tuple[str, ...]:
 def normalize_check_params(
     check: str, params: Mapping[str, Any] | None
 ) -> dict[str, int]:
-    """检查参数与交易规则 `no_buy_if_limit_up_within` 共用 days/min_times 口径。"""
+    """检查参数与交易规则 `require_limit_up_within` 共用 days/min_times 口径。"""
     if check != CHECK_LIMIT_UP_SEAL_WITHIN:
         raise InvalidArgument(
             f"未知检查 {check!r}；可选 {', '.join(SUPPORTED_CHECKS)}",
@@ -136,6 +138,8 @@ def normalize_check_params(
         or not (1 <= min_times <= 20)
     ):
         raise InvalidArgument("min_times 必须是 1–20 的整数", code="discipline.invalid")
+    if min_times > days:
+        raise InvalidArgument("min_times 不能大于 days", code="discipline.invalid")
     return {"days": days, "min_times": min_times}
 
 

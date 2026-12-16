@@ -103,7 +103,11 @@ async def _write_item(
     from app.agent.application.memory_files import WriteMemoryFile
 
     await WriteMemoryFile(repo).execute(
-        agent_id=agent_id, path=path, content=content, base_version=base_version
+        agent_id=agent_id,
+        path=path,
+        content=content,
+        base_version=base_version,
+        allow_reserved=True,
     )
     current = await repo.get_memory_file(agent_id, path)
     assert current is not None

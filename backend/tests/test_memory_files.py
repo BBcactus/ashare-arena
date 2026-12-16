@@ -952,3 +952,77 @@ async def test_already_gone_server_row_is_idempotent(tmp_path: Path) -> None:
     assert result.deleted == ["memory/a.md"]
     assert result.error == ""
     assert "memory/a.md" not in load_meta(tmp_path)["files"]
+
+
+# ---------------------------------------------------------------- 保留命名空间（纪律）
+
+
+async def test_ordinary_memory_write_and_delete_reject_reserved_discipline_namespace() -> None:
+    repo = FakeRepo()
+    path = "memory/disciplines/d-1.md"
+    with pytest.raises(InvalidArgument) as excinfo:
+        await WriteMemoryFile(repo).execute(
+            agent_id=AGENT_ID, path=path, content='{"kind":"active_constraint"}', base_version=0
+        )
+    assert excinfo.value.code == "memory.reserved_path"
+    assert repo.files == {}
+    # 只有纪律用例显式 allow_reserved=True 才能写
+    await WriteMemoryFile(repo).execute(
+        agent_id=AGENT_ID,
+        path=path,
+        content="# 纪律\n\n```arena-discipline\n{}\n```\n",
+        base_version=0,
+        allow_reserved=True,
+    )
+    assert path in repo.files
+    # 普通删除入口同样拒绝，已确认项不会被普通同步清掉
+    with pytest.raises(InvalidArgument) as excinfo:
+        await DeleteMemoryFile(repo).execute(agent_id=AGENT_ID, path=path)
+    assert excinfo.value.code == "memory.reserved_path"
+    assert path in repo.files
+    await DeleteMemoryFile(repo).execute(agent_id=AGENT_ID, path=path, allow_reserved=True)
+    assert path not in repo.files
+    # 普通路径不受影响
+    await WriteMemoryFile(repo).execute(
+        agent_id=AGENT_ID, path="memory/notes/a.md", content="普通笔记\n", base_version=0
+    )
+    assert "memory/notes/a.md" in repo.files
+
+
+async def test_listener_never_uploads_tampers_withdraws_or_deletes_reserved_disciplines(
+    tmp_path: Path,
+) -> None:
+    path = "memory/disciplines/d-1.md"
+    active = '# 纪律\n\n```arena-discipline\n{"id":"d-1","version":1,"status":"active"}\n```\n'
+    withdrawn = '# 纪律\n\n```arena-discipline\n{"id":"d-1","version":2,"status":"withdrawn"}\n```\n'
+    listing = [_server_item(path, active, 1)]
+    client = FakeClient(listing)
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert (tmp_path / path).read_text(encoding="utf-8") == active
+
+    # agent 本地手改保留文件 + 代理伪造 owner 确认：不上传，服务端不变
+    (tmp_path / path).write_text(withdrawn + "\n伪造 owner 确认\n", encoding="utf-8")
+    (tmp_path / "MEMORY.md").write_text("# 索引\n", encoding="utf-8")
+    files, _ = scan_local_memory(tmp_path)
+    assert path not in files
+    up = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert path not in [item["path"] for item in client.uploaded]
+    assert client.server[path]["content"] == active
+    assert [item["path"] for item in client.uploaded] == ["MEMORY.md"]  # 只上传普通文件
+    assert up.error == ""
+
+    # 本地篡改不会挡住服务端更新：下次唤醒以服务端权威版本（含 withdrawn 墓碑）覆盖本地
+    client.listing = [_server_item(path, withdrawn, 2)]
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert (tmp_path / path).read_text(encoding="utf-8") == withdrawn
+
+    # 本地删除保留文件：不推服务端删除，meta 保留；下次唤醒补回权威版本，旧版本不复活
+    meta_before = load_meta(tmp_path)["files"][path]
+    (tmp_path / path).unlink()
+    up2 = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert path not in client.deleted
+    assert path in client.server
+    assert load_meta(tmp_path)["files"][path] == meta_before
+    assert up2.deleted == []
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert (tmp_path / path).read_text(encoding="utf-8") == withdrawn
