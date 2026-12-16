@@ -46,6 +46,7 @@ from app.agent.application.autonomy import (
     summarize_audit,
     summarize_event,
 )
+from app.agent.application.disciplines import ListDisciplines, diagnose_disciplines
 from app.agent.application.memory_files import ReadMemoryFile
 from app.agent.application.memory_graph import GetMemoryGraph
 from app.agent.application.outputs import ListOutputs, ReadOutput
@@ -74,7 +75,7 @@ from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.actions import action_label
 from app.shared.audit.records import AuditRecord
-from app.shared.audit.store import audit_where
+from app.shared.audit.store import audit_where, list_audit
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.subscription import available_event_types, with_covered_by
 from app.shared.events.domain.budget import BudgetLimits, day_start
@@ -494,11 +495,11 @@ async def admin_agent_detail(admin: _AdminDep, agent_id: UUID):
 
 @router.get("/agents/{agent_id}/rules")
 async def admin_agent_rules(admin: _AdminDep, agent_id: UUID):
-    """agent 自设的交易规则（只读）。
+    """agent 的交易规则（只读）。
 
-    规则归 agent 自己：写入口只有 agent 的 `rule_add` / `rule_remove`，后台不提供
-    改/删——owner 替 agent 改纪律会让「复盘出来的约束」失去意义。这里只做感知：
-    账户被拒单（`rule.*`）时，后台能看到到底撞了 agent 自己哪条规则。
+    规则分 `source=agent`（agent 经 `rule_add` 自设）与 `source=owner`（owner 在用户端
+    设置、可改可撤）；后台不提供改/删，只做感知：账户被拒单（`rule.*`）时能看到
+    撞了哪条规则。
     """
     async with session_scope() as session:
         agent = await session.get(AgentRow, agent_id)
@@ -508,6 +509,27 @@ async def admin_agent_rules(admin: _AdminDep, agent_id: UUID):
     async with trading_repo_scope() as repo:
         rules = await rules_uc.list_rules(repo, agent_id=agent_uuid)
     return api_ok({"agent_id": agent_uuid, **rules_uc.rules_payload(rules)})
+
+
+@router.get("/agents/{agent_id}/disciplines")
+async def admin_agent_disciplines(admin: _AdminDep, agent_id: UUID):
+    """纪律/习惯只读诊断：作用范围、出处、引用规则状态与最近复核结果。
+
+    与记忆图谱同口径，只展示结构化纪律记录与审计聚合，不返回聊天转储，也不提供
+    改/撤操作——纪律归 agent 与 owner，后台只做诊断感知。
+    """
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        fact = await ListDisciplines(SqlAgentRepository(session)).execute(agent_id)
+        logs: list[dict[str, Any]] = []
+        for action in ("memory.scene_prepare", "memory.prepare_check"):
+            logs.extend(await list_audit(session, action=action, limit=200))
+    logs = [log for log in logs if str((log.get("detail") or {}).get("agent_id")) == str(agent_id)]
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=agent_id)
+    fact = diagnose_disciplines(fact, rules=rules, audit_logs=logs)
+    return api_ok({"agent_id": agent_id, **fact})
 
 
 class AdminAgentBindingBody(BaseModel):

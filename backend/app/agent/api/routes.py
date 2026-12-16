@@ -12,7 +12,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.agent.api.uploads import read_single_upload
 from app.agent.application.acp_sessions import (
@@ -42,6 +42,12 @@ from app.agent.application.chat import (
 )
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.application.conversation_search import SearchConversations
+from app.agent.application.disciplines import (
+    ListDisciplines,
+    PrepareSceneMemory,
+    ProposeDiscipline,
+    UpdateDiscipline,
+)
 from app.agent.application.memory_files import (
     DeleteMemoryFile,
     ListMemoryFiles,
@@ -104,6 +110,7 @@ from app.agent.application.workspace import (
     UpdatePlan,
     WriteNote,
 )
+from app.agent.domain.discipline import load_discipline_items
 from app.agent.domain.memory_files import MAX_MEMORY_PATH_CHARS
 from app.agent.domain.models import (
     AgendaKind,
@@ -124,6 +131,9 @@ from app.agent.infrastructure.sql_repository import (
     SqlConversationRepository,
 )
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
+from app.analysis.infrastructure.limit_up_history_repository import (
+    SqlLimitUpHistoryMarket,
+)
 from app.identity.api.deps import (
     SSE_AUTH_RECHECK_SECONDS,
     AgentIdentityDep,
@@ -1480,6 +1490,190 @@ async def delete_memory_file(
         )
         await session.commit()
     return ok(fact=fact, evidence="agent_memory_file 快照已删除（本地文件未受影响）")
+
+
+class DisciplineProposalBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1, max_length=64)
+    kind: Literal["review_suggestion", "check_habit"] = "review_suggestion"
+    title: str = Field(..., min_length=1, max_length=2000)
+    scenes: list[str] = Field(..., min_length=1, max_length=3)
+    reason: str = Field("", max_length=2000)
+    counterexample: str = Field("", max_length=2000)
+    evidence: list[str] = Field(default_factory=list, max_length=20)
+    check: str | None = None
+    check_params: dict[str, int] = Field(default_factory=dict)
+    source_ref: str = Field("", max_length=2000)
+    supersedes: list[str] = Field(default_factory=list, max_length=20)
+    expires_on: date | None = None
+
+
+class SceneMemoryBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scene: Literal["screen", "buy", "review"]
+    codes: list[str] = Field(default_factory=list, max_length=500)
+    as_of: date | None = None
+
+
+@router.get("/agents/{agent_id}/memory/disciplines")
+async def list_disciplines(agent_id: UUID, identity: AgentIdentityDep):
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        fact = await ListDisciplines(SqlAgentRepository(session)).execute(agent_id)
+    return ok(
+        fact=fact,
+        evidence="纪律/习惯记录来自 memory/disciplines/*.md 规范快照；effective 按 active/未过期/未被替代计算",
+    )
+
+
+@router.post("/agents/{agent_id}/memory/disciplines/proposals")
+async def propose_discipline(
+    body: DisciplineProposalBody, agent_id: UUID, identity: AgentIdentityDep
+):
+    """复盘产出的建议/习惯：只能写待验证提醒或检查习惯，不能建规则/有效约束。"""
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        repo = SqlAgentRepository(session)
+        fact = await ProposeDiscipline(repo).execute(
+            agent_id, body.model_dump(), source="review"
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="discipline.propose",
+                subject_type="agent_discipline",
+                subject_id=fact["id"],
+                result="success",
+                detail={
+                    "kind": fact["kind"],
+                    "title": fact["title"],
+                    "scenes": fact["scenes"],
+                    "version": fact["version"],
+                    "check": fact["check"],
+                    "source": fact["source"],
+                },
+            ),
+        )
+        await session.commit()
+    return ok(
+        fact=fact,
+        evidence="已写入 memory/disciplines/ 待用户确认；复盘建议不会自动升级为交易禁令",
+    )
+
+
+@router.delete("/agents/{agent_id}/memory/disciplines/{item_id}")
+async def withdraw_own_discipline(
+    agent_id: UUID, item_id: str, identity: AgentIdentityDep
+):
+    """agent 可撤销自己提出的建议/习惯；不能撤销 owner 维护的记录。"""
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        repo = SqlAgentRepository(session)
+        files = await repo.list_memory_files(agent_id)
+        existing = {
+            it.id: it
+            for it in load_discipline_items(
+                [{"path": f.path, "content": f.content} for f in files]
+            )
+        }.get(item_id)
+        if existing is None:
+            raise NotFound("纪律/习惯记录不存在", code="discipline.not_found")
+        if existing.source not in {"review", "agent"} or existing.confirmed_by:
+            raise Forbidden(
+                "该记录由授权用户维护，agent 不能撤销", code="discipline.owner_only"
+            )
+        fact = await UpdateDiscipline(repo).execute(
+            agent_id,
+            item_id,
+            {"status": "withdrawn"},
+            actor=f"agent:{identity.agent.id}",
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="discipline.withdraw",
+                subject_type="agent_discipline",
+                subject_id=item_id,
+                result="success",
+                detail={"version": fact["version"], "path": fact["path"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="已写入撤销 tombstone（更高版本）；旧笔记/旧摘要不能复活它")
+
+
+@router.post("/agents/{agent_id}/memory/scene")
+async def prepare_scene_memory(
+    body: SceneMemoryBody, agent_id: UUID, identity: AgentIdentityDep
+):
+    """场景必取：直接返回有效核心提醒/习惯/约束，并对给定标的执行检查习惯。
+
+    不注入全部历史；结果与原因落审计，供用户端/管理端查看最近复核结果。
+    """
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        repo = SqlAgentRepository(session)
+        fact = await PrepareSceneMemory(
+            repo, limit_up_history=SqlLimitUpHistoryMarket(session)
+        ).execute(
+            agent_id,
+            scene=body.scene,
+            codes=tuple(body.codes),
+            as_of=body.as_of,
+        )
+        summary = [
+            {
+                "item_id": check["item_id"],
+                "check": check["check"],
+                "params": check["params"],
+                "statuses": {
+                    r["code"]: r.get("status") for r in check.get("results", [])
+                },
+                "results": [
+                    {
+                        "code": r.get("code"),
+                        "status": r.get("status"),
+                        "reason": r.get("reason"),
+                        "gap": r.get("gap"),
+                        "hit_dates": r.get("hit_dates") or [],
+                    }
+                    for r in check.get("results", [])
+                ],
+                "gap": check.get("gap"),
+            }
+            for check in fact.get("checks", [])
+        ]
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="memory.scene_prepare",
+                subject_type="agent_scene",
+                subject_id=body.scene,
+                result="success",
+                detail={
+                    "agent_id": str(agent_id),
+                    "scene": body.scene,
+                    "automatic": False,
+                    "trigger": "manual",
+                    "codes": list(body.codes),
+                    "item_ids": [it["id"] for it in fact.get("items", [])],
+                    "checks": summary,
+                },
+            ),
+        )
+        await session.commit()
+    return ok(
+        fact=fact,
+        evidence="场景直取有效记录（不依赖向量/历史相似度）；检查习惯结果为提示，硬约束以交易规则闸门为准",
+    )
 
 
 # -------------------------------------------------------------- outputs

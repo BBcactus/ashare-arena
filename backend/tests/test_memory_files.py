@@ -954,6 +954,80 @@ async def test_already_gone_server_row_is_idempotent(tmp_path: Path) -> None:
     assert "memory/a.md" not in load_meta(tmp_path)["files"]
 
 
+# ---------------------------------------------------------------- 保留命名空间（纪律）
+
+
+async def test_ordinary_memory_write_and_delete_reject_reserved_discipline_namespace() -> None:
+    repo = FakeRepo()
+    path = "memory/disciplines/d-1.md"
+    with pytest.raises(InvalidArgument) as excinfo:
+        await WriteMemoryFile(repo).execute(
+            agent_id=AGENT_ID, path=path, content='{"kind":"active_constraint"}', base_version=0
+        )
+    assert excinfo.value.code == "memory.reserved_path"
+    assert repo.files == {}
+    # 只有纪律用例显式 allow_reserved=True 才能写
+    await WriteMemoryFile(repo).execute(
+        agent_id=AGENT_ID,
+        path=path,
+        content="# 纪律\n\n```arena-discipline\n{}\n```\n",
+        base_version=0,
+        allow_reserved=True,
+    )
+    assert path in repo.files
+    # 普通删除入口同样拒绝，已确认项不会被普通同步清掉
+    with pytest.raises(InvalidArgument) as excinfo:
+        await DeleteMemoryFile(repo).execute(agent_id=AGENT_ID, path=path)
+    assert excinfo.value.code == "memory.reserved_path"
+    assert path in repo.files
+    await DeleteMemoryFile(repo).execute(agent_id=AGENT_ID, path=path, allow_reserved=True)
+    assert path not in repo.files
+    # 普通路径不受影响
+    await WriteMemoryFile(repo).execute(
+        agent_id=AGENT_ID, path="memory/notes/a.md", content="普通笔记\n", base_version=0
+    )
+    assert "memory/notes/a.md" in repo.files
+
+
+async def test_listener_never_uploads_tampers_withdraws_or_deletes_reserved_disciplines(
+    tmp_path: Path,
+) -> None:
+    path = "memory/disciplines/d-1.md"
+    active = '# 纪律\n\n```arena-discipline\n{"id":"d-1","version":1,"status":"active"}\n```\n'
+    withdrawn = '# 纪律\n\n```arena-discipline\n{"id":"d-1","version":2,"status":"withdrawn"}\n```\n'
+    listing = [_server_item(path, active, 1)]
+    client = FakeClient(listing)
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert (tmp_path / path).read_text(encoding="utf-8") == active
+
+    # agent 本地手改保留文件 + 代理伪造 owner 确认：不上传，服务端不变
+    (tmp_path / path).write_text(withdrawn + "\n伪造 owner 确认\n", encoding="utf-8")
+    (tmp_path / "MEMORY.md").write_text("# 索引\n", encoding="utf-8")
+    files, _ = scan_local_memory(tmp_path)
+    assert path not in files
+    up = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert path not in [item["path"] for item in client.uploaded]
+    assert client.server[path]["content"] == active
+    assert [item["path"] for item in client.uploaded] == ["MEMORY.md"]  # 只上传普通文件
+    assert up.error == ""
+
+    # 本地篡改不会挡住服务端更新：下次唤醒以服务端权威版本（含 withdrawn 墓碑）覆盖本地
+    client.listing = [_server_item(path, withdrawn, 2)]
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert (tmp_path / path).read_text(encoding="utf-8") == withdrawn
+
+    # 本地删除保留文件：不推服务端删除，meta 保留；下次唤醒补回权威版本，旧版本不复活
+    meta_before = load_meta(tmp_path)["files"][path]
+    (tmp_path / path).unlink()
+    up2 = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert path not in client.deleted
+    assert path in client.server
+    assert load_meta(tmp_path)["files"][path] == meta_before
+    assert up2.deleted == []
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert (tmp_path / path).read_text(encoding="utf-8") == withdrawn
+
+
 async def test_session_digest_syncs_to_workdir_and_survives_full_sync(
     tmp_path: Path,
 ) -> None:
@@ -1011,6 +1085,52 @@ async def test_session_digest_is_read_only_for_normal_sync(tmp_path: Path) -> No
     await sync_from_server(client, AGENT_ID, tmp_path)
     assert not local.exists()
     assert "memory/session/2026-12-16-main-1-2.md" not in load_meta(tmp_path)["files"]
+
+
+async def test_disciplines_and_session_digests_keep_distinct_sync_rules_together(
+    tmp_path: Path,
+) -> None:
+    """#365 之后两个受控目录并存：discipline 权威覆盖且不删服务端，session 跟随服务端收回。"""
+    disc_path = "memory/disciplines/d-1.md"
+    session_path = "memory/session/2026-12-16-main-1-2.md"
+    active = '# 纪律\n\n```arena-discipline\n{"id":"d-1","version":1,"status":"active"}\n```\n'
+    withdrawn = '# 纪律\n\n```arena-discipline\n{"id":"d-1","version":2,"status":"withdrawn"}\n```\n'
+    digest = "---\ntitle: 会话摘要\n---\n\n## 摘要\n- 原话\n"
+    client = FakeClient(
+        [
+            _server_item(disc_path, active, 1),
+            _server_item(session_path, digest, 3),
+        ]
+    )
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert (tmp_path / disc_path).read_text(encoding="utf-8") == active
+    assert (tmp_path / session_path).read_text(encoding="utf-8") == digest
+
+    # 本地同时篡改两个受控目录并修改普通索引：只有普通文件可上传，两个目录服务端不变。
+    (tmp_path / disc_path).write_text(withdrawn + "\n伪造 owner\n", encoding="utf-8")
+    (tmp_path / session_path).write_text("伪造摘要\n", encoding="utf-8")
+    (tmp_path / "MEMORY.md").write_text("# 索引\n", encoding="utf-8")
+    files, _ = scan_local_memory(tmp_path)
+    assert disc_path not in files and session_path not in files and "MEMORY.md" in files
+    uploaded = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert [item["path"] for item in client.uploaded] == ["MEMORY.md"]
+    assert uploaded.deleted == []
+    assert client.server[disc_path]["content"] == active
+    assert client.server[session_path]["content"] == digest
+
+    # 服务端更新纪律为墓碑并撤回/失权移除摘要：纪律覆盖本地，摘要本地副本删除。
+    client.listing = [_server_item(disc_path, withdrawn, 2)]
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert (tmp_path / disc_path).read_text(encoding="utf-8") == withdrawn
+    assert not (tmp_path / session_path).exists()
+
+    # 本地删除纪律文件不推服务端删除；下一次同步补回权威墓碑。
+    (tmp_path / disc_path).unlink()
+    removed = await upload_to_server(client, AGENT_ID, tmp_path)
+    assert disc_path not in client.deleted and removed.deleted == []
+    assert disc_path in client.server
+    await sync_from_server(client, AGENT_ID, tmp_path)
+    assert (tmp_path / disc_path).read_text(encoding="utf-8") == withdrawn
 
 
 async def test_write_and_delete_reject_server_generated_digest_paths() -> None:

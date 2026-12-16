@@ -69,7 +69,9 @@ export type AuditSubjectType =
   | "agent"
   | "agent_config_request"
   | "agent_conversation"
+  | "agent_discipline"
   | "agent_memory_file"
+  | "agent_scene"
   | "agent_output"
   | "agent_task"
   | "apikey"
@@ -98,6 +100,7 @@ export type AuditSubjectType =
   | "event"
   | "event_delivery"
   | "playbook"
+  | "preparation"
   | "principal"
   | "role"
   | "room"
@@ -279,7 +282,9 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   agent: "Agent",
   agent_config_request: "配置申请",
   agent_conversation: "Agent 对话",
+  agent_discipline: "纪律与习惯",
   agent_memory_file: "记忆文件",
+  agent_scene: "场景必取",
   agent_output: "Agent 产出",
   agent_task: "Agent 任务",
   apikey: "API Key",
@@ -308,6 +313,7 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   contest_entry: "报名记录",
   event: "事件",
   playbook: "打法",
+  preparation: "买入前检查",
   principal: "资金主体",
   role: "角色",
   room: "群聊房间",

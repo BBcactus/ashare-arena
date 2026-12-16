@@ -7,16 +7,22 @@
 from __future__ import annotations
 
 import contextlib
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.application.activity import ListMyActivity
 from app.agent.application.conversation_search import SearchConversations
+from app.agent.application.disciplines import (
+    CreateDiscipline,
+    ListDisciplines,
+    UpdateDiscipline,
+    diagnose_disciplines,
+)
 from app.agent.application.feed import (
     GetAgentMemory,
     ListAgentActions,
@@ -33,6 +39,7 @@ from app.agent.application.workspace import (
     DeleteOwnerAgenda,
     WriteNote,
 )
+from app.agent.domain.discipline import SCENE_SCREEN
 from app.agent.domain.models import AgendaStatus
 from app.agent.domain.tool_capabilities import tool_item
 from app.agent.infrastructure.feed_repository import (
@@ -43,6 +50,9 @@ from app.agent.infrastructure.history_repository import SqlAgentHistoryRepositor
 from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
+from app.analysis.application.screen_query import ScreenQuery
+from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHistoryMarket
+from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.competition.application.agent_exit import ReleaseContestAccountsOnAgentExit
 from app.competition.infrastructure.adapters import TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
@@ -106,6 +116,7 @@ from app.identity.infrastructure.throttle import SqlAuthThrottle
 from app.shared.agent_purge.sql_store import SqlAgentPurge
 from app.shared.audit.context import rate_limit_client_ip
 from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import list_audit
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -120,8 +131,12 @@ from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.query import reject_unknown_query_params
-from app.shared.kernel.time import now_utc, to_beijing_iso
+from app.shared.kernel.time import now_cn, now_utc, to_beijing_iso
 from app.trading.application import rules as rules_uc
+from app.trading.application.preparation import (
+    run_screen_preparation_checks,
+    scene_audit_detail,
+)
 from app.trading.infrastructure.sql_repository import trading_repo_scope
 
 router = APIRouter(
@@ -475,6 +490,103 @@ async def my_agent_tools(user: UserDep, agent_id: UUID):
     )
 
 
+async def _owner_account_screen(
+    *,
+    user: UserDep,
+    agent_id: UUID,
+    body: OwnerAccountScreenBody,
+    explain: bool,
+    request: Request,
+):
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        constraints = await rules_uc.screen_constraints_for_account(
+            repo, agent_id=owned, account_id=body.account_id
+        )
+        screen = ScreenQuery(
+            SqlScreenMarket(repo.session),
+            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+            constraints=constraints,
+        )
+        result = await (screen.explain(body.query) if explain else screen.execute(body.query))
+        payload = result.to_dict()
+        fact = dict(payload.get("fact") or {})
+        account = await repo.get_account(body.account_id)
+        fact["account_context"] = {
+            "agent_id": str(owned),
+            "account_id": str(body.account_id),
+            "account_name": account.name if account else "",
+            "constraints_applied": len(constraints),
+            "rule_ids": [item.rule_id for item in constraints],
+        }
+        payload = {**payload, "fact": fact}
+        trading = getattr(request.app.state, "trading", None)
+        scene_memory = getattr(trading, "scene_memory", None)
+        if scene_memory is not None:
+            raw_day = fact.get("trade_date")
+            if isinstance(raw_day, date):
+                day = raw_day
+            elif raw_day:
+                day = date.fromisoformat(str(raw_day)[:10])
+            else:
+                day = now_cn().date()
+            codes = [
+                str(item.get("code"))
+                for item in fact.get("items") or []
+                if str(item.get("code") or "").strip()
+            ]
+            prep = await run_screen_preparation_checks(
+                scene_memory,
+                agent_id=owned,
+                codes=codes,
+                today=day,
+                now=now_cn(),
+                limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+            )
+            if prep is not None:
+                if any(
+                    prep.get(key)
+                    for key in ("checks", "reminders", "suggestions", "constraints", "error")
+                ):
+                    await audit_record(
+                        repo.session,
+                        AuditRecord(
+                            actor_type="owner",
+                            actor_id=str(user.user.id),
+                            action="memory.scene_prepare",
+                            subject_type="agent_scene",
+                            subject_id=SCENE_SCREEN,
+                            result="success",
+                            detail=scene_audit_detail(
+                                prep, agent_id=owned, scene=SCENE_SCREEN, automatic=True
+                            ),
+                        ),
+                    )
+                    await repo.commit()
+                fact["scene_memory"] = prep
+        return api_ok(payload)
+
+
+@router.post("/my/agents/{agent_id}/screen/query")
+async def my_agent_screen_query(
+    user: UserDep, agent_id: UUID, body: OwnerAccountScreenBody, request: Request
+):
+    """owner 端选股：自动应用作用到所选绑定账户的已启用买入必要条件（排序分页前过滤）。"""
+    return await _owner_account_screen(
+        user=user, agent_id=agent_id, body=body, explain=False, request=request
+    )
+
+
+@router.post("/my/agents/{agent_id}/screen/explain")
+async def my_agent_screen_explain(
+    user: UserDep, agent_id: UUID, body: OwnerAccountScreenBody, request: Request
+):
+    """owner 端选股解释：展示必要条件的命中/不符合/待核实原因与排除诊断。"""
+    return await _owner_account_screen(
+        user=user, agent_id=agent_id, body=body, explain=True, request=request
+    )
+
+
 @router.get("/my/agents/{agent_id}/rules")
 async def my_agent_rules(user: UserDep, agent_id: UUID):
     """这个 agent 自己设的交易规则（`rule_add` 那套下单前硬约束）。
@@ -491,6 +603,315 @@ async def my_agent_rules(user: UserDep, agent_id: UUID):
     async with trading_repo_scope() as repo:
         rules = await rules_uc.list_rules(repo, agent_id=agent.id)
     return api_ok({"agent_id": agent.id, **rules_uc.rules_payload(rules)})
+
+
+class OwnerRuleBody(BaseModel):
+    """owner 自己确认的一条硬约束（source=owner）。
+
+    与 agent 自己 `rule_add` 的规则分开记来源：owner 只能改/撤自己设的，
+    agent 复盘出来的纪律 owner 仍只看不改（「谁定的纪律谁负责」）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    rule_type: str = Field(..., min_length=1, max_length=64)
+    params: dict = Field(default_factory=dict)
+    note: str = Field("", max_length=200)
+
+
+class OwnerAccountScreenBody(BaseModel):
+    """owner 在选股页选定自己的 agent + 已绑定账户后发起的查询（只应用该账户约束）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: UUID
+    query: dict
+
+
+class OwnerRulePatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    params: dict | None = None
+    enabled: StrictBool | None = None
+    note: str | None = Field(None, max_length=200)
+
+
+async def _require_owned_agent(user: UserDep, agent_id: UUID) -> UUID:
+    """规则写入口的归属校验：不是自己的 agent 一律 404（不泄露存在性）。"""
+    async with session_scope() as session:
+        agent = await _owned_agent(session, user, agent_id, include_deleted=True)
+    return agent.id
+
+
+def _rule_audit(
+    *, user: UserDep, action: str, rule: rules_uc.TradeRule, detail: dict
+) -> AuditRecord:
+    return AuditRecord(
+        actor_type="owner",
+        actor_id=user.username,
+        action=action,
+        subject_type="trade_rule",
+        subject_id=str(rule.id),
+        result="success",
+        detail={"agent_id": str(rule.agent_id), "rule_type": rule.rule_type.value, **detail},
+    )
+
+
+@router.post("/my/agents/{agent_id}/rules")
+async def my_agent_rule_add(user: UserDep, agent_id: UUID, body: OwnerRuleBody):
+    """owner 确认一条作用范围明确的硬约束（如「近 60 个已结束交易日收盘涨停才可买入」）。
+
+    立即生效：下一次买入（直买/加仓/改单）按该规则复核，卖出不受影响。
+    `params.account_ids` 必填非空，只能填该 agent 当前绑定的账户；空范围不生效。
+    """
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rule = await rules_uc.add_rule(
+            repo,
+            agent_id=owned,
+            rule_type=body.rule_type,
+            params=body.params,
+            note=body.note,
+            source="owner",
+        )
+        await audit_record(
+            repo.session,
+            _rule_audit(
+                user=user,
+                action="rule_add",
+                rule=rule,
+                detail={"params": rule.params, "note": rule.note, "source": rule.source},
+            ),
+        )
+        await repo.commit()
+    return api_ok(rule.to_payload())
+
+
+@router.patch("/my/agents/{agent_id}/rules/{rule_id}")
+async def my_agent_rule_update(
+    user: UserDep, agent_id: UUID, rule_id: int, body: OwnerRulePatchBody
+):
+    """改参数 / 启停 / 备注。只能改 owner 自己设的规则；agent 自设规则只读。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rule = await rules_uc.update_rule(
+            repo,
+            agent_id=owned,
+            rule_id=rule_id,
+            params=body.params,
+            enabled=body.enabled,
+            note=body.note,
+            require_source="owner",
+        )
+        await audit_record(
+            repo.session,
+            _rule_audit(
+                user=user,
+                action="rule_update",
+                rule=rule,
+                detail={
+                    "params": rule.params,
+                    "enabled": rule.enabled,
+                    "note": rule.note,
+                },
+            ),
+        )
+        await repo.commit()
+    return api_ok(rule.to_payload())
+
+
+@router.delete("/my/agents/{agent_id}/rules/{rule_id}")
+async def my_agent_rule_remove(user: UserDep, agent_id: UUID, rule_id: int):
+    """撤销 owner 自己设的约束（只删 source=owner；agent 纪律仍由 agent 自己维护）。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rule = await rules_uc.remove_rule(
+            repo, agent_id=owned, rule_id=rule_id, require_source="owner"
+        )
+        await audit_record(
+            repo.session,
+            _rule_audit(
+                user=user,
+                action="rule_remove",
+                rule=rule,
+                detail={"params": rule.params, "source": rule.source},
+            ),
+        )
+        await repo.commit()
+    return api_ok({"rule_id": rule_id, "removed": True})
+
+
+class OwnerDisciplineCreateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(None, min_length=1, max_length=64)
+    kind: Literal["review_suggestion", "core_reminder", "check_habit", "active_constraint"]
+    title: str = Field(..., min_length=1, max_length=2000)
+    scenes: list[Literal["screen", "buy", "review"]] = Field(..., min_length=1, max_length=3)
+    reason: str = Field("", max_length=2000)
+    counterexample: str = Field("", max_length=2000)
+    evidence: list[str] = Field(default_factory=list, max_length=20)
+    check: str | None = None
+    check_params: dict[str, int] = Field(default_factory=dict)
+    rule_id: str | None = None
+    supersedes: list[str] = Field(default_factory=list, max_length=20)
+    expires_on: date | None = None
+    source_ref: str = Field("", max_length=2000)
+
+
+class OwnerDisciplinePatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[
+        "review_suggestion", "core_reminder", "check_habit", "active_constraint"
+    ] | None = None
+    title: str | None = Field(None, min_length=1, max_length=2000)
+    scenes: list[Literal["screen", "buy", "review"]] | None = Field(None, min_length=1, max_length=3)
+    reason: str | None = Field(None, max_length=2000)
+    counterexample: str | None = Field(None, max_length=2000)
+    evidence: list[str] | None = Field(None, max_length=20)
+    check: str | None = None
+    check_params: dict[str, int] | None = None
+    rule_id: str | None = None
+    supersedes: list[str] | None = Field(None, max_length=20)
+    expires_on: date | None = None
+    status: Literal["active", "withdrawn"] | None = None
+
+
+def _discipline_audit(
+    *, user: UserDep, action: str, agent_id: UUID, item: dict, detail: dict | None = None
+) -> AuditRecord:
+    return AuditRecord(
+        actor_type="owner",
+        actor_id=user.username,
+        action=action,
+        subject_type="agent_discipline",
+        subject_id=str(item["id"]),
+        result="success",
+        detail={
+            "agent_id": str(agent_id),
+            "kind": item["kind"],
+            "title": item["title"],
+            "version": item["version"],
+            "status": item["status"],
+            "source": item["source"],
+            **(detail or {}),
+        },
+    )
+
+
+def _check_rule_ref(rule_ids: set[str]):
+    def check(rule_id: str) -> None:
+        if str(rule_id) not in rule_ids:
+            raise InvalidArgument(
+                "rule_id 不存在或不属于该 agent 的规则", code="discipline.bad_rule_ref"
+            )
+
+    return check
+
+
+@router.get("/my/agents/{agent_id}/disciplines")
+async def my_agent_disciplines(user: UserDep, agent_id: UUID):
+    """核心提醒 / 检查习惯 / 有效约束 / 复盘建议，附最近复核结果与引用规则状态。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=owned)
+    async with session_scope() as session:
+        fact = await ListDisciplines(SqlAgentRepository(session)).execute(owned)
+        logs = []
+        for action in ("memory.scene_prepare", "memory.prepare_check"):
+            logs.extend(await list_audit(session, action=action, limit=200))
+    logs = [log for log in logs if str((log.get("detail") or {}).get("agent_id")) == str(owned)]
+    fact = diagnose_disciplines(fact, rules=rules, audit_logs=logs)
+    return api_ok({"agent_id": owned, **fact})
+
+
+@router.post("/my/agents/{agent_id}/disciplines")
+async def my_agent_discipline_create(
+    user: UserDep, agent_id: UUID, body: OwnerDisciplineCreateBody
+):
+    """授权用户新建核心提醒 / 检查习惯 / 有效约束（明确条件第一次生效即执行）。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=owned)
+    rule_ids = {str(r.id) for r in rules}
+    payload = body.model_dump()
+    if body.id is None:
+        payload.pop("id", None)
+    async with session_scope() as session:
+        item = await CreateDiscipline(SqlAgentRepository(session)).execute(
+            owned,
+            payload,
+            actor=user.username,
+            rule_id_check=_check_rule_ref(rule_ids),
+        )
+        await audit_record(
+            session,
+            _discipline_audit(
+                user=user,
+                action="discipline.update",
+                agent_id=owned,
+                item=item,
+                detail={"created": True, "rule_id": item.get("rule_id")},
+            ),
+        )
+        await session.commit()
+    return api_ok(item)
+
+
+@router.patch("/my/agents/{agent_id}/disciplines/{item_id}")
+async def my_agent_discipline_update(
+    user: UserDep, agent_id: UUID, item_id: str, body: OwnerDisciplinePatchBody
+):
+    """确认/升级/改范围/撤销：旧版本保留在修订记录，撤销写 tombstone 防复活。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=owned)
+    rule_ids = {str(r.id) for r in rules}
+    patch = body.model_dump(exclude_unset=True)
+    async with session_scope() as session:
+        item = await UpdateDiscipline(SqlAgentRepository(session)).execute(
+            owned,
+            item_id,
+            patch,
+            actor=user.username,
+            rule_id_check=_check_rule_ref(rule_ids),
+        )
+        action = "discipline.withdraw" if item["status"] == "withdrawn" else "discipline.update"
+        await audit_record(
+            session,
+            _discipline_audit(
+                user=user,
+                action=action,
+                agent_id=owned,
+                item=item,
+                detail={"changed": sorted(patch.keys()), "rule_id": item.get("rule_id")},
+            ),
+        )
+        await session.commit()
+    return api_ok(item)
+
+
+@router.delete("/my/agents/{agent_id}/disciplines/{item_id}")
+async def my_agent_discipline_withdraw(user: UserDep, agent_id: UUID, item_id: str):
+    """撤销一条纪律/习惯：写更高版本的 withdrawn 记录，旧笔记/摘要不能让它复活。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with session_scope() as session:
+        item = await UpdateDiscipline(SqlAgentRepository(session)).execute(
+            owned, item_id, {"status": "withdrawn"}, actor=user.username
+        )
+        await audit_record(
+            session,
+            _discipline_audit(
+                user=user,
+                action="discipline.withdraw",
+                agent_id=owned,
+                item=item,
+                detail={"changed": ["status"]},
+            ),
+        )
+        await session.commit()
+    return api_ok(item)
 
 
 @router.get("/my/agents/{agent_id}/history")

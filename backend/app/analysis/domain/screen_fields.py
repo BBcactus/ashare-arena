@@ -542,9 +542,45 @@ LHB_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = tuple(
     )
 )
 
-#: 全量目录 = P0（物理列） + P1（注册表指标） + P1（龙虎榜窗口聚合）。
+#: 近 60 个已结束交易日收盘涨停（三态）。由 `analysis.application.limit_up_history_query`
+#: 批量评估后注入行值，不在 `screen_repository` 的 SQL 里算；扫描日当天永远不进窗口。
+LIMIT_UP_HISTORY_FIELD_NAME: Final[str] = "limit_up_seal_60d"
+LIMIT_UP_HISTORY_WINDOW_DAYS: Final[int] = 60
+
+LIMIT_UP_HISTORY_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
+    FieldSpec(
+        name=LIMIT_UP_HISTORY_FIELD_NAME,
+        label="近60日收盘涨停",
+        category=CATEGORY_ATTRIBUTE,
+        type="enum",
+        unit="status",
+        source_table="zt_pool",
+        source_column=None,
+        phase="P1",
+        queryable=True,
+        sortable=False,
+        groupable=True,
+        enum=("hit", "complete_no_hit", "unknown"),
+        window=LIMIT_UP_HISTORY_WINDOW_DAYS,
+        min_bars=LIMIT_UP_HISTORY_WINDOW_DAYS,
+        null_policy=NULL_INSUFFICIENT,
+        description=(
+            "扫描日之前最近 60 个已结束交易日（不含扫描日，按交易日历）内是否至少 1 次"
+            "收盘封板（zt_pool）：hit=有收盘封板且证据完整；complete_no_hit=窗口内每个交易日"
+            "都可判定且没有收盘封板；unknown=资料不足（上市不足 60 日或存在真缺数据）。"
+            "盘中触板未封不算；停牌日不算命中也不算缺数据；证据见 items[].limit_up_history"
+        ),
+        source_tables=("kline_daily", "zt_pool", "zb_pool", "securities", "market_data_gap"),
+        source_kind="limit_up_history",
+    ),
+)
+
+#: 全量目录 = P0（物理列） + P1（注册表指标） + P1（龙虎榜窗口聚合） + P1（近60日涨停）。
 FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
-    P0_FIELD_SPECS + INDICATOR_FIELD_SPECS + LHB_FIELD_SPECS
+    P0_FIELD_SPECS
+    + INDICATOR_FIELD_SPECS
+    + LHB_FIELD_SPECS
+    + LIMIT_UP_HISTORY_FIELD_SPECS
 )
 
 #: 字段名 → 描述符。DSL 校验与读适配都从这里取，禁止另外硬编码字段名。
@@ -553,6 +589,9 @@ FIELD_BY_NAME: Final[dict[str, FieldSpec]] = {spec.name: spec for spec in FIELD_
 P0_FIELD_NAMES: Final[frozenset[str]] = frozenset(spec.name for spec in P0_FIELD_SPECS)
 INDICATOR_FIELD_NAMES: Final[frozenset[str]] = frozenset(spec.name for spec in INDICATOR_FIELD_SPECS)
 LHB_FIELD_NAMES: Final[frozenset[str]] = frozenset(spec.name for spec in LHB_FIELD_SPECS)
+LIMIT_UP_HISTORY_FIELD_NAMES: Final[frozenset[str]] = frozenset(
+    spec.name for spec in LIMIT_UP_HISTORY_FIELD_SPECS
+)
 
 #: 窗口型 P1 字段：`items[].indicators` 与展示空值提示共用同一判定。
 WINDOW_FIELD_NAMES: Final[frozenset[str]] = INDICATOR_FIELD_NAMES | LHB_FIELD_NAMES

@@ -18,14 +18,15 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { AdminAgentDisciplinesCard } from "@/components/admin/admin-agent-disciplines-card";
 import { listAdminAgentRules } from "@/lib/admin-api";
 import { describeRule } from "@/lib/trade-rule-format";
 
 /**
- * agent 自设交易规则（后台只读）。
+ * agent 交易规则与纪律诊断（后台只读）。
  *
- * 后台能冻结 agent、改 mandate，却看不到它给自己立了什么规矩——被拒单 `rule.*` 时
- * 管理员只能干看着。这里只摊开，不给改：纪律是 agent 复盘出来的，改它该由 agent 自己来。
+ * 规则分 agent 自设（`source=agent`）与 owner 设置（`source=owner`，owner 在用户端可改可撤）；
+ * 被拒单 `rule.*` 时管理员在这里定位撞了哪条规则，并看纪律/习惯的引用规则与最近复核结果。
  */
 export function AdminAgentRulesTab({ agentId }: { agentId: AgentId }) {
   const query = useQuery({
@@ -36,8 +37,9 @@ export function AdminAgentRulesTab({ agentId }: { agentId: AgentId }) {
   const rules = query.data?.rules ?? [];
 
   return (
-    <Card>
-      <CardHeader>
+    <div className="space-y-4">
+      <Card>
+        <CardHeader>
         <CardTitle className="text-sm">
           交易规则
           {query.data && query.data.count > 0 ? (
@@ -94,6 +96,8 @@ export function AdminAgentRulesTab({ agentId }: { agentId: AgentId }) {
           </Table>
         )}
       </CardContent>
-    </Card>
+      </Card>
+      <AdminAgentDisciplinesCard agentId={agentId} />
+    </div>
   );
 }

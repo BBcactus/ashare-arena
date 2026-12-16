@@ -48,7 +48,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-11 记忆删除传播：memory_file_delete（删服务端快照，幂等）：95 → 96。
 #: 2026-12-15 执行链 S3：order_replace / order_cancel_all：96 → 98。
 #: 2026-12-16 主动记忆第二片：session_search（双方可见原话检索，无向量）：98 → 99。
-EXPECTED_TOOL_COUNT = 99
+#: 2026-12-16 核心记忆与习惯：discipline_list / discipline_propose / memory_scene：99 → 102。
+EXPECTED_TOOL_COUNT = 102
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -68,6 +69,13 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "rule_add": ("POST", "/api/v1/rules"),
     "rule_list": ("GET", "/api/v1/rules"),
     "rule_remove": ("DELETE", "/api/v1/rules/{rule_id}"),
+    # 核心记忆与习惯：纪律/习惯规范记录 + 场景必取/检查习惯
+    "discipline_list": ("GET", "/api/v1/agents/{agent_id}/memory/disciplines"),
+    "discipline_propose": (
+        "POST",
+        "/api/v1/agents/{agent_id}/memory/disciplines/proposals",
+    ),
+    "memory_scene": ("POST", "/api/v1/agents/{agent_id}/memory/scene"),
     # 审计缺口 #1：agent 自己查 subscription_skip（为什么没叫醒我）
     "wake_skip_list": ("GET", "/api/v1/agent/wake-skips"),
     # 审计缺口 #12：相对强度（个股 + 榜单同一工具的个股分支）
@@ -176,6 +184,12 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     # 片 B：agent 自设交易规则
     "rule_add": {"rule_type": "max_position_pct", "params": {"max_pct": 20}, "note": "单票别押太重"},
     "rule_remove": {"rule_id": 1},
+    "discipline_propose": {
+        "id": "d-limit-up-review",
+        "title": "近60日收盘涨停过不追",
+        "scenes": ["screen", "buy"],
+    },
+    "memory_scene": {"scene": "buy", "codes": ["600519"]},
     # 选股引擎 S3：query 是 DSL 对象，原样转给 REST
     "screen_query": {
         "query": {
@@ -240,7 +254,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 99
+    assert EXPECTED_TOOL_COUNT == 102
 
 
 async def test_all_new_tools_registered() -> None:

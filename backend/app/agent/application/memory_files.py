@@ -23,6 +23,7 @@ from app.agent.domain.memory_files import (
     MAX_MEMORY_TOTAL_BYTES,
     MemoryFile,
     byte_size,
+    ensure_memory_path_writable,
     normalize_memory_path,
     sha256_of,
 )
@@ -133,8 +134,10 @@ class WriteMemoryFile:
         path: str,
         content: str,
         base_version: int = 0,
+        allow_reserved: bool = False,
     ) -> dict:
         path = normalize_memory_path(path)
+        ensure_memory_path_writable(path, allow_reserved=allow_reserved)
         if is_session_path(path):
             # 会话摘要由服务端 worker 生成；普通同步若可写这里，旧副本就能把已撤回
             # 正文或伪造的“系统摘要”写回来。只读下发，不接受客户端写入/删除。
@@ -203,8 +206,11 @@ class DeleteMemoryFile:
 
     repo: AgentRepositoryPort
 
-    async def execute(self, *, agent_id: UUID, path: str) -> dict:
+    async def execute(
+        self, *, agent_id: UUID, path: str, allow_reserved: bool = False
+    ) -> dict:
         path = normalize_memory_path(path)
+        ensure_memory_path_writable(path, allow_reserved=allow_reserved)
         if is_session_path(path):
             raise InvalidArgument(
                 "memory/session/ 下的会话摘要由服务端生成，不接受客户端删除",

@@ -2,6 +2,7 @@ import type { AgentId } from "@/lib/identity-ids";
 import { useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 
+import { DisciplinePanel } from "@/components/agents/discipline-panel";
 import { AgentMemoryGraphPanel } from "@/components/agents/agent-memory-graph";
 import { AgentSessionRecall } from "@/components/agents/agent-session-recall";
 import { AgentRecordSheet } from "@/components/agents/agent-record-sheet";
@@ -99,6 +100,7 @@ export function AgentMemoryTab({ agentId }: { agentId: AgentId }) {
       <TabsList>
         <TabsTrigger value="files">记忆文件</TabsTrigger>
         <TabsTrigger value="graph">图谱</TabsTrigger>
+        <TabsTrigger value="discipline">纪律与习惯</TabsTrigger>
         <TabsTrigger value="recall">会话回忆</TabsTrigger>
       </TabsList>
       <TabsContent value="files">
@@ -112,6 +114,9 @@ export function AgentMemoryTab({ agentId }: { agentId: AgentId }) {
           onStatusChange={changeStatus}
           onOpenTopic={openTopic}
         />
+      </TabsContent>
+      <TabsContent value="discipline">
+        <DisciplinePanel agentId={agentId} />
       </TabsContent>
       <TabsContent value="recall">
         <AgentSessionRecall agentId={agentId} />

@@ -53,6 +53,8 @@ export function relaxationHints(
   const hints: string[] = [];
 
   for (const condition of fact.per_condition ?? []) {
+    // 账户硬约束由用户确认，不给「放宽」建议；排除原因单独展示。
+    if (condition.kind === "account_constraint") continue;
     if (!universe || condition.passed >= universe) continue;
     const spec = fieldMap.get(condition.field);
     const leaf = leafForCondition(leaves, condition);

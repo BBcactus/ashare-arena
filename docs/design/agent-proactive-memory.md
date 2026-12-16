@@ -2,7 +2,7 @@
 title: Agent 主动记忆设计（定稿）
 aliases: [agent-proactive-memory, 主动记忆, 核心记忆, 机械记忆, 程序记忆, 会话摘要, 承诺执行, 会话续用, 静默补看]
 status: stable
-updated: 2026-12-16
+updated: 2026-12-17
 tags: [domain/agent, doc/design, doc/research, doc/memory]
 code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/agent/listener/prompt.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_graph.py, backend/app/agent/api/mcp_server.py, backend/app/agent/infrastructure/models.py, backend/app/shared/events/domain/catalog.py, backend/app/shared/events/domain/budget.py, backend/app/trading/domain/trade_rule.py, backend/app/trading/application/rules.py, backend/app/analysis/domain/patterns.py, backend/app/analysis/domain/screen_fields.py, frontend/src/components/agents/agent-memory-tab.tsx, frontend/src/pages/AgentMemoryTopicPage.tsx]
 ---
@@ -190,8 +190,8 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 后台摘要 / `memory/session/` | 本片实现（无模型的结构摘要） | `application/session_digest.py` + `infrastructure/session_digest_repository.py`、`agent_session_digest{,_item}`、`session-digest` interval job、用户端「会话回忆」/ Admin 摘要健康 |
 | `session_search` / 原话检索 | 本片实现（PG 子串，无向量） | `application/conversation_search.py`、`/my/agents/{id}/session/search`、`/rooms/{id}/session/search`、MCP `session_search`、聊天页「找原话」 |
 | 主动召回（按需取相关片段） | 本片实现 | `domain/session_recall.py`、prompt `recall` 动态段（full 与 resume 两路） |
-| 核心记忆常驻/场景必取 | P0 约定 + P1 工具 | §4；本片只落 prompt 接点 |
-| 60 日涨停评估器 | P1，未实现 | §7 |
+| 核心记忆常驻/场景必取 | 本分支实现（PR 待合并） | §4；`agent/domain/discipline.py`（`memory/disciplines/*.md` 四类记录 + 版本/撤回/过期/替代）、`/agents/{id}/memory/scene`、`memory_scene` / `discipline_list` / `discipline_propose` 工具、prompt 指针；常驻仍以文件可见，不新增记忆表 |
+| 60 日涨停评估器 + 选股/买入入口 | 本分支实现（PR 待合并） | §7；`analysis/domain/limit_up_history.py` + 只读批量端口；选股字段 `limit_up_seal_60d`；交易规则 `require_limit_up_within`（正向必要条件：`days/min_times/account_ids`，只作用显式选择的已绑定账户，只拦 BUY；`hit` 放行、`complete_no_hit` 拒 `not_met`、`unknown` 拒 `unverified`）；账户上下文选股 `/my/agents/{id}/screen/query|explain` 与 `/analysis/screen/account/query|explain` 自动套用；复盘提议→owner 确认→撤销闭环见 `/my/agents/{id}/disciplines` |
 | 承诺执行证据 | P1，未实现 | §6 |
 
 ### 2.7 静默补看与异构合批（设计契约，交事件分支实现）
@@ -540,16 +540,17 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 | 结果 | 条件 | 候选筛选 | 买入前复核 |
 |---|---|---|---|
-| **有证据命中** | 窗口完整，至少一次收盘封板 | 标记命中，按用户要求排除 | 拒绝买入/加仓，返回可读原因和证据日期 |
-| **完整历史且不满足** | 窗口完整，没有任何一次收盘封板 | 标记不命中，可放行 | 放行 |
-| **未知 / 缺数据** | 应有数据缺失、窗口不完整、未上市满 60 日、数据源失败 | 标记“待核实”，不能标“不命中” | 硬性要求下**不默认放行**；返回 `gap` 并转待核实/人工确认 |
+| **有证据命中** | 窗口完整，至少 `min_times` 次收盘封板 | 命中，保留 | **放行**（唯一满足条件的状态；别日未知不推翻已有完备正证据） |
+| **完整历史且不满足** | 窗口内每个交易日可判定，收盘封板次数不足 | 不符合，排除 | **拒绝** `rule.require_limit_up_within.not_met`（完整无命中是明确负证据） |
+| **未知 / 缺数据** | 应有数据缺失、窗口不完整、未上市满 60 日、数据源失败 | 待核实，排除并给缺失理由 | **拒绝** `rule.require_limit_up_within.unverified`，返回 `gap` 并待核实/人工确认；未知不等于“没有涨停”，不能声称完整无命中 |
 
 关键约束：
 
 - **不能把“没查到”当 0**。缺数据是 `gap`，不是“没有涨停”。
+- **正向必要条件**：`require_limit_up_within` 只允许 `hit` 买入；完整无命中（`complete_no_hit`）与未知（`unknown`）都拒绝但错误码不同；只有可靠正证据（至少 `min_times` 个封板日期）才放行，命中后不因别日缺失推翻。
 - **已知停牌不是未知缺口**。停牌日该股没有交易，不能算作封板；只要停牌本身有记录、其余数据齐全，
   仍可给出“完整历史且不满足”。只有应有数据缺失才转 `unknown`。
-- **硬性要求下不能默认放行**。如果用户明确说“只做没有近 60 日涨停的”，未知结果不能当作满足条件。
+- **硬性要求下不能默认放行**。如果用户明确说“只做近 60 日有收盘涨停的”，未知结果不能当作满足条件。
 - **不能判为“股性差”**。未知只是未知，不是负面结论。
 - **不影响卖出**。任何情况下卖出都放行；只拦买入和加仓（两者都是 `Side.BUY`）。
 
@@ -566,6 +567,13 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 数据源 | `zt_pool` 收盘封板池、`zb_pool` 触板池；`is_limit_up`、`board_count` | 窗口内缺日没有统一完整性检查；`pullback_to_ma` 在窗口不足时返回 `insufficient`，但“已知停牌”和“真实缺数据”是否区分要按实现核对；提案要求区分，不能假定已覆盖 |
 
 **结论：当前不支持“近 60 日曾涨停”的独立筛选和买入前硬拦截。** 设计稿只能把它标为待扩展，
+（2026-12-16 更新：本分支已补上评估器、筛选字段 `limit_up_seal_60d` 与买入前规则
+`require_limit_up_within`（正向必要条件：窗口内有足够收盘涨停才放行），默认不启用；
+`account_ids` 必填非空且只作用当前 agent 已绑定账户；账户上下文筛选在排序分页前自动套用。
+完整无命中要求逐日可信覆盖凭据：复用 `task_run(task_name='pools', status='ok')` 的全量写入记录
+（`written.zt>0`、无 `zt` 失败、完成时间 ≥ 15:05、库内行数 ≥ 写入数），缺凭据/部分失败/只有他票记录
+均保守判 `unknown`，正证据仍 `hit`；不新增采集或回填。账户上下文选股与 BUY 闸门自动执行场景提醒与
+检查习惯并写 `automatic=true` 审计；不传 `account_id` 的通用选股无 agent 上下文，不在覆盖范围。）
 不能写成“已有能力”。
 
 ### 7.5 提案：一个定义，两个入口【提案】
@@ -578,7 +586,7 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 2. **一个选股条件/字段**：例如 `limit_up_within(days=60, mode=seal, min_times=1)`，
    在 `screen_query` 中可用；结果带 `status` / `evidence_dates` / `gap`，不能只返回布尔。
 3. **一个买入前检查**：在 `order_place` 的 BUY 路径上调用同一个评估器。若要硬拦截，
-   增加一种 `trade_rule` 类型（例如 `no_buy_if_limit_up_within`，参数 `days` / `mode` / `min_times`），
+   增加一种 `trade_rule` 类型（例如 `require_limit_up_within`，参数 `days` / `min_times` / `account_ids`），
    由现有 `check_agent_rules` 执行；卖出路径不经过。
 4. **一个版本引用**：记忆主题只写“为什么”和“引用哪条规则/条件版本”，不复制参数；
    规则停用/修改后，记忆文件引用新版本或标 `outdated`。
@@ -955,9 +963,13 @@ session_search(
 - **那次漏跑的确切原因未知**：可能是没排程、没投递、被静默/预算跳过、消费了没调工具、调用了失败、
   或结果没显示。没有实际事件、队列、工具轨迹和回执，不能从对话断定。
 - **现场原生记忆是否开启未知**：仓库只能说明接入路径与能力标记，不能说明用户机器上某个 CLI 的实际配置。
-- **60 日窗口的数据完整性未知**：生产数据里 `zt_pool` 是否有缺日、停牌怎么表示，需要按实际数据核对；
-  本文只给出“缺数据不能当 0”的验收要求。
-- **账户级规则范围未支持**：现有 `trade_rule` 是 per-agent；如果用户要求只针对某个账户，需要扩展或明确降级为人工复核。
+- **60 日窗口的数据完整性靠 `task_run` 调度凭据**：`task_run(task_name='pools', status='ok')` 于
+  2026-11-22 才加入代码（迁移 `20261127_taskrun01`），以 append-only 保存
+  `result.pools.fact.{trade_date,written,gaps}`，无保留清理；只有带 `zt` 全量写入凭据且库内行数不少于
+  写入数的交易日可判「完整无命中」。部署前历史日、CLI 手动回填、空池或部分失败日历史证据不足，只能判
+  `unknown`（命中正证据仍 `hit`），不能写成确定无涨停；未连生产库实测缺日分布。
+- **账户级规则范围已按 `account_ids` 绑定支持**：`require_limit_up_within` 必须显式绑定当前账户，解绑期间
+  不生效、同一账户重绑恢复；其它交易规则类型仍 per-agent，不自动扩账户范围。
 - **中文全文检索能力未核实**：PostgreSQL 是否装了中文分词扩展、`pg_trgm` 是否可用，本文没有实测；
   实现前要先确认，不能假设。
 - **`memory/session/` 的 UI 行为未实测**：路径白名单允许、同步会扫描、索引和图谱会包含，这些是代码事实；

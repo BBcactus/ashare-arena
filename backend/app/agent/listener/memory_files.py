@@ -31,6 +31,7 @@ from app.agent.domain.memory_files import (
     MEMORY_ROOT_PATH,
     MEMORY_SERVER_SUFFIX,
     WORKSPACE_SYNC_ROOT_PATHS,
+    is_reserved_memory_path,
     normalize_memory_path,
     sha256_of,
 )
@@ -174,6 +175,10 @@ def scan_local_memory(agent_dir: Path) -> tuple[dict[str, str], list[str]]:
             if rel.endswith(MEMORY_SERVER_SUFFIX) or _has_hidden_segment(rel):
                 continue
             if _validated_memory_path(rel) is None:
+                continue
+            if is_reserved_memory_path(rel):
+                # 保留命名空间由服务端纪律用例维护：本地改动不上传（不能伪造 owner/复活撤销），
+                # 唤醒时服务端版本会覆盖本地镜像，见 sync_from_server。
                 continue
             if full.stat().st_size > MAX_MEMORY_FILE_BYTES:
                 oversized.append(rel)
@@ -354,6 +359,16 @@ async def sync_from_server(
         entry_version = int(entry.get("version") or 0) if isinstance(entry, dict) else 0
         entry_sha = str(entry.get("sha256") or "") if isinstance(entry, dict) else ""
         local = _read_local(agent_dir, path)
+        if is_reserved_memory_path(path):
+            # 保留命名空间以服务端为准：始终同步服务端版本（含 withdrawn 墓碑），
+            # 本地手改/删除既不会上传，也不会被当作撤销。
+            if local != content or entry is None or entry_sha != sha256_of(content) or version != entry_version:
+                _write_atomic(agent_dir / path, content)
+                meta["files"][path] = {"version": version, "sha256": sha256_of(content)}
+                meta["conflicts"].pop(path, None)
+                result.synced.append(path)
+                changed = True
+            continue
         if local is None:
             _write_atomic(agent_dir / path, content)
             meta["files"][path] = {"version": version, "sha256": sha256_of(content)}
@@ -499,8 +514,9 @@ async def _propagate_deletions(
     for path in sorted(meta["files"]):
         if path in present or _validated_memory_path(path) is None:
             continue
-        if is_session_path(path):
-            # 摘要只随服务端下发/收回；本地缺失不代表要删服务端证据。
+        if is_reserved_memory_path(path) or is_session_path(path):
+            # 本地删了保留命名空间/服务端生成的文件：不推服务端删除（否则会抹掉已确认纪律、
+            # 撤回墓碑或会话摘要），meta 保留，下一次唤醒由 sync_from_server 补回/清理权威版本。
             continue
         if (agent_dir / path).exists():
             continue

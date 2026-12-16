@@ -8,6 +8,7 @@ import {
 import { promptListSearch, type AdminPromptListParams } from "@/lib/prompt-audit";
 import type { AccountRules } from "@/lib/account-types";
 import type { TradeRulesPayload } from "@/lib/trade-rule-format";
+import type { DisciplinesPayload } from "@/lib/disciplines";
 import type {
   Contest,
   ContestDuration,
@@ -261,6 +262,14 @@ export function updateAdminAccountRules(
 /** agent 自设交易规则（后台只读）：后台解释「为什么被 agent 自己的纪律拒了」。 */
 export function listAdminAgentRules(agentId: AgentId) {
   return adminRequest<TradeRulesPayload>("GET", `/admin/agents/${agentId}/rules`);
+}
+
+/** 纪律与习惯诊断（后台只读）：作用域、出处、引用规则与最近复核结果。 */
+export function listAdminAgentDisciplines(agentId: AgentId) {
+  return adminRequest<DisciplinesPayload>(
+    "GET",
+    `/admin/agents/${agentId}/disciplines`,
+  );
 }
 
 export function archiveAdminAccount(accountId: AccountId) {

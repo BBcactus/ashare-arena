@@ -48,6 +48,9 @@ class RuleType(StrEnum):
     FORBID_BOARD_BUY = "forbid_board_buy"
     STOP_LOSS = "stop_loss"
     MAX_ORDERS_PER_DAY = "max_orders_per_day"
+    #: 近 N 个已结束交易日至少 min_times 次收盘涨停是买入的必要条件：
+    #: hit 才放行；完整无命中拒绝（不符合必要条件）；资料不足待核实并拒买。
+    REQUIRE_LIMIT_UP_WITHIN = "require_limit_up_within"
 
 
 #: 规则展示名（`rule_catalog` 与拒单原因共用，避免两处各写一份中文）。
@@ -57,6 +60,7 @@ RULE_LABELS: dict[RuleType, str] = {
     RuleType.FORBID_BOARD_BUY: "板块禁买",
     RuleType.STOP_LOSS: "止损线",
     RuleType.MAX_ORDERS_PER_DAY: "日频上限",
+    RuleType.REQUIRE_LIMIT_UP_WITHIN: "近N日收盘涨停必要条件",
 }
 
 #: 规则 → 允许的参数键（未知键直接拒：传错名字静默忽略等于规则没生效）。
@@ -66,7 +70,16 @@ ALLOWED_PARAMS: dict[RuleType, frozenset[str]] = {
     RuleType.FORBID_BOARD_BUY: frozenset({"boards"}),
     RuleType.STOP_LOSS: frozenset({"pct"}),
     RuleType.MAX_ORDERS_PER_DAY: frozenset({"max_orders"}),
+    RuleType.REQUIRE_LIMIT_UP_WITHIN: frozenset({"days", "min_times", "account_ids"}),
 }
+
+#: 近 N 日窗口的上下界（与 analysis 评估器 `MAX_WINDOW_DAYS` 同口径；不在这里 import 别域，
+#: 由测试钉住两边一致）。
+LIMIT_UP_WITHIN_MIN_DAYS = 1
+LIMIT_UP_WITHIN_MAX_DAYS = 250
+LIMIT_UP_WITHIN_DEFAULT_DAYS = 60
+LIMIT_UP_WITHIN_MAX_TIMES = 20
+LIMIT_UP_WITHIN_MAX_ACCOUNTS = 50
 
 
 def _decimal(value: Any, *, field_name: str) -> Decimal:
@@ -127,6 +140,56 @@ def _normalize_boards(value: Any) -> list[str]:
     return [b.value for b in Board if b in chosen]
 
 
+def _bounded_int(
+    value: Any, *, field_name: str, lower: int, upper: int, default: int
+) -> int:
+    """缺省用 default；给了就必须是范围内的整数（bool/小数/字符串都拒）。"""
+    if value is None:
+        return default
+    number = _decimal(value, field_name=field_name)
+    if number != number.to_integral_value() or not (lower <= number <= upper):
+        raise InvalidArgument(
+            f"{field_name} 必须是 {lower}..{upper} 的整数，收到 {value!r}",
+            code=CODE_INVALID_PARAMS,
+        )
+    return int(number)
+
+
+def _normalize_account_ids(value: Any) -> list[str]:
+    """必填账户范围：至少绑定一个当前账户，禁止空范围变成"全部账户"的全局规则。"""
+    if value is None or isinstance(value, (str, bytes, dict)) or not isinstance(value, Iterable):
+        raise InvalidArgument(
+            "account_ids 必须是非空账户 id 数组（明确限定这条规则作用到哪些绑定账户）",
+            code=CODE_INVALID_PARAMS,
+        )
+    raw_items = list(value)
+    if not raw_items:
+        raise InvalidArgument(
+            "account_ids 不能是空数组（必须至少指定一个绑定账户）",
+            code=CODE_INVALID_PARAMS,
+        )
+    chosen: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise InvalidArgument(
+                f"account_ids 元素必须是字符串，收到 {item!r}", code=CODE_INVALID_PARAMS
+            )
+        try:
+            normalized = str(UUID(item.strip()))
+        except ValueError:
+            raise InvalidArgument(
+                f"account_ids 元素不是合法 UUID：{item!r}", code=CODE_INVALID_PARAMS
+            ) from None
+        if normalized not in chosen:
+            chosen.append(normalized)
+    if len(chosen) > LIMIT_UP_WITHIN_MAX_ACCOUNTS:
+        raise InvalidArgument(
+            f"account_ids 最多 {LIMIT_UP_WITHIN_MAX_ACCOUNTS} 个，收到 {len(chosen)} 个",
+            code=CODE_INVALID_PARAMS,
+        )
+    return chosen
+
+
 def parse_rule_params(rule_type: RuleType | str, params: Mapping[str, Any] | None) -> dict[str, Any]:
     """把 `rule_add` 的原始参数归一成可落库的 JSON。
 
@@ -161,6 +224,32 @@ def parse_rule_params(rule_type: RuleType | str, params: Mapping[str, Any] | Non
         return {"boards": _normalize_boards(raw.get("boards"))}
     if kind is RuleType.STOP_LOSS:
         return {"pct": _positive_number(raw.get("pct"), field_name="pct", upper=Decimal(100))}
+    if kind is RuleType.REQUIRE_LIMIT_UP_WITHIN:
+        days = _bounded_int(
+            raw.get("days"),
+            field_name="days",
+            lower=LIMIT_UP_WITHIN_MIN_DAYS,
+            upper=LIMIT_UP_WITHIN_MAX_DAYS,
+            default=LIMIT_UP_WITHIN_DEFAULT_DAYS,
+        )
+        min_times = _bounded_int(
+            raw.get("min_times"),
+            field_name="min_times",
+            lower=1,
+            upper=LIMIT_UP_WITHIN_MAX_TIMES,
+            default=1,
+        )
+        if min_times > days:
+            raise InvalidArgument(
+                f"min_times 不能大于 days（days={days}, min_times={min_times}）；"
+                "窗口内最多只能有 days 个交易日",
+                code=CODE_INVALID_PARAMS,
+            )
+        return {
+            "days": days,
+            "min_times": min_times,
+            "account_ids": _normalize_account_ids(raw.get("account_ids")),
+        }
     # MAX_ORDERS_PER_DAY
     max_orders = _decimal(raw.get("max_orders"), field_name="max_orders")
     if max_orders != max_orders.to_integral_value() or not (1 <= max_orders <= 1000):
@@ -216,6 +305,12 @@ class RuleContext:
     position_value: Decimal = ZERO
     equity: Decimal = ZERO
     orders_today: int = 0
+    #: 本单所属账户；`account_ids` 非空的规则靠它判断作用范围。
+    account_id: UUID | None = None
+    #: 买入前核实的历史涨停事实（由 analysis 评估器在应用层查好后传入，领域层只读值）：
+    #: {status: hit|complete_no_hit|unknown, hit_dates, window_start, window_end,
+    #:  gap, reason, as_of}。缺失或 None 一律按 unknown 处理（待核实不放行）。
+    limit_up_within: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,12 +450,95 @@ def _check_max_orders_per_day(rule: TradeRule, ctx: RuleContext) -> RuleViolatio
     )
 
 
+def _check_require_limit_up_within(
+    rule: TradeRule, ctx: RuleContext
+) -> RuleViolation | None:
+    """近 N 个已结束交易日收盘涨停是买入的**必要条件**（不是禁买）。
+
+    三态口径与选股字段共用同一个评估器：
+    - `hit`：已有完备正证据（至少 min_times 次收盘封板），且命中证据不因别日未知被推翻 → 放行；
+    - `complete_no_hit`：窗口内每个交易日都可判定且无足够收盘封板 → 不符合必要条件，拒买；
+    - `unknown`：上市不足 / 缺数据 / 停牌外未知 / 评估器未装配 → 待核实，不默认放行，拒买。
+
+    只作用于规则明确列出的 `account_ids`（必须非空且由应用层校验为该 agent 的绑定账户）；
+    空范围（历史脏数据）不生效，绝不变成全局规则。已撤销/已禁用的规则由 `evaluate_rule`
+    直接放行，旧记忆文件不能复活它。
+    """
+    scope = {str(item) for item in rule.params.get("account_ids") or ()}
+    if not scope or ctx.account_id is None or str(ctx.account_id) not in scope:
+        return None
+    days = int(rule.params.get("days", LIMIT_UP_WITHIN_DEFAULT_DAYS))
+    min_times = int(rule.params.get("min_times", 1))
+    facts: Mapping[str, Any] = ctx.limit_up_within or {}
+    status = str(facts.get("status") or "unknown")
+    window_start = facts.get("window_start")
+    window_end = facts.get("window_end")
+    hit_dates = [str(day) for day in facts.get("hit_dates") or ()]
+    if status == "hit" and len(hit_dates) >= min_times:
+        return None
+    if status == "complete_no_hit":
+        return RuleViolation(
+            code="rule.require_limit_up_within.not_met",
+            message=(
+                f"近{days}个已结束交易日收盘涨停必要条件未满足：{ctx.code} 在窗口 "
+                f"{window_start}~{window_end} 内没有至少 {min_times} 次收盘封板（完整核实无命中），"
+                "不符合你设定的买入必要条件，不买"
+            ),
+            detail={
+                **_rule_head(rule),
+                "code": ctx.code,
+                "status": "complete_no_hit",
+                "as_of": facts.get("as_of"),
+                "window_start": window_start,
+                "window_end": window_end,
+                "hit_dates": hit_dates,
+                "min_times": min_times,
+                "unknown_days": 0,
+                "suspended_days": facts.get("suspended_days"),
+                "gap": None,
+                "hint": "这只股票近 N 个已结束交易日没有达到要求的收盘涨停；换标的或由有权限的一方明确修改/撤销条件。卖出不受限制",
+            },
+        )
+    if status == "hit":
+        # 评估器回了 hit 却缺少足以证明 min_times 的日期列表：证据不完整，按待核实处理。
+        reason = facts.get("reason") or "命中证据缺少日期明细，无法核实达到最少次数"
+        gap = facts.get("gap") or "rule.hit_evidence_incomplete"
+    else:
+        reason = facts.get("reason") or facts.get("gap") or "未能核实窗口内每个交易日"
+        gap = facts.get("gap") or reason
+    return RuleViolation(
+        code="rule.require_limit_up_within.unverified",
+        message=(
+            f"近{days}个已结束交易日收盘涨停必要条件待核实：{ctx.code} 资料不足（{reason}），"
+            "无法确认窗口内有过至少 "
+            f"{min_times} 次收盘封板；不代表没有涨停，核实前不放行"
+        ),
+        detail={
+            **_rule_head(rule),
+            "code": ctx.code,
+            "status": "unknown",
+            "as_of": facts.get("as_of"),
+            "window_start": window_start,
+            "window_end": window_end,
+            "hit_dates": hit_dates,
+            "min_times": min_times,
+            "gap": gap,
+            "reason": facts.get("reason"),
+            "unknown_days": facts.get("unknown_days"),
+            "suspended_days": facts.get("suspended_days"),
+            "insufficient_history": facts.get("insufficient_history"),
+            "hint": "这是待核实而非认定没有涨停：补齐历史数据后再买，或由有权限的一方明确修改/撤销条件。卖出不受限制",
+        },
+    )
+
+
 _CHECKERS = {
     RuleType.MAX_POSITION_PCT: _check_max_position_pct,
     RuleType.NO_BUY_AFTER_LIMIT_UP: _check_no_buy_after_limit_up,
     RuleType.FORBID_BOARD_BUY: _check_forbid_board_buy,
     RuleType.STOP_LOSS: _check_stop_loss,
     RuleType.MAX_ORDERS_PER_DAY: _check_max_orders_per_day,
+    RuleType.REQUIRE_LIMIT_UP_WITHIN: _check_require_limit_up_within,
 }
 
 
@@ -426,5 +604,22 @@ def rule_catalog() -> list[dict[str, Any]]:
             "params": {"max_orders": "1-1000 的整数，每个交易日最多提交的委托笔数（跨账户）"},
             "example": {"max_orders": 5},
             "semantics": "当日已入队委托数 ≥ 上限时拒新委托；熔断/保护单触发的单不算在内",
+        },
+        {
+            "rule_type": RuleType.REQUIRE_LIMIT_UP_WITHIN.value,
+            "label": RULE_LABELS[RuleType.REQUIRE_LIMIT_UP_WITHIN],
+            "params": {
+                "days": "1-250 的整数，回看的已结束交易日数，默认 60（不含买入当日）",
+                "min_times": "1-20 且不大于 days 的整数，窗口内至少几次收盘封板才满足必要条件，默认 1",
+                "account_ids": "必填、非空的账户 id 数组；只作用这些已绑定账户，空范围拒绝保存",
+            },
+            "example": {"days": 60, "min_times": 1, "account_ids": ["<账户id>"]},
+            "semantics": (
+                "买入的必要条件（正向）：近 N 个已结束交易日至少 min_times 次收盘封板（zt_pool，"
+                "与选股字段 limit_up_seal_60d 同一评估器）才放行；完整核实无命中 → 不符合条件拒买"
+                "（rule.require_limit_up_within.not_met）；资料不足/上市不足/缺数据 → 待核实拒买"
+                "（rule.require_limit_up_within.unverified），不代表没有涨停。"
+                "盘中触板（zb_pool）不算收盘封板；只拦 BUY，卖出/减仓/撤单不受限"
+            ),
         },
     ]

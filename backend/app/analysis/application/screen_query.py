@@ -11,11 +11,17 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, time
 from typing import Any, Protocol
 
+from app.analysis.application.limit_up_history_query import (
+    MAX_CODES,
+    EvaluateLimitUpHistory,
+    LimitUpHistoryPort,
+    LimitUpHistoryRequest,
+)
 from app.analysis.domain.indicators import MATERIALIZED_TYPES
 from app.analysis.domain.screen_dsl import (
     Condition,
@@ -33,12 +39,14 @@ from app.analysis.domain.screen_fields import (
     FIELD_SPECS,
     IDENTITY_FIELDS,
     LHB_FIELD_NAMES,
+    LIMIT_UP_HISTORY_FIELD_NAME,
+    LIMIT_UP_HISTORY_WINDOW_DAYS,
     WINDOW_FIELD_NAMES,
     FieldSpec,
 )
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
-from app.shared.kernel.time import KLINE_READY, snapshot_as_of
+from app.shared.kernel.time import KLINE_READY, now_cn, snapshot_as_of
 
 EVIDENCE = (
     "选股引擎 analysis/screen：kline_daily（不复权）+ stock_flow + fact_valuation + "
@@ -50,6 +58,29 @@ EVIDENCE = (
     "空值不命中、排序空值恒最后"
 )
 NEAR_MISS_LIMIT = 20
+
+
+@dataclass(frozen=True, slots=True)
+class LimitUpConstraint:
+    """账户级「近 N 个已结束交易日收盘涨停」必要条件（由交易域已启用规则解析传入）。
+
+    `ScreenQuery` 只做纯判断：它不知道规则存哪、谁授权的；作用范围、owner 归属与
+    撤销/解绑的判定在调用方（交易规则用例）完成，这里只按传入的约束过滤。
+    """
+
+    rule_id: int | None
+    days: int
+    min_times: int = 1
+    account_id: str | None = None
+    agent_id: str | None = None
+    source: str | None = None
+    note: str = ""
+
+    def condition_text(self) -> str:
+        return (
+            f"近{self.days}个已结束交易日至少{self.min_times}次收盘涨停"
+            "（账户买入必要条件）"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,13 +148,42 @@ class _Run:
     universe: ScreenUniverse
     matched: list[tuple[Values, list[_Leaf]]] = field(default_factory=list)
     leaf_results: dict[str, list[_Leaf]] = field(default_factory=dict)
+    #: 用到 `limit_up_seal_60d` 时：本次批量评估的窗口与计数（事实证据，不含逐票正文）。
+    limit_up_history_meta: dict[str, Any] | None = None
+    #: 账户级必要条件（为空时选股行为与旧版完全一致）。
+    constraints: tuple[LimitUpConstraint, ...] = ()
+    #: 每条约束的评估摘要与排除诊断（排序分页前的过滤结果）。
+    account_constraints_meta: dict[str, Any] | None = None
+    constraint_excluded: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ScreenQuery:
     """结构化选股用例。构造注入读适配器，执行只做计算与投影。"""
 
-    def __init__(self, market: ScreenMarketPort) -> None:
+    def __init__(
+        self,
+        market: ScreenMarketPort,
+        *,
+        limit_up_history: LimitUpHistoryPort | None = None,
+        now: Any = None,
+        constraints: Sequence[LimitUpConstraint] = (),
+    ) -> None:
         self._market = market
+        #: 近 60 日收盘涨停的只读事实端口；只有查询用到该字段或存在账户约束时才批量读。
+        self._limit_up_history = limit_up_history
+        self._now = now or now_cn
+        self._constraints = tuple(constraints)
+        for item in self._constraints:
+            if (
+                not (1 <= item.days <= 250)
+                or not (1 <= item.min_times <= 20)
+                or item.min_times > item.days
+            ):
+                raise InvalidArgument(
+                    "账户条件参数非法：要求 1<=days<=250 且 1<=min_times<=20 且 min_times<=days",
+                    code="screen.invalid_constraint",
+                    detail={"rule_id": item.rule_id, "days": item.days, "min_times": item.min_times},
+                )
 
     # -- 公共入口 -----------------------------------------------------------
     async def execute(self, payload: Any) -> ToolResult:
@@ -141,6 +201,10 @@ class ScreenQuery:
             "empty_reason": _empty_reason(run),
             "conditions": [condition.text for condition in parsed.conditions],
         }
+        if run.limit_up_history_meta is not None:
+            fact["limit_up_history"] = run.limit_up_history_meta
+        if run.account_constraints_meta is not None:
+            fact["account_constraints"] = run.account_constraints_meta
         if parsed.group_by:
             fact["groups"] = _groups(run)
         return ok(
@@ -166,6 +230,19 @@ class ScreenQuery:
                     "missing": absent,
                 }
             )
+        for summary in (run.account_constraints_meta or {}).get("constraints") or []:
+            per_condition.append(
+                {
+                    "index": None,
+                    "kind": "account_constraint",
+                    "rule_id": summary.get("rule_id"),
+                    "text": summary.get("text"),
+                    "field": LIMIT_UP_HISTORY_FIELD_NAME,
+                    "passed": summary.get("hit", 0),
+                    "missing": summary.get("unknown", 0),
+                    "not_met": summary.get("complete_no_hit", 0),
+                }
+            )
         fact: dict[str, Any] = {
             "trade_date": run.universe.trade_date,
             "is_exact_date": run.universe.is_exact_date,
@@ -178,6 +255,11 @@ class ScreenQuery:
             "near_miss": _near_miss(run),
             "suggested_relaxations": _relaxations(per_condition, len(run.universe.rows)),
         }
+        if run.limit_up_history_meta is not None:
+            fact["limit_up_history"] = run.limit_up_history_meta
+        if run.account_constraints_meta is not None:
+            fact["account_constraints"] = run.account_constraints_meta
+            fact["excluded_by_account_constraints"] = run.constraint_excluded[:NEAR_MISS_LIMIT]
         return ok(
             fact,
             evidence=EVIDENCE,
@@ -199,8 +281,10 @@ class ScreenQuery:
             raise _no_data(resolved)
         _ensure_fields_available(parsed, universe)
         _ensure_indicators_ready(parsed, universe)
-
-        run = _Run(parsed=parsed, universe=universe)
+        run = _Run(parsed=parsed, universe=universe, constraints=self._constraints)
+        field_needed = LIMIT_UP_HISTORY_FIELD_NAME in _query_fields(parsed)
+        if field_needed or run.constraints:
+            await self._fill_limit_up_history(parsed, universe, run, field_needed=field_needed)
         for row in universe.rows:
             leaves = [
                 _Leaf(condition=condition, result=match_condition(condition, row))
@@ -208,9 +292,126 @@ class ScreenQuery:
             ]
             for leaf in leaves:
                 run.leaf_results.setdefault(leaf.condition.field, []).append(leaf)
-            if evaluate(parsed.where, row) is True:
-                run.matched.append((row, leaves))
+            if evaluate(parsed.where, row) is not True:
+                continue
+            if run.constraints:
+                failed = _constraint_failures(row, run.constraints)
+                if failed:
+                    for evidence in failed:
+                        run.constraint_excluded.append(
+                            {
+                                "code": row.get("code"),
+                                "name": row.get("name"),
+                                **evidence,
+                            }
+                        )
+                    continue
+            run.matched.append((row, leaves))
+        if run.account_constraints_meta is not None:
+            run.account_constraints_meta["excluded_count"] = len(
+                {str(item.get("code")) for item in run.constraint_excluded}
+            )
         return run
+
+    async def _fill_limit_up_history(
+        self,
+        parsed: ParsedQuery,
+        universe: ScreenUniverse,
+        run: _Run,
+        *,
+        field_needed: bool = True,
+    ) -> None:
+        """分批评估全 universe 的历史收盘涨停事实（每批 <= MAX_CODES，绝不逐票查库）。
+
+        `limit_up_seal_60d` 字段与账户级必要条件共用 `EvaluateLimitUpHistory`（同一
+        as_of / 交易日历窗口 / zt_pool 封板口径），因此筛选、解释与买入前复核逐票一致。
+        未知不写 0：行值是 `unknown`，证据写进 items[].limit_up_history / account_constraints。
+        分批只影响读取批次，不影响全市场匹配后再排序分页的结果。
+        """
+        if self._limit_up_history is None:
+            raise InvalidArgument(
+                f"字段 {LIMIT_UP_HISTORY_FIELD_NAME} 需要历史涨停事实端口（limit_up_history）",
+                code="screen.field_unavailable",
+                detail={"field": LIMIT_UP_HISTORY_FIELD_NAME, "table": "zt_pool"},
+            )
+        port = self._limit_up_history
+        codes = [str(row.get("code")) for row in universe.rows if row.get("code")]
+        # 同一 (days, min_times) 只查一次库：字段评估与账户条件、以及参数相同的多条规则共用结果。
+        cache: dict[tuple[int, int], dict[str, Any]] = {}
+
+        async def evaluated_for(days: int, min_times: int) -> dict[str, Any]:
+            key = (days, min_times)
+            if key not in cache:
+                cache[key] = await _evaluate_batched(
+                    port,
+                    now=self._now,
+                    codes=codes,
+                    as_of=universe.trade_date,
+                    days=days,
+                    min_times=min_times,
+                )
+            return cache[key]
+
+        if field_needed:
+            evaluated = await evaluated_for(LIMIT_UP_HISTORY_WINDOW_DAYS, 1)
+            by_code = evaluated["by_code"]
+            for row in universe.rows:
+                item = by_code.get(str(row.get("code")))
+                if item is None:
+                    row[LIMIT_UP_HISTORY_FIELD_NAME] = None
+                    row["_limit_up_history"] = None
+                    continue
+                row[LIMIT_UP_HISTORY_FIELD_NAME] = item.get("status")
+                row["_limit_up_history"] = _item_evidence(item)
+            run.limit_up_history_meta = {
+                "field": LIMIT_UP_HISTORY_FIELD_NAME,
+                "as_of": evaluated["as_of"],
+                "window": evaluated["window"],
+                "counts": evaluated["counts"],
+                "gap": evaluated["gap"],
+                "evidence": evaluated["evidence"],
+                "scanned": len(codes),
+                "batches": evaluated["batches"],
+            }
+        if not run.constraints:
+            return
+        summaries: list[dict[str, Any]] = []
+        for constraint in run.constraints:
+            evaluated = await evaluated_for(constraint.days, constraint.min_times)
+            by_code = evaluated["by_code"]
+            counts = {"hit": 0, "complete_no_hit": 0, "unknown": 0}
+            for row in universe.rows:
+                item = by_code.get(str(row.get("code")))
+                evidence = _constraint_evidence(constraint, item)
+                row.setdefault("_account_limit_up", []).append(evidence)
+                if evidence["status"] in counts:
+                    counts[evidence["status"]] += 1
+            summaries.append(
+                {
+                    "rule_id": constraint.rule_id,
+                    "kind": "account_constraint",
+                    "text": constraint.condition_text(),
+                    "days": constraint.days,
+                    "min_times": constraint.min_times,
+                    "account_id": constraint.account_id,
+                    "agent_id": constraint.agent_id,
+                    "source": constraint.source,
+                    "note": constraint.note,
+                    "as_of": evaluated["as_of"],
+                    "window": evaluated["window"],
+                    "gap": evaluated["gap"],
+                    "scanned": len(codes),
+                    "batches": evaluated["batches"],
+                    **counts,
+                }
+            )
+        run.account_constraints_meta = {
+            "applied": len(run.constraints),
+            "constraints": summaries,
+            "excluded_count": len(
+                {str(item.get("code")) for item in run.constraint_excluded}
+            ),
+        }
 
     def _items(self, run: _Run) -> list[dict[str, Any]]:
         parsed = run.parsed
@@ -249,6 +450,16 @@ class ScreenQuery:
             ):
                 missing.append("lhb.not_collected")
             item["missing"] = missing
+            if LIMIT_UP_HISTORY_FIELD_NAME in _query_fields(parsed):
+                evidence = row.get("_limit_up_history")
+                if evidence is not None:
+                    item["limit_up_history"] = evidence
+                    if evidence.get("status") == "unknown":
+                        marker = f"{LIMIT_UP_HISTORY_FIELD_NAME}.unknown"
+                        if marker not in missing:
+                            missing.append(marker)
+            if run.constraints:
+                item["account_constraints"] = list(row.get("_account_limit_up") or ())
             if run.universe.sector_membership_fallback and _needs_sector(parsed):
                 marker = "sector.membership_as_of_today"
                 if marker not in missing:
@@ -317,6 +528,161 @@ def fields_catalog(*, category: str | None, phase: str | None) -> ToolResult:
     return ok(fact, evidence="字段目录 analysis/domain/screen_fields.py（唯一事实来源）")
 
 
+async def _evaluate_batched(
+    port: LimitUpHistoryPort,
+    *,
+    now: Any,
+    codes: Sequence[str],
+    as_of: date,
+    days: int,
+    min_times: int,
+) -> dict[str, Any]:
+    """按 `MAX_CODES` 分批读取并合并三态结果（每批一条多条 SQL，不逐票查库）。"""
+    by_code: dict[str, dict[str, Any]] = {}
+    counts = {"hit": 0, "complete_no_hit": 0, "unknown": 0}
+    first_fact: dict[str, Any] | None = None
+    evidence: Any = None
+    batches = 0
+    gaps: list[str | None] = []
+    for start in range(0, len(codes), MAX_CODES):
+        chunk = tuple(codes[start : start + MAX_CODES])
+        batches += 1
+        result = await EvaluateLimitUpHistory(port, now=now).execute(
+            LimitUpHistoryRequest(
+                codes=chunk,
+                as_of=as_of,
+                window_days=days,
+                min_times=min_times,
+            )
+        )
+        fact = result.fact or {}
+        if first_fact is None:
+            first_fact = fact
+            evidence = result.evidence
+        for item in fact.get("items") or []:
+            code = str(item.get("code"))
+            by_code[code] = item
+            status = str(item.get("status") or "unknown")
+            if status in counts:
+                counts[status] += 1
+        gaps.append(result.gap)
+    if not codes:
+        # 空 universe 不触库。
+        first_fact = {"as_of": as_of.isoformat(), "window": None, "counts": dict(counts)}
+    total = sum(counts.values())
+    if total == 0:
+        gap = None
+    elif counts["unknown"] == total:
+        gap = gaps[0] if gaps and all(g == gaps[0] for g in gaps) else "全部标的窗口资料不足，无法核实"
+    elif counts["unknown"] > 0:
+        gap = f"{counts['unknown']}/{total} 个标的窗口资料不足，无法核实"
+    else:
+        gap = None
+    return {
+        "by_code": by_code,
+        "counts": counts,
+        "window": (first_fact or {}).get("window"),
+        "as_of": (first_fact or {}).get("as_of") or as_of.isoformat(),
+        "gap": gap,
+        "evidence": evidence,
+        "batches": batches,
+    }
+
+
+def _item_evidence(item: Mapping[str, Any]) -> dict[str, Any]:
+    window = item.get("window") or {}
+    return {
+        "status": item.get("status"),
+        "as_of": item.get("as_of"),
+        "window_start": window.get("start"),
+        "window_end": window.get("end"),
+        "window_days": window.get("days"),
+        "mode": item.get("mode"),
+        "min_times": item.get("min_times"),
+        "hit_dates": list(item.get("hit_dates") or ()),
+        "suspended_days": list(item.get("suspended_days") or ()),
+        "unknown_days": list(item.get("unknown_days") or ()),
+        "listed_date": item.get("listed_date"),
+        "insufficient_history": item.get("insufficient_history"),
+        "reason": item.get("reason"),
+        "gap": item.get("gap"),
+        "source": "zt_pool",
+    }
+
+
+def _constraint_evidence(
+    constraint: LimitUpConstraint, item: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    base = {
+        "rule_id": constraint.rule_id,
+        "kind": "account_constraint",
+        "days": constraint.days,
+        "min_times": constraint.min_times,
+        "account_id": constraint.account_id,
+        "agent_id": constraint.agent_id,
+        "source": constraint.source,
+    }
+    if item is None:
+        return {
+            **base,
+            "status": "unknown",
+            "passed": False,
+            "reason": "评估器未返回该标的的历史涨停事实",
+            "gap": "screen.no_fact",
+            "as_of": None,
+            "window_start": None,
+            "window_end": None,
+            "hit_dates": [],
+            "unknown_days": None,
+            "suspended_days": None,
+        }
+    evidence = _item_evidence(item)
+    status = str(evidence.get("status") or "unknown")
+    return {
+        **base,
+        **evidence,
+        "status": status,
+        "passed": status == "hit",
+    }
+
+
+def _constraint_failures(
+    row: Values, constraints: Sequence[LimitUpConstraint]
+) -> list[dict[str, Any]]:
+    """未通过账户必要条件的证据：hit 才通过；complete_no_hit 与 unknown 都排除但原因不同。"""
+    evidence_by_rule = {
+        item.get("rule_id"): item for item in (row.get("_account_limit_up") or ())
+    }
+    failures: list[dict[str, Any]] = []
+    for constraint in constraints:
+        evidence = evidence_by_rule.get(constraint.rule_id) or _constraint_evidence(constraint, None)
+        if evidence.get("status") == "hit":
+            continue
+        status = evidence.get("status") or "unknown"
+        failures.append(
+            {
+                "rule_id": constraint.rule_id,
+                "kind": "account_constraint",
+                "status": status,
+                "failure_reason": "not_met" if status == "complete_no_hit" else "unverified",
+                "text": constraint.condition_text(),
+                "days": constraint.days,
+                "min_times": constraint.min_times,
+                "as_of": evidence.get("as_of"),
+                "window_start": evidence.get("window_start"),
+                "window_end": evidence.get("window_end"),
+                "hit_dates": evidence.get("hit_dates") or [],
+                "unknown_days": evidence.get("unknown_days"),
+                "suspended_days": evidence.get("suspended_days"),
+                "listed_date": evidence.get("listed_date"),
+                "insufficient_history": evidence.get("insufficient_history"),
+                "gap": evidence.get("gap"),
+                "reason": evidence.get("reason"),
+            }
+        )
+    return failures
+
+
 def _display_fields(parsed: ParsedQuery) -> tuple[str, ...]:
     fields: list[str] = list(IDENTITY_FIELDS)
     for name in (*DEFAULT_DISPLAY, *parsed.include):
@@ -341,6 +707,8 @@ def _empty_reason(run: _Run) -> str | None:
         return "universe.empty"
     if run.matched:
         return None
+    if run.constraint_excluded:
+        return "account_constraint.excluded"
     leaves = [leaf for group in run.leaf_results.values() for leaf in group]
     if leaves and all(leaf.result is None for leaf in leaves):
         return "data.not_ready"
@@ -528,6 +896,7 @@ def _out(value: Any) -> Any:
 
 __all__ = [
     "EVIDENCE",
+    "LimitUpConstraint",
     "ScreenMarketPort",
     "ScreenQuery",
     "ScreenUniverse",

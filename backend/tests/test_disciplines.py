@@ -1,0 +1,450 @@
+"""纪律与习惯：纯领域模型、场景直取、复盘→确认→撤销闭环与跨 agent 隔离。"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import date, datetime
+from uuid import UUID
+
+import pytest
+
+from app.agent.application.disciplines import (
+    CreateDiscipline,
+    ListDisciplines,
+    PrepareSceneMemory,
+    ProposeDiscipline,
+    UpdateDiscipline,
+)
+from app.agent.domain.discipline import (
+    CHECK_LIMIT_UP_SEAL_WITHIN,
+    KIND_ACTIVE_CONSTRAINT,
+    KIND_CHECK_HABIT,
+    KIND_CORE_REMINDER,
+    KIND_REVIEW_SUGGESTION,
+    STATUS_ACTIVE,
+    STATUS_WITHDRAWN,
+    build_discipline,
+    effective_disciplines,
+    load_discipline_items,
+    parse_discipline_file,
+    render_discipline_file,
+)
+from app.agent.domain.memory_files import MemoryFile, sha256_of
+from app.analysis.application.limit_up_history_query import (
+    LimitUpHistoryFacts,
+    trading_days_before,
+)
+from app.analysis.domain.limit_up_history import (
+    STATUS_COMPLETE_NO_HIT,
+    STATUS_HIT,
+    STATUS_UNKNOWN,
+    DayFact,
+)
+from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.time import CN_TZ
+
+AGENT_A = UUID("00000000-0000-0000-0000-00000000000a")
+AGENT_B = UUID("00000000-0000-0000-0000-00000000000b")
+AS_OF = date(2026, 11, 24)
+NOW = datetime(2026, 11, 24, 16, 0, tzinfo=CN_TZ)
+DATES = trading_days_before(AS_OF, 60)
+LISTED_OLD = date(2020, 1, 2)
+
+
+class MemRepo:
+    """内存版记忆文件仓储：只实现纪律/习惯与记忆文件用例用到的端口方法。"""
+
+    def __init__(self) -> None:
+        self.rows: dict[tuple[UUID, str], MemoryFile] = {}
+        self.commits = 0
+
+    async def list_memory_files(self, agent_id: UUID) -> list[MemoryFile]:
+        return sorted(
+            (f for (aid, _), f in self.rows.items() if aid == agent_id),
+            key=lambda f: f.path,
+        )
+
+    async def get_memory_file(self, agent_id: UUID, path: str) -> MemoryFile | None:
+        return self.rows.get((agent_id, path))
+
+    async def memory_files_size(
+        self, agent_id: UUID, *, exclude_path: str | None = None
+    ) -> int:
+        return sum(
+            f.size
+            for (aid, path), f in self.rows.items()
+            if aid == agent_id and path != exclude_path
+        )
+
+    async def write_memory_file(
+        self,
+        *,
+        agent_id: UUID,
+        path: str,
+        content: str,
+        sha256: str,
+        size: int,
+        base_version: int,
+    ) -> tuple[MemoryFile | None, str]:
+        current = self.rows.get((agent_id, path))
+        if current is None:
+            if base_version != 0:
+                return None, "conflict"
+            file = MemoryFile(
+                agent_id=agent_id,
+                path=path,
+                content=content,
+                sha256=sha256,
+                version=1,
+                size=size,
+                updated_at=NOW,
+            )
+            self.rows[(agent_id, path)] = file
+            return file, "created"
+        if base_version != current.version:
+            return current, "conflict"
+        if current.content == content:
+            return current, "unchanged"
+        file = replace(
+            current,
+            content=content,
+            sha256=sha256_of(content),
+            version=current.version + 1,
+            size=size,
+            updated_at=NOW,
+        )
+        self.rows[(agent_id, path)] = file
+        return file, "updated"
+
+    async def delete_memory_file(self, agent_id: UUID, path: str) -> bool:
+        return self.rows.pop((agent_id, path), None) is not None
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+class FakeMarket:
+    def __init__(
+        self, facts: dict[str, dict[date, DayFact]] | None = None
+    ) -> None:
+        self.facts = facts or {}
+        self.calls: list[tuple[tuple[str, ...], tuple[date, ...]]] = []
+
+    async def load(
+        self, codes: tuple[str, ...], dates: tuple[date, ...]
+    ) -> LimitUpHistoryFacts:
+        self.calls.append((tuple(codes), tuple(dates)))
+        allowed = set(dates)
+        facts = {
+            code: {d: f for d, f in rows.items() if d in allowed}
+            for code, rows in self.facts.items()
+        }
+        return LimitUpHistoryFacts(
+            facts=facts, listed_dates={code: LISTED_OLD for code in codes}
+        )
+
+
+def _bars(dates: tuple[date, ...]) -> dict[date, DayFact]:
+    return {d: DayFact(trade_date=d, has_bar=True) for d in dates}
+
+
+def _proposal(**overrides) -> dict:
+    base = {
+        "id": "d-limit-up-lesson",
+        "kind": KIND_CHECK_HABIT,
+        "title": "近60日收盘涨停过不追",
+        "scenes": ["screen", "buy"],
+        "reason": "复盘发现追高后回落",
+        "counterexample": "放量突破首板可例外，需用户确认",
+        "evidence": ["2026-11-20 600000 收盘涨停次日回落"],
+        "check": CHECK_LIMIT_UP_SEAL_WITHIN,
+        "check_params": {"days": 60, "min_times": 1},
+        "source_ref": "outputs/daily_review/2026-11-20.md",
+    }
+    base.update(overrides)
+    return base
+
+
+# ---------------------------------------------------------------- 纯领域
+
+
+def test_render_parse_roundtrip_and_effective_scene() -> None:
+    item = build_discipline(
+        item_id="d-root",
+        kind=KIND_CORE_REMINDER,
+        title="不追连续加速",
+        source="owner",
+        scenes=["buy"],
+        reason="回撤大",
+        counterexample="缩量换手健康时例外",
+        confirmed_by="alice",
+        updated_at="2026-11-24T16:00:00+08:00",
+    )
+    content = render_discipline_file(item)
+    assert "## 结论" in content and "## 来源" in content and "## 反例" in content
+    assert "## 修订记录" in content and "```arena-discipline" in content
+    parsed = parse_discipline_file(content)
+    assert parsed is not None and parsed.id == item.id and parsed.title == item.title
+    assert parsed.reason == item.reason and parsed.counterexample == item.counterexample
+    files = [{"path": f"memory/disciplines/{item.id}.md", "content": content}]
+    assert [it.id for it in effective_disciplines(load_discipline_items(files), scene="buy", today=AS_OF)] == ["d-root"]
+    assert effective_disciplines(load_discipline_items(files), scene="review", today=AS_OF) == []
+
+
+def test_non_canonical_path_or_content_does_not_revive() -> None:
+    item = build_discipline(
+        item_id="d-a",
+        kind=KIND_REVIEW_SUGGESTION,
+        title="x",
+        source="review",
+        scenes=["review"],
+    )
+    content = render_discipline_file(item)
+    # 普通主题笔记里复制一份正文，不是规范目录/路径 → 不参与生效判断
+    files = [
+        {"path": "memory/notes/d-a.md", "content": content},
+        {"path": "memory/disciplines/other.md", "content": content},
+        {"path": "memory/disciplines/d-a.md", "content": "纯人读笔记，无机器块"},
+    ]
+    assert load_discipline_items(files) == []
+
+
+def test_review_cannot_create_constraint_or_rule_reference() -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        build_discipline(
+            item_id="d-x",
+            kind=KIND_ACTIVE_CONSTRAINT,
+            title="禁买",
+            source="review",
+            scenes=["buy"],
+            rule_id="12",
+        )
+    assert exc.value.code == "discipline.review_cannot_constrain"
+    with pytest.raises(InvalidArgument) as exc2:
+        build_discipline(
+            item_id="d-y",
+            kind=KIND_CORE_REMINDER,
+            title="禁买",
+            source="review",
+            scenes=["buy"],
+        )
+    assert exc2.value.code == "discipline.review_cannot_constrain"
+
+
+def test_constraint_requires_rule_and_only_constraint_can_reference() -> None:
+    with pytest.raises(InvalidArgument):
+        build_discipline(
+            item_id="d-c",
+            kind=KIND_ACTIVE_CONSTRAINT,
+            title="x",
+            source="owner",
+            scenes=["buy"],
+            confirmed_by="alice",
+        )
+    with pytest.raises(InvalidArgument):
+        build_discipline(
+            item_id="d-c2",
+            kind=KIND_CORE_REMINDER,
+            title="x",
+            source="owner",
+            scenes=["buy"],
+            rule_id="1",
+            confirmed_by="alice",
+        )
+
+
+def test_check_params_are_strict_and_only_on_habit_or_suggestion() -> None:
+    with pytest.raises(InvalidArgument):
+        build_discipline(
+            item_id="d-h",
+            kind=KIND_CHECK_HABIT,
+            title="x",
+            source="owner",
+            scenes=["buy"],
+            check=CHECK_LIMIT_UP_SEAL_WITHIN,
+            check_params={"days": 0},
+            confirmed_by="owner",
+        )
+    with pytest.raises(InvalidArgument):
+        build_discipline(
+            item_id="d-h2",
+            kind=KIND_CHECK_HABIT,
+            title="x",
+            source="owner",
+            scenes=["buy"],
+            check=CHECK_LIMIT_UP_SEAL_WITHIN,
+            check_params={"days": 60, "mode": "touch"},
+            confirmed_by="owner",
+        )
+    with pytest.raises(InvalidArgument):
+        build_discipline(
+            item_id="d-r",
+            kind=KIND_CORE_REMINDER,
+            title="x",
+            source="owner",
+            scenes=["buy"],
+            check=CHECK_LIMIT_UP_SEAL_WITHIN,
+            confirmed_by="owner",
+        )
+
+
+def test_withdrawn_or_expired_or_superseded_is_not_effective() -> None:
+    base = {
+        "kind": KIND_CORE_REMINDER,
+        "title": "x",
+        "source": "owner",
+        "scenes": ["buy"],
+        "confirmed_by": "owner",
+    }
+    a = build_discipline(item_id="d-a", **base)
+    b = build_discipline(item_id="d-b", supersedes=["d-a"], **base)
+    expired = build_discipline(
+        item_id="d-e", expires_on=date(2026, 11, 23), **base
+    )
+    withdrawn = replace(a, id="d-w", status=STATUS_WITHDRAWN)
+    items = [a, b, expired, withdrawn]
+    assert [it.id for it in effective_disciplines(items, scene="buy", today=AS_OF)] == ["d-b"]
+
+
+# ---------------------------------------------------------------- 应用闭环
+
+
+async def test_review_propose_scene_and_owner_confirm_flow() -> None:
+    repo = MemRepo()
+    market = FakeMarket(
+        facts={
+            "600000": {**(_bars(DATES)), DATES[0]: DayFact(trade_date=DATES[0], sealed=True)},
+            "600001": _bars(DATES),
+            "600002": {**(_bars(DATES)), DATES[-1]: DayFact(trade_date=DATES[-1], missing=True)},
+        }
+    )
+    proposed = await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    assert proposed["kind"] == KIND_CHECK_HABIT
+    assert proposed["source"] == "review" and proposed["confirmed_by"] is None
+    assert proposed["note"]
+
+    # 复盘建议在 review 场景可见，但还没有 owner 确认
+    scene = await PrepareSceneMemory(repo, limit_up_history=market, now=lambda: NOW).execute(
+        AGENT_A, scene="screen", codes=["600000", "600001"], as_of=AS_OF
+    )
+    assert [it["id"] for it in scene["grouped"]["check_habits"]] == ["d-limit-up-lesson"]
+    assert scene["grouped"]["active_constraints"] == []
+    checks = scene["checks"]
+    assert len(checks) == 1
+    statuses = {r["code"]: r["status"] for r in checks[0]["results"]}
+    assert statuses == {"600000": STATUS_HIT, "600001": STATUS_COMPLETE_NO_HIT}
+    # 一次批量
+    assert len(market.calls) == 1 and market.calls[0][0] == ("600000", "600001")
+
+    # owner 确认（保持检查习惯）→ 记录来源仍可追溯，confirmed_by 落人
+    confirmed = await UpdateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, "d-limit-up-lesson", {"status": STATUS_ACTIVE}, actor="alice"
+    )
+    assert confirmed["confirmed_by"] == "alice"
+    assert confirmed["version"] == 2
+
+    # 新场景（buy）直接看到，unknown 保留 gap 与原因
+    buy_scene = await PrepareSceneMemory(
+        repo, limit_up_history=market, now=lambda: NOW
+    ).execute(AGENT_A, scene="buy", codes=["600002"], as_of=AS_OF)
+    res = buy_scene["checks"][0]["results"][0]
+    assert res["status"] == STATUS_UNKNOWN and res["gap"]
+
+    # 撤销 → 更高版本 tombstone，场景不再返回
+    withdrawn = await UpdateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, "d-limit-up-lesson", {"status": STATUS_WITHDRAWN}, actor="alice"
+    )
+    assert withdrawn["status"] == STATUS_WITHDRAWN and withdrawn["version"] == 3
+    after = await PrepareSceneMemory(repo, limit_up_history=market, now=lambda: NOW).execute(
+        AGENT_A, scene="buy", codes=["600000"], as_of=AS_OF
+    )
+    assert after["items"] == [] and after["checks"] == []
+    # 旧笔记/旧版本文件即便还在别处，也不复活：解析只认规范路径下最高版本
+    files = [{"path": "memory/disciplines/d-limit-up-lesson.md", "content": f.content} for f in await repo.list_memory_files(AGENT_A)]
+    assert all(it.status == STATUS_WITHDRAWN for it in load_discipline_items(files))
+    # 复盘不能复活已撤销记录
+    with pytest.raises(Forbidden) as exc:
+        await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    assert exc.value.code == "discipline.withdrawn_locked"
+    listed = await ListDisciplines(repo).execute(AGENT_A, today=AS_OF)
+    assert listed["count"] == 1 and listed["active_count"] == 0
+    assert listed["items"][0]["effective"] is False
+
+
+async def test_propose_rejects_owner_records_and_constraints() -> None:
+    repo = MemRepo()
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-owner-reminder",
+            "kind": KIND_CORE_REMINDER,
+            "title": "别满仓",
+            "scenes": ["buy"],
+        },
+        actor="alice",
+    )
+    with pytest.raises(Forbidden) as exc:
+        await ProposeDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A, _proposal(id="d-owner-reminder")
+        )
+    assert exc.value.code == "discipline.owner_only"
+    with pytest.raises(InvalidArgument) as exc2:
+        await ProposeDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A, _proposal(kind=KIND_ACTIVE_CONSTRAINT, rule_id="1")
+        )
+    assert exc2.value.code == "discipline.review_cannot_constrain"
+
+
+async def test_owner_confirms_suggestion_into_constraint_with_rule_check() -> None:
+    repo = MemRepo()
+    await ProposeDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, _proposal(kind=KIND_REVIEW_SUGGESTION, check=None, check_params={})
+    )
+    checked: list[str] = []
+
+    def rule_check(rule_id: str) -> None:
+        checked.append(rule_id)
+        if rule_id != "42":
+            raise InvalidArgument("bad rule", code="discipline.bad_rule_ref")
+
+    promoted = await UpdateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-limit-up-lesson",
+        {"kind": KIND_ACTIVE_CONSTRAINT, "rule_id": "42"},
+        actor="alice",
+        rule_id_check=rule_check,
+    )
+    assert promoted["kind"] == KIND_ACTIVE_CONSTRAINT
+    assert promoted["rule_id"] == "42" and checked == ["42"]
+    assert promoted["confirmed_by"] == "alice"
+    # agent 提议路径仍不能覆盖已确认升级的 owner 记录
+    with pytest.raises(Forbidden):
+        await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+
+
+async def test_cross_agent_isolation_and_not_found() -> None:
+    repo = MemRepo()
+    await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    scene_b = await PrepareSceneMemory(repo, limit_up_history=None, now=lambda: NOW).execute(
+        AGENT_B, scene="screen", codes=["600000"], as_of=AS_OF
+    )
+    assert scene_b["items"] == [] and scene_b["checks"] == []
+    with pytest.raises(NotFound):
+        await UpdateDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_B, "d-limit-up-lesson", {"status": STATUS_WITHDRAWN}, actor="bob"
+        )
+
+
+async def test_scene_without_port_or_codes_reports_gap_not_blocking() -> None:
+    repo = MemRepo()
+    await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    no_codes = await PrepareSceneMemory(repo, limit_up_history=FakeMarket(), now=lambda: NOW).execute(
+        AGENT_A, scene="screen", as_of=AS_OF
+    )
+    assert no_codes["checks"][0]["gap"] == "codes.empty"
+    no_port = await PrepareSceneMemory(repo, limit_up_history=None, now=lambda: NOW).execute(
+        AGENT_A, scene="buy", codes=["600000"], as_of=AS_OF
+    )
+    check = no_port["checks"][0]
+    assert check["gap"] == "memory.check_unavailable"
+    assert check["results"][0]["status"] == STATUS_UNKNOWN

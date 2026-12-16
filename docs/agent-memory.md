@@ -2,7 +2,7 @@
 title: 记忆
 aliases: [agent-memory, 记忆分层, 记忆丢失边界, 记忆文件, 记忆快照]
 status: implemented
-updated: 2026-12-11
+updated: 2026-12-17
 tags: [domain/agent, doc/design]
 code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_files.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_files.py, backend/app/agent/application/housekeeping.py, backend/app/agent/infrastructure/models.py, backend/app/agent/api/routes.py, frontend/src/components/agents]
 ---
@@ -128,21 +128,25 @@ related: [[risk-rules]], [[position-management]]
 - 谁读：`agenda_list`（默认不含 `done`/`dropped`）、前端「记忆」tab 的「惦记着的事」；**唤醒 prompt 不读议程**，到点靠事件本身。
 - 失效：到点不会自动消失，必须 `agenda_done` 收口；`result_note_id` **可以为空**——没留下结论 note 也能收尾，或先收尾再补笔记（补了也不会回填到这条议程）。`dropped` 目前只在 REST `/agenda/{id}/close` 暴露，MCP 面只有 `agenda_done`。
 
-### 会话摘要与水位 —— “切过会话之后，之前说过什么”（主动记忆第二片）
+### 纪律与习惯（`memory/disciplines/*.md`）
 
-- 一句话：每次换会话，后台把**新增区间**的双方可见消息压成一份 ≤2KB 的 `memory/session/*.md`，水位记在 `agent_session_digest`，条目与幂等键记在 `agent_session_digest_item`。
-- 什么时候生成：`prompt_snapshot` 发现真的换了会话时只**登记**（`pending_to_seq`，cutoff 冻结）；`session-digest` interval 任务（60s，`FOR UPDATE SKIP LOCKED` + 租约）低优先消费，不占本轮唤醒，也不等它。登记入口有三条，都落在「切换后的下一轮」：用户 `/new`（`ResetAcpSession` 清记录时落一次性标记）、listener 上报的切换（恢复失败/配置重建/跨日，`session_last_switch`）、agent 的 `session_rotate`（下一轮 `candidate_record` 带 `ra`）；普通续用没有标记，不会反复出摘要。群聊线只消费本线标记，默认线标记不会被群聊轮吃掉。
-- 区间与水位：`(last_seq, pending_to_seq]`；空区间只加 `skipped_count` 不写文件；失败保留水位与 `pending_to_seq`、按指数退避重试（60s→1800s），Admin 可手动清退避；迟到的旧任务写 `outdated` 且不回退水位，成功后再把同一线旧的 `active` 标 `superseded`。
-- 内容与边界：只有 `user`/`agent` 消息；`system`、进度、心跳、noop 不进；撤回发生在生成前就跳过，发生在生成后立即按可见消息重写摘要，正文不再保留、只计「已撤回：N 条」；结构摘要带来源区间与状态，`generator=structural` 明确「不是模型摘要」。
-- 只读与本地副本：`memory/session/**` 由服务端生成，普通同步**不可写、不可删**（否则旧副本能复活已撤回正文或伪造系统摘要）；listener 只读下发，服务端清单里没有的摘要（撤回后清空、失权后整份删除）会在下一次唤醒同步时删掉本地受控副本。
-- 怎么查：摘要文件仍存 `agent_memory_file`（`memory/session/`），但**默认唤醒索引、`memory_search`（`source=topic`）与图谱都排除它**；显式 `source=session`、`/my/agents/{id}/memory/digests` / `memory/digest?path=` 或用户端「记忆 → 会话回忆」才看得到。
-- 原话检索：`session_search`（MCP）与 `/my/agents/{id}/session/search` / `/rooms/{id}/session/search` 在本来可见的对话里按子串查片段 + 邻近上下文；只返回 user/agent，已撤回标 `recalled=true`；中文走 PG 现有 `ILIKE`，不引向量。
+- 四类：`review_suggestion` / `core_reminder` / `check_habit` / `active_constraint`；五段正文 + `arena-discipline` JSON，存 `agent_memory_file`，不另建表。
+- 复盘只能 `discipline_propose` 提建议或检查习惯；owner 在 `/api/v1/my/agents/{id}/disciplines` 确认/修改/撤销（留 tombstone，不可复活，过期/被替代不生效）。
+- 带 `account_id` 选股自动附 `fact.scene_memory` 并写 `memory.scene_prepare`；买入/改单附 `fact.preparation` 并写 `memory.prepare_check`；手动 `memory_scene` 不算自动。提醒/习惯只提示不拦单，硬约束走规则闸门（SELL 不经过）。
+- `require_limit_up_within` 的 `complete_no_hit` 需逐日 `task_run(task_name='pools', status='ok')` 全量凭据（`written.zt>0`、无 `zt` 失败、完成 ≥15:05、库内行数 ≥写入数），否则 `unknown`；正证据仍 `hit`。
+- `memory/disciplines/*.md` 为保留命名空间：普通文件同步不可写/删，listener 以服务端为准覆盖本地（含墓碑）。
+
+### 会话摘要与水位（主动记忆第二片）
+
+- `/new`、listener 上报、`session_rotate` 登记水位；`session-digest` 每 60s 把新增区间压成 ≤2KB 的 `memory/session/*.md`（`generator=structural`，非模型摘要），状态与幂等键在 `agent_session_digest(_item)`；失败退避、迟到标 `outdated`、旧摘要标 `superseded`。
+- 只收 user/agent 可见消息，生成后撤回立即重写摘要。`memory/session/**` 服务端只读，普通同步不可写/删，listener 只读下发并在服务端不再下发时清理本地副本。
+- 摘要不进默认索引、`memory_search(source=topic)` 与图谱；显式 `source=session`、`/my/agents/{id}/memory/digests` 或用户端「会话回忆」查看；原话检索用 `session_search` / `session/search`（只给片段、已撤回标 `recalled=true`、无向量）。
 
 ### agent_memory_file（文件快照）—— “我那几份文件上次长什么样”
 
 - 一句话：workdir 里每份记忆文件的最近一次上传全文，`(agent_id, path)` 一行，`version` 是乐观锁。
 - 真实列：`id` / `agent_id` / `path`(text，`AGENTS.md`、`SOUL.md`、`MEMORY.md` 或 `memory/**/*.md`) / `content`(text) / `sha256`(char 64) / `version`(int，默认 1) / `size`(int，UTF-8 字节) / `updated_at`。
-- 谁写：只有 listener 轮末上传（`POST /api/v1/agents/{id}/memory/files`），带 `base_version`；内容没变 `changed=false` 且版本不动。
+- 谁写：只有 listener 轮末上传（`POST /api/v1/agents/{id}/memory/files`），带 `base_version`；内容没变 `changed=false` 且版本不动。`memory/disciplines/*.md` 是保留命名空间，普通写/删拒绝，只能走上述纪律用例。
 - 谁读：listener 唤醒时 `GET` 同一路径决定要不要下发。Owner 在“记忆”tab 通过只读清单 `GET /my/agents/{id}/memory/files` 查看元数据，打开单文件时再请求 `GET /my/agents/{id}/memory/file?path=...` 预览 Markdown/原文和复制全文。预览明确标记为服务端快照，不能代表本机未上传的改动。
 - 怎么串起来：`GET /my/agents/{id}/memory/graph`（管理后台 `/admin/agents/{id}/memory/graph` 同构）把 `memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 在服务端解析成 `nodes` + `edges` + `tags` 聚合，**只带元数据不带正文**；悬空引用与自引用不建边，`backlinks` 由入边反推，标签按 casefold 聚合。前端记忆页（图谱 / 标签墙 / 列表 / 详情四个 tab）只做展示与筛选，不重复解析 markdown。
 - 限额：单文件 ≤256KB、单 agent 总量 ≤2MB，超了 422（`code=memory.too_large`）并提示拆分；路径不在白名单同样 422（`code=memory.invalid_path`）。
@@ -290,6 +294,11 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   把这个窗口压到最小。
 - **回滚开关**：`ARENA_MEMORY_SYNC=0`（或 `off/false/no/disabled`）关掉整条文件同步——本地文件仍在、
   agent 照常读写，但不再下发/上传；要彻底退回旧口径就关它 + 不读那张表。表保留，不删。
+- **60 日涨停完整无命中依赖 `task_run` 覆盖凭据**：只有每日 `pools` 调度成功记录（`written.zt>0`、无 `zt`
+  失败、完成 ≥15:05）且库内行数不少于写入数，某日才可判「完整无命中」；`task_run` 于 2026-11-22 才加入
+  代码（迁移 `20261127_taskrun01`），部署前历史日、CLI 手动回填（不写 `task_run`）、空池（记 `gap` 不写
+  `zt` 行）与 `task_run` 落库失败都没有凭据，只能判 `unknown`，不能写成确定无涨停；命中当日有 `zt_pool`
+  行仍可 `hit`。历史窗口因此可能长期无法给出 `complete_no_hit`，这是保守口径而非数据补零。
 
 ## 9. 主动召回与摘要怎么查
 
