@@ -60,8 +60,12 @@ logger = logging.getLogger(__name__)
 
 #: ACP 协议版本：只实现 v1（v2 仍是 Preview，不声明即不会被协商）
 ACP_PROTOCOL_VERSION = 1
-#: 握手（initialize / session/new）超时：adapter 起不来不该让用户等满整轮 run_timeout
+#: 握手（initialize / session/new）超时：adapter 起不来不该让用户等满整轮 run_timeout。
+#: 这一段包含进程启动，慢机器上偶尔要几秒，所以只覆盖「第一次说话」。
 HANDSHAKE_TIMEOUT_SECONDS = 60.0
+#: `session/load` 超时：与握手分开——load 只发生在 adapter 已经回过 initialize 之后，
+#: 不该再和进程启动共额度（否则慢启动会被误判成「复用超时」并多换一次进程）。
+SESSION_LOAD_TIMEOUT_SECONDS = 60.0
 #: 已发 session/cancel 后等 adapter 自己收尾的宽限期
 CANCEL_GRACE_SECONDS = 5.0
 #: stderr 只留这么多（写日志/事件用），避免 adapter 刷屏吃内存
@@ -1233,6 +1237,13 @@ async def run_acp_streaming(
     stderr_task = asyncio.create_task(pump_stderr())
     watcher: asyncio.Task[None] | None = None
     soft_watcher: asyncio.Task[None] | None = None
+    # 初值必须在 `try` 之前：initialize 超时/RPC 错误时会在 `session/load` 那段代码之前
+    # 就收场，若初值放在 try 里，收尾读到的就是未绑定局部变量（UnboundLocalError 会把
+    # 真实的超时/崩溃原因整个盖掉，用户只看到「这轮失败」）。
+    # item 243 S1b：`session/load` 失败、已退回 `session/new` 全量（回退率要能算）。
+    load_failed = False
+    # 只用于握手超时归因：initialize 与 session/new 是两段，日志不能都写「握手」。
+    handshake_phase = "initialize"
     try:
         init = await asyncio.wait_for(
             request(
@@ -1275,8 +1286,6 @@ async def run_acp_streaming(
         acp_session_id = ""
         # item 227：本轮 static 段实际走的通道（inline / acp_session_new / reused）。
         system_channel = SYSTEM_CHANNEL_INLINE
-        # item 243 S1b：`session/load` 失败、已退回 `session/new` 全量（回退率要能算）
-        load_failed = False
         # 跨轮复用：先 `session/load` 接上一轮的 adapter 会话（协议见 ACP v1
         # session-setup#loading-sessions，参数 {cwd, mcpServers, sessionId}）。
         # 复用只是省一次上下文重灌，失败必须降级而不是让本轮失败。
@@ -1306,7 +1315,7 @@ async def run_acp_streaming(
                 try:
                     await asyncio.wait_for(
                         request("session/load", load_params),
-                        timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                        timeout=min(timeout, SESSION_LOAD_TIMEOUT_SECONDS),
                     )
                     acp_session_id = resume_session_id
                     status["session_reused"] = True
@@ -1345,6 +1354,7 @@ async def run_acp_streaming(
                     if on_progress is not None:
                         await on_progress("上一轮会话不可用，已新开本轮会话")
         if not acp_session_id:
+            handshake_phase = "session/new"
             new_params: dict[str, Any] = {"cwd": str(cwd), "mcpServers": servers}
             try:
                 new_channel = system_prompt_channel(
@@ -1494,8 +1504,17 @@ async def run_acp_streaming(
         status["error"] = redact_secrets(str(exc))
         status["error_code"] = "reuse_timeout"
     except TimeoutError:
+        # 走到这里只可能是握手（initialize / session/new）：session/load 超时在上面已经
+        # 转成 AcpReuseTimeout，prompt 超时在更内层单独处理。按 timed_out 收场，不写
+        # error_code（不是 crash/protocol，也不该让 daemon 当成复用失败去换会话）。
         status["timed_out"] = True
         status["stop_reason"] = "timeout"
+        logger.warning(
+            "ACP 握手超时（%s 未在 %.1fs 内返回，cli=%s），本轮按超时收场",
+            handshake_phase,
+            min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+            cli,
+        )
         await _kill_tree(process)
     except (OSError, ValueError) as exc:
         status["error"] = redact_secrets(f"ACP 协议失败：{exc}")

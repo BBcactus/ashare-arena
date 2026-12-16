@@ -278,6 +278,7 @@ from pathlib import Path
 METHODS = Path(${methods})
 CAP = ${cap}
 LOAD = ${load}
+INIT = ${init}
 
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8")
@@ -313,6 +314,12 @@ for line in sys.stdin:
         continue
     note(method, params)
     if method == "initialize":
+        if INIT == "silent":
+            continue
+        if INIT == "error":
+            send({"jsonrpc": "2.0", "id": mid,
+                  "error": {"code": -32000, "message": "initialize failed"}})
+            continue
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": 1,
             "agentCapabilities": {"loadSession": CAP, "mcpCapabilities": {"http": True}},
@@ -338,11 +345,15 @@ for line in sys.stdin:
 )
 
 
-def _adapter(tmp_path: Path, *, cap: bool, load: str = "ok") -> Path:
+def _adapter(
+    tmp_path: Path, *, cap: bool, load: str = "ok", init: str = "ok"
+) -> Path:
     methods = tmp_path / "methods.jsonl"
     script = tmp_path / "adapter.py"
     script.write_text(
-        _ADAPTER.substitute(methods=repr(str(methods)), cap=cap, load=repr(load)),
+        _ADAPTER.substitute(
+            methods=repr(str(methods)), cap=cap, load=repr(load), init=repr(init)
+        ),
         encoding="utf-8",
     )
     return script
@@ -484,10 +495,65 @@ async def test_transport_skips_load_when_adapter_lacks_capability(tmp_path: Path
     assert "adapter 不支持会话复用，已新开本轮会话" in bucket["progress"]
 
 
+async def test_transport_initialize_timeout_reports_timeout_not_unbound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """initialize 不回包：收场是握手超时，不是 UnboundLocalError / 复用超时。
+
+    旧实现把 `load_failed = False` 放在 `try` 里、`session/load` 之前；只要握手阶段
+    （initialize 超时/RPC 错误/进程退出）先收场，函数末尾读 `load_failed` 就会抛
+    UnboundLocalError，真实原因被盖掉。这里把**握手**预算压到 0.3s 确定性复现；
+    `session/load` 预算保持默认，不参与。
+    """
+    monkeypatch.setattr(transport_mod, "HANDSHAKE_TIMEOUT_SECONDS", 0.3)
+    script = _adapter(tmp_path, cap=True, init="silent")
+
+    result, bucket = await _run(
+        tmp_path,
+        script,
+        resume_session_id="sess-old",
+        resume_prompt="增量",
+        timeout=30,
+    )
+
+    assert result.timed_out is True
+    assert result.stop_reason == "timeout"
+    assert result.error_code == ""
+    assert result.session_reused is False
+    assert result.load_failed is False
+    assert result.session_id == ""
+    assert not any("复用" in text for text in bucket.get("progress", []))
+
+
+async def test_transport_initialize_rejection_is_protocol_not_reuse(
+    tmp_path: Path,
+) -> None:
+    """initialize 被拒：按原始 RPC 错误归为 protocol，不伪造复用失败。"""
+    script = _adapter(tmp_path, cap=True, init="error")
+
+    result, _ = await _run(
+        tmp_path,
+        script,
+        resume_session_id="sess-old",
+        resume_prompt="增量",
+        timeout=30,
+    )
+
+    assert result.error_code == "protocol"
+    assert result.timed_out is False
+    assert result.session_reused is False
+    assert result.load_failed is False
+    assert result.session_id == ""
+    # 握手没过就不该发 session/load / session/new / session/prompt
+    assert [m["method"] for m in _methods(tmp_path)] == ["initialize"]
+
+
 async def test_transport_load_timeout_marks_reuse_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(transport_mod, "HANDSHAKE_TIMEOUT_SECONDS", 0.3)
+    # 只压缩 session/load 的预算：握手必须留足进程启动时间，否则慢机器上先超时的是
+    # initialize，用例会从「复用超时」变成「握手超时」而假红。
+    monkeypatch.setattr(transport_mod, "SESSION_LOAD_TIMEOUT_SECONDS", 0.3)
     script = _adapter(tmp_path, cap=True, load="silent")
 
     started = time.monotonic()
@@ -503,6 +569,7 @@ async def test_transport_load_timeout_marks_reuse_timeout(
     assert result.error_code == "reuse_timeout"
     assert result.timed_out is False
     assert result.session_reused is False
+    assert result.load_failed is False
 
 
 # --- daemon 侧：落库 / 复用闸 / 超时重试 ---------------------------------------
