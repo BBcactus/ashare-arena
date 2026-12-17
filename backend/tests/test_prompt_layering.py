@@ -321,6 +321,7 @@ def test_resolve_prompt_profile_defaults_and_clamps() -> None:
         "situation",
         "current_config",
         "memory",
+        "scene_memory",
         "recall",
         "market_stream",
         "event_delta",

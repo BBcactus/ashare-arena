@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Any
 from uuid import UUID
@@ -33,12 +33,13 @@ async def run_buy_preparation_checks(
     today: date,
     now: datetime,
     limit_up_history: LimitUpHistoryPort | None,
+    scope: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """执行买入场景的检查习惯；没有偏好或读不到时也给出原因，绝不改判硬约束。"""
     if agent_id is None or scene_memory is None:
         return None
     try:
-        snapshot = await scene_memory.load_buy_scene(agent_id, today)
+        snapshot = await scene_memory.load_buy_scene(agent_id, today, scope=scope)
     except Exception as exc:  # noqa: BLE001 - 习惯读取失败不阻断买入，记录原因待查
         return {
             "scene": "buy",
@@ -46,7 +47,10 @@ async def run_buy_preparation_checks(
             "agent_id": str(agent_id),
             "as_of": today.isoformat(),
             "reminders": [],
+            "reminders_detail": [],
             "suggestions": [],
+            "suggestions_detail": [],
+            "item_ids": [],
             "checks": [],
             "error": {"code": "memory.load_failed", "message": str(exc)[:200]},
         }
@@ -132,7 +136,10 @@ async def run_buy_preparation_checks(
         "agent_id": str(agent_id),
         "as_of": today.isoformat(),
         "reminders": list(snapshot.reminders),
+        "reminders_detail": [dict(r) for r in snapshot.reminders_detail],
         "suggestions": list(snapshot.suggestions),
+        "suggestions_detail": [dict(r) for r in snapshot.suggestions_detail],
+        "item_ids": list(snapshot.item_ids),
         "constraints": list(snapshot.constraints),
         "checks": checks,
     }
@@ -146,6 +153,7 @@ async def run_screen_preparation_checks(
     today: date,
     now: datetime,
     limit_up_history: LimitUpHistoryPort | None,
+    scope: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """选股命中后自动带出适用提醒并批量执行检查习惯（结果只作提示，不改变入选）。
 
@@ -156,7 +164,7 @@ async def run_screen_preparation_checks(
         return None
     normalized = list(dict.fromkeys(str(c).strip().upper() for c in codes if str(c).strip()))
     try:
-        snapshot = await scene_memory.load_screen_scene(agent_id, today)
+        snapshot = await scene_memory.load_screen_scene(agent_id, today, scope=scope)
     except Exception as exc:  # noqa: BLE001 - 场景读取失败不阻断选股，记录原因待查
         return {
             "scene": SCENE_SCREEN,
@@ -165,7 +173,10 @@ async def run_screen_preparation_checks(
             "evaluated_at": to_cn(now).isoformat(),
             "codes": normalized,
             "reminders": [],
+            "reminders_detail": [],
             "suggestions": [],
+            "suggestions_detail": [],
+            "item_ids": [],
             "constraints": [],
             "checks": [],
             "error": {"code": "memory.load_failed", "message": str(exc)[:200]},
@@ -236,14 +247,22 @@ async def run_screen_preparation_checks(
         "evaluated_at": to_cn(now).isoformat(),
         "codes": normalized,
         "reminders": list(snapshot.reminders),
+        "reminders_detail": [dict(r) for r in snapshot.reminders_detail],
         "suggestions": list(snapshot.suggestions),
+        "suggestions_detail": [dict(r) for r in snapshot.suggestions_detail],
+        "item_ids": list(snapshot.item_ids),
         "constraints": list(snapshot.constraints),
         "checks": checks,
     }
 
 
 def scene_audit_detail(
-    preparation: dict[str, Any], *, agent_id: UUID, scene: str, automatic: bool
+    preparation: dict[str, Any],
+    *,
+    agent_id: UUID,
+    scene: str,
+    automatic: bool,
+    trigger: str | None = None,
 ) -> dict[str, Any]:
     """把场景准备结果压成 `memory.scene_prepare` 审计 detail（供最近复核结果聚合）。"""
     summary = []
@@ -287,12 +306,29 @@ def scene_audit_detail(
         "agent_id": str(agent_id),
         "scene": scene,
         "automatic": automatic,
-        "trigger": "automatic" if automatic else "manual",
+        "trigger": trigger or ("automatic" if automatic else "manual"),
         "codes": list(preparation.get("codes") or ()),
         "reminder_count": len(preparation.get("reminders") or ()),
-        "item_ids": [
-            *(c.get("item_id") for c in preparation.get("checks") or [] if c.get("item_id"))
-        ],
+        "item_ids": list(
+            dict.fromkeys(
+                str(item_id)
+                for item_id in (
+                    preparation.get("item_ids")
+                    or [
+                        *(
+                            r.get("item_id")
+                            for r in preparation.get("reminders_detail") or []
+                        ),
+                        *(
+                            c.get("item_id")
+                            for c in preparation.get("checks") or []
+                            if c.get("item_id")
+                        ),
+                    ]
+                )
+                if item_id
+            )
+        ),
         "checks": summary,
         "error": preparation.get("error"),
     }

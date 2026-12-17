@@ -83,6 +83,7 @@ def audit_where(
     result: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    detail_agent_id: str | None = None,
 ) -> ColumnElement[bool] | None:
     """把查询维度拼成一条 where；一个维度都没给就返回 `None`（全表）。
 
@@ -105,6 +106,10 @@ def audit_where(
         conditions.append(AuditLog.trace_id == trace_id)
     if result:
         conditions.append(AuditLog.result == result)
+    if detail_agent_id:
+        # 同一 Agent 的准备审计可能由 agent 或 owner 触发（actor_id 不同），
+        # 统一按 detail.agent_id 归属，避免别的 Agent 的记录挤掉本 Agent 的最近准备。
+        conditions.append(AuditLog.detail["agent_id"].astext == detail_agent_id)
     if since:
         conditions.append(AuditLog.created_at >= since)
     if until:
@@ -143,6 +148,7 @@ async def list_audit(
     result: str | None = None,
     since: datetime | None = None,
     limit: int = 200,
+    detail_agent_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """按维度查审计（复盘/报表用），按 id 倒序。"""
     stmt = select(AuditLog).order_by(AuditLog.id.desc())
@@ -155,6 +161,7 @@ async def list_audit(
         trace_id=trace_id,
         result=result,
         since=since,
+        detail_agent_id=detail_agent_id,
     )
     if where is not None:
         stmt = stmt.where(where)

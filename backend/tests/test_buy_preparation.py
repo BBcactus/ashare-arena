@@ -61,11 +61,11 @@ class FakeSceneMemory:
             constraints=tuple(self.constraints),
         )
 
-    async def load_buy_scene(self, agent_id, today=None):
+    async def load_buy_scene(self, agent_id, today=None, *, scope=None):
         self.calls.append(agent_id)
         return self._snapshot()
 
-    async def load_screen_scene(self, agent_id, today=None):
+    async def load_screen_scene(self, agent_id, today=None, *, scope=None):
         self.calls.append(agent_id)
         return self._snapshot()
 

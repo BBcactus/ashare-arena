@@ -50,7 +50,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-16 主动记忆第二片：session_search（双方可见原话检索，无向量）：98 → 99。
 #: 2026-12-16 核心记忆与习惯：discipline_list / discipline_propose / memory_scene：99 → 102。
 #: 2026-12-16 盘前承诺：commitment_add / list / cancel / reply / tools：102 → 107。
-EXPECTED_TOOL_COUNT = 107
+#: 2026-12-17 成长闭环：discipline_feedback（过程证据/反例）：107 → 108。
+EXPECTED_TOOL_COUNT = 108
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -132,8 +133,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "sector_flow_history_get": ("GET", "/api/v1/market/sector/{sector_code}/flow-history"),
     # 选股引擎 S3：字段目录 / 结构化查询 / 解释（只转 REST）
     "screen_fields": ("GET", "/api/v1/analysis/screen/fields"),
-    "screen_query": ("POST", "/api/v1/analysis/screen/query"),
-    "screen_explain": ("POST", "/api/v1/analysis/screen/explain"),
+    "screen_query": ("POST", "/api/v1/analysis/screen/agent/query"),
+    "screen_explain": ("POST", "/api/v1/analysis/screen/agent/explain"),
     # 选股 S4：agent 回传一句话请求的解析结果（只转 agent 侧 REST）
     "screen_result_submit": ("POST", "/api/v1/agent/screen/requests/{request_id}/result"),
     # 执行链 S3：单事务改单 + 批量撤
@@ -255,7 +256,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 107
+    assert EXPECTED_TOOL_COUNT == 108
 
 
 async def test_all_new_tools_registered() -> None:
@@ -304,6 +305,25 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
 
 
 # ---------------------------------------------------------------- 参数边界
+
+
+async def test_discipline_propose_forwards_scope_and_process_evidence(
+    calls: _Recorder,
+) -> None:
+    """工具描述承诺的 scope/invalid_when/evidence_refs 必须真的进 payload，不能静默丢。"""
+    await mcp_server.discipline_propose(
+        id="d-account-only",
+        title="这个账户不加杠杆",
+        scenes=["buy"],
+        kind="review_suggestion",
+        invalid_when="账户资金规模变化后重新评估",
+        evidence_refs=["run-530"],
+        scope={"account": str(agent_uuid(2))},
+    )
+    payload = calls.calls[-1]["json"]
+    assert payload["invalid_when"] == "账户资金规模变化后重新评估"
+    assert payload["evidence_refs"] == ["run-530"]
+    assert payload["scope"] == {"account": str(agent_uuid(2))}
 
 
 async def test_default_params(calls: _Recorder) -> None:
@@ -884,8 +904,8 @@ async def test_screen_query_passes_dsl_as_json_body(calls: _Recorder) -> None:
     result = await mcp_server.screen_query(query=query)
     call = calls.calls[-1]
     assert call["method"] == "POST"
-    assert call["path"] == "/api/v1/analysis/screen/query"
-    assert call["json"] == query
+    assert call["path"] == "/api/v1/analysis/screen/agent/query"
+    assert call["json"] == {"query": query}
     assert result["fact"] is not None
 
 
@@ -921,3 +941,26 @@ def test_sector_water_description_uses_cross_section_semantics() -> None:
     assert "60 日分位" not in text
     assert "占比变化" not in text  # share_delta 从未实现，别在描述里给 agent 画饼
 
+
+
+async def test_screen_query_returns_server_scene_memory_in_same_call(calls: _Recorder) -> None:
+    """L2 肌肉记忆：同一工具调用就带回服务端已准备的只读事实，不额外调模型/不二次请求。"""
+    scene = {
+        "scene": "screen",
+        "reminders": ["开盘不追秒板"],
+        "reminders_detail": [
+            {"item_id": "d-core", "title": "开盘不追秒板", "reason": "用户明确偏好"}
+        ],
+        "checks": [{"item_id": "d-habit", "results": [{"code": "600000", "status": "unknown"}]}],
+    }
+    calls.response = {
+        "fact": {"items": [{"code": "600000"}], "scene_memory": scene},
+        "gap": None,
+        "evidence": "stub",
+        "as_of": None,
+    }
+    result = await mcp_server.screen_query(query={"limit": 1})
+    assert len(calls.calls) == 1
+    assert calls.calls[0]["path"] == "/api/v1/analysis/screen/agent/query"
+    assert result["fact"]["scene_memory"] == scene
+    assert result["fact"]["items"] == [{"code": "600000"}]

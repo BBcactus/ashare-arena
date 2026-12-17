@@ -6,13 +6,14 @@ import logging
 import re
 from dataclasses import replace
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import column, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.agent.application.chat import ListMessages
+from app.agent.application.disciplines import PrepareSceneContext
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.session_digest import EnqueueSessionDigest
@@ -26,6 +27,7 @@ from app.agent.domain.session_recall import (
     render_recall_block,
 )
 from app.agent.domain.tool_capabilities import tool_item
+from app.agent.infrastructure.account_scope import resolve_buy_account_id
 from app.agent.infrastructure.models import RunPrompt
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
@@ -50,6 +52,8 @@ from app.agent.listener.prompt import (
     rebuild_fingerprint,
     room_context_from_payload,
     room_prompt_signature,
+    scene_memory_injected_ids,
+    scenes_for_wake,
     section_spans,
     split_prompt,
     split_sections,
@@ -64,9 +68,12 @@ from app.identity.application.agent_environment import (
 from app.identity.application.prompt_identity import prompt_identity
 from app.identity.domain.models import AgentIdentity
 from app.marketdata.domain.trading_days import market_session
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.directory import SqlRoomAudience
 from app.shared.events.infrastructure.models import RunRecord
 from app.shared.events.infrastructure.sql_store import SqlEventStore
+from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, Forbidden, NotFound
 from app.shared.kernel.prompt_key import competition_signature
 from app.shared.kernel.result import jsonable
@@ -466,16 +473,164 @@ async def issue_prompt(
                 line or "main",
                 exc_info=True,
             )
-    common = {
-        "owner_notes": owner_notes,
-        "event_delta": delta,
-        "memory_index": memory,
-        "recall": recall,
-    }
-    full = split_prompt(ctx, handoff=handoff, **common)
+    # 自动肌肉记忆：按唤醒事件确定性映射场景，在首轮输入里直接准备有效习惯/核心认知，
+    # 不依赖模型自己想起调 memory_scene，也不改静态段/重建键（动态段每轮都发，full+resume 同带）。
+    scene_memory: dict[str, Any] | None = None
+    wake_event_type = str(payload.get("event_type") or "")
+    scenes = scenes_for_wake(wake_event_type, event_payload)
+    prepared_scenes: list[dict[str, Any]] = []
+    prepared_audits: list[tuple[str, UUID | None, dict[str, Any]]] = []
+    if memory_enabled and scenes:
+        for scene in scenes:
+            try:
+                # 用 savepoint 隔离：准备期间的数据库错误只回滚这一段，后续 ReportPrompt
+                # 仍能复用同一个 session 签发本轮 prompt。
+                async with session.begin_nested():
+                    # buy 场景在下单前准备：按唤醒指向（显式 id/点名账户/默认个人账户）
+                    # 解析目标账户，让对应账户级买前习惯进入首轮，不串到别的账户。
+                    account_id = (
+                        await resolve_buy_account_id(session, agent.id, event_payload)
+                        if scene == "buy"
+                        else None
+                    )
+                    fact = await PrepareSceneContext(SqlAgentRepository(session)).execute(
+                        agent.id, scene=scene, account_id=account_id
+                    )
+                    prepared = {**fact, "source": "agent.discipline"}
+                    prepared_scenes.append(prepared)
+                    prepared_audits.append((scene, account_id, fact))
+            except Exception as exc:
+                # 场景记忆是增强输入：读取失败退回不注入，不阻塞本轮 prompt 签发。
+                # 但仍要留 failure 审计，让 owner/Admin 能区分「没有习惯」和「准备失败」。
+                logger.warning(
+                    "scene memory preparation failed agent=%s scene=%s",
+                    agent.id,
+                    scene,
+                    exc_info=True,
+                )
+                try:
+                    # 用独立事务写失败审计：准备失败可能已让当前事务进入 aborted 状态，
+                    # 在同一 session 上补写只会二次失败。
+                    async with session_scope() as audit_session:
+                        await audit_record(
+                            audit_session,
+                            AuditRecord(
+                                actor_type="agent",
+                                actor_id=str(agent.id),
+                                action="memory.scene_prepare",
+                                subject_type="agent_scene",
+                                subject_id=scene,
+                                result="failed",
+                                detail={
+                                    "agent_id": str(agent.id),
+                                    "scene": scene,
+                                    "automatic": True,
+                                    "trigger": f"wake:{wake_event_type or 'unknown'}",
+                                    "error_type": type(exc).__name__,
+                                    "item_ids": [],
+                                    "candidate_count": 0,
+                                    "suspended_ids": [],
+                                    "checks": [],
+                                },
+                            ),
+                        )
+                except Exception:
+                    # 审计失败也不能反过来阻塞 prompt；只留日志。
+                    logger.warning(
+                        "scene memory failure audit failed agent=%s scene=%s",
+                        agent.id,
+                        scene,
+                        exc_info=True,
+                    )
+    if len(prepared_scenes) == 1:
+        scene_memory = prepared_scenes[0]
+    elif prepared_scenes:
+        items: list[dict[str, Any]] = []
+        item_ids: list[str] = []
+        suspended: list[dict[str, Any]] = []
+        seen_items: set[str] = set()
+        seen_suspended: set[str] = set()
+        for fact in prepared_scenes:
+            for item in fact["items"]:
+                item_id = str(item.get("id") or "")
+                if item_id and item_id not in seen_items:
+                    seen_items.add(item_id)
+                    items.append(item)
+            for item in fact["suspended"]:
+                item_id = str(item.get("id") or "")
+                if item_id and item_id not in seen_suspended:
+                    seen_suspended.add(item_id)
+                    suspended.append(item)
+            for item_id in fact["item_ids"]:
+                if item_id not in item_ids:
+                    item_ids.append(item_id)
+        scene_memory = {
+            "scene": ",".join(fact["scene"] for fact in prepared_scenes),
+            "scenes": [fact["scene"] for fact in prepared_scenes],
+            "as_of": prepared_scenes[0]["as_of"],
+            "evaluated_at": prepared_scenes[-1]["evaluated_at"],
+            "items": items,
+            "candidate_count": sum(fact["candidate_count"] for fact in prepared_scenes),
+            "suspended": suspended,
+            "item_ids": item_ids,
+            "source": "agent.discipline",
+        }
+    if scene_memory is not None:
+        # 审计以最终合并渲染后的集合为准：多场景共用一个预算，后面的场景可能被
+        # 条数/字符上限截掉，不能按单场景预算提前记成已注入。
+        final_injected = set(scene_memory_injected_ids(scene_memory))
+        for scene, account_id, fact in prepared_audits:
+            injected_ids = [item_id for item_id in fact["item_ids"] if item_id in final_injected]
+            try:
+                # 审计用独立事务：成功审计失败（插入/刷新异常）不能把本轮 prompt
+                # 的主事务打成 aborted，否则后续 ReportPrompt 也写不出去。
+                async with session_scope() as audit_session:
+                    await audit_record(
+                        audit_session,
+                        AuditRecord(
+                            actor_type="agent",
+                            actor_id=str(agent.id),
+                            action="memory.scene_prepare",
+                            subject_type="agent_scene",
+                            subject_id=scene,
+                            result="success",
+                            detail={
+                                "agent_id": str(agent.id),
+                                "scene": scene,
+                                "automatic": True,
+                                "trigger": f"wake:{wake_event_type or 'unknown'}",
+                                "account_id": str(account_id) if account_id else None,
+                                "item_ids": injected_ids,
+                                "eligible_item_ids": fact["item_ids"],
+                                "reminder_count": len(injected_ids),
+                                "candidate_count": fact["candidate_count"],
+                                "suspended_ids": [item["id"] for item in fact["suspended"]],
+                                "checks": [],
+                            },
+                        ),
+                    )
+            except Exception:
+                logger.warning(
+                    "scene memory audit failed agent=%s scene=%s", agent.id, scene, exc_info=True
+                )
+    full = split_prompt(
+        ctx,
+        owner_notes=owner_notes,
+        event_delta=delta,
+        memory_index=memory,
+        recall=recall,
+        scene_memory=scene_memory,
+        handoff=handoff,
+    )
     resume = split_sections(
         build_resume_sections(
-            ctx, last_notes_hash=last_notes_hash if candidate_key == key else "", **common
+            ctx,
+            owner_notes=owner_notes,
+            event_delta=delta,
+            memory_index=memory,
+            recall=recall,
+            scene_memory=scene_memory,
+            last_notes_hash=last_notes_hash if candidate_key == key else "",
         )
     )
     snapshot = {

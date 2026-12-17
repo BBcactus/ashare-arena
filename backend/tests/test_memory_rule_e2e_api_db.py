@@ -702,18 +702,38 @@ async def test_core_reminder_and_check_habit_run_automatically_and_are_visible(
             )
         assert rule_count_before == 0
 
-        # 不传 account_id 的通用选股没有 agent/账户上下文：不自动带出场景记忆（未覆盖路径）
+        # 不传 account_id 的通用选股也按 Agent scope 自动准备（不再依赖模型先调 memory_scene）
         before_scene_audit = await _audit_count(
             "memory.scene_prepare", agent_id=f.gate.agent_id, automatic=True
         )
-        generic = await api_client.post("/api/v1/analysis/screen/query", json=_QUERY)
+        generic = await api_client.post(
+            "/api/v1/analysis/screen/agent/query", json={"query": _QUERY}, headers=f.agent_headers
+        )
         assert generic.status_code == 200, generic.text
         generic_fact = generic.json()["data"]["fact"]
-        assert "scene_memory" not in generic_fact
+        generic_scene = generic_fact["scene_memory"]
+        assert "开盘不追秒板（核心提醒）" in generic_scene["reminders"]
+        async with session_scope() as session:
+            latest_detail = (
+                await session.execute(
+                    text(
+                        "SELECT detail FROM audit_log WHERE action = 'memory.scene_prepare' "
+                        "AND detail->>'agent_id' = :a ORDER BY id DESC LIMIT 1"
+                    ),
+                    {"a": str(f.gate.agent_id)},
+                )
+            ).scalar_one()
+        assert latest_detail["trigger"] == "screen.generic"
+        assert latest_detail["automatic"] is True
+        assert set(_ours(generic_fact)) == set(_CODES)
         assert (
             await _audit_count("memory.scene_prepare", agent_id=f.gate.agent_id, automatic=True)
-            == before_scene_audit
+            == before_scene_audit + 1
         )
+        # 公开演示路由仍然不带身份，不注入任何 agent 的记忆
+        public = await api_client.post("/api/v1/analysis/screen/query", json=_QUERY)
+        assert public.status_code == 200, public.text
+        assert "scene_memory" not in public.json()["data"]["fact"]
 
         # 不调用 /memory/scene：直接进入账户上下文选股 → 第一份候选返回前已自动带出提醒并批量复核
         fact = await _owner_screen(api_client, f, f.account_id)
@@ -728,7 +748,7 @@ async def test_core_reminder_and_check_habit_run_automatically_and_are_visible(
         assert set(_ours(fact)) == set(_CODES)
         assert (
             await _audit_count("memory.scene_prepare", agent_id=f.gate.agent_id, automatic=True)
-            == before_scene_audit + 1
+            == before_scene_audit + 2
         )
 
         # agent 入口同样自动带出并记录
@@ -774,7 +794,8 @@ async def test_core_reminder_and_check_habit_run_automatically_and_are_visible(
         assert any(c["scene"] == "buy" and c["code"] == _B for c in habit_checks)
         assert any(c["scene"] == "screen" and c["code"] == _A for c in habit_checks)
         assert all(
-            c["automatic"] is True and c["trigger"] in ("automatic", "buy")
+            c["automatic"] is True
+            and c["trigger"] in ("automatic", "buy", "screen.generic")
             for c in habit_checks
         )
         assert any(c["status"] == "complete_no_hit" and c["reason"] for c in habit_checks)
@@ -791,6 +812,42 @@ async def test_core_reminder_and_check_habit_run_automatically_and_are_visible(
         assert all(c["automatic"] is True for c in admin_checks)
         assert "content" not in admin_items["d-habit-limit"]
         assert "messages" not in admin_items["d-core-open"]
+
+        # 真实 MCP 工具入口（不是直接打 REST）：同一工具调用返回里就带自动准备的事实，
+        # 通用/账户两条入口都覆盖；不额外调用模型，也不多出一轮。
+        from app.agent.api import mcp_server
+
+        async def request_as_agent(method: str, path: str, **kwargs):
+            response = await api_client.request(
+                method, path, headers=f.agent_headers, **kwargs
+            )
+            response.raise_for_status()
+            return response.json()["data"]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mcp_server, "_request", request_as_agent)
+            generic_mcp = await mcp_server.server.call_tool("screen_query", {"query": _QUERY})
+            generic_mcp_fact = generic_mcp.structured_content["fact"]
+            assert "开盘不追秒板（核心提醒）" in generic_mcp_fact["scene_memory"]["reminders"]
+            assert {
+                r["code"]: r["status"]
+                for r in {
+                    c["item_id"]: c for c in generic_mcp_fact["scene_memory"]["checks"]
+                }["d-habit-limit"]["results"]
+            }[_C] == "unknown"
+
+            account_mcp = await mcp_server.server.call_tool(
+                "screen_query",
+                {"query": _QUERY, "account_id": str(f.account_id)},
+            )
+            account_mcp_fact = account_mcp.structured_content["fact"]
+            assert "开盘不追秒板（核心提醒）" in account_mcp_fact["scene_memory"]["reminders"]
+            assert {
+                r["code"]: r["status"]
+                for r in {
+                    c["item_id"]: c for c in account_mcp_fact["scene_memory"]["checks"]
+                }["d-habit-limit"]["results"]
+            } == results
 
         # 一次复盘/口头建议不能自动变成硬约束：agent 提议 active_constraint 被拒，不产生 trade_rule
         cannot = await api_client.post(

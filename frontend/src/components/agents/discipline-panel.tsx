@@ -25,14 +25,21 @@ import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { disciplineStanding } from "@/lib/discipline-status";
+import { disciplineScopePayload } from "@/lib/discipline-scope";
 import {
+  buildDisciplineFeedbackInput,
+  CONFIRMATION_LABEL,
+  DISCIPLINE_CATEGORY_LABEL,
   DISCIPLINE_KIND_LABEL,
+  disciplineFeedbackError,
   SCENE_LABEL,
   useAgentDisciplines,
   useCreateDiscipline,
+  useRecordDisciplineFeedback,
   useUpdateDiscipline,
   useWithdrawDiscipline,
   type DisciplineCreateInput,
+  type DisciplineFeedbackInput,
   type DisciplineItem,
   type DisciplinePatchInput,
 } from "@/lib/disciplines";
@@ -65,6 +72,11 @@ interface FormState {
   minTimes: string;
   ruleId: string;
   expiresOn: string;
+  invalidWhen: string;
+  scopeAccount: string;
+  // 保留已有 strategy scope，编辑时不丢；不再提供输入——当前运行链路没有 strategy 上下文，
+  // 新建这种作用域只会永远不命中（见 2026-12-17 review finding）。
+  scopeStrategy: string;
 }
 
 const EMPTY_FORM: FormState = {
@@ -79,6 +91,9 @@ const EMPTY_FORM: FormState = {
   minTimes: "1",
   ruleId: "",
   expiresOn: "",
+  invalidWhen: "",
+  scopeAccount: "",
+  scopeStrategy: "",
 };
 
 function formFrom(item: DisciplineItem): FormState {
@@ -94,10 +109,13 @@ function formFrom(item: DisciplineItem): FormState {
     minTimes: String(item.check_params.min_times ?? 1),
     ruleId: item.rule_id ? String(item.rule_id) : "",
     expiresOn: item.expires_on ?? "",
+    invalidWhen: item.invalid_when,
+    scopeAccount: item.scope.account ?? "",
+    scopeStrategy: item.scope.strategy ?? "",
   };
 }
 
-function toPayload(form: FormState): DisciplineCreateInput {
+function toPayload(form: FormState, existing?: DisciplineItem): DisciplineCreateInput {
   const payload: DisciplineCreateInput = {
     kind: form.kind,
     title: form.title.trim(),
@@ -109,7 +127,10 @@ function toPayload(form: FormState): DisciplineCreateInput {
       .map((line) => line.trim())
       .filter(Boolean),
     expires_on: form.expiresOn || null,
+    invalid_when: form.invalidWhen.trim(),
   };
+  const scope = disciplineScopePayload(form, existing);
+  if (scope) payload.scope = scope;
   if (form.kind === "check_habit" && form.check) {
     payload.check = CHECK_NAME;
     payload.check_params = {
@@ -145,6 +166,7 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
   const create = useCreateDiscipline(agentId);
   const update = useUpdateDiscipline(agentId);
   const withdraw = useWithdrawDiscipline(agentId);
+  const feedback = useRecordDisciplineFeedback(agentId);
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -152,8 +174,16 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [withdrawing, setWithdrawing] = useState<DisciplineItem | null>(null);
+  const [rejecting, setRejecting] = useState<DisciplineItem | null>(null);
+  const [feedbackFor, setFeedbackFor] = useState<DisciplineItem | null>(null);
+  const [feedbackOutcome, setFeedbackOutcome] =
+    useState<DisciplineFeedbackInput["outcome"]>("evidence");
+  const [feedbackText, setFeedbackText] = useState("");
+  const [feedbackRunId, setFeedbackRunId] = useState("");
+  const [feedbackClearAll, setFeedbackClearAll] = useState(false);
 
   const items = query.data?.items ?? [];
+  const failures = query.data?.preparation_failures ?? [];
   const rules = rulesQuery.data?.rules ?? [];
   const ownerRules = rules.filter((r) => r.source === "owner");
 
@@ -172,7 +202,8 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
   };
 
   const save = async () => {
-    const payload = toPayload(form);
+    const editingItem = editingId ? items.find((item) => item.id === editingId) : undefined;
+    const payload = toPayload(form, editingItem);
     if (!payload.title) {
       setError("标题不能为空");
       return;
@@ -207,9 +238,57 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
   const confirm = async (item: DisciplineItem) => {
     setError(null);
     try {
-      await update.mutateAsync({ itemId: item.id, patch: { status: "active" } });
+      await update.mutateAsync({
+        itemId: item.id,
+        patch: { status: "active", confirmation_level: "owner_confirmed" },
+      });
     } catch (cause) {
       setError((cause as Error).message);
+    }
+  };
+
+  const doReject = async () => {
+    if (!rejecting) return;
+    setPending(true);
+    setError(null);
+    try {
+      await update.mutateAsync({ itemId: rejecting.id, patch: { status: "rejected" } });
+      setRejecting(null);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const doFeedback = async () => {
+    if (!feedbackFor) return;
+    const draft = {
+      outcome: feedbackOutcome,
+      text: feedbackText,
+      runId: feedbackRunId,
+      clearAll: feedbackClearAll,
+    };
+    const invalid = disciplineFeedbackError(draft);
+    if (invalid) {
+      setError(invalid);
+      return;
+    }
+    setPending(true);
+    setError(null);
+    try {
+      await feedback.mutateAsync({
+        itemId: feedbackFor.id,
+        input: buildDisciplineFeedbackInput(draft),
+      });
+      setFeedbackFor(null);
+      setFeedbackText("");
+      setFeedbackRunId("");
+      setFeedbackClearAll(false);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setPending(false);
     }
   };
 
@@ -240,6 +319,15 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
         {error && !dialogOpen && !withdrawing ? (
           <p className="text-xs text-destructive">{error}</p>
         ) : null}
+        {failures[0] ? (
+          <p className="text-[11px] text-destructive">
+            最近自动准备失败：
+            {formatRecordTime(failures[0].prepared_at)} ·{" "}
+            {SCENE_LABEL[failures[0].scene ?? ""] ?? failures[0].scene} ·{" "}
+            {failures[0].error_type}
+            {failures.length > 1 ? ` · 共 ${failures.length} 次` : ""}
+          </p>
+        ) : null}
         {query.isLoading ? (
           <Skeleton className="h-24 w-full" />
         ) : query.error ? (
@@ -266,6 +354,7 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                 <ul className="space-y-2">
                   {group.map((item) => {
                     const latest = item.recent_checks[0];
+                    const latestPreparation = item.recent_preparations?.[0];
                     const ownerMaintained =
                       item.source === "owner" || Boolean(item.confirmed_by);
                     return (
@@ -280,21 +369,65 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                               )}
                               <span className="text-sm font-medium">{item.title}</span>
                               {statusBadge(item)}
+                              {item.partially_superseded ? (
+                                <Badge variant="outline" className="text-[10px]">
+                                  部分场景已替代
+                                </Badge>
+                              ) : null}
                             </div>
                             <p className="text-[11px] text-muted-foreground">
-                              {item.scene_labels.join("、") || "全部场景"} · {sourceText(item)} · v
-                              {item.version}
+                              {DISCIPLINE_CATEGORY_LABEL[item.category] ?? item.category} ·{" "}
+                              {item.scene_labels.join("、") || "全部场景"} · {sourceText(item)} ·{" "}
+                              {CONFIRMATION_LABEL[item.confirmation_level] ??
+                                item.confirmation_label}
+                              {item.confirmation_level === "agent_inferred"
+                                ? ""
+                                : ` · 置信度 ${Math.round((item.confidence ?? 1) * 100)}%`}{" "}
+                              · v{item.version}
                               {item.expires_on ? ` · 到期 ${item.expires_on}` : ""}
                             </p>
+                            {Object.keys(item.scope).length > 0 ? (
+                              <p className="text-[11px] text-muted-foreground">
+                                作用域：
+                                {Object.entries(item.scope)
+                                  .map(([key, value]) => `${key}=${value}`)
+                                  .join(" · ")}
+                              </p>
+                            ) : null}
                           </div>
                           <div className="flex shrink-0 items-center gap-1">
                             {!ownerMaintained && item.status === "active" && (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => void confirm(item)}
+                                >
+                                  确认
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => setRejecting(item)}
+                                >
+                                  打回
+                                </Button>
+                              </>
+                            )}
+                            {item.status === "active" && (
                               <Button
                                 size="sm"
-                                variant="outline"
-                                onClick={() => void confirm(item)}
+                                variant="ghost"
+                                onClick={() => {
+                                  setError(null);
+                                  setFeedbackFor(item);
+                                  setFeedbackOutcome("evidence");
+                                  setFeedbackClearAll(false);
+                                  setFeedbackText("");
+                                  setFeedbackRunId("");
+                                }}
                               >
-                                确认
+                                反馈
                               </Button>
                             )}
                             {item.status === "active" && (
@@ -330,6 +463,23 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                             反例：{item.counterexample}
                           </p>
                         ) : null}
+                        {item.counterexamples.length > 0 ? (
+                          <div className="mt-1 space-y-0.5 text-[11px] text-destructive">
+                            {item.counterexamples.map((entry, index) => (
+                              <p key={`${item.id}-counter-${index}`}>观测反例：{entry}</p>
+                            ))}
+                          </div>
+                        ) : null}
+                        {item.invalid_when ? (
+                          <p className="mt-1 text-[11px] text-muted-foreground">
+                            失效条件：{item.invalid_when}
+                          </p>
+                        ) : null}
+                        {item.evidence_refs.length > 0 ? (
+                          <p className="mt-1 break-all font-mono text-[10px] text-muted-foreground">
+                            过程证据：{item.evidence_refs.join(" · ")}
+                          </p>
+                        ) : null}
                         {item.check ? (
                           <p className="mt-1 text-[11px] text-muted-foreground">
                             检查：近 {item.check_params.days ?? 60} 个已结束交易日收盘涨停 ≥
@@ -345,6 +495,17 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                           </p>
                         ) : item.rule_missing ? (
                           <p className="mt-1 text-[11px] text-destructive">引用的规则已不存在</p>
+                        ) : null}
+                        {latestPreparation ? (
+                          <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">
+                            最近{latestPreparation.automatic ? "自动注入" : "手动准备"}：
+                            {formatRecordTime(latestPreparation.prepared_at)} ·{" "}
+                            {SCENE_LABEL[latestPreparation.scene ?? ""] ??
+                              latestPreparation.scene}
+                            {latestPreparation.trigger
+                              ? ` · ${latestPreparation.trigger}`
+                              : ""}
+                          </p>
                         ) : null}
                         {latest ? (
                           <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">
@@ -405,6 +566,16 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                   }
                 />
               </div>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="discipline-account">限定账户（可选）</Label>
+              <Input
+                id="discipline-account"
+                value={form.scopeAccount}
+                onChange={(event) =>
+                  setForm((prev) => ({ ...prev, scopeAccount: event.target.value }))
+                }
+              />
             </div>
             <div className="space-y-1">
               <Label htmlFor="discipline-title">标题</Label>
@@ -510,6 +681,16 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
               />
             </div>
             <div className="space-y-1">
+              <Label htmlFor="discipline-invalid-when">失效条件</Label>
+              <Textarea
+                id="discipline-invalid-when"
+                value={form.invalidWhen}
+                onChange={(event) =>
+                  setForm((prev) => ({ ...prev, invalidWhen: event.target.value }))
+                }
+              />
+            </div>
+            <div className="space-y-1">
               <Label htmlFor="discipline-counterexample">反例</Label>
               <Textarea
                 id="discipline-counterexample"
@@ -537,6 +718,92 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
             </Button>
             <Button disabled={pending} onClick={() => void save()}>
               {pending ? "保存中…" : editingId ? "保存" : "创建"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={rejecting !== null} onOpenChange={(open) => !open && setRejecting(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>打回候选 · {rejecting?.title}</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            打回后该候选不再出现在场景准备里，agent 也不能用同一 id 自动重新提出；需要新的证据时重新建。
+          </p>
+          {error ? <p className="text-xs text-destructive">{error}</p> : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRejecting(null)}>
+              取消
+            </Button>
+            <Button variant="destructive" disabled={pending} onClick={() => void doReject()}>
+              {pending ? "打回中…" : "确认打回"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={feedbackFor !== null} onOpenChange={(open) => !open && setFeedbackFor(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>记录反馈 · {feedbackFor?.title}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1">
+              <Label htmlFor="feedback-outcome">反馈类型</Label>
+              <Select
+                id="feedback-outcome"
+                value={feedbackOutcome}
+                onChange={(event) =>
+                  setFeedbackOutcome(event.target.value as DisciplineFeedbackInput["outcome"])
+                }
+              >
+                <option value="evidence">证据 / 检查结果</option>
+                <option value="counterexample">观测反例（暂停生效）</option>
+                <option value="cleared_counterexample">清除反例</option>
+                <option value="correction">直接纠正习惯</option>
+              </Select>
+            </div>
+            {feedbackOutcome === "cleared_counterexample" ? (
+              <label className="flex items-center gap-1.5 text-sm">
+                <Checkbox
+                  checked={feedbackClearAll}
+                  onChange={(event) => setFeedbackClearAll(event.target.checked)}
+                />
+                清除全部反例
+              </label>
+            ) : (
+              <div className="space-y-1">
+                <Label htmlFor="feedback-text">
+                  {feedbackOutcome === "counterexample"
+                    ? "反例"
+                    : feedbackOutcome === "correction"
+                      ? "纠正后的习惯（替换标题）"
+                      : "这次观察到的结果"}
+                </Label>
+                <Textarea
+                  id="feedback-text"
+                  value={feedbackText}
+                  onChange={(event) => setFeedbackText(event.target.value)}
+                />
+              </div>
+            )}
+            <div className="space-y-1">
+              <Label htmlFor="feedback-run">运行 id（可选）</Label>
+              <Input
+                id="feedback-run"
+                value={feedbackRunId}
+                onChange={(event) => setFeedbackRunId(event.target.value)}
+              />
+            </div>
+          </div>
+          {error ? <p className="text-xs text-destructive">{error}</p> : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setFeedbackFor(null)}>
+              取消
+            </Button>
+            <Button disabled={pending} onClick={() => void doFeedback()}>
+              {pending ? "记录中…" : "记录"}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -2650,3 +2650,97 @@ async def test_soft_timeout_wrapup_failure_falls_back_to_hard_timeout(
     # 走的是既有硬超时文案（「跑到 <run_timeout>s 超时」），不是软收尾文案
     assert "跑到 900s 超时" in client.done_summary
     assert "软超时" not in client.done_summary
+
+
+async def test_acp_receives_server_scene_memory_dynamic_section_first_turn(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """平台快照里的场景记忆走动态 user 段交给 ACP：首轮就有，不需要模型先调工具。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.prompt import SCENE_MEMORY_TITLE
+    from app.agent.listener.runner import RunResult
+
+    monkeypatch.setattr(daemon_mod, "memory_sync_enabled", lambda: False)
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {
+            "available": True,
+            "path": "/fake/claude-agent-acp",
+            "kind": cli,
+            "version": "",
+            "reason": "找到 /fake/claude-agent-acp",
+            "source": "PATH",
+        },
+    )
+    snapshot = {
+        "snapshot_id": "snap-scene",
+        "run_id": 77,
+        "system": "SYS-IDENTITY",
+        "rebuild_key": "rk-scene",
+        "event_cursor": 9,
+        "local_tools_allowed": True,
+        "allow_web": False,
+        "session_decision": {},
+        "full": {
+            "inline": "FULL-INLINE",
+            "user": f"{SCENE_MEMORY_TITLE}\n\n- [核心认知] 复盘先看过程再看盈亏（id=d-review）",
+        },
+        "resume": {"inline": "RESUME-INLINE", "user": "RESUME-USER"},
+    }
+    seen: dict[str, object] = {}
+    acp_calls = 0
+
+    async def fake_acp(**kwargs):
+        nonlocal acp_calls
+        acp_calls += 1
+        seen.update(kwargs)
+        return RunResult(
+            exit_code=0, stdout="", stderr="", duration_s=0.1, first_output_s=0.1,
+            session_id="sess-scene", stop_reason="end_turn",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_acp_streaming", fake_acp)
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path, transport="acp")
+    )
+    client = FakeTurnClient()
+
+    async def issued_prompt(run_id, inputs):
+        assert run_id == 77 and inputs["memory_enabled"] is False
+        return snapshot
+
+    client.issued_prompt = issued_prompt
+
+    async def report_delivery(run_id, body):
+        return {"ok": True}
+
+    client.report_delivery = report_delivery
+
+    async def done(**kwargs):
+        client.done_calls = getattr(client, "done_calls", 0) + 1
+        client.done_outcome = kwargs.get("outcome")
+
+    client.done = done
+    listener.client = client
+    outcome = await listener._run_session(
+        {
+            "session_id": "wake:scene",
+            "run_id": 77,
+            "agent_id": AGENT_7,
+            "event_type": "schedule.trading_review",
+            "event_payload": {},
+            "origin": "scheduler",
+            "access": "held",
+            "requires_snapshot": True,
+        }
+    )
+    assert outcome is not None and outcome.outcome == "acted"
+    # 模型实际收到的两段：system 只有身份契约，动态段含平台准备好的习惯与来源
+    assert seen["system_prompt"] == "SYS-IDENTITY"
+    assert SCENE_MEMORY_TITLE in str(seen["prompt_dynamic"])
+    assert "复盘先看过程再看盈亏" in str(seen["prompt_dynamic"])
+    assert SCENE_MEMORY_TITLE not in "SYS-IDENTITY"
+    # 同一轮没有额外 LLM 调用（场景准备是服务端确定性读取，不是第二次模型回合）
+    assert acp_calls == 1
+    assert client.done_outcome == "acted"

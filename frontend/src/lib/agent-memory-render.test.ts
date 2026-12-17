@@ -62,7 +62,7 @@ test("工作区文件按用途分组，主题目录保留完整路径并提供�
   const html = renderToStaticMarkup(createElement(MemoryFilesCard, { onRetry() {}, onPreview() {}, items: [
     base, { ...base, path: "memory/行业/芯片.md" }, { ...base, path: "AGENTS.md" }, { ...base, path: "SOUL.md" },
   ] }));
-  for (const text of ["工作区文件", "长期职责", "协作约定", "记忆索引", "主题记忆 · memory/", "memory/行业/芯片.md", "预览服务端快照"]) assert.ok(html.includes(text), text);
+  for (const text of ["工作区契约", "长期职责", "协作约定", "记忆索引", "主题记忆", "memory/行业/芯片.md", "预览服务端快照"]) assert.ok(html.includes(text), text);
   assert.ok(html.indexOf("SOUL.md") < html.indexOf("AGENTS.md"));
   assert.ok(html.indexOf("AGENTS.md") < html.indexOf("MEMORY.md"));
   assert.equal((html.match(/role="button"/g) ?? []).length, 4);
@@ -90,10 +90,10 @@ test("预览加载或读取失败时不显示缓存的旧正文，支持空态",
 });
 
 
-test("只有根文件时仍展示主题记忆区域，明确是未上传快照而不是不支持查看", () => {
+test("只有根文件时仍展示纪律/习惯区域，明确是未上传快照而不是不支持查看", () => {
   const html = renderToStaticMarkup(createElement(MemoryFilesCard, { onRetry() {}, onPreview() {}, items: [
     { path: "MEMORY.md", source: "server", sha256: "abc", size: 3, version: 1, updated_at: null },
   ] }));
-  assert.ok(html.includes("主题记忆 · memory/"));
-  assert.ok(html.includes("尚未上传 memory/ 下的主题文件"));
+  assert.ok(html.includes("核心认知与场景习惯"));
+  assert.ok(html.includes("还没有服务端纪律/习惯快照"));
 });

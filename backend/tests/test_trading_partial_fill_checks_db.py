@@ -246,12 +246,18 @@ async def test_fully_invested_buy_partial_fill_persists_and_reconciles(
             assert fresh_order.frozen_remaining() == account.frozen_cash
 
             findings = await run_reconciliation(session)
-            related = [
-                finding
-                for finding in findings
-                if str(account_id) in str(finding)
-                or str(order_id) in str(finding)
-            ]
+            # 只按结构化字段判定归属：`str(order_id) in str(finding)` 会拿
+            # 「10」去命中别的账户的 initial_capital「1000000.00」或「0.00」，
+            # 把全量套件里无关账户的既有对账发现误判成本用例的问题。
+            def _is_related(finding: dict) -> bool:
+                row = finding.get("row") or {}
+                return (
+                    row.get("account_id") == str(account_id)
+                    or row.get("order_id") == str(order_id)
+                    or row.get("id") == str(order_id)
+                )
+
+            related = [finding for finding in findings if _is_related(finding)]
             assert related == [], f"合法中间态被对账误报：{related}"
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)

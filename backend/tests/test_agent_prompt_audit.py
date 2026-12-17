@@ -92,6 +92,8 @@ def _ctx(**overrides) -> WakeContext:
 #: 除该段外其余段落未动（可用 `git diff` 对照旧 golden 验证）。
 #: 主动记忆第二片再重生成一次：新增 discipline_list / discipline_propose / memory_scene 工具行，
 #: 本轮生效配置段追加纪律指针；有意行为变更，不是字节漂移。
+#: 成长闭环（#530）再重生成一次：工作区契约补 `memory/disciplines/<id>.md` 服务端权威、
+#: `memory/session|archive` 默认不召回、Skill/AGENTS 是行为契约三段；仍是有意行为变更。
 CASES = {
     "trading_held_full_context": (
         _ctx(),

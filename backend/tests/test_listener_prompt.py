@@ -205,3 +205,129 @@ def test_non_trader_prompt_keeps_brief_but_drops_playbooks() -> None:
     assert "- **风格**：激进短线" in prompt
     assert "允许打法" not in prompt
     assert "禁止" not in prompt
+
+
+# ---------------------------------------------------------------- 场景自动准备（L1）
+
+def test_scene_for_wake_maps_known_events_without_model_choice() -> None:
+    from app.agent.domain.discipline import SCENE_BUY, SCENE_REVIEW, SCENE_SCREEN
+    from app.agent.listener.prompt import scene_for_wake
+
+    assert scene_for_wake("schedule.trading_review", {}) == SCENE_REVIEW
+    assert scene_for_wake("human.directive", {"content": "收盘后帮我复盘"}) == SCENE_REVIEW
+    assert scene_for_wake("human.directive", {"content": "帮我选股，找三只"}) == SCENE_SCREEN
+    assert scene_for_wake("schedule.pre_plan", {}) == SCENE_BUY
+    assert scene_for_wake("schedule.open", {}) == SCENE_BUY
+    # 用户直接要求买入/下单也要在首轮按 buy 准备，而不是等 order 工具回包。
+    assert scene_for_wake("human.directive", {"content": "帮我买 600000，买 100 股"}) == SCENE_BUY
+    assert scene_for_wake("human.directive", {"content": "现在下单建仓"}) == SCENE_BUY
+    assert scene_for_wake("human.directive", {"content": "先不要买，等我确认"}) is None
+    assert scene_for_wake("human.directive", {"content": "今天别下单"}) is None
+    assert scene_for_wake("human.directive", {"content": "今天不用下单"}) is None
+    # 否定只在同一分句生效：否定分句之后的肯定请求仍要触发对应场景。
+    assert scene_for_wake("human.directive", {"content": "不是不要买，我要买入"}) == SCENE_BUY
+    assert scene_for_wake("human.directive", {"content": "不要买，帮我选股"}) == SCENE_SCREEN
+    assert scene_for_wake("human.directive", {"content": "不要买，不用下单"}) is None
+    # 复合请求同时命中 screen 与 buy，首轮要同时带回两类场景记忆。
+    from app.agent.listener.prompt import scenes_for_wake
+
+    assert scenes_for_wake("human.directive", {"content": "先帮我选股，再买入一只"}) == (
+        SCENE_SCREEN,
+        SCENE_BUY,
+    )
+    assert scenes_for_wake("human.directive", {"content": "今天先观望"}) == ()
+    # 泛聊/无关事件不盲注：没有明确意图就不准备场景记忆
+    assert scene_for_wake("human.directive", {"content": "在吗"}) is None
+    assert scene_for_wake("market.news_flash", {"content": "选股"}) is None
+    # 明确否定不触发
+    assert scene_for_wake("human.directive", {"content": "今天不要复盘"}) is None
+    assert scene_for_wake("human.directive", {"content": "先别选股"}) is None
+
+
+def test_scene_memory_section_is_short_traceable_and_bounded() -> None:
+    from app.agent.listener.prompt import (
+        SCENE_MEMORY_MAX_CHARS,
+        SCENE_MEMORY_TITLE,
+        _scene_memory_section,
+    )
+
+    payload = {
+        "source": "agent.discipline",
+        "scene": "buy",
+        "items": [
+            {
+                "id": "d-core",
+                "kind": "core_reminder",
+                "kind_label": "核心提醒",
+                "title": "不追秒板",
+                "reason": "用户明确偏好：开盘五分钟不追已经秒板的票",
+                "confirmation_label": "用户确认",
+                "invalid_when": "非硬限制，不阻止下单",
+            },
+            {
+                "id": "d-habit",
+                "kind": "check_habit",
+                "kind_label": "检查习惯",
+                "title": "看近 60 日涨停",
+                "reason": "复盘候选",
+                "confirmation_label": "Agent 归纳（待确认）",
+                "check": "limit_up_seal_within",
+                "check_params": {"days": 60, "min_times": 1},
+            },
+        ],
+    }
+    section = _scene_memory_section(payload)
+    assert section is not None
+    text = section.text
+    assert text.startswith(SCENE_MEMORY_TITLE)
+    assert "不追秒板" in text and "用户明确偏好" in text and "id=d-core" in text
+    assert "近 60 日" in text and "待确认" in text
+    assert "不阻止下单" in text
+    multi = _scene_memory_section({"scenes": ["screen", "buy"], "items": payload["items"]})
+    assert multi is not None and "场景：选股（screen）、买入（buy）。" in multi.text
+    # 没有有效项就不出整段（不拿空标题占预算）
+    assert _scene_memory_section({"items": []}) is None
+    assert _scene_memory_section(None) is None
+    # 预算上限：大量长记录也只渲染到上限，不无限膨胀首轮输入
+    huge = {
+        "items": [
+            {"id": f"d-{i}", "kind": "core_reminder", "title": "长" * 300, "reason": "原" * 300}
+            for i in range(20)
+        ]
+    }
+    rendered = _scene_memory_section(huge)
+    assert rendered is not None and len(rendered.text) <= SCENE_MEMORY_MAX_CHARS + len(SCENE_MEMORY_TITLE) + 20
+
+
+def test_scene_memory_injected_ids_only_reports_rendered_items() -> None:
+    from app.agent.listener.prompt import (
+        _scene_memory_section,
+        scene_memory_injected_ids,
+    )
+
+    many = {
+        "scene": "review",
+        "items": [
+            {"id": f"d-budget-{i}", "kind": "core_reminder", "title": f"习惯 {i}"}
+            for i in range(10)
+        ],
+    }
+    rendered = _scene_memory_section(many)
+    assert rendered is not None
+    shown = scene_memory_injected_ids(many)
+    assert len(shown) == 8  # 条数预算：只记真正进入提示的前 8 条
+    assert "d-budget-7" in rendered.text and "d-budget-8" not in rendered.text
+    assert all(item_id in rendered.text for item_id in shown)
+    assert all(item_id not in shown for item_id in ("d-budget-8", "d-budget-9"))
+
+    # 字符预算：首条超长时只渲染截断后的第一条，其余不能被审计误报成已注入。
+    long_items = {
+        "scene": "review",
+        "items": [
+            {"id": f"d-long-{i}", "kind": "core_reminder", "title": "长" * 700}
+            for i in range(3)
+        ],
+    }
+    assert scene_memory_injected_ids(long_items) == ["d-long-0"]
+    assert scene_memory_injected_ids({"items": []}) == []
+    assert scene_memory_injected_ids(None) == []

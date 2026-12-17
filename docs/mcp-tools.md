@@ -270,7 +270,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
 | 94 | `screen_fields` | category?（quote/flow/valuation/sector/profile）、phase?（P0/P1/P2） | fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/queryable/sortable/groupable/description）+ count + value_notes |
-| 95 | `screen_query` | **query**、account_id? | 传 account_id 走认证套用该账户 require_limit_up_within（account_context/account_constraints/items[].account_constraints）；不传不套规则；limit_up_seal_60d 三态 |
+| 95 | `screen_query` | **query**、account_id? | 传 account_id 套用该账户 require_limit_up_within（account_context/constraints）；不传也自动准备场景记忆（习惯不过滤候选）；limit_up_seal_60d 三态 |
 | 96 | `screen_explain` | **query**、account_id? | 传 account_id 附 account_context/account_constraints/excluded_by_account_constraints[]（not_met|unverified、窗口、hit_dates、gap/reason），empty_reason=account_constraint.excluded |
 | 97 | `screen_result_submit` | **request_id**、**status**（parsed/rejected/failed）、query?（DSL）、conditions?、unparsed?、confidence?、note? | 更新后的 `screen_request` 单条（status/query/conditions/unparsed/…）+ `deduped`；rejected 缺 unparsed 422，内容不同重复提交 409 |
 
@@ -415,7 +415,8 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 48 | `memory_file_delete` | path | 删除**自己**的一份记忆文件服务端快照（幂等）：`deleted=false` 表示服务端本来就没有，仍算成功、不要重试；只删快照不碰本地文件，归档到 `memory/archive/` 后调它，下次唤醒才不会把原文补回来 |
 | 100 | `discipline_list` | 无 | 列出自己的纪律与习惯规范记录（`memory/disciplines/*.md`）：核心提醒 / 检查习惯 / 有效约束 / 待验证复盘建议；`effective` 按 active、未过期、未被替代计算；有效约束只引用 `rule_id`，执行归交易规则闸门 |
 | 101 | `discipline_propose` | id, title, scenes, kind?, reason?, counterexample?, evidence?, check?, check_params?, source_ref?, supersedes?, expires_on? | 复盘提出待验证提醒或检查习惯（`kind` 仅 `review_suggestion` / `check_habit`，不能写 `core_reminder` / `active_constraint` / `rule_id`）；一次亏损不能自动升级为禁令，撤销后同 id 不能由复盘复活 |
-| 102 | `memory_scene` | **scene**（screen/buy/review）, codes?, as_of? | 场景必取有效项（不依赖向量/历史相似度），有标的时执行检查习惯并按与筛选/买入规则相同口径返回 hit / complete_no_hit / unknown；检查结果是提示不拦截下单 |
+| 102 | `memory_scene` | **scene**（screen/buy/review）, codes?, as_of? | 手动补看：默认只列有效项与未确认候选、暂停项（不依赖向量/历史相似度），有标的时执行检查习惯并返回 hit / complete_no_hit / unknown；已知场景的首轮输入/选股/买入回包已由系统准备，不需要先调它；检查结果是提示不拦截下单，`automatic=false` |
+| 108 | `discipline_feedback` | **item_id**, outcome=evidence\|counterexample, summary?, counterexample?, run_id?, evidence_refs? | 记录过程证据/反例：agent 只能追加（反例会让该条暂停生效），不能清除反例、修订或确认晋级；单次盈亏不会自动升级为硬规则；恢复/打回/升级由授权用户在纪律入口操作 |
 
 参数边界：
 - `watch_create.code`：6 位个股 / 指数短键 / `market`；其它 400 不落库，非个股 `conditions` 必填。
@@ -547,7 +548,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**107 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**108 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -574,8 +575,8 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **17** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **4** + 分析 **10** + 自省 **10** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **107 个**。
-- 107 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 交易 **9** + 行情 **17** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **4** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **108 个**。
+- 108 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
 - 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 109。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。

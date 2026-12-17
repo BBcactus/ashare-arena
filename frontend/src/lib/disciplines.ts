@@ -12,6 +12,19 @@ export const DISCIPLINE_KIND_LABEL: Record<string, string> = {
   active_constraint: "有效约束",
 };
 
+export const DISCIPLINE_CATEGORY_LABEL: Record<string, string> = {
+  core: "核心认知",
+  habit: "场景习惯",
+  lesson: "复盘教训",
+  constraint: "硬规则",
+};
+
+export const CONFIRMATION_LABEL: Record<string, string> = {
+  owner_confirmed: "用户确认",
+  user_explicit: "用户明确偏好",
+  agent_inferred: "Agent 归纳 · 待确认",
+};
+
 export const SCENE_LABEL: Record<string, string> = {
   screen: "选股",
   buy: "买入",
@@ -30,20 +43,39 @@ export interface DisciplineRecentCheck {
   trigger?: string | null;
 }
 
+export interface DisciplineRecentPreparation {
+  prepared_at: string | null;
+  scene: string | null;
+  automatic: boolean;
+  trigger: string | null;
+  candidate_count: number;
+  suspended_ids: string[];
+}
+
 export interface DisciplineItem {
   id: string;
   version: number;
   kind: string;
   kind_label: string;
+  category: string;
+  category_label: string;
   title: string;
   status: string;
+  status_label?: string;
   source: string;
   source_ref: string;
   scenes: string[];
   scene_labels: string[];
+  scope: Record<string, string>;
   reason: string;
   counterexample: string;
+  counterexamples: string[];
   evidence: string[];
+  evidence_refs: string[];
+  confidence: number;
+  confirmation_level: string;
+  confirmation_label: string;
+  invalid_when: string;
   check: string | null;
   check_params: Record<string, number>;
   rule_id: string | null;
@@ -52,10 +84,29 @@ export interface DisciplineItem {
   confirmed_by: string | null;
   updated_at: string | null;
   effective: boolean;
+  superseded?: boolean;
+  partially_superseded?: boolean;
+  superseded_by?: string[];
+  superseded_contexts?: Array<{
+    id: string;
+    scenes: string[];
+    scope: Record<string, string>;
+  }>;
+  pending?: boolean;
+  suspended?: boolean;
   expired: boolean;
   rule: TradeRule | null;
   rule_missing: boolean;
   recent_checks: DisciplineRecentCheck[];
+  recent_preparations: DisciplineRecentPreparation[];
+}
+
+export interface DisciplinePreparationFailure {
+  prepared_at: string | null;
+  scene: string | null;
+  automatic: boolean;
+  trigger: string | null;
+  error_type: string;
 }
 
 export interface DisciplinesPayload {
@@ -64,7 +115,10 @@ export interface DisciplinesPayload {
   count: number;
   active_count: number;
   by_kind: Record<string, number>;
+  by_category: Record<string, number>;
+  category_labels: Record<string, string>;
   kind_labels: Record<string, string>;
+  preparation_failures?: DisciplinePreparationFailure[];
 }
 
 export interface DisciplineCreateInput {
@@ -78,10 +132,19 @@ export interface DisciplineCreateInput {
   check_params?: Record<string, number>;
   rule_id?: string | null;
   expires_on?: string | null;
+  invalid_when?: string;
+  counterexamples?: string[];
+  evidence_refs?: string[];
+  scope?: Record<string, string>;
+  confidence?: number;
 }
 
 export type DisciplinePatchInput = Partial<
-  Omit<DisciplineCreateInput, "kind"> & { kind: string; status: string }
+  Omit<DisciplineCreateInput, "kind"> & {
+    kind: string;
+    status: "active" | "withdrawn" | "rejected";
+    confirmation_level: "owner_confirmed" | "user_explicit";
+  }
 >;
 
 export function useAgentDisciplines(agentId: AgentId | null) {
@@ -92,6 +155,29 @@ export function useAgentDisciplines(agentId: AgentId | null) {
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
+  });
+}
+
+export {
+  buildDisciplineFeedbackInput,
+  disciplineFeedbackError,
+} from "./discipline-feedback";
+export type {
+  DisciplineFeedbackDraft,
+  DisciplineFeedbackInput,
+  DisciplineFeedbackOutcome,
+} from "./discipline-feedback";
+import type { DisciplineFeedbackInput } from "./discipline-feedback";
+
+export function useRecordDisciplineFeedback(agentId: AgentId) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ itemId, input }: { itemId: string; input: DisciplineFeedbackInput }) =>
+      apiPost<DisciplineItem>(`/my/agents/${agentId}/disciplines/${itemId}/feedback`, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["user", "agent", agentId, "disciplines"] });
+      void qc.invalidateQueries({ queryKey: ["user", "agent", agentId, "memory"] });
+    },
   });
 }
 

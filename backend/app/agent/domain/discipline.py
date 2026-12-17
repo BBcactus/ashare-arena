@@ -50,7 +50,44 @@ KIND_LABELS = {
 
 STATUS_ACTIVE = "active"
 STATUS_WITHDRAWN = "withdrawn"
-DISCIPLINE_STATUSES = (STATUS_ACTIVE, STATUS_WITHDRAWN)
+STATUS_REJECTED = "rejected"
+DISCIPLINE_STATUSES = (STATUS_ACTIVE, STATUS_WITHDRAWN, STATUS_REJECTED)
+STATUS_LABELS = {STATUS_ACTIVE: "生效中", STATUS_WITHDRAWN: "已撤销", STATUS_REJECTED: "已打回"}
+
+#: 语义类别（视图分工，不拆存储文件）：core=重视什么 / habit=习惯怎么做 /
+#: lesson=经历与待验证教训 / constraint=绝不能做什么（引用 trade_rule）。
+CATEGORY_CORE = "core"
+CATEGORY_HABIT = "habit"
+CATEGORY_LESSON = "lesson"
+CATEGORY_CONSTRAINT = "constraint"
+CATEGORY_LABELS = {
+    CATEGORY_CORE: "核心认知",
+    CATEGORY_HABIT: "场景习惯",
+    CATEGORY_LESSON: "复盘教训",
+    CATEGORY_CONSTRAINT: "硬约束",
+}
+KIND_CATEGORY = {
+    KIND_CORE_REMINDER: CATEGORY_CORE,
+    KIND_CHECK_HABIT: CATEGORY_HABIT,
+    KIND_REVIEW_SUGGESTION: CATEGORY_LESSON,
+    KIND_ACTIVE_CONSTRAINT: CATEGORY_CONSTRAINT,
+}
+
+#: 确认级别：用户显式偏好/确认 → 立即生效且不因少用遗忘；agent 归纳 → 待观察候选，
+#: 需 owner 确认才能晋级；反例存在时既不生效也不能晋级。
+CONFIRMATION_OWNER = "owner_confirmed"
+CONFIRMATION_USER = "user_explicit"
+CONFIRMATION_AGENT = "agent_inferred"
+CONFIRMATION_LEVELS = (CONFIRMATION_OWNER, CONFIRMATION_USER, CONFIRMATION_AGENT)
+CONFIRMATION_LABELS = {
+    CONFIRMATION_OWNER: "授权用户确认",
+    CONFIRMATION_USER: "用户显式偏好",
+    CONFIRMATION_AGENT: "Agent 归纳（待确认）",
+}
+#: 显式 scope 维度（记录本身已按 agent 文件隔离；这里是声明式作用域，供展示与判定）。
+SCOPE_KEYS = ("owner", "agent", "room", "strategy", "account")
+MAX_SCOPE_VALUE_CHARS = 128
+DEFAULT_INFERRED_CONFIDENCE = 0.4
 
 SCENE_SCREEN = "screen"
 SCENE_BUY = "buy"
@@ -113,6 +150,55 @@ def _normalize_evidence(raw: Any) -> tuple[str, ...]:
     return tuple(x[:MAX_TEXT_CHARS] for x in out[:20])
 
 
+def _normalize_string_list(raw: Any, *, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        raise InvalidArgument(f"{field_name} 必须是字符串数组", code="discipline.invalid")
+    out = [str(x).strip() for x in raw if str(x).strip()]
+    return tuple(x[:MAX_TEXT_CHARS] for x in out[:20])
+
+
+def _normalize_scope(raw: Any) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise InvalidArgument("scope 必须是对象", code="discipline.invalid")
+    unknown = set(map(str, raw)) - set(SCOPE_KEYS)
+    if unknown:
+        raise InvalidArgument(
+            f"scope 含未知维度：{', '.join(sorted(unknown))}；可选 {', '.join(SCOPE_KEYS)}",
+            code="discipline.invalid",
+        )
+    out: dict[str, str] = {}
+    for key in SCOPE_KEYS:
+        value = raw.get(key)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        if len(text) > MAX_SCOPE_VALUE_CHARS:
+            raise InvalidArgument(
+                f"scope.{key} 超过 {MAX_SCOPE_VALUE_CHARS} 字", code="discipline.invalid"
+            )
+        out[key] = text
+    return out
+
+
+def _normalize_confidence(raw: Any) -> float:
+    if raw is None:
+        return -1.0
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise InvalidArgument("confidence 必须是 0–1 的数字", code="discipline.invalid")
+    value = float(raw)
+    if not (0.0 <= value <= 1.0):
+        raise InvalidArgument("confidence 必须在 0–1 之间", code="discipline.invalid")
+    return value
+
+
 def normalize_check_params(
     check: str, params: Mapping[str, Any] | None
 ) -> dict[str, int]:
@@ -164,6 +250,20 @@ class DisciplineItem:
     expires_on: date | None = None
     confirmed_by: str | None = None
     updated_at: str | None = None
+    confirmation_level: str = CONFIRMATION_OWNER
+    confidence: float = 1.0
+    invalid_when: str = ""
+    counterexamples: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+    scope: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def category(self) -> str:
+        return KIND_CATEGORY.get(self.kind, CATEGORY_LESSON)
+
+    @property
+    def is_confirmed(self) -> bool:
+        return self.confirmation_level in (CONFIRMATION_OWNER, CONFIRMATION_USER)
 
     def with_updates(self, **changes: Any) -> DisciplineItem:
         return replace(self, **changes)
@@ -173,14 +273,21 @@ class DisciplineItem:
             "id": self.id,
             "version": self.version,
             "kind": self.kind,
+            "category": self.category,
             "title": self.title,
             "status": self.status,
             "source": self.source,
             "source_ref": self.source_ref,
             "scenes": list(self.scenes),
+            "scope": dict(self.scope),
             "reason": self.reason,
             "counterexample": self.counterexample,
+            "counterexamples": list(self.counterexamples),
             "evidence": list(self.evidence),
+            "evidence_refs": list(self.evidence_refs),
+            "confidence": self.confidence,
+            "confirmation_level": self.confirmation_level,
+            "invalid_when": self.invalid_when,
             "check": self.check,
             "check_params": dict(self.check_params),
             "rule_id": self.rule_id,
@@ -193,7 +300,12 @@ class DisciplineItem:
     def to_payload(self) -> dict[str, Any]:
         payload = self.to_json()
         payload["kind_label"] = KIND_LABELS[self.kind]
+        payload["category_label"] = CATEGORY_LABELS[self.category]
+        payload["confirmation_label"] = CONFIRMATION_LABELS[self.confirmation_level]
         payload["scene_labels"] = [SCENE_LABELS[scene] for scene in self.scenes]
+        payload["status_label"] = STATUS_LABELS.get(self.status, self.status)
+        payload["pending"] = self.confirmation_level == CONFIRMATION_AGENT
+        payload["suspended"] = bool(self.counterexamples)
         return payload
 
 
@@ -220,8 +332,18 @@ def build_discipline(
     confirmed_by: str | None = None,
     version: int = 1,
     updated_at: str | None = None,
+    confirmation_level: str | None = None,
+    confidence: float | None = None,
+    invalid_when: str = "",
+    counterexamples: Sequence[str] | None = None,
+    evidence_refs: Sequence[str] | None = None,
+    scope: Mapping[str, Any] | None = None,
 ) -> DisciplineItem:
-    """构造并校验一条记录；复盘来源不允许直接产出有效约束/规则引用。"""
+    """构造并校验一条记录；复盘/agent 来源未确认时不能产出有效约束/规则引用。
+
+    确认级别缺省按来源推导：用户/owner 直接确认；review/agent 未确认 → 待观察候选。
+    置信度缺省：已确认为 1.0，待观察候选 0.4；反例列表非空表示当前被证据反证，不生效。
+    """
     if not _ID_RE.match(item_id or ""):
         raise InvalidArgument(
             "id 只能用 1–64 位小写字母、数字、下划线和连字符",
@@ -234,17 +356,36 @@ def build_discipline(
         )
     if source not in {"review", "owner", "user", "agent"}:
         raise InvalidArgument("source 非法", code="discipline.invalid")
-    confirmed = bool(confirmed_by)
+    if confirmation_level is None:
+        if confirmed_by:
+            confirmation_level = (
+                CONFIRMATION_USER if source == "user" else CONFIRMATION_OWNER
+            )
+        elif source in ("owner", "user"):
+            confirmation_level = (
+                CONFIRMATION_OWNER if source == "owner" else CONFIRMATION_USER
+            )
+        else:
+            confirmation_level = CONFIRMATION_AGENT
+    if confirmation_level not in CONFIRMATION_LEVELS:
+        raise InvalidArgument(
+            f"未知 confirmation_level {confirmation_level!r}", code="discipline.invalid"
+        )
+    if confirmation_level == CONFIRMATION_AGENT and source in ("owner", "user"):
+        raise InvalidArgument(
+            "owner/user 来源记录不能标为 Agent 归纳候选", code="discipline.invalid"
+        )
+    inferred = confirmation_level == CONFIRMATION_AGENT
     if (
-        source == "review"
-        and not confirmed
+        source in ("review", "agent")
+        and inferred
         and kind not in (KIND_REVIEW_SUGGESTION, KIND_CHECK_HABIT)
     ):
         raise InvalidArgument(
             "复盘只能形成待验证提醒或检查习惯，不能直接形成核心提醒或有效约束",
             code="discipline.review_cannot_constrain",
         )
-    if source == "review" and not confirmed and rule_id:
+    if source in ("review", "agent") and inferred and rule_id:
         raise InvalidArgument(
             "复盘建议不能携带交易规则，升级约束需用户确认",
             code="discipline.review_cannot_constrain",
@@ -278,6 +419,18 @@ def build_discipline(
     sc = [str(x).strip() for x in (supersedes or []) if str(x).strip()]
     if item_id in sc:
         raise InvalidArgument("不能 supersedes 自己", code="discipline.invalid")
+    counterexamples_t = _normalize_string_list(counterexamples, field_name="counterexamples")
+    if counterexamples_t and inferred and kind == KIND_ACTIVE_CONSTRAINT:
+        raise InvalidArgument(
+            "存在反例的候选不能晋级为有效约束", code="discipline.counterexample_blocks"
+        )
+    confidence_raw = _normalize_confidence(confidence)
+    if confidence_raw < 0:
+        confidence_value = (
+            DEFAULT_INFERRED_CONFIDENCE if confirmation_level == CONFIRMATION_AGENT else 1.0
+        )
+    else:
+        confidence_value = confidence_raw
     return DisciplineItem(
         id=item_id,
         version=max(1, int(version)),
@@ -297,6 +450,12 @@ def build_discipline(
         expires_on=expires_on,
         confirmed_by=confirmed_by,
         updated_at=updated_at,
+        confirmation_level=confirmation_level,
+        confidence=round(confidence_value, 3),
+        invalid_when=_clean_text(invalid_when, field_name="invalid_when", required=False),
+        counterexamples=counterexamples_t,
+        evidence_refs=_normalize_string_list(evidence_refs, field_name="evidence_refs"),
+        scope=_normalize_scope(scope),
     )
 
 
@@ -335,13 +494,33 @@ def render_discipline_file(item: DisciplineItem) -> str:
         lines.append(f"原因：{item.reason}")
     if item.expires_on:
         lines.append(f"有效期至：{item.expires_on.isoformat()}")
-    lines += ["", "## 反例", item.counterexample or "暂无", "", "## 修订记录", ""]
+    if item.invalid_when:
+        lines.append(f"失效条件：{item.invalid_when}")
+    scope_text = "、".join(f"{key}={value}" for key, value in item.scope.items())
+    if scope_text:
+        lines.append(f"作用域：{scope_text}")
+    lines.append(
+        f"类别：{CATEGORY_LABELS[item.category]}｜确认：{CONFIRMATION_LABELS[item.confirmation_level]}"
+        f"｜置信度：{item.confidence:g}"
+    )
+    if item.evidence_refs:
+        lines.append(f"过程证据：{', '.join(item.evidence_refs)}")
+    lines += ["", "## 反例", ""]
+    counter_lines: list[str] = []
+    if item.counterexample:
+        counter_lines.append(item.counterexample)
+    for example in item.counterexamples:
+        counter_lines.append(f"- 已观测反例：{example}")
+    lines.extend(counter_lines or ["暂无"])
+    lines += ["", "## 修订记录", ""]
     lines.append(
         f"- v{item.version} {updated_day} {item.status}（{item.source}"
         f"{'，' + item.confirmed_by if item.confirmed_by else ''}）"
     )
     if item.status == STATUS_WITHDRAWN:
         lines.append("  - 已明确撤销；旧版本不再生效，需重新授权才能恢复。")
+    elif item.status == STATUS_REJECTED:
+        lines.append("  - 已打回；不会被自动重新采用。")
     body = "\n".join(lines)
     payload = json.dumps(item.to_json(), ensure_ascii=False, sort_keys=True, indent=2)
     return f"{body}\n\n```arena-discipline\n{payload}\n```\n"
@@ -379,12 +558,18 @@ def parse_discipline_file(content: str) -> DisciplineItem | None:
             confirmed_by=raw.get("confirmed_by"),
             version=int(raw.get("version") or 1),
             updated_at=raw.get("updated_at"),
+            confirmation_level=raw.get("confirmation_level"),
+            confidence=raw.get("confidence"),
+            invalid_when=str(raw.get("invalid_when") or ""),
+            counterexamples=list(raw.get("counterexamples") or []),
+            evidence_refs=list(raw.get("evidence_refs") or []),
+            scope=raw.get("scope") or {},
         )
     except (InvalidArgument, TypeError, ValueError):
         return None
     status = raw.get("status")
-    if status == STATUS_WITHDRAWN:
-        item = replace(item, status=STATUS_WITHDRAWN)
+    if status in (STATUS_WITHDRAWN, STATUS_REJECTED):
+        item = replace(item, status=status)
     elif status != STATUS_ACTIVE:
         return None
     return replace(item, source_ref=str(raw.get("source_ref") or ""))
@@ -426,14 +611,27 @@ def is_expired(item: DisciplineItem, today: date) -> bool:
     return item.expires_on is not None and item.expires_on < today
 
 
-def effective_disciplines(
-    items: Sequence[DisciplineItem], *, scene: str, today: date
-) -> list[DisciplineItem]:
-    """场景直取有效项：不依赖向量/历史相似度/跨会话恢复。
+def scope_matches(item: DisciplineItem, context: Mapping[str, str] | None) -> bool:
+    """作用域确定性判定：声明的每个维度都必须由调用方给出**且相等**。
 
-    生效条件：status=active、scene 命中、未过期、未被另一条 active 记录 supersedes。
-    已撤销的旧版本即便还被别的笔记引用也不在规范目录/生效集合里。
+    每条 scope 都是硬性收窄（例如 scope={"account": "a1"} 只在 account=a1 时生效）。
+    调用方没给某维度（如通用选股没有 account_id）时无法证明命中，按不生效处理，
+    避免把「限定某账户/房间」的习惯悄悄扩散到所有场景；诊断里仍保留原 scope。
     """
+    for key, value in item.scope.items():
+        known = (context or {}).get(key)
+        if known is None or str(known).strip() != str(value).strip():
+            return False
+    return True
+
+
+def _scene_matched(
+    items: Sequence[DisciplineItem],
+    *,
+    scene: str,
+    today: date,
+    scope: Mapping[str, str] | None = None,
+) -> list[DisciplineItem]:
     if scene not in DISCIPLINE_SCENES:
         raise InvalidArgument(
             f"未知场景 {scene!r}；可选 {', '.join(DISCIPLINE_SCENES)}",
@@ -442,11 +640,77 @@ def effective_disciplines(
     active = [
         it for it in items if it.status == STATUS_ACTIVE and not is_expired(it, today)
     ]
-    superseded = {sid for it in active for sid in it.supersedes}
-    out = [
+    # 只有「已确认且无反例」的新记录才能替代旧记录：候选或已被反例暂停的修订
+    # 还没有资格让现行习惯失效，否则 Agent 自己写一条候选就能把 owner 的确认顶掉。
+    # 替代也必须在当前场景/作用域命中：限定账户 A 的修订不能把账户 B 的通用习惯顶掉，
+    # 否则 B 里原记录被压掉、修订又因 scope 不匹配而被过滤，两边都不生效。
+    superseded = {
+        sid
+        for it in active
+        if it.is_confirmed
+        and not it.counterexamples
+        and (not it.scenes or scene in it.scenes)
+        and scope_matches(it, scope)
+        for sid in it.supersedes
+    }
+    return [
         it
         for it in active
-        if it.id not in superseded and (not it.scenes or scene in it.scenes)
+        if it.id not in superseded
+        and (not it.scenes or scene in it.scenes)
+        and scope_matches(it, scope)
+    ]
+
+
+def effective_disciplines(
+    items: Sequence[DisciplineItem],
+    *,
+    scene: str,
+    today: date,
+    scope: Mapping[str, str] | None = None,
+) -> list[DisciplineItem]:
+    """场景直取有效项：不依赖向量/历史相似度/跨会话恢复。
+
+    生效条件：status=active、（用户确认或显式偏好）、无观测反例、scene 命中、
+    未过期、未被另一条 active 记录 supersedes。已撤销/被打回/仅 Agent 归纳的候选
+    不进有效集合（候选由 `candidate_disciplines` 单独给出，只作待观察）。
+    """
+    out = [
+        it
+        for it in _scene_matched(items, scene=scene, today=today, scope=scope)
+        if it.is_confirmed and not it.counterexamples
+    ]
+    return sorted(out, key=lambda x: (x.kind, x.id))
+
+
+def candidate_disciplines(
+    items: Sequence[DisciplineItem],
+    *,
+    scene: str,
+    today: date,
+    scope: Mapping[str, str] | None = None,
+) -> list[DisciplineItem]:
+    """Agent 自己归纳的待观察候选：未确认、无观测反例、未过期、未被替代。"""
+    out = [
+        it
+        for it in _scene_matched(items, scene=scene, today=today, scope=scope)
+        if not it.is_confirmed and not it.counterexamples
+    ]
+    return sorted(out, key=lambda x: (x.kind, x.id))
+
+
+def suspended_disciplines(
+    items: Sequence[DisciplineItem],
+    *,
+    scene: str,
+    today: date,
+    scope: Mapping[str, str] | None = None,
+) -> list[DisciplineItem]:
+    """本应生效但被观测反例暂时否定的记录（诊断可见，不参与自动准备）。"""
+    out = [
+        it
+        for it in _scene_matched(items, scene=scene, today=today, scope=scope)
+        if it.counterexamples
     ]
     return sorted(out, key=lambda x: (x.kind, x.id))
 

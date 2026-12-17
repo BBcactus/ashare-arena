@@ -130,11 +130,11 @@ related: [[risk-rules]], [[position-management]]
 
 ### 纪律与习惯（`memory/disciplines/*.md`）
 
-- 四类：`review_suggestion` / `core_reminder` / `check_habit` / `active_constraint`；五段正文 + `arena-discipline` JSON，存 `agent_memory_file`，不另建表。
-- 复盘只能 `discipline_propose` 提建议或检查习惯；owner 在 `/api/v1/my/agents/{id}/disciplines` 确认/修改/撤销（留 tombstone，不可复活，过期/被替代不生效）。
-- 带 `account_id` 选股自动附 `fact.scene_memory` 并写 `memory.scene_prepare`；买入/改单附 `fact.preparation` 并写 `memory.prepare_check`；手动 `memory_scene` 不算自动。提醒/习惯只提示不拦单，硬约束走规则闸门（SELL 不经过）。
-- `require_limit_up_within` 的 `complete_no_hit` 需逐日 `task_run(task_name='pools', status='ok')` 全量凭据（`written.zt>0`、无 `zt` 失败、完成 ≥15:05、库内行数 ≥写入数），否则 `unknown`；正证据仍 `hit`。
-- `memory/disciplines/*.md` 为保留命名空间：普通文件同步不可写/删，listener 以服务端为准覆盖本地（含墓碑）。
+- 四类：`core_reminder`（core，重视什么）、`check_habit`（habit，习惯怎么做）、`review_suggestion`（lesson，待验证经验）、`active_constraint`（constraint，必须引用 `trade_rule.id`）；五段正文 + `arena-discipline` JSON，存 `agent_memory_file`，不另建表，也不按 scene 拆文件。
+- 生效判定固定：`active` + 已确认 + 无 `counterexamples` + 未过期 + 未被替代 + scene/scope 命中（scope 失败关闭）。`confirmation_level=owner_confirmed|user_explicit` 立即有效，不要求先犯错、不因少用遗忘；`agent_inferred` 只是候选，单次盈亏不晋级。反例使其 suspended，`withdrawn`/`rejected` 留墓碑不复活；owner 可确认、纠正、撤销、写证据/反例，版本 +1 并审计。
+- 已知场景由系统准备：复盘、通用/账户选股、买入准备会在首轮动态输入或同一工具回包带短场景记忆（≤8 条/≤1200 字符，含理由/确认/失效条件/来源 id）和只读检查结果，不新增 LLM 调用；手动 `memory_scene` 只补候选/暂停项/具体标的检查，`automatic=false`。owner/Admin `recent_preparations` 区分自动注入与手动准备，`preparation_failures` 回显失败场景。`memory_search` 搜到 ≠ 自动执行。
+- 提醒/习惯只提示，不过滤候选、不拦单；硬约束仍走 `trade_rule` 闸门（SELL 不经过）。`complete_no_hit` 需逐日 `task_run(task_name='pools')` 全量凭据，否则 `unknown`；60 日涨停只是可选示例参数。
+- `memory/disciplines/*.md` 为保留命名空间：普通同步不可写/删，listener 以服务端为准覆盖本地（含墓碑）。
 
 ### 会话摘要与水位（主动记忆第二片）
 

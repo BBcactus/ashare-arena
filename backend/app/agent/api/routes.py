@@ -46,6 +46,7 @@ from app.agent.application.disciplines import (
     ListDisciplines,
     PrepareSceneMemory,
     ProposeDiscipline,
+    RecordDisciplineFeedback,
     UpdateDiscipline,
 )
 from app.agent.application.memory_files import (
@@ -1507,6 +1508,22 @@ class DisciplineProposalBody(BaseModel):
     source_ref: str = Field("", max_length=2000)
     supersedes: list[str] = Field(default_factory=list, max_length=20)
     expires_on: date | None = None
+    invalid_when: str = Field("", max_length=2000)
+    confidence: float | None = None
+    evidence_refs: list[str] = Field(default_factory=list, max_length=20)
+    scope: dict[str, str] = Field(default_factory=dict)
+
+
+class DisciplineFeedbackBody(BaseModel):
+    """agent 观察到的事实/反例反馈：只追加过程证据，不能清除反例、修订或确认晋级。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["evidence", "counterexample"] = "evidence"
+    summary: str = Field("", max_length=2000)
+    counterexample: str = Field("", max_length=2000)
+    run_id: str = Field("", max_length=200)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=20)
 
 
 class SceneMemoryBody(BaseModel):
@@ -1591,6 +1608,7 @@ async def withdraw_own_discipline(
             item_id,
             {"status": "withdrawn"},
             actor=f"agent:{identity.agent.id}",
+            agent_actor=True,
         )
         await audit_record(
             session,
@@ -1606,6 +1624,51 @@ async def withdraw_own_discipline(
         )
         await session.commit()
     return ok(fact=fact, evidence="已写入撤销 tombstone（更高版本）；旧笔记/旧摘要不能复活它")
+
+
+@router.post("/agents/{agent_id}/memory/disciplines/{item_id}/feedback")
+async def discipline_feedback(
+    body: DisciplineFeedbackBody, agent_id: UUID, item_id: str, identity: AgentIdentityDep
+):
+    """记录一次实际运行/检查的结果或反例（过程证据）。
+
+    agent 只能追加证据/反例：反例会让该条暂停生效，但不能自行清除反例、修订或确认晋级；
+    不会把候选自动升级成硬规则，也不会生成交易禁令。"""
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        repo = SqlAgentRepository(session)
+        fact = await RecordDisciplineFeedback(repo).execute(
+            agent_id,
+            item_id,
+            body.model_dump(),
+            actor=f"agent:{identity.agent.id}",
+            actor_type="agent",
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="discipline.feedback",
+                subject_type="agent_discipline",
+                subject_id=item_id,
+                result="success",
+                detail={
+                    "agent_id": str(agent_id),
+                    "outcome": fact["outcome"],
+                    "version": fact["version"],
+                    "run_id": body.run_id,
+                    "effective_after": fact["effective_after"],
+                    "evidence_refs_count": len(fact.get("evidence_refs") or []),
+                    "counterexamples_count": len(fact.get("counterexamples") or []),
+                },
+            ),
+        )
+        await session.commit()
+    return ok(
+        fact=fact,
+        evidence="反馈已写入修订记录并留审计；反例会让该条暂停生效，需授权用户确认/修订/撤销",
+    )
 
 
 @router.post("/agents/{agent_id}/memory/scene")

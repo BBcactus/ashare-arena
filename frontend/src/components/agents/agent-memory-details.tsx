@@ -79,8 +79,19 @@ function memoryFilePurpose(path: string): string {
   if (path === "SOUL.md") return "长期职责";
   if (path === "AGENTS.md") return "协作约定";
   if (path === "MEMORY.md") return "记忆索引";
+  if (path.startsWith("memory/disciplines/")) return "纪律与习惯";
+  if (path.startsWith("memory/session/")) return "会话摘要";
+  if (path.startsWith("memory/archive/")) return "归档";
   return path.startsWith("memory/") ? "主题记忆" : "工作区文件";
 }
+
+const MEMORY_BUCKETS = [
+  { key: "workspace", title: "工作区契约", match: (path: string) => !path.startsWith("memory/") },
+  { key: "core", title: "核心认知与场景习惯", match: (path: string) => path.startsWith("memory/disciplines/") },
+  { key: "lesson", title: "主题记忆", match: (path: string) => path.startsWith("memory/") && !path.startsWith("memory/disciplines/") && !path.startsWith("memory/session/") && !path.startsWith("memory/archive/") },
+  { key: "session", title: "会话摘要", match: (path: string) => path.startsWith("memory/session/") },
+  { key: "archive", title: "归档", match: (path: string) => path.startsWith("memory/archive/") },
+] as const;
 
 function MemoryFileListItem({ file, onPreview }: {
   file: AgentMemoryFile;
@@ -122,14 +133,20 @@ export function MemoryFilesCard({ items = [], loading, error, onRetry, onPreview
   onRetry: () => void;
   onPreview?: (file: AgentMemoryFile) => void;
 }) {
-  const workspace = items.filter((file) => !file.path.startsWith("memory/")).sort((a, b) => {
-    const rank = (path: string) => {
-      const index = WORKSPACE_FILES.indexOf(path);
-      return index < 0 ? WORKSPACE_FILES.length : index;
-    };
-    return rank(a.path) - rank(b.path) || a.path.localeCompare(b.path);
-  });
-  const memory = items.filter((file) => file.path.startsWith("memory/")).sort((a, b) => a.path.localeCompare(b.path));
+  const rank = (path: string) => {
+    const index = WORKSPACE_FILES.indexOf(path);
+    return index < 0 ? WORKSPACE_FILES.length : index;
+  };
+  const buckets = MEMORY_BUCKETS.map((bucket) => ({
+    ...bucket,
+    files: items
+      .filter((file) => bucket.match(file.path))
+      .sort((a, b) =>
+        bucket.key === "workspace"
+          ? rank(a.path) - rank(b.path) || a.path.localeCompare(b.path)
+          : a.path.localeCompare(b.path),
+      ),
+  }));
   return (
     <Card>
       <details open>
@@ -144,9 +161,9 @@ export function MemoryFilesCard({ items = [], loading, error, onRetry, onPreview
             <EmptyState message="还没有已上传的记忆文件" action={<Button variant="outline" size="sm" onClick={onRetry}>刷新</Button>} />
           ) : (
             <div className="space-y-3">
-              {([["工作区文件", workspace], ["主题记忆 · memory/", memory]] as const).map(([title, files]) => {
-                return files.length || title === "主题记忆 · memory/" ? (
-                  <section key={title} className="space-y-2">
+              {buckets.map(({ key, title, files }) => {
+                return files.length || key === "core" ? (
+                  <section key={key} className="space-y-2">
                     <h4 className="text-xs font-medium text-muted-foreground">
                       {title}（{files.length}）
                     </h4>
@@ -155,7 +172,7 @@ export function MemoryFilesCard({ items = [], loading, error, onRetry, onPreview
                         <MemoryFileListItem key={`${file.source}:${file.path}`} file={file} onPreview={onPreview} />
                       ))}</ul>
                     ) : (
-                      <EmptyState inline message="尚未上传 memory/ 下的主题文件"
+                      <EmptyState inline message="还没有服务端纪律/习惯快照；确认后才会进入场景准备"
                         action={<Button variant="outline" size="sm" onClick={onRetry}>刷新</Button>} />
                     )}
                   </section>

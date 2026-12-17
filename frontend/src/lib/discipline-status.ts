@@ -1,7 +1,8 @@
 /**
  * 纪律/习惯记录在界面上的「状态口径」纯函数（不 import react/query，node --test 可直测）。
  *
- * 后端的 `effective` 只表示「未撤销、未过期、未被替代」，并不等于「已经在限制委托」：
+ * 后端的 `effective` 表示「active + 已确认/显式偏好 + 无观测反例 + 未过期 + 未被替代」，
+ * 仍不等于「已经在限制委托」：
  * - 复盘建议未确认时只是待验证建议；
  * - 核心提醒 / 已确认的建议只作提醒；
  * - 检查习惯会在场景前自动执行并留证据，但不是硬约束；
@@ -15,9 +16,12 @@ export interface DisciplineStatusItem {
   kind: string;
   status: string;
   effective: boolean;
+  pending?: boolean;
+  suspended?: boolean;
   expired: boolean;
   source: string;
   confirmed_by: string | null;
+  confirmation_level?: string;
   rule?: { enabled?: boolean } | null;
   rule_missing?: boolean;
 }
@@ -27,6 +31,8 @@ export type DisciplineBadgeVariant = "default" | "secondary" | "destructive" | "
 export interface DisciplineStanding {
   key:
     | "withdrawn"
+    | "rejected"
+    | "suspended"
     | "expired"
     | "superseded"
     | "pending_suggestion"
@@ -57,6 +63,26 @@ export function disciplineStanding(item: DisciplineStatusItem): DisciplineStandi
       inactive: true,
     };
   }
+  if (item.status === "rejected") {
+    return {
+      key: "rejected",
+      label: "已打回",
+      variant: "outline",
+      restrictsOrders: false,
+      pending: false,
+      inactive: true,
+    };
+  }
+  if (item.suspended) {
+    return {
+      key: "suspended",
+      label: "反例暂停",
+      variant: "destructive",
+      restrictsOrders: false,
+      pending: false,
+      inactive: true,
+    };
+  }
   if (item.expired) {
     return {
       key: "expired",
@@ -65,6 +91,16 @@ export function disciplineStanding(item: DisciplineStatusItem): DisciplineStandi
       restrictsOrders: false,
       pending: false,
       inactive: true,
+    };
+  }
+  if (item.pending) {
+    return {
+      key: item.kind === "review_suggestion" ? "pending_suggestion" : "pending_constraint",
+      label: item.kind === "review_suggestion" ? "待确认建议" : "待确认",
+      variant: "outline",
+      restrictsOrders: false,
+      pending: true,
+      inactive: false,
     };
   }
   if (!item.effective) {
@@ -77,7 +113,10 @@ export function disciplineStanding(item: DisciplineStatusItem): DisciplineStandi
       inactive: true,
     };
   }
-  const confirmed = item.source === "owner" || Boolean(item.confirmed_by);
+  const confirmed =
+    item.confirmation_level === "owner_confirmed" ||
+    item.confirmation_level === "user_explicit" ||
+    (!item.confirmation_level && (item.source === "owner" || Boolean(item.confirmed_by)));
   if (item.kind === "active_constraint") {
     if (!confirmed) {
       return {

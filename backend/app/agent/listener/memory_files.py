@@ -254,12 +254,16 @@ def memory_index_from_files(
     # 要用时显式 `memory_search(source="session")` 或直接 Read。`memory/archive/**` 是
     # 平台模板被改过时的留档副本（listener 2.0），同样不进索引——否则「归档」会被当成
     # 现行结论读回来。回看用 Read 打开具体文件。
+    # `memory/disciplines/**` 由场景记忆/纪律工具按「已确认生效」口径给正文与来源；
+    # 通用索引只列路径会把 withdrawn/rejected 墓碑也带进来，还诱导模型去读文件而不是
+    # 用服务端口径。要查候选/反例用 `discipline_list`/`memory_scene`。
     others = sorted(
         path
         for path in files
         if path.startswith(MEMORY_DIR_PREFIX)
         and not path.startswith("memory/session/")
         and not is_archive_path(path)
+        and not is_reserved_memory_path(path)
     )
     if others:
         if not lines:

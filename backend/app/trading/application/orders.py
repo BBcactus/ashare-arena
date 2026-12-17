@@ -739,6 +739,7 @@ async def _buy_risk_gates(
         today=today,
         now=now,
         limit_up_history=limit_up_history,
+        scope={"account": str(account_id)},
     )
 
 

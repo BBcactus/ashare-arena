@@ -13,6 +13,8 @@ from sqlalchemy import text
 from app.agent.api.admin_agent_routes import admin_agent_disciplines
 from app.core.config import settings
 from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import NotFound
 from app.shared.kernel.jwt import encode_token
@@ -202,6 +204,22 @@ async def test_owner_discipline_lifecycle_and_audit(
     assert data["count"] == 1 and data["active_count"] == 1
     assert data["items"][0]["id"] == "d-no-chase"
 
+    feedback = await api_client.post(
+        f"{base}/d-no-chase/feedback",
+        json={
+            "outcome": "evidence",
+            "summary": "买入前检查通过",
+            "run_id": "run-530",
+            "evidence_refs": ["memory/2026-12-17-review.md"],
+        },
+        headers=fixture.user_headers,
+    )
+    assert feedback.status_code == 200, feedback.text
+    feedback_item = feedback.json()["data"]
+    assert feedback_item["effective_after"] is True
+    assert "run-530" in feedback_item["evidence_refs"]
+    assert "memory/2026-12-17-review.md" in feedback_item["evidence_refs"]
+
     patched = await api_client.patch(
         f"{base}/d-no-chase",
         json={"title": "不追高开秒板（修订）", "scenes": ["buy"]},
@@ -209,7 +227,7 @@ async def test_owner_discipline_lifecycle_and_audit(
     )
     assert patched.status_code == 200, patched.text
     assert patched.json()["data"]["title"] == "不追高开秒板（修订）"
-    assert patched.json()["data"]["version"] == 2
+    assert patched.json()["data"]["version"] == 3
 
     removed = await api_client.delete(f"{base}/d-no-chase", headers=fixture.user_headers)
     assert removed.status_code == 200, removed.text
@@ -226,7 +244,12 @@ async def test_owner_discipline_lifecycle_and_audit(
                 )
             )
         ).scalars().all()
-    assert actions == ["discipline.update", "discipline.update", "discipline.withdraw"]
+    assert actions == [
+        "discipline.update",
+        "discipline.feedback",
+        "discipline.update",
+        "discipline.withdraw",
+    ]
 
 
 async def test_owner_constraint_validates_rule_reference(
@@ -341,12 +364,38 @@ async def test_agent_propose_scene_confirm_and_owner_only_guard(
     assert agent_del.status_code == 403
     assert "discipline.owner_only" in agent_del.text
 
+    # owner 自己触发的账户选股准备以 owner user id 记 actor，但仍应归属本 Agent。
+    async with session_scope() as session:
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(fixture.owner_user_id),
+                action="memory.scene_prepare",
+                subject_type="agent_scene",
+                subject_id="screen",
+                result="success",
+                detail={
+                    "agent_id": str(fixture.agent_id),
+                    "scene": "screen",
+                    "automatic": False,
+                    "trigger": "manual",
+                    "item_ids": ["d-habit"],
+                },
+            ),
+        )
+        await session.commit()
+
     # owner GET 合并最近复核结果（来自 memory.scene_prepare 审计）
     listed = await api_client.get(owner_base, headers=fixture.user_headers)
     item = {it["id"]: it for it in listed.json()["data"]["items"]}["d-habit"]
     assert item["recent_checks"], "应合并场景复核审计作为最近复核结果"
     assert item["recent_checks"][0]["scene"] == "buy"
     assert item["recent_checks"][0]["status"] == "unknown"
+    # 「实际是否自动注入」按审计 item_ids 单独给出，手动查询不能冒充自动准备。
+    assert item["recent_preparations"][0]["scene"] == "screen"
+    assert item["recent_preparations"][0]["automatic"] is False
+    assert item["recent_preparations"][0]["trigger"] == "manual"
 
     async with session_scope() as session:
         scene_actions = (
