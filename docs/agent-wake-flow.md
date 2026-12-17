@@ -2,7 +2,7 @@
 title: 唤醒流转与会话管理
 aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
 status: implemented
-updated: 2026-12-16
+updated: 2026-12-17
 tags: [domain/agent, domain/events, doc/design]
 code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
 ---
@@ -499,6 +499,25 @@ listener 从 claim 取得触发事实、会话号和当次权限，再调用身�
 - 其他近期事件只提示增量与 `event_list` 查询入口。进程内游标记录上轮见过的最大事件 ID，窗口最多 10 条。desk 和笔记由 Agent 按需读取，记忆文件在有索引时提供入口。
 - 承诺到点（`agent.agenda_due` 且 payload 带 `commitment_id`）在 full 与 resume 都追加「## 本轮任务：兑现承诺」动态段：标题、一次/每交易日、北京时间截止、议程 id、必须实际调用的只读工具与必须落库的产物；明确自称完成、`agenda_done`、`wake_done`、只写文件都不算完成。普通议程没有该字段，整段不出现。
 - 静态段由传输能力决定如何注入。全量长度检查由 `ARENA_PROMPT_MAX_CHARS` 配置（默认 100,000 字符）；实际快照可在运行账的 Prompt 审计中查看。[Prompt 管理](prompt-management.md)
+
+#### 4.1.1 场景记忆：从 #529 实测缺口到本链路（2026-12-17）
+
+先分开两件事：**概念目标**是「已知动作/场景到达时，平台主动把该 Agent 的短习惯和只读事实送进首轮输入」；**当前实现**只覆盖复盘、通用/账户选股、买入准备这三类可确定识别的入口，不是所有对话都注入。普通聊天、行情批、其它 `schedule.*` 不猜意图，避免把无关场景变成固定偏见。
+
+#529 用真实 2.0.0 分发包 + 假 ACP 记录器实测到的基线（这是**修复前现状**，不是目标态）：
+
+| 实测缺口（#529 基线） | 本链路修复 | 验收证据 |
+|---|---|---|
+| 复盘/定时复盘/续用轮里，system 与动态 user 都没有习惯标题或正文，只多一行 `memory/disciplines/<id>.md` 索引路径 | 服务端 prompt 快照按唤醒事件映射场景，调用 `PrepareSceneContext`，把有效条目渲染进 dynamic user 的「## 本轮场景记忆（平台已自动准备）」；full 与 resume 都带，system 不带 | `backend/tests/test_server_prompt_snapshot.py::test_review_scene_memory_is_ready_in_first_prompt_without_tool_call`；`backend/tests/test_listener.py::test_acp_receives_server_scene_memory_dynamic_section_first_turn` |
+| 通用文案让模型自己调 `memory_scene`，是否准备取决于模型记不记得 | 已知事件由服务端入口赋值场景；`memory_scene` 只补候选、被反例暂停项和具体标的检查 | 同上 + `backend/tests/test_listener_prompt.py` 的场景映射/否定/泛聊用例 |
+| 撤销后的 tombstone 仍出现在记忆索引路径里 | 默认记忆索引不列 `memory/disciplines/**`；撤销后场景段也不出现 | `test_server_prompt_snapshot` 把文件改为 `withdrawn` 后断言下一轮无场景段 |
+| 不带 `account_id` 的通用选股没有场景记忆 | 新增 Agent 身份入口 `/analysis/screen/agent/query` 与 `/analysis/screen/agent/explain`，MCP 无账户时走该入口并同调用返回 `scene_memory` | `backend/tests/test_memory_rule_e2e_api_db.py`、`backend/tests/test_mcp_tools_inventory.py::test_screen_query_returns_server_scene_memory_in_same_call` |
+| 工具回包只给习惯标题，理由/确认/检查细节不透传 | `reminders_detail` 带标题、理由、来源、确认级别、置信度；检查逐标的保留 gap/unknown | `backend/tests/test_memory_rule_e2e_api_db.py` 与 `test_mcp_tools_inventory` 的返回体断言 |
+| 反例不参与生效判定 | 有 `counterexamples` 即 suspended，不注入、不执行检查；候选/被反例暂停的修订也不能 supersede 现行记录 | `backend/tests/test_disciplines.py` 反例阻断与替代资格用例 |
+
+边界与失败方式：场景段最多 8 条、1200 字符，条目只含标题/类型/理由/来源/确认/失效条件，不展开证据正文；准备失败只记 warning 并退回「本轮无场景段」，不阻塞认领或交易。每次自动准备写 `memory.scene_prepare` 审计（`automatic=true`，trigger 为 `wake:<event>` 或 `screen.generic`），手动 `memory_scene` 仍记 `automatic=false`。`memory_search` 搜到只代表可检索，不代表会自动执行——两者不要混为一谈。
+
+> 真实分发包的 listener→ACP 复测由 #529 侧继续记录；本条只声明本 PR 已用服务端快照测试 + fake ACP 记录器覆盖「首轮实际收到什么」，不把小范围假 ACP 结果写成真实用户设备已验收。
 
 ### 4.2 旧版 prompt 样例（历史对照）
 

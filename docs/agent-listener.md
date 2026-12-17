@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-16
+updated: 2026-12-17
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -334,11 +334,13 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 |---|---|
 | `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{agent-<id>}.lock`，与启动目录、apikey 都无关**（跟着 `--workdir` 走会挡不住换目录双跑；跟着 apikey 指纹走会挡不住重装换 key 双跑，见 §13.6 坑 4）。`agent_id` 未知时先解析身份再抢锁 |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
-| `prompt.py` | 分段 prompt（system 12 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工作区与长期记忆 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / owner 持久指令）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价与 09:15–09:20、09:25–09:30 两段可挂可撤窗口内限量自主（带 N）+ 不可撤竞价锁与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4）。群聊轮另加条件静态段 `room`（房间名 + 成员 + @ 唤醒规则 + 群聊规则，紧跟 `owner`；payload 无 `room_id` 时不出现），room 指纹进 `rebuild_key`（`docs/design/agent-room-event-hub.md` §3.3） |
+| `prompt.py` | 分段 prompt（system 12 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工作区与长期记忆 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / 本轮场景记忆 / owner 持久指令）+ 事件计数提示；**事件正文与主题记忆仍不整包注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉），但已知场景到达时服务端会把「本轮场景记忆」短段（有效核心认知/习惯/约束 + 来源/确认/失效条件，≤8 条、≤1200 字符）直接放进 full 与 resume 的动态 user 输入，不靠模型先调 `memory_scene`；`access=held` 时第 2 段写明「连续竞价与 09:15–09:20、09:25–09:30 两段可挂可撤窗口内限量自主（带 N）+ 不可撤竞价锁与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4）。群聊轮另加条件静态段 `room`（房间名 + 成员 + @ 唤醒规则 + 群聊规则，紧跟 `owner`；payload 无 `room_id` 时不出现），room 指纹进 `rebuild_key`（`docs/design/agent-room-event-hub.md` §3.3） |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
 | `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key-file ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key --workdir ~/.arena-runs` |
 
 一次唤醒的落盘结构：`{workdir}/{wake-N}/prompt.md`、`stdout.log`、`stderr.log`。
+
+**场景记忆的实测基线（#529，修复前）**：用真实 2.0.0 分发包 + 假 ACP 记录器跑复盘、`schedule.trading_review` 与续用轮时，system 与动态 user 都没有习惯标题/正文，动态 user 只多一行 `memory/disciplines/<id>.md` 索引路径（撤销后的墓碑也出现）；盘前/复盘文案仍让模型自己发起 `memory_scene`。2.1.0 起服务端先按唤醒事件准备好短段，listener 只是把 full/resume 的 `prompt_dynamic` 原样交给 ACP，不新增一次模型调用；修复后的 ACP 首轮形状由 `tests/test_listener.py::test_acp_receives_server_scene_memory_dynamic_section_first_turn`（system 只有身份、动态段有习惯、只有一次 ACP 调用）与服务端侧 `tests/test_server_prompt_snapshot.py` 成对守住。真实用户设备/真实 CLI 的复测不在本片结论内，仍归 #529。
 
 **权限分级已闭环**：
 
@@ -1263,7 +1265,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
   自建资产（`tools/`、自建 Skill、`runs/`、`outputs/`、程序依赖、CLI 原生会话）只给可见迁移提示、
   不伪称自动恢复。静态提示/技能契约加版本锚点 `PROMPT_CONTRACT_VERSION`，2.0 的硬契约变化
   **至多触发一次**带原因与交接卡的会话重建，之后重启/重连稳定续用；`workspace_migration` 能力位
-  让服务端识别「这一版 listener 懂迁移边界」。1.2.28：到点承诺的 full/resume prompt 补「本轮任务：兑现承诺」动态段——只读工具、产物、北京截止与议程 id；1.2.27：`memory/disciplines/` 纪律与习惯保留命名空间只随服务端同步并权威覆盖本地（本地手改/删除不上传、不复活 withdrawn 墓碑），普通记忆同步不能写/删该目录；配置快照与复盘提示接入 `discipline_list`/`discipline_propose`/`memory_scene`，唤醒工具分组带上主动记忆工具；1.2.26：`memory/session/` 摘要只读下发，普通同步不上传/不删除，撤回或失权后服务端不再下发的本地副本会在下次唤醒同步时删除；1.2.25：主动回忆段对撤回消息只给标识/时间、交接卡与摘要不抄撤回正文；1.2.24：批成员正文被截断时在 prompt 里自称「已截断」并给出 `event_list(event_ids=[...])` 取详情入口；1.2.22：混合批次逐条渲染所有成员的类型/关键信息与行情成员 event_id、上下文预算超限时明确列出剩余成员待续批、prompt 支持静默期未读普通事件补看段）。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  让服务端识别「这一版 listener 懂迁移边界」。2.1.0：已知场景（复盘 / 通用选股 / 买入准备）在首轮动态 user 输入自动带「本轮场景记忆」，system 段仍只放身份与行为契约；场景由唤醒事件或服务端入口确定性赋值，泛聊不盲注，撤销/反例/过期不注入；1.2.28：到点承诺的 full/resume prompt 补「本轮任务：兑现承诺」动态段——只读工具、产物、北京截止与议程 id；1.2.27：`memory/disciplines/` 纪律与习惯保留命名空间只随服务端同步并权威覆盖本地（本地手改/删除不上传、不复活 withdrawn 墓碑），普通记忆同步不能写/删该目录；配置快照与复盘提示接入 `discipline_list`/`discipline_propose`/`memory_scene`，唤醒工具分组带上主动记忆工具；1.2.26：`memory/session/` 摘要只读下发，普通同步不上传/不删除，撤回或失权后服务端不再下发的本地副本会在下次唤醒同步时删除；1.2.25：主动回忆段对撤回消息只给标识/时间、交接卡与摘要不抄撤回正文；1.2.24：批成员正文被截断时在 prompt 里自称「已截断」并给出 `event_list(event_ids=[...])` 取详情入口；1.2.22：混合批次逐条渲染所有成员的类型/关键信息与行情成员 event_id、上下文预算超限时明确列出剩余成员待续批、prompt 支持静默期未读普通事件补看段）。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
   `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。扫描按版本号 token 匹配
@@ -1690,7 +1692,7 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   `GET /api/v1/agent/environment` 才是组装时才调的完整快照）。
 - **契约版本锚点 `PROMPT_CONTRACT_VERSION`（listener 2.0）**：静态段首行写「提示词契约版本 **2.0**」，
   对应 `prompt.py` 的 `PROMPT_CONTRACT_VERSION`（与 `listener/__init__.py` 的 `__version__` major 对齐）。
-  它和 `PROMPT_BUILD_VERSION` 是两件事：`PROMPT_BUILD_VERSION`（当前 11）是**缓存键**——只在静态段结构/文案
+  它和 `PROMPT_BUILD_VERSION` 是两件事：`PROMPT_BUILD_VERSION`（当前 12）是**缓存键**——只在静态段结构/文案
   真变时 +1，触发一次性的会话重建；`PROMPT_CONTRACT_VERSION` 是**给人看的语义版本**，用来解释「为什么这一轮
   换了会话」。硬契约变化（如 2.0 的迁移边界、分层提醒）**至多触发一次**带原因（progress「配置需要重建会话
   （old→new）」）与最小有界交接卡的重建，之后普通重启、软配置（brief / 打法 / 订阅 / 盯盘 / 显示名）变化
