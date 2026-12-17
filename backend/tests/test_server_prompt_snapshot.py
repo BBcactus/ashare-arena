@@ -1160,6 +1160,82 @@ async def test_review_scene_memory_is_ready_in_first_prompt_without_tool_call():
         assert prepared["trigger"] == "wake:schedule.trading_review"
 
 
+@pytest.mark.asyncio(loop_scope="session")
+async def test_scene_prepare_audit_only_records_ids_rendered_into_prompt():
+    """审计 item_ids 只记真正渲染进首轮输入的习惯，不能把预算外的有效项报成已注入。"""
+    from app.agent.domain.discipline import build_discipline, render_discipline_file
+    from app.agent.domain.memory_files import sha256_of
+    from app.agent.infrastructure.models import AgentMemoryFile
+    from app.shared.infra.models import AuditLog
+
+    agent_id, headers = await create_agent()
+    item_ids = [f"d-budget-{i}" for i in range(10)]
+    async with session_scope() as session:
+        for index, item_id in enumerate(item_ids):
+            item = build_discipline(
+                item_id=item_id,
+                kind="core_reminder",
+                title=f"预算习惯 {index}",
+                source="owner",
+                scenes=["review"],
+                confirmed_by="alice",
+            )
+            content = render_discipline_file(item)
+            session.add(
+                AgentMemoryFile(
+                    agent_id=agent_id,
+                    path=f"memory/disciplines/{item_id}.md",
+                    content=content,
+                    sha256=sha256_of(content),
+                    version=1,
+                    size=len(content.encode("utf-8")),
+                )
+            )
+    await enqueue(
+        agent_id,
+        content="收盘复盘",
+        event_type="schedule.trading_review",
+        origin="scheduler",
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test/api/v1"
+    ) as client:
+        claimed = (
+            await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+        ).json()["data"]["items"][0]
+        snapshot = (
+            await client.post(
+                f"agent/runs/{claimed['run_id']}/prompt",
+                headers=headers,
+                json={"memory_enabled": True},
+            )
+        ).json()["data"]
+    user = snapshot["full"]["user"]
+    shown = [item_id for item_id in item_ids if item_id in user]
+    assert 0 < len(shown) < len(item_ids)  # 10 条超过条数预算，提示里只出现部分
+    async with session_scope() as session:
+        audits = (
+            await session.execute(
+                select(AuditLog)
+                .where(
+                    AuditLog.action == "memory.scene_prepare",
+                    AuditLog.result == "success",
+                    AuditLog.subject_type == "agent_scene",
+                    AuditLog.subject_id == "review",
+                )
+                .order_by(AuditLog.id.desc())
+            )
+        ).scalars().all()
+    detail = next(
+        row.detail for row in audits if str(row.detail.get("agent_id")) == str(agent_id)
+    )
+    assert detail["item_ids"] == shown
+    assert detail["eligible_item_ids"] == item_ids
+    assert detail["reminder_count"] == len(shown)
+
+
 @pytest.mark.skipif(
     os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
 )

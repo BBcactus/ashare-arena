@@ -53,6 +53,7 @@ from app.agent.listener.prompt import (
     room_context_from_payload,
     room_prompt_signature,
     scene_for_wake,
+    scene_memory_injected_ids,
     section_spans,
     split_prompt,
     split_sections,
@@ -493,6 +494,7 @@ async def issue_prompt(
                     agent.id, scene=scene, account_id=account_id
                 )
                 scene_memory = {**fact, "source": "agent.discipline"}
+                injected_ids = scene_memory_injected_ids(scene_memory)
                 await audit_record(
                     session,
                     AuditRecord(
@@ -508,8 +510,9 @@ async def issue_prompt(
                             "automatic": True,
                             "trigger": f"wake:{wake_event_type or 'unknown'}",
                             "account_id": str(account_id) if account_id else None,
-                            "item_ids": fact["item_ids"],
-                            "reminder_count": len(fact["items"]),
+                            "item_ids": injected_ids,
+                            "eligible_item_ids": fact["item_ids"],
+                            "reminder_count": len(injected_ids),
                             "candidate_count": fact["candidate_count"],
                             "suspended_ids": [item["id"] for item in fact["suspended"]],
                             "checks": [],

@@ -79,6 +79,14 @@ def _runtime_scope(raw: Mapping[str, Any] | None) -> dict[str, str]:
     return scope
 
 
+def _item_agent_scope_matches(item: DisciplineItem, agent_id: UUID | str | None) -> bool:
+    """记录自身的显式 agent 作用域必须等于当前 Agent（未写则是隐式当前 Agent）。"""
+    if agent_id is None:
+        return True
+    item_agent = item.scope.get("agent")
+    return item_agent is None or item_agent == str(agent_id)
+
+
 def _agent_scope_allows(
     item: DisciplineItem,
     replacement: DisciplineItem,
@@ -161,6 +169,7 @@ def _runtime_effective(
         or is_expired(item, today)
         or not item.is_confirmed
         or item.counterexamples
+        or not _item_agent_scope_matches(item, agent_id)
     ):
         return False
     for replacement in items:
@@ -221,6 +230,7 @@ class ListDisciplines:
                 and item.id not in superseded
                 and item.is_confirmed
                 and not item.counterexamples
+                and _item_agent_scope_matches(item, agent_id)
             )
             related = [
                 r

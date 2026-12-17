@@ -641,6 +641,16 @@ async def test_replacement_scoped_to_other_agent_does_not_cover_unscoped_item() 
         actor="alice",
     )
     assert feedback["effective_after"] is True
+    foreign = next(it for it in listed["items"] if it["id"] == "d-other-agent-repl")
+    assert foreign["effective"] is False
+    assert "d-other-agent-repl" not in prepared["item_ids"]
+    foreign_feedback = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-other-agent-repl",
+        {"outcome": "evidence", "summary": "显式别的 Agent 作用域不会被本 Agent 注入"},
+        actor="alice",
+    )
+    assert foreign_feedback["effective_after"] is False
 
 
 async def test_scoped_replacement_only_supersedes_where_it_matches() -> None:

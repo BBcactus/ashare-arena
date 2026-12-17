@@ -2743,16 +2743,18 @@ def _scene_item_line(item: Mapping[str, Any]) -> str:
     return head
 
 
-def _scene_memory_section(scene_memory: Mapping[str, Any] | None) -> PromptSection | None:
-    """把应用层自动准备的有效场景记忆渲染成有界动态段；没有有效项则整段不出现。"""
+def _scene_memory_rendered(
+    scene_memory: Mapping[str, Any] | None,
+) -> tuple[list[str], list[str]]:
+    """按预算渲染场景记忆，并返回真正进入提示的条目 id（供渲染与审计共用）。"""
     if not isinstance(scene_memory, Mapping):
-        return None
+        return [], []
     raw_items = scene_memory.get("items")
     if not isinstance(raw_items, list):
-        return None
+        return [], []
     items = [item for item in raw_items if isinstance(item, Mapping)]
     if not items:
-        return None
+        return [], []
     scene = str(scene_memory.get("scene") or "")
     scene_label = SCENE_LABELS.get(scene, scene)
     lines = [
@@ -2764,19 +2766,37 @@ def _scene_memory_section(scene_memory: Mapping[str, Any] | None) -> PromptSecti
         ),
     ]
     used = len(SCENE_MEMORY_TITLE) + len(lines[1])
-    shown = 0
+    shown_ids: list[str] = []
     for item in items[:SCENE_MEMORY_MAX_ITEMS]:
         line = _scene_item_line(item)
         if used + len(line) > SCENE_MEMORY_MAX_CHARS:
-            if shown == 0:
+            if not shown_ids:
                 line = line[: max(0, SCENE_MEMORY_MAX_CHARS - used - 1)] + "…"
                 lines.append(line)
-                shown += 1
+                item_id = str(item.get("id") or "").strip()
+                if item_id:
+                    shown_ids.append(item_id)
             break
         lines.append(line)
         used += len(line)
-        shown += 1
-    source = str(scene_memory.get("source") or "agent.discipline")
+        item_id = str(item.get("id") or "").strip()
+        if item_id:
+            shown_ids.append(item_id)
+    return lines, shown_ids
+
+
+def scene_memory_injected_ids(scene_memory: Mapping[str, Any] | None) -> list[str]:
+    """本次渲染真正注入提示的条目 id（不是所有候选/有效项）。"""
+    _, shown_ids = _scene_memory_rendered(scene_memory)
+    return shown_ids
+
+
+def _scene_memory_section(scene_memory: Mapping[str, Any] | None) -> PromptSection | None:
+    """把应用层自动准备的有效场景记忆渲染成有界动态段；没有有效项则整段不出现。"""
+    lines, _ = _scene_memory_rendered(scene_memory)
+    if not lines:
+        return None
+    source = str(scene_memory.get("source") or "agent.discipline") if isinstance(scene_memory, Mapping) else ""
     return PromptSection("scene_memory", SCENE_MEMORY_TITLE, source, "\n".join(lines))
 
 

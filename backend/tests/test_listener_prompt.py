@@ -282,3 +282,37 @@ def test_scene_memory_section_is_short_traceable_and_bounded() -> None:
     }
     rendered = _scene_memory_section(huge)
     assert rendered is not None and len(rendered.text) <= SCENE_MEMORY_MAX_CHARS + len(SCENE_MEMORY_TITLE) + 20
+
+
+def test_scene_memory_injected_ids_only_reports_rendered_items() -> None:
+    from app.agent.listener.prompt import (
+        _scene_memory_section,
+        scene_memory_injected_ids,
+    )
+
+    many = {
+        "scene": "review",
+        "items": [
+            {"id": f"d-budget-{i}", "kind": "core_reminder", "title": f"习惯 {i}"}
+            for i in range(10)
+        ],
+    }
+    rendered = _scene_memory_section(many)
+    assert rendered is not None
+    shown = scene_memory_injected_ids(many)
+    assert len(shown) == 8  # 条数预算：只记真正进入提示的前 8 条
+    assert "d-budget-7" in rendered.text and "d-budget-8" not in rendered.text
+    assert all(item_id in rendered.text for item_id in shown)
+    assert all(item_id not in shown for item_id in ("d-budget-8", "d-budget-9"))
+
+    # 字符预算：首条超长时只渲染截断后的第一条，其余不能被审计误报成已注入。
+    long_items = {
+        "scene": "review",
+        "items": [
+            {"id": f"d-long-{i}", "kind": "core_reminder", "title": "长" * 700}
+            for i in range(3)
+        ],
+    }
+    assert scene_memory_injected_ids(long_items) == ["d-long-0"]
+    assert scene_memory_injected_ids({"items": []}) == []
+    assert scene_memory_injected_ids(None) == []
