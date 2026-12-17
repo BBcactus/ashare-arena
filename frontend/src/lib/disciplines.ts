@@ -84,6 +84,14 @@ export interface DisciplineItem {
   confirmed_by: string | null;
   updated_at: string | null;
   effective: boolean;
+  superseded?: boolean;
+  partially_superseded?: boolean;
+  superseded_by?: string[];
+  superseded_contexts?: Array<{
+    id: string;
+    scenes: string[];
+    scope: Record<string, string>;
+  }>;
   pending?: boolean;
   suspended?: boolean;
   expired: boolean;

@@ -78,11 +78,44 @@ class ListDisciplines:
             if it.status == STATUS_ACTIVE and not is_expired(it, day)
         ]
         # 与 scene 生效口径一致：候选/被反例暂停的修订没有资格替代现行记录。
-        superseded = {
-            sid
+        # 列表没有当前 scene/scope 上下文，只有「在任何上下文都覆盖原记录」的修订
+        # 才能标成全局已替代；限定账户/只覆盖部分场景的修订只标部分替代，
+        # 否则 UI 会把仍会在其他场景注入的旧记录误报成已失效。
+        replacements = [
+            it
             for it in active
-            if it.is_confirmed and not it.counterexamples
-            for sid in it.supersedes
+            if it.is_confirmed and not it.counterexamples and it.supersedes
+        ]
+
+        def _replacement_covers(item: DisciplineItem, replacement: DisciplineItem) -> bool:
+            scenes_covered = not replacement.scenes or (
+                bool(item.scenes) and set(item.scenes) <= set(replacement.scenes)
+            )
+            # 替代项的每条 scope 约束都被原记录包含时，替代项覆盖原记录的全部上下文；
+            # 例如原记录限账户 A、替代项也限账户 A 即全覆盖，而原记录不限账户时不覆盖。
+            scope_covered = all(
+                item.scope.get(key) == value for key, value in replacement.scope.items()
+            )
+            return scenes_covered and scope_covered
+
+        def _replacement_overlaps(item: DisciplineItem, replacement: DisciplineItem) -> bool:
+            scene_overlap = (
+                not item.scenes
+                or not replacement.scenes
+                or bool(set(item.scenes) & set(replacement.scenes))
+            )
+            scope_overlap = all(
+                item.scope.get(key) == value
+                for key, value in replacement.scope.items()
+                if key in item.scope
+            )
+            return scene_overlap and scope_overlap
+
+        superseded = {
+            item.id
+            for item in active
+            for replacement in replacements
+            if item.id in replacement.supersedes and _replacement_covers(item, replacement)
         }
         out = []
         for item in items:
@@ -94,6 +127,11 @@ class ListDisciplines:
                 and item.is_confirmed
                 and not item.counterexamples
             )
+            related = [
+                r
+                for r in replacements
+                if item.id in r.supersedes and _replacement_overlaps(item, r)
+            ]
             payload["effective"] = scene_agnostic_effective
             payload["expired"] = is_expired(item, day)
             payload["suspended"] = bool(
@@ -107,6 +145,12 @@ class ListDisciplines:
                 and not is_expired(item, day)
             )
             payload["superseded"] = item.id in superseded
+            payload["partially_superseded"] = bool(related) and item.id not in superseded
+            payload["superseded_by"] = [r.id for r in related]
+            payload["superseded_contexts"] = [
+                {"id": r.id, "scenes": list(r.scenes), "scope": dict(r.scope)}
+                for r in related
+            ]
             out.append(payload)
         grouped = split_by_kind(items)
         by_category: dict[str, int] = {key: 0 for key in CATEGORY_LABELS}

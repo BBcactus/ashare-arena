@@ -552,6 +552,138 @@ async def test_scoped_replacement_only_supersedes_where_it_matches() -> None:
     ]
 
 
+async def test_list_marks_scoped_replacement_as_partial_not_global() -> None:
+    """列表没有当前上下文时，只有覆盖原记录全部场景/作用域的修订才算全局替代。"""
+    repo = MemRepo()
+    for item_id, title, scenes, scope, supersedes in (
+        ("d-base", "先看大盘再选股", ["screen", "buy"], {}, []),
+        ("d-account", "这个账户先看主板", ["screen"], {"account": "a1"}, ["d-base"]),
+    ):
+        await CreateDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A,
+            {
+                "id": item_id,
+                "kind": KIND_CORE_REMINDER,
+                "title": title,
+                "scenes": scenes,
+                "scope": scope,
+                "supersedes": supersedes,
+            },
+            actor="alice",
+        )
+    listed = await ListDisciplines(repo).execute(AGENT_A, today=AS_OF)
+    base = next(it for it in listed["items"] if it["id"] == "d-base")
+    assert base["effective"] is True
+    assert base["superseded"] is False
+    assert base["partially_superseded"] is True
+    assert base["superseded_by"] == ["d-account"]
+    assert base["superseded_contexts"] == [
+        {"id": "d-account", "scenes": ["screen"], "scope": {"account": "a1"}}
+    ]
+
+    # 覆盖原记录全部 scene 且不限作用域的修订才是全局替代。
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-global",
+            "kind": KIND_CORE_REMINDER,
+            "title": "所有场景都先看大盘",
+            "scenes": ["screen", "buy"],
+            "supersedes": ["d-base"],
+        },
+        actor="alice",
+    )
+    listed = await ListDisciplines(repo).execute(AGENT_A, today=AS_OF)
+    base = next(it for it in listed["items"] if it["id"] == "d-base")
+    assert base["effective"] is False
+    assert base["superseded"] is True
+    assert base["partially_superseded"] is False
+    assert base["superseded_by"] == ["d-account", "d-global"]
+
+
+async def test_list_treats_same_scope_replacement_as_full_coverage() -> None:
+    """原记录与替代项限定同一账户时，替代覆盖原记录的全部上下文。"""
+    repo = MemRepo()
+    for item_id, scope, supersedes in (
+        ("d-base-a1", {"account": "a1"}, []),
+        ("d-repl-a1", {"account": "a1"}, ["d-base-a1"]),
+    ):
+        await CreateDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A,
+            {
+                "id": item_id,
+                "kind": KIND_CORE_REMINDER,
+                "title": f"账户 a1 习惯 {item_id}",
+                "scenes": ["screen"],
+                "scope": scope,
+                "supersedes": supersedes,
+            },
+            actor="alice",
+        )
+    listed = await ListDisciplines(repo).execute(AGENT_A, today=AS_OF)
+    base = next(it for it in listed["items"] if it["id"] == "d-base-a1")
+    assert base["effective"] is False
+    assert base["superseded"] is True
+    assert base["partially_superseded"] is False
+    assert base["superseded_by"] == ["d-repl-a1"]
+
+
+async def test_list_ignores_replacement_without_context_overlap() -> None:
+    """替代项与原文 scenes/scope 无交集时，不算部分替代。"""
+    repo = MemRepo()
+    for item_id, scenes, scope, supersedes in (
+        ("d-buy-a1", ["buy"], {"account": "a1"}, []),
+        ("d-screen-a2", ["screen"], {"account": "a2"}, ["d-buy-a1"]),
+    ):
+        await CreateDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A,
+            {
+                "id": item_id,
+                "kind": KIND_CORE_REMINDER,
+                "title": f"上下文习惯 {item_id}",
+                "scenes": scenes,
+                "scope": scope,
+                "supersedes": supersedes,
+            },
+            actor="alice",
+        )
+    listed = await ListDisciplines(repo).execute(AGENT_A, today=AS_OF)
+    base = next(it for it in listed["items"] if it["id"] == "d-buy-a1")
+    assert base["effective"] is True
+    assert base["superseded"] is False
+    assert base["partially_superseded"] is False
+    assert base["superseded_by"] == []
+
+
+async def test_scene_audit_keeps_all_prepared_ids_not_only_reminders_and_checks() -> None:
+    """审计 item_ids 必须用准备结果全集，否则只读提示/约束会被误判为从未注入。"""
+    from app.trading.application.preparation import scene_audit_detail
+
+    detail = scene_audit_detail(
+        {
+            "scene": "screen",
+            "item_ids": ["d-reminder", "d-suggestion", "d-constraint", "d-check"],
+            "reminders_detail": [{"item_id": "d-reminder"}],
+            "checks": [
+                {
+                    "item_id": "d-check",
+                    "check": CHECK_LIMIT_UP_SEAL_WITHIN,
+                    "params": {"days": 60, "min_times": 1},
+                }
+            ],
+        },
+        agent_id=AGENT_A,
+        scene="screen",
+        automatic=True,
+    )
+    assert detail["item_ids"] == [
+        "d-reminder",
+        "d-suggestion",
+        "d-constraint",
+        "d-check",
+    ]
+
+
 async def test_user_preference_is_effective_immediately_with_traceable_source() -> None:
     """用户明确说的偏好直接成为核心认知，不等 Agent 犯错，也不推导成所有 Agent 的硬条件。"""
     repo = MemRepo()

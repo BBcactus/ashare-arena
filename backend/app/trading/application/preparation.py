@@ -309,14 +309,26 @@ def scene_audit_detail(
         "trigger": trigger or ("automatic" if automatic else "manual"),
         "codes": list(preparation.get("codes") or ()),
         "reminder_count": len(preparation.get("reminders") or ()),
-        "item_ids": [
-            *(
-                r.get("item_id")
-                for r in preparation.get("reminders_detail") or []
-                if r.get("item_id")
-            ),
-            *(c.get("item_id") for c in preparation.get("checks") or [] if c.get("item_id")),
-        ],
+        "item_ids": list(
+            dict.fromkeys(
+                str(item_id)
+                for item_id in (
+                    preparation.get("item_ids")
+                    or [
+                        *(
+                            r.get("item_id")
+                            for r in preparation.get("reminders_detail") or []
+                        ),
+                        *(
+                            c.get("item_id")
+                            for c in preparation.get("checks") or []
+                            if c.get("item_id")
+                        ),
+                    ]
+                )
+                if item_id
+            )
+        ),
         "checks": summary,
         "error": preparation.get("error"),
     }

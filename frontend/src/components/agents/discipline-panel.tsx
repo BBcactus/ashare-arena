@@ -369,6 +369,11 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                               )}
                               <span className="text-sm font-medium">{item.title}</span>
                               {statusBadge(item)}
+                              {item.partially_superseded ? (
+                                <Badge variant="outline" className="text-[10px]">
+                                  部分场景已替代
+                                </Badge>
+                              ) : null}
                             </div>
                             <p className="text-[11px] text-muted-foreground">
                               {DISCIPLINE_CATEGORY_LABEL[item.category] ?? item.category} ·{" "}
