@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
@@ -75,6 +76,34 @@ def _trigger_text(payload: Mapping[str, Any]) -> str:
     return ""
 
 
+_CLAUSE_SPLIT = re.compile(r"[，。；！？,.;!?\n]")
+_ACCOUNT_NEGATION = re.compile(
+    r"(?:不要|别|不用|勿|禁止|不许|不能|避免|先别|不选|不往|不要往|别往)"
+    r"(?:使用|用|走|选|挑选|切换到|切到|下单到|下到|在|通过)?\s*$"
+)
+
+
+def _is_negated_before(clause: str, index: int) -> bool:
+    """同一分句内、账户提及之前的否定词（如「不要用备用账户下单」）不算点名。"""
+    return bool(_ACCOUNT_NEGATION.search(clause[:index]))
+
+
+def _has_affirmative_mention(text: str, account_id: str, name: str) -> bool:
+    """触发文本是否真的点名了该账户（排除只用来否定它的分句）。"""
+    tokens = [token for token in (account_id.strip(), name.strip()) if token]
+    for clause in _CLAUSE_SPLIT.split(text):
+        for token in tokens:
+            start = 0
+            while True:
+                index = clause.find(token, start)
+                if index < 0:
+                    break
+                if not _is_negated_before(clause, index):
+                    return True
+                start = index + max(1, len(token))
+    return False
+
+
 async def default_account_id(session: AsyncSession, agent_id: UUID) -> UUID | None:
     """默认个人账户；比赛账户永不作为隐式兜底（与 `_default_binding_account` 同口径）。"""
     for row in await _bound_accounts(session, agent_id):
@@ -103,7 +132,7 @@ async def resolve_buy_account_id(
     mentioned: dict[str, Any] = {}
     for row in rows:
         name = str(row.name or "").strip()
-        if str(row.account_id) in text or (name and name in text):
+        if _has_affirmative_mention(text, str(row.account_id), name):
             mentioned[str(row.account_id)] = row
     if len(mentioned) == 1:
         return next(iter(mentioned.values())).account_id

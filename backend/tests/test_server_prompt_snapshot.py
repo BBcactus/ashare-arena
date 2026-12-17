@@ -1573,6 +1573,17 @@ async def test_listener_acp_receives_scene_memory_matrix(tmp_path):
             assert "另一个账户的买前习惯" in other_buy_users
             assert "这个账户买前先看仓位上限" not in other_buy_users
 
+            # 5.7) 只用来否定账户的提及不能当成点名，回退默认个人账户。
+            negated_buy_records, _ = await wake(
+                agent_id,
+                "a-habit-new",
+                event_type="human.directive",
+                content="不要用备用账户，帮我买入 600000",
+            )
+            negated_buy_users = "\n".join(users(negated_buy_records))
+            assert "这个账户买前先看仓位上限" in negated_buy_users
+            assert "另一个账户的买前习惯" not in negated_buy_users
+
             # 6) 另一个 Agent 同场景不继承该习惯。
             other, _ = await wake(other_id, "b-fresh")
             assert systems(other)
