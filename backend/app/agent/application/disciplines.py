@@ -501,6 +501,7 @@ class UpdateDiscipline:
         *,
         actor: str,
         rule_id_check: Callable[[str], None] | None = None,
+        agent_actor: bool = False,
     ) -> dict[str, Any]:
         row = await self.repo.get_memory_file(agent_id, discipline_path(item_id))
         if row is None:
@@ -508,6 +509,14 @@ class UpdateDiscipline:
         existing = parse_discipline_file(row.content)
         if existing is None or existing.id != item_id:
             raise NotFound("纪律/习惯记录不存在", code="discipline.not_found")
+        # 权限以「本次读到的行」为准，而不是调用方读列表时的快照：
+        # owner 可能在两者之间确认了这条候选，agent 不能拿旧快照撤销新确认的记录。
+        if agent_actor and (
+            existing.source not in {REVIEW_SOURCE, "agent"} or existing.confirmed_by
+        ):
+            raise Forbidden(
+                "该记录由授权用户维护，agent 不能撤销", code="discipline.owner_only"
+            )
         now = to_cn(self.now())
         changes: dict[str, Any] = {}
         if "kind" in patch and patch["kind"] is not None:

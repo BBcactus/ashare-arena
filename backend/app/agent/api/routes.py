@@ -1608,6 +1608,7 @@ async def withdraw_own_discipline(
             item_id,
             {"status": "withdrawn"},
             actor=f"agent:{identity.agent.id}",
+            agent_actor=True,
         )
         await audit_record(
             session,

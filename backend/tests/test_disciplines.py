@@ -452,6 +452,29 @@ async def test_review_propose_scene_and_owner_confirm_flow() -> None:
     assert listed["items"][0]["effective"] is False
 
 
+async def test_agent_withdraw_rechecks_owner_confirmation_on_fresh_row() -> None:
+    repo = MemRepo()
+    await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    # owner 在 agent 读到旧快照之后确认了这条候选。
+    await UpdateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, "d-limit-up-lesson", {"status": STATUS_ACTIVE}, actor="alice"
+    )
+    with pytest.raises(Forbidden) as exc:
+        await UpdateDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A,
+            "d-limit-up-lesson",
+            {"status": STATUS_WITHDRAWN},
+            actor=f"agent:{AGENT_A}",
+            agent_actor=True,
+        )
+    assert exc.value.code == "discipline.owner_only"
+    current = parse_discipline_file(
+        (await repo.get_memory_file(AGENT_A, "memory/disciplines/d-limit-up-lesson.md")).content
+    )
+    assert current is not None
+    assert current.status == STATUS_ACTIVE and current.confirmed_by == "alice"
+
+
 async def test_propose_rejects_owner_records_and_constraints() -> None:
     repo = MemRepo()
     await CreateDiscipline(repo, now=lambda: NOW).execute(
