@@ -35,6 +35,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -2652,19 +2653,23 @@ SCENE_INTENT_NEGATIONS: dict[str, tuple[str, ...]] = {
     SCENE_BUY: (
         "不要买",
         "不买",
+        "不用买",
         "别买",
         "先不买",
         "暂不买",
         "不要下单",
         "不下单",
+        "不用下单",
         "别下单",
         "先不下单",
         "暂不下单",
         "不要建仓",
         "不建仓",
+        "不用建仓",
         "别建仓",
         "不要加仓",
         "不加仓",
+        "不用加仓",
         "别加仓",
     ),
 }
@@ -2707,11 +2712,17 @@ def scene_for_wake(event_type: str | None, payload: Any = None) -> str | None:
     text = _wake_text(payload).lower()
     if not text:
         return None
+    clauses = [part for part in re.split(r"[，。；！？,.;!?\n]+", text) if part.strip()]
     for scene in (SCENE_REVIEW, SCENE_SCREEN, SCENE_BUY):
-        if any(word in text for word in SCENE_INTENT_NEGATIONS.get(scene, ())):
-            continue
-        if any(word in text for word in SCENE_INTENT_KEYWORDS.get(scene, ())):
-            return scene
+        negations = SCENE_INTENT_NEGATIONS.get(scene, ())
+        keywords = SCENE_INTENT_KEYWORDS.get(scene, ())
+        for clause in clauses:
+            # 否定只作用于同一分句：同一句里先说「不要复盘」再说「帮我复盘」
+            # 或「不是不要买，我要买入」仍应按肯定意图触发场景。
+            if any(word in clause for word in negations):
+                continue
+            if any(word in clause for word in keywords):
+                return scene
     return None
 
 

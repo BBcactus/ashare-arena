@@ -223,6 +223,11 @@ def test_scene_for_wake_maps_known_events_without_model_choice() -> None:
     assert scene_for_wake("human.directive", {"content": "现在下单建仓"}) == SCENE_BUY
     assert scene_for_wake("human.directive", {"content": "先不要买，等我确认"}) is None
     assert scene_for_wake("human.directive", {"content": "今天别下单"}) is None
+    assert scene_for_wake("human.directive", {"content": "今天不用下单"}) is None
+    # 否定只在同一分句生效：否定分句之后的肯定请求仍要触发对应场景。
+    assert scene_for_wake("human.directive", {"content": "不是不要买，我要买入"}) == SCENE_BUY
+    assert scene_for_wake("human.directive", {"content": "不要买，帮我选股"}) == SCENE_SCREEN
+    assert scene_for_wake("human.directive", {"content": "不要买，不用下单"}) is None
     # 泛聊/无关事件不盲注：没有明确意图就不准备场景记忆
     assert scene_for_wake("human.directive", {"content": "在吗"}) is None
     assert scene_for_wake("market.news_flash", {"content": "选股"}) is None
