@@ -6,7 +6,7 @@ import logging
 import re
 from dataclasses import replace
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import column, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -479,6 +479,7 @@ async def issue_prompt(
     wake_event_type = str(payload.get("event_type") or "")
     scenes = scenes_for_wake(wake_event_type, event_payload)
     prepared_scenes: list[dict[str, Any]] = []
+    prepared_audits: list[tuple[str, UUID | None, dict[str, Any]]] = []
     if memory_enabled and scenes:
         for scene in scenes:
             try:
@@ -497,31 +498,7 @@ async def issue_prompt(
                     )
                     prepared = {**fact, "source": "agent.discipline"}
                     prepared_scenes.append(prepared)
-                    injected_ids = scene_memory_injected_ids(prepared)
-                    await audit_record(
-                        session,
-                        AuditRecord(
-                            actor_type="agent",
-                            actor_id=str(agent.id),
-                            action="memory.scene_prepare",
-                            subject_type="agent_scene",
-                            subject_id=scene,
-                            result="success",
-                            detail={
-                                "agent_id": str(agent.id),
-                                "scene": scene,
-                                "automatic": True,
-                                "trigger": f"wake:{wake_event_type or 'unknown'}",
-                                "account_id": str(account_id) if account_id else None,
-                                "item_ids": injected_ids,
-                                "eligible_item_ids": fact["item_ids"],
-                                "reminder_count": len(injected_ids),
-                                "candidate_count": fact["candidate_count"],
-                                "suspended_ids": [item["id"] for item in fact["suspended"]],
-                                "checks": [],
-                            },
-                        ),
-                    )
+                    prepared_audits.append((scene, account_id, fact))
             except Exception as exc:
                 # 场景记忆是增强输入：读取失败退回不注入，不阻塞本轮 prompt 签发。
                 # 但仍要留 failure 审计，让 owner/Admin 能区分「没有习惯」和「准备失败」。
@@ -598,6 +575,41 @@ async def issue_prompt(
             "item_ids": item_ids,
             "source": "agent.discipline",
         }
+    if scene_memory is not None:
+        # 审计以最终合并渲染后的集合为准：多场景共用一个预算，后面的场景可能被
+        # 条数/字符上限截掉，不能按单场景预算提前记成已注入。
+        final_injected = set(scene_memory_injected_ids(scene_memory))
+        for scene, account_id, fact in prepared_audits:
+            injected_ids = [item_id for item_id in fact["item_ids"] if item_id in final_injected]
+            try:
+                await audit_record(
+                    session,
+                    AuditRecord(
+                        actor_type="agent",
+                        actor_id=str(agent.id),
+                        action="memory.scene_prepare",
+                        subject_type="agent_scene",
+                        subject_id=scene,
+                        result="success",
+                        detail={
+                            "agent_id": str(agent.id),
+                            "scene": scene,
+                            "automatic": True,
+                            "trigger": f"wake:{wake_event_type or 'unknown'}",
+                            "account_id": str(account_id) if account_id else None,
+                            "item_ids": injected_ids,
+                            "eligible_item_ids": fact["item_ids"],
+                            "reminder_count": len(injected_ids),
+                            "candidate_count": fact["candidate_count"],
+                            "suspended_ids": [item["id"] for item in fact["suspended"]],
+                            "checks": [],
+                        },
+                    ),
+                )
+            except Exception:
+                logger.warning(
+                    "scene memory audit failed agent=%s scene=%s", agent.id, scene, exc_info=True
+                )
     full = split_prompt(
         ctx,
         owner_notes=owner_notes,
