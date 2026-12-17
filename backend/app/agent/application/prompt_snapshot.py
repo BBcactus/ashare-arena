@@ -582,30 +582,33 @@ async def issue_prompt(
         for scene, account_id, fact in prepared_audits:
             injected_ids = [item_id for item_id in fact["item_ids"] if item_id in final_injected]
             try:
-                await audit_record(
-                    session,
-                    AuditRecord(
-                        actor_type="agent",
-                        actor_id=str(agent.id),
-                        action="memory.scene_prepare",
-                        subject_type="agent_scene",
-                        subject_id=scene,
-                        result="success",
-                        detail={
-                            "agent_id": str(agent.id),
-                            "scene": scene,
-                            "automatic": True,
-                            "trigger": f"wake:{wake_event_type or 'unknown'}",
-                            "account_id": str(account_id) if account_id else None,
-                            "item_ids": injected_ids,
-                            "eligible_item_ids": fact["item_ids"],
-                            "reminder_count": len(injected_ids),
-                            "candidate_count": fact["candidate_count"],
-                            "suspended_ids": [item["id"] for item in fact["suspended"]],
-                            "checks": [],
-                        },
-                    ),
-                )
+                # 审计用独立事务：成功审计失败（插入/刷新异常）不能把本轮 prompt
+                # 的主事务打成 aborted，否则后续 ReportPrompt 也写不出去。
+                async with session_scope() as audit_session:
+                    await audit_record(
+                        audit_session,
+                        AuditRecord(
+                            actor_type="agent",
+                            actor_id=str(agent.id),
+                            action="memory.scene_prepare",
+                            subject_type="agent_scene",
+                            subject_id=scene,
+                            result="success",
+                            detail={
+                                "agent_id": str(agent.id),
+                                "scene": scene,
+                                "automatic": True,
+                                "trigger": f"wake:{wake_event_type or 'unknown'}",
+                                "account_id": str(account_id) if account_id else None,
+                                "item_ids": injected_ids,
+                                "eligible_item_ids": fact["item_ids"],
+                                "reminder_count": len(injected_ids),
+                                "candidate_count": fact["candidate_count"],
+                                "suspended_ids": [item["id"] for item in fact["suspended"]],
+                                "checks": [],
+                            },
+                        ),
+                    )
             except Exception:
                 logger.warning(
                     "scene memory audit failed agent=%s scene=%s", agent.id, scene, exc_info=True
