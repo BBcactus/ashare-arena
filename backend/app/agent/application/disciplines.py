@@ -771,10 +771,13 @@ class RecordDisciplineFeedback:
         result["file_version"] = saved.version
         result["path"] = saved.path
         result["outcome"] = outcome
+        # effective_after 面向用户/Agent，必须和运行链路当前会注入的记录一致；
+        # 反馈期间别的进程可能确认/撤销/新增了替代项，写后重读一次全量再判定。
+        fresh_files = await self.repo.list_memory_files(agent_id)
+        fresh_items = {it.id: it for it in load_discipline_items(_files_as_pairs(fresh_files))}
+        fresh_items[validated.id] = validated
         result["effective_after"] = _runtime_effective(
-            validated,
-            [validated if it.id == validated.id else it for it in items.values()],
-            now.date(),
+            validated, list(fresh_items.values()), now.date()
         )
         return result
 

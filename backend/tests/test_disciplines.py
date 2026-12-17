@@ -1175,6 +1175,65 @@ async def test_feedback_effective_after_follows_runtime_eligibility() -> None:
     assert partial["effective_after"] is True
 
 
+class _SiblingChangesDuringWrite(MemRepo):
+    """反馈写入目标记录时模拟并发新增完整替代项，验证 effective_after 按最新全量计算。"""
+
+    def __init__(self, target_id: str) -> None:
+        super().__init__()
+        self.target_id = target_id
+        self.armed = False
+
+    async def write_memory_file(self, **kwargs):  # type: ignore[no-untyped-def]
+        saved = await super().write_memory_file(**kwargs)
+        if self.armed:
+            self.armed = False
+            replacement = build_discipline(
+                item_id="d-concurrent-replacement",
+                kind=KIND_CORE_REMINDER,
+                title="并发替代项",
+                source="owner",
+                scenes=["screen"],
+                supersedes=[self.target_id],
+                confirmation_level="owner_confirmed",
+                confirmed_by="alice",
+            )
+            content = render_discipline_file(replacement)
+            path = f"memory/disciplines/{replacement.id}.md"
+            self.rows[(kwargs["agent_id"], path)] = MemoryFile(
+                agent_id=kwargs["agent_id"],
+                path=path,
+                content=content,
+                sha256=sha256_of(content),
+                version=1,
+                size=len(content.encode("utf-8")),
+                updated_at=NOW,
+            )
+        return saved
+
+
+async def test_feedback_effective_after_refreshes_sibling_replacements() -> None:
+    repo = _SiblingChangesDuringWrite("d-target")
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-target",
+            "kind": KIND_CORE_REMINDER,
+            "title": "原记录",
+            "source": "owner",
+            "scenes": ["screen"],
+        },
+        actor="alice",
+    )
+    repo.armed = True
+    result = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-target",
+        {"outcome": "evidence", "summary": "过程中新增了完整替代项"},
+        actor="alice",
+    )
+    assert result["effective_after"] is False
+
+
 async def test_propose_rejects_scope_dimensions_runtime_never_resolves() -> None:
     repo = MemRepo()
     with pytest.raises(InvalidArgument) as exc:
