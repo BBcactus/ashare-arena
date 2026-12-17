@@ -667,7 +667,13 @@ class RecordDisciplineFeedback:
             confidence = min(confidence, 0.2)
         elif outcome == "cleared_counterexample":
             target = str(payload.get("counterexample") or "").strip()
-            if payload.get("clear_all") or not target:
+            clear_all = bool(payload.get("clear_all"))
+            if not clear_all and not target:
+                raise InvalidArgument(
+                    "清除反例必须指定 counterexample 或 clear_all=true",
+                    code="discipline.invalid",
+                )
+            if clear_all:
                 counterexamples = []
             else:
                 counterexamples = [c for c in counterexamples if c != target]

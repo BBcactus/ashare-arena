@@ -820,6 +820,14 @@ async def test_counterexample_blocks_promotion_and_feedback_keeps_process_eviden
             actor_type="agent",
         )
     assert exc2.value.code == "discipline.owner_only"
+    with pytest.raises(InvalidArgument) as exc3:
+        await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+            AGENT_A,
+            "d-limit-up-lesson",
+            {"outcome": "cleared_counterexample"},
+            actor="alice",
+        )
+    assert exc3.value.code == "discipline.invalid"
 
     cleared = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
         AGENT_A,
