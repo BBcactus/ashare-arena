@@ -2698,21 +2698,22 @@ def _wake_text(payload: Any) -> str:
     return ""
 
 
-def scene_for_wake(event_type: str | None, payload: Any = None) -> str | None:
-    """唤醒事件 → 场景。已知事件直接映射；普通对话只在有明确意图词时识别。
+def scenes_for_wake(event_type: str | None, payload: Any = None) -> tuple[str, ...]:
+    """唤醒事件 → 本轮命中的全部场景。已知事件直接映射；普通对话按分句识别意图。
 
-    泛聊/无关场景（例如其它 `schedule.*`、`market.watch_hit`、`trading.*`）返回 None：
-    不盲注，也不把交易硬约束塞进聊天。
+    复合请求（例如「先选股再买入」）要同时带回 screen 与 buy 的有效习惯，
+    不能只取第一个命中场景；泛聊/无关场景返回空元组，不盲注、不塞硬约束。
     """
     name = str(event_type or "").strip()
     if name in SCENE_EVENT_TYPES:
-        return SCENE_EVENT_TYPES[name]
+        return (SCENE_EVENT_TYPES[name],)
     if name not in {"human.directive", "room.mention", "room.digest"}:
-        return None
+        return ()
     text = _wake_text(payload).lower()
     if not text:
-        return None
+        return ()
     clauses = [part for part in re.split(r"[，。；！？,.;!?\n]+", text) if part.strip()]
+    matched: list[str] = []
     for scene in (SCENE_REVIEW, SCENE_SCREEN, SCENE_BUY):
         negations = SCENE_INTENT_NEGATIONS.get(scene, ())
         keywords = SCENE_INTENT_KEYWORDS.get(scene, ())
@@ -2722,8 +2723,15 @@ def scene_for_wake(event_type: str | None, payload: Any = None) -> str | None:
             if any(word in clause for word in negations):
                 continue
             if any(word in clause for word in keywords):
-                return scene
-    return None
+                matched.append(scene)
+                break
+    return tuple(matched)
+
+
+def scene_for_wake(event_type: str | None, payload: Any = None) -> str | None:
+    """兼容入口：返回首个命中的场景；需要复合场景时用 `scenes_for_wake`。"""
+    scenes = scenes_for_wake(event_type, payload)
+    return scenes[0] if scenes else None
 
 
 def _scene_item_line(item: Mapping[str, Any]) -> str:
@@ -2767,11 +2775,16 @@ def _scene_memory_rendered(
     if not items:
         return [], []
     scene = str(scene_memory.get("scene") or "")
-    scene_label = SCENE_LABELS.get(scene, scene)
+    raw_scenes = scene_memory.get("scenes")
+    if isinstance(raw_scenes, list) and raw_scenes:
+        scenes = [str(item) for item in raw_scenes if str(item)]
+    else:
+        scenes = [scene] if scene else []
+    scene_label = "、".join(f"{SCENE_LABELS.get(name, name)}（{name}）" for name in scenes)
     lines = [
         SCENE_MEMORY_TITLE,
         (
-            f"场景：{scene_label}（{scene}）。下面是该 Agent 已确认生效的提醒/习惯/约束，"
+            f"场景：{scene_label}。下面是该 Agent 已确认生效的提醒/习惯/约束，"
             "平台已随本轮输入自动准备（不需要先调 `memory_scene`）；只作判断依据，不替代工具事实，"
             "未确认候选与观测反例不会出现在这里。"
         ),

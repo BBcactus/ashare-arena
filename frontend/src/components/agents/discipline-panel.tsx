@@ -421,10 +421,8 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                                 onClick={() => {
                                   setError(null);
                                   setFeedbackFor(item);
-                                  setFeedbackOutcome(
-                                    item.counterexamples.length ? "cleared_counterexample" : "evidence",
-                                  );
-                                  setFeedbackClearAll(item.counterexamples.length > 0);
+                                  setFeedbackOutcome("evidence");
+                                  setFeedbackClearAll(false);
                                   setFeedbackText("");
                                   setFeedbackRunId("");
                                 }}

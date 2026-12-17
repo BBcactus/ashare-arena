@@ -228,6 +228,14 @@ def test_scene_for_wake_maps_known_events_without_model_choice() -> None:
     assert scene_for_wake("human.directive", {"content": "不是不要买，我要买入"}) == SCENE_BUY
     assert scene_for_wake("human.directive", {"content": "不要买，帮我选股"}) == SCENE_SCREEN
     assert scene_for_wake("human.directive", {"content": "不要买，不用下单"}) is None
+    # 复合请求同时命中 screen 与 buy，首轮要同时带回两类场景记忆。
+    from app.agent.listener.prompt import scenes_for_wake
+
+    assert scenes_for_wake("human.directive", {"content": "先帮我选股，再买入一只"}) == (
+        SCENE_SCREEN,
+        SCENE_BUY,
+    )
+    assert scenes_for_wake("human.directive", {"content": "今天先观望"}) == ()
     # 泛聊/无关事件不盲注：没有明确意图就不准备场景记忆
     assert scene_for_wake("human.directive", {"content": "在吗"}) is None
     assert scene_for_wake("market.news_flash", {"content": "选股"}) is None
@@ -275,6 +283,8 @@ def test_scene_memory_section_is_short_traceable_and_bounded() -> None:
     assert "不追秒板" in text and "用户明确偏好" in text and "id=d-core" in text
     assert "近 60 日" in text and "待确认" in text
     assert "不阻止下单" in text
+    multi = _scene_memory_section({"scenes": ["screen", "buy"], "items": payload["items"]})
+    assert multi is not None and "场景：选股（screen）、买入（buy）。" in multi.text
     # 没有有效项就不出整段（不拿空标题占预算）
     assert _scene_memory_section({"items": []}) is None
     assert _scene_memory_section(None) is None
