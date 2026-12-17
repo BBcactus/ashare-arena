@@ -880,6 +880,8 @@ async def test_owner_edit_without_explicit_confirm_does_not_promote_candidate() 
     )
     assert edited["confirmation_level"] == "agent_inferred"
     assert edited["pending"] is True
+    # 普通编辑不能写 confirmed_by，否则前端会当成 owner 维护并隐藏确认/打回。
+    assert not edited["confirmed_by"]
     scene = await PrepareSceneMemory(repo, limit_up_history=None, now=lambda: NOW).execute(
         AGENT_A, scene="screen", codes=["600000"], as_of=AS_OF
     )

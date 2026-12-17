@@ -505,13 +505,13 @@ class UpdateDiscipline:
                 "该候选存在反例，不能晋级为生效习惯；请先处理反例",
                 code="discipline.counterexample_blocks",
             )
+        explicitly_confirming = status == STATUS_ACTIVE and (
+            "status" in patch
+            or "confirmation_level" in patch
+            or patch.get("kind") == KIND_ACTIVE_CONSTRAINT
+        )
         if (
-            status == STATUS_ACTIVE
-            and (
-                "status" in patch
-                or "confirmation_level" in patch
-                or patch.get("kind") == KIND_ACTIVE_CONSTRAINT
-            )
+            explicitly_confirming
             and existing.confirmation_level == CONFIRMATION_AGENT
             and "confirmation_level" not in changes
         ):
@@ -520,6 +520,13 @@ class UpdateDiscipline:
             changes["confirmation_level"] = (
                 CONFIRMATION_USER if existing.source == "user" else CONFIRMATION_OWNER
             )
+        # 普通编辑待观察候选不能写 confirmed_by：前端把非空 confirmed_by 当作
+        # owner 维护并隐藏确认/打回，写上去会让候选再也无法被 owner 晋级。
+        confirmed_by = (
+            actor
+            if status == STATUS_ACTIVE and (explicitly_confirming or existing.is_confirmed)
+            else existing.confirmed_by
+        )
         kind = changes.get("kind", existing.kind)
         rule_id = changes.get("rule_id", existing.rule_id)
         check = changes.get("check", existing.check)
@@ -545,7 +552,7 @@ class UpdateDiscipline:
             **changes,
             status=status,
             version=existing.version + 1,
-            confirmed_by=actor if status == STATUS_ACTIVE else existing.confirmed_by,
+            confirmed_by=confirmed_by,
             updated_at=_now_iso(now),
         )
         # build_discipline 负责跨字段校验（类型/场景/检查参数/规则引用）
