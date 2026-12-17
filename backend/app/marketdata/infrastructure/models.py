@@ -33,7 +33,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, TEXT, TZ
+from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, REL_DIFF, TEXT, TZ
 from app.shared.infra.db import Base
 
 
@@ -531,8 +531,9 @@ class SectorFlowRecon(Base):
     skipped_no_members: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     skipped_dynamic: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     skipped_missing: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-    max_rel_diff: Mapped[Decimal | None] = mapped_column(RATIO)
-    median_rel_diff: Mapped[Decimal | None] = mapped_column(RATIO)
+    # 相对偏差无上限（见 `columns.REL_DIFF`）：上游净额趋零时会到千级。
+    max_rel_diff: Mapped[Decimal | None] = mapped_column(REL_DIFF)
+    median_rel_diff: Mapped[Decimal | None] = mapped_column(REL_DIFF)
     details: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     as_of: Mapped[datetime | None] = mapped_column(TZ)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

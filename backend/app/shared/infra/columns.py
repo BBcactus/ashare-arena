@@ -21,5 +21,8 @@ TZ = DateTime(timezone=True)
 PRICE = Numeric(10, 3)       # 价格：17.350
 AMOUNT = Numeric(18, 2)      # 金额：成交额 / 资金 / 费用
 RATIO = Numeric(7, 4)        # 比例：涨跌幅 0.0512 = +5.12%
+# 相对偏差：分子分母都可能趋零，比值可到千级（上游 -5e8 vs 本地 -5e5 → 1000+）；
+# 用 `RATIO(7,4)` 存 sector_flow_recon 会在上游趋零时 `numeric field overflow`。
+REL_DIFF = Numeric(12, 4)
 PCT = Numeric(5, 4)          # 仓位/阈值上限：0.2000 = 20%
 CONFIDENCE = Numeric(4, 3)   # 置信度：0.850
