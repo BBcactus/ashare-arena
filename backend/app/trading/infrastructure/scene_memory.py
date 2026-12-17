@@ -103,6 +103,11 @@ class SqlSceneMemoryReader:
                         check_params=dict(item.check_params),
                     )
                 )
+            elif item.kind == KIND_CHECK_HABIT:
+                # 没勾选机械检查的 check_habit 仍是用户确认的习惯文本，按提醒透出，
+                # 否则 API 接受保存却在选股/买入回包里静默消失。
+                reminders.append(item.title)
+                reminders_detail.append(_detail(item))
             elif item.kind == KIND_ACTIVE_CONSTRAINT:
                 constraints.append(
                     {"item_id": item.id, "title": item.title, "rule_id": item.rule_id}

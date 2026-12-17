@@ -80,7 +80,14 @@ def _runtime_scope(raw: Mapping[str, Any] | None) -> dict[str, str]:
 
 
 def _item_agent_scope_matches(item: DisciplineItem, agent_id: UUID | str | None) -> bool:
-    """记录自身的显式 agent 作用域必须等于当前 Agent（未写则是隐式当前 Agent）。"""
+    """记录作用域必须能被当前运行链路满足。
+
+    运行链路只提供 `agent`/`account`；旧文件若仍带 `strategy`/`owner`/`room`
+    等已拒绝写入的维度，`scope_matches` 永远无法命中，列表与反馈也不得报生效。
+    显式 `agent` 必须等于当前 Agent（未写则是隐式当前 Agent）。
+    """
+    if any(key not in RUNTIME_SCOPE_KEYS for key in item.scope):
+        return False
     if agent_id is None:
         return True
     item_agent = item.scope.get("agent")

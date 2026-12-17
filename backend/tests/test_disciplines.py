@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date, datetime
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -27,6 +28,7 @@ from app.agent.domain.discipline import (
     STATUS_ACTIVE,
     STATUS_WITHDRAWN,
     build_discipline,
+    discipline_path,
     effective_disciplines,
     load_discipline_items,
     parse_discipline_file,
@@ -45,6 +47,7 @@ from app.analysis.domain.limit_up_history import (
 )
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
+from app.trading.infrastructure.scene_memory import SqlSceneMemoryReader
 
 AGENT_A = UUID("00000000-0000-0000-0000-00000000000a")
 AGENT_B = UUID("00000000-0000-0000-0000-00000000000b")
@@ -1329,3 +1332,80 @@ def test_failed_scene_preparation_is_visible_in_diagnosis() -> None:
             "error_type": "OperationalError",
         }
     ]
+
+
+class _FakeMemoryResult:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def all(self):
+        return self._rows
+
+
+class _FakeMemorySession:
+    def __init__(self, rows) -> None:
+        self._rows = rows
+
+    async def execute(self, _stmt):
+        return _FakeMemoryResult(self._rows)
+
+
+@pytest.mark.asyncio
+async def test_check_habit_without_mechanical_check_surfaces_as_reminder() -> None:
+    item = build_discipline(
+        item_id="d-habit-text-only",
+        kind=KIND_CHECK_HABIT,
+        title="先看板块强度再选股",
+        source="owner",
+        scenes=["screen"],
+        reason="习惯但不带机械检查",
+        confirmed_by="alice",
+    )
+    row = SimpleNamespace(
+        path=discipline_path(item.id), content=render_discipline_file(item)
+    )
+    reader = SqlSceneMemoryReader(_FakeMemorySession([row]))
+    snapshot = await reader.load_scene(AGENT_A, "screen", today=AS_OF, scope={})
+    assert snapshot.reminders == ("先看板块强度再选股",)
+    assert [detail["item_id"] for detail in snapshot.reminders_detail] == [
+        "d-habit-text-only"
+    ]
+    assert snapshot.check_habits == ()
+    assert snapshot.item_ids == ("d-habit-text-only",)
+
+
+@pytest.mark.asyncio
+async def test_legacy_unsupported_scope_is_not_reported_effective() -> None:
+    repo = MemRepo()
+    legacy = build_discipline(
+        item_id="d-legacy-strategy",
+        kind=KIND_CORE_REMINDER,
+        title="旧策略作用域习惯",
+        source="owner",
+        scenes=["screen"],
+        scope={"strategy": "s-1"},
+        confirmed_by="alice",
+    )
+    content = render_discipline_file(legacy)
+    await repo.write_memory_file(
+        agent_id=AGENT_A,
+        path=discipline_path(legacy.id),
+        content=content,
+        sha256=sha256_of(content),
+        size=len(content.encode("utf-8")),
+        base_version=0,
+    )
+    listed = await ListDisciplines(repo).execute(AGENT_A, today=AS_OF)
+    item = next(it for it in listed["items"] if it["id"] == "d-legacy-strategy")
+    assert item["effective"] is False
+    prepared = await PrepareSceneContext(repo, now=lambda: NOW).execute(
+        AGENT_A, scene="screen", as_of=AS_OF
+    )
+    assert "d-legacy-strategy" not in prepared["item_ids"]
+    feedback = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-legacy-strategy",
+        {"outcome": "evidence", "summary": "运行链路没有 strategy 上下文"},
+        actor="alice",
+    )
+    assert feedback["effective_after"] is False
