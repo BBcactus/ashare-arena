@@ -822,6 +822,32 @@ async def test_rejected_candidate_is_locked_and_can_be_revised_by_owner() -> Non
     assert any("用户纠正" in line for line in corrected["evidence"])
 
 
+async def test_owner_edit_without_explicit_confirm_does_not_promote_candidate() -> None:
+    repo = MemRepo()
+    await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    edited = await UpdateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, "d-limit-up-lesson", {"title": "近60日收盘涨停过不追（改措辞）"}, actor="alice"
+    )
+    assert edited["confirmation_level"] == "agent_inferred"
+    assert edited["pending"] is True
+    scene = await PrepareSceneMemory(repo, limit_up_history=None, now=lambda: NOW).execute(
+        AGENT_A, scene="screen", codes=["600000"], as_of=AS_OF
+    )
+    assert "d-limit-up-lesson" in scene["candidate_ids"]
+    assert all(it["pending"] for it in scene["items"])
+    # 显式 status=active 才是确认。
+    confirmed = await UpdateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, "d-limit-up-lesson", {"status": STATUS_ACTIVE}, actor="alice"
+    )
+    assert confirmed["confirmation_level"] == "owner_confirmed"
+    assert confirmed["pending"] is False
+    confirmed_scene = await PrepareSceneMemory(
+        repo, limit_up_history=None, now=lambda: NOW
+    ).execute(AGENT_A, scene="screen", codes=["600000"], as_of=AS_OF)
+    assert "d-limit-up-lesson" not in confirmed_scene["candidate_ids"]
+    assert all(it["pending"] is False for it in confirmed_scene["items"])
+
+
 async def test_agent_reproposal_keeps_counterexamples_and_empty_evidence_does_not_raise_confidence() -> None:
     repo = MemRepo()
     await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
@@ -835,6 +861,27 @@ async def test_agent_reproposal_keeps_counterexamples_and_empty_evidence_does_no
         actor_type="agent",
     )
     assert empty["confidence"] == before["confidence"]
+
+    # 有内容的过程证据会累积；重提同一 id 时不能把这些反馈字段清零。
+    with_evidence = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-limit-up-lesson",
+        {
+            "outcome": "evidence",
+            "summary": "缩量换手更稳",
+            "run_id": "run-777",
+            "evidence_refs": ["outputs/daily_review/2026-11-22.md"],
+        },
+        actor="agent:review",
+        actor_type="agent",
+    )
+    reproposed_evidence = await ProposeDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, _proposal()
+    )
+    assert reproposed_evidence["confidence"] == with_evidence["confidence"]
+    assert "run-777" in reproposed_evidence["evidence_refs"]
+    assert "outputs/daily_review/2026-11-22.md" in reproposed_evidence["evidence_refs"]
+    assert any("缩量换手更稳" in line for line in reproposed_evidence["evidence"])
 
     await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
         AGENT_A,

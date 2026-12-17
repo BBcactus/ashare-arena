@@ -283,6 +283,21 @@ class ProposeDiscipline:
                     code="discipline.owner_only",
                 )
         now = to_cn(self.now())
+        # 重提不能抹掉反馈累积的过程证据：与既有证据合并，而不是整体替换。
+        evidence = list(payload.get("evidence") or [])
+        evidence_refs = list(payload.get("evidence_refs") or [])
+        if existing is not None:
+            for line in existing.evidence:
+                if line not in evidence:
+                    evidence.append(line)
+            for ref in existing.evidence_refs:
+                if ref not in evidence_refs:
+                    evidence_refs.append(ref)
+        confidence = (
+            payload["confidence"]
+            if "confidence" in payload and payload["confidence"] is not None
+            else existing.confidence if existing is not None else None
+        )
         item = build_discipline(
             item_id=item_id,
             kind=kind,
@@ -292,7 +307,7 @@ class ProposeDiscipline:
             scenes=list(payload.get("scenes") or []),
             reason=str(payload.get("reason") or ""),
             counterexample=str(payload.get("counterexample") or ""),
-            evidence=list(payload.get("evidence") or []),
+            evidence=evidence,
             check=payload.get("check"),
             check_params=payload.get("check_params") or {},
             supersedes=list(payload.get("supersedes") or []),
@@ -300,7 +315,7 @@ class ProposeDiscipline:
             version=(existing.version + 1) if existing else 1,
             updated_at=_now_iso(now),
             confirmation_level=CONFIRMATION_AGENT,
-            confidence=payload.get("confidence"),
+            confidence=confidence,
             invalid_when=str(payload.get("invalid_when") or ""),
             # 反例只能由 owner 经反馈端点清除；Agent 重提同一候选时保留既有反例，
             # 否则一次重提就能把 suspended 洗成干净候选。
@@ -309,7 +324,7 @@ class ProposeDiscipline:
                 if existing is not None and existing.counterexamples
                 else list(payload.get("counterexamples") or [])
             ),
-            evidence_refs=list(payload.get("evidence_refs") or []),
+            evidence_refs=evidence_refs,
             scope=_runtime_scope(payload.get("scope")),
         )
         row = await self.repo.get_memory_file(agent_id, discipline_path(item.id))
@@ -492,9 +507,16 @@ class UpdateDiscipline:
             )
         if (
             status == STATUS_ACTIVE
+            and (
+                "status" in patch
+                or "confirmation_level" in patch
+                or patch.get("kind") == KIND_ACTIVE_CONSTRAINT
+            )
             and existing.confirmation_level == CONFIRMATION_AGENT
             and "confirmation_level" not in changes
         ):
+            # 只有显式确认（status/confirmation_level，或升级为有效约束）才晋级；
+            # 普通字段编辑不能把待观察候选变成生效习惯。
             changes["confirmation_level"] = (
                 CONFIRMATION_USER if existing.source == "user" else CONFIRMATION_OWNER
             )
