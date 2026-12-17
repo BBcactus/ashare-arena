@@ -71,6 +71,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.directory import SqlRoomAudience
 from app.shared.events.infrastructure.models import RunRecord
 from app.shared.events.infrastructure.sql_store import SqlEventStore
+from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, Forbidden, NotFound
 from app.shared.kernel.prompt_key import competition_signature
 from app.shared.kernel.result import jsonable
@@ -503,8 +504,9 @@ async def issue_prompt(
                     },
                 ),
             )
-        except Exception:
+        except Exception as exc:
             # 场景记忆是增强输入：读取失败退回不注入，不阻塞本轮 prompt 签发。
+            # 但仍要留 failure 审计，让 owner/Admin 能区分「没有习惯」和「准备失败」。
             logger.warning(
                 "scene memory preparation failed agent=%s scene=%s",
                 agent.id,
@@ -512,6 +514,37 @@ async def issue_prompt(
                 exc_info=True,
             )
             scene_memory = None
+            try:
+                # 用独立事务写失败审计：准备失败可能已让当前事务进入 aborted 状态，
+                # 在同一 session 上补写只会二次失败。
+                async with session_scope() as audit_session:
+                    await audit_record(
+                        audit_session,
+                        AuditRecord(
+                            actor_type="agent",
+                            actor_id=str(agent.id),
+                            action="memory.scene_prepare",
+                            subject_type="agent_scene",
+                            subject_id=scene,
+                            result="failed",
+                            detail={
+                                "agent_id": str(agent.id),
+                                "scene": scene,
+                                "automatic": True,
+                                "trigger": f"wake:{wake_event_type or 'unknown'}",
+                                "error_type": type(exc).__name__,
+                                "item_ids": [],
+                                "candidate_count": 0,
+                                "suspended_ids": [],
+                                "checks": [],
+                            },
+                        ),
+                    )
+            except Exception:
+                # 审计失败也不能反过来阻塞 prompt；只留日志。
+                logger.warning(
+                    "scene memory failure audit failed agent=%s", agent.id, exc_info=True
+                )
     full = split_prompt(
         ctx,
         owner_notes=owner_notes,

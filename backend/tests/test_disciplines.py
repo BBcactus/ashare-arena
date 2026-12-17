@@ -15,6 +15,7 @@ from app.agent.application.disciplines import (
     ProposeDiscipline,
     RecordDisciplineFeedback,
     UpdateDiscipline,
+    diagnose_disciplines,
 )
 from app.agent.domain.discipline import (
     CHECK_LIMIT_UP_SEAL_WITHIN,
@@ -581,7 +582,6 @@ async def test_counterexample_blocks_promotion_and_feedback_keeps_process_eviden
             {"outcome": "cleared_counterexample", "clear_all": True},
             actor="agent:review",
             actor_type="agent",
-            allow_clear_counterexample=False,
         )
     assert exc2.value.code == "discipline.owner_only"
 
@@ -629,3 +629,33 @@ async def test_rejected_candidate_is_locked_and_can_be_revised_by_owner() -> Non
     assert corrected["effective_after"] is True
     assert corrected["reason"] == "用户更正后的口径"
     assert any("用户纠正" in line for line in corrected["evidence"])
+
+
+def test_failed_scene_preparation_is_visible_in_diagnosis() -> None:
+    fact = diagnose_disciplines(
+        {"agent_id": str(AGENT_A), "items": [], "count": 0},
+        rules=[],
+        audit_logs=[
+            {
+                "action": "memory.scene_prepare",
+                "result": "failed",
+                "created_at": NOW,
+                "detail": {
+                    "agent_id": str(AGENT_A),
+                    "scene": "review",
+                    "automatic": True,
+                    "trigger": "wake:schedule.trading_review",
+                    "error_type": "OperationalError",
+                },
+            }
+        ],
+    )
+    assert fact["preparation_failures"] == [
+        {
+            "prepared_at": NOW,
+            "scene": "review",
+            "automatic": True,
+            "trigger": "wake:schedule.trading_review",
+            "error_type": "OperationalError",
+        }
+    ]

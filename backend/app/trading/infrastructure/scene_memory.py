@@ -2,7 +2,7 @@
 
 跨域只读用 `table()` 最小列投影，不 import agent 的 ORM；解析与生效规则复用
 agent 域的纯函数（`load_discipline_items` / `effective_disciplines`），按场景
-（选股/买入）直取 active、未过期、未被替代且 scenes 命中的记录。
+（选股/买入）直取 active、已确认、无反例、未过期、未被替代且 scenes 命中的记录。
 
 习惯只是**检查/提醒**：结果随选股/下单审计记录，不阻断交易；真正的硬约束仍由
 `trade_rule` 闸门（`require_limit_up_within`）执行。

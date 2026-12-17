@@ -1156,3 +1156,61 @@ async def test_review_scene_memory_is_ready_in_first_prompt_without_tool_call():
         )
         assert prepared["automatic"] is True
         assert prepared["trigger"] == "wake:schedule.trading_review"
+
+
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
+)
+@pytest.mark.asyncio(loop_scope="session")
+async def test_scene_preparation_failure_is_audited_without_blocking_prompt(monkeypatch):
+    """场景记忆读取失败：prompt 照常签发，同时留 failure 审计供 Admin 诊断。"""
+    from app.agent.application import prompt_snapshot as ps
+    from app.agent.listener.prompt import SCENE_MEMORY_TITLE
+    from app.shared.infra.models import AuditLog
+
+    async def boom(self, agent_id, *, scene, as_of=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ps.PrepareSceneContext, "execute", boom)
+    agent_id, headers = await create_agent()
+    await enqueue(
+        agent_id,
+        content="收盘复盘",
+        event_type="schedule.trading_review",
+        origin="scheduler",
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test/api/v1"
+    ) as client:
+        claimed = (
+            await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+        ).json()["data"]["items"][0]
+        response = await client.post(
+            f"agent/runs/{claimed['run_id']}/prompt",
+            headers=headers,
+            json={"memory_enabled": True},
+        )
+        assert response.status_code == 200
+        snapshot = response.json()["data"]
+        assert SCENE_MEMORY_TITLE not in snapshot["full"]["user"]
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(AuditLog)
+                .where(
+                    AuditLog.action == "memory.scene_prepare",
+                    AuditLog.result == "failed",
+                )
+                .order_by(AuditLog.id.desc())
+                .limit(20)
+            )
+        ).scalars().all()
+    failure = next(
+        row for row in rows if str((row.detail or {}).get("agent_id")) == str(agent_id)
+    )
+    assert failure.detail["scene"] == "review"
+    assert failure.detail["automatic"] is True
+    assert failure.detail["trigger"] == "wake:schedule.trading_review"
+    assert failure.detail["error_type"] == "RuntimeError"

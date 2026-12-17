@@ -515,7 +515,7 @@ listener 从 claim 取得触发事实、会话号和当次权限，再调用身�
 | 工具回包只给习惯标题，理由/确认/检查细节不透传 | `reminders_detail` 带标题、理由、来源、确认级别、置信度；检查逐标的保留 gap/unknown | `backend/tests/test_memory_rule_e2e_api_db.py` 与 `test_mcp_tools_inventory` 的返回体断言 |
 | 反例不参与生效判定 | 有 `counterexamples` 即 suspended，不注入、不执行检查；候选/被反例暂停的修订也不能 supersede 现行记录 | `backend/tests/test_disciplines.py` 反例阻断与替代资格用例 |
 
-边界与失败方式：场景段最多 8 条、1200 字符，条目只含标题/类型/理由/来源/确认/失效条件，不展开证据正文；准备失败只记 warning 并退回「本轮无场景段」，不阻塞认领或交易。每次自动准备写 `memory.scene_prepare` 审计（`automatic=true`，trigger 为 `wake:<event>` 或 `screen.generic`），手动 `memory_scene` 仍记 `automatic=false`。`memory_search` 搜到只代表可检索，不代表会自动执行——两者不要混为一谈。
+边界与失败方式：场景段最多 8 条、1200 字符，条目只含标题/类型/理由/来源/确认/失效条件，不展开证据正文；准备失败只记 warning 并退回「本轮无场景段」，不阻塞认领或交易，但会写一条 `result=failed` 的 `memory.scene_prepare` 审计（只记异常类型，不记连接串/密钥），owner/Admin 的 `preparation_failures[]` 能看到「为什么这轮没有自动注入」。每次成功自动准备写 `memory.scene_prepare` 审计（`automatic=true`，trigger 为 `wake:<event>` 或 `screen.generic`），手动 `memory_scene` 仍记 `automatic=false`。`memory_search` 搜到只代表可检索，不代表会自动执行——两者不要混为一谈。
 
 > 真实分发包的 listener→ACP 复测由 #529 侧继续记录；本条只声明本 PR 已用服务端快照测试 + fake ACP 记录器覆盖「首轮实际收到什么」，不把小范围假 ACP 结果写成真实用户设备已验收。
 

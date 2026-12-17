@@ -483,7 +483,6 @@ class RecordDisciplineFeedback:
         *,
         actor: str,
         actor_type: str = "owner",
-        allow_clear_counterexample: bool = True,
     ) -> dict[str, Any]:
         existing_files = await self.repo.list_memory_files(agent_id)
         items = {it.id: it for it in load_discipline_items(_files_as_pairs(existing_files))}
@@ -795,6 +794,7 @@ def diagnose_disciplines(
     rules_by_id = {str(r.get("id")): r for r in normalized_rules}
     recent_checks: dict[str, list[dict[str, Any]]] = {}
     recent_preparations: dict[str, list[dict[str, Any]]] = {}
+    preparation_failures: list[dict[str, Any]] = []
     for log in audit_logs:
         action = str(log.get("action") or "")
         detail = log.get("detail") or {}
@@ -819,6 +819,17 @@ def diagnose_disciplines(
                     }
                 )
         elif action == "memory.scene_prepare":
+            if log.get("result") != "success":
+                # 准备失败不假装「没有习惯」：只回显异常类型，方便定位数据源/权限问题。
+                preparation_failures.append(
+                    {
+                        "prepared_at": checked_at,
+                        "scene": detail.get("scene"),
+                        "automatic": automatic,
+                        "trigger": trigger,
+                        "error_type": detail.get("error_type"),
+                    }
+                )
             # 「实际是否注入」以审计里的 item_ids 为准：自动首轮准备与手动场景查询都记，
             # 但 automatic/trigger 不同，界面必须能区分，不能把扫过候选当成已生效。
             for item_id in detail.get("item_ids") or []:
@@ -887,4 +898,8 @@ def diagnose_disciplines(
         item["recent_checks"] = recent_checks.get(item["id"], [])[:10]
         item["recent_preparations"] = recent_preparations.get(item["id"], [])[:10]
         items.append(item)
-    return {**fact, "items": items}
+    return {
+        **fact,
+        "items": items,
+        "preparation_failures": preparation_failures[:10],
+    }

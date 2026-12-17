@@ -1642,7 +1642,6 @@ async def discipline_feedback(
             body.model_dump(),
             actor=f"agent:{identity.agent.id}",
             actor_type="agent",
-            allow_clear_counterexample=False,
         )
         await audit_record(
             session,
