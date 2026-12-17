@@ -529,7 +529,7 @@ async def admin_agent_disciplines(admin: _AdminDep, agent_id: UUID):
         logs: list[dict[str, Any]] = []
         for action in ("memory.scene_prepare", "memory.prepare_check"):
             logs.extend(
-                await list_audit(session, action=action, actor_id=str(agent_id), limit=200)
+                await list_audit(session, action=action, detail_agent_id=str(agent_id), limit=200)
             )
     logs = [log for log in logs if str((log.get("detail") or {}).get("agent_id")) == str(agent_id)]
     async with trading_repo_scope() as repo:

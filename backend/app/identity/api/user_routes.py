@@ -850,7 +850,7 @@ async def my_agent_disciplines(user: UserDep, agent_id: UUID):
         logs = []
         for action in ("memory.scene_prepare", "memory.prepare_check"):
             logs.extend(
-                await list_audit(session, action=action, actor_id=str(agent_id), limit=200)
+                await list_audit(session, action=action, detail_agent_id=str(agent_id), limit=200)
             )
     logs = [log for log in logs if str((log.get("detail") or {}).get("agent_id")) == str(owned)]
     fact = diagnose_disciplines(fact, rules=rules, audit_logs=logs)

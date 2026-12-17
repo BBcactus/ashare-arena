@@ -13,6 +13,8 @@ from sqlalchemy import text
 from app.agent.api.admin_agent_routes import admin_agent_disciplines
 from app.core.config import settings
 from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import NotFound
 from app.shared.kernel.jwt import encode_token
@@ -362,6 +364,28 @@ async def test_agent_propose_scene_confirm_and_owner_only_guard(
     assert agent_del.status_code == 403
     assert "discipline.owner_only" in agent_del.text
 
+    # owner 自己触发的账户选股准备以 owner user id 记 actor，但仍应归属本 Agent。
+    async with session_scope() as session:
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(fixture.owner_user_id),
+                action="memory.scene_prepare",
+                subject_type="agent_scene",
+                subject_id="screen",
+                result="success",
+                detail={
+                    "agent_id": str(fixture.agent_id),
+                    "scene": "screen",
+                    "automatic": False,
+                    "trigger": "manual",
+                    "item_ids": ["d-habit"],
+                },
+            ),
+        )
+        await session.commit()
+
     # owner GET 合并最近复核结果（来自 memory.scene_prepare 审计）
     listed = await api_client.get(owner_base, headers=fixture.user_headers)
     item = {it["id"]: it for it in listed.json()["data"]["items"]}["d-habit"]
@@ -369,7 +393,7 @@ async def test_agent_propose_scene_confirm_and_owner_only_guard(
     assert item["recent_checks"][0]["scene"] == "buy"
     assert item["recent_checks"][0]["status"] == "unknown"
     # 「实际是否自动注入」按审计 item_ids 单独给出，手动查询不能冒充自动准备。
-    assert item["recent_preparations"][0]["scene"] == "buy"
+    assert item["recent_preparations"][0]["scene"] == "screen"
     assert item["recent_preparations"][0]["automatic"] is False
     assert item["recent_preparations"][0]["trigger"] == "manual"
 

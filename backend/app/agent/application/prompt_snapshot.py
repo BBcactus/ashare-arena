@@ -27,6 +27,7 @@ from app.agent.domain.session_recall import (
     render_recall_block,
 )
 from app.agent.domain.tool_capabilities import tool_item
+from app.agent.infrastructure.account_scope import default_account_id
 from app.agent.infrastructure.models import RunPrompt
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
@@ -478,8 +479,10 @@ async def issue_prompt(
     scene = scene_for_wake(wake_event_type, event_payload)
     if memory_enabled and scene:
         try:
+            # buy 场景在下单前准备：解析默认绑定账户，让账户级买前习惯也进入首轮。
+            account_id = await default_account_id(session, agent.id) if scene == "buy" else None
             fact = await PrepareSceneContext(SqlAgentRepository(session)).execute(
-                agent.id, scene=scene
+                agent.id, scene=scene, account_id=account_id
             )
             scene_memory = {**fact, "source": "agent.discipline"}
             await audit_record(
@@ -496,6 +499,7 @@ async def issue_prompt(
                         "scene": scene,
                         "automatic": True,
                         "trigger": f"wake:{wake_event_type or 'unknown'}",
+                        "account_id": str(account_id) if account_id else None,
                         "item_ids": fact["item_ids"],
                         "reminder_count": len(fact["items"]),
                         "candidate_count": fact["candidate_count"],

@@ -11,6 +11,7 @@ import pytest
 from app.agent.application.disciplines import (
     CreateDiscipline,
     ListDisciplines,
+    PrepareSceneContext,
     PrepareSceneMemory,
     ProposeDiscipline,
     RecordDisciplineFeedback,
@@ -496,6 +497,30 @@ def test_scope_is_a_hard_narrowing_and_missing_context_does_not_match() -> None:
     assert effective_disciplines(items, scene="screen", today=AS_OF, scope={"account": "a2"}) == []
     assert effective_disciplines(items, scene="screen", today=AS_OF) == []
     assert effective_disciplines(items, scene="screen", today=AS_OF, scope={"agent": str(AGENT_A)}) == []
+
+
+async def test_scene_context_prepares_account_scope_before_order() -> None:
+    """买入首轮可用默认账户上下文：账户级习惯在无 account 时不注入，有 account 时只出该户。"""
+    repo = MemRepo()
+    for item_id, scope in (("d-account-a", {"account": "a1"}), ("d-account-b", {"account": "a2"})):
+        await CreateDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A,
+            {
+                "id": item_id,
+                "kind": KIND_CORE_REMINDER,
+                "title": f"{item_id} 买前提醒",
+                "scenes": ["buy"],
+                "scope": scope,
+            },
+            actor="alice",
+        )
+    context = PrepareSceneContext(repo, now=lambda: NOW)
+    without_account = await context.execute(AGENT_A, scene="buy", as_of=AS_OF)
+    assert without_account["item_ids"] == []
+    account_a = await context.execute(AGENT_A, scene="buy", as_of=AS_OF, account_id="a1")
+    assert account_a["item_ids"] == ["d-account-a"]
+    account_b = await context.execute(AGENT_A, scene="buy", as_of=AS_OF, account_id="a2")
+    assert account_b["item_ids"] == ["d-account-b"]
 
 
 async def test_scoped_replacement_only_supersedes_where_it_matches() -> None:

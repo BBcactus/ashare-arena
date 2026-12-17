@@ -1424,6 +1424,58 @@ async def test_listener_acp_receives_scene_memory_matrix(tmp_path):
             revoked, _ = await wake(agent_id, "a-habit-new")
             assert all(SCENE_MEMORY_TITLE not in text for text in users(revoked))
 
+            # 5.5) 买入首轮：默认绑定账户的账户级习惯要在下单前进入动态输入。
+            from app.trading.infrastructure.models import AgentAccountBinding, CapitalAccount
+
+            async with session_scope() as session:
+                principal_id = await session.scalar(
+                    select(Agent.principal_id).where(Agent.id == agent_id)
+                )
+                account = CapitalAccount(principal_id=principal_id, name="scene-buy-account")
+                session.add(account)
+                await session.flush()
+                session.add(
+                    AgentAccountBinding(
+                        agent_id=agent_id,
+                        account_id=account.id,
+                        is_default=True,
+                        source="user",
+                    )
+                )
+                buy_account_id = str(account.id)
+            await put_memory(
+                build_discipline(
+                    item_id="d-buy-account",
+                    kind="core_reminder",
+                    title="这个账户买前先看仓位上限",
+                    source="owner",
+                    scenes=["buy"],
+                    scope={"account": buy_account_id},
+                    confirmed_by="alice",
+                )
+            )
+            await put_memory(
+                build_discipline(
+                    item_id="d-buy-other-account",
+                    kind="core_reminder",
+                    title="另一个账户的买前习惯",
+                    source="owner",
+                    scenes=["buy"],
+                    scope={"account": str(uuid4())},
+                    confirmed_by="alice",
+                )
+            )
+            buy_records, _ = await wake(
+                agent_id,
+                "a-habit-new",
+                event_type="human.directive",
+                content="帮我买入 600000",
+            )
+            buy_users = users(buy_records)
+            assert any(SCENE_MEMORY_TITLE in text for text in buy_users)
+            assert "这个账户买前先看仓位上限" in "\n".join(buy_users)
+            assert "另一个账户的买前习惯" not in "\n".join(buy_users)
+
             # 6) 另一个 Agent 同场景不继承该习惯。
             other, _ = await wake(other_id, "b-fresh")
             assert systems(other)
@@ -1510,7 +1562,7 @@ async def test_scene_preparation_failure_is_audited_without_blocking_prompt(monk
     from app.agent.listener.prompt import SCENE_MEMORY_TITLE
     from app.shared.infra.models import AuditLog
 
-    async def boom(self, agent_id, *, scene, as_of=None):
+    async def boom(self, agent_id, *, scene, as_of=None, account_id=None):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(ps.PrepareSceneContext, "execute", boom)

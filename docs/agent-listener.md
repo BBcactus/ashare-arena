@@ -340,7 +340,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 
 一次唤醒的落盘结构：`{workdir}/{wake-N}/prompt.md`、`stdout.log`、`stderr.log`。
 
-**场景记忆的实测基线（#529，修复前）**：用真实 2.0.0 分发包 + 假 ACP 记录器跑复盘、`schedule.trading_review` 与续用轮时，system 与动态 user 都没有习惯标题/正文，动态 user 只多一行 `memory/disciplines/<id>.md` 索引路径（撤销后的墓碑也出现）；盘前/复盘文案仍让模型自己发起 `memory_scene`。2.1.0 起服务端先按唤醒事件准备好短段，listener 只是把 full/resume 的 `prompt_dynamic` 原样交给 ACP，不新增一次模型调用；修复后的 ACP 首轮形状由 `tests/test_listener.py::test_acp_receives_server_scene_memory_dynamic_section_first_turn`（system 只有身份、动态段有习惯、只有一次 ACP 调用）与服务端侧 `tests/test_server_prompt_snapshot.py` 成对守住。真实用户设备/真实 CLI 的复测不在本片结论内，仍归 #529。
+**场景记忆的实测基线（#529，修复前）**：用真实 2.0.0 分发包 + 假 ACP 记录器跑复盘、`schedule.trading_review` 与续用轮时，system 与动态 user 都没有习惯标题/正文，动态 user 只多一行 `memory/disciplines/<id>.md` 索引路径（撤销后的墓碑也出现）；盘前/复盘文案仍让模型自己发起 `memory_scene`。2.1.0 起服务端先按唤醒事件准备好短段，listener 只是把 full/resume 的 `prompt_dynamic` 原样交给 ACP，不新增一次模型调用；买入场景在**下单前**按默认个人账户（`is_default` 优先，比赛户不作隐式兜底）补 `account` 作用域，账户级买前习惯因此进入首轮，而不是等下单回包。修复后的 ACP 首轮形状由 `tests/test_listener.py::test_acp_receives_server_scene_memory_dynamic_section_first_turn`（system 只有身份、动态段有习惯、只有一次 ACP 调用）与服务端侧 `tests/test_server_prompt_snapshot.py` 成对守住（含账户级 buy 习惯与另一账户不泄漏）。真实用户设备/真实 CLI 的复测不在本片结论内，仍归 #529。
 
 **权限分级已闭环**：
 

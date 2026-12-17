@@ -763,12 +763,15 @@ class PrepareSceneContext:
         *,
         scene: str,
         as_of: date | None = None,
+        account_id: UUID | None = None,
     ) -> dict[str, Any]:
         now = to_cn(self.now())
         today = as_of or now.date()
         files = await self.repo.list_memory_files(agent_id)
         items = load_discipline_items(_files_as_pairs(files))
         scope = {"agent": str(agent_id)}
+        if account_id is not None:
+            scope["account"] = str(account_id)
         effective = effective_disciplines(items, scene=scene, today=today, scope=scope)
         candidates = candidate_disciplines(items, scene=scene, today=today, scope=scope)
         suspended = suspended_disciplines(items, scene=scene, today=today, scope=scope)
