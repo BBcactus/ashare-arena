@@ -1533,6 +1533,17 @@ async def test_listener_acp_receives_scene_memory_matrix(tmp_path):
         finally:
             server.should_exit = True
             await task
+            # 本用例多轮真实唤醒会登记会话摘要；不消费掉会污染后续全局摘要 worker 的 due 计数。
+            async with session_scope() as session:
+                for synthetic_id in (agent_id, other_id):
+                    await session.execute(
+                        text("delete from agent_session_digest_item where agent_id = :a"),
+                        {"a": synthetic_id},
+                    )
+                    await session.execute(
+                        text("delete from agent_session_digest where agent_id = :a"),
+                        {"a": synthetic_id},
+                    )
 
 
 _SCENE_ADAPTER = r"""

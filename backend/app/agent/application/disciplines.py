@@ -37,6 +37,7 @@ from app.agent.domain.discipline import (
     load_discipline_items,
     normalize_check_params,
     normalize_evidence,
+    parse_discipline_file,
     render_discipline_file,
     split_by_kind,
     suspended_disciplines,
@@ -277,6 +278,13 @@ class ProposeDiscipline:
                 f"纪律/习惯记录已达上限 {MAX_DISCIPLINES}", code="discipline.too_many"
             )
         existing = items.get(item_id)
+        row = await self.repo.get_memory_file(agent_id, discipline_path(item_id))
+        if row is None:
+            existing = None
+        else:
+            fresh = parse_discipline_file(row.content)
+            if fresh is not None and fresh.id == item_id:
+                existing = fresh
         if existing is not None:
             if existing.status == STATUS_WITHDRAWN:
                 raise Forbidden(
@@ -338,7 +346,6 @@ class ProposeDiscipline:
             evidence_refs=evidence_refs,
             scope=_runtime_scope(payload.get("scope")),
         )
-        row = await self.repo.get_memory_file(agent_id, discipline_path(item.id))
         saved = await _write_item(
             repo=self.repo,
             agent_id=agent_id,
@@ -444,11 +451,11 @@ class UpdateDiscipline:
         actor: str,
         rule_id_check: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
-        existing_files = await self.repo.list_memory_files(agent_id)
-        items = {it.id: it for it in load_discipline_items(_files_as_pairs(existing_files))}
-        existing = items.get(item_id)
         row = await self.repo.get_memory_file(agent_id, discipline_path(item_id))
-        if existing is None or row is None:
+        if row is None:
+            raise NotFound("纪律/习惯记录不存在", code="discipline.not_found")
+        existing = parse_discipline_file(row.content)
+        if existing is None or existing.id != item_id:
             raise NotFound("纪律/习惯记录不存在", code="discipline.not_found")
         now = to_cn(self.now())
         changes: dict[str, Any] = {}
@@ -626,10 +633,13 @@ class RecordDisciplineFeedback:
     ) -> dict[str, Any]:
         existing_files = await self.repo.list_memory_files(agent_id)
         items = {it.id: it for it in load_discipline_items(_files_as_pairs(existing_files))}
-        existing = items.get(item_id)
         row = await self.repo.get_memory_file(agent_id, discipline_path(item_id))
-        if existing is None or row is None:
+        if row is None:
             raise NotFound("纪律/习惯记录不存在", code="discipline.not_found")
+        existing = parse_discipline_file(row.content)
+        if existing is None or existing.id != item_id:
+            raise NotFound("纪律/习惯记录不存在", code="discipline.not_found")
+        items[item_id] = existing
         if existing.status == STATUS_WITHDRAWN:
             raise Forbidden(
                 "已撤销的记录不接受反馈，也不能借此复活", code="discipline.withdrawn_locked"

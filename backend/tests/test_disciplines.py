@@ -43,7 +43,7 @@ from app.analysis.domain.limit_up_history import (
     STATUS_UNKNOWN,
     DayFact,
 )
-from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
 
 AGENT_A = UUID("00000000-0000-0000-0000-00000000000a")
@@ -124,6 +124,57 @@ class MemRepo:
 
     async def commit(self) -> None:
         self.commits += 1
+
+
+class StaleSnapshotRepo(MemRepo):
+    """list_memory_files 返回快照后模拟一次并发写入，验证写入口会按当前行重读。"""
+
+    def __init__(self, mutate) -> None:
+        super().__init__()
+        self._mutate = mutate
+        self.armed = False
+
+    async def list_memory_files(self, agent_id: UUID) -> list[MemoryFile]:
+        rows = await super().list_memory_files(agent_id)
+        if self.armed:
+            self.armed = False
+            for key, row in list(self.rows.items()):
+                if key[0] != agent_id or not key[1].startswith("memory/disciplines/"):
+                    continue
+                item = parse_discipline_file(row.content)
+                if item is None:
+                    continue
+                newer = self._mutate(item)
+                content = render_discipline_file(newer)
+                self.rows[key] = replace(
+                    row,
+                    content=content,
+                    sha256=sha256_of(content),
+                    size=len(content.encode("utf-8")),
+                    version=newer.version,
+                )
+        return rows
+
+
+class RacingWriteRepo(StaleSnapshotRepo):
+    """get_memory_file 返回旧行后立刻模拟并发写入，验证写入口用读到的版本做乐观锁。"""
+
+    async def get_memory_file(self, agent_id: UUID, path: str) -> MemoryFile | None:
+        row = await super().get_memory_file(agent_id, path)
+        if self.armed and row is not None and path.startswith("memory/disciplines/"):
+            self.armed = False
+            item = parse_discipline_file(row.content)
+            if item is not None:
+                newer = self._mutate(item)
+                content = render_discipline_file(newer)
+                self.rows[(agent_id, path)] = replace(
+                    row,
+                    content=content,
+                    sha256=sha256_of(content),
+                    size=len(content.encode("utf-8")),
+                    version=newer.version,
+                )
+        return row
 
 
 class FakeMarket:
@@ -998,6 +1049,52 @@ async def test_agent_reproposal_keeps_counterexamples_and_empty_evidence_does_no
         AGENT_A, scene="screen", codes=["600000"], as_of=AS_OF
     )
     assert scene["items"] == [] and scene["checks"] == []
+
+
+async def test_update_reloads_row_when_snapshot_is_stale_during_concurrent_withdraw() -> None:
+    repo = RacingWriteRepo(
+        lambda item: replace(item, status=STATUS_WITHDRAWN, version=item.version + 1)
+    )
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-race",
+            "kind": KIND_CORE_REMINDER,
+            "title": "并发前标题",
+            "scenes": ["screen"],
+        },
+        actor="alice",
+    )
+    repo.armed = True
+    with pytest.raises(Conflict) as exc:
+        await UpdateDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A, "d-race", {"title": "并发后标题"}, actor="alice"
+        )
+    assert exc.value.code == "memory.conflict"
+    row = await repo.get_memory_file(AGENT_A, "memory/disciplines/d-race.md")
+    assert row is not None
+    current = parse_discipline_file(row.content)
+    assert current is not None
+    assert current.status == STATUS_WITHDRAWN and current.version == 2
+
+
+async def test_feedback_reloads_row_when_snapshot_is_stale() -> None:
+    repo = StaleSnapshotRepo(
+        lambda item: replace(
+            item, counterexamples=("并发写入的反例",), confidence=0.2, version=item.version + 1
+        )
+    )
+    await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    repo.armed = True
+    result = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-limit-up-lesson",
+        {"outcome": "evidence", "summary": "并发期间补充的过程证据"},
+        actor="agent:review",
+        actor_type="agent",
+    )
+    assert result["suspended"] is True
+    assert "并发写入的反例" in result["counterexamples"]
 
 
 async def test_feedback_effective_after_follows_runtime_eligibility() -> None:
