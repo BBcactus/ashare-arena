@@ -180,6 +180,7 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
   const [feedbackClearAll, setFeedbackClearAll] = useState(false);
 
   const items = query.data?.items ?? [];
+  const failures = query.data?.preparation_failures ?? [];
   const rules = rulesQuery.data?.rules ?? [];
   const ownerRules = rules.filter((r) => r.source === "owner");
 
@@ -311,6 +312,15 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
       <CardContent className="space-y-4">
         {error && !dialogOpen && !withdrawing ? (
           <p className="text-xs text-destructive">{error}</p>
+        ) : null}
+        {failures[0] ? (
+          <p className="text-[11px] text-destructive">
+            最近自动准备失败：
+            {formatRecordTime(failures[0].prepared_at)} ·{" "}
+            {SCENE_LABEL[failures[0].scene ?? ""] ?? failures[0].scene} ·{" "}
+            {failures[0].error_type}
+            {failures.length > 1 ? ` · 共 ${failures.length} 次` : ""}
+          </p>
         ) : null}
         {query.isLoading ? (
           <Skeleton className="h-24 w-full" />

@@ -43,6 +43,7 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
     staleTime: 30_000,
   });
   const items = query.data?.items ?? [];
+  const failures = query.data?.preparation_failures ?? [];
 
   return (
     <Card>
@@ -57,6 +58,15 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
         </CardTitle>
       </CardHeader>
       <CardContent>
+        {failures[0] ? (
+          <p className="mb-3 text-[11px] text-destructive">
+            最近自动准备失败：
+            {formatRecordTime(failures[0].prepared_at)} ·{" "}
+            {SCENE_LABEL[failures[0].scene ?? ""] ?? failures[0].scene} ·{" "}
+            {failures[0].error_type}
+            {failures.length > 1 ? ` · 共 ${failures.length} 次` : ""}
+          </p>
+        ) : null}
         {query.isLoading ? (
           <TableSkeleton rows={3} />
         ) : query.isError ? (

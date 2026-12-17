@@ -93,6 +93,14 @@ export interface DisciplineItem {
   recent_preparations: DisciplineRecentPreparation[];
 }
 
+export interface DisciplinePreparationFailure {
+  prepared_at: string | null;
+  scene: string | null;
+  automatic: boolean;
+  trigger: string | null;
+  error_type: string;
+}
+
 export interface DisciplinesPayload {
   agent_id: string;
   items: DisciplineItem[];
@@ -102,6 +110,7 @@ export interface DisciplinesPayload {
   by_category: Record<string, number>;
   category_labels: Record<string, string>;
   kind_labels: Record<string, string>;
+  preparation_failures?: DisciplinePreparationFailure[];
 }
 
 export interface DisciplineCreateInput {
