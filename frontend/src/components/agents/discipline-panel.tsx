@@ -26,9 +26,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { disciplineStanding } from "@/lib/discipline-status";
 import {
+  buildDisciplineFeedbackInput,
   CONFIRMATION_LABEL,
   DISCIPLINE_CATEGORY_LABEL,
   DISCIPLINE_KIND_LABEL,
+  disciplineFeedbackError,
   SCENE_LABEL,
   useAgentDisciplines,
   useCreateDiscipline,
@@ -71,6 +73,8 @@ interface FormState {
   expiresOn: string;
   invalidWhen: string;
   scopeAccount: string;
+  // 保留已有 strategy scope，编辑时不丢；不再提供输入——当前运行链路没有 strategy 上下文，
+  // 新建这种作用域只会永远不命中（见 2026-12-17 review finding）。
   scopeStrategy: string;
 }
 
@@ -259,22 +263,24 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
 
   const doFeedback = async () => {
     if (!feedbackFor) return;
-    if (!feedbackText.trim()) {
-      setError("写一句这次观察到的结果或反例");
+    const draft = {
+      outcome: feedbackOutcome,
+      text: feedbackText,
+      runId: feedbackRunId,
+      clearAll: feedbackClearAll,
+    };
+    const invalid = disciplineFeedbackError(draft);
+    if (invalid) {
+      setError(invalid);
       return;
     }
     setPending(true);
     setError(null);
     try {
-      const input: DisciplineFeedbackInput = {
-        outcome: feedbackOutcome,
-        run_id: feedbackRunId.trim(),
-      };
-      if (feedbackOutcome === "counterexample") input.counterexample = feedbackText.trim();
-      else if (feedbackOutcome === "correction") input.correction = feedbackText.trim();
-      else input.summary = feedbackText.trim();
-      if (feedbackOutcome === "cleared_counterexample") input.clear_all = feedbackClearAll;
-      await feedback.mutateAsync({ itemId: feedbackFor.id, input });
+      await feedback.mutateAsync({
+        itemId: feedbackFor.id,
+        input: buildDisciplineFeedbackInput(draft),
+      });
       setFeedbackFor(null);
       setFeedbackText("");
       setFeedbackRunId("");
@@ -413,6 +419,9 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                                   setFeedbackOutcome(
                                     item.counterexamples.length ? "cleared_counterexample" : "evidence",
                                   );
+                                  setFeedbackClearAll(item.counterexamples.length > 0);
+                                  setFeedbackText("");
+                                  setFeedbackRunId("");
                                 }}
                               >
                                 反馈
@@ -555,27 +564,15 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                 />
               </div>
             </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <Label htmlFor="discipline-account">限定账户（可选）</Label>
-                <Input
-                  id="discipline-account"
-                  value={form.scopeAccount}
-                  onChange={(event) =>
-                    setForm((prev) => ({ ...prev, scopeAccount: event.target.value }))
-                  }
-                />
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor="discipline-strategy">限定策略（可选）</Label>
-                <Input
-                  id="discipline-strategy"
-                  value={form.scopeStrategy}
-                  onChange={(event) =>
-                    setForm((prev) => ({ ...prev, scopeStrategy: event.target.value }))
-                  }
-                />
-              </div>
+            <div className="space-y-1">
+              <Label htmlFor="discipline-account">限定账户（可选）</Label>
+              <Input
+                id="discipline-account"
+                value={form.scopeAccount}
+                onChange={(event) =>
+                  setForm((prev) => ({ ...prev, scopeAccount: event.target.value }))
+                }
+              />
             </div>
             <div className="space-y-1">
               <Label htmlFor="discipline-title">标题</Label>
@@ -778,7 +775,7 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
                   {feedbackOutcome === "counterexample"
                     ? "反例"
                     : feedbackOutcome === "correction"
-                      ? "纠正后的结论"
+                      ? "纠正后的习惯（替换标题）"
                       : "这次观察到的结果"}
                 </Label>
                 <Textarea

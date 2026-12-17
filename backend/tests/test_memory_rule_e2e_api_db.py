@@ -813,6 +813,42 @@ async def test_core_reminder_and_check_habit_run_automatically_and_are_visible(
         assert "content" not in admin_items["d-habit-limit"]
         assert "messages" not in admin_items["d-core-open"]
 
+        # 真实 MCP 工具入口（不是直接打 REST）：同一工具调用返回里就带自动准备的事实，
+        # 通用/账户两条入口都覆盖；不额外调用模型，也不多出一轮。
+        from app.agent.api import mcp_server
+
+        async def request_as_agent(method: str, path: str, **kwargs):
+            response = await api_client.request(
+                method, path, headers=f.agent_headers, **kwargs
+            )
+            response.raise_for_status()
+            return response.json()["data"]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mcp_server, "_request", request_as_agent)
+            generic_mcp = await mcp_server.server.call_tool("screen_query", {"query": _QUERY})
+            generic_mcp_fact = generic_mcp.structured_content["fact"]
+            assert "开盘不追秒板（核心提醒）" in generic_mcp_fact["scene_memory"]["reminders"]
+            assert {
+                r["code"]: r["status"]
+                for r in {
+                    c["item_id"]: c for c in generic_mcp_fact["scene_memory"]["checks"]
+                }["d-habit-limit"]["results"]
+            }[_C] == "unknown"
+
+            account_mcp = await mcp_server.server.call_tool(
+                "screen_query",
+                {"query": _QUERY, "account_id": str(f.account_id)},
+            )
+            account_mcp_fact = account_mcp.structured_content["fact"]
+            assert "开盘不追秒板（核心提醒）" in account_mcp_fact["scene_memory"]["reminders"]
+            assert {
+                r["code"]: r["status"]
+                for r in {
+                    c["item_id"]: c for c in account_mcp_fact["scene_memory"]["checks"]
+                }["d-habit-limit"]["results"]
+            } == results
+
         # 一次复盘/口头建议不能自动变成硬约束：agent 提议 active_constraint 被拒，不产生 trade_rule
         cannot = await api_client.post(
             f"/api/v1/agents/{f.gate.agent_id}/memory/disciplines/proposals",

@@ -498,6 +498,60 @@ def test_scope_is_a_hard_narrowing_and_missing_context_does_not_match() -> None:
     assert effective_disciplines(items, scene="screen", today=AS_OF, scope={"agent": str(AGENT_A)}) == []
 
 
+async def test_scoped_replacement_only_supersedes_where_it_matches() -> None:
+    """限定账户/场景的修订只在该作用域替代旧记录；别的账户与场景仍用旧记录。"""
+    base = build_discipline(
+        item_id="d-base",
+        kind=KIND_CORE_REMINDER,
+        title="先看大盘再选股",
+        source="owner",
+        scenes=["screen"],
+        confirmed_by="alice",
+    )
+    account_replacement = build_discipline(
+        item_id="d-account",
+        kind=KIND_CORE_REMINDER,
+        title="这个账户先看主板",
+        source="owner",
+        scenes=["screen"],
+        scope={"account": "a1"},
+        supersedes=["d-base"],
+        confirmed_by="alice",
+    )
+    buy_replacement = build_discipline(
+        item_id="d-buy",
+        kind=KIND_CORE_REMINDER,
+        title="买入前先看大盘",
+        source="owner",
+        scenes=["buy"],
+        supersedes=["d-base"],
+        confirmed_by="alice",
+    )
+    items = [base, account_replacement, buy_replacement]
+
+    assert [
+        it.id
+        for it in effective_disciplines(
+            items, scene="screen", today=AS_OF, scope={"account": "a1"}
+        )
+    ] == ["d-account"]
+    # 账户 a2 里 d-account 不匹配，不能把 d-base 一起压掉；d-buy 又不在 screen 场景。
+    assert [
+        it.id
+        for it in effective_disciplines(
+            items, scene="screen", today=AS_OF, scope={"account": "a2"}
+        )
+    ] == ["d-base"]
+    # 通用选股没有账户上下文，同样保留 d-base。
+    assert [it.id for it in effective_disciplines(items, scene="screen", today=AS_OF)] == [
+        "d-base"
+    ]
+    # 买入场景由 d-buy 替代 d-base（d-base 不在 buy 场景，本来也不生效）。
+    assert [it.id for it in effective_disciplines(items, scene="buy", today=AS_OF)] == [
+        "d-buy"
+    ]
+
+
 async def test_user_preference_is_effective_immediately_with_traceable_source() -> None:
     """用户明确说的偏好直接成为核心认知，不等 Agent 犯错，也不推导成所有 Agent 的硬条件。"""
     repo = MemRepo()
@@ -622,12 +676,17 @@ async def test_rejected_candidate_is_locked_and_can_be_revised_by_owner() -> Non
     corrected = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
         AGENT_A,
         "d-limit-up-lesson",
-        {"outcome": "correction", "correction": "涨停后次日竞价不追", "patch": {"reason": "用户更正后的口径"}},
+        {
+            "outcome": "correction",
+            "correction": "涨停后次日竞价不追",
+            "patch": {"reason": "用户更正后的口径", "title": "涨停后次日竞价不追"},
+        },
         actor="alice",
     )
     assert corrected["confirmation_level"] == "owner_confirmed"
     assert corrected["effective_after"] is True
     assert corrected["reason"] == "用户更正后的口径"
+    assert corrected["title"] == "涨停后次日竞价不追"
     assert any("用户纠正" in line for line in corrected["evidence"])
 
 

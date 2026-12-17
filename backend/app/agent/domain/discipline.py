@@ -642,10 +642,15 @@ def _scene_matched(
     ]
     # 只有「已确认且无反例」的新记录才能替代旧记录：候选或已被反例暂停的修订
     # 还没有资格让现行习惯失效，否则 Agent 自己写一条候选就能把 owner 的确认顶掉。
+    # 替代也必须在当前场景/作用域命中：限定账户 A 的修订不能把账户 B 的通用习惯顶掉，
+    # 否则 B 里原记录被压掉、修订又因 scope 不匹配而被过滤，两边都不生效。
     superseded = {
         sid
         for it in active
-        if it.is_confirmed and not it.counterexamples
+        if it.is_confirmed
+        and not it.counterexamples
+        and (not it.scenes or scene in it.scenes)
+        and scope_matches(it, scope)
         for sid in it.supersedes
     }
     return [

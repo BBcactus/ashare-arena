@@ -150,17 +150,16 @@ export function useAgentDisciplines(agentId: AgentId | null) {
   });
 }
 
-export interface DisciplineFeedbackInput {
-  outcome: "evidence" | "counterexample" | "cleared_counterexample" | "correction";
-  summary?: string;
-  counterexample?: string;
-  clear_all?: boolean;
-  correction?: string;
-  run_id?: string;
-  evidence_refs?: string[];
-  confidence?: number;
-  patch?: Partial<DisciplineCreateInput>;
-}
+export {
+  buildDisciplineFeedbackInput,
+  disciplineFeedbackError,
+} from "./discipline-feedback";
+export type {
+  DisciplineFeedbackDraft,
+  DisciplineFeedbackInput,
+  DisciplineFeedbackOutcome,
+} from "./discipline-feedback";
+import type { DisciplineFeedbackInput } from "./discipline-feedback";
 
 export function useRecordDisciplineFeedback(agentId: AgentId) {
   const qc = useQueryClient();
