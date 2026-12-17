@@ -36,3 +36,13 @@ test("编辑时改账户只提交账户，不把 strategy 回传给后端", () =
     { account: "acc-2" },
   );
 });
+
+test("清空已有账户作用域时显式提交空 scope", () => {
+  assert.deepEqual(
+    disciplineScopePayload(
+      { scopeAccount: "", scopeStrategy: "" },
+      { scope: { account: "acc-1" } },
+    ),
+    {},
+  );
+});

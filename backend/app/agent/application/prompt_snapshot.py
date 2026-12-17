@@ -479,35 +479,38 @@ async def issue_prompt(
     scene = scene_for_wake(wake_event_type, event_payload)
     if memory_enabled and scene:
         try:
-            # buy 场景在下单前准备：解析默认绑定账户，让账户级买前习惯也进入首轮。
-            account_id = await default_account_id(session, agent.id) if scene == "buy" else None
-            fact = await PrepareSceneContext(SqlAgentRepository(session)).execute(
-                agent.id, scene=scene, account_id=account_id
-            )
-            scene_memory = {**fact, "source": "agent.discipline"}
-            await audit_record(
-                session,
-                AuditRecord(
-                    actor_type="agent",
-                    actor_id=str(agent.id),
-                    action="memory.scene_prepare",
-                    subject_type="agent_scene",
-                    subject_id=scene,
-                    result="success",
-                    detail={
-                        "agent_id": str(agent.id),
-                        "scene": scene,
-                        "automatic": True,
-                        "trigger": f"wake:{wake_event_type or 'unknown'}",
-                        "account_id": str(account_id) if account_id else None,
-                        "item_ids": fact["item_ids"],
-                        "reminder_count": len(fact["items"]),
-                        "candidate_count": fact["candidate_count"],
-                        "suspended_ids": [item["id"] for item in fact["suspended"]],
-                        "checks": [],
-                    },
-                ),
-            )
+            # 用 savepoint 隔离：准备期间的数据库错误只回滚这一段，后续 ReportPrompt
+            # 仍能复用同一个 session 签发本轮 prompt。
+            async with session.begin_nested():
+                # buy 场景在下单前准备：解析默认绑定账户，让账户级买前习惯也进入首轮。
+                account_id = await default_account_id(session, agent.id) if scene == "buy" else None
+                fact = await PrepareSceneContext(SqlAgentRepository(session)).execute(
+                    agent.id, scene=scene, account_id=account_id
+                )
+                scene_memory = {**fact, "source": "agent.discipline"}
+                await audit_record(
+                    session,
+                    AuditRecord(
+                        actor_type="agent",
+                        actor_id=str(agent.id),
+                        action="memory.scene_prepare",
+                        subject_type="agent_scene",
+                        subject_id=scene,
+                        result="success",
+                        detail={
+                            "agent_id": str(agent.id),
+                            "scene": scene,
+                            "automatic": True,
+                            "trigger": f"wake:{wake_event_type or 'unknown'}",
+                            "account_id": str(account_id) if account_id else None,
+                            "item_ids": fact["item_ids"],
+                            "reminder_count": len(fact["items"]),
+                            "candidate_count": fact["candidate_count"],
+                            "suspended_ids": [item["id"] for item in fact["suspended"]],
+                            "checks": [],
+                        },
+                    ),
+                )
         except Exception as exc:
             # 场景记忆是增强输入：读取失败退回不注入，不阻塞本轮 prompt 签发。
             # 但仍要留 failure 审计，让 owner/Admin 能区分「没有习惯」和「准备失败」。

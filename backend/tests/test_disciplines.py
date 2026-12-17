@@ -523,6 +523,31 @@ async def test_scene_context_prepares_account_scope_before_order() -> None:
     assert account_b["item_ids"] == ["d-account-b"]
 
 
+async def test_update_with_empty_scope_clears_account_scope() -> None:
+    """清空账户作用域必须真的变成通用习惯，而不是保留旧 account。"""
+    repo = MemRepo()
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-account-clear",
+            "kind": KIND_CORE_REMINDER,
+            "title": "这个账户买前先看大盘",
+            "scenes": ["buy"],
+            "scope": {"account": "a1"},
+        },
+        actor="alice",
+    )
+    context = PrepareSceneContext(repo, now=lambda: NOW)
+    assert (await context.execute(AGENT_A, scene="buy", as_of=AS_OF))["item_ids"] == []
+    updated = await UpdateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, "d-account-clear", {"scope": {}}, actor="alice"
+    )
+    assert updated["scope"] == {}
+    assert (await context.execute(AGENT_A, scene="buy", as_of=AS_OF))["item_ids"] == [
+        "d-account-clear"
+    ]
+
+
 async def test_scoped_replacement_only_supersedes_where_it_matches() -> None:
     """限定账户/场景的修订只在该作用域替代旧记录；别的账户与场景仍用旧记录。"""
     base = build_discipline(

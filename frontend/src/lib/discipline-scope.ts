@@ -11,7 +11,8 @@ export function disciplineScopePayload(
   if (strategy && strategy === existingScope.strategy && account === existingAccount) {
     return undefined;
   }
-  if (!account) return undefined;
+  // 清空已有账户作用域时显式发空 scope，否则服务端会保留旧 account。
+  if (!account) return existingScope.account ? {} : undefined;
   // 不发送 strategy：后端会以 discipline.unsupported_scope 拒绝，且运行链路不解析。
   return { account };
 }
