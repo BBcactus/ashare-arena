@@ -25,6 +25,7 @@ import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { disciplineStanding } from "@/lib/discipline-status";
+import { disciplineScopePayload } from "@/lib/discipline-scope";
 import {
   buildDisciplineFeedbackInput,
   CONFIRMATION_LABEL,
@@ -114,7 +115,7 @@ function formFrom(item: DisciplineItem): FormState {
   };
 }
 
-function toPayload(form: FormState): DisciplineCreateInput {
+function toPayload(form: FormState, existing?: DisciplineItem): DisciplineCreateInput {
   const payload: DisciplineCreateInput = {
     kind: form.kind,
     title: form.title.trim(),
@@ -128,10 +129,8 @@ function toPayload(form: FormState): DisciplineCreateInput {
     expires_on: form.expiresOn || null,
     invalid_when: form.invalidWhen.trim(),
   };
-  const scope: Record<string, string> = {};
-  if (form.scopeAccount.trim()) scope.account = form.scopeAccount.trim();
-  if (form.scopeStrategy.trim()) scope.strategy = form.scopeStrategy.trim();
-  if (Object.keys(scope).length > 0) payload.scope = scope;
+  const scope = disciplineScopePayload(form, existing);
+  if (scope) payload.scope = scope;
   if (form.kind === "check_habit" && form.check) {
     payload.check = CHECK_NAME;
     payload.check_params = {
@@ -203,7 +202,8 @@ export function DisciplinePanel({ agentId }: { agentId: AgentId }) {
   };
 
   const save = async () => {
-    const payload = toPayload(form);
+    const editingItem = editingId ? items.find((item) => item.id === editingId) : undefined;
+    const payload = toPayload(form, editingItem);
     if (!payload.title) {
       setError("标题不能为空");
       return;
