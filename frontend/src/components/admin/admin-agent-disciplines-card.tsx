@@ -21,7 +21,12 @@ import {
 import { formatRecordTime } from "@/components/agents/agent-record-sheet";
 import { disciplineStanding, formatDisciplineSummary } from "@/lib/discipline-status";
 import { listAdminAgentDisciplines } from "@/lib/admin-api";
-import { DISCIPLINE_KIND_LABEL, SCENE_LABEL } from "@/lib/disciplines";
+import {
+  CONFIRMATION_LABEL,
+  DISCIPLINE_CATEGORY_LABEL,
+  DISCIPLINE_KIND_LABEL,
+  SCENE_LABEL,
+} from "@/lib/disciplines";
 import { describeRule } from "@/lib/trade-rule-format";
 
 const STATUS_LABEL: Record<string, string> = {
@@ -67,15 +72,17 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
               <TableRow>
                 <TableHead className="w-[100px]">类型</TableHead>
                 <TableHead>记录</TableHead>
-                <TableHead className="w-[130px]">作用范围</TableHead>
+                <TableHead className="w-[150px]">作用范围</TableHead>
                 <TableHead className="w-[150px]">引用规则</TableHead>
+                <TableHead className="w-[150px]">证据与反例</TableHead>
                 <TableHead className="w-[120px]">最近复核</TableHead>
-                <TableHead className="w-[70px]">状态</TableHead>
+                <TableHead className="w-[90px]">状态</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {items.map((item) => {
                 const latest = item.recent_checks[0];
+                const latestPreparation = item.recent_preparations?.[0];
                 return (
                   <TableRow key={item.id}>
                     <TableCell label="类型">
@@ -90,7 +97,11 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
                             : item.source === "review"
                               ? "复盘提出"
                               : "Agent 自设"}
-                          {item.source_ref ? ` · ${item.source_ref}` : ""} · v{item.version}
+                          {item.source_ref ? ` · ${item.source_ref}` : ""} ·{" "}
+                          {DISCIPLINE_CATEGORY_LABEL[item.category] ?? item.category} ·{" "}
+                          {CONFIRMATION_LABEL[item.confirmation_level] ??
+                            item.confirmation_label}{" "}
+                          · 置信度 {Math.round((item.confidence ?? 1) * 100)}% · v{item.version}
                         </div>
                         {item.reason ? (
                           <div className="text-[11px] text-muted-foreground">{item.reason}</div>
@@ -101,7 +112,13 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
                       {item.scene_labels.length
                         ? item.scene_labels.join("、")
                         : Object.values(SCENE_LABEL).join("、")}
+                      {Object.keys(item.scope).length > 0
+                        ? ` · ${Object.entries(item.scope)
+                            .map(([key, value]) => `${key}=${value}`)
+                            .join(" · ")}`
+                        : ""}
                       {item.expires_on ? ` · 到期 ${item.expires_on}` : ""}
+                      {item.invalid_when ? ` · 失效：${item.invalid_when}` : ""}
                     </TableCell>
                     <TableCell label="引用规则">
                       {item.rule ? (
@@ -117,6 +134,24 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
                         "—"
                       )}
                     </TableCell>
+                    <TableCell label="证据与反例">
+                      <div className="space-y-0.5 text-[11px] text-muted-foreground">
+                        <div>
+                          证据 {item.evidence.length} 条
+                          {item.evidence_refs.length
+                            ? ` · 运行引用 ${item.evidence_refs.length}`
+                            : ""}
+                        </div>
+                        {item.counterexamples.length > 0 ? (
+                          <div className="text-destructive">
+                            反例 {item.counterexamples.length} 条
+                          </div>
+                        ) : null}
+                        {item.counterexamples[0] ? (
+                          <div className="line-clamp-2">{item.counterexamples[0]}</div>
+                        ) : null}
+                      </div>
+                    </TableCell>
                     <TableCell label="最近复核">
                       {latest ? (
                         <span className="text-[11px] tabular-nums text-muted-foreground">
@@ -129,9 +164,16 @@ export function AdminAgentDisciplinesCard({ agentId }: { agentId: AgentId }) {
                           {STATUS_LABEL[latest.status ?? ""] ?? latest.status}
                           {latest.gap ? `（${latest.gap}）` : ""}
                         </span>
-                      ) : (
-                        "—"
-                      )}
+                      ) : null}
+                      {latestPreparation ? (
+                        <span className="block text-[11px] tabular-nums text-muted-foreground">
+                          {latestPreparation.automatic ? "自动注入" : "手动准备"} ·{" "}
+                          {formatRecordTime(latestPreparation.prepared_at)} ·{" "}
+                          {SCENE_LABEL[latestPreparation.scene ?? ""] ??
+                            latestPreparation.scene}
+                        </span>
+                      ) : null}
+                      {!latest && !latestPreparation ? "—" : null}
                     </TableCell>
                     <TableCell label="状态">
                       {(() => {

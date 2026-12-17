@@ -129,3 +129,44 @@ test("后台汇总不把待确认建议计入已确认约束或生效", () => {
     "已确认约束 1 · 待确认 3",
   );
 });
+
+test("打回 / 反例暂停 / 未确认候选都不算生效", () => {
+  const rejected = disciplineStanding(item({ status: "rejected" }));
+  assert.equal(rejected.key, "rejected");
+  assert.equal(rejected.label, "已打回");
+  assert.equal(rejected.inactive, true);
+
+  const suspended = disciplineStanding(
+    item({ kind: "check_habit", status: "active", suspended: true }),
+  );
+  assert.equal(suspended.key, "suspended");
+  assert.equal(suspended.label, "反例暂停");
+  assert.equal(suspended.inactive, true);
+  assert.equal(suspended.restrictsOrders, false);
+
+  const candidate = disciplineStanding(
+    item({ kind: "check_habit", source: "review", confirmed_by: null, pending: true }),
+  );
+  assert.equal(candidate.key, "pending_constraint");
+  assert.equal(candidate.pending, true);
+});
+
+test("确认级别优先于 source：user_explicit 可直接生效，agent_inferred 仍是候选", () => {
+  const explicit = disciplineStanding(
+    item({ kind: "core_reminder", source: "owner", confirmation_level: "user_explicit" }),
+  );
+  assert.equal(explicit.key, "reminder");
+  assert.equal(explicit.pending, false);
+
+  const inferred = disciplineStanding(
+    item({
+      kind: "active_constraint",
+      source: "review",
+      confirmed_by: null,
+      confirmation_level: "agent_inferred",
+      rule: { enabled: true },
+    }),
+  );
+  assert.equal(inferred.key, "pending_constraint");
+  assert.equal(inferred.restrictsOrders, false);
+});
