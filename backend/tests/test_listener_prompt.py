@@ -205,3 +205,75 @@ def test_non_trader_prompt_keeps_brief_but_drops_playbooks() -> None:
     assert "- **风格**：激进短线" in prompt
     assert "允许打法" not in prompt
     assert "禁止" not in prompt
+
+
+# ---------------------------------------------------------------- 场景自动准备（L1）
+
+def test_scene_for_wake_maps_known_events_without_model_choice() -> None:
+    from app.agent.domain.discipline import SCENE_BUY, SCENE_REVIEW, SCENE_SCREEN
+    from app.agent.listener.prompt import scene_for_wake
+
+    assert scene_for_wake("schedule.trading_review", {}) == SCENE_REVIEW
+    assert scene_for_wake("human.directive", {"content": "收盘后帮我复盘"}) == SCENE_REVIEW
+    assert scene_for_wake("human.directive", {"content": "帮我选股，找三只"}) == SCENE_SCREEN
+    assert scene_for_wake("schedule.pre_plan", {}) == SCENE_BUY
+    assert scene_for_wake("schedule.open", {}) == SCENE_BUY
+    # 泛聊/无关事件不盲注：没有明确意图就不准备场景记忆
+    assert scene_for_wake("human.directive", {"content": "在吗"}) is None
+    assert scene_for_wake("market.news_flash", {"content": "选股"}) is None
+    # 明确否定不触发
+    assert scene_for_wake("human.directive", {"content": "今天不要复盘"}) is None
+    assert scene_for_wake("human.directive", {"content": "先别选股"}) is None
+
+
+def test_scene_memory_section_is_short_traceable_and_bounded() -> None:
+    from app.agent.listener.prompt import (
+        SCENE_MEMORY_MAX_CHARS,
+        SCENE_MEMORY_TITLE,
+        _scene_memory_section,
+    )
+
+    payload = {
+        "source": "agent.discipline",
+        "scene": "buy",
+        "items": [
+            {
+                "id": "d-core",
+                "kind": "core_reminder",
+                "kind_label": "核心提醒",
+                "title": "不追秒板",
+                "reason": "用户明确偏好：开盘五分钟不追已经秒板的票",
+                "confirmation_label": "用户确认",
+                "invalid_when": "非硬限制，不阻止下单",
+            },
+            {
+                "id": "d-habit",
+                "kind": "check_habit",
+                "kind_label": "检查习惯",
+                "title": "看近 60 日涨停",
+                "reason": "复盘候选",
+                "confirmation_label": "Agent 归纳（待确认）",
+                "check": "limit_up_seal_within",
+                "check_params": {"days": 60, "min_times": 1},
+            },
+        ],
+    }
+    section = _scene_memory_section(payload)
+    assert section is not None
+    text = section.text
+    assert text.startswith(SCENE_MEMORY_TITLE)
+    assert "不追秒板" in text and "用户明确偏好" in text and "id=d-core" in text
+    assert "近 60 日" in text and "待确认" in text
+    assert "不阻止下单" in text
+    # 没有有效项就不出整段（不拿空标题占预算）
+    assert _scene_memory_section({"items": []}) is None
+    assert _scene_memory_section(None) is None
+    # 预算上限：大量长记录也只渲染到上限，不无限膨胀首轮输入
+    huge = {
+        "items": [
+            {"id": f"d-{i}", "kind": "core_reminder", "title": "长" * 300, "reason": "原" * 300}
+            for i in range(20)
+        ]
+    }
+    rendered = _scene_memory_section(huge)
+    assert rendered is not None and len(rendered.text) <= SCENE_MEMORY_MAX_CHARS + len(SCENE_MEMORY_TITLE) + 20

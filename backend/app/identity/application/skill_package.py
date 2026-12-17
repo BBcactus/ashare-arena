@@ -365,7 +365,7 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
         "tools-agent.md",
         "自省、记忆与计划工具",
-        "自省工作台与候选池、笔记/计划/议程、纪律/习惯与场景必取（`discipline_list` / `discipline_propose` / `memory_scene`）、自选盯盘。",
+        "自省工作台与候选池、笔记/计划/议程、纪律/习惯与场景必取（`discipline_list` / `discipline_propose` / `discipline_feedback` / `memory_scene`；已知场景由平台自动准备）、自选盯盘。",
         ("四、分析类", "五、自省类"),
     ),
     (

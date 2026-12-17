@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -761,6 +762,12 @@ class SceneMemorySnapshot:
     check_habits: tuple[SceneCheckHabit, ...] = ()
     suggestions: tuple[str, ...] = ()
     constraints: tuple[dict[str, object], ...] = ()
+    #: 与 `reminders` 同序的明细（含正文 reason、来源、确认级别），供模型直接读到短提示而非只有标题。
+    reminders_detail: tuple[dict[str, object], ...] = ()
+    #: 已确认生效的复盘教训/建议明细（非待观察候选）。
+    suggestions_detail: tuple[dict[str, object], ...] = ()
+    #: 本次快照命中的全部有效条目 id（提醒 + 建议 + 检查习惯 + 约束），供审计/诊断对齐。
+    item_ids: tuple[str, ...] = ()
 
 
 class SceneMemoryPort(Protocol):
@@ -770,9 +777,17 @@ class SceneMemoryPort(Protocol):
     """
 
     async def load_buy_scene(
-        self, agent_id: UUID, today: date | None = None
+        self,
+        agent_id: UUID,
+        today: date | None = None,
+        *,
+        scope: Mapping[str, str] | None = None,
     ) -> SceneMemorySnapshot: ...
 
     async def load_screen_scene(
-        self, agent_id: UUID, today: date | None = None
+        self,
+        agent_id: UUID,
+        today: date | None = None,
+        *,
+        scope: Mapping[str, str] | None = None,
     ) -> SceneMemorySnapshot: ...

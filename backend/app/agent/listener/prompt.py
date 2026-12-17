@@ -40,6 +40,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.agent.domain.discipline import (
+    SCENE_BUY,
+    SCENE_LABELS,
+    SCENE_REVIEW,
+    SCENE_SCREEN,
+)
 from app.agent.domain.session_recall import RECALL_TITLE
 from app.agent.listener.config_snapshot import CURRENT_CONFIG_TITLE, current_config_text
 from app.agent.listener.handoff import HANDOFF_TITLE
@@ -290,6 +296,7 @@ DYNAMIC_SECTION_KEYS: tuple[str, ...] = (
     "situation",
     "current_config",
     "memory",
+    "scene_memory",
     "recall",
     "market_stream",
     "event_delta",
@@ -378,7 +385,8 @@ def static_fingerprint(static_text: str) -> str:
 #: v11（listener 2.0）：静态段加版本锚点 `PROMPT_CONTRACT_VERSION`，平台段补迁移边界
 #: 与「归档副本不是现行结论」的读法——静态契约文本变了，存量会话重建一次（2.0 升级的
 #: 一次性成本），之后软配置与普通重启都不再重建。
-PROMPT_BUILD_VERSION = 11
+#: v12（listener 2.1）：工作区契约补 disciplines/session/archive 边界与「搜到≠自动执行」。
+PROMPT_BUILD_VERSION = 12
 
 #: 静态提示/技能契约的**语义版本**（与 listener `__version__` 的 major 对齐）。
 #: 写进平台段作版本锚点：值变化说明静态契约（角色/能力/行为边界）改了，需要换一次会话
@@ -1052,6 +1060,13 @@ def _workspace_section(ctx: WakeContext) -> str:
                 "成立的内容；失效条目改掉或删掉，不堆同义条目。"),
                 ("- `memory/<topic>.md`（按需）：一个主题的详情（个股 / 板块研究、策略假设与验证、"
                 "复盘教训）。写完在 `MEMORY.md` 留一行索引。"),
+                ("- `memory/disciplines/<id>.md`（服务端权威）：核心认知 / 场景习惯 / 复盘教训 / "
+                "硬规则引用的正本，带来源、确认级别、置信度、失效条件、反例与修订记录。"
+                "不要手动改或删：服务端同步覆盖本地；撤销写更高版本 tombstone，旧文件不能复活。"),
+                ("- `memory/session/**`：切会话摘要，只读派生材料，不进默认索引与检索；"
+                "`memory/archive/**`：归档/备份副本，不进默认索引、检索与图谱。"),
+                ("- Skill / `AGENTS.md` / `SOUL.md` 里的规则是行为契约，不是记忆事实；"
+                "平台模板升级不会覆盖你已确认的个人内容。"),
                 ("- `outputs/<kind>/<日期>-<名字>.md`（按需）：复盘、研究等产出的正本；"
                 "用产出工具上传快照，用列表 / 读取工具回看。消息会过期，档案不会。"),
                 ("- `runs/`、`.arena-meta.json`、`.greeted`、`outbox.db`、`api-key`：平台运行记录"
@@ -1062,6 +1077,10 @@ def _workspace_section(ctx: WakeContext) -> str:
                 "`MEMORY.md` 索引，只按本轮话题打开相关的 `memory/<topic>.md`；之后每轮先看"
                 "「你记得的事」里的索引，不重读全文，需要细节再 Read。做判断前先用立场 / 笔记 / "
                 "计划 / 议程的读工具看已有内容，别重复创建。文件缺失就跳过，不要报错或自己造一个。"),
+                ("**场景记忆已自动准备**：已知动作（复盘 / 选股 / 买入 / 盘前）到达时，平台把该 "
+                "Agent 已确认生效的核心认知与场景习惯放进本轮「场景记忆」段，选股/买入工具返回里"
+                "也自动附检查结果和来源；不需要先调 `memory_scene`。一般 `memory_search` 只按关键词"
+                "找原文，「搜得到」不等于「会自动执行」；候选与反例也不会自动变成有效习惯。"),
             ]
         )
     else:
@@ -1076,6 +1095,8 @@ def _workspace_section(ctx: WakeContext) -> str:
             ("- 跨会话仍成立的事实与约定 → `MEMORY.md`，一行一条带日期；结论变了改原行，"
             "不追加同义条目。"),
             "- 一个主题的证据链、验证过程和教训 → `memory/<topic>.md`，并在 `MEMORY.md` 留索引。",
+            ("- 反复出现的场景习惯 / 核心认知 → 用 `discipline_propose` 提候选，由授权用户确认后才生效；"
+            "观察到反例用 `discipline_feedback` 记过程证据，不要自己写文件或直接改成硬规则。"),
             ("- 一次可复核的判断 → `note_add`（claim / evidence / confidence / as_of）；"
             "笔记只能追加，写错再写一条更正。"),
             ("- 当前立场与关注点 → `desk_set` 覆盖更新（论点 / 观察清单 / 待解问题 / 约束），"
@@ -2289,7 +2310,9 @@ def _trading_review(ctx: WakeContext) -> str:
         "「我当时依据什么、下次同样依据还成立吗」的，才算可复制的经验。\n"
         "3. **提炼 1–2 条能照着做的规则**：写成「什么条件下做什么/不做什么」，"
         "带今天的成交或数据作证据；空泛的「要谨慎」不算教训。\n"
-        "4. **落教训**：先调 `memory_scene`（scene=review）看已有提醒/习惯/约束。"
+        "4. **落教训**：如果本轮有「场景记忆」段（平台已自动准备的有效提醒/习惯/约束），"
+        "先按它对照今天的操作；需要看尚未确认的候选或对具体标的跑检查时再调 "
+        "`memory_scene`（scene=review, codes=[...]）。"
         "把结论写进你的长期记忆（主题文件 + `MEMORY.md` 索引），并用 `discipline_propose` "
         "落成**待验证提醒或检查习惯**（带 date/标的结果等 evidence 与反例）；"
         "一次亏损不能自动升级为交易禁令——更硬的约束必须由授权用户确认范围后建立，"
@@ -2605,6 +2628,139 @@ def _session_memory(ctx: WakeContext, memory_index: str) -> PromptSection:
     return PromptSection("memory", title, "workspace.memory", "\n\n".join(lines))
 
 
+#: 平台已知动作 → 场景（确定性映射，系统入口赋值；不让模型自己决定要不要触发）。
+#: 盘前/开盘/竞价唤醒按 `buy` 准备（买前要用的核心认知/检查习惯）；
+#: 复盘由平台结构化复盘事件与自排复盘节律触发；选股请求由选股事件触发。
+SCENE_EVENT_TYPES: dict[str, str] = {
+    TRADING_REVIEW_EVENT_TYPE: SCENE_REVIEW,
+    "schedule.reflect": SCENE_REVIEW,
+    "human.screen_request": SCENE_SCREEN,
+    "schedule.pre_plan": SCENE_BUY,
+    "schedule.open": SCENE_BUY,
+    "schedule.auction": SCENE_BUY,
+}
+
+#: 自然语言唤醒里**明确**表达场景意图的词；泛聊（没命中/被否定）不盲注。
+SCENE_INTENT_KEYWORDS: dict[str, tuple[str, ...]] = {
+    SCENE_REVIEW: ("复盘", "review"),
+    SCENE_SCREEN: ("选股", "筛股", "选几只", "筛选股票", "screen"),
+}
+SCENE_INTENT_NEGATIONS: dict[str, tuple[str, ...]] = {
+    SCENE_REVIEW: ("不要复盘", "不用复盘", "别复盘", "不复盘"),
+    SCENE_SCREEN: ("不要选股", "不用选股", "别选股", "不选股"),
+}
+
+SCENE_MEMORY_TITLE = "## 本轮场景记忆（平台已自动准备）"
+SCENE_MEMORY_MAX_ITEMS = 8
+SCENE_MEMORY_MAX_CHARS = 1200
+
+
+def _wake_text(payload: Any) -> str:
+    """唤醒 payload 的触发文本（群聊 content 或合并后的 directives）。"""
+    if not isinstance(payload, Mapping):
+        return ""
+    content = payload.get("content")
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+    directives = payload.get("directives")
+    if isinstance(directives, list):
+        parts: list[str] = []
+        for entry in directives:
+            if isinstance(entry, str):
+                parts.append(entry)
+            elif isinstance(entry, Mapping) and isinstance(entry.get("content"), str):
+                parts.append(entry["content"])
+        return "\n".join(part for part in parts if part.strip())
+    return ""
+
+
+def scene_for_wake(event_type: str | None, payload: Any = None) -> str | None:
+    """唤醒事件 → 场景。已知事件直接映射；普通对话只在有明确意图词时识别。
+
+    泛聊/无关场景（例如其它 `schedule.*`、`market.watch_hit`、`trading.*`）返回 None：
+    不盲注，也不把交易硬约束塞进聊天。
+    """
+    name = str(event_type or "").strip()
+    if name in SCENE_EVENT_TYPES:
+        return SCENE_EVENT_TYPES[name]
+    if name not in {"human.directive", "room.mention", "room.digest"}:
+        return None
+    text = _wake_text(payload).lower()
+    if not text:
+        return None
+    for scene in (SCENE_REVIEW, SCENE_SCREEN):
+        if any(word in text for word in SCENE_INTENT_NEGATIONS.get(scene, ())):
+            continue
+        if any(word in text for word in SCENE_INTENT_KEYWORDS.get(scene, ())):
+            return scene
+    return None
+
+
+def _scene_item_line(item: Mapping[str, Any]) -> str:
+    kind_label = str(item.get("kind_label") or item.get("kind") or "")
+    title = str(item.get("title") or "").strip()
+    item_id = str(item.get("id") or "").strip()
+    source_label = str(item.get("confirmation_label") or item.get("confirmation_level") or "")
+    head = f"- [{kind_label}] {title}（id={item_id}；来源：{source_label}）"
+    reason = str(item.get("reason") or "").strip()
+    if reason:
+        head += f"：{reason}"
+    check = str(item.get("check") or "").strip()
+    if check:
+        raw_params = item.get("check_params")
+        params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
+        days = params.get("days", 60)
+        min_times = params.get("min_times", 1)
+        head += (
+            f"（检查习惯 `{check}`：近 {days} 日窗口至少命中 {min_times} 次；"
+            "拿到具体标的时由选股/买入工具自动执行并标注 unknown/缺口）"
+        )
+    invalid_when = str(item.get("invalid_when") or "").strip()
+    if invalid_when:
+        head += f"（失效条件：{invalid_when}）"
+    rule_id = str(item.get("rule_id") or "").strip()
+    if item.get("kind") == "active_constraint" and rule_id:
+        head += f"（引用规则 {rule_id}；是否拦截由交易风控闸门决定）"
+    return head
+
+
+def _scene_memory_section(scene_memory: Mapping[str, Any] | None) -> PromptSection | None:
+    """把应用层自动准备的有效场景记忆渲染成有界动态段；没有有效项则整段不出现。"""
+    if not isinstance(scene_memory, Mapping):
+        return None
+    raw_items = scene_memory.get("items")
+    if not isinstance(raw_items, list):
+        return None
+    items = [item for item in raw_items if isinstance(item, Mapping)]
+    if not items:
+        return None
+    scene = str(scene_memory.get("scene") or "")
+    scene_label = SCENE_LABELS.get(scene, scene)
+    lines = [
+        SCENE_MEMORY_TITLE,
+        (
+            f"场景：{scene_label}（{scene}）。下面是该 Agent 已确认生效的提醒/习惯/约束，"
+            "平台已随本轮输入自动准备（不需要先调 `memory_scene`）；只作判断依据，不替代工具事实，"
+            "未确认候选与观测反例不会出现在这里。"
+        ),
+    ]
+    used = len(SCENE_MEMORY_TITLE) + len(lines[1])
+    shown = 0
+    for item in items[:SCENE_MEMORY_MAX_ITEMS]:
+        line = _scene_item_line(item)
+        if used + len(line) > SCENE_MEMORY_MAX_CHARS:
+            if shown == 0:
+                line = line[: max(0, SCENE_MEMORY_MAX_CHARS - used - 1)] + "…"
+                lines.append(line)
+                shown += 1
+            break
+        lines.append(line)
+        used += len(line)
+        shown += 1
+    source = str(scene_memory.get("source") or "agent.discipline")
+    return PromptSection("scene_memory", SCENE_MEMORY_TITLE, source, "\n".join(lines))
+
+
 def _situation(ctx: WakeContext) -> str:
     now_text = _now_text(ctx, fallback="（见 MCP 工具返回的 as_of，不要凭记忆猜时间）")
     lines = [
@@ -2899,6 +3055,7 @@ _TOOL_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
                 "memory_search",
                 "discipline_list",
                 "discipline_propose",
+                "discipline_feedback",
                 "memory_scene",
                 "desk_set",
                 "agenda_add",
@@ -3032,6 +3189,7 @@ def build_resume_sections(
     memory_index: str = "",
     recall: str = "",
     last_notes_hash: str = "",
+    scene_memory: Mapping[str, Any] | None = None,
 ) -> list[PromptSection]:
     """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
 
@@ -3156,6 +3314,11 @@ def build_resume_sections(
                 text=quiet_backlog_text,
             )
         )
+    # 场景记忆（自动肌肉记忆）：续用轮同样要补——上一轮会话里没有本轮场景的有效习惯正文，
+    # 只靠静态 system 或记忆索引路径等于让模型自己想起来去搜。
+    scene_section = _scene_memory_section(scene_memory)
+    if scene_section is not None:
+        sections.append(scene_section)
     # 增量段（item 273-S3）：事件增量与行情流跟在同一处——续用轮只发「自上次唤醒以来
     # 新增的东西」，没有内容时整段省略（不写「无新增」「无行情流」占行）。
     for key, title, text in (
@@ -3213,6 +3376,7 @@ def build_resume_prompt(
     memory_index: str = "",
     recall: str = "",
     last_notes_hash: str = "",
+    scene_memory: Mapping[str, Any] | None = None,
 ) -> str:
     """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
     return render(
@@ -3221,6 +3385,7 @@ def build_resume_prompt(
             owner_notes=owner_notes,
             event_delta=event_delta,
             memory_index=memory_index,
+            scene_memory=scene_memory,
             recall=recall,
             last_notes_hash=last_notes_hash,
         )
@@ -3281,6 +3446,7 @@ def build_prompt_sections(
     event_delta: EventDelta | None = None,
     memory_index: str = "",
     recall: str = "",
+    scene_memory: Mapping[str, Any] | None = None,
 ) -> list[PromptSection]:
     """拼出一次唤醒的完整 prompt 分段（system 12 段 + 动态段）。
 
@@ -3450,6 +3616,10 @@ def build_prompt_sections(
             )
         )
     sections.append(_session_memory(ctx, memory_index))
+    # 场景记忆：紧跟记忆索引，放的是本轮场景已确认生效的习惯/核心认知短正文与来源。
+    scene_section = _scene_memory_section(scene_memory)
+    if scene_section is not None:
+        sections.append(scene_section)
     # 主动召回（设计 §7）：用户问「上次答应我什么」时，把双方可见原话按需带一段。
     # 只有真的召回出东西才出现；历史材料，不是新指令，也不进静态段。
     if recall.strip():
@@ -3512,6 +3682,7 @@ def build_prompt(
     event_delta: EventDelta | None = None,
     memory_index: str = "",
     recall: str = "",
+    scene_memory: Mapping[str, Any] | None = None,
 ) -> str:
     """拼出一次唤醒的完整 prompt 字符串（薄壳，内容由 `build_prompt_sections` 决定）。"""
     return render(
@@ -3521,6 +3692,7 @@ def build_prompt(
             event_delta=event_delta,
             memory_index=memory_index,
             recall=recall,
+            scene_memory=scene_memory,
         )
     )
 
@@ -3581,6 +3753,7 @@ def split_prompt(
     handoff: str = "",
     memory_index: str = "",
     recall: str = "",
+    scene_memory: Mapping[str, Any] | None = None,
 ) -> PromptSplit:
     """拼出一次唤醒的两层 prompt（item 227）。
 
@@ -3594,6 +3767,7 @@ def split_prompt(
             event_delta=event_delta,
             memory_index=memory_index,
             recall=recall,
+            scene_memory=scene_memory,
         )
     )
     full = render(sections)

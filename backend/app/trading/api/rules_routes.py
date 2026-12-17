@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date, datetime
 from typing import Any
 from uuid import UUID
@@ -44,6 +45,14 @@ class AccountScreenBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     account_id: UUID = Field(..., description="已绑定到当前 agent 的账户 id；规则只按该账户生效")
+    query: dict[str, Any] = Field(..., description="结构化选股 DSL，与 /analysis/screen/query 相同")
+
+
+class AgentScreenBody(BaseModel):
+    """不带账户的通用选股请求：只接受 DSL，身份来自 apikey，按 Agent scope 自动准备场景记忆。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     query: dict[str, Any] = Field(..., description="结构化选股 DSL，与 /analysis/screen/query 相同")
 
 
@@ -156,6 +165,7 @@ async def screen_query_for_account(
             scene_memory=container.scene_memory,
             actor_type="agent",
             actor_id=str(identity.agent.id),
+            scope={"account": str(body.account_id)},
         )
         return api_ok(payload)
 
@@ -190,6 +200,54 @@ async def screen_explain_for_account(
             scene_memory=container.scene_memory,
             actor_type="agent",
             actor_id=str(identity.agent.id),
+            scope={"account": str(body.account_id)},
+        )
+        return api_ok(payload)
+
+
+@router.post("/analysis/screen/agent/query")
+async def screen_query_for_agent(
+    request: Request, body: AgentScreenBody, identity: AgentIdentityDep
+):
+    """通用选股（不绑定账户）：不套用账户硬约束，但按 Agent scope 自动准备该场景的
+    核心提醒/习惯并批量执行检查习惯；习惯只提示、不过滤候选。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        result = await ScreenQuery(
+            SqlScreenMarket(repo.session),
+            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+        ).execute(body.query)
+        payload = await _attach_screen_scene_memory(
+            repo,
+            result.to_dict(),
+            agent_id=identity.agent.id,
+            scene_memory=container.scene_memory,
+            actor_type="agent",
+            actor_id=str(identity.agent.id),
+            trigger="screen.generic",
+        )
+        return api_ok(payload)
+
+
+@router.post("/analysis/screen/agent/explain")
+async def screen_explain_for_agent(
+    request: Request, body: AgentScreenBody, identity: AgentIdentityDep
+):
+    """通用选股解释（不绑定账户）：自动带出按 Agent scope 准备的场景记忆与检查缺口。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        result = await ScreenQuery(
+            SqlScreenMarket(repo.session),
+            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+        ).explain(body.query)
+        payload = await _attach_screen_scene_memory(
+            repo,
+            result.to_dict(),
+            agent_id=identity.agent.id,
+            scene_memory=container.scene_memory,
+            actor_type="agent",
+            actor_id=str(identity.agent.id),
+            trigger="screen.generic",
         )
         return api_ok(payload)
 
@@ -203,6 +261,8 @@ async def _attach_screen_scene_memory(
     actor_type: str,
     actor_id: str,
     now: datetime | None = None,
+    scope: Mapping[str, str] | None = None,
+    trigger: str | None = None,
 ) -> dict[str, Any]:
     """选股命中后自动带出适用提醒并批量执行检查习惯，结果随响应返回并落审计。
 
@@ -230,6 +290,7 @@ async def _attach_screen_scene_memory(
         today=day,
         now=current,
         limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+        scope=scope,
     )
     if prep is None:
         return payload
@@ -247,7 +308,11 @@ async def _attach_screen_scene_memory(
                 subject_id=SCENE_SCREEN,
                 result="success",
                 detail=scene_audit_detail(
-                    prep, agent_id=agent_id, scene=SCENE_SCREEN, automatic=True
+                    prep,
+                    agent_id=agent_id,
+                    scene=SCENE_SCREEN,
+                    automatic=True,
+                    trigger=trigger,
                 ),
             ),
         )

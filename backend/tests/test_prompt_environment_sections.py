@@ -314,7 +314,8 @@ def test_rebuild_fingerprint_includes_competition_signature() -> None:
     # v8（工具全放开 · S2）：清掉「不在工具清单里」的旧可见性文案，同样要重建
     # v10（主动记忆第一片）：每轮追加「本轮生效配置」动态段，软配置不再靠重建感知。
     # v11（listener 2.0）：静态段加版本锚点与迁移边界，存量会话重建一次。
-    assert PROMPT_BUILD_VERSION == 11
+    # v12（listener 2.1）：已知场景先由服务端准备动态段，静态段结构不变但缓存键要换。
+    assert PROMPT_BUILD_VERSION == 12
 
 
 def test_prompt_contract_version_anchor_is_in_static_section() -> None:

@@ -128,6 +128,8 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "discipline.propose": "提出纪律建议",
     "discipline.update": "确认或修改纪律",
     "discipline.withdraw": "撤销纪律",
+    "discipline.reject": "打回纪律候选",
+    "discipline.feedback": "记录纪律反馈",
     "agent.memory.digest.retry": "手动重试会话摘要",
     "output.write": "写入 Agent 产出",
     "output.delete": "删除 Agent 产出",

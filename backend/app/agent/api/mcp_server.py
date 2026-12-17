@@ -3310,8 +3310,11 @@ async def memory_file_delete(
     description="列出自己的纪律与习惯记录（memory/disciplines/*.md 规范记录）。"
     "何时用：选股/买入/复盘前查看自己有哪些核心提醒、检查习惯、有效约束与待验证复盘建议；"
     "grouped 按类型分好，effective 表示当前生效（active、未过期、未被替代）。"
-    "返回：fact.items[]（id/version/kind/title/status/source/scenes/reason/counterexample/evidence/"
-    "check/check_params/rule_id/expires_on/confirmed_by/effective）、by_kind、count、active_count。"
+    "返回：fact.items[]（id/version/kind/category/title/status/source/scenes/scope/reason/counterexample/"
+    "counterexamples/evidence/evidence_refs/confidence/confirmation_level/invalid_when/"
+    "check/check_params/rule_id/expires_on/confirmed_by/effective/pending/suspended）、by_kind、by_category、"
+    "count、active_count。pending=待用户确认的候选；suspended=出现反例暂不生效；"
+    "effective 必须是已确认、无未清除反例、未过期、未被替代。"
     "注意：有效约束只是对 trade_rule 的引用，真正拦截由交易规则闸门执行；复盘建议不是硬约束。"
 )
 async def discipline_list() -> dict[str, Any]:
@@ -3326,8 +3329,10 @@ async def discipline_list() -> dict[str, Any]:
     description="复盘后提出一条待验证的纪律建议或检查习惯（不能提有效约束/核心提醒/规则）。"
     "何时用：复盘发现一种反复出现的教训，想留给以后选股/买入前检查时；"
     "一次亏损只能形成待验证提醒，不能直接升级为交易禁令；规则需 owner 确认后用 rule_add/owner 端新建。"
+    "候选生效条件：授权用户确认、无未清除反例、未过期；确认后不因少用自动忘记。"
     "参数：id（小写字母数字-_ 的稳定 id，重复提交会升版本）、kind=review_suggestion|check_habit、"
     "title、scenes（screen/buy/review 至少一个）、reason、counterexample、evidence[]、"
+    "invalid_when（什么时候失效）、evidence_refs[]、scope{owner/agent/room/strategy/account}、"
     "check（当前仅 limit_up_seal_within）、check_params={days, min_times}、source_ref、supersedes[]、expires_on。"
     "返回：fact（新记录）+ file_version/path/note。"
     "失败：discipline.review_cannot_constrain 想写 core_reminder/active_constraint/rule_id；"
@@ -3376,13 +3381,56 @@ async def discipline_propose(
 
 
 @server.tool(
+    description="记录一条纪律/习惯的过程反馈：实际运行结果、检查结果、反例或用户纠正的证据。"
+    "何时用：某个 habit 在本次选股/买入/复盘里执行了（或失败/资料不足）、出现了与结论相反的例子、"
+    "owner 口头纠正了你；把 run_id/工具结果摘要写进来，供以后复核该条是否可靠。"
+    "参数：item_id 必填；outcome=evidence（追加证据）|counterexample（追加反例，会让该条暂停生效）；"
+    "summary 一句话说明；counterexample 反例正文（outcome=counterexample 时必填）；"
+    "run_id 本次运行 id；evidence_refs 额外证据引用。"
+    "返回：fact（更新后的记录，含 version/confidence/counterexamples/effective_after）+ outcome/path。"
+    "注意：agent 只能追加证据/反例，不能清除反例、修订或确认晋级；"
+    "反例后的恢复/打回/升级必须由授权用户在纪律入口操作；单次盈亏不会自动升级为硬规则。"
+)
+async def discipline_feedback(
+    item_id: Annotated[str, Field(description="纪律/习惯记录 id", min_length=1, max_length=64)],
+    outcome: Annotated[str, Field(description="evidence 或 counterexample")] = "evidence",
+    summary: Annotated[str, Field(description="这次观察/检查结果摘要", max_length=2000)] = "",
+    counterexample: Annotated[str, Field(description="反例正文（outcome=counterexample 时必填）", max_length=2000)] = "",
+    run_id: Annotated[str, Field(description="本次运行 id", max_length=200)] = "",
+    evidence_refs: Annotated[
+        list[str] | None, Field(description="额外证据引用（工具输出/检查结果/审计 id）")
+    ] = None,
+) -> dict[str, Any]:
+    try:
+        agent_id = await _my_agent_id()
+        payload: dict[str, Any] = {
+            "outcome": outcome,
+            "summary": summary,
+            "counterexample": counterexample,
+            "run_id": run_id,
+        }
+        if evidence_refs:
+            payload["evidence_refs"] = evidence_refs
+        return await _request(
+            "POST",
+            f"/api/v1/agents/{agent_id}/memory/disciplines/{item_id}/feedback",
+            json=payload,
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="场景必取：按场景（screen/buy/review）直接取有效核心提醒、检查习惯、有效约束和复盘建议，"
     "有标的时立即执行检查习惯并用与筛选/买入规则相同的口径给出 hit/complete_no_hit/unknown。"
-    "何时用：选股前/下单前/复盘前主动调用一次，把返回的提醒与检查结果纳入判断；不需要把全部历史灌进上下文。"
+    "何时用：已知场景（复盘事件/选股/买入/盘前）平台已把有效习惯自动准备进本轮输入，不必再调；"
+    "只有要看尚未确认的候选、被反例暂停的条目或对具体标的补跑检查时才调用。"
+    "返回同时含 pending 候选（不会自动生效）与 suspended（有反例）；不需要把全部历史灌进上下文。"
     "参数：scene 必填；codes 为本次关注的标的（最多 500）；as_of 可选 YYYY-MM-DD（缺省今天）。"
     "返回：fact.items[]/grouped{review_suggestions,core_reminders,check_habits,active_constraints}、"
     "checks[]（每条习惯对每个 code 的 status/reason/hit_dates/window/gap）、as_of、evaluated_at。"
     "注意：检查习惯/提醒只是提示，不拦截下单；硬约束以交易规则拒单为准；unknown=资料不足，不等于没有涨停。"
+    "一般 memory_search 只负责按关键词找原文，不等于这些习惯会被自动执行；自动执行只来自服务端场景准备。"
 )
 async def memory_scene(
     scene: Annotated[str, Field(description="screen / buy / review", min_length=1, max_length=16)],
@@ -4179,6 +4227,10 @@ async def rule_remove(
     "account_constraints[] 条件证据）、universe_count/matched_count/pagination/empty_reason/data_version；"
     "传 account_id 时另有 fact.account_context 与 fact.account_constraints（hit/complete_no_hit/unknown 计数、"
     "窗口起止、规则出处），unknown 不写成 0；empty_reason=account_constraint.excluded 表示被必要条件筛掉。"
+    "无论传不传 account_id，服务端都会按你的 Agent scope 自动准备 screen 场景记忆："
+    "fact.scene_memory 含已确认生效的核心提醒/复盘教训（reminders_detail/suggestions_detail 带正文与来源）、"
+    "检查习惯逐标的评估结果（status=hit/complete_no_hit/unknown 与 gap，资料不足写 unknown 不写 0）"
+    "和硬约束引用；习惯只作提示，不过滤也不改排序。"
     "字段 limit_up_seal_60d 即近 60 个已结束交易日收盘涨停三态（hit/complete_no_hit/unknown），与买入规则同口径。"
     "失败：screen.invalid_field 字段名错（看 screen_fields）、screen.invalid_op 算子不适用、"
     "screen.type_mismatch 类型不符、screen.field_unavailable 该字段当日无数据、"
@@ -4194,7 +4246,7 @@ async def screen_query(
         UUID | None,
         Field(
             description="已绑定到你的账户 id。传了就自动应用该账户生效中的买入必要条件（require_limit_up_within），"
-            "并在排序分页前过滤；不传只做通用选股，不套用任何账户规则"
+            "并在排序分页前过滤；不传只做通用选股，不套用任何账户规则，但仍按 Agent scope 自动准备场景记忆"
         ),
     ] = None,
 ) -> dict[str, Any]:
@@ -4205,7 +4257,9 @@ async def screen_query(
                 "/api/v1/analysis/screen/account/query",
                 json={"account_id": str(account_id), "query": query},
             )
-        return await _request("POST", "/api/v1/analysis/screen/query", json=query)
+        return await _request(
+            "POST", "/api/v1/analysis/screen/agent/query", json={"query": query}
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -4216,7 +4270,8 @@ async def screen_query(
     "字段名与算子（field/op/value）以 screen_fields 为准（别猜）；"
     "字段为 null 时该条件对该股不命中，missing 会计数。"
     "参数 query：与 screen_query 完全相同的 DSL（同一个 where/order_by），不会返回个股列表。"
-    "返回：fact.per_condition[]（index/text/field/passed/missing；账户必要条件以 kind=account_constraint "
+    "返回：fact.scene_memory（与 screen_query 相同：按 Agent scope 自动准备的已确认提醒/教训/检查习惯/约束引用）；"
+    "fact.per_condition[]（index/text/field/passed/missing；账户必要条件以 kind=account_constraint "
     "追加，含 not_met/待核实计数）、excluded_by_account_constraints[]（命中的 DSL 但被必要条件排除的股票与原因："
     "status=complete_no_hit→not_met；status=unknown→unverified + gap）、near_miss[]（code/name/"
     "failed_condition/actual，最多 20 条，只对顶层 and 给）、suggested_relaxations[]、"
@@ -4243,7 +4298,9 @@ async def screen_explain(
                 "/api/v1/analysis/screen/account/explain",
                 json={"account_id": str(account_id), "query": query},
             )
-        return await _request("POST", "/api/v1/analysis/screen/explain", json=query)
+        return await _request(
+            "POST", "/api/v1/analysis/screen/agent/explain", json={"query": query}
+        )
     except ArenaError as exc:
         return _gap(exc)
 

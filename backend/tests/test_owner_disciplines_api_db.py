@@ -347,6 +347,10 @@ async def test_agent_propose_scene_confirm_and_owner_only_guard(
     assert item["recent_checks"], "应合并场景复核审计作为最近复核结果"
     assert item["recent_checks"][0]["scene"] == "buy"
     assert item["recent_checks"][0]["status"] == "unknown"
+    # 「实际是否自动注入」按审计 item_ids 单独给出，手动查询不能冒充自动准备。
+    assert item["recent_preparations"][0]["scene"] == "buy"
+    assert item["recent_preparations"][0]["automatic"] is False
+    assert item["recent_preparations"][0]["trigger"] == "manual"
 
     async with session_scope() as session:
         scene_actions = (

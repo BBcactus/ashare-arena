@@ -19,11 +19,13 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from app.agent.application.memory_files import visible_memory_files
+from app.agent.domain.discipline import STATUS_ACTIVE, parse_discipline_file
 from app.agent.domain.memory_files import (
     MEMORY_DIR_PREFIX,
     MEMORY_SERVER_SUFFIX,
     MemoryFile,
     is_archive_path,
+    is_reserved_memory_path,
 )
 from app.agent.domain.memory_search import (
     MemoryDocument,
@@ -118,6 +120,7 @@ def topic_memory_files(
     """
     picked: list[MemoryFile] = []
     archive_explicit = bool(path_prefix and path_prefix.startswith("memory/archive/"))
+    discipline_explicit = bool(path_prefix and path_prefix.startswith("memory/disciplines/"))
     for file in files:
         if not file.path.startswith(MEMORY_DIR_PREFIX) or not file.path.endswith(".md"):
             continue
@@ -125,6 +128,12 @@ def topic_memory_files(
             continue
         if is_archive_path(file.path) and not archive_explicit:
             continue
+        if is_reserved_memory_path(file.path) and not discipline_explicit:
+            # 撤销/打回的 tombstone 是审计记录，不是现行结论；默认检索不能把它们
+            # 当经验召回。要回看历史显式传 path_prefix="memory/disciplines/"。
+            record = parse_discipline_file(file.content)
+            if record is not None and record.status != STATUS_ACTIVE:
+                continue
         session = is_session_path(file.path)
         if source == "topic" and session:
             continue

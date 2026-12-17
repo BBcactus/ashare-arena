@@ -217,8 +217,9 @@ def current_config_text(ctx: Any) -> str:
             account_parts.append(label)
         lines.append("- 账户（显示与软打法）：" + "；".join(account_parts))
     lines.append(
-        "- 纪律与习惯：选股/买入/复盘前用 `memory_scene`（scene=screen/buy/review，"
-        "或 `discipline_list`）直取有效核心提醒/检查习惯/有效约束；近 60 日收盘涨停是"
+        "- 纪律与习惯：复盘/选股/买入/盘前等已知场景到达时，平台已把该 Agent 有效核心提醒/"
+        "检查习惯自动准备进本轮输入；要看候选或被反例暂停的条目再用 `memory_scene`"
+        "（scene=screen/buy/review，或 `discipline_list`）直取；近 60 日收盘涨停是"
         "可选筛选字段 `limit_up_seal_60d` 与买入必要条件规则 `require_limit_up_within`"
         "（只作用已绑定且明确选择的账户，默认不启用，owner 确认后生效）；"
         "绑定账户选股用 `screen_query(query, account_id=...)` 自动套用有效约束。"

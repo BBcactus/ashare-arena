@@ -14,7 +14,11 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from app.agent.domain.discipline import (
+    CATEGORY_LABELS,
     CHECK_LIMIT_UP_SEAL_WITHIN,
+    CONFIRMATION_AGENT,
+    CONFIRMATION_OWNER,
+    CONFIRMATION_USER,
     KIND_ACTIVE_CONSTRAINT,
     KIND_CHECK_HABIT,
     KIND_CORE_REMINDER,
@@ -22,9 +26,11 @@ from app.agent.domain.discipline import (
     KIND_REVIEW_SUGGESTION,
     MAX_DISCIPLINES,
     STATUS_ACTIVE,
+    STATUS_REJECTED,
     STATUS_WITHDRAWN,
     DisciplineItem,
     build_discipline,
+    candidate_disciplines,
     discipline_path,
     effective_disciplines,
     is_expired,
@@ -33,6 +39,7 @@ from app.agent.domain.discipline import (
     normalize_evidence,
     render_discipline_file,
     split_by_kind,
+    suspended_disciplines,
 )
 from app.agent.domain.memory_files import MemoryFile
 from app.agent.domain.ports import AgentRepositoryPort
@@ -70,23 +77,48 @@ class ListDisciplines:
             for it in items
             if it.status == STATUS_ACTIVE and not is_expired(it, day)
         ]
-        superseded = {sid for it in active for sid in it.supersedes}
+        # 与 scene 生效口径一致：候选/被反例暂停的修订没有资格替代现行记录。
+        superseded = {
+            sid
+            for it in active
+            if it.is_confirmed and not it.counterexamples
+            for sid in it.supersedes
+        }
         out = []
         for item in items:
             payload = item.to_payload()
-            payload["effective"] = (
+            scene_agnostic_effective = (
                 item.status == STATUS_ACTIVE
                 and not is_expired(item, day)
                 and item.id not in superseded
+                and item.is_confirmed
+                and not item.counterexamples
             )
+            payload["effective"] = scene_agnostic_effective
             payload["expired"] = is_expired(item, day)
+            payload["suspended"] = bool(
+                item.status == STATUS_ACTIVE
+                and item.counterexamples
+                and not is_expired(item, day)
+            )
+            payload["pending"] = bool(
+                item.status == STATUS_ACTIVE
+                and not item.is_confirmed
+                and not is_expired(item, day)
+            )
+            payload["superseded"] = item.id in superseded
             out.append(payload)
         grouped = split_by_kind(items)
+        by_category: dict[str, int] = {key: 0 for key in CATEGORY_LABELS}
+        for item in items:
+            by_category[item.category] = by_category.get(item.category, 0) + 1
         return {
             "items": out,
             "count": len(out),
             "active_count": len(active),
             "by_kind": {kind: len(v) for kind, v in grouped.items()},
+            "by_category": by_category,
+            "category_labels": CATEGORY_LABELS,
             "kind_labels": KIND_LABELS,
         }
 
@@ -146,6 +178,11 @@ class ProposeDiscipline:
                     "该记录已被撤销，不能由复盘重新激活；需授权用户确认",
                     code="discipline.withdrawn_locked",
                 )
+            if existing.status == STATUS_REJECTED:
+                raise Forbidden(
+                    "该候选已被打回，不能被自动重新提出；需授权用户重新新建",
+                    code="discipline.rejected_locked",
+                )
             if existing.source not in {REVIEW_SOURCE, "agent"} or existing.confirmed_by:
                 raise Forbidden(
                     "该记录由授权用户维护，agent 不能覆盖或复活",
@@ -168,6 +205,12 @@ class ProposeDiscipline:
             expires_on=_parse_day(payload.get("expires_on")),
             version=(existing.version + 1) if existing else 1,
             updated_at=_now_iso(now),
+            confirmation_level=CONFIRMATION_AGENT,
+            confidence=payload.get("confidence"),
+            invalid_when=str(payload.get("invalid_when") or ""),
+            counterexamples=list(payload.get("counterexamples") or []),
+            evidence_refs=list(payload.get("evidence_refs") or []),
+            scope=payload.get("scope") or {},
         )
         row = await self.repo.get_memory_file(agent_id, discipline_path(item.id))
         saved = await _write_item(
@@ -217,11 +260,21 @@ class CreateDiscipline:
             if rule_id_check is not None:
                 rule_id_check(str(rule_id))
         now = to_cn(self.now())
+        requested_source = str(payload.get("source") or OWNER_SOURCE)
+        source = requested_source if requested_source in (OWNER_SOURCE, "user") else OWNER_SOURCE
+        requested_level = payload.get("confirmation_level")
+        level = (
+            requested_level
+            if requested_level in (CONFIRMATION_OWNER, CONFIRMATION_USER)
+            else (CONFIRMATION_USER if source == "user" else None)
+        )
+        if source == "user" and level is None:
+            level = CONFIRMATION_USER
         item = build_discipline(
             item_id=item_id,
             kind=kind,
             title=str(payload.get("title") or ""),
-            source=OWNER_SOURCE,
+            source=source,
             source_ref=str(payload.get("source_ref") or ""),
             scenes=list(payload.get("scenes") or []),
             reason=str(payload.get("reason") or ""),
@@ -235,6 +288,12 @@ class CreateDiscipline:
             confirmed_by=actor,
             version=1,
             updated_at=_now_iso(now),
+            confirmation_level=level,
+            confidence=payload.get("confidence"),
+            invalid_when=str(payload.get("invalid_when") or ""),
+            counterexamples=list(payload.get("counterexamples") or []),
+            evidence_refs=list(payload.get("evidence_refs") or []),
+            scope=payload.get("scope") or {},
         )
         saved = await _write_item(repo=self.repo, agent_id=agent_id, item=item, base_version=0)
         result = item.to_payload()
@@ -289,9 +348,56 @@ class UpdateDiscipline:
             changes["supersedes"] = tuple(patch["supersedes"])
         if "expires_on" in patch:
             changes["expires_on"] = _parse_day(patch["expires_on"])
+        if "invalid_when" in patch and patch["invalid_when"] is not None:
+            changes["invalid_when"] = str(patch["invalid_when"])
+        if "counterexamples" in patch and patch["counterexamples"] is not None:
+            changes["counterexamples"] = tuple(
+                normalize_evidence(patch["counterexamples"])
+            )
+        if "evidence_refs" in patch and patch["evidence_refs"] is not None:
+            changes["evidence_refs"] = tuple(normalize_evidence(patch["evidence_refs"]))
+        if "confidence" in patch and patch["confidence"] is not None:
+            changes["confidence"] = patch["confidence"]
+        if "scope" in patch and patch["scope"] is not None:
+            changes["scope"] = dict(patch["scope"])
+        requested_level = patch.get("confirmation_level")
+        if requested_level is not None:
+            if requested_level not in (CONFIRMATION_OWNER, CONFIRMATION_USER):
+                raise InvalidArgument(
+                    "confirmation_level 只能由授权用户设为确认/用户显式偏好",
+                    code="discipline.invalid",
+                )
+            changes["confirmation_level"] = requested_level
         status = str(patch.get("status") or existing.status)
-        if status not in (STATUS_ACTIVE, STATUS_WITHDRAWN):
-            raise InvalidArgument("status 只能是 active 或 withdrawn", code="discipline.invalid")
+        if status not in (STATUS_ACTIVE, STATUS_WITHDRAWN, STATUS_REJECTED):
+            raise InvalidArgument(
+                "status 只能是 active、withdrawn 或 rejected", code="discipline.invalid"
+            )
+        if existing.status == STATUS_WITHDRAWN and status != STATUS_WITHDRAWN:
+            raise Forbidden(
+                "已撤销的记录只能作为墓碑保留，不能改回生效", code="discipline.withdrawn_locked"
+            )
+        final_counterexamples = tuple(
+            changes.get("counterexamples", existing.counterexamples)
+        )
+        # 反例确定性阻断晋级：有观测反例的候选不能被确认生效；owner 需先明确清空反例。
+        if (
+            status == STATUS_ACTIVE
+            and not existing.is_confirmed
+            and final_counterexamples
+        ):
+            raise InvalidArgument(
+                "该候选存在反例，不能晋级为生效习惯；请先处理反例",
+                code="discipline.counterexample_blocks",
+            )
+        if (
+            status == STATUS_ACTIVE
+            and existing.confirmation_level == CONFIRMATION_AGENT
+            and "confirmation_level" not in changes
+        ):
+            changes["confirmation_level"] = (
+                CONFIRMATION_USER if existing.source == "user" else CONFIRMATION_OWNER
+            )
         kind = changes.get("kind", existing.kind)
         rule_id = changes.get("rule_id", existing.rule_id)
         check = changes.get("check", existing.check)
@@ -339,9 +445,15 @@ class UpdateDiscipline:
             confirmed_by=updated.confirmed_by,
             version=updated.version,
             updated_at=updated.updated_at,
+            confirmation_level=updated.confirmation_level,
+            confidence=updated.confidence,
+            invalid_when=updated.invalid_when,
+            counterexamples=list(updated.counterexamples),
+            evidence_refs=list(updated.evidence_refs),
+            scope=updated.scope,
         )
-        if status == STATUS_WITHDRAWN:
-            validated = replace(validated, status=STATUS_WITHDRAWN)
+        if status in (STATUS_WITHDRAWN, STATUS_REJECTED):
+            validated = replace(validated, status=status)
         saved = await _write_item(
             repo=self.repo, agent_id=agent_id, item=validated, base_version=row.version
         )
@@ -349,6 +461,203 @@ class UpdateDiscipline:
         result["file_version"] = saved.version
         result["path"] = saved.path
         return result
+
+
+@dataclass(slots=True)
+class RecordDisciplineFeedback:
+    """把真实运行/复盘/用户纠正落成过程证据与反例（确定性，不靠盈亏单值自动晋级）。
+
+    观察类反馈（工具结果、检查结果、用户纠正）自动记录到 evidence/evidence_refs；
+    反例写入 counterexamples 后该项立即暂停生效且不能被晋级，必须由授权用户明确清除；
+    任何反馈都不会把 Agent 候选自动改成已确认，也不会自动生成交易禁令。
+    """
+
+    repo: AgentRepositoryPort
+    now: Callable[[], datetime] = now_cn
+
+    async def execute(
+        self,
+        agent_id: UUID,
+        item_id: str,
+        payload: Mapping[str, Any],
+        *,
+        actor: str,
+        actor_type: str = "owner",
+        allow_clear_counterexample: bool = True,
+    ) -> dict[str, Any]:
+        existing_files = await self.repo.list_memory_files(agent_id)
+        items = {it.id: it for it in load_discipline_items(_files_as_pairs(existing_files))}
+        existing = items.get(item_id)
+        row = await self.repo.get_memory_file(agent_id, discipline_path(item_id))
+        if existing is None or row is None:
+            raise NotFound("纪律/习惯记录不存在", code="discipline.not_found")
+        if existing.status == STATUS_WITHDRAWN:
+            raise Forbidden(
+                "已撤销的记录不接受反馈，也不能借此复活", code="discipline.withdrawn_locked"
+            )
+        if existing.status == STATUS_REJECTED and existing.counterexamples:
+            raise InvalidArgument(
+                "已打回的记录不再接受反馈", code="discipline.rejected_locked"
+            )
+        outcome = str(payload.get("outcome") or "evidence").strip()
+        if outcome not in ("evidence", "counterexample", "cleared_counterexample", "correction"):
+            raise InvalidArgument(
+                "outcome 只能是 evidence/counterexample/cleared_counterexample/correction",
+                code="discipline.invalid",
+            )
+        if outcome in ("cleared_counterexample", "correction") and actor_type != "owner":
+            raise Forbidden(
+                "只有授权用户能清除反例或修订纪律", code="discipline.owner_only"
+            )
+        now = to_cn(self.now())
+        stamp = _now_iso(now)
+        run_id = str(payload.get("run_id") or "").strip()
+        summary = str(payload.get("summary") or "").strip()
+        evidence = list(existing.evidence)
+        evidence_refs = list(existing.evidence_refs)
+        if run_id:
+            evidence_refs.append(run_id)
+        extra_refs = payload.get("evidence_refs") or []
+        evidence_refs.extend(str(x).strip() for x in extra_refs if str(x).strip())
+        evidence_refs = list(dict.fromkeys(evidence_refs))[-20:]
+        if summary:
+            evidence.append(f"{stamp[:16]} {actor}({actor_type}) {summary}"[:2000])
+        evidence = evidence[-20:]
+        counterexamples = list(existing.counterexamples)
+        confidence = existing.confidence
+        confidence_raw = payload.get("confidence")
+        changes: dict[str, Any] = {}
+        if outcome == "counterexample":
+            text = str(payload.get("counterexample") or summary).strip()
+            if not text:
+                raise InvalidArgument(
+                    "反例反馈必须给出 counterexample 或 summary", code="discipline.invalid"
+                )
+            if text not in counterexamples:
+                counterexamples.append(text[:2000])
+            confidence = min(confidence, 0.2)
+        elif outcome == "cleared_counterexample":
+            target = str(payload.get("counterexample") or "").strip()
+            if payload.get("clear_all") or not target:
+                counterexamples = []
+            else:
+                counterexamples = [c for c in counterexamples if c != target]
+            if existing.confirmation_level == CONFIRMATION_AGENT and not counterexamples:
+                confidence = max(confidence, 0.5)
+        elif outcome == "correction":
+            correction = str(payload.get("correction") or summary).strip()
+            if not correction:
+                raise InvalidArgument(
+                    "纠正反馈必须给出 correction 或 summary", code="discipline.invalid"
+                )
+            evidence.append(f"{stamp[:16]} 用户纠正：{correction}"[:2000])
+            evidence = evidence[-20:]
+            patch = payload.get("patch") or {}
+            if isinstance(patch, Mapping):
+                for key in ("title", "reason", "counterexample", "invalid_when"):
+                    if patch.get(key) is not None:
+                        changes[key] = str(patch[key])
+                if patch.get("scenes") is not None:
+                    changes["scenes"] = tuple(patch["scenes"])
+                if patch.get("scope") is not None:
+                    changes["scope"] = dict(patch["scope"])
+                if patch.get("expires_on") is not None:
+                    changes["expires_on"] = _parse_day(patch["expires_on"])
+                if patch.get("counterexamples") is not None:
+                    counterexamples = list(normalize_evidence(patch["counterexamples"]))
+        else:  # evidence
+            if confidence_raw is not None:
+                confidence = payload["confidence"]
+            elif not existing.is_confirmed:
+                confidence = min(0.8, confidence + 0.1)
+        updated = replace(
+            existing,
+            **changes,
+            evidence=tuple(evidence),
+            evidence_refs=tuple(evidence_refs),
+            counterexamples=tuple(counterexamples),
+            confidence=confidence,
+            version=existing.version + 1,
+            updated_at=stamp,
+        )
+        validated = build_discipline(
+            item_id=updated.id,
+            kind=updated.kind,
+            title=updated.title,
+            source=updated.source,
+            source_ref=updated.source_ref,
+            scenes=list(updated.scenes),
+            reason=updated.reason,
+            counterexample=updated.counterexample,
+            evidence=list(updated.evidence),
+            check=updated.check,
+            check_params=updated.check_params,
+            rule_id=updated.rule_id,
+            supersedes=list(updated.supersedes),
+            expires_on=updated.expires_on,
+            confirmed_by=updated.confirmed_by,
+            version=updated.version,
+            updated_at=updated.updated_at,
+            confirmation_level=updated.confirmation_level,
+            confidence=updated.confidence,
+            invalid_when=updated.invalid_when,
+            counterexamples=list(updated.counterexamples),
+            evidence_refs=list(updated.evidence_refs),
+            scope=updated.scope,
+        )
+        if updated.status in (STATUS_WITHDRAWN, STATUS_REJECTED):
+            validated = replace(validated, status=updated.status)
+        saved = await _write_item(
+            repo=self.repo, agent_id=agent_id, item=validated, base_version=row.version
+        )
+        result = validated.to_payload()
+        result["file_version"] = saved.version
+        result["path"] = saved.path
+        result["outcome"] = outcome
+        result["effective_after"] = (
+            validated.status == STATUS_ACTIVE
+            and validated.is_confirmed
+            and not validated.counterexamples
+        )
+        return result
+
+
+@dataclass(slots=True)
+class PrepareSceneContext:
+    """唤醒首轮自动准备：按场景直取**已生效**记录（无检查执行，不依赖模型先调工具）。
+
+    与 `PrepareSceneMemory`（显式/工具场景必取，返回候选与检查结果）分工不同：
+    这里只把已确认、无观测反例、未过期、未被替代的短认知/习惯交给首轮输入；
+    Agent 自己归纳的候选不进入首轮提示，只在场景工具/复盘里作为待观察项可见。
+    """
+
+    repo: AgentRepositoryPort
+    now: Callable[[], datetime] = now_cn
+
+    async def execute(
+        self,
+        agent_id: UUID,
+        *,
+        scene: str,
+        as_of: date | None = None,
+    ) -> dict[str, Any]:
+        now = to_cn(self.now())
+        today = as_of or now.date()
+        files = await self.repo.list_memory_files(agent_id)
+        items = load_discipline_items(_files_as_pairs(files))
+        scope = {"agent": str(agent_id)}
+        effective = effective_disciplines(items, scene=scene, today=today, scope=scope)
+        candidates = candidate_disciplines(items, scene=scene, today=today, scope=scope)
+        suspended = suspended_disciplines(items, scene=scene, today=today, scope=scope)
+        return {
+            "scene": scene,
+            "as_of": today.isoformat(),
+            "evaluated_at": _now_iso(now),
+            "items": [it.to_payload() for it in effective],
+            "candidate_count": len(candidates),
+            "suspended": [it.to_payload() for it in suspended],
+            "item_ids": [it.id for it in effective],
+        }
 
 
 @dataclass(slots=True)
@@ -371,16 +680,21 @@ class PrepareSceneMemory:
         today = as_of or now.date()
         files = await self.repo.list_memory_files(agent_id)
         items = load_discipline_items(_files_as_pairs(files))
-        effective = effective_disciplines(items, scene=scene, today=today)
+        scope = {"agent": str(agent_id)}
+        effective = effective_disciplines(items, scene=scene, today=today, scope=scope)
+        candidates = candidate_disciplines(items, scene=scene, today=today, scope=scope)
+        suspended = suspended_disciplines(items, scene=scene, today=today, scope=scope)
+        prepared = [*effective, *candidates]
         normalized_codes = list(dict.fromkeys(c.strip().upper() for c in codes if c.strip()))
         checks: list[dict[str, Any]] = []
-        habits = [it for it in effective if it.kind == KIND_CHECK_HABIT and it.check]
+        habits = [it for it in prepared if it.kind == KIND_CHECK_HABIT and it.check]
         for habit in habits:
             entry: dict[str, Any] = {
                 "item_id": habit.id,
                 "title": habit.title,
                 "check": habit.check,
                 "params": dict(habit.check_params),
+                "pending": not habit.is_confirmed,
                 "results": [],
             }
             if habit.check != CHECK_LIMIT_UP_SEAL_WITHIN:
@@ -431,20 +745,22 @@ class PrepareSceneMemory:
                         for code in normalized_codes
                     ]
             checks.append(entry)
-        grouped = split_by_kind(effective)
+        grouped = split_by_kind(prepared)
         return {
             "scene": scene,
             "as_of": today.isoformat(),
             "evaluated_at": _now_iso(now),
-            "items": [it.to_payload() for it in effective],
+            "items": [it.to_payload() for it in prepared],
             "grouped": {
                 "review_suggestions": [it.to_payload() for it in grouped[KIND_REVIEW_SUGGESTION]],
                 "core_reminders": [it.to_payload() for it in grouped[KIND_CORE_REMINDER]],
                 "check_habits": [it.to_payload() for it in grouped[KIND_CHECK_HABIT]],
                 "active_constraints": [it.to_payload() for it in grouped[KIND_ACTIVE_CONSTRAINT]],
             },
+            "candidate_ids": [it.id for it in candidates],
+            "suspended": [it.to_payload() for it in suspended],
             "checks": checks,
-            "count": len(effective),
+            "count": len(prepared),
         }
 
 
@@ -478,6 +794,7 @@ def diagnose_disciplines(
     ]
     rules_by_id = {str(r.get("id")): r for r in normalized_rules}
     recent_checks: dict[str, list[dict[str, Any]]] = {}
+    recent_preparations: dict[str, list[dict[str, Any]]] = {}
     for log in audit_logs:
         action = str(log.get("action") or "")
         detail = log.get("detail") or {}
@@ -502,6 +819,19 @@ def diagnose_disciplines(
                     }
                 )
         elif action == "memory.scene_prepare":
+            # 「实际是否注入」以审计里的 item_ids 为准：自动首轮准备与手动场景查询都记，
+            # 但 automatic/trigger 不同，界面必须能区分，不能把扫过候选当成已生效。
+            for item_id in detail.get("item_ids") or []:
+                recent_preparations.setdefault(str(item_id), []).append(
+                    {
+                        "prepared_at": checked_at,
+                        "scene": detail.get("scene"),
+                        "automatic": automatic,
+                        "trigger": trigger,
+                        "candidate_count": int(detail.get("candidate_count") or 0),
+                        "suspended_ids": detail.get("suspended_ids") or [],
+                    }
+                )
             for check in detail.get("checks") or []:
                 results = check.get("results")
                 if results:
@@ -555,5 +885,6 @@ def diagnose_disciplines(
         )
         item["rule_missing"] = bool(rule_id) and rule is None
         item["recent_checks"] = recent_checks.get(item["id"], [])[:10]
+        item["recent_preparations"] = recent_preparations.get(item["id"], [])[:10]
         items.append(item)
     return {**fact, "items": items}

@@ -20,6 +20,7 @@ from app.agent.application.conversation_search import SearchConversations
 from app.agent.application.disciplines import (
     CreateDiscipline,
     ListDisciplines,
+    RecordDisciplineFeedback,
     UpdateDiscipline,
     diagnose_disciplines,
 )
@@ -542,6 +543,7 @@ async def _owner_account_screen(
                 today=day,
                 now=now_cn(),
                 limit_up_history=SqlLimitUpHistoryMarket(repo.session),
+                scope={"account": str(body.account_id)},
             )
             if prep is not None:
                 if any(
@@ -757,6 +759,11 @@ class OwnerDisciplineCreateBody(BaseModel):
     supersedes: list[str] = Field(default_factory=list, max_length=20)
     expires_on: date | None = None
     source_ref: str = Field("", max_length=2000)
+    invalid_when: str = Field("", max_length=2000)
+    confidence: float | None = None
+    counterexamples: list[str] = Field(default_factory=list, max_length=20)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=20)
+    scope: dict[str, str] = Field(default_factory=dict)
 
 
 class OwnerDisciplinePatchBody(BaseModel):
@@ -775,7 +782,29 @@ class OwnerDisciplinePatchBody(BaseModel):
     rule_id: str | None = None
     supersedes: list[str] | None = Field(None, max_length=20)
     expires_on: date | None = None
-    status: Literal["active", "withdrawn"] | None = None
+    status: Literal["active", "withdrawn", "rejected"] | None = None
+    invalid_when: str | None = Field(None, max_length=2000)
+    confidence: float | None = None
+    counterexamples: list[str] | None = Field(None, max_length=20)
+    evidence_refs: list[str] | None = Field(None, max_length=20)
+    scope: dict[str, str] | None = None
+    confirmation_level: Literal["owner_confirmed", "user_explicit"] | None = None
+
+
+class OwnerDisciplineFeedbackBody(BaseModel):
+    """owner 记录过程证据/反例、清除反例或直接纠正已确认习惯。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["evidence", "counterexample", "cleared_counterexample", "correction"]
+    summary: str = Field("", max_length=2000)
+    counterexample: str = Field("", max_length=2000)
+    clear_all: bool = False
+    correction: str = Field("", max_length=2000)
+    run_id: str = Field("", max_length=200)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=20)
+    confidence: float | None = None
+    patch: dict | None = None
 
 
 def _discipline_audit(
@@ -877,7 +906,10 @@ async def my_agent_discipline_update(
             actor=user.username,
             rule_id_check=_check_rule_ref(rule_ids),
         )
-        action = "discipline.withdraw" if item["status"] == "withdrawn" else "discipline.update"
+        action = {
+            "withdrawn": "discipline.withdraw",
+            "rejected": "discipline.reject",
+        }.get(item["status"], "discipline.update")
         await audit_record(
             session,
             _discipline_audit(
@@ -908,6 +940,44 @@ async def my_agent_discipline_withdraw(user: UserDep, agent_id: UUID, item_id: s
                 agent_id=owned,
                 item=item,
                 detail={"changed": ["status"]},
+            ),
+        )
+        await session.commit()
+    return api_ok(item)
+
+
+@router.post("/my/agents/{agent_id}/disciplines/{item_id}/feedback")
+async def my_agent_discipline_feedback(
+    user: UserDep,
+    agent_id: UUID,
+    item_id: str,
+    body: OwnerDisciplineFeedbackBody,
+):
+    """记录运行/检查证据、反例，清除反例或直接纠正已确认习惯（都留版本与审计）。"""
+    owned = await _require_owned_agent(user, agent_id)
+    async with session_scope() as session:
+        item = await RecordDisciplineFeedback(SqlAgentRepository(session)).execute(
+            owned,
+            item_id,
+            body.model_dump(),
+            actor=user.username,
+            actor_type="owner",
+            allow_clear_counterexample=True,
+        )
+        await audit_record(
+            session,
+            _discipline_audit(
+                user=user,
+                action="discipline.feedback",
+                agent_id=owned,
+                item=item,
+                detail={
+                    "outcome": item["outcome"],
+                    "run_id": body.run_id,
+                    "effective_after": item["effective_after"],
+                    "confidence": item["confidence"],
+                    "counterexamples_count": len(item.get("counterexamples") or []),
+                },
             ),
         )
         await session.commit()

@@ -13,6 +13,7 @@ from app.agent.application.disciplines import (
     ListDisciplines,
     PrepareSceneMemory,
     ProposeDiscipline,
+    RecordDisciplineFeedback,
     UpdateDiscipline,
 )
 from app.agent.domain.discipline import (
@@ -305,6 +306,25 @@ def test_withdrawn_or_expired_or_superseded_is_not_effective() -> None:
     items = [a, b, expired, withdrawn]
     assert [it.id for it in effective_disciplines(items, scene="buy", today=AS_OF)] == ["d-b"]
 
+    # 候选 / 被反例暂停的修订不能顶掉现行记录：替代必须由已确认且无反例的记录发起。
+    inferred = build_discipline(
+        item_id="d-c",
+        kind=KIND_REVIEW_SUGGESTION,
+        title="candidate",
+        source="review",
+        scenes=["buy"],
+        supersedes=["d-a"],
+    )
+    suspended = build_discipline(
+        item_id="d-d",
+        supersedes=["d-a"],
+        counterexamples=["2026-12-01 该习惯导致追高"],
+        **base,
+    )
+    assert [it.id for it in effective_disciplines([a, inferred, suspended], scene="buy", today=AS_OF)] == [
+        "d-a"
+    ]
+
 
 # ---------------------------------------------------------------- 应用闭环
 
@@ -366,6 +386,11 @@ async def test_review_propose_scene_and_owner_confirm_flow() -> None:
     with pytest.raises(Forbidden) as exc:
         await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
     assert exc.value.code == "discipline.withdrawn_locked"
+    with pytest.raises(Forbidden) as exc_owner:
+        await UpdateDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A, "d-limit-up-lesson", {"status": STATUS_ACTIVE}, actor="alice"
+        )
+    assert exc_owner.value.code == "discipline.withdrawn_locked"
     listed = await ListDisciplines(repo).execute(AGENT_A, today=AS_OF)
     assert listed["count"] == 1 and listed["active_count"] == 0
     assert listed["items"][0]["effective"] is False
@@ -448,3 +473,159 @@ async def test_scene_without_port_or_codes_reports_gap_not_blocking() -> None:
     check = no_port["checks"][0]
     assert check["gap"] == "memory.check_unavailable"
     assert check["results"][0]["status"] == STATUS_UNKNOWN
+
+
+# ---------------------------------------------------------------- 作用域 / 确认 / 反例
+
+
+def test_scope_is_a_hard_narrowing_and_missing_context_does_not_match() -> None:
+    """声明了账户作用域的习惯只在同一账户命中；通用选股没有账户也不能悄悄套用。"""
+    item = build_discipline(
+        item_id="d-scope",
+        kind=KIND_CORE_REMINDER,
+        title="这个账户只做主板",
+        source="owner",
+        scenes=["screen"],
+        scope={"account": "a1"},
+        confirmed_by="alice",
+    )
+    files = [{"path": "memory/disciplines/d-scope.md", "content": render_discipline_file(item)}]
+    items = load_discipline_items(files)
+    assert [it.id for it in effective_disciplines(items, scene="screen", today=AS_OF, scope={"account": "a1"})] == ["d-scope"]
+    assert effective_disciplines(items, scene="screen", today=AS_OF, scope={"account": "a2"}) == []
+    assert effective_disciplines(items, scene="screen", today=AS_OF) == []
+    assert effective_disciplines(items, scene="screen", today=AS_OF, scope={"agent": str(AGENT_A)}) == []
+
+
+async def test_user_preference_is_effective_immediately_with_traceable_source() -> None:
+    """用户明确说的偏好直接成为核心认知，不等 Agent 犯错，也不推导成所有 Agent 的硬条件。"""
+    repo = MemRepo()
+    created = await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-user-style",
+            "kind": KIND_CORE_REMINDER,
+            "title": "我喜欢股性好的股票",
+            "source": "user",
+            "scenes": ["screen"],
+            "reason": "用户原话：股性活跃、换手充分",
+        },
+        actor="alice",
+    )
+    assert created["confirmation_level"] == "user_explicit"
+    assert created["confidence"] == 1.0
+    scene_b = await PrepareSceneMemory(repo, now=lambda: NOW).execute(
+        AGENT_B, scene="screen", as_of=AS_OF
+    )
+    assert scene_b["items"] == []
+    scene_a = await PrepareSceneMemory(repo, now=lambda: NOW).execute(
+        AGENT_A, scene="screen", as_of=AS_OF
+    )
+    assert [it["id"] for it in scene_a["items"]] == ["d-user-style"]
+    # 用户可以在 Agent 归纳的候选上直接纠正/确认；不会把候选当成硬约束
+    assert created["kind"] == KIND_CORE_REMINDER and created["rule_id"] is None
+
+
+async def test_counterexample_blocks_promotion_and_feedback_keeps_process_evidence() -> None:
+    repo = MemRepo()
+    await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    listed = await ListDisciplines(repo).execute(AGENT_A, today=AS_OF)
+    pending = [it for it in listed["items"] if it["pending"]]
+    assert [it["id"] for it in pending] == ["d-limit-up-lesson"]
+    assert pending[0]["confirmation_level"] == "agent_inferred"
+
+    # 过程证据：只抬候选置信度，不自动晋级
+    after_evidence = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-limit-up-lesson",
+        {
+            "outcome": "evidence",
+            "summary": "复盘发现前一日缩量换手更稳",
+            "run_id": "run-001",
+            "evidence_refs": ["outputs/daily_review/2026-11-21.md"],
+        },
+        actor="agent:review",
+        actor_type="agent",
+    )
+    assert after_evidence["effective_after"] is False
+    assert after_evidence["confirmation_level"] == "agent_inferred"
+    assert 0.4 < after_evidence["confidence"] <= 0.8
+    assert "run-001" in after_evidence["evidence_refs"]
+    assert "outputs/daily_review/2026-11-21.md" in after_evidence["evidence_refs"]
+
+    # 反例让候选暂停：不进首轮准备，也不执行它的检查
+    suspended = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-limit-up-lesson",
+        {"outcome": "counterexample", "summary": "2026-11-22 缩量也炸板", "run_id": "run-002"},
+        actor="alice",
+    )
+    assert suspended["suspended"] is True
+    assert suspended["confidence"] <= 0.2
+    scene = await PrepareSceneMemory(repo, limit_up_history=None, now=lambda: NOW).execute(
+        AGENT_A, scene="screen", codes=["600000"], as_of=AS_OF
+    )
+    assert scene["items"] == [] and scene["checks"] == []
+    assert [it["id"] for it in scene["suspended"]] == ["d-limit-up-lesson"]
+
+    # 有反例的候选不能直接晋级；清除反例只能由 owner 做
+    with pytest.raises(InvalidArgument) as exc:
+        await UpdateDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A, "d-limit-up-lesson", {"status": STATUS_ACTIVE}, actor="alice"
+        )
+    assert exc.value.code == "discipline.counterexample_blocks"
+    with pytest.raises(Forbidden) as exc2:
+        await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+            AGENT_A,
+            "d-limit-up-lesson",
+            {"outcome": "cleared_counterexample", "clear_all": True},
+            actor="agent:review",
+            actor_type="agent",
+            allow_clear_counterexample=False,
+        )
+    assert exc2.value.code == "discipline.owner_only"
+
+    cleared = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-limit-up-lesson",
+        {"outcome": "cleared_counterexample", "clear_all": True},
+        actor="alice",
+    )
+    assert cleared["suspended"] is False and cleared["counterexamples"] == []
+    promoted = await UpdateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, "d-limit-up-lesson", {"status": STATUS_ACTIVE}, actor="alice"
+    )
+    assert promoted["confirmation_level"] == "owner_confirmed"
+    scene_after = await PrepareSceneMemory(repo, now=lambda: NOW).execute(
+        AGENT_A, scene="screen", codes=["600000"], as_of=AS_OF
+    )
+    assert scene_after["candidate_ids"] == [] and [it["id"] for it in scene_after["items"]] == ["d-limit-up-lesson"]
+
+
+async def test_rejected_candidate_is_locked_and_can_be_revised_by_owner() -> None:
+    repo = MemRepo()
+    await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    rejected = await UpdateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, "d-limit-up-lesson", {"status": "rejected"}, actor="alice"
+    )
+    assert rejected["status"] == "rejected"
+    with pytest.raises(Forbidden) as exc:
+        await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    assert exc.value.code == "discipline.rejected_locked"
+    # 用户更正已确认习惯：直接修订正文并留修订记录，不降级为候选
+    await UpdateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-limit-up-lesson",
+        {"status": STATUS_ACTIVE, "title": "主板涨停后不追高"},
+        actor="alice",
+    )
+    corrected = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-limit-up-lesson",
+        {"outcome": "correction", "correction": "涨停后次日竞价不追", "patch": {"reason": "用户更正后的口径"}},
+        actor="alice",
+    )
+    assert corrected["confirmation_level"] == "owner_confirmed"
+    assert corrected["effective_after"] is True
+    assert corrected["reason"] == "用户更正后的口径"
+    assert any("用户纠正" in line for line in corrected["evidence"])

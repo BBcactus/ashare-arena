@@ -10,6 +10,7 @@ agent 域的纯函数（`load_discipline_items` / `effective_disciplines`），�
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date
 from uuid import UUID
 
@@ -44,7 +45,12 @@ class SqlSceneMemoryReader:
         self.session = session
 
     async def load_scene(
-        self, agent_id: UUID, scene: str, today: date | None = None
+        self,
+        agent_id: UUID,
+        scene: str,
+        today: date | None = None,
+        *,
+        scope: Mapping[str, str] | None = None,
     ) -> SceneMemorySnapshot:
         stmt = select(_MEMORY_FILE.c.path, _MEMORY_FILE.c.content).where(
             _MEMORY_FILE.c.agent_id == agent_id,
@@ -55,16 +61,39 @@ class SqlSceneMemoryReader:
             [{"path": row.path, "content": row.content} for row in rows]
         )
         day = today or now_cn().date()
-        effective = effective_disciplines(items, scene=scene, today=day)
+        scope_context = {"agent": str(agent_id), **dict(scope or {})}
+        effective = effective_disciplines(
+            items, scene=scene, today=day, scope=scope_context
+        )
         reminders: list[str] = []
+        reminders_detail: list[dict[str, object]] = []
         habits: list[SceneCheckHabit] = []
         suggestions: list[str] = []
+        suggestions_detail: list[dict[str, object]] = []
         constraints: list[dict[str, object]] = []
+        item_ids: list[str] = []
+
+        def _detail(item) -> dict[str, object]:
+            return {
+                "item_id": item.id,
+                "title": item.title,
+                "reason": item.reason,
+                "category": item.category,
+                "source": item.source,
+                "source_ref": item.source_ref,
+                "confirmation_level": item.confirmation_level,
+                "confidence": item.confidence,
+                "invalid_when": item.invalid_when,
+            }
+
         for item in effective:
+            item_ids.append(item.id)
             if item.kind == KIND_CORE_REMINDER:
                 reminders.append(item.title)
+                reminders_detail.append(_detail(item))
             elif item.kind == KIND_REVIEW_SUGGESTION:
                 suggestions.append(item.title)
+                suggestions_detail.append(_detail(item))
             elif item.kind == KIND_CHECK_HABIT and item.check:
                 habits.append(
                     SceneCheckHabit(
@@ -83,30 +112,53 @@ class SqlSceneMemoryReader:
             check_habits=tuple(habits),
             suggestions=tuple(suggestions),
             constraints=tuple(constraints),
+            reminders_detail=tuple(reminders_detail),
+            suggestions_detail=tuple(suggestions_detail),
+            item_ids=tuple(item_ids),
         )
 
     async def load_buy_scene(
-        self, agent_id: UUID, today: date | None = None
+        self,
+        agent_id: UUID,
+        today: date | None = None,
+        *,
+        scope: Mapping[str, str] | None = None,
     ) -> SceneMemorySnapshot:
-        return await self.load_scene(agent_id, SCENE_BUY, today)
+        return await self.load_scene(agent_id, SCENE_BUY, today, scope=scope)
 
     async def load_screen_scene(
-        self, agent_id: UUID, today: date | None = None
+        self,
+        agent_id: UUID,
+        today: date | None = None,
+        *,
+        scope: Mapping[str, str] | None = None,
     ) -> SceneMemorySnapshot:
-        return await self.load_scene(agent_id, SCENE_SCREEN, today)
+        return await self.load_scene(agent_id, SCENE_SCREEN, today, scope=scope)
 
 
 class SqlSceneMemorySessionReader:
     """选股/下单链路使用独立短会话读取，不依赖调用方 repo 的 session 生命周期。"""
 
     async def load_buy_scene(
-        self, agent_id: UUID, today: date | None = None
+        self,
+        agent_id: UUID,
+        today: date | None = None,
+        *,
+        scope: Mapping[str, str] | None = None,
     ) -> SceneMemorySnapshot:
         async with session_scope() as session:
-            return await SqlSceneMemoryReader(session).load_buy_scene(agent_id, today)
+            return await SqlSceneMemoryReader(session).load_buy_scene(
+                agent_id, today, scope=scope
+            )
 
     async def load_screen_scene(
-        self, agent_id: UUID, today: date | None = None
+        self,
+        agent_id: UUID,
+        today: date | None = None,
+        *,
+        scope: Mapping[str, str] | None = None,
     ) -> SceneMemorySnapshot:
         async with session_scope() as session:
-            return await SqlSceneMemoryReader(session).load_screen_scene(agent_id, today)
+            return await SqlSceneMemoryReader(session).load_screen_scene(
+                agent_id, today, scope=scope
+            )

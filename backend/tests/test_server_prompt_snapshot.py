@@ -998,3 +998,161 @@ async def test_listener_reported_switch_registers_digest_once():
             repo = SqlSessionDigestRepository(session)
             state2 = await repo.get_state(agent_id, "")
         assert state2 is not None and state2.pending_to_seq is None
+
+
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
+)
+@pytest.mark.asyncio(loop_scope="session")
+async def test_review_scene_memory_is_ready_in_first_prompt_without_tool_call():
+    """已知复盘场景：首轮动态 user 输入里就有有效习惯/核心认知，system 段不被污染。"""
+    from app.agent.domain.discipline import build_discipline, render_discipline_file
+    from app.agent.domain.memory_files import sha256_of
+    from app.agent.infrastructure.models import AgentMemoryFile
+    from app.agent.listener.prompt import SCENE_MEMORY_TITLE
+
+    agent_id, headers = await create_agent()
+    other_id, other_headers = await create_agent()
+    base = "http://test/api/v1"
+    # 同一 Agent、同一 review 场景：先在没有习惯时取一次首轮输入，作为「无 habit」对照。
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+        await enqueue(agent_id, content="收盘复盘", event_type="schedule.trading_review", origin="scheduler")
+        claimed_before = (
+            await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+        ).json()["data"]["items"][0]
+        before = (
+            await client.post(
+                f"agent/runs/{claimed_before['run_id']}/prompt",
+                headers=headers,
+                json={"memory_enabled": True},
+            )
+        ).json()["data"]
+        assert SCENE_MEMORY_TITLE not in before["full"]["user"]
+        assert SCENE_MEMORY_TITLE not in before["resume"]["user"]
+        no_habit_user = before["full"]["user"]
+
+    item = build_discipline(
+        item_id="d-review-style",
+        kind="core_reminder",
+        title="复盘先看过程再看盈亏",
+        source="owner",
+        scenes=["review"],
+        reason="用户明确偏好：先判断依据与执行，再看结果",
+        confirmed_by="alice",
+        evidence_refs=["run:review-2026-12-10"],
+    )
+    content = render_discipline_file(item)
+    async with session_scope() as session:
+        session.add(
+            AgentMemoryFile(
+                agent_id=agent_id,
+                path="memory/disciplines/d-review-style.md",
+                content=content,
+                sha256=sha256_of(content),
+                version=1,
+                size=len(content.encode("utf-8")),
+            )
+        )
+    await enqueue(agent_id, content="收盘复盘", event_type="schedule.trading_review", origin="scheduler")
+    await enqueue(other_id, content="收盘复盘", event_type="schedule.trading_review", origin="scheduler")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+        claimed = (
+            await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+        ).json()["data"]["items"][0]
+        snapshot = (
+            await client.post(
+                f"agent/runs/{claimed['run_id']}/prompt",
+                headers=headers,
+                json={"memory_enabled": True},
+            )
+        ).json()["data"]
+        assert SCENE_MEMORY_TITLE in snapshot["full"]["user"]
+        assert SCENE_MEMORY_TITLE in snapshot["resume"]["user"]
+        assert snapshot["full"]["user"] != no_habit_user  # 输入准备确有变化，不要求模型输出相同
+        assert "复盘先看过程再看盈亏" in snapshot["full"]["user"]
+        assert "用户明确偏好" in snapshot["full"]["user"]
+        assert "run:review-2026-12-10" not in snapshot["full"]["user"]  # 证据引用不展开成聊天/长文
+        assert "复盘先看过程再看盈亏" not in snapshot["system"]
+        # 另一个 agent 同一场景拿不到这份记忆
+        other_claimed = (
+            await client.post(
+                "wakes/claim", headers={**other_headers, "x-arena-prompt-snapshot": "1"}
+            )
+        ).json()["data"]["items"][0]
+        other_snapshot = (
+            await client.post(
+                f"agent/runs/{other_claimed['run_id']}/prompt",
+                headers=other_headers,
+                json={"memory_enabled": True},
+            )
+        ).json()["data"]
+        assert SCENE_MEMORY_TITLE not in other_snapshot["full"]["user"]
+
+        # 撤销后下一轮不再注入（tombstone 必须走 active 判定，不能靠文件还在就当有效）
+        from dataclasses import replace as dc_replace
+
+        from app.agent.domain.discipline import STATUS_WITHDRAWN
+
+        withdrawn = dc_replace(item, status=STATUS_WITHDRAWN, version=2)
+        withdrawn_content = render_discipline_file(withdrawn)
+        async with session_scope() as session:
+            row = (
+                await session.execute(
+                    select(AgentMemoryFile).where(
+                        AgentMemoryFile.agent_id == agent_id,
+                        AgentMemoryFile.path == "memory/disciplines/d-review-style.md",
+                    )
+                )
+            ).scalar_one()
+            row.content = withdrawn_content
+            row.sha256 = sha256_of(withdrawn_content)
+            row.version = 2
+            row.size = len(withdrawn_content.encode("utf-8"))
+        await enqueue(agent_id, content="收盘复盘", event_type="schedule.trading_review", origin="scheduler")
+        claimed_after = (
+            await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+        ).json()["data"]["items"][0]
+        after = (
+            await client.post(
+                f"agent/runs/{claimed_after['run_id']}/prompt",
+                headers=headers,
+                json={"memory_enabled": True},
+            )
+        ).json()["data"]
+        assert SCENE_MEMORY_TITLE not in after["full"]["user"]
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(Event)
+                .where(Event.type == "agent.memory_scene_prepared")
+            )
+        ).scalars().all()
+        assert rows == []  # 自动准备只落审计，不额外造事件/不唤醒模型
+        from app.shared.infra.models import AuditLog
+
+        audits = (
+            await session.execute(
+                select(AuditLog)
+                .where(
+                    AuditLog.action == "memory.scene_prepare",
+                    AuditLog.subject_type == "agent_scene",
+                    AuditLog.subject_id == "review",
+                )
+                .order_by(AuditLog.id)
+            )
+        ).scalars().all()
+        assert audits, "自动场景准备必须落审计"
+        details = [row.detail for row in audits if row.detail.get("agent_id") == str(agent_id)]
+        # 同一 Agent 的第一次（无习惯对照）也会落审计，item_ids 为空；取真正注入了习惯的那次。
+        assert any("d-review-style" in detail["item_ids"] for detail in details)
+        prepared = next(
+            detail for detail in details if "d-review-style" in detail["item_ids"]
+        )
+        assert prepared["automatic"] is True
+        assert prepared["trigger"] == "wake:schedule.trading_review"

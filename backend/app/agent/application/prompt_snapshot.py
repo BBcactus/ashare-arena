@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.agent.application.chat import ListMessages
+from app.agent.application.disciplines import PrepareSceneContext
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.session_digest import EnqueueSessionDigest
@@ -50,6 +51,7 @@ from app.agent.listener.prompt import (
     rebuild_fingerprint,
     room_context_from_payload,
     room_prompt_signature,
+    scene_for_wake,
     section_spans,
     split_prompt,
     split_sections,
@@ -64,6 +66,8 @@ from app.identity.application.agent_environment import (
 from app.identity.application.prompt_identity import prompt_identity
 from app.identity.domain.models import AgentIdentity
 from app.marketdata.domain.trading_days import market_session
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.directory import SqlRoomAudience
 from app.shared.events.infrastructure.models import RunRecord
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -466,16 +470,66 @@ async def issue_prompt(
                 line or "main",
                 exc_info=True,
             )
-    common = {
-        "owner_notes": owner_notes,
-        "event_delta": delta,
-        "memory_index": memory,
-        "recall": recall,
-    }
-    full = split_prompt(ctx, handoff=handoff, **common)
+    # 自动肌肉记忆：按唤醒事件确定性映射场景，在首轮输入里直接准备有效习惯/核心认知，
+    # 不依赖模型自己想起调 memory_scene，也不改静态段/重建键（动态段每轮都发，full+resume 同带）。
+    scene_memory: dict[str, Any] | None = None
+    wake_event_type = str(payload.get("event_type") or "")
+    scene = scene_for_wake(wake_event_type, event_payload)
+    if memory_enabled and scene:
+        try:
+            fact = await PrepareSceneContext(SqlAgentRepository(session)).execute(
+                agent.id, scene=scene
+            )
+            scene_memory = {**fact, "source": "agent.discipline"}
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="agent",
+                    actor_id=str(agent.id),
+                    action="memory.scene_prepare",
+                    subject_type="agent_scene",
+                    subject_id=scene,
+                    result="success",
+                    detail={
+                        "agent_id": str(agent.id),
+                        "scene": scene,
+                        "automatic": True,
+                        "trigger": f"wake:{wake_event_type or 'unknown'}",
+                        "item_ids": fact["item_ids"],
+                        "reminder_count": len(fact["items"]),
+                        "candidate_count": fact["candidate_count"],
+                        "suspended_ids": [item["id"] for item in fact["suspended"]],
+                        "checks": [],
+                    },
+                ),
+            )
+        except Exception:
+            # 场景记忆是增强输入：读取失败退回不注入，不阻塞本轮 prompt 签发。
+            logger.warning(
+                "scene memory preparation failed agent=%s scene=%s",
+                agent.id,
+                scene,
+                exc_info=True,
+            )
+            scene_memory = None
+    full = split_prompt(
+        ctx,
+        owner_notes=owner_notes,
+        event_delta=delta,
+        memory_index=memory,
+        recall=recall,
+        scene_memory=scene_memory,
+        handoff=handoff,
+    )
     resume = split_sections(
         build_resume_sections(
-            ctx, last_notes_hash=last_notes_hash if candidate_key == key else "", **common
+            ctx,
+            owner_notes=owner_notes,
+            event_delta=delta,
+            memory_index=memory,
+            recall=recall,
+            scene_memory=scene_memory,
+            last_notes_hash=last_notes_hash if candidate_key == key else "",
         )
     )
     snapshot = {
