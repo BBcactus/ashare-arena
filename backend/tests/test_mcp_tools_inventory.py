@@ -307,6 +307,25 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
 # ---------------------------------------------------------------- 参数边界
 
 
+async def test_discipline_propose_forwards_scope_and_process_evidence(
+    calls: _Recorder,
+) -> None:
+    """工具描述承诺的 scope/invalid_when/evidence_refs 必须真的进 payload，不能静默丢。"""
+    await mcp_server.discipline_propose(
+        id="d-account-only",
+        title="这个账户不加杠杆",
+        scenes=["buy"],
+        kind="review_suggestion",
+        invalid_when="账户资金规模变化后重新评估",
+        evidence_refs=["run-530"],
+        scope={"account": str(agent_uuid(2))},
+    )
+    payload = calls.calls[-1]["json"]
+    assert payload["invalid_when"] == "账户资金规模变化后重新评估"
+    assert payload["evidence_refs"] == ["run-530"]
+    assert payload["scope"] == {"account": str(agent_uuid(2))}
+
+
 async def test_default_params(calls: _Recorder) -> None:
     await mcp_server.ledger_get()
     assert calls.calls[-1]["params"] == {"limit": 100}

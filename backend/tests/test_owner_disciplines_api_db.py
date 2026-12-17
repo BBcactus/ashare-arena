@@ -202,6 +202,22 @@ async def test_owner_discipline_lifecycle_and_audit(
     assert data["count"] == 1 and data["active_count"] == 1
     assert data["items"][0]["id"] == "d-no-chase"
 
+    feedback = await api_client.post(
+        f"{base}/d-no-chase/feedback",
+        json={
+            "outcome": "evidence",
+            "summary": "买入前检查通过",
+            "run_id": "run-530",
+            "evidence_refs": ["memory/2026-12-17-review.md"],
+        },
+        headers=fixture.user_headers,
+    )
+    assert feedback.status_code == 200, feedback.text
+    feedback_item = feedback.json()["data"]
+    assert feedback_item["effective_after"] is True
+    assert "run-530" in feedback_item["evidence_refs"]
+    assert "memory/2026-12-17-review.md" in feedback_item["evidence_refs"]
+
     patched = await api_client.patch(
         f"{base}/d-no-chase",
         json={"title": "不追高开秒板（修订）", "scenes": ["buy"]},
@@ -209,7 +225,7 @@ async def test_owner_discipline_lifecycle_and_audit(
     )
     assert patched.status_code == 200, patched.text
     assert patched.json()["data"]["title"] == "不追高开秒板（修订）"
-    assert patched.json()["data"]["version"] == 2
+    assert patched.json()["data"]["version"] == 3
 
     removed = await api_client.delete(f"{base}/d-no-chase", headers=fixture.user_headers)
     assert removed.status_code == 200, removed.text
@@ -226,7 +242,12 @@ async def test_owner_discipline_lifecycle_and_audit(
                 )
             )
         ).scalars().all()
-    assert actions == ["discipline.update", "discipline.update", "discipline.withdraw"]
+    assert actions == [
+        "discipline.update",
+        "discipline.feedback",
+        "discipline.update",
+        "discipline.withdraw",
+    ]
 
 
 async def test_owner_constraint_validates_rule_reference(

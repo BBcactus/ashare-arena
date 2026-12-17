@@ -3351,6 +3351,12 @@ async def discipline_propose(
     source_ref: Annotated[str, Field(description="来源引用，如某日复盘输出路径", max_length=2000)] = "",
     supersedes: Annotated[list[str] | None, Field(description="被本条替代的旧记录 id")] = None,
     expires_on: Annotated[str | None, Field(description="有效期至 YYYY-MM-DD")] = None,
+    invalid_when: Annotated[str, Field(description="什么时候失效/不再适用", max_length=2000)] = "",
+    evidence_refs: Annotated[list[str] | None, Field(description="过程证据引用（run id/复盘路径）")] = None,
+    scope: Annotated[
+        dict[str, str] | None,
+        Field(description="作用域 owner/agent/room/strategy/account；account 限定具体账户"),
+    ] = None,
 ) -> dict[str, Any]:
     try:
         agent_id = await _my_agent_id()
@@ -3362,9 +3368,14 @@ async def discipline_propose(
             "reason": reason,
             "counterexample": counterexample,
             "source_ref": source_ref,
+            "invalid_when": invalid_when,
         }
         if evidence:
             payload["evidence"] = evidence
+        if evidence_refs:
+            payload["evidence_refs"] = evidence_refs
+        if scope:
+            payload["scope"] = scope
         if check:
             payload["check"] = check
         if check_params:

@@ -962,7 +962,6 @@ async def my_agent_discipline_feedback(
             body.model_dump(),
             actor=user.username,
             actor_type="owner",
-            allow_clear_counterexample=True,
         )
         await audit_record(
             session,
