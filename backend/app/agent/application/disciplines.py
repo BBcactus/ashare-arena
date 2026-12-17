@@ -79,19 +79,40 @@ def _runtime_scope(raw: Mapping[str, Any] | None) -> dict[str, str]:
     return scope
 
 
-def _replacement_covers(item: DisciplineItem, replacement: DisciplineItem) -> bool:
+def _agent_scope_allows(
+    item: DisciplineItem,
+    replacement: DisciplineItem,
+    agent_id: UUID | str | None,
+) -> bool:
+    """替代项的显式 agent 约束必须真的落在当前 Agent 上下文里。
+
+    `agent` 是隐式作用域：文件归属哪个 Agent 就是哪个上下文。替代项写当前 Agent
+    时覆盖未写 agent 的原记录；但如果替代项显式写了别的 Agent，运行链路
+    `scope_matches` 会把它过滤掉，原记录仍会被注入，不能在列表/effective_after
+    里把它误报成已被替代。
+    """
+    rep_agent = replacement.scope.get("agent")
+    if rep_agent is None:
+        return True
+    if agent_id is not None and rep_agent != str(agent_id):
+        return False
+    item_agent = item.scope.get("agent")
+    if item_agent is not None and item_agent != rep_agent:
+        return False
+    return not (agent_id is None and item_agent is None)
+
+
+def _replacement_covers(
+    item: DisciplineItem,
+    replacement: DisciplineItem,
+    *,
+    agent_id: UUID | str | None = None,
+) -> bool:
+    if not _agent_scope_allows(item, replacement, agent_id):
+        return False
     scenes_covered = not replacement.scenes or (
         bool(item.scenes) and set(item.scenes) <= set(replacement.scenes)
     )
-    # `agent` 是隐式作用域：所有记录都在当前 Agent 上下文里准备，原记录不写
-    # agent 就等于「当前 Agent 通用」。替代项写当前 Agent 时仍覆盖它，否则
-    # 列表/effective_after 会把运行链路已不再注入的记录误报成生效。
-    if (
-        "agent" in replacement.scope
-        and "agent" in item.scope
-        and replacement.scope["agent"] != item.scope["agent"]
-    ):
-        return False
     # 其余每条 scope 约束都被原记录包含时，替代项覆盖原记录的全部上下文；
     # 例如原记录限账户 A、替代项也限账户 A 即全覆盖，而原记录不限账户时不覆盖。
     scope_covered = all(
@@ -102,7 +123,14 @@ def _replacement_covers(item: DisciplineItem, replacement: DisciplineItem) -> bo
     return scenes_covered and scope_covered
 
 
-def _replacement_overlaps(item: DisciplineItem, replacement: DisciplineItem) -> bool:
+def _replacement_overlaps(
+    item: DisciplineItem,
+    replacement: DisciplineItem,
+    *,
+    agent_id: UUID | str | None = None,
+) -> bool:
+    if not _agent_scope_allows(item, replacement, agent_id):
+        return False
     scene_overlap = (
         not item.scenes
         or not replacement.scenes
@@ -117,7 +145,11 @@ def _replacement_overlaps(item: DisciplineItem, replacement: DisciplineItem) -> 
 
 
 def _runtime_effective(
-    item: DisciplineItem, items: Sequence[DisciplineItem], today: date
+    item: DisciplineItem,
+    items: Sequence[DisciplineItem],
+    today: date,
+    *,
+    agent_id: UUID | str | None = None,
 ) -> bool:
     """该记录在运行链路是否可能被注入：与 `effective_disciplines` 同一套条件。
 
@@ -139,7 +171,7 @@ def _runtime_effective(
             and replacement.is_confirmed
             and not replacement.counterexamples
             and item.id in replacement.supersedes
-            and _replacement_covers(item, replacement)
+            and _replacement_covers(item, replacement, agent_id=agent_id)
         ):
             return False
     return True
@@ -177,7 +209,8 @@ class ListDisciplines:
             item.id
             for item in active
             for replacement in replacements
-            if item.id in replacement.supersedes and _replacement_covers(item, replacement)
+            if item.id in replacement.supersedes
+            and _replacement_covers(item, replacement, agent_id=agent_id)
         }
         out = []
         for item in items:
@@ -192,7 +225,8 @@ class ListDisciplines:
             related = [
                 r
                 for r in replacements
-                if item.id in r.supersedes and _replacement_overlaps(item, r)
+                if item.id in r.supersedes
+                and _replacement_overlaps(item, r, agent_id=agent_id)
             ]
             payload["effective"] = scene_agnostic_effective
             payload["expired"] = is_expired(item, day)
@@ -777,7 +811,7 @@ class RecordDisciplineFeedback:
         fresh_items = {it.id: it for it in load_discipline_items(_files_as_pairs(fresh_files))}
         fresh_items[validated.id] = validated
         result["effective_after"] = _runtime_effective(
-            validated, list(fresh_items.values()), now.date()
+            validated, list(fresh_items.values()), now.date(), agent_id=agent_id
         )
         return result
 

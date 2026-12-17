@@ -599,6 +599,50 @@ async def test_update_with_empty_scope_clears_account_scope() -> None:
     ]
 
 
+async def test_replacement_scoped_to_other_agent_does_not_cover_unscoped_item() -> None:
+    """替代项显式写了别的 agent 时运行链路不会注入它，原记录仍须保持有效。"""
+    repo = MemRepo()
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-base-unscoped",
+            "kind": KIND_CORE_REMINDER,
+            "title": "当前 Agent 的通用习惯",
+            "scenes": ["screen"],
+        },
+        actor="alice",
+    )
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-other-agent-repl",
+            "kind": KIND_CORE_REMINDER,
+            "title": "错写别的 Agent 作用域的修订",
+            "scenes": ["screen"],
+            "scope": {"agent": str(AGENT_B)},
+            "supersedes": ["d-base-unscoped"],
+        },
+        actor="alice",
+    )
+    listed = await ListDisciplines(repo).execute(AGENT_A, today=AS_OF)
+    base = next(it for it in listed["items"] if it["id"] == "d-base-unscoped")
+    assert base["effective"] is True
+    assert base["superseded"] is False
+    assert base["partially_superseded"] is False
+    assert base["superseded_by"] == []
+    prepared = await PrepareSceneContext(repo, now=lambda: NOW).execute(
+        AGENT_A, scene="screen", as_of=AS_OF
+    )
+    assert "d-base-unscoped" in prepared["item_ids"]
+    feedback = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-base-unscoped",
+        {"outcome": "evidence", "summary": "替代项限别的 Agent，原记录仍生效"},
+        actor="alice",
+    )
+    assert feedback["effective_after"] is True
+
+
 async def test_scoped_replacement_only_supersedes_where_it_matches() -> None:
     """限定账户/场景的修订只在该作用域替代旧记录；别的账户与场景仍用旧记录。"""
     base = build_discipline(
