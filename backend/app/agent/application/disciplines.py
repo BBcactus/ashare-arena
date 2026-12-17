@@ -302,7 +302,13 @@ class ProposeDiscipline:
             confirmation_level=CONFIRMATION_AGENT,
             confidence=payload.get("confidence"),
             invalid_when=str(payload.get("invalid_when") or ""),
-            counterexamples=list(payload.get("counterexamples") or []),
+            # 反例只能由 owner 经反馈端点清除；Agent 重提同一候选时保留既有反例，
+            # 否则一次重提就能把 suspended 洗成干净候选。
+            counterexamples=(
+                list(existing.counterexamples)
+                if existing is not None and existing.counterexamples
+                else list(payload.get("counterexamples") or [])
+            ),
             evidence_refs=list(payload.get("evidence_refs") or []),
             scope=_runtime_scope(payload.get("scope")),
         )
@@ -613,6 +619,7 @@ class RecordDisciplineFeedback:
         extra_refs = payload.get("evidence_refs") or []
         evidence_refs.extend(str(x).strip() for x in extra_refs if str(x).strip())
         evidence_refs = list(dict.fromkeys(evidence_refs))[-20:]
+        recorded_evidence = bool(summary or run_id or any(str(x).strip() for x in extra_refs))
         if summary:
             evidence.append(f"{stamp[:16]} {actor}({actor_type}) {summary}"[:2000])
         evidence = evidence[-20:]
@@ -661,7 +668,8 @@ class RecordDisciplineFeedback:
         else:  # evidence
             if confidence_raw is not None:
                 confidence = payload["confidence"]
-            elif not existing.is_confirmed:
+            elif not existing.is_confirmed and recorded_evidence:
+                # 空反馈不抬置信度：重复空调用不能把候选从 0.4 刷到 0.8。
                 confidence = min(0.8, confidence + 0.1)
         updated = replace(
             existing,

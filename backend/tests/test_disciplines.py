@@ -822,6 +822,38 @@ async def test_rejected_candidate_is_locked_and_can_be_revised_by_owner() -> Non
     assert any("用户纠正" in line for line in corrected["evidence"])
 
 
+async def test_agent_reproposal_keeps_counterexamples_and_empty_evidence_does_not_raise_confidence() -> None:
+    repo = MemRepo()
+    await ProposeDiscipline(repo, now=lambda: NOW).execute(AGENT_A, _proposal())
+    before = (await ListDisciplines(repo).execute(AGENT_A, today=AS_OF))["items"][0]
+    # 空 evidence 反馈不抬置信度，避免重复空调用刷高候选。
+    empty = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-limit-up-lesson",
+        {"outcome": "evidence"},
+        actor="agent:review",
+        actor_type="agent",
+    )
+    assert empty["confidence"] == before["confidence"]
+
+    await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-limit-up-lesson",
+        {"outcome": "counterexample", "summary": "2026-11-22 追高回落"},
+        actor="alice",
+    )
+    # Agent 重提同一 id 不能把 owner 记录的反例洗掉。
+    reproposed = await ProposeDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, _proposal()
+    )
+    assert reproposed["counterexamples"] == ["2026-11-22 追高回落"]
+    assert reproposed["suspended"] is True
+    scene = await PrepareSceneMemory(repo, limit_up_history=None, now=lambda: NOW).execute(
+        AGENT_A, scene="screen", codes=["600000"], as_of=AS_OF
+    )
+    assert scene["items"] == [] and scene["checks"] == []
+
+
 async def test_feedback_effective_after_follows_runtime_eligibility() -> None:
     repo = MemRepo()
     # 过期：状态仍是 active/confirmed，但运行链路不会注入。

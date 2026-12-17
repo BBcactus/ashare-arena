@@ -2644,10 +2644,29 @@ SCENE_EVENT_TYPES: dict[str, str] = {
 SCENE_INTENT_KEYWORDS: dict[str, tuple[str, ...]] = {
     SCENE_REVIEW: ("复盘", "review"),
     SCENE_SCREEN: ("选股", "筛股", "选几只", "筛选股票", "screen"),
+    SCENE_BUY: ("买入", "买进", "帮我买", "直接买", "下单", "建仓", "加仓", "买点"),
 }
 SCENE_INTENT_NEGATIONS: dict[str, tuple[str, ...]] = {
     SCENE_REVIEW: ("不要复盘", "不用复盘", "别复盘", "不复盘"),
     SCENE_SCREEN: ("不要选股", "不用选股", "别选股", "不选股"),
+    SCENE_BUY: (
+        "不要买",
+        "不买",
+        "别买",
+        "先不买",
+        "暂不买",
+        "不要下单",
+        "不下单",
+        "别下单",
+        "先不下单",
+        "暂不下单",
+        "不要建仓",
+        "不建仓",
+        "别建仓",
+        "不要加仓",
+        "不加仓",
+        "别加仓",
+    ),
 }
 
 SCENE_MEMORY_TITLE = "## 本轮场景记忆（平台已自动准备）"
@@ -2688,7 +2707,7 @@ def scene_for_wake(event_type: str | None, payload: Any = None) -> str | None:
     text = _wake_text(payload).lower()
     if not text:
         return None
-    for scene in (SCENE_REVIEW, SCENE_SCREEN):
+    for scene in (SCENE_REVIEW, SCENE_SCREEN, SCENE_BUY):
         if any(word in text for word in SCENE_INTENT_NEGATIONS.get(scene, ())):
             continue
         if any(word in text for word in SCENE_INTENT_KEYWORDS.get(scene, ())):

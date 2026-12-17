@@ -218,6 +218,11 @@ def test_scene_for_wake_maps_known_events_without_model_choice() -> None:
     assert scene_for_wake("human.directive", {"content": "帮我选股，找三只"}) == SCENE_SCREEN
     assert scene_for_wake("schedule.pre_plan", {}) == SCENE_BUY
     assert scene_for_wake("schedule.open", {}) == SCENE_BUY
+    # 用户直接要求买入/下单也要在首轮按 buy 准备，而不是等 order 工具回包。
+    assert scene_for_wake("human.directive", {"content": "帮我买 600000，买 100 股"}) == SCENE_BUY
+    assert scene_for_wake("human.directive", {"content": "现在下单建仓"}) == SCENE_BUY
+    assert scene_for_wake("human.directive", {"content": "先不要买，等我确认"}) is None
+    assert scene_for_wake("human.directive", {"content": "今天别下单"}) is None
     # 泛聊/无关事件不盲注：没有明确意图就不准备场景记忆
     assert scene_for_wake("human.directive", {"content": "在吗"}) is None
     assert scene_for_wake("market.news_flash", {"content": "选股"}) is None
