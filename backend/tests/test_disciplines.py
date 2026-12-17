@@ -822,6 +822,97 @@ async def test_rejected_candidate_is_locked_and_can_be_revised_by_owner() -> Non
     assert any("用户纠正" in line for line in corrected["evidence"])
 
 
+async def test_feedback_effective_after_follows_runtime_eligibility() -> None:
+    repo = MemRepo()
+    # 过期：状态仍是 active/confirmed，但运行链路不会注入。
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-expired",
+            "kind": KIND_CORE_REMINDER,
+            "title": "过期提醒",
+            "source": "owner",
+            "scenes": ["screen"],
+            "expires_on": "2026-11-23",
+        },
+        actor="alice",
+    )
+    expired = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-expired",
+        {"outcome": "evidence", "summary": "过期后仍收到一次过程证据"},
+        actor="alice",
+    )
+    assert expired["effective_after"] is False
+
+    # 被完整覆盖：替代项覆盖原记录全部 scenes/scope，运行链路同样不会注入原记录。
+    for item_id, supersedes in (("d-base", []), ("d-replacement", ["d-base"])):
+        await CreateDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A,
+            {
+                "id": item_id,
+                "kind": KIND_CORE_REMINDER,
+                "title": item_id,
+                "source": "owner",
+                "scenes": ["screen"],
+                "supersedes": supersedes,
+            },
+            actor="alice",
+        )
+    replaced = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-base",
+        {"outcome": "evidence", "summary": "已被替代"},
+        actor="alice",
+    )
+    assert replaced["effective_after"] is False
+
+    # 只被部分覆盖（替代项只限一个场景）仍可能在别的场景生效。
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-base-partial",
+            "kind": KIND_CORE_REMINDER,
+            "title": "d-base-partial",
+            "source": "owner",
+            "scenes": ["screen", "buy"],
+        },
+        actor="alice",
+    )
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-partial",
+            "kind": KIND_CORE_REMINDER,
+            "title": "d-partial",
+            "source": "owner",
+            "scenes": ["screen"],
+            "supersedes": ["d-base-partial"],
+        },
+        actor="alice",
+    )
+    partial = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-base-partial",
+        {"outcome": "evidence", "summary": "只覆盖 screen"},
+        actor="alice",
+    )
+    assert partial["effective_after"] is True
+
+
+async def test_propose_rejects_scope_dimensions_runtime_never_resolves() -> None:
+    repo = MemRepo()
+    with pytest.raises(InvalidArgument) as exc:
+        await ProposeDiscipline(repo, now=lambda: NOW).execute(
+            AGENT_A, _proposal(scope={"room": "r1"})
+        )
+    assert exc.value.code == "discipline.unsupported_scope"
+    created = await ProposeDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A, _proposal(id="d-account-scope", scope={"account": "a1"})
+    )
+    assert created["scope"] == {"account": "a1"}
+
+
 def test_failed_scene_preparation_is_visible_in_diagnosis() -> None:
     fact = diagnose_disciplines(
         {"agent_id": str(AGENT_A), "items": [], "count": 0},

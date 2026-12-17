@@ -60,6 +60,80 @@ def _now_iso(now: datetime) -> str:
     return to_beijing_iso(to_cn(now)) or ""
 
 
+# 运行链路只解析 agent（当前 Agent）与 account（具体账户）两个作用域维度。
+# owner/room/strategy 没有传入准备上下文，写进去也不会命中，因此在入口拒绝，
+# 避免生成一条永远不生效、却在 UI 看起来已生效的记录。
+RUNTIME_SCOPE_KEYS = frozenset({"agent", "account"})
+
+
+def _runtime_scope(raw: Mapping[str, Any] | None) -> dict[str, str]:
+    scope = {str(k): str(v) for k, v in (raw or {}).items()}
+    unsupported = sorted(set(scope) - RUNTIME_SCOPE_KEYS)
+    if unsupported:
+        raise InvalidArgument(
+            "作用域暂只支持 agent/account；运行链路不解析 "
+            + "/".join(unsupported),
+            code="discipline.unsupported_scope",
+        )
+    return scope
+
+
+def _replacement_covers(item: DisciplineItem, replacement: DisciplineItem) -> bool:
+    scenes_covered = not replacement.scenes or (
+        bool(item.scenes) and set(item.scenes) <= set(replacement.scenes)
+    )
+    # 替代项的每条 scope 约束都被原记录包含时，替代项覆盖原记录的全部上下文；
+    # 例如原记录限账户 A、替代项也限账户 A 即全覆盖，而原记录不限账户时不覆盖。
+    scope_covered = all(
+        item.scope.get(key) == value for key, value in replacement.scope.items()
+    )
+    return scenes_covered and scope_covered
+
+
+def _replacement_overlaps(item: DisciplineItem, replacement: DisciplineItem) -> bool:
+    scene_overlap = (
+        not item.scenes
+        or not replacement.scenes
+        or bool(set(item.scenes) & set(replacement.scenes))
+    )
+    scope_overlap = all(
+        item.scope.get(key) == value
+        for key, value in replacement.scope.items()
+        if key in item.scope
+    )
+    return scene_overlap and scope_overlap
+
+
+def _runtime_effective(
+    item: DisciplineItem, items: Sequence[DisciplineItem], today: date
+) -> bool:
+    """该记录在运行链路是否可能被注入：与 `effective_disciplines` 同一套条件。
+
+    没有具体 scene/scope 时用「至少存在一个可生效上下文」判断：已过期、未确认、
+    有反例或已被另一条有效记录完整覆盖（scene 与 scope 都被包含）都不算生效。
+    """
+    if (
+        item.status != STATUS_ACTIVE
+        or is_expired(item, today)
+        or not item.is_confirmed
+        or item.counterexamples
+    ):
+        return False
+    for replacement in items:
+        if (
+            replacement.id != item.id
+            and replacement.status == STATUS_ACTIVE
+            and not is_expired(replacement, today)
+            and replacement.is_confirmed
+            and not replacement.counterexamples
+            and item.id in replacement.supersedes
+            and _replacement_covers(item, replacement)
+        ):
+            return False
+    return True
+
+
+
 def _files_as_pairs(files: Sequence[MemoryFile]) -> list[dict[str, str]]:
     return [{"path": f.path, "content": f.content} for f in files]
 
@@ -86,30 +160,6 @@ class ListDisciplines:
             for it in active
             if it.is_confirmed and not it.counterexamples and it.supersedes
         ]
-
-        def _replacement_covers(item: DisciplineItem, replacement: DisciplineItem) -> bool:
-            scenes_covered = not replacement.scenes or (
-                bool(item.scenes) and set(item.scenes) <= set(replacement.scenes)
-            )
-            # 替代项的每条 scope 约束都被原记录包含时，替代项覆盖原记录的全部上下文；
-            # 例如原记录限账户 A、替代项也限账户 A 即全覆盖，而原记录不限账户时不覆盖。
-            scope_covered = all(
-                item.scope.get(key) == value for key, value in replacement.scope.items()
-            )
-            return scenes_covered and scope_covered
-
-        def _replacement_overlaps(item: DisciplineItem, replacement: DisciplineItem) -> bool:
-            scene_overlap = (
-                not item.scenes
-                or not replacement.scenes
-                or bool(set(item.scenes) & set(replacement.scenes))
-            )
-            scope_overlap = all(
-                item.scope.get(key) == value
-                for key, value in replacement.scope.items()
-                if key in item.scope
-            )
-            return scene_overlap and scope_overlap
 
         superseded = {
             item.id
@@ -254,7 +304,7 @@ class ProposeDiscipline:
             invalid_when=str(payload.get("invalid_when") or ""),
             counterexamples=list(payload.get("counterexamples") or []),
             evidence_refs=list(payload.get("evidence_refs") or []),
-            scope=payload.get("scope") or {},
+            scope=_runtime_scope(payload.get("scope")),
         )
         row = await self.repo.get_memory_file(agent_id, discipline_path(item.id))
         saved = await _write_item(
@@ -337,7 +387,7 @@ class CreateDiscipline:
             invalid_when=str(payload.get("invalid_when") or ""),
             counterexamples=list(payload.get("counterexamples") or []),
             evidence_refs=list(payload.get("evidence_refs") or []),
-            scope=payload.get("scope") or {},
+            scope=_runtime_scope(payload.get("scope")),
         )
         saved = await _write_item(repo=self.repo, agent_id=agent_id, item=item, base_version=0)
         result = item.to_payload()
@@ -403,7 +453,7 @@ class UpdateDiscipline:
         if "confidence" in patch and patch["confidence"] is not None:
             changes["confidence"] = patch["confidence"]
         if "scope" in patch and patch["scope"] is not None:
-            changes["scope"] = dict(patch["scope"])
+            changes["scope"] = _runtime_scope(patch["scope"])
         requested_level = patch.get("confirmation_level")
         if requested_level is not None:
             if requested_level not in (CONFIRMATION_OWNER, CONFIRMATION_USER):
@@ -603,7 +653,7 @@ class RecordDisciplineFeedback:
                 if patch.get("scenes") is not None:
                     changes["scenes"] = tuple(patch["scenes"])
                 if patch.get("scope") is not None:
-                    changes["scope"] = dict(patch["scope"])
+                    changes["scope"] = _runtime_scope(patch["scope"])
                 if patch.get("expires_on") is not None:
                     changes["expires_on"] = _parse_day(patch["expires_on"])
                 if patch.get("counterexamples") is not None:
@@ -657,10 +707,10 @@ class RecordDisciplineFeedback:
         result["file_version"] = saved.version
         result["path"] = saved.path
         result["outcome"] = outcome
-        result["effective_after"] = (
-            validated.status == STATUS_ACTIVE
-            and validated.is_confirmed
-            and not validated.counterexamples
+        result["effective_after"] = _runtime_effective(
+            validated,
+            [validated if it.id == validated.id else it for it in items.values()],
+            now.date(),
         )
         return result
 

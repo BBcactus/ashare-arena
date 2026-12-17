@@ -3332,7 +3332,7 @@ async def discipline_list() -> dict[str, Any]:
     "候选生效条件：授权用户确认、无未清除反例、未过期；确认后不因少用自动忘记。"
     "参数：id（小写字母数字-_ 的稳定 id，重复提交会升版本）、kind=review_suggestion|check_habit、"
     "title、scenes（screen/buy/review 至少一个）、reason、counterexample、evidence[]、"
-    "invalid_when（什么时候失效）、evidence_refs[]、scope{owner/agent/room/strategy/account}、"
+    "invalid_when（什么时候失效）、evidence_refs[]、scope{agent/account}、"
     "check（当前仅 limit_up_seal_within）、check_params={days, min_times}、source_ref、supersedes[]、expires_on。"
     "返回：fact（新记录）+ file_version/path/note。"
     "失败：discipline.review_cannot_constrain 想写 core_reminder/active_constraint/rule_id；"
@@ -3355,7 +3355,7 @@ async def discipline_propose(
     evidence_refs: Annotated[list[str] | None, Field(description="过程证据引用（run id/复盘路径）")] = None,
     scope: Annotated[
         dict[str, str] | None,
-        Field(description="作用域 owner/agent/room/strategy/account；account 限定具体账户"),
+        Field(description="作用域只支持 agent/account；account 限定具体账户"),
     ] = None,
 ) -> dict[str, Any]:
     try:
