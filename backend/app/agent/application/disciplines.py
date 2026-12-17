@@ -82,10 +82,21 @@ def _replacement_covers(item: DisciplineItem, replacement: DisciplineItem) -> bo
     scenes_covered = not replacement.scenes or (
         bool(item.scenes) and set(item.scenes) <= set(replacement.scenes)
     )
-    # 替代项的每条 scope 约束都被原记录包含时，替代项覆盖原记录的全部上下文；
+    # `agent` 是隐式作用域：所有记录都在当前 Agent 上下文里准备，原记录不写
+    # agent 就等于「当前 Agent 通用」。替代项写当前 Agent 时仍覆盖它，否则
+    # 列表/effective_after 会把运行链路已不再注入的记录误报成生效。
+    if (
+        "agent" in replacement.scope
+        and "agent" in item.scope
+        and replacement.scope["agent"] != item.scope["agent"]
+    ):
+        return False
+    # 其余每条 scope 约束都被原记录包含时，替代项覆盖原记录的全部上下文；
     # 例如原记录限账户 A、替代项也限账户 A 即全覆盖，而原记录不限账户时不覆盖。
     scope_covered = all(
-        item.scope.get(key) == value for key, value in replacement.scope.items()
+        item.scope.get(key) == value
+        for key, value in replacement.scope.items()
+        if key != "agent"
     )
     return scenes_covered and scope_covered
 

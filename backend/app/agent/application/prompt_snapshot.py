@@ -27,7 +27,7 @@ from app.agent.domain.session_recall import (
     render_recall_block,
 )
 from app.agent.domain.tool_capabilities import tool_item
-from app.agent.infrastructure.account_scope import default_account_id
+from app.agent.infrastructure.account_scope import resolve_buy_account_id
 from app.agent.infrastructure.models import RunPrompt
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
@@ -482,8 +482,13 @@ async def issue_prompt(
             # 用 savepoint 隔离：准备期间的数据库错误只回滚这一段，后续 ReportPrompt
             # 仍能复用同一个 session 签发本轮 prompt。
             async with session.begin_nested():
-                # buy 场景在下单前准备：解析默认绑定账户，让账户级买前习惯也进入首轮。
-                account_id = await default_account_id(session, agent.id) if scene == "buy" else None
+                # buy 场景在下单前准备：按唤醒指向（显式 id/点名账户/默认个人账户）
+                # 解析目标账户，让对应账户级买前习惯进入首轮，不串到别的账户。
+                account_id = (
+                    await resolve_buy_account_id(session, agent.id, event_payload)
+                    if scene == "buy"
+                    else None
+                )
                 fact = await PrepareSceneContext(SqlAgentRepository(session)).execute(
                     agent.id, scene=scene, account_id=account_id
                 )

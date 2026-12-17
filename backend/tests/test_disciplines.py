@@ -678,6 +678,45 @@ async def test_list_treats_same_scope_replacement_as_full_coverage() -> None:
     assert base["superseded_by"] == ["d-repl-a1"]
 
 
+async def test_agent_scope_replacement_covers_implicit_agent_scope() -> None:
+    """agent 是隐式作用域：替代项写当前 agent 仍完整覆盖未写 agent 的原记录。"""
+    repo = MemRepo()
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-base-implicit",
+            "kind": KIND_CORE_REMINDER,
+            "title": "通用习惯",
+            "scenes": ["screen"],
+        },
+        actor="alice",
+    )
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-repl-agent",
+            "kind": KIND_CORE_REMINDER,
+            "title": "当前 Agent 修订",
+            "scenes": ["screen"],
+            "scope": {"agent": str(AGENT_A)},
+            "supersedes": ["d-base-implicit"],
+        },
+        actor="alice",
+    )
+    listed = await ListDisciplines(repo).execute(AGENT_A, today=AS_OF)
+    base = next(it for it in listed["items"] if it["id"] == "d-base-implicit")
+    assert base["effective"] is False
+    assert base["superseded"] is True
+    assert base["partially_superseded"] is False
+    feedback = await RecordDisciplineFeedback(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        "d-base-implicit",
+        {"outcome": "evidence", "summary": "已被当前 Agent 作用域修订覆盖"},
+        actor="alice",
+    )
+    assert feedback["effective_after"] is False
+
+
 async def test_list_ignores_replacement_without_context_overlap() -> None:
     """替代项与原文 scenes/scope 无交集时，不算部分替代。"""
     repo = MemRepo()

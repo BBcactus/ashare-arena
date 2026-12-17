@@ -1432,7 +1432,8 @@ async def test_listener_acp_receives_scene_memory_matrix(tmp_path):
                     select(Agent.principal_id).where(Agent.id == agent_id)
                 )
                 account = CapitalAccount(principal_id=principal_id, name="scene-buy-account")
-                session.add(account)
+                other_account = CapitalAccount(principal_id=principal_id, name="备用账户")
+                session.add_all([account, other_account])
                 await session.flush()
                 session.add(
                     AgentAccountBinding(
@@ -1442,7 +1443,16 @@ async def test_listener_acp_receives_scene_memory_matrix(tmp_path):
                         source="user",
                     )
                 )
+                session.add(
+                    AgentAccountBinding(
+                        agent_id=agent_id,
+                        account_id=other_account.id,
+                        is_default=False,
+                        source="user",
+                    )
+                )
                 buy_account_id = str(account.id)
+                other_account_id = str(other_account.id)
             await put_memory(
                 build_discipline(
                     item_id="d-buy-account",
@@ -1461,7 +1471,7 @@ async def test_listener_acp_receives_scene_memory_matrix(tmp_path):
                     title="另一个账户的买前习惯",
                     source="owner",
                     scenes=["buy"],
-                    scope={"account": str(uuid4())},
+                    scope={"account": other_account_id},
                     confirmed_by="alice",
                 )
             )
@@ -1475,6 +1485,17 @@ async def test_listener_acp_receives_scene_memory_matrix(tmp_path):
             assert any(SCENE_MEMORY_TITLE in text for text in buy_users)
             assert "这个账户买前先看仓位上限" in "\n".join(buy_users)
             assert "另一个账户的买前习惯" not in "\n".join(buy_users)
+
+            # 5.6) 明确点名非默认账户时只注入该账户的买前习惯，不注入默认账户的。
+            other_buy_records, _ = await wake(
+                agent_id,
+                "a-habit-new",
+                event_type="human.directive",
+                content="帮我买入 600000，用备用账户",
+            )
+            other_buy_users = "\n".join(users(other_buy_records))
+            assert "另一个账户的买前习惯" in other_buy_users
+            assert "这个账户买前先看仓位上限" not in other_buy_users
 
             # 6) 另一个 Agent 同场景不继承该习惯。
             other, _ = await wake(other_id, "b-fresh")
