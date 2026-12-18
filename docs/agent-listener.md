@@ -1671,7 +1671,8 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   有 flag 时 static 走 flag，stdin 只给 dynamic；没有就整份 inline（与改造前逐字节相同）。
   **Windows `.cmd` 命令行上限**：npm 安装的 `claude` 是 `claude.cmd` 垫片，经 cmd.exe 解释时的
   命令行上限约 8160 字符；`CliTransport` 在拼 `--append-system-prompt <static>` 前按
-  `subprocess.list2cmdline` 估算，超限（`.cmd`/`.bat` 取 8000 保守上限，原生 exe 取 32767）就本轮
+  `subprocess.list2cmdline` 估算**PATH 解析后的全名**（`claude` → `...\npm\claude.cmd`，安装路径
+  同样计入上限），超限（`.cmd`/`.bat` 取 8000 保守上限，原生 exe 取 32767）就本轮
   static 段退回 inline（内容不丢），避免 cmd.exe 以 exit 1 输出 GBK「命令行太长」被按 UTF-8 解码成乱码。
 - **ACP**：`initialize` 的 `agentCapabilities.sessionCapabilities` 里有 `systemPrompt` 键、且值不是 `None`，
   就按 append 尝试（2026-11-25 放宽）：`codex-acp` 2.11.0 广播 `{"systemPrompt": {}}`（空对象、没有

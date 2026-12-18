@@ -241,6 +241,13 @@ WINDOWS_CMD_LINE_LIMIT = 8000
 WINDOWS_CREATE_PROCESS_LINE_LIMIT = 32767
 
 
+def _command_line_bound(resolved: str) -> int:
+    """按真正被启动的文件类型给命令行长度上限（`.cmd` 垫片走 cmd.exe 的 8191）。"""
+    if Path(resolved).suffix.lower() in (".cmd", ".bat"):
+        return WINDOWS_CMD_LINE_LIMIT
+    return WINDOWS_CREATE_PROCESS_LINE_LIMIT
+
+
 def command_line_limit_for(argv: Sequence[str]) -> int:
     """该命令在 Windows 下的命令行长度上限；0 = 不限制（非 Windows）。
 
@@ -249,18 +256,29 @@ def command_line_limit_for(argv: Sequence[str]) -> int:
     """
     if os.name != "nt" or not argv:
         return 0
-    resolved = resolve_command(tuple(argv))[0]
-    if Path(resolved).suffix.lower() in (".cmd", ".bat"):
-        return WINDOWS_CMD_LINE_LIMIT
-    return WINDOWS_CREATE_PROCESS_LINE_LIMIT
+    return _command_line_bound(resolve_command(tuple(argv))[0])
 
 
 def command_line_too_long(argv: Sequence[str], *, limit: int | None = None) -> bool:
-    """拼出来的命令行是否超过上限（`limit` 显式给出时按它判断，便于单测）。"""
-    bound = command_line_limit_for(argv) if limit is None else limit
+    """拼出来的命令行是否超过上限（`limit` 显式给出时按它判断，便于单测）。
+
+    量的是**真正被启动的那个文件**：`claude` 在 PATH 里解析成
+    `C:\\Users\\...\\npm\\claude.cmd`，安装路径那几十个字符同样计入 cmd.exe 的上限，
+    只量原始 argv 会在边界上漏判。
+    """
+    if not argv:
+        return False
+    if limit is None:
+        if os.name != "nt":
+            return False
+        resolved = resolve_command(tuple(argv))
+        bound = _command_line_bound(resolved[0])
+    else:
+        resolved = tuple(argv)
+        bound = limit
     if bound <= 0:
         return False
-    return len(subprocess.list2cmdline(list(argv))) > bound
+    return len(subprocess.list2cmdline(list(resolved))) > bound
 
 
 @dataclass(slots=True)

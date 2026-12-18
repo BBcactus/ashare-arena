@@ -369,6 +369,22 @@ def test_command_line_too_long_respects_limit() -> None:
     assert command_line_too_long(("claude", "x" * 100), limit=0) is False
 
 
+def test_command_line_too_long_measures_resolved_shim_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """量的是 PATH 解析后的全名：安装路径本身也占 cmd.exe 的 8191 上限。"""
+    from app.agent.listener import runner
+
+    monkeypatch.setattr(runner.os, "name", "nt")
+    shim = "C:/very/long/install/path/claude.cmd"
+    monkeypatch.setattr(runner, "resolve_command", lambda argv: (shim, *argv[1:]))
+    # 原始 argv 离 8000 还差几个字符，加上解析出的安装路径就越界
+    arg = "x" * (runner.WINDOWS_CMD_LINE_LIMIT - 7 - 10)
+    assert len(f"claude {arg}") < runner.WINDOWS_CMD_LINE_LIMIT
+    assert runner.command_line_too_long(("claude", arg)) is True
+    assert runner.command_line_too_long(("claude", "x")) is False
+
+
 async def test_cli_transport_falls_back_inline_when_command_line_too_long(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
