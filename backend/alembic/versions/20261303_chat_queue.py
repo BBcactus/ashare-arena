@@ -5,7 +5,7 @@
 当前轮完成」。
 
 Revision ID: 20261303_chat_queue
-Revises: 20261302_recon_rel_diff
+Revises: 20261303_run_context_usage
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from alembic import op
 
 revision = "20261303_chat_queue"
-down_revision = "20261302_recon_rel_diff"
+down_revision = "20261303_run_context_usage"
 branch_labels = None
 depends_on = None
 

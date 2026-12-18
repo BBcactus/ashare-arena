@@ -1,8 +1,11 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.application.agent_gates import is_local_tools_allowed, is_web_allowed
+from app.agent.application.agent_gates import (
+    get_permission_mode,
+    is_local_tools_allowed,
+    is_web_allowed,
+)
 from app.agent.domain.permission_mode import permission_mode_state
-from app.agent.infrastructure.permission_mode import get_permission_mode
 from app.core.auth_config import dev_anonymous_fallback_enabled
 from app.core.config import settings
 from app.identity.application.presence import presence_map

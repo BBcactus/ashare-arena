@@ -34,6 +34,9 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     # ---- 运维脚本：账户余额 ----
     # 孤儿比赛账户（归属本金池解不出）的余额清零，只由 backend/scripts 触发。
     "trading.account.balance_writeoff": "账户余额清零（运维脚本）",
+    # ---- 管理端 / 用户端：Agent 本机权限档位 ----
+    "admin.agent.permission_mode": "管理员设置 Agent 权限档位",
+    "my.agent.permission_mode": "用户设置 Agent 权限档位",
     # ---- 管理端：股票账户 ----
     "admin.account.create": "新建股票账户",
     "admin.account.rename": "重命名股票账户",
