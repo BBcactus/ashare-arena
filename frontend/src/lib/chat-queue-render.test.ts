@@ -67,7 +67,10 @@ export const DialogHeader = ({ children }) => h("div", null, children);
 export const DialogTitle = ({ children }) => h("h2", null, children);
 export const DialogDescription = ({ children }) => h("p", null, children);
 export const DialogFooter = ({ children }) => h("div", null, children);
-export const DropdownMenu = ({ children }) => h("div", null, children);
+export const DropdownMenu = ({ modal, children }) =>
+  modal === undefined
+    ? h("div", null, children)
+    : h("div", { "data-dropdown-modal": String(modal) }, children);
 export const DropdownMenuTrigger = ({ children }) => children;
 export const DropdownMenuContent = ({ children, ...rest }) =>
   h("div", { role: "menu", ...rest }, children);
@@ -151,7 +154,9 @@ registerHooks({
 
 const { InputBar } = await import("../components/chat/input-bar.tsx");
 const { RoomComposer } = await import("../components/chat/room-composer.tsx");
-const { ChatQueuePanel } = await import("../components/chat/chat-queue-panel.tsx");
+const { ChatQueuePanel, pickQueueFocusTarget } = await import(
+  "../components/chat/chat-queue-panel.tsx"
+);
 const { SegmentedControl } = await import("../components/ui/segmented-control.tsx");
 const { MessageBubble } = await import("../components/chat/message-bubble.tsx");
 const { RoomThread } = await import("../components/chat/room-thread.tsx");
@@ -537,6 +542,221 @@ test("ChatQueuePanel：已 claim/不可操作项不提供编辑与立即发送�
   assert.doesNotMatch(html, /aria-label="编辑排队消息：派发中消息"/);
   assert.doesNotMatch(html, /aria-label="立即发送排队消息：派发中消息"/);
   assert.doesNotMatch(html, /aria-label="删除排队消息：派发中消息"/);
+  const claimedRow = html.match(/<li[^>]*data-queue-item="server:queue:20"[^>]*>/)?.[0] ?? "";
+  assert.ok(claimedRow.length > 0);
+  assert.doesNotMatch(claimedRow, /tabindex="0"/);
+  assert.doesNotMatch(html, /aria-label="更多队列操作：派发中消息"/);
+});
+
+test("ChatQueuePanel：可操作行本身是键盘 Tab 入口，聚焦后仍只在 hover/focus-within 显出动作区", () => {
+  const html = renderToStaticMarkup(
+    createElement(ChatQueuePanel, {
+      items: SERVER_QUEUED_ITEMS,
+      paused: false,
+      busy: false,
+      activeTurn: true,
+      offline: false,
+      budgetBlocked: null,
+      onRetry: () => {},
+      onRemove: () => {},
+      onEdit: () => {},
+      onPromote: () => {},
+      onResume: () => {},
+    }),
+  );
+  const ordinaryRow =
+    html.match(/<li[^>]*data-queue-item="server:queue:10"[\s\S]*?<\/li>/)?.[0] ?? "";
+  assert.ok(ordinaryRow.length > 0);
+  assert.match(ordinaryRow, /tabindex="0"/);
+  assert.match(ordinaryRow, /aria-label="待发消息：最早普通项"/);
+  assert.match(ordinaryRow, /focus-within:ring-2/);
+  assert.match(
+    ordinaryRow,
+    /class="hidden [^"]*group-hover:flex[^"]*group-focus-within:flex[^"]*group-focus-within:opacity-100[^"]*"/,
+  );
+  const edit = ordinaryRow.indexOf('aria-label="编辑排队消息：最早普通项"');
+  const promote = ordinaryRow.indexOf('aria-label="立即发送排队消息：最早普通项"');
+  const remove = ordinaryRow.indexOf('aria-label="删除排队消息：最早普通项"');
+  assert.ok(edit > 0 && promote > edit && remove > promote);
+});
+
+test("ChatQueuePanel：无操作行与 busy 期间不产生空 tab stop，触屏更多入口随之禁用", () => {
+  const html = renderToStaticMarkup(
+    createElement(ChatQueuePanel, {
+      items: [SERVER_QUEUED_ITEMS[0]],
+      paused: false,
+      busy: true,
+      activeTurn: false,
+      offline: false,
+      budgetBlocked: null,
+      onRetry: () => {},
+      onRemove: () => {},
+      onEdit: () => {},
+      onPromote: () => {},
+      onResume: () => {},
+    }),
+  );
+  const row = html.match(/<li[^>]*data-queue-item="server:queue:10"[^>]*>/)?.[0] ?? "";
+  assert.ok(row.length > 0);
+  assert.doesNotMatch(row, /tabindex="0"/);
+  const moreButton =
+    html.match(/<button[^>]*aria-label="更多队列操作：最早普通项"[^>]*>/)?.[0] ?? "";
+  assert.ok(moreButton.length > 0);
+  assert.match(moreButton, /\sdisabled=""/);
+  assert.equal((html.match(/tabindex="0"/g) ?? []).length, 0);
+});
+
+test("ChatQueuePanel：触屏更多菜单使用非模态层，菜单项覆盖编辑/立即发送/删除", () => {
+  const html = renderToStaticMarkup(
+    createElement(ChatQueuePanel, {
+      items: [SERVER_QUEUED_ITEMS[0]],
+      paused: false,
+      busy: false,
+      activeTurn: false,
+      offline: false,
+      budgetBlocked: null,
+      onRetry: () => {},
+      onRemove: () => {},
+      onEdit: () => {},
+      onPromote: () => {},
+      onResume: () => {},
+    }),
+  );
+  assert.equal(
+    (html.match(/data-dropdown-modal="false"/g) ?? []).length,
+    1
+  );
+  assert.doesNotMatch(html, /data-dropdown-modal="true"/);
+  const menuStart = html.indexOf('role="menu"');
+  assert.ok(menuStart >= 0);
+  const menu = html.slice(menuStart, html.indexOf("</div>", menuStart));
+  const edit = menu.indexOf(">编辑<");
+  const promote = menu.indexOf(">立即发送<");
+  const remove = menu.indexOf(">删除<");
+  assert.ok(edit >= 0 && promote > edit && remove > promote);
+});
+
+test("源码接线：三种菜单动作各自打开同一编辑/确认弹窗，关闭统一走焦点回退且不直接改 body.style", () => {
+  const source = readFileSync(
+    new URL("../components/chat/chat-queue-panel.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(source, /<DropdownMenu\s+modal=\{false\}/);
+  assert.ok(source.includes("onSelect={() => selectMenuDialog(() => openEdit(item))}"));
+  assert.ok(
+    source.includes('selectMenuDialog(() => openConfirm("promote", item))'),
+  );
+  assert.ok(
+    source.includes('selectMenuDialog(() => openConfirm("delete", item))'),
+  );
+  assert.equal(
+    source.split("onCloseAutoFocus={handleDialogCloseAutoFocus}").length - 1,
+    2,
+  );
+  assert.ok(source.includes("dialogOutcomeRef.current = { kind }"));
+  assert.ok(source.includes("pickQueueFocusTarget(panel"));
+  assert.doesNotMatch(source, /body\.style/);
+});
+
+function makeFocusPanel(
+  rows: Array<{ id: string; tabindex: string | null }>,
+) {
+  const elements = rows.map(({ id, tabindex }) => ({
+    id,
+    getAttribute(name: string) {
+      if (name === "data-queue-item") return id;
+      if (name === "tabindex") return tabindex;
+      return null;
+    },
+  }));
+  const panel = {
+    querySelectorAll(selector: string) {
+      assert.equal(selector, "[data-queue-item]");
+      return elements as unknown as NodeListOf<HTMLElement>;
+    },
+  } as unknown as Pick<HTMLElement, "querySelectorAll">;
+  return { panel, elements };
+}
+
+test("焦点回退：优先原可操作行；删除/重新派发后跳过被排除行落到相邻可操作行", () => {
+  const keep = makeFocusPanel([
+    { id: "a", tabindex: "0" },
+    { id: "b", tabindex: "0" },
+    { id: "c", tabindex: null },
+  ]);
+  assert.equal(
+    pickQueueFocusTarget(keep.panel, { preferredRowId: "b", preferredIndex: 1 }),
+    keep.elements[1],
+  );
+
+  // 原行已从 DOM 移除：从原位置向后找最近可操作行
+  const deleted = makeFocusPanel([
+    { id: "a", tabindex: "0" },
+    { id: "c", tabindex: null },
+    { id: "d", tabindex: "0" },
+  ]);
+  assert.equal(
+    pickQueueFocusTarget(deleted.panel, {
+      preferredRowId: "b",
+      preferredIndex: 1,
+      excludeRowId: "b",
+    }),
+    deleted.elements[2],
+  );
+
+  // 原行仍在 DOM 但已不可操作/被排除：跳过它取后面的可操作行
+  const promoted = makeFocusPanel([
+    { id: "a", tabindex: "0" },
+    { id: "b", tabindex: "0" },
+    { id: "c", tabindex: "0" },
+  ]);
+  assert.equal(
+    pickQueueFocusTarget(promoted.panel, {
+      preferredRowId: "b",
+      preferredIndex: 1,
+      excludeRowId: "b",
+    }),
+    promoted.elements[2],
+  );
+
+  // 删除末行时回退到前面的可操作行
+  const tail = makeFocusPanel([
+    { id: "a", tabindex: "0" },
+    { id: "c", tabindex: null },
+  ]);
+  assert.equal(
+    pickQueueFocusTarget(tail.panel, {
+      preferredRowId: "b",
+      preferredIndex: 1,
+      excludeRowId: "b",
+    }),
+    tail.elements[0],
+  );
+
+  // 全是无操作行时不制造空焦点目标
+  const inert = makeFocusPanel([
+    { id: "a", tabindex: null },
+    { id: "b", tabindex: null },
+  ]);
+  assert.equal(
+    pickQueueFocusTarget(inert.panel, { preferredRowId: "a", preferredIndex: 0 }),
+    null,
+  );
+  assert.equal(
+    pickQueueFocusTarget(null, { preferredRowId: "a", preferredIndex: 0 }),
+    null,
+  );
+});
+
+test("ChatQueuePanel：本机失败项也可键盘进入且只提供重试/删除", () => {
+  const html = renderQueuePanel([SAMPLE_ITEMS[4]]);
+  const row = html.match(/<li[^>]*data-queue-item="q4"[^>]*>/)?.[0] ?? "";
+  assert.ok(row.length > 0);
+  assert.match(row, /tabindex="0"/);
+  assert.match(html, /aria-label="重试排队消息：第五条"/);
+  assert.match(html, /aria-label="删除排队消息：第五条"/);
+  assert.doesNotMatch(html, /aria-label="编辑排队消息：第五条"/);
+  assert.doesNotMatch(html, /aria-label="立即发送排队消息：第五条"/);
 });
 
 test("ChatQueuePanel：有优先项时默认 3 条仍保留优先项并按队列顺序展示", () => {

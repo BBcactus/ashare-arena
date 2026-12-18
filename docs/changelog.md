@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：待发队列键盘可达与触屏菜单/弹窗模态锁错序修复（Item #537 回归）（2026-12-18）
+
+- **范围（仅前端聊天队列 + 文档）**：`frontend/src/components/chat/chat-queue-panel.tsx`、`frontend/src/lib/chat-queue-render.test.ts`；文档 `docs/{chat-ui,changelog}.md`。未改后端/API 契约、`backend/app/agent/listener/**`、ACP、Admin telemetry、真实数据或 Agent 配置。
+- **根因（键盘不可达）**：可操作队列行 `li` 没有 `tabIndex`，行内动作容器默认 `display:none`、只在 `group-hover`/`group-focus-within` 才显示；Tab 无法成为 `group-focus-within` 的入口，聚焦「收起」后循环在 `ul(tabIndex=0) → BODY → 刷新 → 收起`，完全跳过排队行。修复：有可用动作的行自身 `tabIndex=0` 并带 `aria-label="待发消息：…"`，聚焦后 `group-focus-within` 显出编辑/立即发送/删除（失败项重试/删除），可依次 Tab 并 Enter 触发；`claimed` 等无操作行及 `busy` 期间不加 tab stop，触屏「更多队列操作」入口仅在确有动作时渲染并在不可用时禁用（不留空菜单/空 tab stop）；鼠标 hover、触屏 `hover:none` 动作区显隐规则保持不变。
+- **根因（触屏关闭弹窗后 pointer-events 残留）**：触屏从 `DropdownMenu`（默认 `modal=true`）选择编辑/立即发送/删除时，菜单的 `DismissableLayer`/`RemoveScroll` 模态锁与随后打开的确认 `Dialog` 模态锁交叠，两套 Radix 模态层关闭/退场顺序错乱后 `body` 残留 `pointer-events:none`，页面点击被 HTML 拦截。修复：队列 kebab 菜单改为 `DropdownMenu modal={false}` 非模态层（不再设置 body pointer-events/滚动锁/隐藏兄弟节点），确认 `Dialog` 成为唯一模态层并在自身关闭时完整释放锁；菜单选中三类弹窗动作时阻止菜单退场把焦点抢回触发按钮（交给 Dialog 焦点作用域），选「重试」等无弹窗项仍正常还原焦点；不全局清理 `body.style`。
+- **弹窗关闭后焦点回退**：`DialogContent` 原有「触发按钮仍在则回焦」保留（取消/Esc/编辑成功）；提升/删除成功会替换/移除按钮或行，不再回焦即将消失的元素：按原行（提升后仍为优先 queued 时）/相邻可操作行回焦，原行不存在则依次退到面板可用按钮、聊天输入框或面板本身（`tabIndex=-1`，不新增 Tab 入口）；新增纯函数 `pickQueueFocusTarget` 并单测原行优先、删除/排除后向前向后取相邻、全无操作返回 null。
+- **回归测试（`chat-queue-render.test.ts` 新增 6 个用例，定向 34 pass / 0 fail）**：键盘入口行 `tabindex=0` 与动作区仍不常显（`group-hover`/`group-focus-within`/`hover:none` 类保留）、无操作行及 `busy` 不产生空 tab stop、触屏菜单 `DropdownMenu modal={false}` 且编辑/立即发送/删除菜单项齐全、源码接线（三类菜单项分别打开编辑/确认弹窗、两个弹窗均挂统一焦点回退、不触碰 `body.style`）、焦点回退相邻行选择、本机失败项键盘入口仅重试/删除；保留上一片已投递仍显示待发/轮询/并发同文等回归。
+- **验证（原始退出码，本机 worktree 前端）**：`cd frontend && npm test` → rc=0，**680 tests / 680 pass / 0 fail / 0 skipped**；`npm run lint` → rc=0（时间 0 违规；UI 标准 69 图标按钮 / 24 Plus / 存量 10 / 新增 0）；`npm run typecheck`（`tsc -b --noEmit`）→ rc=0；`npm run build` → rc=0（2993 modules，仅既有 chunk 体积 warning）；`sh .claude/skills/arena-frontend/scripts/check-frontend.sh` → rc=0；`python .claude/skills/arena-frontend/scripts/check-wire-names.py` → rc=0（扫描 44 调用点 / 命中 0 / 新增 0）；`bash .claude/skills/arena-verify/scripts/verify.sh` → rc=0（前端 tsc/lint/build 全过；`check_docs.py` 0 error / 0 warning；`check_holidays.py` 0 error / 1 既有 2027 预估 warning）。未改后端，不触发监听器版本 bump/后端 pytest/迁移门禁；未改迁移。
+- **边界**：后端持久队列契约与状态机未改；真实 ego-browser 触屏/键盘连续操作（含 375px 菜单→编辑/立即发送/删除→取消关闭、Tab/Shift+Tab 回到合理焦点）由协调者用实际组件复测；菜单非模态不再锁背景滚动，属于避免双模态锁错序的预期行为。
+
 ### ✅ 已落地：待发队列只信真实来源，修复已投递私聊仍显示「已排队」与无操作占位（Item #537 回归）（2026-12-18）
 
 - **范围（仅前端 + 文档）**：`frontend/src/lib/chat-outbox.ts`、`frontend/src/hooks/use-chat-outbox.ts`、`frontend/src/components/chat/{dm-view,room-view}.tsx`；测试 `frontend/src/lib/{chat-outbox,chat-queue-render}.test.ts`；文档 `docs/{chat-ui,changelog}.md`。**未改**后端/API 契约、`backend/app/agent/listener/**`、ACP、Admin telemetry、真实数据或 Agent 配置。
