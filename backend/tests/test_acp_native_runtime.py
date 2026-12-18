@@ -1,0 +1,728 @@
+"""Native ACP 常驻运行时测试：用隔离假 provider adapter 驱动真实子进程协议。
+
+覆盖：每 Agent 常驻进程跨轮复用、同会话不重开/恢复、流式与工具回合、
+权限档位真实能力（默认 full 需广告并 set_mode、缺 full 降级 partial、DSH 无模式
+partial 且逐请求选最宽显式 allow）、取消、context usage_update 透传、
+认证缺失 fail-closed、退出清理。不触真实 CLI、真实服务或真实数据库。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.agent.listener.acp.native_runtime import (
+    close_native_acp_runtimes,
+    native_runtime_count,
+    run_native_acp_streaming,
+)
+from app.agent.listener.acp.transport import arena_mcp_servers
+from app.agent.listener.runner import RunResult
+from app.agent.listener.usage import TokenUsage
+
+_FAKE_NATIVE = r"""
+import json, os, sys, time
+
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
+
+LOG = sys.argv[1]
+MODE = sys.argv[2]
+CLI = sys.argv[3] if len(sys.argv) > 3 else "claude"
+
+def log(event):
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+log({"event": "spawn", "pid": os.getpid(), "mode": MODE, "cli": CLI})
+
+configs = [
+    {"id": "model", "name": "Model", "type": "select", "currentValue": "m1",
+     "options": [{"value": "m1"}, {"value": "m2"}]},
+    {"id": "reasoning_effort", "name": "Reasoning effort", "type": "select",
+     "currentValue": "low", "options": [{"value": "low"}, {"value": "high"}]},
+]
+if MODE == "claude_full":
+    modes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]
+elif MODE == "codex_partial":
+    modes = ["read-only", "workspace-write", "agent"]
+else:
+    modes = []
+
+state = {"sid": "", "current_mode": modes[0] if modes else "", "pending": None, "pending_kind": ""}
+
+def update(payload):
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": state["sid"], "update": payload}})
+
+def finish_prompt(option_id):
+    update({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "permission=" + option_id}})
+    update({"sessionUpdate": "usage_update", "used": 7000, "size": 200000})
+    send({"jsonrpc": "2.0", "id": state["pending"], "result": {
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 11, "outputTokens": 7, "totalTokens": 18},
+    }})
+    state["pending"] = None
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method is None:
+        log({"event": "response", "id": mid, "result": msg.get("result")})
+        if state.get("pending_kind") == "permission" and mid == 9001 and state.get("pending"):
+            result = msg.get("result") or {}
+            outcome = result.get("outcome") or {}
+            if outcome.get("outcome") == "selected":
+                finish_prompt(str(outcome.get("optionId") or ""))
+            else:
+                send({"jsonrpc": "2.0", "id": state["pending"], "result": {
+                    "stopReason": "cancelled"}})
+                state["pending"] = None
+            state["pending_kind"] = ""
+        continue
+    log({"event": "method", "method": method, "params": params})
+    if method == "initialize":
+        auth = [{"id": "claude-login", "name": "Claude login", "type": "terminal"}]
+        caps = {
+            "mcpCapabilities": {"http": True},
+            "sessionCapabilities": {"resume": {}},
+        }
+        if MODE != "auth":
+            auth = []
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": 1,
+            "authMethods": auth,
+            "agentCapabilities": caps,
+            "agentInfo": {"name": "fake-native", "version": "0.1"},
+        }})
+    elif method == "session/new":
+        state["sid"] = "sess-native-" + MODE
+        result = {"sessionId": state["sid"], "configOptions": configs}
+        if modes:
+            result["modes"] = {
+                "availableModes": [{"id": m, "name": m} for m in modes],
+                "currentModeId": state["current_mode"],
+            }
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
+    elif method in ("session/resume", "session/load"):
+        state["sid"] = params.get("sessionId") or "sess-resumed"
+        result = {"sessionId": state["sid"], "configOptions": configs}
+        if modes:
+            result["modes"] = {
+                "availableModes": [{"id": m, "name": m} for m in modes],
+                "currentModeId": state["current_mode"],
+            }
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
+    elif method == "session/set_mode":
+        target = str(params.get("modeId") or "")
+        if target not in modes:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602,
+                  "message": "bad mode " + target}})
+        else:
+            state["current_mode"] = target
+            send({"jsonrpc": "2.0", "id": mid, "result": {"modes": {
+                "availableModes": [{"id": m, "name": m} for m in modes],
+                "currentModeId": target}}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        value = params.get("value")
+        allowed = {o["value"] for c in configs if c["id"] == cid for o in c["options"]}
+        if value not in allowed:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602,
+                  "message": "bad config value"}})
+        else:
+            for c in configs:
+                if c["id"] == cid:
+                    c["currentValue"] = value
+            send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": configs}})
+    elif method == "session/prompt":
+        text = ""
+        for block in params.get("prompt") or []:
+            text += str(block.get("text") or "")
+        state["pending"] = mid
+        if text.startswith("slow"):
+            state["pending_kind"] = "slow"
+            update({"sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "working"}})
+        else:
+            state["pending_kind"] = "permission"
+            update({"sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "thinking"}})
+            update({"sessionUpdate": "tool_call", "toolCallId": "call-1",
+                    "title": "mcp__ashare-arena__quote_get", "kind": "other",
+                    "status": "pending", "rawInput": {"code": "600000"}})
+            opts = [
+                {"optionId": "opt-always", "kind": "allow_always", "name": "Always"},
+                {"optionId": "opt-once", "kind": "allow-once", "name": "Once"},
+                {"optionId": "opt-deny", "kind": "reject_once", "name": "Deny"},
+            ]
+            if text.startswith("noallow"):
+                opts = [{"optionId": "opt-deny", "kind": "reject_once", "name": "Deny"}]
+            send({"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission",
+                  "params": {"sessionId": state["sid"],
+                             "toolCall": {"toolCallId": "call-1",
+                                          "title": "mcp__ashare-arena__quote_get",
+                                          "kind": "other"},
+                             "options": opts}})
+    elif method == "session/cancel":
+        if state.get("pending"):
+            update({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "cancelled-marker"}})
+            send({"jsonrpc": "2.0", "id": state["pending"],
+                  "result": {"stopReason": "cancelled"}})
+            state["pending"] = None
+            state["pending_kind"] = ""
+
+log({"event": "eof"})
+"""
+
+
+def _write_adapter(tmp_path: Path, mode: str, cli: str = "claude") -> tuple[str, ...]:
+    script = tmp_path / "fake_native_acp.py"
+    script.write_text(_FAKE_NATIVE, encoding="utf-8")
+    log = tmp_path / f"events-{mode}.jsonl"
+    return (sys.executable, str(script), str(log), mode, cli)
+
+
+def _events(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _log_path(command: tuple[str, ...]) -> Path:
+    return Path(command[2])
+
+
+async def _collect(bucket: list, value) -> None:
+    bucket.append(value)
+
+
+@pytest.fixture(autouse=True)
+async def _clean_runtime():
+    yield
+    await close_native_acp_runtimes()
+    assert native_runtime_count() == 0
+
+
+async def test_native_runtime_reuses_single_process_and_session_across_turns(
+    tmp_path: Path,
+) -> None:
+    command = _write_adapter(tmp_path, "claude_full")
+    texts: list[str] = []
+    thinking: list[str] = []
+    tools: list[dict[str, Any]] = []
+    usage_events: list[dict[str, Any]] = []
+    usages: list[TokenUsage] = []
+
+    seen_sessions: list[str] = []
+
+    async def on_system_prompt(state) -> None:
+        seen_sessions.append(state.context_session_id)
+
+    first = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="first turn",
+        cwd=tmp_path,
+        mcp_servers=arena_mcp_servers("http://127.0.0.1:8700", api_key="k", session_id="t1"),
+        timeout=20,
+        on_text=lambda t: _collect(texts, t),
+        on_thinking=lambda t: _collect(thinking, t),
+        on_tool_call=lambda p: _collect(tools, p),
+        on_usage_event=lambda p: _collect(usage_events, p),
+        on_usage=lambda u: _collect(usages, u),
+        on_system_prompt=on_system_prompt,
+    )
+    assert first.ok, first.stderr
+    assert first.session_id == "sess-native-claude_full"
+    assert first.prompt_started is True
+    assert first.permission_mode_requested == "bypassPermissions"
+    assert first.permission_mode == "bypassPermissions"
+    assert first.permission_mode_status == "in_effect"
+    # 默认 full 必须调用 session/set_mode(bypassPermissions) 并核对 currentModeId
+    evs = _events(_log_path(command))
+    set_modes = [e for e in evs if e["event"] == "method" and e["method"] == "session/set_mode"]
+    assert set_modes and set_modes[0]["params"]["modeId"] == "bypassPermissions"
+    assert thinking == ["thinking"]
+    assert tools and tools[0]["name"] == "mcp__ashare-arena__quote_get"
+    assert "permission=opt-always" in "".join(texts), texts
+    assert first.token_usage.measured is True
+    assert first.token_usage.total == 18
+    # context usage_update 完整 used/size 透传给 on_usage_event 与 TokenUsage
+    assert usage_events and usage_events[-1]["context_used"] == 7000
+    assert usage_events[-1]["context_size"] == 200000
+    assert usage_events[-1]["context_source"] == "acp_usage_update"
+    assert first.token_usage.context_used == 7000
+    assert first.token_usage.context_size == 200000
+    assert usages and usages[-1].context_used == 7000
+
+    # 第二轮同一 Agent 环境：必须复用同一个常驻进程与同一个 session
+    second = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="second turn",
+        cwd=tmp_path,
+        resume_session_id=first.session_id,
+        resume_prompt="second resumed",
+        mcp_servers=arena_mcp_servers("http://127.0.0.1:8700", api_key="k", session_id="t2"),
+        timeout=20,
+        on_text=lambda t: _collect(texts, t),
+    )
+    assert second.ok, second.stderr
+    assert second.session_reused is True
+    assert second.session_id == first.session_id
+    evs = _events(_log_path(command))
+    spawns = [e for e in evs if e["event"] == "spawn"]
+    assert len(spawns) == 1
+    news = [e for e in evs if e["event"] == "method" and e["method"] == "session/new"]
+    assert len(news) == 1
+    assert native_runtime_count() == 1
+    assert seen_sessions[0] == first.session_id
+
+    await close_native_acp_runtimes()
+    assert native_runtime_count() == 0
+    evs = _events(_log_path(command))
+    assert any(e["event"] == "eof" for e in evs)
+
+
+async def test_native_runtime_default_full_downgrades_to_partial_when_not_advertised(
+    tmp_path: Path,
+) -> None:
+    command = _write_adapter(tmp_path, "codex_partial", cli="codex")
+    result = await run_native_acp_streaming(
+        cli="codex",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=20,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode_requested == "agent-full-access"
+    assert result.permission_mode == "agent"
+    assert result.permission_mode_status == "partial"
+    assert "未被 adapter 广告" in result.permission_mode_detail
+    evs = _events(_log_path(command))
+    set_modes = [e for e in evs if e["event"] == "method" and e["method"] == "session/set_mode"]
+    assert [e["params"]["modeId"] for e in set_modes] == ["agent"]
+
+
+async def test_native_runtime_dsh_no_modes_is_partial_and_context_reported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    command = _write_adapter(tmp_path, "dsh", cli="dsh")
+    usages: list[dict[str, Any]] = []
+    texts: list[str] = []
+    with caplog.at_level("INFO"):
+        result = await run_native_acp_streaming(
+            cli="dsh",
+            command=command,
+            prompt="hi",
+            cwd=tmp_path,
+            timeout=20,
+            on_text=lambda t: _collect(texts, t),
+            on_usage_event=lambda p: _collect(usages, p),
+        )
+    assert result.ok, result.stderr
+    assert "permission=opt-always" in "".join(texts)
+    assert "policy=dsh_explicit_allow" in caplog.text
+    assert result.permission_mode_requested == ""
+    assert result.permission_mode_status == "partial"
+    assert "request_permission" in result.permission_mode_detail
+    assert result.available_permission_modes == []
+    assert result.token_usage.context_used == 7000
+    assert result.token_usage.context_size == 200000
+    assert usages[-1]["context_source"] == "acp_usage_update"
+    evs = _events(_log_path(command))
+    assert not any(e["event"] == "method" and e["method"] == "session/set_mode" for e in evs)
+
+
+async def test_native_runtime_dsh_resume_and_config_options(tmp_path: Path) -> None:
+    command = _write_adapter(tmp_path, "dsh", cli="dsh")
+    result = await run_native_acp_streaming(
+        cli="dsh",
+        command=command,
+        prompt="again",
+        cwd=tmp_path,
+        resume_session_id="previous-session",
+        resume_prompt="resumed prompt",
+        timeout=20,
+        config_values={"model": "m2", "reasoning_effort": "high"},
+    )
+    assert result.ok, result.stderr
+    assert result.session_reused is True
+    assert result.session_id == "previous-session"
+    by_id = {item["id"]: item for item in result.config_options}
+    assert by_id["model"]["currentValue"] == "m2"
+    assert by_id["reasoning_effort"]["currentValue"] == "high"
+    evs = _events(_log_path(command))
+    methods = [e["method"] for e in evs if e["event"] == "method"]
+    assert "session/resume" in methods
+    assert methods.count("session/set_config_option") == 2
+
+
+async def test_native_runtime_explicit_unadvertised_mode_fails_closed(
+    tmp_path: Path,
+) -> None:
+    command = _write_adapter(tmp_path, "codex_partial", cli="codex")
+    result: RunResult = await run_native_acp_streaming(
+        cli="codex",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="agent-full-access",
+        permission_mode_default=False,
+    )
+    assert not result.ok
+    assert "不在 adapter 广告的 availableModes" in result.stderr
+    assert result.prompt_started is False
+    assert result.permission_mode_status == ""
+
+
+async def test_native_runtime_auth_required_fails_closed_without_cli_fallback(
+    tmp_path: Path,
+) -> None:
+    command = _write_adapter(tmp_path, "auth", cli="claude")
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+    )
+    assert not result.ok
+    assert result.error_code == "auth"
+    assert result.prompt_started is False
+    assert result.session_id == ""
+    assert "不读取 CLI 凭据" in result.stderr
+    evs = _events(_log_path(command))
+    methods = [e["method"] for e in evs if e["event"] == "method"]
+    assert methods == ["initialize"]
+
+
+async def test_native_runtime_cancel_streams_and_connection_stays_reusable(
+    tmp_path: Path,
+) -> None:
+    command = _write_adapter(tmp_path, "claude_full")
+    cancelled = False
+
+    async def cancel_check() -> bool:
+        nonlocal cancelled
+        if cancelled:
+            return True
+        await asyncio.sleep(0.5)
+        cancelled = True
+        return True
+
+    texts: list[str] = []
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="slow turn",
+        cwd=tmp_path,
+        timeout=15,
+        cancel_check=cancel_check,
+        on_text=lambda t: _collect(texts, t),
+    )
+    assert result.cancelled is True
+    assert result.stop_reason == "cancelled"
+    assert result.timed_out is False
+    assert "cancelled-marker" in "".join(texts)
+    evs = _events(_log_path(command))
+    assert any(e["event"] == "method" and e["method"] == "session/cancel" for e in evs)
+    # 优雅取消后常驻连接仍可复用，无需重启进程
+    followup = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="after cancel",
+        cwd=tmp_path,
+        timeout=20,
+    )
+    assert followup.ok, followup.stderr
+    spawns = [e for e in _events(_log_path(command)) if e["event"] == "spawn"]
+    assert len(spawns) == 1
+
+
+async def test_native_runtime_permission_no_allow_option_cancels(
+    tmp_path: Path,
+) -> None:
+    """没有明确 allow 选项时（如只有 reject）权限结果 cancelled，不发明授权。"""
+    command = _write_adapter(tmp_path, "claude_full")
+    log = _log_path(command)
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="noallow turn",
+        cwd=tmp_path,
+        timeout=20,
+    )
+    assert result.stop_reason == "cancelled"
+    evs = _events(log)
+    responses = [e for e in evs if e["event"] == "response" and e["id"] == 9001]
+    assert responses
+    assert responses[0]["result"]["outcome"] == {"outcome": "cancelled"}
+
+
+async def test_native_runtime_restricted_mode_only_selects_allow_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Claude default 等受限模式即使广告 allow_always 也只选 allow_once，并审计 policy。"""
+    command = _write_adapter(tmp_path, "claude_full")
+    log = _log_path(command)
+    texts: list[str] = []
+    with caplog.at_level("INFO"):
+        result = await run_native_acp_streaming(
+            cli="claude",
+            command=command,
+            prompt="restricted turn",
+            cwd=tmp_path,
+            timeout=20,
+            permission_mode="default",
+            permission_mode_default=False,
+            on_text=lambda t: _collect(texts, t),
+        )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "default"
+    assert result.permission_mode_status == "in_effect"
+    assert "permission=opt-once" in "".join(texts)
+    assert "permission=opt-always" not in "".join(texts)
+    evs = _events(log)
+    set_modes = [e for e in evs if e["event"] == "method" and e["method"] == "session/set_mode"]
+    assert [e["params"]["modeId"] for e in set_modes] == ["default"]
+    responses = [e for e in evs if e["event"] == "response" and e["id"] == 9001]
+    assert responses[0]["result"]["outcome"] == {
+        "outcome": "selected",
+        "optionId": "opt-once",
+    }
+    assert "mode=default policy=mode_restricted tool=" in caplog.text
+    assert "outcome=selected option=opt-once" in caplog.text
+
+
+def test_runtime_key_ignores_per_wake_session_and_access_but_isolates_identity(
+    tmp_path: Path,
+) -> None:
+    from app.agent.listener.acp.native_runtime import _runtime_key
+
+    base_env = {
+        "ARENA_BASE_URL": "http://127.0.0.1:8700",
+        "ARENA_API_KEY": "k-1",
+        "ARENA_AGENT_ID": "agent-1",
+        "ARENA_SESSION": "wake:1",
+        "ARENA_ACCESS": "full",
+        "HOME": str(tmp_path / "home"),
+        "USERPROFILE": str(tmp_path / "home"),
+        "PATH": "/usr/bin",
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "claude-config"),
+    }
+    argv = (sys.executable, "fake.py")
+    cwd = tmp_path / "agent"
+    first = _runtime_key(cli="claude", argv=argv, cwd=cwd, env=base_env)
+    assert first == _runtime_key(
+        cli="claude",
+        argv=argv,
+        cwd=cwd,
+        env={**base_env, "ARENA_SESSION": "wake:2", "ARENA_ACCESS": "held"},
+    )
+    # 真实 profile/auth/config identity 改变必须隔离出不同 key。
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=cwd, env={**base_env, "ARENA_AGENT_ID": "agent-2"}
+    )
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=cwd, env={**base_env, "ARENA_API_KEY": "k-2"}
+    )
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=cwd, env={**base_env, "ARENA_BASE_URL": "https://x"}
+    )
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=cwd, env={**base_env, "CLAUDE_CONFIG_DIR": str(tmp_path / "other")}
+    )
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=cwd, env={**base_env, "HOME": str(tmp_path / "home2")}
+    )
+    assert first != _runtime_key(cli="codex", argv=argv, cwd=cwd, env=base_env)
+    assert first != _runtime_key(
+        cli="claude", argv=(sys.executable, "other.py"), cwd=cwd, env=base_env
+    )
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=tmp_path / "agent2", env=base_env
+    )
+
+
+async def test_native_runtime_reuses_process_across_wake_sessions_and_prunes_idle(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from app.agent.listener.acp.native_runtime import (
+        _RUNTIMES,
+        NATIVE_IDLE_TTL_SECONDS,
+        _prune_runtimes,
+    )
+    command = _write_adapter(tmp_path, "claude_full")
+    log = _log_path(command)
+    base_env = {
+        "ARENA_BASE_URL": "http://127.0.0.1:8700",
+        "ARENA_API_KEY": "k-1",
+        "ARENA_AGENT_ID": "agent-1",
+        "HOME": str(tmp_path / "home"),
+        "USERPROFILE": str(tmp_path / "home"),
+        "PATH": "/usr/bin",
+    }
+    first = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="wake one",
+        cwd=tmp_path,
+        timeout=20,
+        env={**base_env, "ARENA_SESSION": "wake:1", "ARENA_ACCESS": "full"},
+    )
+    second = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="wake two",
+        cwd=tmp_path,
+        timeout=20,
+        env={**base_env, "ARENA_SESSION": "wake:2", "ARENA_ACCESS": "held"},
+    )
+    assert first.ok, first.stderr
+    assert second.ok, second.stderr
+    spawns = [e for e in _events(log) if e["event"] == "spawn"]
+    assert len(spawns) == 1
+    assert native_runtime_count() == 1
+    # 不同 Agent 身份必须另起一个常驻进程，不能复用 agent-1 的认证进程。
+    other = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="agent two",
+        cwd=tmp_path,
+        timeout=20,
+        env={**base_env, "ARENA_AGENT_ID": "agent-2", "ARENA_SESSION": "wake:3"},
+    )
+    assert other.ok, other.stderr
+    assert len([e for e in _events(log) if e["event"] == "spawn"]) == 2
+    assert native_runtime_count() == 2
+    # 空闲 TTL 过期后 prune 关闭进程并清理登记。
+    stale_connections = list(_RUNTIMES.values())
+    for connection in stale_connections:
+        connection.last_used = time.monotonic() - NATIVE_IDLE_TTL_SECONDS - 1.0
+    _prune_runtimes(time.monotonic())
+    assert native_runtime_count() == 0
+    assert not _RUNTIMES
+    for _ in range(160):
+        if all(
+            connection.dead
+            and (connection.process is None or connection.process.returncode is not None)
+            for connection in stale_connections
+        ):
+            break
+        await asyncio.sleep(0.05)
+    assert all(
+        connection.dead
+        and (connection.process is None or connection.process.returncode is not None)
+        for connection in stale_connections
+    )
+    assert any(e["event"] == "eof" for e in _events(log))
+
+
+async def test_selected_native_transport_runs_native_runtime_and_ignores_legacy_runner(
+    tmp_path: Path,
+) -> None:
+    """select_transport(native) 即使收到 legacy acp_runner，也必须走常驻 native runtime。"""
+    from app.agent.listener.runner import PRESETS
+    from app.agent.listener.transport import AcpTransport, TurnRequest, select_transport
+
+    command = _write_adapter(tmp_path, "claude_full")
+    log = _log_path(command)
+    legacy_calls: list[dict[str, Any]] = []
+
+    async def legacy_runner(**kwargs: Any) -> RunResult:
+        legacy_calls.append(kwargs)
+        raise AssertionError("native profile 不得调用 legacy acp runner")
+
+    detect = lambda *args, **kwargs: {
+        "available": True,
+        "path": str(command[1]),
+        "reason": "",
+        "source": "PATH",
+    }
+    selected = select_transport(
+        "claude",
+        PRESETS["claude"],
+        configured="native",
+        acp_runner=legacy_runner,
+        detect=detect,
+    )
+    assert isinstance(selected.transport, AcpTransport)
+    assert selected.transport.profile.is_native
+    assert getattr(selected.transport._runner, "__name__", "") == "run_native_acp_streaming"
+
+    # 直接构造同样不能由 runner 参数覆盖 native profile。
+    direct = AcpTransport(
+        cli="claude", command=command, runner=legacy_runner, profile=selected.transport.profile
+    )
+    assert getattr(direct._runner, "__name__", "") == "run_native_acp_streaming"
+
+    # 真实 dispatch：经选中 transport.run() 跑两轮不同 wake session，只起一个 fake adapter。
+    selected.transport._command = command
+    events: list[Any] = []
+
+    async def sink(event: Any) -> None:
+        events.append(event)
+
+    async def no_cancel() -> bool:
+        return False
+
+    base_env = {
+        "ARENA_BASE_URL": "http://127.0.0.1:8700",
+        "ARENA_API_KEY": "k-1",
+        "ARENA_AGENT_ID": "agent-native",
+        "HOME": str(tmp_path / "home"),
+        "USERPROFILE": str(tmp_path / "home"),
+        "PATH": "/usr/bin",
+    }
+    first = await selected.transport.run(
+        TurnRequest(
+            prompt="hello native",
+            full_prompt="hello native",
+            cwd=tmp_path,
+            env={**base_env, "ARENA_SESSION": "wake:1", "ARENA_ACCESS": "full"},
+            timeout=20,
+            session_id="wake:1",
+        ),
+        sink,
+        cancel_check=no_cancel,
+    )
+    second = await selected.transport.run(
+        TurnRequest(
+            prompt="hello again",
+            full_prompt="hello again",
+            cwd=tmp_path,
+            env={**base_env, "ARENA_SESSION": "wake:2", "ARENA_ACCESS": "held"},
+            timeout=20,
+            session_id="wake:2",
+        ),
+        sink,
+        cancel_check=no_cancel,
+    )
+    assert first.ok, first.stderr
+    assert second.ok, second.stderr
+    assert not legacy_calls
+    assert native_runtime_count() == 1
+    assert len([e for e in _events(log) if e["event"] == "spawn"]) == 1
+    assert any(e.kind == "text" and "permission=opt-always" in e.payload.get("text", "") for e in events)
+    await close_native_acp_runtimes()
+    assert native_runtime_count() == 0

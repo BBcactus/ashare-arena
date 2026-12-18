@@ -255,6 +255,11 @@ class RunRecord:
     #: 心跳自报的进行中累计 token（进度展示；收尾后以 token_* 为准，不参与预算）
     token_live: int = 0
     usage_source: str = ""
+    #: ACP 实报的上下文窗口（used/size）与来源/观测时间；None = 未提供
+    context_used: int | None = None
+    context_size: int | None = None
+    context_source: str | None = None
+    context_updated_at: datetime | None = None
     #: 群聊轮次的房间号（从 `human.directive` 载荷带下来，单 room 日限额靠它汇总）
     room_id: int | None = None
     #: 认领时对应的事件 id；承诺履约靠它把 run 钉到「这一次」触发，旧行为 None。

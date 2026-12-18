@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Link2, Pause, Play, ShieldAlert, Trash2, Unlink } from "lucide-react";
 
 import { AgentConnectCard } from "@/components/agents/agent-connect-card";
+import { AgentPermissionMode } from "@/components/agents/agent-permission-mode";
 import { AgentWakeBudget } from "@/components/agents/agent-wake-budget";
 import { AgentWebAccess } from "@/components/agents/agent-web-access";
 import { Badge } from "@/components/ui/badge";
@@ -87,6 +88,10 @@ export function AgentSettingsSheet({
               <AutoexecToggle agent={agent} />
               <AcpReuseToggle agent={agent} />
               <AgentWebAccess agentId={agent.agent_id} allowWeb={agent.allow_web} />
+              <AgentPermissionMode
+                agentId={agent.agent_id}
+                state={agent.permission_mode}
+              />
               <p className="text-xs text-muted-foreground">
                 仓位、止损和允许使用的打法，按股票账户分别配置。
               </p>

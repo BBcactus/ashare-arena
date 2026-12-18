@@ -42,12 +42,17 @@ from app.agent.application.workspace import (
 )
 from app.agent.domain.discipline import SCENE_SCREEN
 from app.agent.domain.models import AgendaStatus
+from app.agent.domain.permission_mode import permission_mode_state, validate_permission_mode
 from app.agent.domain.tool_capabilities import tool_item
 from app.agent.infrastructure.feed_repository import (
     SqlAgentActionRepository,
     SqlAgentEventRepository,
 )
 from app.agent.infrastructure.history_repository import SqlAgentHistoryRepository
+from app.agent.infrastructure.permission_mode import (
+    get_permission_mode,
+    set_permission_mode,
+)
 from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
@@ -210,9 +215,10 @@ async def register(request: Request, body: RegisterBody):
     """
     owner_channel = owner_key_matches(request)
     if not owner_channel:
-        ip = rate_limit_client_ip(
-            request, trust_proxy_headers=trusts_forwarded_headers(request)
-        ) or "unknown"
+        ip = (
+            rate_limit_client_ip(request, trust_proxy_headers=trusts_forwarded_headers(request))
+            or "unknown"
+        )
         ip_token = opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
         async with session_scope() as session:
             outcome = await _auth_throttle(session).consume(
@@ -431,15 +437,15 @@ async def get_my_agent(user: UserDep, agent_id: UUID):
         # 归属校验在 SQL 里：不是自己的 id 直接 404，不泄露存在性
         agent = await GetMyAgent(repo).execute(user.user.id, agent_id, include_deleted=True)
         presence = await presence_map(repo, [agent.id])
-        summary = await GetAgentHistorySummary(
-            SqlAgentHistoryRepository(session)
-        ).execute(agent.id)
+        summary = await GetAgentHistorySummary(SqlAgentHistoryRepository(session)).execute(agent.id)
         # 出网开关（片 D）：每个 agent 一行配置（scope=agent id），缺行=开。
         # 写入口是下面的 `PUT /my/agents/{id}/web-access`。
         allow_web = await is_web_allowed(session, agent.id)
+        permission_mode = await get_permission_mode(session, agent.id)
     payload = agent_payload(agent)
     payload.update(presence.get(agent.id, {"online": False, "last_seen_at": None}))
     payload["allow_web"] = allow_web
+    payload["permission_mode"] = permission_mode_state(agent.engine, permission_mode)
     payload["history_summary"] = {
         "total": summary.total,
         "latest_at": to_beijing_iso(summary.latest_at) if summary.latest_at is not None else None,
@@ -769,11 +775,13 @@ class OwnerDisciplineCreateBody(BaseModel):
 class OwnerDisciplinePatchBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal[
-        "review_suggestion", "core_reminder", "check_habit", "active_constraint"
-    ] | None = None
+    kind: (
+        Literal["review_suggestion", "core_reminder", "check_habit", "active_constraint"] | None
+    ) = None
     title: str | None = Field(None, min_length=1, max_length=2000)
-    scenes: list[Literal["screen", "buy", "review"]] | None = Field(None, min_length=1, max_length=3)
+    scenes: list[Literal["screen", "buy", "review"]] | None = Field(
+        None, min_length=1, max_length=3
+    )
     reason: str | None = Field(None, max_length=2000)
     counterexample: str | None = Field(None, max_length=2000)
     evidence: list[str] | None = Field(None, max_length=20)
@@ -1523,10 +1531,48 @@ class SetMyAgentWebAccessBody(BaseModel):
     allow_web: StrictBool
 
 
-@router.put("/my/agents/{agent_id}/web-access")
-async def set_my_agent_web_access(
-    user: UserDep, agent_id: UUID, body: SetMyAgentWebAccessBody
+class SetMyAgentPermissionModeBody(BaseModel):
+    """逐 agent ACP 权限档位（provider 原生 mode id）；`mode=null` 清除回 adapter 默认。"""
+
+    mode: str | None = Field(default=None, max_length=64)
+
+
+@router.put("/my/agents/{agent_id}/permission-mode")
+async def set_my_agent_permission_mode(
+    user: UserDep, agent_id: UUID, body: SetMyAgentPermissionModeBody
 ):
+    """写 provider-aware 权限档位；不支持的 provider（如 DSH）明确 422，不虚构档位。
+
+    只落请求值，由 listener 在建立 ACP 会话时按 adapter `availableModes` 校验并
+    `session/set_mode`；不写 prompt，不影响服务端交易硬闸。
+    """
+    async with session_scope() as session:
+        agent = await _owned_agent(session, user, agent_id, include_deleted=False)
+        try:
+            mode = validate_permission_mode(agent.engine, body.mode)
+        except ValueError as exc:
+            raise InvalidArgument(str(exc), code="agent.permission_mode.unsupported") from exc
+        before = await get_permission_mode(session, agent.id)
+        await set_permission_mode(session, agent.id, mode, updated_by=f"owner:{user.username}")
+        state = permission_mode_state(agent.engine, mode)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
+                action="my.agent.permission_mode",
+                subject_type="agent",
+                subject_id=str(agent.id),
+                result="success",
+                detail={"before": before, "after": mode, "provider": agent.engine},
+            ),
+        )
+        await session.commit()
+    return api_ok({"agent_id": str(agent.id), "permission_mode": state})
+
+
+@router.put("/my/agents/{agent_id}/web-access")
+async def set_my_agent_web_access(user: UserDep, agent_id: UUID, body: SetMyAgentWebAccessBody):
     """逐 agent 开/关出网（WebSearch / WebFetch / codex web_search）。
 
     owner 拍板的下放：每个 agent 自己一行配置（`config` 表 scope=agent id），默认开；
@@ -1799,12 +1845,8 @@ async def my_pairing_code(
     raw_engine = body.engine if body is not None else None
     if meta.engine is not None:
         # 客户端清单里的 qwen/opencode 不在 AgentEngine 枚举里，配对码不绑定引擎。
-        raw_engine = (
-            meta.engine if meta.engine in {e.value for e in AgentEngine} else None
-        )
-    if raw_engine is not None and raw_engine.strip().lower() not in {
-        e.value for e in AgentEngine
-    }:
+        raw_engine = meta.engine if meta.engine in {e.value for e in AgentEngine} else None
+    if raw_engine is not None and raw_engine.strip().lower() not in {e.value for e in AgentEngine}:
         raise InvalidArgument(
             "engine 只能是 claude / codex / dsh / workbuddy / other",
             detail={"engine": raw_engine},

@@ -1,6 +1,8 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.application.agent_gates import is_local_tools_allowed, is_web_allowed
+from app.agent.domain.permission_mode import permission_mode_state
+from app.agent.infrastructure.permission_mode import get_permission_mode
 from app.core.auth_config import dev_anonymous_fallback_enabled
 from app.core.config import settings
 from app.identity.application.presence import presence_map
@@ -51,6 +53,10 @@ async def prompt_identity(session: AsyncSession, identity: AgentIdentity) -> dic
     # 出网开关（片 D）：每个 agent 自己的配置行（scope=agent id），缺行=开。listener
     # 每轮拉一次，owner 改完下一轮唤醒即生效；SSRF 目标级检查与出网审计不受它影响。
     allow_web = await is_web_allowed(session, agent.id)
+    # 逐 agent ACP 权限档位：显式覆盖或默认 full（provider 原生 mode id）；
+    # DSH 无 mode → 空值，不虚构。`source` 让 listener 区分默认可降级 vs 显式 fail-closed。
+    configured_permission_mode = await get_permission_mode(session, agent.id)
+    permission_mode = permission_mode_state(agent.engine, configured_permission_mode)
 
     # 取值优先级：账户规则 > agent.mandate > settings 默认；打法/禁买账户空时回退 role。
     if account is not None:
@@ -147,6 +153,8 @@ async def prompt_identity(session: AsyncSession, identity: AgentIdentity) -> dic
         # 片 D：这个 agent 的出网开关（WebSearch / WebFetch / codex web_search），
         # 缺配置行=开；关闭时本机读写/命令照常，只断出网。
         "allow_web": allow_web,
+        "permission_mode": str(permission_mode["value"] or ""),
+        "permission_mode_source": str(permission_mode["source"]),
         "budget": gate.budget if gate is not None else {},
         "run_profile": gate.run_profile if gate is not None else {},
         "output_contract": gate.output_contract if gate is not None else {},

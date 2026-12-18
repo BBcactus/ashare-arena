@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-17
+updated: 2026-12-18
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -167,7 +167,7 @@ owner 2026-11-26 拍板「直接全放行」，因此默认行为：
 
 | 路径 | 本地工具（read/edit/execute/search/fetch/delete/move） | 说明 |
 |---|---|---|
-| ACP（默认，探测到 adapter） | **全放行** | `permission_outcome()` 对 `session/request_permission` 选 `allow_once`；不再按工具 kind 拒绝 |
+| ACP / native（探测到 adapter） | **全放行** | `permission_outcome()` 对 `session/request_permission` 按本会话 provider + 实际生效模式决定 allow 宽度：只有真实 full 模式（Claude `bypassPermissions` / Codex `agent-full-access`）或 DSH 无模式逐请求策略才选最宽的明确 allow（`allow_always` → `allow_once` → `allow`，kind 归一化 `-`/`_`）；Claude `default`/`plan`/`acceptEdits`/`auto` 与 Codex 其余受限模式只选 `allow_once`/`allow`，绝不升级成持久 grant；provider/mode 不明 fail-closed（选明确 reject，无 reject 回 `cancelled`）。只在 adapter 真的提供了匹配 allow 选项时才选，只有 reject 时回 `cancelled`，不凭空发明授权；不再按工具 kind 拒绝。决定与 `mode`/`policy` 落 `ACP 权限决定` 日志 |
 | CLI 回退（claude） | **全放行** | human 轮不再拼 `--disallowedTools`；只有总闸关掉时才拼（`claude_trim_tools()`） |
 | codex | **full access** | codex 用自己 `~/.codex/config.toml` 的 `sandbox_mode = "danger-full-access"`；listener **不**加 `-s workspace-write` |
 | MCP 平台工具 | 始终放行 | 总闸只关本机能力，不影响平台自己的 87 个工具 |
@@ -205,6 +205,38 @@ owner 在 `/me/agents/<id>` 设置抽屉里逐 agent 开关；新 agent 默认 `
 - **拒绝时的文案**：`WEB_DISABLED_HINT`（“这个 agent 的联网已被 owner 关闭（agent.allow_web=false）…”）/ `MISSING_WEB_URL_REASON` / `WebFetch 目标被拒绝：…`，都作为 progress 事件推到对话页。
 - **风险**：CLI 回退路径只靠 `--disallowedTools` 让工具消失（没有运行时拦截）；WebFetch 的重定向是否被复查**未验证**，按「不复查」设计。
 
+### 6.3 权限档位：默认 full，但按真实 ACP 能力执行（2026-12-18）
+
+**本地 Agent 默认 full 权限**，配置行是 `config` 表 `(key='agent.permission_mode', scope=<agent id>)`；
+**缺行 = 跟随 provider 默认 full**，不是关闭。owner 可在 Agent 设置抽屉改写（`PUT
+/api/v1/my/agents/{id}/permission-mode`），管理端可查/改（`PUT /api/v1/admin/agents/{id}/permission-mode`），
+两边都写 `agent.permission_mode` 并审计 before/after（`my.agent.permission_mode` / `admin.agent.permission_mode`）。
+
+| provider | full 默认 option | 真实执行方式 | 可选档位（以 adapter 广告为准） |
+|---|---|---|---|
+| claude | `bypassPermissions` | ACP `session/set_mode` 写成并核对 `currentModeId` | `default` / `acceptEdits` / `plan` / `auto`（条件）/ `bypassPermissions`（条件） |
+| codex | `agent-full-access` | 同上 | `read-only` / `workspace-write` / `agent` / `agent-full-access` |
+| dsh | 无 mode（协议不提供） | 只能逐请求 `session/request_permission`：**仅当 options 明确含 allow 才自动选最宽 allow** | 不支持档位选择；标 `partial`，不伪造 full |
+
+- **只认显式事实**：adapter 广告 full mode 才 `session/set_mode` 并验证；默认 full 但未广告时回退到该
+  adapter 广告的最宽档位并标 `partial`；显式指定未广告档位直接 `AcpProtocolError`（不静默换档）。
+  DSH 无 mode，只有 `request_permission` 明确提供 allow（`allow_always` / `allow_once` / `allow`）时
+  才选最宽 allow；只有 reject 时回 `cancelled`，不算授权。
+- **逐请求 allow 宽度跟随实际模式**：真实 full 模式与 DSH 无模式逐请求策略可选 `allow_always`；
+  Claude `default` / `plan` / `acceptEdits` / `auto`、Codex `read-only` / `workspace-write` / `agent`
+  等受限模式**只能**选 `allow_once`（或更窄的 `allow`），即使 adapter 同时广告 `allow_always`
+  也不选；provider/mode 不明 fail-closed（选明确 reject，无 reject 回 `cancelled`）。
+  每次决定打 `ACP 权限决定` 日志，审计字段含 `mode`/`policy`（如 `mode_restricted` /
+  `mode_full` / `dsh_explicit_allow` / `fail_closed_*`）。
+- **不是提示词约束**：权限档位不写进 system prompt 当成执法；真正执法的是 adapter 的 mode / 协议层
+  permission request。legacy CLI 传输（显式 `cli`）不消费该字段，仍由 CLI 自己的配置决定。
+- **业务硬闸不随 full 放开**：服务端 `trading_disabled`、账户归属、mandate、自动执行/风控前置拦截
+  一条都不因本地 full 权限绕过。用户授权的是本机文件/命令/网络工具的自主执行。
+- **改档即重建会话**：`/agent/me` 回有效 `permission_mode` + `permission_mode_source`
+  （`default` / `agent` / `unsupported`，缺省 full），进入 `WakeContext` 与 `rebuild_fingerprint`；
+  改档后下一次唤醒/对话轮生效。
+- **DSH**：当前不广告 mode；用官方 `dsh --profile acp` 时只能做到「逐请求 allow 自动接受」这一 partial
+  语义，UI/Admin 如实显示 partial/不支持，不显示可切换档位。
 
 ## 7. 限流与隔离
 
@@ -294,6 +326,23 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 `~/.arena/listener/agent-<id>/pkg/0.4.0/app/agent/listener/daemon.py` 全文没有 `token_used`，收尾只发
 `session_id/outcome/summary` 三个字段；上报是 item 132（2026-11-24）才加进仓库的。
 所以「换引擎/改代码」不会让老包开始计量，必须 `install-listener.ps1 -Action update` 把包换成新版本。
+
+### 7.1.5 上下文窗口用量（ACP `usage_update`，2026-12-18）
+
+ACP/native 的 `usage_update` 若同时带 `used` 与 `size`，listener 把它作为**上下文占用量**上报
+（`TokenUsage.context_used/context_size/context_source/context_at`），与 token 分项用量分开；
+prompt 响应只带分项用量时，native runtime 会把本轮已测上下文合并进末尾 usage 事件，避免最后一条覆盖掉。
+服务端 `wake.done` 新增可选 `context_used/context_size/context_source/context_updated_at`，落
+`run_record.context_used/context_size/context_source/context_updated_at`（迁移 `20261303_run_context_usage`），
+Admin 的 Agent 运行账展示 used/size、来源与更新时间。
+
+- **未上报显示「未提供」**：只有完整 used+size 对才记；缺一项、adapter 不发或老 listener 不回时，
+  服务端/Admin 显示「未提供」，**不填 0**（0 是合法测量值，不能拿来冒充缺失）。模型分项 usage 的
+  `unmeasured` 语义保持不变。
+- `context_source` 目前为 `acp_usage_update`；时间取事件到达时间，由服务端统一写。
+- DSH 的 `usage_update` 依赖其 adapter 在事件带 usage 且取到 contextWindow+tokens meter 时才发；
+  没有该事件就按「未提供」展示，不能推断上下文占用。
+- `usage_update` 不替代 §7.1 的 token 账本：`used/size` 是上下文窗口状态，不参与扣费/预算计算。
 
 ## 8. 兜底与收尾
 
@@ -469,7 +518,7 @@ python -m app.agent.listener.installer uninstall --agent-id d51d9b8e-4a3b-4733-9
 | `--with-acp` | 硬要求 ACP：adapter 不可用就**不安装**（宁可失败也不假装 ACP 生效） |
 | `--no-acp` | 不探测 adapter，直接走 cli |
 | `--install-acp` | 先 `npm install --prefix <--acp-prefix> <adapter 包>`，失败只记录、继续装 |
-| `--acp-command <path>` | 指定 adapter 可执行文件，写进启动脚本的 `ARENA_ACP_CLAUDE` / `ARENA_ACP_CODEX` |
+| `--acp-command <path>` | 指定 adapter 可执行文件，写进启动脚本的 `ARENA_ACP_CLAUDE` / `ARENA_ACP_CODEX` / `ARENA_ACP_DSH` |
 | `--acp-prefix <dir>` | adapter 安装/探测目录，默认 `~/.arena-runs/acp/`；**从不写全局 node_modules** |
 
 `--json` 输出机器可读结果（`{ok,message,checks[],task_registered,started,reaped_processes,transport,transport_note}`），
@@ -629,13 +678,18 @@ agent**。旧版抢到唤醒后按老代码收尾（压根没有 usage 字段）
 
 ### 13.8 ACP adapter 与传输降级（接入方自己装）
 
-listener 把一轮活干完有两条路：**cli**（每轮拉一次引擎进程）和 **ACP**（按
-[Agent Client Protocol](https://agentclientprotocol.com) 起的常驻 adapter）。默认 `transport: auto`：
-探测到 adapter 走 ACP，没有就降级 cli，并在 turn 上标明原因。
+listener 把一轮活干完有三条路，**默认 `auto` 仍走 `cli`**（每轮拉一次引擎进程）或
+**per-turn `acp`**（每轮起一个 adapter 子进程，initialize 一次），以及**显式 gated 的 `native`**
+（按 Agent 常驻 ACP adapter 进程复用会话，不降级 CLI）。`native` 不会自动启用，必须显式配置
+`ARENA_AGENT_TRANSPORT=native`（或服务端指定 transport=native），且 fail-closed：adapter 缺失、
+认证失败、协议/配置错误直接报错，**禁止** fallback 调 `claude` / `codex` / `dsh` CLI。
+默认 `auto`：探测到 adapter 走 per-turn ACP，没有就降级 cli，并在 turn 上标明原因（DSH 的 `auto`
+保持原有显式 CLI 预设 `dsh -p`；DSH 的 ACP 只走显式的 `acp` 或 `native`，即官方 `dsh --profile acp`）。
 
 **为什么走 ACP**：协议标准化（JSON-RPC 双向，流式片段 / 工具调用 / 权限确认都是协议字段，
-不用解析终端文本）；codex 的 adapter 走 `codex app-server` 常驻，一次进程跑多轮，省冷启动；
-以后接别的引擎只换 adapter，平台侧传输代码不动。
+不用解析终端文本）；native 路径按 Agent 常驻一个 adapter 进程，复用同一会话，省掉每轮进程启动。
+注意 adapter 内部仍可能使用对应厂商 CLI/SDK 的官方登录态（见下方和 §13.8.3）；平台不读取、不复制
+CLI 私有凭据，也不把 CLI 当作 native 失败后的重试路径。
 
 **为什么不在平台侧打包**：adapter 体积几十到两百多 MB、版本要接入方跟着自己的 CLI 走、
 许可证也不是我们的；而且不装也能跑（cli）。
@@ -644,6 +698,7 @@ listener 把一轮活干完有两条路：**cli**（每轮拉一次引擎进程�
 |---|---|---|---|
 | claude | `@agentclientprotocol/claude-agent-acp@0.110.1` | `claude-agent-acp` | `ARENA_ACP_CLAUDE` |
 | codex | `@agentclientprotocol/codex-acp@2.11.0` | `codex-acp` | `ARENA_ACP_CODEX` |
+| dsh | DSH 官方 adapter（DSH 自带；证据版本 `dsh 0.3.0-rc.3`，ACP v1） | `dsh --profile acp` | `ARENA_ACP_DSH` |
 
 装法（二选一，前者全局、后者只装到 listener 会找的目录——安装器 `--install-acp` 用的就是后者）：
 
@@ -926,6 +981,45 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
 对 `acp:` 键返回空串（记录保留、重开还能接上），listener 下一轮 `session/new`；
 `ARENA_ACP_REUSE` 仍是本机覆盖，两者关系见 13.8.1 的优先级。
 
+#### 13.8.3 Native ACP runtime（gated，默认关闭）
+
+`transport=native` 是**显式 gated** 的新路径（`ARENA_AGENT_TRANSPORT=native` 或服务端指定），默认
+`auto` 不受影响、不自动打开、也不替 owner 改环境。实现在
+`backend/app/agent/listener/acp/native_runtime.py`：
+
+- **每 Agent 常驻 adapter 进程**：按 `cli + argv + cwd + 稳定身份环境指纹` 建连接缓存
+  （上限 64，空闲 TTL 1800s；daemon 退出时 `close_native_acp_runtimes()` 清理）。指纹只哈希
+  环境变量值（绝不读凭据文件），保留 `ARENA_BASE_URL` / `ARENA_API_KEY` / `ARENA_AGENT_ID` 等
+  稳定认证身份与 `HOME` / `USERPROFILE` / `PATH` / profile 配置目录变量，**排除**每唤醒/每轮
+  变化的 `ARENA_SESSION`、`ARENA_ACCESS`、`ARENA_WAKE_ID` / `ARENA_EVENT_ID` / `ARENA_TURN_ID` /
+  `ARENA_REQUEST_ID` / `ARENA_TRACE_ID`，同一 Agent 不同 wake session 复用同一常驻进程而不同
+  Agent/provider/config/cwd 隔离。`AcpTransport` 以 profile 为准：`native` 永远绑定
+  `run_native_acp_streaming`，调用方传入的 legacy `acp_runner` 只用于 `acp` profile、不能覆盖
+  native dispatch。同一进程内多轮复用同一 ACP session；`resume_session_id` 与当前会话一致时
+  不再 `session/load`/`new`，否则按 adapter 能力 `session/load` 或 v1 `session/resume`
+  （`sessionCapabilities.resume`），`loadSession`/resume 不可用再 `session/new`。单连接内多轮
+  串行（turn lock）。
+- **Fail-closed、不降级 CLI**：`initialize` 返回非空 `authMethods` 时直接报 `auth` 错误并停止
+  （不读取/不复制 CLI 私钥；需要产品受控配置完成认证）；`create_subprocess` 失败、协议错误、
+  显式 mode 不支持、配置值非法都直接失败。**绝不**在失败后调 `claude`/`codex`/`dsh` CLI 重试；
+  legacy CLI 只能是用户显式选的独立 `cli` 模式。
+- **协议面**：ACP v1 `initialize` → `session/new|load|resume`（带 `cwd`、`mcpServers`、能力允许时的
+  systemPrompt）→ `session/prompt` → 流式 `session/update`（text/thinking/tool_call/tool_result/
+  usage/context）→ `session/cancel`（宽限 5s 后杀进程树）→ 超时/软超时；configOptions 只接受
+  adapter 广告且白名单 `model`/`reasoning_effort` 的值，经 `session/set_config_option` 写入。
+  权限请求走 `session/request_permission` 同一套本地工具/联网/SSRF 策略。
+- **资源预算**：进程启动/握手/恢复有超时，turn 超时与软超时沿用现有档位；token 限额沿用
+  `RunResult` / usage 事件；上下文窗口只上报 `usage_update` 的 measured 对，不伪造 0。
+  adapter 内部如何认证/是否仍依赖厂商 CLI 是 adapter 自己的事实（官方 claude/codex adapter 内部
+  依赖厂商 SDK/CLI 登录态）；平台侧不读取 CLI 私有凭据，也不把缺少认证伪装成 CLI fallback。
+- **测试**：`backend/tests/test_acp_native_runtime.py` 用隔离的假 stdio ACP adapter（Python 脚本写
+  JSONL 日志）验证：同进程跨轮复用、session/load/resume/new、默认 full `set_mode`、无 full 时降级
+  partial、DSH 无 mode partial、configOptions、受限模式只选 `allow_once`/full 与 DSH 可选
+  `allow_always`/provider 或 mode 不明 fail-closed、无 allow 回 cancelled、同 Agent 不同 wake session
+  复用 runtime key/不同 Agent 或 config 隔离/空闲 TTL prune 清理、`select_transport(native)` 经真实
+  `AcpTransport.run()` 走常驻 native runtime 且不被 legacy runner 覆盖、上下文 usage_update 透传、
+  取消后可复用、authMethods fail-closed、无 CLI fallback。
+
 ### 13.9 正文里混进 CLI 自带公告（`listener/banner.py`）
 
 Claude Code 会在 assistant 文本流里插入一段「auto mode 计费变更」公告（`> **Warning:** We're
@@ -1155,11 +1249,12 @@ pattern 杀 python，并在 TERM 后**有界等待旧 python 真正退出**（�
 增量评审 F-B：旧实现只 `sleep 1`，安装器被旧实例的 TTL 在线状态骗过，8 秒后机器上没有任何
 listener）。
 
-运行的传输**不由脚本决定**：分发包里不带 ACP adapter，装了 adapter 且 listener 探测到就走 ACP，
+运行的传输**不由脚本决定**：分发包里不带 ACP adapter，装了 adapter 且 listener 探测到就走 per-turn ACP，
 没装/起不来就走 cli，两者都能正常接入（细节与装法见 §13.8；接入文档 `install.md` 第 4.1 节有面向
 agent 的操作步骤）。要强制某一边，在 `install.json` 或 `run.cmd`/`run.sh` 的环境里设
-`ARENA_AGENT_TRANSPORT=acp|cli` 后再重启 listener（`-Action update` 会重写 `run.cmd`/`run.sh`，
+`ARENA_AGENT_TRANSPORT=cli|acp|native` 后再重启 listener（`-Action update` 会重写 `run.cmd`/`run.sh`，
 所以改那里会被覆盖：用系统环境变量，或改完再 update 一次确认脚本里没有残留旧值）。
+`native` 是 gated 路径：显式要求后才启用，且 adapter 缺失/认证失败/协议错误 fail-closed，绝不重试 CLI。
 
 运维命令（脚本自带 `-Action` / `--action`；首次安装不带 action。`-AgentId` / `--agent-id` 建议每次都给）：
 
@@ -1644,7 +1739,7 @@ and self._offline` 先短路），正常延迟不受影响。
 | 实现 | 位置 | 说明 |
 |---|---|---|
 | `CliTransport` | `transport.py` | 包 `runner.run_cli_streaming`；`profile.text_kind="delta"`、递增 id（老前端/老服务端零变化），纯空白行不落正文 |
-| `AcpTransport` | `transport.py` | 包 `acp.transport.run_acp_streaming`；`profile.text_kind="text"`、原生 id；把 ACP 回调原样映射到边界事件 |
+| `AcpTransport` | `transport.py` | `profile=acp` 时调 `acp.transport.run_acp_streaming`（每轮子进程）；显式 `profile=native` 时调 `acp.native_runtime.run_native_acp_streaming`（每 Agent 常驻进程/会话复用）；`profile.text_kind="text"`、原生 id；把 ACP 回调原样映射到边界事件 |
 | `FailedTransport` | `transport.py` | 显式 ACP 但 adapter 不可用 / 配置非法时的一轮：直接返回 127 错误，不发事件 |
 | （测试）`FakeRobotTransport` | `backend/tests/test_transport_conformance.py` | 只实现 Protocol、不接网络，与 CLI/ACP 跑同一组断言——证明接长连接机器人时能直接复用验收 |
 
@@ -1666,8 +1761,8 @@ acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17）�
 覆盖 `auto` 探测顺序、降级 progress 文案、显式 ACP 失败语义、turn 事件 kind 与 outbox 补发。
 
 **尚未做**：真机长连接机器人实现（本片只留 Protocol 与假实现）；每 agent 独立的 transport
-配置项（当前仍是 listener 级 `transport=auto|cli|acp`，按 `docs/plan/core-assets-plan.md` §4.4
-的目标态逐步推进）。
+配置项（当前仍是 listener 级 `transport=auto|cli|acp|native`，其中 `native` 显式 gated、fail-closed、
+不走 ACP→CLI 降级，按 `docs/plan/core-assets-plan.md` §4.4 的目标态逐步推进）。
 
 ### 18.1 prompt 分两层：静态段走 system 通道（item 227）
 
@@ -1709,7 +1804,7 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   `owner` / `competition` / `role` / `playbook` / `capabilities` / `workspace` / `tools` /
   `subscriptions` / `config` / `closing`），每轮重生一次静态文本，但**要不要换会话**只看
   `prompt.rebuild_fingerprint(me, competition_signature, room_sig)`（sha256 前 12 位）：它哈希权限边界（role_kind /
-  trading_enabled / capabilities / mandate / local_tools_allowed / allow_web）、账户归属（`owner_user_id`）、
+  trading_enabled / capabilities / mandate / local_tools_allowed / allow_web / permission_mode）、账户归属（`owner_user_id`）、
   参赛签名（`contest_id + account_id + account_name + prompt_version`）与 `prompt_profile.sections` /
   `max_chars`，以及群聊轮的 `room_sig`（房间 + 成员；DM 轮为空串）。**不哈希** brief / 打法文案 / 订阅 / 盯盘 / 净值名次。于是「改一句角色描述」「多订阅一类事件」
   只通知不重建（owner 拍板：文案更新不值得扔掉前缀缓存），而「改 mandate」「换 owner」「报名/退赛/升版规则」
@@ -1719,7 +1814,7 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   `GET /api/v1/agent/environment` 才是组装时才调的完整快照）。
 - **契约版本锚点 `PROMPT_CONTRACT_VERSION`（listener 2.0）**：静态段首行写「提示词契约版本 **2.0**」，
   对应 `prompt.py` 的 `PROMPT_CONTRACT_VERSION`（与 `listener/__init__.py` 的 `__version__` major 对齐）。
-  它和 `PROMPT_BUILD_VERSION` 是两件事：`PROMPT_BUILD_VERSION`（当前 12）是**缓存键**——只在静态段结构/文案
+  它和 `PROMPT_BUILD_VERSION` 是两件事：`PROMPT_BUILD_VERSION`（当前 13）是**缓存键**——只在静态段结构/文案
   真变时 +1，触发一次性的会话重建；`PROMPT_CONTRACT_VERSION` 是**给人看的语义版本**，用来解释「为什么这一轮
   换了会话」。硬契约变化（如 2.0 的迁移边界、分层提醒）**至多触发一次**带原因（progress「配置需要重建会话
   （old→new）」）与最小有界交接卡的重建，之后普通重启、软配置（brief / 打法 / 订阅 / 盯盘 / 显示名）变化
@@ -1810,7 +1905,8 @@ def no_window_kwargs(os_name: str | None = None) -> dict[str, int]:
 |---|---|
 | `runner.py` `run_cli` / `run_cli_streaming` | 每轮拉起 CLI（`claude` / `codex` 是 `.cmd` 垫片） |
 | `runner.py` `_kill_tree` | 超时掐断时的 `taskkill` |
-| `acp/transport.py` `run_acp_streaming` | ACP adapter（`cmd /c *.cmd` 垫片） |
+| `acp/transport.py` `run_acp_streaming` | ACP adapter（`cmd /c *.cmd` 垫片，`acp` 模式每轮） |
+| `acp/native_runtime.py` `run_native_acp_streaming` | 同一 `spawn_argv` 启动常驻 adapter 进程（`native` 模式） |
 | `acp/detect.py` `_probe_version` | 安装/选择传输时跑 `adapter --version` |
 | `win_console.py` `run_win` | 安装器的 `schtasks` / `taskkill` / `powershell` / `icacls` |
 

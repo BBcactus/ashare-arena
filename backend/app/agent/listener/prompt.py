@@ -387,7 +387,10 @@ def static_fingerprint(static_text: str) -> str:
 #: 与「归档副本不是现行结论」的读法——静态契约文本变了，存量会话重建一次（2.0 升级的
 #: 一次性成本），之后软配置与普通重启都不再重建。
 #: v12（listener 2.1）：工作区契约补 disciplines/session/archive 边界与「搜到≠自动执行」。
-PROMPT_BUILD_VERSION = 12
+#: v13（owner 2026-12-18）：身份骨架补轻量工作原则（目标优先 / 独立查证并完成可逆工作 /
+#: 证明结果 / 少阻断式提问 / 反复纠正落结构或测试 / 真实性・不确定性・记忆范围・硬闸）。
+#: 静态契约文本变了，存量会话重建一次；不增加独立段，避免 prompt 膨胀。
+PROMPT_BUILD_VERSION = 13
 
 #: 静态提示/技能契约的**语义版本**（与 listener `__version__` 的 major 对齐）。
 #: 写进平台段作版本锚点：值变化说明静态契约（角色/能力/行为边界）改了，需要换一次会话
@@ -431,6 +434,8 @@ def rebuild_fingerprint(
         "mandate": me.get("mandate") or {},
         "local_tools_allowed": me.get("local_tools_allowed", True) is not False,
         "allow_web": me.get("allow_web", False) is True,
+        # 权限档位变化必须换新会话：adapter 模式在 session/new 时应用/校验。
+        "permission_mode": str(me.get("permission_mode") or ""),
         "owner_user_id": me.get("owner_user_id"),
         "competition": competition_sig,
         "room": room_sig,
@@ -615,6 +620,11 @@ class WakeContext:
     #: 配置行（scope=agent id，缺行=开）。默认 **False** 只作为「老服务端不回这个键」
     #: 的兜底（升级 listener 不会把出网打开）；新服务端总会回。
     allow_web: bool = False
+    #: 逐 agent ACP 权限档位有效请求值（provider 原生 mode id）：服务端已折算默认 full。
+    #: 空 = 无 mode provider（DSH）或老服务端；daemon 对 claude/codex 仍兜底默认 full。
+    permission_mode: str = ""
+    #: 来源：`agent` = 显式配置（未广告即 fail-closed）；`default` = 默认 full（可降级 partial）。
+    permission_mode_source: str = ""
     #: 角色长文本描述（软指导身份，来自 `/agent/me` 的 brief/style/horizon/
     #: allowed_playbooks/forbidden）。全部给空默认：老服务端不回这些键时 prompt 只少
     #: 「角色设定」块，存量 agent 不会崩，也不会被凭空塞一份人设。
@@ -728,6 +738,8 @@ def wake_context(
         output_contract=me.get("output_contract") or {},
         local_tools_allowed=me.get("local_tools_allowed", True) is not False,
         allow_web=me.get("allow_web", False) is True,
+        permission_mode=str(me.get("permission_mode") or ""),
+        permission_mode_source=str(me.get("permission_mode_source") or ""),
         brief=me.get("brief") or {},
         style=str(me.get("style") or ""),
         horizon=str(me.get("horizon") or ""),
@@ -874,8 +886,18 @@ def _mandate_text(mandate: Mapping[str, Any]) -> str:
     )
 
 
+#: 轻量工作原则（owner 2026-12-18）：只补「怎么做」的缺口（goal-first / 独立调查 /
+#: 默认完成可逆工作 / 证明结果 / 少阻断式提问 / 反复纠正落结构或测试），保留真实性、
+#: 不确定性说明、记忆范围与交易/账户硬闸。不复制外部提示词，按行为契约短句表达。
+WORK_PRINCIPLES = """\
+- **目标优先，独立做完**：先对齐目标与验收，再自己调查、执行可逆且可回滚的步骤；能查、能试、能回滚的就不要停下来问或只交方案。
+- **用证据收尾**：完成或失败都给出可核验的结果（工具结果 / 文件 / 命令或原因）；不确定就明说，不编造；记忆只写有来源且在范围内的事实。
+- **少用阻断式提问**：只有不可逆、越权、关键事实缺失或需要 owner 取舍时才问；同一个纠正出现两次，就落进工作区约定、代码结构或可执行测试，不靠反复提醒。
+- 本地权限档位只授权本机工具与操作，不越过交易、账户归属、mandate、`trading_disabled` 与自动执行等服务端硬闸。"""
+
+
 def _who(ctx: WakeContext) -> str:
-    """身份骨架（system 段）：只有「你是谁」+ 权限口径。
+    """身份骨架（system 段）：只有「你是谁」+ 权限口径 + 工作原则。
 
     **brief / mandate / 当次授权一律不写**：它们属于配置或当轮事实，写在这里会让
     system 段随「调一次额度」抖动，整段前缀缓存作废（item 267-S1 / 273 S1）。
@@ -892,6 +914,7 @@ def _who(ctx: WakeContext) -> str:
             "接入平台后先用 `agent_whoami` 核对 `agent_id` 与名字；和你记录或 owner 说的不一致，"
             "就停下来问 owner，不要用错身份继续。"
         ),
+        WORK_PRINCIPLES,
     ]
     return "## 你是谁\n\n" + "\n".join(lines)
 
@@ -932,6 +955,7 @@ def _who_non_trader(ctx: WakeContext) -> str:
         "接入平台后先用 `agent_whoami` 核对 `agent_id` 与名字；和你记录或 owner 说的不一致，"
         "就停下来问 owner，不要用错身份继续。"
     )
+    lines.append(WORK_PRINCIPLES)
     return "## 你是谁\n\n" + "\n".join(lines)
 
 
@@ -1010,7 +1034,7 @@ def _capabilities(ctx: WakeContext) -> str:
             "- 主动：把「等」和「记」交给机制，不要空转。行情条件（价位、涨跌幅、涨跌停、"
             "板块广度）先设盯盘，触发只是唤醒你，判断变了就撤掉；买单可以在 `order_place` 里"
             "带 `protect` 绑服务端止损/止盈 OCO（成交后由触发引擎自动发平仓卖单，不靠唤醒；"
-            "`order_query(kind=\"triggers\")` 看状态）。其余止损和失效仍是你写的判断线，条件到了"
+            '`order_query(kind="triggers")` 看状态）。其余止损和失效仍是你写的判断线，条件到了'
             "由你决定执行。等一个时点就在议程里写清到时要回答什么，只想到点叫醒就排下一次唤醒；"
             "动手前把设想写进计划（触发 / 仓位 / 止损 / 失效）。owner 开了「自动执行」时，平台"
             "事件唤醒与 owner 指令同权挂单（凡是能挂单的时段都能按账户 mandate 自主下单，"
@@ -1451,7 +1475,9 @@ def _config_lines(ctx: WakeContext) -> str:
         lines.append(_mandate_text(ctx.mandate))
     lines.append(f"- 唤醒预算：{_budget_text(ctx.wake_budget)}")
     if ctx.autoexec_enabled is not None:
-        autoexec = "未知" if ctx.autoexec_enabled is None else ("开" if ctx.autoexec_enabled else "关")
+        autoexec = (
+            "未知" if ctx.autoexec_enabled is None else ("开" if ctx.autoexec_enabled else "关")
+        )
         lines.append(f"- 自动执行：{autoexec}")
     if ctx.watch_count is not None:
         lines.append(f"- 盯盘：{ctx.watch_count} 个（明细用 `watchlist_get` 查）")
@@ -2108,9 +2134,7 @@ def _quiet_backlog_text(ctx: WakeContext) -> str:
                 "全部列在下面（按重要度）。"
             )
     else:
-        headline = (
-            f"- 静默期{span}累计 **{total}** 条普通事件未在发生时唤醒你（本次不逐条展开）。"
-        )
+        headline = f"- 静默期{span}累计 **{total}** 条普通事件未在发生时唤醒你（本次不逐条展开）。"
     lines = [QUIET_BACKLOG_TITLE, "", headline]
     for item in items:
         event_id = item.get("event_id")
@@ -2129,8 +2153,7 @@ def _quiet_backlog_text(ctx: WakeContext) -> str:
         # 正常情况下 remaining == omitted（列出的条目都会挂运行账）；这里只在服务端
         # 因异常少挂账时补一句，避免同一条“未展开”在 prompt 里说两遍。
         lines.append(
-            f"- 另有 {remaining} 条仍保持未读，下一次唤醒继续补看"
-            "（不会把没看到的内容标成已读）。"
+            f"- 另有 {remaining} 条仍保持未读，下一次唤醒继续补看（不会把没看到的内容标成已读）。"
         )
     lines.append(
         "- **这些是静默期间已经发生的历史事件，不是刚发生的实时信号**：不要据此追涨杀跌、"
@@ -2144,7 +2167,7 @@ def _quiet_backlog_text(ctx: WakeContext) -> str:
     end = str(digest.get("retrieve_until") or digest.get("range_end") or "")
     if start and end:
         lines.append(
-            f"- **先看再动**：用 `wake_skip_list(since=\"{start}\", until=\"{end}\", "
+            f'- **先看再动**：用 `wake_skip_list(since="{start}", until="{end}", '
             "limit=100)` 按发布时刻取回这段窗口的跳过明细，按返回项的 `reason` 字段"
             "筛出 `quiet_hours`（其它 reason 是同期的合并或冷却，不属于本次补看）；"
             "需要完整 payload 时再用 `event_list(since=..., types=...)` 按类型核对。"
@@ -2820,7 +2843,11 @@ def _scene_memory_section(scene_memory: Mapping[str, Any] | None) -> PromptSecti
     lines, _ = _scene_memory_rendered(scene_memory)
     if not lines:
         return None
-    source = str(scene_memory.get("source") or "agent.discipline") if isinstance(scene_memory, Mapping) else ""
+    source = (
+        str(scene_memory.get("source") or "agent.discipline")
+        if isinstance(scene_memory, Mapping)
+        else ""
+    )
     return PromptSection("scene_memory", SCENE_MEMORY_TITLE, source, "\n".join(lines))
 
 

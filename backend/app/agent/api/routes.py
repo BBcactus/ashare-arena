@@ -796,7 +796,7 @@ class PromptDelivery(BaseModel):
     snapshot_id: UUID
     variant: Literal["full", "resume"]
     attempt: int = Field(ge=0, le=32767)
-    transport: Literal["cli", "acp"]
+    transport: Literal["cli", "acp", "native"]
     cli: str = Field(max_length=64)
     listener_version: str = Field(max_length=32)
     system_channel: Literal["inline", "cli_flag", "acp_session_new", "reused"] | None = None

@@ -16,6 +16,7 @@ from app.agent.listener import acp
 from app.agent.listener.acp import (
     AcpAdapterNotFound,
     AcpMapper,
+    classify_error,
     detect_adapter,
     local_tools_policy,
     permission_outcome,
@@ -179,9 +180,9 @@ def test_permission_allows_mcp_tool_once() -> None:
         "toolCall": _call("mcp__ashare-arena__quote_get"),
         "options": _options("reject_once", "allow_once"),
     }
-    assert permission_outcome(params) == {
-        "outcome": {"outcome": "selected", "optionId": "opt-allow_once"}
-    }
+    assert permission_outcome(
+        params, cli="claude", permission_mode="bypassPermissions"
+    ) == {"outcome": {"outcome": "selected", "optionId": "opt-allow_once"}}
 
 
 def test_permission_allows_builtin_tools_by_default() -> None:
@@ -199,9 +200,9 @@ def test_permission_allows_builtin_tools_by_default() -> None:
         ("Delete", "delete"),
     ):
         params = {"toolCall": _call(name, kind), "options": _options("reject_once", "allow_once")}
-        assert permission_outcome(params) == {
-            "outcome": {"outcome": "selected", "optionId": "opt-allow_once"}
-        }, name
+        assert permission_outcome(
+            params, cli="claude", permission_mode="bypassPermissions"
+        ) == {"outcome": {"outcome": "selected", "optionId": "opt-allow_once"}}, name
 
 
 def test_permission_locked_policy_denies_local_tools() -> None:
@@ -220,7 +221,11 @@ def test_permission_locked_policy_denies_local_tools() -> None:
         "options": _options("reject_once", "allow_once"),
     }
     assert permission_outcome(
-        params, disallowed=disallowed, deny_kinds=deny_kinds
+        params,
+        cli="claude",
+        permission_mode="bypassPermissions",
+        disallowed=disallowed,
+        deny_kinds=deny_kinds,
     ) == {"outcome": {"outcome": "selected", "optionId": "opt-allow_once"}}
 
 
@@ -249,14 +254,20 @@ def test_permission_matches_cli_disallowed_list_when_locked() -> None:
 
 
 def test_permission_without_options_is_cancelled() -> None:
-    assert permission_outcome({"toolCall": _call("mcp__x__y"), "options": []}) == {
-        "outcome": {"outcome": "cancelled"}
-    }
+    assert permission_outcome(
+        {"toolCall": _call("mcp__x__y"), "options": []},
+        cli="claude",
+        permission_mode="bypassPermissions",
+    ) == {"outcome": {"outcome": "cancelled"}}
     # 收紧模式下只有 allow_once 可选：拒绝不降级成 allow_always
     disallowed, deny_kinds = local_tools_policy(False)
     params = {"toolCall": _call("Bash", "execute"), "options": _options("allow_once")}
     assert permission_outcome(
-        params, disallowed=disallowed, deny_kinds=deny_kinds
+        params,
+        cli="claude",
+        permission_mode="bypassPermissions",
+        disallowed=disallowed,
+        deny_kinds=deny_kinds,
     ) == {"outcome": {"outcome": "cancelled"}}
 
 
@@ -439,25 +450,34 @@ def test_mapper_maps_usage_from_quota_meta() -> None:
     )
     payload = out[0].payload
     assert out[0].kind == "usage"
-    assert payload == {
-        "input_tokens": 10,
-        "output_tokens": 20,
-        "cache_read_tokens": 3,
-        "cache_write_tokens": 1,
-        "measured": True,
-        "source": "acp",
-        "cost_usd": 0.0123,
-        "model": "claude-sonnet-4-5",
-    }
-    # 只有上下文窗口、没有任何分项/花费：直接不发（前端整体替换，全 0 会把已显示的清零）
+    assert payload["input_tokens"] == 10
+    assert payload["output_tokens"] == 20
+    assert payload["cache_read_tokens"] == 3
+    assert payload["cache_write_tokens"] == 1
+    assert payload["measured"] is True
+    assert payload["source"] == "acp"
+    assert payload["cost_usd"] == 0.0123
+    assert payload["model"] == "claude-sonnet-4-5"
+    assert payload["context_used"] == 1000
+    assert payload["context_size"] == 200000
+    assert payload["context_source"] == "acp_usage_update"
+    assert isinstance(payload["context_updated_at"], float)
+    # DSH 官方 adapter 只发 used/size：必须作为独立上下文事实发出，不补 0 分项。
     bare = mapper.map_update(_update("usage_update", used=10, size=100))
-    assert bare == []
+    assert len(bare) == 1
+    assert bare[0].payload["measured"] is False
+    assert bare[0].payload["context_used"] == 10
+    assert bare[0].payload["context_size"] == 100
+    assert "input_tokens" not in bare[0].payload or bare[0].payload["input_tokens"] == 0
     # 有花费但没分项：照发，measured=False 明说「不知道」
     cost_only = mapper.map_update(
         _update("usage_update", used=10, size=100, cost={"amount": 0.5, "currency": "USD"})
     )
     assert cost_only[0].payload["measured"] is False
     assert cost_only[0].payload["cost_usd"] == 0.5
+    # 缺一项就不当完整快照（不估算另一个值）
+    incomplete = mapper.map_update(_update("usage_update", used=10))
+    assert incomplete == []
 
 
 # ---------------------------------------------------------------- TurnWriter
@@ -552,7 +572,21 @@ for raw in sys.stdin:
     elif method == "session/new":
         session["id"] = "sess-acp-1"
         session["mcp"] = msg["params"].get("mcpServers")
-        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "sess-acp-1"}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "sessionId": "sess-acp-1",
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [{"id": "default"}, {"id": "bypassPermissions"}],
+            },
+        }})
+    elif method == "session/set_mode":
+        mode = msg["params"]["modeId"]
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "modes": {
+                "currentModeId": mode,
+                "availableModes": [{"id": "default"}, {"id": "bypassPermissions"}],
+            },
+        }})
     elif method == "session/prompt":
         session["prompt_id"] = msg["id"]
         update({"sessionUpdate": "agent_thought_chunk",
@@ -865,3 +899,479 @@ async def test_acp_soft_timeout_wraps_up_via_session_cancel(tmp_path: Path) -> N
     assert result.cancelled is False  # 软收尾发出的 cancel 不算用户中断
     assert result.ok is False
     assert result.duration_s < 20  # 0.5s 软超时，不能等满 30s 硬超时
+
+
+async def test_run_acp_dsh_resume_config_and_context_usage(tmp_path: Path) -> None:
+    """DSH 官方 v1 契约：sessionCapabilities.resume、configOptions、仅 used/size usage_update。"""
+    script = tmp_path / "fake_dsh_acp.py"
+    script.write_text(
+        "import json, sys\n"
+        "def send(obj): print(json.dumps(obj), flush=True)\n"
+        "configs = [\n"
+        " {'id':'model','name':'模型','type':'select','currentValue':'m1','options':[{'value':'m1'},{'value':'m2'}]},\n"
+        " {'id':'reasoning_effort','name':'推理强度','type':'select','currentValue':'low','options':[{'value':'low'},{'value':'high'}]},\n"
+        "]\n"
+        "sid = ''\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw); method = msg.get('method'); mid = msg.get('id')\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[],\n"
+        "              'agentCapabilities':{'mcpCapabilities':{'http':True},'sessionCapabilities':{'resume':{}}},\n"
+        "              'agentInfo':{'name':'deepseek-harness-acp'}}})\n"
+        "    elif method in ('session/new','session/resume'):\n"
+        "        sid = msg['params'].get('sessionId') or 'sess-dsh-1'\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'configOptions':configs}})\n"
+        "    elif method == 'session/set_config_option':\n"
+        "        p = msg['params']; assert p['configId'] in ('model','reasoning_effort')\n"
+        "        for c in configs:\n"
+        "            if c['id'] == p['configId']:\n"
+        "                assert p['value'] in [o['value'] for o in c['options']]\n"
+        "                c['currentValue'] = p['value']\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'configOptions':configs}})\n"
+        "    elif method == 'session/prompt':\n"
+        "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{\n"
+        "              'sessionUpdate':'usage_update','used':321,'size':131072}}})\n"
+        "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{\n"
+        "              'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'ok'}}}})\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n",
+        encoding="utf-8",
+    )
+    usages: list[TokenUsage] = []
+    result = await run_acp_streaming(
+        cli="dsh",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        resume_session_id="previous-session",
+        resume_prompt="again",
+        timeout=10,
+        on_usage=lambda u: _append(usages, u),
+        config_values={"model": "m2", "reasoning_effort": "high"},
+    )
+    assert result.ok, result.stderr
+    assert result.session_reused is True
+    assert result.session_id == "previous-session"
+    assert result.token_usage.measured is False
+    assert result.token_usage.context_used == 321
+    assert result.token_usage.context_size == 131072
+    assert result.token_usage.context_source == "acp_usage_update"
+    assert result.token_usage.context_at is not None
+    assert usages and usages[-1].context_used == 321
+    by_id = {item["id"]: item for item in result.config_options}
+    assert by_id["model"]["currentValue"] == "m2"
+    assert by_id["reasoning_effort"]["currentValue"] == "high"
+
+
+async def test_run_acp_config_rejects_unadvertised_value(tmp_path: Path) -> None:
+    script = tmp_path / "fake_bad_config.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw); m = msg.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':1,\n"
+        "          'agentCapabilities':{'sessionCapabilities':{'resume':{}}}}}), flush=True)\n"
+        "    elif m == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'sessionId':'s',\n"
+        "          'configOptions':[{'id':'reasoning_effort','name':'r','type':'select','currentValue':'low',\n"
+        "          'options':[{'value':'low'},{'value':'high'}]}]}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="dsh",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        config_values={"reasoning_effort": "max"},
+    )
+    assert result.ok is False
+    assert result.error_code == "protocol"
+    assert "不在 adapter 广告的选项内" in result.stderr
+
+
+async def test_run_acp_auth_required_fails_closed(tmp_path: Path) -> None:
+    script = tmp_path / "fake_auth.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    if msg.get('method') == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':1,\n"
+        "          'authMethods':[{'id':'chatgpt','name':'ChatGPT'}]}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="codex",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+    )
+    assert result.ok is False
+    assert result.error_code == "auth"
+    assert result.prompt_started is False
+
+
+async def test_run_acp_permission_mode_requires_advertised_and_set_mode(tmp_path: Path) -> None:
+    script = tmp_path / "mode_acp.py"
+    script.write_text(
+        "import json, sys\n"
+        "sid='s'\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[]}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'modes':{\n"
+        "          'currentModeId':'default','availableModes':[{'id':'default','name':'Manual'},{'id':'plan','name':'Plan'}]}}}),flush=True)\n"
+        "    elif m=='session/set_mode':\n"
+        "        assert msg['params']['sessionId']==sid\n"
+        "        mode=msg['params']['modeId']; assert mode=='plan'\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'modes':{'currentModeId':mode,'availableModes':[{'id':'default'},{'id':'plan'}]}}}),flush=True)\n"
+        "    elif m=='session/prompt':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}),flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="plan",
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "plan"
+    assert result.available_permission_modes == ["default", "plan"]
+
+
+async def test_run_acp_unadvertised_permission_mode_fails_closed(tmp_path: Path) -> None:
+    script = tmp_path / "no_modes_acp.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[]}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s'}}),flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="dsh",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="plan",
+    )
+    assert result.ok is False
+    assert result.error_code == "protocol"
+    assert result.prompt_started is False
+    assert "不广告权限模式" in result.stderr
+
+
+async def test_run_acp_default_full_applies_real_mode_and_verifies(tmp_path: Path) -> None:
+    script = tmp_path / "full_mode_acp.py"
+    script.write_text(
+        "import json, sys\n"
+        "sid='s'\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[]}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'modes':{\n"
+        "          'currentModeId':'default','availableModes':[{'id':'default'},{'id':'bypassPermissions'}]}}}),flush=True)\n"
+        "    elif m=='session/set_mode':\n"
+        "        assert msg['params']['modeId']=='bypassPermissions', msg\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'modes':{'currentModeId':'bypassPermissions','availableModes':[{'id':'default'},{'id':'bypassPermissions'}]}}}),flush=True)\n"
+        "    elif m=='session/prompt':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}),flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="bypassPermissions",
+        permission_mode_default=True,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "bypassPermissions"
+    assert result.permission_mode_requested == "bypassPermissions"
+    assert result.permission_mode_status == "in_effect"
+
+
+async def test_run_acp_default_full_downgrades_honestly_to_partial(tmp_path: Path) -> None:
+    script = tmp_path / "codex_modes_acp.py"
+    script.write_text(
+        "import json, sys\n"
+        "sid='s'\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[]}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'modes':{\n"
+        "          'currentModeId':'read-only','availableModes':[{'id':'read-only'},{'id':'workspace-write'},{'id':'agent'}]}}}),flush=True)\n"
+        "    elif m=='session/set_mode':\n"
+        "        mode=msg['params']['modeId']; assert mode=='agent', msg\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'modes':{'currentModeId':mode,'availableModes':[{'id':'agent'}]}}}),flush=True)\n"
+        "    elif m=='session/prompt':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}),flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="codex",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="agent-full-access",
+        permission_mode_default=True,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "agent"
+    assert result.permission_mode_requested == "agent-full-access"
+    assert result.permission_mode_status == "partial"
+    assert "未被 adapter 广告" in result.permission_mode_detail
+
+
+async def test_run_acp_dsh_no_modes_is_partial_not_fake_full(tmp_path: Path) -> None:
+    script = tmp_path / "dsh_no_modes.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[]}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s'}}),flush=True)\n"
+        "    elif m=='session/prompt':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}),flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="dsh",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == ""
+    assert result.permission_mode_status == "partial"
+    assert "逐请求" in result.permission_mode_detail or "request_permission" in result.permission_mode_detail
+
+
+def test_permission_outcome_prefers_widest_explicit_allow() -> None:
+    params = {
+        "toolCall": {"toolCallId": "t", "title": "bash", "kind": "other"},
+        "options": [
+            {"optionId": "once", "kind": "allow-once"},
+            {"optionId": "always", "kind": "allow_always"},
+            {"optionId": "no", "kind": "reject-once"},
+        ],
+    }
+    # 只有真实 full 模式 / DSH 无模式逐请求策略才允许持久 allow_always。
+    assert permission_outcome(
+        params, cli="claude", permission_mode="bypassPermissions"
+    ) == {"outcome": {"outcome": "selected", "optionId": "always"}}
+    assert permission_outcome(
+        params, cli="codex", permission_mode="agent-full-access"
+    ) == {"outcome": {"outcome": "selected", "optionId": "always"}}
+    assert permission_outcome(params, cli="dsh", permission_mode="") == {
+        "outcome": {"outcome": "selected", "optionId": "always"}
+    }
+    # 受限模式（Claude default/plan/acceptEdits/auto、Codex 其余）只能 allow_once。
+    for cli, mode in (
+        ("claude", "default"),
+        ("claude", "plan"),
+        ("claude", "acceptEdits"),
+        ("claude", "auto"),
+        ("codex", "agent"),
+        ("codex", "workspace-write"),
+        ("codex", "read-only"),
+    ):
+        assert permission_outcome(params, cli=cli, permission_mode=mode) == {
+            "outcome": {"outcome": "selected", "optionId": "once"}
+        }, (cli, mode)
+    # provider/mode 不明或 DSH 带 mode：fail-closed（若广告 reject 则选拒绝）。
+    for cli, mode in (
+        ("", ""),
+        ("unknown", "default"),
+        ("claude", ""),
+        ("claude", "bogus"),
+        ("codex", ""),
+        ("dsh", "default"),
+    ):
+        assert permission_outcome(params, cli=cli, permission_mode=mode) == {
+            "outcome": {"outcome": "selected", "optionId": "no"}
+        }, (cli, mode)
+    # 没有明确 allow 选项：不伪造允许，取消。
+    assert permission_outcome(
+        {"toolCall": params["toolCall"], "options": [{"optionId": "no", "kind": "reject_once"}]},
+        cli="claude",
+        permission_mode="bypassPermissions",
+    ) == {"outcome": {"outcome": "cancelled"}}
+    # 受限模式如果 adapter 只广告 allow_always：不能升级成持久授权，取消。
+    assert permission_outcome(
+        {
+            "toolCall": params["toolCall"],
+            "options": [{"optionId": "always", "kind": "allow_always"}],
+        },
+        cli="claude",
+        permission_mode="default",
+    ) == {"outcome": {"outcome": "cancelled"}}
+
+
+def test_classify_error_quota_does_not_become_auth_or_rate_limit() -> None:
+    assert classify_error("Internal error: turn failed: Insufficient Balance") == "quota"
+
+
+def test_dsh_auto_stays_cli_unless_explicitly_gated(monkeypatch) -> None:
+    """DSH ACP 必须显式 acp/native；默认 auto 不因本机装了 dsh 就改道。"""
+    from app.agent.listener.runner import PRESETS
+    from app.agent.listener.transport import select_transport
+
+    called: list[str] = []
+
+    def detect(cli: str, *, configured: str = ""):
+        called.append(cli)
+        return {"available": True, "path": "/fake/dsh", "reason": "", "source": "PATH"}
+
+    selected = select_transport(
+        "dsh", PRESETS["dsh"], configured="auto", detect=detect
+    )
+    assert selected.transport.profile.is_cli
+    assert not selected.transport.profile.is_acp
+    assert called == []
+    assert not selected.error
+
+    explicit = select_transport(
+        "dsh", PRESETS["dsh"], configured="native", detect=detect
+    )
+    assert explicit.transport.profile.name == "native"
+    assert explicit.acp_command == "/fake/dsh --profile acp"
+    assert called == ["dsh"]
+
+    acp_selected = select_transport(
+        "dsh", PRESETS["dsh"], configured="acp", detect=detect
+    )
+    assert acp_selected.transport.profile.is_acp
+    assert acp_selected.acp_command == "/fake/dsh --profile acp"
+
+
+async def test_select_transport_native_profile_never_uses_supplied_legacy_runner() -> None:
+    from app.agent.listener.runner import PRESETS
+    from app.agent.listener.transport import (
+        ACP_PROFILE,
+        NATIVE_PROFILE,
+        AcpTransport,
+        select_transport,
+    )
+
+    async def legacy_runner(**kwargs):
+        raise AssertionError("legacy runner 不应被调用")
+
+    async def custom_runner(**kwargs):
+        raise AssertionError("仅用于身份断言")
+
+    def detect(*args, **kwargs):
+        return {"available": True, "path": "/fake/claude-agent-acp", "reason": "", "source": "PATH"}
+
+    native = select_transport(
+        "claude",
+        PRESETS["claude"],
+        configured="native",
+        acp_runner=legacy_runner,
+        detect=detect,
+    )
+    assert isinstance(native.transport, AcpTransport)
+    assert native.transport.profile is NATIVE_PROFILE
+    assert native.transport._runner.__name__ == "run_native_acp_streaming"
+
+    direct = AcpTransport(
+        cli="claude", command="/fake/claude-agent-acp", runner=legacy_runner, profile=NATIVE_PROFILE
+    )
+    assert direct.profile is NATIVE_PROFILE
+    assert direct._runner.__name__ == "run_native_acp_streaming"
+
+    legacy = select_transport(
+        "claude",
+        PRESETS["claude"],
+        configured="acp",
+        acp_runner=custom_runner,
+        detect=detect,
+    )
+    assert legacy.transport.profile is ACP_PROFILE
+    assert legacy.transport._runner is custom_runner
+
+    default_runner = select_transport(
+        "claude", PRESETS["claude"], configured="acp", detect=detect
+    )
+    assert default_runner.transport.profile is ACP_PROFILE
+    assert default_runner.transport._runner is run_acp_streaming
+
+
+async def test_run_acp_legacy_restricted_mode_selects_allow_once_not_always(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "restricted_acp.py"
+    script.write_text(
+        "import json, sys\n"
+        "sid='s'; prompt_id=None\n"
+        "modes={'currentModeId':'default','availableModes':[{'id':'default'},{'id':'bypassPermissions'}]}\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[]}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'modes':modes}}),flush=True)\n"
+        "    elif m=='session/set_mode':\n"
+        "        mode=msg['params']['modeId']\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'modes':{'currentModeId':mode,'availableModes':modes['availableModes']}}}),flush=True)\n"
+        "    elif m=='session/prompt':\n"
+        "        prompt_id=mid\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':9001,'method':'session/request_permission','params':{'sessionId':sid,'toolCall':{'toolCallId':'t','title':'bash','kind':'other'},'options':[{'optionId':'opt-always','kind':'allow_always'},{'optionId':'opt-once','kind':'allow_once'},{'optionId':'opt-deny','kind':'reject_once'}]}}),flush=True)\n"
+        "    elif mid==9001:\n"
+        "        text=json.dumps(msg.get('result'),ensure_ascii=False)\n"
+        "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}}),flush=True)\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':prompt_id,'result':{'stopReason':'end_turn'}}),flush=True)\n",
+        encoding="utf-8",
+    )
+
+    restricted_texts: list[str] = []
+    restricted = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="default",
+        permission_mode_default=False,
+        on_text=lambda text: _append(restricted_texts, text),
+    )
+    assert restricted.ok, restricted.stderr
+    assert restricted.permission_mode == "default"
+    assert "opt-once" in "".join(restricted_texts)
+    assert "opt-always" not in "".join(restricted_texts)
+
+    full_texts: list[str] = []
+    full = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="bypassPermissions",
+        permission_mode_default=True,
+        on_text=lambda text: _append(full_texts, text),
+    )
+    assert full.ok, full.stderr
+    assert full.permission_mode == "bypassPermissions"
+    assert "opt-always" in "".join(full_texts)

@@ -278,6 +278,11 @@ class RunRecord(Base):
     )
     #: 口径来源（claude-result / codex-turn / unmeasured…），对账时先看它
     usage_source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    #: ACP 实报的上下文窗口快照（NULL = 该来源未提供，绝不写 0 假装知道）
+    context_used: Mapped[int | None] = mapped_column(ID)
+    context_size: Mapped[int | None] = mapped_column(ID)
+    context_source: Mapped[str | None] = mapped_column(TEXT)
+    context_updated_at: Mapped[datetime | None] = mapped_column(TZ)
     #: 群聊轮次的房间号（单 room 日限额的汇总键）；私聊与自主轮次为 NULL
     room_id: Mapped[int | None] = mapped_column(ID)
     # 唤醒来源（human:{id} / agent:{id} / scheduler…）与当次授权（full / held）

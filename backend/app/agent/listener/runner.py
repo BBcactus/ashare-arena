@@ -321,6 +321,18 @@ class RunResult:
     #: 「adapter 起不来」降级 cli；prompt 阶段返回的 agent/上下文错误（如 Prompt is too
     #: long）再跑一遍 cli 既不能修复原因，也会把真实错误换成误导性的协议错误。
     prompt_started: bool = False
+    #: ACP 会话实际广告的 configOptions（只有 adapter 真返回才有；不含猜造的档位）。
+    config_options: list[dict[str, object]] = field(default_factory=list)
+    #: 实际生效的 ACP 权限模式（session/set_mode 后 adapter 确认的 currentModeId）；
+    #: 空串 = 未设置/未广告。`available_permission_modes` 是 adapter 本次广告的 id 列表。
+    permission_mode: str = ""
+    available_permission_modes: list[str] = field(default_factory=list)
+    #: 请求的权限档位（默认 full 或 owner 显式选择）；空 = 无 mode provider/未请求。
+    permission_mode_requested: str = ""
+    #: 真实能力结果：`in_effect` / `partial`（默认 full 未广告，降级最强可用/DSH 逐请求 allow）/
+    #: `unsupported`（无 mode 且未应用）/ `failed`。绝不把未生效写成 in_effect。
+    permission_mode_status: str = ""
+    permission_mode_detail: str = ""
 
     @property
     def ok(self) -> bool:

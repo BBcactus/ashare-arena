@@ -469,7 +469,7 @@ def test_decode_session_requires_session_and_workdir() -> None:
 
 def test_acp_reuse_cli_set_matches_adapter_list() -> None:
     # 与 listener `acp/transport.ACP_CLI_NAMES` 对齐；新增适配器时两边一起改
-    assert ACP_REUSE_CLIS == frozenset({"claude", "codex"})
+    assert ACP_REUSE_CLIS == frozenset({"claude", "codex", "dsh"})
 
 
 # ---------------------------------------------------------------- 独立轮换意图键清理

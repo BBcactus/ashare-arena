@@ -126,7 +126,11 @@ async def test_worker_writes_session_digest_and_advances_watermark(db: None) -> 
     # 区间口径是开区间 (last_seq, cutoff]：首次摘要从 seq 1 起，不按首条消息号裁
     assert f"range: 1-{last}" in content
     assert f"seq {first}" in content
-    assert len(content.encode("utf-8")) <= 2048
+    # 预算按估算 token，不再是硬编码 2KB；默认预算由 scripts.benchmark_digest_budget 实测。
+    from app.agent.domain.session_digest import DEFAULT_DIGEST_TOKENS, estimate_tokens
+
+    assert estimate_tokens(content) <= DEFAULT_DIGEST_TOKENS
+    assert len(content.encode("utf-8")) <= 4096
 
     # 摘要文件在记忆文件视图里可显式查，但默认主题检索/唤醒索引排除它
     async with session_scope() as session:

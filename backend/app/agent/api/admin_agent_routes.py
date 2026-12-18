@@ -53,6 +53,7 @@ from app.agent.application.memory_graph import GetMemoryGraph
 from app.agent.application.outputs import ListOutputs, ReadOutput
 from app.agent.application.tasks import ListAllTasks
 from app.agent.domain.outputs import OUTPUT_KINDS
+from app.agent.domain.permission_mode import permission_mode_state, validate_permission_mode
 from app.agent.domain.tool_capabilities import tool_item as _tool_item
 from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
@@ -61,6 +62,10 @@ from app.agent.infrastructure.commitment_repository import (
 )
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
 from app.agent.infrastructure.output_store import OutputFileStore
+from app.agent.infrastructure.permission_mode import (
+    get_permission_mode,
+    set_permission_mode,
+)
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.task_repository import SqlAgentTaskRepository
 from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
@@ -465,8 +470,10 @@ async def admin_agent_detail(admin: _AdminDep, agent_id: UUID):
             )
         )
         desk = await session.get(Desk, agent_id)
+        permission_mode = await get_permission_mode(session, agent_id)
 
     payload = _agent_payload(agent, core)
+    payload["permission_mode"] = permission_mode_state(agent.engine, permission_mode)
     payload.update(
         {
             "principal_id": agent.principal_id,
@@ -612,11 +619,7 @@ async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
         gate = await SqlRoleCatalog(session).role_gate(agent.role)
         role = agent.role
         raw_override = agent.capabilities_override
-        override = (
-            [str(item) for item in raw_override]
-            if isinstance(raw_override, list)
-            else None
-        )
+        override = [str(item) for item in raw_override] if isinstance(raw_override, list) else None
 
     role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
     trading_enabled = gate.trading_enabled if gate is not None else True
@@ -941,16 +944,21 @@ async def admin_agent_runs(
         wake_ids = [
             int(run.session_id.removeprefix("wake:"))
             for run in rows
-            if run.session_id.startswith("wake:")
-            and run.session_id.removeprefix("wake:").isdigit()
+            if run.session_id.startswith("wake:") and run.session_id.removeprefix("wake:").isdigit()
         ]
         wake_event_types = {}
         batch_counts: dict[str, dict[str, int]] = {}
         if wake_ids:
-            counts = await session.execute(select(NewsBatchEvent.wake_id, NewsBatchEvent.outcome, func.count())
+            counts = await session.execute(
+                select(NewsBatchEvent.wake_id, NewsBatchEvent.outcome, func.count())
                 .join(WakeQueue, WakeQueue.id == NewsBatchEvent.wake_id)
-                .where(WakeQueue.agent_id == agent_id, WakeQueue.item_receipts.is_(True), WakeQueue.id.in_(wake_ids))
-                .group_by(NewsBatchEvent.wake_id, NewsBatchEvent.outcome))
+                .where(
+                    WakeQueue.agent_id == agent_id,
+                    WakeQueue.item_receipts.is_(True),
+                    WakeQueue.id.in_(wake_ids),
+                )
+                .group_by(NewsBatchEvent.wake_id, NewsBatchEvent.outcome)
+            )
             for wake_id, outcome, count in counts:
                 batch_counts.setdefault(f"wake:{wake_id}", {})[outcome or "pending"] = count
             wake_event_types = dict(
@@ -989,6 +997,11 @@ async def admin_agent_runs(
             "token_cache_write": int(r.token_cache_write),
             "token_billed": int(r.token_billed),
             "usage_source": r.usage_source or "",
+            # ACP 实报的上下文快照：None = 未提供（前端显示「未提供」，绝不显示 0）
+            "context_used": r.context_used,
+            "context_size": r.context_size,
+            "context_source": r.context_source,
+            "context_updated_at": _iso(r.context_updated_at),
             "room_id": r.room_id,
             # 静默期未读普通事件补看账：这一轮附带了哪些 event_id、何时标记已读。
             "quiet_backlog": r.quiet_backlog,
@@ -1048,11 +1061,16 @@ async def admin_agent_cost(
                         func.coalesce(func.sum(RunRecord.token_billed), 0).label("tokens"),
                         *[
                             func.coalesce(
-                                func.sum(getattr(RunRecord, field))
-                                .filter(RunRecord.token_measured.is_(True)), 0,
+                                func.sum(getattr(RunRecord, field)).filter(
+                                    RunRecord.token_measured.is_(True)
+                                ),
+                                0,
                             ).label(field)
                             for field in (
-                                "token_input", "token_output", "token_cache_read", "token_cache_write"
+                                "token_input",
+                                "token_output",
+                                "token_cache_read",
+                                "token_cache_write",
                             )
                         ],
                     )
@@ -1169,12 +1187,16 @@ async def admin_cost_overview(
                 )
             ).all()
             usage = {r.agent_id: r for r in rows}
-        policies = {
-            p.agent_id: dict(p.budget)
-            for p in (
-                await session.execute(select(WakePolicy).where(WakePolicy.agent_id.in_(ids)))
-            ).scalars()
-        } if ids else {}
+        policies = (
+            {
+                p.agent_id: dict(p.budget)
+                for p in (
+                    await session.execute(select(WakePolicy).where(WakePolicy.agent_id.in_(ids)))
+                ).scalars()
+            }
+            if ids
+            else {}
+        )
 
     base = BudgetLimits.from_settings(settings)
     items = []
@@ -1449,23 +1471,17 @@ def _autonomy_event_item(row: Event) -> dict[str, Any]:
     }
 
 
-async def _autonomy_switches(
-    session: Any, agent: AgentRow
-) -> list[dict[str, Any]]:
+async def _autonomy_switches(session: Any, agent: AgentRow) -> list[dict[str, Any]]:
     """每个禁用开关当前是开还是关（值来自真正生效的那份配置）。"""
     gate = await SqlRoleCatalog(session).role_gate(agent.role)
     role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
     raw_override = agent.capabilities_override
-    override = (
-        [str(item) for item in raw_override] if isinstance(raw_override, list) else None
-    )
+    override = [str(item) for item in raw_override] if isinstance(raw_override, list) else None
     capabilities = list(effective_capabilities(tuple(role_capabilities), override))
     web_allowed = await is_web_allowed(session, agent.id)
     enabled = {
         SwitchKey.WEB_ACCESS.value: web_allowed,
-        SwitchKey.STRATEGY_WRITE.value: has_capability(
-            capabilities, CAP_STRATEGY_WRITE
-        ),
+        SwitchKey.STRATEGY_WRITE.value: has_capability(capabilities, CAP_STRATEGY_WRITE),
     }
     return [
         {
@@ -1667,6 +1683,47 @@ async def admin_agent_web_access(
     return api_ok({"agent_id": str(agent_id), "allow_web": body.allow_web})
 
 
+class AdminAgentPermissionModeBody(BaseModel):
+    """逐 agent ACP 权限档位（与 owner 端同一配置与校验）；`mode=null` 清除。"""
+
+    mode: str | None = Field(default=None, max_length=64)
+
+
+@router.put("/agents/{agent_id}/permission-mode")
+async def admin_agent_permission_mode(
+    agent_id: UUID, body: AdminAgentPermissionModeBody, admin: _AdminWriteDep
+):
+    """管理端设置逐 agent 权限档位，provider-aware 校验并落审计。
+
+    不支持的 provider（DSH 不广告权限模式）返回 422；不写 prompt、不放开交易硬闸。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        try:
+            mode = validate_permission_mode(agent.engine, body.mode)
+        except ValueError as exc:
+            raise InvalidArgument(str(exc), code="agent.permission_mode.unsupported") from exc
+        before = await get_permission_mode(session, agent.id)
+        await set_permission_mode(session, agent.id, mode, updated_by=f"admin:{admin.user.id}")
+        state = permission_mode_state(agent.engine, mode)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.agent.permission_mode",
+                subject_type="agent",
+                subject_id=str(agent.id),
+                result="success",
+                detail={"before": before, "after": mode, "provider": agent.engine},
+            ),
+        )
+        await session.commit()
+    return api_ok({"agent_id": str(agent_id), "permission_mode": state})
+
+
 @router.patch("/agents/{agent_id}/autonomy/switch")
 async def admin_agent_autonomy_switch(
     agent_id: UUID, body: AdminAutonomySwitchBody, admin: _AdminWriteDep
@@ -1720,9 +1777,7 @@ async def admin_agent_autonomy_switch(
         gate = await SqlRoleCatalog(session).role_gate(agent.role)
         role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
         raw_override = agent.capabilities_override
-        override = (
-            [str(item) for item in raw_override] if isinstance(raw_override, list) else None
-        )
+        override = [str(item) for item in raw_override] if isinstance(raw_override, list) else None
         planned = plan_strategy_write(
             capabilities=effective_capabilities(tuple(role_capabilities), override),
             role_capabilities=role_capabilities,

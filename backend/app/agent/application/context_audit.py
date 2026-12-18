@@ -557,6 +557,11 @@ def run_payload(run: Any) -> dict[str, Any] | None:
             "billed": getattr(run, "token_billed", None),
             "live": getattr(run, "token_live", None),
             "usage_source": getattr(run, "usage_source", None),
+            # ACP 实报上下文窗口（used/size + 来源 + 观测时间）；None = 未提供
+            "context_used": getattr(run, "context_used", None),
+            "context_size": getattr(run, "context_size", None),
+            "context_source": getattr(run, "context_source", None),
+            "context_updated_at": to_beijing_iso(getattr(run, "context_updated_at", None)),
         },
     }
 

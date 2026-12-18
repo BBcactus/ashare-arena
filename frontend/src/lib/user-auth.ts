@@ -170,6 +170,27 @@ export function fetchAgentDeletePreview(agentId: AgentId) {
 }
 
 /** 详情：基础信息 + 在线状态 + 历史摘要（完整时间线走 `fetchAgentHistory`）。 */
+export interface AgentPermissionModeOption {
+  value: string;
+  label: string;
+  description: string;
+  risk: string;
+}
+
+export interface AgentPermissionModeState {
+  supported: boolean;
+  provider: string;
+  options: AgentPermissionModeOption[];
+  default_mode?: string | null;
+  status?: "supported" | "partial" | "unsupported" | "default" | "configured";
+  reason: string;
+  value: string | null;
+  configured: boolean;
+  source?: "agent" | "default" | "unsupported";
+  enforced_by: string;
+  enforcement?: string;
+}
+
 export type MyAgentDetail = MyAgent & {
   history_summary: AgentHistorySummary;
   /**
@@ -177,6 +198,8 @@ export type MyAgentDetail = MyAgent & {
    * 写入口是 `setAgentWebAccess`（设置抽屉里的开关）。
    */
   allow_web?: boolean;
+  /** 逐 agent ACP 权限档位（provider 原生模式；DSH 明确 supported=false）。 */
+  permission_mode?: AgentPermissionModeState;
 };
 
 export function fetchMyAgent(agentId: AgentId) {
@@ -188,6 +211,14 @@ export function setAgentWebAccess(agentId: AgentId, allowWeb: boolean) {
   return apiPut<unknown>(`/my/agents/${agentId}/web-access`, {
     allow_web: allowWeb,
   });
+}
+
+/** 逐 agent ACP 权限档位（provider 原生 mode id；缺省=默认 full）；provider 不支持时后端 422。 */
+export function setAgentPermissionMode(
+  agentId: AgentId,
+  mode: string | null,
+) {
+  return apiPut<unknown>(`/my/agents/${agentId}/permission-mode`, { mode });
 }
 
 // -- 渠道绑定（`/my/agents/{id}/channels`，S4） ----------------------------

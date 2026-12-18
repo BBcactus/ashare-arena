@@ -39,7 +39,7 @@ HISTORY_LIMIT = 10
 #: ACP 会话记录键前缀，与 listener `session_reuse.session_key` 保持一致。
 ACP_KEY_PREFIX = "acp:"
 #: 有 ACP 适配器的 CLI（`listener/acp/transport.py` 的 `ACP_CLI_NAMES`）。
-ACP_REUSE_CLIS = frozenset({"claude", "codex"})
+ACP_REUSE_CLIS = frozenset({"claude", "codex", "dsh"})
 #: 一轮最长 15 分钟（平台唤醒的 claim 超时），加 2 分钟收尾宽限。
 #: 最近一个 batch 没写 `done/error` 且落在这段时间内，视为"本轮还在跑"。
 ACTIVE_TURN_SECONDS = 17 * 60
@@ -420,7 +420,9 @@ class ListAcpSessions:
             "cli": cli or "",
             "limit": HISTORY_LIMIT,
             "items": items,
-            "message": ("" if supported else "当前执行端没有 ACP 会话（仅 claude / codex 支持）"),
+            "message": (
+                "" if supported else "当前执行端没有 ACP 会话（仅 claude / codex / dsh 支持）"
+            ),
         }
 
 
@@ -435,7 +437,7 @@ class ResumeAcpSession:
             return {
                 "command": "resume",
                 "applied": False,
-                "reason": "当前执行端没有 ACP 会话（仅 claude / codex 支持）",
+                "reason": "当前执行端没有 ACP 会话（仅 claude / codex / dsh 支持）",
             }
         running = await _running_batch(self.conversations, agent_id=agent_id)
         if running is not None:

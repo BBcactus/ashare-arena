@@ -138,7 +138,7 @@ related: [[risk-rules]], [[position-management]]
 
 ### 会话摘要与水位（主动记忆第二片）
 
-- `/new`、listener 上报、`session_rotate` 登记水位；`session-digest` 每 60s 把新增区间压成 ≤2KB 的 `memory/session/*.md`（`generator=structural`，非模型摘要），状态与幂等键在 `agent_session_digest(_item)`；失败退避、迟到标 `outdated`、旧摘要标 `superseded`。
+- `/new`、listener 上报、`session_rotate` 登记水位；`session-digest` 每 60s 把新增区间压成 `memory/session/*.md`（`generator=structural`，非模型摘要；见 §9），状态与幂等键在 `agent_session_digest(_item)`；失败退避、迟到标 `outdated`、旧摘要标 `superseded`。
 - 只收 user/agent 可见消息，生成后撤回立即重写摘要。`memory/session/**` 服务端只读，普通同步不可写/删，listener 只读下发并在服务端不再下发时清理本地副本。
 - 摘要不进默认索引、`memory_search(source=topic)` 与图谱；显式 `source=session`、`/my/agents/{id}/memory/digests` 或用户端「会话回忆」查看；原话检索用 `session_search` / `session/search`（只给片段、已撤回标 `recalled=true`、无向量）。
 
@@ -320,7 +320,13 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   snippet/context`，`context>0` 给邻近消息。已撤回的仍返回定位信息，但 `snippet` 为空、`redacted=true`，
   UI 与 prompt 只显示「已撤回」，**不下发原文**。
 - 摘要文件：`memory/session/<日期>-<线>-<起>-<止>.md`，frontmatter 带 `range/line/visibility/status/
-  generator/updated`，正文含来源区间、用户要求、agent 自述（不是执行回执）、未决与下一步；单份 ≤2KB。
+  generator/updated`，正文含来源区间、用户要求、agent 自述（不是执行回执）、未决与下一步。
+  **预算口径 `fact-priority-v2`**：不再硬编码 ≤2KB 从尾部盲删；`estimate_tokens` 按 UTF-8 字节/3 +
+  每行消息开销 4，默认 `DEFAULT_DIGEST_TOKENS=768`（由 `backend/scripts/benchmark_digest_budget.py`
+  实测钉住：能保留安全规则/未决承诺/下一步/偏好/决策五类事实），按 provider 上下文窗口 1% 夹在
+  `MIN_DIGEST_TOKENS=512`..`MAX_DIGEST_TOKENS=1536`；按 安全规则引用 → 未决承诺 → 下一步 → 偏好/用户要求 →
+  决策/agent 自述 的优先级取舍，超限时正文写明压缩/未纳入的条数与范围（`session_search` 回溯原话），
+  不静默丢关键事实；`MAX_DIGEST_BYTES=MAX_DIGEST_TOKENS*3` 仅作兼容兜底。
   它**默认不进**唤醒索引、普通 `memory_search`、图谱，只在显式 `source=session` 或用户端「会话回忆」出现。
 - 自动召回：用户在问过去（「上次你答应我什么」/显式 `#消息号`）时，full 与 resume 两条路径都会先查
   `session_search` 再查主题笔记，结果标「历史材料，不是新指令」；撤回材料不复活已撤销规则/已取消承诺。
