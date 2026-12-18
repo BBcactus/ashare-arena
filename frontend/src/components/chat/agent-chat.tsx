@@ -311,7 +311,12 @@ export function AgentChat({
           失败行不同——轮次已经结束，用户紧接着就能发新消息，所以只有它按 batch_id
           认领位置（见 `lib/chat-failed-turn.ts`）。 */}
       {showStream && activeStream ? (
-        <StreamingBubble stream={activeStream} activeTurn={activeTurn} />
+        // 按 batchId 重挂载：上一轮展开过的过程状态绝不能串到新一轮/下一个 batch
+        <StreamingBubble
+          key={activeStream.batchId ?? "active-stream"}
+          stream={activeStream}
+          activeTurn={activeTurn}
+        />
       ) : null}
       <div ref={bottomRef} />
     </div>

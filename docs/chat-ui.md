@@ -230,7 +230,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | 已展开（单轮） | 按钮文案「隐藏过程」，恢复该轮思考块与工具卡；摘要不再重复显示 |
 | 失败 / 中断 / 无最终输出 | 状态与错误文案照常显示（失败标签、`stream.error`、`已中断`）；开启时过程默认折叠且可展开查看，终态失败行保留单行错误摘要，不伪装成功（关闭该开关时终态失败行维持旧行为，不渲染过程） |
 | 用户消息 / 纯文本回答（无过程） | 永不折叠、无折叠按钮；`showThinking`/`showTools` 关掉的项不算可折叠过程 |
-| DM / 群聊 / 刷新 | 共用同一用户偏好（`localStorage`）与 `TurnLead` 口径；历史消息无 `turnState` 按 `running=false` 应用当前偏好；每轮展开状态相互独立 |
+| DM / 群聊 / 刷新 | 共用同一用户偏好（`localStorage`）与 `TurnLead` 口径；历史消息无 `turnState` 按 `running=false` 应用当前偏好；每轮展开状态相互独立，流式占位按 `batchId` 重挂载避免切轮串态 |
 
 - 判定纯函数：`frontend/src/lib/chat-process-collapse.ts`；渲染组件：`frontend/src/components/chat/turn-blocks-view.tsx` 的 `TurnLead`。
 - 折叠时过程节点不挂载（只留 `aria-expanded=false` 按钮），长工具列表无额外 DOM/渲染成本；`375px` 下按钮与摘要可换行/截断，不撑破消息列。
