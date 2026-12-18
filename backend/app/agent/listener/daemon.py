@@ -34,6 +34,7 @@ from app.agent.listener.acp import (
     run_acp_streaming,
     session_reuse,
 )
+from app.agent.listener.acp.session_protocol import ACP_RESUME_FAILURE_CODES
 from app.agent.listener.acp.session_reuse import (
     REUSABLE_STOP_REASONS,
     SessionRecord,
@@ -1286,7 +1287,9 @@ class Listener:
             effective_session.update(
                 {
                     "reuse_hit": bool(state.session_reused),
+                    "session_action": "resumed" if state.session_reused else "new",
                     "resume_supported": state.resume_supported,
+                    "resume_method": state.resume_method,
                     "system_channel": state.channel,
                 }
             )
@@ -1590,6 +1593,7 @@ class Listener:
         acp_workdir = workdir
         acp_session_id = ""
         acp_reuse_id = ""
+        acp_resume_error = ""
         acp_reuse_attempted = False
         acp_reuse_reason = ""
         acp_record_raw = ""
@@ -1631,9 +1635,16 @@ class Listener:
             }
         candidate_raw = ""
         candidate: SessionRecord | None = None
-        if active.profile.is_acp and preset.resume:
+        if active.profile.is_acp:
+            # ACP 续用不看 CLI preset 的 `resume`：DSH 只有 ACP 传输、官方能力在
+            # `initialize.sessionCapabilities` 里声明。读不到/损坏都要显式说清。
             candidate_raw = await self.client.cli_session(session_reuse.session_key(cli, line))
             candidate = decode_record(candidate_raw)
+            if candidate_raw and candidate is None:
+                acp_resume_error = (
+                    "上一轮会话记录损坏，无法恢复；本轮未启动新会话，"
+                    "请显式开始新会话（/new）后再发消息"
+                )
         if server_prompt:
             notices = []
             try:
@@ -1907,89 +1918,86 @@ class Listener:
         record = candidate if use_acp else None
         acp_record_raw = candidate_raw if use_acp else ""
         if use_acp:
-            if not preset.resume:
-                acp_reuse_reason = "当前 CLI 不支持续用"
+            acp_workdir_changed = bool(record and record.workdir != acp_workdir)
+            if server_decision:
+                decision_reason = str(server_decision.get("reason") or "")
+                decision_rotate = str(server_decision.get("rotate_reason") or "")
             else:
-                acp_workdir_changed = bool(record and record.workdir != acp_workdir)
-                if server_decision:
-                    decision_reason = str(server_decision.get("reason") or "")
-                    decision_rotate = str(server_decision.get("rotate_reason") or "")
-                else:
-                    decision_reason, decision_rotate = session_reuse_decision(
-                        record,
-                        rebuild_key=rebuild_key,
-                        workdir=acp_workdir,
-                        now=time.time(),
-                        policy=session_policy,
-                        allow_rotate=True,
-                    )
-                acp_reuse_reason = decision_reason
-                if decision_reason:
-                    reset_reason = decision_reason
-                    if record is not None:
-                        reset_record = record
-                if decision_reason.startswith("配置需要重建会话"):
-                    logger.info(
-                        "ACP 会话配置变更，本轮换新会话：cli=%s session=%s",
-                        cli,
-                        record.session_id if record is not None else "-",
-                    )
-                    if writer is not None:
-                        await writer.progress(f"{decision_reason}，已换新会话")
-                if decision_rotate and record is not None:
-                    # 轮次边界：在 `active.run()` 之前归档旧记录；先不盲目清记录，
-                    # 等本轮成功写回新记录/失败收尾时再覆盖或清空，保留并发到达的新请求。
-                    rotation = record
-                    if server_rotate_protocol >= 2 and outstanding_rotate_at > 0:
-                        # 新协议：请求元数据在快照里（记录镜像可能放不下）；用它构造
-                        # 待消费请求，新会话记录写回不再依赖旧记录的 `ra/rr` 镜像。
-                        rotation = replace(
-                            record,
-                            rotate_requested_at=outstanding_rotate_at,
-                            rotate_reason=decision_rotate,
-                            rotate_request_id=outstanding_rotate_id or record.rotate_request_id,
-                        )
-                    rotation_reason = decision_rotate
+                decision_reason, decision_rotate = session_reuse_decision(
+                    record,
+                    rebuild_key=rebuild_key,
+                    workdir=acp_workdir,
+                    now=time.time(),
+                    policy=session_policy,
+                    allow_rotate=True,
+                )
+            acp_reuse_reason = decision_reason
+            if decision_reason:
+                reset_reason = decision_reason
+                if record is not None:
                     reset_record = record
-                    reset_reason = decision_reason or f"会话轮换：{decision_rotate}"
-                    await archive_rotated_session(
-                        self.client,
-                        cli,
-                        candidate_raw,
-                        batch_id=batch_id,
-                        line=line,
-                        clear=False,
+            if decision_reason.startswith("配置需要重建会话"):
+                logger.info(
+                    "ACP 会话配置变更，本轮换新会话：cli=%s session=%s",
+                    cli,
+                    record.session_id if record is not None else "-",
+                )
+                if writer is not None:
+                    await writer.progress(f"{decision_reason}，已换新会话")
+            if decision_rotate and record is not None:
+                # 轮次边界：在 `active.run()` 之前归档旧记录；先不盲目清记录，
+                # 等本轮成功写回新记录/失败收尾时再覆盖或清空，保留并发到达的新请求。
+                rotation = record
+                if server_rotate_protocol >= 2 and outstanding_rotate_at > 0:
+                    # 新协议：请求元数据在快照里（记录镜像可能放不下）；用它构造
+                    # 待消费请求，新会话记录写回不再依赖旧记录的 `ra/rr` 镜像。
+                    rotation = replace(
+                        record,
+                        rotate_requested_at=outstanding_rotate_at,
+                        rotate_reason=decision_rotate,
+                        rotate_request_id=outstanding_rotate_id or record.rotate_request_id,
                     )
-                    logger.info(
-                        "acp.session rotate session=%s cli=%s reason=%s turns=%s total=%s",
-                        record.session_id,
-                        cli,
-                        decision_rotate,
-                        record.turns,
-                        record.total_tokens,
-                    )
-                    if writer is not None:
-                        await writer.progress(f"会话轮换：{decision_rotate}")
-                elif not decision_reason and record is not None:
-                    acp_reuse_id = record.session_id
-                    acp_reuse_attempted = True
-                    acp_session_turns = record.turns
-                    acp_total_tokens = record.total_tokens
-                    if server_rotate_protocol >= 2:
-                        # 新协议：待处理请求在独立意图键里，记录里的旧标记不作数；
-                        # 仅保留 rq 幂等记忆随新记录走。
-                        acp_rotate_requested_at = 0.0
-                        acp_rotate_reason = ""
-                        acp_rotate_request_id = record.rotate_request_id
-                    else:
-                        acp_rotate_requested_at = record.rotate_requested_at
-                        acp_rotate_reason = record.rotate_reason
-                        acp_rotate_request_id = record.rotate_request_id
-                    last_notes_hash = record.notes_hash
-                    prior_ended_at = record.ended_at
-                    prior_system_channel = record.system_channel or (
-                        SYSTEM_CHANNEL_ACP_NEW if record.rebuild_key else SYSTEM_CHANNEL_INLINE
-                    )
+                rotation_reason = decision_rotate
+                reset_record = record
+                reset_reason = decision_reason or f"会话轮换：{decision_rotate}"
+                await archive_rotated_session(
+                    self.client,
+                    cli,
+                    candidate_raw,
+                    batch_id=batch_id,
+                    line=line,
+                    clear=False,
+                )
+                logger.info(
+                    "acp.session rotate session=%s cli=%s reason=%s turns=%s total=%s",
+                    record.session_id,
+                    cli,
+                    decision_rotate,
+                    record.turns,
+                    record.total_tokens,
+                )
+                if writer is not None:
+                    await writer.progress(f"会话轮换：{decision_rotate}")
+            elif not decision_reason and record is not None:
+                acp_reuse_id = record.session_id
+                acp_reuse_attempted = True
+                acp_session_turns = record.turns
+                acp_total_tokens = record.total_tokens
+                if server_rotate_protocol >= 2:
+                    # 新协议：待处理请求在独立意图键里，记录里的旧标记不作数；
+                    # 仅保留 rq 幂等记忆随新记录走。
+                    acp_rotate_requested_at = 0.0
+                    acp_rotate_reason = ""
+                    acp_rotate_request_id = record.rotate_request_id
+                else:
+                    acp_rotate_requested_at = record.rotate_requested_at
+                    acp_rotate_reason = record.rotate_reason
+                    acp_rotate_request_id = record.rotate_request_id
+                last_notes_hash = record.notes_hash
+                prior_ended_at = record.ended_at
+                prior_system_channel = record.system_channel or (
+                    SYSTEM_CHANNEL_ACP_NEW if record.rebuild_key else SYSTEM_CHANNEL_INLINE
+                )
         else:
             if resume_id:
                 if server_decision:
@@ -2188,6 +2196,15 @@ class Listener:
                     # 轮换轮的新会话还没建，prefix 必须是空（不是旧会话的前缀）
                     "prefix": "" if rotation is not None else acp_reuse_id[:8],
                     "reuse_hit": bool(acp_reuse_id),
+                    "session_action": (
+                        "resumed"
+                        if (resume_id or (use_acp and acp_reuse_id))
+                        else "new"
+                    ),
+                    # 能力值等传输层握手后由 SystemPromptState 覆盖；新建/续用以实际回调为准。
+                    "resume_supported": None,
+                    "resume_method": "",
+                    "transport": active.profile.name,
                     "turns": acp_session_turns,
                     "total_tokens": acp_total_tokens,
                     "verdict": acp_reuse_reason,
@@ -2272,6 +2289,7 @@ class Listener:
                 # 的来源（item 243 S1b）——CLI 的会话号要等进程吐出来才知道，而快照是
                 # spawn 前上报的，所以 CLI 的「新开会话」那轮只能是 NULL。
                 resume_session_id=acp_reuse_id if use_acp else resume_id,
+                resume_error=acp_resume_error if use_acp else "",
                 resume_prompt=resume_prompt,
                 # ACP 续用只能带用户消息：上一会话若走 inline 通道（静态段从没进过
                 # systemPrompt/session 历史），续用轮必须重发全量 prompt，否则角色契约
@@ -2341,27 +2359,6 @@ class Listener:
             if use_acp:
                 acp_session_id = result.session_id or acp_session_id
                 acp_session_reused = result.session_reused
-            # 复用超时：adapter 可能已经卡死，换一个新进程、不带复用号重跑本轮。
-            # 复用只是省上下文，绝不能让它把这一轮拖失败（见 acp/transport.AcpReuseTimeout）。
-            if use_acp and result.error_code == "reuse_timeout" and attempt == 0:
-                logger.warning(
-                    "ACP 会话复用超时，换新进程新开会话重跑：%s",
-                    result.stderr.strip()[-200:] or "session/load timeout",
-                )
-                acp_reuse_id = ""
-                acp_session_reused = False
-                acp_session_turns = 0
-                acp_total_tokens = 0
-                acp_rotate_requested_at = 0.0
-                acp_rotate_reason = ""
-                attempt = 1
-                streamed.clear()
-                wake_done_seen = False
-                noop_declared = False
-                if writer is not None:
-                    await writer.start()  # reset：丢掉复用失败前可能流出的半截
-                    await writer.progress("上一轮会话不可用，已新开本轮会话")
-                continue
             # auto 模式：ACP 起不来（adapter 崩了 / 没登录 / 协议对不上）就**本轮降级 cli**，
             # 装了 adapter 却跑不通时至少这一轮对话不丢；显式 --transport acp 不降级（上面已落错）。
             # 是否该降级由边界判定，daemon 只切换实现并重跑本轮。
@@ -2688,7 +2685,17 @@ class Listener:
                         result.session_id,
                     )
             else:
-                if rotation is not None and (not rotation_done or pending_rotate is not None):
+                if result.error_code in ACP_RESUME_FAILURE_CODES and acp_record_raw:
+                    # 恢复上一轮会话失败是明确的「本轮失败」：旧记录必须保留，
+                    # 下一轮仍按同一 session 显式失败/恢复，绝不悄悄清成新会话。
+                    logger.warning(
+                        "ACP 会话恢复失败（code=%s session=%s），保留旧记录，不自动新建",
+                        result.error_code,
+                        decode_record(acp_record_raw).session_id
+                        if decode_record(acp_record_raw)
+                        else "-",
+                    )
+                elif rotation is not None and (not rotation_done or pending_rotate is not None):
                     # 新会话没跑成，或轮换回执/并发请求还没落进新记录：保留旧记录
                     # （含未消费的 `ra/rr`），下一轮重试。这里清空会把「换会话」
                     # 请求和可续用的旧会话一起丢掉。
@@ -2716,14 +2723,6 @@ class Listener:
         ):
             await self.client.report_session_switch(
                 reason=reset_reason,
-                mode=session_policy.mode,
-                transport=active.profile.name,
-                session_id=result.session_id or "",
-            )
-        elif result.load_failed:
-            # 复用判定通过、session/load 未预期失败：算一次非计划换会话，原因必须可查。
-            await self.client.report_session_switch(
-                reason="上一轮会话恢复失败（session/load），已新开会话",
                 mode=session_policy.mode,
                 transport=active.profile.name,
                 session_id=result.session_id or "",

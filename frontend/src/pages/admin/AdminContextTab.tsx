@@ -51,6 +51,7 @@ import {
 import {
   contextEmptyState,
   contextSessionRow,
+  environmentLabel,
   type ContextEmptyState,
   type ContextSessionListParams,
 } from "@/lib/context-audit";
@@ -388,10 +389,10 @@ function CliSessions({ agentId }: { agentId: AgentId }) {
                 <TableHead className="w-[13%]">会话 / 轮数</TableHead>
                 <TableHead className="w-[19%]">起止 / 时长</TableHead>
                 <TableHead className="w-[10%]">注入</TableHead>
-                <TableHead className="w-[18%]">换会话原因</TableHead>
-                <TableHead className="w-[14%] text-right tabular-nums">Token</TableHead>
-                <TableHead className="w-[15%]">来源</TableHead>
-                <TableHead className="w-[11%]">端口</TableHead>
+                <TableHead className="w-[18%]">动作 / 换会话原因</TableHead>
+                <TableHead className="w-[13%] text-right tabular-nums">Token</TableHead>
+                <TableHead className="w-[14%]">来源</TableHead>
+                <TableHead className="w-[14%]">端口 / 恢复</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -418,6 +419,12 @@ function CliSessions({ agentId }: { agentId: AgentId }) {
                       <div className="mt-1 text-muted-foreground">续用 <span className="tabular-nums">{item.resume_used}</span></div>
                     </TableCell>
                     <TableCell className="text-xs leading-relaxed">
+                      <Badge
+                        variant={item.last_session_action === "resumed" ? "default" : "outline"}
+                        className="mb-1 whitespace-nowrap font-normal"
+                      >
+                        {view.lastAction}
+                      </Badge>
                       <span className="line-clamp-2 break-all" title={view.verdictFull ?? undefined}>
                         {view.verdict}
                       </span>
@@ -432,8 +439,9 @@ function CliSessions({ agentId }: { agentId: AgentId }) {
                           view.environmentMuted && "text-muted-foreground"
                         )}
                       >
-                        <div className="truncate" title={view.environment}>{[item.transport.toUpperCase(), item.cli].filter(Boolean).join(" · ") || "—"}</div>
+                        <div className="truncate" title={view.environment}>{environmentLabel(item.transport, item.cli)}</div>
                         <div className="mt-1 truncate text-muted-foreground" title={view.listenerVersion}>{view.listenerVersion}</div>
+                        <div className="mt-1 truncate text-muted-foreground" title={`恢复：${view.resumeCapability}`}>恢复：{view.resumeCapability}</div>
                       </div>
                       {item.load_failed > 0 ? (
                         <div className="text-destructive">

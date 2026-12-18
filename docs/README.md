@@ -32,6 +32,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 改 token 计量 / 预算闸 | [cost-budget](cost-budget.md) | [agent-listener](agent-listener.md) 计量与单 run 闸 → [event-catalog](event-catalog.md) 的 `budget.*` → [data-model](data-model.md) run_record |
 | 查某个事件怎样产生、投给谁、为什么没有唤醒 | [事件订阅、投递与消费](event-subscription-flow.md) | [事件类型目录](event-catalog.md) → [唤醒流转](agent-wake-flow.md) → [站内信分发](notification.md) |
 | 查某轮 agent 到底收到了什么 prompt | [prompt-management](prompt-management.md) | [agent-context-management](design/agent-context-management.md)（按 CLI 会话看）→ [agent-wake-flow](agent-wake-flow.md) §4 prompt 拼接 → [agent-memory](agent-memory.md) |
+| 接/改执行端 transport 与会话续用 | [provider-session-capability-matrix](provider-session-capability-matrix.md) | [agent-listener](agent-listener.md) §13.8 → [admin-console](admin-console.md) 上下文 → [api-reference](api-reference.md) session-policy / context-sessions |
 | 改角色类型 / 做非交易 agent | [role-kinds](role-kinds.md) | [risk-control](risk-control.md) 授权节 → [mcp-tools](mcp-tools.md) 工具清单闸 → [agent-listener](agent-listener.md) prompt 分支 → [data-model](data-model.md) role 节 |
 | 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
 | 改飞书渠道接入（每 agent 一个应用 + 长连接） | [channel-redesign-feishu-long-connection](design/channel-redesign-feishu-long-connection.md) | [channel-config-surface](design/channel-config-surface.md)（配置面现状）→ [event-driven-channels-feishu](design/event-driven-channels-feishu.md)（投递账本） |
@@ -118,6 +119,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |
 | [agent-proactive-memory](design/agent-proactive-memory.md) | 主动记忆（定稿，分片实施中）：核心锚点与场景必取 / 机械记忆触发→检查→动作→结果 / 会话续用策略与跨日刷新 / 软配置每轮下发 / 最小交接卡 / 静默补看与异构合批契约 / 近 60 日涨停案例 / `memory/session/` 异步摘要与水位 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 / 安装器五项体检 / ACP adapter 与传输降级（§13.8） |
+| [provider-session-capability-matrix](provider-session-capability-matrix.md) | Coding Agent 会话/ACP 能力矩阵（DSH、ZCode、Pi、QwenPaw、Qoder、WorkBuddy 官方核实）：MCP·permission·stream·cancel·storage·context·usage，Arena 四层拆分 |
 | [cost-budget](cost-budget.md) | token 计量口径 / 三级硬闸（单 run·单 agent 日·单 room 日）/ 成本视图 |
 | [agent-lifecycle](agent-lifecycle.md) | agent 身份与状态迁移 |
 | [agent-onboarding](agent-onboarding.md) | 首次配置向导 / 与 owner 的初始化问答 / agent 自读的接入七步（`/api/v1/install.md`、`/api/v1/install/{engine}.md`、技能包 `/api/v1/skill.zip`） |

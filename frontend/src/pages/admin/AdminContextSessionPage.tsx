@@ -74,6 +74,8 @@ import {
   contextSessionRow,
   contextTurnRow,
   countStaticHashRebuilds,
+  resumeCapabilityLabel,
+  transportLabel,
   eventKindLabel,
   formatDurationMs,
   pickAdjacentTurnPair,
@@ -697,6 +699,7 @@ export function AdminContextSessionPage() {
               <div className="mb-1 text-xs text-muted-foreground">Prompt 注入</div>
               <div className="text-sm font-medium tabular-nums">新会话 {formatChars(detail.session.full_used)}</div>
               <div className="mt-1 text-xs tabular-nums text-muted-foreground">续用 {formatChars(detail.session.resume_used)}</div>
+              <div className="mt-1 text-xs text-muted-foreground">最近动作 {view.lastAction}</div>
             </div>
             <div>
               <div className="mb-1 text-xs text-muted-foreground">静态段变更</div>
@@ -736,17 +739,22 @@ export function AdminContextSessionPage() {
                         ? "已启用"
                         : "未启用"}
                     {" · 会话恢复："}
-                    {detail.session_policy.capabilities.session_recovery.supported ===
-                    "supported"
-                      ? "支持"
-                      : detail.session_policy.capabilities.session_recovery.supported ===
-                          "unsupported"
-                        ? "不支持"
-                        : "未知"}
+                    {resumeCapabilityLabel(
+                      detail.session_policy.capabilities.session_recovery.supported ===
+                        "supported"
+                        ? true
+                        : detail.session_policy.capabilities.session_recovery.supported ===
+                            "unsupported"
+                          ? false
+                          : null,
+                      detail.session_policy.capabilities.session_recovery.resume_method
+                    )}
                     {detail.session_policy.capabilities.session_recovery.observed_transport &&
-                    detail.session_policy.capabilities.session_recovery
-                      .observed_transport !== "unknown"
-                      ? ` · 最近 ${detail.session_policy.capabilities.session_recovery.observed_transport}`
+                    detail.session_policy.capabilities.session_recovery.observed_transport !==
+                      "unknown"
+                      ? ` · 最近 ${transportLabel(
+                          detail.session_policy.capabilities.session_recovery.observed_transport
+                        )}`
                       : ""}
                   </span>
                 ) : null}
@@ -854,6 +862,7 @@ export function AdminContextSessionPage() {
                         ) : (
                           <span className="text-xs text-muted-foreground">未发送</span>
                         )}
+                        <div className="mt-1 text-[10px] text-muted-foreground">动作 {row.sessionAction}</div>
                       </TableCell>
                       <TableCell className="text-xs" title={turn.origin}>
                         <div className="truncate">{row.origin}</div>

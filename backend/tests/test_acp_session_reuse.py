@@ -1,7 +1,8 @@
-"""ACP 跨轮会话复用：记录编码 / 复用闸 / `session/load` 与降级 / daemon 落库。
+"""ACP 跨轮会话复用：记录编码 / 复用闸 / `session/list`+`session/load|resume` / daemon 落库。
 
 策略对齐 CLI 长期续用：默认一直复用（不设空闲窗口），只有开关关掉、workdir 变了、
-上轮异常收尾、显式窗口过期才新开。复用失败一律降级新开，绝不让轮次失败。
+上轮异常收尾、显式窗口过期才新开。显式要恢复却失败（不支持/丢失/超时/协议错）是
+明确终态：本轮失败、旧记录保留、绝不悄悄 `session/new`，用户显式 `/new` 再开始。
 """
 
 from __future__ import annotations
@@ -468,9 +469,10 @@ async def test_transport_reuses_session_and_drops_history_replay(tmp_path: Path)
     assert prompt["params"]["prompt"][0]["text"] == "RESUME-PROMPT 增量"
 
 
-async def test_transport_falls_back_to_new_session_when_load_rejected(
+async def test_transport_load_rejection_fails_explicitly_without_new_session(
     tmp_path: Path,
 ) -> None:
+    """显式恢复被 adapter 拒绝：本轮明确失败，不悄悄 `session/new`。"""
     script = _adapter(tmp_path, cap=True, load="error")
 
     result, bucket = await _run(
@@ -480,32 +482,30 @@ async def test_transport_falls_back_to_new_session_when_load_rejected(
         resume_prompt="RESUME-PROMPT 增量",
     )
 
-    assert result.error_code == "" and result.stop_reason == "end_turn"
+    assert result.error_code == "reuse_failed"
     assert result.session_reused is False
-    assert result.session_id == "sess-new"
-    assert bucket["text"] == ["新内容"]
-    assert "上一轮会话不可用，已新开本轮会话" in bucket["progress"]
-
+    assert result.session_id == ""
+    assert result.load_failed is False
+    assert bucket.get("text", []) == []
+    assert "请显式开始新会话后再发消息" in result.stderr
     methods = [m["method"] for m in _methods(tmp_path)]
-    assert methods[:3] == ["initialize", "session/load", "session/new"]
-    prompt = next(m for m in _methods(tmp_path) if m["method"] == "session/prompt")
-    # 降级新开时不能用增量 prompt（新会话里没有四段上下文）
-    sent = prompt["params"]["prompt"][0]["text"]
-    # 恢复失败的新会话要和上一会话断开：全量 prompt 后明确「旧会话步骤以本轮为准」
-    assert sent.startswith("FULL-PROMPT 四段上下文")
-    assert "上一轮会话恢复失败" in sent and "以本轮任务为准" in sent
+    assert methods == ["initialize", "session/load"]
 
 
-async def test_transport_skips_load_when_adapter_lacks_capability(tmp_path: Path) -> None:
+async def test_transport_lacks_resume_capability_fails_explicitly(tmp_path: Path) -> None:
+    """adapter 未声明恢复能力：显式 reuse_unsupported，不回退新会话。"""
     script = _adapter(tmp_path, cap=False)
 
     result, bucket = await _run(
         tmp_path, script, resume_session_id="sess-old", resume_prompt="增量"
     )
 
-    assert result.error_code == "" and result.session_reused is False
-    assert "session/load" not in [m["method"] for m in _methods(tmp_path)]
-    assert "adapter 不支持会话复用，已新开本轮会话" in bucket["progress"]
+    assert result.error_code == "reuse_unsupported"
+    assert result.session_reused is False
+    assert result.session_id == ""
+    assert bucket.get("text", []) == []
+    assert "当前 ACP adapter 未声明会话恢复能力" in result.stderr
+    assert [m["method"] for m in _methods(tmp_path)] == ["initialize"]
 
 
 async def test_transport_initialize_timeout_reports_timeout_not_unbound(
@@ -887,32 +887,51 @@ async def test_daemon_reuse_switch_off_keeps_record_but_skips_load(
     assert client.session_writes[0] != ""
 
 
-async def test_daemon_dirty_record_falls_back_to_new_session(
+async def test_daemon_dirty_record_fails_explicitly_and_keeps_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """损坏记录不能假装没有：显式恢复失败、保留原记录、不悄悄新建。"""
     from app.agent.listener import daemon as listener_mod
 
     client = ReuseClient({session_key("claude"): "{not-json"})
     listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
     calls: list[dict] = []
-    monkeypatch.setattr(listener_mod, "run_acp_streaming", _fake_acp(calls, [_result()]))
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(
+            calls,
+            [
+                _result(
+                    exit_code=1,
+                    session_id="",
+                    error_code="reuse_failed",
+                    stderr="上一轮会话记录损坏；本轮未启动新会话，请显式开始新会话（/new）后再发消息",
+                )
+            ],
+        ),
+    )
 
     outcome = await listener._run_session(_ITEM)
 
-    assert outcome is not None and outcome.outcome == "acted"
+    assert outcome is not None and outcome.outcome == "blocked"
+    assert len(calls) == 1
     assert calls[0]["resume_session_id"] == ""
-    assert "## 你是谁" in calls[0]["prompt"]
-    # 脏数据不当可续记录用：本轮直接新开并覆盖落库
-    stored = decode_record(client.sessions[session_key("claude")])
-    assert stored is not None and stored.session_id == "sess-new"
+    assert "记录损坏" in calls[0]["resume_error"]
+    assert client.session_writes == []
+    assert client.sessions[session_key("claude")] == "{not-json"
+    errors = [e["payload"] for _, e in client.batches if e["kind"] == "error"]
+    assert errors and errors[-1]["code"] == "reuse_failed"
+    assert "显式开始新会话" in errors[-1]["message"]
 
 
-async def test_daemon_retries_with_new_session_after_reuse_timeout(
+async def test_daemon_reuse_timeout_fails_without_retry_or_new_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.agent.listener import daemon as listener_mod
 
     client = _seeded_client(tmp_path)
+    before = client.sessions[session_key("claude")]
     listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
     calls: list[dict] = []
     monkeypatch.setattr(
@@ -925,23 +944,25 @@ async def test_daemon_retries_with_new_session_after_reuse_timeout(
                     exit_code=1,
                     session_id="",
                     error_code="reuse_timeout",
-                    stderr="session/load 超时",
-                ),
-                _result(session_id="sess-new"),
+                    stderr="session/load 超时；本轮未启动新会话，请显式开始新会话后再发消息",
+                )
             ],
         ),
     )
 
     outcome = await listener._run_session(_ITEM)
 
-    assert outcome is not None and outcome.outcome == "acted"
-    assert len(calls) == 2
+    assert outcome is not None and outcome.outcome == "blocked"
+    assert len(calls) == 1
     assert calls[0]["resume_session_id"] == "sess-old"
-    assert calls[1]["resume_session_id"] == ""
-    progress = [e["payload"]["message"] for _, e in client.batches if e["kind"] == "progress"]
-    assert "上一轮会话不可用，已新开本轮会话" in progress
-    stored = decode_record(client.sessions[session_key("claude")])
-    assert stored is not None and stored.session_id == "sess-new"
+    assert client.session_writes == []
+    assert client.sessions[session_key("claude")] == before
+    assert not any(
+        "已新开本轮会话" in str(e.get("payload", {}).get("message", ""))
+        for _, e in client.batches
+    )
+    errors = [e["payload"] for _, e in client.batches if e["kind"] == "error"]
+    assert errors and errors[-1]["code"] == "reuse_timeout"
 
 
 # --- 独立 room session（断点 9）：room 轮走自己的会话线，不碰 DM ------------------

@@ -28,6 +28,13 @@ from typing import Any
 from app.agent.domain.local_tools import LOCAL_TOOLS_DISABLED_HINT
 from app.agent.listener import __version__
 from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
+from app.agent.listener.acp.session_protocol import (
+    AcpSessionCapabilities,
+    find_listed_session,
+    parse_session_list,
+    session_list_params,
+    session_resume_params,
+)
 from app.agent.listener.acp.transport import (
     ACP_PROTOCOL_VERSION,
     CANCEL_GRACE_SECONDS,
@@ -38,6 +45,7 @@ from app.agent.listener.acp.transport import (
     AcpAdapterExited,
     AcpMapper,
     AcpProtocolError,
+    AcpResumeError,
     AcpReuseTimeout,
     JsonSink,
     SystemPromptSink,
@@ -102,6 +110,7 @@ class _Turn:
     prompt: str
     session_id: str
     resume_session_id: str
+    resume_error: str
     resume_prompt: str
     resume_has_system: bool
     system_prompt: str
@@ -213,6 +222,7 @@ class _NativeConnection:
         self.initialized = False
         self.init_result: dict[str, Any] = {}
         self.capabilities: Mapping[str, Any] = {}
+        self.session_caps = AcpSessionCapabilities()
         self.can_load = False
         self.can_resume = False
         self.system_capable = False
@@ -493,17 +503,9 @@ class _NativeConnection:
             else None
         )
         self.supports_http_mcp = bool(isinstance(mcp_caps, Mapping) and mcp_caps.get("http"))
-        session_caps = (
-            self.capabilities.get("sessionCapabilities")
-            if isinstance(self.capabilities, Mapping)
-            else None
-        )
-        self.can_load = bool(
-            isinstance(self.capabilities, Mapping) and self.capabilities.get("loadSession") is True
-        )
-        self.can_resume = bool(
-            isinstance(session_caps, Mapping) and isinstance(session_caps.get("resume"), Mapping)
-        )
+        self.session_caps = AcpSessionCapabilities.from_agent_capabilities(self.capabilities)
+        self.can_load = self.session_caps.load_session
+        self.can_resume = self.session_caps.resume
         self.initialized = True
 
     async def _prepare_session(
@@ -529,11 +531,11 @@ class _NativeConnection:
         system_channel = SYSTEM_CHANNEL_INLINE
         session_result: dict[str, Any] = {}
         resume_id = turn.resume_session_id
-        resume_method = (
-            "session/load" if self.can_load else ("session/resume" if self.can_resume else "")
-        )
+        if turn.resume_error:
+            raise AcpResumeError("reuse_failed", turn.resume_error)
+        resume_method = self.session_caps.resume_method
         if resume_id and resume_id == self.active_session_id and resume_id in self.sessions:
-            # 常驻进程里的同一个 session：无需 load/new，状态留存在 adapter 内存中。
+            # 常驻进程里的同一个 session：无需 load/resume，状态留存在 adapter 内存中。
             session_result = self.sessions[resume_id]
             acp_session_id = resume_id
             status["session_reused"] = True
@@ -542,59 +544,110 @@ class _NativeConnection:
                 await turn.on_progress("已复用上一轮会话")
         elif resume_id:
             if not resume_method:
-                load_failed = True
+                raise AcpResumeError(
+                    "reuse_unsupported",
+                    "当前 ACP adapter 未声明会话恢复能力（session/resume 或 loadSession），"
+                    f"无法续接上一轮会话 {resume_id}；本轮未启动新会话，"
+                    "请显式开始新会话后再发消息",
+                )
+            if self.session_caps.list_sessions:
+                seen_cursors: set[str] = set()
+                cursor = ""
+                matched = False
+                while True:
+                    try:
+                        listed = await asyncio.wait_for(
+                            self.request(
+                                "session/list",
+                                session_list_params(str(turn.cwd), cursor=cursor),
+                            ),
+                            timeout=min(turn.timeout, SESSION_LOAD_TIMEOUT_SECONDS),
+                        )
+                        page_sessions, next_cursor = parse_session_list(listed)
+                        matched = find_listed_session(page_sessions, resume_id, cwd=str(turn.cwd))
+                    except TimeoutError:
+                        logger.warning(
+                            "ACP session/list 超时（session=%s），放弃本进程，本轮不新建会话",
+                            resume_id,
+                        )
+                        await self.close()
+                        raise AcpReuseTimeout(
+                            "session/list 超时；本轮未启动新会话，请显式开始新会话后再发消息"
+                        ) from None
+                    except (
+                        _AcpRpcError,
+                        AcpProtocolError,
+                        AcpAdapterExited,
+                        OSError,
+                        TypeError,
+                        ValueError,
+                    ) as exc:
+                        raise AcpResumeError(
+                            "reuse_failed",
+                            "上一轮 ACP 会话校验失败（session/list）："
+                            f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
+                            "本轮未启动新会话，请显式开始新会话后再发消息",
+                        ) from exc
+                    if matched or not next_cursor or next_cursor in seen_cursors:
+                        break
+                    seen_cursors.add(cursor)
+                    cursor = next_cursor
+                if not matched:
+                    raise AcpResumeError(
+                        "reuse_not_found",
+                        f"上一轮 ACP 会话 {resume_id} 在当前工作目录的持久会话中"
+                        "不存在（session/list 未找到）；本轮未启动新会话，"
+                        "请显式开始新会话后再发消息",
+                    )
+            status["suppress_updates"] = True
+            load_params: dict[str, Any] = {
+                "sessionId": resume_id,
+                **session_resume_params(turn.cwd, servers),
+            }
+            try:
+                loaded = await asyncio.wait_for(
+                    self.request(resume_method, load_params),
+                    timeout=min(turn.timeout, SESSION_LOAD_TIMEOUT_SECONDS),
+                )
+                session_result = loaded if isinstance(loaded, dict) else {}
+                # DSH `session/resume` 合法回包可能只有 configOptions，不要求回显 sessionId。
+                acp_session_id = resume_id
+                status["session_reused"] = True
+                system_channel = SYSTEM_CHANNEL_REUSED
                 logger.info(
-                    "ACP adapter 未声明 loadSession/sessionCapabilities.resume，本轮新开会话（cli=%s session=%s）",
+                    "ACP 会话复用成功：cli=%s method=%s adapter_session=%s origin_session=%s",
                     turn.cli,
-                    resume_id,
+                    resume_method,
+                    acp_session_id,
+                    turn.session_id or "-",
                 )
                 if turn.on_progress is not None:
-                    await turn.on_progress("adapter 不支持会话复用，已新开本轮会话")
-            else:
-                status["suppress_updates"] = True
-                load_params: dict[str, Any] = {
-                    "sessionId": resume_id,
-                    "cwd": str(turn.cwd),
-                    "mcpServers": servers,
-                }
-                try:
-                    loaded = await asyncio.wait_for(
-                        self.request(resume_method, load_params),
-                        timeout=min(turn.timeout, SESSION_LOAD_TIMEOUT_SECONDS),
-                    )
-                    session_result = loaded if isinstance(loaded, dict) else {}
-                    acp_session_id = resume_id
-                    status["session_reused"] = True
-                    system_channel = SYSTEM_CHANNEL_REUSED
-                    logger.info(
-                        "ACP 会话复用成功：cli=%s method=%s adapter_session=%s origin_session=%s",
-                        turn.cli,
-                        resume_method,
-                        acp_session_id,
-                        turn.session_id or "-",
-                    )
-                    if turn.on_progress is not None:
-                        await turn.on_progress("已复用上一轮会话")
-                except TimeoutError:
-                    logger.warning("ACP 会话复用超时（session=%s），放弃本进程", resume_id)
-                    await self.close()
-                    raise AcpReuseTimeout(f"{resume_method} 超时") from None
-                except (
-                    _AcpRpcError,
-                    AcpProtocolError,
-                    AcpAdapterExited,
-                    OSError,
-                    ValueError,
-                ) as exc:
-                    logger.warning(
-                        "ACP 会话复用失败（session=%s）：%s；本轮新开会话",
-                        resume_id,
-                        redact_secrets(str(exc)) or exc.__class__.__name__,
-                    )
-                    load_failed = True
-                    session_result = {}
-                    if turn.on_progress is not None:
-                        await turn.on_progress("上一轮会话不可用，已新开本轮会话")
+                    await turn.on_progress("已复用上一轮会话")
+            except TimeoutError:
+                logger.warning("ACP 会话复用超时（session=%s），放弃本进程", resume_id)
+                await self.close()
+                raise AcpReuseTimeout(
+                    f"{resume_method} 超时；本轮未启动新会话，请显式开始新会话后再发消息"
+                ) from None
+            except (
+                _AcpRpcError,
+                AcpProtocolError,
+                AcpAdapterExited,
+                OSError,
+                ValueError,
+            ) as exc:
+                logger.warning(
+                    "ACP 会话复用失败（session=%s，method=%s）：%s；本轮不新建会话",
+                    resume_id,
+                    resume_method,
+                    redact_secrets(str(exc)) or exc.__class__.__name__,
+                )
+                raise AcpResumeError(
+                    "reuse_failed",
+                    f"上一轮 ACP 会话 {resume_id} 恢复失败（{resume_method}）："
+                    f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
+                    "本轮未启动新会话，请显式开始新会话后再发消息",
+                ) from exc
         if not acp_session_id:
             new_params: dict[str, Any] = {
                 "cwd": str(turn.cwd),
@@ -814,7 +867,8 @@ class _NativeConnection:
                     context_session_id=acp_session_id,
                     load_failed=load_failed,
                     session_reused=bool(status["session_reused"]),
-                    resume_supported=bool(self.can_load or self.can_resume),
+                    resume_supported=self.session_caps.resume_supported,
+                    resume_method=self.session_caps.resume_method,
                 )
             )
         prompt_text = (
@@ -994,6 +1048,9 @@ class _NativeConnection:
             except AcpProtocolError as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = classify_error(str(exc))
+            except AcpResumeError as exc:
+                status["error"] = redact_secrets(str(exc))
+                status["error_code"] = exc.code
             except AcpReuseTimeout as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = "reuse_timeout"
@@ -1206,6 +1263,7 @@ async def run_native_acp_streaming(
     cwd: Path,
     session_id: str = "",
     resume_session_id: str = "",
+    resume_error: str = "",
     resume_prompt: str = "",
     resume_has_system: bool = True,
     system_prompt: str = "",
@@ -1276,6 +1334,7 @@ async def run_native_acp_streaming(
         prompt=prompt,
         session_id=session_id,
         resume_session_id=resume_session_id,
+        resume_error=resume_error,
         resume_prompt=resume_prompt,
         resume_has_system=resume_has_system,
         system_prompt=system_prompt,

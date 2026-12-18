@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-18
+updated: 2026-12-19
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -932,26 +932,35 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
 `rebuild_key` 未变 → 时间记录可信 → 按 `session_policy` 判定（`daily` 跨北京日 / `idle` 超窗才
 重建，`continuous` 跨日不重建）。命中后：
 
-1. `session/load`（参数 `{sessionId, cwd, mcpServers}`，以 adapter 协议定义为准）在读到的
-   `agentCapabilities.loadSession === true` 时才发；未声明就跳过，直接 `session/new`。
-2. **回放抑制**：两个 adapter 的 `session/load` 都会把整段历史以 `session/update` 回放，
-   listener 在 load 期间丢弃所有 update，否则旧回答会当成新 `text` 再流一遍。
+1. **恢复能力只认 ACP `initialize` 握手事实**：`agentCapabilities.loadSession === true`
+   走 `session/load`；否则看 `agentCapabilities.sessionCapabilities.resume` 是否为对象
+   （空对象 `{}` 也是支持，不能按布尔值判假）走 `session/resume`。两者都未声明就明确失败
+   （`error_code=reuse_unsupported`），**不按 CLI 名称推断、也不悄悄 `session/new`**。
+   DSH 0.3.0-rc.4 官方 ACP 声明 `{close:{}, list:{}, resume:{}}`、不声明 `loadSession`，
+   因此走 `session/list`（分页，`cwd` 精确物理目录匹配，只认完全相同的 `sessionId`，不选
+   「最近一条」）→ `session/resume`（`{sessionId, cwd, mcpServers}`；回复只要求
+   `configOptions`，不要求回显 `sessionId`）。持久会话存储要求同 profile/store root、
+   同 cwd、会话非活跃；映射仍存在 `acp:<cli>`，所以跨 Listener 重启只要同 agent/cwd/profile
+   就能用官方 `session/list` + `session/resume` 接上。DSH 每轮成功后尽力发 `session/close`
+   （失败只告警，不把成功轮变成失败）。
+2. **回放抑制与本地回放**：`session/load` 以及兼容 adapter 可能在恢复期间用 `session/update`
+   回放旧历史，listener 在 list/resume/load 期间丢弃全部 update（DSH 官方 `session/resume`
+   本身不回放），旧回答不会当成本轮新 `text` 再流一遍。Arena 既有对话记录由消息/事件表
+   独立展示，不依赖 ACP 回放，也不要求 `session/load`。
 3. 复用命中时本轮 prompt 用 `build_resume_prompt`（增量：来源/事件/会话号/现在/指令/授权），
    不重灌 `build_prompt` 的全量上下文；未命中走全量。两个版本都落 `runs/<session>/prompt.md`
    与 `prompt.full.md`，复用失败时能对账「实际发了什么」。
-4. load 失败（不支持、会话不存在、协议错、超时）**一律降级新会话**，轮次不失败：
-   - 普通失败：同一个 adapter 进程直接新开，发一条 progress「上一轮会话不可用，已新开本轮会话」；
-   - 超时：adapter 可能已经卡死，杀进程树后重跑一次（`error_code=reuse_timeout` → daemon 清
-     复用号、`attempt=1`、重发全量 prompt），progress 同一句话。
-
-   两段阈值**各自独立**：每次 RPC 都有自己的 `wait_for` 与完整时限，互不扣减。
-   `initialize` / `session/new` 用 `HANDSHAKE_TIMEOUT_SECONDS`（含进程启动，慢机器上偶尔要
-   几秒），`session/load` 用 `SESSION_LOAD_TIMEOUT_SECONDS`；拆开只是让两段能分别调、分别测，
-   默认值都是 60s。握手阶段失败按原分类收场：超时 → `timed_out`（不写 `error_code`），
-   RPC 错误 → `protocol`，进程退出 → `crash`；这三种都不会写 `reuse_timeout`、不会置
-   `load_failed`，也不会出现「复用失败」的用户文案。旧实现把 `load_failed` 初值放在
-   `session/load` 之前，握手先失败时收尾会读未绑定变量抛 `UnboundLocalError`（两个新增用例
-   在基线上确定性复现），把真实原因盖成「这轮莫名失败」（listener 1.2.25 修）。
+4. **恢复失败明确失败、不降级新会话**：不支持（`reuse_unsupported`）、`session/list` 中找不到
+   或 cwd/profile 不匹配（`reuse_not_found`）、记录损坏/畸形响应/RPC 错（`reuse_failed`）、
+   超时（`reuse_timeout`）都直接让本轮报错并保留原记录；绝不自动 `session/new`，也不重试
+   成新会话。用户/Admin 在 UI 看到明确失败，需显式 `开始新会话`/chat `/new` 才新开，
+   不会因为一次失败静默丢掉旧会话映射或重复发送。既有 `load_failed` 仅为旧记录兼容，
+   新路径不再置真。
+   两段阈值**各自独立**：`initialize` / `session/new` 用 `HANDSHAKE_TIMEOUT_SECONDS`，
+   `session/list` / `session/resume` / `session/load` 用 `SESSION_LOAD_TIMEOUT_SECONDS`，
+   默认都是 60s；恢复超时杀进程树后报 `reuse_timeout`，不重跑。
+   `SystemPromptState` 透传 `resume_supported` / `resume_method`，Admin 快照据此显示实际
+   传输 ACP/CLI、恢复能力与每轮新会话/续用动作；没有上报时是未知，不按 CLI 名猜。
 
 **可观测**：`turn.timing.acp_session_reused`（true/false）＋ listener 一行
 `acp.session session=<id> cli=<cli> reused=<bool> reason=<原因>`。日志不打印会话号之外的上下文内容。
@@ -970,7 +979,7 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
 | 指令 | 行为 |
 |---|---|
 | `/new` | 当前 ACP 记录（`turns>=1`）先归档进 `acp:<cli>:history`，再清 `acp:<cli>`、默认线轮换意图 `rt:<cli>` 与 CLI 裸键 `<cli>`；**不落消息、不投事件、不唤醒**，只回一条命令结果（前端 toast）。下一轮 `session/new` |
-| `/resume` | 无参：按「时间 / 轮数 / 累计吞吐 / 首条摘要」列最近 10 条（摘要取自该会话 `batch_id` 的首条用户消息，没有就只给时间与轮数）；带序号或会话 id 前缀：把那条记录剥掉待处理轮换标记后写回 `acp:<cli>`，并清默认线待处理轮换意图（保留 `rq` 记忆），下一轮复用闸与 `session/load` 完全沿用 13.8.1，本片不重复判断 |
+| `/resume` | 无参：按「时间 / 轮数 / 累计吞吐 / 首条摘要」列最近 10 条（摘要取自该会话 `batch_id` 的首条用户消息，没有就只给时间与轮数）；带序号或会话 id 前缀：把那条记录剥掉待处理轮换标记后写回 `acp:<cli>`，并清默认线待处理轮换意图（保留 `rq` 记忆），下一轮复用闸与 `session/load` / `session/resume` 完全沿用 13.8.1，本片不重复判断 |
 
 **历史存哪**：同一个 `cli_sessions` JSONB 的 `acp:<cli>:history` 键，值是
 `[{"raw": "<原记录字符串>", "b": "<batch_id>"}]`（最新在前，上限 10，同 session_id 去重、
@@ -1002,8 +1011,8 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
   `run_native_acp_streaming`，调用方传入的 legacy `acp_runner` 只用于 `acp` profile、不能覆盖
   native dispatch。同一进程内多轮复用同一 ACP session；`resume_session_id` 与当前会话一致时
   不再 `session/load`/`new`，否则按 adapter 能力 `session/load` 或 v1 `session/resume`
-  （`sessionCapabilities.resume`），`loadSession`/resume 不可用再 `session/new`。单连接内多轮
-  串行（turn lock）。
+  （`sessionCapabilities.resume`）并先做 `session/list` 精确匹配；恢复不可用/找不到/失败/超时
+  同样明确失败并保留记录，不再悄悄 `session/new`。单连接内多轮串行（turn lock）。
 - **Fail-closed、不降级 CLI**：`initialize` 返回非空 `authMethods` 时直接报 `auth` 错误并停止
   （不读取/不复制 CLI 私钥；需要产品受控配置完成认证）；`create_subprocess` 失败、协议错误、
   显式 mode 不支持、配置值非法都直接失败。**绝不**在失败后调 `claude`/`codex`/`dsh` CLI 重试；

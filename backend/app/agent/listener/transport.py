@@ -168,6 +168,8 @@ class TurnRequest:
     #: 本轮续用的客户端会话 id：ACP 走 `session/load`，CLI 走 `--resume`。两条传输
     #: 各自只读自己那份；同时它是 `run_prompt.context_session_id` 的来源（item 243）。
     resume_session_id: str = ""
+    #: 候选记录已损坏等：显式拒绝恢复（绝不悄悄 session/new），原样作为恢复失败原因。
+    resume_error: str = ""
     resume_prompt: str = ""
     #: 上一轮复用记录里 system 段是真的注入过（`system_channel != inline`）。False 时
     #: ACP 续用轮改发全量 prompt，把角色/权限契约补回用户消息，而不是假装还在。
@@ -314,6 +316,7 @@ class CliTransport:
                     context_session_id=request.resume_session_id,
                     session_reused=bool(request.resume_session_id),
                     resume_supported=bool(self._preset.resume),
+                    resume_method="cli --resume" if self._preset.resume else "",
                 )
             )
         prompt = request.prompt
@@ -431,6 +434,7 @@ class AcpTransport:
             command=self._command,
             prompt=request.prompt_for_acp(),
             resume_session_id=request.resume_session_id,
+            resume_error=request.resume_error,
             resume_prompt=request.resume_prompt,
             resume_has_system=request.resume_has_system,
             # item 227：ACP 自己按 initialize 广播的能力决定走通道还是 inline；

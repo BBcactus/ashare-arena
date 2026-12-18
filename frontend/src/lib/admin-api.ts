@@ -3051,6 +3051,12 @@ export interface AdminContextSessionItem {
   load_failed: number;
   /** 最近一次「新会话」的判定原文；本会话全是续用时为 `null`。 */
   last_verdict: string | null;
+  /** 最近一轮实际会话动作：`new` / `resumed`；旧记录未上报为 `null`。 */
+  last_session_action?: "new" | "resumed" | null;
+  /** 最近一轮传输层握手声明的恢复能力；未上报为 `null`（未知）。 */
+  resume_supported?: boolean | null;
+  /** 最近一轮实际恢复方式；未知为空串/`null`。 */
+  resume_method?: string | null;
 }
 
 export interface AdminContextSessionPage {
@@ -3099,6 +3105,11 @@ export interface AdminContextTurn {
   config_version?: string;
   /** 本轮续用/重建判定：reason 非空 = 换会话原因；rotate_reason = 轮换原因。 */
   session_decision?: { reason?: string; rotate_reason?: string; reuse_hit?: boolean };
+  /** 本轮实际会话动作（new/resumed）；未上报为 `null`。 */
+  session_action?: "new" | "resumed" | null;
+  /** 本轮传输层握手声明的恢复能力与方式；未上报为 `null`/空串。 */
+  resume_supported?: boolean | null;
+  resume_method?: string | null;
   tool_calls: number | null;
 }
 
