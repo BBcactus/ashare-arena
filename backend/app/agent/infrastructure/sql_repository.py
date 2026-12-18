@@ -1579,6 +1579,21 @@ class SqlAgentRepository:
         ).scalar_one_or_none()
         return _chat(row) if row is not None else None
 
+    async def update_chat_message_content(
+        self, *, agent_id: UUID, message_id: int, content: str
+    ) -> bool:
+        """同步编辑用户源消息正文：只在归属 agent 且 role=user 时命中。"""
+        result = await self.session.execute(
+            update(ChatRow)
+            .where(
+                ChatRow.id == message_id,
+                ChatRow.agent_id == agent_id,
+                ChatRow.role == "user",
+            )
+            .values(content=content)
+        )
+        return bool(result.rowcount)
+
     async def recall_chat_message(
         self,
         *,

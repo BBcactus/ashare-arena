@@ -105,6 +105,16 @@ async def _create() -> Fixture:
                     },
                 )
             ).scalar_one()
+            # 队列交付闸门要求 listener 心跳在线；夹具模拟健康常驻 listener。
+            await session.execute(
+                text(
+                    "INSERT INTO bridge_channel "
+                    "(agent_id, kind, endpoint, status, last_seen_at, listener_version, "
+                    " capabilities, skill_version) "
+                    "VALUES (:aid, 'listener', '', 'connected', now(), '', '[]'::jsonb, '')"
+                ),
+                {"aid": agent_id},
+            )
             return agent_id, principal_id
 
         agent_id, agent_principal_id = await _agent(tag)
@@ -199,6 +209,7 @@ async def _drop(fixture: Fixture) -> None:
         "DELETE FROM agent_conversation WHERE agent_id IN (:aid, :bid)",
         "DELETE FROM chat_message WHERE agent_id IN (:aid, :bid)",
         "DELETE FROM wake_policy WHERE agent_id IN (:aid, :bid)",
+        "DELETE FROM bridge_channel WHERE agent_id IN (:aid, :bid)",
         "DELETE FROM apikey WHERE principal_id = :apid",
         "DELETE FROM agent WHERE id IN (:aid, :bid)",
         "DELETE FROM user_account WHERE id = :uid",

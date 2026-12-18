@@ -5,11 +5,24 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import (
+    Column,
+    DateTime,
+    String,
+    Uuid,
+    and_,
+    func,
+    or_,
+    select,
+    table,
+    text,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.domain.chat_queue import (
+    ChatQueueAgentState,
     ChatQueueItem,
     ChatQueueStatus,
 )
@@ -17,7 +30,22 @@ from app.agent.infrastructure.models import ChatQueueItemRow
 from app.shared.events.infrastructure.models import RunRecord, WakeQueue
 from app.shared.events.infrastructure.sql_store import advisory_lock
 
-_OPEN_WAKE_STATUSES = ("queued", "claimed", "running")
+#: 只读投影身份域表（不 import 身份域 ORM，跨域只读走 table 投影）。
+_AGENT = table(
+    "agent",
+    Column("id", Uuid),
+    Column("status", String),
+    Column("deleted_at", DateTime(timezone=True)),
+)
+_BRIDGE_CHANNEL = table(
+    "bridge_channel",
+    Column("agent_id", Uuid),
+    Column("kind", String),
+    Column("last_seen_at", DateTime(timezone=True)),
+)
+
+#: claimed/running 是已认领正在跑的轮；queued 只有已到期才代表「已派发待执行」。
+_ACTIVE_WAKE_STATUSES = ("claimed", "running")
 _OUTSTANDING_QUEUE_STATUSES = (
     ChatQueueStatus.QUEUED.value,
     ChatQueueStatus.CLAIMED.value,
@@ -54,6 +82,8 @@ def _item(row: ChatQueueItemRow) -> ChatQueueItem:
         updated_at=row.updated_at,
         sent_at=row.sent_at,
         cancelled_at=row.cancelled_at,
+        version=row.version,
+        priority_order=row.priority_order,
     )
 
 
@@ -93,6 +123,8 @@ class SqlChatQueueRepository:
                 updated_at=item.updated_at or func.now(),
                 sent_at=item.sent_at,
                 cancelled_at=item.cancelled_at,
+                version=item.version,
+                priority_order=item.priority_order,
             )
             .on_conflict_do_nothing(index_elements=["idempotency_key"])
             .returning(ChatQueueItemRow)
@@ -142,7 +174,12 @@ class SqlChatQueueRepository:
             stmt = stmt.where(ChatQueueItemRow.status.in_(list(statuses)))
         if after_id is not None:
             stmt = stmt.where(ChatQueueItemRow.id > after_id)
-        stmt = stmt.order_by(ChatQueueItemRow.id.asc()).limit(limit)
+        # 派发顺序：优先项（按提升顺序 FIFO）在前，普通项按原 id FIFO 在后。
+        stmt = stmt.order_by(
+            ChatQueueItemRow.priority_order.is_(None).asc(),
+            ChatQueueItemRow.priority_order.asc(),
+            ChatQueueItemRow.id.asc(),
+        ).limit(limit)
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_item(row) for row in rows]
 
@@ -205,6 +242,7 @@ class SqlChatQueueRepository:
             row.lease_until = None
             row.claimed_at = None
             row.updated_at = now
+            row.version = (row.version or 0) + 1
             recovered.append(_item(row))
         if rows:
             await self.session.flush()
@@ -216,7 +254,16 @@ class SqlChatQueueRepository:
                 select(WakeQueue.id)
                 .where(
                     WakeQueue.agent_id == agent_id,
-                    WakeQueue.status.in_(_OPEN_WAKE_STATUSES),
+                    or_(
+                        WakeQueue.status.in_(_ACTIVE_WAKE_STATUSES),
+                        and_(
+                            WakeQueue.status == "queued",
+                            or_(
+                                WakeQueue.run_after.is_(None),
+                                WakeQueue.run_after <= now,
+                            ),
+                        ),
+                    ),
                 )
                 .limit(1)
             )
@@ -248,6 +295,38 @@ class SqlChatQueueRepository:
         ).scalar_one_or_none()
         return claimed is not None
 
+    async def agent_delivery_state(
+        self, agent_id: UUID, *, now: datetime
+    ) -> ChatQueueAgentState:
+        agent = (
+            await self.session.execute(
+                select(_AGENT.c.status, _AGENT.c.deleted_at).where(
+                    _AGENT.c.id == agent_id
+                )
+            )
+        ).first()
+        if agent is None:
+            return ChatQueueAgentState(exists=False, status=None)
+        last_seen_at = (
+            await self.session.execute(
+                select(_BRIDGE_CHANNEL.c.last_seen_at)
+                .where(
+                    _BRIDGE_CHANNEL.c.agent_id == agent_id,
+                    _BRIDGE_CHANNEL.c.kind == "listener",
+                    _BRIDGE_CHANNEL.c.last_seen_at.is_not(None),
+                )
+                .order_by(_BRIDGE_CHANNEL.c.last_seen_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return ChatQueueAgentState(
+            exists=True,
+            status=agent.status,
+            deleted_at=agent.deleted_at,
+            listener_last_seen_at=last_seen_at,
+            has_open_work=await self.agent_has_open_work(agent_id, now=now),
+        )
+
     async def claim_items(
         self,
         item_ids: Sequence[int],
@@ -270,6 +349,7 @@ class SqlChatQueueRepository:
                 claimed_at=now,
                 lease_until=lease_until,
                 updated_at=now,
+                version=ChatQueueItemRow.version + 1,
                 error_code=None,
                 error_message=None,
             )
@@ -301,6 +381,7 @@ class SqlChatQueueRepository:
                 sent_at=now,
                 lease_until=None,
                 updated_at=now,
+                version=ChatQueueItemRow.version + 1,
                 error_code=None,
                 error_message=None,
             )
@@ -336,6 +417,7 @@ class SqlChatQueueRepository:
                 error_message=message[:500],
                 lease_until=None,
                 updated_at=now,
+                version=ChatQueueItemRow.version + 1,
             )
             .returning(ChatQueueItemRow)
         )
@@ -359,6 +441,7 @@ class SqlChatQueueRepository:
                 cancelled_at=now,
                 updated_at=now,
                 lease_until=None,
+                version=ChatQueueItemRow.version + 1,
             )
             .returning(ChatQueueItemRow)
         )
@@ -380,8 +463,91 @@ class SqlChatQueueRepository:
                 lease_until=None,
                 claimed_at=None,
                 updated_at=now,
+                version=ChatQueueItemRow.version + 1,
             )
             .returning(ChatQueueItemRow)
         )
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _item(row) if row is not None else None
+
+    async def update_queued_content(
+        self,
+        item_id: int,
+        *,
+        content: str,
+        expected_version: int,
+        now: datetime,
+    ) -> ChatQueueItem | None:
+        """queued 项改正文：状态与 version 双条件 CAS（防与 claim/取消/另一编辑并发）。"""
+        stmt = (
+            update(ChatQueueItemRow)
+            .where(
+                ChatQueueItemRow.id == item_id,
+                ChatQueueItemRow.status == ChatQueueStatus.QUEUED.value,
+                ChatQueueItemRow.version == expected_version,
+            )
+            .values(
+                content=content,
+                updated_at=now,
+                version=ChatQueueItemRow.version + 1,
+            )
+            .returning(ChatQueueItemRow)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _item(row) if row is not None else None
+
+    async def promote_item(
+        self,
+        item_id: int,
+        *,
+        agent_id: UUID,
+        expected_version: int,
+        now: datetime,
+    ) -> ChatQueueItem | None:
+        """queued 且未提升项设置下一个 priority_order；调用方须已持有 agent 锁。"""
+        current_max = (
+            await self.session.execute(
+                select(func.coalesce(func.max(ChatQueueItemRow.priority_order), 0)).where(
+                    ChatQueueItemRow.agent_id == agent_id
+                )
+            )
+        ).scalar_one()
+        next_order = int(current_max or 0) + 1
+        stmt = (
+            update(ChatQueueItemRow)
+            .where(
+                ChatQueueItemRow.id == item_id,
+                ChatQueueItemRow.agent_id == agent_id,
+                ChatQueueItemRow.status == ChatQueueStatus.QUEUED.value,
+                ChatQueueItemRow.priority_order.is_(None),
+                ChatQueueItemRow.version == expected_version,
+            )
+            .values(
+                priority_order=next_order,
+                updated_at=now,
+                version=ChatQueueItemRow.version + 1,
+            )
+            .returning(ChatQueueItemRow)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _item(row) if row is not None else None
+
+    async def count_open_priority_items(self, agent_id: UUID) -> int:
+        return int(
+            (
+                await self.session.execute(
+                    select(func.count(ChatQueueItemRow.id)).where(
+                        ChatQueueItemRow.agent_id == agent_id,
+                        ChatQueueItemRow.priority_order.is_not(None),
+                        ChatQueueItemRow.status.in_(
+                            (
+                                ChatQueueStatus.QUEUED.value,
+                                ChatQueueStatus.CLAIMED.value,
+                                ChatQueueStatus.FAILED.value,
+                            )
+                        ),
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )

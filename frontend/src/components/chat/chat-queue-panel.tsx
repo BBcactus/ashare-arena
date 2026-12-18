@@ -1,7 +1,30 @@
 import { useEffect, useId, useState } from "react";
-import { ListOrdered, Paperclip } from "lucide-react";
+import {
+  ListOrdered,
+  MoreHorizontal,
+  Paperclip,
+  Pencil,
+  Send,
+  Trash2,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { useChatDisplay } from "@/components/chat/chat-display";
 import { sliceQueue, type QueueDisplayItem } from "@/lib/chat-outbox";
 import type { BudgetBlockedInfo } from "@/hooks/use-chat-outbox";
@@ -15,9 +38,22 @@ export interface ChatQueuePanelProps {
   offline?: boolean;
   budgetBlocked: BudgetBlockedInfo | null;
   onRetry: (clientMessageId: string) => void;
-  onRemove: (clientMessageId: string) => void;
+  onRemove: (id: string) => void | Promise<void>;
+  onEdit?: (item: QueueDisplayItem, content: string) => void | Promise<void>;
+  onPromote?: (item: QueueDisplayItem) => void | Promise<void>;
+  onRefresh?: () => void;
   onResume: () => void;
 }
+
+interface PendingAction {
+  kind: "edit" | "promote" | "delete";
+  id: string;
+}
+
+type ConfirmAction = {
+  kind: "promote" | "delete";
+  item: QueueDisplayItem;
+};
 
 function attachmentSummary(item: QueueDisplayItem): string {
   if (item.attachmentNames && item.attachmentNames.length > 0) {
@@ -26,13 +62,70 @@ function attachmentSummary(item: QueueDisplayItem): string {
   return item.attachments.map((file) => file.name).join("、");
 }
 
+/** 队列按派发顺序展示：有优先项时默认 3 条优先保留优先项与最新普通项，展开按队列顺序最多 10 条。 */
+function sliceQueueForDisplay(items: QueueDisplayItem[], expanded: boolean) {
+  const total = items.length;
+  if (!items.some((item) => item.isPriority)) {
+    return sliceQueue(items, expanded);
+  }
+  if (expanded) {
+    const visible = items.slice(0, 10);
+    return { visible, hidden: total - visible.length, total };
+  }
+  const priority = items.filter((item) => item.isPriority);
+  const ordinary = items.filter((item) => !item.isPriority);
+  const shownPriority = priority.slice(0, 3);
+  const remaining = Math.max(0, 3 - shownPriority.length);
+  const shownOrdinary = remaining > 0 ? ordinary.slice(-remaining) : [];
+  const visible = [...shownPriority, ...shownOrdinary];
+  return { visible, hidden: total - visible.length, total };
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  return "操作失败，请刷新队列后重试";
+}
+
+/**
+ * 服务端 queued 项的交付说明：优先采用列表接口返回的真实闸门原因
+ * （Agent 状态 / 监听端心跳 / 活跃轮次），不能只因浏览器 presence 在线就宣称可投递。
+ * 旧响应没有 delivery 时才退回 offline/activeTurn 展示。
+ */
+function serverQueueStatusText(
+  item: QueueDisplayItem,
+  offline: boolean,
+  activeTurn: boolean
+): string {
+  const blocked = item.delivery?.blocked_reason ?? null;
+  switch (blocked) {
+    case "agent_paused":
+      return "Agent 已暂停，恢复后发送";
+    case "listener_offline":
+      return "监听端离线，上线后发送";
+    case "agent_disabled":
+      return "Agent 已停用，不会发送";
+    case "agent_deleted":
+      return "Agent 已删除，不会发送";
+    case "agent_missing":
+      return "Agent 不存在，不会发送";
+  }
+  if (item.isPriority) return "优先 · 当前轮结束后发送";
+  if (blocked === "busy") return "等当前轮完成";
+  if (item.delivery?.deliverable === true) return "等待发送";
+  if (offline) return "上线后处理";
+  if (activeTurn) return "等当前轮完成";
+  return "等待处理";
+}
+
 /**
  * 待发队列面板（DM/群聊共用）。
  *
  * 默认只显示最新 3 条；更多则折叠并给出剩余数，展开最多 10 条、有限高度内滚动。
  * 服务端持久队列（queued/claimed/failed）与本机 outbox 项用文案区分：
- * 服务端排队等当前轮结束（**不是**暂停/插话优先/抢占当前模型轮），本机项是尚未入队的草稿。
- * 中断只停当前轮并取消其进行中执行，已入队消息保留；移除/重试只作用于单条队列项。
+ * 「立即发送」只把 queued 项提升为当前轮结束后的优先下一项（多个优先项按提升时间
+ * FIFO，全部处理完再回到普通队列），**不是**暂停/中断/抢占当前模型轮，也没有
+ * ACP pause/steer/resume 语义。编辑/删除只作用于单条队列项，删除在服务端软取消
+ * 留审计，已 claimed/sent 时由服务端 409 拒绝并提示刷新。
  */
 export function ChatQueuePanel({
   items,
@@ -43,19 +136,108 @@ export function ChatQueuePanel({
   budgetBlocked,
   onRetry,
   onRemove,
+  onEdit,
+  onPromote,
+  onRefresh,
   onResume,
 }: ChatQueuePanelProps) {
   const [expanded, setExpanded] = useState(false);
   const listId = useId();
+  const editFieldId = useId();
   const { setQueueMode } = useChatDisplay();
+  const [editTarget, setEditTarget] = useState<QueueDisplayItem | null>(null);
+  const [editText, setEditText] = useState("");
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
+  const [pending, setPending] = useState<PendingAction | null>(null);
+  const [actionError, setActionError] = useState<{
+    id: string;
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     if (items.length <= 3) setExpanded(false);
   }, [items.length]);
 
-  if (items.length === 0) return null;
+  // 冲突/竞态后 onRefresh 会拉回新版本或新状态：同步仍可操作的弹窗目标版本，
+  // 目标已派发/移除/不再可操作时关掉弹窗，让顶层错误继续可见，避免拿旧版本反复 409。
+  useEffect(() => {
+    if (editTarget) {
+      const fresh = items.find((item) => item.id === editTarget.id);
+      if (!fresh || fresh.canEdit !== true) {
+        setEditTarget(null);
+      } else if (fresh !== editTarget) {
+        setEditTarget(fresh);
+      }
+    }
+    if (confirmAction) {
+      const fresh = items.find((item) => item.id === confirmAction.item.id);
+      const valid =
+        fresh &&
+        (confirmAction.kind === "promote"
+          ? fresh.canPromote === true
+          : fresh.canRemove !== false);
+      if (!fresh || !valid) {
+        setConfirmAction(null);
+      } else if (fresh !== confirmAction.item) {
+        setConfirmAction({ kind: confirmAction.kind, item: fresh });
+      }
+    }
+  }, [items, editTarget, confirmAction]);
 
-  const { visible, hidden, total } = sliceQueue(items, expanded);
+  const openEdit = (item: QueueDisplayItem) => {
+    setActionError(null);
+    setEditText(item.content);
+    setEditTarget(item);
+  };
+
+  const openConfirm = (kind: "promote" | "delete", item: QueueDisplayItem) => {
+    setActionError(null);
+    setConfirmAction({ kind, item });
+  };
+
+  const runAction = async (
+    action: PendingAction,
+    work: () => void | Promise<void>
+  ): Promise<boolean> => {
+    setPending(action);
+    setActionError(null);
+    try {
+      await work();
+      return true;
+    } catch (error) {
+      setActionError({ id: action.id, message: errorMessage(error) });
+      onRefresh?.();
+      return false;
+    } finally {
+      setPending(null);
+    }
+  };
+
+  const submitEdit = async () => {
+    if (!editTarget || !onEdit) return;
+    const ok = await runAction({ kind: "edit", id: editTarget.id }, () =>
+      onEdit(editTarget, editText)
+    );
+    if (ok) setEditTarget(null);
+  };
+
+  const submitConfirm = async () => {
+    if (!confirmAction) return;
+    const { kind, item } = confirmAction;
+    const ok = await runAction({ kind, id: item.id }, () =>
+      kind === "promote"
+        ? onPromote?.(item)
+        : onRemove(item.source === "local" ? item.clientMessageId : item.id)
+    );
+    if (ok) setConfirmAction(null);
+  };
+
+  if (items.length === 0 && !actionError) return null;
+
+  const { visible, hidden, total } = sliceQueueForDisplay(items, expanded);
+  const editPending = pending?.kind === "edit";
+  const confirmPending =
+    pending?.kind === "promote" || pending?.kind === "delete";
 
   return (
     <section
@@ -96,6 +278,24 @@ export function ChatQueuePanel({
         </div>
       </div>
 
+      {actionError && editTarget === null && confirmAction === null ? (
+        <div
+          role="alert"
+          className="mt-1 flex items-start justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-2 py-1 text-[11px] text-destructive"
+        >
+          <span className="break-all">{actionError.message}</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-5 shrink-0 px-1 text-[11px] text-destructive hover:text-destructive"
+            onClick={() => setActionError(null)}
+          >
+            关闭
+          </Button>
+        </div>
+      ) : null}
+
       {paused ? (
         <p role="status" className="mt-1 text-[11px] text-muted-foreground">
           队列已暂停，已排队消息保留
@@ -128,6 +328,7 @@ export function ChatQueuePanel({
         </div>
       ) : null}
 
+      {visible.length > 0 ? (
       <ul
         id={listId}
         tabIndex={visible.length > 3 ? 0 : undefined}
@@ -140,17 +341,33 @@ export function ChatQueuePanel({
       >
         {visible.map((item) => {
           const preview = item.content || `[附件] ${attachmentSummary(item)}`;
+          const listenerOfflineForItem =
+            item.source === "server" && item.delivery != null
+              ? item.delivery.blocked_reason === "listener_offline"
+              : offline;
           const label =
             item.source === "server" &&
-            offline &&
+            listenerOfflineForItem &&
             item.serverState !== "claimed" &&
             item.serverState !== "failed"
               ? "离线待发送"
               : item.label;
+          const canEdit = item.source === "server" && item.canEdit === true && !!onEdit;
+          const canPromote =
+            item.source === "server" && item.canPromote === true && !!onPromote;
+          const canDelete = item.canRemove;
+          const itemError = actionError?.id === item.id ? actionError.message : null;
+          const controlsDisabled = busy || pending !== null;
           return (
             <li
               key={item.id}
-              className="flex min-w-0 items-start gap-2 rounded-md border bg-muted/30 px-2 py-1.5"
+              data-queue-item={item.id}
+              data-priority={item.isPriority ? "true" : undefined}
+              className={
+                item.isPriority
+                  ? "group flex min-w-0 items-start gap-2 rounded-md border border-primary/50 bg-primary/5 px-2 py-1.5 focus-within:ring-2 focus-within:ring-ring"
+                  : "group flex min-w-0 items-start gap-2 rounded-md border bg-muted/30 px-2 py-1.5 focus-within:ring-2 focus-within:ring-ring"
+              }
             >
               <div className="min-w-0 flex-1">
                 <p
@@ -162,13 +379,20 @@ export function ChatQueuePanel({
                 <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-muted-foreground">
                   <span
                     className={
-                      item.status === "failed" ? "text-destructive" : undefined
+                      item.status === "failed"
+                        ? "text-destructive"
+                        : item.isPriority
+                          ? "font-medium text-primary"
+                          : undefined
                     }
                   >
                     {label}
                   </span>
                   {(item.attachmentNames?.length ?? item.attachments.length) > 0 ? (
-                    <span className="inline-flex items-center gap-0.5">
+                    <span
+                      className="inline-flex items-center gap-0.5"
+                      title={`附件：${attachmentSummary(item)}`}
+                    >
                       <Paperclip className="size-2.5" />
                       {item.attachmentNames?.length ?? item.attachments.length}
                     </span>
@@ -177,11 +401,7 @@ export function ChatQueuePanel({
                     <span>
                       {item.serverState === "claimed"
                         ? "正在投递指令"
-                        : offline
-                          ? "上线后处理"
-                          : activeTurn
-                            ? "等当前轮完成"
-                            : "等待处理"}
+                        : serverQueueStatusText(item, offline, activeTurn)}
                     </span>
                   ) : item.source !== "server" &&
                     item.status === "waiting" &&
@@ -193,13 +413,17 @@ export function ChatQueuePanel({
                     <span>等当前轮完成</span>
                   ) : null}
                   {item.error ? (
-                    <span className="break-all text-destructive">
-                      {item.error}
-                    </span>
+                    <span className="break-all text-destructive">{item.error}</span>
                   ) : null}
                 </p>
+                {itemError ? (
+                  <p role="alert" className="mt-0.5 break-all text-[10px] text-destructive">
+                    {itemError}
+                  </p>
+                ) : null}
               </div>
-              <div className="flex shrink-0 items-center gap-0.5">
+
+              <div className="hidden shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:flex group-hover:opacity-100 group-focus-within:flex group-focus-within:opacity-100 [@media(hover:none)]:!hidden">
                 {item.canRetry ? (
                   <Button
                     type="button"
@@ -213,23 +437,216 @@ export function ChatQueuePanel({
                     重试
                   </Button>
                 ) : null}
-                {item.canRemove ? (
+                {canEdit ? (
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
                     className="h-6 px-1.5 text-[11px]"
-                    aria-label={`移除排队消息：${preview}`}
-                    onClick={() => onRemove(item.id.replace(/^local:/, ""))}
+                    disabled={controlsDisabled}
+                    aria-label={`编辑排队消息：${preview}`}
+                    onClick={() => openEdit(item)}
                   >
-                    移除
+                    <Pencil className="size-3" />
+                    编辑
+                  </Button>
+                ) : null}
+                {canPromote ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-1.5 text-[11px]"
+                    disabled={controlsDisabled}
+                    aria-label={`立即发送排队消息：${preview}`}
+                    onClick={() => openConfirm("promote", item)}
+                  >
+                    <Send className="size-3" />
+                    立即发送
+                  </Button>
+                ) : null}
+                {canDelete ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-1.5 text-[11px] text-destructive hover:text-destructive"
+                    disabled={controlsDisabled}
+                    aria-label={`删除排队消息：${preview}`}
+                    onClick={() => openConfirm("delete", item)}
+                  >
+                    <Trash2 className="size-3" />
+                    删除
                   </Button>
                 ) : null}
               </div>
+
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="size-6 shrink-0 [@media(hover:hover)]:hidden"
+                    disabled={busy && !canEdit && !canPromote && !canDelete}
+                    aria-label={`更多队列操作：${preview}`}
+                  >
+                    <MoreHorizontal className="size-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {item.canRetry ? (
+                    <DropdownMenuItem
+                      disabled={busy}
+                      onSelect={() => onRetry(item.clientMessageId)}
+                    >
+                      重试
+                    </DropdownMenuItem>
+                  ) : null}
+                  {canEdit ? (
+                    <DropdownMenuItem
+                      disabled={controlsDisabled}
+                      onSelect={() => openEdit(item)}
+                    >
+                      编辑
+                    </DropdownMenuItem>
+                  ) : null}
+                  {canPromote ? (
+                    <DropdownMenuItem
+                      disabled={controlsDisabled}
+                      onSelect={() => openConfirm("promote", item)}
+                    >
+                      立即发送
+                    </DropdownMenuItem>
+                  ) : null}
+                  {canDelete ? (
+                    <DropdownMenuItem
+                      disabled={controlsDisabled}
+                      onSelect={() => openConfirm("delete", item)}
+                    >
+                      删除
+                    </DropdownMenuItem>
+                  ) : null}
+                </DropdownMenuContent>
+              </DropdownMenu>
             </li>
           );
         })}
       </ul>
+      ) : null}
+
+      <Dialog
+        open={editTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !editPending) setEditTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>编辑排队消息</DialogTitle>
+            <DialogDescription>
+              仅修改本条排队内容，队列顺序、原消息与附件保持不变；不会生成重复消息。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <Label htmlFor={editFieldId}>消息内容</Label>
+            <Textarea
+              id={editFieldId}
+              value={editText}
+              rows={4}
+              disabled={editPending}
+              onChange={(event) => setEditText(event.target.value)}
+            />
+            {editTarget && (editTarget.attachmentNames?.length ?? 0) > 0 ? (
+              <p className="text-[11px] text-muted-foreground">
+                原附件保留：{editTarget.attachmentNames?.join("、")}
+              </p>
+            ) : null}
+            {editTarget && editTarget.isPriority ? (
+              <p className="text-[11px] text-muted-foreground">
+                该项已设为优先，编辑后仍保持优先顺序。
+              </p>
+            ) : null}
+            {actionError && editTarget?.id === actionError.id ? (
+              <p role="alert" className="text-[11px] text-destructive">
+                {actionError.message}
+              </p>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={editPending}
+              onClick={() => setEditTarget(null)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              disabled={editPending || !editText.trim()}
+              onClick={() => void submitEdit()}
+            >
+              {editPending ? "保存中…" : "保存修改"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={confirmAction !== null}
+        onOpenChange={(open) => {
+          if (!open && !confirmPending) setConfirmAction(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {confirmAction?.kind === "promote" ? "立即发送" : "删除排队消息"}
+            </DialogTitle>
+            <DialogDescription>
+              {confirmAction?.kind === "promote"
+                ? "设为优先下一项：当前正在执行的轮次不会被中断，它完成后优先发送这条消息；多个优先项按设置时间先来先发，然后再继续原队列。"
+                : "只从队列移除仍未开始派发的消息（服务端保留取消审计）。若正在派发或已发送，将提示无法删除并刷新状态。"}
+            </DialogDescription>
+          </DialogHeader>
+          {confirmAction ? (
+            <p className="truncate rounded-md border bg-muted/30 px-2 py-1.5 text-xs">
+              {confirmAction.item.content ||
+                `[附件] ${attachmentSummary(confirmAction.item)}`}
+            </p>
+          ) : null}
+          {actionError && confirmAction?.item.id === actionError.id ? (
+            <p role="alert" className="break-all text-[11px] text-destructive">
+              {actionError.message}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={confirmPending}
+              onClick={() => setConfirmAction(null)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant={confirmAction?.kind === "delete" ? "destructive" : "default"}
+              disabled={confirmPending}
+              onClick={() => void submitConfirm()}
+            >
+              {confirmPending
+                ? pending?.kind === "delete"
+                  ? "删除中…"
+                  : "设置中…"
+                : confirmAction?.kind === "promote"
+                  ? "设为优先"
+                  : "确认删除"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </section>
   );
 }

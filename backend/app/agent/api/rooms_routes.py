@@ -25,7 +25,9 @@ from app.agent.application.chat_queue import (
     CHAT_QUEUE_DEFAULT_LIMIT,
     CHAT_QUEUE_MAX_LIMIT,
     CancelChatQueueItem,
+    EditChatQueueItem,
     ListChatQueue,
+    PromoteChatQueueItem,
     RetryChatQueueItem,
     advance_chat_queue,
 )
@@ -180,6 +182,15 @@ class RoomMessageBody(BaseModel):
     reply_to_id: int | None = Field(default=None, ge=1)
     #: 已上传的附件（两步式：先传后发）
     attachments: list[AttachmentInput] = Field(default_factory=list)
+
+
+class RoomQueueEditBody(BaseModel):
+    content: str = Field(default="", max_length=2000)
+    expected_version: int = Field(ge=0)
+
+
+class RoomQueuePromoteBody(BaseModel):
+    expected_version: int | None = Field(default=None, ge=0)
 
 
 class RoomReadBody(BaseModel):
@@ -580,7 +591,7 @@ async def cancel_room_queue_item(item_id: int, room_id: int, user: UserDep):
             room_id=room_id, owner_user_id=user.user.id
         )
         fact = await CancelChatQueueItem(SqlChatQueueRepository(session)).execute(
-            item_id, room_id=room_id
+            item_id, scope="room", room_id=room_id
         )
         if fact["cancelled"]:
             await audit_record(
@@ -614,7 +625,7 @@ async def retry_room_queue_item(item_id: int, room_id: int, user: UserDep):
             room_id=room_id, owner_user_id=user.user.id
         )
         fact = await RetryChatQueueItem(SqlChatQueueRepository(session)).execute(
-            item_id, room_id=room_id
+            item_id, scope="room", room_id=room_id
         )
         await audit_record(
             session,
@@ -652,6 +663,109 @@ async def retry_room_queue_item(item_id: int, room_id: int, user: UserDep):
             or "queued"
         )
     return ok(fact=fact, evidence="chat_queue_item.status=queued + 空闲时立即派发")
+
+
+@router.post("/rooms/{room_id}/queue/{item_id}/edit")
+async def edit_room_queue_item(
+    item_id: int, room_id: int, body: RoomQueueEditBody, user: UserDep
+):
+    """编辑本房间仍在排队的项（仅 queued；version CAS；附件保留）。"""
+    async with session_scope() as session:
+        await GetRoom(SqlRoomRepository(session)).execute(
+            room_id=room_id, owner_user_id=user.user.id
+        )
+        fact = await EditChatQueueItem(
+            SqlChatQueueRepository(session),
+            room_repo=SqlRoomRepository(session),
+        ).execute(
+            item_id,
+            scope="room",
+            room_id=room_id,
+            content=body.content,
+            expected_version=body.expected_version,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user.user.id),
+                action="chat.queue_edit",
+                subject_type="room_chat_queue_item",
+                subject_id=str(item_id),
+                result="success",
+                detail={
+                    "room_id": room_id,
+                    "agent_id": fact["item"].get("agent_id"),
+                    "client_message_id": fact["item"].get("client_message_id"),
+                    "version": fact["item"].get("version"),
+                    "attachments_kept": fact.get("attachments_kept", 0),
+                },
+            ),
+        )
+        await session.commit()
+    return ok(
+        fact=fact,
+        evidence="chat_queue_item.content 已更新（仅 queued；version CAS；附件保留）",
+    )
+
+
+@router.post("/rooms/{room_id}/queue/{item_id}/promote")
+async def promote_room_queue_item(
+    item_id: int, room_id: int, body: RoomQueuePromoteBody, user: UserDep
+):
+    """设为当前轮结束后的优先下一项（不是 pause/steer；不打断当前轮）。"""
+    async with session_scope() as session:
+        await GetRoom(SqlRoomRepository(session)).execute(
+            room_id=room_id, owner_user_id=user.user.id
+        )
+        fact = await PromoteChatQueueItem(SqlChatQueueRepository(session)).execute(
+            item_id,
+            scope="room",
+            room_id=room_id,
+            expected_version=body.expected_version,
+        )
+        if fact["promoted"]:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="owner",
+                    actor_id=str(user.user.id),
+                    action="chat.queue_promote",
+                    subject_type="room_chat_queue_item",
+                    subject_id=str(item_id),
+                    result="success",
+                    detail={
+                        "room_id": room_id,
+                        "agent_id": fact["item"].get("agent_id"),
+                        "client_message_id": fact["item"].get("client_message_id"),
+                        "priority_order": fact["priority_order"],
+                        "version": fact["item"].get("version"),
+                    },
+                ),
+            )
+        agent_id = UUID(str(fact["item"]["agent_id"]))
+        await session.commit()
+    summaries, dispatched = await _advance_room_queues([agent_id])
+    fact["dispatch"] = summaries
+    matched = dispatched.get(fact["item"]["id"])
+    if matched is not None:
+        fact["item"] = matched
+        fact["dispatched"] = True
+        fact["event_id"] = matched.get("event_id")
+        fact["batch_id"] = matched.get("batch_id")
+        summary = summaries[0] if summaries else {}
+        fact["woken_agents"] = list(summary.get("woken_agents") or [])
+        fact["merged"] = bool(summary.get("merged"))
+    else:
+        fact["dispatched"] = False
+        fact["dispatch_reason"] = (
+            next((s.get("reason") for s in summaries if s.get("reason")), None)
+            or "queued"
+        )
+    return ok(
+        fact=fact,
+        evidence="已设为当前轮结束后的优先下一项（不打断当前轮；空闲时才立即派发）",
+    )
 
 
 @router.post("/rooms/{room_id}/attachments")

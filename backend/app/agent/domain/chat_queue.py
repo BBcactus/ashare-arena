@@ -13,6 +13,10 @@
 
 **不包含** pause / steer / resume：ACP 传输层没有对应分步协议；``claimed`` 只是
 dispatcher 发布事件的租约，不表示能打断正在运行的模型循环。
+
+`priority_order` 表示用户点了「立即发送」：它只是**当前轮完成后的优先下一项**，
+dispatcher 仍等 agent 无运行中 turn 才领取；多个优先项按提升时间稳定 FIFO，
+全部优先项处理完才回到普通 FIFO。不是 ACP pause/steer/resume。
 """
 from __future__ import annotations
 
@@ -65,10 +69,63 @@ MERGE_SEPARATOR_COST = len(MERGE_SEPARATOR)
 CLAIM_LEASE_SECONDS = 60
 #: claimed 被回收/失败超过此次数置 failed，要求人工重试或取消。
 MAX_DISPATCH_ATTEMPTS = 3
+#: 单 agent 未完成优先项上限：限制连续「立即发送」插队的最坏等待，保证普通队列
+#: 不被无限提升项饿死（普通队列顺序与 merged 预算规则不变）。
+MAX_PRIORITY_ITEMS_PER_AGENT = 20
 
 
 class ChatQueueError(Exception):
     """领域层非法迁移（application 会转成 DomainError）。"""
+
+
+#: 队列交付闸门的阻断码（只描述「为何此刻不能派发」，不是 ACP pause/steer）。
+DELIVERY_BLOCKED_MISSING = "agent_missing"
+DELIVERY_BLOCKED_DELETED = "agent_deleted"
+DELIVERY_BLOCKED_DISABLED = "agent_disabled"
+DELIVERY_BLOCKED_PAUSED = "agent_paused"
+DELIVERY_BLOCKED_LISTENER_OFFLINE = "listener_offline"
+DELIVERY_BLOCKED_BUSY = "busy"
+
+
+@dataclass(frozen=True)
+class ChatQueueAgentState:
+    """dispatcher 一次事务内读到的 Agent 交付条件快照。
+
+    在线只是观测（心跳 TTL），不单独构成可投递承诺；真正的 active turn 才算
+    ``has_open_work``（未来/退避中的 queued wake 不算当前轮）。
+    """
+
+    exists: bool = True
+    status: str | None = "active"
+    deleted_at: datetime | None = None
+    listener_last_seen_at: datetime | None = None
+    has_open_work: bool = False
+
+
+def evaluate_queue_delivery(
+    state: ChatQueueAgentState,
+    *,
+    listener_online: bool,
+) -> str | None:
+    """返回阻断原因；``None`` 表示此刻允许 dispatcher 认领/派发。
+
+    顺序刻意固定：生命周期终态/暂停优先于在线/忙闲，避免把 paused 报成 busy。
+    `held` 是事件来源授权档（用户 human 指令是 full），`autoexec_enabled` 只约束
+    held 来源下单，二者都不阻挡人类消息；`auto_level` 已退役仅展示。
+    """
+    if not state.exists:
+        return DELIVERY_BLOCKED_MISSING
+    if state.deleted_at is not None:
+        return DELIVERY_BLOCKED_DELETED
+    if state.status == "disabled":
+        return DELIVERY_BLOCKED_DISABLED
+    if state.status != "active":
+        return DELIVERY_BLOCKED_PAUSED
+    if not listener_online:
+        return DELIVERY_BLOCKED_LISTENER_OFFLINE
+    if state.has_open_work:
+        return DELIVERY_BLOCKED_BUSY
+    return None
 
 
 @dataclass(frozen=True)
@@ -102,6 +159,10 @@ class ChatQueueItem:
     updated_at: datetime | None = None
     sent_at: datetime | None = None
     cancelled_at: datetime | None = None
+    #: 乐观并发版本（每次状态/内容/优先级变更 +1；编辑用 CAS）。
+    version: int = 0
+    #: 已提升项的顺序号（同一 agent 单调递增）；None 表示普通队列项。
+    priority_order: int | None = None
 
     @property
     def can_cancel(self) -> bool:
@@ -114,9 +175,24 @@ class ChatQueueItem:
     def can_retry(self) -> bool:
         return self.status == ChatQueueStatus.FAILED.value
 
-    def to_payload(self) -> dict:
+    @property
+    def is_priority(self) -> bool:
+        return self.priority_order is not None
+
+    @property
+    def can_edit(self) -> bool:
+        return self.status == ChatQueueStatus.QUEUED.value
+
+    @property
+    def can_promote(self) -> bool:
+        return (
+            self.status == ChatQueueStatus.QUEUED.value
+            and self.priority_order is None
+        )
+
+    def to_payload(self, *, delivery: dict | None = None) -> dict:
         """API 返回形状（不暴露内部幂等键全文；客户端用自己的 client_message_id）。"""
-        return {
+        payload = {
             "id": self.id,
             "agent_id": str(self.agent_id),
             "scope": self.scope,
@@ -144,9 +220,17 @@ class ChatQueueItem:
             "sent_at": to_beijing_iso(self.sent_at),
             "cancelled_at": to_beijing_iso(self.cancelled_at),
             "claimed_at": to_beijing_iso(self.claimed_at),
+            "version": self.version,
+            "priority_order": self.priority_order,
+            "is_priority": self.is_priority,
             "can_cancel": self.can_cancel,
             "can_retry": self.can_retry,
+            "can_edit": self.can_edit,
+            "can_promote": self.can_promote,
         }
+        if delivery is not None:
+            payload["delivery"] = delivery
+        return payload
 
 
 def merge_message_cost(contents: list[str]) -> int:
@@ -192,6 +276,10 @@ def plan_dispatch_group(
     first = pending[0]
     if first.status != ChatQueueStatus.QUEUED.value:
         return []
+    # 优先项（「立即发送」）永远单条派发、不参与 merged 合并，且排在普通项之前；
+    # 多个优先项按 priority_order 稳定 FIFO（list_items 已按该顺序返回）。
+    if first.priority_order is not None:
+        return [first]
     if not (
         first.scope == ChatQueueScope.DM.value
         and first.queue_mode == ChatQueueMode.MERGED.value
@@ -204,6 +292,9 @@ def plan_dispatch_group(
     for candidate in pending[1:]:
         if candidate.status != ChatQueueStatus.QUEUED.value:
             # 遇到 claimed/failed 说明顺序阻塞；终态不在这条链里（调用方已滤掉）
+            break
+        if candidate.priority_order is not None:
+            # 优先项单独派发，普通 merged 批次不能吞掉它
             break
         if not (
             candidate.scope == ChatQueueScope.DM.value

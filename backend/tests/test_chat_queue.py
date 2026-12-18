@@ -16,14 +16,19 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.agent.application.chat import ATTACHMENT_PLACEHOLDER
 from app.agent.application.chat_queue import (
     CancelChatQueueItem,
     DispatchChatQueue,
+    EditChatQueueItem,
     ListChatQueue,
+    PromoteChatQueueItem,
     RetryChatQueueItem,
     build_directive_event,
 )
 from app.agent.domain.chat_queue import (
+    MAX_PRIORITY_ITEMS_PER_AGENT,
+    ChatQueueAgentState,
     ChatQueueError,
     ChatQueueItem,
     dm_idempotency_key,
@@ -33,6 +38,7 @@ from app.agent.domain.chat_queue import (
     render_merged_content,
     room_idempotency_key,
 )
+from app.agent.domain.models import MAX_CHAT_CHARS, MAX_ROOM_CHARS
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 
 AGENT = uuid.UUID("11111111-1111-1111-1111-111111111111")
@@ -50,6 +56,9 @@ def make_item(
     room_id: int | None = None,
     client_message_id: str | None = None,
     created_at: datetime | None = None,
+    version: int = 0,
+    priority_order: int | None = None,
+    attachments: list[dict] | None = None,
 ) -> ChatQueueItem:
     return ChatQueueItem(
         id=id,
@@ -65,15 +74,31 @@ def make_item(
         room_message_id=id if scope == "room" else None,
         batch_id=f"turn-cm-{id}" if scope == "dm" else f"room{room_id}-cm-{id}-{agent_id}",
         created_at=created_at or NOW,
+        version=version,
+        priority_order=priority_order,
+        attachments=list(attachments or []),
     )
 
 
 class FakeQueue:
     """内存队列：只实现 port 语义；scope 异常时回滚到进入前快照。"""
 
-    def __init__(self, items: list[ChatQueueItem], *, busy: bool = False) -> None:
+    def __init__(
+        self,
+        items: list[ChatQueueItem],
+        *,
+        busy: bool = False,
+        listener_online: bool = True,
+        agent_status: str = "active",
+        agent_exists: bool = True,
+        agent_deleted: bool = False,
+    ) -> None:
         self.items = {item.id: item for item in items if item.id is not None}
         self.busy = busy
+        self.listener_online = listener_online
+        self.agent_status = agent_status
+        self.agent_exists = agent_exists
+        self.agent_deleted = agent_deleted
         self.emitted: list[dict] = []
         self.next_event_id = 100
 
@@ -108,7 +133,10 @@ class FakeQueue:
         after_id=None,
         limit=50,
     ) -> list[ChatQueueItem]:
-        rows = sorted(self.items.values(), key=lambda i: i.id or 0)
+        rows = sorted(
+            self.items.values(),
+            key=lambda i: (i.priority_order is None, i.priority_order or 0, i.id or 0),
+        )
         if agent_id is not None:
             rows = [i for i in rows if i.agent_id == agent_id]
         if scope is not None:
@@ -140,19 +168,37 @@ class FakeQueue:
                     updated = replace(
                         item,
                         status="failed",
+                        version=item.version + 1,
                         error_code="chat.queue_dispatch_failed",
                         error_message="队列派发多次中断，已停止自动重试",
                         lease_until=None,
                         claimed_at=None,
                     )
                 else:
-                    updated = replace(item, status="queued", lease_until=None, claimed_at=None)
+                    updated = replace(
+                        item,
+                        status="queued",
+                        version=item.version + 1,
+                        lease_until=None,
+                        claimed_at=None,
+                    )
                 self.items[item.id] = updated
                 changed.append(updated)
         return changed
 
     async def agent_has_open_work(self, agent_id: uuid.UUID, *, now) -> bool:
         return self.busy
+
+    async def agent_delivery_state(
+        self, agent_id: uuid.UUID, *, now
+    ) -> ChatQueueAgentState:
+        return ChatQueueAgentState(
+            exists=self.agent_exists,
+            status=self.agent_status if self.agent_exists else None,
+            deleted_at=now if self.agent_deleted else None,
+            listener_last_seen_at=now if self.listener_online else None,
+            has_open_work=await self.agent_has_open_work(agent_id, now=now),
+        )
 
     async def claim_items(self, ids: list[int], *, now, lease_seconds: int) -> list[ChatQueueItem]:
         out = []
@@ -163,6 +209,7 @@ class FakeQueue:
             updated = replace(
                 item,
                 status="claimed",
+                version=item.version + 1,
                 attempts=item.attempts + 1,
                 claimed_at=now,
                 lease_until=now + timedelta(seconds=lease_seconds),
@@ -182,6 +229,7 @@ class FakeQueue:
             updated = replace(
                 item,
                 status="sent",
+                version=item.version + 1,
                 dispatch_batch_id=dispatch_batch_id,
                 event_id=event_id,
                 sent_at=now,
@@ -200,6 +248,7 @@ class FakeQueue:
             updated = replace(
                 item,
                 status="failed",
+                version=item.version + 1,
                 error_code=code,
                 error_message=message[:500],
                 lease_until=None,
@@ -213,7 +262,7 @@ class FakeQueue:
         item = self.items.get(item_id)
         if item is None or item.status not in {"queued", "failed"}:
             return None
-        updated = replace(item, status="cancelled", cancelled_at=now)
+        updated = replace(item, status="cancelled", version=item.version + 1, cancelled_at=now)
         self.items[item_id] = updated
         return updated
 
@@ -224,6 +273,7 @@ class FakeQueue:
         updated = replace(
             item,
             status="queued",
+            version=item.version + 1,
             attempts=0,
             error_code=None,
             error_message=None,
@@ -232,6 +282,55 @@ class FakeQueue:
         )
         self.items[item_id] = updated
         return updated
+
+    async def update_queued_content(
+        self, item_id: int, *, content: str, expected_version: int, now
+    ) -> ChatQueueItem | None:
+        item = self.items.get(item_id)
+        if item is None or item.status != "queued" or item.version != expected_version:
+            return None
+        updated = replace(
+            item, content=content, version=item.version + 1, updated_at=now
+        )
+        self.items[item_id] = updated
+        return updated
+
+    async def promote_item(
+        self, item_id: int, *, agent_id: uuid.UUID, expected_version: int, now
+    ) -> ChatQueueItem | None:
+        item = self.items.get(item_id)
+        if (
+            item is None
+            or item.agent_id != agent_id
+            or item.status != "queued"
+            or item.priority_order is not None
+            or item.version != expected_version
+        ):
+            return None
+        next_order = (
+            max(
+                (i.priority_order for i in self.items.values() if i.agent_id == agent_id and i.priority_order is not None),
+                default=0,
+            )
+            + 1
+        )
+        updated = replace(
+            item,
+            priority_order=next_order,
+            version=item.version + 1,
+            updated_at=now,
+        )
+        self.items[item_id] = updated
+        return updated
+
+    async def count_open_priority_items(self, agent_id: uuid.UUID) -> int:
+        return sum(
+            1
+            for i in self.items.values()
+            if i.agent_id == agent_id
+            and i.priority_order is not None
+            and i.status in {"queued", "claimed", "failed"}
+        )
 
     async def list_recoverable_agent_ids(self, *, now, limit: int = 200) -> list[uuid.UUID]:
         ids: list[uuid.UUID] = []
@@ -511,3 +610,349 @@ async def test_cancel_retry_list_state_machine_and_isolation() -> None:
     assert listed["count"] == 1
     with pytest.raises(InvalidArgument):
         await ListChatQueue(queue).execute(agent_id=AGENT, statuses=["paused"])
+
+
+# ------------------------------------------------- 编辑 / 立即发送（priority follow-up）
+
+
+def test_plan_never_merges_priority_items_into_normal_batch() -> None:
+    priority_first = [
+        make_item(1, "抢发", mode="merged", priority_order=1),
+        make_item(2, "普通", mode="merged"),
+    ]
+    assert [i.id for i in plan_dispatch_group(priority_first, max_chars=10_000)] == [1]
+
+    # 即使调用方传入顺序异常，合并循环也在遇到优先项前停止，不把优先项吞进普通合并
+    pending = [
+        make_item(3, "普通一", mode="merged"),
+        make_item(4, "优先", mode="merged", priority_order=1),
+        make_item(5, "普通二", mode="merged"),
+    ]
+    assert [i.id for i in plan_dispatch_group(pending, max_chars=10_000)] == [3]
+    assert make_item(1, "x", priority_order=1).is_priority is True
+    assert make_item(2, "x").is_priority is False
+    assert make_item(3, "x").can_promote is True
+    assert make_item(4, "x", priority_order=1).can_promote is False
+    assert make_item(5, "x", status="claimed").can_edit is False
+
+
+@pytest.mark.asyncio
+async def test_promote_waits_for_active_turn_then_priority_fifo_before_normal_queue() -> None:
+    queue = FakeQueue(
+        [
+            make_item(1, "普通一"),
+            make_item(2, "普通二"),
+            make_item(3, "提升一"),
+            make_item(4, "提升二"),
+        ],
+        busy=True,
+    )
+    events = FakeEvents()
+    dispatch = DispatchChatQueue(scope_factory(queue, events), now_fn=lambda: NOW)
+    promote = PromoteChatQueueItem(queue, now_fn=lambda: NOW)
+
+    # 当前 model/tool turn 正在进行：立即发送只提升持久队列顺序，不打断、不派发第二条 prompt
+    first = await promote.execute(3, expected_version=0, agent_id=AGENT)
+    second = await promote.execute(4, expected_version=0, agent_id=AGENT)
+    assert first["promoted"] is True and first["priority_order"] == 1
+    assert second["promoted"] is True and second["priority_order"] == 2
+    assert first["item"]["is_priority"] is True
+    assert first["item"]["can_promote"] is False
+    busy = await dispatch.execute(AGENT)
+    assert busy == {"agent_id": str(AGENT), "dispatched": False, "reason": "busy"}
+    assert queue.items[3].status == queue.items[4].status == "queued"
+    assert events.events == []
+
+    # 重复点击立即发送是幂等 no-op，不会重复换序
+    replay = await promote.execute(3, expected_version=1, agent_id=AGENT)
+    assert replay["promoted"] is False
+    assert replay["reason"] == "already_priority"
+    assert replay["item"]["priority_order"] == 1
+
+    # 当前轮完成：先派发所有优先项（按提升先后 FIFO），再恢复普通队列原 FIFO
+    queue.busy = False
+    sent1 = await dispatch.execute(AGENT)
+    assert sent1["queue_item_ids"] == [3]
+    assert sent1["merged"] is False
+    queue.busy = True  # 优先项开启了下一轮，下一项必须等这轮完成
+    assert (await dispatch.execute(AGENT))["reason"] == "busy"
+    queue.busy = False
+    sent2 = await dispatch.execute(AGENT)
+    assert sent2["queue_item_ids"] == [4]
+    queue.busy = True
+    assert (await dispatch.execute(AGENT))["reason"] == "busy"
+    queue.busy = False
+    normal1 = await dispatch.execute(AGENT)
+    assert normal1["queue_item_ids"] == [1]
+    queue.busy = True
+    assert (await dispatch.execute(AGENT))["reason"] == "busy"
+    queue.busy = False
+    normal2 = await dispatch.execute(AGENT)
+    assert normal2["queue_item_ids"] == [2]
+    assert [e.payload["content"] for e in events.events] == [
+        "提升一",
+        "提升二",
+        "普通一",
+        "普通二",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_edit_queued_keeps_identity_idempotency_and_attachments_through_dispatch() -> None:
+    class FakeChatRepo:
+        def __init__(self) -> None:
+            self.updated: list[tuple[uuid.UUID, int, str]] = []
+            self.touch = True
+
+        async def update_chat_message_content(
+            self, *, agent_id: uuid.UUID, message_id: int, content: str
+        ) -> bool:
+            if not self.touch:
+                return False
+            self.updated.append((agent_id, message_id, content))
+            return True
+
+    attachments = [{"id": "att-1", "name": "研报.pdf", "mime": "application/pdf"}]
+    queue = FakeQueue(
+        [
+            make_item(
+                1,
+                "旧文本",
+                version=2,
+                attachments=attachments,
+                client_message_id="cm-keep",
+                created_at=datetime(2026, 12, 18, 8, 0, 0, tzinfo=UTC),
+            )
+        ]
+    )
+    repo = FakeChatRepo()
+    edit = EditChatQueueItem(queue, chat_repo=repo, now_fn=lambda: NOW)
+
+    res = await edit.execute(1, content="  新文本  ", expected_version=2, agent_id=AGENT)
+    assert res["edited"] is True
+    assert res["attachments_kept"] == 1
+    assert res["item"]["id"] == 1
+    assert queue.items[1].idempotency_key == "k-1"
+    assert "idempotency_key" not in res["item"]
+    assert res["item"]["client_message_id"] == "cm-keep"
+    assert res["item"]["content"] == "新文本"
+    assert res["item"]["version"] == 3
+    assert res["item"]["attachments"] == attachments
+    assert queue.items[1].version == 3
+    assert repo.updated == [(AGENT, 1, "新文本")]
+    # 源消息只原地改正文，不新建第二条消息/队列项/事件
+    assert list(queue.items) == [1]
+
+    # 只有附件时编辑为空 → 保留附件并落占位符，不丢附件
+    placeholder = await edit.execute(1, content=" ", expected_version=3, agent_id=AGENT)
+    assert placeholder["item"]["content"] == ATTACHMENT_PLACEHOLDER
+    assert placeholder["item"]["attachments"] == attachments
+    assert placeholder["item"]["version"] == 4
+
+    # 旧版本编辑被 CAS 拒绝，不覆盖已更新内容
+    with pytest.raises(Conflict) as stale:
+        await edit.execute(1, content="过期覆盖", expected_version=3, agent_id=AGENT)
+    assert stale.value.code == "chat.queue_version_conflict"
+    assert queue.items[1].content == ATTACHMENT_PLACEHOLDER
+    assert queue.items[1].attachments == attachments
+
+    # 刷新后看到最新 version，再编辑成功
+    listed = await ListChatQueue(queue).execute(agent_id=AGENT)
+    assert listed["items"][0]["version"] == 4
+    latest = await edit.execute(1, content="最终正文", expected_version=4, agent_id=AGENT)
+    assert latest["item"]["version"] == 5
+
+    # 派发时发送的是编辑后的正文，附件继续带着
+    events = FakeEvents()
+    dispatched = await DispatchChatQueue(
+        scope_factory(queue, events), now_fn=lambda: NOW
+    ).execute(AGENT)
+    assert dispatched["dispatched"] is True
+    assert events.events[0].payload["content"] == "最终正文"
+    assert events.events[0].payload["attachments"] == attachments
+    assert dispatched["items"][0]["attachments"] == attachments
+
+    # 源消息不存在/不可编辑时不得留下已改队列项
+    queue.items[1] = replace(queue.items[1], status="queued", version=5)
+    repo.touch = False
+    with pytest.raises(Conflict) as missing_source:
+        await edit.execute(1, content="源消息缺失", expected_version=5, agent_id=AGENT)
+    assert missing_source.value.code == "chat.queue_state_changed"
+    queue.items[1] = replace(queue.items[1], content="最终正文", version=5)
+
+
+@pytest.mark.asyncio
+async def test_edit_validation_state_conflicts_and_room_scope() -> None:
+    class FakeRoomRepo:
+        def __init__(self) -> None:
+            self.updated: list[tuple[int, int, str]] = []
+
+        async def update_message_content(
+            self, *, room_id: int, message_id: int, content: str
+        ) -> bool:
+            self.updated.append((room_id, message_id, content))
+            return True
+
+    other = uuid.UUID("22222222-2222-2222-2222-222222222222")
+    queue = FakeQueue(
+        [
+            make_item(1, "普通", client_message_id="cm-1"),
+            make_item(2, "已认领", status="claimed"),
+            make_item(3, "已发送", status="sent"),
+            make_item(4, "已取消", status="cancelled"),
+            make_item(5, "失败项", status="failed"),
+            make_item(6, "别人的", agent_id=other),
+            make_item(7, "房间消息", scope="room", room_id=9, client_message_id="cm-7"),
+        ]
+    )
+    chat_repo = SimpleNamespace(
+        update_chat_message_content=lambda **_: _true()
+    )
+    edit = EditChatQueueItem(
+        queue, chat_repo=chat_repo, room_repo=FakeRoomRepo(), now_fn=lambda: NOW
+    )
+
+    with pytest.raises(NotFound):
+        await edit.execute(999, content="x", expected_version=0, agent_id=AGENT)
+    with pytest.raises(NotFound):
+        await edit.execute(6, content="x", expected_version=0, agent_id=AGENT)
+    with pytest.raises(NotFound):
+        await edit.execute(7, content="x", expected_version=0, agent_id=AGENT, room_id=10)
+    for item_id, code in [
+        (2, "chat.queue_in_progress"),
+        (3, "chat.queue_already_sent"),
+        (4, "chat.queue_cancelled"),
+        (5, "chat.queue_not_queued"),
+    ]:
+        with pytest.raises(Conflict) as blocked:
+            await edit.execute(item_id, content="x", expected_version=0, agent_id=AGENT)
+        assert blocked.value.code == code
+
+    # 版本不一致优先于内容写入
+    with pytest.raises(Conflict) as version_conflict:
+        await edit.execute(1, content="x", expected_version=99, agent_id=AGENT)
+    assert version_conflict.value.code == "chat.queue_version_conflict"
+    with pytest.raises(InvalidArgument) as blank:
+        await edit.execute(1, content="   ", expected_version=0, agent_id=AGENT)
+    assert "不能为空" in blank.value.message
+    with pytest.raises(InvalidArgument) as slash:
+        await edit.execute(1, content="/new", expected_version=0, agent_id=AGENT)
+    assert slash.value.code == "chat.command_not_message"
+    with pytest.raises(InvalidArgument):
+        await edit.execute(
+            1, content="字" * (MAX_CHAT_CHARS + 1), expected_version=0, agent_id=AGENT
+        )
+    with pytest.raises(InvalidArgument):
+        await edit.execute(
+            7,
+            content="字" * (MAX_ROOM_CHARS + 1),
+            expected_version=0,
+            agent_id=AGENT,
+            room_id=9,
+        )
+    assert queue.items[1].content == "普通"
+    assert queue.items[7].content == "房间消息"
+
+    room_edit = await edit.execute(
+        7, content="房间改后", expected_version=0, agent_id=AGENT, room_id=9
+    )
+    assert room_edit["item"]["content"] == "房间改后"
+    assert edit.room_repo.updated == [(9, 7, "房间改后")]
+
+
+async def _true() -> bool:
+    return True
+
+
+@pytest.mark.asyncio
+async def test_edit_and_promote_lose_race_to_claim_without_mutation() -> None:
+    class ClaimOnLockQueue(FakeQueue):
+        """模拟编辑/提升拿到 agent 锁前，dispatcher 已把该项 claim 走。"""
+
+        def __init__(self, items: list[ChatQueueItem], target_id: int) -> None:
+            super().__init__(items)
+            self.target_id = target_id
+
+        async def lock_agent(self, agent_id: uuid.UUID) -> None:
+            item = self.items[self.target_id]
+            self.items[self.target_id] = replace(
+                item, status="claimed", version=item.version + 1, attempts=item.attempts + 1
+            )
+
+    chat_repo = SimpleNamespace(update_chat_message_content=lambda **_: _true())
+    edit_queue = ClaimOnLockQueue([make_item(1, "原文", version=0)], target_id=1)
+    edit = EditChatQueueItem(edit_queue, chat_repo=chat_repo, now_fn=lambda: NOW)
+    with pytest.raises(Conflict) as edit_race:
+        await edit.execute(1, content="不能覆盖", expected_version=0, agent_id=AGENT)
+    assert edit_race.value.code == "chat.queue_in_progress"
+    assert edit_queue.items[1].content == "原文"
+    assert edit_queue.items[1].status == "claimed"
+
+    promote_queue = ClaimOnLockQueue([make_item(1, "原文", version=0)], target_id=1)
+    promote = PromoteChatQueueItem(promote_queue, now_fn=lambda: NOW)
+    with pytest.raises(Conflict) as promote_race:
+        await promote.execute(1, expected_version=0, agent_id=AGENT)
+    assert promote_race.value.code == "chat.queue_in_progress"
+    assert promote_queue.items[1].priority_order is None
+    assert promote_queue.items[1].status == "claimed"
+
+
+@pytest.mark.asyncio
+async def test_promote_non_queued_conflicts_version_and_priority_limit() -> None:
+    other = uuid.UUID("22222222-2222-2222-2222-222222222222")
+    items = [
+        make_item(1, "可提升", version=3),
+        make_item(2, "已认领", status="claimed"),
+        make_item(3, "已发送", status="sent"),
+        make_item(4, "已取消", status="cancelled"),
+        make_item(5, "失败项", status="failed"),
+        make_item(6, "别人的", agent_id=other),
+        make_item(7, "已是优先", priority_order=1),
+    ]
+    queue = FakeQueue(items)
+    promote = PromoteChatQueueItem(queue, now_fn=lambda: NOW)
+
+    with pytest.raises(NotFound):
+        await promote.execute(999, agent_id=AGENT)
+    with pytest.raises(NotFound):
+        await promote.execute(6, agent_id=AGENT)
+    for item_id, code in [
+        (2, "chat.queue_in_progress"),
+        (3, "chat.queue_already_sent"),
+        (4, "chat.queue_cancelled"),
+        (5, "chat.queue_not_queued"),
+    ]:
+        with pytest.raises(Conflict) as blocked:
+            await promote.execute(item_id, agent_id=AGENT)
+        assert blocked.value.code == code
+    with pytest.raises(Conflict) as stale:
+        await promote.execute(1, expected_version=2, agent_id=AGENT)
+    assert stale.value.code == "chat.queue_version_conflict"
+
+    replay = await promote.execute(7, expected_version=0, agent_id=AGENT)
+    assert replay["promoted"] is False
+    assert replay["reason"] == "already_priority"
+    assert replay["priority_order"] == 1
+
+    # 未完成优先项达到上限后拒绝继续插队，普通队列仍可入队/派发，不会无限饿死
+    many = [make_item(1, "可提升", version=0)]
+    for idx in range(MAX_PRIORITY_ITEMS_PER_AGENT):
+        many.append(
+            make_item(
+                100 + idx,
+                f"优先{idx}",
+                status="failed" if idx % 2 else "queued",
+                priority_order=idx + 1,
+            )
+        )
+    full = FakeQueue(many)
+    full_promote = PromoteChatQueueItem(full, now_fn=lambda: NOW)
+    with pytest.raises(Conflict) as quota:
+        await full_promote.execute(1, expected_version=0, agent_id=AGENT)
+    assert quota.value.code == "chat.queue_priority_limit"
+    assert full.items[1].priority_order is None
+    # 失败优先项若被取消则释放名额
+    await CancelChatQueueItem(full, now_fn=lambda: NOW).execute(101, agent_id=AGENT)
+    promoted = await full_promote.execute(1, expected_version=0, agent_id=AGENT)
+    assert promoted["promoted"] is True
+    assert promoted["priority_order"] == MAX_PRIORITY_ITEMS_PER_AGENT + 1

@@ -7,11 +7,15 @@ tags: [doc/plan, domain/agent, domain/frontend]
 code_anchor: [backend/app/agent/application/chat.py, backend/app/agent/application/turns.py, backend/app/agent/application/prompt_claim.py, backend/app/agent/listener/daemon.py]
 ---
 
+> 2026-12-18 后续补记（Item #537）：已落地「当前轮完成后的优先下一项（priority follow-up）」，**不是** ACP `pause/steer/resume`：`chat_queue_item` 增 `version` / `priority_order`（部分唯一索引 `(agent_id, priority_order)`），未完成优先项按 `priority_order` FIFO 先于普通项（普通项按 `id` FIFO），每 agent 最多同时 20 条未完成优先项防无限插队，优先项永不参与 `merged` 合并；DM `POST /chat/queue/{id}/edit|promote` 与群聊 `POST /rooms/{id}/queue/{id}/edit|promote` 仅允许 `queued` 且走归属隔离 + `expected_version` CAS，编辑保留原附件/幂等键并同步源消息，提升只改领取顺序、在活动轮次期间不打断当前轮次（当前轮完成后才领取），已 `claimed/sent/failed/cancelled` 明确 409；队列 UI 的 hover/focus/触屏菜单提供编辑、立即发送、删除（软取消 `cancelled` 留审计），优先项展示为「优先 · 当前轮结束后发送」。§3 的 ACP 检查点/暂停/恢复协议仍未实现，保留为目标草案；不得把本功能实现或命名为 pause/steer/resume。
+>
+> 同日补记（awu 队列卡 `queued` 诊断）：交付闸门与「当前轮」判定已修正为只认真实活动工作（`wake_queue.claimed/running`、已 due 的待认领 `queued`、`run_record.state=running`、未过期 `claimed` 项）；未来/退避中的 `queued` wake 不再阻塞人类消息。服务端按 Agent 存在/未删/`active`、listener 90s 心跳与活动轮返回 `delivery:{deliverable, blocked_reason}`：`agent_missing/agent_deleted/agent_disabled/agent_paused/listener_offline/busy` 时保持 `queued` 不 claim/不发事件/不丢，UI 如实显示阻断原因，不凭在线徽章猜到可投递。心跳上线、Agent 恢复 `active`、wake 终态/reap/requeue 触发推进，3s 恢复扫描仅兜底；`autoexec_enabled`/`auto_level` 不阻挡人类指令，`held` 是事件来源权限档不是 Agent 状态，`disabled`/已删除是终态（无 `retired` 状态）。这是派发可用性与「当前轮完成后优先跟随」，仍不是 ACP `pause/steer/resume`，不暂停/恢复原任务上下文。
+
 > 2026-12-18 后续补记：§3 原草案里的 ACP `pause/steer/resume` 真插话优先**没有实现**（当前 ACP 传输仅有 initialize/session.new/load/prompt 与 `session/cancel` 通知，缺少检查点/恢复协议，不能伪造）。本次实际落地的是安全可行子集：`chat_queue_item` 服务端持久队列（严格 FIFO、幂等键、租约/重启恢复、`queued/claimed/sent/failed/cancelled`）、DM `GET /chat/queue` + `POST /chat/queue/{id}/cancel|retry`、群聊 `GET /rooms/{id}/queue` + `POST /rooms/{id}/queue/{id}/cancel|retry`、单聊 `queue_mode="merged"` 预算内服务端合并（保留源 id/分隔、超预算不截断）、wake `done`/3 秒调度推进；前端改为提交缓冲 + 服务端真实状态/取消/重试，停止仍只 `/turns/{batch}/cancel` 且不丢队列。下面 §3 保留为未来 listener 真插话协议的目标草案，不代表当前能力。
 
-# 聊天排队与「插话优先」后端契约（待收盘后实现）
+# 聊天排队与「插话优先」后端契约
 
-> 本文是在 2026-12-18 交易时段（15:00 前不改任何 `backend/`、`listener`）产出的设计/接口契约。前端已可独立交付的部分见 §1；§2 起是经证据确认需要后端增量的精确范围，尚未写代码、未部署。
+> 本文是在 2026-12-18 交易时段（15:00 前不改任何 `backend/`、`listener`）产出的设计/接口契约。前端已可独立交付的部分见 §1；§2 起是经证据确认需要后端增量的精确范围。PR #375 已落地持久队列/取消重试/恢复、PR #537 已落地编辑/当前轮完成后优先下一项/软删除（见顶部补记）；§3 的 ACP `pause/steer/resume` 检查点协议仍未实现、未部署，保留为目标草案。
 
 ## 1. 本次前端已交付的边界（不假称插话）
 

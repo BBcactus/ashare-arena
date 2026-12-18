@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
@@ -34,16 +35,24 @@ from app.agent.domain.chat_queue import (
     ALL_QUEUE_STATUSES,
     CLAIM_LEASE_SECONDS,
     MAX_DISPATCH_ATTEMPTS,
+    MAX_PRIORITY_ITEMS_PER_AGENT,
+    ChatQueueAgentState,
     ChatQueueItem,
     ChatQueueMode,
     ChatQueueScope,
     ChatQueueStatus,
     dm_idempotency_key,
+    evaluate_queue_delivery,
     plan_dispatch_group,
     render_merged_content,
 )
-from app.agent.domain.models import MAX_CHAT_CHARS, ChatRole
-from app.agent.domain.ports import AgentRepositoryPort, ChatQueueRepositoryPort
+from app.agent.domain.models import MAX_CHAT_CHARS, MAX_ROOM_CHARS, ChatRole
+from app.agent.domain.ports import (
+    AgentRepositoryPort,
+    ChatQueueRepositoryPort,
+    RoomRepositoryPort,
+)
+from app.identity.application.presence import is_online
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import (
@@ -54,8 +63,19 @@ from app.shared.kernel.errors import (
 )
 from app.shared.kernel.time import now_utc, to_beijing_iso
 
+logger = logging.getLogger(__name__)
+
 CHAT_QUEUE_DEFAULT_LIMIT = 50
 CHAT_QUEUE_MAX_LIMIT = 200
+
+
+def queue_delivery_payload(state: ChatQueueAgentState, *, now: datetime) -> dict:
+    """队列项的可投递判定（与 dispatcher 同一闸门，不让前端凭 online 猜）。"""
+    reason = evaluate_queue_delivery(
+        state,
+        listener_online=is_online(state.listener_last_seen_at, now=now),
+    )
+    return {"deliverable": reason is None, "blocked_reason": reason}
 
 
 class QueueWorkScope(Protocol):
@@ -301,11 +321,18 @@ class DispatchChatQueue:
                 await scope.queue.expire_claims(
                     agent_id, now=now, max_attempts=MAX_DISPATCH_ATTEMPTS
                 )
-                if await scope.queue.agent_has_open_work(agent_id, now=now):
+                state = await scope.queue.agent_delivery_state(agent_id, now=now)
+                blocked = evaluate_queue_delivery(
+                    state,
+                    listener_online=is_online(state.listener_last_seen_at, now=now),
+                )
+                if blocked is not None:
+                    # busy 保持既有 reason 值；paused/offline/disabled/deleted 如实回报，
+                    # 不领取、不建事件、不消费队列项，等条件恢复后由生命周期触发再推进。
                     return {
                         "agent_id": str(agent_id),
                         "dispatched": False,
-                        "reason": "busy",
+                        "reason": blocked,
                     }
                 pending = await scope.queue.list_items(
                     agent_id=agent_id,
@@ -393,8 +420,14 @@ class DispatchChatQueue:
 
 
 class ListChatQueue:
-    def __init__(self, queue: ChatQueueRepositoryPort) -> None:
+    def __init__(
+        self,
+        queue: ChatQueueRepositoryPort,
+        *,
+        now_fn: Callable[[], datetime] = now_utc,
+    ) -> None:
         self.queue = queue
+        self.now_fn = now_fn
 
     async def execute(
         self,
@@ -427,7 +460,18 @@ class ListChatQueue:
             after_id=after_id,
             limit=limit,
         )
-        return {"items": [item.to_payload() for item in items], "count": len(items)}
+        now = self.now_fn()
+        deliveries: dict[UUID, dict] = {}
+        for item in items:
+            if item.agent_id not in deliveries:
+                state = await self.queue.agent_delivery_state(item.agent_id, now=now)
+                deliveries[item.agent_id] = queue_delivery_payload(state, now=now)
+        return {
+            "items": [
+                item.to_payload(delivery=deliveries[item.agent_id]) for item in items
+            ],
+            "count": len(items),
+        }
 
 
 class CancelChatQueueItem:
@@ -436,10 +480,17 @@ class CancelChatQueueItem:
         self.now_fn = now_fn
 
     async def execute(
-        self, item_id: int, *, agent_id: UUID | None = None, room_id: int | None = None
+        self,
+        item_id: int,
+        *,
+        agent_id: UUID | None = None,
+        room_id: int | None = None,
+        scope: str | None = None,
     ) -> dict:
         item = await self.queue.get_item(item_id)
         if item is None or (agent_id is not None and item.agent_id != agent_id):
+            raise NotFound("队列项不存在", code="chat.queue_not_found")
+        if scope is not None and item.scope != scope:
             raise NotFound("队列项不存在", code="chat.queue_not_found")
         if room_id is not None and item.room_id != room_id:
             raise NotFound("队列项不存在", code="chat.queue_not_found")
@@ -454,6 +505,10 @@ class CancelChatQueueItem:
             latest = await self.queue.get_item(item_id)
             if latest is not None and latest.status == ChatQueueStatus.CANCELLED.value:
                 return {"item": latest.to_payload(), "cancelled": False, "reason": "already_cancelled"}
+            if latest is not None and latest.status == ChatQueueStatus.SENT.value:
+                raise Conflict("消息已发送，不能取消", code="chat.queue_already_sent")
+            if latest is not None and latest.status == ChatQueueStatus.CLAIMED.value:
+                raise Conflict("消息正在派发，不能取消", code="chat.queue_in_progress")
             raise Conflict("队列状态已变化，无法取消", code="chat.queue_state_changed")
         return {"item": updated.to_payload(), "cancelled": True}
 
@@ -464,10 +519,17 @@ class RetryChatQueueItem:
         self.now_fn = now_fn
 
     async def execute(
-        self, item_id: int, *, agent_id: UUID | None = None, room_id: int | None = None
+        self,
+        item_id: int,
+        *,
+        agent_id: UUID | None = None,
+        room_id: int | None = None,
+        scope: str | None = None,
     ) -> dict:
         item = await self.queue.get_item(item_id)
         if item is None or (agent_id is not None and item.agent_id != agent_id):
+            raise NotFound("队列项不存在", code="chat.queue_not_found")
+        if scope is not None and item.scope != scope:
             raise NotFound("队列项不存在", code="chat.queue_not_found")
         if room_id is not None and item.room_id != room_id:
             raise NotFound("队列项不存在", code="chat.queue_not_found")
@@ -483,6 +545,262 @@ class RetryChatQueueItem:
         return {"item": updated.to_payload(), "queued": True}
 
 
+def _ensure_owned_item(
+    item: ChatQueueItem | None,
+    *,
+    agent_id: UUID | None,
+    room_id: int | None,
+    scope: str | None = None,
+) -> ChatQueueItem:
+    if (
+        item is None
+        or (agent_id is not None and item.agent_id != agent_id)
+        or (scope is not None and item.scope != scope)
+    ):
+        raise NotFound("队列项不存在", code="chat.queue_not_found")
+    if room_id is not None and item.room_id != room_id:
+        raise NotFound("队列项不存在", code="chat.queue_not_found")
+    return item
+
+
+def _raise_not_queued_conflict(item: ChatQueueItem, *, action: str) -> None:
+    if item.status == ChatQueueStatus.CANCELLED.value:
+        raise Conflict(f"消息已取消，不能{action}", code="chat.queue_cancelled")
+    if item.status == ChatQueueStatus.SENT.value:
+        raise Conflict(f"消息已发送，不能{action}", code="chat.queue_already_sent")
+    if item.status == ChatQueueStatus.CLAIMED.value:
+        raise Conflict(f"消息正在派发，不能{action}", code="chat.queue_in_progress")
+    if item.status == ChatQueueStatus.FAILED.value:
+        raise Conflict(
+            f"发送失败的队列项不能{action}，请先重试或移除",
+            code="chat.queue_not_queued",
+        )
+    raise Conflict(f"队列状态已变化，不能{action}", code="chat.queue_state_changed")
+
+
+class EditChatQueueItem:
+    """编辑一条仍在排队的消息正文（仅 queued；附件与幂等键保持不变）。
+
+    - 并发保护：先拿 agent 事务锁（与 dispatcher 的 claim 同一把锁），再用
+      `status=queued AND version=expected_version` 条件更新；与 claim/另一编辑/
+      取消竞争失败均返回 409 并让调用方刷新，不会悄悄覆盖已派发项。
+    - 同步更新单聊/群聊的源消息正文，避免历史里残留旧文本或生成第二条草稿。
+    - 附件不支持在编辑里增删：原附件列表原样保留；只有附件时正文落占位符。
+    """
+
+    def __init__(
+        self,
+        queue: ChatQueueRepositoryPort,
+        *,
+        chat_repo: AgentRepositoryPort | None = None,
+        room_repo: RoomRepositoryPort | None = None,
+        now_fn: Callable[[], datetime] = now_utc,
+    ) -> None:
+        self.queue = queue
+        self.chat_repo = chat_repo
+        self.room_repo = room_repo
+        self.now_fn = now_fn
+
+    async def execute(
+        self,
+        item_id: int,
+        *,
+        content: str,
+        expected_version: int,
+        agent_id: UUID | None = None,
+        room_id: int | None = None,
+        scope: str | None = None,
+    ) -> dict:
+        initial = _ensure_owned_item(
+            await self.queue.get_item(item_id),
+            agent_id=agent_id,
+            room_id=room_id,
+            scope=scope,
+        )
+        if initial.status != ChatQueueStatus.QUEUED.value:
+            _raise_not_queued_conflict(initial, action="编辑")
+        await self.queue.lock_agent(initial.agent_id)
+        item = _ensure_owned_item(
+            await self.queue.get_item(item_id),
+            agent_id=agent_id,
+            room_id=room_id,
+            scope=scope,
+        )
+        if item.status != ChatQueueStatus.QUEUED.value:
+            _raise_not_queued_conflict(item, action="编辑")
+        if item.version != expected_version:
+            raise Conflict(
+                "队列项已被修改，请刷新后重试",
+                code="chat.queue_version_conflict",
+            )
+
+        text = (content or "").strip()
+        if text.startswith("/"):
+            raise InvalidArgument(
+                "斜杠指令不走消息通道，请使用 /new 或 /resume",
+                code="chat.command_not_message",
+            )
+        if text:
+            ensure_plain_text(text, field="指令")
+        elif item.attachments:
+            text = ATTACHMENT_PLACEHOLDER
+        else:
+            raise InvalidArgument("指令不能为空")
+        max_chars = MAX_ROOM_CHARS if item.scope == ChatQueueScope.ROOM.value else MAX_CHAT_CHARS
+        if len(text) > max_chars:
+            raise InvalidArgument(f"指令超过 {max_chars} 字")
+
+        now = self.now_fn()
+        updated = await self.queue.update_queued_content(
+            item_id, content=text, expected_version=expected_version, now=now
+        )
+        if updated is None:
+            latest = _ensure_owned_item(
+                await self.queue.get_item(item_id),
+                agent_id=agent_id,
+                room_id=room_id,
+                scope=scope,
+            )
+            if latest.status != ChatQueueStatus.QUEUED.value:
+                _raise_not_queued_conflict(latest, action="编辑")
+            if latest.version != expected_version:
+                raise Conflict(
+                    "队列项已被修改，请刷新后重试",
+                    code="chat.queue_version_conflict",
+                )
+            raise Conflict("队列状态已变化，请刷新后重试", code="chat.queue_state_changed")
+
+        if item.scope == ChatQueueScope.ROOM.value:
+            if self.room_repo is None or item.room_id is None or item.room_message_id is None:
+                raise RuntimeError("room queue edit requires room repository and source message")
+            touched = await self.room_repo.update_message_content(
+                room_id=item.room_id, message_id=item.room_message_id, content=text
+            )
+        else:
+            if self.chat_repo is None or item.chat_message_id is None:
+                raise RuntimeError("dm queue edit requires chat repository and source message")
+            touched = await self.chat_repo.update_chat_message_content(
+                agent_id=item.agent_id, message_id=item.chat_message_id, content=text
+            )
+        if not touched:
+            raise Conflict(
+                "原消息不存在或不可编辑，请刷新后重试",
+                code="chat.queue_state_changed",
+            )
+        return {
+            "item": updated.to_payload(),
+            "edited": True,
+            "attachments_kept": len(updated.attachments or []),
+        }
+
+
+class PromoteChatQueueItem:
+    """把 queued 项提升为「当前轮结束后的优先下一项」（不是 pause/steer/resume）。
+
+    仅改持久队列的领取顺序：不打断正在运行的 model/tool turn，不并发同一 ACP
+    session。多提升项按 priority_order 稳定 FIFO；重复提升同项幂等返回
+    `promoted=False, reason=already_priority`。未完成优先项达到
+    `MAX_PRIORITY_ITEMS_PER_AGENT` 时拒绝（避免无限插队饿死普通队列）。
+    """
+
+    def __init__(
+        self,
+        queue: ChatQueueRepositoryPort,
+        *,
+        now_fn: Callable[[], datetime] = now_utc,
+    ) -> None:
+        self.queue = queue
+        self.now_fn = now_fn
+
+    async def execute(
+        self,
+        item_id: int,
+        *,
+        expected_version: int | None = None,
+        agent_id: UUID | None = None,
+        room_id: int | None = None,
+        scope: str | None = None,
+    ) -> dict:
+        initial = _ensure_owned_item(
+            await self.queue.get_item(item_id),
+            agent_id=agent_id,
+            room_id=room_id,
+            scope=scope,
+        )
+        if initial.status != ChatQueueStatus.QUEUED.value:
+            _raise_not_queued_conflict(initial, action="立即发送")
+        if initial.priority_order is not None:
+            return {
+                "item": initial.to_payload(),
+                "promoted": False,
+                "reason": "already_priority",
+                "priority_order": initial.priority_order,
+            }
+        if expected_version is not None and initial.version != expected_version:
+            raise Conflict(
+                "队列项已被修改，请刷新后重试",
+                code="chat.queue_version_conflict",
+            )
+        await self.queue.lock_agent(initial.agent_id)
+        item = _ensure_owned_item(
+            await self.queue.get_item(item_id),
+            agent_id=agent_id,
+            room_id=room_id,
+            scope=scope,
+        )
+        if item.status != ChatQueueStatus.QUEUED.value:
+            _raise_not_queued_conflict(item, action="立即发送")
+        if item.priority_order is not None:
+            return {
+                "item": item.to_payload(),
+                "promoted": False,
+                "reason": "already_priority",
+                "priority_order": item.priority_order,
+            }
+        if expected_version is not None and item.version != expected_version:
+            raise Conflict(
+                "队列项已被修改，请刷新后重试",
+                code="chat.queue_version_conflict",
+            )
+        open_priority = await self.queue.count_open_priority_items(item.agent_id)
+        if open_priority >= MAX_PRIORITY_ITEMS_PER_AGENT:
+            raise Conflict(
+                f"优先消息最多同时 {MAX_PRIORITY_ITEMS_PER_AGENT} 条，请等待部分完成后再试",
+                code="chat.queue_priority_limit",
+            )
+        updated = await self.queue.promote_item(
+            item_id,
+            agent_id=item.agent_id,
+            expected_version=item.version,
+            now=self.now_fn(),
+        )
+        if updated is None:
+            latest = _ensure_owned_item(
+                await self.queue.get_item(item_id),
+                agent_id=agent_id,
+                room_id=room_id,
+                scope=scope,
+            )
+            if latest.status != ChatQueueStatus.QUEUED.value:
+                _raise_not_queued_conflict(latest, action="立即发送")
+            if latest.priority_order is not None:
+                return {
+                    "item": latest.to_payload(),
+                    "promoted": False,
+                    "reason": "already_priority",
+                    "priority_order": latest.priority_order,
+                }
+            raise Conflict(
+                "队列项已被修改，请刷新后重试",
+                code="chat.queue_version_conflict",
+            )
+        return {
+            "item": updated.to_payload(),
+            "promoted": True,
+            "priority_order": updated.priority_order,
+        }
+
+
 async def advance_chat_queue(agent_id: UUID, *, try_lock: bool = False) -> dict:
     """便捷入口：路由在入队/取消/重试/轮询后调用一次派发。
 
@@ -490,6 +808,20 @@ async def advance_chat_queue(agent_id: UUID, *, try_lock: bool = False) -> dict:
     绝不阻塞请求或事件循环；下一轮 3s 扫描会重试。
     """
     return await DispatchChatQueue().execute(agent_id, try_lock=try_lock)
+
+
+async def advance_chat_queue_after_lifecycle(
+    agent_id: UUID, *, try_lock: bool = True
+) -> dict | None:
+    """生命周期事件（心跳上线、暂停恢复、唤醒终态/回收）后的主动推进尝试。
+
+    失败只记日志，不反噬主请求（如 wake.done 已落库/心跳已写）；3s 恢复扫描兜底。
+    """
+    try:
+        return await advance_chat_queue(agent_id, try_lock=try_lock)
+    except Exception:
+        logger.exception("生命周期后推进对话队列失败 agent_id=%s", agent_id)
+        return None
 
 
 async def advance_agents_queues(agent_ids: list[UUID]) -> list[dict]:

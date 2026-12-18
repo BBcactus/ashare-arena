@@ -311,6 +311,9 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
             # 不带这个字段，服务端按「不知道」处理，不会误判成落后。
             skill_version=str(body.get("skill_version") or ""),
         )
+    from app.agent.application.chat_queue import advance_chat_queue_after_lifecycle
+
+    await advance_chat_queue_after_lifecycle(identity.agent.id)
     return api_ok({**payload, "touched_runs": touched})
 
 
@@ -1414,6 +1417,10 @@ async def set_my_agent_status(user: UserDep, agent_id: UUID, body: SetMyAgentSta
             ),
         )
         await session.commit()
+    if agent.status.value == "active":
+        from app.agent.application.chat_queue import advance_chat_queue_after_lifecycle
+
+        await advance_chat_queue_after_lifecycle(agent_id)
     return api_ok(agent_payload(agent))
 
 

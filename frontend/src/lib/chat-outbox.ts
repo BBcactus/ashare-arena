@@ -63,6 +63,13 @@ export interface ServerQueueAttachment {
   mime?: string;
 }
 
+export interface QueueDeliveryFact {
+  /** 后端派发闸门判定：当前是否可派发（不代替实际 claim/send 结果）。 */
+  deliverable: boolean;
+  /** 不可派发原因：agent_paused / listener_offline / busy 等；可派发时为 null。 */
+  blocked_reason: string | null;
+}
+
 /** `chat_queue_item` 的 `to_payload()`：服务端持久队列项（DM / 群聊）。 */
 export interface ServerQueueItemFact {
   id: number;
@@ -88,8 +95,14 @@ export interface ServerQueueItemFact {
   sent_at: string | null;
   cancelled_at: string | null;
   claimed_at: string | null;
+  version?: number;
+  priority_order?: number | null;
+  is_priority?: boolean;
   can_cancel: boolean;
   can_retry: boolean;
+  can_edit?: boolean;
+  can_promote?: boolean;
+  delivery?: QueueDeliveryFact | null;
 }
 
 export interface QueueDisplayItem {
@@ -108,6 +121,15 @@ export interface QueueDisplayItem {
   canRemove: boolean;
   /** 服务端持久队列状态：区分「等待派发」「正在派发」「派发失败」。 */
   serverState?: "queued" | "claimed" | "failed";
+  /** 并发编辑/提升用的服务端版本（本地项为 0）。 */
+  version?: number;
+  /** 已「立即发送」的优先顺序号；null/undefined 表示普通队列项。 */
+  priorityOrder?: number | null;
+  isPriority?: boolean;
+  canEdit?: boolean;
+  canPromote?: boolean;
+  /** 服务端派发闸门原因；列表接口按真实 Agent 状态/监听端在线/忙碌返回。 */
+  delivery?: QueueDeliveryFact | null;
 }
 
 export interface OutboxSnapshot {
@@ -326,6 +348,11 @@ export function buildQueueDisplay(
       error: item.error,
       canRetry: item.status === "failed",
       canRemove: item.status !== "sending",
+      version: 0,
+      priorityOrder: null,
+      isPriority: false,
+      canEdit: item.status === "waiting",
+      canPromote: false,
     });
   }
   for (const item of serverPending) {
@@ -384,6 +411,13 @@ export function buildServerQueueDisplay(
       canRetry: failed && item.can_retry,
       canRemove: item.can_cancel,
       serverState: failed ? "failed" : claimed ? "claimed" : "queued",
+      version: item.version ?? 0,
+      priorityOrder: item.priority_order ?? null,
+      isPriority: item.priority_order != null,
+      canEdit: item.can_edit ?? item.status === "queued",
+      canPromote:
+        item.can_promote ?? (item.status === "queued" && item.priority_order == null),
+      ...(item.delivery !== undefined ? { delivery: item.delivery } : {}),
     });
   }
   return rows;
@@ -400,10 +434,12 @@ export function mergeServerQueueDisplay(
   const serverRows = buildServerQueueDisplay(serverQueue);
   if (serverRows.length === 0) return [...base];
   const replaced = new Set(serverRows.map((row) => row.clientMessageId));
+  // 服务端列表已按真实派发顺序返回（优先项按提升时间 FIFO 在前，普通项按入队 id 在后），
+  // 前端不得再按 createdAt 重排；本机未入队项排在服务端队列之后。
   const rows = base.filter(
-    (row) => !replaced.has(row.clientMessageId)
+    (row) => row.source !== "server" && !replaced.has(row.clientMessageId)
   );
-  return [...rows, ...serverRows].sort((a, b) => a.createdAt - b.createdAt);
+  return [...serverRows, ...rows];
 }
 
 export interface QueueSlice<T> {

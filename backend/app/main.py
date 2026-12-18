@@ -481,7 +481,17 @@ async def lifespan(app: FastAPI):
             requeued = await ReapStaleClaims(store).execute()
             # agent 行已不存在的残留行（三张表）
             orphans = await ReapOrphanWakes(store).execute()
-            return len(reaped) + len(requeued) + orphans["total"]
+            affected_agents = {item.run.agent_id for item in reaped} | {
+                wake.agent_id for wake in requeued
+            }
+        if affected_agents:
+            from app.agent.application.chat_queue import (
+                advance_chat_queue_after_lifecycle,
+            )
+
+            for agent_id in affected_agents:
+                await advance_chat_queue_after_lifecycle(agent_id)
+        return len(reaped) + len(requeued) + orphans["total"]
 
     async def _expire_plans() -> int:
         async with session_scope() as session:
