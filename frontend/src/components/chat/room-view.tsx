@@ -77,7 +77,6 @@ import { MAX_ROOM_CHARS } from "@/lib/chat-limits";
 import {
   mergeServerQueueDisplay,
   type QueueDisplayItem,
-  type ServerPendingItem,
 } from "@/lib/chat-outbox";
 import { useChatOutbox } from "@/hooks/use-chat-outbox";
 import type { MyAgent } from "@/lib/user-auth";
@@ -231,7 +230,6 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   }, [turnStates]);
   const turnRunning = activeBatchIds.length > 0;
   // 群聊也走服务端持久队列：每个 @ 到的 agent 一条队列项（逐条，不合并批次）。
-  const serverPending = useMemo<ServerPendingItem[]>(() => [], []);
   const outbox = useChatOutbox({
     scope: "room",
     conversationId: roomId,
@@ -240,7 +238,6 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     activeTurn: turnRunning,
     maxChars: MAX_ROOM_CHARS,
     serverClientMessageIds,
-    serverPending,
     serverQueued: true,
     send: async ({ content, clientMessageId, attachments, replyToId }) => {
       const fact = await send.mutateAsync({
