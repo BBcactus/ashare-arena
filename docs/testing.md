@@ -383,3 +383,14 @@ cd backend && python -m scripts.check_listener_version_bump --base HEAD~3   # �
    `date.today()`（跟随宿主时区，CI 是 UTC）。两者在 16:00–24:00 UTC 差一天，「明天开赛」会被判成
    「今天开赛」，测试在每天那 8 小时里红一次（2026-11-24 实际踩到，`tests/test_competition.py`
    已统一走 `_today_cn()`）。
+7. **依赖交易日的用例要钉死交易日，并让各层时间源一致**：`every_trading_day` 承诺的 occurrence
+   校验与赛末结算都只认交易日，用真实 `now_cn()` 会在周末/节假日直接失效。像
+   `tests/test_commitment_e2e_db.py`、`tests/test_contest_concurrency_db.py` 这样显式选一个已确认的
+   交易日常量（如 `2026-12-15` 周二）并传入 `now`/`today`；E2E 子进程服务除了冻结
+   `app.shared.kernel.time`，还必须把 ORM 列的 `server_default=func.now()` 换成同值的 Python 默认值
+   （否则数据库按真实墙钟写 `created_at`/`started_at`，与冻结时钟的执行窗错位，证据会被判窗外）。
+8. **`tcp_user_timeout` 的 `SHOW` 受内核能力限制**：WSL1（Linux 4.4.0 Microsoft）没有
+   `TCP_USER_TIMEOUT`，Postgres 能接受启动参数但 `SHOW tcp_user_timeout` 回 `-1`（日志
+   `getsockopt(TCP_USER_TIMEOUT) failed: Protocol not available`）。`tests/test_migration_locking.py`
+   始终精确断言 keepalive 三项，并用 `pg_settings` 的 `reset_val='30000'`、`source='client'` 证明
+   启动参数被 PG 接受；`SHOW` 仅允许在支持平台之外的 `-1`，支持平台仍必须为 `30000`，不写 skip。

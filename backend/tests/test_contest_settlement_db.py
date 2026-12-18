@@ -66,14 +66,18 @@ async def _create_running_contest(
     prize_pool: Decimal = Decimal("0.00"),
     entry_fee: Decimal = Decimal("0.00"),
     end_date=None,
+    today=None,
 ) -> int:
-    """一场进行中的比赛（先报名，报名闸门只放行 applying/running）。"""
-    today = now_cn().date()
+    """一场进行中的比赛（先报名，报名闸门只放行 applying/running）。
+
+    `today` 可显式传入固定交易日（默认沿用真实时钟，兼容既有依赖日期的用例）。
+    """
+    base_day = today or now_cn().date()
     contest = Contest(
         id=None,
         name="item87 结算用例赛",
-        start_date=today - timedelta(days=10),
-        end_date=end_date or today + timedelta(days=20),
+        start_date=base_day - timedelta(days=10),
+        end_date=end_date or base_day + timedelta(days=20),
         duration=Duration.SPRINT_30,
         status=ContestStatus.RUNNING,
         entry_fee=entry_fee,
@@ -173,17 +177,20 @@ async def _set_contest_cash(
         await session.commit()
 
 
-async def _settle(contest_id: int, *, repo_factory=None, **kwargs) -> dict:
+async def _settle(
+    contest_id: int, *, repo_factory=None, today=None, **kwargs
+) -> dict:
     async with session_scope() as session:
         repo = (repo_factory or SqlContestRepository)(session)
         # 本文件的结算日恒为「最近一个交易日」（`_end_contest`）；并发用例会把结算时钟
         # 拨到「跨日后」，届时 end_date 仍要在日历覆盖内。把最近交易日与今天都给出来。
-        today = now_cn().date()
+        # `today` 可显式固定交易日，避免用例结论随真实运行日/周末漂移。
+        base_day = today or now_cn().date()
         return await SettleContest(
             repo,
             SqlAgentDirectory(),
             _trading(),
-            FakeCalendarPort([previous_trading_day(today), today]),
+            FakeCalendarPort([previous_trading_day(base_day), base_day]),
         ).execute(contest_id=contest_id, **kwargs)
 
 

@@ -843,10 +843,10 @@ async def test_acp_session_load_never_resends_system_prompt(
     assert states[0].load_failed is False
 
 
-async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
+async def test_acp_session_load_failure_fails_explicitly_without_new_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """load 失败 → 新开会话并注入；用户消息退回全量的动态段（不能丢 situation/memory）。"""
+    """load 失败 → 本轮显式 reuse_failed，不悄悄 session/new 也不重放 prompt。"""
     script = tmp_path / "fake_acp_load_fail.py"
     script.write_text(
         _FAKE_ADAPTER.replace(
@@ -900,20 +900,19 @@ async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
         on_usage=_noop,
     )
 
-    assert result.ok, result.stderr
-    assert json.loads(new_params.read_text(encoding="utf-8"))["systemPrompt"] == {
-        "mode": "append",
-        "content": [{"type": "text", "text": static}],
-    }
-    actual = json.loads(prompt_text.read_text(encoding="utf-8"))["prompt"][0]["text"]
-    # 动态段不能被降级说明覆盖：load 失败的新会话也要知道旧进度不作数
-    from app.agent.listener.acp.transport import LOAD_FAILED_NOTICE
-
-    assert actual == f"{full_dynamic}{LOAD_FAILED_NOTICE}"
-    assert channels == [SYSTEM_CHANNEL_ACP_NEW]
-    # 回退的新会话照样有 id，但 `load_failed` 必须置真——它是回退率的分子
-    assert states[0].context_session_id == "sess-sys-1"
-    assert states[0].load_failed is True
+    assert not result.ok
+    assert result.error_code == "reuse_failed"
+    assert result.session_reused is False
+    assert result.load_failed is False
+    assert result.session_id == ""
+    assert "上一轮 ACP 会话 sess-old 恢复失败（session/load）" in result.stderr
+    assert "本轮未启动新会话" in result.stderr
+    assert "请显式开始新会话后再发消息" in result.stderr
+    # 不自动 session/new、不把 prompt 重放进新会话，也不触发新会话的 system prompt 通道
+    assert not new_params.exists()
+    assert not prompt_text.exists()
+    assert channels == []
+    assert states == []
 
 
 async def test_static_prompt_is_deterministic() -> None:
