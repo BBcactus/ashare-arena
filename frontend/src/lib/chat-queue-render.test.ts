@@ -154,9 +154,12 @@ registerHooks({
 
 const { InputBar } = await import("../components/chat/input-bar.tsx");
 const { RoomComposer } = await import("../components/chat/room-composer.tsx");
-const { ChatQueuePanel, pickQueueFocusTarget } = await import(
-  "../components/chat/chat-queue-panel.tsx"
-);
+const {
+  ChatQueuePanel,
+  pickQueueFocusTarget,
+  isVisibleFocusTarget,
+  resolveQueueDialogFocus,
+} = await import("../components/chat/chat-queue-panel.tsx");
 const { SegmentedControl } = await import("../components/ui/segmented-control.tsx");
 const { MessageBubble } = await import("../components/chat/message-bubble.tsx");
 const { RoomThread } = await import("../components/chat/room-thread.tsx");
@@ -655,6 +658,12 @@ test("源码接线：三种菜单动作各自打开同一编辑/确认弹窗，�
   );
   assert.ok(source.includes("dialogOutcomeRef.current = { kind }"));
   assert.ok(source.includes("pickQueueFocusTarget(panel"));
+  assert.ok(source.includes("resolveQueueDialogFocus({"));
+  assert.ok(source.includes("document.activeElement !== target"));
+  assert.ok(source.includes("export function isVisibleFocusTarget("));
+  assert.ok(source.includes('panel.querySelector<HTMLElement>("button:not([disabled])")'));
+  assert.ok(source.includes('document.querySelector<HTMLElement>("textarea:not([disabled])")'));
+  assert.doesNotMatch(source, /if \(opener\?\.isConnected\) return;/);
   assert.doesNotMatch(source, /body\.style/);
 });
 
@@ -744,6 +753,108 @@ test("焦点回退：优先原可操作行；删除/重新派发后跳过被排�
   );
   assert.equal(
     pickQueueFocusTarget(null, { preferredRowId: "a", preferredIndex: 0 }),
+    null,
+  );
+});
+
+function makeFocusElement(options: {
+  connected?: boolean;
+  disabled?: boolean;
+  hiddenAncestor?: boolean;
+  rects?: number;
+  visibility?: "visible" | "hidden";
+} = {}) {
+  return {
+    isConnected: options.connected ?? true,
+    disabled: options.disabled ?? false,
+    ownerDocument: {
+      defaultView: options.visibility
+        ? {
+            getComputedStyle: () => ({
+              display: "inline-block",
+              visibility: options.visibility,
+            }),
+          }
+        : undefined,
+    },
+    closest: () => (options.hiddenAncestor ? {} : null),
+    getClientRects: () =>
+      Array.from({ length: options.rects ?? 1 }, () => ({})),
+  } as unknown as HTMLElement;
+}
+
+test("焦点恢复：键盘关闭弹窗时原触发按钮已失焦 display:none，改落回仍可见的可操作行", () => {
+  const hiddenOpener = makeFocusElement({ rects: 0 });
+  const hiddenStyleOpener = makeFocusElement({ visibility: "hidden" });
+  const visibleOpener = makeFocusElement();
+  const row = makeFocusElement();
+
+  assert.equal(isVisibleFocusTarget(hiddenOpener), false);
+  assert.equal(isVisibleFocusTarget(hiddenStyleOpener), false);
+  assert.equal(isVisibleFocusTarget(makeFocusElement({ connected: false })), false);
+  assert.equal(isVisibleFocusTarget(makeFocusElement({ disabled: true })), false);
+  assert.equal(isVisibleFocusTarget(makeFocusElement({ hiddenAncestor: true })), false);
+  assert.equal(isVisibleFocusTarget(visibleOpener), true);
+  assert.equal(isVisibleFocusTarget(null), false);
+
+  // opener 仍 isConnected 但动作区已 display:none：不能直接交还给它，否则落回 body。
+  assert.equal(
+    resolveQueueDialogFocus({
+      outcomeKind: null,
+      opener: hiddenOpener,
+      fallback: row,
+    }),
+    row,
+  );
+  assert.equal(
+    resolveQueueDialogFocus({
+      outcomeKind: "edit",
+      opener: hiddenStyleOpener,
+      fallback: row,
+    }),
+    row,
+  );
+  // 鼠标悬停/菜单触发按钮确实仍可见时，优先还给原触发项。
+  assert.equal(
+    resolveQueueDialogFocus({
+      outcomeKind: "edit",
+      opener: visibleOpener,
+      fallback: row,
+    }),
+    visibleOpener,
+  );
+  // 提升/删除成功后原触发项会被替换或移除，即便可见也落到相邻行。
+  assert.equal(
+    resolveQueueDialogFocus({
+      outcomeKind: "promote",
+      opener: visibleOpener,
+      fallback: row,
+    }),
+    row,
+  );
+  assert.equal(
+    resolveQueueDialogFocus({
+      outcomeKind: "delete",
+      opener: visibleOpener,
+      fallback: row,
+    }),
+    row,
+  );
+  // 没有可用行/面板目标时只保留可见触发项；隐藏触发项返回 null。
+  assert.equal(
+    resolveQueueDialogFocus({
+      outcomeKind: null,
+      opener: visibleOpener,
+      fallback: null,
+    }),
+    visibleOpener,
+  );
+  assert.equal(
+    resolveQueueDialogFocus({
+      outcomeKind: null,
+      opener: hiddenOpener,
+      fallback: null,
+    }),
     null,
   );
 });

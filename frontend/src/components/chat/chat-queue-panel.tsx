@@ -128,6 +128,46 @@ export function pickQueueFocusTarget(
 }
 
 /**
+ * 触发按钮在 DOM 里连接着不代表还能聚焦：键盘关闭弹窗时行失焦，动作区已经
+ * display:none，直接 opener.focus() 会把焦点丢到 body。先确认元素确实可见可聚焦。
+ */
+export function isVisibleFocusTarget(element: HTMLElement | null): boolean {
+  if (!element || !element.isConnected) return false;
+  if ((element as HTMLButtonElement).disabled === true) return false;
+  if (element.closest("[hidden], [inert]")) return false;
+  if (element.getClientRects().length === 0) return false;
+  const view = element.ownerDocument?.defaultView;
+  if (view) {
+    const style = view.getComputedStyle(element);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.visibility === "collapse"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 关闭弹窗后的焦点目标：取消/编辑优先还可见的原触发项，否则落回队列回退目标。 */
+export function resolveQueueDialogFocus(
+  options: {
+    outcomeKind: "edit" | "promote" | "delete" | null;
+    opener: HTMLElement | null;
+    fallback: HTMLElement | null;
+  },
+  canFocus: (element: HTMLElement | null) => boolean = isVisibleFocusTarget
+): HTMLElement | null {
+  const { outcomeKind, opener, fallback } = options;
+  if (outcomeKind !== "promote" && outcomeKind !== "delete") {
+    if (canFocus(opener)) return opener;
+  }
+  if (fallback) return fallback;
+  return canFocus(opener) ? opener : null;
+}
+
+/**
  * 服务端 queued 项的交付说明：优先采用列表接口返回的真实闸门原因
  * （Agent 状态 / 监听端心跳 / 活跃轮次），不能只因浏览器 presence 在线就宣称可投递。
  * 旧响应没有 delivery 时才退回 offline/activeTurn 展示。
@@ -269,12 +309,9 @@ export function ChatQueuePanel({
     dialogOpenerRef.current = null;
     dialogRowRef.current = null;
 
-    // 取消/Esc/编辑成功：触发按钮还在时交给 DialogContent 还焦点；
-    // 提升/删除成功会替换或移除按钮/行，不能把焦点还给即将消失的元素。
-    if (outcome?.kind !== "promote" && outcome?.kind !== "delete") {
-      if (opener?.isConnected) return;
-    }
-
+    // 取消/Esc/编辑成功优先还回实际仍可见的触发按钮；键盘关闭时动作区已随行
+    // 失焦 display:none，opener 虽然 isConnected 也聚焦不了，必须落回可见行。
+    // 提升/删除成功会替换或移除按钮/行，不回原触发项。
     const panel = panelRef.current;
     const fresh = origin
       ? items.find((item) => item.id === origin.id)
@@ -288,21 +325,35 @@ export function ChatQueuePanel({
       (outcome?.kind === "promote" && !promoteStillQueued)
         ? origin?.id ?? null
         : null;
-    let target = pickQueueFocusTarget(panel, {
+    let fallback = pickQueueFocusTarget(panel, {
       preferredRowId: origin?.id ?? null,
       preferredIndex: origin?.index ?? 0,
       excludeRowId,
     });
-    if (!target && panel) {
-      target = panel.querySelector<HTMLElement>("button:not([disabled])");
+    if (!fallback && panel) {
+      fallback = panel.querySelector<HTMLElement>("button:not([disabled])");
     }
-    if (!target && typeof document !== "undefined") {
-      target = document.querySelector<HTMLElement>("textarea:not([disabled])");
+    if (!fallback && typeof document !== "undefined") {
+      fallback = document.querySelector<HTMLElement>("textarea:not([disabled])");
     }
-    if (!target) target = panel;
+    if (!fallback) fallback = panel;
+    const target = resolveQueueDialogFocus({
+      outcomeKind: outcome?.kind ?? null,
+      opener,
+      fallback,
+    });
     if (target) {
       event.preventDefault();
       target.focus();
+      // 极端可见性下浏览器可能仍拒绝 focus()：退回队列/面板目标，别停在 body。
+      if (
+        typeof document !== "undefined" &&
+        document.activeElement !== target &&
+        fallback &&
+        fallback !== target
+      ) {
+        fallback.focus();
+      }
     }
   };
 

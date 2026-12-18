@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：待发队列弹窗关闭焦点回退校验可见性，修复纯键盘关闭后焦点落到 BODY（Item #537 回归）（2026-12-18）
+
+- **范围（仅前端聊天队列 + 文档）**：`frontend/src/components/chat/chat-queue-panel.tsx`、`frontend/src/lib/chat-queue-render.test.ts`；文档 `docs/{chat-ui,changelog}.md`。未改后端/API 契约、`backend/app/agent/listener/**`、ACP、Admin telemetry、真实数据或 Agent 配置。
+- **根因（纯键盘关闭弹窗后焦点停 BODY）**：上一版 `handleDialogCloseAutoFocus` 以 `opener?.isConnected` 判定可回焦并直接 `return` 交给 DialogContent。键盘从可操作行 Tab 到编辑/立即发送/删除并打开弹窗后，焦点进入弹窗，原行失焦令动作区回到 `display:none`；关闭时按钮仍挂在 DOM（`isConnected=true`）但布局盒为空，`focus()` 被浏览器拒绝，DialogContent 已 `preventDefault`，焦点停在 `BODY`，再按 Tab 回到页面顶部。鼠标悬停或触屏菜单触发的可见按钮/行、行删除/提升成功后的相邻行/无可用行等路径同样需要确定的可见回退目标。
+- **修复**：新增 `isVisibleFocusTarget`（连接、未 disabled、不在 `[hidden]/[inert]` 子树、`getClientRects().length > 0` 且计算样式非 `display:none`/`visibility:hidden|collapse`）与 `resolveQueueDialogFocus`（取消/Esc/编辑成功且 opener 可见才回 opener，否则回队列回退目标；提升/删除成功不回原触发项，优先相邻可操作行/面板可用按钮/输入框/面板）。`handleDialogCloseAutoFocus` 取目标后统一 `preventDefault()` 并 `focus()`；若浏览器仍拒绝聚焦 opener（`document.activeElement !== target`）立即退回队列/面板目标，避免停在 body。不全局改 `body.style`、不新增 Tab stop、不改变 hover/触屏动作区显隐。
+- **回归测试（新增 1 个用例 + 强化源码接线断言；定向 35 pass / 0 fail）**：`chat-queue-render.test.ts` 覆盖连接但 display:none/visibility:hidden/disabled/hidden 祖先/断开均不可回焦；取消/Esc 与编辑成功对隐藏 opener 落到可见行、真正可见 opener 优先回按钮；提升/删除成功仍落相邻行；无行/面板目标时可见 opener 保留、隐藏 opener 不返回伪目标；源码断言统一走 `resolveQueueDialogFocus`、聚焦失败回退且无 `isConnected` 直返/`body.style`。
+- **验证（原始退出码，本机 worktree 前端）**：`cd frontend && npm test` → rc=0，**681 tests / 681 pass / 0 fail / 0 skipped**；`npm run lint` → rc=0（时间 0 违规；UI 标准 69 图标按钮 / 24 Plus / 存量 10 / 新增 0）；`npm run typecheck` → rc=0；`npm run build` → rc=0（2993 modules，仅既有 chunk 体积 warning）；`sh .claude/skills/arena-frontend/scripts/check-frontend.sh` → rc=0；`python .claude/skills/arena-frontend/scripts/check-wire-names.py` → rc=0；`bash .claude/skills/arena-verify/scripts/verify.sh` → rc=0；`backend` venv `python -m scripts.check_changelog_monotonic` → rc=0（660→661 新增 1）；`bash .claude/skills/arena-git/scripts/pre-commit.sh` → rc=0；`branch-name.sh` → rc=0。未改后端，不触发监听器版本 bump/后端 pytest/迁移门禁；未改迁移。
+- **边界**：仍仅前端聊天队列焦点/文档；真实 ego-browser 纯键盘 打开→Escape/取消/提交 后焦点落在可见行/按钮及后续 Tab/Shift+Tab 由协调者用包含新组件的夹具复测；桌面 hover 时可见触发按钮优先、触屏菜单等行为保留，菜单/无可用行极端路径由与触发项一致的 `resolveQueueDialogFocus` + `pickQueueFocusTarget` 覆盖。
+
 ### ✅ 已落地：待发队列键盘可达与触屏菜单/弹窗模态锁错序修复（Item #537 回归）（2026-12-18）
 
 - **范围（仅前端聊天队列 + 文档）**：`frontend/src/components/chat/chat-queue-panel.tsx`、`frontend/src/lib/chat-queue-render.test.ts`；文档 `docs/{chat-ui,changelog}.md`。未改后端/API 契约、`backend/app/agent/listener/**`、ACP、Admin telemetry、真实数据或 Agent 配置。
