@@ -189,27 +189,50 @@ async def test_rotate_request_is_consumed_on_current_line_after_switch(
 async def test_recover_failure_is_visible_and_not_faked_as_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """复用判定通过但 session/load 失败：新开会话、原因可查，prompt 明确说旧步骤不作数。"""
+    """复用判定通过但 session/load 失败：显式 reuse_failed，不自动新建、不谎报换会话。"""
     from app.agent.listener import daemon as listener_mod
 
     client = _client(tmp_path, {}, ended_at=time.time() - 60, turns=2)
+    before = client.sessions[session_key("claude")]
     listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
     calls: list[dict] = []
     monkeypatch.setattr(
         listener_mod,
         "run_acp_streaming",
-        _fake_acp(calls, [_result(session_id="sess-new", tokens=3, load_failed=True)]),
+        _fake_acp(
+            calls,
+            [
+                _result(
+                    exit_code=1,
+                    session_id="",
+                    error_code="reuse_failed",
+                    stderr=(
+                        "上一轮 ACP 会话 sess-old 恢复失败（session/load）："
+                        "session/load 失败：no such session；本轮未启动新会话，"
+                        "请显式开始新会话后再发消息"
+                    ),
+                )
+            ],
+        ),
     )
 
-    await listener._run_session(_ITEM)
+    outcome = await listener._run_session(_ITEM)
 
-    from app.agent.listener.acp.transport import LOAD_FAILED_NOTICE
-
-    # 提示语由 transport 在真正发给 adapter 的 prompt 末尾追加（见 LOAD_FAILED_NOTICE）
-    assert "会话恢复失败" in LOAD_FAILED_NOTICE
-    assert client.switch_reports
-    assert "恢复失败" in client.switch_reports[-1]["reason"]
-    assert client.switch_reports[-1]["transport"] == "acp"
+    assert outcome is not None and outcome.outcome == "blocked"
+    assert len(calls) == 1
+    assert calls[0]["resume_session_id"] == "sess-old"
+    # 失败原因由 daemon 的 error 事件明确透出，旧记录逐字节保留，且不谎报已换会话
+    errors = [e["payload"] for _, e in client.batches if e["kind"] == "error"]
+    assert errors and errors[-1]["code"] == "reuse_failed"
+    assert "本轮未启动新会话" in errors[-1]["message"]
+    assert "请显式开始新会话后再发消息" in errors[-1]["message"]
+    assert client.session_writes == []
+    assert client.sessions[session_key("claude")] == before
+    assert client.switch_reports == []
+    assert not any(
+        "已新开本轮会话" in str(e.get("payload", {}).get("message", ""))
+        for _, e in client.batches
+    )
 
 
 async def test_two_turns_pass_the_same_provider_session_id(

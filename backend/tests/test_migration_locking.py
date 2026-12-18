@@ -242,15 +242,24 @@ def test_advisory_lock_is_mutex_within_one_database_only(scratch_db: str) -> Non
 
 
 def test_lock_connection_server_keepalive_readback() -> None:
-    """取锁连接下发的**服务端** keepalive GUC 必须真的生效（`SHOW` 回读）。
+    """取锁连接下发的**服务端** keepalive GUC 必须真的生效（`SHOW` / `pg_settings` 回读）。
 
     评审 P2-1：客户端 socket keepalive 缩短不了服务端的僵尸锁窗口——PG 默认
     `tcp_keepalives_idle=7200s`（约 2h 才判对端已死、释放会话锁）。这里用 env.py 实际
     传给 asyncpg 的同一份 `LOCK_KEEPALIVE_SERVER_SETTINGS` 建连，回读必须是 60/10/3/30000。
+
+    `tcp_user_timeout` 的 `SHOW` 值在 WSL1（Linux 4.4.0 Microsoft 内核）恒为 `-1`：
+    Postgres 二进制支持该 GUC，但内核没有 `TCP_USER_TIMEOUT`，服务端日志会记
+    `getsockopt(TCP_USER_TIMEOUT) failed: Protocol not available`。因此：
+    - 始终精确断言 `application_name` 与三个 keepalive（不受内核能力影响）；
+    - 始终查 `pg_settings`，要求 `reset_val='30000'` 且 `source='client'`——证明建连启动参数
+      被 PG 接受且就是这个值，即使内核不支持也能抓配置回归；
+    - `SHOW` 在支持平台上必须回 `30000`；只有恰好回 `-1` 时按内核能力受限放行，
+      其它值（含 0 / 空 / 配置漂移）一律失败。
     """
     from app.shared.infra.migration_lock_timeout import LOCK_KEEPALIVE_SERVER_SETTINGS
 
-    async def _run() -> dict[str, str]:
+    async def _run() -> tuple[dict[str, str], dict[str, str]]:
         conn = await asyncpg.connect(
             _pg_dsn(_template_url()),
             server_settings=dict(LOCK_KEEPALIVE_SERVER_SETTINGS),
@@ -265,17 +274,31 @@ def test_lock_connection_server_keepalive_readback() -> None:
                 "tcp_user_timeout",
             ):
                 got[guc] = await conn.fetchval(f"SHOW {guc}")
-            return got
+            meta = await conn.fetchrow(
+                "SELECT reset_val, source FROM pg_settings "
+                "WHERE name = 'tcp_user_timeout'"
+            )
+            assert meta is not None
+            return got, {
+                "reset_val": str(meta["reset_val"]),
+                "source": str(meta["source"]),
+            }
         finally:
             await conn.close()
 
-    assert asyncio.run(_run()) == {
-        "application_name": "alembic-migration-lock",
-        "tcp_keepalives_idle": "60",
-        "tcp_keepalives_interval": "10",
-        "tcp_keepalives_count": "3",
-        "tcp_user_timeout": "30000",
-    }
+    got, timeout_meta = asyncio.run(_run())
+    assert got["application_name"] == "alembic-migration-lock"
+    assert got["tcp_keepalives_idle"] == "60"
+    assert got["tcp_keepalives_interval"] == "10"
+    assert got["tcp_keepalives_count"] == "3"
+    assert timeout_meta == {"reset_val": "30000", "source": "client"}, (
+        f"取锁连接未接受 tcp_user_timeout 启动参数：{timeout_meta}"
+    )
+    if got["tcp_user_timeout"] == "-1":
+        # 已知平台能力限制（WSL1 内核无 TCP_USER_TIMEOUT）。上面的 pg_settings 断言已
+        # 证明启动参数被 PG 接受；这里不是无条件跳过，只放行 `-1` 这一种受限回读。
+        return
+    assert got["tcp_user_timeout"] == "30000", got
 
 
 def test_lock_timeout_is_transaction_scoped_not_session() -> None:

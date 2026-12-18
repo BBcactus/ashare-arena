@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -36,7 +36,7 @@ from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import CN_TZ, now_cn
 from tests.test_contest_entry_fee_pool import (
     FEE,
     INITIAL,
@@ -56,6 +56,10 @@ from tests.test_contest_settlement_db import (
 )
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
+
+# 固定交易日（2026-12-15 周二，非休市日）与当日盘中时钟：结算/报名日断言不随真实运行日漂移。
+FIXED_TRADING_DAY = date(2026, 12, 15)
+FIXED_TRADING_NOW = datetime(2026, 12, 15, 10, 0, tzinfo=CN_TZ)
 
 
 # ---------------------------------------------------------------- 造数与读回
@@ -230,9 +234,9 @@ async def test_join_lock_blocks_settle_until_commit_and_settle_sees_entry(
     旧实现第一段 commit 就放锁，结算会在窗口里先落库，报名随后二次校验抛
     `contest.settled`——报名费已扣、entry 回滚，客户端只拿到 409。
     """
-    today = now_cn().date()
+    today = FIXED_TRADING_DAY
     contest_id = await _create_running_contest(
-        prize_pool=Decimal("1000.00"), end_date=today
+        prize_pool=Decimal("1000.00"), end_date=today, today=today
     )
     gate, release = asyncio.Event(), asyncio.Event()
     try:
@@ -245,7 +249,7 @@ async def test_join_lock_blocks_settle_until_commit_and_settle_sees_entry(
             equity="110000.00",
         )
         # 赛末当天报名：phase=running，闸门放行。
-        clock = _Clock(now_cn())
+        clock = _Clock(FIXED_TRADING_NOW)
         monkeypatch.setattr(contests_module, "now_cn", clock)
         join_task = asyncio.create_task(
             _join_with(
@@ -256,8 +260,8 @@ async def test_join_lock_blocks_settle_until_commit_and_settle_sees_entry(
         )
         await _wait(gate)
         # 报名事务停在 commit 前（行锁未放）；把时钟拨到跨日，结算视角 phase=settling。
-        clock.value = now_cn() + timedelta(days=1)
-        settle_task = asyncio.create_task(_settle(contest_id))
+        clock.value = FIXED_TRADING_NOW + timedelta(days=1)
+        settle_task = asyncio.create_task(_settle(contest_id, today=today))
         await asyncio.sleep(0.3)
         assert not settle_task.done(), "结算在报名提交前就返回了：行锁没有持有到 commit"
 

@@ -11,6 +11,25 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：测试维护——ACP 失败口径、固定交易日结算/承诺 E2E 与 TCP_USER_TIMEOUT 回读（Item #542）（2026-12-19）
+
+- **ACP stale 预期对齐（PR #384 后）**：`tests/test_session_policy_runtime.py::test_recover_failure_is_visible_and_not_faked_as_reuse`
+  与 `tests/test_prompt_system_channel.py::test_acp_session_load_failure_fails_explicitly_without_new_session` 改为断言当前显式失败口径：
+  `session/load` 失败返回 `reuse_failed`，本轮不 `session/new`、不重放 prompt；旧 session record 逐字节保留、`switch_reports=[]`，
+  error 事件明确「本轮未启动新会话」「请显式开始新会话后再发消息」，不再伪造已换会话或 `load_failed`。
+- **交易日确定性**：`tests/test_contest_settlement_db.py` 的 `_create_running_contest` / `_settle` 支持显式 `today`；
+  `tests/test_contest_concurrency_db.py` 固定交易日 `2026-12-15`（周二）及 10:00 时钟；`tests/test_commitment_e2e_db.py` 固定
+  `2026-12-15 07:30+08:00`，测试启动器同时冻结 `app.shared.kernel.time` 与 ORM `now()` 列默认值，合成只读工具的 `as_of` 绑定传入交易日，
+  周末/真实墙钟不再令交易日校验、结算 final_date 或工具证据窗口漂移（记录见 `docs/testing.md` §七第 7 条）。
+- **TCP_USER_TIMEOUT 窄化断言**：`tests/test_migration_locking.py::test_lock_connection_server_keepalive_readback` 对 WSL1 内核
+  无 `TCP_USER_TIMEOUT` 导致的 `SHOW=-1` 受限放行，同时始终精确断言 `application_name` 与三项 keepalive，并查
+  `pg_settings(reset_val='30000', source='client')` 证明启动参数被 PG 接受；支持平台仍要求 `SHOW='30000'`，未 skip/删断言
+  （平台限制见 `docs/testing.md` §七第 8 条）。
+- **验证（隔离一次性库）**：改前完整 backend pytest 基线 `5 failed, 8609 passed, 92 skipped`，5 条失败正好是上述目标用例；
+  改后五条目标用例 `5 passed`，相关模块组合 `353 passed, 4 skipped`；改后完整 backend pytest `1 failed, 8613 passed, 92 skipped`，
+  唯一失败为未改动的 `tests/test_chat_queue_db.py::test_real_dispatch_serializes_and_does_not_duplicate`（并发派遣偶发，单独重跑 5/5 通过，
+  与本次改动无关），完整套件仍非全绿，原始日志已留存。
+
 ### ✅ 已落地：ACP prompt 提交后 provider 失败持久呈现、禁用静默重投并暴露失败原因（Item #541）（2026-12-19）
 
 - **根因与口径**：DSH ACP `session/prompt` 已交给 provider 后返回 quota / `Insufficient Balance` 等错误时，listener 只发实时 `error` 事件，服务端仅在 `done` 时物化聊天消息，刷新/历史丢失败；普通 human 轮以 `outcome=blocked` 走 `CompleteWake` 被记成 `RunRecord.state=ok` + `failure_reason=NULL`；批次缺逐项回执的 `FailWake` 又会按 5/30/120 秒自动重投，存在 provider 已接收 prompt 却被再次调用的风险；quota 失败还会清空 ACP 会话映射。现在区分**未执行/提交前失败**（保留 `attempt_executed=false` → `RequeueUnexecutedWake` 的 120 秒安全回队语义）与**提交后失败**（`prompt_submitted=true`，结果不确定，绝不静默重投，只允许用户显式确认恢复）。

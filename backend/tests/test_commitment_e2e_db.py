@@ -53,12 +53,16 @@ from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.jwt import encode_token
-from app.shared.kernel.time import CN_TZ, now_cn, to_beijing_iso
+from app.shared.kernel.time import CN_TZ, to_beijing_iso
 
 LOOP_SCOPE = "session"
 pytestmark = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 
 ADMIN_COOKIE = "admin_session"
+
+# 固定交易日（2026-12-15 周二，非休市日）盘前 07:30：E2E 的承诺到期/履约判定依赖交易日，
+# 冻结测试进程与隔离服务端时钟，避免周末/节假日运行时结果漂移。服务端必须沿用同一时点。
+FROZEN_NOW = datetime(2026, 12, 15, 7, 30, tzinfo=CN_TZ)
 
 
 # ---------------------------------------------------------------------------
@@ -68,8 +72,6 @@ ADMIN_COOKIE = "admin_session"
 _FAKE_TOOL = r'''
 """测试用自建只读工具：只返回合成情绪值，不访问行情/网络/真实数据。"""
 import json
-import time
-from datetime import datetime, timezone, timedelta
 
 from mcp.server.mcpserver import MCPServer
 
@@ -79,13 +81,12 @@ server = MCPServer("local-emotion")
 @server.tool()
 def emotion_synthetic(date: str) -> str:
     """按给定交易日返回合成市场情绪分（仅测试用的受控只读工具）。"""
-    now = datetime.now(timezone(timedelta(hours=8)))
     return json.dumps(
         {
             "fact": {"date": date, "score": 51.2, "label": "中性偏暖"},
             "gap": "合成数据，不是真实行情",
             "evidence": "e2e controlled read-only local tool",
-            "as_of": now.isoformat(),
+            "as_of": f"{date}T07:30:00+08:00",
         },
         ensure_ascii=False,
     )
@@ -252,6 +253,57 @@ for raw in sys.stdin:
 # ---------------------------------------------------------------------------
 
 
+_FROZEN_SERVER = r'''
+"""仅测试用启动器：冻结 app.shared.kernel.time 与 ORM 的 now() 列默认值。"""
+import sys
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+import app.shared.kernel.time as kernel_time
+
+_CN = ZoneInfo("Asia/Shanghai")
+_FROZEN_CN = datetime(2026, 12, 15, 7, 30, tzinfo=_CN)
+_FROZEN_UTC = _FROZEN_CN.astimezone(timezone.utc)
+kernel_time.now_cn = lambda: _FROZEN_CN
+kernel_time.now_utc = lambda: _FROZEN_UTC
+
+
+def _freeze_orm_now_defaults() -> None:
+    from sqlalchemy.schema import ColumnDefault
+
+    from app.shared.infra.db import Base
+
+    def frozen_now() -> datetime:
+        return _FROZEN_CN
+
+    for table in Base.metadata.tables.values():
+        for column in table.columns:
+            server_default = column.server_default
+            if server_default is not None and "now" in str(
+                getattr(server_default, "arg", server_default)
+            ).lower():
+                column.default = ColumnDefault(frozen_now)
+            onupdate = column.onupdate
+            if onupdate is not None and "now" in str(
+                getattr(onupdate, "arg", onupdate)
+            ).lower():
+                column.onupdate = ColumnDefault(frozen_now)
+
+
+def main() -> None:
+    import app.main as app_main
+    import uvicorn
+
+    _freeze_orm_now_defaults()
+    host, port = sys.argv[1], int(sys.argv[2])
+    uvicorn.run(app_main.app, host=host, port=port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -283,6 +335,8 @@ async def server(tmp_path: Path) -> AsyncIterator[Server]:
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     log_path = tmp_path / "uvicorn.log"
+    launcher_path = tmp_path / "frozen_server.py"
+    launcher_path.write_text(textwrap.dedent(_FROZEN_SERVER), encoding="utf-8")
     env = dict(os.environ)
     env.update(
         {
@@ -299,15 +353,9 @@ async def server(tmp_path: Path) -> AsyncIterator[Server]:
     log_file = log_path.open("w", encoding="utf-8")
     process = await asyncio.create_subprocess_exec(
         sys.executable,
-        "-m",
-        "uvicorn",
-        "app.main:app",
-        "--host",
+        str(launcher_path),
         "127.0.0.1",
-        "--port",
         str(port),
-        "--log-level",
-        "warning",
         cwd=str(Path(__file__).resolve().parents[1]),
         env=env,
         stdout=log_file,
@@ -400,12 +448,12 @@ async def _spawn(server: Server) -> Env:
                 "insert into bridge_channel (agent_id, kind, status, last_seen_at) "
                 "values (:agent, 'sse', 'connected', :at)"
             ),
-            {"agent": agent_id, "at": now_cn()},
+            {"agent": agent_id, "at": FROZEN_NOW},
         )
         await session.commit()
     async with session_scope() as session:
         api_key, _ = await IssueApiKey(SqlIdentityRepository(session)).execute(
-            agent_id=agent_id, name="e2e", ttl_days=1
+            agent_id=agent_id, name="e2e", ttl_days=1, now=FROZEN_NOW
         )
     from app.core.config import settings
 
@@ -528,7 +576,7 @@ async def _admin_cookie(server: Server, agent_id: uuid.UUID) -> str:
                 {"username": f"e2e-{uuid.uuid4().hex[:12]}"},
             )
         ).scalar_one()
-        now = now_cn()
+        now = FROZEN_NOW
         await session.execute(
             text(
                 "insert into admin_session "
@@ -758,7 +806,12 @@ async def _fact(server, env, text_value=None):
     async with session_scope() as session:
         return await ListCommitments(
             SqlAgentRepository(session), SqlCommitmentEvidenceRepository(session)
-        ).execute(agent_id=env.agent_id, owner_user_id=env.owner_id, limit=20)
+        ).execute(
+            agent_id=env.agent_id,
+            owner_user_id=env.owner_id,
+            limit=20,
+            now=FROZEN_NOW,
+        )
 
 
 def _occurrence(fact: dict, commitment_id: str, occurrence_at: datetime) -> dict:
@@ -781,7 +834,7 @@ async def test_agent_commitment_reaches_real_entry_and_three_views_agree(
     server: Server, env: Env, tmp_path: Path
 ) -> None:
     await _grant(env.agent_id, "emotion_synthetic")
-    now = now_cn()
+    now = FROZEN_NOW
     future = await _next_trading_day(now)
     created = await _create_via_mcp(
         server,
@@ -892,7 +945,7 @@ async def test_agent_commitment_reaches_real_entry_and_three_views_agree(
 
 async def test_declaration_only_is_not_fulfilled(server: Server, env: Env, tmp_path: Path) -> None:
     await _grant(env.agent_id, "emotion_synthetic")
-    now = now_cn()
+    now = FROZEN_NOW
     created = await _create_via_mcp(
         server,
         env,
@@ -922,7 +975,7 @@ async def test_artifact_without_required_tool_is_not_fulfilled(
     server: Server, env: Env, tmp_path: Path
 ) -> None:
     await _grant(env.agent_id, "emotion_synthetic")
-    now = now_cn()
+    now = FROZEN_NOW
     created = await _create_via_mcp(
         server,
         env,
@@ -952,7 +1005,7 @@ async def test_tool_call_without_result_is_not_fulfilled(
     server: Server, env: Env, tmp_path: Path
 ) -> None:
     await _grant(env.agent_id, "emotion_synthetic")
-    now = now_cn()
+    now = FROZEN_NOW
     created = await _create_via_mcp(
         server,
         env,
@@ -981,7 +1034,7 @@ async def test_same_tool_two_commitments_do_not_share_evidence(
     server: Server, env: Env, tmp_path: Path
 ) -> None:
     await _grant(env.agent_id, "emotion_synthetic")
-    now = now_cn()
+    now = FROZEN_NOW
     first = await _create_via_mcp(
         server, env, title="同一批承诺 A", due_at=await _next_trading_day(now),
         cadence="once", tools=["emotion_synthetic"], artifacts=[],
@@ -1025,7 +1078,7 @@ async def test_expired_occurrence_is_closed_without_replay_and_next_persisted(
     server: Server, env: Env
 ) -> None:
     await _grant(env.agent_id, "emotion_synthetic")
-    now = now_cn()
+    now = FROZEN_NOW
     created = await _create_via_mcp(
         server,
         env,
@@ -1061,7 +1114,7 @@ async def test_expired_occurrence_is_closed_without_replay_and_next_persisted(
 
 async def test_revoked_tool_is_not_authorized(server: Server, env: Env) -> None:
     await _grant(env.agent_id, "emotion_synthetic")
-    now = now_cn()
+    now = FROZEN_NOW
     created = await _create_via_mcp(
         server, env, title="撤权后不能补跑", due_at=await _next_trading_day(now),
         cadence="once", tools=["emotion_synthetic"], artifacts=[],
@@ -1080,7 +1133,7 @@ async def test_revoked_tool_is_not_authorized(server: Server, env: Env) -> None:
 
 
 async def test_duplicate_mcp_create_is_idempotent(server: Server, env: Env) -> None:
-    due = await _next_trading_day(now_cn())
+    due = await _next_trading_day(FROZEN_NOW)
     first = await _create_via_mcp(
         server, env, title="同一请求重试", due_at=due,
         cadence="once", tools=[], artifacts=[],
