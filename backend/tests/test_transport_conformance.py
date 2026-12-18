@@ -429,3 +429,64 @@ def test_prompt_phase_failure_does_not_fall_back_to_cli() -> None:
         prompt_started=True,
     )
     assert auto.fallback_after_failure(auto.transport, too_long) is None
+
+
+def test_select_transport_dsh_auto_is_official_acp_only() -> None:
+    """DSH：auto 探测到即走 `dsh --profile acp`；曝光缺失/失败都不降级 dsh -p。"""
+    selected = select_transport(
+        "dsh",
+        PRESETS["dsh"],
+        configured="auto",
+        detect=lambda cli, *, configured="": {
+            "available": True,
+            "path": "/fake/dsh",
+            "kind": "dsh",
+            "version": "",
+            "reason": "找到了",
+            "source": "PATH",
+        },
+    )
+    assert isinstance(selected.transport, AcpTransport)
+    assert selected.acp_command == "/fake/dsh --profile acp"
+    assert selected.error == "" and selected.fallback_reason == ""
+    # auto + ACP 崩溃也不给 cli fallback（dsh -p 不是聊天 CLI）
+    crash = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="adapter 崩了",
+        duration_s=0.1,
+        error_code="crash",
+    )
+    assert selected.fallback_after_failure(selected.transport, crash) is None
+
+    missing = select_transport(
+        "dsh",
+        PRESETS["dsh"],
+        configured="auto",
+        detect=_detect(available=False, reason="找不到 dsh 可执行文件"),
+    )
+    assert isinstance(missing.transport, FailedTransport)
+    assert missing.error == "找不到 dsh 可执行文件"
+    assert missing.fallback_reason == ""
+    assert missing._cli_fallback is None
+
+
+def test_select_transport_dsh_rejects_cli_and_explicit_missing() -> None:
+    rejected = select_transport(
+        "dsh",
+        PRESETS["dsh"],
+        configured="cli",
+        detect=_explode,
+    )
+    assert isinstance(rejected.transport, FailedTransport)
+    assert "没有聊天 CLI 降级" in rejected.error
+
+    explicit = select_transport(
+        "dsh",
+        PRESETS["dsh"],
+        configured="acp",
+        detect=_detect(available=False, reason="找不到 dsh 可执行文件"),
+    )
+    assert isinstance(explicit.transport, FailedTransport)
+    assert explicit.error == "找不到 dsh 可执行文件"
+    assert explicit.fallback_reason == ""

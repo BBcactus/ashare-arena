@@ -712,6 +712,10 @@ export interface AdminAgentDetail extends AdminAgentRow {
 }
 
 export interface AdminAgentRun {
+  /**
+   * 资讯批逐项回执聚合：acted/noop/blocked/partial 与 expired；
+   * 未确认成员在唤醒仍在重试时是 pending，唤醒终态后是 unconfirmed。
+   */
   batch_outcomes?: Record<string, number> | null;
   id: number;
   session_id: string;

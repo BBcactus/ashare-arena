@@ -31,6 +31,7 @@ from typing import Any, ClassVar, Protocol, runtime_checkable
 
 from app.agent.listener.acp import (
     ACP_CLI_NAMES,
+    ACP_ONLY_CLIS,
     TRANSPORT_ACP,
     TRANSPORT_AUTO,
     TRANSPORT_CLI,
@@ -517,7 +518,7 @@ class TransportSelection:
             return None
         if result.error_code not in ACP_FALLBACK_ERROR_CODES:
             return None
-        if self._cli_fallback is None:  # pragma: no cover - 工厂总会给
+        if self._cli_fallback is None:
             return None
         hint = ACP_FAILURE_HINTS.get(result.error_code, result.error_code)
         return self._cli_fallback(), hint
@@ -536,14 +537,20 @@ def select_transport(
 ) -> TransportSelection:
     """按配置/探测选出一条传输。**探测与降级判定都在这里，daemon 不再关心实现细节。**
 
-    行为与抽边界前逐字等价：
-    - ``transport=cli`` → 直接 cli，绝不调用探测；
+    行为与抽边界前逐字等价（DSH 例外，见下）：
+    - ``transport=cli`` → 直接 cli，绝不调用探测（DSH 不接受 ``cli``，解析即报错）；
     - ``transport=auto``（默认）→ 有 adapter 走 ACP；没有就 cli，并把原因写进 ``fallback_reason``；
+      **DSH 没有聊天 CLI 降级路径**：auto 同样探测，探测不到/起不来一律写 ``error``（fail-closed）；
     - ``transport=acp`` → adapter 缺失/配置错写进 ``error``（该轮错误，不静默改道）；
-    - 未知 transport / 强制 acp 但 CLI 没有 adapter → ``resolve_transport`` 的 ValueError 进 ``error``。
+    - 未知 transport / 强制 acp 但 CLI 没有 adapter / DSH 强制 cli → ``resolve_transport`` 的 ValueError 进 ``error``。
+
+    只有 claude / codex 会拿到 ``_cli_fallback``；DSH 的 ACP 在 prompt 前崩溃也不降级到
+    ``dsh -p``（该 CLI 没有 ACP 会话语义，降级只会每轮失败）。
     """
     detect_fn = detect or detect_adapter
     resolve_fn = resolve or resolve_transport
+    acp_only = cli in ACP_ONLY_CLIS
+
     def make_cli() -> AgentTransport:
         return CliTransport(preset, runner=cli_runner)
 
@@ -557,10 +564,7 @@ def select_transport(
     except ValueError as exc:
         error = str(exc)
 
-    # DSH 的官方 ACP 路径是显式 gated 开关：默认 auto 保持现有 `dsh -p` 行为，
-    # 不能因为本机装了 `dsh` 就在合并后自动把 owner 环境切到 ACP；要 acp/native 才启用。
-    gated_auto = requested == TRANSPORT_AUTO and cli == "dsh"
-    if not error and requested != TRANSPORT_CLI and not gated_auto and cli in ACP_CLI_NAMES:
+    if not error and requested != TRANSPORT_CLI and cli in ACP_CLI_NAMES:
         detection = detect_fn(cli, configured=acp_command)
         if detection["available"]:
             executable = str(detection["path"])
@@ -581,8 +585,8 @@ def select_transport(
                 detected_command,
                 detection.get("source", ""),
             )
-        elif requested in (TRANSPORT_ACP, TRANSPORT_NATIVE):
-            # acp / native 都是显式模式：缺失/配置错 fail-closed，不静默改走 CLI。
+        elif acp_only or requested in (TRANSPORT_ACP, TRANSPORT_NATIVE):
+            # 显式 acp/native，或只能走 ACP 的 DSH（连 auto 都不降级）：缺失/配置错 fail-closed。
             error = str(detection["reason"])
         else:
             fallback_reason = f"ACP 不可用：{detection['reason']}，已降级 cli"
@@ -602,5 +606,5 @@ def select_transport(
         acp_command=detected_command,
         error=error,
         fallback_reason=fallback_reason,
-        _cli_fallback=make_cli,
+        _cli_fallback=None if acp_only else make_cli,
     )

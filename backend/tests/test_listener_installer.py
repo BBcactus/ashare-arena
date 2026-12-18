@@ -17,6 +17,7 @@ import pytest
 
 from app.agent.listener import installer
 from app.agent.listener.acp_probe import (
+    STATUS_ERROR,
     STATUS_AVAILABLE,
     STATUS_BROKEN,
     STATUS_MISSING,
@@ -940,3 +941,57 @@ def test_find_listener_processes_covers_python_cmd_and_wscript(spec: InstallSpec
     assert str(spec.launcher_script) in query  # wscript.exe 按 launch.vbs 路径
     assert "'cmd.exe'" in query
     assert "'wscript.exe'" in query
+
+
+def test_dsh_auto_has_no_cli_fallback_and_blocks_when_missing(spec: InstallSpec) -> None:
+    spec.cli = "dsh"
+    assert spec.transport_setting == ""
+    result = installer.resolve_transport(
+        spec,
+        probe=lambda *_a, **_kw: AdapterProbe(STATUS_MISSING, reason="找不到 dsh 可执行文件"),
+    )
+    assert result.available is False
+    assert result.cli_fallback is False
+    assert "不可用" in result.summary and "降级 cli" not in result.summary
+
+    check = installer.check_acp(spec, result=result)
+    assert check.ok is False and check.blocking is True
+    assert "不会降级聊天 CLI" in check.detail
+
+
+def test_dsh_no_acp_is_error_not_silent_cli(spec: InstallSpec) -> None:
+    spec.cli = "dsh"
+    spec.acp_policy = "off"
+    assert spec.transport_setting == ""
+    result = installer.resolve_transport(spec, probe=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("不该探测")))
+    assert result.status == STATUS_ERROR
+    assert "--no-acp 不适用" in result.reason
+    check = installer.check_acp(spec, result=result)
+    assert check.ok is False and check.blocking is True
+
+
+def test_dsh_install_never_npm_installs_acp_adapter(spec: InstallSpec) -> None:
+    spec.cli = "dsh"
+    check = installer.install_acp_adapter(spec)
+    assert check.ok is False
+    assert "随 dsh 安装自带" in check.detail and "npm" in check.detail
+
+
+def test_dsh_install_refuses_when_official_acp_missing(spec: InstallSpec, monkeypatch) -> None:
+    spec.cli = "dsh"
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(
+        installer,
+        "probe_adapter",
+        lambda *_a, **_kw: AdapterProbe(
+            STATUS_MISSING, reason="找不到 dsh 可执行文件", cli_fallback=False
+        ),
+    )
+    spec.runner = FakeRunner()
+    result = installer.install(spec)
+    assert result.ok is False
+    assert "官方 ACP 不可用" in result.message
+    assert "没有聊天 CLI 降级" in result.message
+    assert result.transport == "acp"
+    assert not spec.run_script.exists()

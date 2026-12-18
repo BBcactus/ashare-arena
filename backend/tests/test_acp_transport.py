@@ -1233,10 +1233,10 @@ def test_classify_error_quota_does_not_become_auth_or_rate_limit() -> None:
     assert classify_error("Internal error: turn failed: Insufficient Balance") == "quota"
 
 
-def test_dsh_auto_stays_cli_unless_explicitly_gated(monkeypatch) -> None:
-    """DSH ACP 必须显式 acp/native；默认 auto 不因本机装了 dsh 就改道。"""
+def test_dsh_auto_uses_official_acp_and_never_falls_back_to_cli() -> None:
+    """DSH 只能走官方 ACP（dsh --profile acp）：auto 探测到即选，缺 adapter 明确报错。"""
     from app.agent.listener.runner import PRESETS
-    from app.agent.listener.transport import select_transport
+    from app.agent.listener.transport import FailedTransport, select_transport
 
     called: list[str] = []
 
@@ -1247,23 +1247,53 @@ def test_dsh_auto_stays_cli_unless_explicitly_gated(monkeypatch) -> None:
     selected = select_transport(
         "dsh", PRESETS["dsh"], configured="auto", detect=detect
     )
-    assert selected.transport.profile.is_cli
-    assert not selected.transport.profile.is_acp
-    assert called == []
-    assert not selected.error
+    assert selected.transport.profile.is_acp
+    assert not selected.transport.profile.is_cli
+    assert selected.acp_command == "/fake/dsh --profile acp"
+    assert called == ["dsh"]
+    assert not selected.error and not selected.fallback_reason
 
+    # 显式 native / acp 同样走官方入口，且都带 --profile acp
     explicit = select_transport(
         "dsh", PRESETS["dsh"], configured="native", detect=detect
     )
     assert explicit.transport.profile.name == "native"
     assert explicit.acp_command == "/fake/dsh --profile acp"
-    assert called == ["dsh"]
 
     acp_selected = select_transport(
         "dsh", PRESETS["dsh"], configured="acp", detect=detect
     )
     assert acp_selected.transport.profile.is_acp
     assert acp_selected.acp_command == "/fake/dsh --profile acp"
+
+    # auto 探测不到 dsh：不降级 dsh -p，返回 FailedTransport，也不留 cli fallback
+    missing = select_transport(
+        "dsh",
+        PRESETS["dsh"],
+        configured="auto",
+        detect=lambda cli, *, configured="": {
+            "available": False,
+            "path": "",
+            "reason": "找不到 dsh 可执行文件（只支持官方 ACP）",
+            "source": "",
+        },
+    )
+    assert isinstance(missing.transport, FailedTransport)
+    assert missing.error and "找不到 dsh" in missing.error
+    assert missing.fallback_reason == ""
+    assert missing._cli_fallback is None
+
+    # 显式 transport=cli 对 DSH 直接拒绝（配置错误），不探测也不启动
+    rejected = select_transport(
+        "dsh", PRESETS["dsh"], configured="cli", detect=lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该探测"))
+    )
+    assert isinstance(rejected.transport, FailedTransport)
+    assert "没有聊天 CLI 降级" in rejected.error
+
+    with pytest.raises(ValueError, match="没有聊天 CLI 降级"):
+        resolve_transport("dsh", configured="cli", env={})
+    with pytest.raises(ValueError, match="没有聊天 CLI 降级"):
+        resolve_transport("dsh", env={"ARENA_AGENT_TRANSPORT": "cli"})
 
 
 async def test_select_transport_native_profile_never_uses_supplied_legacy_runner() -> None:

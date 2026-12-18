@@ -1,7 +1,8 @@
 """ACP adapter 探测（接入侧体检用）：装了没、是什么、能不能起来。
 
-平台不打包 adapter，由接入方自己 `npm i -g`；所以「装不上」是常态而不是错误——
-探测结果只用来决定 `transport` 走 ACP 还是降级 cli，**绝不能让安装失败**。
+平台不打包 claude / codex 的 adapter，由接入方自己 `npm i -g`；DSH 是例外：官方 ACP
+入口（`dsh --profile acp`）随官方 DSH 安装自带，不需要也不能用 npm 装 adapter，且 DSH
+没有聊天 CLI 降级路径——探测不到/起不来就明确报错。
 
 探测顺序与传输层同一份契约（`app/agent/listener/acp/detect.py`）：
 `acp_command` → 专属环境变量（`ARENA_ACP_CLAUDE` / `ARENA_ACP_CODEX`）→ PATH
@@ -49,6 +50,8 @@ class AcpAdapter:
     executable: str
     package: str
     env_var: str
+    #: 探测失败时能不能降级聊天 CLI；DSH 为 False（只能走官方 ACP）
+    cli_fallback: bool = True
 
 
 #: 版本号沿用接入文档里给出的那一个；adapter 升级由接入方决定，
@@ -69,8 +72,10 @@ ADAPTERS: dict[str, AcpAdapter] = {
     "dsh": AcpAdapter(
         engine="dsh",
         executable="dsh",
-        package="@deepseek-ai/dsh-acp@0.3.0-rc.3",
+        # 官方 ACP 随 DSH 安装自带（如 @deepseek-ai/dsh-acp@0.3.0-rc.4），不能 npm 装
+        package="",
         env_var="ARENA_ACP_DSH",
+        cli_fallback=False,
     ),
 }
 
@@ -92,6 +97,8 @@ class AdapterProbe:
     source: str = ""
     version: str = ""
     reason: str = ""
+    #: 探测失败时是否可降级聊天 CLI；DSH 为 False，摘要不会写「降级 cli」
+    cli_fallback: bool = True
 
     @property
     def available(self) -> bool:
@@ -109,6 +116,16 @@ class AdapterProbe:
             where = f"，{self.path}" if self.path else ""
             version = f" {self.version}" if self.version else ""
             return f"走 ACP（{self.source or 'adapter'}{version}{where}）"
+        if not self.cli_fallback:
+            if self.status == STATUS_MISSING:
+                return f"不可用（未找到官方 ACP 可执行文件：{self.reason}）"
+            if self.status == STATUS_BROKEN:
+                return f"不可用（官方 ACP 装但起不来：{self.reason}）"
+            if self.status == STATUS_DISABLED:
+                return f"不可用（{self.reason}）"
+            if self.status == STATUS_ERROR:
+                return f"不可用（ACP 探测失败：{self.reason}）"
+            return f"走 cli（{self.reason}）"
         if self.status == STATUS_MISSING:
             return f"降级 cli（未安装 ACP adapter：{self.reason}）"
         if self.status == STATUS_BROKEN:
@@ -148,8 +165,15 @@ def probe_adapter(
         return AdapterProbe(
             STATUS_MISSING,
             reason=str(found.get("reason") or _missing_reason(adapter)),
+            cli_fallback=adapter.cli_fallback,
         )
-    return _verify(path, str(found.get("source") or ""), run=run, timeout=timeout)
+    return _verify(
+        path,
+        str(found.get("source") or ""),
+        run=run,
+        timeout=timeout,
+        cli_fallback=adapter.cli_fallback,
+    )
 
 
 def _detect(
@@ -250,11 +274,20 @@ def _local_detect(
         resolved = _resolve_executable(value, which)
         if resolved:
             return {"available": True, "path": resolved, "source": origin, "reason": ""}
+        if not adapter.cli_fallback:
+            reason = (
+                f"{label} 指向的 {adapter.engine} 可执行文件不存在或不可执行：{value}"
+                f"（{adapter.engine} 仅支持官方 ACP `{adapter.engine} --profile acp`，"
+                f"没有聊天 CLI 降级）；请修正该路径，或用 {adapter.env_var} 指向已安装的 "
+                f"{adapter.engine}"
+            )
+        else:
+            reason = f"{label} 指向的 ACP adapter 不存在或不可执行：{value}"
         return {
             "available": False,
             "path": "",
             "source": origin,
-            "reason": f"{label} 指向的 ACP adapter 不存在或不可执行：{value}",
+            "reason": reason,
         }
 
     found = which(adapter.executable)
@@ -277,6 +310,14 @@ def _local_detect(
 
 
 def _missing_reason(adapter: AcpAdapter) -> str:
+    if not adapter.cli_fallback:
+        return (
+            f"未找到 {adapter.executable} 可执行文件（{adapter.executable} 不在 PATH，"
+            f"{DEFAULT_PREFIX} 下也没有）；{adapter.engine} 仅支持官方 ACP"
+            f"（{adapter.executable} --profile acp），没有聊天 CLI 降级，官方 ACP 随 "
+            f"{adapter.engine} 安装提供、不能用 npm 安装 adapter——请安装官方 DSH，"
+            f"或用 {adapter.env_var} 指向 {adapter.executable} 可执行文件"
+        )
     return (
         f"未安装（{adapter.executable} 不在 PATH，{DEFAULT_PREFIX} 下也没有；"
         f"装：npm i -g {adapter.package}）"
@@ -332,25 +373,38 @@ def _verify(
     *,
     run: Callable[..., subprocess.CompletedProcess],
     timeout: float,
+    cli_fallback: bool = True,
 ) -> AdapterProbe:
     """文件在 ≠ 能起来：真跑一次 `--version`（兜底 `--help`）。"""
     completed, error = _run(run, [path, "--version"], timeout)
     if error:
-        return AdapterProbe(STATUS_BROKEN, path, source, reason=error)
+        return AdapterProbe(
+            STATUS_BROKEN, path, source, reason=error, cli_fallback=cli_fallback
+        )
     assert completed is not None
     if completed.returncode == 0:
         return AdapterProbe(
-            STATUS_AVAILABLE, path, source, version=_semver(_output(completed))
+            STATUS_AVAILABLE,
+            path,
+            source,
+            version=_semver(_output(completed)),
+            cli_fallback=cli_fallback,
         )
     detail = f"--version 退出码 {completed.returncode}：{_tail(_output(completed))}"
     help_done, help_error = _run(run, [path, "--help"], timeout)
     if help_error:
-        return AdapterProbe(STATUS_BROKEN, path, source, reason=help_error)
+        return AdapterProbe(
+            STATUS_BROKEN, path, source, reason=help_error, cli_fallback=cli_fallback
+        )
     assert help_done is not None
     if help_done.returncode == 0:
         # 有些不带 --version 的 adapter 仍然能正常握手
-        return AdapterProbe(STATUS_AVAILABLE, path, source, reason="")
-    return AdapterProbe(STATUS_BROKEN, path, source, reason=detail)
+        return AdapterProbe(
+            STATUS_AVAILABLE, path, source, reason="", cli_fallback=cli_fallback
+        )
+    return AdapterProbe(
+        STATUS_BROKEN, path, source, reason=detail, cli_fallback=cli_fallback
+    )
 
 
 def _run(

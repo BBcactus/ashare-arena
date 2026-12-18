@@ -919,6 +919,12 @@ async def admin_revoke_agent_apikey(
     )
 
 
+#: 唤醒终态：未写 outcome 的批次成员已不可能再被确认（区别于仍在排队/重试的 pending）。
+_BATCH_TERMINAL_WAKE_STATUSES = frozenset(
+    {"done", "dead", "discarded", "coalesced", "skipped"}
+)
+
+
 @router.get("/agents/{agent_id}/runs")
 async def admin_agent_runs(
     admin: _AdminDep,
@@ -954,17 +960,32 @@ async def admin_agent_runs(
         batch_counts: dict[str, dict[str, int]] = {}
         if wake_ids:
             counts = await session.execute(
-                select(NewsBatchEvent.wake_id, NewsBatchEvent.outcome, func.count())
+                select(
+                    NewsBatchEvent.wake_id,
+                    NewsBatchEvent.outcome,
+                    func.count(),
+                    WakeQueue.status,
+                )
                 .join(WakeQueue, WakeQueue.id == NewsBatchEvent.wake_id)
                 .where(
                     WakeQueue.agent_id == agent_id,
                     WakeQueue.item_receipts.is_(True),
                     WakeQueue.id.in_(wake_ids),
                 )
-                .group_by(NewsBatchEvent.wake_id, NewsBatchEvent.outcome)
+                .group_by(
+                    NewsBatchEvent.wake_id, NewsBatchEvent.outcome, WakeQueue.status
+                )
             )
-            for wake_id, outcome, count in counts:
-                batch_counts.setdefault(f"wake:{wake_id}", {})[outcome or "pending"] = count
+            for wake_id, outcome, count, status in counts:
+                if outcome is not None:
+                    key = outcome
+                elif status in _BATCH_TERMINAL_WAKE_STATUSES:
+                    # 死信/丢弃/已收尾等终态不会再重试：未确认成员不能永远显示「待确认」
+                    key = "unconfirmed"
+                else:
+                    key = "pending"
+                bucket = batch_counts.setdefault(f"wake:{wake_id}", {})
+                bucket[key] = bucket.get(key, 0) + count
             wake_event_types = dict(
                 (
                     await session.execute(

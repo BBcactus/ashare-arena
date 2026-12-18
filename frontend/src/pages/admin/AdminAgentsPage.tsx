@@ -15,6 +15,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { Badge } from "@/components/ui/badge";
 import { Markdown } from "@/components/ui/markdown";
 import { AgentRecordSheet, RecordField, RecordSection, formatRecordTime, durationText } from "@/components/agents/agent-record-sheet";
+import { AdminAgentRunTokenCell, AdminAgentRunUsage, AdminAgentTokenBreakdownView } from "@/components/admin/agent-run-usage";
 import { AdminAgentAutonomyTab } from "@/pages/admin/AdminAgentAutonomyTab";
 import { AdminAgentChannelsTab } from "@/pages/admin/AdminAgentChannelsTab";
 import { AdminAgentCommitmentsTab } from "@/pages/admin/AdminAgentCommitmentsTab";
@@ -75,7 +76,6 @@ import {
   type AdminAgentBindingInput,
   type AdminAgentDetail,
   type AdminAgentRun,
-  type AdminAgentTokenBreakdown,
   type AdminAgentMandateInput,
   type AdminAgentRow,
   type AdminAgentStatus,
@@ -607,7 +607,7 @@ function RunsTab({ agentId }: { agentId: AgentId }) {
                   {labelOf(ACCESS_LEVEL_LABEL, run.access)}
                 </Badge>
               </TableCell>
-              <TableCell className="text-right tabular-nums">{run.token_used}</TableCell>
+              <TableCell className="text-right tabular-nums"><AdminAgentRunTokenCell run={run} /></TableCell>
             </TableRow>
           ))}
         </TableBody>
@@ -623,7 +623,7 @@ function RunsTab({ agentId }: { agentId: AgentId }) {
             </RecordField>
             <RecordField label="结果">{selected.outcome ? labelOf(WAKE_OUTCOME_LABEL, selected.outcome) : "—"}</RecordField>
             {selected.batch_outcomes && <RecordField label="本批累计">{Object.entries(selected.batch_outcomes).map(([k, n]) =>
-              `${k === "pending" ? "待确认" : k === "expired" ? "行情已过期" : labelOf(WAKE_OUTCOME_LABEL, k)} ${n} 条`).join(" · ")}</RecordField>}
+              `${k === "pending" ? "待确认" : k === "unconfirmed" ? "未确认（已终止）" : k === "expired" ? "行情已过期" : labelOf(WAKE_OUTCOME_LABEL, k)} ${n} 条`).join(" · ")}</RecordField>}
             <RecordField label="来源">{formatOrigin(selected.origin)}</RecordField>
             <RecordField label="授权">{labelOf(ACCESS_LEVEL_LABEL, selected.access)}</RecordField>
             <RecordField label="会话" mono>{selected.session_id || "—"}</RecordField>
@@ -647,46 +647,9 @@ function RunsTab({ agentId }: { agentId: AgentId }) {
             ) : null}
           </RecordSection>
           {selected.failure_reason ? <RecordSection title="失败原因"><Markdown>{selected.failure_reason}</Markdown></RecordSection> : null}
-          <RecordSection title="Token 用量">
-            <RecordField label="计入预算">{formatAmountShort(selected.token_billed)}</RecordField>
-            <RecordField label="计量方式">{selected.token_measured ? "实测" : "未计量（预算按估算入账）"}</RecordField>
-            <RecordField label="用量来源" mono>{selected.usage_source || "未提供"}</RecordField>
-            <RecordField label="上下文用量">
-              {selected.context_used != null && selected.context_size != null
-                ? `${selected.context_used.toLocaleString("zh-CN")} / ${selected.context_size.toLocaleString("zh-CN")}`
-                : "未提供"}
-            </RecordField>
-            <RecordField label="上下文来源" mono>{selected.context_source || "未提供"}</RecordField>
-            <RecordField label="上下文时间">{selected.context_updated_at != null ? formatRecordTime(selected.context_updated_at) : "未提供"}</RecordField>
-            {selected.state === "running" ? <RecordField label="进行中累计">{selected.token_live == null ? "—" : formatAmountShort(selected.token_live)}</RecordField> : null}
-            <TokenBreakdown usage={selected} measuredRuns={selected.token_measured ? 1 : 0} />
-          </RecordSection>
+          <AdminAgentRunUsage run={selected} />
         </> : null}
       </AgentRecordSheet>
-    </div>
-  );
-}
-
-function TokenBreakdown({ usage, measuredRuns }: { usage: AdminAgentTokenBreakdown; measuredRuns: number }) {
-  const hitRate = measuredRuns > 0 ? cacheHitRate(usage) : null;
-  return (
-    <div className="grid grid-cols-2 gap-x-6 gap-y-3 text-sm">
-      {([
-        ["token_input", "输入（不含缓存）"], ["token_output", "输出"],
-        ["token_cache_read", "缓存读取"], ["token_cache_write", "缓存写入"],
-      ] as const).map(([key, label]) => (
-        <div key={key}>
-          <div className="text-xs text-muted-foreground">{label}</div>
-          <div className="tabular-nums" title={usage[key]?.toLocaleString("zh-CN")}>
-            {measuredRuns > 0 && usage[key] != null ? formatAmountShort(usage[key]) : "—"}
-          </div>
-        </div>
-      ))}
-      <div>
-        <div className="text-xs text-muted-foreground">缓存命中率</div>
-        <div className="tabular-nums">{hitRate == null ? "—" : formatRatioPct(hitRate, 1, false)}</div>
-      </div>
-      <p className="col-span-2 text-xs text-muted-foreground">仅统计实测用量；命中率 = 缓存读取 ÷（输入 + 缓存读取 + 缓存写入）。</p>
     </div>
   );
 }
@@ -728,7 +691,7 @@ function CostTab({ agentId }: { agentId: AgentId }) {
       </div>
       <Card>
         <CardHeader><CardTitle className="text-sm">今日实测明细</CardTitle></CardHeader>
-        <CardContent><TokenBreakdown usage={today} measuredRuns={today.measured_runs} /></CardContent>
+        <CardContent><AdminAgentTokenBreakdownView usage={today} measuredRuns={today.measured_runs} /></CardContent>
       </Card>
       {today.unmeasured_runs ? (
         <p className="text-xs text-muted-foreground">

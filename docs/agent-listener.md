@@ -511,14 +511,15 @@ python -m app.agent.listener.installer status --agent-id d51d9b8e-4a3b-4733-9f2c
 python -m app.agent.listener.installer uninstall --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 ```
 
-传输相关的开关（默认 `auto`：探测到 adapter 走 ACP，没有就降级 cli 并打印原因，见 13.8）：
+传输相关的开关（默认 `auto`：探测到 adapter 走 ACP，没有就降级 cli 并打印原因，见 13.8；
+**DSH 例外**：`dsh` 只有官方 ACP，随 DSH 自带，不走 npm 装 adapter，也永不降级 cli）：
 
 | 参数 | 作用 |
 |---|---|
-| `--with-acp` | 硬要求 ACP：adapter 不可用就**不安装**（宁可失败也不假装 ACP 生效） |
-| `--no-acp` | 不探测 adapter，直接走 cli |
-| `--install-acp` | 先 `npm install --prefix <--acp-prefix> <adapter 包>`，失败只记录、继续装 |
-| `--acp-command <path>` | 指定 adapter 可执行文件，写进启动脚本的 `ARENA_ACP_CLAUDE` / `ARENA_ACP_CODEX` / `ARENA_ACP_DSH` |
+| `--with-acp` | 硬要求 ACP：adapter 不可用就**不安装**（宁可失败也不假装 ACP 生效）；DSH 本就只走 ACP |
+| `--no-acp` | 不探测 adapter，直接走 cli；对 `dsh` 明确报错（它没有聊天 CLI 降级） |
+| `--install-acp` | 先 `npm install --prefix <--acp-prefix> <adapter 包>`，失败只记录、继续装；`dsh` 自带官方 ACP，不做 npm 安装 |
+| `--acp-command <path>` | 指定 adapter 可执行文件，写进启动脚本的 `ARENA_ACP_CLAUDE` / `ARENA_ACP_CODEX` / `ARENA_ACP_DSH`（DSH 指向本机 `dsh` 可执行文件） |
 | `--acp-prefix <dir>` | adapter 安装/探测目录，默认 `~/.arena-runs/acp/`；**从不写全局 node_modules** |
 
 `--json` 输出机器可读结果（`{ok,message,checks[],task_registered,started,reaped_processes,transport,transport_note}`），
@@ -533,7 +534,7 @@ python -m app.agent.listener.installer uninstall --agent-id d51d9b8e-4a3b-4733-9
 | `credentials` | `GET /api/v1/agent/me` | apikey 无效/过期；`--agent-id` 与 key 绑定的 agent 不一致 |
 | `cli` | `shutil.which(preset.command[0])` | 引擎 CLI 没装或不在 PATH（`echo` 预设自带，用于自测） |
 | `backend` | 后端目录存在 | 安装到别的机器/路径时 `--backend` 指错 |
-| `acp` | 探测 adapter（`backend/app/agent/listener/acp_probe.py`） | 三态：可用（含版本）/ 未安装 / 装但起不来（含原因）。**`blocking=false`**：缺了只降级 cli，不拦安装；`--with-acp` 时才是硬要求 |
+| `acp` | 探测 adapter（`backend/app/agent/listener/acp_probe.py`） | 三态：可用（含版本）/ 未安装 / 装但起不来（含原因）。**`blocking=false`**：缺了只降级 cli，不拦安装；`--with-acp` 时才是硬要求。**DSH 例外**：`dsh` 官方 ACP 缺失/起不来是 `blocking=true`，不会假装 CLI 可用 |
 
 ### 13.3 凭据落盘，按 agent 隔离
 
@@ -683,8 +684,11 @@ listener 把一轮活干完有三条路，**默认 `auto` 仍走 `cli`**（每�
 （按 Agent 常驻 ACP adapter 进程复用会话，不降级 CLI）。`native` 不会自动启用，必须显式配置
 `ARENA_AGENT_TRANSPORT=native`（或服务端指定 transport=native），且 fail-closed：adapter 缺失、
 认证失败、协议/配置错误直接报错，**禁止** fallback 调 `claude` / `codex` / `dsh` CLI。
-默认 `auto`：探测到 adapter 走 per-turn ACP，没有就降级 cli，并在 turn 上标明原因（DSH 的 `auto`
-保持原有显式 CLI 预设 `dsh -p`；DSH 的 ACP 只走显式的 `acp` 或 `native`，即官方 `dsh --profile acp`）。
+默认 `auto`：探测到 adapter 走 per-turn ACP，没有就降级 cli，并在 turn 上标明原因。
+**DSH 例外**：`dsh` 只支持官方 ACP（`dsh --profile acp`），没有聊天 CLI 降级；`auto`
+探测到官方 `dsh` 直接走 ACP，缺 `dsh` 时明确报错（`FailedTransport`，不写降级、不切 `dsh -p`）。
+`transport=cli` / `--no-acp` 对 `dsh` 被拒绝；需要指定可执行文件时用
+`acp_command` / `ARENA_ACP_DSH` 指向已安装的 `dsh`（不要 npm 安装 adapter）。
 
 **为什么走 ACP**：协议标准化（JSON-RPC 双向，流式片段 / 工具调用 / 权限确认都是协议字段，
 不用解析终端文本）；native 路径按 Agent 常驻一个 adapter 进程，复用同一会话，省掉每轮进程启动。
@@ -698,7 +702,7 @@ CLI 私有凭据，也不把 CLI 当作 native 失败后的重试路径。
 |---|---|---|---|
 | claude | `@agentclientprotocol/claude-agent-acp@0.110.1` | `claude-agent-acp` | `ARENA_ACP_CLAUDE` |
 | codex | `@agentclientprotocol/codex-acp@2.11.0` | `codex-acp` | `ARENA_ACP_CODEX` |
-| dsh | DSH 官方 adapter（DSH 自带；证据版本 `dsh 0.3.0-rc.3`，ACP v1） | `dsh --profile acp` | `ARENA_ACP_DSH` |
+| dsh | DSH 官方 ACP（DSH 自带，无需 npm；实测版本 `dsh 0.3.0-rc.4`，ACP v1） | `dsh --profile acp` | `ARENA_ACP_DSH` |
 
 装法（二选一，前者全局、后者只装到 listener 会找的目录——安装器 `--install-acp` 用的就是后者）：
 
@@ -717,14 +721,15 @@ claude-agent-acp --version   # 能打印版本号就算装好
 | 体检 `acp` 结果 | 运行时行为 | 该怎么办 |
 |---|---|---|
 | 可用（含版本） | 走 ACP | 无 |
-| 未安装 | 降级 cli，turn 上标原因 | 想用 ACP 就装 adapter；不装也能交易 |
-| 装但起不来（`--version` / `--help` 都失败、超时） | 降级 cli | 修 adapter（重装、查依赖、查登录态），别反复重试到 listener 起不来 |
+| 未安装 | 降级 cli，turn 上标原因（**DSH：明确报错「不可用」，不降级 cli、不提示 npm 装 adapter**） | 想用 ACP 就装 adapter；不装也能交易（DSH 需安装官方 DSH 或用 `ARENA_ACP_DSH` 指向 `dsh`） |
+| 装但起不来（`--version` / `--help` 都失败、超时） | 降级 cli（**DSH：明确报错「官方 ACP 不可用」，不降级 cli**） | 修 adapter（重装、查依赖、查登录态），别反复重试到 listener 起不来 |
 | 版本不匹配（握手期） | 报错，不静默降级 | 升级 adapter 到与 CLI 匹配的版本 |
-| `--no-acp` | 强制 cli | 无 |
+| `--no-acp` | 强制 cli（**对 DSH 报错：`--no-acp` 不适用，dsh 没有聊天 CLI 降级**） | 无（DSH 去掉该参数） |
 | `--with-acp` 且不可用 | **不安装** | 装好 adapter 再装，或去掉 `--with-acp` |
 
 **这一项不阻断安装**：`check` 里 `acp` 的 `blocking=false`，安装照做，收尾打印
-`传输：走 ACP（…）` 或 `传输：降级 cli（未安装 ACP adapter：…）`。
+`传输：走 ACP（…）` 或 `传输：降级 cli（未安装 ACP adapter：…）`。**DSH 例外**：`dsh` 官方 ACP
+不可用时 `acp` 为 `blocking=true`、收尾明确写「不可用」（绝不写「降级 cli」），安装失败并保留真实原因。
 `--with-acp` 是唯一的例外——显式要 ACP 就该失败，否则用户以为 ACP 生效了。
 adapter 的版本与升级由接入方自负，平台不代管也不自动升级。
 
@@ -1749,8 +1754,10 @@ and self._offline` 先短路），正常延迟不受影响。
 
 - 显式 `acp` 探测不到 → `FailedTransport` + `error`（该轮写 error，**不静默改道**）；
 - `auto` 探测不到 → `CliTransport` + `fallback_reason`（该轮 progress 写明原因后照跑）；
+- **DSH（`dsh` 属于 ACP-only）**：`auto` / `acp` / `native` 探测不到 → `FailedTransport` + `error`，
+  不设 `_cli_fallback`、不写 `fallback_reason`，运行期失败也不降级 CLI；`transport=cli` 直接拒绝；
 - 运行期 adapter 起不来（`crash`/`auth`/`protocol`）→ `selection.fallback_after_failure()`
-  只在 `auto` 且当前是 ACP 时给出 `CliTransport` + 中文归因；显式 ACP 永不降级。
+  只在 `auto` 且当前是 ACP、且不是 DSH 时给出 `CliTransport` + 中文归因；显式 ACP 与 DSH 永不降级。
 
 daemon 侧只持有 `active: AgentTransport` 与 `selection`，不再出现「cli 走 runner / else 走
 acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17），传输层只交付事件，不碰磁盘。
