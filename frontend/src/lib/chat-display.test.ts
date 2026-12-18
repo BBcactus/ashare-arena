@@ -17,16 +17,29 @@ import {
   serializeSidebarExpanded,
 } from "./chat-display.ts";
 
-test("没存过：默认全显示（不能把内容藏没了）", () => {
+test("没存过：默认全显示、逐条排队（不能把内容藏没了）", () => {
   assert.deepEqual(parseChatDisplayPrefs(null), DEFAULT_CHAT_DISPLAY);
   assert.deepEqual(parseChatDisplayPrefs(undefined), DEFAULT_CHAT_DISPLAY);
   assert.deepEqual(parseChatDisplayPrefs(""), DEFAULT_CHAT_DISPLAY);
+  assert.deepEqual(DEFAULT_CHAT_DISPLAY, {
+    showTools: true,
+    showThinking: true,
+    showTokens: true,
+    queueMode: "one-by-one",
+  });
 });
 
-test("正常存过：按存的读", () => {
+test("正常存过：按存的读（包含 token 开关与排队模式）", () => {
   assert.deepEqual(
-    parseChatDisplayPrefs('{"showTools":false,"showThinking":true}'),
-    { showTools: false, showThinking: true }
+    parseChatDisplayPrefs(
+      '{"showTools":false,"showThinking":true,"showTokens":false,"queueMode":"merged"}'
+    ),
+    {
+      showTools: false,
+      showThinking: true,
+      showTokens: false,
+      queueMode: "merged",
+    }
   );
 });
 
@@ -37,19 +50,43 @@ test("坏数据（非法 JSON / 数组 / 标量）：整份回默认，不抛", 
   assert.deepEqual(parseChatDisplayPrefs("null"), DEFAULT_CHAT_DISPLAY);
 });
 
-test("缺字段 / 字段类型不对：逐字段回默认（旧版本只存过一个键也要能读）", () => {
+test("缺字段 / 字段类型不对：逐字段回默认（旧版本只存过两个键也要能读）", () => {
   assert.deepEqual(parseChatDisplayPrefs('{"showTools":false}'), {
     showTools: false,
     showThinking: true,
+    showTokens: true,
+    queueMode: "one-by-one",
   });
-  assert.deepEqual(parseChatDisplayPrefs('{"showTools":"no","showThinking":0}'), {
-    showTools: true,
-    showThinking: true,
-  });
+  assert.deepEqual(
+    parseChatDisplayPrefs(
+      '{"showTools":"no","showThinking":0,"showTokens":"yes","queueMode":"burst"}'
+    ),
+    {
+      showTools: true,
+      showThinking: true,
+      showTokens: true,
+      queueMode: "one-by-one",
+    }
+  );
+  // 升级前存的数据没有 showTokens/queueMode：token 保留可见（同群聊现状），模式默认逐条
+  assert.deepEqual(
+    parseChatDisplayPrefs('{"showTools":false,"showThinking":false}'),
+    {
+      showTools: false,
+      showThinking: false,
+      showTokens: true,
+      queueMode: "one-by-one",
+    }
+  );
 });
 
 test("序列化后能原样读回来（往返一致）", () => {
-  const prefs = { showTools: false, showThinking: false };
+  const prefs = {
+    showTools: false,
+    showThinking: false,
+    showTokens: false,
+    queueMode: "merged" as const,
+  };
   assert.deepEqual(parseChatDisplayPrefs(serializeChatDisplayPrefs(prefs)), prefs);
 });
 

@@ -148,6 +148,8 @@ EXPECTED_TABLES = {
     "dm_attachment",
     # 单聊已读游标（DM 未读数）
     "chat_dm_read",
+    # 对话持久队列（单聊/群聊排队、幂等/取消/重试；created_at/updated_at）
+    "chat_queue_item",
     # agent 任务板（item 111 / S5）
     "agent_task",
     # competition（竞技）
@@ -248,6 +250,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "chat_room_attachment",
     "dm_attachment",
     "chat_dm_read",
+    # 服务端对话队列用 created_at/updated_at（写入时间），不是行情采集
+    "chat_queue_item",
     # agent 任务板（item 111 / S5）
     "agent_task",
     # competition 表按赛期归档，无 ingested_at

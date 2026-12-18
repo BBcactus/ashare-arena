@@ -32,7 +32,7 @@ export const ROOM_TURN_IDLE_MS = 90_000;
  * @returns `batch_id → 轮次状态`（已结束的也留着，供消息行渲染思考/工具/用量）
  */
 export function useRoomTurnStreams(
-  scopeKey: number,
+  scopeKey: string | number,
   targets: ReadonlyArray<RoomTurnTarget>,
 ): ReadonlyMap<string, TurnStreamState> {
   const [states, setStates] = useState<ReadonlyMap<string, TurnStreamState>>(

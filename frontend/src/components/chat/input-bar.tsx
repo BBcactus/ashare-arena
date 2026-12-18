@@ -16,9 +16,14 @@ import {
   parseChatInput,
   type ChatCommandSpec,
 } from "@/lib/chat-commands";
+import {
+  MAX_CHAT_CHARS,
+  chatLengthInfo,
+  validateChatText,
+} from "@/lib/chat-limits";
 import type { UploadedAttachment } from "@/lib/room-types";
 
-const MAX_CHARS = 4000;
+const MAX_CHARS = MAX_CHAT_CHARS;
 /** 与群聊 composer 一致：超过这个高度就内部滚动，别把正文顶到看不见 */
 const MAX_TEXTAREA_HEIGHT = 180;
 /** 与后端 `MAX_ATTACHMENTS_PER_MESSAGE` / `ATTACHMENT_MIME_ALLOWLIST` / `MAX_ATTACHMENT_BYTES` 对齐 */
@@ -48,11 +53,17 @@ export const InputBar = forwardRef<
     onSend: (text: string, attachments: UploadedAttachment[]) => void;
     sending?: boolean;
     disabled?: boolean;
-    /** agent 正在跑这一轮：发送键切换成「中断」，同时禁止再发一条 */
+    /**
+     * agent 正在跑这一轮：
+     * - 输入为空 → 发送键变成「中断本轮」，只停当前轮输出（队列保留）
+     * - 输入有内容 → 发送键仍可把消息排到当前轮之后，不并发抢跑
+     */
     running?: boolean;
     /** 中断请求已发出、等 listener 收尾 */
     cancelling?: boolean;
     onCancel?: () => void;
+    /** 正文字符上限（code point 口径）：单聊 4000 / 群聊 2000 */
+    maxChars?: number;
     value?: string;
     onValueChange?: (text: string) => void;
     attachments?: UploadedAttachment[];
@@ -73,6 +84,7 @@ export const InputBar = forwardRef<
     running = false,
     cancelling = false,
     onCancel,
+    maxChars = MAX_CHARS,
     value,
     onValueChange,
     attachments = [],
@@ -99,6 +111,7 @@ export const InputBar = forwardRef<
     if (value === undefined) setInner(next);
     onValueChange?.(next);
   };
+  const lengthInfo = chatLengthInfo(text, maxChars);
   // 高度跟着内容走：父级把 ref 拿去聚焦，所以既要转发又要留一份自己量高度
   const setTextareaRef = useCallback(
     (node: HTMLTextAreaElement | null) => {
@@ -117,6 +130,8 @@ export const InputBar = forwardRef<
     el.style.height = `${Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
   }, [text]);
   const canSend = text.trim() !== "" || attachments.length > 0;
+  // 空输入 + 运行中 = 停止/中断；有输入时始终是发送（排到当前轮之后）
+  const stopMode = running && !canSend;
   // 只有一个词时才是指令/指令前缀；带了空格说明在填参数，菜单让位给正文
   const typingCommand = text.trimStart().startsWith("/") && !/\s/.test(text.trim());
   const menuItems = typingCommand ? matchChatCommands(text) : [];
@@ -132,8 +147,8 @@ export const InputBar = forwardRef<
 
   const submit = () => {
     const trimmed = text.trim();
-    if ((!trimmed && attachments.length === 0) || sending || running || disabled)
-      return;
+    // 附件上传未完成就发送会把已选文件留在清空后的输入栏里，必须等上传结束
+    if ((!trimmed && attachments.length === 0) || disabled || uploading) return;
     const parsed = parseChatInput(trimmed);
     if (parsed.kind === "unknown") {
       onUnsupported?.(parsed.name, parsed.reason);
@@ -141,6 +156,10 @@ export const InputBar = forwardRef<
     }
     if (parsed.kind === "partial") return;
     if (parsed.kind === "command") {
+      if (running) {
+        setLocalError(commandBlockedReason);
+        return;
+      }
       if (!onCommand) {
         onUnsupported?.(parsed.name, "这里不支持指令");
         return;
@@ -149,6 +168,12 @@ export const InputBar = forwardRef<
       setText("");
       return;
     }
+    const lengthError = validateChatText(trimmed, maxChars);
+    if (lengthError) {
+      setLocalError(lengthError);
+      return;
+    }
+    setLocalError(null);
     onSend(trimmed, attachments);
     setText("");
   };
@@ -235,11 +260,14 @@ export const InputBar = forwardRef<
           ref={setTextareaRef}
           value={text}
           rows={1}
-          maxLength={MAX_CHARS}
           placeholder="说点什么"
           className={COMPOSER_TEXTAREA_CLASS}
           disabled={disabled}
-          onChange={(event) => setText(event.target.value)}
+          aria-invalid={lengthInfo.over > 0 || undefined}
+          onChange={(event) => {
+            setLocalError(null);
+            setText(event.target.value);
+          }}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
           onKeyDown={(event) => {
@@ -278,11 +306,13 @@ export const InputBar = forwardRef<
           type="button"
           size="icon"
           className={COMPOSER_ICON_BUTTON_CLASS}
-          disabled={running ? cancelling : sending || disabled || !canSend}
-          onClick={running ? onCancel : submit}
-          aria-label={running ? "中断" : "发送"}
+          disabled={disabled || (stopMode ? cancelling : !canSend || uploading)}
+          onClick={stopMode ? onCancel : submit}
+          aria-label={
+            stopMode ? "中断本轮" : running ? "排队发送" : "发送"
+          }
         >
-          {running ? (
+          {stopMode ? (
             cancelling ? (
               <Loader2 className="size-4 animate-spin" />
             ) : (
@@ -295,9 +325,22 @@ export const InputBar = forwardRef<
           )}
         </Button>
       </ComposerShell>
-      <div className="mt-1 flex items-center justify-end px-1 text-[11px] text-muted-foreground">
-        <span>
-          {text.length}/{MAX_CHARS}
+      <div className="mt-1 flex items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground">
+        <span className="min-w-0 truncate" role="status">
+          {running
+            ? canSend
+              ? "本轮进行中 · 发送后排队"
+              : "本轮进行中 · 中断保留队列"
+            : ""}
+        </span>
+        <span
+          className={
+            lengthInfo.over > 0
+              ? "shrink-0 tabular-nums text-destructive"
+              : "shrink-0 tabular-nums"
+          }
+        >
+          {lengthInfo.chars}/{maxChars} 字 · {lengthInfo.bytes} B
         </span>
       </div>
     </div>

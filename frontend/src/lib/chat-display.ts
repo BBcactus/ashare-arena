@@ -11,23 +11,37 @@
  * 读写都在调用方 try/catch——隐私模式下拿不到就用默认，不能因此白屏。
  */
 
+export type QueueMode = "one-by-one" | "merged";
+
 export interface ChatDisplayPrefs {
   /** 工具调用卡片是否显示 */
   showTools: boolean;
   /** 思考过程是否显示 */
   showThinking: boolean;
+  /** Token 用量是否显示（默认保留当前群聊可见行为） */
+  showTokens: boolean;
+  /** 排队模式：逐条（默认，每条独立一轮）/ 合并（单聊待发项合批） */
+  queueMode: QueueMode;
 }
 
 export const CHAT_DISPLAY_STORAGE_KEY = "ashare.chat.display";
+
+export const DEFAULT_QUEUE_MODE: QueueMode = "one-by-one";
 
 /** 默认全显示：宁可多显示，也不能把内容藏没了自己还不知道。 */
 export const DEFAULT_CHAT_DISPLAY: ChatDisplayPrefs = {
   showTools: true,
   showThinking: true,
+  showTokens: true,
+  queueMode: DEFAULT_QUEUE_MODE,
 };
 
 function booleanOr(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
+}
+
+export function isQueueMode(value: unknown): value is QueueMode {
+  return value === "one-by-one" || value === "merged";
 }
 
 /**
@@ -56,6 +70,10 @@ export function parseChatDisplayPrefs(
       record.showThinking,
       DEFAULT_CHAT_DISPLAY.showThinking
     ),
+    showTokens: booleanOr(record.showTokens, DEFAULT_CHAT_DISPLAY.showTokens),
+    queueMode: isQueueMode(record.queueMode)
+      ? record.queueMode
+      : DEFAULT_CHAT_DISPLAY.queueMode,
   };
 }
 
@@ -63,6 +81,8 @@ export function serializeChatDisplayPrefs(prefs: ChatDisplayPrefs): string {
   return JSON.stringify({
     showTools: prefs.showTools,
     showThinking: prefs.showThinking,
+    showTokens: prefs.showTokens,
+    queueMode: prefs.queueMode,
   });
 }
 

@@ -34,6 +34,9 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     # ---- 运维脚本：账户余额 ----
     # 孤儿比赛账户（归属本金池解不出）的余额清零，只由 backend/scripts 触发。
     "trading.account.balance_writeoff": "账户余额清零（运维脚本）",
+    # ---- 管理端 / 用户端：Agent 本机权限档位 ----
+    "admin.agent.permission_mode": "管理员设置 Agent 权限档位",
+    "my.agent.permission_mode": "用户设置 Agent 权限档位",
     # ---- 管理端：股票账户 ----
     "admin.account.create": "新建股票账户",
     "admin.account.rename": "重命名股票账户",
@@ -141,6 +144,8 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "watch.add": "加入观察池",
     "watch.remove": "移出观察池",
     "chat.directive": "人给 Agent 下发指令",
+    "chat.queue_cancel": "取消未派发的排队消息",
+    "chat.queue_retry": "重试发送失败的排队消息",
     "chat.command.new": "人开新会话（/new）",
     "chat.command.resume": "人切回历史会话（/resume）",
     "chat.acp_reuse": "人改会话复用开关",
@@ -264,6 +269,8 @@ AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
     "binding": "账户绑定",
     "breaker": "熔断器",
     "chat_message": "聊天消息",
+    "chat_queue_item": "单聊待发队列项",
+    "room_chat_queue_item": "群聊待发队列项",
     "channel_app": "渠道应用凭据",
     "channel_binding": "渠道绑定",
     "channel_identity": "渠道身份映射",

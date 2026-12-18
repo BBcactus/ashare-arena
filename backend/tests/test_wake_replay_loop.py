@@ -60,7 +60,10 @@ def sqlite_session(tmp_path):
                 "token_billed BIGINT NOT NULL DEFAULT 0, "
                 # 进度列（item 111 / S3）：心跳写、`_run()` 会读
                 "token_live BIGINT NOT NULL DEFAULT 0, "
-                "usage_source TEXT NOT NULL DEFAULT '', room_id BIGINT, "
+                "usage_source TEXT NOT NULL DEFAULT '', "
+                # 上下文快照列（迁移 20261303_run_context_usage）：`_run()` 整行 select
+                "context_used BIGINT, context_size BIGINT, context_source TEXT, "
+                "context_updated_at TIMESTAMP, room_id BIGINT, "
                 "origin TEXT NOT NULL DEFAULT '', access TEXT NOT NULL DEFAULT 'held', "
                 # 静默补看运行账（迁移 20261298）：`_run()` 读整行时会 select 到
                 "quiet_backlog JSON, "

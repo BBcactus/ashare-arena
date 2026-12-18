@@ -76,6 +76,39 @@ export function historyRoomTurnTargets(
   return targets.reverse();
 }
 
+/**
+ * 单聊已物化的 agent 回复：最近 `limit` 条带 batch_id 的，按时间正序。
+ * 和群聊走同一个 `/turns/{batch_id}/events` 回放，DM 历史也能看见工具调用 / Token 用量。
+ * 当前 activeBatchId 由 `useTurnStream` 负责，这里不重复挂流。
+ */
+export function historyDmTurnTargets(
+  messages: ReadonlyArray<{ role: string; batch_id?: string | null }>,
+  agentId: AgentId,
+  excludeBatchIds: ReadonlyArray<string | null | undefined> = [],
+  limit: number = ROOM_TURN_HISTORY_LIMIT,
+): RoomTurnTarget[] {
+  const excluded = new Set(
+    excludeBatchIds
+      .map((id) => (id ?? "").trim())
+      .filter((id) => id.length > 0),
+  );
+  const seen = new Set<string>();
+  const targets: RoomTurnTarget[] = [];
+  for (
+    let index = messages.length - 1;
+    index >= 0 && targets.length < limit;
+    index -= 1
+  ) {
+    const message = messages[index];
+    if (!message || message.role !== "agent") continue;
+    const batchId = (message.batch_id ?? "").trim();
+    if (!batchId || excluded.has(batchId) || seen.has(batchId)) continue;
+    seen.add(batchId);
+    targets.push({ batchId, agentId });
+  }
+  return targets.reverse();
+}
+
 /** 按 batch_id 去重合并（先出现的赢），保证同一个 batch 只挂一条流。 */
 export function mergeRoomTurnTargets(
   ...groups: ReadonlyArray<ReadonlyArray<RoomTurnTarget>>

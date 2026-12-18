@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -38,7 +39,15 @@ from app.agent.application.chat import (
     ListMessages,
     ListPendingDirectives,
     RecallDirectMessage,
-    SendDirective,
+)
+from app.agent.application.chat_queue import (
+    CHAT_QUEUE_DEFAULT_LIMIT,
+    CHAT_QUEUE_MAX_LIMIT,
+    CancelChatQueueItem,
+    EnqueueDirectMessage,
+    ListChatQueue,
+    RetryChatQueueItem,
+    advance_chat_queue,
 )
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.application.conversation_search import SearchConversations
@@ -122,6 +131,7 @@ from app.agent.domain.models import (
     WatchSource,
 )
 from app.agent.domain.outputs import MAX_OUTPUT_TITLE_CHARS, OUTPUT_KINDS, OUTPUT_VISIBILITIES
+from app.agent.infrastructure.chat_queue_repository import SqlChatQueueRepository
 from app.agent.infrastructure.feed_repository import SqlAgentActionRepository
 from app.agent.infrastructure.output_store import OutputFileStore
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
@@ -169,6 +179,7 @@ from app.shared.kernel.trace import get_trace_id
 from app.shared.kernel.uuid_values import json_dumps
 
 _SSE_NL = chr(10)
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/v1", tags=["agent"],
@@ -186,6 +197,112 @@ def _require_own_agent(identity: AgentIdentity, agent_id: UUID) -> None:
     """路径里的 `agent_id` 必须就是凭据对应的 agent；越权一律 404（不泄露存在性）。"""
     if identity.agent.id != agent_id:
         raise NotFound("agent 不存在", code="agent.not_found")
+
+
+def _apply_dispatch_to_fact(fact: dict, dispatch: dict) -> dict:
+    """把 `DispatchChatQueue` 结果回写到入队响应（仅匹配本条队列项时才覆盖 event_id）。"""
+    items = list(dispatch.get("items") or [])
+    queue = fact.get("queue")
+    current_id = queue.get("id") if isinstance(queue, dict) else None
+    matched = next(
+        (item for item in items if item.get("id") == current_id), None
+    ) if current_id is not None else None
+    if matched is not None:
+        fact["queue"] = matched
+        fact["event_id"] = matched.get("event_id") or dispatch.get("event_id")
+        fact["woken_agents"] = list(dispatch.get("woken_agents") or [])
+        if dispatch.get("batch_id"):
+            fact["batch_id"] = dispatch["batch_id"]
+        fact["merged"] = bool(dispatch.get("merged"))
+        fact["dispatched"] = True
+    elif dispatch.get("dispatched"):
+        fact["dispatched"] = False
+        fact["queue_advanced"] = True
+    else:
+        fact["dispatched"] = False
+        if dispatch.get("reason"):
+            fact["dispatch_reason"] = dispatch["reason"]
+        if dispatch.get("blocked_by"):
+            fact["blocked_by"] = dispatch["blocked_by"]
+        if dispatch.get("error"):
+            fact["dispatch_error"] = dispatch["error"]
+    return fact
+
+
+async def _safe_advance_queue(agent_id: UUID) -> dict:
+    try:
+        return await advance_chat_queue(agent_id)
+    except Exception as exc:
+        logger.exception("chat queue advance failed agent_id=%s", agent_id)
+        return {
+            "dispatched": False,
+            "reason": "dispatch_error",
+            "error": {"code": "chat.queue_dispatch_failed", "message": str(exc)},
+        }
+
+
+async def _send_directive_queued(
+    *,
+    agent_id: UUID,
+    content: str,
+    trace_id: str | None,
+    client_message_id: str | None,
+    attachments: list[dict],
+    queue_mode: str | None,
+    audit_always: bool,
+) -> dict:
+    async with session_scope() as session:
+        fact = await EnqueueDirectMessage(
+            SqlAgentRepository(session), SqlChatQueueRepository(session)
+        ).execute(
+            agent_id=agent_id,
+            content=content,
+            trace_id=trace_id,
+            client_message_id=client_message_id,
+            attachments=attachments,
+            queue_mode=queue_mode,
+        )
+        await session.commit()
+    dispatch = await _safe_advance_queue(agent_id)
+    _apply_dispatch_to_fact(fact, dispatch)
+    if audit_always or not fact.get("deduped"):
+        queue = fact.get("queue") if isinstance(fact.get("queue"), dict) else {}
+        async with session_scope() as session:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="owner",
+                    actor_id=str(agent_id),
+                    action="chat.directive",
+                    subject_type="chat_message",
+                    subject_id=str(fact["message"]["id"]),
+                    result="success",
+                    detail={
+                        "event_id": fact.get("event_id"),
+                        "woken": fact.get("woken_agents") or [],
+                        "batch_id": fact.get("batch_id"),
+                        "queue_id": queue.get("id"),
+                        "queue_status": queue.get("status"),
+                    },
+                ),
+            )
+            await session.commit()
+    return fact
+
+
+def _queue_dispatch_summary(dispatch: dict) -> dict:
+    summary = {
+        "dispatched": bool(dispatch.get("dispatched")),
+        "reason": dispatch.get("reason"),
+    }
+    for key in ("event_id", "batch_id", "woken_agents", "queue_item_ids"):
+        if key in dispatch:
+            summary[key] = dispatch[key]
+    if dispatch.get("error"):
+        summary["error"] = dispatch["error"]
+    if dispatch.get("blocked_by"):
+        summary["blocked_by"] = dispatch["blocked_by"]
+    return summary
 
 
 class DeskBody(BaseModel):
@@ -316,6 +433,8 @@ class ChatAttachmentBody(BaseModel):
 
 class ChatBody(BaseModel):
     content: str = Field("", max_length=4000)  # 只发附件时可为空（服务端落 `[附件]`）
+    client_message_id: str | None = Field(None, min_length=1, max_length=200)
+    queue_mode: Literal["one-by-one", "merged"] | None = None
     trace_id: str | None = Field(None, max_length=64)
     attachments: list[ChatAttachmentBody] = Field(default_factory=list)
 
@@ -920,39 +1039,129 @@ async def list_pending_directives(
     )
 
 
-@router.post("/chat/messages")
-async def send_directive(body: ChatBody, identity: OwnerIdentityDep):
-    """用户指令：落库 + 投 `human.directive`（P0、定向）唤醒该 agent。
+@router.get("/chat/queue")
+async def list_chat_queue(
+    identity: OwnerIdentityDep,
+    status: Annotated[
+        str | None,
+        Query(description="queued / claimed / sent / failed / cancelled；不传=未终结"),
+    ] = None,
+    after_id: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=CHAT_QUEUE_MAX_LIMIT)] = CHAT_QUEUE_DEFAULT_LIMIT,
+):
+    """单聊持久队列：按入队顺序返回服务端队列项（只读）。
 
-    只认人的凭证（用户 JWT / dev 兜底）；agent apikey 一律 403——这条路由决定
-    被唤醒会话的 `origin=human:*` → `access=full`，不能由 agent 自己触发（item 91）。
+    队列项只在 agent 空闲且没有未结束唤醒时才派发；运行中发送的非空消息
+    留在 `queued`，等当前轮结束后由调度器/事件触发派发。**这里没有暂停、
+    插话或恢复当前轮的能力**。
     """
     async with session_scope() as session:
-        agent_id = identity.agent.id
-        fact = await SendDirective(
-            SqlAgentRepository(session),
-            PublishEvent(SqlEventStore(session)),
-            conversations=SqlConversationRepository(session),
-        ).execute(
-            agent_id=agent_id,
-            content=body.content,
-            trace_id=body.trace_id,
-            attachments=[item.model_dump() for item in body.attachments],
+        fact = await ListChatQueue(SqlChatQueueRepository(session)).execute(
+            agent_id=identity.agent.id,
+            scope="dm",
+            statuses=[status] if status else None,
+            after_id=after_id,
+            limit=limit,
+        )
+    return ok(fact=fact, evidence="chat_queue_item（持久队列；派发=当前无运行轮次）")
+
+
+@router.post("/chat/queue/{item_id}/cancel")
+async def cancel_chat_queue_item(item_id: int, identity: OwnerIdentityDep):
+    """取消未派发的单聊队列项；已派发（claimed/sent）不可撤回（409）。"""
+    agent_id = identity.agent.id
+    async with session_scope() as session:
+        fact = await CancelChatQueueItem(SqlChatQueueRepository(session)).execute(
+            item_id, agent_id=agent_id
+        )
+        if fact["cancelled"]:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="owner",
+                    actor_id=str(agent_id),
+                    action="chat.queue_cancel",
+                    subject_type="chat_queue_item",
+                    subject_id=str(item_id),
+                    result="success",
+                    detail={"client_message_id": fact["item"].get("client_message_id")},
+                ),
+            )
+        await session.commit()
+    dispatch = await _safe_advance_queue(agent_id)
+    fact["dispatch"] = _queue_dispatch_summary(dispatch)
+    return ok(fact=fact, evidence="chat_queue_item.status=cancelled（仅未派发项可取消）")
+
+
+@router.post("/chat/queue/{item_id}/retry")
+async def retry_chat_queue_item(item_id: int, identity: OwnerIdentityDep):
+    """把 failed 的单聊队列项重新置 `queued` 并尝试派发（幂等重试不重复投递）。"""
+    agent_id = identity.agent.id
+    async with session_scope() as session:
+        fact = await RetryChatQueueItem(SqlChatQueueRepository(session)).execute(
+            item_id, agent_id=agent_id
         )
         await audit_record(
             session,
             AuditRecord(
                 actor_type="owner",
                 actor_id=str(agent_id),
-                action="chat.directive",
-                subject_type="chat_message",
-                subject_id=str(fact["message"]["id"]),
+                action="chat.queue_retry",
+                subject_type="chat_queue_item",
+                subject_id=str(item_id),
                 result="success",
-                detail={"event_id": fact["event_id"], "woken": fact["woken_agents"]},
+                detail={"client_message_id": fact["item"].get("client_message_id")},
             ),
         )
         await session.commit()
-    return ok(fact=fact, evidence="chat_message 已落库 + human.directive 已投递")
+    dispatch = await _safe_advance_queue(agent_id)
+    fact["dispatch"] = _queue_dispatch_summary(dispatch)
+    matched = next(
+        (
+            item
+            for item in (dispatch.get("items") or [])
+            if item.get("id") == fact["item"]["id"]
+        ),
+        None,
+    )
+    if matched is not None:
+        fact["item"] = matched
+        fact["dispatched"] = True
+        fact["event_id"] = dispatch.get("event_id")
+        fact["batch_id"] = dispatch.get("batch_id")
+        fact["woken_agents"] = list(dispatch.get("woken_agents") or [])
+        fact["merged"] = bool(dispatch.get("merged"))
+    else:
+        fact["dispatched"] = False
+        fact["dispatch_reason"] = dispatch.get("reason") or "queued"
+    return ok(fact=fact, evidence="chat_queue_item.status=queued + 空闲时立即派发")
+
+
+@router.post("/chat/messages")
+async def send_directive(body: ChatBody, identity: OwnerIdentityDep):
+    """用户指令：持久入队（同 `client_message_id` 幂等），空闲时立即投递 `human.directive`。
+
+    只认人的凭证（用户 JWT / dev 兜底）；agent apikey 一律 403——这条路由决定
+    被唤醒会话的 `origin=human:*` → `access=full`，不能由 agent 自己触发（item 91）。
+    当前轮运行中时消息留在服务端持久队列，等当前轮结束再派发（不是 pause/steer）。
+    """
+    agent_id = identity.agent.id
+    fact = await _send_directive_queued(
+        agent_id=agent_id,
+        content=body.content,
+        trace_id=body.trace_id,
+        client_message_id=body.client_message_id,
+        attachments=[item.model_dump() for item in body.attachments],
+        queue_mode=body.queue_mode,
+        audit_always=True,
+    )
+    status = (fact.get("queue") or {}).get("status")
+    evidence = (
+        "chat_message 已落库 + human.directive 已投递"
+        if status == "sent"
+        else "chat_message 已落库 + 进入持久队列（等当前轮完成）"
+    )
+    return ok(fact=fact, evidence=evidence)
 
 
 @router.post("/chat/attachments")
@@ -1972,6 +2181,7 @@ class TurnEventsBody(BaseModel):
 class MessageBody(BaseModel):
     content: str = Field("", max_length=4000)  # 只发附件时可为空（服务端落 `[附件]`）
     client_message_id: str | None = Field(None, min_length=1, max_length=200)
+    queue_mode: Literal["one-by-one", "merged"] | None = None
     trace_id: str | None = None
     attachments: list[ChatAttachmentBody] = Field(default_factory=list)
 
@@ -2303,43 +2513,30 @@ async def run_chat_command(body: ChatCommandBody, identity: OwnerIdentityDep):
 
 @router.post("/messages")
 async def post_message(body: MessageBody, identity: OwnerIdentityDep):
-    """用户发消息（幂等）：同一 `client_message_id` 重试不产生重复消息/重复唤醒。
+    """用户发消息（持久队列 + 幂等）：同一 `client_message_id` 重试不重复入队/投递。
 
     只认人的凭证（用户 JWT / dev 兜底）；agent apikey 一律 403（item 91，同
-    `/chat/messages`）。
+    `/chat/messages`）。空闲时同步派发；agent 有运行中唤醒/轮次或未终结队列项时
+    消息落 `chat_queue_item(status=queued)`，等当前轮结束后再派发。
     """
-    async with session_scope() as session:
-        agent_id = identity.agent.id
-        fact = await SendDirective(
-            SqlAgentRepository(session),
-            PublishEvent(SqlEventStore(session)),
-            conversations=SqlConversationRepository(session),
-        ).execute(
-            agent_id=agent_id,
-            content=body.content,
-            trace_id=body.trace_id,
-            client_message_id=body.client_message_id,
-            attachments=[item.model_dump() for item in body.attachments],
-        )
-        if not fact["deduped"]:
-            await audit_record(
-                session,
-                AuditRecord(
-                    actor_type="owner",
-                    actor_id=str(agent_id),
-                    action="chat.directive",
-                    subject_type="chat_message",
-                    subject_id=str(fact["message"]["id"]),
-                    result="success",
-                    detail={
-                        "event_id": fact["event_id"],
-                        "woken": fact["woken_agents"],
-                        "batch_id": fact["batch_id"],
-                    },
-                ),
-            )
-        await session.commit()
-    return ok(fact=fact, evidence="chat_message 已落库 + human.directive 已投递")
+    agent_id = identity.agent.id
+    fact = await _send_directive_queued(
+        agent_id=agent_id,
+        content=body.content,
+        trace_id=body.trace_id,
+        client_message_id=body.client_message_id,
+        attachments=[item.model_dump() for item in body.attachments],
+        queue_mode=body.queue_mode,
+        audit_always=False,
+    )
+    status = (fact.get("queue") or {}).get("status")
+    if status == "sent":
+        evidence = "chat_message 已落库 + human.directive 已投递"
+    elif fact.get("deduped"):
+        evidence = "幂等命中：chat_message/chat_queue_item 已存在（不重复投递）"
+    else:
+        evidence = "chat_message 已落库 + 进入持久队列（等当前轮完成）"
+    return ok(fact=fact, evidence=evidence)
 
 
 @router.post("/turns/{batch_id}/events")

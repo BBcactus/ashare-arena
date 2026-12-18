@@ -309,7 +309,8 @@ export function ToolCards({ tools }: { tools: TurnToolCard[] }) {
 
 /** 用量小字：输入/输出 token、缓存、上下文额度、花费。不占版面，只给一眼。 */
 export function UsageLine({ usage }: { usage: TurnUsage | null }) {
-  if (!hasUsage(usage)) return null;
+  const { showTokens } = useChatDisplay();
+  if (!showTokens || !hasUsage(usage)) return null;
   const parts: string[] = [];
   if (usage.inputTokens != null) {
     parts.push(`输入 ${formatTokenCount(usage.inputTokens)}`);

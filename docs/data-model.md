@@ -1753,6 +1753,37 @@ recalled_reason    text NULL
 ```
 部分唯一索引 `(agent_id, batch_id) WHERE role='agent'`：一轮只物化一条 agent 气泡。
 
+### chat_queue_item（对话持久队列，迁移 `20261303_chat_queue`）
+```
+id                 bigserial PK
+agent_id           uuid
+scope              text default 'dm'        -- dm / room
+room_id            bigint NULL              -- scope=room 时的房间
+idempotency_key    text UNIQUE              -- dm:{agent}:{client_message_id} 或 dm:{agent}:message:{chat_message_id}；room 同构
+client_message_id  text NULL
+chat_message_id    bigint NULL              -- scope=dm 源消息
+room_message_id    bigint NULL              -- scope=room 源群消息
+content            text
+payload            jsonb default '{}'       -- 额外指令元数据
+attachments        jsonb default '[]'       -- 附件摘要
+queue_mode         text default 'one-by-one' -- one-by-one / merged（仅单聊可合并）
+status             text default 'queued'    -- queued / claimed / sent / failed / cancelled
+batch_id           text NULL
+dispatch_batch_id  text NULL                -- 合并派发时以代表批（最新）为准
+event_id           bigint NULL              -- 派发后 human.directive 事件 id
+origin             text default 'human'
+trace_id           text NULL
+error_code         text NULL
+error_message      text NULL
+attempts           bigint default 0
+lease_until / claimed_at / sent_at / cancelled_at timestamptz NULL
+created_at / updated_at timestamptz
+索引 ix_chat_queue_agent_status_id(agent_id, status, id)
+索引 ix_chat_queue_scope_room_status_id(scope, room_id, status, id)
+CHECK scope IN ('dm','room')、queue_mode IN ('one-by-one','merged')、status IN ('queued','claimed','sent','failed','cancelled')、attempts>=0
+```
+> 服务端队列按 `id` 严格 FIFO：有未收尾 `wake_queue`/`run_record` 或未过期 `claimed` 时不并发派发；claim 带租约（`CLAIM_LEASE_SECONDS=60`），过期回收并计入 `attempts`，超过 `MAX_DISPATCH_ATTEMPTS=3` 置 `failed`（`chat.queue_dispatch_failed`）等人工重试/取消。`queued → claimed → sent` 与 `human.directive` 事件同事务，崩溃回滚即恢复 `queued`；`sent`/`cancelled` 为终态。只有 `sent` 的源 `chat_message` 才进入 `list_pending_directives`（旧 listener/`prompt_claim` 不会提前消费排队项）。`failed`/`queued` 可取消，`failed` 可重试；`merged` 只合并连续 `queued` 项并在 `MAX_CHAT_CHARS` 内保持源 `merged_message_ids`/`merged_batch_ids`/`directives` 与 `\n\n` 分隔，超预算顺延而非截断。群聊一律 `one-by-one`，每目标 agent 独立一行。用户删号清理与 agent purge（`RUNTIME_TABLES`）均覆盖此表。
+
 ### chat_room / chat_room_member / chat_room_message（群聊：用户 + 名下多个 agent）
 ```
 chat_room            -- 房间，owner（用户）建

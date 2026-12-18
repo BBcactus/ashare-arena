@@ -8,6 +8,8 @@ export interface SegmentedControlOption<T extends string> {
   label: ReactNode;
   /** 有 `to` 就渲染成 Link（路由切换型分段控件，如指数切换）。 */
   to?: To;
+  /** 当前视图不支持该选项时禁用（仍可见并可被读屏读出）。 */
+  disabled?: boolean;
 }
 
 export interface SegmentedControlProps<T extends string> {
@@ -46,7 +48,11 @@ export function SegmentedControl<T extends string>({
     >
       {options.map((option) => {
         const active = option.value === value;
-        const itemClass = cn(ITEM_CLASS, active && "bg-background text-foreground shadow-sm");
+        const itemClass = cn(
+          ITEM_CLASS,
+          active && "bg-background text-foreground shadow-sm",
+          option.disabled && "cursor-not-allowed opacity-50"
+        );
         if (option.to !== undefined) {
           return (
             <Link
@@ -65,6 +71,7 @@ export function SegmentedControl<T extends string>({
             key={option.value}
             type="button"
             aria-pressed={active}
+            disabled={option.disabled}
             onClick={() => onValueChange?.(option.value)}
             className={itemClass}
           >

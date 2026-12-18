@@ -14,6 +14,7 @@ import {
 import { RoomComposer, type ReplyTarget } from "@/components/chat/room-composer";
 import { formatBytes } from "@/components/chat/attachments";
 import { ChatDisplayToggle } from "@/components/chat/chat-display";
+import { ChatQueuePanel } from "@/components/chat/chat-queue-panel";
 import { ReplyRuleBadge } from "@/components/chat/reply-rule-badge";
 import { ChatRecallSheet } from "@/components/chat/chat-recall-sheet";
 import { RoomThread } from "@/components/chat/room-thread";
@@ -43,15 +44,21 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { toast } from "sonner";
+
 import {
   useAddRoomMembers,
+  useCancelRoomQueueItem,
+  useCancelRoomTurn,
   useDissolveRoom,
   useMarkRoomRead,
   useRecallRoomMessage,
   useRemoveRoomMember,
   useRenameRoom,
+  useRetryRoomQueueItem,
   useRoomDetail,
   useRoomMessages,
+  useRoomQueue,
   useSendRoomMessage,
   useSetRoomReplyMode,
   useUploadRoomAttachment,
@@ -64,6 +71,12 @@ import {
 } from "@/lib/room-turn-targets";
 import type { RoomTurnTarget } from "@/lib/room-turn-targets";
 import { useRoomTurnStreams } from "@/lib/room-turn-stream";
+import { MAX_ROOM_CHARS } from "@/lib/chat-limits";
+import {
+  mergeServerQueueDisplay,
+  type ServerPendingItem,
+} from "@/lib/chat-outbox";
+import { useChatOutbox } from "@/hooks/use-chat-outbox";
 import type { MyAgent } from "@/lib/user-auth";
 import { engineLabel, searchRoomMessages } from "@/lib/user-auth";
 
@@ -115,6 +128,10 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const addMembers = useAddRoomMembers(roomId);
   const removeMember = useRemoveRoomMember(roomId);
   const upload = useUploadRoomAttachment(roomId);
+  const cancelTurn = useCancelRoomTurn(roomId);
+  const serverQueue = useRoomQueue(roomId);
+  const retryQueueItem = useRetryRoomQueueItem(roomId);
+  const cancelQueueItem = useCancelRoomQueueItem(roomId);
 
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
@@ -190,6 +207,112 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     [turnTargets],
   );
 
+  const serverClientMessageIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const message of items) {
+      const cmid = message.meta?.client_message_id;
+      if (typeof cmid === "string" && cmid) ids.add(cmid);
+    }
+    return ids;
+  }, [items]);
+  const activeBatchIds = useMemo(() => {
+    const ids: string[] = [];
+    turnStates.forEach((state, batchId) => {
+      if (state.status === "streaming" || state.status === "cancelling") {
+        ids.push(batchId);
+      }
+    });
+    return ids;
+  }, [turnStates]);
+  const turnRunning = activeBatchIds.length > 0;
+  // 群聊也走服务端持久队列：每个 @ 到的 agent 一条队列项（逐条，不合并批次）。
+  const serverPending = useMemo<ServerPendingItem[]>(() => [], []);
+  const outbox = useChatOutbox({
+    scope: "room",
+    conversationId: roomId,
+    mode: "one-by-one",
+    ready: messages.data !== undefined && !messages.isPending,
+    activeTurn: turnRunning,
+    maxChars: MAX_ROOM_CHARS,
+    serverClientMessageIds,
+    serverPending,
+    serverQueued: true,
+    send: async ({ content, clientMessageId, attachments, replyToId }) => {
+      const fact = await send.mutateAsync({
+        content,
+        client_message_id: clientMessageId,
+        reply_to_id: replyToId ?? null,
+        attachments,
+      });
+      return { deduped: fact.deduped, fact };
+    },
+    onSent: (item, result) => {
+      const fact = (
+        result as
+          | {
+              fact?: {
+                woken_agents?: string[];
+                targets?: string[];
+                deduped?: boolean;
+                dispatched?: boolean;
+              };
+            }
+          | undefined
+      )?.fact;
+      if (!fact) return;
+      setWoken(fact.woken_agents ?? []);
+      // 仍在服务端队列等当前轮的消息还没有真正发出，不能先造一个假的流式轮次
+      if (!fact.deduped && fact.targets && fact.dispatched !== false) {
+        setLiveTurns((prev) =>
+          mergeRoomTurnTargets(
+            prev,
+            liveRoomTurnTargets(roomId, item.id, fact.targets ?? []),
+          ),
+        );
+      }
+      window.setTimeout(() => setWoken([]), 8000);
+    },
+  });
+  const queueRows = useMemo(
+    () => mergeServerQueueDisplay(outbox.queue, serverQueue.data?.items ?? []),
+    [outbox.queue, serverQueue.data?.items]
+  );
+  const retryQueuedItem = (clientMessageId: string) => {
+    const serverItem = (serverQueue.data?.items ?? []).find(
+      (item) =>
+        (item.client_message_id ?? `queue-item-${item.id}`) === clientMessageId &&
+        item.can_retry
+    );
+    if (serverItem) {
+      retryQueueItem.mutate(serverItem.id, {
+        onError: (error) => toast.error((error as Error).message),
+      });
+      return;
+    }
+    outbox.retry(clientMessageId);
+  };
+  const removeQueuedItem = (id: string) => {
+    const match = /^server:queue:(\d+)$/.exec(id);
+    if (match) {
+      cancelQueueItem.mutate(Number(match[1]), {
+        onError: (error) => toast.error((error as Error).message),
+      });
+      return;
+    }
+    outbox.remove(id);
+  };
+  const cancelActiveTurn = () => {
+    // 中断只发当前轮的 cancel 事件；排队消息留在服务端队列，不丢也不声称 pause/恢复
+    if (activeBatchIds.length === 0 || cancelTurn.isPending) return;
+    for (const batchId of activeBatchIds) {
+      const agentId = turnAgents.get(batchId);
+      if (agentId) {
+        cancelTurn.mutate({ batchId, agentId });
+        break;
+      }
+    }
+  };
+
   // 回复落库后就不再需要占位气泡（流状态留着给消息行渲染折叠的思考块）
   useEffect(() => {
     const done = new Set(
@@ -244,36 +367,18 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
 
   const submit = () => {
     const text = draft.trim();
-    if ((!text && pendingFiles.length === 0) || send.isPending || uploading > 0) return;
-    const clientMessageId = newClientMessageId();
-    send.mutate(
-      {
-        content: text,
-        client_message_id: clientMessageId,
-        reply_to_id: replyTo?.id ?? null,
-        attachments: pendingFiles,
-      },
-      {
-        onSuccess: (fact) => {
-          setWoken(fact.woken_agents);
-          // 只给「显式 @ 到」的 agent 拼 cmid 口径的 batch；digest 唤醒的成员是
-          // `room{id}-digest{window}-{agent}`，拼出来是一条永远等不到事件的流。
-          // 幂等命中（同一 cmid 重发）时这一轮早就跑过了，别再挂新的流。
-          if (!fact.deduped) {
-            setLiveTurns((prev) =>
-              mergeRoomTurnTargets(
-                prev,
-                liveRoomTurnTargets(roomId, clientMessageId, fact.targets),
-              ),
-            );
-          }
-          setDraft("");
-          setReplyTo(null);
-          setPendingFiles([]);
-          window.setTimeout(() => setWoken([]), 8000);
-        },
-      },
-    );
+    if ((!text && pendingFiles.length === 0) || uploading > 0) return;
+    const result = outbox.enqueue(text, pendingFiles, {
+      id: newClientMessageId(),
+      replyToId: replyTo?.id,
+    });
+    if (!result.ok) {
+      setUploadError(result.error);
+      return;
+    }
+    setDraft("");
+    setReplyTo(null);
+    setPendingFiles([]);
   };
 
   const room = detail.data;
@@ -317,7 +422,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
             title="找原话"
             load={(q) => searchRoomMessages(roomId, { q })}
           />
-          <ChatDisplayToggle />
+          <ChatDisplayToggle mergeSupported={false} />
           <Button
             type="button"
             variant="ghost"
@@ -395,21 +500,41 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
         turnAgents={turnAgents}
       />
 
+      <ChatQueuePanel
+        items={queueRows}
+        paused={outbox.paused}
+        busy={
+          outbox.busy || cancelQueueItem.isPending || retryQueueItem.isPending
+        }
+        activeTurn={turnRunning}
+        budgetBlocked={outbox.budgetBlocked}
+        onRetry={retryQueuedItem}
+        onRemove={removeQueuedItem}
+        onResume={outbox.resume}
+      />
+
       <RoomComposer
         value={draft}
-        onValueChange={setDraft}
+        onValueChange={(value) => {
+          setDraft(value);
+          if (uploadError) setUploadError(null);
+        }}
         members={members}
         replyTo={replyTo}
         onCancelReply={() => setReplyTo(null)}
         onSend={submit}
-        sending={send.isPending}
+        sending={false}
+        running={turnRunning}
+        cancelling={cancelTurn.isPending}
+        onCancel={cancelActiveTurn}
+        maxChars={MAX_ROOM_CHARS}
         attachments={pendingFiles}
         uploading={uploading > 0}
         onPickFiles={pickFiles}
         onRemoveAttachment={(key) =>
           setPendingFiles((list) => list.filter((item) => item.storage_key !== key))
         }
-        error={uploadError ?? (send.isError ? (send.error as Error).message : null)}
+        error={uploadError}
       />
 
       <Dialog open={manageOpen} onOpenChange={setManageOpen}>

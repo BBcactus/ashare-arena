@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from app.agent.domain.calendar import CalendarEntry, DayStats, EquityPoint
+from app.agent.domain.chat_queue import ChatQueueItem
 from app.agent.domain.commitment import Commitment
 from app.agent.domain.memory_files import MemoryFile
 from app.agent.domain.models import (
@@ -909,5 +910,93 @@ class TradingReviewPort(Protocol):
         self, agent_ids: list[UUID], day: date
     ) -> list[dict]:
         """每个 agent 一条复盘事实包；`agent_id` 键是字符串，便于直接进 payload。"""
+        ...
+
+class ChatQueueRepositoryPort(Protocol):
+    """持久化对话队列仓储（agent 域自有表；不跨域读别的 ORM）。"""
+
+    async def ensure_item(self, item: ChatQueueItem) -> tuple[ChatQueueItem, bool]: ...
+
+    async def get_item(self, item_id: int) -> ChatQueueItem | None: ...
+
+    async def get_item_by_key(self, idempotency_key: str) -> ChatQueueItem | None: ...
+
+    async def list_items(
+        self,
+        *,
+        agent_id: UUID | None = None,
+        scope: str | None = None,
+        room_id: int | None = None,
+        statuses: Sequence[str] | None = None,
+        after_id: int | None = None,
+        limit: int = 200,
+    ) -> list[ChatQueueItem]: ...
+
+    async def list_recoverable_agent_ids(
+        self, *, now: datetime, limit: int = 200
+    ) -> list[UUID]:
+        """有 queued 或租约过期 claimed 项的 agent：调度器/重启恢复扫描用。"""
+        ...
+
+    async def lock_agent(self, agent_id: UUID) -> None:
+        """事务级 advisory lock（阻塞）：同一 agent 的 dispatcher/recover 串行。"""
+        ...
+
+    async def try_lock_agent(self, agent_id: UUID) -> bool:
+        """非阻塞尝试同一把事务级 advisory lock；已被占用返回 False。
+
+        用于 wake.done / 定时恢复：调用方可能仍处在外层事务（含测试的事务边界），
+        不能为了兜底派发阻塞请求或调度循环，抢不到就留给下一轮。
+        """
+        ...
+
+    async def expire_claims(
+        self, agent_id: UUID, *, now: datetime, max_attempts: int
+    ) -> list[ChatQueueItem]:
+        """回收租约过期的 claimed 项（恢复 queued 或达到上限置 failed）。"""
+        ...
+
+    async def agent_has_open_work(self, agent_id: UUID, *, now: datetime) -> bool:
+        """是否存在未收尾的 wake/run 或未过期 claimed 队列项。"""
+        ...
+
+    async def claim_items(
+        self,
+        item_ids: Sequence[int],
+        *,
+        now: datetime,
+        lease_seconds: int,
+    ) -> list[ChatQueueItem]:
+        """queued → claimed（条件更新，attempts+1，写租约）。"""
+        ...
+
+    async def mark_sent(
+        self,
+        item_ids: Sequence[int],
+        *,
+        dispatch_batch_id: str,
+        event_id: int,
+        now: datetime,
+    ) -> list[ChatQueueItem]:
+        """claimed → sent（写入派发批次/事件 id）。"""
+        ...
+
+    async def mark_failed(
+        self,
+        item_ids: Sequence[int],
+        *,
+        code: str,
+        message: str,
+        now: datetime,
+    ) -> list[ChatQueueItem]:
+        """claimed/queued → failed（记录可展示错误，允许重试）。"""
+        ...
+
+    async def cancel_item(self, item_id: int, *, now: datetime) -> ChatQueueItem | None:
+        """queued/failed → cancelled；不可取消返回 None。"""
+        ...
+
+    async def retry_item(self, item_id: int, *, now: datetime) -> ChatQueueItem | None:
+        """failed → queued（重置 attempts/错误，保持原 id 顺序）。"""
         ...
 

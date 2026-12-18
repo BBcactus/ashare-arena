@@ -127,6 +127,7 @@ RUNTIME_TABLES: tuple[str, ...] = (
     "news_batch_event",
     "principal_session",
     "chat_dm_read",
+    "chat_queue_item",
     # 只读工具授权是可重建配置，随 agent 硬删清掉
     "agent_readonly_tool",
 )

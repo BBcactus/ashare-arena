@@ -5,6 +5,7 @@ agent 侧回灌走 apikey（`AgentIdentityDep`），与 turn 事件同一条鉴�
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
@@ -20,6 +21,14 @@ from app.agent.application.attachments import (
     room_scope,
 )
 from app.agent.application.chat import ListDmInbox, MarkDmRead
+from app.agent.application.chat_queue import (
+    CHAT_QUEUE_DEFAULT_LIMIT,
+    CHAT_QUEUE_MAX_LIMIT,
+    CancelChatQueueItem,
+    ListChatQueue,
+    RetryChatQueueItem,
+    advance_chat_queue,
+)
 from app.agent.application.conversation_search import SearchConversations
 from app.agent.application.rooms import (
     AddRoomMembers,
@@ -39,6 +48,7 @@ from app.agent.application.rooms import (
     SetRoomReplyMode,
 )
 from app.agent.domain.models import RecallActor
+from app.agent.infrastructure.chat_queue_repository import SqlChatQueueRepository
 from app.agent.infrastructure.models import ChatRoomMessage as ChatRoomMessageRow
 from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
@@ -65,11 +75,68 @@ router = APIRouter(
     # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
     dependencies=[Depends(reject_unknown_query_params)],
 )
+logger = logging.getLogger(__name__)
 
 
 def ok(fact=None, **kwargs) -> dict:
     """`{fact,gap,evidence,as_of}` 塞进 REST envelope 的 data（与 agent 路由一致）。"""
     return api_ok(_tool_ok(fact, **kwargs).to_dict())
+
+
+async def _advance_room_queues(
+    agent_ids: list[UUID],
+) -> tuple[list[dict], dict[int, dict]]:
+    """逐个 agent 串行推进群聊队列；单个失败不影响其它 agent 和已落库消息。"""
+    summaries: list[dict] = []
+    items_by_id: dict[int, dict] = {}
+    for agent_id in dict.fromkeys(agent_ids):
+        try:
+            dispatch = await advance_chat_queue(agent_id)
+        except Exception as exc:
+            logger.exception("room chat queue advance failed agent_id=%s", agent_id)
+            dispatch = {
+                "dispatched": False,
+                "reason": "dispatch_error",
+                "error": {"code": "chat.queue_dispatch_failed", "message": str(exc)},
+            }
+        summary = {
+            "agent_id": str(agent_id),
+            "dispatched": bool(dispatch.get("dispatched")),
+            "reason": dispatch.get("reason"),
+        }
+        if dispatch.get("event_id") is not None:
+            summary["event_id"] = dispatch["event_id"]
+        if dispatch.get("batch_id"):
+            summary["batch_id"] = dispatch["batch_id"]
+        summary["woken_agents"] = list(dispatch.get("woken_agents") or [])
+        summary["merged"] = bool(dispatch.get("merged"))
+        if dispatch.get("error"):
+            summary["error"] = dispatch["error"]
+        if dispatch.get("blocked_by"):
+            summary["blocked_by"] = dispatch["blocked_by"]
+        summaries.append(summary)
+        for item in dispatch.get("items") or []:
+            if item.get("id") is not None:
+                items_by_id[item["id"]] = item
+    return summaries, items_by_id
+
+
+def _queue_agent_ids(fact: dict) -> list[UUID]:
+    raw: list = []
+    queue_items = fact.get("queue_items") or []
+    if queue_items:
+        raw = [item.get("agent_id") for item in queue_items]
+    else:
+        raw = list(fact.get("targets") or [])
+    result: list[UUID] = []
+    for value in raw:
+        if value is None:
+            continue
+        try:
+            result.append(value if isinstance(value, UUID) else UUID(str(value)))
+        except ValueError:
+            continue
+    return result
 
 
 class RoomCreateBody(BaseModel):
@@ -417,11 +484,13 @@ async def search_room_messages(
 
 @router.post("/rooms/{room_id}/messages")
 async def send_room_message(room_id: int, body: RoomMessageBody, user: UserDep):
-    """发一条房间消息：落库 + 按 `@名字` / `@all` 唤醒命中的 agent。"""
+    """发一条房间消息：落库 + 持久入队；按 `@名字` / `@all` 在 agent 空闲时派发。"""
     async with session_scope() as session:
         names = await _owned_agents(session, user.user.id)
         fact = await SendRoomMessage(
-            SqlRoomRepository(session), PublishEvent(SqlEventStore(session))
+            SqlRoomRepository(session),
+            PublishEvent(SqlEventStore(session)),
+            queue=SqlChatQueueRepository(session),
         ).execute(
             room_id=room_id,
             owner_user_id=user.user.id,
@@ -432,8 +501,157 @@ async def send_room_message(room_id: int, body: RoomMessageBody, user: UserDep):
             reply_to_id=body.reply_to_id,
             attachments=[item.model_dump() for item in body.attachments],
         )
+        agent_ids = _queue_agent_ids(fact)
         await session.commit()
-    return ok(fact=fact, evidence="chat_room_message 已落库 + human.directive 已投递")
+    summaries, dispatched = await _advance_room_queues(agent_ids)
+    queue_items = list(fact.get("queue_items") or [])
+    if queue_items:
+        updated: list[dict] = []
+        sent_any = False
+        for item in queue_items:
+            item = dispatched.get(item.get("id"), item)
+            if item.get("status") == "sent":
+                sent_any = True
+            updated.append(item)
+        fact["queue_items"] = updated
+        fact["woken_agents"] = sorted(
+            {
+                *(fact.get("woken_agents") or []),
+                *(
+                    agent
+                    for summary in summaries
+                    for agent in (summary.get("woken_agents") or [])
+                ),
+            }
+        )
+        fact["dispatched"] = sent_any
+        if not sent_any and any(
+            item.get("status") != "cancelled" for item in updated
+        ):
+            fact["dispatch_reason"] = (
+                next(
+                    (summary.get("reason") for summary in summaries if summary.get("reason")),
+                    "queued",
+                )
+            )
+    fact["dispatch"] = summaries
+    if fact.get("queue_items"):
+        evidence = (
+            "chat_room_message 已落库 + human.directive 已投递"
+            if fact.get("dispatched")
+            else "chat_room_message 已落库 + 进入持久队列（等当前轮完成）"
+        )
+    else:
+        evidence = "chat_room_message 幂等命中（不重复投递）"
+    return ok(fact=fact, evidence=evidence)
+
+
+@router.get("/rooms/{room_id}/queue")
+async def list_room_queue(
+    room_id: int,
+    user: UserDep,
+    status: Annotated[
+        str | None,
+        Query(description="queued / claimed / sent / failed / cancelled；不传=未终结"),
+    ] = None,
+    after_id: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=CHAT_QUEUE_MAX_LIMIT)] = CHAT_QUEUE_DEFAULT_LIMIT,
+):
+    """群聊持久队列（仅房主；按 agent × 入队顺序返回）。"""
+    async with session_scope() as session:
+        await GetRoom(SqlRoomRepository(session)).execute(
+            room_id=room_id, owner_user_id=user.user.id
+        )
+        fact = await ListChatQueue(SqlChatQueueRepository(session)).execute(
+            scope="room",
+            room_id=room_id,
+            statuses=[status] if status else None,
+            after_id=after_id,
+            limit=limit,
+        )
+    return ok(fact=fact, evidence="chat_queue_item（room 隔离；逐条等当前轮完成）")
+
+
+@router.post("/rooms/{room_id}/queue/{item_id}/cancel")
+async def cancel_room_queue_item(item_id: int, room_id: int, user: UserDep):
+    """取消本房间未派发的队列项；跨房间/不存在一律 404。"""
+    async with session_scope() as session:
+        await GetRoom(SqlRoomRepository(session)).execute(
+            room_id=room_id, owner_user_id=user.user.id
+        )
+        fact = await CancelChatQueueItem(SqlChatQueueRepository(session)).execute(
+            item_id, room_id=room_id
+        )
+        if fact["cancelled"]:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="owner",
+                    actor_id=str(user.user.id),
+                    action="chat.queue_cancel",
+                    subject_type="room_chat_queue_item",
+                    subject_id=str(item_id),
+                    result="success",
+                    detail={
+                        "room_id": room_id,
+                        "agent_id": fact["item"].get("agent_id"),
+                        "client_message_id": fact["item"].get("client_message_id"),
+                    },
+                ),
+            )
+        agent_id = UUID(str(fact["item"]["agent_id"]))
+        await session.commit()
+    summaries, _ = await _advance_room_queues([agent_id])
+    fact["dispatch"] = summaries
+    return ok(fact=fact, evidence="chat_queue_item.status=cancelled（仅未派发项可取消）")
+
+
+@router.post("/rooms/{room_id}/queue/{item_id}/retry")
+async def retry_room_queue_item(item_id: int, room_id: int, user: UserDep):
+    """重试本房间 failed 的队列项并尝试派发。"""
+    async with session_scope() as session:
+        await GetRoom(SqlRoomRepository(session)).execute(
+            room_id=room_id, owner_user_id=user.user.id
+        )
+        fact = await RetryChatQueueItem(SqlChatQueueRepository(session)).execute(
+            item_id, room_id=room_id
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user.user.id),
+                action="chat.queue_retry",
+                subject_type="room_chat_queue_item",
+                subject_id=str(item_id),
+                result="success",
+                detail={
+                    "room_id": room_id,
+                    "agent_id": fact["item"].get("agent_id"),
+                    "client_message_id": fact["item"].get("client_message_id"),
+                },
+            ),
+        )
+        agent_id = UUID(str(fact["item"]["agent_id"]))
+        await session.commit()
+    summaries, dispatched = await _advance_room_queues([agent_id])
+    fact["dispatch"] = summaries
+    matched = dispatched.get(fact["item"]["id"])
+    if matched is not None:
+        fact["item"] = matched
+        fact["dispatched"] = True
+        fact["event_id"] = matched.get("event_id")
+        fact["batch_id"] = matched.get("batch_id")
+        summary = summaries[0] if summaries else {}
+        fact["woken_agents"] = list(summary.get("woken_agents") or [])
+        fact["merged"] = bool(summary.get("merged"))
+    else:
+        fact["dispatched"] = False
+        fact["dispatch_reason"] = (
+            next((s.get("reason") for s in summaries if s.get("reason")), None)
+            or "queued"
+        )
+    return ok(fact=fact, evidence="chat_queue_item.status=queued + 空闲时立即派发")
 
 
 @router.post("/rooms/{room_id}/attachments")

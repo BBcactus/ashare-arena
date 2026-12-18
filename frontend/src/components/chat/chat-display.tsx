@@ -15,6 +15,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Switch } from "@/components/ui/switch";
 import {
   CHAT_DISPLAY_STORAGE_KEY,
@@ -22,11 +23,14 @@ import {
   parseChatDisplayPrefs,
   serializeChatDisplayPrefs,
   type ChatDisplayPrefs,
+  type QueueMode,
 } from "@/lib/chat-display";
 
 interface ChatDisplayContextValue extends ChatDisplayPrefs {
   setShowTools: (value: boolean) => void;
   setShowThinking: (value: boolean) => void;
+  setShowTokens: (value: boolean) => void;
+  setQueueMode: (value: QueueMode) => void;
 }
 
 /**
@@ -36,16 +40,19 @@ const FALLBACK: ChatDisplayContextValue = {
   ...DEFAULT_CHAT_DISPLAY,
   setShowTools: () => {},
   setShowThinking: () => {},
+  setShowTokens: () => {},
+  setQueueMode: () => {},
 };
 
 const ChatDisplayContext = createContext<ChatDisplayContextValue | null>(null);
 
 /**
- * 对话页显示偏好（工具调用 / 思考过程 显隐），localStorage 持久化。
+ * 对话页显示偏好（工具调用 / 思考过程 / Token 用量 / 排队模式），localStorage 持久化。
  *
  * 用 Context 而不是全局 store：偏好只属于当前对话页，跨页面的 `MessageBubble`
  * 走 fallback 全显示即可。首帧用默认值渲染、挂载后再读 localStorage——
  * 服务端渲染 / 首屏不会因为读不到存储而闪空白。
+ * Provider 在 ChatPage 顶部，DM 与群聊共用同一份偏好；切换会话/reload 后仍生效。
  */
 export function ChatDisplayProvider({ children }: { children: ReactNode }) {
   const [prefs, setPrefs] = useState<ChatDisplayPrefs>(DEFAULT_CHAT_DISPLAY);
@@ -80,6 +87,8 @@ export function ChatDisplayProvider({ children }: { children: ReactNode }) {
       ...prefs,
       setShowTools: (showTools) => update({ showTools }),
       setShowThinking: (showThinking) => update({ showThinking }),
+      setShowTokens: (showTokens) => update({ showTokens }),
+      setQueueMode: (queueMode) => update({ queueMode }),
     }),
     [prefs, update]
   );
@@ -96,10 +105,30 @@ export function useChatDisplay(): ChatDisplayContextValue {
   return useContext(ChatDisplayContext) ?? FALLBACK;
 }
 
-/** 右上角的显示开关：工具调用 / 思考过程 两个显隐。 */
-export function ChatDisplayToggle() {
-  const { showTools, showThinking, setShowTools, setShowThinking } =
-    useChatDisplay();
+/**
+ * 右上角的显示开关：工具调用 / 思考过程 / Token 用量 / 排队模式，DM 与群聊共用。
+ * `mergeSupported=false`（群聊）时仍显示模式项，但明确标注群聊只逐条投递、不合并。
+ */
+export function ChatDisplayToggle({
+  mergeSupported = true,
+}: {
+  mergeSupported?: boolean;
+}) {
+  const {
+    showTools,
+    showThinking,
+    showTokens,
+    queueMode,
+    setShowTools,
+    setShowThinking,
+    setShowTokens,
+    setQueueMode,
+  } = useChatDisplay();
+  const options = [
+    { value: "one-by-one" as const, label: "逐条发送" },
+    { value: "merged" as const, label: "合并发送", disabled: !mergeSupported },
+  ];
+  const shownQueueMode: QueueMode = mergeSupported ? queueMode : "one-by-one";
 
   return (
     <Popover>
@@ -114,7 +143,7 @@ export function ChatDisplayToggle() {
           <SlidersHorizontal className="size-4" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-56 space-y-3 p-3">
+      <PopoverContent align="end" className="w-60 space-y-3 p-3">
         <div className="flex items-center justify-between gap-3">
           <span className="text-xs">工具调用</span>
           <Switch
@@ -130,6 +159,30 @@ export function ChatDisplayToggle() {
             onCheckedChange={setShowThinking}
             aria-label="显示思考过程"
           />
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-xs">Token 用量</span>
+          <Switch
+            checked={showTokens}
+            onCheckedChange={setShowTokens}
+            aria-label="显示 Token 用量"
+          />
+        </div>
+        <div className="space-y-1.5 border-t pt-2.5">
+          <span className="text-xs">排队模式</span>
+          <SegmentedControl<QueueMode>
+            options={options}
+            value={shownQueueMode}
+            onValueChange={mergeSupported ? setQueueMode : undefined}
+            className="w-full"
+          />
+          <p className="text-[11px] text-muted-foreground">
+            {!mergeSupported
+              ? "群聊仅逐条投递，不合并消息"
+              : shownQueueMode === "merged"
+                ? "待发消息合入下一轮"
+                : "每条独立一轮，默认"}
+          </p>
         </div>
       </PopoverContent>
     </Popover>

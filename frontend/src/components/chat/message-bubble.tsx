@@ -27,6 +27,7 @@ import {
   UnknownEventRows,
   UsageLine,
 } from "@/components/chat/message-blocks";
+import { resolveTurnBlocks, TurnLead, TurnTrail } from "@/components/chat/turn-blocks-view";
 import type {
   ActiveTurnFact,
   ChatAttachment,
@@ -102,6 +103,11 @@ export interface MessageBubbleProps {
   createdAt?: string | null;
   /** 结构化块（`meta.blocks`）：思考在气泡上方，卡片在正文下方 */
   blocks?: MessageBlock[];
+  /**
+   * 这一轮的事件流状态（历史 SSE 回放或当前 active turn）：
+   * 有值时工具调用 / 思考 / Token 用量 / 未知事件与群聊走同一份渲染口径。
+   */
+  turnState?: TurnStreamState | null;
   /** 单聊附件：正文下方按图片 / 文件卡片渲染 */
   attachments?: ChatAttachment[];
   /** 单聊附件属于哪个 agent（群聊传 null）：附件下载是 agent 通道 */
@@ -127,6 +133,7 @@ export function MessageBubble({
   content,
   createdAt,
   blocks,
+  turnState = null,
   attachments,
   agentId = null,
   recalled = false,
@@ -160,8 +167,10 @@ export function MessageBubble({
 
   const isUser = role === "user";
   // 已撤回：正文/附件/卡片都不渲染，只留灰色占位与时间戳（原文在库里供审计）
-  const { thinking, cards } = splitBlocks(
+  const activeTurnState = !isUser && !recalled && turnState ? turnState : null;
+  const view = resolveTurnBlocks(
     isUser || recalled ? [] : (blocks ?? []),
+    activeTurnState,
   );
   const files = recalled ? [] : (attachments ?? []);
   // 只发了附件：正文是占位符，不渲染空气泡
@@ -189,7 +198,7 @@ export function MessageBubble({
           {failed ? <span className="text-destructive">发送失败</span> : null}
           <span>{formatTime(createdAt)}</span>
         </div>
-        {thinking ? <ThinkingBlock text={thinking} /> : null}
+        <TurnLead view={view} className="flex w-full min-w-0 flex-col gap-1" />
         {recalled ? (
           <div className="rounded-lg border px-3 py-2 text-xs text-muted-foreground italic">
             已撤回
@@ -227,7 +236,7 @@ export function MessageBubble({
             />
           </div>
         ) : null}
-        <BlockCards blocks={cards} />
+        <TurnTrail view={view} className="flex w-full min-w-0 flex-col gap-1" />
         {canRecall && !recalled ? (
           <Button
             type="button"

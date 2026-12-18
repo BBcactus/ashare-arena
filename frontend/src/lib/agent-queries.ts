@@ -13,7 +13,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut, apiUpload } from "@/lib/api";
+import type { QueueMode } from "@/lib/chat-display";
+import type { ServerQueueItemFact } from "@/lib/chat-outbox";
 import type { UploadedAttachment } from "@/lib/room-types";
+import type { ToolResult } from "@/lib/types";
 import type {
   AcpReuseResult,
   AcpSessionListResult,
@@ -45,7 +48,6 @@ import {
   oldestMessageId,
 } from "@/lib/chat-history";
 import { streamTurnEvents } from "@/lib/turn-stream";
-import type { ToolResult } from "@/lib/types";
 
 export type { TurnStreamState } from "@/lib/turn-events";
 
@@ -109,6 +111,79 @@ export function useActiveTurn(agentId: AgentId | null) {
     queryFn: () => apiGet<ActiveTurnResult>("/chat/active-turn", undefined, { agentId }),
     enabled: agentId != null,
     refetchInterval: 3000,
+  });
+}
+
+export interface ChatQueueListFact {
+  items: ServerQueueItemFact[];
+  count: number;
+}
+
+export interface ChatQueueActionFact {
+  item: ServerQueueItemFact;
+  cancelled?: boolean;
+  queued?: boolean;
+  reason?: string;
+  dispatched?: boolean;
+  dispatch_reason?: string;
+  dispatch?: unknown;
+}
+
+/**
+ * 单聊服务端持久队列（3s 轮询）：只反映真实排队/派发/失败状态。
+ * 不是 pause/steer/interrupt 接口；当前轮结束时 listener 的 wake_done 与
+ * 后端 3s 调度任务会派发下一项。
+ */
+export function useChatQueue(agentId: AgentId | null) {
+  return useQuery({
+    queryKey: ["agent", "queue", agentId],
+    queryFn: async () => {
+      const data = await apiGet<ToolResult<ChatQueueListFact>>(
+        "/chat/queue",
+        { limit: 100 },
+        { agentId }
+      );
+      return data.fact;
+    },
+    enabled: agentId != null,
+    refetchInterval: 3000,
+    refetchIntervalInBackground: true,
+  });
+}
+
+/** 取消一条未派发的队列项（queued/failed）；claimed/sent 返回 409。 */
+export function useCancelChatQueueItem(agentId: AgentId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (itemId: number) =>
+      apiPost<ToolResult<ChatQueueActionFact>>(
+        `/chat/queue/${itemId}/cancel`,
+        {},
+        { agentId }
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+    },
+  });
+}
+
+/** 仅 failed 项可重试；复用原 client_message_id，服务端幂等不重复投递。 */
+export function useRetryChatQueueItem(agentId: AgentId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (itemId: number) =>
+      apiPost<ToolResult<ChatQueueActionFact>>(
+        `/chat/queue/${itemId}/retry`,
+        {},
+        { agentId }
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+    },
   });
 }
 
@@ -206,12 +281,14 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
       clientMessageId: string;
       agentId: AgentId | null;
       attachments?: UploadedAttachment[];
+      queueMode?: QueueMode;
     }) =>
       apiPost<ToolResult<SendMessageResult>>(
         "/messages",
         {
           content: input.content,
           client_message_id: input.clientMessageId,
+          queue_mode: input.queueMode,
           attachments: (input.attachments ?? []).map((item) => ({
             storage_key: item.storage_key,
             name: item.name,
@@ -232,6 +309,7 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
         )
       );
       void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "queue"] });
     },
     onError: (error, input) => {
       setTurns((prev) =>
@@ -268,6 +346,26 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
       attachments: files,
     });
     return clientMessageId;
+  };
+
+  /** 队列投递用：同一 clientMessageId 重试幂等，返回 deduped/batch 供对账。 */
+  const sendNow = async (input: {
+    content: string;
+    clientMessageId: string;
+    attachments?: UploadedAttachment[];
+    queueMode?: QueueMode;
+  }): Promise<{ deduped?: boolean; batchId?: string }> => {
+    const data = await send.mutateAsync({
+      content: input.content,
+      clientMessageId: input.clientMessageId,
+      agentId,
+      attachments: input.attachments,
+      queueMode: input.queueMode,
+    });
+    return {
+      deduped: data.fact?.deduped,
+      batchId: data.fact?.batch_id,
+    };
   };
 
   const retry = (clientMessageId: string) => {
@@ -323,6 +421,7 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
     pending,
     activeBatchId,
     submit,
+    sendNow,
     retry,
     sending: send.isPending,
     loadOlder,

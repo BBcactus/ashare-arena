@@ -269,6 +269,11 @@ export interface SendMessageResult {
   batch_id: string;
   /** 幂等命中：同一条 message 已存在，不会再唤醒 */
   deduped: boolean;
+  /** 持久队列项（服务端落库的排队状态）；命中同 client_message_id 时复用原项 */
+  queue?: import("./chat-outbox").ServerQueueItemFact | null;
+  queued?: boolean;
+  dispatched?: boolean;
+  dispatch_reason?: string;
 }
 
 export type ActivityKind = "wake" | "note" | "plan" | "agenda" | "event";

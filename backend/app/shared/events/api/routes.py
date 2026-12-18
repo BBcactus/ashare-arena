@@ -959,6 +959,21 @@ async def list_wakes(
     )
 
 
+async def _advance_chat_queue_after_wake(agent_id: UUID) -> None:
+    """wake.done 收尾后推进该 agent 的持久对话队列。
+
+    只派发队首且 agent 无其它活跃 wake/run 的项；失败不反噬 wake.done 回执，
+    3 秒调度兜底会再次扫描重试。
+    """
+    from app.agent.application.chat_queue import advance_chat_queue
+
+    try:
+        # 非阻塞抢锁：wake.done 的调用方事务/测试包装可能仍持有锁，抢不到交给 3s 调度兜底
+        await advance_chat_queue(agent_id, try_lock=True)
+    except Exception:
+        logger.exception("wake.done 后推进对话队列失败 agent_id=%s", agent_id)
+
+
 @router.post("/agent/wake/done")
 async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentityDep):
     """`wake.done`：结束本轮，必须给 outcome（不回调则由心跳判活收尸：90 秒无心跳，6 小时硬上限）。
@@ -1063,6 +1078,8 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
         acknowledged = await store.completed_news_ids(body.session_id, identity.agent.id)
         if acknowledged:
             fact["acknowledged_event_ids"] = acknowledged
+    # 唤醒已关闭，队首排队消息此时才允许派发（绝不向运行中的同一 session 并发 prompt）
+    await _advance_chat_queue_after_wake(identity.agent.id)
     return api_ok(fact)
 
 
