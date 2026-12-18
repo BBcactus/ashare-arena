@@ -25,6 +25,8 @@ import {
   UnknownEventRows,
   UsageLine,
 } from "@/components/chat/message-blocks";
+import { resolveTurnBlocks, TurnLead, TurnTrail } from "@/components/chat/turn-blocks-view";
+import { parseMessageBlocks } from "@/lib/agent-types";
 import { PartialMessageMarker } from "@/components/chat/partial-message-marker";
 import { canRecallMessage } from "@/lib/chat-recall";
 import { formatMessageTime } from "@/lib/conversation-types";
@@ -276,13 +278,11 @@ function MessageRow({
     message.sender === "user"
       ? "我"
       : (message.sender_id && names.get(message.sender_id)) ?? `agent#${message.sender_id}`;
-  // 这一轮的思考/工具流（turn 事件回放）。撤回的不展示，user 消息没有。
-  const showTurn = !isUser && !recalled && turnState !== undefined;
-  const turnCards = showTurn && turnState ? splitBlocks(turnState.blocks).cards : [];
-  const turnThinking = showTurn ? (turnState?.thinking ?? "") : "";
-  const turnThinkingRedacted = showTurn && turnState?.thinkingRedacted === true;
-  const turnRunning =
-    turnState?.status === "streaming" || turnState?.status === "cancelling";
+  // 与单聊同一个解析器：meta.blocks（后端物化）+ turn 事件流回放合并，开关口径一致。
+  const turnView = resolveTurnBlocks(
+    isUser || recalled ? [] : parseMessageBlocks(message.meta.blocks),
+    !isUser && !recalled ? turnState : null,
+  );
 
   if (isSystem) {
     if (message.meta.kind === ROOM_DIGEST_ACTIVITY) {
@@ -371,18 +371,10 @@ function MessageRow({
           </div>
         ) : null}
 
-        {showTurn ? (
-          <div className="mt-1 flex w-full min-w-0 flex-col gap-1.5">
-            {turnThinking || turnThinkingRedacted ? (
-              <ThinkingBlock
-                text={turnThinking}
-                streaming={turnRunning}
-                redacted={turnThinkingRedacted}
-              />
-            ) : null}
-            <ToolCards tools={turnState?.tools ?? []} />
-          </div>
-        ) : null}
+        <TurnLead
+          view={turnView}
+          className="mt-1 flex w-full min-w-0 flex-col gap-1.5"
+        />
 
         {recalled || showText ? (
           <div
@@ -416,13 +408,10 @@ function MessageRow({
           />
         ) : null}
 
-        {showTurn ? (
-          <div className="mt-1 flex w-full min-w-0 flex-col gap-1">
-            <BlockCards blocks={turnCards} />
-            <UnknownEventRows events={turnState?.unknown ?? []} />
-            <UsageLine usage={turnState?.usage ?? null} />
-          </div>
-        ) : null}
+        <TurnTrail
+          view={turnView}
+          className="mt-1 flex w-full min-w-0 flex-col gap-1"
+        />
 
         {!recalled ? (
           <div

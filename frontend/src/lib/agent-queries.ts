@@ -270,6 +270,24 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
     return clientMessageId;
   };
 
+  /** 队列投递用：同一 clientMessageId 重试幂等，返回 deduped/batch 供对账。 */
+  const sendNow = async (input: {
+    content: string;
+    clientMessageId: string;
+    attachments?: UploadedAttachment[];
+  }): Promise<{ deduped?: boolean; batchId?: string }> => {
+    const data = await send.mutateAsync({
+      content: input.content,
+      clientMessageId: input.clientMessageId,
+      agentId,
+      attachments: input.attachments,
+    });
+    return {
+      deduped: data.fact?.deduped,
+      batchId: data.fact?.batch_id,
+    };
+  };
+
   const retry = (clientMessageId: string) => {
     const turn = turns.find((item) => item.clientMessageId === clientMessageId);
     if (!turn || turn.status === "sending") return;
@@ -323,6 +341,7 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
     pending,
     activeBatchId,
     submit,
+    sendNow,
     retry,
     sending: send.isPending,
     loadOlder,

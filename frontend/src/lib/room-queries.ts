@@ -198,6 +198,24 @@ export function useSendRoomMessage(roomId: number | null) {
   });
 }
 
+/** 群聊中断某个 agent 的当前轮（按 batch 所属 agent 发 agent 通道）。 */
+export function useCancelRoomTurn(roomId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ batchId, agentId }: { batchId: string; agentId: AgentId }) =>
+      apiPost<{ fact: { batch_id: string; cancelled: boolean; reason: string } }>(
+        `/turns/${encodeURIComponent(batchId)}/cancel`,
+        {},
+        { agentId },
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+    },
+  });
+}
+
 /** 进入房间 / 收到新消息后推进已读游标（只前进，后端幂等）。 */
 export function useMarkRoomRead() {
   const qc = useQueryClient();

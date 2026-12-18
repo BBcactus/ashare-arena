@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  historyDmTurnTargets,
   historyRoomTurnTargets,
   liveRoomTurnTargets,
   materializedBatchIds,
@@ -102,4 +103,26 @@ test("滚动指纹跟着流内容变，不跟着状态对象身份变", () => {
   const before = roomTurnSignature(states);
   states.set("b1", { ...states.get("b1")!, text: "涨" });
   assert.notEqual(roomTurnSignature(states), before);
+});
+
+test("单聊历史回放目标：最近 limit 条 agent 回复 batch，排除当前 active，固定 agentId", () => {
+  const messages = [
+    { role: "user", batch_id: "u1" },
+    { role: "agent", batch_id: "t1" },
+    { role: "agent", batch_id: "t2" },
+    { role: "user", batch_id: "u2" },
+    { role: "agent", batch_id: "t3" },
+    { role: "agent", batch_id: "t4" },
+    { role: "agent", batch_id: "t2" },
+  ];
+  assert.deepEqual(
+    historyDmTurnTargets(messages, ALPHA, ["t4"], 2),
+    [
+      { batchId: "t3", agentId: ALPHA },
+      { batchId: "t2", agentId: ALPHA },
+    ]
+  );
+  // 没有历史 agent 消息（或全被排除）时为空，不挂无用 SSE
+  assert.deepEqual(historyDmTurnTargets([{ role: "user", batch_id: "u1" }], ALPHA), []);
+  assert.deepEqual(historyDmTurnTargets([{ role: "agent", batch_id: "t1" }], ALPHA, ["t1"]), []);
 });

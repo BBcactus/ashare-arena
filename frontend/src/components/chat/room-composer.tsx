@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AtSign, Loader2, MessageSquareQuote, Paperclip, Send, X } from "lucide-react";
+import { AtSign, Loader2, MessageSquareQuote, Paperclip, Send, Square, X } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -24,6 +24,11 @@ import {
   COMPOSER_TEXTAREA_CLASS,
   ComposerShell,
 } from "@/components/chat/composer-shell";
+import {
+  MAX_ROOM_CHARS,
+  chatLengthInfo,
+  validateChatText,
+} from "@/lib/chat-limits";
 import type { RoomMember, UploadedAttachment } from "@/lib/room-types";
 import { engineLabel } from "@/lib/user-auth";
 import { cn } from "@/lib/utils";
@@ -43,6 +48,12 @@ export interface RoomComposerProps {
   onSend: () => void;
   sending?: boolean;
   disabled?: boolean;
+  /** 群里有轮次正在跑：空输入时发送键变中断，有输入时可排队发送 */
+  running?: boolean;
+  cancelling?: boolean;
+  onCancel?: () => void;
+  /** 群聊正文上限（code point 口径，服务端 2000） */
+  maxChars?: number;
   /** 已上传待发送的附件 */
   attachments?: UploadedAttachment[];
   /** 正在上传（按钮转圈，发送暂不可用） */
@@ -65,6 +76,10 @@ export function RoomComposer({
   onSend,
   sending = false,
   disabled = false,
+  running = false,
+  cancelling = false,
+  onCancel,
+  maxChars = MAX_ROOM_CHARS,
   error = null,
   attachments = [],
   uploading = false,
@@ -75,6 +90,10 @@ export function RoomComposer({
   const fileRef = useRef<HTMLInputElement>(null);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState("");
+  const [localError, setLocalError] = useState<string | null>(null);
+  const lengthInfo = chatLengthInfo(value, maxChars);
+  const canSend = value.trim() !== "" || attachments.length > 0;
+  const stopMode = running && !canSend;
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -106,6 +125,7 @@ export function RoomComposer({
 
   const handleChange = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
     const next = event.target.value;
+    setLocalError(null);
     onValueChange(next);
     syncMention(next, event.target.selectionStart ?? next.length);
   };
@@ -126,16 +146,32 @@ export function RoomComposer({
     });
   };
 
+  const submit = () => {
+    if (disabled || uploading || stopMode) return;
+    const trimmed = value.trim();
+    if (!trimmed && attachments.length === 0) return;
+    const lengthError = validateChatText(trimmed, maxChars);
+    if (lengthError) {
+      setLocalError(lengthError);
+      return;
+    }
+    setLocalError(null);
+    onSend();
+  };
+
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (mentionOpen && (event.key === "Escape" || event.key === "ArrowDown")) {
       setMentionOpen(false);
       return;
     }
     if (event.key === "Enter" && !event.shiftKey) {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       event.preventDefault();
-      if (!sending && value.trim()) onSend();
+      submit();
     }
   };
+
+  const displayError = localError ?? error;
 
   return (
     <div className={COMPOSER_OUTER_CLASS}>
@@ -167,7 +203,7 @@ export function RoomComposer({
         onRemove={(key) => onRemoveAttachment?.(key)}
       />
 
-      {error ? <p className="mb-1 text-xs text-destructive">{error}</p> : null}
+      {displayError ? <p className="mb-1 text-xs text-destructive">{displayError}</p> : null}
 
       <Popover open={mentionOpen} onOpenChange={setMentionOpen}>
         <PopoverAnchor asChild>
@@ -234,6 +270,7 @@ export function RoomComposer({
               disabled={disabled}
               placeholder="说点什么"
               className={COMPOSER_TEXTAREA_CLASS}
+              aria-invalid={lengthInfo.over > 0 || undefined}
               onChange={handleChange}
               onKeyDown={handleKeyDown}
               onClick={(event) =>
@@ -245,13 +282,22 @@ export function RoomComposer({
               type="button"
               size="icon"
               className={COMPOSER_ICON_BUTTON_CLASS}
-              aria-label="发送"
+              aria-label={stopMode ? "中断本轮" : running ? "排队发送" : "发送"}
               disabled={
-                disabled || sending || uploading || (value.trim() === "" && attachments.length === 0)
+                disabled ||
+                (stopMode
+                  ? cancelling
+                  : uploading || !canSend)
               }
-              onClick={onSend}
+              onClick={stopMode ? onCancel : submit}
             >
-              {sending ? (
+              {stopMode ? (
+                cancelling ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  <Square className="size-4 fill-current" />
+                )
+              ) : sending ? (
                 <Loader2 className="size-4 animate-spin" />
               ) : (
                 <Send className="size-4" />
@@ -306,6 +352,24 @@ export function RoomComposer({
           </Command>
         </PopoverContent>
       </Popover>
+      <div className="mt-1 flex items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground">
+        <span className="min-w-0 truncate" role="status">
+          {running
+            ? canSend
+              ? "本轮进行中 · 发送后排队"
+              : "本轮进行中 · 中断保留队列"
+            : ""}
+        </span>
+        <span
+          className={
+            lengthInfo.over > 0
+              ? "shrink-0 tabular-nums text-destructive"
+              : "shrink-0 tabular-nums"
+          }
+        >
+          {lengthInfo.chars}/{maxChars} 字 · {lengthInfo.bytes} B
+        </span>
+      </div>
     </div>
   );
 }

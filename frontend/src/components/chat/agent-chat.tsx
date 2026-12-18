@@ -34,6 +34,11 @@ export interface AgentChatProps {
   activeTurn: ActiveTurnFact | null;
   /** 当前轮 batch：服务端还没物化 agent 气泡时用流式内容顶上 */
   activeBatchId: string | null;
+  /**
+   * 历史轮次回放（`batch_id → 状态`）：单聊/群聊共用 `/turns/{batch_id}/events`，
+   * 已物化的 agent 消息据此渲染思考 / 工具调用 / Token 用量。
+   */
+  turnStates?: ReadonlyMap<string, TurnStreamState>;
   onRetry: (clientMessageId: string) => void;
   retrying?: boolean;
   /** 当前用户 id：单聊里自己发的消息可撤 */
@@ -61,6 +66,7 @@ export function AgentChat({
   stream,
   activeTurn,
   activeBatchId,
+  turnStates,
   onRetry,
   retrying = false,
   userId,
@@ -224,6 +230,14 @@ export function AgentChat({
       </div>
       {items.map((message, index) => {
         const recalled = Boolean(message.recalled_at);
+        const batchId = message.batch_id;
+        const streamState =
+          batchId && stream.batchId === batchId ? stream : null;
+        const turnState =
+          message.role === "agent"
+            ? (streamState ??
+              (batchId ? (turnStates?.get(batchId) ?? null) : null))
+            : null;
         return (
           // 修复前：失败行不在 items 里，单独渲染在 items + pending 之后 →
           //   {items.map(...)}
@@ -243,6 +257,7 @@ export function AgentChat({
               partial={message.meta?.partial === true}
               timedOut={message.meta?.timed_out === true}
               blocks={parseMessageBlocks(message.meta?.blocks)}
+              turnState={turnState}
               attachments={message.attachments}
               agentId={agentId}
               recalled={recalled}
