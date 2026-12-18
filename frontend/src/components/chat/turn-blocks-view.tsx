@@ -6,8 +6,14 @@
  * `message.meta.blocks`（后端物化的思考/卡片）与 turn 事件流回放（思考/工具/卡片/用量）
  * 合并规则一致，避免私聊和群聊各写一套逐渐漂移。
  */
+import { useId, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
+
 import type { MessageBlock } from "@/lib/agent-types";
 import type { TurnStreamState } from "@/lib/turn-events";
+import { resolveProcessVisibility } from "@/lib/chat-process-collapse";
+import { Button } from "@/components/ui/button";
+import { useChatDisplay } from "@/components/chat/chat-display";
 import {
   BlockCards,
   splitBlocks,
@@ -50,7 +56,14 @@ export function resolveTurnBlocks(
   };
 }
 
-/** 正文之前：折叠思考 + 工具调用（各自读取显示开关）。 */
+/**
+ * 正文之前：折叠思考 + 工具调用（各自读取显示开关）。
+ *
+ * 开启「结束后隐藏过程」且轮次已结束（`view.running=false`，含历史消息）时，
+ * 过程折叠成一个紧凑的「查看过程 / 隐藏过程」按钮：折叠态不挂载思考块与工具卡
+ * （长工具列表零渲染成本），展开只作用于当前这一轮；运行中维持原样实时显示。
+ * 错误/中断/无最终输出的状态与错误文案由外壳渲染，不归这里管。
+ */
 export function TurnLead({
   view,
   className,
@@ -58,18 +71,66 @@ export function TurnLead({
   view: ResolvedTurnBlocks;
   className?: string;
 }) {
-  const hasThinking = Boolean(view.thinking || view.thinkingRedacted);
-  if (!hasThinking && view.tools.length === 0) return null;
-  return (
-    <div className={className}>
-      {hasThinking ? (
+  const { hideProcessOnEnd, showThinking, showTools } = useChatDisplay();
+  const [expanded, setExpanded] = useState(false);
+  const regionId = useId();
+  const visibility = resolveProcessVisibility({
+    hideProcessOnEnd,
+    showThinking,
+    showTools,
+    running: view.running,
+    thinkingText: view.thinking,
+    thinkingRedacted: view.thinkingRedacted,
+    toolCount: view.tools.length,
+    expanded,
+  });
+  if (!visibility.hasProcess) return null;
+
+  const process = (
+    <>
+      {visibility.showThinkingBody ? (
         <ThinkingBlock
           text={view.thinking}
           streaming={view.running}
           redacted={view.thinkingRedacted}
         />
       ) : null}
-      <ToolCards tools={view.tools} />
+      {visibility.showToolBody ? <ToolCards tools={view.tools} /> : null}
+    </>
+  );
+
+  return (
+    <div className={className}>
+      {visibility.collapsible ? (
+        <div className="flex min-w-0 max-w-full">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 max-w-full min-w-0 gap-1 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+            aria-expanded={!visibility.collapsed}
+            aria-controls={visibility.collapsed ? undefined : regionId}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            {visibility.collapsed ? (
+              <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="shrink-0">{visibility.toggleLabel}</span>
+            {visibility.summary ? (
+              <span className="min-w-0 truncate">{visibility.summary}</span>
+            ) : null}
+          </Button>
+        </div>
+      ) : null}
+      {visibility.collapsed ? null : visibility.collapsible ? (
+        <div id={regionId} className="flex w-full min-w-0 flex-col gap-1">
+          {process}
+        </div>
+      ) : (
+        process
+      )}
     </div>
   );
 }

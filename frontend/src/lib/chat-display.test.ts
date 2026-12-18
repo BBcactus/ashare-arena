@@ -25,19 +25,21 @@ test("没存过：默认全显示、逐条排队（不能把内容藏没了）",
     showTools: true,
     showThinking: true,
     showTokens: true,
+    hideProcessOnEnd: false,
     queueMode: "one-by-one",
   });
 });
 
-test("正常存过：按存的读（包含 token 开关与排队模式）", () => {
+test("正常存过：按存的读（包含 token 开关、结束后隐藏过程与排队模式）", () => {
   assert.deepEqual(
     parseChatDisplayPrefs(
-      '{"showTools":false,"showThinking":true,"showTokens":false,"queueMode":"merged"}'
+      '{"showTools":false,"showThinking":true,"showTokens":false,"hideProcessOnEnd":true,"queueMode":"merged"}'
     ),
     {
       showTools: false,
       showThinking: true,
       showTokens: false,
+      hideProcessOnEnd: true,
       queueMode: "merged",
     }
   );
@@ -55,26 +57,30 @@ test("缺字段 / 字段类型不对：逐字段回默认（旧版本只存过�
     showTools: false,
     showThinking: true,
     showTokens: true,
+    hideProcessOnEnd: false,
     queueMode: "one-by-one",
   });
   assert.deepEqual(
     parseChatDisplayPrefs(
-      '{"showTools":"no","showThinking":0,"showTokens":"yes","queueMode":"burst"}'
+      '{"showTools":"no","showThinking":0,"showTokens":"yes","hideProcessOnEnd":"yes","queueMode":"burst"}'
     ),
     {
       showTools: true,
       showThinking: true,
       showTokens: true,
+      hideProcessOnEnd: false,
       queueMode: "one-by-one",
     }
   );
-  // 升级前存的数据没有 showTokens/queueMode：token 保留可见（同群聊现状），模式默认逐条
+  // 升级前存的数据没有 showTokens/hideProcessOnEnd/queueMode：token 保留可见（同群聊现状），
+  // 结束后隐藏过程默认关闭（旧行为），模式默认逐条
   assert.deepEqual(
     parseChatDisplayPrefs('{"showTools":false,"showThinking":false}'),
     {
       showTools: false,
       showThinking: false,
       showTokens: true,
+      hideProcessOnEnd: false,
       queueMode: "one-by-one",
     }
   );
@@ -85,6 +91,7 @@ test("序列化后能原样读回来（往返一致）", () => {
     showTools: false,
     showThinking: false,
     showTokens: false,
+    hideProcessOnEnd: true,
     queueMode: "merged" as const,
   };
   assert.deepEqual(parseChatDisplayPrefs(serializeChatDisplayPrefs(prefs)), prefs);

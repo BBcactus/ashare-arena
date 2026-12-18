@@ -20,8 +20,6 @@ import { useChatDisplay } from "@/components/chat/chat-display";
 import {
   BlockCards,
   splitBlocks,
-  ThinkingBlock,
-  ToolCards,
   UnknownEventRows,
   UsageLine,
 } from "@/components/chat/message-blocks";
@@ -506,18 +504,10 @@ function RoomTurnBubble({
           ) : null}
         </div>
 
-        {hasThinking ? (
-          <div className="w-full min-w-0">
-            <ThinkingBlock
-              text={stream.thinking}
-              streaming={running}
-              redacted={stream.thinkingRedacted}
-            />
-          </div>
-        ) : null}
-        <div className="w-full min-w-0">
-          <ToolCards tools={stream.tools} />
-        </div>
+        <TurnLead
+          view={resolveTurnBlocks([], stream)}
+          className="flex w-full min-w-0 flex-col gap-1"
+        />
 
         {hasText ? (
           <div className="mt-0.5 w-full rounded-xl bg-muted/70 px-3 py-2 text-sm leading-relaxed text-foreground">

@@ -22,8 +22,6 @@ import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import {
   BlockCards,
   splitBlocks,
-  ThinkingBlock,
-  ToolCards,
   UnknownEventRows,
   UsageLine,
 } from "@/components/chat/message-blocks";
@@ -284,7 +282,7 @@ export interface StreamingBubbleProps {
 
 /** 正在输出中的 agent 气泡（事件流 delta 拼接，还没有服务端消息 id）。 */
 export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
-  const { showTools } = useChatDisplay();
+  const { showTools, showThinking, hideProcessOnEnd } = useChatDisplay();
   const hasText = stream.text.trim().length > 0;
   const { cards } = splitBlocks(stream.blocks);
   const failed = stream.status === "error";
@@ -294,11 +292,18 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
     stream.thinking.trim().length > 0 || stream.thinkingRedacted;
   // 工具卡被显示开关关掉时按「没有工具」算，否则正文占位会一起消失、留一片空白
   const visibleToolCount = showTools ? stream.tools.length : 0;
+  // 开启「结束后隐藏过程」的结束态：过程已收进折叠按钮，不再用「思考中…」占位顶上去
+  const processCollapsed =
+    hideProcessOnEnd &&
+    !running &&
+    ((showThinking && hasThinking) || visibleToolCount > 0);
   // 正文占位只在「还没有任何东西可看」时出现：工具有卡、未知事件有行，就不再顶一个思考中
   const showBody =
     hasText ||
     failed ||
-    (visibleToolCount === 0 && stream.unknown.length === 0);
+    (!processCollapsed &&
+      visibleToolCount === 0 &&
+      stream.unknown.length === 0);
 
   // 每秒重绘：等待时长 / 静默提醒都得靠时间流逝触发
   const [now, setNow] = useState(() => Date.now());
@@ -342,14 +347,10 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
             </span>
           ) : null}
         </div>
-        {hasThinking ? (
-          <ThinkingBlock
-            text={stream.thinking}
-            streaming={running}
-            redacted={stream.thinkingRedacted}
-          />
-        ) : null}
-        <ToolCards tools={stream.tools} />
+        <TurnLead
+          view={resolveTurnBlocks([], stream)}
+          className="flex w-full min-w-0 flex-col gap-1"
+        />
         {showBody ? (
           <div
             className={cn(
@@ -403,6 +404,7 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
  */
 export function TurnFailureRow({ stream }: { stream: TurnStreamState }) {
   const [open, setOpen] = useState(false);
+  const { hideProcessOnEnd } = useChatDisplay();
   const reason = stream.error?.trim() || "执行失败";
   const label = stream.cancelled
     ? "已中断"
@@ -429,6 +431,20 @@ export function TurnFailureRow({ stream }: { stream: TurnStreamState }) {
             <span className="truncate">{label}</span>
           </Button>
         </div>
+        {hideProcessOnEnd ? (
+          <TurnLead
+            view={resolveTurnBlocks([], stream)}
+            className="flex w-full min-w-0 flex-col gap-1"
+          />
+        ) : null}
+        {hideProcessOnEnd && !open ? (
+          <p
+            className="max-w-[75%] truncate text-xs text-muted-foreground"
+            title={reason}
+          >
+            {reason}
+          </p>
+        ) : null}
         {open ? (
           <p className="max-w-[75%] whitespace-pre-wrap break-words text-xs text-muted-foreground">
             {reason}
