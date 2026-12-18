@@ -12,6 +12,12 @@ from sqlalchemy import column, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
+from app.agent.application.acp_sessions import (
+    ACP_REUSE_CLIS,
+    encode_rotate_intent,
+    resolve_rotate_intent,
+    rotate_intent_key,
+)
 from app.agent.application.chat import ListMessages
 from app.agent.application.disciplines import PrepareSceneContext
 from app.agent.application.memory_search import SearchMemoryFiles
@@ -80,7 +86,6 @@ from app.shared.kernel.result import jsonable
 from app.shared.kernel.time import now_cn
 
 logger = logging.getLogger(__name__)
-
 
 
 async def locked_prompt_run(
@@ -177,9 +182,7 @@ async def _handoff_messages(
         ):
             # 不是当前 owner 的房、或本 agent 已不在房内：不复制任何房间消息（404 口径）
             return [], scope, "（当前已不可见该房间会话，旧消息未复制）"
-        rows = await repo.list_messages(
-            room_id=int(room.room_id), limit=min(handoff_limit + 1, 51)
-        )
+        rows = await repo.list_messages(room_id=int(room.room_id), limit=min(handoff_limit + 1, 51))
         messages = [
             {
                 "id": row.id,
@@ -235,6 +238,7 @@ async def issue_prompt(
     session_policy: dict | None = None,
     previous_session: dict | None = None,
     workdir: str = "",
+    rotate_protocol: int = 1,
 ) -> dict:
     from app.agent.api.mcp_server import registered_tools
 
@@ -295,11 +299,31 @@ async def issue_prompt(
     event_payload = event_payload if isinstance(event_payload, dict) else {}
     room = room_context_from_payload(event_payload)
     line = line_key(room.room_id) if room is not None else ""
+    # 轮换意图独立键（item 534）：协议 2 的 listener 才能读；协议 1（老 listener）
+    # 只看记录里的 `ra/rr` 兼容镜像，快照结构与判定保持原样。
+    server_rotate_protocol = 2 if rotate_protocol >= 2 else 1
+    rotate_intent: dict[str, Any] | None = None
+    if server_rotate_protocol >= 2:
+        engine = getattr(agent, "engine", None)
+        cli_name = getattr(engine, "value", engine) if engine is not None else None
+        if cli_name in ACP_REUSE_CLIS:
+            intent_key = rotate_intent_key(str(cli_name), line)
+            intent_repo = SqlConversationRepository(session)
+            intent_raw = await intent_repo.get_cli_session(agent_id=agent.id, cli=intent_key)
+            rotate_intent = resolve_rotate_intent(intent_raw, record)
+            if rotate_intent["source"] == "intent" and rotate_intent["applied"]:
+                # 请求已经执行（新记录带 `rq` 记忆）：惰性退役遗留的待处理意图，
+                # 避免消费回执丢失后下一轮再切一次。
+                memory = encode_rotate_intent(request_id=rotate_intent["rotate_request_id"])
+                await intent_repo.compare_and_set_cli_session(
+                    agent_id=agent.id,
+                    cli=intent_key,
+                    expected=intent_raw if isinstance(intent_raw, str) else "",
+                    session_id=memory,
+                )
     # 上一会话摘要：ACP 用候选记录；CLI 没有记录对象，由 listener 传 previous_session。
     previous: dict[str, Any] = {
-        key_: value
-        for key_, value in (previous_session or {}).items()
-        if value is not None
+        key_: value for key_, value in (previous_session or {}).items() if value is not None
     }
     if record is not None:
         previous.setdefault("session_id", record.session_id)
@@ -336,6 +360,21 @@ async def issue_prompt(
             rebuild_key=str(previous.get("rebuild_key") or candidate_key),
             owner_scope=str(previous.get("owner_scope") or ""),
         )
+    rotate_pending_at = 0.0
+    rotate_pending_id = ""
+    if record is not None and rotate_intent is not None:
+        if rotate_intent["pending"]:
+            rotate_pending_at = rotate_intent["rotate_requested_at"]
+            rotate_pending_id = rotate_intent["rotate_request_id"]
+        if rotate_intent["source"] == "intent" and decision_record is record:
+            # 独立意图键是权威状态：覆盖候选记录里可能残留的旧 `ra/rr/rq` 镜像，
+            # 让复用闸按意图判定；已消费/已应用时按无待处理请求处理。
+            decision_record = replace(
+                record,
+                rotate_requested_at=rotate_pending_at,
+                rotate_reason=rotate_intent["rotate_reason"] if rotate_pending_at > 0 else "",
+                rotate_request_id=rotate_intent["rotate_request_id"] or record.rotate_request_id,
+            )
     # 换会话标记：`/new` 会清空记录，listener 恢复失败/策略重建则在换完后才上报；
     # 两条路都要让「切换后的下一轮」登记一次摘要。标记由服务端落库、这里只消费一次，
     # 且必须匹配当前会话线（默认线标记不能被群聊轮吃掉）。普通续用没有标记，不会反复登记。
@@ -633,6 +672,16 @@ async def issue_prompt(
             last_notes_hash=last_notes_hash if candidate_key == key else "",
         )
     )
+    decision_payload: dict[str, Any] = {
+        "reason": decision_reason,
+        "rotate_reason": rotate_reason,
+        "reuse_hit": reuse_possible,
+    }
+    if server_rotate_protocol >= 2:
+        # 独立意图键里的待处理请求（含记录里放不下镜像的临近 200 字符场景）：listener
+        # 用 requested_at/request_id 执行轮换和消费，不依赖记录剩余空间。
+        decision_payload["rotate_requested_at"] = round(rotate_pending_at, 3)
+        decision_payload["rotate_request_id"] = rotate_pending_id
     snapshot = {
         "snapshot_id": str(uuid4()),
         "run_id": run.id,
@@ -644,14 +693,12 @@ async def issue_prompt(
         "allow_web": ctx.allow_web,
         "session_policy": session_policy or {},
         "owner_user_id": str(agent.owner_user_id) if agent.owner_user_id else "",
-        "session_decision": {
-            "reason": decision_reason,
-            "rotate_reason": rotate_reason,
-            "reuse_hit": reuse_possible,
-        },
+        "session_decision": decision_payload,
         "config_version": config_fingerprint(ctx),
         "system": full.static,
     }
+    if server_rotate_protocol >= 2:
+        snapshot["rotate_protocol"] = 2
     for variant, parts in (("full", full), ("resume", resume)):
         snapshot[variant] = {
             "inline": parts.full,
@@ -732,16 +779,12 @@ async def _recall_section(
                     message_id=int(number),
                 )
                 if room_id is not None
-                else await repo.find_private_message(
-                    agent_id=agent_id, message_id=int(number)
-                )
+                else await repo.find_private_message(agent_id=agent_id, message_id=int(number))
             )
             if hit is not None and hit.seq != exclude_seq:
                 collected.setdefault(hit.seq, hit)
     for term in terms[:4]:
-        rows = await repo.search_messages(
-            agent_id=agent_id, query=term, line=line, limit=4
-        )
+        rows = await repo.search_messages(agent_id=agent_id, query=term, line=line, limit=4)
         for row in rows:
             if row.seq != exclude_seq:
                 collected.setdefault(row.seq, row)
@@ -750,9 +793,9 @@ async def _recall_section(
         for row in await repo.recent_messages(agent_id=agent_id, line=line, limit=6):
             if row.seq != exclude_seq:
                 collected.setdefault(row.seq, row)
-    ordered = sorted(
-        collected.values(), key=lambda row: (row.created_at, row.seq), reverse=True
-    )[:8]
+    ordered = sorted(collected.values(), key=lambda row: (row.created_at, row.seq), reverse=True)[
+        :8
+    ]
     memory_hits: list[tuple[str, str]] = []
     if terms:
         result = await SearchMemoryFiles(
@@ -760,9 +803,7 @@ async def _recall_section(
             digests=repo,
             owner_user_id=owner_user_id,
         ).execute(agent_id, q=terms[0], limit=3)
-        memory_hits = [
-            (item["path"], item["snippet"]) for item in result.get("items", [])
-        ]
+        memory_hits = [(item["path"], item["snippet"]) for item in result.get("items", [])]
     return render_recall_block(
         messages=[
             RecallMessage(

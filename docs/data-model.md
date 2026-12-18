@@ -1876,7 +1876,7 @@ id             bigint PK
 agent_id       uuid UNIQUE
 title          text
 last_sequence  bigint  -- 事件序号水位，UPDATE ... RETURNING 原子分配
-cli_sessions   jsonb   -- {cli_name: session_id}，listener 下一轮 --resume 续用；
+cli_sessions   jsonb   -- {cli_name: session_id}，listener 下一轮 --resume 续用；ACP 会话记录 acp:<cli>[:room:<id>]（≤200 字符）、历史 acp:<cli>:history、轮换意图短键 rt:<cli>[:room:<id>]（item 534）；
                        -- ACP 记录键 acp:<cli>，历史键 acp:<cli>:history（最近 10 条，最新在前）
 acp_reuse_enabled boolean NOT NULL DEFAULT true  -- 会话复用开关（item 202，服务端配置；ARENA_ACP_REUSE 是本机覆盖）
 session_policy  jsonb NOT NULL DEFAULT '{}'  -- {mode, idle_minutes, rotate_tokens, handoff_turns}；模式 continuous/daily/idle（#362）

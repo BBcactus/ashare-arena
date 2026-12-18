@@ -780,6 +780,9 @@ class PromptInputs(BaseModel):
     #: 上一会话摘要（CLI 没有 ACP 记录对象时由 listener 给：session_id/turns/total_tokens/
     #: stop_reason/ended_at/rebuild_key/owner_scope）。服务端据此生成交接卡与判定跨日刷新。
     previous_session: dict = Field(default_factory=dict)
+    #: 轮换意图协议版本：1=旧 listener 只读记录 `ra/rr`；2=读独立 `rt:` 短键，快照
+    #: 额外带 `rotate_requested_at/rotate_request_id`（item 534，记录临近 200 字符也可轮换）。
+    rotate_protocol: int = Field(1, ge=1, le=10)
 
 
 @router.post("/agent/runs/{run_id}/prompt")
@@ -2173,7 +2176,7 @@ async def consume_session_rotate(
             line=body.line,
         )
         await session.commit()
-    return ok(fact=fact, evidence="agent_conversation.cli_sessions.ra/rr/rq")
+    return ok(fact=fact, evidence="agent_conversation.cli_sessions.rt/ra/rr/rq")
 
 
 async def _session_line_from_request(session, request: Request, identity: AgentIdentity) -> str:
@@ -2206,8 +2209,9 @@ async def request_session_rotate(
 ):
     """agent 请求在**下一个轮次边界**换新 ACP 会话（MCP `session_rotate` 的落点）。
 
-    只写**当前会话线**记录里的 `ra`/`rr`/`rq`：不清理会话、不投事件、不打断当前轮；
-    真正执行在 listener 每轮 `active.run()` 之前的复用闸。组内轮次按 `X-Arena-Session`
+    轮换意图写当前会话线的独立短键 `rt:<cli>` / `rt:<cli>:room:<id>`（记录可放时
+    兼容镜像 `ra`/`rr`/`rq`）：不清理会话、不投事件、不打断当前轮；真正执行在
+    listener 每轮 `active.run()` 之前的复用闸。组内轮次按 `X-Arena-Session`
     定位 `acp:<cli>:room:<id>`，不会误轮换私聊会话；非 ACP 传输返回 `applied=false` + 原因。
     """
     agent_id = identity.agent.id
@@ -2239,7 +2243,7 @@ async def request_session_rotate(
             ),
         )
         await session.commit()
-    return ok(fact=fact, evidence="agent_conversation.cli_sessions.ra/rr")
+    return ok(fact=fact, evidence="agent_conversation.cli_sessions.rt/ra/rr")
 
 
 @router.post("/chat/commands")

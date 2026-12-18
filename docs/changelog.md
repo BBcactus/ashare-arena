@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：轮换意图独立短键——接近 200 字符 ACP 记录可登记 session_rotate（item 534，listener 2.1.2）
+
+- **范围**：`backend/app/agent/application/acp_sessions.py`、`backend/app/agent/application/prompt_snapshot.py`、`backend/app/agent/api/routes.py`、`backend/app/agent/listener/{daemon.py,__init__.py}`；测试 `test_acp_session_rotation.py` / `test_acp_sessions.py` / `test_session_rotate_route.py`；文档 `docs/agent-listener.md` / `docs/api-reference.md` / `docs/mcp-tools.md` / `docs/data-model.md` 与本条。无表结构变更、无迁移；不改真实数据。
+- **根因**：`CLI_SESSION_CHARS=200` 是 `/cli-session` 值上限；`RequestSessionRotate` 原先把 `ra`/`rr`/`rq` 塞回同一条 ACP 记录，196–198 字符合法记录加上字段后仍超 200，先删 `rr`、再缩短 `rq` 仍放不下，只能返回 `applied=false`「会话记录过长，无法写入轮换标记」。截断记录会改写 opaque session id 或丢 workdir 等复用现场，不可取。
+- **修复**：把轮换待处理状态与会话记录分离为 `agent_conversation.cli_sessions` 的独立短键 `rt:<cli>` / `rt:<cli>:room:<id>`（紧凑 JSON `ra/rr/rq`；消费后只留 `rq` 作最近已应用幂等记忆）。`RequestSessionRotate` 用 CAS 写意图键，记录放得下才兼容镜像 `ra/rr/rq` 给仍读旧字段的 listener，放不下绝不动记录；匿名请求也生成内部 `request_id`，同号重复投递返回 `duplicate=true` 不复活。`ConsumeSessionRotate` 优先 CAS 清意图键的待处理字段、保留 `rq`，再清理兼容镜像；无独立键的旧请求仍按记录路径消费并写入 `rq` 记忆。`GetAcpReuse` 按意图键与记录合成后的有效状态返回；`/new` 清默认线 `rt:<cli>`，`/resume` 清默认线待处理意图并保留 `rq` 记忆；room 线与 DM 的 `rt:` 键互不影响。
+- **Listener 协议 2 与旧兼容**：listener 2.1.2 在 prompt 快照请求带 `rotate_protocol=2`，服务端对该协议读取当前线 `rt:` 意图并覆盖记录镜像，快照 `session_decision` 附 `rotate_requested_at` / `rotate_request_id`，顶层回 `rotate_protocol=2`；listener 在下一轮边界只切一次并按快照元数据消费（匿名请求也消费），新记录写 `rq`，消费回执丢失时下一轮快照识别「已应用」并惰性退役意图，不重复轮换。旧 listener（协议 1）快照形状与记录兼容镜像保持原样；`rotate_protocol` 默认 1，老服务端忽略未知字段，新 listener 对老服务端也回退协议 1。
+- **验证**：回归覆盖 196/197/198 字符记录登记成功且记录逐字节不变、consume 后 `rq` 记忆与重复投递不复活、room/DM 隔离、`/new` 与 `/resume` 清理、Consume 失败/丢回执惰性退役、protocol2 listener 两轮只切一次并复用新会话、真实路由按 `X-Arena-Session` 写 room 意图不碰 DM；`tests/test_acp_sessions.py tests/test_acp_session_rotation.py tests/test_session_rotate_route.py tests/test_acp_session_reuse.py tests/test_session_policy_runtime.py tests/test_listener.py` 239 passed；listener 版本门禁 2.1.1 → 2.1.2 通过；`scripts/check_docs.py` 0 error / 0 warning；`scripts.check_changelog_monotonic` 通过。
+
 ### ✅ 已落地：跨会话控制台修复——session_rotate 会话线解析 + chat 指令信封消费（2026-12-18）
 
 - **范围**：`backend/app/agent/api/routes.py`、`backend/app/agent/listener/{runner,transport}.py`、`backend/app/agent/listener/acp/transport.py`、`backend/app/agent/listener/__init__.py`、前端 `lib/{chat-commands,agent-queries}.ts` / `components/chat/{dm-view,acp-session-picker,acp-session-list}.tsx`；测试 6 个文件（新增 `test_session_rotate_route.py`、`acp-session-list-render.test.ts`）；文档 `agent-listener.md` / `api-reference.md` 与本条。无表结构变更、无迁移。

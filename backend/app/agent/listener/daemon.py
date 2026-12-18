@@ -7,6 +7,7 @@
 - **收尾**：进程退出码 + 是否超时 → `wake.done(outcome)`；没回调时服务端按心跳活性
   收尸（90 秒无心跳，6 小时硬上限，见 `shared/events/application/wake.py` 的 `ReapTimeouts`）。
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -168,11 +169,7 @@ def turn_batch_of(item: Mapping[str, Any]) -> str:
     回执顶层带 `turn-run-{run_id}`（见 `shared/events/domain/turn_batch.py`）。
     老服务端没有顶层字段 → 空串，listener 照旧走「直接写 chat_message」的老路径。
     """
-    return str(
-        (item.get("event_payload") or {}).get("batch_id")
-        or item.get("batch_id")
-        or ""
-    )
+    return str((item.get("event_payload") or {}).get("batch_id") or item.get("batch_id") or "")
 
 
 def wake_outcome_of_result(payload: Mapping[str, Any]) -> str:
@@ -349,9 +346,7 @@ class ListenerConfig:
     @property
     def preset(self) -> CliPreset:
         if self.cli not in PRESETS:
-            raise ValueError(
-                f"未知 CLI {self.cli!r}，可选：{', '.join(sorted(PRESETS))}"
-            )
+            raise ValueError(f"未知 CLI {self.cli!r}，可选：{', '.join(sorted(PRESETS))}")
         return PRESETS[self.cli]
 
     @property
@@ -505,7 +500,9 @@ async def archive_rotated_session(
             upsert_history(history, record_raw, batch_id=batch_id, limit=HISTORY_LIMIT),
         )
     except Exception:
-        logger.warning("轮换归档失败（cli=%s line=%s），继续新开会话", cli, line or "默认", exc_info=True)
+        logger.warning(
+            "轮换归档失败（cli=%s line=%s），继续新开会话", cli, line or "默认", exc_info=True
+        )
     if clear:
         await client.set_cli_session(session_reuse.session_key(cli, line), "")
 
@@ -723,9 +720,7 @@ class Listener:
                 if self.config.use_sse
                 else None
             )
-            heartbeat_task = asyncio.create_task(
-                self._heartbeat_loop(), name="listener-heartbeat"
-            )
+            heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="listener-heartbeat")
             # 离线事件补发：和心跳并列的后台协程（服务端恢复后几秒内把积压的 turn 事件补上）
             outbox_task = asyncio.create_task(
                 OutboxFlusher(self.outbox, self.client).run(self._stop), name="listener-outbox"
@@ -809,8 +804,8 @@ class Listener:
                 f"apikey 所属 agent {resolved} 与 --agent-id {self.config.agent_id} 不一致"
             )
         self.config.agent_id = resolved
-        self.config.agent_name = (
-            self.config.agent_name or str(me.get("name") or f"agent-{self.config.agent_id}")
+        self.config.agent_name = self.config.agent_name or str(
+            me.get("name") or f"agent-{self.config.agent_id}"
         )
 
     # -- 主循环 ---------------------------------------------------------
@@ -936,9 +931,7 @@ class Listener:
             if self.config.once:
                 return  # 单次模式：跑一遍就退（自测/手跑），没活也退
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    self._wake_signal.wait(), timeout=self.config.poll_interval
-                )
+                await asyncio.wait_for(self._wake_signal.wait(), timeout=self.config.poll_interval)
             self._wake_signal.clear()
 
     async def _drain(self) -> int:
@@ -955,9 +948,7 @@ class Listener:
             if self._stop.is_set():
                 break
             try:
-                items = await self.client.claim(
-                    agent_id=self.config.agent_id or None, limit=1
-                )
+                items = await self.client.claim(agent_id=self.config.agent_id or None, limit=1)
             except httpx.HTTPStatusError as exc:
                 # 401/403 = 凭据被吊销（agent 被解绑或删除）：本机执行端应当下线，
                 # 而不是无限重试一个已经不存在的身份（docs/agent-lifecycle.md §6）。
@@ -1058,7 +1049,9 @@ class Listener:
         if result.deleted:
             logger.info("记忆快照删除 agent=%s files=%s", agent_id, result.deleted)
         if result.conflicts:
-            logger.warning("记忆冲突 agent=%s files=%s（本地保留 + 服务端副本）", agent_id, result.conflicts)
+            logger.warning(
+                "记忆冲突 agent=%s files=%s（本地保留 + 服务端副本）", agent_id, result.conflicts
+            )
         if result.error:
             logger.warning("记忆上传降级：%s", result.error)
 
@@ -1101,9 +1094,7 @@ class Listener:
 
     # -- 一次唤醒 -------------------------------------------------------
 
-    def _event_delta(
-        self, recent: list[dict[str, Any]] | None
-    ) -> EventDelta | None:
+    def _event_delta(self, recent: list[dict[str, Any]] | None) -> EventDelta | None:
         """把「最近事件窗口」折成增量事实，并推进游标（S4）。
 
         游标是上一次唤醒看到的**最大事件 id**：窗口条数不是增量——没有游标时
@@ -1127,9 +1118,7 @@ class Listener:
             since_last_wake=cursor is not None,
         )
 
-    async def _context(
-        self, item: dict[str, Any]
-    ) -> tuple[WakeContext, EventDelta | None, str]:
+    async def _context(self, item: dict[str, Any]) -> tuple[WakeContext, EventDelta | None, str]:
         """本轮唤醒的输入事实 + 会话重建键。
 
         三路服务端数据分工（item 273 S1）：
@@ -1341,9 +1330,7 @@ class Listener:
             try:
                 await self.client.report_prompt(payload)
             except Exception as exc:  # noqa: BLE001 - 审计旁路，任何异常都不许中断本轮
-                logger.warning(
-                    "prompt 上报失败 run=%s variant=%s err=%s", run_id, variant, exc
-                )
+                logger.warning("prompt 上报失败 run=%s variant=%s err=%s", run_id, variant, exc)
 
     async def _finalize_stopped_turn(
         self,
@@ -1436,7 +1423,9 @@ class Listener:
                 await self.client.set_cli_session(self.config.cli, "")
             elif event_type == "agent.deleted":
                 await self._retire(reason)
-            await self.client.done(session_id=session_id, outcome="skipped", summary=reason, **expected_run)
+            await self.client.done(
+                session_id=session_id, outcome="skipped", summary=reason, **expected_run
+            )
             logger.info("生命周期事件 %s：%s", event_type, reason)
             return None
 
@@ -1448,12 +1437,15 @@ class Listener:
         # 规则唤醒 = turn-run-{run_id}）；载荷优先，保证人工语义不变。
         batch_id = turn_batch_of(item)
         if batch_id and (await self.client.turn_state(batch_id))["finished"]:
-            logger.info(
-                "batch %s 已有终态事件，重投跳过：session=%s", batch_id, session_id
-            )
+            logger.info("batch %s 已有终态事件，重投跳过：session=%s", batch_id, session_id)
             try:
-                await self.client.done(session_id=session_id, outcome="blocked", summary="本轮已有终态，重投跳过",
-                                       **expected_run, **({"run_id": run_id} if item.get("event_receipts") else {}))
+                await self.client.done(
+                    session_id=session_id,
+                    outcome="blocked",
+                    summary="本轮已有终态，重投跳过",
+                    **expected_run,
+                    **({"run_id": run_id} if item.get("event_receipts") else {}),
+                )
             except Exception:
                 logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
             return None
@@ -1475,7 +1467,11 @@ class Listener:
                         "合并 batch %s 已有终态事件，跳过：session=%s", batch_id, session_id
                     )
                     try:
-                        await self.client.done(session_id=session_id, outcome="blocked", summary="本轮已有终态，重投跳过")
+                        await self.client.done(
+                            session_id=session_id,
+                            outcome="blocked",
+                            summary="本轮已有终态，重投跳过",
+                        )
                     except Exception:
                         logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
                     return None
@@ -1568,14 +1564,10 @@ class Listener:
         # 会话策略跟 agent 走（服务端 `agent_conversation.session_policy`），不是环境总开关。
         # 取不到时按默认 `continuous`：只是少一次「该不该重建」的判断，不能因此拒绝唤醒。
         policy_fact = (
-            await self.client.session_policy()
-            if hasattr(self.client, "session_policy")
-            else {}
+            await self.client.session_policy() if hasattr(self.client, "session_policy") else {}
         )
         policy_effective = (
-            policy_fact.get("effective")
-            if isinstance(policy_fact.get("effective"), dict)
-            else {}
+            policy_fact.get("effective") if isinstance(policy_fact.get("effective"), dict) else {}
         )
         session_policy = parse_policy(
             policy_fact.get("policy") if isinstance(policy_fact.get("policy"), dict) else {},
@@ -1617,9 +1609,7 @@ class Listener:
         cli_meta: tuple[float, int, str] | None = None
         stored_key = ""
         if resume_id:
-            cli_meta = decode_cli_meta(
-                await self.client.cli_session(cli_meta_key(cli, line))
-            )
+            cli_meta = decode_cli_meta(await self.client.cli_session(cli_meta_key(cli, line)))
             stored_key = await self.client.cli_session(cli_rebuild_key(cli, line))
         previous_session: dict[str, Any] = {}
         if resume_id:
@@ -1635,9 +1625,7 @@ class Listener:
         candidate_raw = ""
         candidate: SessionRecord | None = None
         if active.profile.is_acp and preset.resume:
-            candidate_raw = await self.client.cli_session(
-                session_reuse.session_key(cli, line)
-            )
+            candidate_raw = await self.client.cli_session(session_reuse.session_key(cli, line))
             candidate = decode_record(candidate_raw)
         if server_prompt:
             notices = []
@@ -1651,40 +1639,63 @@ class Listener:
                         if pushed.error:
                             notices.append("本地修改尚未同步至平台。")
                         notices.extend(f"{p} 超过大小限制，尚未同步。" for p in pushed.oversized)
-                    notices.extend(f"{p} 有同步冲突，请检查 .server.md 副本。" for p in pending_conflicts(agent_dir))
-                snapshot = await self.client.issued_prompt(run_id, {
-                    "owner_notes": owner_notes,
-                    "candidate_key": candidate.rebuild_key if candidate else stored_key,
-                    "last_notes_hash": candidate.notes_hash if candidate else "",
-                    "rotation_reason": "",
-                    "candidate_record": candidate_raw,
-                    "previous_session": previous_session,
-                    "workdir": workdir,
-                    "handoff_limit": session_policy.handoff_turns,
-                    "session_policy": policy_summary(session_policy),
-                    "event_cursor": self._last_event_id,
-                    "memory_enabled": memory_sync_enabled(),
-                    "memory_notices": notices[:32],
-                })
+                    notices.extend(
+                        f"{p} 有同步冲突，请检查 .server.md 副本。"
+                        for p in pending_conflicts(agent_dir)
+                    )
+                snapshot = await self.client.issued_prompt(
+                    run_id,
+                    {
+                        "owner_notes": owner_notes,
+                        "candidate_key": candidate.rebuild_key if candidate else stored_key,
+                        "last_notes_hash": candidate.notes_hash if candidate else "",
+                        "rotation_reason": "",
+                        "candidate_record": candidate_raw,
+                        "previous_session": previous_session,
+                        "workdir": workdir,
+                        "handoff_limit": session_policy.handoff_turns,
+                        "session_policy": policy_summary(session_policy),
+                        "event_cursor": self._last_event_id,
+                        "memory_enabled": memory_sync_enabled(),
+                        "memory_notices": notices[:32],
+                        # 独立轮换意图协议：记录临近 200 字符也能经快照拿到请求元数据。
+                        "rotate_protocol": 2,
+                    },
+                )
             except (ArenaError, httpx.HTTPError, OSError, ValueError) as exc:
                 reason = f"无法取得本轮 prompt 快照（{type(exc).__name__}）"
                 logger.warning("%s run=%s", reason, run_id)
                 if batch_id:
-                    writer = TurnWriter(self.client, batch_id=batch_id, run_id=str(run_id), outbox=self.outbox)
+                    writer = TurnWriter(
+                        self.client, batch_id=batch_id, run_id=str(run_id), outbox=self.outbox
+                    )
                     await writer.start()
                     await writer.error(reason)
                 try:
-                    await self.client.done(session_id=session_id, outcome="blocked", summary=reason,
-                        **expected_run, **({"run_id": run_id} if item.get("event_receipts") else {}))
+                    await self.client.done(
+                        session_id=session_id,
+                        outcome="blocked",
+                        summary=reason,
+                        **expected_run,
+                        **({"run_id": run_id} if item.get("event_receipts") else {}),
+                    )
                 except Exception:
                     logger.exception("prompt 失败收尾回调未送达 run=%s", run_id)
                 return None
             self._last_event_id = snapshot["event_cursor"]
             rebuild_key = snapshot["rebuild_key"]
-            ctx = WakeContext(agent_id=agent_id, agent_name=self.config.agent_name, session_id=session_id,
-                origin=str(item["origin"]), access=str(item["access"]), event_payload=item.get("event_payload") or {},
-                event_receipts=bool(item.get("event_receipts")), local_tools_allowed=snapshot["local_tools_allowed"],
-                allow_web=snapshot["allow_web"], owner_user_id=snapshot.get("owner_user_id") or None)
+            ctx = WakeContext(
+                agent_id=agent_id,
+                agent_name=self.config.agent_name,
+                session_id=session_id,
+                origin=str(item["origin"]),
+                access=str(item["access"]),
+                event_payload=item.get("event_payload") or {},
+                event_receipts=bool(item.get("event_receipts")),
+                local_tools_allowed=snapshot["local_tools_allowed"],
+                allow_web=snapshot["allow_web"],
+                owner_user_id=snapshot.get("owner_user_id") or None,
+            )
             event_delta = None
         else:
             ctx, event_delta, rebuild_key = await self._context(item)
@@ -1801,9 +1812,7 @@ class Listener:
                 # `status=pending` 的 tool_call 上 rawInput 是空的，这里在真实链路上常拿不到值；
                 # 主判据是 `on_tool_result` 读 wake_done 返回体的 `fact.outcome`，两条路任一命中即静默。
                 args = payload.get("input")
-                if isinstance(args, Mapping) and (
-                    str(args.get("outcome") or "").strip() == "noop"
-                ):
+                if isinstance(args, Mapping) and (str(args.get("outcome") or "").strip() == "noop"):
                     noop_declared = True
             if writer is not None:
                 await writer.tool_call(payload)
@@ -1840,9 +1849,7 @@ class Listener:
         async def on_usage(usage: TokenUsage) -> None:
             # 心跳进度（item 111 / S3）：只增不减，CLI 偶发重报旧累计量时别把进度打回去
             if run_id is not None:
-                self._active_tokens[run_id] = max(
-                    self._active_tokens.get(run_id, 0), usage.total
-                )
+                self._active_tokens[run_id] = max(self._active_tokens.get(run_id, 0), usage.total)
 
         async def on_transport_event(event: TurnEvent) -> None:
             """传输边界事件 → turn 事件/内存状态。这里只做分派，不含传输判断。"""
@@ -1870,10 +1877,24 @@ class Listener:
 
         # 统一判定：服务端快照给出会话决定时直接采用（保证交接原因 ≡ 实际重建判断）；
         # 本地组装路径用同一个 `session_reuse_decision` 计算。
-        server_decision = (
-            snapshot.get("session_decision") if isinstance(snapshot, dict) else None
-        )
+        server_decision = snapshot.get("session_decision") if isinstance(snapshot, dict) else None
         server_decision = server_decision if isinstance(server_decision, dict) else {}
+        try:
+            server_rotate_protocol = (
+                int(snapshot.get("rotate_protocol") or 1) if isinstance(snapshot, dict) else 1
+            )
+        except (TypeError, ValueError):
+            server_rotate_protocol = 1
+        outstanding_rotate_at = 0.0
+        outstanding_rotate_id = ""
+        if server_rotate_protocol >= 2 and server_decision:
+            try:
+                outstanding_rotate_at = max(
+                    0.0, float(server_decision.get("rotate_requested_at") or 0.0)
+                )
+            except (TypeError, ValueError):
+                outstanding_rotate_at = 0.0
+            outstanding_rotate_id = str(server_decision.get("rotate_request_id") or "")[:16]
         record = candidate if use_acp else None
         acp_record_raw = candidate_raw if use_acp else ""
         if use_acp:
@@ -1907,9 +1928,18 @@ class Listener:
                     if writer is not None:
                         await writer.progress(f"{decision_reason}，已换新会话")
                 if decision_rotate and record is not None:
-                        # 轮次边界：在 `active.run()` 之前归档旧记录；先不盲目清记录，
-                        # 等本轮成功写回新记录/失败收尾时再覆盖或清空，保留并发到达的新请求。
+                    # 轮次边界：在 `active.run()` 之前归档旧记录；先不盲目清记录，
+                    # 等本轮成功写回新记录/失败收尾时再覆盖或清空，保留并发到达的新请求。
                     rotation = record
+                    if server_rotate_protocol >= 2 and outstanding_rotate_at > 0:
+                        # 新协议：请求元数据在快照里（记录镜像可能放不下）；用它构造
+                        # 待消费请求，新会话记录写回不再依赖旧记录的 `ra/rr` 镜像。
+                        rotation = replace(
+                            record,
+                            rotate_requested_at=outstanding_rotate_at,
+                            rotate_reason=decision_rotate,
+                            rotate_request_id=outstanding_rotate_id or record.rotate_request_id,
+                        )
                     rotation_reason = decision_rotate
                     reset_record = record
                     reset_reason = decision_reason or f"会话轮换：{decision_rotate}"
@@ -1936,15 +1966,20 @@ class Listener:
                     acp_reuse_attempted = True
                     acp_session_turns = record.turns
                     acp_total_tokens = record.total_tokens
-                    acp_rotate_requested_at = record.rotate_requested_at
-                    acp_rotate_reason = record.rotate_reason
-                    acp_rotate_request_id = record.rotate_request_id
+                    if server_rotate_protocol >= 2:
+                        # 新协议：待处理请求在独立意图键里，记录里的旧标记不作数；
+                        # 仅保留 rq 幂等记忆随新记录走。
+                        acp_rotate_requested_at = 0.0
+                        acp_rotate_reason = ""
+                        acp_rotate_request_id = record.rotate_request_id
+                    else:
+                        acp_rotate_requested_at = record.rotate_requested_at
+                        acp_rotate_reason = record.rotate_reason
+                        acp_rotate_request_id = record.rotate_request_id
                     last_notes_hash = record.notes_hash
                     prior_ended_at = record.ended_at
                     prior_system_channel = record.system_channel or (
-                        SYSTEM_CHANNEL_ACP_NEW
-                        if record.rebuild_key
-                        else SYSTEM_CHANNEL_INLINE
+                        SYSTEM_CHANNEL_ACP_NEW if record.rebuild_key else SYSTEM_CHANNEL_INLINE
                     )
         else:
             if resume_id:
@@ -2004,9 +2039,7 @@ class Listener:
         previous_scope = ""
         if use_acp:
             previous_for_handoff = reset_record or record
-            previous_scope = str(
-                getattr(previous_for_handoff, "owner_scope", "") or ""
-            )
+            previous_scope = str(getattr(previous_for_handoff, "owner_scope", "") or "")
         elif reset_record is not None or resume_id:
             previous_for_handoff = reset_record or SessionRecord(
                 session_id=resume_id,
@@ -2017,9 +2050,7 @@ class Listener:
                 rebuild_key=stored_key,
                 owner_scope=cli_meta[2] if cli_meta is not None else "",
             )
-            previous_scope = str(
-                getattr(previous_for_handoff, "owner_scope", "") or ""
-            )
+            previous_scope = str(getattr(previous_for_handoff, "owner_scope", "") or "")
         if (
             not server_prompt
             and session_policy.handoff_turns > 0
@@ -2032,9 +2063,7 @@ class Listener:
             except (TypeError, ValueError):
                 trigger_id = 0
             room_for_handoff = room_context_from_payload(ctx.event_payload)
-            room_hint = (
-                int(room_for_handoff.room_id) if room_for_handoff is not None else None
-            )
+            room_hint = int(room_for_handoff.room_id) if room_for_handoff is not None else None
             handoff = await rotation_handoff(
                 self.client,
                 previous_for_handoff,
@@ -2054,9 +2083,7 @@ class Listener:
         # 默认 inline = 没注入过（握手前就失败的轮次也保持这个值）。
         resolved_channel = SYSTEM_CHANNEL_INLINE
         while True:
-            resumed_command = (
-                resume_command(preset, resume_id) if not use_acp else None
-            )
+            resumed_command = resume_command(preset, resume_id) if not use_acp else None
             # S3：codex 的 web_search 由 `-c tools.web_search=` 控制，默认 disabled；
             # 打开也只给 cached（live 会绕过 WebFetch 的 SSRF 检查）。
             base_command = resumed_command or preset.command
@@ -2101,9 +2128,7 @@ class Listener:
                 )
                 resume_prompt = render(resume_sections) if resume_sections else ""
                 # 没有增量（全新会话）时动态段就是全量那份：通道带走的 static 一样
-                resume_split = (
-                    split_sections(resume_sections) if resume_sections else full_split
-                )
+                resume_split = split_sections(resume_sections) if resume_sections else full_split
                 system_text = full_split.static
                 full_dynamic = full_split.dynamic
                 resume_dynamic = resume_split.dynamic
@@ -2123,11 +2148,18 @@ class Listener:
             # 本轮通道的实际值由传输层回调写入这个快照位；每个 attempt 各建一个，
             # 上一次失败 attempt 的通道不会污染这一轮的落库判断。
             channel_state: list[str] = [SYSTEM_CHANNEL_INLINE]
-            delivery = {
-                "snapshot_id": snapshot["snapshot_id"], "variant": "resume" if resume_prompt else "full",
-                "attempt": attempt, "transport": "acp" if use_acp else "cli", "cli": cli,
-                "listener_version": __version__,
-            } if snapshot else None
+            delivery = (
+                {
+                    "snapshot_id": snapshot["snapshot_id"],
+                    "variant": "resume" if resume_prompt else "full",
+                    "attempt": attempt,
+                    "transport": "acp" if use_acp else "cli",
+                    "cli": cli,
+                    "listener_version": __version__,
+                }
+                if snapshot
+                else None
+            )
             on_system_prompt = self._prompt_reporter(
                 channel_state=channel_state,
                 delivery=delivery,
@@ -2346,9 +2378,7 @@ class Listener:
                     result.exit_code,
                     result.stderr.strip()[-200:],
                 )
-                await self.client.set_cli_session(
-                    session_reuse.cli_session_key(cli, line), ""
-                )
+                await self.client.set_cli_session(session_reuse.cli_session_key(cli, line), "")
                 resume_id = ""
                 attempt = 1
                 streamed.clear()
@@ -2419,8 +2449,7 @@ class Listener:
         # 以及本轮用的超时值/来源（排障不用再翻认领回执）
         if result.timed_out and not result.cancelled:
             logger.warning(
-                "CLI 超时（%.0fs，来源=%s）：%s终止，不再续跑（已续 %d/%d 次，"
-                "session=%s acp=%s）",
+                "CLI 超时（%.0fs，来源=%s）：%s终止，不再续跑（已续 %d/%d 次，session=%s acp=%s）",
                 run_timeout,
                 claim_source,
                 "对话轮" if ctx.origin.startswith("human") else "唤醒轮",
@@ -2461,49 +2490,69 @@ class Listener:
         # 不会被一次失败静默吞掉。消费后再读一次旧记录，把本轮运行期间并发到达的
         # 更新请求带到新记录上，避免写回时覆盖掉它（服务端 CAS 已保证消费旧请求
         # 不会清掉新请求，这里负责不把新请求随旧记录一起丢掉）。
-        rotation_done = bool(
-            rotation is not None and result.ok and result.session_id
-        )
+        rotation_done = bool(rotation is not None and result.ok and result.session_id)
         pending_rotate: SessionRecord | None = None
         # 轮换消费成功后服务端记录已经变成 current_raw；写回新会话必须以它为
         # CAS 期望值，否则会把消费结果当成并发冲突，重试也永远不收敛。
         rotation_expected_raw: str | None = None
-        if rotation_done and rotation is not None and rotation.rotate_request_id:
+        # 新协议已兑现请求号：写进新记录 `rq` 作幂等/已应用记忆（即使消费回执丢
+        # 失，下一轮服务端据此识别已执行并惰性退役意图，不会重复换会话）。
+        completed_rotate_id = ""
+        rotation_request_at = 0.0
+        rotation_request_id = ""
+        if rotation_done and rotation is not None:
+            rotation_request_at = rotation.rotate_requested_at
+            rotation_request_id = rotation.rotate_request_id
+            if server_rotate_protocol >= 2 and outstanding_rotate_at > 0:
+                rotation_request_at = outstanding_rotate_at
+                rotation_request_id = outstanding_rotate_id or rotation_request_id
+            if server_rotate_protocol >= 2:
+                completed_rotate_id = rotation_request_id
+        elif (
+            server_rotate_protocol >= 2
+            and outstanding_rotate_at > 0
+            and rotation is None
+            and result.ok
+            and result.session_id
+            and not result.session_reused
+        ):
+            # 本轮因配置/策略强制新开会话（非显式轮换）：待处理轮换请求已被新的
+            # 会话边界兑现，同样消费并记下请求号，避免下一轮重复轮换。
+            rotation_request_at = outstanding_rotate_at
+            rotation_request_id = outstanding_rotate_id
+            completed_rotate_id = rotation_request_id
+        if rotation_request_at > 0 and (server_rotate_protocol >= 2 or rotation_request_id):
             try:
                 consumed = await self.client.consume_session_rotate(
-                    request_id=rotation.rotate_request_id,
-                    requested_at=rotation.rotate_requested_at,
+                    request_id=rotation_request_id,
+                    requested_at=rotation_request_at,
                     line=line,
                 )
             except Exception:
-                # 请求已兑现但回执没送到：把请求带进新记录，下一轮再消费一次（服务端
-                # 幂等，重复消费不会多换一次）；不能因为回执失败把「换过会话」当成没发生。
+                # 请求已兑现但回执没送到：新协议靠新记录 `rq` 记忆让下一轮快照识别
+                # 已应用并惰性退役意图；旧协议把请求带进新记录，下一轮再消费一次。
                 logger.warning(
                     "acp.session rotate_consume_failed request=%s，下一轮重试",
-                    rotation.rotate_request_id,
+                    rotation_request_id,
                     exc_info=True,
                 )
-                pending_rotate = rotation
+                if server_rotate_protocol < 2:
+                    pending_rotate = rotation
             else:
                 logger.info(
                     "acp.session rotate_consume request=%s consumed=%s",
-                    rotation.rotate_request_id,
+                    rotation_request_id,
                     bool(consumed.get("consumed")),
                 )
-                current_raw = await self.client.cli_session(
-                    session_reuse.session_key(cli, line)
-                )
+                current_raw = await self.client.cli_session(session_reuse.session_key(cli, line))
                 rotation_expected_raw = current_raw
                 current = decode_record(current_raw)
                 if (
                     current is not None
                     and current.rotate_requested_at > 0
                     and (
-                        current.rotate_request_id != rotation.rotate_request_id
-                        or abs(
-                            current.rotate_requested_at - rotation.rotate_requested_at
-                        )
-                        > 0.001
+                        current.rotate_request_id != rotation_request_id
+                        or abs(current.rotate_requested_at - rotation_request_at) > 0.001
                     )
                 ):
                     pending_rotate = current
@@ -2528,30 +2577,38 @@ class Listener:
                     turns=(acp_session_turns if result.session_reused else 0) + 1,
                     # 上下文占用 = 最近一轮；累计吞吐 = 每轮 total 相加（含缓存输入）
                     context_tokens=result.token_usage.total,
-                    total_tokens=(
-                        acp_total_tokens if result.session_reused else 0
-                    )
+                    total_tokens=(acp_total_tokens if result.session_reused else 0)
                     + result.token_usage.total,
-                    # 轮换标记跟着会话走；新开会话（load 失败/未复用）不继承
+                    # 轮换标记跟着会话走；新开会话（load 失败/未复用）不继承。新协议
+                    # 的待处理请求在独立意图键，记录里只留已兑现请求号 `rq` 作记忆。
                     rotate_requested_at=(
                         pending_rotate.rotate_requested_at
                         if pending_rotate is not None
                         else (
-                            acp_rotate_requested_at if result.session_reused else 0.0
+                            acp_rotate_requested_at
+                            if server_rotate_protocol < 2 and result.session_reused
+                            else 0.0
                         )
                     ),
                     rotate_reason=(
                         pending_rotate.rotate_reason
                         if pending_rotate is not None
-                        else (acp_rotate_reason if result.session_reused else "")
+                        else (
+                            acp_rotate_reason
+                            if server_rotate_protocol < 2 and result.session_reused
+                            else ""
+                        )
                     ),
                     # 请求号只跟着尚有未消费请求的会话走：本轮已消费的 rq 不带进
                     # 新记录（服务端保留 rq 做幂等回执）；并发到达的新请求要带过去，
-                    # 下一轮由它触发换会话。
+                    # 下一轮由它触发换会话。新协议用已完成请求号作「已应用」记忆。
                     rotate_request_id=(
                         pending_rotate.rotate_request_id
                         if pending_rotate is not None
-                        else (acp_rotate_request_id if result.session_reused else "")
+                        else (
+                            completed_rotate_id
+                            or (acp_rotate_request_id if result.session_reused else "")
+                        )
                     ),
                     # 本轮静态段实际走通的通道：下一轮续用时据此决定是否必须
                     # 重发全量 prompt（inline 会话没把静态段写进 provider 历史）。
@@ -2572,9 +2629,7 @@ class Listener:
                 # 但下一轮根本没换。CAS 失败就重读，把新的待处理请求并进 desired
                 # 再试；连续冲突只记日志，绝不盲写。
                 expected_raw = (
-                    rotation_expected_raw
-                    if rotation_expected_raw is not None
-                    else acp_record_raw
+                    rotation_expected_raw if rotation_expected_raw is not None else acp_record_raw
                 )
                 key = session_reuse.session_key(cli, line)
                 for _attempt in range(4):
@@ -2592,10 +2647,8 @@ class Listener:
                         newer = latest.rotate_requested_at > (
                             desired.rotate_requested_at + 0.001
                         ) or (
-                            abs(latest.rotate_requested_at - desired.rotate_requested_at)
-                            <= 0.001
-                            and latest.rotate_request_id
-                            != desired.rotate_request_id
+                            abs(latest.rotate_requested_at - desired.rotate_requested_at) <= 0.001
+                            and latest.rotate_request_id != desired.rotate_request_id
                         )
                         if newer:
                             desired = replace(
@@ -2614,9 +2667,7 @@ class Listener:
                         result.session_id,
                     )
             else:
-                if rotation is not None and (
-                    not rotation_done or pending_rotate is not None
-                ):
+                if rotation is not None and (not rotation_done or pending_rotate is not None):
                     # 新会话没跑成，或轮换回执/并发请求还没落进新记录：保留旧记录
                     # （含未消费的 `ra/rr`），下一轮重试。这里清空会把「换会话」
                     # 请求和可续用的旧会话一起丢掉。
@@ -2625,9 +2676,7 @@ class Listener:
                         rotation.session_id,
                     )
                 else:
-                    await self.client.set_cli_session(
-                        session_reuse.session_key(cli, line), ""
-                    )
+                    await self.client.set_cli_session(session_reuse.session_key(cli, line), "")
         # 本轮从 ACP 降级到 cli：这一轮的对话不在 adapter 会话里，旧会话不再连续。
         # 但轮换请求还没兑现，旧记录要留着给下一轮 ACP 重试，不能顺手清掉。
         elif (
@@ -2635,9 +2684,7 @@ class Listener:
             and acp_record_raw
             and (rotation is None or (rotation_done and pending_rotate is None))
         ):
-            await self.client.set_cli_session(
-                session_reuse.session_key(cli, line), ""
-            )
+            await self.client.set_cli_session(session_reuse.session_key(cli, line), "")
         # 最近一次换会话原因（用户端 Agent 详情/Admin 上下文页读它）：只在**确实从一条
         # 旧会话换掉**时上报，避免「复用关闭且本来就没有会话」每轮刷一条噪音。
         if reset_reason and (
@@ -2695,9 +2742,7 @@ class Listener:
             "acp_session_reused": bool(acp_session_reused),
             "context_ms": round((spawn_at - claimed_at) * 1000),
             "spawn_to_first_delta_ms": (
-                round(result.first_output_s * 1000)
-                if result.first_output_s is not None
-                else None
+                round(result.first_output_s * 1000) if result.first_output_s is not None else None
             ),
             "run_ms": round(result.duration_s * 1000),
             "total_ms": round((time.monotonic() - claimed_at) * 1000),
@@ -2714,18 +2759,23 @@ class Listener:
                 if unexecuted_reason:
                     # 不传 run_id = 不 finish_attempt：服务端知道这轮没执行
                     batch_fact = await self.client.done(
-                        session_id=session_id, outcome="blocked",
+                        session_id=session_id,
+                        outcome="blocked",
                         summary=f"上游拒绝：{unexecuted_reason}；本轮未执行",
-                        token_used=0, usage=result.token_usage.wire(),
+                        token_used=0,
+                        usage=result.token_usage.wire(),
                         attempt_executed=False,
                     )
                 else:
                     batch_fact = await self.client.done(
-                        session_id=session_id, run_id=receipt_run, outcome="partial",
+                        session_id=session_id,
+                        run_id=receipt_run,
+                        outcome="partial",
                         # 真的跑了却没交回执：把这一轮的收尾原因原样报上去，服务端把它
                         # 落成 failure_reason，别只留一句「缺少逐事件回执」。
                         summary="" if result.ok else result.summary(),
-                        token_used=result.token_usage.total, usage=result.token_usage.wire(),
+                        token_used=result.token_usage.total,
+                        usage=result.token_usage.wire(),
                     )
             except Exception:
                 logger.exception("未取得批次最终回执：%s", session_id)
@@ -2835,17 +2885,14 @@ class Listener:
                 # 前端据此提示「去登录」「重试」而不是笼统一句失败。
                 failed_output = True
                 await writer.error(
-                    parseable_output(result.stderr)[-800:]
-                    or "ACP adapter 失败，见本机日志",
+                    parseable_output(result.stderr)[-800:] or "ACP adapter 失败，见本机日志",
                     code=result.error_code,
                     retryable=result.error_code in ("rate_limit", "timeout", "crash"),
                     exit_code=result.exit_code,
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
-            elif text and result.ok and (
-                not noop_declared or ctx.origin.startswith("human:")
-            ):
+            elif text and result.ok and (not noop_declared or ctx.origin.startswith("human:")):
                 # 只有 CLI 真跑成功才把正文当 agent 回复；非 0 退出的 stdout 可能是
                 # 上游网关的报错（如 403 IP 白名单），物化进气泡会被误认成 agent 说的话
                 turn_extra: dict[str, Any] = {}
@@ -2866,11 +2913,11 @@ class Listener:
                 # 这里再回灌一次只是兜底（同 dedupe_key 幂等；服务端旧版本时也有用）
                 room_id = ctx.event_payload.get("room_id")
                 if room_id:
-                    await self.client.room_reply(
-                        int(room_id), text, batch_id=batch_id or None
-                    )
-            elif result.ok and (noop_declared or wake_done_seen) and not ctx.origin.startswith(
-                "human:"
+                    await self.client.room_reply(int(room_id), text, batch_id=batch_id or None)
+            elif (
+                result.ok
+                and (noop_declared or wake_done_seen)
+                and not ctx.origin.startswith("human:")
             ):
                 # 空转（noop）：agent 自己说了「这轮不说话」。即使它顺手写了正文
                 # （解释为什么不说），也不物化——控制台不该为「没有结论」留一条消息。
@@ -2929,9 +2976,7 @@ class Listener:
                 "复用命中"
                 if acp_session_reused
                 else (
-                    "复用失败，已新开"
-                    if acp_reuse_attempted
-                    else (acp_reuse_reason or "新开会话")
+                    "复用失败，已新开" if acp_reuse_attempted else (acp_reuse_reason or "新开会话")
                 ),
             )
         logger.info(
@@ -2976,9 +3021,7 @@ class Listener:
                 f"已完成的部分已落库，未完成的可续跑（本轮续跑 {resumes_used} 次）：{summary}"
             )
         elif timed_out_partial:
-            summary = (
-                f"跑到 {run_timeout:.0f}s 超时，已停止（断点已存，续跑 {resumes_used} 次）：{summary}"
-            )
+            summary = f"跑到 {run_timeout:.0f}s 超时，已停止（断点已存，续跑 {resumes_used} 次）：{summary}"
         elif stop_requested:
             # 进程停止不是超时也不是失败：回执记 partial，摘要说清是被要求停的
             summary = f"listener 停止，已产出部分按 partial 落库：{summary}"
@@ -3011,8 +3054,12 @@ class Listener:
                 summary = f"上游拒绝：{unexecuted_reason}；本轮未执行"
             try:
                 done_kwargs: dict[str, Any] = {
-                    "session_id": session_id, "outcome": outcome, "summary": summary,
-                    "token_used": usage.total, "usage": usage.wire(), **expected_run,
+                    "session_id": session_id,
+                    "outcome": outcome,
+                    "summary": summary,
+                    "token_used": usage.total,
+                    "usage": usage.wire(),
+                    **expected_run,
                 }
                 if unexecuted_reason:
                     done_kwargs["attempt_executed"] = False
@@ -3020,9 +3067,7 @@ class Listener:
             except Exception:
                 logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
 
-        logger.info(
-            "收尾 %s：outcome=%s 耗时 %.1fs", session_id, outcome, result.duration_s
-        )
+        logger.info("收尾 %s：outcome=%s 耗时 %.1fs", session_id, outcome, result.duration_s)
         return SessionOutcome(
             session_id=session_id,
             outcome=outcome,
