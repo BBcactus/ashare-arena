@@ -12,19 +12,25 @@ import { useChatDisplay } from "@/components/chat/chat-display";
 import { INITIAL_PAGE_SIZE } from "@/lib/chat-history";
 import { InputBar } from "@/components/chat/input-bar";
 import { MAX_CHAT_CHARS } from "@/lib/chat-limits";
-import type { ServerPendingItem } from "@/lib/chat-outbox";
+import {
+  mergeServerQueueDisplay,
+  type ServerPendingItem,
+} from "@/lib/chat-outbox";
 import { readChatCommandResult } from "@/lib/chat-commands";
 import { ErrorState } from "@/components/market/data-state";
 import {
   useAgentChat,
   useAgentMe,
+  useCancelChatQueueItem,
   useCancelTurn,
+  useChatQueue,
   useRecallChatMessage,
+  useRetryChatQueueItem,
   useRunChatCommand,
   useTurnStream,
   useUploadChatAttachment,
 } from "@/lib/agent-queries";
-import { useChatOutbox, shouldPauseOutbox } from "@/hooks/use-chat-outbox";
+import { useChatOutbox } from "@/hooks/use-chat-outbox";
 import { historyDmTurnTargets } from "@/lib/room-turn-targets";
 import { useRoomTurnStreams } from "@/lib/room-turn-stream";
 import type { UploadedAttachment } from "@/lib/room-types";
@@ -86,6 +92,12 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
     for (const message of chat.items) {
       if (message.role === "agent" && message.batch_id) {
         answered.add(message.batch_id);
+        const merged = message.meta?.merged_batch_ids;
+        if (Array.isArray(merged)) {
+          for (const batch of merged) {
+            if (typeof batch === "string" && batch) answered.add(batch);
+          }
+        }
       }
     }
     const activeBatch = chat.activeTurn?.batch_id ?? null;
@@ -118,6 +130,9 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
     chat.activeBatchId !== null &&
     stream.batchId === chat.activeBatchId &&
     (stream.status === "streaming" || stream.status === "cancelling");
+  const serverQueue = useChatQueue(agentId);
+  const retryQueueItem = useRetryChatQueueItem(agentId);
+  const cancelQueueItem = useCancelChatQueueItem(agentId);
   const outbox = useChatOutbox({
     scope: "dm",
     conversationId: agentId,
@@ -127,14 +142,46 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
     maxChars: MAX_CHAT_CHARS,
     serverClientMessageIds,
     serverPending,
-    send: async ({ content, clientMessageId, attachments }) =>
-      chat.sendNow({ content, clientMessageId, attachments }),
+    serverQueued: true,
+    send: async ({ content, clientMessageId, attachments, queueMode: mode }) =>
+      chat.sendNow({
+        content,
+        clientMessageId,
+        attachments,
+        queueMode: mode ?? queueMode,
+      }),
   });
+  const queueRows = useMemo(
+    () => mergeServerQueueDisplay(outbox.queue, serverQueue.data?.items ?? []),
+    [outbox.queue, serverQueue.data?.items]
+  );
+  const retryQueuedItem = (clientMessageId: string) => {
+    const serverItem = (serverQueue.data?.items ?? []).find(
+      (item) =>
+        (item.client_message_id ?? `queue-item-${item.id}`) === clientMessageId &&
+        item.can_retry
+    );
+    if (serverItem) {
+      retryQueueItem.mutate(serverItem.id, {
+        onError: (error) => toast.error((error as Error).message),
+      });
+      return;
+    }
+    outbox.retry(clientMessageId);
+  };
+  const removeQueuedItem = (id: string) => {
+    const match = /^server:queue:(\d+)$/.exec(id);
+    if (match) {
+      cancelQueueItem.mutate(Number(match[1]), {
+        onError: (error) => toast.error((error as Error).message),
+      });
+      return;
+    }
+    outbox.remove(id);
+  };
   const cancelActiveTurn = () => {
-    // 中断只停当前轮，不销毁待发队列；暂停本机 outbox，等用户明确「继续发送」
-    if (shouldPauseOutbox(outbox.items)) outbox.pause();
-    // 只中断「当前 agent 且本轮确实在跑」的 batch：activeBatchId 已按 agent 隔离
-    // （`chat-turns.ts`），这里再确认一轮在跑，避免对已结束/归属不明的 batch 写 cancel
+    // 中断只停当前轮（cancel 事件）并保留已入队消息；本机 outbox 继续把输入写入
+    // 服务端持久队列——不能把「停止当前轮」伪装成 pause/resume 当前模型。
     if (turnRunning && chat.activeBatchId) cancelTurn.mutate(chat.activeBatchId);
   };
   const showCommandError = (message: string, command?: string) => {
@@ -248,14 +295,16 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
       </div>
 
       <ChatQueuePanel
-        items={outbox.queue}
+        items={queueRows}
         paused={outbox.paused}
-        busy={outbox.busy}
+        busy={
+          outbox.busy || cancelQueueItem.isPending || retryQueueItem.isPending
+        }
         activeTurn={turnRunning}
         offline={!online}
         budgetBlocked={outbox.budgetBlocked}
-        onRetry={outbox.retry}
-        onRemove={outbox.remove}
+        onRetry={retryQueuedItem}
+        onRemove={removeQueuedItem}
         onResume={outbox.resume}
       />
 

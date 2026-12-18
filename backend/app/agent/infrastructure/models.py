@@ -243,6 +243,56 @@ class ChatMessage(Base):
     recalled_reason: Mapped[str | None] = mapped_column(TEXT, nullable=True)
 
 
+class ChatQueueItemRow(Base):
+    """持久化对话队列（`docs/plan/chat-queue-interrupt-contract-2026-12-18.md` §2）。
+
+    单聊/群聊共用一张表：``scope`` 区分、``agent_id`` 归属；每一行对应「一条用户消息
+    对一个 agent 的一次投递」。状态机 ``queued → claimed → sent``，失败 ``failed``，
+    用户取消 ``cancelled``；``claimed`` 租约过期由 dispatcher 回收，保证服务重启恢复。
+    唯一键 ``idempotency_key`` 让同 ``client_message_id`` 重试不产生第二条队列项/
+    第二次事件副作用。
+    """
+
+    __tablename__ = "chat_queue_item"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_chat_queue_item_idempotency"),
+        Index("ix_chat_queue_agent_status_id", "agent_id", "status", "id"),
+        Index("ix_chat_queue_scope_room_status_id", "scope", "room_id", "status", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    scope: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'dm'"))
+    room_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    client_message_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    chat_message_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    room_message_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    content: Mapped[str] = mapped_column(TEXT, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    attachments: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    queue_mode: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'one-by-one'"))
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'queued'"))
+    batch_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    dispatch_batch_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    event_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    origin: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'human'"))
+    trace_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    attempts: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    lease_until: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+
+
 class AgentConversation(Base):
     """人机对话的容器：每个 agent 一行，持有 turn 事件的单调序号。"""
 

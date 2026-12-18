@@ -44,16 +44,21 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { toast } from "sonner";
+
 import {
   useAddRoomMembers,
+  useCancelRoomQueueItem,
   useCancelRoomTurn,
   useDissolveRoom,
   useMarkRoomRead,
   useRecallRoomMessage,
   useRemoveRoomMember,
   useRenameRoom,
+  useRetryRoomQueueItem,
   useRoomDetail,
   useRoomMessages,
+  useRoomQueue,
   useSendRoomMessage,
   useSetRoomReplyMode,
   useUploadRoomAttachment,
@@ -67,8 +72,11 @@ import {
 import type { RoomTurnTarget } from "@/lib/room-turn-targets";
 import { useRoomTurnStreams } from "@/lib/room-turn-stream";
 import { MAX_ROOM_CHARS } from "@/lib/chat-limits";
-import type { ServerPendingItem } from "@/lib/chat-outbox";
-import { shouldPauseOutbox, useChatOutbox } from "@/hooks/use-chat-outbox";
+import {
+  mergeServerQueueDisplay,
+  type ServerPendingItem,
+} from "@/lib/chat-outbox";
+import { useChatOutbox } from "@/hooks/use-chat-outbox";
 import type { MyAgent } from "@/lib/user-auth";
 import { engineLabel, searchRoomMessages } from "@/lib/user-auth";
 
@@ -121,6 +129,9 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const removeMember = useRemoveRoomMember(roomId);
   const upload = useUploadRoomAttachment(roomId);
   const cancelTurn = useCancelRoomTurn(roomId);
+  const serverQueue = useRoomQueue(roomId);
+  const retryQueueItem = useRetryRoomQueueItem(roomId);
+  const cancelQueueItem = useCancelRoomQueueItem(roomId);
 
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
@@ -214,7 +225,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     return ids;
   }, [turnStates]);
   const turnRunning = activeBatchIds.length > 0;
-  // 群聊没有 `/chat/pending` 对应用户接口；待发以本机 outbox + 投递后的 turn 流表示。
+  // 群聊也走服务端持久队列：每个 @ 到的 agent 一条队列项（逐条，不合并批次）。
   const serverPending = useMemo<ServerPendingItem[]>(() => [], []);
   const outbox = useChatOutbox({
     scope: "room",
@@ -225,6 +236,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     maxChars: MAX_ROOM_CHARS,
     serverClientMessageIds,
     serverPending,
+    serverQueued: true,
     send: async ({ content, clientMessageId, attachments, replyToId }) => {
       const fact = await send.mutateAsync({
         content,
@@ -235,10 +247,22 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
       return { deduped: fact.deduped, fact };
     },
     onSent: (item, result) => {
-      const fact = (result as { fact?: { woken_agents?: string[]; targets?: string[]; deduped?: boolean } } | undefined)?.fact;
+      const fact = (
+        result as
+          | {
+              fact?: {
+                woken_agents?: string[];
+                targets?: string[];
+                deduped?: boolean;
+                dispatched?: boolean;
+              };
+            }
+          | undefined
+      )?.fact;
       if (!fact) return;
       setWoken(fact.woken_agents ?? []);
-      if (!fact.deduped && fact.targets) {
+      // 仍在服务端队列等当前轮的消息还没有真正发出，不能先造一个假的流式轮次
+      if (!fact.deduped && fact.targets && fact.dispatched !== false) {
         setLiveTurns((prev) =>
           mergeRoomTurnTargets(
             prev,
@@ -249,8 +273,36 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
       window.setTimeout(() => setWoken([]), 8000);
     },
   });
+  const queueRows = useMemo(
+    () => mergeServerQueueDisplay(outbox.queue, serverQueue.data?.items ?? []),
+    [outbox.queue, serverQueue.data?.items]
+  );
+  const retryQueuedItem = (clientMessageId: string) => {
+    const serverItem = (serverQueue.data?.items ?? []).find(
+      (item) =>
+        (item.client_message_id ?? `queue-item-${item.id}`) === clientMessageId &&
+        item.can_retry
+    );
+    if (serverItem) {
+      retryQueueItem.mutate(serverItem.id, {
+        onError: (error) => toast.error((error as Error).message),
+      });
+      return;
+    }
+    outbox.retry(clientMessageId);
+  };
+  const removeQueuedItem = (id: string) => {
+    const match = /^server:queue:(\d+)$/.exec(id);
+    if (match) {
+      cancelQueueItem.mutate(Number(match[1]), {
+        onError: (error) => toast.error((error as Error).message),
+      });
+      return;
+    }
+    outbox.remove(id);
+  };
   const cancelActiveTurn = () => {
-    if (shouldPauseOutbox(outbox.items)) outbox.pause();
+    // 中断只发当前轮的 cancel 事件；排队消息留在服务端队列，不丢也不声称 pause/恢复
     if (activeBatchIds.length === 0 || cancelTurn.isPending) return;
     for (const batchId of activeBatchIds) {
       const agentId = turnAgents.get(batchId);
@@ -449,13 +501,15 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
       />
 
       <ChatQueuePanel
-        items={outbox.queue}
+        items={queueRows}
         paused={outbox.paused}
-        busy={outbox.busy}
+        busy={
+          outbox.busy || cancelQueueItem.isPending || retryQueueItem.isPending
+        }
         activeTurn={turnRunning}
         budgetBlocked={outbox.budgetBlocked}
-        onRetry={outbox.retry}
-        onRemove={outbox.remove}
+        onRetry={retryQueuedItem}
+        onRemove={removeQueuedItem}
         onResume={outbox.resume}
       />
 

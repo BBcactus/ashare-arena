@@ -49,11 +49,56 @@ export interface ServerPendingItem {
   createdAt: number;
 }
 
+export type ServerQueueStatus =
+  | "queued"
+  | "claimed"
+  | "sent"
+  | "failed"
+  | "cancelled";
+
+export interface ServerQueueAttachment {
+  name?: string;
+  kind?: string;
+  size_bytes?: number;
+  mime?: string;
+}
+
+/** `chat_queue_item` 的 `to_payload()`：服务端持久队列项（DM / 群聊）。 */
+export interface ServerQueueItemFact {
+  id: number;
+  agent_id: string;
+  scope: "dm" | "room";
+  room_id: number | null;
+  status: ServerQueueStatus;
+  mode: "one-by-one" | "merged";
+  content: string;
+  client_message_id: string | null;
+  chat_message_id: number | null;
+  room_message_id: number | null;
+  batch_id: string | null;
+  dispatch_batch_id: string | null;
+  event_id: number | null;
+  origin: string;
+  trace_id: string | null;
+  attachments?: ServerQueueAttachment[];
+  error?: { code?: string; message?: string } | null;
+  attempts: number;
+  created_at: string | null;
+  updated_at: string | null;
+  sent_at: string | null;
+  cancelled_at: string | null;
+  claimed_at: string | null;
+  can_cancel: boolean;
+  can_retry: boolean;
+}
+
 export interface QueueDisplayItem {
   id: string;
   clientMessageId: string;
   content: string;
   attachments: UploadedAttachment[];
+  /** 服务端队列项的附件只有名字，没有本机 storage_key；展示计数用。 */
+  attachmentNames?: string[];
   createdAt: number;
   source: "local" | "server";
   status: QueueItemStatus;
@@ -61,6 +106,8 @@ export interface QueueDisplayItem {
   error?: string;
   canRetry: boolean;
   canRemove: boolean;
+  /** 服务端持久队列状态：区分「等待派发」「正在派发」「派发失败」。 */
+  serverState?: "queued" | "claimed" | "failed";
 }
 
 export interface OutboxSnapshot {
@@ -297,6 +344,66 @@ export function buildQueueDisplay(
   }
   rows.sort((a, b) => a.createdAt - b.createdAt);
   return rows;
+}
+
+/**
+ * 服务端持久队列 → 展示行。
+ *
+ * `sent` / `cancelled` 是终态，不出现在待发面板；`queued` 等当前轮/前序项完成，
+ * `claimed` 正在写 `human.directive`（不可取消），`failed` 保留错误并可显式重试。
+ * 服务端不做 pause/steer/resume：这些行只反映排队、取消、重试三种真实动作。
+ */
+export function buildServerQueueDisplay(
+  queue: readonly ServerQueueItemFact[]
+): QueueDisplayItem[] {
+  const rows: QueueDisplayItem[] = [];
+  for (const item of queue) {
+    if (item.status === "sent" || item.status === "cancelled") continue;
+    const failed = item.status === "failed";
+    const claimed = item.status === "claimed";
+    const attachmentNames = (item.attachments ?? []).map(
+      (file) => (typeof file?.name === "string" && file.name) || "附件"
+    );
+    rows.push({
+      id: `server:queue:${item.id}`,
+      clientMessageId: item.client_message_id ?? `queue-item-${item.id}`,
+      content: item.content,
+      attachments: [],
+      ...(attachmentNames.length > 0 ? { attachmentNames } : {}),
+      createdAt: Date.parse(item.created_at ?? "") || item.id,
+      source: "server",
+      status: failed ? "failed" : "waiting",
+      label: failed
+        ? "发送失败"
+        : claimed
+          ? "派发中"
+          : queueStatusLabel("waiting", "server"),
+      ...(failed
+        ? { error: item.error?.message || "发送失败" }
+        : {}),
+      canRetry: failed && item.can_retry,
+      canRemove: item.can_cancel,
+      serverState: failed ? "failed" : claimed ? "claimed" : "queued",
+    });
+  }
+  return rows;
+}
+
+/**
+ * 合并本机 outbox、服务端未答消息和持久队列行：同 client_message_id 以服务端队列为准，
+ * 不让同一消息在面板里出现两次；服务端队列行带上真实的取消/重试能力。
+ */
+export function mergeServerQueueDisplay(
+  base: readonly QueueDisplayItem[],
+  serverQueue: readonly ServerQueueItemFact[]
+): QueueDisplayItem[] {
+  const serverRows = buildServerQueueDisplay(serverQueue);
+  if (serverRows.length === 0) return [...base];
+  const replaced = new Set(serverRows.map((row) => row.clientMessageId));
+  const rows = base.filter(
+    (row) => !replaced.has(row.clientMessageId)
+  );
+  return [...rows, ...serverRows].sort((a, b) => a.createdAt - b.createdAt);
 }
 
 export interface QueueSlice<T> {

@@ -7,6 +7,8 @@ tags: [doc/plan, domain/agent, domain/frontend]
 code_anchor: [backend/app/agent/application/chat.py, backend/app/agent/application/turns.py, backend/app/agent/application/prompt_claim.py, backend/app/agent/listener/daemon.py]
 ---
 
+> 2026-12-18 后续补记：§3 原草案里的 ACP `pause/steer/resume` 真插话优先**没有实现**（当前 ACP 传输仅有 initialize/session.new/load/prompt 与 `session/cancel` 通知，缺少检查点/恢复协议，不能伪造）。本次实际落地的是安全可行子集：`chat_queue_item` 服务端持久队列（严格 FIFO、幂等键、租约/重启恢复、`queued/claimed/sent/failed/cancelled`）、DM `GET /chat/queue` + `POST /chat/queue/{id}/cancel|retry`、群聊 `GET /rooms/{id}/queue` + `POST /rooms/{id}/queue/{id}/cancel|retry`、单聊 `queue_mode="merged"` 预算内服务端合并（保留源 id/分隔、超预算不截断）、wake `done`/3 秒调度推进；前端改为提交缓冲 + 服务端真实状态/取消/重试，停止仍只 `/turns/{batch}/cancel` 且不丢队列。下面 §3 保留为未来 listener 真插话协议的目标草案，不代表当前能力。
+
 # 聊天排队与「插话优先」后端契约（待收盘后实现）
 
 > 本文是在 2026-12-18 交易时段（15:00 前不改任何 `backend/`、`listener`）产出的设计/接口契约。前端已可独立交付的部分见 §1；§2 起是经证据确认需要后端增量的精确范围，尚未写代码、未部署。

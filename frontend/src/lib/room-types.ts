@@ -121,6 +121,11 @@ export interface SendRoomMessageResult {
   targets: AgentId[];
   woken_agents: AgentId[];
   deduped: boolean;
+  /** 入队后的房间队列项（每个 @ 到的 agent 一条，逐条等待当前轮结束） */
+  queue_items?: Array<Record<string, unknown>>;
+  /** 本次发送后是否已派发（false = 仍在服务端队列等待） */
+  dispatched?: boolean;
+  dispatch_reason?: string;
 }
 
 /** DM 会话摘要（`GET /agent/inbox`）：每个 agent 最后一条对话 + 未读。 */

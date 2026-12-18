@@ -193,7 +193,56 @@ export function useSendRoomMessage(roomId: number | null) {
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "queue"] });
       void qc.invalidateQueries({ queryKey: ROOM_KEY });
+    },
+  });
+}
+
+export interface RoomQueueListFact {
+  items: import("./chat-outbox").ServerQueueItemFact[];
+  count: number;
+}
+
+/** 群聊持久队列（仅房主接口；3s 轮询，逐条等当前轮结束，不是暂停/插话）。 */
+export function useRoomQueue(roomId: number | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: [...ROOM_KEY, roomId, "queue"],
+    queryFn: async () => {
+      const data = await apiGet<{ fact: RoomQueueListFact }>(
+        `/rooms/${roomId}/queue?limit=100`
+      );
+      return data.fact;
+    },
+    enabled: Boolean(token) && roomId != null,
+    refetchInterval: 3_000,
+    refetchIntervalInBackground: true,
+  });
+}
+
+/** 取消本房间未派发的队列项（queued/failed）。 */
+export function useCancelRoomQueueItem(roomId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (itemId: number) =>
+      apiPost(`/rooms/${roomId}/queue/${itemId}/cancel`, {}),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "queue"] });
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
+    },
+  });
+}
+
+/** 重试房间 failed 队列项（同一 client_message_id，幂等）。 */
+export function useRetryRoomQueueItem(roomId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (itemId: number) =>
+      apiPost(`/rooms/${roomId}/queue/${itemId}/retry`, {}),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "queue"] });
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
     },
   });
 }

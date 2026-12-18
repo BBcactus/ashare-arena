@@ -69,6 +69,9 @@ from app.agent.infrastructure.models import (
     ChatMessage as ChatRow,
 )
 from app.agent.infrastructure.models import (
+    ChatQueueItemRow,
+)
+from app.agent.infrastructure.models import (
     Desk as DeskRow,
 )
 from app.agent.infrastructure.models import (
@@ -1362,6 +1365,18 @@ class SqlAgentRepository:
             )
             .scalar_subquery()
         )
+        # 服务端队列尚未投递（queued/claimed/failed/cancelled）的消息不能提前进入
+        # pending：否则 listener 的 `_merge_directives` / `freeze_prompt_claim` 会越过
+        # 队列顺序把后续消息直接合并进当前轮。sent 之后才允许被常规 pending 查询看到。
+        queue_held = (
+            select(ChatQueueItemRow.chat_message_id)
+            .where(
+                ChatQueueItemRow.agent_id == agent_id,
+                ChatQueueItemRow.chat_message_id.is_not(None),
+                ChatQueueItemRow.status != "sent",
+            )
+            .scalar_subquery()
+        )
         stmt = (
             select(ChatRow)
             .where(
@@ -1369,6 +1384,7 @@ class SqlAgentRepository:
                 ChatRow.role == ChatRole.USER.value,
                 ChatRow.batch_id.is_not(None),
                 ChatRow.batch_id.not_in(answered),
+                ChatRow.id.not_in(queue_held),
             )
             .order_by(ChatRow.id)
             .limit(limit)

@@ -190,6 +190,21 @@ test("InputBar：非运行空输入发送按钮禁用；非运行有输入可发
   assert.doesNotMatch(filledButton, /\sdisabled=""/);
 });
 
+test("InputBar：附件仍在上传时禁用发送，避免清空正文后把附件留在输入栏", () => {
+  const uploadingFiles = [
+    { storage_key: "k1", name: "成交明细.csv", size_bytes: 12, mime: "text/csv", kind: "file" as const },
+  ];
+  const idle = renderInput({ running: false, value: "看附件", uploading: true, attachments: uploadingFiles });
+  const idleButton = idle.match(/<button[^>]*aria-label="发送"[^>]*>/)?.[0] ?? "";
+  assert.ok(idleButton.length > 0);
+  assert.match(idleButton, /\sdisabled=""/);
+
+  const running = renderInput({ running: true, value: "看附件", uploading: true, attachments: uploadingFiles });
+  const runningButton = running.match(/<button[^>]*aria-label="排队发送"[^>]*>/)?.[0] ?? "";
+  assert.ok(runningButton.length > 0);
+  assert.match(runningButton, /\sdisabled=""/);
+});
+
 test("InputBar：中断请求进行中时停止按钮禁用并显示转圈图标", () => {
   const html = renderInput({ running: true, value: "", cancelling: true });
   const button = html.match(/<button[^>]*aria-label="中断本轮"[^>]*>/)?.[0] ?? "";

@@ -74,6 +74,11 @@ def _by_agent(table: str) -> str:
 
 # 顺序有约束：子表在前（附件→消息、事件→会话、绑定→账户），主体最后。
 _PURGE_SQL: tuple[str, ...] = (
+    # 队列项是运行时状态：先于 chat_message / chat_room 清掉（无 FK，但 room_id 删后成孤儿）
+    (
+        "delete from chat_queue_item where agent_id in (select id from agent where owner_user_id = :uid)"
+        " or room_id in (select id from chat_room where owner_user_id = :uid)"
+    ),
     f"delete from dm_attachment where message_id in ({_MESSAGES})",
     f"delete from chat_message where agent_id in ({_AGENTS})",
     f"delete from chat_room_attachment where message_id in ({_ROOM_MESSAGES})",

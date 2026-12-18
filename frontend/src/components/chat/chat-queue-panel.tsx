@@ -20,6 +20,9 @@ export interface ChatQueuePanelProps {
 }
 
 function attachmentSummary(item: QueueDisplayItem): string {
+  if (item.attachmentNames && item.attachmentNames.length > 0) {
+    return item.attachmentNames.join("、");
+  }
   return item.attachments.map((file) => file.name).join("、");
 }
 
@@ -27,8 +30,9 @@ function attachmentSummary(item: QueueDisplayItem): string {
  * 待发队列面板（DM/群聊共用）。
  *
  * 默认只显示最新 3 条；更多则折叠并给出剩余数，展开最多 10 条、有限高度内滚动。
- * 服务端已排队项（只读）与本机待发项用文案区分：前者等当前轮结束，后者是本机 outbox。
- * 停止/中断当前轮只暂停本机队列，不丢弃任何消息。
+ * 服务端持久队列（queued/claimed/failed）与本机 outbox 项用文案区分：
+ * 服务端排队等当前轮结束（**不是**暂停/插话优先/抢占当前模型轮），本机项是尚未入队的草稿。
+ * 中断只停当前轮并取消其进行中执行，已入队消息保留；移除/重试只作用于单条队列项。
  */
 export function ChatQueuePanel({
   items,
@@ -137,7 +141,10 @@ export function ChatQueuePanel({
         {visible.map((item) => {
           const preview = item.content || `[附件] ${attachmentSummary(item)}`;
           const label =
-            item.source === "server" && offline
+            item.source === "server" &&
+            offline &&
+            item.serverState !== "claimed" &&
+            item.serverState !== "failed"
               ? "离线待发送"
               : item.label;
           return (
@@ -160,23 +167,29 @@ export function ChatQueuePanel({
                   >
                     {label}
                   </span>
-                  {item.attachments.length > 0 ? (
+                  {(item.attachmentNames?.length ?? item.attachments.length) > 0 ? (
                     <span className="inline-flex items-center gap-0.5">
                       <Paperclip className="size-2.5" />
-                      {item.attachments.length}
+                      {item.attachmentNames?.length ?? item.attachments.length}
                     </span>
                   ) : null}
-                  {item.source === "server" ? (
+                  {item.source === "server" && item.serverState !== "failed" ? (
                     <span>
-                      {offline
-                        ? "上线后处理"
-                        : activeTurn
-                          ? "等当前轮完成"
-                          : "等待处理"}
+                      {item.serverState === "claimed"
+                        ? "正在投递指令"
+                        : offline
+                          ? "上线后处理"
+                          : activeTurn
+                            ? "等当前轮完成"
+                            : "等待处理"}
                     </span>
-                  ) : item.status === "waiting" && paused ? (
+                  ) : item.source !== "server" &&
+                    item.status === "waiting" &&
+                    paused ? (
                     <span>已保留</span>
-                  ) : item.status === "waiting" && activeTurn ? (
+                  ) : item.source !== "server" &&
+                    item.status === "waiting" &&
+                    activeTurn ? (
                     <span>等当前轮完成</span>
                   ) : null}
                   {item.error ? (

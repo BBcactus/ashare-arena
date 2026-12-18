@@ -21,6 +21,13 @@ from app.agent.application.attachments import (
 )
 from app.agent.application.chat import checked_origin
 from app.agent.application.content_guard import ensure_plain_text
+from app.agent.domain.chat_queue import (
+    ChatQueueItem,
+    ChatQueueMode,
+    ChatQueueScope,
+    ChatQueueStatus,
+    room_idempotency_key,
+)
 from app.agent.domain.models import (
     DIGEST_WINDOW_CHOICES,
     DIGEST_WINDOW_SECONDS,
@@ -40,7 +47,7 @@ from app.agent.domain.models import (
     RoomSender,
     room_message_recallable,
 )
-from app.agent.domain.ports import RoomRepositoryPort
+from app.agent.domain.ports import ChatQueueRepositoryPort, RoomRepositoryPort
 from app.core.config import settings
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
@@ -796,10 +803,14 @@ class SendRoomMessage:
         repo: RoomRepositoryPort,
         events: PublishEvent,
         store: AttachmentStore | None = None,
+        queue: ChatQueueRepositoryPort | None = None,
     ) -> None:
         self.repo = repo
         self.events = events
         self.store = store or AttachmentStore()
+        # 生产路由注入持久队列：@ 命中的 P0 目标先入队，由 dispatcher 在空闲时逐条/逐目标
+        # 投递；不传 queue 的旧调用方/单测保持直发事件的原行为。
+        self.queue = queue
 
     async def execute(
         self,
@@ -903,6 +914,7 @@ class SendRoomMessage:
             room_id=room_id, limit=ROOM_CONTEXT_MESSAGES
         )
         woken: list[UUID] = []
+        queued_items: list[ChatQueueItem] = []
         if room.reply_mode == REPLY_MODE_DIGEST:
             # digest 模式：@all 不再逐人 P0（那是 8 条 full 会话），显式 @ 的单人仍 P0。
             # 外部通道若已把 @ 解析成具体 agent（`target_agent_ids`），正文里的 `@all`
@@ -915,30 +927,70 @@ class SendRoomMessage:
         else:
             p0_targets = list(targets)
         for agent_id in p0_targets:
+            payload = {
+                "target_agent_id": agent_id,
+                "room_id": room_id,
+                "room_name": room.name,
+                "members": [names[a] for a in room.agent_ids],
+                "message_id": message.id,
+                "content": text,
+                # 群聊上下文：谁说的、说了什么；`you=true` 标记自己的发言
+                "room_context": [
+                    _context_line(item, names, self_id=agent_id) for item in recent
+                ],
+                "batch_id": (
+                    room_batch_id(room_id, agent_id, client_message_id)
+                    if client_message_id
+                    else None
+                ),
+                "client_message_id": client_message_id,
+                **extra,
+            }
+            if self.queue is not None:
+                item, _ = await self.queue.ensure_item(
+                    ChatQueueItem(
+                        id=None,
+                        agent_id=agent_id,
+                        scope=ChatQueueScope.ROOM.value,
+                        room_id=room_id,
+                        idempotency_key=room_idempotency_key(
+                            room_id, agent_id, client_message_id, message.id
+                        ),
+                        client_message_id=client_message_id,
+                        chat_message_id=None,
+                        room_message_id=message.id,
+                        content=text,
+                        payload={
+                            "room_id": room_id,
+                            "room_name": room.name,
+                            "members": payload["members"],
+                            "room_context": payload["room_context"],
+                        },
+                        attachments=[
+                            {
+                                "name": att.name,
+                                "kind": att.kind,
+                                "size_bytes": att.size_bytes,
+                                "mime": att.mime,
+                            }
+                            for att in message.attachments
+                        ],
+                        queue_mode=ChatQueueMode.ONE_BY_ONE.value,
+                        status=ChatQueueStatus.QUEUED.value,
+                        batch_id=payload["batch_id"],
+                        origin=event_origin,
+                        trace_id=None,
+                        created_at=message.created_at,
+                    )
+                )
+                queued_items.append(item)
+                continue
             receipt = await self.events.execute(
                 NewEvent(
                     type="human.directive",
                     subject_type="agent",
                     subject_id=str(agent_id),
-                    payload={
-                        "target_agent_id": agent_id,
-                        "room_id": room_id,
-                        "room_name": room.name,
-                        "members": [names[a] for a in room.agent_ids],
-                        "message_id": message.id,
-                        "content": text,
-                        # 群聊上下文：谁说的、说了什么；`you=true` 标记自己的发言
-                        "room_context": [
-                            _context_line(item, names, self_id=agent_id) for item in recent
-                        ],
-                        "batch_id": (
-                            room_batch_id(room_id, agent_id, client_message_id)
-                            if client_message_id
-                            else None
-                        ),
-                        "client_message_id": client_message_id,
-                        **extra,
-                    },
+                    payload=payload,
                     dedupe_key=f"room-directive:{message.id}:{agent_id}",
                     origin=event_origin,
                     trace_id=None,
@@ -958,13 +1010,16 @@ class SendRoomMessage:
                     now=now,
                 )
             )
-        return {
+        result = {
             "room": _room_fact(room, names),
             "message": _message_fact(message, names),
             "targets": targets,
             "woken_agents": sorted(set(woken)),
             "deduped": False,
         }
+        if self.queue is not None:
+            result["queue_items"] = [item.to_payload() for item in queued_items]
+        return result
 
     async def _with_attachments(self, message: RoomMessage) -> RoomMessage:
         files = await self.repo.message_attachments(message_ids=[message.id])

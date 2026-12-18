@@ -8,8 +8,10 @@ import {
   QUEUE_EXPANDED_MAX,
   addOutboxItem,
   buildQueueDisplay,
+  buildServerQueueDisplay,
   decideDispatch,
   hasLocalPending,
+  mergeServerQueueDisplay,
   mergedBatchChars,
   newOutboxItem,
   outboxStorageKey,
@@ -21,6 +23,7 @@ import {
   sliceQueue,
   type OutboxItem,
   type ServerPendingItem,
+  type ServerQueueItemFact,
 } from "./chat-outbox.ts";
 
 function item(
@@ -265,4 +268,114 @@ test("合并模式：只合并未投递/未答项，预算按字符上限算，�
 test("localStorage key 按会话隔离（DM / 群聊互不串）", () => {
   assert.equal(outboxStorageKey("dm", "agent-1"), "ashare.chat.outbox.dm.agent-1");
   assert.equal(outboxStorageKey("room", 42), "ashare.chat.outbox.room.42");
+});
+
+function serverItem(
+  id: number,
+  patch: Partial<ServerQueueItemFact> = {}
+): ServerQueueItemFact {
+  return {
+    id,
+    agent_id: "agent-1",
+    scope: "dm",
+    room_id: null,
+    status: "queued",
+    mode: "one-by-one",
+    content: `服务端消息 ${id}`,
+    client_message_id: `cm-${id}`,
+    chat_message_id: id,
+    room_message_id: null,
+    batch_id: `turn-cm-${id}`,
+    dispatch_batch_id: null,
+    event_id: null,
+    origin: "human:agent-1",
+    trace_id: null,
+    attachments: [],
+    error: null,
+    attempts: 0,
+    created_at: `2026-12-18T08:00:0${id}+08:00`,
+    updated_at: `2026-12-18T08:00:0${id}+08:00`,
+    sent_at: null,
+    cancelled_at: null,
+    claimed_at: null,
+    can_cancel: true,
+    can_retry: false,
+    ...patch,
+  };
+}
+
+test("服务端持久队列：queued/claimed/failed 真实状态与取消/重试能力，终态不占面板", () => {
+  const rows = buildServerQueueDisplay([
+    serverItem(1),
+    serverItem(2, {
+      status: "claimed",
+      can_cancel: false,
+      claimed_at: "2026-12-18T08:00:02+08:00",
+    }),
+    serverItem(3, {
+      status: "failed",
+      can_retry: true,
+      error: { code: "chat.queue_merged_too_long", message: "合并批次超过上限" },
+      attachments: [{ name: "成交明细.csv", kind: "file" }],
+    }),
+    serverItem(4, { status: "sent", can_cancel: false }),
+    serverItem(5, { status: "cancelled", can_cancel: false }),
+  ]);
+  assert.deepEqual(
+    rows.map((row) => [
+      row.id,
+      row.status,
+      row.label,
+      row.serverState,
+      row.canRetry,
+      row.canRemove,
+    ]),
+    [
+      ["server:queue:1", "waiting", "已排队", "queued", false, true],
+      ["server:queue:2", "waiting", "派发中", "claimed", false, false],
+      ["server:queue:3", "failed", "发送失败", "failed", true, true],
+    ]
+  );
+  assert.equal(rows[2].error, "合并批次超过上限");
+  assert.deepEqual(rows[2].attachmentNames, ["成交明细.csv"]);
+  // 不把排队/派发伪装成暂停、恢复或插话当前轮
+  for (const row of rows) {
+    assert.doesNotMatch(row.label, /暂停|恢复|插话|抢占/);
+  }
+});
+
+test("服务端队列合并：同 client_message_id 让位服务端真实状态，保留顺序与独立条目", () => {
+  const localOnly = item("cm-local", "仅本机", {
+    createdAt: Date.parse("2026-12-18T08:00:20+08:00"),
+  });
+  const localDuplicate = item("cm-1", "重复提交的本地项", { createdAt: 11 });
+  const pendingDuplicate: ServerPendingItem = {
+    clientMessageId: "cm-1",
+    content: "服务端已落库",
+    createdAt: 12,
+  };
+  const base = buildQueueDisplay(
+    [localDuplicate, localOnly],
+    [pendingDuplicate]
+  );
+  const merged = mergeServerQueueDisplay(base, [
+    serverItem(1),
+    serverItem(2, { status: "failed", can_retry: true, error: { message: "超时" } }),
+  ]);
+  assert.deepEqual(
+    merged.map((row) => [
+      row.id,
+      row.clientMessageId,
+      row.source,
+      row.label,
+      row.serverState,
+    ]),
+    [
+      ["server:queue:1", "cm-1", "server", "已排队", "queued"],
+      ["server:queue:2", "cm-2", "server", "发送失败", "failed"],
+      ["local:cm-local", "cm-local", "local", "待发送", undefined],
+    ]
+  );
+  assert.equal(merged.filter((row) => row.clientMessageId === "cm-1").length, 1);
+  assert.equal(merged.find((row) => row.clientMessageId === "cm-local")?.canRemove, true);
 });

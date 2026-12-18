@@ -79,6 +79,8 @@ export type AuditSubjectType =
   | "binding"
   | "breaker"
   | "chat_message"
+  | "chat_queue_item"
+  | "room_chat_queue_item"
   | "channel_app"
   | "channel_binding"
   | "channel_identity"
@@ -293,6 +295,8 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   binding: "账户绑定",
   breaker: "熔断器",
   chat_message: "聊天消息",
+  chat_queue_item: "单聊待发队列项",
+  room_chat_queue_item: "群聊待发队列项",
   channel_app: "渠道应用凭据",
   channel_binding: "渠道绑定",
   channel_identity: "渠道身份映射",

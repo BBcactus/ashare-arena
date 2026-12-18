@@ -147,7 +147,8 @@ export const InputBar = forwardRef<
 
   const submit = () => {
     const trimmed = text.trim();
-    if ((!trimmed && attachments.length === 0) || disabled) return;
+    // 附件上传未完成就发送会把已选文件留在清空后的输入栏里，必须等上传结束
+    if ((!trimmed && attachments.length === 0) || disabled || uploading) return;
     const parsed = parseChatInput(trimmed);
     if (parsed.kind === "unknown") {
       onUnsupported?.(parsed.name, parsed.reason);
@@ -305,7 +306,7 @@ export const InputBar = forwardRef<
           type="button"
           size="icon"
           className={COMPOSER_ICON_BUTTON_CLASS}
-          disabled={disabled || (stopMode ? cancelling : !canSend)}
+          disabled={disabled || (stopMode ? cancelling : !canSend || uploading)}
           onClick={stopMode ? onCancel : submit}
           aria-label={
             stopMode ? "中断本轮" : running ? "排队发送" : "发送"

@@ -45,6 +45,7 @@ from app.agent.api.screen_routes import router as screen_router
 from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.attachment_cleanup import PurgeOrphanAttachments
 from app.agent.application.attachments import AttachmentStore
+from app.agent.application.chat_queue import recover_chat_queues
 from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.housekeeping import DispatchMemoryHousekeeping
 from app.agent.application.screen_requests import ExpireScreenRequests
@@ -529,6 +530,9 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_interval_job("agenda-dispatch", 30.0, _dispatch_agenda)
     scheduler.add_interval_job("wake-reap", 60.0, _reap_wakes)
+    # 对话队列兜底推进：入队/唤醒收尾是主触发；服务重启、进程崩溃或唤醒事件丢失时
+    # 3 秒内由这里重扫 queued / 租约过期 claimed，避免队列永久卡住。
+    scheduler.add_interval_job("chat-queue-advance", 3.0, recover_chat_queues)
 
     # 会话摘要（主动记忆 §8）：切会话时只登记区间，这里低优先增量生成。每条线一个事务，
     # 失败退避不影响别的线；不投事件、不唤醒 agent、不调模型，产物写 memory/session/。
