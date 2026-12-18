@@ -8,7 +8,7 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from app.agent.domain.calendar import CalendarEntry, DayStats, EquityPoint
-from app.agent.domain.chat_queue import ChatQueueItem
+from app.agent.domain.chat_queue import ChatQueueAgentState, ChatQueueItem
 from app.agent.domain.commitment import Commitment
 from app.agent.domain.memory_files import MemoryFile
 from app.agent.domain.models import (
@@ -444,6 +444,12 @@ class AgentRepositoryPort(Protocol):
 
     async def get_chat_message(self, *, message_id: int) -> ChatMessage | None: ...
 
+    async def update_chat_message_content(
+        self, *, agent_id: UUID, message_id: int, content: str
+    ) -> bool:
+        """同步编辑单聊用户源消息正文（与队列项编辑同事务）；返回是否命中。"""
+        ...
+
     async def recall_chat_message(
         self,
         *,
@@ -743,6 +749,12 @@ class RoomRepositoryPort(Protocol):
         """按 id 取附件（下载鉴权用）。"""
         ...
 
+    async def update_message_content(
+        self, *, room_id: int, message_id: int, content: str
+    ) -> bool:
+        """同步编辑群聊用户源消息正文（与队列项编辑同事务）；返回是否命中。"""
+        ...
+
 
 class WatchQuotePort(Protocol):
     """watch 评估所需的行情端口：只取当前快照，不落库、不写行情。"""
@@ -957,7 +969,17 @@ class ChatQueueRepositoryPort(Protocol):
         ...
 
     async def agent_has_open_work(self, agent_id: UUID, *, now: datetime) -> bool:
-        """是否存在未收尾的 wake/run 或未过期 claimed 队列项。"""
+        """是否存在真实进行中的 turn（claimed/running wake、running run、未过期 claimed 项）。
+
+        未来/退避中的 queued wake 不算当前轮（它还没被 listener 认领）；是否 ready
+        由 ``agent_delivery_state`` 统一判定。
+        """
+        ...
+
+    async def agent_delivery_state(
+        self, agent_id: UUID, *, now: datetime
+    ) -> ChatQueueAgentState:
+        """读 Agent 生命周期 + listener 心跳 + 活动 turn 快照（队列交付闸门用）。"""
         ...
 
     async def claim_items(
@@ -997,6 +1019,32 @@ class ChatQueueRepositoryPort(Protocol):
         ...
 
     async def retry_item(self, item_id: int, *, now: datetime) -> ChatQueueItem | None:
-        """failed → queued（重置 attempts/错误，保持原 id 顺序）。"""
+        """failed → queued（重置 attempts/错误，保持原 id/优先级顺序）。"""
+        ...
+
+    async def update_queued_content(
+        self,
+        item_id: int,
+        *,
+        content: str,
+        expected_version: int,
+        now: datetime,
+    ) -> ChatQueueItem | None:
+        """queued 项改正文的 CAS（status=queued 且 version 匹配才更新并 version+1）。"""
+        ...
+
+    async def promote_item(
+        self,
+        item_id: int,
+        *,
+        agent_id: UUID,
+        expected_version: int,
+        now: datetime,
+    ) -> ChatQueueItem | None:
+        """queued 且未提升项打上该 agent 下一个 priority_order（CAS，事务持 agent 锁）。"""
+        ...
+
+    async def count_open_priority_items(self, agent_id: UUID) -> int:
+        """该 agent 未完成（queued/claimed/failed）的优先项数量（公平性上限用）。"""
         ...
 

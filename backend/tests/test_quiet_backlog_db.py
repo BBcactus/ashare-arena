@@ -348,13 +348,13 @@ async def test_quiet_backlog_claimed_once_then_settled_on_completion() -> None:
 
         # listener prompt：历史非实时 + 明细 + 可实际取回的入口（全量 + 续用）
         full_prompt, resume_prompt = _prompt(agent_id, wake, run, backlog=payload)
-        for text in (full_prompt, resume_prompt):
-            assert QUIET_BACKLOG_TITLE in text
-            assert f"#{up.event.id}" in text and f"#{tp.event.id}" in text
-            assert f"#{tick.event.id}" not in text
-            assert "浦发银行" in text and "止盈提醒" in text
-            assert "历史事件，不是刚发生的实时信号" in text
-            assert 'wake_skip_list(since="' in text
+        for body in (full_prompt, resume_prompt):
+            assert QUIET_BACKLOG_TITLE in body
+            assert f"#{up.event.id}" in body and f"#{tp.event.id}" in body
+            assert f"#{tick.event.id}" not in body
+            assert "浦发银行" in body and "止盈提醒" in body
+            assert "历史事件，不是刚发生的实时信号" in body
+            assert 'wake_skip_list(since="' in body
 
         # 成功收尾才置已读：失败收尾不标，重投还能再补
         await FailWake(store).execute(wake_id=wake.id, run_id=run.id, reason="测试失败", now=_at(DAY2, 8, 6))

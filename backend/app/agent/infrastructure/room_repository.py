@@ -553,6 +553,19 @@ class SqlRoomRepository:
             )
         )
 
+    async def update_message_content(
+        self, *, room_id: int, message_id: int, content: str
+    ) -> bool:
+        """同步编辑群聊源消息正文；只在本房间内命中。"""
+        result = await self.session.execute(
+            update(MessageRow)
+            .where(MessageRow.id == message_id)
+            .where(MessageRow.room_id == room_id)
+            .where(MessageRow.sender_type == RoomSender.USER.value)
+            .values(content=content)
+        )
+        return bool(result.rowcount)
+
     async def recall_message(
         self,
         *,

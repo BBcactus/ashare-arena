@@ -790,6 +790,10 @@ async def admin_agent_status(
                     detail={"before": change.before, "after": change.after},
                 ),
             )
+    if change.changed and change.after == "active":
+        from app.agent.application.chat_queue import advance_chat_queue_after_lifecycle
+
+        await advance_chat_queue_after_lifecycle(agent_id)
     return api_ok(
         {"agent_id": change.agent_id, "status": change.after, "changed": change.changed}
     )

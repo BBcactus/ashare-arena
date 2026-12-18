@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -20,20 +21,25 @@ import pytest_asyncio
 from httpx import AsyncClient
 from sqlalchemy import text
 
+from app.agent.application.attachments import AttachmentStore, chat_scope
 from app.agent.application.chat import batch_id_for
 from app.agent.application.chat_queue import (
     DispatchChatQueue,
+    EditChatQueueItem,
     EnqueueDirectMessage,
+    ListChatQueue,
+    PromoteChatQueueItem,
     advance_chat_queue,
     recover_chat_queues,
 )
 from app.agent.domain.chat_queue import MAX_DISPATCH_ATTEMPTS as MAX_ATTEMPTS
+from app.agent.domain.chat_queue import MAX_PRIORITY_ITEMS_PER_AGENT
 from app.agent.infrastructure.chat_queue_repository import SqlChatQueueRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.core.config import settings
 from app.shared.events.application.publish import PublishEvent
 from app.shared.infra.db import session_scope
-from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.jwt import encode_token
 
 LOOP_SCOPE = "session"
@@ -117,6 +123,16 @@ async def _create_fixture() -> ChatFixture:
                 ),
                 {"aid": aid},
             )
+            # 队列交付闸门要求 listener 心跳在线；夹具模拟健康常驻 listener。
+            await session.execute(
+                text(
+                    "INSERT INTO bridge_channel "
+                    "(agent_id, kind, endpoint, status, last_seen_at, listener_version, "
+                    " capabilities, skill_version) "
+                    "VALUES (:aid, 'listener', '', 'connected', now(), '', '[]'::jsonb, '')"
+                ),
+                {"aid": aid},
+            )
             agent_ids.append(aid)
             principal_ids.append(pid)
 
@@ -194,10 +210,15 @@ async def _drop(fx: ChatFixture) -> None:
         "DELETE FROM chat_queue_item WHERE agent_id IN (:a, :b) OR room_id IN (:r1, :r2)",
         "DELETE FROM run_record WHERE agent_id IN (:a, :b)",
         "DELETE FROM wake_queue WHERE agent_id IN (:a, :b)",
+        "DELETE FROM bridge_channel WHERE agent_id IN (:a, :b)",
         "DELETE FROM subscription_skip WHERE agent_id IN (:a, :b)",
         "DELETE FROM event WHERE subject_type = 'agent' AND subject_id IN (:as, :bs)",
         "DELETE FROM audit_log WHERE actor_id IN (:as, :bs, :us)",
         "DELETE FROM agent_conversation WHERE agent_id IN (:a, :b)",
+        (
+            "DELETE FROM dm_attachment WHERE message_id IN ("
+            "SELECT id FROM chat_message WHERE agent_id IN (:a, :b))"
+        ),
         "DELETE FROM chat_message WHERE agent_id IN (:a, :b)",
         "DELETE FROM chat_room_member WHERE room_id IN (:r1, :r2)",
         "DELETE FROM chat_room_message WHERE room_id IN (:r1, :r2)",
@@ -808,3 +829,1155 @@ async def test_room_queue_contract_one_by_one_isolation_and_permissions(
     assert retry_fact["item"]["status"] == "sent"
     assert retry_fact["dispatched"] is True
     assert len(await _events(fx.agent_a)) == 2
+
+
+# ------------------------------------------------------- 编辑 / 立即发送（优先下一项）/ 并发
+
+
+async def _chat_message_content(message_id: int) -> str:
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                text("SELECT content FROM chat_message WHERE id = :id"),
+                {"id": message_id},
+            )
+        ).first()
+    assert row is not None
+    return row[0]
+
+
+async def _room_message_content(message_id: int) -> str:
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                text("SELECT content FROM chat_room_message WHERE id = :id"),
+                {"id": message_id},
+            )
+        ).first()
+    assert row is not None
+    return row[0]
+
+
+def _event_contents(events: list[dict]) -> list[str]:
+    return [e["payload"]["content"] for e in events]
+
+
+async def test_edit_promote_priority_fifo_does_not_interrupt_current_turn(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """当前轮运行中：编辑/立即发送不打断；当前轮收尾后优先项按提升时间 FIFO，再回普通队列。"""
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    cmids = [f"p{i}-{uuid.uuid4().hex}" for i in range(1, 5)]
+
+    first = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "轮内一", "client_message_id": cmids[0]},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+    f1 = first.json()["data"]["fact"]
+    assert f1["dispatched"] is True
+    q1 = f1["queue"]["id"]
+
+    queued_facts = []
+    for idx, body in enumerate(["待编辑二", "普通三", "普通四"], start=1):
+        resp = await api_client.post(
+            "/api/v1/messages",
+            json={"content": body, "client_message_id": cmids[idx]},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        fact = resp.json()["data"]["fact"]
+        assert fact["dispatched"] is False
+        assert fact["dispatch_reason"] == "busy"
+        assert fact["queue"]["status"] == "queued"
+        queued_facts.append(fact["queue"])
+    q2, q3, q4 = [item["id"] for item in queued_facts]
+
+    rows_before = {r["id"]: r for r in await _queue_rows(fx.agent_a)}
+    edited = await api_client.post(
+        f"/api/v1/chat/queue/{q2}/edit",
+        json={"content": "已编辑二", "expected_version": 0},
+        headers=headers,
+    )
+    assert edited.status_code == 200, edited.text
+    e_fact = edited.json()["data"]["fact"]
+    assert e_fact["edited"] is True
+    assert e_fact["attachments_kept"] == 0
+    assert e_fact["item"]["content"] == "已编辑二"
+    assert e_fact["item"]["version"] == 1
+    assert e_fact["item"]["status"] == "queued"
+    rows_after = {r["id"]: r for r in await _queue_rows(fx.agent_a)}
+    assert rows_after[q2]["idempotency_key"] == rows_before[q2]["idempotency_key"]
+    assert rows_after[q2]["content"] == "已编辑二"
+    assert rows_after[q2]["version"] == 1
+    assert await _chat_message_content(rows_after[q2]["chat_message_id"]) == "已编辑二"
+    async with session_scope() as session:
+        dup_count = (
+            await session.execute(
+                text(
+                    "SELECT count(*) FROM chat_message WHERE agent_id = :aid AND client_message_id = :cmid"
+                ),
+                {"aid": fx.agent_a, "cmid": cmids[1]},
+            )
+        ).scalar_one()
+    assert dup_count == 1
+
+    stale = await api_client.post(
+        f"/api/v1/chat/queue/{q2}/edit",
+        json={"content": "过期版本覆盖", "expected_version": 0},
+        headers=headers,
+    )
+    assert stale.status_code == 409
+    assert stale.json()["data"]["code"] == "chat.queue_version_conflict"
+    assert (await _chat_message_content(rows_after[q2]["chat_message_id"])) == "已编辑二"
+
+    # 提升顺序：先普通三、再编辑二；两项都留在队列（当前轮未收尾）
+    promote_third = await api_client.post(
+        f"/api/v1/chat/queue/{q3}/promote",
+        json={"expected_version": 0},
+        headers=headers,
+    )
+    assert promote_third.status_code == 200, promote_third.text
+    p3 = promote_third.json()["data"]["fact"]
+    assert p3["promoted"] is True
+    assert p3["priority_order"] == 1
+    assert p3["item"]["is_priority"] is True
+    assert p3["dispatched"] is False
+    assert p3["dispatch_reason"] == "busy"
+    promote_second = await api_client.post(
+        f"/api/v1/chat/queue/{q2}/promote",
+        json={"expected_version": 1},
+        headers=headers,
+    )
+    assert promote_second.status_code == 200, promote_second.text
+    p2 = promote_second.json()["data"]["fact"]
+    assert p2["promoted"] is True
+    assert p2["priority_order"] == 2
+    assert p2["dispatched"] is False
+    assert p2["dispatch_reason"] == "busy"
+
+    # 没有打断当前轮：事件仍只有第一条，wake 仍未收尾
+    assert len(await _events(fx.agent_a)) == 1
+    wakes = await _wake_rows(fx.agent_a)
+    assert len(wakes) == 1 and wakes[0]["status"] != "done"
+
+    replay_promote = await api_client.post(
+        f"/api/v1/chat/queue/{q3}/promote",
+        json={"expected_version": 0},
+        headers=headers,
+    )
+    assert replay_promote.status_code == 200, replay_promote.text
+    replay_fact = replay_promote.json()["data"]["fact"]
+    assert replay_fact["promoted"] is False
+    assert replay_fact["reason"] == "already_priority"
+    assert replay_fact["priority_order"] == 1
+
+    sent_promote = await api_client.post(
+        f"/api/v1/chat/queue/{q1}/promote",
+        json={"expected_version": 0},
+        headers=headers,
+    )
+    assert sent_promote.status_code == 409
+    assert sent_promote.json()["data"]["code"] == "chat.queue_already_sent"
+
+    listed = await api_client.get("/api/v1/chat/queue", headers=headers)
+    assert listed.status_code == 200, listed.text
+    items = listed.json()["data"]["fact"]["items"]
+    assert [i["id"] for i in items] == [q3, q2, q4]
+    assert [i["is_priority"] for i in items] == [True, True, False]
+    assert [i["priority_order"] for i in items] == [1, 2, None]
+    assert [i["can_promote"] for i in items] == [False, False, True]
+    assert [i["version"] for i in items] == [1, 2, 0]
+
+    # 当前轮收尾后：先按提升时间 FIFO 发优先项，再恢复普通队列 FIFO
+    await _release_wakes(fx.agent_a)
+    d3 = await advance_chat_queue(fx.agent_a)
+    assert d3["dispatched"] is True
+    assert [i["id"] for i in d3["items"]] == [q3]
+    assert d3["merged"] is False
+    await _release_wakes(fx.agent_a)
+    d2 = await advance_chat_queue(fx.agent_a)
+    assert d2["dispatched"] is True
+    assert [i["id"] for i in d2["items"]] == [q2]
+    await _release_wakes(fx.agent_a)
+    d4 = await advance_chat_queue(fx.agent_a)
+    assert d4["dispatched"] is True
+    assert [i["id"] for i in d4["items"]] == [q4]
+
+    events = await _events(fx.agent_a)
+    assert _event_contents(events) == ["轮内一", "普通三", "已编辑二", "普通四"]
+    final_rows = {r["id"]: r for r in await _queue_rows(fx.agent_a)}
+    assert [final_rows[q]["status"] for q in (q1, q2, q3, q4)] == ["sent"] * 4
+    assert final_rows[q2]["priority_order"] == 2
+    assert final_rows[q3]["priority_order"] == 1
+
+
+async def test_edit_keeps_attachments_and_priority_dispatch_never_merges(
+    api_client: AsyncClient, chat_fixture: ChatFixture, tmp_path, monkeypatch
+) -> None:
+    import app.agent.application.chat_queue as chat_queue_app
+
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    store = AttachmentStore(root=tmp_path)
+    monkeypatch.setattr(chat_queue_app, "AttachmentStore", lambda: store)
+
+    first = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "占线", "client_message_id": f"a1-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+
+    meta = store.save(
+        scope=chat_scope(fx.agent_a),
+        filename="研报.pdf",
+        mime="application/pdf",
+        data=b"%PDF-1.7 test",
+    )
+    cmid = f"a2-{uuid.uuid4().hex}"
+    second = await api_client.post(
+        "/api/v1/messages",
+        json={
+            "content": "请看附件",
+            "client_message_id": cmid,
+            "queue_mode": "merged",
+            "attachments": [meta],
+        },
+        headers=headers,
+    )
+    assert second.status_code == 200, second.text
+    item = second.json()["data"]["fact"]["queue"]
+    item_id = item["id"]
+    assert item["status"] == "queued"
+    assert item["attachments"][0]["name"] == "研报.pdf"
+    assert item["attachments"][0]["size_bytes"] == len(b"%PDF-1.7 test")
+    chat_message_id = next(
+        r["chat_message_id"] for r in await _queue_rows(fx.agent_a) if r["id"] == item_id
+    )
+
+    empty_edit = await api_client.post(
+        f"/api/v1/chat/queue/{item_id}/edit",
+        json={"content": "   ", "expected_version": 0},
+        headers=headers,
+    )
+    assert empty_edit.status_code == 200, empty_edit.text
+    ef1 = empty_edit.json()["data"]["fact"]
+    assert ef1["item"]["content"] == "[附件]"
+    assert ef1["attachments_kept"] == 1
+    assert ef1["item"]["attachments"][0]["name"] == "研报.pdf"
+    assert await _chat_message_content(chat_message_id) == "[附件]"
+
+    edit = await api_client.post(
+        f"/api/v1/chat/queue/{item_id}/edit",
+        json={"content": "修订说明", "expected_version": 1},
+        headers=headers,
+    )
+    assert edit.status_code == 200, edit.text
+    ef2 = edit.json()["data"]["fact"]
+    assert ef2["item"]["content"] == "修订说明"
+    assert ef2["item"]["version"] == 2
+    assert ef2["attachments_kept"] == 1
+    assert ef2["item"]["attachments"][0]["name"] == "研报.pdf"
+    assert await _chat_message_content(chat_message_id) == "修订说明"
+    assert store.exists(meta["storage_key"])
+    async with session_scope() as session:
+        att_count = (
+            await session.execute(
+                text("SELECT count(*) FROM dm_attachment WHERE message_id = :mid"),
+                {"mid": chat_message_id},
+            )
+        ).scalar_one()
+    assert att_count == 1
+
+    promote = await api_client.post(
+        f"/api/v1/chat/queue/{item_id}/promote",
+        json={"expected_version": 2},
+        headers=headers,
+    )
+    assert promote.status_code == 200, promote.text
+    assert promote.json()["data"]["fact"]["promoted"] is True
+    assert promote.json()["data"]["fact"]["item"]["attachments"][0]["name"] == "研报.pdf"
+
+    await _release_wakes(fx.agent_a)
+    dispatch = await advance_chat_queue(fx.agent_a)
+    assert dispatch["dispatched"] is True
+    assert [i["id"] for i in dispatch["items"]] == [item_id]
+    assert dispatch["merged"] is False
+    events = await _events(fx.agent_a)
+    payload = events[-1]["payload"]
+    assert payload["content"] == "修订说明"
+    assert [a["name"] for a in payload["attachments"]] == ["研报.pdf"]
+    assert "merged_message_ids" not in payload
+    row = next(r for r in await _queue_rows(fx.agent_a) if r["id"] == item_id)
+    assert row["status"] == "sent"
+    assert [a["name"] for a in row["attachments"]] == ["研报.pdf"]
+
+
+async def test_priority_limit_blocks_runaway_jumps_and_releases_after_cancel(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    first = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "占线", "client_message_id": f"l0-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+
+    ids: list[int] = []
+    for idx in range(MAX_PRIORITY_ITEMS_PER_AGENT + 1):
+        fact = await _enqueue_direct(
+            fx.agent_a, f"排队{idx}", f"lq{idx}-{uuid.uuid4().hex}"
+        )
+        ids.append(fact["queue"]["id"])
+
+    for idx, item_id in enumerate(ids[:MAX_PRIORITY_ITEMS_PER_AGENT], start=1):
+        resp = await api_client.post(
+            f"/api/v1/chat/queue/{item_id}/promote",
+            json={"expected_version": 0},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["data"]["fact"]["priority_order"] == idx
+    overflow = await api_client.post(
+        f"/api/v1/chat/queue/{ids[-1]}/promote",
+        json={"expected_version": 0},
+        headers=headers,
+    )
+    assert overflow.status_code == 409
+    assert overflow.json()["data"]["code"] == "chat.queue_priority_limit"
+
+    cancelled = await api_client.post(
+        f"/api/v1/chat/queue/{ids[0]}/cancel", headers=headers
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["data"]["fact"]["cancelled"] is True
+    released = await api_client.post(
+        f"/api/v1/chat/queue/{ids[-1]}/promote",
+        json={"expected_version": 0},
+        headers=headers,
+    )
+    assert released.status_code == 200, released.text
+    r_fact = released.json()["data"]["fact"]
+    assert r_fact["promoted"] is True
+    # 取消项仍占唯一 priority_order 槽位，新提升取 max+1
+    assert r_fact["priority_order"] == MAX_PRIORITY_ITEMS_PER_AGENT + 1
+    again = await api_client.post(
+        f"/api/v1/chat/queue/{ids[-1]}/promote",
+        json={"expected_version": 0},
+        headers=headers,
+    )
+    assert again.status_code == 200
+    assert again.json()["data"]["fact"]["promoted"] is False
+    assert again.json()["data"]["fact"]["reason"] == "already_priority"
+
+
+async def test_room_edit_promote_isolation_and_priority_order(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    fx = chat_fixture
+    user_headers = _user_headers(fx)
+    dm_headers = _owner_headers(fx, fx.agent_a)
+    cmids = [f"rq{i}-{uuid.uuid4().hex}" for i in range(1, 5)]
+
+    first = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/messages",
+        json={"content": f"@{fx.name_a} 房间第一条", "client_message_id": cmids[0]},
+        headers=user_headers,
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["data"]["fact"]["queue_items"][0]["status"] == "sent"
+
+    queued_items: list[dict] = []
+    for idx, body in enumerate(["房间第二", "房间第三", "房间第四"], start=1):
+        resp = await api_client.post(
+            f"/api/v1/rooms/{fx.room_id}/messages",
+            json={
+                "content": f"@{fx.name_a} {body}",
+                "client_message_id": cmids[idx],
+            },
+            headers=user_headers,
+        )
+        assert resp.status_code == 200, resp.text
+        q = resp.json()["data"]["fact"]["queue_items"][0]
+        assert q["status"] == "queued"
+        queued_items.append(q)
+    q2, q3, q4 = [q["id"] for q in queued_items]
+    assert all(q["mode"] == "one-by-one" for q in queued_items)
+
+    # 单聊队列接口即使同一 owner/agent 也不能读写群聊队列项（不绕过房间归属校验）
+    for method, payload in (
+        ("edit", {"content": "越权修改", "expected_version": 0}),
+        ("promote", {"expected_version": 0}),
+    ):
+        resp = await api_client.post(
+            f"/api/v1/chat/queue/{q2}/{method}", json=payload, headers=dm_headers
+        )
+        assert resp.status_code == 404, resp.text
+        assert resp.json()["data"]["code"] == "chat.queue_not_found"
+    assert (
+        await api_client.post(f"/api/v1/chat/queue/{q2}/cancel", headers=dm_headers)
+    ).status_code == 404
+
+    # 跨房间 / 匿名均不可操作
+    wrong_edit = await api_client.post(
+        f"/api/v1/rooms/{fx.other_room_id}/queue/{q2}/edit",
+        json={"content": "跨房", "expected_version": 0},
+        headers=user_headers,
+    )
+    assert wrong_edit.status_code == 404
+    wrong_promote = await api_client.post(
+        f"/api/v1/rooms/{fx.other_room_id}/queue/{q2}/promote",
+        json={"expected_version": 0},
+        headers=user_headers,
+    )
+    assert wrong_promote.status_code == 404
+    anon_edit = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/queue/{q2}/edit",
+        json={"content": "匿名", "expected_version": 0},
+    )
+    assert anon_edit.status_code == 401
+    anon_promote = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/queue/{q2}/promote",
+        json={"expected_version": 0},
+    )
+    assert anon_promote.status_code == 401
+
+    edited = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/queue/{q2}/edit",
+        json={"content": "房间修订二", "expected_version": 0},
+        headers=user_headers,
+    )
+    assert edited.status_code == 200, edited.text
+    e_fact = edited.json()["data"]["fact"]
+    assert e_fact["item"]["content"] == "房间修订二"
+    assert e_fact["item"]["version"] == 1
+    assert await _room_message_content(e_fact["item"]["room_message_id"]) == "房间修订二"
+    stale = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/queue/{q2}/edit",
+        json={"content": "旧版本", "expected_version": 0},
+        headers=user_headers,
+    )
+    assert stale.status_code == 409
+    assert stale.json()["data"]["code"] == "chat.queue_version_conflict"
+
+    p3 = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/queue/{q3}/promote",
+        json={"expected_version": 0},
+        headers=user_headers,
+    )
+    assert p3.status_code == 200, p3.text
+    assert p3.json()["data"]["fact"]["priority_order"] == 1
+    assert p3.json()["data"]["fact"]["dispatched"] is False
+    p2 = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/queue/{q2}/promote",
+        json={"expected_version": 1},
+        headers=user_headers,
+    )
+    assert p2.status_code == 200, p2.text
+    assert p2.json()["data"]["fact"]["priority_order"] == 2
+    assert len(await _events(fx.agent_a)) == 1
+
+    await _release_wakes(fx.agent_a)
+    d3 = await advance_chat_queue(fx.agent_a)
+    assert [i["id"] for i in d3["items"]] == [q3]
+    await _release_wakes(fx.agent_a)
+    d2 = await advance_chat_queue(fx.agent_a)
+    assert [i["id"] for i in d2["items"]] == [q2]
+    await _release_wakes(fx.agent_a)
+    d4 = await advance_chat_queue(fx.agent_a)
+    assert [i["id"] for i in d4["items"]] == [q4]
+
+    events = await _events(fx.agent_a)
+    contents = _event_contents(events)
+    assert contents[0].endswith("房间第一条")
+    assert contents[1].endswith("房间第三")
+    assert contents[2] == "房间修订二"
+    assert contents[3].endswith("房间第四")
+    assert all("merged_message_ids" not in e["payload"] for e in events)
+    assert all(e["payload"]["room_id"] == fx.room_id for e in events)
+
+
+async def test_edit_promote_reject_claimed_and_expired_lease_then_refresh(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    first = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "占线", "client_message_id": f"c0-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert first.status_code == 200
+    second = await _enqueue_direct(fx.agent_a, "租约竞争", f"c1-{uuid.uuid4().hex}")
+    item_id = second["queue"]["id"]
+
+    async with session_scope() as session:
+        queue = SqlChatQueueRepository(session)
+        claimed = await queue.claim_items(
+            [item_id], now=datetime.now(UTC), lease_seconds=60
+        )
+        assert claimed[0].status == "claimed"
+        assert claimed[0].version == 1
+        await session.commit()
+
+    for path, payload in (
+        (f"/api/v1/chat/queue/{item_id}/edit", {"content": "派发中修改", "expected_version": 1}),
+        (f"/api/v1/chat/queue/{item_id}/promote", {"expected_version": 1}),
+    ):
+        resp = await api_client.post(path, json=payload, headers=headers)
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["data"]["code"] == "chat.queue_in_progress"
+
+    async with session_scope() as session:
+        queue = SqlChatQueueRepository(session)
+        expired = await queue.expire_claims(
+            fx.agent_a,
+            now=datetime.now(UTC) + timedelta(seconds=120),
+            max_attempts=MAX_ATTEMPTS,
+        )
+        target = next(i for i in expired if i.id == item_id)
+        assert target.status == "queued"
+        assert target.version == 2
+        await session.commit()
+
+    stale_edit = await api_client.post(
+        f"/api/v1/chat/queue/{item_id}/edit",
+        json={"content": "旧版本编辑", "expected_version": 1},
+        headers=headers,
+    )
+    assert stale_edit.status_code == 409
+    assert stale_edit.json()["data"]["code"] == "chat.queue_version_conflict"
+    stale_promote = await api_client.post(
+        f"/api/v1/chat/queue/{item_id}/promote",
+        json={"expected_version": 1},
+        headers=headers,
+    )
+    assert stale_promote.status_code == 409
+    assert stale_promote.json()["data"]["code"] == "chat.queue_version_conflict"
+
+    refreshed_edit = await api_client.post(
+        f"/api/v1/chat/queue/{item_id}/edit",
+        json={"content": "回收后修订", "expected_version": 2},
+        headers=headers,
+    )
+    assert refreshed_edit.status_code == 200, refreshed_edit.text
+    assert refreshed_edit.json()["data"]["fact"]["item"]["version"] == 3
+    refreshed_promote = await api_client.post(
+        f"/api/v1/chat/queue/{item_id}/promote",
+        json={"expected_version": 3},
+        headers=headers,
+    )
+    assert refreshed_promote.status_code == 200, refreshed_promote.text
+    p_fact = refreshed_promote.json()["data"]["fact"]
+    assert p_fact["promoted"] is True
+    assert p_fact["priority_order"] == 1
+    assert p_fact["dispatched"] is False
+    assert len(await _events(fx.agent_a)) == 1
+
+
+async def test_edit_promote_cancel_race_with_claim_and_dispatch(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """真库并发：CAS/锁竞争失败明确 409，不覆盖已 claim/sent 项，不谎报成功。"""
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    first = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "占线", "client_message_id": f"race0-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert first.status_code == 200
+
+    async def _edit(item_id: int, body: str, expected_version: int = 0):
+        try:
+            async with session_scope() as session:
+                res = await EditChatQueueItem(
+                    SqlChatQueueRepository(session),
+                    chat_repo=SqlAgentRepository(session),
+                ).execute(
+                    item_id,
+                    agent_id=fx.agent_a,
+                    content=body,
+                    expected_version=expected_version,
+                )
+                await session.commit()
+                return ("ok", res)
+        except Conflict as exc:
+            return ("conflict", exc.code)
+
+    async def _promote(item_id: int, expected_version: int = 0):
+        try:
+            async with session_scope() as session:
+                res = await PromoteChatQueueItem(
+                    SqlChatQueueRepository(session)
+                ).execute(
+                    item_id,
+                    agent_id=fx.agent_a,
+                    expected_version=expected_version,
+                )
+                await session.commit()
+                return ("ok", res)
+        except Conflict as exc:
+            return ("conflict", exc.code)
+
+    # 1) 编辑与提升并发：同一 version=0 只有一个 CAS 能成功
+    raced = await _enqueue_direct(fx.agent_a, "竞争项", f"race1-{uuid.uuid4().hex}")
+    q_raced = raced["queue"]["id"]
+    outcomes = await asyncio.gather(_edit(q_raced, "并发编辑覆盖"), _promote(q_raced))
+    kinds = sorted(kind for kind, _ in outcomes)
+    assert kinds == ["conflict", "ok"]
+    loser = next(payload for kind, payload in outcomes if kind == "conflict")
+    assert loser == "chat.queue_version_conflict"
+    row = next(r for r in await _queue_rows(fx.agent_a) if r["id"] == q_raced)
+    assert row["version"] == 1
+    assert (row["content"] == "并发编辑覆盖") ^ (row["priority_order"] is not None)
+    cleanup = await api_client.post(
+        f"/api/v1/chat/queue/{q_raced}/cancel", headers=headers
+    )
+    assert cleanup.status_code == 200, cleanup.text
+
+    # 2) 编辑 vs 真实 dispatcher：编辑先到则派发修订稿；派发先到则 409 且原正文不变
+    edit_item = await _enqueue_direct(fx.agent_a, "竞争编辑", f"race2-{uuid.uuid4().hex}")
+    q_edit = edit_item["queue"]["id"]
+    await _release_wakes(fx.agent_a)
+    edit_race, edit_dispatch = await asyncio.gather(
+        _edit(q_edit, "并发已编辑"), advance_chat_queue(fx.agent_a)
+    )
+    assert edit_dispatch["dispatched"] is True
+    assert [i["id"] for i in edit_dispatch["items"]] == [q_edit]
+    row_edit = next(r for r in await _queue_rows(fx.agent_a) if r["id"] == q_edit)
+    assert row_edit["status"] == "sent"
+    events = await _events(fx.agent_a)
+    if edit_race[0] == "ok":
+        assert row_edit["content"] == "并发已编辑"
+        assert events[-1]["payload"]["content"] == "并发已编辑"
+    else:
+        assert edit_race[1] == "chat.queue_already_sent"
+        assert row_edit["content"] == "竞争编辑"
+        assert events[-1]["payload"]["content"] == "竞争编辑"
+
+    # 3) 提升 vs 真实 dispatcher：提升先到则记 priority_order 并正常派发；派发先到则 409
+    promote_item = await _enqueue_direct(fx.agent_a, "竞争提升", f"race3-{uuid.uuid4().hex}")
+    q_promote = promote_item["queue"]["id"]
+    await _release_wakes(fx.agent_a)
+    promote_race, promote_dispatch = await asyncio.gather(
+        _promote(q_promote), advance_chat_queue(fx.agent_a)
+    )
+    assert promote_dispatch["dispatched"] is True
+    assert [i["id"] for i in promote_dispatch["items"]] == [q_promote]
+    row_promote = next(r for r in await _queue_rows(fx.agent_a) if r["id"] == q_promote)
+    assert row_promote["status"] == "sent"
+    if promote_race[0] == "ok":
+        assert promote_race[1]["promoted"] is True
+        assert row_promote["priority_order"] is not None
+    else:
+        assert promote_race[1] == "chat.queue_already_sent"
+        assert row_promote["priority_order"] is None
+
+    # 4) 取消 vs 真实 dispatcher：取消先到则不派发且重复取消幂等；派发先到则 409 不可假撤销
+    cancel_item = await _enqueue_direct(fx.agent_a, "竞争取消", f"race4-{uuid.uuid4().hex}")
+    q_cancel = cancel_item["queue"]["id"]
+    await _release_wakes(fx.agent_a)
+    events_before = len(await _events(fx.agent_a))
+    cancel_resp, cancel_dispatch = await asyncio.gather(
+        api_client.post(f"/api/v1/chat/queue/{q_cancel}/cancel", headers=headers),
+        advance_chat_queue(fx.agent_a),
+    )
+    row_cancel = next(r for r in await _queue_rows(fx.agent_a) if r["id"] == q_cancel)
+    if row_cancel["status"] == "cancelled":
+        assert cancel_resp.status_code == 200, cancel_resp.text
+        assert cancel_resp.json()["data"]["fact"]["cancelled"] is True
+        assert cancel_dispatch["dispatched"] is False
+        assert len(await _events(fx.agent_a)) == events_before
+        repeat = await api_client.post(
+            f"/api/v1/chat/queue/{q_cancel}/cancel", headers=headers
+        )
+        assert repeat.status_code == 200, repeat.text
+        assert repeat.json()["data"]["fact"]["cancelled"] is False
+    else:
+        assert row_cancel["status"] == "sent"
+        assert cancel_resp.status_code == 409, cancel_resp.text
+        assert cancel_resp.json()["data"]["code"] in {
+            "chat.queue_already_sent",
+            "chat.queue_in_progress",
+        }
+        assert cancel_dispatch["dispatched"] is True
+        assert len(await _events(fx.agent_a)) == events_before + 1
+
+    # 无论哪条分支，重复取消真库语义都需稳定幂等（另建 queued 项验证）
+    extra = await _enqueue_direct(fx.agent_a, "幂等取消", f"race5-{uuid.uuid4().hex}")
+    extra_id = extra["queue"]["id"]
+    first_cancel = await api_client.post(
+        f"/api/v1/chat/queue/{extra_id}/cancel", headers=headers
+    )
+    assert first_cancel.status_code == 200, first_cancel.text
+    assert first_cancel.json()["data"]["fact"]["cancelled"] is True
+    second_cancel = await api_client.post(
+        f"/api/v1/chat/queue/{extra_id}/cancel", headers=headers
+    )
+    assert second_cancel.status_code == 200, second_cancel.text
+    assert second_cancel.json()["data"]["fact"]["cancelled"] is False
+
+
+# ------------------------------------------------- 交付闸门 / 生命周期触发（awu 缺陷回归）
+
+
+async def _set_listener_online(agent_id: uuid.UUID, *, online: bool) -> None:
+    """夹具里的 listener 心跳时间；离线用明显超过 90s TTL 的过去时间。"""
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "UPDATE bridge_channel SET last_seen_at = "
+                + ("now()" if online else "now() - interval '10 minutes'")
+                + " WHERE agent_id = :aid AND kind = 'listener'"
+            ),
+            {"aid": agent_id},
+        )
+        await session.commit()
+
+
+async def _wake_state_rows(agent_id: uuid.UUID) -> list[dict]:
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT id, status, run_after, event_id FROM wake_queue "
+                    "WHERE agent_id = :aid ORDER BY id"
+                ),
+                {"aid": agent_id},
+            )
+        ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+async def _run_state_rows(agent_id: uuid.UUID) -> list[dict]:
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT id, state, session_id FROM run_record "
+                    "WHERE agent_id = :aid ORDER BY id"
+                ),
+                {"aid": agent_id},
+            )
+        ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+async def test_idle_healthy_listener_enqueue_claims_into_active_run(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """idle active + healthy listener：入队即派发；认领后成为 running run；运行中不并发。"""
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    async with session_scope() as session:
+        autoexec = (
+            await session.execute(
+                text("SELECT autoexec_enabled FROM agent WHERE id = :aid"),
+                {"aid": fx.agent_a},
+            )
+        ).scalar_one()
+        assert autoexec is False  # human directive 不受 autoexec（仅 held 下单）影响
+
+    first = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "在线空闲即处理", "client_message_id": f"idle0-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+    fact = first.json()["data"]["fact"]
+    assert fact["dispatched"] is True
+    assert fact["queue"]["status"] == "sent"
+    wakes = await _wake_state_rows(fx.agent_a)
+    assert len(wakes) == 1
+    assert wakes[0]["status"] == "queued"
+
+    claimed = await api_client.post(
+        "/api/v1/wakes/claim",
+        params={"agent_id": str(fx.agent_a), "limit": 10},
+        headers=_api_key_headers(fx.apikey_a),
+    )
+    assert claimed.status_code == 200, claimed.text
+    items = claimed.json()["data"]["items"]
+    assert len(items) == 1, claimed.text
+    assert items[0]["event_type"] == "human.directive"
+    assert items[0]["access"] == "full"
+    wakes = await _wake_state_rows(fx.agent_a)
+    assert wakes[0]["status"] == "running"
+    runs = await _run_state_rows(fx.agent_a)
+    assert len(runs) == 1
+    assert runs[0]["state"] == "running"
+    assert runs[0]["session_id"] == f"wake:{wakes[0]['id']}"
+
+    # 同一 agent 已有活跃 run：下一条留 queued，给明文 busy 原因，不并发 prompt
+    second = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "当前轮完成后", "client_message_id": f"idle1-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert second.status_code == 200, second.text
+    second_fact = second.json()["data"]["fact"]
+    assert second_fact["dispatched"] is False
+    assert second_fact["dispatch_reason"] == "busy"
+    assert second_fact["queue"]["status"] == "queued"
+    listed = await api_client.get("/api/v1/chat/queue", headers=headers)
+    assert listed.status_code == 200, listed.text
+    q_item = listed.json()["data"]["fact"]["items"][0]
+    assert q_item["id"] == second_fact["queue"]["id"]
+    assert q_item["delivery"] == {"deliverable": False, "blocked_reason": "busy"}
+    assert len(await _events(fx.agent_a)) == 1
+
+
+async def test_future_queued_wake_does_not_block_but_ready_wake_does(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """未来/退避中的 queued wake 不是当前活动轮（awu 误判根因）；ready queued 仍防并发。"""
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    cmid = f"future0-{uuid.uuid4().hex}"
+    first = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "先将生成未来唤醒", "client_message_id": cmid},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["data"]["fact"]["dispatched"] is True
+    wake_id = (await _wake_state_rows(fx.agent_a))[0]["id"]
+    async with session_scope() as session:
+        # 造出与 awu 现场同形的「未来到期的其它类型 queued wake」：
+        # 同类型 human.directive 有 pending wake 时 PublishEvent 会合并（不新增 wake），
+        # 这里改类型是为了让后续人类事件各自保留独立 wake，从而验证 busy 判定。
+        await session.execute(
+            text(
+                "UPDATE event SET type = 'market.news_flash' "
+                "WHERE id = (SELECT event_id FROM wake_queue WHERE id = :wid)"
+            ),
+            {"wid": wake_id},
+        )
+        await session.execute(
+            text(
+                "UPDATE wake_queue SET status = 'queued', "
+                "run_after = now() + interval '1 hour' WHERE id = :wid"
+            ),
+            {"wid": wake_id},
+        )
+        await session.commit()
+
+    # 该 queued wake 未来才到期（如行情/退避重试），不得把 idle agent 误判为 busy
+    second = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "不应被未来唤醒卡住", "client_message_id": f"future1-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert second.status_code == 200, second.text
+    second_fact = second.json()["data"]["fact"]
+    assert second_fact["dispatched"] is True
+    assert second_fact["queue"]["status"] == "sent"
+
+    # 新派发的 wake 是 ready queued（可被 listener 立刻认领）→ 后续消息必须等这一轮
+    third = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "等 ready 轮结束", "client_message_id": f"future2-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert third.status_code == 200, third.text
+    third_fact = third.json()["data"]["fact"]
+    assert third_fact["dispatched"] is False
+    assert third_fact["dispatch_reason"] == "busy"
+    assert third_fact["queue"]["status"] == "queued"
+
+    # listener 只能认领已到期的 ready wake，不会认领一小时后的未来项
+    claimed = await api_client.post(
+        "/api/v1/wakes/claim",
+        params={"agent_id": str(fx.agent_a), "limit": 10},
+        headers=_api_key_headers(fx.apikey_a),
+    )
+    assert claimed.status_code == 200, claimed.text
+    assert len(claimed.json()["data"]["items"]) == 1
+    waits = await _wake_state_rows(fx.agent_a)
+    assert [w["status"] for w in waits] == ["queued", "running"]
+
+
+async def test_listener_offline_keeps_queue_and_heartbeat_triggers_dispatch(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """无健康 listener 不消费/不丢；心跳上线后由 application 生命周期触发派发。"""
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    await _set_listener_online(fx.agent_a, online=False)
+
+    sent = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "等 listener 上线", "client_message_id": f"off0-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert sent.status_code == 200, sent.text
+    fact = sent.json()["data"]["fact"]
+    item_id = fact["queue"]["id"]
+    assert fact["dispatched"] is False
+    assert fact["dispatch_reason"] == "listener_offline"
+    assert fact["queue"]["status"] == "queued"
+    # 离线是观测原因，不是权限；不生成事件/唤醒、不丢队列项
+    assert await _events(fx.agent_a) == []
+    assert await _wake_state_rows(fx.agent_a) == []
+    listed = await api_client.get("/api/v1/chat/queue", headers=headers)
+    q_item = listed.json()["data"]["fact"]["items"][0]
+    assert q_item["id"] == item_id
+    assert q_item["attempts"] == 0
+    assert q_item["delivery"] == {
+        "deliverable": False,
+        "blocked_reason": "listener_offline",
+    }
+
+    # listener 心跳恢复在线：路由内触发应用层推进，无需等 3s 轮询或前端假刷新
+    beat = await api_client.post(
+        "/api/v1/agent/heartbeat",
+        json={"version": "test-listener"},
+        headers=_api_key_headers(fx.apikey_a),
+    )
+    assert beat.status_code == 200, beat.text
+    assert beat.json()["data"]["online"] is True
+    row = next(r for r in await _queue_rows(fx.agent_a) if r["id"] == item_id)
+    assert row["status"] == "sent"
+    assert row["attempts"] == 1
+    events = await _events(fx.agent_a)
+    assert len(events) == 1
+    assert events[0]["payload"]["content"] == "等 listener 上线"
+    wakes = await _wake_state_rows(fx.agent_a)
+    assert len(wakes) == 1 and wakes[0]["status"] == "queued"
+
+
+async def test_paused_agent_held_with_reason_then_resume_dispatches(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """暂停期间不认领/不消费/不丢队列；恢复 active 后由生命周期触发补送。"""
+    fx = chat_fixture
+    user_headers = _user_headers(fx)
+    headers = _owner_headers(fx, fx.agent_a)
+    paused = await api_client.post(
+        f"/api/v1/my/agents/{fx.agent_a}/status",
+        json={"status": "paused"},
+        headers=user_headers,
+    )
+    assert paused.status_code == 200, paused.text
+
+    sent = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "暂停期间排队", "client_message_id": f"pause0-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert sent.status_code == 200, sent.text
+    fact = sent.json()["data"]["fact"]
+    item_id = fact["queue"]["id"]
+    assert fact["dispatched"] is False
+    assert fact["dispatch_reason"] == "agent_paused"
+    assert fact["queue"]["status"] == "queued"
+    assert await _events(fx.agent_a) == []
+    assert await _wake_state_rows(fx.agent_a) == []
+
+    listed = await api_client.get("/api/v1/chat/queue", headers=headers)
+    q_item = listed.json()["data"]["fact"]["items"][0]
+    assert q_item["delivery"] == {
+        "deliverable": False,
+        "blocked_reason": "agent_paused",
+    }
+    assert q_item["can_edit"] is True and q_item["can_promote"] is True
+    # paused 下 listener 认领返回 paused（不取走事件）
+    claim = await api_client.post(
+        "/api/v1/wakes/claim",
+        params={"agent_id": str(fx.agent_a), "limit": 10},
+        headers=_api_key_headers(fx.apikey_a),
+    )
+    assert claim.status_code == 200, claim.text
+    assert claim.json()["data"]["paused"] is True
+    assert claim.json()["data"]["items"] == []
+
+    resumed = await api_client.post(
+        f"/api/v1/my/agents/{fx.agent_a}/status",
+        json={"status": "active"},
+        headers=user_headers,
+    )
+    assert resumed.status_code == 200, resumed.text
+    row = next(r for r in await _queue_rows(fx.agent_a) if r["id"] == item_id)
+    assert row["status"] == "sent"
+    assert row["attempts"] == 1
+    events = await _events(fx.agent_a)
+    assert len(events) == 1 and events[0]["payload"]["content"] == "暂停期间排队"
+
+
+async def test_disabled_and_deleted_agents_are_not_consumed_and_show_reason(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """停用/删除是终态：不为它们消费队列项或造假成功，状态查询带明确原因。"""
+    fx = chat_fixture
+    d_item = await _enqueue_direct(
+        fx.agent_a, "停用期间保留", f"disabled-{uuid.uuid4().hex}"
+    )
+    d_id = d_item["queue"]["id"]
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE agent SET status = 'disabled' WHERE id = :aid"),
+            {"aid": fx.agent_a},
+        )
+        await session.commit()
+    blocked = await advance_chat_queue(fx.agent_a)
+    assert blocked["dispatched"] is False
+    assert blocked["reason"] == "agent_disabled"
+    async with session_scope() as session:
+        listed = await ListChatQueue(SqlChatQueueRepository(session)).execute(
+            agent_id=fx.agent_a, scope="dm"
+        )
+    assert [i["id"] for i in listed["items"]] == [d_id]
+    assert listed["items"][0]["status"] == "queued"
+    assert listed["items"][0]["attempts"] == 0
+    assert listed["items"][0]["delivery"] == {
+        "deliverable": False,
+        "blocked_reason": "agent_disabled",
+    }
+    assert await _events(fx.agent_a) == []
+    assert await _wake_state_rows(fx.agent_a) == []
+
+    deleted_item = await _enqueue_direct(
+        fx.agent_b, "删除后保留", f"deleted-{uuid.uuid4().hex}"
+    )
+    deleted_id = deleted_item["queue"]["id"]
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE agent SET deleted_at = now() WHERE id = :aid"),
+            {"aid": fx.agent_b},
+        )
+        await session.commit()
+    gone = await advance_chat_queue(fx.agent_b)
+    assert gone["dispatched"] is False
+    assert gone["reason"] == "agent_deleted"
+    async with session_scope() as session:
+        listed_b = await ListChatQueue(SqlChatQueueRepository(session)).execute(
+            agent_id=fx.agent_b, scope="dm"
+        )
+    assert [i["id"] for i in listed_b["items"]] == [deleted_id]
+    assert listed_b["items"][0]["status"] == "queued"
+    assert listed_b["items"][0]["delivery"] == {
+        "deliverable": False,
+        "blocked_reason": "agent_deleted",
+    }
+    assert await _events(fx.agent_b) == []
+    assert await _wake_state_rows(fx.agent_b) == []
+
+
+async def test_wake_done_trigger_dispatches_priority_fifo_then_normal_fifo(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """运行中 promote 不打断当前轮；真实 wake.done 触发优先项 FIFO 再普通 FIFO。"""
+    fx = chat_fixture
+    owner = _owner_headers(fx, fx.agent_a)
+    agent_key = _api_key_headers(fx.apikey_a)
+
+    async def claim_one() -> dict:
+        resp = await api_client.post(
+            "/api/v1/wakes/claim",
+            params={"agent_id": str(fx.agent_a), "limit": 10},
+            headers=agent_key,
+        )
+        assert resp.status_code == 200, resp.text
+        items = resp.json()["data"]["items"]
+        assert len(items) == 1, resp.text
+        assert items[0]["event_type"] == "human.directive"
+        assert items[0]["access"] == "full"
+        return items[0]
+
+    async def finish(item: dict) -> None:
+        resp = await api_client.post(
+            "/api/v1/agent/wake/done",
+            json={
+                "session_id": item["session_id"],
+                "expected_run_id": item["run_id"],
+                "outcome": "acted",
+                "summary": "本轮完成",
+            },
+            headers=agent_key,
+        )
+        assert resp.status_code == 200, resp.text
+
+    first = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "当前轮占线", "client_message_id": f"run0-{uuid.uuid4().hex}"},
+        headers=owner,
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["data"]["fact"]["dispatched"] is True
+    active = await claim_one()
+    assert active["event_payload"]["content"] == "当前轮占线"
+
+    queued_ids: list[int] = []
+    for idx, body_text in enumerate(["优先四", "普通二", "优先三", "普通三"], start=1):
+        resp = await api_client.post(
+            "/api/v1/messages",
+            json={"content": body_text, "client_message_id": f"run{idx}-{uuid.uuid4().hex}"},
+            headers=owner,
+        )
+        assert resp.status_code == 200, resp.text
+        fact = resp.json()["data"]["fact"]
+        assert fact["dispatched"] is False
+        assert fact["dispatch_reason"] == "busy"
+        queued_ids.append(fact["queue"]["id"])
+    q4, q2, q3, q5 = queued_ids
+    # 提升顺序决定优先 FIFO：先提升 q3（文本“优先三”），再提升 q4（文本“优先四”）；
+    # 再做一次真实队列顺序：promote 不改正文、不打断当前正在运行的轮。
+    p3 = await api_client.post(
+        f"/api/v1/chat/queue/{q3}/promote",
+        json={"expected_version": 0},
+        headers=owner,
+    )
+    assert p3.status_code == 200, p3.text
+    assert p3.json()["data"]["fact"]["dispatched"] is False
+    p4 = await api_client.post(
+        f"/api/v1/chat/queue/{q4}/promote",
+        json={"expected_version": 0},
+        headers=owner,
+    )
+    assert p4.status_code == 200, p4.text
+    assert p4.json()["data"]["fact"]["priority_order"] == 2
+    assert len(await _events(fx.agent_a)) == 1
+    assert (await _wake_state_rows(fx.agent_a))[0]["status"] == "running"
+
+    # 当前轮真正 wake.done 收尾后，由生命周期钩子立即派发第一个优先项（按提升时间）
+    await finish(active)
+    rows = {r["id"]: r for r in await _queue_rows(fx.agent_a)}
+    assert rows[q3]["status"] == "sent"
+    assert rows[q4]["status"] == "queued"
+    assert rows[q2]["status"] == "queued"
+    assert rows[q5]["status"] == "queued"
+    assert [e["payload"]["content"] for e in await _events(fx.agent_a)] == [
+        "当前轮占线",
+        "优先三",
+    ]
+
+    second = await claim_one()
+    assert second["event_payload"]["content"] == "优先三"
+    await finish(second)
+    rows = {r["id"]: r for r in await _queue_rows(fx.agent_a)}
+    assert rows[q4]["status"] == "sent"
+    assert rows[q2]["status"] == "queued"
+    assert rows[q5]["status"] == "queued"
+    assert [e["payload"]["content"] for e in await _events(fx.agent_a)][-1] == "优先四"
+
+    third = await claim_one()
+    assert third["event_payload"]["content"] == "优先四"
+    await finish(third)
+    rows = {r["id"]: r for r in await _queue_rows(fx.agent_a)}
+    # 优先项全部发完，恢复普通队列原 FIFO：q2 在 q5 前
+    assert rows[q2]["status"] == "sent"
+    assert rows[q5]["status"] == "queued"
+    assert [e["payload"]["content"] for e in await _events(fx.agent_a)][-1] == "普通二"
+
+    fourth = await claim_one()
+    assert fourth["event_payload"]["content"] == "普通二"
+    await finish(fourth)
+    rows = {r["id"]: r for r in await _queue_rows(fx.agent_a)}
+    assert rows[q5]["status"] == "sent"
+    assert [e["payload"]["content"] for e in await _events(fx.agent_a)][-1] == "普通三"

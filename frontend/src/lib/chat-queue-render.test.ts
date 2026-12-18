@@ -51,6 +51,21 @@ export const TooltipTrigger = ({ children }) => h(React.Fragment, null, children
 export const TooltipContent = ({ children }) => h(React.Fragment, null, children);
 export const Switch = ({ checked, onCheckedChange, ...rest }) =>
   h("button", { ...rest, role: "switch", "aria-checked": checked });
+export const Label = ({ children, ...rest }) => h("label", rest, children);
+export const Dialog = ({ open, children }) =>
+  open ? h(React.Fragment, null, children) : null;
+export const DialogContent = ({ children, ...rest }) =>
+  h("div", { role: "dialog", ...rest }, children);
+export const DialogHeader = ({ children }) => h("div", null, children);
+export const DialogTitle = ({ children }) => h("h2", null, children);
+export const DialogDescription = ({ children }) => h("p", null, children);
+export const DialogFooter = ({ children }) => h("div", null, children);
+export const DropdownMenu = ({ children }) => h("div", null, children);
+export const DropdownMenuTrigger = ({ children }) => children;
+export const DropdownMenuContent = ({ children, ...rest }) =>
+  h("div", { role: "menu", ...rest }, children);
+export const DropdownMenuItem = ({ children, disabled, ...rest }) =>
+  h("button", { type: "button", role: "menuitem", disabled, ...rest }, children);
 `);
 
 const chatStubModule = dataModule(`
@@ -92,6 +107,9 @@ const uiSpecifiers = new Set([
   "@/components/ui/popover",
   "@/components/ui/tooltip",
   "@/components/ui/switch",
+  "@/components/ui/label",
+  "@/components/ui/dialog",
+  "@/components/ui/dropdown-menu",
 ]);
 
 registerHooks({
@@ -324,7 +342,7 @@ const SAMPLE_ITEMS: QueueDisplayItem[] = [
   { id: "q4", clientMessageId: "c-q4", content: "第五条", attachments: [], createdAt: 5, status: "failed", error: "网络异常，发送失败", label: "发送失败", source: "local", canRetry: true, canRemove: true },
 ];
 
-test("ChatQueuePanel：超过 3 条默认只显示最新 3 条并折叠数量，错误条目可重试/移除", () => {
+test("ChatQueuePanel：超过 3 条默认只显示最新 3 条并折叠数量，错误条目可重试/删除", () => {
   const html = renderToStaticMarkup(
     createElement(ChatQueuePanel, {
       items: SAMPLE_ITEMS,
@@ -347,7 +365,10 @@ test("ChatQueuePanel：超过 3 条默认只显示最新 3 条并折叠数量，
   assert.match(html, /第五条/);
   assert.match(html, /网络异常，发送失败/);
   assert.match(html, /aria-label="重试排队消息：第五条"/);
-  assert.match(html, /aria-label="移除排队消息：第五条"/);
+  assert.match(html, /aria-label="删除排队消息：第五条"/);
+  assert.match(html, /group-hover:flex/);
+  assert.match(html, /group-focus-within:flex/);
+  assert.match(html, /aria-label="更多队列操作：第五条"/);
   assert.match(html, /等当前轮完成/);
 });
 
@@ -375,7 +396,230 @@ test("ChatQueuePanel：暂停时提供继续发送且保留队列；离线 serve
   assert.match(html, /离线待发送/);
   assert.match(html, /上线后处理/);
   assert.match(html, /已保留/);
-  assert.doesNotMatch(html, /aria-label="移除排队消息：第四条"/);
+  assert.doesNotMatch(html, /aria-label="删除排队消息：第四条"/);
+});
+
+const SERVER_QUEUED_ITEMS: QueueDisplayItem[] = [
+  {
+    id: "server:queue:10",
+    clientMessageId: "cm-10",
+    content: "最早普通项",
+    attachments: [],
+    createdAt: 1,
+    source: "server",
+    status: "waiting",
+    label: "已排队",
+    serverState: "queued",
+    version: 2,
+    priorityOrder: null,
+    isPriority: false,
+    canEdit: true,
+    canPromote: true,
+    canRetry: false,
+    canRemove: true,
+    delivery: { deliverable: false, blocked_reason: "busy" },
+  },
+  {
+    id: "server:queue:12",
+    clientMessageId: "cm-12",
+    content: "已提升优先项",
+    attachments: [{ storage_key: "k", name: "研报.pdf", size_bytes: 12, mime: "application/pdf", kind: "file" }],
+    attachmentNames: ["研报.pdf"],
+    createdAt: 3,
+    source: "server",
+    status: "waiting",
+    label: "已排队",
+    serverState: "queued",
+    version: 1,
+    priorityOrder: 1,
+    isPriority: true,
+    canEdit: true,
+    canPromote: false,
+    canRetry: false,
+    canRemove: true,
+    delivery: { deliverable: false, blocked_reason: "busy" },
+  },
+  {
+    id: "server:queue:11",
+    clientMessageId: "cm-11",
+    content: "第二普通项",
+    attachments: [],
+    createdAt: 2,
+    source: "server",
+    status: "waiting",
+    label: "已排队",
+    serverState: "queued",
+    version: 0,
+    priorityOrder: null,
+    isPriority: false,
+    canEdit: true,
+    canPromote: true,
+    canRetry: false,
+    canRemove: true,
+    delivery: { deliverable: false, blocked_reason: "busy" },
+  },
+];
+
+test("ChatQueuePanel：服务端 queued 项 hover/focus/触屏提供编辑、立即发送、删除且优先项标注当前轮结束后发送", () => {
+  const html = renderToStaticMarkup(
+    createElement(ChatQueuePanel, {
+      items: SERVER_QUEUED_ITEMS,
+      paused: false,
+      busy: false,
+      activeTurn: true,
+      offline: false,
+      budgetBlocked: null,
+      onRetry: () => {},
+      onRemove: () => {},
+      onEdit: () => {},
+      onPromote: () => {},
+      onResume: () => {},
+    }),
+  );
+  assert.match(html, /aria-label="编辑排队消息：已提升优先项"/);
+  assert.match(html, /aria-label="立即发送排队消息：最早普通项"/);
+  assert.match(html, /aria-label="删除排队消息：已提升优先项"/);
+  assert.match(html, /aria-label="更多队列操作：已提升优先项"/);
+  assert.match(html, /class="[^"]*group-hover:flex[^"]*group-focus-within:flex[^"]*"/);
+  assert.match(html, /\[@media\(hover:hover\)\]:hidden/);
+  assert.match(html, /data-priority="true"/);
+  assert.match(html, /优先 · 当前轮结束后发送/);
+  assert.match(html, /data-queue-item="server:queue:12" data-priority="true"/);
+  assert.match(html, /等当前轮完成/);
+  assert.doesNotMatch(html, /已打断|已暂停|steer|resume/);
+  // 已提升项不再显示「立即发送」；附件计数保留
+  assert.doesNotMatch(html, /aria-label="立即发送排队消息：已提升优先项"/);
+  assert.match(html, /研报\.pdf/);
+  // 服务端顺序优先项在前，普通项保持原 FIFO，不按 createdAt 重排
+  const firstPriority = html.indexOf("已提升优先项");
+  const ordinary = html.indexOf("最早普通项");
+  assert.ok(firstPriority >= 0 && ordinary > firstPriority);
+});
+
+test("ChatQueuePanel：已 claim/不可操作项不提供编辑与立即发送，只保留可用动作", () => {
+  const claimed: QueueDisplayItem[] = [
+    {
+      ...SERVER_QUEUED_ITEMS[0],
+      id: "server:queue:20",
+      clientMessageId: "cm-20",
+      content: "派发中消息",
+      status: "waiting",
+      label: "派发中",
+      serverState: "claimed",
+      canEdit: false,
+      canPromote: false,
+      canRemove: false,
+    },
+  ];
+  const html = renderToStaticMarkup(
+    createElement(ChatQueuePanel, {
+      items: claimed,
+      paused: false,
+      busy: false,
+      activeTurn: true,
+      offline: false,
+      budgetBlocked: null,
+      onRetry: () => {},
+      onRemove: () => {},
+      onEdit: () => {},
+      onPromote: () => {},
+      onResume: () => {},
+    }),
+  );
+  assert.match(html, /正在投递指令/);
+  assert.doesNotMatch(html, /aria-label="编辑排队消息：派发中消息"/);
+  assert.doesNotMatch(html, /aria-label="立即发送排队消息：派发中消息"/);
+  assert.doesNotMatch(html, /aria-label="删除排队消息：派发中消息"/);
+});
+
+test("ChatQueuePanel：有优先项时默认 3 条仍保留优先项并按队列顺序展示", () => {
+  const items: QueueDisplayItem[] = [
+    { ...SERVER_QUEUED_ITEMS[1], id: "server:queue:31", clientMessageId: "cm-31", content: "优先一", priorityOrder: 1 },
+    { ...SERVER_QUEUED_ITEMS[1], id: "server:queue:32", clientMessageId: "cm-32", content: "优先二", priorityOrder: 2 },
+    { ...SERVER_QUEUED_ITEMS[0], id: "server:queue:33", clientMessageId: "cm-33", content: "普通一" },
+    { ...SERVER_QUEUED_ITEMS[0], id: "server:queue:34", clientMessageId: "cm-34", content: "普通二" },
+    { ...SERVER_QUEUED_ITEMS[0], id: "server:queue:35", clientMessageId: "cm-35", content: "普通三" },
+  ];
+  const html = renderToStaticMarkup(
+    createElement(ChatQueuePanel, {
+      items,
+      paused: false,
+      busy: false,
+      activeTurn: false,
+      offline: false,
+      budgetBlocked: null,
+      onRetry: () => {},
+      onRemove: () => {},
+      onEdit: () => {},
+      onPromote: () => {},
+      onResume: () => {},
+    }),
+  );
+  assert.match(html, /待发队列 · 共 5 条/);
+  assert.match(html, /展开 · 另有 2 条/);
+  assert.match(html, /优先一/);
+  assert.match(html, /优先二/);
+  assert.match(html, /普通三/);
+  assert.doesNotMatch(html, /普通一/);
+  assert.doesNotMatch(html, /普通二/);
+  assert.ok(html.indexOf("优先一") < html.indexOf("优先二"));
+  assert.ok(html.indexOf("优先二") < html.indexOf("普通三"));
+});
+
+test("ChatQueuePanel：服务端 delivery 原因优先于 presence/activeTurn，暂停/离线/停用如实展示", () => {
+  const items: QueueDisplayItem[] = [
+    {
+      ...SERVER_QUEUED_ITEMS[0],
+      id: "server:queue:40",
+      content: "暂停项",
+      delivery: { deliverable: false, blocked_reason: "agent_paused" },
+    },
+    {
+      ...SERVER_QUEUED_ITEMS[1],
+      id: "server:queue:41",
+      content: "离线优先项",
+      delivery: { deliverable: false, blocked_reason: "listener_offline" },
+    },
+    {
+      ...SERVER_QUEUED_ITEMS[0],
+      id: "server:queue:42",
+      content: "停用项",
+      delivery: { deliverable: false, blocked_reason: "agent_disabled" },
+    },
+  ];
+  const render = (offline: boolean) =>
+    renderToStaticMarkup(
+      createElement(ChatQueuePanel, {
+        items,
+        paused: false,
+        busy: false,
+        activeTurn: true,
+        offline,
+        budgetBlocked: null,
+        onRetry: () => {},
+        onRemove: () => {},
+        onEdit: () => {},
+        onPromote: () => {},
+        onResume: () => {},
+      })
+    );
+  // 浏览器 presence 仍显示在线时，也不能覆盖服务端 listener_offline 判定或把优先项说成
+  // “当前轮结束后发送”；暂停/停用项必须显示真实阻断原因。
+  const staleOnline = render(false);
+  assert.match(staleOnline, /监听端离线，上线后发送/);
+  assert.match(staleOnline, /离线待发送/);
+  assert.match(staleOnline, /Agent 已暂停，恢复后发送/);
+  assert.match(staleOnline, /Agent 已停用，不会发送/);
+  assert.doesNotMatch(staleOnline, /优先 · 当前轮结束后发送/);
+  assert.doesNotMatch(staleOnline, /等当前轮完成/);
+  assert.doesNotMatch(staleOnline, /上线后处理/);
+
+  // presence 离线时也只有服务端判定 listener_offline 的项显示“离线待发送”。
+  const presenceOffline = render(true);
+  assert.equal((presenceOffline.match(/离线待发送/g) ?? []).length, 1);
+  assert.match(presenceOffline, /Agent 已暂停，恢复后发送/);
+  assert.match(presenceOffline, /Agent 已停用，不会发送/);
+  assert.doesNotMatch(presenceOffline, /上线后处理/);
 });
 
 test("ChatQueuePanel：合并批次超预算给出提示与切回逐条入口", () => {

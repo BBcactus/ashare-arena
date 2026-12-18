@@ -247,6 +247,60 @@ export function useRetryRoomQueueItem(roomId: number | null) {
   });
 }
 
+/** 编辑本房间仍在排队的消息（仅 queued，version CAS；附件保留）。 */
+export function useEditRoomQueueItem(roomId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      itemId,
+      content,
+      expectedVersion,
+    }: {
+      itemId: number;
+      content: string;
+      expectedVersion: number;
+    }) =>
+      apiPost(`/rooms/${roomId}/queue/${itemId}/edit`, {
+        content,
+        expected_version: expectedVersion,
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "queue"] });
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
+    },
+    onError: () => {
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "queue"] });
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
+    },
+  });
+}
+
+/** 「立即发送」：设为当前轮结束后的优先下一项（不是 pause/steer/中断）。 */
+export function usePromoteRoomQueueItem(roomId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      itemId,
+      expectedVersion,
+    }: {
+      itemId: number;
+      expectedVersion?: number;
+    }) =>
+      apiPost(
+        `/rooms/${roomId}/queue/${itemId}/promote`,
+        expectedVersion == null ? {} : { expected_version: expectedVersion }
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "queue"] });
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
+    },
+    onError: () => {
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "queue"] });
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
+    },
+  });
+}
+
 /** 群聊中断某个 agent 的当前轮（按 batch 所属 agent 发 agent 通道）。 */
 export function useCancelRoomTurn(roomId: number | null) {
   const qc = useQueryClient();

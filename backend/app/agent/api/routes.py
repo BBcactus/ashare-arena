@@ -44,8 +44,10 @@ from app.agent.application.chat_queue import (
     CHAT_QUEUE_DEFAULT_LIMIT,
     CHAT_QUEUE_MAX_LIMIT,
     CancelChatQueueItem,
+    EditChatQueueItem,
     EnqueueDirectMessage,
     ListChatQueue,
+    PromoteChatQueueItem,
     RetryChatQueueItem,
     advance_chat_queue,
 )
@@ -437,6 +439,19 @@ class ChatBody(BaseModel):
     queue_mode: Literal["one-by-one", "merged"] | None = None
     trace_id: str | None = Field(None, max_length=64)
     attachments: list[ChatAttachmentBody] = Field(default_factory=list)
+
+
+class QueueEditBody(BaseModel):
+    """编辑 queued 队列项正文；`expected_version` 做乐观并发 CAS。"""
+
+    content: str = Field(default="", max_length=4000)
+    expected_version: int = Field(ge=0)
+
+
+class QueuePromoteBody(BaseModel):
+    """「立即发送」：设为当前轮结束后的优先下一项（可选版本 CAS）。"""
+
+    expected_version: int | None = Field(default=None, ge=0)
 
 
 class ChatChunkBody(BaseModel):
@@ -1072,7 +1087,7 @@ async def cancel_chat_queue_item(item_id: int, identity: OwnerIdentityDep):
     agent_id = identity.agent.id
     async with session_scope() as session:
         fact = await CancelChatQueueItem(SqlChatQueueRepository(session)).execute(
-            item_id, agent_id=agent_id
+            item_id, agent_id=agent_id, scope="dm"
         )
         if fact["cancelled"]:
             await audit_record(
@@ -1099,7 +1114,7 @@ async def retry_chat_queue_item(item_id: int, identity: OwnerIdentityDep):
     agent_id = identity.agent.id
     async with session_scope() as session:
         fact = await RetryChatQueueItem(SqlChatQueueRepository(session)).execute(
-            item_id, agent_id=agent_id
+            item_id, agent_id=agent_id, scope="dm"
         )
         await audit_record(
             session,
@@ -1135,6 +1150,103 @@ async def retry_chat_queue_item(item_id: int, identity: OwnerIdentityDep):
         fact["dispatched"] = False
         fact["dispatch_reason"] = dispatch.get("reason") or "queued"
     return ok(fact=fact, evidence="chat_queue_item.status=queued + 空闲时立即派发")
+
+
+@router.post("/chat/queue/{item_id}/edit")
+async def edit_chat_queue_item(
+    item_id: int, body: QueueEditBody, identity: OwnerIdentityDep
+):
+    """编辑仍在排队的单聊消息（仅 queued；原 id/幂等键/附件保留，version CAS）。"""
+    agent_id = identity.agent.id
+    async with session_scope() as session:
+        fact = await EditChatQueueItem(
+            SqlChatQueueRepository(session),
+            chat_repo=SqlAgentRepository(session),
+        ).execute(
+            item_id,
+            agent_id=agent_id,
+            scope="dm",
+            content=body.content,
+            expected_version=body.expected_version,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(agent_id),
+                action="chat.queue_edit",
+                subject_type="chat_queue_item",
+                subject_id=str(item_id),
+                result="success",
+                detail={
+                    "client_message_id": fact["item"].get("client_message_id"),
+                    "version": fact["item"].get("version"),
+                    "attachments_kept": fact.get("attachments_kept", 0),
+                },
+            ),
+        )
+        await session.commit()
+    return ok(
+        fact=fact,
+        evidence="chat_queue_item.content 已更新（仅 queued；version CAS；附件保留）",
+    )
+
+
+@router.post("/chat/queue/{item_id}/promote")
+async def promote_chat_queue_item(
+    item_id: int, body: QueuePromoteBody, identity: OwnerIdentityDep
+):
+    """把 queued 项设为当前轮完成后的优先下一项（不是 pause/steer/中断）。"""
+    agent_id = identity.agent.id
+    async with session_scope() as session:
+        fact = await PromoteChatQueueItem(SqlChatQueueRepository(session)).execute(
+            item_id,
+            agent_id=agent_id,
+            scope="dm",
+            expected_version=body.expected_version,
+        )
+        if fact["promoted"]:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="owner",
+                    actor_id=str(agent_id),
+                    action="chat.queue_promote",
+                    subject_type="chat_queue_item",
+                    subject_id=str(item_id),
+                    result="success",
+                    detail={
+                        "client_message_id": fact["item"].get("client_message_id"),
+                        "priority_order": fact["priority_order"],
+                        "version": fact["item"].get("version"),
+                    },
+                ),
+            )
+        await session.commit()
+    dispatch = await _safe_advance_queue(agent_id)
+    fact["dispatch"] = _queue_dispatch_summary(dispatch)
+    matched = next(
+        (
+            item
+            for item in (dispatch.get("items") or [])
+            if item.get("id") == fact["item"]["id"]
+        ),
+        None,
+    )
+    if matched is not None:
+        fact["item"] = matched
+        fact["dispatched"] = True
+        fact["event_id"] = dispatch.get("event_id")
+        fact["batch_id"] = dispatch.get("batch_id")
+        fact["woken_agents"] = list(dispatch.get("woken_agents") or [])
+        fact["merged"] = bool(dispatch.get("merged"))
+    else:
+        fact["dispatched"] = False
+        fact["dispatch_reason"] = dispatch.get("reason") or "queued"
+    return ok(
+        fact=fact,
+        evidence="已设为当前轮结束后的优先下一项（不打断当前轮；空闲时才立即派发）",
+    )
 
 
 @router.post("/chat/messages")

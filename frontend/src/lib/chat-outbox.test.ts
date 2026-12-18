@@ -300,6 +300,7 @@ function serverItem(
     claimed_at: null,
     can_cancel: true,
     can_retry: false,
+    delivery: { deliverable: false, blocked_reason: "busy" },
     ...patch,
   };
 }
@@ -378,4 +379,84 @@ test("服务端队列合并：同 client_message_id 让位服务端真实状态�
   );
   assert.equal(merged.filter((row) => row.clientMessageId === "cm-1").length, 1);
   assert.equal(merged.find((row) => row.clientMessageId === "cm-local")?.canRemove, true);
+});
+
+test("服务端队列合并：保留服务端优先顺序、编辑/提升能力，不按 createdAt 重排", () => {
+  const base = buildQueueDisplay(
+    [
+      item("cm-old", "本机旧项", { createdAt: 1 }),
+      item("cm-3", "本地重复", { createdAt: 99 }),
+    ],
+    []
+  );
+  const merged = mergeServerQueueDisplay(base, [
+    serverItem(3, {
+      content: "已提升",
+      version: 4,
+      priority_order: 1,
+      can_edit: true,
+      can_promote: false,
+    }),
+    serverItem(1, {
+      content: "普通",
+      version: 2,
+      priority_order: null,
+      can_edit: true,
+      can_promote: true,
+    }),
+    serverItem(2, {
+      content: "已派发",
+      status: "claimed",
+      priority_order: null,
+      can_edit: false,
+      can_promote: false,
+      can_cancel: false,
+    }),
+    serverItem(4, {
+      content: "已取消",
+      status: "cancelled",
+      can_cancel: false,
+    }),
+  ]);
+  assert.deepEqual(
+    merged.map((row) => [
+      row.id,
+      row.content,
+      row.version,
+      row.priorityOrder,
+      row.isPriority,
+      row.canEdit,
+      row.canPromote,
+      row.canRemove,
+    ]),
+    [
+      ["server:queue:3", "已提升", 4, 1, true, true, false, true],
+      ["server:queue:1", "普通", 2, null, false, true, true, true],
+      ["server:queue:2", "已派发", 0, null, false, false, false, false],
+      ["local:cm-old", "本机旧项", 0, null, false, true, false, true],
+    ]
+  );
+});
+
+test("服务端队列列表透传真实 delivery 闸门原因，供面板展示真实不可投递状态", () => {
+  const rows = buildServerQueueDisplay([
+    serverItem(1, {
+      delivery: { deliverable: false, blocked_reason: "listener_offline" },
+    }),
+    serverItem(2, {
+      priority_order: 1,
+      delivery: { deliverable: false, blocked_reason: "agent_paused" },
+    }),
+    serverItem(3, {
+      delivery: { deliverable: true, blocked_reason: null },
+    }),
+  ]);
+  assert.deepEqual(
+    rows.map((row) => row.delivery),
+    [
+      { deliverable: false, blocked_reason: "listener_offline" },
+      { deliverable: false, blocked_reason: "agent_paused" },
+      { deliverable: true, blocked_reason: null },
+    ]
+  );
 });

@@ -6,6 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -258,6 +259,13 @@ class ChatQueueItemRow(Base):
         UniqueConstraint("idempotency_key", name="uq_chat_queue_item_idempotency"),
         Index("ix_chat_queue_agent_status_id", "agent_id", "status", "id"),
         Index("ix_chat_queue_scope_room_status_id", "scope", "room_id", "status", "id"),
+        Index(
+            "uq_chat_queue_priority_order",
+            "agent_id",
+            "priority_order",
+            unique=True,
+            postgresql_where=text("priority_order IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -291,6 +299,12 @@ class ChatQueueItemRow(Base):
     )
     sent_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    #: 乐观并发版本：编辑/提升/状态变更都 +1，CAS 用（item 537）
+    version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
+    #: 提升顺序号（同一 agent 单调递增，None=普通队列项）；只影响当前轮结束后的领取顺序
+    priority_order: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class AgentConversation(Base):

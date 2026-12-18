@@ -51,7 +51,9 @@ import {
   useCancelRoomQueueItem,
   useCancelRoomTurn,
   useDissolveRoom,
+  useEditRoomQueueItem,
   useMarkRoomRead,
+  usePromoteRoomQueueItem,
   useRecallRoomMessage,
   useRemoveRoomMember,
   useRenameRoom,
@@ -74,6 +76,7 @@ import { useRoomTurnStreams } from "@/lib/room-turn-stream";
 import { MAX_ROOM_CHARS } from "@/lib/chat-limits";
 import {
   mergeServerQueueDisplay,
+  type QueueDisplayItem,
   type ServerPendingItem,
 } from "@/lib/chat-outbox";
 import { useChatOutbox } from "@/hooks/use-chat-outbox";
@@ -132,6 +135,8 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const serverQueue = useRoomQueue(roomId);
   const retryQueueItem = useRetryRoomQueueItem(roomId);
   const cancelQueueItem = useCancelRoomQueueItem(roomId);
+  const editQueueItem = useEditRoomQueueItem(roomId);
+  const promoteQueueItem = usePromoteRoomQueueItem(roomId);
 
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
@@ -291,15 +296,52 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     }
     outbox.retry(clientMessageId);
   };
-  const removeQueuedItem = (id: string) => {
+  const removeQueuedItem = async (id: string) => {
     const match = /^server:queue:(\d+)$/.exec(id);
     if (match) {
-      cancelQueueItem.mutate(Number(match[1]), {
-        onError: (error) => toast.error((error as Error).message),
-      });
+      const res = (await cancelQueueItem.mutateAsync(Number(match[1]))) as {
+        fact?: { cancelled?: boolean; reason?: string };
+      };
+      if (res.fact?.cancelled) toast.success("已从队列移除");
+      else if (res.fact?.reason === "already_cancelled")
+        toast.info("这条消息已从队列移除");
       return;
     }
     outbox.remove(id);
+    toast.success("已从队列移除");
+  };
+  const editQueuedItem = async (item: QueueDisplayItem, content: string) => {
+    const match = /^server:queue:(\d+)$/.exec(item.id);
+    if (!match) throw new Error("这条消息尚未进入服务端队列，无法编辑");
+    const res = await editQueueItem.mutateAsync({
+      itemId: Number(match[1]),
+      content,
+      expectedVersion: item.version ?? 0,
+    });
+    const fact = (res as { fact?: { edited?: boolean } }).fact;
+    if (fact?.edited) toast.success("已更新排队消息，原附件与队列位置保持不变");
+  };
+  const promoteQueuedItem = async (item: QueueDisplayItem) => {
+    const match = /^server:queue:(\d+)$/.exec(item.id);
+    if (!match) throw new Error("这条消息尚未进入服务端队列，无法立即发送");
+    const res = await promoteQueueItem.mutateAsync({
+      itemId: Number(match[1]),
+      expectedVersion: item.version,
+    });
+    const fact = (
+      res as {
+        fact?: { promoted?: boolean; dispatched?: boolean; reason?: string };
+      }
+    ).fact;
+    if (fact?.promoted) {
+      toast.success(
+        fact.dispatched
+          ? "当前无进行中轮次，已立即发送"
+          : "已设为当前轮结束后的优先下一项"
+      );
+    } else if (fact?.reason === "already_priority") {
+      toast.info("这条消息已经是优先项");
+    }
   };
   const cancelActiveTurn = () => {
     // 中断只发当前轮的 cancel 事件；排队消息留在服务端队列，不丢也不声称 pause/恢复
@@ -504,12 +546,21 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
         items={queueRows}
         paused={outbox.paused}
         busy={
-          outbox.busy || cancelQueueItem.isPending || retryQueueItem.isPending
+          outbox.busy ||
+          cancelQueueItem.isPending ||
+          retryQueueItem.isPending ||
+          editQueueItem.isPending ||
+          promoteQueueItem.isPending
         }
         activeTurn={turnRunning}
         budgetBlocked={outbox.budgetBlocked}
         onRetry={retryQueuedItem}
         onRemove={removeQueuedItem}
+        onEdit={editQueuedItem}
+        onPromote={promoteQueuedItem}
+        onRefresh={() => {
+          void serverQueue.refetch();
+        }}
         onResume={outbox.resume}
       />
 

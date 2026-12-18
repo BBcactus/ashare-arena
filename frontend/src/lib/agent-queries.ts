@@ -123,6 +123,10 @@ export interface ChatQueueActionFact {
   item: ServerQueueItemFact;
   cancelled?: boolean;
   queued?: boolean;
+  edited?: boolean;
+  promoted?: boolean;
+  priority_order?: number | null;
+  attachments_kept?: number;
   reason?: string;
   dispatched?: boolean;
   dispatch_reason?: string;
@@ -183,6 +187,69 @@ export function useRetryChatQueueItem(agentId: AgentId | null) {
       void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
       void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
       void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+    },
+  });
+}
+
+/**
+ * 编辑仍在排队的单聊消息：带 `expected_version` 做乐观并发 CAS，
+ * 成功后原队列项 id/幂等键/附件保留，不生成第二条消息。
+ */
+export function useEditChatQueueItem(agentId: AgentId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      itemId,
+      content,
+      expectedVersion,
+    }: {
+      itemId: number;
+      content: string;
+      expectedVersion: number;
+    }) =>
+      apiPost<ToolResult<ChatQueueActionFact>>(
+        `/chat/queue/${itemId}/edit`,
+        { content, expected_version: expectedVersion },
+        { agentId }
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+    },
+    onError: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+    },
+  });
+}
+
+/**
+ * 「立即发送」：仅把 queued 项提升为当前轮结束后的优先下一项，
+ * 不中断当前 model/tool turn，也不是 ACP pause/steer/resume。
+ */
+export function usePromoteChatQueueItem(agentId: AgentId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      itemId,
+      expectedVersion,
+    }: {
+      itemId: number;
+      expectedVersion?: number;
+    }) =>
+      apiPost<ToolResult<ChatQueueActionFact>>(
+        `/chat/queue/${itemId}/promote`,
+        expectedVersion == null ? {} : { expected_version: expectedVersion },
+        { agentId }
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+    },
+    onError: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
     },
   });
 }

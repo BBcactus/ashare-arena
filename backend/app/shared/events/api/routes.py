@@ -1021,6 +1021,9 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
                     wake.status if wake is not None else None,
                 )
                 return api_ok(expired_receipt_fact())
+        advance_after_wake = False
+        skip_complete = False
+        used_receipts = False
         if not body.attempt_executed:
             # 本轮根本没跑：关账记真实原因，唤醒回队列且不消耗尝试额度。
             # 这种收尾不能带 run_id——带了就是「跑过并交回执」，与语义冲突。
@@ -1031,55 +1034,62 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
                 reason=body.summary[:200] or "上游未执行，本轮回队列",
                 expected_run_id=body.expected_run_id,
             )
-            return api_ok(fact)
-        if wake and wake.item_receipts:
-            if body.run_id is None:
-                raise InvalidArgument("批次回执须带 Prompt 中的运行编号 run_id")
-            missing, outcome, public_summary = await record_results(
-                session,
-                wake,
-                body.run_id,
-                [r.model_dump() for r in body.event_results or []],
-            )
-            if missing:
-                if body.finish_attempt:
-                    # 优先用 listener 报上来的原始原因（如 CLI 崩溃的 stderr 尾巴），
-                    # 让人一眼看出这轮为什么没交回执；listener 没给才用兜底文案。
-                    await FailWake(store).execute(
-                        wake_id=wake.id,
-                        run_id=body.run_id,
-                        reason=body.summary[:200] or "缺少逐事件回执",
-                        usage=body.to_usage(),
-                        unmeasured_charge=settings.budget_unmeasured_run_tokens,
-                    )
-                return api_ok(
-                    {
+            # 本轮已收尾（wake 即使延后重试也已是未来项），允许排队的用户消息，
+            # 不能等到 3s 恢复扫描才发现空闲。
+            advance_after_wake = True
+        else:
+            if wake and wake.item_receipts:
+                used_receipts = True
+                if body.run_id is None:
+                    raise InvalidArgument("批次回执须带 Prompt 中的运行编号 run_id")
+                missing, outcome, public_summary = await record_results(
+                    session,
+                    wake,
+                    body.run_id,
+                    [r.model_dump() for r in body.event_results or []],
+                )
+                if missing:
+                    if body.finish_attempt:
+                        # 优先用 listener 报上来的原始原因（如 CLI 崩溃的 stderr 尾巴），
+                        # 让人一眼看出这轮为什么没交回执；listener 没给才用兜底文案。
+                        await FailWake(store).execute(
+                            wake_id=wake.id,
+                            run_id=body.run_id,
+                            reason=body.summary[:200] or "缺少逐事件回执",
+                            usage=body.to_usage(),
+                            unmeasured_charge=settings.budget_unmeasured_run_tokens,
+                        )
+                        advance_after_wake = True
+                    fact = {
                         "run_closed": False,
                         "pending_event_ids": missing,
                         "attempt_finished": body.finish_attempt,
                     }
+                    skip_complete = True
+            if not used_receipts and (body.event_results is not None or body.run_id is not None):
+                raise InvalidArgument("本轮未使用逐事件回执")
+            if not skip_complete:
+                if outcome is None:
+                    raise InvalidArgument("请提供本轮 outcome")
+                fact = await CompleteWake(store).execute(
+                    session_id=body.session_id,
+                    outcome=outcome,
+                    summary=body.summary,
+                    next_at=body.next_at,
+                    token_used=body.token_used,
+                    usage=body.to_usage(),
+                    unmeasured_charge=settings.budget_unmeasured_run_tokens,
+                    expected_run_id=receipt_run_id,
                 )
-        elif body.event_results is not None or body.run_id is not None:
-            raise InvalidArgument("本轮未使用逐事件回执")
-        if outcome is None:
-            raise InvalidArgument("请提供本轮 outcome")
-        fact = await CompleteWake(store).execute(
-            session_id=body.session_id,
-            outcome=outcome,
-            summary=body.summary,
-            next_at=body.next_at,
-            token_used=body.token_used,
-            usage=body.to_usage(),
-            unmeasured_charge=settings.budget_unmeasured_run_tokens,
-            expected_run_id=receipt_run_id,
-        )
-        if public_summary is not None:
-            fact["public_summary"] = public_summary
-        acknowledged = await store.completed_news_ids(body.session_id, identity.agent.id)
-        if acknowledged:
-            fact["acknowledged_event_ids"] = acknowledged
-    # 唤醒已关闭，队首排队消息此时才允许派发（绝不向运行中的同一 session 并发 prompt）
-    await _advance_chat_queue_after_wake(identity.agent.id)
+                if public_summary is not None:
+                    fact["public_summary"] = public_summary
+                acknowledged = await store.completed_news_ids(body.session_id, identity.agent.id)
+                if acknowledged:
+                    fact["acknowledged_event_ids"] = acknowledged
+                advance_after_wake = True
+    # 唤醒已关闭/回队列后，队首排队消息此时才允许派发（绝不向运行中的同一 session 并发 prompt）
+    if advance_after_wake:
+        await _advance_chat_queue_after_wake(identity.agent.id)
     return api_ok(fact)
 
 
@@ -1112,6 +1122,11 @@ async def reap_timeouts(
         # agent 行已不存在的残留（wake_queue / wake_policy / run_record）：
         # 数据残留，不是消费侧卡住（`reaped`/`requeued` 语义不变）
         orphans = await ReapOrphanWakes(store).execute()
+    affected_agents = {item.run.agent_id for item in reaped} | {
+        wake.agent_id for wake in requeued
+    }
+    for agent_id in affected_agents:
+        await _advance_chat_queue_after_wake(agent_id)
     return api_ok(
         {
             "reaped": len(reaped),

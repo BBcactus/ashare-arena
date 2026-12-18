@@ -146,6 +146,8 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "chat.directive": "人给 Agent 下发指令",
     "chat.queue_cancel": "取消未派发的排队消息",
     "chat.queue_retry": "重试发送失败的排队消息",
+    "chat.queue_edit": "编辑仍在排队的消息",
+    "chat.queue_promote": "设为当前轮结束后的优先下一项",
     "chat.command.new": "人开新会话（/new）",
     "chat.command.resume": "人切回历史会话（/resume）",
     "chat.acp_reuse": "人改会话复用开关",
