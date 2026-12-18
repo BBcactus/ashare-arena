@@ -20,7 +20,7 @@ const nullComponentModule = "data:text/javascript," + encodeURIComponent(
   ].join("\n"),
 );
 const displayModule = "data:text/javascript," + encodeURIComponent(
-  "export const useChatDisplay = () => ({ showTools: true });",
+  "export const useChatDisplay = () => ({ showTools: true, showThinking: true, hideProcessOnEnd: false });",
 );
 const blocksModule = "data:text/javascript," + encodeURIComponent([
   "export const BlockCards = () => null;",

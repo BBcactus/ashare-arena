@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-18
+updated: 2026-12-19
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,17 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：聊天显示设置新增「结束后隐藏过程」开关，仅对结束消息折叠思考与工具调用（Item #540）（2026-12-19）
+
+- **范围（仅前端聊天 UI + 文档；无后端/API/DDL/Admin 改动）**：`frontend/src/lib/chat-process-collapse.ts`（新增纯判定）、`frontend/src/components/chat/{chat-display,turn-blocks-view,message-bubble,room-thread,agent-chat}.tsx`、`frontend/src/lib/chat-display.ts`；测试 `frontend/src/lib/{chat-process-collapse.test.ts,chat-process-collapse-render.test.ts,chat-stream-run-key.test.ts,chat-display-toggle-render.test.ts,chat-display.test.ts,chat-turn-status-render.test.ts}`；文档 `docs/{chat-ui,changelog}.md`。**未改**后端/迁移/真实数据/Agent/provider/transport/Listener，未打开真实聊天 browser/DB、未调用 API 或发送真实消息，全部测试用 fake fixture。
+- **偏好与持久化**：`ChatDisplayPrefs` 增 `hideProcessOnEnd: boolean`，默认 `false` 保留旧行为；仍存 `localStorage` 的 `ashare.chat.display`（`parseChatDisplayPrefs` / `serializeChatDisplayPrefs`），旧四键数据缺字段回 `false`、坏值回默认。「显示设置」弹层在原「工具调用 / 思考过程 / Token 用量」下新增第四项 `Switch`「结束后隐藏过程」（`aria-label` 同名）。DM 与群聊共用 `ChatDisplayProvider` 与 `TurnLead`，跨刷新/旧历史消息按当前用户偏好应用。
+- **折叠口径**：运行中（`streaming` / `cancelling`）维持现状实时显示，不折叠也无按钮；结束后（`done`、历史消息、未物化终态占位）折叠思考与工具（折叠时不挂载过程节点，长工具列表零渲染成本），保留最终回答正文、`TurnTrail`（`BlockCards` / 未知事件 / Token 用量）与旁边紧凑按钮「查看过程 / 隐藏过程」（`aria-expanded`，展开时才带 `aria-controls` 指向单轮过程区；每轮 `useState` 独立）；折叠时按钮旁显示简短摘要（`思考 N 字 · N 个工具调用` / `思考已隐藏`），`375px` 下可换行截断。用户消息永不折叠；全局显示开关关掉的思考/工具不算过程，展开也不会露出。私聊 `StreamingBubble` 按 `activeStream.batchId` 重挂载（群聊 `RoomTurnBubble` 同按 `batchId`），避免上一轮展开状态串到下一轮/下一个 batch。
+- **失败 / 无最终输出**：状态与错误照常显示（`失败` / `已中断` / `超时已中止`、`stream.error`、失败文本），不伪装成功或删除错误；开启后过程默认折叠且可展开查看；`TurnFailureRow` 在开启时挂同一 `TurnLead` 并保留单行原始错误摘要，关闭时维持旧行为不露过程。`StreamingBubble` 与群聊 `RoomTurnBubble`（运行占位 / 未物化 done/error 占位）统一改用 `TurnLead` 与同一 `resolveProcessVisibility` 判定。
+- **测试（109 个相关断言场景，全量 `npm test` 708 pass / 0 fail）**：纯函数 `chat-process-collapse.test.ts` 9 例覆盖默认关、运行中、结束折叠/展开、仅思考/仅工具、redacted、全局开关、无过程、失败终态；渲染 `chat-process-collapse-render.test.ts` 11 例用真实 `MessageBubble` / `StreamingBubble` / `TurnFailureRow` / `RoomThread` 覆盖默认 off、完成折叠、历史仅 `meta.blocks`、streaming/cancelling 不折叠、done 未物化（finalizing）、done 无最终输出、失败/中断、终态失败行 on/off、用户消息不折叠、DM/群聊 parity 与多轮独立按钮、群聊运行/done 占位、持久化 JSON 跨刷新恢复；`chat-stream-run-key.test.ts` 2 例锁住 `AgentChat` / 群聊流式占位按 batchId 重挂载（浏览器实测曾发现切 batch 串展开态，修正后补回归）；`chat-display-toggle-render.test.ts` 验证第四项开关及前三项默认开、第四项默认关；`chat-display.test.ts` 补齐字段解析/序列化与旧数据兼容。
+- **浏览器交互验收（仅隔离 loopback fixture，合成数据，不入库）**：真实 Vite + 真实组件/CSS + 合成消息，实测默认 off 与开关/刷新持久化、运行中实时显示→终态折叠、逐轮展开/收起互不影响、切 batch 不串态、取消/失败/阻塞错误摘要保留、无最终回答不空白、DM/群聊一致、单项显示开关不越权、键盘 Enter/Space/Escape 与 `aria-expanded`/`aria-controls`、375px 触屏弹层无横向溢出；证据截图存仓库外 `C:/Users/Administrator/orca/acceptance-evidence-540/`。全程仅访问 `127.0.0.1` 测试页，未触真实后端/账号/消息。
+- **验证（原始退出码，本机 worktree 前端）**：`cd frontend && npm test` → rc=0（706 tests / 706 pass / 0 fail / 0 skipped）；`npm run lint` → rc=0（时间出口 0 违规；UI 标准存量 10 处、新增 0）；`npm run typecheck` → rc=0；`npm run build` → rc=0（2995 modules，仅既有 chunk 体积 warning）；`sh .claude/skills/arena-frontend/scripts/check-frontend.sh` → rc=0；`python .claude/skills/arena-frontend/scripts/check-wire-names.py` → rc=0（扫描 44 调用点 / 新增 0）；`python scripts/check_docs.py` → rc=0（0 error / 0 warning）；`python -m scripts.check_changelog_monotonic` → rc=0（基线 662 段 / 本片追加 1 段）。`check-copy.mjs` / `check-page.mjs` 各 rc=1，命中全部位于本片未改动的其它页面（`account-playbook-card` / `ContestDetailPage` / `stock-concepts` / `source-routing-card` 等基线漂移），本片改动文件无新增；`room-thread.tsx` 仅保留原有 2 条 `base` 裸按钮命中（未改行）。未改后端，不触发 listener bump / 后端 pytest / 迁移门禁。
+- **边界**：纯前端聊天显示偏好，未部署主 checkout 或任何运行中服务；本机 8700 服务与真实聊天页面未被触碰，需按正常发布流程更新前端构建后由用户硬刷新感知新开关。
 
 ### ✅ 已落地：DSH 默认走官方 ACP（无聊天 CLI 降级）与运行用量/终态批次如实呈现（Item #533）（2026-12-18）
 

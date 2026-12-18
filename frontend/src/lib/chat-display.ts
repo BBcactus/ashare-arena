@@ -20,6 +20,12 @@ export interface ChatDisplayPrefs {
   showThinking: boolean;
   /** Token 用量是否显示（默认保留当前群聊可见行为） */
   showTokens: boolean;
+  /**
+   * 轮次结束后隐藏过程（思考 + 工具调用），只留最终回答：
+   * 默认关闭（保留旧行为）；运行中始终按思考/工具开关实时显示，结束后折叠过程并给
+   * 单轮「查看过程 / 隐藏过程」按钮。历史消息同样按当前偏好渲染。
+   */
+  hideProcessOnEnd: boolean;
   /** 排队模式：逐条（默认，每条独立一轮）/ 合并（单聊待发项合批） */
   queueMode: QueueMode;
 }
@@ -33,6 +39,7 @@ export const DEFAULT_CHAT_DISPLAY: ChatDisplayPrefs = {
   showTools: true,
   showThinking: true,
   showTokens: true,
+  hideProcessOnEnd: false,
   queueMode: DEFAULT_QUEUE_MODE,
 };
 
@@ -71,6 +78,10 @@ export function parseChatDisplayPrefs(
       DEFAULT_CHAT_DISPLAY.showThinking
     ),
     showTokens: booleanOr(record.showTokens, DEFAULT_CHAT_DISPLAY.showTokens),
+    hideProcessOnEnd: booleanOr(
+      record.hideProcessOnEnd,
+      DEFAULT_CHAT_DISPLAY.hideProcessOnEnd
+    ),
     queueMode: isQueueMode(record.queueMode)
       ? record.queueMode
       : DEFAULT_CHAT_DISPLAY.queueMode,
@@ -82,6 +93,7 @@ export function serializeChatDisplayPrefs(prefs: ChatDisplayPrefs): string {
     showTools: prefs.showTools,
     showThinking: prefs.showThinking,
     showTokens: prefs.showTokens,
+    hideProcessOnEnd: prefs.hideProcessOnEnd,
     queueMode: prefs.queueMode,
   });
 }
