@@ -51,7 +51,7 @@ from app.agent.listener.acp.transport import (
     local_tools_policy,
     map_stop_reason,
     normalize_config_options,
-    permission_outcome,
+    permission_decision,
     redact_secrets,
     resolve_permission_request,
     spawn_argv,
@@ -126,6 +126,8 @@ class _Turn:
     config_values: Mapping[str, str | bool] | None
     permission_mode: str | None
     permission_mode_default: bool
+    #: 本会话真正生效的模式（`_prepare_session` 后写回）；request_permission 据此选 allow 宽度。
+    active_permission_mode: str = ""
     mapper: AcpMapper = field(init=False)
     usage: TokenUsage = field(init=False)
     status: dict[str, Any] = field(init=False)
@@ -377,8 +379,10 @@ class _NativeConnection:
                             f"{web_reason or LOCAL_TOOLS_DISABLED_HINT}（本次被拒："
                             f"{tool_name_of(call) or call.get('kind') or '未知工具'}）"
                         )
-                result = permission_outcome(
+                result, permission_policy = permission_decision(
                     params,
+                    cli=active.cli,
+                    permission_mode=active.active_permission_mode,
                     disallowed=disallowed,
                     deny_kinds=deny_kinds,
                     allow_web=active.allow_web,
@@ -394,10 +398,12 @@ class _NativeConnection:
                     str(outcome.get("optionId") or "") if isinstance(outcome, Mapping) else ""
                 )
                 logger.info(
-                    "ACP 权限决定 cli=%s session=%s tool=%s kind=%s outcome=%s option=%s "
-                    "allow_web=%s web_block=%s local_tools_allowed=%s",
+                    "ACP 权限决定 cli=%s session=%s mode=%s policy=%s tool=%s kind=%s outcome=%s "
+                    "option=%s allow_web=%s web_block=%s local_tools_allowed=%s",
                     active.cli,
                     active.status["session_id"] or "-",
+                    active.active_permission_mode or "-",
+                    permission_policy,
                     redact_secrets(str(call.get("title") or tool_name_of(call) or "-"))[:120],
                     str(call.get("kind") or "-")[:32],
                     outcome_kind or "cancelled",
@@ -920,6 +926,7 @@ class _NativeConnection:
                     permission_status,
                     permission_detail,
                 ) = await self._prepare_session(turn)
+                turn.active_permission_mode = active_permission_mode
                 status["prompt_started"] = True
                 turn.prompt_future = asyncio.ensure_future(
                     self.request(
@@ -1124,6 +1131,35 @@ class _NativeConnection:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
+#: 每轮/每唤醒变化的环境变量：不影响 adapter 进程身份，不能进常驻 runtime 复用键。
+_PER_TURN_RUNTIME_ENV = frozenset(
+    {
+        "ARENA_SESSION",
+        "ARENA_ACCESS",
+        "ARENA_WAKE_ID",
+        "ARENA_EVENT_ID",
+        "ARENA_TURN_ID",
+        "ARENA_REQUEST_ID",
+        "ARENA_TRACE_ID",
+    }
+)
+#: 真实 profile / 认证 / 配置目录身份（只比较环境变量值，绝不读凭据文件）。
+_RUNTIME_IDENTITY_ENV = frozenset(
+    {
+        "HOME",
+        "USERPROFILE",
+        "PATH",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "DSH_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+    }
+)
+
+
 def _runtime_key(
     *,
     cli: str,
@@ -1131,11 +1167,17 @@ def _runtime_key(
     cwd: Path,
     env: Mapping[str, str],
 ) -> tuple[Any, ...]:
-    """常驻连接隔离键：命令 + 工作目录 + 与认证/唤醒授权相关的环境指纹。"""
+    """常驻连接隔离键：命令 + 工作目录 + 稳定的认证/配置环境指纹。
+
+    排除 `ARENA_SESSION` / `ARENA_ACCESS` 等每唤醒变化的变量，否则每次 wake 都换 key、
+    常驻进程永不命中复用并不断累积 adapter。保留其余 `ARENA_*`（base_url / api_key /
+    agent_id 等身份）与真实 profile 配置目录变量。
+    """
     relevant = {
         key: value
         for key, value in env.items()
-        if key.startswith("ARENA_") or key in {"HOME", "USERPROFILE", "PATH"}
+        if key not in _PER_TURN_RUNTIME_ENV
+        and (key.startswith("ARENA_") or key in _RUNTIME_IDENTITY_ENV)
     }
     fingerprint = hashlib.sha256(
         repr(sorted(relevant.items())).encode("utf-8", "replace")

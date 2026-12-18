@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：Native ACP 评审收口——权限宽度按模式、native 选择不被 legacy runner 覆盖、runtime key 排除每唤醒变量（2026-12-18）
+
+- **范围**：`backend/app/agent/listener/acp/transport.py`、`backend/app/agent/listener/acp/native_runtime.py`、`backend/app/agent/listener/transport.py`、`backend/app/agent/listener/__init__.py`（版本 `2.2.0 → 2.2.1`）；测试 `backend/tests/{test_acp_transport,test_acp_native_runtime,test_web_gate}.py`；文档 `docs/agent-listener.md`、`docs/design/agent-capabilities.md` 与本条。无前端/表结构/迁移变更。
+- **P1 权限宽度 mode-aware**：`permission_outcome` 新增 `cli` + `permission_mode`，经 `permission_allow_policy` 按实际生效模式决定 allow 宽度：Claude `bypassPermissions` / Codex `agent-full-access` 与 DSH 无模式逐请求策略才允许 `allow_always`；Claude `default`/`plan`/`acceptEdits`/`auto` 与 Codex `read-only`/`workspace-write`/`agent` 等受限模式只选 `allow_once`/`allow`（即使广告 `allow_always` 也不升级）。provider 或 mode 不明/DSH 带 mode fail-closed（选明确 reject，无 reject 回 `cancelled`）。legacy 与 native 均把会话实际生效模式带入决定，并在 `ACP 权限决定` 审计日志记录 `mode`/`policy`。
+- **P2 native dispatch**：`AcpTransport` 以 profile 为权威——`NATIVE_PROFILE` 始终绑定 `run_native_acp_streaming`，`select_transport` 只在 `ACP_PROFILE` 传 `acp_runner`；`daemon` 传入的 legacy runner 不再覆盖 native 常驻 runtime，legacy `acp` 仍用调用方/`run_acp_streaming`。
+- **P2 runtime key**：`_runtime_key` 仍只哈希环境变量值（不读凭据文件），保留稳定认证/配置身份（其余 `ARENA_*`、`HOME`/`USERPROFILE`/`PATH` 与 profile 配置目录），排除每唤醒/每轮的 `ARENA_SESSION`、`ARENA_ACCESS` 等；同 Agent 不同 wake session 命中同一常驻进程，不同 Agent/provider/config/cwd 仍隔离，空闲 TTL prune 关闭并清理进程登记。
+- **验证**：`pytest tests/test_acp_transport.py tests/test_web_gate.py tests/test_acp_native_runtime.py tests/test_transport_conformance.py tests/test_permission_mode.py -q` = 137 passed；`ruff check app tests` 通过；`mypy` 变更文件无新增错误（存量告警不计入）；`python scripts/check_docs.py` 0 error 0 warning；`python -m scripts.check_listener_version_bump` OK（2.2.1）。前端未改文件，沿用 PR #376 前次前端门禁结果。未部署/未应用迁移、未真实调用 DSH/模型；真机验收仍待人工完成。
+
 ### ✅ 已落地：Native ACP runtime 常驻路径 + 逐 Agent 权限档位（默认 full）+ 上下文用量 + 摘要预算策略（2026-12-18）
 
 - **范围（gated 默认不打开）**：`backend/app/agent/listener/{transport,runner,prompt,daemon,usage}.py`、`listener/acp/{detect,transport,__init__}.py`、新增 `listener/acp/native_runtime.py`、新增 `agent/domain/permission_mode.py` 与 `agent/infrastructure/permission_mode.py`、`identity/application/prompt_identity.py`、`identity/api/{user_routes,SKILL.md}`、`agent/api/{admin_agent_routes,routes}.py`、`agent/application/{session_settings,acp_sessions,prompt_snapshot,context_audit}.py`、`shared/events/{api/routes,domain/usage,infrastructure/models,sql_store}.py`、迁移 `20261303_run_context_usage`、`agent/domain/session_digest.py`、前端 `components/agents/{agent-permission-mode,agent-settings-sheet}.tsx` / `pages/admin/AdminAgentsPage.tsx` / `lib/{user-auth,user-queries,admin-api}.ts`、新增脚本 `backend/scripts/{benchmark_digest_budget,benchmark_native_acp_latency}.py`；监听器版本 `2.1.1 → 2.2.0`。

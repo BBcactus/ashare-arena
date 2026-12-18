@@ -383,12 +383,14 @@ class AcpTransport:
         self._command = command
         if profile is not None:
             self.profile = profile
-        if runner is not None:
-            self._runner = runner
-        elif self.profile is NATIVE_PROFILE:
+        self._runner: Callable[..., Awaitable[RunResult]]
+        # profile 权威：native 必须走常驻 runtime，调用方传入的 legacy ACP runner 不能覆盖它。
+        if self.profile is NATIVE_PROFILE:
             from app.agent.listener.acp.native_runtime import run_native_acp_streaming
 
             self._runner = run_native_acp_streaming
+        elif runner is not None:
+            self._runner = runner
         else:
             self._runner = run_acp_streaming
 
@@ -569,7 +571,7 @@ def select_transport(
             active = AcpTransport(
                 cli=cli,
                 command=command,
-                runner=acp_runner,
+                runner=acp_runner if profile is not NATIVE_PROFILE else None,
                 profile=profile,
             )
             detected_command = " ".join(argv)

@@ -81,7 +81,7 @@ owner 2026-11-26 15:05 的方向，拆成可验收项：
   return kind not in _DENY_ACP_KINDS
   ```
   **它拿的是原始 ACP kind（`read`/`edit`/`execute`/`fetch`），所以执行类请求确实被拒；但完全不看 `rawInput` / `locations`，也不分路径。**
-- `transport.py:322-347` `permission_outcome()`：从 `options` 里找 `allow_once`/`allow` 或 `reject_once`/`reject_always`/`reject`；没有可用项回 `cancelled`。
+- `acp/transport.py` `permission_outcome()`：按本会话 provider + 实际生效权限模式决定 allow 宽度——真实 full 模式（Claude `bypassPermissions` / Codex `agent-full-access`）与 DSH 无模式逐请求策略可选 `allow_always` → `allow_once` → `allow`；Claude `default`/`plan` 等受限模式只选 `allow_once`/`allow`；provider/mode 不明 fail-closed（选明确 reject，无 reject 回 `cancelled`），没有可用项回 `cancelled`。
 - `transport.py:921-937` `handle_request`：只有 `session/request_permission` 有实现；`fs/read_text_file`、`fs/write_text_file`、terminal 等一律 JSON-RPC `-32601 listener 不支持 {method}`。
 - `transport.py:1047-1060` `initialize` 声明 `clientCapabilities.fs={readTextFile:false, writeTextFile:false}`、`terminal:false`——**listener 主动关闭了 adapter 的 fs/terminal 通道**，文件工具只能走 adapter 自己的实现。
 - `transport.py:811`：`cwd=str(cwd)` 只影响 adapter 进程工作目录。

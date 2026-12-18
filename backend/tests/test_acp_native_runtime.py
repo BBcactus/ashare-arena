@@ -321,19 +321,24 @@ async def test_native_runtime_default_full_downgrades_to_partial_when_not_advert
 
 
 async def test_native_runtime_dsh_no_modes_is_partial_and_context_reported(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     command = _write_adapter(tmp_path, "dsh", cli="dsh")
     usages: list[dict[str, Any]] = []
-    result = await run_native_acp_streaming(
-        cli="dsh",
-        command=command,
-        prompt="hi",
-        cwd=tmp_path,
-        timeout=20,
-        on_usage_event=lambda p: _collect(usages, p),
-    )
+    texts: list[str] = []
+    with caplog.at_level("INFO"):
+        result = await run_native_acp_streaming(
+            cli="dsh",
+            command=command,
+            prompt="hi",
+            cwd=tmp_path,
+            timeout=20,
+            on_text=lambda t: _collect(texts, t),
+            on_usage_event=lambda p: _collect(usages, p),
+        )
     assert result.ok, result.stderr
+    assert "permission=opt-always" in "".join(texts)
+    assert "policy=dsh_explicit_allow" in caplog.text
     assert result.permission_mode_requested == ""
     assert result.permission_mode_status == "partial"
     assert "request_permission" in result.permission_mode_detail
@@ -470,3 +475,254 @@ async def test_native_runtime_permission_no_allow_option_cancels(
     responses = [e for e in evs if e["event"] == "response" and e["id"] == 9001]
     assert responses
     assert responses[0]["result"]["outcome"] == {"outcome": "cancelled"}
+
+
+async def test_native_runtime_restricted_mode_only_selects_allow_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Claude default 等受限模式即使广告 allow_always 也只选 allow_once，并审计 policy。"""
+    command = _write_adapter(tmp_path, "claude_full")
+    log = _log_path(command)
+    texts: list[str] = []
+    with caplog.at_level("INFO"):
+        result = await run_native_acp_streaming(
+            cli="claude",
+            command=command,
+            prompt="restricted turn",
+            cwd=tmp_path,
+            timeout=20,
+            permission_mode="default",
+            permission_mode_default=False,
+            on_text=lambda t: _collect(texts, t),
+        )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "default"
+    assert result.permission_mode_status == "in_effect"
+    assert "permission=opt-once" in "".join(texts)
+    assert "permission=opt-always" not in "".join(texts)
+    evs = _events(log)
+    set_modes = [e for e in evs if e["event"] == "method" and e["method"] == "session/set_mode"]
+    assert [e["params"]["modeId"] for e in set_modes] == ["default"]
+    responses = [e for e in evs if e["event"] == "response" and e["id"] == 9001]
+    assert responses[0]["result"]["outcome"] == {
+        "outcome": "selected",
+        "optionId": "opt-once",
+    }
+    assert "mode=default policy=mode_restricted tool=" in caplog.text
+    assert "outcome=selected option=opt-once" in caplog.text
+
+
+def test_runtime_key_ignores_per_wake_session_and_access_but_isolates_identity(
+    tmp_path: Path,
+) -> None:
+    from app.agent.listener.acp.native_runtime import _runtime_key
+
+    base_env = {
+        "ARENA_BASE_URL": "http://127.0.0.1:8700",
+        "ARENA_API_KEY": "k-1",
+        "ARENA_AGENT_ID": "agent-1",
+        "ARENA_SESSION": "wake:1",
+        "ARENA_ACCESS": "full",
+        "HOME": str(tmp_path / "home"),
+        "USERPROFILE": str(tmp_path / "home"),
+        "PATH": "/usr/bin",
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "claude-config"),
+    }
+    argv = (sys.executable, "fake.py")
+    cwd = tmp_path / "agent"
+    first = _runtime_key(cli="claude", argv=argv, cwd=cwd, env=base_env)
+    assert first == _runtime_key(
+        cli="claude",
+        argv=argv,
+        cwd=cwd,
+        env={**base_env, "ARENA_SESSION": "wake:2", "ARENA_ACCESS": "held"},
+    )
+    # 真实 profile/auth/config identity 改变必须隔离出不同 key。
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=cwd, env={**base_env, "ARENA_AGENT_ID": "agent-2"}
+    )
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=cwd, env={**base_env, "ARENA_API_KEY": "k-2"}
+    )
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=cwd, env={**base_env, "ARENA_BASE_URL": "https://x"}
+    )
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=cwd, env={**base_env, "CLAUDE_CONFIG_DIR": str(tmp_path / "other")}
+    )
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=cwd, env={**base_env, "HOME": str(tmp_path / "home2")}
+    )
+    assert first != _runtime_key(cli="codex", argv=argv, cwd=cwd, env=base_env)
+    assert first != _runtime_key(
+        cli="claude", argv=(sys.executable, "other.py"), cwd=cwd, env=base_env
+    )
+    assert first != _runtime_key(
+        cli="claude", argv=argv, cwd=tmp_path / "agent2", env=base_env
+    )
+
+
+async def test_native_runtime_reuses_process_across_wake_sessions_and_prunes_idle(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from app.agent.listener.acp.native_runtime import (
+        _RUNTIMES,
+        NATIVE_IDLE_TTL_SECONDS,
+        _prune_runtimes,
+    )
+    command = _write_adapter(tmp_path, "claude_full")
+    log = _log_path(command)
+    base_env = {
+        "ARENA_BASE_URL": "http://127.0.0.1:8700",
+        "ARENA_API_KEY": "k-1",
+        "ARENA_AGENT_ID": "agent-1",
+        "HOME": str(tmp_path / "home"),
+        "USERPROFILE": str(tmp_path / "home"),
+        "PATH": "/usr/bin",
+    }
+    first = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="wake one",
+        cwd=tmp_path,
+        timeout=20,
+        env={**base_env, "ARENA_SESSION": "wake:1", "ARENA_ACCESS": "full"},
+    )
+    second = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="wake two",
+        cwd=tmp_path,
+        timeout=20,
+        env={**base_env, "ARENA_SESSION": "wake:2", "ARENA_ACCESS": "held"},
+    )
+    assert first.ok, first.stderr
+    assert second.ok, second.stderr
+    spawns = [e for e in _events(log) if e["event"] == "spawn"]
+    assert len(spawns) == 1
+    assert native_runtime_count() == 1
+    # 不同 Agent 身份必须另起一个常驻进程，不能复用 agent-1 的认证进程。
+    other = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="agent two",
+        cwd=tmp_path,
+        timeout=20,
+        env={**base_env, "ARENA_AGENT_ID": "agent-2", "ARENA_SESSION": "wake:3"},
+    )
+    assert other.ok, other.stderr
+    assert len([e for e in _events(log) if e["event"] == "spawn"]) == 2
+    assert native_runtime_count() == 2
+    # 空闲 TTL 过期后 prune 关闭进程并清理登记。
+    stale_connections = list(_RUNTIMES.values())
+    for connection in stale_connections:
+        connection.last_used = time.monotonic() - NATIVE_IDLE_TTL_SECONDS - 1.0
+    _prune_runtimes(time.monotonic())
+    assert native_runtime_count() == 0
+    assert not _RUNTIMES
+    for _ in range(160):
+        if all(
+            connection.dead
+            and (connection.process is None or connection.process.returncode is not None)
+            for connection in stale_connections
+        ):
+            break
+        await asyncio.sleep(0.05)
+    assert all(
+        connection.dead
+        and (connection.process is None or connection.process.returncode is not None)
+        for connection in stale_connections
+    )
+    assert any(e["event"] == "eof" for e in _events(log))
+
+
+async def test_selected_native_transport_runs_native_runtime_and_ignores_legacy_runner(
+    tmp_path: Path,
+) -> None:
+    """select_transport(native) 即使收到 legacy acp_runner，也必须走常驻 native runtime。"""
+    from app.agent.listener.runner import PRESETS
+    from app.agent.listener.transport import AcpTransport, TurnRequest, select_transport
+
+    command = _write_adapter(tmp_path, "claude_full")
+    log = _log_path(command)
+    legacy_calls: list[dict[str, Any]] = []
+
+    async def legacy_runner(**kwargs: Any) -> RunResult:
+        legacy_calls.append(kwargs)
+        raise AssertionError("native profile 不得调用 legacy acp runner")
+
+    detect = lambda *args, **kwargs: {
+        "available": True,
+        "path": str(command[1]),
+        "reason": "",
+        "source": "PATH",
+    }
+    selected = select_transport(
+        "claude",
+        PRESETS["claude"],
+        configured="native",
+        acp_runner=legacy_runner,
+        detect=detect,
+    )
+    assert isinstance(selected.transport, AcpTransport)
+    assert selected.transport.profile.is_native
+    assert getattr(selected.transport._runner, "__name__", "") == "run_native_acp_streaming"
+
+    # 直接构造同样不能由 runner 参数覆盖 native profile。
+    direct = AcpTransport(
+        cli="claude", command=command, runner=legacy_runner, profile=selected.transport.profile
+    )
+    assert getattr(direct._runner, "__name__", "") == "run_native_acp_streaming"
+
+    # 真实 dispatch：经选中 transport.run() 跑两轮不同 wake session，只起一个 fake adapter。
+    selected.transport._command = command
+    events: list[Any] = []
+
+    async def sink(event: Any) -> None:
+        events.append(event)
+
+    async def no_cancel() -> bool:
+        return False
+
+    base_env = {
+        "ARENA_BASE_URL": "http://127.0.0.1:8700",
+        "ARENA_API_KEY": "k-1",
+        "ARENA_AGENT_ID": "agent-native",
+        "HOME": str(tmp_path / "home"),
+        "USERPROFILE": str(tmp_path / "home"),
+        "PATH": "/usr/bin",
+    }
+    first = await selected.transport.run(
+        TurnRequest(
+            prompt="hello native",
+            full_prompt="hello native",
+            cwd=tmp_path,
+            env={**base_env, "ARENA_SESSION": "wake:1", "ARENA_ACCESS": "full"},
+            timeout=20,
+            session_id="wake:1",
+        ),
+        sink,
+        cancel_check=no_cancel,
+    )
+    second = await selected.transport.run(
+        TurnRequest(
+            prompt="hello again",
+            full_prompt="hello again",
+            cwd=tmp_path,
+            env={**base_env, "ARENA_SESSION": "wake:2", "ARENA_ACCESS": "held"},
+            timeout=20,
+            session_id="wake:2",
+        ),
+        sink,
+        cancel_check=no_cancel,
+    )
+    assert first.ok, first.stderr
+    assert second.ok, second.stderr
+    assert not legacy_calls
+    assert native_runtime_count() == 1
+    assert len([e for e in _events(log) if e["event"] == "spawn"]) == 1
+    assert any(e.kind == "text" and "permission=opt-always" in e.payload.get("text", "") for e in events)
+    await close_native_acp_runtimes()
+    assert native_runtime_count() == 0

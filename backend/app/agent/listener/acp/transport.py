@@ -477,35 +477,65 @@ def tool_allowed(
     return kind not in deny_kinds
 
 
-def permission_outcome(
+_ALLOW_KINDS_WIDEST: tuple[str, ...] = ("allow_always", "allow_once", "allow")
+_ALLOW_KINDS_ONCE: tuple[str, ...] = ("allow_once", "allow")
+_REJECT_KINDS: tuple[str, ...] = ("reject_once", "reject_always", "reject")
+
+
+def permission_allow_policy(cli: str, permission_mode: str) -> tuple[tuple[str, ...], str]:
+    """按 provider + 当前生效的权限模式给出可选的 allow kind（fail-closed）。
+
+    - Claude / Codex 只有真实处于 full 模式（`bypassPermissions` /
+      `agent-full-access`）才允许持久授权 `allow_always`；
+    - 其余受限模式（如 Claude `default` / `plan` / `acceptEdits` / `auto`、Codex
+      `read-only` / `workspace-write` / `agent`）只允许 `allow_once`，绝不把一次批准
+      偷换成持久 grant；
+    - DSH 没有 modes，只有广告为无模式的逐请求策略才允许 `allow_always`；
+    - provider 或 mode 不明、以及 DSH 带上了未知 mode，一律 fail-closed（空 allow 集合）。
+    """
+    provider = str(cli or "").strip().lower()
+    mode = str(permission_mode or "").strip()
+    if provider == "dsh":
+        if not mode:
+            return _ALLOW_KINDS_WIDEST, "dsh_explicit_allow"
+        return (), "fail_closed_unknown_mode"
+    full_mode = DEFAULT_FULL_PERMISSION_MODES.get(provider)
+    if full_mode is None:
+        return (), "fail_closed_unknown_provider"
+    if not mode:
+        return (), "fail_closed_unknown_mode"
+    if mode == full_mode:
+        return _ALLOW_KINDS_WIDEST, "mode_full"
+    if mode in PERMISSION_FALLBACK_ORDER.get(provider, ()):
+        return _ALLOW_KINDS_ONCE, "mode_restricted"
+    return (), "fail_closed_unknown_mode"
+
+
+def permission_decision(
     params: Mapping[str, Any],
     *,
+    cli: str = "",
+    permission_mode: str = "",
     disallowed: Sequence[str] = (),
     deny_kinds: Collection[str] = _DENY_ACP_KINDS,
     allow_web: bool = False,
     web_reason: str = "",
-) -> dict[str, Any]:
-    """构造 `session/request_permission` 的 result（独立函数，便于单测）。
-
-    允许的工具优先选最宽的 `allow_always`，其次 `allow_once`/`allow`；禁的工具选
-    `reject_once`/`reject_always`/`reject`。只选择 adapter **明确提供**的选项（不发明
-    选项、不把拒绝降级成允许）；选项 kind 归一 `-`/`_` 以兼容 DSH 与标准 v1。
-    一个 allow 可用选项都没有时回 `cancelled`（等价于不授权），不伪造 full。
-
-    `web_reason` 非空表示调用方已判定该 web 调用必须拒（SSRF / 出网关闭），
-    即使 `allow_web=True` 也拒——SSRF 是目标级判定，不是开关级判定。
-    """
+) -> tuple[dict[str, Any], str]:
+    """`session/request_permission` 的 `(result, policy)`（策略名用于审计日志）。"""
     call = params.get("toolCall")
     if not isinstance(call, Mapping):
         call = {}
     allowed = (not web_reason) and tool_allowed(
         call, disallowed=disallowed, deny_kinds=deny_kinds, allow_web=allow_web
     )
-    wanted = (
-        ("allow_always", "allow_once", "allow")
-        if allowed
-        else ("reject_once", "reject_always", "reject")
-    )
+    allow_kinds, policy = permission_allow_policy(cli, permission_mode)
+    if not allowed:
+        wanted = _REJECT_KINDS
+    elif allow_kinds:
+        wanted = allow_kinds
+    else:
+        # 策略不明或 provider/mode 不匹配：fail-closed，选明确拒绝；没有拒绝选项则取消。
+        wanted = _REJECT_KINDS
     options = params.get("options")
     if isinstance(options, Sequence):
         for kind in wanted:
@@ -517,8 +547,44 @@ def permission_outcome(
                     continue
                 option_id = option.get("optionId")
                 if isinstance(option_id, str) and option_id:
-                    return {"outcome": {"outcome": "selected", "optionId": option_id}}
-    return {"outcome": {"outcome": "cancelled"}}
+                    return (
+                        {"outcome": {"outcome": "selected", "optionId": option_id}},
+                        policy,
+                    )
+    return {"outcome": {"outcome": "cancelled"}}, policy
+
+
+def permission_outcome(
+    params: Mapping[str, Any],
+    *,
+    cli: str = "",
+    permission_mode: str = "",
+    disallowed: Sequence[str] = (),
+    deny_kinds: Collection[str] = _DENY_ACP_KINDS,
+    allow_web: bool = False,
+    web_reason: str = "",
+) -> dict[str, Any]:
+    """构造 `session/request_permission` 的 result（独立函数，便于单测）。
+
+    只选择 adapter **明确提供**的选项（不发明选项、不把拒绝降级成允许）；选项 kind
+    归一 `-`/`_` 以兼容 DSH 与标准 v1。allow 宽度由 `permission_allow_policy` 决定：
+    受限模式只选 `allow_once`，只有真实 full 模式或 DSH 无模式策略才考虑
+    `allow_always`；provider/mode 不明时 fail-closed（选拒绝或 cancelled）。
+    一个可用选项都没有时回 `cancelled`（等价于不授权），不伪造 full。
+
+    `web_reason` 非空表示调用方已判定该 web 调用必须拒（SSRF / 出网关闭），
+    即使 `allow_web=True` 也拒——SSRF 是目标级判定，不是开关级判定。
+    """
+    result, _ = permission_decision(
+        params,
+        cli=cli,
+        permission_mode=permission_mode,
+        disallowed=disallowed,
+        deny_kinds=deny_kinds,
+        allow_web=allow_web,
+        web_reason=web_reason,
+    )
+    return result
 
 
 # ---------------------------------------------------------------- 事件归一化
@@ -1282,8 +1348,10 @@ async def run_acp_streaming(
                         f"{web_reason or LOCAL_TOOLS_DISABLED_HINT}（本次被拒："
                         f"{tool_name_of(call) or call.get('kind') or '未知工具'}）"
                     )
-            result = permission_outcome(
+            result, permission_policy = permission_decision(
                 params,
+                cli=cli,
+                permission_mode=active_permission_mode,
                 disallowed=disallowed,
                 deny_kinds=deny_kinds,
                 allow_web=allow_web,
@@ -1298,10 +1366,12 @@ async def run_acp_streaming(
             option_id = str(outcome.get("optionId") or "") if isinstance(outcome, Mapping) else ""
             # 权限决定审计：只记工具名/类别/判定，不落 rawInput（可能含路径或密钥）。
             logger.info(
-                "ACP 权限决定 cli=%s session=%s tool=%s kind=%s outcome=%s option=%s "
+                "ACP 权限决定 cli=%s session=%s mode=%s policy=%s tool=%s kind=%s outcome=%s option=%s "
                 "allow_web=%s web_block=%s local_tools_allowed=%s",
                 cli,
                 status["session_id"] or "-",
+                active_permission_mode or "-",
+                permission_policy,
                 redact_secrets(str(call.get("title") or tool_name_of(call) or "-"))[:120],
                 str(call.get("kind") or "-")[:32],
                 outcome_kind or "cancelled",

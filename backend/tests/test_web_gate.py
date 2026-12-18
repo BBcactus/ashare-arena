@@ -267,9 +267,9 @@ def test_web_denied_when_gate_closed_and_local_tools_still_allowed() -> None:
         "options": _options("reject_once", "allow_once"),
     }
     assert tool_allowed(_call("WebSearch", "search"), allow_web=False) is False
-    assert permission_outcome(params, allow_web=False) == {
-        "outcome": {"outcome": "selected", "optionId": "opt-reject_once"}
-    }
+    assert permission_outcome(
+        params, cli="claude", permission_mode="default", allow_web=False
+    ) == {"outcome": {"outcome": "selected", "optionId": "opt-reject_once"}}
     # 本地工具不受 web 闸影响
     assert tool_allowed(_call("Bash", "execute"), allow_web=False) is True
 
@@ -279,9 +279,9 @@ def test_web_allowed_when_gate_open() -> None:
         "toolCall": _call("WebSearch", "search"),
         "options": _options("reject_once", "allow_once"),
     }
-    assert permission_outcome(params, allow_web=True) == {
-        "outcome": {"outcome": "selected", "optionId": "opt-allow_once"}
-    }
+    assert permission_outcome(
+        params, cli="claude", permission_mode="default", allow_web=True
+    ) == {"outcome": {"outcome": "selected", "optionId": "opt-allow_once"}}
 
 
 def test_mcp_tools_are_never_web_gated() -> None:

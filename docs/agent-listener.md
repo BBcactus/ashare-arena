@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-17
+updated: 2026-12-18
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -167,7 +167,7 @@ owner 2026-11-26 拍板「直接全放行」，因此默认行为：
 
 | 路径 | 本地工具（read/edit/execute/search/fetch/delete/move） | 说明 |
 |---|---|---|
-| ACP / native（探测到 adapter） | **全放行** | `permission_outcome()` 对 `session/request_permission` 优先选最宽的明确 allow（`allow_always` → `allow_once` → `allow`，归一化 `-`/`_`）；只在 adapter 真的提供了 allow 选项时才选，只有 reject 时回 `cancelled`，不凭空发明授权；不再按工具 kind 拒绝 |
+| ACP / native（探测到 adapter） | **全放行** | `permission_outcome()` 对 `session/request_permission` 按本会话 provider + 实际生效模式决定 allow 宽度：只有真实 full 模式（Claude `bypassPermissions` / Codex `agent-full-access`）或 DSH 无模式逐请求策略才选最宽的明确 allow（`allow_always` → `allow_once` → `allow`，kind 归一化 `-`/`_`）；Claude `default`/`plan`/`acceptEdits`/`auto` 与 Codex 其余受限模式只选 `allow_once`/`allow`，绝不升级成持久 grant；provider/mode 不明 fail-closed（选明确 reject，无 reject 回 `cancelled`）。只在 adapter 真的提供了匹配 allow 选项时才选，只有 reject 时回 `cancelled`，不凭空发明授权；不再按工具 kind 拒绝。决定与 `mode`/`policy` 落 `ACP 权限决定` 日志 |
 | CLI 回退（claude） | **全放行** | human 轮不再拼 `--disallowedTools`；只有总闸关掉时才拼（`claude_trim_tools()`） |
 | codex | **full access** | codex 用自己 `~/.codex/config.toml` 的 `sandbox_mode = "danger-full-access"`；listener **不**加 `-s workspace-write` |
 | MCP 平台工具 | 始终放行 | 总闸只关本机能力，不影响平台自己的 87 个工具 |
@@ -222,6 +222,12 @@ owner 在 `/me/agents/<id>` 设置抽屉里逐 agent 开关；新 agent 默认 `
   adapter 广告的最宽档位并标 `partial`；显式指定未广告档位直接 `AcpProtocolError`（不静默换档）。
   DSH 无 mode，只有 `request_permission` 明确提供 allow（`allow_always` / `allow_once` / `allow`）时
   才选最宽 allow；只有 reject 时回 `cancelled`，不算授权。
+- **逐请求 allow 宽度跟随实际模式**：真实 full 模式与 DSH 无模式逐请求策略可选 `allow_always`；
+  Claude `default` / `plan` / `acceptEdits` / `auto`、Codex `read-only` / `workspace-write` / `agent`
+  等受限模式**只能**选 `allow_once`（或更窄的 `allow`），即使 adapter 同时广告 `allow_always`
+  也不选；provider/mode 不明 fail-closed（选明确 reject，无 reject 回 `cancelled`）。
+  每次决定打 `ACP 权限决定` 日志，审计字段含 `mode`/`policy`（如 `mode_restricted` /
+  `mode_full` / `dsh_explicit_allow` / `fail_closed_*`）。
 - **不是提示词约束**：权限档位不写进 system prompt 当成执法；真正执法的是 adapter 的 mode / 协议层
   permission request。legacy CLI 传输（显式 `cli`）不消费该字段，仍由 CLI 自己的配置决定。
 - **业务硬闸不随 full 放开**：服务端 `trading_disabled`、账户归属、mandate、自动执行/风控前置拦截
@@ -981,11 +987,18 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
 `auto` 不受影响、不自动打开、也不替 owner 改环境。实现在
 `backend/app/agent/listener/acp/native_runtime.py`：
 
-- **每 Agent 常驻 adapter 进程**：按 `cli + argv + cwd + 关键环境（ARENA_*/HOME/PATH）` 建连接缓存
-  （上限 64，空闲 TTL 1800s；daemon 退出时 `close_native_acp_runtimes()` 清理）。同一进程内多轮
-  复用同一 ACP session；`resume_session_id` 与当前会话一致时不再 `session/load`/`new`，否则按
-  adapter 能力 `session/load` 或 v1 `session/resume`（`sessionCapabilities.resume`），
-  `loadSession`/resume 不可用再 `session/new`。单连接内多轮串行（turn lock）。
+- **每 Agent 常驻 adapter 进程**：按 `cli + argv + cwd + 稳定身份环境指纹` 建连接缓存
+  （上限 64，空闲 TTL 1800s；daemon 退出时 `close_native_acp_runtimes()` 清理）。指纹只哈希
+  环境变量值（绝不读凭据文件），保留 `ARENA_BASE_URL` / `ARENA_API_KEY` / `ARENA_AGENT_ID` 等
+  稳定认证身份与 `HOME` / `USERPROFILE` / `PATH` / profile 配置目录变量，**排除**每唤醒/每轮
+  变化的 `ARENA_SESSION`、`ARENA_ACCESS`、`ARENA_WAKE_ID` / `ARENA_EVENT_ID` / `ARENA_TURN_ID` /
+  `ARENA_REQUEST_ID` / `ARENA_TRACE_ID`，同一 Agent 不同 wake session 复用同一常驻进程而不同
+  Agent/provider/config/cwd 隔离。`AcpTransport` 以 profile 为准：`native` 永远绑定
+  `run_native_acp_streaming`，调用方传入的 legacy `acp_runner` 只用于 `acp` profile、不能覆盖
+  native dispatch。同一进程内多轮复用同一 ACP session；`resume_session_id` 与当前会话一致时
+  不再 `session/load`/`new`，否则按 adapter 能力 `session/load` 或 v1 `session/resume`
+  （`sessionCapabilities.resume`），`loadSession`/resume 不可用再 `session/new`。单连接内多轮
+  串行（turn lock）。
 - **Fail-closed、不降级 CLI**：`initialize` 返回非空 `authMethods` 时直接报 `auth` 错误并停止
   （不读取/不复制 CLI 私钥；需要产品受控配置完成认证）；`create_subprocess` 失败、协议错误、
   显式 mode 不支持、配置值非法都直接失败。**绝不**在失败后调 `claude`/`codex`/`dsh` CLI 重试；
@@ -1001,8 +1014,11 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
   依赖厂商 SDK/CLI 登录态）；平台侧不读取 CLI 私有凭据，也不把缺少认证伪装成 CLI fallback。
 - **测试**：`backend/tests/test_acp_native_runtime.py` 用隔离的假 stdio ACP adapter（Python 脚本写
   JSONL 日志）验证：同进程跨轮复用、session/load/resume/new、默认 full `set_mode`、无 full 时降级
-  partial、DSH 无 mode partial、configOptions、权限选最宽 allow/无 allow 回 cancelled、上下文
-  usage_update 透传、取消后可复用、authMethods fail-closed、无 CLI fallback。
+  partial、DSH 无 mode partial、configOptions、受限模式只选 `allow_once`/full 与 DSH 可选
+  `allow_always`/provider 或 mode 不明 fail-closed、无 allow 回 cancelled、同 Agent 不同 wake session
+  复用 runtime key/不同 Agent 或 config 隔离/空闲 TTL prune 清理、`select_transport(native)` 经真实
+  `AcpTransport.run()` 走常驻 native runtime 且不被 legacy runner 覆盖、上下文 usage_update 透传、
+  取消后可复用、authMethods fail-closed、无 CLI fallback。
 
 ### 13.9 正文里混进 CLI 自带公告（`listener/banner.py`）
 
