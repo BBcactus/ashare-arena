@@ -69,7 +69,7 @@ sequenceDiagram
 
 认领用触发事件的 `origin` 决定 `run_record.access`。以 `human:`、`owner`、`chat:` 或 `feishu:` 开头的是 `full`，其余为 `held`，两者还受账户与角色授权限制。`feishu:` 是 IM 入站（飞书把 owner 的消息翻成事件，未映射身份或未授予指令权限的用户在入站就被拒收）；agent 的渠道身份（应用 `app_id`、哪些会话、回复模式）由 `/agent/environment` 的 `channels` 块给出，回复按绑定投递回原会话。回执另带单 run token 上限、角色允许的墙钟时间、续跑次数与断点要求，配置允许时还附行情快照。[access_for_origin](../backend/app/shared/events/domain/models.py) · [认领与执行档位](../backend/app/shared/events/api/routes.py)
 
-listener 默认每 30 秒向 `POST /agent/heartbeat` 上报正在执行的 `active_runs` 和 `run_tokens`。服务端据此刷新对应 run 的 `last_heartbeat_at`、`token_live`。业务收尾用 `POST /agent/wake/done`，带凭证时校验 run 所属 Agent。`acted/noop/blocked/partial` 都是有效的 `outcome`，首次收尾使 run 成为 `ok`，wake 成为 `done`。轮内 MCP `wake_done` 与轮末 listener 回调走同一路径；已关账时实测用量可补写一次（§1.8.1）。
+listener 每 30 秒向 `POST /agent/heartbeat` 报 `active_runs` 与 `run_tokens`，服务端刷新 run 的 `last_heartbeat_at`、`token_live`。收尾走 `POST /agent/wake/done`（带凭证校验）；`acted/noop/blocked/partial` 都是有效 `outcome`，正常首次收尾 run 为 `ok`、wake 为 `done`。**provider 失败**另带 `failed=true`/`failure_code`（见 §1.10）；已提交（`prompt_submitted=true`）后结果不确定，禁自动重投。轮内 MCP 与轮末回调同路径。
 
 ### 1.4 失败与收尸
 
@@ -95,7 +95,7 @@ stateDiagram-v2
 | 遗留 claimed 行 | `ReapStaleClaims` 对租约超 120 秒或无 claimed_at、且无 running run 的行回队，回减一次 attempts。普通 claim 在同一个事务里完成 claimed 和开 run。 |
 | Agent 已物理消失 | `ReapOrphanWakes` 以 Agent 行是否存在判孤儿，清理关联队列、订阅、运行账。软删除行仍存在时不满足这个判据。 |
 | 人工处理 | `POST /wakes/reap?timeout_seconds=N` 可覆盖回收阈值（item 92 起需 owner key `X-ZT-Key` 或服务间 token `X-Arena-Service-Token`）。管理端 `/admin/events/dead-letters/{wake_id}/requeue` 或 `/discard` 分别将死信原行清零次数后再投，或保留原行、标为 `discarded` 并记审计。 |
-| `FailWake` | 这个用例能记 `run_record.state=failed` 并退避重试，当前仅有直接测试调用。生产的自动重投入口是超时回收。 |
+| `FailWake` | 记 `run_record.state=failed`、退避重试；仅用于未提交 prompt 的缺回执（入口见 §1.10），提交后禁用。 |
 
 管理端还可以 `POST /admin/events/{event_id}/replay`。它保留原事件，按现有策略调用 `match_subscription`，对命中的 Agent 新建或复位队列项。资讯已有在途唤醒时返回 `already_pending`，已终结的关联批次可整体复位。重放跳过普通发布的账户/主角受众计算、发布预算、冷却和新批次组装。重放后的认领仍走常规预算检查。
 
@@ -108,13 +108,14 @@ stateDiagram-v2
 | 结束方式 | listener 侧做了什么 | 消息侧结果 | 服务端 run / wake |
 |---|---|---|---|
 | 正常跑完 | `done`（带全文） | 气泡 + `streaming:false` | `acted/noop`，wake `done` |
-| 跑到档位上限（超时） | 有正文：`done` + `partial`/`timed_out`/`checkpoint`；无正文：`error` | 有正文 → 气泡带 `meta.partial`；无正文 → 无气泡 | `partial` / `blocked` |
+| provider / adapter / 无可用输出失败 | `error`（结构化 `code`/`retryable`/`prompt_submitted`/`uncertain` + 脱敏 `message`） | `error` 也物化为一条持久失败消息（`meta.failure` + 清晰失败正文，不伪造成功回答、不发 `agent.reply`）；流出的半截正文留在 `meta.failure.partial_text` | 带 `failed=true`/`failure_code`/`prompt_submitted` 收尾 → `failed` + `failure_reason`；已提交后的失败 wake 不自动重投 |
+| 跑到档位上限（超时） | 有正文：`done` + `partial`/`timed_out`/`checkpoint`；无正文：`error` | 有正文 → 气泡带 `meta.partial`；无正文 → 持久失败消息 | `partial` / `blocked`（`failed=true` + 明确原因） |
 | listener 被要求停止：Linux/macOS `SIGTERM`、`SIGINT`，Windows `Ctrl+C`（控制台关闭事件同路径） | 认领时 `stop()` 先置位 → runner 每 1s 的 `cancel_check` 返回 true → 杀进程树 → `done` + `partial`/`stopped`（没有正文时落 `error`，**不写空 partial**） | 已产出的部分物化为气泡，`meta.partial`；空轮无气泡 | `partial`（空轮 `partial` + 无正文） |
 | 进程被直接杀掉：`kill -9`、Windows `Stop-Process`/`taskkill /F`、断电、崩溃 | 没有收尾（信号不可捕获），已写的 `delta` 只留在服务端事件流里，不物化 | 什么都不写 | run 超 90s 无心跳被 `wake-reap` 判 `timeout`；wake 按 5/30/120s 重投，第 4 次 `dead` |
 
 停止路径的两个实现细节：
 
-- **为什么不能沿用「用户取消」的 error**：`ERROR` 是终态但不物化消息，正文只剩没人看的事件流。`SIGTERM`/`Ctrl+C` 不是用户放弃这一轮，所以走 `done(partial=True, stopped=True)`——和超时同一套（`_interruption_marks` 里 `meta.partial` / `meta.stopped`）。
+- **为什么停止仍走 `done(partial=True, stopped=True)`**：`SIGTERM`/`Ctrl+C` 不是失败，已产出的部分应当作为正常气泡保留；和超时同一套（`_interruption_marks` 里 `meta.partial` / `meta.stopped`）。`ERROR` 现在是另一类终态：会物化一条清晰失败消息（`meta.failure`，不伪造成功回答），但停止本身不用 `error` 冒充用户放弃本轮。
 - **没有正文就不写终态**：写一条空 `done` 会让 `turn_state.finished=true`，重投直接被挡掉，比没有回复更糟。空轮在 listener 还活着时落 `error`（前端有可重试原因）；listener 已经不在了就什么都不写，交给服务端重投。
 
 **kill -9 之后的重启窗口**：这一轮在服务端会被判 `timeout` 并重投；listener 重启后按 at-least-once 重新认领。人工轮（`turn-{cmid}`）重跑时先发 `reset` 清掉上次的半截增量、再完整生成回复，所以**用户最终看到的是一条完整回复**；规则轮每次新 run 新 batch，上一条死轮没有消息侧痕迹。重投前 3 次都失败（`dead`）时消息侧仍为空，只能在管理端死信里重投——这是「进程被硬杀」唯一无法自动恢复的窗口。
@@ -267,11 +268,11 @@ flowchart LR
   空串转 NULL：不把「没给原因」和「原因为空」写成一样。**没放进 `outcome`**：`outcome` 是枚举
   （acted/noop/blocked/partial）且被结果分布复用，自由文本塞进去会把统计口径搞脏。
 
-`FailWake` 至今**没有生产调用点**，这是有意的：listener 的失败分支统一 `wake.done(outcome="blocked")`
-（`backend/app/agent/listener/daemon.py` 里 `result.ok and not failed_output` 三目），服务端拿不到
-「这一轮失败了」这个事实；系统侧卡死由 `ReapTimeouts` 按心跳活性判。真接上要先在 listener 侧区分退出码
-并新增一次上报——生造一条「随时会失败」的服务端路径只会制造假失败。契约（重试退避 + 原因落库）由
-conformance 与单测直接调 `FailWake` 钉住，接上时实现不用再动。
+`FailWake` 现在有生产入口：批次回执在**未证明 prompt 已提交**时缺逐事件回执且带 `finish_attempt`，仍走它按
+5/30/120 秒退避重试并保留原因（`prompt_submitted=true` 则走 `CompleteWake(failed=true)`，绝不自动重发已提交的
+prompt）。listener 的普通失败分支不再只回 `blocked`：它同时上报 `failed=true`/`failure_code`/`prompt_submitted`，
+使 `run_record.state=failed` 且 `failure_reason` 有脱敏原因（`CompleteWake` 不再把 provider 失败写成 `ok` + 空原因）。
+未测 token 的轮次仍只按 `budget_unmeasured_run_tokens` 估算入账并保留 `token_measured=false`，不伪装成实测。
 
 ### 1.8.1 token 账为什么允许「补写一次」（item 224）
 
@@ -351,7 +352,7 @@ API Key 白名单 → 403 → claude CLI 报 `Authentication required`；listene
 | 情形 | listener 上报 | 服务端 |
 |---|---|---|
 | 本轮根本没跑：`exit_code == 127`（命令不存在/起不来），或 `auth`/`crash` 且零输出、零 token | `outcome=blocked`、`attempt_executed=false`、summary 以「上游拒绝：…；本轮未执行」开头，**不带 `run_id`** | 关账 `failed` + `failure_reason` 记真实原因、`token_billed=0`（不按未计量估 5 万）；wake 回 `queued`，`attempts` 回退一次，`run_after=now+120s`（与 `CLAIM_LEASE_SECONDS` 同节奏） |
-| 真跑了但没交回执 | 带 `run_id` + `finish_attempt`，summary 是这一轮的收尾原因 | `FailWake` 消耗尝试额度，`failure_reason` 优先用 summary 前 200 字，空才回落「缺少逐事件回执」 |
+| 真跑了但没交回执 | 带 `run_id` + `finish_attempt`，summary 是这一轮的收尾原因 | 若 `prompt_submitted=true`（`session/prompt` 已发出，只是缺逐项回执）：**禁止 `FailWake` 自动重投**，按显式失败 `CompleteWake(failed=true, failure_code=uncertain)` 关成 `failed` + `failure_reason` 并落 wake `done`（回执 `pending_event_ids`/`requeue_suppressed:true`）。仅提交前/未标明提交的缺回执保持旧 `FailWake` 退避（`failure_reason` 优先 summary 前 200 字，空才回落「缺少逐事件回执」） |
 
 状态图上这条路径是 `running → queued`（attempts 回退），与超时回收的重投分开画：
 未执行的轮没有产出可重放，只是把队列项放回去。判据只认「零输出 + 零 token」的

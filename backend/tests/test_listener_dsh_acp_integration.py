@@ -41,6 +41,13 @@ _FAKE_DSH = r"""
 import json, os, sys
 
 mode = os.environ.get("ARENA_FAKE_DSH_MODE", "usage")
+calls_path = os.environ.get("ARENA_FAKE_DSH_CALLS")
+
+
+def log_call(name):
+    if calls_path:
+        with open(calls_path, "a", encoding="utf-8") as fh:
+            fh.write(name + "\n")
 
 
 def send(obj):
@@ -58,6 +65,8 @@ for raw in sys.stdin:
     msg = json.loads(raw)
     method = msg.get("method")
     mid = msg.get("id")
+    if method:
+        log_call(method)
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": 1, "authMethods": [],
@@ -75,6 +84,12 @@ for raw in sys.stdin:
                 c["currentValue"] = p["value"]
         send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": configs}})
     elif method == "session/prompt":
+        if mode == "quota":
+            # provider 已收到 session/prompt 后报额度不足：无回答、无 usage_update
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32000, "message": "Insufficient Balance: quota exceeded",
+            }})
+            continue
         if mode == "usage":
             send({"jsonrpc": "2.0", "method": "session/update", "params": {
                 "sessionId": sid,
@@ -230,9 +245,28 @@ async def _dsh_listener_env(
                     "WHERE agent_id=:agent ORDER BY id DESC LIMIT 1"
                 ), {"agent": agent})).one()
 
+            async def publish_and_claim(suffix: str) -> dict[str, Any]:
+                """同事务再发一条行情事件并认领，用于跨轮次验证会话映射保留。"""
+                now2 = datetime.now(UTC) - timedelta(minutes=1)
+                pub = PublishEvent(SqlEventStore(session), wake_cooldowns={})
+                await pub.execute(NewEvent(
+                    type="market.limit_up", subject_type="stock",
+                    subject_id=f"{tag}-{suffix}", dedupe_key=f"{tag}-{suffix}",
+                    as_of=now2,
+                    payload={"target_agent_id": str(agent), "code": "600000"},
+                ), now=now2)
+                res = await api_client.post(
+                    "/api/v1/wakes/claim", params={"agent_id": str(agent), "limit": 1}
+                )
+                assert res.status_code == 200, res.text
+                again = _fact(res.json())["items"]
+                assert len(again) == 1, again
+                return again[0]
+
             yield SimpleNamespace(
                 listener=listener, item=item, admin_run=admin_run,
-                run_row=run_row, wake_row=wake_row,
+                run_row=run_row, wake_row=wake_row, session=session,
+                publish_and_claim=publish_and_claim,
             )
         finally:
             await session.close()
@@ -362,3 +396,97 @@ async def test_listener_dsh_acp_dispatch_failure_requeues_and_admin_shows_failur
         assert admin["usage_source"] == "unexecuted"
         assert admin["token_billed"] == 0
         assert admin["context_used"] is None and admin["context_size"] is None
+
+
+def _calls(path: Path) -> list[str]:
+    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_dsh_acp_quota_failure_is_durable_failed_without_retry(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """fake DSH 在 session/prompt 后报 quota：RunRecord/Admin 记 failed+原因，未计量不伪装实测，不自动重投。"""
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "quota")
+    calls_path = tmp_path / "fake-calls.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_CALLS", str(calls_path))
+    wrapper = _wrapper(tmp_path)
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper)
+    ) as env:
+        outcome = await env.listener._run_session(env.item)
+        assert outcome is not None and outcome.outcome == "blocked"
+
+        run = await env.run_row(env.item["run_id"])
+        assert run.state == "failed" and run.outcome == "blocked"
+        assert run.failure_reason and run.failure_reason.startswith("quota: ")
+        assert "Insufficient Balance" in run.failure_reason
+        # provider 报错前没有 usage 分项：保持未计量，50000 只是预算按估算入账
+        assert run.token_measured is False
+        assert run.usage_source == "acp"
+        assert run.token_input == 0 and run.token_output == 0
+        assert run.token_used == 50000 and run.token_billed == 50000
+        assert run.context_used is None and run.context_size is None
+
+        admin = await env.admin_run(env.item["run_id"])
+        assert admin["state"] == "failed" and admin["outcome"] == "blocked"
+        assert admin["failure_reason"] == run.failure_reason
+        assert admin["token_measured"] is False
+        assert admin["usage_source"] == "acp"
+        assert admin["token_used"] == 50000 and admin["token_billed"] == 50000
+
+        # prompt 已提交的失败不进 FailWake 重试：wake done；只有认领时那一次 attempts
+        wake = await env.wake_row()
+        assert wake.status == "done" and wake.attempts == 1
+
+        calls = _calls(calls_path)
+        assert calls.count("session/prompt") == 1
+        assert calls.count("session/new") == 1
+        assert calls.count("session/resume") == 0
+        # 没有非显式自动重投：本轮只发生一次 prompt
+        assert await env.listener.client.cli_session("acp:dsh") == ""
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_dsh_acp_quota_failure_keeps_prior_session_mapping(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """成功建立 ACP 映射后，下一轮 quota 失败保留旧映射，不自动 session/new 或重发 prompt。"""
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    calls_path = tmp_path / "fake-calls.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_CALLS", str(calls_path))
+    wrapper = _wrapper(tmp_path)
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper)
+    ) as env:
+        first = await env.listener._run_session(env.item)
+        assert first is not None and first.outcome == "acted"
+        stored_raw = await env.listener.client.cli_session("acp:dsh")
+        assert stored_raw, "成功后应写回 ACP 会话映射"
+        first_calls = _calls(calls_path)
+        assert first_calls.count("session/prompt") == 1
+        assert first_calls.count("session/new") == 1
+
+        monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "quota")
+        item2 = await env.publish_and_claim("second")
+        second = await env.listener._run_session(item2)
+        assert second is not None and second.outcome == "blocked"
+
+        run2 = await env.run_row(item2["run_id"])
+        assert run2.state == "failed" and run2.outcome == "blocked"
+        assert run2.failure_reason and run2.failure_reason.startswith("quota: ")
+        assert run2.token_measured is False and run2.usage_source == "acp"
+        assert run2.token_used == 50000 and run2.token_billed == 50000
+        admin2 = await env.admin_run(item2["run_id"])
+        assert admin2["state"] == "failed" and admin2["outcome"] == "blocked"
+        assert admin2["failure_reason"] == run2.failure_reason
+
+        # 会话记录原样保留（quota 不等于「会话不存在/不可恢复」）
+        assert await env.listener.client.cli_session("acp:dsh") == stored_raw
+        calls = _calls(calls_path)
+        assert calls.count("session/new") == 1, "quota 失败后不得悄悄新建会话"
+        assert calls.count("session/resume") == 1
+        assert calls.count("session/prompt") == 2, "两轮各一次 prompt，无自动重投"
+
+        wake2 = await env.wake_row()
+        assert wake2.status == "done" and wake2.attempts == 1

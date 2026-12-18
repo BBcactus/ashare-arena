@@ -17,6 +17,7 @@
  */
 import type { MessageBlock } from "./agent-types.ts";
 import { parseMessageBlocks } from "./agent-types.ts";
+import { parseMessageFailure, type MessageFailure } from "./chat-failure.ts";
 
 export type TurnEventKind =
   | "reset"
@@ -115,6 +116,8 @@ export interface TurnStreamState {
   unknown: UnknownTurnEvent[];
   status: TurnStreamStatus;
   error: string | null;
+  /** 当前错误的结构化口径（错误类别 / 是否已提交 / 结果是否不确定） */
+  failure: MessageFailure | null;
   /** 用户已点中断、等 listener 收尾（UI 别让人重复点） */
   cancelRequested: boolean;
   /** 本轮开跑时间戳（ms）：状态条显示已等待多久 */
@@ -143,6 +146,7 @@ export const IDLE_TURN: TurnStreamState = {
   unknown: [],
   status: "idle",
   error: null,
+  failure: null,
   cancelRequested: false,
   startedAt: null,
   lastEventAt: null,
@@ -690,17 +694,30 @@ export function applyTurnEvent(
       };
     }
 
-    case "error":
+    case "error": {
+      const failure = parseMessageFailure(payload) ?? {
+        code: "error",
+        reason: "执行失败",
+        retryable: false,
+        prompt_submitted: false,
+        uncertain: false,
+        cancelled: false,
+        timed_out: false,
+        stopped: false,
+        token_cutoff: false,
+      };
       return {
         ...prev,
         progress: null,
         status: "error",
-        error: String(payload.message ?? "执行失败"),
-        cancelled: Boolean(payload.cancelled),
-        timedOut: Boolean(payload.timed_out),
+        error: failure.reason,
+        failure,
+        cancelled: failure.cancelled,
+        timedOut: failure.timed_out,
         tools: closeOpenToolCards(prev.tools),
         lastEventAt: at,
       };
+    }
 
     case "end":
       return prev;

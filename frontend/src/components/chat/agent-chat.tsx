@@ -23,6 +23,11 @@ import {
 } from "@/lib/agent-types";
 import { canRecallMessage } from "@/lib/chat-recall";
 import { placeFailedTurn } from "@/lib/chat-failed-turn";
+import {
+  originalPromptForFailure,
+  parseMessageFailure,
+  type MessageFailure,
+} from "@/lib/chat-failure";
 import { shouldLoadOlder } from "@/lib/chat-history";
 import { streamTail } from "@/lib/chat-stream-handover";
 
@@ -41,6 +46,13 @@ export interface AgentChatProps {
   turnStates?: ReadonlyMap<string, TurnStreamState>;
   onRetry: (clientMessageId: string) => void;
   retrying?: boolean;
+  /** 显式恢复持久失败的一轮：父层弹确认（结果不确定）后重发原用户输入 */
+  onRetryFailure?: (target: {
+    content: string;
+    batchId: string | null;
+    failure: MessageFailure;
+  }) => void;
+  retryingFailure?: boolean;
   /** 当前用户 id：单聊里自己发的消息可撤 */
   userId?: UserId | null;
   /** 本会话 agent id：owner 可撤自己名下 agent 的消息；附件下载也按它取（群聊为 null） */
@@ -69,6 +81,8 @@ export function AgentChat({
   turnStates,
   onRetry,
   retrying = false,
+  onRetryFailure,
+  retryingFailure = false,
   userId,
   ownAgentIds,
   agentId = null,
@@ -124,6 +138,34 @@ export function AgentChat({
     streamStatus: stream.status,
     materialized,
   });
+  const liveFailure =
+    stream.status === "error"
+      ? (stream.failure ??
+        parseMessageFailure({
+          message: stream.error,
+          cancelled: stream.cancelled,
+          timed_out: stream.timedOut,
+        }))
+      : null;
+  const livePrompt =
+    activeBatchId !== null
+      ? (originalPromptForFailure(
+          items,
+          [...items].findIndex(
+            (item) =>
+              item.role === "user" && item.batch_id === activeBatchId,
+          ),
+        ) ?? null)
+      : null;
+  const requestLiveRetry =
+    onRetryFailure && liveFailure && livePrompt
+      ? () =>
+          onRetryFailure({
+            content: livePrompt,
+            batchId: activeBatchId,
+            failure: liveFailure,
+          })
+      : undefined;
 
   const firstId = items.length > 0 ? items[0]!.id : null;
   const newestId = items.length > 0 ? items[items.length - 1]!.id : null;
@@ -238,6 +280,13 @@ export function AgentChat({
             ? (streamState ??
               (batchId ? (turnStates?.get(batchId) ?? null) : null))
             : null;
+        const failure =
+          message.role === "agent"
+            ? parseMessageFailure(message.meta?.failure)
+            : null;
+        const failurePrompt = failure
+          ? originalPromptForFailure(items, index)
+          : null;
         return (
           // 修复前：失败行不在 items 里，单独渲染在 items + pending 之后 →
           //   {items.map(...)}
@@ -256,6 +305,18 @@ export function AgentChat({
               createdAt={message.created_at}
               partial={message.meta?.partial === true}
               timedOut={message.meta?.timed_out === true}
+              failure={failure}
+              onRetryFailure={
+                failure && failurePrompt && onRetryFailure
+                  ? () =>
+                      onRetryFailure({
+                        content: failurePrompt,
+                        batchId: batchId ?? null,
+                        failure,
+                      })
+                  : undefined
+              }
+              retryingFailure={retryingFailure}
               blocks={parseMessageBlocks(message.meta?.blocks)}
               turnState={turnState}
               attachments={message.attachments}
@@ -282,7 +343,12 @@ export function AgentChat({
               onRecall={onRecall ? () => onRecall(message) : undefined}
             />
             {failedTurn.visible && failedTurn.afterIndex === index ? (
-              <TurnFailureRow stream={stream} />
+              <TurnFailureRow
+                stream={stream}
+                failure={liveFailure}
+                onRetry={requestLiveRetry}
+                retrying={retryingFailure}
+              />
             ) : null}
           </Fragment>
         );
@@ -304,7 +370,12 @@ export function AgentChat({
       {/* 规则唤醒轮（`/chat/active-turn` 派生）没有 user 消息可挂：退回列表末尾，
           这种轮次本来就在最下面，位置是对的 */}
       {failedTurn.visible && failedTurn.afterIndex < 0 ? (
-        <TurnFailureRow stream={stream} />
+        <TurnFailureRow
+          stream={stream}
+          failure={liveFailure}
+          onRetry={requestLiveRetry}
+          retrying={retryingFailure}
+        />
       ) : null}
       {/* 流式气泡也钉在列表末尾，但不会错位：在线时 `running` 禁用发送
           （`input-bar.tsx` 的 `submit` 直接 return），正在跑的那一轮必然是最后一轮。

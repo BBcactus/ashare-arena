@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -74,6 +75,7 @@ import {
 import type { RoomTurnTarget } from "@/lib/room-turn-targets";
 import { useRoomTurnStreams } from "@/lib/room-turn-stream";
 import { MAX_ROOM_CHARS } from "@/lib/chat-limits";
+import { failureRecoveryNotice, type MessageFailure } from "@/lib/chat-failure";
 import {
   mergeServerQueueDisplay,
   type QueueDisplayItem,
@@ -148,6 +150,13 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const [manageOpen, setManageOpen] = useState(false);
   const [addMemberOpen, setAddMemberOpen] = useState(false);
   const [dissolveOpen, setDissolveOpen] = useState(false);
+  // 失败轮的显式恢复：用户确认「结果不确定、可能重复执行」后才重新发送原输入
+  const [recoverFailure, setRecoverFailure] = useState<{
+    content: string;
+    batchId: string | null;
+    failure: MessageFailure;
+  } | null>(null);
+  const [recoveringFailure, setRecoveringFailure] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const draftKey = `chat:draft:room:${roomId}`;
   const readSentFor = useRef<string>("");
@@ -423,6 +432,24 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const room = detail.data;
   const memberCount = (room?.agent_ids.length ?? 0) + 1;
 
+  const confirmRecoverFailure = async () => {
+    if (!recoverFailure || recoveringFailure) return;
+    setRecoveringFailure(true);
+    try {
+      await send.mutateAsync({
+        content: recoverFailure.content,
+        client_message_id: newClientMessageId(),
+        attachments: [],
+      });
+      setRecoverFailure(null);
+      toast.success("已重新发送");
+    } catch (error) {
+      toast.error((error as Error).message || "重新发送失败");
+    } finally {
+      setRecoveringFailure(false);
+    }
+  };
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {/* 群头 */}
@@ -537,6 +564,8 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
         woken={woken}
         turnStates={turnStates}
         turnAgents={turnAgents}
+        onRetryFailure={setRecoverFailure}
+        retryingFailure={recoveringFailure}
       />
 
       <ChatQueuePanel
@@ -808,6 +837,45 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
             >
               {dissolve.isPending ? <Loader2 className="size-4 animate-spin" /> : null}
               解散
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={recoverFailure !== null}
+        onOpenChange={(open) => {
+          if (!open && !recoveringFailure) setRecoverFailure(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>重新发送这条消息？</DialogTitle>
+            <DialogDescription>
+              {recoverFailure ? failureRecoveryNotice(recoverFailure.failure) : ""}
+            </DialogDescription>
+          </DialogHeader>
+          {recoverFailure ? (
+            <div className="max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-muted/50 px-3 py-2 text-sm">
+              {recoverFailure.content}
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={recoveringFailure}
+              onClick={() => setRecoverFailure(null)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              disabled={recoveringFailure}
+              onClick={() => void confirmRecoverFailure()}
+            >
+              {recoveringFailure ? <Loader2 className="size-4 animate-spin" /> : null}
+              确认重新发送
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -97,7 +97,7 @@ listener 认领后**不再自己拼消息**（不调 start_message/chunk/finish�
 | `block` | 结构化消息块 `{block}`：`thinking`（累计全文快照，前端替换）/ `trade`（单笔委托，来自 `order_place`、`order_cancel`）/ `quote`（单只行情，来自 `quote_get`）；`done` 时按序汇总进 `chat_message.meta.blocks` |
 | `cancel` | 用户请求中断（服务端写，listener 轮询到即杀进程树） |
 | `done` | 收尾 `{text, exit_code, timed_out, duration_s}` → 服务端物化一条 agent 气泡 |
-| `error` | 失败 `{message}`，不物化（增量仍可回放） |
+| `error` | 失败 `{message, code, retryable, prompt_submitted, uncertain, …}` → 物化一条持久失败消息（`chat_message.meta.failure` 或群聊 `chat_room_message.meta.failure`，正文为脱敏失败原因，不伪造成功回答/不发 `agent.reply`）；流出半截正文留在 `meta.failure.partial_text` 仍可回放 |
 
 - 写：`POST /agent/turns/{batch_id}/events`，`source_event_id` 幂等（重发不重复写，序号可留洞）。
 - 读：`GET /agent/turns/{batch_id}/events`（SSE）按 `sequence` 回放后 live tail，支持 `Last-Event-ID` 续传；`done|error` 后发 `event: end` 关流。

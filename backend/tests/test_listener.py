@@ -504,12 +504,24 @@ class FakeTurnClient:
         next_at: str | None = None,
         token_used: int = 0,
         usage: dict | None = None,
+        run_id: int | None = None,
+        expected_run_id: int | None = None,
+        attempt_executed: bool = True,
+        failed: bool = False,
+        failure_code: str = "",
+        prompt_submitted: bool = False,
     ) -> None:
         self.done_calls = getattr(self, "done_calls", 0) + 1
         self.done_token_used = token_used
         self.done_usage = dict(usage or {})
         self.done_outcome = outcome
         self.done_summary = summary
+        self.done_failed = failed
+        self.done_failure_code = failure_code
+        self.done_prompt_submitted = prompt_submitted
+        self.done_attempt_executed = attempt_executed
+        self.done_run_id = run_id
+        self.done_expected_run_id = expected_run_id
 
     def kinds(self) -> list[str]:
         return [event["kind"] for _, event in self.batches]
@@ -773,6 +785,7 @@ async def _run_acp_turn(
     origin: str = "rule",
     run_result=None,
     capture_done: dict | None = None,
+    capture_finish: dict | None = None,
 ):
     """跑一轮 ACP：按需先流正文，再调 `wake_done`，返回 (outcome, client)。
 
@@ -835,7 +848,12 @@ async def _run_acp_turn(
         return (_ctx(origin=origin, event_payload=payload, event_receipts=batch_fact is not None),
                 EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
-    if capture_done is not None:
+    if capture_finish is not None and batch_fact is not None:
+        async def finish_capture(**params):
+            capture_finish.update(params)
+            return batch_fact
+        monkeypatch.setattr(client, "done", finish_capture)
+    elif capture_done is not None:
         async def record(**params):
             capture_done.update(params)
             return {"run_closed": True, "untried": True, "requeued": True,
@@ -974,6 +992,126 @@ async def test_missing_command_reports_unexecuted(tmp_path: Path, monkeypatch) -
     assert outcome.outcome == "blocked"
     assert "run_id" not in captured and captured["attempt_executed"] is False
     assert "WinError 2" in captured["summary"]
+
+
+async def test_post_submit_quota_failure_reports_failed_with_redacted_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """session/prompt 已提交后 provider 报 quota：done 必须带 failed/code/prompt_submitted。"""
+    from app.agent.listener.runner import RunResult
+    from app.agent.listener.usage import TokenUsage
+
+    captured: dict = {}
+    outcome, client = await _run_acp_turn(
+        tmp_path,
+        monkeypatch,
+        text="",
+        wake_args=None,
+        run_result=RunResult(
+            exit_code=1,
+            stdout="",
+            stderr="Insufficient Balance (api_key=sk-topsecret)",
+            duration_s=0.2,
+            error_code="quota",
+            prompt_started=True,
+            token_usage=TokenUsage.unmeasured("acp"),
+        ),
+        capture_done=captured,
+    )
+
+    assert outcome.outcome == "blocked"
+    assert captured["failed"] is True
+    assert captured["failure_code"] == "quota"
+    assert captured["prompt_submitted"] is True
+    assert "Insufficient Balance" in captured["summary"]
+    assert "sk-topsecret" not in captured["summary"]
+    kinds = client.kinds()
+    assert "done" not in kinds and kinds[-1] == "error"
+    error = client.batches[-1][1]["payload"]
+    assert error["code"] == "quota"
+    assert error["prompt_submitted"] is True and error["uncertain"] is True
+    assert error["retryable"] is False
+    assert "Insufficient Balance" in error["message"]
+    assert "sk-topsecret" not in error["message"]
+
+
+async def test_pre_submit_failure_is_not_marked_prompt_submitted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """prompt 尚未送出的失败与提交后区分：不提示结果不确定。"""
+    from app.agent.listener.runner import RunResult
+
+    captured: dict = {}
+    outcome, client = await _run_acp_turn(
+        tmp_path,
+        monkeypatch,
+        text="",
+        wake_args=None,
+        run_result=RunResult(
+            exit_code=1,
+            stdout="",
+            stderr="ACP prompt 发送前握手失败",
+            duration_s=0.1,
+            error_code="protocol",
+            prompt_started=False,
+        ),
+        capture_done=captured,
+    )
+
+    assert outcome.outcome == "blocked"
+    assert captured["failed"] is True
+    assert captured["failure_code"] == "protocol"
+    assert captured["prompt_submitted"] is False
+    error = client.batches[-1][1]["payload"]
+    assert error["code"] == "protocol"
+    assert error["prompt_submitted"] is False and error["uncertain"] is False
+
+
+async def test_receipt_quota_failure_closes_failed_and_emits_error_not_done(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """带回执批次：provider 报错时 done 交回执带 failed/run_id，writer 发 error 不伪造 done。"""
+    from app.agent.listener.runner import RunResult
+    from app.agent.listener.usage import TokenUsage
+
+    captured: dict = {}
+    batch_fact = {
+        "run_closed": True,
+        "outcome": "blocked",
+        "failed": True,
+        "failure_code": "quota",
+        "public_summary": "Insufficient Balance",
+    }
+    outcome, client = await _run_acp_turn(
+        tmp_path,
+        monkeypatch,
+        text="",
+        wake_args=None,
+        batch_fact=batch_fact,
+        run_result=RunResult(
+            exit_code=1,
+            stdout="",
+            stderr="Insufficient Balance",
+            duration_s=0.2,
+            error_code="quota",
+            prompt_started=True,
+            token_usage=TokenUsage.unmeasured("acp"),
+        ),
+        capture_finish=captured,
+    )
+
+    assert captured["run_id"] == 49
+    assert captured["failed"] is True
+    assert captured["failure_code"] == "quota"
+    assert captured["prompt_submitted"] is True
+    assert captured["outcome"] == "blocked"
+    assert outcome.outcome == "blocked"
+    kinds = client.kinds()
+    assert "done" not in kinds and kinds[-1] == "error"
+    payload = client.batches[-1][1]["payload"]
+    assert payload["code"] == "quota"
+    assert payload["prompt_submitted"] is True and payload["uncertain"] is True
+    assert "Insufficient Balance" in payload["message"]
 
 
 async def test_run_without_receipts_still_finishes_attempt(

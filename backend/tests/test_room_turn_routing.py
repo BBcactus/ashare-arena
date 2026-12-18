@@ -166,6 +166,44 @@ async def test_group_turn_normal_reply_has_no_partial_marker() -> None:
     assert "partial" not in fact["message"]
 
 
+async def test_group_turn_error_materializes_failure_into_room_history() -> None:
+    """群聊轮的 provider 失败也要落房间历史（meta.failure），刷新后不消失（item 541）。"""
+    rooms = FakeRoomRepo()
+    conversations = FakeConversationRepo()
+    chat = FakeChatRepo()
+    room = await rooms.create_room(owner_user_id=7, name="早盘", agent_ids=[agent_uuid(1)])
+    batch = room_batch_id(room.id, agent_uuid(1), "quota-1")
+    events = [
+        (
+            ConversationEventKind.ERROR,
+            {
+                "message": "Insufficient Balance",
+                "code": "quota",
+                "prompt_submitted": True,
+                "uncertain": True,
+            },
+            "run-1:error",
+        )
+    ]
+    use_case = AppendTurnEvents(conversations, chat, rooms)  # type: ignore[arg-type]
+
+    first = await use_case.execute(agent_id=agent_uuid(1), batch_id=batch, events=events)
+    replay = await use_case.execute(agent_id=agent_uuid(1), batch_id=batch, events=events)
+
+    mine = [m for m in rooms.messages if m.room_id == room.id]
+    assert len(mine) == 1
+    assert mine[0].content.startswith("本轮执行失败：")
+    assert "Insufficient Balance" in mine[0].content
+    assert mine[0].meta["failure"]["code"] == "quota"
+    assert mine[0].meta["failure"]["uncertain"] is True
+    assert mine[0].meta["failure"]["prompt_submitted"] is True
+    assert first["message"]["room_id"] == room.id
+    assert first["message"]["failure"]["code"] == "quota"
+    assert replay["message"]["id"] == first["message"]["id"]
+    # 群聊轮只写房间，不落到单聊
+    assert chat.chat == []
+
+
 async def test_group_turn_reply_is_idempotent_with_listener_repush() -> None:
     rooms = FakeRoomRepo()
     conversations = FakeConversationRepo()

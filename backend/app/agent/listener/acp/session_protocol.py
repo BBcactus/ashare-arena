@@ -21,6 +21,9 @@ from typing import Any
 ACP_RESUME_FAILURE_CODES = frozenset(
     {"reuse_unsupported", "reuse_not_found", "reuse_failed", "reuse_timeout"}
 )
+#: provider 明确证明会话已不存在/不可恢复的失败类别。只有这一类才允许清空 ACP 会话映射；
+#: quota / rate_limit / auth / timeout 等通用 provider 错误必须保留映射，避免下一轮误开新会话。
+ACP_SESSION_UNRECOVERABLE_CODES = frozenset({"session_gone"})
 
 
 @dataclass(frozen=True, slots=True)

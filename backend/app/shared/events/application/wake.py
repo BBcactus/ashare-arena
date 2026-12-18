@@ -271,6 +271,8 @@ class CompleteWake:
         usage: TokenUsage | None = None,
         unmeasured_charge: int | None = None,
         expected_run_id: int | None = None,
+        failed: bool = False,
+        failure_code: str = "",
         now: datetime | None = None,
     ) -> dict:
         now = now or now_utc()
@@ -308,10 +310,23 @@ class CompleteWake:
                 "idempotent": True,
                 "usage_backfilled": backfilled,
             }
+        failure_reason: str | None = None
+        if failed:
+            # 显式失败（如 provider 在 prompt 已提交后报 quota/服务错误）：不能再把
+            # RunRecord 落成 state=ok / failure_reason=NULL。保留可读类别前缀，正文
+            # 已由 listener 脱敏；空原因也给稳定兜底，Admin 不显示空白。
+            reason = " ".join(str(summary or "").split()).strip()
+            code = "".join(str(failure_code or "").split())[:64]
+            if not reason:
+                reason = "provider 在接收本轮后失败，未返回可用结果"
+            failure_reason = (f"{code}: {reason}" if code else reason)[:500]
         await self.store.close_run(
             run.id,
-            state=RunState.OK.value,
+            state=(
+                RunState.FAILED.value if failed else RunState.OK.value
+            ),
             outcome=outcome,
+            failure_reason=failure_reason,
             token_used=token_used,
             usage=usage,
             unmeasured_charge=unmeasured_charge,
@@ -320,7 +335,7 @@ class CompleteWake:
         # 静默期普通事件补看：本轮成功收尾才把运行账里那批未读标成已补看；
         # 认领后崩溃 / 超时重投时旧 run 不会走到这里，未读保持待补（下一轮再给）。
         settle_backlog = getattr(self.store, "settle_quiet_backlog", None)
-        if settle_backlog is not None:
+        if not failed and settle_backlog is not None:
             await settle_backlog(run.id, now=now)
         wake_id = _wake_id(session_id)
         if wake_id is not None:
@@ -333,6 +348,7 @@ class CompleteWake:
             "next_scheduled": to_beijing_iso(next_at) if next_at else None,
             "idempotent": False,
             "usage_backfilled": False,
+            "failed": failed,
         }
 
 

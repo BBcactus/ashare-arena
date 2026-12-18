@@ -657,6 +657,22 @@ def classify_error(message: str) -> str:
         return "rate_limit"
     if any(key in low for key in ("timeout", "timed out")):
         return "timeout"
+    # provider 明确证明会话不存在/不可恢复：仅这一类才允许清空会话映射；
+    # quota / auth 等通用失败不能被误判成 session_gone 而触发自动 session/new。
+    if any(
+        key in low
+        for key in (
+            "session not found",
+            "session_not_found",
+            "unknown session",
+            "invalid session",
+            "session does not exist",
+            "no such session",
+            "会话不存在",
+            "会话已失效",
+        )
+    ):
+        return "session_gone"
     return "protocol"
 
 

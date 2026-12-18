@@ -671,6 +671,9 @@ class ArenaClient:
         expected_run_id: int | None = None,
         usage: Mapping[str, int | str] | None = None,
         attempt_executed: bool = True,
+        failed: bool = False,
+        failure_code: str = "",
+        prompt_submitted: bool = False,
     ) -> dict[str, Any]:
         """收尾一轮。
 
@@ -701,6 +704,15 @@ class ArenaClient:
             body.update(run_id=run_id, finish_attempt=True)
         if not attempt_executed:
             body["attempt_executed"] = False
+        if failed:
+            # 显式失败：服务端把 RunRecord 落成 state=failed + failure_reason（含类别），
+            # 不再停留在旧版 CompleteWake 的 state=ok / failure_reason=NULL。
+            body["failed"] = True
+            if failure_code:
+                body["failure_code"] = failure_code
+        if prompt_submitted:
+            # 批次缺逐事件回执时，服务端据此禁止 FailWake 自动重投（结果不确定）。
+            body["prompt_submitted"] = True
         if usage:
             body.update(usage)
         response = await self._shared().post(

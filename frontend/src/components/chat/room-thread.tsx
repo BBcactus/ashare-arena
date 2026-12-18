@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { AttachmentList } from "@/components/chat/attachments";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import { AgentMessageContent } from "@/components/chat/agent-message-content";
+import { TurnFailureRow } from "@/components/chat/message-bubble";
 import { useChatDisplay } from "@/components/chat/chat-display";
 import {
   BlockCards,
@@ -27,6 +28,13 @@ import { resolveTurnBlocks, TurnLead, TurnTrail } from "@/components/chat/turn-b
 import { parseMessageBlocks } from "@/lib/agent-types";
 import { PartialMessageMarker } from "@/components/chat/partial-message-marker";
 import { canRecallMessage } from "@/lib/chat-recall";
+import {
+  failureCategoryLabel,
+  failureRecoveryNotice,
+  originalPromptForFailure,
+  parseMessageFailure,
+  type MessageFailure,
+} from "@/lib/chat-failure";
 import { formatMessageTime } from "@/lib/conversation-types";
 import {
   materializedBatchIds,
@@ -66,6 +74,13 @@ export interface RoomThreadProps {
   turnStates?: ReadonlyMap<string, TurnStreamState>;
   /** `batch_id → agent_id`：进行中轮次的作者（占位气泡显示头像与名字） */
   turnAgents?: ReadonlyMap<string, AgentId>;
+  /** 显式恢复持久失败的一轮：父层弹确认（结果不确定）后重发原用户输入 */
+  onRetryFailure?: (target: {
+    content: string;
+    batchId: string | null;
+    failure: MessageFailure;
+  }) => void;
+  retryingFailure?: boolean;
 }
 
 const EMPTY_TURN_STATES: ReadonlyMap<string, TurnStreamState> = new Map();
@@ -251,6 +266,9 @@ function MessageRow({
   recalling,
   onJumpTo,
   turnState,
+  failure = null,
+  onRetryFailure,
+  retryingFailure = false,
 }: {
   message: RoomMessageItem;
   names: Map<string, string>;
@@ -264,6 +282,9 @@ function MessageRow({
   onJumpTo: (messageId: number) => void;
   /** 这一轮的 turn 事件回放（思考 / 工具 / 用量）；没回放完或没有时为 undefined */
   turnState?: TurnStreamState;
+  failure?: MessageFailure | null;
+  onRetryFailure?: () => void;
+  retryingFailure?: boolean;
 }) {
   const isUser = message.sender === "user";
   const isSystem = message.sender === "system";
@@ -305,6 +326,24 @@ function MessageRow({
         <span className={cn("rounded-full bg-muted text-muted-foreground", chipClass)}>
           {message.content}
         </span>
+      </div>
+    );
+  }
+
+  if (failure) {
+    return (
+      <div
+        id={`msg-${message.id}`}
+        data-message-id={message.id}
+        className="rounded-lg px-2 py-1.5"
+      >
+        <TurnFailureRow
+          failure={failure}
+          stream={turnState}
+          authorName={author}
+          onRetry={onRetryFailure}
+          retrying={retryingFailure}
+        />
       </div>
     );
   }
@@ -520,11 +559,25 @@ function RoomTurnBubble({
               <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-emerald-500 align-middle" />
             ) : null}
           </div>
-        ) : failed ? (
-          <div className="mt-0.5 w-full rounded-xl border border-destructive/40 bg-muted/40 px-3 py-2 text-xs text-destructive [overflow-wrap:anywhere]">
-            {stream.error ?? "执行失败"}
+        ) : null}
+        {failed ? (
+          <div className="mt-0.5 flex w-full flex-col gap-1 rounded-xl border border-destructive/40 bg-muted/40 px-3 py-2 text-xs [overflow-wrap:anywhere]">
+            <p className="text-destructive">
+              {stream.error ?? "执行失败"}
+            </p>
+            {stream.failure ? (
+              <p className="text-muted-foreground">
+                错误类别：{failureCategoryLabel(stream.failure.code)}
+              </p>
+            ) : null}
+            {stream.failure ? (
+              <p className="text-amber-700 dark:text-amber-300">
+                {failureRecoveryNotice(stream.failure)}
+              </p>
+            ) : null}
           </div>
-        ) : running && !hasThinking && visibleTools === 0 ? (
+        ) : null}
+        {!failed && !hasText && running && !hasThinking && visibleTools === 0 ? (
           <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
             <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
             <span>思考中…</span>
@@ -559,6 +612,8 @@ export function RoomThread({
   woken = [],
   turnStates = EMPTY_TURN_STATES,
   turnAgents = EMPTY_TURN_AGENTS,
+  onRetryFailure,
+  retryingFailure = false,
 }: RoomThreadProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -641,7 +696,16 @@ export function RoomThread({
         </div>
       ) : null}
       <div className="space-y-1">
-        {messages.map((message) => (
+        {messages.map((message, index) => {
+          const failure =
+            message.sender === "agent"
+              ? parseMessageFailure(message.meta.failure)
+              : null;
+          const failurePrompt =
+            failure && onRetryFailure
+              ? originalPromptForFailure(messages, index)
+              : null;
+          return (
           <div key={message.id}>
             {message.id === dividerId ? (
               <div className="my-3 flex items-center gap-2 px-2">
@@ -666,9 +730,22 @@ export function RoomThread({
                   ? turnStates.get(message.batch_id)
                   : undefined
               }
+              failure={failure}
+              onRetryFailure={
+                failure && failurePrompt && onRetryFailure
+                  ? () =>
+                      onRetryFailure({
+                        content: failurePrompt,
+                        batchId: message.batch_id ?? null,
+                        failure,
+                      })
+                  : undefined
+              }
+              retryingFailure={retryingFailure}
             />
           </div>
-        ))}
+          );
+        })}
         {placeholders.map(({ batchId, agentId, stream }) => (
           <RoomTurnBubble
             key={batchId}

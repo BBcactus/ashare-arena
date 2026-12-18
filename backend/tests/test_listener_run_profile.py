@@ -113,10 +113,20 @@ class FakeClient:
         next_at: str | None = None,
         token_used: int = 0,
         usage: dict | None = None,
+        run_id: int | None = None,
+        expected_run_id: int | None = None,
+        attempt_executed: bool = True,
+        failed: bool = False,
+        failure_code: str = "",
+        prompt_submitted: bool = False,
     ) -> None:
         self.done_outcome = outcome
         self.done_summary = summary
         self.done_token_used = token_used
+        self.done_failed = failed
+        self.done_failure_code = failure_code
+        self.done_prompt_submitted = prompt_submitted
+        self.done_attempt_executed = attempt_executed
 
 
 def _ctx(**kwargs) -> WakeContext:
