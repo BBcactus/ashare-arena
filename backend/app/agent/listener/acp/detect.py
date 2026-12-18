@@ -79,7 +79,9 @@ def resolve_transport(
             f"（--transport 或 {TRANSPORT_ENV}）"
         )
     if raw in (TRANSPORT_ACP, TRANSPORT_NATIVE) and cli not in ACP_CLI_NAMES:
-        raise ValueError(f"{raw} 传输只支持 {', '.join(sorted(ACP_CLI_NAMES))}，当前 cli={cli!r}")
+        raise ValueError(
+            f"{raw.upper()} 传输只支持 {', '.join(sorted(ACP_CLI_NAMES))}，当前 cli={cli!r}"
+        )
     return raw
 
 
