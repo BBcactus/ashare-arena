@@ -15,7 +15,6 @@ import { MAX_CHAT_CHARS } from "@/lib/chat-limits";
 import {
   mergeServerQueueDisplay,
   type QueueDisplayItem,
-  type ServerPendingItem,
 } from "@/lib/chat-outbox";
 import { readChatCommandResult } from "@/lib/chat-commands";
 import { ErrorState } from "@/components/market/data-state";
@@ -89,36 +88,8 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
   );
   const dmTurnStates = useRoomTurnStreams(`dm:${agentId}`, dmTurnTargets);
   const online = me.data?.online === true;
-  // 服务端已落库、还没有 agent 回复的用户消息（已激活的那条不算排队，由当前轮流式气泡呈现）
-  const serverPending = useMemo<ServerPendingItem[]>(() => {
-    const answered = new Set<string>();
-    for (const message of chat.items) {
-      if (message.role === "agent" && message.batch_id) {
-        answered.add(message.batch_id);
-        const merged = message.meta?.merged_batch_ids;
-        if (Array.isArray(merged)) {
-          for (const batch of merged) {
-            if (typeof batch === "string" && batch) answered.add(batch);
-          }
-        }
-      }
-    }
-    const activeBatch = chat.activeTurn?.batch_id ?? null;
-    const rows: ServerPendingItem[] = [];
-    for (const message of chat.items) {
-      if (message.role !== "user" || !message.batch_id) continue;
-      if (answered.has(message.batch_id) || message.batch_id === activeBatch) {
-        continue;
-      }
-      rows.push({
-        clientMessageId:
-          message.client_message_id ?? `legacy-${message.id}`,
-        content: message.content,
-        createdAt: Date.parse(message.created_at ?? "") || message.id,
-      });
-    }
-    return rows;
-  }, [chat.items, chat.activeTurn?.batch_id]);
+  // 待发队列只信服务端持久队列与本机未投递 outbox；不从历史消息「无回复」反推待发
+  // （已 sent 但 run blocked/failed 没回复的消息只属于历史，不是排队项）。
   const serverClientMessageIds = useMemo(() => {
     const ids = new Set<string>();
     for (const message of chat.items) {
@@ -146,7 +117,6 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
     activeTurn: chat.activeTurn !== null || turnRunning,
     maxChars: MAX_CHAT_CHARS,
     serverClientMessageIds,
-    serverPending,
     serverQueued: true,
     send: async ({ content, clientMessageId, attachments, queueMode: mode }) =>
       chat.sendNow({

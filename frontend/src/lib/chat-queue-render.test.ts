@@ -8,7 +8,14 @@ import ts from "typescript";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { TurnStreamState, TurnToolCard, TurnUsage } from "./turn-events";
-import type { QueueDisplayItem } from "./chat-outbox";
+import {
+  buildQueueDisplay,
+  buildServerQueueDisplay,
+  mergeServerQueueDisplay,
+  reconcileOutbox,
+  type QueueDisplayItem,
+  type ServerQueueItemFact,
+} from "./chat-outbox.ts";
 import type { MessageBlock } from "./agent-types";
 
 const reactUrl = pathToFileURL(createRequire(import.meta.url).resolve("react")).href;
@@ -658,6 +665,190 @@ test("ChatQueuePanel：空队列不渲染", () => {
     }),
   );
   assert.equal(html, "");
+});
+
+function serverQueueFact(
+  id: number,
+  patch: Partial<ServerQueueItemFact> = {}
+): ServerQueueItemFact {
+  return {
+    id,
+    agent_id: AGENT_ID,
+    scope: "dm",
+    room_id: null,
+    status: "queued",
+    mode: "one-by-one",
+    content: `队列消息 ${id}`,
+    client_message_id: `cm-${id}`,
+    chat_message_id: id,
+    room_message_id: null,
+    batch_id: `turn-cm-${id}`,
+    dispatch_batch_id: null,
+    event_id: null,
+    origin: `human:${AGENT_ID}`,
+    trace_id: null,
+    attachments: [],
+    error: null,
+    attempts: 0,
+    created_at: `2026-12-18T08:00:0${id}+08:00`,
+    updated_at: `2026-12-18T08:00:0${id}+08:00`,
+    sent_at: null,
+    cancelled_at: null,
+    claimed_at: null,
+    can_cancel: true,
+    can_retry: false,
+    delivery: { deliverable: false, blocked_reason: "busy" },
+    ...patch,
+  };
+}
+
+function renderQueuePanel(
+  items: QueueDisplayItem[],
+  extra: Record<string, unknown> = {}
+): string {
+  return renderToStaticMarkup(
+    createElement(ChatQueuePanel, {
+      items,
+      paused: false,
+      busy: false,
+      activeTurn: false,
+      offline: false,
+      budgetBlocked: null,
+      onRetry: () => {},
+      onRemove: () => {},
+      onEdit: () => {},
+      onPromote: () => {},
+      onResume: () => {},
+      ...extra,
+    })
+  );
+}
+
+test("回归：已投递（sent）且 run blocked 无回复的历史消息不进待发队列，刷新后本机残留也被对账", () => {
+  // 协调者复现形状：history 有 cm-2164（20:42「嗨」，无回复），GET /chat/queue 为空，
+  // active-turn origin=null。旧逻辑从「用户消息未被回复」反推 pending，面板显示
+  // 已排队/等待处理却没有动作；修复后队列行只能来自真实服务端队列或本机未投递项。
+  const historyIds = new Set(["cm-2164"]);
+  const staleLocal = [
+    {
+      id: "cm-2164",
+      content: "嗨",
+      attachments: [],
+      createdAt: 1,
+      status: "waiting" as const,
+    },
+  ];
+  const rows = mergeServerQueueDisplay(
+    buildQueueDisplay(reconcileOutbox(staleLocal, historyIds)),
+    []
+  );
+  assert.deepEqual(rows, []);
+  const html = renderQueuePanel(rows);
+  assert.equal(html, "");
+  assert.doesNotMatch(html, /待发队列|已排队|等待处理|编辑排队消息|立即发送排队消息|删除排队消息/);
+
+  // 有回复的普通历史同样不产生队列行；未回复与已回复在队列来源上没有区别
+  const answeredRows = mergeServerQueueDisplay(
+    buildQueueDisplay(reconcileOutbox([], new Set(["cm-2164", "cm-agent-reply"]))),
+    []
+  );
+  assert.deepEqual(answeredRows, []);
+});
+
+test("回归：轮询/刷新状态切换——真实 queued 展示三动作，变为 sent/failed 后不伪装成待发", () => {
+  const queuedRows = mergeServerQueueDisplay(buildQueueDisplay([]), [
+    serverQueueFact(1, { content: "真实排队项", client_message_id: "cm-real" }),
+  ]);
+  const queuedHtml = renderQueuePanel(queuedRows);
+  assert.match(queuedHtml, /待发队列 · 共 1 条/);
+  assert.match(queuedHtml, /aria-label="编辑排队消息：真实排队项"/);
+  assert.match(queuedHtml, /aria-label="立即发送排队消息：真实排队项"/);
+  assert.match(queuedHtml, /aria-label="删除排队消息：真实排队项"/);
+  assert.match(queuedHtml, /group-hover:flex/);
+  assert.match(queuedHtml, /group-focus-within:flex/);
+  assert.match(queuedHtml, /\[@media\(hover:none\)\]:!hidden/);
+  assert.match(queuedHtml, /更多队列操作/);
+
+  // 下一次轮询若后端已标 sent（活动列表不再返回）且历史出现同 client_message_id：
+  // 面板消失，不残留「已排队 / 等待处理」
+  const afterSent = mergeServerQueueDisplay(
+    buildQueueDisplay(reconcileOutbox([], new Set(["cm-real"]))),
+    []
+  );
+  assert.deepEqual(afterSent, []);
+  assert.equal(renderQueuePanel(afterSent), "");
+  // 即使轮询瞬时仍带 sent/cancelled 项，也被终态过滤
+  const terminalFacts = [
+    serverQueueFact(1, { status: "sent", can_cancel: false }),
+    serverQueueFact(2, { status: "cancelled", can_cancel: false }),
+  ];
+  assert.deepEqual(buildServerQueueDisplay(terminalFacts), []);
+  assert.deepEqual(
+    mergeServerQueueDisplay(buildQueueDisplay([]), terminalFacts),
+    []
+  );
+
+  // failed 是真实失败状态：保留错误与重试/删除，不能伪装成功或显示编辑/立即发送
+  const failedRows = mergeServerQueueDisplay(buildQueueDisplay([]), [
+    serverQueueFact(3, {
+      status: "failed",
+      content: "派发失败项",
+      client_message_id: "cm-fail",
+      can_retry: true,
+      can_cancel: true,
+      error: { code: "chat.queue_dispatch_failed", message: "监听端超时" },
+    }),
+  ]);
+  const failedHtml = renderQueuePanel(failedRows);
+  assert.match(failedHtml, /发送失败/);
+  assert.match(failedHtml, /监听端超时/);
+  assert.match(failedHtml, /aria-label="重试排队消息：派发失败项"/);
+  assert.match(failedHtml, /aria-label="删除排队消息：派发失败项"/);
+  assert.doesNotMatch(failedHtml, /aria-label="编辑排队消息：派发失败项"/);
+  assert.doesNotMatch(failedHtml, /aria-label="立即发送排队消息：派发失败项"/);
+});
+
+test("ChatQueuePanel：已 claim 项收回编辑/立即发送，真实 queued 仍只有三动作", () => {
+  const rows = mergeServerQueueDisplay(buildQueueDisplay([]), [
+    serverQueueFact(1, { content: "排队中", client_message_id: "cm-1" }),
+    serverQueueFact(2, {
+      status: "claimed",
+      content: "派发中",
+      client_message_id: "cm-2",
+      can_cancel: false,
+      claimed_at: "2026-12-18T08:00:02+08:00",
+    }),
+  ]);
+  const html = renderQueuePanel(rows);
+  assert.match(html, /aria-label="编辑排队消息：排队中"/);
+  assert.match(html, /aria-label="立即发送排队消息：排队中"/);
+  assert.match(html, /aria-label="删除排队消息：排队中"/);
+  assert.match(html, /派发中/);
+  assert.match(html, /正在投递指令/);
+  assert.doesNotMatch(html, /aria-label="编辑排队消息：派发中"/);
+  assert.doesNotMatch(html, /aria-label="立即发送排队消息：派发中"/);
+  assert.doesNotMatch(html, /aria-label="删除排队消息：派发中"/);
+});
+
+test("ChatQueuePanel：同文不同 client_message_id 的真实 queued 项各保留三动作", () => {
+  const rows = mergeServerQueueDisplay(buildQueueDisplay([]), [
+    serverQueueFact(1, { content: "同一句话", client_message_id: "cm-a" }),
+    serverQueueFact(2, { content: "同一句话", client_message_id: "cm-b" }),
+  ]);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(
+    rows.map((row) => [row.id, row.clientMessageId]),
+    [
+      ["server:queue:1", "cm-a"],
+      ["server:queue:2", "cm-b"],
+    ]
+  );
+  const html = renderQueuePanel(rows);
+  assert.equal((html.match(/aria-label="编辑排队消息：同一句话"/g) ?? []).length, 2);
+  assert.equal((html.match(/aria-label="立即发送排队消息：同一句话"/g) ?? []).length, 2);
+  assert.equal((html.match(/aria-label="删除排队消息：同一句话"/g) ?? []).length, 2);
+  assert.match(html, /data-queue-item="server:queue:1"/);
+  assert.match(html, /data-queue-item="server:queue:2"/);
 });
 
 const THINKING_TEXT = "先看行情再决定";

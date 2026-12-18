@@ -5,10 +5,10 @@
  * - 服务端没有「暂停/恢复/插话」API；`human.directive` 只会在当前 listener 轮次结束后
  *   被认领。DM 的 listener 会把多条 pending 合并成下一轮（`prompt_claim.merged_payload`），
  *   群聊 payload 带 room_id 不合并（`listener/daemon.py::_merge_directives`）。
- * - 因此本机队列只是 **尚未投递 outbox**：逐条模式严格等上一轮结束、无服务端 pending
- *   才投下一条，避免被后端自动合并；合并模式在单聊里把待发消息投成同一批 pending，
- *   由 listener 合并成下一轮，并受 `MAX_CHAT_CHARS` 安全预算约束。
- * - 投递后的 waiting 状态属于服务端 pending，不在本机队列里假装能撤回/停止。
+ * - 待发队列只由两处真实来源组成：**尚未成功 POST 的本机 outbox** 与
+ *   **服务端持久队列 `GET /chat/queue` 的真实活动项**（queued/claimed/failed）。
+ *   不能从 `/messages` 历史里「用户消息尚无回复」倒推待发：消息已 `sent` 但 run
+ *   失败/阻塞没有回复时，它只属于历史，不是排队项。
  * - 本机出站项用 `clientMessageId` 作为幂等键；刷新后 sending/sent 一律归一为 waiting，
  *   同 id 重发由服务端去重，不会重复下单/重复回复。
  */
@@ -40,13 +40,6 @@ export interface OutboxItem {
   error?: string;
   /** 群聊引用回复：入队时锁定，投递时原样带给服务端 */
   replyToId?: number;
-}
-
-/** 服务端已落库、但当前还没有 agent 回复的用户消息（只读，不可撤回）。 */
-export interface ServerPendingItem {
-  clientMessageId: string;
-  content: string;
-  createdAt: number;
 }
 
 export type ServerQueueStatus =
@@ -327,15 +320,17 @@ export function markOutboxStatus(
   );
 }
 
-/** 队列展示模型：本机出站 + 服务端待答消息，按时间升序；同 client id 只留服务端真相。 */
+/**
+ * 本机 outbox → 展示行：只包含尚未被服务端确认的提交缓冲。
+ * `sent`（已投递成功，等消息历史对账）属终态，不出现在待发面板；
+ * 服务端队列行由 `buildServerQueueDisplay` 提供。
+ */
 export function buildQueueDisplay(
-  local: readonly OutboxItem[],
-  serverPending: readonly ServerPendingItem[]
+  local: readonly OutboxItem[]
 ): QueueDisplayItem[] {
-  const serverIds = new Set(serverPending.map((item) => item.clientMessageId));
   const rows: QueueDisplayItem[] = [];
   for (const item of local) {
-    if (serverIds.has(item.id)) continue;
+    if (item.status === "sent") continue;
     rows.push({
       id: `local:${item.id}`,
       clientMessageId: item.id,
@@ -353,20 +348,6 @@ export function buildQueueDisplay(
       isPriority: false,
       canEdit: item.status === "waiting",
       canPromote: false,
-    });
-  }
-  for (const item of serverPending) {
-    rows.push({
-      id: `server:${item.clientMessageId}`,
-      clientMessageId: item.clientMessageId,
-      content: item.content,
-      attachments: [],
-      createdAt: item.createdAt,
-      source: "server",
-      status: "waiting",
-      label: queueStatusLabel("waiting", "server"),
-      canRetry: false,
-      canRemove: false,
     });
   }
   rows.sort((a, b) => a.createdAt - b.createdAt);
@@ -424,22 +405,25 @@ export function buildServerQueueDisplay(
 }
 
 /**
- * 合并本机 outbox、服务端未答消息和持久队列行：同 client_message_id 以服务端队列为准，
- * 不让同一消息在面板里出现两次；服务端队列行带上真实的取消/重试能力。
+ * 合并本机 outbox 与服务端持久队列行：同 client_message_id 以服务端队列为准，
+ * 不让同一消息在面板里出现两次；服务端队列行带上真实的取消/重试/编辑/提升能力。
+ *
+ * 只保留 `source === "local"` 且未被服务端队列取代的行：非真实队列来源（包括历史
+ * 未回复消息反推的行）即使混进 `base` 也绝不展示；服务端队列为空时结果只含本机
+ * 未投递项（空就是空）。
  */
 export function mergeServerQueueDisplay(
   base: readonly QueueDisplayItem[],
   serverQueue: readonly ServerQueueItemFact[]
 ): QueueDisplayItem[] {
   const serverRows = buildServerQueueDisplay(serverQueue);
-  if (serverRows.length === 0) return [...base];
   const replaced = new Set(serverRows.map((row) => row.clientMessageId));
   // 服务端列表已按真实派发顺序返回（优先项按提升时间 FIFO 在前，普通项按入队 id 在后），
   // 前端不得再按 createdAt 重排；本机未入队项排在服务端队列之后。
-  const rows = base.filter(
-    (row) => row.source !== "server" && !replaced.has(row.clientMessageId)
+  const localRows = base.filter(
+    (row) => row.source === "local" && !replaced.has(row.clientMessageId)
   );
-  return [...serverRows, ...rows];
+  return [...serverRows, ...localRows];
 }
 
 export interface QueueSlice<T> {
@@ -474,7 +458,7 @@ export function mergedBatchChars(contents: readonly string[]): number {
 }
 
 export type DispatchDecision =
-  | { kind: "idle"; reason: "empty" | "paused" | "sending" | "active-turn" | "server-pending" | "failed-earlier" | "awaiting-reconcile" }
+  | { kind: "idle"; reason: "empty" | "paused" | "sending" | "active-turn" | "failed-earlier" | "awaiting-reconcile" }
   | { kind: "dispatch"; item: OutboxItem }
   | { kind: "length-error"; item: OutboxItem; message: string }
   | { kind: "budget-blocked"; item: OutboxItem; pendingChars: number; wouldBeChars: number };
@@ -484,21 +468,20 @@ export interface DispatchContext {
   paused: boolean;
   activeTurn: boolean;
   maxChars: number;
-  serverPending: readonly ServerPendingItem[];
 }
 
 /**
  * 选出下一条可投递的 outbox 项。
  *
  * 逐条：
- * - 当前有 running turn / 服务端还有未回复 pending → 等，不投（否则后端会把两条并成一轮）；
+ * - 当前有 running turn → 等，不投（否则后端会把两条并成一轮）；
  * - 本机只要有 sending/sent/failed（含失败在前）都先停下：严格按提交顺序，失败需重试/移除；
  * - 只投最早的 waiting。
  *
  * 合并（仅单聊；群聊调用方传 one-by-one）：
  * - 允许当前轮运行中继续把本批待发项投成 pending，等 listener 下一轮一起合并；
  * - 同一时刻只飞一个 POST；失败项仍挡在后面的项之前；
- * - 已排队（服务端 pending / 本机尚未对账的 sent）+ 候选的合并正文不能超过 `maxChars`，
+ * - 本机尚未对账的 sent + 候选的合并正文不能超过 `maxChars`，
  *   超了不截断、不丢弃，留在队列里并返回 `budget-blocked` 供界面提示。
  */
 export function decideDispatch(
@@ -514,9 +497,6 @@ export function decideDispatch(
 
   if (mode === "one-by-one") {
     if (context.activeTurn) return { kind: "idle", reason: "active-turn" };
-    if (context.serverPending.length > 0) {
-      return { kind: "idle", reason: "server-pending" };
-    }
     if (items.some((item) => item.status === "sent")) {
       return { kind: "idle", reason: "awaiting-reconcile" };
     }
@@ -551,11 +531,6 @@ export function decideDispatch(
   }
   const seenIds = new Set<string>();
   const existingContents: string[] = [];
-  for (const pending of context.serverPending) {
-    if (seenIds.has(pending.clientMessageId)) continue;
-    seenIds.add(pending.clientMessageId);
-    existingContents.push(pending.content);
-  }
   for (const item of items) {
     if (item.status !== "sent" || seenIds.has(item.id)) continue;
     seenIds.add(item.id);

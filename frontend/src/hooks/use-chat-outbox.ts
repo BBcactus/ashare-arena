@@ -25,7 +25,6 @@ import {
   type OutboxItem,
   type OutboxScope,
   type QueueDisplayItem,
-  type ServerPendingItem,
 } from "@/lib/chat-outbox";
 import { describeChatSendError, validateChatText } from "@/lib/chat-limits";
 import type { QueueMode } from "@/lib/chat-display";
@@ -55,7 +54,6 @@ export interface UseChatOutboxOptions {
   activeTurn: boolean;
   maxChars: number;
   serverClientMessageIds: ReadonlySet<string>;
-  serverPending: readonly ServerPendingItem[];
   /**
    * 服务端已有持久队列：投递 POST 只是「入队」（保证已持久化），当前轮运行中也可以
    * 立刻提交；有序派发/合并预算交给服务端。成功后本机项直接让位给服务端队列行。
@@ -103,7 +101,6 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
     activeTurn,
     maxChars,
     serverClientMessageIds,
-    serverPending,
     serverQueued = false,
   } = options;
   const storageKey = outboxStorageKey(scope, conversationId);
@@ -221,7 +218,6 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
       paused,
       activeTurn: serverQueued ? false : activeTurn,
       maxChars,
-      serverPending: serverQueued ? [] : serverPending,
     });
 
     if (decision.kind === "budget-blocked") {
@@ -308,13 +304,14 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
     activeTurn,
     serverQueued,
     maxChars,
-    serverPending,
     storageKey,
   ]);
 
+  // 展示层同样先对账：本机残留项若 client_message_id 已在历史出现，成帧即让位，
+  // 不等待副作用执行；`sent` 终态不进入待发面板。
   const queue = useMemo(
-    () => buildQueueDisplay(items, serverPending),
-    [items, serverPending]
+    () => buildQueueDisplay(reconcileOutbox(items, serverClientMessageIds)),
+    [items, serverClientMessageIds]
   );
 
   const busy = items.some((item) => item.status === "sending");
