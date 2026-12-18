@@ -8,6 +8,16 @@ import { AgentChat, AgentChatSkeleton } from "@/components/chat/agent-chat";
 import { ChatQueuePanel } from "@/components/chat/chat-queue-panel";
 import { ChatRecallSheet } from "@/components/chat/chat-recall-sheet";
 import { ChatHeader } from "@/components/chat/chat-header";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { failureRecoveryNotice, type MessageFailure } from "@/lib/chat-failure";
 import { useChatDisplay } from "@/components/chat/chat-display";
 import { INITIAL_PAGE_SIZE } from "@/lib/chat-history";
 import { InputBar } from "@/components/chat/input-bar";
@@ -31,6 +41,7 @@ import {
   useRunChatCommand,
   useTurnStream,
   useUploadChatAttachment,
+  newClientMessageId,
 } from "@/lib/agent-queries";
 import { useChatOutbox } from "@/hooks/use-chat-outbox";
 import { historyDmTurnTargets } from "@/lib/room-turn-targets";
@@ -65,6 +76,13 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [sessionPickerOpen, setSessionPickerOpen] = useState(false);
+  // 失败轮的「显式恢复」：不在错误到达时自动重投；用户确认结果不确定后才重新发送原输入
+  const [recoverFailure, setRecoverFailure] = useState<{
+    content: string;
+    batchId: string | null;
+    failure: MessageFailure;
+  } | null>(null);
+  const [recoveringFailure, setRecoveringFailure] = useState(false);
   const [commandError, setCommandError] = useState<{
     agentId: AgentId;
     message: string;
@@ -244,6 +262,25 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
     markRead.mutate({ agentId, lastReadId: latest.id });
   }, [agentId, chat.items, markRead]);
 
+  const confirmRecoverFailure = async () => {
+    if (!recoverFailure || recoveringFailure) return;
+    setRecoveringFailure(true);
+    try {
+      await chat.sendNow({
+        content: recoverFailure.content,
+        clientMessageId: newClientMessageId(),
+        attachments: [],
+        queueMode,
+      });
+      setRecoverFailure(null);
+      toast.success("已重新发送");
+    } catch (error) {
+      toast.error((error as Error).message || "重新发送失败");
+    } finally {
+      setRecoveringFailure(false);
+    }
+  };
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-1 border-b pl-1">
@@ -293,6 +330,8 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
             agentId={agentId}
             onRecall={(message) => recall.mutate(message.id)}
             recallingId={recall.isPending ? recall.variables ?? null : null}
+            onRetryFailure={setRecoverFailure}
+            retryingFailure={recoveringFailure}
             hasOlder={chat.hasOlder}
             loadingOlder={chat.loadingOlder}
             olderError={chat.olderError}
@@ -397,6 +436,45 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
           正在中断本轮…
         </div>
       ) : null}
+
+      <Dialog
+        open={recoverFailure !== null}
+        onOpenChange={(open) => {
+          if (!open && !recoveringFailure) setRecoverFailure(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>重新发送这条消息？</DialogTitle>
+            <DialogDescription>
+              {recoverFailure ? failureRecoveryNotice(recoverFailure.failure) : ""}
+            </DialogDescription>
+          </DialogHeader>
+          {recoverFailure ? (
+            <div className="max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-muted/50 px-3 py-2 text-sm">
+              {recoverFailure.content}
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={recoveringFailure}
+              onClick={() => setRecoverFailure(null)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              disabled={recoveringFailure}
+              onClick={() => void confirmRecoverFailure()}
+            >
+              {recoveringFailure ? <Loader2 className="size-4 animate-spin" /> : null}
+              确认重新发送
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

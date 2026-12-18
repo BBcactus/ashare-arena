@@ -166,6 +166,13 @@ class WakeDoneBody(BaseModel):
     #: `False` = 本轮**根本没跑**（上游认证失败 / CLI 不存在）：服务端记真实失败原因、
     #: 唤醒按租约回队列、`attempts` 回退——上游故障不能算成 agent 违约（item 318）。
     attempt_executed: bool = True
+    #: 显式失败（provider 在 prompt 提交后报 quota/服务错误等）：CompleteWake 落
+    #: `state=failed` + `failure_reason`，不再记成 `state=ok`。旧 listener 不带时语义不变。
+    failed: bool = False
+    failure_code: str = Field("", max_length=64)
+    #: prompt 已交给 provider（ACP `session/prompt` 已发出）。批次缺逐项回执时不能再
+    #: 走 FailWake 退避重投（可能让 DSH 重复执行同一 prompt），改落明确 failed 终态。
+    prompt_submitted: bool = False
     session_id: str
     outcome: WakeOutcome | None = None
     summary: str = Field("", max_length=2000)
@@ -1049,22 +1056,47 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
                     [r.model_dump() for r in body.event_results or []],
                 )
                 if missing:
-                    if body.finish_attempt:
-                        # 优先用 listener 报上来的原始原因（如 CLI 崩溃的 stderr 尾巴），
-                        # 让人一眼看出这轮为什么没交回执；listener 没给才用兜底文案。
-                        await FailWake(store).execute(
-                            wake_id=wake.id,
-                            run_id=body.run_id,
-                            reason=body.summary[:200] or "缺少逐事件回执",
+                    if body.finish_attempt and body.prompt_submitted:
+                        # prompt 已提交给 provider 后结果缺失：重投可能让同一 prompt 被
+                        # 再次执行（DSH quota/超时等无法确认 provider 是否已消费）。禁止
+                        # FailWake 自动重投，直接把本轮落成明确 failed 终态并保留原因。
+                        fact = await CompleteWake(store).execute(
+                            session_id=body.session_id,
+                            outcome=body.outcome or WakeOutcome.BLOCKED.value,
+                            summary=body.summary[:200]
+                            or "provider 已接收 prompt，但本轮最终结果不确定；"
+                            "已停止自动重投，请显式确认后再操作",
+                            next_at=body.next_at,
+                            token_used=body.token_used,
                             usage=body.to_usage(),
                             unmeasured_charge=settings.budget_unmeasured_run_tokens,
+                            expected_run_id=body.run_id,
+                            failed=True,
+                            failure_code=body.failure_code or "uncertain",
+                        )
+                        fact.update(
+                            pending_event_ids=missing,
+                            attempt_finished=True,
+                            requeue_suppressed=True,
                         )
                         advance_after_wake = True
-                    fact = {
-                        "run_closed": False,
-                        "pending_event_ids": missing,
-                        "attempt_finished": body.finish_attempt,
-                    }
+                    else:
+                        if body.finish_attempt:
+                            # 优先用 listener 报上来的原始原因（如 CLI 崩溃的 stderr 尾巴），
+                            # 让人一眼看出这轮为什么没交回执；listener 没给才用兜底文案。
+                            await FailWake(store).execute(
+                                wake_id=wake.id,
+                                run_id=body.run_id,
+                                reason=body.summary[:200] or "缺少逐事件回执",
+                                usage=body.to_usage(),
+                                unmeasured_charge=settings.budget_unmeasured_run_tokens,
+                            )
+                            advance_after_wake = True
+                        fact = {
+                            "run_closed": False,
+                            "pending_event_ids": missing,
+                            "attempt_finished": body.finish_attempt,
+                        }
                     skip_complete = True
             if not used_receipts and (body.event_results is not None or body.run_id is not None):
                 raise InvalidArgument("本轮未使用逐事件回执")
@@ -1080,6 +1112,8 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
                     usage=body.to_usage(),
                     unmeasured_charge=settings.budget_unmeasured_run_tokens,
                     expected_run_id=receipt_run_id,
+                    failed=body.failed,
+                    failure_code=body.failure_code,
                 )
                 if public_summary is not None:
                     fact["public_summary"] = public_summary

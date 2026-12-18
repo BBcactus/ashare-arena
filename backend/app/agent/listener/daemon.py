@@ -30,11 +30,15 @@ from app.agent.listener import __version__, updater
 from app.agent.listener.acp import (
     arena_mcp_servers,
     detect_adapter,
+    redact_secrets,
     resolve_permission_request,
     run_acp_streaming,
     session_reuse,
 )
-from app.agent.listener.acp.session_protocol import ACP_RESUME_FAILURE_CODES
+from app.agent.listener.acp.session_protocol import (
+    ACP_RESUME_FAILURE_CODES,
+    ACP_SESSION_UNRECOVERABLE_CODES,
+)
 from app.agent.listener.acp.session_reuse import (
     REUSABLE_STOP_REASONS,
     SessionRecord,
@@ -192,6 +196,38 @@ def wake_outcome_of_result(payload: Mapping[str, Any]) -> str:
     return str(fact.get("outcome") or "").strip()
 
 
+def public_failure_text(raw: str, fallback: str, limit: int = 800) -> str:
+    """失败文案对外口径：先脱敏再截尾，空文本给稳定兜底（不暴露密钥/凭据）。"""
+    cleaned = redact_secrets(str(raw or "").strip())
+    return cleaned[-limit:] if cleaned else fallback
+
+
+def failure_meta(code: str, result: RunResult, *, retryable: bool = False) -> dict[str, Any]:
+    """错误终态的结构化标记：随 error 事件落库，聊天气泡/Admin 用它区分
+    「已交给 provider，结果不确定」与「提交前失败」；RunRecord 仍只用
+    `failure_reason`（不新增列/不迁移）。"""
+    submitted = bool(result.prompt_started)
+    return {
+        "code": code,
+        "retryable": bool(retryable),
+        "prompt_submitted": submitted,
+        "uncertain": submitted,
+    }
+
+
+def result_failure_code(result: RunResult) -> str:
+    """失败终态的分类码（与 ACP `classify_error`、writer 分支保持一致）。"""
+    if result.error_code:
+        return result.error_code
+    if result.token_cutoff:
+        return "token_cutoff"
+    if result.cancelled:
+        return "cancelled"
+    if result.timed_out or result.soft_timed_out:
+        return "timeout"
+    return "no_output"
+
+
 def unexecuted_upstream_reason(result: RunResult, streamed: list[str]) -> str:
     """本轮是否「根本没跑」：返回可读原因；跑过（哪怕失败）返回空串。
 
@@ -210,11 +246,11 @@ def unexecuted_upstream_reason(result: RunResult, streamed: list[str]) -> str:
         and result.token_usage.total == 0
     ):
         hint = ACP_FAILURE_HINTS.get(result.error_code, result.error_code)
-        detail = (result.stderr or result.stdout).strip().splitlines()
+        detail = redact_secrets((result.stderr or result.stdout).strip()).splitlines()
         tail = detail[-1][:160] if detail else ""
         return f"{hint}：{tail}" if tail else hint
     if result.exit_code == 127:
-        return result.stderr.strip()[:200] or "命令不存在"
+        return redact_secrets(result.stderr.strip())[:200] or "命令不存在"
     return ""
 
 
@@ -2685,7 +2721,19 @@ class Listener:
                         result.session_id,
                     )
             else:
-                if result.error_code in ACP_RESUME_FAILURE_CODES and acp_record_raw:
+                if result.error_code in ACP_SESSION_UNRECOVERABLE_CODES:
+                    # provider 明确回「会话不存在/不可恢复」：映射已失效，清掉；下一轮
+                    # 才允许 session/new。quota/限流/认证/超时/崩溃等通用错误不是
+                    # 「会话没了」的证据，绝不在这里清记录或提前新建。
+                    logger.warning(
+                        "ACP 会话已被 provider 明确判定不可恢复（code=%s session=%s），清除映射",
+                        result.error_code,
+                        decode_record(acp_record_raw).session_id
+                        if decode_record(acp_record_raw)
+                        else "-",
+                    )
+                    await self.client.set_cli_session(session_reuse.session_key(cli, line), "")
+                elif result.error_code in ACP_RESUME_FAILURE_CODES and acp_record_raw:
                     # 恢复上一轮会话失败是明确的「本轮失败」：旧记录必须保留，
                     # 下一轮仍按同一 session 显式失败/恢复，绝不悄悄清成新会话。
                     logger.warning(
@@ -2702,6 +2750,22 @@ class Listener:
                     logger.warning(
                         "轮换轮未完成（session=%s），保留旧记录待下一轮重试",
                         rotation.session_id,
+                    )
+                elif acp_record_raw and (
+                    not result.ok
+                    or result.error_code
+                    or result.timed_out
+                    or result.soft_timed_out
+                    or result.token_cutoff
+                ):
+                    # quota/限流/认证/超时/崩溃等 provider 失败：旧会话仍可能存在，
+                    # 保留映射，下一轮继续按原会话恢复/判断，不因通用错误自动新开。
+                    logger.warning(
+                        "ACP 轮失败（code=%s session=%s），保留旧会话记录，不自动新建",
+                        result.error_code or result_failure_code(result),
+                        decode_record(acp_record_raw).session_id
+                        if decode_record(acp_record_raw)
+                        else "-",
                     )
                 else:
                     await self.client.set_cli_session(session_reuse.session_key(cli, line), "")
@@ -2787,32 +2851,80 @@ class Listener:
                         attempt_executed=False,
                     )
                 else:
+                    receipt_failed = (
+                        not result.ok or bool(result.token_cutoff) or bool(result.error_code)
+                    )
+                    receipt_code = result_failure_code(result) if receipt_failed else ""
                     batch_fact = await self.client.done(
                         session_id=session_id,
                         run_id=receipt_run,
-                        outcome="partial",
+                        outcome="blocked" if receipt_failed else "partial",
                         # 真的跑了却没交回执：把这一轮的收尾原因原样报上去，服务端把它
                         # 落成 failure_reason，别只留一句「缺少逐事件回执」。
-                        summary="" if result.ok else result.summary(),
+                        summary=(
+                            ""
+                            if result.ok
+                            else public_failure_text(result.summary(limit=400), "本轮执行失败")
+                        ),
                         token_used=result.token_usage.total,
                         usage=result.token_usage.wire(),
+                        failed=receipt_failed,
+                        failure_code=receipt_code,
+                        # prompt 已提交后缺回执不能自动重投（会重复 prompt）。
+                        prompt_submitted=bool(result.prompt_started),
                     )
             except Exception:
                 logger.exception("未取得批次最终回执：%s", session_id)
         failed_output = False
+        turn_failed = False
+        failure_code_turn = ""
+        if receipt_run and (
+            not result.ok or bool(result.token_cutoff) or bool(result.error_code)
+        ):
+            turn_failed = True
+            failure_code_turn = result_failure_code(result)
         if receipt_run and writer is not None:
             if batch_fact.get("run_expired"):
                 # 这一轮的 run 已被平台换掉（超时代关后重新认领）：回执按过期丢弃，
                 # 结果不能再写进对话——对话里正在跑的是新一轮，替它发言就是错话。
                 logger.info("本轮回执已过期，结果丢弃：%s", session_id)
             elif batch_fact.get("untried"):
-                await writer.error(f"本轮未执行：{unexecuted_reason}")
+                failure_code_turn = "unexecuted"
+                await writer.error(
+                    f"本轮未执行：{public_failure_text(unexecuted_reason, '上游未执行')}",
+                    **failure_meta(failure_code_turn, result),
+                    timing=timing,
+                )
                 failed_output = True
+                turn_failed = True
             elif batch_fact.get("run_closed"):
-                await writer.done(batch_fact.get("public_summary") or "", timing=timing)
+                if batch_fact.get("failed") or turn_failed:
+                    failure_code_turn = str(batch_fact.get("failure_code") or failure_code_turn or "uncertain")
+                    await writer.error(
+                        public_failure_text(
+                            str(
+                                batch_fact.get("public_summary")
+                                or batch_fact.get("summary")
+                                or result.summary(limit=400)
+                            ),
+                            "provider 未返回可用结果",
+                        ),
+                        **failure_meta(failure_code_turn, result),
+                        timing=timing,
+                    )
+                    failed_output = True
+                    turn_failed = True
+                else:
+                    await writer.done(batch_fact.get("public_summary") or "", timing=timing)
             else:
-                await writer.error("本轮未完整确认。可在投递记录查看逐项结果。")
+                failure_code_turn = "uncertain"
+                await writer.error(
+                    "本轮未完整确认。可在投递记录查看逐项结果。",
+                    **failure_meta(failure_code_turn, result),
+                    timing=timing,
+                )
                 failed_output = True
+                turn_failed = True
         elif writer is not None:
             # 只认 parser 产出的正文或 stdout 里人能读的行；解析器一条都没有、stdout 又全是
             # stream-json 行时**不兜底**——那一轮就是失败，让前端显示原因，而不是把 JSON
@@ -2827,8 +2939,8 @@ class Listener:
             if result.cancelled and stop_requested:
                 # 进程被要求停止（SIGTERM / Ctrl+C / 控制台关闭）：和超时同一套语义——
                 # 已产出的正文按 `done(partial=True)` 落库，服务端物化气泡并打
-                # `meta.partial`。不能沿用下面「用户取消」的 error：error 是终态但不物化
-                # 消息，这一轮的正文就只剩事件流里没人看得到的一段。
+                # `meta.partial`。不能沿用下面「用户取消」的 error（无已产出正文，
+                # 会物化成一条失败记录），这一轮的正文就只剩事件流里没人看得到的一段。
                 extra = {
                     "exit_code": result.exit_code,
                     "stopped": True,
@@ -2846,16 +2958,27 @@ class Listener:
                 else:
                     # 一句正文都没有：不写空 partial（写了会把重投挡掉，用户拿到一条
                     # 空回复更糟）。落 error 说明是进程停止，而不是编个超时。
-                    await writer.error("listener 停止（本轮还没有产出）", **extra)
+                    failure_code_turn = "listener_stopped"
+                    await writer.error(
+                        "listener 停止（本轮还没有产出）",
+                        **failure_meta(failure_code_turn, result),
+                        **extra,
+                    )
+                    failed_output = True
+                    turn_failed = True
             elif result.cancelled:
                 # 用户主动中断：已流出的半截内容保留（前端标「已中断」可重试）
+                failure_code_turn = "cancelled"
                 await writer.error(
                     "已中断（用户取消）",
+                    **failure_meta(failure_code_turn, result),
                     cancelled=True,
                     exit_code=result.exit_code,
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
+                failed_output = True
+                turn_failed = True
             elif result.timed_out or (result.soft_timed_out and not result.soft_wrapup_failed):
                 # 超时不能再用 error 把已产出的内容整段丢掉（owner 2026-11-30）：只要这一轮
                 # 吐过正文，就按 `done` + partial 落库——服务端照常物化气泡（meta 带
@@ -2886,28 +3009,43 @@ class Listener:
                         if result.soft_timed_out
                         else f"CLI 超时（{run_timeout:.0f}s 无输出）"
                     )
+                    failure_code_turn = "soft_timeout" if result.soft_timed_out else "timeout"
                     await writer.error(
                         f"{label}，已中止本轮"
                         + (f"（已续跑 {resumes_used} 次）" if resumes_used else ""),
+                        **failure_meta(failure_code_turn, result),
                         **extra,
                     )
+                    failed_output = True
+                    turn_failed = True
             elif result.token_cutoff:
                 # 撞到单 run 上限被自己掐断：半截内容保留，前端显示可继续
+                failure_code_turn = "token_cutoff"
                 await writer.error(
                     f"本轮 token 用量超过单次上限（{run_token_limit or 0}），已中止",
+                    **failure_meta(failure_code_turn, result),
                     exit_code=result.exit_code,
                     token_cutoff=True,
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
-            elif result.error_code and (use_acp or transport_error):
-                # ACP 传输层失败（adapter 缺失 / 认证 / 协议）：分类进事件 payload，
-                # 前端据此提示「去登录」「重试」而不是笼统一句失败。
                 failed_output = True
+                turn_failed = True
+            elif result.error_code and (use_acp or transport_error):
+                # ACP 传输层失败（adapter 缺失 / 认证 / 协议 / quota）：分类进事件
+                # payload，前端据此提示「去登录」「额度不足」或「重试」，而不是笼统一句失败。
+                failed_output = True
+                failure_code_turn = result.error_code
+                turn_failed = True
                 await writer.error(
-                    parseable_output(result.stderr)[-800:] or "ACP adapter 失败，见本机日志",
-                    code=result.error_code,
-                    retryable=result.error_code in ("rate_limit", "timeout", "crash"),
+                    public_failure_text(
+                        parseable_output(result.stderr), "ACP adapter 失败，见本机日志"
+                    ),
+                    **failure_meta(
+                        failure_code_turn,
+                        result,
+                        retryable=result.error_code in ("rate_limit", "timeout", "crash"),
+                    ),
                     exit_code=result.exit_code,
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
@@ -2953,15 +3091,21 @@ class Listener:
                 )
             else:
                 failed_output = True
+                turn_failed = True
+                failure_code_turn = result.error_code or "no_output"
                 # 失败原因：CLI 的报错不一定走 stderr（403 这类网关错误打在 stdout），
-                # 两边都看，取非空的那个，别把真实原因丢成「没有产出」
-                reason = (
-                    parseable_output(result.stderr)[-800:]
-                    or parseable_output(result.stdout)[-800:]
-                    or f"agent 没有产出可解析的输出，见本机日志（退出码 {result.exit_code}）"
+                # 两边都看，取非空的那个，别把真实原因丢成「没有产出」；先脱敏再截断。
+                reason = public_failure_text(
+                    parseable_output(result.stderr) or parseable_output(result.stdout),
+                    f"agent 没有产出可解析的输出，见本机日志（退出码 {result.exit_code}）",
                 )
                 await writer.error(
                     reason,
+                    **failure_meta(
+                        failure_code_turn,
+                        result,
+                        retryable=result.error_code in ("rate_limit", "timeout", "crash"),
+                    ),
                     exit_code=result.exit_code,
                     timed_out=result.timed_out,
                     duration_s=round(result.duration_s, 1),
@@ -3071,16 +3215,25 @@ class Listener:
             if unexecuted_reason:
                 # 非回执轮同样有「根本没跑」：不能记成一整轮 agent 违约
                 outcome = "blocked"
-                summary = f"上游拒绝：{unexecuted_reason}；本轮未执行"
+                summary = f"上游拒绝：{public_failure_text(unexecuted_reason, '未执行')}；本轮未执行"
             try:
+                failed_turn = bool(turn_failed or failed_output)
+                failure_code = (
+                    failure_code_turn
+                    or (result_failure_code(result) if failed_turn else "")
+                )
                 done_kwargs: dict[str, Any] = {
                     "session_id": session_id,
                     "outcome": outcome,
-                    "summary": summary,
+                    "summary": redact_secrets(summary),
                     "token_used": usage.total,
                     "usage": usage.wire(),
                     **expected_run,
                 }
+                if failed_turn:
+                    done_kwargs["failed"] = True
+                    done_kwargs["failure_code"] = failure_code
+                    done_kwargs["prompt_submitted"] = bool(result.prompt_started)
                 if unexecuted_reason:
                     done_kwargs["attempt_executed"] = False
                 await self.client.done(**done_kwargs)

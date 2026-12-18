@@ -42,7 +42,7 @@ from app.shared.events.domain.models import NewEvent
 from app.shared.events.domain.ports import AgentDirectoryPort
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import to_beijing_iso
-from app.shared.security.redact import egress_target
+from app.shared.security.redact import egress_target, redact_text
 
 MAX_TURN_EVENTS = 200
 #: 物化进 `meta.blocks` 的上限：卡片条数与思考全文长度（避免一条消息撑爆）
@@ -131,6 +131,47 @@ MISSING_TOOL_RESULT_TEXT = "本轮结束时仍未收到这个工具调用的结�
 logger = logging.getLogger(__name__)
 
 
+def _failure_from_error(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """把 error 终态事件归一成持久化的失败记录（写进消息 meta.failure）。
+
+    只做结构化与脱敏，不丢分类：`code`（quota / rate_limit / auth / timeout /
+    cancelled / session_gone / …）、`prompt_submitted` 与 `uncertain` 是前端区分
+    「提交前未执行」与「已交给 provider 但结果不确定」的依据。
+    """
+    raw = str(
+        payload.get("message")
+        or payload.get("reason")
+        or payload.get("content")
+        or ""
+    ).strip()
+    text, removed = strip_invisible_chars(raw)
+    if removed:
+        logger.warning("turn 失败原因含不可见字符，已清洗 removed=%d", removed)
+    if text.strip():
+        text, folded = fold_cli_event_text(text.strip())
+        if folded:
+            logger.warning("turn 失败原因是 CLI 原始事件 JSON，已折叠为说明")
+    text = redact_text(text.strip())[:MAX_CHAT_CHARS]
+    if not text:
+        text = "listener 未返回失败原因"
+    code = str(
+        payload.get("code") or payload.get("failure_code") or "error"
+    ).strip()[:64] or "error"
+    submitted = bool(payload.get("prompt_submitted") or payload.get("prompt_started"))
+    failure: dict[str, Any] = {
+        "code": code,
+        "reason": text,
+        "retryable": bool(payload.get("retryable")),
+        "prompt_submitted": submitted,
+        # 已交给 provider 却没有终态结果：不能当成确定失败静默重发
+        "uncertain": bool(payload.get("uncertain")) or submitted,
+    }
+    for flag in ("cancelled", "timed_out", "stopped", "token_cutoff"):
+        if payload.get(flag):
+            failure[flag] = True
+    return failure
+
+
 class AppendTurnEvents:
     """listener → 平台：追加一批事件（按 source_event_id 幂等），done 时物化 agent 气泡。"""
 
@@ -177,6 +218,15 @@ class AppendTurnEvents:
             (payload for kind, payload, _ in events if kind == ConversationEventKind.DONE),
             None,
         )
+        # 本轮没有成功终态时才看 error：两者都出现时 done 仍是契约里的成功口径。
+        error_payload = (
+            None
+            if done_payload is not None
+            else next(
+                (payload for kind, payload, _ in events if _kind_of(kind) == ConversationEventKind.ERROR.value),
+                None,
+            )
+        )
         if done_payload is not None:
             text = str(done_payload.get("text") or done_payload.get("content") or "")
             if not text:
@@ -220,7 +270,7 @@ class AppendTurnEvents:
                     conversation_id=conversation.id, batch_id=batch_id, limit=5000
                 )
                 room_message, room_id, room_name = await self._append_room_reply(
-                    agent_id=agent_id, batch_id=batch_id, text=text, marks=marks
+                    agent_id=agent_id, batch_id=batch_id, text=text, meta=marks
                 )
                 if room_message is not None:
                     # 群聊轮：回复只落房间，绝不写进单聊（否则用户在单聊里会看到群里的回答）
@@ -275,6 +325,73 @@ class AppendTurnEvents:
                     room_message=room_message,
                     room_name=room_name,
                 )
+        elif error_payload is not None:
+            # 失败终态同样要落聊天记录：以前只存 error 事件，刷新/换端后历史里
+            # 只剩用户那条提问，用户看不到「这轮失败了」。不新建错误表——复用
+            # chat_message / chat_room_message 的 meta.failure，消息正文是清晰的
+            # 失败说明而非伪造的成功回答；不产 agent.reply（失败不是回复）。
+            part_text = ""
+            raw_text = await self.conversations.batch_text(
+                conversation_id=conversation.id, batch_id=batch_id
+            )
+            if raw_text:
+                part_text, _removed = strip_invisible_chars(raw_text.strip())
+                part_text, _folded = fold_cli_event_text(part_text)
+                # 半截流式正文同样可能带凭据，持久化前统一脱敏
+                part_text = redact_text(part_text)[:MAX_CHAT_CHARS]
+            failure = _failure_from_error(error_payload)
+            if part_text:
+                failure["partial_text"] = part_text
+            text = f"本轮执行失败：{failure['reason']}"[:MAX_CHAT_CHARS]
+            marks = _interruption_marks(error_payload)
+            meta: dict[str, Any] = {
+                "batch_id": batch_id,
+                "streaming": False,
+                "done": True,
+                "failure": failure,
+                **marks,
+            }
+            turn_events = await self.conversations.list_events(
+                conversation_id=conversation.id, batch_id=batch_id, limit=5000
+            )
+            room_message, room_id, _room_name = await self._append_room_reply(
+                agent_id=agent_id, batch_id=batch_id, text=text, meta=meta
+            )
+            if room_message is not None:
+                message = {
+                    "id": room_message["id"],
+                    "batch_id": batch_id,
+                    "room_id": room_id,
+                    "content": room_message["content"],
+                    "blocks": [],
+                    "meta": room_message.get("meta") or {},
+                    "created_at": room_message.get("created_at"),
+                    "reply_to_id": room_message.get("reply_to_id"),
+                    "reply_to": room_message.get("reply_to"),
+                    "failure": failure,
+                    **marks,
+                }
+            else:
+                blocks = _collect_blocks(turn_events)
+                if blocks:
+                    meta["blocks"] = blocks
+                row, _created = await self.chat.ensure_chat_message(
+                    agent_id=agent_id,
+                    role=ChatRole.AGENT,
+                    content=text,
+                    batch_id=batch_id,
+                    meta=meta,
+                )
+                message = {
+                    "id": row.id,
+                    "batch_id": batch_id,
+                    "content": row.content,
+                    "blocks": blocks,
+                    "meta": meta,
+                    "created_at": to_beijing_iso(row.created_at) if row.created_at else None,
+                    "failure": failure,
+                    **marks,
+                }
 
         return {
             "conversation_id": conversation.id,
@@ -343,13 +460,14 @@ class AppendTurnEvents:
         return [*events[:terminal_index], *fallbacks, *events[terminal_index:]]
 
     async def _append_room_reply(
-        self, *, agent_id: UUID, batch_id: str, text: str, marks: dict | None = None
+        self, *, agent_id: UUID, batch_id: str, text: str, meta: dict | None = None
     ) -> tuple[dict | None, int | None, str | None]:
         """群聊轮：把回复写回 batch 指定的房间。
 
         不是群聊轮或房间已不可写时返回 `(None, None, None)`——房间被解散 / agent 被
         移出成员退回单聊物化，回复不能凭空丢掉。
-        `marks` 是超时中断标记（`partial` / `timed_out`），与单聊物化写同一份 meta。
+        `meta` 是终态消息的元数据（成功轮放超时中断标记；失败轮放 `failure`），
+        与单聊物化写同一份。
         `room_name` 只用于 `agent.reply.payload`（外部通道要展示群名），不改消息契约。
         """
         parsed = parse_room_batch_id(batch_id)
@@ -370,7 +488,7 @@ class AppendTurnEvents:
             agent_id=agent_id,
             content=text,
             batch_id=batch_id,
-            meta=marks,
+            meta=meta,
             # 本函数跑在「写回一轮事件」的事务里，提交由调用方负责；事件发布跟着
             # 这份事务走，不能在这里 commit（否则半轮事件提前落库）
             commit=False,

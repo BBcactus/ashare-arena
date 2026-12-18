@@ -1105,3 +1105,84 @@ async def test_daemon_room_turn_scopes_cli_session_keys(
     assert client.sessions[cli_session_key("claude")] == "sid-dm"
     assert client.sessions[cli_rebuild_key("claude")] == _rebuild_key()
     assert cli_rebuild_key("claude") not in client.session_keys
+
+
+async def test_daemon_quota_failure_preserves_acp_mapping_and_reports_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """provider quota/通用失败不清 ACP 会话映射，done 记 failed + prompt_submitted。"""
+    from app.agent.listener import daemon as listener_mod
+
+    client = _seeded_client(tmp_path, turns=2, context_tokens=100, total_tokens=1000)
+    key = session_key("claude")
+    raw_before = client.sessions[key]
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(
+            calls,
+            [
+                _result(
+                    session_id="",
+                    exit_code=1,
+                    stderr="Insufficient Balance",
+                    error_code="quota",
+                    prompt_started=True,
+                    token_usage=TokenUsage.unmeasured("acp"),
+                )
+            ],
+        ),
+    )
+
+    outcome = await listener._run_session(_ITEM)
+
+    assert outcome is not None and outcome.outcome == "blocked"
+    assert client.done_failed is True
+    assert client.done_failure_code == "quota"
+    assert client.done_prompt_submitted is True
+    assert client.session_writes == [], "quota 不是会话不可恢复，不能清 ACP 映射"
+    assert client.sessions[key] == raw_before
+    kinds = [e["kind"] for _, e in client.batches]
+    assert "done" not in kinds and kinds[-1] == "error"
+    payload = client.batches[-1][1]["payload"]
+    assert payload["code"] == "quota" and payload["prompt_submitted"] is True
+    assert payload["uncertain"] is True
+
+
+async def test_daemon_session_gone_failure_clears_acp_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """provider 明确证明会话不存在/不可恢复才清映射，下一轮才可显式新开。"""
+    from app.agent.listener import daemon as listener_mod
+
+    client = _seeded_client(tmp_path, turns=2, context_tokens=100, total_tokens=1000)
+    key = session_key("claude")
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(
+            calls,
+            [
+                _result(
+                    session_id="",
+                    exit_code=1,
+                    stderr="session not found: sess-old",
+                    error_code="session_gone",
+                    prompt_started=True,
+                    token_usage=TokenUsage.unmeasured("acp"),
+                )
+            ],
+        ),
+    )
+
+    outcome = await listener._run_session(_ITEM)
+
+    assert outcome is not None and outcome.outcome == "blocked"
+    assert client.done_failed is True
+    assert client.done_failure_code == "session_gone"
+    assert client.session_writes == [""]
+    assert client.sessions[key] == ""

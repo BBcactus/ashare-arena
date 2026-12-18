@@ -413,8 +413,8 @@ Admin 的 Agent 运行账展示 used/size、来源与更新时间。
 - `cancel` 是**对某一次执行**的指令，不是 batch 的永久标记：batch 一旦落过终态，那条 cancel 视为已消费（`GetTurnCancel` 返回 `cancelled=false, finished=true`），不会把重投进来的新执行在 1.4 秒内杀掉；
 - 执行前发 `reset`（重跑时清掉上次残留增量）；
 - CLI 每吐一行攒进缓冲，满 **0.4s / 400 字** 发一次 `delta`；
-- 收尾发 `done{text, exit_code, timed_out, duration_s}`；没有产出则发 `error{message}`；
-- listener **不再调** `start_message/chunk/finish_message`，消息由服务端在 `done` 时物化；
+- 收尾发 `done{text, exit_code, timed_out, duration_s}`；失败/没有产出则发 `error{message, code, retryable, prompt_submitted, uncertain, cancelled?, timed_out?, …}`；
+- listener **不再调** `start_message/chunk/finish_message`，消息由服务端在 `done` 或 `error` 时物化：`done` 产出正常回答气泡，`error` 产出持久失败消息（`meta.failure` 携带类别/原因/是否已提交与结果不确定；不伪造成功回答），刷新/历史/SSR 与实时事件流都能看到，不靠临时流式状态；
 - `source_event_id = {run_id}:{kind}{n}`：同一次唤醒重发幂等，换唤醒（run_id 变）后从 `reset` 重新开始。
 
 payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`），保证升级期间不断线。
@@ -741,7 +741,9 @@ adapter 与 CLI 共用同一份凭据与上游，认证被拒时降级只是把�
 **`session/prompt` 已发出后的失败不降级 cli**：握手成功、模型回合已经开始后 adapter 返回的错误
 （例如 `Prompt is too long`）不是「adapter 起不来」。`RunResult.prompt_started=true` 时
 `fallback_after_failure()` 返回 `None`，保留 ACP 侧的原始错误，不再用同一份 prompt 重跑 cli
-并把它误报成「adapter 协议不兼容」。
+并把它误报成「adapter 协议不兼容」。随后收尾上报该轮为显式失败（`failed=true`、`failure_code` 如 `quota`/`rate_limit`/`auth`/`timeout`/`crash`/`protocol`、`prompt_submitted=true`），`RunRecord` 落 `state=failed` + 脱敏 `failure_reason`，并发出带结构化失败字段的 `error` 事件；错误正文经 `redact_secrets` 打码（不暴露 key/凭据/原始敏感日志），模型返回的半截正文只作为 `partial_text` 保留，不伪装成功回答。**提交后的错误不会触发静默自动重投**（服务端看到 `prompt_submitted=true` 会以 `failed` 终态关闭并标记结果不确定）。
+
+**ACP 会话映射的保留/清理**：provider 通用错误（`quota`、`rate_limit`、`auth`、`timeout`、`crash`、`protocol` 等）以及既有恢复失败类（`reuse_unsupported`/`reuse_not_found`/`reuse_failed`/`reuse_timeout`）和未完成轮换都**保留**已记录的 ACP `session_id`，不因一次失败自动 `session/new`；只有 provider 明确证明会话不存在/不可恢复（`classify_error` 识别为 `session_gone`，如 session not found/unknown/invalid/does not exist/会话不存在/已失效）时才清空该映射。
 
 **谁是谁**：ACP 把宿主叫 client。这里 client＝listener 进程（起 adapter 子进程、发
 `session/prompt`、收 `session/update`、答权限请求）；agent＝接入方装的 adapter；

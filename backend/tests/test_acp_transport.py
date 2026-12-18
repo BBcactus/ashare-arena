@@ -1231,6 +1231,19 @@ def test_permission_outcome_prefers_widest_explicit_allow() -> None:
 
 def test_classify_error_quota_does_not_become_auth_or_rate_limit() -> None:
     assert classify_error("Internal error: turn failed: Insufficient Balance") == "quota"
+    assert classify_error("quota exceeded for this billing period") == "quota"
+
+
+def test_classify_error_explicit_session_gone_is_distinct_from_quota_and_rate_limit() -> None:
+    """只有明确「会话不存在/不可恢复」才归类 session_gone 供清映射（item 541）。"""
+    assert classify_error("JSON-RPC error -32000: session not found") == "session_gone"
+    assert classify_error("unknown session id sess-1") == "session_gone"
+    assert classify_error("会话不存在或已过期") == "session_gone"
+    # 通用 provider 错误不能误判为 session_gone（否则会丢 ACP 会话映射）
+    assert classify_error("rate limit exceeded, retry later") == "rate_limit"
+    assert classify_error("Unauthorized: invalid api key") == "auth"
+    assert classify_error("request timed out") == "timeout"
+    assert classify_error("unexpected ACP protocol error") == "protocol"
 
 
 def test_dsh_auto_uses_official_acp_and_never_falls_back_to_cli() -> None:

@@ -17,6 +17,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { MessageBlock } from "./agent-types";
 import type { TurnStreamState, TurnToolCard, TurnUsage } from "./turn-events";
 import type { RoomMessageItem } from "./room-types";
+import { parseMessageFailure } from "./chat-failure.ts";
 
 const reactUrl = pathToFileURL(createRequire(import.meta.url).resolve("react")).href;
 const dataModule = (source: string) =>
@@ -257,6 +258,7 @@ function renderRoom(
       userId: USER_ID,
       turnStates,
       turnAgents,
+      onRetryFailure: () => {},
     }),
   );
 }
@@ -488,4 +490,89 @@ test("跨刷新：同一份持久化偏好 JSON 解析后渲染结果一致（�
   });
   assert.doesNotMatch(old, /查看过程/);
   assert.match(old, /data-block="tool"/);
+});
+
+
+test("持久失败消息（刷新/历史）：私聊与群聊都渲染失败卡片、类别与结果不确定提示，不伪造成功回答", () => {
+  setDisplay();
+  const failure = parseMessageFailure({
+    message: "Insufficient Balance: quota exceeded",
+    code: "quota",
+    retryable: false,
+    prompt_submitted: true,
+    uncertain: true,
+    partial_text: "失败前半截",
+  });
+  assert.ok(failure);
+  const dm = renderDm({
+    content: "本轮执行失败：Insufficient Balance: quota exceeded",
+    failure,
+    onRetryFailure: () => {},
+    turnState: null,
+  });
+  assert.match(dm, /本轮失败/);
+  assert.match(dm, /额度不足/);
+  assert.match(dm, /Insufficient Balance/);
+  assert.match(dm, /不会自动重投/);
+  assert.match(dm, /结果不确定/);
+  assert.match(dm, /重新发送…/);
+  assert.match(dm, /失败前半截/);
+  assert.doesNotMatch(dm, /答复正文/);
+
+  const live = renderStream({
+    ...createTurnState("turn-quota", NOW),
+    status: "error",
+    error: "Insufficient Balance",
+    failure,
+  });
+  assert.match(live, /额度不足/);
+  assert.match(live, /不会自动重投/);
+
+  const room = renderRoom([
+    roomUserMessage(),
+    roomAgentMessage({
+      content: "本轮执行失败：Insufficient Balance",
+      meta: {
+        failure: {
+          code: "quota",
+          reason: "Insufficient Balance",
+          prompt_submitted: true,
+          uncertain: true,
+          retryable: false,
+        },
+      },
+    }),
+  ]);
+  assert.match(room, /额度不足/);
+  assert.match(room, /Insufficient Balance/);
+  assert.match(room, /不会自动重投/);
+  assert.match(room, /重新发送…/);
+  assert.doesNotMatch(room, /答复正文/);
+});
+
+test("群聊流式失败（尚未物化）：错误卡显示类别与不确定提示，不伪装成正常回答", () => {
+  setDisplay();
+  const failure = parseMessageFailure({
+    message: "Insufficient Balance",
+    code: "quota",
+    prompt_submitted: true,
+    uncertain: true,
+  });
+  const liveRoom = renderRoom(
+    [roomUserMessage()],
+    new Map([
+      [
+        "turn-live-1",
+        {
+          ...STREAMING_STATE,
+          status: "error" as const,
+          error: "Insufficient Balance",
+          failure,
+        },
+      ],
+    ]),
+    new Map([["turn-live-1", AGENT_ID]]),
+  );
+  assert.match(liveRoom, /额度不足/);
+  assert.match(liveRoom, /不会自动重投/);
 });

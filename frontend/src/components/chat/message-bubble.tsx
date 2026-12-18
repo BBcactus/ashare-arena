@@ -36,6 +36,12 @@ import type { TurnStreamState } from "@/lib/agent-queries";
 import { chatTurnStatus } from "@/lib/chat-turn-status";
 import type { LongTextSummary } from "@/lib/long-text";
 import { summarizeLongToken } from "@/lib/long-text";
+import {
+  failureCategoryLabel,
+  failureRecoveryNotice,
+  parseMessageFailure,
+  type MessageFailure,
+} from "@/lib/chat-failure";
 import { cn } from "@/lib/utils";
 import { formatBeijingTime } from "@/lib/time";
 
@@ -123,6 +129,11 @@ export interface MessageBubbleProps {
   onRetry?: () => void;
   partial?: boolean;
   timedOut?: boolean;
+  /** 历史消息的持久失败记录（`meta.failure`）；失败消息不渲染成正常回答 */
+  failure?: MessageFailure | null;
+  /** 显式恢复入口：父层先弹确认（说明结果不确定），再由用户确认重发 */
+  onRetryFailure?: () => void;
+  retryingFailure?: boolean;
 }
 
 /** 一条对话气泡：user / agent（markdown）/ system（提示条）。 */
@@ -144,6 +155,9 @@ export function MessageBubble({
   onRetry,
   partial = false,
   timedOut = false,
+  failure = null,
+  onRetryFailure,
+  retryingFailure = false,
 }: MessageBubbleProps) {
   if (role === "system") {
     const event = summarizeLongToken(content);
@@ -160,6 +174,17 @@ export function MessageBubble({
           )}
         </div>
       </div>
+    );
+  }
+
+  if (role === "agent" && !recalled && failure) {
+    return (
+      <TurnFailureRow
+        failure={failure}
+        stream={turnState}
+        onRetry={onRetryFailure}
+        retrying={retryingFailure}
+      />
     );
   }
 
@@ -370,7 +395,16 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
                 <p className="text-sm text-destructive">
                   {stream.error ?? "执行失败"}
                 </p>
-                {stream.cancelled ? (
+                {stream.failure ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    错误类别：{failureCategoryLabel(stream.failure.code)}
+                  </p>
+                ) : null}
+                {stream.failure ? (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {failureRecoveryNotice(stream.failure)}
+                  </p>
+                ) : stream.cancelled ? (
                   <p className="text-[11px] text-muted-foreground">已中断</p>
                 ) : null}
               </div>
@@ -402,22 +436,56 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
  * 文案全部来自事件 payload（cancelled / timed_out / message），不在这里
  * 替后端编原因——「用户取消」这种归因只能由后端给。
  */
-export function TurnFailureRow({ stream }: { stream: TurnStreamState }) {
+export function TurnFailureRow({
+  stream,
+  failure,
+  onRetry,
+  retrying = false,
+  authorName,
+}: {
+  stream?: TurnStreamState | null;
+  failure?: MessageFailure | null;
+  onRetry?: () => void;
+  retrying?: boolean;
+  authorName?: string;
+}) {
   const [open, setOpen] = useState(false);
   const { hideProcessOnEnd } = useChatDisplay();
-  const reason = stream.error?.trim() || "执行失败";
-  const label = stream.cancelled
-    ? "已中断"
-    : stream.timedOut
-      ? "超时已中止"
-      : "本轮失败";
+  const resolved =
+    failure ??
+    stream?.failure ??
+    (stream ? parseMessageFailure({ message: stream.error, cancelled: stream.cancelled, timed_out: stream.timedOut }) : null);
+  const reason = resolved?.reason || stream?.error?.trim() || "执行失败";
+  const cancelled = resolved?.cancelled ?? stream?.cancelled ?? false;
+  const timedOut = resolved?.timed_out ?? stream?.timedOut ?? false;
+  const label = resolved
+    ? cancelled
+      ? "已中断"
+      : timedOut
+        ? "超时已中止"
+        : "本轮失败"
+    : cancelled
+      ? "已中断"
+      : timedOut
+        ? "超时已中止"
+        : "本轮失败";
+  const category =
+    resolved && resolved.code && resolved.code !== "error"
+      ? failureCategoryLabel(resolved.code)
+      : null;
+  const notice =
+    resolved && (resolved.uncertain || resolved.prompt_submitted)
+      ? failureRecoveryNotice(resolved)
+      : null;
+  const partialText =
+    stream?.text?.trim() || resolved?.partial_text?.trim() || "";
 
   return (
-    <div className="flex gap-2">
+    <div className="flex gap-2" data-turn-failure={resolved?.code ?? "error"}>
       <Avatar role="agent" />
       <div className="flex min-w-0 flex-col gap-1">
-        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-          <span>{ROLE_LABEL.agent}</span>
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+          <span>{authorName || ROLE_LABEL.agent}</span>
           <Button
             type="button"
             variant="ghost"
@@ -430,29 +498,49 @@ export function TurnFailureRow({ stream }: { stream: TurnStreamState }) {
             <AlertTriangle className="size-3" />
             <span className="truncate">{label}</span>
           </Button>
+          {category ? (
+            <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-destructive">
+              {category}
+            </span>
+          ) : null}
         </div>
+        <p className="max-w-[75%] whitespace-pre-wrap break-words text-xs text-muted-foreground">
+          {reason}
+        </p>
+        {notice ? (
+          <p className="max-w-[75%] text-xs text-amber-700 dark:text-amber-300">
+            {notice}
+          </p>
+        ) : null}
+        {onRetry ? (
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-6 gap-1 px-2 text-[11px]"
+              disabled={retrying}
+              onClick={onRetry}
+            >
+              <RotateCcw className="size-3" />
+              重新发送…
+            </Button>
+          </div>
+        ) : null}
         {hideProcessOnEnd ? (
           <TurnLead
-            view={resolveTurnBlocks([], stream)}
+            view={resolveTurnBlocks([], stream ?? null)}
             className="flex w-full min-w-0 flex-col gap-1"
           />
         ) : null}
-        {hideProcessOnEnd && !open ? (
-          <p
-            className="max-w-[75%] truncate text-xs text-muted-foreground"
-            title={reason}
-          >
-            {reason}
-          </p>
-        ) : null}
-        {open ? (
+        {open && stream ? (
           <p className="max-w-[75%] whitespace-pre-wrap break-words text-xs text-muted-foreground">
-            {reason}
+            {stream.error?.trim() || reason}
           </p>
         ) : null}
-        {stream.text.trim() ? (
+        {partialText ? (
           <Markdown className="markdown text-sm text-muted-foreground">
-            {stream.text}
+            {partialText}
           </Markdown>
         ) : null}
       </div>
