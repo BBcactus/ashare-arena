@@ -31,6 +31,13 @@ from app.agent.domain.web_gate import (
 )
 from app.agent.listener import __version__
 from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
+from app.agent.listener.acp.session_protocol import (
+    AcpSessionCapabilities,
+    find_listed_session,
+    parse_session_list,
+    session_list_params,
+    session_resume_params,
+)
 from app.agent.listener.banner import CliBannerFilter
 from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_ACP_NEW,
@@ -159,10 +166,21 @@ class AcpAdapterExited(RuntimeError):
 
 
 class AcpReuseTimeout(RuntimeError):
-    """`session/load` 超时：adapter 可能已经卡住，本进程不再可信。
+    """会话恢复超时：adapter 可能已经卡住，本进程不再可信。
 
-    由 daemon 换一个新进程、不带复用号重跑本轮（复用只是优化，不能把轮次拖死）。
+    这是**明确失败**：本轮不再悄悄 `session/new`，由用户显式「开始新会话」。
     """
+
+
+class AcpResumeError(RuntimeError):
+    """会话语义明确拒绝恢复（不支持/不存在/协议拒绝）：本轮失败，不静默新建。
+
+    与「第一轮本来就没有上一会话」区分：只有显式传了 ``resume_session_id`` 才会抛。
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class _AcpHandshakeTimeout(TimeoutError):
@@ -1142,6 +1160,7 @@ async def run_acp_streaming(
     cwd: Path,
     session_id: str = "",
     resume_session_id: str = "",
+    resume_error: str = "",
     resume_prompt: str = "",
     #: 上一轮复用的会话里是否真有 system 段（上一轮 channel != inline）。False 时
     #: 本轮即使 `session/load` 成功，用户消息也必须带全量 prompt，否则角色/权限契约丢失。
@@ -1175,14 +1194,13 @@ async def run_acp_streaming(
     和 CLI 传输的差异只在这里：prompt 走 `session/prompt`，输出走 `session/update`
     通知；`result.stdout` 永远为空（ACP 没有 stdout 正文），正文由 `on_text` 流出。
 
-    **跨轮复用**：`resume_session_id` 非空时，adapter 声明 `loadSession` 走
-    `session/load`；未声明但 `sessionCapabilities.resume` 存在（官方 DSH ACP v1
-    adapter）走 `session/resume`（参数 `{sessionId,cwd,mcpServers}`）。成功后用
-    `resume_prompt`（增量）而不是 `prompt`（全量 prompt）。任何失败（不支持/会话
-    不存在/协议错/超时）都降级：
-    - 普通失败：同一个 adapter 进程里 `session/new` 新开，并给一条 progress；
-    - 超时：adapter 可能卡住，杀进程后抛 `AcpReuseTimeout`，由 daemon 换新进程重跑
-      （`error_code=reuse_timeout`），不让复用把整轮拖死。
+    **跨轮复用**：`resume_session_id` 非空时，先按 adapter `initialize` 的
+    `agentCapabilities` 判定能力（`loadSession` → `session/load`；否则
+    `sessionCapabilities.resume` 是 Mapping（即使空 `{}`）→ `session/resume`），并在
+    adapter 声明 `sessionCapabilities.list` 时用 `session/list` 精确匹配同一个会话。
+    成功后用 `resume_prompt`（增量）而不是 `prompt`（全量 prompt），并抑制
+    `session/update` 历史回放。任何失败都是明确终态（`AcpResumeError` /
+    `AcpReuseTimeout`）：绝不悄悄 `session/new`，也不由 daemon 自动重开新会话。
 
     `config_values` 只允许设置 adapter 会话实际广告的 `model` / `reasoning_effort`
     选项；未知 id、未广告或不在广告枚举内的值一律抛 `AcpProtocolError`（不降级、
@@ -1540,7 +1558,7 @@ async def run_acp_streaming(
     # 初值必须在 `try` 之前：initialize 超时/RPC 错误时会在 `session/load` 那段代码之前
     # 就收场，若初值放在 try 里，收尾读到的就是未绑定局部变量（UnboundLocalError 会把
     # 真实的超时/崩溃原因整个盖掉，用户只看到「这轮失败」）。
-    # item 243 S1b：`session/load` 失败、已退回 `session/new` 全量（回退率要能算）。
+    # 旧字段（历史回退率口径）；现在恢复失败是明确终态，恒 False，保留给老读端兼容。
     load_failed = False
     advertised_configs: list[dict[str, Any]] = []
     active_permission_mode = ""
@@ -1600,83 +1618,127 @@ async def run_acp_streaming(
         acp_session_id = ""
         # item 227：本轮 static 段实际走的通道（inline / acp_session_new / reused）。
         system_channel = SYSTEM_CHANNEL_INLINE
-        # 跨轮复用：先 `session/load` 接上一轮的 adapter 会话（协议见 ACP v1
-        # session-setup#loading-sessions，参数 {cwd, mcpServers, sessionId}）。
-        # 复用只是省一次上下文重灌，失败必须降级而不是让本轮失败。
-        session_caps = (
-            capabilities.get("sessionCapabilities") if isinstance(capabilities, Mapping) else None
-        )
-        can_load = bool(
-            isinstance(capabilities, Mapping) and capabilities.get("loadSession") is True
-        )
-        can_resume = bool(
-            isinstance(session_caps, Mapping) and isinstance(session_caps.get("resume"), Mapping)
-        )
-        resume_method = "session/load" if can_load else ("session/resume" if can_resume else "")
+        # 跨轮复用：`session/list` 校验持久会话，再按能力走 `session/resume`（DSH
+        # 官方，不重放旧 update）或 `session/load`。失败明确报错，绝不静默 `session/new`。
+        session_caps = AcpSessionCapabilities.from_agent_capabilities(capabilities)
+        resume_method = session_caps.resume_method
         session_result: Mapping[str, Any] = {}
+        if resume_error:
+            raise AcpResumeError("reuse_failed", resume_error)
         if resume_session_id:
             if not resume_method:
-                load_failed = True
+                raise AcpResumeError(
+                    "reuse_unsupported",
+                    "当前 ACP adapter 未声明会话恢复能力（session/resume 或 loadSession），"
+                    f"无法续接上一轮会话 {resume_session_id}；本轮未启动新会话，"
+                    "请显式开始新会话后再发消息",
+                )
+            # 官方 DSH `sessionCapabilities.list`：先按 cwd 精确查持久会话。
+            # 不存在就明确失败——绝不按时间/最近挑一个同 cwd 的会话顶替，也不悄悄新建。
+            if session_caps.list_sessions:
+                seen_cursors: set[str] = set()
+                cursor = ""
+                matched = False
+                while True:
+                    try:
+                        listed = await asyncio.wait_for(
+                            request(
+                                "session/list",
+                                session_list_params(str(cwd), cursor=cursor),
+                            ),
+                            timeout=min(timeout, SESSION_LOAD_TIMEOUT_SECONDS),
+                        )
+                        page_sessions, next_cursor = parse_session_list(listed)
+                        matched = find_listed_session(
+                            page_sessions, resume_session_id, cwd=str(cwd)
+                        )
+                    except TimeoutError:
+                        logger.warning(
+                            "ACP session/list 超时（session=%s），本轮不新建会话",
+                            resume_session_id,
+                        )
+                        await _kill_tree(process)
+                        raise AcpReuseTimeout(
+                            "session/list 超时；本轮未启动新会话，请显式开始新会话后再发消息"
+                        ) from None
+                    except (
+                        _AcpRpcError,
+                        AcpProtocolError,
+                        AcpAdapterExited,
+                        OSError,
+                        TypeError,
+                        ValueError,
+                    ) as exc:
+                        raise AcpResumeError(
+                            "reuse_failed",
+                            "上一轮 ACP 会话校验失败（session/list）："
+                            f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
+                            "本轮未启动新会话，请显式开始新会话后再发消息",
+                        ) from exc
+                    if matched or not next_cursor or next_cursor in seen_cursors:
+                        break
+                    seen_cursors.add(cursor)
+                    cursor = next_cursor
+                if not matched:
+                    raise AcpResumeError(
+                        "reuse_not_found",
+                        f"上一轮 ACP 会话 {resume_session_id} 在当前工作目录的持久会话中"
+                        "不存在（session/list 未找到）；本轮未启动新会话，"
+                        "请显式开始新会话后再发消息",
+                    )
+            status["suppress_updates"] = True
+            # 复用路径**不带 systemPrompt**：会话里上一轮 `session/new` 已经注入过，
+            # 再发一遍会改写前缀，把服务端的 prefix cache 整段打断（item 227 追加）。
+            # 配置变了不会走到这里——daemon 用 rebuild_key 直接换新会话。
+            load_params: dict[str, Any] = {
+                "sessionId": resume_session_id,
+                **session_resume_params(cwd, servers),
+            }
+            try:
+                session_result = await asyncio.wait_for(
+                    request(resume_method, load_params),
+                    timeout=min(timeout, SESSION_LOAD_TIMEOUT_SECONDS),
+                )
+                if not isinstance(session_result, Mapping):
+                    session_result = {}
+                # DSH `session/resume` 合法回包可能只有 configOptions，不要求回显 sessionId。
+                acp_session_id = resume_session_id
+                status["session_reused"] = True
+                system_channel = SYSTEM_CHANNEL_REUSED
                 logger.info(
-                    "ACP adapter 未声明 loadSession/sessionCapabilities.resume，本轮新开会话（cli=%s session=%s）",
+                    "ACP 会话复用成功：cli=%s method=%s adapter_session=%s origin_session=%s",
                     cli,
-                    resume_session_id,
+                    resume_method,
+                    acp_session_id,
+                    session_id or "-",
                 )
                 if on_progress is not None:
-                    await on_progress("adapter 不支持会话复用，已新开本轮会话")
-            else:
-                status["suppress_updates"] = True
-                # 复用路径**不带 systemPrompt**：会话里上一轮 `session/new` 已经注入过，
-                # 再发一遍会改写前缀，把服务端的 prefix cache 整段打断（item 227 追加）。
-                # 配置变了不会走到这里——daemon 用 rebuild_key 直接换新会话。
-                load_params: dict[str, Any] = {
-                    "sessionId": resume_session_id,
-                    "cwd": str(cwd),
-                    "mcpServers": servers,
-                }
-                try:
-                    session_result = await asyncio.wait_for(
-                        request(resume_method, load_params),
-                        timeout=min(timeout, SESSION_LOAD_TIMEOUT_SECONDS),
-                    )
-                    if not isinstance(session_result, Mapping):
-                        session_result = {}
-                    acp_session_id = resume_session_id
-                    status["session_reused"] = True
-                    system_channel = SYSTEM_CHANNEL_REUSED
-                    logger.info(
-                        "ACP 会话复用成功：cli=%s method=%s adapter_session=%s origin_session=%s",
-                        cli,
-                        resume_method,
-                        acp_session_id,
-                        session_id or "-",
-                    )
-                    if on_progress is not None:
-                        await on_progress("已复用上一轮会话")
-                except TimeoutError:
-                    # load 卡住 = 进程可能已卡死：继续在同一进程里 new 会再卡一次，
-                    # 杀干净交给 daemon 换新进程、不带复用号重跑（error_code=reuse_timeout）
-                    logger.warning("ACP 会话复用超时（session=%s），放弃本进程", resume_session_id)
-                    await _kill_tree(process)
-                    raise AcpReuseTimeout(f"{resume_method} 超时") from None
-                except (
-                    _AcpRpcError,
-                    AcpProtocolError,
-                    AcpAdapterExited,
-                    OSError,
-                    ValueError,
-                ) as exc:
-                    logger.warning(
-                        "ACP 会话复用失败（session=%s）：%s；本轮新开会话",
-                        resume_session_id,
-                        redact_secrets(str(exc)) or exc.__class__.__name__,
-                    )
-                    # 复用过闸通过、但 `session/load` 真的失败了——这是「回退全量」的
-                    # 唯一来源，记下来才能算回退率（超时那条路径直接换进程重跑，另算）。
-                    load_failed = True
-                    session_result = {}
-                    if on_progress is not None:
-                        await on_progress("上一轮会话不可用，已新开本轮会话")
+                    await on_progress("已复用上一轮会话")
+            except TimeoutError:
+                logger.warning("ACP 会话复用超时（session=%s），放弃本进程", resume_session_id)
+                await _kill_tree(process)
+                raise AcpReuseTimeout(
+                    f"{resume_method} 超时；本轮未启动新会话，请显式开始新会话后再发消息"
+                ) from None
+            except (
+                _AcpRpcError,
+                AcpProtocolError,
+                AcpAdapterExited,
+                OSError,
+                ValueError,
+            ) as exc:
+                logger.warning(
+                    "ACP 会话复用失败（session=%s，method=%s）：%s；本轮不新建会话",
+                    resume_session_id,
+                    resume_method,
+                    redact_secrets(str(exc)) or exc.__class__.__name__,
+                )
+                raise AcpResumeError(
+                    "reuse_failed",
+                    f"上一轮 ACP 会话 {resume_session_id} 恢复失败（{resume_method}）："
+                    f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
+                    "本轮未启动新会话，请显式开始新会话后再发消息",
+                ) from exc
         if not acp_session_id:
             new_params: dict[str, Any] = {"cwd": str(cwd), "mcpServers": servers}
             try:
@@ -1893,7 +1955,8 @@ async def run_acp_streaming(
                     context_session_id=acp_session_id,
                     load_failed=load_failed,
                     session_reused=bool(status["session_reused"]),
-                    resume_supported=bool(can_load or can_resume),
+                    resume_supported=session_caps.resume_supported,
+                    resume_method=session_caps.resume_method,
                 )
             )
         prompt_text = (
@@ -1949,6 +2012,33 @@ async def run_acp_streaming(
         except _AcpRpcError as exc:
             status["error"] = redact_secrets(str(exc))
             status["error_code"] = classify_error(str(exc))
+        # 一轮正常收尾后按能力显式关会话：官方 DSH 的 session/close 会冲刷持久日志，
+        # 下一个进程/Listener 重启后才能从 session/list + session/resume 接上。
+        # 关闭失败不影响本轮已产出的回答（下一轮恢复失败会再明确报错）。
+        if (
+            session_caps.close
+            and acp_session_id
+            and not status["error"]
+            and not status["timed_out"]
+            and not status["cancelled"]
+        ):
+            try:
+                await asyncio.wait_for(
+                    request("session/close", {"sessionId": acp_session_id}),
+                    timeout=min(timeout, SESSION_LOAD_TIMEOUT_SECONDS),
+                )
+            except (
+                _AcpRpcError,
+                AcpAdapterExited,
+                TimeoutError,
+                OSError,
+                ValueError,
+            ) as exc:
+                logger.warning(
+                    "ACP session/close 失败（session=%s）：%s",
+                    acp_session_id,
+                    redact_secrets(str(exc)) or exc.__class__.__name__,
+                )
     except _AcpRpcError as exc:
         status["error"] = redact_secrets(str(exc))
         status["error_code"] = classify_error(str(exc))
@@ -1958,8 +2048,12 @@ async def run_acp_streaming(
     except AcpProtocolError as exc:
         status["error"] = redact_secrets(str(exc))
         status["error_code"] = classify_error(str(exc))
+    except AcpResumeError as exc:
+        # 会话恢复失败是明确终态：绝不落到 session/new 静默新建，也不由 daemon 重试覆写原因。
+        status["error"] = redact_secrets(str(exc))
+        status["error_code"] = exc.code
     except AcpReuseTimeout as exc:
-        # 复用超时不是本轮失败：daemon 看到这个 code 会换新进程、不带复用号重跑
+        # 会话恢复超时同样明确失败：不换新进程悄悄新建，用户需显式开始新会话。
         status["error"] = redact_secrets(str(exc))
         status["error_code"] = "reuse_timeout"
     except TimeoutError as exc:

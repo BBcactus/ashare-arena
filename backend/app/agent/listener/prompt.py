@@ -469,8 +469,11 @@ class SystemPromptState:
     #: 带旧会话号）。与 `channel=reused` 区分：inline 会话续用上轮没有 system 时会发全量，
     #: 但 provider session 确实复用了；Admin 用这两个事实分别判断。
     session_reused: bool = False
-    #: 执行端/适配器是否支持恢复会话（CLI `--resume` 或 ACP `loadSession`）；None = 未知。
+    #: 执行端/适配器是否支持恢复会话（CLI `--resume` 或 ACP `sessionCapabilities.resume/loadSession`）；
+    #: None = 未知（老上报 / 未走到能力协商）。
     resume_supported: bool | None = None
+    #: 实际的恢复协议（`session/resume` / `session/load` / `cli --resume`）；空串 = 未声明/未知。
+    resume_method: str = ""
 
 
 class PromptSystemUnavailable(RuntimeError):

@@ -294,8 +294,8 @@ owner 发言（origin=human:N → access=full）
 
 | 端点 | 用途 | 备注 |
 |---|---|---|
-| `GET /api/v1/admin/agents/{agent_id}/context-sessions` | session 列表 | 参数 `page/page_size/from/to/cli/transport`；返回 `context_session_id`、起止、轮数、新会话/续用次数、token、来源分布、最后 verdict、listener_version、`reported` |
-| `GET /api/v1/admin/agents/{agent_id}/context-sessions/{sid}` | session 详情 | header + `session_policy`（有效重建策略、最近换会话原因、恢复/原生记忆能力三态，不含正文）+ `turns[]`（run_id、used 变体、prompt_id、origin/access、state/outcome、chars、`config_version`、`session_decision`、tool_call 数、起止） |
+| `GET /api/v1/admin/agents/{agent_id}/context-sessions` | session 列表 | 参数 `page/page_size/from/to/cli/transport`；返回 `context_session_id`、起止、轮数、新会话/续用次数、token、来源分布、最后 verdict、实际 transport/provider、最近动作 `last_session_action`、握手恢复能力 `resume_supported`/`resume_method`、listener_version、`reported` |
+| `GET /api/v1/admin/agents/{agent_id}/context-sessions/{sid}` | session 详情 | header + `session_policy`（有效重建策略、最近换会话原因、由实际握手/回调上报得到的恢复/原生记忆能力三态，含 `resume_method`，不含正文）+ `turns[]`（run_id、used 变体、prompt_id、origin/access、state/outcome、chars、`config_version`、`session_decision`、`session_action`、`resume_supported`、`resume_method`、tool_call 数、起止） |
 | `GET /api/v1/admin/runs/{run_id}/context` | 单轮详情 | prompt 变体 + 分段正文 + 事件摘要 + user/assistant 消息 + usage；`?include=content` 控制正文 |
 | `GET /api/v1/admin/runs/{run_id}/events` | 单轮事件分页 | `kind` 过滤、游标分页、默认不带全文 |
 | 保留 `GET /admin/prompts/{id}` / `GET /admin/prompts/diff` | 原始 prompt / 两轮 diff | 新页面可直接复用 |

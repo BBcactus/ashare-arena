@@ -245,6 +245,65 @@ def test_session_item_counts_tokens_duration_and_verdict() -> None:
     assert item["first_at"] == "2026-11-26T09:00:00+08:00"
 
 
+def test_session_and_turn_items_expose_observed_transport_and_resume_capability() -> None:
+    """Admin 最新会话/轮次展示传输握手事实，不按 cli 名字推断 resume 能力。"""
+    agg = _aggregate()
+    agg["latest"] = {
+        **agg["latest"],
+        "transport": "acp",
+        "cli": "dsh",
+        "session_info": {
+            "session_action": "resumed",
+            "resume_supported": True,
+            "resume_method": "session/resume",
+        },
+    }
+    item = session_item(agg)
+    assert item["transport"] == "acp" and item["cli"] == "dsh"
+    assert item["last_session_action"] == "resumed"
+    assert item["resume_supported"] is True
+    assert item["resume_method"] == "session/resume"
+
+    # 尚未收到任何传输层回调上报：必须保持 unknown（None），不能按 cli 猜
+    unknown = session_item(_aggregate(latest={"cli": "dsh", "transport": "acp", "session_info": {}}))
+    assert unknown["last_session_action"] is None
+    assert unknown["resume_supported"] is None
+    assert unknown["resume_method"] is None
+
+    rows = [
+        _row(
+            id=1,
+            run_id=8,
+            session_info={
+                "session_action": "new",
+                "resume_supported": True,
+                "resume_method": "session/resume",
+            },
+        ),
+        _row(
+            id=2,
+            run_id=7,
+            variant="resume",
+            system_channel="acp_session_reused",
+            session_info={
+                "session_action": "resumed",
+                "resume_supported": True,
+                "resume_method": "session/resume",
+            },
+        ),
+    ]
+    turns = {turn["run_id"]: turn for turn in turn_items(rows)}
+    assert turns[8]["session_action"] == "new"
+    assert turns[8]["resume_supported"] is True
+    assert turns[8]["resume_method"] == "session/resume"
+    assert turns[7]["session_action"] == "resumed"
+    # 旧记录没有 capability 字段时保持 unknown
+    legacy = turn_items([_row(run_id=9, session_info={})])[0]
+    assert legacy["session_action"] is None
+    assert legacy["resume_supported"] is None
+    assert legacy["resume_method"] is None
+
+
 # ---------------------------------------------------------------- 单轮
 
 

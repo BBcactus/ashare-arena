@@ -48,7 +48,15 @@ async def test_get_policy_reports_capabilities_without_inferring_native_memory()
         enabled=False,
         last_switch={"transport": "acp", "reason": "每日重建"},
     )
-    fact = await GetSessionPolicy(repo).execute(agent_id=uuid4(), cli="claude")
+    fact = await GetSessionPolicy(repo).execute(
+        agent_id=uuid4(),
+        cli="dsh",
+        observed={
+            "transport": "acp",
+            "resume_supported": True,
+            "resume_method": "session/resume",
+        },
+    )
 
     assert fact["effective"]["mode_label"] == "每日重建"
     assert fact["effective"]["reuse_enabled"] is False
@@ -61,15 +69,48 @@ async def test_get_policy_reports_capabilities_without_inferring_native_memory()
         "supported": "supported",
         "enabled": "disabled",
         "observed_transport": "acp",
+        "resume_method": "session/resume",
         "reason": "",
     }
     # 不是从 cli 名字推断原生记忆：没有适配器事实就三态里的 unknown
     assert caps["native_memory"]["supported"] == "unknown"
     assert caps["native_memory"]["enabled"] == "unknown"
 
-    other = await GetSessionPolicy(repo).execute(agent_id=uuid4(), cli="echo")
-    assert other["supported"] is False
-    assert other["capabilities"]["session_recovery"]["supported"] == "unsupported"
+    # 没有传输层上报时不能按 cli 名字判 supported/unsupported：只能是 unknown。
+    no_report = await GetSessionPolicy(repo).execute(agent_id=uuid4(), cli="claude")
+    assert no_report["supported"] is False
+    recovery = no_report["capabilities"]["session_recovery"]
+    assert recovery["supported"] == "unknown"
+    assert recovery["observed_transport"] == "acp"
+    assert recovery["resume_method"] == ""
+    assert "不能按执行端名称推断" in recovery["reason"]
+
+    # 握手明确不支持时才是 unsupported；未知 cli 与 cli 无关，只要事实为真同样 supported。
+    unsupported = await GetSessionPolicy(repo).execute(
+        agent_id=uuid4(),
+        cli="dsh",
+        observed={
+            "transport": "acp",
+            "resume_supported": False,
+            "resume_method": "",
+        },
+    )
+    assert unsupported["supported"] is False
+    assert unsupported["capabilities"]["session_recovery"]["supported"] == "unsupported"
+    assert "握手未声明" in unsupported["capabilities"]["session_recovery"]["reason"]
+
+    other_cli = await GetSessionPolicy(repo).execute(
+        agent_id=uuid4(),
+        cli="future-provider",
+        observed={
+            "transport": "acp",
+            "resume_supported": True,
+            "resume_method": "session/load",
+        },
+    )
+    assert other_cli["supported"] is True
+    assert other_cli["capabilities"]["session_recovery"]["resume_method"] == "session/load"
+
     unknown = await GetSessionPolicy(repo).execute(agent_id=uuid4(), cli=None)
     assert unknown["capabilities"]["session_recovery"]["supported"] == "unknown"
 

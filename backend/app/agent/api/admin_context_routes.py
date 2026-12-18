@@ -210,8 +210,18 @@ async def get_context_session(
                 detail={"agent_id": agent_id, "session_key": session_key},
             )
         prompts = await reader.context_prompts(agent_id, sid)
+        latest = aggregate.get("latest") or {}
+        latest_session = latest.get("session_info") or {}
         policy = await GetSessionPolicy(SqlConversationRepository(session)).execute(
-            agent_id=agent_id, cli=(aggregate.get("latest") or {}).get("cli")
+            agent_id=agent_id,
+            cli=latest.get("cli"),
+            # 能力来自最近一轮传输层实际握手/回调上报；没有上报事实时为 unknown，
+            # 不能因为 cli 叫 dsh/claude 就代替 capabilities 决定是否支持 resume。
+            observed={
+                "transport": latest.get("transport") or "",
+                "resume_supported": latest_session.get("resume_supported"),
+                "resume_method": latest_session.get("resume_method") or "",
+            },
         )
         run_ids = sorted({int(row.run_id) for row in prompts if row.run_id is not None})
         runs = await reader.runs_by_ids(run_ids)

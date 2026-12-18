@@ -124,6 +124,7 @@ def session_item(aggregate: dict[str, Any]) -> dict[str, Any]:
         else None
     )
     full_session = latest_full.get("session_info") or {}
+    latest_session = latest.get("session_info") or {}
     return {
         "context_session_id": sid,
         "session_key": session_key(sid),
@@ -150,6 +151,11 @@ def session_item(aggregate: dict[str, Any]) -> dict[str, Any]:
         "load_failed": int(aggregate.get("load_failed") or 0),
         # 最近一次「实际发送的全量」的 verdict；全是续用则 null（不猜）
         "last_verdict": full_session.get("verdict") or None,
+        # 本轮实际会话动作与恢复能力：来自传输层握手回调（ACP 来自 initialize 的
+        # sessionCapabilities；CLI 来自 preset 是否真带 --resume），不按 CLI 名字猜。
+        "last_session_action": latest_session.get("session_action") or None,
+        "resume_supported": latest_session.get("resume_supported", None),
+        "resume_method": latest_session.get("resume_method") or None,
     }
 
 
@@ -228,6 +234,9 @@ def turn_items(
                     and not bool(getattr(row, "used", False))
                 ),
                 "verdict": info.get("verdict") or None,
+                "session_action": info.get("session_action") or None,
+                "resume_supported": info.get("resume_supported", None),
+                "resume_method": info.get("resume_method") or None,
                 "total_tokens": info.get("total_tokens"),
                 "usage": (run_payload(run) or {}).get("tokens"),
                 "load_failed": bool(info.get("load_failed")),

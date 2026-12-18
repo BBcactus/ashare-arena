@@ -2,7 +2,7 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-12-16
+updated: 2026-12-19
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
@@ -182,6 +182,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 详情 · 记忆 | desk（立场 / 自选 / 未决问题 / 约束）、未完成 agenda、最近 note（信心）、未结束 plan 只读浏览 |
 | 详情 · 审计 | 该 agent 的 `audit_log` 流水（`subject_type='agent'`） |
 | 详情 · Prompt | 只读审计：轮次列表（时间 / 变体 / 会话 / 来源 / 字数 / 组装）→ 详情（完整正文 + 分段表 + 会话事实）→ 两轮 diff。契约见 `prompt-management.md` §8–§10 与 `api-reference.md` 的 admin prompts 四端点 |
+| 详情 · 上下文 → CLI 会话 | `GET /admin/agents/{id}/context-sessions` 与详情按 `context_session_id` 聚合：端口列显示**实际 transport**（ACP/CLI）与 provider（DSH 等）、listener 版本、以及从 `initialize` 握手/回调上报的恢复能力（支持 `session/resume`/`session/load`、不支持、未知）；注入列显示新会话/续用计数，换会话原因列显示最近动作（新会话/续用/未知）与 verdict；详情头部显示 `session_policy` 的恢复能力、最近换会话、原生记忆三态（未知不按 CLI 名称推断），轮次表变体下显示每轮新会话/续用。老记录缺报时显示未知，不伪称支持/不支持；ACP 恢复失败明确报错并保留旧会话，须用户显式 `/new`/开始新会话，不悄悄新建 |
 | 详情 · 上下文 → 提示词注入 | 与「CLI 会话」同为上下文 tab 的两档视图（2026-12-07）：`GET /admin/agents/{id}/prompt-sessions` 按 `run_record` 一行展示会话时间线——会话 / 提示词快照（份数、变体、是否分段、是否截断）/ 新会话或续用 / `/new`·`/resume` 命令审计 / 权限档 / 结果；只读，权限点 `agent:prompt:read`，无权限显示说明卡。**没有单独复活旧 Prompt 轮次页**，避免与上下文 tab 两份口径 |
 | 编辑 Agent | 仅编辑名字与角色；角色用于 agent 的决策人设。仓位边界、日亏和允许打法在账户级配置；角色中的 mandate / allowed_playbooks 仅作为开户模板或决策提示，不替代账户门禁 |
 | 暂停 / 恢复 / 停用 | 行内状态菜单（`DropdownMenu`）：`active ↔ paused` 可逆，`→ disabled` 需二次确认且不可逆；`disabled` 行的菜单置灰。列表中非 `active` 的行显示状态徽章（绿 / 黄 / 红） |

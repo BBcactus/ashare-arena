@@ -26,8 +26,13 @@ import {
   injectionLabel,
   isStaticHashRebuild,
   nextTurnIndex,
+  environmentLabel,
   originSummary,
   partitionPrompts,
+  providerLabel,
+  resumeCapabilityLabel,
+  sessionActionLabel,
+  transportLabel,
   pickAdjacentTurnPair,
   sessionCopyValue,
   sessionShortId,
@@ -62,6 +67,9 @@ function makeSession(
     origins: { "human:room": 7, scheduler: 5 },
     load_failed: 0,
     last_verdict: "system 段变更（abc→def），旧会话不再复用",
+    last_session_action: "new",
+    resume_supported: true,
+    resume_method: "session/resume",
     ...overrides,
   };
 }
@@ -94,6 +102,9 @@ function makeTurn(overrides: Partial<AdminContextTurn> = {}): AdminContextTurn {
     verdict: null,
     total_tokens: 900,
     load_failed: false,
+    session_action: "new",
+    resume_supported: true,
+    resume_method: "session/resume",
     tool_calls: 2,
     ...overrides,
   };
@@ -143,9 +154,57 @@ test("contextSessionRow：每列都从对应字段来，缺失给 —", () => {
   assert.equal(view.environment, "ACP · claude · 0.3.1");
   assert.equal(view.environmentMuted, false);
   assert.equal(view.listenerVersion, "0.3.1");
+  assert.equal(view.lastAction, "新会话");
+  assert.equal(view.resumeCapability, "支持 · session/resume");
   // verdict 截断后带省略号，完整值留在 title 里。
   assert.ok(view.verdict.endsWith("…"));
   assert.equal(view.verdictFull, "system 段变更（abc→def），旧会话不再复用");
+});
+
+test("Admin 展示实际 transport/provider 与恢复能力：从 ACP 上报事实取值，不按 CLI 猜", () => {
+  assert.equal(transportLabel("acp"), "ACP");
+  assert.equal(transportLabel("cli"), "CLI");
+  assert.equal(providerLabel("dsh"), "DSH");
+  assert.equal(providerLabel("claude"), "claude");
+  assert.equal(environmentLabel("acp", "dsh"), "ACP · DSH");
+
+  const dsh = contextSessionRow(
+    makeSession({
+      cli: "dsh",
+      transport: "acp",
+      last_session_action: "resumed",
+      resume_supported: true,
+      resume_method: "session/resume",
+      full_used: 1,
+      resume_used: 2,
+    }),
+    formatTime
+  );
+  assert.equal(dsh.environment, "ACP · DSH · 0.3.1");
+  assert.equal(dsh.injection, "新会话 1 / 续用 2");
+  assert.equal(dsh.lastAction, "续用");
+  assert.equal(dsh.resumeCapability, "支持 · session/resume");
+
+  assert.equal(sessionActionLabel("new"), "新会话");
+  assert.equal(sessionActionLabel("resumed"), "续用");
+  assert.equal(sessionActionLabel(null), "未知");
+  assert.equal(resumeCapabilityLabel(true, "session/resume"), "支持 · session/resume");
+  assert.equal(resumeCapabilityLabel(false, "session/resume"), "不支持");
+  assert.equal(resumeCapabilityLabel(null, "session/resume"), "未知");
+  assert.equal(resumeCapabilityLabel(true, ""), "支持");
+
+  const unknown = contextSessionRow(
+    makeSession({
+      cli: "dsh",
+      transport: "acp",
+      last_session_action: null,
+      resume_supported: null,
+      resume_method: null,
+    }),
+    formatTime
+  );
+  assert.equal(unknown.lastAction, "未知");
+  assert.equal(unknown.resumeCapability, "未知");
 });
 
 test("contextSessionRow：缺报字段使用占位符", () => {
@@ -231,6 +290,7 @@ test("轮次行：没发送时变体徽章为空，工具数缺失给 —", () =
   assert.equal(view.origin, "用户 #room");
   assert.equal(view.state, "completed / acted");
   assert.equal(view.variant?.label, "全量");
+  assert.equal(view.sessionAction, "新会话");
   assert.equal(view.tokens, "900");
   assert.equal(view.tools, "2");
 

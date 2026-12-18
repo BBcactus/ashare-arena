@@ -365,6 +365,8 @@ export interface SessionCapabilities {
     supported: CapabilitySupport;
     enabled: "enabled" | "disabled" | "unknown";
     observed_transport: string;
+    /** 实际传输层握手/调用声明的恢复方式（session/resume / session/load / cli --resume）。 */
+    resume_method?: string;
     reason: string;
   };
   native_memory: {
