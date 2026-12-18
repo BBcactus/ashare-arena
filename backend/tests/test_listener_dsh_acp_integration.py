@@ -22,7 +22,8 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.api import admin_agent_routes, routes as agent_routes
+from app.agent.api import admin_agent_routes
+from app.agent.api import routes as agent_routes
 from app.agent.listener import daemon as listener_mod
 from app.agent.listener.prompt import EventDelta, WakeContext
 from app.identity.api.deps import require_agent, require_user
@@ -35,7 +36,6 @@ from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import get_engine
 from tests.identity_fixtures import user_uuid
-
 
 _FAKE_DSH = r"""
 import json, os, sys

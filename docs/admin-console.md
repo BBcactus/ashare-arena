@@ -178,7 +178,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 详情 · 概览 | 归属、角色、执行端（engine + 绑定时间）、**权限档位**（provider 默认 full / owner 显式档位 / DSH `partial` 无 mode，显示真实 option 与来源，不假称可切换）、资金（现金 / 市值 / 总资产 / 今日盈亏 / 缺价只数）、唤醒订阅；账户链接进入各自执行边界配置 |
 | 详情 · 风控 | Agent 不编辑仓位 mandate；真实执行边界在股票账户详情中配置，用户侧 `PATCH /my/accounts/{id}/rules` 保存并立即进入下单硬校验。**full 本地权限不绕过这里的交易/账户/mandate/autoexec 硬闸** |
 | 详情 · 凭据 | 该 agent principal 名下 apikey：名称 / 状态 / 最后使用 / 创建时间 + 逐把吊销（已吊销置灰）；库里只有 sha256，**无明文可查看** |
-| 详情 · 运行账 | `run_record` 分页：触发事件类型、状态、结果、来源、权限档（full/held）、耗词、**上下文用量**（`usage_update` 的 used/size、来源、时间；未上报显示「未提供」，不显示 0）、起止日期时间；通过 `session_id=wake:{id}` 关联 `wake_queue` 与原事件 |
+| 详情 · 运行账 | `run_record` 分页：触发事件类型、状态、结果、来源、权限档（full/held）、耗词、**上下文用量**（`usage_update` 的 used/size、来源、时间；未上报显示「未提供」，不显示 0）、起止日期时间；通过 `session_id=wake:{id}` 关联 `wake_queue` 与原事件。耗词列只在**未计量且存在估算值**时附短标记「估算」（title 说明按预算估算入账、非实测），实测值不重复加标；`token_used` 为空或未计量且 `<=0` 显示「—」，绝不把缺失写成 0。批次结果的 `batch_outcomes`：已终止唤醒（`done/dead/discarded/coalesced/skipped`）里未确认成员记 `unconfirmed`（显示「未确认（已终止）」），非终态未确认记 `pending`（显示「待确认」） |
 | 详情 · 记忆 | desk（立场 / 自选 / 未决问题 / 约束）、未完成 agenda、最近 note（信心）、未结束 plan 只读浏览 |
 | 详情 · 审计 | 该 agent 的 `audit_log` 流水（`subject_type='agent'`） |
 | 详情 · Prompt | 只读审计：轮次列表（时间 / 变体 / 会话 / 来源 / 字数 / 组装）→ 详情（完整正文 + 分段表 + 会话事实）→ 两轮 diff。契约见 `prompt-management.md` §8–§10 与 `api-reference.md` 的 admin prompts 四端点 |

@@ -17,9 +17,9 @@ import pytest
 
 from app.agent.listener import installer
 from app.agent.listener.acp_probe import (
-    STATUS_ERROR,
     STATUS_AVAILABLE,
     STATUS_BROKEN,
+    STATUS_ERROR,
     STATUS_MISSING,
     AdapterProbe,
 )
