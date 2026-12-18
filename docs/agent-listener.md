@@ -678,6 +678,11 @@ adapter 与 CLI 共用同一份凭据与上游，认证被拒时降级只是把�
 故障按「本轮根本没跑」上报（`attempt_executed=false`），wake 回队列且不消耗尝试额度。
 两条语义的完整口径见 [唤醒流转 §1.10](./agent-wake-flow.md#110-上游故障--agent-违约item-318)。
 
+**`session/prompt` 已发出后的失败不降级 cli**：握手成功、模型回合已经开始后 adapter 返回的错误
+（例如 `Prompt is too long`）不是「adapter 起不来」。`RunResult.prompt_started=true` 时
+`fallback_after_failure()` 返回 `None`，保留 ACP 侧的原始错误，不再用同一份 prompt 重跑 cli
+并把它误报成「adapter 协议不兼容」。
+
 **谁是谁**：ACP 把宿主叫 client。这里 client＝listener 进程（起 adapter 子进程、发
 `session/prompt`、收 `session/update`、答权限请求）；agent＝接入方装的 adapter；
 真正干活的是本机 `claude` / `codex` CLI（登录态、模型配置都在这一层）。
@@ -1259,7 +1264,9 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **2.0.0**（2.0.0：**工作区迁移契约**——新机/重装时安装器只接回「已上传的
+  当前发布版本 **2.1.1**（2.1.1：`RunResult.prompt_started` 区分握手失败与 `session/prompt`
+  已发出后的错误，后者不再误降级 cli；Windows `.cmd` 垫片下 `--append-system-prompt` 超命令行上限时
+  本轮退回 inline，避免 exit 1 + GBK 乱码。2.0.0：**工作区迁移契约**——新机/重装时安装器只接回「已上传的
   AGENTS/SOUL/MEMORY/合规 memory 文件 + 服务端会话摘要」，平台模板被 agent/owner 改过时先备份进
   `memory/archive/` 再升级，归档副本不进普通记忆索引、图谱、`memory_search(source="topic")` 与场景召回；
   自建资产（`tools/`、自建 Skill、`runs/`、`outputs/`、程序依赖、CLI 原生会话）只给可见迁移提示、
@@ -1615,7 +1622,7 @@ and self._offline` 先短路），正常延迟不受影响。
 | 结果 | `async run(request, sink, *, cancel_check=None) -> RunResult`：一轮结束后的结果/错误（`ok`、`error_code`、`stop_reason`、用量…） |
 | 终态 | **不**在事件流里发 `done`/`error`——终态由 daemon 依据 `RunResult` 落一次，保证「唯一终态」 |
 | 事件 kind | `text` / `thinking`（CLI 快照累计）/ `thinking_delta`（ACP 逐字）/ `tool_call` / `tool_result` / `usage` / `token_usage` / `progress` / `block`；写入平台的 turn 事件 kind 不变 |
-| 错误 | 通过 `RunResult.error_code` 表达；`crash`/`auth`/`protocol` 属于可降级集合，`rate_limit`/`timeout` 等由 daemon 决定重试语义 |
+| 错误 | 通过 `RunResult.error_code` 表达；`crash`/`auth`/`protocol` 属于可降级集合，`rate_limit`/`timeout` 等由 daemon 决定重试语义。`RunResult.prompt_started=true`（`session/prompt` 已发出）时 `crash`/`protocol` 也不再降级 cli |
 
 **三个实现**：
 
@@ -1662,6 +1669,10 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   + 客户端能力位 + static 字数决定。`transport.py` 不认识任何客户端，只把结果交给实现。
 - **CLI**：`CliPreset.system_prompt_flag` 是能力位，只有 `claude` 有（`--append-system-prompt`）。
   有 flag 时 static 走 flag，stdin 只给 dynamic；没有就整份 inline（与改造前逐字节相同）。
+  **Windows `.cmd` 命令行上限**：npm 安装的 `claude` 是 `claude.cmd` 垫片，经 cmd.exe 解释时的
+  命令行上限约 8160 字符；`CliTransport` 在拼 `--append-system-prompt <static>` 前按
+  `subprocess.list2cmdline` 估算，超限（`.cmd`/`.bat` 取 8000 保守上限，原生 exe 取 32767）就本轮
+  static 段退回 inline（内容不丢），避免 cmd.exe 以 exit 1 输出 GBK「命令行太长」被按 UTF-8 解码成乱码。
 - **ACP**：`initialize` 的 `agentCapabilities.sessionCapabilities` 里有 `systemPrompt` 键、且值不是 `None`，
   就按 append 尝试（2026-11-25 放宽）：`codex-acp` 2.11.0 广播 `{"systemPrompt": {}}`（空对象、没有
   `mode`，能力键存在即认这个参数），`claude-agent-acp` 广播 `{"mode":{"override":{}}}`（只声明 override，
@@ -1810,4 +1821,4 @@ ACP 的 JSON-RPC 走管道，CLI 的 prompt 也走管道，语义不变
 
 ### 2026-12-03 运行包版本门禁
 
-`python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 1.2.28。
+`python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 2.1.1。

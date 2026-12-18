@@ -26,9 +26,10 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -232,6 +233,36 @@ def resume_command(preset: CliPreset, session_id: str) -> tuple[str, ...] | None
     return tuple(part.replace("{session_id}", session_id) for part in preset.resume)
 
 
+#: Windows `cmd.exe` 解释 `.cmd`/`.bat` 包装器的命令行长度上限（实测 ~8160 个
+#: `list2cmdline` 字符；超过时 cmd.exe 用 OEM 代码页打印「命令行太长。」并以 1 退出）。
+#: 给路径/引号留余量，取 8000。
+WINDOWS_CMD_LINE_LIMIT = 8000
+#: Windows 原生 exe 走 CreateProcess 的上限（32767 字符）。
+WINDOWS_CREATE_PROCESS_LINE_LIMIT = 32767
+
+
+def command_line_limit_for(argv: Sequence[str]) -> int:
+    """该命令在 Windows 下的命令行长度上限；0 = 不限制（非 Windows）。
+
+    `.cmd`/`.bat` 垫片由 cmd.exe 解释，受更严的 8191 字符上限约束；原生 exe 走
+    CreateProcess（32767）。`resolve_command` 解析后的后缀才是真正被启动的那个文件。
+    """
+    if os.name != "nt" or not argv:
+        return 0
+    resolved = resolve_command(tuple(argv))[0]
+    if Path(resolved).suffix.lower() in (".cmd", ".bat"):
+        return WINDOWS_CMD_LINE_LIMIT
+    return WINDOWS_CREATE_PROCESS_LINE_LIMIT
+
+
+def command_line_too_long(argv: Sequence[str], *, limit: int | None = None) -> bool:
+    """拼出来的命令行是否超过上限（`limit` 显式给出时按它判断，便于单测）。"""
+    bound = command_line_limit_for(argv) if limit is None else limit
+    if bound <= 0:
+        return False
+    return len(subprocess.list2cmdline(list(argv))) > bound
+
+
 @dataclass(slots=True)
 class RunResult:
     exit_code: int
@@ -268,6 +299,10 @@ class RunResult:
     #: 软收尾请求后 CLI 未在宽限内退出，已回落硬杀（既有硬超时路径）；此时
     #: `timed_out=True`，本字段只用于日志/排障区分「先礼后兵」失败。
     soft_wrapup_failed: bool = False
+    #: ACP `session/prompt` 已经发出（adapter 握手完成、进入模型回合）。auto 模式只对
+    #: 「adapter 起不来」降级 cli；prompt 阶段返回的 agent/上下文错误（如 Prompt is too
+    #: long）再跑一遍 cli 既不能修复原因，也会把真实错误换成误导性的协议错误。
+    prompt_started: bool = False
 
     @property
     def ok(self) -> bool:

@@ -990,6 +990,8 @@ async def run_acp_streaming(
         "soft_wrapup_failed": False,
         "first_output_s": None,
         "session_reused": False,
+        # `session/prompt` 已发出：此后的失败是模型/agent 回合错误，不是 adapter 起不来
+        "prompt_started": False,
         # `session/load` 的历史回放期：这段时间的 session/update 一律丢弃
         "suppress_updates": False,
     }
@@ -1473,6 +1475,7 @@ async def run_acp_streaming(
             # 生成）没有预置。补一行可读的降级说明，避免 agent 把旧会话的进度当仍然有效。
             # 必须放在动态段选择之后：否则 system 通道成功时会用 prompt_dynamic 覆盖掉它。
             prompt_text = f"{prompt_text}{LOAD_FAILED_NOTICE}"
+        status["prompt_started"] = True
         prompt_future = asyncio.ensure_future(
             request(
                 "session/prompt",
@@ -1608,6 +1611,7 @@ async def run_acp_streaming(
         session_reused=bool(status["session_reused"]),
         load_failed=load_failed,
         error_code=str(status["error_code"]),
+        prompt_started=bool(status["prompt_started"]),
     )
 
 
