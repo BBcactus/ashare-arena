@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   ListOrdered,
   MoreHorizontal,
@@ -87,6 +87,47 @@ function errorMessage(error: unknown): string {
 }
 
 /**
+ * 弹窗关闭后的键盘焦点落点：优先原行，原行被删/换位后落到相邻可操作行；
+ * 行不可聚焦（如已 claim）时返回 null，由调用方退到面板按钮或输入框。
+ */
+export function pickQueueFocusTarget(
+  panel: Pick<HTMLElement, "querySelectorAll"> | null,
+  options: {
+    preferredRowId: string | null;
+    preferredIndex?: number;
+    excludeRowId?: string | null;
+  }
+): HTMLElement | null {
+  if (!panel) return null;
+  const rows = Array.from(
+    panel.querySelectorAll<HTMLElement>("[data-queue-item]")
+  );
+  if (rows.length === 0) return null;
+  const exclude = options.excludeRowId ?? null;
+  const anchorId = exclude ?? options.preferredRowId;
+  let anchor = anchorId
+    ? rows.findIndex((row) => row.getAttribute("data-queue-item") === anchorId)
+    : -1;
+  if (anchor < 0) {
+    anchor = Math.max(
+      0,
+      Math.min(options.preferredIndex ?? 0, rows.length - 1)
+    );
+  }
+  const ordered = [
+    ...rows.slice(anchor),
+    ...rows.slice(0, anchor).reverse(),
+  ];
+  return (
+    ordered.find(
+      (row) =>
+        row.getAttribute("tabindex") === "0" &&
+        row.getAttribute("data-queue-item") !== exclude
+    ) ?? null
+  );
+}
+
+/**
  * 服务端 queued 项的交付说明：优先采用列表接口返回的真实闸门原因
  * （Agent 状态 / 监听端心跳 / 活跃轮次），不能只因浏览器 presence 在线就宣称可投递。
  * 旧响应没有 delivery 时才退回 offline/activeTurn 展示。
@@ -153,6 +194,13 @@ export function ChatQueuePanel({
     id: string;
     message: string;
   } | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
+  const dialogOpenerRef = useRef<HTMLElement | null>(null);
+  const dialogRowRef = useRef<{ id: string; index: number } | null>(null);
+  const dialogOutcomeRef = useRef<{
+    kind: "edit" | "promote" | "delete";
+  } | null>(null);
+  const menuOpensDialogRef = useRef(false);
 
   useEffect(() => {
     if (items.length <= 3) setExpanded(false);
@@ -184,15 +232,78 @@ export function ChatQueuePanel({
     }
   }, [items, editTarget, confirmAction]);
 
+  const rememberDialogOrigin = (item: QueueDisplayItem) => {
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    dialogOpenerRef.current =
+      active instanceof HTMLElement && active !== document.body ? active : null;
+    dialogRowRef.current = {
+      id: item.id,
+      index: items.findIndex((row) => row.id === item.id),
+    };
+    dialogOutcomeRef.current = null;
+  };
+
   const openEdit = (item: QueueDisplayItem) => {
     setActionError(null);
     setEditText(item.content);
+    rememberDialogOrigin(item);
     setEditTarget(item);
   };
 
   const openConfirm = (kind: "promote" | "delete", item: QueueDisplayItem) => {
     setActionError(null);
+    rememberDialogOrigin(item);
     setConfirmAction({ kind, item });
+  };
+
+  const selectMenuDialog = (openDialog: () => void) => {
+    menuOpensDialogRef.current = true;
+    openDialog();
+  };
+
+  const handleDialogCloseAutoFocus = (event: Event) => {
+    const outcome = dialogOutcomeRef.current;
+    const opener = dialogOpenerRef.current;
+    const origin = dialogRowRef.current;
+    dialogOutcomeRef.current = null;
+    dialogOpenerRef.current = null;
+    dialogRowRef.current = null;
+
+    // 取消/Esc/编辑成功：触发按钮还在时交给 DialogContent 还焦点；
+    // 提升/删除成功会替换或移除按钮/行，不能把焦点还给即将消失的元素。
+    if (outcome?.kind !== "promote" && outcome?.kind !== "delete") {
+      if (opener?.isConnected) return;
+    }
+
+    const panel = panelRef.current;
+    const fresh = origin
+      ? items.find((item) => item.id === origin.id)
+      : undefined;
+    const promoteStillQueued =
+      outcome?.kind === "promote" &&
+      fresh !== undefined &&
+      fresh.canPromote === false;
+    const excludeRowId =
+      outcome?.kind === "delete" ||
+      (outcome?.kind === "promote" && !promoteStillQueued)
+        ? origin?.id ?? null
+        : null;
+    let target = pickQueueFocusTarget(panel, {
+      preferredRowId: origin?.id ?? null,
+      preferredIndex: origin?.index ?? 0,
+      excludeRowId,
+    });
+    if (!target && panel) {
+      target = panel.querySelector<HTMLElement>("button:not([disabled])");
+    }
+    if (!target && typeof document !== "undefined") {
+      target = document.querySelector<HTMLElement>("textarea:not([disabled])");
+    }
+    if (!target) target = panel;
+    if (target) {
+      event.preventDefault();
+      target.focus();
+    }
   };
 
   const runAction = async (
@@ -218,7 +329,10 @@ export function ChatQueuePanel({
     const ok = await runAction({ kind: "edit", id: editTarget.id }, () =>
       onEdit(editTarget, editText)
     );
-    if (ok) setEditTarget(null);
+    if (ok) {
+      dialogOutcomeRef.current = { kind: "edit" };
+      setEditTarget(null);
+    }
   };
 
   const submitConfirm = async () => {
@@ -229,7 +343,10 @@ export function ChatQueuePanel({
         ? onPromote?.(item)
         : onRemove(item.source === "local" ? item.clientMessageId : item.id)
     );
-    if (ok) setConfirmAction(null);
+    if (ok) {
+      dialogOutcomeRef.current = { kind };
+      setConfirmAction(null);
+    }
   };
 
   if (items.length === 0 && !actionError) return null;
@@ -241,7 +358,9 @@ export function ChatQueuePanel({
 
   return (
     <section
-      className="mx-3 mb-2 rounded-lg border bg-background px-2 py-1.5"
+      ref={panelRef}
+      tabIndex={-1}
+      className="mx-3 mb-2 rounded-lg border bg-background px-2 py-1.5 outline-none focus-visible:ring-2 focus-visible:ring-ring"
       aria-label="待发队列"
       data-chat-queue
     >
@@ -358,11 +477,21 @@ export function ChatQueuePanel({
           const canDelete = item.canRemove;
           const itemError = actionError?.id === item.id ? actionError.message : null;
           const controlsDisabled = busy || pending !== null;
+          const retryEnabled = item.canRetry && !busy;
+          const hasMenuAction =
+            item.canRetry || canEdit || canPromote || canDelete;
+          // 可操作行本身是键盘入口：聚焦后 group-focus-within 才显出动作区，
+          // 用 Tab 进入编辑/立即发送/删除；无可用动作的行不留空 tab stop。
+          const hasEnabledAction =
+            retryEnabled ||
+            (!controlsDisabled && (canEdit || canPromote || canDelete));
           return (
             <li
               key={item.id}
               data-queue-item={item.id}
               data-priority={item.isPriority ? "true" : undefined}
+              tabIndex={hasEnabledAction ? 0 : undefined}
+              aria-label={`待发消息：${preview}`}
               className={
                 item.isPriority
                   ? "group flex min-w-0 items-start gap-2 rounded-md border border-primary/50 bg-primary/5 px-2 py-1.5 focus-within:ring-2 focus-within:ring-ring"
@@ -481,54 +610,77 @@ export function ChatQueuePanel({
                 ) : null}
               </div>
 
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-6 shrink-0 [@media(hover:hover)]:hidden"
-                    disabled={busy && !canEdit && !canPromote && !canDelete}
-                    aria-label={`更多队列操作：${preview}`}
+              {hasMenuAction ? (
+                // 非模态：触屏从菜单直接打开确认弹窗时，菜单的 modal 锁与 Dialog 的
+                // modal 锁交叠会让 DismissableLayer 恢复 body pointer-events 错序；
+                // 弹窗自身是唯一模态层，关闭时由它完整释放锁。
+                <DropdownMenu
+                  modal={false}
+                  onOpenChange={(open) => {
+                    if (open) menuOpensDialogRef.current = false;
+                  }}
+                >
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-6 shrink-0 [@media(hover:hover)]:hidden"
+                      disabled={!hasEnabledAction}
+                      aria-label={`更多队列操作：${preview}`}
+                    >
+                      <MoreHorizontal className="size-3.5" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent
+                    align="end"
+                    onCloseAutoFocus={(event) => {
+                      // 菜单选中项马上打开 Dialog：别让菜单退场把焦点抢回触发按钮，
+                      // 交给 Dialog 的焦点作用域接管；选「重试」等无弹窗项仍正常还原。
+                      if (!menuOpensDialogRef.current) return;
+                      menuOpensDialogRef.current = false;
+                      event.preventDefault();
+                    }}
                   >
-                    <MoreHorizontal className="size-3.5" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  {item.canRetry ? (
-                    <DropdownMenuItem
-                      disabled={busy}
-                      onSelect={() => onRetry(item.clientMessageId)}
-                    >
-                      重试
-                    </DropdownMenuItem>
-                  ) : null}
-                  {canEdit ? (
-                    <DropdownMenuItem
-                      disabled={controlsDisabled}
-                      onSelect={() => openEdit(item)}
-                    >
-                      编辑
-                    </DropdownMenuItem>
-                  ) : null}
-                  {canPromote ? (
-                    <DropdownMenuItem
-                      disabled={controlsDisabled}
-                      onSelect={() => openConfirm("promote", item)}
-                    >
-                      立即发送
-                    </DropdownMenuItem>
-                  ) : null}
-                  {canDelete ? (
-                    <DropdownMenuItem
-                      disabled={controlsDisabled}
-                      onSelect={() => openConfirm("delete", item)}
-                    >
-                      删除
-                    </DropdownMenuItem>
-                  ) : null}
-                </DropdownMenuContent>
-              </DropdownMenu>
+                    {item.canRetry ? (
+                      <DropdownMenuItem
+                        disabled={busy}
+                        onSelect={() => onRetry(item.clientMessageId)}
+                      >
+                        重试
+                      </DropdownMenuItem>
+                    ) : null}
+                    {canEdit ? (
+                      <DropdownMenuItem
+                        disabled={controlsDisabled}
+                        onSelect={() => selectMenuDialog(() => openEdit(item))}
+                      >
+                        编辑
+                      </DropdownMenuItem>
+                    ) : null}
+                    {canPromote ? (
+                      <DropdownMenuItem
+                        disabled={controlsDisabled}
+                        onSelect={() =>
+                          selectMenuDialog(() => openConfirm("promote", item))
+                        }
+                      >
+                        立即发送
+                      </DropdownMenuItem>
+                    ) : null}
+                    {canDelete ? (
+                      <DropdownMenuItem
+                        disabled={controlsDisabled}
+                        onSelect={() =>
+                          selectMenuDialog(() => openConfirm("delete", item))
+                        }
+                      >
+                        删除
+                      </DropdownMenuItem>
+                    ) : null}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ) : null}
             </li>
           );
         })}
@@ -541,7 +693,7 @@ export function ChatQueuePanel({
           if (!open && !editPending) setEditTarget(null);
         }}
       >
-        <DialogContent>
+        <DialogContent onCloseAutoFocus={handleDialogCloseAutoFocus}>
           <DialogHeader>
             <DialogTitle>编辑排队消息</DialogTitle>
             <DialogDescription>
@@ -599,7 +751,7 @@ export function ChatQueuePanel({
           if (!open && !confirmPending) setConfirmAction(null);
         }}
       >
-        <DialogContent>
+        <DialogContent onCloseAutoFocus={handleDialogCloseAutoFocus}>
           <DialogHeader>
             <DialogTitle>
               {confirmAction?.kind === "promote" ? "立即发送" : "删除排队消息"}
