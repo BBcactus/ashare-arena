@@ -59,7 +59,7 @@ PROVIDER_MODES: dict[str, tuple[dict[str, str], ...]] = {
 # DSH 显式无模式（不是「还没实现」）：只能依赖 request_permission 显式 allow。
 PROVIDER_UNSUPPORTED_REASON = {
     "dsh": (
-        "DSH ACP adapter (0.3.0-rc.3) 不广告权限模式（无 modes / set_mode）；"
+        "DSH ACP adapter 不广告权限模式（无 modes / set_mode）；"
         "工具授权仅在 request_permission 明确提供 allow 选项时自动选最宽 allow（partial）"
     ),
 }

@@ -32,13 +32,14 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
 import httpx
 
 from app.agent.listener.acp.codex_mcp import codex_mcp_server_names
+from app.agent.listener.acp.detect import ACP_ONLY_CLIS
 from app.agent.listener.acp.transport import arena_mcp_servers
 from app.agent.listener.acp_probe import (
     ADAPTERS as ACP_ADAPTERS,
@@ -110,8 +111,9 @@ class InstallSpec:
     os_name: str = field(default_factory=lambda: os.name)
     #: 锁标识（写入 install.json，让 status/uninstall 不依赖 apikey 也能定位锁）
     lock_key: str = ""
-    #: ACP 策略：`auto`（默认，探测到 adapter 就用，没有就提示并降级 cli）/
-    #: `require`（--with-acp，adapter 不可用就拒绝安装）/ `off`（--no-acp，不探测直接 cli）
+    #: ACP 策略：`auto`（默认，探测到 adapter 就用，没有就提示并降级 cli；DSH 例外：
+    #: 没有聊天 CLI 降级，缺官方 ACP 时明确报错）/ `require`（--with-acp，adapter
+    #: 不可用就拒绝安装）/ `off`（--no-acp，不探测直接 cli；DSH 不适用）
     acp_policy: str = "auto"
     #: 真的去装 adapter（`npm install --prefix`，失败只记录、不拦安装）
     install_acp: bool = False
@@ -127,6 +129,9 @@ class InstallSpec:
     @property
     def transport_setting(self) -> str:
         """写进启动脚本的显式传输（`auto` 留空，交给 listener 自己探测）。"""
+        if self.cli in ACP_ONLY_CLIS:
+            # DSH 只能走 ACP：绝不能写 transport=cli（listener 会解析报错）
+            return "acp" if self.acp_policy == "require" else ""
         return {"require": "acp", "off": "cli"}.get(self.acp_policy, "")
 
     @property
@@ -383,6 +388,15 @@ def install_acp_adapter(spec: InstallSpec) -> Check:
     adapter = ACP_ADAPTERS.get(spec.cli)
     if adapter is None:
         return Check("acp_install", False, f"{spec.cli} 没有 ACP adapter（只有 claude / codex），继续用 cli", blocking=False)
+    if not adapter.cli_fallback:
+        return Check(
+            "acp_install",
+            False,
+            f"{spec.cli} 的官方 ACP（{spec.cli} --profile acp）随 {spec.cli} 安装自带，"
+            "无需也不能用 npm 安装 adapter；请安装官方 DSH，或用 --acp-command 指向本机 "
+            f"{spec.cli} 可执行文件（没有聊天 CLI 降级）",
+            blocking=False,
+        )
     npm = shutil.which("npm")
     if not npm:
         return Check("acp_install", False, "找不到 npm（先装 Node.js），继续用 cli", blocking=False)
@@ -412,14 +426,29 @@ def install_acp_adapter(spec: InstallSpec) -> Check:
 def resolve_transport(
     spec: InstallSpec, *, probe: Callable[..., AdapterProbe] | None = None
 ) -> AdapterProbe:
-    """决定这次安装/运行走 ACP 还是 cli；任何异常都降级 cli，不向上抛。"""
+    """决定这次安装/运行走 ACP 还是 cli；普通 CLI 探测异常降级 cli，DSH 明确报错。"""
+    acp_only = spec.cli in ACP_ONLY_CLIS
     if spec.acp_policy == "off":
+        if acp_only:
+            return AdapterProbe(
+                STATUS_ERROR,
+                reason=(
+                    f"--no-acp 不适用于 {spec.cli}：{spec.cli} 没有聊天 CLI 降级，"
+                    f"只能走官方 ACP（{spec.cli} --profile acp）"
+                ),
+                cli_fallback=False,
+            )
         return AdapterProbe(STATUS_DISABLED, reason="--no-acp：跳过探测，强制走 cli")
     detect = probe or probe_adapter
     try:
-        return detect(spec.cli, configured=spec.acp_command, prefix=spec.acp_home)
-    except Exception as exc:  # noqa: BLE001 — 探测写错不能挡住接入
-        return AdapterProbe(STATUS_ERROR, reason=f"{type(exc).__name__}: {exc}")
+        found = detect(spec.cli, configured=spec.acp_command, prefix=spec.acp_home)
+    except Exception as exc:  # noqa: BLE001 — 探测写错不能挡住接入（DSH 例外：明确报错）
+        return AdapterProbe(
+            STATUS_ERROR,
+            reason=f"{type(exc).__name__}: {exc}",
+            cli_fallback=not acp_only,
+        )
+    return replace(found, cli_fallback=False) if acp_only else found
 
 
 def check_acp(
@@ -430,21 +459,35 @@ def check_acp(
 ) -> Check:
     """体检第 5 项：ACP adapter 三态（可用含版本 / 未安装 / 装但起不来）。"""
     found = result if result is not None else resolve_transport(spec, probe=probe)
-    blocking = spec.acp_policy == "require"
+    acp_only = spec.cli in ACP_ONLY_CLIS or not found.cli_fallback
+    blocking = spec.acp_policy == "require" or acp_only
     if found.available:
         where = f"{found.source or 'path'} " if found.source else ""
         version = found.version or "版本未知"
         detail = f"可用（{where}{version}，{found.path}）→ 传输走 ACP"
         return Check("acp", True, detail, blocking=blocking)
-    if found.status == STATUS_DISABLED:
-        return Check("acp", True, "已关闭（--no-acp：不探测，直接走 cli）", blocking=blocking)
-    if found.status == STATUS_UNSUPPORTED:
-        return Check("acp", True, f"{spec.cli} 没有 ACP adapter，直接走 cli", blocking=blocking)
-    if found.status == STATUS_BROKEN or found.status == STATUS_ERROR:
-        return Check("acp", False, f"{found.reason} → 降级 cli，不影响交易", blocking=blocking)
+    if not acp_only:
+        if found.status == STATUS_DISABLED:
+            return Check("acp", True, "已关闭（--no-acp：不探测，直接走 cli）", blocking=blocking)
+        if found.status == STATUS_UNSUPPORTED:
+            return Check("acp", True, f"{spec.cli} 没有 ACP adapter，直接走 cli", blocking=blocking)
+        if found.status == STATUS_BROKEN or found.status == STATUS_ERROR:
+            return Check("acp", False, f"{found.reason} → 降级 cli，不影响交易", blocking=blocking)
+        if found.status == STATUS_MISSING:
+            return Check("acp", False, f"未安装（{found.reason}）→ 降级 cli，不影响交易", blocking=blocking)
+        return Check("acp", found.available, f"{found.reason} → 降级 cli，不影响交易", blocking=blocking)
     if found.status == STATUS_MISSING:
-        return Check("acp", False, f"未安装（{found.reason}）→ 降级 cli，不影响交易", blocking=blocking)
-    return Check("acp", found.available, f"{found.reason} → 降级 cli，不影响交易", blocking=blocking)
+        detail = f"未找到官方 ACP（{found.reason}）"
+    elif found.status == STATUS_BROKEN:
+        detail = f"官方 ACP 装但起不来（{found.reason}）"
+    else:
+        detail = found.reason
+    return Check(
+        "acp",
+        False,
+        f"{detail}；{spec.cli} 只能走官方 ACP（{spec.cli} --profile acp），不会降级聊天 CLI",
+        blocking=True,
+    )
 
 
 def _last_line(text: str) -> str:
@@ -455,7 +498,7 @@ def _last_line(text: str) -> str:
 def preflight(
     spec: InstallSpec, *, which: Callable[[str], str | None] = shutil.which, acp: AdapterProbe | None = None
 ) -> list[Check]:
-    """体检五项。前四项任一失败不装；第五项（ACP）失败只降级 cli。"""
+    """体检五项。前四项任一失败不装；第五项（ACP）失败对普通 CLI 只降级 cli，DSH 失败即阻断。"""
     return [
         check_platform(spec),
         check_credentials(spec),
@@ -1178,13 +1221,32 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
     if spec.install_acp:
         checks.append(install_acp_adapter(spec))
     acp = resolve_transport(spec)
-    transport = "acp" if acp.available else "cli"
+    acp_only = spec.cli in ACP_ONLY_CLIS
+    transport = "acp" if acp.available or acp_only else "cli"
     note = acp.summary
+
+    if acp_only and not acp.available:
+        return InstallResult(
+            False,
+            f"官方 ACP 不可用：{acp.reason}。{spec.cli} 只能走官方 ACP"
+            f"（{spec.cli} --profile acp），没有聊天 CLI 降级；请安装官方 DSH，或用 "
+            f"--acp-command / ARENA_ACP_DSH 指向本机 {spec.cli} 可执行文件"
+            "（官方 ACP 随 DSH 自带，无需 npm 安装 adapter）。",
+            checks,
+            transport=transport,
+            transport_note=note,
+        )
 
     if spec.acp_policy == "require" and not acp.available:
         adapter = ACP_ADAPTERS.get(spec.cli)
         if adapter is None:
             hint = f"--with-acp 但 {spec.cli} 没有 ACP adapter；去掉 --with-acp 走 cli。"
+        elif acp_only or not adapter.cli_fallback:
+            hint = (
+                f"--with-acp 但官方 ACP 不可用：{acp.reason}。{spec.cli} 只能走官方 ACP"
+                f"（{spec.cli} --profile acp），没有聊天 CLI 降级；请安装官方 DSH 或用 "
+                f"--acp-command 指向本机 {spec.cli} 可执行文件。"
+            )
         else:
             hint = (
                 f"--with-acp 但 ACP adapter 不可用：{acp.reason}。"
@@ -1548,12 +1610,14 @@ def main(argv: list[str] | None = None) -> int:
             help="强制 ACP：adapter 探测不到就**不安装**（默认是探测不到就降级 cli）",
         )
         acp_group.add_argument(
-            "--no-acp", action="store_true", help="不探测 ACP adapter，直接走 cli"
+            "--no-acp",
+            action="store_true",
+            help="不探测 ACP adapter，直接走 cli（DSH 不适用：仅支持官方 ACP）",
         )
         p.add_argument(
             "--install-acp",
             action="store_true",
-            help="先 npm install adapter（装到 --acp-prefix，默认 ~/.arena-runs/acp），失败继续用 cli",
+            help="先 npm install adapter（claude/codex；装到 --acp-prefix，默认 ~/.arena-runs/acp；DSH 无需），失败继续用 cli",
         )
         p.add_argument("--acp-command", default="", help="ACP adapter 可执行文件（写进 ARENA_ACP_<ENGINE>）")
         p.add_argument(
@@ -1612,7 +1676,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "ok": ok,
             "checks": [c.to_payload() for c in checks],
-            "transport": "acp" if acp.available else "cli",
+            "transport": "acp" if (acp.available or spec.cli in ACP_ONLY_CLIS) else "cli",
             "transport_note": acp.summary,
         }
         if args.json:

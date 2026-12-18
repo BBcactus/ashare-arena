@@ -356,11 +356,28 @@ def test_acp_section_documents_transport_switch() -> None:
 
 
 def test_engines_without_adapter_go_straight_to_cli() -> None:
-    for engine in ("qwen", "dsh", "opencode"):
+    for engine in ("qwen", "opencode"):
         text = render_install_md(BASE, engine)  # type: ignore[arg-type]
         assert "### 4.1 传输：直接走 cli" in text
         assert "没有 ACP adapter" in text
         assert "npm i -g @agentclientprotocol" not in text
+
+
+def test_dsh_install_doc_uses_official_acp_without_cli_fallback() -> None:
+    """DSH 不允许回退 dsh -p：文档必须写清官方 ACP、无需 npm、缺 dsh 阻断。"""
+    text = render_install_md(BASE, "dsh")
+
+    assert "### 4.1 传输：官方 ACP（`dsh --profile acp`，随 DSH 自带，无聊天 CLI 降级）" in text
+    assert "dsh --profile acp" in text
+    assert "ARENA_ACP_DSH" in text
+    assert "没有聊天 CLI 降级" in text
+    assert "不会再改跑 `dsh -p`" in text
+    assert "不再显示「降级 cli」" in text
+    assert "npm i -g @" not in text and "npm install --prefix" not in text
+    assert "--cli dsh" in text
+    assert "0.3.0-rc.4" in text
+    # 其它引擎（qwen/opencode）仍保持直接走 cli 的旧文档
+    assert "没有 ACP adapter" in render_install_md(BASE, "qwen")  # type: ignore[arg-type]
 
 
 # -- 路由 -------------------------------------------------------------------------
