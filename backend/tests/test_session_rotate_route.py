@@ -11,6 +11,7 @@
 - 默认线 run / 无头 / 未知或他人 run / 非法 room_id → 回默认线；
 - 成功走统一 `{fact,gap,evidence,as_of}` envelope，不存在的记录是 `applied:false` 而不是 500。
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -23,7 +24,16 @@ import pytest
 from fastapi import FastAPI
 
 from app.agent.api import routes
-from app.agent.application.acp_sessions import decode_session
+from app.agent.application.acp_sessions import (
+    decode_rotate_intent,
+    decode_session,
+    rotate_intent_key,
+)
+from app.agent.listener.acp.session_reuse import (
+    SessionRecord,
+    encode_record,
+    workdir_key,
+)
 from app.identity.api.deps import require_agent
 from app.identity.domain.models import AgentEngine
 from app.shared.events.domain.models import RunRecord
@@ -43,9 +53,7 @@ def _identity(agent_id=AGENT_ID):
     )
 
 
-def _run(
-    *, session_id: str = "wake:10", agent_id=AGENT_ID, room_id: int | None = 12
-) -> RunRecord:
+def _run(*, session_id: str = "wake:10", agent_id=AGENT_ID, room_id: int | None = 12) -> RunRecord:
     return RunRecord(
         id=10,
         agent_id=agent_id,
@@ -252,3 +260,60 @@ async def test_room_run_respects_acp_reuse_disabled(monkeypatch) -> None:
     fact = response.json()["data"]["fact"]
     assert fact["applied"] is False
     assert "复用已关闭" in fact["reason"]
+
+
+def _near_cap_record(session_id: str, length: int) -> str:
+    kwargs = {
+        "session_id": session_id,
+        "workdir": workdir_key("/tmp/agent-7"),
+        "ended_at": 1_800_000_000.0,
+        "stop_reason": "end_turn",
+        "turns": 4,
+        "rebuild_key": "rk:turn-1",
+    }
+    raw = encode_record(SessionRecord(**kwargs))  # type: ignore[arg-type]
+    delta = length - len(raw)
+    assert delta >= 0
+    out = encode_record(
+        SessionRecord(**{**kwargs, "rebuild_key": "rk:turn-1" + "x" * delta})  # type: ignore[arg-type]
+    )
+    assert len(out) == length
+    return out
+
+
+@pytest.mark.asyncio
+async def test_room_rotate_near_200_char_record_applies_without_touching_record(
+    monkeypatch,
+) -> None:
+    """item 534：房间线 198 字符记录经真实路由也能登记轮换，记录原样、默认线不动。"""
+    conversations = FakeConversations()
+    room_raw = _near_cap_record("sess-room", 198)
+    dm_raw = _near_cap_record("sess-dm", 197)
+    conversations.sessions[ROOM_KEY] = room_raw
+    conversations.sessions[DEFAULT_KEY] = dm_raw
+
+    response, audits = await _post(
+        monkeypatch,
+        conversations,
+        {"wake:10": _run(room_id=12)},
+        headers={"X-Arena-Session": "wake:10"},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0
+    fact = body["data"]["fact"]
+    assert fact["applied"] is True and fact["line"] == "room:12"
+    assert fact["session_id"] == "sess-room"
+    assert fact["rotate_reason"] == "话题换了"
+    assert conversations.sessions[ROOM_KEY] == room_raw
+    assert conversations.sessions[DEFAULT_KEY] == dm_raw
+    assert (AGENT_ID, rotate_intent_key("claude")) not in conversations.sessions
+    intent = decode_rotate_intent(
+        conversations.sessions[(AGENT_ID, rotate_intent_key("claude", "room:12"))]
+    )
+    assert intent is not None
+    assert intent["rotate_reason"] == "话题换了"
+    assert intent["rotate_request_id"] == "req-1"
+    assert audits and audits[0].action == "chat.session_rotate"
+    assert audits[0].result == "success"

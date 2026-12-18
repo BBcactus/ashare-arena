@@ -770,8 +770,18 @@ ACP 用独立键 `acp:<cli>`，值是一段紧凑 JSON（服务端 `/cli-session
 
 ```json
 {"s": "<adapter session id>", "d": "<workdir sha1>", "t": 1795541491.039,
- "r": "end_turn", "n": 3, "u": 18432, "c": 198765432, "ra": 0, "rr": ""}
+ "r": "end_turn", "n": 3, "u": 18432, "c": 198765432}
 ```
+
+**轮换意图另起短键（item 534）**：请求轮换不再往这条 ≤200 字符的记录里硬塞
+`ra`/`rr`/`rq`（记录临近上限时放不下会登记失败）。当前会话线另存一条独立短键
+`rt:<cli>` / `rt:<cli>:room:<id>`，值是紧凑 JSON
+`{"ra": <epoch 秒>, "rr": "<原因≤24>", "rq": "<请求号≤16>"}`；消费后只留
+`{"rq": "<请求号>"}` 作幂等记忆。记录放得下时服务端仍会兼容镜像一份
+`ra`/`rr`/`rq` 给仍读旧字段的 listener，放不下时绝不截断记录或改动 `s`；
+新 listener 通过 prompt 快照 `rotate_protocol=2`（`session_decision.rotate_requested_at`
+/ `rotate_request_id`）拿请求并消费，读取独立键为准。旧 listener（协议 1）对记录
+能放下的请求照常生效，对记录临近上限的新请求等升级后再执行——意图留在 `rt:` 不丢。
 
 **群聊线另起键（item 426 / 断点 9）**：payload 带 `room_id` 的轮次走独立的会话线，
 键由 `session_reuse.line_key(room_id)` 给出（`room:<id>`），三条键都带线：
@@ -779,6 +789,7 @@ ACP 用独立键 `acp:<cli>`，值是一段紧凑 JSON（服务端 `/cli-session
 | 用途 | 默认线（DM / 交易 / 竞争 / 后台） | 群聊线（room 12） |
 |---|---|---|
 | ACP 记录 | `acp:claude` | `acp:claude:room:12` |
+| 轮换意图短键 | `rt:claude` | `rt:claude:room:12` |
 | CLI 裸会话号 | `claude` | `claude:room:12` |
 | CLI 重建键 | `rk:claude` | `rk:claude:room:12` |
 
@@ -786,7 +797,7 @@ ACP 用独立键 `acp:<cli>`，值是一段紧凑 JSON（服务端 `/cli-session
 所以上表左列与改造前逐字节相同。历史归档沿用服务端 `SetCliSession` 的 `acp:` 前缀规则，
 room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影响。
 会话按线分、**记忆不按线分**（workdir / notes / memory 文件仍跟 agent 走）：session 只是执行队列。
-`/new`、`/resume`、历史列表只操作默认线，room 线记录不会被它们清掉或列出；
+`/new`、`/resume`、历史列表只操作默认线（连同默认线轮换意图），room 线记录与意图不会被它们清掉或列出；
 墙钟并发（room 轮不等 DM 轮跑完）仍是 `docs/design/agent-concurrency.md` 阶段 2，
 本片只消除「room 与 DM 互相重建对方会话」。
 
@@ -799,8 +810,8 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
 | `n` | 已跑轮数 | 命中时继承上一轮的值 +1，新开会话从 1 重新数 |
 | `u` | 最近一次 usage 的上下文用量 | 取本轮 `TokenUsage.total`（ACP `usage_update` 的 `totalTokens` 与平台 usage payload 的 `total_tokens` 是同一个量），换成新会话就跟着归零、不从旧会话继承 |
 | `c` | **累计吞吐（含缓存输入）** | 每轮 `TokenUsage.total` 逐轮相加：`input + cache_read + cache_write + output`（`listener/usage.py` 的线格式口径；codex 的 `input` 已扣掉缓存子集，不会重复计）。轮换判据按这个比阈值（默认 200M），不按上下文占用——缓存命中让长会话的成本很低，30~100M 都还算小对话，200M 只是保险丝 |
-| `ra` | `rotate_requested_at`（epoch 秒，0＝未请求） | agent 通过 MCP `session_rotate` 打的「下一个轮次边界换新会话」标记，由 `POST /api/v1/agent/session/rotate` 写入；只在轮次边界生效，**不打断进行中的轮次** |
-| `rr` | `rotate_reason`（最多 24 字符） | agent 自己写的轮换理由，连同 `ra` 一起留在记录里 |
+| `ra` | `rotate_requested_at`（epoch 秒，0＝未请求） | 旧协议兼容镜像（item 534 起权威待处理状态在独立 `rt:` 短键）：agent 通过 MCP `session_rotate` 打的「下一个轮次边界换新会话」标记，只在轮次边界生效，**不打断进行中的轮次** |
+| `rr` | `rotate_reason`（最多 24 字符） | agent 自己写的轮换理由；随独立意图键保存，记录放得下才有兼容镜像 |
 
 老记录没有 `n` / `u` / `c` / `ra` / `rr` 时按 0 / 空读，升级不用迁移；字段写了但类型不对
 （bool、负数、非整数、原因不是字符串）按脏数据处理＝不复用并清掉。
@@ -835,17 +846,21 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
 消息标 `[已撤回]`。取不到就只带结构字段，不阻断轮次；**不等待异步摘要**。
 
 **服务端只登记标记**：`RequestSessionRotate`（`agent/application/acp_sessions.py`）把
-`ra`/`rr`/`rq` 写进**当前会话线**的记录（`X-Arena-Session` 解析，非法/不属于本 agent 回默认线），
-不做任何会话操作；非 ACP 传输 / 最近一次提示词实际走 CLI / 复用已关 / 没有记录时返回
-`applied=false` + 原因（对 agent 不是错误，别重试）。`request_id` 是幂等键：重复投递同一次
-请求返回 `duplicate=true`，不会下一轮再切一次；listener 成功换会话后调
-`POST /api/v1/agent/session/rotate/consume`（CAS，`request_id + requested_at`）清掉待处理标记，
-**重启不会重播**；期间来了更新请求则 `consumed=false` 并保留新请求。
+轮换意图 CAS 写到**当前会话线**的独立短键 `rt:<cli>` / `rt:<cli>:<line>`
+（`X-Arena-Session` 解析，非法/不属于本 agent 回默认线），记录放得下时再兼容镜像
+`ra`/`rr`/`rq`；不做任何会话操作，也不因记录临近 200 字符上限拒绝登记。非 ACP 传输 /
+最近一次提示词实际走 CLI / 复用已关 / 没有记录时返回 `applied=false` + 原因（对 agent
+不是错误，别重试）。`request_id` 是幂等键：重复投递同一次请求返回 `duplicate=true`，不会
+下一轮再切一次；listener 成功换会话后调 `POST /api/v1/agent/session/rotate/consume`
+（CAS，`request_id + requested_at`）清掉意图里的待处理 `ra/rr`、保留 `rq` 作已应用记忆，
+**重启不会重播**；消费回执丢失时新 listener 在新记录写 `rq`、服务端下次快照识别已应用并
+惰性退役意图，不再重复轮换；期间来了更新请求则 `consumed=false` 并保留新请求。
 
 **可观测**：
 - `GET /api/v1/agent/chat/acp-reuse` 的 `current` 给当前会话快照（`session_id` / `turns` /
-  `context_tokens` / `total_tokens` / `rotate_requested` / `rotate_reason` / `ended_at` /
-  `stop_reason`），`null`＝当前没有可复用会话。
+  `context_tokens` / `total_tokens` / `rotate_requested` / `rotate_requested_at` /
+  `rotate_reason` / `ended_at` / `stop_reason`），轮换字段按 `rt:` 独立意图键与记录镜像
+  合成后的有效状态，`null`＝当前没有可复用会话。
 - `GET /api/v1/agent/session-policy` 给有效策略、`supported` 与最近一次换会话原因
   （`session_last_switch`，不含私聊正文）；listener 每次真正换会话后
   `POST /api/v1/agent/session/switch` 上报短原因、模式、实际传输和会话号前缀。
@@ -894,8 +909,8 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
 
 | 指令 | 行为 |
 |---|---|
-| `/new` | 当前 ACP 记录（`turns>=1`）先归档进 `acp:<cli>:history`，再清 `acp:<cli>` 与 CLI 裸键 `<cli>`；**不落消息、不投事件、不唤醒**，只回一条命令结果（前端 toast）。下一轮 `session/new` |
-| `/resume` | 无参：按「时间 / 轮数 / 累计吞吐 / 首条摘要」列最近 10 条（摘要取自该会话 `batch_id` 的首条用户消息，没有就只给时间与轮数）；带序号或会话 id 前缀：把那条记录**原样**写回 `acp:<cli>`，下一轮复用闸与 `session/load` 完全沿用 13.8.1，本片不重复判断 |
+| `/new` | 当前 ACP 记录（`turns>=1`）先归档进 `acp:<cli>:history`，再清 `acp:<cli>`、默认线轮换意图 `rt:<cli>` 与 CLI 裸键 `<cli>`；**不落消息、不投事件、不唤醒**，只回一条命令结果（前端 toast）。下一轮 `session/new` |
+| `/resume` | 无参：按「时间 / 轮数 / 累计吞吐 / 首条摘要」列最近 10 条（摘要取自该会话 `batch_id` 的首条用户消息，没有就只给时间与轮数）；带序号或会话 id 前缀：把那条记录剥掉待处理轮换标记后写回 `acp:<cli>`，并清默认线待处理轮换意图（保留 `rq` 记忆），下一轮复用闸与 `session/load` 完全沿用 13.8.1，本片不重复判断 |
 
 **历史存哪**：同一个 `cli_sessions` JSONB 的 `acp:<cli>:history` 键，值是
 `[{"raw": "<原记录字符串>", "b": "<batch_id>"}]`（最新在前，上限 10，同 session_id 去重、

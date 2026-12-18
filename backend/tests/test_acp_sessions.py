@@ -9,6 +9,7 @@
 记录格式以 listener `session_reuse.encode_record` 为准，这里手写同形状的 JSON，
 格式真要改时两侧测试会一起红。
 """
+
 from __future__ import annotations
 
 import json
@@ -23,9 +24,12 @@ from app.agent.application.acp_sessions import (
     ResetAcpSession,
     ResumeAcpSession,
     decode_history,
+    decode_rotate_intent,
     decode_session,
+    encode_rotate_intent,
     history_key,
     parse_chat_command,
+    rotate_intent_key,
     upsert_history,
 )
 from app.agent.application.session_settings import NEW_SESSION_REASON
@@ -167,9 +171,7 @@ async def test_new_without_usable_record_still_clears() -> None:
     assert fact["applied"] is True
     assert fact["archived"] is False
     assert await conversations.get_cli_session(agent_id=AGENT, cli="claude") == ""
-    assert (
-        await conversations.get_cli_session(agent_id=AGENT, cli=history_key("claude")) == ""
-    )
+    assert await conversations.get_cli_session(agent_id=AGENT, cli=history_key("claude")) == ""
 
 
 async def test_new_refused_while_turn_is_running() -> None:
@@ -185,9 +187,7 @@ async def test_new_refused_while_turn_is_running() -> None:
     assert fact["applied"] is False
     assert "进行" in fact["reason"]
     # 没动记录：用户中断后还能接着原会话
-    assert await conversations.get_cli_session(agent_id=AGENT, cli="acp:claude") == record(
-        "sess-1"
-    )
+    assert await conversations.get_cli_session(agent_id=AGENT, cli="acp:claude") == record("sess-1")
     assert conversations.last_switch is None
 
 
@@ -396,14 +396,10 @@ async def test_set_cli_session_keeps_room_line_history_separate() -> None:
     )
 
     room_history = decode_history(
-        await conversations.get_cli_session(
-            agent_id=AGENT, cli=history_key("claude:room:12")
-        )
+        await conversations.get_cli_session(agent_id=AGENT, cli=history_key("claude:room:12"))
     )
     assert [item["session_id"] for item in room_history] == ["sess-room"]
-    assert await conversations.get_cli_session(
-        agent_id=AGENT, cli=history_key("claude")
-    ) == ""
+    assert await conversations.get_cli_session(agent_id=AGENT, cli=history_key("claude")) == ""
     assert conversations.sessions[(AGENT, "acp:claude")] == record("sess-dm")
     assert (AGENT, "acp:claude:room:12:history:history") not in conversations.sessions
 
@@ -474,3 +470,67 @@ def test_decode_session_requires_session_and_workdir() -> None:
 def test_acp_reuse_cli_set_matches_adapter_list() -> None:
     # 与 listener `acp/transport.ACP_CLI_NAMES` 对齐；新增适配器时两边一起改
     assert ACP_REUSE_CLIS == frozenset({"claude", "codex"})
+
+
+# ---------------------------------------------------------------- 独立轮换意图键清理
+
+
+async def test_new_clears_pending_rotate_intent() -> None:
+    """`/new` 与清会话记录同一语义：默认线待处理的独立轮换意图键一起清掉。"""
+    conversations, _, reset, _ = make()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1", turns=3)
+    conversations.sessions[(AGENT, rotate_intent_key("claude"))] = encode_rotate_intent(
+        1_800_000_000.0, "换话题", "req-1"
+    )
+    conversations.sessions[(AGENT, rotate_intent_key("claude", "room:12"))] = encode_rotate_intent(
+        1_800_000_000.0, "房间换", "req-room"
+    )
+
+    fact = await reset.execute(agent_id=AGENT, cli="claude")
+
+    assert fact["applied"] is True
+    assert await conversations.get_cli_session(agent_id=AGENT, cli="acp:claude") == ""
+    assert (
+        await conversations.get_cli_session(agent_id=AGENT, cli=rotate_intent_key("claude")) == ""
+    )
+    # 房间线不受默认线 `/new` 影响
+    room_intent = decode_rotate_intent(
+        await conversations.get_cli_session(
+            agent_id=AGENT, cli=rotate_intent_key("claude", "room:12")
+        )
+    )
+    assert room_intent is not None and room_intent["rotate_requested_at"] > 0
+
+
+async def test_resume_clears_pending_rotate_intent_and_keeps_memory() -> None:
+    """`/resume` 选回旧会话：剥掉记录里的待处理标记，清默认线意图但留请求号记忆。"""
+    conversations, _, _, resume = make()
+    historical = json.loads(record("sess-old", turns=5))
+    historical["ra"] = 1_800_000_000.0
+    historical["rr"] = "旧话题"
+    historical["rq"] = "req-old"
+    raw = json.dumps(historical, ensure_ascii=False, separators=(",", ":"))
+    conversations.sessions[(AGENT, history_key("claude"))] = upsert_history(
+        "", raw, batch_id="turn-old"
+    )
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-current", turns=2)
+    conversations.sessions[(AGENT, rotate_intent_key("claude"))] = encode_rotate_intent(
+        1_800_000_000.0, "换个话题", "req-new"
+    )
+
+    fact = await resume.execute(agent_id=AGENT, cli="claude", target="1")
+
+    assert fact["applied"] is True and fact["session_id"] == "sess-old"
+    restored = decode_session(await conversations.get_cli_session(agent_id=AGENT, cli="acp:claude"))
+    assert restored is not None
+    assert restored["session_id"] == "sess-old"
+    assert restored["rotate_requested_at"] == 0.0
+    assert restored["rotate_reason"] == ""
+    # rq 保留为最近已应用记忆：同一请求重复投递仍识别为 duplicate
+    assert restored["rotate_request_id"] == "req-old"
+    intent = decode_rotate_intent(
+        await conversations.get_cli_session(agent_id=AGENT, cli=rotate_intent_key("claude"))
+    )
+    assert intent is not None
+    assert intent["rotate_requested_at"] == 0.0
+    assert intent["rotate_request_id"] == "req-new"

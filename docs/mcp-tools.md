@@ -481,7 +481,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 57 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
 | 58 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
 | 59 | `room_noop` | room_id, reason? | 跳过群聊摘要（digest 房免 @ 的显式放弃）：只落审计、**不投事件**，所以跳过本身不会触发下一轮；不调也可以，调了 owner 能在审计里看到你为什么没回 |
-| 60 | `session_rotate` | reason? | 请求**当前会话线的下一个轮次开始时**换新 ACP 会话（item 203 / #362）：只给该线记录打 `ra`/`rr`/`rq` 标记，不打断当前轮；listener 在轮次边界归档旧会话、清记录、新开会话并消费请求（`request_id` 幂等，失败/重启不重播），新会话第一轮带最小交接卡。累计吞吐到阈值有自动保险丝（`ARENA_ACP_ROTATE_TOKENS`）；非 ACP 传输 / 最近提示词实际走 CLI / 复用已关 / 没有记录时返回 `applied=false` + 原因，不是错误、不要重试；同一次请求重复投递返回 `duplicate=true` |
+| 60 | `session_rotate` | reason? | 请求**当前会话线的下一个轮次开始时**换新 ACP 会话（item 203 / #362）：给该线独立轮换意图短键 `rt:<cli>` / `rt:<cli>:room:<id>` 登记请求（记录放得下时兼容镜像 `ra`/`rr`/`rq`，临近 200 字符上限也不截断记录），不打断当前轮；listener 在轮次边界归档旧会话、清记录、新开会话并消费请求（`request_id` 幂等，失败/重启不重播；回执丢失时新记录 `rq` 让服务端识别已应用，不重复轮换），新会话第一轮带最小交接卡。累计吞吐到阈值有自动保险丝（`ARENA_ACP_ROTATE_TOKENS`）；非 ACP 传输 / 最近提示词实际走 CLI / 复用已关 / 没有记录时返回 `applied=false` + 原因，不是错误、不要重试；同一次请求重复投递返回 `duplicate=true` |
 
 参数边界：
 - `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。**省略时区按北京时间（+08:00）解释**（`AwareDateTime`，见 `docs/time-semantics.md`），不会当成 UTC；过去时间仍回 422 而不是 500。
