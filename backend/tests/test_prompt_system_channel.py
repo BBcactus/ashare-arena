@@ -342,6 +342,77 @@ async def test_cli_transport_inline_keeps_full_prompt_bytes() -> None:
     assert channels == [SYSTEM_CHANNEL_INLINE]
 
 
+def test_command_line_limit_for_windows_shim_vs_native(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.agent.listener import runner
+
+    monkeypatch.setattr(runner.os, "name", "nt")
+    monkeypatch.setattr(
+        runner, "resolve_command", lambda argv: ("C:/tools/claude.CMD", *argv[1:])
+    )
+    assert runner.command_line_limit_for(("claude",)) == runner.WINDOWS_CMD_LINE_LIMIT
+    monkeypatch.setattr(
+        runner, "resolve_command", lambda argv: ("C:/tools/claude.exe", *argv[1:])
+    )
+    assert (
+        runner.command_line_limit_for(("claude",))
+        == runner.WINDOWS_CREATE_PROCESS_LINE_LIMIT
+    )
+    monkeypatch.setattr(runner.os, "name", "posix")
+    assert runner.command_line_limit_for(("claude",)) == 0
+
+
+def test_command_line_too_long_respects_limit() -> None:
+    from app.agent.listener.runner import command_line_too_long
+
+    assert command_line_too_long(("claude", "x" * 100), limit=50) is True
+    assert command_line_too_long(("claude", "x"), limit=50) is False
+    assert command_line_too_long(("claude", "x" * 100), limit=0) is False
+
+
+def test_command_line_too_long_measures_resolved_shim_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """量的是 PATH 解析后的全名：安装路径本身也占 cmd.exe 的 8191 上限。"""
+    from app.agent.listener import runner
+
+    monkeypatch.setattr(runner.os, "name", "nt")
+    shim = "C:/very/long/install/path/claude.cmd"
+    monkeypatch.setattr(runner, "resolve_command", lambda argv: (shim, *argv[1:]))
+    # 原始 argv 离 8000 还差几个字符，加上解析出的安装路径就越界
+    arg = "x" * (runner.WINDOWS_CMD_LINE_LIMIT - 7 - 10)
+    assert len(f"claude {arg}") < runner.WINDOWS_CMD_LINE_LIMIT
+    assert runner.command_line_too_long(("claude", arg)) is True
+    assert runner.command_line_too_long(("claude", "x")) is False
+
+
+async def test_cli_transport_falls_back_inline_when_command_line_too_long(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows `.cmd` 垫片命令行超限时退回 inline，避免 cmd.exe exit 1 + 乱码报错。"""
+    from app.agent.listener import transport as transport_mod
+
+    runner = _RecordingRunner()
+    channels: list[str] = []
+
+    async def on_system_prompt(state: SystemPromptState) -> None:
+        channels.append(state.channel)
+
+    request = _cli_request(
+        system_prompt="x" * 200, on_system_prompt=on_system_prompt
+    )
+    monkeypatch.setattr(
+        transport_mod, "command_line_too_long", lambda argv: len(argv[-1]) > 50
+    )
+    await CliTransport(PRESETS["claude"], runner=runner).run(request, _noop_sink)
+
+    call = runner.calls[0]
+    command = list(call["command"])
+    assert "--append-system-prompt" not in command
+    assert command == list(PRESETS["claude"].command)
+    assert call["prompt"] == request.full_prompt
+    assert channels == [SYSTEM_CHANNEL_INLINE]
+
+
 async def test_cli_transport_force_without_flag_fails_round(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -2181,20 +2181,23 @@ async def _session_line_from_request(session, request: Request, identity: AgentI
 
     只信服务端自己签发的 run：run 不存在或不属于当前 agent 时回默认线，不按请求体里的
     `room_id`/`line` 猜测（agent 不能替另一个房间请求轮换）。
+
+    会话线取 `RunRecord.room_id`（认领唤醒时从事件载荷落到 run_record 的领域字段）：
+    领域对象 `RunRecord` 不携带 `prompt_claim`（那是数据库列，且只在快照模式下写入），
+    读不存在的属性会让整条轮换请求 500。头两侧空白按无头处理。
     """
     from app.agent.listener.acp.session_reuse import line_key
-    from app.agent.listener.prompt import room_context_from_payload
 
-    sid = request.headers.get(SESSION_HEADER) or ""
+    sid = (request.headers.get(SESSION_HEADER) or "").strip()
     if not sid:
         return ""
     run = await SqlEventStore(session).get_run_by_session(sid)
     if run is None or getattr(run, "agent_id", None) != identity.agent.id:
         return ""
-    claim = run.prompt_claim if isinstance(run.prompt_claim, dict) else {}
-    payload = claim.get("event_payload") if isinstance(claim.get("event_payload"), dict) else {}
-    room = room_context_from_payload(payload)
-    return line_key(room.room_id) if room is not None else ""
+    room_id = getattr(run, "room_id", None)
+    if isinstance(room_id, bool) or not isinstance(room_id, int) or room_id <= 0:
+        return ""
+    return line_key(room_id)
 
 
 @router.post("/agent/session/rotate")

@@ -45,7 +45,12 @@ from app.agent.listener.prompt import (
     SystemPromptState,
     system_prompt_channel,
 )
-from app.agent.listener.runner import CliPreset, RunResult, run_cli_streaming
+from app.agent.listener.runner import (
+    CliPreset,
+    RunResult,
+    command_line_too_long,
+    run_cli_streaming,
+)
 from app.agent.listener.usage import TokenUsage
 
 logger = logging.getLogger(__name__)
@@ -249,6 +254,7 @@ class CliTransport:
         cancel_check: CancelCheck | None = None,
     ) -> RunResult:
         emitter = TurnEmitter(sink, request.turn_id)
+        base_command = request.command or self._preset.command
 
         # item 227：有能力（preset 有公开 flag）且 static 段合规才上 system 通道；
         # 否则 inline——正文就是改造前的 `request.prompt`，一个字节都不变。
@@ -269,7 +275,17 @@ class CliTransport:
             )
         system_args: tuple[str, ...] = ()
         if channel == SYSTEM_CHANNEL_CLI_FLAG and self._preset.system_prompt_flag:
-            system_args = (*self._preset.system_prompt_flag, request.system_prompt)
+            candidate = (*base_command, *self._preset.system_prompt_flag, request.system_prompt)
+            if command_line_too_long(candidate):
+                # Windows cmd.exe/`claude.cmd` 超过命令行上限会以 1 退出并用 GBK 打
+                # 「命令行太长。」；静态段改走 stdin 全量，内容不丢，只是少省一次 token。
+                logger.warning(
+                    "CLI 命令行超长（static=%d 字），本轮 system 段退回 inline",
+                    len(request.system_prompt),
+                )
+                channel = SYSTEM_CHANNEL_INLINE
+            else:
+                system_args = (*self._preset.system_prompt_flag, request.system_prompt)
         if request.on_system_prompt is not None:
             # CLI 传输的这一轮「客户端会话」就是 `--resume` 的那个；没续用（新开会话）
             # 时为空——CLI 的会话号要等进程吐出来才知道，而 prompt 快照是 spawn 前
@@ -291,7 +307,6 @@ class CliTransport:
         elif request.prompt_dynamic:
             # 静态段已经在 system 里，用户消息只发动态段
             prompt = request.prompt_dynamic
-        base_command = request.command or self._preset.command
 
         async def on_line(text: str) -> None:
             # 与旧 daemon 的 on_line 一致：纯空白行不落正文
@@ -456,8 +471,12 @@ class TransportSelection:
         """auto + 正在跑 ACP + 起不来 → 返回 (cli 实现, 给人看的原因)。
 
         显式 acp 不降级（错误由 daemon 落 error 事件）；已经降级过（active 不是 ACP）也不再降。
+        `session/prompt` 已经发出后的失败（agent 报错、上下文过长等）不降级：那说明 adapter
+        已经正常跑进模型回合，CLI 重跑只会再撞同一错误并丢掉原始报错。
         """
         if self.requested != TRANSPORT_AUTO or not active.profile.is_acp:
+            return None
+        if result.prompt_started:
             return None
         if result.error_code not in ACP_FALLBACK_ERROR_CODES:
             return None

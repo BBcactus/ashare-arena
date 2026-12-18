@@ -525,7 +525,7 @@ export function useAcpSessions(agentId: AgentId | null, enabled = true) {
   return useQuery({
     queryKey: ["agent", "acp-sessions", agentId],
     queryFn: () =>
-      apiGet<AcpSessionListResult>("/chat/acp-sessions", undefined, { agentId }),
+      apiGet<ToolResult<AcpSessionListResult>>("/chat/acp-sessions", undefined, { agentId }),
     enabled: agentId != null && enabled,
     staleTime: 5_000,
   });
@@ -591,7 +591,7 @@ export function useSetSessionPolicy(agentId: AgentId) {
 export function useRunChatCommand(agentId: AgentId | null) {
   return useMutation({
     mutationFn: (text: string) =>
-      apiPost<ChatCommandResult>("/chat/commands", { text }, { agentId }),
+      apiPost<ToolResult<ChatCommandResult>>("/chat/commands", { text }, { agentId }),
   });
 }
 

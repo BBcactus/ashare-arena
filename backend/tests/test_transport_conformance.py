@@ -406,3 +406,26 @@ def test_auth_does_not_fall_back_to_cli() -> None:
             exit_code=1, stdout="", stderr="", duration_s=0, error_code=code
         )
         assert auto.fallback_after_failure(auto.transport, result) is not None
+
+
+def test_prompt_phase_failure_does_not_fall_back_to_cli() -> None:
+    """`session/prompt` 已经发出后的错误（如 Prompt is too long）不再是 adapter 起不来。
+
+    握手成功、模型回合已开始，再降级 cli 只会用同一份 prompt 重跑一遍，还会把
+    「上下文过长」误报成「adapter 协议不兼容」；这类错误必须保留在 ACP 结果里。
+    """
+    auto = select_transport(
+        "claude",
+        PRESETS["claude"],
+        configured="auto",
+        detect=_detect(available=True),
+    )
+    too_long = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="session/prompt 失败：Prompt is too long",
+        duration_s=0.1,
+        error_code="protocol",
+        prompt_started=True,
+    )
+    assert auto.fallback_after_failure(auto.transport, too_long) is None

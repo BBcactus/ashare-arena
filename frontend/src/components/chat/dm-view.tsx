@@ -9,6 +9,7 @@ import { ChatRecallSheet } from "@/components/chat/chat-recall-sheet";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { INITIAL_PAGE_SIZE } from "@/lib/chat-history";
 import { InputBar } from "@/components/chat/input-bar";
+import { readChatCommandResult } from "@/lib/chat-commands";
 import { ErrorState } from "@/components/market/data-state";
 import {
   useAgentChat,
@@ -91,18 +92,19 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
   const sendCommand = (text: string) => {
     setCommandError(null);
     runCommand.mutate(text, {
-      onSuccess: (result) => {
+      onSuccess: (envelope) => {
+        const outcome = readChatCommandResult(envelope);
         // 不带参数的 `/resume` 先给列表，选中后由这里再发一次带 id 的指令
-        if (result.list) {
+        if (outcome.kind === "list") {
           setSessionPickerOpen(true);
           return;
         }
-        if (result.applied) {
+        if (outcome.kind === "applied") {
           setSessionPickerOpen(false);
-          toast.success(result.message || "已切换会话");
+          toast.success(outcome.result.message || "已切换会话");
           return;
         }
-        showCommandError(result.reason || "这条指令现在用不了", text);
+        showCommandError(outcome.message, text);
       },
       onError: (error) => showCommandError((error as Error).message, text),
     });

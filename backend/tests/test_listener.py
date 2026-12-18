@@ -1355,6 +1355,50 @@ async def test_run_session_auto_falls_back_to_cli_when_adapter_crashes(
     assert client.batches[-1][1]["payload"]["text"] == "PONG"
 
 
+async def test_run_session_does_not_degrade_after_acp_prompt_started(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`session/prompt` 返回 Prompt is too long：不是 adapter 起不来，别再降级 cli 重跑。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {"available": True, "path": "/fake/adapter", "reason": "", "source": "PATH"},
+    )
+    calls: list[str] = []
+
+    async def fake_acp(**kwargs):
+        calls.append("acp")
+        return RunResult(
+            exit_code=1,
+            stdout="",
+            stderr="session/prompt 失败：Prompt is too long",
+            duration_s=0.1,
+            error_code="protocol",
+            prompt_started=True,
+        )
+
+    async def boom_cli(*args, **kwargs):
+        raise AssertionError("prompt 已开始后的失败不该降级 cli")
+
+    monkeypatch.setattr(daemon_mod, "run_acp_streaming", fake_acp)
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", boom_cli)
+    listener, client = _auto_listener(tmp_path)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:a3b", "run_id": 63, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-auto"}}
+    )
+
+    assert outcome is not None
+    assert calls == ["acp"]
+    messages = [e[1]["payload"].get("message", "") for e in client.batches]
+    assert not any("已降级 cli" in m for m in messages)
+    errors = [e["payload"] for _, e in client.batches if e["kind"] == "error"]
+    assert errors and "Prompt is too long" in errors[-1]["message"]
+
+
 async def test_run_session_cli_never_probes_adapter(tmp_path: Path, monkeypatch) -> None:
     """显式 cli 绝不探测/尝试 ACP：探测函数直接炸也该照常跑。"""
     from app.agent.listener import daemon as daemon_mod

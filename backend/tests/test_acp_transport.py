@@ -757,6 +757,54 @@ async def test_run_acp_streaming_protocol_error_when_session_new_fails(tmp_path:
     assert "not logged in" in result.stderr
 
 
+async def test_run_acp_streaming_prompt_too_long_is_not_a_startup_failure(
+    tmp_path: Path,
+) -> None:
+    """`session/prompt` 的 agent 错误（Prompt is too long）不能当成 adapter 起不来降级 cli。"""
+    from app.agent.listener.runner import PRESETS
+    from app.agent.listener.transport import select_transport
+
+    script = tmp_path / "prompt_too_long.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    method = msg.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'sessionId': 'sess-long'}}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'error': {'code': -32603, 'message': 'Prompt is too long'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+    )
+
+    assert result.ok is False
+    assert result.exit_code == 1
+    assert result.prompt_started is True
+    assert result.error_code == "protocol"
+    assert "Prompt is too long" in result.stderr
+    selection = select_transport(
+        "claude",
+        PRESETS["claude"],
+        configured="auto",
+        detect=lambda *args, **kwargs: {
+            "available": True,
+            "path": str(script),
+            "reason": "",
+            "source": "PATH",
+        },
+    )
+    assert selection.fallback_after_failure(selection.transport, result) is None
+
+
 async def _append(bucket: list, value) -> None:
     bucket.append(value)
 
