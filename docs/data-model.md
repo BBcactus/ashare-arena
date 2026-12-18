@@ -1252,6 +1252,10 @@ token_cache_read      bigint
 token_cache_write     bigint
 token_billed          bigint      -- = token_used，预算求和只读这一列
 token_live            bigint      -- 心跳上报的进行中累计（进度展示，不参与预算；item 111/S3）
+context_used          bigint NULL -- 迁移 20261303_run_context_usage：ACP usage_update 上报的上下文已用量（缺项=NULL，不填 0）
+context_size          bigint NULL -- 上下文窗口大小（与 context_used 成对；缺=NULL，Admin 显示「未提供」）
+context_source        text NULL   -- 测量来源（目前 acp_usage_update；未上报=NULL）
+context_updated_at    timestamptz NULL -- 上下文用量的服务端记入时间
 usage_source          text        -- claude-result / claude-stream / codex-turn / cutoff:* / unmeasured / legacy
 room_id               bigint NULL -- 群聊唤醒所属房间（私聊与平台事件为 null）
 quiet_backlog         jsonb NULL  -- 本轮认领附带的静默期未读普通事件账：{event_ids, claimed_at, settled_at, marked_count}；成功收尾补 settled_at，失败/超时清空
@@ -1962,7 +1966,7 @@ start_seq       bigint      -- 区间左开：start_seq 是上一条已摘要 se
 end_seq         bigint      -- 区间右闭
 dedupe_key      text        -- session_digest:{agent_id}:{line}:{start_seq}:{end_seq}
 path            text        -- memory/session/**.md
-content         text        -- 摘要正文（≤2KB，与 agent_memory_file 同内容）
+content         text        -- 摘要正文（按 fact-priority-v2 token 预算生成，默认 768 tokens；与 agent_memory_file 同内容）
 status          text default 'active'  -- active | superseded | outdated
 generator       text default 'structural'  -- 当前只有无模型的结构摘要
 created_at      timestamptz default now()

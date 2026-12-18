@@ -91,7 +91,7 @@ def _capabilities(
     """
     status = "unknown"
     reason = "agent 未绑定执行端，无法判断"
-    if cli and cli in ("claude", "codex"):
+    if cli and cli in ("claude", "codex", "dsh"):
         status = "supported"
         reason = ""
     elif cli:
@@ -131,7 +131,7 @@ class GetSessionPolicy:
 
     async def execute(self, *, agent_id: UUID, cli: str | None = None) -> dict[str, Any]:
         settings = await self.conversations.get_session_settings(agent_id=agent_id)
-        supported = bool(cli) and cli in ("claude", "codex")
+        supported = bool(cli) and cli in ("claude", "codex", "dsh")
         return {
             "policy": normalize_policy(settings.get("policy")),
             "effective": _effective(
@@ -146,16 +146,14 @@ class GetSessionPolicy:
                 else (
                     "agent 未绑定执行端，会话策略暂不生效"
                     if not cli
-                    else f"当前执行端 {cli} 不支持跨轮续用/恢复（仅 claude / codex 支持）"
+                    else f"当前执行端 {cli} 不支持跨轮续用/恢复（仅 claude / codex / dsh 支持）"
                 )
             ),
             "last_switch": settings.get("last_switch"),
             "capabilities": _capabilities(
                 settings, cli=cli, reuse_enabled=bool(settings.get("reuse_enabled", True))
             ),
-            "modes": [
-                {"value": mode, "label": MODE_LABELS[mode]} for mode in SESSION_MODES
-            ],
+            "modes": [{"value": mode, "label": MODE_LABELS[mode]} for mode in SESSION_MODES],
         }
 
 

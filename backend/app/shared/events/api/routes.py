@@ -6,11 +6,13 @@
 
 两者都走同一套 `FOR UPDATE SKIP LOCKED` 认领，`dedupe_key` + `wake_queue` 唯一键保证不重复唤醒。
 """
+
 from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -180,23 +182,45 @@ class WakeDoneBody(BaseModel):
     token_cache_read: int | None = Field(None, ge=0)
     token_cache_write: int | None = Field(None, ge=0)
     usage_source: str = Field("", max_length=64, description="claude-result / codex-turn / …")
+    #: ACP adapter 实报的上下文窗口快照（used/size）；都不传 = 未提供，不写 0。
+    context_used: int | None = Field(None, ge=0)
+    context_size: int | None = Field(None, gt=0)
+    context_source: str = Field("", max_length=64)
+    #: listener 侧观察到快照的 Unix 秒（UTC）；转成带时区时间落库。
+    context_updated_at: float | None = Field(None, ge=0)
 
     def to_usage(self) -> TokenUsage:
         """归一成 domain 的 `TokenUsage`；一个计数都没给就是未计量。"""
+        has_context = self.context_used is not None and self.context_size is not None
+        context_updated_at = (
+            datetime.fromtimestamp(self.context_updated_at, tz=UTC)
+            if has_context and self.context_updated_at is not None
+            else None
+        )
         if (
             self.token_input is None
             and self.token_output is None
             and self.token_cache_read is None
             and self.token_cache_write is None
         ):
-            return TokenUsage.unmeasured(self.usage_source or "unmeasured")
-        return TokenUsage(
-            input=self.token_input or 0,
-            output=self.token_output or 0,
-            cache_read=self.token_cache_read or 0,
-            cache_write=self.token_cache_write or 0,
-            measured=True,
-            source=self.usage_source or "listener",
+            base = TokenUsage.unmeasured(self.usage_source or "unmeasured")
+        else:
+            base = TokenUsage(
+                input=self.token_input or 0,
+                output=self.token_output or 0,
+                cache_read=self.token_cache_read or 0,
+                cache_write=self.token_cache_write or 0,
+                measured=True,
+                source=self.usage_source or "listener",
+            )
+        if not has_context:
+            return base
+        return replace(
+            base,
+            context_used=self.context_used,
+            context_size=self.context_size,
+            context_source=self.context_source or "acp_usage_update",
+            context_updated_at=context_updated_at,
         )
 
 
@@ -810,13 +834,21 @@ async def claim_wakes(
                 # 静默期累计的资讯在这一刻整批投出：日志里能看到 agent、条数与到期时刻（item 323）。
                 logger.info(
                     "资讯批次投递 wake=%s agent=%s count=%d due=%s",
-                    wake.id, wake.agent_id, len(members), wake.run_after,
+                    wake.id,
+                    wake.agent_id,
+                    len(members),
+                    wake.run_after,
                 )
             if wake.item_receipts:
                 payload = {
                     "receipt_run_id": run.id,
                     "events": [
-                        {"event_id": m.id, "type": m.type, "as_of": jsonable(m.as_of), "data": m.payload}
+                        {
+                            "event_id": m.id,
+                            "type": m.type,
+                            "as_of": jsonable(m.as_of),
+                            "data": m.payload,
+                        }
                         for m in members or []
                     ],
                 }
@@ -954,10 +986,14 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             # 过期 = 回执指的 run 不是当前这条，或者它已经收过尾、唤醒已回队列
             # （超时代关/失败重投）。后者仍是迟到回执：当前轮要么还没开始，要么是
             # 新的一轮，都不能拿这条回执去关它。
-            expired = current is None or current.id != receipt_run_id or (
-                wake is not None
-                and wake.status != "done"
-                and current.state != RunState.RUNNING.value
+            expired = (
+                current is None
+                or current.id != receipt_run_id
+                or (
+                    wake is not None
+                    and wake.status != "done"
+                    and current.state != RunState.RUNNING.value
+                )
             )
             if expired:
                 # 幂等拒绝：不落任何状态。跨 agent 的会话上面已经 403 掉，这里是
@@ -985,19 +1021,29 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             if body.run_id is None:
                 raise InvalidArgument("批次回执须带 Prompt 中的运行编号 run_id")
             missing, outcome, public_summary = await record_results(
-                session, wake, body.run_id, [r.model_dump() for r in body.event_results or []],
+                session,
+                wake,
+                body.run_id,
+                [r.model_dump() for r in body.event_results or []],
             )
             if missing:
                 if body.finish_attempt:
                     # 优先用 listener 报上来的原始原因（如 CLI 崩溃的 stderr 尾巴），
                     # 让人一眼看出这轮为什么没交回执；listener 没给才用兜底文案。
                     await FailWake(store).execute(
-                        wake_id=wake.id, run_id=body.run_id,
+                        wake_id=wake.id,
+                        run_id=body.run_id,
                         reason=body.summary[:200] or "缺少逐事件回执",
-                        usage=body.to_usage(), unmeasured_charge=settings.budget_unmeasured_run_tokens,
+                        usage=body.to_usage(),
+                        unmeasured_charge=settings.budget_unmeasured_run_tokens,
                     )
-                return api_ok({"run_closed": False, "pending_event_ids": missing,
-                               "attempt_finished": body.finish_attempt})
+                return api_ok(
+                    {
+                        "run_closed": False,
+                        "pending_event_ids": missing,
+                        "attempt_finished": body.finish_attempt,
+                    }
+                )
         elif body.event_results is not None or body.run_id is not None:
             raise InvalidArgument("本轮未使用逐事件回执")
         if outcome is None:

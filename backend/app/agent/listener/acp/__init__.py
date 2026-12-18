@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from app.agent.listener.acp.detect import (
+    ACP_ADAPTER_ARGS,
     ACP_CLI_NAMES,
     ACP_ENV_VARS,
     ACP_HOME_DIR,
@@ -17,8 +18,10 @@ from app.agent.listener.acp.detect import (
     TRANSPORT_AUTO,
     TRANSPORT_CLI,
     TRANSPORT_ENV,
+    TRANSPORT_NATIVE,
     TRANSPORTS,
     AcpAdapterNotFound,
+    adapter_argv,
     detect_adapter,
     resolve_adapter_command,
     resolve_transport,
@@ -38,6 +41,7 @@ from app.agent.listener.acp.transport import (
     map_stop_reason,
     permission_outcome,
     redact_secrets,
+    resolve_permission_request,
     run_acp_streaming,
     token_usage_of,
     tool_allowed,
@@ -46,6 +50,7 @@ from app.agent.listener.acp.transport import (
 )
 
 __all__ = [
+    "ACP_ADAPTER_ARGS",
     "ACP_CLI_NAMES",
     "ACP_ENV_VARS",
     "ACP_HOME_DIR",
@@ -57,12 +62,14 @@ __all__ = [
     "TRANSPORT_AUTO",
     "TRANSPORT_CLI",
     "TRANSPORT_ENV",
+    "TRANSPORT_NATIVE",
     "AcpAdapterExited",
     "AcpAdapterNotFound",
     "AcpEvent",
     "AcpMapper",
     "AcpProtocolError",
     "AcpReuseTimeout",
+    "adapter_argv",
     "arena_mcp_servers",
     "classify_error",
     "detect_adapter",
@@ -71,6 +78,7 @@ __all__ = [
     "permission_outcome",
     "redact_secrets",
     "resolve_adapter_command",
+    "resolve_permission_request",
     "resolve_transport",
     "run_acp_streaming",
     "token_usage_of",

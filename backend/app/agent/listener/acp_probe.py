@@ -66,6 +66,12 @@ ADAPTERS: dict[str, AcpAdapter] = {
         package="@agentclientprotocol/codex-acp@2.11.0",
         env_var="ARENA_ACP_CODEX",
     ),
+    "dsh": AcpAdapter(
+        engine="dsh",
+        executable="dsh",
+        package="@deepseek-ai/dsh-acp@0.3.0-rc.3",
+        env_var="ARENA_ACP_DSH",
+    ),
 }
 
 #: 本机约定安装目录（`npm i -g` 不想动全局时用 `npm i --prefix` 装到这里）

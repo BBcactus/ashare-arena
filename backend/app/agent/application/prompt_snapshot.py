@@ -691,6 +691,8 @@ async def issue_prompt(
         ),
         "local_tools_allowed": ctx.local_tools_allowed,
         "allow_web": ctx.allow_web,
+        "permission_mode": ctx.permission_mode,
+        "permission_mode_source": ctx.permission_mode_source,
         "session_policy": session_policy or {},
         "owner_user_id": str(agent.owner_user_id) if agent.owner_user_id else "",
         "session_decision": decision_payload,

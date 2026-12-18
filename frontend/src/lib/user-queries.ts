@@ -33,6 +33,7 @@ import {
   issueMyKey,
   issuePairingCode,
   revokeMyKey,
+  setAgentPermissionMode,
   setAgentWebAccess,
   setMyAgentStatus,
   unbindMyAgent,
@@ -392,6 +393,26 @@ export function useSetAgentWebAccess() {
       agentId: AgentId;
       allowWeb: boolean;
     }) => setAgentWebAccess(agentId, allowWeb),
+    onSuccess: (_data, { agentId }) => {
+      void qc.invalidateQueries({ queryKey: ["user", "agents"] });
+      void qc.invalidateQueries({
+        queryKey: ["user", "agent", agentId],
+        exact: true,
+      });
+    },
+  });
+}
+
+export function useSetAgentPermissionMode() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      agentId,
+      mode,
+    }: {
+      agentId: AgentId;
+      mode: string | null;
+    }) => setAgentPermissionMode(agentId, mode),
     onSuccess: (_data, { agentId }) => {
       void qc.invalidateQueries({ queryKey: ["user", "agents"] });
       void qc.invalidateQueries({

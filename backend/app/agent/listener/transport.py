@@ -34,6 +34,8 @@ from app.agent.listener.acp import (
     TRANSPORT_ACP,
     TRANSPORT_AUTO,
     TRANSPORT_CLI,
+    TRANSPORT_NATIVE,
+    adapter_argv,
     detect_adapter,
     resolve_transport,
     run_acp_streaming,
@@ -133,11 +135,18 @@ class TransportProfile:
 
     @property
     def is_acp(self) -> bool:
-        return self.name == TRANSPORT_ACP
+        # native 也是 ACP 语义（常驻 adapter、native session id、工具/usage 事件同形），
+        # daemon 的平台分支按 is_acp 走；区别只在选择阶段 fail-closed 与报告名称。
+        return self.name in (TRANSPORT_ACP, TRANSPORT_NATIVE)
+
+    @property
+    def is_native(self) -> bool:
+        return self.name == TRANSPORT_NATIVE
 
 
 CLI_PROFILE = TransportProfile(name=TRANSPORT_CLI, text_kind="delta", native_ids=False)
 ACP_PROFILE = TransportProfile(name=TRANSPORT_ACP, text_kind="text", native_ids=True)
+NATIVE_PROFILE = TransportProfile(name=TRANSPORT_NATIVE, text_kind="text", native_ids=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +189,14 @@ class TurnRequest:
     local_tools_allowed: bool = True
     #: 出网总闸（服务端 `/agent/me` 的 `allow_web`）：默认关闭，与本地工具闸正交。
     allow_web: bool = False
+    #: 仅允许 ACP 会话实报的 `model` / `reasoning_effort`（严格白名单验证，不猜值）。
+    config_values: Mapping[str, str | bool] | None = None
+    #: 逐 agent 的 ACP 权限档位请求值（provider 原生 mode id）；空=按 cli 兜底默认 full。
+    #: 由 adapter 广告的 availableModes 校验后 `session/set_mode`，不是 prompt 文本。
+    permission_mode: str | None = None
+    #: True = 默认 full 请求（full 未广告时可如实降级 partial）；False = owner 显式选择
+    #: （未广告即 fail-closed）。
+    permission_mode_default: bool = False
 
     def prompt_for_acp(self) -> str:
         """ACP 永远发全量 prompt（复用失败时由它自己退回），CLI 由 daemon 选择增量/全量。"""
@@ -345,20 +362,35 @@ class CliTransport:
 
 
 class AcpTransport:
-    """ACP 常驻 adapter 的边界实现（``acp.transport.run_acp_streaming``）。"""
+    """ACP adapter 的边界实现（``acp.transport.run_acp_streaming`` / native runtime）。
 
-    profile: ClassVar[TransportProfile] = ACP_PROFILE
+    ``profile=ACP_PROFILE`` 是既有 legacy acp 路径（auto 探测到时也走它）；
+    ``profile=NATIVE_PROFILE`` 是显式 gated 的 native 路径，选择阶段 fail-closed，
+    不会因 adapter 缺失/认证/协议错误改走 CLI。native 默认用常驻会话 runtime。
+    """
+
+    profile: TransportProfile = ACP_PROFILE
 
     def __init__(
         self,
         *,
         cli: str,
-        command: str,
+        command: str | Sequence[str],
         runner: Callable[..., Awaitable[RunResult]] | None = None,
+        profile: TransportProfile | None = None,
     ) -> None:
         self._cli = cli
         self._command = command
-        self._runner = runner or run_acp_streaming
+        if profile is not None:
+            self.profile = profile
+        if runner is not None:
+            self._runner = runner
+        elif self.profile is NATIVE_PROFILE:
+            from app.agent.listener.acp.native_runtime import run_native_acp_streaming
+
+            self._runner = run_native_acp_streaming
+        else:
+            self._runner = run_acp_streaming
 
     async def run(
         self,
@@ -422,6 +454,9 @@ class AcpTransport:
             local_tools_allowed=request.local_tools_allowed,
             allow_web=request.allow_web,
             soft_timeout=request.soft_timeout,
+            config_values=request.config_values,
+            permission_mode=request.permission_mode,
+            permission_mode_default=request.permission_mode_default,
         )
 
 
@@ -520,21 +555,32 @@ def select_transport(
     except ValueError as exc:
         error = str(exc)
 
-    if not error and requested != TRANSPORT_CLI and cli in ACP_CLI_NAMES:
+    # DSH 的官方 ACP 路径是显式 gated 开关：默认 auto 保持现有 `dsh -p` 行为，
+    # 不能因为本机装了 `dsh` 就在合并后自动把 owner 环境切到 ACP；要 acp/native 才启用。
+    gated_auto = requested == TRANSPORT_AUTO and cli == "dsh"
+    if not error and requested != TRANSPORT_CLI and not gated_auto and cli in ACP_CLI_NAMES:
         detection = detect_fn(cli, configured=acp_command)
         if detection["available"]:
+            executable = str(detection["path"])
+            argv = adapter_argv(cli, executable)
+            # AcpTransport.run 需要 command；单个可执行文件仍传 str 兼容既有 runner 桩。
+            command: str | tuple[str, ...] = argv[0] if len(argv) == 1 else argv
+            profile = NATIVE_PROFILE if requested == TRANSPORT_NATIVE else ACP_PROFILE
             active = AcpTransport(
                 cli=cli,
-                command=str(detection["path"]),
+                command=command,
                 runner=acp_runner,
+                profile=profile,
             )
-            detected_command = str(detection["path"])
+            detected_command = " ".join(argv)
             logger.info(
-                "transport=acp adapter=%s source=%s",
+                "transport=%s adapter=%s source=%s",
+                profile.name,
                 detected_command,
                 detection.get("source", ""),
             )
-        elif requested == TRANSPORT_ACP:
+        elif requested in (TRANSPORT_ACP, TRANSPORT_NATIVE):
+            # acp / native 都是显式模式：缺失/配置错 fail-closed，不静默改走 CLI。
             error = str(detection["reason"])
         else:
             fallback_reason = f"ACP 不可用：{detection['reason']}，已降级 cli"

@@ -678,7 +678,22 @@ export interface AdminAgentRow {
   created_at: string | null;
 }
 
+export interface AdminAgentPermissionMode {
+  supported: boolean;
+  provider: string;
+  options: { value: string; label: string; description: string; risk: string }[];
+  default_mode?: string | null;
+  status?: "supported" | "partial" | "unsupported" | "default" | "configured";
+  reason: string;
+  value: string | null;
+  configured: boolean;
+  source?: "agent" | "default" | "unsupported";
+  enforced_by: string;
+  enforcement?: string;
+}
+
 export interface AdminAgentDetail extends AdminAgentRow {
+  permission_mode?: AdminAgentPermissionMode;
   memory_namespace: string;
   mandate: AdminAgentMandate;
   wake_policy: {
@@ -720,6 +735,11 @@ export interface AdminAgentRun {
   token_billed: number;
   /** 口径来源标记：claude-result / codex-turn / cutoff:* / unmeasured。 */
   usage_source: string;
+  /** ACP 实报的上下文窗口快照；null = 未提供（显示「未提供」，绝不补 0）。 */
+  context_used?: number | null;
+  context_size?: number | null;
+  context_source?: string | null;
+  context_updated_at?: string | null;
   /** 群聊唤醒所属房间；私聊与平台事件为 null。 */
   room_id: number | null;
   /** 静默期未读普通事件补看账：附带的事件 id 与结算时刻（成功收尾才标记已读）。 */

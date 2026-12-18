@@ -170,3 +170,88 @@ def test_recall_block_empty_is_explicit() -> None:
 def test_secret_redaction() -> None:
     assert "sk-abcdefgh12345" not in redact_secrets("key=sk-abcdefgh12345")
     assert "[已脱敏]" in redact_secrets("token: abcdefghijklmnop")
+
+
+def test_fact_priority_keeps_safety_and_open_items_when_budget_tight() -> None:
+    """预算紧张时优先保留安全规则/未决/下一步，显式标记被压缩内容，不从末尾盲删。"""
+    from datetime import UTC, datetime
+
+    from app.agent.domain.session_digest import build_structural_digest, estimate_tokens
+
+    base = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
+    rows = [
+        DigestMessage(1, "user", "安全规则：永远不要越过 mandate 下单，禁止全仓梭哈", base),
+        DigestMessage(2, "user", "未决：明天要不要减仓？还没定，等我确认", base),
+        DigestMessage(3, "user", "下一步：盘前记得检查止损", base),
+        DigestMessage(4, "user", "偏好：我偏好低回撤", base),
+    ]
+    for i in range(5, 40):
+        rows.append(DigestMessage(i, "user", f"闲聊 {i} " + "很长的内容" * 20, base))
+    budget = 600
+    digest = build_structural_digest(
+        rows,
+        line="main",
+        visibility="shared",
+        start_seq=1,
+        end_seq=39,
+        generated_at=base,
+        budget_tokens=budget,
+    )
+    assert estimate_tokens(digest) <= budget
+    assert "安全规则" in digest
+    assert "未决" in digest
+    assert "下一步" in digest
+    # 被压缩/未纳入的范围必须明示，而不是悄悄消失
+    assert "压缩" in digest or "截断" in digest
+    assert "已省略" in digest or "未纳入" in digest
+
+
+def test_digest_budget_scales_with_provider_context_and_handles_unicode() -> None:
+    from app.agent.domain.session_digest import (
+        DEFAULT_DIGEST_TOKENS,
+        MAX_DIGEST_TOKENS,
+        MIN_DIGEST_TOKENS,
+        digest_token_budget,
+        estimate_tokens,
+    )
+
+    assert digest_token_budget(None) == DEFAULT_DIGEST_TOKENS
+    assert digest_token_budget(131072) == min(MAX_DIGEST_TOKENS, 1310)
+    assert digest_token_budget(1000) == MIN_DIGEST_TOKENS
+    # Unicode 按 UTF-8 字节估算，中文 3 字节≈1 token，而不是 len(str) 字符数
+    assert estimate_tokens("你好") >= 2
+    assert estimate_tokens("hello") < estimate_tokens("你好世界")
+
+
+def test_measured_default_budget_keeps_all_priority_fact_classes() -> None:
+    """实测依据（scripts.benchmark_digest_budget）：骨架 299 token；512 只留 3/5 类事实，
+    768 留全 5/5 类并显式标未纳入噪音；因此默认用 768 而非盲目放大 2KB。"""
+    from app.agent.domain.session_digest import (
+        DEFAULT_DIGEST_TOKENS,
+        build_structural_digest,
+        digest_token_budget,
+        estimate_tokens,
+    )
+
+    assert digest_token_budget(None) == DEFAULT_DIGEST_TOKENS == 768
+    at = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
+    rows = [
+        DigestMessage(1, "user", "安全规则：永远不要越过 mandate 下单，禁止全仓梭哈", at),
+        DigestMessage(2, "user", "未决：明天要不要减仓？还没定，等我确认", at),
+        DigestMessage(3, "agent", "决定：跌破 10 日线减仓一半，不追高", at),
+        DigestMessage(4, "user", "下一步：盘前记得检查止损", at),
+        DigestMessage(5, "user", "偏好：以后默认低回撤优先", at),
+    ]
+    rows += [DigestMessage(i, "user", "闲聊 " + "很长的内容" * 20, at) for i in range(6, 60)]
+    text = build_structural_digest(
+        rows,
+        line="main",
+        visibility="shared",
+        start_seq=1,
+        end_seq=59,
+        generated_at=at,
+    )
+    assert estimate_tokens(text) <= DEFAULT_DIGEST_TOKENS
+    for fact in ("安全规则", "未决", "决定：跌破", "下一步", "以后默认"):
+        assert fact in text
+    assert "未纳入" in text

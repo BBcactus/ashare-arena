@@ -197,6 +197,16 @@ code_anchor: []
 | F7 in-flight TOCTOU | 登记，未修 | 并发探针 32/200 命中、最大滞后 881ms：撮合/竞价/触发在「读 agent 状态」与「落成交/子单」之间仍有短窗口。彻底修需把 agent 状态并进账户 advisory 或交易事务快照，跨域成本大于本片收益。 |
 | 验证期间发现的测试时钟炸弹 | 登记，未修（PR 外） | `tests/test_channel_link_code.py` 的 `NOW = now_utc()` 在模块导入时求值，`_code()` 默认 `expires_at = NOW + 5min`，而 `PairByLinkCode` 用真实 `now_utc()`；全量套件跑到该文件晚于导入 5 分钟时 6 条用例拿 `link_code_invalid`（基线 `origin/develop` 同样可复现，单跑 22 passed）。修法：`_code()` 默认过期改为调用时的 `now_utc() + timedelta(minutes=5)`。 |
 
+## 三·九、Native ACP / 权限档位 / 摘要预算已知缺口（2026-12-18 登记）
+
+| 项 | 现状与边界 | 待办 / 触发条件 |
+|---|---|---|
+| 真实官方 adapter 认证与延迟基准 | 仅隔离假 adapter 与 DSH 握手实测；`dsh --profile acp` 真实 prompt 被上游 `Insufficient Balance` 拒绝（未读私有凭据、未换 key）。Claude `claude-agent-acp` / Codex `codex-acp` 真实凭据与端到端延迟未实测 | 由 owner 在隔离/授权环境用受控配置完成认证后，复跑 handshake/prompt、上下文用量与旧路径 p50/p95 对比；未实测前不宣称 native 更低延迟 |
+| 真实 provider 行为回归 | `WORK_PRINCIPLES` 仅有静态/契约测试；未做真实 LLM 行为评测 | 有受控凭据后跑「主动准备/跟进、少阻断式提问、不越交易硬闸」对照评测 |
+| `awu` 独立 DSH 测试 Agent | 未创建（需 owner 授权新建；不绑定账户、autoexec=false、不下单） | owner 授权后创建并跑官方 `dsh --profile acp` 握手/resume/permission/usage/Admin 端到端 |
+| DSH 权限档位 | 官方 adapter 不广告 mode；仅 `request_permission` 明确 allow 才选最宽项，标 `partial`，没有 full | 若 DSH 官方 adapter 后续新增广告 mode，再按真实 option id 接入并验证生效 |
+| `auto` 对 DSH 仍为 CLI | 合并不自动切 owner 环境；native/acp 需显式 transport | 上述真实证据通过后再决定默认切换 |
+
 ## 四、尚未梳理（❌ 文档缺口）
 
 （暂无 —— A~M 已全部梳理完成）

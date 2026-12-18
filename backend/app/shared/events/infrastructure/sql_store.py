@@ -199,6 +199,10 @@ def _run(row: RunRecordRow) -> RunRecord:
         token_billed=int(row.token_billed or 0),
         token_live=int(row.token_live or 0),
         usage_source=row.usage_source or "",
+        context_used=row.context_used,
+        context_size=row.context_size,
+        context_source=row.context_source,
+        context_updated_at=row.context_updated_at,
         room_id=row.room_id,
         trigger_event_id=row.trigger_event_id,
     )
@@ -726,17 +730,10 @@ class SqlEventStore:
         rows = (await self.session.execute(stmt)).scalars()
         return [_event(r) for r in rows]
 
-    async def list_events_by_trace(
-        self, trace_id: str, limit: int = 100
-    ) -> list[EventRecord]:
+    async def list_events_by_trace(self, trace_id: str, limit: int = 100) -> list[EventRecord]:
         if not trace_id:
             return []
-        stmt = (
-            select(Event)
-            .where(Event.trace_id == trace_id)
-            .order_by(Event.id.asc())
-            .limit(limit)
-        )
+        stmt = select(Event).where(Event.trace_id == trace_id).order_by(Event.id.asc()).limit(limit)
         rows = (await self.session.execute(stmt)).scalars()
         return [_event(r) for r in rows]
 
@@ -906,13 +903,25 @@ class SqlEventStore:
         due_match = WakeQueue.run_after <= due if merge_pending else WakeQueue.run_after == due
         wake_id = await self.session.scalar(
             select(WakeQueue.id)
-            .join(NewsBatchEvent, and_(
-                NewsBatchEvent.wake_id == WakeQueue.id, NewsBatchEvent.event_id == WakeQueue.event_id,
-            ))
+            .join(
+                NewsBatchEvent,
+                and_(
+                    NewsBatchEvent.wake_id == WakeQueue.id,
+                    NewsBatchEvent.event_id == WakeQueue.event_id,
+                ),
+            )
             .join(Event, Event.id == WakeQueue.event_id)
-            .where(Event.type == "market.news_flash", WakeQueue.agent_id == agent_id, due_match,
-                   WakeQueue.status == "queued", WakeQueue.claimed_at.is_(None), WakeQueue.attempts == 0)
-            .order_by(WakeQueue.run_after, WakeQueue.id).limit(1).with_for_update(of=WakeQueue)
+            .where(
+                Event.type == "market.news_flash",
+                WakeQueue.agent_id == agent_id,
+                due_match,
+                WakeQueue.status == "queued",
+                WakeQueue.claimed_at.is_(None),
+                WakeQueue.attempts == 0,
+            )
+            .order_by(WakeQueue.run_after, WakeQueue.id)
+            .limit(1)
+            .with_for_update(of=WakeQueue)
         )
         if wake_id is None:
             return 0
@@ -1301,41 +1310,69 @@ class SqlEventStore:
         }
 
     async def event_receipts_for(self, agent_id: UUID, events: Sequence[int]) -> dict[int, dict]:
-        rows = await self.session.execute(select(NewsBatchEvent.event_id, NewsBatchEvent.outcome,
-            NewsBatchEvent.summary).where(NewsBatchEvent.agent_id == agent_id, NewsBatchEvent.event_id.in_(events)))
-        return {eid: {"outcome": outcome, "summary": summary} for eid, outcome, summary in rows if outcome}
+        rows = await self.session.execute(
+            select(NewsBatchEvent.event_id, NewsBatchEvent.outcome, NewsBatchEvent.summary).where(
+                NewsBatchEvent.agent_id == agent_id, NewsBatchEvent.event_id.in_(events)
+            )
+        )
+        return {
+            eid: {"outcome": outcome, "summary": summary}
+            for eid, outcome, summary in rows
+            if outcome
+        }
 
     async def completed_news_ids(self, session_id: str, agent_id: UUID) -> list[int]:
         prefix, _, value = session_id.partition(":")
         if prefix != "wake" or not value.isascii() or not value.isdecimal():
             return []
         ids = await self.session.scalars(
-            select(NewsBatchEvent.event_id).join(WakeQueue, WakeQueue.id == NewsBatchEvent.wake_id)
-            .where(NewsBatchEvent.wake_id == int(value), NewsBatchEvent.agent_id == agent_id,
-                   WakeQueue.status == "done", NewsBatchEvent.outcome.is_distinct_from("expired"))
+            select(NewsBatchEvent.event_id)
+            .join(WakeQueue, WakeQueue.id == NewsBatchEvent.wake_id)
+            .where(
+                NewsBatchEvent.wake_id == int(value),
+                NewsBatchEvent.agent_id == agent_id,
+                WakeQueue.status == "done",
+                NewsBatchEvent.outcome.is_distinct_from("expired"),
+            )
             .order_by(NewsBatchEvent.event_id)
         )
         return list(ids)
 
     async def record_subscription_skips(self, event_id: int, reasons: Mapping[UUID, str]) -> None:
         await self.session.execute(
-            pg_insert(SubscriptionSkip).values([
-                {"agent_id": agent_id, "event_id": event_id, "reason": reason}
-                for agent_id, reason in reasons.items()
-            ]).on_conflict_do_nothing()
+            pg_insert(SubscriptionSkip)
+            .values(
+                [
+                    {"agent_id": agent_id, "event_id": event_id, "reason": reason}
+                    for agent_id, reason in reasons.items()
+                ]
+            )
+            .on_conflict_do_nothing()
         )
 
     async def has_recent_wake(self, agent_id: UUID, event_type: str, since: datetime) -> bool:
         await self.session.execute(
             select(WakePolicy.agent_id).where(WakePolicy.agent_id == agent_id).with_for_update()
         )
-        stmt = select(WakeQueue.id).join(Event, Event.id == WakeQueue.event_id).where(
-            WakeQueue.agent_id == agent_id, WakeQueue.created_at > since, Event.type == event_type
-        ).limit(1)
+        stmt = (
+            select(WakeQueue.id)
+            .join(Event, Event.id == WakeQueue.event_id)
+            .where(
+                WakeQueue.agent_id == agent_id,
+                WakeQueue.created_at > since,
+                Event.type == event_type,
+            )
+            .limit(1)
+        )
         return (await self.session.scalar(stmt)) is not None
 
     async def subscription_history(
-        self, agent_id: UUID, event_type: str, *, before_id: int | None, limit: int,
+        self,
+        agent_id: UUID,
+        event_type: str,
+        *,
+        before_id: int | None,
+        limit: int,
         delivery: str = "all",
     ) -> list[tuple[EventRecord, WakeItem | None, str | None, int, datetime | None]]:
         # 只读实际的匹配凭据。旧唤醒、人工重放也可回查；重放后的队列状态优先于跳过记录。
@@ -1347,18 +1384,30 @@ class SqlEventStore:
                 SubscriptionSkip.digest_delivered_at,
                 NewsBatchEvent.wake_id,
             )
-            .outerjoin(NewsBatchEvent, and_(
-                NewsBatchEvent.event_id == Event.id, NewsBatchEvent.agent_id == agent_id,
-            ))
-            .outerjoin(WakeQueue, and_(
-                WakeQueue.agent_id == agent_id,
-                or_(WakeQueue.id == NewsBatchEvent.wake_id, WakeQueue.event_id == Event.id),
-            ))
-            .outerjoin(SubscriptionSkip, and_(
-                SubscriptionSkip.event_id == Event.id, SubscriptionSkip.agent_id == agent_id
-            ))
-            .where(Event.type == event_type, or_(WakeQueue.id.is_not(None), SubscriptionSkip.reason.is_not(None)))
-            .order_by(Event.id.desc()).limit(limit)
+            .outerjoin(
+                NewsBatchEvent,
+                and_(
+                    NewsBatchEvent.event_id == Event.id,
+                    NewsBatchEvent.agent_id == agent_id,
+                ),
+            )
+            .outerjoin(
+                WakeQueue,
+                and_(
+                    WakeQueue.agent_id == agent_id,
+                    or_(WakeQueue.id == NewsBatchEvent.wake_id, WakeQueue.event_id == Event.id),
+                ),
+            )
+            .outerjoin(
+                SubscriptionSkip,
+                and_(SubscriptionSkip.event_id == Event.id, SubscriptionSkip.agent_id == agent_id),
+            )
+            .where(
+                Event.type == event_type,
+                or_(WakeQueue.id.is_not(None), SubscriptionSkip.reason.is_not(None)),
+            )
+            .order_by(Event.id.desc())
+            .limit(limit)
         )
         if before_id is not None:
             stmt = stmt.where(Event.id < before_id)
@@ -1629,13 +1678,21 @@ class SqlEventStore:
         if not event_ids:
             return []
         stmt = (
-            select(WakeQueue, Event.id).select_from(Event)
+            select(WakeQueue, Event.id)
+            .select_from(Event)
             .outerjoin(NewsBatchEvent, NewsBatchEvent.event_id == Event.id)
-            .join(WakeQueue, or_(WakeQueue.event_id == Event.id, WakeQueue.id == NewsBatchEvent.wake_id))
-            .where(Event.id.in_(event_ids)).distinct()
+            .join(
+                WakeQueue,
+                or_(WakeQueue.event_id == Event.id, WakeQueue.id == NewsBatchEvent.wake_id),
+            )
+            .where(Event.id.in_(event_ids))
+            .distinct()
             .order_by(WakeQueue.priority.desc(), WakeQueue.id)
         )
-        return [replace(_wake(row), event_id=event_id) for row, event_id in await self.session.execute(stmt)]
+        return [
+            replace(_wake(row), event_id=event_id)
+            for row, event_id in await self.session.execute(stmt)
+        ]
 
     async def list_deliveries_for_event(
         self, event_id: int, *, kinds: Sequence[str] = ("agent",)
@@ -1802,6 +1859,10 @@ class SqlEventStore:
                 token_cache_write=usage.cache_write,
                 token_billed=charge,
                 usage_source=usage.source,
+                context_used=usage.context_used,
+                context_size=usage.context_size,
+                context_source=usage.context_source or None,
+                context_updated_at=usage.context_updated_at,
                 ended_at=ended_at or now_utc(),
             )
         )
@@ -1828,17 +1889,13 @@ class SqlEventStore:
 
         返回是否真的写入了一行（用于路由层回执与排查）。
         """
-        if not usage.measured:
+        has_context = usage.context_used is not None and usage.context_size is not None
+        if not usage.measured and not has_context:
             return False
-        result = await self.session.execute(
-            update(RunRecordRow)
-            .where(
-                RunRecordRow.id == run_id,
-                RunRecordRow.state != RunState.RUNNING.value,
-                RunRecordRow.token_measured.is_(False),
-            )
-            .values(
-                # 实测用量按实际值入账：`charge()` 对 measured 就是总量
+        values: dict[str, object] = {}
+        if usage.measured:
+            # 实测用量按实际值入账：`charge()` 对 measured 就是总量
+            values.update(
                 token_used=usage.total,
                 token_measured=True,
                 token_input=usage.input,
@@ -1848,7 +1905,22 @@ class SqlEventStore:
                 token_billed=usage.total,
                 usage_source=usage.source,
             )
-        )
+        if has_context:
+            values.update(
+                context_used=usage.context_used,
+                context_size=usage.context_size,
+                context_source=usage.context_source or None,
+                context_updated_at=usage.context_updated_at,
+            )
+        where = [
+            RunRecordRow.id == run_id,
+            RunRecordRow.state != RunState.RUNNING.value,
+        ]
+        if usage.measured:
+            where.append(RunRecordRow.token_measured.is_(False))
+        else:
+            where.append(RunRecordRow.context_used.is_(None))
+        result = await self.session.execute(update(RunRecordRow).where(*where).values(**values))
         return bool(result.rowcount)
 
     async def list_reapable_runs(

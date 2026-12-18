@@ -96,7 +96,7 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 | R2 | 按轮次列出 | 列表能按 agent / 时间 / origin / 变体过滤，显示 run、session、origin、access、字数、是否续用 |
 | R3 | 分段说明 | 详情能列出每段的标题、来源、字数、所在区间；全量与续用的段集合不同，一眼能分 |
 | R4 | 首次 vs 续用 | 有「新会话 / 续用」标记 + 复用判定原因（`reuse_verdict` 原文）+ 省下多少字 |
-| R5 | session 信息 | transport（cli/acp）、cli 名、listener 版本、session 前缀、是否轮换及轮换原因、是否被 agent 主动请求轮换 |
+| R5 | session 信息 | transport（cli/acp/native）、cli 名、listener 版本、session 前缀、是否轮换及轮换原因、是否被 agent 主动请求轮换 |
 | R6 | 两轮 diff | 任选两轮，按段给出增删改与字数差，并给出正文 unified diff |
 
 不做的（本轮明确排除）：模板编辑、prompt 下发、按 prompt 内容反查交易决策、把 prompt 当聊天记录渲染。
@@ -138,7 +138,7 @@ CREATE TABLE run_prompt (
     used              boolean     NOT NULL DEFAULT false,  -- 拼装时选中的那份
     fallback          boolean     NOT NULL DEFAULT false,  -- 事后被 transport 退回全量（P1.5 写回）
     rotated           boolean     NOT NULL DEFAULT false,  -- 本轮是否因轮换而新开会话（item 203）
-    transport         text        NOT NULL DEFAULT '',     -- cli | acp
+    transport         text        NOT NULL DEFAULT '',     -- cli | acp | native
     cli               text        NOT NULL DEFAULT '',
     listener_version  text        NOT NULL DEFAULT '',
     origin            text        NOT NULL DEFAULT '',
@@ -346,7 +346,7 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 | # | key | 标题 | source | 全量 | 续用 | 备注 |
 |---|---|---|---|---|---|---|
 | 1 | `platform` | `## 平台：A股模拟盘竞技场` | `static.prompt` | ✓ | — | 常量 `PLATFORM_SECTION`：虚拟资金、3 秒撮合、交易时段、受 mandate 约束、数据以工具为准 |
-| 2 | `who` | `## 你是谁` | `agent.me` | ✓ | — | 只有身份句 + 权限口径；brief / mandate / 授权不在这里。非交易角色走 `_who_non_trader` |
+| 2 | `who` | `## 你是谁` | `agent.me` | ✓ | — | 只有身份句 + 权限口径 + `WORK_PRINCIPLES`（goal-first / 独立调查可逆工作 / 证据与不确定性 / 少阻断式提问 / 硬闸不越权，2026-12-18 起 ≤4 条）；brief / mandate / 授权不在这里。非交易角色走 `_who_non_trader` |
 | 3 | `owner` | `## 你的 owner 与账户` | `agent.environment` | 有则 ✓ | — | **条件段**：没 owner 快照就整段消失；只给 display_name 与本金池，实时数字指向 `account_query` |
 | 4 | `competition` | `## 比赛` | `contest.snapshot` | 有则 ✓ | — | **条件段**：没 active 参赛整段消失；规则读 `contest.prompt_text`（版本化快照，标题降级嵌入）；>8 场截断给 `contest_list` 指针；账户映射异常记 gap |
 | 5 | `role` | `**角色设定**` | `agent.me` | 有则 ✓ | — | brief / 风格 / 持有周期 / 允许与禁止打法（mandate 已移到 `config`）；超出档位 `max_chars` 先截这一段 |
@@ -850,8 +850,11 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   `GET /api/v1/agent/environment/rebuild-key`（`contest_rows`，轻查询，不读 `prompt_text`）每轮调。
   后者仅返回 `competition_signature`，避免每轮把规则全文搬一遍。
 - **`rebuild_key`**：`rebuild_fingerprint(me, competition_signature, room_sig)` = 对
-  `{v, role, role_kind, trading_enabled, capabilities, mandate, local_tools_allowed, allow_web,
+  `{v, role, role_kind, trading_enabled, capabilities, mandate, local_tools_allowed, allow_web, permission_mode,
   owner_user_id, competition, room, sections, max_chars}` 做 `json.dumps(sort_keys)` 后 sha256 前 12 位。
+  `permission_mode` 是本轮生效档位（默认 full / 显式档位 / DSH 空）；改档位或 source 变即重建会话，
+  不当提示词执法内容（真实执行在 ACP adapter）。`PROMPT_BUILD_VERSION` 当前 13（2026-12-18 加
+  `WORK_PRINCIPLES`），段结构再变就 +1。
   `room` 是 `room_prompt_signature(payload)`：`(room_id, room_name, sorted(members))` 哈希，
   DM / 交易轮为空串；换房间 / 改名 / 成员进出 → 重建（2026-12-04，`PROMPT_BUILD_VERSION` 5→6）。
   **不含** brief / 打法文案 / 订阅 / 盯盘 / 净值名次——这些变只通知（S2a），不重建（owner 拍板：

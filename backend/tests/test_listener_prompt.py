@@ -331,3 +331,23 @@ def test_scene_memory_injected_ids_only_reports_rendered_items() -> None:
     assert scene_memory_injected_ids(long_items) == ["d-long-0"]
     assert scene_memory_injected_ids({"items": []}) == []
     assert scene_memory_injected_ids(None) == []
+
+
+def test_prompt_work_principles_are_compact_and_preserve_hard_gates():
+    """owner 2026-12-18：目标优先/独立完成可逆工作/证据收尾/少阻断提问/纠正落结构。"""
+    from app.agent.listener.prompt import WORK_PRINCIPLES
+
+    for phrase in (
+        "目标优先",
+        "可逆",
+        "证据",
+        "不确定就明说",
+        "阻断式提问",
+        "可执行测试",
+        "trading_disabled",
+        "mandate",
+    ):
+        assert phrase in WORK_PRINCIPLES
+    # 只加一段轻量原则（≤4 条），不靠堆长 prompt。
+    assert len([line for line in WORK_PRINCIPLES.splitlines() if line.strip()]) <= 4
+    assert len(WORK_PRINCIPLES) <= 420

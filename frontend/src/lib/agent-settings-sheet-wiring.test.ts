@@ -78,6 +78,7 @@ const queriesStub =
       "export const useAgentSubscription = () => globalThis.sheetTestBudgetQuery;",
       "export const useUpdateSubscriptionBudget = () => ({ mutate() {}, isPending: false, error: null });",
       "export const useSetAgentWebAccess = () => ({ mutate() {}, isPending: false, error: null });",
+      "export const useSetAgentPermissionMode = () => ({ mutate() {}, isPending: false, error: null });",
     ].join("\n"),
   );
 

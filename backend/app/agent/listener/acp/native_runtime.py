@@ -1,0 +1,1282 @@
+"""Native ACP 常驻运行时：每个 Agent 复用同一个 ACP adapter 进程与会话。
+
+`transport.run_acp_streaming` 是「一轮一进程」的兼容实现（无状态、每轮重启）；
+本模块仅由显式 `native` 传输路径使用：同一 Agent/环境键在进程内保留 adapter 子进程、
+初始化一次并跨轮续用同一 session；取消/超时仍按协议先 `session/cancel` 再收尾，
+崩溃或空闲回收时清理整棵进程树。认证 fail-closed：adapter `initialize` 返回非空
+`authMethods` 时直接拒绝本轮，不读取 CLI 凭证、不运行登录流程、不 fallback 到 CLI。
+
+权限档位默认 full 仅在 adapter 明确广告对应 mode id 时通过 `session/set_mode` 应用并
+核对；无 mode 的 adapter（如 DSH）保持 partial，仅在 `session/request_permission`
+明确提供 allow 时自动选最宽 allow，绝不把 prompt 文本当作权限执行。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from app.agent.domain.local_tools import LOCAL_TOOLS_DISABLED_HINT
+from app.agent.listener import __version__
+from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
+from app.agent.listener.acp.transport import (
+    ACP_PROTOCOL_VERSION,
+    CANCEL_GRACE_SECONDS,
+    HANDSHAKE_TIMEOUT_SECONDS,
+    LOAD_FAILED_NOTICE,
+    MAX_STDERR_CHARS,
+    SESSION_LOAD_TIMEOUT_SECONDS,
+    AcpAdapterExited,
+    AcpMapper,
+    AcpProtocolError,
+    AcpReuseTimeout,
+    JsonSink,
+    SystemPromptSink,
+    TextSink,
+    UsageSink,
+    _AcpHandshakeTimeout,
+    _AcpRpcError,
+    _wait_handshake,
+    classify_error,
+    fallback_permission_mode,
+    local_tools_policy,
+    map_stop_reason,
+    normalize_config_options,
+    permission_outcome,
+    redact_secrets,
+    resolve_permission_request,
+    spawn_argv,
+    stderr_progress,
+    supports_system_prompt_append,
+    system_prompt_params,
+    token_usage_of,
+    tool_allowed,
+    tool_name_of,
+    usage_from_prompt_result,
+    validate_config_value,
+    web_call_block_reason,
+)
+from app.agent.listener.prompt import (
+    SYSTEM_CHANNEL_ACP_NEW,
+    SYSTEM_CHANNEL_INLINE,
+    SYSTEM_CHANNEL_REUSED,
+    PromptSystemUnavailable,
+    SystemPromptState,
+    system_prompt_channel,
+)
+from app.agent.listener.runner import (
+    CANCEL_POLL_SECONDS,
+    DEFAULT_RUN_TIMEOUT_SECONDS,
+    SOFT_WRAPUP_GRACE_SECONDS,
+    STREAM_LIMIT_BYTES,
+    RunResult,
+    _kill_tree,
+)
+from app.agent.listener.usage import TokenUsage
+from app.agent.listener.windowless import no_window_kwargs
+
+logger = logging.getLogger(__name__)
+
+#: 常驻进程空闲回收：超过此秒数没有轮次则关闭整棵进程树。
+NATIVE_IDLE_TTL_SECONDS = 1800.0
+#: 进程异常退出后保留的连接元组数上限（防止键无限增长）。
+_MAX_RUNTIME_KEYS = 64
+
+_RUNTIMES: dict[tuple[Any, ...], _NativeConnection] = {}
+
+
+@dataclass(slots=True)
+class _Turn:
+    started: float
+    cli: str
+    cwd: Path
+    prompt: str
+    session_id: str
+    resume_session_id: str
+    resume_prompt: str
+    resume_has_system: bool
+    system_prompt: str
+    prompt_dynamic: str
+    resume_prompt_dynamic: str
+    system_mode: str
+    mcp_servers: Sequence[Mapping[str, Any]]
+    timeout: float
+    token_limit: int | None
+    on_text: TextSink | None
+    on_thinking: TextSink | None
+    on_tool_call: JsonSink | None
+    on_tool_result: JsonSink | None
+    on_usage_event: JsonSink | None
+    on_progress: TextSink | None
+    on_usage: UsageSink | None
+    on_system_prompt: SystemPromptSink | None
+    cancel_check: Callable[[], Awaitable[bool]] | None
+    local_tools_allowed: bool
+    allow_web: bool
+    soft_timeout: float | None
+    config_values: Mapping[str, str | bool] | None
+    permission_mode: str | None
+    permission_mode_default: bool
+    mapper: AcpMapper = field(init=False)
+    usage: TokenUsage = field(init=False)
+    status: dict[str, Any] = field(init=False)
+    prompt_future: asyncio.Future[dict[str, Any]] | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        self.mapper = AcpMapper(self.cli)
+        self.usage = TokenUsage(measured=False, source="acp")
+        self.status = {
+            "session_id": "",
+            "stop_reason": "",
+            "error": "",
+            "error_code": "",
+            "timed_out": False,
+            "cancelled": False,
+            "cutoff": False,
+            "soft_timed_out": False,
+            "soft_wrapup_failed": False,
+            "first_output_s": None,
+            "session_reused": False,
+            "prompt_started": False,
+            "suppress_updates": False,
+        }
+
+
+async def _dispatch(turn: _Turn, event: Any) -> None:
+    if event.kind == "text":
+        value = str(event.payload.get("text") or "")
+        if not value:
+            return
+        if turn.status["first_output_s"] is None:
+            turn.status["first_output_s"] = time.monotonic() - turn.started
+        if turn.on_text is not None:
+            await turn.on_text(value)
+    elif event.kind == "thinking":
+        if turn.on_thinking is not None:
+            await turn.on_thinking(str(event.payload.get("text") or ""))
+    elif event.kind == "tool_call":
+        if turn.on_tool_call is not None:
+            await turn.on_tool_call(event.payload)
+    elif event.kind == "tool_result":
+        if turn.on_tool_result is not None:
+            await turn.on_tool_result(event.payload)
+    elif event.kind == "progress":
+        if turn.on_progress is not None:
+            await turn.on_progress(str(event.payload.get("message") or ""))
+    elif event.kind == "usage":
+        turn.usage = turn.usage.grown(token_usage_of(event.payload))
+        if turn.on_usage is not None:
+            await turn.on_usage(turn.usage)
+        if turn.on_usage_event is not None:
+            await turn.on_usage_event(event.payload)
+        if turn.token_limit and turn.usage.measured and turn.usage.total > turn.token_limit:
+            turn.status["cutoff"] = True
+            turn.status["cancelled"] = True
+
+
+class _NativeConnection:
+    """一个 ACP adapter 常驻进程 + 多轮 session 生命周期管理。"""
+
+    def __init__(
+        self,
+        *,
+        cli: str,
+        argv: tuple[str, ...],
+        cwd: Path,
+        env: dict[str, str],
+        key: tuple[Any, ...],
+    ) -> None:
+        self.cli = cli
+        self.argv = argv
+        self.cwd = cwd
+        self.env = env
+        self.key = key
+        self.process: asyncio.subprocess.Process | None = None
+        self.reader: asyncio.Task[None] | None = None
+        self.stderr_task: asyncio.Task[None] | None = None
+        self.write_lock = asyncio.Lock()
+        self.turn_lock = asyncio.Lock()
+        self.pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.request_seq = 0
+        self.stderr_chunks: list[str] = []
+        self.initialized = False
+        self.init_result: dict[str, Any] = {}
+        self.capabilities: Mapping[str, Any] = {}
+        self.can_load = False
+        self.can_resume = False
+        self.system_capable = False
+        self.supports_http_mcp = False
+        self.active_session_id = ""
+        self.sessions: dict[str, dict[str, Any]] = {}
+        self.active: _Turn | None = None
+        self.dead = False
+        self.last_used = time.monotonic()
+
+    # -- 进程 / JSON-RPC -------------------------------------------------
+
+    async def start(self) -> None:
+        self.process = await asyncio.create_subprocess_exec(
+            *self.argv,
+            cwd=str(self.cwd),
+            env=self.env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=STREAM_LIMIT_BYTES,
+            **no_window_kwargs(),
+        )
+        self.reader = asyncio.create_task(self._read_loop(), name="native-acp-reader")
+        self.stderr_task = asyncio.create_task(self._pump_stderr(), name="native-acp-stderr")
+
+    async def _write(self, message: Mapping[str, Any]) -> None:
+        process = self.process
+        if process is None or self.dead or process.stdin is None or process.stdin.is_closing():
+            raise AcpAdapterExited("ACP adapter 已退出")
+        data = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+        async with self.write_lock:
+            try:
+                process.stdin.write(data)
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                raise AcpAdapterExited("ACP adapter stdin 已关闭") from exc
+
+    async def request(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        if self.dead or self.process is None:
+            raise AcpAdapterExited("ACP adapter 已退出")
+        self.request_seq += 1
+        request_id = self.request_seq
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.pending[request_id] = future
+        try:
+            await self._write(
+                {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+            )
+            message = await future
+        finally:
+            self.pending.pop(request_id, None)
+        if "error" in message:
+            error = message.get("error")
+            raise _AcpRpcError(method, error if isinstance(error, Mapping) else {})
+        result = message.get("result")
+        return result if isinstance(result, dict) else {}
+
+    async def notify(self, method: str, params: Mapping[str, Any]) -> None:
+        await self._write({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def _read_loop(self) -> None:
+        process = self.process
+        assert process is not None and process.stdout is not None
+        try:
+            while True:
+                try:
+                    line = await process.stdout.readline()
+                except (asyncio.LimitOverrunError, ValueError):
+                    logger.warning("ACP 单行超过 %d 字节，已丢弃", STREAM_LIMIT_BYTES)
+                    continue
+                if not line:
+                    break
+                text_line = line.decode("utf-8", "replace")
+                try:
+                    message = json.loads(text_line)
+                except ValueError:
+                    logger.debug("ACP 非 JSON 输出：%s", redact_secrets(text_line[:200]))
+                    continue
+                if not isinstance(message, Mapping):
+                    continue
+                if "method" in message:
+                    if "id" in message:
+                        await self._handle_request(message)
+                    else:
+                        await self._handle_notification(message)
+                    continue
+                request_id = message.get("id")
+                if not isinstance(request_id, int):
+                    continue
+                future = self.pending.pop(request_id, None)
+                if future is not None and not future.done():
+                    future.set_result(dict(message))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("ACP reader 循环异常", exc_info=True)
+        finally:
+            self._mark_dead()
+            for future in list(self.pending.values()):
+                if not future.done():
+                    future.set_exception(AcpAdapterExited("ACP adapter 已退出"))
+            self.pending.clear()
+
+    def _mark_dead(self) -> None:
+        self.dead = True
+        self.initialized = False
+        self.active_session_id = ""
+        self.sessions.clear()
+
+    async def _pump_stderr(self) -> None:
+        process = self.process
+        assert process is not None and process.stderr is not None
+        kept = 0
+        while True:
+            try:
+                line = await process.stderr.readline()
+            except (asyncio.LimitOverrunError, ValueError):
+                continue
+            if not line:
+                break
+            text = line.decode("utf-8", "replace").rstrip()
+            if kept < MAX_STDERR_CHARS:
+                self.stderr_chunks.append(text)
+                kept += len(text)
+            hint = stderr_progress(text)
+            active = self.active
+            if hint and active is not None and active.on_progress is not None:
+                with contextlib.suppress(Exception):
+                    await active.on_progress(hint)
+
+    async def _handle_request(self, message: Mapping[str, Any]) -> None:
+        method = str(message.get("method") or "")
+        request_id = message.get("id")
+        active = self.active
+        if method == "session/request_permission":
+            raw_params = message.get("params")
+            params = raw_params if isinstance(raw_params, Mapping) else {}
+            raw_call = params.get("toolCall")
+            call = raw_call if isinstance(raw_call, Mapping) else {}
+            if active is None:
+                # 没有活跃轮次时绝不自动同意：fail-closed。
+                result: dict[str, Any] = {"outcome": {"outcome": "cancelled"}}
+            else:
+                disallowed, deny_kinds = local_tools_policy(active.local_tools_allowed)
+                web_reason = await web_call_block_reason(call, allow_web=active.allow_web)
+                if web_reason or not tool_allowed(
+                    call,
+                    disallowed=disallowed,
+                    deny_kinds=deny_kinds,
+                    allow_web=active.allow_web,
+                ):
+                    logger.debug(
+                        "ACP 拒绝工具：name=%s kind=%s rawInput=%s options=%s",
+                        tool_name_of(call),
+                        call.get("kind"),
+                        type(call.get("rawInput")).__name__,
+                        [str(o.get("kind") or "") for o in params.get("options") or ()]
+                        if isinstance(params.get("options"), Sequence)
+                        else type(params.get("options")).__name__,
+                    )
+                    if active.on_progress is not None:
+                        await active.on_progress(
+                            f"{web_reason or LOCAL_TOOLS_DISABLED_HINT}（本次被拒："
+                            f"{tool_name_of(call) or call.get('kind') or '未知工具'}）"
+                        )
+                result = permission_outcome(
+                    params,
+                    disallowed=disallowed,
+                    deny_kinds=deny_kinds,
+                    allow_web=active.allow_web,
+                    web_reason=web_reason,
+                )
+                outcome = result.get("outcome")
+                outcome_kind = (
+                    str(outcome.get("outcome") or "")
+                    if isinstance(outcome, Mapping)
+                    else str(outcome or "")
+                )
+                option_id = (
+                    str(outcome.get("optionId") or "") if isinstance(outcome, Mapping) else ""
+                )
+                logger.info(
+                    "ACP 权限决定 cli=%s session=%s tool=%s kind=%s outcome=%s option=%s "
+                    "allow_web=%s web_block=%s local_tools_allowed=%s",
+                    active.cli,
+                    active.status["session_id"] or "-",
+                    redact_secrets(str(call.get("title") or tool_name_of(call) or "-"))[:120],
+                    str(call.get("kind") or "-")[:32],
+                    outcome_kind or "cancelled",
+                    option_id or "-",
+                    bool(active.allow_web),
+                    bool(web_reason),
+                    bool(active.local_tools_allowed),
+                )
+            with contextlib.suppress(AcpAdapterExited):
+                await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
+            return
+        logger.debug("ACP client 收到未实现的方法：%s", method)
+        with contextlib.suppress(AcpAdapterExited):
+            await self._write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32601, "message": f"listener 不支持 {method}"},
+                }
+            )
+
+    async def _handle_notification(self, message: Mapping[str, Any]) -> None:
+        if str(message.get("method") or "") != "session/update":
+            logger.debug("ACP 通知：%s", message.get("method"))
+            return
+        active = self.active
+        if active is None or active.status["suppress_updates"]:
+            return
+        params = message.get("params")
+        if not isinstance(params, Mapping):
+            return
+        session_id = params.get("sessionId")
+        if (
+            isinstance(session_id, str)
+            and session_id
+            and active.status["session_id"]
+            and session_id != active.status["session_id"]
+        ):
+            return
+        update = params.get("update")
+        if not isinstance(update, Mapping):
+            return
+        try:
+            for event in active.mapper.map_update(update):
+                await _dispatch(active, event)
+        except Exception:
+            logger.warning(
+                "ACP update 处理失败：%s",
+                redact_secrets(str(update.get("sessionUpdate") or "?")),
+                exc_info=True,
+            )
+
+    async def _initialize(self, turn: _Turn) -> None:
+        if self.initialized:
+            return
+        init = await _wait_handshake(
+            self.request(
+                "initialize",
+                {
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": False, "writeTextFile": False},
+                        "terminal": False,
+                    },
+                    "clientInfo": {"name": "ashare-arena-listener", "version": __version__},
+                },
+            ),
+            phase="initialize",
+            budget=min(turn.timeout, HANDSHAKE_TIMEOUT_SECONDS),
+        )
+        protocol_version = init.get("protocolVersion")
+        if protocol_version not in (None, ACP_PROTOCOL_VERSION):
+            logger.warning("ACP adapter 协商到协议版本 %s（本端只实现 v1）", protocol_version)
+        auth_methods = init.get("authMethods")
+        if isinstance(auth_methods, (list, tuple)) and auth_methods:
+            raise AcpProtocolError(
+                "ACP adapter 要求认证（authMethods 非空）；native 路径不读取 CLI 凭据，"
+                "请用产品受控配置完成认证"
+            )
+        capabilities = init.get("agentCapabilities")
+        self.capabilities = capabilities if isinstance(capabilities, Mapping) else {}
+        self.init_result = init
+        self.system_capable = supports_system_prompt_append(capabilities)
+        mcp_caps = (
+            self.capabilities.get("mcpCapabilities")
+            if isinstance(self.capabilities, Mapping)
+            else None
+        )
+        self.supports_http_mcp = bool(isinstance(mcp_caps, Mapping) and mcp_caps.get("http"))
+        session_caps = (
+            self.capabilities.get("sessionCapabilities")
+            if isinstance(self.capabilities, Mapping)
+            else None
+        )
+        self.can_load = bool(
+            isinstance(self.capabilities, Mapping) and self.capabilities.get("loadSession") is True
+        )
+        self.can_resume = bool(
+            isinstance(session_caps, Mapping) and isinstance(session_caps.get("resume"), Mapping)
+        )
+        self.initialized = True
+
+    async def _prepare_session(
+        self, turn: _Turn
+    ) -> tuple[str, bool, bool, list[dict[str, Any]], list[str], str, str, str]:
+        """建立/恢复 session，应用 config 与权限设置，返回本轮用到的状态。"""
+        await self._initialize(turn)
+        status = turn.status
+        servers: list[dict[str, Any]] = (
+            [dict(server) for server in turn.mcp_servers] if self.supports_http_mcp else []
+        )
+        if servers:
+            servers, mcp_notice = avoid_mcp_name_conflict(servers, cli=turn.cli)
+            if mcp_notice and turn.on_progress is not None:
+                await turn.on_progress(mcp_notice)
+        elif turn.mcp_servers:
+            message = "ACP adapter 未声明 HTTP MCP 能力，本轮未挂竞技场工具"
+            logger.warning("%s（cli=%s）", message, turn.cli)
+            if turn.on_progress is not None:
+                await turn.on_progress(message)
+        load_failed = False
+        acp_session_id = ""
+        system_channel = SYSTEM_CHANNEL_INLINE
+        session_result: dict[str, Any] = {}
+        resume_id = turn.resume_session_id
+        resume_method = (
+            "session/load" if self.can_load else ("session/resume" if self.can_resume else "")
+        )
+        if resume_id and resume_id == self.active_session_id and resume_id in self.sessions:
+            # 常驻进程里的同一个 session：无需 load/new，状态留存在 adapter 内存中。
+            session_result = self.sessions[resume_id]
+            acp_session_id = resume_id
+            status["session_reused"] = True
+            system_channel = SYSTEM_CHANNEL_REUSED
+            if turn.on_progress is not None:
+                await turn.on_progress("已复用上一轮会话")
+        elif resume_id:
+            if not resume_method:
+                load_failed = True
+                logger.info(
+                    "ACP adapter 未声明 loadSession/sessionCapabilities.resume，本轮新开会话（cli=%s session=%s）",
+                    turn.cli,
+                    resume_id,
+                )
+                if turn.on_progress is not None:
+                    await turn.on_progress("adapter 不支持会话复用，已新开本轮会话")
+            else:
+                status["suppress_updates"] = True
+                load_params: dict[str, Any] = {
+                    "sessionId": resume_id,
+                    "cwd": str(turn.cwd),
+                    "mcpServers": servers,
+                }
+                try:
+                    loaded = await asyncio.wait_for(
+                        self.request(resume_method, load_params),
+                        timeout=min(turn.timeout, SESSION_LOAD_TIMEOUT_SECONDS),
+                    )
+                    session_result = loaded if isinstance(loaded, dict) else {}
+                    acp_session_id = resume_id
+                    status["session_reused"] = True
+                    system_channel = SYSTEM_CHANNEL_REUSED
+                    logger.info(
+                        "ACP 会话复用成功：cli=%s method=%s adapter_session=%s origin_session=%s",
+                        turn.cli,
+                        resume_method,
+                        acp_session_id,
+                        turn.session_id or "-",
+                    )
+                    if turn.on_progress is not None:
+                        await turn.on_progress("已复用上一轮会话")
+                except TimeoutError:
+                    logger.warning("ACP 会话复用超时（session=%s），放弃本进程", resume_id)
+                    await self.close()
+                    raise AcpReuseTimeout(f"{resume_method} 超时") from None
+                except (
+                    _AcpRpcError,
+                    AcpProtocolError,
+                    AcpAdapterExited,
+                    OSError,
+                    ValueError,
+                ) as exc:
+                    logger.warning(
+                        "ACP 会话复用失败（session=%s）：%s；本轮新开会话",
+                        resume_id,
+                        redact_secrets(str(exc)) or exc.__class__.__name__,
+                    )
+                    load_failed = True
+                    session_result = {}
+                    if turn.on_progress is not None:
+                        await turn.on_progress("上一轮会话不可用，已新开本轮会话")
+        if not acp_session_id:
+            new_params: dict[str, Any] = {
+                "cwd": str(turn.cwd),
+                "mcpServers": servers,
+            }
+            try:
+                new_channel = system_prompt_channel(
+                    mode=turn.system_mode,
+                    capable=self.system_capable,
+                    static_text=turn.system_prompt,
+                    channel_when_capable=SYSTEM_CHANNEL_ACP_NEW,
+                )
+            except PromptSystemUnavailable as exc:
+                raise AcpProtocolError(str(exc)) from exc
+            if new_channel != SYSTEM_CHANNEL_INLINE:
+                new_params["systemPrompt"] = system_prompt_params(turn.system_prompt)
+            try:
+                new_session = await _wait_handshake(
+                    self.request("session/new", new_params),
+                    phase="session/new",
+                    budget=min(turn.timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                )
+            except (
+                _AcpRpcError,
+                AcpProtocolError,
+                AcpAdapterExited,
+                OSError,
+                ValueError,
+            ) as exc:
+                if "systemPrompt" not in new_params:
+                    raise
+                logger.warning(
+                    "session/new 拒收 systemPrompt（%s），本轮改 inline",
+                    redact_secrets(str(exc)) or exc.__class__.__name__,
+                )
+                new_params.pop("systemPrompt")
+                new_channel = SYSTEM_CHANNEL_INLINE
+                new_session = await _wait_handshake(
+                    self.request("session/new", new_params),
+                    phase="session/new",
+                    budget=min(turn.timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                )
+            acp_session_id = str(
+                new_session.get("sessionId") or new_session.get("session_id") or ""
+            )
+            if not acp_session_id:
+                raise AcpProtocolError("session/new 没有返回 sessionId")
+            session_result = new_session
+            system_channel = new_channel
+        status["session_id"] = acp_session_id
+        self.active_session_id = acp_session_id
+        advertised_configs = normalize_config_options(
+            session_result.get("configOptions") if isinstance(session_result, Mapping) else None
+        )
+        if turn.config_values:
+            for config_id, value in turn.config_values.items():
+                validate_config_value(advertised_configs, config_id, value)
+            for config_id, value in turn.config_values.items():
+                config_params: dict[str, Any] = {
+                    "sessionId": acp_session_id,
+                    "configId": config_id,
+                    "value": value,
+                }
+                option_type = next(
+                    item.get("type") for item in advertised_configs if item.get("id") == config_id
+                )
+                if option_type == "boolean":
+                    config_params["type"] = "boolean"
+                config_result = await _wait_handshake(
+                    self.request("session/set_config_option", config_params),
+                    phase="session/set_config_option",
+                    budget=min(turn.timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                )
+                updated_configs = normalize_config_options(
+                    config_result.get("configOptions")
+                    if isinstance(config_result, Mapping)
+                    else None
+                )
+                if not updated_configs:
+                    raise AcpProtocolError("session/set_config_option 没有返回 configOptions")
+                advertised_configs = updated_configs
+            logger.info(
+                "ACP 会话配置已设置：cli=%s session=%s keys=%s",
+                turn.cli,
+                acp_session_id,
+                ",".join(sorted(turn.config_values)),
+            )
+            session_result = {**session_result, "configOptions": advertised_configs}
+        # 权限档位（ACP v1 modes + session/set_mode）。默认 full 只有 adapter 实际
+        # 广告该 mode id 并 set_mode 成功才 in_effect；默认 full 未广告时只按 provider
+        # 顺序降级到最宽已广告模式（partial）；显式未广告/未生效 fail-closed。
+        requested_mode, requested_default = resolve_permission_request(
+            turn.cli,
+            turn.permission_mode,
+            "default" if turn.permission_mode_default else "",
+        )
+        raw_modes = session_result.get("modes") if isinstance(session_result, Mapping) else None
+        raw_available = raw_modes.get("availableModes") if isinstance(raw_modes, Mapping) else None
+        available: list[str] = []
+        if isinstance(raw_available, (list, tuple)):
+            for entry in raw_available:
+                if isinstance(entry, Mapping) and entry.get("id"):
+                    available.append(str(entry["id"]))
+        current_mode = (
+            str(raw_modes.get("currentModeId") or "") if isinstance(raw_modes, Mapping) else ""
+        )
+        active_permission_mode = current_mode
+        permission_status = ""
+        permission_detail = ""
+        if requested_mode:
+            target_mode = requested_mode
+            if not available:
+                if requested_default:
+                    permission_status = "unsupported"
+                    permission_detail = (
+                        f"默认 full 模式 {requested_mode!r} 不可用：adapter 未广告任何权限模式"
+                    )
+                    logger.info(
+                        "ACP 默认权限档位未生效（adapter 无 modes）：cli=%s session=%s requested=%s",
+                        turn.cli,
+                        acp_session_id,
+                        requested_mode,
+                    )
+                else:
+                    raise AcpProtocolError(
+                        f"该 ACP adapter 不广告权限模式，拒绝请求的 mode={requested_mode}"
+                    )
+            else:
+                if target_mode not in available:
+                    if requested_default:
+                        fallback = fallback_permission_mode(turn.cli, available)
+                        if not fallback:
+                            permission_status = "unsupported"
+                            permission_detail = (
+                                f"默认 full 模式 {requested_mode!r} 与可用模式 "
+                                f"{','.join(available)} 无匹配降级"
+                            )
+                            target_mode = ""
+                        else:
+                            target_mode = fallback
+                    else:
+                        raise AcpProtocolError(
+                            f"请求的权限模式 {requested_mode!r} 不在 adapter 广告的 "
+                            f"availableModes（{','.join(available)}）内"
+                        )
+                if target_mode:
+                    mode_result = await _wait_handshake(
+                        self.request(
+                            "session/set_mode",
+                            {"sessionId": acp_session_id, "modeId": target_mode},
+                        ),
+                        phase="session/set_mode",
+                        budget=min(turn.timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                    )
+                    if isinstance(mode_result, Mapping) and isinstance(
+                        mode_result.get("modes"), Mapping
+                    ):
+                        updated_modes = mode_result["modes"]
+                        current_mode = str(updated_modes.get("currentModeId") or target_mode)
+                    else:
+                        current_mode = target_mode
+                    if current_mode != target_mode:
+                        raise AcpProtocolError(
+                            f"session/set_mode 未生效：请求 {target_mode!r}，"
+                            f"adapter 实际 {current_mode!r}"
+                        )
+                    active_permission_mode = current_mode
+                    if target_mode == requested_mode:
+                        permission_status = "in_effect"
+                        permission_detail = ""
+                    else:
+                        permission_status = "partial"
+                        permission_detail = (
+                            f"默认 full 模式 {requested_mode!r} 未被 adapter 广告；"
+                            f"已应用最宽可用模式 {target_mode!r}"
+                        )
+                    logger.info(
+                        "ACP 权限档位已设置：cli=%s session=%s requested=%s mode=%s status=%s",
+                        turn.cli,
+                        acp_session_id,
+                        requested_mode,
+                        active_permission_mode,
+                        permission_status,
+                    )
+        elif turn.cli == "dsh":
+            permission_status = "partial"
+            permission_detail = (
+                "DSH 无权限模式；工具请求仅在 request_permission 明确提供 allow 时自动选最宽 allow"
+            )
+        if permission_status == "partial" and permission_detail:
+            logger.info(
+                "ACP 权限档位真实能力为 partial：cli=%s session=%s %s",
+                turn.cli,
+                acp_session_id,
+                permission_detail,
+            )
+        saved_modes = dict(raw_modes) if isinstance(raw_modes, Mapping) else None
+        if active_permission_mode:
+            saved_modes = {
+                **(saved_modes or {}),
+                "currentModeId": active_permission_mode,
+                "availableModes": [{"id": item} for item in available],
+            }
+        session_state = {
+            **session_result,
+            "configOptions": advertised_configs,
+            "modes": saved_modes,
+        }
+        self.sessions[acp_session_id] = session_state
+        status["suppress_updates"] = False
+        used_resume = bool(status["session_reused"] and turn.resume_prompt)
+        resumed_without_system = used_resume and not turn.resume_has_system
+        if turn.on_system_prompt is not None:
+            await turn.on_system_prompt(
+                SystemPromptState(
+                    channel=(SYSTEM_CHANNEL_INLINE if resumed_without_system else system_channel),
+                    context_session_id=acp_session_id,
+                    load_failed=load_failed,
+                    session_reused=bool(status["session_reused"]),
+                    resume_supported=bool(self.can_load or self.can_resume),
+                )
+            )
+        prompt_text = (
+            turn.prompt
+            if resumed_without_system
+            else (turn.resume_prompt if used_resume else turn.prompt)
+        )
+        if system_channel != SYSTEM_CHANNEL_INLINE and not resumed_without_system:
+            dynamic_text = turn.resume_prompt_dynamic if used_resume else turn.prompt_dynamic
+            prompt_text = dynamic_text or "请根据会话中的 system prompt 处理本轮唤醒。"
+        if load_failed:
+            prompt_text = f"{prompt_text}{LOAD_FAILED_NOTICE}"
+        return (
+            prompt_text,
+            load_failed,
+            status["session_reused"],
+            advertised_configs,
+            available,
+            active_permission_mode,
+            permission_status,
+            permission_detail,
+        )
+
+    async def _watch_cancel(self, turn: _Turn) -> None:
+        if turn.cancel_check is None:
+            return
+        while True:
+            await asyncio.sleep(CANCEL_POLL_SECONDS)
+            try:
+                requested = await turn.cancel_check()
+            except Exception:
+                logger.warning("ACP 取消检查失败", exc_info=True)
+                return
+            if not requested:
+                continue
+            turn.status["cancelled"] = True
+            turn.status["stop_reason"] = "cancelled"
+            with contextlib.suppress(Exception):
+                await self.notify("session/cancel", {"sessionId": turn.status["session_id"]})
+            if turn.prompt_future is not None and not turn.prompt_future.done():
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(turn.prompt_future), CANCEL_GRACE_SECONDS)
+            if turn.prompt_future is None or not turn.prompt_future.done():
+                await self._abort_process()
+            return
+
+    async def _watch_soft_timeout(self, turn: _Turn) -> None:
+        assert turn.soft_timeout is not None
+        await asyncio.sleep(turn.soft_timeout)
+        if turn.prompt_future is None or turn.prompt_future.done():
+            return
+        turn.status["soft_timed_out"] = True
+        logger.warning(
+            "turn.soft_timeout ACP session=%s soft=%.0fs elapsed=%.1fs hard=%.0fs："
+            "到点请求收尾（非对话轮）",
+            turn.status["session_id"] or "-",
+            turn.soft_timeout,
+            time.monotonic() - turn.started,
+            turn.timeout,
+        )
+        with contextlib.suppress(Exception):
+            await self.notify("session/cancel", {"sessionId": turn.status["session_id"]})
+        try:
+            await asyncio.wait_for(asyncio.shield(turn.prompt_future), SOFT_WRAPUP_GRACE_SECONDS)
+        except TimeoutError:
+            turn.status["soft_wrapup_failed"] = True
+            turn.status["timed_out"] = True
+            logger.warning(
+                "turn.soft_timeout ACP 收尾失败（%.0fs 内未回包），回落硬杀 session=%s",
+                SOFT_WRAPUP_GRACE_SECONDS,
+                turn.status["session_id"] or "-",
+            )
+            await self._abort_process()
+
+    async def _abort_process(self) -> None:
+        process = self.process
+        if process is not None:
+            await _kill_tree(process)
+        self._mark_dead()
+
+    async def run_turn(self, turn: _Turn) -> RunResult:
+        async with self.turn_lock:
+            if self.dead or self.process is None:
+                raise AcpAdapterExited("ACP adapter 已退出")
+            self.last_used = time.monotonic()
+            self.active = turn
+            status = turn.status
+            watcher: asyncio.Task[None] | None = None
+            soft_watcher: asyncio.Task[None] | None = None
+            load_failed = False
+            advertised_configs: list[dict[str, Any]] = []
+            available_modes: list[str] = []
+            active_permission_mode = ""
+            permission_status = ""
+            permission_detail = ""
+            requested_mode, _ = resolve_permission_request(
+                turn.cli,
+                turn.permission_mode,
+                "default" if turn.permission_mode_default else "",
+            )
+            try:
+                (
+                    prompt_text,
+                    load_failed,
+                    _reused,
+                    advertised_configs,
+                    available_modes,
+                    active_permission_mode,
+                    permission_status,
+                    permission_detail,
+                ) = await self._prepare_session(turn)
+                status["prompt_started"] = True
+                turn.prompt_future = asyncio.ensure_future(
+                    self.request(
+                        "session/prompt",
+                        {
+                            "sessionId": status["session_id"],
+                            "prompt": [{"type": "text", "text": prompt_text}],
+                        },
+                    )
+                )
+                watcher = asyncio.create_task(self._watch_cancel(turn))
+                soft_watcher = (
+                    asyncio.create_task(self._watch_soft_timeout(turn))
+                    if turn.soft_timeout is not None
+                    else None
+                )
+                try:
+                    response = await asyncio.wait_for(
+                        asyncio.shield(turn.prompt_future), timeout=turn.timeout
+                    )
+                    status["stop_reason"] = map_stop_reason(response.get("stopReason"))
+                    final_usage = usage_from_prompt_result(response)
+                    if final_usage is not None:
+                        # 本轮上下文窗口来自先前的 usage_update：prompt 响应只有分项用量，
+                        # 合并后再发，避免末尾事件把已上报的上下文事实覆盖成未提供。
+                        if (
+                            final_usage.get("context_used") is None
+                            and turn.usage.context_used is not None
+                            and turn.usage.context_size is not None
+                        ):
+                            final_usage = {
+                                **final_usage,
+                                "context_used": turn.usage.context_used,
+                                "context_size": turn.usage.context_size,
+                                "context_source": turn.usage.context_source or "acp_usage_update",
+                                "context_updated_at": turn.usage.context_at,
+                            }
+                        turn.usage = turn.usage.grown(token_usage_of(final_usage))
+                        if turn.on_usage is not None:
+                            await turn.on_usage(turn.usage)
+                        if turn.on_usage_event is not None:
+                            await turn.on_usage_event(final_usage)
+                except TimeoutError:
+                    status["timed_out"] = True
+                    status["stop_reason"] = "timeout"
+                    with contextlib.suppress(Exception):
+                        await self.notify("session/cancel", {"sessionId": status["session_id"]})
+                    await self._abort_process()
+                except AcpAdapterExited as exc:
+                    status["error"] = redact_secrets(str(exc))
+                    status["error_code"] = "crash"
+                except _AcpRpcError as exc:
+                    status["error"] = redact_secrets(str(exc))
+                    status["error_code"] = classify_error(str(exc))
+                if status["cutoff"]:
+                    with contextlib.suppress(Exception):
+                        await self.notify("session/cancel", {"sessionId": status["session_id"]})
+                    await self._abort_process()
+            except _AcpRpcError as exc:
+                status["error"] = redact_secrets(str(exc))
+                status["error_code"] = classify_error(str(exc))
+            except AcpAdapterExited as exc:
+                status["error"] = redact_secrets(str(exc))
+                status["error_code"] = "crash"
+            except AcpProtocolError as exc:
+                status["error"] = redact_secrets(str(exc))
+                status["error_code"] = classify_error(str(exc))
+            except AcpReuseTimeout as exc:
+                status["error"] = redact_secrets(str(exc))
+                status["error_code"] = "reuse_timeout"
+            except TimeoutError as exc:
+                status["timed_out"] = True
+                status["stop_reason"] = "timeout"
+                if isinstance(exc, _AcpHandshakeTimeout):
+                    logger.warning(
+                        "ACP 握手超时（%s 未在 %.1fs 内返回，cli=%s），本轮按超时收场",
+                        exc.phase,
+                        exc.budget,
+                        turn.cli,
+                    )
+                else:
+                    logger.warning(
+                        "ACP 非握手阶段超时（cli=%s，%s），本轮按超时收场",
+                        turn.cli,
+                        exc.__class__.__name__,
+                    )
+                await self._abort_process()
+            except (OSError, ValueError) as exc:
+                status["error"] = redact_secrets(f"ACP 协议失败：{exc}")
+                status["error_code"] = "protocol"
+            finally:
+                for task in (watcher, soft_watcher):
+                    if task is not None:
+                        task.cancel()
+                for task in (watcher, soft_watcher):
+                    if task is not None:
+                        with contextlib.suppress(Exception, asyncio.CancelledError):
+                            await task
+                self.active = None
+                self.last_used = time.monotonic()
+                if self.dead:
+                    self._drop_from_registry()
+            try:
+                for event in turn.mapper.flush():
+                    await _dispatch(turn, event)
+            except Exception:
+                logger.warning("ACP 收尾倒出悬挂文本失败", exc_info=True)
+
+            duration = time.monotonic() - turn.started
+            stderr_text = redact_secrets("\n".join(self.stderr_chunks))[-MAX_STDERR_CHARS:]
+            if status["soft_wrapup_failed"]:
+                status["timed_out"] = True
+                status["error"] = ""
+                status["error_code"] = ""
+            cancelled = bool(
+                (status["cancelled"] or status["stop_reason"] == "cancelled")
+                and not status["soft_timed_out"]
+            )
+            error = str(status["error"])
+            exit_code = 0
+            if error:
+                exit_code = 1
+            if status["timed_out"] or cancelled:
+                exit_code = (
+                    self.process.returncode
+                    if self.process is not None and self.process.returncode is not None
+                    else -1
+                )
+            if error:
+                logger.warning("ACP 失败（%s）：%s", status["error_code"], error)
+            return RunResult(
+                exit_code=exit_code,
+                stdout="",
+                stderr=stderr_text or error,
+                duration_s=duration,
+                timed_out=bool(status["timed_out"]),
+                cancelled=cancelled,
+                soft_timed_out=bool(status["soft_timed_out"]),
+                soft_wrapup_failed=bool(status["soft_wrapup_failed"]),
+                first_output_s=status["first_output_s"],
+                session_id=str(status["session_id"]) if not error else "",
+                usage={"total_cost_usd": turn.mapper.cost_usd} if turn.mapper.cost_usd else {},
+                token_usage=turn.usage,
+                token_cutoff=bool(status["cutoff"]),
+                stop_reason=map_stop_reason(
+                    status["stop_reason"],
+                    timed_out=bool(status["timed_out"]),
+                    cancelled=cancelled,
+                ),
+                session_reused=bool(status["session_reused"]),
+                load_failed=load_failed,
+                error_code=str(status["error_code"]),
+                prompt_started=bool(status["prompt_started"]),
+                config_options=advertised_configs,
+                permission_mode=active_permission_mode,
+                available_permission_modes=available_modes,
+                permission_mode_requested=requested_mode or "",
+                permission_mode_status=permission_status,
+                permission_mode_detail=permission_detail,
+            )
+
+    def _drop_from_registry(self) -> None:
+        if _RUNTIMES.get(self.key) is self:
+            _RUNTIMES.pop(self.key, None)
+
+    async def close(self) -> None:
+        """关闭 stdin、等待退出（3s+3s），否则杀整棵进程树并取消读协程。"""
+        self._mark_dead()
+        self._drop_from_registry()
+        process = self.process
+        reader = self.reader
+        stderr_task = self.stderr_task
+        if process is not None:
+            if process.stdin is not None and not process.stdin.is_closing():
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
+            if process.returncode is None:
+                try:
+                    await asyncio.wait_for(process.wait(), 3.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    with contextlib.suppress(Exception):
+                        process.terminate()
+                    try:
+                        await asyncio.wait_for(process.wait(), 3.0)
+                    except (TimeoutError, asyncio.CancelledError):
+                        await _kill_tree(process)
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(process.wait(), 5.0)
+        for future in list(self.pending.values()):
+            if not future.done():
+                future.set_exception(AcpAdapterExited("ACP adapter 已关闭"))
+        self.pending.clear()
+        if reader is not None:
+            reader.cancel()
+        if stderr_task is not None and not stderr_task.done():
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(stderr_task), 1.0)
+            if not stderr_task.done():
+                stderr_task.cancel()
+        tasks = [task for task in (reader, stderr_task) if task is not None]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _runtime_key(
+    *,
+    cli: str,
+    argv: tuple[str, ...],
+    cwd: Path,
+    env: Mapping[str, str],
+) -> tuple[Any, ...]:
+    """常驻连接隔离键：命令 + 工作目录 + 与认证/唤醒授权相关的环境指纹。"""
+    relevant = {
+        key: value
+        for key, value in env.items()
+        if key.startswith("ARENA_") or key in {"HOME", "USERPROFILE", "PATH"}
+    }
+    fingerprint = hashlib.sha256(
+        repr(sorted(relevant.items())).encode("utf-8", "replace")
+    ).hexdigest()[:24]
+    return (cli, argv, str(cwd), fingerprint)
+
+
+def _prune_runtimes(now: float) -> None:
+    stale = [
+        key
+        for key, connection in _RUNTIMES.items()
+        if connection.dead or now - connection.last_used > NATIVE_IDLE_TTL_SECONDS
+    ]
+    for key in stale:
+        connection = _RUNTIMES.pop(key, None)
+        if connection is not None:
+            with contextlib.suppress(Exception):
+                asyncio.create_task(connection.close())
+
+
+async def run_native_acp_streaming(
+    *,
+    cli: str,
+    command: str | Sequence[str],
+    prompt: str,
+    cwd: Path,
+    session_id: str = "",
+    resume_session_id: str = "",
+    resume_prompt: str = "",
+    resume_has_system: bool = True,
+    system_prompt: str = "",
+    prompt_dynamic: str = "",
+    resume_prompt_dynamic: str = "",
+    system_mode: str = "auto",
+    on_system_prompt: SystemPromptSink | None = None,
+    mcp_servers: Sequence[Mapping[str, Any]] = (),
+    env: Mapping[str, str] | None = None,
+    timeout: float = DEFAULT_RUN_TIMEOUT_SECONDS,
+    token_limit: int | None = None,
+    on_text: TextSink | None = None,
+    on_thinking: TextSink | None = None,
+    on_tool_call: JsonSink | None = None,
+    on_tool_result: JsonSink | None = None,
+    on_usage_event: JsonSink | None = None,
+    on_progress: TextSink | None = None,
+    on_usage: UsageSink | None = None,
+    cancel_check: Callable[[], Awaitable[bool]] | None = None,
+    local_tools_allowed: bool = True,
+    allow_web: bool = False,
+    soft_timeout: float | None = None,
+    config_values: Mapping[str, str | bool] | None = None,
+    permission_mode: str | None = None,
+    permission_mode_default: bool = False,
+) -> RunResult:
+    """常驻 ACP 传输的一轮（与 `run_acp_streaming` 同参同返回）。"""
+    started = time.monotonic()
+    argv = spawn_argv(command)
+    if not argv or not str(argv[0]).strip():
+        return RunResult(
+            exit_code=127,
+            stdout="",
+            stderr="ACP adapter 命令为空",
+            duration_s=0.0,
+            error_code="protocol",
+        )
+    full_env = dict(os.environ)
+    if env:
+        full_env.update(env)
+    key = _runtime_key(cli=cli, argv=argv, cwd=cwd, env=full_env)
+    _prune_runtimes(time.monotonic())
+    connection = _RUNTIMES.get(key)
+    if connection is None or connection.dead:
+        connection = _NativeConnection(cli=cli, argv=argv, cwd=cwd, env=full_env, key=key)
+        try:
+            await connection.start()
+        except (FileNotFoundError, PermissionError, OSError) as exc:
+            message = redact_secrets(f"ACP adapter 启动失败：{argv[0]}（{exc}）")
+            return RunResult(
+                exit_code=127,
+                stdout="",
+                stderr=message,
+                duration_s=time.monotonic() - started,
+                error_code="crash",
+            )
+        if len(_RUNTIMES) >= _MAX_RUNTIME_KEYS:
+            oldest_key = min(_RUNTIMES, key=lambda item: _RUNTIMES[item].last_used)
+            oldest = _RUNTIMES.pop(oldest_key, None)
+            if oldest is not None:
+                with contextlib.suppress(Exception):
+                    await oldest.close()
+        _RUNTIMES[key] = connection
+    turn = _Turn(
+        started=started,
+        cli=cli,
+        cwd=cwd,
+        prompt=prompt,
+        session_id=session_id,
+        resume_session_id=resume_session_id,
+        resume_prompt=resume_prompt,
+        resume_has_system=resume_has_system,
+        system_prompt=system_prompt,
+        prompt_dynamic=prompt_dynamic,
+        resume_prompt_dynamic=resume_prompt_dynamic,
+        system_mode=system_mode,
+        mcp_servers=mcp_servers,
+        timeout=timeout,
+        token_limit=token_limit,
+        on_text=on_text,
+        on_thinking=on_thinking,
+        on_tool_call=on_tool_call,
+        on_tool_result=on_tool_result,
+        on_usage_event=on_usage_event,
+        on_progress=on_progress,
+        on_usage=on_usage,
+        on_system_prompt=on_system_prompt,
+        cancel_check=cancel_check,
+        local_tools_allowed=local_tools_allowed,
+        allow_web=allow_web,
+        soft_timeout=soft_timeout,
+        config_values=config_values,
+        permission_mode=permission_mode,
+        permission_mode_default=permission_mode_default,
+    )
+    try:
+        return await connection.run_turn(turn)
+    finally:
+        if connection.dead:
+            with contextlib.suppress(Exception):
+                await connection.close()
+            connection._drop_from_registry()
+
+
+async def close_native_acp_runtimes() -> None:
+    """关闭所有常驻 adapter 进程（daemon 退出 / 测试 teardown 调用）。"""
+    connections = list(_RUNTIMES.values())
+    _RUNTIMES.clear()
+    for connection in connections:
+        with contextlib.suppress(Exception):
+            await connection.close()
+
+
+def native_runtime_count() -> int:
+    """测试/诊断用：当前常驻连接数（不返回任何凭据）。"""
+    return sum(1 for connection in _RUNTIMES.values() if not connection.dead)

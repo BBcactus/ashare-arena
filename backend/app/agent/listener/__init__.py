@@ -16,7 +16,7 @@ agent 自己的机器上。本包就是那个常驻进程：
 # 版本只有一个真相：这里。`GET /api/v1/listener/version` 直接读它，安装脚本和心跳都拿它比对，
 # 用户因此能在「我的 agent」上看到「跑的是哪一版、比服务器旧多少」。
 
-__version__ = "2.1.2"
+__version__ = "2.2.0"
 
 #: 本版 listener 具备的能力。服务端据此判断「这个 agent 能不能收 turn 流 / 会不会回群聊」，
 #: 也用于前端提示「你的 listener 太旧，缺少 xxx」。
@@ -44,6 +44,10 @@ CAPABILITIES: tuple[str, ...] = (
     # 接回新机，归档备份进 `memory/archive/`，自建资产（tools/、自建 Skill、runs/、
     # outputs/、CLI 原生会话）只给迁移提示、不伪称自动恢复（`docs/agent-listener.md` §工作区迁移）。
     "workspace_migration",
+    # gated native ACP transport：官方本地 adapter（dsh --profile acp / claude-agent-acp / codex-acp）
+    # 的权限档位、configOptions 校验与 usage_update used/size 上下文快照回传。
+    "native_acp",
+    "acp_context_usage",
 )
 
 #: 需要的最低 Python 版本（安装脚本据此拦一下，省得装完才发现跑不起来）。

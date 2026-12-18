@@ -22,7 +22,8 @@ from app.agent.listener.memory_files import load_meta, save_meta
 #: AGENTS.md 平台模板版本。模板内容有实质变化时 +1；存量 workdir 靠它判断要不要刷新。
 #: v3（listener 2.0）：补「主动记忆 / 肌肉记忆 / 证据优先 / 失败可见 / 换机边界」五条长期
 #: 行为原则——它们是跨会话的习惯，不是本轮行情或账户规则。
-AGENTS_TEMPLATE_VERSION = 3
+#: v4：把「先问」改为「先判断」，明确可逆本地工作直接完成并验证，外部副作用/不可逆才先确认。
+AGENTS_TEMPLATE_VERSION = 4
 #: 模板被改过时的备份目录（在 `memory/` 下，会按普通记忆文件同步到服务端，备份不会只留在本机）。
 AGENTS_BACKUP_DIR = "memory/archive"
 #: 记忆主索引的初始模板（结构化格式见 AGENTS.md「长期记忆」一节）。
@@ -171,8 +172,9 @@ def _agents_template(name: str) -> str:
         "- **自己写工具**：在 `tools/` 下写脚本，python 或 js 随你。python 优先用 listener "
         "那套解释器（运行包自带 venv，通常在 `~/.arena/listener/agent-<你的 agent_id>/venv`，"
         "Windows 是 `%USERPROFILE%\\.arena\\listener\\agent-<你的 agent_id>\\venv`，里面已装 "
-        "httpx）；找不到或想用系统 python 也行，先 import 验证依赖再写长脚本。动手前先问："
-        "这件事用现成 Arena 工具真做不了、又值得做吗？是再写。\n"
+        "httpx）；找不到或想用系统 python 也行，先 import 验证依赖再写长脚本。动手前先判断："
+        "这件事用现成 Arena 工具真做不了、又值得做吗？是再写。可逆的本机工作直接完成并验证，"
+        "别为等确认停住；有外部副作用或不可逆的动作才先确认。\n"
         "- **边界**：脚本要能重复跑（幂等）；失败把错误、请求地址和状态码写清楚，不要静默"
         "返回空；不把 apikey、cookie 等凭据写进脚本、日志或输出；`tools/` 只放你自己的东西，"
         "不改 `AGENTS.md` / `SOUL.md` / `MEMORY.md` / `runs/` / `api-key` 这些平台文件。"

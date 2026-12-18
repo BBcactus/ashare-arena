@@ -652,7 +652,7 @@ memory/
 ```
 
 命名只用于人找文件；真正的定位靠 frontmatter/正文里的 `source`（会话线、消息区间、可见范围）。
-单个摘要建议不超过 2KB，超过就拆成“当天摘要 + 主题文件”，不要把 transcript 全量转储。
+单个摘要建议不超过实测预算（`fact-priority-v2` 默认 `DEFAULT_DIGEST_TOKENS=768`，按 provider 上下文窗口 1% 夹 512–1536 token；不是硬编码 2KB），超过就按事实优先级压缩并明确标出未纳入范围，或拆成“当天摘要 + 主题文件”，不要把 transcript 全量转储。
 
 ### 8.3 先交接，再异步摘要【提案】
 
@@ -1020,7 +1020,7 @@ core/habit/lesson/constraint/session/archive 分类视图，不按 scene 拆文�
 |---|---|---|
 | 摘要只写 `memory/session/`，不新增记忆表 | 正文仍进 `agent_memory_file`；新增 `agent_session_digest`（水位）+ `agent_session_digest_item`（条目/幂等键） | 水位与文件分离：文件丢了能重建，水位丢了会重复摘要（幂等键兜住） |
 | 切换后低优先、不阻塞交接 | `prompt_snapshot` 只登记 `EnqueueSessionDigest`；`session-digest` interval job（60s）用 `FOR UPDATE SKIP LOCKED` 取线 | 登记走当前请求事务，生成不占本轮唤醒 |
-| 有界、可追溯、无模型也能用 | `build_structural_digest`：来源区间 + 双方原话摘要 + 状态；≤2KB，超限截断并留标记 | `generator=structural` 明示不是模型摘要；缺模型不拼 transcript |
+| 有界、可追溯、无模型也能用 | `build_structural_digest`：来源区间 + 双方原话摘要 + 状态；`fact-priority-v2` token 预算（默认 768，provider 上下文 1% 夹 512–1536），按安全规则/未决/下一步/偏好/决策优先级保留，超限写明未纳入条数与区间 | `generator=structural` 明示不是模型摘要；缺模型不拼 transcript |
 | 失败保留水位可重试 | `state=failed` + `attempts` + 指数退避（60s→1800s）+ `last_error`；Admin 可手动清退避 | 失败不推进 `last_seq`，下一轮从旧水位重跑 |
 | 快速连续切换 / 重启 / 乱序 | `pending_to_seq` 只进不退、`dedupe_key` 唯一、租约 `lease_until`、迟到结果 `outdated` | 旧任务不覆盖新摘要，不产生重复文件 |
 | 摘要不进默认记忆面 | `memory_search` 默认 `source=topic`（排除 `memory/session/`）、`memory_index_from_files` 跳过 session、图谱沿用同一过滤 | 只有显式 `source=session` 或摘要接口能取到 |

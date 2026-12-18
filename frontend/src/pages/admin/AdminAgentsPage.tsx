@@ -487,6 +487,24 @@ function OverviewTab({
           />
           <Field label="执行端" value={detail.engine ?? "未绑定"} />
           <Field
+            label="权限档位"
+            value={
+              detail.permission_mode?.supported
+                ? (() => {
+                    const option = detail.permission_mode?.options.find(
+                      (item) => item.value === detail.permission_mode?.value,
+                    );
+                    if (!option) return detail.permission_mode?.value ?? "未提供";
+                    return detail.permission_mode?.source === "default"
+                      ? `${option.label}（默认 full）`
+                      : option.label;
+                  })()
+                : detail.permission_mode?.status === "partial"
+                  ? "部分权限（逐请求 allow）"
+                  : "不支持权限档位"
+            }
+          />
+          <Field
             label="自动档"
             value={
               <span title={AUTO_LEVEL_RETIRED_HINT}>
@@ -632,7 +650,14 @@ function RunsTab({ agentId }: { agentId: AgentId }) {
           <RecordSection title="Token 用量">
             <RecordField label="计入预算">{formatAmountShort(selected.token_billed)}</RecordField>
             <RecordField label="计量方式">{selected.token_measured ? "实测" : "未计量（预算按估算入账）"}</RecordField>
-            <RecordField label="用量来源" mono>{selected.usage_source || "未上报"}</RecordField>
+            <RecordField label="用量来源" mono>{selected.usage_source || "未提供"}</RecordField>
+            <RecordField label="上下文用量">
+              {selected.context_used != null && selected.context_size != null
+                ? `${selected.context_used.toLocaleString("zh-CN")} / ${selected.context_size.toLocaleString("zh-CN")}`
+                : "未提供"}
+            </RecordField>
+            <RecordField label="上下文来源" mono>{selected.context_source || "未提供"}</RecordField>
+            <RecordField label="上下文时间">{selected.context_updated_at != null ? formatRecordTime(selected.context_updated_at) : "未提供"}</RecordField>
             {selected.state === "running" ? <RecordField label="进行中累计">{selected.token_live == null ? "—" : formatAmountShort(selected.token_live)}</RecordField> : null}
             <TokenBreakdown usage={selected} measuredRuns={selected.token_measured ? 1 : 0} />
           </RecordSection>

@@ -30,6 +30,7 @@ from app.agent.listener import __version__, updater
 from app.agent.listener.acp import (
     arena_mcp_servers,
     detect_adapter,
+    resolve_permission_request,
     run_acp_streaming,
     session_reuse,
 )
@@ -748,6 +749,12 @@ class Listener:
                     with contextlib.suppress(asyncio.CancelledError):
                         await sse_task
         finally:
+            with contextlib.suppress(Exception):
+                from app.agent.listener.acp.native_runtime import (
+                    close_native_acp_runtimes,
+                )
+
+                await close_native_acp_runtimes()
             await self.client.aclose()
             if self._outbox is not None:
                 self._outbox.close()
@@ -1695,6 +1702,8 @@ class Listener:
                 local_tools_allowed=snapshot["local_tools_allowed"],
                 allow_web=snapshot["allow_web"],
                 owner_user_id=snapshot.get("owner_user_id") or None,
+                permission_mode=str(snapshot.get("permission_mode") or ""),
+                permission_mode_source=str(snapshot.get("permission_mode_source") or ""),
             )
             event_delta = None
         else:
@@ -2153,7 +2162,7 @@ class Listener:
                     "snapshot_id": snapshot["snapshot_id"],
                     "variant": "resume" if resume_prompt else "full",
                     "attempt": attempt,
-                    "transport": "acp" if use_acp else "cli",
+                    "transport": active.profile.name,
                     "cli": cli,
                     "listener_version": __version__,
                 }
@@ -2172,7 +2181,7 @@ class Listener:
                 resume_prompt=resume_prompt,
                 resume_sections=resume_sections,
                 ctx=ctx,
-                transport="acp" if use_acp else "cli",
+                transport=active.profile.name,
                 cli=cli,
                 session_info={
                     "key": session_reuse.session_key(cli, line) if use_acp else "",
@@ -2231,6 +2240,14 @@ class Listener:
             )
             # 一轮任务交给传输边界：CLI / ACP / 以后的长连接机器人同一个入口。
             # daemon 只准备输入（prompt/命令/预算/会话号）并接收事件，不判断走哪个实现。
+            # 权限档位：新服务端把默认 full 折进 `permission_mode`（source=default）；
+            # 老服务端空值也按 cli 兜底 full。只有默认请求允许 adapter 未广告 full 时
+            # 降级 partial，owner 显式选择未广告即 fail-closed（见 ACP transport）。
+            permission_mode, permission_mode_default = (
+                resolve_permission_request(cli, ctx.permission_mode, ctx.permission_mode_source)
+                if active.profile.is_acp
+                else (None, False)
+            )
             request = TurnRequest(
                 prompt=prompt,
                 full_prompt=full_prompt,
@@ -2277,6 +2294,10 @@ class Listener:
                 # S3：出网总闸同理由服务端下；ACP 在 permission 回调里按它拒 WebSearch/
                 # WebFetch，CLI 路径拼进 `--disallowedTools` / codex 的 `-c`。
                 allow_web=ctx.allow_web,
+                # 逐 agent 权限档位（provider 原生 mode）：只交给 ACP adapter 校验/应用，
+                # 不写 prompt，也不在 CLI 路径生效。
+                permission_mode=permission_mode or None,
+                permission_mode_default=permission_mode_default,
             )
             try:
                 result = await active.run(
@@ -2696,7 +2717,7 @@ class Listener:
             await self.client.report_session_switch(
                 reason=reset_reason,
                 mode=session_policy.mode,
-                transport="acp" if use_acp else "cli",
+                transport=active.profile.name,
                 session_id=result.session_id or "",
             )
         elif result.load_failed:
@@ -2704,7 +2725,7 @@ class Listener:
             await self.client.report_session_switch(
                 reason="上一轮会话恢复失败（session/load），已新开会话",
                 mode=session_policy.mode,
-                transport="acp",
+                transport=active.profile.name,
                 session_id=result.session_id or "",
             )
         # 「跑到档位上限被中止」= partial：对话轮同样适用（owner 2026-11-30）——

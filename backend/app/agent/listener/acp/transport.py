@@ -371,14 +371,10 @@ def web_url_of(call: Mapping[str, Any]) -> str:
 
 
 #: WebFetch 没有可检查的 URL 时的拒因：SSRF 检查做不了就不放行（宁可不出网）。
-MISSING_WEB_URL_REASON = (
-    "WebFetch 请求里读不到目标 URL，无法做 SSRF 检查，已拒绝"
-)
+MISSING_WEB_URL_REASON = "WebFetch 请求里读不到目标 URL，无法做 SSRF 检查，已拒绝"
 
 
-async def web_call_block_reason(
-    call: Mapping[str, Any], *, allow_web: bool
-) -> str:
+async def web_call_block_reason(call: Mapping[str, Any], *, allow_web: bool) -> str:
     """web 调用该不该拒；返回空串表示放行。
 
     三层：这个 agent 的出网开关（`agent.allow_web`，缺行=开）→ 目标级 SSRF 检查
@@ -416,6 +412,47 @@ def local_tools_policy(
     return CHAT_DISALLOWED_TOOLS, LOCKED_ACP_KINDS
 
 
+#: 各 provider 默认请求的 full 模式真实 id（与后端 domain/permission_mode.py 保持一致；
+#: listener 分发包独立，不反向 import 服务端 domain）。
+DEFAULT_FULL_PERMISSION_MODES: dict[str, str] = {
+    "claude": "bypassPermissions",
+    "codex": "agent-full-access",
+}
+#: 默认 full 未广告时，仅允许按 provider 公开模式优先级降级到最宽可用模式（partial）；
+#: 显式选择绝不降级，必须 fail-closed。
+PERMISSION_FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
+    "claude": ("bypassPermissions", "auto", "acceptEdits", "default", "plan"),
+    "codex": ("agent-full-access", "agent", "workspace-write", "read-only"),
+}
+
+
+def resolve_permission_request(
+    cli: str,
+    permission_mode: str | None,
+    permission_mode_source: str = "",
+) -> tuple[str | None, bool]:
+    """返回 `(请求模式, 是否默认请求)`。
+
+    - 非空模式：`source == "default"` 是默认 full（未广告可降级 partial）；其余（显式
+      `agent` 或老调用未标 source）按显式选择处理，未广告即 fail-closed。
+    - 空模式：claude/codex 兜底默认 full；DSH/未知 provider 返回 `(None, True)`，不虚构。
+    """
+    mode = (permission_mode or "").strip()
+    if mode:
+        return mode, permission_mode_source == "default"
+    full = DEFAULT_FULL_PERMISSION_MODES.get(str(cli or ""))
+    return (full, True) if full else (None, True)
+
+
+def fallback_permission_mode(cli: str, available: Sequence[str]) -> str:
+    """默认 full 未广告时，从 adapter 实际广告的 id 里按 provider 顺序选最宽可用。"""
+    have = set(available)
+    for mode in PERMISSION_FALLBACK_ORDER.get(str(cli or ""), ()):
+        if mode in have:
+            return mode
+    return ""
+
+
 def tool_allowed(
     call: Mapping[str, Any],
     *,
@@ -450,9 +487,10 @@ def permission_outcome(
 ) -> dict[str, Any]:
     """构造 `session/request_permission` 的 result（独立函数，便于单测）。
 
-    允许的工具选 `allow_once`，禁的工具选 `reject_once`；adapter 没给一次性选项时
-    允许退到 `allow`/`reject`，但**不允许**把「拒绝」降级成 `allow_always`。
-    一个可用选项都没有时回 `cancelled`（等价于不授权）。
+    允许的工具优先选最宽的 `allow_always`，其次 `allow_once`/`allow`；禁的工具选
+    `reject_once`/`reject_always`/`reject`。只选择 adapter **明确提供**的选项（不发明
+    选项、不把拒绝降级成允许）；选项 kind 归一 `-`/`_` 以兼容 DSH 与标准 v1。
+    一个 allow 可用选项都没有时回 `cancelled`（等价于不授权），不伪造 full。
 
     `web_reason` 非空表示调用方已判定该 web 调用必须拒（SSRF / 出网关闭），
     即使 `allow_web=True` 也拒——SSRF 是目标级判定，不是开关级判定。
@@ -463,14 +501,19 @@ def permission_outcome(
     allowed = (not web_reason) and tool_allowed(
         call, disallowed=disallowed, deny_kinds=deny_kinds, allow_web=allow_web
     )
-    wanted = ("allow_once", "allow") if allowed else ("reject_once", "reject_always", "reject")
+    wanted = (
+        ("allow_always", "allow_once", "allow")
+        if allowed
+        else ("reject_once", "reject_always", "reject")
+    )
     options = params.get("options")
     if isinstance(options, Sequence):
         for kind in wanted:
             for option in options:
                 if not isinstance(option, Mapping):
                     continue
-                if str(option.get("kind") or "") != kind:
+                actual = str(option.get("kind") or "").strip().lower().replace("-", "_")
+                if actual != kind:
                     continue
                 option_id = option.get("optionId")
                 if isinstance(option_id, str) and option_id:
@@ -517,9 +560,15 @@ def classify_error(message: str) -> str:
             "401",
             "api key",
             "not signed",
+            "认证",
         )
     ):
         return "auth"
+    if any(
+        key in low
+        for key in ("insufficient balance", "insufficient_quota", "quota exceeded", "billing")
+    ):
+        return "quota"
     if any(key in low for key in ("rate limit", "ratelimit", "429", "too many request")):
         return "rate_limit"
     if any(key in low for key in ("timeout", "timed out")):
@@ -626,14 +675,26 @@ class AcpMapper:
                 payload.get("cache_read_tokens"),
                 payload.get("cache_write_tokens"),
             )
-            if not payload.get("measured") and not payload.get("cost_usd") and not any(tokens):
+            has_context = (
+                payload.get("context_used") is not None and payload.get("context_size") is not None
+            )
+            if (
+                not payload.get("measured")
+                and not payload.get("cost_usd")
+                and not any(tokens)
+                and not has_context
+            ):
                 return []
             return [AcpEvent("usage", payload, self._next("usage"))]
         if kind == "plan":
             entries = update.get("entries")
             count = len(entries) if isinstance(entries, (list, tuple)) else 0
             message = f"计划已更新（{count} 步）" if count else "计划已更新"
-            return [AcpEvent("progress", {"phase": "thinking", "message": message}, self._next("progress"))]
+            return [
+                AcpEvent(
+                    "progress", {"phase": "thinking", "message": message}, self._next("progress")
+                )
+            ]
         return []
 
     # -- 工具调用 -------------------------------------------------------
@@ -807,15 +868,46 @@ class AcpMapper:
             model = counts.get("model")
         if isinstance(model, str) and model:
             payload["model"] = model
-        # 上下文窗口用量只进日志，不进 schema（表不动）
-        used = update.get("used")
-        size = update.get("size")
-        if isinstance(used, int) and isinstance(size, int) and size > 0:
+        # 上下文窗口用量是独立事实（DSH 官方 adapter 只报 used/size、不报分项）：
+        # 只要 adapter 真给了两个整数就原样透传，不估算、不补 0；未提供就保持缺省。
+        raw_used, raw_size = update.get("used"), update.get("size")
+        used = (
+            int(raw_used)
+            if isinstance(raw_used, (int, float))
+            and not isinstance(raw_used, bool)
+            and int(raw_used) >= 0
+            else None
+        )
+        size = (
+            int(raw_size)
+            if isinstance(raw_size, (int, float))
+            and not isinstance(raw_size, bool)
+            and int(raw_size) > 0
+            else None
+        )
+        if used is not None and size is not None:
+            payload["context_used"] = used
+            payload["context_size"] = size
+            payload["context_source"] = "acp_usage_update"
+            payload["context_updated_at"] = round(time.time(), 3)
             logger.debug("ACP 上下文窗口 %d/%d (%.0f%%)", used, size, used / size * 100)
+        elif used is not None or size is not None:
+            logger.warning("ACP usage_update 上下文窗口不完整，已忽略 used=%r size=%r", used, size)
         return payload
 
 
 def token_usage_of(payload: Mapping[str, Any]) -> TokenUsage:
+    used = payload.get("context_used")
+    size = payload.get("context_size")
+    has_context = (
+        isinstance(used, int)
+        and not isinstance(used, bool)
+        and used >= 0
+        and isinstance(size, int)
+        and not isinstance(size, bool)
+        and size > 0
+    )
+    at = payload.get("context_updated_at")
     return TokenUsage(
         input=_int(payload.get("input_tokens")),
         output=_int(payload.get("output_tokens")),
@@ -823,6 +915,14 @@ def token_usage_of(payload: Mapping[str, Any]) -> TokenUsage:
         cache_write=_int(payload.get("cache_write_tokens")),
         measured=bool(payload.get("measured")),
         source="acp",
+        context_used=int(used) if has_context else None,
+        context_size=int(size) if has_context else None,
+        context_source="acp_usage_update" if has_context else "",
+        context_at=(
+            float(at)
+            if has_context and isinstance(at, (int, float)) and not isinstance(at, bool)
+            else None
+        ),
     )
 
 
@@ -890,6 +990,84 @@ LOAD_FAILED_NOTICE = (
 )
 
 
+#: 允许由本产品按 Agent 配置主动设置的 ACP config option（只认 adapter 实际广告的）。
+#: 权限档位不走 config option 的 `mode`（DSH 不广告；Claude/Codex 的 ACP 客户端模式
+#: 由各自 adapter 暴露，未在此路径硬造）。model/reasoning_effort 是 DSH 官方广告的
+#: 两个标准 select（`MODEL_CONFIG_ID` / `REASONING_CONFIG_ID`）。
+ALLOWED_CONFIG_OPTION_IDS = frozenset({"model", "reasoning_effort"})
+
+
+def _config_option_values(option: Mapping[str, Any]) -> set[str]:
+    values: set[str] = set()
+    raw = option.get("options")
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            if isinstance(item.get("options"), Sequence):
+                for sub in item.get("options") or []:
+                    if isinstance(sub, Mapping) and isinstance(sub.get("value"), str):
+                        values.add(str(sub["value"]))
+            elif isinstance(item.get("value"), str):
+                values.add(str(item["value"]))
+    return values
+
+
+def normalize_config_options(raw: Any) -> list[dict[str, Any]]:
+    """把 adapter 广告的 `configOptions` 收成纯 JSON 形状（不信任未知字段）。"""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    options: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        option_id = item.get("id")
+        option_type = item.get("type")
+        if not isinstance(option_id, str) or not option_id:
+            continue
+        if option_type not in ("select", "boolean"):
+            continue
+        current = item.get("currentValue")
+        if option_type == "select" and not isinstance(current, str):
+            continue
+        if option_type == "boolean" and not isinstance(current, bool):
+            continue
+        desc = item.get("description")
+        options.append(
+            {
+                "id": option_id,
+                "name": str(item.get("name") or option_id),
+                "description": desc if isinstance(desc, str) else "",
+                "type": option_type,
+                "category": str(item.get("category") or ""),
+                "currentValue": current,
+                "values": sorted(_config_option_values(item)) if option_type == "select" else [],
+            }
+        )
+    return options
+
+
+def validate_config_value(
+    advertised: Sequence[Mapping[str, Any]], config_id: str, value: Any
+) -> Mapping[str, Any]:
+    """只允许设置 adapter 实际广告的 `model` / `reasoning_effort` 且值在广告选项里。"""
+    if config_id not in ALLOWED_CONFIG_OPTION_IDS:
+        raise AcpProtocolError(
+            f"不支持设置 config option {config_id!r}（仅允许 model / reasoning_effort）"
+        )
+    option = next((o for o in advertised if o.get("id") == config_id), None)
+    if option is None:
+        raise AcpProtocolError(f"adapter 未广告 config option {config_id!r}")
+    if option.get("type") == "select":
+        if not isinstance(value, str) or value not in (option.get("values") or ()):
+            raise AcpProtocolError(
+                f"config option {config_id!r} 的值 {value!r} 不在 adapter 广告的选项内"
+            )
+    elif option.get("type") == "boolean" and not isinstance(value, bool):
+        raise AcpProtocolError(f"config option {config_id!r} 需要布尔值")
+    return option
+
+
 async def run_acp_streaming(
     *,
     cli: str,
@@ -922,18 +1100,27 @@ async def run_acp_streaming(
     local_tools_allowed: bool = True,
     allow_web: bool = False,
     soft_timeout: float | None = None,
+    config_values: Mapping[str, str | bool] | None = None,
+    permission_mode: str | None = None,
+    permission_mode_default: bool = False,
 ) -> RunResult:
     """起一个 ACP adapter 跑完一轮，回调形状与 `run_cli_streaming` 对齐。
 
     和 CLI 传输的差异只在这里：prompt 走 `session/prompt`，输出走 `session/update`
     通知；`result.stdout` 永远为空（ACP 没有 stdout 正文），正文由 `on_text` 流出。
 
-    **跨轮复用**：`resume_session_id` 非空且 adapter 声明了 `loadSession` 时，先
-    `session/load` 接上次的会话，成功后用 `resume_prompt`（增量）而不是 `prompt`
-    （全量 prompt）。任何失败（不支持/会话不存在/协议错/超时）都降级：
+    **跨轮复用**：`resume_session_id` 非空时，adapter 声明 `loadSession` 走
+    `session/load`；未声明但 `sessionCapabilities.resume` 存在（官方 DSH ACP v1
+    adapter）走 `session/resume`（参数 `{sessionId,cwd,mcpServers}`）。成功后用
+    `resume_prompt`（增量）而不是 `prompt`（全量 prompt）。任何失败（不支持/会话
+    不存在/协议错/超时）都降级：
     - 普通失败：同一个 adapter 进程里 `session/new` 新开，并给一条 progress；
     - 超时：adapter 可能卡住，杀进程后抛 `AcpReuseTimeout`，由 daemon 换新进程重跑
       （`error_code=reuse_timeout`），不让复用把整轮拖死。
+
+    `config_values` 只允许设置 adapter 会话实际广告的 `model` / `reasoning_effort`
+    选项；未知 id、未广告或不在广告枚举内的值一律抛 `AcpProtocolError`（不降级、
+    不把猜测值发给 adapter）。
     """
     started = time.monotonic()
     argv = spawn_argv(command)
@@ -1015,9 +1202,7 @@ async def run_acp_streaming(
 
     async def request(method: str, params: Mapping[str, Any]) -> dict[str, Any]:
         request_id = new_request_id()
-        future: asyncio.Future[dict[str, Any]] = (
-            asyncio.get_running_loop().create_future()
-        )
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         pending[request_id] = future
         await write_message(
             {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
@@ -1103,6 +1288,27 @@ async def run_acp_streaming(
                 deny_kinds=deny_kinds,
                 allow_web=allow_web,
                 web_reason=web_reason,
+            )
+            outcome = result.get("outcome")
+            outcome_kind = (
+                str(outcome.get("outcome") or "")
+                if isinstance(outcome, Mapping)
+                else str(outcome or "")
+            )
+            option_id = str(outcome.get("optionId") or "") if isinstance(outcome, Mapping) else ""
+            # 权限决定审计：只记工具名/类别/判定，不落 rawInput（可能含路径或密钥）。
+            logger.info(
+                "ACP 权限决定 cli=%s session=%s tool=%s kind=%s outcome=%s option=%s "
+                "allow_web=%s web_block=%s local_tools_allowed=%s",
+                cli,
+                status["session_id"] or "-",
+                redact_secrets(str(call.get("title") or tool_name_of(call) or "-"))[:120],
+                str(call.get("kind") or "-")[:32],
+                outcome_kind or "cancelled",
+                option_id or "-",
+                bool(allow_web),
+                bool(web_reason),
+                bool(local_tools_allowed),
             )
             await write_message({"jsonrpc": "2.0", "id": request_id, "result": result})
             return
@@ -1266,6 +1472,14 @@ async def run_acp_streaming(
     # 真实的超时/崩溃原因整个盖掉，用户只看到「这轮失败」）。
     # item 243 S1b：`session/load` 失败、已退回 `session/new` 全量（回退率要能算）。
     load_failed = False
+    advertised_configs: list[dict[str, Any]] = []
+    active_permission_mode = ""
+    available_permission_modes: list[str] = []
+    permission_mode_status = ""
+    permission_mode_detail = ""
+    requested_mode, requested_default = resolve_permission_request(
+        cli, permission_mode, "default" if permission_mode_default else ""
+    )
     try:
         init = await _wait_handshake(
             request(
@@ -1285,16 +1499,23 @@ async def run_acp_streaming(
         protocol_version = init.get("protocolVersion")
         if protocol_version not in (None, ACP_PROTOCOL_VERSION):
             logger.warning("ACP adapter 协商到协议版本 %s（本端只实现 v1）", protocol_version)
+        # 认证缺失 fail-closed：不调用 CLI 登录、不读取私有凭证，也不走 auth 登录流程。
+        auth_methods = init.get("authMethods")
+        if isinstance(auth_methods, (list, tuple)) and auth_methods:
+            raise AcpProtocolError(
+                "ACP adapter 要求认证（authMethods 非空）；native 路径不读取 CLI 凭据，"
+                "请用产品受控配置完成认证"
+            )
         capabilities = init.get("agentCapabilities")
         # item 227：adapter 是否支持把静态段追加进 system 提示词。探测失败只降级 inline。
         system_capable = supports_system_prompt_append(capabilities)
         mcp_caps = (
             capabilities.get("mcpCapabilities") if isinstance(capabilities, Mapping) else None
         )
-        supports_http_mcp = bool(
-            isinstance(mcp_caps, Mapping) and mcp_caps.get("http")
+        supports_http_mcp = bool(isinstance(mcp_caps, Mapping) and mcp_caps.get("http"))
+        servers: list[dict[str, Any]] = (
+            [dict(server) for server in mcp_servers] if supports_http_mcp else []
         )
-        servers = list(mcp_servers) if supports_http_mcp else []
         if servers:
             # codex 的配置里已有同名 MCP 时它会整轮丢掉我们这份：改名后照传（见 codex_mcp）
             servers, mcp_notice = avoid_mcp_name_conflict(servers, cli=cli)
@@ -1312,14 +1533,22 @@ async def run_acp_streaming(
         # 跨轮复用：先 `session/load` 接上一轮的 adapter 会话（协议见 ACP v1
         # session-setup#loading-sessions，参数 {cwd, mcpServers, sessionId}）。
         # 复用只是省一次上下文重灌，失败必须降级而不是让本轮失败。
+        session_caps = (
+            capabilities.get("sessionCapabilities") if isinstance(capabilities, Mapping) else None
+        )
+        can_load = bool(
+            isinstance(capabilities, Mapping) and capabilities.get("loadSession") is True
+        )
+        can_resume = bool(
+            isinstance(session_caps, Mapping) and isinstance(session_caps.get("resume"), Mapping)
+        )
+        resume_method = "session/load" if can_load else ("session/resume" if can_resume else "")
+        session_result: Mapping[str, Any] = {}
         if resume_session_id:
-            if not (
-                isinstance(capabilities, Mapping)
-                and capabilities.get("loadSession") is True
-            ):
+            if not resume_method:
                 load_failed = True
                 logger.info(
-                    "ACP adapter 未声明 loadSession，本轮新开会话（cli=%s session=%s）",
+                    "ACP adapter 未声明 loadSession/sessionCapabilities.resume，本轮新开会话（cli=%s session=%s）",
                     cli,
                     resume_session_id,
                 )
@@ -1336,16 +1565,19 @@ async def run_acp_streaming(
                     "mcpServers": servers,
                 }
                 try:
-                    await asyncio.wait_for(
-                        request("session/load", load_params),
+                    session_result = await asyncio.wait_for(
+                        request(resume_method, load_params),
                         timeout=min(timeout, SESSION_LOAD_TIMEOUT_SECONDS),
                     )
+                    if not isinstance(session_result, Mapping):
+                        session_result = {}
                     acp_session_id = resume_session_id
                     status["session_reused"] = True
                     system_channel = SYSTEM_CHANNEL_REUSED
                     logger.info(
-                        "ACP 会话复用成功：cli=%s adapter_session=%s origin_session=%s",
+                        "ACP 会话复用成功：cli=%s method=%s adapter_session=%s origin_session=%s",
                         cli,
+                        resume_method,
                         acp_session_id,
                         session_id or "-",
                     )
@@ -1354,11 +1586,9 @@ async def run_acp_streaming(
                 except TimeoutError:
                     # load 卡住 = 进程可能已卡死：继续在同一进程里 new 会再卡一次，
                     # 杀干净交给 daemon 换新进程、不带复用号重跑（error_code=reuse_timeout）
-                    logger.warning(
-                        "ACP 会话复用超时（session=%s），放弃本进程", resume_session_id
-                    )
+                    logger.warning("ACP 会话复用超时（session=%s），放弃本进程", resume_session_id)
                     await _kill_tree(process)
-                    raise AcpReuseTimeout("session/load 超时") from None
+                    raise AcpReuseTimeout(f"{resume_method} 超时") from None
                 except (
                     _AcpRpcError,
                     AcpProtocolError,
@@ -1374,6 +1604,7 @@ async def run_acp_streaming(
                     # 复用过闸通过、但 `session/load` 真的失败了——这是「回退全量」的
                     # 唯一来源，记下来才能算回退率（超时那条路径直接换进程重跑，另算）。
                     load_failed = True
+                    session_result = {}
                     if on_progress is not None:
                         await on_progress("上一轮会话不可用，已新开本轮会话")
         if not acp_session_id:
@@ -1421,8 +1652,150 @@ async def run_acp_streaming(
             )
             if not acp_session_id:
                 raise AcpProtocolError("session/new 没有返回 sessionId")
+            session_result = new_session
             system_channel = new_channel
         status["session_id"] = acp_session_id
+        advertised_configs = normalize_config_options(
+            session_result.get("configOptions") if isinstance(session_result, Mapping) else None
+        )
+        if config_values:
+            for config_id, value in config_values.items():
+                validate_config_value(advertised_configs, config_id, value)
+            for config_id, value in config_values.items():
+                config_params: dict[str, Any] = {
+                    "sessionId": acp_session_id,
+                    "configId": config_id,
+                    "value": value,
+                }
+                option_type = next(
+                    item.get("type") for item in advertised_configs if item.get("id") == config_id
+                )
+                if option_type == "boolean":
+                    config_params["type"] = "boolean"
+                config_result = await _wait_handshake(
+                    request("session/set_config_option", config_params),
+                    phase="session/set_config_option",
+                    budget=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                )
+                updated_configs = normalize_config_options(
+                    config_result.get("configOptions")
+                    if isinstance(config_result, Mapping)
+                    else None
+                )
+                if not updated_configs:
+                    raise AcpProtocolError("session/set_config_option 没有返回 configOptions")
+                advertised_configs = updated_configs
+            logger.info(
+                "ACP 会话配置已设置：cli=%s session=%s keys=%s",
+                cli,
+                acp_session_id,
+                ",".join(sorted(config_values)),
+            )
+        # 权限档位（provider 原生 mode id）：默认 full（Claude bypassPermissions / Codex
+        # agent-full-access）或 owner 显式选择。必须由该 adapter 在本次会话广告的
+        # availableModes 校验，并调用 session/set_mode 后核对 currentModeId。
+        # - 广告 full → 用真实 id 应用并核对，status=in_effect；
+        # - 默认 full 未广告 → 仅按 provider 优先级降级到最宽可用 mode，status=partial；
+        # - 显式模式未广告 / set_mode 未生效 → fail-closed（绝不写 prompt 冒充、不退回 CLI）。
+        raw_modes = session_result.get("modes") if isinstance(session_result, Mapping) else None
+        raw_available = raw_modes.get("availableModes") if isinstance(raw_modes, Mapping) else None
+        if isinstance(raw_available, (list, tuple)):
+            for entry in raw_available:
+                if isinstance(entry, Mapping) and entry.get("id"):
+                    available_permission_modes.append(str(entry["id"]))
+        current_mode = (
+            str(raw_modes.get("currentModeId") or "") if isinstance(raw_modes, Mapping) else ""
+        )
+        active_permission_mode = current_mode
+        if requested_mode:
+            target_mode = requested_mode
+            if not available_permission_modes:
+                if requested_default:
+                    permission_mode_status = "unsupported"
+                    permission_mode_detail = (
+                        f"默认 full 模式 {requested_mode!r} 不可用：adapter 未广告任何权限模式"
+                    )
+                    logger.info(
+                        "ACP 默认权限档位未生效（adapter 无 modes）：cli=%s session=%s requested=%s",
+                        cli,
+                        acp_session_id,
+                        requested_mode,
+                    )
+                else:
+                    raise AcpProtocolError(
+                        f"该 ACP adapter 不广告权限模式，拒绝请求的 mode={requested_mode}"
+                    )
+            else:
+                if target_mode not in available_permission_modes:
+                    if requested_default:
+                        fallback = fallback_permission_mode(cli, available_permission_modes)
+                        if not fallback:
+                            permission_mode_status = "unsupported"
+                            permission_mode_detail = (
+                                f"默认 full 模式 {requested_mode!r} 与可用模式 "
+                                f"{','.join(available_permission_modes)} 无匹配降级"
+                            )
+                            target_mode = ""
+                        else:
+                            target_mode = fallback
+                    else:
+                        raise AcpProtocolError(
+                            f"请求的权限模式 {requested_mode!r} 不在 adapter 广告的 "
+                            f"availableModes（{','.join(available_permission_modes)}）内"
+                        )
+                if target_mode:
+                    mode_result = await _wait_handshake(
+                        request(
+                            "session/set_mode",
+                            {"sessionId": acp_session_id, "modeId": target_mode},
+                        ),
+                        phase="session/set_mode",
+                        budget=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                    )
+                    if isinstance(mode_result, Mapping) and isinstance(
+                        mode_result.get("modes"), Mapping
+                    ):
+                        updated_modes = mode_result["modes"]
+                        current_mode = str(updated_modes.get("currentModeId") or target_mode)
+                    else:
+                        current_mode = target_mode
+                    if current_mode != target_mode:
+                        raise AcpProtocolError(
+                            f"session/set_mode 未生效：请求 {target_mode!r}，"
+                            f"adapter 实际 {current_mode!r}"
+                        )
+                    active_permission_mode = current_mode
+                    if target_mode == requested_mode:
+                        permission_mode_status = "in_effect"
+                        permission_mode_detail = ""
+                    else:
+                        permission_mode_status = "partial"
+                        permission_mode_detail = (
+                            f"默认 full 模式 {requested_mode!r} 未被 adapter 广告；"
+                            f"已应用最宽可用模式 {target_mode!r}"
+                        )
+                    logger.info(
+                        "ACP 权限档位已设置：cli=%s session=%s requested=%s mode=%s status=%s",
+                        cli,
+                        acp_session_id,
+                        requested_mode,
+                        active_permission_mode,
+                        permission_mode_status,
+                    )
+        elif cli == "dsh":
+            # DSH 没有 modes：权限只能逐次 request_permission 选择 adapter 明确提供的
+            # 最宽 allow；有 allow 才允许，没有就 cancelled，不可能冒充 full mode。
+            permission_mode_status = "partial"
+            permission_mode_detail = (
+                "DSH 无权限模式；工具请求仅在 request_permission 明确提供 allow 时自动选最宽 allow"
+            )
+        if permission_mode_status == "partial" and permission_mode_detail:
+            logger.info(
+                "ACP 权限档位真实能力为 partial：cli=%s session=%s %s",
+                cli,
+                acp_session_id,
+                permission_mode_detail,
+            )
         logger.info(
             "ACP 会话%s：cli=%s session=%s adapter_session=%s mcp=%d origin_session=%s",
             "已复用" if status["session_reused"] else "已建立",
@@ -1446,29 +1819,20 @@ async def run_acp_streaming(
                 SystemPromptState(
                     # 上轮没有 system 的续用轮实际把静态段放进用户消息：通道记 inline，
                     # 不再假装是 reused（Admin 才能看懂「复用了会话但 system 不在会话里」）。
-                    channel=(
-                        SYSTEM_CHANNEL_INLINE
-                        if resumed_without_system
-                        else system_channel
-                    ),
+                    channel=(SYSTEM_CHANNEL_INLINE if resumed_without_system else system_channel),
                     context_session_id=acp_session_id,
                     load_failed=load_failed,
                     session_reused=bool(status["session_reused"]),
-                    resume_supported=bool(
-                        isinstance(capabilities, Mapping)
-                        and capabilities.get("loadSession") is True
-                    ),
+                    resume_supported=bool(can_load or can_resume),
                 )
             )
-        prompt_text = prompt if resumed_without_system else (
-            resume_prompt if used_resume else prompt
+        prompt_text = (
+            prompt if resumed_without_system else (resume_prompt if used_resume else prompt)
         )
         if system_channel != SYSTEM_CHANNEL_INLINE and not resumed_without_system:
             # 静态段已经在会话的 system 里（本轮新注入，或上一轮遗留），用户消息只发动态段；
             # 动态段为空时只发一个短触发语，绝不能把 system prompt 再塞进用户消息。
-            dynamic_text = (
-                resume_prompt_dynamic if used_resume else prompt_dynamic
-            )
+            dynamic_text = resume_prompt_dynamic if used_resume else prompt_dynamic
             prompt_text = dynamic_text or "请根据会话中的 system prompt 处理本轮唤醒。"
         if load_failed:
             # 复用判定通过但 load 真的失败：本轮按新会话全量跑，交接卡（只在计划换会话时
@@ -1523,7 +1887,7 @@ async def run_acp_streaming(
         status["error_code"] = "crash"
     except AcpProtocolError as exc:
         status["error"] = redact_secrets(str(exc))
-        status["error_code"] = "protocol"
+        status["error_code"] = classify_error(str(exc))
     except AcpReuseTimeout as exc:
         # 复用超时不是本轮失败：daemon 看到这个 code 会换新进程、不带复用号重跑
         status["error"] = redact_secrets(str(exc))
@@ -1612,6 +1976,12 @@ async def run_acp_streaming(
         load_failed=load_failed,
         error_code=str(status["error_code"]),
         prompt_started=bool(status["prompt_started"]),
+        config_options=advertised_configs,
+        permission_mode=active_permission_mode,
+        available_permission_modes=available_permission_modes,
+        permission_mode_requested=requested_mode or "",
+        permission_mode_status=permission_mode_status,
+        permission_mode_detail=permission_mode_detail,
     )
 
 

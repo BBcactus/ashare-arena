@@ -59,8 +59,15 @@ class TokenUsage:
     cache_write: int = 0
     measured: bool = False
     #: 数据来源标记，落 `run_record.usage_source`：claude-result / claude-stream /
-    #: codex-turn / claude-stream-cutoff …
+    #: codex-turn / claude-stream-cutoff / acp …
     source: str = ""
+    #: ACP `usage_update` 上报的上下文窗口用量（used/size）。None = 该来源未提供，
+    #: **不是 0**；只有 adapter 实际发了这两个整数才带。
+    context_used: int | None = None
+    context_size: int | None = None
+    context_source: str = ""
+    #: 上下文快照的到达时刻（Unix 秒，wall clock）；没有快照为 None。
+    context_at: float | None = None
 
     @property
     def total(self) -> int:
@@ -108,10 +115,44 @@ class TokenUsage:
         给终值；直接覆盖会把已知的 input 抹成 0，直接相加又会把上下文算很多遍。
         逐项取大最稳（缓存与输出都是单调不减的累计量）。
         """
-        if other.measured and not self.measured:
-            return other
+        # 上下文窗口快照独立于 token 分项：DSH 只给 used/size、不给分项时
+        # `measured=False` 也必须把快照留下（最新快照覆盖旧值，不是相加）。
+        ctx = {
+            "context_used": other.context_used
+            if other.context_used is not None
+            else self.context_used,
+            "context_size": other.context_size
+            if other.context_size is not None
+            else self.context_size,
+            "context_source": other.context_source or self.context_source,
+            "context_at": other.context_at if other.context_at is not None else self.context_at,
+        }
         if not other.measured:
-            return self
+            if not self.measured:
+                return TokenUsage(
+                    measured=False,
+                    source=self.source or other.source,
+                    **ctx,
+                )
+            return TokenUsage(
+                input=self.input,
+                output=self.output,
+                cache_read=self.cache_read,
+                cache_write=self.cache_write,
+                measured=True,
+                source=self.source,
+                **ctx,
+            )
+        if not self.measured:
+            return TokenUsage(
+                input=other.input,
+                output=other.output,
+                cache_read=other.cache_read,
+                cache_write=other.cache_write,
+                measured=True,
+                source=other.source or self.source,
+                **ctx,
+            )
         return TokenUsage(
             input=max(self.input, other.input),
             output=max(self.output, other.output),
@@ -119,6 +160,7 @@ class TokenUsage:
             cache_write=max(self.cache_write, other.cache_write),
             measured=True,
             source=other.source or self.source,
+            **ctx,
         )
 
     def plus(self, other: TokenUsage) -> TokenUsage:
@@ -127,10 +169,38 @@ class TokenUsage:
         与 `grown` 的分工：同一次调用内的多条快照取大（`grown`），跨调用才相加（这里）。
         混用会把上下文算很多遍，或者把前几次调用整个漏掉。
         """
+        ctx = {
+            "context_used": other.context_used
+            if other.context_used is not None
+            else self.context_used,
+            "context_size": other.context_size
+            if other.context_size is not None
+            else self.context_size,
+            "context_source": other.context_source or self.context_source,
+            "context_at": other.context_at if other.context_at is not None else self.context_at,
+        }
         if not other.measured:
-            return self
+            if not self.measured:
+                return TokenUsage(measured=False, source=self.source or other.source, **ctx)
+            return TokenUsage(
+                input=self.input,
+                output=self.output,
+                cache_read=self.cache_read,
+                cache_write=self.cache_write,
+                measured=True,
+                source=self.source,
+                **ctx,
+            )
         if not self.measured:
-            return other
+            return TokenUsage(
+                input=other.input,
+                output=other.output,
+                cache_read=other.cache_read,
+                cache_write=other.cache_write,
+                measured=True,
+                source=other.source or self.source,
+                **ctx,
+            )
         return TokenUsage(
             input=self.input + other.input,
             output=self.output + other.output,
@@ -138,16 +208,32 @@ class TokenUsage:
             cache_write=self.cache_write + other.cache_write,
             measured=True,
             source=other.source or self.source,
+            **ctx,
         )
 
-    def wire(self) -> dict[str, int | str]:
-        """进 `wake.done` 的字段（未计量时**只带标**，不带 0 计数）。"""
+    def wire(self) -> dict[str, int | str | float]:
+        """进 `wake.done` 的字段（未计量时**只带标**，不带 0 计数）。
+
+        上下文窗口 used/size 是独立的可选事实：只有 adapter 真报了才带，
+        未报就不带（服务端保持 NULL / 展示「未提供」，绝不补 0）。
+        """
         if not self.measured:
-            return {"usage_source": self.source or "unmeasured"}
-        return {
-            "token_input": self.input,
-            "token_output": self.output,
-            "token_cache_read": self.cache_read,
-            "token_cache_write": self.cache_write,
-            "usage_source": self.source,
-        }
+            wire: dict[str, int | str | float] = {
+                "usage_source": self.source or "unmeasured"
+            }
+        else:
+            wire = {
+                "token_input": self.input,
+                "token_output": self.output,
+                "token_cache_read": self.cache_read,
+                "token_cache_write": self.cache_write,
+                "usage_source": self.source,
+            }
+        if self.context_used is not None and self.context_size is not None:
+            wire["context_used"] = self.context_used
+            wire["context_size"] = self.context_size
+            if self.context_source:
+                wire["context_source"] = self.context_source
+            if self.context_at is not None:
+                wire["context_updated_at"] = self.context_at
+        return wire
