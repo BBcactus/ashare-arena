@@ -841,6 +841,25 @@ export function useClearModelSelection(agentId: AgentId | null) {
   });
 }
 
+/**
+ * 群聊失败行等多 agent 场景：按调用参数清除目标 agent 的模型覆盖（幂等；只清 selected_value）。
+ * 固定 agent 的私聊头/选择器继续用 `useClearModelSelection(agentId)`。
+ */
+export function useClearAgentModelSelection() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (agentId: AgentId) =>
+      apiDelete<ToolResult<ModelSelectionResult>>("/agent/model-selection", undefined, {
+        agentId,
+      }).then((result) => result.fact!),
+    onSuccess: (data, agentId) => {
+      const key = ["agent", "model-selection", agentId];
+      qc.setQueryData(key, data);
+      void qc.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
 /** 手动刷新模型目录：登记预检请求，listener 下一拍心跳执行，结果经轮询自动回填。 */
 export function useRefreshModelSelection(agentId: AgentId) {
   const qc = useQueryClient();

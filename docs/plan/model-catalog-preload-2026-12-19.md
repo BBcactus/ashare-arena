@@ -135,7 +135,8 @@ code_anchor: [backend/app/agent/domain/model_selection.py, backend/app/agent/app
   （不启停本地工具/skills、不伪造 DSH 能力）；未知通知忽略。native 常驻连接把通知写回该会话状态并刷新后续/轮末
   `report_model_options`；streaming 同步更新本轮 `RunResult.config_options`。通知仍记 `turn_session`，不产生虚假预检来源。
 - **前端**：模型选择器展示当前 `mode`（跟随本地默认/已覆盖本地默认）、本地观测当前值与覆盖值；提供「恢复跟随本地默认」
-  一键清除；失效覆盖与 `model_override_invalid` 失败行展示可操作中文错误与重置入口，不静默退化。
+  一键清除；失效覆盖与 `model_override_invalid` 失败行（私聊及群聊历史失败行/未物化流式失败占位，按目标 agent 清除与回显错误）
+  展示可操作中文错误与重置入口，不显示「重新发送…」，不静默退化。
 - **边界**：DSH 仍无 `session/options` 预检，首轮前目录 `unknown`；继承 overlay 只翻译 provider/显式默认模型，profile
   变更需 overlay/argv 变化触发 native 换进程或重启；临时 overlay 为系统临时目录、硬崩可能残留（由系统清理）。
   本节为落地追加记录；其余章节是调研时点快照，最新口径以 `docs/agent-listener.md` §13.8 为准。

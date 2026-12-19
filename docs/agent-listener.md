@@ -994,8 +994,9 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
    显式覆盖、不会自动跟随新本地默认，需用选择器或该 `DELETE` 一键清除；`selection_valid=false`（观测目录已不含已选值，或目录未知/不支持）
    一律 fail-closed，不静默回退到别的模型：视图给 `override_error`（`code=model_override_invalid`、
    可操作中文提示、`action=reselect_or_follow_local`、当前 `observed_current`），daemon 在调用
-   adapter 前直接以 `error_code=model_override_invalid` 失败（不重试、不降级 CLI）；前端在选择器与
-   失败行提供「恢复跟随本地默认/重选」入口，错误码专用分类，不误判为可重试不确定错误。
+   adapter 前直接以 `error_code=model_override_invalid` 失败（不重试、不降级 CLI）；前端在选择器、私聊失败行与群聊失败行
+   （历史消息按 `sender_id`、未物化流式占位按 `turnAgents` 的 agentId；清除中/错误只回显目标 agent，不提供「重新发送…」）
+   提供「恢复跟随本地默认/重选」入口，错误码专用分类，不误判为可重试不确定错误。
    目录与 `currentValue` 观测随 ACP 通知刷新：`session/update` 的 `config_option_update` 用回包
    `configOptions` 覆盖会话观测（`config_options_observed=true`），`current_mode_update` 只记录通知值、
    **不改本轮权限模式/`availableModes` 门控**（权限仍只认握手/显式 `session/set_mode` 路径），

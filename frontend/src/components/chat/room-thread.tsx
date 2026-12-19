@@ -7,6 +7,7 @@ import {
   CornerUpLeft,
   Loader2,
   MinusCircle,
+  RotateCcw,
   Trash2,
 } from "lucide-react";
 
@@ -31,10 +32,15 @@ import { canRecallMessage } from "@/lib/chat-recall";
 import {
   failureCategoryLabel,
   failureRecoveryNotice,
+  isModelOverrideInvalid,
   originalPromptForFailure,
   parseMessageFailure,
   type MessageFailure,
 } from "@/lib/chat-failure";
+import {
+  roomModelResetProps,
+  type RoomModelResetError,
+} from "@/lib/room-model-reset";
 import { formatMessageTime } from "@/lib/conversation-types";
 import {
   materializedBatchIds,
@@ -81,6 +87,12 @@ export interface RoomThreadProps {
     failure: MessageFailure;
   }) => void;
   retryingFailure?: boolean;
+  /** 覆盖失效时清除指定 agent 的模型覆盖，恢复跟随本地默认（群聊多 agent，按失败行目标传） */
+  onResetModelOverride?: (agentId: AgentId) => void;
+  /** 正在清除覆盖的 agent id；只有该 agent 的失败行显示「清除中…」并禁用 */
+  resettingModelOverrideAgentId?: string | null;
+  /** 清除覆盖失败；只有对应 agent 的失败行用 `role=alert` 显示 */
+  resetModelOverrideError?: RoomModelResetError | null;
 }
 
 const EMPTY_TURN_STATES: ReadonlyMap<string, TurnStreamState> = new Map();
@@ -269,6 +281,9 @@ function MessageRow({
   failure = null,
   onRetryFailure,
   retryingFailure = false,
+  onResetModelOverride,
+  resettingModelOverrideAgentId = null,
+  resetModelOverrideError = null,
 }: {
   message: RoomMessageItem;
   names: Map<string, string>;
@@ -285,6 +300,9 @@ function MessageRow({
   failure?: MessageFailure | null;
   onRetryFailure?: () => void;
   retryingFailure?: boolean;
+  onResetModelOverride?: (agentId: AgentId) => void;
+  resettingModelOverrideAgentId?: string | null;
+  resetModelOverrideError?: RoomModelResetError | null;
 }) {
   const isUser = message.sender === "user";
   const isSystem = message.sender === "system";
@@ -341,6 +359,12 @@ function MessageRow({
   }
 
   if (failure) {
+    const reset = roomModelResetProps(
+      typeof message.sender_id === "string" ? message.sender_id : null,
+      onResetModelOverride,
+      resettingModelOverrideAgentId,
+      resetModelOverrideError,
+    );
     return (
       <div
         id={`msg-${message.id}`}
@@ -354,6 +378,9 @@ function MessageRow({
           authorName={author}
           onRetry={onRetryFailure}
           retrying={retryingFailure}
+          onResetModelOverride={reset.onResetModelOverride}
+          resettingModelOverride={reset.resettingModelOverride}
+          resetModelOverrideError={reset.resetModelOverrideError}
         />
       </div>
     );
@@ -511,15 +538,30 @@ function MessageRow({
  */
 function RoomTurnBubble({
   name,
+  agentId,
   stream,
+  onResetModelOverride,
+  resettingModelOverrideAgentId = null,
+  resetModelOverrideError = null,
 }: {
   name: string;
+  agentId?: string | null;
   stream: TurnStreamState;
+  onResetModelOverride?: (agentId: AgentId) => void;
+  resettingModelOverrideAgentId?: string | null;
+  resetModelOverrideError?: RoomModelResetError | null;
 }) {
   const { showTools } = useChatDisplay();
   const { cards } = splitBlocks(stream.blocks);
   const running = stream.status === "streaming" || stream.status === "cancelling";
   const failed = stream.status === "error";
+  const overrideInvalid = isModelOverrideInvalid(stream.failure);
+  const reset = roomModelResetProps(
+    agentId,
+    onResetModelOverride,
+    resettingModelOverrideAgentId,
+    resetModelOverrideError,
+  );
   const hasText = stream.text.trim().length > 0;
   const hasThinking = stream.thinking.trim().length > 0 || stream.thinkingRedacted;
   const visibleTools = showTools ? stream.tools.length : 0;
@@ -582,7 +624,32 @@ function RoomTurnBubble({
                 错误类别：{failureCategoryLabel(stream.failure.code)}
               </p>
             ) : null}
-            {stream.failure ? (
+            {overrideInvalid ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {reset.onResetModelOverride ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 gap-1 px-2 text-[11px]"
+                    disabled={reset.resettingModelOverride}
+                    onClick={reset.onResetModelOverride}
+                  >
+                    {reset.resettingModelOverride ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : (
+                      <RotateCcw className="size-3" />
+                    )}
+                    {reset.resettingModelOverride ? "清除中…" : "恢复跟随本地默认"}
+                  </Button>
+                ) : null}
+                {reset.resetModelOverrideError ? (
+                  <span role="alert" className="text-[11px] text-destructive">
+                    {reset.resetModelOverrideError}
+                  </span>
+                ) : null}
+              </div>
+            ) : stream.failure ? (
               <p className="text-amber-700 dark:text-amber-300">
                 {failureRecoveryNotice(stream.failure)}
               </p>
@@ -626,6 +693,9 @@ export function RoomThread({
   turnAgents = EMPTY_TURN_AGENTS,
   onRetryFailure,
   retryingFailure = false,
+  onResetModelOverride,
+  resettingModelOverrideAgentId = null,
+  resetModelOverrideError = null,
 }: RoomThreadProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -754,6 +824,9 @@ export function RoomThread({
                   : undefined
               }
               retryingFailure={retryingFailure}
+              onResetModelOverride={onResetModelOverride}
+              resettingModelOverrideAgentId={resettingModelOverrideAgentId}
+              resetModelOverrideError={resetModelOverrideError}
             />
           </div>
           );
@@ -762,7 +835,11 @@ export function RoomThread({
           <RoomTurnBubble
             key={batchId}
             name={agentId ? (names.get(agentId) ?? `agent#${agentId}`) : "agent"}
+            agentId={agentId}
             stream={stream}
+            onResetModelOverride={onResetModelOverride}
+            resettingModelOverrideAgentId={resettingModelOverrideAgentId}
+            resetModelOverrideError={resetModelOverrideError}
           />
         ))}
       </div>

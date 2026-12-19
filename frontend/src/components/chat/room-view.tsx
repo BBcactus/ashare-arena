@@ -1,4 +1,4 @@
-import type { UserId } from "@/lib/identity-ids";
+import type { AgentId, UserId } from "@/lib/identity-ids";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
@@ -47,6 +47,7 @@ import {
 } from "@/components/ui/tooltip";
 import { toast } from "sonner";
 
+import { useClearAgentModelSelection } from "@/lib/agent-queries";
 import {
   useAddRoomMembers,
   useCancelRoomQueueItem,
@@ -137,6 +138,8 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const cancelQueueItem = useCancelRoomQueueItem(roomId);
   const editQueueItem = useEditRoomQueueItem(roomId);
   const promoteQueueItem = usePromoteRoomQueueItem(roomId);
+  // 群聊模型覆盖是 agent 级：失败行按目标 agent 清除覆盖（恢复跟随本地默认）
+  const clearRoomModelOverride = useClearAgentModelSelection();
 
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
@@ -448,6 +451,24 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     }
   };
 
+  const resetRoomModelOverride = (agentId: AgentId) => {
+    if (clearRoomModelOverride.isPending) return;
+    clearRoomModelOverride.mutate(agentId);
+  };
+  const resettingModelOverrideAgentId = clearRoomModelOverride.isPending
+    ? (clearRoomModelOverride.variables ?? null)
+    : null;
+  const resetModelOverrideError = clearRoomModelOverride.error
+    ? {
+        agentId: clearRoomModelOverride.variables ?? "",
+        message:
+          clearRoomModelOverride.error instanceof Error &&
+          clearRoomModelOverride.error.message
+            ? clearRoomModelOverride.error.message
+            : "清除模型覆盖失败",
+      }
+    : null;
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {/* 群头 */}
@@ -564,6 +585,9 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
         turnAgents={turnAgents}
         onRetryFailure={setRecoverFailure}
         retryingFailure={recoveringFailure}
+        onResetModelOverride={resetRoomModelOverride}
+        resettingModelOverrideAgentId={resettingModelOverrideAgentId}
+        resetModelOverrideError={resetModelOverrideError}
       />
 
       <ChatQueuePanel
