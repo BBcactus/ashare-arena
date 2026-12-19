@@ -22,15 +22,24 @@ import pytest
 from app.agent.listener.acp import arena_mcp_servers
 from app.agent.listener.acp import transport as transport_mod
 from app.agent.listener.acp.session_reuse import (
+    MODEL_STATE_MAX_CHARS,
+    MODEL_STATE_REASON_NO_DEFAULT,
+    MODEL_STATE_REASON_NO_RESET,
+    MODEL_STATE_REASON_UNKNOWN,
     SessionRecord,
     cli_rebuild_key,
     cli_session_key,
+    decode_model_state,
     decode_record,
+    encode_model_state,
     encode_record,
+    evaluate_model_state,
     line_key,
+    model_state_key,
     reuse_enabled,
     reuse_minutes,
     reuse_verdict,
+    session_digest,
     session_key,
     workdir_key,
 )
@@ -1186,3 +1195,114 @@ async def test_daemon_session_gone_failure_clears_acp_mapping(
     assert client.done_failure_code == "session_gone"
     assert client.session_writes == [""]
     assert client.sessions[key] == ""
+
+
+# --- 模型旁路状态（本地默认 + 覆盖标记；ACP 无 unset）-------------------------
+
+
+def test_model_state_key_is_partitioned_by_line() -> None:
+    assert model_state_key("dsh") == "am:dsh"
+    room = line_key(12)
+    assert model_state_key("dsh", room) == "am:dsh:room:12"
+    assert model_state_key("dsh", line_key(12)) != model_state_key("dsh", line_key(13))
+    assert model_state_key("dsh", line_key(12)) != model_state_key("claude", line_key(12))
+
+
+def test_model_state_roundtrip_and_200_char_limit() -> None:
+    enc = encode_model_state(
+        "sess-abc",
+        defaults={"model": '["p","m"]', "reasoning_effort": "high"},
+        override_applied=True,
+    )
+    assert len(enc) <= MODEL_STATE_MAX_CHARS
+    state = decode_model_state(enc)
+    assert state is not None
+    assert state.session_digest == session_digest("sess-abc")
+    assert state.override_applied is True
+    assert state.default_value("model") == '["p","m"]'
+    assert state.default_value("reasoning_effort") == "high"
+    assert state.default_value("missing") is None
+
+    clean = encode_model_state("sess-abc", defaults={"model": '["p","m"]'})
+    assert '"o"' not in clean
+    clean_state = decode_model_state(clean)
+    assert clean_state is not None and clean_state.override_applied is False
+
+    # 没有会话号无法绑定：空串（调用方按未知处理）。
+    assert encode_model_state("") == ""
+    # 超 200 字符先丢 defaults 保留会话摘要/覆盖标记，保证仍能判定需要换会话。
+    oversized = encode_model_state(
+        "sess-abc",
+        defaults={f"k{i}": "x" * 120 for i in range(4)},
+        override_applied=True,
+    )
+    assert len(oversized) <= MODEL_STATE_MAX_CHARS
+    dropped = decode_model_state(oversized)
+    assert dropped is not None and dropped.override_applied is True
+    assert dropped.defaults == ()
+    # 没有 defaults 时摘要是定长 8 位，记录本身始终在 200 字符内。
+    tiny = encode_model_state("x" * 500, override_applied=True)
+    assert tiny and len(tiny) <= MODEL_STATE_MAX_CHARS
+
+    for bad in (
+        None,
+        123,
+        "",
+        "not-json",
+        "[]",
+        "{" + '"s":"short"}',
+        json.dumps({"s": "z" * 8}),
+        json.dumps({"s": session_digest("sess-abc"), "o": True}),
+        json.dumps({"s": session_digest("sess-abc"), "o": 2}),
+        json.dumps({"s": session_digest("sess-abc"), "d": {"model": 1}}),
+        json.dumps({"s": session_digest("sess-abc"), "d": {"model": "x" * 121}}),
+        "x" * (MODEL_STATE_MAX_CHARS + 1),
+    ):
+        assert decode_model_state(bad) is None, bad
+
+
+def test_evaluate_model_state_follow_local_matrix() -> None:
+    sid = "sess-local"
+    default_model = '["deepseek-official","deepseek-v4-flash"]'
+    clean = encode_model_state(sid, defaults={"model": default_model})
+    polluted = encode_model_state(
+        sid, defaults={"model": default_model}, override_applied=True
+    )
+    polluted_no_default = encode_model_state(sid, override_applied=True)
+    other_session = encode_model_state(
+        "sess-other", defaults={"model": default_model}, override_applied=True
+    )
+
+    # 覆盖模式不动：由 daemon 按选中的覆盖值写 set_config_option。
+    assert evaluate_model_state(
+        sid, polluted, follow_local=False, model_supported=True, can_reset=True
+    ) == ("", None)
+    # 正常干净的 follow_local 会话：复用且不发 RPC。
+    assert evaluate_model_state(
+        sid, clean, follow_local=True, model_supported=True, can_reset=True
+    ) == ("", None)
+    # 已应用覆盖：有可信本地默认就显式重置回该默认。
+    assert evaluate_model_state(
+        sid, polluted, follow_local=True, model_supported=True, can_reset=True
+    ) == ("", {"model": default_model})
+    # 执行端不支持在线重置 → 换新会话。
+    assert evaluate_model_state(
+        sid, polluted, follow_local=True, model_supported=True, can_reset=False
+    ) == (MODEL_STATE_REASON_NO_RESET, None)
+    # 覆盖已应用但本地默认缺失 → 换新会话。
+    assert evaluate_model_state(
+        sid, polluted_no_default, follow_local=True, model_supported=True, can_reset=True
+    ) == (MODEL_STATE_REASON_NO_DEFAULT, None)
+    # 状态缺失/脏/绑定到了别的会话：adapter 支持 model 时按未知换新会话。
+    for raw in (None, "", "dirty", other_session):
+        assert evaluate_model_state(
+            sid, raw, follow_local=True, model_supported=True, can_reset=True
+        ) == (MODEL_STATE_REASON_UNKNOWN, None), raw
+    # adapter 根本不广告 model：没有可被覆盖的模型，按旧语义复用。
+    assert evaluate_model_state(
+        sid, "", follow_local=True, model_supported=False, can_reset=True
+    ) == ("", None)
+    # 没有旧会话记录：本轮本来就是新会话。
+    assert evaluate_model_state(
+        "", "", follow_local=True, model_supported=True, can_reset=True
+    ) == ("", None)

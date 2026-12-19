@@ -925,6 +925,9 @@ class PromptInputs(BaseModel):
     #: 轮换意图协议版本：1=旧 listener 只读记录 `ra/rr`；2=读独立 `rt:` 短键，快照
     #: 额外带 `rotate_requested_at/rotate_request_id`（item 534，记录临近 200 字符也可轮换）。
     rotate_protocol: int = Field(1, ge=1, le=10)
+    #: 模型重置协议：0=老 listener（不支持在线重置本地默认）；1=listener 能按
+    #: `session_decision.model_reset` 在同会话 `session/set_config_option` 重置并核对。
+    model_reset_protocol: int = Field(0, ge=0, le=10)
 
 
 @router.post("/agent/runs/{run_id}/prompt")

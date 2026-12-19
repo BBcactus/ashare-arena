@@ -325,6 +325,14 @@ class RunResult:
     config_options: list[dict[str, object]] = field(default_factory=list)
     #: ACP 握手回包是否出现 `configOptions` 键（空列表算已观测，缺键=未知）。
     config_options_observed: bool = False
+    #: 本轮 ACP 是否新建了会话（`session/new` 成功）；复用为 False。
+    session_created: bool = False
+    #: 本轮实际建立/复用的 ACP 会话号（即使回合失败也保留，用于绑定模型旁路状态）。
+    active_session_id: str = ""
+    #: 新建会话时、应用任何覆盖之前从原始 `configOptions` 捕获的本地默认（仅 `model`）。
+    config_defaults: dict[str, str | bool] = field(default_factory=dict)
+    #: 本轮是否在会话上发出了非重置的显式 `session/set_config_option`（可能已写入覆盖）。
+    config_override_applied: bool = False
     #: 实际生效的 ACP 权限模式（session/set_mode 后 adapter 确认的 currentModeId）；
     #: 空串 = 未设置/未广告。`available_permission_modes` 是 adapter 本次广告的 id 列表。
     permission_mode: str = ""

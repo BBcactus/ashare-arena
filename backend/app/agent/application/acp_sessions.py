@@ -52,10 +52,18 @@ CLI_SESSION_CHARS = 200
 #: 轮换意图独立短键前缀：`rt:<cli>` / `rt:<cli>:<line>`。和 200 字符的 ACP 会话
 #: 记录分开存，记录临近上限时也能登记请求（item 534）。
 ROTATE_INTENT_PREFIX = "rt:"
+#: 模型旁路状态键前缀：`am:<cli>` / `am:<cli>:<line>`（listener `session_reuse.model_state_key`）。
+MODEL_STATE_KEY_PREFIX = "am:"
 
 
 def acp_key(cli: str) -> str:
     return f"{ACP_KEY_PREFIX}{cli}"
+
+
+def model_state_key(cli: str, line: str = "") -> str:
+    """模型覆盖旁路状态键（默认线 `am:<cli>`，群聊线 `am:<cli>:room:<id>`）。"""
+    base = f"{MODEL_STATE_KEY_PREFIX}{cli}"
+    return f"{base}:{line}" if line else base
 
 
 def rotate_intent_key(cli: str, line: str = "") -> str:
@@ -556,7 +564,7 @@ class ResetAcpSession:
         await self.conversations.set_cli_session(agent_id=agent_id, cli=acp_key(cli), session_id="")
         # CLI 传输的 `--resume` 键与 ACP 分开存，但 `/new` 对用户是同一个语义；
         # 同时清掉默认线的重建指纹与空闲/策略元数据（新会话不能继承旧策略时钟）。
-        for key in (cli, f"rk:{cli}", f"rm:{cli}", rotate_intent_key(cli)):
+        for key in (cli, f"rk:{cli}", f"rm:{cli}", rotate_intent_key(cli), model_state_key(cli)):
             await self.conversations.set_cli_session(agent_id=agent_id, cli=key, session_id="")
         # 一次性标记：下一轮 prompt 据此知道「这是显式换过的会话」，登记摘要并解释
         # 快照的 session_decision。不靠 listener 的 rotation_reason：记录已被清空，

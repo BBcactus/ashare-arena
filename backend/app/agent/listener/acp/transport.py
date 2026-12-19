@@ -28,6 +28,7 @@ from app.agent.domain.local_tools import LOCAL_TOOLS_DISABLED_HINT
 from app.agent.domain.model_selection import (
     MODEL_CONFIG_ID,
     MODEL_OVERRIDE_INVALID_CODE,
+    MODEL_RESET_FAILED_CODE,
     invalid_override_message,
 )
 from app.agent.domain.web_gate import (
@@ -174,6 +175,17 @@ class ModelOverrideInvalid(AcpProtocolError):
     """
 
     code = MODEL_OVERRIDE_INVALID_CODE
+
+
+class ModelResetFailed(AcpProtocolError):
+    """清除覆盖恢复本地默认时，在线重置 `session/set_config_option` 被拒或未生效。
+
+    ACP 没有 unset config：复用旧会话只能显式写回本地默认并核对 `currentValue`。
+    失败时本轮不在被污染的会话里继续跑，daemon 据此安全换新 `session/new`；
+    错误码独立于 `model_override_invalid`，不触发 CLI 降级。
+    """
+
+    code = MODEL_RESET_FAILED_CODE
 
 
 class AcpAdapterExited(RuntimeError):
@@ -1319,6 +1331,43 @@ def validate_config_value(
     return option
 
 
+def capture_config_defaults(
+    advertised: Sequence[Mapping[str, Any]],
+) -> dict[str, str | bool]:
+    """捕获新建会话在应用任何覆盖之前的本地默认配置（目前仅 `model`）。
+
+    这份值是清除覆盖后把同一会话重置回本地默认的唯一可信依据；只从
+    `session/new` 的原始 `configOptions` 取，`set_config_option` 之后绝不回写。
+    """
+    defaults: dict[str, str | bool] = {}
+    for option in advertised:
+        if option.get("id") != MODEL_CONFIG_ID:
+            continue
+        current = option.get("currentValue")
+        if isinstance(current, (str, bool)) and current != "":
+            defaults[MODEL_CONFIG_ID] = current
+    return defaults
+
+
+def verify_config_applied(
+    advertised: Sequence[Mapping[str, Any]],
+    requested: Mapping[str, str | bool],
+) -> None:
+    """重置模式下严格核对 adapter 返回的 `currentValue` 等于请求值，不符即失败。"""
+    for config_id, expected in requested.items():
+        option = next((o for o in advertised if o.get("id") == config_id), None)
+        current = option.get("currentValue") if option is not None else None
+        if (
+            option is None
+            or type(current) is not type(expected)
+            or current != expected
+        ):
+            raise ModelResetFailed(
+                f"config option {config_id!r} 重置未生效：期望 {expected!r}，"
+                f"adapter 实际 {current!r}"
+            )
+
+
 async def run_acp_streaming(
     *,
     cli: str,
@@ -1353,6 +1402,7 @@ async def run_acp_streaming(
     allow_web: bool = False,
     soft_timeout: float | None = None,
     config_values: Mapping[str, str | bool] | None = None,
+    config_reset: bool = False,
     permission_mode: str | None = None,
     permission_mode_default: bool = False,
 ) -> RunResult:
@@ -1434,6 +1484,10 @@ async def run_acp_streaming(
         "suppress_updates": False,
     }
     prompt_future: asyncio.Future[dict[str, Any]] | None = None
+    # 本轮是否新建了会话 / 新建时捕获的本地默认 / 是否在会话上写过显式覆盖
+    session_created = False
+    config_defaults: dict[str, str | bool] = {}
+    config_override_applied = False
 
     async def write_message(message: Mapping[str, Any]) -> None:
         if process.stdin is None or process.stdin.is_closing():
@@ -1989,6 +2043,7 @@ async def run_acp_streaming(
                 raise AcpProtocolError("session/new 没有返回 sessionId")
             session_result = new_session
             system_channel = new_channel
+            session_created = True
         status["session_id"] = acp_session_id
         config_options_observed = isinstance(session_result, Mapping) and (
             "configOptions" in session_result
@@ -1996,37 +2051,60 @@ async def run_acp_streaming(
         advertised_configs = normalize_config_options(
             session_result.get("configOptions") if isinstance(session_result, Mapping) else None
         )
+        if session_created:
+            # 本地默认只在 session/new 的原始 configOptions 里可信：必须先于任何覆盖捕获
+            config_defaults = capture_config_defaults(advertised_configs)
         if config_values:
-            for config_id, value in config_values.items():
-                validate_config_value(advertised_configs, config_id, value)
-            for config_id, value in config_values.items():
-                config_params: dict[str, Any] = {
-                    "sessionId": acp_session_id,
-                    "configId": config_id,
-                    "value": value,
-                }
-                option_type = next(
-                    item.get("type") for item in advertised_configs if item.get("id") == config_id
-                )
-                if option_type == "boolean":
-                    config_params["type"] = "boolean"
-                config_result = await _wait_handshake(
-                    request("session/set_config_option", config_params),
-                    phase="session/set_config_option",
-                    budget=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
-                )
-                updated_configs = normalize_config_options(
-                    config_result.get("configOptions")
-                    if isinstance(config_result, Mapping)
-                    else None
-                )
-                if isinstance(config_result, Mapping) and "configOptions" in config_result:
-                    config_options_observed = True
-                if not updated_configs:
-                    raise AcpProtocolError("session/set_config_option 没有返回 configOptions")
-                advertised_configs = updated_configs
+            try:
+                for config_id, value in config_values.items():
+                    validate_config_value(advertised_configs, config_id, value)
+                if not config_reset:
+                    # 非重置的 set_config_option 就是 owner 明确覆盖：从此会话可能残留该覆盖
+                    config_override_applied = True
+                for config_id, value in config_values.items():
+                    config_params: dict[str, Any] = {
+                        "sessionId": acp_session_id,
+                        "configId": config_id,
+                        "value": value,
+                    }
+                    option_type = next(
+                        item.get("type")
+                        for item in advertised_configs
+                        if item.get("id") == config_id
+                    )
+                    if option_type == "boolean":
+                        config_params["type"] = "boolean"
+                    config_result = await _wait_handshake(
+                        request("session/set_config_option", config_params),
+                        phase="session/set_config_option",
+                        budget=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                    )
+                    updated_configs = normalize_config_options(
+                        config_result.get("configOptions")
+                        if isinstance(config_result, Mapping)
+                        else None
+                    )
+                    if isinstance(config_result, Mapping) and "configOptions" in config_result:
+                        config_options_observed = True
+                    if not updated_configs:
+                        raise AcpProtocolError(
+                            "session/set_config_option 没有返回 configOptions"
+                        )
+                    advertised_configs = updated_configs
+                if config_reset:
+                    # ACP 没有 unset：重置后必须核对 adapter 回包 currentValue 真是本地默认
+                    verify_config_applied(advertised_configs, config_values)
+            except _AcpRpcError as exc:
+                if config_reset:
+                    raise ModelResetFailed(redact_secrets(str(exc))) from exc
+                raise
+            except AcpProtocolError as exc:
+                if config_reset:
+                    raise ModelResetFailed(str(exc)) from exc
+                raise
             logger.info(
-                "ACP 会话配置已设置：cli=%s session=%s keys=%s",
+                "ACP 会话配置已%s：cli=%s session=%s keys=%s",
+                "重置" if config_reset else "设置",
                 cli,
                 acp_session_id,
                 ",".join(sorted(config_values)),
@@ -2255,7 +2333,9 @@ async def run_acp_streaming(
         status["error_code"] = "crash"
     except AcpProtocolError as exc:
         status["error"] = redact_secrets(str(exc))
-        status["error_code"] = classify_error(str(exc))
+        status["error_code"] = str(
+            getattr(exc, "code", "") or classify_error(str(exc))
+        )
     except AcpResumeError as exc:
         # 会话恢复失败是明确终态：绝不落到 session/new 静默新建，也不由 daemon 重试覆写原因。
         status["error"] = redact_secrets(str(exc))
@@ -2350,6 +2430,10 @@ async def run_acp_streaming(
         prompt_started=bool(status["prompt_started"]),
         config_options=advertised_configs,
         config_options_observed=config_options_observed,
+        session_created=session_created,
+        active_session_id=str(status["session_id"]),
+        config_defaults=config_defaults,
+        config_override_applied=config_override_applied,
         permission_mode=active_permission_mode,
         available_permission_modes=available_permission_modes,
         permission_mode_requested=requested_mode or "",

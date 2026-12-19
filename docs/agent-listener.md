@@ -889,6 +889,7 @@ ACP 用独立键 `acp:<cli>`，值是一段紧凑 JSON（服务端 `/cli-session
 |---|---|---|
 | ACP 记录 | `acp:claude` | `acp:claude:room:12` |
 | 轮换意图短键 | `rt:claude` | `rt:claude:room:12` |
+| 模型旁路状态 | `am:claude` | `am:claude:room:12` |
 | CLI 裸会话号 | `claude` | `claude:room:12` |
 | CLI 重建键 | `rk:claude` | `rk:claude:room:12` |
 
@@ -896,7 +897,7 @@ ACP 用独立键 `acp:<cli>`，值是一段紧凑 JSON（服务端 `/cli-session
 所以上表左列与改造前逐字节相同。历史归档沿用服务端 `SetCliSession` 的 `acp:` 前缀规则，
 room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影响。
 会话按线分、**记忆不按线分**（workdir / notes / memory 文件仍跟 agent 走）：session 只是执行队列。
-`/new`、`/resume`、历史列表只操作默认线（连同默认线轮换意图），room 线记录与意图不会被它们清掉或列出；
+`/new`、`/resume`、历史列表只操作默认线（连同默认线轮换意图与模型旁路状态 `am:<cli>`），room 线记录、意图与模型状态不会被它们清掉或列出；
 墙钟并发（room 轮不等 DM 轮跑完）仍是 `docs/design/agent-concurrency.md` 阶段 2，
 本片只消除「room 与 DM 互相重建对方会话」。
 
@@ -986,11 +987,23 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
    `agent_model_selection` 只存两样东西——**owner 的显式覆盖**（`selected_value`）与**最近一次
    ACP 握手/通知观测到的目录缓存**（`config_options`/`observed_*`）；**本地 Agent 配置/默认是唯一真相**，
    Arena 不另设独立模型配置（不从本地 settings/config 推断目录或校验选项）。`selected_value IS NULL`
-   即 `mode=follow_local`：listener 不向 adapter 传 `config_values={"model": ...}`，由 adapter/本地配置
+   即 `mode=follow_local`：从未被 Arena 写过覆盖的会话不向 adapter 传 `config_values={"model": ...}`，由 adapter/本地配置
    决定；只有 owner 经 `PUT /agent/model-selection` 明确选择后才落 `mode=override`，在握手/恢复后经
    `session/set_config_option` 写入，只影响后续 turns、不轮换会话。`DELETE /agent/model-selection`
    （owner，幂等）把 `selected_value` 清回 NULL（`follow_local`），保留观测缓存，写 owner 审计
-   `chat.model_selection.clear`。旧库已持久化的 `selected_value`（即使存的是官方模型名）升级后仍是
+   `chat.model_selection.clear`；**清除不是 unset**（ACP 协议没有 reset/unset；`SessionConfigSelect` 只有 `currentValue`，没有 default 字段），
+   所以 listener 用独立旁路键 `am:<cli>[:room:<id>]`（同为 `cli_sessions` 的 ≤200 字符紧凑 JSON，不新增迁移）记住每个会话的
+   `{"s": <session_id sha1 前 8 位>, "o": 1(仅写过覆盖), "d": {"model": <新建会话 set_config_option 之前的 currentValue>}}`：
+   新建 `session/new` 回包的 `configOptions` 在应用任何覆盖之前先捕获本地默认并落 `d`；`o=1` 表示该会话已被显式写入过覆盖。
+   `follow_local` 时：状态与会话号匹配且 `o` 缺失 → 照旧复用、不发 RPC；`o=1` 且 `d.model` 可信 → 复用同一会话并显式
+   `session/set_config_option` 把 `model` 写回本地默认，传输层校验回包/最终 `currentValue` 严格等于期望值，失败（RPC 拒绝、
+   回包未生效、值失效）记 `model_reset_failed`，daemon 不复用旧会话而是显式 `session/new` 重跑本轮（新会话也失败则 fail-closed，
+   不降级 CLI、不回到旧覆盖）；无 `am:` 状态（旧版本受污染/状态丢失的会话）或 `o=1` 但无本地默认、或执行端不支持在线重置
+   （服务端快照 `session_decision.model_checked=false` 的老 listener）→ 明确换新会话（`MODEL_STATE_REASON_*`，日志 + progress 说明与交接卡），
+   绝不静默沿用旧覆盖模型。`model_reset_protocol=1` 由 listener 在 `POST /agent/runs/{id}/prompt` 声明；服务端据此在
+   `session_decision` 写入 `model_checked` 与 `model_reset`，老 listener 不传则服务端不判模型旁路状态，避免每条旧会话被反复重建。
+   覆盖 → 另一个覆盖继续复用并 `set_config_option`；覆盖失效见下。本地默认只来自 `session/new` 握手观测，不从本机配置文件推断。
+   旧库已持久化的 `selected_value`（即使存的是官方模型名）升级后仍是
    显式覆盖、不会自动跟随新本地默认，需用选择器或该 `DELETE` 一键清除；`selection_valid=false`（观测目录已不含已选值，或目录未知/不支持）
    一律 fail-closed，不静默回退到别的模型：视图给 `override_error`（`code=model_override_invalid`、
    可操作中文提示、`action=reselect_or_follow_local`、当前 `observed_current`），daemon 在调用
@@ -1065,7 +1078,7 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
 
 | 指令 | 行为 |
 |---|---|
-| `/new` | 当前 ACP 记录（`turns>=1`）先归档进 `acp:<cli>:history`，再清 `acp:<cli>`、默认线轮换意图 `rt:<cli>` 与 CLI 裸键 `<cli>`；**不落消息、不投事件、不唤醒**，只回一条命令结果（前端 toast）。下一轮 `session/new` |
+| `/new` | 当前 ACP 记录（`turns>=1`）先归档进 `acp:<cli>:history`，再清 `acp:<cli>`、默认线轮换意图 `rt:<cli>`、默认线模型旁路状态 `am:<cli>` 与 CLI 裸键 `<cli>`；**不落消息、不投事件、不唤醒**，只回一条命令结果（前端 toast）。下一轮 `session/new` |
 | `/resume` | 无参：按「时间 / 轮数 / 累计吞吐 / 首条摘要」列最近 10 条（摘要取自该会话 `batch_id` 的首条用户消息，没有就只给时间与轮数）；带序号或会话 id 前缀：把那条记录剥掉待处理轮换标记后写回 `acp:<cli>`，并清默认线待处理轮换意图（保留 `rq` 记忆），下一轮复用闸与 `session/load` / `session/resume` 完全沿用 13.8.1，本片不重复判断 |
 
 **历史存哪**：同一个 `cli_sessions` JSONB 的 `acp:<cli>:history` 键，值是

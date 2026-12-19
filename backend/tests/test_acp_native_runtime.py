@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from app.agent.domain.model_selection import MODEL_RESET_FAILED_CODE
 from app.agent.listener.acp.native_runtime import (
     close_native_acp_runtimes,
     native_runtime_count,
@@ -401,6 +402,82 @@ async def test_native_runtime_dsh_resume_and_config_options(tmp_path: Path) -> N
     methods = [e["method"] for e in evs if e["event"] == "method"]
     assert "session/resume" in methods
     assert methods.count("session/set_config_option") == 2
+
+
+async def test_native_runtime_new_override_captures_local_default_then_resets(
+    tmp_path: Path,
+) -> None:
+    """新建会话先记录 set_config_option 之前的本地默认；复用轮 config_reset 可显式重置回去。"""
+    command = _write_adapter(tmp_path, "dsh", cli="dsh")
+    first = await run_native_acp_streaming(
+        cli="dsh",
+        command=command,
+        prompt="first",
+        cwd=tmp_path,
+        timeout=20,
+        config_values={"model": "m2"},
+    )
+    assert first.ok, first.stderr
+    assert first.session_created is True
+    assert first.session_reused is False
+    assert first.config_defaults == {"model": "m1"}
+    assert first.config_override_applied is True
+    by_id = {item["id"]: item for item in first.config_options}
+    assert by_id["model"]["currentValue"] == "m2"
+
+    second = await run_native_acp_streaming(
+        cli="dsh",
+        command=command,
+        prompt="again",
+        cwd=tmp_path,
+        resume_session_id=first.session_id,
+        resume_prompt="resumed prompt",
+        timeout=20,
+        config_values={"model": "m1"},
+        config_reset=True,
+    )
+    assert second.ok, second.stderr
+    assert second.session_reused is True
+    assert second.session_created is False
+    assert second.config_override_applied is False
+    assert second.config_defaults == {}
+    by_id = {item["id"]: item for item in second.config_options}
+    assert by_id["model"]["currentValue"] == "m1"
+
+    evs = _events(_log_path(command))
+    sets = [
+        e["params"] for e in evs
+        if e["event"] == "method" and e["method"] == "session/set_config_option"
+    ]
+    assert [p["value"] for p in sets] == ["m2", "m1"]
+
+
+async def test_native_runtime_reset_failure_is_model_reset_failed(tmp_path: Path) -> None:
+    command = _write_adapter(tmp_path, "dsh", cli="dsh")
+    first = await run_native_acp_streaming(
+        cli="dsh",
+        command=command,
+        prompt="first",
+        cwd=tmp_path,
+        timeout=20,
+        config_values={"model": "m2"},
+    )
+    assert first.ok, first.stderr
+    failed = await run_native_acp_streaming(
+        cli="dsh",
+        command=command,
+        prompt="again",
+        cwd=tmp_path,
+        resume_session_id=first.session_id,
+        resume_prompt="resumed prompt",
+        timeout=20,
+        config_values={"model": "not-allowed"},
+        config_reset=True,
+    )
+    assert not failed.ok
+    assert failed.error_code == MODEL_RESET_FAILED_CODE
+    assert failed.prompt_started is False
+    assert failed.active_session_id == first.session_id
 
 
 async def test_native_runtime_explicit_unadvertised_mode_fails_closed(

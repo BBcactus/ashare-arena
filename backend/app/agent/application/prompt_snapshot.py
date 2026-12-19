@@ -46,7 +46,9 @@ from app.agent.listener.acp.session_reuse import (
     SessionRecord,
     build_handoff_summary,
     decode_record,
+    evaluate_model_state,
     line_key,
+    model_state_key,
     owner_scope_key,
     session_reuse_decision,
 )
@@ -239,6 +241,7 @@ async def issue_prompt(
     previous_session: dict | None = None,
     workdir: str = "",
     rotate_protocol: int = 1,
+    model_reset_protocol: int = 0,
 ) -> dict:
     from app.agent.api.mcp_server import registered_tools
 
@@ -302,25 +305,24 @@ async def issue_prompt(
     # 轮换意图独立键（item 534）：协议 2 的 listener 才能读；协议 1（老 listener）
     # 只看记录里的 `ra/rr` 兼容镜像，快照结构与判定保持原样。
     server_rotate_protocol = 2 if rotate_protocol >= 2 else 1
+    engine = getattr(agent, "engine", None)
+    cli_name = getattr(engine, "value", engine) if engine is not None else None
     rotate_intent: dict[str, Any] | None = None
-    if server_rotate_protocol >= 2:
-        engine = getattr(agent, "engine", None)
-        cli_name = getattr(engine, "value", engine) if engine is not None else None
-        if cli_name in ACP_REUSE_CLIS:
-            intent_key = rotate_intent_key(str(cli_name), line)
-            intent_repo = SqlConversationRepository(session)
-            intent_raw = await intent_repo.get_cli_session(agent_id=agent.id, cli=intent_key)
-            rotate_intent = resolve_rotate_intent(intent_raw, record)
-            if rotate_intent["source"] == "intent" and rotate_intent["applied"]:
-                # 请求已经执行（新记录带 `rq` 记忆）：惰性退役遗留的待处理意图，
-                # 避免消费回执丢失后下一轮再切一次。
-                memory = encode_rotate_intent(request_id=rotate_intent["rotate_request_id"])
-                await intent_repo.compare_and_set_cli_session(
-                    agent_id=agent.id,
-                    cli=intent_key,
-                    expected=intent_raw if isinstance(intent_raw, str) else "",
-                    session_id=memory,
-                )
+    if server_rotate_protocol >= 2 and cli_name in ACP_REUSE_CLIS:
+        intent_key = rotate_intent_key(str(cli_name), line)
+        intent_repo = SqlConversationRepository(session)
+        intent_raw = await intent_repo.get_cli_session(agent_id=agent.id, cli=intent_key)
+        rotate_intent = resolve_rotate_intent(intent_raw, record)
+        if rotate_intent["source"] == "intent" and rotate_intent["applied"]:
+            # 请求已经执行（新记录带 `rq` 记忆）：惰性退役遗留的待处理意图，
+            # 避免消费回执丢失后下一轮再切一次。
+            memory = encode_rotate_intent(request_id=rotate_intent["rotate_request_id"])
+            await intent_repo.compare_and_set_cli_session(
+                agent_id=agent.id,
+                cli=intent_key,
+                expected=intent_raw if isinstance(intent_raw, str) else "",
+                session_id=memory,
+            )
     # 上一会话摘要：ACP 用候选记录；CLI 没有记录对象，由 listener 传 previous_session。
     previous: dict[str, Any] = {
         key_: value for key_, value in (previous_session or {}).items() if value is not None
@@ -410,6 +412,43 @@ async def issue_prompt(
             allow_rotate=record is not None,
         )
         rotation_reason = decision_reason
+    # 模型选择独立于会话身份与重建判定：只进快照作为本轮固定配置，绝不影响 rebuild_key。
+    from app.agent.application.model_selection import (
+        load_model_selection_view,
+        model_selection_snapshot,
+    )
+
+    model_view = await load_model_selection_view(session, agent_id=agent.id)
+    # 清除模型覆盖回到 follow_local 时，ACP 没有 unset：被写过覆盖的会话必须显式重置回
+    # 已验证的本地默认，否则换新会话。状态记在 `am:` 旁路键（绑定 session digest）。
+    model_reset_values: dict[str, str | bool] | None = None
+    model_checked = False
+    # 只有声明支持在线重置的新 listener 才由服务端判定；老 listener 不写也不读 `am:`
+    # 状态，按旧语义透传，避免把它的普通会话每轮误判成「覆盖状态未知」而反复重建。
+    if (
+        model_reset_protocol >= 1
+        and not decision_reason
+        and record is not None
+        and cli_name in ACP_REUSE_CLIS
+    ):
+        model_checked = True
+        selected_value = model_view.get("selected_value")
+        follow_local = not (
+            isinstance(selected_value, str) and selected_value.strip()
+        )
+        state_raw = await SqlConversationRepository(session).get_cli_session(
+            agent_id=agent.id, cli=model_state_key(str(cli_name), line)
+        )
+        rebuild_reason, model_reset_values = evaluate_model_state(
+            record.session_id,
+            state_raw,
+            follow_local=follow_local,
+            model_supported=bool(model_view.get("supported")),
+            can_reset=True,
+        )
+        if rebuild_reason:
+            decision_reason = rebuild_reason
+            rotation_reason = rebuild_reason
     # 确定会复用（硬键一致且没有重建原因）才补跨日刷新；daily/idle/配置重建由交接卡说明。
     reuse_possible = bool(decision_record) and not decision_reason
     # 交接卡只在**确定换会话**时生成：复用命中不预置（每轮预置会白烧 token，且会让
@@ -677,13 +716,10 @@ async def issue_prompt(
         "rotate_reason": rotate_reason,
         "reuse_hit": reuse_possible,
     }
-    # 模型选择独立于会话身份与重建判定：只进快照作为本轮固定配置，绝不影响 rebuild_key。
-    from app.agent.application.model_selection import (
-        load_model_selection_view,
-        model_selection_snapshot,
-    )
-
-    model_view = await load_model_selection_view(session, agent_id=agent.id)
+    if model_checked:
+        decision_payload["model_checked"] = True
+    if model_reset_values:
+        decision_payload["model_reset"] = dict(model_reset_values)
     if server_rotate_protocol >= 2:
         # 独立意图键里的待处理请求（含记录里放不下镜像的临近 200 字符场景）：listener
         # 用 requested_at/request_id 执行轮换和消费，不依赖记录剩余空间。

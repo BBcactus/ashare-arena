@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：修复清除 ACP 模型覆盖后仍沿用旧覆盖模型（Listener 2.2.12）（2026-12-19）
+
+- **根因**：`daemon.py` 只在 `selected_override` 非空时传 `config_values={"model": ...}`，`follow_local` 完全不传；ACP 协议没有 unset/reset（`SessionConfigSelect` 只有 `currentValue`，无 default），复用旧会话（`session/resume`/`session/load`）后已写入的覆盖继续生效，`observed_current` 也被旧覆盖污染。真机 item 558：session `18325e91-…` 写覆盖 flash 后清除，下一轮 follow_local 复用同会话无 set_config，仍跑 flash。
+- **本地默认与旁路状态（无 DB 迁移）**：`session/new` 回包在应用 `config_values` 之前捕获 `configOptions` 的 `model.currentValue` 作为本地默认（`RunResult.config_defaults`）；新增 `cli_sessions` 旁路键 `am:<cli>[:room:<id>]`（≤200 字符紧凑 JSON：`s`=session_id sha1 前 8 位、`o=1` 仅写过覆盖、`d`=本地默认），`session_reuse.py` 提供 `model_state_key`/`encode_model_state`/`decode_model_state`/`evaluate_model_state`；`/new`（`ResetAcpSession`）清默认线 `am:<cli>`，群聊按线分键。
+- **恢复语义**：`follow_local` 复用干净（`o` 缺失且 digest 匹配）会话照旧不发 RPC；曾写覆盖且有可信本地默认 → 复用同会话显式 `session/set_config_option` 重置回本地默认，传输层校验回包/最终 `currentValue` 严格等于期望，失败即 `ModelResetFailed`→`model_reset_failed`，daemon 不沿用旧会话而显式 `session/new` 重跑本轮（原生 runtime 与 streaming 同语义）；无 `am:` 状态（旧版本遗留/状态丢失）、有 `o=1` 无本地默认、老执行端不支持在线重置 → 明确换新 `session/new`（`MODEL_STATE_REASON_*`，含 progress/交接卡）；新会话也失败则 fail-closed，不降级 CLI、不回旧覆盖。覆盖→覆盖继续复用并 `set_config_option`；覆盖失效 `model_override_invalid` 不变。
+- **协议兼容**：`POST /agent/runs/{run_id}/prompt` 新增 `model_reset_protocol`（新 listener 传 1，旧默认 0）；服务端 `prompt_snapshot.issue_prompt` 前移模型视图加载，在 `model_reset_protocol>=1` 时结合 `am:` 状态计算 `session_decision.model_checked`/`model_reset`（无默认/未知时并入换会话 reason，交接卡照常生成）；旧 listener 不触发模型旁路判定，避免旧会话被反复重建。
+- **版本/文档/测试**：Listener 2.2.11→2.2.12；更新 `docs/agent-listener.md`/`api-reference.md`/`glossary.md`/`data-model.md`/`chat-ui.md`/`provider-session-capability-matrix.md`。新增 fake DSH 集成回归（默认→B→C→清除同会话重置、首轮即覆盖再清除、重置被拒/未生效→新会话、旧遗留/无本地默认→新会话、跨 Listener 重启靠 `am:` 重置、200 字符/分线单测、native runtime 捕获默认与重置/失败单测）；`tests/test_listener_dsh_acp_integration.py` 15 passed、`test_acp_native_runtime.py` 19 passed，其余门禁见交付报告。未连接真实模型、未重启本机服务/改共享库，真机复验留给后续部署 item。
+
 ### ✅ 已落地：ACP 模型选择跟随本地默认/清除覆盖 + ACP 配置更新通知（Listener 2.2.11）（2026-12-19）
 
 - **语义与边界（本地 Agent 配置是唯一真相）**：`agent_model_selection` 只存①owner 显式覆盖（`selected_value`）与②最近握手/通知/预检观测缓存，不是 Arena 独立模型配置；`selected_value IS NULL`（默认）=`mode=follow_local`，listener 不向 adapter 传 `config_values={"model": ...}`，由 adapter/本地配置决定；仅 owner 显式 `PUT` 后 `mode=override`。不读 `~/.claude/settings.json`/`~/.codex/config.toml`/`~/.dsh` 生成目录或凭据，不从本地文件推断目录/校验选项；既有 `selected_value` 列可空，无 DB 迁移。
