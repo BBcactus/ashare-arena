@@ -1312,9 +1312,13 @@ sh install-listener.sh --api-key-file ./api-key.txt --cli claude --agent-id <age
 不会猜一个 id 装下去（猜错就是两个 agent 互相覆盖）。
 
 脚本做的事（与 §13 的语义一致，只是不依赖仓库）：确认 agent 身份与 key 归属一致 → 找 3.10+ 的
-Python → 下载运行包到 `~/.arena/listener/agent-<id>/pkg/<version>/` → 建独立 venv 装 `httpx` + `tzdata`
-（`tzdata` 必装：`time.py` 在 import 时 `ZoneInfo("Asia/Shanghai")`，Windows 没有系统时区库）→
-**用 venv 的 python 在包目录里 import 一遍核心模块（缺文件当场回滚，不等用户去翻日志）** →
+Python → 下载运行包到 `~/.arena/listener/agent-<id>/pkg/<version>/` → 建独立 venv，**按运行包自带
+的 `requirements.txt` 装依赖（唯一来源，当前为 `httpx` + `tzdata` + `pyyaml`）**（`tzdata` 必装：
+`time.py` 在 import 时 `ZoneInfo("Asia/Shanghai")`，Windows 没有系统时区库；`pyyaml` 是 #552 DSH ACP
+读取 `cordis.patch.yml` 所需，2.2.9 只在 backend pyproject 声明而漏进运行包，导致在线 Listener 自动
+升级后全部启动崩溃）→
+**用 venv 的 python 在包目录里 import 一遍核心模块（含 `transport` 与 `acp.dsh_config`，覆盖
+claude/codex/dsh 三条路径及 PyYAML；缺依赖/缺文件当场回滚，不等用户去翻日志）** →
 **把 key 写进 `~/.arena-runs/agent-<id>/api-key`（600）** → 写 `run.cmd`/`run.sh` 与 `install.json`
 （`--api-key-file`，key 不落命令行）→ 注册开机自启（Windows 计划任务 `ArenaAgentListener-<id>` /
 Linux systemd user unit `arena-listener-<id>.service`）→ **轮询 `/api/v1/listener/status` 直到
@@ -1482,7 +1486,12 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
   - 判定逻辑在 `identity/application/presence.py`：`outdated = version != 服务端 __version__`，
     `missing_capabilities = 服务端能力 - 上报能力`。
 - 升级只换运行包：`update` 重新下载 zip 到 `pkg/<new>/`、改 `current.txt` 指针、重启任务；
-  venv 与 `install.json` 不动。
+  venv 与 `install.json` 不动（`update` 会重跑安装器，并按新包 `requirements.txt` 补装依赖）。
+- **运行包入口自检依赖（2.2.10，兜底自动更新）**：`run_listener.py` 启动时只用标准库读包根
+  `requirements.txt`，按 `importlib.metadata` 检查已装版本；齐全时零额外动作，缺包（例如 2.2.8 的
+  venv 自动更新到含 PyYAML 的新包）才调当前解释器 `-m pip install -r requirements.txt` 补装，失败则
+  打印「运行包依赖安装失败」并以非零退出（由守护循环重试），不会带病启动后崩溃。之所以放在入口而
+  不是 updater：已安装的老节点 `run.cmd`/`run.sh` 不会因换包重跑安装器，必须由新版入口自愈。
 - **自动更新（默认开）**：心跳响应里带 `latest_version`，与本进程 `__version__` 不一致时
   `updater.apply_and_switch()` 把新包解到 `pkg/<new>/`（先解到 `.staging-*` 再 `os.replace`，
   不许半成品目录）并改写 `current.txt`，然后以**退出码 75** 退出——由启动器把新版本拉起来。
@@ -1556,6 +1565,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 | 计划任务里日志全是乱码 | 无控制台时 Windows 按 ANSI 代码页编码 stdout | `run.cmd` 里 `chcp 65001` + `PYTHONUTF8/PYTHONIOENCODING`，bootstrap 里再 `reconfigure(encoding="utf-8")` |
 | 中文 Windows 跑 `python -m app.agent.listener.installer check` 直接 traceback 退出 | 体检输出用 `✓`/`✗`，控制台代码页 936（GBK）没有这两个字符，`UnicodeEncodeError` 冒到 CLI；用户侧 agent 把「崩了」读成「装失败」并错误降级 cli | `console_output.py`：入口按流探测编码，能安全切 UTF-8 就 `reconfigure`（Windows 真控制台先 `SetConsoleOutputCP(65001)`，切不成回滚代码页），否则符号退化成 `[OK]`/`[!!]` 且 `errors="replace"`；所有输出经 `emit()` 兜底，任何路径都不抛编码异常 |
 | 同机两个 agent 接同一客户端，后装的把先装的顶掉 | MCP server 名都叫 `ashare-arena`，`claude mcp add` 同名即覆盖；安装脚本又都 `setx ARENA_API_KEY` 写同一个用户变量 | server 名 `arena-agent-<id>`、key 落 `<workdir>/agent-<uuid>/api-key` 且只从 `--api-key-file` 读（不读环境变量）；配置追加合并且装前校验 key 归属 |
+| Listener 自动升级 2.2.9 后所有在线节点崩溃循环，心跳停在 2.2.8 | #552 在 `acp/dsh_config.py` 顶层 `import yaml` 且被 `transport.py` 导入（claude/codex/dsh 全走），但只在 backend pyproject/uv.lock 加了 PyYAML；运行包 `REQUIREMENTS` 与两套安装器仍硬编码 `httpx tzdata`，安装自检也没 import transport；开发 venv 恰好有 PyYAML，旧测试全绿 | 2.2.10：`REQUIREMENTS` 加 `pyyaml>=6.0`，安装器改为 `pip install -r <包>/requirements.txt` 并把 `transport`/`acp.dsh_config` 纳入 import 自检；入口 `run_listener.py` 对老节点缺失依赖自愈补装；新增 requirements 覆盖静态门禁 + 隔离 site 干净导入/三传输冒烟 + 补装回归（`tests/test_listener_distribution.py`） |
 
 ### 15.2 验收脚本（本机端到端）
 

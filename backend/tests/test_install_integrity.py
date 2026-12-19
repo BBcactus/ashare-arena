@@ -1398,7 +1398,7 @@ def _install_ps(
             "  New-Item -ItemType Directory -Force -Path $target | Out-Null",
             "  return $target",
             "}",
-            "function Ensure-Venv([object]$Python) { Record-TestEvent 'ensure-venv' }",
+            "function Ensure-Venv([object]$Python, [object]$PackageDir) { Record-TestEvent 'ensure-venv' }",
             "function Assert-PackageImports([object]$PackageDir) { Record-TestEvent 'assert-imports' }",
             "function Write-KeyFile { Record-TestEvent 'write-key' }",
             "function Write-RunScript { Record-TestEvent 'write-run' }",

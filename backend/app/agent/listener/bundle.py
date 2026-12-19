@@ -30,6 +30,10 @@ from app.agent.listener.install_scripts import PS1, SH
 _FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 
 BOOTSTRAP = '''"""一行启动：python run_listener.py --base-url ... --api-key ... --cli codex"""
+import importlib.metadata
+import pathlib
+import re
+import subprocess
 import sys
 
 # 计划任务里没有控制台，Windows 会把 stdout 落到 ANSI 代码页，日志就成了乱码。
@@ -39,6 +43,55 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+
+
+def _missing_requirements(requirements: pathlib.Path) -> list[str]:
+    if not requirements.is_file():
+        return []
+    missing: list[str] = []
+    for raw in requirements.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)", line)
+        if not match:
+            continue
+        name = match.group(1)
+        try:
+            importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            missing.append(name)
+    return missing
+
+
+# 运行包只带源码，依赖由目标机器的 venv 提供；老节点自动升级时，旧 run.cmd/run.sh
+# 只 cd 进新版本目录并用原 venv 拉起入口，不会重新跑安装器。所以入口必须按
+# requirements.txt 自检并在缺包时补装（2.2.9 的 PyYAML 就是这样导致升级后全体
+# ImportError 崩溃循环的）。依赖齐全时只查 metadata，不碰网络、不拉慢启动。
+_REQUIREMENTS = pathlib.Path(__file__).resolve().parent / "requirements.txt"
+_MISSING = _missing_requirements(_REQUIREMENTS)
+if _MISSING:
+    print(f"运行包依赖缺失，正在安装：{', '.join(_MISSING)}", flush=True)
+    _rc = subprocess.call(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "--disable-pip-version-check",
+            "-r",
+            str(_REQUIREMENTS),
+        ]
+    )
+    _MISSING = _missing_requirements(_REQUIREMENTS)
+    if _rc != 0 or _MISSING:
+        print(
+            f"运行包依赖安装失败（pip 退出码 {_rc}，缺失：{', '.join(_MISSING)}）",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
 
 from app.agent.listener.__main__ import main
 
@@ -70,7 +123,10 @@ key 只从 `--api-key-file` 或 `--api-key` 来，**不接受环境变量**；�
 # tzdata 不是可选依赖：`app/shared/kernel/time.py` 在 import 时就 `ZoneInfo("Asia/Shanghai")`，
 # Windows 没有系统 IANA 时区库，缺这个包会立刻 ZoneInfoNotFoundError（0.7.0 修好 import 闭包
 # 后暴露的第二个装完即崩点）。Linux/macOS 装了也只是无害地提供同一份数据。
-REQUIREMENTS = "httpx>=0.27\ntzdata>=2024.1\n"
+# 依赖清单必须覆盖运行包源码里的全部第三方顶层 import（由 test_listener_distribution 的
+# 静态门禁守住）：漏一个就是「开发机 venv 里碰巧有，用户机器装完即崩」。PyYAML 是 DSH ACP
+# 读取 cordis.patch.yml 用的（#552 引入，2.2.9 漏进本清单导致在线 Listener 升级后全崩）。
+REQUIREMENTS = "httpx>=0.27\ntzdata>=2024.1\npyyaml>=6.0\n"
 
 #: 不打进包里：本仓库专用的安装器（分发侧由 install.ps1 / install.sh 负责）
 EXCLUDED = {"bundle.py", "install_scripts.py", "installer.py"}
