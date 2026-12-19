@@ -45,6 +45,29 @@ export function modelPickerLabel(
   return "模型";
 }
 
+/** 来源标签：区分空闲预检与对话握手观测（未观测不显示假来源）。 */
+export function modelSourceNote(view: ModelSelectionResult | undefined): string {
+  if (!view) return "";
+  if (view.observed_source === "preflight_session_options") return "执行端预检";
+  if (view.observed_source === "turn_session") return "对话握手";
+  return "";
+}
+
+/** 只有认领方 listener 上报了预检能力位才给刷新入口（不支持的执行端不伪造）。 */
+export function canRefreshModelCatalog(
+  view: ModelSelectionResult | undefined,
+): boolean {
+  return Boolean(view?.preflight_supported);
+}
+
+/** 刷新按钮进度文案：已登记待回执或正在提交都显示预检中。 */
+export function modelRefreshLabel(
+  view: ModelSelectionResult | undefined,
+  submitting = false,
+): string {
+  return view?.refresh_pending || submitting ? "预检中" : "刷新";
+}
+
 /** 选项右侧状态：区分运行中观测值与下一轮才生效的选中值。 */
 export function modelChoiceNote(
   view: ModelSelectionResult,

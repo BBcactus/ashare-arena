@@ -34,6 +34,8 @@ class AcpSessionCapabilities:
     resume: bool = False
     list_sessions: bool = False
     close: bool = False
+    #: `sessionCapabilities.options`（item 551）：免建会话拉模型目录 `session/options`。
+    options: bool = False
 
     @classmethod
     def from_agent_capabilities(cls, capabilities: object) -> AcpSessionCapabilities:
@@ -50,6 +52,8 @@ class AcpSessionCapabilities:
             resume=isinstance(session_caps.get("resume"), Mapping),
             list_sessions=isinstance(session_caps.get("list"), Mapping),
             close=isinstance(session_caps.get("close"), Mapping),
+            # claude-agent-acp 0.110.1 / codex-acp 2.11.0 实测均返回 `options: {}`。
+            options=isinstance(session_caps.get("options"), Mapping),
         )
 
     @property
@@ -72,6 +76,15 @@ def session_list_params(cwd: str | Path, cursor: str = "") -> dict[str, Any]:
     if cursor:
         params["cursor"] = cursor
     return params
+
+
+def session_options_params(cwd: str | Path) -> dict[str, Any]:
+    """``session/options`` 参数（item 551）：免建会话读目录，不挂任何 MCP server。
+
+    只传 ``cwd`` 与空 ``mcpServers``：预检不是一轮对话，不注入竞技场工具、
+    不写会话落盘（Claude 侧 persist=false；Codex 侧不建 thread）。
+    """
+    return {"cwd": str(Path(cwd).expanduser().resolve()), "mcpServers": []}
 
 
 def parse_session_list(result: object) -> tuple[list[dict[str, str]], str]:

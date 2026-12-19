@@ -19,6 +19,7 @@ import os
 import signal
 from pathlib import Path
 
+from app.agent.listener.acp.preflight import PREFLIGHT_MODES
 from app.agent.listener.daemon import Listener, ListenerConfig
 from app.agent.listener.runner import DEFAULT_SOFT_TIMEOUT_SECONDS, PRESETS
 from app.agent.listener.skill_sync import DEFAULT_INTERVAL_HOURS
@@ -153,6 +154,15 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
         ),
     )
     parser.add_argument(
+        "--model-catalog-preflight",
+        default="",
+        choices=("", *PREFLIGHT_MODES),
+        help=(
+            "模型目录预检策略：auto（默认，仅 codex；Claude 实测会跑 SessionStart hooks "
+            "故不默认开）/ on（含 Claude）/ off；留空读 ARENA_MODEL_CATALOG_PREFLIGHT"
+        ),
+    )
+    parser.add_argument(
         "--no-auto-update",
         action="store_true",
         help="关掉自动更新（默认空闲时会自己换成服务端最新版并退出等重启）",
@@ -178,6 +188,7 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
     keys = _resolve_keys(args)
     skill_sync, skill_hours, skills_dir = _skill_sync_settings(args)
     max_concurrent_runs = _max_concurrent_runs(args)
+    model_catalog_preflight = _model_catalog_preflight(args)
     if len(keys) > 1:
         return _multi_configs(
             args,
@@ -186,6 +197,7 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
             skill_hours=skill_hours,
             skills_dir=skills_dir,
             max_concurrent_runs=max_concurrent_runs,
+            model_catalog_preflight=model_catalog_preflight,
         )
     return ListenerConfig(
         base_url=args.base_url,
@@ -203,6 +215,7 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
         auto_update=_auto_update_enabled(args),
         transport=args.transport,
         acp_command=args.acp_command,
+        model_catalog_preflight=model_catalog_preflight,
         skill_sync=skill_sync,
         skill_sync_hours=skill_hours,
         skills_dir=skills_dir,
@@ -225,6 +238,18 @@ def _non_chat_soft_timeout(args: argparse.Namespace) -> float:
         return max(0.0, float(raw))
     except (TypeError, ValueError) as exc:
         raise SystemExit(f"non_chat_soft_timeout 不是数字：{raw!r}") from exc
+
+
+def _model_catalog_preflight(args: argparse.Namespace) -> str:
+    """参数 > `ARENA_MODEL_CATALOG_PREFLIGHT` > `auto`；非法值直接退出不静默。"""
+    raw = str(getattr(args, "model_catalog_preflight", "") or "").strip().lower()
+    if not raw:
+        raw = os.environ.get("ARENA_MODEL_CATALOG_PREFLIGHT", "").strip().lower() or "auto"
+    if raw not in PREFLIGHT_MODES:
+        raise SystemExit(
+            f"model_catalog_preflight 非法：{raw!r}（可选 {' / '.join(PREFLIGHT_MODES)}）"
+        )
+    return raw
 
 
 def _max_concurrent_runs(args: argparse.Namespace) -> int:
@@ -270,6 +295,7 @@ def _multi_configs(
     skill_hours: float,
     skills_dir: Path,
     max_concurrent_runs: int,
+    model_catalog_preflight: str = "auto",
 ) -> list[ListenerConfig]:
     """一个进程服务多个 agent：每个 apikey 一份配置，各自独立工作目录与单实例锁。"""
     base = Path(args.workdir).expanduser()
@@ -290,6 +316,7 @@ def _multi_configs(
             auto_update=_auto_update_enabled(args),
             transport=getattr(args, "transport", ""),
             acp_command=getattr(args, "acp_command", ""),
+            model_catalog_preflight=model_catalog_preflight,
             # 多 agent 共享同一份技能目录：文件内容一样，先到先换、后到看到版本一致就跳过。
             skill_sync=skill_sync,
             skill_sync_hours=skill_hours,

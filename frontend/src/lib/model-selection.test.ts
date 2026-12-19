@@ -4,9 +4,12 @@ import test from "node:test";
 
 import type { ModelChoice, ModelSelectionResult } from "./agent-types.ts";
 import {
+  canRefreshModelCatalog,
   modelChoiceNote,
   modelPickerLabel,
+  modelRefreshLabel,
   modelSections,
+  modelSourceNote,
 } from "./model-selection.ts";
 
 const FLASH: ModelChoice = {
@@ -46,6 +49,10 @@ function view(patch: Partial<ModelSelectionResult> = {}): ModelSelectionResult {
     observed_at: 1700000000,
     observed_transport: "acp",
     observed_cli: "dsh",
+    observed_source: "turn_session",
+    preflight_supported: false,
+    refresh_pending: false,
+    refresh_requested_at: null,
     ...patch,
   };
 }
@@ -115,4 +122,31 @@ test("modelChoiceNote 区分已选待生效、运行中与失效", () => {
   });
   assert.equal(modelChoiceNote(stale, CUSTOM), "已失效");
   assert.equal(modelChoiceNote(stale, FLASH), "运行中");
+});
+
+test("modelSourceNote / canRefreshModelCatalog / modelRefreshLabel 区分来源与预检能力", () => {
+  assert.equal(modelSourceNote(undefined), "");
+  assert.equal(modelSourceNote(view({ observed_source: "" })), "");
+  assert.equal(modelSourceNote(view({ observed_source: "turn_session" })), "对话握手");
+  assert.equal(
+    modelSourceNote(view({ observed_source: "preflight_session_options" })),
+    "执行端预检",
+  );
+
+  // DSH 等不支持预检的执行端不给刷新入口；listener 上报能力位后才给。
+  assert.equal(canRefreshModelCatalog(undefined), false);
+  assert.equal(canRefreshModelCatalog(view()), false);
+  assert.equal(
+    canRefreshModelCatalog(
+      view({ observed_source: "", preflight_supported: true, status: "unknown", supported: false }),
+    ),
+    true,
+  );
+
+  assert.equal(modelRefreshLabel(view()), "刷新");
+  assert.equal(modelRefreshLabel(view(), true), "预检中");
+  assert.equal(
+    modelRefreshLabel(view({ preflight_supported: true, refresh_pending: true })),
+    "预检中",
+  );
 });

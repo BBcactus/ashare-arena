@@ -825,6 +825,24 @@ export function useSetModelSelection(agentId: AgentId) {
   });
 }
 
+/** 手动刷新模型目录：登记预检请求，listener 下一拍心跳执行，结果经轮询自动回填。 */
+export function useRefreshModelSelection(agentId: AgentId) {
+  const qc = useQueryClient();
+  const key = ["agent", "model-selection", agentId];
+  return useMutation({
+    mutationFn: () =>
+      apiPost<ToolResult<ModelSelectionResult>>(
+        "/agent/model-selection/refresh",
+        {},
+        { agentId },
+      ).then((result) => result.fact!),
+    onSuccess: (data) => {
+      qc.setQueryData(key, data);
+      void qc.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
 /**
  * 发一条 chat 原生指令（`/new`、`/resume`）。
  *

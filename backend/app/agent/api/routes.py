@@ -69,6 +69,7 @@ from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.model_selection import (
     GetModelSelection,
     ReportModelOptions,
+    RequestModelRefresh,
     SetModelSelection,
 )
 from app.agent.application.outputs import (
@@ -2359,6 +2360,7 @@ class ModelOptionsReportBody(BaseModel):
     transport: str = Field("", max_length=16)
     cli: str = Field("", max_length=32)
     at: float | None = Field(None, ge=0)
+    source: Literal["turn_session", "preflight_session_options"] = "turn_session"
 
 
 @router.get("/cli-session")
@@ -2522,7 +2524,7 @@ async def set_model_selection(body: ModelSelectionBody, identity: OwnerIdentityD
 
 @router.post("/agent/model-selection/observed")
 async def report_model_options(body: ModelOptionsReportBody, identity: AgentIdentityDep):
-    """listener 每轮握手后上报执行端广告的 configOptions；不覆盖用户选择。"""
+    """listener 握手后上报执行端广告的 configOptions；不覆盖用户选择，旧观测不覆盖新。"""
     async with session_scope() as session:
         fact = await ReportModelOptions(SqlModelSelectionRepository(session)).execute(
             agent_id=identity.agent.id,
@@ -2531,9 +2533,42 @@ async def report_model_options(body: ModelOptionsReportBody, identity: AgentIden
             transport=body.transport,
             cli=body.cli,
             at=body.at,
+            source=body.source,
         )
         await session.commit()
     return ok(fact=fact, evidence="agent_model_selection 观测列已更新")
+
+
+@router.post("/agent/model-selection/refresh")
+async def request_model_selection_refresh(identity: OwnerIdentityDep):
+    """owner 请求执行端预检模型目录（item 551）：只登记请求，listener 下一拍心跳领取。
+
+    只认 owner 凭证：刷新会触发 listener 起 adapter 预检，不能由 agent apikey 自触发。
+    能力门控（listener 未上报 `model_catalog_preflight` 或执行端不支持预检 → 409）
+    + 60s 冷却（429 + Retry-After），不伪造刷新。
+    """
+    async with session_scope() as session:
+        agent_id = identity.agent.id
+        fact = await RequestModelRefresh(SqlModelSelectionRepository(session)).execute(
+            agent_id=agent_id, cli=_agent_cli(identity)
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(agent_id),
+                action="chat.model_selection.refresh",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={
+                    "cli": _agent_cli(identity) or "",
+                    "refresh_requested_at": fact.get("refresh_requested_at"),
+                },
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_model_selection.refresh_requested_at 已登记")
 
 
 @router.post("/agent/session/switch")

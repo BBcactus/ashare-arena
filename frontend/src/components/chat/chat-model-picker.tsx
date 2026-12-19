@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, ChevronDown, Cpu, Loader2 } from "lucide-react";
+import { Check, ChevronDown, Cpu, Loader2, RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -8,12 +8,19 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import type { ModelSelectionResult } from "@/lib/agent-types";
-import { useModelSelection, useSetModelSelection } from "@/lib/agent-queries";
+import {
+  useModelSelection,
+  useRefreshModelSelection,
+  useSetModelSelection,
+} from "@/lib/agent-queries";
 import type { AgentId } from "@/lib/identity-ids";
 import {
+  canRefreshModelCatalog,
   modelChoiceNote,
   modelPickerLabel,
+  modelRefreshLabel,
   modelSections,
+  modelSourceNote,
 } from "@/lib/model-selection";
 import { cn } from "@/lib/utils";
 
@@ -25,6 +32,10 @@ export interface ModelPickerPopoverProps {
   saving?: boolean;
   saveError?: string | null;
   onSelect: (value: string) => void;
+  /** 手动触发执行端预检（仅 `preflight_supported` 时展示）。 */
+  onRefresh?: () => void;
+  refreshing?: boolean;
+  refreshError?: string | null;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }
@@ -38,12 +49,18 @@ export function ModelPickerPopover({
   saving = false,
   saveError = null,
   onSelect,
+  onRefresh,
+  refreshing = false,
+  refreshError = null,
   open,
   onOpenChange,
 }: ModelPickerPopoverProps) {
   const label = modelPickerLabel(view, loading, loadFailed);
   const supported = Boolean(view?.supported && (view.models.length > 0 || view.groups.length > 0));
   const sections = view ? modelSections(view) : [];
+  const sourceNote = modelSourceNote(view);
+  const refreshable = canRefreshModelCatalog(view) && Boolean(onRefresh);
+  const refreshPending = Boolean(view?.refresh_pending || refreshing);
 
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
@@ -84,6 +101,41 @@ export function ModelPickerPopover({
           ) : null}
           {!loading && !loadFailed && view ? (
             <>
+              {sourceNote || refreshable ? (
+                <div className="flex items-center justify-between gap-2 px-2 py-0.5">
+                  <span className="text-[10px] text-muted-foreground">
+                    {sourceNote}
+                  </span>
+                  {refreshable ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 gap-1 px-1.5 text-[11px]"
+                      disabled={refreshPending}
+                      aria-label="刷新模型目录"
+                      title="刷新模型目录"
+                      onClick={onRefresh}
+                    >
+                      <RefreshCw
+                        className={cn(
+                          "size-3 shrink-0",
+                          refreshPending && "animate-spin",
+                        )}
+                      />
+                      {modelRefreshLabel(view, refreshing)}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+              {refreshError ? (
+                <p
+                  role="alert"
+                  className="px-2 py-0.5 text-[11px] text-destructive"
+                >
+                  {refreshError}
+                </p>
+              ) : null}
               {!supported ? (
                 <p role="status" className="px-2 py-1.5 text-xs text-muted-foreground">
                   {view.reason || "执行端未广告可切换模型"}
@@ -164,12 +216,19 @@ export function ChatModelPicker({ agentId }: { agentId: AgentId }) {
   const [open, setOpen] = useState(false);
   const selection = useModelSelection(agentId);
   const mutation = useSetModelSelection(agentId);
+  const refreshMutation = useRefreshModelSelection(agentId);
   const loadFailed = selection.isError && !selection.data;
   const saveError =
     mutation.error instanceof Error
       ? mutation.error.message
       : mutation.error
         ? "保存失败"
+        : null;
+  const refreshError =
+    refreshMutation.error instanceof Error
+      ? refreshMutation.error.message
+      : refreshMutation.error
+        ? "刷新失败"
         : null;
 
   return (
@@ -183,11 +242,15 @@ export function ChatModelPicker({ agentId }: { agentId: AgentId }) {
       saving={mutation.isPending}
       saveError={saveError}
       onSelect={(value) => mutation.mutate(value)}
+      onRefresh={() => refreshMutation.mutate()}
+      refreshing={refreshMutation.isPending}
+      refreshError={refreshError}
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
         if (next) {
           mutation.reset();
+          refreshMutation.reset();
           void selection.refetch();
         }
       }}

@@ -640,7 +640,24 @@ class ModelSelectionRepositoryPort(Protocol):
         observed_at: float,
         transport: str = "",
         cli: str = "",
-    ) -> None: ...
+        source: str = "turn_session",
+    ) -> bool:
+        """落一次握手观测；只有 ``observed_at`` 不旧于现值才覆盖（返回是否写入）。"""
+        ...
+
+    async def listener_capabilities(self, *, agent_id: UUID) -> list[str]:
+        """认领方 listener 最近一次心跳自报的能力位（只读 ``bridge_channel``）。"""
+        ...
+
+    async def request_model_refresh(
+        self, *, agent_id: UUID, at: float, cooldown_seconds: float
+    ) -> float | None:
+        """登记一次手动预检请求（冷却内不重写）；返回实际生效的请求时间戳或 None。"""
+        ...
+
+    async def ack_model_refresh(self, *, agent_id: UUID, acked_at: float) -> None:
+        """listener 回报已处理到的刷新请求时间戳（幂等单调）。"""
+        ...
 
 
 class RoomRepositoryPort(Protocol):

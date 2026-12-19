@@ -1096,6 +1096,18 @@ def spawn_argv(command: str | Sequence[str]) -> tuple[str, ...]:
     return argv
 
 
+def initialize_params() -> dict[str, Any]:
+    """`initialize` 请求参数：正式轮与模型目录预检（item 551）共用同一份，避免漂移。"""
+    return {
+        "protocolVersion": ACP_PROTOCOL_VERSION,
+        "clientCapabilities": {
+            "fs": {"readTextFile": False, "writeTextFile": False},
+            "terminal": False,
+        },
+        "clientInfo": {"name": "ashare-arena-listener", "version": __version__},
+    }
+
+
 LOAD_FAILED_NOTICE = (
     "\n\n（上一轮会话恢复失败，本轮已新开会话；"
     "以上为本轮最新事实，旧会话未完成的步骤以本轮任务为准。）"
@@ -1652,17 +1664,7 @@ async def run_acp_streaming(
     )
     try:
         init = await _wait_handshake(
-            request(
-                "initialize",
-                {
-                    "protocolVersion": ACP_PROTOCOL_VERSION,
-                    "clientCapabilities": {
-                        "fs": {"readTextFile": False, "writeTextFile": False},
-                        "terminal": False,
-                    },
-                    "clientInfo": {"name": "ashare-arena-listener", "version": __version__},
-                },
-            ),
+            request("initialize", initialize_params()),
             phase="initialize",
             budget=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
         )

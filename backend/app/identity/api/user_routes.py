@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -295,6 +296,7 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
     caps = body.get("capabilities")
     run_ids = _run_ids(body.get("active_runs"))
     tokens = _run_tokens(body.get("run_tokens"), run_ids)
+    refresh_ack_at = _refresh_ack_of(body.get("model_catalog_refresh_ack_at"))
     now = now_utc()
     # 心跳与 run 存活写入必须同一事务：拆开会有一半成功一半失败的窗口。
     async with session_scope() as session:
@@ -311,10 +313,33 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
             # 不带这个字段，服务端按「不知道」处理，不会误判成落后。
             skill_version=str(body.get("skill_version") or ""),
         )
+        # item 551：记录 listener 已处理到的手动模型目录刷新请求，并取回仍待处理的请求
+        # 时间戳（listener 下一次心跳据此决定是否空闲预检）。
+        from app.agent.application.model_selection import heartbeat_model_refresh
+
+        pending_refresh_at = await heartbeat_model_refresh(
+            session, agent_id=identity.agent.id, ack_at=refresh_ack_at
+        )
     from app.agent.application.chat_queue import advance_chat_queue_after_lifecycle
 
     await advance_chat_queue_after_lifecycle(identity.agent.id)
-    return api_ok({**payload, "touched_runs": touched})
+    return api_ok(
+        {
+            **payload,
+            "touched_runs": touched,
+            "model_catalog_refresh_at": pending_refresh_at,
+        }
+    )
+
+
+def _refresh_ack_of(value: object) -> float | None:
+    """防御式解析 `model_catalog_refresh_ack_at`：只认正有限数字，脏值当未确认。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    stamp = float(value)
+    if not math.isfinite(stamp) or stamp <= 0:
+        return None
+    return stamp
 
 
 def _run_ids(value: object) -> list[int]:

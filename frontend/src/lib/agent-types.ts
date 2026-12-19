@@ -426,8 +426,21 @@ export interface ModelSelectionResult {
   observed_at: number | null;
   observed_transport: string;
   observed_cli: string;
+  /** 最近一次观测来源：对话握手 / 空闲预检 / 尚未观测（空串）。 */
+  observed_source: ModelObservedSource;
+  /** 认领方 listener 是否已上报「支持模型目录预检」能力位。 */
+  preflight_supported: boolean;
+  /** 已登记的手动刷新请求是否尚未被 listener 回执。 */
+  refresh_pending: boolean;
+  /** 最近一次刷新请求时间（epoch 秒）；从未请求为 null。 */
+  refresh_requested_at: number | null;
   message?: string;
 }
+
+export type ModelObservedSource =
+  | "turn_session"
+  | "preflight_session_options"
+  | "";
 
 /** 活动分类（后端 `ActivityCategory` 同一套取值） */
 export type ActivityCategory =

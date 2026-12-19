@@ -432,6 +432,9 @@ payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`）
 - 前端读的是**观测值**：`GET /api/v1/my/agents` 每项带 `online` 与 `last_seen_at`，
   判定 TTL = **90 秒**（心跳 30s × 3）；离线不是故障，只是没人来领唤醒。
 - 心跳失败静默重试，不打断唤醒主循环；`--once` 模式也会打一次，便于本地自检。
+- 模型目录预检启用时心跳 `capabilities` 追加 `model_catalog_preflight`；body 可带
+  `model_catalog_refresh_ack_at`（已执行的手动刷新请求时刻），响应附 `model_catalog_refresh_at`
+  （尚待执行的刷新请求时刻，无则 `null`），listener 据此在下一次空闲心跳触发预检（见 §13.8）。
 - **老 listener 兼容靠能力标记**：`capabilities` 不含 `run_liveness` 的通道，其 run 只走 6 小时硬上限，
   行为与改造前一致——升级服务端不会把老 listener 的 run 90 秒杀掉。
 
@@ -949,6 +952,24 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
    人的选择存 `agent_model_selection`（独立于 `acp:<cli>` 会话映射）；listener 每轮读选定值，
    在握手/恢复后经 `session/set_config_option` 写入后才发 prompt，只影响后续 turns、不轮换会话，
    不明/不支持/未广告值 fail-closed（不静默回退默认模型）。
+- **模型目录预检（`listener/acp/preflight.py`，item 551）**：为了让首轮前也能在聊天页看到并切换模型，
+  listener 在空闲时做一次**能力门控**的只读 ACP 预检，不创建会话：完整 `initialize`（同轮次参数与
+  fail-closed 认证口径；广告 `authMethods` 不阻断、`authRequired` 错误照常判 `auth_required`）→ 仅当
+  `agentCapabilities.sessionCapabilities.options` 是 Mapping（Claude/Codex 回 `{}`，按键存在判，不能
+  bool 取真；DSH 不广告）才发一次 `session/options {cwd, mcpServers: []}`（不读 `settings.json` /
+  `config.toml`，不 `session/new`）→ 回包 `configOptions` 经既有 `normalize_config_options` 归一 →
+  经 `POST /agent/model-selection/observed` 上报，`source="preflight_session_options"`、`at` 为预检
+  时刻。超时（默认 30s）、`-32601/-32602`、认证/协议错误、未广告 options、无/空 `configOptions` 一律
+  **不上报且不清空已有观测**；DSH 永远只靠首轮握手观测。
+  开关 `--model-catalog-preflight {auto,on,off}`（env `ARENA_MODEL_CATALOG_PREFLIGHT`，默认 `auto`）：
+  `auto` 仅对 codex 开；Claude 实测 `session/options` 会执行用户 `SessionStart` hooks 并落空
+  `~/.claude/session-env/<uuid>`（真实环境约 5s），故默认关，需要时显式 `on`；`off` 全关；CLI 传输不预检。
+  时机：启动握手/greet 后空闲时一次；手动刷新由 `POST /agent/model-selection/refresh`（owner）登记
+  `refresh_requested_at`，listener 下一次心跳带 `model_catalog_refresh_ack_at` 收响应里的
+  `model_catalog_refresh_at`，空闲（`_busy()` 时不跑）且距上次预检 ≥60s 才执行，结束后带 ack。预检启用时
+  心跳 `capabilities` 动态追加 `model_catalog_preflight`。自动预检仅 info 日志；刷新请求写 owner 审计
+  `chat.model_selection.refresh`。预检来源与真实轮次观测均受 `observed_at` 新旧保护：旧时刻的上报不会覆盖
+  更新的观测（含旧轮次迟到的 `turn_session`）。
 2. **回放抑制与本地回放**：`session/load` 以及兼容 adapter 可能在恢复期间用 `session/update`
    回放旧历史，listener 在 list/resume/load 期间丢弃全部 update（DSH 官方 `session/resume`
    本身不回放），旧回答不会当成本轮新 `text` 再流一遍。Arena 既有对话记录由消息/事件表

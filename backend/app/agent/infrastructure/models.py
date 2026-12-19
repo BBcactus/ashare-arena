@@ -365,6 +365,13 @@ class AgentModelSelection(Base):
         TEXT, nullable=False, server_default=text("''")
     )
     observed_cli: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    #: 观测来源（item 551）：`turn_session` / `preflight_session_options`；旧行为空串。
+    observed_source: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    #: 手动刷新预检请求时间/确认时间（item 551）：请求 > 确认即 pending，由 listener 心跳领取。
+    refresh_requested_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    refresh_acked_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()

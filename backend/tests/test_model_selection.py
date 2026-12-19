@@ -11,15 +11,21 @@ import pytest
 from app.agent.application.model_selection import (
     GetModelSelection,
     ReportModelOptions,
+    RequestModelRefresh,
     SetModelSelection,
     model_selection_snapshot,
 )
 from app.agent.domain.model_selection import (
+    OBSERVED_SOURCE_PREFLIGHT,
+    OBSERVED_SOURCE_TURN,
+    PREFLIGHT_CAPABILITY,
     build_model_selection_view,
+    listener_supports_preflight,
+    normalize_observed_source,
     normalize_selected_value,
     require_selectable,
 )
-from app.shared.kernel.errors import Conflict, InvalidArgument
+from app.shared.kernel.errors import Conflict, InvalidArgument, RateLimited
 
 AGENT_ID = UUID("00000000-0000-0000-0000-000000000543")
 CUSTOM = '["custom-gateway","my-custom-model"]'
@@ -66,7 +72,8 @@ RAW_OPTIONS = [
 
 
 class _MemoryRepo:
-    def __init__(self) -> None:
+    def __init__(self, *, capabilities: list[str] | None = None) -> None:
+        self.capabilities = list(capabilities or [])
         self.record: dict[str, Any] = {
             "agent_id": AGENT_ID,
             "selected_value": None,
@@ -75,15 +82,27 @@ class _MemoryRepo:
             "observed_at": None,
             "observed_transport": "",
             "observed_cli": "",
+            "observed_source": "",
+            "refresh_requested_at": None,
+            "refresh_acked_at": None,
         }
 
     async def get_model_selection(self, *, agent_id: UUID) -> dict[str, Any]:
         assert agent_id == AGENT_ID
-        return dict(self.record)
+        record = dict(self.record)
+        for key in ("observed_at", "refresh_requested_at", "refresh_acked_at"):
+            value = record.get(key)
+            if isinstance(value, datetime):
+                record[key] = value.timestamp()
+        return record
 
     async def set_model_selection(self, *, agent_id: UUID, value: str) -> None:
         assert agent_id == AGENT_ID
         self.record["selected_value"] = value
+
+    async def listener_capabilities(self, *, agent_id: UUID) -> list[str]:
+        assert agent_id == AGENT_ID
+        return list(self.capabilities)
 
     async def report_model_options(
         self,
@@ -94,17 +113,41 @@ class _MemoryRepo:
         observed_at: float,
         transport: str = "",
         cli: str = "",
-    ) -> None:
+        source: str = OBSERVED_SOURCE_TURN,
+    ) -> bool:
         assert agent_id == AGENT_ID
+        moment = datetime.fromtimestamp(observed_at, tz=UTC)
+        existing = self.record["observed_at"]
+        if existing is not None and existing > moment:
+            return False
         self.record.update(
             {
                 "config_options": config_options,
                 "config_options_observed": observed,
-                "observed_at": datetime.fromtimestamp(observed_at, tz=UTC),
+                "observed_at": moment,
                 "observed_transport": transport,
                 "observed_cli": cli,
+                "observed_source": source,
             }
         )
+        return True
+
+    async def request_model_refresh(
+        self, *, agent_id: UUID, at: float, cooldown_seconds: float
+    ) -> float | None:
+        assert agent_id == AGENT_ID
+        existing = self.record["refresh_requested_at"]
+        if existing is not None and (at - existing.timestamp()) < cooldown_seconds:
+            return None
+        self.record["refresh_requested_at"] = datetime.fromtimestamp(at, tz=UTC)
+        return at
+
+    async def ack_model_refresh(self, *, agent_id: UUID, acked_at: float) -> None:
+        assert agent_id == AGENT_ID
+        moment = datetime.fromtimestamp(acked_at, tz=UTC)
+        existing = self.record["refresh_acked_at"]
+        if existing is None or moment > existing:
+            self.record["refresh_acked_at"] = moment
 
 
 def test_unknown_and_unsupported_fail_closed_before_observation() -> None:
@@ -214,3 +257,151 @@ def test_grouped_catalog_roundtrip_selection_and_invalid_removal() -> None:
     with pytest.raises(InvalidArgument):
         require_selectable(stale, CUSTOM)
     assert build_model_selection_view({})["status"] == "unknown"
+
+
+def test_observed_source_and_older_observation_never_overwrites_newer() -> None:
+    """来源区分 turn/preflight；旧轮次/旧重投不倒退覆盖更新的预检观测。"""
+    repo = _MemoryRepo(capabilities=[PREFLIGHT_CAPABILITY])
+    assert listener_supports_preflight(repo.capabilities) is True
+    assert listener_supports_preflight(["turn_stream", "token_usage"]) is False
+    assert listener_supports_preflight(None) is False
+
+    first = asyncio.run(
+        ReportModelOptions(repo).execute(
+            agent_id=AGENT_ID,
+            config_options=RAW_OPTIONS,
+            observed=True,
+            transport="acp",
+            cli="codex",
+            at=1000.0,
+        )
+    )
+    assert first["applied"] is True
+    assert first["observed_source"] == OBSERVED_SOURCE_TURN
+
+    fresh = asyncio.run(
+        ReportModelOptions(repo).execute(
+            agent_id=AGENT_ID,
+            config_options=RAW_OPTIONS,
+            observed=True,
+            transport="acp",
+            cli="codex",
+            at=1060.0,
+            source=OBSERVED_SOURCE_PREFLIGHT,
+        )
+    )
+    assert fresh["applied"] is True
+    assert fresh["observed_source"] == OBSERVED_SOURCE_PREFLIGHT
+
+    # 延迟到达的旧轮次观测（时间戳更早）不能覆盖更新的预检结果，也不清空目录。
+    stale = asyncio.run(
+        ReportModelOptions(repo).execute(
+            agent_id=AGENT_ID,
+            config_options=[],
+            observed=False,
+            transport="acp",
+            cli="codex",
+            at=1030.0,
+            source=OBSERVED_SOURCE_TURN,
+        )
+    )
+    assert stale["applied"] is False
+    assert stale["status"] == "supported"
+    assert stale["observed_source"] == OBSERVED_SOURCE_PREFLIGHT
+
+    view = asyncio.run(GetModelSelection(repo).execute(agent_id=AGENT_ID))
+    assert view["observed_source"] == OBSERVED_SOURCE_PREFLIGHT
+    assert view["observed_at"] == 1060.0
+    assert view["observed_current"]["value"] == DEFAULT
+    assert view["preflight_supported"] is True
+    assert view["status"] == "supported"
+
+    # 同时间戳允许幂等重投（最后一次写入为准）。
+    tie = asyncio.run(
+        ReportModelOptions(repo).execute(
+            agent_id=AGENT_ID,
+            config_options=RAW_OPTIONS,
+            observed=True,
+            transport="acp",
+            cli="codex",
+            at=1060.0,
+            source=OBSERVED_SOURCE_PREFLIGHT,
+        )
+    )
+    assert tie["applied"] is True
+
+    # 迁移前的旧记录（无 observed_source）按轮次观测口径展示，不冒充预检。
+    legacy = build_model_selection_view(
+        {
+            "observed_at": 900.0,
+            "config_options_observed": True,
+            "config_options": RAW_OPTIONS,
+        }
+    )
+    assert legacy["observed_source"] == OBSERVED_SOURCE_TURN
+    assert build_model_selection_view({})["observed_source"] == ""
+    with pytest.raises(InvalidArgument):
+        normalize_observed_source("bogus")
+    with pytest.raises(InvalidArgument):
+        asyncio.run(
+            ReportModelOptions(repo).execute(
+                agent_id=AGENT_ID,
+                config_options=RAW_OPTIONS,
+                observed=True,
+                transport="acp",
+                cli="codex",
+                at=1061.0,
+                source="bogus",
+            )
+        )
+
+
+def test_refresh_request_requires_preflight_capability_cli_and_cooldown() -> None:
+    """手动刷新：DSH 明文拒绝、listener 未报能力拒绝、60s 冷却 429，不伪造刷新。"""
+    dsh_repo = _MemoryRepo(capabilities=[PREFLIGHT_CAPABILITY])
+    with pytest.raises(Conflict) as dsh_err:
+        asyncio.run(
+            RequestModelRefresh(dsh_repo).execute(agent_id=AGENT_ID, cli="dsh", now=2000.0)
+        )
+    assert dsh_err.value.detail == {"cli": "dsh", "preflight_supported": False}
+    assert dsh_repo.record["refresh_requested_at"] is None
+
+    unknowing_repo = _MemoryRepo(capabilities=["turn_stream"])
+    with pytest.raises(Conflict) as cap_err:
+        asyncio.run(
+            RequestModelRefresh(unknowing_repo).execute(agent_id=AGENT_ID, cli="codex", now=2000.0)
+        )
+    assert cap_err.value.detail == {
+        "cli": "codex",
+        "preflight_supported": False,
+        "capability": PREFLIGHT_CAPABILITY,
+    }
+    assert unknowing_repo.record["refresh_requested_at"] is None
+
+    repo = _MemoryRepo(capabilities=[PREFLIGHT_CAPABILITY])
+    before = asyncio.run(GetModelSelection(repo).execute(agent_id=AGENT_ID))
+    assert before["preflight_supported"] is True
+    assert before["refresh_pending"] is False and before["refresh_requested_at"] is None
+
+    requested = asyncio.run(
+        RequestModelRefresh(repo).execute(agent_id=AGENT_ID, cli="claude", now=2000.0)
+    )
+    assert requested["refresh_pending"] is True
+    assert requested["refresh_requested_at"] == 2000.0
+    assert "listener" in requested["message"]
+
+    # 冷却内（2000→2030）拒绝并带 Retry-After，不覆盖已登记请求时间。
+    with pytest.raises(RateLimited) as limited:
+        asyncio.run(
+            RequestModelRefresh(repo).execute(agent_id=AGENT_ID, cli="claude", now=2030.0)
+        )
+    assert limited.value.retry_after == 30.0
+    assert limited.value.detail == {"retry_after_seconds": 30}
+    assert repo.record["refresh_requested_at"].timestamp() == 2000.0
+
+    # 冷却满（=60s）可再次登记，时间戳前进。
+    again = asyncio.run(
+        RequestModelRefresh(repo).execute(agent_id=AGENT_ID, cli="claude", now=2060.0)
+    )
+    assert again["refresh_pending"] is True
+    assert again["refresh_requested_at"] == 2060.0
