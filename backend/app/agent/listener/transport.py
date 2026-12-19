@@ -41,6 +41,11 @@ from app.agent.listener.acp import (
     resolve_transport,
     run_acp_streaming,
 )
+from app.agent.listener.acp.dsh_config import (
+    DshOverlay,
+    DshOverlayError,
+    resolve_dsh_overlay,
+)
 from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_CLI_FLAG,
     SYSTEM_CHANNEL_INLINE,
@@ -538,6 +543,7 @@ def select_transport(
     acp_runner: Callable[..., Awaitable[RunResult]] | None = None,
     detect: Callable[..., Mapping[str, Any]] | None = None,
     resolve: Callable[..., str] | None = None,
+    dsh_overlay_resolver: Callable[[], DshOverlay | None] | None = None,
 ) -> TransportSelection:
     """按配置/探测选出一条传输。**探测与降级判定都在这里，daemon 不再关心实现细节。**
 
@@ -550,6 +556,10 @@ def select_transport(
 
     只有 claude / codex 会拿到 ``_cli_fallback``；DSH 的 ACP 在 prompt 前崩溃也不降级到
     ``dsh -p``（该 CLI 没有 ACP 会话语义，降级只会每轮失败）。
+
+    DSH 额外把用户本机 DSH profile 里的自定义模型/provider（``llm-pi-ai``）与默认模型
+    继承到 ``dsh --profile acp``：由 :mod:`app.agent.listener.acp.dsh_config` 合成最小
+    ``--patch`` overlay 追加在启动参数末尾；不静默套官方默认模型（见该模块文档）。
     """
     detect_fn = detect or detect_adapter
     resolve_fn = resolve or resolve_transport
@@ -573,22 +583,35 @@ def select_transport(
         if detection["available"]:
             executable = str(detection["path"])
             argv = adapter_argv(cli, executable)
-            # AcpTransport.run 需要 command；单个可执行文件仍传 str 兼容既有 runner 桩。
-            command: str | tuple[str, ...] = argv[0] if len(argv) == 1 else argv
-            profile = NATIVE_PROFILE if requested == TRANSPORT_NATIVE else ACP_PROFILE
-            active = AcpTransport(
-                cli=cli,
-                command=command,
-                runner=acp_runner if profile is not NATIVE_PROFILE else None,
-                profile=profile,
-            )
-            detected_command = " ".join(argv)
-            logger.info(
-                "transport=%s adapter=%s source=%s",
-                profile.name,
-                detected_command,
-                detection.get("source", ""),
-            )
+            overlay: DshOverlay | None = None
+            if cli == "dsh":
+                overlay_resolver = dsh_overlay_resolver or resolve_dsh_overlay
+                try:
+                    overlay = overlay_resolver()
+                except DshOverlayError as exc:
+                    error = str(exc)
+                if overlay is not None and overlay.error:
+                    error = overlay.error
+                elif not error and overlay is not None and overlay.patch_path:
+                    # --patch 是官方 launcher 的可见层 overlay（后于 profile/home patch 生效）。
+                    argv = (*argv, "--patch", overlay.patch_path)
+            if not error:
+                # AcpTransport.run 需要 command；单个可执行文件仍传 str 兼容既有 runner 桩。
+                command: str | tuple[str, ...] = argv[0] if len(argv) == 1 else argv
+                profile = NATIVE_PROFILE if requested == TRANSPORT_NATIVE else ACP_PROFILE
+                active = AcpTransport(
+                    cli=cli,
+                    command=command,
+                    runner=acp_runner if profile is not NATIVE_PROFILE else None,
+                    profile=profile,
+                )
+                detected_command = " ".join(argv)
+                logger.info(
+                    "transport=%s adapter=%s source=%s",
+                    profile.name,
+                    detected_command,
+                    detection.get("source", ""),
+                )
         elif acp_only or requested in (TRANSPORT_ACP, TRANSPORT_NATIVE):
             # 显式 acp/native，或只能走 ACP 的 DSH（连 auto 都不降级）：缺失/配置错 fail-closed。
             error = str(detection["reason"])

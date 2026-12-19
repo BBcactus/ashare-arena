@@ -1330,7 +1330,8 @@ def test_dsh_auto_uses_official_acp_and_never_falls_back_to_cli() -> None:
         return {"available": True, "path": "/fake/dsh", "reason": "", "source": "PATH"}
 
     selected = select_transport(
-        "dsh", PRESETS["dsh"], configured="auto", detect=detect
+        "dsh", PRESETS["dsh"], configured="auto", detect=detect,
+        dsh_overlay_resolver=lambda: None,
     )
     assert selected.transport.profile.is_acp
     assert not selected.transport.profile.is_cli
@@ -1340,13 +1341,15 @@ def test_dsh_auto_uses_official_acp_and_never_falls_back_to_cli() -> None:
 
     # 显式 native / acp 同样走官方入口，且都带 --profile acp
     explicit = select_transport(
-        "dsh", PRESETS["dsh"], configured="native", detect=detect
+        "dsh", PRESETS["dsh"], configured="native", detect=detect,
+        dsh_overlay_resolver=lambda: None,
     )
     assert explicit.transport.profile.name == "native"
     assert explicit.acp_command == "/fake/dsh --profile acp"
 
     acp_selected = select_transport(
-        "dsh", PRESETS["dsh"], configured="acp", detect=detect
+        "dsh", PRESETS["dsh"], configured="acp", detect=detect,
+        dsh_overlay_resolver=lambda: None,
     )
     assert acp_selected.transport.profile.is_acp
     assert acp_selected.acp_command == "/fake/dsh --profile acp"
@@ -1362,6 +1365,7 @@ def test_dsh_auto_uses_official_acp_and_never_falls_back_to_cli() -> None:
             "reason": "找不到 dsh 可执行文件（只支持官方 ACP）",
             "source": "",
         },
+        dsh_overlay_resolver=lambda: None,
     )
     assert isinstance(missing.transport, FailedTransport)
     assert missing.error and "找不到 dsh" in missing.error
@@ -1370,7 +1374,8 @@ def test_dsh_auto_uses_official_acp_and_never_falls_back_to_cli() -> None:
 
     # 显式 transport=cli 对 DSH 直接拒绝（配置错误），不探测也不启动
     rejected = select_transport(
-        "dsh", PRESETS["dsh"], configured="cli", detect=lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该探测"))
+        "dsh", PRESETS["dsh"], configured="cli", detect=lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该探测")),
+        dsh_overlay_resolver=lambda: None,
     )
     assert isinstance(rejected.transport, FailedTransport)
     assert "没有聊天 CLI 降级" in rejected.error

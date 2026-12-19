@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+import yaml
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -49,6 +51,10 @@ import json, os, sys, time
 
 mode = os.environ.get("ARENA_FAKE_DSH_MODE", "usage")
 calls_path = os.environ.get("ARENA_FAKE_DSH_CALLS")
+argv_path = os.environ.get("ARENA_FAKE_DSH_ARGV")
+if argv_path:
+    with open(argv_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(sys.argv[1:]) + "\n")
 
 
 def log_call(name, detail=""):
@@ -174,9 +180,15 @@ def _fact(payload: dict[str, Any]) -> dict[str, Any]:
 @asynccontextmanager
 async def _dsh_listener_env(
     api_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, acp_command: str,
-    snapshot: bool = False,
+    snapshot: bool = False, dsh_home: Path | None = None,
 ):
     """隔离事务 + 真实 API/DB 绑定；yield 认领后的 item 与查询句柄。"""
+    from app.agent.listener.acp import dsh_config
+
+    # 测试不摸本机真实 ~/.dsh：默认空 DSH home（没有自定义模型覆盖）；需要继承的用例显式传 dsh_home。
+    monkeypatch.setenv("DSH_HOME", str(dsh_home or (tmp_path / "dsh-home-empty")))
+    monkeypatch.delenv("ARENA_DSH_INHERIT_MODELS", raising=False)
+    monkeypatch.setattr(dsh_config, "_runtime_overlay_dir", lambda: tmp_path / "dsh-overlays")
     tag = f"dsh-listener-{uuid4().hex}"
     owner = SimpleNamespace(user=SimpleNamespace(id=user_uuid(501)), username=tag)
     async with get_engine().connect() as conn:
@@ -690,3 +702,88 @@ async def test_listener_dsh_model_selection_applies_to_next_prompt_and_persists(
         assert after["pending"] is False
         assert after["effective"]["value"] == custom
         assert after["selection_valid"] is True
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_dsh_inherits_user_profile_custom_provider_into_acp_run(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """本机 desktop profile 的自定义 provider/默认模型 → 真实 Listener 启动 dsh 时带 --patch overlay。"""
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    argv_path = tmp_path / "fake-dsh-argv.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_ARGV", str(argv_path))
+    calls_path = tmp_path / "fake-dsh-calls.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_CALLS", str(calls_path))
+
+    dsh_home = tmp_path / "dsh-home"
+    desktop_patch = dsh_home / "profiles" / "desktop" / "cordis.patch.yml"
+    desktop_patch.parent.mkdir(parents=True)
+    desktop_patch.write_text(
+        """\
+- id: ui-chat
+  disabled: !!js process.platform === 'win32'
+- id: llm-pi-ai
+  config:
+    providers:
+      custom-gateway:
+        apiKeyEnv: CUSTOM_GATEWAY_API_KEY
+        displayName: Custom Gateway
+        api: openai-completions
+        baseURL: http://127.0.0.1:9999/v1
+        models:
+          - id: my-custom-model
+            name: My Custom Model
+            reasoningEfforts:
+              off: null
+              high: high
+- id: agent-default-model
+  config:
+    provider: custom-gateway
+    model: my-custom-model
+""",
+        encoding="utf-8",
+    )
+    wrapper = _wrapper(tmp_path)
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper), dsh_home=dsh_home
+    ) as env:
+        first = await env.listener._run_session(env.item)
+        assert first is not None and first.outcome == "acted"
+
+        argvs = [
+            json.loads(line)
+            for line in argv_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert argvs, "fake DSH 没有记录到启动参数"
+        for argv in argvs:
+            assert argv[:2] == ["--profile", "acp"], argv
+            assert "--patch" in argv, argv
+            overlay_path = Path(argv[argv.index("--patch") + 1])
+            assert overlay_path.is_file()
+            assert overlay_path.parent == tmp_path / "dsh-overlays"
+            entries = yaml.safe_load(overlay_path.read_text(encoding="utf-8"))
+            rows = [e["insert"][0] for e in entries if "insert" in e]
+            assert len(rows) == 1
+            gateway_row = next(r for r in rows if r["config"]["provider"] == "custom-gateway")
+            assert gateway_row["name"] == "@deepseek-ai/dsh-llm-pi-ai/provider"
+            assert gateway_row["config"]["apiKeyEnv"] == "CUSTOM_GATEWAY_API_KEY"
+            assert gateway_row["config"]["baseURL"] == "http://127.0.0.1:9999/v1"
+            assert gateway_row["config"]["models"][0]["id"] == "my-custom-model"
+            assert [e for e in entries if e.get("id") == "acp"] == [
+                {
+                    "id": "acp",
+                    "config": {"provider": "custom-gateway", "model": "my-custom-model"},
+                }
+            ]
+            assert "--patch" not in env.listener.config.acp_command
+
+        # 用户没在 Arena 里单独选模型：不强行 set_config_option，目录/默认仍由 DSH 自己广告。
+        calls = _calls(calls_path)
+        assert calls.count("session/set_config_option") == 0
+        assert calls.count("session/prompt") == 1
+        selection = _fact(
+            (await api_client.get("/api/v1/agent/model-selection")).json()
+        )["fact"]
+        assert selection["status"] == "supported"
+        assert selection["selected_value"] is None

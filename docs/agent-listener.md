@@ -693,6 +693,38 @@ listener 把一轮活干完有三条路，**默认 `auto` 仍走 `cli`**（每�
 `transport=cli` / `--no-acp` 对 `dsh` 被拒绝；需要指定可执行文件时用
 `acp_command` / `ARENA_ACP_DSH` 指向已安装的 `dsh`（不要 npm 安装 adapter）。
 
+**DSH 自定义模型/provider 继承（item 552）**：官方 `@deepseek-ai/dsh-acp-app` 的 patch 把
+`acp` 行写死为 `{provider: deepseek-official, model: deepseek-v4-flash}`，而用户自己的
+OpenAI 兼容网关通常只写在桌面/无头 profile（`$DSH_HOME/profiles/<profile>/cordis.patch.yml`
+的 `llm-pi-ai.providers` 字典或 `@deepseek-ai/dsh-llm-pi-ai/provider` 插入行）和
+`agent-default-model` 里；直接 `dsh --profile acp` 会只认官方默认模型，现有用户会被迫切到
+官方付费模型。**本地 DSH profile/home 配置是唯一真相**，Arena 不另设、不硬编码、不持久化独立的
+模型或凭据配置，只做「本地配置 → adapter `--patch` 输入」的无损翻译。Listener 在
+`select_transport` 为 DSH 启动官方 ACP 前，只读 DSH home 的 patch 文件（`$DSH_HOME` 非空则用其值，
+否则 `~/.dsh`；不读 `.credentials.yaml`、不打印配置值）：
+active 层为 `profiles/acp/cordis.patch.yml` → `$DSH_HOME/cordis.patch.yml`（home patch）；继承层按
+`sdk < web < headless < desktop` 低→高合并（越接近桌面活跃配置优先级越高），同路由后者覆盖。提取
+`llm-pi-ai` provider 字典与 provider 插入行，以及显式 `agent-default-model`，合成一份最小的临时
+`--patch <file>` 翻译输入（`@deepseek-ai/dsh-llm-pi-ai/provider` 行 + 必要时写 `acp` 行的
+`{provider, model}`），追加到 `dsh --profile acp` 参数末尾；`apiKeyEnv` 等凭据引用原样保留，
+凭据仍由 DSH 运行时按引用解析。active 层已声明过的路由不重复插入；acp/home 层已显式配置
+`provider` + `model` 时不覆盖其选择；没有显式默认模型时保留 DSH 自带默认，但自定义 provider 仍进入
+`session/new` 的模型目录供切换。该翻译输入写入**系统临时目录**
+（`tempfile.mkdtemp(prefix="arena-dsh-overlays-")`，首次需要时创建，尽力 0700/0600；同进程按内容哈希
+复用 `dsh-models-<hash>.yml`；随 Listener 进程退出清理；**不写 `~/.arena-runs` 等 Arena 持久目录、
+数据库或配置**）。仅日志文件名/provider 数/默认模型/来源文件；若本地 profile 自身写了字面 header
+凭据，只随翻译进入这份 0600 临时输入，不写库、不打印、不外传（硬崩时 OS 临时目录可能有残留，
+由系统清理）。翻译输入路径变化会改变 argv，native runtime 因此自动换新进程。
+- 失败不静默：YAML 解析失败、provider 配置含 `!!js` 等动态 tag、或临时翻译输入写入失败时
+  `select_transport` 直接返回 `FailedTransport`（明确中文错误，不降级 `dsh -p`，不悄悄回官方模型）；
+  `ARENA_DSH_INHERIT_MODELS=0|false|no|off|disable|disabled` 可显式关闭继承（回到只用 DSH 自身加载的配置）。
+- 已知限制：只解析 profile 自身 `cordis.patch.yml` 与 home patch，不遍历 `dsh.profile.bundles`
+  插件包内的 patch；桌面 profile 的 UI/工具/MCP 插件行不随模型翻译导入（ACP 自身 profile 决定加载哪些
+  插件/工具）；`@deepseek-ai/dsh-acp` 的 `AcpConfig` 没有 `reasoningEffort` 字段，桌面
+  `agent-default-model.reasoningEffort` 不会随翻译传递（默认推理强度由 DSH/provider 自身决定；
+  Arena 目前只在用户选择模型时显式传 `model`，不伪造 reasoning effort）。模型目录与可选项仍只来自
+  DSH `session/new`/`session/resume` 实际广告的 `configOptions`，不从本机配置推断目录或校验选择。
+
 **为什么走 ACP**：协议标准化（JSON-RPC 双向，流式片段 / 工具调用 / 权限确认都是协议字段，
 不用解析终端文本）；native 路径按 Agent 常驻一个 adapter 进程，复用同一会话，省掉每轮进程启动。
 注意 adapter 内部仍可能使用对应厂商 CLI/SDK 的官方登录态（见下方和 §13.8.3）；平台不读取、不复制
@@ -970,6 +1002,9 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
   心跳 `capabilities` 动态追加 `model_catalog_preflight`。自动预检仅 info 日志；刷新请求写 owner 审计
   `chat.model_selection.refresh`。预检来源与真实轮次观测均受 `observed_at` 新旧保护：旧时刻的上报不会覆盖
   更新的观测（含旧轮次迟到的 `turn_session`）。
+   DSH 的 provider/默认模型继承（见 §13.8 `--patch` overlay）与此正交：继承决定新会话启动时
+   看到哪些 provider 与默认选择，用户显式选择仍以 `agent_model_selection` 为准；两者都不改
+   DSH 桌面/全局配置。
 2. **回放抑制与本地回放**：`session/load` 以及兼容 adapter 可能在恢复期间用 `session/update`
    回放旧历史，listener 在 list/resume/load 期间丢弃全部 update（DSH 官方 `session/resume`
    本身不回放），旧回答不会当成本轮新 `text` 再流一遍。Arena 既有对话记录由消息/事件表

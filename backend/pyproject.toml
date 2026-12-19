@@ -21,6 +21,8 @@ dependencies = [
     "pypinyin>=0.53",
     # 飞书回调加密体解密（AES-256-CBC），见 notification/infrastructure/feishu_callback.py
     "cryptography>=43",
+    # DSH ACP 模型继承：读取 ~/.dsh 的 cordis.patch.yml（PyYAML 6 为 YAML 1.2 风格安全解析）
+    "pyyaml>=6.0",
 ]
 
 # 开发/测试工具放 PEP 735 dependency-groups：uv 默认包含 dev 组，
