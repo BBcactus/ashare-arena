@@ -614,7 +614,7 @@ class ArenaClient:
         try:
             return await self._post(
                 f"/agent/rooms/{int(room_id)}/messages",
-                {"content": content[:4000], "batch_id": batch_id},
+                {"content": content, "batch_id": batch_id},
             )
         except Exception:  # noqa: BLE001 - 群聊回灌失败不该拖垮整轮
             return None

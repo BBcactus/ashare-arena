@@ -21,7 +21,6 @@ from app.agent.application.attachments import (
 )
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.domain.models import (
-    MAX_CHAT_CHARS,
     RECALL_WINDOW_SECONDS,
     ChatMessage,
     ChatRole,
@@ -238,8 +237,6 @@ class SendDirective:
         )
         if not text:
             text = ATTACHMENT_PLACEHOLDER
-        if len(text) > MAX_CHAT_CHARS:
-            raise InvalidArgument(f"指令超过 {MAX_CHAT_CHARS} 字")
 
         batch_id = batch_id_for(client_message_id) if client_message_id else None
         message, created = await self.repo.ensure_chat_message(
@@ -337,8 +334,6 @@ class AppendAgentReply:
         if not text:
             raise InvalidArgument("消息内容不能为空")
         ensure_plain_text(text)
-        if len(text) > MAX_CHAT_CHARS:
-            raise InvalidArgument(f"消息超过 {MAX_CHAT_CHARS} 字")
         message = await self.repo.create_chat_message(
             agent_id=agent_id, role=role, content=text, trace_id=trace_id, meta=meta
         )

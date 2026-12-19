@@ -33,12 +33,10 @@ from app.agent.domain.chat_queue import (
     ChatQueueItem,
     dm_idempotency_key,
     ensure_transition,
-    merge_message_cost,
     plan_dispatch_group,
     render_merged_content,
     room_idempotency_key,
 )
-from app.agent.domain.models import MAX_CHAT_CHARS, MAX_ROOM_CHARS
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 
 AGENT = uuid.UUID("11111111-1111-1111-1111-111111111111")
@@ -381,34 +379,39 @@ def scope_factory(queue: FakeQueue, events: FakeEvents):
 def test_merge_cost_and_render_preserve_sources_and_separator() -> None:
     first = make_item(1, "第一条", mode="merged", created_at=datetime(2026, 12, 18, 0, 0, 1, tzinfo=UTC))
     second = make_item(2, "第二条", mode="merged", created_at=datetime(2026, 12, 18, 0, 0, 2, tzinfo=UTC))
-    assert merge_message_cost(["abc", "de"]) == (3 + 40) + (2 + 40 + 2)
     rendered = render_merged_content([first, second])
     assert rendered == "[2026-12-18T08:00:01+08:00] 第一条\n\n[2026-12-18T08:00:02+08:00] 第二条"
     assert render_merged_content([replace(make_item(3, "无时间"), created_at=None)]) == "[时间未知] 无时间"
 
 
-def test_plan_merged_dm_stops_at_budget_and_never_skips_or_truncates() -> None:
+def test_plan_merged_dm_merges_every_contiguous_item_without_char_cap() -> None:
+    long_a = "长" * 3001
+    long_b = "😀" * 2000
     pending = [
-        make_item(1, "a" * 100, mode="merged"),
-        make_item(2, "b" * 100, mode="merged"),
+        make_item(1, long_a, mode="merged"),
+        make_item(2, long_b, mode="merged"),
         make_item(3, "c" * 100, mode="merged"),
     ]
-    # 100+40 + 2+100+40 = 282；再加第三条 → 424 > 400
-    group = plan_dispatch_group(pending, max_chars=400)
-    assert [i.id for i in group] == [1, 2]
-    assert render_merged_content(group).endswith("b" * 100)
-    assert len(group[0].content) == 100 and len(group[1].content) == 100
+    # 解除 4000 字上限后：连续可合并项全部进同一批，不截断也不跳过
+    group = plan_dispatch_group(pending)
+    assert [i.id for i in group] == [1, 2, 3]
+    assert [i.content for i in group] == [long_a, long_b, "c" * 100]
+    assert len(render_merged_content(group)) > 5000
 
     # 第二条阻塞（claimed）时就停在第一条，不跳到第三条
     blocked = [pending[0], replace(pending[1], status="claimed"), pending[2]]
-    assert [i.id for i in plan_dispatch_group(blocked, max_chars=10_000)] == [1]
+    assert [i.id for i in plan_dispatch_group(blocked)] == [1]
+
+    # 队列中途遇到优先项：普通批次在它之前停止，优先项单独派发
+    prioritized = [pending[0], replace(pending[1], priority_order=1), pending[2]]
+    assert [i.id for i in plan_dispatch_group(prioritized)] == [1]
 
     # 队首非 queued：不派发
     assert plan_dispatch_group(
-        [replace(pending[0], status="failed"), pending[1]], max_chars=10_000
+        [replace(pending[0], status="failed"), pending[1]]
     ) == []
     assert plan_dispatch_group(
-        [replace(pending[0], status="claimed"), pending[1]], max_chars=10_000
+        [replace(pending[0], status="claimed"), pending[1]]
     ) == []
 
 
@@ -417,13 +420,13 @@ def test_plan_never_merges_one_by_one_room_agent_or_non_room() -> None:
         make_item(1, "a", mode="one-by-one"),
         make_item(2, "b", mode="one-by-one"),
     ]
-    assert [i.id for i in plan_dispatch_group(one_by_one, max_chars=10_000)] == [1]
+    assert [i.id for i in plan_dispatch_group(one_by_one)] == [1]
 
     room = [
         make_item(1, "a", mode="merged", scope="room", room_id=7),
         make_item(2, "b", mode="merged", scope="room", room_id=7),
     ]
-    assert [i.id for i in plan_dispatch_group(room, max_chars=10_000)] == [1]
+    assert [i.id for i in plan_dispatch_group(room)] == [1]
 
     other_agent = uuid.UUID("22222222-2222-2222-2222-222222222222")
     mixed = [
@@ -431,17 +434,17 @@ def test_plan_never_merges_one_by_one_room_agent_or_non_room() -> None:
         make_item(2, "b", mode="merged", agent_id=other_agent),
         make_item(3, "c", mode="merged"),
     ]
-    assert [i.id for i in plan_dispatch_group(mixed, max_chars=10_000)] == [1]
+    assert [i.id for i in plan_dispatch_group(mixed)] == [1]
 
     mixed_mode = [
         make_item(1, "a", mode="merged"),
         make_item(2, "b", mode="one-by-one"),
         make_item(3, "c", mode="merged"),
     ]
-    assert [i.id for i in plan_dispatch_group(mixed_mode, max_chars=10_000)] == [1]
+    assert [i.id for i in plan_dispatch_group(mixed_mode)] == [1]
 
 
-def test_build_merged_directive_keeps_source_ids_and_rejects_oversize() -> None:
+def test_build_merged_directive_keeps_source_ids_and_full_long_content() -> None:
     group = [
         make_item(1, "第一条", mode="merged", client_message_id="cm-1"),
         make_item(2, "第二条", mode="merged", client_message_id="cm-2"),
@@ -462,14 +465,18 @@ def test_build_merged_directive_keeps_source_ids_and_rejects_oversize() -> None:
     assert room_event.payload["message_id"] == 9
     assert "attachments" not in room_event.payload
 
-    oversize = [
-        make_item(1, "a" * 3000, mode="merged"),
-        make_item(2, "b" * 2000, mode="merged"),
+    oversized = [
+        make_item(1, "a" * 3001, mode="merged"),
+        make_item(2, "😀" * 2000, mode="merged"),
     ]
-    with pytest.raises(InvalidArgument) as exc:
-        build_directive_event(oversize, agent_id=AGENT)
-    assert exc.value.code == "chat.queue_merged_too_long"
-    assert "截断" in exc.value.message
+    merged_long = build_directive_event(oversized, agent_id=AGENT)
+    assert merged_long.payload["content"] == render_merged_content(oversized)
+    assert "a" * 3001 in merged_long.payload["content"]
+    assert "😀" * 2000 in merged_long.payload["content"]
+    assert [d["content"] for d in merged_long.payload["directives"]] == [
+        "a" * 3001,
+        "😀" * 2000,
+    ]
 
 
 def test_transitions_and_idempotency_keys() -> None:
@@ -536,21 +543,17 @@ async def test_dispatch_failure_marks_failed_and_retry_can_redispatch() -> None:
     queue = FakeQueue([make_item(1, "会失败")], busy=True)
     events = FakeEvents()
     # blocked by busy 时事件不会调用；改为失败事件
-    events.fail = InvalidArgument("合并消息超过上限", code="chat.queue_merged_too_long")
-    # 绕过 planner 预算，让 build_directive_event 在 claim 之后抛 DomainError
-    dispatch = DispatchChatQueue(
-        scope_factory(queue, events), max_chars=10_000, now_fn=lambda: NOW
-    )
+    events.fail = InvalidArgument("事件写入失败", code="chat.queue_event_failed")
+    dispatch = DispatchChatQueue(scope_factory(queue, events), now_fn=lambda: NOW)
     queue.busy = False
-    # 人为超长内容（>4000）虽不会入队，但这里模拟业务校验在发布前失败
     queue.items[1] = replace(queue.items[1], content="x" * 4001)
-    # planner 会因成本 4041 > 10000? 不会；build 阶段抛 InvalidArgument(chat.queue_merged_too_long)
+    # 正文超过旧 4000 上限不再被截断，正常走到发布阶段；发布失败按失败路径落库
     result = await dispatch.execute(AGENT)
     assert result["dispatched"] is False
     assert result["reason"] == "failed"
-    assert result["error"]["code"] == "chat.queue_merged_too_long"
+    assert result["error"]["code"] == "chat.queue_event_failed"
     assert queue.items[1].status == "failed"
-    assert queue.items[1].error_code == "chat.queue_merged_too_long"
+    assert queue.items[1].error_code == "chat.queue_event_failed"
     # 失败路径走 mark_failed，不计新的 claim 尝试次数（回滚后 attempts 归 0）
     assert queue.items[1].attempts == 0
     assert events.events == []
@@ -620,7 +623,7 @@ def test_plan_never_merges_priority_items_into_normal_batch() -> None:
         make_item(1, "抢发", mode="merged", priority_order=1),
         make_item(2, "普通", mode="merged"),
     ]
-    assert [i.id for i in plan_dispatch_group(priority_first, max_chars=10_000)] == [1]
+    assert [i.id for i in plan_dispatch_group(priority_first)] == [1]
 
     # 即使调用方传入顺序异常，合并循环也在遇到优先项前停止，不把优先项吞进普通合并
     pending = [
@@ -628,7 +631,7 @@ def test_plan_never_merges_priority_items_into_normal_batch() -> None:
         make_item(4, "优先", mode="merged", priority_order=1),
         make_item(5, "普通二", mode="merged"),
     ]
-    assert [i.id for i in plan_dispatch_group(pending, max_chars=10_000)] == [3]
+    assert [i.id for i in plan_dispatch_group(pending)] == [3]
     assert make_item(1, "x", priority_order=1).is_priority is True
     assert make_item(2, "x").is_priority is False
     assert make_item(3, "x").can_promote is True
@@ -838,26 +841,25 @@ async def test_edit_validation_state_conflicts_and_room_scope() -> None:
     with pytest.raises(InvalidArgument) as slash:
         await edit.execute(1, content="/new", expected_version=0, agent_id=AGENT)
     assert slash.value.code == "chat.command_not_message"
-    with pytest.raises(InvalidArgument):
-        await edit.execute(
-            1, content="字" * (MAX_CHAT_CHARS + 1), expected_version=0, agent_id=AGENT
-        )
-    with pytest.raises(InvalidArgument):
-        await edit.execute(
-            7,
-            content="字" * (MAX_ROOM_CHARS + 1),
-            expected_version=0,
-            agent_id=AGENT,
-            room_id=9,
-        )
     assert queue.items[1].content == "普通"
     assert queue.items[7].content == "房间消息"
 
+    # 超过旧 4000/2000 上限的长正文不再被拒，编辑后原样落库
+    long_dm = "字" * 4001 + "😀"
+    long_room = "房" * 2001 + "😀"
+    dm_long = await edit.execute(1, content=long_dm, expected_version=0, agent_id=AGENT)
+    assert dm_long["item"]["content"] == long_dm
+    room_long = await edit.execute(
+        7, content=long_room, expected_version=0, agent_id=AGENT, room_id=9
+    )
+    assert room_long["item"]["content"] == long_room
+    assert edit.room_repo.updated[-1] == (9, 7, long_room)
+
     room_edit = await edit.execute(
-        7, content="房间改后", expected_version=0, agent_id=AGENT, room_id=9
+        7, content="房间改后", expected_version=1, agent_id=AGENT, room_id=9
     )
     assert room_edit["item"]["content"] == "房间改后"
-    assert edit.room_repo.updated == [(9, 7, "房间改后")]
+    assert edit.room_repo.updated == [(9, 7, long_room), (9, 7, "房间改后")]
 
 
 async def _true() -> bool:

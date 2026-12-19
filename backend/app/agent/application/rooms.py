@@ -31,7 +31,6 @@ from app.agent.domain.chat_queue import (
 from app.agent.domain.models import (
     DIGEST_WINDOW_CHOICES,
     DIGEST_WINDOW_SECONDS,
-    MAX_ROOM_CHARS,
     MAX_ROOM_MEMBERS,
     PREVIEW_CHARS,
     RECALL_WINDOW_SECONDS,
@@ -835,8 +834,6 @@ class SendRoomMessage:
                 raise InvalidArgument("消息不能为空")
             text = "[附件]"
         ensure_plain_text(text, field="房间消息")
-        if len(text) > MAX_ROOM_CHARS:
-            raise InvalidArgument(f"房间消息超过 {MAX_ROOM_CHARS} 字")
         room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
         if client_message_id is not None and not client_message_id.strip():
             raise InvalidArgument("client_message_id 不能为空字符串")
@@ -1208,10 +1205,7 @@ class AppendRoomAgentReply:
         text = (content or "").strip()
         if not text:
             raise InvalidArgument("回复不能为空")
-        # 先校验再截断：截断可能把一个控制字符序列切成两半，错误更难定位
         ensure_plain_text(text)
-        if len(text) > MAX_ROOM_CHARS:
-            text = text[:MAX_ROOM_CHARS]
         room = await self.repo.get_room(room_id=room_id)
         if room is None or room.archived_at is not None:
             raise NotFound("房间不存在", code="room.not_found")
@@ -1421,8 +1415,6 @@ class CreateRoomMention:
         if not text:
             raise InvalidArgument("content 不能为空：@ 别人的那句话要带正文")
         ensure_plain_text(text)
-        if len(text) > MAX_ROOM_CHARS:
-            text = text[:MAX_ROOM_CHARS]
         moment = now or datetime.now(UTC)
         room = await self.repo.get_room(room_id=room_id)
         if room is None or room.archived_at is not None or agent_id not in room.agent_ids:

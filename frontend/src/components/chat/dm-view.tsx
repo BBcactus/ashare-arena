@@ -21,7 +21,6 @@ import { failureRecoveryNotice, type MessageFailure } from "@/lib/chat-failure";
 import { useChatDisplay } from "@/components/chat/chat-display";
 import { INITIAL_PAGE_SIZE } from "@/lib/chat-history";
 import { InputBar } from "@/components/chat/input-bar";
-import { MAX_CHAT_CHARS } from "@/lib/chat-limits";
 import {
   mergeServerQueueDisplay,
   type QueueDisplayItem,
@@ -133,7 +132,6 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
     mode: queueMode,
     ready: chat.messages.data !== undefined && !chat.messages.isPending,
     activeTurn: chat.activeTurn !== null || turnRunning,
-    maxChars: MAX_CHAT_CHARS,
     serverClientMessageIds,
     serverQueued: true,
     send: async ({ content, clientMessageId, attachments, queueMode: mode }) =>
@@ -352,7 +350,6 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
         }
         activeTurn={turnRunning}
         offline={!online}
-        budgetBlocked={outbox.budgetBlocked}
         onRetry={retryQueuedItem}
         onRemove={removeQueuedItem}
         onEdit={editQueuedItem}
@@ -387,7 +384,6 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
         running={turnRunning}
         cancelling={cancelTurn.isPending}
         onCancel={cancelActiveTurn}
-        maxChars={MAX_CHAT_CHARS}
         disabled={me.data?.status !== "active"}
         attachments={pendingFiles}
         uploading={upload.isPending}

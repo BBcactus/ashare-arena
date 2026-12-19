@@ -16,14 +16,9 @@ import {
   parseChatInput,
   type ChatCommandSpec,
 } from "@/lib/chat-commands";
-import {
-  MAX_CHAT_CHARS,
-  chatLengthInfo,
-  validateChatText,
-} from "@/lib/chat-limits";
+import { chatLengthInfo } from "@/lib/chat-limits";
 import type { UploadedAttachment } from "@/lib/room-types";
 
-const MAX_CHARS = MAX_CHAT_CHARS;
 /** 与群聊 composer 一致：超过这个高度就内部滚动，别把正文顶到看不见 */
 const MAX_TEXTAREA_HEIGHT = 180;
 /** 与后端 `MAX_ATTACHMENTS_PER_MESSAGE` / `ATTACHMENT_MIME_ALLOWLIST` / `MAX_ATTACHMENT_BYTES` 对齐 */
@@ -62,8 +57,6 @@ export const InputBar = forwardRef<
     /** 中断请求已发出、等 listener 收尾 */
     cancelling?: boolean;
     onCancel?: () => void;
-    /** 正文字符上限（code point 口径）：单聊 4000 / 群聊 2000 */
-    maxChars?: number;
     value?: string;
     onValueChange?: (text: string) => void;
     attachments?: UploadedAttachment[];
@@ -84,7 +77,6 @@ export const InputBar = forwardRef<
     running = false,
     cancelling = false,
     onCancel,
-    maxChars = MAX_CHARS,
     value,
     onValueChange,
     attachments = [],
@@ -111,7 +103,7 @@ export const InputBar = forwardRef<
     if (value === undefined) setInner(next);
     onValueChange?.(next);
   };
-  const lengthInfo = chatLengthInfo(text, maxChars);
+  const lengthInfo = chatLengthInfo(text);
   // 高度跟着内容走：父级把 ref 拿去聚焦，所以既要转发又要留一份自己量高度
   const setTextareaRef = useCallback(
     (node: HTMLTextAreaElement | null) => {
@@ -166,11 +158,6 @@ export const InputBar = forwardRef<
       }
       onCommand(parsed.text);
       setText("");
-      return;
-    }
-    const lengthError = validateChatText(trimmed, maxChars);
-    if (lengthError) {
-      setLocalError(lengthError);
       return;
     }
     setLocalError(null);
@@ -263,7 +250,6 @@ export const InputBar = forwardRef<
           placeholder="说点什么"
           className={COMPOSER_TEXTAREA_CLASS}
           disabled={disabled}
-          aria-invalid={lengthInfo.over > 0 || undefined}
           onChange={(event) => {
             setLocalError(null);
             setText(event.target.value);
@@ -333,14 +319,8 @@ export const InputBar = forwardRef<
               : "本轮进行中 · 中断保留队列"
             : ""}
         </span>
-        <span
-          className={
-            lengthInfo.over > 0
-              ? "shrink-0 tabular-nums text-destructive"
-              : "shrink-0 tabular-nums"
-          }
-        >
-          {lengthInfo.chars}/{maxChars} 字 · {lengthInfo.bytes} B
+        <span className="shrink-0 tabular-nums">
+          {lengthInfo.chars} 字 · {lengthInfo.bytes} B
         </span>
       </div>
     </div>

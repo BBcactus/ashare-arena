@@ -2,8 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  MERGED_SEPARATOR,
-  MERGED_MESSAGE_OVERHEAD,
   QUEUE_COLLAPSED_COUNT,
   QUEUE_EXPANDED_MAX,
   addOutboxItem,
@@ -12,7 +10,6 @@ import {
   decideDispatch,
   hasLocalPending,
   mergeServerQueueDisplay,
-  mergedBatchChars,
   newOutboxItem,
   outboxStorageKey,
   parseOutbox,
@@ -184,7 +181,7 @@ test("刷新恢复：sending/sent 归一 waiting 后先对账，failed 与错误
       item("failed-id", "失败的", { status: "failed", error: "发送失败（HTTP 500）", createdAt: 3 }),
     ],
   });
-  const parsed = parseOutbox(raw, 4000);
+  const parsed = parseOutbox(raw);
   assert.equal(parsed.paused, true);
   assert.deepEqual(
     parsed.items.map((row) => [row.id, row.status, row.error]),
@@ -199,9 +196,10 @@ test("刷新恢复：sending/sent 归一 waiting 后先对账，failed 与错误
   assert.deepEqual(reconciled.map((row) => row.id), ["sending-id", "failed-id"]);
 });
 
-test("持久化容错：坏 JSON / 脏项不炸，重复 id 去重，历史超限项标 failed 不静默丢", () => {
+test("持久化容错：坏 JSON / 脏项不炸，重复 id 去重，超长历史项不因旧限额标失败", () => {
   assert.deepEqual(parseOutbox("{oops"), { items: [], paused: false });
   assert.deepEqual(parseOutbox("null"), { items: [], paused: false });
+  const longContent = "汉".repeat(5000) + "😀";
   const parsed = parseOutbox(
     JSON.stringify({
       paused: false,
@@ -211,16 +209,17 @@ test("持久化容错：坏 JSON / 脏项不炸，重复 id 去重，历史超�
         null,
         { id: "", content: "无 id", createdAt: 3, status: "waiting" },
         { id: "blank", content: "   ", createdAt: 4, status: "waiting" },
-        { id: "long", content: "汉".repeat(11), createdAt: 5, status: "waiting" },
+        { id: "long", content: longContent, createdAt: 5, status: "waiting" },
         { id: "attach", content: "", createdAt: 6, status: "failed", error: "失败", attachments: [{ storage_key: "k", name: "a.png", size_bytes: 1, mime: "image/png", kind: "image" }] },
       ],
-    }),
-    10
+    })
   );
   assert.deepEqual(parsed.items.map((row) => row.id), ["dup", "long", "attach"]);
   const long = parsed.items.find((row) => row.id === "long")!;
-  assert.equal(long.status, "failed");
-  assert.match(long.error ?? "", /已超出 1 字（上限 10 字）/);
+  // 旧 4000 上限解除后，长文本原样保留为待发送，不静默标失败也不截断
+  assert.equal(long.status, "waiting");
+  assert.equal(long.error, undefined);
+  assert.equal(long.content, longContent);
 });
 
 test("逐条模式：有 active turn / 上一条未对账或失败时不投下一条", () => {
@@ -228,7 +227,6 @@ test("逐条模式：有 active turn / 上一条未对账或失败时不投下�
     mode: "one-by-one" as const,
     paused: false,
     activeTurn: false,
-    maxChars: 4000,
   };
   const waiting = [item("a", "一", { createdAt: 1 }), item("b", "二", { createdAt: 2 })];
   assert.deepEqual(decideDispatch([], base), { kind: "idle", reason: "empty" });
@@ -245,52 +243,45 @@ test("逐条模式：有 active turn / 上一条未对账或失败时不投下�
   assert.deepEqual(decideDispatch(waiting, base), { kind: "dispatch", item: waiting[0] });
 });
 
-test("逐条模式：超限项标 length-error，不被静默截断也不越过它发后面的", () => {
-  const items = [
-    item("a", "a".repeat(4001), { createdAt: 1 }),
-    item("b", "后面的正常消息", { createdAt: 2 }),
-  ];
+test("逐条模式：超过 4000 字的项原样派发，不截断也不拦成错误", () => {
+  const longContent = "长".repeat(4001) + "😀";
+  const items = [item("a", longContent, { createdAt: 1 })];
   const decision = decideDispatch(items, {
     mode: "one-by-one",
     paused: false,
     activeTurn: false,
-    maxChars: 4000,
   });
-  assert.equal(decision.kind, "length-error");
-  if (decision.kind === "length-error") {
+  assert.equal(decision.kind, "dispatch");
+  if (decision.kind === "dispatch") {
     assert.equal(decision.item.id, "a");
-    assert.equal(decision.message, "已超出 1 字（上限 4000 字）");
+    assert.equal(decision.item.content, longContent);
   }
 });
 
-test("合并模式：只合并未投递/未答项，预算按字符上限算，超了留队不截断", () => {
+test("合并模式：不设字符上限，超长消息仍接连入队成同一批，不截断/不顺延", () => {
   const base = {
     mode: "merged" as const,
     paused: false,
     activeTurn: false,
-    maxChars: 10,
   };
-  // 已发送未对账与候选合入同一批：长度按「内容 + 空行分隔」计算
-  assert.equal(
-    mergedBatchChars(["abc", "de"]),
-    3 + MERGED_MESSAGE_OVERHEAD + MERGED_SEPARATOR.length + 2 + MERGED_MESSAGE_OVERHEAD
-  );
-  const sent = item("a", "12345", { status: "sent", createdAt: 1 });
-  const waiting = item("b", "67890", { status: "waiting", createdAt: 2 });
-  const blocked = decideDispatch([sent, waiting], base);
-  assert.equal(blocked.kind, "budget-blocked");
-  if (blocked.kind === "budget-blocked") {
-    assert.equal(blocked.item.id, "b");
-    const pendingChars = mergedBatchChars(["12345"]);
-    const wouldBeChars = mergedBatchChars(["12345", "67890"]);
-    assert.equal(blocked.pendingChars, pendingChars);
-    assert.equal(blocked.wouldBeChars, wouldBeChars);
+  const longA = "甲".repeat(3000) + "😀";
+  const longB = "乙".repeat(3000) + "🚀";
+  const sent = item("a", longA, { status: "sent", createdAt: 1 });
+  const waiting = item("b", longB, { status: "waiting", createdAt: 2 });
+  const all = decideDispatch([sent, waiting], base);
+  assert.equal(all.kind, "dispatch");
+  if (all.kind === "dispatch") {
+    assert.equal(all.item.id, "b");
+    assert.equal(all.item.content, longB);
   }
 
-  // 预算够：允许在当前轮运行时继续投成同一批（listener 下一轮合并）
+  // 当前轮运行中允许继续把本批待发项投成同一批（listener 下一轮合并）
   const fits = decideDispatch([waiting], { ...base, activeTurn: true });
   assert.equal(fits.kind, "dispatch");
-  if (fits.kind === "dispatch") assert.equal(fits.item.id, "b");
+  if (fits.kind === "dispatch") {
+    assert.equal(fits.item.id, "b");
+    assert.equal(fits.item.content, longB);
+  }
 
   // failed 仍按提交顺序挡住后面
   assert.deepEqual(
@@ -438,7 +429,6 @@ test("逐条发送 + 服务端队列空时决定派发：历史无回复不会�
       mode: "one-by-one",
       paused: false,
       activeTurn: false,
-      maxChars: 4000,
     }),
     { kind: "dispatch", item: waiting[0] }
   );

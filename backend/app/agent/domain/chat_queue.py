@@ -2,7 +2,7 @@
 
 为什么存在：前端 outbox 只在本机 localStorage，换标签页/刷新/服务重启就丢排队语义，
 也无法向 listener 证明「已排队但尚未投递」。这里定义持久队列状态机、幂等键、
-单条/合并预算规则，供 application 与 infrastructure 共用；不涉及任何 HTTP/ORM。
+合并拼接规则，供 application 与 infrastructure 共用；不涉及任何 HTTP/ORM。
 
 状态机（只允许这些迁移）::
 
@@ -61,16 +61,14 @@ ACTIVE_QUEUE_STATUSES = frozenset(
 #: 列表接口允许的过滤值。
 ALL_QUEUE_STATUSES = frozenset(status.value for status in ChatQueueStatus)
 
-#: 与前端 `MERGED_MESSAGE_OVERHEAD = 40` 对齐的保守预算（`[时间] ` 前缀 + 余量）。
-MERGE_MESSAGE_OVERHEAD = 40
+#: 合并消息的拼接分隔符（每条渲染为 ``[时间] 正文``，无字符预算上限、不截断）。
 MERGE_SEPARATOR = "\n\n"
-MERGE_SEPARATOR_COST = len(MERGE_SEPARATOR)
 #: claimed 租约：dispatcher 崩溃/服务重启后超过此时间才回收，避免并发双发。
 CLAIM_LEASE_SECONDS = 60
 #: claimed 被回收/失败超过此次数置 failed，要求人工重试或取消。
 MAX_DISPATCH_ATTEMPTS = 3
 #: 单 agent 未完成优先项上限：限制连续「立即发送」插队的最坏等待，保证普通队列
-#: 不被无限提升项饿死（普通队列顺序与 merged 预算规则不变）。
+#: 不被无限提升项饿死（普通队列顺序与 merged 合并规则不变）。
 MAX_PRIORITY_ITEMS_PER_AGENT = 20
 
 
@@ -233,20 +231,6 @@ class ChatQueueItem:
         return payload
 
 
-def merge_message_cost(contents: list[str]) -> int:
-    """合并批次保守预算，与前端 `mergedBatchChars` 完全同口径。
-
-    每个 item：正文 Unicode code point 数 + 40（`[时间] ` 前缀等）；相邻消息之间
-    再计 2（`\\n\\n` 分隔符）。不依赖 tokenizer，先保证「宁可延后也不超上限」。
-    """
-    total = 0
-    for index, content in enumerate(contents):
-        total += len(content) + MERGE_MESSAGE_OVERHEAD
-        if index > 0:
-            total += MERGE_SEPARATOR_COST
-    return total
-
-
 def render_merged_content(items: list[ChatQueueItem]) -> str:
     """按 `prompt_claim.merged_payload` 同一格式拼接，保留源消息与分隔符。"""
     lines: list[str] = []
@@ -256,20 +240,16 @@ def render_merged_content(items: list[ChatQueueItem]) -> str:
     return MERGE_SEPARATOR.join(lines)
 
 
-def plan_dispatch_group(
-    pending: list[ChatQueueItem],
-    *,
-    max_chars: int,
-) -> list[ChatQueueItem]:
-    """从队首待处理项规划本次派发组；不修改输入、不静默截断。
+def plan_dispatch_group(pending: list[ChatQueueItem]) -> list[ChatQueueItem]:
+    """从队首待处理项规划本次派发组；不修改输入、不截断。
 
     * ``pending`` 只能是同一 agent 的非终态项（按 id 升序）。
     * 队首是 ``failed`` 或 ``claimed`` 时返回空：稳定顺序下不能越过它，也不能
       与正在派发项并发。
-    * 只有队首是单聊 ``merged`` 模式才尝试合并后续连续可合并项；其他模式只派
+    * 只有队首是单聊 ``merged`` 模式才合并后续连续可合并项；其他模式只派
       队首一条。
-    * 预算不足时**停止**（绝不截断、绝不跳过队首去找更小的后续消息）；返回已
-      经放得下的前缀。调用方保证单条自身不超上限。
+    * 聊天正文不设字符上限：连续可合并的 queued 项全部并入同一批，不再因预算
+      截断或跳过后面的消息。
     """
     if not pending:
         return []
@@ -288,7 +268,6 @@ def plan_dispatch_group(
         return [first]
 
     group = [first]
-    used = merge_message_cost([first.content])
     for candidate in pending[1:]:
         if candidate.status != ChatQueueStatus.QUEUED.value:
             # 遇到 claimed/failed 说明顺序阻塞；终态不在这条链里（调用方已滤掉）
@@ -303,17 +282,7 @@ def plan_dispatch_group(
             and candidate.agent_id == first.agent_id
         ):
             break
-        candidate_cost = (
-            len(candidate.content)
-            + MERGE_MESSAGE_OVERHEAD
-            + MERGE_SEPARATOR_COST
-        )
-        if used + candidate_cost > max_chars:
-            break
-        if len(render_merged_content([*group, candidate])) > max_chars:
-            break
         group.append(candidate)
-        used += candidate_cost
     return group
 
 

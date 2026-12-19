@@ -13,7 +13,6 @@
  *   同 id 重发由服务端去重，不会重复下单/重复回复。
  */
 import type { UploadedAttachment } from "./room-types.ts";
-import { validateChatText } from "./chat-limits.ts";
 import {
   DEFAULT_QUEUE_MODE,
   isQueueMode,
@@ -23,9 +22,6 @@ import {
 export const OUTBOX_VERSION = 1;
 export const QUEUE_COLLAPSED_COUNT = 3;
 export const QUEUE_EXPANDED_MAX = 10;
-export const MERGED_SEPARATOR = "\n\n";
-/** 服务端合并每条会前置 `[sent_at] `（时间戳约 25 字符 + 括号空格），预算按保守值预留。 */
-export const MERGED_MESSAGE_OVERHEAD = 40;
 
 export type OutboxStatus = "waiting" | "sending" | "failed" | "sent";
 export type QueueItemStatus = OutboxStatus | "removed";
@@ -199,10 +195,7 @@ export function serializeOutbox(snapshot: OutboxSnapshot): string {
  * 轮询对账收走）的项一律回到 `waiting`：先等 `/chat/messages` 对账；对不上再用同一
  * `client_message_id` 重发，由服务端幂等去重。坏数据逐项丢弃，不因一条脏记录清空队列。
  */
-export function parseOutbox(
-  raw: string | null | undefined,
-  maxChars?: number
-): OutboxSnapshot {
+export function parseOutbox(raw: string | null | undefined): OutboxSnapshot {
   if (!raw) return { items: [], paused: false };
   let parsed: unknown;
   try {
@@ -236,8 +229,6 @@ export function parseOutbox(
           ? rawItem.error
           : "发送失败"
         : undefined;
-    // 历史超限项不因升级/限额变化被静默删除：状态里直接显式失败，由用户移除/重试
-    const lengthError = maxChars != null ? validateChatText(content, maxChars) : null;
     const replyToId =
       typeof rawItem.replyToId === "number" && Number.isFinite(rawItem.replyToId)
         ? rawItem.replyToId
@@ -247,8 +238,8 @@ export function parseOutbox(
       content,
       attachments,
       createdAt: numberOr(rawItem.createdAt, index),
-      status: lengthError ? "failed" : status,
-      error: lengthError ?? error,
+      status,
+      error,
       ...(replyToId != null ? { replyToId } : {}),
     });
   });
@@ -446,28 +437,14 @@ export function sliceQueue<T>(
   return { visible, hidden: total - visible.length, total };
 }
 
-export function mergedBatchChars(contents: readonly string[]): number {
-  return contents.reduce(
-    (sum, content, index) =>
-      sum +
-      Array.from(content).length +
-      MERGED_MESSAGE_OVERHEAD +
-      (index > 0 ? MERGED_SEPARATOR.length : 0),
-    0
-  );
-}
-
 export type DispatchDecision =
   | { kind: "idle"; reason: "empty" | "paused" | "sending" | "active-turn" | "failed-earlier" | "awaiting-reconcile" }
-  | { kind: "dispatch"; item: OutboxItem }
-  | { kind: "length-error"; item: OutboxItem; message: string }
-  | { kind: "budget-blocked"; item: OutboxItem; pendingChars: number; wouldBeChars: number };
+  | { kind: "dispatch"; item: OutboxItem };
 
 export interface DispatchContext {
   mode: QueueMode;
   paused: boolean;
   activeTurn: boolean;
-  maxChars: number;
 }
 
 /**
@@ -481,8 +458,7 @@ export interface DispatchContext {
  * 合并（仅单聊；群聊调用方传 one-by-one）：
  * - 允许当前轮运行中继续把本批待发项投成 pending，等 listener 下一轮一起合并；
  * - 同一时刻只飞一个 POST；失败项仍挡在后面的项之前；
- * - 本机尚未对账的 sent + 候选的合并正文不能超过 `maxChars`，
- *   超了不截断、不丢弃，留在队列里并返回 `budget-blocked` 供界面提示。
+ * - 正文不设字符上限（it #545）：不截断、不因长度顺延；同批发送由服务端合并。
  */
 export function decideDispatch(
   items: readonly OutboxItem[],
@@ -505,10 +481,6 @@ export function decideDispatch(
     }
     const candidate = items.find((item) => item.status === "waiting");
     if (!candidate) return { kind: "idle", reason: "empty" };
-    const lengthError = validateChatText(candidate.content, context.maxChars);
-    if (lengthError) {
-      return { kind: "length-error", item: candidate, message: lengthError };
-    }
     return { kind: "dispatch", item: candidate };
   }
 
@@ -525,30 +497,6 @@ export function decideDispatch(
     }
   }
   if (!candidate) return { kind: "idle", reason: "empty" };
-  const lengthError = validateChatText(candidate.content, context.maxChars);
-  if (lengthError) {
-    return { kind: "length-error", item: candidate, message: lengthError };
-  }
-  const seenIds = new Set<string>();
-  const existingContents: string[] = [];
-  for (const item of items) {
-    if (item.status !== "sent" || seenIds.has(item.id)) continue;
-    seenIds.add(item.id);
-    existingContents.push(item.content);
-  }
-  const pendingChars = mergedBatchChars(existingContents);
-  const wouldBeChars = mergedBatchChars([
-    ...existingContents,
-    candidate.content,
-  ]);
-  if (existingContents.length > 0 && wouldBeChars > context.maxChars) {
-    return {
-      kind: "budget-blocked",
-      item: candidate,
-      pendingChars,
-      wouldBeChars,
-    };
-  }
   return { kind: "dispatch", item: candidate };
 }
 

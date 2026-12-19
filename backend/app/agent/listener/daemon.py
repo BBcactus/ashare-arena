@@ -3117,7 +3117,7 @@ class Listener:
             plain = parseable_output(result.stdout)
             if not streamed and plain and result.ok:
                 # 没流式（比如 CLI 不逐行输出）：退回一次性发送（同样不许发原始 JSON）
-                await self.client.say(plain[:4000])
+                await self.client.say(plain)
             if not result.ok:
                 # 旧链路没有 error 通道（占位消息上面已收尾），但失败不能静默：
                 # 非 0 退出的 stdout 可能是 CLI/网关的报错，绝不能当 agent 回复发出去

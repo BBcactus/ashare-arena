@@ -4,7 +4,7 @@
 - 单聊 `/messages` 持久入队 + `client_message_id` 幂等（重复请求不重复事件/唤醒/队列项）；
 - 运行中（已有未收尾 wake）新消息留在 `queued`，不可被 listener 当成 pending 提前消费；
 - 队列列表 / 取消 / 重试（仅未派发），跨 agent 隔离；
-- 合并模式预算：不超上限才合并、超预算顺延、绝不静默截断；合并事件保留源消息 id 与分隔符；
+- 合并模式无字符上限：连续 queued 项全部同批合并、绝不静默截断；合并事件保留源消息 id 与分隔符；
 - 派发后 wake 收尾 / 服务重启：`recover_chat_queues` 继续派发且不重复；租约过期回收/失败；
 - 群聊 `/rooms/{id}/messages` 逐条入队、跨房间隔离、`@all` 每人一项、队列 API 契约与审计。
 """
@@ -519,77 +519,138 @@ async def test_merged_dm_preserves_sources_and_recovers_after_restart(
     dispatch = await advance_chat_queue(fx.agent_a)
     assert dispatch["dispatched"] is True
     assert dispatch["merged"] is True
-    assert dispatch["queue_item_ids"] == [id1, id2]
-    assert dispatch["batch_id"] == batch_id_for(f2["message"]["client_message_id"])
-    assert dispatch["items"][0]["status"] == "sent"
-    assert dispatch["items"][1]["status"] == "sent"
+    assert dispatch["queue_item_ids"] == [id1, id2, id3]
+    assert dispatch["batch_id"] == batch_id_for(f3["message"]["client_message_id"])
+    assert [item["status"] for item in dispatch["items"]] == ["sent", "sent", "sent"]
 
     events = await _events(fx.agent_a)
     assert len(events) == 1
     payload = events[0]["payload"]
-    assert payload["merged_message_ids"] == [f1["message"]["id"], f2["message"]["id"]]
-    assert payload["merged_batch_ids"] == [batch_id_for(f1["message"]["client_message_id"]), batch_id_for(f2["message"]["client_message_id"])]
-    assert payload["message_id"] == f2["message"]["id"]
-    assert [d["content"] for d in payload["directives"]] == ["第一条", "第二条"]
+    assert payload["merged_message_ids"] == [
+        f1["message"]["id"],
+        f2["message"]["id"],
+        f3["message"]["id"],
+    ]
+    assert payload["merged_batch_ids"] == [
+        batch_id_for(f1["message"]["client_message_id"]),
+        batch_id_for(f2["message"]["client_message_id"]),
+        batch_id_for(f3["message"]["client_message_id"]),
+    ]
+    assert payload["message_id"] == f3["message"]["id"]
+    assert [d["content"] for d in payload["directives"]] == ["第一条", "第二条", "丙" * 3990]
     assert "\n\n" in payload["content"]
-    assert payload["content"].endswith("第二条")
+    assert payload["content"].endswith("丙" * 3990)
+    # 解除 4000 字上限后合并正文超过旧上限也完整送出，不截断
+    assert len(payload["content"]) > 4000
     rows = await _queue_rows(fx.agent_a)
     assert [(r["id"], r["status"]) for r in rows] == [
         (id1, "sent"),
         (id2, "sent"),
-        (id3, "queued"),
+        (id3, "sent"),
     ]
-    assert rows[0]["event_id"] == rows[1]["event_id"] == events[0]["id"]
+    assert rows[0]["event_id"] == rows[1]["event_id"] == rows[2]["event_id"] == events[0]["id"]
     assert rows[0]["dispatch_batch_id"] == payload["batch_id"]
 
-    # 第三条若与已发组合并会超预算：始终单独保留完整内容，不静默截断
+    # 恢复扫描（模拟重启）：无重复事件/唤醒
     await _release_wakes(fx.agent_a)
-    recovered = await recover_chat_queues()
-    assert recovered["dispatched"] >= 1
-    rows = await _queue_rows(fx.agent_a)
-    assert rows[2]["status"] == "sent"
-    events = await _events(fx.agent_a)
-    assert len(events) == 2
-    assert events[1]["payload"]["content"] == "丙" * 3990
-    assert "merged_message_ids" not in events[1]["payload"]
-
-    # 再恢复一次（模拟重启后扫描）：无重复事件/唤醒
     wakes_before = len(await _wake_rows(fx.agent_a))
     again = await recover_chat_queues()
     assert again["dispatched"] == 0
-    assert len(await _events(fx.agent_a)) == 2
+    assert len(await _events(fx.agent_a)) == 1
     assert len(await _wake_rows(fx.agent_a)) == wakes_before
 
 
-async def test_merged_budget_defers_without_truncating(
+async def test_merged_long_dm_merges_without_truncating(
     api_client: AsyncClient, chat_fixture: ChatFixture
 ) -> None:
+    """两条 1990 字长消息合并后超过旧 4000 上限：仍同批完整送出，不截断/不顺延。"""
     fx = chat_fixture
-    first_text = "甲" * 1990
-    second_text = "乙" * 1990
+    first_text = "甲" * 1990 + "😀"
+    second_text = "乙" * 1990 + "😀"
     f1 = await _enqueue_direct(fx.agent_a, first_text, f"b1-{uuid.uuid4().hex}", queue_mode="merged")
     f2 = await _enqueue_direct(fx.agent_a, second_text, f"b2-{uuid.uuid4().hex}", queue_mode="merged")
 
     dispatch = await advance_chat_queue(fx.agent_a)
     assert dispatch["dispatched"] is True
-    assert dispatch["merged"] is False
-    assert dispatch["queue_item_ids"] == [f1["queue"]["id"]]
+    assert dispatch["merged"] is True
+    assert dispatch["queue_item_ids"] == [f1["queue"]["id"], f2["queue"]["id"]]
     events = await _events(fx.agent_a)
     assert len(events) == 1
-    assert events[0]["payload"]["content"] == first_text
-    assert "merged_message_ids" not in events[0]["payload"]
+    payload = events[0]["payload"]
+    assert payload["merged_message_ids"] == [f1["message"]["id"], f2["message"]["id"]]
+    assert [d["content"] for d in payload["directives"]] == [first_text, second_text]
+    assert payload["content"].endswith(second_text)
+    assert len(payload["content"]) > 4000
     rows = await _queue_rows(fx.agent_a)
     assert [(r["id"], r["status"]) for r in rows] == [
         (f1["queue"]["id"], "sent"),
-        (f2["queue"]["id"], "queued"),
+        (f2["queue"]["id"], "sent"),
     ]
 
-    await _release_wakes(fx.agent_a)
-    second = await advance_chat_queue(fx.agent_a)
-    assert second["dispatched"] is True
-    assert second["merged"] is False
+
+async def test_long_text_and_unicode_payloads_are_accepted_end_to_end(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """it #545：DM >4000 / 群聊 >2000 且含 emoji 的正文经路由、落库、队列编辑、事件 payload 均不截断。"""
+    fx = chat_fixture
+    dm_headers = _owner_headers(fx, fx.agent_a)
+    user_headers = _user_headers(fx)
+
+    long_dm = "长" * 4001 + "😀🚀"
+    sent = await api_client.post(
+        "/api/v1/messages",
+        json={"content": long_dm, "client_message_id": f"long1-{uuid.uuid4().hex}"},
+        headers=dm_headers,
+    )
+    assert sent.status_code == 200, sent.text
+    sent_fact = sent.json()["data"]["fact"]
+    assert sent_fact["message"]["content"] == long_dm
     events = await _events(fx.agent_a)
-    assert [e["payload"]["content"] for e in events] == [first_text, second_text]
+    assert events[-1]["payload"]["content"] == long_dm
+
+    # 当前轮 wake 未收尾：后续 DM / 群聊项进 queued，便于覆盖队列编辑路由的入参 schema
+    queued_dm = await _enqueue_direct(
+        fx.agent_a, "待编辑", f"long2-{uuid.uuid4().hex}", queue_mode="one-by-one"
+    )
+    long_dm_edit = "改" * 4500 + "🧪"
+    dm_edited = await api_client.post(
+        f"/api/v1/chat/queue/{queued_dm['queue']['id']}/edit",
+        json={"content": long_dm_edit, "expected_version": 0},
+        headers=dm_headers,
+    )
+    assert dm_edited.status_code == 200, dm_edited.text
+    assert dm_edited.json()["data"]["fact"]["item"]["content"] == long_dm_edit
+
+    long_room = "@" + fx.name_a + " " + "房" * 2001 + "😀"
+    room_sent = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/messages",
+        json={"content": long_room, "client_message_id": f"rlong1-{uuid.uuid4().hex}"},
+        headers=user_headers,
+    )
+    assert room_sent.status_code == 200, room_sent.text
+    room_fact = room_sent.json()["data"]["fact"]
+    assert room_fact["message"]["content"] == long_room
+    assert await _room_message_content(room_fact["message"]["id"]) == long_room
+    room_q = room_fact["queue_items"][0]
+    assert room_q["status"] == "queued"
+
+    long_room_edit = "@" + fx.name_a + " " + "改房" * 1200 + "😀"
+    room_edited = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/queue/{room_q['id']}/edit",
+        json={"content": long_room_edit, "expected_version": room_q["version"]},
+        headers=user_headers,
+    )
+    assert room_edited.status_code == 200, room_edited.text
+    room_edit_fact = room_edited.json()["data"]["fact"]
+    assert room_edit_fact["item"]["content"] == long_room_edit
+    assert await _room_message_content(room_edit_fact["item"]["room_message_id"]) == long_room_edit
+
+    # 派发队列项：事件 payload 拿到编辑后的完整长正文
+    await _release_wakes(fx.agent_a)
+    dispatched = await advance_chat_queue(fx.agent_a)
+    assert dispatched["dispatched"] is True
+    events = await _events(fx.agent_a)
+    assert events[-1]["payload"]["content"] == long_dm_edit
 
 
 async def test_dispatch_failure_retry_and_lease_recovery(

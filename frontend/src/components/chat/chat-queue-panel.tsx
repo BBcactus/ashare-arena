@@ -25,9 +25,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { useChatDisplay } from "@/components/chat/chat-display";
 import { sliceQueue, type QueueDisplayItem } from "@/lib/chat-outbox";
-import type { BudgetBlockedInfo } from "@/hooks/use-chat-outbox";
 
 export interface ChatQueuePanelProps {
   items: QueueDisplayItem[];
@@ -36,7 +34,6 @@ export interface ChatQueuePanelProps {
   /** 服务端已投递项等待当前轮；离线时不算「等当前轮」 */
   activeTurn?: boolean;
   offline?: boolean;
-  budgetBlocked: BudgetBlockedInfo | null;
   onRetry: (clientMessageId: string) => void;
   onRemove: (id: string) => void | Promise<void>;
   onEdit?: (item: QueueDisplayItem, content: string) => void | Promise<void>;
@@ -214,7 +211,6 @@ export function ChatQueuePanel({
   busy = false,
   activeTurn = false,
   offline = false,
-  budgetBlocked,
   onRetry,
   onRemove,
   onEdit,
@@ -225,7 +221,6 @@ export function ChatQueuePanel({
   const [expanded, setExpanded] = useState(false);
   const listId = useId();
   const editFieldId = useId();
-  const { setQueueMode } = useChatDisplay();
   const [editTarget, setEditTarget] = useState<QueueDisplayItem | null>(null);
   const [editText, setEditText] = useState("");
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
@@ -478,25 +473,6 @@ export function ChatQueuePanel({
         </p>
       ) : null}
 
-      {budgetBlocked ? (
-        <div
-          role="status"
-          className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground"
-        >
-          <span>
-            合并批次 {budgetBlocked.wouldBeChars}/{budgetBlocked.maxChars} 字，下一批延后
-          </span>
-          <Button
-            type="button"
-            variant="link"
-            size="sm"
-            className="h-auto p-0 text-[11px]"
-            onClick={() => setQueueMode("one-by-one")}
-          >
-            切回逐条发送
-          </Button>
-        </div>
-      ) : null}
 
       {visible.length > 0 ? (
       <ul

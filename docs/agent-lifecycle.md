@@ -205,7 +205,7 @@ reset → (delta|progress)* → done | error | cancelled
 ### S5 已完成
 
 - 迁移 `20261121_rooms01`：`chat_room` / `chat_room_member` / `chat_room_message` 三表 + 三个索引（房间按 owner、成员按 agent、消息按 room）。
-- 领域：`RoomSender`、`ChatRoom`、`RoomMessage`、`RoomRepositoryPort`（`create_room / list_rooms / get_room / add_members / list_messages / recent_messages / append_message / find_message_by_dedupe`）；常量 `MAX_ROOM_MEMBERS=8`、`ROOM_CONTEXT_MESSAGES=10`、`MAX_ROOM_CHARS=2000`。
+- 领域：`RoomSender`、`ChatRoom`、`RoomMessage`、`RoomRepositoryPort`（`create_room / list_rooms / get_room / add_members / list_messages / recent_messages / append_message / find_message_by_dedupe`）；常量 `MAX_ROOM_MEMBERS=8`、`ROOM_CONTEXT_MESSAGES=10`（正文不设字符上限，item #545）。
 - 应用 `app/agent/application/rooms.py`：`parse_mentions`（`@all` 归一 + 名字最长匹配，`@阿戊` 不会吃掉 `@阿戊2`）、`room_batch_id(room_id, agent_id, cmid)`；`CreateRoom`（只允许自己名下的 agent，越权 `room.agent_not_found`）、`ListRooms`、`ListRoomMessages`、`SendRoomMessage`（同 `client_message_id` 重发回 `deduped=true` 且不重复唤醒）、`AppendRoomAgentReply`（同 `batch_id` 幂等）。
 - 端点：`GET/POST /api/v1/rooms`、`GET/POST /api/v1/rooms/{id}/messages`（用户 JWT）、`POST /api/v1/agent/rooms/{id}/messages`（agent 凭证，必须是自己所在房间，否则 `room.not_found`）。
 - listener：`client.room_reply()`；daemon 在 `writer.done()` 之后按 `ctx.event_payload.room_id` 自动回灌（不需要 agent 额外调用工具）。主路径在服务端：`AppendTurnEvents` 用 `parse_room_batch_id` 认出群聊轮并直接写房间（listener 回灌只在服务端是旧版本时兜底，同 `dedupe_key` 幂等）。

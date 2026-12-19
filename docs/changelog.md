@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：解除聊天输入框 4000 字前端硬限制，去掉全链路字符截断（Item #545）（2026-12-19）
+
+- **口径**：聊天正文（单聊 / 群聊 / 队列编辑 / agent 群聊回灌 / 旧流式 chunk / 唤醒 done）不再设 4000 / 2000 字符硬上限；长度只由全局 HTTP 12MiB 请求体上限兜底（超限 413 `request.body_too_large`）。正文不静默截断：输入框、outbox、队列合并、事件 payload、源消息与群聊回灌都原样保留超长 Unicode / emoji 文本。
+- **后端**：`agent/domain/models.py` 删除 `MAX_CHAT_CHARS` / `MAX_ROOM_CHARS`；`application/chat.py`、`chat_queue.py`、`rooms.py` 删除字符上限拒绝；`chat_queue.py` 删除字符合并预算与 `chat.queue_merged_too_long`（`plan_dispatch_group` 合并全部连续 eligible queued 项，`domain/chat_queue.py` 删除 `merge_message_cost`）；`rooms.py` 删除群聊回灌与 `@` 语句的静默截断；`application/turns.py` 删除 `MAX_CHAT_CHARS` 截断；`listener/client.py`、`daemon.py`、`turn.py` 删除 4000 字截断（`__version__` 2.2.4 → 2.2.5）；`api/routes.py` 与 `api/rooms_routes.py` 移除聊天相关 `max_length=4000/2000`（保留 `min_length=1` 与其它领域上限）。
+- **前端**：`lib/chat-limits.ts` 删除 `MAX_CHAT_CHARS` / `MAX_ROOM_CHARS` / `validateChatText`，只留 code point 计数、UTF-8 字节与 412/413/422 错误映射；`InputBar` / `RoomComposer` 只显示 `N 字 · B B`，不设 `maxLength`/`aria-invalid`、不本地拒发；`dm-view` / `room-view`、`chat-outbox.ts` / `use-chat-outbox.ts` 删除 `maxChars` 校验与合并预算阻断（`budgetBlocked`、`mergedBatchChars` 等），`ChatQueuePanel` 删除预算提示与「切回逐条发送」；长正文完整进入提交 payload。
+- **文档**：`docs/chat-ui.md`、`docs/api-reference.md`、`docs/data-model.md`、`docs/agent-lifecycle.md` 同步无字符上限与无合并预算合同。
+- **验证**：前端 `npm test` 718 passed、`npm run lint`/`typecheck`/`build`/`check-frontend.sh`/`check-wire-names.py` 通过（`check-copy.mjs`/`check-page.mjs` 原始退出 1，仅存量无关文件告警、改动文件 0 新增）；真实 Chrome CDP 组件 E2E 粘贴并发送 DM 4054 字 / 群聊 2054 字 / 375px 移动端 4025 字长 Unicode+emoji 文本，编辑器值与 fake callback payload 逐字节一致且无 `/api` 请求；后端 `pytest` 聊天相关 217+34 passed、`ruff`/`check_docs.py`/`check_listener_version_bump`/`check_changelog_monotonic` 通过；后端全量 `pytest -m "not env_data"` 8612 passed / 3 failed（均为 trading 撮合存量失败，与本次聊天链路无交集，单独重跑仍失败）。
+
 ### ✅ 已落地：「完成后隐藏过程」改为成功后彻底移除过程 DOM（Item #544）（2026-12-19）
 
 - **口径**：基于 #540 的单轮「查看过程 / 隐藏过程」折叠改为完成后的彻底隐藏：复用既有 `hideProcessOnEnd` 偏好与 `ashare.chat.display` 存储字段（不新增重复开关），开关短文案改为「完成后隐藏过程」。仅**完整成功收尾**的一轮（`status=done`、无 failure/cancelled/timedOut/partial/cancelRequested、有非空最终回答）在偏好开启时不再渲染思考块、工具调用、摘要行或任何展开按钮，只留最终回答与 `TurnTrail`；运行中 `streaming`/`cancelling` 继续实时显示；失败 / `blocked` / 取消 / 超时 / 空答 / 结果不确定 / 显式恢复永远显示过程，不被偏好掩盖。

@@ -25,7 +25,6 @@ from app.agent.application.acp_sessions import (
 from app.agent.application.content_guard import fold_cli_event_text, strip_invisible_chars
 from app.agent.application.rooms import AppendRoomAgentReply, parse_room_batch_id
 from app.agent.domain.models import (
-    MAX_CHAT_CHARS,
     ChatRole,
     ConversationEventKind,
 )
@@ -151,7 +150,7 @@ def _failure_from_error(payload: Mapping[str, Any]) -> dict[str, Any]:
         text, folded = fold_cli_event_text(text.strip())
         if folded:
             logger.warning("turn 失败原因是 CLI 原始事件 JSON，已折叠为说明")
-    text = redact_text(text.strip())[:MAX_CHAT_CHARS]
+    text = redact_text(text.strip())
     if not text:
         text = "listener 未返回失败原因"
     code = str(
@@ -253,7 +252,6 @@ class AppendTurnEvents:
                     agent_id,
                     batch_id,
                 )
-            text = text[:MAX_CHAT_CHARS]
             if not text:
                 # 空正文不物化消息：这是 agent 的 noop 轮（listener 侧已按 wake_done 判定收尾），
                 # 物化出来就是 /chat 里一条空气泡（历史脏数据 `content=''` 即此来源）。
@@ -338,11 +336,11 @@ class AppendTurnEvents:
                 part_text, _removed = strip_invisible_chars(raw_text.strip())
                 part_text, _folded = fold_cli_event_text(part_text)
                 # 半截流式正文同样可能带凭据，持久化前统一脱敏
-                part_text = redact_text(part_text)[:MAX_CHAT_CHARS]
+                part_text = redact_text(part_text)
             failure = _failure_from_error(error_payload)
             if part_text:
                 failure["partial_text"] = part_text
-            text = f"本轮执行失败：{failure['reason']}"[:MAX_CHAT_CHARS]
+            text = f"本轮执行失败：{failure['reason']}"
             marks = _interruption_marks(error_payload)
             meta: dict[str, Any] = {
                 "batch_id": batch_id,
