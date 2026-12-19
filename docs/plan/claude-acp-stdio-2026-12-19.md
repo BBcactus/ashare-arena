@@ -38,7 +38,7 @@ code_anchor: [backend/app/agent/listener/transport.py, backend/app/agent/listene
 | `backend/app/agent/listener/transport.py:510-529` | `fallback_after_failure` 只在 `auto` + 当前 ACP + `not prompt_started` + `error_code in ("crash","protocol")` 时降级；`ACP_FALLBACK_ERROR_CODES` 不含 `auth` |
 | `backend/app/agent/listener/acp/detect.py:42-58`、`:71-96`、`:98-193` | `ACP_CLI_NAMES={"claude":"claude-agent-acp","codex":"codex-acp","dsh":"dsh"}`；探测顺序为配置 `acp_command` → `ARENA_ACP_CLAUDE` → PATH → `~/.arena-runs/acp`；显式配置坏路径不落到下一个来源 |
 | `backend/app/agent/listener/acp_probe.py:60-65` | 平台验证并写进安装文档的 Claude 版本是 `@agentclientprotocol/claude-agent-acp@0.110.1`，注释明确「只给验证过的那一版，不锁死」；Codex 为 `@agentclientprotocol/codex-acp@2.11.0` |
-| `backend/app/agent/listener/acp/transport.py:1590-1610`、`native_runtime.py:469-510` | 握手 `initialize` 声明 `protocolVersion:1`、`clientCapabilities.fs` 读写均 false、`terminal:false`；`authMethods` 非空时 fail-closed 报错，不调用 CLI 登录、不读私有凭证 |
+| `backend/app/agent/listener/acp/transport.py:1660-1690`、`native_runtime.py:469-510` | 握手 `initialize` 声明 `protocolVersion:1`、`clientCapabilities.fs` 读写均 false、`terminal:false`；`authMethods` 只是能力广告，不作认证判据（item 547 修正，原「非空即报错」误杀 codex-acp 已登录会话）；真正的 `authRequired`（-32000）按 `auth` fail-closed，不调用 CLI 登录、不读私有凭证 |
 | `backend/app/agent/listener/acp/session_reuse.py:67`、`:117-134` | ACP 会话键前缀 `acp:`，CLI 会话键是裸 `cli`/房间线；两套映射隔离，切到 ACP 不会拿旧 CLI session 当 ACP session id |
 | `backend/app/agent/listener/acp/native_runtime.py`、`acp/session_protocol.py`、`acp/session_reuse.py` | 只用 initialize 广告的 `sessionCapabilities` 决定 `list`/`resume`/`load`；不可用时不发方法；仅 adapter 明确证明会话不存在才清映射重新建会话 |
 | `backend/app/agent/listener/installer.py:130-135`、`:426-444` | `transport_setting`：`acp_policy=require→"acp"`、`off→"cli"`、`auto→""`；`resolve_transport` 探测 adapter，显式 require/DSH 缺失阻断 |
@@ -85,8 +85,10 @@ code_anchor: [backend/app/agent/listener/transport.py, backend/app/agent/listene
   分支启动 `claudeCliPath()` 并继承 stdio）；**平台不调用它**，不读取/保存任何 Claude 凭证。
 - ACP v1 协议认证文档（`agentclientprotocol.com/protocol/v1/initialization.md`）明确：
   `authMethods` 是 Agent 广告的可用登录方式，客户端没声明 terminal 能力时不得到 terminal
-  方式；认证失败以 `authRequired` 等错误体现。现有平台把「非空 `authMethods`」直接当认证
-  失败，比协议更严格；这是有意的 fail-closed，且默认 Claude 路径不会被触发。
+  方式；认证失败以 `authRequired` 等错误体现。此前平台把「非空 `authMethods`」直接当认证
+  失败，比协议更严格；2026-12-19 item 547 起已收紧到协议语义：广告不阻断，只有 adapter
+  明确 `authRequired`（-32000）才按 `auth` fail-closed（`codex-acp@2.11.0` 无条件广告
+  `getCodexAuthMethods()`，旧写法把 awu-beta 已登录的会话整轮拦下）。
 
 ## 3. 问题核对：协议支持 / adapter / stdio / runtime
 
@@ -156,11 +158,15 @@ CLI agent 也可先用 `acp`），然后重启 listener。**不要用 `auto` 证
 - **不把安装 pin 从 `0.110.1` 直接升到 `0.118.1`**：`0.118.1` 已从 npm 源码包核对能力，
   但本任务禁止真实 Claude/服务/凭证验证；升级 pin 需要真实适配器兼容性验证与安装文档/
   测试同步，留给后续专门校验片。文档只记录「最新已知版本」与现有验证 pin 的区别。
-- **认证判定可后续收紧到协议语义**：当前「`authMethods` 非空即报错」是严格 fail-closed；
-  协议上它只是广告可用方式，真正认证失败是 `authRequired` 错误。由于本端 `terminal:false`
-  时官方适配器返回空 `authMethods`，默认路径不触发；若未来要支持官方登录流程，需在
-  `acp/transport.py`、`native_runtime.py` 与 Admin 能力呈现一起设计并补 fake ACP 测试，
-  且必须与 #543 协调文件写集后做。
+- **认证判定已收紧到协议语义（item 547 落地）**：不再把「`authMethods` 非空」当认证失败
+  （协议上它只是广告可用方式）；`acp/transport.py` 新增 `is_auth_required_error()`（按
+  `classify_error` 文本归类为 `auth` 的 `_AcpRpcError` 判定，如 `authRequired` 的
+  `Authentication required`；**不单凭 `-32000`**，该码是通用 server error，DSH 等用它表示
+  普通失败）；`session/new` 遇 auth 不再为 `systemPrompt` 换参数重试；`session/list`、
+  `load|resume` 遇 auth 归 `AcpResumeError("auth", ...)`；`native_runtime.py` 同步。真正
+  认证失败以 `authRequired` 等错误体现并继续 fail-closed（不降级 CLI、不读 CLI 凭据、不计作
+  已执行）。fake ACP 测试见 `test_acp_transport.py` 与 `test_acp_native_runtime.py`。
+  Admin 登录流程呈现仍属后续，不在本片。
 - **展示字段**：PromptRun 目前只记录 `transport`（`cli`/`acp`）与 `cli`，没有独立的
   `runner`/provider/model 字段；若要显示「transport=ACP、runner=claude-agent-acp、
   provider/model 分开」，需改 `prompt_snapshot.py`、Admin API/前端等共享文件（#543 已

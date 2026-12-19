@@ -1019,10 +1019,15 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
   不再 `session/load`/`new`，否则按 adapter 能力 `session/load` 或 v1 `session/resume`
   （`sessionCapabilities.resume`）并先做 `session/list` 精确匹配；恢复不可用/找不到/失败/超时
   同样明确失败并保留记录，不再悄悄 `session/new`。单连接内多轮串行（turn lock）。
-- **Fail-closed、不降级 CLI**：`initialize` 返回非空 `authMethods` 时直接报 `auth` 错误并停止
-  （不读取/不复制 CLI 私钥；需要产品受控配置完成认证）；`create_subprocess` 失败、协议错误、
-  显式 mode 不支持、配置值非法都直接失败。**绝不**在失败后调 `claude`/`codex`/`dsh` CLI 重试；
-  legacy CLI 只能是用户显式选的独立 `cli` 模式。
+- **Fail-closed、不降级 CLI**：`initialize` 返回的 `authMethods` 只是 adapter 广告支持的登录
+  方式，**不**作为「当前未登录」判据（`codex-acp@2.11.0` 无论是否登录都返回 ApiKey/ChatGPT
+  等方法；item 547 曾因「非空即报错」把已登录会话整轮拦下）。真正的认证要求以 adapter 后续
+  响应为准：错误归类为 `auth`（如 `authRequired` 文案 `Authentication required`；不单凭
+  JSON-RPC `-32000` 判 auth，该码是通用 server error，DSH 等 adapter 也用它表示普通失败）时
+  直接报 `auth` 错误并停止（不读取/不复制 CLI 私钥、不调用登录流程、不为 `systemPrompt` 换参数
+  重试 `session/new`）；需要产品受控配置完成认证。`create_subprocess` 失败、协议错误、显式 mode 不支持、配置值非法
+  都直接失败。**绝不**在失败后调 `claude`/`codex`/`dsh` CLI 重试；legacy CLI 只能是用户显式
+  选的独立 `cli` 模式。
 - **协议面**：ACP v1 `initialize` → `session/new|load|resume`（带 `cwd`、`mcpServers`、能力允许时的
   systemPrompt）→ `session/prompt` → 流式 `session/update`（text/thinking/tool_call/tool_result/
   usage/context）→ `session/cancel`（宽限 5s 后杀进程树）→ 超时/软超时；configOptions 只接受
@@ -1038,7 +1043,8 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
   `allow_always`/provider 或 mode 不明 fail-closed、无 allow 回 cancelled、同 Agent 不同 wake session
   复用 runtime key/不同 Agent 或 config 隔离/空闲 TTL prune 清理、`select_transport(native)` 经真实
   `AcpTransport.run()` 走常驻 native runtime 且不被 legacy runner 覆盖、上下文 usage_update 透传、
-  取消后可复用、authMethods fail-closed、无 CLI fallback。
+  取消后可复用、广告 `authMethods` 不阻断本轮、`authRequired`（-32000）fail-closed（含
+  `session/new` 不重试、`session/prompt` 与 `resume` 归类为 `auth`）、无 CLI fallback。
 
 ### 13.9 正文里混进 CLI 自带公告（`listener/banner.py`）
 

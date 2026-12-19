@@ -990,15 +990,74 @@ async def test_run_acp_config_rejects_unadvertised_value(tmp_path: Path) -> None
     assert "不在 adapter 广告的选项内" in result.stderr
 
 
-async def test_run_acp_auth_required_fails_closed(tmp_path: Path) -> None:
-    script = tmp_path / "fake_auth.py"
+async def test_run_acp_advertised_auth_methods_do_not_block_turn(tmp_path: Path) -> None:
+    """`initialize.authMethods` 是能力广告而非「当前未登录」判据（item 547）。
+
+    `codex-acp` 2.11.0 的 `getCodexAuthMethods()` 无论是否已登录都返回 ApiKey/ChatGPT
+    等方法；旧实现「非空即认证失败」把已登录会话整轮拦下。广告非空不应阻断本轮。
+    """
+    script = tmp_path / "fake_auth_advertised.py"
     script.write_text(
         "import json, sys\n"
+        "def send(obj): print(json.dumps(obj), flush=True)\n"
+        "sid = ''\n"
         "for raw in sys.stdin:\n"
-        "    msg = json.loads(raw)\n"
-        "    if msg.get('method') == 'initialize':\n"
-        "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':1,\n"
-        "          'authMethods':[{'id':'chatgpt','name':'ChatGPT'}]}}), flush=True)\n",
+        "    msg = json.loads(raw); method = msg.get('method'); mid = msg.get('id')\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,\n"
+        "              'authMethods':[{'id':'api-key','name':'API Key'},\n"
+        "                             {'id':'chat-gpt','name':'ChatGPT'}],\n"
+        "              'agentCapabilities':{'sessionCapabilities':{'resume':{}}}}})\n"
+        "    elif method == 'session/new':\n"
+        "        sid = 'sess-advertised'\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid}})\n"
+        "    elif method == 'session/prompt':\n"
+        "        send({'jsonrpc':'2.0','method':'session/update','params':{\n"
+        "              'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk',\n"
+        "              'content':{'type':'text','text':'OK'}}}})\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n",
+        encoding="utf-8",
+    )
+    texts: list[str] = []
+    result = await run_acp_streaming(
+        cli="codex",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        on_text=lambda text: _append(texts, text),
+    )
+    assert result.ok, result.stderr
+    assert result.error_code == ""
+    assert result.prompt_started is True
+    assert result.session_id == "sess-advertised"
+    assert texts == ["OK"]
+
+
+async def test_run_acp_auth_required_rpc_error_fails_closed(tmp_path: Path) -> None:
+    """真正的认证要求是 adapter 的 `authRequired` 错误（`Authentication required`），按 auth 失败收场。
+
+    即使 initialize 广告了 authMethods，也只有 adapter 明确报认证错误才失败（通用 -32000
+    如 `no such session`/quota 不算）；且不得因 systemPrompt 换参数重试（只发一次
+    `session/new`），也不进入 prompt。
+    """
+    script = tmp_path / "fake_auth_required.py"
+    calls = tmp_path / "calls.txt"
+    script.write_text(
+        "import json, sys\n"
+        f"calls = {str(calls)!r}\n"
+        "def send(obj): print(json.dumps(obj), flush=True)\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw); method = msg.get('method'); mid = msg.get('id')\n"
+        "    if method:\n"
+        "        with open(calls, 'a', encoding='utf-8') as fh: fh.write(method + '\\n')\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,\n"
+        "              'authMethods':[{'id':'chat-gpt','name':'ChatGPT'}],\n"
+        "              'agentCapabilities':{'sessionCapabilities':{'systemPrompt':{}}}}})\n"
+        "    elif method == 'session/new':\n"
+        "        send({'jsonrpc':'2.0','id':mid,'error':{'code':-32000,\n"
+        "              'message':'Authentication required'}})\n",
         encoding="utf-8",
     )
     result = await run_acp_streaming(
@@ -1006,11 +1065,24 @@ async def test_run_acp_auth_required_fails_closed(tmp_path: Path) -> None:
         command=(sys.executable, str(script)),
         prompt="hi",
         cwd=tmp_path,
+        system_prompt="system",
+        system_mode="auto",
         timeout=10,
     )
     assert result.ok is False
     assert result.error_code == "auth"
     assert result.prompt_started is False
+    assert result.session_id == ""
+    assert "Authentication required" in result.stderr
+    assert calls.read_text(encoding="utf-8").splitlines() == ["initialize", "session/new"]
+
+
+def test_classify_error_auth_required_message_is_auth() -> None:
+    """adapter 明确认证要求（`Authentication required`）归 auth；通用协议错不归 auth。"""
+    assert classify_error("session/new 失败：Authentication required") == "auth"
+    assert classify_error("session/prompt 失败：Authentication required: Sign-in did not complete") == "auth"
+    assert classify_error("initialize 失败：initialize failed") == "protocol"
+    assert classify_error("session/resume 失败：Insufficient Balance: quota exceeded") == "quota"
 
 
 async def test_run_acp_permission_mode_requires_advertised_and_set_mode(tmp_path: Path) -> None:

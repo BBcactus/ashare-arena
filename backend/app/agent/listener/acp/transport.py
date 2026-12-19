@@ -212,6 +212,18 @@ class _AcpRpcError(RuntimeError):
         super().__init__(f"{method} 失败：{message}")
 
 
+def is_auth_required_error(exc: BaseException) -> bool:
+    """该异常是否表示 protocol 层的认证要求（adapter 明确拒绝认证）。
+
+    ACP `RequestError.authRequired()` 的文案是 `Authentication required`（code -32000），
+    经 `classify_error` 归为 `auth`。**不要单凭 code==-32000 判 auth**：-32000 是 JSON-RPC
+    通用 server error，DSH 等 adapter 也用它表示普通失败（`initialize failed`、
+    `resume failed`、`no such session`），单看 code 会把它们误判成认证失败。
+    `initialize` 回 `authMethods` 非空只是能力广告，也不算。
+    """
+    return isinstance(exc, _AcpRpcError) and classify_error(str(exc)) == "auth"
+
+
 # ---------------------------------------------------------------- MCP 挂载
 
 
@@ -1657,13 +1669,11 @@ async def run_acp_streaming(
         protocol_version = init.get("protocolVersion")
         if protocol_version not in (None, ACP_PROTOCOL_VERSION):
             logger.warning("ACP adapter 协商到协议版本 %s（本端只实现 v1）", protocol_version)
-        # 认证缺失 fail-closed：不调用 CLI 登录、不读取私有凭证，也不走 auth 登录流程。
-        auth_methods = init.get("authMethods")
-        if isinstance(auth_methods, (list, tuple)) and auth_methods:
-            raise AcpProtocolError(
-                "ACP adapter 要求认证（authMethods 非空）；native 路径不读取 CLI 凭据，"
-                "请用产品受控配置完成认证"
-            )
+        # `initialize.authMethods` 只是 adapter 广告「支持哪些登录方式」，不是「当前未登录」：
+        # codex-acp 2.11.0 无条件返回 ApiKey/ChatGPT 等方法（见 getCodexAuthMethods），
+        # 因此这里绝不能因非空而拒绝本轮。真正要求认证由后续请求的 `authRequired`
+        # 错误（文案 `Authentication required`，见 is_auth_required_error）表达，
+        # 届时按 `auth` 明确失败（不读 CLI 凭据、不降级 CLI）。
         capabilities = init.get("agentCapabilities")
         # item 227：adapter 是否支持把静态段追加进 system 提示词。探测失败只降级 inline。
         system_capable = supports_system_prompt_append(capabilities)
@@ -1739,12 +1749,21 @@ async def run_acp_streaming(
                         TypeError,
                         ValueError,
                     ) as exc:
-                        raise AcpResumeError(
-                            "reuse_failed",
-                            "上一轮 ACP 会话校验失败（session/list）："
-                            f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
-                            "本轮未启动新会话，请显式开始新会话后再发消息",
-                        ) from exc
+                        if is_auth_required_error(exc):
+                            code = "auth"
+                            detail = (
+                                "上一轮 ACP 会话校验需要认证（session/list）："
+                                f"{redact_secrets(str(exc))}；本轮未启动新会话，"
+                                "请完成产品受控认证后再发消息"
+                            )
+                        else:
+                            code = "reuse_failed"
+                            detail = (
+                                "上一轮 ACP 会话校验失败（session/list）："
+                                f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
+                                "本轮未启动新会话，请显式开始新会话后再发消息"
+                            )
+                        raise AcpResumeError(code, detail) from exc
                     if matched or not next_cursor or next_cursor in seen_cursors:
                         break
                     seen_cursors.add(cursor)
@@ -1803,12 +1822,20 @@ async def run_acp_streaming(
                     resume_method,
                     redact_secrets(str(exc)) or exc.__class__.__name__,
                 )
-                raise AcpResumeError(
-                    "reuse_failed",
-                    f"上一轮 ACP 会话 {resume_session_id} 恢复失败（{resume_method}）："
-                    f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
-                    "本轮未启动新会话，请显式开始新会话后再发消息",
-                ) from exc
+                code = "auth" if is_auth_required_error(exc) else "reuse_failed"
+                if code == "auth":
+                    detail = (
+                        f"上一轮 ACP 会话 {resume_session_id} 恢复需要认证（{resume_method}）："
+                        f"{redact_secrets(str(exc))}；本轮未启动新会话，"
+                        "请完成产品受控认证后再发消息"
+                    )
+                else:
+                    detail = (
+                        f"上一轮 ACP 会话 {resume_session_id} 恢复失败（{resume_method}）："
+                        f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
+                        "本轮未启动新会话，请显式开始新会话后再发消息"
+                    )
+                raise AcpResumeError(code, detail) from exc
         if not acp_session_id:
             new_params: dict[str, Any] = {"cwd": str(cwd), "mcpServers": servers}
             try:
@@ -1835,7 +1862,8 @@ async def run_acp_streaming(
                 OSError,
                 ValueError,
             ) as exc:
-                if "systemPrompt" not in new_params:
+                if "systemPrompt" not in new_params or is_auth_required_error(exc):
+                    # 认证要求与 systemPrompt 无关：不换参数重试，直接按 auth 失败收场。
                     raise
                 # 宁可这一轮没有 system 段，也不能让它把会话建不起来
                 logger.warning(
