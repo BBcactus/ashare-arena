@@ -69,4 +69,4 @@ code_anchor: [backend/app/agent/listener/acp/session_protocol.py]
    `session/set_mode` 路径）；`available_commands_update` 只读记录命令名/描述（不启停本地工具/skills、
    不伪造 DSH 能力）；未知通知安全忽略。目录/可选项仍只认握手/通知广告，不从本地 profile 推断；
    `model` 选择默认跟随本地（`mode=follow_local`，`selected_value=null`），owner 显式覆盖（`mode=override`）
-   可清除并可失效可操作报错（fail-closed），详见 `docs/agent-listener.md` §13.8。
+   可清除并可失效可操作报错（fail-closed）；ACP 无 unset，清除覆盖后被写过覆盖的复用会话由执行端显式重置回新建时观测的本地默认，无可靠默认或重置失败则换新会话，详见 `docs/agent-listener.md` §13.8。

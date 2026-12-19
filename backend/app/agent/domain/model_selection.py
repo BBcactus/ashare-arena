@@ -4,7 +4,9 @@
 只表示 owner 的**显式覆盖**（不是 Arena 独立模型配置）：
 
 - `selected_value IS NULL` = 跟随本地默认（follow_local）：listener 不向 ACP 传
-  `config_values={"model": ...}`，由 adapter/本地配置决定当前模型；
+  `config_values={"model": ...}`，由 adapter/本地配置决定当前模型；若复用的会话
+  此前被写过显式覆盖，必须显式 `session/set_config_option` 重置回已验证的本地默认，
+  无可信默认或重置失败则换新 `session/new`（ACP 没有 unset config）；
 - `selected_value` 非空 = 显式覆盖（override）：仅 owner 明确选择后持久化，可通过
   `DELETE /agent/model-selection` 清除回到 follow_local；
 - 目录与 `observed_current` 只是最近一次执行端握手的观测缓存，不是 Arena 配置；
@@ -40,6 +42,8 @@ MODE_FOLLOW_LOCAL = "follow_local"
 MODE_OVERRIDE = "override"
 #: 失效覆盖的结构化错误码（视图 `override_error` / 执行端失败 `error_code` 共用）。
 MODEL_OVERRIDE_INVALID_CODE = "model_override_invalid"
+#: 清除覆盖后在线重置回本地默认失败的错误码：执行端不再复用旧会话，daemon 换新会话。
+MODEL_RESET_FAILED_CODE = "model_reset_failed"
 MODEL_OVERRIDE_INVALID_MESSAGE = (
     "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认"
 )

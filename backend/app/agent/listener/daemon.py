@@ -29,6 +29,7 @@ import httpx
 
 from app.agent.domain.model_selection import (
     MODEL_OVERRIDE_INVALID_CODE,
+    MODEL_RESET_FAILED_CODE,
     REFRESH_COOLDOWN_SECONDS,
     invalid_override_message,
 )
@@ -49,18 +50,26 @@ from app.agent.listener.acp.session_protocol import (
     ACP_SESSION_UNRECOVERABLE_CODES,
 )
 from app.agent.listener.acp.session_reuse import (
+    MODEL_STATE_REASON_NO_DEFAULT,
+    MODEL_STATE_REASON_NO_RESET,
+    MODEL_STATE_REASON_UNKNOWN,
     REUSABLE_STOP_REASONS,
     SessionRecord,
     build_handoff_summary,
     cli_meta_key,
     cli_rebuild_key,
     decode_cli_meta,
+    decode_model_state,
     decode_record,
     encode_cli_meta,
+    encode_model_state,
     encode_record,
+    evaluate_model_state,
     handoff_turns,
+    model_state_key,
     owner_scope_key,
     rotate_tokens,
+    session_digest,
     session_reuse_decision,
     workdir_key,
 )
@@ -1820,11 +1829,14 @@ class Listener:
             }
         candidate_raw = ""
         candidate: SessionRecord | None = None
+        model_state_raw = ""
         if active.profile.is_acp:
             # ACP 续用不看 CLI preset 的 `resume`：DSH 只有 ACP 传输、官方能力在
             # `initialize.sessionCapabilities` 里声明。读不到/损坏都要显式说清。
             candidate_raw = await self.client.cli_session(session_reuse.session_key(cli, line))
             candidate = decode_record(candidate_raw)
+            # 模型旁路状态：绑定会话号摘要 + 新建时的本地默认 + 是否被写过覆盖。
+            model_state_raw = await self.client.cli_session(model_state_key(cli, line))
             if candidate_raw and candidate is None:
                 acp_resume_error = (
                     "上一轮会话记录损坏，无法恢复；本轮未启动新会话，"
@@ -1863,6 +1875,8 @@ class Listener:
                         "memory_notices": notices[:32],
                         # 独立轮换意图协议：记录临近 200 字符也能经快照拿到请求元数据。
                         "rotate_protocol": 2,
+                        # 本执行端支持按快照的 `session_decision.model_reset` 在线重置本地默认
+                        "model_reset_protocol": 1,
                     },
                 )
             except (ArenaError, httpx.HTTPError, OSError, ValueError) as exc:
@@ -2109,11 +2123,19 @@ class Listener:
             outstanding_rotate_id = str(server_decision.get("rotate_request_id") or "")[:16]
         record = candidate if use_acp else None
         acp_record_raw = candidate_raw if use_acp else ""
+        model_reset_values: dict[str, str | bool] | None = None
         if use_acp:
             acp_workdir_changed = bool(record and record.workdir != acp_workdir)
+            model_checked = False
             if server_decision:
                 decision_reason = str(server_decision.get("reason") or "")
                 decision_rotate = str(server_decision.get("rotate_reason") or "")
+                model_checked = bool(server_decision.get("model_checked"))
+                raw_reset = server_decision.get("model_reset")
+                if model_checked and isinstance(raw_reset, Mapping):
+                    model_reset_values = {
+                        str(k): v for k, v in raw_reset.items() if isinstance(v, (str, bool))
+                    } or None
             else:
                 decision_reason, decision_rotate = session_reuse_decision(
                     record,
@@ -2123,6 +2145,22 @@ class Listener:
                     policy=session_policy,
                     allow_rotate=True,
                 )
+            if not model_checked and record is not None:
+                # 旧服务端（快照没带 model_checked）或本地路径：执行端自己兜底。
+                # 清除覆盖回到 follow_local 时，ACP 没有 unset，不能静默复用被写过
+                # 覆盖的会话——有可信本地默认就显式重置，否则换新会话。
+                selected_raw = model_selection.get("selected_value")
+                local_rebuild, local_reset = evaluate_model_state(
+                    record.session_id,
+                    model_state_raw,
+                    follow_local=not (isinstance(selected_raw, str) and selected_raw.strip()),
+                    model_supported=bool(model_selection.get("supported")),
+                    can_reset=True,
+                )
+                if local_rebuild and not decision_reason:
+                    decision_reason = local_rebuild
+                elif local_reset and not decision_reason:
+                    model_reset_values = local_reset
             acp_reuse_reason = decision_reason
             if decision_reason:
                 reset_reason = decision_reason
@@ -2136,6 +2174,17 @@ class Listener:
                 )
                 if writer is not None:
                     await writer.progress(f"{decision_reason}，已换新会话")
+            if decision_reason in (
+                MODEL_STATE_REASON_UNKNOWN,
+                MODEL_STATE_REASON_NO_DEFAULT,
+                MODEL_STATE_REASON_NO_RESET,
+            ):
+                logger.info(
+                    "ACP 模型覆盖状态需要换新会话：cli=%s session=%s reason=%s",
+                    cli,
+                    record.session_id if record is not None else "-",
+                    decision_reason,
+                )
             if decision_rotate and record is not None:
                 # 轮次边界：在 `active.run()` 之前归档旧记录；先不盲目清记录，
                 # 等本轮成功写回新记录/失败收尾时再覆盖或清空，保留并发到达的新请求。
@@ -2458,12 +2507,24 @@ class Listener:
                 else (None, False)
             )
             config_values: dict[str, str] | None = None
+            config_reset = False
             selected_model = model_selection.get("selected_value")
             selected_override = (
                 selected_model.strip() if isinstance(selected_model, str) else ""
             )
             if use_acp and selected_override:
                 config_values = {"model": selected_override}
+            elif use_acp and acp_reuse_id and model_reset_values:
+                # 清除覆盖回到 follow_local：复用曾被写入覆盖的会话前，必须显式把
+                # 本地默认写回去（ACP 没有 unset），由传输层校验 currentValue。
+                reset_config = {
+                    key: value
+                    for key, value in model_reset_values.items()
+                    if isinstance(value, str)
+                }
+                if reset_config:
+                    config_values = reset_config
+                    config_reset = True
             request = TurnRequest(
                 prompt=prompt,
                 full_prompt=full_prompt,
@@ -2516,6 +2577,7 @@ class Listener:
                 permission_mode=permission_mode or None,
                 permission_mode_default=permission_mode_default,
                 config_values=config_values,
+                config_reset=config_reset,
             )
             if use_acp and selected_override and model_selection.get("selection_valid") is False:
                 # 显式覆盖已失效（本地模型改名/移除）：fail-closed，不静默回退本地默认，
@@ -2555,6 +2617,36 @@ class Listener:
                         run_id=run_id,
                     )
                     raise
+            if (
+                use_acp
+                and config_reset
+                and not result.prompt_started
+                and result.error_code == MODEL_RESET_FAILED_CODE
+                and attempt == 0
+            ):
+                # 在线重置回本地默认被拒/没生效：绝不复用被覆盖的旧会话，明确换新会话
+                # 重跑本轮，让本地配置直接生效；新会话也失败时保持 fail-closed。
+                reset_fail_reason = "本地默认模型重置未生效，已换新会话"
+                logger.warning(
+                    "本地默认模型重置未生效（session=%s）：%s；本轮换新会话",
+                    acp_reuse_id or "-",
+                    result.stderr.strip()[-200:] or result.error_code,
+                )
+                if record is not None:
+                    reset_record = record
+                reset_reason = reset_fail_reason
+                acp_reuse_id = ""
+                acp_reuse_attempted = False
+                acp_resume_error = ""
+                model_reset_values = None
+                attempt += 1
+                streamed.clear()
+                wake_done_seen = False
+                noop_declared = False
+                if writer is not None:
+                    await writer.start()
+                    await writer.progress(reset_fail_reason)
+                continue
             if use_acp and hasattr(self.client, "report_model_options") and (
                 result.config_options_observed
                 or result.prompt_started
@@ -2974,6 +3066,58 @@ class Listener:
             and (rotation is None or (rotation_done and pending_rotate is None))
         ):
             await self.client.set_cli_session(session_reuse.session_key(cli, line), "")
+        # 模型旁路状态（`am:<cli>[:line]`）：绑定会话号摘要 + 新建时的本地默认 +
+        # 是否被 Arena 写过覆盖。ACP 没有 unset，清除覆盖后靠它决定重置还是换新会话。
+        if use_acp:
+            active_model_sid = result.active_session_id or result.session_id
+            prior_model_state = decode_model_state(model_state_raw)
+            model_defaults: dict[str, str | bool] = {
+                key: value
+                for key, value in (result.config_defaults or {}).items()
+                if isinstance(value, (str, bool))
+            }
+            if result.ok and result.session_id:
+                if result.session_created or (
+                    prior_model_state is None
+                    or prior_model_state.session_digest != session_digest(result.session_id)
+                ):
+                    defaults_to_store = model_defaults
+                else:
+                    defaults_to_store = dict(prior_model_state.defaults)
+                model_override = bool(selected_override) and (
+                    result.config_override_applied or result.ok
+                )
+                unchanged = (
+                    not result.session_created
+                    and prior_model_state is not None
+                    and prior_model_state.session_digest == session_digest(result.session_id)
+                    and prior_model_state.override_applied == model_override
+                    and dict(prior_model_state.defaults) == defaults_to_store
+                )
+                encoded_state = encode_model_state(
+                    result.session_id,
+                    defaults=defaults_to_store,
+                    override_applied=model_override,
+                )
+                if encoded_state and not unchanged:
+                    await self.client.set_cli_session(model_state_key(cli, line), encoded_state)
+            elif result.config_override_applied and active_model_sid:
+                # 覆盖 RPC 已经写进该会话但本轮后面失败了：也必须记住「此会话带覆盖」，
+                # 否则下一轮 follow_local 会把它误判成干净会话继续沿用旧覆盖。
+                if (
+                    prior_model_state is not None
+                    and prior_model_state.session_digest == session_digest(active_model_sid)
+                ):
+                    defaults_to_store = dict(prior_model_state.defaults)
+                else:
+                    defaults_to_store = model_defaults
+                encoded_state = encode_model_state(
+                    active_model_sid,
+                    defaults=defaults_to_store,
+                    override_applied=True,
+                )
+                if encoded_state:
+                    await self.client.set_cli_session(model_state_key(cli, line), encoded_state)
         # 最近一次换会话原因（用户端 Agent 详情/Admin 上下文页读它）：只在**确实从一条
         # 旧会话换掉**时上报，避免「复用关闭且本来就没有会话」每轮刷一条噪音。
         if reset_reason and (

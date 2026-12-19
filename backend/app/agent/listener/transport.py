@@ -199,6 +199,9 @@ class TurnRequest:
     allow_web: bool = False
     #: 仅允许 ACP 会话实报的 `model` / `reasoning_effort`（严格白名单验证，不猜值）。
     config_values: Mapping[str, str | bool] | None = None
+    #: True = `config_values` 是清除覆盖后的在线重置（必须核对 adapter 返回值）：
+    #: 重置失败按 `model_reset_failed` 明确失败，daemon 换新会话，绝不复用旧覆盖。
+    config_reset: bool = False
     #: 逐 agent 的 ACP 权限档位请求值（provider 原生 mode id）；空=按 cli 兜底默认 full。
     #: 由 adapter 广告的 availableModes 校验后 `session/set_mode`，不是 prompt 文本。
     permission_mode: str | None = None
@@ -467,6 +470,7 @@ class AcpTransport:
             allow_web=request.allow_web,
             soft_timeout=request.soft_timeout,
             config_values=request.config_values,
+            config_reset=request.config_reset,
             permission_mode=request.permission_mode,
             permission_mode_default=request.permission_mode_default,
         )

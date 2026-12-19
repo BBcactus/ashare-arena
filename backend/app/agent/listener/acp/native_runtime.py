@@ -50,12 +50,14 @@ from app.agent.listener.acp.transport import (
     AcpResumeError,
     AcpReuseTimeout,
     JsonSink,
+    ModelResetFailed,
     SystemPromptSink,
     TextSink,
     UsageSink,
     _AcpHandshakeTimeout,
     _AcpRpcError,
     _wait_handshake,
+    capture_config_defaults,
     classify_error,
     fallback_permission_mode,
     is_auth_required_error,
@@ -74,6 +76,7 @@ from app.agent.listener.acp.transport import (
     tool_name_of,
     usage_from_prompt_result,
     validate_config_value,
+    verify_config_applied,
     web_call_block_reason,
 )
 from app.agent.listener.prompt import (
@@ -138,6 +141,7 @@ class _Turn:
     config_values: Mapping[str, str | bool] | None
     permission_mode: str | None
     permission_mode_default: bool
+    config_reset: bool = False
     #: 本会话真正生效的模式（`_prepare_session` 后写回）；request_permission 据此选 allow 宽度。
     active_permission_mode: str = ""
     mapper: AcpMapper = field(init=False)
@@ -162,6 +166,9 @@ class _Turn:
             "session_reused": False,
             "prompt_started": False,
             "suppress_updates": False,
+            "session_created": False,
+            "config_defaults": {},
+            "config_override_applied": False,
         }
 
 
@@ -755,42 +762,66 @@ class _NativeConnection:
             session_result = new_session
             config_options_observed = "configOptions" in session_result
             system_channel = new_channel
+            status["session_created"] = True
         status["session_id"] = acp_session_id
         self.active_session_id = acp_session_id
         advertised_configs = normalize_config_options(
             session_result.get("configOptions") if isinstance(session_result, Mapping) else None
         )
+        if status["session_created"]:
+            # 本地默认只在 session/new 的原始 configOptions 里可信：必须先于任何覆盖捕获
+            status["config_defaults"] = capture_config_defaults(advertised_configs)
         if turn.config_values:
-            for config_id, value in turn.config_values.items():
-                validate_config_value(advertised_configs, config_id, value)
-            for config_id, value in turn.config_values.items():
-                config_params: dict[str, Any] = {
-                    "sessionId": acp_session_id,
-                    "configId": config_id,
-                    "value": value,
-                }
-                option_type = next(
-                    item.get("type") for item in advertised_configs if item.get("id") == config_id
-                )
-                if option_type == "boolean":
-                    config_params["type"] = "boolean"
-                config_result = await _wait_handshake(
-                    self.request("session/set_config_option", config_params),
-                    phase="session/set_config_option",
-                    budget=min(turn.timeout, HANDSHAKE_TIMEOUT_SECONDS),
-                )
-                updated_configs = normalize_config_options(
-                    config_result.get("configOptions")
-                    if isinstance(config_result, Mapping)
-                    else None
-                )
-                if isinstance(config_result, Mapping) and "configOptions" in config_result:
-                    config_options_observed = True
-                if not updated_configs:
-                    raise AcpProtocolError("session/set_config_option 没有返回 configOptions")
-                advertised_configs = updated_configs
+            try:
+                for config_id, value in turn.config_values.items():
+                    validate_config_value(advertised_configs, config_id, value)
+                if not turn.config_reset:
+                    # 非重置的 set_config_option 就是 owner 明确覆盖：从此会话可能残留该覆盖
+                    status["config_override_applied"] = True
+                for config_id, value in turn.config_values.items():
+                    config_params: dict[str, Any] = {
+                        "sessionId": acp_session_id,
+                        "configId": config_id,
+                        "value": value,
+                    }
+                    option_type = next(
+                        item.get("type")
+                        for item in advertised_configs
+                        if item.get("id") == config_id
+                    )
+                    if option_type == "boolean":
+                        config_params["type"] = "boolean"
+                    config_result = await _wait_handshake(
+                        self.request("session/set_config_option", config_params),
+                        phase="session/set_config_option",
+                        budget=min(turn.timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                    )
+                    updated_configs = normalize_config_options(
+                        config_result.get("configOptions")
+                        if isinstance(config_result, Mapping)
+                        else None
+                    )
+                    if isinstance(config_result, Mapping) and "configOptions" in config_result:
+                        config_options_observed = True
+                    if not updated_configs:
+                        raise AcpProtocolError(
+                            "session/set_config_option 没有返回 configOptions"
+                        )
+                    advertised_configs = updated_configs
+                if turn.config_reset:
+                    # ACP 没有 unset：重置后必须核对 adapter 回包 currentValue 真是本地默认
+                    verify_config_applied(advertised_configs, turn.config_values)
+            except _AcpRpcError as exc:
+                if turn.config_reset:
+                    raise ModelResetFailed(redact_secrets(str(exc))) from exc
+                raise
+            except AcpProtocolError as exc:
+                if turn.config_reset:
+                    raise ModelResetFailed(str(exc)) from exc
+                raise
             logger.info(
-                "ACP 会话配置已设置：cli=%s session=%s keys=%s",
+                "ACP 会话配置已%s：cli=%s session=%s keys=%s",
+                "重置" if turn.config_reset else "设置",
                 turn.cli,
                 acp_session_id,
                 ",".join(sorted(turn.config_values)),
@@ -1113,7 +1144,9 @@ class _NativeConnection:
                 status["error_code"] = "crash"
             except AcpProtocolError as exc:
                 status["error"] = redact_secrets(str(exc))
-                status["error_code"] = classify_error(str(exc))
+                status["error_code"] = str(
+                    getattr(exc, "code", "") or classify_error(str(exc))
+                )
             except AcpResumeError as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = exc.code
@@ -1216,6 +1249,10 @@ class _NativeConnection:
                 prompt_started=bool(status["prompt_started"]),
                 config_options=advertised_configs,
                 config_options_observed=config_options_observed,
+                session_created=bool(status.get("session_created")),
+                active_session_id=str(status.get("session_id") or ""),
+                config_defaults=dict(status.get("config_defaults") or {}),
+                config_override_applied=bool(status.get("config_override_applied")),
                 permission_mode=active_permission_mode,
                 available_permission_modes=available_modes,
                 permission_mode_requested=requested_mode or "",
@@ -1365,6 +1402,7 @@ async def run_native_acp_streaming(
     allow_web: bool = False,
     soft_timeout: float | None = None,
     config_values: Mapping[str, str | bool] | None = None,
+    config_reset: bool = False,
     permission_mode: str | None = None,
     permission_mode_default: bool = False,
 ) -> RunResult:
@@ -1435,6 +1473,7 @@ async def run_native_acp_streaming(
         allow_web=allow_web,
         soft_timeout=soft_timeout,
         config_values=config_values,
+        config_reset=config_reset,
         permission_mode=permission_mode,
         permission_mode_default=permission_mode_default,
     )

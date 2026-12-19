@@ -28,6 +28,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.api import admin_agent_routes
 from app.agent.api import routes as agent_routes
 from app.agent.listener import daemon as listener_mod
+from app.agent.listener.acp.session_reuse import (
+    decode_record,
+    encode_model_state,
+    model_state_key,
+)
 from app.agent.listener.prompt import EventDelta, WakeContext
 from app.identity.api.deps import require_agent, require_user
 from app.identity.domain.models import (
@@ -50,7 +55,9 @@ _FAKE_DSH = r"""
 import json, os, sys, time
 
 mode = os.environ.get("ARENA_FAKE_DSH_MODE", "usage")
+reset_mode = os.environ.get("ARENA_FAKE_DSH_RESET_MODE", "")
 calls_path = os.environ.get("ARENA_FAKE_DSH_CALLS")
+state_path = os.environ.get("ARENA_FAKE_DSH_STATE")
 argv_path = os.environ.get("ARENA_FAKE_DSH_ARGV")
 if argv_path:
     with open(argv_path, "a", encoding="utf-8") as fh:
@@ -80,20 +87,36 @@ def nested_values(config):
 DEFAULT_MODEL = '["deepseek-official","deepseek-v4-flash"]'
 CUSTOM_MODEL = '["custom-gateway","my-custom-model"]'
 
-configs = [
-    {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": DEFAULT_MODEL,
-     "options": [
-         {"group": "deepseek-official", "name": "DeepSeek", "options": [
-             {"value": DEFAULT_MODEL, "name": "DeepSeek V4 Flash"},
-             {"value": '["deepseek-official","deepseek-v4-pro"]', "name": "DeepSeek V4 Pro"},
+def fresh_configs():
+    return [
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": DEFAULT_MODEL,
+         "options": [
+             {"group": "deepseek-official", "name": "DeepSeek", "options": [
+                 {"value": DEFAULT_MODEL, "name": "DeepSeek V4 Flash"},
+                 {"value": '["deepseek-official","deepseek-v4-pro"]', "name": "DeepSeek V4 Pro"},
+             ]},
+             {"group": "custom-gateway", "name": "Custom Gateway", "options": [
+                 {"value": CUSTOM_MODEL, "name": "My Custom Model", "description": "自定义模型"},
+             ]},
          ]},
-         {"group": "custom-gateway", "name": "Custom Gateway", "options": [
-             {"value": CUSTOM_MODEL, "name": "My Custom Model", "description": "自定义模型"},
-         ]},
-     ]},
-    {"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level", "type": "select", "currentValue": "",
-     "options": [{"value": "", "name": "Provider default"}, {"value": "high", "name": "High"}]},
-]
+        {"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level", "type": "select", "currentValue": "",
+         "options": [{"value": "", "name": "Provider default"}, {"value": "high", "name": "High"}]},
+    ]
+
+
+def save_state():
+    if state_path:
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump(configs, fh)
+
+
+configs = fresh_configs()
+if state_path:
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            configs = json.load(fh)
+    except OSError:
+        pass
 sid = ""
 
 
@@ -115,13 +138,28 @@ for raw in sys.stdin:
         }})
     elif method in ("session/new", "session/resume"):
         sid = msg["params"].get("sessionId") or f"sess-{os.getpid()}-{time.time_ns()}"
+        if method == "session/new":
+            # 新会话按本地配置开局（不继承旧会话被写入的覆盖）。
+            configs = fresh_configs()
+            save_state()
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": configs}})
     elif method == "session/set_config_option":
         p = msg["params"]
+        reset_value = p["configId"] == "model" and p["value"] == DEFAULT_MODEL
+        if reset_mode == "error" and reset_value:
+            log_call("model-reset-rejected", p["value"])
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32000, "message": "reset to local default rejected",
+            }})
+            continue
         for c in configs:
             if c["id"] == p["configId"]:
                 assert p["value"] in list(nested_values(c))
+                if reset_mode == "ignore" and reset_value:
+                    log_call("model-reset-ignored", p["value"])
+                    continue
                 c["currentValue"] = p["value"]
+                save_state()
                 if p["configId"] == "model":
                     log_call("model-selected", p["value"])
         send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": configs}})
@@ -891,3 +929,418 @@ async def test_listener_dsh_stale_override_fails_closed_then_clear_restores_foll
         assert calls.count("session/set_config_option") == 0
         prompt_models = [line for line in calls if line.startswith("prompt-model|")]
         assert prompt_models == ["prompt-model|" + default, "prompt-model|" + default]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_dsh_clear_override_resets_reused_session_to_local_default(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """覆盖→覆盖→清除：同一会话显式重置回新建时观测到的本地默认，观测/DB 一致。"""
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    calls_path = tmp_path / "fake-calls.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_CALLS", str(calls_path))
+    # 每次 turn 是独立 fake 进程：用状态文件让覆盖值跨轮保留，重置才真的发生变更。
+    monkeypatch.setenv("ARENA_FAKE_DSH_STATE", str(tmp_path / "fake-dsh-state.json"))
+    wrapper = _wrapper(tmp_path)
+    custom = '["custom-gateway","my-custom-model"]'
+    pro = '["deepseek-official","deepseek-v4-pro"]'
+    default = '["deepseek-official","deepseek-v4-flash"]'
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper), snapshot=True
+    ) as env:
+        async def call(method: str, path: str, identity: Any, **kwargs: Any):
+            app.dependency_overrides[require_agent] = lambda: identity
+            try:
+                return await api_client.request(method, path, **kwargs)
+            finally:
+                app.dependency_overrides[require_agent] = lambda: env.identity
+
+        first = await env.listener._run_session(env.item)
+        assert first is not None and first.outcome == "acted"
+        first_raw = await env.listener.client.cli_session("acp:dsh")
+        first_sid = decode_record(first_raw).session_id
+        assert first_sid
+
+        for value in (custom, pro):
+            resp = await call(
+                "PUT", "/api/v1/agent/model-selection", env.owner_identity,
+                json={"value": value},
+            )
+            assert resp.status_code == 200, resp.text
+            item = await env.publish_and_claim(f"override-{len(_calls(calls_path))}")
+            outcome = await env.listener._run_session(item)
+            assert outcome is not None and outcome.outcome == "acted"
+
+        cleared_resp = await call(
+            "DELETE", "/api/v1/agent/model-selection", env.owner_identity
+        )
+        assert cleared_resp.status_code == 200, cleared_resp.text
+        follow_item = await env.publish_and_claim("clear-follow-local")
+        follow = await env.listener._run_session(follow_item)
+        assert follow is not None and follow.outcome == "acted"
+
+        assert decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id == first_sid
+        calls = _calls(calls_path)
+        prompt_models = [line for line in calls if line.startswith("prompt-model|")]
+        assert prompt_models == [
+            "prompt-model|" + default,
+            "prompt-model|" + custom,
+            "prompt-model|" + pro,
+            "prompt-model|" + default,
+        ]
+        prompt_sessions = [line for line in calls if line.startswith("prompt-session|")]
+        assert len(prompt_sessions) == 4 and len(set(prompt_sessions)) == 1
+        # 第 2/3 轮写覆盖，第 4 轮显式重置回本地默认（同一会话）。
+        assert calls.count("session/set_config_option") == 3
+        assert calls.count("model-selected|" + default) == 1
+        assert calls.count("session/new") == 1
+        assert calls.count("session/resume") == 3
+
+        view = _fact((await api_client.get("/api/v1/agent/model-selection")).json())["fact"]
+        assert view["selected_value"] is None
+        assert view["mode"] == "follow_local"
+        assert view["observed_current"]["value"] == default
+
+        # 重置之后已回到干净状态：后续跟随本地不再反复发 set_config_option。
+        again_item = await env.publish_and_claim("follow-local-clean")
+        again = await env.listener._run_session(again_item)
+        assert again is not None and again.outcome == "acted"
+        calls = _calls(calls_path)
+        assert calls.count("session/set_config_option") == 3
+        assert calls.count("session/new") == 1
+        prompt_models = [line for line in calls if line.startswith("prompt-model|")]
+        assert prompt_models[-1] == "prompt-model|" + default
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_dsh_override_on_new_session_then_clear_resets_local_default(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """首轮就带覆盖开新会话：本地默认取自 set_config_option 之前，清除后仍能重置回来。"""
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    calls_path = tmp_path / "fake-calls.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_CALLS", str(calls_path))
+    monkeypatch.setenv("ARENA_FAKE_DSH_STATE", str(tmp_path / "fake-dsh-state.json"))
+    wrapper = _wrapper(tmp_path)
+    custom = '["custom-gateway","my-custom-model"]'
+    default = '["deepseek-official","deepseek-v4-flash"]'
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper), snapshot=True
+    ) as env:
+        async def call(method: str, path: str, identity: Any, **kwargs: Any):
+            app.dependency_overrides[require_agent] = lambda: identity
+            try:
+                return await api_client.request(method, path, **kwargs)
+            finally:
+                app.dependency_overrides[require_agent] = lambda: env.identity
+
+        # 先上报一次握手观测（无历史会话），使覆盖选择合法；会话在覆盖生效后才新建。
+        reported = await call(
+            "POST",
+            "/api/v1/agent/model-selection/observed",
+            env.identity,
+            json={
+                "config_options": [
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": default,
+                        "options": [
+                            {
+                                "group": "deepseek-official",
+                                "name": "DeepSeek",
+                                "options": [
+                                    {"value": default, "name": "DeepSeek V4 Flash"},
+                                    {
+                                        "value": '["deepseek-official","deepseek-v4-pro"]',
+                                        "name": "DeepSeek V4 Pro",
+                                    },
+                                ],
+                            },
+                            {
+                                "group": "custom-gateway",
+                                "name": "Custom Gateway",
+                                "options": [
+                                    {"value": custom, "name": "My Custom Model"},
+                                ],
+                            },
+                        ],
+                    }
+                ],
+                "observed": True,
+                "transport": "acp",
+                "cli": "dsh",
+                "at": datetime.now(UTC).timestamp(),
+            },
+        )
+        assert reported.status_code == 200, reported.text
+        selected = await call(
+            "PUT", "/api/v1/agent/model-selection", env.owner_identity,
+            json={"value": custom},
+        )
+        assert selected.status_code == 200, selected.text
+        first = await env.listener._run_session(env.item)
+        assert first is not None and first.outcome == "acted"
+        sid = decode_record(await env.listener.client.cli_session("acp:dsh")).session_id
+
+        cleared = await call("DELETE", "/api/v1/agent/model-selection", env.owner_identity)
+        assert cleared.status_code == 200, cleared.text
+        second_item = await env.publish_and_claim("clear-direct-override")
+        second = await env.listener._run_session(second_item)
+        assert second is not None and second.outcome == "acted"
+
+        assert decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id == sid
+        calls = _calls(calls_path)
+        prompt_models = [line for line in calls if line.startswith("prompt-model|")]
+        assert prompt_models == [
+            "prompt-model|" + custom,
+            "prompt-model|" + default,
+        ]
+        assert calls.count("session/new") == 1
+        assert calls.count("session/resume") == 1
+        assert calls.count("session/set_config_option") == 2
+        assert calls.count("model-selected|" + default) == 1
+
+        view = _fact((await api_client.get("/api/v1/agent/model-selection")).json())["fact"]
+        assert view["selected_value"] is None
+        assert view["observed_current"]["value"] == default
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("reset_mode", ["ignore", "error"])
+async def test_listener_dsh_clear_override_reset_failure_opens_new_session(
+    api_client, monkeypatch, tmp_path, reset_mode: str
+) -> None:
+    """重置 RPC 被拒或返回未生效：不复用旧会话，显式新开会话让本地默认生效。"""
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    monkeypatch.setenv("ARENA_FAKE_DSH_RESET_MODE", reset_mode)
+    calls_path = tmp_path / f"fake-calls-{reset_mode}.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_CALLS", str(calls_path))
+    monkeypatch.setenv("ARENA_FAKE_DSH_STATE", str(tmp_path / "fake-dsh-state.json"))
+    wrapper = _wrapper(tmp_path)
+    custom = '["custom-gateway","my-custom-model"]'
+    default = '["deepseek-official","deepseek-v4-flash"]'
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper), snapshot=True
+    ) as env:
+        async def call(method: str, path: str, identity: Any, **kwargs: Any):
+            app.dependency_overrides[require_agent] = lambda: identity
+            try:
+                return await api_client.request(method, path, **kwargs)
+            finally:
+                app.dependency_overrides[require_agent] = lambda: env.identity
+
+        first = await env.listener._run_session(env.item)
+        assert first is not None and first.outcome == "acted"
+        first_sid = decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id
+
+        selected = await call(
+            "PUT", "/api/v1/agent/model-selection", env.owner_identity,
+            json={"value": custom},
+        )
+        assert selected.status_code == 200, selected.text
+        item2 = await env.publish_and_claim("override")
+        second = await env.listener._run_session(item2)
+        assert second is not None and second.outcome == "acted"
+
+        cleared = await call("DELETE", "/api/v1/agent/model-selection", env.owner_identity)
+        assert cleared.status_code == 200, cleared.text
+        item3 = await env.publish_and_claim("clear-after-reset-failure")
+        third = await env.listener._run_session(item3)
+        assert third is not None and third.outcome == "acted"
+
+        new_sid = decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id
+        assert new_sid and new_sid != first_sid
+        calls = _calls(calls_path)
+        assert calls.count("session/new") == 2
+        prompt_models = [line for line in calls if line.startswith("prompt-model|")]
+        assert prompt_models == [
+            "prompt-model|" + default,
+            "prompt-model|" + custom,
+            "prompt-model|" + default,
+        ]
+        prompt_sessions = [line for line in calls if line.startswith("prompt-session|")]
+        assert len(prompt_sessions) == 3
+        assert prompt_sessions[0] == prompt_sessions[1]
+        assert prompt_sessions[2] != first_sid
+        expected_log = (
+            "model-reset-ignored|" if reset_mode == "ignore" else "model-reset-rejected|"
+        )
+        assert calls.count(expected_log + default) == 1
+
+        view = _fact((await api_client.get("/api/v1/agent/model-selection")).json())["fact"]
+        assert view["selected_value"] is None
+        assert view["observed_current"]["value"] == default
+
+        # 新会话已是干净状态：下一轮复用新会话，不再触发重置或再次换会话。
+        item4 = await env.publish_and_claim("after-new-session")
+        fourth = await env.listener._run_session(item4)
+        assert fourth is not None and fourth.outcome == "acted"
+        calls = _calls(calls_path)
+        assert calls.count("session/new") == 2
+        assert calls.count(expected_log + default) == 1
+        assert decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id == new_sid
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_dsh_follow_local_legacy_polluted_session_opens_new_session(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """无模型旁路状态（旧缺陷遗留/状态丢失）或只有覆盖标记没有本地默认：安全换新会话。"""
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    calls_path = tmp_path / "fake-calls.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_CALLS", str(calls_path))
+    wrapper = _wrapper(tmp_path)
+    custom = '["custom-gateway","my-custom-model"]'
+    default = '["deepseek-official","deepseek-v4-flash"]'
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper), snapshot=True
+    ) as env:
+        async def call(method: str, path: str, identity: Any, **kwargs: Any):
+            app.dependency_overrides[require_agent] = lambda: identity
+            try:
+                return await api_client.request(method, path, **kwargs)
+            finally:
+                app.dependency_overrides[require_agent] = lambda: env.identity
+
+        first = await env.listener._run_session(env.item)
+        assert first is not None and first.outcome == "acted"
+        selected = await call(
+            "PUT", "/api/v1/agent/model-selection", env.owner_identity,
+            json={"value": custom},
+        )
+        assert selected.status_code == 200, selected.text
+        item2 = await env.publish_and_claim("override")
+        second = await env.listener._run_session(item2)
+        assert second is not None and second.outcome == "acted"
+        polluted_sid = decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id
+
+        # 模拟旧版本只写了会话映射、没有 `am:` 旁路状态。
+        await env.listener.client.set_cli_session(model_state_key("dsh"), "")
+        cleared = await call("DELETE", "/api/v1/agent/model-selection", env.owner_identity)
+        assert cleared.status_code == 200, cleared.text
+        item3 = await env.publish_and_claim("legacy-polluted")
+        third = await env.listener._run_session(item3)
+        assert third is not None and third.outcome == "acted"
+        sid_after_legacy = decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id
+        assert sid_after_legacy and sid_after_legacy != polluted_sid
+
+        # 再制造「覆盖已应用、但本地默认未记录」：必须同样换新会话，不能沿用覆盖。
+        selected2 = await call(
+            "PUT", "/api/v1/agent/model-selection", env.owner_identity,
+            json={"value": custom},
+        )
+        assert selected2.status_code == 200, selected2.text
+        item4 = await env.publish_and_claim("override-no-default")
+        fourth = await env.listener._run_session(item4)
+        assert fourth is not None and fourth.outcome == "acted"
+        sid_polluted2 = decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id
+        state_without_default = encode_model_state(sid_polluted2, override_applied=True)
+        assert state_without_default
+        await env.listener.client.set_cli_session(
+            model_state_key("dsh"), state_without_default
+        )
+        cleared2 = await call("DELETE", "/api/v1/agent/model-selection", env.owner_identity)
+        assert cleared2.status_code == 200, cleared2.text
+        item5 = await env.publish_and_claim("no-default-polluted")
+        fifth = await env.listener._run_session(item5)
+        assert fifth is not None and fifth.outcome == "acted"
+        sid_after_no_default = decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id
+        assert sid_after_no_default and sid_after_no_default != sid_polluted2
+
+        calls = _calls(calls_path)
+        prompt_models = [line for line in calls if line.startswith("prompt-model|")]
+        assert prompt_models == [
+            "prompt-model|" + default,
+            "prompt-model|" + custom,
+            "prompt-model|" + default,
+            "prompt-model|" + custom,
+            "prompt-model|" + default,
+        ]
+        assert calls.count("session/new") == 3
+        view = _fact((await api_client.get("/api/v1/agent/model-selection")).json())["fact"]
+        assert view["selected_value"] is None
+        assert view["observed_current"]["value"] == default
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_dsh_clear_override_after_listener_restart_resets_from_persisted_state(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """本地默认只靠服务端 `am:` 旁路状态跨 Listener 进程重启保留，清理覆盖仍能重置旧会话。"""
+    from app.agent.listener.acp.native_runtime import close_native_acp_runtimes
+
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    calls_path = tmp_path / "fake-calls.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_CALLS", str(calls_path))
+    monkeypatch.setenv("ARENA_FAKE_DSH_STATE", str(tmp_path / "fake-dsh-state.json"))
+    wrapper = _wrapper(tmp_path)
+    custom = '["custom-gateway","my-custom-model"]'
+    default = '["deepseek-official","deepseek-v4-flash"]'
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper), snapshot=True
+    ) as env:
+        async def call(method: str, path: str, identity: Any, **kwargs: Any):
+            app.dependency_overrides[require_agent] = lambda: identity
+            try:
+                return await api_client.request(method, path, **kwargs)
+            finally:
+                app.dependency_overrides[require_agent] = lambda: env.identity
+
+        first = await env.listener._run_session(env.item)
+        assert first is not None and first.outcome == "acted"
+        first_sid = decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id
+        selected = await call(
+            "PUT", "/api/v1/agent/model-selection", env.owner_identity,
+            json={"value": custom},
+        )
+        assert selected.status_code == 200, selected.text
+        item2 = await env.publish_and_claim("override")
+        second = await env.listener._run_session(item2)
+        assert second is not None and second.outcome == "acted"
+
+        # 进程重启：关闭常驻 ACP runtime；旧会话的覆盖值由 fake 持久状态保留。
+        await close_native_acp_runtimes()
+        cleared = await call("DELETE", "/api/v1/agent/model-selection", env.owner_identity)
+        assert cleared.status_code == 200, cleared.text
+        item3 = await env.publish_and_claim("restart-follow-local")
+        third = await env.listener._run_session(item3)
+        assert third is not None and third.outcome == "acted"
+
+        assert decode_record(
+            await env.listener.client.cli_session("acp:dsh")
+        ).session_id == first_sid
+        calls = _calls(calls_path)
+        prompt_models = [line for line in calls if line.startswith("prompt-model|")]
+        assert prompt_models == [
+            "prompt-model|" + default,
+            "prompt-model|" + custom,
+            "prompt-model|" + default,
+        ]
+        assert calls.count("session/new") == 1
+        assert calls.count("session/set_config_option") == 2
+        view = _fact((await api_client.get("/api/v1/agent/model-selection")).json())["fact"]
+        assert view["selected_value"] is None
+        assert view["observed_current"]["value"] == default

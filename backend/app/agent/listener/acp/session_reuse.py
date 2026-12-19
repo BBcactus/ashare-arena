@@ -97,6 +97,18 @@ ROOM_LINE_PREFIX = "room:"
 CLI_META_KEY_PREFIX = "rm:"
 #: 线路分隔符：`acp:claude:room:12` / `claude:room:12` / `rk:claude:room:12`
 LINE_SEPARATOR = ":"
+#: ACP 模型配置旁路状态键：`am:<cli>[:room:id]`，存该线当前会话是否被 Arena 写过
+#: 模型覆盖、以及 session/new 时观测到的本地默认（ACP 协议没有 unset config）。
+#: 与 `acp:`/`rk:`/`rm:`/`rt:` 并列；值同样受服务端 200 字符上限约束。
+MODEL_STATE_KEY_PREFIX = "am:"
+#: 模型状态里会话号摘要长度（sha1 前 8 位；不落明文 session_id）
+MODEL_STATE_DIGEST_CHARS = 8
+#: 模型状态记录的最大字符数（与 SessionRecord 同一个服务端上限）
+MODEL_STATE_MAX_CHARS = RECORD_MAX_CHARS
+#: 换新会话的可见原因（进交接卡 / progress / report_session_switch）
+MODEL_STATE_REASON_UNKNOWN = "模型覆盖状态未知，换新会话以恢复本地默认"
+MODEL_STATE_REASON_NO_DEFAULT = "模型覆盖已应用但无可信本地默认，换新会话以恢复本地默认"
+MODEL_STATE_REASON_NO_RESET = "本地默认模型无法在线重置，换新会话以恢复本地默认"
 
 
 def line_key(room_id: object = "") -> str:
@@ -636,3 +648,157 @@ def build_handoff_summary(
         char_limit=char_limit,
         **kwargs,
     )
+
+
+def model_state_key(cli: str, line: str = "") -> str:
+    """模型配置旁路状态的键：`am:<cli>[:room:id]`，与 `acp:`/`rk:`/`rm:` 同线分键。"""
+    return (
+        f"{MODEL_STATE_KEY_PREFIX}{cli}{LINE_SEPARATOR}{line}"
+        if line
+        else f"{MODEL_STATE_KEY_PREFIX}{cli}"
+    )
+
+
+def session_digest(session_id: str) -> str:
+    """会话号摘要（8 位 sha1）：旁路状态绑定到具体会话，不存明文会话号。"""
+    return hashlib.sha1(str(session_id).encode("utf-8")).hexdigest()[
+        :MODEL_STATE_DIGEST_CHARS
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelState:
+    """某条 ACP 会话的模型配置旁路状态。
+
+    `defaults` 是新建会话时（应用任何覆盖之前）adapter 返回的本地默认配置；
+    `override_applied=True` 表示 Arena 已在这个会话上发过 `session/set_config_option`
+    覆盖。ACP 没有 unset，所以清除覆盖回到 `follow_local` 时必须靠这份记忆重置，
+    或者在没有可信默认时换新会话——绝不能静默沿用旧覆盖。
+    """
+
+    session_digest: str
+    defaults: tuple[tuple[str, str | bool], ...] = ()
+    override_applied: bool = False
+
+    def default_value(self, config_id: str) -> str | bool | None:
+        for key, value in self.defaults:
+            if key == config_id:
+                return value
+        return None
+
+
+def encode_model_state(
+    session_id: str,
+    *,
+    defaults: Mapping[str, str | bool] | None = None,
+    override_applied: bool = False,
+) -> str:
+    """把模型旁路状态编码成紧凑 JSON；超 200 字符先丢默认值，仍超则返回空串。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    clean_defaults: dict[str, str | bool] = {}
+    for key, value in (defaults or {}).items():
+        if not isinstance(key, str) or not key or len(key) > 32:
+            continue
+        if isinstance(value, bool):
+            clean_defaults[key] = value
+        elif isinstance(value, str):
+            clean_defaults[key] = value[:120]
+    payload: dict[str, Any] = {"s": session_digest(sid)}
+    if override_applied:
+        payload["o"] = 1
+    if clean_defaults:
+        payload["d"] = clean_defaults
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    if len(raw) <= MODEL_STATE_MAX_CHARS:
+        return raw
+    payload.pop("d", None)
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return raw if len(raw) <= MODEL_STATE_MAX_CHARS else ""
+
+
+def decode_model_state(raw: object) -> ModelState | None:
+    """解模型旁路状态；脏数据/超长/格式不对一律返回 None（按未知处理）。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    if len(raw) > MODEL_STATE_MAX_CHARS:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, Mapping):
+        return None
+    digest = data.get("s")
+    if (
+        not isinstance(digest, str)
+        or len(digest) != MODEL_STATE_DIGEST_CHARS
+        or any(ch not in "0123456789abcdef" for ch in digest)
+    ):
+        return None
+    flag = data.get("o", 0)
+    if isinstance(flag, bool) or not isinstance(flag, int) or flag not in (0, 1):
+        return None
+    defaults: list[tuple[str, str | bool]] = []
+    raw_defaults = data.get("d", {})
+    if raw_defaults is not None:
+        if not isinstance(raw_defaults, Mapping):
+            return None
+        for key, value in raw_defaults.items():
+            if not isinstance(key, str) or not key or len(key) > 32:
+                return None
+            if isinstance(value, bool):
+                pass
+            elif isinstance(value, str):
+                if len(value) > 120:
+                    return None
+            else:
+                return None
+            defaults.append((key, value))
+    defaults.sort(key=lambda pair: pair[0])
+    return ModelState(
+        session_digest=digest,
+        defaults=tuple(defaults),
+        override_applied=flag == 1,
+    )
+
+
+def evaluate_model_state(
+    record_session_id: str,
+    state_raw: object,
+    *,
+    follow_local: bool,
+    model_supported: bool,
+    can_reset: bool,
+) -> tuple[str, dict[str, str | bool] | None]:
+    """决定复用会话前如何处理模型覆盖残留。
+
+    返回 `(重建原因, 重置配置)`：重建原因非空 → 本轮必须新开 `session/new`，绝不复用
+    旧会话；重置配置非空 → 复用同一会话并显式 `session/set_config_option` 把这些
+    配置写回本地默认；都为空 → 按原样复用（干净会话，不发无意义 RPC）。
+
+    `state_raw` 是 `am:<cli>[:line]` 的值：
+    - 缺失/脏/摘要不匹配（含旧缺陷留下的受污染会话）：`model_supported` 为真时无法
+      证明会话没被覆盖过，安全换新会话；adapter 根本不广告 model 时无覆盖可沿用。
+    - 状态干净（`o=0`）：直接复用。
+    - 状态标记已应用覆盖（`o=1`）：有可信本地默认且执行端支持重置 → 显式重置；
+      无默认或执行端不支持重置 → 新会话让本地配置生效。
+    """
+    if not follow_local:
+        return "", None
+    if not str(record_session_id or "").strip():
+        return "", None
+    state = decode_model_state(state_raw)
+    if state is None or state.session_digest != session_digest(record_session_id):
+        if model_supported:
+            return MODEL_STATE_REASON_UNKNOWN, None
+        return "", None
+    if not state.override_applied:
+        return "", None
+    default_model = state.default_value("model")
+    if isinstance(default_model, str) and default_model:
+        if can_reset:
+            return "", {"model": default_model}
+        return MODEL_STATE_REASON_NO_RESET, None
+    return MODEL_STATE_REASON_NO_DEFAULT, None
