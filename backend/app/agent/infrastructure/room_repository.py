@@ -17,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.domain.chat_queue import ChatQueueScope
 from app.agent.domain.models import (
     DIGEST_WINDOW_SECONDS,
     REPLY_MODE_MENTION,
@@ -27,10 +28,12 @@ from app.agent.domain.models import (
     RoomMessage,
     RoomSender,
 )
+from app.agent.infrastructure.models import ChatQueueItemRow
 from app.agent.infrastructure.models import ChatRoom as RoomRow
 from app.agent.infrastructure.models import ChatRoomAttachment as AttachmentRow
 from app.agent.infrastructure.models import ChatRoomMember as MemberRow
 from app.agent.infrastructure.models import ChatRoomMessage as MessageRow
+from app.agent.infrastructure.queue_history import visible_history_message
 from app.shared.infra.advisory import lock_attachment_keys
 
 
@@ -293,7 +296,18 @@ class SqlRoomRepository:
         before_id: int | None = None,
         limit: int = 50,
     ) -> list[RoomMessage]:
-        stmt = select(MessageRow).where(MessageRow.room_id == room_id)
+        # 未投递/软取消的队列源消息只在队列面板展示，不进对话历史（item 549）。
+        stmt = (
+            select(MessageRow)
+            .where(MessageRow.room_id == room_id)
+            .where(
+                visible_history_message(
+                    MessageRow.id,
+                    ChatQueueItemRow.room_message_id,
+                    scope=ChatQueueScope.ROOM,
+                )
+            )
+        )
         if after_id is not None:
             stmt = stmt.where(MessageRow.id > after_id)
             rows = (

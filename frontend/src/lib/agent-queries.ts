@@ -49,6 +49,7 @@ import {
   oldestMessageId,
 } from "@/lib/chat-history";
 import { streamTurnEvents } from "@/lib/turn-stream";
+import { shouldAbortTurnStreamOnCleanup } from "@/lib/turn-stream-lifecycle";
 
 export type { TurnStreamState } from "@/lib/turn-events";
 
@@ -504,6 +505,14 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
  *
  * 状态怎么变全在 `applyTurnEvent`（纯函数，`turn-events.test.ts` 覆盖）；
  * 这里只负责「换 batch 重订 / 卸载中断 / 终态刷新消息列表」。
+ *
+ * **不要把 `activeBatchId` 变 `null` 当成「可以中断 SSE」**：DSH 轮内会先调
+ * MCP `wake_done` 收尾 run，`/chat/active-turn` 轮询会比 SSE 的 `text/done`
+ * 早一步回 `null`（item 548）。旧实现只要 effect 依赖变了就先 cleanup
+ * `controller.abort()`，新 effect 又因 `batchId === null` 直接 return——既没开新流
+ * 也把正在收尾的旧流砍了，状态永久停在 `streaming`（思考一直显示「思考中…」）。
+ * 现在只有「换到新的非空 batch / 换 agent / 卸载」才 abort；`batchId → null`
+ * 保留在途流，让 `done/error/end` 自己收尾（状态更新按 batchId 认领，避免串轮）。
  */
 export function useTurnStream(
   batchId: string | null,
@@ -514,11 +523,27 @@ export function useTurnStream(
   // 换 agent 必须清屏：下面「batch 变空时保留终态」会把上一轮正文留在状态里，
   // 不清就会画到另一个 agent 的会话上。
   const streamAgentRef = useRef<AgentId | null>(agentId);
+  const controllerRef = useRef<AbortController | null>(null);
+  const latestBatchRef = useRef<string | null>(batchId);
+  const latestAgentRef = useRef<AgentId | null>(agentId);
+  latestBatchRef.current = batchId;
+  latestAgentRef.current = agentId;
   useEffect(() => {
     if (streamAgentRef.current === agentId) return;
     streamAgentRef.current = agentId;
+    controllerRef.current?.abort();
+    controllerRef.current = null;
     setState(IDLE_TURN);
   }, [agentId]);
+
+  // 真正卸载（含切会话/切页）才无条件断开：batchId=null 后旧流仍在收尾时也要能停掉
+  useEffect(
+    () => () => {
+      controllerRef.current?.abort();
+      controllerRef.current = null;
+    },
+    []
+  );
 
   useEffect(() => {
     if (!batchId) {
@@ -527,14 +552,21 @@ export function useTurnStream(
       // 交接口径见 `lib/chat-stream-handover.ts`。
       return;
     }
+    // 上一轮流是在 batchId=null 期间保留的（cleanup 没有 abort）：新轮开始前
+    // 补一次中断，保证同一时刻只有一条订阅。
+    controllerRef.current?.abort();
     const controller = new AbortController();
+    controllerRef.current = controller;
     setState(createTurnState(batchId, Date.now()));
 
+    const ownsState = (prev: TurnStreamState) => prev.batchId === batchId;
     void streamTurnEvents(batchId, {
       signal: controller.signal,
       agentId,
       onEvent: (event) => {
-        setState((prev) => applyTurnEvent(prev, event, Date.now()));
+        setState((prev) =>
+          ownsState(prev) ? applyTurnEvent(prev, event, Date.now()) : prev
+        );
         if (event.kind === "done" || event.kind === "error") {
           void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
           // 终态到了就把「正在跑」也刷新掉：规则唤醒结束后立刻退订，不等下一次轮询
@@ -544,13 +576,24 @@ export function useTurnStream(
     }).catch((error: unknown) => {
       if (controller.signal.aborted) return;
       setState((prev) =>
-        prev.status === "done"
+        !ownsState(prev) || prev.status === "done"
           ? prev
           : { ...prev, status: "error", error: (error as Error).message }
       );
     });
 
-    return () => controller.abort();
+    return () => {
+      // cleanup 先于新 effect 执行：此时 latest* 已是本次渲染后的新值。
+      // batch 变 null（DSH wake_done 早收尾）不是换轮，保留在途流等它自己 done；
+      // 换到另一个非空 batch、换 agent、或组件卸载才中断。
+      const shouldAbort = shouldAbortTurnStreamOnCleanup(
+        { batchId, agentId },
+        { batchId: latestBatchRef.current, agentId: latestAgentRef.current }
+      );
+      if (!shouldAbort) return;
+      if (controllerRef.current === controller) controllerRef.current = null;
+      controller.abort();
+    };
   }, [agentId, batchId, qc]);
 
   return state;
