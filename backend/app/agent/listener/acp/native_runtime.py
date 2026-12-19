@@ -3,8 +3,10 @@
 `transport.run_acp_streaming` 是「一轮一进程」的兼容实现（无状态、每轮重启）；
 本模块仅由显式 `native` 传输路径使用：同一 Agent/环境键在进程内保留 adapter 子进程、
 初始化一次并跨轮续用同一 session；取消/超时仍按协议先 `session/cancel` 再收尾，
-崩溃或空闲回收时清理整棵进程树。认证 fail-closed：adapter `initialize` 返回非空
-`authMethods` 时直接拒绝本轮，不读取 CLI 凭证、不运行登录流程、不 fallback 到 CLI。
+崩溃或空闲回收时清理整棵进程树。认证 fail-closed：`initialize.authMethods` 只是 adapter
+广告支持的登录方式，不作为未登录判据；adapter 在后续请求里以 `authRequired` 错误
+（`Authentication required`）明确拒绝时本轮归 `auth` 失败，不读取 CLI 凭证、不运行登录
+流程、不 fallback 到 CLI。
 
 权限档位默认 full 仅在 adapter 明确广告对应 mode id 时通过 `session/set_mode` 应用并
 核对；无 mode 的 adapter（如 DSH）保持 partial，仅在 `session/request_permission`
@@ -56,6 +58,7 @@ from app.agent.listener.acp.transport import (
     _wait_handshake,
     classify_error,
     fallback_permission_mode,
+    is_auth_required_error,
     local_tools_policy,
     map_stop_reason,
     normalize_config_options,
@@ -487,12 +490,10 @@ class _NativeConnection:
         protocol_version = init.get("protocolVersion")
         if protocol_version not in (None, ACP_PROTOCOL_VERSION):
             logger.warning("ACP adapter 协商到协议版本 %s（本端只实现 v1）", protocol_version)
-        auth_methods = init.get("authMethods")
-        if isinstance(auth_methods, (list, tuple)) and auth_methods:
-            raise AcpProtocolError(
-                "ACP adapter 要求认证（authMethods 非空）；native 路径不读取 CLI 凭据，"
-                "请用产品受控配置完成认证"
-            )
+        # `authMethods` 只是 adapter 广告支持的登录方式，不代表当前未登录（codex-acp
+        # 无论是否已登录都会返回非空）。真正认证要求由后续 RPC 的 `authRequired`
+        # 错误（`Authentication required`，不单凭 code -32000）表达，按 `auth` 明确失败，
+        # 不读 CLI 凭据、不降级 CLI。
         capabilities = init.get("agentCapabilities")
         self.capabilities = capabilities if isinstance(capabilities, Mapping) else {}
         self.init_result = init
@@ -586,12 +587,21 @@ class _NativeConnection:
                         TypeError,
                         ValueError,
                     ) as exc:
-                        raise AcpResumeError(
-                            "reuse_failed",
-                            "上一轮 ACP 会话校验失败（session/list）："
-                            f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
-                            "本轮未启动新会话，请显式开始新会话后再发消息",
-                        ) from exc
+                        if is_auth_required_error(exc):
+                            code = "auth"
+                            detail = (
+                                "上一轮 ACP 会话校验需要认证（session/list）："
+                                f"{redact_secrets(str(exc))}；本轮未启动新会话，"
+                                "请完成产品受控认证后再发消息"
+                            )
+                        else:
+                            code = "reuse_failed"
+                            detail = (
+                                "上一轮 ACP 会话校验失败（session/list）："
+                                f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
+                                "本轮未启动新会话，请显式开始新会话后再发消息"
+                            )
+                        raise AcpResumeError(code, detail) from exc
                     if matched or not next_cursor or next_cursor in seen_cursors:
                         break
                     seen_cursors.add(cursor)
@@ -647,12 +657,20 @@ class _NativeConnection:
                     resume_method,
                     redact_secrets(str(exc)) or exc.__class__.__name__,
                 )
-                raise AcpResumeError(
-                    "reuse_failed",
-                    f"上一轮 ACP 会话 {resume_id} 恢复失败（{resume_method}）："
-                    f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
-                    "本轮未启动新会话，请显式开始新会话后再发消息",
-                ) from exc
+                code = "auth" if is_auth_required_error(exc) else "reuse_failed"
+                if code == "auth":
+                    detail = (
+                        f"上一轮 ACP 会话 {resume_id} 恢复需要认证（{resume_method}）："
+                        f"{redact_secrets(str(exc))}；本轮未启动新会话，"
+                        "请完成产品受控认证后再发消息"
+                    )
+                else:
+                    detail = (
+                        f"上一轮 ACP 会话 {resume_id} 恢复失败（{resume_method}）："
+                        f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
+                        "本轮未启动新会话，请显式开始新会话后再发消息"
+                    )
+                raise AcpResumeError(code, detail) from exc
         if not acp_session_id:
             new_params: dict[str, Any] = {
                 "cwd": str(turn.cwd),
@@ -682,7 +700,8 @@ class _NativeConnection:
                 OSError,
                 ValueError,
             ) as exc:
-                if "systemPrompt" not in new_params:
+                if "systemPrompt" not in new_params or is_auth_required_error(exc):
+                    # 认证要求与 systemPrompt 无关：不换参数重试，直接按 auth 失败收场。
                     raise
                 logger.warning(
                     "session/new 拒收 systemPrompt（%s），本轮改 inline",

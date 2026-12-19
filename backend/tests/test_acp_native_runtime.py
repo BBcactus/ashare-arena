@@ -3,7 +3,7 @@
 覆盖：每 Agent 常驻进程跨轮复用、同会话不重开/恢复、流式与工具回合、
 权限档位真实能力（默认 full 需广告并 set_mode、缺 full 降级 partial、DSH 无模式
 partial 且逐请求选最宽显式 allow）、取消、context usage_update 透传、
-认证缺失 fail-closed、退出清理。不触真实 CLI、真实服务或真实数据库。
+认证要求（`authRequired` `Authentication required`）fail-closed、广告 `authMethods` 不阻断、退出清理。不触真实 CLI、真实服务或真实数据库。
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ configs = [
 ]
 if MODE == "claude_full":
     modes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]
-elif MODE == "codex_partial":
+elif MODE in ("codex_partial", "auth"):
     modes = ["read-only", "workspace-write", "agent"]
 else:
     modes = []
@@ -100,7 +100,9 @@ for raw in sys.stdin:
             "mcpCapabilities": {"http": True},
             "sessionCapabilities": {"resume": {}},
         }
-        if MODE != "auth":
+        if MODE in ("auth_required", "auth_prompt", "auth_required_resume"):
+            caps["sessionCapabilities"]["systemPrompt"] = {}
+        if MODE not in ("auth", "auth_required", "auth_prompt", "auth_required_resume"):
             auth = []
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": 1,
@@ -109,6 +111,10 @@ for raw in sys.stdin:
             "agentInfo": {"name": "fake-native", "version": "0.1"},
         }})
     elif method == "session/new":
+        if MODE == "auth_required":
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32000, "message": "Authentication required"}})
+            continue
         state["sid"] = "sess-native-" + MODE
         result = {"sessionId": state["sid"], "configOptions": configs}
         if modes:
@@ -118,6 +124,10 @@ for raw in sys.stdin:
             }
         send({"jsonrpc": "2.0", "id": mid, "result": result})
     elif method in ("session/resume", "session/load"):
+        if MODE == "auth_required_resume":
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32000, "message": "Authentication required"}})
+            continue
         state["sid"] = params.get("sessionId") or "sess-resumed"
         result = {"sessionId": state["sid"], "configOptions": configs}
         if modes:
@@ -149,6 +159,10 @@ for raw in sys.stdin:
                     c["currentValue"] = value
             send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": configs}})
     elif method == "session/prompt":
+        if MODE == "auth_prompt":
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32000, "message": "Authentication required"}})
+            continue
         text = ""
         for block in params.get("prompt") or []:
             text += str(block.get("text") or "")
@@ -393,25 +407,87 @@ async def test_native_runtime_explicit_unadvertised_mode_fails_closed(
     assert result.permission_mode_status == ""
 
 
-async def test_native_runtime_auth_required_fails_closed_without_cli_fallback(
+async def test_native_runtime_advertised_auth_methods_do_not_block_turn(
     tmp_path: Path,
 ) -> None:
-    command = _write_adapter(tmp_path, "auth", cli="claude")
+    """`initialize.authMethods` 非空只是能力广告，不阻断本轮（item 547）。"""
+    command = _write_adapter(tmp_path, "auth", cli="codex")
     result = await run_native_acp_streaming(
-        cli="claude",
+        cli="codex",
         command=command,
         prompt="hi",
         cwd=tmp_path,
+        timeout=20,
+    )
+    assert result.ok, result.stderr
+    assert result.prompt_started is True
+    methods = [e["method"] for e in _events(_log_path(command)) if e["event"] == "method"]
+    assert methods[:2] == ["initialize", "session/new"]
+    assert "session/prompt" in methods
+
+
+async def test_native_runtime_auth_required_fails_closed_without_cli_fallback(
+    tmp_path: Path,
+) -> None:
+    """adapter 以 `authRequired`（`Authentication required`）拒绝时 fail-closed：不走 CLI、不为 systemPrompt 重试。"""
+    command = _write_adapter(tmp_path, "auth_required", cli="codex")
+    result = await run_native_acp_streaming(
+        cli="codex",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        system_prompt="system",
+        system_mode="auto",
         timeout=10,
     )
     assert not result.ok
     assert result.error_code == "auth"
     assert result.prompt_started is False
     assert result.session_id == ""
-    assert "不读取 CLI 凭据" in result.stderr
+    assert "Authentication required" in result.stderr
     evs = _events(_log_path(command))
     methods = [e["method"] for e in evs if e["event"] == "method"]
-    assert methods == ["initialize"]
+    # 不为 systemPrompt 换参数再发一次 session/new
+    assert methods == ["initialize", "session/new"]
+
+
+async def test_native_runtime_auth_required_on_prompt_classified_as_auth(
+    tmp_path: Path,
+) -> None:
+    command = _write_adapter(tmp_path, "auth_prompt", cli="codex")
+    result = await run_native_acp_streaming(
+        cli="codex",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=20,
+    )
+    assert not result.ok
+    assert result.error_code == "auth"
+    assert result.prompt_started is True
+    assert "Authentication required" in result.stderr
+
+
+async def test_native_runtime_resume_auth_required_classified_as_auth(
+    tmp_path: Path,
+) -> None:
+    command = _write_adapter(tmp_path, "auth_required_resume", cli="codex")
+    result = await run_native_acp_streaming(
+        cli="codex",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        resume_session_id="previous-session",
+        resume_prompt="again",
+        timeout=10,
+    )
+    assert not result.ok
+    assert result.error_code == "auth"
+    assert result.session_reused is False
+    assert "需要认证" in result.stderr
+    methods = [e["method"] for e in _events(_log_path(command)) if e["event"] == "method"]
+    assert methods == ["initialize", "session/resume"]
+
 
 
 async def test_native_runtime_cancel_streams_and_connection_stays_reusable(
