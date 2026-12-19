@@ -12,6 +12,7 @@ from sqlalchemy import Select, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.domain.chat_queue import ChatQueueScope
 from app.agent.domain.commitment import (
     Cadence,
     Commitment,
@@ -89,6 +90,7 @@ from app.agent.infrastructure.models import (
 from app.agent.infrastructure.models import (
     WatchItem as WatchRow,
 )
+from app.agent.infrastructure.queue_history import visible_history_message
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.domain.models import RunState
@@ -1317,8 +1319,23 @@ class SqlAgentRepository:
         before_id: int | None = None,
         limit: int = 50,
     ) -> list[ChatMessage]:
-        """取一页对话（按 id 升序返回）；`after_id` 增量、`before_id` 向上翻历史。"""
-        stmt = select(ChatRow).where(ChatRow.agent_id == agent_id).order_by(ChatRow.id.desc())
+        """取一页对话（按 id 升序返回）；`after_id` 增量、`before_id` 向上翻历史。
+
+        尚未投递/已软取消的队列源消息不返回（见 `queue_history.visible_history_message`），
+        队列面板是它们唯一的展示位置；落库行本身不删。
+        """
+        stmt = (
+            select(ChatRow)
+            .where(ChatRow.agent_id == agent_id)
+            .where(
+                visible_history_message(
+                    ChatRow.id,
+                    ChatQueueItemRow.chat_message_id,
+                    scope=ChatQueueScope.DM,
+                )
+            )
+            .order_by(ChatRow.id.desc())
+        )
         if after_id is not None:
             stmt = stmt.where(ChatRow.id > after_id)
         elif before_id is not None:

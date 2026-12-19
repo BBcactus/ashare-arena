@@ -359,6 +359,10 @@ async def test_dm_enqueue_idempotent_busy_queue_cancel_contract(
     assert len(await _queue_rows(fx.agent_a)) == 1
     assert len(await _events(fx.agent_a)) == 1
     assert len(await _wake_rows(fx.agent_a)) == 1
+    # 已 sent 的源消息是对话历史的一部分
+    history = await api_client.get("/api/v1/chat/messages", headers=headers)
+    assert history.status_code == 200, history.text
+    assert [m["id"] for m in history.json()["data"]["fact"]["items"]] == [message_id]
 
     # 当前轮唤醒未收尾：新消息留在 queued，不提前发布事件
     cmid2 = f"cm2-{uuid.uuid4().hex}"
@@ -394,6 +398,10 @@ async def test_dm_enqueue_idempotent_busy_queue_cancel_contract(
     assert [i["id"] for i in q_fact["items"]] == [queued_id]
     assert q_fact["items"][0]["status"] == "queued"
     assert q_fact["items"][0]["content"] == "等当前轮完成"
+    # 尚未投递的排队源消息只在队列面板出现，不能同时成为对话气泡（item 549）
+    history = await api_client.get("/api/v1/chat/messages", headers=headers)
+    assert history.status_code == 200, history.text
+    assert [m["id"] for m in history.json()["data"]["fact"]["items"]] == [message_id]
 
     # agent 隔离：别的 agent 看不到也取消不了
     other_headers = _owner_headers(fx, fx.agent_b)
@@ -455,6 +463,17 @@ async def test_dm_enqueue_idempotent_busy_queue_cancel_contract(
     assert rc_fact["queued"] is False
     assert len(await _queue_rows(fx.agent_a)) == 2
     assert len(await _events(fx.agent_a)) == 1
+    # 软取消留审计，但从未投递的源消息依旧不冒充对话气泡
+    history = await api_client.get("/api/v1/chat/messages", headers=headers)
+    assert [m["id"] for m in history.json()["data"]["fact"]["items"]] == [message_id]
+    async with session_scope() as session:
+        source_row = (
+            await session.execute(
+                text("SELECT content FROM chat_message WHERE id = :id"),
+                {"id": busy_fact["message"]["id"]},
+            )
+        ).first()
+    assert source_row is not None and source_row[0] == "等当前轮完成"
 
 
 # ------------------------------------------------------- 合并预算 / 重启恢复 / 失败重试 / 租约
@@ -823,6 +842,14 @@ async def test_room_queue_contract_one_by_one_isolation_and_permissions(
     assert by_agent[str(fx.agent_a)]["mode"] == by_agent[str(fx.agent_b)]["mode"] == "one-by-one"
     assert len(await _events(fx.agent_a)) == 1
     assert len(await _events(fx.agent_b)) == 1
+    # @all 源消息对 A 仍 queued：整条消息不发到对话历史，只在队列面板逐 agent 呈现
+    room_history = await api_client.get(
+        f"/api/v1/rooms/{fx.room_id}/messages", headers=headers
+    )
+    assert room_history.status_code == 200, room_history.text
+    assert [m["id"] for m in room_history.json()["data"]["fact"]["items"]] == [
+        fact["message"]["id"]
+    ]
 
     # 房间队列列表只列未终结项，按 agent 隔离 room_id 过滤
     listed = await api_client.get(f"/api/v1/rooms/{fx.room_id}/queue", headers=headers)
@@ -851,6 +878,14 @@ async def test_room_queue_contract_one_by_one_isolation_and_permissions(
     )
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["data"]["fact"]["item"]["status"] == "cancelled"
+    # A 的项取消后没有活动目标：B 已 sent 的那次投递让源消息成为正常历史（只出现一次）
+    room_history = await api_client.get(
+        f"/api/v1/rooms/{fx.room_id}/messages", headers=headers
+    )
+    assert [m["id"] for m in room_history.json()["data"]["fact"]["items"]] == [
+        fact["message"]["id"],
+        m_fact["message"]["id"],
+    ]
 
     # 失败项重试：模拟服务端派发失败，清掉阻塞 wake 后通过房间路由重试立即派发
     await _release_wakes(fx.agent_a)
