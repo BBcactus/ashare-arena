@@ -510,7 +510,9 @@ class _NativeConnection:
 
     async def _prepare_session(
         self, turn: _Turn
-    ) -> tuple[str, bool, bool, list[dict[str, Any]], list[str], str, str, str]:
+    ) -> tuple[
+        str, bool, bool, list[dict[str, Any]], bool, list[str], str, str, str
+    ]:
         """建立/恢复 session，应用 config 与权限设置，返回本轮用到的状态。"""
         await self._initialize(turn)
         status = turn.status
@@ -530,6 +532,7 @@ class _NativeConnection:
         acp_session_id = ""
         system_channel = SYSTEM_CHANNEL_INLINE
         session_result: dict[str, Any] = {}
+        config_options_observed = False
         resume_id = turn.resume_session_id
         if turn.resume_error:
             raise AcpResumeError("reuse_failed", turn.resume_error)
@@ -537,6 +540,7 @@ class _NativeConnection:
         if resume_id and resume_id == self.active_session_id and resume_id in self.sessions:
             # 常驻进程里的同一个 session：无需 load/resume，状态留存在 adapter 内存中。
             session_result = self.sessions[resume_id]
+            config_options_observed = bool(session_result.get("configOptionsObserved", False))
             acp_session_id = resume_id
             status["session_reused"] = True
             system_channel = SYSTEM_CHANNEL_REUSED
@@ -610,6 +614,7 @@ class _NativeConnection:
                     timeout=min(turn.timeout, SESSION_LOAD_TIMEOUT_SECONDS),
                 )
                 session_result = loaded if isinstance(loaded, dict) else {}
+                config_options_observed = "configOptions" in session_result
                 # DSH `session/resume` 合法回包可能只有 configOptions，不要求回显 sessionId。
                 acp_session_id = resume_id
                 status["session_reused"] = True
@@ -696,6 +701,7 @@ class _NativeConnection:
             if not acp_session_id:
                 raise AcpProtocolError("session/new 没有返回 sessionId")
             session_result = new_session
+            config_options_observed = "configOptions" in session_result
             system_channel = new_channel
         status["session_id"] = acp_session_id
         self.active_session_id = acp_session_id
@@ -726,6 +732,8 @@ class _NativeConnection:
                     if isinstance(config_result, Mapping)
                     else None
                 )
+                if isinstance(config_result, Mapping) and "configOptions" in config_result:
+                    config_options_observed = True
                 if not updated_configs:
                     raise AcpProtocolError("session/set_config_option 没有返回 configOptions")
                 advertised_configs = updated_configs
@@ -854,6 +862,7 @@ class _NativeConnection:
         session_state = {
             **session_result,
             "configOptions": advertised_configs,
+            "configOptionsObserved": config_options_observed,
             "modes": saved_modes,
         }
         self.sessions[acp_session_id] = session_state
@@ -886,6 +895,7 @@ class _NativeConnection:
             load_failed,
             status["session_reused"],
             advertised_configs,
+            config_options_observed,
             available,
             active_permission_mode,
             permission_status,
@@ -960,6 +970,7 @@ class _NativeConnection:
             soft_watcher: asyncio.Task[None] | None = None
             load_failed = False
             advertised_configs: list[dict[str, Any]] = []
+            config_options_observed = False
             available_modes: list[str] = []
             active_permission_mode = ""
             permission_status = ""
@@ -975,6 +986,7 @@ class _NativeConnection:
                     load_failed,
                     _reused,
                     advertised_configs,
+                    config_options_observed,
                     available_modes,
                     active_permission_mode,
                     permission_status,
@@ -1138,6 +1150,7 @@ class _NativeConnection:
                 error_code=str(status["error_code"]),
                 prompt_started=bool(status["prompt_started"]),
                 config_options=advertised_configs,
+                config_options_observed=config_options_observed,
                 permission_mode=active_permission_mode,
                 available_permission_modes=available_modes,
                 permission_mode_requested=requested_mode or "",

@@ -20,6 +20,7 @@ import type { ToolResult } from "@/lib/types";
 import type {
   AcpReuseResult,
   AcpSessionListResult,
+  ModelSelectionResult,
   SessionPolicyResult,
   ActivityCategory,
   ActivityFact,
@@ -744,6 +745,39 @@ export function useSetSessionPolicy(agentId: AgentId) {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["agent", "session-policy", agentId] });
       void qc.invalidateQueries({ queryKey: ["agent", "acp-reuse", agentId] });
+    },
+  });
+}
+
+/** ACP 自定义模型选择 + 最近一次执行端握手观测到的广告目录（逐 agent，独立于会话）。 */
+export function useModelSelection(agentId: AgentId | null) {
+  return useQuery({
+    queryKey: ["agent", "model-selection", agentId],
+    queryFn: () =>
+      apiGet<ToolResult<ModelSelectionResult>>("/agent/model-selection", undefined, {
+        agentId,
+      }).then((result) => result.fact!),
+    enabled: agentId != null,
+    staleTime: 15_000,
+    // 执行端每轮握手会上报目录/当前值：轮询让「下一轮生效」能收敛到实际运行值
+    refetchInterval: 30_000,
+  });
+}
+
+/** 切换模型：只改后续轮次配置，不动会话映射、不改已发出的消息。 */
+export function useSetModelSelection(agentId: AgentId) {
+  const qc = useQueryClient();
+  const key = ["agent", "model-selection", agentId];
+  return useMutation({
+    mutationFn: (value: string) =>
+      apiPut<ToolResult<ModelSelectionResult>>(
+        "/agent/model-selection",
+        { value },
+        { agentId },
+      ).then((result) => result.fact!),
+    onSuccess: (data) => {
+      qc.setQueryData(key, data);
+      void qc.invalidateQueries({ queryKey: key });
     },
   });
 }

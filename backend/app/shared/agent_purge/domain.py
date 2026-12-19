@@ -130,6 +130,8 @@ RUNTIME_TABLES: tuple[str, ...] = (
     "chat_queue_item",
     # 只读工具授权是可重建配置，随 agent 硬删清掉
     "agent_readonly_tool",
+    # ACP 自定义模型选择是可重建配置（下一轮握手可重新广告），随 agent 硬删/软删清掉
+    "agent_model_selection",
 )
 
 # 少数运行时表没有 `agent_id`，只能经 agent 的 principal 间接归属（item 151）。

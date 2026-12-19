@@ -340,6 +340,37 @@ class AgentConversation(Base):
     )
 
 
+class AgentModelSelection(Base):
+    """逐 agent 的 ACP 模型选择，独立于会话记录（`cli_sessions`）与 session id。
+
+    - `selected_value`：owner 显式选择的 ACP `model` select 值（不透明字符串）；
+    - `config_options` / `config_options_observed` / `observed_at`：最近一次 listener
+      从执行端握手观测到的广告目录与是否真的返回了 `configOptions`（三态依据）；
+    - 选择不改会话映射、不触发重建，由 listener 在后续轮的
+      `session/set_config_option` 发到执行端。
+    """
+
+    __tablename__ = "agent_model_selection"
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    selected_value: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    config_options: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    config_options_observed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    observed_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    observed_transport: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    observed_cli: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class AgentConversationEvent(Base):
     """turn 内的事件流（delta/progress/done/error/reset）：SSE 回放的唯一来源。"""
 

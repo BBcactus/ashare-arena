@@ -2,7 +2,7 @@
 title: 前端页面结构
 aliases: [Frontend Pages, 页面结构]
 status: stable
-updated: 2026-12-10
+updated: 2026-12-19
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -120,7 +120,7 @@ ChatPage
 ├─ ConversationList        # 中：会话列表（Tabs 聊天|通讯录、未读徽章、+ 建群）
 │   └─ ConversationItem    # 名称 + 最后消息摘要 + 时间 + 未读数
 └─ ChatMain                # 右：消息区
-    ├─ ChatHeader          # 单聊：agent 身份/状态/online/auto_level；群聊：群名 + 成员摘要 + 添加成员
+    ├─ ChatHeader          # 单聊：agent 身份/状态/online/auto_level + 当前模型切换器（仅单聊）；群聊：群名 + 成员摘要 + 添加成员
     ├─ MessageList
     │   ├─ NewMessagesDivider  # 「N 条新消息」分隔线
     │   ├─ MessageRow          # 头像 / 名字 / 时间 / 引用块 / 正文(markdown) / 附件 / 撤回占位

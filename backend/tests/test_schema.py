@@ -129,6 +129,7 @@ EXPECTED_TABLES = {
     "chat_message",
     "agent_conversation",
     "agent_conversation_events",
+    "agent_model_selection",
     "watch_item",
     # 记忆文件的服务端快照（item 243 S4；本地文件为准，这里只镜像）
     "agent_memory_file",
@@ -232,6 +233,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     # agent 对话事件表用 created_at（事件时间即写入时间），无 ingested_at
     "agent_conversation",
     "agent_conversation_events",
+    # 模型选择/观测是 agent 配置/运行态（created_at/observed_at 即写入时间），无采集口径
+    "agent_model_selection",
     # 记忆快照是 agent 自己的文件，updated_at 即写入时间，没有外部采集口径
     "agent_memory_file",
     # 产出的 as_of 由 agent 报（内容对应的市场时点），不来自采集器

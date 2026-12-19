@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-16
+updated: 2026-12-19
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -1923,6 +1923,19 @@ session_policy  jsonb NOT NULL DEFAULT '{}'  -- {mode, idle_minutes, rotate_toke
 session_last_switch jsonb NULL  -- listener 最近一次真正换会话：{at, reason, mode, transport, session_id 前缀, line}
 created_at / updated_at  timestamptz
 ```
+
+### agent_model_selection（DSH ACP 自定义模型选择，每 agent 一行，独立于会话）
+```
+agent_id                 uuid PK       -- 归属 agent；与会话号/session_id 分开建模
+selected_value           text NULL     -- 人选的 ACP `model` config option 原始值（DSH 为 JSON.stringify([provider, model])）；空=跟随执行端当前值
+config_options           jsonb NOT NULL DEFAULT '[]'  -- 最近一次由 ACP session/new、resume 或 session/set_config_option 握手观测到的完整 normalized configOptions（保留 provider 分组/选项名/描述）
+config_options_observed  boolean NOT NULL DEFAULT false  -- 握手响应是否真的带 `configOptions` 键；false=unknown，UI/写接口 fail-closed
+observed_at              timestamptz NULL  -- 最近观测时刻（API 视图输出 epoch 秒数值）
+observed_transport       text NOT NULL DEFAULT ''  -- 观测来源 transport（如 acp/native）
+observed_cli              text NOT NULL DEFAULT ''  -- 观测来源 cli（如 dsh）
+created_at / updated_at  timestamptz
+```
+> 模型选择只影响**后续 turns**：快照写入当前 run 的 `model_selection`，listener 在下一轮握手完成后经 `session/set_config_option` 写入（不能写或值不在执行端广告目录内即 fail-closed），不会改 `cli_sessions` 的 `acp:<cli>` 映射、不会轮换会话、不打断在跑的轮；`GET/PUT /agent/model-selection` 与 listener 上报 `POST /agent/model-selection/observed`。
 
 ### agent_conversation_events（turn 事件流，SSE 回放源）
 ```

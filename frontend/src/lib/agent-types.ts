@@ -392,6 +392,43 @@ export interface SessionPolicyResult {
   message?: string;
 }
 
+/** ACP `configOptions` 里的模型项（value 是不透明串，DSH 为 JSON [provider, model]）。 */
+export interface ModelChoice {
+  value: string;
+  name: string;
+  description?: string;
+  advertised?: boolean;
+}
+
+export interface ModelChoiceGroup {
+  group: string;
+  name: string;
+  options: ModelChoice[];
+}
+
+export type ModelSelectionStatus = "supported" | "unsupported" | "unknown";
+
+/** `GET/PUT /agent/model-selection`：选择独立于会话映射/session id，下一轮生效。 */
+export interface ModelSelectionResult {
+  source: string;
+  supported: boolean;
+  status: ModelSelectionStatus;
+  reason: string;
+  selected_value: string | null;
+  selected: ModelChoice | null;
+  observed_current: ModelChoice | null;
+  effective: ModelChoice | null;
+  pending: boolean;
+  selection_valid: boolean;
+  groups: ModelChoiceGroup[];
+  models: ModelChoice[];
+  /** epoch 秒 */
+  observed_at: number | null;
+  observed_transport: string;
+  observed_cli: string;
+  message?: string;
+}
+
 /** 活动分类（后端 `ActivityCategory` 同一套取值） */
 export type ActivityCategory =
   | "trade"

@@ -945,6 +945,10 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
    同 cwd、会话非活跃；映射仍存在 `acp:<cli>`，所以跨 Listener 重启只要同 agent/cwd/profile
    就能用官方 `session/list` + `session/resume` 接上。DSH 每轮成功后尽力发 `session/close`
    （失败只告警，不把成功轮变成失败）。
+   模型选择也是同一条持久会话上的协议能力：`model` 选择器只在 `configOptions` 广告时可用，
+   人的选择存 `agent_model_selection`（独立于 `acp:<cli>` 会话映射）；listener 每轮读选定值，
+   在握手/恢复后经 `session/set_config_option` 写入后才发 prompt，只影响后续 turns、不轮换会话，
+   不明/不支持/未广告值 fail-closed（不静默回退默认模型）。
 2. **回放抑制与本地回放**：`session/load` 以及兼容 adapter 可能在恢复期间用 `session/update`
    回放旧历史，listener 在 list/resume/load 期间丢弃全部 update（DSH 官方 `session/resume`
    本身不回放），旧回答不会当成本轮新 `text` 再流一遍。Arena 既有对话记录由消息/事件表

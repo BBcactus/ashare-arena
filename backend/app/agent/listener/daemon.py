@@ -1606,6 +1606,7 @@ class Listener:
         transport_error = selection.error
         acp_reason = selection.fallback_reason
         snapshot = None
+        model_selection: dict[str, Any] = {}
         candidate_raw = ""
         # 会话策略跟 agent 走（服务端 `agent_conversation.session_policy`），不是环境总开关。
         # 取不到时按默认 `continuous`：只是少一次「该不该重建」的判断，不能因此拒绝唤醒。
@@ -1737,6 +1738,9 @@ class Listener:
                     logger.exception("prompt 失败收尾回调未送达 run=%s", run_id)
                 return None
             self._last_event_id = snapshot["event_cursor"]
+            raw_selection = snapshot.get("model_selection")
+            if isinstance(raw_selection, Mapping):
+                model_selection = dict(raw_selection)
             rebuild_key = snapshot["rebuild_key"]
             ctx = WakeContext(
                 agent_id=agent_id,
@@ -1755,6 +1759,10 @@ class Listener:
             event_delta = None
         else:
             ctx, event_delta, rebuild_key = await self._context(item)
+            if active.profile.is_acp and hasattr(self.client, "model_selection"):
+                fetched = await self.client.model_selection()
+                if isinstance(fetched, Mapping):
+                    model_selection = dict(fetched)
         # 笔记哈希跟着本轮上下文走：续用轮拿它与上一会话记录里的值比，相同就省略
         # owner_notes 段（笔记没变，会话里已经有了）。
         ctx = replace(ctx, notes_hash=notes_hash)
@@ -2301,6 +2309,10 @@ class Listener:
                 if active.profile.is_acp
                 else (None, False)
             )
+            config_values: dict[str, str] | None = None
+            selected_model = model_selection.get("selected_value")
+            if use_acp and isinstance(selected_model, str) and selected_model.strip():
+                config_values = {"model": selected_model.strip()}
             request = TurnRequest(
                 prompt=prompt,
                 full_prompt=full_prompt,
@@ -2352,6 +2364,7 @@ class Listener:
                 # 不写 prompt，也不在 CLI 路径生效。
                 permission_mode=permission_mode or None,
                 permission_mode_default=permission_mode_default,
+                config_values=config_values,
             )
             try:
                 result = await active.run(
@@ -2374,6 +2387,20 @@ class Listener:
                     run_id=run_id,
                 )
                 raise
+            if use_acp and hasattr(self.client, "report_model_options") and (
+                result.config_options_observed
+                or result.prompt_started
+                or bool(result.session_id)
+            ):
+                try:
+                    await self.client.report_model_options(
+                        config_options=result.config_options,
+                        observed=result.config_options_observed,
+                        transport="acp",
+                        cli=cli,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 观测上报失败不影响本轮
+                    logger.warning("上报模型选项观测失败：%s", type(exc).__name__)
             if delivery is not None:
                 outcome = "completed" if result.ok else "failed"
                 if result.cancelled:
