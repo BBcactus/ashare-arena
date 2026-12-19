@@ -176,7 +176,7 @@ class AttachmentInput(BaseModel):
 
 class RoomMessageBody(BaseModel):
     #: 只有附件时可为空（服务端落占位正文）
-    content: str = Field(default="", max_length=2000)
+    content: str = Field(default="")
     client_message_id: str | None = Field(default=None, max_length=80)
     #: 引用回复：同房间任意消息 id
     reply_to_id: int | None = Field(default=None, ge=1)
@@ -185,7 +185,7 @@ class RoomMessageBody(BaseModel):
 
 
 class RoomQueueEditBody(BaseModel):
-    content: str = Field(default="", max_length=2000)
+    content: str = Field(default="")
     expected_version: int = Field(ge=0)
 
 
@@ -204,7 +204,7 @@ class DmReadBody(BaseModel):
 
 
 class RoomReplyBody(BaseModel):
-    content: str = Field(min_length=1, max_length=4000)
+    content: str = Field(min_length=1)
     batch_id: str | None = Field(default=None, max_length=120)
 
 

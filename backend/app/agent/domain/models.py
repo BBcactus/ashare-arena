@@ -171,8 +171,7 @@ class WatchOnTrigger(StrEnum):
     ONCE = "once"
 
 
-# 对话与自选的上限：防一条消息撑爆上下文、防自选无限增长
-MAX_CHAT_CHARS = 4000
+# 对话与自选的上限：防自选无限增长（聊天正文不再设字符硬上限，请求体大小由 HTTP 层兜底）
 MAX_WATCH_ITEMS = 50
 
 
@@ -321,10 +320,9 @@ class RoomSender(StrEnum):
     SYSTEM = "system"
 
 
-# 房间约束：一条消息最多唤醒几个 agent、上下文带多少条、单条消息长度上限
+# 房间约束：一条消息最多唤醒几个 agent、上下文带多少条（单条消息不设字符硬上限）
 MAX_ROOM_MEMBERS = 8
 ROOM_CONTEXT_MESSAGES = 10
-MAX_ROOM_CHARS = 2000
 #: 房间回复模式（`docs/chat-ui.md` §5、`docs/proposal-agent-collaboration.md` §4 S4）：
 #: - `mention`：只有 `@名字` / `@all` 才唤醒（历史行为，默认）；
 #: - `digest`：免 @，每条消息都进摘要，按 [`DIGEST_WINDOW_SECONDS`] 合并成一条

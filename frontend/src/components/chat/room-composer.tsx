@@ -24,11 +24,7 @@ import {
   COMPOSER_TEXTAREA_CLASS,
   ComposerShell,
 } from "@/components/chat/composer-shell";
-import {
-  MAX_ROOM_CHARS,
-  chatLengthInfo,
-  validateChatText,
-} from "@/lib/chat-limits";
+import { chatLengthInfo } from "@/lib/chat-limits";
 import type { RoomMember, UploadedAttachment } from "@/lib/room-types";
 import { engineLabel } from "@/lib/user-auth";
 import { cn } from "@/lib/utils";
@@ -52,8 +48,6 @@ export interface RoomComposerProps {
   running?: boolean;
   cancelling?: boolean;
   onCancel?: () => void;
-  /** 群聊正文上限（code point 口径，服务端 2000） */
-  maxChars?: number;
   /** 已上传待发送的附件 */
   attachments?: UploadedAttachment[];
   /** 正在上传（按钮转圈，发送暂不可用） */
@@ -79,7 +73,6 @@ export function RoomComposer({
   running = false,
   cancelling = false,
   onCancel,
-  maxChars = MAX_ROOM_CHARS,
   error = null,
   attachments = [],
   uploading = false,
@@ -91,7 +84,7 @@ export function RoomComposer({
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
-  const lengthInfo = chatLengthInfo(value, maxChars);
+  const lengthInfo = chatLengthInfo(value);
   const canSend = value.trim() !== "" || attachments.length > 0;
   const stopMode = running && !canSend;
 
@@ -150,11 +143,6 @@ export function RoomComposer({
     if (disabled || uploading || stopMode) return;
     const trimmed = value.trim();
     if (!trimmed && attachments.length === 0) return;
-    const lengthError = validateChatText(trimmed, maxChars);
-    if (lengthError) {
-      setLocalError(lengthError);
-      return;
-    }
     setLocalError(null);
     onSend();
   };
@@ -270,7 +258,6 @@ export function RoomComposer({
               disabled={disabled}
               placeholder="说点什么"
               className={COMPOSER_TEXTAREA_CLASS}
-              aria-invalid={lengthInfo.over > 0 || undefined}
               onChange={handleChange}
               onKeyDown={handleKeyDown}
               onClick={(event) =>
@@ -360,14 +347,8 @@ export function RoomComposer({
               : "本轮进行中 · 中断保留队列"
             : ""}
         </span>
-        <span
-          className={
-            lengthInfo.over > 0
-              ? "shrink-0 tabular-nums text-destructive"
-              : "shrink-0 tabular-nums"
-          }
-        >
-          {lengthInfo.chars}/{maxChars} 字 · {lengthInfo.bytes} B
+        <span className="shrink-0 tabular-nums">
+          {lengthInfo.chars} 字 · {lengthInfo.bytes} B
         </span>
       </div>
     </div>

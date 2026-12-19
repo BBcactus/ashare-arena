@@ -3,7 +3,7 @@
  *
  * 视图启用 `serverQueued` 时，本机 outbox 只是尚未成功 POST 的输入缓冲：
  * 每次投递成功后本机项立刻让位给服务端 `chat_queue_item`（持久、跨标签页/重启）。
- * 是否等待当前轮、合并预算、取消/重试与派发失败都读服务端队列状态，本机不再
+ * 是否等待当前轮、取消/重试与派发失败都读服务端队列状态，本机不再
  * 自行决定「运行中禁发」或假装能暂停/插话当前模型轮。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -26,7 +26,7 @@ import {
   type OutboxScope,
   type QueueDisplayItem,
 } from "@/lib/chat-outbox";
-import { describeChatSendError, validateChatText } from "@/lib/chat-limits";
+import { describeChatSendError } from "@/lib/chat-limits";
 import type { QueueMode } from "@/lib/chat-display";
 import type { UploadedAttachment } from "@/lib/room-types";
 
@@ -52,21 +52,14 @@ export interface UseChatOutboxOptions {
   ready: boolean;
   /** 当前会话有 running turn（DM 看 activeTurn，群聊看任一 turnStates 正在跑）。 */
   activeTurn: boolean;
-  maxChars: number;
   serverClientMessageIds: ReadonlySet<string>;
   /**
    * 服务端已有持久队列：投递 POST 只是「入队」（保证已持久化），当前轮运行中也可以
-   * 立刻提交；有序派发/合并预算交给服务端。成功后本机项直接让位给服务端队列行。
+   * 立刻提交；有序派发/批内合并交给服务端。成功后本机项直接让位给服务端队列行。
    */
   serverQueued?: boolean;
   send: (input: OutboxSendInput) => Promise<OutboxSendResult | void>;
   onSent?: (item: OutboxItem, result: OutboxSendResult | void) => void;
-}
-
-export interface BudgetBlockedInfo {
-  pendingChars: number;
-  wouldBeChars: number;
-  maxChars: number;
 }
 
 export type EnqueueResult =
@@ -79,7 +72,6 @@ export interface UseChatOutboxResult {
   queue: QueueDisplayItem[];
   paused: boolean;
   busy: boolean;
-  budgetBlocked: BudgetBlockedInfo | null;
   enqueue: (
     content: string,
     attachments?: UploadedAttachment[],
@@ -99,7 +91,6 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
     mode,
     ready,
     activeTurn,
-    maxChars,
     serverClientMessageIds,
     serverQueued = false,
   } = options;
@@ -107,9 +98,6 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [items, setItems] = useState<OutboxItem[]>([]);
   const [paused, setPaused] = useState(false);
-  const [budgetBlocked, setBudgetBlocked] = useState<BudgetBlockedInfo | null>(
-    null
-  );
   const inFlightRef = useRef(false);
   const aliveRef = useRef(true);
   const sendRef = useRef(options.send);
@@ -128,10 +116,9 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
     } catch {
       raw = null;
     }
-    const snapshot = parseOutbox(raw, maxChars);
+    const snapshot = parseOutbox(raw);
     setItems(snapshot.items);
     setPaused(snapshot.paused);
-    setBudgetBlocked(null);
     setLoadedKey(storageKey);
     return () => {
       aliveRef.current = false;
@@ -178,8 +165,6 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
       if (!trimmed && attachments.length === 0) {
         return { ok: false, error: "消息不能为空" };
       }
-      const lengthError = validateChatText(trimmed, maxChars);
-      if (lengthError) return { ok: false, error: lengthError };
       const item = newOutboxItem({
         id: enqueueOptions?.id ?? newUuid(),
         content: trimmed,
@@ -190,7 +175,7 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
       setItems((prev) => addOutboxItem(prev, item));
       return { ok: true, id: item.id };
     },
-    [maxChars]
+    []
   );
 
   const retry = useCallback((clientMessageId: string) => {
@@ -217,36 +202,7 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
       mode,
       paused,
       activeTurn: serverQueued ? false : activeTurn,
-      maxChars,
     });
-
-    if (decision.kind === "budget-blocked") {
-      const next = {
-        pendingChars: decision.pendingChars,
-        wouldBeChars: decision.wouldBeChars,
-        maxChars,
-      };
-      setBudgetBlocked((prev) =>
-        prev &&
-        prev.pendingChars === next.pendingChars &&
-        prev.wouldBeChars === next.wouldBeChars &&
-        prev.maxChars === next.maxChars
-          ? prev
-          : next
-      );
-      return;
-    }
-    setBudgetBlocked(null);
-
-    if (decision.kind === "length-error") {
-      setItems((prev) =>
-        markOutboxStatus(prev, decision.item.id, {
-          status: "failed",
-          error: decision.message,
-        })
-      );
-      return;
-    }
     if (decision.kind !== "dispatch") return;
 
     const item = decision.item;
@@ -303,7 +259,6 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
     mode,
     activeTurn,
     serverQueued,
-    maxChars,
     storageKey,
   ]);
 
@@ -322,7 +277,6 @@ export function useChatOutbox(options: UseChatOutboxOptions): UseChatOutboxResul
     queue,
     paused,
     busy,
-    budgetBlocked,
     enqueue,
     retry,
     remove,

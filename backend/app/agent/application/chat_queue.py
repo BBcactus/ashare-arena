@@ -46,7 +46,7 @@ from app.agent.domain.chat_queue import (
     plan_dispatch_group,
     render_merged_content,
 )
-from app.agent.domain.models import MAX_CHAT_CHARS, MAX_ROOM_CHARS, ChatRole
+from app.agent.domain.models import ChatRole
 from app.agent.domain.ports import (
     AgentRepositoryPort,
     ChatQueueRepositoryPort,
@@ -147,8 +147,6 @@ class EnqueueDirectMessage:
         )
         if not text:
             text = ATTACHMENT_PLACEHOLDER
-        if len(text) > MAX_CHAT_CHARS:
-            raise InvalidArgument(f"指令超过 {MAX_CHAT_CHARS} 字")
         mode = _validate_queue_mode(queue_mode)
 
         batch_id = batch_id_for(client_message_id) if client_message_id else None
@@ -241,12 +239,6 @@ def build_directive_event(
     representative = group[-1]
     merged = len(group) > 1
     content = render_merged_content(group) if merged else representative.content
-    if len(content) > MAX_CHAT_CHARS:
-        # 规划阶段已经挡住；到这里说明调用方绕过了 planner，绝不静默截断
-        raise InvalidArgument(
-            f"合并消息超过 {MAX_CHAT_CHARS} 字，拒绝静默截断",
-            code="chat.queue_merged_too_long",
-        )
     message_id = _source_message_id(representative)
     payload: dict = dict(representative.payload)
     payload.update(
@@ -294,11 +286,9 @@ class DispatchChatQueue:
         self,
         scope_factory: QueueScopeFactory | None = None,
         *,
-        max_chars: int = MAX_CHAT_CHARS,
         now_fn: Callable[[], datetime] = now_utc,
     ) -> None:
         self.scope_factory = scope_factory or _default_scope_factory
-        self.max_chars = max_chars
         self.now_fn = now_fn
 
     async def execute(self, agent_id: UUID, *, try_lock: bool = False) -> dict:
@@ -345,7 +335,7 @@ class DispatchChatQueue:
                         "dispatched": False,
                         "reason": "noop",
                     }
-                group = plan_dispatch_group(pending, max_chars=self.max_chars)
+                group = plan_dispatch_group(pending)
                 if not group:
                     blocked = pending[0]
                     return {
@@ -646,9 +636,6 @@ class EditChatQueueItem:
             text = ATTACHMENT_PLACEHOLDER
         else:
             raise InvalidArgument("指令不能为空")
-        max_chars = MAX_ROOM_CHARS if item.scope == ChatQueueScope.ROOM.value else MAX_CHAT_CHARS
-        if len(text) > max_chars:
-            raise InvalidArgument(f"指令超过 {max_chars} 字")
 
         now = self.now_fn()
         updated = await self.queue.update_queued_content(

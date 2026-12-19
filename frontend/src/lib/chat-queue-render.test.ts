@@ -199,7 +199,7 @@ test("InputBar：空输入且本轮运行中，发送控件变中断/停止并�
   assert.doesNotMatch(html, /aria-label="发送"/);
   assert.doesNotMatch(html, /aria-label="排队发送"/);
   assert.match(html, /本轮进行中 · 中断保留队列/);
-  assert.match(html, /0\/4000 字 · 0 B/);
+  assert.match(html, /0 字 · 0 B/);
   assert.doesNotMatch(html, /maxlength/i);
 });
 
@@ -245,18 +245,20 @@ test("InputBar：中断请求进行中时停止按钮禁用并显示转圈图标
   assert.match(html, /animate-spin/);
 });
 
-test("InputBar：超 4000 字（code point 口径）显式标红报错，不靠 maxLength 静默截断", () => {
-  const over = "a".repeat(4001);
+test("InputBar：超 4000 字与 emoji 完整保留，只计数不标错/不设 maxLength", () => {
+  const over = "a".repeat(4001) + "😀🚀";
   const html = renderInput({ value: over });
-  assert.match(html, /aria-invalid="true"/);
-  assert.match(html, /4001\/4000 字 · 4001 B/);
-  assert.match(html, /text-destructive/);
+  assert.ok(html.includes(over), "输入框应原样保留超 4000 字正文");
+  assert.match(html, /4003 字 · 4009 B/);
+  assert.doesNotMatch(html, /aria-invalid/);
+  assert.doesNotMatch(html, /text-destructive/);
+  assert.doesNotMatch(html, /maxlength/i);
   // emoji 一个字符在 Python len 与前端计数均为 1，不是 UTF-16 的 2
-  const emoji = renderInput({ value: "😀".repeat(4000) });
-  assert.match(emoji, /4000\/4000 字 · 16000 B/);
-  assert.doesNotMatch(emoji, /aria-invalid="true"/);
-  const emojiOver = renderInput({ value: "😀".repeat(4001) });
-  assert.match(emojiOver, /aria-invalid="true"/);
+  const emoji = "😀".repeat(4001);
+  const emojiHtml = renderInput({ value: emoji });
+  assert.ok(emojiHtml.includes(emoji));
+  assert.match(emojiHtml, /4001 字 · 16004 B/);
+  assert.doesNotMatch(emojiHtml, /aria-invalid/);
 });
 
 test("InputBar：非运行状态不显示运行中文案", () => {
@@ -282,7 +284,7 @@ test("RoomComposer：空输入+运行中→中断本轮；有输入+运行中→
   const empty = renderRoomComposer({ running: true, value: "" });
   assert.match(empty, /aria-label="中断本轮"/);
   assert.match(empty, /本轮进行中 · 中断保留队列/);
-  assert.match(empty, /0\/2000 字 · 0 B/);
+  assert.match(empty, /0 字 · 0 B/);
 
   const filled = renderRoomComposer({ running: true, value: "问一下" });
   assert.match(filled, /aria-label="排队发送"/);
@@ -291,16 +293,18 @@ test("RoomComposer：空输入+运行中→中断本轮；有输入+运行中→
   assert.match(filled, /本轮进行中 · 发送后排队/);
 });
 
-test("RoomComposer：群聊上限 2000 字并显示字节，超限 aria-invalid，无 maxLength 截断", () => {
-  const html = renderRoomComposer({ value: "汉".repeat(2001) });
-  assert.match(html, /aria-invalid="true"/);
-  assert.match(html, /2001\/2000 字 · 6003 B/);
-  assert.match(html, /text-destructive/);
+test("RoomComposer：群聊超 2000 字与 emoji 完整保留，只计数不标错/不设 maxLength", () => {
+  const longRoom = "汉".repeat(2001) + "😀";
+  const html = renderRoomComposer({ value: longRoom });
+  assert.ok(html.includes(longRoom), "群聊输入应原样保留超 2000 字正文");
+  assert.match(html, /2002 字 · 6007 B/);
+  assert.doesNotMatch(html, /aria-invalid/);
+  assert.doesNotMatch(html, /text-destructive/);
   assert.doesNotMatch(html, /maxlength/i);
 
   const valid = renderRoomComposer({ value: "汉".repeat(2000) });
-  assert.match(valid, /2000\/2000 字 · 6000 B/);
-  assert.doesNotMatch(valid, /aria-invalid="true"/);
+  assert.match(valid, /2000 字 · 6000 B/);
+  assert.doesNotMatch(valid, /aria-invalid/);
 });
 
 test("RoomComposer：关闭引用时保留群聊引用入口但无取消引用按钮；显示开关不在此处重复", () => {
@@ -365,7 +369,6 @@ test("ChatQueuePanel：超过 3 条默认只显示最新 3 条并折叠数量，
       busy: false,
       activeTurn: true,
       offline: false,
-      budgetBlocked: null,
       onRetry: () => {},
       onRemove: () => {},
       onResume: () => {},
@@ -399,7 +402,6 @@ test("ChatQueuePanel：暂停时提供继续发送且保留队列；离线 serve
       busy: false,
       activeTurn: false,
       offline: true,
-      budgetBlocked: null,
       onRetry: () => {},
       onRemove: () => {},
       onResume: () => {},
@@ -483,7 +485,6 @@ test("ChatQueuePanel：服务端 queued 项 hover/focus/触屏提供编辑、立
       busy: false,
       activeTurn: true,
       offline: false,
-      budgetBlocked: null,
       onRetry: () => {},
       onRemove: () => {},
       onEdit: () => {},
@@ -533,7 +534,6 @@ test("ChatQueuePanel：已 claim/不可操作项不提供编辑与立即发送�
       busy: false,
       activeTurn: true,
       offline: false,
-      budgetBlocked: null,
       onRetry: () => {},
       onRemove: () => {},
       onEdit: () => {},
@@ -559,7 +559,6 @@ test("ChatQueuePanel：可操作行本身是键盘 Tab 入口，聚焦后仍只�
       busy: false,
       activeTurn: true,
       offline: false,
-      budgetBlocked: null,
       onRetry: () => {},
       onRemove: () => {},
       onEdit: () => {},
@@ -591,7 +590,6 @@ test("ChatQueuePanel：无操作行与 busy 期间不产生空 tab stop，触屏
       busy: true,
       activeTurn: false,
       offline: false,
-      budgetBlocked: null,
       onRetry: () => {},
       onRemove: () => {},
       onEdit: () => {},
@@ -617,7 +615,6 @@ test("ChatQueuePanel：触屏更多菜单使用非模态层，菜单项覆盖编
       busy: false,
       activeTurn: false,
       offline: false,
-      budgetBlocked: null,
       onRetry: () => {},
       onRemove: () => {},
       onEdit: () => {},
@@ -885,7 +882,6 @@ test("ChatQueuePanel：有优先项时默认 3 条仍保留优先项并按队列
       busy: false,
       activeTurn: false,
       offline: false,
-      budgetBlocked: null,
       onRetry: () => {},
       onRemove: () => {},
       onEdit: () => {},
@@ -933,7 +929,6 @@ test("ChatQueuePanel：服务端 delivery 原因优先于 presence/activeTurn，
         busy: false,
         activeTurn: true,
         offline,
-        budgetBlocked: null,
         onRetry: () => {},
         onRemove: () => {},
         onEdit: () => {},
@@ -960,25 +955,31 @@ test("ChatQueuePanel：服务端 delivery 原因优先于 presence/activeTurn，
   assert.doesNotMatch(presenceOffline, /上线后处理/);
 });
 
-test("ChatQueuePanel：合并批次超预算给出提示与切回逐条入口", () => {
-  let switched: string | null = null;
-  setDisplay({ setQueueMode: (value: string) => { switched = value; } });
+test("ChatQueuePanel：长正文完整渲染，不再出现超限/合并批次预算提示", () => {
+  const longContent = "长".repeat(4200) + "😀🚀";
   const html = renderToStaticMarkup(
     createElement(ChatQueuePanel, {
-      items: SAMPLE_ITEMS.slice(2, 4),
+      items: [
+        {
+          ...SAMPLE_ITEMS[0],
+          id: "local:long",
+          clientMessageId: "long",
+          content: longContent,
+          status: "waiting",
+          canEdit: true,
+        },
+      ],
       paused: false,
       busy: false,
       activeTurn: false,
       offline: false,
-      budgetBlocked: { pendingChars: 3000, wouldBeChars: 4500, maxChars: 4000 },
       onRetry: () => {},
       onRemove: () => {},
       onResume: () => {},
     }),
   );
-  assert.match(html, /合并批次 4500\/4000 字，下一批延后/);
-  assert.match(html, />切回逐条发送</);
-  assert.equal(switched, null);
+  assert.ok(html.includes(longContent));
+  assert.doesNotMatch(html, /合并批次|切回逐条发送|上限|超限/);
 });
 
 test("ChatQueuePanel：空队列不渲染", () => {
@@ -989,7 +990,6 @@ test("ChatQueuePanel：空队列不渲染", () => {
       busy: false,
       activeTurn: false,
       offline: false,
-      budgetBlocked: null,
       onRetry: () => {},
       onRemove: () => {},
       onResume: () => {},
@@ -1044,7 +1044,6 @@ function renderQueuePanel(
       busy: false,
       activeTurn: false,
       offline: false,
-      budgetBlocked: null,
       onRetry: () => {},
       onRemove: () => {},
       onEdit: () => {},

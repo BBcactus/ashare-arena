@@ -74,7 +74,6 @@ import {
 } from "@/lib/room-turn-targets";
 import type { RoomTurnTarget } from "@/lib/room-turn-targets";
 import { useRoomTurnStreams } from "@/lib/room-turn-stream";
-import { MAX_ROOM_CHARS } from "@/lib/chat-limits";
 import { failureRecoveryNotice, type MessageFailure } from "@/lib/chat-failure";
 import {
   mergeServerQueueDisplay,
@@ -245,7 +244,6 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     mode: "one-by-one",
     ready: messages.data !== undefined && !messages.isPending,
     activeTurn: turnRunning,
-    maxChars: MAX_ROOM_CHARS,
     serverClientMessageIds,
     serverQueued: true,
     send: async ({ content, clientMessageId, attachments, replyToId }) => {
@@ -579,7 +577,6 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
           promoteQueueItem.isPending
         }
         activeTurn={turnRunning}
-        budgetBlocked={outbox.budgetBlocked}
         onRetry={retryQueuedItem}
         onRemove={removeQueuedItem}
         onEdit={editQueuedItem}
@@ -604,7 +601,6 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
         running={turnRunning}
         cancelling={cancelTurn.isPending}
         onCancel={cancelActiveTurn}
-        maxChars={MAX_ROOM_CHARS}
         attachments={pendingFiles}
         uploading={uploading > 0}
         onPickFiles={pickFiles}

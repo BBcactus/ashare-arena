@@ -388,7 +388,7 @@ class SelfTriggerBody(BaseModel):
     #: 这条通道不占 self_trigger 的每日 3 条额度（改用每房间每小时的社交配额）。
     room_id: int | None = Field(None, ge=1)
     #: 社交通道的正文（要 @ 到人；`room_id` 为空时忽略）
-    content: str = Field("", max_length=4000)
+    content: str = Field("")
 
 
 class PromptReportBody(BaseModel):
@@ -434,7 +434,7 @@ class ChatAttachmentBody(BaseModel):
 
 
 class ChatBody(BaseModel):
-    content: str = Field("", max_length=4000)  # 只发附件时可为空（服务端落 `[附件]`）
+    content: str = Field("")  # 只发附件时可为空（服务端落 `[附件]`）
     client_message_id: str | None = Field(None, min_length=1, max_length=200)
     queue_mode: Literal["one-by-one", "merged"] | None = None
     trace_id: str | None = Field(None, max_length=64)
@@ -444,7 +444,7 @@ class ChatBody(BaseModel):
 class QueueEditBody(BaseModel):
     """编辑 queued 队列项正文；`expected_version` 做乐观并发 CAS。"""
 
-    content: str = Field(default="", max_length=4000)
+    content: str = Field(default="")
     expected_version: int = Field(ge=0)
 
 
@@ -455,11 +455,11 @@ class QueuePromoteBody(BaseModel):
 
 
 class ChatChunkBody(BaseModel):
-    delta: str = Field(..., min_length=1, max_length=4000)
+    delta: str = Field(..., min_length=1)
 
 
 class AgentReplyBody(BaseModel):
-    content: str = Field(..., min_length=1, max_length=4000)
+    content: str = Field(..., min_length=1)
     role: ChatRole = ChatRole.AGENT
     trace_id: str | None = Field(None, max_length=64)
     meta: dict = Field(default_factory=dict)
@@ -2291,7 +2291,7 @@ class TurnEventsBody(BaseModel):
 
 
 class MessageBody(BaseModel):
-    content: str = Field("", max_length=4000)  # 只发附件时可为空（服务端落 `[附件]`）
+    content: str = Field("")  # 只发附件时可为空（服务端落 `[附件]`）
     client_message_id: str | None = Field(None, min_length=1, max_length=200)
     queue_mode: Literal["one-by-one", "merged"] | None = None
     trace_id: str | None = None
