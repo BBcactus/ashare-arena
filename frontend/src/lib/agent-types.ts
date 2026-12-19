@@ -408,18 +408,33 @@ export interface ModelChoiceGroup {
 
 export type ModelSelectionStatus = "supported" | "unsupported" | "unknown";
 
-/** `GET/PUT /agent/model-selection`：选择独立于会话映射/session id，下一轮生效。 */
+/** 模型选择模式：跟随本地默认（不向 ACP 传 model）或 owner 显式覆盖。 */
+export type ModelSelectionMode = "follow_local" | "override";
+
+export interface ModelOverrideError {
+  code: string;
+  message: string;
+  action: string;
+  selected_value: string;
+  observed_current_value: string;
+}
+
+/** `GET/PUT/DELETE /agent/model-selection`：选择独立于会话映射/session id，下一轮生效。 */
 export interface ModelSelectionResult {
   source: string;
   supported: boolean;
   status: ModelSelectionStatus;
   reason: string;
+  /** 当前模式：follow_local = 跟随本地默认（selected_value=null）；override = 显式覆盖。 */
+  mode: ModelSelectionMode;
   selected_value: string | null;
   selected: ModelChoice | null;
   observed_current: ModelChoice | null;
   effective: ModelChoice | null;
   pending: boolean;
   selection_valid: boolean;
+  /** 覆盖已失效（本地模型改名/移除）时的可操作错误；未失效为 null。 */
+  override_error: ModelOverrideError | null;
   groups: ModelChoiceGroup[];
   models: ModelChoice[];
   /** epoch 秒 */
@@ -434,6 +449,8 @@ export interface ModelSelectionResult {
   refresh_pending: boolean;
   /** 最近一次刷新请求时间（epoch 秒）；从未请求为 null。 */
   refresh_requested_at: number | null;
+  /** 仅 DELETE 清除响应：是否真的清掉了一个已有覆盖（幂等，false=本来就没覆盖）。 */
+  cleared?: boolean;
   message?: string;
 }
 

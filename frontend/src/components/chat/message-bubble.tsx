@@ -39,6 +39,7 @@ import { summarizeLongToken } from "@/lib/long-text";
 import {
   failureCategoryLabel,
   failureRecoveryNotice,
+  isModelOverrideInvalid,
   parseMessageFailure,
   type MessageFailure,
 } from "@/lib/chat-failure";
@@ -122,6 +123,10 @@ export interface MessageBubbleProps {
   canRecall?: boolean;
   recalling?: boolean;
   onRecall?: () => void;
+  /** 覆盖失效时的一键恢复（清除 selected_value，恢复跟随本地默认）。 */
+  onResetModelOverride?: () => void;
+  resettingModelOverride?: boolean;
+  resetModelOverrideError?: string | null;
   /** 乐观消息：失败可在原地重试 */
   failed?: boolean;
   error?: string;
@@ -149,6 +154,9 @@ export function MessageBubble({
   canRecall = false,
   recalling = false,
   onRecall,
+  onResetModelOverride,
+  resettingModelOverride = false,
+  resetModelOverrideError = null,
   failed = false,
   error,
   retrying = false,
@@ -185,6 +193,9 @@ export function MessageBubble({
         blocks={blocks}
         onRetry={onRetryFailure}
         retrying={retryingFailure}
+        onResetModelOverride={onResetModelOverride}
+        resettingModelOverride={resettingModelOverride}
+        resetModelOverrideError={resetModelOverrideError}
       />
     );
   }
@@ -445,6 +456,9 @@ export function TurnFailureRow({
   blocks,
   onRetry,
   retrying = false,
+  onResetModelOverride,
+  resettingModelOverride = false,
+  resetModelOverrideError = null,
   authorName,
 }: {
   stream?: TurnStreamState | null;
@@ -453,6 +467,9 @@ export function TurnFailureRow({
   blocks?: MessageBlock[];
   onRetry?: () => void;
   retrying?: boolean;
+  onResetModelOverride?: () => void;
+  resettingModelOverride?: boolean;
+  resetModelOverrideError?: string | null;
   authorName?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -478,8 +495,9 @@ export function TurnFailureRow({
     resolved && resolved.code && resolved.code !== "error"
       ? failureCategoryLabel(resolved.code)
       : null;
+  const overrideInvalid = isModelOverrideInvalid(resolved);
   const notice =
-    resolved && (resolved.uncertain || resolved.prompt_submitted)
+    resolved && !overrideInvalid && (resolved.uncertain || resolved.prompt_submitted)
       ? failureRecoveryNotice(resolved)
       : null;
   const partialText =
@@ -523,7 +541,33 @@ export function TurnFailureRow({
             {notice}
           </p>
         ) : null}
-        {onRetry ? (
+        {overrideInvalid ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onResetModelOverride ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 gap-1 px-2 text-[11px]"
+                disabled={resettingModelOverride}
+                onClick={onResetModelOverride}
+              >
+                {resettingModelOverride ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <RotateCcw className="size-3" />
+                )}
+                {resettingModelOverride ? "清除中…" : "恢复跟随本地默认"}
+              </Button>
+            ) : null}
+            {resetModelOverrideError ? (
+              <span role="alert" className="text-[11px] text-destructive">
+                {resetModelOverrideError}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+        {onRetry && !overrideInvalid ? (
           <div>
             <Button
               type="button"

@@ -825,6 +825,22 @@ export function useSetModelSelection(agentId: AgentId) {
   });
 }
 
+/** 清除模型覆盖，恢复跟随本地默认（幂等）；只清 selected_value，不动观测缓存。 */
+export function useClearModelSelection(agentId: AgentId | null) {
+  const qc = useQueryClient();
+  const key = ["agent", "model-selection", agentId];
+  return useMutation({
+    mutationFn: () =>
+      apiDelete<ToolResult<ModelSelectionResult>>("/agent/model-selection", undefined, {
+        agentId,
+      }).then((result) => result.fact!),
+    onSuccess: (data) => {
+      qc.setQueryData(key, data);
+      void qc.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
 /** 手动刷新模型目录：登记预检请求，listener 下一拍心跳执行，结果经轮询自动回填。 */
 export function useRefreshModelSelection(agentId: AgentId) {
   const qc = useQueryClient();

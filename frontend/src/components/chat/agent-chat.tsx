@@ -53,6 +53,10 @@ export interface AgentChatProps {
     failure: MessageFailure;
   }) => void;
   retryingFailure?: boolean;
+  /** 覆盖失效时的一键恢复：清除 selected_value，恢复跟随本地默认。 */
+  onResetModelOverride?: () => void;
+  resettingModelOverride?: boolean;
+  resetModelOverrideError?: string | null;
   /** 当前用户 id：单聊里自己发的消息可撤 */
   userId?: UserId | null;
   /** 本会话 agent id：owner 可撤自己名下 agent 的消息；附件下载也按它取（群聊为 null） */
@@ -83,6 +87,9 @@ export function AgentChat({
   retrying = false,
   onRetryFailure,
   retryingFailure = false,
+  onResetModelOverride,
+  resettingModelOverride = false,
+  resetModelOverrideError = null,
   userId,
   ownAgentIds,
   agentId = null,
@@ -317,6 +324,9 @@ export function AgentChat({
                   : undefined
               }
               retryingFailure={retryingFailure}
+              onResetModelOverride={onResetModelOverride}
+              resettingModelOverride={resettingModelOverride}
+              resetModelOverrideError={resetModelOverrideError}
               blocks={parseMessageBlocks(message.meta?.blocks)}
               turnState={turnState}
               attachments={message.attachments}
@@ -348,6 +358,9 @@ export function AgentChat({
                 failure={liveFailure}
                 onRetry={requestLiveRetry}
                 retrying={retryingFailure}
+                onResetModelOverride={onResetModelOverride}
+                resettingModelOverride={resettingModelOverride}
+                resetModelOverrideError={resetModelOverrideError}
               />
             ) : null}
           </Fragment>
@@ -375,6 +388,9 @@ export function AgentChat({
           failure={liveFailure}
           onRetry={requestLiveRetry}
           retrying={retryingFailure}
+          onResetModelOverride={onResetModelOverride}
+          resettingModelOverride={resettingModelOverride}
+          resetModelOverrideError={resetModelOverrideError}
         />
       ) : null}
       {/* 流式气泡也钉在列表末尾，但不会错位：在线时 `running` 禁用发送

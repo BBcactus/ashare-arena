@@ -1495,3 +1495,182 @@ async def test_run_acp_legacy_restricted_mode_selects_allow_once_not_always(
     assert full.ok, full.stderr
     assert full.permission_mode == "bypassPermissions"
     assert "opt-always" in "".join(full_texts)
+
+
+# ---------------------------------------------------------------- 会话通知（config/mode/commands）
+
+
+def test_mapper_records_config_mode_and_commands_notifications_read_only() -> None:
+    """config_option_update/current_mode_update 更新观测；commands 只读记录；未知通知安全忽略。"""
+    from app.agent.listener.acp.transport import (
+        ModelOverrideInvalid,
+        validate_config_value,
+    )
+
+    mapper = AcpMapper("dsh")
+    raw_options = [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "m1",
+            "options": [{"value": "m1", "name": "M1"}, {"value": "m2", "name": "M2"}],
+        }
+    ]
+    assert mapper.map_update(_update("config_option_update", configOptions=raw_options)) == []
+    assert mapper.last_config_updated is True and mapper.last_mode_updated is False
+    assert mapper.config_options is not None and mapper.config_options[0]["currentValue"] == "m1"
+
+    # 第二次通知覆盖状态；currentValue 变到 m2。
+    raw_options[0]["currentValue"] = "m2"
+    assert mapper.map_update(_update("config_option_update", configOptions=raw_options)) == []
+    assert mapper.config_options[0]["currentValue"] == "m2"
+
+    assert mapper.map_update(_update("current_mode_update", currentModeId=" plan ")) == []
+    assert mapper.last_mode_updated is True and mapper.last_config_updated is False
+    assert mapper.current_mode_id == "plan"
+
+    # 空/非法 mode 与畸形 config 不更新状态，也不抛异常。
+    assert mapper.map_update(_update("current_mode_update", currentModeId=" ")) == []
+    assert mapper.last_mode_updated is False and mapper.current_mode_id == "plan"
+    assert mapper.map_update(_update("config_option_update", configOptions="not-a-list")) == []
+    assert mapper.last_config_updated is False and mapper.config_options[0]["currentValue"] == "m2"
+
+    # available_commands_update 只读记录 name/description（不启停本地工具/skills）。
+    assert mapper.map_update(
+        _update(
+            "available_commands_update",
+            availableCommands=[
+                {"name": " review ", "description": " Review code "},
+                {"name": "", "description": "ignored"},
+                {"description": "no-name"},
+                "junk",
+            ],
+        )
+    ) == []
+    assert mapper.last_commands_updated is True
+    assert mapper.available_commands == [{"name": "review", "description": "Review code"}]
+
+    # 未知通知安全忽略并清掉上一通知的标记。
+    assert mapper.map_update(_update("some_future_update", payload={"x": 1})) == []
+    assert mapper.last_config_updated is False
+    assert mapper.last_mode_updated is False and mapper.last_commands_updated is False
+
+    # 模型覆盖失效：专用错误码 + 可操作中文提示；其他 config id 仍按原协议错误。
+    with pytest.raises(ModelOverrideInvalid) as missing:
+        validate_config_value(mapper.config_options or [], "model", "gone")
+    assert missing.value.code == "model_override_invalid"
+    assert "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认" in str(missing.value)
+    with pytest.raises(ModelOverrideInvalid):
+        validate_config_value([], "model", "m1")
+    with pytest.raises(Exception) as other:
+        validate_config_value(mapper.config_options or [], "reasoning_effort", "high")
+    assert type(other.value).__name__ == "AcpProtocolError"
+    assert "adapter 未广告 config option" in str(other.value)
+
+
+def test_classify_error_stale_model_override_is_dedicated_code() -> None:
+    from app.agent.domain.model_selection import (
+        MODEL_OVERRIDE_INVALID_CODE,
+        invalid_override_message,
+    )
+
+    assert classify_error(invalid_override_message()) == MODEL_OVERRIDE_INVALID_CODE
+    assert classify_error(invalid_override_message("adapter 未广告 model")) == MODEL_OVERRIDE_INVALID_CODE
+    assert classify_error("protocol error") == "protocol"
+
+
+async def test_run_acp_config_option_update_persists_observation_without_changing_mode(
+    tmp_path: Path,
+) -> None:
+    """fake adapter 在 prompt 中推 config_option_update/mode/commands：目录刷新、模式不越权。"""
+    script = tmp_path / "fake_notify_acp.py"
+    script.write_text(
+        "import json, sys\n"
+        "def send(obj): print(json.dumps(obj), flush=True)\n"
+        "configs = [\n"
+        " {'id':'model','name':'Model','category':'model','type':'select','currentValue':'m1',\n"
+        "  'options':[{'value':'m1','name':'M1'},{'value':'m2','name':'M2'}]},\n"
+        "]\n"
+        "sid=''\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[],\n"
+        "              'agentCapabilities':{'sessionCapabilities':{'resume':{}}}}})\n"
+        "    elif m=='session/new':\n"
+        "        sid='sess-notify'\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'configOptions':configs,\n"
+        "              'modes':{'currentModeId':'default','availableModes':[{'id':'default'},{'id':'plan'}]}}})\n"
+        "    elif m=='session/prompt':\n"
+        "        configs[0]['currentValue']='m2'\n"
+        "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,\n"
+        "              'update':{'sessionUpdate':'config_option_update','configOptions':configs}}})\n"
+        "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,\n"
+        "              'update':{'sessionUpdate':'current_mode_update','currentModeId':'plan'}}})\n"
+        "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,\n"
+        "              'update':{'sessionUpdate':'available_commands_update',\n"
+        "                        'availableCommands':[{'name':'review','description':'Review'}]}}})\n"
+        "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,\n"
+        "              'update':{'sessionUpdate':'future_unknown_update','x':1}}})\n"
+        "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,\n"
+        "              'update':{'sessionUpdate':'agent_message_chunk',\n"
+        "                        'content':{'type':'text','text':'ok'}}}})\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="dsh",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+    )
+    assert result.ok, result.stderr
+    assert result.config_options_observed is True
+    by_id = {item["id"]: item for item in result.config_options}
+    assert by_id["model"]["currentValue"] == "m2"
+    # current_mode_update 只记录，不改本轮权限模式/可用模式。
+    assert result.permission_mode == "default"
+    assert result.available_permission_modes == ["default", "plan"]
+
+
+async def test_run_acp_stale_model_override_fails_closed_with_actionable_error(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "fake_stale_model.py"
+    calls = tmp_path / "calls.txt"
+    script.write_text(
+        "import json, sys\n"
+        f"calls={str(calls)!r}\n"
+        "def send(obj): print(json.dumps(obj), flush=True)\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m:\n"
+        "        with open(calls,'a',encoding='utf-8') as fh: fh.write(m+'\\n')\n"
+        "    if m=='initialize':\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[],\n"
+        "              'agentCapabilities':{'sessionCapabilities':{'resume':{}}}}})\n"
+        "    elif m=='session/new':\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s',\n"
+        "              'configOptions':[{'id':'model','name':'Model','type':'select',\n"
+        "              'currentValue':'m1','options':[{'value':'m1','name':'M1'}]}]}})\n"
+        "    elif m=='session/prompt':\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        config_values={"model": "removed"},
+    )
+    assert result.ok is False
+    assert result.error_code == "model_override_invalid"
+    assert result.prompt_started is False
+    assert "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认" in result.stderr
+    assert "session/set_config_option" not in calls.read_text(encoding="utf-8").splitlines()
+    assert "session/prompt" not in calls.read_text(encoding="utf-8").splitlines()

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, ChevronDown, Cpu, Loader2, RefreshCw } from "lucide-react";
+import { Check, ChevronDown, Cpu, Loader2, RefreshCw, RotateCcw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -9,17 +9,23 @@ import {
 } from "@/components/ui/popover";
 import type { ModelSelectionResult } from "@/lib/agent-types";
 import {
+  useClearModelSelection,
   useModelSelection,
   useRefreshModelSelection,
   useSetModelSelection,
 } from "@/lib/agent-queries";
 import type { AgentId } from "@/lib/identity-ids";
 import {
+  canClearModelOverride,
   canRefreshModelCatalog,
   modelChoiceNote,
+  modelModeDetail,
+  modelModeLabel,
+  modelOverrideErrorMessage,
   modelPickerLabel,
   modelRefreshLabel,
   modelSections,
+  modelSelectionMode,
   modelSourceNote,
 } from "@/lib/model-selection";
 import { cn } from "@/lib/utils";
@@ -32,6 +38,10 @@ export interface ModelPickerPopoverProps {
   saving?: boolean;
   saveError?: string | null;
   onSelect: (value: string) => void;
+  /** 清除 owner 覆盖，恢复跟随本地默认（幂等；只清 selected_value）。 */
+  onClear?: () => void;
+  clearing?: boolean;
+  clearError?: string | null;
   /** 手动触发执行端预检（仅 `preflight_supported` 时展示）。 */
   onRefresh?: () => void;
   refreshing?: boolean;
@@ -49,6 +59,9 @@ export function ModelPickerPopover({
   saving = false,
   saveError = null,
   onSelect,
+  onClear,
+  clearing = false,
+  clearError = null,
   onRefresh,
   refreshing = false,
   refreshError = null,
@@ -61,6 +74,31 @@ export function ModelPickerPopover({
   const sourceNote = modelSourceNote(view);
   const refreshable = canRefreshModelCatalog(view) && Boolean(onRefresh);
   const refreshPending = Boolean(view?.refresh_pending || refreshing);
+  const mode = modelSelectionMode(view);
+  const modeLabel = modelModeLabel(view);
+  const modeDetail = modelModeDetail(view);
+  const overrideInvalid = Boolean(view && mode === "override" && !view.selection_valid);
+  const overrideError = modelOverrideErrorMessage(view);
+  const clearable = canClearModelOverride(view) && Boolean(onClear);
+  const clearButton = (variant: "ghost" | "outline") =>
+    clearable ? (
+      <Button
+        type="button"
+        size="sm"
+        variant={variant}
+        className="h-6 shrink-0 gap-1 px-1.5 text-[11px]"
+        disabled={clearing}
+        aria-label="恢复跟随本地默认"
+        onClick={onClear}
+      >
+        {clearing ? (
+          <Loader2 className="size-3 shrink-0 animate-spin" />
+        ) : (
+          <RotateCcw className="size-3 shrink-0" />
+        )}
+        恢复跟随本地默认
+      </Button>
+    ) : null;
 
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
@@ -136,17 +174,40 @@ export function ModelPickerPopover({
                   {refreshError}
                 </p>
               ) : null}
+              <div className="space-y-0.5 px-2 py-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-medium text-muted-foreground">
+                    {modeLabel}
+                  </span>
+                  {overrideInvalid ? null : clearButton("ghost")}
+                </div>
+                {modeDetail ? (
+                  <div
+                    className="truncate text-[11px] text-foreground/80"
+                    title={modeDetail}
+                  >
+                    {modeDetail}
+                  </div>
+                ) : null}
+              </div>
+              {overrideInvalid ? (
+                <div
+                  role="alert"
+                  className="space-y-1 px-2 py-1 text-[11px] text-destructive"
+                >
+                  <p>
+                    {overrideError ||
+                      "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认"}
+                  </p>
+                  {clearButton("outline")}
+                </div>
+              ) : null}
               {!supported ? (
                 <p role="status" className="px-2 py-1.5 text-xs text-muted-foreground">
                   {view.reason || "执行端未广告可切换模型"}
                 </p>
               ) : (
                 <>
-                  {!view.selection_valid ? (
-                    <p role="alert" className="px-2 py-1 text-[11px] text-destructive">
-                      当前选择已失效，请重选
-                    </p>
-                  ) : null}
                   <div className="max-h-[min(60vh,24rem)] space-y-1.5 overflow-y-auto">
                     {sections.map((section) => (
                       <div key={section.key} className="space-y-0.5">
@@ -203,6 +264,11 @@ export function ModelPickerPopover({
                   {saveError}
                 </p>
               ) : null}
+              {clearError ? (
+                <p role="alert" className="px-2 pt-1 text-[11px] text-destructive">
+                  {clearError}
+                </p>
+              ) : null}
             </>
           ) : null}
         </div>
@@ -216,6 +282,7 @@ export function ChatModelPicker({ agentId }: { agentId: AgentId }) {
   const [open, setOpen] = useState(false);
   const selection = useModelSelection(agentId);
   const mutation = useSetModelSelection(agentId);
+  const clearMutation = useClearModelSelection(agentId);
   const refreshMutation = useRefreshModelSelection(agentId);
   const loadFailed = selection.isError && !selection.data;
   const saveError =
@@ -223,6 +290,12 @@ export function ChatModelPicker({ agentId }: { agentId: AgentId }) {
       ? mutation.error.message
       : mutation.error
         ? "保存失败"
+        : null;
+  const clearError =
+    clearMutation.error instanceof Error
+      ? clearMutation.error.message
+      : clearMutation.error
+        ? "清除覆盖失败"
         : null;
   const refreshError =
     refreshMutation.error instanceof Error
@@ -241,7 +314,16 @@ export function ChatModelPicker({ agentId }: { agentId: AgentId }) {
       }}
       saving={mutation.isPending}
       saveError={saveError}
-      onSelect={(value) => mutation.mutate(value)}
+      onSelect={(value) => {
+        clearMutation.reset();
+        mutation.mutate(value);
+      }}
+      onClear={() => {
+        mutation.reset();
+        clearMutation.mutate();
+      }}
+      clearing={clearMutation.isPending}
+      clearError={clearError}
       onRefresh={() => refreshMutation.mutate()}
       refreshing={refreshMutation.isPending}
       refreshError={refreshError}
@@ -250,6 +332,7 @@ export function ChatModelPicker({ agentId }: { agentId: AgentId }) {
         setOpen(next);
         if (next) {
           mutation.reset();
+          clearMutation.reset();
           refreshMutation.reset();
           void selection.refetch();
         }

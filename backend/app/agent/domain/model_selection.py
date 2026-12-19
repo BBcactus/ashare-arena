@@ -1,12 +1,19 @@
-"""DSH ACP 自定义模型选择（协议事实归一与 fail-closed 校验）。
+"""ACP 模型选择：owner 显式覆盖（override）+ 本地观测缓存（follow_local）。
 
-模型选择只认 ACP `configOptions` 里 `id == "model"` 的 select 选项：
+本地 Agent 配置是模型选择的唯一真相；Arena 的 `agent_model_selection.selected_value`
+只表示 owner 的**显式覆盖**（不是 Arena 独立模型配置）：
 
-- 当前选中值是 **不透明字符串**（DSH `0.3.0-rc.4` 为 `JSON.stringify([provider, model])`），
-  领域层不拆解、不拼造 provider/model 语义；
-- 可选项来自最近一次执行端握手上报的广告目录，未知/未广告/尚未观测一律不可选；
-- 选中值按 agent 独立持久化，与会话 id（`agent_conversation.cli_sessions`）分离，
-  不改会话映射、不触发重建；执行端在下一轮 `session/set_config_option` 生效。
+- `selected_value IS NULL` = 跟随本地默认（follow_local）：listener 不向 ACP 传
+  `config_values={"model": ...}`，由 adapter/本地配置决定当前模型；
+- `selected_value` 非空 = 显式覆盖（override）：仅 owner 明确选择后持久化，可通过
+  `DELETE /agent/model-selection` 清除回到 follow_local；
+- 目录与 `observed_current` 只是最近一次执行端握手的观测缓存，不是 Arena 配置；
+- 模型选择只认 ACP `configOptions` 里 `id == "model"` 的 select 选项：
+  - 当前选中值是 **不透明字符串**（DSH `0.3.0-rc.4` 为 `JSON.stringify([provider, model])`），
+    领域层不拆解、不拼造 provider/model 语义；
+  - 可选项来自最近一次执行端握手上报的广告目录，未知/未广告/尚未观测一律不可选；
+  - 覆盖已失效（`selection_valid=false`，本地模型改名/移除）保持 fail-closed，
+    错误信息明确引导重选或恢复跟随本地默认。
 """
 
 from __future__ import annotations
@@ -28,6 +35,24 @@ OBSERVED_SOURCES = (OBSERVED_SOURCE_TURN, OBSERVED_SOURCE_PREFLIGHT)
 PREFLIGHT_CAPABILITY = "model_catalog_preflight"
 #: 手动刷新模型目录的最小冷却秒数（服务端限频，429 带 Retry-After）。
 REFRESH_COOLDOWN_SECONDS = 60.0
+#: 模式：`selected_value` 为空 = 跟随本地默认（不向 ACP 传 model）；非空 = owner 显式覆盖。
+MODE_FOLLOW_LOCAL = "follow_local"
+MODE_OVERRIDE = "override"
+#: 失效覆盖的结构化错误码（视图 `override_error` / 执行端失败 `error_code` 共用）。
+MODEL_OVERRIDE_INVALID_CODE = "model_override_invalid"
+MODEL_OVERRIDE_INVALID_MESSAGE = (
+    "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认"
+)
+
+
+def invalid_override_message(detail: str = "") -> str:
+    """失效覆盖的可操作中文提示（可选补充协议细节）。"""
+    detail = _text(detail, 256)
+    return (
+        f"{MODEL_OVERRIDE_INVALID_MESSAGE}（{detail}）"
+        if detail
+        else MODEL_OVERRIDE_INVALID_MESSAGE
+    )
 
 
 def _text(value: Any, limit: int = 256) -> str:
@@ -240,17 +265,29 @@ def build_model_selection_view(record: Mapping[str, Any] | None) -> dict[str, An
         refresh_requested_at is not None
         and (refresh_acked_at is None or refresh_requested_at > refresh_acked_at)
     )
+    mode = MODE_OVERRIDE if selected_value else MODE_FOLLOW_LOCAL
+    override_error: dict[str, Any] | None = None
+    if selected_value and not selection_valid:
+        override_error = {
+            "code": MODEL_OVERRIDE_INVALID_CODE,
+            "message": invalid_override_message(),
+            "action": "reselect_or_follow_local",
+            "selected_value": selected_value,
+            "observed_current_value": observed_current_value,
+        }
     return {
         "source": DEFAULT_SOURCE,
         "supported": supported,
         "status": status,
         "reason": reason,
+        "mode": mode,
         "selected_value": selected_value,
         "selected": selected,
         "observed_current": observed_current,
         "effective": effective,
         "pending": pending,
         "selection_valid": selection_valid if selected_value else True,
+        "override_error": override_error,
         "groups": catalog["groups"],
         "models": models,
         "observed_at": observed_at,
@@ -303,6 +340,10 @@ __all__ = [
     "DEFAULT_SOURCE",
     "MAX_MODEL_VALUE_CHARS",
     "MODEL_CONFIG_ID",
+    "MODEL_OVERRIDE_INVALID_CODE",
+    "MODEL_OVERRIDE_INVALID_MESSAGE",
+    "MODE_FOLLOW_LOCAL",
+    "MODE_OVERRIDE",
     "OBSERVED_SOURCES",
     "OBSERVED_SOURCE_PREFLIGHT",
     "OBSERVED_SOURCE_TURN",
@@ -311,6 +352,7 @@ __all__ = [
     "build_model_selection_view",
     "catalog_from_options",
     "find_model_option",
+    "invalid_override_message",
     "listener_supports_preflight",
     "normalize_observed_source",
     "normalize_selected_value",

@@ -85,6 +85,14 @@ class SqlModelSelectionRepository:
             )
         )
 
+    async def clear_model_selection(self, *, agent_id: UUID) -> None:
+        """清除 owner 覆盖（幂等）：selected_value 回到 NULL = 跟随本地默认。"""
+        await self.session.execute(
+            update(AgentModelSelection)
+            .where(AgentModelSelection.agent_id == agent_id)
+            .values(selected_value=None, updated_at=datetime.now(UTC))
+        )
+
     async def report_model_options(
         self,
         *,

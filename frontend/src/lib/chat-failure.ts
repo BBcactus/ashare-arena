@@ -32,6 +32,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   session_gone: "会话已失效",
   crash: "执行崩溃",
   protocol: "协议错误",
+  model_override_invalid: "模型覆盖已失效",
   token_cutoff: "超出 token 上限",
   listener_stopped: "listener 已停止",
   unexecuted: "未执行",
@@ -111,6 +112,13 @@ export function failureHeadline(failure: MessageFailure): string {
   if (failure.code === "quota") return "本轮失败 · 额度不足";
   if (failure.code === "rate_limit") return "本轮失败 · 触发限流";
   return "本轮失败";
+}
+
+/** 覆盖已失效（后端 `model_override_invalid`）：需要选择器重选或清除覆盖，不能原样重发。 */
+export function isModelOverrideInvalid(
+  failure: Pick<MessageFailure, "code"> | null | undefined,
+): boolean {
+  return failure?.code === "model_override_invalid";
 }
 
 /** 恢复前的确定性提示：prompt 已提交时绝不能写成「失败后重试即可」。 */

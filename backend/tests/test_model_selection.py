@@ -9,6 +9,7 @@ from uuid import UUID
 import pytest
 
 from app.agent.application.model_selection import (
+    ClearModelSelection,
     GetModelSelection,
     ReportModelOptions,
     RequestModelRefresh,
@@ -16,6 +17,10 @@ from app.agent.application.model_selection import (
     model_selection_snapshot,
 )
 from app.agent.domain.model_selection import (
+    MODE_FOLLOW_LOCAL,
+    MODE_OVERRIDE,
+    MODEL_OVERRIDE_INVALID_CODE,
+    MODEL_OVERRIDE_INVALID_MESSAGE,
     OBSERVED_SOURCE_PREFLIGHT,
     OBSERVED_SOURCE_TURN,
     PREFLIGHT_CAPABILITY,
@@ -99,6 +104,10 @@ class _MemoryRepo:
     async def set_model_selection(self, *, agent_id: UUID, value: str) -> None:
         assert agent_id == AGENT_ID
         self.record["selected_value"] = value
+
+    async def clear_model_selection(self, *, agent_id: UUID) -> None:
+        assert agent_id == AGENT_ID
+        self.record["selected_value"] = None
 
     async def listener_capabilities(self, *, agent_id: UUID) -> list[str]:
         assert agent_id == AGENT_ID
@@ -250,10 +259,18 @@ def test_grouped_catalog_roundtrip_selection_and_invalid_removal() -> None:
     )
     stale = asyncio.run(GetModelSelection(repo).execute(agent_id=AGENT_ID))
     assert stale["selected_value"] == CUSTOM
+    assert stale["mode"] == MODE_OVERRIDE
     assert stale["selected"]["advertised"] is False
     assert stale["selection_valid"] is False
     assert stale["pending"] is True and stale["supported"] is True
     assert stale["observed_current"]["value"] == PRO
+    assert stale["override_error"] == {
+        "code": MODEL_OVERRIDE_INVALID_CODE,
+        "message": MODEL_OVERRIDE_INVALID_MESSAGE,
+        "action": "reselect_or_follow_local",
+        "selected_value": CUSTOM,
+        "observed_current_value": PRO,
+    }
     with pytest.raises(InvalidArgument):
         require_selectable(stale, CUSTOM)
     assert build_model_selection_view({})["status"] == "unknown"
@@ -405,3 +422,81 @@ def test_refresh_request_requires_preflight_capability_cli_and_cooldown() -> Non
     )
     assert again["refresh_pending"] is True
     assert again["refresh_requested_at"] == 2060.0
+
+
+def test_follow_local_default_override_and_idempotent_clear_preserve_observation() -> None:
+    """默认跟随本地（selected_value=None）不发 model；清除只移除显式覆盖，保留目录观测。"""
+    repo = _MemoryRepo()
+    asyncio.run(
+        ReportModelOptions(repo).execute(
+            agent_id=AGENT_ID,
+            config_options=RAW_OPTIONS,
+            observed=True,
+            transport="acp",
+            cli="dsh",
+        )
+    )
+    initial = asyncio.run(GetModelSelection(repo).execute(agent_id=AGENT_ID))
+    assert initial["mode"] == MODE_FOLLOW_LOCAL
+    assert initial["selected_value"] is None
+    assert initial["selected"] is None and initial["override_error"] is None
+    assert initial["effective"]["value"] == DEFAULT
+    assert initial["observed_current"]["value"] == DEFAULT
+    assert initial["pending"] is False and initial["selection_valid"] is True
+
+    selected = asyncio.run(
+        SetModelSelection(repo).execute(agent_id=AGENT_ID, value=CUSTOM)
+    )
+    assert selected["mode"] == MODE_OVERRIDE
+    assert selected["selected_value"] == CUSTOM and selected["override_error"] is None
+
+    observed_before = repo.record["observed_at"], repo.record["config_options"]
+    cleared = asyncio.run(ClearModelSelection(repo).execute(agent_id=AGENT_ID))
+    assert cleared["cleared"] is True
+    assert cleared["mode"] == MODE_FOLLOW_LOCAL
+    assert cleared["selected_value"] is None and cleared["override_error"] is None
+    assert cleared["selection_valid"] is True and cleared["pending"] is False
+    assert cleared["effective"]["value"] == DEFAULT
+    assert cleared["observed_current"]["value"] == DEFAULT
+    assert (repo.record["observed_at"], repo.record["config_options"]) == observed_before
+    assert "跟随本地默认" in cleared["message"] and "下一轮生效" in cleared["message"]
+
+    again = asyncio.run(ClearModelSelection(repo).execute(agent_id=AGENT_ID))
+    assert again["cleared"] is False
+    assert again["mode"] == MODE_FOLLOW_LOCAL and again["selected_value"] is None
+    assert "无需清除" in again["message"]
+    assert (repo.record["observed_at"], repo.record["config_options"]) == observed_before
+
+
+def test_clear_stale_override_restores_valid_follow_local_without_touching_catalog() -> None:
+    repo = _MemoryRepo()
+    asyncio.run(
+        ReportModelOptions(repo).execute(
+            agent_id=AGENT_ID, config_options=RAW_OPTIONS, observed=True, transport="acp", cli="dsh"
+        )
+    )
+    asyncio.run(SetModelSelection(repo).execute(agent_id=AGENT_ID, value=CUSTOM))
+    trimmed = [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": PRO,
+            "options": [{"value": PRO, "name": "DeepSeek V4 Pro"}],
+        }
+    ]
+    asyncio.run(
+        ReportModelOptions(repo).execute(
+            agent_id=AGENT_ID, config_options=trimmed, observed=True, transport="acp", cli="dsh"
+        )
+    )
+    stale = asyncio.run(GetModelSelection(repo).execute(agent_id=AGENT_ID))
+    assert stale["selection_valid"] is False and stale["override_error"]["code"] == MODEL_OVERRIDE_INVALID_CODE
+    assert stale["override_error"]["observed_current_value"] == PRO
+
+    cleared = asyncio.run(ClearModelSelection(repo).execute(agent_id=AGENT_ID))
+    assert cleared["cleared"] is True and cleared["mode"] == MODE_FOLLOW_LOCAL
+    assert cleared["selection_valid"] is True and cleared["override_error"] is None
+    assert cleared["observed_current"]["value"] == PRO and cleared["effective"]["value"] == PRO
+    assert [m["value"] for m in cleared["models"]] == [PRO]

@@ -88,7 +88,7 @@ code_anchor: [frontend]
   - 五项偏好 `{showTools, showThinking, showTokens, hideProcessOnEnd, queueMode}` 同存 `localStorage` 的 `ashare.chat.display`，读写包 `try/catch`（无痕模式会抛），坏 JSON/缺字段/非法枚举逐字段回默认（旧版只存过四键时 `hideProcessOnEnd` 缺失回 `false`）；纯函数在 `lib/chat-display.ts`，测试 `chat-display.test.ts`。偏好文案更新为「完成后隐藏过程」但存储字段名不变，旧用户已保存的开关状态继续生效。
   - 私聊与群聊历史消息共用 `components/chat/turn-blocks-view.tsx`（`resolveTurnBlocks` / `TurnLead` / `TurnTrail`）渲染 thinking、tools、cards 与 usage；群聊保留引用块与提及渲染增量，引用操作仍只群聊可用。
 - **header 授权弹层**：`ChatHeader` 只常显名字 + 启用状态 + 在线/离线 + 自动级别；角色、记忆空间、mandate（单票上限 / 当日亏损熔断 / 每日交易）、dev 模式收进点击头像弹出的 `Popover`。这些是「想知道才点」的信息，常驻一行会把 header 撑成说明书（`frontend/CLAUDE.md` §0.1）。
-- **模型切换器**：`ChatHeader` 右侧常驻紧凑的 `ChatModelPicker`（`components/chat/chat-model-picker.tsx` + `lib/model-selection.ts`），触发器直接显示当前生效模型；弹层按服务端最近一次执行端观测到的 `configOptions.model` 分组列出自定义模型，点选后 `PUT /api/v1/agent/model-selection` 持久化，刷新仍保留；仅对下一轮 `session/set_config_option` 生效，不改会话 id / 聊天记录，运行中当前轮不受影响。`unknown` / `unsupported` 只展示原因、不列假选项，失效选择明确提示重选；各行上方显示当前目录来源（`observed_source`：执行端预检 / 对话握手）；仅当 `preflight_supported`（listener 上报 `model_catalog_preflight` 能力）时显示「刷新模型目录」按钮，点击 `POST /api/v1/agent/model-selection/refresh` 由执行端空闲预检回填，待回执/提交中按钮禁用并显示「预检中」，失败就地展示服务端错误（429/409 等）；不支持预检（如 DSH）不显示假刷新按钮。选择器复用 shadcn `Button` / `Popover` / `Alert`，移动端宽度受 `max-w-[42vw]` 与 `max-w-[calc(100vw-2rem)]` 限制，不挤占标题或产生横向滚动。
+- **模型切换器**：`ChatHeader` 右侧常驻紧凑的 `ChatModelPicker`（`components/chat/chat-model-picker.tsx` + `lib/model-selection.ts`），触发器直接显示当前生效/覆盖的模型；弹层上方显示当前模式（`follow_local` 跟随本地默认 / `override` 已覆盖本地默认）与本地观测当前值/覆盖值，覆盖态提供「恢复跟随本地默认」按钮（`DELETE /api/v1/agent/model-selection`，幂等、保留观测缓存）。按服务端最近一次观测到的 `configOptions.model` 分组列出自定义模型，点选后 `PUT /api/v1/agent/model-selection` 持久化为 owner 显式覆盖，刷新仍保留；仅对下一轮 `session/set_config_option` 生效，不改会话 id / 聊天记录，运行中当前轮不受影响。`unknown` / `unsupported` 只展示原因、不列假选项；覆盖已失效（`selection_valid=false`）时展示服务端 `override_error` 可操作中文错误与一键「恢复跟随本地默认/重选」入口，不静默退化；失败轮次行对 `model_override_invalid` 显示专用分类与重置入口，不误报「结果不确定/可重试」。各行上方显示当前目录来源（`observed_source`：执行端预检 / 对话握手）；仅当 `preflight_supported`（listener 上报 `model_catalog_preflight` 能力）时显示「刷新模型目录」按钮，点击 `POST /api/v1/agent/model-selection/refresh` 由执行端空闲预检回填，待回执/提交中按钮禁用并显示「预检中」，失败就地展示服务端错误（429/409 等）；不支持预检（如 DSH）不显示假刷新按钮。选择器复用 shadcn `Button` / `Popover` / `Alert`，移动端宽度受 `max-w-[42vw]` 与 `max-w-[calc(100vw-2rem)]` 限制，不挤占标题或产生横向滚动。
 
 ### 2.3 输入栏
 
@@ -140,7 +140,7 @@ code_anchor: [frontend]
 | 活动流的筛选/归属纯函数（分类 + agent 双维度、agent 名回落） | `lib/activity-feed.ts` |
 | 跨 agent 活动流（群聊/空会话时 `/my/activity`，带 agent 下拉） | `pages/ChatPage.tsx`、`useMyActivity`（`lib/user-queries.ts`） |
 | agent 身份头（mandate / 在线 / auto_level） | `components/chat/chat-header.tsx` |
-| ACP 自定义模型切换（当前模型可见 / 刷新持久 / 仅下一轮生效 / unknown·unsupported fail-closed / 来源标注与预检能力门控的手动刷新） | `components/chat/chat-model-picker.tsx`、`lib/model-selection.ts`、`lib/agent-queries.ts` |
+| ACP 自定义模型切换（跟随本地默认/显式覆盖/清除恢复 / 观测当前值与覆盖区分 / 失效可操作错误与重置 / 仅下一轮生效 / unknown·unsupported fail-closed / 来源标注与预检能力门控的手动刷新） | `components/chat/chat-model-picker.tsx`、`lib/model-selection.ts`、`lib/chat-failure.ts`、`lib/agent-queries.ts` |
 
 ### 3.2 缺口（本文要补的）
 

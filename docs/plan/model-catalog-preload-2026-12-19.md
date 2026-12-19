@@ -119,6 +119,27 @@ code_anchor: [backend/app/agent/domain/model_selection.py, backend/app/agent/app
 - **已落地**：`backend/app/agent/listener/acp/dsh_config.py` 只读 `$DSH_HOME`（非空否则 `~/.dsh`）的 profile/home patch（不读凭据文件），按 `sdk < web < headless < desktop` 合并 provider 路由与默认模型，把本地配置无损翻译为最小临时 `--patch` 输入追加到 `dsh --profile acp`（系统临时目录、进程退出清理，不写 Arena 持久目录/不另设独立模型或凭据配置；active acp/home 显式配置优先；`ARENA_DSH_INHERIT_MODELS` 可关闭；解析/写入失败 fail-closed）。实现与验证见 `docs/changelog.md` item 552。
 - **不变**：模型目录仍只来自 `session/new`/`session/resume` 广告的 `configOptions`；本地 profile 集成**不**作为目录来源、不参与 `require_selectable`、不新增「刷新」入口；DSH 仍无 `session/options`。ACP `AcpConfig` 无 `reasoningEffort` 字段，桌面推理档位不随临时翻译输入传递；桌面 UI/工具/MCP 插件配置不在模型翻译范围。
 
+### 2.6 后续落地补充：模型选择跟随本地默认/清除覆盖 + ACP 通知（item #556）
+
+- **原则**：本地 Agent 配置是唯一真相，Arena 不另设独立模型配置、不解析本地配置文件生成目录。
+  `agent_model_selection.selected_value` 仅表示 owner 显式覆盖（`mode=override`），NULL（默认）=`mode=follow_local`：
+  listener 不向 adapter 传 `config_values={"model": ...}`，由 adapter/本地配置决定；`config_options`/`observed_*`
+  只是握手/通知/预检观测缓存。无需 DB 迁移（既有列可空）。
+- **API**：`GET /agent/model-selection` 新增 `mode`（`follow_local`/`override`）与 `override_error`（`code=model_override_invalid`、
+  可操作提示、`action=reselect_or_follow_local`、当前 `observed_current`）；`PUT` 保持显式覆盖；新增幂等
+  `DELETE /agent/model-selection`（owner，清回 NULL、保留观测缓存，审计 `chat.model_selection.clear`；已跟随时
+  `cleared:false`）。覆盖失效（目录不含已选值/未知/不支持）保持 fail-closed：daemon 调 adapter 前直接返回
+  `error_code=model_override_invalid`，不重试/不降级/不自动清覆盖。
+- **ACP 通知**：`AcpMapper.map_update` 解析 `config_option_update`（更新会话 `configOptions` 观测，`config_options_observed=true`）与
+  `current_mode_update`（只记录通知值，不改本轮权限模式/门控）；`available_commands_update` 只读记录命令名/描述
+  （不启停本地工具/skills、不伪造 DSH 能力）；未知通知忽略。native 常驻连接把通知写回该会话状态并刷新后续/轮末
+  `report_model_options`；streaming 同步更新本轮 `RunResult.config_options`。通知仍记 `turn_session`，不产生虚假预检来源。
+- **前端**：模型选择器展示当前 `mode`（跟随本地默认/已覆盖本地默认）、本地观测当前值与覆盖值；提供「恢复跟随本地默认」
+  一键清除；失效覆盖与 `model_override_invalid` 失败行展示可操作中文错误与重置入口，不静默退化。
+- **边界**：DSH 仍无 `session/options` 预检，首轮前目录 `unknown`；继承 overlay 只翻译 provider/显式默认模型，profile
+  变更需 overlay/argv 变化触发 native 换进程或重启；临时 overlay 为系统临时目录、硬崩可能残留（由系统清理）。
+  本节为落地追加记录；其余章节是调研时点快照，最新口径以 `docs/agent-listener.md` §13.8 为准。
+
 ## 3. 方案比较
 
 ### 3.1 候选

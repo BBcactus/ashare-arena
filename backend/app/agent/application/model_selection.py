@@ -75,6 +75,28 @@ class SetModelSelection:
         return result
 
 
+class ClearModelSelection:
+    """清除 owner 模型覆盖，恢复跟随本地默认（幂等，不动观测缓存/会话映射）。"""
+
+    def __init__(self, repository: ModelSelectionRepositoryPort) -> None:
+        self.repository = repository
+
+    async def execute(self, *, agent_id: UUID) -> dict[str, Any]:
+        current = await self.repository.get_model_selection(agent_id=agent_id)
+        raw = current.get("selected_value")
+        had_override = isinstance(raw, str) and bool(raw.strip())
+        await self.repository.clear_model_selection(agent_id=agent_id)
+        updated = await self.repository.get_model_selection(agent_id=agent_id)
+        result = await _decorate(self.repository, updated)
+        result["cleared"] = had_override
+        result["message"] = (
+            "已清除模型覆盖，恢复跟随本地默认；从下一轮生效"
+            if had_override
+            else "当前已跟随本地默认，无需清除"
+        )
+        return result
+
+
 class ReportModelOptions:
     """listener 握手后上报执行端广告的 configOptions（含来源与「未观测」事实）。"""
 
@@ -225,6 +247,7 @@ def model_selection_snapshot(view: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 __all__ = [
+    "ClearModelSelection",
     "GetModelSelection",
     "ReportModelOptions",
     "RequestModelRefresh",

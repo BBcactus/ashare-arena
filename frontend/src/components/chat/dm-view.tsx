@@ -33,6 +33,7 @@ import {
   useCancelChatQueueItem,
   useCancelTurn,
   useChatQueue,
+  useClearModelSelection,
   useEditChatQueueItem,
   usePromoteChatQueueItem,
   useRecallChatMessage,
@@ -71,6 +72,13 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
   const markRead = useMarkDmRead();
   const recall = useRecallChatMessage(agentId);
   const runCommand = useRunChatCommand(agentId);
+  const clearModelOverride = useClearModelSelection(agentId);
+  const resetModelOverrideError =
+    clearModelOverride.error instanceof Error
+      ? clearModelOverride.error.message
+      : clearModelOverride.error
+        ? "清除模型覆盖失败"
+        : null;
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -330,6 +338,9 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
             recallingId={recall.isPending ? recall.variables ?? null : null}
             onRetryFailure={setRecoverFailure}
             retryingFailure={recoveringFailure}
+            onResetModelOverride={() => clearModelOverride.mutate()}
+            resettingModelOverride={clearModelOverride.isPending}
+            resetModelOverrideError={resetModelOverrideError}
             hasOlder={chat.hasOlder}
             loadingOlder={chat.loadingOlder}
             olderError={chat.olderError}

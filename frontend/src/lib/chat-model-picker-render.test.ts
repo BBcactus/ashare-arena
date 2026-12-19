@@ -102,12 +102,14 @@ function view(patch: Partial<ModelSelectionResult> = {}): ModelSelectionResult {
     supported: true,
     status: "supported",
     reason: "",
+    mode: "follow_local",
     selected_value: null,
     selected: null,
     observed_current: FLASH,
     effective: FLASH,
     pending: false,
     selection_valid: true,
+    override_error: null,
     groups: [
       { group: "deepseek-official", name: "DeepSeek", options: [FLASH, PRO] },
       { group: "custom-gateway", name: "Custom Gateway", options: [CUSTOM] },
@@ -177,9 +179,64 @@ test("未知/不支持：只显示原因，不把目录或残留值漏成可点�
   }
 });
 
+test("模式与清除：跟随本地默认无清除按钮；覆盖显示覆盖/本地当前并给恢复入口", () => {
+  const follow = render();
+  assert.ok(follow.includes("跟随本地默认"));
+  assert.ok(follow.includes("本地当前 DeepSeek V4 Flash"));
+  assert.ok(!follow.includes("恢复跟随本地默认"));
+
+  const cleared: string[] = [];
+  const override = render({
+    view: view({
+      mode: "override",
+      selected_value: CUSTOM.value,
+      selected: CUSTOM,
+      effective: CUSTOM,
+      pending: true,
+    }),
+    onClear: () => cleared.push("clear"),
+  });
+  assert.ok(override.includes("已覆盖本地默认"));
+  assert.ok(
+    override.includes("覆盖为 My Custom Model · 本地当前 DeepSeek V4 Flash"),
+  );
+  assert.match(override, /aria-label="恢复跟随本地默认"/);
+  assert.equal(cleared.length, 0);
+});
+
+test("失效覆盖：显示可操作中文错误与重置入口，不显示原样重发式误导", () => {
+  const html = render({
+    view: view({
+      mode: "override",
+      selected_value: CUSTOM.value,
+      selected: { ...CUSTOM, advertised: false },
+      effective: CUSTOM,
+      selection_valid: false,
+      pending: true,
+      override_error: {
+        code: "model_override_invalid",
+        message: "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认",
+        action: "reselect_or_follow_local",
+        selected_value: CUSTOM.value,
+        observed_current_value: FLASH.value,
+      },
+      groups: [{ group: "deepseek-official", name: "DeepSeek", options: [FLASH] }],
+      models: [FLASH],
+    }),
+    onClear() {},
+  });
+  assert.ok(
+    html.includes("当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认"),
+  );
+  assert.match(html, /role="alert"[^>]*>.*恢复跟随本地默认/s);
+  assert.ok(html.includes("已失效"));
+  assert.ok(html.includes("已覆盖本地默认"));
+});
+
 test("失效选择明确提醒，保存中禁用选项，保存/读取失败如实显示", () => {
   const stale = render({
     view: view({
+      mode: "override",
       selected_value: CUSTOM.value,
       selected: { ...CUSTOM, advertised: false },
       selection_valid: false,
@@ -188,10 +245,14 @@ test("失效选择明确提醒，保存中禁用选项，保存/读取失败如�
     }),
     saving: true,
     saveError: "模型选择已失效",
+    clearError: "清除模型覆盖失败",
   });
-  assert.ok(stale.includes("当前选择已失效，请重选"));
+  assert.ok(
+    stale.includes("当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认"),
+  );
   assert.ok(stale.includes("保存中…"));
   assert.ok(stale.includes("模型选择已失效"));
+  assert.ok(stale.includes("清除模型覆盖失败"));
   assert.match(stale, /<button[^>]*disabled=""/);
 
   const failed = render({ view: undefined, loadFailed: true, onRetry() {} });

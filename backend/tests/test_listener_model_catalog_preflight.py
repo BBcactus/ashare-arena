@@ -816,3 +816,110 @@ async def test_api_refresh_requires_preflight_capability_is_audited_rate_limited
         dsh = await api_client.post("/api/v1/agent/model-selection/refresh")
         assert dsh.status_code == 409, dsh.text
         assert _fact(dsh.json())["detail"]["cli"] == "dsh"  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_api_override_mode_stale_error_and_owner_audited_idempotent_clear(
+    api_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _model_selection_api_env(api_client, monkeypatch) as env:
+        env.set_identity(env.owner_identity)
+        initial = _fact((await api_client.get("/api/v1/agent/model-selection")).json())["fact"]
+        assert initial["mode"] == "follow_local"
+        assert initial["selected_value"] is None and initial["override_error"] is None
+
+        reported = await api_client.post(
+            "/api/v1/agent/model-selection/observed",
+            json={
+                "config_options": _CODEX_RAW,
+                "observed": True,
+                "transport": "acp",
+                "cli": "codex",
+                "at": 3000.0,
+            },
+        )
+        assert reported.status_code == 200, reported.text
+        gpt5 = '["openai","gpt-5"]'
+        default = '["openai","gpt-5-codex"]'
+        chosen = await api_client.put("/api/v1/agent/model-selection", json={"value": gpt5})
+        assert chosen.status_code == 200, chosen.text
+        override = _fact(chosen.json())["fact"]
+        assert override["mode"] == "override" and override["selected_value"] == gpt5
+        assert override["selection_valid"] is True and override["override_error"] is None
+
+        # agent apikey 不能清除 owner 覆盖（403，不落审计）。
+        env.set_identity(env.identity)
+        forbidden = await api_client.request("DELETE", "/api/v1/agent/model-selection")
+        assert forbidden.status_code == 403, forbidden.text
+        assert await env.audit_rows("chat.model_selection.clear") == []
+        assert (await env.db_row()).selected_value == gpt5
+
+        # 本地目录变更后不再广告已覆盖的 gpt-5：显式覆盖失效但保留，给出可操作错误。
+        trimmed = [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": default,
+                "options": [{"value": default, "name": "GPT-5 Codex"}],
+            }
+        ]
+        env.set_identity(env.identity)
+        stale_report = await api_client.post(
+            "/api/v1/agent/model-selection/observed",
+            json={
+                "config_options": trimmed,
+                "observed": True,
+                "transport": "acp",
+                "cli": "codex",
+                "at": 3100.0,
+            },
+        )
+        assert stale_report.status_code == 200, stale_report.text
+        stale = _fact((await api_client.get("/api/v1/agent/model-selection")).json())["fact"]
+        assert stale["mode"] == "override" and stale["selection_valid"] is False
+        assert stale["override_error"] == {
+            "code": "model_override_invalid",
+            "message": "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认",
+            "action": "reselect_or_follow_local",
+            "selected_value": gpt5,
+            "observed_current_value": default,
+        }
+
+        # owner 清除覆盖：回到 follow_local，保留观测缓存与目录，审计落 owner。
+        env.set_identity(env.owner_identity)
+        cleared_resp = await api_client.request("DELETE", "/api/v1/agent/model-selection")
+        assert cleared_resp.status_code == 200, cleared_resp.text
+        cleared = _fact(cleared_resp.json())["fact"]
+        assert cleared["cleared"] is True and cleared["mode"] == "follow_local"
+        assert cleared["selected_value"] is None and cleared["selection_valid"] is True
+        assert cleared["override_error"] is None
+        assert cleared["observed_current"]["value"] == default
+        assert cleared["effective"]["value"] == default
+        assert [m["value"] for m in cleared["models"]] == [default]
+        assert cleared["pending"] is False
+        assert "跟随本地默认" in cleared["message"]
+        row = await env.db_row()
+        assert row.selected_value is None and row.observed_at is not None
+        audits = await env.audit_rows("chat.model_selection.clear")
+        assert len(audits) == 1
+        assert audits[0].actor_type == "owner" and audits[0].result == "success"
+        assert audits[0].subject_type == "agent" and audits[0].subject_id == str(env.agent)
+        assert audits[0].detail == {
+            "cleared": True,
+            "mode": "follow_local",
+            "observed_current_value": default,
+            "observed_transport": "acp",
+        }
+
+        # 再清除一次：幂等 200，cleared=False，仍写 owner 审计且不动观测。
+        again_resp = await api_client.request("DELETE", "/api/v1/agent/model-selection")
+        assert again_resp.status_code == 200, again_resp.text
+        again = _fact(again_resp.json())["fact"]
+        assert again["cleared"] is False and again["mode"] == "follow_local"
+        assert again["selected_value"] is None and again["models"] == cleared["models"]
+        assert "无需清除" in again["message"]
+        audits_after = await env.audit_rows("chat.model_selection.clear")
+        assert len(audits_after) == 2
+        assert audits_after[1].actor_type == "owner" and audits_after[1].detail["cleared"] is False

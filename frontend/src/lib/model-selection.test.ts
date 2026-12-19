@@ -4,11 +4,16 @@ import test from "node:test";
 
 import type { ModelChoice, ModelSelectionResult } from "./agent-types.ts";
 import {
+  canClearModelOverride,
   canRefreshModelCatalog,
   modelChoiceNote,
+  modelModeDetail,
+  modelModeLabel,
+  modelOverrideErrorMessage,
   modelPickerLabel,
   modelRefreshLabel,
   modelSections,
+  modelSelectionMode,
   modelSourceNote,
 } from "./model-selection.ts";
 
@@ -35,12 +40,14 @@ function view(patch: Partial<ModelSelectionResult> = {}): ModelSelectionResult {
     supported: true,
     status: "supported",
     reason: "",
+    mode: "follow_local",
     selected_value: null,
     selected: null,
     observed_current: FLASH,
     effective: FLASH,
     pending: false,
     selection_valid: true,
+    override_error: null,
     groups: [
       { group: "deepseek-official", name: "DeepSeek", options: [FLASH, PRO] },
       { group: "custom-gateway", name: "Custom Gateway", options: [CUSTOM] },
@@ -122,6 +129,75 @@ test("modelChoiceNote 区分已选待生效、运行中与失效", () => {
   });
   assert.equal(modelChoiceNote(stale, CUSTOM), "已失效");
   assert.equal(modelChoiceNote(stale, FLASH), "运行中");
+});
+
+test("模式：follow_local 不显示清除；override 显示覆盖值、本地观测值与清除入口", () => {
+  const follow = view();
+  assert.equal(modelSelectionMode(follow), "follow_local");
+  assert.equal(modelModeLabel(follow), "跟随本地默认");
+  assert.equal(modelModeDetail(follow), "本地当前 DeepSeek V4 Flash");
+  assert.equal(canClearModelOverride(follow), false);
+
+  const override = view({
+    mode: "override",
+    selected_value: CUSTOM.value,
+    selected: CUSTOM,
+    effective: CUSTOM,
+    pending: true,
+  });
+  assert.equal(modelSelectionMode(override), "override");
+  assert.equal(modelModeLabel(override), "已覆盖本地默认");
+  assert.equal(
+    modelModeDetail(override),
+    "覆盖为 My Custom Model · 本地当前 DeepSeek V4 Flash",
+  );
+  assert.equal(canClearModelOverride(override), true);
+
+  const live = view({
+    mode: "override",
+    selected_value: CUSTOM.value,
+    selected: CUSTOM,
+    observed_current: CUSTOM,
+    effective: CUSTOM,
+    pending: false,
+  });
+  assert.equal(modelModeDetail(live), "覆盖为 My Custom Model");
+  assert.equal(canClearModelOverride(live), true);
+  assert.equal(canClearModelOverride(undefined), false);
+});
+
+test("覆盖失效：给出可操作中文错误，不把失效覆盖写成合法选择", () => {
+  const stale = view({
+    mode: "override",
+    selected_value: CUSTOM.value,
+    selected: { ...CUSTOM, advertised: false },
+    selection_valid: false,
+    pending: true,
+    override_error: {
+      code: "model_override_invalid",
+      message: "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认",
+      action: "reselect_or_follow_local",
+      selected_value: CUSTOM.value,
+      observed_current_value: FLASH.value,
+    },
+  });
+  assert.equal(
+    modelOverrideErrorMessage(stale),
+    "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认",
+  );
+  assert.equal(modelOverrideErrorMessage(view()), "");
+  // 旧后端缺 override_error 时仍给同一句可操作兜底。
+  assert.equal(
+    modelOverrideErrorMessage(
+      view({
+        mode: "override",
+        selected_value: CUSTOM.value,
+        selected: { ...CUSTOM, advertised: false },
+        selection_valid: false,
+      }),
+    ),
+    "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认",
+  );
 });
 
 test("modelSourceNote / canRefreshModelCatalog / modelRefreshLabel 区分来源与预检能力", () => {

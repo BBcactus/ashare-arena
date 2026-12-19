@@ -56,6 +56,8 @@ if MODE == "claude_full":
     modes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]
 elif MODE in ("codex_partial", "auth"):
     modes = ["read-only", "workspace-write", "agent"]
+elif MODE == "notify":
+    modes = ["default", "plan"]
 else:
     modes = []
 
@@ -159,6 +161,19 @@ for raw in sys.stdin:
                     c["currentValue"] = value
             send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": configs}})
     elif method == "session/prompt":
+        if MODE == "notify":
+            state["pending"] = mid
+            configs[0]["currentValue"] = "m2"
+            update({"sessionUpdate": "config_option_update", "configOptions": configs})
+            update({"sessionUpdate": "current_mode_update", "currentModeId": "plan"})
+            update({"sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "review", "description": "Review"}]})
+            update({"sessionUpdate": "future_unknown_update", "x": 1})
+            update({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "notified"}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            state["pending"] = None
+            continue
         if MODE == "auth_prompt":
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32000, "message": "Authentication required"}})
@@ -802,3 +817,66 @@ async def test_selected_native_transport_runs_native_runtime_and_ignores_legacy_
     assert any(e.kind == "text" and "permission=opt-always" in e.payload.get("text", "") for e in events)
     await close_native_acp_runtimes()
     assert native_runtime_count() == 0
+
+
+async def test_native_runtime_notifications_refresh_config_option_and_keep_mode_gating(
+    tmp_path: Path,
+) -> None:
+    """常驻连接收到 config_option_update/current_mode_update/未知通知：观测落回并隔离复用。"""
+    command = _write_adapter(tmp_path, "notify", cli="dsh")
+    first = await run_native_acp_streaming(
+        cli="dsh",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=20,
+    )
+    assert first.ok, first.stderr
+    assert first.prompt_started is True
+    assert first.config_options_observed is True
+    by_id = {item["id"]: item for item in first.config_options}
+    assert by_id["model"]["currentValue"] == "m2"
+    # current_mode_update 只记录，不改本轮 active_permission_mode。
+    assert first.permission_mode == "default"
+    assert first.available_permission_modes == ["default", "plan"]
+
+    # 同会话复用下一轮：仍读到通知后的 configOptions，说明状态写回了常驻 session。
+    second = await run_native_acp_streaming(
+        cli="dsh",
+        command=command,
+        prompt="again",
+        cwd=tmp_path,
+        resume_session_id=first.session_id,
+        timeout=20,
+    )
+    assert second.ok, second.stderr
+    assert second.session_reused is True
+    assert second.config_options_observed is True
+    by_id2 = {item["id"]: item for item in second.config_options}
+    assert by_id2["model"]["currentValue"] == "m2"
+    assert second.permission_mode == "default"
+    methods = [e["method"] for e in _events(_log_path(command)) if e["event"] == "method"]
+    assert methods.count("session/new") == 1
+    assert methods.count("session/prompt") == 2
+    assert "session/set_mode" not in methods
+
+
+async def test_native_runtime_stale_model_override_fails_closed_before_prompt(
+    tmp_path: Path,
+) -> None:
+    command = _write_adapter(tmp_path, "notify", cli="dsh")
+    result = await run_native_acp_streaming(
+        cli="dsh",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=20,
+        config_values={"model": "removed"},
+    )
+    assert result.ok is False
+    assert result.error_code == "model_override_invalid"
+    assert result.prompt_started is False
+    assert "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认" in result.stderr
+    methods = [e["method"] for e in _events(_log_path(command)) if e["event"] == "method"]
+    assert "session/set_config_option" not in methods
+    assert "session/prompt" not in methods

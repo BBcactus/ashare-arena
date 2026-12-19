@@ -25,6 +25,11 @@ from pathlib import Path
 from typing import Any
 
 from app.agent.domain.local_tools import LOCAL_TOOLS_DISABLED_HINT
+from app.agent.domain.model_selection import (
+    MODEL_CONFIG_ID,
+    MODEL_OVERRIDE_INVALID_CODE,
+    invalid_override_message,
+)
 from app.agent.domain.web_gate import (
     WEB_DISABLED_HINT,
     is_web_tool_name,
@@ -159,6 +164,16 @@ def system_prompt_params(static_text: str) -> dict[str, Any]:
 
 class AcpProtocolError(RuntimeError):
     """adapter 不按协议回应（握手失败、session 建立失败等）。"""
+
+
+class ModelOverrideInvalid(AcpProtocolError):
+    """owner 的显式模型覆盖已失效（本地模型改名/移除或 adapter 不再广告该值）。
+
+    fail-closed：本轮不发送新模型、不静默回退到本地默认；错误文案直接告诉人下一步
+    （重选或恢复跟随本地默认），daemon/前端据 `code` 提供一键重置入口。
+    """
+
+    code = MODEL_OVERRIDE_INVALID_CODE
 
 
 class AcpAdapterExited(RuntimeError):
@@ -643,6 +658,10 @@ def map_stop_reason(
 
 def classify_error(message: str) -> str:
     """把 adapter 的错误文本归到事件 schema 的 code 里。"""
+    if "模型覆盖已失效" in message:
+        # `ModelOverrideInvalid` 的固定文案（见 domain.model_selection）：
+        # 覆盖失效是独立错误码，便于前端给「恢复跟随本地默认」入口。
+        return MODEL_OVERRIDE_INVALID_CODE
     low = message.lower()
     if any(
         key in low
@@ -735,6 +754,17 @@ class AcpMapper:
         self._banner = CliBannerFilter()
         self._internal_steps: set[str] = set()
         self.cost_usd: float = 0.0
+        # -- 会话配置/模式/可用命令通知的只读状态（不启停本地工具/skills）--
+        #: 最近一次 `config_option_update` 广告的完整选项列表；None = 本轮尚未收到。
+        self.config_options: list[dict[str, Any]] | None = None
+        #: 最近一次 `current_mode_update` 的 currentModeId（只记录，不改权限门控）。
+        self.current_mode_id: str = ""
+        #: 最近一次 `available_commands_update` 的命令名/描述（只读记录，不执行）。
+        self.available_commands: list[dict[str, str]] = []
+        #: 本次 `map_update` 是否更新了对应状态（通知处理器据此刷新会话观测）。
+        self.last_config_updated = False
+        self.last_mode_updated = False
+        self.last_commands_updated = False
 
     def _next(self, kind: str) -> str:
         self._counts[kind] = self._counts.get(kind, 0) + 1
@@ -757,6 +787,9 @@ class AcpMapper:
         return self._text_events(self._banner.flush())
 
     def map_update(self, update: Mapping[str, Any]) -> list[AcpEvent]:
+        self.last_config_updated = False
+        self.last_mode_updated = False
+        self.last_commands_updated = False
         if not isinstance(update, Mapping):
             return []
         kind = str(update.get("sessionUpdate") or "")
@@ -807,6 +840,38 @@ class AcpMapper:
                     "progress", {"phase": "thinking", "message": message}, self._next("progress")
                 )
             ]
+        if kind == "config_option_update":
+            raw = update.get("configOptions")
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                self.config_options = normalize_config_options(raw)
+                self.last_config_updated = True
+            return []
+        if kind == "current_mode_update":
+            mode_id = update.get("currentModeId")
+            if isinstance(mode_id, str) and mode_id.strip():
+                self.current_mode_id = mode_id.strip()
+                self.last_mode_updated = True
+            return []
+        if kind == "available_commands_update":
+            raw = update.get("availableCommands")
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                commands: list[dict[str, str]] = []
+                for item in raw:
+                    if not isinstance(item, Mapping):
+                        continue
+                    name = item.get("name")
+                    if not isinstance(name, str) or not name.strip():
+                        continue
+                    desc = item.get("description")
+                    commands.append(
+                        {
+                            "name": name.strip()[:128],
+                            "description": (desc.strip()[:256] if isinstance(desc, str) else ""),
+                        }
+                    )
+                self.available_commands = commands
+                self.last_commands_updated = True
+            return []
         return []
 
     # -- 工具调用 -------------------------------------------------------
@@ -1233,9 +1298,19 @@ def validate_config_value(
         )
     option = next((o for o in advertised if o.get("id") == config_id), None)
     if option is None:
+        if config_id == MODEL_CONFIG_ID:
+            raise ModelOverrideInvalid(
+                invalid_override_message(f"adapter 未广告 config option {config_id!r}")
+            )
         raise AcpProtocolError(f"adapter 未广告 config option {config_id!r}")
     if option.get("type") == "select":
         if not isinstance(value, str) or value not in (option.get("values") or ()):
+            if config_id == MODEL_CONFIG_ID:
+                raise ModelOverrideInvalid(
+                    invalid_override_message(
+                        f"config option {config_id!r} 的值 {value!r} 不在 adapter 广告的选项内"
+                    )
+                )
             raise AcpProtocolError(
                 f"config option {config_id!r} 的值 {value!r} 不在 adapter 广告的选项内"
             )
@@ -1502,7 +1577,14 @@ async def run_acp_streaming(
             }
         )
 
+    # 观测缓存：在 `handle_notification` 之前绑定（nonlocal 需要外层已声明）；
+    # 同时避免握手前超时/RPC 错误收尾时出现未绑定局部变量。
+    advertised_configs: list[dict[str, Any]] = []
+    #: adapter 本轮握手回包是否真的带了 `configOptions` 键（空列表也算已观测）。
+    config_options_observed = False
+
     async def handle_notification(message: Mapping[str, Any]) -> None:
+        nonlocal advertised_configs, config_options_observed
         if str(message.get("method") or "") != "session/update":
             logger.debug("ACP 通知：%s", message.get("method"))
             return
@@ -1519,6 +1601,30 @@ async def run_acp_streaming(
             return
         try:
             events = mapper.map_update(update)
+            if mapper.last_config_updated and mapper.config_options is not None:
+                # adapter 主动推完整 configOptions（含 currentValue）：刷新本轮观测，
+                # 轮末 report_model_options 随 `turn_session` 来源回填服务端观测缓存。
+                advertised_configs = list(mapper.config_options)
+                config_options_observed = True
+                logger.info(
+                    "ACP 会话配置选项已更新：cli=%s session=%s options=%s",
+                    cli,
+                    status["session_id"] or "-",
+                    ",".join(str(item.get("id") or "") for item in advertised_configs) or "-",
+                )
+            if mapper.last_mode_updated:
+                logger.info(
+                    "ACP 当前模式已更新（只记录，不改权限门控）：cli=%s session=%s mode=%s",
+                    cli,
+                    status["session_id"] or "-",
+                    mapper.current_mode_id,
+                )
+            if mapper.last_commands_updated:
+                logger.info(
+                    "ACP 可用命令已更新（只读记录，不启停本地工具/skills）：cli=%s count=%d",
+                    cli,
+                    len(mapper.available_commands),
+                )
             for event in events:
                 await dispatch(event)
         except Exception:
@@ -1652,9 +1758,6 @@ async def run_acp_streaming(
     # 真实的超时/崩溃原因整个盖掉，用户只看到「这轮失败」）。
     # 旧字段（历史回退率口径）；现在恢复失败是明确终态，恒 False，保留给老读端兼容。
     load_failed = False
-    advertised_configs: list[dict[str, Any]] = []
-    #: adapter 本轮握手回包是否真的带了 `configOptions` 键（空列表也算已观测）。
-    config_options_observed = False
     active_permission_mode = ""
     available_permission_modes: list[str] = []
     permission_mode_status = ""
