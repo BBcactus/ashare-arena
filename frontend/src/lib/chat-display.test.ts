@@ -30,7 +30,7 @@ test("没存过：默认全显示、逐条排队（不能把内容藏没了）",
   });
 });
 
-test("正常存过：按存的读（包含 token 开关、结束后隐藏过程与排队模式）", () => {
+test("正常存过：按存的读（包含 token 开关、完成后隐藏过程与排队模式）", () => {
   assert.deepEqual(
     parseChatDisplayPrefs(
       '{"showTools":false,"showThinking":true,"showTokens":false,"hideProcessOnEnd":true,"queueMode":"merged"}'
@@ -73,7 +73,7 @@ test("缺字段 / 字段类型不对：逐字段回默认（旧版本只存过�
     }
   );
   // 升级前存的数据没有 showTokens/hideProcessOnEnd/queueMode：token 保留可见（同群聊现状），
-  // 结束后隐藏过程默认关闭（旧行为），模式默认逐条
+  // 完成后隐藏过程默认关闭（旧行为），模式默认逐条
   assert.deepEqual(
     parseChatDisplayPrefs('{"showTools":false,"showThinking":false}'),
     {

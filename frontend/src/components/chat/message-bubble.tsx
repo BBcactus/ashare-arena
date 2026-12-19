@@ -182,6 +182,7 @@ export function MessageBubble({
       <TurnFailureRow
         failure={failure}
         stream={turnState}
+        blocks={blocks}
         onRetry={onRetryFailure}
         retrying={retryingFailure}
       />
@@ -194,6 +195,14 @@ export function MessageBubble({
   const view = resolveTurnBlocks(
     isUser || recalled ? [] : (blocks ?? []),
     activeTurnState,
+    isUser || recalled
+      ? undefined
+      : {
+          text: content,
+          partial,
+          timedOut,
+          failure,
+        },
   );
   const files = recalled ? [] : (attachments ?? []);
   // 只发了附件：正文是占位符，不渲染空气泡
@@ -307,28 +316,22 @@ export interface StreamingBubbleProps {
 
 /** 正在输出中的 agent 气泡（事件流 delta 拼接，还没有服务端消息 id）。 */
 export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
-  const { showTools, showThinking, hideProcessOnEnd } = useChatDisplay();
+  const { showTools } = useChatDisplay();
   const hasText = stream.text.trim().length > 0;
   const { cards } = splitBlocks(stream.blocks);
   const failed = stream.status === "error";
   const running =
     stream.status === "streaming" || stream.status === "cancelling";
-  const hasThinking =
-    stream.thinking.trim().length > 0 || stream.thinkingRedacted;
   // 工具卡被显示开关关掉时按「没有工具」算，否则正文占位会一起消失、留一片空白
   const visibleToolCount = showTools ? stream.tools.length : 0;
-  // 开启「结束后隐藏过程」的结束态：过程已收进折叠按钮，不再用「思考中…」占位顶上去
-  const processCollapsed =
-    hideProcessOnEnd &&
-    !running &&
-    ((showThinking && hasThinking) || visibleToolCount > 0);
-  // 正文占位只在「还没有任何东西可看」时出现：工具有卡、未知事件有行，就不再顶一个思考中
+  // 运行中且还没有任何可看的内容（无正文、无工具卡、无未知事件）才显示等待占位。
+  // 结束态（含 done 空答 / 成功隐藏过程）不再挂「思考中…」占位：空答直接显示过程，
+  // 成功完成则由 TurnLead 依据偏好在有最终回答时整块隐藏。
   const showBody =
     hasText ||
     failed ||
-    (!processCollapsed &&
-      visibleToolCount === 0 &&
-      stream.unknown.length === 0);
+    (running && visibleToolCount === 0 && stream.unknown.length === 0);
+  const view = resolveTurnBlocks([], stream);
 
   // 每秒重绘：等待时长 / 静默提醒都得靠时间流逝触发
   const [now, setNow] = useState(() => Date.now());
@@ -373,7 +376,7 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
           ) : null}
         </div>
         <TurnLead
-          view={resolveTurnBlocks([], stream)}
+          view={view}
           className="flex w-full min-w-0 flex-col gap-1"
         />
         {showBody ? (
@@ -439,18 +442,20 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
 export function TurnFailureRow({
   stream,
   failure,
+  blocks,
   onRetry,
   retrying = false,
   authorName,
 }: {
   stream?: TurnStreamState | null;
   failure?: MessageFailure | null;
+  /** 持久化消息的 `meta.blocks`：没有 turnState 时失败轮的过程也从这里显示 */
+  blocks?: MessageBlock[];
   onRetry?: () => void;
   retrying?: boolean;
   authorName?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const { hideProcessOnEnd } = useChatDisplay();
   const resolved =
     failure ??
     stream?.failure ??
@@ -479,6 +484,12 @@ export function TurnFailureRow({
       : null;
   const partialText =
     stream?.text?.trim() || resolved?.partial_text?.trim() || "";
+  // 失败终态（含 cancelled / timed_out / blocked / uncertain）永远显示过程：
+  // completed=false 让「完成后隐藏过程」偏好不生效，错误摘要与显式恢复入口保持原样。
+  const view = resolveTurnBlocks(blocks ?? [], stream ?? null, {
+    text: partialText,
+    failure: resolved,
+  });
 
   return (
     <div className="flex gap-2" data-turn-failure={resolved?.code ?? "error"}>
@@ -527,12 +538,10 @@ export function TurnFailureRow({
             </Button>
           </div>
         ) : null}
-        {hideProcessOnEnd ? (
-          <TurnLead
-            view={resolveTurnBlocks([], stream ?? null)}
-            className="flex w-full min-w-0 flex-col gap-1"
-          />
-        ) : null}
+        <TurnLead
+          view={view}
+          className="flex w-full min-w-0 flex-col gap-1"
+        />
         {open && stream ? (
           <p className="max-w-[75%] whitespace-pre-wrap break-words text-xs text-muted-foreground">
             {stream.error?.trim() || reason}

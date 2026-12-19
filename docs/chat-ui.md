@@ -82,10 +82,10 @@ code_anchor: [frontend]
 - 系统消息（入群/改名/撤回通知）居中灰条，`type=system`，不可回复。
 - **工具调用合组**：同一轮的工具卡默认折成一行「N 个工具调用 · ToolSearch×6 Terminal×5 …」，点击才铺开逐张明细。十几个工具卡平铺会把正文挤没，而逐个默认展开对旁观者没有信息量。组头右侧露出**正在跑的那个工具名**（`运行中 · Terminal`），折叠也不丢「它还在转」；单个工具仍走原卡片（合组要两个以上才有意义）。派生逻辑是纯函数 `summarizeToolCalls`（`lib/turn-events.ts`），单测在 `lib/turn-events.test.ts`。
 - **显示开关与排队模式**：聊天窗右上角（`ChatDisplayToggle`）的 `Popover` 里放四个显示/队列偏好，由 `ChatPage` 顶层的 `ChatDisplayProvider` 给私聊与群聊共用：
-  - 四个 `Switch`：「工具调用」「思考过程」「Token 用量」「结束后隐藏过程」，默认前三项开、第四项关（保留旧行为）。前三项关闭时只隐藏服务端已下发的对应事件（`ThinkingBlock` / `ToolCards` / `UsageLine` 各自读 `showTools` / `showThinking` / `showTokens`），不生成也不暴露隐藏推理；`showTokens` 默认开保留群聊现状。
-  - **结束后隐藏过程**（`hideProcessOnEnd`，默认关）：运行中（`streaming`/`cancelling`）维持现状实时显示思考与工具；轮次结束（`done` / 失败 / 中断 / 历史消息）后折叠思考块与工具调用，只留最终回答正文与 `TurnTrail`（`BlockCards` / 未知事件 / `UsageLine`），在旁边给一个紧凑按钮「查看过程 / 隐藏过程」（`aria-expanded` + 展开时 `aria-controls`，折叠时过程不挂载，长工具列表零渲染；展开/收起按单轮独立）。纯判定在 `lib/chat-process-collapse.ts`，`TurnLead` 统一用于私聊消息、私聊流式/终态失败行、群聊消息与群聊流式占位；用户消息不参与折叠。失败/中断/无最终输出时状态与错误文案照常显示（不伪装成功、不隐藏错误），开启后可用同一按钮查看该轮过程；关闭该开关仍保持旧行为（终态失败行不露过程）。全局显示开关关闭的思考/工具即使展开也不会露出。
+  - 四个 `Switch`：「工具调用」「思考过程」「Token 用量」「完成后隐藏过程」，默认前三项开、第四项关（保留旧行为）。前三项关闭时只隐藏服务端已下发的对应事件（`ThinkingBlock` / `ToolCards` / `UsageLine` 各自读 `showTools` / `showThinking` / `showTokens`），不生成也不暴露隐藏推理；`showTokens` 默认开保留群聊现状。
+  - **完成后隐藏过程**（`hideProcessOnEnd`，默认关；沿用旧 `localStorage` 字段名，不新增重复开关）：仅**完整成功收尾**的一轮（`status=done`、非失败/中断/超时/部分输出/取消请求，且有非空最终回答）在开启时把思考块与工具调用整块移除——不渲染任何过程 DOM，也不留「查看过程」展开入口，只保留最终回答正文与 `TurnTrail`（`BlockCards` / 未知事件 / `UsageLine`）。运行中（`streaming`/`cancelling`）继续按全局开关实时显示。失败 / `blocked` / 中断 / 超时 / 空答 / 结果不确定 / 显式恢复永远显示过程，偏好不能掩盖；状态、错误文案、终态失败行的类别/不确定提示/「重新发送…」入口与错误摘要照常可见。纯判定在 `lib/chat-process-visibility.ts`（`resolveTurnBlocks` 产出 `completed`，`TurnLead` 渲染）；用户消息不参与；全局显示开关关闭的项始终不露出。
   - 排队模式用 `SegmentedControl`：「逐条发送」（默认）/「合并发送」。单聊两种可选；群聊传 `mergeSupported={false}`，合并项禁用并标「群聊仅逐条投递，不合并消息」，实际模式固定逐条（后端群聊按一条消息一个 batch 处理）。
-  - 五项偏好 `{showTools, showThinking, showTokens, hideProcessOnEnd, queueMode}` 同存 `localStorage` 的 `ashare.chat.display`，读写包 `try/catch`（无痕模式会抛），坏 JSON/缺字段/非法枚举逐字段回默认（旧版只存过四键时 `hideProcessOnEnd` 缺失回 `false`）；纯函数在 `lib/chat-display.ts`，测试 `chat-display.test.ts`。
+  - 五项偏好 `{showTools, showThinking, showTokens, hideProcessOnEnd, queueMode}` 同存 `localStorage` 的 `ashare.chat.display`，读写包 `try/catch`（无痕模式会抛），坏 JSON/缺字段/非法枚举逐字段回默认（旧版只存过四键时 `hideProcessOnEnd` 缺失回 `false`）；纯函数在 `lib/chat-display.ts`，测试 `chat-display.test.ts`。偏好文案更新为「完成后隐藏过程」但存储字段名不变，旧用户已保存的开关状态继续生效。
   - 私聊与群聊历史消息共用 `components/chat/turn-blocks-view.tsx`（`resolveTurnBlocks` / `TurnLead` / `TurnTrail`）渲染 thinking、tools、cards 与 usage；群聊保留引用块与提及渲染增量，引用操作仍只群聊可用。
 - **header 授权弹层**：`ChatHeader` 只常显名字 + 启用状态 + 在线/离线 + 自动级别；角色、记忆空间、mandate（单票上限 / 当日亏损熔断 / 每日交易）、dev 模式收进点击头像弹出的 `Popover`。这些是「想知道才点」的信息，常驻一行会把 header 撑成说明书（`frontend/CLAUDE.md` §0.1）。
 
@@ -133,7 +133,7 @@ code_anchor: [frontend]
 | 群聊房间（建群 / 切房间 / 消息 / `@` 唤醒） | `components/chat/room-panel.tsx`、`lib/room-queries.ts` |
 | 房间三表 + `@` 解析 + 幂等回灌 | `app/agent/application/rooms.py`、`app/agent/infrastructure/room_repository.py` |
 | 群聊 3s 轮询 | `lib/room-queries.ts` |
-| 群聊实时思考/工具流（被 `@` 的 agent 边跑边显示，落库后折叠进消息） | `lib/room-turn-targets.ts`、`lib/room-turn-stream.ts`、`components/chat/room-thread.tsx` |
+| 群聊实时思考/工具流（被 `@` 的 agent 边跑边显示，落库后由消息行按同一可见性规则显示或隐藏过程） | `lib/room-turn-targets.ts`、`lib/room-turn-stream.ts`、`components/chat/room-thread.tsx` |
 | 活动流（唤醒/事件分类 + trace 详情） | `components/chat/activity-panel.tsx` |
 | 活动流的筛选/归属纯函数（分类 + agent 双维度、agent 名回落） | `lib/activity-feed.ts` |
 | 跨 agent 活动流（群聊/空会话时 `/my/activity`，带 agent 下拉） | `pages/ChatPage.tsx`、`useMyActivity`（`lib/user-queries.ts`） |
@@ -221,19 +221,19 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 
 ### 4.4 交互规则
 
-#### 结束后隐藏过程（`hideProcessOnEnd`）
+#### 完成后隐藏过程（`hideProcessOnEnd`）
 
 | 状态 | 显示 |
 |---|---|
-| 运行中（`streaming` / `cancelling`） | 不折叠：按 `showThinking` / `showTools` 实时显示思考与工具，无折叠按钮 |
-| 已结束（`done` / 历史消息 / 群聊或私聊已落库回复 / 未物化终态占位） | 开启时折叠思考与工具，正文（最终回答）、`TurnTrail` 与错误/状态仍在；折叠按钮文案「查看过程」，旁带简短摘要（如 `思考 7 字 · 1 个工具调用` / `思考已隐藏`） |
-| 已展开（单轮） | 按钮文案「隐藏过程」，恢复该轮思考块与工具卡；摘要不再重复显示 |
-| 失败 / 中断 / 无最终输出 | 状态与错误文案照常显示（失败标签、`stream.error`、`已中断`）；开启时过程默认折叠且可展开查看，终态失败行保留单行错误摘要，不伪装成功（关闭该开关时终态失败行维持旧行为，不渲染过程） |
-| 用户消息 / 纯文本回答（无过程） | 永不折叠、无折叠按钮；`showThinking`/`showTools` 关掉的项不算可折叠过程 |
-| DM / 群聊 / 刷新 | 共用同一用户偏好（`localStorage`）与 `TurnLead` 口径；历史消息无 `turnState` 按 `running=false` 应用当前偏好；每轮展开状态相互独立，流式占位按 `batchId` 重挂载避免切轮串态 |
+| 运行中（`streaming` / `cancelling`） | 不隐藏：按 `showThinking` / `showTools` 实时显示思考与工具（没有展开/折叠按钮） |
+| 完整成功收尾（`done`、无失败/中断/超时/部分输出/取消请求、有非空最终回答；含历史消息 / 已落库回复 / 未物化终态占位） | 偏好开启时过程整块移除：不挂载思考块与工具卡，无摘要行、无展开入口；保留最终回答正文与 `TurnTrail`（`BlockCards` / 未知事件 / `UsageLine`）。偏好关闭时照旧显示过程 |
+| 失败 / `blocked` / 中断 / 取消请求 / 超时 / 空答 / 结果不确定 / 显式恢复 | **始终显示过程**（偏好不能掩盖）：失败标签、`stream.error`、`已中断`、错误类别、不确定提示、`重新发送…` 与部分输出照常显示；终态失败行保留单行错误摘要与可展开原始错误，不伪装成功 |
+| 历史消息（无 `turnState`） | 按持久化正文与 `meta.partial` / `meta.timed_out` / `meta.failure` 判定：只有非空正文且无这些标记才算成功收尾；失败/部分输出/空答不会被误藏，失败消息的 `meta.blocks` 过程也从 `TurnFailureRow` 显示 |
+| 用户消息 / 纯文本回答（无过程） | 无过程可隐藏；`showThinking`/`showTools` 关掉的项不算过程，也不能被偏好重新露出 |
+| DM / 群聊 / 刷新 / 切换 batch | 共用同一偏好（`localStorage`）与 `TurnLead` 口径；每轮是否隐藏完全由 props 与偏好派生，没有跨轮本地展开状态；流式占位按 `batchId`、消息行按 `id` 重挂载 |
 
-- 判定纯函数：`frontend/src/lib/chat-process-collapse.ts`；渲染组件：`frontend/src/components/chat/turn-blocks-view.tsx` 的 `TurnLead`。
-- 折叠时过程节点不挂载（只留 `aria-expanded=false` 按钮），长工具列表无额外 DOM/渲染成本；`375px` 下按钮与摘要可换行/截断，不撑破消息列。
+- 判定纯函数：`frontend/src/lib/chat-process-visibility.ts`（`resolveProcessVisibility`）；`resolveTurnBlocks`（`frontend/src/components/chat/turn-blocks-view.tsx`）合并 `meta.blocks` 与事件流并产出 `completed`；`TurnLead` 是唯一渲染入口。
+- 隐藏时过程节点完全不挂载：没有 DOM、没有摘要行、没有过程按钮或 `aria-controls`（无键盘焦点残留）；失败行原有的原生 `button` 错误摘要展开与重试保持键盘可达。`375px` 下不新增摘要控件行，可见过程仍在 `min-w-0` 伸缩列内，不撑破消息列。
 
 #### 会话列表
 
