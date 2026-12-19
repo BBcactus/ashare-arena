@@ -152,6 +152,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "chat.command.resume": "人切回历史会话（/resume）",
     "chat.acp_reuse": "人改会话复用开关",
     "chat.session_policy": "人改会话重建策略（每日/空闲）",
+    "chat.model_selection": "人切换 Agent 的 ACP 自定义模型（下一轮生效）",
     "chat.session_rotate": "Agent 请求换新会话（下一轮边界生效）",
     "chat.reply": "Agent 回复对话",
     "chat.chunk": "Agent 流式追加对话（chunk）",

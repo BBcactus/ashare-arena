@@ -24,6 +24,7 @@ from sqlalchemy.exc import DBAPIError
 
 from app.agent.infrastructure.models import (
     AgentMemoryFile,
+    AgentModelSelection,
     AgentOutput,
     AgentTask,
     ChatDmRead,
@@ -262,6 +263,12 @@ async def _seed_runtime(ctx: Ctx) -> None:
         session.add(ChatDmRead(principal_id=ctx.principal_id, agent_id=ctx.agent_id))
         session.add(
             AgentAccountBinding(agent_id=ctx.agent_id, account_id=ctx.account_id)
+        )
+        session.add(
+            AgentModelSelection(
+                agent_id=ctx.agent_id,
+                selected_value='["probe","model"]',
+            )
         )
 
 

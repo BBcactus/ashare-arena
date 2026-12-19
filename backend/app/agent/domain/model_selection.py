@@ -1,0 +1,264 @@
+"""DSH ACP 自定义模型选择（协议事实归一与 fail-closed 校验）。
+
+模型选择只认 ACP `configOptions` 里 `id == "model"` 的 select 选项：
+
+- 当前选中值是 **不透明字符串**（DSH `0.3.0-rc.4` 为 `JSON.stringify([provider, model])`），
+  领域层不拆解、不拼造 provider/model 语义；
+- 可选项来自最近一次执行端握手上报的广告目录，未知/未广告/尚未观测一律不可选；
+- 选中值按 agent 独立持久化，与会话 id（`agent_conversation.cli_sessions`）分离，
+  不改会话映射、不触发重建；执行端在下一轮 `session/set_config_option` 生效。
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Mapping
+from typing import Any
+
+from app.shared.kernel.errors import Conflict, InvalidArgument
+
+MODEL_CONFIG_ID = "model"
+MAX_MODEL_VALUE_CHARS = 512
+DEFAULT_SOURCE = "acp_config_options"
+
+
+def _text(value: Any, limit: int = 256) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip()[:limit]
+
+
+def normalize_selected_value(value: Any) -> str:
+    """校验并返回用户选择值；空值/非字符串/超长直接拒绝（不猜测 provider/model）。"""
+    if not isinstance(value, str):
+        raise InvalidArgument("模型选择值必须是字符串", detail={"field": "value"})
+    text = value.strip()
+    if not text:
+        raise InvalidArgument("模型选择值不能为空", detail={"field": "value"})
+    if len(text) > MAX_MODEL_VALUE_CHARS or "\x00" in text:
+        raise InvalidArgument("模型选择值过长或包含非法字符", detail={"field": "value"})
+    return text
+
+
+def _choice(item: Any) -> dict[str, Any] | None:
+    """单个广告模型项：必须是非空字符串 value；name 缺失回退 value。"""
+    if not isinstance(item, Mapping):
+        return None
+    raw_value = item.get("value")
+    if not isinstance(raw_value, str) or not raw_value:
+        return None
+    name = _text(item.get("name")) or raw_value
+    out: dict[str, Any] = {"value": raw_value, "name": name}
+    description = _text(item.get("description"), 512)
+    if description:
+        out["description"] = description
+    return out
+
+
+def _parse_choices(option: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """把 normalized `options`（扁平或 provider 分组）收口为（groups, flat）。"""
+    groups: list[dict[str, Any]] = []
+    flat: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    raw_options = option.get("options")
+    if not isinstance(raw_options, list):
+        return groups, flat
+    for item in raw_options:
+        if not isinstance(item, Mapping):
+            continue
+        nested = item.get("options")
+        if isinstance(nested, list):
+            entries: list[dict[str, Any]] = []
+            for child in nested:
+                entry = _choice(child)
+                if entry is None or entry["value"] in seen:
+                    continue
+                seen.add(entry["value"])
+                entries.append(entry)
+                flat.append(entry)
+            if entries:
+                groups.append(
+                    {
+                        "group": _text(item.get("group")) or "",
+                        "name": _text(item.get("name")) or _text(item.get("group")) or "",
+                        "options": entries,
+                    }
+                )
+        else:
+            entry = _choice(item)
+            if entry is None or entry["value"] in seen:
+                continue
+            seen.add(entry["value"])
+            flat.append(entry)
+    return groups, flat
+
+
+def find_model_option(config_options: Any) -> Mapping[str, Any] | None:
+    """从规范化 configOptions 里找唯一 `model` select 选项。"""
+    if not isinstance(config_options, list):
+        return None
+    for option in config_options:
+        if not isinstance(option, Mapping):
+            continue
+        if option.get("id") == MODEL_CONFIG_ID and option.get("type") == "select":
+            return option
+    return None
+
+
+def catalog_from_options(config_options: Any) -> dict[str, Any]:
+    """从最近一次执行端广告的 configOptions 派生模型目录（不读本机配置）。"""
+    option = find_model_option(config_options)
+    if option is None:
+        return {"option_present": False, "groups": [], "models": [], "current_value": None}
+    groups, flat = _parse_choices(option)
+    current = option.get("currentValue")
+    return {
+        "option_present": True,
+        "groups": groups,
+        "models": flat,
+        "current_value": current if isinstance(current, str) and current else None,
+    }
+
+
+def _choice_from(models: list[dict[str, Any]], value: str | None) -> dict[str, Any] | None:
+    if not value:
+        return None
+    for entry in models:
+        if entry["value"] == value:
+            return entry
+    return None
+
+
+def build_model_selection_view(record: Mapping[str, Any] | None) -> dict[str, Any]:
+    """把持久化记录投影成 API/UI 可读视图，三态如实呈现、未观测不冒充支持。"""
+    data = record if isinstance(record, Mapping) else {}
+    observed_at_raw = data.get("observed_at")
+    observed_at: float | None = None
+    if isinstance(observed_at_raw, (int, float)) and not isinstance(observed_at_raw, bool):
+        observed_at = round(float(observed_at_raw), 3)
+    elif hasattr(observed_at_raw, "timestamp"):
+        observed_at = round(float(observed_at_raw.timestamp()), 3)
+    observed = bool(data.get("config_options_observed", False))
+    config_options = data.get("config_options")
+    catalog = catalog_from_options(config_options)
+    option_present = bool(catalog["option_present"])
+    models: list[dict[str, Any]] = catalog["models"]
+    observed_current_value = catalog["current_value"]
+
+    if observed_at is None:
+        supported = False
+        status = "unknown"
+        reason = "尚无执行端 ACP 握手观测，无法判断模型切换能力"
+    elif not observed:
+        supported = False
+        status = "unknown"
+        reason = "最近一次执行端握手未返回 configOptions，模型切换能力未知"
+    elif not option_present:
+        supported = False
+        status = "unsupported"
+        reason = "执行端未在 configOptions 中广告 model 选项"
+    elif not models:
+        supported = False
+        status = "unsupported"
+        reason = "执行端广告的 model 选项没有可切换模型"
+    else:
+        supported = True
+        status = "supported"
+        reason = ""
+
+    selected_raw = data.get("selected_value")
+    selected_value = selected_raw if isinstance(selected_raw, str) and selected_raw else None
+    selected: dict[str, Any] | None = None
+    selection_valid = True
+    if selected_value:
+        matched = _choice_from(models, selected_value)
+        if matched is not None:
+            selected = {**matched, "advertised": True}
+        else:
+            selected = {
+                "value": selected_value,
+                "name": selected_value,
+                "advertised": False,
+            }
+            selection_valid = False
+    observed_current: dict[str, Any] | None = None
+    if observed_current_value:
+        matched_current = _choice_from(models, observed_current_value)
+        if matched_current is not None:
+            observed_current = {**matched_current, "advertised": True}
+        else:
+            observed_current = {
+                "value": observed_current_value,
+                "name": observed_current_value,
+                "advertised": False,
+            }
+    effective = selected if selected is not None else observed_current
+    pending = bool(
+        selected_value
+        and (not observed_current_value or selected_value != observed_current_value)
+    )
+    return {
+        "source": DEFAULT_SOURCE,
+        "supported": supported,
+        "status": status,
+        "reason": reason,
+        "selected_value": selected_value,
+        "selected": selected,
+        "observed_current": observed_current,
+        "effective": effective,
+        "pending": pending,
+        "selection_valid": selection_valid if selected_value else True,
+        "groups": catalog["groups"],
+        "models": models,
+        "observed_at": observed_at,
+        "observed_transport": _text(data.get("observed_transport"), 16),
+        "observed_cli": _text(data.get("observed_cli"), 32),
+    }
+
+
+def require_selectable(view: Mapping[str, Any], value: str) -> None:
+    """写入前强校验：不支持/未知/未广告值一律拒绝，不保存可能静默失效的选择。"""
+    if not view.get("supported"):
+        status = str(view.get("status") or "unknown")
+        reason = str(view.get("reason") or "")
+        raise Conflict(
+            f"当前无法切换模型（{status}）：{reason}",
+            detail={"status": status, "reason": reason},
+        )
+    models = view.get("models") if isinstance(view.get("models"), list) else []
+    if _choice_from(models, value) is None:
+        raise InvalidArgument(
+            "所选模型不在执行端最近一次广告的 model 选项内",
+            detail={"field": "value", "status": "unadvertised"},
+        )
+
+
+def observation_payload(
+    *,
+    config_options: list[dict[str, Any]],
+    observed: bool,
+    transport: str = "",
+    cli: str = "",
+    at: float | None = None,
+) -> dict[str, Any]:
+    """listener 上报的握手观测记录（独立于 selected_value 持久化）。"""
+    return {
+        "config_options": config_options,
+        "observed": bool(observed),
+        "observed_at": time.time() if at is None else float(at),
+        "transport": _text(transport, 16),
+        "cli": _text(cli, 32),
+    }
+
+
+__all__ = [
+    "DEFAULT_SOURCE",
+    "MAX_MODEL_VALUE_CHARS",
+    "MODEL_CONFIG_ID",
+    "build_model_selection_view",
+    "catalog_from_options",
+    "find_model_option",
+    "normalize_selected_value",
+    "observation_payload",
+    "require_selectable",
+]

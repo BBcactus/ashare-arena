@@ -1113,8 +1113,58 @@ def _config_option_values(option: Mapping[str, Any]) -> set[str]:
     return values
 
 
+def _normalize_choice(item: Mapping[str, Any]) -> dict[str, Any] | None:
+    """保留 adapter 广告的选项名/描述（UI 要显示真实模型名，不能只给 opaque value）。"""
+    value = item.get("value")
+    if not isinstance(value, str):
+        return None
+    desc = item.get("description")
+    choice: dict[str, Any] = {
+        "value": value,
+        "name": str(item.get("name") or value),
+    }
+    if isinstance(desc, str) and desc:
+        choice["description"] = desc
+    return choice
+
+
+def _normalize_option_choices(option: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """收口 select 的 `options`：兼容平铺与 provider 分组（DSH model 用分组）。"""
+    raw = option.get("options")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    choices: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        nested = item.get("options")
+        if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes)):
+            group: dict[str, Any] = {
+                "group": str(item.get("group") or ""),
+                "name": str(item.get("name") or item.get("group") or ""),
+                "options": [
+                    choice
+                    for sub in nested
+                    if isinstance(sub, Mapping)
+                    for choice in (_normalize_choice(sub),)
+                    if choice is not None
+                ],
+            }
+            if group["options"]:
+                choices.append(group)
+        else:
+            choice = _normalize_choice(item)
+            if choice is not None:
+                choices.append(choice)
+    return choices
+
+
 def normalize_config_options(raw: Any) -> list[dict[str, Any]]:
-    """把 adapter 广告的 `configOptions` 收成纯 JSON 形状（不信任未知字段）。"""
+    """把 adapter 广告的 `configOptions` 收成纯 JSON 形状（不信任未知字段）。
+
+    保留 adapter 的选项标签与分组（`options`），否则 UI 只能展示
+    `["provider","model"]` 原始串；可设置的值集合仍由 `values` 严格校验。
+    """
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return []
     options: list[dict[str, Any]] = []
@@ -1133,6 +1183,7 @@ def normalize_config_options(raw: Any) -> list[dict[str, Any]]:
         if option_type == "boolean" and not isinstance(current, bool):
             continue
         desc = item.get("description")
+        choices = _normalize_option_choices(item) if option_type == "select" else []
         options.append(
             {
                 "id": option_id,
@@ -1142,6 +1193,7 @@ def normalize_config_options(raw: Any) -> list[dict[str, Any]]:
                 "category": str(item.get("category") or ""),
                 "currentValue": current,
                 "values": sorted(_config_option_values(item)) if option_type == "select" else [],
+                "options": choices,
             }
         )
     return options
@@ -1577,6 +1629,8 @@ async def run_acp_streaming(
     # 旧字段（历史回退率口径）；现在恢复失败是明确终态，恒 False，保留给老读端兼容。
     load_failed = False
     advertised_configs: list[dict[str, Any]] = []
+    #: adapter 本轮握手回包是否真的带了 `configOptions` 键（空列表也算已观测）。
+    config_options_observed = False
     active_permission_mode = ""
     available_permission_modes: list[str] = []
     permission_mode_status = ""
@@ -1803,6 +1857,9 @@ async def run_acp_streaming(
             session_result = new_session
             system_channel = new_channel
         status["session_id"] = acp_session_id
+        config_options_observed = isinstance(session_result, Mapping) and (
+            "configOptions" in session_result
+        )
         advertised_configs = normalize_config_options(
             session_result.get("configOptions") if isinstance(session_result, Mapping) else None
         )
@@ -1830,6 +1887,8 @@ async def run_acp_streaming(
                     if isinstance(config_result, Mapping)
                     else None
                 )
+                if isinstance(config_result, Mapping) and "configOptions" in config_result:
+                    config_options_observed = True
                 if not updated_configs:
                     raise AcpProtocolError("session/set_config_option 没有返回 configOptions")
                 advertised_configs = updated_configs
@@ -2157,6 +2216,7 @@ async def run_acp_streaming(
         error_code=str(status["error_code"]),
         prompt_started=bool(status["prompt_started"]),
         config_options=advertised_configs,
+        config_options_observed=config_options_observed,
         permission_mode=active_permission_mode,
         available_permission_modes=available_permission_modes,
         permission_mode_requested=requested_mode or "",

@@ -13,6 +13,7 @@ import os
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,7 +28,13 @@ from app.agent.api import routes as agent_routes
 from app.agent.listener import daemon as listener_mod
 from app.agent.listener.prompt import EventDelta, WakeContext
 from app.identity.api.deps import require_agent, require_user
-from app.identity.domain.models import AgentEngine, AgentStatus
+from app.identity.domain.models import (
+    Agent,
+    AgentEngine,
+    AgentStatus,
+    AutoLevel,
+    Mandate,
+)
 from app.main import app
 from app.shared.events.api import routes as event_routes
 from app.shared.events.api import subscription_routes
@@ -38,29 +45,56 @@ from app.shared.infra.db import get_engine
 from tests.identity_fixtures import user_uuid
 
 _FAKE_DSH = r"""
-import json, os, sys
+import json, os, sys, time
 
 mode = os.environ.get("ARENA_FAKE_DSH_MODE", "usage")
 calls_path = os.environ.get("ARENA_FAKE_DSH_CALLS")
 
 
-def log_call(name):
+def log_call(name, detail=""):
     if calls_path:
         with open(calls_path, "a", encoding="utf-8") as fh:
-            fh.write(name + "\n")
+            fh.write(name + ("|" + str(detail) if detail else "") + "\n")
 
 
 def send(obj):
     print(json.dumps(obj), flush=True)
 
 
+def nested_values(config):
+    for item in config.get("options", []):
+        if isinstance(item, dict) and isinstance(item.get("options"), list):
+            for sub in item["options"]:
+                if isinstance(sub, dict) and isinstance(sub.get("value"), str):
+                    yield sub["value"]
+        elif isinstance(item, dict) and isinstance(item.get("value"), str):
+            yield item["value"]
+
+
+DEFAULT_MODEL = '["deepseek-official","deepseek-v4-flash"]'
+CUSTOM_MODEL = '["custom-gateway","my-custom-model"]'
+
 configs = [
-    {"id": "model", "name": "模型", "type": "select", "currentValue": '["deepseek-official","deepseek-v4-flash"]',
-     "options": [{"value": '["deepseek-official","deepseek-v4-flash"]', "name": "DeepSeek V4 Flash"}]},
-    {"id": "reasoning_effort", "name": "推理强度", "type": "select", "currentValue": "",
-     "options": [{"value": "", "name": "默认"}, {"value": "high", "name": "高"}]},
+    {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": DEFAULT_MODEL,
+     "options": [
+         {"group": "deepseek-official", "name": "DeepSeek", "options": [
+             {"value": DEFAULT_MODEL, "name": "DeepSeek V4 Flash"},
+             {"value": '["deepseek-official","deepseek-v4-pro"]', "name": "DeepSeek V4 Pro"},
+         ]},
+         {"group": "custom-gateway", "name": "Custom Gateway", "options": [
+             {"value": CUSTOM_MODEL, "name": "My Custom Model", "description": "自定义模型"},
+         ]},
+     ]},
+    {"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level", "type": "select", "currentValue": "",
+     "options": [{"value": "", "name": "Provider default"}, {"value": "high", "name": "High"}]},
 ]
 sid = ""
+
+
+def current_model():
+    return next((c["currentValue"] for c in configs if c["id"] == "model"), "")
+
+
 for raw in sys.stdin:
     msg = json.loads(raw)
     method = msg.get("method")
@@ -74,16 +108,20 @@ for raw in sys.stdin:
             "agentInfo": {"name": "deepseek-harness-acp"},
         }})
     elif method in ("session/new", "session/resume"):
-        sid = msg["params"].get("sessionId") or "sess-fake-dsh"
+        sid = msg["params"].get("sessionId") or f"sess-{os.getpid()}-{time.time_ns()}"
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": configs}})
     elif method == "session/set_config_option":
         p = msg["params"]
         for c in configs:
             if c["id"] == p["configId"]:
-                assert p["value"] in [o["value"] for o in c["options"]]
+                assert p["value"] in list(nested_values(c))
                 c["currentValue"] = p["value"]
+                if p["configId"] == "model":
+                    log_call("model-selected", p["value"])
         send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": configs}})
     elif method == "session/prompt":
+        log_call("prompt-model", current_model())
+        log_call("prompt-session", sid)
         if mode == "quota":
             # provider 已收到 session/prompt 后报额度不足：无回答、无 usage_update
             send({"jsonrpc": "2.0", "id": mid, "error": {
@@ -135,7 +173,8 @@ def _fact(payload: dict[str, Any]) -> dict[str, Any]:
 
 @asynccontextmanager
 async def _dsh_listener_env(
-    api_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, acp_command: str
+    api_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, acp_command: str,
+    snapshot: bool = False,
 ):
     """隔离事务 + 真实 API/DB 绑定；yield 认领后的 item 与查询句柄。"""
     tag = f"dsh-listener-{uuid4().hex}"
@@ -167,9 +206,37 @@ async def _dsh_listener_env(
                 "INSERT INTO agent (principal_id, name, role, memory_namespace, owner_user_id, status) "
                 "VALUES (:pid, :tag, '', :tag, :owner, 'active') RETURNING id"
             ), {"pid": principal, "tag": tag, "owner": owner.user.id})
-            identity = SimpleNamespace(
-                agent=SimpleNamespace(id=agent, status=AgentStatus.ACTIVE, engine=AgentEngine.DSH)
+            bound_agent = Agent(
+                id=agent, principal_id=principal, name=tag, role="",
+                mandate=Mandate(
+                    max_position_pct=Decimal("0.2"),
+                    max_gross_pct=Decimal(1),
+                    max_daily_loss_pct=Decimal("0.03"),
+                    max_trades_per_day=5,
+                ),
+                status=AgentStatus.ACTIVE,
+                auto_level=AutoLevel.L2,
+                autoexec_enabled=False,
+                memory_namespace=tag,
+                engine=AgentEngine.DSH,
+                owner_user_id=owner.user.id,
             )
+            principal_obj = SimpleNamespace(id=principal)
+            identity = SimpleNamespace(
+                agent=bound_agent,
+                principal=principal_obj,
+                api_key_id=7,
+                user_id=None,
+                is_owner=False,
+            )
+            owner_identity = SimpleNamespace(
+                agent=bound_agent,
+                principal=principal_obj,
+                api_key_id=None,
+                user_id=owner.user.id,
+                is_owner=True,
+            )
+            # 读/上报走 agent 身份；需要 owner 写入的用例自行切到 owner_identity。
             monkeypatch.setitem(app.dependency_overrides, require_agent, lambda: identity)
             saved = await api_client.put(
                 f"/api/v1/my/agents/{agent}/subscription/types/market.limit_up",
@@ -189,13 +256,18 @@ async def _dsh_listener_env(
                 payload={"target_agent_id": str(agent), "code": "600000"},
             ), now=now)
             assert published.woken_agents == [agent]
+            claim_headers = {"x-arena-prompt-snapshot": "1"} if snapshot else None
             response = await api_client.post(
-                "/api/v1/wakes/claim", params={"agent_id": str(agent), "limit": 1}
+                "/api/v1/wakes/claim", params={"agent_id": str(agent), "limit": 1},
+                headers=claim_headers,
             )
             assert response.status_code == 200, response.text
             items = _fact(response.json())["items"]
             assert len(items) == 1, items
             item = items[0]
+            if snapshot:
+                # 对齐真实 ListenerClient.claim：带快照头的认领必须走服务端 prompt 快照。
+                item["requires_snapshot"] = True
             assert item.get("event_receipts") is not True
 
             listener = listener_mod.Listener(listener_mod.ListenerConfig(
@@ -256,17 +328,21 @@ async def _dsh_listener_env(
                     payload={"target_agent_id": str(agent), "code": "600000"},
                 ), now=now2)
                 res = await api_client.post(
-                    "/api/v1/wakes/claim", params={"agent_id": str(agent), "limit": 1}
+                    "/api/v1/wakes/claim", params={"agent_id": str(agent), "limit": 1},
+                    headers=claim_headers,
                 )
                 assert res.status_code == 200, res.text
                 again = _fact(res.json())["items"]
                 assert len(again) == 1, again
+                if snapshot:
+                    again[0]["requires_snapshot"] = True
                 return again[0]
 
             yield SimpleNamespace(
                 listener=listener, item=item, admin_run=admin_run,
                 run_row=run_row, wake_row=wake_row, session=session,
-                publish_and_claim=publish_and_claim,
+                publish_and_claim=publish_and_claim, agent=agent,
+                identity=identity, owner_identity=owner_identity,
             )
         finally:
             await session.close()
@@ -490,3 +566,127 @@ async def test_listener_dsh_acp_quota_failure_keeps_prior_session_mapping(
 
         wake2 = await env.wake_row()
         assert wake2.status == "done" and wake2.attempts == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_dsh_model_selection_applies_to_next_prompt_and_persists(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """owner 切换广告内自定义模型：刷新后仍在，下一轮真正 set_config_option 且会话不变。"""
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    calls_path = tmp_path / "fake-calls.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_CALLS", str(calls_path))
+    wrapper = _wrapper(tmp_path)
+    custom = '["custom-gateway","my-custom-model"]'
+    default = '["deepseek-official","deepseek-v4-flash"]'
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper), snapshot=True
+    ) as env:
+        async def call(method: str, path: str, identity: Any, **kwargs: Any):
+            app.dependency_overrides[require_agent] = lambda: identity
+            try:
+                return await api_client.request(method, path, **kwargs)
+            finally:
+                app.dependency_overrides[require_agent] = lambda: env.identity
+
+        # 尚未观测：不冒充可切换，不可写入未知选择。
+        pending_get = await api_client.get("/api/v1/agent/model-selection")
+        assert pending_get.status_code == 200, pending_get.text
+        pending = _fact(pending_get.json())["fact"]
+        assert pending["status"] == "unknown" and pending["supported"] is False
+        assert pending["groups"] == [] and pending["selected_value"] is None
+
+        denied = await call(
+            "PUT", "/api/v1/agent/model-selection", env.identity, json={"value": default}
+        )
+        assert denied.status_code == 403
+        early = await call(
+            "PUT", "/api/v1/agent/model-selection", env.owner_identity, json={"value": custom}
+        )
+        assert early.status_code == 409, early.text
+
+        # 第一轮：没有选择，走默认模型；握手观测后服务端目录才可用。
+        first = await env.listener._run_session(env.item)
+        assert first is not None and first.outcome == "acted"
+        stored_session = await env.listener.client.cli_session("acp:dsh")
+        assert stored_session
+        first_calls = _calls(calls_path)
+        assert "model-selected|" + custom not in first_calls
+        assert "prompt-model|" + default in first_calls
+
+        observed = _fact(
+            (await api_client.get("/api/v1/agent/model-selection")).json()
+        )["fact"]
+        assert observed["status"] == "supported" and observed["supported"] is True
+        assert observed["selected_value"] is None
+        assert observed["observed_current"]["value"] == default
+        values = [m["value"] for m in observed["models"]]
+        assert default in values and '["deepseek-official","deepseek-v4-pro"]' in values
+        assert custom in values
+        assert len(observed["groups"]) == 2
+        assert {g["group"] for g in observed["groups"]} == {
+            "deepseek-official",
+            "custom-gateway",
+        }
+
+        # 未广告值拒绝且不覆盖已有选择；owner 才能写。
+        bad = await call(
+            "PUT",
+            "/api/v1/agent/model-selection",
+            env.owner_identity,
+            json={"value": '["rogue","not-advertised"]'},
+        )
+        assert bad.status_code == 422, bad.text
+        unchanged = _fact(
+            (await api_client.get("/api/v1/agent/model-selection")).json()
+        )["fact"]
+        assert unchanged["selected_value"] is None
+
+        selected = await call(
+            "PUT", "/api/v1/agent/model-selection", env.owner_identity, json={"value": custom}
+        )
+        assert selected.status_code == 200, selected.text
+        selected_fact = _fact(selected.json())["fact"]
+        assert selected_fact["selected_value"] == custom
+        assert selected_fact["selected"]["name"] == "My Custom Model"
+        assert selected_fact["pending"] is True
+        assert "从下一轮生效" in selected_fact["message"]
+
+        # 选择独立入表，不改会话映射；重新 GET（刷新）仍返回同一选择与广告目录。
+        assert await env.listener.client.cli_session("acp:dsh") == stored_session
+        stored_value = await env.session.scalar(
+            text("SELECT selected_value FROM agent_model_selection WHERE agent_id=:a"),
+            {"a": env.agent},
+        )
+        assert stored_value == custom
+        refreshed = _fact(
+            (await api_client.get("/api/v1/agent/model-selection")).json()
+        )["fact"]
+        assert refreshed["selected_value"] == custom
+        assert refreshed["selection_valid"] is True
+        assert refreshed["effective"]["value"] == custom
+        assert refreshed["pending"] is True
+
+        # 第二轮：同一会话续用，真正向 fake DSH 发 set_config_option，prompt 读到新模型。
+        item2 = await env.publish_and_claim("model-switch")
+        second = await env.listener._run_session(item2)
+        assert second is not None and second.outcome == "acted"
+        calls = _calls(calls_path)
+        assert calls.count("session/new") == 1
+        assert calls.count("session/resume") == 1
+        assert calls.count("session/set_config_option") == 1
+        assert calls.count("model-selected|" + custom) == 1
+        assert calls.count("session/prompt") == 2
+        prompt_models = [line for line in calls if line.startswith("prompt-model|")]
+        assert prompt_models == ["prompt-model|" + default, "prompt-model|" + custom]
+        prompt_sessions = [line for line in calls if line.startswith("prompt-session|")]
+        assert len(prompt_sessions) == 2 and prompt_sessions[0] == prompt_sessions[1]
+
+        after = _fact(
+            (await api_client.get("/api/v1/agent/model-selection")).json()
+        )["fact"]
+        assert after["selected_value"] == custom
+        assert after["observed_current"]["value"] == custom
+        assert after["pending"] is False
+        assert after["effective"]["value"] == custom
+        assert after["selection_valid"] is True

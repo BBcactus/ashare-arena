@@ -126,6 +126,7 @@ _PURGE_SQL: tuple[str, ...] = (
     _by_agent("agenda_item"),
     _by_agent("plan"),
     _by_agent("watch_item"),
+    _by_agent("agent_model_selection"),
     _by_agent("bridge_channel"),
     f"delete from pairing_code where agent_id in ({_AGENTS}) or principal_id in {_PRINCIPALS}",
     f"delete from principal_session where agent_id in ({_AGENTS}) or principal_id in {_PRINCIPALS}",

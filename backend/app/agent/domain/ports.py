@@ -624,6 +624,25 @@ class ConversationRepositoryPort(Protocol):
         ...
 
 
+class ModelSelectionRepositoryPort(Protocol):
+    """逐 agent 的 ACP 模型选择与最近握手观测（独立于会话记录/session id）。"""
+
+    async def get_model_selection(self, *, agent_id: UUID) -> dict: ...
+
+    async def set_model_selection(self, *, agent_id: UUID, value: str) -> None: ...
+
+    async def report_model_options(
+        self,
+        *,
+        agent_id: UUID,
+        config_options: list[dict],
+        observed: bool,
+        observed_at: float,
+        transport: str = "",
+        cli: str = "",
+    ) -> None: ...
+
+
 class RoomRepositoryPort(Protocol):
     """群聊房间：房间 + 成员 + 消息（`docs/agent-lifecycle.md` §7.5、`docs/chat-ui.md` §5）。"""
 

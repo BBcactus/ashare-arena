@@ -66,6 +66,11 @@ from app.agent.application.memory_files import (
     WriteMemoryFile,
 )
 from app.agent.application.memory_search import SearchMemoryFiles
+from app.agent.application.model_selection import (
+    GetModelSelection,
+    ReportModelOptions,
+    SetModelSelection,
+)
 from app.agent.application.outputs import (
     DEFAULT_OUTPUT_LIMIT,
     MAX_OUTPUT_LIMIT,
@@ -135,6 +140,7 @@ from app.agent.domain.models import (
 from app.agent.domain.outputs import MAX_OUTPUT_TITLE_CHARS, OUTPUT_KINDS, OUTPUT_VISIBILITIES
 from app.agent.infrastructure.chat_queue_repository import SqlChatQueueRepository
 from app.agent.infrastructure.feed_repository import SqlAgentActionRepository
+from app.agent.infrastructure.model_selection import SqlModelSelectionRepository
 from app.agent.infrastructure.output_store import OutputFileStore
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
@@ -2343,6 +2349,18 @@ class AcpReuseBody(BaseModel):
     enabled: bool
 
 
+class ModelSelectionBody(BaseModel):
+    value: str = Field(min_length=1, max_length=512)
+
+
+class ModelOptionsReportBody(BaseModel):
+    config_options: list[dict] = Field(default_factory=list, max_length=32)
+    observed: bool = True
+    transport: str = Field("", max_length=16)
+    cli: str = Field("", max_length=32)
+    at: float | None = Field(None, ge=0)
+
+
 @router.get("/cli-session")
 async def get_cli_session(
     identity: AgentIdentityDep,
@@ -2462,6 +2480,60 @@ async def set_session_policy(body: SessionPolicyBody, identity: OwnerIdentityDep
         )
         await session.commit()
     return ok(fact=fact, evidence="agent_conversation.session_policy 已更新")
+
+
+@router.get("/agent/model-selection")
+async def get_model_selection(identity: AgentIdentityDep):
+    """当前模型选择 + 最近一次监听器观测到的广告目录（未知/不支持如实标）。"""
+    async with session_scope() as session:
+        fact = await GetModelSelection(SqlModelSelectionRepository(session)).execute(
+            agent_id=identity.agent.id
+        )
+    return ok(fact=fact, evidence="agent_model_selection")
+
+
+@router.put("/agent/model-selection")
+async def set_model_selection(body: ModelSelectionBody, identity: OwnerIdentityDep):
+    """切换自定义模型：只认 owner 凭证，只影响后续轮次，不动会话映射/不重建。"""
+    async with session_scope() as session:
+        agent_id = identity.agent.id
+        fact = await SetModelSelection(SqlModelSelectionRepository(session)).execute(
+            agent_id=agent_id, value=body.value
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(agent_id),
+                action="chat.model_selection",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={
+                    "selected_value": fact.get("selected_value"),
+                    "status": fact.get("status"),
+                    "observed_transport": fact.get("observed_transport"),
+                },
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_model_selection.selected_value 已更新")
+
+
+@router.post("/agent/model-selection/observed")
+async def report_model_options(body: ModelOptionsReportBody, identity: AgentIdentityDep):
+    """listener 每轮握手后上报执行端广告的 configOptions；不覆盖用户选择。"""
+    async with session_scope() as session:
+        fact = await ReportModelOptions(SqlModelSelectionRepository(session)).execute(
+            agent_id=identity.agent.id,
+            config_options=body.config_options,
+            observed=body.observed,
+            transport=body.transport,
+            cli=body.cli,
+            at=body.at,
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_model_selection 观测列已更新")
 
 
 @router.post("/agent/session/switch")

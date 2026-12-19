@@ -1,6 +1,7 @@
 import { Bot, CircleDot } from "lucide-react";
 
 import { ChatDisplayToggle } from "@/components/chat/chat-display";
+import { ChatModelPicker } from "@/components/chat/chat-model-picker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -126,7 +127,8 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
         </div>
       </div>
 
-      <div className="ml-auto flex items-center gap-1">
+      <div className="ml-auto flex min-w-0 items-center gap-1">
+        <ChatModelPicker agentId={me.agent_id} />
         <ChatDisplayToggle />
       </div>
     </div>

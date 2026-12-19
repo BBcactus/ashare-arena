@@ -275,6 +275,41 @@ class ArenaClient:
             logger.warning("读取 session_policy 失败，按默认策略继续")
             return {}
 
+    async def model_selection(self) -> dict[str, Any]:
+        """读服务端保存的 ACP 模型选择；读不到返回空 dict（不发猜值）。"""
+        try:
+            response = await self._shared().get(
+                self._url("/agent/model-selection"), headers=self._headers
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            return fact if isinstance(fact, dict) else {}
+        except Exception:  # noqa: BLE001 - 读取失败不阻止唤醒，但绝不猜模型
+            logger.warning("读取模型选择失败，本轮不发送 model config option")
+            return {}
+
+    async def report_model_options(
+        self,
+        *,
+        config_options: list[dict[str, Any]],
+        observed: bool,
+        transport: str = "",
+        cli: str = "",
+    ) -> None:
+        """上报本轮握手观测到的 configOptions；失败只记日志，不影响轮次。"""
+        try:
+            await self._post(
+                "/agent/model-selection/observed",
+                {
+                    "config_options": config_options,
+                    "observed": bool(observed),
+                    "transport": transport,
+                    "cli": cli,
+                },
+            )
+        except Exception:  # noqa: BLE001 - 观测是解释性事实
+            logger.warning("上报模型选项观测失败（observed=%s）", observed)
+
     async def report_session_switch(
         self,
         *,

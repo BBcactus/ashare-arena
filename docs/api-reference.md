@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-16
+updated: 2026-12-19
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -570,6 +570,9 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/agent/session-policy` | 有效会话策略 `{policy, effective:{mode,idle_minutes,rotate_tokens,handoff_turns,mode_label,reuse_enabled}, supported, cli, supported_reason, last_switch, capabilities, modes}`。`last_switch` 是 listener 上报的最近一次真正换会话原因（无正文）；`capabilities.session_recovery` 三态 `supported/unsupported/unknown` + `enabled/disabled` + 最近 `observed_transport` + `resume_method`（`session/load` / `session/resume` / 空），状态和原因只来自最近传输层握手/回调上报的 `resume_supported`/`resume_method`（缺失为 `unknown`，不再按 cli 名白名单推断）；`capabilities.native_memory` 无适配器事实时一律 `unknown`，不从 cli 名字推断。缺省 `rotate_tokens=200000000`、`handoff_turns=8`，显式 0 才是关闭 |
 | PUT | `/agent/session-policy` | 改策略 `{mode, idle_minutes, rotate_tokens, handoff_turns}` → 同 GET 的 `policy/effective/last_switch` + `message`；只影响下一轮，不打断当前轮、不清已存会话。**只认人的凭证**，审计 `chat.session_policy` |
 | POST | `/agent/session/switch` | listener 上报一次真正换会话 `{reason, mode?, transport?, session_id?, line?}` → `{at, reason, mode, transport, session_id, line}`；只存会话号前缀，不存完整 provider id、不含私聊正文 |
+| GET | `/agent/model-selection` | `AgentIdentityDep`；返回 DSH ACP 自定义模型目录与当前选择：`{source, supported, status:"supported"\|"unsupported"\|"unknown", reason, selected_value, selected, observed_current, effective, pending, selection_valid, groups:[{group,name,options:[{value,name,description?}]}], models, observed_at, observed_transport, observed_cli}`。目录只来自最近一次 ACP 握手 `configOptions`（分组/选项名原样保留）；未观测（`config_options_observed=false`）→ `unknown`、无 `model` 选项 → `unsupported`，不按 cli 名字猜、不伪造选项；`observed_current` 是执行端当前值，`selected_value` 是待生效选择 |
+| PUT | `/agent/model-selection` | `OwnerIdentityDep`（agent apikey → 403），body `{value(1..512)}` → 同 GET + `message`；写审计 `chat.model_selection`。仅当当前已观测且 `model` 为 `supported`、且 `value` 在广告的模型取值内才保存；unknown/unsupported 409、未广告值 422，均 fail-closed 且不改旧选择。只影响后续 turns，不改会话/`acp:<cli>` 映射、不打断当前轮；界面显示「下一轮生效」，刷新后从本接口读回 |
+| POST | `/agent/model-selection/observed` | `AgentIdentityDep`；listener 上报本轮 ACP 握手观测 `{config_options:[...], observed:bool, transport?, cli?, at?}`（≤32 项）；服务端重新 normalize 后只更新观测列，不清已选值；返回精简视图。**必须由真实 listener 握手/`session/set_config_option` 返回值驱动**，未知/缺失目录不伪造 |
 | POST | `/chat/attachments` | **单聊附件上传**（两步式第一步，multipart `file`）：落盘 `var/attachments/{namespace}/chat_{agent_id}/`（namespace 默认取库名，见 `security.md` §六） → `{storage_key, name, size_bytes, mime, kind}`；鉴权（agent/用户凭证）先于 multipart 解析；非法 / 多 `file` part 400 `attachment.malformed` / `attachment.multiple_files`；MIME 白名单 / 10MB → 415 `attachment.type_denied`、413 `attachment.too_large`；全局请求体上限 413 `request.body_too_large` |
 | GET | `/chat/attachments/{attachment_id}` | **单聊附件下载**（需本 agent 凭证）：`FileResponse`；非本人消息的附件 → 404 `attachment.not_found`。软删 agent 的历史附件仍可下载（只读凭证，见 `GET /chat/messages`） |
 | POST | `/chat/messages` | 旧路径保留兼容，现同样支持 `client_message_id?` / `queue_mode?` 并走单聊持久队列（`ChatBody` 增两可选字段）；同样**只认人的凭证**：agent apikey → 403 `auth.forbidden`（item 91） |

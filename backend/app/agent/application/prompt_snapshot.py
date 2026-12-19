@@ -677,6 +677,13 @@ async def issue_prompt(
         "rotate_reason": rotate_reason,
         "reuse_hit": reuse_possible,
     }
+    # 模型选择独立于会话身份与重建判定：只进快照作为本轮固定配置，绝不影响 rebuild_key。
+    from app.agent.application.model_selection import (
+        load_model_selection_view,
+        model_selection_snapshot,
+    )
+
+    model_view = await load_model_selection_view(session, agent_id=agent.id)
     if server_rotate_protocol >= 2:
         # 独立意图键里的待处理请求（含记录里放不下镜像的临近 200 字符场景）：listener
         # 用 requested_at/request_id 执行轮换和消费，不依赖记录剩余空间。
@@ -693,6 +700,7 @@ async def issue_prompt(
         "allow_web": ctx.allow_web,
         "permission_mode": ctx.permission_mode,
         "permission_mode_source": ctx.permission_mode_source,
+        "model_selection": model_selection_snapshot(model_view),
         "session_policy": session_policy or {},
         "owner_user_id": str(agent.owner_user_id) if agent.owner_user_id else "",
         "session_decision": decision_payload,

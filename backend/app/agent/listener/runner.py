@@ -323,6 +323,8 @@ class RunResult:
     prompt_started: bool = False
     #: ACP 会话实际广告的 configOptions（只有 adapter 真返回才有；不含猜造的档位）。
     config_options: list[dict[str, object]] = field(default_factory=list)
+    #: ACP 握手回包是否出现 `configOptions` 键（空列表算已观测，缺键=未知）。
+    config_options_observed: bool = False
     #: 实际生效的 ACP 权限模式（session/set_mode 后 adapter 确认的 currentModeId）；
     #: 空串 = 未设置/未广告。`available_permission_modes` 是 adapter 本次广告的 id 列表。
     permission_mode: str = ""
