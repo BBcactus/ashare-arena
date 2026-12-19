@@ -445,6 +445,7 @@ def test_select_transport_dsh_auto_is_official_acp_only() -> None:
             "reason": "找到了",
             "source": "PATH",
         },
+        dsh_overlay_resolver=lambda: None,
     )
     assert isinstance(selected.transport, AcpTransport)
     assert selected.acp_command == "/fake/dsh --profile acp"
@@ -464,6 +465,7 @@ def test_select_transport_dsh_auto_is_official_acp_only() -> None:
         PRESETS["dsh"],
         configured="auto",
         detect=_detect(available=False, reason="找不到 dsh 可执行文件"),
+        dsh_overlay_resolver=lambda: None,
     )
     assert isinstance(missing.transport, FailedTransport)
     assert missing.error == "找不到 dsh 可执行文件"
@@ -477,6 +479,7 @@ def test_select_transport_dsh_rejects_cli_and_explicit_missing() -> None:
         PRESETS["dsh"],
         configured="cli",
         detect=_explode,
+        dsh_overlay_resolver=lambda: None,
     )
     assert isinstance(rejected.transport, FailedTransport)
     assert "没有聊天 CLI 降级" in rejected.error
@@ -486,6 +489,7 @@ def test_select_transport_dsh_rejects_cli_and_explicit_missing() -> None:
         PRESETS["dsh"],
         configured="acp",
         detect=_detect(available=False, reason="找不到 dsh 可执行文件"),
+        dsh_overlay_resolver=lambda: None,
     )
     assert isinstance(explicit.transport, FailedTransport)
     assert explicit.error == "找不到 dsh 可执行文件"

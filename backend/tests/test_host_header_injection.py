@@ -458,9 +458,17 @@ def test_package_manifest_endpoint_uses_controlled_base(
 def test_heartbeat_endpoint_uses_controlled_base(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, str] = {}
 
-    class _Session:
-        async def __aenter__(self):
+    class _Result:
+        def scalar_one_or_none(self):
             return None
+
+    class _Session:
+        async def execute(self, *args, **kwargs):
+            # item 551 心跳会读 agent_model_selection；本用例只验受控 endpoint，空结果即可。
+            return _Result()
+
+        async def __aenter__(self):
+            return self
 
         async def __aexit__(self, *exc):
             return False

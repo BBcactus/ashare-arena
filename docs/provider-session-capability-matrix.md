@@ -54,3 +54,13 @@ code_anchor: [backend/app/agent/listener/acp/session_protocol.py]
 4. **模型上下文续接**：映射 `(agent, provider, profile/store root, cwd, line/room)` 到持久 session id，跨 Listener 重启
    用官方 list/resume 校验精确 id；存储根/cwd/profile 变化、会话丢失、能力不支持、RPC/超时都必须明确失败并保留旧记录，
    由用户显式 `/new`/开始新会话，绝不悄悄新建或跨 agent/room/cwd 复用。
+5. **DSH 自定义模型/provider 与目录（item 552）**：官方 `@deepseek-ai/dsh-acp-app` 的 `acp` 行默认
+   `{provider: deepseek-official, model: deepseek-v4-flash}`，但用户网关与默认选择写在
+   `$DSH_HOME/profiles/<profile>/cordis.patch.yml` 的 `llm-pi-ai.providers` / provider 插入行和
+   `agent-default-model`；Listener 只读这些 patch，把本地配置无损翻译为临时 `--patch` 输入
+   （系统临时目录、进程退出清理，不写 Arena 持久目录/不另存独立模型或凭据配置）追加到
+   `dsh --profile acp`；凭据引用（`apiKeyEnv`）仍由 DSH 解析，失败 fail-closed、可用
+   `ARENA_DSH_INHERIT_MODELS` 关闭（详见 `docs/agent-listener.md` §13.8）。目录与可切换项仍只认
+   `session/new`/`session/resume` 广告的 `configOptions`（实现 `session/list`/`resume`/`close` +
+   `model` 分组 select 与 `reasoning_effort`），不从本地 profile 推断目录；ACP schema 无
+   `reasoningEffort` 入口，桌面推理档位不随该临时输入迁移；桌面 UI/工具/MCP 插件配置不在模型翻译范围。

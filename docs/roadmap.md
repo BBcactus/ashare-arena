@@ -2,7 +2,7 @@
 title: 路线图与缺口
 aliases: [Roadmap, 路线图]
 status: living
-updated: 2026-12-15
+updated: 2026-12-19
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -205,7 +205,7 @@ code_anchor: []
 | 真实 provider 行为回归 | `WORK_PRINCIPLES` 仅有静态/契约测试；未做真实 LLM 行为评测 | 有受控凭据后跑「主动准备/跟进、少阻断式提问、不越交易硬闸」对照评测 |
 | `awu` 独立 DSH 测试 Agent | 已由 owner 创建 `awu-dsh-acp-verify-20261218`（dsh）；旧 listener 2.2.1 走 `dsh -p` 因缺 `--profile` 反复失败，官方 ACP 探针真实 prompt 曾 `Insufficient Balance`，未取得真实成功用量 | 升级到 2.2.2（DSH auto 走官方 ACP）后由 owner 验证真实 prompt、usage/context 与 Admin 展示 |
 | DSH 权限档位 | 官方 adapter 不广告 mode；仅 `request_permission` 明确 allow 才选最宽项，标 `partial`，没有 full | 若 DSH 官方 adapter 后续新增广告 mode，再按真实 option id 接入并验证生效 |
-| DSH 默认传输已改为官方 ACP | `auto` 对 DSH 固定探测官方 `dsh --profile acp`，缺 dsh 明确报错、无 CLI 降级、不 npm 装 adapter；不改 DSH 桌面 provider/model 或登录配置 | 升级本机 listener 后仍需真实环境端到端验收（本仓库仅隔离假 DSH 链路验证） |
+| DSH 默认传输与自定义模型继承 | `auto` 对 DSH 固定探测官方 `dsh --profile acp`，缺 dsh 明确报错、无 CLI 降级、不 npm 装 adapter；item 552 起只读 DSH profile/home patch 把本地配置无损翻译为临时 `--patch` 输入（系统临时目录、退出清理；不写 Arena 持久目录/不另存独立模型或凭据配置）继承自定义 provider 与显式默认模型（不改桌面/登录配置、不读凭据文件，`ARENA_DSH_INHERIT_MODELS` 可关，失败 fail-closed）；ACP `AcpConfig` 无 `reasoningEffort`，桌面推理档位与桌面 UI/工具插件不传递 | 升级本机 listener 后仍需真实环境端到端验收（本仓库仅隔离假 DSH + 开发机真实 DSH 探针验证） |
 
 ## 四、尚未梳理（❌ 文档缺口）
 

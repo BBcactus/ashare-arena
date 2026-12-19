@@ -106,12 +106,18 @@ code_anchor: [backend/app/agent/domain/model_selection.py, backend/app/agent/app
 | 目录来源 | `src/model-control.ts`：`llm.listProviders()` → 每个 provider `llm.listModels(provider.id)` 组装按 provider 分组的 `model` select，值 `JSON.stringify([provider, model])`；effort 依赖 provider/model。只在 `session/new` 或 `session/resume` 返回时给出 `configOptions`。 |
 | 副作用 | `session/new` 会对空会话 `ctx.sessions.flush(record.agent.session)` 落盘（src/index.ts 内 `session.new` 处理）→ 为拿目录建会话会凭空多一个持久会话。 |
 | 是否需网络/凭据 | `llm.listProviders/listModels` 走 DSH 自身运行时与配置（`~/.dsh` 存在）；是否触网/读凭据**未验证**。 |
-| 建议 | 不预检；保持「首轮握手后观测」。可选跟进：向 DSH 上游提 `session/options`（或等价只读能力）需求；前端对 DSH 的 `unknown` 状态不加「刷新」按钮。 |
+| 建议 | 不预检；保持「首轮握手后观测」。可选跟进：向 DSH 上游提 `session/options`（或等价只读能力）需求；前端对 DSH 的 `unknown` 状态不加「刷新」按钮。**后续 item 552**：为了解决官方 `acp` 行默认模型顶掉用户自定义 provider/默认模型的问题，Listener 已做**启动参数层的本地 profile 继承**（只读 patch 把本地配置无损翻译为临时 `--patch` 输入，系统临时目录、进程退出清理，不在 Arena 另存模型/凭据配置；不把本地配置当模型目录、也不用于 `require_selectable`）；目录来源/预检结论不变，详见 `docs/agent-listener.md` §13.8 与 §2.5。 |
 
 ### 2.4 其他 Agent（仓库现状）
 
 - 仓库代码只对 `claude/codex/dsh` 有 ACP adapter 适配（`detect.py:42-58`、`acp_probe.py`、`listener/runner.py` presets 含 `claude/codex/qwen/dsh/workerbuddy/echo`）；`qwen`/`workerbuddy` 走 CLI runner。
 - `docs/provider-session-capability-matrix.md` 里 Qoder/ZCode/Pi/WorkBuddy/QwenPaw 属矩阵调研（能力多标 `unknown`），无适配实现、无本机安装（本机 `~/.zcode ~/.pi ~/.qoder ~/.qwenpaw ~/.workbuddy` 均不存在）→ **不调研其配置文件、不做假设**，未来接入时按同样「能力门控预检」判定。
+
+### 2.5 后续落地补充：DSH 自定义模型继承（item 552，非目录预检）
+
+- **问题**：`@deepseek-ai/dsh-acp-app` 默认 `acp` 行写死 `{provider: deepseek-official, model: deepseek-v4-flash}`；用户自定义网关/默认模型只在桌面/无头 profile `cordis.patch.yml` 的 `llm-pi-ai.providers` / provider 插入行 / `agent-default-model` 中。`dsh --profile acp` 不会继承这些 profile，导致现存用户被切到官方付费模型。
+- **已落地**：`backend/app/agent/listener/acp/dsh_config.py` 只读 `$DSH_HOME`（非空否则 `~/.dsh`）的 profile/home patch（不读凭据文件），按 `sdk < web < headless < desktop` 合并 provider 路由与默认模型，把本地配置无损翻译为最小临时 `--patch` 输入追加到 `dsh --profile acp`（系统临时目录、进程退出清理，不写 Arena 持久目录/不另设独立模型或凭据配置；active acp/home 显式配置优先；`ARENA_DSH_INHERIT_MODELS` 可关闭；解析/写入失败 fail-closed）。实现与验证见 `docs/changelog.md` item 552。
+- **不变**：模型目录仍只来自 `session/new`/`session/resume` 广告的 `configOptions`；本地 profile 集成**不**作为目录来源、不参与 `require_selectable`、不新增「刷新」入口；DSH 仍无 `session/options`。ACP `AcpConfig` 无 `reasoningEffort` 字段，桌面推理档位不随临时翻译输入传递；桌面 UI/工具/MCP 插件配置不在模型翻译范围。
 
 ## 3. 方案比较
 
