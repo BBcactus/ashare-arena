@@ -631,6 +631,10 @@ class ModelSelectionRepositoryPort(Protocol):
 
     async def set_model_selection(self, *, agent_id: UUID, value: str) -> None: ...
 
+    async def clear_model_selection(self, *, agent_id: UUID) -> None:
+        """清除 owner 模型覆盖（``selected_value`` 回到 NULL = 跟随本地默认）；幂等。"""
+        ...
+
     async def report_model_options(
         self,
         *,

@@ -64,3 +64,9 @@ code_anchor: [backend/app/agent/listener/acp/session_protocol.py]
    `session/new`/`session/resume` 广告的 `configOptions`（实现 `session/list`/`resume`/`close` +
    `model` 分组 select 与 `reasoning_effort`），不从本地 profile 推断目录；ACP schema 无
    `reasoningEffort` 入口，桌面推理档位不随该临时输入迁移；桌面 UI/工具/MCP 插件配置不在模型翻译范围。
+6. **ACP `session/update` 通知**：`config_option_update` 用回包 `configOptions` 更新会话观测缓存（`turn_session`）；
+   `current_mode_update` 只记录通知值、**不改变本轮权限模式/`availableModes` 门控**（权限仍只认握手/显式
+   `session/set_mode` 路径）；`available_commands_update` 只读记录命令名/描述（不启停本地工具/skills、
+   不伪造 DSH 能力）；未知通知安全忽略。目录/可选项仍只认握手/通知广告，不从本地 profile 推断；
+   `model` 选择默认跟随本地（`mode=follow_local`，`selected_value=null`），owner 显式覆盖（`mode=override`）
+   可清除并可失效可操作报错（fail-closed），详见 `docs/agent-listener.md` §13.8。

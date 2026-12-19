@@ -787,3 +787,107 @@ async def test_listener_dsh_inherits_user_profile_custom_provider_into_acp_run(
         )["fact"]
         assert selection["status"] == "supported"
         assert selection["selected_value"] is None
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_dsh_stale_override_fails_closed_then_clear_restores_follow_local(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """覆盖失效：daemon 不调用 adapter、失败事件带可操作文案；清除后下一轮恢复跟随本地。"""
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    calls_path = tmp_path / "fake-calls.jsonl"
+    monkeypatch.setenv("ARENA_FAKE_DSH_CALLS", str(calls_path))
+    wrapper = _wrapper(tmp_path)
+    custom = '["custom-gateway","my-custom-model"]'
+    default = '["deepseek-official","deepseek-v4-flash"]'
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper), snapshot=True
+    ) as env:
+        async def call(method: str, path: str, identity: Any, **kwargs: Any):
+            app.dependency_overrides[require_agent] = lambda: identity
+            try:
+                return await api_client.request(method, path, **kwargs)
+            finally:
+                app.dependency_overrides[require_agent] = lambda: env.identity
+
+        first = await env.listener._run_session(env.item)
+        assert first is not None and first.outcome == "acted"
+        assert _calls(calls_path).count("session/prompt") == 1
+
+        selected = await call(
+            "PUT", "/api/v1/agent/model-selection", env.owner_identity, json={"value": custom}
+        )
+        assert selected.status_code == 200, selected.text
+        assert _fact(selected.json())["fact"]["mode"] == "override"
+
+        # 服务端最近一次观测（本地目录变更）不再广告 custom → 覆盖失效。
+        trimmed = [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": default,
+                "options": [
+                    {
+                        "group": "deepseek-official",
+                        "name": "DeepSeek",
+                        "options": [{"value": default, "name": "DeepSeek V4 Flash"}],
+                    }
+                ],
+            }
+        ]
+        reported = await call(
+            "POST",
+            "/api/v1/agent/model-selection/observed",
+            env.identity,
+            json={
+                "config_options": trimmed,
+                "observed": True,
+                "transport": "acp",
+                "cli": "dsh",
+                "at": datetime.now(UTC).timestamp() + 5,
+            },
+        )
+        assert reported.status_code == 200, reported.text
+        stale_view = _fact((await api_client.get("/api/v1/agent/model-selection")).json())["fact"]
+        assert stale_view["mode"] == "override" and stale_view["selection_valid"] is False
+        assert stale_view["override_error"]["code"] == "model_override_invalid"
+
+        stale_item = await env.publish_and_claim("stale")
+        stale = await env.listener._run_session(stale_item)
+        assert stale is not None and stale.outcome == "blocked"
+        run = await env.run_row(stale_item["run_id"])
+        assert run.state == "failed" and run.outcome == "blocked"
+        assert run.failure_reason and "当前模型覆盖已失效" in run.failure_reason
+        assert "请在模型选择器重选或恢复跟随本地默认" in run.failure_reason
+        admin = await env.admin_run(stale_item["run_id"])
+        assert admin["state"] == "failed" and admin["failure_reason"] == run.failure_reason
+        # fail-closed：没有向 adapter 发 prompt/set_config_option，也没有偷偷清掉覆盖。
+        stale_calls = _calls(calls_path)
+        assert stale_calls.count("session/prompt") == 1
+        assert stale_calls.count("session/set_config_option") == 0
+        assert await env.session.scalar(
+            text("SELECT selected_value FROM agent_model_selection WHERE agent_id=:a"),
+            {"a": env.agent},
+        ) == custom
+        wake = await env.wake_row()
+        assert wake.status == "done" and wake.attempts == 1
+
+        # owner 清除覆盖 → 跟随本地默认；下一轮正常 prompt，不传 model config。
+        cleared_resp = await call(
+            "DELETE", "/api/v1/agent/model-selection", env.owner_identity
+        )
+        assert cleared_resp.status_code == 200, cleared_resp.text
+        cleared = _fact(cleared_resp.json())["fact"]
+        assert cleared["cleared"] is True and cleared["mode"] == "follow_local"
+        assert cleared["selection_valid"] is True and cleared["override_error"] is None
+
+        item3 = await env.publish_and_claim("follow-local")
+        third = await env.listener._run_session(item3)
+        assert third is not None and third.outcome == "acted"
+        calls = _calls(calls_path)
+        assert calls.count("session/prompt") == 2
+        assert calls.count("session/set_config_option") == 0
+        prompt_models = [line for line in calls if line.startswith("prompt-model|")]
+        assert prompt_models == ["prompt-model|" + default, "prompt-model|" + default]

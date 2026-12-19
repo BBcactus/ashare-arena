@@ -8,6 +8,7 @@ import {
   failureCategoryLabel,
   failureFromMessageMeta,
   failureRecoveryNotice,
+  isModelOverrideInvalid,
   originalPromptForFailure,
   parseMessageFailure,
 } from "./chat-failure.ts";
@@ -49,6 +50,21 @@ test("parseMessageFailure：提交前失败不冒充结果不确定；无原因/
   assert.equal(parseMessageFailure("raw"), null);
   const codeOnly = parseMessageFailure({ message: "  ", code: "quota" });
   assert.equal(codeOnly?.reason, "执行失败");
+});
+
+test("model_override_invalid：识别失效覆盖并给可操作分类，不冒充普通协议错误", () => {
+  const failure = parseMessageFailure({
+    code: "model_override_invalid",
+    message: "当前模型覆盖已失效，请在模型选择器重选或恢复跟随本地默认",
+    prompt_submitted: false,
+    uncertain: false,
+  });
+  assert.ok(failure);
+  assert.equal(failureCategoryLabel(failure.code), "模型覆盖已失效");
+  assert.equal(isModelOverrideInvalid(failure), true);
+  assert.equal(failureCategoryLabel("protocol"), "协议错误");
+  assert.equal(isModelOverrideInvalid(parseMessageFailure({ code: "protocol", message: "x" })), false);
+  assert.equal(isModelOverrideInvalid(null), false);
 });
 
 test("failureFromMessageMeta：只读 meta.failure，不回退把普通 meta 当失败", () => {

@@ -67,6 +67,7 @@ from app.agent.application.memory_files import (
 )
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.model_selection import (
+    ClearModelSelection,
     GetModelSelection,
     ReportModelOptions,
     RequestModelRefresh,
@@ -2520,6 +2521,40 @@ async def set_model_selection(body: ModelSelectionBody, identity: OwnerIdentityD
         )
         await session.commit()
     return ok(fact=fact, evidence="agent_model_selection.selected_value 已更新")
+
+
+@router.delete("/agent/model-selection")
+async def clear_model_selection(identity: OwnerIdentityDep):
+    """清除 owner 的显式模型覆盖，恢复跟随本地默认（幂等）；只认 owner 凭证。"""
+    async with session_scope() as session:
+        agent_id = identity.agent.id
+        fact = await ClearModelSelection(SqlModelSelectionRepository(session)).execute(
+            agent_id=agent_id
+        )
+        observed = fact.get("observed_current")
+        observed_value = observed.get("value") if isinstance(observed, dict) else None
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(agent_id),
+                action="chat.model_selection.clear",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={
+                    "cleared": bool(fact.get("cleared")),
+                    "mode": fact.get("mode"),
+                    "observed_current_value": observed_value,
+                    "observed_transport": fact.get("observed_transport"),
+                },
+            ),
+        )
+        await session.commit()
+    return ok(
+        fact=fact,
+        evidence="agent_model_selection.selected_value 已清除（跟随本地默认）",
+    )
 
 
 @router.post("/agent/model-selection/observed")

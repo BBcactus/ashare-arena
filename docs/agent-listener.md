@@ -568,7 +568,9 @@ python -m app.agent.listener.installer uninstall --agent-id d51d9b8e-4a3b-4733-9
   `/listener/status` 在线后在服务端吊销旧 key。**不要**手工 `setx` 任何 key 变量——listener 不读环境变量，
   也不会因为环境变量里有 key 就把两个 agent 绑到一起。
 - 版本下限：listener **≥ 1.2.0**。服务端按 run 签发 prompt 快照，1.2.0 起才消费；更老的版本会静默拿不到快照。
-  默认 **自动更新**（心跳发现落后就空闲换包重启），不需要人工盯版本；检测到旧布局
+  默认 **自动更新**（心跳发现落后就空闲换包重启），不需要人工盯版本；但只对能正常发心跳的进程有效——
+  2.2.9 缺 PyYAML 是 import 阶段崩溃、根本进不到心跳，平台发布新包后不会自动升级，必须由外部运行
+  `install-listener.ps1 -Action update`（或 `install.sh --action update`）/重装恢复（§15.3）。检测到旧布局
   （`~/.arena-runs/listener` 或 `~/.arena-runs/agent-default`）会提示迁移，不自动删除。
 - **反面教材**：早期版本用 `icacls <home> /inheritance:r` 收紧整个目录 ACL，把 `SYSTEM`/`Administrators`
   的继承权限一并剥掉，结果脚本不可执行、日志写不进去，任务启动静默失败。现在只对 key 文件本身收紧。
@@ -980,10 +982,33 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
    同 cwd、会话非活跃；映射仍存在 `acp:<cli>`，所以跨 Listener 重启只要同 agent/cwd/profile
    就能用官方 `session/list` + `session/resume` 接上。DSH 每轮成功后尽力发 `session/close`
    （失败只告警，不把成功轮变成失败）。
-   模型选择也是同一条持久会话上的协议能力：`model` 选择器只在 `configOptions` 广告时可用，
-   人的选择存 `agent_model_selection`（独立于 `acp:<cli>` 会话映射）；listener 每轮读选定值，
-   在握手/恢复后经 `session/set_config_option` 写入后才发 prompt，只影响后续 turns、不轮换会话，
-   不明/不支持/未广告值 fail-closed（不静默回退默认模型）。
+   模型选择也是同一条持久会话上的协议能力：`model` 选择器只在 `configOptions` 广告时可用。
+   `agent_model_selection` 只存两样东西——**owner 的显式覆盖**（`selected_value`）与**最近一次
+   ACP 握手/通知观测到的目录缓存**（`config_options`/`observed_*`）；**本地 Agent 配置/默认是唯一真相**，
+   Arena 不另设独立模型配置（不从本地 settings/config 推断目录或校验选项）。`selected_value IS NULL`
+   即 `mode=follow_local`：listener 不向 adapter 传 `config_values={"model": ...}`，由 adapter/本地配置
+   决定；只有 owner 经 `PUT /agent/model-selection` 明确选择后才落 `mode=override`，在握手/恢复后经
+   `session/set_config_option` 写入，只影响后续 turns、不轮换会话。`DELETE /agent/model-selection`
+   （owner，幂等）把 `selected_value` 清回 NULL（`follow_local`），保留观测缓存，写 owner 审计
+   `chat.model_selection.clear`。旧库已持久化的 `selected_value`（即使存的是官方模型名）升级后仍是
+   显式覆盖、不会自动跟随新本地默认，需用选择器或该 `DELETE` 一键清除；`selection_valid=false`（观测目录已不含已选值，或目录未知/不支持）
+   一律 fail-closed，不静默回退到别的模型：视图给 `override_error`（`code=model_override_invalid`、
+   可操作中文提示、`action=reselect_or_follow_local`、当前 `observed_current`），daemon 在调用
+   adapter 前直接以 `error_code=model_override_invalid` 失败（不重试、不降级 CLI）；前端在选择器、私聊失败行与群聊失败行
+   （历史消息按 `sender_id`、未物化流式占位按 `turnAgents` 的 agentId；清除中/错误只回显目标 agent，不提供「重新发送…」）
+   提供「恢复跟随本地默认/重选」入口，错误码专用分类，不误判为可重试不确定错误。
+   目录与 `currentValue` 观测随 ACP 通知刷新：`session/update` 的 `config_option_update` 用回包
+   `configOptions` 覆盖会话观测（`config_options_observed=true`），`current_mode_update` 只记录通知值、
+   **不改本轮权限模式/`availableModes` 门控**（权限仍只认握手/显式 `session/set_mode` 路径），
+   `available_commands_update` 只读记录命令名/描述（不启停本地工具/skills、不伪造 DSH 能力，
+   不把 `set_model`/`steer` 当标准 ACP），未知通知安全忽略。native 常驻连接把通知写回该会话状态，
+   下一轮/轮末 `report_model_options` 读到最新 `configOptions`/`currentValue`；streaming 每轮连接
+   同步更新本轮 `RunResult.config_options`。通知仍是 `turn_session` 观测，不产生虚假预检来源。
+   DSH 已知限制：profile overlay 只翻译显式 provider/默认模型；native 常驻连接在 profile 变更
+   导致 overlay 内容/`--patch` argv 变化时才换新 adapter 进程（或空闲 TTL/Listener 重启），只改
+   未纳入翻译的 profile 字段不会热更新；overlay 写系统临时目录、尽力 0600、随进程退出清理，
+   硬崩可能留下 OS 临时目录残留（由系统清理）；DSH 不提供 `session/options` 预检，首轮握手前
+   目录仍为 `unknown`。
 - **模型目录预检（`listener/acp/preflight.py`，item 551）**：为了让首轮前也能在聊天页看到并切换模型，
   listener 在空闲时做一次**能力门控**的只读 ACP 预检，不创建会话：完整 `initialize`（同轮次参数与
   fail-closed 认证口径；广告 `authMethods` 不阻断、`authRequired` 错误照常判 `auth_required`）→ 仅当
@@ -1003,8 +1028,8 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
   `chat.model_selection.refresh`。预检来源与真实轮次观测均受 `observed_at` 新旧保护：旧时刻的上报不会覆盖
   更新的观测（含旧轮次迟到的 `turn_session`）。
    DSH 的 provider/默认模型继承（见 §13.8 `--patch` overlay）与此正交：继承决定新会话启动时
-   看到哪些 provider 与默认选择，用户显式选择仍以 `agent_model_selection` 为准；两者都不改
-   DSH 桌面/全局配置。
+   看到哪些 provider 与默认选择，用户显式覆盖（`selected_value`）仍以 `agent_model_selection`
+   为准；两者都不改 DSH 桌面/全局配置，也不覆盖本地 Agent 配置本身。
 2. **回放抑制与本地回放**：`session/load` 以及兼容 adapter 可能在恢复期间用 `session/update`
    回放旧历史，listener 在 list/resume/load 期间丢弃全部 update（DSH 官方 `session/resume`
    本身不回放），旧回答不会当成本轮新 `text` 再流一遍。Arena 既有对话记录由消息/事件表
@@ -1492,6 +1517,10 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
   venv 自动更新到含 PyYAML 的新包）才调当前解释器 `-m pip install -r requirements.txt` 补装，失败则
   打印「运行包依赖安装失败」并以非零退出（由守护循环重试），不会带病启动后崩溃。之所以放在入口而
   不是 updater：已安装的老节点 `run.cmd`/`run.sh` 不会因换包重跑安装器，必须由新版入口自愈。
+  **边界**：入口自愈的前提是进程能跑进新版入口；已升级并崩在 **2.2.9** 的节点是旧包 import 阶段缺
+  PyYAML、既没有该入口逻辑也发不出心跳（无法触发自动更新），必须外部运行安装器 `-Action update`
+  （`--action update`）或重装（#555 真机 3 个节点实测）。能发心跳的 2.2.8 节点自动更新到 2.2.10+ 后，
+  才由新版入口补装依赖并恢复。
 - **自动更新（默认开）**：心跳响应里带 `latest_version`，与本进程 `__version__` 不一致时
   `updater.apply_and_switch()` 把新包解到 `pkg/<new>/`（先解到 `.staging-*` 再 `os.replace`，
   不许半成品目录）并改写 `current.txt`，然后以**退出码 75** 退出——由启动器把新版本拉起来。
@@ -1589,6 +1618,7 @@ Set-Content .\api-key.txt -Value '<key>' -NoNewline -Encoding ascii
 | 发布版是多少、有哪些能力、最低 Python | `GET /api/v1/listener/version` |
 | 我这台在跑什么版本、在不在线、缺哪些能力 | `GET /api/v1/listener/status`（生产环境要 apikey；开发态可走登录态 + `X-Arena-Agent`） |
 | 落后了怎么更新 | Windows `.\install-listener.ps1 -Action update -AgentId <id>`；macOS/Linux `curl -fsSL {base}/api/v1/listener/install.sh \| sh -s -- --action update --agent-id <id>` |
+| 已崩在 2.2.9（缺 PyYAML 崩溃循环，心跳停旧版） | 不可能心跳自动升级：在该节点外部运行上面同一 `update` 命令或重装（能心跳的 2.2.8 才会自动升级后由 2.2.10+ 入口自愈）；#555 真机 3 节点实测均需外部 `-Action update` |
 | 装完怎么算活着 | `status` 返回 `online=true` 且 `last_seen_at` 在 90 秒内。**但这不证明新实例起来了**：同版本重装时旧实例的残留心跳也能满足（`presence` 只判断 90 秒内有心跳）；还要看本机旧进程是否已停、新进程日志是不是本次启动，根治方案见 `docs/audit-2026-11-24-rebind.md` §A1 |
 
 - **`update` 不需要再带 key**：key 在 `~/.arena-runs/agent-<id>/api-key`，两侧脚本都从文件读；

@@ -27,7 +27,11 @@ from typing import Any
 
 import httpx
 
-from app.agent.domain.model_selection import REFRESH_COOLDOWN_SECONDS
+from app.agent.domain.model_selection import (
+    MODEL_OVERRIDE_INVALID_CODE,
+    REFRESH_COOLDOWN_SECONDS,
+    invalid_override_message,
+)
 from app.agent.listener import __version__, updater
 from app.agent.listener.acp import (
     arena_mcp_servers,
@@ -2455,8 +2459,11 @@ class Listener:
             )
             config_values: dict[str, str] | None = None
             selected_model = model_selection.get("selected_value")
-            if use_acp and isinstance(selected_model, str) and selected_model.strip():
-                config_values = {"model": selected_model.strip()}
+            selected_override = (
+                selected_model.strip() if isinstance(selected_model, str) else ""
+            )
+            if use_acp and selected_override:
+                config_values = {"model": selected_override}
             request = TurnRequest(
                 prompt=prompt,
                 full_prompt=full_prompt,
@@ -2510,27 +2517,44 @@ class Listener:
                 permission_mode_default=permission_mode_default,
                 config_values=config_values,
             )
-            try:
-                result = await active.run(
-                    request,
-                    on_transport_event,
-                    # 旧链路（没有 turn 事件、直接 append message）也要能被 stop 掐断：
-                    # `cancel_requested` 没有 batch 时只认 `_stop`，不会误伤用户取消。
-                    cancel_check=cancel_requested,
+            if use_acp and selected_override and model_selection.get("selection_valid") is False:
+                # 显式覆盖已失效（本地模型改名/移除）：fail-closed，不静默回退本地默认，
+                # 本轮不调用 adapter；错误文案带下一步操作（重选或恢复跟随本地默认）。
+                stale_message = invalid_override_message()
+                logger.warning(
+                    "模型覆盖已失效，本轮不调用 ACP adapter：cli=%s selected=%r",
+                    cli,
+                    selected_model,
                 )
-            except asyncio.CancelledError:
-                # 任务被取消（Windows 没有信号处理器：Ctrl+C 走 KeyboardInterrupt，
-                # `asyncio.run` 取消主任务；关闭控制台同理）。等不到 RunResult，但
-                # 已经流出的正文在 `streamed` 里——按 partial 收尾后再把取消抛出去，
-                # 否则这一轮在消息侧什么都没有。
-                await self._finalize_stopped_turn(
-                    writer=writer,
-                    streamed=streamed,
-                    receipt_run=receipt_run,
-                    session_id=session_id,
-                    run_id=run_id,
+                result = RunResult(
+                    exit_code=1,
+                    stdout="",
+                    stderr=stale_message,
+                    duration_s=0.0,
+                    error_code=MODEL_OVERRIDE_INVALID_CODE,
                 )
-                raise
+            else:
+                try:
+                    result = await active.run(
+                        request,
+                        on_transport_event,
+                        # 旧链路（没有 turn 事件、直接 append message）也要能被 stop 掐断：
+                        # `cancel_requested` 没有 batch 时只认 `_stop`，不会误伤用户取消。
+                        cancel_check=cancel_requested,
+                    )
+                except asyncio.CancelledError:
+                    # 任务被取消（Windows 没有信号处理器：Ctrl+C 走 KeyboardInterrupt，
+                    # `asyncio.run` 取消主任务；关闭控制台同理）。等不到 RunResult，但
+                    # 已经流出的正文在 `streamed` 里——按 partial 收尾后再把取消抛出去，
+                    # 否则这一轮在消息侧什么都没有。
+                    await self._finalize_stopped_turn(
+                        writer=writer,
+                        streamed=streamed,
+                        receipt_run=receipt_run,
+                        session_id=session_id,
+                        run_id=run_id,
+                    )
+                    raise
             if use_acp and hasattr(self.client, "report_model_options") and (
                 result.config_options_observed
                 or result.prompt_started

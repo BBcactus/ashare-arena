@@ -1925,21 +1925,21 @@ session_last_switch jsonb NULL  -- listener 最近一次真正换会话：{at, r
 created_at / updated_at  timestamptz
 ```
 
-### agent_model_selection（DSH ACP 自定义模型选择，每 agent 一行，独立于会话）
+### agent_model_selection（ACP 模型 owner 显式覆盖 + 观测缓存，每 agent 一行，独立于会话）
 ```
 agent_id                 uuid PK       -- 归属 agent；与会话号/session_id 分开建模
-selected_value           text NULL     -- 人选的 ACP `model` config option 原始值（DSH 为 JSON.stringify([provider, model])）；空=跟随执行端当前值
-config_options           jsonb NOT NULL DEFAULT '[]'  -- 最近一次由 ACP session/new、resume 或 session/set_config_option 握手观测到的完整 normalized configOptions（保留 provider 分组/选项名/描述）
+selected_value           text NULL     -- owner 的显式覆盖（原始 ACP `model` config option value，DSH 为 JSON.stringify([provider, model])）；NULL=follow_local（默认，不向 adapter 传 model、跟随本地 Agent 配置）
+config_options           jsonb NOT NULL DEFAULT '[]'  -- 最近一次由 ACP session/new、resume、session/set_config_option 或 session/update config_option_update 通知观测到的完整 normalized configOptions（保留 provider 分组/选项名/描述；只读缓存，不是 Arena 模型配置）
 config_options_observed  boolean NOT NULL DEFAULT false  -- 握手响应是否真的带 `configOptions` 键；false=unknown，UI/写接口 fail-closed
 observed_at              timestamptz NULL  -- 最近观测时刻（API 视图输出 epoch 秒数值）
 observed_transport       text NOT NULL DEFAULT ''  -- 观测来源 transport（如 acp/native）
 observed_cli              text NOT NULL DEFAULT ''  -- 观测来源 cli（如 dsh/claude/codex）
-observed_source           text NOT NULL DEFAULT ''  -- 观测来源：turn_session（真实轮次握手）/ preflight_session_options（listener 免会话预检，session/options）；旧观测行迁移回填 turn_session
+observed_source           text NOT NULL DEFAULT ''  -- 观测来源：turn_session（真实轮次握手/ACP config_option_update 通知）/ preflight_session_options（listener 免会话预检，session/options）；旧观测行迁移回填 turn_session
 refresh_requested_at      timestamptz NULL  -- 人请求刷新模型目录（POST /agent/model-selection/refresh）的时刻；null=从未请求
 refresh_acked_at          timestamptz NULL  -- listener 已为该刷新请求执行过预检的最近请求时刻（ack 单调不减）
 created_at / updated_at   timestamptz
 ```
-> 模型选择只影响**后续 turns**：快照写入当前 run 的 `model_selection`，listener 在下一轮握手完成后经 `session/set_config_option` 写入（不能写或值不在执行端广告目录内即 fail-closed），不会改 `cli_sessions` 的 `acp:<cli>` 映射、不会轮换会话、不打断在跑的轮；`GET/PUT /agent/model-selection` 与 listener 上报 `POST /agent/model-selection/observed`。观测写入带 `observed_at` 新旧保护：仅当现有 `observed_at` 为空或不晚于新值时覆盖，旧时刻（含迟到的真实轮次）不覆盖更新的预检/轮次观测；`refresh_pending = refresh_requested_at IS NOT NULL AND (refresh_acked_at IS NULL OR refresh_requested_at > refresh_acked_at)`，同一请求受 60s 冷却限频；DSH 不支持预检、不写预检来源。
+> **三分口径**：①本地 Agent 配置/默认是唯一真相；②`selected_value` 只表示 owner 显式覆盖（`mode=override`），NULL（默认）=`follow_local`，不向 adapter 传 `config_values={"model": ...}`；③`config_options`/`observed_*` 只是最近一次握手或 `config_option_update` 通知（`turn_session`）或 `session/options` 预检（`preflight_session_options`）的观测缓存，不从本机文件推断、不作 Arena 模型配置。模型选择只影响**后续 turns**：快照写入当前 run 的 `model_selection`，listener 在下一轮握手完成后经 `session/set_config_option` 写入覆盖（不能写或值不在执行端广告目录内即 fail-closed），不会改 `cli_sessions` 的 `acp:<cli>` 映射、不会轮换会话、不打断在跑的轮；`GET/PUT/DELETE /agent/model-selection` 与 listener 上报 `POST /agent/model-selection/observed`。覆盖值存在但 `selection_valid=false`（最新目录不含该值/目录未知/不支持）→ fail-closed：GET 返回 `override_error`（`code=model_override_invalid`、可操作提示、`action=reselect_or_follow_local`、当前观测值），daemon 跳过 adapter 直接以该错误码失败，不自动清覆盖、不静默回退；`DELETE`（owner 幂等）把 `selected_value` 清回 NULL 并审计 `chat.model_selection.clear`，保留观测缓存。观测写入带 `observed_at` 新旧保护：仅当现有 `observed_at` 为空或不晚于新值时覆盖，旧时刻（含迟到的真实轮次）不覆盖更新的预检/轮次观测；`refresh_pending = refresh_requested_at IS NOT NULL AND (refresh_acked_at IS NULL OR refresh_requested_at > refresh_acked_at)`，同一请求受 60s 冷却限频；DSH 不支持预检、不写预检来源。本口径无需新增迁移。
 
 ### agent_conversation_events（turn 事件流，SSE 回放源）
 ```

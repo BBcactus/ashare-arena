@@ -460,7 +460,40 @@ class _NativeConnection:
         if not isinstance(update, Mapping):
             return
         try:
-            for event in active.mapper.map_update(update):
+            mapper = active.mapper
+            events = mapper.map_update(update)
+            session_id = active.status.get("session_id")
+            state = self.sessions.get(session_id) if isinstance(session_id, str) else None
+            if mapper.last_config_updated and mapper.config_options is not None:
+                # adapter 主动推完整 configOptions（含 currentValue）：写回常驻 session 状态，
+                # 本轮/下一轮的 RunResult 都带最新观测，避免目录与 currentValue 滞后。
+                if isinstance(state, dict):
+                    state["configOptions"] = list(mapper.config_options)
+                    state["configOptionsObserved"] = True
+                logger.info(
+                    "ACP 会话配置选项已更新：cli=%s session=%s options=%s",
+                    active.cli,
+                    session_id or "-",
+                    ",".join(str(item.get("id") or "") for item in mapper.config_options) or "-",
+                )
+            if mapper.last_mode_updated:
+                if isinstance(state, dict):
+                    # 只记录通知观测；不改 `modes.currentModeId` / active_permission_mode：
+                    # 权限档位仍只由握手与 set_mode 决定，通知不能提权或降权。
+                    state["notifiedModeId"] = mapper.current_mode_id
+                logger.info(
+                    "ACP 当前模式已更新（只记录，不改权限门控）：cli=%s session=%s mode=%s",
+                    active.cli,
+                    session_id or "-",
+                    mapper.current_mode_id,
+                )
+            if mapper.last_commands_updated:
+                logger.info(
+                    "ACP 可用命令已更新（只读记录，不启停本地工具/skills）：cli=%s count=%d",
+                    active.cli,
+                    len(mapper.available_commands),
+                )
+            for event in events:
                 await _dispatch(active, event)
         except Exception:
             logger.warning(
@@ -999,6 +1032,7 @@ class _NativeConnection:
                 turn.permission_mode,
                 "default" if turn.permission_mode_default else "",
             )
+            prepared = False
             try:
                 (
                     prompt_text,
@@ -1011,6 +1045,7 @@ class _NativeConnection:
                     permission_status,
                     permission_detail,
                 ) = await self._prepare_session(turn)
+                prepared = True
                 turn.active_permission_mode = active_permission_mode
                 status["prompt_started"] = True
                 turn.prompt_future = asyncio.ensure_future(
@@ -1122,6 +1157,17 @@ class _NativeConnection:
                     await _dispatch(turn, event)
             except Exception:
                 logger.warning("ACP 收尾倒出悬挂文本失败", exc_info=True)
+
+            if prepared and isinstance(status["session_id"], str) and status["session_id"]:
+                # 常驻会话：通知可能在本轮中途更新了 configOptions，收尾以会话最新观测为准，
+                # 让 daemon 的轮末 report_model_options 回填服务端缓存（来源仍是 turn_session）。
+                session_state = self.sessions.get(status["session_id"])
+                if isinstance(session_state, dict):
+                    latest_configs = session_state.get("configOptions")
+                    if isinstance(latest_configs, list):
+                        advertised_configs = latest_configs
+                    if session_state.get("configOptionsObserved"):
+                        config_options_observed = True
 
             duration = time.monotonic() - turn.started
             stderr_text = redact_secrets("\n".join(self.stderr_chunks))[-MAX_STDERR_CHARS:]
