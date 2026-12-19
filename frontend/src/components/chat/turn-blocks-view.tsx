@@ -6,13 +6,10 @@
  * `message.meta.blocks`（后端物化的思考/卡片）与 turn 事件流回放（思考/工具/卡片/用量）
  * 合并规则一致，避免私聊和群聊各写一套逐渐漂移。
  */
-import { useId, useState } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
-
 import type { MessageBlock } from "@/lib/agent-types";
+import type { MessageFailure } from "@/lib/chat-failure";
 import type { TurnStreamState } from "@/lib/turn-events";
-import { resolveProcessVisibility } from "@/lib/chat-process-collapse";
-import { Button } from "@/components/ui/button";
+import { resolveProcessVisibility } from "@/lib/chat-process-visibility";
 import { useChatDisplay } from "@/components/chat/chat-display";
 import {
   BlockCards,
@@ -31,18 +28,55 @@ export interface ResolvedTurnBlocks {
   unknown: TurnStreamState["unknown"];
   usage: TurnStreamState["usage"];
   running: boolean;
+  /**
+   * 是否「完整成功收尾」：`status=done`、无失败/中断/超时/部分输出/取消请求，
+   * 且有非空最终回答。只有它为 true 时「完成后隐藏过程」偏好才会移除过程。
+   */
+  completed: boolean;
+}
+
+/** 持久化消息上下文：历史消息常常只有 `meta.blocks`，没有 turnState 可回放。 */
+export interface TurnBlocksContext {
+  /** 持久化正文（手机上刷新后 history 列表里的最终回答） */
+  text?: string;
+  /** `meta.partial`：超时/被停时保留的部分输出，不算成功收尾 */
+  partial?: boolean;
+  /** `meta.timed_out`：超时中断 */
+  timedOut?: boolean;
+  /** `meta.failure`：失败 / 中断 / blocked / 不确定 / 显式恢复都可追溯到这里 */
+  failure?: MessageFailure | null;
 }
 
 export function resolveTurnBlocks(
   blocks: readonly MessageBlock[] | null | undefined,
-  turnState: TurnStreamState | null | undefined
+  turnState: TurnStreamState | null | undefined,
+  context?: TurnBlocksContext
 ): ResolvedTurnBlocks {
   const metaSplit = splitBlocks([...(blocks ?? [])]);
   const state = turnState ?? null;
   const stateSplit = state ? splitBlocks(state.blocks) : null;
+  const ctx = context ?? {};
+  const ctxText = (ctx.text ?? "").trim();
+  // 有事件流时以事件流正文为准；流式/终态文本缺失时回退到持久化正文（历史回放可能不全）
+  const text = state ? state.text.trim() || ctxText : ctxText;
+  const failed =
+    ctx.failure != null ||
+    (state != null &&
+      (state.status === "error" ||
+        state.failure != null ||
+        state.cancelled ||
+        state.timedOut ||
+        state.cancelRequested ||
+        state.partial));
+  const completed =
+    !failed &&
+    ctx.partial !== true &&
+    ctx.timedOut !== true &&
+    (state
+      ? state.status === "done" && text.length > 0
+      : text.length > 0);
   return {
-    thinking:
-      state?.thinking || stateSplit?.thinking || metaSplit.thinking,
+    thinking: state?.thinking || stateSplit?.thinking || metaSplit.thinking,
     thinkingRedacted: state?.thinkingRedacted === true,
     cards:
       stateSplit && stateSplit.cards.length > 0
@@ -53,16 +87,18 @@ export function resolveTurnBlocks(
     usage: state?.usage ?? null,
     running:
       state?.status === "streaming" || state?.status === "cancelling",
+    completed,
   };
 }
 
 /**
- * 正文之前：折叠思考 + 工具调用（各自读取显示开关）。
+ * 正文之前：思考 + 工具调用（各自读取显示开关）。
  *
- * 开启「结束后隐藏过程」且轮次已结束（`view.running=false`，含历史消息）时，
- * 过程折叠成一个紧凑的「查看过程 / 隐藏过程」按钮：折叠态不挂载思考块与工具卡
- * （长工具列表零渲染成本），展开只作用于当前这一轮；运行中维持原样实时显示。
- * 错误/中断/无最终输出的状态与错误文案由外壳渲染，不归这里管。
+ * 默认/运行中/非成功终态：直接显示过程（长工具列表实时可见）。仅当
+ * `view.completed`（完整成功收尾）且用户开启「完成后隐藏过程」时，过程整块移除：
+ * 不渲染思考/工具，也不留任何展开按钮——最终回答与 TurnTrail 由外壳负责。
+ * 失败 / blocked / 中断 / 超时 / 空答 / 不确定 / 显式恢复都是 `completed=false`，
+ * 偏好不能把它们盖掉。全局「显示思考 / 显示工具」开关始终优先。
  */
 export function TurnLead({
   view,
@@ -72,22 +108,19 @@ export function TurnLead({
   className?: string;
 }) {
   const { hideProcessOnEnd, showThinking, showTools } = useChatDisplay();
-  const [expanded, setExpanded] = useState(false);
-  const regionId = useId();
   const visibility = resolveProcessVisibility({
     hideProcessOnEnd,
     showThinking,
     showTools,
-    running: view.running,
+    completed: view.completed,
     thinkingText: view.thinking,
     thinkingRedacted: view.thinkingRedacted,
     toolCount: view.tools.length,
-    expanded,
   });
-  if (!visibility.hasProcess) return null;
+  if (!visibility.hasProcess || visibility.hidden) return null;
 
-  const process = (
-    <>
+  return (
+    <div className={className}>
       {visibility.showThinkingBody ? (
         <ThinkingBlock
           text={view.thinking}
@@ -96,41 +129,6 @@ export function TurnLead({
         />
       ) : null}
       {visibility.showToolBody ? <ToolCards tools={view.tools} /> : null}
-    </>
-  );
-
-  return (
-    <div className={className}>
-      {visibility.collapsible ? (
-        <div className="flex min-w-0 max-w-full">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-7 max-w-full min-w-0 gap-1 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
-            aria-expanded={!visibility.collapsed}
-            aria-controls={visibility.collapsed ? undefined : regionId}
-            onClick={() => setExpanded((value) => !value)}
-          >
-            {visibility.collapsed ? (
-              <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
-            ) : (
-              <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
-            )}
-            <span className="shrink-0">{visibility.toggleLabel}</span>
-            {visibility.summary ? (
-              <span className="min-w-0 truncate">{visibility.summary}</span>
-            ) : null}
-          </Button>
-        </div>
-      ) : null}
-      {visibility.collapsed ? null : visibility.collapsible ? (
-        <div id={regionId} className="flex w-full min-w-0 flex-col gap-1">
-          {process}
-        </div>
-      ) : (
-        process
-      )}
     </div>
   );
 }

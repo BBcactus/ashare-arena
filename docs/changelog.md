@@ -11,6 +11,12 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：「完成后隐藏过程」改为成功后彻底移除过程 DOM（Item #544）（2026-12-19）
+
+- **口径**：基于 #540 的单轮「查看过程 / 隐藏过程」折叠改为完成后的彻底隐藏：复用既有 `hideProcessOnEnd` 偏好与 `ashare.chat.display` 存储字段（不新增重复开关），开关短文案改为「完成后隐藏过程」。仅**完整成功收尾**的一轮（`status=done`、无 failure/cancelled/timedOut/partial/cancelRequested、有非空最终回答）在偏好开启时不再渲染思考块、工具调用、摘要行或任何展开按钮，只留最终回答与 `TurnTrail`；运行中 `streaming`/`cancelling` 继续实时显示；失败 / `blocked` / 取消 / 超时 / 空答 / 结果不确定 / 显式恢复永远显示过程，不被偏好掩盖。
+- **前端**：`frontend/src/lib/chat-process-collapse.ts` → `chat-process-visibility.ts`（`resolveProcessVisibility` 改为输入 `completed`、输出 `hidden` 与可见性，无折叠 state/label/summary）；`turn-blocks-view.tsx` 的 `resolveTurnBlocks` 新增 `TurnBlocksContext`（text/partial/timedOut/failure）与 `completed` 判定，`TurnLead` 去掉本地展开 state/`aria-expanded`/`aria-controls` 折叠按钮，隐藏时返回 null；`message-bubble.tsx` 与 `room-thread.tsx` 将持久化正文与 `meta.partial`/`timed_out`/`failure` 传入；`TurnFailureRow` 始终渲染 `TurnLead` 并接收 `blocks`（无 `turnState` 的持久失败消息也能显示过程）；`StreamingBubble` 结束态不再挂「思考中…」占位；`chat-display.tsx` 文案与注释同步。无服务端/数据库/Listener 改动。
+- **测试与文档**：`frontend/src/lib/chat-process-visibility.test.ts` 重写纯函数矩阵；`chat-process-collapse-render.test.ts` → `chat-process-hide-render.test.ts` 覆盖 DM/群聊、历史无 `turnState`、空答、失败/blocked/取消/超时/partial/不确定/显式恢复、跨刷新偏好往返、batch 切换、键盘（隐藏后无按钮/失败行原生 button 保留）与 375px 结构；`chat-display.test.ts` / `chat-display-toggle-render.test.ts` / `chat-stream-run-key.test.ts` 同步文案与注释；`docs/chat-ui.md` §2.2 与 §4.4 更新。验证命令与结果见 PR。
+
 ### ✅ 已落地：测试维护——ACP 失败口径、固定交易日结算/承诺 E2E 与 TCP_USER_TIMEOUT 回读（Item #542）（2026-12-19）
 
 - **ACP stale 预期对齐（PR #384 后）**：`tests/test_session_policy_runtime.py::test_recover_failure_is_visible_and_not_faked_as_reuse`

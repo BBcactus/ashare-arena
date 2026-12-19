@@ -1,9 +1,9 @@
 /**
  * 流式气泡按 batchId 重挂载的接线回归。
  *
- * 浏览器实测发现：同一位置的 `StreamingBubble` 若不带稳定 key，上一轮展开过的
- * 「查看过程」本地状态会带到下一个 batch/下一轮。SSR 无法复现客户端 state 复用，
- * 这里直接检查 JSX 接线，确保流式气泡仍按 batchId 重挂载。
+ * 浏览器实测发现：同一位置的 `StreamingBubble` 若不带稳定 key，上一轮的组件本地
+ * 状态会带到下一个 batch/下一轮。现在过程的显隐全部由 props + 偏好派生（没有本地
+ * 展开 state），仍保留按 batchId 重挂载作为回归护栏，避免以后再加本地状态时串轮。
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -35,7 +35,7 @@ function keyExpressions(file: string, tagName: string): string[] {
   return keys;
 }
 
-test("AgentChat 的 StreamingBubble 按 activeStream.batchId 重挂载，避免展开状态串轮次", () => {
+test("AgentChat 的 StreamingBubble 按 activeStream.batchId 重挂载，避免本地状态串轮次", () => {
   const keys = keyExpressions("components/chat/agent-chat.tsx", "StreamingBubble");
   assert.equal(keys.length, 1);
   assert.match(keys[0], /activeStream\.batchId/);

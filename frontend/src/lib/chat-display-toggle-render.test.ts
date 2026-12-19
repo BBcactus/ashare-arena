@@ -1,5 +1,5 @@
 /**
- * 「显示设置」弹层的第四项开关：结束后隐藏过程。
+ * 「显示设置」弹层的第四项开关：完成后隐藏过程。
  *
  * 直接渲染真实 `ChatDisplayProvider + ChatDisplayToggle`（只 stub shadcn 基础件），
  * 确认四项开关齐全且默认关闭，未破坏原有三项。
@@ -67,7 +67,7 @@ const { ChatDisplayProvider, ChatDisplayToggle } = await import(
   "../components/chat/chat-display.tsx"
 );
 
-test("显示设置：第四项「结束后隐藏过程」默认关闭，原三项仍默认开启", () => {
+test("显示设置：第四项「完成后隐藏过程」默认关闭，原三项仍默认开启", () => {
   const html = renderToStaticMarkup(
     createElement(
       ChatDisplayProvider,
@@ -76,15 +76,15 @@ test("显示设置：第四项「结束后隐藏过程」默认关闭，原三�
     ),
   );
   assert.match(html, /aria-label="显示设置"/);
-  for (const label of ["显示工具调用", "显示思考过程", "显示 Token 用量", "结束后隐藏过程"]) {
+  for (const label of ["显示工具调用", "显示思考过程", "显示 Token 用量", "完成后隐藏过程"]) {
     assert.match(html, new RegExp(`aria-label="${label}"`), `缺少开关：${label}`);
   }
-  assert.match(html, /<span[^>]*>结束后隐藏过程<\/span>/);
+  assert.match(html, /<span[^>]*>完成后隐藏过程<\/span>/);
   for (const label of ["显示工具调用", "显示思考过程", "显示 Token 用量"]) {
     const button = html.match(new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`))?.[0] ?? "";
     assert.match(button, /aria-checked="true"/, `${label} 应默认开启`);
   }
   const hideButton =
-    html.match(/<button[^>]*aria-label="结束后隐藏过程"[^>]*>/)![0];
+    html.match(/<button[^>]*aria-label="完成后隐藏过程"[^>]*>/)![0];
   assert.match(hideButton, /aria-checked="false"/);
 });

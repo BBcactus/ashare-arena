@@ -298,9 +298,19 @@ function MessageRow({
       ? "我"
       : (message.sender_id && names.get(message.sender_id)) ?? `agent#${message.sender_id}`;
   // 与单聊同一个解析器：meta.blocks（后端物化）+ turn 事件流回放合并，开关口径一致。
+  // 历史/刷新消息没有 turnState 时，用持久化正文与 partial/timed_out/failure 判成功收尾。
+  const blocks = isUser || recalled ? [] : parseMessageBlocks(message.meta.blocks);
   const turnView = resolveTurnBlocks(
-    isUser || recalled ? [] : parseMessageBlocks(message.meta.blocks),
+    blocks,
     !isUser && !recalled ? turnState : null,
+    isUser || recalled
+      ? undefined
+      : {
+          text: message.content,
+          partial: message.meta.partial === true,
+          timedOut: message.meta.timed_out === true,
+          failure,
+        },
   );
 
   if (isSystem) {
@@ -340,6 +350,7 @@ function MessageRow({
         <TurnFailureRow
           failure={failure}
           stream={turnState}
+          blocks={blocks}
           authorName={author}
           onRetry={onRetryFailure}
           retrying={retryingFailure}
@@ -495,7 +506,8 @@ function MessageRow({
  * 进行中的轮次：还没物化成消息的思考/工具/流式正文。
  *
  * 与 `MessageRow` 同一套视觉（头像 + 作者 + 气泡），但正文走 `AgentMessageContent`
- * 的流式模式；轮次 `done` 且消息落库后，这里退场，改由消息行渲染折叠的思考块。
+ * 的流式模式；轮次 `done` 且消息落库后这里退场，改由消息行按同一份可见性规则
+ * 决定直接显示过程（失败/中断/空答）或成功完成后隐藏过程。
  */
 function RoomTurnBubble({
   name,

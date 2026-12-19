@@ -361,7 +361,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     }
   };
 
-  // 回复落库后就不再需要占位气泡（流状态留着给消息行渲染折叠的思考块）
+  // 回复落库后就不再需要占位气泡（流状态留着给消息行按同一可见性规则渲染过程（失败/空答显示，成功完成按偏好隐藏））
   useEffect(() => {
     const done = new Set(
       items

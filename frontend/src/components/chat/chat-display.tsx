@@ -49,7 +49,7 @@ const FALLBACK: ChatDisplayContextValue = {
 const ChatDisplayContext = createContext<ChatDisplayContextValue | null>(null);
 
 /**
- * 对话页显示偏好（工具调用 / 思考过程 / Token 用量 / 结束后隐藏过程 / 排队模式），localStorage 持久化。
+ * 对话页显示偏好（工具调用 / 思考过程 / Token 用量 / 完成后隐藏过程 / 排队模式），localStorage 持久化。
  *
  * 用 Context 而不是全局 store：偏好只属于当前对话页，跨页面的 `MessageBubble`
  * 走 fallback 全显示即可。首帧用默认值渲染、挂载后再读 localStorage——
@@ -110,7 +110,7 @@ export function useChatDisplay(): ChatDisplayContextValue {
 }
 
 /**
- * 右上角的显示开关：工具调用 / 思考过程 / Token 用量 / 结束后隐藏过程 / 排队模式，
+ * 右上角的显示开关：工具调用 / 思考过程 / Token 用量 / 完成后隐藏过程 / 排队模式，
  * DM 与群聊共用。
  * `mergeSupported=false`（群聊）时仍显示模式项，但明确标注群聊只逐条投递、不合并。
  */
@@ -176,11 +176,11 @@ export function ChatDisplayToggle({
           />
         </div>
         <div className="flex items-center justify-between gap-3">
-          <span className="text-xs">结束后隐藏过程</span>
+          <span className="text-xs">完成后隐藏过程</span>
           <Switch
             checked={hideProcessOnEnd}
             onCheckedChange={setHideProcessOnEnd}
-            aria-label="结束后隐藏过程"
+            aria-label="完成后隐藏过程"
           />
         </div>
         <div className="space-y-1.5 border-t pt-2.5">
