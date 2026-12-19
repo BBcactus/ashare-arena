@@ -483,7 +483,7 @@ function Install-Package([string]$Version) {
     return $target
 }
 
-function Ensure-Venv([string]$Python) {
+function Ensure-Venv([string]$Python, [string]$PackageDir = "") {
     # 用 pyvenv.cfg 判断环境是否完整：只判 python.exe 会把上次残留的半成品当成好的，
     # 接着 pip 报 "No pyvenv.cfg file"。
     $cfg = Join-Path $Venv "pyvenv.cfg"
@@ -493,20 +493,25 @@ function Ensure-Venv([string]$Python) {
         & $Python -m venv $Venv
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $cfg)) { throw "创建虚拟环境失败（$Python -m venv）" }
     }
-    Say "安装依赖（httpx, tzdata）..."
-    # tzdata 必装：time.py 在 import 时 ZoneInfo("Asia/Shanghai")，Windows 没有系统时区库
-    & $VenvPy -m pip install --quiet --disable-pip-version-check httpx tzdata
-    if ($LASTEXITCODE -ne 0) { throw "pip install httpx tzdata 失败" }
+    # 依赖以运行包自带的 requirements.txt 为唯一来源：硬编码包名会在新增依赖
+    # （如 #552 的 PyYAML）时漏装，2.2.9 升级后所有 Listener 启动即崩。
+    # tzdata 也必须在清单里：time.py 在 import 时 ZoneInfo("Asia/Shanghai")，Windows 没有系统时区库。
+    $requirements = Join-Path $PackageDir "requirements.txt"
+    if (-not (Test-Path $requirements)) { throw "运行包缺少 requirements.txt：$requirements" }
+    Say "安装运行包依赖（requirements.txt）..."
+    & $VenvPy -m pip install --quiet --disable-pip-version-check -r $requirements
+    if ($LASTEXITCODE -ne 0) { throw "pip install -r requirements.txt 失败" }
 }
 
 function Assert-PackageImports([string]$PackageDir) {
     # 0.7.0 的包少了 app/shared/kernel/capabilities.py：进程能起、心跳能发，第一次唤醒
     # import prompt 才崩——「已连上」根本管不到这种「能启动但 import 失败」。启动前把运行包
     # 核心模块真 import 一遍，坏了当场回滚，不让用户去翻日志。
+    # transport 会把 acp/dsh_config 及其第三方依赖（PyYAML）一起带进来，覆盖 claude/codex/dsh 三条路径。
     Say "运行包 import 自检 ..."
     Push-Location $PackageDir
     try {
-        $output = & $VenvPy -c "import app.agent.listener.__main__, app.agent.listener.daemon, app.agent.listener.prompt, app.shared.kernel.capabilities" 2>&1
+        $output = & $VenvPy -c "import app.agent.listener.__main__, app.agent.listener.daemon, app.agent.listener.prompt, app.agent.listener.transport, app.agent.listener.acp.dsh_config, app.shared.kernel.capabilities" 2>&1
         $code = $LASTEXITCODE
     } finally {
         Pop-Location
@@ -628,7 +633,7 @@ function Invoke-Install([bool]$IsUpdate) {
     Say "已解压到 $pkg"
 
     Section "依赖"
-    Ensure-Venv $python
+    Ensure-Venv $python $pkg
 
     Section "自检"
     Assert-PackageImports $pkg
@@ -1327,19 +1332,26 @@ install_package() {
 
 ensure_venv() {
   python="$1"
+  package_dir="$2"
   [ -x "$VENV/bin/python" ] || { say "创建独立环境 ..."; "$python" -m venv "$VENV"; }
-  say "安装依赖（httpx, tzdata）..."
-  # tzdata 必装：time.py 在 import 时 ZoneInfo("Asia/Shanghai")，Windows 没有系统时区库
-  "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check httpx tzdata
+  # 依赖以运行包自带的 requirements.txt 为唯一来源（见 Windows 侧 Ensure-Venv 注释）。
+  requirements="$package_dir/requirements.txt"
+  if [ ! -f "$requirements" ]; then
+    say "运行包缺少 requirements.txt：$requirements" "Red"
+    exit 1
+  fi
+  say "安装运行包依赖（requirements.txt）..."
+  "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check -r "$requirements"
 }
 
 assert_package_imports() {
   # 0.7.0 的包少了 app/shared/kernel/capabilities.py：进程能起、心跳能发，第一次唤醒
   # import prompt 才崩。启动前真 import 一遍，坏了当场回滚。
+  # transport 会把 acp/dsh_config 及其第三方依赖（PyYAML）一起带进来，覆盖 claude/codex/dsh 三条路径。
   package_dir="$1"
   say "运行包 import 自检 ..."
   if ! ( cd "$package_dir" && "$VENV/bin/python" -c \
-      "import app.agent.listener.__main__, app.agent.listener.daemon, app.agent.listener.prompt, app.shared.kernel.capabilities" ); then
+      "import app.agent.listener.__main__, app.agent.listener.daemon, app.agent.listener.prompt, app.agent.listener.transport, app.agent.listener.acp.dsh_config, app.shared.kernel.capabilities" ); then
     say "运行包不完整：核心模块 import 失败" "Red"
     exit 1
   fi
@@ -1454,7 +1466,7 @@ do_install() {
   pkg_version="$(remote_version)"
   pkg_version="$(validate_version "$pkg_version")" || exit 1
   section "运行包"; install_package "$pkg_version"
-  section "依赖"; ensure_venv "$python"
+  section "依赖"; ensure_venv "$python" "$PKG_ROOT/$pkg_version"
   section "自检"; assert_package_imports "$PKG_ROOT/$pkg_version"
   section "自启"
   write_key_file
