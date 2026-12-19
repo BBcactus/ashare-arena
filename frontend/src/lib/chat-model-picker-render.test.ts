@@ -116,6 +116,10 @@ function view(patch: Partial<ModelSelectionResult> = {}): ModelSelectionResult {
     observed_at: 1700000000,
     observed_transport: "acp",
     observed_cli: "dsh",
+    observed_source: "turn_session",
+    preflight_supported: false,
+    refresh_pending: false,
+    refresh_requested_at: null,
     ...patch,
   };
 }
@@ -198,6 +202,62 @@ test("失效选择明确提醒，保存中禁用选项，保存/读取失败如�
   const loading = render({ view: undefined, loading: true });
   assert.ok(loading.includes("读取中…"));
   assert.match(loading, /aria-label="切换模型：模型…"/);
+});
+
+test("预检能力与来源：仅支持预检时给刷新入口，待回执/提交中禁用并标预检中", () => {
+  const refreshed: string[] = [];
+  const ready = render({
+    view: view({
+      observed_source: "preflight_session_options",
+      preflight_supported: true,
+    }),
+    onRefresh: () => refreshed.push("refresh"),
+  });
+  assert.ok(ready.includes("执行端预检"));
+  assert.match(ready, /aria-label="刷新模型目录"/);
+  assert.match(ready, />刷新<\/button>/);
+
+  const pending = render({
+    view: view({
+      preflight_supported: true,
+      refresh_pending: true,
+      refresh_requested_at: 1700000001,
+      status: "unknown",
+      supported: false,
+      reason: "尚无执行端 ACP 握手观测",
+      observed_at: null,
+      observed_source: "",
+      effective: null,
+      groups: [],
+      models: [],
+    }),
+    onRefresh: () => refreshed.push("pending"),
+  });
+  assert.match(pending, /<button[^>]*disabled=""[^>]*aria-label="刷新模型目录"/);
+  assert.match(pending, />预检中<\/button>/);
+  assert.ok(pending.includes("尚无执行端 ACP 握手观测"));
+
+  const submitting = render({
+    view: view({ preflight_supported: true }),
+    refreshing: true,
+    onRefresh: () => refreshed.push("submitting"),
+  });
+  assert.match(submitting, /<button[^>]*disabled=""[^>]*aria-label="刷新模型目录"/);
+  assert.match(submitting, />预检中<\/button>/);
+
+  // 不支持预检（DSH）：只显示来源，不给假刷新按钮。
+  const dsh = render({ view: view(), onRefresh: () => refreshed.push("dsh") });
+  assert.ok(dsh.includes("对话握手"));
+  assert.ok(!dsh.includes("刷新模型目录"));
+  assert.ok(!dsh.includes("预检中"));
+
+  const failed = render({
+    view: view({ preflight_supported: true }),
+    refreshError: "模型目录刷新过于频繁，请稍后再试",
+    onRefresh() {},
+  });
+  assert.ok(failed.includes("模型目录刷新过于频繁，请稍后再试"));
+  assert.equal(refreshed.length, 0);
 });
 
 test("ChatHeader 真的挂了 ChatModelPicker，并传当前 agent_id", () => {

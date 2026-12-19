@@ -295,18 +295,21 @@ class ArenaClient:
         observed: bool,
         transport: str = "",
         cli: str = "",
+        source: str = "turn_session",
+        at: float | None = None,
     ) -> None:
-        """上报本轮握手观测到的 configOptions；失败只记日志，不影响轮次。"""
+        """上报握手观测到的 configOptions（含来源与观测时间）；失败只记日志，不影响轮次。"""
+        body: dict[str, Any] = {
+            "config_options": config_options,
+            "observed": bool(observed),
+            "transport": transport,
+            "cli": cli,
+            "source": source,
+        }
+        if at is not None:
+            body["at"] = float(at)
         try:
-            await self._post(
-                "/agent/model-selection/observed",
-                {
-                    "config_options": config_options,
-                    "observed": bool(observed),
-                    "transport": transport,
-                    "cli": cli,
-                },
-            )
+            await self._post("/agent/model-selection/observed", body)
         except Exception:  # noqa: BLE001 - 观测是解释性事实
             logger.warning("上报模型选项观测失败（observed=%s）", observed)
 
@@ -472,6 +475,9 @@ class ArenaClient:
         active_runs: Sequence[int] = (),
         run_tokens: Mapping[int, int] | None = None,
         skill_version: str = "",
+        *,
+        model_catalog_preflight: bool = False,
+        model_catalog_refresh_ack_at: float | None = None,
     ) -> dict | None:
         """打一次在线心跳（失败静默：在线只是观测，不影响干活）。
 
@@ -484,17 +490,29 @@ class ArenaClient:
 
         `skill_version`（item 199）是本机技能包版本，服务端拿它比对当前包并给出
         「skill 落后」提示；读不到 manifest 时传空串，服务端按「不知道」处理。
+
+        `model_catalog_preflight`（item 551）为真时追加 `model_catalog_preflight` 能力位
+        （只有实际启用预检的 cli/策略才声明，服务端据此决定是否给刷新入口）；
+        `model_catalog_refresh_ack_at` 回报已处理到的手动刷新请求时间戳，响应里会带
+        当前待处理的 `model_catalog_refresh_at`。
         """
         from app.agent.listener import CAPABILITIES, __version__
 
+        capabilities = list(CAPABILITIES)
+        if model_catalog_preflight:
+            from app.agent.domain.model_selection import PREFLIGHT_CAPABILITY
+
+            capabilities.append(PREFLIGHT_CAPABILITY)
         body: dict[str, Any] = {
             "endpoint": self.base_url,
             "version": __version__,
-            "capabilities": list(CAPABILITIES),
+            "capabilities": capabilities,
             "active_runs": sorted(active_runs),
         }
         if skill_version:
             body["skill_version"] = skill_version
+        if model_catalog_refresh_ack_at is not None:
+            body["model_catalog_refresh_ack_at"] = float(model_catalog_refresh_ack_at)
         progress = {
             int(run_id): int(tokens)
             for run_id, tokens in (run_tokens or {}).items()

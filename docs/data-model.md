@@ -1933,10 +1933,13 @@ config_options           jsonb NOT NULL DEFAULT '[]'  -- 最近一次由 ACP ses
 config_options_observed  boolean NOT NULL DEFAULT false  -- 握手响应是否真的带 `configOptions` 键；false=unknown，UI/写接口 fail-closed
 observed_at              timestamptz NULL  -- 最近观测时刻（API 视图输出 epoch 秒数值）
 observed_transport       text NOT NULL DEFAULT ''  -- 观测来源 transport（如 acp/native）
-observed_cli              text NOT NULL DEFAULT ''  -- 观测来源 cli（如 dsh）
-created_at / updated_at  timestamptz
+observed_cli              text NOT NULL DEFAULT ''  -- 观测来源 cli（如 dsh/claude/codex）
+observed_source           text NOT NULL DEFAULT ''  -- 观测来源：turn_session（真实轮次握手）/ preflight_session_options（listener 免会话预检，session/options）；旧观测行迁移回填 turn_session
+refresh_requested_at      timestamptz NULL  -- 人请求刷新模型目录（POST /agent/model-selection/refresh）的时刻；null=从未请求
+refresh_acked_at          timestamptz NULL  -- listener 已为该刷新请求执行过预检的最近请求时刻（ack 单调不减）
+created_at / updated_at   timestamptz
 ```
-> 模型选择只影响**后续 turns**：快照写入当前 run 的 `model_selection`，listener 在下一轮握手完成后经 `session/set_config_option` 写入（不能写或值不在执行端广告目录内即 fail-closed），不会改 `cli_sessions` 的 `acp:<cli>` 映射、不会轮换会话、不打断在跑的轮；`GET/PUT /agent/model-selection` 与 listener 上报 `POST /agent/model-selection/observed`。
+> 模型选择只影响**后续 turns**：快照写入当前 run 的 `model_selection`，listener 在下一轮握手完成后经 `session/set_config_option` 写入（不能写或值不在执行端广告目录内即 fail-closed），不会改 `cli_sessions` 的 `acp:<cli>` 映射、不会轮换会话、不打断在跑的轮；`GET/PUT /agent/model-selection` 与 listener 上报 `POST /agent/model-selection/observed`。观测写入带 `observed_at` 新旧保护：仅当现有 `observed_at` 为空或不晚于新值时覆盖，旧时刻（含迟到的真实轮次）不覆盖更新的预检/轮次观测；`refresh_pending = refresh_requested_at IS NOT NULL AND (refresh_acked_at IS NULL OR refresh_requested_at > refresh_acked_at)`，同一请求受 60s 冷却限频；DSH 不支持预检、不写预检来源。
 
 ### agent_conversation_events（turn 事件流，SSE 回放源）
 ```

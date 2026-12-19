@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import sys
@@ -26,12 +27,16 @@ from typing import Any
 
 import httpx
 
+from app.agent.domain.model_selection import REFRESH_COOLDOWN_SECONDS
 from app.agent.listener import __version__, updater
 from app.agent.listener.acp import (
     arena_mcp_servers,
     detect_adapter,
+    preflight_enabled,
+    probe_session_options,
     redact_secrets,
     resolve_permission_request,
+    resolve_preflight_command,
     run_acp_streaming,
     session_reuse,
 )
@@ -368,6 +373,10 @@ class ListenerConfig:
     #: ACP adapter 可执行文件（最高优先级）；留空则 ARENA_ACP_CLAUDE/ARENA_ACP_CODEX → PATH
     #: → `~/.arena-runs/acp/`。
     acp_command: str = ""
+    #: 模型目录预检（item 551）：`auto`（默认：仅 codex，Claude 实测会跑 SessionStart
+    #: hooks 所以默认不开）/ `on`（含 Claude）/ `off`。环境变量
+    #: `ARENA_MODEL_CATALOG_PREFLIGHT`；DSH 永不预检。见 acp/preflight.py。
+    model_catalog_preflight: str = "auto"
     #: 技能包自动同步（item 199）：启动时 + 每 `skill_sync_hours` 比对服务端版本，
     #: 不一致就下载并原子替换 `<skills_dir>/ashare-arena/`。`ARENA_SKILL_AUTOSYNC=0` 关闭。
     skill_sync: bool = True
@@ -703,6 +712,12 @@ class Listener:
         #: 后台协程（挂在心跳旁边，不是新线程）连上后按序幂等补发。进程重启后库还在，
         #: 所以「服务端重启那几分钟」的结果不会丢。
         self._outbox: Outbox | None = None
+        #: 模型目录预检（item 551）：后台任务、上次尝试的 monotonic 秒（限频 ≥60s）、
+        #: 待处理的手动刷新请求时间戳，以及已回报给服务端的确认时间戳。
+        self._preflight_task: asyncio.Task[None] | None = None
+        self._last_preflight_at = 0.0
+        self._pending_refresh_request: float | None = None
+        self._preflight_refresh_ack: float | None = None
 
     @property
     def outbox(self) -> Outbox:
@@ -765,12 +780,25 @@ class Listener:
             )
             # 启动时对齐一次 skill（后台跑，不挡唤醒）；之后由心跳循环按间隔触发。
             asyncio.create_task(self._maybe_sync_skill(force=True), name="listener-skill-sync")
-            await self.client.heartbeat(skill_version=self.skill_version())
+            initial_payload = await self.client.heartbeat(
+                skill_version=self.skill_version(),
+                model_catalog_preflight=self._model_catalog_preflight_ready(),
+            )
+            # 离线期间 owner 可能已登记刷新请求：首拍心跳响应里带着，记下来让启动预检顺带确认。
+            self._observe_model_catalog_refresh(initial_payload)
             await self._greet()
+            # 收敛身份 + 建好工作区后空闲预检一次模型目录（item 551）：后台跑，不挡主循环；
+            # 失败/不支持/超时只记日志不上报（不建会话、不清已有观测）。
+            self._schedule_model_catalog_preflight(trigger="startup")
             try:
                 await self._main_loop()
             finally:
                 heartbeat_task.cancel()
+                preflight_task = self._preflight_task
+                if preflight_task is not None and not preflight_task.done():
+                    preflight_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await preflight_task
                 # 退出前再补发一次：优雅停止时刚写的 `done(partial)` 可能还在本地
                 # outbox 里（服务端那一刻不可达），不 flush 就要等下次启动——这一轮
                 # 在消息侧就一直是空的。失败/超时都不影响退出。
@@ -886,10 +914,16 @@ class Listener:
             try:
                 runs, tokens = self._heartbeat_args()
                 payload = await self.client.heartbeat(
-                    runs, tokens, skill_version=self.skill_version()
+                    runs,
+                    tokens,
+                    skill_version=self.skill_version(),
+                    model_catalog_preflight=self._model_catalog_preflight_ready(),
+                    model_catalog_refresh_ack_at=self._preflight_refresh_ack,
                 )
                 await self._maybe_auto_update(payload)
                 await self._maybe_sync_skill()
+                self._observe_model_catalog_refresh(payload)
+                self._schedule_model_catalog_preflight(trigger="refresh")
             except Exception:  # noqa: BLE001
                 logger.debug("心跳失败，下轮重试")
             await asyncio.sleep(HEARTBEAT_SECONDS)
@@ -921,6 +955,116 @@ class Listener:
         原来是单值 bool；多 run 底座下「容器非空」即忙，语义与改造前一致。
         """
         return bool(self._active_runs)
+
+    # -- 模型目录预检（item 551，`docs/plan/model-catalog-preload-2026-12-19.md`）----
+
+    def _model_catalog_preflight_ready(self) -> bool:
+        """本 cli + 策略是否启用预检（auto 仅 codex；Claude 实测会跑 SessionStart hooks）。"""
+        return preflight_enabled(
+            self.config.cli,
+            self.config.model_catalog_preflight,
+            transport=self.config.transport,
+        )
+
+    def _observe_model_catalog_refresh(self, payload: Mapping[str, Any] | None) -> None:
+        """心跳响应里带 `model_catalog_refresh_at`：记录待处理请求，等空闲且过冷却再跑。"""
+        if not self._model_catalog_preflight_ready() or not isinstance(payload, Mapping):
+            return
+        raw = payload.get("model_catalog_refresh_at")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return
+        requested = float(raw)
+        if not math.isfinite(requested) or requested <= 0:
+            return
+        if self._preflight_refresh_ack is not None and requested <= self._preflight_refresh_ack:
+            return
+        self._pending_refresh_request = requested
+
+    def _schedule_model_catalog_preflight(self, *, trigger: str) -> None:
+        """起一次后台预检：限频（≥60s）、`_busy` 延后、同一时刻只跑一个。"""
+        if not self._model_catalog_preflight_ready() or self.config.once:
+            return
+        if trigger == "refresh" and self._pending_refresh_request is None:
+            return
+        task = self._preflight_task
+        if task is not None and not task.done():
+            return
+        if self._busy:
+            logger.info("模型目录预检（%s）延后：当前有轮次在跑", trigger)
+            return
+        if trigger == "refresh" and self._last_preflight_at:
+            elapsed = time.monotonic() - self._last_preflight_at
+            if elapsed < REFRESH_COOLDOWN_SECONDS:
+                logger.info(
+                    "模型目录预检（refresh）冷却中：距上次 %.0fs < %.0fs",
+                    elapsed,
+                    REFRESH_COOLDOWN_SECONDS,
+                )
+                return
+        # 启动预检若同时看到离线期间登记的刷新请求，一并确认（不等下一拍心跳再跑一次）。
+        refresh_at = self._pending_refresh_request
+        self._preflight_task = asyncio.create_task(
+            self._run_model_catalog_preflight(trigger=trigger, refresh_at=refresh_at),
+            name="listener-model-preflight",
+        )
+
+    async def _run_model_catalog_preflight(
+        self, *, trigger: str, refresh_at: float | None
+    ) -> None:
+        """能力门控预检：只记日志（手动刷新审计已在服务端请求时落），失败不上报。"""
+        cli = self.config.cli
+        self._last_preflight_at = time.monotonic()
+        attempted = False
+        try:
+            command = resolve_preflight_command(cli, configured=self.config.acp_command)
+            if command is None:
+                # adapter 没装：不确认刷新请求（装上后下一拍心跳还能再触发）。
+                logger.info("模型目录预检跳过：未找到 %s 的 ACP adapter", cli)
+                return
+            attempted = True
+            result = await probe_session_options(
+                command=command, cwd=self.config.agent_dir
+            )
+            if result.reportable:
+                await self.client.report_model_options(
+                    config_options=result.config_options,
+                    observed=True,
+                    transport="acp",
+                    cli=cli,
+                    source="preflight_session_options",
+                    at=time.time(),
+                )
+                logger.info(
+                    "模型目录预检完成 trigger=%s cli=%s options=%d duration=%.1fs",
+                    trigger,
+                    cli,
+                    len(result.config_options),
+                    result.duration_s,
+                )
+            else:
+                logger.info(
+                    "模型目录预检未产出目录 trigger=%s cli=%s outcome=%s duration=%.1fs "
+                    "detail=%s",
+                    trigger,
+                    cli,
+                    result.outcome,
+                    result.duration_s,
+                    result.detail,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 预检是增强观测，绝不打断唤醒循环
+            logger.warning("模型目录预检异常：%s", type(exc).__name__)
+        finally:
+            self._last_preflight_at = time.monotonic()
+            if refresh_at is not None and attempted:
+                ack = max(self._preflight_refresh_ack or 0.0, refresh_at)
+                self._preflight_refresh_ack = ack
+                if (
+                    self._pending_refresh_request is not None
+                    and self._pending_refresh_request <= ack
+                ):
+                    self._pending_refresh_request = None
 
     async def _maybe_auto_update(self, payload: dict | None) -> None:
         """空闲时把运行包换成服务端最新版，然后退出等待重启（见 updater 模块头）。"""
@@ -2398,6 +2542,8 @@ class Listener:
                         observed=result.config_options_observed,
                         transport="acp",
                         cli=cli,
+                        source="turn_session",
+                        at=time.time(),
                     )
                 except Exception as exc:  # noqa: BLE001 - 观测上报失败不影响本轮
                     logger.warning("上报模型选项观测失败：%s", type(exc).__name__)

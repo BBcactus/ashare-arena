@@ -20,12 +20,46 @@ from app.shared.kernel.errors import Conflict, InvalidArgument
 MODEL_CONFIG_ID = "model"
 MAX_MODEL_VALUE_CHARS = 512
 DEFAULT_SOURCE = "acp_config_options"
+#: 观测来源：对话轮 session 握手 / 空闲能力门控预检 `session/options`（item 551）。
+OBSERVED_SOURCE_TURN = "turn_session"
+OBSERVED_SOURCE_PREFLIGHT = "preflight_session_options"
+OBSERVED_SOURCES = (OBSERVED_SOURCE_TURN, OBSERVED_SOURCE_PREFLIGHT)
+#: listener 在心跳能力位里声明「支持模型目录预检」（仅能力门控实现会带）。
+PREFLIGHT_CAPABILITY = "model_catalog_preflight"
+#: 手动刷新模型目录的最小冷却秒数（服务端限频，429 带 Retry-After）。
+REFRESH_COOLDOWN_SECONDS = 60.0
 
 
 def _text(value: Any, limit: int = 256) -> str:
     if not isinstance(value, str):
         return ""
     return value.strip()[:limit]
+
+
+def _timestamp(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return round(float(value), 3)
+    if hasattr(value, "timestamp"):
+        return round(float(value.timestamp()), 3)
+    return None
+
+
+def normalize_observed_source(value: Any) -> str:
+    """观测来源只认两种：``turn_session`` / ``preflight_session_options``。"""
+    if isinstance(value, str) and value in OBSERVED_SOURCES:
+        return value
+    raise InvalidArgument("观测来源非法", detail={"field": "source"})
+
+
+def listener_supports_preflight(capabilities: Any) -> bool:
+    """认领方 listener 是否上报了模型目录预检能力位（未上报 = 不支持，不猜）。"""
+    if not isinstance(capabilities, (list, tuple)):
+        return False
+    return any(
+        isinstance(item, str) and item == PREFLIGHT_CAPABILITY for item in capabilities
+    )
 
 
 def normalize_selected_value(value: Any) -> str:
@@ -132,12 +166,15 @@ def _choice_from(models: list[dict[str, Any]], value: str | None) -> dict[str, A
 def build_model_selection_view(record: Mapping[str, Any] | None) -> dict[str, Any]:
     """把持久化记录投影成 API/UI 可读视图，三态如实呈现、未观测不冒充支持。"""
     data = record if isinstance(record, Mapping) else {}
-    observed_at_raw = data.get("observed_at")
-    observed_at: float | None = None
-    if isinstance(observed_at_raw, (int, float)) and not isinstance(observed_at_raw, bool):
-        observed_at = round(float(observed_at_raw), 3)
-    elif hasattr(observed_at_raw, "timestamp"):
-        observed_at = round(float(observed_at_raw.timestamp()), 3)
+    observed_at = _timestamp(data.get("observed_at"))
+    # 来源字段：旧记录（迁移前/未带字段）有观测时间就按轮次观测口径，不冒充预检。
+    raw_source = data.get("observed_source")
+    if isinstance(raw_source, str) and raw_source in OBSERVED_SOURCES:
+        observed_source = raw_source
+    elif observed_at is not None:
+        observed_source = OBSERVED_SOURCE_TURN
+    else:
+        observed_source = ""
     observed = bool(data.get("config_options_observed", False))
     config_options = data.get("config_options")
     catalog = catalog_from_options(config_options)
@@ -197,6 +234,12 @@ def build_model_selection_view(record: Mapping[str, Any] | None) -> dict[str, An
         selected_value
         and (not observed_current_value or selected_value != observed_current_value)
     )
+    refresh_requested_at = _timestamp(data.get("refresh_requested_at"))
+    refresh_acked_at = _timestamp(data.get("refresh_acked_at"))
+    refresh_pending = bool(
+        refresh_requested_at is not None
+        and (refresh_acked_at is None or refresh_requested_at > refresh_acked_at)
+    )
     return {
         "source": DEFAULT_SOURCE,
         "supported": supported,
@@ -211,8 +254,11 @@ def build_model_selection_view(record: Mapping[str, Any] | None) -> dict[str, An
         "groups": catalog["groups"],
         "models": models,
         "observed_at": observed_at,
+        "observed_source": observed_source,
         "observed_transport": _text(data.get("observed_transport"), 16),
         "observed_cli": _text(data.get("observed_cli"), 32),
+        "refresh_pending": refresh_pending,
+        "refresh_requested_at": refresh_requested_at,
     }
 
 
@@ -240,12 +286,14 @@ def observation_payload(
     transport: str = "",
     cli: str = "",
     at: float | None = None,
+    source: str = OBSERVED_SOURCE_TURN,
 ) -> dict[str, Any]:
     """listener 上报的握手观测记录（独立于 selected_value 持久化）。"""
     return {
         "config_options": config_options,
         "observed": bool(observed),
         "observed_at": time.time() if at is None else float(at),
+        "source": normalize_observed_source(source),
         "transport": _text(transport, 16),
         "cli": _text(cli, 32),
     }
@@ -255,9 +303,16 @@ __all__ = [
     "DEFAULT_SOURCE",
     "MAX_MODEL_VALUE_CHARS",
     "MODEL_CONFIG_ID",
+    "OBSERVED_SOURCES",
+    "OBSERVED_SOURCE_PREFLIGHT",
+    "OBSERVED_SOURCE_TURN",
+    "PREFLIGHT_CAPABILITY",
+    "REFRESH_COOLDOWN_SECONDS",
     "build_model_selection_view",
     "catalog_from_options",
     "find_model_option",
+    "listener_supports_preflight",
+    "normalize_observed_source",
     "normalize_selected_value",
     "observation_payload",
     "require_selectable",
