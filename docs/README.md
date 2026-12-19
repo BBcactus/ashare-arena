@@ -45,6 +45,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 定新术语 / 新领域 | [glossary](glossary.md) | [architecture](architecture.md) → [config-and-decoupling](config-and-decoupling.md) |
 | 看接下来做什么 | [roadmap](roadmap.md) | [next-slices](next-slices.md) → [changelog](changelog.md)（已完成） |
 | 评审用户与 Agent UUID 切换及测试数据清理 | [实施方案](plan/identity-uuid-cutover.md) | [数据模型](data-model.md) → [管理后台](admin-console.md) → [listener](agent-listener.md) |
+| 把 Claude listener 从 `cli` 迁到 ACP stdio / 核对官方适配器版本 | [调研结论](plan/claude-acp-stdio-2026-12-19.md) | [能力矩阵](provider-session-capability-matrix.md) → [listener](agent-listener.md) §13.8 |
 
 ## 领域索引
 
