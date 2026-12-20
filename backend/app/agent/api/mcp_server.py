@@ -4254,7 +4254,8 @@ async def rule_remove(
     "何时用：想从 5000+ 只票里按「量比>2、涨幅<5%、非 ST、主板」这类硬条件缩小范围时。"
     "先调 screen_fields 拿字段名/类型/算子（别凭记忆猜），ratio 一律小数（0.05=5%）。"
     "参数 query：{where, order_by:[{field,dir}], group_by, limit(默认50,最大200), offset(默认0), include,"
-    " sector_kind(concept/industry), sector_name(锁定板块)}；"
+    " sector_kind(concept/industry), sector_name(锁定板块), live(默认false)}；"
+    "code 是普通可过滤字段（ops = != in not_in，可带 sh/sz/bj 前缀）；"
     "where 节点是 {and|or|not:[...]} 或 {field,op,value}，op 取 = != > >= < <= in not_in between contains；"
     "字段对字段写 expr 当右值（如 {field:close,op:>=,expr:ma5}；带 value 时是右值系数，"
     "如 {field:volume,op:<=,expr:vol_ma5,value:0.6}），只支持数值字段、只看同一行；"
@@ -4271,6 +4272,17 @@ async def rule_remove(
     "检查习惯逐标的评估结果（status=hit/complete_no_hit/unknown 与 gap，资料不足写 unknown 不写 0）"
     "和硬约束引用；习惯只作提示，不过滤也不改排序。"
     "字段 limit_up_seal_60d 即近 60 个已结束交易日收盘涨停三态（hit/complete_no_hit/unknown），与买入规则同口径。"
+    "盘中实时（live=true）：只在连续竞价时段可查当前交易日全市场，不能同时传 trade_date；"
+    "用全市场实时快照现算价量、vol_mult_20、box_high_20/box_low_20/box_amp_20、box_days_20、"
+    "up_from_low_20、change_pct_*、ma/vol_ma、rank_*/pct_rank_*、float_cap、sector_change_pct/"
+    "sector_main_net/sector_rank；量能分子是当日截至 quote_as_of 的累计量（非全日终值），"
+    "箱体/均量分母窗口不含今日；资金流/PE/PB/总市值(除float_cap)/涨停池细节/龙虎榜/近60日涨停"
+    "实时不可用（条件用到报 screen.live.unsupported_field，展示字段 null 标 .live_unavailable）；"
+    "不写 kline_daily/fact_indicator_daily/screen_live_hit；返回 fact.live（quote_as_of/coverage/sector/"
+    "gaps/semantics）、真实 as_of 与 missing 标记；不支持 account_id 的账户约束叠加。"
+    "实时时段/数据失败码：screen.live.outside_session（盘前/午休/盘后）、screen.live.not_trading、"
+    "screen.live.history_missing、screen.live.quote_stale（快照过期）、screen.live.no_quotes、"
+    "screen.live.quotes_unavailable。非盘中请去掉 live 查盘后物化口径。"
     "失败：screen.invalid_field 字段名错（看 screen_fields）、screen.invalid_op 算子不适用、"
     "screen.type_mismatch 类型不符、screen.field_unavailable 该字段当日无数据、"
     "indicator.sector_ambiguous 锁定的板块名不存在、"
@@ -4308,7 +4320,8 @@ async def screen_query(
     "何时用：screen_query 返回 0 条时先查是哪条条件太严；调参前想知道松哪一条收益最大。"
     "字段名与算子（field/op/value）以 screen_fields 为准（别猜）；"
     "字段为 null 时该条件对该股不命中，missing 会计数。"
-    "参数 query：与 screen_query 完全相同的 DSL（同一个 where/order_by），不会返回个股列表。"
+    "参数 query：与 screen_query 完全相同的 DSL（同一个 where/order_by/live），不会返回个股列表；"
+    "live=true 时按盘中实时口径解释并返回 fact.live。"
     "返回：fact.scene_memory（与 screen_query 相同：按 Agent scope 自动准备的已确认提醒/教训/检查习惯/约束引用）；"
     "fact.per_condition[]（index/text/field/passed/missing；账户必要条件以 kind=account_constraint "
     "追加，含 not_met/待核实计数）、excluded_by_account_constraints[]（命中的 DSL 但被必要条件排除的股票与原因："
@@ -4347,8 +4360,10 @@ async def screen_explain(
 @server.tool(
     description="选股字段目录：每个字段的类型/单位/可用算子/数据来源/是否可排序分组。"
     "何时用：构造 screen_query 前先读一遍；报 screen.invalid_field/invalid_op 时对照这里。"
-    "参数：category 可选 quote|flow|valuation|sector|profile，phase 可选 P0|P1|P2（默认全部 P0）。"
-    "口径：ratio 一律小数（0.05 = 5%）；字段为 null 表示当日无数据，不是 0。"
+    "参数：category 可选 quote|flow|valuation|sector|profile，phase 可选 P0|P1|P2（缺省只返回 P0；"
+    "P1 指标要显式传 phase='P1'）；code 在 P0（ops = != in not_in）。"
+    "口径：ratio 一律小数（0.05 = 5%）；字段为 null 表示当日无数据，不是 0；"
+    "value_notes 说明 live=true 盘中口径与 code 归一化。"
     "返回：fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/"
     "queryable/sortable/groupable/description）+ count + value_notes（ratio 是小数、null 语义）。"
     "失败：category/phase 拼错由参数校验直接 422，按响应 detail 改。"
@@ -4356,11 +4371,11 @@ async def screen_explain(
 async def screen_fields(
     category: Annotated[
         str | None,
-        Field(description="quote/flow/valuation/sector/profile，缺省返回全部"),
+        Field(description="quote/flow/valuation/sector/profile，缺省返回全部类别"),
     ] = None,
     phase: Annotated[
         str | None,
-        Field(description="P0/P1/P2，缺省返回全部相位（当前字段全部是 P0）"),
+        Field(description="P0/P1/P2，缺省 P0（P1 指标需显式传 P1）"),
     ] = None,
 ) -> dict[str, Any]:
     params = {

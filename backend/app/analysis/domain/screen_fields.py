@@ -1,4 +1,4 @@
-"""选股字段目录（P0 45 项 + P1 指标层）。
+"""选股字段目录（P0 46 项 + P1 指标层）。
 
 字段目录是选股引擎的**唯一事实来源**：REST / MCP 的 `screen_fields` 直接把它
 序列化给 agent，`screen_dsl` 用它校验字段名、算子与值类型，`screen_repository`
@@ -8,7 +8,8 @@
 - `type` 决定值的解析与比较方式；
 - `unit` 只用于展示与 agent 构造参数：ratio 一律小数（0.05 = 5%），
   multiple 是倍数（量比 2.34 / PE 18.5）；
-- `ops` 由类型推出，不逐个手写，避免同一类型在不同字段上漂移；
+- `ops` 默认由类型推出；仅 `code` 显式收窄为 = / != / in / not_in（可带市场前缀，
+  统一归一为 6 位），避免同一类型在不同字段上漂移；
 - `board` 是**交易板块**（main/gem/star/bj，按代码前缀判定），不是
   `securities.board`（那一列是东财细分行业）。标签里的「板块」指交易板块，
   行业/概念走 `industry` / `concept` 字段。
@@ -255,6 +256,7 @@ def _spec(
     multiple: bool = False,
     enum: tuple[str, ...] | None = None,
     description: str = "",
+    ops: tuple[str, ...] = (),
 ) -> FieldSpec:
     # 派生字段没有物理列：table 只标「由哪张表的行派生」，column 留空。
     return FieldSpec(
@@ -270,10 +272,11 @@ def _spec(
         multiple=multiple,
         enum=enum,
         description=description,
+        ops=ops,
     )
 
 
-#: P0 45 字段。顺序：行情 14 → 资金 8 → 估值 5 → 板块 5 → 属性/涨停 13。
+#: P0 46 字段。顺序：行情 14 → 资金 8 → 估值 5 → 板块 5 → 属性/涨停 14。
 P0_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
     # ---------- 行情（kline_daily + 派生） ----------
     _spec("close", "收盘价", CATEGORY_QUOTE, "money", "yuan", table="kline_daily",
@@ -352,6 +355,9 @@ P0_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
           table="sector_member", column=None, sortable=False, groupable=True,
           description="昨日涨停/连板/热股等按行情即时生成的板块"),
     # ---------- 属性 / 涨停 / 状态 ----------
+    _spec("code", "证券代码", CATEGORY_ATTRIBUTE, "string", "none", table="securities",
+          ops=("=", "!=", "in", "not_in"),
+          description="6 位证券代码；支持 = / != / in / not_in（可传 sh600519 等前缀，统一归一为 6 位）"),
     _spec("name", "名称", CATEGORY_ATTRIBUTE, "string", "none", table="securities",
           sortable=False, description="用于 contains 模糊匹配"),
     _spec("is_st", "是否 ST", CATEGORY_ATTRIBUTE, "bool", "none", table="securities",
@@ -652,7 +658,7 @@ def resolve_field(name: str) -> FieldSpec | None:
     return None
 
 
-if len(P0_FIELD_SPECS) != 45:  # P0 契约：45 项，多一个少一个都要在这里显式改
-    raise RuntimeError(f"P0 字段目录应为 45 项，实际 {len(P0_FIELD_SPECS)}")
+if len(P0_FIELD_SPECS) != 46:  # P0 契约：46 项，多一个少一个都要在这里显式改
+    raise RuntimeError(f"P0 字段目录应为 46 项，实际 {len(P0_FIELD_SPECS)}")
 if len({spec.name for spec in FIELD_SPECS}) != len(FIELD_SPECS):
     raise RuntimeError("字段目录存在重名（P0 与 P1 冲突）")

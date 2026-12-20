@@ -15,9 +15,8 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agent.domain.discipline import SCENE_SCREEN
-from app.analysis.application.screen_query import ScreenQuery
+from app.analysis.api.screen_deps import screen_query_for_request
 from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHistoryMarket
-from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.identity.api.deps import AgentIdentityDep
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -145,10 +144,8 @@ async def screen_query_for_account(
         constraints = await rules_uc.screen_constraints_for_account(
             repo, agent_id=identity.agent.id, account_id=body.account_id
         )
-        result = await ScreenQuery(
-            SqlScreenMarket(repo.session),
-            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
-            constraints=constraints,
+        result = await screen_query_for_request(
+            request, repo.session, constraints=constraints
         ).execute(body.query)
         account = await repo.get_account(body.account_id)
         payload = _with_account_context(
@@ -180,10 +177,8 @@ async def screen_explain_for_account(
         constraints = await rules_uc.screen_constraints_for_account(
             repo, agent_id=identity.agent.id, account_id=body.account_id
         )
-        result = await ScreenQuery(
-            SqlScreenMarket(repo.session),
-            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
-            constraints=constraints,
+        result = await screen_query_for_request(
+            request, repo.session, constraints=constraints
         ).explain(body.query)
         account = await repo.get_account(body.account_id)
         payload = _with_account_context(
@@ -213,10 +208,9 @@ async def screen_query_for_agent(
     核心提醒/习惯并批量执行检查习惯；习惯只提示、不过滤候选。"""
     container = _container(request)
     async with container.repo_scope() as repo:
-        result = await ScreenQuery(
-            SqlScreenMarket(repo.session),
-            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
-        ).execute(body.query)
+        result = await screen_query_for_request(request, repo.session).execute(
+            body.query
+        )
         payload = await _attach_screen_scene_memory(
             repo,
             result.to_dict(),
@@ -236,10 +230,9 @@ async def screen_explain_for_agent(
     """通用选股解释（不绑定账户）：自动带出按 Agent scope 准备的场景记忆与检查缺口。"""
     container = _container(request)
     async with container.repo_scope() as repo:
-        result = await ScreenQuery(
-            SqlScreenMarket(repo.session),
-            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
-        ).explain(body.query)
+        result = await screen_query_for_request(request, repo.session).explain(
+            body.query
+        )
         payload = await _attach_screen_scene_memory(
             repo,
             result.to_dict(),

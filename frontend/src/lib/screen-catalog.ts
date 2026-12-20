@@ -1,7 +1,7 @@
 /**
  * 字段目录浏览器的纯逻辑（S11）：搜索、阶段筛选、按中文分类分组、字段类型标签。
  *
- * 目录本身来自 `GET /analysis/screen/fields`（104 字段 = 45 P0 + 59 P1），
+ * 目录本身来自 `GET /analysis/screen/fields`（105 字段 = 46 P0 + 59 P1），
  * 前端不硬编码字段名；这里只决定「怎么摆给人看」，所以用 `node --test` 直测。
  */
 import type { ScreenFieldSpec, ScreenPhase } from "./screen-types.ts";

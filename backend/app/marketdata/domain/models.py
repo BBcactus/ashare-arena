@@ -933,6 +933,10 @@ class LiveScreenQuote:
     amount: AMOUNT | None = None
     volume_ratio: RATIO | None = None
     as_of: datetime | None = None
+    #: 当日开盘/最高/最低（f17/f15/f16，元）；上游缺失或 <=0 留 None，不补 0。
+    open: PRICE | None = None
+    high: PRICE | None = None
+    low: PRICE | None = None
 
     def to_payload(self) -> dict:
         return {
@@ -945,6 +949,9 @@ class LiveScreenQuote:
             "amount": None if self.amount is None else str(self.amount),
             "volume_ratio": None if self.volume_ratio is None else str(self.volume_ratio),
             "as_of": None if self.as_of is None else self.as_of.isoformat(),
+            "open": None if self.open is None else str(self.open),
+            "high": None if self.high is None else str(self.high),
+            "low": None if self.low is None else str(self.low),
         }
 
 

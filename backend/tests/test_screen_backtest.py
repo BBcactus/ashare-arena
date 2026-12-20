@@ -345,7 +345,8 @@ def test_parse_defaults_and_normalization() -> None:
 
 
 def test_field_scope_lists_are_consistent() -> None:
-    assert len(SUPPORTED_FIELD_NAMES) == 87
+    assert len(SUPPORTED_FIELD_NAMES) == 88
+    assert "code" in SUPPORTED_FIELD_NAMES
     assert len(UNSUPPORTED_FIELD_NAMES) == 19
     assert set(SUPPORTED_FIELD_NAMES).isdisjoint(UNSUPPORTED_FIELD_NAMES)
     assert "sector_zt_count" in UNSUPPORTED_FIELD_NAMES
@@ -862,7 +863,7 @@ async def test_backtest_days_forward_returns_sentiment_and_read_only() -> None:
     assert fact["sentiment"]["days_with_hits"]["修复"] == 1
     assert fact["query"]["used_fields"] == ["change_pct_1d", "is_st"]
     assert fact["query"]["conditions"][0]["field"] == "change_pct_1d"
-    assert fact["fields_scope"]["supported_count"] == 87
+    assert fact["fields_scope"]["supported_count"] == 88
     assert fact["fields_scope"]["unsupported_count"] == 19
 
 

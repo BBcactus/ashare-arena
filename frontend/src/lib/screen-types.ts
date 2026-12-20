@@ -140,6 +140,8 @@ export type ScreenOrderBy = [string, "asc" | "desc"][];
 /** 送引擎的 DSL（与 `screen_dsl.parse` 的 `_QUERY_KEYS` 一一对应，避免 422）。 */
 export interface ScreenQueryDsl {
   trade_date?: string | null;
+  /** 盘中实时模式：只读当日行情快照，不落日线事实表；与 trade_date 互斥。 */
+  live?: boolean;
   where?: ScreenNode;
   /** 板块聚合字段（sector_*）的作用域：概念 / 行业；只在用到这类字段时有意义。 */
   sector_kind?: "concept" | "industry";
@@ -237,8 +239,30 @@ export interface ScreenPagination {
   total_pages: number;
 }
 
+export interface ScreenQueryLiveCoverage {
+  requested?: number;
+  quotes?: number;
+  missing_quotes?: number;
+  ratio?: number | null;
+}
+
+export interface ScreenQueryLiveFact {
+  enabled: boolean;
+  trade_date?: string | null;
+  prev_trade_date?: string | null;
+  quote_as_of?: string | null;
+  coverage?: ScreenQueryLiveCoverage;
+  gaps?: string[];
+  sector?: {
+    status?: string;
+    as_of?: string | null;
+  } | null;
+}
+
 export interface ScreenQueryFact {
   trade_date: string | null;
+  /** 盘中实时模式元信息（`query.live=true` 时存在）。 */
+  live?: ScreenQueryLiveFact | null;
   is_exact_date?: boolean;
   data_version?: string;
   universe_count: number;

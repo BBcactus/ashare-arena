@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import Boolean, Date, Integer, column, func, select, table
@@ -48,6 +48,7 @@ from app.analysis.infrastructure.indicator_table import FACT_INDICATOR as _FACT_
 from app.marketdata.application.sector_flow_local import (
     WATER_HISTORY_DAYS,
     aggregate_sector_flow,
+    live_capture_usable,
     share_ratio,
 )
 from app.marketdata.domain.models import FlowTick
@@ -59,6 +60,8 @@ from app.shared.kernel.trading_rules import board_of, limit_pct, normalize_code
 
 # 至少要 6 根 bar 才能算 change_pct_5d（t 与 t-5）。
 _MIN_LOOKBACK = 6
+# live 模式要现算最长的 P1 窗口（60 日）：需要截至 T-1 的 60 根历史 Bar。
+LIVE_HISTORY_BARS = 60
 # 涨跌幅比较容差：Numeric(7,4) 落库四舍五入后与理论涨跌停比例可能差一点。
 _LIMIT_TOL = 0.0005
 # 板块拥挤度 = 当日成交占比 / 前 5 个已收盘交易日成交占比均值；口径常量在
@@ -309,8 +312,10 @@ class SqlScreenMarket:
         is_exact_date: bool,
         sector: SectorScope | None = None,
         box_days_caps: Mapping[str, float] | None = None,
+        _min_lookback: int = 0,
+        _capture_history: bool = False,
     ) -> ScreenUniverse | None:
-        lookback = _MIN_LOOKBACK + _box_days_lookback(box_days_caps)
+        lookback = max(_MIN_LOOKBACK + _box_days_lookback(box_days_caps), _min_lookback)
         dates = list(
             (
                 await self._session.execute(
@@ -575,6 +580,12 @@ class SqlScreenMarket:
             "fact_indicator_daily": "fact_indicator_daily" in existing,
             **lhb_availability,
         }
+        history_bars: dict[str, tuple[Bar, ...]] = {}
+        if _capture_history:
+            for code, code_bars in bars_by_code.items():
+                series = _bar_series(code_bars)
+                if series:
+                    history_bars[code] = tuple(series)
         return ScreenUniverse(
             trade_date=trade_date,
             is_exact_date=is_exact_date,
@@ -584,10 +595,96 @@ class SqlScreenMarket:
             indicators_ready=bool(indicators),
             sector_membership_fallback=sector_fallback,
             lhb_gap_windows=lhb_gap_windows,
+            history_bars=history_bars,
         )
 
+    async def load_live_base(
+        self,
+        live_day: date,
+        prev_trade_date: date,
+        *,
+        sector: SectorScope | None = None,
+        box_days_caps: Mapping[str, float] | None = None,
+        now: datetime | None = None,
+    ) -> ScreenUniverse | None:
+        """盘中实时选股的历史底座：T-1 横截面 + 截至 T-1 的 60 根 Bar。
+
+        只读日线历史/主数据/板块快照；**不读当日 fact_indicator_daily**（盘中尚未
+        物化）也**不写任何日线事实表**。今日板块聚合用 `sector_flow_tick` 最后一拍，
+        并用 `live_capture_usable` 判新鲜：过期拍不参与聚合，留待应用层标 stale。
+        """
+        universe = await self.load(
+            prev_trade_date,
+            is_exact_date=True,
+            sector=None,
+            box_days_caps=None,
+            _min_lookback=LIVE_HISTORY_BARS,
+            _capture_history=True,
+        )
+        if universe is None:
+            return None
+        sector_fallback = False
+        sector_status: str | None = None
+        sector_as_of: datetime | None = None
+        if sector is not None:
+            existing = await self._existing_tables()
+            sector_values, sector_fallback = await self._load_sector(
+                live_day,
+                sector,
+                existing,
+                tick_now=now,
+            )
+            blanks = _sector_blanks(sector.kind)
+            for built in universe.rows:
+                built.update(sector_values.get(built["code"], blanks))
+            sector_status, sector_as_of = await self._live_sector_status(
+                live_day, existing, sector_values, now
+            )
+        universe.trade_date = live_day
+        universe.is_exact_date = True
+        universe.sector_membership_fallback = sector_fallback
+        universe.live_sector_status = sector_status
+        universe.live_sector_as_of = sector_as_of
+        return universe
+
+    async def _live_sector_status(
+        self,
+        live_day: date,
+        existing: set[str],
+        sector_values: Mapping[str, Mapping[str, Any]],
+        now: datetime | None,
+    ) -> tuple[str, datetime | None]:
+        """板块实时来源状态：tick（新鲜现算）/daily（当日定格）/stale/missing。"""
+        latest: datetime | None = None
+        if "sector_flow_tick" in existing:
+            latest = await self._session.scalar(
+                select(func.max(_SECTOR_TICK.c.captured_at)).where(
+                    _SECTOR_TICK.c.trade_date == live_day
+                )
+            )
+            if latest is not None:
+                latest = to_cn(latest)
+        sources = {
+            str(value.get("_sector_source"))
+            for value in sector_values.values()
+            if value.get("_sector_source") is not None
+        }
+        if "tick" in sources:
+            return "tick", latest
+        if "sector_flow_daily" in sources:
+            return "daily", None
+        if latest is not None:
+            usable = now is None or live_capture_usable(captured_at=latest, now=now)
+            return ("missing" if usable else "stale"), latest
+        return "missing", None
+
     async def _load_sector(
-        self, trade_date: date, sector: SectorScope, existing: set[str]
+        self,
+        trade_date: date,
+        sector: SectorScope,
+        existing: set[str],
+        *,
+        tick_now: datetime | None = None,
     ) -> tuple[dict[str, dict[str, Any]], bool]:
         """每只股票「所属板块」的聚合字段（`sector_*`）。
 
@@ -649,6 +746,7 @@ class SqlScreenMarket:
             board_names=names,
             membership=membership,
             membership_fallback=fallback,
+            tick_now=tick_now,
         )
         boards_by_code: dict[str, set[str]] = {}
         for member in membership:
@@ -738,6 +836,7 @@ class SqlScreenMarket:
         board_names: Mapping[str, str],
         membership: Sequence[Any],
         membership_fallback: bool,
+        tick_now: datetime | None = None,
     ) -> dict[str, dict[str, Any]]:
         """同 kind 全部板块当日的行情：涨幅 / 主力净额 / 拥挤度 / 涨幅名次。
 
@@ -788,6 +887,7 @@ class SqlScreenMarket:
                 membership,
                 membership_fallback,
                 slot,
+                now=tick_now,
             )
         if "sector_daily" in existing:
             for row in (
@@ -835,6 +935,8 @@ class SqlScreenMarket:
         membership: Sequence[Any],
         membership_fallback: bool,
         slot: Callable[[str], dict[str, Any]],
+        *,
+        now: datetime | None = None,
     ) -> None:
         """用当日最后一拍 `sector_flow_tick` 现算板块涨幅/主力净额（盘中回落）。
 
@@ -849,6 +951,10 @@ class SqlScreenMarket:
             )
         )
         if captured_at is None:
+            return
+        if now is not None and not live_capture_usable(
+            captured_at=to_cn(captured_at), now=now
+        ):
             return
         rows = (
             await self._session.execute(

@@ -24,6 +24,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { changeClass, formatPrice, formatRatioPct, toNumber } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
 import {
   boardLabel,
   currentSort,
@@ -146,6 +147,11 @@ export function ScreenResultView({
             <span>
               {countText}
               {fact.trade_date ? ` · ${fact.trade_date}` : ""}
+            </span>
+          ) : null}
+          {fact.live?.enabled ? (
+            <span>
+              盘中实时{fact.live.quote_as_of ? ` · 截至 ${formatBeijingTime(fact.live.quote_as_of)}` : ""}
             </span>
           ) : null}
           {constraintParts.length > 0 ? <span>{constraintParts.join(" · ")}</span> : null}

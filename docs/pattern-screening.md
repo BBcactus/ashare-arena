@@ -223,7 +223,12 @@ ASGI 端到端（含 FastAPI 校验、分页与 JSON 序列化）0.80–2.62s；
    显式记录，**缺数据不当 0**（[time-semantics](time-semantics.md) §三对齐）。
 3. **盘中不重算历史**。S1 采集回填的是 `screen_live_hit` 的**当天**滚动快照，保留 30 天；
    要查更早的交易日，用盘后 `screen_query` 的日线重算，不要指望 `screen/live` 给历史。
-4. **不给 MCP 工具**。agent 已经被 `market.box_breakout` 事件唤醒并拿到命中清单，
-   再开一个 `screen_live_get` 只是把同一份数据重复暴露；**后续缺口**：若将来需要
-   agent 主动回查「某天盘中谁突破了」，再评估加 `screen_live_get`（见
-   [live-market-screen](design/live-market-screen.md) §5.4 缺口表）。
+4. **`screen/live` 没有单独 MCP 工具，盘中实时选股走 `screen_query(live=true)`**。
+   `screen_live_hit`（每 3 秒拍的突破事件历史）目前只有 REST `GET /analysis/screen/live`，
+   agent 已被 `market.box_breakout` 事件唤醒并拿到命中清单；若将来需要主动回查某天
+   `screen_live_hit` 历史，再评估加 `screen_live_get`（见
+   [live-market-screen](design/live-market-screen.md) §5.4 缺口表）。按条件筛当日实时全市场
+   （含 `vol_mult_20`/`box_high_20`/`box_low_20`/`box_amp_20`/`box_days_20`/`sector_change_pct`
+   等 P1 兼容字段）用 `screen_query` 的 `live: true` 模式：以 T-1 历史 Bar + 当日实时快照
+   合成今日 Bar 现算，不写 `kline_daily`/`fact_indicator_daily`/`screen_live_hit`，半日累计量
+   口径与 `fact.live` 见 [mcp-tools](mcp-tools.md) §三之八。

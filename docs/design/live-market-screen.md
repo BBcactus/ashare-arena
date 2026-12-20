@@ -289,12 +289,12 @@ CREATE INDEX ix_screen_live_hit_board
 ### 5.4 读路径（S3）
 
 - REST：`GET /api/v1/analysis/screen/live?trade_date=&pattern=box_breakout_20&limit=200`，返回 `{trade_date, pattern, as_of, hits[], coverage{requested, history_short, failed_batches, price_missing}}`，走 `api_ok` 包封。默认 `trade_date=今日`（交易日）或最近一个扫描日。
-- MCP：**v1 不加工具**。agent 已被事件唤醒，需要历史时 `screen_query` 能查昨日定格；新增 MCP 工具要同步 `docs/mcp-tools.md` 的工具总数门禁，等真实需求再加（写进 roadmap 缺口，不口头承诺）。
+- MCP：v1 不加 `screen_live_get` 工具；agent 已被事件唤醒，需要历史时 `screen_query` 能查昨日定格。**补充（item 579）**：盘中实时选股改由 `screen_query` 的 `live: true` 模式提供（同一份 `compute_indicators` + T-1 历史 Bar + 当日实时快照合成今日 Bar，支持 `vol_mult_20`/`box_high_20`/`box_low_20`/`box_amp_20`/`box_days_20`/`sector_change_pct` 等实时 P1 兼容字段，口径与 `fact.live` 见 `docs/mcp-tools.md` §三之八；不写 `kline_daily`/`fact_indicator_daily`/`screen_live_hit`）；`screen_live_get`（回查某交易日 `screen_live_hit` 历史命中）仍为缺口。
 - 前端：选股页加「今日盘中突破」视图（shadcn Table + Badge，不写说明书式小字），列：代码/名称/现价/涨跌幅/量比/箱体上沿/突破幅度/首见时间/命中次数。
 
 **S3 落地（2026-12-11）**：读用例 `GetLiveScreenHits`（`analysis/application/get_live_screen_hits.py`）+ `SqlLiveScreenStore.latest_hit_date/list_hits/scan_coverage` + `LiveScreenView/LiveScreenCoverage`（domain）+ 路由 `GET /analysis/screen/live`；前端 `LiveBreakoutTab`（`/watchlist` 第四 tab「盘中突破」）+ `lib/live-screen-queries.ts`。`coverage` 四字段取自 `task_run`（`task_name='screen-live'`）最近一次 `ok` 执行的 `result.coverage`，没采到给 `null` 不填 0。
 
-**后续缺口（不实现）**：MCP `screen_live_get` —— 查「某交易日盘中谁突破过」。v1 不加：agent 已被 `market.box_breakout` 唤醒拿到清单，历史回查用 `screen_query` 的日线重算即可。等出现「agent 需要主动回查盘中快照」的真实需求再加，届时同步 `docs/mcp-tools.md` 工具总数门禁。
+**后续缺口（不实现）**：MCP `screen_live_get` —— 查「某交易日盘中谁突破过（`screen_live_hit` 事件快照）」。v1 不加：agent 已被 `market.box_breakout` 唤醒拿到清单，历史回查用 `screen_query` 的日线重算即可；盘中实时条件选股已由 `screen_query(live=true)` 覆盖（item 579），但它查的是「当前快照满足条件」而非 `screen_live_hit` 历史拍。等出现「agent 需要主动回查磁盘盘中历史命中」的真实需求再加，届时同步 `docs/mcp-tools.md` 工具总数门禁。
 
 ---
 
