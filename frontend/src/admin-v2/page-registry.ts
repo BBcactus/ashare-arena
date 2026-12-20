@@ -8,13 +8,17 @@ export interface AdminPageModule {
 export type AdminPageLoader = () => Promise<AdminPageModule>;
 
 /**
- * 页面加载器注册表。T0.1 为空表；每个页面 PR 只加自己那一行，例如：
+ * 页面加载器注册表。每个页面 PR 只加自己那一行，例如：
  *   "accounts": () => import("./pages/accounts/AccountsPage"),
  * 同时把 `routes.tsx` 中该页的 `implemented` 改为 `true`。
+ * T0.3 注册壳外的登录页与 403 页。
  */
 export const ADMIN_PAGE_REGISTRY: Readonly<
   Partial<Record<AdminRouteName, AdminPageLoader>>
-> = {};
+> = {
+  login: () => import("./pages/login/LoginPage"),
+  forbidden: () => import("./pages/errors/ForbiddenPage"),
+};
 
 export async function loadAdminPage(name: AdminRouteName): Promise<AdminPageModule> {
   const loader = ADMIN_PAGE_REGISTRY[name];

@@ -63,14 +63,14 @@ export interface AdminRouteMeta extends AdminRouteFields {
   readonly parent?: AdminRouteName;
   /** 页面加载器；通过 page-registry 解析，routes.tsx 不内联页面 import。 */
   readonly element: () => Promise<AdminPageModule>;
-  /** T0.1 全为 false；页面 PR 上线后在同一行改为 true。 */
+  /** 页面是否已注册到 page-registry（未实现的页面不进侧栏/命令面板）。 */
   readonly implemented: boolean;
 }
 
 type AdminRouteDefinition = AdminRouteFields & {
   readonly name: string;
   readonly parent?: string;
-  readonly implemented: false;
+  readonly implemented: boolean;
 };
 
 const ROUTE_DEFINITIONS = [
@@ -292,7 +292,7 @@ const ROUTE_DEFINITIONS = [
     group: "overview",
     label: "无权限",
     hidden: true,
-    implemented: false,
+    implemented: true,
   },
   {
     name: "login",
@@ -300,7 +300,7 @@ const ROUTE_DEFINITIONS = [
     group: "overview",
     label: "管理员登录",
     hidden: true,
-    implemented: false,
+    implemented: true,
   },
 ] as const satisfies readonly AdminRouteDefinition[];
 

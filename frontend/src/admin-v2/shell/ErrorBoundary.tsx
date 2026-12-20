@@ -1,12 +1,13 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Link } from "react-router";
-import { RotateCcw } from "lucide-react";
+import { RotateCcw, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ADMIN_V2_BASE } from "../paths";
+import { StatePage } from "../ui/state-page";
 import { sanitizeErrorSummary } from "./error-summary";
 
 /**
- * 页面级错误边界与兜底页（T0.2）。
+ * 页面级错误边界与兜底页（T0.2；T0.3 起统一走 `StatePage`）。
  *
  * 边界放在 AdminShell 的 `<main>` 里、只包 `<Outlet/>`：单页渲染崩溃时侧栏/顶栏仍可点。
  * 兜底页只显示清洗后的摘要，不显示堆栈 / 内部路径；开发期 console.error 由边界保留。
@@ -25,24 +26,22 @@ export function RouteErrorPage({ error, onRetry }: RouteErrorPageProps) {
       window.location.reload();
     });
   return (
-    <div
-      role="alert"
-      className="flex min-h-[60vh] flex-col items-center justify-center gap-4 px-4 py-12 text-center"
-    >
-      <div className="space-y-2">
-        <h1 className="text-xl font-semibold tracking-tight">这个页面出错了</h1>
-        <p className="mx-auto max-w-md break-words text-sm text-muted-foreground">{summary}</p>
-      </div>
-      <div className="flex flex-wrap items-center justify-center gap-2">
-        <Button type="button" onClick={handleRetry}>
-          <RotateCcw className="size-4" aria-hidden="true" />
-          重试
-        </Button>
-        <Button asChild variant="outline">
-          <Link to={ADMIN_V2_BASE}>回运行总览</Link>
-        </Button>
-      </div>
-    </div>
+    <StatePage
+      icon={TriangleAlert}
+      title="这个页面出错了"
+      description={summary}
+      actions={
+        <>
+          <Button type="button" onClick={handleRetry}>
+            <RotateCcw className="size-4" aria-hidden="true" />
+            重试
+          </Button>
+          <Button asChild variant="outline">
+            <Link to={ADMIN_V2_BASE}>回运行总览</Link>
+          </Button>
+        </>
+      }
+    />
   );
 }
 
