@@ -77,38 +77,64 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ## 二、页面结构
 
+> 现行实现是 v2（`/admin-v2/*`，`frontend/src/admin-v2/`）：路由元数据在 `routes.tsx`（24 条：19 个侧栏项 + 5 个隐藏路由），懒加载注册在 `page-registry.ts`，挂载在 `src/App.tsx` 的 `/admin-v2/*`。设计依据 `design/admin-console-redesign.md`，任务进度 `plan/admin-console-redesign-plan.md`，T4.2 权限/可访问性/响应式 sweep 记录见 `plan/admin-console-t4.2-sweep.md`。**旧 `/admin/*` 在 T5.1 切换前保持默认可用**（v1 历史注记见本节末）。
+
+### 2.1 v2 路由树
+
+```
+/admin-v2 (AdminShell：侧栏 6 组 + 顶栏[面包屑 / ⌘K 命令菜单 / 主题切换 / 用户菜单])
+├─ 总览
+│   └─ /admin-v2                          运行总览
+├─ 运营
+│   ├─ /admin-v2/accounts                 账户管理
+│   ├─ /admin-v2/capital                  本金池
+│   ├─ /admin-v2/contests                 比赛管理
+│   │   └─ /admin-v2/contests/:contestId  同一页右侧详情（窄屏整页）
+│   ├─ /admin-v2/leaderboard              排行榜
+│   └─ /admin-v2/users                    用户管理
+├─ Agent
+│   ├─ /admin-v2/agents                   Agent 管理
+│   │   ├─ /admin-v2/agents/:agentId                      Agent 详情（`?tab=` 驱动 15 个叶 tab）
+│   │   ├─ /admin-v2/agents/:agentId/context/:sessionKey  上下文会话
+│   │   └─ /admin-v2/agents/:agentId/memory/topic/:slug   记忆主题详情
+│   ├─ /admin-v2/strategy                 策略管理
+│   └─ /admin-v2/agent-tasks              Agent 任务
+├─ 平台
+│   ├─ /admin-v2/config                   配置中心（`?group=` / `?q=`）
+│   ├─ /admin-v2/risk                     风控与运维
+│   ├─ /admin-v2/datasources              数据接口（`?endpoint=`）
+│   ├─ /admin-v2/data-health              数据健康
+│   └─ /admin-v2/tasks                    任务管理
+├─ 消息与事件
+│   ├─ /admin-v2/events                   事件管理（`?tab=streams|subscriptions|dlq`）
+│   ├─ /admin-v2/notifications            通知通道
+│   └─ /admin-v2/channels                 渠道连接
+├─ 治理
+│   ├─ /admin-v2/audit                    审计日志
+│   └─ /admin-v2/admins                   管理员账号（仅 super_admin）
+├─ /admin-v2/login                        管理员登录（独立壳外页）
+├─ /admin-v2/403                          无权限（独立壳外页）
+└─ *                                      404 NotFoundPage（壳内）
+```
+
+**壳与响应式**：`AdminShell` 侧栏 `w-60`（≥1024）、折叠 `w-14`（`localStorage["admin-v2:sidebar"]`）、768–1023 图标列/浮层、<768 `Sheet` 导航；顶栏 sticky 含面包屑、⌘K 命令面板（只列已实现且有权限页面 + 当前页动作，配置项/端点改用页内搜索）、主题切换（`localStorage["admin-v2:theme"]`）、用户菜单；提供跳到主内容 `#admin-v2-main` 的 skip link。
+
+**路由守卫与权限**：`RequireAdminV2` 复用 `adminMeQueryOptions`：401 → `/admin-v2/login?next=`（站内白名单）、403 → `/admin-v2/403`、5xx/断网 → 连接失败页、`must_change_password` → 强制改密。菜单与页面按 `can(me, permission)` 过滤/拦截；页面内写操作同样按具体权限点隐藏或禁用并说明缺口（如通知 `event:stream:replay` / `event:dlq:write`、Agent 详情各 tab 的 `agent:agent:write` / `risk:mandate:write` / `agent:credential:rotate` / `notification:notification:write` / `task:job:run`）；接口侧仍由 `require_admin(...)` 强制校验。
+
+**侧栏权限点**：总览/排行榜/策略管理无路由权限门槛（策略写操作后端同样只认后台会话、未挂 `require_admin`，低权限只读角色可写是既有缺口，见 plan §4）；账户与本金池 `account:account:read`；比赛 `contest:contest:read`；用户 `identity:user:read`；Agent 管理/详情/Agent 任务/记忆主题 `agent:agent:read`；上下文会话 `agent:prompt:read`；配置中心/数据健康 `config:param:read`；风控与运维 `risk:param:write`；数据接口 `datasource:endpoint:read`；任务 `task:job:read`；事件 `event:stream:read`；通知通道/渠道连接 `notification:notification:read`；审计 `audit:log:read`；管理员账号 `*`。
+
+### 2.2 v1 历史注记（旧 `/admin`，T5.1 切换前仍默认可用）
+
 ```
 /admin (AdminLayout：左侧 rail + 顶栏[当前页标题/说明 / 全局搜索 AdminCatalogSearch / 角色与管理信息])
-├─ /admin/login                 登录
-├─ /admin                       Dashboard 总览（含「配置与采集入口」卡：配置中心、数据接口、竞价过程帧直达）
-├─ /admin/contests              比赛管理
-│   ├─ /admin/contests/new      创建比赛（7 组参数表单）
-│   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
-├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除 / 交易明细）
-├─ /admin/leaderboard           排行榜 / 战绩（只读：本场排行榜 + 跨场战绩榜）
-├─ /admin/capital               本金池（每人余额 / 发放）
-├─ /admin/users                 用户管理（列表 / 新建 / 重置口令 / 启停用 / 删除）
-├─ /admin/agents                Agent 管理（列表 / 存活筛选 / 暂停·恢复·停用 / 详情抽屉：概览 / 风控 / 凭据 / 运行账 / 成本 / 记忆 / 审计）
-├─ /admin/config                配置中心
-├─ /admin/risk                  风控与运维
-├─ /admin/datasources           数据接口管理
-├─ /admin/data-health           数据健康（表新鲜度 / 完整性 / 孤儿）
-├─ /admin/events                事件管理
-├─ /admin/tasks                 任务管理
-├─ /admin/channels              渠道配置（应用凭据 / 绑定 / 身份 / 投递账本）
-├─ /admin/audit                 审计日志
-├─ /admin/admins                管理员账号（仅 super_admin）
-└─ /admin/403 · 404             无权限 / 不存在
+├─ /admin/login / /admin / /admin/contests（new / :id）/ /admin/accounts
+├─ /admin/leaderboard / /admin/capital / /admin/users / /admin/agents
+├─ /admin/config / /admin/risk / /admin/datasources / /admin/data-health
+├─ /admin/events / /admin/tasks / /admin/channels / /admin/audit / /admin/admins
+└─ /admin/403 · 404
 ```
 
-**路由守卫**：`AdminGuard` 未登录 → `/admin/login?next=`；已登录无权限 → `/admin/403`；`AdminLayout` 挂载时拉 `GET /admin/me` 校验会话。
-
-**后台统一搜索（`components/admin/admin-catalog-search.tsx` + 纯函数 `lib/admin-catalog.ts`，2026-12-21）**：顶栏按钮打开搜索 Dialog（cmdk，`shouldFilter=false`），一处搜三类对象并回车直达：
-- **页面**：`admin-nav.ts` 的分组项，匹配 label / description / `keywords`（`superAdminOnly` 页面仅超管可见，过滤规则仍用 `isSuperAdmin` 不放宽）；
-- **配置项**：调 `GET /admin/config`（需 `config:param:read`），匹配 key / 中文名 / 说明 / 分组 / scope，结果去 `CONFIG_LABELS`（`lib/config-labels.ts`）中文名，跳 `/admin/config?q=<key>&focus=<key>`；
-- **数据接口端点**：调 `GET /admin/datasources`（需 `datasource:endpoint:read`），匹配端点 id / 功能名 `kind` / 说明 / 数据源 / 任务名 / 配置键 / 启用状态，副标题带 `id · 数据源 · 已启用/已暂停 · 默认开/关`，跳 `/admin/datasources?focus=<id>`。
-- 权限过滤在查询前判定（无权限的分组既不请求也不显示）；输入词按空白/全角空格切分后 AND 匹配，标题命中优先。
-- C 端入口：登录后头像菜单 `UserMenu` 增加「管理后台」→ `/admin`（不额外请求 `/admin/me`，未登录由 `RequireAdmin` 跳 `/admin/login`，普通用户进 `/admin/403`）。
+旧实现用 `AdminGuard` + `AdminLayout` 和 `components/admin/admin-catalog-search.tsx`（`lib/admin-catalog.ts`）全局搜页面/配置项/数据接口端点（`?focus=` 定位）；旧页面依赖 `components/admin/` 的 `DataTable` 与 `liveRefreshOptions()`（10s 固定轮询）。这些实现随旧 `/admin/*` 保留到 T5.1 切换、T5.2 清理；新开发一律按 v2 约定并写 `/admin-v2/*`。
 
 ## 三、模块设计
 
@@ -707,16 +733,20 @@ admin_session(
 
 ## 六、前端实现约定
 
+> 现行约定针对 v2（`frontend/src/admin-v2/`）。旧 `/admin` 实现约定见 §2.2 历史注记，T5.1 切换后由 T5.2 清理。
+
 | 项 | 规则 |
 |---|---|
-| 路由 | `react-router` 的 `/admin/*`，`AdminGuard` + 权限点判断 |
-| 数据 | TanStack Query，queryKey 前缀 `['admin', '<resource>', ...]` |
-| 组件 | 只用 `components/ui` 下的 shadcn 组件；后台通用 `DataTable`（分页/筛选/排序/导出）封装在 `components/admin/` |
-| 表单 | 赛制参数、配置值用同一套 `Field` 校验组件，错误信息与后端 pydantic 对齐 |
-| 危险操作 | 二次确认用 `Dialog`（取消 + 确认两按钮，无 `AlertDialog`），按钮文案带后果（「确认结算，不可逆」）；提交中禁用 |
-| 实时刷新 | 配置中心 / 数据接口页用 `liveRefreshOptions()`（可见时 10s 轮询、页面隐藏暂停、切回 focus 重取）+ `LiveRefreshStatus` 显示上次更新时间与失败态；写成功先 `setQueryData` 回显再 invalidate |
-| 主题 | 中性色（zinc/slate），**不套用涨红跌绿** |
-| 三态 | 加载骨架 / 空态 / 错误态，与 C 端一致 |
+| 路由 | `react-router` 嵌套路由挂 `/admin-v2/*`（`admin-v2/App.tsx`）；24 条元数据在 `admin-v2/routes.tsx`（`name`/`path`/分组/Tab/权限/面包屑/`detailPath`），页面懒加载映射在 `admin-v2/page-registry.ts`；`login`/`403` 独立壳外，其余包 `RequireAdminV2 → AdminShell`；末位 `*` 进 `NotFoundPage`。旧 `/admin/*` 路由与入口不动（T5.1 才切） |
+| 守卫 | `RequireAdminV2` 复用 `adminMeQueryOptions`（同一 Cookie 会话，不重复请求）：401 → `/admin-v2/login?next=`（只接受站内路径，拒 `//` 与绝对 URL）；403 → `/admin-v2/403`；5xx/断网 → 连接失败页；`must_change_password` → 强制改密（新密码 ≥12，带 `?changed=1`）。菜单用 `can(me, permission)` 过滤，页面级无权限进 403；写操作在各页/各 tab 内按具体权限点隐藏或禁用，并给出缺少的权限点 |
+| 数据 | TanStack Query；query key 工厂 `admin-v2/api/query-keys.ts`，根固定 `["admin-v2", ...]`，每 resource 一命名空间，filter 进 key 前规范化（去空、键排序），与旧 `["admin", ...]` 隔离；mutation 失效映射集中在 `admin-v2/api/invalidate.ts`（测试断言每个 mutation 都有条目）；筛选变化不保留旧筛选结果（`placeholderData` 仅同筛选翻页） |
+| 组件 | 只用 `components/ui` 的 shadcn 组件 + `admin-v2/ui/` 封装（`DataTable`、`PageHeader`、`FilterBar`、`StatePage`/`AsyncContent`、`StatusBadge`、`ConfirmDialog`、`FormSheet`/`DetailSheet`、`AdminMarkdown` 等）；后台通用表格/页头/筛选/弹窗不直接用旧 `components/admin/`。`AdminMarkdown` 包装共享 `Markdown` 并把标题整体降一级（h1→h2、h2→h3、h3→h4），保证页面唯一 h1，同时保留 GFM 表格/任务列表 |
+| 表单 | 页内编辑用 `FormSheet`，字段错误与后端 pydantic 对齐；提交失败错误放弹窗底部内联 `ErrorState`（`role="alert"`），409 保留输入并提示刷新，不吞错误、不回显原始 `error.message`（统一 `adminErrorMessage`） |
+| 危险操作 | 二次确认统一 `ConfirmDialog`（取消 + 确认，主按钮文案说明后果，如「确认结算」）；提交中禁用；`requireText` 用于删除等高危操作；确认对象绑定打开时快照，轮询刷新不换目标 |
+| 实时刷新 | 用 `useLiveQuery`（`refetchOnWindowFocus: true` + 可见时按间隔轮询，弹窗打开时暂停，隐藏暂停）：运行总览/排行榜 10s、总览数据健康 60s、任务 15s/历史 30s、数据接口/比赛/数据健康/渠道 30s；其它页（账户/用户/策略/配置/审计/管理员等）不轮询，聚焦刷新 + 手动刷新；`LastUpdated` 显示「更新于 HH:mm:ss」+ 刷新按钮，超 2× 间隔标 stale，刷新中保留旧数据 |
+| 主题 | 中性色（zinc），不套涨红跌绿；`admin-v2` 挂载时给 `<html>` 加 `admin-v2` 作用域类（退出清理），`index.css` 的 `.admin-v2` / `.dark.admin-v2` / `.admin-v2:not(.dark)` 把浅色/深色 `--destructive`/`--destructive-foreground` 覆盖为可读值（浅色红 600+白字、深色 red-400+深色前景，≥4.5:1），浅色另覆盖 `--muted-foreground`（42% 对白/muted ≥5.1）与作用域内 `.text-up`/`.text-down`（深红/深绿 ≥4.9）；状态徽章浅色用 700 色、深色 400；默认跟随系统 `prefers-color-scheme`，可手动切换并持久化 `admin-v2:theme` |
+| 视觉状态 | 统一 `AsyncContent` / `DataTable` 六态：首次加载骨架、刷新保留旧数据 + `UpdatingNotice`、空态、错误态（`ErrorState` + request_id）、403（`ForbiddenInline` 或 403 页）、禁用/409 原因；错误经 `adminErrorMessage` 译成中文 |
+| 可访问性 | 每页唯一 h1；图标按钮必有 `aria-label` + `Tooltip`；表单控件有 `<Label htmlFor>`；可点击 `DataTable` 行 `tabIndex=0`、Enter/Space 与点击同义、`:focus-visible` 可见，打开详情 Sheet 的行声明 `aria-haspopup="dialog"`；`ConfirmDialog`/表单错误 `role="alert"`；skip link 与移动端导航 `Sheet` 支持键盘打开/Esc 关闭并还原焦点 |
 | 中文名 | **界面上出现的每个 code 都要有中文名**（事件类型 / 审计动作 / 通知 kind / 权限点 / 各种 status），原始 code 以小字或 `title` 保留——排查要 `grep` 日志，只看中文对不上。中文名的唯一事实来源：后端定义的 code 落在后端（`catalog.py` 的 `EVENT_LABELS`、`shared/audit/actions.py` 的 `AUDIT_ACTION_LABELS`、`notification/domain/models.py` 的 `NOTIFICATION_KIND_LABELS`、`identity/domain/permissions.py` 的 `PERMISSION_LABELS`），由 API 以 `*_label` 字段带出；纯前端枚举落 `frontend/src/lib/labels.ts`，一律 `Record<Union, string>`（漏一个状态编译就红）。**开放值域**（如 `origin` 的 `rule` / `human:3` / `human:owner:dev`）用解析函数 `formatOrigin()` 而不是枚举表——id 由用户和 agent 自己定，穷举不了。**不同域的同名字段分开建表**：`event.subject_type`（个股/板块/大盘…）与 `audit_log.subject_type`（账户/订单/报名记录…）值域不同，合成一张表会让一边加值时另一边编译红。不引 i18n 库——单语言项目，一个常量字典就够 |
 
 ## 七、安全与审计铁律

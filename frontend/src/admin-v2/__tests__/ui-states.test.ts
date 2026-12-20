@@ -336,8 +336,8 @@ test("KpiCard: 数值排版、tone 与 href 链接化", () => {
   assert.ok(plain.includes("text-2xl"));
   assert.ok(plain.includes("font-semibold"));
   assert.ok(plain.includes("tabular-nums"));
-  assert.ok(plain.includes("text-sky-600"));
-  assert.ok(plain.includes("text-emerald-600"));
+  assert.ok(plain.includes("text-sky-700"));
+  assert.ok(plain.includes("text-emerald-700"));
   assert.ok(!plain.includes("<a "));
   assert.ok(!plain.includes('data-slot="kpi-card-spark"'));
 

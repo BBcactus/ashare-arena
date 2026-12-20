@@ -326,6 +326,13 @@ const PRINCIPAL_RO = {
   permissions: ["agent:agent:read"],
 };
 
+const SUPER_ME = {
+  admin: { id: 1, username: "root", role: "super_admin" },
+  role: { name: "super_admin" },
+  permissions: ["*"],
+  session_id: "sess-1",
+};
+
 const ROLES_PAYLOAD = {
   fact: {
     items: [
@@ -1507,8 +1514,12 @@ function renderDetail(
   entry: string,
   queries: ReadonlyArray<readonly [unknown, unknown]>,
   mutationPending = false,
+  me: { role: { name: string }; permissions: readonly string[] } = SUPER_ME,
 ): { html: string; sink: AgentsSink } {
   const sink = resetAgentsTest(mutationPending);
+  const hasMe = queries.some(
+    ([key]) => JSON.stringify(key) === JSON.stringify(["admin", "me"]),
+  );
   const html = renderSsr(
     createElement(
       Routes,
@@ -1518,7 +1529,10 @@ function renderDetail(
         element: createElement(AgentDetailPage),
       }),
     ),
-    { initialEntries: [entry], queries },
+    {
+      initialEntries: [entry],
+      queries: hasMe ? queries : [[["admin", "me"], query(me)], ...queries],
+    },
   );
   return { html, sink };
 }
@@ -1845,6 +1859,49 @@ test("详情壳：?tab=apikeys 直达，列表掩码/状态/禁用吊销 + 吊�
       (key) => JSON.stringify(key) === JSON.stringify(qk.agents.list()),
     ),
   );
+});
+
+test("详情壳：只读账号看 mandate / apikeys 无写入口并标明缺的权限", () => {
+  const mandate = renderDetail(
+    `/admin-v2/agents/${A1}?tab=mandate`,
+    detailQueries(),
+    false,
+    PRINCIPAL_RO,
+  );
+  const mandateText = visibleText(mandate.html);
+  assert.match(mandateText, /只读：缺少 risk:mandate:write 权限。/);
+  assert.equal(findButton(mandate.html, "保存"), undefined);
+  for (const id of [
+    "agent-mandate-position",
+    "agent-mandate-gross",
+    "agent-mandate-daily-loss",
+    "agent-mandate-trades",
+  ]) {
+    const input = inputById(mandate.html, id);
+    assert.ok(input, `缺输入框 ${id}`);
+    assert.equal(hasDisabledAttr(input!), true, `${id} 只读时应禁用`);
+  }
+
+  const writable = renderDetail(`/admin-v2/agents/${A1}?tab=mandate`, detailQueries());
+  assert.ok(findButton(writable.html, "保存"), "有权限时应有保存按钮");
+  assert.equal(
+    hasDisabledAttr(inputById(writable.html, "agent-mandate-position") ?? ""),
+    false,
+    "有权限时输入框可编辑",
+  );
+
+  const keys = renderDetail(
+    `/admin-v2/agents/${A1}?tab=apikeys`,
+    [
+      [qk.agents.detail(A1), query(baseDetail())],
+      [qk.agents.apiKeys(A1), query({ items: API_KEYS, count: 2 })],
+    ],
+    false,
+    PRINCIPAL_RO,
+  );
+  assert.equal(findButtons(keys.html, "吊销").length, 0, "只读不渲染吊销按钮");
+  assert.match(visibleText(keys.html), /只读：缺少 agent:credential:rotate 权限。/);
+  assert.match(visibleText(keys.html), /量化终端/);
 });
 
 test("详情壳：?tab=audit 直达，动作标签/结果/trace 截断/分页", () => {

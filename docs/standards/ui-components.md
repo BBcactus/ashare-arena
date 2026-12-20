@@ -2,7 +2,7 @@
 title: 组件与交互规范
 aliases: [UI Components, 组件规范, 交互规范]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-21
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [frontend/src/components/ui, frontend/src/components/market/data-state.tsx, frontend/src/pages]
 ---
@@ -29,6 +29,8 @@ structured-value  switch  table  tabs  textarea  tooltip
 `select.tsx` / `checkbox.tsx`（原生 `<select>` / `<input type="checkbox">` 的统一外观，W5 新增：
 原生元素自己的标签、键盘和表单语义不动，少量固定选项的表单字段别再各页手写原生控件；
 选项多、要搜索或分组时用 `components/admin/option-picker.tsx`，不要混用两套）。
+
+管理后台 v2（`frontend/src/admin-v2/ui/`）在基础组件上再加一层页面级封装（`DataTable`、`PageHeader`、`FilterBar`、`AsyncContent`/`StatePage`、`StatusBadge`、`ConfirmDialog`、`FormSheet`/`DetailSheet`）。其中 `AdminMarkdown` 包装共享 `components/ui/markdown.tsx`，把标题整体降一级（h1→h2、h2→h3、h3→h4）以保证页面唯一 h1，同时保留 GFM 表格与任务列表；v2 页面正文/详情统一用它。后台 v2 作用域类（`frontend/src/index.css`）只在 `.admin-v2` 子树内补齐对比度：`.admin-v2` / `.dark.admin-v2` 覆盖 `--destructive`/`--destructive-foreground`（浅色红 600+白字、深色 red-400+深色前景，避免通用 destructive 在白底 ≈3.76:1 或近黑底 ≈1.99:1）；`.admin-v2:not(.dark)` 另覆盖 `--muted-foreground`（42%，对白/muted ≥5.1）和 `.text-up`/`.text-down`（深红/深绿 ≥4.9）；`StatusBadge` 浅色状态字用 700 色、深色 400，均 ≥4.5。不作用于主应用与旧 `/admin`。
 
 **Toast / Snackbar 已有**：`components/ui/sonner.tsx` 封装 sonner，`main.tsx:26` 已挂载 `<Toaster />`。当前 3 个使用文件（路径相对 `frontend/src/`，行号指反馈调用，2026-11-27 复核）：
 
@@ -385,6 +387,7 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），之�
 | 涨跌列 | `changeClass(value)`（`frontend/src/lib/format.ts`），红涨绿跌 |
 | 宽表横滚 | 内容宽于容器时在**容器内**横滚（`Table` 内层滚动），不裁列、不制造页面级横溢；溢出时滚动容器可聚焦（`role="group"` + `aria-label="表格内容可横向滚动"`），左右边缘用渐隐提示还有内容，滚到两端各自隐藏 |
 | 可点击行 | 整行点击且行内无主按钮时 `tabIndex=0`，Enter/Space 与点击同义，`:focus-visible` 有可见背景（不靠 `hover` 才看得见） |
+| 行打开浮层 | 可点击行打开详情 `Sheet`/`Dialog` 时声明 `aria-haspopup="dialog"`（v2 用 `DataTable` 的 `getRowAriaHasPopup`）；可展开区域同时带 `aria-expanded`，键盘 Enter/Space 与点击同义 |
 | 图表可访问性 | 交互图表外层 `role="img"` + 一句数据摘要（`lib/chart-summary.ts` 的 `klineSummary` / `depthSummary`），摘要写区间与关键数值；图表内的单位切换等控件保留自己的 `role`/`aria-label`，视觉与计算不变 |
 | 行内操作 | 图标按钮 + `aria-label` + `Tooltip`，最多 **3 个**，多的进 `DropdownMenu` |
 | 分页 | 用 `components/ui/pagination.tsx` 的 `Pagination`（页码，`:92`）或 `CursorPagination`（游标，`:25`），**不要自己写「上一页/下一页」**；游标只显示总数和前后翻页，不显示页码，游标栈由业务组件维护 |

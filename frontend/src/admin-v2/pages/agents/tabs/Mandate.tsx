@@ -28,9 +28,16 @@ import {
  * - 页面内是比例口径（0~1），输入框按百分比（0~100）编辑，提交时除回 100；
  * - 只提交 4 条边界，非法值就地字段级报错（不提交、不发请求）；
  * - 409 保留输入并在卡内展示冲突文案（不关表单）；保存成功 toast 并回填服务端值；
- * - 未改动时保存按钮禁用，避免发空 PATCH。
+ * - 未改动时保存按钮禁用，避免发空 PATCH；
+ * - 无 `risk:mandate:write` 时只读：隐藏保存、输入框禁用并标明原因。
  */
-export function MandateTab({ detail }: { readonly detail: AdminAgentDetail }) {
+export function MandateTab({
+  detail,
+  canWrite = true,
+}: {
+  readonly detail: AdminAgentDetail;
+  readonly canWrite?: boolean;
+}) {
   const serverForm = React.useMemo(
     () => mandateFormFromDetail(detail.mandate),
     [detail.mandate],
@@ -76,6 +83,7 @@ export function MandateTab({ detail }: { readonly detail: AdminAgentDetail }) {
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!canWrite) return;
     const result = validateMandateForm(form);
     if (!result.ok) {
       setShowErrors(true);
@@ -93,7 +101,20 @@ export function MandateTab({ detail }: { readonly detail: AdminAgentDetail }) {
       </CardHeader>
       <CardContent className="space-y-4">
         {saveError ? <ErrorState inline message={saveError} /> : null}
-        <form noValidate onSubmit={handleSubmit} className="space-y-4">
+        {canWrite ? null : (
+          <p
+            id="agent-mandate-readonly"
+            className="text-xs text-muted-foreground"
+          >
+            只读：缺少 risk:mandate:write 权限。
+          </p>
+        )}
+        <form
+          noValidate
+          onSubmit={handleSubmit}
+          aria-describedby={canWrite ? undefined : "agent-mandate-readonly"}
+          className="space-y-4"
+        >
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
               label="单票上限（%）"
@@ -109,6 +130,7 @@ export function MandateTab({ detail }: { readonly detail: AdminAgentDetail }) {
                 max={100}
                 step={0.01}
                 value={form.positionPct}
+                disabled={!canWrite}
                 onChange={(event) => updateField("positionPct", event.target.value)}
               />
             </Field>
@@ -126,6 +148,7 @@ export function MandateTab({ detail }: { readonly detail: AdminAgentDetail }) {
                 max={100}
                 step={0.01}
                 value={form.grossPct}
+                disabled={!canWrite}
                 onChange={(event) => updateField("grossPct", event.target.value)}
               />
             </Field>
@@ -143,6 +166,7 @@ export function MandateTab({ detail }: { readonly detail: AdminAgentDetail }) {
                 max={100}
                 step={0.01}
                 value={form.dailyLossPct}
+                disabled={!canWrite}
                 onChange={(event) => updateField("dailyLossPct", event.target.value)}
               />
             </Field>
@@ -159,19 +183,22 @@ export function MandateTab({ detail }: { readonly detail: AdminAgentDetail }) {
                 min={0}
                 step={1}
                 value={form.trades}
+                disabled={!canWrite}
                 onChange={(event) => updateField("trades", event.target.value)}
               />
             </Field>
           </div>
-          <div className="flex justify-end">
-            <Button
-              type="submit"
-              size="sm"
-              disabled={mutation.isPending || !dirty}
-            >
-              {mutation.isPending ? "保存中…" : "保存"}
-            </Button>
-          </div>
+          {canWrite ? (
+            <div className="flex justify-end">
+              <Button
+                type="submit"
+                size="sm"
+                disabled={mutation.isPending || !dirty}
+              >
+                {mutation.isPending ? "保存中…" : "保存"}
+              </Button>
+            </div>
+          ) : null}
         </form>
       </CardContent>
     </Card>

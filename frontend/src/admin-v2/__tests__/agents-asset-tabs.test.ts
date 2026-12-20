@@ -433,6 +433,9 @@ function renderDetail(
   mutationPending = false,
 ): { html: string; sink: AssetTabsSink } {
   const sink = resetAssetTabsTest(mutationPending);
+  const hasMe = queries.some(
+    ([key]) => JSON.stringify(key) === JSON.stringify(["admin", "me"]),
+  );
   const html = renderSsr(
     createElement(
       Routes,
@@ -444,7 +447,11 @@ function renderDetail(
     ),
     {
       initialEntries: [entry],
-      queries: [[qk.agents.detail(A1), query(BASE_DETAIL)], ...queries],
+      queries: [
+        [qk.agents.detail(A1), query(BASE_DETAIL)],
+        ...(hasMe ? [] : [[["admin", "me"], query(SUPER_ROOT_ME)] as const]),
+        ...queries,
+      ],
     },
   );
   return { html, sink };
@@ -573,6 +580,18 @@ const ME_NO_PROMPT = {
 const ME_SUPER = {
   role: { name: "super_admin" },
   permissions: [],
+};
+const SUPER_ROOT_ME = {
+  admin: { id: 1, username: "root", role: "super_admin" },
+  role: { name: "super_admin" },
+  permissions: ["*"],
+  session_id: "sess-1",
+};
+const MEMORY_READER_ME = {
+  admin: { id: 2, username: "auditor", role: "viewer" },
+  role: { name: "viewer" },
+  permissions: ["agent:agent:read"],
+  session_id: "sess-2",
 };
 
 const CONTEXT_SESSION = {
@@ -1291,6 +1310,18 @@ test("MemoryTab：摘要健康、图谱入口、立场/待回答/判断/计划�
     hasInvalidation(sink, qk.agents.tabPrefix(A1, "memory")),
     "摘要重试应失效 memory tab 前缀",
   );
+});
+
+test("记忆 tab：无 task:job:run 时失败摘要不显示重试并标明原因", () => {
+  const detail = renderDetail(`/admin-v2/agents/${A1}?tab=memory`, [
+    [["admin", "me"], query(MEMORY_READER_ME)],
+    [qk.agents.memoryDigests(A1), query(DIGESTS)],
+    [qk.agents.memory(A1), query(MEMORY_DATA)],
+  ]);
+  assert.equal(findButton(detail.html, "重试"), undefined);
+  const text = visibleText(detail.html);
+  assert.ok(text.includes("只读：缺少 task:job:run 权限，失败摘要不能重试。"));
+  assert.ok(text.includes("摘要生成超时"));
 });
 
 test("MemoryTab：空摘要、空卡片、错误带请求 ID、刷新保留旧数据", () => {

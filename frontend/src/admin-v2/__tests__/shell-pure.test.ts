@@ -188,6 +188,15 @@ test("主题偏好：存过的值优先、缺省/非法回退系统偏好、写�
   assert.equal(classes.has("dark"), true);
   // 无 document 的 SSR 渲染期调用不应抛错
   assert.doesNotThrow(() => preferences.applyThemeToDocument("dark"));
+
+  // admin-v2 作用域 class：挂到 <html>（供 .dark.admin-v2 暗色 token 覆盖），卸载时移除
+  assert.equal(classes.has("admin-v2"), false);
+  preferences.applyAdminScopeToDocument(true, target);
+  assert.equal(classes.has("admin-v2"), true);
+  assert.equal(classes.has("dark"), true, "作用域切换不动主题 class");
+  preferences.applyAdminScopeToDocument(false, target);
+  assert.equal(classes.has("admin-v2"), false);
+  assert.doesNotThrow(() => preferences.applyAdminScopeToDocument(true));
 });
 
 test("错误摘要清洗：取首行、去堆栈/绝对路径/相对路径、空值回退、超长截断", () => {

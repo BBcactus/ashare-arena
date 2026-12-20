@@ -198,9 +198,11 @@ const COLUMNS: DataTableColumn<AdminEventRow>[] = [
 export interface EventsTabProps {
   /** 从详情跳到「订阅」页签并按事件类型反查订阅者。 */
   readonly onInspectSubscribers: (eventType: string) => void;
+  /** 详情抽屉是否显示「重放事件」（需 `event:stream:replay`）；默认 true 供单测直渲染。 */
+  readonly canReplay?: boolean;
 }
 
-export function EventsTab({ onInspectSubscribers }: EventsTabProps) {
+export function EventsTab({ onInspectSubscribers, canReplay = true }: EventsTabProps) {
   const { page, filters, hasActiveFilters, setPage, setFilter, reset } =
     useUrlListState({ filterKeys: FILTER_KEYS });
   const [selectedEventId, setSelectedEventId] = React.useState<number | null>(null);
@@ -338,6 +340,7 @@ export function EventsTab({ onInspectSubscribers }: EventsTabProps) {
       {selectedEventId !== null ? (
         <EventDetailSheet
           eventId={selectedEventId}
+          canReplay={canReplay}
           onOpenChange={(open) => {
             if (!open) setSelectedEventId(null);
           }}

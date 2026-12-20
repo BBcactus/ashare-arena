@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Markdown } from "@/components/ui/markdown";
+import { AdminMarkdown as Markdown } from "../../../ui/markdown";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   AgentRecordSheet,

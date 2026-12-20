@@ -4,17 +4,21 @@
  * - 事件：检索 + 详情抽屉 + 重放；
  * - 死信：重投 / 丢弃（填原因）；
  * - 订阅：跨 agent 反查 + 最近唤醒抽屉（只读）；
- * - 右上角「手动发事件」：表单 → 预览 JSON → 确认发布。
+ * - 右上角「手动发事件」：表单 → 预览 JSON → 确认发布（需 `event:stream:replay`）；
+ * - 写操作权限：手动发事件 / 重放事件需 `event:stream:replay`，死信重投 / 丢弃需 `event:dlq:write`；
+ *   只读管理员（如 viewer / analyst）看不到这些入口（T4.2 权限 sweep）。
  *
  * 页签与各页签的筛选/分页都进 URL；`implemented` 见 routes.tsx。
  */
 import * as React from "react";
 import { Send } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  adminMeQueryOptions,
   publishAdminEvent,
   type AdminPublishEventInput,
   type AdminPublishEventResult,
@@ -28,6 +32,7 @@ import {
 import { isIdentityId } from "@/lib/identity-ids";
 import { SEVERITY_LABEL, labelOf } from "@/lib/labels";
 import { adminInvalidationKeys } from "../../api/invalidate";
+import { can } from "../../api/permissions";
 import { useAdminMutation } from "../../api/use-admin-mutation";
 import { ConfirmDialog } from "../../ui/confirm-dialog";
 import { FormFields, FormSheet } from "../../ui/form-sheet";
@@ -319,6 +324,9 @@ export function PublishEventSheet({
 export default function EventsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [publishOpen, setPublishOpen] = React.useState(false);
+  const me = useQuery(adminMeQueryOptions);
+  const canReplay = can(me.data ?? null, "event:stream:replay");
+  const canDlqWrite = can(me.data ?? null, "event:dlq:write");
 
   const requestedTab = tabFromSearch(searchParams);
   const activeTab =
@@ -340,23 +348,30 @@ export default function EventsPage() {
       <PageHeader
         title="事件管理"
         actions={
-          <Button type="button" size="sm" onClick={() => setPublishOpen(true)}>
-            <Send className="size-3.5" aria-hidden="true" />
-            手动发事件
-          </Button>
+          canReplay ? (
+            <Button type="button" size="sm" onClick={() => setPublishOpen(true)}>
+              <Send className="size-3.5" aria-hidden="true" />
+              手动发事件
+            </Button>
+          ) : undefined
         }
         tabs={<PageTabs tabs={EVENT_TABS} />}
       />
 
       {activeTab === "events" ? (
-        <EventsTab onInspectSubscribers={handleInspectSubscribers} />
+        <EventsTab
+          onInspectSubscribers={handleInspectSubscribers}
+          canReplay={canReplay}
+        />
       ) : activeTab === "dlq" ? (
-        <DlqTab />
+        <DlqTab canWrite={canDlqWrite} />
       ) : (
         <SubscriptionsTab />
       )}
 
-      <PublishEventSheet open={publishOpen} onOpenChange={setPublishOpen} />
+      {canReplay ? (
+        <PublishEventSheet open={publishOpen} onOpenChange={setPublishOpen} />
+      ) : null}
     </div>
   );
 }

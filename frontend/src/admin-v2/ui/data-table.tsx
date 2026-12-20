@@ -90,6 +90,8 @@ export interface DataTableProps<T> {
   readonly renderExpandedRow?: (row: T, index: number) => React.ReactNode;
   readonly caption?: string;
   readonly getRowAriaLabel?: (row: T, index: number) => string;
+  /** 行点击弹出浮层时的 ARIA 语义（如通知行打开详情 Sheet → `"dialog"`）。 */
+  readonly getRowAriaHasPopup?: (row: T, index: number) => React.AriaAttributes["aria-haspopup"];
   /** 分页单位，如「条」「只」。 */
   readonly unit?: string;
   readonly className?: string;
@@ -160,6 +162,7 @@ export function DataTable<T>({
   renderExpandedRow,
   caption,
   getRowAriaLabel,
+  getRowAriaHasPopup,
   unit = "条",
   className,
 }: DataTableProps<T>) {
@@ -294,6 +297,7 @@ export function DataTable<T>({
                 {rows.map((row, index) => {
                   const key = rowKey(row, index);
                   const rowLabel = getRowAriaLabel?.(row, index);
+                  const rowPopup = getRowAriaHasPopup?.(row, index);
                   const expanded = isRowExpanded(key);
                   return (
                     <React.Fragment key={key}>
@@ -305,6 +309,7 @@ export function DataTable<T>({
                         )}
                         tabIndex={onRowClick ? 0 : undefined}
                         aria-label={rowLabel}
+                        aria-haspopup={rowPopup}
                         aria-expanded={expandable ? expanded : undefined}
                         onClick={onRowClick ? () => activateRow(row, index) : undefined}
                         onKeyDown={
@@ -360,6 +365,7 @@ export function DataTable<T>({
               {rows.map((row, index) => {
                 const key = rowKey(row, index);
                 const rowLabel = getRowAriaLabel?.(row, index);
+                const rowPopup = getRowAriaHasPopup?.(row, index);
                 const expanded = isRowExpanded(key);
                 const visibleColumns = columns.filter((column) => !column.hideOnMobile);
                 return (
@@ -368,6 +374,7 @@ export function DataTable<T>({
                     role={onRowClick ? "button" : undefined}
                     tabIndex={onRowClick ? 0 : undefined}
                     aria-label={rowLabel}
+                    aria-haspopup={rowPopup}
                     aria-expanded={expandable ? expanded : undefined}
                     className={cn(
                       onRowClick && "cursor-pointer",

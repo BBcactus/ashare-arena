@@ -10,7 +10,7 @@ import {
   CardHeaderRow,
   CardTitle,
 } from "@/components/ui/card";
-import { Markdown } from "@/components/ui/markdown";
+import { AdminMarkdown as Markdown } from "../../../ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AgentMemoryGraphPanel } from "@/components/agents/agent-memory-graph";
 import {
@@ -74,12 +74,19 @@ export function memoryTopicPath(agentId: string, slug: string): string {
  * 记忆 tab（parity #8）：会话摘要健康 + 记忆网络图谱 + 立场 / 待在 / 判断 / 计划速览。
  * 主题详情不在这里重画：点主题走共用 `AgentMemoryTopicPage`（v2 壳在 T3.5，路由
  * `/admin-v2/agents/:agentId/memory/topic/:slug`）。
+ * 无 `task:job:run` 时只读：失败摘要不渲染重试并标明原因。
  */
-export function MemoryTab({ agentId }: { readonly agentId: string }) {
+export function MemoryTab({
+  agentId,
+  canRetry = true,
+}: {
+  readonly agentId: string;
+  readonly canRetry?: boolean;
+}) {
   const navigate = useNavigate();
   return (
     <div className="space-y-4 text-sm" data-slot="agent-memory-tab">
-      <SessionDigestHealthCard agentId={agentId} />
+      <SessionDigestHealthCard agentId={agentId} canRetry={canRetry} />
       <Card>
         <CardHeader>
           <CardTitle className="text-sm">记忆网络</CardTitle>
@@ -98,7 +105,13 @@ export function MemoryTab({ agentId }: { readonly agentId: string }) {
 }
 
 /** 摘要任务健康：水位、跳过/失败/被替代计数与最近一次失败原因；不展示正文。 */
-function SessionDigestHealthCard({ agentId }: { readonly agentId: string }) {
+function SessionDigestHealthCard({
+  agentId,
+  canRetry,
+}: {
+  readonly agentId: string;
+  readonly canRetry: boolean;
+}) {
   const [retryError, setRetryError] = React.useState<string | null>(null);
 
   const digests = useQuery({
@@ -139,9 +152,12 @@ function SessionDigestHealthCard({ agentId }: { readonly agentId: string }) {
             message: "切换会话后会在后台生成摘要",
           }}
         >
-          {(data) => (
-            <div className="divide-y">
-              {(data.lines ?? []).map((line) => (
+          {(data) => {
+            const lines = data.lines ?? [];
+            return (
+              <>
+                <div className="divide-y">
+                  {lines.map((line) => (
                 <div
                   key={`${line.line}:${line.room_id ?? ""}`}
                   className="space-y-1 py-2"
@@ -154,7 +170,7 @@ function SessionDigestHealthCard({ agentId }: { readonly agentId: string }) {
                       <StatusBadge tone={digestStateTone(line.state)}>
                         {DIGEST_STATE_LABEL[line.state] ?? line.state}
                       </StatusBadge>
-                      {line.state === "failed" ? (
+                      {line.state === "failed" && canRetry ? (
                         <Button
                           size="sm"
                           variant="outline"
@@ -184,8 +200,15 @@ function SessionDigestHealthCard({ agentId }: { readonly agentId: string }) {
                   ) : null}
                 </div>
               ))}
-            </div>
-          )}
+                </div>
+                {!canRetry && lines.some((line) => line.state === "failed") ? (
+                  <p className="pt-2 text-xs text-muted-foreground">
+                    只读：缺少 task:job:run 权限，失败摘要不能重试。
+                  </p>
+                ) : null}
+              </>
+            );
+          }}
         </AsyncContent>
         {retryError ? (
           <p className="mt-2 text-xs text-destructive">{retryError}</p>

@@ -296,6 +296,19 @@ const model = await import("../pages/agents/agent-model.ts");
 
 const A1 = "11111111-1111-4111-8111-111111111111";
 
+const SUPER_ME = {
+  admin: { id: 1, username: "root", role: "super_admin" },
+  role: { name: "super_admin" },
+  permissions: ["*"],
+  session_id: "sess-1",
+};
+const AGENT_READER_ME = {
+  admin: { id: 2, username: "auditor", role: "viewer" },
+  role: { name: "viewer" },
+  permissions: ["agent:agent:read"],
+  session_id: "sess-2",
+};
+
 function httpError(
   message: string,
   status: number,
@@ -410,6 +423,9 @@ function renderDetail(
   mutationPending = false,
 ): { html: string; sink: ConfigTabsSink } {
   const sink = resetConfigTabsTest(mutationPending);
+  const hasMe = queries.some(
+    ([key]) => JSON.stringify(key) === JSON.stringify(["admin", "me"]),
+  );
   const html = renderSsr(
     createElement(
       Routes,
@@ -421,7 +437,11 @@ function renderDetail(
     ),
     {
       initialEntries: [entry],
-      queries: [[qk.agents.detail(A1), query(baseDetail())], ...queries],
+      queries: [
+        [qk.agents.detail(A1), query(baseDetail())],
+        ...(hasMe ? [] : [[["admin", "me"], query(SUPER_ME)] as const]),
+        ...queries,
+      ],
     },
   );
   return { html, sink };
@@ -1631,4 +1651,49 @@ test("自主活动 tab mutation：启用/禁用 toast + 失效 autonomy 前缀�
     enabled: true,
   });
   assert.equal(failed.sink.toasts.length, 0, "失败不弹 toast（就地报错）");
+});
+
+test("配置类 tab：只读账号隐藏写入口、禁用控件并标明缺的权限", () => {
+  const meQuery = [["admin", "me"], query(AGENT_READER_ME)] as const;
+
+  const tools = renderDetail(`/admin-v2/agents/${A1}?tab=tools`, [
+    meQuery,
+    [qk.agents.tools(A1), query(TOOLS_OVERRODE_DATA)],
+  ]);
+  assert.equal(findButton(tools.html, "恢复跟随角色"), undefined);
+  assert.match(visibleText(tools.html), /只读：缺少 agent:agent:write 权限。/);
+  assert.ok(tools.html.includes('id="agent-trading-readonly"'));
+  const tradingSwitch = tools.html.match(/<button\b[^>]*\bid="agent-trading"[^>]*>/);
+  assert.ok(tradingSwitch);
+  assert.equal(hasDisabledAttr(tradingSwitch![0]), true);
+
+  const channels = renderDetail(`/admin-v2/agents/${A1}?tab=channels`, [
+    meQuery,
+    [qk.agents.channels(A1), query(CHANNELS_DATA)],
+  ]);
+  assert.equal(findButton(channels.html, "新增绑定"), undefined);
+  assert.ok(!channels.html.includes('aria-label="解绑"'), "只读不渲染解绑列");
+  assert.match(
+    visibleText(channels.html),
+    /只读：缺少 notification:notification:write 权限。/,
+  );
+  assert.ok(visibleText(channels.html).includes("去配置"), "未配置渠道仍可跳转查看");
+  const notifySwitch = channels.html.match(
+    /<button\b[^>]*aria-label="关闭通知"[^>]*>/,
+  );
+  assert.ok(notifySwitch);
+  assert.equal(hasDisabledAttr(notifySwitch![0]), true);
+
+  const autonomy = renderDetail(`/admin-v2/agents/${A1}?tab=autonomy`, [
+    meQuery,
+    [AUTONOMY_KEY(), query(AUTONOMY_DATA)],
+  ]);
+  assert.match(visibleText(autonomy.html), /只读：缺少 agent:agent:write 权限。/);
+  for (const key of ["web_access", "strategy_write"]) {
+    const match = autonomy.html.match(
+      new RegExp(`<button\\b[^>]*\\bid="autonomy-switch-${key}"[^>]*>`),
+    );
+    assert.ok(match, `缺开关 ${key}`);
+    assert.equal(hasDisabledAttr(match![0]), true, `${key} 只读时应禁用`);
+  }
 });

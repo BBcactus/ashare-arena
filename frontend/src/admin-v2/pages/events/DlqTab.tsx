@@ -3,6 +3,7 @@
  *
  * - 重投：二次确认，说明会重新排队、投递记录保留；
  * - 丢弃：必须填原因（`requireReason`），说明 agent 不会再收到这条投递、事件本身保留。
+ * - 重投 / 丢弃需 `event:dlq:write`：只读管理员看不到操作列（`canWrite`，默认 true 供单测直渲染）。
  */
 import * as React from "react";
 import { RotateCcw, Trash2 } from "lucide-react";
@@ -33,7 +34,12 @@ function deadLetterType(row: AdminDeadLetterRow): string {
   return row.event.type_label || eventTypeLabel(row.event.type);
 }
 
-export function DlqTab() {
+export interface DlqTabProps {
+  /** 是否显示重投 / 丢弃操作列（需 `event:dlq:write`）；默认 true 供单测直渲染。 */
+  readonly canWrite?: boolean;
+}
+
+export function DlqTab({ canWrite = true }: DlqTabProps = {}) {
   const { page, setPage } = useUrlListState({});
   const [requeueing, setRequeueing] = React.useState<AdminDeadLetterRow | null>(null);
   const [discarding, setDiscarding] = React.useState<AdminDeadLetterRow | null>(null);
@@ -122,7 +128,7 @@ export function DlqTab() {
         total={query.data?.total ?? 0}
         onPageChange={setPage}
         getRowAriaLabel={(row) => `死信 #${row.id}，事件 #${row.event_id}`}
-        rowActions={(row) => (
+        rowActions={canWrite ? (row) => (
           <>
             <Button
               type="button"
@@ -154,7 +160,7 @@ export function DlqTab() {
               丢弃
             </Button>
           </>
-        )}
+        ) : undefined}
         empty={{
           message: "没有死信",
         }}

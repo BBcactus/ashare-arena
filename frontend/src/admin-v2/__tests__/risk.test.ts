@@ -799,8 +799,8 @@ test("自检卡：报告摘要在颜色/明细/latency，错误态与未运行�
   assert.ok(visible.includes("3 ms"));
   assert.ok(visible.includes("明细"));
   assert.ok(visible.includes("pending"));
-  assert.ok(html.includes("text-amber-600"), "告警项图标用 warning token");
-  assert.ok(html.includes("text-emerald-600"), "正常项图标用 success token");
+  assert.ok(html.includes("text-amber-700"), "告警项图标用 warning token");
+  assert.ok(html.includes("text-emerald-700"), "正常项图标用 success token");
 
   const failed = renderSsr(
     createElement(SelfCheckCard, {

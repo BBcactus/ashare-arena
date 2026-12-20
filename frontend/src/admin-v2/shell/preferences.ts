@@ -96,3 +96,16 @@ export function applyThemeToDocument(
   const root = target ?? (typeof document !== "undefined" ? document.documentElement : null);
   root?.classList.toggle("dark", theme === "dark");
 }
+
+/**
+ * 把 admin-v2 作用域写到 `<html>`（`admin-v2` class）：让 `index.css` 里 `.dark.admin-v2`
+ * 的 token 覆盖（暗色 destructive 对比度）对壳外页、加载态与 Radix portal（挂在 body 下）同样生效。
+ * 离开 `/admin-v2/*` 卸载时移除，不污染主站/旧 `/admin`。
+ */
+export function applyAdminScopeToDocument(
+  active: boolean,
+  target?: ThemeClassTarget,
+): void {
+  const root = target ?? (typeof document !== "undefined" ? document.documentElement : null);
+  root?.classList.toggle("admin-v2", active);
+}
