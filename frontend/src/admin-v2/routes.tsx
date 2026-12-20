@@ -227,7 +227,7 @@ const ROUTE_DEFINITIONS = [
     label: "通知通道",
     icon: Bell,
     permission: "notification:notification:read",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "channels",

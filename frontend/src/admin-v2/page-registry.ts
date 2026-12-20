@@ -38,6 +38,7 @@ export const ADMIN_PAGE_REGISTRY: Readonly<
   audit: () => import("./pages/audit/AuditPage"),
   "context-session": () => import("./pages/agents/ContextSessionPage"),
   "memory-topic": () => import("./pages/agents/MemoryTopicWrapper"),
+  notifications: () => import("./pages/notifications/NotificationsPage"),
 };
 
 export async function loadAdminPage(name: AdminRouteName): Promise<AdminPageModule> {
