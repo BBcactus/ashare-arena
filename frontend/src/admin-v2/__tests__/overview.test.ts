@@ -783,6 +783,11 @@ test("路由与页面注册表：overview 已实现、command 导航可见、que
       `viewer 导航只能含已实现页面：${route.name}`,
     );
   }
+  const leaderboardRoute = viewerRoutes.find((route) => route.name === "leaderboard");
+  assert.ok(leaderboardRoute, "viewer 能看到只读排行榜（登录即可）");
+  assert.equal(leaderboardRoute.implemented, true);
+  assert.equal(leaderboardRoute.permission, undefined);
+  assert.equal(typeof ADMIN_PAGE_REGISTRY.leaderboard, "function");
 
   // query key 挂在 overview 命名空间下，保持已有 qk.overview() 不变
   assert.deepEqual(qk.overview(), ["admin-v2", "overview"]);

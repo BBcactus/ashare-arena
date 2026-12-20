@@ -121,7 +121,7 @@ const ROUTE_DEFINITIONS = [
     label: "排行榜",
     icon: Medal,
     // 后端排行榜/跨场战绩接口未挂 require_admin，登录管理员即可读。
-    implemented: false,
+    implemented: true,
   },
   {
     name: "users",

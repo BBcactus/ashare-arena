@@ -25,6 +25,7 @@ export const ADMIN_PAGE_REGISTRY: Readonly<
   events: () => import("./pages/events/EventsPage"),
   datasources: () => import("./pages/datasources/DatasourcesPage"),
   "data-health": () => import("./pages/data-health/DataHealthPage"),
+  leaderboard: () => import("./pages/leaderboard/LeaderboardPage"),
   users: () => import("./pages/users/UsersPage"),
   "agent-tasks": () => import("./pages/agent-tasks/AgentTasksPage"),
   strategy: () => import("./pages/strategy/StrategyPage"),
