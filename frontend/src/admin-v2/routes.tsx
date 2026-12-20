@@ -276,7 +276,7 @@ const ROUTE_DEFINITIONS = [
     permission: "agent:prompt:read",
     hidden: true,
     parent: "agent-detail",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "memory-topic",
@@ -286,7 +286,7 @@ const ROUTE_DEFINITIONS = [
     permission: "agent:agent:read",
     hidden: true,
     parent: "agent-detail",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "forbidden",
