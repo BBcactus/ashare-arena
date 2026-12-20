@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 任务管理页（T2.10，item 607）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S2 运营与 Agent 页。在 `frontend/src/admin-v2/` 落地 `/admin-v2/tasks?tab=tasks|runs`（PR #431），对齐旧 `AdminTasksPage.tsx`(530) parity #19；不改调度器/任务注册表、不新增任务；不改旧 `/admin`（保持默认可用），不新增依赖/CSS。
+- **新增/改动（均在 `frontend/src/admin-v2/`）**：
+  - `pages/tasks/tasks-model.ts`：纯函数与常量（`TASKS_POLL_INTERVAL_MS=15_000` / `TASK_HISTORY_POLL_INTERVAL_MS=30_000` / `TASK_HISTORY_PAGE_SIZE=50`；`?tab=&task=&page=` 解析与 query 参数；旧语义文案逐字保留：`已触发 <name>：已经开始跑一轮，原定计划不变`、`已暂停 <name>：正在跑的一轮会跑完，之后不再触发`、`已恢复 <name>：按原计划继续触发`；失败前缀 run「执行失败：」其余「操作失败：」；toggle reason「后台任务暂停」「后台任务恢复」；确认弹窗标题/影响/按钮文案；禁用原因与空态文案）。
+  - `pages/tasks/TasksPage.tsx`：`PageHeader`「任务管理」+ `LastUpdated` + `PageTabs`；权限按 `can(me, "task:job:run")` / `can(me, "task:job:pause")` 裁剪；`useLiveQuery` 调度任务 15s / 执行历史 30s 轮询（写操作 pending 时暂停）；`useAdminMutation` 写操作，run 错误也失效 `qk.tasks.all()`（保留旧语义），成功 toast 用旧文案，失败不改页面级 banner。
+  - `pages/tasks/TasksTab.tsx`：调度任务 5 列 `DataTable`（任务/计划/下次执行/最近一次/操作），按 canRun/canPause/busy 禁用或隐藏写按钮并给 Tooltip 原因；行内错误 `role="alert"`；1024 列宽压缩不横向溢出；只读管理员不渲染写按钮。
+  - `pages/tasks/RunsTab.tsx`：执行历史 7 列 `DataTable`（开始/任务/触发/状态/耗时/结果/操作），`FilterBar` 筛选写 `?task=`、分页写 `?page=`（重置/筛选回第 1 页），错误行可「重跑」且错误就近 `role="alert"`；结果列 `max-w-[200px] xl:max-w-[320px]` 截断 + Tooltip，375 卡片降级。
+  - `pages/tasks/TaskFeedback.tsx`：`ConfirmDialog` 确认（run/pause/resume，pending 禁关，错误在弹窗内 `role="alert"`）、行级 `TaskRowActionError`、`TaskTruncatedText`、带 `aria-label` 的 `TaskActionButton`。
+  - `__tests__/tasks.test.ts`（15 例，SSR + 纯函数）：旧语义文案、URL 状态/筛选分页、权限裁剪、确认弹窗、行级/按钮就近错误 `role="alert"`、轮询间隔、空态/加载/错误六态与 375 卡片可访问性。
+  - 共享文件：`page-registry.ts` 只加 `tasks` 一行；`routes.tsx` 只把 `tasks` 的 `implemented` 改 `true`；`api/query-keys.ts`、`api/invalidate.ts`、`ui/*` 未改。
+- **共享组件变更**：无（`ui/*` 未改）。
+- **验证（本机原始结果）**：`cd frontend && npm test` → **1168 tests / 1168 pass / 0 fail**（`duration_ms 14637.4815`，含新增 tasks 15/15；含合入的 T2.1 账户管理/T2.3 比赛管理/T2.4 排行榜测试）；`npm run typecheck`（`tsc -b`）rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 83 图标按钮 / 32 Plus / 10 处命中=存量 10、新增 0）；`npm run build` 成功（`TasksPage-DDGrG1zw.js 12.70 kB / gzip 4.72 kB`，`✓ built in 13.49s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空；rebase 到 `origin/develop` `ef7c8591`（含 T2.1/T2.3/T2.4/T2.2/T2.9 合入）。
+- **四视口真浏览器核对（ego-browser + 本机 Vite 5288 → 后端 8700，临时 admin 会话验证后已删）**：1440×900 / 1280×800 / 1024×768 / 375×800 两 tab 均 `scrollWidth === clientWidth`（1425 / 1265 / 1009 / 375），唯一 `h1`「任务管理」，刷新按钮 1 个；1024 任务表与历史表宽均 687 === 容器宽（无横向滚动）；375 桌面表 `display=none`、卡片 `block`（任务 78 张、历史 50 张）。交互：切 tab 落 `?tab=runs`；筛选输入 → `?tab=runs&task=sync_marketdata`、空态含「清除筛选」；重置回 `?tab=runs` 50 行；下一页 → `?tab=runs&page=2` 50 行且第 2 页高亮；「执行」「暂停」确认 Dialog 打开后取消 URL 不变。截图 `.tmp/verify-t210/shots/t210-{tasks,runs}-{1440,1280,1024,375}.png` 与 `t210-confirm-1440.png`（gitignored）。验收中发现并修复：重复 `caption`、1024 两表横向溢出（压缩列宽/按钮 padding/结果限宽）、执行历史结果列过长；复测两表 1024 均 687 无溢出。
+- **未验证/限制**：真浏览器未提交任何写操作（避免改共享开发库），run/pause/resume 成功 toast、失败就近错误与 409 由 SSR/纯函数测试覆盖；本机 CI 欠费不可用，门禁均为本机结果；临时 `admin_session` 已删除。
 ### ✅ 已落地：管理后台 v2 账户管理页（T2.1，item 598）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S2 运营与 Agent 页第一片，依赖 S0 已合入的设计系统与壳（#413–#418）。在 `frontend/src/admin-v2/` 下落地 `/admin-v2/accounts`，对齐旧 `AdminAccountsPage.tsx`(526) 的 parity #2；不改冻结/资金语义、不新增账户类型、不改后端明细接口；旧 `/admin` 保持默认可用、未改旧路由。
