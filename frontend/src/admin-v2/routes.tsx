@@ -112,7 +112,7 @@ const ROUTE_DEFINITIONS = [
     icon: Trophy,
     permission: "contest:contest:read",
     badge: "pendingEntries",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "leaderboard",
