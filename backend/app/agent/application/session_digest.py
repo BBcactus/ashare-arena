@@ -35,6 +35,7 @@ from app.agent.domain.session_digest import (
     digest_dedupe_key,
     digest_line_of,
     digest_path,
+    digest_token_budget,
     line_slug,
     one_line,
 )
@@ -51,6 +52,7 @@ MAX_BACKOFF_SECONDS = 1800
 
 class SessionDigestRepository(Protocol):
     async def get_state(self, agent_id: UUID, line: str) -> DigestState | None: ...
+    async def latest_provider_context_tokens(self, agent_id: UUID) -> int | None: ...
     async def list_states(self, agent_id: UUID) -> list[DigestState]: ...
     async def list_all_states(self, *, limit: int = 50) -> list[DigestState]: ...
     async def mark_pending(
@@ -246,6 +248,9 @@ class RunSessionDigests:
                 # 水位只推进到**这一页实际处理到的最后一条可见消息**。长区间留给下一轮
                 # 继续分页；否则只读了前 400 条却把 cutoff 记成已摘要，后面的消息永远漏掉。
                 end = messages[-1].seq
+                # 摘要预算按运行时实报的 provider 上下文窗口推导；没观测到就交回默认 768，
+                # 不按 agent/cli 猜窗口。
+                provider_context_tokens = await repo.latest_provider_context_tokens(agent_id)
                 content = build_structural_digest(
                     [
                         DigestMessage(
@@ -263,6 +268,7 @@ class RunSessionDigests:
                     end_seq=end,
                     generated_at=moment,
                     generator=DIGEST_GENERATOR,
+                    provider_context_tokens=provider_context_tokens,
                 )
                 path = digest_path(messages[0].created_at, line, start + 1, end)
                 _, stale = await repo.finish(
@@ -277,6 +283,16 @@ class RunSessionDigests:
                     generator=DIGEST_GENERATOR,
                     dedupe_key=digest_dedupe_key(agent_id, line, start + 1, end),
                     now=moment,
+                )
+                logger.info(
+                    "session digest %s agent=%s line=%s range=%d-%d provider_context_tokens=%s budget_tokens=%d",
+                    "superseded" if stale else "written",
+                    agent_id,
+                    line_slug(line),
+                    start + 1,
+                    end,
+                    provider_context_tokens,
+                    digest_token_budget(provider_context_tokens),
                 )
                 return "superseded" if stale else "written"
         except Exception as exc:  # noqa: BLE001 - 单线失败只记状态，不拖垮整轮

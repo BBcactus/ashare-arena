@@ -16,9 +16,9 @@
    UTF-8 按字节计，中文一个字符 3 字节 ≈ 1 token；每行 4 token 是消息/列表项
    标记开销的保守估计。不依赖具体模型 tokenizer，因此可复现、可测试。
 2. 默认预算不是「把 2KB 改大」，而是按 provider 上下文窗口的 1% 推导并夹在
-   `[MIN_DIGEST_TOKENS, MAX_DIGEST_TOKENS]`：不知道窗口时用
-   `DEFAULT_DIGEST_TOKENS = MAX_DIGEST_TOKENS`（从实测长区间压到稳定可读的
-   出发点，非又一个硬编码字节数）。
+   `[MIN_DIGEST_TOKENS, MAX_DIGEST_TOKENS]`；窗口取运行时实报值
+   （`run_record.context_size`，如 ACP usage_update），不知道窗口或值非法时用
+   `DEFAULT_DIGEST_TOKENS=768`。
 3. 事实按优先级进入预算：安全规则引用 → 未决承诺 → 下一步 → agent 决定/自述
    → 重要偏好 → 其它用户要求。骨架（frontmatter / 来源 / 状态）与预算标记先
    保留，剩余预算才分给条目；不会从末尾盲删，也不会让靠后的安全规则被挤掉。
@@ -269,7 +269,10 @@ def estimate_tokens(text: str) -> int:
 
 
 def digest_token_budget(provider_context_tokens: int | None = None) -> int:
-    """按 provider 上下文窗口推导摘要 token 预算（1%，夹在固定安全区间）。"""
+    """按 provider 上下文窗口推导摘要 token 预算（1%，夹在固定安全区间）。
+
+    窗口缺省/非法（非 int、bool、<=0）时回退 `DEFAULT_DIGEST_TOKENS`。
+    """
     if isinstance(provider_context_tokens, bool) or not isinstance(provider_context_tokens, int):
         return DEFAULT_DIGEST_TOKENS
     if provider_context_tokens <= 0:

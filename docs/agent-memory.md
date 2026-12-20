@@ -320,11 +320,14 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   snippet/context`，`context>0` 给邻近消息。已撤回的仍返回定位信息，但 `snippet` 为空、`redacted=true`，
   UI 与 prompt 只显示「已撤回」，**不下发原文**。
 - 摘要文件：`memory/session/<日期>-<线>-<起>-<止>.md`，frontmatter 带 `range/line/visibility/status/
-  generator/updated`，正文含来源区间、用户要求、agent 自述（不是执行回执）、未决与下一步。
+  generator/updated/budget_policy/budget_tokens`，正文含来源区间、用户要求、agent 自述（不是执行回执）、未决与下一步。
   **预算口径 `fact-priority-v2`**：不再硬编码 ≤2KB 从尾部盲删；`estimate_tokens` 按 UTF-8 字节/3 +
   每行消息开销 4，默认 `DEFAULT_DIGEST_TOKENS=768`（由 `backend/scripts/benchmark_digest_budget.py`
-  实测钉住：能保留安全规则/未决承诺/下一步/偏好/决策五类事实），按 provider 上下文窗口 1% 夹在
-  `MIN_DIGEST_TOKENS=512`..`MAX_DIGEST_TOKENS=1536`；按 安全规则引用 → 未决承诺 → 下一步 → 偏好/用户要求 →
+  实测钉住：能保留安全规则/未决承诺/下一步/偏好/决策五类事实）。生产摘要构造点（生成与撤回重写）从该
+  agent 最新非空 `run_record.context_size`（执行端/ACP 实报的 provider 上下文窗口，如 `acp_usage_update`）
+  读取窗口，按 1% 向下取整后夹在 `MIN_DIGEST_TOKENS=512`..`MAX_DIGEST_TOKENS=1536`；窗口未观测或值非法时
+  回退 768，最终预算写入 frontmatter `budget_tokens`（`budget_policy=fact-priority-v2`），worker 日志带
+  `provider_context_tokens`/`budget_tokens` 可核对。按 安全规则引用 → 未决承诺 → 下一步 → 偏好/用户要求 →
   决策/agent 自述 的优先级取舍，超限时正文写明压缩/未纳入的条数与范围（`session_search` 回溯原话），
   不静默丢关键事实；`MAX_DIGEST_BYTES=MAX_DIGEST_TOKENS*3` 仅作兼容兜底。
   它**默认不进**唤醒索引、普通 `memory_search`、图谱，只在显式 `source=session` 或用户端「会话回忆」出现。

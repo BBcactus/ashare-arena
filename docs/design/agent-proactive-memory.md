@@ -652,7 +652,7 @@ memory/
 ```
 
 命名只用于人找文件；真正的定位靠 frontmatter/正文里的 `source`（会话线、消息区间、可见范围）。
-单个摘要建议不超过实测预算（`fact-priority-v2` 默认 `DEFAULT_DIGEST_TOKENS=768`，按 provider 上下文窗口 1% 夹 512–1536 token；不是硬编码 2KB），超过就按事实优先级压缩并明确标出未纳入范围，或拆成“当天摘要 + 主题文件”，不要把 transcript 全量转储。
+单个摘要建议不超过实测预算（`fact-priority-v2` 默认 `DEFAULT_DIGEST_TOKENS=768`，运行时从 `run_record.context_size` 取最新实报的 provider 上下文窗口并按 1% 夹 512–1536 token，写入 frontmatter `budget_tokens`；未观测/非法回退 768；不是硬编码 2KB），超过就按事实优先级压缩并明确标出未纳入范围，或拆成“当天摘要 + 主题文件”，不要把 transcript 全量转储。
 
 ### 8.3 先交接，再异步摘要【提案】
 

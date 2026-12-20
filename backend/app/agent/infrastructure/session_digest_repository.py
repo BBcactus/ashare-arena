@@ -45,6 +45,7 @@ from app.agent.infrastructure.models import (
 from app.agent.infrastructure.models import (
     ChatRoomMessage as MessageRow,
 )
+from app.shared.events.infrastructure.models import RunRecord as RunRecordRow
 
 VISIBLE_ROLES = ("user", "agent")
 DEFAULT_LEASE_SECONDS = 90
@@ -111,6 +112,26 @@ class SqlSessionDigestRepository:
         self.session = session
 
     # -- 水位 -------------------------------------------------------------
+
+    async def latest_provider_context_tokens(self, agent_id: UUID) -> int | None:
+        """该 agent 最近一轮运行实报的 provider 上下文窗口（`run_record.context_size`）。
+
+        只读运行时上报的非空正数，不按 agent/cli 猜默认窗口；NULL = 未观测到，交回
+        domain 的 `DEFAULT_DIGEST_TOKENS` 兜底。
+        """
+        value = (
+            await self.session.execute(
+                select(RunRecordRow.context_size)
+                .where(
+                    RunRecordRow.agent_id == agent_id,
+                    RunRecordRow.context_size.is_not(None),
+                    RunRecordRow.context_size > 0,
+                )
+                .order_by(RunRecordRow.started_at.desc(), RunRecordRow.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return int(value) if value is not None else None
 
     async def get_state(self, agent_id: UUID, line: str) -> DigestState | None:
         row = (
@@ -834,6 +855,9 @@ class SqlSessionDigestRepository:
                 )
             ).scalars()
         )
+        if not rows:
+            return 0
+        provider_context_tokens = await self.latest_provider_context_tokens(agent_id)
         for row in rows:
             messages = await self.visible_messages(
                 agent_id=agent_id,
@@ -862,6 +886,7 @@ class SqlSessionDigestRepository:
                 end_seq=row.end_seq,
                 generated_at=now,
                 status=status,
+                provider_context_tokens=provider_context_tokens,
             )
             if content == row.content and row.status == status:
                 continue
