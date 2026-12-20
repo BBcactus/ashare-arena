@@ -244,6 +244,69 @@ def test_scene_for_wake_maps_known_events_without_model_choice() -> None:
     assert scene_for_wake("human.directive", {"content": "先别选股"}) is None
 
 
+def test_scenes_for_wake_negation_is_clause_and_window_scoped() -> None:
+    """否定按分句/局部窗口识别：「不要调用任何下单工具」不能再注入 buy 场景。"""
+    from app.agent.domain.discipline import SCENE_BUY, SCENE_REVIEW, SCENE_SCREEN
+    from app.agent.listener.prompt import scenes_for_wake
+
+    cases: list[tuple[str, tuple[str, ...]]] = [
+        # 真机回归：禁止调用交易工具，同轮只有选股请求 → 只准备 screen，不准备 buy
+        ("不要调用任何下单/撤单/账户工具，顺便帮我选股", (SCENE_SCREEN,)),
+        ("帮我看看持仓，不要调用任何下单/撤单/账户工具", ()),
+        ("先复盘一下，不要调用任何下单/撤单/账户工具", (SCENE_REVIEW,)),
+        # 常见否定表达 + 并列/远距动作词
+        ("禁止调用下单/撤单工具", ()),
+        ("今天禁止买入", ()),
+        ("请勿下单", ()),
+        ("切勿加仓", ()),
+        ("不调用任何下单工具，也不用撤单", ()),
+        ("不使用任何买入/下单工具", ()),
+        ("不要使用买入工具", ()),
+        ("先不建仓", ()),
+        ("暂不加仓", ()),
+        ("不必下单", ()),
+        ("无需买入", ()),
+        ("不允许下单", ()),
+        ("不可买入", ()),
+        ("别选股，也别复盘", ()),
+        # 否定只在同一分句/局部窗口内生效，不误伤肯定分句或更远的意图词
+        ("不要割肉，今天想买入", (SCENE_BUY,)),
+        ("不要割肉但今天想买入", (SCENE_BUY,)),
+        ("不要一开始就反复纠结今天下午收盘前直接买入", (SCENE_BUY,)),
+        ("不要买，帮我选股", (SCENE_SCREEN,)),
+        ("不是不要下单", (SCENE_BUY,)),
+        ("是不是不要下单", ()),
+        # 非否定词里的「别/不」（特别 / 别人 / 能不能 / 可不可以 / 不错）
+        ("特别想买入", (SCENE_BUY,)),
+        ("别人推荐，帮我买入", (SCENE_BUY,)),
+        ("能不能买入", (SCENE_BUY,)),
+        ("可不可以下单", (SCENE_BUY,)),
+        ("不错，就按计划买入", (SCENE_BUY,)),
+        # 正常正向回归
+        ("帮我买入", (SCENE_BUY,)),
+        ("下单", (SCENE_BUY,)),
+        ("直接买 100 股", (SCENE_BUY,)),
+        ("帮我选股", (SCENE_SCREEN,)),
+        ("帮我复盘", (SCENE_REVIEW,)),
+        # 混合句子与复合请求
+        ("不要选股，直接买入", (SCENE_BUY,)),
+        ("先不要下单，帮我选股", (SCENE_SCREEN,)),
+        ("先帮我选股，再买入一只", (SCENE_SCREEN, SCENE_BUY)),
+        ("先帮我复盘再选股", (SCENE_REVIEW, SCENE_SCREEN)),
+    ]
+    for content, expected in cases:
+        assert scenes_for_wake("human.directive", {"content": content}) == expected, content
+    assert scenes_for_wake(
+        "human.directive",
+        {
+            "directives": [
+                {"content": "不要调用任何下单/撤单/账户工具"},
+                {"content": "顺便帮我选股"},
+            ]
+        },
+    ) == (SCENE_SCREEN,)
+
+
 def test_scene_memory_section_is_short_traceable_and_bounded() -> None:
     from app.agent.listener.prompt import (
         SCENE_MEMORY_MAX_CHARS,

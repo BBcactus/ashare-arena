@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：场景意图否定按分句/局部窗口识别，禁止交易消息不再注入 buy 场景（Listener 2.2.15）（2026-12-20）
+
+- **根因（真机证据 `.tmp/item571-verify/evidence.md` §2.1/§7，不入库）**：真实消息 2692 同轮要求调用 `commitment_add` 并写明「不要调用任何下单/撤单/账户工具」，`SCENE_INTENT_KEYWORDS` 的「下单」命中 buy，`memory.scene_prepare` 记 `scene=buy, automatic=true`（audit 146652）；旧 `SCENE_INTENT_NEGATIONS` 只匹配精确短语（如「不要下单」），识别不了否定词与意图词之间隔「调用任何」或并列对象。
+- **修复**：`backend/app/agent/listener/prompt.py` 把场景否定改为「按分句 + 局部窗口」判断：`SCENE_INTENT_NEGATIONS` 扩为常见否定表达（不要/不用/不必/无需/不能/禁止/严禁/请勿/勿/别/不调用/不使用…），新增 `SCENE_INTENT_NEGATION_WINDOW=12`、转折截断词（但/而是/改为/然后…）、非否定词遮罩（特别/别人/能不能/可不可以/不错…）与双重否定识别（「不是不要下单」算肯定、「是不是不要下单」仍否定）；单字「不」仅紧贴意图词生效。`scenes_for_wake` 对每个场景、每个分句、每次关键词出现调用 `_clause_has_positive_intent`，至少一次未被局部否定才命中；`SCENE_EVENT_TYPES` 映射与既有正向关键词不变。远隔分句/跨转折不误伤（「不要割肉，今天想买入」「不要割肉但今天想买入」→ buy）。
+- **测试与门禁**：`tests/test_listener_prompt.py` 新增 `test_scenes_for_wake_negation_is_clause_and_window_scoped`（真机原句+选股、directives 载荷、否定表达、窗口外/转折/双重否定、非否定词、正向回归、混合与复合场景）；`pytest tests/test_listener_prompt.py -q` → **16 passed**，扩跑 `tests/test_listener_prompt.py tests/test_prompt_layering.py tests/test_prompt_system_channel.py tests/test_prompt_workspace_guide.py -q` → **100 passed**；`ruff check app/agent/listener/prompt.py app/agent/listener/__init__.py tests/test_listener_prompt.py` → All checks passed!；`python -m scripts.check_listener_version_bump` → `2.2.14 → 2.2.15 [OK]`；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)；`python -m scripts.check_changelog_monotonic` → 基线 679 段 → HEAD 680 段（+1）；`git diff --check` 干净。测试使用本地纯单测 + 哑测试库 URL（未连生产库/未读取凭据/未改主 checkout）；未跑需要真测试库的 `test_server_prompt_snapshot.py` 场景准备集成用例。
+- **文档与剩余风险**：同步 `docs/glossary.md` 场景准备口径。需节点升级/重启 Listener 至 2.2.15 才在真机生效；本修复只覆盖中文否定表达常用式，极隐晦的双重否定/口语省略仍可能误判，遇到按 `audit` 证据补词表与单测。
+
 ### ✅ 已落地：DSH 本地会话日志实测 token 分项（item 570，Listener 2.2.14）（2026-12-20）
 
 - **调研结论（证据见 `.tmp/item570-dsh-usage/research.md`，不入库）**：已安装且 npm 最新均为 `@deepseek-ai/dsh-acp@0.3.0-rc.4`；官方 adapter 的 `usage_update` 只报上下文 `used/size`（`dsh-acp/src/updates.ts:87-102`），`session/prompt` 响应只有 `stopReason`（`session.ts:292,306`），所以 DSH 轮次此前一直 `token_measured=false`、按 50,000/轮估算。真实本地记录在 `$DSH_HOME/sessions/<projectKey>/<encodedSessionId>/session.v4.jsonl.zstd`（否则 `~/.dsh`）：逐请求 `assistant/message.data.usage` 带 `inputTokens/outputTokens/cacheReadTokens/cacheWriteTokens/totalTokens`，四桶互不重叠；轮次由 `turn/start`→`turn/end` 与 `seq` 唯一归属，重试 attempt 按官方 `dsh-token-meter/turn-usage.ts` 状态机同轮累加。实测 `session/prompt` 返回后 32ms 日志即可读到完整轮次（DSH 写批上限 200ms）；多段独立 zstd frame 追加；不读取 `.credentials.yaml`/任何凭据。
