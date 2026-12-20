@@ -176,7 +176,7 @@ const ROUTE_DEFINITIONS = [
     // 后端风控读接口（熔断/告警/规则）用 risk:param:write，未设独立的 risk:...:read 权限点。
     permission: "risk:param:write",
     badge: "breakers",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "datasources",
