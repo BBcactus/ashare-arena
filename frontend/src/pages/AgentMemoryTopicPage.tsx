@@ -12,10 +12,14 @@ import { formatRecordTime } from "@/components/agents/agent-record-sheet";
 import { nodeBySlug } from "@/lib/memory-graph";
 import { adminMemoryGraphClient, ownerMemoryGraphClient } from "@/lib/memory-graph-client";
 
+/** v2 新前缀；v2 与旧 /admin 前缀共用本页，内链要跟随当前前缀。 */
+const ADMIN_V2_PREFIX = "/admin-v2";
+
 /**
  * 记忆主题独立详情页：正文 + 反向链接 / 出链。
  *
- * owner 与 admin 共用一份页面，按路径前缀选对应的取数通道（JWT / Cookie）与返回地址。
+ * owner 与 admin 共用一份页面，按路径前缀选对应的取数通道（JWT / Cookie）与返回地址；
+ * T5.1 起 v2 前缀与旧 `/admin/...` 都挂 v2 后台，内链按当前前缀生成，不串台。
  * 视图与状态筛选从 query 还原（`?tab=memory&view=graph&status=active`），返回后
  * 图谱停在同一屏。
  */
@@ -24,9 +28,19 @@ export function AgentMemoryTopicPage() {
   const location = useLocation();
   const [searchParams] = useSearchParams();
 
-  const isAdmin = location.pathname.startsWith("/admin");
+  const isAdminV2 =
+    location.pathname === ADMIN_V2_PREFIX ||
+    location.pathname.startsWith(`${ADMIN_V2_PREFIX}/`);
+  const isAdmin =
+    isAdminV2 ||
+    location.pathname === "/admin" ||
+    location.pathname.startsWith("/admin/");
   const client = isAdmin ? adminMemoryGraphClient : ownerMemoryGraphClient;
-  const base = isAdmin ? `/admin/agents/${agentId}` : `/me/agents/${agentId}`;
+  const base = isAdminV2
+    ? `${ADMIN_V2_PREFIX}/agents/${agentId}`
+    : isAdmin
+      ? `/admin/agents/${agentId}`
+      : `/me/agents/${agentId}`;
   const status = searchParams.get("status");
 
   const graphQuery = useQuery({

@@ -18,11 +18,12 @@ import { AdminShell } from "./shell/AdminShell";
 import { AdminRouteErrorBoundary } from "./shell/ErrorBoundary";
 import { applyAdminScopeToDocument } from "./shell/preferences";
 import { RequireAdminV2 } from "./shell/RequireAdminV2";
+import { activateAdminBase } from "./paths";
 
 /**
- * admin-v2 应用入口（T0.2 壳；T0.3 接守卫与壳外页）。
+ * admin-v2 应用入口（T0.2 壳；T0.3 接守卫与壳外页；T5.1 接管 `/admin/*`）。
  *
- * 只在 `src/App.tsx` 以 `/admin-v2/*` 懒加载挂载；内部用嵌套 `<Routes>`：
+ * 在 `src/App.tsx` 以 `/admin-v2/*` 与 `/admin/*` 两个前缀懒加载挂载；内部用嵌套 `<Routes>`：
  * - `login`、`403` 两个 hidden 路由在壳外独立渲染（各自整屏）；
  * - 其它所有路由（含 `*` 404 兜底）统一包在 `RequireAdminV2` 里；
  * - 通过守卫后进入 `AdminShell` 布局路由，页面经 `page-registry` 懒加载。
@@ -116,10 +117,19 @@ function buildShellRoutes(): ReactNode[] {
 const SHELL_ROUTES = buildShellRoutes();
 
 export function AdminV2App() {
-  // 整个 /admin-v2/*（含登录/403/加载态/portal）挂 html.admin-v2，供 index.css 暗色 token 覆盖
+  const location = useLocation();
+  // 先按当前 pathname 激活 base（/admin 或 /admin-v2），本渲染内所有 v2Path 内链都跟随前缀
+  activateAdminBase(location.pathname);
+  // 整个 admin 子树（含登录/403/加载态/portal）挂 html.admin-v2，供 index.css 暗色 token 覆盖
   useEffect(() => {
     applyAdminScopeToDocument(true);
-    return () => applyAdminScopeToDocument(false);
+    return () => {
+      applyAdminScopeToDocument(false);
+      // 不在这里 resetAdminBase()：React 严格模式会 mount → cleanup → mount，
+      // cleanup 复位会让已挂载的子组件在后续重渲染时拼回 /admin-v2 前缀。
+      // 每次挂载/路由变化都由上面的 activateAdminBase(location.pathname) 覆盖；
+      // 卸载后非 admin 路由不消费 v2Path。
+    };
   }, []);
   const loginRoute = findAdminRouteByName("login");
   const forbiddenRoute = findAdminRouteByName("forbidden");

@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 T5.1 最终切换 PR（/admin/* → AdminV2App，可整体 revert）（item 616）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S5 第一片，依赖已合入的 T4.2（PR #442，`f3d3747c`）。`frontend/src/App.tsx` 把旧 `/admin/*`（含 `/admin/login`、`/admin/403`）指向同一个 `AdminV2App` 路由表，旧 `/admin` 页面/路由不再挂载但文件保留（T5.2 才清理）；旧 URL 书签/深链在 `/admin` 前缀下原地落到 v2 对应页并保留地址。明确不做：不在同一 PR 删旧代码、不改后端、不重启服务、不新增依赖、不修 item 618 cookie Path 与策略管理写权限缺口；未做 `@codex review`。**revert 本 PR 即回退旧后台**（唯一挂载切换点在 `App.tsx`）。
+- **切换实现**：
+  - `frontend/src/App.tsx`：删除旧 `pages/admin/*`（23 页）、`AdminLayout`、`RequireAdmin` 的挂载与 import（旧文件保留），新增 `AdminV2Mount`（`lazy(() => import("@/admin-v2/App"))` + Suspense loading 态），`/admin-v2/*` 与 `/admin/*` 都挂 `<AdminV2Mount />`；`/login`、用户端 5 栏路由与 `/me/agents/:agentId/memory/topic/:slug` 共用页保持。
+  - 前缀感知内链/守卫：`admin-v2/paths.ts` 增 `ADMIN_LEGACY_BASE`、`ADMIN_BASES`、`adminBaseFromPathname/activateAdminBase/currentAdminBase/adminPath`，`v2Path` 跟随当前前缀；新增 `shell/admin-base.ts` `useAdminBase`；`route-match.ts` 双前缀匹配；`guard-model.ts` 的 401→`/admin/login?next=`、403/权限不足→`/admin/403`、`LoginPage` 缺省回跳、`AdminSidebar`/错误页/`ErrorBoundary`/`ConnectionError` 链接都保留触发前缀。
+  - 浏览器发现并修根因：React StrictMode effect `mount → cleanup → mount` 下，`AdminV2App` cleanup 调 `resetAdminBase()` 会在挂载后把全局 base 复位成 `/admin-v2`，导致 `/admin/accounts` 侧栏、记忆页返回/互引链指向 `/admin-v2/...`；根因修复是移除 cleanup 复位（每次渲染由 `activateAdminBase(location.pathname)` 覆盖，卸载后非 admin 路由不消费 `v2Path`），并加源码回归断言。
+  - 共用记忆页：`frontend/src/pages/AgentMemoryTopicPage.tsx` 增 `ADMIN_V2_PREFIX = "/admin-v2"` 前缀分支——`/admin-v2` 拼 `/admin-v2/agents/:id`、`/admin` 仍拼 `/admin/agents/:id`、`/me` 拼 `/me/agents/:id`，返回/主题互引保持同前缀；`MemoryTopicWrapper` 注释去掉旧差异说明。`isolation.test.ts` 改为共用页仅放行该常量命中、仍禁止 import `admin-v2`，旧 `pages/admin`/`components/admin` 仍禁出现 `admin-v2`。
+- **旧 URL 映射与验证**：
+  - `frontend/src/admin-v2/__tests__/legacy-url-switch.test.ts`（新增 5 测试）：35 条 §3 parity 旧 URL（`/admin`、`/admin/`、`?group=`、`/admin/login`、accounts/capital/contests(+`:id`)/leaderboard/users/agents(+`:id`、`?tab=config/channels`)、`context/:sessionKey`、`memory/topic/:slug`、`config?group=&q=`、`risk#kill-switch`、`strategy?tab=roles|playbooks`、`datasources`+`?q=&source=`、`data-health`、`events?tab=dlq`、`notifications`、`channels?tab=channels|deliveries&provider=&status=&page=`、`tasks?task=&page=`、`agent-tasks`、`audit?action=&from=&to=&page=`、`admins`、`403`）在 `/admin` 与 `/admin-v2` 两前缀都映射到预期 v2 路由名；另覆盖当前前缀内链/守卫落点/共用记忆页三前缀 SSR 链接与 StrictMode 复位回归。
+  - 真实浏览器（Vite 5181，管理会话已登录）：旧 `/admin/*` 全量 31/31 URL 原地打开，pathname/search/hash 不变、无 redirect/404/白屏、h1 正确（含 `/admin/403` 为无权限页）；`/admin/accounts` 侧栏全部 `/admin/...`，记忆主题页包装返回链与共用页返回/互引全部 `/admin/agents/...`。
+  - 截图对比：旧 5173（旧壳「概览/任务板」）vs 新 5181（v2 壳）在 overview/accounts/agents/channels/memory-topic 5 页各 10 张截图，URL 一致、h1 一致、文本非空无白屏；旧/新壳差异符合 v2 重构预期。截图存本地 `.tmp/ego/compare-{before,after}-*.png` 未入库。
+- **文档同步**：`docs/plan/admin-console-redesign-plan.md` §0.3 共用页例外、§2 T4.2 已合并 #442 + T5.1 行/拆出 T5.2 行、§3 T5.1 切换说明 + parity #10 记忆页导航收口 + #23/#24 双前缀落点、§4 `AgentMemoryTopicPage` 缺口标已完成；`docs/admin-console.md` §二双前缀入口/旧页不再挂载；`docs/glossary.md` Agent 任务旧路由同页；`docs/design/admin-console-redesign.md` 隔离门禁注记。
+- **验证（本机原始结果）**：`cd frontend && npm test` → tests 1349 / pass 1349 / fail 0（duration 15491.8318ms）；`npm run typecheck`（`tsc -b`）通过；`npm run lint` 时间出口 0 违规、UI 标准 90 图标按钮 / 33 Plus / 10 处命中（存量 10，新增 0）；`npm run build` 成功（`✓ built in 11.62s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
+- **剩余/风险**：旧 `pages/admin`/`components/admin`/旧 `lib/admin-*`、旧测试与 `admin-nav.ts` 保留待 T5.2 清理；item 618（`admin_session` cookie Path 401）与策略管理后端无权限点按范围不修；未逐个做旧 admin 全量 36 页四视口截图（本轮 5 关键页对比 + 31 URL 浏览器冒烟 + 测试层多页渲染覆盖）；回退方式为 revert 本 PR（挂载切回旧 `App.tsx` 路由块，旧文件仍在）。
+
 ### ✅ 已落地：管理后台 v2 T4.2 权限 / 可访问性 / 响应式 sweep + 文档定稿（item 615）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S4 第二片，依赖已合入的 T4.1（PR #441，`a397553c`）；S5 切换/清理依赖本片。用 `super_admin` + 临时只读 `viewer`（`event:stream:read`/`task:job:read`/`audit:log:read`）+ 读多域 `analyst`，在本机 Vite 5299 → 后端 8700 真实 PG 上**只读**走查：20 主页面 + 15 Agent tab + 7 特殊页 × 1440/1280/1024/375，键盘 Tab/Esc/⌘K/skip/375 导航 Sheet，页内写入口逐控件核对，暗/浅对比度抽样。明确不做：不 New feature、不切 `/admin` 默认入口、不改后端、不改旧 `/admin`、不新增依赖；临时账号用后已清理；未做 `@codex review`。详见 [admin-console-t4.2-sweep](plan/admin-console-t4.2-sweep.md)。

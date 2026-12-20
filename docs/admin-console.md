@@ -77,7 +77,9 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ## 二、页面结构
 
-> 现行实现是 v2（`/admin-v2/*`，`frontend/src/admin-v2/`）：路由元数据在 `routes.tsx`（24 条：19 个侧栏项 + 5 个隐藏路由），懒加载注册在 `page-registry.ts`，挂载在 `src/App.tsx` 的 `/admin-v2/*`。设计依据 `design/admin-console-redesign.md`，任务进度 `plan/admin-console-redesign-plan.md`，T4.2 权限/可访问性/响应式 sweep 记录见 `plan/admin-console-t4.2-sweep.md`。**旧 `/admin/*` 在 T5.1 切换前保持默认可用**（v1 历史注记见本节末）。
+> 现行实现是 v2（`/admin-v2/*`，`frontend/src/admin-v2/`）：路由元数据在 `routes.tsx`（24 条：19 个侧栏项 + 5 个隐藏路由），懒加载注册在 `page-registry.ts`，`src/App.tsx` 把 `/admin-v2/*` 与旧 `/admin/*`（含 `/admin/login`、`/admin/403`）都挂到同一个 `AdminV2App`，内链与 401/403 回跳跟随触发前缀（T5.1 切换）。设计依据 `design/admin-console-redesign.md`，任务进度 `plan/admin-console-redesign-plan.md`，T4.2 权限/可访问性/响应式 sweep 记录见 `plan/admin-console-t4.2-sweep.md`。旧 `pages/admin` 文件保留到 T5.2 清理但不再挂载（v1 历史注记见本节末）。
+>
+> **双前缀入口**：下表 `/admin-v2/*` 路径把前缀换成 `/admin/*`（含查询参数/锚点）落到同一 v2 路由，旧书签/深链不改写地址；例如 `/admin/agents/z?tab=memory` → `/admin-v2/agents/z?tab=memory` 同页。
 
 ### 2.1 v2 路由树
 
@@ -123,7 +125,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 **侧栏权限点**：总览/排行榜/策略管理无路由权限门槛（策略写操作后端同样只认后台会话、未挂 `require_admin`，低权限只读角色可写是既有缺口，见 plan §4）；账户与本金池 `account:account:read`；比赛 `contest:contest:read`；用户 `identity:user:read`；Agent 管理/详情/Agent 任务/记忆主题 `agent:agent:read`；上下文会话 `agent:prompt:read`；配置中心/数据健康 `config:param:read`；风控与运维 `risk:param:write`；数据接口 `datasource:endpoint:read`；任务 `task:job:read`；事件 `event:stream:read`；通知通道/渠道连接 `notification:notification:read`；审计 `audit:log:read`；管理员账号 `*`。
 
-### 2.2 v1 历史注记（旧 `/admin`，T5.1 切换前仍默认可用）
+### 2.2 v1 历史注记（旧 `/admin` 页面文件已不再挂载，保留到 T5.2 清理）
 
 ```
 /admin (AdminLayout：左侧 rail + 顶栏[当前页标题/说明 / 全局搜索 AdminCatalogSearch / 角色与管理信息])
@@ -134,7 +136,7 @@ POST /api/v1/admin/auth/login  {username, password}
 └─ /admin/403 · 404
 ```
 
-旧实现用 `AdminGuard` + `AdminLayout` 和 `components/admin/admin-catalog-search.tsx`（`lib/admin-catalog.ts`）全局搜页面/配置项/数据接口端点（`?focus=` 定位）；旧页面依赖 `components/admin/` 的 `DataTable` 与 `liveRefreshOptions()`（10s 固定轮询）。这些实现随旧 `/admin/*` 保留到 T5.1 切换、T5.2 清理；新开发一律按 v2 约定并写 `/admin-v2/*`。
+旧实现用 `AdminGuard` + `AdminLayout` 和 `components/admin/admin-catalog-search.tsx`（`lib/admin-catalog.ts`）全局搜页面/配置项/数据接口端点（`?focus=` 定位）；旧页面依赖 `components/admin/` 的 `DataTable` 与 `liveRefreshOptions()`（10s 固定轮询）。这些实现文件保留到 T5.2 清理；T5.1 起旧 `/admin/*` 已指向 v2、不再挂载旧页；新开发一律按 v2 约定并写 `/admin-v2/*`。
 
 ## 三、模块设计
 

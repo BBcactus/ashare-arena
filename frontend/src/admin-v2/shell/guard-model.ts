@@ -1,7 +1,7 @@
 import type { AdminPrincipal } from "@/lib/admin-api";
 import { can } from "../api/permissions";
 import type { AdminForbiddenState } from "../pages/errors/forbidden-state";
-import { ADMIN_V2_BASE, v2Path } from "../paths";
+import { ADMIN_V2_BASE, adminBaseFromPathname, currentAdminBase, v2Path } from "../paths";
 import type { AdminRoute } from "../routes";
 
 /**
@@ -50,21 +50,29 @@ export function safeAdminNext(raw: string | null | undefined): string | null {
   return allowed ? value : null;
 }
 
+/** 当前 fullPath 所在 admin base（`/admin` 或 `/admin-v2`）；未知时回退当前激活 base。 */
+function baseForPath(path: string): string {
+  return adminBaseFromPathname(path) ?? currentAdminBase();
+}
+
 /**
  * 当前站内路径对应的登录地址。
  *
- * `fullPath` 是 `pathname + search`；拼成 `/admin-v2/login?next=<encodeURIComponent(fullPath)>`。
+ * `fullPath` 是 `pathname + search`；拼成 `<base>/login?next=<encodeURIComponent(fullPath)>`
+ * （base 跟随当前前缀：`/admin/...` → `/admin/login`，`/admin-v2/...` → `/admin-v2/login`）。
  * 本身已在登录页时不重复带 `next`（防止登录后原地打转）。
  */
 export function adminLoginPathFor(fullPath: string): string {
+  const base = baseForPath(fullPath);
+  const loginPath = `${base}/login`;
   const next = safeAdminNext(fullPath);
-  if (!next) return ADMIN_LOGIN_PATH;
+  if (!next) return loginPath;
   const onLogin =
-    next === ADMIN_LOGIN_PATH ||
-    (next.startsWith(ADMIN_LOGIN_PATH) &&
-      ["/", "?", "#"].includes(next.charAt(ADMIN_LOGIN_PATH.length)));
-  if (onLogin) return ADMIN_LOGIN_PATH;
-  return `${ADMIN_LOGIN_PATH}?next=${encodeURIComponent(next)}`;
+    next === loginPath ||
+    (next.startsWith(loginPath) &&
+      ["/", "?", "#"].includes(next.charAt(loginPath.length)));
+  if (onLogin) return loginPath;
+  return `${loginPath}?next=${encodeURIComponent(next)}`;
 }
 
 /** 读取错误对象上的 HTTP 状态码（不要求 `instanceof`，测试替身与包装错误都可用）。 */
@@ -107,6 +115,7 @@ export type AdminGuardDecision =
 export function resolveAdminGuard(input: AdminGuardInput): AdminGuardDecision {
   const { isPending, error, principal, pathname, search, route } = input;
   const currentPath = `${pathname}${search}`;
+  const forbiddenPath = `${baseForPath(pathname)}/403`;
 
   if (isPending) return { kind: "loading" };
 
@@ -118,7 +127,7 @@ export function resolveAdminGuard(input: AdminGuardInput): AdminGuardDecision {
     if (status === 403) {
       return {
         kind: "forbidden",
-        to: ADMIN_FORBIDDEN_PATH,
+        to: forbiddenPath,
         state: { from: currentPath },
       };
     }
@@ -132,7 +141,7 @@ export function resolveAdminGuard(input: AdminGuardInput): AdminGuardDecision {
   if (route?.permission && !can(principal, route.permission)) {
     return {
       kind: "forbidden",
-      to: ADMIN_FORBIDDEN_PATH,
+      to: forbiddenPath,
       state: { permission: route.permission, from: currentPath },
     };
   }

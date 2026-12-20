@@ -1,4 +1,4 @@
-import { ADMIN_V2_BASE, v2Path } from "../paths";
+import { adminBaseFromPathname, adminPath, currentAdminBase } from "../paths";
 import { ADMIN_ROUTES, type AdminRoute, type AdminRouteName } from "../routes";
 
 function stripQueryAndHash(pathname: string): string {
@@ -25,6 +25,7 @@ function matchesTemplate(template: string, relative: string): boolean {
 
 /**
  * 当前浏览器路径命中的 admin-v2 路由名（只认元数据里的 `path` / `detailPath`）。
+ * 同时支持 `/admin-v2/...` 与 T5.1 切换后的 `/admin/...` 两个前缀；
  * 没命中返回 null（调用方按未知路径处理，例如命令面板不列当前页动作）。
  */
 export function matchAdminRouteName(
@@ -32,13 +33,9 @@ export function matchAdminRouteName(
   routes: readonly AdminRoute[] = ADMIN_ROUTES,
 ): AdminRouteName | null {
   const clean = stripQueryAndHash(pathname).replace(/\/+$/, "");
-  const relative =
-    clean === ADMIN_V2_BASE
-      ? ""
-      : clean.startsWith(`${ADMIN_V2_BASE}/`)
-        ? clean.slice(ADMIN_V2_BASE.length + 1)
-        : null;
-  if (relative === null) return null;
+  const base = adminBaseFromPathname(clean);
+  if (!base) return null;
+  const relative = clean === base ? "" : clean.slice(base.length + 1);
   for (const route of routes) {
     if (matchesTemplate(route.path, relative)) return route.name;
     if (route.detailPath && matchesTemplate(route.detailPath, relative)) return route.name;
@@ -49,14 +46,16 @@ export function matchAdminRouteName(
 /**
  * 从当前 location 推算某条元数据路由的链接（面包屑沿 parent 链上溯时，
  * 祖先模板里的 `:param` 从当前路径前缀取值；取不到返回 null，调用方渲染成纯文本）。
+ * 链接沿用当前路径的 base（`/admin` 或 `/admin-v2`）。
  */
 export function adminRouteHrefForLocation(
   route: AdminRoute,
   pathname: string,
 ): string | null {
   const clean = stripQueryAndHash(pathname).replace(/\/+$/, "");
-  if (route.path === "") return ADMIN_V2_BASE;
-  const fullPrefix = `${ADMIN_V2_BASE}/${route.path}`;
+  const base = adminBaseFromPathname(clean) ?? currentAdminBase();
+  if (route.path === "") return base;
+  const fullPrefix = `${base}/${route.path}`;
   const expected = splitSegments(fullPrefix);
   const actual = splitSegments(clean);
   if (actual.length < expected.length) return null;
@@ -77,7 +76,7 @@ export function adminRouteHrefForLocation(
   }
   try {
     // 带 detailPath 的列表页（如 contests）在详情地址下仍应链到列表，不加末尾参数
-    return v2Path(route.name, params);
+    return adminPath(base, route.name, params);
   } catch {
     return null;
   }

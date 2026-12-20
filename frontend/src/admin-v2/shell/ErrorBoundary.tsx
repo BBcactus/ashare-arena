@@ -2,8 +2,8 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Link } from "react-router";
 import { RotateCcw, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { ADMIN_V2_BASE } from "../paths";
 import { StatePage } from "../ui/state-page";
+import { useAdminBase } from "./admin-base";
 import { sanitizeErrorSummary } from "./error-summary";
 
 /**
@@ -19,6 +19,7 @@ export interface RouteErrorPageProps {
 }
 
 export function RouteErrorPage({ error, onRetry }: RouteErrorPageProps) {
+  const adminBase = useAdminBase();
   const summary = sanitizeErrorSummary(error);
   const handleRetry =
     onRetry ??
@@ -37,7 +38,7 @@ export function RouteErrorPage({ error, onRetry }: RouteErrorPageProps) {
             重试
           </Button>
           <Button asChild variant="outline">
-            <Link to={ADMIN_V2_BASE}>回运行总览</Link>
+            <Link to={adminBase}>回运行总览</Link>
           </Button>
         </>
       }

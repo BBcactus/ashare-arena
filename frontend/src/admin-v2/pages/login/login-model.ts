@@ -1,10 +1,13 @@
 import { ADMIN_V2_BASE } from "../../paths";
 import { safeAdminNext } from "../../shell/guard-model";
 
-/** 从登录页 `location.search` 解析 `?next=`；不合法时回运行总览。 */
-export function resolveLoginTarget(search: string): string {
+/** 从登录页 `location.search` 解析 `?next=`；不合法时回 `fallbackBase`（当前挂载前缀的运行总览）。 */
+export function resolveLoginTarget(
+  search: string,
+  fallbackBase: string = ADMIN_V2_BASE,
+): string {
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
-  return safeAdminNext(params.get("next")) ?? ADMIN_V2_BASE;
+  return safeAdminNext(params.get("next")) ?? fallbackBase;
 }
 
 /** 登录页是否展示「密码已修改」提示（改密成功回登录页带 `?changed=1`）。 */

@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { adminErrorMessage } from "@/lib/admin-errors";
 import { adminMeQueryOptions } from "@/lib/admin-api";
+import { useAdminBase } from "../../shell/admin-base";
 import {
   DEFAULT_LOGIN_RETRY_AFTER_SECONDS,
   isRateLimitedLoginError,
@@ -35,6 +36,7 @@ export function LoginPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const adminBase = useAdminBase();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -66,7 +68,7 @@ export function LoginPage() {
     mutationFn: () => loginAdminV2(username, password),
     onSuccess: (result) => {
       queryClient.setQueryData(adminMeQueryOptions.queryKey, result);
-      navigate(resolveLoginTarget(location.search), { replace: true });
+      navigate(resolveLoginTarget(location.search, adminBase), { replace: true });
     },
     onError: (error) => {
       if (isRateLimitedLoginError(error)) {
