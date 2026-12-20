@@ -122,6 +122,7 @@ PUBLIC_OPERATIONS: set[tuple[str, str]] = {
     ("GET", "/api/v1/market/stock/{code}/profile"),
     ("GET", "/api/v1/market/zt-reasons"),
     ("GET", "/health"),
+    ("POST", "/api/v1/analysis/screen/backtest"),
     ("POST", "/api/v1/analysis/screen/explain"),
     ("POST", "/api/v1/analysis/screen/query"),
     ("POST", "/api/v1/auth/login"),

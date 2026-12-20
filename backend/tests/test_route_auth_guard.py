@@ -121,6 +121,7 @@ PUBLIC_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/api/v1/analysis/screen/live"): "公开盘中选股命中只读",
     ("POST", "/api/v1/analysis/screen/query"): "公开选股查询（只读行情横截面，无 LLM/无私有数据）",
     ("POST", "/api/v1/analysis/screen/explain"): "公开选股解释（只读行情横截面，无 LLM/无私有数据）",
+    ("POST", "/api/v1/analysis/screen/backtest"): "公开选股回测（只读历史行情与涨跌停池，不写表不交易，无私有数据）",
     ("GET", "/api/v1/contests"): "公开比赛列表只读",
     ("GET", "/api/v1/contests/{contest_id}"): "公开比赛详情只读",
     ("GET", "/api/v1/contests/{contest_id}/announcements"): "公开比赛公告下发状态只读",

@@ -381,6 +381,84 @@ P1 常见短语 → 条件（窗口口径见上）：
 窗口内个股没上榜 = 0；**全市场某日没有任何龙虎榜数据** = 该窗口字段 null 且 `items[].missing`
 追加 `lhb.not_collected`（缺口不当「没上榜」）。
 
+## 三之九、选股回测（screen backtest）
+
+只读历史选股统计回测：把一段选股条件 + 日期区间逐交易日回放，看命中数量、
+T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场情绪分层的胜率与平均/中位收益。
+**不写任何表、不下单、不触发交易**；和 `backtest_baseline` 的固定策略快照回放
+（[backtest-engine](backtest-engine.md)）不是同一条链路——这里不模拟资金/仓位/费用。
+完整口径、字段支持范围与已知限制见 [screen-backtest](screen-backtest.md)。
+
+| # | MCP 工具 | 参数 | 返回 |
+|---|---|---|---|
+| 109 | `screen_backtest` | **start_date**、**end_date**（YYYY-MM-DD）、where?、forward_days?（默认 `[3,5]`）、include?、order_by?、codes?、limit?（默认 20）、offset?、sample_limit?（默认 10） | fact.range{start_date,end_date,first_signal_date,last_signal_date,signal_days,universe_evaluated_rows,code_filter}、query{conditions,include,order_by,used_fields,query_fields}、forward{periods,signal_timing,entry,exit,price_basis,unexecutable,statistics}、sentiment{rule,source,buckets,day_counts,days_with_hits}、summary{signal_days_total,signal_days_with_hits,matched_total,missing_by_field,empty_reason,by_forward.<N>{samples,valid,pending,excluded,excluded_by_reason,win_rate,avg_return,median_return,price_basis{adj,raw},by_sentiment{冰点,退潮,震荡,修复,高潮,unknown}}}、days[]（trade_date,sentiment,sentiment_metrics,universe_count,matched_count,sample_codes,samples[],samples_truncated）、pagination{page,page_size,total,total_pages}、limits、fields_scope |
+
+参数边界（MCP 与 REST `POST /api/v1/analysis/screen/backtest` 同一份 body，未知键报错）：
+
+- **日期**：`start_date`、`end_date` 必填且 `start_date <= end_date`；自然日跨度 ≤366 天；
+  区间内落在 `kline_daily` 交易日历上的信号日 ≤120 个。信号日是交易日当天收盘后（15:30 口径）。
+- **条件**：`where` 复用 `screen_query` 的同一套 DSL（`and`/`or`/`not` + `{field,op,value}`/`expr`，
+  形状与算子见 §三之八；`sector_kind`/`sector_name`/`group_by`/`trade_date` 不属于回测请求）；
+  缺省 = 全市场无过滤。`include` / `order_by` 同 `screen_query`，只影响每日样本明细的字段与顺序，
+  不影响统计（统计覆盖全部命中，不只看返回的样本）。
+- **可回测字段 87 个**（名字同 `screen_fields`）：P0 物理列 45 个 + P1 物化指标 30 个 +
+  P1 截面排名 12 个。**不支持**：`lhb_*` 12 个、`sector_*` 6 个、`limit_up_seal_60d`，
+  以及 `amp_cap` 覆写（报 `screen.backtest.field_unsupported` / `screen.backtest.amp_cap_unsupported`）。
+- **可选股票池 `codes`**：最多 500 只，`sh600519`/`600519.SH`/`600519` 都归一化成 `600519`，去重排序；
+  传了 `codes` 则每一天的 universe 收窄到池内 active 证券，截面排名也**只在池内**计算
+  （要全市场口径的 `rank_*` 不要传 `codes`）；`codes=[]` 等同不传。
+- **前向周期 `forward_days`**：1..5 个不同的整数，每个 ∈ [2,20]（默认 `[3,5]`）；
+  N=1 是 T+1 买入当日卖出，违反 T+1 不可卖，直接报 `invalid_forward_days`。
+- **分页/截断**：`limit`（返回的信号日数）默认 20、∈ [1,120]；`offset` ≥ 0 且
+  `offset + limit ≤ 6000`；`sample_limit` 每日样本明细/`sample_codes` 上限默认 10、∈ [0,50]
+  （0=只要统计）。`days[]` 只切当前页且只输出 `sample_limit` 条样本，但 `summary` 与 `days[].matched_count`
+  **始终是全区间全量命中**算出来的。
+- **只读与保护**：整个请求只发 SELECT；全区间命中样本 >20000 报 `screen.backtest.too_many_samples`；
+  整次查询 180s 墙钟超时 → HTTP 503 `screen.backtest.timeout`（缩短区间/缩小 `codes`/少用 P1 指标）。
+
+前向收益口径（固定，二选一并保持两端一致）：
+
+- **无未来函数**：T 日的选股行只用 ≤T 的日线、估值/资金流/指标/涨跌停池按 T 日当日值构造，
+  与 `screen_query` 同口径；停牌/缺数据字段为 null 不命中，`summary.missing_by_field` 给各条件字段
+  为 null 的股票数；某信号日必需源表/物化指标没有数据时整次请求报 `screen.field_unavailable` /
+  `indicator.not_ready`（不跳过该日偷偷算）。
+- **收益区间**：入场 = T+1 的 `open`，出场 = 第 N 个交易日（`kline_daily` 日历上 T 之后第 N 个
+  交易日，周末/节假日顺延，不是自然日）的 `close`。中间停牌不跳过，只要求 T+1 与 T+N 当日有日线。
+- **价格基准**：入场 `adj_open` 与出场 `adj_close` 都非空且 >0 时两端都用复权（`basis=adj`）；
+  否则两端统一用不复权 `open` / `close`（`basis=raw`），绝不一端复权一端不复权；
+  `price_basis{adj,raw}` 给计数。复权列缺数据（如 2026-11-23 起库内 adj_* 全 NULL）时自动落到 raw。
+- **不可成交/缺数据不当 0**（`excluded_by_reason` 显式计数）：`entry_no_bar`（T+1 无日线，停牌/未上市）、
+  `entry_limit_up`（T+1 开盘价 ≥ 涨停价，买不进）、`exit_no_bar`（T+N 无日线）、
+  `exit_limit_down`（T+N 收盘价 ≤ 跌停价，卖不出）、`price_missing`（开/收盘或判涨跌停所需的前收盘缺失/非正）；
+  日历还没走到 T+N → `pending`（不计入 valid/excluded，更不当 0）。
+  恒等式：`samples = valid + pending + excluded`，`valid` 条才有收益。
+- **指标**：`win_rate` = 收益 > 0 的 valid 占比，`avg_return` / `median_return` 只对 valid 算；
+  `valid=0` 时三者都是 `null`（不是 0）。成交/费用/整手/仓位不模拟，不能当实盘可成交收益。
+
+市场情绪分层（`buckets = 冰点/退潮/震荡/修复/高潮/unknown`）：
+
+- **不用 `emotion_daily.sentiment`**（实测与涨停/炸板池计数不一致，还残留历史标签、无池日期也写标签）；
+  直接用 T 日全市场 `zt_pool` distinct `code` 数 `zt_count` 与 `zb_pool` distinct `code` 数 `zb_count`
+  （**整块全市场查，不受 `codes` 影响**）确定性分桶：
+  `zt_count < 40` → 冰点；`zt_count >= 90` → 高潮；其余（40≤zt<90）按
+  `zb_rate = zb_count / (zt_count + zb_count)`：`≥0.40` 退潮、`<0.30` 修复、其余震荡。
+- `dt_count`（跌停池 distinct code 数）只作透明指标不参与分桶；池数据没覆盖 T 日
+  （`zt_pool` 或 `zb_pool` 缺表，或 T 日不在表内 `min..max(trade_date)` 覆盖范围内）→ `unknown`
+  且 `sentiment_metrics` 全 null；覆盖范围内该日无行按 0 计（涨停/炸板池在覆盖范围内每个交易日都有数据）。
+- 情绪取信号日 T 当日桶；`sentiment.day_counts` 全区间各桶信号日数，`sentiment.days_with_hits`
+  各桶有命中的信号日数；`summary.by_forward.<N>.by_sentiment.<桶>` 与整体同结构。
+
+返回四段统一为 `{fact, gap: null, evidence, as_of}`；`as_of` = 最后一个用于结算的数据日（最后一个
+信号日顺延 max(forward_days) 个交易日，不足则日历末日）15:30，不是当前时刻。
+
+错误码（都是 HTTP 422 走 gap，超时为 HTTP 503）：`screen.backtest.unknown_key` /
+`date_range_invalid` / `range_too_wide` / `invalid_forward_days` / `invalid_codes` /
+`field_unsupported` / `amp_cap_unsupported` / `limit_out_of_range` / `offset_out_of_range` /
+`sample_limit_out_of_range` / `no_trading_days` / `too_many_samples` / `day_unavailable` /
+`timeout`；复用草稿 DSL 校验的 `screen.*`（`invalid_field` / `invalid_op` / `type_mismatch` /
+`condition.ambiguous` / `expr.invalid` / `where.too_large`）；字段源表当日无数据
+`screen.field_unavailable` / `indicator.not_ready`。
+
 ## 四、分析类（打分 + 记）
 
 | # | MCP 工具 | 参数 | 说明 |
@@ -549,7 +627,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**108 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**109 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -576,9 +654,9 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **17** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **4** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **108 个**。
-- 108 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 109。
+- 交易 **9** + 行情 **17** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **5** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **109 个**。
+- 109 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 110。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
