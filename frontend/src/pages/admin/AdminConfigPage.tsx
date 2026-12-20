@@ -1,14 +1,19 @@
 import { hasAdminPermission } from "@/lib/admin-permissions";
 import { CONFIG_GROUP_LABEL, CONFIG_VALUE_TYPE_LABEL, labelOf } from "@/lib/labels";
 import { TableTime } from "@/components/admin/table-presentation";
+import { LiveRefreshStatus, liveRefreshOptions } from "@/components/admin/live-refresh";
 import { SegmentedControl } from "@/components/ui/segmented-control";
+import { SearchInput } from "@/components/ui/search-input";
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState, TableSkeleton, UpdatingNotice } from "@/components/market/data-state";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Lock } from "lucide-react";
+import { Link, useSearchParams } from "react-router";
+import { Lock, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { adminErrorMessage } from "@/lib/admin-errors";
+import { filterConfigEntries } from "@/lib/admin-catalog";
+import { CONFIG_LABELS } from "@/lib/config-labels";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -46,6 +51,7 @@ import {
   rollbackAdminConfig,
   updateAdminConfig,
   type AdminConfigEntry,
+  type AdminConfigList,
   type AdminConfigVersion,
   type ConfigValueType,
 } from "@/lib/admin-api";
@@ -61,15 +67,6 @@ const VALUE_TYPES: ConfigValueType[] = [
   "json",
 ];
 
-const CONFIG_LABELS: Record<string, { name: string; description: string }> = {
-  "agent.allow_web": { name: "允许联网搜索", description: "按 agent 独立配置（scope=agent id，缺行=开）；日常在「我的 Agent → 设置 → 联网」改，这里只做兜底。" },
-  "agent.local_tools_allowed": { name: "允许本机工具", description: "控制执行端读写文件、执行命令和联网；不影响 MCP 工具。" },
-  "risk.default.max_daily_loss_pct": { name: "默认单日亏损上限", description: "触及亏损线后，当日仅可平仓。" },
-  "risk.default.max_gross_pct": { name: "默认总仓位上限", description: "持仓市值占账户净值的最高比例。" },
-  "risk.default.max_position_pct": { name: "默认单票仓位上限", description: "单只股票占账户净值的最高比例。" },
-  "risk.default.max_trades_per_day": { name: "默认每日交易笔数", description: "单个交易日允许的最大交易笔数。" },
-  "risk.kill_switch": { name: "紧急停止开关", description: "由风控与运维统一管理。" },
-};
 function displayConfigValue(entry: AdminConfigEntry) {
   if (typeof entry.value === "boolean") return entry.value ? "已开启" : "已关闭";
   if (entry.key.endsWith("_pct") && Number.isFinite(Number(entry.value))) return `${Number(entry.value) * 100}%`;
@@ -121,7 +118,18 @@ function formatValue(value: unknown): string {
 
 export function AdminConfigPage() {
   const queryClient = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const q = searchParams.get("q") ?? "";
+  const focus = searchParams.get("focus") ?? "";
   const [group, setGroup] = useState("");
+
+  const updateQuery = (next: string) => {
+    const params = new URLSearchParams(searchParams);
+    if (next) params.set("q", next);
+    else params.delete("q");
+    params.delete("focus");
+    setSearchParams(params, { replace: true });
+  };
 
   const [editing, setEditing] = useState<AdminConfigEntry | null>(null);
   const [draftValue, setDraftValue] = useState("");
@@ -143,6 +151,7 @@ export function AdminConfigPage() {
     queryKey: ["admin", "config", group],
     queryFn: () => listAdminConfig(group || undefined),
     placeholderData: (prev) => prev,
+    ...liveRefreshOptions(),
   });
 
   const history = useQuery({
@@ -176,9 +185,22 @@ export function AdminConfigPage() {
         reason: draftReason.trim() || undefined,
       });
     },
-    onSuccess: () => {
-      const name = editing ? CONFIG_LABELS[editing.key]?.name ?? editing.key : "配置";
+    onSuccess: (updated) => {
+      const name = CONFIG_LABELS[updated.key]?.name ?? updated.key;
       setEditing(null);
+      // 立即回显：先替换当前分组缓存里的这一行，再 invalidate 和服务端对账
+      queryClient.setQueryData<AdminConfigList>(["admin", "config", group], (prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((item) =>
+                item.key === updated.key && item.scope === updated.scope
+                  ? updated
+                  : item
+              ),
+            }
+          : prev
+      );
       toast.success(`已保存「${name}」，新值从下一次判断开始生效`);
       void invalidate();
     },
@@ -194,14 +216,27 @@ export function AdminConfigPage() {
         reason: rollbackReason.trim(),
       });
     },
-    onSuccess: () => {
-      const name = historyEntry
-        ? CONFIG_LABELS[historyEntry.key]?.name ?? historyEntry.key
-        : "配置";
+    onSuccess: (updated) => {
+      const name =
+        CONFIG_LABELS[updated.key]?.name ??
+        historyEntry?.key ??
+        updated.key;
       const version = rollbackTarget?.version;
       setRollbackTarget(null);
       setRollbackReason("");
       setHistoryEntry(null);
+      queryClient.setQueryData<AdminConfigList>(["admin", "config", group], (prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((item) =>
+                item.key === updated.key && item.scope === updated.scope
+                  ? updated
+                  : item
+              ),
+            }
+          : prev
+      );
       toast.success(`已把「${name}」回滚到版本 v${version}`);
       void invalidate();
     },
@@ -215,23 +250,70 @@ export function AdminConfigPage() {
     setDraftReason("");
   };
 
-  const items = config.data?.items ?? [];
+  const items = useMemo(
+    () =>
+      filterConfigEntries(
+        config.data?.items ?? [],
+        q,
+        CONFIG_LABELS,
+        CONFIG_GROUP_LABEL
+      ),
+    [config.data?.items, q]
+  );
   const groups = ["", ...(config.data?.groups ?? [])];
   const hardcoded = config.data?.hardcoded ?? [];
 
+  const focusRowRef = useRef<HTMLTableRowElement | null>(null);
+  useEffect(() => {
+    if (!focus) return;
+    focusRowRef.current?.scrollIntoView?.({ block: "center" });
+  }, [focus, items.length]);
+
   return (
     <div className="space-y-4">
-      <PageHeader title="配置中心" />
+      <PageHeader
+        title="配置中心"
+        description={
+          <p className="text-xs text-muted-foreground">
+            可调参数与限额：热更新、留痕可回滚。采集端点开关（如竞价过程帧）在{" "}
+            <Link
+              to="/admin/datasources"
+              className="font-medium text-foreground underline-offset-2 hover:underline"
+            >
+              数据接口
+            </Link>{" "}
+            页打开即时生效。
+          </p>
+        }
+      />
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <SegmentedControl value={group} onValueChange={setGroup} options={groups.map((value) => ({ value, label: value ? labelOf(CONFIG_GROUP_LABEL, value) : "全部" }))} />
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={config.isFetching}
-          onClick={() => void config.refetch()}
-        >
-          刷新
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <SegmentedControl value={group} onValueChange={setGroup} options={groups.map((value) => ({ value, label: value ? labelOf(CONFIG_GROUP_LABEL, value) : "全部" }))} />
+          <SearchInput
+            value={q}
+            onChange={(event) => updateQuery(event.target.value)}
+            onClear={() => updateQuery("")}
+            placeholder="搜索名称 / key / 说明"
+            aria-label="搜索配置项"
+            className="w-48 sm:w-60"
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <LiveRefreshStatus
+            updatedAt={config.dataUpdatedAt ?? 0}
+            isFetching={config.isFetching}
+            isError={Boolean(config.error)}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={config.isFetching}
+            onClick={() => void config.refetch()}
+          >
+            <RefreshCw />
+            刷新
+          </Button>
+        </div>
       </div>
 
       <Card>
@@ -264,7 +346,15 @@ export function AdminConfigPage() {
                   />
                 </div>
               ) : null}
-              <EmptyState message="没有符合条件的配置" />
+              <EmptyState
+                message={
+                  q.trim()
+                    ? `没有匹配「${q.trim()}」的配置项`
+                    : "没有符合条件的配置"
+                }
+                onClear={q ? () => updateQuery("") : undefined}
+                actionLabel="清除搜索"
+              />
             </>
           ) : (
             <>
@@ -276,7 +366,7 @@ export function AdminConfigPage() {
                   onRetry={() => void config.refetch()}
                 />
               </div>
-            ) : config.isFetching ? (
+            ) : config.isFetching && config.isPlaceholderData ? (
               <UpdatingNotice className="px-4 pt-2" />
             ) : null}
             <Table mobileLayout="cards" className="table-fixed min-w-[850px]">
@@ -291,10 +381,25 @@ export function AdminConfigPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {items.map((entry) => (
-                  <TableRow key={`${entry.key}@${entry.scope}`}>
+                {items.map((entry) => {
+                  const focused = focus
+                    ? entry.key === focus
+                    : q.trim() !== "" && items.length === 1;
+                  return (
+                  <TableRow
+                    key={`${entry.key}@${entry.scope}`}
+                    ref={focused ? focusRowRef : undefined}
+                    className={focused ? "bg-accent/60" : undefined}
+                  >
                     <TableCell className="align-top">
-                      <div className="font-medium text-sm">{CONFIG_LABELS[entry.key]?.name ?? entry.key}</div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-sm">{CONFIG_LABELS[entry.key]?.name ?? entry.key}</span>
+                        {focused ? (
+                          <Badge variant="secondary" className="text-[10px] font-normal">
+                            已定位
+                          </Badge>
+                        ) : null}
+                      </div>
                       <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground" title={entry.key}>{entry.key}</div>
                       <div className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground">
                         <span>{scopeLabel(entry.scope)}</span>
@@ -352,7 +457,8 @@ export function AdminConfigPage() {
                       </div>
                     </TableCell>
                   </TableRow>
-                ))}
+                  );
+                })}
               </TableBody>
             </Table>
             </>

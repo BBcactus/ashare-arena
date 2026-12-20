@@ -1,7 +1,7 @@
 import { ErrorState } from "@/components/market/data-state";
 import { useQueryClient } from "@tanstack/react-query";
-import { LogIn, LogOut, UserRound } from "lucide-react";
-import { useNavigate } from "react-router";
+import { LogIn, LogOut, ShieldCheck, UserRound } from "lucide-react";
+import { Link, useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -67,6 +67,13 @@ export function UserMenu({ collapsed = false }: { collapsed?: boolean }) {
             {myAgents.isError ? <ErrorState message={myAgents.error.message} onRetry={() => void myAgents.refetch()} inline /> : `${agents.length} 个 agent`}
           </div>
         </DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem asChild className="gap-2">
+          <Link to="/admin">
+            <ShieldCheck className="size-4" />
+            管理后台
+          </Link>
+        </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem
           onSelect={() => {

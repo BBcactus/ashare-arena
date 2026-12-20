@@ -1,9 +1,13 @@
 import { SourceRoutingCard } from "@/pages/admin/source-routing-card";
+import { DatasourceToggleDialog } from "@/components/admin/datasource-toggle-dialog";
+import { LiveRefreshStatus, liveRefreshOptions } from "@/components/admin/live-refresh";
 import { PageHeader } from "@/components/layout/page-header";
-import { ErrorState } from "@/components/market/data-state";
-import { useMemo, useState, type ReactNode } from "react";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useSearchParams } from "react-router";
 import { Pause, Pencil, Play, RefreshCw, Wifi, Zap } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,6 +22,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { SearchInput } from "@/components/ui/search-input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -35,9 +40,13 @@ import {
   runAdminDatasource,
   updateAdminDatasource,
   type AdminDatasourceItem,
+  type AdminDatasourceList,
   type DatasourceParam,
 } from "@/lib/admin-api";
+import { filterDatasourceItems } from "@/lib/admin-catalog";
+import { planDatasourceToggle } from "@/lib/datasource-toggle";
 import { formatBeijingTime } from "@/lib/time";
+import { cn } from "@/lib/utils";
 
 const SOURCE_TONE: Record<string, string> = {
   eastmoney: "东财",
@@ -180,11 +189,23 @@ function Field({ label, value }: { label: string; value: ReactNode }) {
 
 export function AdminDatasourcesPage() {
   const queryClient = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const q = searchParams.get("q") ?? "";
+  const focus = searchParams.get("focus") ?? "";
   const [source, setSource] = useState("");
 
+  const updateQuery = (next: string) => {
+    const params = new URLSearchParams(searchParams);
+    if (next) params.set("q", next);
+    else params.delete("q");
+    params.delete("focus");
+    setSearchParams(params, { replace: true });
+  };
+
   const [editing, setEditing] = useState<AdminDatasourceItem | null>(null);
-  // 详情只存 id，内容从最新列表里取，30s 轮询后弹窗里的健康数据跟着刷新
+  // 详情只存 id，内容从最新列表里取，自动轮询后弹窗里的健康数据跟着刷新
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [toggleTarget, setToggleTarget] = useState<AdminDatasourceItem | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [draftReason, setDraftReason] = useState("");
   const [confirming, setConfirming] = useState(false);
@@ -203,13 +224,13 @@ export function AdminDatasourcesPage() {
   const endpoints = useQuery({
     queryKey: ["admin", "datasources"],
     queryFn: listAdminDatasources,
-    // 健康列是「最近一次」，轮询保持新鲜；暂停/改参数后也靠它回显
-    refetchInterval: 30_000,
+    // 可见时轮询保持开关/健康列为最新；隐藏暂停，切回立即重取
+    ...liveRefreshOptions(),
   });
   const scheduler = useQuery({
     queryKey: ["admin", "datasources", "health"],
     queryFn: getAdminDatasourceHealth,
-    refetchInterval: 30_000,
+    ...liveRefreshOptions(),
   });
 
   const invalidate = () => {
@@ -249,12 +270,36 @@ export function AdminDatasourcesPage() {
   });
 
   const toggleEnabled = useMutation({
-    mutationFn: (item: AdminDatasourceItem) =>
-      updateAdminDatasource(item.id, {
-        params: { enabled: !item.effective.enabled },
-        old: { enabled: item.stored.enabled ?? null },
-      }),
-    onSuccess: invalidate,
+    mutationFn: (item: AdminDatasourceItem) => {
+      const { request } = planDatasourceToggle(item);
+      return updateAdminDatasource(item.id, request);
+    },
+    onSuccess: (updated, item) => {
+      const plan = planDatasourceToggle(item);
+      setToggleTarget(null);
+      // 立即回显：先用返回值替换该行，再 invalidate 与健康/调度器对账
+      queryClient.setQueryData<AdminDatasourceList>(["admin", "datasources"], (prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((row) =>
+                row.id === updated.id
+                  ? {
+                      ...row,
+                      stored: updated.stored,
+                      effective: updated.effective,
+                      defaults: updated.defaults,
+                      health: updated.health,
+                      note: updated.note,
+                    }
+                  : row
+              ),
+            }
+          : prev
+      );
+      toast.success(plan.successToast);
+      invalidate();
+    },
   });
 
   const probe = useMutation({
@@ -307,11 +352,22 @@ export function AdminDatasourcesPage() {
   });
 
   const items = endpoints.data?.items ?? [];
-  const visible = source ? items.filter((item) => item.source === source) : items;
+  const visible = useMemo(() => {
+    const bySource = source
+      ? items.filter((item) => item.source === source)
+      : items;
+    return filterDatasourceItems(bySource, q);
+  }, [items, source, q]);
   const detail = items.find((item) => item.id === detailId) ?? null;
   const sources = endpoints.data?.sources ?? [];
   const running = scheduler.data?.scheduler?.running ?? [];
   const baseline = endpoints.data?.health_baseline ?? "";
+
+  const focusRowRef = useRef<HTMLTableRowElement | null>(null);
+  useEffect(() => {
+    if (!focus) return;
+    focusRowRef.current?.scrollIntoView?.({ block: "center" });
+  }, [focus, visible.length]);
 
   const changes = useMemo(() => {
     if (!editing || !draft) return [];
@@ -385,7 +441,21 @@ export function AdminDatasourcesPage() {
 
   return (
     <div className="space-y-4">
-      <PageHeader title="数据接口" />
+      <PageHeader
+        title="数据接口"
+        description={
+          <p className="text-xs text-muted-foreground">
+            采集端点开关、频率与健康；默认关闭的端点（如竞价过程帧 auction_process，仅 09:15–09:25 运行）在此打开即时生效、无需重启。改动留痕可在{" "}
+            <Link
+              to="/admin/config"
+              className="font-medium text-foreground underline-offset-2 hover:underline"
+            >
+              配置中心
+            </Link>{" "}
+            回滚。
+          </p>
+        }
+      />
       <SourceRoutingCard canWrite={canWrite} />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
@@ -413,12 +483,28 @@ export function AdminDatasourcesPage() {
             </Button>
           ))}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <SearchInput
+            value={q}
+            onChange={(event) => updateQuery(event.target.value)}
+            onClear={() => updateQuery("")}
+            placeholder="搜索端点 id / 名称（如 auction_process）"
+            aria-label="搜索数据接口"
+            className="w-52 sm:w-64"
+          />
           {running.length > 0 ? (
             <Badge variant="outline" className="font-normal">
               运行中 {running.join(" · ")}
             </Badge>
           ) : null}
+          <LiveRefreshStatus
+            updatedAt={Math.max(
+              endpoints.dataUpdatedAt ?? 0,
+              scheduler.dataUpdatedAt ?? 0
+            )}
+            isFetching={endpoints.isFetching || scheduler.isFetching}
+            isError={Boolean(endpoints.error || scheduler.error)}
+          />
           <Button
             size="sm"
             variant="outline"
@@ -428,7 +514,7 @@ export function AdminDatasourcesPage() {
               void scheduler.refetch();
             }}
           >
-            <RefreshCw className="mr-1 h-3.5 w-3.5" />
+            <RefreshCw />
             刷新
           </Button>
         </div>
@@ -450,7 +536,25 @@ export function AdminDatasourcesPage() {
             <div className="p-4">
               <Skeleton className="h-56 w-full" />
             </div>
-          ) : endpoints.isError ? (<ErrorState message={endpoints.error.message} onRetry={() => void endpoints.refetch()} />) : (
+          ) : endpoints.isError ? (<ErrorState message={endpoints.error.message} onRetry={() => void endpoints.refetch()} />) : visible.length === 0 ? (
+            <EmptyState
+              message={
+                q.trim()
+                  ? `没有匹配「${q.trim()}」的采集端点`
+                  : source
+                    ? "该数据源下没有采集端点"
+                    : "暂无采集端点"
+              }
+              onClear={
+                q
+                  ? () => updateQuery("")
+                  : source
+                    ? () => setSource("")
+                    : undefined
+              }
+              actionLabel={q ? "清除搜索" : "查看全部数据源"}
+            />
+          ) : (
             <Table>
               <TableHeader>
                 <TableRow>
@@ -469,13 +573,20 @@ export function AdminDatasourcesPage() {
               <TableBody>
                 {visible.map((item) => {
                   const enabled = Boolean(item.effective.enabled);
+                  const defaultEnabled = Boolean(item.defaults.enabled);
+                  const focused =
+                    focus === item.id ||
+                    (!focus && q.trim() !== "" && visible.length === 1);
                   const health = item.health;
                   return (
                     <TableRow
                       key={item.id}
-                      className={`group cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring ${
-                        enabled ? "" : "opacity-60"
-                      }`}
+                      ref={focused ? focusRowRef : undefined}
+                      className={cn(
+                        "group cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
+                        enabled || focused ? "" : "opacity-60",
+                        focused && "bg-accent/60 ring-2 ring-inset ring-primary"
+                      )}
                       tabIndex={0}
                       onClick={() => setDetailId(item.id)}
                       onKeyDown={(event) => {
@@ -491,7 +602,7 @@ export function AdminDatasourcesPage() {
                         >
                           {item.description}
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1.5">
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
                           <span
                             className="max-w-[160px] truncate font-mono text-[11px] text-muted-foreground"
                             title={item.id}
@@ -504,14 +615,28 @@ export function AdminDatasourcesPage() {
                           >
                             {item.source_label}
                           </Badge>
-                          {enabled ? null : (
+                          <Badge
+                            variant={enabled ? "secondary" : "outline"}
+                            className="text-[10px] font-normal"
+                          >
+                            {enabled ? "已启用" : "已暂停"}
+                          </Badge>
+                          <span
+                            className="text-[10px] text-muted-foreground"
+                            title={`默认值：${
+                              defaultEnabled ? "开启" : "关闭"
+                            }（未覆盖时生效）`}
+                          >
+                            {defaultEnabled ? "默认开" : "默认关"}
+                          </span>
+                          {focused ? (
                             <Badge
                               variant="secondary"
                               className="text-[10px] font-normal"
                             >
-                              已暂停
+                              已定位
                             </Badge>
-                          )}
+                          ) : null}
                         </div>
                       </TableCell>
                       <TableCell className="align-top text-sm text-muted-foreground">
@@ -521,6 +646,14 @@ export function AdminDatasourcesPage() {
                         >
                           {item.kind}
                         </div>
+                        {item.note ? (
+                          <p
+                            className="mt-0.5 line-clamp-2 max-w-[220px] text-[11px]"
+                            title={item.note}
+                          >
+                            {item.note}
+                          </p>
+                        ) : null}
                       </TableCell>
                       <TableCell className="align-top text-xs text-muted-foreground">
                         <div className="whitespace-nowrap tabular-nums">
@@ -625,7 +758,10 @@ export function AdminDatasourcesPage() {
                                 disabled={toggleEnabled.isPending}
                                 title={enabled ? "暂停端点" : "恢复端点"}
                                 aria-label={enabled ? "暂停" : "恢复"}
-                                onClick={() => toggleEnabled.mutate(item)}
+                                onClick={() => {
+                                  toggleEnabled.reset();
+                                  setToggleTarget(item);
+                                }}
                               >
                                 {enabled ? (
                                   <Pause className="h-4 w-4" />
@@ -656,11 +792,16 @@ export function AdminDatasourcesPage() {
         </div></CardContent>
       </Card>
 
-      {toggleEnabled.isError ? (
-        <p className="text-xs text-destructive">
-          {(toggleEnabled.error as Error).message}
-        </p>
-      ) : null}
+      <DatasourceToggleDialog
+        target={toggleTarget}
+        pending={toggleEnabled.isPending}
+        error={toggleEnabled.isError ? toggleEnabled.error : null}
+        onCancel={() => {
+          setToggleTarget(null);
+          toggleEnabled.reset();
+        }}
+        onConfirm={(item) => toggleEnabled.mutate(item)}
+      />
 
       <Dialog
         open={detail !== null}

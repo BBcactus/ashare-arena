@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：后台配置统一入口与检索 + 数据接口页竞价开关可见/二次确认 + 配置页/数据接口页实时刷新（item 578，仅前端）（2026-12-21）
+
+- **问题（owner 反馈）**：找不到竞价过程采集开关；配置项散落、后台无统一搜索；数据接口页/配置页数据靠 30s 轮询或手动刷新，变更后回显慢；开关点击即发 PUT 无确认、失败仅底部一行小字；C 端没有后台入口。未改任何后端接口、权限点与线上配置。
+- **统一入口与搜索**：新增 `frontend/src/lib/admin-catalog.ts`（纯函数：分词 AND 匹配、标题命中优先、配置项/数据接口/页面三类目录、`superAdminOnly` 与 `config:param:read`/`datasource:endpoint:read` 权限过滤）与 `components/admin/admin-catalog-search.tsx`（AdminLayout 顶栏 Dialog + cmdk，`shouldFilter=false`；配置项跳 `/admin/config?q=<key>&focus=<key>`，端点跳 `/admin/datasources?focus=<id>`，页面直接跳转；无权限分组不请求也不显示）。`lib/config-labels.ts` 从配置页抽出中文名/说明供列表与搜索共用（`risk.kill_switch` 说明补「熔断」便于搜到）。`lib/admin-permissions.ts` 抽出 `isSuperAdmin`，`AdminLayout` 复用。`admin-nav.ts` 平台组把配置中心/数据接口提到最前并补 `keywords`/描述（写明采集开关含竞价过程帧 `auction_process`）。Dashboard 新增「配置与采集入口」卡（配置中心、数据接口、竞价过程帧直达）；`UserMenu` 增加「管理后台」入口（不额外调 `/admin/me`，权限仍由 RequireAdmin 判定）。
+- **配置中心页**：支持 `?q=` 搜索（名称/key/说明/分组，无结果 `EmptyState` 可清除）与 `?focus=` 行高亮 + 滚动居中 +「已定位」；保存/回滚成功先用返回条目 `setQueryData` 替换当前分组缓存（即时回显）再 `invalidateQueries(["admin","config"])`；toast 取名改用返回条目 key；挂 `liveRefreshOptions()`（可见时 10s 轮询、隐藏暂停、切回 focus 重取）并在工具栏显示 `LiveRefreshStatus`「上次更新 HH:mm:ss / 更新中… / 刷新失败」。
+- **数据接口页**：端点行第二行明确显示 `已启用/已暂停` + `默认开/默认关`（来自 `defaults.enabled`，不再只靠整行 opacity），功能模块列显示 `note`（竞价过程帧注明 09:15–09:25、默认关、打开即时生效无需重启）；支持 `?q=` 搜索与 `?focus=` 高亮定位、空态、`LiveRefreshStatus` 与 10s 实时刷新。开关改为二次确认弹窗 `components/admin/datasource-toggle-dialog.tsx` + 纯函数 `lib/datasource-toggle.ts`（展示当前→目标态、默认值是否被覆盖、生效说明与备注；失败内联 `ErrorState` 主按钮变「重试」可取消；提交中禁用；成功 `setQueryData` 回显该行 + 一次 toast + invalidate）。
+- **测试与门禁**：新增 `frontend/src/lib/admin-catalog.test.ts`、`datasource-toggle.test.ts`（纯函数）、`admin-config-live.test.ts`（registerHooks mock react-query/admin-api，SSR 验证 URL 搜索/定位高亮/空态/刷新失败标识/10s 轮询与隐藏暂停回调/保存与开关成功 `setQueryData` + toast + invalidate/确认弹窗默认值与错误重试）。原始结果：`cd frontend && npm test` → **771 tests, 771 pass, 0 fail**；`npm run typecheck` 通过；`npm run lint`（时间出口 0 违规；UI 标准新增 0，存量 10）；`npm run build` 构建成功；`npm run lint:card-spacing` 仍列 12 条存量违规（均在未改动文件，本次新增/修改文件 0 条）。无 Playwright/浏览器自动化依赖未做真浏览器截图，验证以 SSR 渲染测试 + 生产构建为准。
+- **文档与剩余风险**：更新 `docs/admin-console.md` §二 页面结构与统一搜索、§3.3、§3.5、§3.10、§六。未改后端与真实运行配置；开关即时生效依赖 `collection.auction_process.enabled` 覆盖注册表默认（原有逻辑）。搜索缓存 `staleTime=30s`，极端情况下刚改的配置项在全局搜索里最多滞后 30s（页面内列表为 10s 实时刷新）。
 
 ### ✅ 已落地：管理后台全量重构调研、设计与分阶段任务规划（item 585，仅文档）（2026-12-21）
 
