@@ -218,7 +218,7 @@ const ROUTE_DEFINITIONS = [
     icon: Radio,
     permission: "event:stream:read",
     badge: "dlq",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "notifications",

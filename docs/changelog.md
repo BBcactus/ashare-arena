@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 事件管理（T1.3，item 594）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S1 第三片，基于已合并的 S0（T0.1–T0.6，`ec1cceac`）。在 `frontend/src/admin-v2/` 落地 `/admin-v2/events?tab=events|dlq|subscriptions` 事件管理页（PR #423）；不改旧 `/admin` 与后端，不改事件回放/预算/合并语义，不新增事件类型，不开放订阅写操作，不新增依赖/CSS。
+- **新增/修改（仅 `frontend/src/admin-v2/**` + 共享文件最小追加）**：
+  - `pages/events/EventsPage.tsx`：`PageHeader` + `PageTabs`（事件/死信/订阅，`?tab=` 进 URL，未知 tab 回落事件）；「手动发事件」`FormSheet`（`EVENT_TYPES` datalist、P0/P1 级别 `aria-pressed` 切换、`subject_type`/`subject_id` 对 agent/principal/user/account 走 `isIdentityId` UUID 校验、payload 必须为 JSON 对象、dedupe_key 可留空）→ 预览 `ConfirmDialog`（展示发布 JSON 预览）→ `publishAdminEvent`，成功后失效 `events.publish`（events/audit/overview）并重置表单；`FormSheet` dirty 关闭走放弃修改确认。
+  - `pages/events/EventsTab.tsx`：筛选状态进 URL（`type`/`severity`/`agent`/`trace_id`/`dedupe_key`/`from`/`to`/`page`）；搜索框绑定 `trace_id`（后端无 keyword/q），类型与级别为 2 个可见 `MultiSelectFacet`，`更多筛选` Popover 收纳 dedupe_key、Agent UUID（非法时 `identityFilterState` → 查询 `enabled=false` 保留旧数据、`aria-invalid` + `aria-describedby` + `role="alert"` 提示）与 datetime-local 起止时间；`event.invalid_filter`（HTTP 400）渲染 `InvalidFilterState` 并停止旧表格；行/按钮打开 `EventDetailSheet`，详情内重放走 `ConfirmDialog`（`events.replay`）。
+  - `pages/events/EventDetailSheet.tsx`：`DetailSheet` 三段「摘要 / 投递明细 / 原始 JSON」；投递明细展示汇总与每个 agent 的命中、闸门原因、唤醒/账本投递、运行结果、回执与产出；空态可跳「看谁订阅了这个类型」；`isInvalidEventFilterError` 兼容 `status===400` 与 `code/detail.code==="event.invalid_filter"`；导出 `displayEventType`/`SeverityBadge`/`DeliveryBadges`/`formatDurationMs`。
+  - `pages/events/DlqTab.tsx`：死信 `DataTable`（分页进 URL），重投 `ConfirmDialog`，丢弃 `ConfirmDialog requireReason`（原因必填并传后端审计）；重投/丢弃分别失效 `events.requeueDeadLetter`/`events.discardDeadLetter`。
+  - `pages/events/SubscriptionsTab.tsx`：只读订阅列表（`event_type`/`has_budget`/`include_orphans` 进 URL，`Command` 搜索事件类型跨 agent 反查，孤儿订阅数量提示），详情 `DetailSheet` 展示覆盖事件类型、预算/条件与最近唤醒（`DataTable`）；无任何订阅写操作。
+  - 共享文件最小追加：`page-registry.ts` 加 `events` loader；`routes.tsx` events 行 `implemented: true`；`api/query-keys.ts` 的 `EventsListFilter` 加 `agent?`、`qk.subscriptions.detail(agentId)`。未改 `ui/*` 共享组件（无「共享组件变更」）、未改 `package.json`/lock。
+  - `__tests__/events.test.ts`（17 例）：`buildEventsRequest`（非法 UUID 不发请求且不进 key、合法 UUID 进请求、datetime-local→ISO）、`isInvalidEventFilterError`、`parsePayloadError` 全分支，以及 SSR 覆盖三 tab/URL、搜索 trace_id、更多筛选字段、非法 UUID 保留旧行与 aria、`event.invalid_filter` → `InvalidFilterState`、加载/空/错态、DLQ 丢弃 requireReason 禁用、订阅反查/详情/空态、事件详情三段与投递行、发布表单默认值与校验。
+- **取舍**：后端 `listAdminEvents` 只支持 `trace_id` 精确筛选（未知 query 422），因此首屏搜索框直接绑定 `trace_id`，`type`/`severity` 作为两个可见 `MultiSelectFacet`；`event.invalid_filter` 为后端 HTTP 400 且 `AdminApiError` 仅含 `status/message`，故按 400 与 `code` 双判定；其余能力与旧 `AdminEventsPage` parity #16 对齐（plan §3 已注差异）。
+- **验证（本机原始结果）**：`cd frontend && npm test` → **977 tests / 977 pass / 0 fail**；`npm run typecheck` → rc=0；`npm run lint` → rc=0（时间出口 0 违规；UI 标准 75 图标按钮 / 24 Plus / 10 处命中=存量 10、新增 0）；`npm run build` → `✓ built in 15.27s`（`EventsPage-*.js` 30.89 kB / gzip 10.14 kB，其余复用共享 chunk）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。另用真实后端 + 本机 Vite + ego-browser 在 1440/1280/1024/375 四视口实测并截图（events/dlq/subscriptions/详情/重放确认/非法筛选/非法 UUID/发布表单与预览），四视口均无横向溢出（375 自动降级卡片）；临时验证 `admin_session` 已删除。
+- **未验证/限制**：不覆盖真实点击后的乐观 UI（浏览器实测未实际提交重放/丢弃/发布写操作，避免污染数据；对应 mutation 失效与 toast 仅由代码/单测覆盖）；旧筛选条 `trace_id` 位置从「更多筛选」调整到搜索框，属 plan §3 已记录差异。
 ### ✅ 已落地：管理后台 v2 运行总览页（T1.1，item 592）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S1 业务页，依赖 S0（T0.1–T0.6）。在 `frontend/src/admin-v2/` 落地 `/admin-v2` 运行总览（PR #422），聚合现有只读接口、不做 Dashboard 后端改动、不新增接口、不引入事件流；旧 `/admin` 默认入口与旧路由/旧页保持不动。
