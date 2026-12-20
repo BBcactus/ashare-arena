@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 Agent 任务页（T2.11，item 608）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S2 运营与 Agent 页。在 `frontend/src/admin-v2/` 下落地 `/admin-v2/agent-tasks`，对齐旧 `AdminAgentTasksPage.tsx`(227) 的 parity #20；不改旧 `/admin`（保持默认可用）、不改后端派活模型与查询口径；已核实后端 `backend/app/agent/api/admin_agent_routes.py:1890-1923` 只有 `GET /agent-tasks` 列表路由、**无任务详情接口**，因此不新增详情页。
+- **新增/改动（均在 `frontend/src/admin-v2/`）**：
+  - `pages/agent-tasks/agent-tasks-model.ts`：纯函数（`AGENT_TASK_PAGE_SIZE=20`、`AGENT_TASK_STATUS_OPTIONS`（全部/待回应/已接受/已拒绝/已完成/失败，文案取 `AGENT_TASK_STATUS_LABEL`）、`parseAgentTaskStatusFilter`（非法值回落 all）、`agentTaskStatusTone`（pending/accepted→info、declined/failed→danger、done→success、其余 neutral）、`agentDisplayName`（空名回落 `#id`）、`agentTaskSubtaskNote`、`agentTaskReceipt`（declined 且有 `decline_reason` 优先，否则 `result`，否则 `—`）、空态文案、刷新失败文案）。
+  - `pages/agent-tasks/AgentTasksPage.tsx`：`useUrlListState({ filterKeys: ["status"] })`，搜索 `q` / 状态 `status` / 分页 `page` 全进 URL（默认值不进 URL、变更筛选或搜索重置 page=1）；`useQuery`（不轮询，`refetchOnWindowFocus: true` + 手动刷新）读 `listAdminAgentTasks({ status, q, page, page_size: 20 })`；`PageHeader` 标题「Agent 任务」+ description「agent 之间的派活与回执，按创建时间倒序。」+ `LastUpdated`；`FilterBar` 搜索（`aria-label="搜索任务"`，placeholder「搜索标题或简报」）+ `SegmentedControl` 状态分段 + 重置/刷新；Card「派活」+ 总数；五列 `DataTable`（任务/派活/回执/状态/更新，`mobileLayout="cards"` 375 卡片降级，空态按「筛选/搜索中」与「尚无派活」两分支，首载骨架/首载错误 `ErrorState` + 请求 ID + 重试，刷新失败保留旧行 + `ErrorState`（非最新）+ `UpdatingNotice` + `StatusBadge tone="warning"`）；任务列 `max-w-[12rem] xl:max-w-[20rem]`、回执列 `max-w-[16rem]`（与旧页同口径限宽，避免长标题/回执把五列撑成横向滚动）；只读列表，无行点击、无详情抽屉、无操作列。
+  - `api/query-keys.ts`：只追加 `AgentTasksListFilter` 与 `qk.agentTasks`（`all` / `list`，根 `"admin-v2"`）；`api/invalidate.ts` 未改（只读页无 mutation）。
+  - `page-registry.ts` 只加 `agent-tasks` 一行；`routes.tsx` 只把 `agent-tasks` 的 `implemented` 改为 `true`（label/权限沿用 T0.1：`agent:agent:read`，后端无 `agent:task:*`）。
+  - `__tests__/agent-tasks.test.ts`（16 例，SSR + 纯函数）：model 全部分支；URL 状态纯函数（`q`/`status`/`page` 序列化、默认值省略、重置）；路由注册与 `loadAdminPage`；SSR 标题「Agent 任务」且不出现「任务板」、五列与状态徽标 tone、日期北京时间、`#id`/空名回落、回执优先级、无操作列且无 `tabindex=0`；`?status=pending&q=  简报  &page=2` 进入 query key 与界面（第 2/3 页、共 45 条）；非法 status/空白 q 回落；空态两分支；首载骨架/首载错误（不泄露原始 `boom`，请求 ID 可见）；刷新失败保留旧行并提示非最新；375 卡片降级与可访问性。
+- **共享组件变更**：无（`ui/*`、`api/invalidate.ts` 均未改）。
+- **验证（本机原始结果）**：`cd frontend && node --test src/admin-v2/__tests__/agent-tasks.test.ts` → 16 tests / 16 pass / 0 fail；`npm test` → **1033 tests / 1033 pass / 0 fail**（`duration_ms 14891.85`）；`npm run typecheck`（`tsc -b`）rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 80 图标按钮 / 24 Plus / 10 处命中=存量 10、新增 0）；`npm run build` 成功（`AgentTasksPage-DPsm9_3Y.js 4.47 kB`，`✓ built in 17.06s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
+- **四视口真浏览器核对（ego-browser + 本机 Vite 5277，真实 admin 登录态 + 库内 4 条 agent_task）**：1440×900 / 1280×800 / 1024×768 桌面表均 `data-state=ready`、4 行、五列表头全部在视口内（1024 表宽 702 === 容器宽 702，无横向滚动）、文档 `scrollWidth === clientWidth`；375×800 桌面表 `display=none`、卡片 4 张（任务/派活/回执/状态/更新字段齐全、无溢出），截图见验证目录 `shots/`。交互核对：点「失败」→ `?status=failed`、3 行、显示「重置」；重置 → URL 干净、4 行；搜索「连通性」→ `?q=...`、1 行；再点「已完成」→ `?q=...&status=done`、1 行；`?page=2` 空态且后续切换状态时 page 重置；无横向溢出。验收中发现并修复：初版未给任务/回执列限宽，长文本在 1440/1024 把五列撑出横向滚动（只剩任务列可见），已按旧页口径加限宽并复测通过。
+- **未验证/限制**：库内真实数据仅 4 条（≤每页 20），真浏览器未实际点过第 2 页分页按钮，分页进 URL 由 SSR 测试（`page=2` 请求参数与第 2/3 页文案）与手改 URL 的 `?page=2` 空态覆盖；本机 CI 欠费不可用，门禁均为本机结果；共享真库仅插入临时 `admin_session` 用于验证，结束后已删除。
+
 ### ✅ 已落地：管理后台 v2 用户管理页（T2.5，item 602）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S2 用户管理页，依赖 S0 已合入的设计系统与壳（#413–#418）。在 `frontend/src/admin-v2/` 落地 `/admin-v2/users`，对齐旧 `AdminUsersPage.tsx`(501) 的 parity #6；不改用户创建/删除边界与后端 blocker、不新增用户改名、不改旧 `/admin`（默认仍走旧页）、不新增依赖/CSS。

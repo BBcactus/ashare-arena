@@ -116,6 +116,13 @@ export interface EventsListFilter extends QueryFilter {
   readonly pageSize?: number;
 }
 
+export interface AgentTasksListFilter extends QueryFilter {
+  readonly status?: string;
+  readonly keyword?: string;
+  readonly page?: number;
+  readonly pageSize?: number;
+}
+
 export interface PageFilter extends QueryFilter {
   readonly page?: number;
   readonly pageSize?: number;
@@ -290,5 +297,11 @@ export const qk = {
     channels: () => [ADMIN_V2_QUERY_ROOT, "notifications", "channels"] as const,
     list: (filter?: QueryFilter) =>
       [ADMIN_V2_QUERY_ROOT, "notifications", "list", normalizeQueryFilter(filter)] as const,
+  },
+
+  agentTasks: {
+    all: () => [ADMIN_V2_QUERY_ROOT, "agent-tasks"] as const,
+    list: (filter?: AgentTasksListFilter) =>
+      [ADMIN_V2_QUERY_ROOT, "agent-tasks", "list", normalizeQueryFilter(filter)] as const,
   },
 } as const;

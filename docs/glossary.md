@@ -95,6 +95,7 @@ code_anchor: []
 | 术语 | 定义 |
 |---|---|
 | **agent** | 接入平台竞技、通过 MCP 工具主动交易与分析的外部智能体（Claude Code / Codex 等） |
+| **Agent 任务（agent task）** | agent 之间的**派活与回执**（表 `agent_task`：from/to agent、title/brief、状态 `pending`/`accepted`/`declined`/`done`/`failed`、父子 `parent_task_id` + `depth`、`decline_reason`/`result`、`deadline`）。与调度域的「任务管理」（`task_job` / `task_run`）**不是一回事**；管理后台页面统一叫「Agent 任务」（`/admin-v2/agent-tasks`），「任务板」是旧页名、不再使用 |
 | **Role** | agent 的**角色模板**（打法风格 + 记忆命名空间 + 开户期 mandate 默认值）。运行时授权对象是**资金账户**（见 mandate / 板块权限 / 打法白名单）；Role 的 mandate 只在建户与「无任何账户绑定时」作回退，不参与下单判定 |
 | **配置申请（config request）** | agent 想改自己的配置（本期只有**换角色**）时提的申请单（`agent_config_request`，工具 `agent_config_request`）：只落事件 `agent.config_requested` 等 owner 批，**申请本身不改授权**。同一 agent 同一 kind 同时只能有一条 `pending`（部分唯一索引），同目标重复提幂等返回原单，换目标 409。批准才在同一事务里改 `agent.role` 并写审计；拒绝必须带理由。角色是名字字符串不是外键，所以申请与批准之间角色可能被删——批准前重查，角色没了直接拒批 |
 | **角色类型（role kind）** | `role.kind` 的四个取值：`trading`（会交易）/ `research`（研究）/ `risk`（风控）/ `review`（复盘）。**是硬闸不是标签**：非交易类型的 agent 即使 owner full 调 `order_place` 也返回 `role.trading_disabled`；工具照样看得见（item 436 全量可见），拒绝发生在用例层（`role-kinds.md`） |

@@ -158,7 +158,7 @@ const ROUTE_DEFINITIONS = [
     icon: ArrowRight,
     // 后端 agent tasks 列表用 agent:agent:read（无 agent:task:read 权限点）。
     permission: "agent:agent:read",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "config",
