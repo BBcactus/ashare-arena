@@ -11,6 +11,28 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 配置中心（T1.4，item 595）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S1 高价值运维页之一，依赖已合并的 S0 六片（#413–#418）。按 `docs/plan/admin-console-redesign-plan.md` T1.4 / parity #11 重写配置中心页；不改配置键名/分组枚举、不做 JSON Schema 编辑器；旧 `/admin` 与默认入口保持可用。
+- **共享文件变更（向后兼容）**：
+  - `frontend/src/admin-v2/ui/form-sheet.tsx`：`FormSheetProps` 追加可选 `errorAction?: React.ReactNode`（仅 `error` 时渲染在错误文案后）与 `submitDisabled?: boolean`；不传时行为不变，原有 `ui-data-forms.test.ts` 断言保持绿。
+  - `frontend/src/admin-v2/page-registry.ts` 追加 `config: () => import("./pages/config/ConfigPage")`；`routes.tsx` 仅把 `config` 行 `implemented` 改为 `true`。
+- **新增（`frontend/src/admin-v2/pages/config/*`）**：
+  - `config-model.ts`：`displayConfigValue`（布尔/`_pct`/`max_trades_per_day`/JSON）、`configScopeLabel`、`configUpdatedByLabel`、`configActorLabel`、`parseConfigJson`、`configTypeMatches`、`validateConfigEditValue`（与后端 `validate_value` 同口径，`null` 非法）、刷新/保存/回滚错误与 toast 文案。
+  - `config-edit-form.ts`：`ConfigEditFormState` 纯 reducer——`conflict`（409）只设 `error`+`conflict=true` 保留草稿与 `oldValue`；`failed` 保留草稿；仅 `reload-latest` 用服务端最新 entry 覆盖表单并换新乐观锁基准；`configEditFormIsDirty`。
+  - `ConfigPage.tsx`：`useUrlListState`（`?q=&group=`）；`useQuery(qk.config.list(group||undefined))` 不轮询、无跨组 placeholder；`PageHeader`（`LastUpdated` 手动刷新）+ `FilterBar`（搜索 + 分组 `SegmentedControl`）+ `DataTable`（参数/当前值/类型/说明/最近更新 + 右侧固定操作列；移动端 `cards`）；`editable=false` 行内 Lock + 可见 `readonly_reason`（fallback「只读」），编辑按钮 `disabled` 且 `aria-describedby` 关联原因；刷新失败旧数据保留 + 等价文案「刷新失败，下面仍是上次的结果：…」+「非最新」+ 重试；刷新中 `UpdatingNotice`；空态区分 `q` 无匹配与通用空；固定规则 `KeyValueList` 只读卡。
+  - `ConfigEditSheet.tsx`：`FormSheet` 编辑（旧值只读 pre、新值等宽 JSON `Textarea id=config-value`、类型按钮组、说明 max 500、原因 max 200）；`useAdminMutation` 统一 invalidation/toast；409 走 `onConflict`（不弹错误 toast、保留输入、`errorAction` 给「重新加载最新值」按钮）。
+  - `ConfigHistorySheet.tsx`：`DetailSheet` + `AuditTrail`（版本/时间/actor/回滚自/原因/等宽新值；`canRollback && entry.editable` 才出回滚按钮）；历史查询仅在打开时挂载。
+  - `ConfigRollbackDialog.tsx`：`ConfirmDialog`（`tone="danger"`、`requireReason`、原因必填禁用确认、写清目标版本/作用范围/目标值及「历史版本仍保留，可再次回滚」）。
+- **验收/取舍**：
+  - parity #11：分组/关键词进 URL；编辑 `FormSheet`；历史 `DetailSheet`+`AuditTrail`；回滚确认写目标值；乐观锁 409 保留输入并提示刷新（纯 reducer 测 409 草稿保留 + `reload-latest` 覆盖）；`editable=false` 行操作禁用 + 原因可读；「刷新失败，下面仍是上次的结果」等价文案保留；固定规则 `KeyValueList`；刷新中 `UpdatingNotice`。
+  - 与设计文档 §5.3 的偏差：后端配置乐观锁字段是 `old_value`（无 `expected_updated_at` 字段），按实际后端契约实现，未改 backend。
+  - 四视口验收（1440/1280/1024/375）：`vite preview` 构建产物 + 本机只读 mock API（不改真库），ego-browser 截图与 `scrollWidth <= innerWidth` 核对（1440: 1425/1440；1280: 1265/1280；1024: 1009/1024；375: 375/375），截图存 `C:/Users/Administrator/orca/item-595-shots/config-{1440,1280,1024,375}.png`；375 走卡片降级。
+- **验证**：
+  - `cd frontend && npm test` → **947 passed, 0 failed**（含新增 `src/admin-v2/__tests__/config.test.ts` 17 例；rebase 到 develop f6241d1f 后含 T1.2 25 例）。
+  - `npm run typecheck`、`npm run build` → 通过；`npm run lint` → 时间出口 0 违规、UI 标准新增 0（存量 10 条基线）。
+  - `python scripts/check_docs.py` → 0 error 0 warning；`(cd backend && python -m scripts.check_changelog_monotonic)` → 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
+
 ### ✅ 已落地：管理后台 v2 风控与运维页（T1.2，item 593）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S1 首个业务页，依赖已合并的 S0（T0.1–T0.6）。旧 `/admin` 保持默认可用、不改旧路由与旧页；本片只新增 v2 风控页并把 `/admin-v2/risk` 注册为已实现，不改后端与风控规则/阈值语义。

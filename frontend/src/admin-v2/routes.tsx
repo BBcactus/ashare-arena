@@ -165,7 +165,7 @@ const ROUTE_DEFINITIONS = [
     label: "配置中心",
     icon: SlidersHorizontal,
     permission: "config:param:read",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "risk",

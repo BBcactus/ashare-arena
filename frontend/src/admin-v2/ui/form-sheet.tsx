@@ -34,6 +34,13 @@ export interface FormSheetProps {
   readonly pendingLabel?: string;
   readonly isPending?: boolean;
   readonly error?: string | null;
+  /**
+   * 错误文案后的就地操作（如乐观锁 409 的「重新加载最新值」）。
+   * 仅在有 `error` 时渲染，向后兼容的可选扩展（T1.4 配置中心）。
+   */
+  readonly errorAction?: React.ReactNode;
+  /** 额外禁用提交按钮（如字段校验未通过），默认 false。 */
+  readonly submitDisabled?: boolean;
   readonly dirty?: boolean;
   readonly onSubmit: () => void;
   readonly onCancel?: () => void;
@@ -66,6 +73,8 @@ export function FormSheet({
   pendingLabel = "保存中…",
   isPending = false,
   error,
+  errorAction,
+  submitDisabled = false,
   dirty = false,
   onSubmit,
   onCancel,
@@ -76,7 +85,7 @@ export function FormSheet({
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (isPending) return;
+    if (isPending || submitDisabled) return;
     onSubmit();
   };
 
@@ -110,6 +119,7 @@ export function FormSheet({
                 className="text-sm text-destructive"
               >
                 {error}
+                {errorAction ? <> {errorAction}</> : null}
               </p>
             ) : null}
             <SheetFooter data-slot="form-sheet-footer" className="gap-2 border-t pt-4">
@@ -123,7 +133,7 @@ export function FormSheet({
               </Button>
               <Button
                 type="submit"
-                disabled={isPending}
+                disabled={isPending || submitDisabled}
                 aria-busy={isPending || undefined}
               >
                 {isPending ? pendingLabel : submitLabel}
