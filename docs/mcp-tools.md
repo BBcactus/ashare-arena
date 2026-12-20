@@ -264,15 +264,14 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 三之八、选股（screen）
 
-结构化选股引擎：一个 DSL 扫全市场，前端 REST 与 agent MCP 共用同一份查询引擎
-（MCP 只转 REST，不直连数据库）。设计与字段全表见 `docs/design/stock-screener-design.md`。
+结构化选股：同 DSL 扫全市场（REST/MCP 共用，MCP 转 REST）。表见 `docs/design/stock-screener-design.md`。
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
 | 94 | `screen_fields` | category?（quote/flow/valuation/sector/profile）、phase?（P0/P1/P2） | fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/queryable/sortable/groupable/description）+ count + value_notes |
-| 95 | `screen_query` | **query**、account_id? | 传 account_id 套用该账户 require_limit_up_within（account_context/constraints）；不传也自动准备场景记忆（习惯不过滤候选）；limit_up_seal_60d 三态。`query.live=true` 走盘中实时选股（见下节「盘中实时模式」） |
-| 96 | `screen_explain` | **query**、account_id? | 传 account_id 附 account_context/account_constraints/excluded_by_account_constraints[]（not_met|unverified、窗口、hit_dates、gap/reason），empty_reason=account_constraint.excluded |
-| 97 | `screen_result_submit` | **request_id**、**status**（parsed/rejected/failed）、query?（DSL）、conditions?、unparsed?、confidence?、note? | 更新后的 `screen_request` 单条（status/query/conditions/unparsed/…）+ `deduped`；rejected 缺 unparsed 422，内容不同重复提交 409 |
+| 95 | `screen_query` | **query**、account_id? | account_id 套 require_limit_up_within（context/constraints）；不传也备场景记忆（习惯不过滤）；limit_up_seal_60d 三态。`query.live=true` 走实时（见「三之八附」） |
+| 96 | `screen_explain` | **query**、account_id? | account_id 附 context/constraints/excluded_by_account_constraints[]（not_met|unverified、窗口、hit_dates、gap/reason），empty_reason=account_constraint.excluded |
+| 97 | `screen_result_submit` | **request_id**、**status**（parsed/rejected/failed）、query?（DSL）、conditions?、unparsed?、confidence?、note? | 更新 `screen_request` 单条（status/query/conditions/unparsed/…）+ `deduped`；rejected 缺 unparsed 422，内容不同重复提交 409 |
 
 DSL 形状（`query` 的内容）：
 
@@ -318,40 +317,6 @@ DSL 形状（`query` 的内容）：
   `sector.membership_as_of_today`。动态板块（昨日涨停/高换手…）默认参与，但
   `items[].indicators.<field>` 里返回 `dynamic: true`（前端可过滤）。无板块归属/板块当日无行情
   → 字段 null 进 `missing`，不返回 0。
-- **盘中实时模式（`live: true`，query 顶层键）**：仅在连续竞价时段（09:30–11:30 / 13:00–14:57）
-  且交易日历判定为交易日的盘中可用；不用等 15:10 日线与 15:32 指标物化。语义是「以 T-1 及之前
-  日线 + 当日实时快照现算」：`vol_mult_20`/`box_high_20`/`box_low_20`/`box_amp_20` 的窗口仍是
-  `T-20..T-1`（**不含当日**，与盘后物化同一 `compute_indicators` 公式），`box_days_20` 按连续
-  振幅达标天数（含自定义 `amp_cap`），`sector_change_pct`/`sector_main_net`/`sector_rank` 取当日
-  板块实时 tick 回落。**半日累计量口径**：`volume`/`amount`/`vol_mult_20` 的分子是截至快照的
-  当日累计量（`volume` 单位股），会随时间变大，不是全天成交量。`live` 与 `trade_date` 互斥
-  （同时传 → `screen.live.trade_date_forbidden`）。结果 `fact` 带 `trade_date`（今日）、
-  `is_exact_date=true`、`fact.live{trade_date,prev_trade_date,now,quote_as_of,
-  quote_max_age_seconds,coverage{requested,quotes,missing_quotes,ratio,failed_batches,
-  empty_codes,stale_quotes,with_as_of,missing_as_of},sector{status,as_of,membership_fallback},
-  gaps[],semantics{...}}`，`as_of` = 快照 `f124` 最大值（不是 `now()`）。快照每 10 秒进程内缓存
-  （single-flight），全市场一次分页取数再按请求代码过滤。
-  **实时可用字段**：身份/属性（`code/name/board/concept/is_st/list_days/float_share`）、行情价量
-  （`close/open/high/low/prev_close/change_pct_1d/3d/5d/volume/amount/turnover_rate/amplitude/
-  gap_pct/volume_ratio/float_cap`）、涨跌停状态（`is_limit_up/is_limit_down/is_suspended`）、
-  全部物化 P1（`ma*`/`ema*`/`vol_ma*`/`vol_mult*`/`change_pct_*d`/`up_from_low*`/
-  `drawdown_from_high*`/`box_*`/`box_days*`）与对应截面排名（`rank_*`/`pct_rank_*`）、板块聚合
-  `sector_change_pct`/`sector_main_net`/`sector_rank`。**不支持**（`where`/`order_by` 使用会报
-  `screen.live.unsupported_field`；仅出现在 `include` 或默认展示时字段为 `null`，`items[].missing`
-  记 `<field>.live_unavailable`，不会拿 T-1 旧值冒充今日）：资金流 `main/super/big/small_*`、
-  `pe_ttm/pb/total_cap`、涨停/炸板池细节 `zt_stat/board_count/break_count/first_seal_time/
-  last_seal_time/seal_amount/seal_ratio`、`sector_zt_count/sector_crowd/sector_water_30`、
-  龙虎榜 `lhb_*`、`limit_up_seal_60d`。账户 `account_id` 约束与 `live: true` 不兼容
-  （`screen.live.constraints_unsupported`）。半日量/实时快照**只进响应，不写入 `kline_daily`、
-  `fact_indicator_daily`、`screen_live_hit`**。错误码：`screen.live.outside_session`（非连续竞价）、
-  `screen.live.not_trading`（非交易日）、`screen.live.unavailable`（实时端口/日历未注入）、
-  `screen.live.calendar_unavailable`、`screen.live.history_missing`（取不到 T-1 历史）、
-  `screen.live.universe_empty`、`screen.live.quotes_unavailable`（行情源整批失败）、
-  `screen.live.no_quotes`、`screen.live.quote_stale`（多数快照超过 180s）、
-  `screen.live.unsupported_field`、`screen.live.constraints_unsupported`、
-  `screen.live.trade_date_forbidden`；部分缺快照/过期/板块 tick 不新鲜时照常返回并带 `gap`
-  （`screen.live.quotes_partial`/`quote_stale_partial`/`quote_as_of_missing`/
-  `sector_tick_stale`/`sector_tick_missing`），不伪造 0。
 - **P1 的空值也是三值逻辑**：历史不足 `min_bars`、停牌/次新当日无 bar → 字段为 null 并进 `missing`，
   不会当 0 命中；`box_days_*` 只有「窗口内没有一段振幅达标」才是 0。当日物化没跑时整批 P1 字段
   返回 `indicator.not_ready`（跑 `python -m scripts.backfill_indicators --apply` 或等 15:32 调度）。
@@ -416,6 +381,46 @@ P1 常见短语 → 条件（窗口口径见上）：
 `lhb_active_net_{n}d`（评级 S/A/B 活跃席位=游资净额）、`lhb_on_board_days_{n}`（上榜天数，同日多条记 1 天）。
 窗口内个股没上榜 = 0；**全市场某日没有任何龙虎榜数据** = 该窗口字段 null 且 `items[].missing`
 追加 `lhb.not_collected`（缺口不当「没上榜」）。
+
+## 三之八附、选股盘中实时模式（live）
+
+> 口径与错误码：`screen_query(live=true)` 的盘中实时选股模式。
+
+- **盘中实时模式（`live: true`，query 顶层键）**：仅在连续竞价时段（09:30–11:30 / 13:00–14:57）
+  且交易日历判定为交易日的盘中可用；不用等 15:10 日线与 15:32 指标物化。语义是「以 T-1 及之前
+  日线 + 当日实时快照现算」：`vol_mult_20`/`box_high_20`/`box_low_20`/`box_amp_20` 的窗口仍是
+  `T-20..T-1`（**不含当日**，与盘后物化同一 `compute_indicators` 公式），`box_days_20` 按连续
+  振幅达标天数（含自定义 `amp_cap`），`sector_change_pct`/`sector_main_net`/`sector_rank` 取当日
+  板块实时 tick 回落。**半日累计量口径**：`volume`/`amount`/`vol_mult_20` 的分子是截至快照的
+  当日累计量（`volume` 单位股），会随时间变大，不是全天成交量。`live` 与 `trade_date` 互斥
+  （同时传 → `screen.live.trade_date_forbidden`）。结果 `fact` 带 `trade_date`（今日）、
+  `is_exact_date=true`、`fact.live{trade_date,prev_trade_date,now,quote_as_of,
+  quote_max_age_seconds,coverage{requested,quotes,missing_quotes,ratio,failed_batches,
+  empty_codes,stale_quotes,with_as_of,missing_as_of},sector{status,as_of,membership_fallback},
+  gaps[],semantics{...}}`，`as_of` = 快照 `f124` 最大值（不是 `now()`）。快照每 10 秒进程内缓存
+  （single-flight），全市场一次分页取数再按请求代码过滤。
+  **实时可用字段**：身份/属性（`code/name/board/concept/is_st/list_days/float_share`）、行情价量
+  （`close/open/high/low/prev_close/change_pct_1d/3d/5d/volume/amount/turnover_rate/amplitude/
+  gap_pct/volume_ratio/float_cap`）、涨跌停状态（`is_limit_up/is_limit_down/is_suspended`）、
+  全部物化 P1（`ma*`/`ema*`/`vol_ma*`/`vol_mult*`/`change_pct_*d`/`up_from_low*`/
+  `drawdown_from_high*`/`box_*`/`box_days*`）与对应截面排名（`rank_*`/`pct_rank_*`）、板块聚合
+  `sector_change_pct`/`sector_main_net`/`sector_rank`。**不支持**（`where`/`order_by` 使用会报
+  `screen.live.unsupported_field`；仅出现在 `include` 或默认展示时字段为 `null`，`items[].missing`
+  记 `<field>.live_unavailable`，不会拿 T-1 旧值冒充今日）：资金流 `main/super/big/small_*`、
+  `pe_ttm/pb/total_cap`、涨停/炸板池细节 `zt_stat/board_count/break_count/first_seal_time/
+  last_seal_time/seal_amount/seal_ratio`、`sector_zt_count/sector_crowd/sector_water_30`、
+  龙虎榜 `lhb_*`、`limit_up_seal_60d`。账户 `account_id` 约束与 `live: true` 不兼容
+  （`screen.live.constraints_unsupported`）。半日量/实时快照**只进响应，不写入 `kline_daily`、
+  `fact_indicator_daily`、`screen_live_hit`**。错误码：`screen.live.outside_session`（非连续竞价）、
+  `screen.live.not_trading`（非交易日）、`screen.live.unavailable`（实时端口/日历未注入）、
+  `screen.live.calendar_unavailable`、`screen.live.history_missing`（取不到 T-1 历史）、
+  `screen.live.universe_empty`、`screen.live.quotes_unavailable`（行情源整批失败）、
+  `screen.live.no_quotes`、`screen.live.quote_stale`（多数快照超过 180s）、
+  `screen.live.unsupported_field`、`screen.live.constraints_unsupported`、
+  `screen.live.trade_date_forbidden`；部分缺快照/过期/板块 tick 不新鲜时照常返回并带 `gap`
+  （`screen.live.quotes_partial`/`quote_stale_partial`/`quote_as_of_missing`/
+  `sector_tick_stale`/`sector_tick_missing`），不伪造 0。
+
 
 ## 三之九、选股回测（screen backtest）
 
