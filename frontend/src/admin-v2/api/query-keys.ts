@@ -106,6 +106,8 @@ export interface EventsListFilter extends QueryFilter {
   readonly type?: string;
   readonly severity?: string;
   readonly keyword?: string;
+  /** Agent UUID（合法时才进请求；进 key 防止换 Agent 命中旧缓存）。 */
+  readonly agent?: string;
   readonly traceId?: string;
   readonly dedupeKey?: string;
   readonly from?: string;
@@ -259,6 +261,8 @@ export const qk = {
     all: () => [ADMIN_V2_QUERY_ROOT, "subscriptions"] as const,
     list: (filter?: QueryFilter) =>
       [ADMIN_V2_QUERY_ROOT, "subscriptions", "list", normalizeQueryFilter(filter)] as const,
+    detail: (agentId: string) =>
+      [ADMIN_V2_QUERY_ROOT, "subscriptions", "detail", agentId] as const,
   },
 
   audit: {

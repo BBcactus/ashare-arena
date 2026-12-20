@@ -118,8 +118,9 @@ code_anchor: frontend/src/App.tsx
 | T0.5 设计系统 B：数据与表单 | 已合并 | #418 | 2026-12-21 |
 | T1.1 运行总览 | 进行中（PR 待评审） | #422 | — |
 | T1.2 风控与运维 | 进行中（PR 待评审） | #419 | — |
+| T1.3 事件管理 | 进行中（PR） | — | — |
 | T1.4 配置中心 | 进行中（PR 待评审） | #420 | — |
-| T1.3、T1.5 … T5.2 | 未开始 | — | — |
+| T1.5 … T5.2 | 未开始 | — | — |
 
 ## 3. Parity 矩阵（旧 → 新）
 
@@ -142,7 +143,7 @@ code_anchor: frontend/src/App.tsx
 | 13 | 数据接口 `AdminDatasourcesPage.tsx`(1110)+`source-routing-card.tsx`(321) | 路由卡；端点列表/筛选/健康；详情；编辑参数；暂停/恢复；run；结果；30s 刷新；行打开详情 | `DatasourcesPage` · `/admin-v2/datasources` | 读 `datasource:endpoint:read`（写 `datasource:endpoint:write`；run `datasource:task:run`） | 4 串行 Dialog → Sheet+diff 确认+结果区；行键盘可达；`?endpoint=`；Tooltip 替 `title` | T1.6 |
 | 14 | 数据健康 `AdminDataHealthPage.tsx`(819) | 报告头(重检/修复全部)；摘要；异常；26 表新鲜度；采集缺口 7 日；归档账户；巡检 | `DataHealthPage` · `/admin-v2/data-health` | 读 `config:param:read`（写/修复 `config:param:write`；无 `data_health:*` 权限点） | 错误可重试；大数字口径；表卡片降级；修复结果留存 | T1.5 |
 | 15 | 策略管理 `AdminStrategyPage.tsx`(1238) | 角色 CRUD；打法 CRUD；模板 JSON；两 tab | `StrategyPage` · `/admin-v2/strategy?tab=` | 登录即可（后端策略管理路由未挂 `require_admin`） | JSON 校验提示；`FormSheet`；错误统一；aria | T2.9 |
-| 16 | 事件管理 `AdminEventsPage.tsx`(1837) | 事件检索(多筛选/UUID 校验/保留旧数据)；详情+投递明细；重放；死信重投/丢弃(reason)；订阅/跨 agent 反查/唤醒记录；手动发事件(P0/P1) | `EventsPage` → `EventsTab`/`DlqTab`/`SubscriptionsTab` · `/admin-v2/events?tab=` | 读 `event:stream:read`（重放 `event:stream:replay`；死信 `event:dlq:write`） | 更多筛选收拢；详情分段；手动发事件预览确认；tabs 进 URL；错误统一 | T1.3 |
+| 16 | 事件管理 `AdminEventsPage.tsx`(1837) | 事件检索(多筛选/UUID 校验/保留旧数据)；详情+投递明细；重放；死信重投/丢弃(reason)；订阅/跨 agent 反查/唤醒记录；手动发事件(P0/P1) | `EventsPage` → `EventsTab`/`DlqTab`/`SubscriptionsTab` · `/admin-v2/events?tab=` | 读 `event:stream:read`（重放 `event:stream:replay`；死信 `event:dlq:write`） | 更多筛选收拢；详情分段；手动发事件预览确认；tabs 进 URL；错误统一；搜索框绑定 `trace_id`（后端无 keyword/q），「更多筛选」收纳 dedupe_key/Agent UUID/起止时间，类型与级别作为可见筛选；`event.invalid_filter` 走 `InvalidFilterState` | T1.3 |
 | 17 | 通知通道 `AdminNotificationsPage.tsx`(688) | 统计(通知/类型/级别/通道)；收件人筛选+校验；时间范围；列表；详情；发送测试 | `NotificationsPage` · `/admin-v2/notifications` | 读 `notification:notification:read`（写/测试 `notification:notification:write`） | 统计与列表主次；BarList；发送测试后失效列表；口径注明 | T3.1 |
 | 18 | 渠道连接 `AdminChannelsPage.tsx`(821) | Provider 卡(挂载/最近投递/计数)；绑定/身份/投递三 tab；分页；编辑凭据；解绑身份；去配置 | `ChannelsPage` · `/admin-v2/channels?tab=` | 读 `notification:notification:read`（写 `notification:notification:write`；平台应用凭据 `notification:*`） | 内链改 v2；9 列表卡片降级；错误统一 | T3.2 |
 | 19 | 任务管理 `AdminTasksPage.tsx`(530) | 调度任务列表/run_now/pause/resume/确认；执行历史筛选分页；15s/30s 轮询 | `TasksPage` · `/admin-v2/tasks?tab=` | 读 `task:job:read`（立即运行 `task:job:run`；暂停/恢复 `task:job:pause`） | 行级错误+aria；`LastUpdated`；URL 状态 | T2.10 |
