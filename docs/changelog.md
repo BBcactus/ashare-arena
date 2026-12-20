@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 风控与运维页（T1.2，item 593）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S1 首个业务页，依赖已合并的 S0（T0.1–T0.6）。旧 `/admin` 保持默认可用、不改旧路由与旧页；本片只新增 v2 风控页并把 `/admin-v2/risk` 注册为已实现，不改后端与风控规则/阈值语义。
+- **新增（`frontend/src/admin-v2/`）**：
+  - `pages/risk/risk-model.ts`：配额字段/兜底/hint、熔断筛选与文案、15s 轮询常量、输入回显/默认占位/当前值、dirty 计算与 PUT 载荷、保存校验与顺序提交、自检摘要/文案、错误映射与 4 条成功 toast 文案，以及 `riskPollingPaused`（弹窗打开/解除提交中暂停轮询）。
+  - `pages/risk/RiskCards.tsx`：紧急停止、熔断列表（`DataTable` 移动端卡片降级 + 筛选）、初始配额（每项带 `Field` label + 默认占位 + 默认值/当前值 hint，dirty 显示「已修改未保存」+「放弃修改」，仅 dirty 可保存）、自检（报告/检查明细/错误）、异常暂停规则（只读）五卡。
+  - `pages/risk/RiskDialogs.tsx`、`pages/risk/RiskPage.tsx`：五卡锚点 `#kill-switch`/`#circuit-breakers`/`#quotas`/`#selftest`/`#anomaly`（`scroll-mt-24`）；`useLiveQuery` 15s 轮询熔断状态并带 `LastUpdated`；紧急停止/解除与解除熔断统一 `ConfirmDialog requireReason`，409/403 等错误留在弹窗内且不关弹窗；沿用旧页 `toastOnError: false` 保持卡内/弹窗内联错误语义。
+  - `__tests__/risk.test.ts`（25 例）：模型纯函数、四类错误映射、dirty 矩阵、PUT 载荷与非法输入不发请求、整页五锚点/配额回显/保存禁用、筛选/空/加载/错误、自检与两个确认弹窗（`requireReason`/200 字上限/409 保留输入与错误）、15s 轮询与暂停、旧 `admin-mutation-feedback` 四条成功 toast 断言迁移、mutation 载荷与失效键。
+  - 共享接线与组件：`page-registry.ts` 追加 `risk` 一行；`routes.tsx` 的 `risk` 行改 `implemented: true`；`ui/confirm-dialog.tsx` 追加向后兼容可选 prop `reasonMaxLength`（传给 `Textarea` 的 `maxLength`，供确认框保留旧页原因/备注 200 字上限）。
+- **验证（本机原始结果）**：`cd frontend && npm test` → **930 tests / 930 pass / 0 fail**；`npm run typecheck`（`tsc -b`）rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准存量 10 处命中、新增 0）；`npm run build` 成功（`vite v6.4.6`、3058 modules、`RiskPage-*.js` 36.71 kB / gzip 11.76 kB、`✓ built in 13.15s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
+- **浏览器核对（ego-browser，四视口）**：因共享 5173 进程服务另一 checkout 且无管理员登录密码，使用当前 worktree 临时 Vite（`127.0.0.1:5174`）+ CDP 注入 `/api/v1/admin/me`、`risk/status`、`config`、`kill-switch` mock 数据（不改后端/共享库）。`1440/1280/1024/375` 均渲染五锚点且无横向溢出（`scrollWidth` 分别为 1440/1280/1009/375，375 熔断表降级为卡片），四个配额输入 label 分别为单票上限/总仓上限/日亏上限/每日笔数；交互核对配额改为 30 出现「已修改未保存」+「放弃修改」+保存可点；确认弹窗未填原因主按钮 disabled、`maxLength=200`、409 时弹窗保留并显示「操作失败：熔断状态已被其他管理员修改」、解除熔断弹窗文案/「核查结论」占位/备注 label 正确。截图为 `C:/Users/Administrator/orca/acceptance-evidence-593/risk-{1440,1280,1024,375,dirty,dialog-409,clear-dialog}.png`。
+- **未验证/限制**：真实后端鉴权与共享库数据的端到端仅由 SSR/模型测试契约覆盖，未用真实管理员会话点测（上述浏览器验收为 mock 数据）；未改后端撮合/风控语义，未新增熔断人工解除之外的动作。
+
 ### ✅ 已落地：管理后台 v2 设计系统 B：数据与表单（T0.5，item 590）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S0 第五片，依赖已合并的 T0.1/T0.2 与 T0.4（#416）。在 `frontend/src/admin-v2/` 落数据表格、筛选、详情/表单抽屉与弹窗、字段与 URL/查询/mutation 原语（PR #418）；复用 T0.2 已有的 `shell/CommandMenu.tsx` + `shell/command-model.ts`，不新建第二套命令面板；不改旧 `/admin`、`shell/*`、`App.tsx`、`package.json`，不新增依赖/CSS。

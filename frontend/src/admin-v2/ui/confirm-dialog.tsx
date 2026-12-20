@@ -66,6 +66,8 @@ export interface ConfirmDialogProps {
   readonly requireReason?: boolean;
   readonly reasonLabel?: string;
   readonly reasonPlaceholder?: string;
+  /** 原因输入的最大长度（如风控原因/备注保留旧页的 200 字上限）。 */
+  readonly reasonMaxLength?: number;
   readonly isPending?: boolean;
   readonly error?: string | null;
   readonly pendingLabel?: string;
@@ -85,6 +87,7 @@ export function ConfirmDialog({
   requireReason = false,
   reasonLabel = "原因",
   reasonPlaceholder,
+  reasonMaxLength,
   isPending = false,
   error,
   pendingLabel = "提交中…",
@@ -172,6 +175,7 @@ export function ConfirmDialog({
                   onChange={(event) => setReason(event.target.value)}
                   rows={3}
                   disabled={isPending}
+                  maxLength={reasonMaxLength}
                   placeholder={reasonPlaceholder ?? `请填写${reasonLabel}`}
                 />
               </Field>
