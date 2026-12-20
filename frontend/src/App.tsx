@@ -1,3 +1,4 @@
+import { Suspense, lazy } from "react";
 import { Navigate, Route, Routes } from "react-router";
 import { AdminLayout } from "@/components/admin/admin-layout";
 import { RequireAdmin } from "@/components/admin/require-admin";
@@ -59,9 +60,30 @@ import { RejectionsPage } from "@/pages/RejectionsPage";
 import { WatchlistPage } from "@/pages/WatchlistPage";
 import { ConfigRequestsPage } from "@/pages/ConfigRequestsPage";
 
+const AdminV2App = lazy(() =>
+  import("@/admin-v2/App").then((module) => ({ default: module.AdminV2App })),
+);
+
 export default function App() {
   return (
     <Routes>
+      <Route
+        path="/admin-v2/*"
+        element={
+          <Suspense
+            fallback={
+              <div
+                role="status"
+                className="admin-v2-root flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground"
+              >
+                正在加载管理后台…
+              </div>
+            }
+          >
+            <AdminV2App />
+          </Suspense>
+        }
+      />
       <Route path="/admin/login" element={<AdminLoginPage />} />
       <Route path="/admin" element={<RequireAdmin />}>
         <Route element={<AdminLayout />}>

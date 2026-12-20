@@ -259,3 +259,50 @@ export function isSuperAdminPrincipal(
 ): boolean {
   return principal ? isSuperAdmin(principal) : false;
 }
+
+/**
+ * 权限点中文标签（供命令面板匹配与 403 文案使用）。
+ *
+ * 键集合必须与 `BACKEND_ADMIN_PERMISSIONS` 一一对应，由
+ * `__tests__/shell-model.test.ts` 校验；新增权限点时先更新快照再补标签。
+ */
+export const ADMIN_PERMISSION_LABELS: Readonly<Record<string, string>> = {
+  "account:account:read": "账户读取",
+  "account:account:write": "账户写入",
+  "agent:agent:read": "Agent 读取",
+  "agent:agent:write": "Agent 写入",
+  "agent:agent:freeze": "Agent 冻结",
+  "risk:mandate:write": "授权额度写入",
+  "agent:credential:rotate": "凭据轮换",
+  "audit:log:read": "审计日志读取",
+  "agent:prompt:read": "提示词读取",
+  "task:job:run": "任务执行",
+  "contest:contest:read": "比赛读取",
+  "contest:contest:write": "比赛写入",
+  "contest:settle:write": "结算写入",
+  "identity:user:read": "用户读取",
+  "identity:user:write": "用户写入",
+  "notification:notification:read": "通知读取",
+  "notification:notification:write": "通知写入",
+  "notification:*": "通知全部",
+  "event:stream:read": "事件流读取",
+  "event:stream:replay": "事件重放",
+  "event:dlq:write": "死信处理",
+  "audit:log:export": "审计导出",
+  "config:param:read": "配置读取",
+  "config:param:write": "配置写入",
+  "config:param:rollback": "配置回滚",
+  "datasource:endpoint:read": "数据接口读取",
+  "datasource:endpoint:write": "数据接口写入",
+  "datasource:task:run": "采集任务执行",
+  "task:job:read": "任务读取",
+  "task:job:pause": "任务暂停",
+  "risk:param:write": "风控参数写入",
+  "risk:killswitch:write": "熔断开关写入",
+  "*": "全部权限",
+};
+
+export function adminPermissionLabel(permission: string | undefined): string {
+  if (!permission) return "登录即可";
+  return ADMIN_PERMISSION_LABELS[permission] ?? permission;
+}
