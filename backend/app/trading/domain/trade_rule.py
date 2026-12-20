@@ -10,28 +10,38 @@
 
 1. **只做结构化规则**：类型 + 参数，检查是纯函数。自然语言规则要 LLM 判命中，
    不可复现、不可测，做不成「硬约束」。
-2. **只拦 BUY**：所有规则只作用于买入委托，卖出永远放行——否则 agent 被自己的规则
-   锁在裸仓里，风控方向反了。
-3. **不碰撮合**：检查发生在 `place_order` 建委托之前，拒单不入队；
+2. **只拦 BUY（唯一例外是 `min_sell_amount`）**：默认所有规则只作用于买入委托，
+   卖出永远放行——否则 agent 被自己的规则锁在裸仓里，风控方向反了。
+   `min_sell_amount` 是唯一只作用于 SELL 的规则（防碎单卖出），对其他方向的委托放行；
+   没有任何规则会同时拦买入和卖出。
+3. **不碰撮合**：检查发生在 `place_order` / `replace_order` 建委托之前，拒单不入队；
    规则本身不改变撮合、账务与风控（mandate / 熔断）的任何行为。
+4. **时间只用注入时钟**：`buy_time_window` 读 `RuleContext.now`（由应用层用 `now_cn()` /
+   调用方传入的 `now` 装配），领域层不调用 `datetime.now()`，也不按机器本地时区判。
 
 规则的归属与持久化见 `docs/data-model.md` 的 `trade_rule` 表；参数校验与拒单原因都在
 本模块，`application/rules.py` 只做仓储编排，`place_order` 只调用 `evaluate_rules`。
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.time import to_cn
 from app.shared.kernel.trading_rules import MARKET_LABELS, Board, Side, board_of
 
 ZERO = Decimal(0)
+_CENT = Decimal("0.01")
+#: 金额类参数上限（元）：足够覆盖任何模拟盘单笔委托，同时挡住明显写错的量级（如把分写成元×10000）。
+MONEY_THRESHOLD_MAX = Decimal(100000000)
+_HHMM_PATTERN = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
 
 CODE_INVALID_PARAMS = "rule.invalid_params"
 CODE_UNKNOWN_TYPE = "rule.unknown_type"
@@ -51,6 +61,12 @@ class RuleType(StrEnum):
     #: 近 N 个已结束交易日至少 min_times 次收盘涨停是买入的必要条件：
     #: hit 才放行；完整无命中拒绝（不符合必要条件）；资料不足待核实并拒买。
     REQUIRE_LIMIT_UP_WITHIN = "require_limit_up_within"
+    #: 单笔买入委托金额下限（元，按限价×数量）。
+    MIN_ORDER_AMOUNT = "min_order_amount"
+    #: 允许买入的北京时间时间窗（HH:MM，同日闭区间）。
+    BUY_TIME_WINDOW = "buy_time_window"
+    #: 唯一作用于 SELL 的规则：单笔卖出委托金额下限（元，按限价×数量）。
+    MIN_SELL_AMOUNT = "min_sell_amount"
 
 
 #: 规则展示名（`rule_catalog` 与拒单原因共用，避免两处各写一份中文）。
@@ -61,6 +77,9 @@ RULE_LABELS: dict[RuleType, str] = {
     RuleType.STOP_LOSS: "止损线",
     RuleType.MAX_ORDERS_PER_DAY: "日频上限",
     RuleType.REQUIRE_LIMIT_UP_WITHIN: "近N日收盘涨停必要条件",
+    RuleType.MIN_ORDER_AMOUNT: "单笔买入金额下限",
+    RuleType.BUY_TIME_WINDOW: "买入时间窗",
+    RuleType.MIN_SELL_AMOUNT: "单笔卖出金额下限",
 }
 
 #: 规则 → 允许的参数键（未知键直接拒：传错名字静默忽略等于规则没生效）。
@@ -71,7 +90,29 @@ ALLOWED_PARAMS: dict[RuleType, frozenset[str]] = {
     RuleType.STOP_LOSS: frozenset({"pct"}),
     RuleType.MAX_ORDERS_PER_DAY: frozenset({"max_orders"}),
     RuleType.REQUIRE_LIMIT_UP_WITHIN: frozenset({"days", "min_times", "account_ids"}),
+    RuleType.MIN_ORDER_AMOUNT: frozenset({"min_amount"}),
+    RuleType.BUY_TIME_WINDOW: frozenset({"start", "end"}),
+    RuleType.MIN_SELL_AMOUNT: frozenset({"min_amount"}),
 }
+
+#: 规则 → 唯一作用的委托方向。除 `MIN_SELL_AMOUNT` 只拦 SELL 外，其余全部只拦 BUY。
+#: 这是方向隔离的唯一事实来源：检查器不看别的方向，应用层也按它提前剪枝。
+RULE_SIDES: dict[RuleType, Side] = {
+    RuleType.MAX_POSITION_PCT: Side.BUY,
+    RuleType.NO_BUY_AFTER_LIMIT_UP: Side.BUY,
+    RuleType.FORBID_BOARD_BUY: Side.BUY,
+    RuleType.STOP_LOSS: Side.BUY,
+    RuleType.MAX_ORDERS_PER_DAY: Side.BUY,
+    RuleType.REQUIRE_LIMIT_UP_WITHIN: Side.BUY,
+    RuleType.MIN_ORDER_AMOUNT: Side.BUY,
+    RuleType.BUY_TIME_WINDOW: Side.BUY,
+    RuleType.MIN_SELL_AMOUNT: Side.SELL,
+}
+
+
+def rule_side(rule_type: RuleType) -> Side | None:
+    """该规则类型作用于哪个委托方向；未知类型返回 None（不拦任何方向）。"""
+    return RULE_SIDES.get(rule_type)
 
 #: 近 N 日窗口的上下界（与 analysis 评估器 `MAX_WINDOW_DAYS` 同口径；不在这里 import 别域，
 #: 由测试钉住两边一致）。
@@ -108,6 +149,52 @@ def _positive_number(value: Any, *, field_name: str, upper: Decimal) -> float:
         )
     # JSONB 不存 Decimal；float 足够（参数是阈值，不做账务计算），检查时再转回 Decimal。
     return float(number)
+
+
+def _money_threshold(value: Any, *, field_name: str) -> float:
+    """金额阈值参数（元）：有限数字、>0 且 ≤ 1 亿、最多两位小数（分）。
+
+    校验与落库都用分精度的数值；检查时 `Decimal(str(...))` 还原。金额阈值不要传字符串，
+    也拒绝 `1.234` 这种比分更细的写法（否则阈值和按分取整的委托金额永远对不齐）。
+    """
+    if value is None:
+        raise InvalidArgument(
+            f"{field_name} 必填：大于 0 且不超过 {MONEY_THRESHOLD_MAX} 的金额（元，最多两位小数）",
+            code=CODE_INVALID_PARAMS,
+        )
+    number = _decimal(value, field_name=field_name)
+    if number <= 0 or number > MONEY_THRESHOLD_MAX:
+        raise InvalidArgument(
+            f"{field_name} 必须在 (0, {MONEY_THRESHOLD_MAX}] 之间（元），收到 {value!r}",
+            code=CODE_INVALID_PARAMS,
+        )
+    quantized = number.quantize(_CENT)
+    if number != quantized:
+        raise InvalidArgument(
+            f"{field_name} 最多两位小数（到分），收到 {value!r}",
+            code=CODE_INVALID_PARAMS,
+        )
+    return float(quantized)
+
+
+def _normalize_hhmm(value: Any, *, field_name: str) -> str:
+    """HH:MM（北京时间，24 小时制）参数：严格两位小时/两位分钟，不合法直接拒。"""
+    if not isinstance(value, str):
+        raise InvalidArgument(
+            f"{field_name} 必须是 HH:MM 字符串（如 \"09:30\"），收到 {value!r}",
+            code=CODE_INVALID_PARAMS,
+        )
+    token = value.strip()
+    if not _HHMM_PATTERN.fullmatch(token):
+        raise InvalidArgument(
+            f"{field_name} 必须是 HH:MM（北京时间，00:00–23:59；两位小时两位分钟），收到 {value!r}",
+            code=CODE_INVALID_PARAMS,
+        )
+    return token
+
+
+def _hhmm_minutes(token: str) -> int:
+    return int(token[:2]) * 60 + int(token[3:])
 
 
 def _normalize_boards(value: Any) -> list[str]:
@@ -250,6 +337,20 @@ def parse_rule_params(rule_type: RuleType | str, params: Mapping[str, Any] | Non
             "min_times": min_times,
             "account_ids": _normalize_account_ids(raw.get("account_ids")),
         }
+    if kind is RuleType.MIN_ORDER_AMOUNT:
+        return {"min_amount": _money_threshold(raw.get("min_amount"), field_name="min_amount")}
+    if kind is RuleType.MIN_SELL_AMOUNT:
+        return {"min_amount": _money_threshold(raw.get("min_amount"), field_name="min_amount")}
+    if kind is RuleType.BUY_TIME_WINDOW:
+        start = _normalize_hhmm(raw.get("start"), field_name="start")
+        end = _normalize_hhmm(raw.get("end"), field_name="end")
+        if _hhmm_minutes(start) >= _hhmm_minutes(end):
+            raise InvalidArgument(
+                "buy_time_window 要求 start 早于 end（HH:MM，同一北京时间交易日内；"
+                f"不支持跨午夜/等长窗口），收到 start={start!r}, end={end!r}",
+                code=CODE_INVALID_PARAMS,
+            )
+        return {"start": start, "end": end}
     # MAX_ORDERS_PER_DAY
     max_orders = _decimal(raw.get("max_orders"), field_name="max_orders")
     if max_orders != max_orders.to_integral_value() or not (1 <= max_orders <= 1000):
@@ -311,6 +412,9 @@ class RuleContext:
     #: {status: hit|complete_no_hit|unknown, hit_dates, window_start, window_end,
     #:  gap, reason, as_of}。缺失或 None 一律按 unknown 处理（待核实不放行）。
     limit_up_within: Mapping[str, Any] | None = None
+    #: 本次规则判定的时刻（应用层注入 `now` / `now_cn()`，带时区；`buy_time_window` 用，
+    #: 领域层不直接取墙上时钟）。None 时窗口类规则保守拒买。
+    now: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -532,6 +636,109 @@ def _check_require_limit_up_within(
     )
 
 
+def _order_amount(ctx: RuleContext) -> Decimal:
+    """本单申报金额 = 限价 × 数量，按分四舍五入（与 `place_order` 的 `amount` 同口径）。
+
+    判定只读申报价量，不看现价、涨跌停或盘口是否可成交：与平台冻结/ mandate 的
+    「本单金额」一致；平台无纯市价单，限价即申报价。
+    """
+    return (ctx.price * ctx.qty).quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def _check_min_order_amount(rule: TradeRule, ctx: RuleContext) -> RuleViolation | None:
+    min_amount = Decimal(str(rule.params["min_amount"]))
+    amount = _order_amount(ctx)
+    if amount >= min_amount:
+        return None
+    return RuleViolation(
+        code="rule.min_order_amount",
+        message=(
+            f"单笔买入金额低于下限：{ctx.code} 本单金额 {amount} 元"
+            f"（限价 {ctx.price} × {ctx.qty} 股），低于你设的 {min_amount.quantize(_CENT)} 元"
+        ),
+        detail={
+            **_rule_head(rule),
+            "code": ctx.code,
+            "side": Side.BUY.value,
+            "order_amount": str(amount),
+            "min_amount": rule.params["min_amount"],
+            "price": str(ctx.price),
+            "qty": ctx.qty,
+            "hint": "提高本单金额（加量或换价）后再买，或明确修改规则；卖出不受这条规则限制",
+        },
+    )
+
+
+def _check_buy_time_window(rule: TradeRule, ctx: RuleContext) -> RuleViolation | None:
+    start = str(rule.params["start"])
+    end = str(rule.params["end"])
+    if ctx.now is None:
+        return RuleViolation(
+            code="rule.buy_time_window",
+            message=(
+                f"买入时间窗无法判定：{ctx.code} 本单缺少判定时刻（now），"
+                f"无法确认是否在 {start}–{end} 内，按待核实拒买"
+            ),
+            detail={
+                **_rule_head(rule),
+                "code": ctx.code,
+                "side": Side.BUY.value,
+                "now": None,
+                "start": start,
+                "end": end,
+                "reason": "rule.check_time_unavailable",
+                "hint": "平台未注入判定时刻时的保守拒单，不代表在窗口外；重试或反馈",
+            },
+        )
+    local_now = to_cn(ctx.now)
+    current_hhmm = f"{local_now.hour:02d}:{local_now.minute:02d}"
+    # 分钟级闭区间 [start, end]：秒被截断，start 端与 end 端都包含（如 11:30:59 算 11:30）。
+    if _hhmm_minutes(start) <= _hhmm_minutes(current_hhmm) <= _hhmm_minutes(end):
+        return None
+    return RuleViolation(
+        code="rule.buy_time_window",
+        message=(
+            f"买入时间窗外：{ctx.code} 当前北京时间 {current_hhmm}，"
+            f"你允许的买入窗口是 {start}–{end}（含两端，按分钟比较）"
+        ),
+        detail={
+            **_rule_head(rule),
+            "code": ctx.code,
+            "side": Side.BUY.value,
+            "now": local_now.isoformat(),
+            "current_hhmm": current_hhmm,
+            "start": start,
+            "end": end,
+            "inclusive": True,
+            "hint": "在窗口内再下单，或明确修改规则；卖出/撤单不受这条规则限制",
+        },
+    )
+
+
+def _check_min_sell_amount(rule: TradeRule, ctx: RuleContext) -> RuleViolation | None:
+    min_amount = Decimal(str(rule.params["min_amount"]))
+    amount = _order_amount(ctx)
+    if amount >= min_amount:
+        return None
+    return RuleViolation(
+        code="rule.min_sell_amount",
+        message=(
+            f"单笔卖出金额低于下限：{ctx.code} 本单金额 {amount} 元"
+            f"（限价 {ctx.price} × {ctx.qty} 股），低于你设的 {min_amount.quantize(_CENT)} 元"
+        ),
+        detail={
+            **_rule_head(rule),
+            "code": ctx.code,
+            "side": Side.SELL.value,
+            "order_amount": str(amount),
+            "min_amount": rule.params["min_amount"],
+            "price": str(ctx.price),
+            "qty": ctx.qty,
+            "hint": "提高本单卖出金额（加量或换价）后再卖，或明确修改规则；这条只约束卖出",
+        },
+    )
+
+
 _CHECKERS = {
     RuleType.MAX_POSITION_PCT: _check_max_position_pct,
     RuleType.NO_BUY_AFTER_LIMIT_UP: _check_no_buy_after_limit_up,
@@ -539,12 +746,22 @@ _CHECKERS = {
     RuleType.STOP_LOSS: _check_stop_loss,
     RuleType.MAX_ORDERS_PER_DAY: _check_max_orders_per_day,
     RuleType.REQUIRE_LIMIT_UP_WITHIN: _check_require_limit_up_within,
+    RuleType.MIN_ORDER_AMOUNT: _check_min_order_amount,
+    RuleType.BUY_TIME_WINDOW: _check_buy_time_window,
+    RuleType.MIN_SELL_AMOUNT: _check_min_sell_amount,
 }
 
 
 def evaluate_rule(rule: TradeRule, ctx: RuleContext) -> RuleViolation | None:
-    """单条规则判定：未启用 / 非 BUY / 未知类型都返回 None（放行）。"""
-    if not rule.enabled or ctx.side is not Side.BUY:
+    """单条规则判定：未启用 / 方向不归本规则 / 未知类型都返回 None（放行）。
+
+    方向隔离由 `RULE_SIDES` 决定：原本 6 类与 `min_order_amount` / `buy_time_window`
+    只对 BUY 生效；`min_sell_amount` 只对 SELL 生效。
+    """
+    if not rule.enabled:
+        return None
+    target = RULE_SIDES.get(rule.rule_type)
+    if target is None or ctx.side is not target:
         return None
     checker = _CHECKERS.get(rule.rule_type)
     if checker is None:  # 库里出现尚未实现的类型：不拦，避免脏数据冻结交易
@@ -556,9 +773,9 @@ def evaluate_rules(rules: Sequence[TradeRule], ctx: RuleContext) -> RuleViolatio
     """按 `id` 顺序跑规则，返回第一条命中。
 
     顺序固定是为了可复现：同时命中仓位与止损时，`detail` 里给出哪条取决于 id，
-    不取决于仓储返回顺序。
+    不取决于仓储返回顺序。方向不匹配的规则在 `evaluate_rule` 内跳过。
     """
-    if ctx.side is not Side.BUY:
+    if not rules:
         return None
     for rule in sorted(rules, key=lambda item: (item.id if item.id is not None else 0, item.rule_type)):
         violation = evaluate_rule(rule, ctx)
@@ -620,6 +837,47 @@ def rule_catalog() -> list[dict[str, Any]]:
                 "（rule.require_limit_up_within.not_met）；资料不足/上市不足/缺数据 → 待核实拒买"
                 "（rule.require_limit_up_within.unverified），不代表没有涨停。"
                 "盘中触板（zb_pool）不算收盘封板；只拦 BUY，卖出/减仓/撤单不受限"
+            ),
+        },
+        {
+            "rule_type": RuleType.MIN_ORDER_AMOUNT.value,
+            "label": RULE_LABELS[RuleType.MIN_ORDER_AMOUNT],
+            "params": {
+                "min_amount": "大于 0 且不超过 100000000 的金额（元，最多两位小数）；单笔买入委托的金额下限",
+            },
+            "example": {"min_amount": 2000},
+            "semantics": (
+                "本单金额 = 申报限价 × 数量（四舍五入到分，与冻结口径一致）；金额 < min_amount 拒买"
+                "（rule.min_order_amount），等于放行。只看申报价量，不看现价/涨跌停/是否可成交；"
+                "只拦 BUY，卖出不受影响"
+            ),
+        },
+        {
+            "rule_type": RuleType.BUY_TIME_WINDOW.value,
+            "label": RULE_LABELS[RuleType.BUY_TIME_WINDOW],
+            "params": {
+                "start": "必填，HH:MM（北京时间 00:00–23:59，两位小时两位分钟）",
+                "end": "必填，HH:MM（北京时间 00:00–23:59）；必须晚于 start，不支持跨午夜",
+            },
+            "example": {"start": "09:30", "end": "11:30"},
+            "semantics": (
+                "按下单时刻的北京时间 HH:MM（秒截断）判定，闭区间 [start, end] 含两端；"
+                "窗口外拒买（rule.buy_time_window）。只按墙钟判、不分集合竞价/连续竞价/午休阶段，"
+                "但能否申报仍先由平台时段闸门决定（盘前/收盘后/非交易日 order.session_closed）；"
+                "只拦 BUY，卖出/撤单不受影响"
+            ),
+        },
+        {
+            "rule_type": RuleType.MIN_SELL_AMOUNT.value,
+            "label": RULE_LABELS[RuleType.MIN_SELL_AMOUNT],
+            "params": {
+                "min_amount": "大于 0 且不超过 100000000 的金额（元，最多两位小数）；单笔卖出委托的金额下限",
+            },
+            "example": {"min_amount": 1000},
+            "semantics": (
+                "唯一作用于 SELL 的规则：本单金额 = 申报限价 × 数量（四舍五入到分）；"
+                "金额 < min_amount 拒卖（rule.min_sell_amount），等于放行；改卖单按改后剩余数量×新限价判。"
+                "只拦 SELL，买入/撤单不受影响；其余 8 类规则仍只拦 BUY、不拦 SELL"
             ),
         },
     ]

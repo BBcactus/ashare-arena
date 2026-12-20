@@ -52,6 +52,9 @@ interface RuleForm {
   days: string;
   minTimes: string;
   accountIds: string[];
+  minAmount: string;
+  start: string;
+  end: string;
 }
 
 const EMPTY_RULE_FORM: RuleForm = {
@@ -64,6 +67,9 @@ const EMPTY_RULE_FORM: RuleForm = {
   days: "60",
   minTimes: "1",
   accountIds: [],
+  minAmount: "1000",
+  start: "09:30",
+  end: "11:30",
 };
 
 function formFromRule(rule: TradeRule): RuleForm {
@@ -80,6 +86,9 @@ function formFromRule(rule: TradeRule): RuleForm {
     days: numbers("days", "60"),
     minTimes: numbers("min_times", "1"),
     accountIds: Array.isArray(p.account_ids) ? p.account_ids.map(String) : [],
+    minAmount: numbers("min_amount", "1000"),
+    start: typeof p.start === "string" ? p.start : "09:30",
+    end: typeof p.end === "string" ? p.end : "11:30",
   };
 }
 
@@ -99,6 +108,11 @@ function buildParams(form: RuleForm, current?: TradeRule): Record<string, unknow
         min_times: Number(form.minTimes),
         account_ids: form.accountIds,
       };
+    case "min_order_amount":
+    case "min_sell_amount":
+      return { min_amount: Number(form.minAmount) };
+    case "buy_time_window":
+      return { start: form.start, end: form.end };
     default:
       return current?.params ?? {};
   }
@@ -193,6 +207,48 @@ function RuleFields({
           ))}
         </div>
       </fieldset>
+    );
+  }
+  if (form.rule_type === "min_order_amount" || form.rule_type === "min_sell_amount") {
+    return (
+      <div className="space-y-1">
+        <Label htmlFor="rule-min-amount">单笔金额下限（元）</Label>
+        <Input
+          id="rule-min-amount"
+          type="number"
+          min={0.01}
+          max={100000000}
+          step="0.01"
+          value={form.minAmount}
+          onChange={(event) =>
+            setForm((prev) => ({ ...prev, minAmount: event.target.value }))
+          }
+        />
+      </div>
+    );
+  }
+  if (form.rule_type === "buy_time_window") {
+    return (
+      <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-1">
+          <Label htmlFor="rule-window-start">开始（北京时间）</Label>
+          <Input
+            id="rule-window-start"
+            type="time"
+            value={form.start}
+            onChange={(event) => setForm((prev) => ({ ...prev, start: event.target.value }))}
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="rule-window-end">结束（北京时间）</Label>
+          <Input
+            id="rule-window-end"
+            type="time"
+            value={form.end}
+            onChange={(event) => setForm((prev) => ({ ...prev, end: event.target.value }))}
+          />
+        </div>
+      </div>
     );
   }
   return (
@@ -356,6 +412,30 @@ export function TradeRulesCard({ agentId }: { agentId: AgentId }) {
           setError("请至少保留一个当前已绑定的作用账户");
           return;
         }
+      }
+    }
+    if (form.rule_type === "min_order_amount" || form.rule_type === "min_sell_amount") {
+      const raw = form.minAmount.trim();
+      const amount = Number(raw);
+      if (
+        !/^\d+(\.\d{1,2})?$/.test(raw) ||
+        !Number.isFinite(amount) ||
+        amount <= 0 ||
+        amount > 100000000
+      ) {
+        setError("金额需大于 0、不超过 100000000 元，最多两位小数");
+        return;
+      }
+    }
+    if (form.rule_type === "buy_time_window") {
+      const hhmm = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+      if (!hhmm.test(form.start) || !hhmm.test(form.end)) {
+        setError("时间需为 HH:MM（北京时间）");
+        return;
+      }
+      if (form.start >= form.end) {
+        setError("开始时间必须早于结束时间，不支持跨午夜");
+        return;
       }
     }
     const params = buildParams(form, editing ?? undefined);

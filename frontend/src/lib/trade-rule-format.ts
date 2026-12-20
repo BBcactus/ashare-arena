@@ -13,6 +13,9 @@ export const RULE_TYPE_LABEL: Record<string, string> = {
   stop_loss: "止损线",
   max_orders_per_day: "日频上限",
   require_limit_up_within: "近N日收盘涨停必要条件",
+  min_order_amount: "单笔买入金额下限",
+  buy_time_window: "买入时间窗",
+  min_sell_amount: "单笔卖出金额下限",
 };
 
 /** 板块按代码判（`shared/kernel/trading_rules.board_of`）；ST 是戴帽状态，不在这里。 */
@@ -78,6 +81,12 @@ export function describeRule(rule: TradeRule): string {
           : "（未指定账户，不生效）";
       return `近 ${days} 个已结束交易日收盘涨停 ≥${minTimes} 次才可买入；资料不足待核实${scope}`;
     }
+    case "min_order_amount":
+      return `单笔买入金额不少于 ${Number(p.min_amount ?? 0)} 元`;
+    case "buy_time_window":
+      return `仅北京时间 ${String(p.start ?? "--:--")}–${String(p.end ?? "--:--")} 可买入`;
+    case "min_sell_amount":
+      return `单笔卖出金额不少于 ${Number(p.min_amount ?? 0)} 元`;
     default:
       return JSON.stringify(p);
   }

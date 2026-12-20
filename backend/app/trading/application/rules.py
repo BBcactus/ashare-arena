@@ -39,6 +39,7 @@ from app.trading.domain.trade_rule import (
     evaluate_rules,
     parse_rule_params,
     rule_catalog,
+    rule_side,
 )
 
 CODE_DUPLICATE = "rule.duplicate"
@@ -242,13 +243,16 @@ async def check_agent_rules(
     market_price: Decimal,
     limit_up: Decimal | None,
     position: Position | None,
-    equity: Decimal,
     today: date,
+    equity: Decimal = Decimal(0),
     account_id: UUID | None = None,
     limit_up_history: LimitUpHistoryPort | None = None,
     now: datetime | None = None,
 ) -> RuleViolation | None:
-    """下单前的规则闸门：无规则 / 非 BUY / 脚本路径（无 agent）一律放行。
+    """下单前的规则闸门：无规则 / 脚本路径（无 agent）/ 该方向无适用规则一律放行。
+
+    方向隔离按 `RULE_SIDES`：BUY 路径检查除 `min_sell_amount` 外的 8 类规则；SELL 路径
+    只检查 `min_sell_amount`（既有的 6 类与新增买入类规则绝不拦卖出）。
 
     `orders_today` 只在存在启用的日频规则时才查库，避免每笔买单都多一次 count；
     日频按 **agent** 计（跨账户），否则多账户会绕开自设上限。
@@ -256,14 +260,23 @@ async def check_agent_rules(
     `require_limit_up_within` 需要历史涨停事实：只有存在**作用到本账户**的该类型规则时，
     才用 analysis 的公开评估器核实单票窗口（同一 as_of / 窗口 / 口径与选股字段一致）。
     端口缺失时按 `unknown` 交给规则拒买（待核实不默认放行），而不是静默放行。
+
+    SELL 路径只跑 `min_sell_amount`：不需要 `equity`（调用方可不传）、不查日频笔数、
+    不查涨停历史；`position` 仅作只读上下文。`now` 缺省按 `now_cn()` 注入
+    `RuleContext.now`，`buy_time_window` 与 `_limit_up_within_facts` 共用同一时刻。
     """
-    if side is not Side.BUY or agent_id is None:
+    if agent_id is None:
         return None
     rules = await repo.list_rules_by_agent(agent_id, enabled_only=True)
-    if not rules:
+    applicable = [
+        rule for rule in rules if rule.enabled and rule_side(rule.rule_type) is side
+    ]
+    if not applicable:
         return None
     orders_today = 0
-    if any(rule.rule_type is RuleType.MAX_ORDERS_PER_DAY for rule in rules):
+    if side is Side.BUY and any(
+        rule.rule_type is RuleType.MAX_ORDERS_PER_DAY for rule in applicable
+    ):
         orders_today = await repo.count_agent_orders_since(
             agent_id, combine_cn(today, time.min)
         )
@@ -271,7 +284,7 @@ async def check_agent_rules(
     limit_rule = next(
         (
             rule
-            for rule in rules
+            for rule in applicable
             if rule.rule_type is RuleType.REQUIRE_LIMIT_UP_WITHIN
             and _rule_applies_to_account(rule, account_id)
         ),
@@ -295,8 +308,9 @@ async def check_agent_rules(
         orders_today=orders_today,
         account_id=account_id,
         limit_up_within=limit_up_within,
+        now=now if now is not None else now_cn(),
     )
-    return evaluate_rules(rules, context)
+    return evaluate_rules(applicable, context)
 
 
 def _rule_applies_to_account(rule: TradeRule, account_id: UUID | None) -> bool:

@@ -4143,7 +4143,8 @@ async def session_rotate(
     description="给自己加一条**硬的**交易规则：下单前由服务器确定性检查，命中直接拒单（不是提醒）。"
     "何时用：复盘出「我又追高了」「单票又押太重」这类可量化的教训时，把它变成规则；"
     "只有结构化类型，自然语言规则不支持——想记心得请写 note / plan。"
-    "只拦 BUY，卖出永远放行（避免规则把仓位锁死）。每个类型同时只能有一条，改参数先 rule_remove。"
+    "默认只拦 BUY（卖出/减仓/撤单放行）；唯一例外是 min_sell_amount 只拦 SELL（不影响买入/撤单）。"
+    "每个类型同时只能有一条，改参数先 rule_remove。"
     "类型与参数："
     "max_position_pct {max_pct: 0-100} 单票市值占比上限，按（本票持仓市值+本单金额）/账户权益；"
     "no_buy_after_limit_up {} 现价已到涨停价时不买；"
@@ -4153,7 +4154,14 @@ async def session_rotate(
     "只拦 BUY，不拦 SELL；只作用 account_ids 里已绑定的账户，不能全局启用；"
     "forbid_board_buy {boards: [gem/star/bse/main 或 创业板/科创板/北交所/主板]} 不买这些板块；"
     "stop_loss {pct: 0-100} 持仓已跌破成本 pct% 时不许加仓；"
-    "max_orders_per_day {max_orders: 1-1000} 你当天最多入队多少笔委托（跨账户合计）。"
+    "max_orders_per_day {max_orders: 1-1000} 你当天最多入队多少笔委托（跨账户合计）；"
+    "min_order_amount {min_amount: >0 且 <=100000000 的元金额，最多两位小数} 单笔买入金额下限："
+    "本单限价×数量（四舍五入到分）< min_amount 拒买 rule.min_order_amount，等于放行，卖出不受影响；"
+    "buy_time_window {start, end: HH:MM 北京时间 00:00-23:59，必填且 start<end，不支持跨午夜} "
+    "仅北京时间分钟级闭区间 [start,end]（含两端）内允许买入：窗口外拒买 rule.buy_time_window；"
+    "只按墙钟判、不分集合竞价/连续竞价/午休，能否申报仍先由平台时段闸门（盘前/15:00 后/非交易日拒）决定；"
+    "min_sell_amount {min_amount: 同金额校验} 唯一作用于 SELL 的规则：单笔卖出金额（限价×数量，改卖单按改后剩余量×新限价）"
+    "< min_amount 拒卖 rule.min_sell_amount，等于放行；只拦 SELL，不影响买入/撤单。"
     "返回：fact.id/rule_type/params/enabled/source/note/created_at。"
     "失败：rule.duplicate 已有同类型规则（先 rule_remove）；rule.invalid_params 参数不对，按 gap 改；"
     "rule.bad_account_scope account_ids 含未绑定账户；rule.limit 最多 20 条；rule.unknown_type 类型名拼错。"
@@ -4164,7 +4172,10 @@ async def rule_add(
     rule_type: Annotated[
         str,
         Field(
-            description="max_position_pct/no_buy_after_limit_up/require_limit_up_within/forbid_board_buy/stop_loss/max_orders_per_day",
+            description=(
+                "max_position_pct/no_buy_after_limit_up/require_limit_up_within/forbid_board_buy/"
+                "stop_loss/max_orders_per_day/min_order_amount/buy_time_window/min_sell_amount"
+            ),
             max_length=40,
         ),
     ],

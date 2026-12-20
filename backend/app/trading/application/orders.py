@@ -997,6 +997,27 @@ async def place_order(
                     code="risk.insufficient_position",
                     detail={"qty": cmd.qty, "sellable": sellable},
                 )
+            # agent 自设规则里只有 `min_sell_amount` 作用于 SELL（其余全部只拦 BUY）；
+            # 保护子单（止盈止损自动平仓）跳过规则闸门，避免自设下限把风控腿锁死。
+            if not risk_trigger:
+                violation = await check_agent_rules(
+                    repo,
+                    agent_id=cmd.agent_id,
+                    side=Side.SELL,
+                    code=code,
+                    price=price,
+                    qty=cmd.qty,
+                    market_price=quote.price,
+                    limit_up=quote.limit_up,
+                    position=position,
+                    today=today,
+                    account_id=account.id,
+                    now=now,
+                )
+                if violation is not None:
+                    raise Forbidden(
+                        violation.message, code=violation.code, detail=violation.to_detail()
+                    )
 
         if side is Side.BUY and not risk_trigger:
             preparation = await _buy_risk_gates(
@@ -1699,6 +1720,27 @@ async def replace_order(
                         "code": code,
                         "preparation": preparation,
                     },
+                )
+        elif new_remaining > 0:
+            # 改卖单只过 `min_sell_amount`（唯一的 SELL 规则）：按改后剩余数量 × 新限价判，
+            # 与买单 `_buy_risk_gates` 的「本次新增/剩余敞口」口径一致；旧单已成交部分不再申报。
+            violation = await check_agent_rules(
+                repo,
+                agent_id=order.agent_id,
+                side=Side.SELL,
+                code=code,
+                price=price_dec,
+                qty=new_remaining,
+                market_price=quote.price,
+                limit_up=quote.limit_up,
+                position=position,
+                today=today,
+                account_id=account.id,
+                now=now,
+            )
+            if violation is not None:
+                raise Forbidden(
+                    violation.message, code=violation.code, detail=violation.to_detail()
                 )
 
         if order.filled_qty == qty:

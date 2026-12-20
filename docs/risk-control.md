@@ -2,7 +2,7 @@
 title: 风控引擎
 aliases: [Risk Control, 风控]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-21
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -426,7 +426,7 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
 命中直接拒单，不再依赖它「记得」。规则由 agent 自己用 `rule_add` / `rule_list` / `rule_remove`
 管理，归属来自 apikey，跨 agent 不可见。
 
-| rule_type | 参数 | 判据（只拦 BUY） | 拒码 |
+| rule_type | 参数 | 判据（方向） | 拒码 |
 |---|---|---|---|
 | `max_position_pct` | `{"max_pct": 20}` | `(现有市值 + 本单限价金额) / 账户权益 ≤ max_pct%` 才过 | `rule.max_position_pct` |
 | `no_buy_after_limit_up` | `{}` | 现价 ≥ 当日涨停价即拒（不追板） | `rule.no_buy_after_limit_up` |
@@ -434,7 +434,20 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
 | `stop_loss` | `{"pct": 8}` | 已有持仓且现价 ≤ 成本×(1−pct%) 时拒加仓 | `rule.stop_loss` |
 | `max_orders_per_day` | `{"max_orders": 10}` | 该 agent **当日全部账户**已入队委托数 ≥ N 即拒 | `rule.max_orders_per_day` |
 | `require_limit_up_within` | `{"days": 60, "min_times": 1, "account_ids": ["<已绑定账户id>"]}` | 近 N 个已结束交易日（按交易日历、不含买入当日，盘中不算当天）收盘封板 ≥ min_times 次才放行；`complete_no_hit` 拒 `rule.require_limit_up_within.not_met`；资料不足（窗口不可判定/上市不足/数据缺口）拒 `rule.require_limit_up_within.unverified`；`account_ids` 必填非空，只作用该 agent 已绑定的指定账户，不传/空/未绑定 422 | `rule.require_limit_up_within.not_met` / `rule.require_limit_up_within.unverified` |
+| `min_order_amount` | `{"min_amount": 2000}` | BUY 限价×数量 < 阈值即拒（等于放行） | `rule.min_order_amount` |
+| `buy_time_window` | `{"start":"09:30","end":"11:30"}` | BUY 北京时间闭区间 `[start,end]`（分钟含两端），start<end 不跨午夜 | `rule.buy_time_window` |
+| `min_sell_amount` | `{"min_amount": 1000}` | **仅 SELL** 限价×数量 < 阈值即拒（等于放行） | `rule.min_sell_amount` |
 
+- **确定性**：只做预定义类型 + 严格参数校验（未知键 422 `rule.invalid_params`），不做自然语言规则
+  ——LLM 判命中不可复现，会破坏「硬约束」。
+- **默认只拦 BUY，唯一例外 `min_sell_amount`**：与角色闸门、比赛闸门同一口径；除只拦 SELL 的 `min_sell_amount` 外卖出放行，避免规则把裸仓锁死；没有规则同时拦买卖（方向唯一来源 `RULE_SIDES`）。
+- **检查位置**：BUY 走 `backend/app/trading/application/orders.py` 的 `_buy_risk_gates`（`place_order`
+  与 `replace_order` 共用），在账户 mandate 的日亏损熔断/权益闸门之后、`check_mandate` 之前；
+  SELL 的 `min_sell_amount` 在 `place_order` 可卖数量校验之后、`replace_order` 锁内改单校验之后，
+  均在入队/冻结/改单落库之前判定。保护子单（`origin="risk_trigger"`）跳过规则闸门——与 BUY 一样，
+  避免自设下限把风控止损/止盈腿锁死。拒单都发生在建委托/改单持久化之前，不入队、不动账务、
+  旧单不变；异常沿用既有 DomainError → `oms_order_reject` + rejected 审计（`detail.rule`、阈值、金额等）。
+  平台账户授权（板块/打法）仍先于 agent 规则判，agent 只能把自己的边界收得更紧，不能放宽平台边界。
 - **近 60 日收盘涨停口径（2026-12-16）**：评估器 `analysis/domain/limit_up_history.py` 只读
   `zt_pool`（收盘封板）与 `zb_pool`（触板，仅 `touch` 模式）；缺失/停牌/上市前日分开判定，
   命中是完备正证据，不因别日未知推翻；不重算涨跌停价。选股字段 `limit_up_seal_60d` 与买入前检查
@@ -445,13 +458,21 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
   返回 `fact.account_context`、`fact.account_constraints`、`items[].account_constraints`；
   被排除项诊断见 explain 的 `excluded_by_account_constraints[]`。规则修改/停用/删除/解绑账户后
   下一次筛选/下单立即按最新有效约束执行；不传 `account_id` 的通用筛选不套任何账户规则。
-
-- **确定性**：只做预定义类型 + 严格参数校验（未知键 422 `rule.invalid_params`），不做自然语言规则
-  ——LLM 判命中不可复现，会破坏「硬约束」。
-- **只拦 BUY**：与角色闸门、比赛闸门同一口径；卖出永远放行，避免规则把仓位锁成裸仓无法处理。
-- **检查位置**：`backend/app/trading/application/orders.py::place_order`，在账户 mandate 的日亏损
-  熔断/权益闸门之后、`check_mandate` 之前；拒单发生在建委托之前，不入队、不动账务、不改撮合。
-  平台账户授权（板块/打法）仍先于 agent 规则判，agent 只能把自己的边界收得更紧，不能放宽平台边界。
+- **金额下限口径（item 582）**：`min_order_amount` / `min_sell_amount` 的判据金额 = 申报限价 × 数量，
+  量化到分（`ROUND_HALF_UP`），与 `place_order` 的 `amount = money(price * qty)` 同口径；
+  只读本次申报价量，不看现价、涨跌停或盘口是否可成交——平台无纯市价单（限价即申报价），
+  涨跌停/不可成交仍由行情与撮合处理，规则不重复判。阈值与金额相等放行、小于才拒；
+  `min_amount` 须为有限数字（拒绝 bool/字符串）、`0 < min_amount <= 100000000` 元、最多两位小数，
+  否则 422 `rule.invalid_params`。改卖单按 `new_remaining × 新限价` 判（`new_remaining=0` 不判）。
+- **买入时间窗口径（item 582）**：`start`/`end` 严格 `HH:MM`（两位小时两位分钟，北京时间
+  00:00–23:59），必填且 `start < end`，不支持跨午夜；非法 422 `rule.invalid_params`。
+  判定取 `RuleContext.now`（应用层传 `now`，缺省 `now_cn()`），转北京时间后截断到分钟比较
+  闭区间 `[start, end]`——两端都含（`end=11:30` 时 `11:30:59` 算 11:30 放行，`11:31` 拒）。
+  只按墙钟判，不区分集合竞价/连续竞价/午休/收盘竞价阶段；平台时段闸门 `order_window` 先判：
+  盘前（09:15 前）、15:00 后、非交易日先拒 `order.session_closed`，不会走到规则；午休与两个竞价
+  窗口只要平台允许申报且落在配置窗口内就放行。`ctx.now` 缺失时 fail-closed 拒买
+  `rule.buy_time_window`（`detail.reason="rule.check_time_unavailable"`）；领域层不调用
+  `datetime.now()`，测试通过可注入的 `now` 驱动。
 - **存储**：`trade_rule` 表（`agent_id + rule_type` 唯一，每 agent 最多 20 条）；`enabled` 字段留给
   owner 管理端后续停用，本轮只落字段与 `set_rule_enabled` 用例，不开管理端页面。
 - **感知面（2026-12-07 补齐，审计缺口 #6）**：规则以前只有 agent 自己看得到——被拒的人（owner）
@@ -465,7 +486,7 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
   三处共用 `rules_payload()`（`backend/app/trading/application/rules.py`），字段、中文名、类型目录同一份，
   否则「为什么被拒」会对不上。账户级 `AccountRules`（板块 / 打法 / 禁买）另有感知面：用户端账户详情
   「执行边界」只读卡、admin 账户明细读写（`PATCH /admin/accounts/{id}/rules`）。
-- **测试**：`backend/tests/test_trade_rules.py`、`test_trade_rules_limit_up.py`（六类规则的通过/拒绝/边界、CRUD 归属、下单链拦截、盘中与资料不足边界）。
+- **测试**：`backend/tests/test_trade_rules.py`、`test_trade_rules_limit_up.py`、`test_trade_rules_extended.py`（九类规则的参数校验/通过/拒绝/边界、方向隔离、金额与时间窗边界、CRUD 归属、下单/改单链拦截、盘中与资料不足边界）。
 
 ## 六、四闸门（**不建设**，2026-11-22 决策）
 

@@ -2,7 +2,7 @@
 title: 回测引擎
 aliases: [Backtest, 回测]
 status: draft
-updated: 2026-12-10
+updated: 2026-12-21
 tags: [doc/spec, domain/strategy, domain/trading]
 code_anchor: [backend/app/strategy/domain/backtest.py, backend/app/strategy/application/backtest.py, backend/scripts/backtest_baseline.py]
 ---
@@ -101,7 +101,8 @@ code_anchor: [backend/app/strategy/domain/backtest.py, backend/app/strategy/appl
   （`simulate_trade`，`domain/backtest.py`）。
 - 只扣费用：`calc_fee`（佣金万 2.5 最低 5 元 + 卖出印花税 0.05% + 过户费双边 0.001%）。
 - **不校验**：板块白名单、可用资金、mandate（单票/总仓/日损/笔数）、agent 自设规则
-  （`no_buy_after_limit_up` / `forbid_board_buy` / `stop_loss` / `max_orders_per_day`）。
+  （`no_buy_after_limit_up` / `forbid_board_buy` / `stop_loss` / `max_orders_per_day` /
+  `min_order_amount` / `buy_time_window` / `min_sell_amount` 等；回测重放不套交易规则闸门）。
 - **不经过**：`trading` 的 `place_order` / matcher / 风控 / 账务；不建账户、不落表、不记审计。
 - **不模拟**：五档逐档吃单、滑点、成交量占比、涨停排队/封单、跌停卖不出（T+2 跌停仍按开盘价卖）、
   T+2 停牌延后卖出（整笔剔除）。
