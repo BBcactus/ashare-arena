@@ -51,7 +51,11 @@ from app.agent.application.housekeeping import DispatchMemoryHousekeeping
 from app.agent.application.screen_requests import ExpireScreenRequests
 from app.agent.application.session_digest import RunSessionDigests
 from app.agent.application.trading_review import DispatchTradingReview
-from app.agent.application.wake import AgendaDispatcher, ExpirePlans
+from app.agent.application.wake import (
+    AgendaDispatcher,
+    ExpirePlans,
+    RemindOverdueAgenda,
+)
 from app.agent.application.watch_evaluator import EvaluateWatches
 from app.agent.application.watchlist import PurgeExpiredWatches
 from app.agent.infrastructure.attachment_cleanup_repository import (
@@ -479,6 +483,16 @@ async def lifespan(app: FastAPI):
                 SqlAgentRepository(session), SqlEventStore(session)
             ).execute()
 
+    async def _remind_overdue_agenda() -> int:
+        async with session_scope() as session:
+            return await RemindOverdueAgenda(
+                SqlAgentRepository(session), SqlEventStore(session)
+            ).execute(
+                grace_seconds=settings.agenda_overdue_grace_seconds,
+                interval_seconds=settings.agenda_overdue_reminder_interval_seconds,
+                max_reminders=settings.agenda_overdue_max_reminders,
+            )
+
     async def _reap_wakes() -> int:
         async with session_scope() as session:
             store = SqlEventStore(session)
@@ -567,6 +581,12 @@ async def lifespan(app: FastAPI):
         )
 
     scheduler.add_interval_job("agenda-dispatch", 30.0, _dispatch_agenda)
+    if settings.agenda_overdue_reminder_enabled:
+        scheduler.add_interval_job(
+            "agenda-overdue-remind",
+            settings.agenda_overdue_scan_interval_seconds,
+            _remind_overdue_agenda,
+        )
     scheduler.add_interval_job("wake-reap", 60.0, _reap_wakes)
     # 对话队列兜底推进：入队/唤醒收尾是主触发；服务重启、进程崩溃或唤醒事件丢失时
     # 3 秒内由这里重扫 queued / 租约过期 claimed，避免队列永久卡住。

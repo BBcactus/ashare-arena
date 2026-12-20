@@ -246,15 +246,21 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`screen_fields` `screen_query` `screen_explain`",
     ),
     (
+        "tools-screen-live.md",
+        "选股盘中实时模式",
+        "盘中 `live=true` 字段/错误码/gap",
+        "`screen_query`",
+    ),
+    (
         "tools-screen-backtest.md",
         "选股回测与 T+N 前向收益",
-        "回测选股条件：区间命中、T+N 收益、情绪分层",
+        "回测：区间命中、T+N 收益、情绪分层",
         "`screen_backtest`",
     ),
     (
         "tools-account-config.md",
         "股票账户配置",
-        "账户所有者查询或修改指定股票账户的买入板块、仓位、日亏、笔数与打法白名单",
+        "查改账户买入板块/仓位/日亏/笔数/打法白名单",
         "`account_rules_get` `account_rules_update`",
     ),
     (
@@ -272,7 +278,7 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     (
         "tools-agent-wake.md",
         "唤醒、事件、订阅与任务板",
-        "排唤醒与收尾、建事件/读事件流、改订阅、跳过群聊摘要、换会话、给别的 agent 派活",
+        "排唤醒/收尾、读写事件、改订阅、会话、派活",
         "`wake_schedule` `wake_done` `event_create` `event_list` `subscribe_update` `task_assign` `task_update`",
     ),
     (
@@ -353,10 +359,15 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "tools-screen.md",
         "选股引擎工具（screen）",
         (
-            "结构化选股：先 `screen_fields` 查字段与算子，再 `screen_query` 按条件扫全市场，"
-            "结果为空用 `screen_explain` 看哪条卡住。P0 短语翻译表与空值语义写在文内。"
+            "先 `screen_fields` 再 `screen_query`；空结果 `screen_explain`"
         ),
         ("三之八、选股",),
+    ),
+    (
+        "tools-screen-live.md",
+        "选股盘中实时模式（live）",
+        "盘中实时选股：`screen_query(live=true)` 的实时字段、不支持字段、错误码与 gap。",
+        ("三之八附、选股盘中实时模式",),
     ),
     (
         "tools-screen-backtest.md",

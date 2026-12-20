@@ -1612,6 +1612,8 @@ result_note_id  bigint NULL -- 结果落到哪条 note；收尾时没挂结论�
 commitment_id   text NULL   -- 承诺实例（agent_commitment.id）；普通议程为 NULL
 trigger_event_id bigint NULL -- 这次议程实际派发出去的事件 id（调度回执）
 dispatched_at   timestamptz NULL -- 派发时刻；NULL = 还没派发
+overdue_reminder_count smallint NOT NULL DEFAULT 0 -- 已发出的逾期提醒次数（item 583）
+last_overdue_reminded_at timestamptz NULL -- 最近一次逾期提醒时刻；用间隔与上限防重复风暴
 created_at      timestamptz
 ```
 
@@ -1628,8 +1630,10 @@ created_at      timestamptz
 > `commitment_id` 只在「可核验承诺」的议程上写（迁移 `20261301_commitment`）。每次实际排程
 > 都是一行独立议程，`(commitment_id, due_at)` 有部分唯一索引（`WHERE commitment_id IS NOT NULL`），
 > 并发派发 / 重启 / 重投不会多落一行；`trigger_event_id` + `dispatched_at` 是派发回执，
-> 判定「这次到底有没有被叫醒」只看这两列，不看自由文本。**`every_trading_day` 由调度层为下一次
-> 单独落议程**，不是同一条议程反复投。
+> 判定「这次到底有没有被叫醒」只看这两列，不看自由文本。**`every_trading_day` / `weekly` 由调度层为下一次
+> 单独落议程**，不是同一条议程反复投。到期仍 `due` 且未 `agenda_done` 的议程由 `RemindOverdueAgenda` 在宽限期后
+> 补发 `agent.agenda_due`（`overdue=true`、`reminder_count`），并按配置的间隔/上限/`FOR UPDATE SKIP LOCKED`
+> 控制节奏；进度记在上面两列（迁移 `20261307_agent_autonomy`），收尾或取消后不再命中。
 
 ### agent_commitment（跨轮承诺，item 盘前承诺第一片）
 ```
@@ -1638,8 +1642,9 @@ agent_id                 uuid
 owner_user_id            uuid NULL      -- 适用范围；NULL = 没有 owner 的 agent
 room_id                  integer NULL   -- 群聊范围
 title                    text           -- 答应要做什么（≤200 字，用户能看懂的一句话）
-cadence                  text           -- once | every_trading_day
-due_at                   timestamptz    -- 首次触发
+cadence                  text           -- once | every_trading_day | weekly（item 583）
+cadence_weekday          smallint NULL  -- weekly 必填 ISO 1=周一…7=周日；CHECK NULL 或 1..7（迁移 20261307_agent_autonomy）
+due_at                   timestamptz    -- 首次触发锚点（weekly：首次取 >= 上海当日期的配置周几，休市顺延下一交易日）
 execution_window_seconds integer        -- 触发后允许执行的窗口（60–86400）
 required_tools           jsonb          -- 必须实际调用的只读工具名
 required_artifacts       jsonb          -- 必须产出的产物种类
@@ -1656,7 +1661,7 @@ INDEX (agent_id, owner_user_id)
 ```
 > 这张表只存**结构化承诺事实**，不放议程、不另做调度：真正到点仍走 `agenda_item` +
 > `AgendaDispatcher`。改期不是原地改 `due_at`，而是新建一条 + 把旧实例标 `superseded_by`，
-> 这样旧实例已发生的履约证据仍在。判定由 `backend/app/agent/domain/commitment.py` 的纯函数做，
+> 这样旧实例已发生的履约证据仍在。`weekly` 每次从下一周约定周几重算、遇非交易日顺延到下一交易日（同一配置周几休市多次碰撞时顺延到之后第一个交易日，下一次仍从配置周几起算）；时区按北京墙钟取 `due_at` 的本地时刻。判定由 `backend/app/agent/domain/commitment.py` 的纯函数做，
 > 仓储与页面只消费结论。
 
 ### agent_readonly_tool（自建只读工具授权引用）

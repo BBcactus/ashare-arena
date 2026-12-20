@@ -46,13 +46,13 @@ flowchart TD
 | market（8） | `limit_up`、`break_board`、`limit_down`、`sector_surge`、`watch_hit`、`lhb_publish`、`zt_pool_final`、`news_flash` | 盘中巡检扫涨停池、炸板池与板块资金流；watch 评估器按观察项定向发布；资讯采集只对新入库的来源 ID 发快讯。当前仓库未见 `limit_down`、`lhb_publish`、`zt_pool_final` 的自动发布点。watch 命中跌停时发的是 `watch_hit`。 |
 | risk（4） | `stop_loss`、`take_profit`、`anomaly_pause`、`daily_loss_limit` | 巡检按持仓成本和现价判断止损/止盈；下单触发异常暂停；下单或巡检发现日亏损达到上限，首次置位发事件。 |
 | trading（6） | `order_filled`、`order_partial`、`order_rejected`、`order_cancelled`、`order_expired`、`capital_changed` | 撮合、前置拒单、撤单、日终废单分别产生订单回报。资金分配、撤回和比赛账务变化走资金事件。提交进队本身没有成交回报。 |
-| agent（9） | `agenda_due`、`unbound`、`deleted`、`status_changed`、`config_changed`、`self_trigger`、`task_assigned`、`task_status`、`proactive_glance` | 普通议程到点、身份或配置写入、自建触发、派发任务与回执、随机看盘作业。派单指向执行方，回执指向发起方。自建触发单独按上海自然日限 3 条。 |
+| agent（13） | `agenda_due`、`wake_budget_exhausted`、`unbound`、`deleted`、`status_changed`、`config_changed`、`config_requested`、`self_trigger`、`task_assigned`、`task_status`、`reply`、`screen_result`、`proactive_glance` | 普通议程到点与逾期提醒（`agenda_due`，提醒带 `overdue=true`）、唤醒预算耗尽信号（`wake_budget_exhausted`，每日一次，只落库/发 Owner 通知、不入队）、身份或配置写入、自建触发、派发任务与回执、回复/选股结果、随机看盘作业。派单指向执行方，回执指向发起方。自建触发单独按上海自然日限 3 条。 |
 | schedule（6） | `open`、`pre_plan`、`auction`、`close`、`reflect`、`research` | Agent 排一条带节律类型的议程。派发器在 `due_at` 到达后以 `scheduler` 发布并点名声明者。仅订阅 `schedule.*` 不会生成日程。 |
 | system（2） | `kill_switch`、`listener_lost` | 人工切换紧急停止状态时发布前者。心跳巡检发现执行端失联时直接追加后者，一次失联按最后心跳去重。 |
 | contest（11） | `entry_requested`、`entry_approved`、`entry_rejected`、`joined`、`announced`、`entry_cancelled`、`withdrawn`、`eliminated`、`cancelled`、`finished`、`status_changed` | 报名和审批、逐人开赛通知、取消报名/退赛、爆仓巡检、赛事取消/结算及状态推进。逐人发布的开赛通知带 `target_agent_id`；其余比赛事件的业务主角与实际唤醒范围须分别查。 |
 | human（1） | `directive` | 用户发单聊或群聊指令。单聊按消息产生定向事件；群聊先解析点名和房间回复模式，再为每个指令目标各发一条。 |
 | room（1） | `digest` | 摘要模式中，用户发言可为未显式点名的成员产生定向摘要，`@all` 按摘要处理。生产侧按房间配置的窗口限频，Agent 回帖不会再触发这条链。 |
-| budget（1） | `exceeded` | 认领时被 Agent 或房间的日 token 限额挡下，接口按 Agent、限额层级与日期发布一条知会，供后台追查。发布阶段的预算跳过另记原因。 |
+| budget（1） | `exceeded` | 认领时被 Agent 或房间的日 token 限额挡下，接口按 Agent、限额层级与日期发布一条知会，供后台追查。发布阶段的预算跳过另记原因；其中日唤醒数（`wake_budget`）跳过会另发一条每 Agent 每日一次的 `agent.wake_budget_exhausted` 观测信号（不入队、不耗预算）。 |
 
 追生产者时，可从[调度任务装配](../backend/app/main.py)、[巡检判定](../backend/app/system/domain/pulse_rules.py)、[订单回报构造](../backend/app/trading/application/events.py)、[议程派发](../backend/app/agent/application/wake.py)和[赛事用例](../backend/app/competition/application/contests.py)进入。通用 `POST /api/v1/events` 也可提交已注册类型，但写通道必须带显式凭证（agent apikey、owner key 或服务间 token，匿名 401，与 `api_auth_required` 无关），并按生产者白名单限制可发类型（agent → 目录标为 agent 产出的 `agent.*`；owner → `human.*`；服务 → rule/scheduler/trading/system 产出的内部类型）。`origin` 由服务端按凭证/目录推导（agent → `agent:{id}`，owner key → `human:owner:main`），请求体自报不生效；`dedupe_key` 按身份命名空间隔离，跨身份不能互相预占。管理端 `POST /api/v1/admin/events/publish` 走同一个发布器，固定来源为管理员，仅接受 P0/P1，默认 P0。
 
@@ -100,7 +100,7 @@ owner 通过 `GET/PUT /api/v1/my/agents/{id}/subscription` 读取或整条替换
 | 1 | `on` 是否覆盖类型，`where` 是否匹配载荷，`max_severity` 是否放行事件级别；若有可解析的 `target_agent_id`，是否指向本 Agent | 类型/条件/级别不符、或明确点名别人时直接略过，不写跳过明细。显式点名同样要求先订阅。级别上限只影响这次投递，事件本身仍已落库。 |
 | 2 | `origin == agent:{本 Agent ID}`，且从事实入库至匹配不足 60 秒 | 记 `reflow`，避免动作立即叫醒自己。 |
 | 3 | `agent.*` 有合法 `payload.agent_id` 时限该 Agent；`trading.*` / `risk.*` 有合法 `account_id` 且装配了受众查询时，限绑定未撤销且状态 active 的 Agent | 范围外为 `scoped_out`。空受众集合导致零唤醒；缺 ID、ID 无效或未装配账户查询时，仍在其他已匹配者中分发。其他前缀不会仅因带 `agent_id` 而自动定向；`subject_id` 本身也不选收件人。 |
-| 4 | 非 P0 先过静默，再过每日唤醒数与 Agent 日 token 限额 | 分别记 `quiet_hours`、`wake_budget`、`token_budget`。日界线取上海零点，用 `wake_queue.created_at` 计新增唤醒，用 `run_record.started_at` 归日并求和 `token_billed`。**资讯例外**：命中静默的资讯批不跳过，改为累计到静默结束（`run_after=quiet_until`），追加不占新名额、也不写 `subscription_skip`；其余类型静默照样只落库。 |
+| 4 | 非 P0 先过静默，再过每日唤醒数与 Agent 日 token 限额 | 分别记 `quiet_hours`、`wake_budget`、`token_budget`。日界线取上海零点，用 `wake_queue.created_at` 计新增唤醒，用 `run_record.started_at` 归日并求和 `token_billed`。**资讯例外**：命中静默的资讯批不跳过，改为累计到静默结束（`run_after=quiet_until`），追加不占新名额、也不写 `subscription_skip`；其余类型静默照样只落库。`wake_budget` 跳过写入 `subscription_skip` 后，`PublishEvent` 另发 `agent.wake_budget_exhausted` 信号（`wake_agents=False`、不重查订阅/预算、不写 `subscription_skip`、同日 dedupe 一条），仅作可观测性，不影响本表其他步骤。 |
 | 5 | 普通非 P0 如设置同类冷却，则查该 Agent 最近同类队列行的创建时间；随后查同类是否仍有 `queued` 行 | 冷却记 `wake_cooldown`，已有待领项记 `coalesced`；后来的事实仍可查，窗口结束不会自动补投。未带队列标记的直投单聊 P0 `human.directive` 也合并；服务端持久队列派发的指令带 `payload.queue_dispatched=true`，不合并也不延迟（首条立即到期，后续在队列里按 FIFO 逐条/按模式合并），群聊带 `room_id` 的 P0 指令逐条入队。 |
 | 6 | 创建该 Agent 的队列项 | 唯一键 `(event_id, agent_id)` 防同一事实为同一 Agent 重复入队；冲突记 `enqueue_conflict`。普通事件 `run_after = 发布时刻 + coalesce_ms`；`human.directive` 例外固定 `run_after = 发布时刻`（队列派发首条立即响应，不等待抖动窗口）。 |
 

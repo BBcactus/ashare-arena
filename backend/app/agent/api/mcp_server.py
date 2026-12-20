@@ -2372,14 +2372,22 @@ async def agenda_add(
     description="排一条**可核验**的承诺：到点必须真的调用指定只读工具/产出指定产物才算完成。"
     "何时用：用户交代「盘前跑一下情绪工具再告诉我」这类必须实际执行的事；普通惦记用 agenda_add。"
     "required_tools 只能写已登记的内置只读工具或 owner 已授权的自建只读工具（用 commitment_tools 查）；"
-    "required_artifacts 取 note/plan/research/report 等产出种类。cadence=once 必须落在交易日，"
-    "every_trading_day 会在每个交易日单独排一次。返回 scheduled/next_trigger_at；"
-    "scheduled=false 或 tool_not_authorized 时不要宣称已安排，先看 reason_text。"
+    "required_artifacts 取 note/plan/research/report 等产出种类。cadence 取值："
+    "once 必须落在交易日（只做一次）；every_trading_day 每个交易日单独排一次；"
+    "weekly 必须同时传 cadence_weekday（1=周一…7=周日，北京时间），时刻取 due_at 的北京时间墙钟，"
+    "约定周几当天休市顺延到下一个交易日，下一次仍从下一周约定周几算。"
+    "返回 scheduled/next_trigger_at；scheduled=false 或 tool_not_authorized 时不要宣称已安排，先看 reason_text。"
 )
 async def commitment_add(
     title: Annotated[str, Field(description="答应要做什么（用户能看懂的一句话）", min_length=1, max_length=200)],
-    due_at: Annotated[str, Field(description="首次触发时间，ISO 8601，未来 30 天内")],
-    cadence: Annotated[str, Field(description="once（一次）或 every_trading_day")] = "once",
+    due_at: Annotated[str, Field(description="首次触发时间，ISO 8601，未来 30 天内；周度承诺同时定墙钟时刻")],
+    cadence: Annotated[
+        str, Field(description="once（一次）/ every_trading_day（每个交易日）/ weekly（每周）")
+    ] = "once",
+    cadence_weekday: Annotated[
+        int | None,
+        Field(description="仅 weekly 必填：ISO 周几 1=周一…7=周日（北京时间）；其余节奏不要传", ge=1, le=7),
+    ] = None,
     required_tools: Annotated[
         list[str] | None, Field(description="必须实际调用的只读工具名，如 emotion_get")
     ] = None,
@@ -2403,6 +2411,8 @@ async def commitment_add(
     }
     if source_message_id is not None:
         body["source_message_id"] = source_message_id
+    if cadence_weekday is not None:
+        body["cadence_weekday"] = cadence_weekday
     try:
         return await _request("POST", "/api/v1/commitments", json=body)
     except ArenaError as exc:
@@ -2468,8 +2478,10 @@ async def commitment_tools() -> dict[str, Any]:
 
 @server.tool(
     description="收尾一件惦记的事：pending/due → done。执行完一件议程就立刻调这个，"
-    "否则它会一直挂在未结议程里，还会一直占据记忆快照（agent.agenda_due 同一条议程只唤醒一次，"
-    "错过了不会自动再提醒，不调这个就永远关不掉）。"
+    "否则它会一直挂在未结议程里，还会一直占据记忆快照。首轮 agent.agenda_due 只派发一次；"
+    "过了宽限期仍未收尾会被逾期扫描再次投递 agent.agenda_due（payload.overdue=true、"
+    "reminder_count 递增，按间隔节流且有上限；可在 agenda_list 看 overdue_reminder_count/"
+    "last_overdue_reminded_at），直到你调这个关闭或取消承诺/撤权。"
     "参数：agenda_id 是 agenda_list 返回的 id；result_note_id 可选，指向你写过的 note（先用 note_add 落结论）。"
     "返回：fact.changed=true 表示这次真的收尾了；false 表示它已经 done，重复调用幂等、不会覆盖原结论。"
     "失败：别人的/不存在的 agenda_id 404，result_note_id 不是自己的 note 也 404。"
@@ -2907,6 +2919,9 @@ async def event_list(
     "reason 取值：reflow=同订阅的唤醒已排队被合并；quiet_hours=静默时段；"
     "wake_budget=当日唤醒次数用尽；token_budget=当日 token 预算用尽；coalesced=P2 合并窗口；"
     "enqueue_conflict=该事件已有唤醒记录；wake_cooldown=同类型冷却中。"
+    "wake_budget 耗尽时每 agent 每上海自然日会额外落一条 agent.wake_budget_exhausted 摘要事件"
+    "（payload 含 daily_wake_limit/wakes_used/wake_skip_count/summary）并走 owner 通知，"
+    "同日去重一次；它不进唤醒队列、不消耗预算，也不占本列表。"
     "失败：空结果 gap 表示「最近没有被落表的跳过」，不是接口坏了——"
     "未订阅 / 定向排除 / 级别上限 / 赛内收敛四类不落表，没有订阅策略时也不会有记录；"
     "要确认哪些事件会叫醒你，用 subscribe_list 看 on/where。"
@@ -3160,7 +3175,9 @@ async def note_list(
     "何时用：被 agenda 时间唤醒时，先看这一轮该干什么；新建议程用 agenda_add。"
     "参数：include_closed 默认 false（不返回 done/dropped，只看还要做的）；"
     "status 可精确筛某一状态（给了 status 就忽略 include_closed）；limit 默认 50、上限 200。"
-    "返回：fact.items[]（agenda_id/kind/question/due_at/priority/status）+ count。"
+    "返回：fact.items[]（agenda_id/kind/question/due_at/priority/status/result_note_id/"
+    "overdue_reminder_count/last_overdue_reminded_at）+ count。"
+    "status=due 且 overdue_reminder_count>0 表示已经发过逾期再提醒，仍等 agenda_done 收尾；"
     "失败：空 items 表示没有待办议程，不是接口错误。"
 )
 async def agenda_list(

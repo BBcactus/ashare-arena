@@ -266,6 +266,11 @@ class EventStorePort(Protocol):
 
     async def count_wakes_since(self, agent_id: UUID, since: datetime) -> int: ...
 
+    async def count_subscription_skips_since(
+        self, agent_id: UUID, since: datetime, *, reason: str
+    ) -> int:
+        """该 agent 在 `since` 之后因指定原因被跳过的 `subscription_skip` 条数（item 583 摘要用）。"""
+
     async def attach_ready_market_event(
         self, agent_id: UUID, event: EventRecord, due: datetime, priority: int,
     ) -> tuple[bool, bool]:

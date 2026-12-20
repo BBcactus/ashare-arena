@@ -100,8 +100,16 @@ def _first_trigger_for(commitment: Commitment) -> datetime:
 
     每交易日承诺的「下一次」由 `AgendaDispatcher` 在本次触发后单独落库；重试如果
     发生在触发之后，今天/明天的行已经存在，按原 `due_at` 回查即可。这里绝不能
-    顺手 `next_occurrence_at`，否则一次重试会多排一天。
+    顺手取「当前之后的下一次」，否则一次重试会多排一天。周度承诺的首次触发可能
+    因配置周几 / 非交易日顺延而晚于锚点 `due_at`，但只由锚点本身确定，不随时间漂移。
     """
+    if commitment.cadence == Cadence.WEEKLY:
+        first = next_occurrence_at(
+            commitment, after=to_cn(commitment.due_at) - timedelta(microseconds=1)
+        )
+        if first is None:
+            raise InvalidArgument("找不到下一个交易日")
+        return first
     return commitment.due_at
 
 
@@ -113,6 +121,7 @@ def _commitment_id_for(
     title: str,
     due_at: datetime,
     cadence: Cadence,
+    cadence_weekday: int | None,
     execution_window: timedelta,
     required_tools: tuple[str, ...],
     required_artifacts: tuple[str, ...],
@@ -147,6 +156,9 @@ def _commitment_id_for(
         "source_message_id": source_message_id,
         "reply_message_id": reply_message_id,
     }
+    # 仅在周度承诺时加进摘要：保持旧节奏的幂等 id 不变。
+    if cadence_weekday is not None:
+        body["cadence_weekday"] = cadence_weekday
     digest = hashlib.sha256(
         json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -166,6 +178,7 @@ class CreateCommitment:
         title: str,
         due_at: datetime,
         cadence: Cadence | str = Cadence.ONCE,
+        cadence_weekday: int | None = None,
         execution_window: timedelta = timedelta(hours=1),
         required_tools: list[str] | None = None,
         required_artifacts: list[str] | None = None,
@@ -181,7 +194,24 @@ class CreateCommitment:
         try:
             cadence_value = Cadence(str(cadence))
         except ValueError:
-            raise InvalidArgument("cadence 只能是 once / every_trading_day") from None
+            raise InvalidArgument(
+                "cadence 只能是 once / every_trading_day / weekly"
+            ) from None
+        if cadence_value == Cadence.WEEKLY:
+            if (
+                isinstance(cadence_weekday, bool)
+                or cadence_weekday is None
+                or not 1 <= cadence_weekday <= 7
+            ):
+                raise InvalidArgument(
+                    "周度承诺必须给出 cadence_weekday（1=周一…7=周日）",
+                    code="commitment.invalid_cadence_weekday",
+                )
+        elif cadence_weekday is not None:
+            raise InvalidArgument(
+                "只有 weekly 承诺才能给 cadence_weekday",
+                code="commitment.invalid_cadence_weekday",
+            )
         title_text = _require_text(
             title, field="承诺内容", limit=MAX_COMMITMENT_TITLE_CHARS
         )
@@ -238,6 +268,7 @@ class CreateCommitment:
             title=title_text,
             due_at=due,
             cadence=cadence_value,
+            cadence_weekday=cadence_weekday,
             execution_window=execution_window,
             required_tools=tools,
             required_artifacts=artifacts,
@@ -314,6 +345,7 @@ class CreateCommitment:
             due_at=due,
             execution_window=execution_window,
             cadence=cadence_value,
+            cadence_weekday=cadence_weekday,
             required_tools=tools,
             required_artifacts=artifacts,
             data_window=(
@@ -327,7 +359,8 @@ class CreateCommitment:
             created_by=created_by,
         )
         # 每交易日：周末 / 节假日不虚排一行；第一次实际触发顺延到下一个交易日。
-        first_trigger = due
+        # 周度：首次触发落在锚点当周或之后的配置周几（非交易日顺延），不直接用锚点。
+        first_trigger = _first_trigger_for(commitment)
         if cadence_value == Cadence.EVERY_TRADING_DAY and not is_trading_day(due.date()):
             candidate = next_occurrence_at(commitment, after=current)
             if candidate is None:
@@ -341,6 +374,7 @@ class CreateCommitment:
             room_id=room_id,
             title=title_text,
             cadence=cadence_value,
+            cadence_weekday=cadence_weekday,
             due_at=due,
             execution_window_seconds=int(execution_window.total_seconds()),
             required_tools=tools,
@@ -631,6 +665,7 @@ class RescheduleCommitment:
         title: str,
         due_at: datetime,
         cadence: Cadence | str = Cadence.ONCE,
+        cadence_weekday: int | None = None,
         execution_window: timedelta = timedelta(hours=1),
         required_tools: list[str] | None = None,
         required_artifacts: list[str] | None = None,
@@ -655,6 +690,7 @@ class RescheduleCommitment:
             title=title,
             due_at=due_at,
             cadence=cadence,
+            cadence_weekday=cadence_weekday,
             execution_window=execution_window,
             required_tools=required_tools,
             required_artifacts=required_artifacts,
@@ -813,6 +849,7 @@ def _commitment_dict(commitment: Commitment) -> dict:
         "commitment_id": commitment.commitment_id,
         "title": commitment.title,
         "cadence": commitment.cadence.value,
+        "cadence_weekday": commitment.cadence_weekday,
         "due_at": _iso(commitment.due_at),
         "execution_window_seconds": int(commitment.execution_window.total_seconds()),
         "required_tools": list(commitment.required_tools),

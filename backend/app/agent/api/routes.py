@@ -634,8 +634,8 @@ async def close_agenda(agenda_id: int, body: CloseAgendaBody, identity: AgentIde
 async def done_agenda(agenda_id: int, body: DoneAgendaBody, identity: AgentIdentityDep):
     """收尾一件惦记的事：pending/due → done，重复调用幂等。
 
-    不调它议程会一直挂在 `due`：`agent.agenda_due` 同一条只派发一次唤醒，
-    不会再把这件事顶到你眼前，但记忆快照里会一直占位。
+    不调它议程会一直挂在 `due`：首轮 `agent.agenda_due` 之后，逾期扫描会在宽限期后
+    按间隔再次投递 `agent.agenda_due`（有上限），直到这里收尾或议程被取消/撤权。
     """
     async with session_scope() as session:
         fact = await CloseAgenda(SqlAgentRepository(session)).execute(

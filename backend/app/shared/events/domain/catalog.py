@@ -66,6 +66,10 @@ EVENT_SEVERITY: dict[str, int] = {
     "trading.auction_settled": int(Severity.P1),
     # agent（agent 自身）
     "agent.agenda_due": int(Severity.P1),
+    # 唤醒预算耗尽可见信号（item 583）：当日唤醒次数已达上限、P1/P2 事件被拦在
+    # wake_queue 外时，每 agent 每日发一条。P2 且不默认订阅——它是给 owner/后台看的
+    # 摘要，本身不唤醒 agent（发布时 `wake_agents=False`），避免递归消耗同一预算。
+    "agent.wake_budget_exhausted": int(Severity.P2),
     # 生命周期：解绑（换引擎）/ 删除 / 启停用，定向给该 agent 的 listener 做本地清理或停跑
     "agent.unbound": int(Severity.P1),
     "agent.deleted": int(Severity.P0),
@@ -209,6 +213,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     ),
     # agent（agent 自身）
     "agent.agenda_due": EventLabel("议程到期", "agent 自己排的议程到点"),
+    "agent.wake_budget_exhausted": EventLabel(
+        "唤醒预算耗尽", "agent 当日唤醒次数已达上限，后续事件已落库但未入唤醒队列"
+    ),
     "agent.unbound": EventLabel("解绑引擎", "agent 与 CLI 引擎解绑（换引擎前先断开）"),
     "agent.deleted": EventLabel("Agent 已删除", "agent 被软删除，本地要清目录"),
     "agent.status_changed": EventLabel("Agent 启停", "owner 暂停或恢复 agent 的唤醒"),
@@ -354,6 +361,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "trading.auction_settled": "trading",
     # agent（agent 自身）——agent 动作 / 平台判定 / owner 操作
     "agent.agenda_due": "scheduler",
+    "agent.wake_budget_exhausted": "system",
     "agent.unbound": "human",
     "agent.deleted": "human",
     "agent.status_changed": "human",
@@ -436,6 +444,9 @@ MAX_SELF_TRIGGERS_PER_DAY = 3
 #: 任务派发事件：必须由 `AssignTask` 产生（先落 `agent_task` 行），
 #: 外部 `POST /events` 不能伪造（见 `domain/producer.py` 的例外集）。
 TASK_ASSIGNED_TYPE = "agent.task_assigned"
+
+#: 唤醒预算耗尽信号（item 583）：每 agent 每上海自然日至多一条，不默认订阅、不唤醒 agent。
+WAKE_BUDGET_EXHAUSTED_TYPE = "agent.wake_budget_exhausted"
 
 
 def self_trigger_quota_key(origin: str, day_iso: str) -> str:

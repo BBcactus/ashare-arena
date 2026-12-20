@@ -740,6 +740,7 @@ export type NotificationKind =
   | "anomaly"
   | "listener"
   | "system_alert"
+  | "wake_budget"
   | "test";
 
 export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
@@ -749,6 +750,7 @@ export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
   anomaly: "异常",
   listener: "执行端",
   system_alert: "数据告警",
+  wake_budget: "唤醒预算",
   test: "测试消息",
 };
 

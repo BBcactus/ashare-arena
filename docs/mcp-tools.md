@@ -264,15 +264,14 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 三之八、选股（screen）
 
-结构化选股引擎：一个 DSL 扫全市场，前端 REST 与 agent MCP 共用同一份查询引擎
-（MCP 只转 REST，不直连数据库）。设计与字段全表见 `docs/design/stock-screener-design.md`。
+结构化选股：同 DSL 扫全市场（REST/MCP 共用，MCP 转 REST）。表见 `docs/design/stock-screener-design.md`。
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
 | 94 | `screen_fields` | category?（quote/flow/valuation/sector/profile）、phase?（P0/P1/P2） | fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/queryable/sortable/groupable/description）+ count + value_notes |
-| 95 | `screen_query` | **query**、account_id? | 传 account_id 套用该账户 require_limit_up_within（account_context/constraints）；不传也自动准备场景记忆（习惯不过滤候选）；limit_up_seal_60d 三态。`query.live=true` 走盘中实时选股（见下节「盘中实时模式」） |
-| 96 | `screen_explain` | **query**、account_id? | 传 account_id 附 account_context/account_constraints/excluded_by_account_constraints[]（not_met|unverified、窗口、hit_dates、gap/reason），empty_reason=account_constraint.excluded |
-| 97 | `screen_result_submit` | **request_id**、**status**（parsed/rejected/failed）、query?（DSL）、conditions?、unparsed?、confidence?、note? | 更新后的 `screen_request` 单条（status/query/conditions/unparsed/…）+ `deduped`；rejected 缺 unparsed 422，内容不同重复提交 409 |
+| 95 | `screen_query` | **query**、account_id? | account_id 套 require_limit_up_within（context/constraints）；不传也备场景记忆（习惯不过滤）；limit_up_seal_60d 三态。`query.live=true` 走实时（见「三之八附」） |
+| 96 | `screen_explain` | **query**、account_id? | account_id 附 context/constraints/excluded_by_account_constraints[]（not_met|unverified、窗口、hit_dates、gap/reason），empty_reason=account_constraint.excluded |
+| 97 | `screen_result_submit` | **request_id**、**status**（parsed/rejected/failed）、query?（DSL）、conditions?、unparsed?、confidence?、note? | 更新 `screen_request` 单条（status/query/conditions/unparsed/…）+ `deduped`；rejected 缺 unparsed 422，内容不同重复提交 409 |
 
 DSL 形状（`query` 的内容）：
 
@@ -318,40 +317,6 @@ DSL 形状（`query` 的内容）：
   `sector.membership_as_of_today`。动态板块（昨日涨停/高换手…）默认参与，但
   `items[].indicators.<field>` 里返回 `dynamic: true`（前端可过滤）。无板块归属/板块当日无行情
   → 字段 null 进 `missing`，不返回 0。
-- **盘中实时模式（`live: true`，query 顶层键）**：仅在连续竞价时段（09:30–11:30 / 13:00–14:57）
-  且交易日历判定为交易日的盘中可用；不用等 15:10 日线与 15:32 指标物化。语义是「以 T-1 及之前
-  日线 + 当日实时快照现算」：`vol_mult_20`/`box_high_20`/`box_low_20`/`box_amp_20` 的窗口仍是
-  `T-20..T-1`（**不含当日**，与盘后物化同一 `compute_indicators` 公式），`box_days_20` 按连续
-  振幅达标天数（含自定义 `amp_cap`），`sector_change_pct`/`sector_main_net`/`sector_rank` 取当日
-  板块实时 tick 回落。**半日累计量口径**：`volume`/`amount`/`vol_mult_20` 的分子是截至快照的
-  当日累计量（`volume` 单位股），会随时间变大，不是全天成交量。`live` 与 `trade_date` 互斥
-  （同时传 → `screen.live.trade_date_forbidden`）。结果 `fact` 带 `trade_date`（今日）、
-  `is_exact_date=true`、`fact.live{trade_date,prev_trade_date,now,quote_as_of,
-  quote_max_age_seconds,coverage{requested,quotes,missing_quotes,ratio,failed_batches,
-  empty_codes,stale_quotes,with_as_of,missing_as_of},sector{status,as_of,membership_fallback},
-  gaps[],semantics{...}}`，`as_of` = 快照 `f124` 最大值（不是 `now()`）。快照每 10 秒进程内缓存
-  （single-flight），全市场一次分页取数再按请求代码过滤。
-  **实时可用字段**：身份/属性（`code/name/board/concept/is_st/list_days/float_share`）、行情价量
-  （`close/open/high/low/prev_close/change_pct_1d/3d/5d/volume/amount/turnover_rate/amplitude/
-  gap_pct/volume_ratio/float_cap`）、涨跌停状态（`is_limit_up/is_limit_down/is_suspended`）、
-  全部物化 P1（`ma*`/`ema*`/`vol_ma*`/`vol_mult*`/`change_pct_*d`/`up_from_low*`/
-  `drawdown_from_high*`/`box_*`/`box_days*`）与对应截面排名（`rank_*`/`pct_rank_*`）、板块聚合
-  `sector_change_pct`/`sector_main_net`/`sector_rank`。**不支持**（`where`/`order_by` 使用会报
-  `screen.live.unsupported_field`；仅出现在 `include` 或默认展示时字段为 `null`，`items[].missing`
-  记 `<field>.live_unavailable`，不会拿 T-1 旧值冒充今日）：资金流 `main/super/big/small_*`、
-  `pe_ttm/pb/total_cap`、涨停/炸板池细节 `zt_stat/board_count/break_count/first_seal_time/
-  last_seal_time/seal_amount/seal_ratio`、`sector_zt_count/sector_crowd/sector_water_30`、
-  龙虎榜 `lhb_*`、`limit_up_seal_60d`。账户 `account_id` 约束与 `live: true` 不兼容
-  （`screen.live.constraints_unsupported`）。半日量/实时快照**只进响应，不写入 `kline_daily`、
-  `fact_indicator_daily`、`screen_live_hit`**。错误码：`screen.live.outside_session`（非连续竞价）、
-  `screen.live.not_trading`（非交易日）、`screen.live.unavailable`（实时端口/日历未注入）、
-  `screen.live.calendar_unavailable`、`screen.live.history_missing`（取不到 T-1 历史）、
-  `screen.live.universe_empty`、`screen.live.quotes_unavailable`（行情源整批失败）、
-  `screen.live.no_quotes`、`screen.live.quote_stale`（多数快照超过 180s）、
-  `screen.live.unsupported_field`、`screen.live.constraints_unsupported`、
-  `screen.live.trade_date_forbidden`；部分缺快照/过期/板块 tick 不新鲜时照常返回并带 `gap`
-  （`screen.live.quotes_partial`/`quote_stale_partial`/`quote_as_of_missing`/
-  `sector_tick_stale`/`sector_tick_missing`），不伪造 0。
 - **P1 的空值也是三值逻辑**：历史不足 `min_bars`、停牌/次新当日无 bar → 字段为 null 并进 `missing`，
   不会当 0 命中；`box_days_*` 只有「窗口内没有一段振幅达标」才是 0。当日物化没跑时整批 P1 字段
   返回 `indicator.not_ready`（跑 `python -m scripts.backfill_indicators --apply` 或等 15:32 调度）。
@@ -416,6 +381,46 @@ P1 常见短语 → 条件（窗口口径见上）：
 `lhb_active_net_{n}d`（评级 S/A/B 活跃席位=游资净额）、`lhb_on_board_days_{n}`（上榜天数，同日多条记 1 天）。
 窗口内个股没上榜 = 0；**全市场某日没有任何龙虎榜数据** = 该窗口字段 null 且 `items[].missing`
 追加 `lhb.not_collected`（缺口不当「没上榜」）。
+
+## 三之八附、选股盘中实时模式（live）
+
+> 口径与错误码：`screen_query(live=true)` 的盘中实时选股模式。
+
+- **盘中实时模式（`live: true`，query 顶层键）**：仅在连续竞价时段（09:30–11:30 / 13:00–14:57）
+  且交易日历判定为交易日的盘中可用；不用等 15:10 日线与 15:32 指标物化。语义是「以 T-1 及之前
+  日线 + 当日实时快照现算」：`vol_mult_20`/`box_high_20`/`box_low_20`/`box_amp_20` 的窗口仍是
+  `T-20..T-1`（**不含当日**，与盘后物化同一 `compute_indicators` 公式），`box_days_20` 按连续
+  振幅达标天数（含自定义 `amp_cap`），`sector_change_pct`/`sector_main_net`/`sector_rank` 取当日
+  板块实时 tick 回落。**半日累计量口径**：`volume`/`amount`/`vol_mult_20` 的分子是截至快照的
+  当日累计量（`volume` 单位股），会随时间变大，不是全天成交量。`live` 与 `trade_date` 互斥
+  （同时传 → `screen.live.trade_date_forbidden`）。结果 `fact` 带 `trade_date`（今日）、
+  `is_exact_date=true`、`fact.live{trade_date,prev_trade_date,now,quote_as_of,
+  quote_max_age_seconds,coverage{requested,quotes,missing_quotes,ratio,failed_batches,
+  empty_codes,stale_quotes,with_as_of,missing_as_of},sector{status,as_of,membership_fallback},
+  gaps[],semantics{...}}`，`as_of` = 快照 `f124` 最大值（不是 `now()`）。快照每 10 秒进程内缓存
+  （single-flight），全市场一次分页取数再按请求代码过滤。
+  **实时可用字段**：身份/属性（`code/name/board/concept/is_st/list_days/float_share`）、行情价量
+  （`close/open/high/low/prev_close/change_pct_1d/3d/5d/volume/amount/turnover_rate/amplitude/
+  gap_pct/volume_ratio/float_cap`）、涨跌停状态（`is_limit_up/is_limit_down/is_suspended`）、
+  全部物化 P1（`ma*`/`ema*`/`vol_ma*`/`vol_mult*`/`change_pct_*d`/`up_from_low*`/
+  `drawdown_from_high*`/`box_*`/`box_days*`）与对应截面排名（`rank_*`/`pct_rank_*`）、板块聚合
+  `sector_change_pct`/`sector_main_net`/`sector_rank`。**不支持**（`where`/`order_by` 使用会报
+  `screen.live.unsupported_field`；仅出现在 `include` 或默认展示时字段为 `null`，`items[].missing`
+  记 `<field>.live_unavailable`，不会拿 T-1 旧值冒充今日）：资金流 `main/super/big/small_*`、
+  `pe_ttm/pb/total_cap`、涨停/炸板池细节 `zt_stat/board_count/break_count/first_seal_time/
+  last_seal_time/seal_amount/seal_ratio`、`sector_zt_count/sector_crowd/sector_water_30`、
+  龙虎榜 `lhb_*`、`limit_up_seal_60d`。账户 `account_id` 约束与 `live: true` 不兼容
+  （`screen.live.constraints_unsupported`）。半日量/实时快照**只进响应，不写入 `kline_daily`、
+  `fact_indicator_daily`、`screen_live_hit`**。错误码：`screen.live.outside_session`（非连续竞价）、
+  `screen.live.not_trading`（非交易日）、`screen.live.unavailable`（实时端口/日历未注入）、
+  `screen.live.calendar_unavailable`、`screen.live.history_missing`（取不到 T-1 历史）、
+  `screen.live.universe_empty`、`screen.live.quotes_unavailable`（行情源整批失败）、
+  `screen.live.no_quotes`、`screen.live.quote_stale`（多数快照超过 180s）、
+  `screen.live.unsupported_field`、`screen.live.constraints_unsupported`、
+  `screen.live.trade_date_forbidden`；部分缺快照/过期/板块 tick 不新鲜时照常返回并带 `gap`
+  （`screen.live.quotes_partial`/`quote_stale_partial`/`quote_as_of_missing`/
+  `sector_tick_stale`/`sector_tick_missing`），不伪造 0。
+
 
 ## 三之九、选股回测（screen backtest）
 
@@ -503,7 +508,7 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 | 34 | `desk_get` | — | 工作台：thesis/watchlist/open_questions/constraints |
 | 35 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
 | 36 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |
-| 37 | `agenda_done` | agenda_id, result_note_id? | 收尾一件惦记的事：pending/due → done。执行完就调，否则一直挂未结议程并占记忆快照；重复调用幂等（`changed=false`，不覆盖原结论） |
+| 37 | `agenda_done` | agenda_id, result_note_id? | 收尾议程：pending/due → done；执行完即调（否则挂未结并占记忆快照；到期未收尾按间隔被逾期提醒再次唤醒，有上限），收尾后停止提醒；重复幂等（`changed=false`，不覆盖结论） |
 | 38 | `note_add` | claim, evidence, confidence, subject?（省略取 claim 前 24 字） | append-only，写错只能再写一条更正 |
 | 39 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
 | 40 | `plan_update` | plan_id, status, reason? | draft→active→triggered→executed，或置 invalidated/expired；`reason` 可选，写进计划状态时间线（owner 在「记忆」tab 能看到） |
@@ -520,10 +525,10 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 43 | `watchlist_get` | source?, include_expired=False | 我的自选池（source=agent 自己建 / user owner 建）；默认只返回未过期项，include_expired=true 才带已过期历史项；配套 watch_create/watch_cancel |
+| 43 | `watchlist_get` | source?, include_expired=False | 我的自选池（source=agent 自建 / user owner 建）；默认仅未过期项，include_expired=true 带过期历史项；配套 watch_create/watch_cancel |
 | 44 | `plan_list` | status?, limit=50 | 我的计划列表；status 省略=全部，limit 1–200 |
 | 45 | `note_list` | subject?, limit=50 | 我的笔记（append-only，时间倒序）；limit 1–200 |
-| 46 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不返回 done/dropped，给 status 时精确筛（忽略 include_closed） |
+| 46 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不含 done/dropped，传 status 精确筛（忽略 include_closed）；项含 `overdue_reminder_count` / `last_overdue_reminded_at` |
 | 47 | `memory_search` | q, tags?, status?, limit=20, source=topic, path_prefix? | 检索**自己**的 `memory/**/*.md`：q 子串匹配标题/description/正文（不区分大小写）；tags 多标签 AND；status 默认 active（`archived`/`outdated`/`superseded` 是旧结论，回看旧账才显式传；`superseded` 只出现在会话摘要）；只读、不返回全文（snippet 是命中点上下文，全文自己 Read `path`）。`source=topic`（默认）只看主题记忆，**不含会话摘要**；`session` 只看 `memory/session/`；`all` 两者都看。`path_prefix` 可再收窄到某个目录 |
 | 99 | `session_search` | q, scope=private, room_id?, since?, until?, role?, limit=20, offset=0, context=1 | 在**自己本来可见**的对话里按原话检索：`scope=private` 查与 owner 的私聊，`scope=room` 查指定群房间（必须是该房间成员，否则 404）。返回 `message_id`/`role`/`created_at`/`snippet`/`line`/`conversation_id`/`room_id`/`recalled`/`context_count` + 邻近上下文片段；**只给片段不给全文**，`system`、进度与内部工具原文不在检索范围。已撤回的标 `recalled=true`，属历史证据，不能当现行指令。关键词是 PG 子串匹配（中文可用），**无向量/Embedding** |
 | 48 | `memory_file_delete` | path | 删除**自己**的一份记忆文件服务端快照（幂等）：`deleted=false` 表示服务端本来就没有，仍算成功、不要重试；只删快照不碰本地文件，归档到 `memory/archive/` 后调它，下次唤醒才不会把原文补回来 |
@@ -534,12 +539,12 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 
 参数边界：
 - `watch_create.code`：6 位个股 / 指数短键 / `market`；其它 400 不落库，非个股 `conditions` 必填。
-- `watch_create.conditions`：阈值 `{metric,op,value}`（个股再加 `volume_ratio` 量比倍数；指数/广度同前，`op` 四条，多条 AND）与事件 `{event}`（仅个股，`first_seal/re_seal/broken_board/seal_ratio_drop`，多条 OR，可与阈值混用；状态派生、跨日重置、每事件每日一次；详见 glossary watch）。
+- `watch_create.conditions`：阈值 `{metric,op,value}`（多条 AND；个股另有 `volume_ratio`）与事件 `{event}`（仅个股，多条 OR，可混用）：`first_seal/re_seal/broken_board/seal_ratio_drop`，状态派生、跨日重置、每事件每日一次；详见 glossary watch。
 - 自省类工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
 - `memory_search` 只搜 `memory/**/*.md` 主题记忆（不含 `MEMORY.md` 索引、`AGENTS.md` / `SOUL.md` 工作区约定、`*.server.md` 冲突副本）；status 缺省 `active`，传 `archived` / `outdated` / `superseded` 才回看旧结论（最后一项只出现在摘要）；空 `items` 表示没记过这件事，不是接口错误。关键词匹配是**确定性**的（子串，不做语义/向量检索），同样查询永远同样结果。会话摘要在 `memory/session/`，默认索引与主题检索都**不**包含它；显式 `source=session` 才查（摘要只是派生材料，原话用 `session_search`）。
 - `session_search` 的服务端作用域先于关键词：私聊只查当前 agent 自己的 `chat_message`，群聊先校验「房间属于该 owner 且 agent 是成员」，缺失/伪造 `room_id` 一律 404；`since`/`until` 是消息时间边界，`role` 只接受 `user`/`agent`，`limit` ≤50、`context` 0–2。
-- `watchlist_get.source`：`agent` / `user`，省略=全部；`include_expired` 默认 `false`，仅返回未过期项（过期项不评估、不唤醒），`true` 才连过期历史项一起返回（补建盯盘前查重用）。
-- `agenda_list.include_closed=false` 时先取满 200 条再过滤已关闭项、裁到 `limit`；`status` 只能是 `pending|due|done|dropped`。
+- `watchlist_get.source`=`agent|user`（省略=全部）；`include_expired=false` 只回未过期项，`true` 连过期历史（补建查重用）。
+- `agenda_list.include_closed=false` 先取满 200 条再滤已关闭项、裁到 `limit`；`status` 仅 `pending|due|done|dropped`；due 项看 `overdue_reminder_count` / `last_overdue_reminded_at`，处理完须 `agenda_done`，否则按间隔再提醒（有上限）。
 - 写操作仍走 `agenda_add` / `agenda_done` / `note_add` / `plan_create` / `plan_update` / `watch_create` / `watch_cancel`；读接口用来接上一天没做完的事，别重复创建。
 - `agenda_done` 收尾的议程不出现在 `agenda_list` 默认结果里（`include_closed=false`）；要回看已收尾的传 `include_closed=true` 或 `status=done`。
 
@@ -572,14 +577,14 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 103 | `commitment_add` | title, due_at, cadence=once, required_tools?, required_artifacts?, execution_window_seconds=3600, source_message_id? | 排一条**可核验**承诺：到点必须实际调用指定只读工具 / 产出指定产物才算完成。`cadence=once` 必须落在交易日；`every_trading_day` 每个交易日单独排一次（下次触发由调度层另落议程，不是一条议程重复投）。`required_tools` 只认已登记内置只读工具与 owner 已授权自建工具（先查 `commitment_tools`），未授权 403 `commitment.tool_not_authorized`。返回 `scheduled/next_trigger_at/scheduling_status/reasons/reason_text/agenda_id`；**`scheduled=false` 时不能说「已安排」** |
+| 103 | `commitment_add` | title, due_at, cadence=once, cadence_weekday?, required_tools?, required_artifacts?, execution_window_seconds=3600, source_message_id? | 排一条**可核验**承诺：到点必须实际调用指定只读工具 / 产出指定产物才算完成。`cadence=once` 必须落在交易日；`every_trading_day` 每个交易日单独排一次；`weekly` 必须带 `cadence_weekday`（ISO 1=周一…7=周日），按 `due_at` 的北京时刻每周该周几触发一次，首次取不早于 `due_at` 上海日期的配置周几、遇非交易日顺延下一交易日，下一次从下一周配置周几重算（已取消/替代的承诺不再投）。`cadence_weekday` 非 `weekly` 传了会被拒（`commitment.invalid_cadence_weekday`）。`required_tools` 只认已登记内置只读工具与 owner 已授权自建工具（先查 `commitment_tools`），未授权 403 `commitment.tool_not_authorized`。返回 `scheduled/next_trigger_at/scheduling_status/reasons/reason_text/agenda_id`；**`scheduled=false` 时不能说「已安排」** |
 | 104 | `commitment_list` | limit=20（1–100） | 我的承诺 + 每次到点的履约判定：`items[].commitment` + `occurrences[]`（`status`/`status_text`/`reason_text`/`run_ids`/`tool_call_ids`/`artifact_ids`/`verified`）。声明、`wake_done=acted`、`agenda_done`、自由文本、过往同名调用都不能单独把一次履约抬成 `fulfilled`；证据轨迹不可用给 `unproven`，不伪造成 `missed` |
 | 105 | `commitment_cancel` | commitment_id | 取消承诺：未来 pending 议程一并撤掉，已发生的证据保留；重复取消 / 已被改期替代返回冲突，不要重试 |
 | 106 | `commitment_reply` | commitment_id, reply_message_id | 把承诺关联到具体答复消息 id，用于追溯「当时怎么答应的」；只认本 agent 的消息，不猜最近一句 |
 | 107 | `commitment_tools` | — | 可用于承诺的只读工具：内置只读清单 + owner 已授权的自建工具名。commit 前先查，未登记 / 未授权会被拒，不会执行聊天里的任意命令 |
 
 参数边界：
-- `commitment_add.due_at` 必须是未来时间（同 `agenda_add`，省略时区按 +08:00），最远 30 天；`once` 落在非交易日 → 422 `commitment.trigger_not_trading_day`。
+- `commitment_add.due_at` 必须是未来时间（同 `agenda_add`，省略时区按 +08:00），最远 30 天；`once` 落在非交易日 → 422 `commitment.trigger_not_trading_day`；`weekly` 的 `cadence_weekday` 必填 1–7（布尔/越界/缺失 → 422 `commitment.invalid_cadence_weekday`），非 `weekly` 传 `cadence_weekday` 同样 422。
 - `execution_window_seconds` 是触发后的可执行窗口（60–86400 秒）：窗口外才出现的工具调用不算这次履约。
 - `required_tools` / `required_artifacts` 都可省略：没有指定工具的普通承诺仍按议程完成口径判定，不被证据规则改变。
 - 取消 / 改期后，旧议程不会被重新投递；重复回执、重连或上一轮迟到不能覆盖新实例的判定（`commitment_list` 以当前 scope + 承诺实例 + 触发时点为准）。
@@ -592,7 +597,7 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 | 53 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at? | 每轮必须收尾；混合批次逐项确认（遗漏项保留待确认、平台下一轮只补投剩余项），普通轮传 outcome。成功收尾才把本轮附带的静默期补看标为已读 |
 | 54 | `event_create` | subject_type, subject_id, payload?, reason?, room_id?, content? | 自建事件（防自激每天 ≤3 条）；带 room_id 改走群聊 @ 通道（不计日限，按每房间每小时配额） |
 | 55 | `event_list` | types?, subject_id?, limit=20, since?, after_id?, event_ids? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集；`event_ids` 逗号分隔按编号取回（此时 `limit` 至少为 id 数，最多 100；仍受可见性过滤） |
-| 56 | `wake_skip_list` | event_type?, since?, until?, limit=20 | 查「为什么没叫醒我」：读发布时被闸门拦下、没进唤醒队列的事件（`subscription_skip`），按发布时刻倒序返回 event_id/type/title/severity/subject/as_of/created_at/reason；`event_type` 支持精确（`market.limit_up`）或 `域.*`（`market.*`），`since`/`until` 按发布时刻过滤、含边界。静默期普通事件补看摘要里给的 `retrieve_since/retrieve_until` 就是用来按这个入口取回明细（返回项的 `reason` 为 `quiet_hours`）。空结果看 `gap`：未订阅/定向排除/级别上限/赛内收敛四类不落表，没有订阅策略时也没有记录 |
+| 56 | `wake_skip_list` | event_type?, since?, until?, limit=20 | 查「为什么没叫醒我」：读发布时被闸门拦下、没进唤醒队列的事件（`subscription_skip`），按发布时刻倒序返回 event_id/type/title/severity/subject/as_of/created_at/reason；`event_type` 支持精确（`market.limit_up`）或 `域.*`（`market.*`），`since`/`until` 按发布时刻过滤、含边界。`reason=wake_budget` 表示当日唤醒次数用尽；此时平台另发一条每日一次的 `agent.wake_budget_exhausted` 观测信号（`origin=system`、不入队、不耗预算，供 Owner 站内信 `wake_budget` 查看），本条跳过记录仍保留可查。静默期普通事件补看摘要里给的 `retrieve_since/retrieve_until` 就是用来按这个入口取回明细（返回项的 `reason` 为 `quiet_hours`）。空结果看 `gap`：未订阅/定向排除/级别上限/赛内收敛四类不落表，没有订阅策略时也没有记录 |
 | 57 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
 | 58 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
 | 59 | `room_noop` | room_id, reason? | 跳过群聊摘要（digest 房免 @ 的显式放弃）：只落审计、**不投事件**，所以跳过本身不会触发下一轮；不调也可以，调了 owner 能在审计里看到你为什么没回 |

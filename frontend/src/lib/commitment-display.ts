@@ -4,7 +4,11 @@
  * 服务端已经给出 `status` / `status_text` / `reason_text` / 证据 id；这里只决定
  * 用什么视觉层级和一行摘要展示，**不重新判断是否完成**。
  */
-import type { CommitmentOccurrence, CommitmentView } from "@/lib/commitment-api";
+import type {
+  CommitmentItem,
+  CommitmentOccurrence,
+  CommitmentView,
+} from "@/lib/commitment-api";
 
 export type CommitmentBadgeVariant =
   | "default"
@@ -22,6 +26,29 @@ export function commitmentStatusVariant(status: string): CommitmentBadgeVariant 
     return "secondary";
   }
   return "outline";
+}
+
+const WEEKDAY_LABELS = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+/** 承诺节奏的人话：周度带周几（ISO 1=周一…7=周日）；未知值原样回退。 */
+export function commitmentCadenceText(
+  commitment: Pick<CommitmentItem, "cadence" | "cadence_weekday">,
+): string {
+  if (commitment.cadence === "once") return "一次";
+  if (commitment.cadence === "every_trading_day") return "每个交易日";
+  if (commitment.cadence === "weekly") {
+    const weekday = commitment.cadence_weekday;
+    if (
+      typeof weekday === "number" &&
+      Number.isInteger(weekday) &&
+      weekday >= 1 &&
+      weekday <= 7
+    ) {
+      return `每周${WEEKDAY_LABELS[weekday]}`;
+    }
+    return "每周";
+  }
+  return commitment.cadence;
 }
 
 /** 这条承诺下一次什么时候触发；取消/未排程不能显示成「下次 …」。 */

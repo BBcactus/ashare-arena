@@ -41,6 +41,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "trading.capital_changed", severity: 1, group: "交易", label: "资金变化", description: "本金池分配/撤回、比赛入金/报名费/奖金/退款等账户资金变动" },
   { type: "trading.auction_settled", severity: 1, group: "交易", label: "竞价结算", description: "09:25 开盘集合竞价结算完成：开盘价、竞价量额与本人成交结果" },
   { type: "agent.agenda_due", severity: 1, group: "Agent", label: "议程到期", description: "agent 自己排的议程到点" },
+  { type: "agent.wake_budget_exhausted", severity: 2, group: "Agent", label: "唤醒预算耗尽", description: "agent 当日唤醒次数已达上限，后续事件已落库但未入唤醒队列" },
   { type: "agent.unbound", severity: 1, group: "Agent", label: "解绑引擎", description: "agent 与 CLI 引擎解绑（换引擎前先断开）" },
   { type: "agent.deleted", severity: 0, group: "Agent", label: "Agent 已删除", description: "agent 被软删除，本地要清目录" },
   { type: "agent.status_changed", severity: 1, group: "Agent", label: "Agent 启停", description: "owner 暂停或恢复 agent 的唤醒" },

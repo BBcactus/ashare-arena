@@ -62,6 +62,10 @@ class AgentCommitment(Base):
     __table_args__ = (
         Index("ix_agent_commitment_agent_due", "agent_id", "due_at"),
         Index("ix_agent_commitment_agent_owner", "agent_id", "owner_user_id"),
+        CheckConstraint(
+            "cadence_weekday IS NULL OR (cadence_weekday BETWEEN 1 AND 7)",
+            name="cadence_weekday",
+        ),
     )
 
     id: Mapped[str] = mapped_column(TEXT, primary_key=True)
@@ -71,7 +75,9 @@ class AgentCommitment(Base):
     room_id: Mapped[int | None] = mapped_column(Integer)
     title: Mapped[str] = mapped_column(TEXT, nullable=False)
     cadence: Mapped[str] = mapped_column(TEXT, nullable=False)
-    #: 一次性 = 触发时刻；每交易日 = 首日日期 + 每日时刻（北京时间解释）。
+    #: 仅 weekly 承诺使用：ISO 周几（1=周一…7=周日，北京时间）；其它节奏为 NULL。
+    cadence_weekday: Mapped[int | None] = mapped_column(SMALLINT)
+    #: 一次性 = 触发时刻；每交易日 = 首日日期 + 每日时刻；周度 = 生效锚点 + 周期时刻（北京时间解释）。
     due_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
     execution_window_seconds: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("3600")
@@ -150,6 +156,11 @@ class AgendaItem(Base):
     #: dispatcher 实际投出的事件 id；NULL + 已过期 = 确知没有可重放的唤醒。
     trigger_event_id: Mapped[int | None] = mapped_column(ID)
     dispatched_at: Mapped[datetime | None] = mapped_column(TZ)
+    #: 逾期未关闭时的再提醒计数（首次到点派发不计）与最近提醒时刻。
+    overdue_reminder_count: Mapped[int] = mapped_column(
+        SMALLINT, nullable=False, server_default=text("0")
+    )
+    last_overdue_reminded_at: Mapped[datetime | None] = mapped_column(TZ)
 
 
 class Note(Base):

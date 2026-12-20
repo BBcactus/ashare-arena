@@ -295,6 +295,13 @@ class Settings(BaseSettings):
     # watch 评估（agent 观察池命中涨跌停 → market.watch_hit 定向唤醒 owner）
     watch_eval_enabled: bool = True
     watch_eval_interval_seconds: float = 30.0
+    # 逾期议程再提醒（item 583）：议程到点投出后超过宽限期仍未 `agenda_done`，按间隔
+    # 再发 `agent.agenda_due`（走同一订阅/唤醒预算/静默路径）。最多提醒 N 次，避免无限循环。
+    agenda_overdue_reminder_enabled: bool = True
+    agenda_overdue_scan_interval_seconds: float = 60.0
+    agenda_overdue_grace_seconds: float = 1800.0
+    agenda_overdue_reminder_interval_seconds: float = 3600.0
+    agenda_overdue_max_reminders: int = Field(default=2, ge=0)
     # 随机主动唤醒（item 265）：非静默时段按指数到达抽签叫醒 agent「主动看盘」。
     # 频率两档都可由 owner 在服务端调（持仓日想更密就调小 mean / 调大 cap）；默认值保持
     # 3 次/日、mean 90min。**不进 budget**：budget 是 agent 自己能写的，防刷不能交给被限流方。

@@ -98,6 +98,10 @@ class AgendaItem:
     #: 「没能核实」的分界证据。
     trigger_event_id: int | None = None
     dispatched_at: datetime | None = None
+    #: 逾期提醒已发出的次数（首次到点派发不计）；达到上限后不再提醒，直到 agent 关闭。
+    overdue_reminder_count: int = 0
+    #: 最近一次逾期提醒的投递时刻；NULL 表示还没提醒过。用于间隔闸门与审计。
+    last_overdue_reminded_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

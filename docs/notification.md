@@ -2,7 +2,7 @@
 title: 通知通道
 aliases: [Notification, 通知]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-21
 tags: [doc/spec, domain/system]
 code_anchor: [backend/app/notification, backend/app/shared/events/application/publish.py, frontend/src/pages/NotificationsPage.tsx]
 ---
@@ -55,6 +55,7 @@ Listener 可以通过 `GET /api/v1/agent/events/stream` 接收 SSE 提示。服�
 | `contest.finished` | `contest` | 可解析到单个 Agent 时生成赛况通知 |
 | `system.listener_lost` | `listener` | 模板含最后心跳、影响与处理提示。当前失联巡检直接写事件表，详见下文 |
 | `system.data_gap`（`payload.scope="freshness"`） | `system_alert` | 日终新鲜度 fail 汇总（P5.6）：交易日、告警数 / fail 数、涉及表与任务、首条失败、处置入口；warn 只进看板不发信，同一交易日只发一条 |
+| `agent.wake_budget_exhausted` | `wake_budget` | 某 Agent 当日唤醒次数已达上限时的一次性观测信号（`PublishEvent` 发出，`wake_agents=False`，同一 Agent 每上海日一条）；标题 `[唤醒预算] <agent_name> 今日唤醒次数已用尽`，正文列日期 / 今日已唤醒 / 上限 / 今日因 `wake_budget` 跳过条数与摘要。原事件的 `subscription_skip(reason='wake_budget')` 与 `wake_skip_list` 不变，信号本身不再入队或耗预算 |
 
 **收件人解析顺序**如下，找到 Agent 后只取其 `owner_user_id`。
 
@@ -102,7 +103,7 @@ Listener 在认领后把唤醒事件放入本轮会话的上下文。用户在�
 
 ### 6.2 站内信文案与数据
 
-后端 `render(kind, payload)` 生成 `title` 与 `body`。风控模板显示规则和触发值，爆仓模板显示权益和原因，赛况模板识别结算，异常和失联模板给出处理提示，测试信会显式说明用途。分发时还在 `payload` 中保存 `agent_id`、`agent_name`、`event_type`、`event_id`、`event_severity` 和 `severity_label`。这些字段可用于把用户看到的通知与来源事实对应起来。[模板实现](../backend/app/notification/infrastructure/templates.py)
+后端 `render(kind, payload)` 生成 `title` 与 `body`。风控模板显示规则和触发值，爆仓模板显示权益和原因，赛况模板识别结算，异常和失联模板给出处理提示，唤醒预算模板显示 `day` / `wakes_used` / `daily_wake_limit` / `wake_skip_count` 与 `summary`（告知 Agent 已被限流、可查 `wake_skip_list`），测试信会显式说明用途。分发时还在 `payload` 中保存 `agent_id`、`agent_name`、`event_type`、`event_id`、`event_severity` 和 `severity_label`。这些字段可用于把用户看到的通知与来源事实对应起来。[模板实现](../backend/app/notification/infrastructure/templates.py)
 
 ## 七、排查缺字段或缺信
 
