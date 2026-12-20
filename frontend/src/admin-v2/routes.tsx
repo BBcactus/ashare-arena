@@ -208,7 +208,7 @@ const ROUTE_DEFINITIONS = [
     icon: CalendarClock,
     permission: "task:job:read",
     badge: "failedTasks",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "events",
