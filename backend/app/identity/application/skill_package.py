@@ -498,7 +498,10 @@ def _render_wake_flow(root: Path | None) -> str:
         "> 摘自 `docs/agent-wake-flow.md` §1.2–1.5；平台侧实现以服务端为准。",
         "",
     ]
-    for heading in ("1.2 主链路", "1.3 时间与权限口径", "1.4 失败与收尸", "1.5 超时按任务类型分档"):
+    # §1.4「失败与收尸」是平台侧回收/死信/重放的操作口径（wake-reap、管理端 requeue），
+    # agent 只按本文口径回报收尾，用不上这些步骤；摘进来会撑破 10KB 预算，
+    # 所以只留文末一行指针，需要排查时去读 docs。
+    for heading in ("1.2 主链路", "1.3 时间与权限口径", "1.5 超时按任务类型分档"):
         section = _section(flow, heading) if flow else ""
         section = _without_mermaid(section)
         if section:
@@ -506,6 +509,9 @@ def _render_wake_flow(root: Path | None) -> str:
     if len(parts) <= 5:
         logger.warning("skill package: wake-flow.md 没摘到任何章节")
         parts.append("见 `docs/agent-wake-flow.md`。\n")
+    parts.append(
+        "> 失败/回收/死信处置归平台（`docs/agent-wake-flow.md` §1.4），agent 不执行这些步骤。"
+    )
     return "\n".join(parts).rstrip() + "\n"
 
 

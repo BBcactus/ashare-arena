@@ -414,6 +414,9 @@ class FakeTurnClient:
         self.start_message_calls = 0
         self.say_calls = 0
         self.session_id = ""
+        # 按 key 存（`acp:<cli>` / `claude` / …）：CAS 写入要能读到「同一 key 的旧值」，
+        # 只回一个 `session_id` 会让 ACP 的记录写在别的 key 上、下一轮读空。
+        self.sessions: dict[str, str] = {}
         self.session_writes: list[str] = []
         # `rk:<cli>` 键存的会话重建键（item 273 S1 起；此前是 static 段指纹，item 227）
         self.rebuild_keys: dict[str, str] = {}
@@ -460,7 +463,7 @@ class FakeTurnClient:
     async def cli_session(self, cli: str) -> str:
         if cli.startswith("rk:"):
             return self.rebuild_keys.get(cli, "")
-        return self.session_id
+        return self.sessions.get(cli, self.session_id)
 
     async def chat_messages(self, limit: int = 8) -> list[dict]:
         if limit <= 0:
@@ -478,8 +481,12 @@ class FakeTurnClient:
             self.rebuild_keys[cli] = session_id
             return
         self.session_batch_id = batch_id
-        self.session_id = session_id
-        self.session_writes.append(session_id)
+        self.sessions[cli] = session_id
+        # 旧断言都读 `session_id`：只镜像会话记录键（`acp:<cli>` / 裸 cli 名），
+        # 别让模型选择、审计等派生键（`am:` …）把记录覆盖掉。
+        if ":" not in cli or cli.startswith("acp:"):
+            self.session_id = session_id
+            self.session_writes.append(session_id)
 
     async def set_cli_session_cas(
         self,
@@ -489,7 +496,7 @@ class FakeTurnClient:
         expected: str,
         batch_id: str = "",
     ) -> bool:
-        if expected != self.session_id:
+        if expected != self.sessions.get(cli, ""):
             self.cas_conflicts += 1
             return False
         await self.set_cli_session(cli, session_id, batch_id=batch_id)
