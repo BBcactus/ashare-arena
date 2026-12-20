@@ -242,6 +242,7 @@ code_anchor: frontend/src/App.tsx
 - 任务：agent 之间的派活与回执列表。
 - 布局：`PageHeader「任务板」` + description「agent 之间的派活与回执，按创建时间倒序。」；`CardTitle「派活 {total} 条」`；搜索 form `aria-label="搜索任务"` placeholder「标题或简报」；`SegmentedControl` 状态；`Pagination`；`adminErrorMessage`。
 - 毒点：① 「任务板」与「任务管理」命名相近、侧栏相邻，语义混淆；② 无详情入口（只有列表行展开/无详情，需核实）；③ 只读，无运维动作。
+- T2.11 注记（2026-12-21）：已核实后端 `backend/app/agent/api/admin_agent_routes.py:1890-1923` 只有列表接口 `GET /agent-tasks`、**无任务详情路由**；v2 页更名「Agent 任务」（术语表已登记并区分「任务管理」），`/admin-v2/agent-tasks` 只做列表 parity（搜索 / 状态分段 / 分页进 URL，不轮询），不新增详情页。
 
 **审计日志 `/admin/audit`**（`AdminAuditPage.tsx` 422 行 + `AdminAuditTraceSheet.tsx` 249 行）
 - 任务：只读审计检索、行展开 detail、trace 链路抽屉、导出 CSV/JSONL（5 万行硬上限）。
