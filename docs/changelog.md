@@ -11,6 +11,30 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 账户管理页（T2.1，item 598）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S2 运营与 Agent 页第一片，依赖 S0 已合入的设计系统与壳（#413–#418）。在 `frontend/src/admin-v2/` 下落地 `/admin-v2/accounts`，对齐旧 `AdminAccountsPage.tsx`(526) 的 parity #2；不改冻结/资金语义、不新增账户类型、不改后端明细接口；旧 `/admin` 保持默认可用、未改旧路由。
+- **新增/改动（均在 `frontend/src/admin-v2/`）**：
+  - `pages/accounts/account-model.ts`：纯函数（筛选 `all/personal/contest/archived`、关键词匹配 name/account_id/owner/bound_agent_ids、归属映射 owner/agent、板块文案、客户端分页 `ACCOUNTS_PAGE_SIZE=20`、动作可用性 `canEditRules/canArchiveOrRestore/canDeleteAccount/canBindAgent/canUnbindAgent` 及可见禁用原因、新建/改名校验、侧滑规则表单回填/校验/换算 `%/100`、打法 key 拆分、影响面与 toast 文案、触发条件文案、五 tab 常量）。
+  - `pages/accounts/AccountsPage.tsx`：`PageHeader`（唯一 h1「账户管理」+ LastUpdated 刷新 + 写权限才显示「新建账户」主按钮）、`FilterBar`（关键词 + 全部/个人/比赛/已归档 SegmentedControl）、`DataTable`（桌面表 + 移动卡片降级、客户端分页、sticky 操作列、行操作「明细」+ ⋯ 菜单）、`useUrlListState`（`q`/`status`/`page` 进 URL，默认 `status=all` 不落 URL）；菜单禁用项直接露出原因（比赛账户规则「比赛账户的交易规则由赛制指定」、归档/恢复/删除「比赛账户由赛制统一管理，不能归档、恢复或删除」、已归档绑定「已归档账户不能绑定 Agent」、无绑定解绑「这个账户还没有绑定 Agent」）；六态与错误统一 `adminErrorMessage`；`ArchiveAccountDialog`（归档/恢复 `ConfirmDialog tone="danger" requireReason`，原因只在前端收集、不入后端请求）、`DeleteAccountDialog`（`ConfirmDialog tone="danger" requireText={account.name}`，impact 写清不可恢复/有交易记录只能归档）；弹窗失败留窗、提交中禁用。
+  - `pages/accounts/OptionPicker.tsx`：可搜索单选列表（Button `aria-pressed` + `Check`、候选项禁用原因 `data-slot=option-picker-disabled-reason`、加载/空态走 `EmptyState`）。
+  - `pages/accounts/CreateAccountDialog.tsx` / `RenameAccountDialog.tsx` / `AgentBindingDialogs.tsx`：`FormDialog` 新建（归属人可搜索选择、账户名 ≤32 留空自动编号、初始本金 ≥1 元校验）、改名（提交中禁用、失败保留弹窗并显示 `adminErrorMessage`，修掉旧实现保存即关窗的 bug）、绑定 Agent（可搜索 agent、已绑定候选项禁用并露「已绑定」）、解绑 Agent（仅列已绑定，描述写清保留资金/持仓/流水）。
+  - `pages/accounts/AccountRulesSheet.tsx`：≥3 字段改用 `FormSheet`（单票上限/总仓上限/日亏熔断百分比 `%/100` 换算与 0–100 校验、每日最多笔数 0–1000 整数校验、允许买入板块 toggle、允许/禁买打法逗号/空白分隔、已归档提示「已归档账户的规则不参与下单」）。
+  - `pages/accounts/AccountTradeSheet.tsx`：`DetailSheet`（lg）内嵌五 tab（持仓/委托/成交/条件单/流水，`ACCOUNT_DETAIL_TAB_LABEL`），头部账户徽章 + 现金/可用/初始本金摘要；每 tab 独立查询 + `DataTable`、空态「这个账户没有{label}」、错误保留上下文「读不到这个账户的{label}：…」并带 `request_id`。
+  - `__tests__/accounts.test.ts`（40 例，SSR + 纯函数）：模型校验/筛选/分页/规则换算/条件文案；列表列与金额、URL 筛选与空态、分页越界钳制、只读权限、加载/错误 + 请求 ID、比赛/归档账户菜单禁用原因；新建/改名/绑定/解绑/归档/恢复/删除/规则弹窗的 pending 禁用、错误留窗、mutation 载荷、成功 toast 与失效 key、`onConflict` 口径；明细五 tab 内容/空态/错误/徽章。
+- **共享组件变更**：未改 `ui/*`；`api/query-keys.ts` 在 `qk.accounts` 末尾追加 `principals()`；`page-registry.ts` 追加 `accounts` loader；`routes.tsx` 只把 `accounts` 行改 `implemented: true`；`api/invalidate.ts` 复用既有 `accounts.*` 条目未改。
+- **验收/取舍**：parity #2 全项对齐；改名提交中禁用、失败留弹窗；比赛账户禁用原因可见；全部错误走 `adminErrorMessage`；旧 toast 语义（旧页无 toast 断言）在 v2 测试中按成功 toast + 失效 key 覆盖；归档/恢复按设计 §5.3 用 `requireReason`，删除用 `requireText`；移动端与桌面双渲染由既有 `DataTable` 负责。
+- **验证（本机原始结果，2026-12-21；rebase 到 `origin/develop` `86e43a31`（含 T2.2/T2.5/T2.9/T2.11 合入）后）**：
+  - `cd frontend && npm test` → tests 1122 / pass 1122 / fail 0（duration 15152.353ms，含 accounts 40 例与 isolation/routes-contract）。
+  - `npm run typecheck`（`tsc -b`）→ 退出码 0。
+  - `npm run lint` → 退出码 0：时间出口 0 违规；UI 标准「83 个图标按钮 / 30 个 Plus 图标 / 10 处命中（存量 10，新增 0）」。
+  - `npm run build` → 退出码 0：vite v6.4.6，3117 modules，`AccountsPage-CSE-M-Fu.js 35.35 kB │ gzip 10.95 kB`，`✓ built in 22.21s`（仅既有 >500 kB chunk 提示）。
+  - `python scripts/check_docs.py` → 0 error 0 warning；`cd backend && python -m scripts.check_changelog_monotonic` → 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` → 空。
+- **四视口真浏览器核对（ego-browser + 本地 mock API 18700 + 独立 Vite 5199，不动真后端/真库）**：
+  - 1440/1280/1024/375 均 `h1=账户管理`、含「稳健一号/比赛冲锋」、默认不含归档「旧账户」，无横向溢出（1440/1280/1024：scrollWidth == clientWidth == viewport；375：innerWidth 375 / scrollWidth 360 == clientWidth 360，卡片降级正常），截图 `C:/Users/Administrator/orca/shots-accounts/accounts-{1440,1280,1024,375}.png`。
+  - 另抓到新建账户 `FormDialog` 截图 `accounts-create-1440.png`（可搜索归属人 Alice/猎手一号、账户名、初始本金）、交易明细 `DetailSheet` 截图 `accounts-detail-1440.png`（五 tab 持仓/委托/成交/条件单/流水 + 贵州茅台持仓）；`⋯` 菜单在 ego-browser 中未能用合成事件展开，菜单项/禁用原因由 SSR 测试覆盖（记录为剩余风险）。
+- **剩余风险**：四视口基于 mock 数据（未登录真后台、未对真库做写操作验证）；`⋯` 菜单实开交互未在浏览器脚本中触发（SSR 断言 + 组件既有 DropdownMenu 模式）；归档/恢复 `reason` 仅前端收集、不随后端请求发送（后端 `archive/unarchive` 无 reason 契约，未改后端）。
+
 ### ✅ 已落地：管理后台 v2 Agent 任务页（T2.11，item 608）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S2 运营与 Agent 页。在 `frontend/src/admin-v2/` 下落地 `/admin-v2/agent-tasks`，对齐旧 `AdminAgentTasksPage.tsx`(227) 的 parity #20；不改旧 `/admin`（保持默认可用）、不改后端派活模型与查询口径；已核实后端 `backend/app/agent/api/admin_agent_routes.py:1890-1923` 只有 `GET /agent-tasks` 列表路由、**无任务详情接口**，因此不新增详情页。

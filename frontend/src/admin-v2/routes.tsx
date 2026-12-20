@@ -91,7 +91,7 @@ const ROUTE_DEFINITIONS = [
     label: "账户管理",
     icon: Wallet,
     permission: "account:account:read",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "capital",
