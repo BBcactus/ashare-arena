@@ -6,17 +6,24 @@
 
 1. **事件循环被同步调用阻塞**（磁盘 I/O、sqlite、zipfile、DNS…）：进程还活着，
    只是没有协程能跑——连 30s 的 HTTP 超时定时器都进不来，所以一行失败日志都没有；
-2. **整个进程没被调度**（系统挂起 / 内存抖动 / 宿主层卡顿）：连同步代码都没在跑。
+2. **整个进程没被调度**（系统冻结 / 内存抖动 / 宿主层卡顿）：连同步代码甚至看门狗
+   线程都没在跑。
 
-做法：一个 asyncio 探针协程每 `PROBE_INTERVAL_SECONDS` 给时间戳打一拍；一个守护线程
-每 `INTERVAL_SECONDS` 检查时间戳是否超过 `STALL_THRESHOLD_SECONDS` 没更新。
-判读方式看**卡顿期间有没有重复的「仍停顿」行**：
+做法：一个 asyncio 探针协程每 `PROBE_INTERVAL_SECONDS` 调 `tick()` 打一拍；一个守护线程
+每 `INTERVAL_SECONDS` 调 `check()`。两条时间线各自记账：
 
-- 线程在卡顿期间仍然每 `REPEAT_INTERVAL_SECONDS` 打出「事件循环仍停顿」→ 进程在运行、
-  线程被调度、是事件循环被同步调用按住了；
-- 只有卡顿结束后的「恢复：停顿约 Xs」一行（或首次检测＋恢复）→ 连看门狗线程都没被
-  调度，是进程 / 宿主级停顿（休眠、内存抖动、页面文件抖动）。
+- 线程侧记自己的 `_last_check`：两次 `check()` 间隔 >= `STALL_THRESHOLD_SECONDS` →
+  连看门狗线程自身都没被调度（宿主/进程级停顿，或线程被饿死），直接记一行
+  「宿主/进程级停顿约 Xs 后恢复」。即使恢复瞬间探针 `tick()` 先跑、把事件循环时间戳
+  刷成 now，也逃不过线程侧的 `_last_check`，不会误报成「事件循环被同步调用阻塞」。
+- 线程按 `INTERVAL_SECONDS` 正常运行（自身没断拍）时，才看 `_last_tick` 是否超过
+  `STALL_THRESHOLD_SECONDS` 没更新 → 事件循环被同步调用阻塞：
 
+  - 首次打「事件循环停顿中：已 X.Xs 无进展…」，卡顿持续每 `REPEAT_INTERVAL_SECONDS`
+    补一行「事件循环仍停顿：已 X.Xs 无进展…」，`tick()` 恢复后打「事件循环恢复：停顿约 Xs」；
+  - 卡顿期间有重复「仍停顿」行 → 看门狗线程一直在跑，是事件循环被同步调用按住。
+
+普通 GC / 调度抖动（< threshold）静默；每次宿主级冻结只留一行恢复记录，不刷屏。
 看门狗只写日志，不终止进程、不改业务状态；时间源与 logger 都可注入，单测不靠真等待。
 """
 
@@ -57,12 +64,22 @@ class LoopStallWatchdog:
         self._repeat_interval = repeat_interval
         self._interval = interval
         self._lock = threading.Lock()
-        self._last_tick = self._clock()
-        #: 当前这次停顿的起点（= 停顿前最后一次 tick 的时刻）；None 表示未在停顿中。
+        now = self._clock()
+        #: 事件循环探针最后一次打拍（或看门狗启动/重置）的时刻。
+        self._last_tick = now
+        #: 看门狗线程最后一次 `check()` 的时刻；用它识别线程自身被冻结/延迟。
+        self._last_check = now
+        #: 当前这次事件循环停顿的起点（= 停顿前最后一次 tick 的时刻）；None 表示未在停顿中。
         self._stalled_since: float | None = None
         self._last_report = 0.0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def _reset_locked(self, now: float) -> None:
+        self._last_tick = now
+        self._last_check = now
+        self._stalled_since = None
+        self._last_report = 0.0
 
     def tick(self) -> None:
         """事件循环存活一拍（由 asyncio 探针协程调用）。"""
@@ -74,6 +91,21 @@ class LoopStallWatchdog:
         """线程侧检查一次（单测可直接调，不必起线程）。"""
         now = self._clock()
         with self._lock:
+            thread_gap = now - self._last_check
+            self._last_check = now
+            if thread_gap >= self._threshold:
+                # 看门狗线程自身隔了 >= threshold 才被调度：宿主/进程级停顿（或线程被饿死），
+                # 不是事件循环被同步调用阻塞。恢复时 tick() 可能先跑并把 _last_tick 刷成 now，
+                # 因此必须用线程侧 _last_check 下结论；同时消费掉这段空窗，避免重复告警/误报恢复。
+                self._last_tick = now
+                self._stalled_since = None
+                self._last_report = 0.0
+                self._log.warning(
+                    "宿主/进程级停顿约 %.1fs 后恢复（看门狗线程自身也被冻结/未被调度，"
+                    "不是事件循环被同步调用阻塞）",
+                    thread_gap,
+                )
+                return
             elapsed = now - self._last_tick
             if elapsed >= self._threshold:
                 if self._stalled_since is None:
@@ -101,9 +133,7 @@ class LoopStallWatchdog:
         if self._thread is not None and self._thread.is_alive():
             return
         with self._lock:
-            self._last_tick = self._clock()
-            self._stalled_since = None
-            self._last_report = 0.0
+            self._reset_locked(self._clock())
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, name="listener-loop-watchdog", daemon=True
@@ -111,12 +141,14 @@ class LoopStallWatchdog:
         self._thread.start()
 
     def stop(self, timeout: float = 2.0) -> None:
-        """停线程并等它退出（超时不阻塞收尾）。"""
+        """停线程并等它退出（超时不阻塞收尾），并重置状态。"""
         self._stop.set()
         thread = self._thread
         self._thread = None
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
+        with self._lock:
+            self._reset_locked(self._clock())
 
     @property
     def running(self) -> bool:
