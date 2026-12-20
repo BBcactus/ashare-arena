@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 T4.1 Parity 矩阵逐行核对与缺口修复（item 614）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S4 第一片，T4.2（a11y 统一扫 + `docs/admin-console.md` 定稿）依赖本片。S0–S3 已全部合并（`origin/develop` `979802d6`），旧 `/admin` 代码仍在仓库作对照物。逐行核对 `docs/plan/admin-console-redesign-plan.md` §3 parity 矩阵 24 行与旧 `frontend/src/pages/admin/*`（36 文件 18827 行）+ `frontend/src/components/admin/*`（13 文件 2499 行）：能力 / 字段 / 筛选 / 操作 / 权限 / 错误路径 / 文案；旧 13 个 admin 测试（`frontend/src/lib/admin-*.test.ts`、`agent-tools-admin-render.test.ts`）逐条找 v2 等价覆盖或记录为显式设计差异。明确不做：不新增功能、不切默认入口、不改后端、不动旧 `/admin`。
+- **核对结论**：24/24 行 `状态=已核对`，逐行证据（测试名 · `frontend/src/admin-v2/__tests__/*.test.ts:行`）写入 plan §3 新增列；API 覆盖对照 old 144 / v2 145 导出，old-only 仅 `loginAdmin`（v2 `api/login.ts` 独立实现，等价且增 `Retry-After`/429 倒计时/`?changed=1`），v2-only `getAdminEvent`、`unlockPlatformUser`（新增能力）。旧 `admin-mutation-feedback.test.ts` toast/403 文案逐条在 `admins/users/tasks/risk/notifications.test.ts` 命中；`agent-tools-admin-render.test.ts`、`admin-agent-run-usage-render.test.ts` 语义在 `agents-config-tabs.test.ts`、`agents-asset-tabs.test.ts` 覆盖；旧 `admin-config-live.test.ts` 的 `?focus=` 高亮、10s 轮询与旧 `admin-catalog.test.ts` 全局目录检索为设计取舍差异，登记 plan §3 差异列 + §4 缺口表。
+- **补齐的小缺口（均在 `frontend/src/admin-v2/**`）**：
+  - `pages/overview/overview-model.ts`、`pages/overview/OverviewPage.tsx:157`：总览三处深链参数没人消费，修正为 v2 真实消费的参数/锚点——数据健康异常 `data-health?section=anomalies` → `data-health#anomalies`（`pages/data-health/anomalies-card.tsx` 异常卡补 `id="anomalies"`）；进行中比赛 `contests?contest=<id>` → `contests/:contestId` 走 `v2Path` detailPath（`/admin-v2/contests/:contestId`）；数据接口 `datasources?focus=auction_process` → `datasources?endpoint=auction_process`（`DatasourcesPage` 用 `?endpoint=` 开详情 Sheet）。
+  - `pages/agents/tabs/Channels.tsx:51-52,325`：未配置渠道的「去配置」仍链旧 `/admin/channels`，改为 `v2Path("channels")`（`/admin-v2/channels`，T3.2 已迁）；同步 `__tests__/agents-config-tabs.test.ts:1127` 断言。
+  - `__tests__/datasources.test.ts`（+3 例）：补数据接口开关等价覆盖——`planDatasourceToggle` 默认关→启用（覆盖提示/立即生效/请求体）与默认开→暂停；403 失败文案 `启用失败：当前管理员没有这个操作的权限，…` 与 `DatasourcesPage` 确认框接线；`ConfirmDialog` 进行中禁用、403 `role="alert"` 留框不关。
+- **文档同步**：`docs/plan/admin-console-redesign-plan.md` §2 进度表回填 S1–S3 全部 PR 合并状态 + 新增 T4.1 行；§3 parity 表新增「状态」「逐行证据」两列并更新差异列（含 #8 渠道内链改 v2、#1 三处深链、#11/#13 focus 与轮询差异）；§4 缺口表追加 7 行（旧 `?focus=`、旧全局目录检索、Config/Datasources 轮询节奏、旧通知行 `aria-haspopup="dialog"`、旧整页 500、旧开关确认「重试」按钮文案）。
+- **验证（本机原始结果）**：`cd frontend && npm test` → tests 1324 / pass 1324 / fail 0（duration 14161ms）；`npm run typecheck`（`tsc -b`）通过；`npm run lint` 时间出口 0 处违规、UI 标准 90 图标按钮 / 33 Plus / 10 处命中（存量 10，新增 0）；`npm run build` 成功（`✓ built in 11.79s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空；`isolation.test.ts` 通过（旧页与 v2 仍互不依赖）。
+- **剩余**：item 618（`admin_session` cookie Path 401）不在本任务范围；T4.2 接 a11y 统一扫（含旧通知行 `aria-haspopup="dialog"`）与 `docs/admin-console.md` 陈旧项；真实浏览器走查本轮未重跑（纯核对 + 测试层修复，渲染测试全覆盖；移交协调者四视口验收时补）。
+
 ### ✅ 已落地：管理后台 v2 Agent 详情资产/上下文类 tab（T2.8，item 605）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S2 最后一片，依赖已合入的 T2.7（`0b0a561a`/PR #438）与 T3.5 的 `MemoryTopicWrapper`/路由。补齐 Agent 详情「凭据与账单」组剩余 4 个 leaf：运行账、成本、上下文、记忆，15 个 tab 至此全部迁移；对齐旧 `pages/admin/AdminAgentsPage.tsx` 的 RunsTab/CostTab、`AdminContextTab.tsx`、`AdminAgentMemoryTab.tsx` 与 `components/admin/agent-{run-usage,prompt-sessions}.tsx` 能力 parity（plan parity #8）。旧 `/admin` 默认入口与构建不受影响；新增只在 `frontend/src/admin-v2/**`；不改后端、不改成本/上下文预算计算、不重写共用 `AgentMemoryTopicPage`、不新增依赖/CSS。

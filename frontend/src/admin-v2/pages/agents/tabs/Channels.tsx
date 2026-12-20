@@ -18,6 +18,7 @@ import {
   type AdminAgentChannelBindingPatch,
 } from "@/lib/admin-api";
 import { adminErrorMessage } from "@/lib/admin-errors";
+import { v2Path } from "../../../paths";
 import { adminInvalidationKeys } from "../../../api/invalidate";
 import { qk } from "../../../api/query-keys";
 import { useAdminMutation } from "../../../api/use-admin-mutation";
@@ -48,9 +49,6 @@ import {
 
 const CHANNELS_EMPTY_MESSAGE = "还没绑渠道；配好凭据后点上方「新增绑定」。";
 
-/** v2 的 channels 页尚未迁移（`routes.tsx` implemented=false），去配置沿用旧 `/admin/channels`。 */
-const LEGACY_CHANNELS_PATH = "/admin/channels";
-
 function providerBadgeVariant(
   state: string,
 ): "default" | "secondary" | "outline" {
@@ -66,7 +64,7 @@ function targetTypeLabel(value: string): string {
 /**
  * 消息 / 渠道（旧 `AdminAgentChannelsTab` parity；不改渠道绑定后端语义）。
  *
- * - 渠道接入状态卡片：已配置 → 「新增绑定」（`FormDialog`）；未配置 → 去旧 `/admin/channels` 配凭据；
+ * - 渠道接入状态卡片：已配置 → 「新增绑定」（`FormDialog`）；未配置 → 去 `/admin-v2/channels` 配凭据；
  * - 绑定表：回复模式 / 通知 / 启用就地 PATCH；解绑走 `ConfirmDialog`（保留绑定记录，可重新添加）；
  * - 写操作失败就地报错（`adminErrorMessage`），不关表单 / 确认框。
  */
@@ -322,7 +320,7 @@ export function ChannelsTab({ agentId }: { readonly agentId: string }) {
                     </Button>
                   ) : (
                     <Button variant="outline" size="sm" asChild>
-                      <Link to={LEGACY_CHANNELS_PATH}>去配置</Link>
+                      <Link to={v2Path("channels")}>去配置</Link>
                     </Button>
                   )}
                 </CardContent>

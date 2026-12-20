@@ -43,7 +43,7 @@ export function AnomaliesCard({
   readonly onArchive: (accountId: AccountId) => void;
 }) {
   return (
-    <Card data-slot="data-health-anomalies">
+    <Card data-slot="data-health-anomalies" id="anomalies">
       <CardHeaderRow>
         <CardTitle>
           异常

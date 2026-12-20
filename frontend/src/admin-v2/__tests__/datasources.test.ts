@@ -8,12 +8,16 @@
  * - 行可点 + 键盘（`tabindex=0` + `aria-label`）+ 移动端卡片降级（`data-mobile-layout="cards"`）；
  * - 编辑从串行 4 个 Dialog 收敛为 FormSheet + ConfirmDialog + 结果区：
  *   表单初始无改动时提交禁用、无 `title` 唯一解释、打开时不弹 Dialog；
- * - 纯函数：缺失值不给 0（`—`）、降级链顺序、草稿 diff 与 `old` 取 stored、校验区间。
+ * - 纯函数：缺失值不给 0（`—`）、降级链顺序、草稿 diff 与 `old` 取 stored、校验区间；
+ * - 启用/暂停开关：`planDatasourceToggle` 文案/请求体/toast、403 失败内联文案与 `ConfirmDialog` 接线
+ *   （等价旧 `admin-config-live.test.ts` 的 `DatasourceToggleConfirm` 断言）。
  *
  * SSR 桩：Sheet / Dialog / Tooltip / Switch 与 `@/lib/admin-api`（不发请求、不触 mutation）。
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createElement } from "react";
 import { query, renderSsr, stubSsrModule } from "./helpers/index.ts";
 import type { AdminDatasourceItem, AdminDatasourceList } from "@/lib/admin-api";
@@ -192,6 +196,9 @@ const { DatasourcesPage } = await import("../pages/datasources/DatasourcesPage.t
 const { SourceRoutingCard } = await import("../pages/datasources/SourceRoutingCard.tsx");
 const { EndpointEditSheet } = await import("../pages/datasources/EndpointEditSheet.tsx");
 const { EndpointDetailSheet } = await import("../pages/datasources/EndpointDetailSheet.tsx");
+const { ConfirmDialog } = await import("../ui/confirm-dialog.tsx");
+const { planDatasourceToggle } = await import("../../lib/datasource-toggle.ts");
+const { adminErrorMessage } = await import("../../lib/admin-errors.ts");
 const model = await import("../pages/datasources/datasource-model.ts");
 
 // ---------------------------------------------------------------------------
@@ -972,4 +979,147 @@ test("EndpointDetailSheet：loading 骨架 / 无记录空态 / 详情正文", ()
   assert.ok(detail.includes("接口"));
   assert.ok(detail.includes("采集任务"));
   assert.ok(detail.includes("默认值"));
+});
+
+// ---------------------------------------------------------------------------
+// 启用 / 暂停开关（旧 `admin-config-live.test.ts` 的 DatasourceToggleConfirm 等价覆盖）
+// ---------------------------------------------------------------------------
+
+test("planDatasourceToggle：默认关→启用（覆盖提示 + 立即生效 + 请求体）与默认开→暂停", () => {
+  // 默认关、当前未启用 → 启用
+  const enable = planDatasourceToggle(makeItem());
+  assert.equal(enable.enabling, true);
+  assert.equal(enable.actionLabel, "启用");
+  assert.equal(enable.title, "启用「竞价过程」？");
+  assert.equal(enable.currentLabel, "已暂停");
+  assert.equal(enable.nextLabel, "已启用");
+  assert.equal(enable.defaultLabel, "默认关");
+  assert.equal(enable.confirmLabel, "确认启用");
+  assert.match(enable.consequence, /保存后立即生效，无需重启/);
+  assert.match(enable.consequence, /该项默认关闭，启用后会覆盖默认值（可在配置中心历史中回滚）。/);
+  assert.equal(enable.successToast, "已启用「竞价过程」，立即生效");
+  assert.equal(enable.failurePrefix, "启用失败");
+  assert.deepEqual(enable.request, { params: { enabled: true }, old: { enabled: false } });
+
+  // 默认开、当前已启用 → 暂停
+  const pause = planDatasourceToggle(makeTencentItem());
+  assert.equal(pause.enabling, false);
+  assert.equal(pause.title, "暂停「指数实时」？");
+  assert.equal(pause.currentLabel, "已启用");
+  assert.equal(pause.nextLabel, "已暂停");
+  assert.equal(pause.defaultLabel, "默认开");
+  assert.equal(pause.confirmLabel, "确认暂停");
+  assert.match(pause.consequence, /暂停后调度会跳过该端点，正在执行的一轮会跑完。/);
+  assert.match(pause.consequence, /该项默认开启，暂停后会覆盖默认值（可在配置中心历史中回滚）。/);
+  assert.equal(pause.successToast, "已暂停「指数实时」，后续调度跳过该端点");
+  assert.equal(pause.failurePrefix, "暂停失败");
+  assert.deepEqual(pause.request, { params: { enabled: false }, old: { enabled: true } });
+
+  // stored.enabled 缺失 → old.enabled=null（不冒充 false），name 退回 description/id
+  const bare = makeItem({ kind: "", description: "", stored: {}, effective: { enabled: true } });
+  const barePlan = planDatasourceToggle(bare);
+  assert.equal(barePlan.title, "暂停「auction_process」？");
+  assert.equal(barePlan.enabling, false);
+  assert.deepEqual(barePlan.request, { params: { enabled: false }, old: { enabled: null } });
+});
+
+test("数据接口开关：403 失败文案与 DatasourcesPage 确认框接线（等价旧 DatasourceToggleConfirm）", () => {
+  const denied = Object.assign(new Error("无权限执行该操作"), { status: 403 });
+  const failure = `启用失败：${adminErrorMessage(denied)}`;
+  assert.equal(
+    failure,
+    "启用失败：当前管理员没有这个操作的权限，请联系超级管理员授权或换有权限的账号",
+  );
+
+  // 页面接线：mutation 用 planDatasourceToggle 的请求体/toast；失败不弹 toast，改写内联 error。
+  const pageSource = readFileSync(
+    resolve(import.meta.dirname, "../pages/datasources/DatasourcesPage.tsx"),
+    "utf8",
+  );
+  assert.match(pageSource, /updateAdminDatasource\(item\.id, planDatasourceToggle\(item\)\.request\)/);
+  assert.match(pageSource, /successToast: \(item\) => planDatasourceToggle\(item\)\.successToast/);
+  assert.match(pageSource, /setToggleError\(`\$\{plan\.failurePrefix\}：\$\{adminErrorMessage\(error\)\}`\)/);
+  assert.match(pageSource, /pendingLabel="处理中…"/);
+  assert.match(pageSource, /error=\{toggleError\}/);
+  assert.match(pageSource, /isPending=\{toggle\.isPending\}/);
+});
+
+test("数据接口开关确认框：进行中禁用、403 留在框内（role=alert）且主按钮仍可重点重试", () => {
+  const onOpenChange = () => {};
+  const onConfirm = () => {};
+  const plan = planDatasourceToggle(makeItem());
+  const impact = createElement(
+    "div",
+    null,
+    createElement("span", null, plan.currentLabel),
+    createElement("span", null, plan.nextLabel),
+    createElement("span", null, plan.defaultLabel),
+    createElement("p", null, plan.consequence),
+  );
+
+  const normal = renderSsr(
+    createElement(ConfirmDialog, {
+      open: true,
+      onOpenChange,
+      title: plan.title,
+      impact,
+      confirmLabel: plan.confirmLabel,
+      pendingLabel: "处理中…",
+      isPending: false,
+      error: null,
+      onConfirm,
+    }),
+    { router: false },
+  );
+  assert.match(normal, /启用「竞价过程」？/);
+  assert.match(normal, /已暂停/);
+  assert.match(normal, /已启用/);
+  assert.match(normal, /默认关/);
+  assert.match(normal, /保存后立即生效，无需重启/);
+  assert.match(normal, /确认启用/);
+  assert.match(normal, /取消/);
+  assert.doesNotMatch(normal, /处理中…/);
+  assert.doesNotMatch(normal, /role="alert"/);
+
+  const failed = renderSsr(
+    createElement(ConfirmDialog, {
+      open: true,
+      onOpenChange,
+      title: plan.title,
+      impact,
+      confirmLabel: plan.confirmLabel,
+      pendingLabel: "处理中…",
+      isPending: false,
+      error: `启用失败：${adminErrorMessage(Object.assign(new Error("x"), { status: 403 }))}`,
+      onConfirm,
+    }),
+    { router: false },
+  );
+  assert.match(failed, /data-slot="confirm-dialog-error"/);
+  assert.match(failed, /role="alert"/);
+  assert.match(
+    failed,
+    /启用失败：当前管理员没有这个操作的权限，请联系超级管理员授权或换有权限的账号/,
+  );
+  // 统一确认框不把主按钮改名「重试」，但故障时按钮仍可再次点击（能力等价）。
+  assert.match(failed, /确认启用/);
+  assert.doesNotMatch(buttonContaining(failed, "确认启用"), /disabled=""/);
+
+  const pending = renderSsr(
+    createElement(ConfirmDialog, {
+      open: true,
+      onOpenChange,
+      title: plan.title,
+      impact,
+      confirmLabel: plan.confirmLabel,
+      pendingLabel: "处理中…",
+      isPending: true,
+      error: null,
+      onConfirm,
+    }),
+    { router: false },
+  );
+  assert.match(pending, /处理中…/);
+  assert.ok(buttonContaining(pending, "处理中…").includes('disabled=""'));
+  assert.ok(buttonContaining(pending, "取消").includes('disabled=""'));
 });

@@ -5,7 +5,7 @@
  * 覆盖验收（plan §1 T2.7 / §3 parity #8）：
  * - 六个配置 tab 归入详情 6 组一级 Tab 的对应组，`?tab=...` 直达且已迁移；
  * - tools：交易开关（可写 trading.write / 恢复跟随角色 / 非交易角色只读）+ 工具目录分组搜索 + 空态；
- * - channels：provider 卡（已配置「新增绑定」/ 未配置「去配置」旧 `/admin/channels`）+ 绑定表 +
+ * - channels：provider 卡（已配置「新增绑定」/ 未配置「去配置」v2 `/admin-v2/channels`）+ 绑定表 +
  *   create/update/delete mutation 成功 toast 与失效、失败不弹 toast；
  * - subscriptions：只读（无 mutation），订阅事件 + 唤醒预算 + 默认订阅已退订提示；
  * - outputs：类型分段 + 搜索 + 列表（空态 / limit 提示 / 错误 / 非最新）与正文详情（加载 / 错误 / gap 空态 / 正文为空 / 下载复制按钮）；
@@ -1125,7 +1125,7 @@ test("渠道 tab：?tab=channels 直达，provider 卡 + 绑定表", () => {
   assert.match(text, /未配置/);
   assert.ok(findButton(html, "新增绑定"));
   assert.match(text, /去配置/);
-  assert.ok(html.includes('href="/admin/channels"'), "去配置应指向旧 /admin/channels");
+  assert.ok(html.includes('href="/admin-v2/channels"'), "去配置应指向 v2 /admin-v2/channels");
   assert.match(text, /绑定 1/);
   assert.match(text, /交易群/);
   assert.match(text, /ou_\*\*\*abc/);
