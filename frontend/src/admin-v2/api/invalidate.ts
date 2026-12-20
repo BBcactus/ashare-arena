@@ -65,6 +65,7 @@ export type AdminMutationName =
   | "users.create"
   | "users.update"
   | "users.resetPassword"
+  | "users.unlock"
   | "users.delete"
   // 角色与打法
   | "roles.create"
@@ -195,6 +196,8 @@ export const ADMIN_MUTATION_INVALIDATIONS: Readonly<
   "users.update": (context) =>
     resourceKeys(qk.users.all(), context.userId ? [qk.users.detail(context.userId)] : []),
   "users.resetPassword": (context) =>
+    resourceKeys(qk.users.all(), context.userId ? [qk.users.detail(context.userId)] : []),
+  "users.unlock": (context) =>
     resourceKeys(qk.users.all(), context.userId ? [qk.users.detail(context.userId)] : []),
   "users.delete": () => resourceKeys(qk.users.all()),
 

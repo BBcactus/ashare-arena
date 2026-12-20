@@ -499,6 +499,11 @@ export function updatePlatformUser(
   return adminRequest<PlatformUser>("PATCH", `/admin/users/${userId}`, input);
 }
 
+/** 解除用户因连续登录失败触发的临时锁定（清账号维度登录节流，来源 IP 维度自然到期）。 */
+export function unlockPlatformUser(userId: UserId) {
+  return adminRequest<PlatformUser>("POST", `/admin/users/${userId}/unlock`);
+}
+
 /** 真删：连同名下 agent / 空账户 / 会话一起清掉，confirm 必须回传用户名。 */
 export function deletePlatformUser(userId: UserId, confirm: string) {
   return adminRequest<{ id: UserId; username: string; deleted: boolean }>(
