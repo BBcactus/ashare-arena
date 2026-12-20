@@ -46,6 +46,12 @@ def send(obj):
     sys.stdout.flush()
 
 log({"event": "spawn", "pid": os.getpid(), "mode": MODE, "cli": CLI})
+sys.stderr.write(
+    "(node:123) [CLAUDE_SDK_CAN_USE_TOOL_SHADOWED] Warning: canUseTool will not be invoked\n"
+    "[llm-deepseek-account] model listing from https://api.deepseek.com/models loaded 2 model(s), skipped 0 row(s)\n"
+    "claude auth status did not answer within 5 s; the identity is not refreshed\n"
+)
+sys.stderr.flush()
 
 configs = [
     {"id": "model", "name": "Model", "type": "select", "currentValue": "m1",
@@ -278,6 +284,8 @@ async def test_native_runtime_reuses_single_process_and_session_across_turns(
         on_system_prompt=on_system_prompt,
     )
     assert first.ok, first.stderr
+    assert first.stderr == ""
+    assert "[CLAUDE_SDK_CAN_USE_TOOL_SHADOWED]" in first.debug_stderr
     assert first.session_id == "sess-native-claude_full"
     assert first.prompt_started is True
     assert first.permission_mode_requested == "bypassPermissions"
@@ -320,6 +328,11 @@ async def test_native_runtime_reuses_single_process_and_session_across_turns(
     assert len(spawns) == 1
     news = [e for e in evs if e["event"] == "method" and e["method"] == "session/new"]
     assert len(news) == 1
+    assert news[0]["params"]["_meta"] == {
+        "claudeCode": {
+            "options": {"settings": {"disableAllHooks": True}, "strictMcpConfig": True}
+        }
+    }
     assert native_runtime_count() == 1
     assert seen_sessions[0] == first.session_id
 
@@ -402,6 +415,36 @@ async def test_native_runtime_dsh_resume_and_config_options(tmp_path: Path) -> N
     methods = [e["method"] for e in evs if e["event"] == "method"]
     assert "session/resume" in methods
     assert methods.count("session/set_config_option") == 2
+    resume = next(
+        e for e in evs
+        if e["event"] == "method" and e["method"] in ("session/resume", "session/load")
+    )
+    assert "_meta" not in resume["params"]
+
+
+async def test_native_runtime_claude_resume_sends_isolation_meta(tmp_path: Path) -> None:
+    command = _write_adapter(tmp_path, "claude_full", cli="claude")
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="again",
+        cwd=tmp_path,
+        resume_session_id="previous-session",
+        resume_prompt="resumed prompt",
+        timeout=20,
+    )
+    assert result.ok, result.stderr
+    assert result.session_reused is True
+    evs = _events(_log_path(command))
+    resume = next(
+        e for e in evs
+        if e["event"] == "method" and e["method"] in ("session/resume", "session/load")
+    )
+    assert resume["params"]["_meta"] == {
+        "claudeCode": {
+            "options": {"settings": {"disableAllHooks": True}, "strictMcpConfig": True}
+        }
+    }
 
 
 async def test_native_runtime_new_override_captures_local_default_then_resets(
@@ -478,6 +521,13 @@ async def test_native_runtime_reset_failure_is_model_reset_failed(tmp_path: Path
     assert failed.error_code == MODEL_RESET_FAILED_CODE
     assert failed.prompt_started is False
     assert failed.active_session_id == first.session_id
+    # 结构化错误进 stderr；adapter 原始 stderr 噪声只进 debug_stderr。
+    assert failed.stderr
+    assert "[llm-deepseek-account]" not in failed.stderr
+    assert "[CLAUDE_SDK_CAN_USE_TOOL_SHADOWED]" not in failed.stderr
+    assert "claude auth status did not answer" not in failed.stderr
+    assert "[llm-deepseek-account]" in failed.debug_stderr
+    assert "claude auth status did not answer" in failed.debug_stderr
 
 
 async def test_native_runtime_explicit_unadvertised_mode_fails_closed(

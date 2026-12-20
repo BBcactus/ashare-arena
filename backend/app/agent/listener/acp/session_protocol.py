@@ -87,6 +87,28 @@ def session_options_params(cwd: str | Path) -> dict[str, Any]:
     return {"cwd": str(Path(cwd).expanduser().resolve()), "mcpServers": []}
 
 
+#: Claude Agent SDK 会话级隔离选项（item 562）。``claude-agent-acp`` 默认把用户
+#: ``settings.json`` 里的 ``SessionStart`` hooks / 全局 MCP 一起带进 Arena 会话：
+#: hooks 在 CLI initialize 阶段串行执行，慢 hook 会把 ``q.initializationResult()``
+#: 拖过 Arena 的 60s 复用超时（表现为 ``reuse_timeout`` + 同机 ``claude auth status``
+#: 5s 探测超时）。这里只关掉「设置文件/插件定义的 hooks」与「用户全局 MCP」：
+#: - ``disableAllHooks: true`` 来自 SDK ``Settings``，不禁用 adapter 自己通过
+#:   ``options.hooks`` 注册的 programmatic hooks（实测 PreToolUse 仍生效）；
+#: - ``strictMcpConfig: true`` 只保留 ``session/new|load`` 传入的 Arena MCP，
+#:   与 claude CLI 传输的 ``--strict-mcp-config`` 对齐；
+#: - 不改 ``settingSources``（默认仍加载 user/project/local），保留用户 ``env``
+#:   （provider/baseUrl/model）与认证配置；不碰权限模式，认证错误仍 fail-closed。
+def claude_acp_session_meta(cli: str) -> dict[str, Any]:
+    """返回该 cli 的 ACP 会话请求 ``_meta``；非 Claude 返回空 dict（不污染其它 adapter）。
+
+    只给 ``session/new`` / ``session/load`` / ``session/resume`` / ``session/options``
+    这类会创建/恢复 Claude 会话的请求使用；每次返回新 dict，调用方可以安全改写。
+    """
+    if cli != "claude":
+        return {}
+    return {"claudeCode": {"options": {"settings": {"disableAllHooks": True}, "strictMcpConfig": True}}}
+
+
 def parse_session_list(result: object) -> tuple[list[dict[str, str]], str]:
     """校验收到的 ``session/list`` 结果，返回 ``(sessions, nextCursor)``。
 

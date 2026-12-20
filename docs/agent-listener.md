@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-19
+updated: 2026-12-20
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -732,6 +732,18 @@ active 层为 `profiles/acp/cordis.patch.yml` → `$DSH_HOME/cordis.patch.yml`�
 注意 adapter 内部仍可能使用对应厂商 CLI/SDK 的官方登录态（见下方和 §13.8.3）；平台不读取、不复制
 CLI 私有凭据，也不把 CLI 当作 native 失败后的重试路径。
 
+**Claude 会话隔离（item 562）**：`claude-agent-acp` 默认以 `settingSources: ["user","project","local"]`
+拉起 Claude Code，用户 `~/.claude/settings.json` 的 `SessionStart` hooks 与全局 MCP 会随每条 ACP
+会话执行；hook 慢/挂时 SDK `initializationResult()` 卡住，被 Arena 60s 复用超时 kill 成
+`reuse_timeout`（同机 adapter 的 `claude auth status --json` 5s 探测也会一并超时，是并发症状）。
+Listener 在 Claude 的 `session/new`、`session/load`、`session/resume` 与 `session/options`
+（`backend/app/agent/listener/acp/session_protocol.py: claude_acp_session_meta`）附
+`_meta={"claudeCode":{"options":{"settings":{"disableAllHooks":true},"strictMcpConfig":true}}}`：
+只禁用 settings/插件声明的 hooks 与用户全局 MCP（与 CLI 传输的 `--strict-mcp-config` 对齐），
+保留用户 `env`（provider/baseUrl/model）与认证配置、adapter 自己的 programmatic hooks、Arena
+传入的 MCP server、权限模式（`bypassPermissions`/full）与认证 fail-closed 语义；不改 SDK/全局
+node_modules，非 Claude adapter 不带此 `_meta`。
+
 **为什么不在平台侧打包**：adapter 体积几十到两百多 MB、版本要接入方跟着自己的 CLI 走、
 许可证也不是我们的；而且不装也能跑（cli）。
 
@@ -780,7 +792,14 @@ adapter 与 CLI 共用同一份凭据与上游，认证被拒时降级只是把�
 `fallback_after_failure()` 返回 `None`，保留 ACP 侧的原始错误，不再用同一份 prompt 重跑 cli
 并把它误报成「adapter 协议不兼容」。随后收尾上报该轮为显式失败（`failed=true`、`failure_code` 如 `quota`/`rate_limit`/`auth`/`timeout`/`crash`/`protocol`、`prompt_submitted=true`），`RunRecord` 落 `state=failed` + 脱敏 `failure_reason`，并发出带结构化失败字段的 `error` 事件；错误正文经 `redact_secrets` 打码（不暴露 key/凭据/原始敏感日志），模型返回的半截正文只作为 `partial_text` 保留，不伪装成功回答。**提交后的错误不会触发静默自动重投**（服务端看到 `prompt_submitted=true` 会以 `failed` 终态关闭并标记结果不确定）。
 
-**ACP 会话映射的保留/清理**：provider 通用错误（`quota`、`rate_limit`、`auth`、`timeout`、`crash`、`protocol` 等）以及既有恢复失败类（`reuse_unsupported`/`reuse_not_found`/`reuse_failed`/`reuse_timeout`）和未完成轮换都**保留**已记录的 ACP `session_id`，不因一次失败自动 `session/new`；只有 provider 明确证明会话不存在/不可恢复（`classify_error` 识别为 `session_gone`，如 session not found/unknown/invalid/does not exist/会话不存在/已失效）时才清空该映射。
+**ACP 会话映射的保留/清理**：provider 通用错误（`quota`、`rate_limit`、`auth`、`timeout`、`crash`、`protocol` 等）以及既有恢复失败类（`reuse_unsupported`/`reuse_not_found`/`reuse_failed`/`reuse_timeout`）和未完成轮换都**保留**已记录的 ACP `session_id`，不因一次失败自动 `session/new`；只有 provider 明确证明会话不存在/不可恢复（`classify_error` 识别为 `session_gone`，如 session not found/unknown/invalid/does not exist/会话不存在/已失效）时才清空该映射。`acp.session` 轮末日志按实际结果区分 `reason=复用失败，保留旧记录`（记录仍在）与 `复用失败，已新开`（记录已清、真新开）。
+
+**ACP stderr 与结构化错误分离（item 561/562）**：`run_acp_streaming` 与 `native_runtime` 的
+`RunResult.stderr` 只放结构化失败原因（或成功时为空串），adapter 子进程原始 stderr（Node 警告、
+`[session/*]` 日志、`claude auth status`/`[llm-deepseek-*]` 提示等）另放 `RunResult.debug_stderr`；
+daemon 的 `stderr.log` 只写结构化失败文本，原始 stderr 单独落同轮目录 `adapter.stderr.log`
+（重试为 `adapter.stderr.retry<N>.log`）仅作排障。因此用户可见失败气泡、`model_reset_failed`
+等 warning 与运行日志不混入子进程噪声，也不参与错误码/错误文本/后续判断。
 
 **谁是谁**：ACP 把宿主叫 client。这里 client＝listener 进程（起 adapter 子进程、发
 `session/prompt`、收 `session/update`、答权限请求）；agent＝接入方装的 adapter；
@@ -998,7 +1017,8 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
    `follow_local` 时：状态与会话号匹配且 `o` 缺失 → 照旧复用、不发 RPC；`o=1` 且 `d.model` 可信 → 复用同一会话并显式
    `session/set_config_option` 把 `model` 写回本地默认，传输层校验回包/最终 `currentValue` 严格等于期望值，失败（RPC 拒绝、
    回包未生效、值失效）记 `model_reset_failed`，daemon 不复用旧会话而是显式 `session/new` 重跑本轮（新会话也失败则 fail-closed，
-   不降级 CLI、不回到旧覆盖）；无 `am:` 状态（旧版本受污染/状态丢失的会话）或 `o=1` 但无本地默认、或执行端不支持在线重置
+   不降级 CLI、不回到旧覆盖）；`本地默认模型重置未生效` warning 与失败气泡只取结构化错误文本，adapter 原始
+   stderr 落 `adapter.stderr(.retry<N>).log` 不拼入日志；无 `am:` 状态（旧版本受污染/状态丢失的会话）或 `o=1` 但无本地默认、或执行端不支持在线重置
    （服务端快照 `session_decision.model_checked=false` 的老 listener）→ 明确换新会话（`MODEL_STATE_REASON_*`，日志 + progress 说明与交接卡），
    绝不静默沿用旧覆盖模型。`model_reset_protocol=1` 由 listener 在 `POST /agent/runs/{id}/prompt` 声明；服务端据此在
    `session_decision` 写入 `model_checked` 与 `model_reset`，老 listener 不传则服务端不判模型旁路状态，避免每条旧会话被反复重建。
@@ -1026,14 +1046,14 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
   listener 在空闲时做一次**能力门控**的只读 ACP 预检，不创建会话：完整 `initialize`（同轮次参数与
   fail-closed 认证口径；广告 `authMethods` 不阻断、`authRequired` 错误照常判 `auth_required`）→ 仅当
   `agentCapabilities.sessionCapabilities.options` 是 Mapping（Claude/Codex 回 `{}`，按键存在判，不能
-  bool 取真；DSH 不广告）才发一次 `session/options {cwd, mcpServers: []}`（不读 `settings.json` /
-  `config.toml`，不 `session/new`）→ 回包 `configOptions` 经既有 `normalize_config_options` 归一 →
+  bool 取真；DSH 不广告）才发一次 `session/options {cwd, mcpServers: []}`（Claude 另附 §13.8 的会话隔离
+  `_meta`；不读 `settings.json` / `config.toml`，不 `session/new`）→ 回包 `configOptions` 经既有 `normalize_config_options` 归一 →
   经 `POST /agent/model-selection/observed` 上报，`source="preflight_session_options"`、`at` 为预检
   时刻。超时（默认 30s）、`-32601/-32602`、认证/协议错误、未广告 options、无/空 `configOptions` 一律
   **不上报且不清空已有观测**；DSH 永远只靠首轮握手观测。
   开关 `--model-catalog-preflight {auto,on,off}`（env `ARENA_MODEL_CATALOG_PREFLIGHT`，默认 `auto`）：
-  `auto` 仅对 codex 开；Claude 实测 `session/options` 会执行用户 `SessionStart` hooks 并落空
-  `~/.claude/session-env/<uuid>`（真实环境约 5s），故默认关，需要时显式 `on`；`off` 全关；CLI 传输不预检。
+  `auto` 仍仅对 codex 开（Claude `session/options` 带隔离 `_meta` 后不再执行用户 hooks，但默认口径
+  本次不改）；需要时显式 `on`；`off` 全关；CLI 传输不预检。
   时机：启动握手/greet 后空闲时一次；手动刷新由 `POST /agent/model-selection/refresh`（owner）登记
   `refresh_requested_at`，listener 下一次心跳带 `model_catalog_refresh_ack_at` 收响应里的
   `model_catalog_refresh_at`，空闲（`_busy()` 时不跑）且距上次预检 ≥60s 才执行，结束后带 ack。预检启用时

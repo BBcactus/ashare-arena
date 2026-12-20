@@ -19,8 +19,10 @@ from typing import Any
 
 import pytest
 
+from app.agent.domain.model_selection import MODEL_RESET_FAILED_CODE
 from app.agent.listener.acp import arena_mcp_servers
 from app.agent.listener.acp import transport as transport_mod
+from app.agent.listener.acp.session_protocol import claude_acp_session_meta
 from app.agent.listener.acp.session_reuse import (
     MODEL_STATE_MAX_CHARS,
     MODEL_STATE_REASON_NO_DEFAULT,
@@ -429,10 +431,11 @@ async def _run(
     resume_session_id: str = "",
     resume_prompt: str = "",
     timeout: float = 30,
+    cli: str = "claude",
 ) -> tuple[RunResult, dict[str, list[str]]]:
     bucket: dict[str, list[str]] = {}
     result = await run_acp_streaming(
-        cli="claude",
+        cli=cli,
         command=(sys.executable, str(script)),
         prompt="FULL-PROMPT 四段上下文",
         resume_session_id=resume_session_id,
@@ -474,8 +477,52 @@ async def test_transport_reuses_session_and_drops_history_replay(tmp_path: Path)
     load = next(m for m in methods if m["method"] == "session/load")
     assert load["params"]["sessionId"] == "sess-old"
     assert load["params"]["cwd"] == str(tmp_path)
+    # Claude 会话请求要带 SDK 隔离选项（item 562）：关 settings/插件 hooks + 只认 Arena MCP。
+    assert load["params"]["_meta"] == {
+        "claudeCode": {
+            "options": {"settings": {"disableAllHooks": True}, "strictMcpConfig": True}
+        }
+    }
     prompt = next(m for m in methods if m["method"] == "session/prompt")
     assert prompt["params"]["prompt"][0]["text"] == "RESUME-PROMPT 增量"
+
+
+def test_claude_acp_session_meta_only_for_claude() -> None:
+    expected = {
+        "claudeCode": {
+            "options": {"settings": {"disableAllHooks": True}, "strictMcpConfig": True}
+        }
+    }
+    assert claude_acp_session_meta("claude") == expected
+    assert claude_acp_session_meta("dsh") == {}
+    assert claude_acp_session_meta("codex") == {}
+    first = claude_acp_session_meta("claude")
+    second = claude_acp_session_meta("claude")
+    assert first is not second and first["claudeCode"] is not second["claudeCode"]
+
+
+async def test_transport_session_new_sends_isolation_meta_only_for_claude(
+    tmp_path: Path,
+) -> None:
+    claude_dir = tmp_path / "claude"
+    claude_dir.mkdir()
+    claude_script = _adapter(claude_dir, cap=True)
+    claude_result, _ = await _run(claude_dir, claude_script, cli="claude")
+    assert claude_result.ok
+    claude_new = next(m for m in _methods(claude_dir) if m["method"] == "session/new")
+    assert claude_new["params"]["_meta"] == {
+        "claudeCode": {
+            "options": {"settings": {"disableAllHooks": True}, "strictMcpConfig": True}
+        }
+    }
+
+    dsh_dir = tmp_path / "dsh"
+    dsh_dir.mkdir()
+    dsh_script = _adapter(dsh_dir, cap=True)
+    dsh_result, _ = await _run(dsh_dir, dsh_script, cli="dsh")
+    assert dsh_result.ok
+    dsh_new = next(m for m in _methods(dsh_dir) if m["method"] == "session/new")
+    assert "_meta" not in dsh_new["params"]
 
 
 async def test_transport_load_rejection_fails_explicitly_without_new_session(
@@ -935,10 +982,11 @@ async def test_daemon_dirty_record_fails_explicitly_and_keeps_raw(
 
 
 async def test_daemon_reuse_timeout_fails_without_retry_or_new_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from app.agent.listener import daemon as listener_mod
 
+    caplog.set_level(logging.INFO, logger="app.agent.listener.daemon")
     client = _seeded_client(tmp_path)
     before = client.sessions[session_key("claude")]
     listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
@@ -972,6 +1020,81 @@ async def test_daemon_reuse_timeout_fails_without_retry_or_new_session(
     )
     errors = [e["payload"] for _, e in client.batches if e["kind"] == "error"]
     assert errors and errors[-1]["code"] == "reuse_timeout"
+    # 旧记录保留着，轮末日志不能谎称「已新开」。
+    assert "复用失败，保留旧记录" in caplog.text
+    assert "复用失败，已新开" not in caplog.text
+
+
+async def test_daemon_model_reset_failure_keeps_adapter_stderr_out_of_warning_and_bubble(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """item 561 + 562：重置失败 warning、下一轮失败气泡只放结构化错误，DSH stderr 噪声另存。"""
+    from app.agent.listener import daemon as listener_mod
+
+    client = _seeded_client(tmp_path)
+    record = decode_record(client.sessions[session_key("claude")])
+    assert record is not None
+    client.sessions[model_state_key("claude")] = encode_model_state(
+        record.session_id,
+        override_applied=True,
+        defaults={"model": '["deepseek-official","deepseek-v4-flash"]'},
+    )
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict[str, Any]] = []
+    structured = "config option 'model' 的值不在 adapter 广告的选项内"
+    noise = (
+        "[llm-deepseek-account] model listing from https://api.deepseek.com/models "
+        "loaded 2 model(s), skipped 0 row(s)\n"
+        "[llm-deepseek-api-key] model listing from https://api.deepseek.com/models "
+        "loaded 2 model(s), skipped 0 row(s)"
+    )
+
+    async def fake_acp(**kwargs: Any) -> RunResult:
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return _result(
+                exit_code=1,
+                session_id="",
+                error_code=MODEL_RESET_FAILED_CODE,
+                stderr=structured,
+                debug_stderr=noise,
+                prompt_started=False,
+            )
+        return _result(
+            exit_code=1,
+            session_id="",
+            error_code="protocol",
+            stderr=structured,
+            debug_stderr=noise,
+            prompt_started=False,
+        )
+
+    monkeypatch.setattr(listener_mod, "run_acp_streaming", fake_acp)
+    caplog.set_level(logging.WARNING, logger="app.agent.listener.daemon")
+
+    outcome = await listener._run_session(_ITEM)
+
+    assert outcome is not None and outcome.outcome == "blocked"
+    assert len(calls) == 2
+    assert calls[0]["resume_session_id"] == "sess-old"
+    assert calls[0]["config_reset"] is True
+    assert calls[1]["resume_session_id"] == ""
+    assert "本地默认模型重置未生效" in caplog.text
+    assert structured in caplog.text
+    assert "[llm-deepseek-account]" not in caplog.text
+    assert "[llm-deepseek-api-key]" not in caplog.text
+    errors = [e["payload"] for _, e in client.batches if e["kind"] == "error"]
+    assert errors and structured in errors[-1]["message"]
+    assert "[llm-deepseek-account]" not in errors[-1]["message"]
+    assert "[llm-deepseek-api-key]" not in errors[-1]["message"]
+    run_dir = (
+        listener.config.agent_dir
+        / "runs"
+        / str(_ITEM["session_id"]).replace(":", "-")
+    )
+    assert (run_dir / "stderr.retry1.log").read_text(encoding="utf-8") == structured
+    saved = (run_dir / "adapter.stderr.retry1.log").read_text(encoding="utf-8")
+    assert "[llm-deepseek-account]" in saved and "[llm-deepseek-api-key]" in saved
 
 
 # --- 独立 room session（断点 9）：room 轮走自己的会话线，不碰 DM ------------------

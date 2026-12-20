@@ -343,6 +343,9 @@ class RunResult:
     #: `unsupported`（无 mode 且未应用）/ `failed`。绝不把未生效写成 in_effect。
     permission_mode_status: str = ""
     permission_mode_detail: str = ""
+    #: ACP adapter 子进程原始 stderr 全量（仅排障用）。`stderr` 只放结构化失败原因；
+    #: adapter 的进度/警告日志不能混进用户可见错误文本、错误归类或后续判断。
+    debug_stderr: str = ""
 
     @property
     def ok(self) -> bool:

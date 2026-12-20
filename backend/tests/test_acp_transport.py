@@ -555,6 +555,13 @@ def send(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
+# 真实 adapter 会把诊断/告警写到 stderr；成功轮不能混进 result.stderr。
+sys.stderr.write(
+    "(node:123) [CLAUDE_SDK_CAN_USE_TOOL_SHADOWED] Warning: canUseTool will not be invoked\n"
+    "[session/create] phase=validate-cwd durationMs=1\n"
+)
+sys.stderr.flush()
+
 session = {}
 
 def update(payload):
@@ -667,6 +674,71 @@ async def test_run_acp_streaming_end_to_end_with_fake_adapter(tmp_path: Path) ->
     assert result.token_usage.total == 45
     assert result.token_usage.measured is True
     assert progress == [] or isinstance(progress[0], str)
+    # 成功轮的结构化 error 为空；adapter 原始 stderr 只进排障字段。
+    assert result.stderr == ""
+    assert "[CLAUDE_SDK_CAN_USE_TOOL_SHADOWED]" in result.debug_stderr
+    assert "[session/create] phase=validate-cwd" in result.debug_stderr
+
+
+_FAILING_NOISY_ADAPTER = r'''
+import json
+import sys
+
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
+
+sys.stderr.write(
+    "(node:123) [CLAUDE_SDK_CAN_USE_TOOL_SHADOWED] Warning: canUseTool will not be invoked\n"
+    "[llm-deepseek-account] model listing from https://api.deepseek.com/models loaded 2 model(s), skipped 0 row(s)\n"
+    "[llm-deepseek-api-key] model listing from https://api.deepseek.com/models loaded 2 model(s), skipped 0 row(s)\n"
+    "claude auth status did not answer within 5 s; the identity is not refreshed\n"
+)
+sys.stderr.flush()
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"mcpCapabilities": {"http": True, "sse": True}},
+        }}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
+            "code": -32602, "message": "bad config value",
+        }}), flush=True)
+'''
+
+
+async def test_run_acp_failure_keeps_structured_error_apart_from_adapter_stderr(
+    tmp_path: Path,
+) -> None:
+    """adapter 失败时气泡/日志拿到的 stderr 只能是结构化错误，不混子进程噪声（item 561/562）。"""
+    script = tmp_path / "fake_noisy.py"
+    script.write_text(_FAILING_NOISY_ADAPTER, encoding="utf-8")
+
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        session_id="wake:1",
+        mcp_servers=acp.arena_mcp_servers(
+            "http://127.0.0.1:8700", api_key="k-123", session_id="wake:1"
+        ),
+        timeout=30,
+    )
+
+    assert not result.ok
+    assert result.error_code == "protocol"
+    assert "bad config value" in result.stderr
+    assert "CLAUDE_SDK_CAN_USE_TOOL_SHADOWED" not in result.stderr
+    assert "[llm-deepseek-account]" not in result.stderr
+    assert "claude auth status did not answer" not in result.stderr
+    assert "[CLAUDE_SDK_CAN_USE_TOOL_SHADOWED]" in result.debug_stderr
+    assert "[llm-deepseek-account]" in result.debug_stderr
+    assert "claude auth status did not answer" in result.debug_stderr
 
 
 def test_usage_from_prompt_result_prefers_quota_token_count() -> None:

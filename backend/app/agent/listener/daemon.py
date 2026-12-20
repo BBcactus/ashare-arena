@@ -1036,7 +1036,7 @@ class Listener:
                 return
             attempted = True
             result = await probe_session_options(
-                command=command, cwd=self.config.agent_dir
+                command=command, cwd=self.config.agent_dir, cli=cli
             )
             if result.reportable:
                 await self.client.report_model_options(
@@ -1790,6 +1790,7 @@ class Listener:
         acp_resume_error = ""
         acp_reuse_attempted = False
         acp_reuse_reason = ""
+        acp_session_retained = False
         acp_record_raw = ""
         acp_session_reused = False
         acp_session_turns = 0
@@ -3025,6 +3026,7 @@ class Listener:
                 elif result.error_code in ACP_RESUME_FAILURE_CODES and acp_record_raw:
                     # 恢复上一轮会话失败是明确的「本轮失败」：旧记录必须保留，
                     # 下一轮仍按同一 session 显式失败/恢复，绝不悄悄清成新会话。
+                    acp_session_retained = True
                     logger.warning(
                         "ACP 会话恢复失败（code=%s session=%s），保留旧记录，不自动新建",
                         result.error_code,
@@ -3159,6 +3161,11 @@ class Listener:
         (run_dir / ("stderr.log" if attempt == 0 else f"stderr.retry{attempt}.log")).write_text(
             result.stderr, encoding="utf-8"
         )
+        if result.debug_stderr and result.debug_stderr != result.stderr:
+            debug_name = (
+                "adapter.stderr.log" if attempt == 0 else f"adapter.stderr.retry{attempt}.log"
+            )
+            (run_dir / debug_name).write_text(result.debug_stderr, encoding="utf-8")
 
         timing = {
             "cli": cli,
@@ -3481,7 +3488,9 @@ class Listener:
                 "复用命中"
                 if acp_session_reused
                 else (
-                    "复用失败，已新开" if acp_reuse_attempted else (acp_reuse_reason or "新开会话")
+                    ("复用失败，保留旧记录" if acp_session_retained else "复用失败，已新开")
+                    if acp_reuse_attempted
+                    else (acp_reuse_reason or "新开会话")
                 ),
             )
         logger.info(

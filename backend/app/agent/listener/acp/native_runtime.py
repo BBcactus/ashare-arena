@@ -32,6 +32,7 @@ from app.agent.listener import __version__
 from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
 from app.agent.listener.acp.session_protocol import (
     AcpSessionCapabilities,
+    claude_acp_session_meta,
     find_listed_session,
     parse_session_list,
     session_list_params,
@@ -658,6 +659,8 @@ class _NativeConnection:
                 "sessionId": resume_id,
                 **session_resume_params(turn.cwd, servers),
             }
+            if meta := claude_acp_session_meta(turn.cli):
+                load_params["_meta"] = meta
             try:
                 loaded = await asyncio.wait_for(
                     self.request(resume_method, load_params),
@@ -716,6 +719,8 @@ class _NativeConnection:
                 "cwd": str(turn.cwd),
                 "mcpServers": servers,
             }
+            if meta := claude_acp_session_meta(turn.cli):
+                new_params["_meta"] = meta
             try:
                 new_channel = system_prompt_channel(
                     mode=turn.system_mode,
@@ -1227,7 +1232,8 @@ class _NativeConnection:
             return RunResult(
                 exit_code=exit_code,
                 stdout="",
-                stderr=stderr_text or error,
+                stderr=error,
+                debug_stderr=stderr_text,
                 duration_s=duration,
                 timed_out=bool(status["timed_out"]),
                 cancelled=cancelled,
