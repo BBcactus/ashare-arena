@@ -246,7 +246,7 @@ const ROUTE_DEFINITIONS = [
     label: "审计日志",
     icon: ScrollText,
     permission: "audit:log:read",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "admins",
