@@ -330,4 +330,35 @@ export const qk = {
     list: (filter?: AgentTasksListFilter) =>
       [ADMIN_V2_QUERY_ROOT, "agent-tasks", "list", normalizeQueryFilter(filter)] as const,
   },
+
+  /**
+   * 上下文会话（T3.5 追加）：会话详情、单轮上下文、原始事件、工具结果全文、
+   * prompt 分段/正文/diff。均在 `admin-v2` 根下，与旧 `["admin", ...]` 缓存隔离。
+   */
+  contextSession: {
+    all: () => [ADMIN_V2_QUERY_ROOT, "context-session"] as const,
+    detail: (agentId: string, sessionKey: string) =>
+      [ADMIN_V2_QUERY_ROOT, "context-session", "detail", agentId, sessionKey] as const,
+    runContext: (runId: number) =>
+      [ADMIN_V2_QUERY_ROOT, "context-session", "run", runId, "context"] as const,
+    rawEvents: (runId: number) =>
+      [ADMIN_V2_QUERY_ROOT, "context-session", "run", runId, "events", "raw"] as const,
+    toolResult: (runId: number, callId: string) =>
+      [ADMIN_V2_QUERY_ROOT, "context-session", "run", runId, "tool-result", callId] as const,
+    promptSection: (runId: number, promptId: number, sectionIndex: number) =>
+      [
+        ADMIN_V2_QUERY_ROOT,
+        "context-session",
+        "run",
+        runId,
+        "prompt",
+        promptId,
+        "section",
+        sectionIndex,
+      ] as const,
+    prompt: (promptId: number) =>
+      [ADMIN_V2_QUERY_ROOT, "context-session", "prompt", promptId] as const,
+    promptDiff: (left: number, right: number) =>
+      [ADMIN_V2_QUERY_ROOT, "context-session", "prompt", "diff", left, right] as const,
+  },
 } as const;
