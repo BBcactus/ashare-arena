@@ -190,7 +190,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 §三之三的参数边界：
 - `sector_members_get`：`code` 是**板块代码**（`BK0475`），不是股票代码也不是板块名——名字先用 `stock_get(q=...)` 换成代码；`kind=industry/concept` **只校验不筛选**（板块代码本身唯一；给了 kind 就拿本地 `sector_meta` 对一下，对不上报 `invalid_argument.sector_kind_mismatch`，防止拿错代码看到别的板块）。**item 174 起读本地库**：成分来自 `sector_member`，行情来自 `kline_daily` 中每只股票**自己的最后一根日线**——盘中也是最近一根日线（通常上一交易日收盘），不是实时价；`stale=true` 可能是停牌，也可能是 `kline-daily` 尚未采到（roadmap #9），不能据此断停牌；无日线时 `price/change_pct/amount=null` + `quote_missing=true`，不填 0；`turnover_pct` = 该股最后一根日线的成交量 ÷ 最新流通股本（`domain/turnover.py` 的 `turnover_rate`，比例 4 位，item 172），缺股本或当日无成交为 `null` 并计入 `turnover_missing_count`，不要当 0。价格是原价（不复权），`change_pct` 是比例。封单额、连板数、首封时间、流通市值与权重固定出现在 `fact.gap_fields` 并写明该去哪个工具取（`pool_get(kind=zt)` / `seal_snapshot_get` / `stock_get(code)` / 板块详情），不要以为是漏字段。分页是**服务端切已取到的全量**（本地按板块一次查完），`page_size` 上限 200。
-- `seal_snapshot_get`：数据来自 `seal_snapshot`（10:00/11:00/14:30/15:00 四个时点采集），**只有当日进过涨停池的票才有行**；没有记录返回空 + `gap`（`seal_series.empty`），不是封单为 0。给 `trade_date` 只看那一天；不给则取最近 `days` 个**有记录**的交易日。`seal_ratio` 是 ratio（0.052=5.2%，封单额/流通市值）；`late=true` 表示该时点是补采的。
+- `seal_snapshot_get`：数据来自 `seal_snapshot`（10:00/11:00/13:30/14:30/15:00 五个时点采集），**只有当日进过涨停池的票才有行**；没有记录返回空 + `gap`（`seal_series.empty`），不是封单为 0。给 `trade_date` 只看那一天；不给则取最近 `days` 个**有记录**的交易日。`seal_ratio` 是 ratio（0.052=5.2%，封单额/流通市值）；`late=true` 表示该时点是补采的。
 
 ## 三之四、相对强度（RS）
 
@@ -393,7 +393,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 38 | `note_add` | claim, evidence, confidence, subject?（省略取 claim 前 24 字） | append-only，写错只能再写一条更正 |
 | 39 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
 | 40 | `plan_update` | plan_id, status, reason? | draft→active→triggered→executed，或置 invalidated/expired；`reason` 可选，写进计划状态时间线（owner 在「记忆」tab 能看到） |
-| 41 | `watch_create` | code, note, source=agent, conditions?, on_trigger=every, expires_at? | 盯盘：条件满足时被唤醒，与 wake_schedule 分工；`expires_at` 省略默认 30 天后，过去时间回 422 |
+| 41 | `watch_create` | code, note, source=agent, conditions?, on_trigger=every, expires_at? | 盯盘：条件满足时被唤醒，与 wake_schedule 分工；`conditions` 为阈值 `{metric,op,value}`（多条 AND）和/或事件 `{event}`（仅个股，多条 OR，可混用）；`expires_at` 省略默认 30 天后，过去时间回 422 |
 | 42 | `watch_cancel` | code, source=agent | 按代码取消，幂等 |
 
 参数边界：
@@ -406,7 +406,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 43 | `watchlist_get` | source? | 我的自选池（source=agent 自己建 / user owner 建）；配套 watch_create/watch_cancel |
+| 43 | `watchlist_get` | source?, include_expired=False | 我的自选池（source=agent 自己建 / user owner 建）；默认只返回未过期项，include_expired=true 才带已过期历史项；配套 watch_create/watch_cancel |
 | 44 | `plan_list` | status?, limit=50 | 我的计划列表；status 省略=全部，limit 1–200 |
 | 45 | `note_list` | subject?, limit=50 | 我的笔记（append-only，时间倒序）；limit 1–200 |
 | 46 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不返回 done/dropped，给 status 时精确筛（忽略 include_closed） |
@@ -420,10 +420,11 @@ P1 常见短语 → 条件（窗口口径见上）：
 
 参数边界：
 - `watch_create.code`：6 位个股 / 指数短键 / `market`；其它 400 不落库，非个股 `conditions` 必填。
+- `watch_create.conditions`：阈值 `{metric,op,value}`（个股再加 `volume_ratio` 量比倍数；指数/广度同前，`op` 四条，多条 AND）与事件 `{event}`（仅个股，`first_seal/re_seal/broken_board/seal_ratio_drop`，多条 OR，可与阈值混用；状态派生、跨日重置、每事件每日一次；详见 glossary watch）。
 - 自省类工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
 - `memory_search` 只搜 `memory/**/*.md` 主题记忆（不含 `MEMORY.md` 索引、`AGENTS.md` / `SOUL.md` 工作区约定、`*.server.md` 冲突副本）；status 缺省 `active`，传 `archived` / `outdated` / `superseded` 才回看旧结论（最后一项只出现在摘要）；空 `items` 表示没记过这件事，不是接口错误。关键词匹配是**确定性**的（子串，不做语义/向量检索），同样查询永远同样结果。会话摘要在 `memory/session/`，默认索引与主题检索都**不**包含它；显式 `source=session` 才查（摘要只是派生材料，原话用 `session_search`）。
 - `session_search` 的服务端作用域先于关键词：私聊只查当前 agent 自己的 `chat_message`，群聊先校验「房间属于该 owner 且 agent 是成员」，缺失/伪造 `room_id` 一律 404；`since`/`until` 是消息时间边界，`role` 只接受 `user`/`agent`，`limit` ≤50、`context` 0–2。
-- `watchlist_get.source`：`agent` / `user`，省略=全部。
+- `watchlist_get.source`：`agent` / `user`，省略=全部；`include_expired` 默认 `false`，仅返回未过期项（过期项不评估、不唤醒），`true` 才连过期历史项一起返回（补建盯盘前查重用）。
 - `agenda_list.include_closed=false` 时先取满 200 条再过滤已关闭项、裁到 `limit`；`status` 只能是 `pending|due|done|dropped`。
 - 写操作仍走 `agenda_add` / `agenda_done` / `note_add` / `plan_create` / `plan_update` / `watch_create` / `watch_cancel`；读接口用来接上一天没做完的事，别重复创建。
 - `agenda_done` 收尾的议程不出现在 `agenda_list` 默认结果里（`include_closed=false`）；要回看已收尾的传 `include_closed=true` 或 `status=done`。

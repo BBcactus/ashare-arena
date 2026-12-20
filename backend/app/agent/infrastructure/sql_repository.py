@@ -1720,6 +1720,20 @@ class SqlAgentRepository:
             stmt = stmt.where(WatchRow.source == str(source))
         return int((await self.session.execute(stmt)).scalar_one())
 
+    async def delete_expired_watch_items(self, *, cutoff: datetime) -> int:
+        """清理过期超过保留期（`expires_at <= cutoff`）的 watch_item（含 agent 自选与个人自选）。
+
+        `expires_at IS NULL` 永不过期的行不动；只删过期超过保留期的，近期过期留给
+        `include_expired` 回看。
+        """
+        result = await self.session.execute(
+            delete(WatchRow).where(
+                WatchRow.expires_at.is_not(None),
+                WatchRow.expires_at <= cutoff,
+            )
+        )
+        return int(result.rowcount or 0)
+
     async def mark_watch_fired(self, watch_item_id: int, at: datetime) -> None:
         """`on_trigger="once"` 命中后把 expires_at 置为 `at`（命中即自过期）。
 

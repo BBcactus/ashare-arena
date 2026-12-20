@@ -40,7 +40,12 @@ from app.agent.domain.models import (
     WatchSource,
 )
 from app.agent.domain.outputs import AgentOutput
-from app.agent.domain.watch import WatchQuote, WatchSubject
+from app.agent.domain.watch import (
+    WatchPoolBatch,
+    WatchQuote,
+    WatchSealPoint,
+    WatchSubject,
+)
 
 #: batch 归属判定的三种结果，见 `ConversationRepositoryPort.batch_scope`。
 #: 不写成 bool 是因为「在别人名下」和「库里已无凭据」要分开处理：前者越权该拒，
@@ -504,6 +509,10 @@ class AgentRepositoryPort(Protocol):
         self, *, agent_id: UUID, source: WatchSource | str | None = None
     ) -> int: ...
 
+    async def delete_expired_watch_items(self, *, cutoff: datetime) -> int:
+        """删除 `expires_at <= cutoff` 的 watch（含个人自选）；返回删除行数。"""
+        ...
+
     async def mark_watch_fired(self, watch_item_id: int, at: datetime) -> None:
         """把 watch 的 `expires_at` 置为 `at`：`on_trigger="once"` 命中后自过期。"""
         ...
@@ -816,6 +825,28 @@ class WatchBreadthPort(Protocol):
     """watch 评估所需的涨跌家数端口（全市场一只快照）。"""
 
     async def get_breadth(self) -> WatchSubject | None: ...
+
+
+class WatchVolumeRatioPort(Protocol):
+    """watch 阈值条件用的批量量比（multiple，2.0 = 2 倍；拿不到的代码不返回）。"""
+
+    async def get_volume_ratios(self, codes: Sequence[str]) -> dict[str, Decimal]: ...
+
+
+class WatchPoolPort(Protocol):
+    """watch 事件条件用的涨停池 / 炸板池成员状态（按评估时刻的交易日取）。"""
+
+    async def get_pool_states(
+        self, codes: Sequence[str], *, as_of: datetime
+    ) -> WatchPoolBatch: ...
+
+
+class WatchSealPort(Protocol):
+    """watch 封单比骤降事件用的当日封单快照时点（只读本地 `seal_snapshot`）。"""
+
+    async def get_seal_slots(
+        self, codes: Sequence[str], *, trade_date: date
+    ) -> dict[str, list[WatchSealPoint]]: ...
 
 
 class CalendarRepositoryPort(Protocol):

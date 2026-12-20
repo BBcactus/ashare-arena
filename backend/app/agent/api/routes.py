@@ -478,9 +478,12 @@ class WatchBody(BaseModel):
     name: str = Field("", max_length=32)
     source: WatchSource = WatchSource.USER
     note: str = Field("", max_length=200)
-    #: 自定义条件 `[{"metric","op","value"}]`，AND 语义；`[]` 表示只判客观涨跌停
+    #: 阈值条件 `[{"metric","op","value"}]`（AND）与事件条件 `[{"event": "..."}]`（OR）；
+    #: 混用时阈值全满足且至少一个事件成立。`[]` 表示只判客观涨跌停。
     conditions: list[dict] | None = Field(
-        None, description="阈值列表，如 [{'metric':'change_pct','op':'>=','value':0.05}]"
+        None,
+        description="阈值/事件条件列表：阈值如 [{'metric':'change_pct','op':'>=','value':0.05}]，"
+        "事件如 [{'event':'first_seal'}]（first_seal/re_seal/broken_board/seal_ratio_drop，仅个股）",
     )
     on_trigger: str = Field("every", description="every 每交易日再发 / once 只发一次")
     expires_at: str | None = Field(
@@ -1515,10 +1518,12 @@ async def append_agent_message(body: AgentReplyBody, identity: AgentIdentityDep)
 async def list_watchlist(
     identity: AgentIdentityDep,
     source: Annotated[WatchSource | None, Query()] = None,
+    include_expired: Annotated[bool, Query()] = False,
 ):
+    """当前 agent 的自选；默认只返回未过期项（`include_expired=true` 含过期项，供回看）。"""
     async with session_scope() as session:
         items = await ListWatch(SqlAgentRepository(session)).execute(
-            agent_id=identity.agent.id, source=source
+            agent_id=identity.agent.id, source=source, include_expired=include_expired
         )
     return ok(fact={"items": items, "count": len(items)}, evidence="watch_item 表")
 
@@ -1528,11 +1533,13 @@ async def my_watchlist(
     user: UserDep,
     agent_id: Annotated[UUID | None, Query()] = None,
     source: Annotated[WatchSource | None, Query()] = None,
+    include_expired: Annotated[bool, Query()] = False,
 ):
     """用户作用域：当前用户名下全部 agent 的自选，每条带 `agent_id`/`agent_name`。
 
     与 `GET /watchlist`（agent 身份，MCP `watchlist_get` 在用）并存：用户页面按用户看，
     agent 侧仍按单 agent 看。传 `agent_id` 只返回该 agent 的（不在用户名下 → 空列表）。
+    默认只返回未过期项；`include_expired=true` 含过期项（页面「显示已过期」开关）。
     """
     async with session_scope() as session:
         agents = await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
@@ -1540,10 +1547,15 @@ async def my_watchlist(
             agents=[(agent.id, agent.name) for agent in agents if agent.deleted_at is None],
             agent_id=agent_id,
             source=source,
+            include_expired=include_expired,
         )
         if agent_id is None and source in (None, WatchSource.USER):
             from app.agent.infrastructure.owner_watch_repository import OwnerWatchRepository
-            items.extend(await OwnerWatchRepository(session, user.user.id, agents).personal_items())
+            items.extend(
+                await OwnerWatchRepository(session, user.user.id, agents).personal_items(
+                    include_expired=include_expired
+                )
+            )
     return ok(fact={"items": items, "count": len(items)}, evidence="watch_item 个人自选及名下 agent 自选")
 
 

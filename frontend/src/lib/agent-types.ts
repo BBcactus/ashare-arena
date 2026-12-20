@@ -161,17 +161,40 @@ export interface ActiveTurnFact {
 
 export type ActiveTurnResult = ToolResult<ActiveTurnFact>;
 
-/** 自选条件的三个维度（与后端 `app/agent/domain/watch.py` 的 CONDITION_METRICS 对齐）。 */
-export type WatchConditionMetric = "price" | "change_pct" | "limit_up" | "limit_down";
+/** 自选阈值的指标（与后端 `app/agent/domain/watch.py` 的个股 `STOCK_METRICS` 对齐）。 */
+export type WatchConditionMetric =
+  | "price"
+  | "change_pct"
+  | "limit_up"
+  | "limit_down"
+  | "volume_ratio";
 
 export type WatchConditionOp = ">=" | "<=" | ">" | "<";
 
-/** 一条阈值。`value` 是字符串化的 Decimal：涨跌幅是比例（0.05 = 5%），价格是元。 */
-export interface WatchCondition {
+/** 个股事件型条件（与后端 `WatchEvent` 对齐）：当日盘中事实成立即触发。 */
+export type WatchEventName =
+  | "first_seal"
+  | "re_seal"
+  | "broken_board"
+  | "seal_ratio_drop";
+
+/**
+ * 一条阈值。`value` 是字符串化的 Decimal：涨跌幅是比例（0.05 = 5%），价格是元，
+ * 量比是倍数（2 = 2 倍）。
+ */
+export interface WatchThresholdCondition {
   metric: WatchConditionMetric;
   op: WatchConditionOp;
   value: string;
 }
+
+/** 一条事件条件：当日首次封板 / 回封 / 单票炸板 / 封单比骤降（仅个股）。 */
+export interface WatchEventCondition {
+  event: WatchEventName;
+}
+
+/** 阈值条件之间 AND、事件条件之间 OR；混用须阈值全满足且至少一个事件成立。 */
+export type WatchCondition = WatchThresholdCondition | WatchEventCondition;
 
 /** 命中后：every 每天再报（同一方向每日一次），once 只报一次并自动到期。 */
 export type WatchOnTrigger = "every" | "once";
@@ -184,7 +207,7 @@ export interface WatchItem {
   note: string;
   /** 到期时间（北京 ISO）；null = 不过期（历史数据） */
   expires_at: string | null;
-  /** AND 语义；空数组 = 按涨跌停提醒 */
+  /** 阈值 AND / 事件 OR；空数组 = 按涨跌停提醒 */
   conditions: WatchCondition[];
   on_trigger: WatchOnTrigger;
   created_at: string | null;

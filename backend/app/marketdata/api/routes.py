@@ -622,9 +622,9 @@ async def get_seal_series(
     trade_date: DateQuery = None,
     days: int = Query(5, ge=1, le=20),
 ):
-    """单票封单时序（打板细节）：按交易日 × 4 个时点看封单额/封单比/炸板次数。
+    """单票封单时序（打板细节）：按交易日 × 5 个时点看封单额/封单比/炸板次数。
 
-    数据来自 `seal_snapshot`（10:00/11:00/14:30/15:00 四个时点）；没进过涨停池的票
+    数据来自 `seal_snapshot`（10:00/11:00/13:30/14:30/15:00 五个时点）；没进过涨停池的票
     没有记录，返回空 + `gap`，不当 0。给 `trade_date` 只看那一天，不给则取最近 `days` 个有记录的交易日。
     """
     result = await _container(request).get_seal_series.execute(

@@ -518,10 +518,10 @@ agent 身份（MCP `watchlist_get` 在用）与用户身份（网页在用）。
 
 | 方法 | 路径 | 身份 | 说明 |
 |---|---|---|---|
-| GET | `/watchlist?source=user\|agent` | agent | 该 agent 的自选列表（来源过滤；省略 = 全部） |
+| GET | `/watchlist?source=user\|agent&include_expired=false` | agent | 该 agent 的自选列表（来源过滤；省略 = 全部；默认只返回未过期项，`include_expired=true` 才带已过期历史项） |
 | POST | `/watchlist` | agent | 加自选 `{code, name?, source?, note?, conditions?, on_trigger?, expires_at?}`（重复 / 超 50 只报 409；`conditions` 非法或 `expires_at` 格式非法报 400，`expires_at` 早于当前时间报 **422**，不传则默认 30 天后到期；返回 `fact` 带 `target_kind/conditions/on_trigger/expires_at` **与创建时快照** `add_price`/`add_change_pct`/`add_quote_at`） |
 | DELETE | `/watchlist/{code}?source=` | agent | 删自选（`source=agent` 只读，删报 404） |
-| GET | `/my/watchlist?agent_id=&source=` | 用户 | 用户名下**全部 agent** 的自选，每条额外带 `agent_id`/`agent_name`；`agent_id` 传了只返回该 agent（不在名下 → 空列表）；没有 agent → 空列表不报错 |
+| GET | `/my/watchlist?agent_id=&source=&include_expired=false` | 用户 | 用户名下**全部 agent** 的自选，每条额外带 `agent_id`/`agent_name`；`agent_id` 传了只返回该 agent（不在名下 → 空列表）；没有 agent → 空列表不报错；默认隐藏已过期项，`include_expired=true` 才返回历史项 |
 
 > 自选两条读路径返回的每一条都带 `add_price`（创建时价格，字符串 Decimal，4 位小数）、
 > `add_change_pct`（创建时涨跌幅**比例**，6 位小数，`0.0512`=+5.12%）、`add_quote_at`（快照对应的行情时间）。
@@ -531,11 +531,11 @@ agent 身份（MCP `watchlist_get` 在用）与用户身份（网页在用）。
 >
 > **`code` 三类目标**（item 264）：个股 6 位码（`600000`，兼容 `sh600000`/`600000.SH`）、指数短键
 > `sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`、全市场涨跌家数 `market`（别名 `breadth`，落库统一成 `market`）。
-> 每条返回带 `target_kind=stock|index|breadth`，前端据此决定是否补 `/market/quotes`。`conditions[].metric`
-> 按目标开词表：个股 `price|change_pct|limit_up|limit_down`（空条件判客观涨跌停）；指数 `price|change_pct`；
-> `market` 为 `advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count`（值 = 家数）。
+> 每条返回带 `target_kind=stock|index|breadth`，前端据此决定是否补 `/market/quotes`。`conditions[]` 支持两类。阈值 `{metric,op,value}`（`op` 为 `>=|<=|>|<`，多条 AND）按目标开词表：个股 `price|change_pct|limit_up|limit_down|volume_ratio`（`volume_ratio` 是量比倍数，2.0=2 倍；空条件判客观涨跌停）；指数 `price|change_pct`；`market` 为 `advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count`（值 = 家数）。
+> 事件 `{event}` 只支持个股（指数/广度传事件报 400）：`first_seal`（在涨停池且当日破板次数=0）、`re_seal`（在涨停池且破板次数≥1）、`broken_board`（在炸板池且当前不在涨停池）、`seal_ratio_drop`（当日封单快照 10:00/11:00/13:30/14:30/15:00 五拍最近两拍封单比下降≥50%）；事件为状态派生（连续竞价每 30 秒判定，首次满足即命中），多条事件 OR，与阈值混用时阈值全满足且至少一个事件成立，`trigger` 取条件顺序第一个命中事件；跨日重置、每个事件每日最多唤醒一次。
 > 指数/广度 `conditions` 必填（没有客观涨跌停可退，漏传报 400）。非个股目标没有创建时行情快照，
 > `add_price`/`add_change_pct`/`add_quote_at` 为 `null`。
+> 过期条目不再评估、不再唤醒；列表默认隐藏（`include_expired=true` 可查历史），过期超过 7 天的条目由每小时 `watch-purge-expired` 清理。同代码过期后可重新创建；未过期重复报 409。
 >
 > **代码格式要求**：写入前统一过 `app/agent/domain/watch.py::normalize_watch_target`（REST 与
 > MCP `watch_create` 共用这一处，见 `AddWatch._target`）——个股先过

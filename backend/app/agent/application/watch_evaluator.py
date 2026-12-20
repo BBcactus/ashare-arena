@@ -2,7 +2,8 @@
 
 分工（`docs/agent-cycle-and-arena.md` §三、`docs/event-catalog.md`）：
 - **数字归工具，判断归 agent**：判定规则在 `domain/watch.py`（自定义阈值优先，
-  空条件退回客观涨跌停），这里负责取数、投事件、写自过期；
+  空条件退回客观涨跌停；事件条件按需取量比 / 涨停池 / 炸板池 / 封单快照），
+  这里负责取数、投事件、写自过期；
 - **事件定向**：payload 带 `target_agent_id`，只唤醒 watch 的 owner，不惊动其他 agent；
 - **防自激**：同一 watch + 同一方向每天只投一次（`dedupe_key`），过期行情（as_of
   超过 `MAX_QUOTE_AGE_SECONDS`）不当事实使用，只记 gap；
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from app.agent.domain.models import WatchItem, WatchOnTrigger
@@ -24,15 +26,26 @@ from app.agent.domain.ports import (
     AgentRepositoryPort,
     WatchBreadthPort,
     WatchIndexPort,
+    WatchPoolPort,
     WatchQuotePort,
+    WatchSealPort,
+    WatchVolumeRatioPort,
 )
 from app.agent.domain.watch import (
+    POOL_EVENTS,
+    SEAL_EVENTS,
+    WatchEvent,
+    WatchPoolState,
     WatchQuote,
+    WatchSealPoint,
     WatchSubject,
     WatchTargetKind,
+    condition_events,
+    condition_metrics,
     evaluate_subjects,
-    evaluate_watches,
     is_expired,
+    pool_events,
+    seal_ratio_drop,
     watch_target_kind,
 )
 from app.marketdata.domain.trading_days import is_trading_day
@@ -93,6 +106,10 @@ class EvaluateWatches:
     #: 指数 / 广度端口可选：未装配时对应目标记 gap，不影响个股 watch（旧部署兼容）
     indexes: WatchIndexPort | None = None
     breadth: WatchBreadthPort | None = None
+    #: 事件 / 量比条件端口可选：只有配置了对应条件的代码才会取数；未装配记 gap
+    volume_ratios: WatchVolumeRatioPort | None = None
+    pools: WatchPoolPort | None = None
+    seals: WatchSealPort | None = None
 
     async def execute(
         self, *, now: datetime | None = None, force: bool = False
@@ -137,8 +154,38 @@ class EvaluateWatches:
         )
         index_map = await self._indexes(index_items, as_of, result.gaps)
         breadth_map = await self._breadth(breadth_items, as_of, result.gaps)
+
+        # 量比 / 事件状态只对「有行情的代码 + 配置了对应条件」的 watch 取数
+        quoted = set(quote_map)
+        ratio_codes = sorted(
+            {
+                item.code
+                for item in stock_items
+                if item.code in quoted and "volume_ratio" in condition_metrics(item)
+            }
+        )
+        pool_codes = sorted(
+            {
+                item.code
+                for item in stock_items
+                if item.code in quoted and condition_events(item) & POOL_EVENTS
+            }
+        )
+        seal_codes = sorted(
+            {
+                item.code
+                for item in stock_items
+                if item.code in quoted and condition_events(item) & SEAL_EVENTS
+            }
+        )
+        ratios = await self._volume_ratios(ratio_codes, result.gaps)
+        pool_states = await self._pools(pool_codes, as_of, result.gaps)
+        seal_points = await self._seals(seal_codes, as_of, result.gaps)
+        stock_subjects = self._stock_subjects(
+            stock_items, quote_map, ratios, pool_states, seal_points, as_of
+        )
         hits = (
-            evaluate_watches(stock_items, quote_map, at=as_of)
+            evaluate_subjects(stock_items, stock_subjects, at=as_of)
             + evaluate_subjects(index_items, index_map, at=as_of)
             + evaluate_subjects(breadth_items, breadth_map, at=as_of)
         )
@@ -166,6 +213,8 @@ class EvaluateWatches:
                         # 目标类型：agent 一眼分清是个股、指数还是全市场涨跌家数
                         "subject_kind": hit.kind.value,
                         "trigger": hit.trigger.value,
+                        # 本次命中的全部事件（纯阈值/涨跌停为空数组）
+                        "events": sorted(event.value for event in hit.events),
                         "price": str(hit.price) if hit.price is not None else None,
                         "change_pct": (
                             str(hit.change_pct) if hit.change_pct is not None else None
@@ -196,6 +245,97 @@ class EvaluateWatches:
                 await self.repo.mark_watch_fired(hit.watch_item_id, as_of)
         await self.events.commit()
         return result
+
+    def _stock_subjects(
+        self,
+        items: list[WatchItem],
+        quote_map: dict[str, WatchQuote],
+        ratios: dict[str, Decimal],
+        pool_states: dict[str, WatchPoolState],
+        seal_points: dict[str, list[WatchSealPoint]],
+        as_of: datetime,
+    ) -> dict[str, WatchSubject]:
+        """把行情 + 量比 + 事件状态合成个股评估快照（每 code 一份）。"""
+        subjects: dict[str, WatchSubject] = {}
+        for item in items:
+            code = item.code
+            if code in subjects:
+                continue
+            quote = quote_map.get(code)
+            if quote is None:
+                continue
+            events: set[WatchEvent] = set()
+            state = pool_states.get(code)
+            if state is not None:
+                events.update(pool_events(state))
+            if seal_ratio_drop(seal_points.get(code, ()), at=as_of):
+                events.add(WatchEvent.SEAL_RATIO_DROP)
+            subjects[code] = WatchSubject.from_quote(
+                quote,
+                volume_ratio=ratios.get(code),
+                events=frozenset(events),
+            )
+        return subjects
+
+    async def _volume_ratios(
+        self, codes: list[str], gaps: list[str]
+    ) -> dict[str, Decimal]:
+        """按需取量比；缺端口 / 上游失败 / 某只拿不到都记 gap（缺数据不当 0）。"""
+        if not codes:
+            return {}
+        if self.volume_ratios is None:
+            gaps.append("watch.volume_ratio:unavailable")
+            return {}
+        try:
+            raw = await self.volume_ratios.get_volume_ratios(codes)
+        except DomainError as exc:
+            gaps.append(f"watch.volume_ratio:{exc.code}")
+            return {}
+        usable: dict[str, Decimal] = {}
+        for code in codes:
+            value = raw.get(code)
+            if value is None or value <= 0:
+                gaps.append(f"watch.volume_ratio:{code}:missing")
+                continue
+            usable[code] = value
+        return usable
+
+    async def _pools(
+        self, codes: list[str], as_of: datetime, gaps: list[str]
+    ) -> dict[str, WatchPoolState]:
+        """按需取涨停池 / 炸板池成员状态；拿不到记 gap 且本轮不判池事件。"""
+        if not codes:
+            return {}
+        if self.pools is None:
+            gaps.append("watch.pool:unavailable")
+            return {}
+        try:
+            batch = await self.pools.get_pool_states(codes, as_of=as_of)
+        except DomainError as exc:
+            gaps.append(f"watch.pool:{exc.code}")
+            return {}
+        if batch.zt_unavailable:
+            gaps.append("watch.pool:zt:unavailable")
+        if batch.zb_unavailable:
+            gaps.append("watch.pool:zb:unavailable")
+        return dict(batch.states)
+
+    async def _seals(
+        self, codes: list[str], as_of: datetime, gaps: list[str]
+    ) -> dict[str, list[WatchSealPoint]]:
+        """按需取当日封单快照时点（只读本地库）；无记录 = 未进涨停池/未到拍，不触发。"""
+        if not codes:
+            return {}
+        if self.seals is None:
+            gaps.append("watch.seal:unavailable")
+            return {}
+        try:
+            return await self.seals.get_seal_slots(
+                codes, trade_date=trade_date_of(as_of)
+            )
+        except DomainError as exc:
+            gaps.append(f"watch.seal:{exc.code}")
+            return {}
 
     # -- 指数 / 广度 -----------------------------------------------------
 

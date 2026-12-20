@@ -28,6 +28,7 @@ from app.agent.domain.watch import (
     InvalidWatchCondition,
     WatchQuote,
     WatchTargetKind,
+    is_expired,
     normalize_conditions,
     normalize_watch_target,
     watch_target_kind,
@@ -40,6 +41,8 @@ from app.shared.kernel.time import now_cn, now_utc, to_beijing_iso, to_utc
 
 #: 不传 `expires_at` 时的默认有效期：盘面在换，一个月前的阈值不该继续叫醒人
 DEFAULT_WATCH_EXPIRY_DAYS = 30
+#: 过期 watch 保留天数：过期后先留一段时间供 `include_expired` 查看，再由定时任务清掉
+EXPIRED_WATCH_RETENTION_DAYS = 7
 
 
 async def _announce_watch_count(
@@ -158,14 +161,28 @@ def _conditions(
         raise WatchBadRequest(str(exc)) from exc
 
 
+def _moment(now: datetime | None) -> datetime:
+    return to_utc(now) if now is not None else now_utc()
+
+
 class ListWatch:
+    """列出一个 agent 的观察池：默认只返回未过期项（过期项不干扰列表/agent 判断）。"""
+
     def __init__(self, repo: AgentRepositoryPort) -> None:
         self.repo = repo
 
     async def execute(
-        self, *, agent_id: UUID, source: WatchSource | str | None = None
+        self,
+        *,
+        agent_id: UUID,
+        source: WatchSource | str | None = None,
+        include_expired: bool = False,
+        now: datetime | None = None,
     ) -> list[dict]:
         items = await self.repo.list_watch_items(agent_id=agent_id, source=source)
+        if not include_expired:
+            moment = _moment(now)
+            items = [item for item in items if not is_expired(item, moment)]
         return [_item(i) for i in items]
 
 
@@ -183,9 +200,11 @@ class ListWatchForAgents:
     async def execute(
         self,
         *,
-        agents: Sequence[tuple[int, str]],
+        agents: Sequence[tuple[UUID, str]],
         agent_id: UUID | None = None,
         source: WatchSource | str | None = None,
+        include_expired: bool = False,
+        now: datetime | None = None,
     ) -> list[dict]:
         # 传了 agent_id 但不在 `agents` 里（别人的 agent）时返回空列表，不报错
         scopes = [
@@ -193,9 +212,12 @@ class ListWatchForAgents:
             for owner_id, name in agents
             if agent_id is None or owner_id == agent_id
         ]
+        moment = _moment(now)
         items: list[dict] = []
         for owner_id, name in scopes:
             rows = await self.repo.list_watch_items(agent_id=owner_id, source=source)
+            if not include_expired:
+                rows = [row for row in rows if not is_expired(row, moment)]
             items.extend(
                 {**_item(row), "agent_id": owner_id, "agent_name": name} for row in rows
             )
@@ -243,9 +265,13 @@ class AddWatch:
 
         existing = await self.repo.get_watch_item(agent_id=agent_id, code=c, source=source)
         if existing is not None:
-            raise Conflict(f"{c} 已在自选里（{source}）")
+            if not is_expired(existing, moment):
+                raise Conflict(f"{c} 已在自选里（{source}）")
+            # 已过期项不占位：先删旧行再重建，否则过期 watch 会让同码永远加不回来
+            await self.repo.delete_watch_item(agent_id=agent_id, code=c, source=source)
 
-        used = await self.repo.count_watch_items(agent_id=agent_id)
+        items = await self.repo.list_watch_items(agent_id=agent_id)
+        used = sum(1 for item in items if not is_expired(item, moment))
         if used >= MAX_WATCH_ITEMS:
             raise Conflict(f"自选已满 {MAX_WATCH_ITEMS} 只，先删一些")
 
@@ -295,16 +321,55 @@ class RemoveWatch:
         self.events = events
 
     async def execute(
-        self, *, agent_id: UUID, code: str, source: WatchSource | str | None = None
+        self,
+        *,
+        agent_id: UUID,
+        code: str,
+        source: WatchSource | str | None = None,
+        now: datetime | None = None,
     ) -> dict:
         _kind, c = _target(code)
+        moment = _moment(now)
+        before = sum(
+            1
+            for item in await self.repo.list_watch_items(agent_id=agent_id)
+            if not is_expired(item, moment)
+        )
         removed = await self.repo.delete_watch_item(
             agent_id=agent_id, code=c, source=source
         )
         if removed == 0:
             raise NotFound(f"{c} 不在自选里")
-        remaining = await self.repo.count_watch_items(agent_id=agent_id)
+        remaining = sum(
+            1
+            for item in await self.repo.list_watch_items(agent_id=agent_id)
+            if not is_expired(item, moment)
+        )
         await _announce_watch_count(
-            self.events, agent_id, before=remaining + removed, after=remaining
+            self.events, agent_id, before=before, after=remaining
         )
         return {"code": c, "removed": removed}
+
+
+class PurgeExpiredWatches:
+    """清理过期 watch：删除 `expires_at <= now - retention_days` 的行（含个人自选）。
+
+    「过期不评估、列表默认不返回」由评估器与列表层保证；这里只负责把久过期行从库里
+    清掉，避免表无限增长。保留窗口（默认 7 天）让 `include_expired` 仍可回看近期过期项。
+    """
+
+    def __init__(self, repo: AgentRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(
+        self,
+        *,
+        now: datetime | None = None,
+        retention_days: int = EXPIRED_WATCH_RETENTION_DAYS,
+    ) -> int:
+        if retention_days < 0:
+            raise InvalidArgument("retention_days 不能为负")
+        cutoff = _moment(now) - timedelta(days=retention_days)
+        deleted = await self.repo.delete_expired_watch_items(cutoff=cutoff)
+        await self.repo.commit()
+        return deleted

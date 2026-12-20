@@ -16,7 +16,7 @@
 口径约束（不可被本页参数破坏，见 `docs/collection-schedule.md` §五）：
 - 竞价只在 09:25–09:31 窗口内有效，涨停池 15:05 前不是最终版，龙虎榜盘后当晚才陆续发布，
   财联社不翻页必须定时落库——所以**时点只能在铁律窗口内往后调**：每个 daily 端点带
-  `at_min` / `at_max` 硬边界（校验不过直接 422），`seal` 因为一天四个时点、单个 `at`
+  `at_min` / `at_max` 硬边界（校验不过直接 422），`seal` 因为一天五个时点、单个 `at`
   表达不了而整体不开放时点编辑；
 - 降级链只允许写入**真实存在的适配器**（如五档只有腾讯：东财明确拒绝返回五档，
   新浪目前只有指数 K 线适配器），不凭空造源。
@@ -77,7 +77,7 @@ RETRIES_MAX = 5
 
 _COMMON_PARAMS = (PARAM_TIMEOUT, PARAM_RETRIES, PARAM_DEGRADATION)
 _DAILY_PARAMS = (PARAM_ENABLED, PARAM_AT, *_COMMON_PARAMS)
-# seal 一天四个时点，单个 at 表达不了 → 不开放时点，其余参数照旧
+# seal 一天五个时点，单个 at 表达不了 → 不开放时点，其余参数照旧
 _DAILY_PARAMS_LOCKED_AT = (PARAM_ENABLED, *_COMMON_PARAMS)
 _INTERVAL_PARAMS = (PARAM_ENABLED, PARAM_INTERVAL, *_COMMON_PARAMS)
 

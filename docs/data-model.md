@@ -539,10 +539,10 @@ ingested_at     timestamptz
 > 每天 16:35 的 `intraday-purge` 任务按 `trade_date < 今天 − 90 天` 删除，边界日保留；重跑幂等（删 0 行）。
 > 删除条数进 `task_run.result.deleted` 与 info 日志。
 
-### seal_snapshot（封单快照，4 个时点）
+### seal_snapshot（封单快照，5 个时点）
 ```
 trade_date      date PK
-slot            text PK      -- 10:00 / 11:00 / 14:30 / 15:00
+slot            text PK      -- 10:00 / 11:00 / 13:30 / 14:30 / 15:00
 code            text PK
 name            text
 price           Decimal(10,3)

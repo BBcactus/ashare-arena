@@ -290,9 +290,10 @@ class ConversationEvent:
 class WatchItem:
     """自选（观察池）：关注的票，还没买。
 
-    `conditions` 是自定义阈值（`{"metric","op","value"}`，AND 语义，`[]` 表示只判
-    客观涨跌停）；`on_trigger` 决定命中后是否再发；`expires_at` 过后不再评估
-    （`once` 命中后由评估器置为当前时间，等于「命中即自过期」）。
+    `conditions` 支持阈值（`{"metric","op","value"}`，多条 AND）与状态派生事件
+    （`{"event"}`，只个股，多条 OR），`[]` 表示个股只判客观涨跌停；`on_trigger`
+    决定命中后是否再发；`expires_at` 过后不再评估且列表默认隐藏（`once` 命中后
+    由评估器置为当前时间，等于「命中即自过期」）。
     """
 
     id: int

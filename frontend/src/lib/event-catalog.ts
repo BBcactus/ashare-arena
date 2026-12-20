@@ -21,7 +21,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "market.limit_up", severity: 1, group: "行情", label: "涨停", description: "标的封上涨停板（涨停池新增）" },
   { type: "market.break_board", severity: 1, group: "行情", label: "炸板", description: "涨停板被打开（封单撤走或被砸开）" },
   { type: "market.limit_down", severity: 1, group: "行情", label: "跌停", description: "标的封上跌停板（跌停池新增）" },
-  { type: "market.watch_hit", severity: 1, group: "行情", label: "观察池命中", description: "观察池 / 自选里的标的命中涨跌停或自定义阈值" },
+  { type: "market.watch_hit", severity: 1, group: "行情", label: "观察池命中", description: "观察池 / 自选里的标的命中涨跌停、阈值条件或封板/炸板/封单骤降事件" },
   { type: "market.sector_surge", severity: 1, group: "行情", label: "板块异动", description: "板块水位排名或成交占比出现异动" },
   { type: "market.box_breakout", severity: 1, group: "行情", label: "箱体突破", description: "盘中现价突破 20 日箱体上沿（扫描拍命中，同日同票只发一次）" },
   { type: "market.lhb_publish", severity: 2, group: "行情", label: "龙虎榜公布", description: "盘后东财陆续发布当日龙虎榜并落库（通常 19:20 后才稳定）" },
