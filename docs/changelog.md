@@ -11,6 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 渠道连接页（T3.2，item 610）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S3 页，依赖 T0.* 已满足。在 `frontend/src/admin-v2/` 落地 `/admin-v2/channels`（parity #18，旧 `pages/admin/AdminChannelsPage.tsx`(821)）；旧 `/admin` 仍默认可用可构建、旧路由/旧页未改且不依赖 v2；不改渠道加密/配对语义、不新增 provider、不改后端；不新增依赖/CSS。
+- **新增/改动（均在 `frontend/src/admin-v2/`）**：
+  - `pages/channels/channels-model.ts`：旧页标签/筛选 options/文案逐字迁入（来源/状态/目标/方向/回复/身份来源/投递状态/闸门），`shortId`/`deliveryReason`/tone/缺凭据标签/差异提交（`buildCredentialChanges`）/`.env` 必填判定/草稿脏检查/禁用与只读原因/测试成功 toast/解除身份影响等纯函数。
+  - `pages/channels/ChannelsPage.tsx`：`PageHeader`「渠道连接」+ 只读徽标 + `LastUpdated`（30s 轮询、弹窗打开 `paused`、手动刷新）+ `PageTabs`（`?tab=bindings|identities|deliveries`）；投递状态条（挂载徽标 / 最近投递 / 绑定数 / 身份数，缺数据「-」，不铺后端 `gap` 内部说明）；Provider 卡区与当前 tab 按需取数（`useLiveQuery`），六态沿用 v2 原语（骨架 / 刷新保留旧数据 + `UpdatingNotice` / 「非最新」/ 空态 / 错误 `adminErrorMessage` + request_id + 重试 / 权限收敛），轮询与筛选参数经 `useUrlListState` 进 URL。
+  - `pages/channels/ProviderCard.tsx`：飞书/企微凭据卡（来源/状态徽标、启停 `Switch` + 可见禁用原因 + `aria-describedby`、App ID/掩码密钥/回调 URL + `CopyButton`、内网回调告警、缺必填凭据）；编辑凭据 `FormSheet`（4–5 字段、密钥 `type=password`、`autoComplete=off`、只写不回读、留空不改、`.env` 覆盖必填填全警示、提交中禁用）；仅 `.env` 来源显示「导入到界面」；「测试连接」+ 可见禁用原因 + 成功/失败 toast。
+  - `pages/channels/BindingsTab.tsx`：会话绑定 8 列 + 操作列（`target_kind==="agent"` → 「去配置」v2 内链 `/admin-v2/agents/:id?tab=channels`），`mobileLayout="cards"`，空态「还没有会话绑定」。
+  - `pages/channels/IdentitiesTab.tsx`：外部身份 6 列 + 操作列（信任/取消信任；解除 → `ConfirmDialog`「解除身份映射」写清影响、`tone="danger"`、弹窗内错误 `role="alert"`），无写权限隐藏操作 + 可见只读原因，空态「还没有外部身份」。
+  - `pages/channels/DeliveriesTab.tsx`：投递记录 6 列 + 操作列（`retryable` → 「重投」、pending「重投中…」、行内错误 `role="alert"`）；渠道/状态两个 `SegmentedControl` 筛选（`?provider=&status=`，变更重置 `page`）、空态区分筛选与真空（「清除筛选」）、`mobileLayout="cards"`。
+  - `__tests__/channels.test.ts`（33 例，SSR + 组件级 mutation 捕获 + 纯函数）：三 tab 默认/深链/切换、分页、绑定表 8 列与 375 卡片降级、去配置内链、解除身份 `ConfirmDialog`、投递筛选/重投 pending、Provider 编辑凭据只写不回读/导入/测试/启停、只读权限收敛、六态与 `adminErrorMessage`、路由/注册表/`qk`/失效表一致性、内部 `gap` 不泄漏。
+  - 共享文件：`api/query-keys.ts` 追加 `ChannelDeliveriesListFilter` 与 `qk.channels`（`all/apps/status/bindings/identities/deliveries`）；`api/invalidate.ts` 追加 `channels.updateApp/importAppEnv/testApp/updateIdentity/deleteIdentity/retryDelivery`（均失效 `[qk.channels.all(), qk.audit.all()]`，既有 `notifications.*` 占位不动）；`routes.tsx` 只把 `channels` 行 `implemented` 改 `true`；`page-registry.ts` 仅追加 `channels` 一行；`ui/*` 未改（共享组件变更仅上述键表/注册追加）。
+  - 文档：`docs/plan/admin-console-redesign-plan.md` §2 追加 T3.2 进度行、§3 parity #18 行补实现差异与 PR #439。
+- **验证（本机原始结果，rebase 到 `origin/develop` `098183ff` 后）**：`cd frontend && npm test` → tests 1308 / pass 1308 / fail 0；`npm run typecheck`（`tsc -b`）通过；`npm run lint` 时间出口 0 违规、UI 标准「90 个图标按钮 / 33 个 Plus 图标 / 10 处命中（存量 10，新增 0）」；`npm run build` 成功（`✓ built in 12.75s`，`ChannelsPage-*.js 21.43 kB │ gzip 6.86 kB`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
+- **四视口核对（真实浏览器，ego-browser + 本 worktree Vite 5312 + 后端 8700，临时 `admin_session` 用后已删、未提交写操作）**：1440×900 / 1280×800 / 1024×768 / 375×800 × 三 tab 均 `scrollWidth === clientWidth`（投递 1425/1265/1009/360）、唯一 `h1`「渠道连接」、刷新按钮 1 个；375 投递表隐藏、20 张卡片可见，1024 桌面表宽 687 不超容器。真实数据下 Provider 两卡（未配置、内网回调告警、启停/测试连接禁用并有可见原因），绑定/身份空态，投递 20 条真实记录；打开编辑飞书凭据 `FormSheet` 核对 4 字段 value 全空、3 个 `type=password`、`autoComplete=off`、保存禁用，取消关闭；切 tab 与筛选 `?tab=deliveries&status=failed` → 20 行、再叠 `provider=feishu` → 空态「没有符合筛选的投递记录 / 清除筛选」→ 清除回 20 行。截图存 `C:/Users/Administrator/orca/ego/t32-channels/shots/`（未入库）。验收中发现并修复：状态条曾原样渲染后端 `gap`（含 `last_inbound_at` 字段名与 S5 内部备注）挤压窄屏，已移除展示并同步测试，复测通过。
+- **未验证/限制**：共享开发库 `channels/bindings` 与 `channels/identities` 为空，绑定行级「去配置」链接、信任/解除身份 `ConfirmDialog`、投递「重投」在真浏览器未实际出现，由 SSR/组件级测试覆盖；未往共享库造数据，也未在真浏览器提交任何写操作（凭据保存/导入/测试/启停/解除/重投仅核对契约与 UI 状态）。本机 CI 欠费不可用。
+
 ### ✅ 已落地：管理后台 v2 Agent 详情配置类 tab（T2.7，item 604）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S2 Agent 详情第二个切片，依赖 T2.6（已合入 develop `7930bb89`）的 `AgentDetailPage` 壳、`?tab=` 机制与 6 组一级 Tab。在 `frontend/src/admin-v2/` 补齐 6 个配置类 tab：工具、渠道、订阅、产出、承诺、自主活动，对齐旧 `pages/admin/AdminAgentToolsTab/AdminAgentChannelsTab/AdminAgentSubscriptionsTab/AdminAgentOutputsTab/AdminAgentCommitmentsTab/AdminAgentAutonomyTab.tsx` 能力 parity（plan parity #8）。旧 `/admin` 保持默认可用可构建；不改后端、不改渠道绑定后端语义、不开放订阅写入；不新增依赖/CSS，新增只在 `frontend/src/admin-v2/**`。
