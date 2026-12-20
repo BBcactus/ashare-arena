@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 壳与挂载点（T0.2，item 587）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S0 第二片，依赖已合并的 T0.1（#413，路由元数据/路径工具/权限快照）。在 `frontend/src/admin-v2/` 落 AdminShell 外壳与最小原语，并在 `App.tsx` 仅加 `/admin-v2/*` 懒加载挂载；旧 `/admin/*`、`components/layout/*` 与业务页面未动，无新增依赖/CSS 文件。
+- **壳与挂载**：
+  - `frontend/src/admin-v2/App.tsx`：按 `ADMIN_ROUTES` 生成 index/path/detailPath 路由（`React.lazy` 缓存 `route.element` + Suspense Skeleton）；`/admin-v2/login` 在 shell 外，其余包在 `AdminShell` 布局路由；`*` → `/admin-v2`。
+  - `frontend/src/admin-v2/shell/AdminShell.tsx`：`useMediaQuery` 三档布局——`lg≥1024` 侧栏 `w-60` 可折 `w-14` 并持久化 `localStorage["admin-v2:sidebar"]`；`md 768–1023` 默认图标列可点开 `fixed` 浮层 + 遮罩；`<768` 收进左 `Sheet` 抽屉 + 顶栏菜单按钮；首个可聚焦链接 `SkipToMain`「跳到主要内容」→ `#admin-v2-main`；主区 `max-w-[1440px] px-6 py-6`（`<md` `px-4 py-4`）；`<AdminRouteErrorBoundary resetKeys={[location.pathname, location.search]}>` 包 `Outlet`；全局 `Ctrl/⌘+K` 切换命令面板；切路由关闭临时导航；主题写 `localStorage["admin-v2:theme"]` 并 `document.documentElement.classList.toggle("dark")`。
+  - `frontend/src/admin-v2/shell/`：`AdminSidebar`（6 组按 `adminNavGroupsFor` 权限过滤、徽标计数/折叠圆点退化、折叠态 Tooltip + `aria-label`、底部「返回交易台」→ `/chat`）、`AdminTopbar`（`h-14 sticky top-0 z-30 backdrop-blur`，滚动加 `shadow-sm` 不改高度；移动菜单、面包屑、搜索按钮 `aria-keyshortcuts="Control+K Meta+K"` + `Kbd`、主题切换、用户菜单）、`Breadcrumbs`（祖先可点/当前页及尾项不可点、`useBreadcrumbTail` 按 pathname 自动失效）、`ErrorBoundary`（`RouteErrorPage` 标题「这个页面出错了」+ 清洗摘要 + 重试/回运行总览，不泄堆栈与内部路径，`componentDidCatch` 保留 `console.error("[admin-v2] 页面渲染异常", …)`）、`UserMenu` + `ChangePasswordDialog`（角色 Badge、改密新密码 ≥12 位/一致校验、成功清缓存跳 `/admin-v2/login?changed=1`、退出清缓存跳 `/admin-v2/login`）、`CommandMenu` + `command-model`（cmdk；分组页面跳转/当前页操作/全局动作（切换主题），匹配标题/分组/权限中文标签，只列 `can()` 有权限项）、`ThemeToggle`、`preferences.ts`、`route-match.ts`、`error-summary.ts`。
+  - `frontend/src/admin-v2/ui/`：最小原语 `sidebar.tsx`（Sidebar 系列）与 `kbd.tsx`。
+  - `frontend/src/admin-v2/api/permissions.ts`（仅追加导出）：`ADMIN_PERMISSION_LABELS`（覆盖 33 权限快照）与 `adminPermissionLabel()`（`undefined`→「登录即可」，未知回原码）。
+  - `frontend/src/App.tsx`：仅新增 `Suspense/lazy` import、`AdminV2App` 懒加载常量与 `/admin-v2/*` 一条路由；旧 admin/用户路由一字未动。
+- **决策/与设计 §4.2 的差异**：`frontend/src/main.tsx` 已全局挂载 `<Toaster />`（共享文件不在允许清单），AdminShell 不重复挂载以避免双吐司；CommandMenu 的 `pageActions` 扩展点已建模并接入 `AdminShell`（权限过滤/禁用原因/回调），T0.2 不写业务页面故当前页操作分组为空，待后续页面注册；隔离范围内唯一额外既有包为 `@radix-ui/react-slot`（`ui/sidebar.tsx` 的 `asChild`，沿用现有 shadcn 依赖）。
+- **测试（新增 2 文件 24 例）**：`admin-v2/__tests__/shell-pure.test.ts`（10 例：权限标签覆盖、偏好读写、错误摘要清洗、路由匹配、面包屑祖先、命令模型权限/中文 value/快捷键）与 `admin-v2/__tests__/shell-render.test.ts`（14 例：1440/1280/1024/800/375 五视口壳类名与结构、SkipToMain、折叠刷新保留、主题存储、侧栏展开/折叠、面包屑与 `useBreadcrumbTail`、RouteErrorPage 不泄路径、ErrorBoundary resetKeys 清错、App.tsx 挂载检查）。
+- **验证（本机原始结果，未依赖 CI）**：`cd frontend && npm test` → **801 tests / 801 pass / 0 fail**（新增 24 例全过）；`npm run typecheck` rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 74 图标按钮 / 24 Plus / 10 处命中=存量 10、新增 0）；`npm run build` 成功（`vite v6.4.6`、3029 modules、`✓ built in 10.07s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
+- **未验证/限制**：未用真实浏览器做截图验收，四视口以 SSR 渲染 + 类断言 + 生产构建核对；`/admin-v2` 未登录守卫（`RequireAdminV2`）属 T0.3 未做；`ADMIN_PAGE_REGISTRY` 仍空、所有路由 `implemented: false`，直达业务路径会由页面级 ErrorBoundary 兜底；未改 backend、未重启 8700/5173。
+
 ### ✅ 已落地：管理后台 v2 路由元数据与权限抄录（T0.1，item 586）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S0 第一片。578–584 已全部合入 develop，按计划在 `frontend/src/admin-v2/` 建路由元数据唯一事实源、权限点抄录快照与契约测试；本片不写业务页面、不挂载 `/admin-v2` 路由、不改旧 admin 任何文件。
