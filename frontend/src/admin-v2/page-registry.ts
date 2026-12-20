@@ -23,6 +23,7 @@ export const ADMIN_PAGE_REGISTRY: Readonly<
   config: () => import("./pages/config/ConfigPage"),
   events: () => import("./pages/events/EventsPage"),
   datasources: () => import("./pages/datasources/DatasourcesPage"),
+  "data-health": () => import("./pages/data-health/DataHealthPage"),
 };
 
 export async function loadAdminPage(name: AdminRouteName): Promise<AdminPageModule> {
