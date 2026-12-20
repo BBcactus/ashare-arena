@@ -2,7 +2,7 @@
 title: 文档总览（LLM Wiki 入口）
 aliases: [Docs Index, 文档索引, MOC]
 status: living
-updated: 2026-12-10
+updated: 2026-12-21
 tags: [doc/index, domain/shared]
 code_anchor: [docs, scripts/check_docs.py]
 ---
@@ -37,6 +37,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
 | 改飞书渠道接入（每 agent 一个应用 + 长连接） | [channel-redesign-feishu-long-connection](design/channel-redesign-feishu-long-connection.md) | [channel-config-surface](design/channel-config-surface.md)（配置面现状）→ [event-driven-channels-feishu](design/event-driven-channels-feishu.md)（投递账本） |
 | 写前端页面 | `frontend/CLAUDE.md` | **[standards/](standards/README.md)（先读，参数/单位/时间/组件/标签全在这里）** → [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
+| 管理后台重构（admin-v2） | [admin-console-redesign](design/admin-console-redesign.md) | [审计](plan/admin-console-audit-2026-12-21.md) → [调研](design/admin-console-redesign-research.md) → [任务清单](plan/admin-console-redesign-plan.md) → [admin-console](admin-console.md) 权限与 API 合同 |
 | 改接口参数 / 字段 / 单位 | **[standards/api-contract](standards/api-contract.md)** | [api-reference](api-reference.md) → [data-model](data-model.md) → [consistency-audit-2026-11-23](consistency-audit-2026-11-23.md)（台账） |
 | 排障 / 查审计 | [observability](observability.md) | [event-catalog](event-catalog.md) → [security](security.md) → [deployment](deployment.md) |
 | 在本地/新机器上跑起来 | [deploy-local](deploy-local.md) | [data-bootstrap](data-bootstrap.md)（初始化数据顺序）→ [collection-schedule](collection-schedule.md) → `.claude/skills/arena-onboard/SKILL.md`（体检与判据） |
@@ -145,6 +146,10 @@ code_anchor: [docs, scripts/check_docs.py]
 |---|---|
 | [contest-config](contest-config.md) | 赛制全字段参数化 |
 | [admin-console](admin-console.md) | /admin 路由 / RBAC / 9 模块 |
+| [admin-console-redesign](design/admin-console-redesign.md) | 管理后台全量重构设计（draft，item 585）：目标 IA / admin-v2 壳与组件规范 / 六态契约 / 刷新策略 / 安全权限 / 切换与清理 / 每页 DoD |
+| [admin-console-redesign-research](design/admin-console-redesign-research.md) | 开源管理后台调研（2026-12-21 实查 7 个项目）：IA / 导航 / 表格表单 / 权限 / 数据获取，可借鉴与不照搬 |
+| [admin-console-audit-2026-12-21](plan/admin-console-audit-2026-12-21.md) | 管理后台现状全量审计（基线 5d19755b）：24 路由 / 36+10 文件 / 逐页证据 / P0–P3 问题清单 / 保留资产 |
+| [admin-console-redesign-plan](plan/admin-console-redesign-plan.md) | 管理后台重构分阶段任务清单（T0–T5，578–584 合并后开工）/ Parity 矩阵 24 行 / 等待条件 |
 
 ### 前端
 
