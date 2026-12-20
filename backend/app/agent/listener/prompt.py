@@ -2673,32 +2673,120 @@ SCENE_INTENT_KEYWORDS: dict[str, tuple[str, ...]] = {
     SCENE_SCREEN: ("选股", "筛股", "选几只", "筛选股票", "screen"),
     SCENE_BUY: ("买入", "买进", "帮我买", "直接买", "下单", "建仓", "加仓", "买点"),
 }
-SCENE_INTENT_NEGATIONS: dict[str, tuple[str, ...]] = {
-    SCENE_REVIEW: ("不要复盘", "不用复盘", "别复盘", "不复盘"),
-    SCENE_SCREEN: ("不要选股", "不用选股", "别选股", "不选股"),
-    SCENE_BUY: (
-        "不要买",
-        "不买",
-        "不用买",
-        "别买",
-        "先不买",
-        "暂不买",
-        "不要下单",
-        "不下单",
-        "不用下单",
-        "别下单",
-        "先不下单",
-        "暂不下单",
-        "不要建仓",
-        "不建仓",
-        "不用建仓",
-        "别建仓",
-        "不要加仓",
-        "不加仓",
-        "不用加仓",
-        "别加仓",
-    ),
-}
+#: 局部否定窗口：否定词到意图词之间允许隔多少字符（只在同一分句内）。
+#: 覆盖「不要调用任何下单/撤单工具」（「不要」与「下单」隔 4 字）这类
+#: 「否定 + 调用/使用 + 任何/相关 + 意图词」表达；分句间互不影响。
+SCENE_INTENT_NEGATION_WINDOW = 12
+
+#: 同一分句里出现这些转折/改口词后，前面的否定不再向后作用
+#: （「不要割肉但今天想买入」仍要按 buy 准备）。
+SCENE_INTENT_NEGATION_BREAKERS: tuple[str, ...] = (
+    "但是",
+    "但",
+    "不过",
+    "却",
+    "而是",
+    "改为",
+    "改成",
+    "换成",
+    "转而",
+    "然后",
+    "接着",
+    "顺便",
+    "另外",
+)
+
+#: 常见否定表达（正则按长词优先由本表生成）。单字「不」只在紧贴意图词时生效
+#: （「不下单」「不建仓」「不复盘」），避免「是不是该买入」这类句子被误判为否定。
+SCENE_INTENT_NEGATIONS: tuple[str, ...] = (
+    "不需要",
+    "没必要",
+    "暂时不",
+    "先不",
+    "暂不",
+    "不要",
+    "不用",
+    "不必",
+    "无需",
+    "无须",
+    "不能",
+    "不可以",
+    "不可",
+    "不得",
+    "不准",
+    "不许",
+    "不允许",
+    "不调用",
+    "不使用",
+    "不执行",
+    "不进行",
+    "不操作",
+    "不参与",
+    "不涉及",
+    "禁止",
+    "严禁",
+    "切勿",
+    "请勿",
+    "勿",
+    "别",
+)
+
+#: 含「别 / 不 / 不能」字样、但整体不是否定的常见词（无关词或选择问句）。
+#: 先遮罩再找否定词，避免「特别想买入」「别人推荐买入」「能不能买入」被误伤。
+_NON_NEGATION_WORDS: tuple[str, ...] = (
+    "特别",
+    "别人",
+    "别的",
+    "区别",
+    "告别",
+    "类别",
+    "性别",
+    "个别",
+    "识别",
+    "分别",
+    "级别",
+    "系列",
+    "别名",
+    "别处",
+    "别致",
+    "别样",
+    "别扭",
+    "派别",
+    "送别",
+    "离别",
+    "鉴别",
+    "辨别",
+    "甄别",
+    "别称",
+    "不错",
+    "不仅",
+    "不但",
+    "不只",
+    "不光",
+    "不止",
+    "不管",
+    "不论",
+    "不如",
+    "不妨",
+    "不然",
+    "不断",
+    "不过",
+    "不同",
+    "不少",
+    "能不能",
+    "可不可以",
+)
+
+_SCENE_NEGATION_CUE_RE = re.compile(
+    "|".join(
+        re.escape(cue) for cue in sorted(SCENE_INTENT_NEGATIONS, key=len, reverse=True)
+    )
+)
+_NON_NEGATION_WORD_RE = re.compile(
+    "|".join(
+        re.escape(word) for word in sorted(_NON_NEGATION_WORDS, key=len, reverse=True)
+    )
+)
 
 SCENE_MEMORY_TITLE = "## 本轮场景记忆（平台已自动准备）"
 SCENE_MEMORY_MAX_ITEMS = 8
@@ -2724,6 +2812,47 @@ def _wake_text(payload: Any) -> str:
     return ""
 
 
+def _keyword_is_negated(clause: str, keyword_start: int) -> bool:
+    """判断分句里某次意图词命中是否被同一分句、局部窗口内的否定词否定。"""
+    prefix = clause[max(0, keyword_start - SCENE_INTENT_NEGATION_WINDOW):keyword_start]
+    for breaker in SCENE_INTENT_NEGATION_BREAKERS:
+        idx = prefix.rfind(breaker)
+        if idx != -1:
+            prefix = prefix[idx + len(breaker):]
+    if not prefix:
+        return False
+    # 单字「不」只认紧贴意图词的写法（「不下单」「不建仓」「不复盘」）；
+    # 「是不是该买入」里的「不」不算否定，「不是不买入」是双重否定也不算否定。
+    if prefix.rstrip().endswith("不"):
+        before_bare = prefix.rstrip()[:-1]
+        double_negative = before_bare.endswith(("不是", "并非")) and not before_bare.endswith(
+            "是不是"
+        )
+        return not double_negative
+    masked = _NON_NEGATION_WORD_RE.sub(lambda m: "□" * len(m.group(0)), prefix)
+    for match in _SCENE_NEGATION_CUE_RE.finditer(masked):
+        before = masked[max(0, match.start() - 2):match.start()]
+        # 双重否定（「不是不要下单」「并不是不要买入」）不是否定；
+        # 「是不是不要买入」里的「不是」前还有「是」，仍按否定处理。
+        if before.endswith(("不是", "并非")) and (
+            match.start() < 3 or masked[match.start() - 3] != "是"
+        ):
+            continue
+        return True
+    return False
+
+
+def _clause_has_positive_intent(clause: str, keywords: Sequence[str]) -> bool:
+    """分句里至少有一次意图词命中未被局部否定词否定。"""
+    for keyword in keywords:
+        pos = clause.find(keyword)
+        while pos != -1:
+            if not _keyword_is_negated(clause, pos):
+                return True
+            pos = clause.find(keyword, pos + 1)
+    return False
+
+
 def scenes_for_wake(event_type: str | None, payload: Any = None) -> tuple[str, ...]:
     """唤醒事件 → 本轮命中的全部场景。已知事件直接映射；普通对话按分句识别意图。
 
@@ -2741,14 +2870,12 @@ def scenes_for_wake(event_type: str | None, payload: Any = None) -> tuple[str, .
     clauses = [part for part in re.split(r"[，。；！？,.;!?\n]+", text) if part.strip()]
     matched: list[str] = []
     for scene in (SCENE_REVIEW, SCENE_SCREEN, SCENE_BUY):
-        negations = SCENE_INTENT_NEGATIONS.get(scene, ())
         keywords = SCENE_INTENT_KEYWORDS.get(scene, ())
         for clause in clauses:
-            # 否定只作用于同一分句：同一句里先说「不要复盘」再说「帮我复盘」
-            # 或「不是不要买，我要买入」仍应按肯定意图触发场景。
-            if any(word in clause for word in negations):
-                continue
-            if any(word in clause for word in keywords):
+            # 否定只作用于同一分句、局部窗口内的意图词：「不要调用任何下单/撤单工具」
+            # 里「不要」与「下单」同分句且距离够近，算否定；先说「不要复盘」再说
+            # 「帮我复盘」或「不是不要买，我要买入」仍应按肯定意图触发场景。
+            if _clause_has_positive_intent(clause, keywords):
                 matched.append(scene)
                 break
     return tuple(matched)
