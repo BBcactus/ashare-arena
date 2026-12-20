@@ -436,7 +436,7 @@ async def test_box_days_amp_cap_is_forwarded_to_loader() -> None:
 
 def test_fields_catalog_exposes_all_categories() -> None:
     fact = fields_catalog(category=None, phase=None).to_dict()["fact"]
-    assert fact["count"] == 45
+    assert fact["count"] == 46
     assert {field["category"] for field in fact["fields"]} == {
         "quote",
         "fund",

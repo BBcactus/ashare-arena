@@ -26,7 +26,7 @@ code_anchor: [backend/app/analysis/domain/screen_backtest.py, backend/app/analys
   不另造一套条件语法。
 - **不逐日调 `screen_query`**：实测 `SqlScreenMarket.load()` 单日 1.8–3.1s，60 个信号日要 2–3 分钟；
   回测按块（20 个信号日）批量 SQL 取齐回看与前向窗口，算完即丢（§8）。
-- **只支持能按日批量装载的字段**：P0 物理列 45 + P1 物化指标 30 + P1 截面排名 12 = **87 个**；
+- **只支持能按日批量装载的字段**：P0 物理列 46 + P1 物化指标 30 + P1 截面排名 12 = **88 个**；
   龙虎榜聚合 12、板块聚合 6、`limit_up_seal_60d` 与 `amp_cap` 覆写**不支持**（显式报错，§3）。
 - **不是实盘预期**：收益是历史统计口径，不含滑点/手续费/整手/仓位约束，不能当实盘可成交收益。
 
@@ -67,14 +67,14 @@ MCP 工具描述（`mcp_server.py`）与 `docs/mcp-tools.md` §三之九给出�
 
 | source_kind | 数量 | 说明 | 回测 |
 |---|---|---|---|
-| `column` | 45 | P0 物理列（`kline_daily` / `fact_valuation` / `stock_flow` / `sector_member` / `securities` / `zt_pool` / `zb_pool` / `dt_pool`） | ✅ |
+| `column` | 46 | P0 物理列（`kline_daily` / `fact_valuation` / `stock_flow` / `sector_member` / `securities` / `zt_pool` / `zb_pool` / `dt_pool`，含 `code`） | ✅ |
 | `materialized` | 30 | P1 物化指标（`fact_indicator_daily`：`ma*`/`ema*`/`vol_*`/`change_pct_*d`/`up_from_low*`/`drawdown_from_high*`/`box_*`） | ✅ |
 | `cross_section` | 12 | P1 截面排名（`rank_*` / `pct_rank_*`，6 个 base：`volume_ratio`/`vol_mult_20`/`change_pct_1d`/`turnover_rate`/`box_amp_20`/`float_cap`） | ✅（按日现算） |
 | `lhb_agg` | 12 | `lhb_*` 龙虎榜聚合 | ❌ `screen.backtest.field_unsupported` |
 | `sector_agg` | 6 | `sector_*` 板块聚合 | ❌ 同上 |
 | `limit_up_history` | 1 | `limit_up_seal_60d` | ❌ 同上 |
 
-- 支持字段名清单：`SUPPORTED_FIELD_NAMES`（87）；不支持清单：`UNSUPPORTED_FIELD_NAMES`（19），
+- 支持字段名清单：`SUPPORTED_FIELD_NAMES`（88）；不支持清单：`UNSUPPORTED_FIELD_NAMES`（19），
   请求里 `fact.fields_scope` 也原样列出。字段名、算子、单位以 `screen_fields` 为准
   （`ratio` 一律小数：`0.1` = 10%；`change_pct_1d` 是小数比例不是百分数）。
 - `amp_cap` 覆写（`box_days_*` 非默认振幅上限）不支持 → `screen.backtest.amp_cap_unsupported`。
@@ -218,7 +218,7 @@ fact:
   limits: {max_calendar_span_days, max_signal_days, max_matched_samples, min_forward_days,
            max_forward_days, max_forward_periods, max_codes, max_limit, max_offset_span,
            max_sample_limit, timeout_seconds}
-  fields_scope: {supported_count:87, unsupported_count:19, supported_source_kinds[],
+  fields_scope: {supported_count:88, unsupported_count:19, supported_source_kinds[],
                  unsupported_fields[19]}
 ```
 

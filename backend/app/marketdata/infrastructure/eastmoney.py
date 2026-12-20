@@ -141,7 +141,7 @@ VALUATION_MAX_CONSECUTIVE_FAILURES = 3
 # S1-fix（S0 spike）：批量取数从 `ulist.np/get`（间歇整段断连）改为 `clist/get`
 # 全市场分页——clist 是 sector-flow-live 每 2 分钟在跑的稳定路径，同样返回
 # f18/f124（2026-12-11 实测 100/100 行非空）。
-LIVE_SCREEN_FIELDS = "f2,f3,f5,f6,f10,f12,f14,f18,f124"
+LIVE_SCREEN_FIELDS = "f2,f3,f5,f6,f10,f12,f14,f15,f16,f17,f18,f124"
 #: `clist/get` 分页并发上限：60 页串行要 ~20s，超出一拍预算；并发 8 实测 ~2s。
 LIVE_SCREEN_PAGE_CONCURRENCY = 8
 #: 翻页兜底上限：全市场 A 股 ~6000 只 ≈ 60 页，200 页足够；只防上游 total 乱跳。
@@ -2738,6 +2738,15 @@ def parse_live_screen_row(
     if volume_ratio is not None and volume_ratio <= 0:
         volume_ratio = None
     volume_hands = _int(data.get("f5"))
+    open_price = _dec(data.get("f17"))
+    high_price = _dec(data.get("f15"))
+    low_price = _dec(data.get("f16"))
+    if open_price is not None and open_price <= 0:
+        open_price = None
+    if high_price is not None and high_price <= 0:
+        high_price = None
+    if low_price is not None and low_price <= 0:
+        low_price = None
     return LiveScreenQuote(
         code=normalize_code(raw_code),
         name=str(data.get("f14") or "").strip(),
@@ -2748,6 +2757,9 @@ def parse_live_screen_row(
         amount=_dec(data.get("f6")),
         volume_ratio=volume_ratio,
         as_of=_epoch_to_cn(data.get("f124")) or ingested_at,
+        open=open_price,
+        high=high_price,
+        low=low_price,
     )
 
 

@@ -7,14 +7,18 @@
 不直连数据库（见 docs/design/stock-screener-design.md §2.2）。
 另有一个**盘中**读端点 `GET /screen/live`（S3，`docs/design/live-market-screen.md §5.4`），
 只读 `screen_live_hit`，不对应 MCP 工具。
+盘中实时全市场选股走 `POST /screen/query` / `/screen/explain` 的 DSL `live=true`
+（`docs/design/live-market-screen.md` §6）：不读当日 `fact_indicator_daily`、
+不写日线事实表，返回 `fact.live` 口径元数据；`screen_fields` 可查 `code` 过滤条件。
 """
 from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, Path, Query
+from fastapi import APIRouter, Body, Depends, Path, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analysis.api.screen_deps import screen_query_for_request
 from app.analysis.application.get_live_screen_hits import (
     DEFAULT_LIMIT,
     DEFAULT_PATTERN,
@@ -30,14 +34,12 @@ from app.analysis.application.scoring import (
     GetCandidateDetail,
     GetCandidates,
 )
-from app.analysis.application.screen_query import ScreenQuery, fields_catalog
+from app.analysis.application.screen_query import fields_catalog
 from app.analysis.domain.patterns import PatternOptions
-from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHistoryMarket
 from app.analysis.infrastructure.live_screen_store import SqlLiveScreenStore
 from app.analysis.infrastructure.pattern_repository import SqlPatternMarket
 from app.analysis.infrastructure.repository import SqlCandidateRepository
 from app.analysis.infrastructure.screen_backtest_repository import SqlScreenBacktestMarket
-from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, page_fact
@@ -159,19 +161,22 @@ async def screen_patterns(
 
 @router.post("/screen/query")
 async def screen_query(
+    request: Request,
     session: _SessionDep,
-    query: Annotated[dict[str, Any], Body(description="结构化选股 DSL，见 screen_fields")],
+    query: Annotated[
+        dict[str, Any],
+        Body(description="结构化选股 DSL，见 screen_fields；live=true 走盘中实时口径"),
+    ],
 ):
     """结构化选股：全市场横截面按条件过滤，返回分页后的个股列表。
 
     body 就是 DSL 本身：`where`（and/or/not + field/op/value）、`order_by`、
-    `group_by`、`limit/offset`、`include`。字段清单走 `GET /screen/fields`；
+    `group_by`、`limit/offset`、`include`、`live`。字段清单走 `GET /screen/fields`；
     字段为 null 时任何条件都不命中，会记进 `items[].missing`。
+    `live=true` 只在连续竞价时段可用：实时快照现算价量/P1/板块涨幅，返回 `fact.live`
+    （as_of、覆盖、口径与 gaps），不写日线事实表；`code` 可作为普通条件过滤。
     """
-    result = await ScreenQuery(
-        SqlScreenMarket(session),
-        limit_up_history=SqlLimitUpHistoryMarket(session),
-    ).execute(query)
+    result = await screen_query_for_request(request, session).execute(query)
     return api_ok(result.to_dict())
 
 
@@ -196,17 +201,16 @@ async def screen_backtest(
 
 @router.post("/screen/explain")
 async def screen_explain(
+    request: Request,
     session: _SessionDep,
     query: Annotated[dict[str, Any], Body(description="与 screen_query 同一份 DSL")],
 ):
     """解释一次选股：逐条件通过数、差一条的 near_miss、可放宽的提示。
 
-    不返回个股列表（要列表用 `screen_query`），用于 agent 自查条件是否写得太严。
+    不返回个股列表（要列表用 `screen_query`），用于 agent 自查条件是否写得太严；
+    `live=true` 同样走盘中实时口径并附带 `fact.live`。
     """
-    result = await ScreenQuery(
-        SqlScreenMarket(session),
-        limit_up_history=SqlLimitUpHistoryMarket(session),
-    ).explain(query)
+    result = await screen_query_for_request(request, session).explain(query)
     return api_ok(result.to_dict())
 
 

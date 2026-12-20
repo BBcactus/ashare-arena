@@ -26,7 +26,7 @@ const FIELD_PHASES = ["P0", "P1", "P2"] as const;
 
 /**
  * 字段目录：P0/P1/P2 三次拉取后合并（S11 起 manual 模式要能看到 S8/S9/S10 的 P1 字段）。
- * 后端默认只给 45 个 P0，单拉一次会让 59 个 P1 字段在目录里「不存在」。
+ * 后端默认只给 46 个 P0，单拉一次会让 59 个 P1 字段在目录里「不存在」。
  */
 export function useScreenFields() {
   return useQuery({

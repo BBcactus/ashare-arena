@@ -57,9 +57,8 @@ from app.agent.infrastructure.permission_mode import (
 from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
-from app.analysis.application.screen_query import ScreenQuery
+from app.analysis.api.screen_deps import screen_query_for_request
 from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHistoryMarket
-from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.competition.application.agent_exit import ReleaseContestAccountsOnAgentExit
 from app.competition.infrastructure.adapters import TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
@@ -538,10 +537,8 @@ async def _owner_account_screen(
         constraints = await rules_uc.screen_constraints_for_account(
             repo, agent_id=owned, account_id=body.account_id
         )
-        screen = ScreenQuery(
-            SqlScreenMarket(repo.session),
-            limit_up_history=SqlLimitUpHistoryMarket(repo.session),
-            constraints=constraints,
+        screen = screen_query_for_request(
+            request, repo.session, constraints=constraints
         )
         result = await (screen.explain(body.query) if explain else screen.execute(body.query))
         payload = result.to_dict()

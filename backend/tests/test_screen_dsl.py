@@ -44,10 +44,12 @@ def _error_code(payload: object) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_p0_catalog_has_45_fields() -> None:
-    assert len(P0_FIELD_SPECS) == 45
-    assert len(P0_FIELD_NAMES) == 45
+def test_p0_catalog_has_46_fields() -> None:
+    assert len(P0_FIELD_SPECS) == 46
+    assert len(P0_FIELD_NAMES) == 46
     assert all(spec.phase == "P0" for spec in P0_FIELD_SPECS)
+    code = next(spec for spec in P0_FIELD_SPECS if spec.name == "code")
+    assert code.ops == ("=", "!=", "in", "not_in")
 
 
 def test_p1_indicator_fields_are_registered_from_registry() -> None:

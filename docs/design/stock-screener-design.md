@@ -1461,7 +1461,7 @@ npm run build
 
 ## 10. 附：最小可执行清单（给实现 worker 的入口）
 
-1. 读本文 §3（字段目录）→ 先建 `analysis/domain/screen_fields.py` 的 P0 45 项。
+1. 读本文 §3（字段目录）→ 先建 `analysis/domain/screen_fields.py` 的 P0 46 项（含 `code`）。
 2. 读 §5.2/§5.3 → 建 `screen_dsl.py` + 单测（字段/算子/空值/深度）。
 3. 读 §4.1/§4.2/§4.3 → 先落 S1/S2 的迁移与采集器（它们是 S3 的数据前提）。
 4. 读 §5.4/§5.5 → 建 `screen_query.py` + `screen_repository.py` + 三端点 + MCP 三工具（总数 93）；工具 description 按 §3A.2 写。

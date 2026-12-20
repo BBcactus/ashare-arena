@@ -10,7 +10,11 @@ DSL 是前端与 agent 共用的结构化查询语言（docs/design/stock-screen
 - `sort_items()` 保证「空值恒最后 + code 升序兜底」，同输入必得同顺序。
 
 字段名字、算子、值类型全部来自 `screen_fields.FIELD_SPECS`，这里不硬编码任何
-字段名——新增字段只改目录，DSL 自动支持。
+字段算子——新增字段只改目录，DSL 自动支持。唯一的字段级钩子是 `code`：
+比较前统一 `normalize_code` 成 6 位数字（接受 sh/sz/bj 前缀）。
+
+`live=true` 是查询级开关（不是 where 条件）：只允许查当前交易日盘中快照，
+不能与 `trade_date` 同时出现（错误码 `screen.live.trade_date_forbidden`）。
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ from typing import Any, Final, NoReturn
 
 from app.analysis.domain.screen_fields import FIELD_BY_NAME, FieldSpec, resolve_field
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.trading_rules import normalize_code
 
 TRADE_DATE_FIELD: Final = "trade_date"
 #: 板块聚合字段的查询级锁定参数（不是条件字段）：kind 缺省 concept。
@@ -48,6 +53,7 @@ _QUERY_KEYS: Final = frozenset(
         "include",
         "sector_kind",
         "sector_name",
+        "live",
     }
 )
 _CONDITION_KEYS: Final = frozenset({"field", "expr", "op", "value", "amp_cap"})
@@ -144,6 +150,8 @@ class ParsedQuery:
     #: 板块聚合的板块锁定口径（只对 `sector_*` 字段生效；不是 where 条件）。
     sector_kind: str = DEFAULT_SECTOR_KIND
     sector_name: str | None = None
+    #: 盘中实时选股：`live=true` 用实时快照现算 P1（不读当日物化、不写日线事实表）。
+    live: bool = False
 
     @property
     def used_fields(self) -> set[str]:
@@ -176,6 +184,15 @@ def parse(payload: Any) -> ParsedQuery:
         )
 
     trade_date = _parse_trade_date(body.get(TRADE_DATE_FIELD))
+    live = _parse_live(body.get("live"))
+    if live and trade_date is not None:
+        _fail(
+            "screen.live.trade_date_forbidden",
+            "live=true 只能查当前交易日盘中快照，不能同时传 trade_date；"
+            "历史/盘后日期请去掉 live",
+            field="trade_date",
+            expected=["去掉 trade_date 或去掉 live"],
+        )
     where_payload = body.get("where")
     state = _ParseState()
     where = _parse_where(where_payload, state, depth=0)
@@ -200,6 +217,7 @@ def parse(payload: Any) -> ParsedQuery:
         conditions=tuple(conditions),
         sector_kind=sector_kind,
         sector_name=sector_name,
+        live=live,
     )
 
 
@@ -227,6 +245,19 @@ def _parse_trade_date(raw: Any) -> date | None:
         expected="date",
         actual=type(raw).__name__,
     )
+
+
+def _parse_live(raw: Any) -> bool:
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        _fail(
+            "screen.type_mismatch",
+            "live 必须是 true / false（true=查当前盘中实时快照）",
+            expected="boolean",
+            actual=type(raw).__name__,
+        )
+    return raw
 
 
 def _parse_sector_kind(raw: Any) -> str:
@@ -530,6 +561,24 @@ def _coerce_value(spec: FieldSpec, op: str, raw: Any) -> Any:
 
 
 def _coerce_scalar(spec: FieldSpec, raw: Any) -> Any:
+    if spec.name == "code":
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_TEXT_LENGTH:
+            _fail(
+                "screen.type_mismatch",
+                f"{spec.name} 需要证券代码字符串（如 600519 / sh600519）",
+                field=spec.name,
+                expected="string",
+                actual=type(raw).__name__,
+            )
+        try:
+            return normalize_code(raw)
+        except InvalidArgument:
+            _fail(
+                "screen.type_mismatch",
+                f"{spec.name} 的代码 {raw!r} 无法识别；请传 6 位代码（可带 sh/sz/bj 前缀）",
+                field=spec.name,
+                expected="6 位数字代码",
+            )
     if spec.type in _NUMERIC_TYPES:
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             _fail(
