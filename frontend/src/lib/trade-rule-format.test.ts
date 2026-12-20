@@ -30,7 +30,7 @@ function rule(rule_type: string, params: Record<string, unknown> = {}): TradeRul
   };
 }
 
-test("六种规则各有自己的读数，不落回 JSON", () => {
+test("九种规则各有自己的读数，不落回 JSON", () => {
   assert.equal(
     describeRule(rule("max_position_pct", { max_pct: 20 })),
     "单票不超过权益 20%",
@@ -62,7 +62,22 @@ test("六种规则各有自己的读数，不落回 JSON", () => {
     ),
     "近 30 个已结束交易日收盘涨停 ≥2 次才可买入；资料不足待核实（仅 2 个指定账户）",
   );
+  assert.equal(
+    describeRule(rule("min_order_amount", { min_amount: 2000 })),
+    "单笔买入金额不少于 2000 元",
+  );
+  assert.equal(
+    describeRule(rule("buy_time_window", { start: "09:30", end: "11:30" })),
+    "仅北京时间 09:30–11:30 可买入",
+  );
+  assert.equal(
+    describeRule(rule("min_sell_amount", { min_amount: 1000.5 })),
+    "单笔卖出金额不少于 1000.5 元",
+  );
   assert.equal(RULE_TYPE_LABEL.require_limit_up_within, "近N日收盘涨停必要条件");
+  assert.equal(RULE_TYPE_LABEL.min_order_amount, "单笔买入金额下限");
+  assert.equal(RULE_TYPE_LABEL.buy_time_window, "买入时间窗");
+  assert.equal(RULE_TYPE_LABEL.min_sell_amount, "单笔卖出金额下限");
   assert.equal(RULE_TYPE_LABEL.no_buy_if_limit_up_within, undefined);
 });
 

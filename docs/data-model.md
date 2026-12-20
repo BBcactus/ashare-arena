@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-19
+updated: 2026-12-21
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -2267,7 +2267,7 @@ INDEX  (status, day)
 ```
 id          bigint PK
 agent_id    uuid        -- 规则归属；不加跨域 FK（同 risk_breaker.agent_id 口径）
-rule_type   text        -- max_position_pct / no_buy_after_limit_up / forbid_board_buy / stop_loss / max_orders_per_day
+rule_type   text        -- max_position_pct / no_buy_after_limit_up / forbid_board_buy / stop_loss / max_orders_per_day / require_limit_up_within / min_order_amount / buy_time_window / min_sell_amount
 params      jsonb       -- 结构化参数，按 rule_type 严格校验（未知键直接拒）
 enabled     boolean     -- true=生效；预留给 owner 管理端停用（本轮仅字段与用例）
 source      text        -- agent（复盘沉淀）/ owner（管理端下发）
@@ -2278,9 +2278,12 @@ UNIQUE (agent_id, rule_type)   -- 同 agent 同类型一条，改参数先删再
 INDEX  (agent_id, enabled)     -- 下单前只读启用中的规则
 ```
 
-> 只做结构化规则（不做自然语言规则：LLM 判命中不可复现）；只拦 BUY，卖出永远放行。
-> 检查在 `place_order` 建委托之前（拒单不入队），不改撮合/账务；规则归 agent 自己，
-> 跨 agent 不可见。命中拒单码 `rule.max_position_pct` 等，见 `docs/risk-control.md`。
+> 只做结构化规则（不做自然语言规则：LLM 判命中不可复现）；九类中八类（原六类 + `min_order_amount` /
+> `buy_time_window`）只拦 BUY，`min_sell_amount` 是唯一只拦 SELL 的规则，没有规则同时拦买卖。
+> 检查在 `place_order` / `replace_order` 建委托或改单落库之前（拒单不入队），不改撮合/账务；
+> `min_order_amount` / `min_sell_amount` 按限价×数量四舍五入到分判阈值，`buy_time_window` 按北京
+> 时间分钟闭区间判墙钟；规则归 agent 自己，跨 agent 不可见。命中拒单码 `rule.max_position_pct`
+> 等，见 `docs/risk-control.md`。
 
 ### oms_order（订单 = 委托队列）
 ```

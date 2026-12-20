@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-16
+updated: 2026-12-21
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -538,8 +538,8 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 85 | `account_playbook_bind` | account_id, playbook_id? \| clear=false | 给**自己已绑定的账户**设/清主打法（item 275 D2）：`playbook_id` 与 `clear` 二选一；打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）；返回 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent）与 `changed` |
 | 86 | `agent_config_request` | kind=role, target, reason | 申请更换配置（本期只支持换角色，D4）：只落一条**待批**申请 + `agent.config_requested` 事件，批准权在 owner 的 REST（`/my/config-requests/{id}/approve`）；同一 agent + kind 只允许一条 pending，重复申请同一 target 返回原单（`created=false`），换 target 409 `agent.config_request.pending`；`reason` ≥4 字；没有 owner 的 agent 不能申请（`agent.config_request.no_owner`） |
 
-| 87 | `rule_add` | rule_type, params?, note? | 给自己加一条**硬的**交易规则（片 B，`strategy.write`）：下单前服务器确定性检查，只拦 BUY（卖出/减仓/撤单放行）。类型：`max_position_pct {max_pct}` 单票仓位占比 / `no_buy_after_limit_up {}` 涨停不追 / `forbid_board_buy {boards}` 板块禁买 / `stop_loss {pct}` 破止损禁加仓 / `max_orders_per_day {max_orders}` 当日委托笔数上限（跨账户）/ `require_limit_up_within {days, min_times, account_ids}` 近 N 个已结束交易日收盘涨停 **必要条件**（`min_times<=days`，`account_ids` 必填非空且须已绑定本 agent；命中 `hit` 才放行，完整无命中拒 `rule.require_limit_up_within.not_met`，资料不足/上市不足/数据缺口拒 `rule.require_limit_up_within.unverified`，默认不启用、不全局生效）。参数严格校验，传错键/空范围 422 `rule.invalid_params`；`account_ids` 未绑定到本 agent 时 422 `rule.bad_account_scope`；同类型一条，重复 409 `rule.duplicate`；每 agent 最多 20 条（`rule.limit`）。规则归自己，agent_id 从 apikey 取。复盘经验先用 `discipline_propose` 提成待验证提醒，不直接从一次亏损 `rule_add` 升级禁令 |
-| 88 | `rule_list` | — | 列出自己的全部规则（含停用）+ `supported_types` 参数目录（每类的参数说明与示例）。下单被 `rule.*` 拒了先看这里；规则归自己，看不到别人的 |
+| 87 | `rule_add` | rule_type, params?, note? | 给自己加一条**硬的**交易规则（片 B，`strategy.write`）：下单前服务器确定性检查，默认只拦 BUY（卖出/减仓/撤单放行）；唯一例外 `min_sell_amount` 只拦 SELL（买入/撤单不受影响）。类型：`max_position_pct {max_pct}` 单票仓位占比 / `no_buy_after_limit_up {}` 涨停不追 / `forbid_board_buy {boards}` 板块禁买 / `stop_loss {pct}` 破止损禁加仓 / `max_orders_per_day {max_orders}` 当日委托笔数上限（跨账户）/ `require_limit_up_within {days, min_times, account_ids}` 近 N 个已结束交易日收盘涨停 **必要条件**（`min_times<=days`，`account_ids` 必填非空且须已绑定本 agent；命中 `hit` 才放行，完整无命中拒 `rule.require_limit_up_within.not_met`，资料不足/上市不足/数据缺口拒 `rule.require_limit_up_within.unverified`，默认不启用、不全局生效）/ `min_order_amount {min_amount}` 单笔买入金额下限（元，`0<min_amount≤100000000`、最多两位小数；限价×数量四舍五入到分 < 阈值拒 `rule.min_order_amount`，等于放行；仅 BUY，卖出放行）/ `buy_time_window {start, end}` 允许买入时间窗（HH:MM 北京时间，必填、`start<end`、不跨午夜；下单时刻截断到分钟的闭区间 `[start,end]` 含两端，窗口外拒 `rule.buy_time_window`；只按墙钟，平台交易时段闸门先判；仅 BUY，卖出/撤单放行）/ `min_sell_amount {min_amount}` 单笔卖出金额下限（元，`0<min_amount≤100000000`、最多两位小数；限价×数量四舍五入到分 < 阈值拒 `rule.min_sell_amount`，等于放行；改卖按剩余量×新价判；仅 SELL，买入/撤单不受影响）。参数严格校验，传错键/空范围 422 `rule.invalid_params`；`account_ids` 未绑定到本 agent 时 422 `rule.bad_account_scope`；同类型一条，重复 409 `rule.duplicate`；每 agent 最多 20 条（`rule.limit`）。规则归自己，agent_id 从 apikey 取。复盘经验先用 `discipline_propose` 提成待验证提醒，不直接从一次亏损 `rule_add` 升级禁令 |
+| 88 | `rule_list` | — | 列出自己的全部规则（含停用）+ `supported_types` 九类规则参数目录（每类的参数说明与示例）。下单被 `rule.*` 拒了先看这里；规则归自己，看不到别人的 |
 | 89 | `rule_remove` | rule_id | 删掉自己的一条规则（硬删除）；改参数 = 先删再加。不存在或不是自己的规则一律 404 `rule.not_found` |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。

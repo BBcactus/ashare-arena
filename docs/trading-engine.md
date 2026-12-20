@@ -2,7 +2,7 @@
 title: 撮合引擎
 aliases: [Trading Engine, 撮合]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-21
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -620,7 +620,8 @@ sequenceDiagram
    `_quote_and_band_check`）。买单随后在锁内重跑 `place_order` 同一套平台/风控闸门
    （`_buy_risk_gates`：mandate、异常暂停、日亏损熔断、账户规则、agent 自设规则、笔数），
    输入按**新增敞口** `price × (new_qty − filled_qty)`，本次改单计 1 笔新委托；
-   减量/降价也不豁免。
+   减量/降价也不豁免。改卖单不经过买入 `_buy_risk_gates`，仅在锁内可卖/申报校验后过
+   `min_sell_amount`（按改后剩余量 × 新限价；剩余 0 不判），拒单不持久化新单、旧单不变。
 2. 新单 `filled_qty/filled_amount` **继承旧单**（累计成交不丢、最低佣金不重复收），
    `origin="replace"`、`replaces_order_id=旧单`、`submitted_at=now`，队列字段全空
    （**失去时间优先**，只改量不改价也一样）。新单不发 `submitted` 事件。

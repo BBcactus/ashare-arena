@@ -59,7 +59,7 @@
 - 9:25 看谁被抢跑 → `auction_get`
 - 盘中看个股/指数走势 → `minute_get`（指数写 `sh`/`hs300`；5 分钟只有指数支持）
 - 下单前 → 买入准备工具回包会自动带有效提醒/检查习惯（`scene_memory`/`preparation`）；需要补看候选/暂停项或对具体标的跑检查时才 `memory_scene(scene="buy", codes=[...])`，再 `account_query(account_id=...)` 读目标户的 `rules`，查持仓与风险；被拒 → `risk_get(view=breakers)` 看撞了哪条线，按 `risk.mandate.*`（账户规则）· `rule.*`（自己设的纪律）· `risk.autoexec_disabled`（自动执行没开）三处查。`rule.require_limit_up_within.*` 表示目标账户已绑定的「近 N 个已结束交易日收盘涨停必要条件」未满足（`not_met` 完整无命中）或待核实（`unverified` 数据不足/上市不足）
-- 给自己立规矩 → `rule_list` / `rule_add` / `rule_remove`：6 类（单票上限·涨停后禁买·近N日收盘涨停必要条件·板块禁买·止损线·日频上限），每类同时一条、最多 20 条，只拦买入；`require_limit_up_within` 需显式 `account_ids`（已绑定账户），命中窗口内收盘涨停才放行、完整无命中拒 `rule.require_limit_up_within.not_met`、资料不足拒 `rule.require_limit_up_within.unverified`，默认不启用；复盘教训先 `discipline_propose` 记待验证提醒/习惯，不因一次亏损直接立禁令
+- 给自己立规矩 → `rule_list` / `rule_add` / `rule_remove`：9 类（单票上限·涨停后禁买·近N日收盘涨停必要条件·板块禁买·止损线·日频上限·单笔买入金额下限 `min_order_amount`·买入时间窗 `buy_time_window`·单笔卖出金额下限 `min_sell_amount`），每类同时一条、最多 20 条；原六类 + `min_order_amount` / `buy_time_window` 只拦 BUY，只有 `min_sell_amount` 只拦 SELL（按限价×数量判，买入/撤单不受影响）。`require_limit_up_within` 需显式 `account_ids`（已绑定账户），命中窗口内收盘涨停才放行、完整无命中拒 `rule.require_limit_up_within.not_met`、资料不足拒 `rule.require_limit_up_within.unverified`，默认不启用；`buy_time_window` 按北京时间 HH:MM 闭区间含两端（`start<end`、不跨午夜），平台交易时段闸门先判；复盘教训先 `discipline_propose` 记待验证提醒/习惯，不因一次亏损直接立禁令
 - 复盘 → 首轮动态输入已带有效场景记忆（不用先调 `memory_scene`），再 `ledger_get` + `order_query(kind=trades)` + `plan_list` + `note_list`；纪律/习惯用 `discipline_list` / `discipline_propose`，实际执行证据或反例用 `discipline_feedback` 写回；候选晋级/纠正/撤销由 owner 做
 - 被唤醒先看什么 → `watchlist_get` + `agenda_list`；太吵 → `subscribe_list` → `subscribe_update`
 - 调执行规则 → `playbook_list` → `playbook_get` → `playbook_update`

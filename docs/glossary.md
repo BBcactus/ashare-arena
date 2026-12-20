@@ -2,7 +2,7 @@
 title: 术语表
 aliases: [Glossary, 术语]
 status: stable
-updated: 2026-12-20
+updated: 2026-12-21
 tags: [doc/reference, domain/shared]
 code_anchor: []
 ---
@@ -62,7 +62,7 @@ code_anchor: []
 | **未成交委托** | 状态为 `submitted` 或 `partial` 的委托（还有剩余股数在队列里等撮合） | 挂单、在途单、活动委托 |
 | **账户维度** | 一笔资金/持仓/委托属于哪个**具体账户**（`account_id`）。一个 agent 可同时绑个人户与比赛户，仓位与日亏**按账户各自算不合并**；账户类工具都收可选 `account_id`，响应回显 `account_id/account_name/source` | 多账户、子账户（指代时统一说"账户维度"） |
 | **默认户** | 请求不传 `account_id` 时命中的账户：只可能是**个人账户**（`contest_id IS NULL`）——显式 `is_default` 的，否则最早绑定的。**比赛账户永不作为隐式兜底**（item 376）；只绑了比赛户时不传 `account_id` 返回 422 `account.required`。实现见 `backend/app/trading/application/orders.py:_default_binding_account` | 主账户、默认账户、个人默认账户 |
-| **交易规则（trade rule）** | agent 的结构化硬约束（`trade_rule` 表，类型 + 参数 JSON，六类：单票仓位上限 / 涨停不追 / 板块禁买 / 破止损禁加仓 / 当日委托笔数上限 / 近 N 日收盘涨停必要条件 `require_limit_up_within`），下单前由 `place_order`/`replace_order` 的 BUY 闸门确定性检查、命中拒单（SELL 不经过）。**与「账户规则」（owner 授权的 `allowed_boards` / `allowed_playbooks` / mandate）不是一回事**：账户规则是平台边界、agent 只能收紧不能放宽；交易规则按 `source` 分 `agent`（`rule_add` / `rule_remove` 自设）与 `owner`（用户在 `/my/agents/{id}/rules` 设置、可改可撤；agent 自设的 owner 只读）。`require_limit_up_within` 是正向必要条件（有收盘涨停才放行，完整无命中与资料不足都拒），`account_ids` 必填且只作用已绑定账户；`no_buy_after_limit_up` 仍是独立的当日涨停不追规则。禁止写成「策略规则」「风控规则」混指 | 自设规则、硬约束、agent 规则 |
+| **交易规则（trade rule）** | agent 的结构化硬约束（`trade_rule` 表，类型 + 参数 JSON，九类：单票仓位上限 / 涨停不追 / 板块禁买 / 破止损禁加仓 / 当日委托笔数上限 / 近 N 日收盘涨停必要条件 `require_limit_up_within` / 单笔买入金额下限 `min_order_amount` / 买入时间窗 `buy_time_window` / 单笔卖出金额下限 `min_sell_amount`），下单前由 `place_order`/`replace_order` 的规则闸门确定性检查、命中拒单：原六类与 `min_order_amount` / `buy_time_window` 只拦 BUY（SELL 不经过），只有 `min_sell_amount` 只拦 SELL，没有规则同时拦买卖。**与「账户规则」（owner 授权的 `allowed_boards` / `allowed_playbooks` / mandate）不是一回事**：账户规则是平台边界、agent 只能收紧不能放宽；交易规则按 `source` 分 `agent`（`rule_add` / `rule_remove` 自设）与 `owner`（用户在 `/my/agents/{id}/rules` 设置、可改可撤；agent 自设的 owner 只读）。`require_limit_up_within` 是正向必要条件（有收盘涨停才放行，完整无命中与资料不足都拒），`account_ids` 必填且只作用已绑定账户；`no_buy_after_limit_up` 仍是独立的当日涨停不追规则。禁止写成「策略规则」「风控规则」混指 | 自设规则、硬约束、agent 规则 |
 | **纪律与习惯（discipline）** | 存在 `memory/disciplines/<id>.md` 主题文件（不新增表）里的四类记录：**复盘建议** `review_suggestion` → lesson（复盘提出的待验证经验）、**核心提醒** `core_reminder` → core（重视什么，常驻提醒不拦截）、**检查习惯** `check_habit` → habit（习惯怎么做的机械检查，结果只提示并记录）、**有效约束** `active_constraint` → constraint（绝不能做什么，必须引用 `trade_rule.id`，真正拦截由规则闸门做）。每条带 `scope/confirmation_level/confidence/evidence_refs/counterexamples/invalid_when/supersedes/expires_on`；生效 = active + 已确认 + 无反例 + 未过期 + 未被替代 + scene/scope 命中，反例存在即 suspended。用户明确偏好/owner 确认立即有效；agent 自己归纳只是候选，单次盈亏不能晋级硬规则；撤销/打回留 tombstone 不复活；owner 确认/修订/撤销/反馈均带版本与审计 | 主题纪律、习惯、机械记忆、核心认知 |
 | **场景准备 / 场景必取** | 系统在已知场景到达时自动准备记忆，不靠模型先搜索：L1 首轮动态 user 输入注入短「场景记忆」（≤8 条/≤1200 字符，含标题、理由、确认级别、失效条件、来源 id）；L2 现有工具（通用/账户选股、买入准备）在同一回包附只读 `scene_memory`/`preparation` 与逐标的检查结果；买入场景在下单前的首轮按唤醒指向解析目标账户（显式 `account_id`/未被否定的点名账户，否则默认个人账户）补 `account` 作用域，比赛账户不作隐式兜底；L3 仅 owner 授权的完整流程可定时执行并保存 run/工具/结果/产物证据。自然语言唤醒按分句识别肯定意图词，否定词只作用于同一分句的局部窗口（默认 12 字符，遇「但/而是/改为」等转折终止）：能识别「不要调用任何下单/撤单/账户工具」「禁止买入」等否定表达，避免把「特别想买入」「别人推荐」里的别/不误当否定，也避免远隔分句误伤（「不要割肉，今天想买入」仍按买入准备；「不是不要买，我要买入」仍按买入准备）；复合请求（如「先选股再买入」）同时准备多个命中场景并按条目 id 去重；`memory_scene` 是手动入口，只补候选/暂停项/具体标的检查，`automatic=false`；`memory_search` 搜到 ≠ 自动执行 | 场景读取、scene memory、肌肉记忆 |
 | **数据源** | 提供行情/资讯的**上游服务**（东财 / 腾讯 / 新浪 / 同花顺 / 财联社 / 华尔街见闻）。代码里叫 `source`，目录见 `backend/app/marketdata/domain/source_catalog.py` 的 `BUILTIN_SOURCES`；管理端可改的只有 `enabled` / `priority` | 数据接口、数据提供方、provider |
