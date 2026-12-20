@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 测试脚手架与隔离门禁（T0.6，item 591）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S0 收口片，依赖已合并的 T0.1（#413）与 T0.2（#414）。把 T0.2 测试里的 SSR 渲染模式抽成可复用 helper，并用可执行测试守住 §0.3「旧 admin 不受污染」：admin-v2 不许反向依赖旧 admin/market/layout，旧 admin 上下文在 S5 切换前不许出现 `admin-v2`，`src/admin-v2` 之外的引用只允许 `App.tsx` 与 `lib/admin-api.ts`。不改旧测试、不动 `scripts/lint-*`、不改旧 admin、不新增依赖。
+- **新增文件（10，全部在 `frontend/src/admin-v2/__tests__/`）**：
+  - `helpers/state.ts`：`getSsrState()` 把假查询结果与模块桩挂在 `globalThis.__adminV2Ssr`（data URL 假 query 模块是独立模块，只能经同 realm 共享；`node --test` 每文件独立进程不串文件）。
+  - `helpers/query-stub.ts`：`query(data, overrides)` 造成功态结果；`queryKeyId()` 对对象键排序的稳定 JSON（数组保序、`undefined`→`null`）；`setSsrQuery/setSsrQueries/clearSsrQueries`；`FAKE_QUERY_MODULE_SOURCE` 导出 `useQuery/useSuspenseQuery/useInfiniteQuery/useQueries/useMutation/useQueryClient/QueryClient/QueryClientProvider/keepPreviousData/queryOptions/useIsFetching/useIsMutating`，未预置的 queryKey 直接抛错（含 key id）而不静默返回 `undefined`。
+  - `helpers/ssr-hooks.ts`：`registerHooks` 解析 `@/`→`src/`、相对无扩展名（`.tsx/.ts/.jsx/.js/index`）、`@tanstack/react-query`→假 query data URL、`stubSsrModule()` 注册的模块桩；`load` 用 `ts.transpileModule`（`react-jsx`/ESNext）转 `.tsx`；导出 `stubSsrModule/clearSsrModuleStubs`。
+  - `helpers/render.ts`：`renderSsr(element, { initialEntries, queries, keepQueries, router })`，默认清空上次预置 + 包 `MemoryRouter`（默认 `/admin-v2`）；`helpers/index.ts` 统一出口（静态 import 即注册钩子）。
+  - `helpers/isolation-scan.ts`：TS AST 扫 import（静态 `import`、`export … from`、`import x = require()`、动态 `import()`、`require()`、`import("…").T` 类型位置），`resolveImportToFrontendPath`（`@/`→`src/…`、相对按引用方目录）、`isUnder`、`findAdminV2Mentions`；用 AST 而非正则，避免漏动态/类型引用或把字符串/注释当 import。
+  - `helpers/fixtures/query-probe.tsx`、`helpers/fixtures/module-probe.tsx`：helper 自测探针（前者走 `@/` + `.tsx` 转译 + router + 假 query；后者走 `stubSsrModule("@/lib/admin-api", …)`）。
+  - `helpers/ssr-helpers.test.ts`（8 例）：路径/查询输出、默认入口与对象键序命中、未预置抛错、默认清空 vs `keepQueries`、`router:false`、`query()` 默认/覆盖字段、`queryKeyId` 稳定性、模块桩替换/清空。
+  - `__tests__/isolation.test.ts`（4 例）：① `admin-v2/**` 禁 import `src/pages/admin`、`src/components/admin`、`src/components/market`、`src/components/layout`（并断言扫到 >0 import 防空扫）；② 旧 admin 上下文（`pages/admin/**`、`components/admin/**`、`pages/AgentMemoryTopicPage.tsx`）文本出现 `admin-v2` 或解析进 `src/admin-v2` 即失败；③ `src/admin-v2` 之外的 importer 仅允许 `src/App.tsx`、`src/lib/admin-api.ts`，且断言 `App.tsx` 仍引用 `src/admin-v2/App`；④ 扫描器自检（8+1 种引用命中、字符串诱饵不误报、相对路径解析到 `src/admin-v2/App`）。
+- **探针验证（人工一次，验证后已删除）**：临时新建 `frontend/src/pages/admin/__isolation_probe__.ts`（`import { ADMIN_V2_BASE } from "@/admin-v2/paths"`）后跑 `node --test src/admin-v2/__tests__/isolation.test.ts` → rc=1，4 例中 2 失败（「旧 admin 上下文…不得出现 admin-v2」报 `__isolation_probe__.ts:1 出现 admin-v2` 与 `import "@/admin-v2/paths" → src/admin-v2/paths`；「§0.3 允许清单」报该文件不在允许清单）；删掉探针后 4/4 恢复通过。
+- **验证（本机原始结果）**：`cd frontend && npm test` → **813 tests / 813 pass / 0 fail / 0 skipped**（新增 12 例全过；原有 801 例照常通过）；`npm run typecheck`（`tsc -b`）rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 74 图标按钮 / 24 Plus / 10 处命中=存量 10、新增 0）；`npm run build` 成功（`vite v6.4.6`、3029 modules、`✓ built in 11.74s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空（0 字节）。
+- **未验证/限制**：隔离门禁是静态扫描（不执行模块图），只覆盖 `frontend/src` 的 `import/export/require/import()`/type 引用与旧 admin 文本；路径前缀比较按不区分大小写（贴合 Windows 文件系统，`@/Admin-V2/x` 同样会落进 `src/admin-v2`）；`docs/**` 不在扫描内（§0.3 允许清单由 `check_docs.py` 管）；`require()` 按标识符匹配，局部同名函数会被保守命中；未做浏览器验收（本片无 UI 改动）；旧 `/admin` 未改动。
+
 ### ✅ 已落地：管理后台 v2 壳与挂载点（T0.2，item 587）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S0 第二片，依赖已合并的 T0.1（#413，路由元数据/路径工具/权限快照）。在 `frontend/src/admin-v2/` 落 AdminShell 外壳与最小原语，并在 `App.tsx` 仅加 `/admin-v2/*` 懒加载挂载；旧 `/admin/*`、`components/layout/*` 与业务页面未动，无新增依赖/CSS 文件。
