@@ -174,6 +174,17 @@ export const fetchAdminAgentOutput = (...args) => log("fetchAdminAgentOutput", a
 export const listAdminAgentCommitments = (...args) => log("listAdminAgentCommitments", args);
 export const getAdminAgentAutonomy = (...args) => log("getAdminAgentAutonomy", args);
 export const setAdminAgentAutonomySwitch = (...args) => log("setAdminAgentAutonomySwitch", args);
+// T2.8 资产/上下文类 tab 依赖（详情壳静态 import 四个 tab，缺一个都会让模块解析失败）。
+export const listAdminAgentRuns = (...args) => log("listAdminAgentRuns", args);
+export const getAdminAgentCost = (...args) => log("getAdminAgentCost", args);
+export const listAdminAgentPrompts = (...args) => log("listAdminAgentPrompts", args);
+export const listAdminContextSessions = (...args) => log("listAdminContextSessions", args);
+export const listAdminPromptSessions = (...args) => log("listAdminPromptSessions", args);
+export const getAdminAgentMemory = (...args) => log("getAdminAgentMemory", args);
+export const getAdminAgentMemoryFile = (...args) => log("getAdminAgentMemoryFile", args);
+export const getAdminAgentMemoryGraph = (...args) => log("getAdminAgentMemoryGraph", args);
+export const getAdminAgentSessionDigests = (...args) => log("getAdminAgentSessionDigests", args);
+export const retryAdminAgentSessionDigest = (...args) => log("retryAdminAgentSessionDigest", args);
 `,
 );
 
@@ -817,14 +828,20 @@ test("T2.7 六个配置 tab 已迁并归入详情对应一级组", () => {
       "commitments",
       "channels",
       "apikeys",
+      "runs",
+      "cost",
+      "context",
+      "memory",
       "audit",
     ],
   );
   const remaining = model.AGENT_DETAIL_TABS.filter(
     (item: { migrated: boolean }) => !item.migrated,
   ).map((item: { value: string }) => item.value);
-  assert.deepEqual(remaining, ["runs", "cost", "context", "memory"]);
-  assert.equal(model.resolveAgentDetailTab("prompts").migrated, false);
+  assert.deepEqual(remaining, []);
+  const promptsAlias = model.resolveAgentDetailTab("prompts");
+  assert.equal(promptsAlias.migrated, true);
+  assert.equal(promptsAlias.tab, "context");
 });
 
 test("工具分组 / 渠道草稿 / 订阅预算 / 产出与承诺与自主活动文案纯函数", () => {

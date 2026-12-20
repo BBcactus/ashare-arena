@@ -6,7 +6,8 @@
  * - 绑定角色与打法（PATCH `updateAdminAgent`，只提交变化字段）与停用 ConfirmDialog（终态）；
  * - 详情壳：6 组一级 Tab + 二级 Tab、`?tab=...` 直达（T2.6 的概览/风控/规则/凭据/审计 +
  *   T2.7 的 tools/autonomy/subscriptions/outputs/commitments/channels）、
- *   仍属旧未迁 tab（`runs/cost/context/memory`，含 `prompts` → context 别名）显示「该分区尚未迁移」、
+ *   T2.8 已全部迁完（`runs/cost/context/memory` 归「凭据与账单」组，`?tab=` 直达，
+ *   含 `prompts` → context 别名）、
  *   未知值回落概览、空白 / 非法 agentId 报「Agent 编号无效。」且不发请求；
  * - 概览、风控（权限边界 PATCH + toast / 就地失败）、规则（交易规则 + 纪律与习惯）、
  *   凭据（吊销）、审计 五 tab 的渲染与 mutation 语义；
@@ -183,6 +184,17 @@ export const fetchAdminAgentOutput = (...args) => log("fetchAdminAgentOutput", a
 export const listAdminAgentCommitments = (...args) => log("listAdminAgentCommitments", args);
 export const getAdminAgentAutonomy = (...args) => log("getAdminAgentAutonomy", args);
 export const setAdminAgentAutonomySwitch = (...args) => log("setAdminAgentAutonomySwitch", args);
+// T2.8 资产/上下文类 tab 依赖（详情壳静态 import 四个 tab，缺一个都会让模块解析失败）。
+export const listAdminAgentRuns = (...args) => log("listAdminAgentRuns", args);
+export const getAdminAgentCost = (...args) => log("getAdminAgentCost", args);
+export const listAdminAgentPrompts = (...args) => log("listAdminAgentPrompts", args);
+export const listAdminContextSessions = (...args) => log("listAdminContextSessions", args);
+export const listAdminPromptSessions = (...args) => log("listAdminPromptSessions", args);
+export const getAdminAgentMemory = (...args) => log("getAdminAgentMemory", args);
+export const getAdminAgentMemoryFile = (...args) => log("getAdminAgentMemoryFile", args);
+export const getAdminAgentMemoryGraph = (...args) => log("getAdminAgentMemoryGraph", args);
+export const getAdminAgentSessionDigests = (...args) => log("getAdminAgentSessionDigests", args);
+export const retryAdminAgentSessionDigest = (...args) => log("retryAdminAgentSessionDigest", args);
 `,
 );
 
@@ -743,7 +755,7 @@ function runMutationError(
 // 纯模型
 // ---------------------------------------------------------------------------
 
-test("详情 15 个 tab 按 6 组归属，T2.6 概览/规则/凭据/审计 + T2.7 配置类 6 tab 已迁", () => {
+test("详情 15 个 tab 按 6 组归属，T2.6/T2.7/T2.8 全部已迁", () => {
   assert.deepEqual(
     model.AGENT_DETAIL_GROUPS.map((group) => [
       group.key,
@@ -804,6 +816,10 @@ test("详情 15 个 tab 按 6 组归属，T2.6 概览/规则/凭据/审计 + T2.
       "commitments",
       "channels",
       "apikeys",
+      "runs",
+      "cost",
+      "context",
+      "memory",
       "audit",
     ],
   );
@@ -818,7 +834,7 @@ test("详情 15 个 tab 按 6 组归属，T2.6 概览/规则/凭据/审计 + T2.
   );
 });
 
-test("resolveAgentDetailTab：11 个已迁 tab 直达、旧 leaf 保留且标未迁、prompts→context、未知回落概览", () => {
+test("resolveAgentDetailTab：15 个已迁 tab 直达、prompts→context、未知回落概览", () => {
   for (const tab of [
     "overview",
     "mandate",
@@ -830,6 +846,10 @@ test("resolveAgentDetailTab：11 个已迁 tab 直达、旧 leaf 保留且标未
     "commitments",
     "channels",
     "apikeys",
+    "runs",
+    "cost",
+    "context",
+    "memory",
     "audit",
   ]) {
     const resolved = model.resolveAgentDetailTab(tab);
@@ -844,16 +864,16 @@ test("resolveAgentDetailTab：11 个已迁 tab 直达、旧 leaf 保留且标未
     );
   }
 
-  const legacy: Array<[string, string]> = [
+  const asset: Array<[string, string]> = [
     ["runs", "credentials"],
     ["cost", "credentials"],
     ["context", "credentials"],
     ["memory", "credentials"],
   ];
-  for (const [tab, groupKey] of legacy) {
+  for (const [tab, groupKey] of asset) {
     const resolved = model.resolveAgentDetailTab(tab);
     assert.equal(resolved.tab, tab, tab);
-    assert.equal(resolved.migrated, false, tab);
+    assert.equal(resolved.migrated, true, tab);
     assert.equal(resolved.fallback, false, tab);
     assert.equal(resolved.group.key, groupKey, tab);
   }
@@ -863,7 +883,7 @@ test("resolveAgentDetailTab：11 个已迁 tab 直达、旧 leaf 保留且标未
   assert.equal(prompts.raw, "prompts");
   assert.equal(prompts.aliased, true);
   assert.equal(prompts.fallback, false);
-  assert.equal(prompts.migrated, false);
+  assert.equal(prompts.migrated, true);
   assert.equal(prompts.group.key, "credentials");
 
   const unknown = model.resolveAgentDetailTab("nope");
@@ -1582,17 +1602,29 @@ test("详情壳：?tab=mandate 直达，配置组二级 Tab 与首屏表单回�
   assert.equal(hasDisabledAttr(openTag(save)), true, "未改动时保存按钮应禁用");
 });
 
-test("详情壳：?tab=runs 等未迁 leaf 显示「该分区尚未迁移」而非死链", () => {
-  for (const tab of ["runs", "cost", "context", "memory"]) {
+test("详情壳：runs / cost / context / memory 已迁入凭据与账单，可 ?tab= 直达", () => {
+  const cases: Record<string, [unknown, QueryStubResult<unknown>][]> = {
+    runs: [[qk.agents.runs(A1, { page: 1, pageSize: 20 }), loadingQuery()]],
+    cost: [[qk.agents.cost(A1), loadingQuery()]],
+    context: [[["admin", "me"], loadingQuery()]],
+    memory: [
+      [qk.agents.memoryDigests(A1), loadingQuery()],
+      [qk.agents.memory(A1), loadingQuery()],
+      [["memory-graph", A1, null], loadingQuery()],
+    ],
+  };
+  for (const [tab, queries] of Object.entries(cases)) {
     const { html } = renderDetail(
       `/admin-v2/agents/${A1}?tab=${tab}`,
-      detailQueries(),
+      [...detailQueries(), ...queries],
     );
     const text = visibleText(html);
-    assert.match(text, /该分区尚未迁移/, tab);
+    assert.doesNotMatch(text, /该分区尚未迁移/, tab);
     assert.match(text, /Agent 详情|Alpha/, tab);
     assert.doesNotMatch(text, /单票上限/, tab);
     assert.doesNotMatch(text, /基本/, tab);
+    const active = activeTabText(html);
+    assert.ok(active.includes("凭据与账单"), `${tab} 应在凭据与账单组，实际 ${active}`);
   }
   // 一级组归属仍正确（channels 已迁入消息组，直达渲染绑定区）。
   const channels = renderDetail(
@@ -1619,15 +1651,18 @@ test("详情壳：?tab=runs 等未迁 leaf 显示「该分区尚未迁移」而�
   assert.equal(h1Count(channels.html), 1);
 });
 
-test("详情壳：?tab=prompts 别名映射到上下文（归入凭据与账单，仍标未迁）", () => {
+test("详情壳：?tab=prompts 别名映射到上下文（归入凭据与账单，已迁）", () => {
   const { html } = renderDetail(
     `/admin-v2/agents/${A1}?tab=prompts`,
-    detailQueries(),
+    [
+      ...detailQueries(),
+      [["admin", "me"], loadingQuery()],
+    ],
   );
   const active = activeTabText(html);
   assert.ok(active.includes("凭据与账单"), `实际 ${active}`);
   assert.ok(active.includes("上下文"), `实际 ${active}`);
-  assert.match(visibleText(html), /该分区尚未迁移/);
+  assert.doesNotMatch(visibleText(html), /该分区尚未迁移/);
 });
 
 test("详情壳：未知 tab 回落概览，不显示未迁提示", () => {

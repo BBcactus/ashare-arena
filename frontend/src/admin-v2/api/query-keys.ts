@@ -83,6 +83,24 @@ export interface AgentAutonomyListFilter extends QueryFilter {
   readonly pageSize?: number;
 }
 
+/** Agent 上下文 CLI 会话列表筛选（T2.8）：游标分页 + 时间/CLI/传输。 */
+export interface AgentContextSessionsFilter extends QueryFilter {
+  readonly from?: string;
+  readonly to?: string;
+  readonly cli?: string;
+  readonly transport?: string;
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+
+/** Agent 提示词注入会话列表筛选（T2.8）。 */
+export interface AgentPromptSessionsFilter extends QueryFilter {
+  readonly page?: number;
+  readonly pageSize?: number;
+  readonly from?: string;
+  readonly to?: string;
+}
+
 export interface ContestsListFilter extends QueryFilter {
   readonly status?: string;
   readonly page?: number;
@@ -234,6 +252,47 @@ export const qk = {
         "autonomy",
         normalizeQueryFilter(filter),
       ] as const,
+    /** 成本（T2.8）：`getAdminAgentCost`；前缀归 `tabPrefix(id, "cost")`。 */
+    cost: (id: string) =>
+      [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "cost"] as const,
+    /** 上下文 CLI 会话列表（T2.8）；游标分页，归 `tabPrefix(id, "context")`。 */
+    contextSessions: (id: string, filter?: AgentContextSessionsFilter) =>
+      [
+        ADMIN_V2_QUERY_ROOT,
+        "agents",
+        "detail",
+        id,
+        "context",
+        "sessions",
+        normalizeQueryFilter(filter),
+      ] as const,
+    /** 上下文 listener 探针（T2.8）：区分老 listener 与无记录。 */
+    contextProbe: (id: string) =>
+      [
+        ADMIN_V2_QUERY_ROOT,
+        "agents",
+        "detail",
+        id,
+        "context",
+        "listener-probe",
+      ] as const,
+    /** 提示词注入会话列表（T2.8）；归 `tabPrefix(id, "context")`。 */
+    promptSessions: (id: string, filter?: AgentPromptSessionsFilter) =>
+      [
+        ADMIN_V2_QUERY_ROOT,
+        "agents",
+        "detail",
+        id,
+        "context",
+        "prompt-sessions",
+        normalizeQueryFilter(filter),
+      ] as const,
+    /** 记忆总览（T2.8）：`getAdminAgentMemory`；前缀归 `tabPrefix(id, "memory")`。 */
+    memory: (id: string) =>
+      [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "memory"] as const,
+    /** 会话摘要健康（T2.8）：`getAdminAgentSessionDigests`。 */
+    memoryDigests: (id: string) =>
+      [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "memory", "digests"] as const,
   },
 
   contests: {

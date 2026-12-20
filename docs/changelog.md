@@ -11,6 +11,24 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 Agent 详情资产/上下文类 tab（T2.8，item 605）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S2 最后一片，依赖已合入的 T2.7（`0b0a561a`/PR #438）与 T3.5 的 `MemoryTopicWrapper`/路由。补齐 Agent 详情「凭据与账单」组剩余 4 个 leaf：运行账、成本、上下文、记忆，15 个 tab 至此全部迁移；对齐旧 `pages/admin/AdminAgentsPage.tsx` 的 RunsTab/CostTab、`AdminContextTab.tsx`、`AdminAgentMemoryTab.tsx` 与 `components/admin/agent-{run-usage,prompt-sessions}.tsx` 能力 parity（plan parity #8）。旧 `/admin` 默认入口与构建不受影响；新增只在 `frontend/src/admin-v2/**`；不改后端、不改成本/上下文预算计算、不重写共用 `AgentMemoryTopicPage`、不新增依赖/CSS。
+- **新增/改动（均在 `frontend/src/admin-v2/`）**：
+  - `pages/agents/agent-model.ts`：`runs/cost/context/memory` 四个 leaf `migrated` 翻 `true`（已迁 15 个，未迁 0；`prompts` 别名→`context` 直达）。
+  - `pages/agents/AgentDetailPage.tsx`：`renderMigratedTab` 接入 `RunsTab/CostTab/ContextTab/MemoryTab`（传 `agentId`）；沿用 T2.6 的 `?tab=` 直达、6 组一级 Tab 与未迁占位机制。
+  - `pages/agents/tabs/Runs.tsx`：运行账（`listAdminAgentRuns` 分页）：触发/开始时间、状态 `StatusBadge`、结果（含同批 N 条）、来源、授权、耗词（实测值/估算小字，title 注明非实测）；行点 `AgentRecordSheet` 展示运行信息、失败原因 `Markdown`、`RunUsageSection`（计入预算/计量方式/用量来源/上下文用量/来源/时间/进行中累计 + `TokenBreakdown`）；首载骨架、空态、首载错误（request id + 重试）、刷新失败保留旧数据 + 非最新 + `UpdatingNotice`。
+  - `pages/agents/tabs/Cost.tsx`：成本（`getAdminAgentCost`）：4 `KpiCard`（今日合计/今日剩余/实测/未计量估算）、今日实测明细 `TokenBreakdown`（输入（不含缓存）/输出/缓存读取/缓存写入/缓存命中率，仅统计实测用量）、未计量估算口径说明、限额 `KeyValueList`（单日上限含本 agent 自定标记/单次上限/单房间日上限/今日被拦）、按日用量 `DataTable`（全部数字列右对齐 `tabular-nums`，`measured_runs=0` 显示 `—`）；六态复用 `AsyncContent`。
+  - `pages/agents/tabs/Context.tsx`：上下文权限态用 `canReadPrompts` + `me` 校验，无 `agent:prompt:read` 或 API 403 显示 `ForbiddenInline permission="agent:prompt:read"`（不再伪装空态）；「CLI 会话」游标分页（时间/CLI/传输/只看新会话筛选、探针空态 `contextEmptyState`、7 列含 Token `ContextTokenStats`、来源 popover、端口/恢复、行/链接跳 v2 上下文会话页、`CursorPagination`）与「提示词注入」分页（时间筛选、`listAdminPromptSessions`、7 列含提示词快照/会话事实/命令/权限/结果、`Pagination`），均带骨架/错误/空态/刷新保留旧数据 + 非最新；权限不足或 403 同样走 `ForbiddenInline`。内部视图 `CliSessions`/`PromptSessions` 导出供测试与复用。
+  - `pages/agents/tabs/Memory.tsx`：摘要健康卡（`getAdminAgentSessionDigests` + `retryAdminAgentSessionDigest` mutation，成功 toast「已触发摘要重试」、失效 `adminInvalidationKeys("agents.retrySessionDigest", {agentId, agentTab:"memory"})`、失败就地报错）；记忆网络卡（`AgentMemoryGraphPanel` 的 `onOpenTopic` 跳 `v2Path("memory-topic", {agentId, slug}, {view:"graph"})`）；`DeskMemoryCards` 四卡（当前立场/待回答/最近判断/未结束计划）+ `AgentRecordSheet` 详情，行为文案与旧实现 parity；导出 `memoryTopicPath` 纯函数。
+  - `__tests__/agents-asset-tabs.test.ts`（新增 13 例，SSR + 纯渲染，自带 query/mutation sink 与 stub）：详情壳 `?tab=runs|cost|prompts|memory` 直达与分组激活、15 个 leaf 全部 migrated；运行账列表/纯函数/骨架/空/错误/刷新保留；成本 KPI/明细/限额/日表右对齐列/骨架/错误/刷新保留 + `TokenBreakdown`；上下文无权限 `ForbiddenInline`/`me` 加载/错误/super_admin 放行；CLI 会话行与链接/探针空态（old-listener/no-record）/加载/403/错误/刷新保留；提示词注入列/403/空态；记忆四卡与图谱、摘要重试 mutation（成功 toast + 失效）、错误/刷新保留。
+  - `__tests__/agents.test.ts`、`__tests__/agents-config-tabs.test.ts`：同步 T2.8 模型与详情壳断言（全部 15 个已迁、未迁为空、`prompts` 已迁并映射 `context`、四个 tab 归「凭据与账单」直达可渲染），补齐 admin-api stub 的 T2.8 导出。
+- **共享组件变更**：
+  - `api/query-keys.ts`：`qk.agents` 只向后追加 T2.8 key：`cost(id)`、`contextSessions(id, filter)`、`contextProbe(id)`、`promptSessions(id, filter)`、`memory(id)`、`memoryDigests(id)`（沿用 `runs(id, filter?)` 与 `tabPrefix`）；不改既有 key 与顶层 `qk.contextSession`。
+  - `api/invalidate.ts`、`ui/*`、`page-registry.ts`、`routes.tsx`、`App.tsx` 未改（复用既有 `agents.retrySessionDigest` 与 `agentTabKeys`；路由 T3.5 已注册 `memory-topic`/`context-session`）。
+- **验证（本机原始结果）**：`cd frontend && npm test` → tests 1275 / pass 1275 / fail 0（含新增 `agents-asset-tabs.test.ts` 13 例、更新后的 `agents.test.ts` 32 例、`agents-config-tabs.test.ts` 19 例与 isolation/routes-contract）；`npm run typecheck`（`tsc -b`）通过；`npm run lint` 时间出口 0 处违规、UI 标准 90 图标按钮 / 33 Plus / 10 处命中（存量 10，新增 0）；`npm run build` 成功（`✓ built in 12.48s`，`AgentDetailPage-*.js 80.52 kB │ gzip 20.94 kB`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
+- **未验证/限制**：本机未做真实浏览器 1440/1280/1024/375 四视口截图走查（无可用管理员登录会话；沿用 v2 `DataTable` 桌面表格/`mobileLayout="cards"` 移动卡片、`CursorPagination`/`Pagination`、`AgentRecordSheet` 既有响应式宽度与 `ForbiddenInline`/`AsyncContent` 状态组件），剩余风险为四视口下上下文 7 列表格压缩与 375 卡片字段换行、运行账行点 `AgentRecordSheet` 长文本换行；旧 `/admin` 保持默认可用构建；已知既有 `admin_session` cookie Path=`/api/v1/admin` 导致部分 `/api/v1/strategy/*` 401（旧页同样，follow-up item 618，非本任务引入）；未改后端与旧 `/admin`。
+
 ### ✅ 已落地：管理后台 v2 渠道连接页（T3.2，item 610）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S3 页，依赖 T0.* 已满足。在 `frontend/src/admin-v2/` 落地 `/admin-v2/channels`（parity #18，旧 `pages/admin/AdminChannelsPage.tsx`(821)）；旧 `/admin` 仍默认可用可构建、旧路由/旧页未改且不依赖 v2；不改渠道加密/配对语义、不新增 provider、不改后端；不新增依赖/CSS。
