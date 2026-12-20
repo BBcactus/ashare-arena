@@ -110,36 +110,37 @@ code_anchor: frontend/src/App.tsx
 
 | 任务 | 状态 | PR | 合并日期 |
 |---|---|---|---|
-| T0.1 … T5.2 | 未开始（等待 578–584） | — | — |
+| T0.1 路由元数据与权限抄录 | 进行中（PR 待评审） | #413 | — |
+| T0.2 … T5.2 | 未开始 | — | — |
 
 ## 3. Parity 矩阵（旧 → 新）
 
-> 状态列在执行时更新：`未开始 / 进行中 / 已合并 / 已核对(S4)`。「差异」列 = 计划中的显式变化，除此之外必须逐项等价。权限点以后端 `require_admin` 抄录（T0.1）为准。
+> 状态列在执行时更新：`未开始 / 进行中 / 已合并 / 已核对(S4)`。「差异」列 = 计划中的显式变化，除此之外必须逐项等价。权限列已由 T0.1 从后端 `require_admin("…")` 抄录校正（快照见 `frontend/src/admin-v2/api/permissions.ts`，测试内置 33 条 `文件:行号`；路由级权限以 `frontend/src/admin-v2/routes.tsx` 为准，页内按钮级权限随各页 PR 补齐）。
 
 | # | 旧页面（文件:行数） | 核心能力（旧） | v2 页面 · 路由 | 权限点（路由级） | 计划差异（显式，不改业务语义） | 任务 |
 |---|---|---|---|---|---|---|
 | 1 | 运行总览 `AdminDashboardPage.tsx`(297) | 健康、事件量、活跃 Agent、进行中比赛、风控告警/待审批/失败任务/积压/今日消耗；6 query 轮询 | `OverviewPage` · `/admin-v2` | 登录即可 | 单页聚合外壳 + 卡级降级；KPI 可点导流；`LastUpdated`；侧栏徽标；取消重复 PageHeader | T1.1 |
 | 2 | 账户管理 `AdminAccountsPage.tsx`(526) | 列表(全部/个人/比赛/已归档)+搜索；新建；改名；绑定/解绑 agent；归档/恢复；删除；规则；交易/持仓明细抽屉（五 tab） | `AccountsPage` · `/admin-v2/accounts` | 读 `account:account:read`（写按后端） | 筛选/分页进 URL；绑定 agent 可搜索；改名提交态+弹窗内错误；删除 `requireText`；禁用原因可见；错误统一 | T2.1 |
-| 3 | 本金池 `AdminCapitalPage.tsx`(241) | 列表；发放(amount/note，默认备注) | `CapitalPage` · `/admin-v2/capital` | `capital:*`（抄录） | 错误走 `adminErrorMessage`；不新增回收 | T2.2 |
-| 4 | 比赛管理 `AdminContestsPage.tsx`(1170) | 列表+详情同页；新建/编辑；推进下一状态；取消；结算；报名审批/拒绝；公告；提示词模板；报名名单；资金/赛期/奖金 | `ContestsPage`+`:contestId` · `/admin-v2/contests` | `contest:*` | 选中赛事进路由；6 Dialog → `FormSheet`/`ConfirmDialog`/`DetailSheet`；切换赛事重置草稿保留；错误统一 | T2.3 |
-| 5 | 排行榜 `AdminLeaderboardPage.tsx`(221) | 选赛事；单场榜；跨场战绩 | `LeaderboardPage` · `/admin-v2/leaderboard` | 排行榜读（抄录） | 空态不渲染分页；卡片降级；错误统一 | T2.4 |
-| 6 | 用户管理 `AdminUsersPage.tsx`(501) | 列表；新建(一次性凭据)；重置密码(自动/自定义、吊销 agent 凭据)；解锁；停用/启用；删除(输用户名、blocker) | `UsersPage` · `/admin-v2/users` | `user:*` | 新建密码 `type=password`+显示切换；错误入弹窗/就近；一次性凭据只存内存 | T2.5 |
-| 7 | Agent 列表 `AdminAgentsPage.tsx`(1304 上半) | 列表(存活/总资产/今日盈亏)、状态筛选、分页、绑定账户、停用 | `AgentsPage` · `/admin-v2/agents` | `agent:*` | 搜索/筛选/分页进 URL；绑定账户可搜索 | T2.6 |
-| 8 | Agent 详情 `AdminAgentsPage.tsx`(1057-1131)+10 tab 文件 | 15 tab：概览/风控/工具/订阅/产出/规则/渠道/承诺/凭据/运行账/成本/上下文/记忆/自主活动/审计；权限边界 PATCH；能力 override；apikey 吊销；订阅只读；渠道绑定/解绑；prompt 详情/diff；记忆 | `AgentDetailPage` · `/admin-v2/agents/:agentId?tab=` | `agent:*` + 各 tab | 15 tab 分 6 组；`?tab=` 旧值兼容；Sheet/Dialog 统一；toast 语义保留（权限边界/吊销 key 等） | T2.6–T2.8 |
-| 9 | 上下文会话 `AdminContextSessionPage.tsx`(939) | 会话上下文组成/预算/裁切；返回 Agent | `ContextSessionPage` · `/admin-v2/agents/:agentId/context/:sessionKey` | 抄录（现状 permission 空态） | 6 分支收敛 `AsyncContent`；权限不足 → 明确无权限态 | T3.5 |
-| 10 | 记忆主题 `pages/AgentMemoryTopicPage.tsx`（与用户端共用） | 记忆主题详情 | `MemoryTopicWrapper` · `/admin-v2/agents/:agentId/memory/topic/:slug` | 同旧 | v2 壳 + 返回 v2 Agent；**不改共用文件** | T3.5 |
-| 11 | 配置中心 `AdminConfigPage.tsx`(611) | 分组；参数表；编辑；历史；回滚；乐观锁 409；固定规则只读；刷新失败保留旧值 | `ConfigPage` · `/admin-v2/config?group=` | `config:param:read/write/rollback` | 分组进 URL；编辑 `FormSheet`；历史 `DetailSheet`+`AuditTrail`；回滚确认写目标值 | T1.4 |
-| 12 | 风控与运维 `AdminRiskPage.tsx`(636) | 紧急停止置位/解除(原因)；熔断列表/解除(原因)；初始配额编辑(默认值)；自检；异常暂停规则只读 | `RiskPage` · `/admin-v2/risk` | `risk:*`（抄录） | label/aria 补齐；确认统一；锚点深链；输入限长保留 | T1.2 |
-| 13 | 数据接口 `AdminDatasourcesPage.tsx`(1110)+`source-routing-card.tsx`(321) | 路由卡；端点列表/筛选/健康；详情；编辑参数；暂停/恢复；run；结果；30s 刷新；行打开详情 | `DatasourcesPage` · `/admin-v2/datasources` | `datasource:*` | 4 串行 Dialog → Sheet+diff 确认+结果区；行键盘可达；`?endpoint=`；Tooltip 替 `title` | T1.6 |
-| 14 | 数据健康 `AdminDataHealthPage.tsx`(819) | 报告头(重检/修复全部)；摘要；异常；26 表新鲜度；采集缺口 7 日；归档账户；巡检 | `DataHealthPage` · `/admin-v2/data-health` | `data_health:*` | 错误可重试；大数字口径；表卡片降级；修复结果留存 | T1.5 |
-| 15 | 策略管理 `AdminStrategyPage.tsx`(1238) | 角色 CRUD；打法 CRUD；模板 JSON；两 tab | `StrategyPage` · `/admin-v2/strategy?tab=` | `strategy:*` | JSON 校验提示；`FormSheet`；错误统一；aria | T2.9 |
-| 16 | 事件管理 `AdminEventsPage.tsx`(1837) | 事件检索(多筛选/UUID 校验/保留旧数据)；详情+投递明细；重放；死信重投/丢弃(reason)；订阅/跨 agent 反查/唤醒记录；手动发事件(P0/P1) | `EventsPage` → `EventsTab`/`DlqTab`/`SubscriptionsTab` · `/admin-v2/events?tab=` | `event:*`（抄录） | 更多筛选收拢；详情分段；手动发事件预览确认；tabs 进 URL；错误统一 | T1.3 |
-| 17 | 通知通道 `AdminNotificationsPage.tsx`(688) | 统计(通知/类型/级别/通道)；收件人筛选+校验；时间范围；列表；详情；发送测试 | `NotificationsPage` · `/admin-v2/notifications` | `notification:*` | 统计与列表主次；BarList；发送测试后失效列表；口径注明 | T3.1 |
-| 18 | 渠道连接 `AdminChannelsPage.tsx`(821) | Provider 卡(挂载/最近投递/计数)；绑定/身份/投递三 tab；分页；编辑凭据；解绑身份；去配置 | `ChannelsPage` · `/admin-v2/channels?tab=` | `channel:*` | 内链改 v2；9 列表卡片降级；错误统一 | T3.2 |
-| 19 | 任务管理 `AdminTasksPage.tsx`(530) | 调度任务列表/run_now/pause/resume/确认；执行历史筛选分页；15s/30s 轮询 | `TasksPage` · `/admin-v2/tasks?tab=` | `task:*` | 行级错误+aria；`LastUpdated`；URL 状态 | T2.10 |
-| 20 | 任务板 `AdminAgentTasksPage.tsx`(227) | 派活列表；搜索；状态分段；分页 | `AgentTasksPage` · `/admin-v2/agent-tasks` | agent task 读（抄录） | 更名「Agent 任务」（术语表同步）；URL 状态 | T2.11 |
+| 3 | 本金池 `AdminCapitalPage.tsx`(241) | 列表；发放(amount/note，默认备注) | `CapitalPage` · `/admin-v2/capital` | 读 `account:account:read`（写 `account:account:write`；后端无独立 `capital:*`） | 错误走 `adminErrorMessage`；不新增回收 | T2.2 |
+| 4 | 比赛管理 `AdminContestsPage.tsx`(1170) | 列表+详情同页；新建/编辑；推进下一状态；取消；结算；报名审批/拒绝；公告；提示词模板；报名名单；资金/赛期/奖金 | `ContestsPage`+`:contestId` · `/admin-v2/contests` | 读 `contest:contest:read`（写 `contest:contest:write`；结算 `contest:settle:write`） | 选中赛事进路由；6 Dialog → `FormSheet`/`ConfirmDialog`/`DetailSheet`；切换赛事重置草稿保留；错误统一 | T2.3 |
+| 5 | 排行榜 `AdminLeaderboardPage.tsx`(221) | 选赛事；单场榜；跨场战绩 | `LeaderboardPage` · `/admin-v2/leaderboard` | 登录即可（后端排行榜/跨场战绩路由未挂 `require_admin`） | 空态不渲染分页；卡片降级；错误统一 | T2.4 |
+| 6 | 用户管理 `AdminUsersPage.tsx`(501) | 列表；新建(一次性凭据)；重置密码(自动/自定义、吊销 agent 凭据)；解锁；停用/启用；删除(输用户名、blocker) | `UsersPage` · `/admin-v2/users` | 读 `identity:user:read`（写 `identity:user:write`） | 新建密码 `type=password`+显示切换；错误入弹窗/就近；一次性凭据只存内存 | T2.5 |
+| 7 | Agent 列表 `AdminAgentsPage.tsx`(1304 上半) | 列表(存活/总资产/今日盈亏)、状态筛选、分页、绑定账户、停用 | `AgentsPage` · `/admin-v2/agents` | 读 `agent:agent:read`（写 `agent:agent:write`） | 搜索/筛选/分页进 URL；绑定账户可搜索 | T2.6 |
+| 8 | Agent 详情 `AdminAgentsPage.tsx`(1057-1131)+10 tab 文件 | 15 tab：概览/风控/工具/订阅/产出/规则/渠道/承诺/凭据/运行账/成本/上下文/记忆/自主活动/审计；权限边界 PATCH；能力 override；apikey 吊销；订阅只读；渠道绑定/解绑；prompt 详情/diff；记忆 | `AgentDetailPage` · `/admin-v2/agents/:agentId?tab=` | 路由读 `agent:agent:read`（prompt 用 `agent:prompt:read`；写操作按各接口 `require_admin`） | 15 tab 分 6 组；`?tab=` 旧值兼容；Sheet/Dialog 统一；toast 语义保留（权限边界/吊销 key 等） | T2.6–T2.8 |
+| 9 | 上下文会话 `AdminContextSessionPage.tsx`(939) | 会话上下文组成/预算/裁切；返回 Agent | `ContextSessionPage` · `/admin-v2/agents/:agentId/context/:sessionKey` | `agent:prompt:read` | 6 分支收敛 `AsyncContent`；权限不足 → 明确无权限态 | T3.5 |
+| 10 | 记忆主题 `pages/AgentMemoryTopicPage.tsx`（与用户端共用） | 记忆主题详情 | `MemoryTopicWrapper` · `/admin-v2/agents/:agentId/memory/topic/:slug` | `agent:agent:read` | v2 壳 + 返回 v2 Agent；**不改共用文件** | T3.5 |
+| 11 | 配置中心 `AdminConfigPage.tsx`(611) | 分组；参数表；编辑；历史；回滚；乐观锁 409；固定规则只读；刷新失败保留旧值 | `ConfigPage` · `/admin-v2/config?group=` | 读 `config:param:read`（写 `config:param:write`；回滚 `config:param:rollback`） | 分组进 URL；编辑 `FormSheet`；历史 `DetailSheet`+`AuditTrail`；回滚确认写目标值 | T1.4 |
+| 12 | 风控与运维 `AdminRiskPage.tsx`(636) | 紧急停止置位/解除(原因)；熔断列表/解除(原因)；初始配额编辑(默认值)；自检；异常暂停规则只读 | `RiskPage` · `/admin-v2/risk` | 读 `risk:param:write`（后端无独立 `risk:*:read`；熔断/急停写 `risk:killswitch:write`） | label/aria 补齐；确认统一；锚点深链；输入限长保留 | T1.2 |
+| 13 | 数据接口 `AdminDatasourcesPage.tsx`(1110)+`source-routing-card.tsx`(321) | 路由卡；端点列表/筛选/健康；详情；编辑参数；暂停/恢复；run；结果；30s 刷新；行打开详情 | `DatasourcesPage` · `/admin-v2/datasources` | 读 `datasource:endpoint:read`（写 `datasource:endpoint:write`；run `datasource:task:run`） | 4 串行 Dialog → Sheet+diff 确认+结果区；行键盘可达；`?endpoint=`；Tooltip 替 `title` | T1.6 |
+| 14 | 数据健康 `AdminDataHealthPage.tsx`(819) | 报告头(重检/修复全部)；摘要；异常；26 表新鲜度；采集缺口 7 日；归档账户；巡检 | `DataHealthPage` · `/admin-v2/data-health` | 读 `config:param:read`（写/修复 `config:param:write`；无 `data_health:*` 权限点） | 错误可重试；大数字口径；表卡片降级；修复结果留存 | T1.5 |
+| 15 | 策略管理 `AdminStrategyPage.tsx`(1238) | 角色 CRUD；打法 CRUD；模板 JSON；两 tab | `StrategyPage` · `/admin-v2/strategy?tab=` | 登录即可（后端策略管理路由未挂 `require_admin`） | JSON 校验提示；`FormSheet`；错误统一；aria | T2.9 |
+| 16 | 事件管理 `AdminEventsPage.tsx`(1837) | 事件检索(多筛选/UUID 校验/保留旧数据)；详情+投递明细；重放；死信重投/丢弃(reason)；订阅/跨 agent 反查/唤醒记录；手动发事件(P0/P1) | `EventsPage` → `EventsTab`/`DlqTab`/`SubscriptionsTab` · `/admin-v2/events?tab=` | 读 `event:stream:read`（重放 `event:stream:replay`；死信 `event:dlq:write`） | 更多筛选收拢；详情分段；手动发事件预览确认；tabs 进 URL；错误统一 | T1.3 |
+| 17 | 通知通道 `AdminNotificationsPage.tsx`(688) | 统计(通知/类型/级别/通道)；收件人筛选+校验；时间范围；列表；详情；发送测试 | `NotificationsPage` · `/admin-v2/notifications` | 读 `notification:notification:read`（写/测试 `notification:notification:write`） | 统计与列表主次；BarList；发送测试后失效列表；口径注明 | T3.1 |
+| 18 | 渠道连接 `AdminChannelsPage.tsx`(821) | Provider 卡(挂载/最近投递/计数)；绑定/身份/投递三 tab；分页；编辑凭据；解绑身份；去配置 | `ChannelsPage` · `/admin-v2/channels?tab=` | 读 `notification:notification:read`（写 `notification:notification:write`；平台应用凭据 `notification:*`） | 内链改 v2；9 列表卡片降级；错误统一 | T3.2 |
+| 19 | 任务管理 `AdminTasksPage.tsx`(530) | 调度任务列表/run_now/pause/resume/确认；执行历史筛选分页；15s/30s 轮询 | `TasksPage` · `/admin-v2/tasks?tab=` | 读 `task:job:read`（立即运行 `task:job:run`；暂停/恢复 `task:job:pause`） | 行级错误+aria；`LastUpdated`；URL 状态 | T2.10 |
+| 20 | 任务板 `AdminAgentTasksPage.tsx`(227) | 派活列表；搜索；状态分段；分页 | `AgentTasksPage` · `/admin-v2/agent-tasks` | 读 `agent:agent:read`（后端无 `agent:task:*` 权限点） | 更名「Agent 任务」（术语表同步）；URL 状态 | T2.11 |
 | 21 | 审计日志 `AdminAuditPage.tsx`(422)+`AdminAuditTraceSheet.tsx`(249) | 检索(action/起止)；行展开；trace 抽屉；导出 csv/jsonl(5 万上限)；分页 | `AuditPage` · `/admin-v2/audit?action=&from=&to=&page=` | `audit:log:read` / `audit:log:export` | 更多筛选；导出确认+进行中；`?action=` 直达；trace 用 `DetailSheet` | T3.3 |
-| 22 | 管理员账号 `AdminAdminsPage.tsx`(646) | 列表搜索；新建；编辑(角色/锁定)；重置密码(一次性)；强制下线；删除(输用户名、最后超管保护) | `AdminsPage` · `/admin-v2/admins` | `admin:account:*`（仅 super_admin） | 行操作收 `⋯`；错误入弹窗；禁用原因 Tooltip；aria | T3.4 |
+| 22 | 管理员账号 `AdminAdminsPage.tsx`(646) | 列表搜索；新建；编辑(角色/锁定)；重置密码(一次性)；强制下线；删除(输用户名、最后超管保护) | `AdminsPage` · `/admin-v2/admins` | `*`（`require_admin("*")`，仅 super_admin） | 行操作收 `⋯`；错误入弹窗；禁用原因 Tooltip；aria | T3.4 |
 | 23 | 403 `AdminForbiddenPage.tsx`(30) | 无权限页（现状不可达） | `ForbiddenPage` · `/admin-v2/403` | — | 权限不足真实可达；显示所需权限点；不跳登录 | T0.3 |
 | 24 | 登录/强制改密 `AdminLoginPage.tsx`(115)+`require-admin.tsx` | 登录；首登强制改密；登录失效回跳 | `LoginPage`/`ForcePasswordChange` · `/admin-v2/login` | — | 显示密码；429/Retry-After 倒计时；`next` 保留 query 且校验站内；`adminErrorMessage` | T0.3 |
 
@@ -147,7 +148,7 @@ code_anchor: frontend/src/App.tsx
 
 | 项 | 说明 | 处理任务 |
 |---|---|---|
-| 后端权限点全集 | 本文档权限点为 `docs/admin-console.md` 口径；必须从后端 `require_admin` 代码抄录核对 | T0.1 |
+| 后端权限点全集 | 已由 T0.1 抄录：`frontend/src/admin-v2/api/permissions.ts` 快照 33 项（31 个具体码 + `notification:*` + `*`），`routes-contract.test.ts` 内置 `文件:行号`；路由级权限以 `routes.tsx` 为准 | T0.1（已完成） |
 | Agent 详情 `?tab=` 是否已进 URL | `ChannelsPage` 链接 `/admin/agents/{id}?tab=channels` 暗示进了，但需运行时确认以及旧值集合（`overview/mandate/tools/subscriptions/outputs/rules/channels/commitments/apikeys/runs/cost/context/memory/autonomy/audit`） | T2.6 |
 | Context session 权限点 | 现状用 `EmptyCard contextEmptyState("permission")`，需查后端该端点权限点 | T3.5 |
 | 通知统计卡口径 | 是全局还是按筛选后统计，后端代码确认 | T3.1 |

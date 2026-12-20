@@ -46,25 +46,25 @@ code_anchor: [frontend/src/pages/admin, frontend/src/components/admin, frontend/
 |---|---|---|---|---|
 | **总览** | 运行总览 | `/admin-v2` | 登录即可（`/admin/me` 成功） | 待关注总数（如 >0） |
 | **运营** | 账户管理 | `/admin-v2/accounts` | `account:account:read`（无则隐藏） | — |
-| | 本金池 | `/admin-v2/capital` | `capital:pool:read` | — |
+| | 本金池 | `/admin-v2/capital` | `account:account:read`（写 `account:account:write`） | — |
 | | 比赛管理 | `/admin-v2/contests` | `contest:contest:read` | 待审批报名数 |
-| | 排行榜 | `/admin-v2/leaderboard` | `contest:leaderboard:read` | — |
-| | 用户管理 | `/admin-v2/users` | `user:user:read` | — |
+| | 排行榜 | `/admin-v2/leaderboard` | 登录即可（后端路由未挂 `require_admin`） | — |
+| | 用户管理 | `/admin-v2/users` | `identity:user:read`（写 `identity:user:write`） | — |
 | **Agent** | Agent 管理 | `/admin-v2/agents` | `agent:agent:read` | — |
-| | 策略管理 | `/admin-v2/strategy` | `strategy:strategy:read` | — |
-| | Agent 任务 | `/admin-v2/agent-tasks` | `agent:task:read` | — |
+| | 策略管理 | `/admin-v2/strategy` | 登录即可（后端路由未挂 `require_admin`） | — |
+| | Agent 任务 | `/admin-v2/agent-tasks` | `agent:agent:read` | — |
 | **平台** | 配置中心 | `/admin-v2/config` | `config:param:read` | — |
-| | 风控与运维 | `/admin-v2/risk` | `risk:kill_switch:read` | 未解除熔断/紧急停止数 |
+| | 风控与运维 | `/admin-v2/risk` | `risk:param:write`（熔断/急停写 `risk:killswitch:write`；无 `risk:*:read`） | 未解除熔断/紧急停止数 |
 | | 数据接口 | `/admin-v2/datasources` | `datasource:endpoint:read` | — |
-| | 数据健康 | `/admin-v2/data-health` | `data_health:report:read` | warn+fail 数 |
-| | 任务管理 | `/admin-v2/tasks` | `task:schedule:read` | 失败任务数 |
-| **消息与事件** | 事件管理 | `/admin-v2/events` | `event:event:read` | 死信数 |
-| | 通知通道 | `/admin-v2/notifications` | `notification:log:read` | — |
-| | 渠道连接 | `/admin-v2/channels` | `channel:app:read` | — |
+| | 数据健康 | `/admin-v2/data-health` | `config:param:read`（写/修复 `config:param:write`） | warn+fail 数 |
+| | 任务管理 | `/admin-v2/tasks` | `task:job:read`（run `task:job:run` / pause `task:job:pause`） | 失败任务数 |
+| **消息与事件** | 事件管理 | `/admin-v2/events` | `event:stream:read`（重放 `event:stream:replay` / 死信 `event:dlq:write`） | 死信数 |
+| | 通知通道 | `/admin-v2/notifications` | `notification:notification:read`（写/测试 `notification:notification:write`） | — |
+| | 渠道连接 | `/admin-v2/channels` | `notification:notification:read`（写 `notification:notification:write` / 平台凭据 `notification:*`） | — |
 | **治理** | 审计日志 | `/admin-v2/audit` | `audit:log:read` | — |
-| | 管理员账号 | `/admin-v2/admins` | 全部 `admin:account:*`（仅 super_admin） | — |
+| | 管理员账号 | `/admin-v2/admins` | `*`（`require_admin("*")`，仅 super_admin） | — |
 
-> 权限点名以 `backend` 现有 `require_admin("…")` 为准：**实施第一步必须从后端路由逐条抄出真实权限点**，写进 `admin-v2/routes.tsx` 并在测试里断言「v2 路由表里的每个权限点都出现在后端 `require_admin` 调用集合中」。上表是现状文档口径（`docs/admin-console.md` §一），以后端代码为准校正。
+> 权限点名以 `backend` 现有 `require_admin("…")` 为准。**T0.1 已从后端路由逐条抄出 33 条**（31 个具体码 + `notification:*` + `*`），快照在 `admin-v2/api/permissions.ts`（每条注明 `backend/...:行号`），`__tests__/routes-contract.test.ts` 校验路由权限均属于该集合。上表路由级权限已按 T0.1 校正；页内按钮级权限随各页 PR 补齐。
 > 徽标轮询复用 `GET /admin/overview`（10s），不新增接口；无权限取不到的计数不显示，不显示 0 假装。
 
 导航形态对齐开源调研（[research](admin-console-redesign-research.md) §4）：`routes.tsx` 元数据 → 派生侧栏（分组 + 图标 + 徽标 + 权限过滤）、面包屑、命令面板、`document.title`。
@@ -117,6 +117,8 @@ code_anchor: [frontend/src/pages/admin, frontend/src/components/admin, frontend/
 | `/admin-v2/admins` | `AdminsPage` | |
 | `/admin-v2/403` | `ForbiddenPage` | 权限不足专用，**不再跳登录** |
 | `/admin-v2/*` | 未知 → 404 页或 `Navigate` 总览 | 旧 `Navigate /admin` 保留语义即可 |
+
+> T0.1 的 `routes.tsx` 建 24 条路由元数据（上表除 `/admin-v2/*` 兜底外的 24 条）；`/admin-v2/contests/:contestId` 作为 `contests` 的 `detailPath` 承载（`v2Path("contests", { contestId })`），不单列元数据；`/admin-v2/*` 由壳路由兜底，不进元数据。
 
 **旧→新映射**：由 `admin-v2/routes.tsx` 单表声明；最终切换时 `App.tsx` 把 `/admin/*` 指向 v2 路由表（前缀替换），旧 `/admin/...` URL 结构不变（除 `/admin/contests/:id`、`contests/new` 这类旧文档有而代码没有的，保持旧行为：无独立路由）。
 
@@ -281,8 +283,9 @@ code_anchor: [frontend/src/pages/admin, frontend/src/components/admin, frontend/
 ```
 admin-v2/
   App.tsx                 # exports AdminV2App（仅 v2 内部被 App.tsx 动态 import 一处挂载）
-  routes.tsx              # ADMIN_ROUTES 元数据（唯一事实源：path/name/group/icon/permission/badge/component）
-  paths.ts                # v2Path(name, params?, query?)
+  routes.tsx              # ADMIN_ROUTES 元数据（唯一事实源：path/name/group/icon/permission/badge/detailPath/parent/implemented）
+  page-registry.ts        # 路由名 → 页面动态 import 表（T0.1 空表；每页 PR 加一行）
+  paths.ts                # v2Path(name, params?, query?) / v2PathParamNames
   shell/                  # AdminShell / AdminSidebar / AdminTopbar / Breadcrumbs / CommandMenu / UserMenu /
                           # RequireAdminV2 / ForcePasswordChange / ThemeToggle
   ui/                     # §4.2 组件；不含业务语义
@@ -309,20 +312,22 @@ admin-v2/
 ```ts
 export interface AdminRouteMeta {
   name: AdminRouteName;              // 唯一 key，v2Path 用它
-  path: string;                      // 相对 /admin-v2
+  path: string;                      // 相对 /admin-v2；overview 为空串 `/admin-v2`
+  detailPath?: string;               // 同页详情路径模板（如 contests 的 `contests/:contestId`），计入唯一性与 v2Path
   group: AdminGroupId;               // overview|operations|agents|platform|messaging|governance
   label: string;                     // 侧栏/面包屑/命令面板用
   icon?: LucideIcon;                 // 仅侧栏项
   permission?: string;               // 路由级权限点；缺省=登录即可
   badge?: "pendingEntries" | "breakers" | "dataHealth" | "failedTasks" | "dlq";
-  element: () => Promise<...> | ReactElement; // 页面组件
+  element: () => Promise<AdminPageModule>; // 经 page-registry 的 loadAdminPage(name) 懒加载
   hidden?: boolean;                  // 不进侧栏（详情、子页、错误页）
   parent?: AdminRouteName;           // 面包屑父级（详情页挂列表页）
   live?: number;                     // 期望轮询间隔 ms（供 LastUpdated 判过期）
+  implemented: boolean;              // T0.1 全 false；页面 PR 只把本行改为 true
 }
 ```
 
-派生：`ADMIN_NAV_GROUPS`（侧栏，过滤 `hidden` 与权限）、`ADMIN_BREADCRUMBS[name]`、`ADMIN_COMMANDS`、`findAdminRouteByName`。**测试**：每个路由 `path` 唯一、`element` 可加载、`permission` ∈ 后端权限集合、sidebar 项数 = 19、`v2Path` 能还原每个 path。
+派生：`ADMIN_PLANNED_NAV_GROUPS`（规划 19 侧栏项按 6 组，不按 `implemented` 过滤，供设计与测试对照）、`ADMIN_NAV_GROUPS`（运行期侧栏：只含 `implemented && !hidden && icon`；T0.1 为空）、`adminNavGroupsFor(principal)`（再按 `can()` 过滤权限）、`ADMIN_BREADCRUMBS[name]`（沿 `parent` 上溯）、`ADMIN_COMMANDS`（只含已实现非 hidden）、`findAdminRouteByName`。`page-registry.ts` 未注册时 `loadAdminPage` 抛 `admin-v2 页面尚未注册：<name>`。**测试**（`__tests__/routes-contract.test.ts`）：24 条元数据；24 条 path + 1 条 `detailPath` 唯一；`v2Path` 还原每个 path/detailPath（含参数编码、query、缺参报错）；每个 `permission` ∈ 后端权限点快照（33 条，注 `文件:行号`）；19 个规划侧栏项归 6 组（1/5/3/5/3/2）；无 `implemented` 项不进 `ADMIN_NAV_GROUPS`/`ADMIN_COMMANDS`。
 
 ### 7.3 旧 `/admin` 切换与清理（最后一个独立 PR）
 
