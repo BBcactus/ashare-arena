@@ -282,9 +282,12 @@ test("19 个侧栏项归 6 组（顺序与计数固定），运行期侧栏只�
     }
   }
 
-  // 合成探测：把 accounts 标成 implemented 后，只有它出现在运营组，且受权限过滤约束。
+  // 合成探测：只把 accounts 标成 implemented（其余强制 false，隔离已落地页面），
+  // 验证只有它出现在运营组，且受权限过滤约束。
   const probeRoutes = ADMIN_ROUTES.map((route) =>
-    route.name === "accounts" ? { ...route, implemented: true } : route,
+    route.name === "accounts"
+      ? { ...route, implemented: true }
+      : { ...route, implemented: false },
   );
   const withPermission = adminNavGroupsFor(
     { role: { name: "operator" }, permissions: ["account:account:read"] },
