@@ -10,7 +10,7 @@
  * - 共享 key / 失效：`qk.channels.*` 根隔离，六个 `channels.*` mutation 失效
  *   `[qk.channels.all(), qk.audit.all()]`；
  * - SSR 展示：Provider 卡（来源/状态/缺字段/内网回调/禁用原因可见/无回读输入框）、
- *   投递状态条（挂载/最近投递/绑定数/身份数/gap）、默认绑定表 9 列 + `mobileLayout="cards"`
+ *   投递状态条（挂载/最近投递/绑定数/身份数）、默认绑定表 9 列 + `mobileLayout="cards"`
  *   降级 + 「去配置」v2 内链（仅 Agent 目标）、外部身份 tab、投递 tab（两组筛选、7 列、重投）；
  * - 权限收敛：只读管理员看到可见只读原因、无写操作列；`notification:notification:write`
  *   有身份/投递写但没有平台凭据写；`notification:*` 有全部；
@@ -933,7 +933,8 @@ test("默认 tab=bindings：标题 / 三 tab / 投递状态条 / Provider 卡 / 
   assert.ok(statusSlice.includes(">12<"));
   assert.ok(statusSlice.includes("身份"));
   assert.ok(statusSlice.includes(">3<"));
-  assert.ok(statusSlice.includes("入站回调 45 秒前"));
+  // `gap` 只描述状态条未展示的 last_inbound_at，不把后端内部说明原样铺到界面上。
+  assert.ok(!statusSlice.includes("入站回调 45 秒前"));
 
   // Provider 卡：飞书（.env / 未配齐 / 内网回调）+ 企微（已入库 / 已启用）。
   const providersSlice = cardSlice(html, "channels-providers");

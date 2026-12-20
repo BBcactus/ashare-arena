@@ -3,7 +3,7 @@
  *
  * 结构（旧 `AdminChannelsPage.tsx` 口径，设计文档 `docs/design/admin-console-redesign.md`）：
  * - 顶部 `PageHeader`：标题 + 只读徽标 + `LastUpdated`（30s 轮询）+ 三 tab（`?tab=`）；
- * - 投递状态条：挂载徽标 / 最近投递 / 绑定数 / 身份数（`gap` 原样展示，缺数据不填 0）；
+ * - 投递状态条：挂载徽标 / 最近投递 / 绑定数 / 身份数（缺数据用「-」，不填 0）；
  * - Provider 卡（飞书 / 企微）：凭据状态、启停、编辑凭据（`FormSheet`，只写不回读）、导入 .env、测试连接；
  * - 当前 tab 内容：会话绑定 / 外部身份 / 投递（`mobileLayout="cards"`，窄屏降级卡片）。
  *
@@ -240,9 +240,6 @@ export function ChannelsPage() {
                 {statusData.counts.identities}
               </span>
             </span>
-            {statusData.gap ? (
-              <span data-slot="channels-status-gap">{statusData.gap}</span>
-            ) : null}
             {statusStaleError ? (
               <StatusBadge tone="warning">非最新</StatusBadge>
             ) : null}
