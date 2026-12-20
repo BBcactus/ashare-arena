@@ -4,7 +4,16 @@ import {
   ErrorState,
 } from "@/components/market/data-state";
 import { useQuery } from "@tanstack/react-query";
-import { Activity, AlertTriangle, Bot, Coins, Radio, Timer } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  Bot,
+  Coins,
+  Database,
+  Radio,
+  SlidersHorizontal,
+  Timer,
+} from "lucide-react";
 import { Link } from "react-router";
 
 import { Badge } from "@/components/ui/badge";
@@ -155,6 +164,46 @@ export function AdminDashboardPage() {
           </>
         }
       />
+
+      <Card>
+        <CardHeaderRow>
+          <CardTitle className="text-base">配置与采集入口</CardTitle>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button asChild size="sm" variant="outline">
+              <Link to="/admin/config">配置中心</Link>
+            </Button>
+            <Button asChild size="sm" variant="outline">
+              <Link to="/admin/datasources">数据接口</Link>
+            </Button>
+          </div>
+        </CardHeaderRow>
+        <CardContent className="grid gap-2 sm:grid-cols-2">
+          <Link
+            to="/admin/config"
+            className="rounded-md border px-3 py-2 transition-colors hover:bg-accent/40"
+          >
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <SlidersHorizontal className="size-4 text-muted-foreground" />
+              搜索并修改配置项
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              可调参数与限额：热更新、变更留痕、一键回滚；可按名称 / key / 说明搜索。
+            </p>
+          </Link>
+          <Link
+            to="/admin/datasources?focus=auction_process"
+            className="rounded-md border px-3 py-2 transition-colors hover:bg-accent/40"
+          >
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <Database className="size-4 text-muted-foreground" />
+              竞价过程帧（09:15–09:25）
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              数据接口 · auction_process · 默认关闭，打开即时生效；09:15–09:25 逐帧采集。
+            </p>
+          </Link>
+        </CardContent>
+      </Card>
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Metric

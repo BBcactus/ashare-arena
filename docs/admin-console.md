@@ -2,7 +2,7 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-12-19
+updated: 2026-12-21
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
@@ -78,9 +78,9 @@ POST /api/v1/admin/auth/login  {username, password}
 ## 二、页面结构
 
 ```
-/admin (AdminLayout：左侧 rail + 顶栏[环境标识 / 全局搜索 / 管理员信息])
+/admin (AdminLayout：左侧 rail + 顶栏[当前页标题/说明 / 全局搜索 AdminCatalogSearch / 角色与管理信息])
 ├─ /admin/login                 登录
-├─ /admin                       Dashboard 总览
+├─ /admin                       Dashboard 总览（含「配置与采集入口」卡：配置中心、数据接口、竞价过程帧直达）
 ├─ /admin/contests              比赛管理
 │   ├─ /admin/contests/new      创建比赛（7 组参数表单）
 │   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
@@ -102,6 +102,13 @@ POST /api/v1/admin/auth/login  {username, password}
 ```
 
 **路由守卫**：`AdminGuard` 未登录 → `/admin/login?next=`；已登录无权限 → `/admin/403`；`AdminLayout` 挂载时拉 `GET /admin/me` 校验会话。
+
+**后台统一搜索（`components/admin/admin-catalog-search.tsx` + 纯函数 `lib/admin-catalog.ts`，2026-12-21）**：顶栏按钮打开搜索 Dialog（cmdk，`shouldFilter=false`），一处搜三类对象并回车直达：
+- **页面**：`admin-nav.ts` 的分组项，匹配 label / description / `keywords`（`superAdminOnly` 页面仅超管可见，过滤规则仍用 `isSuperAdmin` 不放宽）；
+- **配置项**：调 `GET /admin/config`（需 `config:param:read`），匹配 key / 中文名 / 说明 / 分组 / scope，结果去 `CONFIG_LABELS`（`lib/config-labels.ts`）中文名，跳 `/admin/config?q=<key>&focus=<key>`；
+- **数据接口端点**：调 `GET /admin/datasources`（需 `datasource:endpoint:read`），匹配端点 id / 功能名 `kind` / 说明 / 数据源 / 任务名 / 配置键 / 启用状态，副标题带 `id · 数据源 · 已启用/已暂停 · 默认开/关`，跳 `/admin/datasources?focus=<id>`。
+- 权限过滤在查询前判定（无权限的分组既不请求也不显示）；输入词按空白/全角空格切分后 AND 匹配，标题命中优先。
+- C 端入口：登录后头像菜单 `UserMenu` 增加「管理后台」→ `/admin`（不额外请求 `/admin/me`，未登录由 `RequireAdmin` 跳 `/admin/login`，普通用户进 `/admin/403`）。
 
 ## 三、模块设计
 
@@ -219,6 +226,10 @@ POST /api/v1/admin/auth/login  {username, password}
 - 写死类（交易所规则 / 券商风控 / 费用）**不出现**在配置中心——只读说明页。
 - 每次变更写 `audit_log`：`action=config.update`，`detail={key, old, new}`。
 - **已落地（切片 C）**：`system` 域 `ConfigRepositoryPort`（domain）+ `ListConfig / SetConfig / ConfigHistory / RollbackConfig`（application）+ `SqlConfigRepository`（infrastructure）+ `GET/PUT /api/v1/admin/config*`（api）；历史不另建表，直接读 `audit_log` 的 `config.update` 链（版本号 = 审计行 id），回滚本身也写一条新审计；`old_value` 乐观锁冲突回 409；`risk.kill_switch` 等保留键只读（由风控页维护，直接改原始 JSON 会破坏其状态机与审计链）。
+- **搜索 + 定位 + 实时刷新（2026-12-21）**：
+  - URL 参数 `q`（搜索名称 / key / 说明，匹配不到走 `EmptyState` 并可清除搜索）与 `focus=<key>`（行高亮 + 滚动居中 + 标「已定位」）；后台顶部全局搜索直达 `/admin/config?q=<key>&focus=<key>`。
+  - 页面可见时每 **10s** 轮询（`components/admin/live-refresh.tsx` `liveRefreshOptions()`：`document.visibilityState !== "visible"` 暂停，切回 `refetchOnWindowFocus` 立即重取，断网恢复重取），工具栏显示「上次更新 HH:mm:ss / 更新中… / 刷新失败」；页面切后台不耗后端请求。
+  - 保存与回滚 `onSuccess` 先用返回值 `setQueryData` 替换当前分组里的该行（不等下一次轮询），再 `invalidateQueries(["admin","config"])` 与后端对账；成功 toast 使用返回条目的 key 取名。失败留在编辑弹窗内联报错。
 
 ### 3.4 风控与运维（risk + system）
 
@@ -288,6 +299,12 @@ POST /api/v1/admin/auth/login  {username, password}
 > - **健康看板是基础版**：只记「最近一次」result / error / 耗时 / 最近成功（`DataScheduler.health()`，内存级、进程重启归零）。成功率、P95、限流命中率需要全链路打点 + 时序存储，属优化阶段，本轮明确不做。
 > - **探活不写库**：`POST /{id}/probe` 只调一次上游适配器校验连通与格式，返回延迟与样例，落审计（`action=datasource.probe`）但不落业务表、不推进游标；手动触发（`action=datasource.run`）复用调度器同名任务，未到时点直接 409 说明原因。
 > - **页面交互（2026-11-22 反馈修复）**：一行一端点，单元格 nowrap + 溢出省略（`title` 悬浮看全）；点行（或 Enter / Space）开「端点详情」弹窗，展示功能模块 / 数据源 / 时点 / 任务 / 降级链 / 参数三态（生效 · 覆盖 · 默认）/ 最近一次 / 配置键。「功能模块」列取注册表 `kind`（中文端点功能名）；**上游接口 url 注册表没提供**，要展示需在 `EndpointSpec` 补 `url` 字段后由 `build_item` 带出。
+> - **竞价过程帧开关可见性 + 搜索定位 + 实时刷新（2026-12-21，item 578）**：
+>   - 端点行第二行显式标出状态：`已启用 / 已暂停` + `默认开 / 默认关`（默认值来自 `defaults.enabled`，说明是否覆盖了注册表默认），功能模块列显示 `note`（如 `auction_process`：「09:15–09:25 竞价过程逐帧采集，只交易时段；默认关，在「数据接口」页打开即时生效，不需要改 env / 重启」）；行 opacity 不再作为唯一状态提示。
+>   - 支持 `?q=` 搜索（端点 id / 功能名 / 说明 / 数据源 / 备注 / 任务名 / 配置键 / 启用状态词，空态 `EmptyState` 可清除）与 `?focus=<id>`（行 `bg-accent/60 + ring-2 ring-primary` 高亮居中 + 标「已定位」）；全局搜索/入口卡直达 `/admin/datasources?focus=auction_process`。
+>   - **开关二次确认**：点暂停/恢复不直接发 PUT，先开 `DatasourceToggleConfirm`（`components/admin/datasource-toggle-dialog.tsx` + 纯函数 `lib/datasource-toggle.ts` `planDatasourceToggle`）：显示「已暂停 → 已启用（默认关）」、默认值是否被覆盖、立即生效说明与 `note`；失败（权限/409/网络）留在弹窗内联 `ErrorState`、主按钮变「重试」、可取消恢复；成功即时用 PUT 返回值 `setQueryData` 回显该行并 toast 一次，再 invalidate。
+>   - **实时刷新**：列表与健康看板 10s 轮询（页面隐藏暂停、切回 focus 立即重取），工具栏显示「上次更新 HH:mm:ss / 更新中… / 刷新失败」；同一浏览器其它页面或别处改动最迟约 10s 反映。
+>   - 导航「平台」组把「配置中心」「数据接口」提到最前：`config` 描述写明可调参数/搜索，`datasources` 描述写明采集开关（含竞价过程帧 `auction_process`）；Dashboard 增加「配置与采集入口」卡（配置中心、数据接口、竞价过程帧直达）；`UserMenu` 增加「管理后台」入口。
 
 ### 3.5a 数据健康（system）
 
@@ -453,6 +470,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 - 系统健康（DB / 事件流 / 采集）、当日事件量与失败数、活跃 agent 数、进行中比赛、风控告警、待审批报名、任务失败 Top。
 - 只读聚合，数据源 `GET /admin/overview`，10s 轮询。
+- **配置与采集入口卡（2026-12-21）**：页头下方列出「配置中心」「数据接口」快捷按钮和两行直达卡——「搜索并修改配置项」→ `/admin/config`，「竞价过程帧（09:15–09:25）」→ `/admin/datasources?focus=auction_process`（副文案标明 `auction_process`、默认关闭、打开即时生效）。均为静态链接，不新增查询。
 
 ## 四、后端 API 契约（`/api/v1/admin/*`）
 
@@ -695,7 +713,8 @@ admin_session(
 | 数据 | TanStack Query，queryKey 前缀 `['admin', '<resource>', ...]` |
 | 组件 | 只用 `components/ui` 下的 shadcn 组件；后台通用 `DataTable`（分页/筛选/排序/导出）封装在 `components/admin/` |
 | 表单 | 赛制参数、配置值用同一套 `Field` 校验组件，错误信息与后端 pydantic 对齐 |
-| 危险操作 | `AlertDialog` 二次确认 + reason 输入，按钮文案带后果（「确认结算，不可逆」） |
+| 危险操作 | 二次确认用 `Dialog`（取消 + 确认两按钮，无 `AlertDialog`），按钮文案带后果（「确认结算，不可逆」）；提交中禁用 |
+| 实时刷新 | 配置中心 / 数据接口页用 `liveRefreshOptions()`（可见时 10s 轮询、页面隐藏暂停、切回 focus 重取）+ `LiveRefreshStatus` 显示上次更新时间与失败态；写成功先 `setQueryData` 回显再 invalidate |
 | 主题 | 中性色（zinc/slate），**不套用涨红跌绿** |
 | 三态 | 加载骨架 / 空态 / 错误态，与 C 端一致 |
 | 中文名 | **界面上出现的每个 code 都要有中文名**（事件类型 / 审计动作 / 通知 kind / 权限点 / 各种 status），原始 code 以小字或 `title` 保留——排查要 `grep` 日志，只看中文对不上。中文名的唯一事实来源：后端定义的 code 落在后端（`catalog.py` 的 `EVENT_LABELS`、`shared/audit/actions.py` 的 `AUDIT_ACTION_LABELS`、`notification/domain/models.py` 的 `NOTIFICATION_KIND_LABELS`、`identity/domain/permissions.py` 的 `PERMISSION_LABELS`），由 API 以 `*_label` 字段带出；纯前端枚举落 `frontend/src/lib/labels.ts`，一律 `Record<Union, string>`（漏一个状态编译就红）。**开放值域**（如 `origin` 的 `rule` / `human:3` / `human:owner:dev`）用解析函数 `formatOrigin()` 而不是枚举表——id 由用户和 agent 自己定，穷举不了。**不同域的同名字段分开建表**：`event.subject_type`（个股/板块/大盘…）与 `audit_log.subject_type`（账户/订单/报名记录…）值域不同，合成一张表会让一边加值时另一边编译红。不引 i18n 库——单语言项目，一个常量字典就够 |

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { LogOut } from "lucide-react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 
+import { AdminCatalogSearch } from "@/components/admin/admin-catalog-search";
 import { ADMIN_NAV, findAdminNav } from "@/components/admin/admin-nav";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,14 +12,11 @@ import {
   logoutAdmin,
   type AdminPrincipal,
 } from "@/lib/admin-api";
+import { isSuperAdmin } from "@/lib/admin-permissions";
 import { adminRoleLabel } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 
 const roleLabel = adminRoleLabel;
-
-function isSuperAdmin(principal: AdminPrincipal) {
-  return principal.role.name === "super_admin" || principal.permissions.includes("*");
-}
 
 function NavItems({ principal }: { principal: AdminPrincipal }) {
   return (
@@ -98,12 +96,23 @@ export function AdminLayout() {
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b px-4">
           <div className="min-w-0">
             <p className="truncate text-sm font-medium md:hidden">管理后台</p>
-            <p className="hidden truncate text-sm text-muted-foreground md:block">
+            <p className="hidden truncate text-sm font-medium leading-tight md:block">
               {current?.label || "管理后台"}
             </p>
+            {current?.description ? (
+              <p
+                className="hidden truncate text-xs leading-tight text-muted-foreground md:block"
+                title={current.description}
+              >
+                {current.description}
+              </p>
+            ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <Badge variant="secondary">{roleLabel(principal.role.name)}</Badge>
+            <AdminCatalogSearch principal={principal} />
+            <Badge variant="secondary" className="hidden sm:inline-flex">
+              {roleLabel(principal.role.name)}
+            </Badge>
             <span className="hidden max-w-36 truncate text-sm sm:inline">
               {principal.admin.display_name || principal.admin.username}
             </span>
@@ -113,7 +122,7 @@ export function AdminLayout() {
               disabled={logout.isPending}
               onClick={() => logout.mutate()}
             >
-              <LogOut className="mr-1 h-4 w-4" />
+              <LogOut />
               退出
             </Button>
           </div>

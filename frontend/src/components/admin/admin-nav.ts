@@ -29,6 +29,8 @@ export interface AdminNavItem {
   slice: string;
   description: string;
   plans: string[];
+  /** 全局搜索别名（例如 owner 口中的「竞价开关」「采集开关」），不参与展示。 */
+  keywords?: string[];
   superAdminOnly?: boolean;
 }
 
@@ -121,8 +123,26 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         label: "配置中心",
         icon: SlidersHorizontal,
         slice: "C",
-        description: "可调参数热更新、变更 diff 与一键回滚。",
+        description: "可调参数与限额：热更新、变更留痕与回滚；可按名称 / key / 说明搜索。",
         plans: ["配置项检索", "修改并留痕", "历史 diff / 回滚"],
+        keywords: ["配置", "配置项", "参数", "限额", "热更新", "回滚", "key"],
+      },
+      {
+        to: "/admin/datasources",
+        label: "数据接口",
+        icon: Database,
+        slice: "C",
+        description: "采集端点开关（含竞价过程帧 auction_process）、抓取频率、降级链与健康看板；打开即时生效。",
+        plans: ["端点搜索与开关", "五档频率分档", "健康看板与探活"],
+        keywords: ["数据接口", "采集开关", "端点", "竞价过程帧", "竞价", "auction_process", "采集", "接口"],
+      },
+      {
+        to: "/admin/data-health",
+        label: "数据健康",
+        icon: HeartPulse,
+        slice: "C",
+        description: "表的新鲜度、完整性、非交易日脏数据与孤儿引用。",
+        plans: ["表新鲜度与落后交易日", "行数完整性基线", "孤儿引用清单"],
       },
       {
         to: "/admin/risk",
@@ -139,22 +159,6 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         slice: "F",
         description: "角色 mandate 与打法模板的增删改，含来源归属（预设 / 用户 / 智能体）。",
         plans: ["角色列表与 CRUD", "打法模板编辑（JSON）", "来源与 agent 归属"],
-      },
-      {
-        to: "/admin/datasources",
-        label: "数据接口",
-        icon: Database,
-        slice: "C",
-        description: "东财等端点清单、五档抓取频率分档、健康看板与手动探活。",
-        plans: ["端点清单与探活", "五档频率分档", "降级链健康看板"],
-      },
-      {
-        to: "/admin/data-health",
-        label: "数据健康",
-        icon: HeartPulse,
-        slice: "C",
-        description: "表的新鲜度、完整性、非交易日脏数据与孤儿引用。",
-        plans: ["表新鲜度与落后交易日", "行数完整性基线", "孤儿引用清单"],
       },
     ],
   },
