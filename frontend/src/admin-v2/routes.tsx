@@ -101,7 +101,7 @@ const ROUTE_DEFINITIONS = [
     icon: Coins,
     // 后端 /admin/capital 读接口用 account:account:read（写 grant 用 account:account:write），无独立 capital:* 权限点。
     permission: "account:account:read",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "contests",

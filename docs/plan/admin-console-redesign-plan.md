@@ -124,7 +124,8 @@ code_anchor: frontend/src/App.tsx
 | T1.6 数据接口 | 进行中（PR 待评审） | #421 | — |
 | T2.5 用户管理 | 进行中（PR 待评审） | #425 | — |
 | T2.11 Agent 任务 | 进行中（PR 待评审） | #426 | — |
-| T2.1 … T5.2 | 未开始 | — | — |
+| T2.2 本金池 | 进行中（PR 待评审） | #427 | — |
+| T2.1、T2.3、T2.4、T2.6 … T5.2 | 未开始 | — | — |
 
 ## 3. Parity 矩阵（旧 → 新）
 
@@ -134,7 +135,7 @@ code_anchor: frontend/src/App.tsx
 |---|---|---|---|---|---|---|
 | 1 | 运行总览 `AdminDashboardPage.tsx`(297) | 健康、事件量、活跃 Agent、进行中比赛、风控告警/待审批/失败任务/积压/今日消耗；6 query 轮询 | `OverviewPage` · `/admin-v2` | 登录即可（各来源/KPI 按自身接口权限裁剪：`agent:agent:read`/`contest:contest:read`/`risk:param:write`/`config:param:read`/`event:stream:read`/`task:job:read`；无权限不请求、不渲染跳转） | 单页聚合外壳 + 卡级降级；`useQueries` 聚合 9 个现有只读来源（原 6 query + 待审批报名/风控/数据健康），不新增后端接口；KPI 可点导流（按权限隐藏）；「需要关注」+ 三张明细卡；`LastUpdated` 10s（慢接口 `data-health` 实测 14.5s 单列 60s）；侧栏徽标复用同组来源不伪造 0；取消重复 PageHeader | T1.1（进行中，PR #422） |
 | 2 | 账户管理 `AdminAccountsPage.tsx`(526) | 列表(全部/个人/比赛/已归档)+搜索；新建；改名；绑定/解绑 agent；归档/恢复；删除；规则；交易/持仓明细抽屉（五 tab） | `AccountsPage` · `/admin-v2/accounts` | 读 `account:account:read`（写按后端） | 筛选/分页进 URL；绑定 agent 可搜索；改名提交态+弹窗内错误；删除 `requireText`；禁用原因可见；错误统一 | T2.1 |
-| 3 | 本金池 `AdminCapitalPage.tsx`(241) | 列表；发放(amount/note，默认备注) | `CapitalPage` · `/admin-v2/capital` | 读 `account:account:read`（写 `account:account:write`；后端无独立 `capital:*`） | 错误走 `adminErrorMessage`；不新增回收 | T2.2 |
+| 3 | 本金池 `AdminCapitalPage.tsx`(241) | 列表；发放(amount/note，默认备注) | `CapitalPage` · `/admin-v2/capital` | 读 `account:account:read`（写 `account:account:write`；后端无独立 `capital:*`） | 错误走 `adminErrorMessage`；不新增回收；`?q=` 同步 URL 全量本地筛选；金额 `tabular-nums` 不换行、`<md` 卡片降级；发放 `FormDialog`（金额按分量化后 >0、备注 trim 必填 ≤200 字、默认「管理员发放」）；刷新失败保留旧数据 + 「非最新」；无写权限隐藏发放按钮 | T2.2（进行中，PR #427） |
 | 4 | 比赛管理 `AdminContestsPage.tsx`(1170) | 列表+详情同页；新建/编辑；推进下一状态；取消；结算；报名审批/拒绝；公告；提示词模板；报名名单；资金/赛期/奖金 | `ContestsPage`+`:contestId` · `/admin-v2/contests` | 读 `contest:contest:read`（写 `contest:contest:write`；结算 `contest:settle:write`） | 选中赛事进路由；6 Dialog → `FormSheet`/`ConfirmDialog`/`DetailSheet`；切换赛事重置草稿保留；错误统一 | T2.3 |
 | 5 | 排行榜 `AdminLeaderboardPage.tsx`(221) | 选赛事；单场榜；跨场战绩 | `LeaderboardPage` · `/admin-v2/leaderboard` | 登录即可（后端排行榜/跨场战绩路由未挂 `require_admin`） | 空态不渲染分页；卡片降级；错误统一 | T2.4 |
 | 6 | 用户管理 `AdminUsersPage.tsx`(501) | 列表；新建(一次性凭据)；重置密码(自动/自定义、吊销 agent 凭据)；解锁；停用/启用；删除(输用户名、blocker) | `UsersPage` · `/admin-v2/users` | 读 `identity:user:read`（写 `identity:user:write`） | 新建密码 `type=password`+显示切换；错误入弹窗/就近；一次性凭据只存内存；行操作收 `⋯` 菜单；筛选/分页进 URL（`?q=&status=&page=`）；无写权限只读提示（已实现，PR #425） | T2.5（进行中，PR #425） |
@@ -144,11 +145,9 @@ code_anchor: frontend/src/App.tsx
 | 10 | 记忆主题 `pages/AgentMemoryTopicPage.tsx`（与用户端共用） | 记忆主题详情 | `MemoryTopicWrapper` · `/admin-v2/agents/:agentId/memory/topic/:slug` | `agent:agent:read` | v2 壳 + 返回 v2 Agent；**不改共用文件** | T3.5 |
 | 11 | 配置中心 `AdminConfigPage.tsx`(611) | 分组；参数表；编辑；历史；回滚；乐观锁 409；固定规则只读；刷新失败保留旧值 | `ConfigPage` · `/admin-v2/config?group=` | 读 `config:param:read`（写 `config:param:write`；回滚 `config:param:rollback`） | 分组/关键词进 URL（`?group=&q=`）；编辑 `FormSheet`（409 保留草稿，后端乐观锁字段为 `old_value`，无 `expected_updated_at`）；历史 `DetailSheet`+`AuditTrail`；回滚确认写目标值；只读行禁用+可见原因 | T1.4（进行中，PR #420） |
 | 12 | 风控与运维 `AdminRiskPage.tsx`(636) | 紧急停止置位/解除(原因)；熔断列表/解除(原因)；初始配额编辑(默认值)；自检；异常暂停规则只读 | `RiskPage` · `/admin-v2/risk` | 读 `risk:param:write`（后端无独立 `risk:*:read`；熔断/急停写 `risk:killswitch:write`） | label/aria 补齐；确认统一 `ConfirmDialog requireReason`（保留 200 字上限，弹窗打开/解除提交中暂停 15s 轮询）；五卡锚点深链（`#kill-switch`/`#circuit-breakers`/`#quotas`/`#selftest`/`#anomaly`）；输入限长保留；配额 dirty 才可保存+「已修改未保存」+放弃修改 | T1.2（进行中，PR #419） |
-<<<<<<< HEAD
-| 13 | 数据接口 `AdminDatasourcesPage.tsx`(1110)+`source-routing-card.tsx`(321) | 路由卡；端点列表/筛选/健康；详情；编辑参数；暂停/恢复；ru| 13 | 数据接口 `AdminDatasourcesPage.tsx`(1110)+`source-routing-card.tsx`(321) | 路由卡；端点列表/筛选/健康；详情；编辑参数；暂停/恢复；run；结果；30s 刷新；行打开详情 | `DatasourcesPage` · `/admin-v2/datasources` | 读 `datasource:endpoint:read`（写 `datasource:endpoint:write`；run `datasource:task:run`） | 4 串行 Dialog → Sheet+diff 确认+结果区；行键盘可达；`?endpoint=`；Tooltip 替 `title`（已实现，PR #421） | T1.6 |
-| 14 | 数据健康 `AdminDataHealthPage.tsx`(819) | 报告头(重检/修复全部)；摘要；异常；26 表新鲜度；采集缺口 7 日；归档账户；巡检 | `DataHealthPage` · `/admin-v2/data-health` | 读 `config:param:read`（写/修复 `config:param:write`；无 `data_health:*` 权限点） | 错误可重试；大数字口径；表卡片降级；修复结果留存 | T1.5 |
+| 13 | 数据接口 `AdminDatasourcesPage.tsx`(1110)+`source-routing-card.tsx`(321) | 路由卡；端点列表/筛选/健康；详情；编辑参数；暂停/恢复；run；结果；30s 刷新；行打开详情 | `DatasourcesPage` · `/admin-v2/datasources` | 读 `datasource:endpoint:read`（写 `datasource:endpoint:write`；run `datasource:task:run`） | 4 串行 Dialog → Sheet+diff 确认+结果区；行键盘可达；`?endpoint=`；Tooltip 替 `title`（已实现，PR #421） | T1.6 |
 | 14 | 数据健康 `AdminDataHealthPage.tsx`(819) | 报告头(重检/修复全部)；摘要；异常；26 表新鲜度；采集缺口 7 日；归档账户；巡检 | `DataHealthPage` · `/admin-v2/data-health` | 读 `config:param:read`（写/修复 `config:param:write`；无 `data_health:*` 权限点） | 报告/缺口错误 `ErrorState` 可重试（`adminErrorMessage` + request_id，不再一行红字）；30s 轮询（弹窗打开暂停，超 2× 间隔提示可能过期）；大数字口径 hint；表卡片降级（`<md`），`<1280` 隐藏说明/日期列/最近交易日并右固定修复列、禁用原因可见；修复先 dry_run 计划→确认 apply，运行中禁关、结果区留存可回看；归档先预览后确认（拒绝时禁用确认并说明）；`adminErrorMessage` 全覆盖 | T1.5（进行中，PR #424） |
-录即可（后端策略管理路由未挂 `require_admin`） | JSON 校验提示；`FormSheet`；错误统一；aria | T2.9 |
+| 15 | 策略管理 `AdminStrategyPage.tsx`(1238) | 角色 CRUD；打法 CRUD；模板 JSON；两 tab | `StrategyPage` · `/admin-v2/strategy?tab=` | 登录即可（后端策略管理路由未挂 `require_admin`） | JSON 校验提示；`FormSheet`；错误统一；aria | T2.9 |
 | 16 | 事件管理 `AdminEventsPage.tsx`(1837) | 事件检索(多筛选/UUID 校验/保留旧数据)；详情+投递明细；重放；死信重投/丢弃(reason)；订阅/跨 agent 反查/唤醒记录；手动发事件(P0/P1) | `EventsPage` → `EventsTab`/`DlqTab`/`SubscriptionsTab` · `/admin-v2/events?tab=` | 读 `event:stream:read`（重放 `event:stream:replay`；死信 `event:dlq:write`） | 更多筛选收拢；详情分段；手动发事件预览确认；tabs 进 URL；错误统一；搜索框绑定 `trace_id`（后端无 keyword/q），「更多筛选」收纳 dedupe_key/Agent UUID/起止时间，类型与级别作为可见筛选；`event.invalid_filter` 走 `InvalidFilterState` | T1.3 |
 | 17 | 通知通道 `AdminNotificationsPage.tsx`(688) | 统计(通知/类型/级别/通道)；收件人筛选+校验；时间范围；列表；详情；发送测试 | `NotificationsPage` · `/admin-v2/notifications` | 读 `notification:notification:read`（写/测试 `notification:notification:write`） | 统计与列表主次；BarList；发送测试后失效列表；口径注明 | T3.1 |
 | 18 | 渠道连接 `AdminChannelsPage.tsx`(821) | Provider 卡(挂载/最近投递/计数)；绑定/身份/投递三 tab；分页；编辑凭据；解绑身份；去配置 | `ChannelsPage` · `/admin-v2/channels?tab=` | 读 `notification:notification:read`（写 `notification:notification:write`；平台应用凭据 `notification:*`） | 内链改 v2；9 列表卡片降级；错误统一 | T3.2 |
