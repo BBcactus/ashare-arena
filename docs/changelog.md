@@ -11,6 +11,26 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 设计系统 A：状态与信息呈现（T0.4，item 589）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S0 第四片，依赖已合并的 T0.1（#413）与 T0.2（#414）。在 `frontend/src/admin-v2/ui/` 落地状态与信息呈现原语（PR #416），供 T0.5 与后续页面统一复用；不改旧 `/admin`、`components/market/data-state.tsx`，不引图表库、不新增依赖/CSS。
+- **新增组件（11 文件）**：
+  - `ui/states.tsx`：v2 版 `TableSkeleton`、`CardSkeleton`、`EmptyState`、`ErrorState`（可选 `requestId` →「请求 ID：…」+ `onRetry` 重试）、`UpdatingNotice`、`InvalidFilterState`、`ForbiddenInline`（403 区块级降级，不登出/不跳登录）。
+  - `ui/status-badge.tsx`：`StatusBadge` 与 `STATUS_TONES`（neutral/info/success/warning/danger/running）；`running` 带旋转点；未知 tone 回落 `neutral` 且保留原文；导出 `statusToneOf` 等状态映射，状态色统一收口。
+  - `ui/async-content.tsx`：`AsyncContent` 统一六态——加载骨架 / 无数据错误 `ErrorState`（含可提取的 requestId 与重试）/ 空 `EmptyState` / 403 `ForbiddenInline` / 有旧数据错误 `role="alert"` inline 横幅 + `StatusBadge warning`「非最新」+ 重试且保留旧数据 / 正常；`staleWhileRefresh` 刷新中保留旧数据并显示 `UpdatingNotice`。
+  - `ui/kpi-card.tsx`：`KpiCard`（label/value/unit/hint/tone/delta/spark/href），大数字 `text-2xl font-semibold tabular-nums`，带 `href` 整卡为 `Link`。
+  - `ui/bar-list.tsx`：`BarList` 横向条 + 值，默认 >8 项折叠「查看全部/收起」；空项渲染 `EmptyState`；导出 `visibleBarItems`、`BAR_LIST_DEFAULT_LIMIT`、`barWidthPercent`。
+  - `ui/progress-meter.tsx`：`ProgressMeter`（`role="progressbar"`、`aria-valuemin/max/now/valuetext`、85% 基线标线，导出 `PROGRESS_BASELINE_PCT`）。
+  - `ui/key-value-list.tsx`：`KeyValueList` 两列对齐 `dl/dt/dd`，`mono?` 等宽值，缺值「—」，空项 `EmptyState`。
+  - `ui/last-updated.tsx`：`LastUpdated`（`<time dateTime>`「更新于 HH:mm:ss」、超过 2× 间隔显示 warning「数据可能已过期」、刷新按钮 `aria-label="刷新"`、`isFetching` 旋转且禁用）；导出 `isLastUpdatedStale`、`LAST_UPDATED_DEFAULT_INTERVAL_MS`；支持可选 `now?` 注入以便确定性测试。
+  - `ui/page-header.tsx`：v2 `PageHeader`（`title/purpose/badges/actions/lastUpdated/tabs`），标题 `text-xl font-semibold tracking-tight`，保留调用方按钮不擅自增删（「最多 1 个主按钮」由调用方遵守）。
+  - `ui/page-tabs.tsx`：URL 驱动的 `PageTabs`（`?tab=` 经 `setSearchParams` 写回、保留其它 query、兼容未知/禁用 tab 回落），导出 `tabFromSearch`/`pageTabSearch`/`PAGE_TABS_DEFAULT_PARAM` 纯函数。
+  - `ui/audit-trail.tsx`：`AuditTrail` 垂直时间线（北京时间到秒 + 可选详情链接 + 空态）。
+  - `__tests__/ui-states.test.ts`（13 例）：组件级 SSR 渲染断言——六态文案/`role="alert"`/重试回调，`StatusBadge` 5 套 tone 映射与 `running` 动画点及未知回落，`KpiCard` 带 `href` 为链接，`LastUpdated` 过期徽标阈值与刷新按钮，`PageTabs` URL 选中，`AsyncContent` 各分支与 403/旧数据错误。
+- **设计取舍**：`AsyncContent` 有旧数据错误按设计 §5.1 落为 `role="alert"` inline 横幅 +「非最新」徽标 + 重试 + 保留旧数据（§4.2 的 inline `UpdatingNotice` 由 `staleWhileRefresh` 正常刷新分支承接）；`BarList`/`ProgressMeter` 动态条宽沿用仓库既有 `style={{ width: `${pct}%` }}` 先例（Tailwind 无法生成动态百分比，不新增依赖）。
+- **验证（本机原始结果，rebase 到 `04364c66` 后）**：`cd frontend && npm test` → **826 tests / 826 pass / 0 fail**（含 T0.6 新增 12 例与本次 13 例）；`npm run typecheck` rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 74 图标按钮 / 24 Plus / 10 处命中=存量 10、新增 0）；`npm run build` 成功（`vite v6.4.6`、3029 modules、`✓ built in 10.82s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
+- **未验证/限制**：未做真实浏览器截图（本片为设计系统原语，以 SSR 渲染断言 + typecheck/build/lint 验证）；组件尚未被业务页接入，待 T0.5/后续页面任务验证真实布局与四视口；未改 backend、旧 `/admin`、`components/market/data-state.tsx`。
+
 ### ✅ 已落地：管理后台 v2 测试脚手架与隔离门禁（T0.6，item 591）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S0 收口片，依赖已合并的 T0.1（#413）与 T0.2（#414）。把 T0.2 测试里的 SSR 渲染模式抽成可复用 helper，并用可执行测试守住 §0.3「旧 admin 不受污染」：admin-v2 不许反向依赖旧 admin/market/layout，旧 admin 上下文在 S5 切换前不许出现 `admin-v2`，`src/admin-v2` 之外的引用只允许 `App.tsx` 与 `lib/admin-api.ts`。不改旧测试、不动 `scripts/lint-*`、不改旧 admin、不新增依赖。
