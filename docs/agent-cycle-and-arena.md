@@ -52,7 +52,7 @@ agent 的"主动"不是靠更长的 prompt，而是靠**能写回去的工具**�
 
 ### 5. 注意力预算（防刷屏）
 
-每 agent 每日配额：pulse 唤醒 24 次、研究 6 条、深度研究 2 次、新增议程 30 条、watch 50 条。超限只投 P0 事件，其余延后/丢弃。
+每 agent 每日配额：pulse 唤醒 24 次、研究 6 条、深度研究 2 次、新增议程 30 条、watch 50 条。超限只投 P0 事件，其余延后/丢弃。除逐条 `subscription_skip` 记录外，日唤醒次数用尽时平台每日为该 Agent 发一次 `agent.wake_budget_exhausted` 观测信号并通知 Owner（不入队、不再耗预算），可用 `wake_skip_list` 查明细；到期未收尾的议程由逾期提醒任务按宽限/间隔/上限补发 `agent.agenda_due(overdue=true)` 直到 `agenda_done`。
 
 ### 6. 四个固定循环
 

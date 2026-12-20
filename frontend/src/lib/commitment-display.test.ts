@@ -6,6 +6,7 @@ import type {
   CommitmentView,
 } from "./commitment-api.ts";
 import {
+  commitmentCadenceText,
   commitmentRequirementsText,
   commitmentScheduleText,
   commitmentStatusVariant,
@@ -45,6 +46,7 @@ function view(patch: Partial<CommitmentView> = {}): CommitmentView {
       commitment_id: "cm_1",
       title: "盘前看情绪",
       cadence: "every_trading_day",
+      cadence_weekday: null,
       due_at: "2026-12-16T09:30:00+08:00",
       execution_window_seconds: 3600,
       required_tools: ["emotion_get"],
@@ -79,6 +81,32 @@ test("fulfilled 最醒目，失败/错过/记录异常是危险色，未证实�
   assert.equal(commitmentStatusVariant("due"), "secondary");
   assert.equal(commitmentStatusVariant("unproven"), "outline");
   assert.equal(commitmentStatusVariant("declared_done"), "outline");
+});
+
+test("承诺节奏文案含周度与周几，缺失/越界不冒充具体周几", () => {
+  assert.equal(
+    commitmentCadenceText({ cadence: "once", cadence_weekday: null }),
+    "一次",
+  );
+  assert.equal(
+    commitmentCadenceText({
+      cadence: "every_trading_day",
+      cadence_weekday: null,
+    }),
+    "每个交易日",
+  );
+  assert.equal(
+    commitmentCadenceText({ cadence: "weekly", cadence_weekday: 1 }),
+    "每周周一",
+  );
+  assert.equal(
+    commitmentCadenceText({ cadence: "weekly", cadence_weekday: 7 }),
+    "每周周日",
+  );
+  assert.equal(
+    commitmentCadenceText({ cadence: "weekly", cadence_weekday: null }),
+    "每周",
+  );
 });
 
 test("取消、替代、未排程都不能显示成还有下一次", () => {

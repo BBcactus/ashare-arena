@@ -1522,6 +1522,22 @@ class SqlEventStore:
         )
         return int((await self.session.execute(stmt)).scalar_one())
 
+    async def count_subscription_skips_since(
+        self, agent_id: UUID, since: datetime, *, reason: str
+    ) -> int:
+        # 按事件落库时间划自然日：同一条事件被跳过只记一行（PK agent_id+event_id）。
+        stmt = (
+            select(func.count())
+            .select_from(SubscriptionSkip)
+            .join(Event, Event.id == SubscriptionSkip.event_id)
+            .where(
+                SubscriptionSkip.agent_id == agent_id,
+                SubscriptionSkip.reason == reason,
+                Event.created_at >= since,
+            )
+        )
+        return int((await self.session.execute(stmt)).scalar_one())
+
     async def sum_tokens_since(self, agent_id: UUID, since: datetime) -> int:
         # 求和读 `token_billed`：收尾时已把「实测总量」或「未计量估算」定稿进这一列，
         # 所以未计量的轮次也计入预算（item 111：token_used 恒 0 时预算等于没开）。

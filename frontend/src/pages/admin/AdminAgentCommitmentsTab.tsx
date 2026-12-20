@@ -15,17 +15,13 @@ import {
 import { listAdminAgentCommitments } from "@/lib/admin-api";
 import type { CommitmentView } from "@/lib/commitment-api";
 import {
+  commitmentCadenceText,
   commitmentRequirementsText,
   commitmentStatusVariant,
   occurrenceClaimText,
   occurrenceEvidenceText,
 } from "@/lib/commitment-display";
 import { formatBeijingTime } from "@/lib/time";
-
-const CADENCE_LABEL: Record<string, string> = {
-  once: "一次",
-  every_trading_day: "每个交易日",
-};
 
 function CommitmentBlock({ view }: { view: CommitmentView }) {
   const latest = view.occurrences[view.occurrences.length - 1];
@@ -38,7 +34,7 @@ function CommitmentBlock({ view }: { view: CommitmentView }) {
               {view.commitment.title}
             </CardTitle>
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-              <span>{CADENCE_LABEL[view.commitment.cadence]}</span>
+              <span>{commitmentCadenceText(view.commitment)}</span>
               <span>·</span>
               <span>
                 {view.commitment.superseded_by

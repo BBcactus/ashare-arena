@@ -227,6 +227,7 @@ flowchart LR
 - **幂等三层**：①`agenda_item` 那条从 `pending` 改 `due` 与发事件同事务；②事件的 `dedupe_key` 是
   `事件类型 + agent + 当天该分钟`（`schedule_dedupe_key`），同日同时点重复声明只落一条事件；
   ③重启后只捞 `status=pending` 的议程，已 `due` 的不会再发。
+- **逾期提醒闭环**：到期议程被派发后仍为 `due` 且未 `agenda_done`，`main.py` 挂的周期作业 `agenda-overdue-remind`（`RemindOverdueAgenda`，默认每 60 秒扫一次）会再次发 `agent.agenda_due` 唤醒所属 Agent。提醒门槛：`due_at <= now - grace`（默认 1800 秒），距上次提醒至少 `interval`（默认 3600 秒），每条议程最多 `max_reminders` 次（默认 2 次；0 表示关闭），可按 `ARENA_AGENDA_OVERDUE_*` 配置；同一议程同一次序号 dedupe `agenda_due:{agenda_id}:overdue:{N}`，每个扫描周期上限 100 条（`FOR UPDATE SKIP LOCKED` + 乐观序号更新）。提醒载荷带 `overdue=true`、`reminder_count`、`original_due_at`、`grace_seconds`。议程被 `agenda_done` 收尾、静默/`;nowake`、取消/替代的承诺或工具被撤权时不再提醒（后两类直接收尾，工具撤权会为可循环承诺补排下一次）；`agenda_item.overdue_reminder_count` / `last_overdue_reminded_at` 持久化进度，重启不重发。`wake_budget` 耗尽时提醒事件仍按原规则落库并记跳过，不会绕过预算。
 - **降级**：若某事件类型后来从 catalog 移除，`AgendaDispatcher` 打 warning 并按普通议程发 `agent.agenda_due`，
   宁可多叫一次也不静默丢唤醒。
 - **边界**：`backend/app/system/**/scheduler.py` 里既有的采集调度（涨停池 15:05、龙虎榜 17:00–20:00 窗口轮询等）不受影响，
@@ -240,6 +241,7 @@ flowchart LR
 - 常规 P1/P2 依次检查静默、日唤醒次数、日 token、同类冷却、同类 queued 合并。合并时原事件保留，命中的后续事实可有 `subscription_skip.reason=coalesced`，不会为它单独建一行可认领的队列。P0 跳过发布侧预算与冷却；私聊 `human.directive` 仍可因已有 queued 而合并（仅未带队列标记的直投事件；服务端持久队列派发的指令带 `payload.queue_dispatched=true`，不参与已排队合并，也不吃 `coalesce_ms`，逐条/合并由队列自身模式决定）。未带队列标记的直投指令仍由 listener 按未处理消息合并上下文。
 - `budget.cooldown_seconds_by_type` 可按 Agent 覆盖来源给定的窗口秒数。规则发布的非 P0 `market.news_flash`（`subject_type=news`）使用批次路径。静默检查后先尝试加入同 Agent、同到期时间、从未认领的批次；已有批次则只增加成员，并返回 `batched_agents`。需要新开一批时才扣唤醒额度。正窗口按 Unix 时间整窗取下一边界，另加 `coalesce_ms`；窗口为 0 时按发布时刻加延迟。到期的 listener 读取所有成员，见 §1.2。
 - 发布回执和存储的区别见[事件订阅消费全流程](event-subscription-flow.md)。按类型或 payload 条件未命中、以及定向给他人的事件不会出现在该 Agent 的订阅明细中。回灌、静默、预算等有可见匹配依据的跳过可按 Agent 和事件查原因。队列重试与批次成员共享同一条唤醒的状态。
+- **唤醒预算耗尽可见**：某 Agent 因 `wake_budget` 被跳过且该原因对订阅历史可见时，`PublishEvent` 在写完 `subscription_skip` 后额外发一条 `agent.wake_budget_exhausted`（`origin=system`、P2、`subject_type=agent`、`wake_agents=False`）作为观测信号：不带订阅匹配、不入队、不调用 `count_wakes_since`/不耗预算、不写新的 `subscription_skip`，所以不会递归或污染预算；dedupe `agent.wake_budget_exhausted:{agent}:{上海日期}` 保证同一 Agent 每天只有一条，载荷含 `day/daily_wake_limit/wakes_used/wake_skip_count/summary`。该类型只走通知白名单写 Owner 站内信（kind `wake_budget`），不加入默认订阅；原有 `subscription_skip` 记录与 `wake_skip_list` 不变。
 
 ### 1.8 存储层语义契约（由 `backend/tests/test_event_store_conformance.py` 固化）
 
@@ -498,7 +500,8 @@ listener 从 claim 取得触发事实、会话号和当次权限，再调用身�
 - 触发本轮的事实直接取自 `event_payload`。资讯批次逐条显示来源、标题等信息，并提示全批调用一次 `wake_done`。混合批次（`event_receipts`）逐条列出成员 `event_id`、类型、时点与关键信息（涨停 / 止盈提醒 / 委托 / 资讯等复用统一渲染器），并提示一次 `wake_done(run_id=receipt_run_id, event_results=[...])`；渲染预算（`BATCH_CONTEXT_MAX_CHARS=12000`，单条摘要 600、原始字段 300）与冻结预算是两件事：**已入本批**但未展开的成员仍要本轮回执，prompt 只列 `event_id`，用 `event_list(event_ids=[...], limit=100)` 取完整 payload 再逐条确认；未回执的成员不写已读（`wake_done` 返回 `run_closed: false` 与 `pending_event_ids`，靠重投 / 续领前进）。
 - 静默期未读普通事件以 `quiet_backlog` 顶层字段进入 prompt 的「## 静默期未读事件补看（历史，非实时）」段（全量与续用都补）：给时间范围 / 总数 / 前 N 条明细 + `wake_skip_list` 取明细范围；没有待补时整段不出现，prompt 与改造前逐字节一致。
 - 其他近期事件只提示增量与 `event_list` 查询入口。进程内游标记录上轮见过的最大事件 ID，窗口最多 10 条。desk 和笔记由 Agent 按需读取，记忆文件在有索引时提供入口。
-- 承诺到点（`agent.agenda_due` 且 payload 带 `commitment_id`）在 full 与 resume 都追加「## 本轮任务：兑现承诺」动态段：标题、一次/每交易日、北京时间截止、议程 id、必须实际调用的只读工具与必须落库的产物；明确自称完成、`agenda_done`、`wake_done`、只写文件都不算完成。普通议程没有该字段，整段不出现。
+- 承诺到点（`agent.agenda_due` 且 payload 带 `commitment_id`）在 full 与 resume 都追加「## 本轮任务：兑现承诺」动态段：标题、一次/每交易日/每周周X（payload 的 `cadence_weekday` 1=周一…7=周日）、北京时间截止、议程 id、必须实际调用的只读工具与必须落库的产物；明确自称完成、`agenda_done`、`wake_done`、只写文件都不算完成。普通议程没有该字段，整段不出现。
+- 到期未收尾的议程提醒（`agent.agenda_due` 且 payload `overdue=true`）：普通议程追加「逾期议程提醒」段（提醒序号/原到期时间 + 调 `agenda_done` 收尾的引导）；承诺议程仍走上面的兑现承诺段，并显示这是第几次逾期提醒（`reminder_count`）。
 - 静态段由传输能力决定如何注入。全量长度检查由 `ARENA_PROMPT_MAX_CHARS` 配置（默认 100,000 字符）；实际快照可在运行账的 Prompt 审计中查看。[Prompt 管理](prompt-management.md)
 
 #### 4.1.1 场景记忆：从 #529 实测缺口到本链路（2026-12-17）

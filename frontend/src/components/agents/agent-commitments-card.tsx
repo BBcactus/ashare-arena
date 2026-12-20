@@ -22,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { CommitmentOccurrence, CommitmentView } from "@/lib/commitment-api";
 import {
+  commitmentCadenceText,
   commitmentRequirementsText,
   commitmentScheduleText,
   commitmentStatusVariant,
@@ -34,11 +35,6 @@ import {
   useRescheduleCommitment,
 } from "@/lib/commitment-queries";
 import { formatDate, formatTime } from "@/lib/format";
-
-const CADENCE_LABEL: Record<string, string> = {
-  once: "一次",
-  every_trading_day: "每个交易日",
-};
 
 function timeText(iso: string | null) {
   if (!iso) return "—";
@@ -104,7 +100,7 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
                 <span className="min-w-0 flex-1">
                   <span className="block truncate">{item.commitment.title}</span>
                   <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
-                    <span>{CADENCE_LABEL[item.commitment.cadence]}</span>
+                    <span>{commitmentCadenceText(item.commitment)}</span>
                     <span>
                       {commitmentScheduleText(item) === "已排程"
                         ? `下次 ${timeText(item.next_trigger_at)}`
@@ -144,7 +140,7 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
               <div className="space-y-3 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant="outline" className="text-[10px] font-normal">
-                    {CADENCE_LABEL[selected.commitment.cadence]}
+                    {commitmentCadenceText(selected.commitment)}
                   </Badge>
                   {selected.commitment.superseded_by ? (
                     <Badge variant="outline" className="text-[10px] font-normal">
@@ -318,6 +314,8 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
                       title: rescheduleTarget.commitment.title,
                       due_at: `${dueInput}:00+08:00`,
                       cadence: rescheduleTarget.commitment.cadence,
+                      cadence_weekday:
+                        rescheduleTarget.commitment.cadence_weekday ?? null,
                       required_tools: rescheduleTarget.commitment.required_tools,
                       required_artifacts:
                         rescheduleTarget.commitment.required_artifacts,

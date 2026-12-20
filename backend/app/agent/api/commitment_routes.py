@@ -52,6 +52,12 @@ class CommitmentBody(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     due_at: AwareDateTime
     cadence: Cadence = Cadence.ONCE
+    cadence_weekday: int | None = Field(
+        None,
+        ge=1,
+        le=7,
+        description="仅 cadence=weekly 必填：ISO 周几 1=周一…7=周日（北京时间）；其余节奏不得传",
+    )
     execution_window_seconds: int = Field(3600, ge=60, le=86400)
     required_tools: list[str] = Field(default_factory=list, max_length=20)
     required_artifacts: list[str] = Field(default_factory=list, max_length=20)
@@ -89,6 +95,7 @@ async def _create(
             title=body.title,
             due_at=body.due_at,
             cadence=body.cadence,
+            cadence_weekday=body.cadence_weekday,
             execution_window=timedelta(seconds=body.execution_window_seconds),
             required_tools=body.required_tools,
             required_artifacts=body.required_artifacts,
@@ -108,6 +115,7 @@ async def _create(
                 result="success",
                 detail={
                     "cadence": body.cadence.value,
+                    "cadence_weekday": body.cadence_weekday,
                     "due_at": body.due_at.isoformat(),
                     "scheduled": fact["scheduled"],
                 },
@@ -190,6 +198,7 @@ async def reschedule_commitment(
             title=body.title,
             due_at=body.due_at,
             cadence=body.cadence,
+            cadence_weekday=body.cadence_weekday,
             execution_window=timedelta(seconds=body.execution_window_seconds),
             required_tools=body.required_tools,
             required_artifacts=body.required_artifacts,
@@ -206,7 +215,11 @@ async def reschedule_commitment(
                 subject_type="agent_commitment",
                 subject_id=commitment_id,
                 result="success",
-                detail={"new_id": fact["commitment"]["commitment_id"]},
+                detail={
+                    "new_id": fact["commitment"]["commitment_id"],
+                    "cadence": body.cadence.value,
+                    "cadence_weekday": body.cadence_weekday,
+                },
                 trace_id=get_trace_id(),
             ),
         )

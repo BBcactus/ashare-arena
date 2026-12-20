@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from uuid import UUID
 
 from app.agent.application.workspace import AddAgenda
@@ -30,7 +30,7 @@ from app.agent.domain.commitment import (
     next_occurrence_at,
 )
 from app.agent.domain.commitment_tools import authorized_read_only_tools
-from app.agent.domain.models import AgendaKind, AgendaStatus
+from app.agent.domain.models import AgendaItem, AgendaKind, AgendaStatus
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.domain.catalog import (
     MAX_SELF_TRIGGERS_PER_DAY,
@@ -50,6 +50,11 @@ logger = logging.getLogger(__name__)
 # 常量放 catalog 是因为发布层（`shared/events/application/publish.py`）也要用——
 # shared 不能反向 import agent 域。
 
+#: 逾期议程再提醒的默认节流参数（可由 settings 覆盖后传入 execute）。
+DEFAULT_OVERDUE_GRACE_SECONDS = 1800.0
+DEFAULT_OVERDUE_INTERVAL_SECONDS = 3600.0
+DEFAULT_OVERDUE_MAX_REMINDERS = 2
+
 
 def _day_start(moment: datetime) -> datetime:
     local = moment.astimezone(CN_TZ)
@@ -65,6 +70,81 @@ def schedule_dedupe_key(event_type: str, agent_id: UUID, due_at: datetime) -> st
     """
     local = due_at.astimezone(CN_TZ)
     return f"{event_type}:{agent_id}:{local:%Y%m%dT%H%M}"
+
+
+def agenda_due_payload(
+    item: AgendaItem, commitment: Commitment | None
+) -> dict:
+    """议程到点 / 逾期提醒共用的事件 payload，字段与 listener 提示词口径一致。"""
+    payload: dict = {
+        "agenda_id": item.id,
+        "agent_id": item.agent_id,
+        "kind": item.kind.value,
+        "question": item.question,
+        "due_at": to_beijing_iso(item.due_at),
+        "created_by": item.created_by,
+        "from_owner": is_owner_origin(item.created_by),
+    }
+    if item.body:
+        # owner 写的正文整段交给 agent：listener 把 payload 直接铺进提示词
+        payload["body"] = item.body
+    if commitment is not None:
+        # 任务到时**明确携带**本次实例与要求，靠 id 精确下发，不依赖会话记忆 / 相似度。
+        payload |= {
+            "commitment_id": commitment.commitment_id,
+            "occurrence_at": to_beijing_iso(item.due_at),
+            "deadline": to_beijing_iso(item.due_at + commitment.execution_window),
+            "cadence": commitment.cadence.value,
+            "required_tools": list(commitment.required_tools),
+            "required_artifacts": list(commitment.required_artifacts),
+        }
+        if commitment.cadence_weekday is not None:
+            payload["cadence_weekday"] = commitment.cadence_weekday
+        if commitment.data_window is not None:
+            payload["data_window"] = {
+                "start": to_beijing_iso(commitment.data_window.start),
+                "end": to_beijing_iso(commitment.data_window.end),
+            }
+    return payload
+
+
+async def _tools_revoked_for(
+    agents: AgentRepositoryPort, commitment: Commitment
+) -> bool:
+    """承诺要求的只读工具现在是否已撤权/未登记。"""
+    if not commitment.required_tools:
+        return False
+    authorized = authorized_read_only_tools(
+        await agents.list_readonly_tool_names(commitment.scope.agent_id)
+    )
+    return any(name not in authorized for name in commitment.required_tools)
+
+
+async def _ensure_next_for(
+    agents: AgentRepositoryPort,
+    commitment: Commitment,
+    current_due: datetime,
+    now: datetime,
+) -> None:
+    """为每交易日 / 周度承诺补下一次；一次性承诺不补。"""
+    if commitment.cadence not in (Cadence.EVERY_TRADING_DAY, Cadence.WEEKLY):
+        return
+    if commitment.canceled_at is not None or commitment.superseded_by:
+        return
+    next_at = next_occurrence_at(
+        commitment, after=max(to_cn(now), to_cn(current_due))
+    )
+    if next_at is None:
+        return
+    await agents.ensure_commitment_agenda(
+        agent_id=commitment.scope.agent_id,
+        commitment_id=commitment.commitment_id,
+        kind=AgendaKind.PLAN,
+        question=commitment.title or commitment.commitment_id,
+        due_at=next_at,
+        priority=2,
+        created_by=f"commitment:{commitment.commitment_id}",
+    )
 
 
 @dataclass(slots=True)
@@ -232,35 +312,7 @@ class AgendaDispatcher:
                     await self._ensure_next(commitment, item.due_at, now)
                     changed += 1
                     continue
-            payload = {
-                "agenda_id": item.id,
-                "agent_id": item.agent_id,
-                "kind": item.kind.value,
-                "question": item.question,
-                "due_at": to_beijing_iso(item.due_at),
-                "created_by": item.created_by,
-                "from_owner": is_owner_origin(item.created_by),
-            }
-            if item.body:
-                # owner 写的正文整段交给 agent：listener 把 payload 直接铺进提示词
-                payload["body"] = item.body
-            if commitment is not None:
-                # 任务到时**明确携带**本次实例与要求，靠 id 精确下发，不依赖会话记忆 / 相似度。
-                payload |= {
-                    "commitment_id": commitment.commitment_id,
-                    "occurrence_at": to_beijing_iso(item.due_at),
-                    "deadline": to_beijing_iso(
-                        item.due_at + commitment.execution_window
-                    ),
-                    "cadence": commitment.cadence.value,
-                    "required_tools": list(commitment.required_tools),
-                    "required_artifacts": list(commitment.required_artifacts),
-                }
-                if commitment.data_window is not None:
-                    payload["data_window"] = {
-                        "start": to_beijing_iso(commitment.data_window.start),
-                        "end": to_beijing_iso(commitment.data_window.end),
-                    }
+            payload = agenda_due_payload(item, commitment)
             event_type = scheduled_event_type(item.created_by)
             if event_type is not None and event_type not in SCHEDULE_TYPES:
                 # 声明时校验过，这里不认只可能是 catalog 后来改了：降级成普通议程，
@@ -309,44 +361,130 @@ class AgendaDispatcher:
         return dispatched
 
     async def _tools_revoked(self, commitment: Commitment) -> bool:
-        """承诺要求的只读工具现在是否已撤权/未登记。
-
-        创建时校验过，但 owner 可以在两次到点之间撤权；照着旧授权派发等于让 agent
-        去调一个已经不被允许的工具，所以到点前再核一次授权事实。
-        """
-        if not commitment.required_tools:
-            return False
-        authorized = authorized_read_only_tools(
-            await self.agents.list_readonly_tool_names(commitment.scope.agent_id)
-        )
-        return any(name not in authorized for name in commitment.required_tools)
+        """承诺要求的只读工具现在是否已撤权/未登记。"""
+        return await _tools_revoked_for(self.agents, commitment)
 
     async def _ensure_next(
         self, commitment: Commitment, current_due: datetime, now: datetime
     ) -> None:
-        """为每交易日承诺补下一次；一次性承诺不补。
+        """为每交易日 / 周度承诺补下一次；一次性承诺不补。
 
         `after=max(now, current_due)`：迟到 / 停机后只补**下一次未来**，不重放历史，
         也不无限补行；唯一索引兜底并发重复。
         """
-        if commitment.cadence != Cadence.EVERY_TRADING_DAY:
-            return
-        if commitment.canceled_at is not None or commitment.superseded_by:
-            return
-        next_at = next_occurrence_at(
-            commitment, after=max(to_cn(now), to_cn(current_due))
+        await _ensure_next_for(self.agents, commitment, current_due, now)
+
+
+@dataclass(slots=True)
+class RemindOverdueAgenda:
+    """逾期议程再提醒：已投出（`due`）但长时间没有 `agenda_done` 的议程按节流再唤醒。
+
+    - 首次提醒要等宽限期 `grace_seconds` 过（给 agent 留出处理本次唤醒的时间）；
+    - 两次提醒至少间隔 `interval_seconds`，最多提醒 `max_reminders` 次；
+    - 每次提醒用独立 `dedupe_key`（`agenda_due:{id}:overdue:{seq}`），事件中枢幂等；
+    - 复用 `agent.agenda_due` 事件与现有订阅 / 唤醒预算 / 静默策略，不新造旁路；
+    - 关闭 (`agenda_done` / 取消 / 撤权) 后不再提醒；撤权收尾仍按承诺节律补下一次。
+    """
+
+    agents: AgentRepositoryPort
+    events: EventStorePort
+
+    async def execute(
+        self,
+        *,
+        now: datetime | None = None,
+        grace_seconds: float = DEFAULT_OVERDUE_GRACE_SECONDS,
+        interval_seconds: float = DEFAULT_OVERDUE_INTERVAL_SECONDS,
+        max_reminders: int = DEFAULT_OVERDUE_MAX_REMINDERS,
+        limit: int = 100,
+    ) -> int:
+        from app.shared.events.application.publish import PublishEvent
+
+        if grace_seconds < 0 or interval_seconds < 0 or max_reminders < 0 or limit < 0:
+            raise InvalidArgument(
+                "逾期提醒参数不能为负",
+                detail={
+                    "grace_seconds": grace_seconds,
+                    "interval_seconds": interval_seconds,
+                    "max_reminders": max_reminders,
+                    "limit": limit,
+                },
+            )
+        if max_reminders == 0 or limit == 0:
+            return 0
+        now = now or now_utc()
+        items = await self.agents.overdue_agenda(
+            due_before=now - timedelta(seconds=grace_seconds),
+            last_reminded_before=now - timedelta(seconds=interval_seconds),
+            max_reminders=max_reminders,
+            limit=limit,
         )
-        if next_at is None:
-            return
-        await self.agents.ensure_commitment_agenda(
-            agent_id=commitment.scope.agent_id,
-            commitment_id=commitment.commitment_id,
-            kind=AgendaKind.PLAN,
-            question=commitment.title or commitment.commitment_id,
-            due_at=next_at,
-            priority=2,
-            created_by=f"commitment:{commitment.commitment_id}",
-        )
+        publisher = PublishEvent(self.events)
+        reminded = 0
+        changed = 0
+        for item in items:
+            if is_wake_muted(item.created_by):
+                await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                changed += 1
+                continue
+            commitment: Commitment | None = None
+            if item.commitment_id:
+                commitment = await self.agents.get_commitment(item.commitment_id)
+                if commitment is None:
+                    logger.warning(
+                        "逾期议程 %s 的承诺 %s 不存在", item.id, item.commitment_id
+                    )
+                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    changed += 1
+                    continue
+                if commitment.canceled_at is not None or commitment.superseded_by:
+                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    changed += 1
+                    continue
+                if await _tools_revoked_for(self.agents, commitment):
+                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await _ensure_next_for(
+                        self.agents, commitment, item.due_at, now
+                    )
+                    changed += 1
+                    continue
+            seq = item.overdue_reminder_count + 1
+            payload = agenda_due_payload(item, commitment) | {
+                "overdue": True,
+                "reminder_count": seq,
+                "original_due_at": to_beijing_iso(item.due_at),
+                "grace_seconds": grace_seconds,
+            }
+            event = NewEvent(
+                type="agent.agenda_due",
+                subject_type="agenda",
+                subject_id=str(item.id),
+                payload=payload,
+                dedupe_key=f"agenda_due:{item.id}:overdue:{seq}",
+                origin="scheduler",
+                severity=1,
+                as_of=now,
+            )
+            receipt = await publisher.execute(event, now=now, commit=False)
+            if not receipt.created:
+                continue
+            changed += 1  # 事件已 append：即使计数乐观更新失败也必须提交，避免事件回滚
+            recorded = await self.agents.record_overdue_reminder(
+                item.id,
+                expected_count=item.overdue_reminder_count,
+                reminded_at=now,
+            )
+            if not recorded:
+                logger.info(
+                    "议程 %s 逾期提醒计数已被并发推进（expected=%s）",
+                    item.id,
+                    item.overdue_reminder_count,
+                )
+                continue
+            reminded += 1
+        if changed:
+            await self.agents.commit()
+        return reminded
 
 
 @dataclass(slots=True)
@@ -368,5 +506,6 @@ __all__ = [
     "AgendaDispatcher",
     "CreateSelfTrigger",
     "ExpirePlans",
+    "RemindOverdueAgenda",
     "ScheduleWake",
 ]

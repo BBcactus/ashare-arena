@@ -48,6 +48,8 @@ class NotificationKind(StrEnum):
     LISTENER = "listener"
     #: 平台运营告警（P5.6）：日终新鲜度 fail 汇总，收件人是 owner/管理员而非某个 agent
     SYSTEM_ALERT = "system_alert"
+    #: 唤醒预算耗尽（item 583）：agent 当日唤醒次数用尽，后续事件未入队
+    WAKE_BUDGET = "wake_budget"
     TEST = "test"
 
 
@@ -68,6 +70,7 @@ NOTIFICATION_KIND_LABELS: dict[NotificationKind, str] = {
     NotificationKind.ANOMALY: "异常",
     NotificationKind.LISTENER: "执行端",
     NotificationKind.SYSTEM_ALERT: "数据告警",
+    NotificationKind.WAKE_BUDGET: "唤醒预算",
     NotificationKind.TEST: "测试消息",
 }
 

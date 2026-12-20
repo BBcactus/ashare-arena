@@ -309,6 +309,12 @@ class ListAgenda:
                 "priority": i.priority,
                 "status": i.status.value,
                 "result_note_id": i.result_note_id,
+                "overdue_reminder_count": i.overdue_reminder_count,
+                "last_overdue_reminded_at": (
+                    to_beijing_iso(i.last_overdue_reminded_at)
+                    if i.last_overdue_reminded_at is not None
+                    else None
+                ),
             }
             for i in items
         ]
@@ -326,9 +332,10 @@ class CloseAgenda:
     - **结论**：`result_note_id` 必须是**同一个 agent** 写过的 note——收尾要挂可复查的判断，
       挂别人的 note 等于伪造记忆。
 
-    派发口径（有意为之）：`agent.agenda_due` 的 dedupe_key 是 `agenda_due:{agenda_id}`
-    （`app/agent/application/wake.py`），所以同一条议程一辈子只会派发一次唤醒。
-    收尾后不该再被同一条议程叫醒；没做的也只叫一次，剩下的靠 agent 自己记在 desk/agenda 里。
+    派发口径：首轮 `agent.agenda_due` 的 dedupe_key 是 `agenda_due:{agenda_id}`，每条议程只
+    首派一次；到点未收尾时由 `RemindOverdueAgenda` 按宽限/间隔/上限补发逾期提醒（同样
+    `agent.agenda_due`，payload 带 `overdue=true`，dedupe 按提醒序号）。收尾后 status 不再是
+    `due`，扫描不再命中，也就不会再被同一条议程叫醒。
     """
 
     repo: AgentRepositoryPort

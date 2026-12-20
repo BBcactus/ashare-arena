@@ -2370,6 +2370,20 @@ def _commitment_deadline_text(raw: Any) -> str:
     return value.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
 
 
+#: ISO 周几（1=周一…7=周日）→ 中文，与 `Commitment.cadence_weekday` 同口径。
+_WEEKDAY_LABELS = ("", "周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _commitment_cadence_text(cadence: str, weekday: Any) -> str:
+    if cadence == "every_trading_day":
+        return "每个交易日一次"
+    if cadence == "weekly":
+        if isinstance(weekday, int) and not isinstance(weekday, bool) and 1 <= weekday <= 7:
+            return f"每周{_WEEKDAY_LABELS[weekday]}一次（休市日顺延到下一交易日）"
+        return "每周一次"
+    return "一次性承诺"
+
+
 def _commitment_task(ctx: WakeContext) -> str:
     """承诺到点的执行指令：本次做什么、必须调什么工具、截止到几点。
 
@@ -2396,12 +2410,20 @@ def _commitment_task(ctx: WakeContext) -> str:
     ]
     deadline = _commitment_deadline_text(payload.get("deadline"))
     cadence = str(payload.get("cadence") or "once")
-    cadence_text = "每个交易日一次" if cadence == "every_trading_day" else "一次性承诺"
+    cadence_text = _commitment_cadence_text(cadence, payload.get("cadence_weekday"))
     lines = [
         f"{COMMITMENT_TASK_TITLE}\n",
         f"**{title}**",
         f"- 承诺 `{commitment_id}`（{cadence_text}），本次截止 **{deadline}**（北京时间）。",
     ]
+    if payload.get("overdue") is True:
+        original = _commitment_deadline_text(payload.get("original_due_at"))
+        seq = payload.get("reminder_count")
+        seq_text = f"第 {seq} 次" if isinstance(seq, int) and not isinstance(seq, bool) else ""
+        lines.append(
+            f"- **逾期再提醒**：原定 {original} 到期仍未收尾{('（' + seq_text + '提醒）') if seq_text else ''}；"
+            "不要再等下一次提醒，处理完（或如实说明错过/失败）后立刻 `agenda_done` 收尾。"
+        )
     agenda_id = payload.get("agenda_id")
     if isinstance(agenda_id, int) and not isinstance(agenda_id, bool):
         lines.append(f"- 本次议程 id：`{agenda_id}`（执行完用它 `agenda_done` 收尾）。")
@@ -2426,6 +2448,35 @@ def _commitment_task(ctx: WakeContext) -> str:
         lines.append(
             "- 工具失败就如实记录失败原因；过期后才看到的补看轮不要重放动作，直接说明错过。"
             "本轮成功执行后，再用 `note_add` / `output_write` 留结论并 `agenda_done` 收尾。"
+        )
+    return "\n".join(lines)
+
+
+OVERDUE_AGENDA_TITLE = "## 本轮任务：逾期议程提醒"
+
+
+def _overdue_agenda_task(ctx: WakeContext) -> str:
+    """普通议程逾期再提醒（无 commitment_id）的当轮指令；非逾期返回空串。"""
+    if ctx.event_type != "agent.agenda_due":
+        return ""
+    payload = ctx.event_payload if isinstance(ctx.event_payload, dict) else {}
+    if payload.get("overdue") is not True or payload.get("commitment_id"):
+        return ""
+    question = str(payload.get("question") or "（未命名议程）")
+    original = _commitment_deadline_text(payload.get("original_due_at"))
+    seq = payload.get("reminder_count")
+    seq_text = f"第 {seq} 次" if isinstance(seq, int) and not isinstance(seq, bool) else ""
+    agenda_id = payload.get("agenda_id")
+    lines = [f"{OVERDUE_AGENDA_TITLE}\n", f"**{question}**"]
+    lines.append(
+        f"- 这条议程原定 {original} 到期，目前仍未收尾"
+        + (f"，这是{seq_text}逾期再提醒" if seq_text else "，这是逾期再提醒")
+        + "；提醒有上限，不要等下一次。"
+    )
+    if isinstance(agenda_id, int) and not isinstance(agenda_id, bool):
+        lines.append(
+            f"- 处理完先 `note_add` 记结论，再 `agenda_done(agenda_id={agenda_id}, "
+            "result_note_id=<note id>)` 收尾；决定不做就说明原因并关闭，别让它继续挂着。"
         )
     return "\n".join(lines)
 
@@ -3487,6 +3538,16 @@ def build_resume_sections(
                 text=commitment_text,
             )
         )
+    overdue_text = _overdue_agenda_task(ctx)
+    if overdue_text:
+        sections.append(
+            PromptSection(
+                key="overdue_agenda",
+                title=OVERDUE_AGENDA_TITLE,
+                source="wake.claim",
+                text=overdue_text,
+            )
+        )
     # 记忆整理（owner 2026-12-05）：续用轮必须补——这段不在上一轮会话里，
     # 而它恰好只在这一类唤醒出现。放在 delta 之后、资讯摘要之前，先给任务再给背景。
     housekeeping_text = _memory_housekeeping(ctx)
@@ -3786,6 +3847,16 @@ def build_prompt_sections(
                 COMMITMENT_TASK_TITLE,
                 "wake.claim",
                 commitment_text,
+            )
+        )
+    overdue_text = _overdue_agenda_task(ctx)
+    if overdue_text:
+        sections.append(
+            PromptSection(
+                "overdue_agenda",
+                OVERDUE_AGENDA_TITLE,
+                "wake.claim",
+                overdue_text,
             )
         )
     # 记忆整理（owner 2026-12-05）：只在这一轮是 `schedule.housekeeping` 时出现。

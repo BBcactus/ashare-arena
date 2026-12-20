@@ -9,7 +9,7 @@ import type { AgentId } from "@/lib/identity-ids";
 import { apiGet, apiPost } from "@/lib/api";
 import type { ToolResult } from "@/lib/types";
 
-export type CommitmentCadence = "once" | "every_trading_day";
+export type CommitmentCadence = "once" | "every_trading_day" | "weekly";
 
 export interface CommitmentMessage {
   id: number;
@@ -44,6 +44,8 @@ export interface CommitmentItem {
   commitment_id: string;
   title: string;
   cadence: CommitmentCadence;
+  /** 仅 cadence=weekly 有效：ISO 周几 1=周一…7=周日（北京时间）。 */
+  cadence_weekday?: number | null;
   due_at: string;
   execution_window_seconds: number;
   required_tools: string[];
@@ -96,6 +98,7 @@ export interface RescheduleInput {
   title: string;
   due_at: string;
   cadence: CommitmentCadence;
+  cadence_weekday?: number | null;
   required_tools: string[];
   required_artifacts: string[];
   execution_window_seconds: number;

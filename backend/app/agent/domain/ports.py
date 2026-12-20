@@ -90,6 +90,7 @@ class AgentRepositoryPort(Protocol):
         room_id: int | None,
         title: str,
         cadence: str,
+        cadence_weekday: int | None = None,
         due_at: datetime,
         execution_window_seconds: int,
         required_tools: Sequence[str] = (),
@@ -203,6 +204,23 @@ class AgentRepositoryPort(Protocol):
     ) -> None: ...
 
     async def due_agenda(self, now: datetime) -> list[AgendaItem]: ...
+
+    async def overdue_agenda(
+        self,
+        *,
+        due_before: datetime,
+        last_reminded_before: datetime,
+        max_reminders: int,
+        limit: int = 100,
+    ) -> list[AgendaItem]: ...
+
+    async def record_overdue_reminder(
+        self,
+        agenda_id: int,
+        *,
+        expected_count: int,
+        reminded_at: datetime,
+    ) -> bool: ...
 
     async def delete_agenda(self, agenda_id: int) -> None: ...
 

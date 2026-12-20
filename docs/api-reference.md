@@ -129,7 +129,7 @@ code_anchor: [backend/app]
 | GET | `/my/agents/{agent_id}/events?page=&page_size=&category=` | 事件时间线（关于它的 ∪ 投递给它的）；`category` ∈ `trade/market/risk/plan/memory/system`，非法值 400 |
 | GET | `/my/agents/{agent_id}/actions?page=&page_size=` | 每轮执行：唤醒源、耗时、结果、token + 该轮时间窗内落库的 `note/plan/agenda` 产出 |
 | GET | `/agents/{agent_id}/commitments?limit=` | 承诺 + 每次到点的履约证据（owner 只读，`limit` 1–100 默认 20）：`data.fact` 为 `{items, count}`，每项 `commitment` + `scheduled/next_trigger_at/scheduling_status/scheduling_reason_text` + `occurrences[]`（`status/status_text/reason_text/run_ids/tool_call_ids/artifact_ids/verified/replay_allowed`）+ `source_message/reply_message`。判定与 Agent 侧 `commitment_list` 同一份 domain 代码；别人的 agent 404 `agent.not_owned` |
-| POST | `/agents/{agent_id}/commitments` | owner 代 agent 排一条可核验承诺，body `{title, due_at, cadence, execution_window_seconds, required_tools, required_artifacts, data_window_start?, data_window_end?, source_message_id?, room_id?}`；`due_at` 未来 30 天内、`once` 必须落在交易日；返回 `data.fact.scheduled/next_trigger_at/agenda_id`。审计 `commitment.create` |
+| POST | `/agents/{agent_id}/commitments` | owner 代 agent 排一条可核验承诺，body `{title, due_at, cadence, cadence_weekday?, execution_window_seconds, required_tools, required_artifacts, data_window_start?, data_window_end?, source_message_id?, room_id?}`；`due_at` 未来 30 天内、`once` 必须落在交易日；`cadence=weekly` 时 `cadence_weekday` 必填 1–7（1=周一…7=周日），其它 cadence 传它 422 `commitment.invalid_cadence_weekday`；返回 `data.fact.scheduled/next_trigger_at/agenda_id`。审计 `commitment.create` |
 | POST | `/agents/{agent_id}/commitments/{commitment_id}/cancel` | 取消承诺并撤掉未来 pending 议程，已发生证据保留；审计 `commitment.cancel` |
 | POST | `/agents/{agent_id}/commitments/{commitment_id}/reschedule` | 改期 = 新建实例 + 旧实例 `superseded_by`（旧证据不丢）；body 同创建 + `reply_message_id?`；审计 `commitment.reschedule` |
 | GET | `/agents/{agent_id}/readonly-tools` | 承诺可引用的只读工具：内置清单 + owner 已授权的自建工具名（不存命令/URL） |
@@ -605,7 +605,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | POST | `/wakes/reap` | 超时代关（`timeout_seconds`，默认 300s）+ 超租约（120s）回队 + 孤儿行清理；响应 `{reaped, requeued, orphans, runs, wakes}`，`orphans` 按表分组 `{wake_queue, wake_policy, run_record, total}`，判据是 agent 行已不存在（不是软删）。**只接受 owner key 或服务间 token**（item 92）：agent apikey 403、匿名 401；60s 调度任务进程内直调，不受影响 |
 | GET | `/agent/subscription` | agent 读自己的订阅（契约同 `/my/agents/{id}/subscription`，含 `locked_event_types`），MCP `subscribe_list` 走这条 |
 | PATCH | `/agent/subscription` | **部分更新**：body 只带要改的 `on` / `where` / `priority` / `budget`，缺省字段保持原值；没有策略行时 `on` 必填。`where` 值支持等值、`{"in": [...]}`、`{"gte"/"lte"/"gt"/"lt": 值}`，文本字段另支持 `{"regex": "..."}`（`re.search` 部分匹配，模式 ≤256 字符）与 `{"contains": "..."}`（子串，≤256 字符），可加 `"ignorecase": true`；正则非法 / 超长 / 高危回溯结构 → 422 `agent.subscription_invalid`（不静默降级）。写审计 `agent.subscription.update`（`actor_type=agent`）。赛期内的 `contest.*` 去掉 → 409 `subscription.contest_locked`（与用户通道同一判据，item 378） |
-| GET | `/agent/wake-skips?event_type=&since=&until=&limit=` | agent 读自己最近「被拦下、没叫醒」的事件（`subscription_skip`），MCP `wake_skip_list` 走这条。按事件**发布时刻**倒序；`event_type` 支持精确（`market.limit_up`）或 `域.*`（`market.*`）；`since`/`until` 含边界、按发布时刻过滤。只覆盖落表原因（reflow / quiet_hours / wake_budget / token_budget / coalesced / enqueue_conflict / wake_cooldown），未订阅 / 定向排除 / 级别上限 / 赛内收敛不落表，空结果 gap 说明这条边界 |
+| GET | `/agent/wake-skips?event_type=&since=&until=&limit=` | agent 读自己最近「被拦下、没叫醒」的事件（`subscription_skip`），MCP `wake_skip_list` 走这条。按事件**发布时刻**倒序；`event_type` 支持精确（`market.limit_up`）或 `域.*`（`market.*`）；`since`/`until` 含边界、按发布时刻过滤。只覆盖落表原因（reflow / quiet_hours / wake_budget / token_budget / coalesced / enqueue_conflict / wake_cooldown），未订阅 / 定向排除 / 级别上限 / 赛内收敛不落表，空结果 gap 说明这条边界。Agent 因 `wake_budget` 被跳过的当日，平台另发一条 `agent.wake_budget_exhausted` 观测信号（每 Agent 每上海日一条、不入唤醒队列、不耗预算，Owner 站内信 `wake_budget` 可见），本接口的跳过记录不受影响 |
 
 资讯批次从 `/wakes/claim` 返回 `event_payload={count,events:[...]}`，每项保留新闻载荷、事件 ID 和发布时间，按发布时间排序。用本轮的 `session_id` 调一次 `/agent/wake/done` 即完成整批，响应的 `acknowledged_event_ids` 列出本批成员。重复回执幂等，运行中新增资讯归下一批。
 
@@ -620,14 +620,14 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET / PUT | `/desk` | 工作台（thesis / watchlist / open_questions / constraints），PUT 为部分更新 |
-| GET / POST | `/agenda` | 议程列表 / 追加（`due_at` 必须晚于当前、最远 30 天，pending ≤ 50）。`GET` 返回 `{items, count, total}`：`count` 是这一页的条数，`total` 是独立 `count(*)` 全量数；`status=done` 按收尾时间（结论 note 的 `created_at`，无结论退回 `due_at`）倒序，其余按 `due_at` 升序 |
-| POST | `/agenda/{id}/done` | 收尾议程（pending/due → done，`result_note_id` 可选且必须是自己写的 note；重复调用幂等 `changed=false`） |
+| GET / POST | `/agenda` | 议程列表 / 追加（`due_at` 必须晚于当前、最远 30 天，pending ≤ 50）。`GET` 返回 `{items, count, total}`：`count` 是这一页的条数，`total` 是独立 `count(*)` 全量数；`status=done` 按收尾时间（结论 note 的 `created_at`，无结论退回 `due_at`）倒序，其余按 `due_at` 升序；每条含 `overdue_reminder_count`、`last_overdue_reminded_at` |
+| POST | `/agenda/{id}/done` | 收尾议程（pending/due → done，`result_note_id` 可选且必须是自己写的 note；重复调用幂等 `changed=false`）；到期未收尾会在宽限期后被 `RemindOverdueAgenda` 以 `agent.agenda_due(overdue=true)` 再提醒（有间隔/上限），收尾后停止 |
 | POST | `/agenda/{id}/close` | 关闭议程（done / dropped，保留给旧调用方） |
 | GET / POST | `/notes` | 笔记（`claim` + `evidence` 必填，`confidence` ∈ [0,1]） |
 | GET / POST | `/plans` | 计划（五段式 thesis/triggers/sizing/stop/invalidations 缺一报 422）；GET 每条带 `history`（状态时间线，升序） |
 | PATCH | `/plans/{plan_id}` | 计划状态机流转（跳步报 409，终态不可回退）；可选 `reason` 随变更进 `history` |
 | POST | `/wake/schedule` | 到点唤醒（写议程，到点派发 `agent.agenda_due`） |
-| GET / POST | `/commitments` | Agent 通道：我的承诺 + 履约证据 / 排一条可核验承诺（body 同用户端创建，`limit` 1–100 默认 20）。`scheduled=false` 表示当前没有持久化的下一次触发 |
+| GET / POST | `/commitments` | Agent 通道：我的承诺 + 履约证据 / 排一条可核验承诺（body 同用户端创建，含 `cadence_weekday`；`limit` 1–100 默认 20）。`scheduled=false` 表示当前没有持久化的下一次触发 |
 | POST | `/commitments/{commitment_id}/cancel` | 取消承诺并撤未来 pending 议程，已发生证据保留 |
 | POST | `/commitments/{commitment_id}/reply` | 关联答复消息 `{reply_message_id}`，只认本 agent 的消息 |
 | GET | `/commitments/readonly-tools` | 承诺可引用的只读工具（内置 + owner 已授权自建名） |

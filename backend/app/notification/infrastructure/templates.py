@@ -33,6 +33,8 @@ NOTIFY_EVENT_TYPES: dict[str, str] = {
     "contest.finished": NotificationKind.CONTEST,
     # 执行端失联（item 204）：一轮失联一条（事件 dedupe_key 已按 episode 去重）
     "system.listener_lost": NotificationKind.LISTENER,
+    # 唤醒预算耗尽（item 583）：每 agent 每日一条摘要，事件侧按日去重
+    "agent.wake_budget_exhausted": NotificationKind.WAKE_BUDGET,
 }
 
 # 风控事件的规则名（payload.rule 优先，异常暂停自带的规则名更具体）
@@ -263,6 +265,23 @@ def _system_alert(payload: dict[str, Any]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def _wake_budget(payload: dict[str, Any]) -> tuple[str, str]:
+    """唤醒预算耗尽摘要（item 583）：让 owner 知道 agent 今天被限流了，事件没丢。"""
+    day = _text(payload.get("day"))
+    limit = _text(payload.get("daily_wake_limit"))
+    used = _text(payload.get("wakes_used"))
+    skip_count = _text(payload.get("wake_skip_count"))
+    title = f"[唤醒预算] {_agent_name(payload)} 今日唤醒次数已用尽"
+    lines = [
+        f"日期：{day}",
+        f"今日已唤醒：{used} / 上限 {limit}",
+        f"今日因 wake_budget 跳过：{skip_count} 条（摘要：{_text(payload.get('summary'))}）",
+        "说明：事件已落库，agent 下次被唤醒时可读；在「我的 · 唤醒跳过」可用 wake_skip_list 查看逐条原因",
+        "去重：同一 agent 每个交易日只通知一次；此信号不消耗唤醒预算",
+    ]
+    return title, "\n".join(lines)
+
+
 def _test(payload: dict[str, Any]) -> tuple[str, str]:
     """管理端手动的链路自检。
 
@@ -289,6 +308,7 @@ _RENDERERS: dict[str, Callable[[dict[str, Any]], tuple[str, str]]] = {
     NotificationKind.ANOMALY.value: _anomaly,
     NotificationKind.LISTENER.value: _listener,
     NotificationKind.SYSTEM_ALERT.value: _system_alert,
+    NotificationKind.WAKE_BUDGET.value: _wake_budget,
     NotificationKind.TEST.value: _test,
 }
 

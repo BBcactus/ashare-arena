@@ -170,6 +170,8 @@ def _agenda(row: AgendaRow) -> AgendaItem:
         commitment_id=row.commitment_id,
         trigger_event_id=row.trigger_event_id,
         dispatched_at=row.dispatched_at,
+        overdue_reminder_count=int(row.overdue_reminder_count or 0),
+        last_overdue_reminded_at=row.last_overdue_reminded_at,
     )
 
 
@@ -189,6 +191,7 @@ def _commitment(row: CommitmentRow) -> Commitment:
         due_at=row.due_at,
         execution_window=timedelta(seconds=int(row.execution_window_seconds)),
         cadence=Cadence(row.cadence),
+        cadence_weekday=row.cadence_weekday,
         required_tools=tuple(row.required_tools or ()),
         required_artifacts=tuple(row.required_artifacts or ()),
         data_window=data_window,
@@ -396,6 +399,7 @@ class SqlAgentRepository:
         source_message_id: int | None = None,
         reply_message_id: int | None = None,
         created_by: str = "agent",
+        cadence_weekday: int | None = None,
     ) -> Commitment:
         row = CommitmentRow(
             id=commitment_id,
@@ -404,6 +408,7 @@ class SqlAgentRepository:
             room_id=room_id,
             title=title,
             cadence=str(cadence),
+            cadence_weekday=cadence_weekday,
             due_at=due_at,
             execution_window_seconds=execution_window_seconds,
             required_tools=list(required_tools),
@@ -695,6 +700,57 @@ class SqlAgentRepository:
         )
         rows = (await self.session.execute(stmt)).scalars()
         return [_agenda(r) for r in rows]
+
+    async def overdue_agenda(
+        self,
+        *,
+        due_before: datetime,
+        last_reminded_before: datetime,
+        max_reminders: int,
+        limit: int = 100,
+    ) -> list[AgendaItem]:
+        """已投出、到点超过宽限、未超提醒上限且不在间隔内的 `due` 议程。"""
+        stmt = (
+            select(AgendaRow)
+            .where(
+                AgendaRow.status == AgendaStatus.DUE.value,
+                AgendaRow.due_at <= due_before,
+                AgendaRow.overdue_reminder_count < max_reminders,
+                or_(
+                    AgendaRow.last_overdue_reminded_at.is_(None),
+                    AgendaRow.last_overdue_reminded_at <= last_reminded_before,
+                ),
+            )
+            .order_by(AgendaRow.due_at, AgendaRow.id)
+            .limit(limit)
+            # 锁行到本次事务提交：并发扫描 / 同时 agenda_done 都串行化，不会对同一行重复提醒。
+            .with_for_update(skip_locked=True)
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_agenda(r) for r in rows]
+
+    async def record_overdue_reminder(
+        self,
+        agenda_id: int,
+        *,
+        expected_count: int,
+        reminded_at: datetime,
+    ) -> bool:
+        """乐观推进提醒计数：并发重复扫描只有一次能写成功，避免同一序号重复提醒。"""
+        stmt = (
+            update(AgendaRow)
+            .where(
+                AgendaRow.id == agenda_id,
+                AgendaRow.status == AgendaStatus.DUE.value,
+                AgendaRow.overdue_reminder_count == expected_count,
+            )
+            .values(
+                overdue_reminder_count=expected_count + 1,
+                last_overdue_reminded_at=reminded_at,
+            )
+            .returning(AgendaRow.id)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
 
     async def delete_agenda(self, agenda_id: int) -> None:
         """硬删一条议程：只给 owner 撤自己留的事项用（审计表留痕）。

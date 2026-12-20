@@ -115,7 +115,7 @@ code_anchor: []
 | **初始配额** | 新建角色时 mandate 的默认值（配置中心 `risk.default.max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`，scope `global`）；**只是默认值不是平台限额**——平台不做实时限额风控，风控口径由每个**资金账户**的 `rules` 决定（`risk-control.md` §四） |
 | **唤醒（wake）** | 平台经 Agent Bridge 激活某 agent 处理一件事；工具 `wake.schedule(at,reason)` / `wake.done(summary,next_at)` |
 | **唤醒槽（wake slot）** | 一次 claim 占用的执行名额：`/agent/{id}/wake/claim?limit=1` 每次只发一个槽，同一 agent 的槽串行执行（租约保证），槽内一次会话跑完才算结束。**槽数才是成本单位**——把多件事装进同一个槽（批量投递）比多发几个槽便宜一个数量级 |
-| **承诺（commitment）** | 用户或 agent 明确答应在某个时点/条件下**实际做**某事。结构化存 `agent_commitment`，每次到点由 `agenda_item` + `AgendaDispatcher` 排一行独立议程；`once` / `every_trading_day` 不是同一条议程反复投。完成必须核到当次有效 run 与指定工具/产物的证据，声明或 `agenda_done` 不能单独证明。读 `/agents/{id}/commitments`（owner/Admin）或 MCP `commitment_list`（agent） |
+| **承诺（commitment）** | 用户或 agent 明确答应在某个时点/条件下**实际做**某事。结构化存 `agent_commitment`，每次到点由 `agenda_item` + `AgendaDispatcher` 排一行独立议程；`once` / `every_trading_day` / `weekly` 不是同一条议程反复投。`weekly` 必须带 `cadence_weekday`（ISO 1=周一…7=周日），按 `due_at` 的北京墙钟时刻每周该周几触发；首次取不早于 `due_at` 上海日期的配置周几，遇非交易日顺延到下一交易日，下一次仍从下一周配置周几重算。完成必须核到当次有效 run 与指定工具/产物的证据，声明或 `agenda_done` 不能单独证明。读 `/agents/{id}/commitments`（owner/Admin）或 MCP `commitment_list`（agent） |
 | **重建指纹（rebuild key）** | `rebuild_fingerprint(me, competition_signature) = sha256(json(权限边界 + 账户归属 + 参赛签名 + profile))[:12]`。listener 每轮先比它：相等 → 复用会话、system 不重发；不等 → `session/new` 重发全量（约 18 万 token）。它**不含** brief / 打法文案 / 订阅 / 盯盘 / 净值名次（那些变了只发通知），含 `role_kind` / `capabilities` / `mandate` / `local_tools_allowed` / `allow_web` / `permission_mode` / `owner_user_id` / 参赛签名 / `prompt_profile.sections`。会话记录键 `rk`（旧记录是 `sh`） |
 | **静态指纹（static fingerprint）** | `static_fingerprint(static) = sha256(system 段)[:12]`。item 273 S1 之前用它判重建；现在只作调试日志，判据是**重建指纹**。 |
 | **参赛签名（competition signature）** | 每场取 `(contest_id, account_id, account_name, prompt_version)`，按 `(contest_id, account_id)` 排序后哈希；无 active 参赛 = 空串。报名 / 退赛 / 结算 / 换比赛账户 / 规则升版会让它变，赛事改名与净值名次不会。 |
@@ -137,11 +137,13 @@ code_anchor: []
 | **watch** | 观察条件（code/thesis/conditions/on_trigger/expires_at），命中生成事件或直接下单。**当前实现**：`watch_item` 的 `conditions[]` 支持两类——阈值 `{metric,op,value}`（`op` 为 `>=|<=|>|<`，多条 AND；个股 `price`/`change_pct`/`limit_up`/`limit_down`/`volume_ratio`（量比倍数），指数 `price`/`change_pct`，`market` 见「涨跌家数」）与事件 `{event}`（仅个股，多条 OR；`first_seal` 涨停池内且当日破板次数=0、`re_seal` 涨停池内且破板次数≥1、`broken_board` 炸板池内且不在涨停池、`seal_ratio_drop` 当日封单快照五拍最近两拍封单比下降≥50%）。事件是连续竞价每 30 秒按当时池子/当日封单快照派生的状态条件（首次满足即命中，不是封板瞬间）；与阈值混用时阈值 AND 且至少一个事件成立；`trigger` 取条件顺序第一个命中事件，纯阈值命中为 `custom`，个股空条件判客观涨跌停。`on_trigger`（`every`/`once`）、`expires_at`（新增自选不传即默认 now+30 天，过去时间回 422；列可空以兼容历史数据）；评估器只在连续竞价评估未过期条目并发 `market.watch_hit` 定向唤醒 owner，**两类来源都评估**（`source=user` 是用户自选提醒，同样唤醒该条自选所属 agent）；`dedupe_key` 为 `watch_hit:{agent}:{watch_item}:{code}:{day}:{trigger}`（每事件每日一次、跨日重置）。`once` 靠「命中即把 `expires_at` 置为命中时刻」实现，不额外存状态。过期项默认不出现在列表（`include_expired=true` 才查历史）、不再评估；过期超过 7 天由 `watch-purge-expired` 每小时清理，同代码过期后可重建 |
 | **涨跌家数（市场广度）** | 全市场 A 股按当日涨跌幅符号统计的上涨 / 下跌 / 平盘家数，外加涨停 / 跌停 / 炸板家数（后三者直接数三池）。口径见 `app/marketdata/application/breadth.py`：停牌或无涨跌幅的不计入涨跌家数，拿不到写 `gap` 不当 0。watch 目标写 `market`（别名 `breadth`），metric 为 `advancing_count`/`declining_count`/`limit_up_count`/`limit_down_count`/`broken_board_count`。**不使用「市场宽度」「涨跌比」等同义词** |
 | **trigger_card** | watch 触发瞬间的市场快照（price/vwap/pct/l2/orderbook_imbalance/tape_1m/bounce/sector_rank） |
-| **agenda** | agent 自己排的"回头要查"（agenda_item：kind/question/due_at/priority/status），到期生成事件 |
+| **agenda** | agent 自己排的"回头要查"（agenda_item：kind/question/due_at/priority/status/overdue_reminder_count/last_overdue_reminded_at），到期生成事件；到期未收尾由逾期提醒任务在宽限期后补发 `agent.agenda_due(overdue=true)`（有间隔与上限），`agenda_done` 收口 |
+| **逾期议程提醒（overdue agenda reminder）** | 对到期后仍 `due` 且未 `agenda_done` 的议程，由 `RemindOverdueAgenda` 周期扫描后在 grace 后按 interval 再发 `agent.agenda_due`（payload 带 `overdue=true/reminder_count/original_due_at/grace_seconds`，dedupe `agenda_due:{id}:overdue:{N}`），每条最多 `max_reminders` 次；静音/取消/替代/工具被撤权时不再提醒 |
 | **desk** | agent 工作台（thesis/watchlist/open_questions/constraints/last_review） |
 | **note** | agent 笔记（subject/claim/evidence/confidence/as_of） |
 | **pulse** | 盘中每 15 分钟的变化检测唤醒，只给差异（带 why_now + salience） |
 | **注意力预算** | 每 agent 每日唤醒/研究/议程条数的配额，超限只投 P0 事件 |
+| **唤醒预算耗尽信号（wake_budget_exhausted）** | 某 Agent 因日唤醒次数（`wake_budget`）耗尽被跳过时，`PublishEvent` 额外发出的 `agent.wake_budget_exhausted` P2 事件（`origin=system`、`wake_agents=False`）：不匹配订阅、不入队、不耗预算、不递归，同 Agent 同上海日 dedupe 只一条，写 Owner 站内信 `wake_budget`；原 `subscription_skip` 与 `wake_skip_list` 继续保留 |
 | **idle** | agent 一轮唤醒无产出（没留任何 note/agenda/plan），连续 3 次降频 |
 
 ## 四、桥接域（agent-bridge / shared/events）

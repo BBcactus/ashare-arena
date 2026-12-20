@@ -48,6 +48,8 @@ NEAR_DEADLINE = timedelta(minutes=10)
 
 #: 找下一个交易日的最多天数（春节 + 周末也不到 15 天，30 是安全余量）。
 MAX_TRADING_DAY_STEPS = 30
+#: 周度承诺向前搜索的安全上限（周数）；正常只会走 1–2 周（节假日顺延）。
+MAX_WEEKLY_STEPS = 60
 
 # ---- 排程判定 reason（机器可读，供后续 API / UI 直接映射） -------------------
 REASON_SCHEDULING_INVALID = "scheduling.invalid_definition"
@@ -109,10 +111,15 @@ REASON_OCCURRENCE_MISMATCH = "commitment.occurrence_mismatch"
 
 
 class Cadence(StrEnum):
-    """承诺的节奏。`once` 与 `every_trading_day` 的下一次触发语义不同。"""
+    """承诺的节奏：`once` 一次、`every_trading_day` 每交易日、`weekly` 每周。
+
+    `weekly` 用 `Commitment.cadence_weekday` 指定北京时间 ISO 周几（1=周一…7=周日），
+    时刻取 `due_at` 的北京时间墙钟；到点日为非交易日时顺延到下一个交易日。
+    """
 
     ONCE = "once"
     EVERY_TRADING_DAY = "every_trading_day"
+    WEEKLY = "weekly"
 
 
 class ReceiptKind(StrEnum):
@@ -188,8 +195,8 @@ class Commitment:
     """一条承诺的领域视图（不是 ORM 行；字段由调用方从持久化记录映射）。
 
     `execution_window` 是触发时点之后的允许执行时长，`deadline = occurrence_at +
-    execution_window`。`due_at` 既是一次性的触发时刻，也是每交易日承诺的
-    「日期起点 + 每日时刻」。
+    execution_window`。`due_at` 既是一次性的触发时刻、每交易日承诺的
+    「日期起点 + 每日时刻」，也是周度承诺的「生效起点 + 触发时刻」。
     """
 
     commitment_id: str
@@ -197,6 +204,8 @@ class Commitment:
     due_at: datetime
     execution_window: timedelta
     cadence: Cadence = Cadence.ONCE
+    #: 周度承诺的 ISO 周几（1=周一…7=周日）；仅 `cadence=weekly` 时必填，其余节奏为 None。
+    cadence_weekday: int | None = None
     required_tools: tuple[str, ...] = ()
     required_artifacts: tuple[str, ...] = ()
     data_window: TimeWindow | None = None
@@ -364,9 +373,65 @@ def unauthorized_tool_references(
     )
 
 
+def weekly_weekday(commitment: Commitment) -> int | None:
+    """周度承诺的 ISO 周几（1=周一…7=周日）；非法或非周度返回 None。"""
+    if commitment.cadence != Cadence.WEEKLY:
+        return None
+    weekday = commitment.cadence_weekday
+    if isinstance(weekday, bool) or weekday is None or not 1 <= weekday <= 7:
+        return None
+    return weekday
+
+
+def _shift_to_trading_day(day: date) -> date | None:
+    """从 `day` 起（含当天）第一个交易日；30 天内找不到返回 None。"""
+    cursor = day
+    for _ in range(MAX_TRADING_DAY_STEPS):
+        if is_trading_day(cursor):
+            return cursor
+        try:
+            cursor = next_trading_day(cursor)
+        except ValueError:
+            return None
+    return None
+
+
+def weekly_occurrence_date(commitment: Commitment, day: date) -> date | None:
+    """`day` 若是这条周度承诺的有效到期日（已按非交易日顺延），返回它本身，否则 None。"""
+    weekday = weekly_weekday(commitment)
+    if weekday is None:
+        return None
+    start = to_cn(commitment.due_at)
+    if day < start.date() or not is_trading_day(day):
+        return None
+    # 当周（或往前最近一次）的配置周几；只有它是该周几之后第一个交易日时 `day` 才算数。
+    base = day - timedelta(days=(day.isoweekday() - weekday) % 7)
+    if base < start.date():
+        return None
+    cursor = base
+    while cursor < day:
+        if is_trading_day(cursor):
+            return None
+        cursor += timedelta(days=1)
+    return day
+
+
+def _weekly_occurrence_at(commitment: Commitment, base: date) -> datetime | None:
+    """配置周几 `base`（未顺延）对应的实际到期时刻（北京时间墙钟取 `due_at`）。"""
+    shifted = _shift_to_trading_day(base)
+    if shifted is None:
+        return None
+    return combine_cn(shifted, to_cn(commitment.due_at).time())
+
+
 def _invalid_definition(commitment: Commitment) -> bool:
-    """定义本身不成立：没有标识 / 执行窗非正 / 工具或产物名是空白。"""
+    """定义本身不成立：没有标识 / 执行窗非正 / 工具或产物名是空白 / 周度周几不合法。"""
     if not commitment.commitment_id.strip() or commitment.execution_window <= timedelta(0):
+        return True
+    if commitment.cadence == Cadence.WEEKLY:
+        if weekly_weekday(commitment) is None:
+            return True
+    elif commitment.cadence_weekday is not None:
         return True
     return any(
         not name.strip()
@@ -386,6 +451,13 @@ def _occurrence_mismatch(
     elif commitment.cadence == Cadence.EVERY_TRADING_DAY:
         if at.time() != due.time() or at.date() < due.date() or not is_trading_day(at.date()):
             return True
+    elif commitment.cadence == Cadence.WEEKLY:
+        if (
+            at.time() != due.time()
+            or at.date() < due.date()
+            or weekly_occurrence_date(commitment, at.date()) is None
+        ):
+            return True
     else:
         return True
     return to_cn(occurrence.deadline) != at + commitment.execution_window
@@ -395,12 +467,28 @@ def next_occurrence_at(commitment: Commitment, *, after: datetime) -> datetime |
     """严格晚于 `after` 的下一次触发时点；一次性承诺已经过去则返回 None。
 
     每交易日承诺按北京时间取「同一天的同一时刻」，周末 / 节假日顺延到下一个交易日，
-    当天该时刻已过则顺延到下一交易日。不写死 `+1 day`。
+    当天该时刻已过则顺延到下一交易日。周度承诺取配置周几（ISO 1=周一…7=周日），
+    该周几当天若休市则顺延到下一个交易日，下一次再从下一周的配置周几重新计算。
+    不写死 `+1 day`。
     """
     current = to_cn(after)
     start = to_cn(commitment.due_at)
     if commitment.cadence == Cadence.ONCE:
         return start if start > current else None
+    if commitment.cadence == Cadence.WEEKLY:
+        weekday = weekly_weekday(commitment)
+        if weekday is None:
+            return None
+        base = start.date() + timedelta(days=(weekday - start.date().isoweekday()) % 7)
+        if base < current.date():
+            weeks = (current.date() - base).days // 7
+            base += timedelta(days=7 * max(0, weeks - 1))
+        for _ in range(MAX_WEEKLY_STEPS):
+            candidate = _weekly_occurrence_at(commitment, base)
+            if candidate is not None and candidate > current:
+                return candidate
+            base += timedelta(days=7)
+        return None
     if commitment.cadence != Cadence.EVERY_TRADING_DAY:
         return None
 
@@ -440,6 +528,10 @@ def occurrence_for(
         if day < start.date() or not is_trading_day(day):
             return None
         occurrence_at = combine_cn(day, start.time())
+    elif commitment.cadence == Cadence.WEEKLY:
+        if weekly_occurrence_date(commitment, day) is None:
+            return None
+        occurrence_at = combine_cn(day, start.time())
     else:
         return None
     return CommitmentOccurrence(
@@ -468,7 +560,11 @@ def assess_scheduling(
     current = to_cn(now)
     if _invalid_definition(commitment):
         return _scheduling(commitment, SchedulingStatus.INVALID, REASON_SCHEDULING_INVALID)
-    if commitment.cadence not in (Cadence.ONCE, Cadence.EVERY_TRADING_DAY):
+    if commitment.cadence not in (
+        Cadence.ONCE,
+        Cadence.EVERY_TRADING_DAY,
+        Cadence.WEEKLY,
+    ):
         return _scheduling(commitment, SchedulingStatus.INVALID, REASON_SCHEDULING_INVALID)
     if unauthorized_tool_references(commitment, authorized_read_only_tools):
         return _scheduling(
@@ -523,6 +619,22 @@ def assess_scheduling(
             return _scheduling(
                 commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
             )
+    elif commitment.cadence == Cadence.WEEKLY:
+        if not is_trading_day(stored.date()):
+            return _scheduling(
+                commitment,
+                SchedulingStatus.NOT_SCHEDULED,
+                REASON_SCHEDULING_TRIGGER_NOT_TRADING,
+            )
+        # 周度承诺的持久化行必须落在配置周几（非交易日已顺延）且时刻一致。
+        if (
+            stored.time() != promised.time()
+            or stored.date() < promised.date()
+            or weekly_occurrence_date(commitment, stored.date()) is None
+        ):
+            return _scheduling(
+                commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
+            )
     elif stored != promised:
         return _scheduling(
             commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
@@ -561,6 +673,26 @@ def assess_scheduling(
         expected = next_occurrence_at(commitment, after=current)
         if expected is None or next_at != expected:
             # 回执给出的「下次」必须就是承诺节奏算出来的下一次，不能跳日。
+            return _scheduling(
+                commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
+            )
+    elif commitment.cadence == Cadence.WEEKLY:
+        if next_at.time() != promised.time():
+            return _scheduling(
+                commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
+            )
+        if not is_trading_day(next_at.date()):
+            return _scheduling(
+                commitment,
+                SchedulingStatus.NOT_SCHEDULED,
+                REASON_SCHEDULING_NEXT_TRIGGER_NOT_TRADING,
+            )
+        if weekly_occurrence_date(commitment, next_at.date()) is None:
+            return _scheduling(
+                commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
+            )
+        expected = next_occurrence_at(commitment, after=current)
+        if expected is None or next_at != expected:
             return _scheduling(
                 commitment, SchedulingStatus.NOT_SCHEDULED, REASON_SCHEDULING_TRIGGER_MISMATCH
             )

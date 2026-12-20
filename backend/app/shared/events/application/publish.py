@@ -37,6 +37,7 @@ from app.shared.events.domain.catalog import (
     MAX_SELF_TRIGGERS_PER_DAY,
     SCHEDULE_TYPES,
     SELF_TRIGGER_TYPE,
+    WAKE_BUDGET_EXHAUSTED_TYPE,
     is_registered,
     self_trigger_quota_key,
     severity_of,
@@ -338,6 +339,8 @@ class PublishEvent:
         batched: list[UUID] = []
         skipped: list[UUID] = []
         reasons: dict[UUID, str] = {}
+        #: 撞唤醒预算的 agent → 当日用量（用于记录跳过之后发一条可观察信号，item 583）
+        wake_budget_hits: dict[UUID, tuple[int, int]] = {}
 
         def skip(agent_id: UUID, reason: str) -> None:
             """记一条跳过：回执里可查、日志里可 grep（同一个原因只说一次）。"""
@@ -447,9 +450,12 @@ class PublishEvent:
                     if attached:
                         batched.append(policy.agent_id)
                         continue
-                if not quiet_queued and await self._wake_limit_reached(policy, now):
-                    skip(policy.agent_id, SKIP_WAKE_BUDGET)
-                    continue
+                if not quiet_queued:
+                    used, limit = await self._wake_budget_usage(policy, now)
+                    if limit > 0 and used >= limit:
+                        skip(policy.agent_id, SKIP_WAKE_BUDGET)
+                        wake_budget_hits[policy.agent_id] = (used, limit)
+                        continue
             # 唤醒冷却：窗口内已经叫醒过这个 agent 就不再叫（事件已落库）。
             # 放在预算闸之后：预算用光了才是主因（回执里要给 owner 看得见的原因是 wake_budget）。
             if (
@@ -515,6 +521,14 @@ class PublishEvent:
         }
         if visible_reasons:
             await self.store.record_subscription_skips(record.id, visible_reasons)
+        # 唤醒预算耗尽可见信号：跳过记录已经落库，按 agent 当日汇总一次；信号本身
+        # `wake_agents=False`，不读订阅、不入唤醒队列、不消耗预算，杜绝递归。
+        for agent_id, (used, limit) in wake_budget_hits.items():
+            if visible_reasons.get(agent_id) != SKIP_WAKE_BUDGET:
+                continue
+            await self._emit_wake_budget_exhausted(
+                agent_id, used=used, limit=limit, now=now
+            )
         if commit:
             await self.store.commit()
         return PublishReceipt(
@@ -526,10 +540,64 @@ class PublishEvent:
             batched_agents=batched,
         )
 
-    async def _wake_limit_reached(self, policy: WakePolicyRecord, now: datetime) -> bool:
+    async def _wake_budget_usage(
+        self, policy: WakePolicyRecord, now: datetime
+    ) -> tuple[int, int]:
+        """返回 `(当日已用唤醒次数, 每日上限)`；上限 0 表示不限。"""
         used = await self.store.count_wakes_since(policy.agent_id, day_start(now))
-        limit = daily_wake_limit(policy.budget)
+        return used, daily_wake_limit(policy.budget)
+
+    async def _wake_limit_reached(self, policy: WakePolicyRecord, now: datetime) -> bool:
+        used, limit = await self._wake_budget_usage(policy, now)
         return limit > 0 and used >= limit
+
+    async def _emit_wake_budget_exhausted(
+        self,
+        agent_id: UUID,
+        *,
+        used: int,
+        limit: int,
+        now: datetime,
+    ) -> None:
+        """唤醒预算耗尽时每 agent 每上海自然日发一条摘要事件（item 583）。
+
+        - `wake_agents=False`：只落库 + 旁路通知，不参与 `wake_policy` 匹配，所以
+          不会被同一个已经耗尽的预算再次吞掉，也不会递归进入本方法；
+        - `dedupe_key` 含 agent 与上海日期：同日多次撞闸只保留第一条（并发由
+          `event.dedupe_key` 唯一约束兜底），不刷屏；
+        - 不改 `wake_queue` / `subscription_skip` / `count_wakes_since` 的口径。
+        """
+        day = day_start(now)
+        day_iso = day.date().isoformat()
+        skip_count = await self.store.count_subscription_skips_since(
+            agent_id, day, reason=SKIP_WAKE_BUDGET
+        )
+        payload = {
+            "agent_id": str(agent_id),
+            "day": day_iso,
+            "daily_wake_limit": limit,
+            "wakes_used": used,
+            "wake_skip_count": skip_count,
+            "summary": (
+                f"今日唤醒 {used}/{limit} 次已达上限，"
+                f"截至 {day_iso} 共 {skip_count} 条事件因 wake_budget 未入队"
+            ),
+        }
+        await PublishEvent(self.store).execute(
+            NewEvent(
+                type=WAKE_BUDGET_EXHAUSTED_TYPE,
+                subject_type="agent",
+                subject_id=str(agent_id),
+                payload=payload,
+                dedupe_key=f"{WAKE_BUDGET_EXHAUSTED_TYPE}:{agent_id}:{day_iso}",
+                origin="system",
+                severity=severity_of(WAKE_BUDGET_EXHAUSTED_TYPE),
+                as_of=now,
+            ),
+            now=now,
+            commit=False,
+            wake_agents=False,
+        )
 
     async def recent_targets(
         self,
