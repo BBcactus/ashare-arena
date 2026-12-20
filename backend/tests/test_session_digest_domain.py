@@ -216,11 +216,73 @@ def test_digest_budget_scales_with_provider_context_and_handles_unicode() -> Non
     )
 
     assert digest_token_budget(None) == DEFAULT_DIGEST_TOKENS
+    assert digest_token_budget(1_000_000) == MAX_DIGEST_TOKENS == 1536
+    assert digest_token_budget(828_400) == MAX_DIGEST_TOKENS
     assert digest_token_budget(131072) == min(MAX_DIGEST_TOKENS, 1310)
     assert digest_token_budget(1000) == MIN_DIGEST_TOKENS
+    for invalid in (0, -1, True, False, 1.5, "1000000"):
+        assert digest_token_budget(invalid) == DEFAULT_DIGEST_TOKENS == 768
     # Unicode 按 UTF-8 字节估算，中文 3 字节≈1 token，而不是 len(str) 字符数
     assert estimate_tokens("你好") >= 2
     assert estimate_tokens("hello") < estimate_tokens("你好世界")
+
+
+def test_structural_digest_frontmatter_records_provider_context_budget() -> None:
+    from app.agent.domain.session_digest import (
+        DEFAULT_DIGEST_TOKENS,
+        MAX_DIGEST_TOKENS,
+        estimate_tokens,
+    )
+
+    rows = [_msg(1, "user", "记住：跌破 10 日线减仓一半")]
+    common = {
+        "line": "main",
+        "visibility": "private",
+        "start_seq": 1,
+        "end_seq": 1,
+        "generated_at": NOW,
+    }
+
+    big = build_structural_digest(rows, provider_context_tokens=1_000_000, **common)
+    assert "budget_policy: fact-priority-v2" in big
+    assert f"budget_tokens: {MAX_DIGEST_TOKENS}" in big
+    assert estimate_tokens(big) <= MAX_DIGEST_TOKENS
+
+    codex = build_structural_digest(rows, provider_context_tokens=828_400, **common)
+    assert f"budget_tokens: {MAX_DIGEST_TOKENS}" in codex
+
+    for invalid in (None, 0, -1, True, 1.5, "1000000"):
+        fallback = build_structural_digest(
+            rows, provider_context_tokens=invalid, **common  # type: ignore[arg-type]
+        )
+        assert f"budget_tokens: {DEFAULT_DIGEST_TOKENS}" in fallback
+
+    # 窗口观测到 100 万时，预算确实按 1% 夹到 1536 而不是默认 768：
+    # 大量消息下输出仍 <= 1536，且能超过默认 768 的容量。
+    many = [
+        _msg(i, "user" if i % 2 else "agent", f"第{i}条 " + "很长的内容" * 24)
+        for i in range(1, 80)
+    ]
+    expanded = build_structural_digest(
+        many,
+        line="main",
+        visibility="private",
+        start_seq=1,
+        end_seq=79,
+        generated_at=NOW,
+        provider_context_tokens=1_000_000,
+    )
+    assert DEFAULT_DIGEST_TOKENS < estimate_tokens(expanded) <= MAX_DIGEST_TOKENS
+    default_expanded = build_structural_digest(
+        many[:10],
+        line="main",
+        visibility="private",
+        start_seq=1,
+        end_seq=10,
+        generated_at=NOW,
+    )
+    assert f"budget_tokens: {DEFAULT_DIGEST_TOKENS}" in default_expanded
+    assert estimate_tokens(default_expanded) <= DEFAULT_DIGEST_TOKENS
 
 
 def test_measured_default_budget_keeps_all_priority_fact_classes() -> None:

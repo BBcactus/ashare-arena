@@ -23,6 +23,7 @@ from app.agent.application.session_digest import (
     RetrySessionDigest,
     RunSessionDigests,
 )
+from app.agent.domain.session_digest import DEFAULT_DIGEST_TOKENS, MAX_DIGEST_TOKENS
 from app.agent.domain.session_recall import RecallMessage, render_recall_block
 from app.agent.infrastructure.models import ChatMessage as ChatRow
 from app.agent.infrastructure.session_digest_repository import SqlSessionDigestRepository
@@ -33,6 +34,7 @@ from app.agent.listener.prompt import (
     render,
     wake_context,
 )
+from app.shared.events.infrastructure.models import RunRecord as RunRecordRow
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn
 from tests.identity_fixtures import agent_uuid
@@ -70,6 +72,30 @@ async def _cleanup() -> None:
             await session.execute(
                 text("delete from chat_message where agent_id = :a"), {"a": agent_id}
             )
+            await session.execute(
+                text("delete from run_record where agent_id = :a"), {"a": agent_id}
+            )
+
+
+async def _seed_run_context(
+    agent_id=PROBE_AGENT_ID,
+    *,
+    context_size: int | None,
+    started_at=None,
+) -> int:
+    """写一条运行记录：`context_size` 模拟执行端/ACP 实报的 provider 上下文窗口。"""
+    async with session_scope() as session:
+        row = RunRecordRow(
+            agent_id=agent_id,
+            session_id=f"probe-digest-{agent_id}",
+            state="ok",
+            context_size=context_size,
+            context_source="acp_usage_update" if context_size is not None else None,
+            started_at=started_at or now_cn(),
+        )
+        session.add(row)
+        await session.flush()
+        return row.id
 
 
 async def _seed(role: str, content: str, *, agent_id=PROBE_AGENT_ID, recalled: bool = False) -> int:
@@ -131,6 +157,7 @@ async def test_worker_writes_session_digest_and_advances_watermark(db: None) -> 
 
     assert estimate_tokens(content) <= DEFAULT_DIGEST_TOKENS
     assert len(content.encode("utf-8")) <= 4096
+    assert f"budget_tokens: {DEFAULT_DIGEST_TOKENS}" in content
 
     # 摘要文件在记忆文件视图里可显式查，但默认主题检索/唤醒索引排除它
     async with session_scope() as session:
@@ -144,6 +171,103 @@ async def test_worker_writes_session_digest_and_advances_watermark(db: None) -> 
     assert session_hits["count"] >= 1
     assert all(item["path"].startswith("memory/session/") for item in session_hits["items"])
     assert all(not item["path"].startswith("memory/session/") for item in topic_hits["items"])
+
+
+async def test_worker_uses_observed_provider_context_for_digest_budget(db: None) -> None:
+    """生产 worker：用 run_record 最新非空实报窗口，1,000,000/828,400 都按 1% 夹到 1536。"""
+    await _seed("user", "A 的问题")
+    cutoff_a = await _seed("agent", "A 的回答")
+    await _seed("user", "B 的问题", agent_id=PROBE_AGENT_2)
+    cutoff_b = await _seed("agent", "B 的回答", agent_id=PROBE_AGENT_2)
+
+    now = now_cn()
+    # 旧窗口 131072（单独假设得 1310）→ 新窗口 1,000,000（1536）；更新的 NULL 观测不盖掉已报值。
+    await _seed_run_context(
+        PROBE_AGENT_ID, context_size=131_072, started_at=now - timedelta(minutes=10)
+    )
+    await _seed_run_context(
+        PROBE_AGENT_ID, context_size=1_000_000, started_at=now - timedelta(minutes=2)
+    )
+    await _seed_run_context(PROBE_AGENT_ID, context_size=None, started_at=now)
+    await _seed_run_context(PROBE_AGENT_2, context_size=828_400, started_at=now)
+
+    for agent_id, cutoff in ((PROBE_AGENT_ID, cutoff_a), (PROBE_AGENT_2, cutoff_b)):
+        async with session_scope() as session:
+            await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+                agent_id=agent_id, line="", cutoff_seq=cutoff
+            )
+    stats = await _run()
+    assert stats["due"] == 2 and stats["written"] == 2
+
+    async with session_scope() as session:
+        repo = SqlSessionDigestRepository(session)
+        assert await repo.latest_provider_context_tokens(PROBE_AGENT_ID) == 1_000_000
+        assert await repo.latest_provider_context_tokens(PROBE_AGENT_2) == 828_400
+        for agent_id in (PROBE_AGENT_ID, PROBE_AGENT_2):
+            state = await repo.get_state(agent_id, "")
+            assert state is not None and state.last_digest_path
+            file_row = await SqlAgentRepository(session).get_memory_file(
+                agent_id, state.last_digest_path
+            )
+            assert file_row is not None
+            assert f"budget_tokens: {MAX_DIGEST_TOKENS}" in file_row.content
+            assert "budget_policy: fact-priority-v2" in file_row.content
+
+
+async def test_worker_defaults_budget_when_context_window_not_observed(db: None) -> None:
+    await _seed("user", "没有窗口观测的问题")
+    cutoff = await _seed("agent", "回答")
+    await _seed_run_context(PROBE_AGENT_ID, context_size=None)
+    async with session_scope() as session:
+        await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+            agent_id=PROBE_AGENT_ID, line="", cutoff_seq=cutoff
+        )
+    stats = await _run()
+    assert stats["written"] == 1
+
+    state = await _state()
+    assert state is not None and state.last_digest_path
+    async with session_scope() as session:
+        file_row = await SqlAgentRepository(session).get_memory_file(
+            PROBE_AGENT_ID, state.last_digest_path
+        )
+    assert file_row is not None
+    assert f"budget_tokens: {DEFAULT_DIGEST_TOKENS}" in file_row.content
+
+
+async def test_redaction_rewrite_keeps_observed_provider_context_budget(db: None) -> None:
+    secret = "撤回前的原话 token-after-provider-context"
+    first = await _seed("user", secret)
+    cutoff = await _seed("agent", "好的，我记下了")
+    await _seed_run_context(PROBE_AGENT_ID, context_size=1_000_000)
+    async with session_scope() as session:
+        await EnqueueSessionDigest(SqlSessionDigestRepository(session)).execute(
+            agent_id=PROBE_AGENT_ID, line="", cutoff_seq=cutoff
+        )
+    assert (await _run())["written"] == 1
+    state = await _state()
+    assert state is not None and state.last_digest_path
+    digest_path = state.last_digest_path
+
+    async with session_scope() as session:
+        before = await SqlAgentRepository(session).get_memory_file(PROBE_AGENT_ID, digest_path)
+    assert before is not None
+    assert f"budget_tokens: {MAX_DIGEST_TOKENS}" in before.content
+
+    async with session_scope() as session:
+        await SqlAgentRepository(session).recall_chat_message(
+            message_id=first, at=now_cn(), recalled_by="owner"
+        )
+        await SqlSessionDigestRepository(session).redact_private_message(
+            agent_id=PROBE_AGENT_ID, seq=first, now=now_cn()
+        )
+
+    async with session_scope() as session:
+        after = await SqlAgentRepository(session).get_memory_file(PROBE_AGENT_ID, digest_path)
+    assert after is not None
+    assert secret not in after.content
+    assert "已撤回：1 条" in after.content
+    assert f"budget_tokens: {MAX_DIGEST_TOKENS}" in after.content
 
 
 async def test_rerun_is_idempotent_and_only_new_range_is_digested(db: None) -> None:
