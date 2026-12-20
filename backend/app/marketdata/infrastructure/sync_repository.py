@@ -2976,6 +2976,72 @@ class SqlSyncRepository:
                 result[code].append((trade_date, close, adj_close))
         return dict(result)
 
+    async def pool_counts_by_date(
+        self, kinds: Sequence[str], dates: Sequence[date]
+    ) -> dict[date, dict[str, int]]:
+        """指定日期各池库内行数（只读；补数盘点空档用，避免覆盖已有行）。"""
+        wanted = list(dict.fromkeys(dates))
+        if not wanted:
+            return {}
+        counts: dict[date, dict[str, int]] = {day: {} for day in wanted}
+        for kind in kinds:
+            raw_table = _POOL_TABLES.get(kind)
+            if raw_table is None:
+                raise InvalidArgument(f"未知池类型：{kind}")
+            table = cast(Any, raw_table)
+            rows = (
+                await self._session.execute(
+                    select(table.trade_date, func.count())
+                    .where(table.trade_date.in_(wanted))
+                    .group_by(table.trade_date)
+                )
+            ).all()
+            for day, count in rows:
+                counts.setdefault(day, {})[kind] = int(count)
+        return counts
+
+    async def kline_board_bars(
+        self, codes: Sequence[str], start: date, end: date
+    ) -> dict[str, list[tuple[date, Decimal, Decimal | None]]]:
+        """按代码取日线最小字段（收盘价 + 涨跌幅），供连板数自证。"""
+        wanted = sorted({normalize_code(code) for code in codes if code})
+        result: dict[str, list[tuple[date, Decimal, Decimal | None]]] = defaultdict(list)
+        for chunk in _chunks(wanted):
+            rows = (
+                await self._session.execute(
+                    select(
+                        KlineDaily.code,
+                        KlineDaily.trade_date,
+                        KlineDaily.close,
+                        KlineDaily.change_pct,
+                    )
+                    .where(
+                        KlineDaily.code.in_(chunk),
+                        KlineDaily.trade_date >= start,
+                        KlineDaily.trade_date <= end,
+                    )
+                    .order_by(KlineDaily.code, KlineDaily.trade_date)
+                )
+            ).all()
+            for code, trade_date, close, change_pct in rows:
+                result[code].append((trade_date, close, change_pct))
+        return dict(result)
+
+    async def market_dates_between(self, start: date, end: date) -> list[date]:
+        """区间内库内有日线的交易日序列（连板跳过停牌日标注用）。"""
+        rows = (
+            await self._session.execute(
+                select(KlineDaily.trade_date)
+                .distinct()
+                .where(
+                    KlineDaily.trade_date >= start,
+                    KlineDaily.trade_date <= end,
+                )
+                .order_by(KlineDaily.trade_date)
+            )
+        ).scalars().all()
+        return list(rows)
+
     async def lhb_alias_members(self, *, as_of: date) -> list[dict]:
         """别名 → 成员席位（两张人工表并集，按 valid_from/valid_to 过滤）。"""
         members: list[dict] = []

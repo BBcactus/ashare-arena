@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-19
+updated: 2026-12-21
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -219,7 +219,7 @@ UNIQUE(code, ts)
 写入方：同 `quote_tick` 的 `quote-snapshot` 任务，仅排序后的前 `SNAPSHOT_BOOK_MAX_SYMBOLS` 只（默认 50）。
 缺档写 **NULL**（腾讯用 0.00/0 占位，采集时截断），不写 0 冒充「该档价格为零」。
 
-### zt_pool / zb_pool / dt_pool（涨停/炸板/跌停池，15 日回溯）
+### zt_pool / zb_pool / dt_pool（涨停/炸板/跌停池，东财约 15 日回溯；历史补数 source=ths）
 ```
 code            text
 trade_date      date
@@ -232,9 +232,12 @@ status          text        -- 最终封住/炸板
 
 #### 连板数口径（`limit_days` / 对外 `board_count`）
 
-`limit_days` 直接取上游东财 `lbc`，**目前仍是唯一事实来源**；`kline_daily` 只用于自证对拍
-（item 175），不参与写入。自证实现：`backend/app/marketdata/domain/board_count.py` 纯函数 +
-`python -m scripts.board_count_audit` 只读对拍脚本。口径四条，都是 2026-11-24 全量对拍时从真库反推出来的：
+原生东财采集的 `limit_days` 直接取上游 `lbc`，**仍是原生事实来源**；`kline_daily` 对原生行只用于自证对拍
+（item 175，不参与写入）。历史空档补数（`scripts.backfill_pools`，`source='ths'`，仅 zt/zb）因同花顺
+`high_days_value >> 16` 是区间内板数而非连续连板数，写入前用同一自证函数按 `kline_daily` 重算 `limit_days`/`board_count`
+并保留原始 `zt_stat`；补数行不写 `task_run`，不满足评估器 `_pool_coverage` 证据门（详见 `docs/data-bootstrap.md` §6.1）。
+自证实现：`backend/app/marketdata/domain/board_count.py` 纯函数 +
+`python -m scripts.board_count_audit` 只读对拍脚本。口径五条，都是 2026-11-24 全量对拍时从真库反推出来的：
 
 1. **涨停判定**：`close == 涨停价`，涨停价 = `昨收 × (1 + 板块涨跌幅)` 取整到分。
    板块幅度复用 `shared.kernel.trading_rules.limit_pct`：主板 10%（含 ST） /

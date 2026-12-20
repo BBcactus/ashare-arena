@@ -2,7 +2,7 @@
 title: 数据源清单
 aliases: [Data Source Inventory, 数据源]
 status: stable
-updated: 2026-11-27
+updated: 2026-12-21
 tags: [doc/reference, domain/marketdata]
 code_anchor: [backend/app/marketdata]
 ---
@@ -87,7 +87,7 @@ code_anchor: [backend/app/marketdata]
 | 证券主数据 | `securities` | 全市场 5927 只代码/名称 |
 | K 线 | `kline_daily`（656 万根，前复权）`index_kline` | 指数与个股分表（000001 撞号） |
 | 板块 | `sector_daily`（含 `kind`）`sector_member` | 行业/概念/申万四口径水位 |
-| 涨停池 | `zt_pool` `zb_pool` `dt_pool` | 涨停/炸板/跌停池（15 日回溯） |
+| 涨停池 | `zt_pool` `zb_pool` `dt_pool` | 涨停/炸板/跌停池（东财约 15 日回溯；更早空档可 `scripts.backfill_pools` 用同花顺历史池补，source=ths 部分等价，见 `docs/data-bootstrap.md` §6.1） |
 | 竞价 | `auction_daily` `auction_runs` | 集合竞价快照 + 流水 |
 | 资讯 | `news` | `id` 前缀 `cls-/wscn-/ths-/em-` |
 | 情绪/日历 | `emotion_daily` `calendar_events` | 情绪 + 事件日历 |
@@ -111,7 +111,7 @@ code_anchor: [backend/app/marketdata]
 1. **字符集**：东财接口是 UTF-8（不是 gbk），早期按 gbk 解出乱码。
 2. **无 SLA**：东财公开接口随时可能改字段，所有解析要做 `len(parts)` 与 `_num()` 容错，失败返回结构化错误而非抛异常。
 3. **软限流**：个股 K 线/分时 20s 缓存、板块水位 60s 缓存、板块回填 8 路线程池（496 板块 130 天 38s）。
-4. **涨停池 15 日限制**：历史只能从现在开始攒（10/16 起）；15:05 后采集，早了拿的是上一交易日快照。
+4. **涨停池 15 日限制**：东财 `push2ex` 只能回约 15 个交易日（更早 date 返回 `tc=0`），历史只能从现在开始攒（本库 10/16 起）；15:05 后采集，早了拿的是上一交易日快照。**同花顺历史三池接口**（`limit_up_pool` / `open_limit_pool` / `lower_limit_pool`，见文末附录）可返回更早历史日期，但仅部分等价（`filter=HS,GEM2STAR` 不含北交 `920xxx`、偶漏沪深、无 amount/sector、`open_num`/部分 `order_amount` 与东财有差、`high_days_value>>16` 是区间内板数不是连续连板），历史空档补数用 `python -m scripts.backfill_pools`（默认 dry-run、只补库内 0 行空档、不写 task_run、需 owner 批准才 apply）。
 5. **财联社不能翻页**：`rn` 上限 50，必须定时落库（停机超 1h 永久丢数据）。
 6. **题材榜只从财联社重算**（`source='cls'`），否则同一件事被算多次。
 7. **概念板块是重叠标签**，占比只在同 `kind` 内归一；申万 `sw1/sw2` 才互斥。
@@ -144,6 +144,7 @@ code_anchor: [backend/app/marketdata]
 ## 附：同花顺涨停揭秘（涨停原因）
 
 - 端点：`https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool`，参数 `filter=HS,GEM2STAR&order_field=330324&order_type=0&limit=200&field=…&date=YYYYMMDD`。
+- 历史三池：同端点路径换 `open_limit_pool`（炸板）/ `lower_limit_pool`（跌停），同参数可查远早于 15 日的日期（2026-12-21 实测 20260917 zt total=47 / zb total=20；周六 20261128 total=0）。`filter` 只支持 `HS,GEM2STAR`，不含北交所 `920xxx`（加 BJ 返回 `status_code=-1`）。
 - 必带 `Referer: https://data.10jqka.com.cn/market/ztgc/` 与浏览器 UA；偶尔直接断 TLS（SSLEOF），重试两次能过。
-- `reason_type` 是「A+B+C」整串（拆成 `tags`），`first_limit_up_time` 是 unix 秒，`high_days` 是文本（如 `3天2板`）。
-- 纪律：原因原样存、tags 拆分存；**不拿它覆盖东财涨停池的首封/板数**（两边口径可能差一天）。
+- `reason_type` 是「A+B+C」整串（拆成 `tags`），`first_limit_up_time` 是 unix 秒，`high_days` 是文本（如 `3天2板`）；`high_days_value` 低 16 位是统计天数、高 16 位是**区间内板数**（不是连续连板数）；`open_num` 炸板次数、`order_amount` 封单额、`currency_value` 流通市值，均无 `amount`/行业（缺失留 NULL，不用今日实时值补历史）。
+- 纪律：原因原样存、tags 拆分存；**不拿同花顺涨停池的首封/连板数覆盖东财原生采集**（两边口径有差，连板数必须用 `kline_daily` 自证纠偏）；历史空档补数只写 `source='ths'` 并保留 provenance，不写 `task_run`。
