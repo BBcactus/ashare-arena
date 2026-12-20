@@ -122,6 +122,7 @@ code_anchor: frontend/src/App.tsx
 | T1.4 配置中心 | 进行中（PR 待评审） | #420 | — |
 | T1.5 数据健康 | 进行中（PR 待评审） | #424 | — |
 | T1.6 数据接口 | 进行中（PR 待评审） | #421 | — |
+| T2.5 用户管理 | 进行中（PR 待评审） | #425 | — |
 | T2.1 … T5.2 | 未开始 | — | — |
 
 ## 3. Parity 矩阵（旧 → 新）
@@ -135,7 +136,7 @@ code_anchor: frontend/src/App.tsx
 | 3 | 本金池 `AdminCapitalPage.tsx`(241) | 列表；发放(amount/note，默认备注) | `CapitalPage` · `/admin-v2/capital` | 读 `account:account:read`（写 `account:account:write`；后端无独立 `capital:*`） | 错误走 `adminErrorMessage`；不新增回收 | T2.2 |
 | 4 | 比赛管理 `AdminContestsPage.tsx`(1170) | 列表+详情同页；新建/编辑；推进下一状态；取消；结算；报名审批/拒绝；公告；提示词模板；报名名单；资金/赛期/奖金 | `ContestsPage`+`:contestId` · `/admin-v2/contests` | 读 `contest:contest:read`（写 `contest:contest:write`；结算 `contest:settle:write`） | 选中赛事进路由；6 Dialog → `FormSheet`/`ConfirmDialog`/`DetailSheet`；切换赛事重置草稿保留；错误统一 | T2.3 |
 | 5 | 排行榜 `AdminLeaderboardPage.tsx`(221) | 选赛事；单场榜；跨场战绩 | `LeaderboardPage` · `/admin-v2/leaderboard` | 登录即可（后端排行榜/跨场战绩路由未挂 `require_admin`） | 空态不渲染分页；卡片降级；错误统一 | T2.4 |
-| 6 | 用户管理 `AdminUsersPage.tsx`(501) | 列表；新建(一次性凭据)；重置密码(自动/自定义、吊销 agent 凭据)；解锁；停用/启用；删除(输用户名、blocker) | `UsersPage` · `/admin-v2/users` | 读 `identity:user:read`（写 `identity:user:write`） | 新建密码 `type=password`+显示切换；错误入弹窗/就近；一次性凭据只存内存 | T2.5 |
+| 6 | 用户管理 `AdminUsersPage.tsx`(501) | 列表；新建(一次性凭据)；重置密码(自动/自定义、吊销 agent 凭据)；解锁；停用/启用；删除(输用户名、blocker) | `UsersPage` · `/admin-v2/users` | 读 `identity:user:read`（写 `identity:user:write`） | 新建密码 `type=password`+显示切换；错误入弹窗/就近；一次性凭据只存内存；行操作收 `⋯` 菜单；筛选/分页进 URL（`?q=&status=&page=`）；无写权限只读提示（已实现，PR #425） | T2.5（进行中，PR #425） |
 | 7 | Agent 列表 `AdminAgentsPage.tsx`(1304 上半) | 列表(存活/总资产/今日盈亏)、状态筛选、分页、绑定账户、停用 | `AgentsPage` · `/admin-v2/agents` | 读 `agent:agent:read`（写 `agent:agent:write`） | 搜索/筛选/分页进 URL；绑定账户可搜索 | T2.6 |
 | 8 | Agent 详情 `AdminAgentsPage.tsx`(1057-1131)+10 tab 文件 | 15 tab：概览/风控/工具/订阅/产出/规则/渠道/承诺/凭据/运行账/成本/上下文/记忆/自主活动/审计；权限边界 PATCH；能力 override；apikey 吊销；订阅只读；渠道绑定/解绑；prompt 详情/diff；记忆 | `AgentDetailPage` · `/admin-v2/agents/:agentId?tab=` | 路由读 `agent:agent:read`（prompt 用 `agent:prompt:read`；写操作按各接口 `require_admin`） | 15 tab 分 6 组；`?tab=` 旧值兼容；Sheet/Dialog 统一；toast 语义保留（权限边界/吊销 key 等） | T2.6–T2.8 |
 | 9 | 上下文会话 `AdminContextSessionPage.tsx`(939) | 会话上下文组成/预算/裁切；返回 Agent | `ContextSessionPage` · `/admin-v2/agents/:agentId/context/:sessionKey` | `agent:prompt:read` | 6 分支收敛 `AsyncContent`；权限不足 → 明确无权限态 | T3.5 |

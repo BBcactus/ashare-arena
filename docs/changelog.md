@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 用户管理页（T2.5，item 602）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S2 用户管理页，依赖 S0 已合入的设计系统与壳（#413–#418）。在 `frontend/src/admin-v2/` 落地 `/admin-v2/users`，对齐旧 `AdminUsersPage.tsx`(501) 的 parity #6；不改用户创建/删除边界与后端 blocker、不新增用户改名、不改旧 `/admin`（默认仍走旧页）、不新增依赖/CSS。
+- **新增/改动（`frontend/src/admin-v2/**` + 允许清单内 `frontend/src/lib/admin-api.ts`）**：
+  - `pages/users/users-model.ts`：纯函数（状态标签/tone、显示名副标题、客户端筛选：ID 精确 + 用户名/显示名小写包含、分页夹页、不可删除 blocker 原因拼装与「只能停用」文案、删除 impact 原文、停用/启用 toast 保留「已停用用户 x，该用户不能再登录」、新建/重置可提交条件、凭据与错误/成功文案）。
+  - `pages/users/UsersPage.tsx`：`DataTable` 用户列表（7 列、`mobileLayout="cards"`、sticky 操作列、行内可见不可删除原因 `不能删除：有…，只能停用`、行操作 `DropdownMenu`：修改密码/解锁/停用|启用/删除），`useUrlListState` 将 `?q=&status=&page=` 进 URL；读写权限按 `identity:user:write` 裁剪（只读管理员显示可见原因）；不轮询（聚焦刷新 + 手动刷新）；六态（首载骨架、错误重试、刷新失败保留旧值 + 非最新、`UpdatingNotice`、空态区分搜索/状态无匹配与无用户）；停用/启用/解锁失败在行内 `role="alert"` 就近显示。
+  - `pages/users/UserDialogs.tsx`：新建 `FormDialog`（用户名/显示名/密码；密码 `type="password"` + 显示切换 `aria-label`/`aria-pressed`/`aria-controls`，`autoComplete="new-password"`，空密码自动生成）；重置密码 `FormDialog`（自动/自定义切换、新密码同款 PasswordField、吊销 agent 凭据 Checkbox 默认勾选 + 影响说明）；删除 `ConfirmDialog`（`requireText` 输入用户名确认 + 不可恢复 impact 原文、删除项禁用时 `title`/`aria-label` 可见原因）；一次性凭据 `Dialog`（只读等宽输入 + `CopyButton`，仅 React 内存，不进 URL/缓存/日志/存储，关闭即清空；吊销提示）。
+  - `__tests__/users.test.ts`（13 例，纯函数 + SSR）：模型口径/筛选/分页/blocker/文案；列表渲染、权限只读、行操作菜单与禁用删除原因；URL `?status=&q=&page=` 筛选与夹页；六态；四个弹窗密码 `type="password"`+显示切换/吊销勾选/requireText/一次性凭据只在内存与不进 URL；错误在框内不在表下。
+- **共享组件变更（均向后兼容）**：`ui/form-dialog.tsx` 追加可选 `submitDisabled?: boolean`（新建/重置未满足校验时禁用提交）；`api/invalidate.ts` 追加 `users.unlock` 失效映射；`api/query-keys.ts` 复用既有 `qk.users.*`（未改）；`page-registry.ts` 注册 `users` 一行；`routes.tsx` 仅把 `users` 该行 `implemented` 改 `true`；`lib/admin-api.ts` 追加 `unlockPlatformUser` 导出。
+- **验证（本机原始结果）**：`cd frontend && npm test` → **1030 tests / 1030 pass / 0 fail**（含本次新增 13 例与 isolation/routes-contract 全量）；`npm run typecheck`（`tsc -b`）rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 82 图标按钮 / 25 Plus / 10 处命中=存量 10、新增 0）；`npm run build` 成功（`vite v6.4.6`，`UsersPage-*.js` 16.97 kB / gzip 6.20 kB，`✓ built in 17.16s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过（基线 origin/develop 702 段 → 本次 703 段）；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空；同步 plan §2（T2.5 进行中 PR #425）与 §3 parity #6。
+- **四视口真浏览器核对（ego-browser 0.6.5.32 + 本机 Vite 5299 → 后端 8700，临时管理员会话用后已删）**：1440/1280/1024 `scrollWidth == clientWidth`（1425/1265/1009），桌面表 `block`、卡片 `none`，7 列（用户/状态/Agent/账户/最近登录/注册/操作），唯一 `h1`「用户管理」，URL 保持 `/admin-v2/users`；375 视口 `scrollWidth == clientWidth == 375`、桌面表 `none`、卡片 `block`（20 张卡片）；行内可见不可删除原因（如「不能删除：有15 笔成交、5 个持仓、38 条资金流水、4 条比赛报名，只能停用」）；打开「新建用户」弹窗：`role="dialog"` 1 个、密码 input `type="password"`（`id=user-password`、`autocomplete=new-password`）、显示切换 `aria-label="显示密码"`/`aria-controls="user-password"`、空表单提交禁用、URL 未变且 localStorage/sessionStorage 无密码；截图存 `.tmp/ego/t25-{1440,1280,1024,375}.png`（gitignored）。
+- **未验证/限制**：真浏览器只做只读列表与打开新建弹窗，未提交任何写操作（避免改共享开发库）；新建/重置/解锁/停用启用/删除的实际写入与 409/错误文案由 SSR/纯函数测试与既有后端契约覆盖；重置密码/删除/一次性凭据弹窗未在真浏览器截图（SSR 渲染断言覆盖）；本机 CI 欠费不可用，门禁均为本机结果。
+
 ### ✅ 已落地：管理后台 v2 数据接口页（T1.6，item 597）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S1 数据接口页，依赖 S0 已合入的设计系统与壳（#413–#418）。在 `frontend/src/admin-v2/` 下落地 `/admin-v2/datasources`，对齐旧 `AdminDatasourcesPage.tsx`(1110)+`source-routing-card.tsx`(321) 的 parity #13；不改旧 `/admin`、不改用户端路由卡文件、不改端点注册表/参数口径、不新增「探测即写库」、不改后端 probe。
