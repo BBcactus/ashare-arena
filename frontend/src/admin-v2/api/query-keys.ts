@@ -188,6 +188,17 @@ export const qk = {
     detail: (id: number | string) => [ADMIN_V2_QUERY_ROOT, "contests", "detail", id] as const,
     entries: (id: number | string, filter?: PageFilter) =>
       [ADMIN_V2_QUERY_ROOT, "contests", "detail", id, "entries", normalizeQueryFilter(filter)] as const,
+    /** 比赛的提示词正文与可编辑状态（T2.3）。 */
+    prompt: (id: number | string) =>
+      [ADMIN_V2_QUERY_ROOT, "contests", "detail", id, "prompt"] as const,
+    /** 比赛通知下发状态（T2.3）。 */
+    announcements: (id: number | string) =>
+      [ADMIN_V2_QUERY_ROOT, "contests", "detail", id, "announcements"] as const,
+    /** 提示词模板列表（T2.3）。 */
+    promptPresets: () => [ADMIN_V2_QUERY_ROOT, "contests", "prompt-presets"] as const,
+    /** 赛制账号规则可选项（板块/默认值/禁买预设，T2.3）。 */
+    accountRuleOptions: () =>
+      [ADMIN_V2_QUERY_ROOT, "contests", "account-rule-options"] as const,
   },
 
   leaderboard: {

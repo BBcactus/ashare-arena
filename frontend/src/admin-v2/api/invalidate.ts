@@ -48,10 +48,15 @@ export type AdminMutationName =
   // 赛事
   | "contests.create"
   | "contests.update"
+  | "contests.advance"
   | "contests.cancel"
   | "contests.settle"
   | "contests.approveEntry"
   | "contests.rejectEntry"
+  | "contests.updatePrompt"
+  | "contests.savePromptPreset"
+  | "contests.deletePromptPreset"
+  | "contests.pushAnnouncement"
   // Agent 配置/权限/凭据
   | "agents.update"
   | "agents.updateStatus"
@@ -178,10 +183,17 @@ export const ADMIN_MUTATION_INVALIDATIONS: Readonly<
 
   "contests.create": (context) => contestKeys(context),
   "contests.update": (context) => contestKeys(context),
+  "contests.advance": (context) => contestKeys(context),
   "contests.cancel": (context) => contestKeys(context),
   "contests.settle": (context) => contestKeys(context),
   "contests.approveEntry": (context) => contestKeys(context),
   "contests.rejectEntry": (context) => contestKeys(context),
+  // 提示词/模板/公告只影响比赛命名空间下的读缓存：`qk.contests.all()` 前缀已覆盖
+  // list / detail / prompt / announcements / promptPresets / accountRuleOptions。
+  "contests.updatePrompt": () => [qk.contests.all()],
+  "contests.savePromptPreset": () => [qk.contests.all()],
+  "contests.deletePromptPreset": () => [qk.contests.all()],
+  "contests.pushAnnouncement": () => [qk.contests.all()],
 
   "agents.update": (context) => agentTabKeys(context),
   "agents.updateStatus": (context) => agentTabKeys(context),

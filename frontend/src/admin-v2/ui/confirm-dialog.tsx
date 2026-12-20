@@ -67,6 +67,11 @@ export interface ConfirmDialogProps {
   readonly requireText?: string;
   /** 要求填写原因后才能继续。 */
   readonly requireReason?: boolean;
+  /**
+   * 渲染可选原因输入框（不要求必填）。用于保留旧页「取消赛事原因可留空」的行为；
+   * 与 `requireReason` 同时为 true 时按必填处理。向后兼容的可选扩展（T2.3 比赛管理）。
+   */
+  readonly showReason?: boolean;
   readonly reasonLabel?: string;
   readonly reasonPlaceholder?: string;
   /** 原因输入的最大长度（如风控原因/备注保留旧页的 200 字上限）。 */
@@ -90,6 +95,7 @@ export function ConfirmDialog({
   tone = "default",
   requireText,
   requireReason = false,
+  showReason = false,
   reasonLabel = "原因",
   reasonPlaceholder,
   reasonMaxLength,
@@ -132,6 +138,7 @@ export function ConfirmDialog({
 
   const showTextMismatch =
     needsText && confirmText.trim() !== "" && confirmText.trim() !== requiredText;
+  const reasonVisible = requireReason || showReason;
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -149,7 +156,7 @@ export function ConfirmDialog({
           </DialogDescription>
         </DialogHeader>
 
-        {needsText || requireReason ? (
+        {needsText || reasonVisible ? (
           <div data-slot="confirm-dialog-fields" className="space-y-4">
             {needsText ? (
               <Field
@@ -174,8 +181,8 @@ export function ConfirmDialog({
                 />
               </Field>
             ) : null}
-            {requireReason ? (
-              <Field label={reasonLabel} htmlFor={reasonId} required>
+            {reasonVisible ? (
+              <Field label={reasonLabel} htmlFor={reasonId} required={requireReason}>
                 <Textarea
                   id={reasonId}
                   value={reason}
@@ -183,7 +190,10 @@ export function ConfirmDialog({
                   rows={3}
                   disabled={isPending}
                   maxLength={reasonMaxLength}
-                  placeholder={reasonPlaceholder ?? `请填写${reasonLabel}`}
+                  placeholder={
+                    reasonPlaceholder ?? (requireReason ? `请填写${reasonLabel}` : "可选")
+                  }
+                  required={requireReason}
                 />
               </Field>
             ) : null}
