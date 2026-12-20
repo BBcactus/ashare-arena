@@ -30,6 +30,13 @@ from typing import Any
 from app.agent.domain.local_tools import LOCAL_TOOLS_DISABLED_HINT
 from app.agent.listener import __version__
 from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
+from app.agent.listener.acp.dsh_config import resolve_dsh_home
+from app.agent.listener.acp.dsh_usage import (
+    DSH_USAGE_WAIT_SECONDS,
+    DshTurnBaseline,
+    read_dsh_turn_baseline,
+    wait_dsh_turn_usage,
+)
 from app.agent.listener.acp.session_protocol import (
     AcpSessionCapabilities,
     claude_acp_session_meta,
@@ -1069,6 +1076,12 @@ class _NativeConnection:
                 "default" if turn.permission_mode_default else "",
             )
             prepared = False
+            # item 570：DSH ACP 只报上下文占用，逐轮真实分项从本地会话日志读；
+            # 基线在发 prompt 前记录，拿不到/损坏就保持未计量。
+            dsh_home: Path | None = (
+                resolve_dsh_home(env=self.env) if turn.cli == "dsh" else None
+            )
+            dsh_baseline: DshTurnBaseline | None = None
             try:
                 (
                     prompt_text,
@@ -1083,6 +1096,17 @@ class _NativeConnection:
                 ) = await self._prepare_session(turn)
                 prepared = True
                 turn.active_permission_mode = active_permission_mode
+                if (
+                    dsh_home is not None
+                    and isinstance(status["session_id"], str)
+                    and status["session_id"]
+                ):
+                    dsh_baseline = await asyncio.to_thread(
+                        read_dsh_turn_baseline,
+                        sessions_root=dsh_home / "sessions",
+                        cwd=turn.cwd,
+                        session_id=status["session_id"],
+                    )
                 status["prompt_started"] = True
                 turn.prompt_future = asyncio.ensure_future(
                     self.request(
@@ -1137,6 +1161,32 @@ class _NativeConnection:
                 except _AcpRpcError as exc:
                     status["error"] = redact_secrets(str(exc))
                     status["error_code"] = classify_error(str(exc))
+                # item 570：常驻连接不会 session/close，prompt 返回后短轮询本地日志
+                # 等本轮 turn/end 落盘；token_limit 截断由上面的流式路径负责。
+                if (
+                    dsh_home is not None
+                    and dsh_baseline is not None
+                    and isinstance(status["session_id"], str)
+                    and status["session_id"]
+                    and not turn.usage.measured
+                    and not status["error"]
+                    and not status["timed_out"]
+                ):
+                    local_usage = await wait_dsh_turn_usage(
+                        sessions_root=dsh_home / "sessions",
+                        cwd=turn.cwd,
+                        session_id=status["session_id"],
+                        baseline=dsh_baseline,
+                        timeout=DSH_USAGE_WAIT_SECONDS,
+                    )
+                    if local_usage is not None:
+                        turn.usage = turn.usage.grown(local_usage.usage)
+                        if turn.on_usage is not None:
+                            await turn.on_usage(turn.usage)
+                        if turn.on_usage_event is not None:
+                            await turn.on_usage_event(
+                                local_usage.event_payload(turn.usage)
+                            )
                 if status["cutoff"]:
                     with contextlib.suppress(Exception):
                         await self.notify("session/cancel", {"sessionId": status["session_id"]})

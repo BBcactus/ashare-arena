@@ -16,10 +16,13 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+import zstandard
 
 STORE = Path(sys.argv[1]).resolve()
 SESSIONS = STORE / "sessions"
@@ -35,6 +38,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 owned_active: set[str] = set()
 current_session = ""
 
+
 def behavior() -> dict[str, Any]:
     try:
         raw = json.loads(BEHAVIOR.read_text(encoding="utf-8"))
@@ -46,6 +50,260 @@ def behavior() -> dict[str, Any]:
 def send(obj: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+# ---- DSH 本地会话日志模拟（item 570，可选；behavior.json 设 dsh_log 才启用）----
+
+_SAFE_UNITS = frozenset(
+    [
+        *range(ord("A"), ord("Z") + 1),
+        *range(ord("a"), ord("z") + 1),
+        *range(ord("0"), ord("9") + 1),
+        ord("."),
+        ord("_"),
+        ord("-"),
+    ]
+)
+
+
+def _utf16_units(text: str) -> list[int]:
+    raw = text.encode("utf-16-le", errors="surrogatepass")
+    return [raw[i] | (raw[i + 1] << 8) for i in range(0, len(raw), 2)]
+
+
+def _encode_segment(raw: str) -> str:
+    if raw == ".":
+        return "~002E"
+    if raw == "..":
+        return "~002E~002E"
+    out = []
+    for unit in _utf16_units(raw):
+        if unit != ord("~") and unit in _SAFE_UNITS:
+            out.append(chr(unit))
+        else:
+            out.append(f"~{unit:04X}")
+    return "".join(out)
+
+
+def _project_key(cwd: str) -> str:
+    readable = []
+    separator_run = False
+    for unit in _utf16_units(cwd):
+        ch = chr(unit) if unit < 128 else ""
+        if ch in ("/", "\\", ":"):
+            if not separator_run:
+                readable.append("-")
+            separator_run = True
+        elif unit != ord("~") and unit in _SAFE_UNITS:
+            readable.append(ch)
+            separator_run = False
+        else:
+            readable.append(f"~{unit:04X}")
+            separator_run = False
+    slug = "".join(readable).lstrip("-") or "root"
+    return f"--{slug[:251]}--"
+
+
+def _dsh_log_path(sid: str, cwd: str) -> Path | None:
+    home = os.environ.get("DSH_HOME", "").strip()
+    if not home or not cwd:
+        return None
+    return (
+        Path(home) / "sessions" / _project_key(cwd) / _encode_segment(sid) / "session.v4.jsonl.zstd"
+    )
+
+
+def _dsh_write(path: Path, records: list[dict[str, Any]], fmt: str) -> None:
+    if not records:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records).encode(
+        "utf-8"
+    )
+    data = zstandard.ZstdCompressor().compress(payload) if fmt != "plain" else payload
+    with path.open("ab") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _dsh_config(beh: dict[str, Any]) -> dict[str, Any] | None:
+    cfg = beh.get("dsh_log")
+    return cfg if isinstance(cfg, dict) else None
+
+
+def _dsh_new_session(sid: str, cwd: str, beh: dict[str, Any]) -> None:
+    cfg = _dsh_config(beh)
+    if not cfg:
+        return
+    if str(cfg.get("mode") or "normal") == "no_log":
+        return
+    path = _dsh_log_path(sid, cwd)
+    if path is None:
+        return
+    if path.exists():
+        path.unlink()
+    header = {
+        "type": "session",
+        "version": 4,
+        "id": sid,
+        "createdAt": int(time.time() * 1000),
+        "cwd": cwd,
+        "isSeeded": False,
+        "delegationDepth": 0,
+        "agentPreset": "acp",
+    }
+    _dsh_write(path, [header], str(cfg.get("format") or "zstd"))
+
+
+def _dsh_on_prompt(sid: str, data: dict[str, Any], beh: dict[str, Any]) -> None:
+    cfg = _dsh_config(beh)
+    if not cfg:
+        return
+    mode = str(cfg.get("mode") or "normal")
+    if mode == "no_log":
+        return
+    cwd = str(data.get("dshCwd") or data.get("cwd") or "")
+    path = _dsh_log_path(sid, cwd)
+    if path is None:
+        return
+    if mode == "corrupt":
+        with path.open("ab") as fh:
+            fh.write(b"garbage-not-a-zstd-frame")
+        return
+
+    fmt = str(cfg.get("format") or "zstd")
+    seq = int(data.get("dshSeq") or 0)
+    turn = int(data.get("dshTurn") or 0) + 1
+    now = int(time.time() * 1000)
+
+    def rec(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal seq
+        record = {"type": event_type, "seq": seq, "time": now, "data": payload}
+        seq += 1
+        return record
+
+    usage = cfg.get("usage")
+    if not isinstance(usage, dict):
+        usage = {
+            "inputTokens": 1200,
+            "outputTokens": 80,
+            "cacheReadTokens": 300,
+            "cacheWriteTokens": 100,
+            "totalTokens": 1680,
+        }
+    model = str(cfg.get("model") or "deepseek-v4-flash")
+    message_source = {
+        "kind": "llm",
+        "provider": "deepseek-official",
+        "model": model,
+    }
+
+    if mode == "no_usage":
+        records = [
+            rec("turn/start", {"turn": turn}),
+            rec("step/start", {"turn": turn, "step": 1}),
+            rec("assistant/attempt", {"turn": turn, "step": 1, "stream": []}),
+            rec("step/end", {"turn": turn, "step": 1}),
+            rec("turn/end", {"turn": turn, "reason": {"kind": "error"}}),
+        ]
+        _dsh_write(path, records, fmt)
+        data["dshSeq"] = seq
+        data["dshTurn"] = turn
+        return
+
+    if mode == "retry":
+        attempt_usage = cfg.get("attempt_usage")
+        if not isinstance(attempt_usage, dict):
+            attempt_usage = {
+                "inputTokens": 500,
+                "outputTokens": 20,
+                "cacheReadTokens": 100,
+                "cacheWriteTokens": 0,
+                "totalTokens": 620,
+            }
+        records = [
+            rec("turn/start", {"turn": turn}),
+            rec("step/start", {"turn": turn, "step": 1}),
+            rec(
+                "assistant/attempt",
+                {
+                    "turn": turn,
+                    "step": 1,
+                    "stream": [
+                        {
+                            "type": "chunk",
+                            "time": now,
+                            "chunk": {"type": "usage", "usage": attempt_usage},
+                        }
+                    ],
+                },
+            ),
+            rec(
+                "llm/retry",
+                {
+                    "retryId": f"retry-{turn}",
+                    "turn": turn,
+                    "step": 1,
+                    "retry": 1,
+                    "maxRetries": 2,
+                    "failure": {"message": "temporary", "code": "HTTP_503"},
+                },
+            ),
+            rec(
+                "llm/retry-started",
+                {"retryId": f"retry-{turn}", "turn": turn, "step": 1, "retry": 1},
+            ),
+            rec(
+                "assistant/message",
+                {
+                    "turn": turn,
+                    "step": 1,
+                    "message": {
+                        "role": "assistant",
+                        "content": "ok",
+                        "source": message_source,
+                    },
+                    "usage": usage,
+                },
+            ),
+            rec("step/end", {"turn": turn, "step": 1}),
+            rec("turn/end", {"turn": turn, "reason": {"kind": "completed"}}),
+        ]
+    else:
+        records = [
+            rec("turn/start", {"turn": turn}),
+            rec("step/start", {"turn": turn, "step": 1}),
+            rec(
+                "assistant/message",
+                {
+                    "turn": turn,
+                    "step": 1,
+                    "message": {
+                        "role": "assistant",
+                        "content": "ok",
+                        "source": message_source,
+                    },
+                    "usage": usage,
+                },
+            ),
+            rec("step/end", {"turn": turn, "step": 1}),
+            rec("turn/end", {"turn": turn, "reason": {"kind": "completed"}}),
+        ]
+
+    if mode == "delay":
+        delay = float(cfg.get("delay_seconds") or 0.35)
+        body, tail = records[:-1], records[-1]
+        _dsh_write(path, body, fmt)
+        timer = threading.Timer(delay, _dsh_write, args=(path, [tail], fmt))
+        timer.daemon = False
+        timer.start()
+    elif mode == "no_turn_end":
+        _dsh_write(path, records[:-1], fmt)
+    else:
+        _dsh_write(path, records, fmt)
+    data["dshSeq"] = seq
+    data["dshTurn"] = turn
 
 
 def note(method: str, params: dict[str, Any]) -> None:
@@ -187,7 +445,13 @@ def handle(msg: dict[str, Any]) -> None:
         if beh.get("init_mode") == "silent":
             return
         if beh.get("init_mode") == "error":
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "initialize failed"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32000, "message": "initialize failed"},
+                }
+            )
             return
         send(
             {
@@ -206,7 +470,13 @@ def handle(msg: dict[str, Any]) -> None:
             return
         cwd = require_absolute(params)
         if cwd is None:
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "cwd must be absolute"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "cwd must be absolute"},
+                }
+            )
             return
         sid = f"sess-{uuid.uuid4().hex[:8]}"
         save_session(
@@ -215,8 +485,12 @@ def handle(msg: dict[str, Any]) -> None:
                 "cwd": os.path.realpath(cwd),
                 "created": time.time_ns(),
                 "history": [],
+                "dshCwd": cwd,
+                "dshSeq": 0,
+                "dshTurn": 0,
             }
         )
+        _dsh_new_session(sid, cwd, beh)
         mark_active(sid)
         current_session = sid
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": []}})
@@ -233,7 +507,13 @@ def handle(msg: dict[str, Any]) -> None:
             return
         cwd = require_absolute(params)
         if cwd is None:
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "cwd must be absolute"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "cwd must be absolute"},
+                }
+            )
             return
         wanted = norm_dir(cwd)
         found: list[dict[str, Any]] = []
@@ -257,12 +537,24 @@ def handle(msg: dict[str, Any]) -> None:
         offset = 0
         if cursor:
             if not isinstance(cursor, str) or not cursor.startswith("cursor:"):
-                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "bad cursor"}})
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "error": {"code": -32602, "message": "bad cursor"},
+                    }
+                )
                 return
             try:
                 offset = int(cursor.split(":", 1)[1])
             except ValueError:
-                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "bad cursor"}})
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "error": {"code": -32602, "message": "bad cursor"},
+                    }
+                )
                 return
         page = found[offset : offset + page_size]
         result: dict[str, Any] = {
@@ -285,22 +577,48 @@ def handle(msg: dict[str, Any]) -> None:
         if resume_mode == "silent":
             return
         if resume_mode == "error":
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "resume failed"}})
+            send(
+                {"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "resume failed"}}
+            )
             return
         sid = params.get("sessionId")
         cwd = require_absolute(params)
         if not isinstance(sid, str) or not sid or cwd is None:
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "session/resume invalid params"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "session/resume invalid params"},
+                }
+            )
             return
         data = load_session(sid)
         if data is None or bool(data.get("subagent")):
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "session not resumable"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "session not resumable"},
+                }
+            )
             return
         if is_active(sid):
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "session is already active"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "session is already active"},
+                }
+            )
             return
         if norm_dir(str(data.get("cwd") or "")) != norm_dir(cwd):
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "session cwd mismatch"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "session cwd mismatch"},
+                }
+            )
             return
         mark_active(sid)
         current_session = sid
@@ -314,19 +632,43 @@ def handle(msg: dict[str, Any]) -> None:
         if load_mode == "silent":
             return
         if load_mode == "error":
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "session not found"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "session not found"},
+                }
+            )
             return
         sid = params.get("sessionId")
         cwd = require_absolute(params)
         if not isinstance(sid, str) or not sid or cwd is None:
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "session/load invalid params"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "session/load invalid params"},
+                }
+            )
             return
         data = load_session(sid)
         if data is None:
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "session not found"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "session not found"},
+                }
+            )
             return
         if norm_dir(str(data.get("cwd") or "")) != norm_dir(cwd):
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "session cwd mismatch"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "session cwd mismatch"},
+                }
+            )
             return
         mark_active(sid)
         current_session = sid
@@ -338,11 +680,35 @@ def handle(msg: dict[str, Any]) -> None:
         sid = current_session or str(params.get("sessionId") or "")
         data = load_session(sid) if sid else None
         if data is None or not is_active(sid):
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "no active session"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "no active session"},
+                }
+            )
             return
         text = prompt_text(params)
         data.setdefault("history", []).append(f"reply:{text}")
+        _dsh_on_prompt(sid, data, beh)
         save_session(data)
+        cfg = _dsh_config(beh)
+        context = cfg.get("context") if cfg else None
+        if isinstance(context, dict):
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "used": context.get("used"),
+                            "size": context.get("size"),
+                        },
+                    },
+                }
+            )
         emit_update(sid, f"新内容:{text}")
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
         return
@@ -350,13 +716,25 @@ def handle(msg: dict[str, Any]) -> None:
     if method == "session/close":
         sid = params.get("sessionId")
         if not isinstance(sid, str) or not sid:
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "sessionId required"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "sessionId required"},
+                }
+            )
             return
         unmark_active(sid)
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
         return
 
-    send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unsupported: {method}"}})
+    send(
+        {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "error": {"code": -32601, "message": f"unsupported: {method}"},
+        }
+    )
 
 
 try:

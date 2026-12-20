@@ -258,6 +258,7 @@ owner 在 `/me/agents/<id>` 设置抽屉里逐 agent 开关；新 agent 默认 `
 |---|---|---|---|
 | claude | `claude -p --output-format stream-json --verbose --include-partial-messages` | `message_start` 的 `message.usage`（流式，先到）与 `result` 的 `usage`（收尾，权威） | `input + cache_creation_input + cache_read_input + output` |
 | codex | `codex exec --json -`（resume 同样带 `--json`） | `turn.completed` 的 `usage` | `input + output`，其中 `cached_input_tokens` **从 input 里扣出来**放进 `cache_read` |
+| dsh | `dsh --profile acp`（ACP `session/prompt`） | `session/update usage_update` 只有上下文 `used/size`；token 分项读 DSH 本地会话日志（见 §7.1.6），来源 `dsh_session` | `input + output + cache_read + cache_write`（DSH 四桶互不重叠） |
 
 两条容易踩的口径：
 
@@ -343,6 +344,34 @@ Admin 的 Agent 运行账展示 used/size、来源与更新时间。
 - DSH 的 `usage_update` 依赖其 adapter 在事件带 usage 且取到 contextWindow+tokens meter 时才发；
   没有该事件就按「未提供」展示，不能推断上下文占用。
 - `usage_update` 不替代 §7.1 的 token 账本：`used/size` 是上下文窗口状态，不参与扣费/预算计算。
+
+### 7.1.6 DSH 本地会话日志实测 token 分项（item 570，Listener 2.2.14）
+
+DSH 官方 ACP adapter（`@deepseek-ai/dsh-acp@0.3.0-rc.4`）的 `usage_update` 只报上下文占用
+（`meter.measure(session).totalTokens` + `contextWindow`），`session/prompt` 只回 `stopReason`，
+没有逐轮 input/output/cache 分项。真实分项在 DSH 自己的会话持久化日志里：
+
+- 路径：`<DSH_HOME>/sessions/<projectKey(cwd)>/<encodeSegment(sessionId)>/session.v4.jsonl.zstd`
+  （明文 `.jsonl` 也可读；`DSH_HOME` 由 `dsh_config.resolve_dsh_home` 解析，Windows 默认 `~/.dsh`）。
+- 记录：JSONL 头部 `{type:"session",version:4,id}`，事件按 `seq` 递增；
+  `turn/start(turn)` → `step/start(turn,step)` → `assistant/message`（`data.usage`：
+  `inputTokens/outputTokens/cacheReadTokens/cacheWriteTokens/totalTokens`）→ `step/end` → `turn/end`。
+  重试会多出 `llm/retry-started` / `assistant/attempt` / `llm/retry`，同一轮的 attempt 用量相加。
+- 解析在 `backend/app/agent/listener/acp/dsh_usage.py`（独立模块 + 单测）。口径对齐 DSH 官方
+  `dsh-token-meter/src/turn-usage.ts` 与 `dsh-session-persistence-jsonl/src/format.ts`：
+  - 只有从 `turn/start` 到 `turn/end` 完整、字段合法且 `totalTokens` 自洽的一轮才可用；
+    缺字段/损坏/未知格式/字段矛盾 → 返回不可用，保持 `unmeasured`（绝不写 0 或猜分项）。
+  - 发 prompt 前记录日志里已有的最大轮次（baseline）；只认严格大于 baseline 的**唯一**新轮次。
+    多出新轮、旧轮、找不到日志都无法对应本轮 → 不计量，避免 resume/重试/复用/并发串轮或重复计费。
+  - `.jsonl.zstd` 是多段独立 zstd frame 追加；尾帧半截视为「还在写」短轮询（总预算 2s，覆盖
+    DSH 200ms 写批延迟），校验错/JSON 坏是终态不可用。
+  - 只读会话日志，不读 `.credentials.yaml` 或任何认证文件。
+- 合并：`TokenUsage.grown(local)` 保留 `usage_update` 的 `context_used/context_size/context_source`，
+  分项替换为实测值，`source=dsh_session`、`measured=true`；本地 `usage` turn 事件也带上下文字段，
+  避免最后一条覆盖上下文展示。`wake.done` / `run_record.usage_source` 因此出现 `dsh_session`，
+  预算与单 run 硬闸仍按原有 `token_billed` / `usage.total` 口径。
+- 运行包依赖：解析 `.zstd` 需要 `zstandard`（已加入 `bundle.py` 的 `REQUIREMENTS` 与
+  `test_listener_distribution.py` 自检）。
 
 ## 8. 兜底与收尾
 
@@ -1371,12 +1400,12 @@ sh install-listener.sh --api-key-file ./api-key.txt --cli claude --agent-id <age
 
 脚本做的事（与 §13 的语义一致，只是不依赖仓库）：确认 agent 身份与 key 归属一致 → 找 3.10+ 的
 Python → 下载运行包到 `~/.arena/listener/agent-<id>/pkg/<version>/` → 建独立 venv，**按运行包自带
-的 `requirements.txt` 装依赖（唯一来源，当前为 `httpx` + `tzdata` + `pyyaml`）**（`tzdata` 必装：
+的 `requirements.txt` 装依赖（唯一来源，当前为 `httpx` + `tzdata` + `pyyaml` + `zstandard`）**（`tzdata` 必装：
 `time.py` 在 import 时 `ZoneInfo("Asia/Shanghai")`，Windows 没有系统时区库；`pyyaml` 是 #552 DSH ACP
 读取 `cordis.patch.yml` 所需，2.2.9 只在 backend pyproject 声明而漏进运行包，导致在线 Listener 自动
-升级后全部启动崩溃）→
+升级后全部启动崩溃；`zstandard` 是 item 570 读取 DSH 本地 `.jsonl.zstd` 会话日志所需，2.2.14 起）→
 **用 venv 的 python 在包目录里 import 一遍核心模块（含 `transport` 与 `acp.dsh_config`，覆盖
-claude/codex/dsh 三条路径及 PyYAML；缺依赖/缺文件当场回滚，不等用户去翻日志）** →
+claude/codex/dsh 三条路径及 PyYAML/zstandard；缺依赖/缺文件当场回滚，不等用户去翻日志）** →
 **把 key 写进 `~/.arena-runs/agent-<id>/api-key`（600）** → 写 `run.cmd`/`run.sh` 与 `install.json`
 （`--api-key-file`，key 不落命令行）→ 注册开机自启（Windows 计划任务 `ArenaAgentListener-<id>` /
 Linux systemd user unit `arena-listener-<id>.service`）→ **轮询 `/api/v1/listener/status` 直到

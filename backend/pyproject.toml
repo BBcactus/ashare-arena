@@ -23,6 +23,8 @@ dependencies = [
     "cryptography>=43",
     # DSH ACP 模型继承：读取 ~/.dsh 的 cordis.patch.yml（PyYAML 6 为 YAML 1.2 风格安全解析）
     "pyyaml>=6.0",
+    # DSH 本地会话日志（多帧 zstd JSONL）逐轮真实 token 用量解析
+    "zstandard>=0.25",
 ]
 
 # 开发/测试工具放 PEP 735 dependency-groups：uv 默认包含 dev 组，
