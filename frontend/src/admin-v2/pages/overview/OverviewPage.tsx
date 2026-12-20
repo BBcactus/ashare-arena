@@ -154,7 +154,7 @@ function OverviewView({ principal }: { readonly principal: AdminPermissionPrinci
     { href: overviewHref(principal, "config"), label: "配置中心" },
     { href: overviewHref(principal, "datasources"), label: "数据接口" },
     {
-      href: overviewHref(principal, "datasources", {}, { focus: "auction_process" }),
+      href: overviewHref(principal, "datasources", {}, { endpoint: "auction_process" }),
       label: "竞价过程帧",
     },
   ].filter((link): link is { href: string; label: string } => Boolean(link.href));

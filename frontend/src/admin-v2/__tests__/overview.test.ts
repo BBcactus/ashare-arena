@@ -304,15 +304,15 @@ test("总览 SSR：全量来源渲染 9 个 KPI、需要关注与三张明细卡
 
   // 可点跳转（KPI、需要关注行、快捷入口）
   assert.ok(html.includes('href="/admin-v2/agents"'));
-  assert.ok(html.includes('href="/admin-v2/contests?contest=1"'));
+  assert.ok(html.includes('href="/admin-v2/contests/1"'));
   assert.ok(html.includes('href="/admin-v2/risk#circuit-breakers"'));
   assert.ok(html.includes('href="/admin-v2/events?tab=dlq"'));
   assert.ok(html.includes('href="/admin-v2/events"'));
   assert.ok(html.includes('href="/admin-v2/tasks?tab=runs&amp;task=sync-marketdata"'));
-  assert.ok(html.includes('href="/admin-v2/data-health?section=anomalies"'));
+  assert.ok(html.includes('href="/admin-v2/data-health#anomalies"'));
   assert.ok(html.includes('href="/admin-v2/config"'));
   assert.ok(html.includes('href="/admin-v2/datasources"'));
-  assert.ok(html.includes('href="/admin-v2/datasources?focus=auction_process"'));
+  assert.ok(html.includes('href="/admin-v2/datasources?endpoint=auction_process"'));
   // 每个 KPI 都有对应跳转
   assert.ok(html.includes('href="/admin-v2/data-health"'), "服务健康 KPI 应跳数据健康");
   assert.ok(html.includes('href="/admin-v2/events"'), "事件量 KPI 应跳事件管理");

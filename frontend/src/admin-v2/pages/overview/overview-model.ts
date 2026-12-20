@@ -482,7 +482,7 @@ export function buildAttentionOverview(
         detail: `warn ${dataHealth.warn} · fail ${dataHealth.fail}`,
         count: dataHealth.issues,
         tone: dataHealth.fail > 0 ? "danger" : "warning",
-        href: overviewHref(principal, "data-health", {}, { section: "anomalies" }),
+        href: overviewHref(principal, "data-health", {}, undefined, "anomalies"),
       });
       total += dataHealth.issues;
     }
@@ -497,7 +497,7 @@ export function buildAttentionOverview(
         label: `待审批报名：${contest.name}`,
         count: pending,
         tone: "warning",
-        href: overviewHref(principal, "contests", {}, { contest: contest.id }),
+        href: overviewHref(principal, "contests", { contestId: contest.id }),
       });
     }
     const rest = contests.pendingByContest
