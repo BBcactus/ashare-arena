@@ -157,6 +157,8 @@ export const qk = {
     ledger: (id: string, filter?: PageFilter) =>
       [ADMIN_V2_QUERY_ROOT, "accounts", "detail", id, "ledger", normalizeQueryFilter(filter)] as const,
     rules: (id: string) => [ADMIN_V2_QUERY_ROOT, "accounts", "detail", id, "rules"] as const,
+    /** 账户页归属人下拉（T2.1 追加）：`GET /admin/principals`，独立于列表缓存。 */
+    principals: () => [ADMIN_V2_QUERY_ROOT, "accounts", "principals"] as const,
   },
 
   agents: {
