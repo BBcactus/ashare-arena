@@ -5,9 +5,9 @@ import {
   type LazyExoticComponent,
   type ReactNode,
 } from "react";
-import { Navigate, Route, Routes, useLocation } from "react-router";
+import { Route, Routes, useLocation } from "react-router";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ADMIN_V2_BASE } from "./paths";
+import { NotFoundPage } from "./pages/errors/NotFoundPage";
 import {
   ADMIN_ROUTES,
   findAdminRouteByName,
@@ -15,15 +15,15 @@ import {
 } from "./routes";
 import { AdminShell } from "./shell/AdminShell";
 import { AdminRouteErrorBoundary } from "./shell/ErrorBoundary";
+import { RequireAdminV2 } from "./shell/RequireAdminV2";
 
 /**
- * admin-v2 应用入口（T0.2）。
+ * admin-v2 应用入口（T0.2 壳；T0.3 接守卫与壳外页）。
  *
  * 只在 `src/App.tsx` 以 `/admin-v2/*` 懒加载挂载；内部用嵌套 `<Routes>`：
- * - `login`（hidden 路由）在壳外、独立整屏错误边界（T0.3 接登录页）；
- * - 其余元数据路由（含 403、详情页）走 `AdminShell` 布局路由，`*` 兜底回运行总览；
- * - 页面组件经 `page-registry` 的 `loadAdminPage` 懒加载，T0.2 注册表为空 → 页面未实现时由
- *   页面级 ErrorBoundary 兜底（不白屏），T0.3+ 往注册表里补页面即可。
+ * - `login`、`403` 两个 hidden 路由在壳外独立渲染（各自整屏）；
+ * - 其它所有路由（含 `*` 404 兜底）统一包在 `RequireAdminV2` 里；
+ * - 通过守卫后进入 `AdminShell` 布局路由，页面经 `page-registry` 懒加载。
  */
 
 type AdminLazyPage = LazyExoticComponent<ComponentType>;
@@ -60,10 +60,24 @@ function AdminRoutePage({ route }: { readonly route: AdminRoute }) {
   );
 }
 
+/** 壳外独立页（登录 / 403）：仍挂整屏错误边界，渲染异常不白屏。 */
+function StandaloneRoutePage({ route }: { readonly route: AdminRoute }) {
+  const location = useLocation();
+  return (
+    <div className="admin-v2-root min-h-screen bg-background text-foreground">
+      <AdminRouteErrorBoundary resetKeys={[location.pathname, location.search]}>
+        <AdminRoutePage route={route} />
+      </AdminRouteErrorBoundary>
+    </div>
+  );
+}
+
+const STANDALONE_ROUTE_NAMES: ReadonlySet<string> = new Set(["login", "forbidden"]);
+
 function buildShellRoutes(): ReactNode[] {
   const nodes: ReactNode[] = [];
   for (const route of ADMIN_ROUTES) {
-    if (route.name === "login") continue;
+    if (STANDALONE_ROUTE_NAMES.has(route.name)) continue;
     if (route.path === "") {
       nodes.push(
         <Route
@@ -92,7 +106,7 @@ function buildShellRoutes(): ReactNode[] {
     }
   }
   nodes.push(
-    <Route key="admin-v2:fallback" path="*" element={<Navigate to={ADMIN_V2_BASE} replace />} />,
+    <Route key="admin-v2:fallback" path="*" element={<NotFoundPage />} />,
   );
   return nodes;
 }
@@ -100,28 +114,26 @@ function buildShellRoutes(): ReactNode[] {
 const SHELL_ROUTES = buildShellRoutes();
 
 export function AdminV2App() {
-  const location = useLocation();
   const loginRoute = findAdminRouteByName("login");
+  const forbiddenRoute = findAdminRouteByName("forbidden");
 
   return (
     <Routes>
       {loginRoute ? (
         <Route
           path={loginRoute.path}
-          element={
-            <div className="admin-v2-root flex min-h-screen items-center justify-center bg-background px-4 py-6 text-foreground">
-              <div className="w-full max-w-[400px]">
-                <AdminRouteErrorBoundary
-                  resetKeys={[location.pathname, location.search]}
-                >
-                  <AdminRoutePage route={loginRoute} />
-                </AdminRouteErrorBoundary>
-              </div>
-            </div>
-          }
+          element={<StandaloneRoutePage route={loginRoute} />}
         />
       ) : null}
-      <Route element={<AdminShell />}>{SHELL_ROUTES}</Route>
+      {forbiddenRoute ? (
+        <Route
+          path={forbiddenRoute.path}
+          element={<StandaloneRoutePage route={forbiddenRoute} />}
+        />
+      ) : null}
+      <Route element={<RequireAdminV2 />}>
+        <Route element={<AdminShell />}>{SHELL_ROUTES}</Route>
+      </Route>
     </Routes>
   );
 }
