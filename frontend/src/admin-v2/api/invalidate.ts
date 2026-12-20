@@ -122,7 +122,14 @@ export type AdminMutationName =
   | "notifications.updateChannelApp"
   | "notifications.importChannelAppEnv"
   | "notifications.testChannelApp"
-  | "notifications.updateChannelIdentity";
+  | "notifications.updateChannelIdentity"
+  // 渠道连接页（T3.2）
+  | "channels.updateApp"
+  | "channels.importAppEnv"
+  | "channels.testApp"
+  | "channels.updateIdentity"
+  | "channels.deleteIdentity"
+  | "channels.retryDelivery";
 
 export type InvalidationResolver = (
   context: AdminInvalidationContext,
@@ -316,6 +323,14 @@ export const ADMIN_MUTATION_INVALIDATIONS: Readonly<
   "notifications.importChannelAppEnv": () => resourceKeys(qk.notifications.all()),
   "notifications.testChannelApp": () => resourceKeys(qk.notifications.all()),
   "notifications.updateChannelIdentity": () => resourceKeys(qk.notifications.all()),
+
+  // 渠道连接页（T3.2）：本页全部 key 在 qk.channels 前缀下，写操作另带审计缓存。
+  "channels.updateApp": () => [qk.channels.all(), qk.audit.all()],
+  "channels.importAppEnv": () => [qk.channels.all(), qk.audit.all()],
+  "channels.testApp": () => [qk.channels.all(), qk.audit.all()],
+  "channels.updateIdentity": () => [qk.channels.all(), qk.audit.all()],
+  "channels.deleteIdentity": () => [qk.channels.all(), qk.audit.all()],
+  "channels.retryDelivery": () => [qk.channels.all(), qk.audit.all()],
 };
 
 export const ADMIN_MUTATION_NAMES = Object.keys(
