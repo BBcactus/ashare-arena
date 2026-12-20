@@ -11,6 +11,26 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 设计系统 B：数据与表单（T0.5，item 590）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S0 第五片，依赖已合并的 T0.1/T0.2 与 T0.4（#416）。在 `frontend/src/admin-v2/` 落数据表格、筛选、详情/表单抽屉与弹窗、字段与 URL/查询/mutation 原语（PR #418）；复用 T0.2 已有的 `shell/CommandMenu.tsx` + `shell/command-model.ts`，不新建第二套命令面板；不改旧 `/admin`、`shell/*`、`App.tsx`、`package.json`，不新增依赖/CSS。
+- **新增（16 文件，均为 `frontend/src/admin-v2/` 下新文件）**：
+  - `api/query-keys.ts`：`ADMIN_V2_QUERY_ROOT="admin-v2"`；`normalizeQueryFilter` 去空值/空串/空数组并排序 key；`qk` 全命名空间（overview/accounts/agents/contests/leaderboard/capital/users/config/risk/datasources/dataHealth/tasks/events/dlq/subscriptions/audit/admins/notifications）。
+  - `api/invalidate.ts`：`AdminMutationName` 全量 union、`ADMIN_MUTATION_INVALIDATIONS` 集中映射表、`ADMIN_MUTATION_NAMES`、`adminInvalidationKeys(name, ctx)`（未知 mutation 直接抛错）。
+  - `api/use-admin-mutation.ts`：`createAdminMutationOptions` 纯构造器 + `useAdminMutation`；成功按 `invalidates(vars, data)` 调用 `queryClient.invalidateQueries`、`successToast`、409 走 `onConflict` 且不弹错误 toast、其余错误统一 `adminErrorMessage`。
+  - `api/use-live-query.ts`：`useLiveQuery` / `liveQueryOptions`（`paused` 时 `refetchInterval: false`，`refetchOnWindowFocus: true`）/ `liveQueryMeta`（`lastUpdatedAt` 与 `isStale`，复用 `isLastUpdatedStale` 的 2× 间隔阈值）。
+  - `api/use-url-list-state.ts`：`useUrlListState` + 纯函数（默认值不进 URL、规范序列化顺序、关键词/筛选变更重置 `page=1`、保留无关 query、非法 page 回落默认、显式清空保留空值）。
+  - `ui/data-table.tsx`：`DataTable`（列定义、可选排序、服务端分页、`mobileLayout="cards"|"scroll"`、右固定操作列 `sticky right-0`、内建 loading/error/empty/ready 四态）+ `nextDataTableSort`/`dataTableAlignClass`/`resolveDataTableError`。
+  - `ui/filter-bar.tsx`：`FilterBar`（搜索 + `MultiSelectFacet` + 「更多筛选」Popover + 仅 active 时显示重置 + 刷新禁用/转圈）+ `toggleFacetValue`（不改原数组）。
+  - `ui/detail-sheet.tsx`：`DetailSheet`（md/lg 两档宽度）与 `.Body` / `.Section`。
+  - `ui/field.tsx`：`Field`（label/hint/error，自动注入 `id`、`aria-invalid`、`aria-describedby` 并去重）+ `fieldControlAria`。
+  - `ui/confirm-dialog.tsx`：`ConfirmDialog`（`requireText`/`requireReason`/`tone`/`error`/`isPending`）+ `canConfirmDialog` 条件纯函数；`danger` 用 `destructive`，错误 `role="alert"` 留在弹窗内。
+  - `ui/form-sheet.tsx`、`ui/form-dialog.tsx`、`ui/form-close-guard.ts`：`FormSheet`（≥3 字段）、`FormDialog`（≤2 字段）、`FormFields`、`useFormCloseGuard`（dirty 关闭触发二次确认 `FORM_DISCARD_COPY`；错误固定 footer 上方 `role="alert"`；提交中双按钮禁用 + `pendingLabel` + `aria-busy`）。
+  - `__tests__/ui-data-forms.test.ts`（33 例）、`__tests__/hooks.test.ts`（24 例）。
+- **验收/取舍**：`DataTable` 四态矩阵（loading 优先于 error/空/数据且不出分页；error 翻译文案 + 请求 ID + 重试；empty 动作/清筛选；ready 卡片降级时 `hideOnMobile` 列仅桌面出现、`aria-sort`、右固定操作列、服务端分页）；`ConfirmDialog` 条件未满足禁用、提交中禁用、错误保留、`tone`；`FormSheet` dirty 关闭确认（纯函数矩阵 + 放弃文案 danger 确认框）；`useUrlListState` 序列化/默认值不进 URL/变更重置 `page=1`；`useAdminMutation` 成功调用 invalidate 映射/409 分离/错误文案；`CommandMenu` 按 principal 只列有权限页面与操作（复用 T0.2 组件）。对照设计 §4.2 未加拖拽列宽/列排序持久化/虚拟滚动，不新增依赖。
+- **验证（本机原始结果，rebase 到 `origin/develop` `41e40400` 后）**：`cd frontend && npm test` → **905 tests / 905 pass / 0 fail**（基线 848 + 本次新增 57 例）；`npm run typecheck`（`tsc -b`）rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 75 图标按钮 / 24 Plus / 10 处命中=存量 10、新增 0）；`npm run build` 成功（`vite v6.4.6`、3042 modules transformed、`✓ built in 10.32s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空；同步更新 `docs/plan/admin-console-redesign-plan.md` §2（T0.5 进行中（PR 待评审）#418）。
+- **未验证/限制**：未做真实浏览器手动点测/四视口截图（本片为设计系统原语，尚未被业务页接入；SSR 下无 DOM 事件，dirty 关闭确认的点击链路由 `formCloseAction` 纯函数矩阵 + 组件标记覆盖）；`DataTable` 卡片降级的真实移动端排版待首个业务页验收；未改 `shell/*` 与 `App.tsx`，后续若调整 `AdminCommandMenu` props 需同步本片测试桩。
+
 ### ✅ 已落地：管理后台 v2 设计系统 A：状态与信息呈现（T0.4，item 589）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S0 第四片，依赖已合并的 T0.1（#413）与 T0.2（#414）。在 `frontend/src/admin-v2/ui/` 落地状态与信息呈现原语（PR #416），供 T0.5 与后续页面统一复用；不改旧 `/admin`、`components/market/data-state.tsx`，不引图表库、不新增依赖/CSS。
