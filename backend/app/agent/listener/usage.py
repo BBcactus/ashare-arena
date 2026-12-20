@@ -59,7 +59,7 @@ class TokenUsage:
     cache_write: int = 0
     measured: bool = False
     #: 数据来源标记，落 `run_record.usage_source`：claude-result / claude-stream /
-    #: codex-turn / claude-stream-cutoff / acp …
+    #: codex-turn / dsh_session / claude-stream-cutoff / cutoff:* / acp / unmeasured / legacy
     source: str = ""
     #: ACP `usage_update` 上报的上下文窗口用量（used/size）。None = 该来源未提供，
     #: **不是 0**；只有 adapter 实际发了这两个整数才带。

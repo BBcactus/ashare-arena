@@ -125,8 +125,9 @@ key 只从 `--api-key-file` 或 `--api-key` 来，**不接受环境变量**；�
 # 后暴露的第二个装完即崩点）。Linux/macOS 装了也只是无害地提供同一份数据。
 # 依赖清单必须覆盖运行包源码里的全部第三方顶层 import（由 test_listener_distribution 的
 # 静态门禁守住）：漏一个就是「开发机 venv 里碰巧有，用户机器装完即崩」。PyYAML 是 DSH ACP
-# 读取 cordis.patch.yml 用的（#552 引入，2.2.9 漏进本清单导致在线 Listener 升级后全崩）。
-REQUIREMENTS = "httpx>=0.27\ntzdata>=2024.1\npyyaml>=6.0\n"
+# 读取 cordis.patch.yml 用的（#552 引入，2.2.9 漏进本清单导致在线 Listener 升级后全崩）；
+# zstandard 是 DSH 本地会话日志（多帧 zstd JSONL）解析真实 token 用量用的（item 570）。
+REQUIREMENTS = "httpx>=0.27\ntzdata>=2024.1\npyyaml>=6.0\nzstandard>=0.25\n"
 
 #: 不打进包里：本仓库专用的安装器（分发侧由 install.ps1 / install.sh 负责）
 EXCLUDED = {"bundle.py", "install_scripts.py", "installer.py"}

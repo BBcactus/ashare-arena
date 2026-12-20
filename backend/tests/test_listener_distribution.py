@@ -171,6 +171,7 @@ def test_zip_is_self_contained() -> None:
     assert "httpx" in requirements
     assert "tzdata" in requirements
     assert "pyyaml" in requirements.lower()
+    assert "zstandard" in requirements.lower()
     assert "mcp" not in requirements.lower()
     # 开发用的安装器不该混进运行包
     assert "app/agent/listener/installer.py" not in names

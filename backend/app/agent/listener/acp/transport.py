@@ -37,6 +37,13 @@ from app.agent.domain.web_gate import (
 )
 from app.agent.listener import __version__
 from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
+from app.agent.listener.acp.dsh_config import resolve_dsh_home
+from app.agent.listener.acp.dsh_usage import (
+    DSH_USAGE_WAIT_SECONDS,
+    DshTurnBaseline,
+    read_dsh_turn_baseline,
+    wait_dsh_turn_usage,
+)
 from app.agent.listener.acp.session_protocol import (
     AcpSessionCapabilities,
     claude_acp_session_meta,
@@ -1089,14 +1096,18 @@ class AcpMapper:
 def token_usage_of(payload: Mapping[str, Any]) -> TokenUsage:
     used = payload.get("context_used")
     size = payload.get("context_size")
-    has_context = (
-        isinstance(used, int)
-        and not isinstance(used, bool)
-        and used >= 0
-        and isinstance(size, int)
-        and not isinstance(size, bool)
-        and size > 0
+    context_used = (
+        used
+        if isinstance(used, int) and not isinstance(used, bool) and used >= 0
+        else None
     )
+    context_size = (
+        size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else None
+    )
+    if context_used is None or context_size is None:
+        context_used = None
+        context_size = None
+    has_context = context_used is not None and context_size is not None
     at = payload.get("context_updated_at")
     return TokenUsage(
         input=_int(payload.get("input_tokens")),
@@ -1105,8 +1116,8 @@ def token_usage_of(payload: Mapping[str, Any]) -> TokenUsage:
         cache_write=_int(payload.get("cache_write_tokens")),
         measured=bool(payload.get("measured")),
         source="acp",
-        context_used=int(used) if has_context else None,
-        context_size=int(size) if has_context else None,
+        context_used=context_used,
+        context_size=context_size,
         context_source="acp_usage_update" if has_context else "",
         context_at=(
             float(at)
@@ -1489,6 +1500,10 @@ async def run_acp_streaming(
     session_created = False
     config_defaults: dict[str, str | bool] = {}
     config_override_applied = False
+    # item 570：DSH 官方 ACP 不报逐轮分项，从本地会话日志按轮读取实测 token；
+    # 只在 DSH 路径启用，基线在发 prompt 前记录（不可用/损坏 → 保持未计量）。
+    dsh_home: Path | None = resolve_dsh_home(env=full_env) if cli == "dsh" else None
+    dsh_baseline: DshTurnBaseline | None = None
 
     async def write_message(message: Mapping[str, Any]) -> None:
         if process.stdin is None or process.stdin.is_closing():
@@ -2263,6 +2278,13 @@ async def run_acp_streaming(
             # 生成）没有预置。补一行可读的降级说明，避免 agent 把旧会话的进度当仍然有效。
             # 必须放在动态段选择之后：否则 system 通道成功时会用 prompt_dynamic 覆盖掉它。
             prompt_text = f"{prompt_text}{LOAD_FAILED_NOTICE}"
+        if dsh_home is not None and acp_session_id:
+            dsh_baseline = await asyncio.to_thread(
+                read_dsh_turn_baseline,
+                sessions_root=dsh_home / "sessions",
+                cwd=cwd,
+                session_id=acp_session_id,
+            )
         status["prompt_started"] = True
         prompt_future = asyncio.ensure_future(
             request(
@@ -2330,6 +2352,29 @@ async def run_acp_streaming(
                     acp_session_id,
                     redact_secrets(str(exc)) or exc.__class__.__name__,
                 )
+        # item 570：DSH 的逐轮真实分项只在本地会话日志里（session/close 已冲刷，
+        # 正常路径直接可读）；失败/超时轮不强读，拿不到就保持未计量。
+        if (
+            dsh_home is not None
+            and dsh_baseline is not None
+            and acp_session_id
+            and not usage.measured
+            and not status["error"]
+            and not status["timed_out"]
+        ):
+            local_usage = await wait_dsh_turn_usage(
+                sessions_root=dsh_home / "sessions",
+                cwd=cwd,
+                session_id=acp_session_id,
+                baseline=dsh_baseline,
+                timeout=DSH_USAGE_WAIT_SECONDS,
+            )
+            if local_usage is not None:
+                usage = usage.grown(local_usage.usage)
+                if on_usage is not None:
+                    await on_usage(usage)
+                if on_usage_event is not None:
+                    await on_usage_event(local_usage.event_payload(usage))
     except _AcpRpcError as exc:
         status["error"] = redact_secrets(str(exc))
         status["error_code"] = classify_error(str(exc))
