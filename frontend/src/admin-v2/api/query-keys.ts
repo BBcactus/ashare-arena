@@ -242,6 +242,15 @@ export const qk = {
     gaps: () => [ADMIN_V2_QUERY_ROOT, "data-health", "gaps"] as const,
   },
 
+  /** 策略管理（T2.9 追加）：角色列表 / 打法列表 / 打法详情（列表不含 template）。 */
+  strategy: {
+    all: () => [ADMIN_V2_QUERY_ROOT, "strategy"] as const,
+    roles: () => [ADMIN_V2_QUERY_ROOT, "strategy", "roles"] as const,
+    playbooks: () => [ADMIN_V2_QUERY_ROOT, "strategy", "playbooks"] as const,
+    playbook: (key: string) =>
+      [ADMIN_V2_QUERY_ROOT, "strategy", "playbooks", "detail", key] as const,
+  },
+
   tasks: {
     all: () => [ADMIN_V2_QUERY_ROOT, "tasks"] as const,
     list: (filter?: QueryFilter) =>

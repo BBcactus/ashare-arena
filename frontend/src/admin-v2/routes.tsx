@@ -148,7 +148,7 @@ const ROUTE_DEFINITIONS = [
     label: "策略管理",
     icon: Target,
     // 后端 strategy 管理路由只认管理员会话，未挂 require_admin。
-    implemented: false,
+    implemented: true,
   },
   {
     name: "agent-tasks",
