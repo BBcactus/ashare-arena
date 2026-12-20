@@ -118,10 +118,10 @@ export const AGENT_DETAIL_GROUPS: readonly AgentDetailGroup[] = [
     label: "凭据与账单",
     leaves: [
       { value: "apikeys", label: "凭据", migrated: true },
-      { value: "runs", label: "运行账", migrated: false },
-      { value: "cost", label: "成本", migrated: false },
-      { value: "context", label: "上下文", migrated: false },
-      { value: "memory", label: "记忆", migrated: false },
+      { value: "runs", label: "运行账", migrated: true },
+      { value: "cost", label: "成本", migrated: true },
+      { value: "context", label: "上下文", migrated: true },
+      { value: "memory", label: "记忆", migrated: true },
     ],
   },
   {
