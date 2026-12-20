@@ -131,7 +131,7 @@ code_anchor: frontend/src/App.tsx
 | T2.4 排行榜 | 进行中（PR 待评审） | #429 | — |
 | T2.3 比赛管理 | 进行中（PR 待评审） | #432 | — |
 | T2.10 任务管理 | 进行中（PR 待评审） | #431 | — |
-| T3.3 审计日志 | 进行中（PR 待评审） | #PRNUM | — |
+| T3.3 审计日志 | 进行中（PR 待评审） | #435 | — |
 | T3.4 管理员账号 | 进行中（PR 待评审） | #434 | — |
 | T2.7 … T5.2 | 未开始 | — | — |
 
@@ -161,7 +161,7 @@ code_anchor: frontend/src/App.tsx
 | 18 | 渠道连接 `AdminChannelsPage.tsx`(821) | Provider 卡(挂载/最近投递/计数)；绑定/身份/投递三 tab；分页；编辑凭据；解绑身份；去配置 | `ChannelsPage` · `/admin-v2/channels?tab=` | 读 `notification:notification:read`（写 `notification:notification:write`；平台应用凭据 `notification:*`） | 内链改 v2；9 列表卡片降级；错误统一 | T3.2 |
 | 19 | 任务管理 `AdminTasksPage.tsx`(530) | 调度任务列表/run_now/pause/resume/确认；执行历史筛选分页；15s/30s 轮询 | `TasksPage` · `/admin-v2/tasks?tab=` | 读 `task:job:read`（立即运行 `task:job:run`；暂停/恢复 `task:job:pause`） | `?tab=tasks|runs`；旧语义文案保留（run/pause/resume toast、失败前缀、toggle reason）；错误改行/按钮就近 + `role="alert"`；执行历史 `?task=&page=` 进 URL（支持总览深链 `?tab=runs&task=<slug>`）；15s/30s 轮询 + `LastUpdated`；按 `canRun/canPause/busy` 禁用/隐藏写按钮并给原因；1024 列压缩 + 结果列限宽（`max-w-[200px] xl:max-w-[320px]`）、375 卡片降级 | T2.10（进行中，PR #431） |
 | 20 | 任务板 `AdminAgentTasksPage.tsx`(227) | 派活列表；搜索；状态分段；分页 | `AgentTasksPage` · `/admin-v2/agent-tasks` | 读 `agent:agent:read`（后端无 `agent:task:*` 权限点） | 更名「Agent 任务」（术语表同步）；搜索/状态分段/分页进 URL（`?q=&status=&page=`）；后端无任务详情接口 → 只做列表 parity、不新增详情页；不轮询（聚焦刷新 + 手动刷新）；长文本列限宽（1024 五列不横向溢出） | T2.11（进行中，PR #426） |
-| 21 | 审计日志 `AdminAuditPage.tsx`(422)+`AdminAuditTraceSheet.tsx`(249) | 检索(action/起止)；行展开；trace 抽屉；导出 csv/jsonl(5 万上限)；分页 | `AuditPage` · `/admin-v2/audit?action=&from=&to=&page=` | `audit:log:read` / `audit:log:export` | 更多筛选（来源/结果）；action 候选 datalist + 起止时间 + 分页进 URL；`?action=` 直达预填；行展开保留（`DataTable` 追加 `expandedKeys`/`renderExpandedRow`）；导出 `ConfirmDialog` 选格式/条数/5 万上限 + 提交中禁用 + 错误 `adminErrorMessage`，`audit:log:export` 才显示入口；trace 用 `DetailSheet` v2 重写（合并时间线/摘要/截断）；不轮询（聚焦刷新 + 手动刷新） | T3.3（进行中，PR #PRNUM） |
+| 21 | 审计日志 `AdminAuditPage.tsx`(422)+`AdminAuditTraceSheet.tsx`(249) | 检索(action/起止)；行展开；trace 抽屉；导出 csv/jsonl(5 万上限)；分页 | `AuditPage` · `/admin-v2/audit?action=&from=&to=&page=` | `audit:log:read` / `audit:log:export` | 更多筛选（来源/结果）；action 候选 datalist + 起止时间 + 分页进 URL；`?action=` 直达预填；行展开保留（`DataTable` 追加 `expandedKeys`/`renderExpandedRow`）；导出 `ConfirmDialog` 选格式/条数/5 万上限 + 提交中禁用 + 错误 `adminErrorMessage`，`audit:log:export` 才显示入口；trace 用 `DetailSheet` v2 重写（合并时间线/摘要/截断）；对象列限宽 `max-w-[13rem] break-all`（1280 不溢出，1024 表格容器内横向滚动）；不轮询（聚焦刷新 + 手动刷新） | T3.3（进行中，PR #435） |
 | 22 | 管理员账号 `AdminAdminsPage.tsx`(646) | 列表搜索；新建；编辑(角色/锁定)；重置密码(一次性)；强制下线；删除(输用户名、最后超管保护) | `AdminsPage` · `/admin-v2/admins` | `*`（`require_admin("*")`，仅 super_admin） | 行操作收 `⋯`；错误入弹窗；禁用原因行内可见（等价 Tooltip）+ title/aria-label；aria 补齐 | T3.4（进行中，PR #434） |
 | 23 | 403 `AdminForbiddenPage.tsx`(30) | 无权限页（现状不可达） | `ForbiddenPage` · `/admin-v2/403` | — | 权限不足或 `/admin/me` 403 真实可达（壳外路由）；`StatePage` 显示所需权限点；不跳登录、不渲染业务数据 | T0.3 |
 | 24 | 登录/强制改密 `AdminLoginPage.tsx`(115)+`require-admin.tsx` | 登录；首登强制改密；登录失效回跳 | `LoginPage`/`ForcePasswordChange` · `/admin-v2/login` | — | 显示密码切换；429 `Retry-After`/envelope 倒计时并禁用提交；`next` 仅站内白名单并保留完整 path+search；错误走 `adminErrorMessage`；改密 ≥12 位后清缓存回登录页 `?changed=1` | T0.3 |

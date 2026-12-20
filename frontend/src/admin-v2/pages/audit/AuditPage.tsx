@@ -337,7 +337,7 @@ function buildAuditColumns(options: {
       id: "subject",
       header: "对象",
       cell: (row) => (
-        <span className="text-xs">
+        <span className="block max-w-[13rem] break-all text-xs">
           {auditSubjectText(row.subject_type, row.subject_id)}
         </span>
       ),
