@@ -34,6 +34,7 @@ export const ADMIN_PAGE_REGISTRY: Readonly<
   tasks: () => import("./pages/tasks/TasksPage"),
   agents: () => import("./pages/agents/AgentsPage"),
   "agent-detail": () => import("./pages/agents/AgentDetailPage"),
+  admins: () => import("./pages/admins/AdminsPage"),
 };
 
 export async function loadAdminPage(name: AdminRouteName): Promise<AdminPageModule> {

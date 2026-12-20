@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 管理员账号页（T3.4，item 612）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S3 页，依赖 T0.* 已满足。在 `frontend/src/admin-v2/` 落地 `/admin-v2/admins`（parity #22，旧 `AdminAdminsPage.tsx`(646)）；旧 `/admin` 仍默认可用，不改 RBAC 模型/后端保护，不新增管理员角色，不新增依赖/CSS。
+- **新增/改动（均在 `frontend/src/admin-v2/`）**：
+  - `pages/admins/admins-model.ts`：状态/角色口径、关键字筛选（用户名/显示名/中文角色名）、客户端分页夹页、空态文案；最后启用中超管/自己的锁定判定、`deleteBlockedReason`（不能删除自己 / 不能删除最后一个启用中的超管）、删除/重置/强制下线 impact 原文；新建/编辑表单校验与差异提交（仅发变化字段，显示名清空不算改动）；旧 toast 与 403 错误文案逐字保留。
+  - `pages/admins/AdminDialogs.tsx`：新建 `FormDialog`（密码 `type="password"` + Eye/EyeOff 显示切换、`autoComplete="new-password"`、留空自动生成；默认角色 `operator`；`successToast` 临时密码存在时留空、弹一次性凭据），编辑 `FormDialog`（首帧即按 target 初始化，按 id 重置；最后超管禁用非超管角色与停用，`title` + `aria-label` + 描述写明原因；无改动禁用保存），重置密码/强制下线/删除 `ConfirmDialog`（删除 `tone="danger"` + `requireText` 输用户名；错误在弹窗内 `role="alert"`，`toastOnError: false`），一次性凭据 `Dialog`（只读等宽 `Input` + `CopyButton`，凭据只存内存 state、关闭清空）。
+  - `pages/admins/AdminsPage.tsx`：`useUrlListState({keywordParam:"q"})` 驱动 `?q=&page=`；`DataTable` 六列（管理员 + 「我」徽标/显示名、角色/描述、状态 + 锁定至、最近登录、创建、`⋯` 行操作）+ `mobileLayout="cards"`；行操作收进 `DropdownMenu`（编辑为主操作；重置密码/强制下线/删除进菜单；删除禁用原因行内 `data-slot="admin-action-reason"` 可见并写入 `title`/`aria-label`）；六态沿用 `PageHeader`/`LastUpdated`/`FilterBar`/骨架/`ErrorState`/stale + 「非最新」/`UpdatingNotice`/空态区分；错误统一 `adminErrorMessage`。
+  - `__tests__/admins.test.ts`（15 项）：model 纯函数、旧 toast/403 语义（`已创建管理员 newadmin`/`已更新管理员 alice`/`已强制下线管理员 alice：2 个会话已下线`/`已删除管理员 bob`/`重置密码失败（alice）：当前管理员没有这个操作的权限…`）、列表与 `⋯` 菜单、禁用原因可见 + aria、URL 筛选分页、四态、各弹窗结构/aria/禁用态、路由与查询键注册。
+  - 共享文件：`page-registry.ts` 仅追加 `admins` 一行；`routes.tsx` 仅把 `admins` 的 `implemented: false` 改为 `true`。共享组件变更：无（`ui/*`、`query-keys.ts`、`invalidate.ts` 未改，现有 admins 命名空间/失效条目直接复用）。
+- **验证（本机原始结果）**：`npm run typecheck` 通过；`npm run lint` 时间出口 `0 处违规`、UI 标准 `10 处命中（存量 10，新增 0）`；`npm run build` `✓ built in 13.05s`（`AdminsPage-*.js 17.67 kB │ gzip: 6.04 kB`）；`npm test` `tests 1215 / pass 1215 / fail 0`；`python scripts/check_docs.py` `0 error(s), 0 warning(s)`；`check_changelog_monotonic` `[OK] 原有段落一段不少`；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
+- **四视口核对**：SSR 测试覆盖桌面表格与 `data-mobile-layout="cards"` 接线；本机未起 dev server/无 ego-browser，未做 1440/1280/1024/375 真实浏览器截图与实机走查（剩余风险，合并后建议用超管账号在运行中 `/admin-v2/admins` 过一遍，重点 1024 六列压缩与 375 卡片/`⋯` 菜单）。
+- **未验证/限制**：未改后端与旧 `/admin`；防越权仍由后端 `require_admin("*")` 与用例层「最后超管/不能删自己」唯一强制，前端仅做呈现。
+
 ### ✅ 已落地：管理后台 v2 Agent 列表 + 详情壳 + 第一组 tab（T2.6，item 603）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S2 运营与 Agent 页，依赖 S0 设计系统/壳与 T1 数据契约已合入。在 `frontend/src/admin-v2/` 落地 `/admin-v2/agents` 与 `/admin-v2/agents/:agentId?tab=`，对齐旧 `AdminAgentsPage.tsx`(1304) 的 parity #7/#8 第一组 tab（概览、风控、规则、凭据、审计）；其余 tab 留 T2.7/T2.8。不迁其余 tab、不改 Agent 状态机、不改后端 PATCH 合同、不改旧 `/admin`（默认仍走旧页，旧页不依赖 v2）；不新增依赖/CSS。
