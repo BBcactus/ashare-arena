@@ -2,7 +2,7 @@
 title: 事件订阅、投递与消费
 aliases: [事件流转, Event Subscription Flow]
 status: living
-updated: 2026-12-10
+updated: 2026-12-20
 tags: [doc/reference, domain/shared, domain/events, domain/agent]
 code_anchor: [backend/app/shared/events, backend/app/notification/application/dispatch.py, backend/app/agent/listener/daemon.py]
 ---
@@ -101,8 +101,8 @@ owner 通过 `GET/PUT /api/v1/my/agents/{id}/subscription` 读取或整条替换
 | 2 | `origin == agent:{本 Agent ID}`，且从事实入库至匹配不足 60 秒 | 记 `reflow`，避免动作立即叫醒自己。 |
 | 3 | `agent.*` 有合法 `payload.agent_id` 时限该 Agent；`trading.*` / `risk.*` 有合法 `account_id` 且装配了受众查询时，限绑定未撤销且状态 active 的 Agent | 范围外为 `scoped_out`。空受众集合导致零唤醒；缺 ID、ID 无效或未装配账户查询时，仍在其他已匹配者中分发。其他前缀不会仅因带 `agent_id` 而自动定向；`subject_id` 本身也不选收件人。 |
 | 4 | 非 P0 先过静默，再过每日唤醒数与 Agent 日 token 限额 | 分别记 `quiet_hours`、`wake_budget`、`token_budget`。日界线取上海零点，用 `wake_queue.created_at` 计新增唤醒，用 `run_record.started_at` 归日并求和 `token_billed`。**资讯例外**：命中静默的资讯批不跳过，改为累计到静默结束（`run_after=quiet_until`），追加不占新名额、也不写 `subscription_skip`；其余类型静默照样只落库。 |
-| 5 | 普通非 P0 如设置同类冷却，则查该 Agent 最近同类队列行的创建时间；随后查同类是否仍有 `queued` 行 | 冷却记 `wake_cooldown`，已有待领项记 `coalesced`；后来的事实仍可查，窗口结束不会自动补投。单聊的 P0 `human.directive` 也合并，群聊带 `room_id` 的 P0 指令逐条入队。 |
-| 6 | 创建该 Agent 的队列项 | 唯一键 `(event_id, agent_id)` 防同一事实为同一 Agent 重复入队；冲突记 `enqueue_conflict`。普通事件 `run_after = 发布时刻 + coalesce_ms`。 |
+| 5 | 普通非 P0 如设置同类冷却，则查该 Agent 最近同类队列行的创建时间；随后查同类是否仍有 `queued` 行 | 冷却记 `wake_cooldown`，已有待领项记 `coalesced`；后来的事实仍可查，窗口结束不会自动补投。未带队列标记的直投单聊 P0 `human.directive` 也合并；服务端持久队列派发的指令带 `payload.queue_dispatched=true`，不合并也不延迟（首条立即到期，后续在队列里按 FIFO 逐条/按模式合并），群聊带 `room_id` 的 P0 指令逐条入队。 |
+| 6 | 创建该 Agent 的队列项 | 唯一键 `(event_id, agent_id)` 防同一事实为同一 Agent 重复入队；冲突记 `enqueue_conflict`。普通事件 `run_after = 发布时刻 + coalesce_ms`；`human.directive` 例外固定 `run_after = 发布时刻`（队列派发首条立即响应，不等待抖动窗口）。 |
 
 发布回执的 `woken_agents` 表示新建了队列项，`batched_agents` 表示加入已有资讯唤醒，两者都早于 CLI 开始执行。`PublishReceipt.skipped_reasons` 和日志保留跳过原因，通用发布 HTTP 回执返回 Agent 列表。owner 历史只保存受众内可披露的跳过，不会因为别人订了同类事件就给其订阅页留一行。
 

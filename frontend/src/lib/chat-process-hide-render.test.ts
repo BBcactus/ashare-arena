@@ -744,3 +744,182 @@ test("移动端（375px）版面：成功隐藏不残留摘要行，可见过程
   assertProcessVisible(shown, "移动端可见过程");
   assert.match(shown, /class="flex w-full min-w-0 flex-col gap-1"/);
 });
+
+test("历史消息按当前设置派生：回放停滞 streaming/error 不阻止隐藏，开关来回切换即时生效", () => {
+  const staleStates = [
+    { ...STREAMING_STATE, batchId: "turn-done-1" },
+    { ...ERROR_STATE, batchId: "turn-done-1" },
+  ];
+  for (const stale of staleStates) {
+    // 私聊历史消息：持久化正文 + meta.blocks + 不完整的回放状态
+    setDisplay({ hideProcessOnEnd: true });
+    const dmHidden = renderDm({
+      content: "答复正文",
+      blocks: META_BLOCKS,
+      turnState: stale,
+      agentId: AGENT_ID,
+    });
+    assertProcessHidden(dmHidden, `DM 历史（${stale.status}）`);
+    assert.match(dmHidden, /答复正文/);
+
+    // 群聊历史消息：同一口径
+    const roomHidden = renderRoom(
+      [roomUserMessage(), roomAgentMessage()],
+      new Map([["turn-done-1", stale]])
+    );
+    assertProcessHidden(roomHidden, `群聊历史（${stale.status}）`);
+    assert.match(roomHidden, /答复正文/);
+
+    // 关闭「完成后隐藏过程」→ 历史消息的过程立即重新显示
+    setDisplay({ hideProcessOnEnd: false });
+    assertProcessVisible(
+      renderDm({
+        content: "答复正文",
+        blocks: META_BLOCKS,
+        turnState: stale,
+        agentId: AGENT_ID,
+      }),
+      `DM 历史关闭隐藏（${stale.status}）`
+    );
+    assertProcessVisible(
+      renderRoom(
+        [roomUserMessage(), roomAgentMessage()],
+        new Map([["turn-done-1", stale]])
+      ),
+      `群聊历史关闭隐藏（${stale.status}）`
+    );
+
+    // 再打开 → 历史消息再次隐藏（不能只对最新消息生效）
+    setDisplay({ hideProcessOnEnd: true });
+    assertProcessHidden(
+      renderDm({
+        content: "答复正文",
+        blocks: META_BLOCKS,
+        turnState: stale,
+        agentId: AGENT_ID,
+      }),
+      `DM 历史重新隐藏（${stale.status}）`
+    );
+    assertProcessHidden(
+      renderRoom(
+        [roomUserMessage(), roomAgentMessage()],
+        new Map([["turn-done-1", stale]])
+      ),
+      `群聊历史重新隐藏（${stale.status}）`
+    );
+  }
+});
+
+test("显示思考/工具开关对历史与最新消息即时一致：关思考仍保留工具和正文，重新打开恢复", () => {
+  const stale = { ...STREAMING_STATE, batchId: "turn-done-1" };
+  const props = {
+    content: "答复正文",
+    blocks: META_BLOCKS,
+    turnState: stale,
+    agentId: AGENT_ID,
+  };
+  setDisplay({ hideProcessOnEnd: false, showThinking: false });
+  for (const [label, html] of [
+    ["DM 历史", renderDm(props)],
+    [
+      "群聊历史",
+      renderRoom(
+        [roomUserMessage(), roomAgentMessage()],
+        new Map([["turn-done-1", stale]])
+      ),
+    ],
+  ] as const) {
+    assert.doesNotMatch(html, /先看行情再决定/, `${label}: 思考正文隐藏`);
+    assert.doesNotMatch(html, /思考（7 字）|思考中…/, `${label}: 思考标题隐藏`);
+    assert.match(html, /查报价/, `${label}: 工具卡仍显示`);
+    assert.match(html, /答复正文/, `${label}: 正文不能丢`);
+  }
+
+  // 再打开思考开关：历史消息即时恢复思考块
+  setDisplay({ hideProcessOnEnd: false, showThinking: true });
+  assert.match(
+    renderDm(props),
+    /思考（7 字）|思考中…/,
+    "DM 历史重新打开思考"
+  );
+  assert.match(
+    renderRoom(
+      [roomUserMessage(), roomAgentMessage()],
+      new Map([["turn-done-1", stale]])
+    ),
+    /思考（7 字）|思考中…/,
+    "群聊历史重新打开思考"
+  );
+});
+
+test("进行中关闭思考/工具：私聊与群聊都保留等待反馈，不暴露被关闭的过程", () => {
+  const claimedTurn = {
+    batch_id: "turn-live-1",
+    started_at: new Date(NOW - 5_000).toISOString(),
+    turn_index: 1,
+  };
+  // 只有思考、还没正文：关闭思考后不能空白干等
+  const thinkingOnly: TurnStreamState = {
+    ...STREAMING_STATE,
+    text: "",
+    thinking: THINKING_TEXT,
+    tools: [],
+    progress: null,
+  };
+  // 只有工具、还没正文：关闭工具后不能空白干等
+  const toolsOnly: TurnStreamState = {
+    ...STREAMING_STATE,
+    text: "",
+    thinking: "",
+    tools: [TOOL],
+    progress: null,
+  };
+
+  setDisplay({ hideProcessOnEnd: false, showThinking: false });
+  const dmThinkingOff = renderToStaticMarkup(
+    createElement(StreamingBubble, {
+      stream: thinkingOnly,
+      activeTurn: claimedTurn as never,
+    })
+  );
+  assert.match(dmThinkingOff, /思考中…/, "DM 关思考等待占位");
+  assert.doesNotMatch(dmThinkingOff, /先看行情再决定/);
+  const dmThinkingOffToolsOff = renderToStaticMarkup(
+    createElement(StreamingBubble, {
+      stream: toolsOnly,
+      activeTurn: claimedTurn as never,
+    })
+  );
+  // showThinking=false 时工具仍开（showTools 默认 true），工具卡是可见过程，不重复占位
+  assert.match(dmThinkingOffToolsOff, /查报价/);
+  assert.doesNotMatch(dmThinkingOffToolsOff, /思考中…/);
+
+  const roomThinkingOff = renderRoom(
+    [roomUserMessage()],
+    new Map([["turn-live-1", thinkingOnly]]),
+    new Map([["turn-live-1", AGENT_ID]])
+  );
+  assert.match(roomThinkingOff, /思考中…/, "群聊关思考等待占位");
+  assert.doesNotMatch(roomThinkingOff, /先看行情再决定/);
+
+  setDisplay({
+    hideProcessOnEnd: false,
+    showThinking: false,
+    showTools: false,
+  });
+  const dmAllOff = renderToStaticMarkup(
+    createElement(StreamingBubble, {
+      stream: toolsOnly,
+      activeTurn: claimedTurn as never,
+    })
+  );
+  assert.match(dmAllOff, /思考中…/, "DM 思考/工具都关等待占位");
+  assert.doesNotMatch(dmAllOff, /查报价/);
+  const roomAllOff = renderRoom(
+    [roomUserMessage()],
+    new Map([["turn-live-1", toolsOnly]]),
+    new Map([["turn-live-1", AGENT_ID]])
+  );
+  assert.match(roomAllOff, /思考中…/, "群聊思考/工具都关等待占位");
+  assert.doesNotMatch(roomAllOff, /查报价/);
+});

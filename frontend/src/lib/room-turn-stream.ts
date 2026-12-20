@@ -10,8 +10,10 @@
  * 管理：状态归约复用单聊的 `applyTurnEvent`（纯函数），渲染侧按「消息是否已物化」交棒。
  */
 import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
 import type { RoomTurnTarget } from "@/lib/room-turn-targets";
+import { invalidateTurnFinishedQueries } from "@/lib/turn-finish-invalidation";
 import { streamTurnEvents } from "@/lib/turn-stream";
 import { applyTurnEvent, createTurnState } from "@/lib/turn-events";
 import type { TurnStreamState } from "@/lib/turn-events";
@@ -38,6 +40,7 @@ export function useRoomTurnStreams(
   const [states, setStates] = useState<ReadonlyMap<string, TurnStreamState>>(
     () => new Map(),
   );
+  const qc = useQueryClient();
   const controllersRef = useRef(new Map<string, AbortController>());
   const finishedRef = useRef(new Set<string>());
   const scopeRef = useRef(scopeKey);
@@ -84,6 +87,8 @@ export function useRoomTurnStreams(
         if (idle !== undefined) window.clearInterval(idle);
         controller.abort();
         patch(next);
+        // 流断了/超时也算终态：让消息与模型选择从服务端重新收敛（群聊 item 561 口径）
+        invalidateTurnFinishedQueries(qc, agentId);
       };
 
       // 重新挂流时从空状态开始：`delta` 是增量拼接，残留旧正文会重复
@@ -123,6 +128,8 @@ export function useRoomTurnStreams(
             controllers.delete(batchId);
             if (idle !== undefined) window.clearInterval(idle);
             controller.abort();
+            // 群聊同样在终态刷新消息 / 活跃状态 / 该 agent 的模型选择
+            invalidateTurnFinishedQueries(qc, agentId);
           }
         },
       }).catch((error: unknown) => {
@@ -134,7 +141,7 @@ export function useRoomTurnStreams(
         });
       });
     }
-  }, [targets]);
+  }, [qc, targets]);
 
   // 卸载：断掉所有流（已完成集合保留，重挂时不会重复回放终态轮次）
   useEffect(() => {

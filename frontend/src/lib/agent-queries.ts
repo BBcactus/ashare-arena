@@ -50,6 +50,7 @@ import {
 } from "@/lib/chat-history";
 import { streamTurnEvents } from "@/lib/turn-stream";
 import { shouldAbortTurnStreamOnCleanup } from "@/lib/turn-stream-lifecycle";
+import { invalidateTurnFinishedQueries } from "@/lib/turn-finish-invalidation";
 
 export type { TurnStreamState } from "@/lib/turn-events";
 
@@ -272,6 +273,8 @@ export function useRecallChatMessage(agentId: AgentId | null) {
 export interface OptimisticTurn {
   clientMessageId: string;
   batchId: string;
+  /** 本地创建待发项的时刻（毫秒）：用于和后来落库的历史消息按真实时序落位 */
+  createdAt?: number;
   /** 这一轮发给了哪个 agent（发起时捕获）：切会话后旧回合不能算到新 agent 头上 */
   agentId: AgentId | null;
   content: string;
@@ -402,6 +405,7 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
       {
         clientMessageId,
         batchId: `turn-${clientMessageId}`,
+        createdAt: Date.now(),
         agentId: turnAgentId,
         content: trimmed,
         attachments: files,
@@ -568,9 +572,9 @@ export function useTurnStream(
           ownsState(prev) ? applyTurnEvent(prev, event, Date.now()) : prev
         );
         if (event.kind === "done" || event.kind === "error") {
-          void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
-          // 终态到了就把「正在跑」也刷新掉：规则唤醒结束后立刻退订，不等下一次轮询
-          void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+          // 终态刷新消息 / 活跃轮次 / 模型选择：轮内换会话并恢复本地默认模型后，
+          // 头部模型按钮要立刻拿到新 observed_current（item 561）
+          invalidateTurnFinishedQueries(qc, agentId);
         }
       },
     }).catch((error: unknown) => {
@@ -580,6 +584,7 @@ export function useTurnStream(
           ? prev
           : { ...prev, status: "error", error: (error as Error).message }
       );
+      invalidateTurnFinishedQueries(qc, agentId);
     });
 
     return () => {
@@ -611,8 +616,7 @@ export function useCancelTurn(agentId: AgentId | null) {
       ),
     onSuccess: () => {
       // 事件流会把 cancel 推回来；顺手刷新一轮确保状态同步
-      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
-      void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+      invalidateTurnFinishedQueries(qc, agentId);
     },
   });
 }

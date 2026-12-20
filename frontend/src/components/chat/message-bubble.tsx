@@ -17,15 +17,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { AttachmentList } from "@/components/chat/attachments";
 import { AgentMessageContent } from "@/components/chat/agent-message-content";
 import { PartialMessageMarker } from "@/components/chat/partial-message-marker";
-import { useChatDisplay } from "@/components/chat/chat-display";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
+import { resolveLiveWaitFeedback } from "@/lib/chat-process-visibility";
 import {
-  BlockCards,
-  splitBlocks,
-  UnknownEventRows,
-  UsageLine,
-} from "@/components/chat/message-blocks";
-import { resolveTurnBlocks, TurnLead, TurnTrail } from "@/components/chat/turn-blocks-view";
+  resolveTurnBlocks,
+  TurnLead,
+  TurnTrail,
+  useTurnProcessVisibility,
+} from "@/components/chat/turn-blocks-view";
 import type {
   ActiveTurnFact,
   ChatAttachment,
@@ -213,6 +212,8 @@ export function MessageBubble({
           partial,
           timedOut,
           failure,
+          // 已落库消息：过程/完成态按持久化正文与 meta 判，避免旧 SSE 回放卡 streaming/error
+          persisted: true,
         },
   );
   const files = recalled ? [] : (attachments ?? []);
@@ -327,22 +328,23 @@ export interface StreamingBubbleProps {
 
 /** 正在输出中的 agent 气泡（事件流 delta 拼接，还没有服务端消息 id）。 */
 export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
-  const { showTools } = useChatDisplay();
   const hasText = stream.text.trim().length > 0;
-  const { cards } = splitBlocks(stream.blocks);
   const failed = stream.status === "error";
   const running =
     stream.status === "streaming" || stream.status === "cancelling";
-  // 工具卡被显示开关关掉时按「没有工具」算，否则正文占位会一起消失、留一片空白
-  const visibleToolCount = showTools ? stream.tools.length : 0;
-  // 运行中且还没有任何可看的内容（无正文、无工具卡、无未知事件）才显示等待占位。
-  // 结束态（含 done 空答 / 成功隐藏过程）不再挂「思考中…」占位：空答直接显示过程，
-  // 成功完成则由 TurnLead 依据偏好在有最终回答时整块隐藏。
-  const showBody =
-    hasText ||
-    failed ||
-    (running && visibleToolCount === 0 && stream.unknown.length === 0);
   const view = resolveTurnBlocks([], stream);
+  const visibility = useTurnProcessVisibility(view);
+  // 运行中且没有正文/失败/未知事件时，与群聊共用同一份等待占位判定：
+  // 过程开关关掉或暂无过程 → 显示三点等待；过程块可见时由 TurnLead 承担反馈。
+  // 结束态不挂等待占位：空答显示过程，成功完成由 TurnLead 按偏好隐藏。
+  const showWait = resolveLiveWaitFeedback({
+    running,
+    failed,
+    hasText,
+    unknownCount: view.unknown.length,
+    visibility,
+  });
+  const showBody = hasText || failed || showWait;
 
   // 每秒重绘：等待时长 / 静默提醒都得靠时间流逝触发
   const [now, setNow] = useState(() => Date.now());
@@ -432,9 +434,7 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
             )}
           </div>
         ) : null}
-        <BlockCards blocks={cards} />
-        <UnknownEventRows events={stream.unknown} />
-        <UsageLine usage={stream.usage} />
+        <TurnTrail view={view} className="flex w-full min-w-0 flex-col gap-1" />
       </div>
     </div>
   );

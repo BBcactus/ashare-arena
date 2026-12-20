@@ -267,8 +267,14 @@ class AppendTurnEvents:
                 turn_events = await self.conversations.list_events(
                     conversation_id=conversation.id, batch_id=batch_id, limit=5000
                 )
+                # 群聊与单聊同一口径：思考/工具块随回复落 meta.blocks，刷新/换端后
+                # 历史消息（含「完成后隐藏过程」开关）不依赖 SSE 回放还能按设置派生。
+                blocks = _collect_blocks(turn_events)
+                room_meta = dict(marks)
+                if blocks:
+                    room_meta["blocks"] = blocks
                 room_message, room_id, room_name = await self._append_room_reply(
-                    agent_id=agent_id, batch_id=batch_id, text=text, meta=marks
+                    agent_id=agent_id, batch_id=batch_id, text=text, meta=room_meta
                 )
                 if room_message is not None:
                     # 群聊轮：回复只落房间，绝不写进单聊（否则用户在单聊里会看到群里的回答）
@@ -277,7 +283,7 @@ class AppendTurnEvents:
                         "batch_id": batch_id,
                         "room_id": room_id,
                         "content": room_message["content"],
-                        "blocks": [],
+                        "blocks": blocks,
                         "meta": room_message.get("meta") or {},
                         "created_at": room_message.get("created_at"),
                         # 回复自动引用唤醒它的源消息（人 @ / agentA @）：回执与事件同一口径
@@ -296,7 +302,6 @@ class AppendTurnEvents:
                     merged_batch_ids = done_payload.get("merged_batch_ids")
                     if isinstance(merged_batch_ids, list) and merged_batch_ids:
                         meta["merged_batch_ids"] = [str(item) for item in merged_batch_ids]
-                    blocks = _collect_blocks(turn_events)
                     if blocks:
                         meta["blocks"] = blocks
                     row, _created = await self.chat.ensure_chat_message(
@@ -352,6 +357,9 @@ class AppendTurnEvents:
             turn_events = await self.conversations.list_events(
                 conversation_id=conversation.id, batch_id=batch_id, limit=5000
             )
+            blocks = _collect_blocks(turn_events)
+            if blocks:
+                meta["blocks"] = blocks
             room_message, room_id, _room_name = await self._append_room_reply(
                 agent_id=agent_id, batch_id=batch_id, text=text, meta=meta
             )
@@ -361,7 +369,7 @@ class AppendTurnEvents:
                     "batch_id": batch_id,
                     "room_id": room_id,
                     "content": room_message["content"],
-                    "blocks": [],
+                    "blocks": blocks,
                     "meta": room_message.get("meta") or {},
                     "created_at": room_message.get("created_at"),
                     "reply_to_id": room_message.get("reply_to_id"),
@@ -370,9 +378,6 @@ class AppendTurnEvents:
                     **marks,
                 }
             else:
-                blocks = _collect_blocks(turn_events)
-                if blocks:
-                    meta["blocks"] = blocks
                 row, _created = await self.chat.ensure_chat_message(
                     agent_id=agent_id,
                     role=ChatRole.AGENT,
