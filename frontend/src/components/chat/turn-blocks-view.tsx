@@ -45,6 +45,13 @@ export interface TurnBlocksContext {
   timedOut?: boolean;
   /** `meta.failure`：失败 / 中断 / blocked / 不确定 / 显式恢复都可追溯到这里 */
   failure?: MessageFailure | null;
+  /**
+   * 历史/已落库消息：完成/失败以持久化正文与 meta 为准，不把回放 turnState 的
+   * 瞬态（SSE 重放卡在 streaming / error、旧错误流）当成这一轮的真实结局。
+   * 否则切设置或切会话重新回放后，照样成功的老消息会被判 completed=false，
+   * 「完成后隐藏过程」就只对最新消息生效（item 563）。
+   */
+  persisted?: boolean;
 }
 
 export function resolveTurnBlocks(
@@ -61,7 +68,8 @@ export function resolveTurnBlocks(
   const text = state ? state.text.trim() || ctxText : ctxText;
   const failed =
     ctx.failure != null ||
-    (state != null &&
+    (!ctx.persisted &&
+      state != null &&
       (state.status === "error" ||
         state.failure != null ||
         state.cancelled ||
@@ -72,9 +80,11 @@ export function resolveTurnBlocks(
     !failed &&
     ctx.partial !== true &&
     ctx.timedOut !== true &&
-    (state
-      ? state.status === "done" && text.length > 0
-      : text.length > 0);
+    (ctx.persisted
+      ? text.length > 0
+      : state
+        ? state.status === "done" && text.length > 0
+        : text.length > 0);
   return {
     thinking: state?.thinking || stateSplit?.thinking || metaSplit.thinking,
     thinkingRedacted: state?.thinkingRedacted === true,
@@ -89,6 +99,20 @@ export function resolveTurnBlocks(
       state?.status === "streaming" || state?.status === "cancelling",
     completed,
   };
+}
+
+/** 读当前显示开关 + 本轮解析结果 → 统一过程可见性（DM / 群聊共用）。 */
+export function useTurnProcessVisibility(view: ResolvedTurnBlocks) {
+  const { hideProcessOnEnd, showThinking, showTools } = useChatDisplay();
+  return resolveProcessVisibility({
+    hideProcessOnEnd,
+    showThinking,
+    showTools,
+    completed: view.completed,
+    thinkingText: view.thinking,
+    thinkingRedacted: view.thinkingRedacted,
+    toolCount: view.tools.length,
+  });
 }
 
 /**

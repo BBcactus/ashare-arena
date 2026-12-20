@@ -152,6 +152,73 @@ async def test_agenda_due_wakes_are_not_coalesced() -> None:
     assert "coalesced" not in store.subscription_skips.values()
 
 
+@pytest.mark.asyncio
+async def test_human_directive_ignores_coalesce_ms_delay() -> None:
+    """人类指令是交互链路：即使订阅配了 coalesce_ms，首条唤醒也必须立即到期。"""
+    store = FakeStore()
+    store.policies[AGENT] = WakePolicyRecord(
+        agent_id=AGENT,
+        subscribe_on=[HUMAN_DIRECTIVE],
+        subscribe_where={},
+        priority=2,
+        budget={"coalesce_ms": 10_000},
+    )
+    await PublishEvent(store).execute(
+        NewEvent(
+            type=HUMAN_DIRECTIVE,
+            severity=None,
+            subject_type="agent",
+            subject_id=str(AGENT),
+            payload={"target_agent_id": str(AGENT), "content": "马上看"},
+            dedupe_key="directive:immediate",
+            origin="human:1",
+            trace_id="t",
+        ),
+        now=NOW,
+    )
+
+    assert [(w.run_after, w.priority) for w in store.wakes] == [(NOW, MAX_WAKE_PRIORITY)]
+
+
+@pytest.mark.asyncio
+async def test_queue_dispatched_directive_is_not_coalesced_into_pending_wake() -> None:
+    """队列派发的指令由 chat_queue 管串行/合并：发布侧不能再把第二条并进 pending wake。"""
+    store = FakeStore()
+    store.policies[AGENT] = WakePolicyRecord(
+        agent_id=AGENT,
+        subscribe_on=[HUMAN_DIRECTIVE],
+        subscribe_where={},
+        priority=2,
+        budget={"coalesce_ms": 10_000},
+    )
+    publisher = PublishEvent(store)
+    for index, content in enumerate(("第一条", "第二条"), start=1):
+        await publisher.execute(
+            NewEvent(
+                type=HUMAN_DIRECTIVE,
+                severity=None,
+                subject_type="agent",
+                subject_id=str(AGENT),
+                payload={
+                    "target_agent_id": str(AGENT),
+                    "content": content,
+                    "queue_dispatched": True,
+                },
+                dedupe_key=f"directive:queue-{index}",
+                origin="human:1",
+                trace_id="t",
+            ),
+            now=NOW,
+        )
+
+    assert len(store.wakes) == 2
+    assert [(w.run_after, w.priority) for w in store.wakes] == [
+        (NOW, MAX_WAKE_PRIORITY),
+        (NOW, MAX_WAKE_PRIORITY),
+    ]
+    assert "coalesced" not in store.subscription_skips.values()
+
+
 # ------------------------------------------------------------------ 认领排序（真库）
 
 

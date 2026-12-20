@@ -30,6 +30,7 @@ import {
 } from "@/lib/chat-failure";
 import { shouldLoadOlder } from "@/lib/chat-history";
 import { streamTail } from "@/lib/chat-stream-handover";
+import { pendingInsertionIndexes } from "@/lib/chat-timeline-order";
 
 export interface AgentChatProps {
   items: ChatMessage[];
@@ -174,6 +175,29 @@ export function AgentChat({
           })
       : undefined;
 
+  // 乐观待确认消息按创建时刻插进历史（而不是一律追加在末尾）：服务端回复若在
+  // pending 发出后才落库，刷新后的 id 升序会把它排在 pending 后面，实时必须一致。
+  const pendingAt = new Map<number, OptimisticTurn[]>();
+  pendingInsertionIndexes(items, pending).forEach((index, turnIndex) => {
+    const bucket = pendingAt.get(index);
+    if (bucket) bucket.push(pending[turnIndex]!);
+    else pendingAt.set(index, [pending[turnIndex]!]);
+  });
+  const renderPending = (turn: OptimisticTurn) => (
+    <MessageBubble
+      key={`pending-${turn.clientMessageId}`}
+      role="user"
+      content={
+        turn.content ||
+        `[附件] ${(turn.attachments ?? []).map((item) => item.name).join("、")}`
+      }
+      failed={turn.status === "failed"}
+      error={turn.error}
+      retrying={retrying}
+      onRetry={() => onRetry(turn.clientMessageId)}
+    />
+  );
+
   const firstId = items.length > 0 ? items[0]!.id : null;
   const newestId = items.length > 0 ? items[items.length - 1]!.id : null;
   // 用「最新一条 id」而不是 length：向上翻页会在前面插消息，length 一变就会滚到底
@@ -306,6 +330,7 @@ export function AgentChat({
           //   </Fragment>
           // Fragment 不产生 DOM，父级 flex gap-4 的间距照旧。
           <Fragment key={message.id}>
+            {(pendingAt.get(index) ?? []).map(renderPending)}
             <MessageBubble
               role={message.role}
               content={message.content}
@@ -366,20 +391,7 @@ export function AgentChat({
           </Fragment>
         );
       })}
-      {pending.map((turn) => (
-        <MessageBubble
-          key={`pending-${turn.clientMessageId}`}
-          role="user"
-          content={
-            turn.content ||
-            `[附件] ${(turn.attachments ?? []).map((item) => item.name).join("、")}`
-          }
-          failed={turn.status === "failed"}
-          error={turn.error}
-          retrying={retrying}
-          onRetry={() => onRetry(turn.clientMessageId)}
-        />
-      ))}
+      {(pendingAt.get(items.length) ?? []).map(renderPending)}
       {/* 规则唤醒轮（`/chat/active-turn` 派生）没有 user 消息可挂：退回列表末尾，
           这种轮次本来就在最下面，位置是对的 */}
       {failedTurn.visible && failedTurn.afterIndex < 0 ? (

@@ -2,7 +2,7 @@
 title: Agent Bridge 桥接层
 aliases: [Agent Bridge, 桥接层]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-20
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent, backend/app/identity]
 ---
@@ -110,13 +110,13 @@ listener 认领后**不再自己拼消息**（不调 start_message/chunk/finish�
 
 ### 3.2 离线队列：醒来把这批未处理消息合并成一轮
 
-agent 不在线时照常允许发消息，消息落 `chat_message` 不丢。合并规则（不新增表）：
+agent 不在线时照常允许发消息，消息落 `chat_message` 不丢。本节合并规则适用于**未走服务端持久队列的直投 `human.directive`**（如遗留 `SendDirective`/外部 IM 渠道）；前端聊天发送已走服务端 `chat_queue_item`（§2.5 `docs/chat-ui.md`），队列派发的指令带 `payload.queue_dispatched=true`，首条 `run_after=发布时刻` 立即到期，不被 `coalesce_ms` 延迟，也不参与「已有 queued 唤醒就只落事件」的合并（后续消息保持 `queued` 等当前轮收尾再逐条/按合并模式派发，避免被标 `sent` 后误并入同一轮）。合并规则（不新增表）：
 
 - **队列 = 未处理的用户消息**：`role=user` + 有 `batch_id` + **同 batch 还没有 `role=agent` 的
   回复**，且消息 id ≥ 触发这次唤醒的那条（`after_id`）。id 下界保证上一轮已经合并过的旧消息
   不会在下一轮被重复发送——不需要另写「已处理」标记。
-- **只醒一次**：`human.directive`（P0）也进合并闸——同一 agent 队列里已有一条未认领的 directive
-  唤醒时，后续消息只落事件、不再入队（`PublishEvent.COALESCED_WAKE_TYPES`）。事件本身逐条落库，
+- **只醒一次**：未带 `queue_dispatched` 的直投 `human.directive`（P0）也进合并闸——同一 agent 队列里已有一条未认领的 directive
+  唤醒时，后续消息只落事件、不再入队（`PublishEvent.COALESCED_WAKE_TYPES`）；带 `queue_dispatched=true` 的队列派发指令豁免该合并。事件本身逐条落库，
   消息不丢；不能靠「一次认领多条」来合并，因为 listener 刻意 `limit=1`（多认领会把排队 run
   留在无心跳状态被判超时，见 item 168 的重投环）。
 - **一轮 = 最新一条消息的 batch**：listener 认领后取未处理消息（`GET /agent/chat/pending`），

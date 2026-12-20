@@ -248,6 +248,8 @@ def build_directive_event(
             "content": content,
             "batch_id": representative.batch_id,
             "client_message_id": representative.client_message_id,
+            # 队列派发标记：发布侧据此不做同类 pending-wake 合并（队列自己管串行/合并）
+            "queue_dispatched": True,
         }
     )
     if representative.scope == ChatQueueScope.DM.value:

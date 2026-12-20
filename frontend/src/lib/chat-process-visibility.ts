@@ -61,3 +61,31 @@ export function resolveProcessVisibility(
     showToolBody: hasTools && !hidden,
   };
 }
+
+/**
+ * 进行中轮次是否显示「空等待」占位（三点 + 文案）。
+ *
+ * DM `StreamingBubble` 与群聊 `RoomTurnBubble` 共用同一判定：
+ * - 没有正文、没失败、没有未知事件，且仍在 running 才考虑；
+ * - 过程开关开着且确实有可展示的思考/工具块时，过程块自己就是反馈，不叠占位；
+ * - 过程被关掉（或暂时没过程）时必须保留占位，不能让用户对着空气等
+ *   （item 563：群聊关掉思考/工具后曾经完全空白）。
+ */
+export function resolveLiveWaitFeedback(input: {
+  running: boolean;
+  failed: boolean;
+  hasText: boolean;
+  unknownCount: number;
+  visibility: Pick<
+    ProcessVisibility,
+    "hasProcess" | "hidden" | "showThinkingBody" | "showToolBody"
+  >;
+}): boolean {
+  const { running, failed, hasText, unknownCount, visibility } = input;
+  if (!running || failed || hasText || unknownCount > 0) return false;
+  return !(
+    visibility.hasProcess &&
+    !visibility.hidden &&
+    (visibility.showThinkingBody || visibility.showToolBody)
+  );
+}

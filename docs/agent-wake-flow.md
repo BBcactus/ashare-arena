@@ -2,7 +2,7 @@
 title: 唤醒流转与会话管理
 aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
 status: implemented
-updated: 2026-12-17
+updated: 2026-12-20
 tags: [domain/agent, domain/events, doc/design]
 code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
 ---
@@ -65,7 +65,7 @@ sequenceDiagram
 
 ### 1.3 时间与权限口径
 
-普通项的 `run_after` 是发布时间加 `budget.coalesce_ms`。采集资讯按窗口末端再加该延迟（§1.7）。入队优先级按**队列刻度**取 `2 - min(policy.priority, event.severity)`，**值越大越先被选中**；`human.directive` 用最高档 2。SSE、listener 忙闲和认领预算都会影响实际开跑时间。
+普通项的 `run_after` 是发布时间加 `budget.coalesce_ms`；**`human.directive` 例外**固定为发布时刻（首条立即到期，不受 `coalesce_ms` 的抖动窗口拖慢）。采集资讯按窗口末端再加该延迟（§1.7）。入队优先级按**队列刻度**取 `2 - min(policy.priority, event.severity)`，**值越大越先被选中**；`human.directive` 用最高档 2。SSE、listener 忙闲和认领预算都会影响实际开跑时间。
 
 认领用触发事件的 `origin` 决定 `run_record.access`。以 `human:`、`owner`、`chat:` 或 `feishu:` 开头的是 `full`，其余为 `held`，两者还受账户与角色授权限制。`feishu:` 是 IM 入站（飞书把 owner 的消息翻成事件，未映射身份或未授予指令权限的用户在入站就被拒收）；agent 的渠道身份（应用 `app_id`、哪些会话、回复模式）由 `/agent/environment` 的 `channels` 块给出，回复按绑定投递回原会话。回执另带单 run token 上限、角色允许的墙钟时间、续跑次数与断点要求，配置允许时还附行情快照。[access_for_origin](../backend/app/shared/events/domain/models.py) · [认领与执行档位](../backend/app/shared/events/api/routes.py)
 
@@ -237,7 +237,7 @@ flowchart LR
 新 Agent 默认每个上海自然日 100 次唤醒、1 亿 token、静默窗口 `[23, 8]`、延迟 `coalesce_ms=0`。次数按当天创建的队列行计，同一行重试仍只计一次。token 按当天开始的 run 汇总 `token_billed`，包含实测用量与已入账估算。发布侧按策略配置检查，认领另有 §1.2 的硬限额。[新建 Agent 默认值](../backend/app/identity/application/agents.py) · [预算读数](../backend/app/shared/events/infrastructure/sql_store.py)
 
 - 订阅的 `budget.max_severity`（0/1/2，缺省不过滤）在类型/payload 匹配之后、任何预算检查之前生效：severity 数值高于上限（更吵）的事件仍落库，但不叫醒该 Agent，也不写 `subscription_skip`（与 `where` 不匹配同口径）。数值越小越紧急（0=P0、2=P2），设 `1` 保留 P0+P1、丢 P2，设 `0` 只留 P0；P0 永远保留。
-- 常规 P1/P2 依次检查静默、日唤醒次数、日 token、同类冷却、同类 queued 合并。合并时原事件保留，命中的后续事实可有 `subscription_skip.reason=coalesced`，不会为它单独建一行可认领的队列。P0 跳过发布侧预算与冷却；私聊 `human.directive` 仍可因已有 queued 而合并。listener 会按未处理消息合并私聊上下文。
+- 常规 P1/P2 依次检查静默、日唤醒次数、日 token、同类冷却、同类 queued 合并。合并时原事件保留，命中的后续事实可有 `subscription_skip.reason=coalesced`，不会为它单独建一行可认领的队列。P0 跳过发布侧预算与冷却；私聊 `human.directive` 仍可因已有 queued 而合并（仅未带队列标记的直投事件；服务端持久队列派发的指令带 `payload.queue_dispatched=true`，不参与已排队合并，也不吃 `coalesce_ms`，逐条/合并由队列自身模式决定）。未带队列标记的直投指令仍由 listener 按未处理消息合并上下文。
 - `budget.cooldown_seconds_by_type` 可按 Agent 覆盖来源给定的窗口秒数。规则发布的非 P0 `market.news_flash`（`subject_type=news`）使用批次路径。静默检查后先尝试加入同 Agent、同到期时间、从未认领的批次；已有批次则只增加成员，并返回 `batched_agents`。需要新开一批时才扣唤醒额度。正窗口按 Unix 时间整窗取下一边界，另加 `coalesce_ms`；窗口为 0 时按发布时刻加延迟。到期的 listener 读取所有成员，见 §1.2。
 - 发布回执和存储的区别见[事件订阅消费全流程](event-subscription-flow.md)。按类型或 payload 条件未命中、以及定向给他人的事件不会出现在该 Agent 的订阅明细中。回灌、静默、预算等有可见匹配依据的跳过可按 Agent 和事件查原因。队列重试与批次成员共享同一条唤醒的状态。
 

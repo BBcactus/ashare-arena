@@ -453,6 +453,7 @@ def test_build_merged_directive_keeps_source_ids_and_full_long_content() -> None
     assert event.type == "human.directive"
     assert event.dedupe_key == "directive:2"
     assert event.payload["message_id"] == 2
+    assert event.payload["queue_dispatched"] is True
     assert event.payload["merged_message_ids"] == [1, 2]
     assert event.payload["merged_batch_ids"] == ["turn-cm-1", "turn-cm-2"]
     assert event.payload["content"] == render_merged_content(group)
@@ -463,6 +464,7 @@ def test_build_merged_directive_keeps_source_ids_and_full_long_content() -> None
     room_event = build_directive_event(room_group, agent_id=AGENT)
     assert room_event.dedupe_key == f"room-directive:9:{AGENT}"
     assert room_event.payload["message_id"] == 9
+    assert room_event.payload["queue_dispatched"] is True
     assert "attachments" not in room_event.payload
 
     oversized = [

@@ -397,3 +397,53 @@ async def test_agent_reply_without_source_message_quotes_nothing() -> None:
         "回给一条不存在的消息",
         "回给一条没有源消息的 client id",
     ]
+
+
+async def test_group_turn_persists_process_blocks_and_error_blocks() -> None:
+    """群聊回复与单聊同口径：成功/失败都把过程 blocks 落进 meta，刷新后历史过程不丢。"""
+    rooms = FakeRoomRepo()
+    conversations = FakeConversationRepo()
+    chat = FakeChatRepo()
+    room = await rooms.create_room(owner_user_id=7, name="早盘", agent_ids=[agent_uuid(1)])
+    batch = room_batch_id(room.id, agent_uuid(1), "proc-1")
+    use_case = AppendTurnEvents(conversations, chat, rooms)  # type: ignore[arg-type]
+
+    done = await use_case.execute(
+        agent_id=agent_uuid(1),
+        batch_id=batch,
+        events=[
+            (ConversationEventKind.BLOCK, {"block": {"type": "thinking", "text": "先看盘口"}}, "b1"),
+            (
+                ConversationEventKind.TOOL_RESULT,
+                {"call_id": "c1", "status": "ok", "blocks": [
+                    {"type": "quote", "tool_use_id": "c1", "code": "600000"},
+                ]},
+                "b2",
+            ),
+            (ConversationEventKind.DONE, {"text": "看多银行"}, "b3"),
+        ],
+    )
+
+    mine = [m for m in rooms.messages if m.room_id == room.id]
+    assert [b["type"] for b in mine[0].meta["blocks"]] == ["thinking", "quote"]
+    assert [b["type"] for b in done["message"]["blocks"]] == ["thinking", "quote"]
+    assert chat.chat == []
+
+    err_batch = room_batch_id(room.id, agent_uuid(1), "proc-2")
+    failed = await use_case.execute(
+        agent_id=agent_uuid(1),
+        batch_id=err_batch,
+        events=[
+            (ConversationEventKind.BLOCK, {"block": {"type": "thinking", "text": "再试一次"}}, "e1"),
+            (
+                ConversationEventKind.ERROR,
+                {"message": "Insufficient Balance", "code": "quota", "retryable": False},
+                "e2",
+            ),
+        ],
+    )
+    mine = [m for m in rooms.messages if m.room_id == room.id]
+    assert len(mine) == 2
+    assert mine[1].meta["failure"]["code"] == "quota"
+    assert [b["type"] for b in mine[1].meta["blocks"]] == ["thinking"]
+    assert [b["type"] for b in failed["message"]["blocks"]] == ["thinking"]

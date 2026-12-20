@@ -128,3 +128,46 @@ test("AgentChat：失败轮仍然只留失败行，不在末尾再挂流式气�
   assert.doesNotMatch(html, /\[stream:/);
   assert.match(html, /\[failed\]/);
 });
+
+test("AgentChat：乐观 pending 按发送时刻插在后落库的回复前，流式气泡仍在末尾", () => {
+  const html = render({
+    items: [
+      {
+        id: 1,
+        role: "user",
+        content: "Q1",
+        batch_id: "turn-a",
+        created_at: "2026-12-20T10:00:00+08:00",
+        meta: null,
+      },
+      {
+        id: 2,
+        role: "agent",
+        content: "A1",
+        batch_id: "turn-a",
+        created_at: "2026-12-20T10:00:05+08:00",
+        meta: null,
+      },
+    ],
+    pending: [
+      {
+        clientMessageId: "p2",
+        batchId: "turn-p2",
+        agentId: null,
+        content: "Q2",
+        status: "sending",
+        createdAt: Date.parse("2026-12-20T10:00:02+08:00"),
+      },
+    ],
+    stream: stream({ batchId: "turn-next", status: "streaming", text: "A2" }),
+    activeBatchId: "turn-next",
+  });
+  const q1 = html.indexOf("[bubble:user]Q1");
+  const q2 = html.indexOf("[bubble:user]Q2");
+  const a1 = html.indexOf("[bubble:agent]A1");
+  const a2 = html.indexOf("[stream:streaming]A2");
+  assert.ok(q1 >= 0 && q2 >= 0 && a1 >= 0 && a2 >= 0, html);
+  assert.ok(q1 < q2, "Q1 在 Q2 之前");
+  assert.ok(q2 < a1, "后落库的 A1 不能把 Q2 顶到自己前面");
+  assert.ok(a1 < a2, "新一轮流式回答在历史之后");
+});

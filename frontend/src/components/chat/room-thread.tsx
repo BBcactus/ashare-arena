@@ -18,14 +18,13 @@ import { AttachmentList } from "@/components/chat/attachments";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import { AgentMessageContent } from "@/components/chat/agent-message-content";
 import { TurnFailureRow } from "@/components/chat/message-bubble";
-import { useChatDisplay } from "@/components/chat/chat-display";
+import { resolveLiveWaitFeedback } from "@/lib/chat-process-visibility";
 import {
-  BlockCards,
-  splitBlocks,
-  UnknownEventRows,
-  UsageLine,
-} from "@/components/chat/message-blocks";
-import { resolveTurnBlocks, TurnLead, TurnTrail } from "@/components/chat/turn-blocks-view";
+  resolveTurnBlocks,
+  TurnLead,
+  TurnTrail,
+  useTurnProcessVisibility,
+} from "@/components/chat/turn-blocks-view";
 import { parseMessageBlocks } from "@/lib/agent-types";
 import { PartialMessageMarker } from "@/components/chat/partial-message-marker";
 import { canRecallMessage } from "@/lib/chat-recall";
@@ -328,6 +327,8 @@ function MessageRow({
           partial: message.meta.partial === true,
           timedOut: message.meta.timed_out === true,
           failure,
+          // 与单聊同一口径：已落库消息以持久化正文/meta 判完成，不因旧回放状态失准
+          persisted: true,
         },
   );
 
@@ -551,8 +552,8 @@ function RoomTurnBubble({
   resettingModelOverrideAgentId?: string | null;
   resetModelOverrideError?: RoomModelResetError | null;
 }) {
-  const { showTools } = useChatDisplay();
-  const { cards } = splitBlocks(stream.blocks);
+  const view = resolveTurnBlocks([], stream);
+  const visibility = useTurnProcessVisibility(view);
   const running = stream.status === "streaming" || stream.status === "cancelling";
   const failed = stream.status === "error";
   const overrideInvalid = isModelOverrideInvalid(stream.failure);
@@ -563,8 +564,14 @@ function RoomTurnBubble({
     resetModelOverrideError,
   );
   const hasText = stream.text.trim().length > 0;
-  const hasThinking = stream.thinking.trim().length > 0 || stream.thinkingRedacted;
-  const visibleTools = showTools ? stream.tools.length : 0;
+  // 与单聊 StreamingBubble 同一判定：关掉思考/工具后仍保留等待占位，不能干等
+  const showWait = resolveLiveWaitFeedback({
+    running,
+    failed,
+    hasText,
+    unknownCount: view.unknown.length,
+    visibility,
+  });
   const statusLabel =
     stream.status === "cancelling" ? "正在中断…" : (stream.progress ?? "正在处理…");
 
@@ -598,7 +605,7 @@ function RoomTurnBubble({
         </div>
 
         <TurnLead
-          view={resolveTurnBlocks([], stream)}
+          view={view}
           className="flex w-full min-w-0 flex-col gap-1"
         />
 
@@ -656,20 +663,14 @@ function RoomTurnBubble({
             ) : null}
           </div>
         ) : null}
-        {!failed && !hasText && running && !hasThinking && visibleTools === 0 ? (
+        {showWait ? (
           <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
             <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
             <span>思考中…</span>
           </div>
         ) : null}
 
-        {cards.length > 0 ? (
-          <div className="w-full min-w-0">
-            <BlockCards blocks={cards} />
-          </div>
-        ) : null}
-        <UnknownEventRows events={stream.unknown} />
-        <UsageLine usage={stream.usage} />
+        <TurnTrail view={view} className="flex w-full min-w-0 flex-col gap-1" />
       </div>
     </div>
   );

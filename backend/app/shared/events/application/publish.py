@@ -382,7 +382,14 @@ class PublishEvent:
                 and record.subject_type == "news" and record.severity != 0
             )
             delay_ms = int(policy.budget.get("coalesce_ms", 0))
-            due = _news_due(now, cooldown, delay_ms) if news_batch else now + timedelta(milliseconds=delay_ms)
+            # 人类指令是交互链路：首条消息立即到期，不能等 `coalesce_ms` 的批量窗口
+            # （否则首轮被拖 ~10s，期间后续消息还会被当成并入同一轮，item 564）。
+            # 队列派发的指令由 chat_queue 自己按逐条/合并模式排序，同样不吃发布延迟。
+            queue_dispatched = bool(record.payload.get("queue_dispatched"))
+            if record.type == HUMAN_DIRECTIVE or queue_dispatched:
+                due = now
+            else:
+                due = _news_due(now, cooldown, delay_ms) if news_batch else now + timedelta(milliseconds=delay_ms)
             # 静默时段（item 323）：资讯不丢唤醒，累计到静默结束一起投；其余类型仍只落库不叫醒。
             # 静默结束晚于普通合批窗口时以静默结束为准（取较晚者），同一静默窗口内所有资讯
             # 共用同一个 due，`append_to_news_batch` 据此把它们并进同一个批次。
@@ -463,7 +470,11 @@ class PublishEvent:
             ) or (
                 record.type in COALESCED_WAKE_TYPES and not record.payload.get("room_id")
             )
-            if (not accepts_receipts and record.type != MARKET_FEED and not news_batch and coalesce
+            # chat_queue 已为每条派发建好队列项并 mark_sent：若这里再被同类合并跳过，
+            # 事件落库却没有对应唤醒，到期的那条唤醒会把所有 sent 未答消息误并成一轮
+            # （item 564）。队列派发一律不参与发布侧合并，由队列模式决定串行/合并。
+            if (not queue_dispatched and not accepts_receipts and record.type != MARKET_FEED
+                    and not news_batch and coalesce
                     and await self.store.has_pending_wake(policy.agent_id, record.type)):
                 skip(policy.agent_id, SKIP_COALESCED)
                 continue

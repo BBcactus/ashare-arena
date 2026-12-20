@@ -2,7 +2,7 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-12-15
+updated: 2026-12-20
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py, backend/app/shared/events/domain/authorization.py]
 ---
@@ -186,7 +186,7 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 
 | type | 中文名 | 级别 | 触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `human.directive` | 人工指令 | P0 | `SendDirective` 收到单聊指令；`SendRoomMessage` 在 mention 模式处理 `@名字` 或 `@all`，在 digest 模式处理显式单人点名 | 单聊 `target_agent_id, message_id, content, batch_id, client_message_id, attachments`；群聊带 `target_agent_id, message_id, content, batch_id, client_message_id, room_id, room_name, members, room_context` | 定向至收信 Agent。单聊同类已排队时合并；群聊 P0 逐个投递 | 单聊 `directive:{message_id}`；群聊 `room-directive:{message_id}:{agent}` |
+| `human.directive` | 人工指令 | P0 | `SendDirective` 收到单聊指令；`SendRoomMessage` 在 mention 模式处理 `@名字` 或 `@all`，在 digest 模式处理显式单人点名 | 单聊 `target_agent_id, message_id, content, batch_id, client_message_id, attachments`；群聊带 `target_agent_id, message_id, content, batch_id, client_message_id, room_id, room_name, members, room_context` | 定向至收信 Agent。单聊直投同类已排队时合并（`queue_dispatched` 的队列派发指令不合并、`run_after` 固定发布时刻立即到期）；群聊 P0 逐个投递 | 单聊 `directive:{message_id}`；群聊 `room-directive:{message_id}:{agent}` |
 | `human.screen_request` | 选股请求 | P0 | `CreateScreenRequest` 收到用户在选股页的一句话请求（`POST /screen/requests`）；落 `screen_request(pending)` 后发布，10 分钟过期 | `request_id, agent_id, target_agent_id, user_id, question, hint_trade_date?, client_request_id?, reply_tool=screen_result_submit, field_catalog_tool=screen_fields, expires_at` | 定向至目标 Agent；必须用 `screen_result_submit` 回传，不用聊天正文 | `screen-request:{request_id}` |
 | `room.digest` | 群聊摘要 | P2 | digest 模式里人的消息，向未收到本条 P0 的成员生成摘要；`@all` 走摘要。Agent 的回帖不会触发摘要 | `target_agent_id, room_id, room_name, members, message_id, summary, room_context, batch_id, window, window_seconds, reply_expectation` | 定向至相应成员，仍须订阅 `room.digest` | `room-digest:{room_id}:{agent}:{window}` |
 | `room.message` | 群聊消息 | P1 | Agent 在房间里的回复（`AppendRoomAgentReply`），正文没有 `@` 房内其他成员 | `room_id, room_name, message_id, from_agent_id, content, batch_id` | **不唤醒**：发布时 `wake_agents=False`，只落库等对方下次醒来一起读 | `room-message:{message_id}` |
@@ -233,7 +233,7 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 
 - **默认 P0** 包括 `risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.deleted`、`system.kill_switch`、`contest.eliminated`、`human.directive`、`human.screen_request`、`room.mention`。这些类型在新 Agent 的通用默认策略中，写策略时强制保留的类型为 `agent.config_changed`。发布按该 Agent 当时实际保存的 policy 匹配。[默认策略](../backend/app/shared/events/domain/defaults.py)
   **存量 Agent 注意**：`room.mention` 是后加进 `P0_SUBSCRIPTIONS` 的，已存在的 `wake_policy` 行不会自动补订；没订阅的 Agent 收不到 @（事件照常落库、回执里出现在 `skipped`，原因 `unsubscribed`）。查订阅用管理端订阅清单，补订走 `subscribe_update`。`human.screen_request` 同理，迁移 `20261279_screen_request` 只给**仍在收 `human.directive` 的 active Agent** 补订，避免给已静默的 Agent 加噪。
-- **运行时合并**。普通 P1/P2 在同一 Agent 已有同类型 `queued` 唤醒时，只记新事实及该 Agent 的合并原因。普通 P0 逐条入队，单聊 `human.directive` 有上述合并例外，资讯按批次成员记账。发布预算与认领预算分别判定。[发布器](../backend/app/shared/events/application/publish.py) · [认领用例](../backend/app/shared/events/application/wake.py)
+- **运行时合并**。普通 P1/P2 在同一 Agent 已有同类型 `queued` 唤醒时，只记新事实及该 Agent 的合并原因。普通 P0 逐条入队，单聊直投 `human.directive` 有上述合并例外（队列派发 `queue_dispatched=true` 不合并），资讯按批次成员记账。发布预算与认领预算分别判定。[发布器](../backend/app/shared/events/application/publish.py) · [认领用例](../backend/app/shared/events/application/wake.py)
 - **读事件流**。`GET /api/v1/events` 有独立的读取过滤条件，读到事实不要求有入队记录。订阅跳过明细、Agent 读取与管理端读取的范围见[事件订阅与消费全流程](event-subscription-flow.md)。
 
 ### 跨 agent 查看（管理端只读）
