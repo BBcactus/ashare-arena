@@ -16,6 +16,36 @@ code_anchor: frontend/src/App.tsx
 > `frontend/src/package.json` 实际依赖。只看代码与静态计数，结论均给文件:行号。
 > 本审计**只陈述事实和问题**；目标设计与任务拆分见 [admin-console-redesign](../design/admin-console-redesign.md)。
 
+## 2026-12-21 578–584 合入后计数复测
+
+> T0.1 开工前按计划 §0.1.2 复测。审计头部与正文保持基线 `5d19755b` 时点的快照不变，本节只追加 578–584 合入后的差异。
+
+复测时点：`origin/develop` @ `00b47a1c`（items 578–584 全部合入后）；基线：本审计头部 `5d19755b`。
+
+| 范围 | 复测（`00b47a1c`） | 基线（`5d19755b`） | 差值 |
+|---|---|---|---|
+| `frontend/src/pages/admin/*` | **36 文件 / 18827 行** | 36 文件 / 18535 行 | +0 文件 / +292 行 |
+| `frontend/src/components/admin/*` | **13 文件 / 2499 行** | 10 文件 / 2088 行 | +3 文件 / +411 行 |
+| `frontend/src/App.tsx` admin 路由块 | 审计 §1.2 的 25 行清单，未变化 | 同左 | 0 |
+
+> 审计头部写的 `components/admin/*`（10 文件）是基线口径；复测为 13 文件，历史基线正文不重写。
+
+逐文件差异（基线 `5d19755b` → 复测 `00b47a1c`）：
+
+| 文件 | 基线行数 | 复测行数 | 变化 | 来源 |
+|---|---:|---:|---:|---|
+| `pages/admin/AdminDashboardPage.tsx` | 297 | 346 | +49 | #405（item 578） |
+| `pages/admin/AdminConfigPage.tsx` | 611 | 717 | +106 | #405（item 578） |
+| `pages/admin/AdminDatasourcesPage.tsx` | 1110 | 1251 | +141 | #405（item 578） |
+| `pages/admin/AdminAgentCommitmentsTab.tsx` | 185 | 181 | -4 | #412（item 583） |
+| `components/admin/admin-catalog-search.tsx` | —（新增） | 220 | +220 | #405（item 578） |
+| `components/admin/datasource-toggle-dialog.tsx` | —（新增） | 122 | +122 | #405（item 578） |
+| `components/admin/live-refresh.tsx` | —（新增） | 56 | +56 | #405（item 578） |
+| `components/admin/admin-layout.tsx` | 154 | 163 | +9 | #405（item 578） |
+| `components/admin/admin-nav.ts` | 228 | 232 | +4 | #405（item 578） |
+
+其余 `pages/admin` 32 个文件、`components/admin` 8 个既有文件行数未变。差异全部来自 578–584 已合入改动（#405 item 578、#412 item 583；其余 578–584 提交未触达这两个目录），不是重构任务改动；路由数与 `App.tsx` admin 路由块无变化。
+
 ## 1. 事实基线
 
 ### 1.1 技术栈（`frontend/package.json` 实读）
