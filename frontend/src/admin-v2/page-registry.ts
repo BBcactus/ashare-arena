@@ -39,6 +39,7 @@ export const ADMIN_PAGE_REGISTRY: Readonly<
   "context-session": () => import("./pages/agents/ContextSessionPage"),
   "memory-topic": () => import("./pages/agents/MemoryTopicWrapper"),
   notifications: () => import("./pages/notifications/NotificationsPage"),
+  channels: () => import("./pages/channels/ChannelsPage"),
 };
 
 export async function loadAdminPage(name: AdminRouteName): Promise<AdminPageModule> {

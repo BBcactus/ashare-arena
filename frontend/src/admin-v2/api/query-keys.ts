@@ -145,6 +145,12 @@ export interface PageFilter extends QueryFilter {
   readonly pageSize?: number;
 }
 
+/** 渠道连接页 · 投递列表筛选（T3.2 追加：渠道 / 状态 + 分页）。 */
+export interface ChannelDeliveriesListFilter extends PageFilter {
+  readonly provider?: string;
+  readonly status?: string;
+}
+
 export const qk = {
   overview: () => [ADMIN_V2_QUERY_ROOT, "overview"] as const,
   /**
@@ -405,5 +411,18 @@ export const qk = {
       [ADMIN_V2_QUERY_ROOT, "context-session", "prompt", promptId] as const,
     promptDiff: (left: number, right: number) =>
       [ADMIN_V2_QUERY_ROOT, "context-session", "prompt", "diff", left, right] as const,
+  },
+
+  /** 渠道连接页（T3.2 追加）：Provider 应用 / 投递状态 / 会话绑定 / 外部身份 / 投递记录。 */
+  channels: {
+    all: () => [ADMIN_V2_QUERY_ROOT, "channels"] as const,
+    apps: () => [ADMIN_V2_QUERY_ROOT, "channels", "apps"] as const,
+    status: () => [ADMIN_V2_QUERY_ROOT, "channels", "status"] as const,
+    bindings: (filter?: PageFilter) =>
+      [ADMIN_V2_QUERY_ROOT, "channels", "bindings", normalizeQueryFilter(filter)] as const,
+    identities: (filter?: PageFilter) =>
+      [ADMIN_V2_QUERY_ROOT, "channels", "identities", normalizeQueryFilter(filter)] as const,
+    deliveries: (filter?: ChannelDeliveriesListFilter) =>
+      [ADMIN_V2_QUERY_ROOT, "channels", "deliveries", normalizeQueryFilter(filter)] as const,
   },
 } as const;

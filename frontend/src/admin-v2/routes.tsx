@@ -237,7 +237,7 @@ const ROUTE_DEFINITIONS = [
     icon: Link2,
     // 渠道读接口用 notification:notification:read；写平台凭据需 notification:*（页内按钮按权限收紧）。
     permission: "notification:notification:read",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "audit",
