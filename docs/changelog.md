@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-19
+updated: 2026-12-20
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,14 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：Claude ACP 会话隔离修复 reuse_timeout + ACP stderr 与结构化错误分离（Listener 2.2.13）（2026-12-20）
+
+- **item 562 根因（只读取证，未改本机配置/服务）**：`claude-agent-acp@0.110.1` 的 `createSession` 默认 `settingSources:["user","project","local"]`，把用户 `~/.claude/settings.json` 的 `SessionStart` hooks（billion-context bootstrap 无 timeout、orca hook timeout 10s）与全局 MCP 带进每条 Arena 会话；hooks 在 Claude Code CLI initialize 阶段串行执行，慢/挂时拖住 adapter 的 `await q.initializationResult()`（`dist/v1/acp-agent.js:7921-7936`），超过 Arena `SESSION_LOAD_TIMEOUT_SECONDS=60.0` 被 `transport.py` 杀进程树报 `reuse_timeout`（`session/load 超时；本轮未启动新会话…`）。失败轮 stderr 停在 `[session/create] phase=prepare-query`，没有 `phase=sdk-initialize` 完成行；同机 adapter `dist/auth-status.js:54 AUTH_STATUS_PROBE_TIMEOUT_MS=5000` / `auth-status-reporter.js:225,238` 并发执行 `claude auth status --json` 5s 超时打印 `claude auth status did not answer within 5 s; the identity is not refreshed`，是并发症状而非阻塞 query 的原因；430 条消息 transcript 的 `[session/models] phase=read-transcript` 仅 71–787ms，不是瓶颈。
+- **修复（Arena 可控层）**：`session_protocol.py` 新增 `claude_acp_session_meta(cli)`，仅 `cli=="claude"` 返回 `{"claudeCode":{"options":{"settings":{"disableAllHooks":true},"strictMcpConfig":true}}}`；`transport.py` 的 `session/load`（含 `session/resume`）与 `session/new`、`native_runtime.py` 的对应请求、`preflight.py` 的 `session/options` 带上该 `_meta`（非 Claude 不带）。只禁用 settings/插件声明的 hooks 与用户全局 MCP（与 CLI 传输 `--strict-mcp-config` 对齐），保留用户 `env`（provider/baseUrl/model）与认证配置、adapter programmatic hooks、Arena 传入 MCP、`bypassPermissions`/full 等权限模式与认证 fail-closed 语义；不改外部 adapter/全局 node_modules。同时修正 `acp.session` 轮末日志：记录保留时写 `复用失败，保留旧记录`（原误写「已新开」）。
+- **item 561 后端（stderr 与结构化错误分离，同时覆盖 562 噪声来源）**：`RunResult` 新增 `debug_stderr`；`transport.py`/`native_runtime.py` 返回 `stderr=结构化 error`（成功轮为空串），adapter 子进程原始 stderr 只放 `debug_stderr`。daemon 轮次目录 `stderr.log` 写结构化失败文本，原始 stderr 另落 `adapter.stderr.log`（重试 `adapter.stderr.retry<N>.log`）仅作排障；`model_reset_failed` warning、失败气泡、错误码与后续判断不再混入 `[llm-deepseek-account]`/`[llm-deepseek-api-key]`/Node 警告/`[session/*]` 噪声。不改前端。
+- **验证**：隔离真实 adapter 0.110.1 探针（临时目录，已清理；不碰共享服务/数据）——12s/70s `SessionStart` hook + `_meta` 下被忽略，`sdk-init` 0.59–0.72s；4.06MB/464 消息长会话副本 `session/load` 0.77s、无 `auth status` 警告；fake Anthropic SSE 下 `bypassPermissions` 工具调用 Bash 正常执行（无 permission 请求）且 `session/set_mode` 正常；SDK programmatic PreToolUse hook 仍执行。回归测试：`tests/test_acp_transport.py` / `test_acp_session_reuse.py` / `test_acp_native_runtime.py` / `test_acp_dsh_session_continuity.py` / `test_listener_model_catalog_preflight.py` → **149 passed, 3 skipped**（新增 `_meta` 传递/仅 Claude、成功轮 stderr 空且噪声进 `debug_stderr`、失败结构化错误不混噪声、DSH `model_reset_failed` warning/气泡不含噪声并另存 `adapter.stderr.retry1.log`、`acp.session` 保留旧记录文案）；扩跑 `tests/test_model_selection.py` / `test_listener.py` → **250 passed, 3 skipped, 1 failed**（`test_listener.py::test_run_session_acp_emits_typed_turn_events` 断言 `session_writes==1` 但模型旁路写入使其为 2；已在 `origin/develop` 基线 worktree 复跑同样失败，为既有缺陷，未扩大改动）。门禁：`ruff check app/agent/listener tests/...` → All checks passed；`python -m scripts.check_listener_version_bump` → `2.2.12 → 2.2.13 [OK]`；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)；`python -m scripts.check_changelog_monotonic` → 基线 676 段 → HEAD 677 段（+1），原段落 0 缺失；`git diff --check` 干净。未改真实数据/凭据/全局 node_modules，未重启本机 8700/三个 Listener。
+- **部署与剩余风险**：需把各节点 Listener 升级/重启到 2.2.13 才生效（本任务未动运行中服务）；Claude adapter 维持 `@0.110.1` pin 即可。`disableAllHooks` 会禁用用户 settings/插件里的所有 hooks（不仅是 SessionStart；例如 user 的 orca/billion-context hooks 不再随 Arena ACP 会话运行），这是为了让外部个人配置不阻塞/干扰竞技场会话；adapter 自己的 hooks、Arena MCP 与权限模式不受影响。
 
 ### ✅ 已落地：修复清除 ACP 模型覆盖后仍沿用旧覆盖模型（Listener 2.2.12）（2026-12-19）
 

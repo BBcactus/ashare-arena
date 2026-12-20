@@ -36,6 +36,7 @@ from app.agent.domain.model_selection import PREFLIGHT_CAPABILITY
 from app.agent.listener.acp.detect import adapter_argv, detect_adapter
 from app.agent.listener.acp.session_protocol import (
     AcpSessionCapabilities,
+    claude_acp_session_meta,
     session_options_params,
 )
 from app.agent.listener.acp.transport import (
@@ -140,6 +141,7 @@ async def probe_session_options(
     *,
     command: str | Sequence[str],
     cwd: Path | str,
+    cli: str = "",
     env: Mapping[str, str] | None = None,
     timeout: float = PREFLIGHT_TIMEOUT_SECONDS,
 ) -> PreflightResult:
@@ -302,9 +304,12 @@ async def probe_session_options(
                 "adapter 未广告 sessionCapabilities.options（不预检、不建会话）",
                 started=started,
             )
+        options_params = session_options_params(cwd)
+        if meta := claude_acp_session_meta(cli):
+            options_params["_meta"] = meta
         try:
             result = await _wait_handshake(
-                request("session/options", session_options_params(cwd)),
+                request("session/options", options_params),
                 phase="session/options",
                 budget=remaining(),
             )

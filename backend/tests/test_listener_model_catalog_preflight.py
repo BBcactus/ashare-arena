@@ -7,6 +7,7 @@ fake adapter 只复刻 Claude/Codex 实测的公开形状：`initialize` 广告
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import time
@@ -47,6 +48,7 @@ import json, os, sys
 
 mode = os.environ.get("FAKE_PREFLIGHT_MODE", "options")
 calls_path = os.environ.get("FAKE_PREFLIGHT_CALLS")
+params_path = os.environ.get("FAKE_PREFLIGHT_PARAMS")
 
 
 def log_call(name):
@@ -100,6 +102,9 @@ for raw in sys.stdin:
             "agentCapabilities": caps, "agentInfo": {"name": "fake-preflight"},
         }})
     elif method == "session/options":
+        if params_path:
+            with open(params_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(msg.get("params"), ensure_ascii=False) + "\n")
         if mode == "timeout":
             continue
         if mode == "unsupported":
@@ -209,6 +214,35 @@ async def test_probe_options_reports_normalized_catalog_without_creating_session
     assert model["values"] == ['["provider","custom-model"]', '["provider","default-model"]']
     assert len(model["options"]) == 1 and model["options"][0]["group"] == "provider"
     assert _calls(calls_path) == ["initialize", "session/options"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_probe_session_options_sends_isolation_meta_only_for_claude(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wrapper = _write_wrapper(tmp_path)
+    params_path = tmp_path / "params.jsonl"
+    monkeypatch.setenv("FAKE_PREFLIGHT_PARAMS", str(params_path))
+    monkeypatch.setenv("FAKE_PREFLIGHT_MODE", "options")
+
+    claude = await preflight_mod.probe_session_options(
+        command=(str(wrapper),), cwd=tmp_path, cli="claude", timeout=10.0
+    )
+    assert claude.outcome == "ok"
+    claude_params = json.loads(params_path.read_text(encoding="utf-8").splitlines()[0])
+    assert claude_params["_meta"] == {
+        "claudeCode": {
+            "options": {"settings": {"disableAllHooks": True}, "strictMcpConfig": True}
+        }
+    }
+
+    params_path.unlink()
+    codex = await preflight_mod.probe_session_options(
+        command=(str(wrapper),), cwd=tmp_path, cli="codex", timeout=10.0
+    )
+    assert codex.outcome == "ok"
+    codex_params = json.loads(params_path.read_text(encoding="utf-8").splitlines()[0])
+    assert "_meta" not in codex_params
 
 
 @pytest.mark.asyncio(loop_scope="session")

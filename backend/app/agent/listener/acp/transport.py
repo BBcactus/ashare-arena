@@ -39,6 +39,7 @@ from app.agent.listener import __version__
 from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
 from app.agent.listener.acp.session_protocol import (
     AcpSessionCapabilities,
+    claude_acp_session_meta,
     find_listed_session,
     parse_session_list,
     session_list_params,
@@ -1942,6 +1943,8 @@ async def run_acp_streaming(
                 "sessionId": resume_session_id,
                 **session_resume_params(cwd, servers),
             }
+            if meta := claude_acp_session_meta(cli):
+                load_params["_meta"] = meta
             try:
                 session_result = await asyncio.wait_for(
                     request(resume_method, load_params),
@@ -1997,6 +2000,8 @@ async def run_acp_streaming(
                 raise AcpResumeError(code, detail) from exc
         if not acp_session_id:
             new_params: dict[str, Any] = {"cwd": str(cwd), "mcpServers": servers}
+            if meta := claude_acp_session_meta(cli):
+                new_params["_meta"] = meta
             try:
                 new_channel = system_prompt_channel(
                     mode=system_mode,
@@ -2408,7 +2413,8 @@ async def run_acp_streaming(
     return RunResult(
         exit_code=exit_code,
         stdout="",
-        stderr=stderr_text or error,
+        stderr=error,
+        debug_stderr=stderr_text,
         duration_s=duration,
         timed_out=bool(status["timed_out"]),
         cancelled=cancelled,
