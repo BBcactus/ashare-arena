@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-20
+updated: 2026-12-21
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,13 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+
+### ✅ 已落地：管理后台全量重构调研、设计与分阶段任务规划（item 585，仅文档）（2026-12-21）
+
+- **产出（4 篇 + 索引，未改任何前端/后端/配置/DB，未启动实现）**：`docs/plan/admin-console-audit-2026-12-21.md`（现状全量审计：App.tsx 24 条 admin 路由 + 36 个 `pages/admin` 文件 + 10 个 `components/admin` 文件 + `lib/admin-api.ts` 3896 行/362 export；逐页能力/状态/表单/刷新/毒点证据 + P0–P3 问题清单 + 保留资产）；`docs/design/admin-console-redesign-research.md`（2026-12-21 实查 7 个开源项目：shadcn-admin / Ant Design Pro / Arco Design Pro Vue / Vben Admin / Refine / Tabler / Tremor，记录仓库 URL、license、HEAD sha、活跃度、IA/组件/权限/数据模式与可借鉴/不照搬）；`docs/design/admin-console-redesign.md`（draft 主设计：strangler 独立入口 `frontend/src/admin-v2` + `/admin-v2`，6 组 19 项 IA、v2 路由表、壳/组件/六态/刷新/安全权限契约、切换与清理步骤、每页 10 条 DoD）；`docs/plan/admin-console-redesign-plan.md`（等待条件 + 派发合并规则 + T0.1–T5.2 任务表 + 24 行 Parity 矩阵 + 待核实缺口）。`docs/README.md` 登记 4 篇与任务路由行。
+- **硬约束写入设计/计划**：所有重构任务（T0–T5）须等 items 578–584 全部合并到 develop 后才开工，S0 开工前 rebase 并复跑审计计数；重构期间旧 `/admin` 保持默认入口可运行，不切路由不删旧码不引新依赖；路由/权限/数据刷新/权限不足 403 与 401 回跳（保留 `next` 含 query）、危险操作确认、每页任务闭环、旧能力 parity 全部为验收门。
+- **验证与剩余**：`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff --check` 干净。未运行前端/后端测试（无代码改动）。权限点全集、Agent 详情 `?tab=` 旧值、上下文会话权限点、通知统计口径、Agent 任务详情接口、共用记忆页内的 admin 硬链等 7 项列为计划 §4 待核实，在对应任务开工时对后端源码核实。
 
 ### ✅ 已落地：Listener 心跳静默排查 + 事件循环看门狗与心跳失败可见（item 569，Listener 2.2.16）（2026-12-20）
 
