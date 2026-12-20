@@ -11,6 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 数据接口页（T1.6，item 597）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S1 数据接口页，依赖 S0 已合入的设计系统与壳（#413–#418）。在 `frontend/src/admin-v2/` 下落地 `/admin-v2/datasources`，对齐旧 `AdminDatasourcesPage.tsx`(1110)+`source-routing-card.tsx`(321) 的 parity #13；不改旧 `/admin`、不改用户端路由卡文件、不改端点注册表/参数口径、不新增「探测即写库」、不改后端 probe。
+- **新增/改动（均在 `frontend/src/admin-v2/`）**：
+  - `pages/datasources/datasource-model.ts`：纯函数（文案映射/数值格式/降级链 `chainText`/草稿 `draftOf`/`buildDatasourcePayload` diff 与 old 值/`validateDatasourceDraft` 区间校验/时点说明/计数与源选项）。
+  - `pages/datasources/DatasourcesPage.tsx`：端点 `DataTable`（sticky 操作列、行可点 + `tabindex=0` + Enter/Space + `aria-label`、健康 `Tooltip`、`mobileLayout="cards"` 卡片降级）、`FilterBar` 搜索 + 数据源筛选（`q`/`source` 进 URL 走 `useUrlListState`）、`PageHeader` + `LastUpdated`、探活/触发采集结果区（`Alert` + 延迟/耗时 + 详情 + `request_id` + 审计链接，不再弹 Dialog）、暂停/恢复 `ConfirmDialog`（`planDatasourceToggle` 语义：当前 → 下一步、默认值覆盖、可回滚说明）、30s 轮询（`useLiveQuery`，详情/编辑/确认打开时暂停）、只读/无权限按 `can()` 隐藏写操作、六态与错误 `adminErrorMessage`。
+  - `pages/datasources/SourceRoutingCard.tsx`：v2 重写路由卡（routing/sources 30s 轮询、模式切换、源×能力开关、设为首选、冷却标记 ⏸）；健康/优先级/最近错误/等价性全部用 `Tooltip`，状态用 `StatusBadge`，不依赖 `title`。
+  - `pages/datasources/EndpointDetailSheet.tsx`：详情 `DetailSheet`（概况/备注/参数四列生效·覆盖·默认 + 区间提示/最近一次/配置键），与 URL `?endpoint=` 双向同步；未知 id 空态。
+  - `pages/datasources/EndpointEditSheet.tsx`：旧 4 串行 Dialog 收敛为编辑 `FormSheet`（只渲染后端 `editable` 字段 + 范围/下限校验）→ diff `ConfirmDialog`（旧值 → 新值）→ 结果区（成功/失败 + `request_id` + 审计链接）；失败保留草稿，成功用响应更新 baseline 避免 diff 闪动。
+  - `api/query-keys.ts` / `api/invalidate.ts` 复用既有 `qk.datasources.*` 与 `adminInvalidationKeys("datasources.*")`，未扩展命名空间。
+  - `page-registry.ts` 注册 `datasources` 一行；`routes.tsx` 的 `datasources` 路由改 `implemented: true`。
+  - `__tests__/datasources.test.ts`（21 例，SSR + 纯函数）：模型格式/降级链/固定顺序勾选/diff payload/草稿校验/时点文案；页面标题与内链、端点表与健康 Tooltip、操作按钮 `aria-label` 且无 `title` 唯一解释、`?endpoint=` 详情与未知 id 空态、`?q=`/`?source=` 筛选与空态、只读管理员无写按钮、首屏骨架/空列表、首屏失败 ErrorState + 请求 ID + 重试、旧数据失败保留旧行并提示非最新、行 `tabindex=0` + cards 降级 + sticky 操作列、路由卡模式/Tooltip/冷却/设为首选禁用/只读禁用、路由卡空态与骨架、编辑 Sheet 字段与保存禁用且无串行确认、关闭返回空串、详情 Sheet 骨架/未找到/详情。
+- **共享组件复用**：`ui/form-sheet.tsx` 的 `FormSheet` 在 rebase 后已由 T1.4（#420）提供向后兼容的 `submitDisabled?: boolean`；本 PR 最终 diff 不改 `ui/*`，编辑表单复用该 prop 在无改动/校验失败时禁用保存。
+- **验证（本机原始结果）**：`cd frontend && npm test` → **998 tests / 998 pass / 0 fail**（rebase 到 develop `1bfa8d56`，含 T1.1/T1.2/T1.3/T1.4 合并后全量与本次新增 21 例）；`npm run typecheck`（`tsc -b`）rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 80 图标按钮 / 24 Plus / 10 处命中=存量 10、新增 0）；`npm run build` 成功（`vite v6.4.6`，`DatasourcesPage-*.js` 63.09 kB，`✓ built in 12.28s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空；同步 `docs/plan/admin-console-redesign-plan.md` §2（T1.6 进行中 PR #421）与 §3 parity #13。
+- **四视口真浏览器核对（ego-browser + 本机 Vite 5277）**：1440/1280/1024 桌面表 `data-state=ready`、`scrollWidth` 分别 1425/1265/1009 均不超 `innerWidth`；375 卡片 `display=block`、桌面表 `none`、`cardsCount=35`、`scrollWidth=375===innerWidth`；`?endpoint=auction_process` 打开详情 Sheet 且地址栏保持同步；点击行内编辑仅 1 个 `role="dialog"`、有表单且无改动保存禁用、无串行弹窗。
+- **未验证/限制**：浏览器仅做只读页面、详情与表单打开态验证，未在共享真库触发写入（暂停/恢复、保存、探活/run 的 mutation 由 SSR/纯函数测试与既有后端契约覆盖）；路由卡 Tooltip 与确认弹窗的逐项点击交互未在真浏览器触发；本机 CI 欠费不可用，门禁均为本机结果。
+
 ### ✅ 已落地：管理后台 v2 事件管理（T1.3，item 594）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S1 第三片，基于已合并的 S0（T0.1–T0.6，`ec1cceac`）。在 `frontend/src/admin-v2/` 落地 `/admin-v2/events?tab=events|dlq|subscriptions` 事件管理页（PR #423）；不改旧 `/admin` 与后端，不改事件回放/预算/合并语义，不新增事件类型，不开放订阅写操作，不新增依赖/CSS。

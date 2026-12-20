@@ -187,7 +187,7 @@ const ROUTE_DEFINITIONS = [
     label: "数据接口",
     icon: Database,
     permission: "datasource:endpoint:read",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "data-health",
