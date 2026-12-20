@@ -117,7 +117,7 @@ code_anchor: frontend/src/App.tsx
 | T0.6 测试脚手架与隔离门禁 | 已合并 | #415 | 2026-12-21 |
 | T0.5 设计系统 B：数据与表单 | 已合并 | #418 | 2026-12-21 |
 | T1.2 风控与运维 | 进行中（PR 待评审） | #419 | — |
-| T1.4 配置中心 | 进行中（PR 待评审） | — | — |
+| T1.4 配置中心 | 进行中（PR 待评审） | #420 | — |
 | T1.1、T1.3、T1.5 … T5.2 | 未开始 | — | — |
 
 ## 3. Parity 矩阵（旧 → 新）
@@ -136,7 +136,7 @@ code_anchor: frontend/src/App.tsx
 | 8 | Agent 详情 `AdminAgentsPage.tsx`(1057-1131)+10 tab 文件 | 15 tab：概览/风控/工具/订阅/产出/规则/渠道/承诺/凭据/运行账/成本/上下文/记忆/自主活动/审计；权限边界 PATCH；能力 override；apikey 吊销；订阅只读；渠道绑定/解绑；prompt 详情/diff；记忆 | `AgentDetailPage` · `/admin-v2/agents/:agentId?tab=` | 路由读 `agent:agent:read`（prompt 用 `agent:prompt:read`；写操作按各接口 `require_admin`） | 15 tab 分 6 组；`?tab=` 旧值兼容；Sheet/Dialog 统一；toast 语义保留（权限边界/吊销 key 等） | T2.6–T2.8 |
 | 9 | 上下文会话 `AdminContextSessionPage.tsx`(939) | 会话上下文组成/预算/裁切；返回 Agent | `ContextSessionPage` · `/admin-v2/agents/:agentId/context/:sessionKey` | `agent:prompt:read` | 6 分支收敛 `AsyncContent`；权限不足 → 明确无权限态 | T3.5 |
 | 10 | 记忆主题 `pages/AgentMemoryTopicPage.tsx`（与用户端共用） | 记忆主题详情 | `MemoryTopicWrapper` · `/admin-v2/agents/:agentId/memory/topic/:slug` | `agent:agent:read` | v2 壳 + 返回 v2 Agent；**不改共用文件** | T3.5 |
-| 11 | 配置中心 `AdminConfigPage.tsx`(611) | 分组；参数表；编辑；历史；回滚；乐观锁 409；固定规则只读；刷新失败保留旧值 | `ConfigPage` · `/admin-v2/config?group=` | 读 `config:param:read`（写 `config:param:write`；回滚 `config:param:rollback`） | 分组/关键词进 URL（`?group=&q=`）；编辑 `FormSheet`（409 保留草稿，后端乐观锁字段为 `old_value`，无 `expected_updated_at`）；历史 `DetailSheet`+`AuditTrail`；回滚确认写目标值；只读行禁用+可见原因 | T1.4 |
+| 11 | 配置中心 `AdminConfigPage.tsx`(611) | 分组；参数表；编辑；历史；回滚；乐观锁 409；固定规则只读；刷新失败保留旧值 | `ConfigPage` · `/admin-v2/config?group=` | 读 `config:param:read`（写 `config:param:write`；回滚 `config:param:rollback`） | 分组/关键词进 URL（`?group=&q=`）；编辑 `FormSheet`（409 保留草稿，后端乐观锁字段为 `old_value`，无 `expected_updated_at`）；历史 `DetailSheet`+`AuditTrail`；回滚确认写目标值；只读行禁用+可见原因 | T1.4（进行中，PR #420） |
 | 12 | 风控与运维 `AdminRiskPage.tsx`(636) | 紧急停止置位/解除(原因)；熔断列表/解除(原因)；初始配额编辑(默认值)；自检；异常暂停规则只读 | `RiskPage` · `/admin-v2/risk` | 读 `risk:param:write`（后端无独立 `risk:*:read`；熔断/急停写 `risk:killswitch:write`） | label/aria 补齐；确认统一 `ConfirmDialog requireReason`（保留 200 字上限，弹窗打开/解除提交中暂停 15s 轮询）；五卡锚点深链（`#kill-switch`/`#circuit-breakers`/`#quotas`/`#selftest`/`#anomaly`）；输入限长保留；配额 dirty 才可保存+「已修改未保存」+放弃修改 | T1.2（进行中，PR #419） |
 | 13 | 数据接口 `AdminDatasourcesPage.tsx`(1110)+`source-routing-card.tsx`(321) | 路由卡；端点列表/筛选/健康；详情；编辑参数；暂停/恢复；run；结果；30s 刷新；行打开详情 | `DatasourcesPage` · `/admin-v2/datasources` | 读 `datasource:endpoint:read`（写 `datasource:endpoint:write`；run `datasource:task:run`） | 4 串行 Dialog → Sheet+diff 确认+结果区；行键盘可达；`?endpoint=`；Tooltip 替 `title` | T1.6 |
 | 14 | 数据健康 `AdminDataHealthPage.tsx`(819) | 报告头(重检/修复全部)；摘要；异常；26 表新鲜度；采集缺口 7 日；归档账户；巡检 | `DataHealthPage` · `/admin-v2/data-health` | 读 `config:param:read`（写/修复 `config:param:write`；无 `data_health:*` 权限点） | 错误可重试；大数字口径；表卡片降级；修复结果留存 | T1.5 |
