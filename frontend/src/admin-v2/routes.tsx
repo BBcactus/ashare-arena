@@ -256,7 +256,7 @@ const ROUTE_DEFINITIONS = [
     icon: UserCog,
     // 后端管理员账号路由全部挂 SuperAdminDep = require_admin("*")。
     permission: "*",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "agent-detail",
