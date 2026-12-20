@@ -75,6 +75,7 @@ from app.agent.listener.acp.session_reuse import (
 )
 from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient, ArenaError
+from app.agent.listener.loop_watchdog import PROBE_INTERVAL_SECONDS, LoopStallWatchdog
 from app.agent.listener.memory_files import (
     build_memory_index,
     memory_sync_enabled,
@@ -147,6 +148,8 @@ logger = logging.getLogger(__name__)
 #: 轮询兜底间隔（`agent-listener.md` §4：每 2 分钟 checkin）
 POLL_INTERVAL_SECONDS = 120
 HEARTBEAT_SECONDS = 30.0
+#: 心跳连续失败时，除第 1 次外每这么多次再补一条 warning（30s × 10 = 5 分钟一条，不刷屏）。
+HEARTBEAT_FAILURE_LOG_EVERY = 10
 #: 超时续跑的平台封顶（item 111 / S3）：claim 回执的 `resume_limit` 只能更严。
 #: 无限续跑 = 无限烧钱，而且跑不完的任务更该回头看 prompt 而不是一直重试。
 MAX_TIMEOUT_RESUMES = 1
@@ -731,6 +734,9 @@ class Listener:
         self._last_preflight_at = 0.0
         self._pending_refresh_request: float | None = None
         self._preflight_refresh_ack: float | None = None
+        #: 事件循环停顿看门狗（item 569）：只写日志。心跳 / 认领 / SSE 长时间零日志时，
+        #: 区分「事件循环被同步调用阻塞」还是「整个进程没被系统调度」。
+        self._loop_watchdog = LoopStallWatchdog()
 
     @property
     def outbox(self) -> Outbox:
@@ -803,9 +809,17 @@ class Listener:
             # 收敛身份 + 建好工作区后空闲预检一次模型目录（item 551）：后台跑，不挡主循环；
             # 失败/不支持/超时只记日志不上报（不建会话、不清已有观测）。
             self._schedule_model_catalog_preflight(trigger="startup")
+            self._loop_watchdog.start()
+            loop_probe_task = asyncio.create_task(
+                self._loop_lag_probe(), name="listener-loop-probe"
+            )
             try:
                 await self._main_loop()
             finally:
+                loop_probe_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await loop_probe_task
+                self._loop_watchdog.stop()
                 heartbeat_task.cancel()
                 preflight_task = self._preflight_task
                 if preflight_task is not None and not preflight_task.done():
@@ -917,12 +931,22 @@ class Listener:
         """
         return list(self._active_runs), dict(self._active_tokens)
 
+    async def _loop_lag_probe(self) -> None:
+        """给停顿看门狗打拍：事件循环被同步调用卡住时这里停更，看门狗线程据此报警。"""
+        while True:
+            self._loop_watchdog.tick()
+            await asyncio.sleep(PROBE_INTERVAL_SECONDS)
+
     async def _heartbeat_loop(self) -> None:
         """每 30s 报一次在线（服务端 90s 内没心跳算离线）。
 
         顺便看一眼服务端版本：心跳响应里带着 `latest_version`，比单独开一个"查更新"
         的轮询省一个连接，也让"平台说该更新了"和"平台说我在线"永远同一个时刻。
+
+        心跳失败不再全程静默（item 569）：第 1 次失败打 warning、连续每
+        `HEARTBEAT_FAILURE_LOG_EVERY` 次补一条、恢复打 info 报告连续失败次数。
         """
+        consecutive_failures = 0
         while not self._stop.is_set():
             try:
                 runs, tokens = self._heartbeat_args()
@@ -933,6 +957,24 @@ class Listener:
                     model_catalog_preflight=self._model_catalog_preflight_ready(),
                     model_catalog_refresh_ack_at=self._preflight_refresh_ack,
                 )
+                if payload is None:
+                    consecutive_failures += 1
+                    if consecutive_failures == 1:
+                        logger.warning(
+                            "心跳失败（第 1 次）：服务端不可达或超时；"
+                            "连续失败超过 90s 会被判离线、消息队列暂停派发"
+                        )
+                    elif consecutive_failures % HEARTBEAT_FAILURE_LOG_EVERY == 0:
+                        logger.warning(
+                            "心跳连续失败 %d 次（约 %ds）",
+                            consecutive_failures,
+                            int(consecutive_failures * HEARTBEAT_SECONDS),
+                        )
+                    else:
+                        logger.debug("心跳失败（连续第 %d 次）", consecutive_failures)
+                elif consecutive_failures:
+                    logger.info("心跳恢复（此前连续失败 %d 次）", consecutive_failures)
+                    consecutive_failures = 0
                 await self._maybe_auto_update(payload)
                 await self._maybe_sync_skill()
                 self._observe_model_catalog_refresh(payload)
