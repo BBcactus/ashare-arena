@@ -41,7 +41,7 @@ export function WatchlistPage() {
   }, []);
   const agentsQuery = useMyAgents(1, 100);
   const agents = (agentsQuery.data?.items ?? []).filter((a) => !a.deleted_at);
-  const watch = useMyWatchlist();
+  const watch = useMyWatchlist(null, view.showExpired);
   const items = watch.data?.fact?.items ?? [];
   const visible = items.filter(
     (item) =>

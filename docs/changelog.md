@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：事件型/变化型盯盘条件、封单快照事件与过期自选生命周期（item 580）（2026-12-21）
+
+- **背景**：原 `watch.conditions` 只支持少数指标阈值，平台级 `market.limit_up`/`market.break_board` 无法表达单票自定义事件；封单快照在多处文档仍写成四拍；过期 watch 永久留在列表里，`watchlist_get` 照常返回。
+- **事件/变化条件（真实数据源）**：阈值 `{metric,op,value}` 保持原有 AND 语义并新增个股 `volume_ratio`（量比倍数，东财 `ulist` f10 经 `get_valuations(retry_delays=())` 派生，缺值不触发）；事件 `{event}` 仅个股、多条 OR，与阈值混用时阈值全满足且至少一个事件成立，`trigger` 取条件顺序第一个命中事件（纯阈值命中 `custom`）。`first_seal`（涨停池内且 `break_count=0`）、`re_seal`（涨停池内且 `break_count>=1`）、`broken_board`（炸板池内且不在涨停池）每次评估按 `GetZtPool`/`GetZbPool` 取数（15:05 后读库锁最终版，盘中 60s 缓存；`break_count` 未知不判首封/回封，涨停池优先）；`seal_ratio_drop` 读当日 `seal_snapshot` 五拍（10:00/11:00/13:30/14:30/15:00）按 `(ts,slot)` 最近两拍，封单比下降≥50% 成立（不足两拍/缺值/前拍≤0 不判）。事件均为连续竞价每 30 秒状态派生、首次满足即命中，跨日重置；`market.watch_hit` payload 增 `events`。
+- **按需取数与故障隔离**：评估器只对未过期且有对应条件的个股调端口，新增 `watch.volume_ratio:...` / `watch.pool:...` / `watch.seal:...` gap；`WatchPoolBatch` 逐池记可用性，涨停池/炸板池单张缺失不丢另一张池子的命中（`watch.pool:zt|zb:unavailable`）。
+- **去重/预算**：沿用 `watch_hit:{agent}:{item}:{code}:{day}:{trigger}`（每事件每日一次、跨日按交易日重置），`once` 命中自过期；不新增事件类型，事件目录与前端镜像同步 `events` 与描述。
+- **封单快照链路**：复用既有 `SEAL_SLOTS` 五拍（`sync_extras.py:41`），未提频、未加采集源或盘中字段；新增 `GetSealSlots` 与 `sync_repository.seal_slots(codes, trade_date=...)` 单查询供评估器读当日快照。`seal_ratio_drop` 是相邻已落库时点的差分状态条件，不是实时封单比 tick；同步修正 `docs/mcp-tools.md` 等处的四拍旧口径。
+- **过期 watch 生命周期**：`ListWatch`/`ListWatchForAgents`/`OwnerWatchRepository.personal_items` 默认过滤 `expires_at <= now`；REST `/watchlist`、`/my/watchlist` 与 MCP `watchlist_get` 新增 `include_expired=false` 开关；`AddWatch` 同码过期先删后建、未过期仍 409、配额只算未过期；新增 `PurgeExpiredWatches`（保留 7 天，负参数 400），`main.py` 每小时 `watch-purge-expired` 清理 `expires_at IS NOT NULL AND expires_at <= now-retention` 的 agent 与个人自选；评估器跳过过期项。
+- **文档/前端**：同步 `docs/mcp-tools.md`、`docs/api-reference.md`、`docs/glossary.md`、`docs/event-catalog.md`、`docs/collection-schedule.md`、`docs/data-model.md`、`docs/trading-engine.md`、`docs/design/marketdata-source-topology-survey.md` 以及 `SKILL.md`/`install_docs.py`/MCP 参数说明；前端 `agent-types.ts`/`watch-conditions.ts` 支持 `volume_ratio` 与事件条件展示，`useMyWatchlist`/`WatchlistPage` 透传 `include_expired`，事件目录镜像同步。
+- **测试与门禁（本机原始结果）**：新增 `tests/test_watch_events.py`（34 个无库单测）与 `tests/test_owner_watchlist_db.py` 两个真测试库用例（个人自选过期隐藏与重建、跨 agent+个人的过期删除）；定向 17 个文件 `pytest` → **521 passed**；`ruff check` 改动后端 25 文件 → **All checks passed!**；`mypy --follow-imports=silent` 核心 7 个改动模块 → **Success: no issues found in 7 source files**；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)；`python -m scripts.check_changelog_monotonic` → 基线 685 段 → HEAD 686 段（新增 1 段，OK）；前端 `npm run typecheck`、`npm run build`（仅既有 chunk 警告）、`npm test`（**771 pass / 0 fail**）通过。测试库指向 `ashare_arena_test`，未写真实库、未重启服务。
+- **未实现/边界**：`volume_ratio` 突变（无盘中量比历史状态，目前仅阈值）；板块转红转绿（watch 无板块目标类型且 `sector_flow` 无盘中板块历史序列）；09:15–09:25 竞价不评估（评估器仍只跑连续竞价）；前端未加事件条件创建表单（仅展示已有事件条件，可通过 MCP/REST 创建）。
 ### ✅ 已落地：后台配置统一入口与检索 + 数据接口页竞价开关可见/二次确认 + 配置页/数据接口页实时刷新（item 578，仅前端）（2026-12-21）
 
 - **问题（owner 反馈）**：找不到竞价过程采集开关；配置项散落、后台无统一搜索；数据接口页/配置页数据靠 30s 轮询或手动刷新，变更后回显慢；开关点击即发 PUT 无确认、失败仅底部一行小字；C 端没有后台入口。未改任何后端接口、权限点与线上配置。

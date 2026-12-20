@@ -24,6 +24,7 @@ from app.marketdata.application.board_history import (
     GetNewsStats,
     GetSealDay,
     GetSealSeries,
+    GetSealSlots,
     GetSectorWater,
 )
 from app.marketdata.application.breadth import GetMarketBreadth
@@ -58,6 +59,7 @@ from app.marketdata.application.get_snapshot import (
     GetZtReasons,
 )
 from app.marketdata.application.get_speed import GetSectorSpeed, GetStockSpeed
+from app.marketdata.application.get_volume_ratios import GetVolumeRatios
 from app.marketdata.application.lhb_history import (
     GetLhbDates,
     GetLhbProfiles,
@@ -269,6 +271,8 @@ class MarketDataContainer:
         self.poll_sector_flow: PollSectorFlow | None = None
         # 盘中全市场箱体突破扫描（S2）：clist 全市场快照，由 analysis 用例调用
         self.get_live_screen_quotes: GetLiveScreenQuotes | None = None
+        # 批量量比（watch 阈值条件用）：复用东财 ulist f10，主源不支持时不装配
+        self.get_volume_ratios: GetVolumeRatios | None = None
         self.reconcile_sector_flow: ReconcileSectorFlow | None = None
 
         # 能力级路由（P2）：健康存储始终存在（legacy 也照常写），路由器只在
@@ -729,6 +733,8 @@ class MarketDataContainer:
         # 只有东财实现 clist 全市场快照；换主源时不装配（调度侧不注册该 job）
         if hasattr(self.primary, "get_live_screen_quotes"):
             self.get_live_screen_quotes = GetLiveScreenQuotes(self.primary)
+        if hasattr(self.primary, "get_volume_ratios"):
+            self.get_volume_ratios = GetVolumeRatios(self.primary)
         # 全市场涨跌家数：复用 sector_live 的全市场逐只快照 + 三池只数（60s 进程内缓存）
         self.get_market_breadth = GetMarketBreadth(
             self.sector_live,
@@ -784,6 +790,7 @@ class MarketDataContainer:
         self.get_limit_up_dates = GetLimitUpDates(market_repo_scope)
         self.get_seal_day = GetSealDay(market_repo_scope)
         self.get_seal_series = GetSealSeries(market_repo_scope)
+        self.get_seal_slots = GetSealSlots(market_repo_scope)
         self.get_sector_water = GetSectorWater(
             market_repo_scope,
             live_max_age_seconds=max(s.sector_live_interval_seconds * 2, 240.0),

@@ -206,6 +206,25 @@ class GetSealSeries:
         return ToolResult.ok_result(fact, as_of=now_utc(), evidence=_SEAL_EVIDENCE)
 
 
+class GetSealSlots:
+    """批量取当日封单快照时点（watch 封单比骤降事件用；只读本地 `seal_snapshot`）。
+
+    返回 `{code: [{slot, ts, seal_ratio}]}`，无数值不猜：没进过涨停池 / 当日还没采到
+    拍的代码不出现在返回里。`ts` 原样返回给调用方按评估时刻过滤未来拍。
+    """
+
+    def __init__(self, repo_scope: RepoScope) -> None:
+        self._repo_scope = repo_scope
+
+    async def execute(
+        self, codes: list[str], *, trade_date: date_type
+    ) -> dict[str, list[dict]]:
+        if not codes:
+            return {}
+        async with self._repo_scope() as repo:
+            return await repo.seal_slots(list(codes), trade_date=trade_date)  # type: ignore[attr-defined]
+
+
 class GetSectorWater:
     """板块水位：成交额占比 + 相对 5 日均值的水位（crowd）。
 

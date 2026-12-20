@@ -30,7 +30,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 09:05（**含非交易日**） | `contest-phase-advance` 赛期推进（competition，Orca 跟踪项 109）：全部未结算赛事（无「最新 200 场」截窗）顺向推进最多一步 `applying→running`（到 `start_date`）/ `running→settling`（过 `end_date`）；开赛复用 `TransitionContest`，每场一个 SAVEPOINT（单场失败只回滚该场并记 `skipped`），发 `contest.status_changed` 并给已报名者下发一条 `contest.announced`（dedupe 与手动开赛同一键）；空白提示词 / 整期已过 / 提前开赛的赛事跳过并记 `skipped`（原因分开写），结算仍需管理员手工触发。**首次启用的存量补齐**：第一轮会把所有「已到赛期仍未推进」的赛事一次性开赛，事件量 ≈ 待推进场数（`status_changed`）+ Σ各场报名数（`announced`，逐条进 `wake_queue` 唤醒）；上线前先 `SELECT count(*) FROM contest WHERE status = 'applying' AND settled_at IS NULL AND start_date <= CURRENT_DATE` 估算，量级大时先手工处置/错峰，避免唤醒风暴 | `contest` / `event` / `wake_policy` |
 | 09:15 | `contest-session-open` 盘前赛事事件源：昨日名次/收益 + 今日日程，覆盖全部未结算赛事（无 200 场截窗），回执带 `running_total` / `unsettled_total` 对账 | `event` / `wake_queue` / `leaderboard_snapshot`（读） |
 | 09:15 | `t1-roll` T+1 解锁（交易日 09:15 起首次，`oms_roll` 按 (账户, 交易日) 幂等；`qty_available = qty_total − 当日买入数量`，必须在 09:25 竞价结算之前完成，否则 09:30 首次 roll 会把竞价买入误判成 `t1.missed` 整账户跳过） | `oms_roll` / `oms_position` |
-| 10:00 / 11:00 / 14:30 / 15:00 | `seal` 封单快照 | `seal_snapshot` |
+| 10:00 / 11:00 / 13:30 / 14:30 / 15:00 | `seal` 封单快照 | `seal_snapshot` |
 | 15:05 | `pools` 涨停/炸板/跌停池 | `zt_pool` / `zb_pool` / `dt_pool` |
 | 15:06 | `sprint-pool` 强势股池定格 | `sprint_pool` |
 | 15:06 | `reasons` 涨停原因（同花顺） | `zt_reason` |
@@ -289,7 +289,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | auction | 每交易日 09:25:05 | 无（同一调度器 daily 任务 `auction-snapshot`） | — | 东财全市场竞价快照，09:25–09:31 窗口内跑一次，落 `auction_daily` |
 | matcher | 3 秒 | 无（扫 `oms_order` 表） | — | 撮合委托队列 |
 | sched | 30 秒 | `pg_try_advisory_lock('v2:sched')` 单实例 | — | agenda 到期→事件→唤醒 |
-| evaluator | 3–30 秒 | `collector_lease(name='watch')` | 同 collector | watch 条件评估（已落地：`main.py` 的 `watch-evaluate` 周期任务，默认 30s，只判 `source=agent` 观察池的涨跌停并投 `market.watch_hit`） |
+| evaluator | 3–30 秒 | `collector_lease(name='watch')` | 同 collector | watch 条件评估（`main.py` 的 `watch-evaluate` 周期任务，默认 30s，连续竞价内评估 `source=agent` 与 `source=user` 未过期条目：阈值 `{metric,op,value}`、事件 `{event}`（涨停池/炸板池/当日封单快照派生）及客观涨跌停，命中投 `market.watch_hit`；每事件每日一次 dedupe，跨日重置。另有 `watch-purge-expired` 每小时清理过期超过 7 天的条目；列表默认隐藏过期项） |
 | glance | 60 秒（默认，可配） | 无（同一调度器 interval 任务 `proactive-glance`） | — | 非静默时段随机主动唤醒：连续竞价内每人每分钟 p≈1.1% 抽签，投 `agent.proactive_glance`（P2，日上限默认 3（`PROACTIVE_GLANCE_DAILY_CAP`）、最小间隔 30min、有未收尾唤醒就跳过） |
 | watchdog | 30 秒 | — | — | 风控监控（当日亏损/止损止盈） |
 

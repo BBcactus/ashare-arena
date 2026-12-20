@@ -53,6 +53,7 @@ from app.agent.application.session_digest import RunSessionDigests
 from app.agent.application.trading_review import DispatchTradingReview
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
+from app.agent.application.watchlist import PurgeExpiredWatches
 from app.agent.infrastructure.attachment_cleanup_repository import (
     SqlAttachmentCleanupRepository,
 )
@@ -67,6 +68,11 @@ from app.agent.infrastructure.session_digest_repository import SqlSessionDigestR
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.trading_review_repository import (
     SqlTradingReviewRepository,
+)
+from app.agent.infrastructure.watch_events import (
+    MarketWatchPoolAdapter,
+    MarketWatchSealAdapter,
+    MarketWatchVolumeRatioAdapter,
 )
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
 from app.agent.infrastructure.watch_subjects import (
@@ -503,7 +509,8 @@ async def lifespan(app: FastAPI):
                 SqlScreenRequestRepository(session)
             ).execute()
 
-    # watch 评估：观察池命中涨跌停 → market.watch_hit 定向唤醒 owner（只在连续竞价时段跑）
+    # watch 评估：观察池命中涨跌停/自定义条件/涨停过程事件 → market.watch_hit 定向唤醒 owner
+    # （只在连续竞价时段跑）。量比/涨停池/封单时点只在有对应条件的 watch 存在时才取。
     async def _evaluate_watches() -> dict:
         async with session_scope() as session:
             return (
@@ -513,8 +520,29 @@ async def lifespan(app: FastAPI):
                     SqlEventStore(session),
                     indexes=MarketWatchIndexAdapter(marketdata.get_index_snapshot),
                     breadth=MarketWatchBreadthAdapter(marketdata.get_market_breadth),
+                    volume_ratios=(
+                        MarketWatchVolumeRatioAdapter(marketdata.get_volume_ratios)
+                        if marketdata.get_volume_ratios is not None
+                        else None
+                    ),
+                    pools=(
+                        MarketWatchPoolAdapter(
+                            marketdata.get_zt_pool, marketdata.get_zb_pool
+                        )
+                        if marketdata.get_zt_pool is not None
+                        and marketdata.get_zb_pool is not None
+                        else None
+                    ),
+                    seals=MarketWatchSealAdapter(marketdata.get_seal_slots),
                 ).execute()
             ).to_payload()
+
+    # 过期 watch 清理：过期超过保留期（默认 7 天）的观察项从表里删掉（append-only 的历史
+    # 留在事件流里；`include_expired` 回看窗口即这 7 天）。每小时扫一次。
+    async def _purge_expired_watches() -> int:
+        async with session_scope() as session:
+            return await PurgeExpiredWatches(SqlAgentRepository(session)).execute()
+
 
     # 飞书出站回写（S3）：规划阶段只写 `event_delivery` 行，真正的 HTTP 只在这里发。
     # 挂载条件与 `/admin/channels/status` 同口径：resolver 解析出 configured 才挂
@@ -557,6 +585,7 @@ async def lifespan(app: FastAPI):
         scheduler.add_interval_job(
             "watch-evaluate", settings.watch_eval_interval_seconds, _evaluate_watches
         )
+    scheduler.add_interval_job("watch-purge-expired", 3600.0, _purge_expired_watches)
 
     # 随机主动唤醒（item 265）：非静默时段对每个在册 agent 抽签，抽中就投
     # `agent.proactive_glance`（P2）叫它「主动看盘」。与 watch-evaluate 同一套

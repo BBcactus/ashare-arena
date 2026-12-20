@@ -3120,6 +3120,39 @@ class SqlSyncRepository:
         await self._session.execute(stmt, params)
         return len(rows)
 
+    async def seal_slots(
+        self, codes: Sequence[str], *, trade_date: date
+    ) -> dict[str, list[dict]]:
+        """批量取当日封单快照时点（watch 封单比骤降事件用；一次查询，不逐票 N+1）。
+
+        返回 `{code: [{slot, ts, seal_ratio}]}`（按 ts、slot 升序）；没进过涨停池 /
+        当日还没采到拍的代码不出现在返回里（缺数据不当 0）。
+        """
+        wanted = list(dict.fromkeys(str(code).strip() for code in codes if str(code).strip()))
+        if not wanted:
+            return {}
+        rows = (
+            await self._session.execute(
+                select(
+                    SealSnapshot.code,
+                    SealSnapshot.slot,
+                    SealSnapshot.ts,
+                    SealSnapshot.seal_ratio,
+                )
+                .where(
+                    SealSnapshot.trade_date == trade_date,
+                    SealSnapshot.code.in_(wanted),
+                )
+                .order_by(SealSnapshot.code, SealSnapshot.ts, SealSnapshot.slot)
+            )
+        ).all()
+        out: dict[str, list[dict]] = {}
+        for code, slot, ts, seal_ratio in rows:
+            out.setdefault(code, []).append(
+                {"slot": slot, "ts": ts, "seal_ratio": seal_ratio}
+            )
+        return out
+
     async def seal_day(self, *, trade_date=None) -> dict:
         """封单快照：按时点聚合（家数/封单总额/平均封单比），并给最新时点前 5 名。"""
         day = trade_date

@@ -2584,16 +2584,23 @@ async def plan_update(
     "与 wake_schedule 分工：盯盘按行情条件触发，wake_schedule 按固定时间触发；别同时排。"
     "参数：code 个股 6 位代码 / 指数 sh|sz|cyb|kc50|bj50|hs300 / 全市场涨跌家数 market；"
     "note 为什么盯；source 固定 agent；"
-    "conditions 自定义阈值列表 [{metric,op,value}]，op=>=|<=|>|<，多条之间 AND；"
-    "个股 metric=price|change_pct|limit_up|limit_down（不传则只判客观涨跌停）；"
-    "指数 metric=price|change_pct（如上证涨 2%：[{'metric':'change_pct','op':'>=','value':0.02}]）；"
-    "market metric=advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count，"
-    "value 是家数；指数/广度的 conditions 必填（没有客观涨跌停可退）；"
-    "change_pct 用比例（0.05=5%）；"
-    "on_trigger=every（每交易日再发）|once（只发一次）；expires_at 到期时间 ISO，"
-    "省略默认 30 天后到期，必须晚于当前时间（过去时间回 422）。"
+    "conditions 支持两类条件："
+    "(1) 阈值 [{metric,op,value}]，op=>=|<=|>|<，多条之间 AND；"
+    "个股 metric=price|change_pct|limit_up|limit_down|volume_ratio（不传条件则只判客观涨跌停；"
+    "volume_ratio 是量比倍数，2.0=2 倍，用阈值挑放量，如 [{'metric':'volume_ratio','op':'>=','value':2.5}]）；"
+    "指数 metric=price|change_pct（如 [{'metric':'change_pct','op':'>=','value':0.02}]）；"
+    "market metric=advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count（value 是家数）；"
+    "change_pct 用比例（0.05=5%）；指数/广度的 conditions 必填；"
+    "(2) 事件 [{event}]（仅个股，多个事件之间 OR，连续竞价每 30 秒按当时涨停池/炸板池与当日封单快照判定）："
+    "first_seal 封涨停（涨停池内且当日破板次数=0；破板次数未知不判）、re_seal 回封（涨停池内且当日破板次数≥1）、"
+    "broken_board 单票炸板（炸板池内且当前不在涨停池）、"
+    "seal_ratio_drop 封单比骤降（当日封单快照五拍 10:00/11:00/13:30/14:30/15:00，最近两拍封单比下降≥50%）；"
+    "是状态派生条件，首次满足即命中（不是封板/炸板瞬间）；"
+    "混用阈值与事件时阈值须全部满足且至少一个事件成立；事件按命中顺序取第一个作 trigger，跨日重置，每个事件每日最多唤醒一次；"
+    "on_trigger=every（每触发日再发）|once（命中一次即自过期）；expires_at 到期时间 ISO，"
+    "省略默认 30 天后到期，必须晚于当前时间（过去时间回 422）；过期项不再评估，同代码过期后可重新创建。"
     "返回：fact.code/target_kind/conditions/on_trigger/expires_at。"
-    "失败：重复添加幂等返回；条件/时间格式非法 400，到期时间已过 422，按提示改参数重试。"
+    "失败：未过期重复添加返回冲突；条件/时间格式非法 400，到期时间已过 422，按提示改参数重试。"
 )
 async def watch_create(
     code: Annotated[str, Field(description="6 位股票代码 / 指数短键 / market")],
@@ -2602,8 +2609,10 @@ async def watch_create(
     conditions: Annotated[
         list[dict] | None,
         Field(
-            description="阈值列表，如 [{'metric':'change_pct','op':'>=','value':0.05}]"
-            "；广度条件如 [{'metric':'advancing_count','op':'>=','value':3000}]"
+            description="阈值条件如 [{'metric':'change_pct','op':'>=','value':0.05}]"
+            "、广度如 [{'metric':'advancing_count','op':'>=','value':3000}]"
+            "；事件条件如 [{'event':'first_seal'}]（first_seal/re_seal/broken_board/seal_ratio_drop，仅个股）"
+            "；可混用（阈值 AND、事件 OR）"
         ),
     ] = None,
     on_trigger: Annotated[
@@ -3085,14 +3094,21 @@ async def subscribe_update(
 
 @server.tool(
     description="我的自选池（盯盘清单）。何时用：每次被唤醒先看自选有没有异动，再决定要不要盯。"
-    "参数：source=agent（你自己建的）/user（owner 为你建的），省略=全部。"
-    "返回：fact.items[]（code/name/source/note/conditions/on_trigger/expires_at）+ count。"
-    "失败：空 items 表示还没盯盘，不是接口错误；配套 watch_create / watch_cancel。"
+    "参数：source=agent（你自己建的）/user（owner 为你建的），省略=全部；"
+    "include_expired 默认 false 只返回未过期的有效项，true 才带早已过期的历史项（补建盯盘前查重看它）。"
+    "返回：fact.items[]（code/name/source/note/conditions/on_trigger/expires_at）+ count"
+    "；过期项不会出现在默认列表里，也不再触发唤醒。"
+    "失败：空 items 表示还没盯盘（或都已过期，可 include_expired=true 确认），不是接口错误；配套 watch_create / watch_cancel。"
 )
 async def watchlist_get(
     source: Annotated[str | None, Field(description="agent / user；省略=全部")] = None,
+    include_expired: Annotated[
+        bool, Field(description="是否包含已过期项；默认 false")
+    ] = False,
 ) -> dict[str, Any]:
-    params = {"source": source} if source else {}
+    params: dict[str, Any] = {"source": source} if source else {}
+    if include_expired:
+        params["include_expired"] = "true"
     try:
         return await _request("GET", "/api/v1/watchlist", params=params)
     except ArenaError as exc:

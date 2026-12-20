@@ -110,7 +110,7 @@ code_anchor: [backend/app/marketdata/infrastructure/registry.py, backend/app/mar
 - 采集：`SyncPools`（`sync.py:53`）、`SyncSprintPool`（`sync.py:97`）、`SyncSealSnapshot`（`sync_extras.py:305`），走 `container.source_snapshot_port = primary`（`container.py:334/431-434`）→ `EastmoneyAdapter.get_zt_pool/get_zb_pool/get_dt_pool/get_sprint_pool`（`eastmoney.py:1102/1109/1116/1123`），上游 `push2ex/getTopic{ZT,ZB,DT,QS}Pool`。
 - 主源：东财；**无备源**（同花顺只提供涨停原因，不提供池子；`datasource.py:216` 三池端点没有 degradation）。
 - 失败：首页 `data=None` → `DataUnavailable`「可能非交易日或超 15 日回溯」；分页不完整也抛（`_fetch_pool_items`，`eastmoney.py:1134` 起）；`SyncPools` 把异常转 `gaps`、空池转 gap「非交易日或数据未就绪」（`sync.py:71-81`）；`SyncSprintPool` 空 → missing（`sync.py:114-117`）。
-- 封单：`SyncSealSnapshot` 复用 `GetZtPool` 结果（`sync_extras.py:305`），时点 10:00/11:00/14:30/15:00（`scheduler.py` Job 注册处）。
+- 封单：`SyncSealSnapshot` 复用 `GetZtPool` 结果（`sync_extras.py:305`），时点 10:00/11:00/13:30/14:30/15:00（`scheduler.py` Job 注册处）。
 - provenance：`ZtPool/ZbPool/DtPool` 继承 `_PoolColumns`，**无 `source` 列**（`models.py:180-225`）；`SprintPool` 有 `source`（`models.py:245`）；`SealSnapshot` 有 `source`（`models.py:563`）。
 
 ### 3.6 个股资金流 `stock_flow` / 盘中 `flow_tick`

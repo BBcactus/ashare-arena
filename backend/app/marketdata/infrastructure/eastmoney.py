@@ -712,6 +712,20 @@ class EastmoneyAdapter:
             empty_codes=tuple(dict.fromkeys(code for code in empty_codes if code not in rows)),
         )
 
+    async def get_volume_ratios(self, codes: Sequence[str]) -> dict[str, Decimal]:
+        """批量量比（`f10`，multiple：2.0 = 2 倍），供 watch 30s 评估用。
+
+        复用估值 `ulist.np/get`，但不带 `VALUATION_RETRY_DELAYS`（最长 155s 退避会把
+        30s 的 watch 评估卡死）：单轮抓取，整批都没拿到才抛 `DataUnavailable`；
+        停牌/退市/`"-"` 的代码无值不返回（缺数据不当 0）。
+        """
+        batch = await self.get_valuations(codes, retry_delays=())
+        return {
+            row.code: row.volume_ratio
+            for row in batch.rows
+            if row.volume_ratio is not None
+        }
+
     async def get_live_screen_quotes(
         self,
         codes: Sequence[str],

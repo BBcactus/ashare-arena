@@ -1612,7 +1612,7 @@ class SqlTradingRepository:
     ) -> FillFeatures:
         """贴板概率特征：封单强度 / 封板时长 / 开板次数 / 当日封单分位 / 距收盘。
 
-        - `seal_ratio` 优先取当日最近的 `seal_snapshot`（10:00/11:00/14:30/15:00 四个
+        - `seal_ratio` 优先取当日最近的 `seal_snapshot`（10:00/11:00/13:30/14:30/15:00 五个
           时点），没有今日快照再退到 `zt_pool`（15:05 后才有当日行）；仍没有就是
           `None` → 上游不给概率、按确定性队列走。
         - 封单量分位用自己采的 `quote_book.bid1_vol`（当日贴板快照），捕捉「封单还在

@@ -15,9 +15,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import type {
-  WatchCondition,
   WatchConditionMetric,
   WatchConditionOp,
+  WatchThresholdCondition,
 } from "@/lib/agent-types";
 import { beijingToday } from "@/lib/time";
 import { WATCH_METRIC_LABELS, WATCH_OP_LABELS } from "@/lib/watch-conditions";
@@ -33,7 +33,11 @@ interface ConditionDraft {
   value: string;
 }
 
-const CONDITION_METRICS: WatchConditionMetric[] = ["change_pct", "price"];
+const CONDITION_METRICS: WatchConditionMetric[] = [
+  "change_pct",
+  "price",
+  "volume_ratio",
+];
 const CONDITION_OPS: WatchConditionOp[] = [">=", "<=", ">", "<"];
 const DEFAULT_EXPIRY_DAYS = 30;
 
@@ -43,13 +47,13 @@ function defaultExpiry(): string {
   );
 }
 
-function draftToCondition(draft: ConditionDraft): WatchCondition | null {
+function draftToCondition(draft: ConditionDraft): WatchThresholdCondition | null {
   const raw = Number(draft.value);
   if (!Number.isFinite(raw) || raw <= 0) return null;
   return {
     metric: draft.metric,
     op: draft.op,
-    // 涨跌幅录的是百分数（5 → 5%），后端存比例（0.05）
+    // 涨跌幅录的是百分数（5 → 5%），后端存比例（0.05）；量比录的就是倍数
     value: String(draft.metric === "change_pct" ? raw / 100 : raw),
   };
 }
@@ -79,7 +83,7 @@ export function AddWatchForm({ disabled = false }: AddWatchFormProps) {
     const value = code.trim();
     if (!ready) return;
     const conditions = parsed.filter(
-      (condition): condition is WatchCondition => condition !== null,
+      (condition): condition is WatchThresholdCondition => condition !== null,
     );
     add.mutate(
       {
@@ -193,7 +197,13 @@ export function AddWatchForm({ disabled = false }: AddWatchFormProps) {
             <Input
               value={draft.value}
               inputMode="decimal"
-              placeholder={draft.metric === "change_pct" ? "%" : "元"}
+              placeholder={
+                draft.metric === "change_pct"
+                  ? "%"
+                  : draft.metric === "volume_ratio"
+                    ? "倍"
+                    : "元"
+              }
               aria-label="阈值"
               className="h-8 w-16 border-0 px-1 text-right tabular-nums shadow-none"
               disabled={disabled}

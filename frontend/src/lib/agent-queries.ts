@@ -621,12 +621,18 @@ export function useCancelTurn(agentId: AgentId | null) {
   });
 }
 
-/** 自选清单（`source` 省略 = 用户 + agent 全部）。用户页看全部 agent 用 `useMyWatchlist`。 */
-export function useMyWatchlist(agentId?: AgentId | null) {
+/**
+ * 自选清单（`source` 省略 = 用户 + agent 全部）。用户页看全部 agent 用 `useMyWatchlist`。
+ * 默认只拉未过期项；`includeExpired` 由页面「隐藏已过期」开关关闭时传入，含过期项回看。
+ */
+export function useMyWatchlist(agentId?: AgentId | null, includeExpired = false) {
   return useQuery({
-    queryKey: ["watch", "mine", agentId ?? "all"],
+    queryKey: ["watch", "mine", agentId ?? "all", includeExpired ? "all" : "active"],
     queryFn: () =>
-      apiGet<MyWatchlistResult>("/my/watchlist", { agent_id: agentId ?? undefined }),
+      apiGet<MyWatchlistResult>("/my/watchlist", {
+        agent_id: agentId ?? undefined,
+        include_expired: includeExpired ? true : undefined,
+      }),
     refetchInterval: 15_000,
   });
 }
