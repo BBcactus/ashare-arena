@@ -770,10 +770,19 @@ test("路由与页面注册表：overview 已实现、command 导航可见、que
 
   const viewerNav = adminNavGroupsFor(viewer, ADMIN_ROUTES);
   assert.ok(viewerNav.some((group) => group.routes.some((route) => route.name === "overview")));
-  const others = viewerNav
-    .flatMap((group) => group.routes)
-    .filter((route) => route.name !== "overview");
-  assert.deepEqual(others, [], "viewer 只能看到登录即可的已实现页面");
+  const viewerRoutes = viewerNav.flatMap((group) => group.routes);
+  for (const route of viewerRoutes) {
+    assert.equal(
+      route.permission,
+      undefined,
+      `viewer 只能看到登录即可的页面：${route.name}`,
+    );
+    assert.equal(
+      route.implemented,
+      true,
+      `viewer 导航只能含已实现页面：${route.name}`,
+    );
+  }
 
   // query key 挂在 overview 命名空间下，保持已有 qk.overview() 不变
   assert.deepEqual(qk.overview(), ["admin-v2", "overview"]);

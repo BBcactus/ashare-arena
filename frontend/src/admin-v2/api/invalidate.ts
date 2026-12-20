@@ -201,12 +201,19 @@ export const ADMIN_MUTATION_INVALIDATIONS: Readonly<
     resourceKeys(qk.users.all(), context.userId ? [qk.users.detail(context.userId)] : []),
   "users.delete": () => resourceKeys(qk.users.all()),
 
-  "roles.create": () => resourceKeys(qk.admins.all()),
-  "roles.update": () => resourceKeys(qk.admins.all()),
-  "roles.delete": () => resourceKeys(qk.admins.all()),
-  "playbooks.create": () => resourceKeys(qk.admins.all()),
-  "playbooks.update": () => resourceKeys(qk.admins.all()),
-  "playbooks.delete": () => resourceKeys(qk.admins.all()),
+  // 角色/打法变了，Agent 列表与详情的 mandate/允许打法展示也要刷新。
+  "roles.create": () =>
+    resourceKeys(qk.strategy.all(), [qk.agents.all()]),
+  "roles.update": () =>
+    resourceKeys(qk.strategy.all(), [qk.agents.all()]),
+  "roles.delete": () =>
+    resourceKeys(qk.strategy.all(), [qk.agents.all()]),
+  "playbooks.create": () =>
+    resourceKeys(qk.strategy.all(), [qk.agents.all()]),
+  "playbooks.update": () =>
+    resourceKeys(qk.strategy.all(), [qk.agents.all()]),
+  "playbooks.delete": () =>
+    resourceKeys(qk.strategy.all(), [qk.agents.all()]),
 
   "config.update": (context) =>
     resourceKeys(
