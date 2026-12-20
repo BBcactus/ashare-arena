@@ -122,7 +122,7 @@ code_anchor: frontend/src/App.tsx
 | T1.4 配置中心 | 进行中（PR 待评审） | #420 | — |
 | T1.5 数据健康 | 进行中（PR 待评审） | #424 | — |
 | T1.6 数据接口 | 进行中（PR 待评审） | #421 | — |
-| T2.1 账户管理 | 进行中（PR 待评审） | #TBD | — |
+| T2.1 账户管理 | 进行中（PR 待评审） | #430 | — |
 | T2.2 本金池 | 进行中（PR 待评审） | #427 | — |
 | T2.5 用户管理 | 进行中（PR 待评审） | #425 | — |
 | T2.9 策略管理 | 进行中（PR 待评审） | #428 | — |
@@ -137,7 +137,7 @@ code_anchor: frontend/src/App.tsx
 | # | 旧页面（文件:行数） | 核心能力（旧） | v2 页面 · 路由 | 权限点（路由级） | 计划差异（显式，不改业务语义） | 任务 |
 |---|---|---|---|---|---|---|
 | 1 | 运行总览 `AdminDashboardPage.tsx`(297) | 健康、事件量、活跃 Agent、进行中比赛、风控告警/待审批/失败任务/积压/今日消耗；6 query 轮询 | `OverviewPage` · `/admin-v2` | 登录即可（各来源/KPI 按自身接口权限裁剪：`agent:agent:read`/`contest:contest:read`/`risk:param:write`/`config:param:read`/`event:stream:read`/`task:job:read`；无权限不请求、不渲染跳转） | 单页聚合外壳 + 卡级降级；`useQueries` 聚合 9 个现有只读来源（原 6 query + 待审批报名/风控/数据健康），不新增后端接口；KPI 可点导流（按权限隐藏）；「需要关注」+ 三张明细卡；`LastUpdated` 10s（慢接口 `data-health` 实测 14.5s 单列 60s）；侧栏徽标复用同组来源不伪造 0；取消重复 PageHeader | T1.1（进行中，PR #422） |
-| 2 | 账户管理 `AdminAccountsPage.tsx`(526) | 列表(全部/个人/比赛/已归档)+搜索；新建；改名；绑定/解绑 agent；归档/恢复；删除；规则；交易/持仓明细抽屉（五 tab） | `AccountsPage` · `/admin-v2/accounts` | 读 `account:account:read`（写按后端） | 筛选/分页进 URL；绑定 agent 可搜索；改名提交态+弹窗内错误；删除 `requireText`；禁用原因可见；错误统一 | T2.1（进行中，PR #TBD） |
+| 2 | 账户管理 `AdminAccountsPage.tsx`(526) | 列表(全部/个人/比赛/已归档)+搜索；新建；改名；绑定/解绑 agent；归档/恢复；删除；规则；交易/持仓明细抽屉（五 tab） | `AccountsPage` · `/admin-v2/accounts` | 读 `account:account:read`（写按后端） | 筛选/分页进 URL；绑定 agent 可搜索；改名提交态+弹窗内错误；删除 `requireText`；禁用原因可见；错误统一 | T2.1（进行中，PR #430） |
 | 3 | 本金池 `AdminCapitalPage.tsx`(241) | 列表；发放(amount/note，默认备注) | `CapitalPage` · `/admin-v2/capital` | 读 `account:account:read`（写 `account:account:write`；后端无独立 `capital:*`） | 错误走 `adminErrorMessage`；不新增回收；`?q=` 同步 URL 全量本地筛选；金额 `tabular-nums` 不换行、`<md` 卡片降级；发放 `FormDialog`（金额按分量化后 >0、备注 trim 必填 ≤200 字、默认「管理员发放」）；刷新失败保留旧数据 + 「非最新」；无写权限隐藏发放按钮 | T2.2（进行中，PR #427） |
 | 4 | 比赛管理 `AdminContestsPage.tsx`(1170) | 列表+详情同页；新建/编辑；推进下一状态；取消；结算；报名审批/拒绝；公告；提示词模板；报名名单；资金/赛期/奖金 | `ContestsPage`+`:contestId` · `/admin-v2/contests` | 读 `contest:contest:read`（写 `contest:contest:write`；结算 `contest:settle:write`） | 选中赛事进路由；6 Dialog → `FormSheet`/`ConfirmDialog`/`DetailSheet`；切换赛事重置草稿保留；错误统一 | T2.3 |
 | 5 | 排行榜 `AdminLeaderboardPage.tsx`(221) | 选赛事；单场榜；跨场战绩 | `LeaderboardPage` · `/admin-v2/leaderboard` | 登录即可（后端排行榜/跨场战绩路由未挂 `require_admin`） | 空态不渲染分页（`DataTable` 空态不渲染分页）；`mobileLayout="cards"`（`<md` 卡片展示全部列）；错误统一 `adminErrorMessage`+`request_id`+重试（不渲染裸 `error.message`）；低优先级列在 `<1280` 隐藏（`hidden xl:table-cell`：单场榜 持仓/今日交易，跨场 场次/爆仓/爆仓率/最好名次）；跨场分页进 URL `?page=`；Agent 链接改 `v2Path("agent-detail")`；详情不可见字段时保留名次+agent 两列简表 | T2.4（进行中，PR #429） |

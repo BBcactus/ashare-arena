@@ -24,11 +24,11 @@ code_anchor: []
   - `__tests__/accounts.test.ts`（40 例，SSR + 纯函数）：模型校验/筛选/分页/规则换算/条件文案；列表列与金额、URL 筛选与空态、分页越界钳制、只读权限、加载/错误 + 请求 ID、比赛/归档账户菜单禁用原因；新建/改名/绑定/解绑/归档/恢复/删除/规则弹窗的 pending 禁用、错误留窗、mutation 载荷、成功 toast 与失效 key、`onConflict` 口径；明细五 tab 内容/空态/错误/徽章。
 - **共享组件变更**：未改 `ui/*`；`api/query-keys.ts` 在 `qk.accounts` 末尾追加 `principals()`；`page-registry.ts` 追加 `accounts` loader；`routes.tsx` 只把 `accounts` 行改 `implemented: true`；`api/invalidate.ts` 复用既有 `accounts.*` 条目未改。
 - **验收/取舍**：parity #2 全项对齐；改名提交中禁用、失败留弹窗；比赛账户禁用原因可见；全部错误走 `adminErrorMessage`；旧 toast 语义（旧页无 toast 断言）在 v2 测试中按成功 toast + 失效 key 覆盖；归档/恢复按设计 §5.3 用 `requireReason`，删除用 `requireText`；移动端与桌面双渲染由既有 `DataTable` 负责。
-- **验证（本机原始结果，2026-12-21；rebase 到 `origin/develop` `86e43a31`（含 T2.2/T2.5/T2.9/T2.11 合入）后）**：
-  - `cd frontend && npm test` → tests 1122 / pass 1122 / fail 0（duration 15152.353ms，含 accounts 40 例与 isolation/routes-contract）。
+- **验证（本机原始结果，2026-12-21；rebase 到 `origin/develop` `0bc96412`（含 T2.2/T2.4/T2.5/T2.9/T2.11 合入）后）**：
+  - `cd frontend && npm test` → tests 1131 / pass 1131 / fail 0（duration 14921.7495ms，含 accounts 40 例与 isolation/routes-contract）。
   - `npm run typecheck`（`tsc -b`）→ 退出码 0。
   - `npm run lint` → 退出码 0：时间出口 0 违规；UI 标准「83 个图标按钮 / 30 个 Plus 图标 / 10 处命中（存量 10，新增 0）」。
-  - `npm run build` → 退出码 0：vite v6.4.6，3117 modules，`AccountsPage-CSE-M-Fu.js 35.35 kB │ gzip 10.95 kB`，`✓ built in 22.21s`（仅既有 >500 kB chunk 提示）。
+  - `npm run build` → 退出码 0：vite v6.4.6，3123 modules，`AccountsPage-B2B8eNjF.js 35.39 kB │ gzip 10.96 kB`，`✓ built in 13.48s`（仅既有 >500 kB chunk 提示）。
   - `python scripts/check_docs.py` → 0 error 0 warning；`cd backend && python -m scripts.check_changelog_monotonic` → 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` → 空。
 - **四视口真浏览器核对（ego-browser + 本地 mock API 18700 + 独立 Vite 5199，不动真后端/真库）**：
   - 1440/1280/1024/375 均 `h1=账户管理`、含「稳健一号/比赛冲锋」、默认不含归档「旧账户」，无横向溢出（1440/1280/1024：scrollWidth == clientWidth == viewport；375：innerWidth 375 / scrollWidth 360 == clientWidth 360，卡片降级正常），截图 `C:/Users/Administrator/orca/shots-accounts/accounts-{1440,1280,1024,375}.png`。
