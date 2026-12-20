@@ -70,7 +70,7 @@ export function NotificationDetailSheet({
               tone={severityTone(notification.severity)}
               title={`severity ${notification.severity}`}
             >
-              {notification.severity_label || severityLabel(notification.severity)}
+              {severityLabel(notification.severity)}
             </StatusBadge>
             <StatusBadge tone="neutral">{notification.channel}</StatusBadge>
             <span className="text-[11px] text-muted-foreground tabular-nums">

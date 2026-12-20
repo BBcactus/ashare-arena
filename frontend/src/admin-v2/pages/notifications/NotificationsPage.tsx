@@ -68,13 +68,18 @@ const LIST_COLUMNS: DataTableColumn<AdminNotification>[] = [
     id: "id",
     header: "ID",
     hideOnMobile: true,
+    className: "hidden xl:table-cell",
     cell: (row) => <span className="font-mono text-xs tabular-nums">#{row.id}</span>,
   },
   {
     id: "recipient",
     header: "收件人",
+    className: "px-2 xl:px-3",
     cell: (row) => (
-      <span className="font-mono text-xs" title={`user #${row.recipient_user_id}`}>
+      <span
+        className="block max-w-[8rem] truncate font-mono text-xs xl:max-w-[12rem]"
+        title={`user #${row.recipient_user_id}`}
+      >
         {row.recipient_username ?? `#${row.recipient_user_id}`}
       </span>
     ),
@@ -82,14 +87,16 @@ const LIST_COLUMNS: DataTableColumn<AdminNotification>[] = [
   {
     id: "kind",
     header: "类型",
+    className: "px-2 xl:px-3",
     cell: (row) => <span title={row.kind}>{row.kind_label}</span>,
   },
   {
     id: "severity",
     header: "级别",
+    className: "px-2 xl:px-3",
     cell: (row) => (
       <StatusBadge tone={severityTone(row.severity)} title={`severity ${row.severity}`}>
-        {row.severity_label || severityLabel(row.severity)}
+        {severityLabel(row.severity)}
       </StatusBadge>
     ),
   },
@@ -97,13 +104,15 @@ const LIST_COLUMNS: DataTableColumn<AdminNotification>[] = [
     id: "channel",
     header: "通道",
     hideOnMobile: true,
+    className: "hidden xl:table-cell",
     cell: (row) => <span className="font-mono text-xs">{row.channel}</span>,
   },
   {
     id: "title",
     header: "标题",
+    className: "px-2 xl:px-3",
     cell: (row) => (
-      <span className="block max-w-[320px] truncate" title={row.title}>
+      <span className="block max-w-[11rem] truncate xl:max-w-[320px]" title={row.title}>
         {row.title}
       </span>
     ),
@@ -111,6 +120,7 @@ const LIST_COLUMNS: DataTableColumn<AdminNotification>[] = [
   {
     id: "status",
     header: "状态",
+    className: "px-2 xl:px-3",
     cell: (row) => (
       <StatusBadge tone={row.read_at ? "neutral" : "info"}>
         {row.read_at ? "已读" : "未读"}
@@ -120,6 +130,7 @@ const LIST_COLUMNS: DataTableColumn<AdminNotification>[] = [
   {
     id: "created_at",
     header: "时间",
+    className: "px-2 xl:px-3",
     cell: (row) => (
       <span className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
         {formatNotificationTime(row.created_at)}

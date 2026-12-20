@@ -487,6 +487,11 @@ test("NotificationsPage：统计口径卡头、通道状态、列表列/分页/�
   assert.match(html, /2026-12-20 09:45/);
   // 行可键盘打开详情
   assert.match(html, /tabindex="0"[^>]*aria-label="查看通知 #1 回撤触及熔断线"/);
+  // 1024 列压缩：ID/通道 仅在 xl 显示；长标题与收件人截断，避免表格横向滚动
+  assert.match(html, /class="[^"]*hidden xl:table-cell[^"]*"[^>]*>ID<\/th>/);
+  assert.match(html, /class="[^"]*hidden xl:table-cell[^"]*"[^>]*>通道<\/th>/);
+  assert.match(html, /class="block max-w-\[8rem\] truncate font-mono text-xs xl:max-w-\[12rem\]"/);
+  assert.match(html, /class="block max-w-\[11rem\] truncate xl:max-w-\[320px\]"/);
   // 分页：120 条 / 50 每页 → 3 页
   assert.match(html, /第 1\/3 页/);
 
