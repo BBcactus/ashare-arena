@@ -139,7 +139,7 @@ const ROUTE_DEFINITIONS = [
     label: "Agent 管理",
     icon: Bot,
     permission: "agent:agent:read",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "strategy",
@@ -266,7 +266,7 @@ const ROUTE_DEFINITIONS = [
     permission: "agent:agent:read",
     hidden: true,
     parent: "agents",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "context-session",
