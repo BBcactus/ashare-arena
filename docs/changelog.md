@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 路由元数据与权限抄录（T0.1，item 586）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S0 第一片。578–584 已全部合入 develop，按计划在 `frontend/src/admin-v2/` 建路由元数据唯一事实源、权限点抄录快照与契约测试；本片不写业务页面、不挂载 `/admin-v2` 路由、不改旧 admin 任何文件。
+- **新增文件（5）**：
+  - `frontend/src/admin-v2/routes.tsx`：24 条路由元数据（19 侧栏项 + 5 hidden：Agent 详情/上下文会话/记忆主题/403/login），字段 `name/path/group/label/icon/permission/detailPath/parent/badge/implemented`；`ADMIN_GROUPS` 6 组；`ADMIN_ROUTES`（`element` 经 page-registry 懒加载）、`findAdminRouteByName`、`ADMIN_PLANNED_NAV_GROUPS`（19 项规划分组：总览 1 / 运营 5 / Agent 3 / 平台 5 / 消息与事件 3 / 治理 2）、`ADMIN_NAV_GROUPS`（运行期只含 `implemented`，本片为空）、`adminNavGroupsFor(principal)`（再按 `can()` 过滤）、`ADMIN_BREADCRUMBS`、`ADMIN_COMMANDS`。`/admin-v2/contests/:contestId` 由 contests 的 `detailPath` 承载，不单列元数据。
+  - `frontend/src/admin-v2/paths.ts`：`ADMIN_V2_BASE`、`v2Path(name, params?, query?)`（path 或 detailPath、缺参报错、encodeURIComponent、query 跳过空值/数组重复 key）与 `v2PathParamNames`。
+  - `frontend/src/admin-v2/page-registry.ts`：`ADMIN_PAGE_REGISTRY` 空表（后续每页 PR 加一行）；未注册时 `loadAdminPage` 抛 `admin-v2 页面尚未注册：<name>`。
+  - `frontend/src/admin-v2/api/permissions.ts`：从 `@/lib/admin-permissions` 复用 `hasAdminPermission/isSuperAdmin`，提供 `can(principal, permission)`；`BACKEND_ADMIN_PERMISSION_SNAPSHOT` 33 条（31 个具体权限码 + `notification:*` + `*`，逐条注明后端 `文件:行号`）与 `BACKEND_ADMIN_PERMISSIONS` 集合。
+  - `frontend/src/admin-v2/__tests__/routes-contract.test.ts`：5 个用例——24 条元数据与 25 个 path 模板（24 path + 1 detailPath）唯一、`v2Path` 还原每个 path/detailPath 及参数编码/query/缺参报错、路由权限均属于测试内置后端快照且 `can()` 语义正确、19 个规划侧栏项归 6 组、空 registry 下 `ADMIN_NAV_GROUPS`/`ADMIN_COMMANDS` 不含未实现项、面包屑链与权限过滤探针。
+- **路由级权限按后端 `require_admin` 校正**：本金池读 `account:account:read`（无 `capital:*`）、排行榜/策略管理登录即可（未挂 `require_admin`）、用户 `identity:user:read`、Agent 任务 `agent:agent:read`（无 `agent:task:*`）、风控读 `risk:param:write`、数据健康读 `config:param:read`、任务 `task:job:read`、事件 `event:stream:read`、通知通道/渠道连接读 `notification:notification:read`、管理员账号 `*`（`require_admin("*")`）。同步更新 `docs/plan/admin-console-redesign-plan.md` §2 进度/§3 parity 权限列与 `docs/design/admin-console-redesign.md` §2.1/§2.3/§7.1/§7.2。
+- **审计计数复测（§0.1.2）**：`frontend/src/pages/admin` 36 文件 18827 行；`frontend/src/components/admin` 13 文件 2499 行（审计头部写 10 文件）；旧 `App.tsx` admin 路由块 24 行未变。与审计基线的差异来自已合并的 578–584（如 `AdminDashboardPage` 346 vs 审计 297、`AdminConfigPage` 717 vs 611、`AdminDatasourcesPage` 1251 vs 1110、`AdminAgentCommitmentsTab` 181 vs 185），未改审计文档，已在 PR 描述记录。
+- **验证（本机原始结果）**：`npm test` → **777 passed / 0 failed / 0 skipped**（其中 `routes-contract.test.ts` 5/5）；`npm run typecheck` rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 69 图标按钮/24 Plus/10 处命中=存量 10、新增 0）；`npm run build` 成功（3008 modules，10.41s，dist 生成，仅 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff` 对 `frontend/package.json`/`frontend/package-lock.json` 为空。
+- **未验证/限制**：本片为纯元数据与契约测试，未挂载页面、未做浏览器验收（留待 T0.2 起）；未新增依赖、未改 `admin-nav.ts` 与旧 admin 文件。
+
 ### ✅ 已落地：盘中实时选股（`screen_query(live=true)` 实时 P1 兼容字段 + `code` 过滤，item 579）（2026-12-21）
 
 - **背景**：盘后 P1 指标物化在 `fact_indicator_daily`（15:32 才就绪），`resolve_trade_date` 盘中只能到 T-1；原 `screen-live` 链路只认 `box_breakout_20`、只落 `screen_live_hit`、无 MCP；`screen_query` 的 `code` 只是展示字段不能筛选。导致 agent 盘中拿不到 `vol_mult_20`/`box_*`/`box_days_20`/`sector_change_pct`。
