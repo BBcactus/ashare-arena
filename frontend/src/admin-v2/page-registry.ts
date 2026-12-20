@@ -20,6 +20,7 @@ export const ADMIN_PAGE_REGISTRY: Readonly<
   forbidden: () => import("./pages/errors/ForbiddenPage"),
   overview: () => import("./pages/overview/OverviewPage"),
   risk: () => import("./pages/risk/RiskPage"),
+  capital: () => import("./pages/capital/CapitalPage"),
   config: () => import("./pages/config/ConfigPage"),
   events: () => import("./pages/events/EventsPage"),
   datasources: () => import("./pages/datasources/DatasourcesPage"),
