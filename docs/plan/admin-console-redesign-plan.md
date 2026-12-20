@@ -112,9 +112,10 @@ code_anchor: frontend/src/App.tsx
 |---|---|---|---|
 | T0.1 路由元数据与权限抄录 | 已合并 | #413 | 2026-12-21 |
 | T0.2 admin_v2 壳与挂载点 | 已合并 | #414 | 2026-12-21 |
+| T0.3 守卫 + 登录 + 错误页 | 进行中（PR 待评审） | #417 | — |
 | T0.4 设计系统 A：状态与信息呈现 | 进行中（PR 待评审） | #416 | — |
 | T0.6 测试脚手架与隔离门禁 | 进行中（PR 待评审） | — | — |
-| T0.3 … T5.2 | 未开始 | — | — |
+| T0.5 … T5.2 | 未开始 | — | — |
 
 ## 3. Parity 矩阵（旧 → 新）
 
@@ -144,8 +145,8 @@ code_anchor: frontend/src/App.tsx
 | 20 | 任务板 `AdminAgentTasksPage.tsx`(227) | 派活列表；搜索；状态分段；分页 | `AgentTasksPage` · `/admin-v2/agent-tasks` | 读 `agent:agent:read`（后端无 `agent:task:*` 权限点） | 更名「Agent 任务」（术语表同步）；URL 状态 | T2.11 |
 | 21 | 审计日志 `AdminAuditPage.tsx`(422)+`AdminAuditTraceSheet.tsx`(249) | 检索(action/起止)；行展开；trace 抽屉；导出 csv/jsonl(5 万上限)；分页 | `AuditPage` · `/admin-v2/audit?action=&from=&to=&page=` | `audit:log:read` / `audit:log:export` | 更多筛选；导出确认+进行中；`?action=` 直达；trace 用 `DetailSheet` | T3.3 |
 | 22 | 管理员账号 `AdminAdminsPage.tsx`(646) | 列表搜索；新建；编辑(角色/锁定)；重置密码(一次性)；强制下线；删除(输用户名、最后超管保护) | `AdminsPage` · `/admin-v2/admins` | `*`（`require_admin("*")`，仅 super_admin） | 行操作收 `⋯`；错误入弹窗；禁用原因 Tooltip；aria | T3.4 |
-| 23 | 403 `AdminForbiddenPage.tsx`(30) | 无权限页（现状不可达） | `ForbiddenPage` · `/admin-v2/403` | — | 权限不足真实可达；显示所需权限点；不跳登录 | T0.3 |
-| 24 | 登录/强制改密 `AdminLoginPage.tsx`(115)+`require-admin.tsx` | 登录；首登强制改密；登录失效回跳 | `LoginPage`/`ForcePasswordChange` · `/admin-v2/login` | — | 显示密码；429/Retry-After 倒计时；`next` 保留 query 且校验站内；`adminErrorMessage` | T0.3 |
+| 23 | 403 `AdminForbiddenPage.tsx`(30) | 无权限页（现状不可达） | `ForbiddenPage` · `/admin-v2/403` | — | 权限不足或 `/admin/me` 403 真实可达（壳外路由）；`StatePage` 显示所需权限点；不跳登录、不渲染业务数据 | T0.3 |
+| 24 | 登录/强制改密 `AdminLoginPage.tsx`(115)+`require-admin.tsx` | 登录；首登强制改密；登录失效回跳 | `LoginPage`/`ForcePasswordChange` · `/admin-v2/login` | — | 显示密码切换；429 `Retry-After`/envelope 倒计时并禁用提交；`next` 仅站内白名单并保留完整 path+search；错误走 `adminErrorMessage`；改密 ≥12 位后清缓存回登录页 `?changed=1` | T0.3 |
 
 ## 4. 已知缺口 / 待核实（执行前或执行中处理）
 
