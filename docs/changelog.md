@@ -13,7 +13,7 @@ code_anchor: []
 
 ### ✅ 已落地：管理后台 v2 事件管理（T1.3，item 594）（2026-12-21）
 
-- **背景**：管理后台全量重构（item 585）S1 第三片，基于已合并的 S0（T0.1–T0.6，`ec1cceac`）。在 `frontend/src/admin-v2/` 落地 `/admin-v2/events?tab=events|dlq|subscriptions` 事件管理页（PR 待评审）；不改旧 `/admin` 与后端，不改事件回放/预算/合并语义，不新增事件类型，不开放订阅写操作，不新增依赖/CSS。
+- **背景**：管理后台全量重构（item 585）S1 第三片，基于已合并的 S0（T0.1–T0.6，`ec1cceac`）。在 `frontend/src/admin-v2/` 落地 `/admin-v2/events?tab=events|dlq|subscriptions` 事件管理页（PR #423）；不改旧 `/admin` 与后端，不改事件回放/预算/合并语义，不新增事件类型，不开放订阅写操作，不新增依赖/CSS。
 - **新增/修改（仅 `frontend/src/admin-v2/**` + 共享文件最小追加）**：
   - `pages/events/EventsPage.tsx`：`PageHeader` + `PageTabs`（事件/死信/订阅，`?tab=` 进 URL，未知 tab 回落事件）；「手动发事件」`FormSheet`（`EVENT_TYPES` datalist、P0/P1 级别 `aria-pressed` 切换、`subject_type`/`subject_id` 对 agent/principal/user/account 走 `isIdentityId` UUID 校验、payload 必须为 JSON 对象、dedupe_key 可留空）→ 预览 `ConfirmDialog`（展示发布 JSON 预览）→ `publishAdminEvent`，成功后失效 `events.publish`（events/audit/overview）并重置表单；`FormSheet` dirty 关闭走放弃修改确认。
   - `pages/events/EventsTab.tsx`：筛选状态进 URL（`type`/`severity`/`agent`/`trace_id`/`dedupe_key`/`from`/`to`/`page`）；搜索框绑定 `trace_id`（后端无 keyword/q），类型与级别为 2 个可见 `MultiSelectFacet`，`更多筛选` Popover 收纳 dedupe_key、Agent UUID（非法时 `identityFilterState` → 查询 `enabled=false` 保留旧数据、`aria-invalid` + `aria-describedby` + `role="alert"` 提示）与 datetime-local 起止时间；`event.invalid_filter`（HTTP 400）渲染 `InvalidFilterState` 并停止旧表格；行/按钮打开 `EventDetailSheet`，详情内重放走 `ConfirmDialog`（`events.replay`）。
