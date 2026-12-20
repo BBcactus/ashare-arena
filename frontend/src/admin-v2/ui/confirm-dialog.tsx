@@ -35,6 +35,8 @@ export interface ConfirmDialogGateInput {
   readonly confirmText?: string;
   readonly reason?: string;
   readonly isPending?: boolean;
+  /** 业务侧前置条件不满足（如后端预检拒绝）；调用方须在 `impact` 里说明原因。 */
+  readonly confirmDisabled?: boolean;
 }
 
 /** 纯函数：主按钮是否可点（未满足条件 / 提交中都不行）。 */
@@ -44,8 +46,9 @@ export function canConfirmDialog({
   confirmText = "",
   reason = "",
   isPending = false,
+  confirmDisabled = false,
 }: ConfirmDialogGateInput): boolean {
-  if (isPending) return false;
+  if (isPending || confirmDisabled) return false;
   const required = requireText?.trim() ?? "";
   if (required && confirmText.trim() !== required) return false;
   if (requireReason && reason.trim() === "") return false;
@@ -69,6 +72,8 @@ export interface ConfirmDialogProps {
   /** 原因输入的最大长度（如风控原因/备注保留旧页的 200 字上限）。 */
   readonly reasonMaxLength?: number;
   readonly isPending?: boolean;
+  /** 业务侧前置条件不满足时禁用主按钮；原因由调用方写进 `impact` 可见文案。 */
+  readonly confirmDisabled?: boolean;
   readonly error?: string | null;
   readonly pendingLabel?: string;
   readonly cancelLabel?: string;
@@ -89,6 +94,7 @@ export function ConfirmDialog({
   reasonPlaceholder,
   reasonMaxLength,
   isPending = false,
+  confirmDisabled = false,
   error,
   pendingLabel = "提交中…",
   cancelLabel = "取消",
@@ -116,6 +122,7 @@ export function ConfirmDialog({
     confirmText,
     reason,
     isPending,
+    confirmDisabled,
   });
 
   const handleOpenChange = (next: boolean) => {

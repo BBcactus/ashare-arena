@@ -198,7 +198,7 @@ const ROUTE_DEFINITIONS = [
     // 后端 data_health 读接口复用 config:param:read。
     permission: "config:param:read",
     badge: "dataHealth",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "tasks",

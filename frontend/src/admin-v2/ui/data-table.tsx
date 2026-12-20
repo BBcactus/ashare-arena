@@ -58,6 +58,8 @@ export interface DataTableProps<T> {
   readonly columns: readonly DataTableColumn<T>[];
   readonly rows: readonly T[];
   readonly rowKey: (row: T, index: number) => React.Key;
+  /** 行级附加类名（如非正常行加浅底色强调）；桌面 `<tr>` 与移动卡片都会应用到。 */
+  readonly rowClassName?: (row: T, index: number) => string | undefined;
   readonly isLoading?: boolean;
   readonly error?: unknown;
   /** 显式空态（如后端返回 gap 而不是空数组）；`rows` 为空也会进入空态。 */
@@ -127,6 +129,7 @@ export function DataTable<T>({
   columns,
   rows,
   rowKey,
+  rowClassName,
   isLoading = false,
   error,
   isEmpty,
@@ -280,7 +283,11 @@ export function DataTable<T>({
                   return (
                     <TableRow
                       key={key}
-                      className={cn("group", onRowClick && "cursor-pointer")}
+                      className={cn(
+                        "group",
+                        onRowClick && "cursor-pointer",
+                        rowClassName?.(row, index),
+                      )}
                       tabIndex={onRowClick ? 0 : undefined}
                       aria-label={rowLabel}
                       onClick={onRowClick ? () => activateRow(row, index) : undefined}
@@ -330,7 +337,10 @@ export function DataTable<T>({
                     role={onRowClick ? "button" : undefined}
                     tabIndex={onRowClick ? 0 : undefined}
                     aria-label={rowLabel}
-                    className={cn(onRowClick && "cursor-pointer")}
+                    className={cn(
+                      onRowClick && "cursor-pointer",
+                      rowClassName?.(row, index),
+                    )}
                     onClick={onRowClick ? () => activateRow(row, index) : undefined}
                     onKeyDown={
                       onRowClick

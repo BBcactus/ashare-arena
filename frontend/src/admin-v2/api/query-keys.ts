@@ -232,6 +232,7 @@ export const qk = {
     overview: () => [ADMIN_V2_QUERY_ROOT, "data-health", "overview"] as const,
     tables: (filter?: QueryFilter) =>
       [ADMIN_V2_QUERY_ROOT, "data-health", "tables", normalizeQueryFilter(filter)] as const,
+    gaps: () => [ADMIN_V2_QUERY_ROOT, "data-health", "gaps"] as const,
   },
 
   tasks: {
