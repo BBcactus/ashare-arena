@@ -25,6 +25,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 改撮合 / 交易账务 | [trading-engine](trading-engine.md) | [trading-rules-reference](trading-rules-reference.md) → [account-ledger](account-ledger.md) → [risk-control](risk-control.md) → [data-model](data-model.md) 交易节 → [testing](testing.md) |
 | 加执行链能力（原生止损 / 条件单 / 改单 / 自成交） | [execution-chain](design/execution-chain.md) | [execution-chain-research](design/execution-chain-research.md) → [trading-engine](trading-engine.md) → [risk-control](risk-control.md) → [mcp-tools](mcp-tools.md) → [event-catalog](event-catalog.md) |
 | 写策略 / 做历史回测 | [backtest-baseline](backtest-baseline.md) | [backtest-engine](backtest-engine.md) → [testing](testing.md) §四 → [time-semantics](time-semantics.md) |
+| 回测选股条件 / 查 T+N 前向收益与情绪分层 | [screen-backtest](screen-backtest.md) | [mcp-tools](mcp-tools.md) §三之九 → [pattern-screening](pattern-screening.md) → [api-reference](api-reference.md) 选股回测 |
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
 | 做选股 / 形态筛选 | [pattern-screening](pattern-screening.md) | [glossary](glossary.md) → [data-model](data-model.md) kline 节 → [testing](testing.md) |
 | 改板块水位 / 判板块热度（自身历史基线） | [sector-water-bowl](design/sector-water-bowl.md) | [glossary](glossary.md) 板块水位 → [data-model](data-model.md) 板块节 → [api-reference](api-reference.md) 行情接口 |
@@ -78,6 +79,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [sector-water-bowl](design/sector-water-bowl.md) | 板块水位「碗模型」调研与设计（draft）：现状盘点（share 横截面热度 / crowd 5 日自身比 / rank_pct 语义漂移 / 四个死列）/ 资金度量选 share 自身比而非 f62 绝对净额 / 均值比而非 z-score / 0 水位=1.0 / 30·60 可做 220 数据不足 / 验证 IC（行业涨停率 0.055 优于 crowd 0.036，概念无效，小碗交互不显著）/ S0 口径修复→S1 读侧现算→S2 选股→S3 220 日 |
 | [data-bootstrap](data-bootstrap.md) | 历史数据回补：数据从哪来 / 初次部署 / 日常增量 / 单位约定 |
 | [pattern-screening](pattern-screening.md) | 选股形态筛选：条件注册表 / 口径 / REST / 防未来函数 / 全市场实测 |
+| [screen-backtest](screen-backtest.md) | 选股回测与 T+N 前向收益：条件 + 日期区间逐日命中 / T+1 开盘→T+N 收盘 / 复权与 excluded 口径 / 情绪分桶 / 限额与只读 |
 | [relative-strength](relative-strength.md) | 个股相对强度 RS：窗口/锚点/基准（一级行业等权或指数）/超额公式 / 分位与位次 / 接口与实测耗时 |
 | [stock-screener-design](design/stock-screener-design.md) | 通用条件选股引擎设计（draft）：字段目录/DSL/双访问层（REST+MCP）/数据底座（估值/ST 历史/财务/复权）/agent 引导与短语翻译/human 选股事件与结构化回调/前端弹窗/P0–P2 切片 |
 

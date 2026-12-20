@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：只读选股回测与 T+N 前向收益导出（item 581）（2026-12-21）
+
+- **背景与目标**：alpha 反馈缺少「条件 + 日期区间 → 逐日命中 → T+3/T+5 前向收益 → 按市场情绪分层胜率」的只读回测能力（`screen_query` 只查单一交易日；`backtest_baseline.py` 是固定单策略 T+1 买/T+2 卖快照回放）。新增独立只读能力，不写任何表、不下单、不触发交易、无迁移；`screen_query` 的 `code` 过滤仍归 item 579，未改 `screen_query`。
+- **能力与口径（固定，写入 docs/screen-backtest.md 与代码常量）**：
+  - 接口：REST `POST /api/v1/analysis/screen/backtest` + MCP `screen_backtest`（只转 REST）；请求 `start_date/end_date`（闭区间，自然日 ≤366、交易日 ≤120）+ 复用 `screen_dsl.parse` 的 `where`（缺省全市场）/`include`/`order_by` + `forward_days`（默认 `[3,5]`，1..5 个 2..20 不同整数，N=1 当日买卖违反 T+1 不可卖直接拒）+ `codes`（≤500，归一化去重，池内算截面排名）+ `limit`（信号日数默认 20 / ≤120）/`offset`（offset+limit ≤6000）/`sample_limit`（每日明细默认 10 / ≤50）。
+  - 字段范围：支持 87 个（P0 45 + 物化 P1 30 + 截面排名 12）；`lhb_*` 12 / `sector_*` 6 / `limit_up_seal_60d` / `amp_cap` 显式报 `screen.backtest.field_unsupported` / `amp_cap_unsupported`；`fact_indicator_daily` 仅按需且只取用到的列。
+  - 前向收益：信号在 T 日收盘后（行只用 ≤T 日线，无未来函数）；**T+1 开盘入场、T+N 收盘出场**（T+N = `kline_daily` 交易日历上 T 后第 N 个交易日，周末/节假日顺延，中间停牌不跳过）；复权两端 `adj_open`+`adj_close` 都非空且 >0 才用 `adj`，否则两端统一 `raw`，绝不留混用，输出 `price_basis{adj,raw}` 计数；无法成交/缺数据显式计入 `excluded`（`entry_no_bar` / `entry_limit_up`（T+1 开盘 ≥ 涨停价，`limit_prices` 含板块/ST/北交/新股无涨跌幅规则）/ `exit_no_bar` / `exit_limit_down`（T+N 收盘 ≤ 跌停价）/ `price_missing`），日历不足记 `pending`，恒等式 `samples = valid + pending + excluded`，不当 0；`win_rate = ret>0 / valid`、`avg_return`、`median_return`，`valid=0` 三者为 `null`。
+  - 市场情绪分层：不用 `emotion_daily.sentiment`（只读实测与池计数不一致、残留「发酵」、无池日期也写标签）；用 T 日全市场 `zt_pool`/`zb_pool` distinct `code` 数确定性分桶：`zt_count<40` 冰点；`zt_count>=90` 高潮；40≤zt<90 按 `zb_rate=zb/(zt+zb)`：`>=0.40` 退潮、`<0.30` 修复、其余震荡；池覆盖外 `unknown`（metrics 全 null），`dt_count` 仅透明指标。46 个交易日只读实测分布 冰点7/退潮7/震荡15/修复10/高潮7。
+  - 输出 `fact.{range,query,forward,sentiment,summary{signal_days_total,signal_days_with_hits,matched_total,missing_by_field,empty_reason,by_forward.<N>{samples,valid,pending,excluded,excluded_by_reason,win_rate,avg_return,median_return,price_basis,by_sentiment}},days[],pagination,limits,fields_scope}`；分页/`sample_limit` 只截 `days[]` 明细，统计覆盖全区间；`as_of = combine_cn(min(last_signal+max(forward_days), 日历末), 15:30)`，不用 now()。
+  - 性能与保护：单日 `SqlScreenMarket.load` 实测 1.8–3.1s，回测按 20 个信号日分块批量 SQL（`SqlScreenBacktestMarket` 复用父类 `_build_row`/`compute_cross_ranks`，只查所需表与指标列，池计数全市场不受 codes 影响）；全区间命中 >20000 报 `too_many_samples`；180s 墙钟 `asyncio.timeout` → HTTP 503 `screen.backtest.timeout`。本机只读实测：3 信号日 1.8s、20 日约 10s、48 日约 22.6s。
+- **代码**：新增 domain `backend/app/analysis/domain/screen_backtest.py`、application `backend/app/analysis/application/run_screen_backtest.py`、infrastructure `backend/app/analysis/infrastructure/screen_backtest_repository.py`；路由 `backend/app/analysis/api/routes.py` 加 `POST /screen/backtest`；MCP `backend/app/agent/api/mcp_server.py` 加 `screen_backtest`（七段式中文描述）。
+- **文档与技能**：新增 `docs/screen-backtest.md`（口径/字段/情绪/输出/限额/已知限制）；同步 `docs/mcp-tools.md`（新增 §三之九、工具 109、选股 5、总数 109/合计 110）、`docs/api-reference.md`、`docs/README.md`（任务路由 + 领域索引）、`docs/backtest-engine.md` 开场链接、`docs/design/stock-screener-design.md` 落地记录；技能包 `skill_package.py` 新增 `tools-screen-backtest.md` 路由与切片、`SKILL.md`/mcp-tool 参考同步，`test_skill_package.py` 预算内。
+- **测试与门禁（本机，不以 CI 绿当证据）**：新增 `backend/tests/test_screen_backtest.py`（57 条，固定合成 fixture：请求校验/字段支持/情绪边界/周末节假日与停牌对齐/涨跌停与新股/复权与 raw 不混用/pending/price_missing/空结果/分页截断/只读不写表/超时 503）；更新 `test_mcp_tools_inventory.py`（总数 109、工具映射/必填参数/自解释描述/透传 body）、`test_route_auth_guard.py`（登记公开只读理由）。原始结果见交付汇报（ruff/mypy 本 item 0 错；pytest 目标集全过；`python scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 通过）。
+- **已知限制/风险**：universe 取当前 `securities.status='active'`（生存者偏差）；行业/概念取当前名单非 PIT；`adj_*` 库内存在整段 NULL（本机 2026-11-23 起全 NULL）自动落 raw；涨跌停昨收用严格早于当日的不复权收盘（除权除息日临界可能误判）；池表覆盖区间内缺行按 0；不模拟费用/滑点/整手/仓位/T+1 锁定，不能当实盘可成交收益。
+
 ### ✅ 已落地：事件型/变化型盯盘条件、封单快照事件与过期自选生命周期（item 580）（2026-12-21）
 
 - **背景**：原 `watch.conditions` 只支持少数指标阈值，平台级 `market.limit_up`/`market.break_board` 无法表达单票自定义事件；封单快照在多处文档仍写成四拍；过期 watch 永久留在列表里，`watchlist_get` 照常返回。

@@ -468,8 +468,9 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 | POST | `/analysis/screen/agent/query` | 鉴权后的 agent 通用选股（无 `account_id`）：body `{query}`；按 agent 身份准备 `fact.scene_memory{reminders,reminders_detail,checks,trigger="screen.generic"}`，不过滤候选、不改排序，并写 `automatic=true` 的 `memory.scene_prepare` 审计 |
 | POST | `/analysis/screen/agent/explain` | 同一通用选股 DSL 的 agent 侧解释，附同一份场景记忆与审计 |
 | GET | `/analysis/screen/fields?category=&phase=` | 字段目录（92 项 = P0 45 + P1 47；`phase` 缺省只返回 P0）：`{name,label,category,type,unit,ops,params,source:{table,column},phase,queryable,sortable,groupable,description}`；`category` ∈ `quote`/`flow`/`valuation`/`sector`/`profile`，`phase` ∈ `P0`/`P1`/`P2` |
+| POST | `/analysis/screen/backtest` | 只读选股回测：body `start_date`、`end_date`（YYYY-MM-DD，闭区间，自然日 ≤366、交易日 ≤120）、`where`?（同一套 DSL，缺省全市场）、`forward_days`?（默认 `[3,5]`，2..20 中 1..5 个不同整数）、`include`?、`order_by`?、`codes`?（≤500）、`limit`?（信号日数，默认 20、≤120）、`offset`?、`sample_limit`?（每日样本上限，默认 10、≤50）。返回 `fact.{range,query,forward,sentiment,summary,days,pagination,limits,fields_scope}`：逐信号日命中与情绪桶 + 样本（`T+1` 开盘入场、`T+N` 收盘出场前向收益，`status`/`return`/`basis`）+ 全区间 `summary.by_forward.<N>`（`samples/valid/pending/excluded/excluded_by_reason/win_rate/avg_return/median_return/price_basis/by_sentiment`）；不支持字段 19 个（`lhb_*`/`sector_*`/`limit_up_seal_60d`）与 `amp_cap` 显式 422，超时 503 `screen.backtest.timeout`。不写表不下单 |
 
-> 参数名、算子、单位与空值语义见 [mcp-tools](mcp-tools.md) §三之八；`ratio` 一律小数（`0.05` = 5%），字段为 `null` 时任何条件都不命中并记进 `items[].missing`。错误码统一 `screen.*`（HTTP 422，走 `data.code`）。MCP 的 `screen_query`/`screen_explain`/`screen_fields` 只转这三个端点。
+> 参数名、算子、单位与空值语义见 [mcp-tools](mcp-tools.md) §三之八；`ratio` 一律小数（`0.05` = 5%），字段为 `null` 时任何条件都不命中并记进 `items[].missing`。错误码统一 `screen.*`（HTTP 422，走 `data.code`；超时 503）。MCP 的 `screen_query`/`screen_explain`/`screen_fields` 只转这三个端点；`screen_backtest` 只转 `POST /analysis/screen/backtest`（口径与限制见 [screen-backtest](screen-backtest.md) 与 [mcp-tools](mcp-tools.md) §三之九）。
 
 ### 盘中选股（analysis，只读，S3）
 

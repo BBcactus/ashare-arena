@@ -25,6 +25,7 @@ from app.analysis.application.pattern_screen import (
     ScreenPatterns,
     ScreenRequest,
 )
+from app.analysis.application.run_screen_backtest import RunScreenBacktest
 from app.analysis.application.scoring import (
     GetCandidateDetail,
     GetCandidates,
@@ -35,6 +36,7 @@ from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHi
 from app.analysis.infrastructure.live_screen_store import SqlLiveScreenStore
 from app.analysis.infrastructure.pattern_repository import SqlPatternMarket
 from app.analysis.infrastructure.repository import SqlCandidateRepository
+from app.analysis.infrastructure.screen_backtest_repository import SqlScreenBacktestMarket
 from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
@@ -170,6 +172,25 @@ async def screen_query(
         SqlScreenMarket(session),
         limit_up_history=SqlLimitUpHistoryMarket(session),
     ).execute(query)
+    return api_ok(result.to_dict())
+
+
+@router.post("/screen/backtest")
+async def screen_backtest(
+    session: _SessionDep,
+    query: Annotated[
+        dict[str, Any],
+        Body(description="选股回测请求：日期区间 + 选股条件 DSL + 前向周期，见 docs/screen-backtest.md"),
+    ],
+):
+    """选股回测：条件 + 日期区间 → 逐信号日命中 → T+N 前向收益 → 情绪分层统计。
+
+    只读用例：不写表、不下单；`where/include/order_by` 复用 `screen_query` 的 DSL
+    （支持物理列 + 物化指标 + 截面排名字段，lhb_agg/sector_agg/limit_up_history 与
+    amp_cap 显式报错不支持）；前向收益 = T+1 开盘入场 / T+N 收盘出场，缺数据/停牌/
+    涨跌停无法成交按状态计入 `excluded`（不当 0）。口径见 `docs/screen-backtest.md`。
+    """
+    result = await RunScreenBacktest(SqlScreenBacktestMarket(session)).execute(query)
     return api_ok(result.to_dict())
 
 

@@ -2,7 +2,7 @@
 title: 通用条件选股引擎设计（v1）
 aliases: [选股引擎设计, stock-screener-design, 条件选股, screen engine]
 status: draft
-updated: 2026-12-11
+updated: 2026-12-21
 tags: [doc/design, domain/analysis, domain/marketdata, domain/agent, domain/frontend]
 code_anchor: [docs/design/stock-screener-gap-analysis.md, backend/app/analysis, backend/app/marketdata, backend/app/agent/api/mcp_server.py, frontend/src/pages/WatchlistPage.tsx]
 ---
@@ -1347,6 +1347,12 @@ flowchart TD
 | **S11** | P1 | `frontend`：`manual` 模式、`ScreenConditionEditor` 按字段目录渲染、`screen.explain` 空结果建议 | S5、S9、S10 | typecheck/build；手动条件可增删/排序；P2 字段置灰；移动端 |
 | **S12** | P2 | 事件（解禁/增减持/高送转/定增/评级/风险）、股东/机构/北向持股、个股两融、行业中性化 `rank_pct_in` | S9/S11 + 数据源 | 每类先 spike 源；无源不做；行业中性化依赖 `industry` 口径稳定 |
 | **S13** | P2 | MACD/KDJ/RSI/BOLL/连涨/筹码、保存模板 `screen_saved`、`screen.backtest`（v2 §6） | S8/S11 | 技术指标与现有 `patterns` 对拍；保存模板复用 DSL 校验；回测防未来函数 |
+
+> **选股回测落地记录（2026-12-21，item 581）**：只读选股回测已交付（`POST /api/v1/analysis/screen/backtest` + MCP `screen_backtest`），
+> 复用同一套 DSL/字段目录/三值空值语义：条件 + 日期区间 → 逐日命中 → T+1 开盘入场/T+N 收盘出场前向收益（两端同时复权或同时不复权）
+> → 按当日涨停/炸板池计数固定阈值分桶情绪分层。支持 P0 45 + 物化 30 + 截面排名 12 = 87 字段；龙虎榜聚合 12 / 板块聚合 6 /
+> `limit_up_seal_60d` / `amp_cap` 暂不支持（显式报错）。口径、限额与已知限制见 [screen-backtest](../screen-backtest.md)。
+> 上方 S13 的回测项因此为**部分落地**：保存模板与前端回测入口仍未做。
 
 > **S8 落地记录（2026-12-10）**：已按 §8.2 做「配置驱动指标注册表 + 时序/排名求值 + 物化 `fact_indicator_daily` + screen 集成」，45→87 字段，`scripts/bench_screen.py` 实测 5931 只 / 10 条件 / P95 1527ms。两处与本表原验收口径的差异：① 本片未开放 `expr`（自由表达式），因此「放量突破箱体上沿」这类**字段对字段比较**只能写成近似条件，`screen_dsl` 的函数式表达式仍待后续片；② 验收写「250 日窗口 P95 ≤3s」，注册表窗口当前到 60 日，250 日窗口未注册（`indicator.window_not_registered`）。详见 `docs/changelog.md` S8 段。
 

@@ -75,6 +75,7 @@ PUBLIC_BODY_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/v1/pairing/exchange"): "一次性配对码兑换（码本身即凭证，在 body 里）",
     ("POST", "/api/v1/analysis/screen/query"): "公开选股查询（只读行情横截面，无私有数据）",
     ("POST", "/api/v1/analysis/screen/explain"): "公开选股解释（只读行情横截面，无私有数据）",
+    ("POST", "/api/v1/analysis/screen/backtest"): "公开选股回测（只读历史行情与涨跌停池，无私有数据）",
 }
 
 
@@ -587,6 +588,7 @@ async def test_public_body_route_still_413_when_oversize() -> None:
         "/api/v1/pairing/exchange",
         "/api/v1/analysis/screen/query",
         "/api/v1/analysis/screen/explain",
+        "/api/v1/analysis/screen/backtest",
     ],
 )
 async def test_public_body_routes_parse_body_anonymously(path: str) -> None:

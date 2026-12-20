@@ -51,7 +51,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-16 核心记忆与习惯：discipline_list / discipline_propose / memory_scene：99 → 102。
 #: 2026-12-16 盘前承诺：commitment_add / list / cancel / reply / tools：102 → 107。
 #: 2026-12-17 成长闭环：discipline_feedback（过程证据/反例）：107 → 108。
-EXPECTED_TOOL_COUNT = 108
+#: 2026-12-21 选股回测（item 581）：screen_backtest（只读选股回测 + T+N 前向收益 + 情绪分层）：108 → 109。
+EXPECTED_TOOL_COUNT = 109
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -135,6 +136,7 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "screen_fields": ("GET", "/api/v1/analysis/screen/fields"),
     "screen_query": ("POST", "/api/v1/analysis/screen/agent/query"),
     "screen_explain": ("POST", "/api/v1/analysis/screen/agent/explain"),
+    "screen_backtest": ("POST", "/api/v1/analysis/screen/backtest"),
     # 选股 S4：agent 回传一句话请求的解析结果（只转 agent 侧 REST）
     "screen_result_submit": ("POST", "/api/v1/agent/screen/requests/{request_id}/result"),
     # 执行链 S3：单事务改单 + 批量撤
@@ -201,6 +203,12 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         }
     },
     "screen_explain": {"query": {"where": {"field": "is_st", "op": "=", "value": False}}},
+    "screen_backtest": {
+        "start_date": "2026-11-02",
+        "end_date": "2026-11-13",
+        "where": {"field": "change_pct_1d", "op": ">", "value": 0.1},
+        "forward_days": [3, 5],
+    },
 }
 
 
@@ -256,7 +264,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 108
+    assert EXPECTED_TOOL_COUNT == 109
 
 
 async def test_all_new_tools_registered() -> None:
@@ -927,6 +935,45 @@ def test_screen_tool_descriptions_are_self_explanatory() -> None:
         assert "screen." in text
     fields_text = tools["screen_fields"].description or ""
     assert "ratio" in fields_text and "0.05" in fields_text
+    backtest_text = tools["screen_backtest"].description or ""
+    for kernel in (
+        "screen.backtest.",
+        "screen_fields",
+        "T+1 开盘",
+        "T+N 收盘",
+        "excluded",
+        "unknown",
+        "lhb_",
+        "sector_",
+        "limit_up_seal_60d",
+    ):
+        assert kernel in backtest_text, f"screen_backtest 描述缺少 {kernel}"
+
+
+async def test_screen_backtest_passes_arguments_in_body(calls: _Recorder) -> None:
+    """回测工具：只把非 None 的参数写进 body，start/end 必填、默认不传的字段不出现。"""
+    await mcp_server.screen_backtest(start_date="2026-11-02", end_date="2026-11-13")
+    call = calls.calls[-1]
+    assert call["method"] == "POST"
+    assert call["path"] == "/api/v1/analysis/screen/backtest"
+    assert call["json"] == {"start_date": "2026-11-02", "end_date": "2026-11-13"}
+
+    await mcp_server.screen_backtest(
+        start_date="2026-11-02",
+        end_date="2026-11-13",
+        where={"field": "is_st", "op": "=", "value": False},
+        forward_days=[3, 5],
+        include=["turnover_rate"],
+        order_by=["close"],
+        codes=["sh600519"],
+        limit=5,
+        offset=1,
+        sample_limit=3,
+    )
+    sent = calls.calls[-1]["json"]
+    assert sent["codes"] == ["sh600519"]
+    assert sent["forward_days"] == [3, 5]
+    assert sent["limit"] == 5 and sent["offset"] == 1 and sent["sample_limit"] == 3
 
 
 def test_sector_water_description_uses_cross_section_semantics() -> None:

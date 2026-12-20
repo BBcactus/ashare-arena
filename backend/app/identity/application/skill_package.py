@@ -185,9 +185,9 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "tools-market-notes.md",
         "行情参数边界",
         (
-            "查行情工具的参数上下限、分页/截断口径、别名与 gap 语义时；"
-            "竞价过程看 `auction_process_get`（09:15–09:25 逐帧虚拟匹配：09:20 前后价格跳变/撤单/量堆叠），"
-            "09:25 定盘快照（开盘价、竞价量额）才是 `auction_get`"
+            "查行情工具参数上下限、分页截断、别名与 gap 语义；"
+            "`auction_process_get` 看 09:15–09:25 逐帧虚拟匹配（09:20 前后跳变/撤单），"
+            "`auction_get` 是 09:25 定盘"
         ),
         "`kline_get` `minute_get` `pool_get` `auction_get` `auction_process_get` `news_get` 的参数边界",
     ),
@@ -195,8 +195,8 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "tools-market-extra.md",
         "个股详情、板块与排行",
         (
-            "一次看全个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因（复盘找题材主线）；"
-            "指数点位/开高低用 index_snapshot_get——000001 是上证指数（000001.SH），深市同码的平安银行才走 quote_get"
+            "一次看全个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因；"
+            "指数点位用 index_snapshot_get（000001.SH 是上证，深市同码平安银行走 quote_get）"
         ),
         "`stock_get` `sector_board_get` `sector_pool_get` `ranking_get` `index_snapshot_get` `zt_reasons_get`",
     ),
@@ -240,10 +240,16 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "tools-screen.md",
         "选股引擎（结构化筛选全市场）",
         (
-            "按量比/涨幅/资金/估值/板块/涨停等字段组合扫全市场；结果为空时看哪条条件卡住；"
-            "构造查询前查字段目录与算子"
+            "按量比/涨幅/资金/估值/板块/涨停等字段组合扫全市场；结果为空看哪条条件卡住；"
+            "构造前查字段目录与算子"
         ),
         "`screen_fields` `screen_query` `screen_explain`",
+    ),
+    (
+        "tools-screen-backtest.md",
+        "选股回测与 T+N 前向收益",
+        "回测选股条件：区间命中、T+N 收益、情绪分层",
+        "`screen_backtest`",
     ),
     (
         "tools-account-config.md",
@@ -351,6 +357,16 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
             "结果为空用 `screen_explain` 看哪条卡住。P0 短语翻译表与空值语义写在文内。"
         ),
         ("三之八、选股",),
+    ),
+    (
+        "tools-screen-backtest.md",
+        "选股回测工具（screen backtest）",
+        (
+            "只读回测：`start_date`/`end_date` + 同一套 `where` 条件 DSL → 逐交易日命中、"
+            "T+1 开盘入场/T+N 收盘出场的前向收益（复权或原始两端一致）、按当日涨停/炸板池计数分桶情绪。"
+            "支持 87 字段，不支持 `lhb_*`/`sector_*`/`limit_up_seal_60d`/`amp_cap`；不写表不下单。"
+        ),
+        ("三之九、选股回测（screen backtest）",),
     ),
     (
         "tools-account-config.md", "账户所有者配置工具", "连接账户配置 MCP 时阅读。",

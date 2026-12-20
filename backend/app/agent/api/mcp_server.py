@@ -4242,10 +4242,11 @@ async def rule_remove(
         return _gap(exc)
 
 
-# ---------------------------------------------------------------- 选股 screen 4
-# 前三个工具只把请求转给 REST `/api/v1/analysis/screen/*`，不直连数据库：字段口径、
+# ---------------------------------------------------------------- 选股 screen 5
+# 四个工具只把请求转给 REST `/api/v1/analysis/screen/*`，不直连数据库：字段口径、
 # 空值语义、排序规则与前端完全一致（docs/design/stock-screener-design.md §2.2）。
-# 第四个 `screen_result_submit` 转 agent 侧 `/api/v1/agent/screen/requests/{id}/result`。
+# `screen_result_submit` 转 agent 侧 `/api/v1/agent/screen/requests/{id}/result`；
+# `screen_backtest` 转只读回测 `/api/v1/analysis/screen/backtest`（docs/screen-backtest.md）。
 
 
 @server.tool(
@@ -4434,6 +4435,101 @@ async def screen_result_submit(
             "POST",
             f"/api/v1/agent/screen/requests/{request_id}/result",
             json=body,
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="选股回测（只读）：把一套选股条件投到一段历史日期上逐交易日扫描，统计 T+3/T+5 前向收益，"
+    "并按当日市场情绪分桶给出胜率/平均/中位收益。何时用：验证一个筛选条件历史上是否真的有效、"
+    "在不同市场情绪下表现差异；screen_query 只查单一交易日，回答不了这类问题。只读：不写表、不下单、不触发交易。"
+    "参数：start_date/end_date 必填 YYYY-MM-DD（自然日跨度 ≤366、区间内交易日 ≤120）；"
+    "where 与 screen_query 同一套 DSL（and/or/not/{field,op,value}/expr），缺省=全市场；"
+    "include 同 screen_query；order_by 同 screen_query（只决定每个信号日 samples 的输出顺序，不影响统计）；"
+    "forward_days 前向周期（交易日数，默认 [3,5]，1..5 个不同的 2..20 整数；N=1 等于买入当日卖出、违反 T+1 不可卖，不接受）；"
+    "codes 可选股票池（最多 500 只，sh600519/600519.SH/600519 都会归一化成 600519）；"
+    "limit 返回的信号日数（默认 20，最大 120）、offset 信号日偏移（默认 0，offset+limit ≤ 6000）；"
+    "sample_limit 每个信号日最多返回多少条样本明细（默认 10，最大 50，0=只要统计）。"
+    "支持字段（87 个，名字同 screen_fields）：P0 物理列 45 个 + P1 物化指标 30 个（ma*/ema*/vol_*/"
+    "change_pct_2d..60d/up_from_low*/drawdown_from_high*/box_*）+ P1 截面排名 12 个（rank_*/pct_rank_*）。"
+    "不支持（直接报 screen.backtest.field_unsupported）：lhb_* 12 个、sector_* 6 个、limit_up_seal_60d；"
+    "amp_cap 也不支持（screen.backtest.amp_cap_unsupported）。传 codes 时截面排名只在池内计算。"
+    "收益口径：信号基于 T 日收盘后的日线（无未来函数）；入场 = T+1 开盘，出场 = T+N 收盘，"
+    "T+N 是 kline_daily 日历上 T 之后第 N 个交易日（周末/节假日顺延，不跳过停牌）；"
+    "复权：入场 adj_open 与出场 adj_close 都非空且 >0 用前复权（basis=adj），否则两端统一用不复权 "
+    "open/close（basis=raw），绝不混用，price_basis 给出计数。"
+    "不可成交/缺数据不当 0，显式计入 excluded：entry_no_bar（T+1 无日线，停牌/未上市）、"
+    "entry_limit_up（T+1 开盘价 >= 涨停价买不进）、exit_no_bar（T+N 无日线）、"
+    "exit_limit_down（T+N 收盘价 <= 跌停价卖不出）、price_missing（开/收盘或前收盘缺失/非正）；"
+    "T+N 超出已有日历记 pending。samples = valid + pending + excluded；胜率=收益>0 的 valid 占比，"
+    "只对 valid 算 avg_return/median_return，valid=0 时三者都是 null 不是 0。"
+    "情绪分层：不用 emotion_daily.sentiment（与池计数不一致），按 T 日全市场 zt_pool distinct code 数 "
+    "zt_count 与 zb_pool distinct code 数 zb_count 确定性分桶：zt_count<40 冰点；zt_count>=90 高潮；"
+    "40<=zt_count<90 时 zb_rate=zb_count/(zt_count+zb_count)>=0.40 退潮、<0.30 修复、其余震荡；"
+    "池数据未覆盖 T 日记 unknown（不猜，sentiment_metrics 为 null）。"
+    "返回 fact：range（区间/信号日数/评估行数）、query（解析后的条件/支持字段数）、"
+    "summary.by_forward.<N>（samples/valid/pending/excluded/excluded_by_reason/win_rate/avg_return/"
+    "median_return/price_basis{adj,raw}/by_sentiment{冰点,退潮,震荡,修复,高潮,unknown 同结构}）、"
+    "summary.missing_by_field（条件字段为 null 不命中的股票数）、summary.empty_reason、"
+    "sentiment（分桶规则/逐日分布）、days[]（trade_date/sentiment/sentiment_metrics{zt_count,zb_count,"
+    "dt_count,zb_rate}/universe_count/matched_count/sample_codes/samples[]，每条样本含 code/name/board/"
+    "is_st/close/include 字段/forward.{N}{status,return,basis,entry_date,exit_date}，"
+    "samples_truncated 标记是否被 sample_limit 截断）、pagination{page,page_size,total,total_pages}、limits。"
+    "失败：screen.backtest.unknown_key/date_range_invalid/range_too_wide/invalid_forward_days/"
+    "invalid_codes/field_unsupported/amp_cap_unsupported/limit_out_of_range/offset_out_of_range/"
+    "sample_limit_out_of_range/no_trading_days/too_many_samples（命中超 20000 条）/day_unavailable、"
+    "screen.field_unavailable / indicator.not_ready（当日源表无数据）、"
+    "screen.backtest.timeout（超时：缩短区间、缩小 codes 或少用 P1 指标字段）。"
+)
+async def screen_backtest(
+    start_date: Annotated[str, Field(description="起始信号日 YYYY-MM-DD（含）")],
+    end_date: Annotated[str, Field(description="结束信号日 YYYY-MM-DD（含）")],
+    where: Annotated[
+        dict[str, Any] | None,
+        Field(description="选股条件 DSL（同 screen_query 的 where）；缺省=全市场无过滤"),
+    ] = None,
+    forward_days: Annotated[
+        list[int] | None,
+        Field(description="前向周期（交易日数），默认 [3,5]；1..5 个不同的 2..20 整数"),
+    ] = None,
+    include: Annotated[
+        list[str] | None,
+        Field(description="样本额外展示字段（同 screen_query 的 include）"),
+    ] = None,
+    order_by: Annotated[
+        list[str | dict[str, Any]] | None,
+        Field(description="每个信号日 samples 的排序（同 screen_query 的 order_by）"),
+    ] = None,
+    codes: Annotated[
+        list[str] | None,
+        Field(description="可选股票池（最多 500 只）；指定后截面排名只在池内计算"),
+    ] = None,
+    limit: Annotated[
+        int | None, Field(description="返回的信号日数（默认 20，最大 120）")
+    ] = None,
+    offset: Annotated[int | None, Field(description="信号日分页偏移（默认 0）")] = None,
+    sample_limit: Annotated[
+        int | None,
+        Field(description="每个信号日最多返回的样本明细条数（默认 10，最大 50，0=不带样本）"),
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"start_date": start_date, "end_date": end_date}
+    for key, value in (
+        ("where", where),
+        ("forward_days", forward_days),
+        ("include", include),
+        ("order_by", order_by),
+        ("codes", codes),
+        ("limit", limit),
+        ("offset", offset),
+        ("sample_limit", sample_limit),
+    ):
+        if value is not None:
+            body[key] = value
+    try:
+        return await _request(
+            "POST", "/api/v1/analysis/screen/backtest", json=body
         )
     except ArenaError as exc:
         return _gap(exc)

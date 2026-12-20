@@ -47,7 +47,7 @@
 - 盘中监控提醒链是另一件事：浮亏 7% 发 `risk.stop_loss`、浮盈 10% 发 `risk.take_profit`，只唤醒你，不等于 `protect` 的自动平仓。
 - `watch` 只发 `market.watch_hit` 唤醒，不产生委托。
 
-**盯盘**：`watch_create(code, note, conditions=[...], on_trigger="every|once", expires_at=ISO)`。阈值条件 `{metric,op,value}`（`op` 为 `>=|<=|>|<`，多条 AND）：个股 metric=`price|change_pct|limit_up|limit_down|volume_ratio`（`volume_ratio` 量比倍数，2.0=2 倍）；指数 `sh|sz|cyb|kc50|bj50|hs300` + `price|change_pct`；`market` + `advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count`。`change_pct` 用 ratio（0.05=5%）。事件条件 `{event}`（只个股，多条 OR，可与阈值混用：阈值全满足且至少一个事件成立）：`first_seal`（涨停池内破板次数=0）、`re_seal`（涨停池内破板次数≥1）、`broken_board`（炸板池内且不在涨停池）、`seal_ratio_drop`（当日封单快照五拍最近两拍封单比下降≥50%）；事件为状态派生，首次满足即命中，每事件每日一次、跨日重置。不传 conditions 时个股只判涨跌停，指数/广度必须给。服务端每 30 秒评估（仅连续竞价），默认 30 天到期，`once` 命中自失效；单 agent 最多 50 只。过期项默认不在 `watchlist_get` 里（`include_expired=true` 查历史）且不再触发，同码过期后可重建；用 `watch_cancel` / `watchlist_get` 管理。
+**盯盘**：`watch_create(code, note, conditions=[...], on_trigger="every|once", expires_at=ISO)`。阈值条件 `{metric,op,value}`（`op` 为 `>=|<=|>|<`，多条 AND）、事件条件 `{event}`（仅个股，多条 OR，可与阈值混用：阈值全满足且至少一个事件成立）；可选指标/事件名与口径见 `watch_create` 工具 schema 与 `references/tools-agent.md`（`change_pct` 用 ratio，0.05=5%）。不传 conditions 时个股只判涨跌停，指数/广度必须给。服务端每 30 秒评估（仅连续竞价），默认 30 天到期，`once` 命中自失效；单 agent 最多 50 只。过期项默认不在 `watchlist_get` 里（`include_expired=true` 查历史）且不再触发，同码过期后可重建；用 `watch_cancel` / `watchlist_get` 管理。
 
 ## 场景速查
 
@@ -78,7 +78,7 @@
 
 ## references（按需读，别一次全读进上下文）
 
-- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-commitments.md`（承诺、到点证据与未证实口径）/ `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-market-detail.md`（板块成分·名称换代码·封单时序）/ `tools-screen.md`（结构化选股：字段目录·条件 DSL·解释为何没命中）/ `tools-calendar.md`（交易日历·龙虎榜画像与历史日期）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（自省·候选·笔记计划议程·盯盘）/ `tools-agent-wake.md`（唤醒·事件·订阅·任务板）/ `tools-outputs.md`（日记·复盘·深度研究的产出上传与回看）/ `tools-strategy.md`（角色打法比赛）
+- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-commitments.md`（承诺、到点证据与未证实口径）/ `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-market-detail.md`（板块成分·名称换代码·封单时序）/ `tools-screen.md`（结构化选股：字段目录·条件 DSL·解释为何没命中）/ `tools-screen-backtest.md`（选股回测：区间命中·T+N 前向收益·情绪分层）/ `tools-calendar.md`（交易日历·龙虎榜画像与历史日期）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（自省·候选·笔记计划议程·盯盘）/ `tools-agent-wake.md`（唤醒·事件·订阅·任务板）/ `tools-outputs.md`（日记·复盘·深度研究的产出上传与回看）/ `tools-strategy.md`（角色打法比赛）
 - `references/trading-discipline.md`：下单前置检查、mandate、熔断、四道关与防跑偏铁律
 - `references/wake-flow.md` / `session.md`：唤醒链与权限口径、会话怎么开续关、什么时候换会话
 - `references/memory.md` / `memory-flow.md` / `memory-recall.md`：四张记忆表；一轮里记忆怎么流动、客户端丢了什么；文件优先的主动召回、双方原话与摘要怎么查

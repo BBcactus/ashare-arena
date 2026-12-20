@@ -15,6 +15,8 @@ code_anchor: [backend/app/strategy/domain/backtest.py, backend/app/strategy/appl
 > ② `backend/scripts/backtest_limit_queue.py` 的贴板排队回放——复用实盘 `trading.domain.matching.plan_order_fills`
 > 在 `quote_book` 五档快照上跑 `let_ratio` 三口径，不经过订单/风控/账务，不产生策略收益曲线。
 > 两条都不是「与实盘同链路」的完整回测。
+> 另有 **选股条件统计回测**（[screen-backtest](screen-backtest.md)，只读 REST/MCP）：条件 + 日期区间 → 逐日命中 →
+> T+N 前向收益 + 按市场情绪分层，不模拟资金/仓位/撮合，也不属于本页这套引擎链路。
 >
 > 阅读顺序：先看 §零 的「已实现 vs 未实现」表；§一~§八 中标注 ❌ 的部分都是实现目标；
 > §九 是必读的结果边界与统一缺口清单。**在 §九 的缺口清零前，不得对外宣称「回测与实盘同链路」
