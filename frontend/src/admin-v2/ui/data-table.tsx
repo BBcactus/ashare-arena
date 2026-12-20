@@ -78,6 +78,16 @@ export interface DataTableProps<T> {
   readonly toolbar?: React.ReactNode;
   readonly sort?: DataTableSort | null;
   readonly onSortChange?: (next: DataTableSort | null) => void;
+  /**
+   * 当前展开的行的 key 集合（`rowKey` 返回值；T3.3 追加的可选能力）。
+   * 与 `renderExpandedRow` 搭配；不传时表格行为与之前完全一致。
+   */
+  readonly expandedKeys?: ReadonlySet<React.Key>;
+  /**
+   * 展开行内容：桌面在行下方渲染一条子行（`colSpan` 覆盖全部列），
+   * 移动卡片在卡片底部追加同样内容；不传则不支持展开。
+   */
+  readonly renderExpandedRow?: (row: T, index: number) => React.ReactNode;
   readonly caption?: string;
   readonly getRowAriaLabel?: (row: T, index: number) => string;
   /** 分页单位，如「条」「只」。 */
@@ -146,11 +156,15 @@ export function DataTable<T>({
   toolbar,
   sort,
   onSortChange,
+  expandedKeys,
+  renderExpandedRow,
   caption,
   getRowAriaLabel,
   unit = "条",
   className,
 }: DataTableProps<T>) {
+  const expandable = typeof renderExpandedRow === "function";
+  const isRowExpanded = (key: React.Key) => expandable && Boolean(expandedKeys?.has(key));
   const errorVisible = hasErrorValue(error);
   const emptyVisible = !isLoading && !errorVisible && (isEmpty === true || rows.length === 0);
   const state = isLoading
@@ -280,45 +294,61 @@ export function DataTable<T>({
                 {rows.map((row, index) => {
                   const key = rowKey(row, index);
                   const rowLabel = getRowAriaLabel?.(row, index);
+                  const expanded = isRowExpanded(key);
                   return (
-                    <TableRow
-                      key={key}
-                      className={cn(
-                        "group",
-                        onRowClick && "cursor-pointer",
-                        rowClassName?.(row, index),
-                      )}
-                      tabIndex={onRowClick ? 0 : undefined}
-                      aria-label={rowLabel}
-                      onClick={onRowClick ? () => activateRow(row, index) : undefined}
-                      onKeyDown={
-                        onRowClick
-                          ? (event) => handleRowKeyDown(event, row, index)
-                          : undefined
-                      }
-                    >
-                      {columns.map((column) => (
-                        <TableCell
-                          key={column.id}
-                          className={cn(
-                            "px-3 py-2.5 text-sm",
-                            dataTableAlignClass(column.align),
-                            column.className,
-                          )}
+                    <React.Fragment key={key}>
+                      <TableRow
+                        className={cn(
+                          "group",
+                          onRowClick && "cursor-pointer",
+                          rowClassName?.(row, index),
+                        )}
+                        tabIndex={onRowClick ? 0 : undefined}
+                        aria-label={rowLabel}
+                        aria-expanded={expandable ? expanded : undefined}
+                        onClick={onRowClick ? () => activateRow(row, index) : undefined}
+                        onKeyDown={
+                          onRowClick
+                            ? (event) => handleRowKeyDown(event, row, index)
+                            : undefined
+                        }
+                      >
+                        {columns.map((column) => (
+                          <TableCell
+                            key={column.id}
+                            className={cn(
+                              "px-3 py-2.5 text-sm",
+                              dataTableAlignClass(column.align),
+                              column.className,
+                            )}
+                          >
+                            {column.cell(row, index)}
+                          </TableCell>
+                        ))}
+                        {rowActions ? (
+                          <TableCell
+                            className="sticky right-0 z-10 w-px whitespace-nowrap border-l bg-background px-3 py-2.5 text-right transition-colors group-hover:bg-muted/50"
+                            onClick={(event) => event.stopPropagation()}
+                            onKeyDown={(event) => event.stopPropagation()}
+                          >
+                            {rowActions(row, index)}
+                          </TableCell>
+                        ) : null}
+                      </TableRow>
+                      {expanded && renderExpandedRow ? (
+                        <TableRow
+                          data-slot="data-table-expanded-row"
+                          className="bg-muted/40 hover:bg-muted/40"
                         >
-                          {column.cell(row, index)}
-                        </TableCell>
-                      ))}
-                      {rowActions ? (
-                        <TableCell
-                          className="sticky right-0 z-10 w-px whitespace-nowrap border-l bg-background px-3 py-2.5 text-right transition-colors group-hover:bg-muted/50"
-                          onClick={(event) => event.stopPropagation()}
-                          onKeyDown={(event) => event.stopPropagation()}
-                        >
-                          {rowActions(row, index)}
-                        </TableCell>
+                          <TableCell
+                            colSpan={columns.length + (rowActions ? 1 : 0)}
+                            className="px-3 py-2.5 text-xs"
+                          >
+                            {renderExpandedRow(row, index)}
+                          </TableCell>
+                        </TableRow>
                       ) : null}
-                    </TableRow>
+                    </React.Fragment>
                   );
                 })}
               </TableBody>
@@ -330,6 +360,7 @@ export function DataTable<T>({
               {rows.map((row, index) => {
                 const key = rowKey(row, index);
                 const rowLabel = getRowAriaLabel?.(row, index);
+                const expanded = isRowExpanded(key);
                 const visibleColumns = columns.filter((column) => !column.hideOnMobile);
                 return (
                   <Card
@@ -337,6 +368,7 @@ export function DataTable<T>({
                     role={onRowClick ? "button" : undefined}
                     tabIndex={onRowClick ? 0 : undefined}
                     aria-label={rowLabel}
+                    aria-expanded={expandable ? expanded : undefined}
                     className={cn(
                       onRowClick && "cursor-pointer",
                       rowClassName?.(row, index),
@@ -374,6 +406,16 @@ export function DataTable<T>({
                           onKeyDown={(event) => event.stopPropagation()}
                         >
                           {rowActions(row, index)}
+                        </div>
+                      ) : null}
+                      {expanded && renderExpandedRow ? (
+                        <div
+                          data-slot="data-table-expanded-card"
+                          className="border-t pt-2 text-xs"
+                          onClick={(event) => event.stopPropagation()}
+                          onKeyDown={(event) => event.stopPropagation()}
+                        >
+                          {renderExpandedRow(row, index)}
                         </div>
                       ) : null}
                     </CardContent>

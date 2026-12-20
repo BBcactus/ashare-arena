@@ -24,6 +24,21 @@ code_anchor: []
 - **四视口核对**：SSR 测试覆盖桌面表格与 `data-mobile-layout="cards"` 接线；本机未起 dev server/无 ego-browser，未做 1440/1280/1024/375 真实浏览器截图与实机走查（剩余风险，合并后建议用超管账号在运行中 `/admin-v2/admins` 过一遍，重点 1024 六列压缩与 375 卡片/`⋯` 菜单）。
 - **未验证/限制**：未改后端与旧 `/admin`；防越权仍由后端 `require_admin("*")` 与用例层「最后超管/不能删自己」唯一强制，前端仅做呈现。
 
+
+### ✅ 已落地：管理后台 v2 审计日志页（T3.3，item 611）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S3 其余页面。在 `frontend/src/admin-v2/` 落地 `/admin-v2/audit`，对齐旧 `AdminAuditPage.tsx`(422)+`AdminAuditTraceSheet.tsx`(249) parity #21；不改审计存储/导出后端、不做审计写接口；不改旧 `/admin`（默认仍走旧页，旧页不依赖 v2）；不新增依赖/CSS，无后端改动。
+- **新增/改动（均在 `frontend/src/admin-v2/`）**：
+  - `pages/audit/AuditTraceSheet.tsx`：v2 重写（不 import 旧 `AdminAuditTraceSheet`）：`DetailSheet`（`lg`）承载 trace，头部摘要 `N 审计 · M 事件 · 时长`（`duration_ms>=1000` 用 `x.xx s`，否则 `ms`）+「已截断」Badge；合并 audit_log 与事件中枢事件按时间升序（同刻审计先、再 id 升序）成时间线；审计项（动作中文 + 原始 code、来源 label · actor_id、对象、结果 Badge、client_ip · user_agent）、事件项（类型中文 + 原始 type、对象、severity Badge、payload 单行 JSON）；加载 `TableSkeleton`、错误 `ErrorState`（`adminErrorMessage` + request_id + 重试）、空「这条 trace 没有审计记录」；导出 `AuditResultBadge` / `auditSubjectText` / `eventSubjectText` / `buildAuditTimeline` / `auditTraceSummaryLine`。
+  - `pages/audit/AuditPage.tsx`：`useUrlListState({filterKeys:["action","actor_type","result","from","to"]})` 把 action 精确匹配（`<Input list>` + `<datalist>`：21 条常见动作静态候选 + 当前结果里出现过的未知动作去重追加）、起止时间（datetime-local → ISO）、来源/结果（`FilterBar` 更多筛选）、分页（`page`，默认 50）全进 URL；`?action=` 可从其它页直达预填；`DataTable` 行点击/Enter 展开 `AuditRowDetail`（client_ip / user_agent / detail JSON）；trace 链接（前 12 位 + title 全文，按钮级 stopPropagation）开 `AuditTraceSheet`；导出入口仅 `can(me,"audit:log:export")` 时显示，`ConfirmDialog` 选格式（CSV / JSONL）并写清当前条数与 5 万上限，提交中按钮禁用并显示「导出中…」，错误经 `adminErrorMessage` 留在弹窗 `role=alert`，成功后 `saveBlob` 下载并关窗；六态（首载骨架 / 错误 `ErrorState` + 重试、真空与筛选后排空文案区分 + 清除、`audit.invalid_filter` → `InvalidFilterState`、有旧数据刷新失败保留旧行 + 非最新横幅 + `UpdatingNotice`）；只读不轮询（`refetchOnWindowFocus` + 手动刷新，同筛选下一页 `keepPreviousData`）。
+  - `__tests__/audit.test.ts`（15 例，SSR + 纯函数）：URL → 列表 key / API query 换算与时间 ISO、action 候选去重与未知动作回落、`audit.invalid_filter` 判定、trace 对象文本/摘要/时间线排序、`?action=` 直达与全筛选回填、无导出权限隐藏按钮、加载 / 503 错误 / 两种空态、非法筛选、旧数据刷新失败横幅、行展开详情、`DataTable` 扩展桌面与卡片展开、导出确认（条数/上限/pending 禁用/错误 alert）、trace 抽屉（摘要/截断/时间线/错误/空）、源码约束（不 import 旧页/旧组件、不轮询、无裸控件/`error.message`）。
+- **共享组件变更**：
+  - `ui/data-table.tsx`：向后兼容追加 `expandedKeys?: ReadonlySet<React.Key>` 与 `renderExpandedRow?: (row,index)=>ReactNode`；桌面端在行后渲染 `data-slot="data-table-expanded-row"`（`colSpan=列数+(rowActions?1:0)`），移动卡片内追加 `data-slot="data-table-expanded-card"`；行/卡片加 `aria-expanded`。不传新 props 行为不变。
+  - `api/query-keys.ts`：`AuditListFilter` 追加 `actorType?` / `result?` 两个可选字段（复用既有 `qk.audit.list/trace`）。
+  - `page-registry.ts` 追加 `audit` 一行懒加载；`routes.tsx` 只把 `audit` 行 `implemented` 改 `true`；`api/invalidate.ts` 未改（只读页）。
+- **验证（本机原始结果）**：`cd frontend && npm test` → tests 1215 / pass 1215 / fail 0（duration_ms 19036.6071，含新增 15 例与既有 isolation/routes-contract）；`npm run typecheck`（`tsc -b`）rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 84 图标按钮 / 32 Plus / 10 处命中=存量 10、新增 0）；`npm run build` 成功（vite v6.4.6，`AuditPage-*.js 15.09 kB │ gzip 5.60 kB`，`✓ built in 13.50s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → 待填；`(cd backend && python -m scripts.check_changelog_monotonic)` 待填；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
+- **四视口核对**：待填。
+
 ### ✅ 已落地：管理后台 v2 Agent 列表 + 详情壳 + 第一组 tab（T2.6，item 603）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S2 运营与 Agent 页，依赖 S0 设计系统/壳与 T1 数据契约已合入。在 `frontend/src/admin-v2/` 落地 `/admin-v2/agents` 与 `/admin-v2/agents/:agentId?tab=`，对齐旧 `AdminAgentsPage.tsx`(1304) 的 parity #7/#8 第一组 tab（概览、风控、规则、凭据、审计）；其余 tab 留 T2.7/T2.8。不迁其余 tab、不改 Agent 状态机、不改后端 PATCH 合同、不改旧 `/admin`（默认仍走旧页，旧页不依赖 v2）；不新增依赖/CSS。

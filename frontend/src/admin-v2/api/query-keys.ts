@@ -92,6 +92,10 @@ export interface UsersListFilter extends QueryFilter {
 
 export interface AuditListFilter extends QueryFilter {
   readonly action?: string;
+  /** 来源类型（`actor_type`，owner|agent|system|admin）。 */
+  readonly actorType?: string;
+  /** 结果（result，success|rejected|failed）。 */
+  readonly result?: string;
   readonly actor?: string;
   readonly target?: string;
   readonly keyword?: string;
