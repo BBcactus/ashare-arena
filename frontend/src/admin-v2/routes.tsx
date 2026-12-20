@@ -130,7 +130,7 @@ const ROUTE_DEFINITIONS = [
     label: "用户管理",
     icon: Users,
     permission: "identity:user:read",
-    implemented: false,
+    implemented: true,
   },
   {
     name: "agents",

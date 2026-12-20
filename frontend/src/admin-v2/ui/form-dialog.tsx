@@ -28,6 +28,8 @@ export interface FormDialogProps {
   readonly cancelLabel?: string;
   readonly pendingLabel?: string;
   readonly isPending?: boolean;
+  /** 业务侧前置校验未通过时禁用提交按钮（如用户名太短 / 密码不足 8 位）。 */
+  readonly submitDisabled?: boolean;
   readonly error?: string | null;
   readonly dirty?: boolean;
   readonly onSubmit: () => void;
@@ -45,6 +47,7 @@ export function FormDialog({
   cancelLabel = "取消",
   pendingLabel = "保存中…",
   isPending = false,
+  submitDisabled = false,
   error,
   dirty = false,
   onSubmit,
@@ -56,7 +59,7 @@ export function FormDialog({
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (isPending) return;
+    if (isPending || submitDisabled) return;
     onSubmit();
   };
 
@@ -101,7 +104,7 @@ export function FormDialog({
               </Button>
               <Button
                 type="submit"
-                disabled={isPending}
+                disabled={isPending || submitDisabled}
                 aria-busy={isPending || undefined}
               >
                 {isPending ? pendingLabel : submitLabel}
