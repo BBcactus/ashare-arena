@@ -39,7 +39,7 @@ code_anchor: []
 - **未验证/限制**：真浏览器只做只读列表与打开新建弹窗，未提交任何写操作（避免改共享开发库）；新建/重置/解锁/停用启用/删除的实际写入与 409/错误文案由 SSR/纯函数测试与既有后端契约覆盖；重置密码/删除/一次性凭据弹窗未在真浏览器截图（SSR 渲染断言覆盖）；本机 CI 欠费不可用，门禁均为本机结果。
 ### ✅ 已落地：管理后台 v2 策略管理页（T2.9，item 606）（2026-12-21）
 
-- **背景**：管理后台全量重构（item 585）S2 策略管理页，依赖已合并 S0（T0.1–T0.6）。在 `frontend/src/admin-v2/` 落地 `/admin-v2/strategy?tab=roles|playbooks`，对齐旧 `AdminStrategyPage.tsx`(1239) parity #15；不改角色/打法数据结构与后端路由，不做 JSON 编辑器依赖、不新增 `package.json` 依赖/CSS，旧 `/admin` 保持默认入口可构建。
+- **背景**：管理后台全量重构（item 585）S2 策略管理页，依赖已合并 S0（T0.1–T0.6）。在 `frontend/src/admin-v2/` 落地 `/admin-v2/strategy?tab=roles|playbooks`（PR #428），对齐旧 `AdminStrategyPage.tsx`(1239) parity #15；不改角色/打法数据结构与后端路由，不做 JSON 编辑器依赖、不新增 `package.json` 依赖/CSS，旧 `/admin` 保持默认入口可构建。
 - **新增/改动（均在 `frontend/src/admin-v2/`）**：
   - `pages/strategy/strategy-model.ts`：纯模型与校验（角色/打法表单默认值、百分数 ↔ 后端小数换算、mandate/brief 构建、`validateRoleForm`/`validatePlaybookForm`、`parseTemplateText`（JSON 语法错经 `scanJsonSyntaxError` 定位到第 N 行第 M 列并保留原始 message）、`templateErrorExcerpt`（等宽上下文行 + `^` 列指示）、`joinWarnings`/toast/错误文案）。
   - `pages/strategy/StrategyPage.tsx`：`?tab=roles|playbooks`（URL 驱动）；`PageHeader` + `PageTabs` + `LastUpdated`（手动刷新、`refetchOnWindowFocus`、不轮询）；角色/打法列表 `DataTable`（`mobileLayout="cards"`，窄屏卡片降级）；角色 9 列/打法 7 列、`source`/`status` 徽标、agent 归属、行操作 `aria-label`；新建/编辑 `FormSheet`、删除 `ConfirmDialog`；通知区展示保存 `warnings`；六态（骨架/空态一句原因+下一步/错误 `ErrorState` 可重试/刷新失败保留旧数据+「非最新」横幅/禁用态）；所有读写错误统一 `adminErrorMessage`（含 request_id）。
