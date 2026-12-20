@@ -340,10 +340,17 @@ test("命令模型：只列有权限的已实现页面，value 覆盖标题/分�
     ["page:overview", "page:leaderboard", "page:strategy"],
   );
 
-  // 未实现的路由不进命令面板（当前 T0.2 注册表为空 -> 侧栏/命令都为空）
-  assert.equal(adminNavGroupsFor(principal, ADMIN_ROUTES).length, 0);
+  // 真实注册表：导航/命令面板只列已实现路由，且两者口径一致（S1 逐页落地时不断言固定数量）
+  const operatorNav = adminNavGroupsFor(principal, ADMIN_ROUTES);
+  assert.deepEqual(
+    buildAdminCommandGroups({ principal, theme: "light" }).pages.map((entry) => entry.id),
+    operatorNav.flatMap((group) => group.routes.map((route) => `page:${route.name}`)),
+  );
+  // 未实现的路由不进导航/命令面板
+  const unimplementedRoutes = ADMIN_ROUTES.map((route) => ({ ...route, implemented: false }));
+  assert.equal(adminNavGroupsFor(principal, unimplementedRoutes).length, 0);
   assert.equal(
-    buildAdminCommandGroups({ principal, theme: "light" }).pages.length,
+    buildAdminCommandGroups({ principal, routes: unimplementedRoutes, theme: "light" }).pages.length,
     0,
   );
 });

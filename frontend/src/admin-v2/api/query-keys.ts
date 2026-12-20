@@ -121,6 +121,16 @@ export interface PageFilter extends QueryFilter {
 
 export const qk = {
   overview: () => [ADMIN_V2_QUERY_ROOT, "overview"] as const,
+  /**
+   * 运行总览的按来源查询 key（T1.1 追加）。
+   * 挂在 `qk.overview()` 前缀下：失效 `qk.overview()` 会连带失效全部来源；
+   * 每个来源独立一条缓存，失败互不拖垮（卡级降级）。
+   */
+  overviewSources: {
+    all: () => [ADMIN_V2_QUERY_ROOT, "overview", "source"] as const,
+    source: (source: string) =>
+      [ADMIN_V2_QUERY_ROOT, "overview", "source", source] as const,
+  },
 
   accounts: {
     all: () => [ADMIN_V2_QUERY_ROOT, "accounts"] as const,

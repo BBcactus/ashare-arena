@@ -35,6 +35,7 @@ export const ADMIN_GROUPS = [
 export type AdminGroupId = (typeof ADMIN_GROUPS)[number]["id"];
 
 export type AdminBadge =
+  | "attention"
   | "pendingEntries"
   | "breakers"
   | "dataHealth"
@@ -80,7 +81,8 @@ const ROUTE_DEFINITIONS = [
     group: "overview",
     label: "运行总览",
     icon: LayoutDashboard,
-    implemented: false,
+    badge: "attention",
+    implemented: true,
   },
   {
     name: "accounts",

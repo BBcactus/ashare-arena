@@ -18,6 +18,7 @@ export const ADMIN_PAGE_REGISTRY: Readonly<
 > = {
   login: () => import("./pages/login/LoginPage"),
   forbidden: () => import("./pages/errors/ForbiddenPage"),
+  overview: () => import("./pages/overview/OverviewPage"),
   risk: () => import("./pages/risk/RiskPage"),
   config: () => import("./pages/config/ConfigPage"),
 };

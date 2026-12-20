@@ -5,6 +5,7 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { adminMeQueryOptions } from "@/lib/admin-api";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { cn } from "@/lib/utils";
+import { useAdminOverviewBadgeCounts } from "../pages/overview/use-overview-data";
 import { ADMIN_BREADCRUMBS, type AdminRoute } from "../routes";
 import { AdminSidebar } from "./AdminSidebar";
 import { AdminTopbar } from "./AdminTopbar";
@@ -47,6 +48,8 @@ export function AdminShell({ routes }: AdminShellProps = {}) {
   const location = useLocation();
   const meQuery = useQuery(adminMeQueryOptions);
   const principal = meQuery.data ?? null;
+  // 侧栏徽标数据源（T1.1）：与运行总览共用同一组查询（同一组 key，React Query 去重）。
+  const badgeCounts = useAdminOverviewBadgeCounts(principal);
 
   const isDesktop = useMediaQuery("(min-width: 1024px)");
   const isTablet = useMediaQuery("(min-width: 768px) and (max-width: 1023.98px)");
@@ -177,6 +180,7 @@ export function AdminShell({ routes }: AdminShellProps = {}) {
               principal={principal}
               collapsed={collapsed}
               routes={routeTable}
+              badgeCounts={badgeCounts}
               onToggleCollapse={collapsed ? undefined : handleToggleSidebar}
               onNavigate={closeTransientNav}
               className="h-full"
@@ -227,6 +231,7 @@ export function AdminShell({ routes }: AdminShellProps = {}) {
               principal={principal}
               collapsed={false}
               routes={routeTable}
+              badgeCounts={badgeCounts}
               onClose={() => setMobileOpen(false)}
               onNavigate={closeTransientNav}
               className="h-full w-full"

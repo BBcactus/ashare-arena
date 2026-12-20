@@ -116,9 +116,10 @@ code_anchor: frontend/src/App.tsx
 | T0.4 设计系统 A：状态与信息呈现 | 已合并 | #416 | 2026-12-21 |
 | T0.6 测试脚手架与隔离门禁 | 已合并 | #415 | 2026-12-21 |
 | T0.5 设计系统 B：数据与表单 | 已合并 | #418 | 2026-12-21 |
+| T1.1 运行总览 | 进行中（PR 待评审） | #422 | — |
 | T1.2 风控与运维 | 进行中（PR 待评审） | #419 | — |
 | T1.4 配置中心 | 进行中（PR 待评审） | #420 | — |
-| T1.1、T1.3、T1.5 … T5.2 | 未开始 | — | — |
+| T1.3、T1.5 … T5.2 | 未开始 | — | — |
 
 ## 3. Parity 矩阵（旧 → 新）
 
@@ -126,7 +127,7 @@ code_anchor: frontend/src/App.tsx
 
 | # | 旧页面（文件:行数） | 核心能力（旧） | v2 页面 · 路由 | 权限点（路由级） | 计划差异（显式，不改业务语义） | 任务 |
 |---|---|---|---|---|---|---|
-| 1 | 运行总览 `AdminDashboardPage.tsx`(297) | 健康、事件量、活跃 Agent、进行中比赛、风控告警/待审批/失败任务/积压/今日消耗；6 query 轮询 | `OverviewPage` · `/admin-v2` | 登录即可 | 单页聚合外壳 + 卡级降级；KPI 可点导流；`LastUpdated`；侧栏徽标；取消重复 PageHeader | T1.1 |
+| 1 | 运行总览 `AdminDashboardPage.tsx`(297) | 健康、事件量、活跃 Agent、进行中比赛、风控告警/待审批/失败任务/积压/今日消耗；6 query 轮询 | `OverviewPage` · `/admin-v2` | 登录即可（各来源/KPI 按自身接口权限裁剪：`agent:agent:read`/`contest:contest:read`/`risk:param:write`/`config:param:read`/`event:stream:read`/`task:job:read`；无权限不请求、不渲染跳转） | 单页聚合外壳 + 卡级降级；`useQueries` 聚合 9 个现有只读来源（原 6 query + 待审批报名/风控/数据健康），不新增后端接口；KPI 可点导流（按权限隐藏）；「需要关注」+ 三张明细卡；`LastUpdated` 10s（慢接口 `data-health` 实测 14.5s 单列 60s）；侧栏徽标复用同组来源不伪造 0；取消重复 PageHeader | T1.1（进行中，PR #422） |
 | 2 | 账户管理 `AdminAccountsPage.tsx`(526) | 列表(全部/个人/比赛/已归档)+搜索；新建；改名；绑定/解绑 agent；归档/恢复；删除；规则；交易/持仓明细抽屉（五 tab） | `AccountsPage` · `/admin-v2/accounts` | 读 `account:account:read`（写按后端） | 筛选/分页进 URL；绑定 agent 可搜索；改名提交态+弹窗内错误；删除 `requireText`；禁用原因可见；错误统一 | T2.1 |
 | 3 | 本金池 `AdminCapitalPage.tsx`(241) | 列表；发放(amount/note，默认备注) | `CapitalPage` · `/admin-v2/capital` | 读 `account:account:read`（写 `account:account:write`；后端无独立 `capital:*`） | 错误走 `adminErrorMessage`；不新增回收 | T2.2 |
 | 4 | 比赛管理 `AdminContestsPage.tsx`(1170) | 列表+详情同页；新建/编辑；推进下一状态；取消；结算；报名审批/拒绝；公告；提示词模板；报名名单；资金/赛期/奖金 | `ContestsPage`+`:contestId` · `/admin-v2/contests` | 读 `contest:contest:read`（写 `contest:contest:write`；结算 `contest:settle:write`） | 选中赛事进路由；6 Dialog → `FormSheet`/`ConfirmDialog`/`DetailSheet`；切换赛事重置草稿保留；错误统一 | T2.3 |
