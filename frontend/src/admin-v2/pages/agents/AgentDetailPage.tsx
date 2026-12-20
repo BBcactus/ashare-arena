@@ -33,9 +33,15 @@ import {
 } from "./agent-model";
 import { ApiKeysTab } from "./tabs/ApiKeys";
 import { AuditTab } from "./tabs/Audit";
+import { AutonomyTab } from "./tabs/Autonomy";
+import { ChannelsTab } from "./tabs/Channels";
+import { CommitmentsTab } from "./tabs/Commitments";
 import { MandateTab } from "./tabs/Mandate";
+import { OutputsTab } from "./tabs/Outputs";
 import { OverviewTab } from "./tabs/Overview";
 import { RulesTab } from "./tabs/Rules";
+import { SubscriptionsTab } from "./tabs/Subscriptions";
+import { ToolsTab } from "./tabs/Tools";
 
 function BackToAgents() {
   return (
@@ -54,8 +60,20 @@ function renderMigratedTab(
       return <OverviewTab detail={detail} />;
     case "mandate":
       return <MandateTab detail={detail} />;
+    case "tools":
+      return <ToolsTab agentId={detail.id} />;
     case "rules":
       return <RulesTab agentId={detail.id} />;
+    case "autonomy":
+      return <AutonomyTab agentId={detail.id} />;
+    case "subscriptions":
+      return <SubscriptionsTab agentId={detail.id} />;
+    case "outputs":
+      return <OutputsTab agentId={detail.id} />;
+    case "commitments":
+      return <CommitmentsTab agentId={detail.id} />;
+    case "channels":
+      return <ChannelsTab agentId={detail.id} />;
     case "apikeys":
       return <ApiKeysTab agentId={detail.id} />;
     case "audit":
@@ -202,10 +220,10 @@ function AgentDetailView({ agentId }: { readonly agentId: AgentId }) {
 }
 
 /**
- * Agent 详情壳 `/admin-v2/agents/:agentId?tab=`（T2.6，parity #8）。
+ * Agent 详情壳 `/admin-v2/agents/:agentId?tab=`（T2.6 壳 + T2.7 配置类 tab，parity #8）。
  *
  * - 6 组一级 Tab（概览｜配置｜资产｜消息｜凭据与账单｜审计）+ 组内二级 Tab，
- *   URL 始终写 leaf 值（`?tab=mandate|rules|apikeys|audit|overview` 可直达）；
+ *   URL 始终写 leaf 值（`?tab=overview|mandate|tools|rules|autonomy|subscriptions|outputs|commitments|channels|apikeys|audit` 可直达）；
  * - 旧 `?tab=<leaf>` 值全部保留；旧 `?tab=prompts` 映射到 context；
  *   未在本任务迁移的 leaf 显示「该分区尚未迁移」而不是死链；未知值回落概览；
  * - 空白 / 非法 agentId 直接报「Agent 编号无效。」，不发请求；

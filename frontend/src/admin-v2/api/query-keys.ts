@@ -70,6 +70,19 @@ export interface AgentsListFilter extends QueryFilter {
   readonly pageSize?: number;
 }
 
+/** Agent 产出 tab 列表筛选（T2.7）。 */
+export interface AgentOutputsListFilter extends QueryFilter {
+  readonly kind?: string;
+  readonly q?: string;
+}
+
+/** Agent 自主活动时间线筛选（T2.7）。 */
+export interface AgentAutonomyListFilter extends QueryFilter {
+  readonly category?: string;
+  readonly page?: number;
+  readonly pageSize?: number;
+}
+
 export interface ContestsListFilter extends QueryFilter {
   readonly status?: string;
   readonly page?: number;
@@ -183,6 +196,38 @@ export const qk = {
       [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "api-keys"] as const,
     subscriptions: (id: string) =>
       [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "subscriptions"] as const,
+    /** 工具目录与交易开关（T2.7）。 */
+    tools: (id: string) =>
+      [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "tools"] as const,
+    /** 渠道绑定（T2.7）。 */
+    channels: (id: string) =>
+      [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "channels"] as const,
+    /** 产出列表（T2.7）；`subscriptions` 键沿用上方已有项。 */
+    outputs: (id: string, filter?: AgentOutputsListFilter) =>
+      [
+        ADMIN_V2_QUERY_ROOT,
+        "agents",
+        "detail",
+        id,
+        "outputs",
+        normalizeQueryFilter(filter),
+      ] as const,
+    /** 产出详情（T2.7）。 */
+    output: (id: string, slug: string) =>
+      [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "output", slug] as const,
+    /** 跨轮承诺（T2.7）。 */
+    commitments: (id: string) =>
+      [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "commitments"] as const,
+    /** 自主活动时间线（T2.7）。 */
+    autonomy: (id: string, filter?: AgentAutonomyListFilter) =>
+      [
+        ADMIN_V2_QUERY_ROOT,
+        "agents",
+        "detail",
+        id,
+        "autonomy",
+        normalizeQueryFilter(filter),
+      ] as const,
   },
 
   contests: {
