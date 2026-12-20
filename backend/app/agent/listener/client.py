@@ -523,7 +523,10 @@ class ArenaClient:
 
         try:
             return await self._post("/agent/heartbeat", body)
-        except Exception:  # noqa: BLE001 - 心跳失败不该打断唤醒循环
+        except Exception as exc:  # noqa: BLE001 - 心跳失败不该打断唤醒循环
+            # 原因留给 DEBUG，是否对外可见由调用方（daemon 心跳循环）决定：失败第一次打
+            # warning、恢复打 info（item 569），连续失败每 10 次补一条，避免刷屏也不失声。
+            logger.debug("心跳请求失败：%r", exc)
             return None
 
     async def _fetch_package_manifest(self) -> dict[str, Any] | None:
