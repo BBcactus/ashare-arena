@@ -1,6 +1,7 @@
 import {
   Suspense,
   lazy,
+  useEffect,
   type ComponentType,
   type LazyExoticComponent,
   type ReactNode,
@@ -15,6 +16,7 @@ import {
 } from "./routes";
 import { AdminShell } from "./shell/AdminShell";
 import { AdminRouteErrorBoundary } from "./shell/ErrorBoundary";
+import { applyAdminScopeToDocument } from "./shell/preferences";
 import { RequireAdminV2 } from "./shell/RequireAdminV2";
 
 /**
@@ -114,6 +116,11 @@ function buildShellRoutes(): ReactNode[] {
 const SHELL_ROUTES = buildShellRoutes();
 
 export function AdminV2App() {
+  // 整个 /admin-v2/*（含登录/403/加载态/portal）挂 html.admin-v2，供 index.css 暗色 token 覆盖
+  useEffect(() => {
+    applyAdminScopeToDocument(true);
+    return () => applyAdminScopeToDocument(false);
+  }, []);
   const loginRoute = findAdminRouteByName("login");
   const forbiddenRoute = findAdminRouteByName("forbidden");
 

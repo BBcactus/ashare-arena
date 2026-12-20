@@ -44,11 +44,13 @@ export const STATUS_DOT_CLASS: Record<StatusTone, string> = {
 /** 同色系文字（KPI 数字、差量等复用，避免页面散写颜色类）。 */
 export const STATUS_TEXT_CLASS: Record<StatusTone, string> = {
   neutral: "text-foreground",
-  info: "text-sky-600 dark:text-sky-400",
-  success: "text-emerald-600 dark:text-emerald-400",
-  warning: "text-amber-600 dark:text-amber-400",
-  danger: "text-red-600 dark:text-red-400",
-  running: "text-sky-600 dark:text-sky-400",
+  // 浅色用 700 阶：600 落在白底/浅灰底上 <4.5:1（T4.2 sweep 实测 sky-600≈4.10、emerald-600≈3.77、
+  // amber-600≈3.19、red-600 对 muted≈4.40）；暗色仍用 400 阶，对比度已达标。
+  info: "text-sky-700 dark:text-sky-400",
+  success: "text-emerald-700 dark:text-emerald-400",
+  warning: "text-amber-700 dark:text-amber-400",
+  danger: "text-red-700 dark:text-red-400",
+  running: "text-sky-700 dark:text-sky-400",
 };
 
 /** 同色系进度条/条形图填充（BarList 复用）。 */

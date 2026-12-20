@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardHeaderRow, CardTitle } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
 import { ContextTokenStats } from "@/components/agents/context-token-stats";
-import { Markdown } from "@/components/ui/markdown";
+import { AdminMarkdown as Markdown } from "../../ui/markdown";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import {

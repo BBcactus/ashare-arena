@@ -206,6 +206,40 @@ const { SubscriptionDetailSheet } = await import(
 const { default: EventsPage, parsePayloadError, PublishEventSheet } = await import(
   "../pages/events/EventsPage.tsx"
 );
+
+const SUPER_ME = {
+  admin: { id: 1, username: "root", role: "super_admin" },
+  role: { name: "super_admin" },
+  permissions: ["*"],
+  session_id: "sess-1",
+};
+
+const READ_ONLY_ME = {
+  admin: { id: 2, username: "auditor", role: "viewer" },
+  role: { name: "viewer" },
+  permissions: ["event:stream:read"],
+  session_id: "sess-2",
+};
+
+const REPLAY_ONLY_ME = {
+  admin: { id: 3, username: "replayer", role: "operator" },
+  role: { name: "operator" },
+  permissions: ["event:stream:read", "event:stream:replay"],
+  session_id: "sess-3",
+};
+
+type RenderSsrOptions = NonNullable<Parameters<typeof renderSsr>[1]>;
+
+/** EventsPage 必查 `/admin/me`（写入口按权限隐藏）；默认给超管，单测可按需覆盖。 */
+function renderEventsPage(options: RenderSsrOptions): string {
+  return renderSsr(createElement(EventsPage), {
+    ...options,
+    queries: [
+      [["admin", "me"], query(SUPER_ME)],
+      ...(options.queries ?? []),
+    ],
+  });
+}
 const { canConfirmDialog } = await import("../ui/confirm-dialog.tsx");
 
 const AGENT_ID = "11111111-1111-4111-8111-111111111111";
@@ -448,7 +482,7 @@ test("EventsPage：事件页签渲染搜索/可见筛选/更多筛选；非法 U
     { trace_id: "trace-abc", agent: "not-a-uuid" },
     2,
   );
-  const html = renderSsr(createElement(EventsPage), {
+  const html = renderEventsPage( {
     initialEntries: [
       "/admin-v2/events?tab=events&trace_id=trace-abc&agent=not-a-uuid&page=2",
     ],
@@ -509,7 +543,7 @@ test("EventsPage：合法 UUID + 类型/级别筛选进请求 key，正常展示
     severity: "0,2",
   };
   const request = buildEventsRequest(filters, 1);
-  const html = renderSsr(createElement(EventsPage), {
+  const html = renderEventsPage( {
     initialEntries: [
       `/admin-v2/events?tab=events&agent=${AGENT_ID}&type=market.news_flash&severity=0%2C2`,
     ],
@@ -534,7 +568,7 @@ test("EventsPage：event.invalid_filter（HTTP 400）→ InvalidFilterState，�
     code: "event.invalid_filter",
   });
   const request = buildEventsRequest({ trace_id: "bad filter" }, 1);
-  const html = renderSsr(createElement(EventsPage), {
+  const html = renderEventsPage( {
     initialEntries: ["/admin-v2/events?tab=events&trace_id=bad+filter"],
     queries: [
       [
@@ -564,7 +598,7 @@ test("EventsPage：加载态 → TableSkeleton；普通错误 → ErrorState；�
   const request = buildEventsRequest({}, 1);
   const key = qk.events.list(request.listKey);
 
-  const loading = renderSsr(createElement(EventsPage), {
+  const loading = renderEventsPage( {
     initialEntries: ["/admin-v2/events?tab=events"],
     queries: [
       [
@@ -586,7 +620,7 @@ test("EventsPage：加载态 → TableSkeleton；普通错误 → ErrorState；�
   assertInputsAccessible(loading);
   assertButtonsAccessible(loading);
 
-  const failed = renderSsr(createElement(EventsPage), {
+  const failed = renderEventsPage( {
     initialEntries: ["/admin-v2/events?tab=events"],
     queries: [
       [
@@ -610,7 +644,7 @@ test("EventsPage：加载态 → TableSkeleton；普通错误 → ErrorState；�
   assert.match(failed, /重试/);
   assertButtonsAccessible(failed);
 
-  const empty = renderSsr(createElement(EventsPage), {
+  const empty = renderEventsPage( {
     initialEntries: ["/admin-v2/events?tab=events"],
     queries: [[key, query(eventsPage([]))]],
   });
@@ -622,7 +656,7 @@ test("EventsPage：加载态 → TableSkeleton；普通错误 → ErrorState；�
 
 test("EventsPage：未知 tab 回落事件页签（URL tab 驱动）", () => {
   const request = buildEventsRequest({}, 1);
-  const html = renderSsr(createElement(EventsPage), {
+  const html = renderEventsPage( {
     initialEntries: ["/admin-v2/events?tab=unknown"],
     queries: [[qk.events.list(request.listKey), query(eventsPage([EVENT_ROW]))]],
   });
@@ -632,7 +666,7 @@ test("EventsPage：未知 tab 回落事件页签（URL tab 驱动）", () => {
 
 test("EventsPage：死信页签展示队列与重投/丢弃入口；丢弃必须填原因", () => {
   const page: AdminDeadLetterPage = { ...pageOf([DEAD_LETTER_ROW]), page: 2 };
-  const html = renderSsr(createElement(EventsPage), {
+  const html = renderEventsPage( {
     initialEntries: ["/admin-v2/events?tab=dlq&page=2"],
     queries: [[qk.dlq.list({ page: 2, pageSize: 50 }), query(page)]],
   });
@@ -671,7 +705,7 @@ test("EventsPage：订阅页签列表、跨 agent 事件类型反查、孤儿提
     ...pageOf([SUBSCRIPTION_ROW, ORPHAN_SUBSCRIPTION_ROW]),
     orphan_count: 3,
   };
-  const html = renderSsr(createElement(EventsPage), {
+  const html = renderEventsPage( {
     initialEntries: [
       "/admin-v2/events?tab=subscriptions&event_type=market.news_flash&has_budget=1",
     ],
@@ -700,7 +734,7 @@ test("EventsPage：订阅页签列表、跨 agent 事件类型反查、孤儿提
 });
 
 test("SubscriptionsTab：空态文案区分「还没配置」与「这组条件没有」", () => {
-  const empty = renderSsr(createElement(EventsPage), {
+  const empty = renderEventsPage( {
     initialEntries: ["/admin-v2/events?tab=subscriptions"],
     queries: [
       [
@@ -718,7 +752,7 @@ test("SubscriptionsTab：空态文案区分「还没配置」与「这组条件�
   assert.match(empty, /还没有任何 agent 配置订阅/);
   assert.doesNotMatch(empty, /清除筛选/);
 
-  const filtered = renderSsr(createElement(EventsPage), {
+  const filtered = renderEventsPage( {
     initialEntries: ["/admin-v2/events?tab=subscriptions&event_type=market.news_flash"],
     queries: [
       [
@@ -764,6 +798,93 @@ test("SubscriptionDetailSheet：覆盖事件类型、预算条件、最近唤醒
   assert.match(html, /已投递/);
   assert.match(html, /最近唤醒/);
   assertButtonsAccessible(html);
+});
+
+test("EventsPage：只读管理员（event:stream:read）看不到手动发事件与死信写入口", () => {
+  const request = buildEventsRequest({}, 1);
+  const eventsHtml = renderSsr(createElement(EventsPage), {
+    initialEntries: ["/admin-v2/events?tab=events"],
+    queries: [
+      [["admin", "me"], query(READ_ONLY_ME)],
+      [qk.events.list(request.listKey), query(eventsPage([EVENT_ROW]))],
+    ],
+  });
+  assert.match(eventsHtml, /事件管理/);
+  assert.match(eventsHtml, /资讯快讯/);
+  assert.doesNotMatch(eventsHtml, /手动发事件/);
+
+  const dlqHtml = renderSsr(createElement(EventsPage), {
+    initialEntries: ["/admin-v2/events?tab=dlq"],
+    queries: [
+      [["admin", "me"], query(READ_ONLY_ME)],
+      [
+        qk.dlq.list({ page: 1, pageSize: 50 }),
+        query({ ...pageOf([DEAD_LETTER_ROW]), page: 1 }),
+      ],
+    ],
+  });
+  assert.match(dlqHtml, /资讯快讯/);
+  assert.doesNotMatch(dlqHtml, /重投死信/);
+  assert.doesNotMatch(dlqHtml, /丢弃死信/);
+  assert.doesNotMatch(dlqHtml, />重投</);
+  assert.doesNotMatch(dlqHtml, />丢弃</);
+});
+
+test("EventsPage：仅 event:stream:replay 可见手动发事件；死信写仍需 event:dlq:write", () => {
+  const request = buildEventsRequest({}, 1);
+  const eventsHtml = renderSsr(createElement(EventsPage), {
+    initialEntries: ["/admin-v2/events?tab=events"],
+    queries: [
+      [["admin", "me"], query(REPLAY_ONLY_ME)],
+      [qk.events.list(request.listKey), query(eventsPage([EVENT_ROW]))],
+    ],
+  });
+  assert.match(eventsHtml, /手动发事件/);
+
+  const dlqHtml = renderSsr(createElement(EventsPage), {
+    initialEntries: ["/admin-v2/events?tab=dlq"],
+    queries: [
+      [["admin", "me"], query(REPLAY_ONLY_ME)],
+      [
+        qk.dlq.list({ page: 1, pageSize: 50 }),
+        query({ ...pageOf([DEAD_LETTER_ROW]), page: 1 }),
+      ],
+    ],
+  });
+  assert.doesNotMatch(dlqHtml, /重投死信/);
+  assert.doesNotMatch(dlqHtml, /丢弃死信/);
+});
+
+test("EventDetailSheet：canReplay=false 时不渲染重放入口", () => {
+  const detail: AdminEventDetail = {
+    event: EVENT_ROW,
+    wakes: [WAKE_ROW],
+    delivery: EVENT_ROW.delivery,
+  };
+  const delivery: AdminEventDeliveryDetail = {
+    event: EVENT_ROW,
+    rows: [DELIVERY_ROW],
+    summary: { candidates: 2, delivered: 1, skipped: 0, failed: 1, no_wake: 0 },
+  };
+  const html = renderSsr(
+    createElement(EventDetailSheet, {
+      eventId: 42,
+      canReplay: false,
+      onOpenChange: () => {},
+      onInspectSubscribers: () => {},
+    }),
+    {
+      router: false,
+      queries: [
+        [qk.events.detail(42), query(detail)],
+        [qk.events.deliveries(42), query(delivery)],
+      ],
+    },
+  );
+  assert.match(html, /事件 #42/);
+  assert.match(html, /原始 JSON/);
+  assert.doesNotMatch(html, /重放事件/);
+  assert.doesNotMatch(html, />重放</);
 });
 
 test("EventDetailSheet：详情三段（摘要/投递明细/原始 JSON）+ 重放入口", () => {

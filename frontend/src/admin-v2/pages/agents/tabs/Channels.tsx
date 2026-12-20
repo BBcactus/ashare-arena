@@ -66,9 +66,16 @@ function targetTypeLabel(value: string): string {
  *
  * - 渠道接入状态卡片：已配置 → 「新增绑定」（`FormDialog`）；未配置 → 去 `/admin-v2/channels` 配凭据；
  * - 绑定表：回复模式 / 通知 / 启用就地 PATCH；解绑走 `ConfirmDialog`（保留绑定记录，可重新添加）；
- * - 写操作失败就地报错（`adminErrorMessage`），不关表单 / 确认框。
+ * - 写操作失败就地报错（`adminErrorMessage`），不关表单 / 确认框；
+ * - 无 `notification:notification:write` 时只读：隐藏新增 / 解绑、禁用表内控件并标明原因。
  */
-export function ChannelsTab({ agentId }: { readonly agentId: string }) {
+export function ChannelsTab({
+  agentId,
+  canWrite = true,
+}: {
+  readonly agentId: string;
+  readonly canWrite?: boolean;
+}) {
   const [draft, setDraft] = React.useState<AgentChannelDraft | null>(null);
   const [removing, setRemoving] = React.useState<AdminAgentChannelBinding | null>(
     null,
@@ -190,7 +197,8 @@ export function ChannelsTab({ agentId }: { readonly agentId: string }) {
   const columns = React.useMemo<
     readonly DataTableColumn<AdminAgentChannelBinding>[]
   >(
-    () => [
+    () => {
+      const base: DataTableColumn<AdminAgentChannelBinding>[] = [
       {
         id: "provider",
         header: "渠道",
@@ -224,7 +232,7 @@ export function ChannelsTab({ agentId }: { readonly agentId: string }) {
           <SegmentedControl<ChannelReplyModeValue>
             options={CHANNEL_REPLY_MODE_OPTIONS.map((option) => ({
               ...option,
-              disabled: busy,
+              disabled: busy || !canWrite,
             }))}
             value={
               (binding.reply_mode as ChannelReplyModeValue | undefined) ??
@@ -242,7 +250,8 @@ export function ChannelsTab({ agentId }: { readonly agentId: string }) {
         cell: (binding) => (
           <Switch
             checked={binding.notify}
-            disabled={busy}
+            disabled={busy || !canWrite}
+            aria-describedby={canWrite ? undefined : "agent-channels-readonly"}
             aria-label={binding.notify ? "关闭通知" : "开启通知"}
             onCheckedChange={(checked) =>
               patchBinding(binding.id, { notify: checked })
@@ -256,7 +265,8 @@ export function ChannelsTab({ agentId }: { readonly agentId: string }) {
         cell: (binding) => (
           <Switch
             checked={binding.enabled}
-            disabled={busy}
+            disabled={busy || !canWrite}
+            aria-describedby={canWrite ? undefined : "agent-channels-readonly"}
             aria-label={binding.enabled ? "停用绑定" : "启用绑定"}
             onCheckedChange={(checked) =>
               patchBinding(binding.id, { enabled: checked })
@@ -264,27 +274,31 @@ export function ChannelsTab({ agentId }: { readonly agentId: string }) {
           />
         ),
       },
-      {
-        id: "unbind",
-        header: "解绑",
-        align: "right",
-        cell: (binding) => (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label="解绑"
-            disabled={busy}
-            onClick={() => openRemove(binding)}
-          >
-            <Trash2 aria-hidden="true" />
-          </Button>
-        ),
-      },
-    ],
-    // patchBinding 捕获 update.mutate（引用稳定）；busy / providerLabel 变化时重建。
+      ];
+      if (canWrite) {
+        base.push({
+          id: "unbind",
+          header: "解绑",
+          align: "right",
+          cell: (binding) => (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="解绑"
+              disabled={busy}
+              onClick={() => openRemove(binding)}
+            >
+              <Trash2 aria-hidden="true" />
+            </Button>
+          ),
+        });
+      }
+      return base;
+    },
+    // patchBinding 捕获 update.mutate（引用稳定）；busy / providerLabel / canWrite 变化时重建。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [busy, providerLabel],
+    [busy, providerLabel, canWrite],
   );
 
   const staleError = query.error && payload ? query.error : null;
@@ -309,7 +323,7 @@ export function ChannelsTab({ agentId }: { readonly agentId: string }) {
                       {stateLabel}
                     </Badge>
                   </div>
-                  {provider.configured ? (
+                  {provider.configured && canWrite ? (
                     <Button
                       type="button"
                       variant="secondary"
@@ -318,7 +332,7 @@ export function ChannelsTab({ agentId }: { readonly agentId: string }) {
                     >
                       新增绑定
                     </Button>
-                  ) : (
+                  ) : provider.configured ? null : (
                     <Button variant="outline" size="sm" asChild>
                       <Link to={v2Path("channels")}>去配置</Link>
                     </Button>
@@ -342,6 +356,14 @@ export function ChannelsTab({ agentId }: { readonly agentId: string }) {
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
+          {canWrite ? null : (
+            <p
+              id="agent-channels-readonly"
+              className="text-xs text-muted-foreground"
+            >
+              只读：缺少 notification:notification:write 权限。
+            </p>
+          )}
           {updateError ? (
             <ErrorState inline message={updateError} />
           ) : null}

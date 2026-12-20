@@ -718,7 +718,7 @@ test("DataHealthPage：报告头 / 摘要 3 数字口径 / 异常 / 表新鲜度
   assert.ok(summaryText.includes("正常 17 张表 按表计数，含「等发布」"));
   assert.ok(summaryText.includes("告警 4 张表 按表计数，落后 / 不完整"));
   assert.ok(summaryText.includes("异常 2 张表 按表计数，无数据 / 脏数据"));
-  assert.ok(summaryHtml.includes("text-red-600 dark:text-red-400"));
+  assert.ok(summaryHtml.includes("text-red-700 dark:text-red-400"));
 
   // 异常：手动项才显示 action；可归档孤儿账户只出现一个入口。
   assert.match(html, /data-slot="data-health-anomalies"/);

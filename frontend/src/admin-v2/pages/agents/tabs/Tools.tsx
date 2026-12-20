@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
-import { Markdown } from "@/components/ui/markdown";
+import { AdminMarkdown as Markdown } from "../../../ui/markdown";
 import { SearchInput } from "@/components/ui/search-input";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
@@ -44,9 +44,16 @@ const TOOL_NO_DATA_MESSAGE = "没有工具目录数据";
  *
  * - 交易开关：可写 `trading.write` 的覆盖集合；`capabilities_source === "agent"` 时可「恢复跟随角色」；
  * - 工具目录只读：按名称/说明搜索 + 按前缀分组筛选，点开 `DetailSheet` 看完整说明；
- * - 不改工具权限语义：所有 MCP 工具对所有 agent 可见，能不能执行由角色闸门与账户归属判定。
+ * - 不改工具权限语义：所有 MCP 工具对所有 agent 可见，能不能执行由角色闸门与账户归属判定；
+ * - 无 `agent:agent:write` 时只读：隐藏「恢复跟随角色」、禁用开关并标明原因。
  */
-export function ToolsTab({ agentId }: { readonly agentId: string }) {
+export function ToolsTab({
+  agentId,
+  canWrite = true,
+}: {
+  readonly agentId: string;
+  readonly canWrite?: boolean;
+}) {
   const [keyword, setKeyword] = React.useState("");
   const [group, setGroup] = React.useState("");
   const [selected, setSelected] = React.useState<AdminAgentTool | null>(null);
@@ -177,7 +184,7 @@ export function ToolsTab({ agentId }: { readonly agentId: string }) {
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {data.capabilities_source === "agent" ? (
+                {canWrite && data.capabilities_source === "agent" ? (
                   <Button
                     type="button"
                     variant="ghost"
@@ -194,7 +201,8 @@ export function ToolsTab({ agentId }: { readonly agentId: string }) {
                 <Switch
                   id="agent-trading"
                   checked={trading}
-                  disabled={save.isPending || !data.trading_enabled}
+                  disabled={save.isPending || !data.trading_enabled || !canWrite}
+                  aria-describedby={canWrite ? undefined : "agent-trading-readonly"}
                   onCheckedChange={(checked) => {
                     setSaveError(null);
                     save.mutate(checked);
@@ -212,11 +220,16 @@ export function ToolsTab({ agentId }: { readonly agentId: string }) {
             <p className="text-xs text-muted-foreground">
               所有 MCP 工具对所有 agent 可见；能不能执行由角色闸门与账户归属判定，不在工具维度开权限。
             </p>
-            <p className="text-xs text-muted-foreground">
+            <p
+              id={canWrite ? undefined : "agent-trading-readonly"}
+              className="text-xs text-muted-foreground"
+            >
               {trading ? "可交易" : "不可交易"}
-              {data.trading_enabled
-                ? " · 交易角色默认可交易，关掉后这个 agent 不能下单 / 撤单。"
-                : " · 角色 kind 不是交易角色，开关只读。"}
+              {!canWrite
+                ? " · 只读：缺少 agent:agent:write 权限。"
+                : data.trading_enabled
+                  ? " · 交易角色默认可交易，关掉后这个 agent 不能下单 / 撤单。"
+                  : " · 角色 kind 不是交易角色，开关只读。"}
             </p>
           </CardContent>
         </Card>

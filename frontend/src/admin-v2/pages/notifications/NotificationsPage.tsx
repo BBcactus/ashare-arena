@@ -394,6 +394,7 @@ export function NotificationsPage() {
                   onPageChange={setPage}
                   onRowClick={(row) => setSelected(row)}
                   getRowAriaLabel={(row) => `查看通知 #${row.id} ${row.title}`}
+                  getRowAriaHasPopup={() => "dialog"}
                 />
               )}
             </AsyncContent>

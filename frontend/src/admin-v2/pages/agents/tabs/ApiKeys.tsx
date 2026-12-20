@@ -33,9 +33,16 @@ function apiKeyStatusTone(status: string): StatusTone {
  *
  * - 只列名称 / 状态 / 最后使用 / 创建时间，不显示明文 key（敏感串不进前端）；
  * - 吊销是轻量可撤销性低的单步动作（旧页同样无确认框），成功后 toast 并刷新；
- * - 已吊销的行禁用按钮；吊销失败在卡内就地报错（不弹 toast，保留列表）。
+ * - 已吊销的行禁用按钮；吊销失败在卡内就地报错（不弹 toast，保留列表）；
+ * - 无 `agent:credential:rotate` 时只读：不渲染操作列并标明原因。
  */
-export function ApiKeysTab({ agentId }: { readonly agentId: string }) {
+export function ApiKeysTab({
+  agentId,
+  canRevoke = true,
+}: {
+  readonly agentId: string;
+  readonly canRevoke?: boolean;
+}) {
   const [revokeError, setRevokeError] = React.useState<string | null>(null);
 
   const query = useQuery({
@@ -67,7 +74,7 @@ export function ApiKeysTab({ agentId }: { readonly agentId: string }) {
   const updating = query.isFetching && Boolean(payload);
   const pendingKeyId = revoke.isPending ? revoke.variables?.keyId : undefined;
 
-  const columns: readonly DataTableColumn<AdminAgentApiKey>[] = [
+  const baseColumns: readonly DataTableColumn<AdminAgentApiKey>[] = [
     {
       id: "name",
       header: "名称",
@@ -109,31 +116,34 @@ export function ApiKeysTab({ agentId }: { readonly agentId: string }) {
         </span>
       ),
     },
-    {
-      id: "actions",
-      header: "操作",
-      align: "right",
-      cell: (key) => {
-        const revoked = key.status === "revoked";
-        const pending = pendingKeyId === key.id;
-        return (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="text-destructive hover:text-destructive"
-            disabled={revoked || revoke.isPending}
-            onClick={() => {
-              setRevokeError(null);
-              revoke.mutate({ keyId: key.id });
-            }}
-          >
-            {pending ? "吊销中…" : "吊销"}
-          </Button>
-        );
-      },
-    },
   ];
+  const actionColumn: DataTableColumn<AdminAgentApiKey> = {
+    id: "actions",
+    header: "操作",
+    align: "right",
+    cell: (key) => {
+      const revoked = key.status === "revoked";
+      const pending = pendingKeyId === key.id;
+      return (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="text-destructive hover:text-destructive"
+          disabled={revoked || revoke.isPending}
+          onClick={() => {
+            setRevokeError(null);
+            revoke.mutate({ keyId: key.id });
+          }}
+        >
+          {pending ? "吊销中…" : "吊销"}
+        </Button>
+      );
+    },
+  };
+  const columns: readonly DataTableColumn<AdminAgentApiKey>[] = canRevoke
+    ? [...baseColumns, actionColumn]
+    : baseColumns;
 
   return (
     <div className="space-y-4" data-slot="agent-apikeys-tab">
@@ -150,6 +160,14 @@ export function ApiKeysTab({ agentId }: { readonly agentId: string }) {
         </CardHeader>
         <CardContent className="space-y-3">
           {revokeError ? <ErrorState inline message={revokeError} /> : null}
+          {canRevoke ? null : (
+            <p
+              id="agent-apikeys-readonly"
+              className="text-xs text-muted-foreground"
+            >
+              只读：缺少 agent:credential:rotate 权限。
+            </p>
+          )}
           {staleError ? (
             <>
               <ErrorState

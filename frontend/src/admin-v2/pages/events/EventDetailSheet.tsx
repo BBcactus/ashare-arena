@@ -221,12 +221,15 @@ export interface EventDetailSheetProps {
   readonly onOpenChange: (open: boolean) => void;
   /** 跳到订阅页并按该事件类型反查订阅者（由 EventsPage 切 tab + 传 filter）。 */
   readonly onInspectSubscribers: (eventType: string) => void;
+  /** 是否显示「重放事件」（需 `event:stream:replay`）；默认 true 供单测直渲染。 */
+  readonly canReplay?: boolean;
 }
 
 export function EventDetailSheet({
   eventId,
   onOpenChange,
   onInspectSubscribers,
+  canReplay = true,
 }: EventDetailSheetProps) {
   const [confirmOpen, setConfirmOpen] = React.useState(false);
 
@@ -272,16 +275,18 @@ export function EventDetailSheet({
       description={event ? `${displayEventType(event)} · ${event.type}` : undefined}
       width="lg"
       footer={
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={!event || replay.isPending}
-          onClick={() => setConfirmOpen(true)}
-        >
-          <RotateCcw className="size-3.5" aria-hidden="true" />
-          重放事件
-        </Button>
+        canReplay ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={!event || replay.isPending}
+            onClick={() => setConfirmOpen(true)}
+          >
+            <RotateCcw className="size-3.5" aria-hidden="true" />
+            重放事件
+          </Button>
+        ) : undefined
       }
     >
       <DetailSheet.Body>

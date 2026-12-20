@@ -45,11 +45,17 @@ const AUTONOMY_PAGE_SIZE = 20;
  * 配置 / 自主活动（旧 `AdminAgentAutonomyTab` parity）。
  *
  * - 禁用入口：每个自治开关一行（label / 状态 / key / 说明 / 管住哪些分类），就地切换并 PATCH；
- *   `switch_key === null` 的分类没有可禁用项，单独说明；
+ *   `switch_key === null` 的分类没有可禁用项，单独说明；无 `agent:agent:write` 时开关只读；
  * - 时间线：全量分类分段筛选 + 服务端分页，行点击用 `DetailSheet` 看 `detail` 全量字段；
  * - `gaps` 明说这条时间线覆盖不到什么，不把「没有」和「没记」混在一起。
  */
-export function AutonomyTab({ agentId }: { readonly agentId: string }) {
+export function AutonomyTab({
+  agentId,
+  canWrite = true,
+}: {
+  readonly agentId: string;
+  readonly canWrite?: boolean;
+}) {
   const [category, setCategory] = React.useState("");
   const [page, setPage] = React.useState(1);
   const [selected, setSelected] = React.useState<AdminAutonomyItem | null>(null);
@@ -228,6 +234,14 @@ export function AutonomyTab({ agentId }: { readonly agentId: string }) {
         </CardHeader>
         <CardContent className="space-y-4">
           {saveError ? <ErrorState inline message={saveError} /> : null}
+          {canWrite ? null : (
+            <p
+              id="agent-autonomy-readonly"
+              className="text-xs text-muted-foreground"
+            >
+              只读：缺少 agent:agent:write 权限。
+            </p>
+          )}
           {data.switches.map((item) => (
             <div
               key={item.key}
@@ -258,7 +272,8 @@ export function AutonomyTab({ agentId }: { readonly agentId: string }) {
               <Switch
                 id={`autonomy-switch-${item.key}`}
                 checked={item.enabled}
-                disabled={save.isPending}
+                disabled={save.isPending || !canWrite}
+                aria-describedby={canWrite ? undefined : "agent-autonomy-readonly"}
                 onCheckedChange={(checked) => {
                   setSaveError(null);
                   save.mutate({ key: item.key, enabled: checked });

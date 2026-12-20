@@ -9,9 +9,14 @@ import {
   TabsList,
   TabsTrigger,
 } from "@/components/ui/tabs";
-import { getAdminAgent, type AdminAgentDetail } from "@/lib/admin-api";
+import {
+  adminMeQueryOptions,
+  getAdminAgent,
+  type AdminAgentDetail,
+} from "@/lib/admin-api";
 import { adminErrorMessage } from "@/lib/admin-errors";
 import { isIdentityId, type AgentId } from "@/lib/identity-ids";
+import { can } from "../../api/permissions";
 import { qk } from "../../api/query-keys";
 import { v2Path } from "../../paths";
 import { asyncErrorRequestId } from "../../ui/async-content";
@@ -55,21 +60,34 @@ function BackToAgents() {
   );
 }
 
+interface AgentTabPermissions {
+  readonly canWriteAgent: boolean;
+  readonly canWriteMandate: boolean;
+  readonly canRotateCredential: boolean;
+  readonly canWriteChannels: boolean;
+  readonly canRunTask: boolean;
+}
+
 function renderMigratedTab(
   tab: ReturnType<typeof resolveAgentDetailTab>["tab"],
   detail: AdminAgentDetail,
+  permissions: AgentTabPermissions,
 ): React.ReactNode {
   switch (tab) {
     case "overview":
       return <OverviewTab detail={detail} />;
     case "mandate":
-      return <MandateTab detail={detail} />;
+      return (
+        <MandateTab detail={detail} canWrite={permissions.canWriteMandate} />
+      );
     case "tools":
-      return <ToolsTab agentId={detail.id} />;
+      return <ToolsTab agentId={detail.id} canWrite={permissions.canWriteAgent} />;
     case "rules":
       return <RulesTab agentId={detail.id} />;
     case "autonomy":
-      return <AutonomyTab agentId={detail.id} />;
+      return (
+        <AutonomyTab agentId={detail.id} canWrite={permissions.canWriteAgent} />
+      );
     case "subscriptions":
       return <SubscriptionsTab agentId={detail.id} />;
     case "outputs":
@@ -77,9 +95,13 @@ function renderMigratedTab(
     case "commitments":
       return <CommitmentsTab agentId={detail.id} />;
     case "channels":
-      return <ChannelsTab agentId={detail.id} />;
+      return (
+        <ChannelsTab agentId={detail.id} canWrite={permissions.canWriteChannels} />
+      );
     case "apikeys":
-      return <ApiKeysTab agentId={detail.id} />;
+      return (
+        <ApiKeysTab agentId={detail.id} canRevoke={permissions.canRotateCredential} />
+      );
     case "runs":
       return <RunsTab agentId={detail.id} />;
     case "cost":
@@ -87,7 +109,7 @@ function renderMigratedTab(
     case "context":
       return <ContextTab agentId={detail.id} />;
     case "memory":
-      return <MemoryTab agentId={detail.id} />;
+      return <MemoryTab agentId={detail.id} canRetry={permissions.canRunTask} />;
     case "audit":
       return <AuditTab agentId={detail.id} />;
     default:
@@ -98,6 +120,16 @@ function renderMigratedTab(
 function AgentDetailView({ agentId }: { readonly agentId: AgentId }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const resolved = resolveAgentDetailTab(tabFromSearch(searchParams));
+
+  const meQuery = useQuery(adminMeQueryOptions);
+  const me = meQuery.data ?? null;
+  const permissions: AgentTabPermissions = {
+    canWriteAgent: can(me, "agent:agent:write"),
+    canWriteMandate: can(me, "risk:mandate:write"),
+    canRotateCredential: can(me, "agent:credential:rotate"),
+    canWriteChannels: can(me, "notification:notification:write"),
+    canRunTask: can(me, "task:job:run"),
+  };
 
   const detailQuery = useQuery({
     queryKey: qk.agents.detail(agentId),
@@ -175,7 +207,7 @@ function AgentDetailView({ agentId }: { readonly agentId: AgentId }) {
           </>
         ) : null}
         {isUpdating ? <UpdatingNotice /> : null}
-        {renderMigratedTab(resolved.tab, detail)}
+        {renderMigratedTab(resolved.tab, detail, permissions)}
       </>
     );
   }
