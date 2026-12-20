@@ -11,7 +11,7 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
-### ✅ 已落地：管理后台 v2 T5.1 最终切换 PR（/admin/* → AdminV2App，可整体 revert）（item 616）（2026-12-21）
+### ✅ 已落地：管理后台 v2 T5.1 最终切换 PR（/admin/* → AdminV2App，可整体 revert）（item 616，PR #443）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S5 第一片，依赖已合入的 T4.2（PR #442，`f3d3747c`）。`frontend/src/App.tsx` 把旧 `/admin/*`（含 `/admin/login`、`/admin/403`）指向同一个 `AdminV2App` 路由表，旧 `/admin` 页面/路由不再挂载但文件保留（T5.2 才清理）；旧 URL 书签/深链在 `/admin` 前缀下原地落到 v2 对应页并保留地址。明确不做：不在同一 PR 删旧代码、不改后端、不重启服务、不新增依赖、不修 item 618 cookie Path 与策略管理写权限缺口；未做 `@codex review`。**revert 本 PR 即回退旧后台**（唯一挂载切换点在 `App.tsx`）。
 - **切换实现**：
