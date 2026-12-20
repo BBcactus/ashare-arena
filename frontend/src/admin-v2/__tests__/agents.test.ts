@@ -4,9 +4,10 @@
  * 覆盖验收（plan §1 T2.6 / §3 parity #7、#8）：
  * - 列表：存活 / 资产 / 今日盈亏、状态筛选、分页、搜索进 URL、只读隐藏操作列；
  * - 绑定角色与打法（PATCH `updateAdminAgent`，只提交变化字段）与停用 ConfirmDialog（终态）；
- * - 详情壳：6 组一级 Tab + 二级 Tab、`?tab=mandate|rules|apikeys|audit|overview` 直达、
- *   旧未迁 tab（含 `prompts` → context 别名）显示「该分区尚未迁移」、未知值回落概览、
- *   空白 / 非法 agentId 报「Agent 编号无效。」且不发请求；
+ * - 详情壳：6 组一级 Tab + 二级 Tab、`?tab=...` 直达（T2.6 的概览/风控/规则/凭据/审计 +
+ *   T2.7 的 tools/autonomy/subscriptions/outputs/commitments/channels）、
+ *   仍属旧未迁 tab（`runs/cost/context/memory`，含 `prompts` → context 别名）显示「该分区尚未迁移」、
+ *   未知值回落概览、空白 / 非法 agentId 报「Agent 编号无效。」且不发请求；
  * - 概览、风控（权限边界 PATCH + toast / 就地失败）、规则（交易规则 + 纪律与习惯）、
  *   凭据（吊销）、审计 五 tab 的渲染与 mutation 语义；
  * - 六态：首屏骨架、刷新保留旧数据 + 非最新、首载错误含 request id 与重试、筛选空态。
@@ -169,6 +170,19 @@ export const listAdminAgentRules = (...args) => log("listAdminAgentRules", args)
 export const listAdminAgentDisciplines = (...args) => log("listAdminAgentDisciplines", args);
 export const listAdminRoles = (...args) => log("listAdminRoles", args);
 export const listAdminPlaybooks = (...args) => log("listAdminPlaybooks", args);
+// T2.7 配置类 tab 依赖（详情壳静态 import 六个 tab，缺一个都会让模块解析失败）。
+export const getAdminAgentTools = (...args) => log("getAdminAgentTools", args);
+export const updateAdminAgentCapabilities = (...args) => log("updateAdminAgentCapabilities", args);
+export const fetchAdminAgentChannels = (...args) => log("fetchAdminAgentChannels", args);
+export const createAdminAgentChannelBinding = (...args) => log("createAdminAgentChannelBinding", args);
+export const updateAdminAgentChannelBinding = (...args) => log("updateAdminAgentChannelBinding", args);
+export const deleteAdminAgentChannelBinding = (...args) => log("deleteAdminAgentChannelBinding", args);
+export const getAdminAgentSubscriptions = (...args) => log("getAdminAgentSubscriptions", args);
+export const fetchAdminAgentOutputs = (...args) => log("fetchAdminAgentOutputs", args);
+export const fetchAdminAgentOutput = (...args) => log("fetchAdminAgentOutput", args);
+export const listAdminAgentCommitments = (...args) => log("listAdminAgentCommitments", args);
+export const getAdminAgentAutonomy = (...args) => log("getAdminAgentAutonomy", args);
+export const setAdminAgentAutonomySwitch = (...args) => log("setAdminAgentAutonomySwitch", args);
 `,
 );
 
@@ -729,7 +743,7 @@ function runMutationError(
 // 纯模型
 // ---------------------------------------------------------------------------
 
-test("详情 15 个 tab 按 6 组归属，仅概览/权限边界/规则/凭据/审计在本任务迁移", () => {
+test("详情 15 个 tab 按 6 组归属，T2.6 概览/规则/凭据/审计 + T2.7 配置类 6 tab 已迁", () => {
   assert.deepEqual(
     model.AGENT_DETAIL_GROUPS.map((group) => [
       group.key,
@@ -779,7 +793,19 @@ test("详情 15 个 tab 按 6 组归属，仅概览/权限边界/规则/凭据/�
   );
   assert.deepEqual(
     model.AGENT_DETAIL_TABS.filter((tab) => tab.migrated).map((tab) => tab.value),
-    ["overview", "mandate", "rules", "apikeys", "audit"],
+    [
+      "overview",
+      "mandate",
+      "tools",
+      "rules",
+      "autonomy",
+      "subscriptions",
+      "outputs",
+      "commitments",
+      "channels",
+      "apikeys",
+      "audit",
+    ],
   );
   assert.deepEqual(
     model.AGENT_LIVENESS_FILTERS.map((item) => [item.value, item.label]),
@@ -792,8 +818,20 @@ test("详情 15 个 tab 按 6 组归属，仅概览/权限边界/规则/凭据/�
   );
 });
 
-test("resolveAgentDetailTab：5 个已迁 tab 直达、旧 leaf 保留且标未迁、prompts→context、未知回落概览", () => {
-  for (const tab of ["overview", "mandate", "rules", "apikeys", "audit"]) {
+test("resolveAgentDetailTab：11 个已迁 tab 直达、旧 leaf 保留且标未迁、prompts→context、未知回落概览", () => {
+  for (const tab of [
+    "overview",
+    "mandate",
+    "tools",
+    "rules",
+    "autonomy",
+    "subscriptions",
+    "outputs",
+    "commitments",
+    "channels",
+    "apikeys",
+    "audit",
+  ]) {
     const resolved = model.resolveAgentDetailTab(tab);
     assert.equal(resolved.tab, tab, tab);
     assert.equal(resolved.migrated, true, tab);
@@ -807,12 +845,6 @@ test("resolveAgentDetailTab：5 个已迁 tab 直达、旧 leaf 保留且标未�
   }
 
   const legacy: Array<[string, string]> = [
-    ["tools", "config"],
-    ["autonomy", "config"],
-    ["subscriptions", "assets"],
-    ["outputs", "assets"],
-    ["commitments", "assets"],
-    ["channels", "messaging"],
     ["runs", "credentials"],
     ["cost", "credentials"],
     ["context", "credentials"],
@@ -1550,8 +1582,8 @@ test("详情壳：?tab=mandate 直达，配置组二级 Tab 与首屏表单回�
   assert.equal(hasDisabledAttr(openTag(save)), true, "未改动时保存按钮应禁用");
 });
 
-test("详情壳：?tab=channels 等未迁 leaf 显示「该分区尚未迁移」而非死链", () => {
-  for (const tab of ["channels", "tools", "subscriptions", "runs", "memory"]) {
+test("详情壳：?tab=runs 等未迁 leaf 显示「该分区尚未迁移」而非死链", () => {
+  for (const tab of ["runs", "cost", "context", "memory"]) {
     const { html } = renderDetail(
       `/admin-v2/agents/${A1}?tab=${tab}`,
       detailQueries(),
@@ -1562,12 +1594,28 @@ test("详情壳：?tab=channels 等未迁 leaf 显示「该分区尚未迁移」
     assert.doesNotMatch(text, /单票上限/, tab);
     assert.doesNotMatch(text, /基本/, tab);
   }
-  // 一级组归属仍正确（channels → 消息）。
+  // 一级组归属仍正确（channels 已迁入消息组，直达渲染绑定区）。
   const channels = renderDetail(
     `/admin-v2/agents/${A1}?tab=channels`,
-    detailQueries(),
+    [
+      ...detailQueries(),
+      [
+        qk.agents.channels(A1),
+        query({
+          agent_id: A1,
+          bindings: [],
+          identities: [],
+          providers: [],
+          reply_modes: ["mirror", "mention_only", "off"],
+          target_types: ["user", "group"],
+          as_of: "2026-01-01T00:00:00Z",
+        }),
+      ],
+    ],
   );
   assert.ok(activeTabText(channels.html).includes("消息"));
+  assert.match(visibleText(channels.html), /还没绑渠道/);
+  assert.doesNotMatch(visibleText(channels.html), /该分区尚未迁移/);
   assert.equal(h1Count(channels.html), 1);
 });
 

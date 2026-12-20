@@ -125,7 +125,7 @@ code_anchor: frontend/src/App.tsx
 | T2.1 账户管理 | 进行中（PR 待评审） | #430 | — |
 | T2.2 本金池 | 进行中（PR 待评审） | #427 | — |
 | T2.5 用户管理 | 进行中（PR 待评审） | #425 | — |
-| T2.6 Agent 列表 + 详情壳 + 第一组 tab | 进行中（PR 待评审） | #433 | — |
+| T2.6 Agent 列表 + 详情壳 + 第一组 tab | 已合并 | #433 | 2026-12-21 |
 | T2.9 策略管理 | 进行中（PR 待评审） | #428 | — |
 | T2.11 Agent 任务 | 进行中（PR 待评审） | #426 | — |
 | T2.4 排行榜 | 进行中（PR 待评审） | #429 | — |
@@ -134,7 +134,8 @@ code_anchor: frontend/src/App.tsx
 | T3.3 审计日志 | 进行中（PR 待评审） | #435 | — |
 | T3.4 管理员账号 | 进行中（PR 待评审） | #434 | — |
 | T3.5 上下文会话页 + 记忆主题页包装 | 进行中（PR 待评审） | #436 | — |
-| T2.7 … T5.2 | 未开始 | — | — |
+| T2.7 Agent 详情配置类 tab | 进行中（PR 待评审） | #438 | — |
+| T2.8 … T5.2 | 未开始 | — | — |
 
 ## 3. Parity 矩阵（旧 → 新）
 
@@ -149,7 +150,7 @@ code_anchor: frontend/src/App.tsx
 | 5 | 排行榜 `AdminLeaderboardPage.tsx`(221) | 选赛事；单场榜；跨场战绩 | `LeaderboardPage` · `/admin-v2/leaderboard` | 登录即可（后端排行榜/跨场战绩路由未挂 `require_admin`） | 空态不渲染分页（`DataTable` 空态不渲染分页）；`mobileLayout="cards"`（`<md` 卡片展示全部列）；错误统一 `adminErrorMessage`+`request_id`+重试（不渲染裸 `error.message`）；低优先级列在 `<1280` 隐藏（`hidden xl:table-cell`：单场榜 持仓/今日交易，跨场 场次/爆仓/爆仓率/最好名次）；跨场分页进 URL `?page=`；Agent 链接改 `v2Path("agent-detail")`；详情不可见字段时保留名次+agent 两列简表 | T2.4（进行中，PR #429） |
 | 6 | 用户管理 `AdminUsersPage.tsx`(501) | 列表；新建(一次性凭据)；重置密码(自动/自定义、吊销 agent 凭据)；解锁；停用/启用；删除(输用户名、blocker) | `UsersPage` · `/admin-v2/users` | 读 `identity:user:read`（写 `identity:user:write`） | 新建密码 `type=password`+显示切换；错误入弹窗/就近；一次性凭据只存内存；行操作收 `⋯` 菜单；筛选/分页进 URL（`?q=&status=&page=`）；无写权限只读提示（已实现，PR #425） | T2.5（进行中，PR #425） |
 | 7 | Agent 列表 `AdminAgentsPage.tsx`(1304 上半) | 列表(存活/总资产/今日盈亏)、状态筛选、分页、绑定账户、停用 | `AgentsPage` · `/admin-v2/agents` | 读 `agent:agent:read`（写 `agent:agent:write`） | 搜索/筛选/分页进 URL；绑定账户可搜索 | T2.6（进行中，PR #433 待评审） |
-| 8 | Agent 详情 `AdminAgentsPage.tsx`(1057-1131)+10 tab 文件 | 15 tab：概览/风控/工具/订阅/产出/规则/渠道/承诺/凭据/运行账/成本/上下文/记忆/自主活动/审计；权限边界 PATCH；能力 override；apikey 吊销；订阅只读；渠道绑定/解绑；prompt 详情/diff；记忆 | `AgentDetailPage` · `/admin-v2/agents/:agentId?tab=` | 路由读 `agent:agent:read`（prompt 用 `agent:prompt:read`；写操作按各接口 `require_admin`） | 15 tab 分 6 组；`?tab=` 旧值兼容；Sheet/Dialog 统一；toast 语义保留（权限边界/吊销 key 等） | T2.6（进行中，PR #433 待评审）→T2.7/T2.8 |
+| 8 | Agent 详情 `AdminAgentsPage.tsx`(1057-1131)+10 tab 文件 | 15 tab：概览/风控/工具/订阅/产出/规则/渠道/承诺/凭据/运行账/成本/上下文/记忆/自主活动/审计；权限边界 PATCH；能力 override；apikey 吊销；订阅只读；渠道绑定/解绑；prompt 详情/diff；记忆 | `AgentDetailPage` · `/admin-v2/agents/:agentId?tab=` | 路由读 `agent:agent:read`（prompt 用 `agent:prompt:read`；写操作按各接口 `require_admin`） | 15 tab 分 6 组；`?tab=` 旧值兼容；Sheet/Dialog 统一；toast 语义保留（权限边界/吊销 key 等）；T2.7：6 个配置 tab 并入配置（工具/自主活动）/资产（订阅/产出/承诺）/消息（渠道）3 组，`?tab=` 六个值直达且已迁（未迁只剩 `runs/cost/context/memory`，`prompts` 别名→`context`）；工具目录 `DetailSheet`（lg）+ 交易开关（`updateAdminAgentCapabilities`/`planTradingOverride`/`canTrade`）；渠道新增绑定 `FormDialog` + 解绑 `ConfirmDialog`（仅 UI 迁移，不改后端绑定语义；未配置 provider「去配置」仍链旧 `/admin/channels`，v2 channels 未迁）；订阅只读不提供写入口；产出列表（类型筛选/搜索/截断提示）+ 详情（`Markdown` + 下载 MD + 复制全文，gap 空态）；承诺卡 + 到期实例表；自主活动开关 + 时间线（分类筛选/分页/gaps，`setAdminAgentAutonomySwitch`）；失效改走 v2 `adminInvalidationKeys`（`tools`/`channels`/`autonomy` 前缀与 `agents.create/update/deleteChannelBinding` 命名空间） | T2.6（已合并，PR #433）→T2.7（进行中，PR #438）→T2.8 |
 | 9 | 上下文会话 `AdminContextSessionPage.tsx`(939) | 会话上下文组成/预算/裁切；返回 Agent | `ContextSessionPage` · `/admin-v2/agents/:agentId/context/:sessionKey` | `agent:prompt:read` | 6 分支收敛 `AsyncContent`；权限不足（无 `agent:prompt:read` 或 API 403）→ `ForbiddenInline`；404 保留「没有这个会话」+ 请求 ID + 重试；返回链 `/admin-v2/agents/:agentId?tab=context`；会话内两轮 diff 面板迁入本页（isolation 禁 import 旧 admin） | T3.5（进行中，PR #436） |
 | 10 | 记忆主题 `pages/AgentMemoryTopicPage.tsx`（与用户端共用） | 记忆主题详情 | `MemoryTopicWrapper` · `/admin-v2/agents/:agentId/memory/topic/:slug` | `agent:agent:read` | v2 壳 + 返回 v2 Agent `/admin-v2/agents/:id?tab=memory`；合法 agent 不重复 `PageHeader`（单一 h1），非法 agent 不进共用页；**不改共用文件**；已知差异：共用页内部返回/主题互引链接仍拼旧 `/admin/agents/:id?tab=memory&view=graph`（取数正常），切换 PR T5.1 收口 | T3.5（进行中，PR #436） |
 | 11 | 配置中心 `AdminConfigPage.tsx`(611) | 分组；参数表；编辑；历史；回滚；乐观锁 409；固定规则只读；刷新失败保留旧值 | `ConfigPage` · `/admin-v2/config?group=` | 读 `config:param:read`（写 `config:param:write`；回滚 `config:param:rollback`） | 分组/关键词进 URL（`?group=&q=`）；编辑 `FormSheet`（409 保留草稿，后端乐观锁字段为 `old_value`，无 `expected_updated_at`）；历史 `DetailSheet`+`AuditTrail`；回滚确认写目标值；只读行禁用+可见原因 | T1.4（进行中，PR #420） |
@@ -172,7 +173,7 @@ code_anchor: frontend/src/App.tsx
 | 项 | 说明 | 处理任务 |
 |---|---|---|
 | 后端权限点全集 | 已由 T0.1 抄录：`frontend/src/admin-v2/api/permissions.ts` 快照 33 项（31 个具体码 + `notification:*` + `*`），`routes-contract.test.ts` 内置 `文件:行号`；路由级权限以 `routes.tsx` 为准 | T0.1（已完成） |
-| Agent 详情 `?tab=` 是否已进 URL | `ChannelsPage` 链接 `/admin/agents/{id}?tab=channels` 暗示进了，但需运行时确认以及旧值集合（`overview/mandate/tools/subscriptions/outputs/rules/channels/commitments/apikeys/runs/cost/context/memory/autonomy/audit`） | T2.6 |
+| Agent 详情 `?tab=` 是否已进 URL | 已核实（T2.6/T2.7）：`AgentDetailPage` 用 `?tab=` 驱动 6 组一级 Tab 与二级叶 tab，旧值集合 15 个全支持（`overview/mandate/tools/subscriptions/outputs/rules/channels/commitments/apikeys/runs/cost/context/memory/autonomy/audit`，`prompts` 别名→`context`；未知值回落 `overview`）；未知/未迁 leaf 显示「该分区尚未迁移」或回落，不产生死链。T2.6+T2.7 已迁 11 个 | T2.6 / T2.7（已完成） |
 | Context session 权限点 | 已核实（T3.5）：`backend/app/agent/api/admin_context_routes.py` 用 `require_admin("agent:prompt:read")`；前端按 `canReadPrompts` 无权限显示 `ForbiddenInline permission="agent:prompt:read"`，API 403 同样走 `ForbiddenInline` | T3.5（已完成，PR #436） |
 | 通知统计卡口径 | 是全局还是按筛选后统计，后端代码确认 | T3.1 |
 | Agent 任务是否有详情接口 | 已核实（T2.11）：`backend/app/agent/api/admin_agent_routes.py` 只有 `GET /agent-tasks` 列表路由、无任务详情接口 → 只做列表 parity，不新增详情页（无行点击/操作列） | T2.11（已完成） |

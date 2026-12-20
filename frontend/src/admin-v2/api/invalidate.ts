@@ -66,6 +66,10 @@ export type AdminMutationName =
   | "agents.updateCapabilities"
   | "agents.revokeApiKey"
   | "agents.retrySessionDigest"
+  // 渠道绑定（T2.7）
+  | "agents.createChannelBinding"
+  | "agents.updateChannelBinding"
+  | "agents.deleteChannelBinding"
   // 用户
   | "users.create"
   | "users.update"
@@ -203,6 +207,9 @@ export const ADMIN_MUTATION_INVALIDATIONS: Readonly<
   "agents.updateCapabilities": (context) => agentTabKeys(context),
   "agents.revokeApiKey": (context) => agentTabKeys(context),
   "agents.retrySessionDigest": (context) => agentTabKeys(context),
+  "agents.createChannelBinding": (context) => agentTabKeys(context),
+  "agents.updateChannelBinding": (context) => agentTabKeys(context),
+  "agents.deleteChannelBinding": (context) => agentTabKeys(context),
 
   "users.create": () => resourceKeys(qk.users.all()),
   "users.update": (context) =>
