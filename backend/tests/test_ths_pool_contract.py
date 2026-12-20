@@ -186,7 +186,7 @@ async def test_zt_pool_units_are_raw_price_and_shares() -> None:
 
 @pytest.mark.asyncio
 async def test_high_days_value_bit_decoding() -> None:
-    """`high_days_value` 不是连板数：低 16 位=统计天数、高 16 位=连板数。"""
+    """`high_days_value`：低 16 位=统计天数、高 16 位=区间内板数（非连续连板）。"""
     adapter = _adapter(lambda request: httpx.Response(200, json=_payload([_ZT_ROW, _ZT_ROW_4D3B])))
 
     first, second = await adapter.get_zt_pool(TRADE_DATE)
@@ -381,3 +381,77 @@ def test_catalog_declares_pool_for_ths() -> None:
     assert set(declared.methods) == {"get_zt_pool", "get_zb_pool", "get_dt_pool"}
     assert "get_sprint_pool" not in declared.methods
     assert declared.allow_empty is True
+
+
+# ---- 历史回填严格模式（strict_pages / historical）
+
+
+@pytest.mark.asyncio
+async def test_strict_pages_rejects_empty_pool() -> None:
+    """历史回填不允许把「0 行」当有效名单（非交易日/上游缺口必须显式失败）。"""
+    adapter = _adapter(
+        lambda request: httpx.Response(200, json=_payload([])), strict_pages=True
+    )
+
+    with pytest.raises(DataUnavailable, match="空池不能作为历史有效名单"):
+        await adapter.get_zt_pool(TRADE_DATE)
+    # 默认 strict_pages=False 保持旧语义（空池合法）
+    assert await _adapter(lambda request: httpx.Response(200, json=_payload([]))).get_zt_pool(
+        TRADE_DATE
+    ) == []
+
+
+@pytest.mark.asyncio
+async def test_strict_pages_rejects_truncated_total() -> None:
+    """首页 total 声明 2 行但只回 1 行（分页截断）→ DataUnavailable，不能当完整历史。"""
+    adapter = _adapter(
+        lambda request: httpx.Response(200, json=_payload([_ZT_ROW], total=2)),
+        strict_pages=True,
+    )
+
+    with pytest.raises(DataUnavailable, match="分页不完整"):
+        await adapter.get_zt_pool(TRADE_DATE)
+
+
+@pytest.mark.asyncio
+async def test_strict_pages_rejects_duplicate_codes() -> None:
+    row = {**_ZT_ROW}
+    adapter = _adapter(
+        lambda request: httpx.Response(200, json=_payload([row, row])),
+        strict_pages=True,
+    )
+
+    with pytest.raises(DataUnavailable, match="代码重复"):
+        await adapter.get_zt_pool(TRADE_DATE)
+
+
+@pytest.mark.asyncio
+async def test_strict_pages_accepts_complete_multipage() -> None:
+    pages = {
+        1: _payload([_ZT_ROW], page=1, pages=2, total=2),
+        2: _payload([{**_ZT_ROW, "code": "600519"}], page=2, pages=2, total=2),
+    }
+    adapter = _adapter(
+        lambda request: httpx.Response(
+            200, json=pages[int(request.url.params["page"])]
+        ),
+        strict_pages=True,
+    )
+
+    stocks = await adapter.get_zt_pool(TRADE_DATE)
+
+    assert [stock.code for stock in stocks] == ["603270", "600519"]
+
+
+@pytest.mark.asyncio
+async def test_historical_factory_does_not_enrich_with_current_values() -> None:
+    """historical：严格校验 + 空 lookup，历史补数不能拿今日实时成交额/行业/连跌天数。"""
+    adapter = ThsPoolAdapter.historical(
+        _client(lambda request: httpx.Response(200, json=_payload([_ZT_ROW]))),
+        page_delay=0.0,
+    )
+    stock = (await adapter.get_zt_pool(TRADE_DATE))[0]
+
+    assert stock.amount is None
+    assert stock.sector is None
+    assert stock.limit_days == 1  # 仍是原始区间板数（纠偏由 backfill 用例按 kline 做）

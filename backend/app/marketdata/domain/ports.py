@@ -416,6 +416,46 @@ class SyncRepository(Protocol):
 
 
 @runtime_checkable
+class PoolHistoryPort(Protocol):
+    """历史涨停/炸板池数据源（只读回补用；缺数据抛 `DataUnavailable`）。"""
+
+    async def get_zt_pool(self, trade_date: date) -> list[ZtStock]: ...
+
+    async def get_zb_pool(self, trade_date: date) -> list[ZbStock]: ...
+
+
+@runtime_checkable
+class PoolBackfillRepository(Protocol):
+    """历史池补数读写端口：只补空档、提供日线自证与单事务提交边界。"""
+
+    async def pool_counts_by_date(
+        self, kinds: Sequence[str], dates: Sequence[date]
+    ) -> dict[date, dict[str, int]]: ...
+
+    async def kline_board_bars(
+        self, codes: Sequence[str], start: date, end: date
+    ) -> dict[str, list[tuple[date, Decimal, Decimal | None]]]: ...
+
+    async def market_dates_between(self, start: date, end: date) -> list[date]: ...
+
+    async def listed_dates(self, codes: Sequence[str]) -> dict[str, date | None]: ...
+
+    async def earliest_kline_dates(self, codes: Sequence[str]) -> dict[str, date]: ...
+
+    async def upsert_pools(
+        self,
+        kind: str,
+        trade_date: date,
+        stocks: Sequence[ZtStock | ZbStock],
+        *,
+        ingested_at: datetime,
+        source: str | None = None,
+    ) -> int: ...
+
+    async def commit(self) -> None: ...
+
+
+@runtime_checkable
 class NewsPort(Protocol):
     """资讯。since 为「只要这个时点之后的」。"""
 

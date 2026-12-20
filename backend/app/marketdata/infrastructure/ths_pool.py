@@ -16,11 +16,17 @@
 | 封单额 | ✅ 元 | 直取 `order_amount` |
 
 单位坑（调研 §0.1.5）：东财三池价格 ×1000、量是手；同花顺价格是原始价、量是股。
-**逐源归一，别 100 倍**。`high_days_value` 是位编码（低 16 位=统计天数、高 16 位=连板数），
-不是连板数本身。
+**逐源归一，别 100 倍**。`high_days_value` 是位编码（低 16 位=统计天数、高 16 位=「N日M板」
+里的区间内板数 M，**不是连续连板数**；`zt_pool.limit_days` 的连续连板口径要用
+`kline_daily` + `board_count.count_consecutive_limit_up` 自证，历史回填必须纠偏）。
 
 解析脆弱点：接口无版本号，字段名可能随页面改版漂移；`status_code != 0` 或 `data` 缺失
 一律 `DataUnavailable`（不返回伪造空列表）。`allow_empty=True` 只对「上游明确返回 0 行」生效。
+
+**历史回填严格模式（`strict_pages=True`，默认关）**：上游按页返回 `page.total`
+（总条数）与 `page.count`（总页数），但默认路径不校验实际取到的行数。历史补数必须
+确保「当日池」完整，否则会把截断/重复名单当成全量落库：严格模式要求首页 `total > 0`、
+去重后行数恰等于 `total`，任何空池/缺行/重复都抛 `DataUnavailable`，交上层记 gap。
 """
 
 from __future__ import annotations
@@ -54,7 +60,7 @@ POOL_LABELS = {"zt": "涨停", "zb": "炸板", "dt": "跌停"}
 _PAGE_SIZE = 200
 _MAX_PAGES = 20
 
-#: `high_days_value` 低 16 位是统计天数、高 16 位是连板数（65537=0x1_0001 → 1 日 1 板）。
+#: `high_days_value` 低 16 位是统计天数、高 16 位是区间内板数（65537=0x1_0001 → 1 日 1 板）。
 _DAYS_MASK = 0xFFFF
 _CT_SHIFT = 16
 
@@ -114,7 +120,7 @@ def _pool_time(value: Any) -> datetime | None:
 
 
 def _days_parts(high_days_value: Any) -> tuple[int, int] | None:
-    """`high_days_value` → (统计天数, 连板数)；null 表示无连板概念（炸板/首板缺失）。"""
+    """`high_days_value` → (统计天数, 区间内板数)；null 表示无连板概念（炸板/首板缺失）。"""
     value = _int(high_days_value)
     if value is None or value <= 0:
         return None
@@ -248,6 +254,21 @@ class LocalDaysLookup:
         return TradingCalendar.from_dates(day for (day,) in result.all())
 
 
+class _EmptyAmounts:
+    async def amounts(self, codes: Sequence[str]) -> Mapping[str, Decimal]:
+        return {}
+
+
+class _EmptySectors:
+    async def sectors(self, codes: Sequence[str]) -> Mapping[str, str]:
+        return {}
+
+
+class _EmptyDays:
+    async def days(self, codes: Sequence[str], trade_date: date) -> Mapping[str, int]:
+        return {}
+
+
 class ThsPoolAdapter:
     """同花顺涨停 / 炸板 / 跌停三池（`POOL_SNAPSHOT` 的部分等价实现）。
 
@@ -267,6 +288,7 @@ class ThsPoolAdapter:
         timeout: float = 15.0,
         retries: int = 3,
         page_delay: float = 0.2,
+        strict_pages: bool = False,
     ) -> None:
         from app.marketdata.infrastructure.tencent import TencentAdapter
 
@@ -279,6 +301,33 @@ class ThsPoolAdapter:
         self._timeout = timeout
         self._retries = retries
         self._page_delay = page_delay
+        self._strict_pages = strict_pages
+
+    @classmethod
+    def historical(
+        cls,
+        client: httpx.AsyncClient,
+        *,
+        timeout: float = 15.0,
+        retries: int = 3,
+        page_delay: float = 0.2,
+    ) -> ThsPoolAdapter:
+        """历史回填专用：严格全量校验 + 不补任何「当前值」字段。
+
+        历史日期不能打腾讯实时行情、不能读当前 `securities.board` / 本地 `dt_pool`
+        去补成交额/行业/连跌天数——那些不是当日事实，缺就留 `None`。因此注入空
+        lookup，并打开 `strict_pages` 校验首页 `total` 与去重行数一致。
+        """
+        return cls(
+            client,
+            amount_lookup=_EmptyAmounts(),
+            sector_lookup=_EmptySectors(),
+            days_lookup=_EmptyDays(),
+            timeout=timeout,
+            retries=retries,
+            page_delay=page_delay,
+            strict_pages=True,
+        )
 
     # ---- 端口方法（与 EastmoneyAdapter 同签名）
     async def get_sprint_pool(self, trade_date: date | None = None) -> list[Any]:
@@ -409,10 +458,12 @@ class ThsPoolAdapter:
         ingested = now_utc()
         rows: list[dict[str, Any]] = []
         pages = 1
+        declared_total = 0
         for page in range(1, _MAX_PAGES + 1):
             payload = await self._get(kind, trade_date, page)
             chunk, total, page_count = _rows(payload, kind)
             if page == 1:
+                declared_total = total
                 pages = min(page_count or 1, _MAX_PAGES)
             rows.extend(chunk)
             logger.debug(
@@ -428,7 +479,32 @@ class ThsPoolAdapter:
                 break
             if self._page_delay:
                 await asyncio.sleep(self._page_delay)
+        if self._strict_pages:
+            self._verify_total(kind, trade_date, rows, declared_total)
         return rows
+
+    def _verify_total(
+        self,
+        kind: str,
+        trade_date: date,
+        rows: Sequence[Mapping[str, Any]],
+        total: int,
+    ) -> None:
+        """严格模式：空池 / 截断 / 重复都不是「可用历史」，抛 `DataUnavailable`。"""
+        label = POOL_LABELS[kind]
+        day = trade_date.isoformat()
+        if not rows or total <= 0:
+            raise DataUnavailable(
+                f"同花顺{label}池 {day} 返回 {len(rows)} 行（total={total}），"
+                "空池不能作为历史有效名单"
+            )
+        codes = [_code(row.get("code")) for row in rows]
+        unique = len(set(codes))
+        if len(rows) != total or unique != total:
+            raise DataUnavailable(
+                f"同花顺{label}池 {day} 分页不完整或代码重复：取到 {len(rows)} 行"
+                f"（去重 {unique}）≠ total {total}"
+            )
 
     async def _get(self, kind: str, trade_date: date, page: int) -> dict[str, Any]:
         params: dict[str, str | int] = {

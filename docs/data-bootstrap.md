@@ -2,7 +2,7 @@
 title: 历史数据回补
 aliases: [Data Bootstrap, 历史数据初始化, 回补]
 status: stable
-updated: 2026-12-04
+updated: 2026-12-21
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/scripts/bootstrap_history.py, backend/scripts/sync_marketdata.py, backend/app/marketdata/application/sync_runner.py, backend/app/marketdata/application/collect_daily_kline.py, backend/app/shared/infra/calendar.py, backend/app/main.py]
 ---
@@ -126,7 +126,8 @@ python -m scripts.bootstrap_history --years 3 --throttle 1.2
 | 表 | 能否自动回补 |
 |---|---|
 | `kline_daily` | ✅ 本项目自己采（本文） |
-| `zt_pool` / `zb_pool` / `dt_pool` / `lhb_record` / `lhb_seat` / `sector_daily` / `index_kline` … | ✅ `sync_marketdata.py` 对应 `--what` |
+| `zt_pool` / `zb_pool` | ⚠️ 近期由 `sync_marketdata.py --what pools` 采（东财三池只能回溯约 15 个交易日）；更早空档用 `python -m scripts.backfill_pools`（默认 dry-run；来源 `ths` 非原生东财，只补 (trade_date, kind) 库内 0 行空档、不覆盖已有行、不写 `task_run`；`--apply` 需 owner 单独批准 + 逐字 `--confirm`） |
+| `dt_pool` / `lhb_record` / `lhb_seat` / `sector_daily` / `index_kline` … | ✅ `sync_marketdata.py` 对应 `--what` |
 | `lhb_seat_alias` / `lhb_alias_seat` / `lhb_alias_profile` | ❌ 人工维护的游资别名/画像，上游不提供、无代码路径重建。随仓库 `backend/app/marketdata/infrastructure/lhb_seed.json` 在启动时幂等灌入（`main.py` → `seed_lhb_reference()`，`ON CONFLICT DO NOTHING`，不覆盖控制台人工改动）；别名有新增后重跑 `python -m scripts.export_lhb_seed` 再提交文件 |
 | `lhb_stock_stat` / `lhb_market_stat` / `lhb_org` | ⚠️ 由 `lhb_record` + `lhb_seat` 重算（`backfill_lhb_derived.py`，P11；默认 dry-run、`--apply` 写库，只动派生表；重算与采集**数值等价**——jsonb 金额字面量按 `numeric(18,2)` 归一标度，如 `x.0`→`x.00`；`--apply` 刷新该日派生行 `ingested_at`；record 有行而席位缺失的日期跳过并 warning，候选日全跳过或**任一日失败**时退出码非 0）|
 | `lhb_seat_stats` | ⚠️ 由 `lhb_record` + `lhb_seat` 重算（`backfill_lhb_seat_stats.py`）；新环境另有导出时最新一批 `lhb_seat_stats` 随上面的 seed 一起灌入，供采集/重算跑起来之前先有 `grade` 可读 |
@@ -134,6 +135,40 @@ python -m scripts.bootstrap_history --years 3 --throttle 1.2
 | `margin_trade_daily` | ⚠️ `margin` 任务每轮写**默认最近 5 个交易日**的行（窗口内漏采下一轮自愈）；5 是本项目的默认选择而非上游上限——上游按 `pageSize` 分页（上限 30）。窗口外历史回补用 CLI：`python -m scripts.sync_marketdata --what margin --margin-days 30`（`--margin-days` 取值 1–30，越界在起容器前拒绝；一次补不回更早的历史需多次/翻页，当前 CLI 只暴露 `pageSize`） |
 | `pool_flow` / `overseas_kline` | ⚠️ 有日更生产者（`pool-flow` / `overseas`，见 `docs/collection-schedule.md`），但**不做历史回补**：`overseas` 每次带近 520 根可自愈近期缺口，`pool-flow` 只能按「已落库的池子×成分×资金流」重算当日 |
 | `securities` | ✅ `python -m scripts.sync_marketdata --what float-shares`（同一任务的规范别名）；全市场证券主数据 + 流通股本，新股拿到真实上市日才 INSERT |
+
+### 6.1 历史涨停 / 炸板池补数（`scripts.backfill_pools`）
+
+东财 `push2ex` 三池只能回溯约 15 个交易日（2026-12-21 实测 09-17..10-15 全部 `tc=0`），
+本地 `data/raw` 归档也只从 11-19 起。2026-09-17..10-15 共 15 个交易日完全无 `zt_pool/zb_pool`，
+10-16..11-20 有行但 0 条 `pools` 的 `task_run` 证据（评估器 `_pool_coverage` 仍判 unknown，共 41 天）。
+同花顺历史三池接口能取回这些更早日期，但属于**部分等价的非原生来源**，补数工具如下：
+
+```bash
+cd backend
+# 默认 dry-run：只读库盘点 + 抓取校验，不调用 upsert_pools/commit，不写库
+python -m scripts.backfill_pools --from 2026-09-17 --to 2026-10-15 --kinds zt,zb --source ths [--json]
+# 写真实库（需 owner 单独批准；要求 source provenance 开启，确认串逐字匹配）
+python -m scripts.backfill_pools --from 2026-09-17 --to 2026-10-15 --apply --confirm ths:zt,zb:2026-09-17..2026-10-15
+```
+
+口径、误差与前置条件：
+- **交易日历以库内 `kline_daily` 实际日线日期为准**：离线 `backend/app/marketdata/infrastructure/holidays.json`
+  2026 年表缺 09-25（中秋休市）/ 多标 10-08（实际交易），`2026-09-17..10-15` 实际 15 个交易日
+  （09-17,18,21,22,23,24,28,29,30,10-08,09,12,13,14,15）。预估休市年份（2027+）拒绝。
+- **只补空档、全有或全无、幂等**：按 `(trade_date, kind)` 库内已有行（count>0）跳过不覆盖；任一来源抓取或
+  自证校验失败则不写任何行；apply 在同一 session 内串行 upsert 后单次 commit，异常回滚；重复运行目标为空、不写库。
+  单次最多 250 个交易日，`--to` 必须早于今天。写库只落 `source='ths'`，**不写 `task_run`**，不伪装原生采集证据。
+- **同花顺口径限制**：`filter=HS,GEM2STAR` 覆盖沪深主板/创业/科创，**不含北交所 `920xxx`**（加 BJ 返回
+  `status_code=-1`），偶发漏个别沪深票；无 `amount`/`sector`，补数行留 NULL（不用今日实时行情/当前行业回填历史）；
+  `break_count`（`open_num`）与个别交易日 `seal_amount` 与东财口径有差；`high_days_value >> 16` 是「N 日 M 板」的
+  区间内板数 M 而非连续连板数，zt 的 `limit_days` 必须用 `board_count.count_consecutive_limit_up` + `kline_daily`
+  自证重算（`--apply` 写纠偏后的值并保留原始 `zt_stat`；2026-09-17..10-15 实测 826 行中 76 行 raw boards 与 derived 不同）。
+- **评估器证据门不绕过**：`limit_up_seal_60d` 的 `limit_up_history_repository._pool_coverage` 仍只认成功 `pools`
+  task_run（≥15:05、`written.zt>0`、无 zt gap）；`source='ths'` 派生行不会让历史日期变成 `hit`/`complete_no_hit`。
+  若评估器要消费重建数据，须 owner 单独批准 provenance/置信度白名单（当前未实现）。
+- **同花顺历史实测（2026-12-21）**：`09-17..10-15` 15 天 zt 826 行 / zb 275 行，均非空；`10-16..11-20` 库内已有
+  zt 1453 / zb 715 行（本工具只盘点跳过，不重抓覆盖）。dry-run 命令输出 `mode=dry_run, applied=False, targets=30,
+  would_write=1101, written=[], limit_check={compared:826, mismatched:76}`。
 
 两融的缺口口径：单位守卫拒掉的行会计入 fact 的 `rejected_dates`。**结构化 detail 的
 前提是任务返回了 fact**：`sync_runner._record_gaps` 只从 `result.fact` 读

@@ -2,7 +2,7 @@
 title: 等价源实测调研（9 个东财单源数据点）
 aliases: [marketdata-alt-source-feasibility, 等价源调研, 行情备源可行性, 多源接入 P4]
 status: draft
-updated: 2026-12-02
+updated: 2026-12-21
 tags: [domain/marketdata, doc/design, doc/research]
 code_anchor: [backend/app/marketdata/infrastructure/eastmoney.py, backend/app/marketdata/infrastructure/auction_source.py, backend/app/marketdata/infrastructure/ths.py, backend/app/marketdata/infrastructure/sina.py, backend/app/marketdata/infrastructure/tencent.py, backend/app/marketdata/domain/ports.py, backend/app/marketdata/domain/models.py, backend/app/system/domain/datasource.py, backend/app/marketdata/application/sync.py]
 ---
@@ -112,8 +112,8 @@ code_anchor: [backend/app/marketdata/infrastructure/eastmoney.py, backend/app/ma
 | `p` | 价格 ×1000 | `latest` | 同花顺是原始价，**不要除以 1000** |
 | `zdp` | 涨跌幅 % | `change_rate` | 一致（%） |
 | `hs` | 换手 % | `turnover_rate` | 一致（%） |
-| `lbc` | 连板数 | `high_days_value >> 16` | `196612=0x30004` → days=4, ct=3；`65537` → days=1, ct=1 |
-| `zttj{days,ct}` | 几日几板 | `high_days_value & 0xFFFF` / `>>16` | 可完整还原 |
+| `lbc` | 连板数 | `high_days_value >> 16` | **不是连续连板数**：是「N 日 M 板」的区间内板数 M（`196612=0x30004` → 4 天 3 板；`65537` → 1 天 1 板）；实测 12-18 600719 THS“6天4板”=4 而连续连板=1（kline 仅 12-18 单板），002045 THS“9天5板”=5 而连续连板=3 |
+| `zttj{days,ct}` | 几日几板 | `high_days_value >> 16` / `high_days_value & 0xFFFF` | 可还原区间统计，但不能直接当 `lbc` 写库 |
 | `fund` | 封单额 | `order_amount` | 一致（元） |
 | `ltsz` | 流通市值 | `currency_value` | 一致（元） |
 | `fbt/lbt` | 首/末封时间 HHMMSS | `first/last_limit_up_time` | 同花顺是 Unix 秒，需转 HHMMSS |
@@ -126,15 +126,16 @@ code_anchor: [backend/app/marketdata/infrastructure/eastmoney.py, backend/app/ma
 
 炸板池同花顺 `open_num` 是炸板次数、`order_amount=0`；跌停池 `high_days=null`、`order_amount=0`、`open_num=null`、`change_tag=LIMIT_DOWN`。
 
-### 2.3 结论
+### 2.3 结论（2026-12-21 历史对拍修正）
 
-**部分等价**：
-- 涨停池：连板数/几日几板/封单额/流通市值/封板时间/炸板次数都能对上，**缺成交额、行业**；另多出涨停原因、涨停类型，可作为增强。
-- 炸板池：`open_num` 对 EM `zbc`，**缺成交额、行业**；EM 的 `ztp/zf/zs` 同花顺没有（可由行情快照/本地算）。
-- 跌停池：价格/涨跌幅/换手/流通市值可对，**缺连续跌停天数、成交额、行业**。
+**部分等价（历史补数可用，但不能冒充原生东财）**：
+- **历史深度**：东财 `push2ex` 只能回约 15 个交易日（2026-09-17..10-15 实测全 `tc=0`）；同花顺历史三池接口对更早日期仍返回完整字段（09-17 zt 47 / zb 20，10-16 59/49，11-23 145/23，12-18 50/17；周六 11-28 total=0）。10-16..11-20 重叠日 THS 是库的子集，差集主要是北交所 `920xxx`（`filter=HS,GEM2STAR` 不含北交，加 BJ 返回 `status_code=-1`），另有偶发漏沪深（如 11-23 688787、11-27 603269/603678/603989）。
+- **涨停池**：价格/涨跌幅/换手/流通市值/首末封时间基本一致（分位舍入/秒级差）；**`limit_days` 不等价**（见上表，THS 高 16 位是区间板数，不是连续连板数），历史补数必须用 `kline_daily` + `board_count.count_consecutive_limit_up` 自证重算（09-17..10-15 实测 826 行中 76 行需纠偏）；`open_num`（炸板次数）与 EM `zbc` 频繁不同，个别日期 `order_amount`（封单额）与库相差数量级（11-20、12-02）；**缺成交额、行业**（留 NULL，不用今日实时值补历史）；另多出涨停原因、涨停类型。不能直接当 EM 原生写入。
+- **炸板池**：`open_num` 与 EM `zbc` 有差；`order_amount=0`；缺成交额、行业。
+- **跌停池**：价格/涨跌幅/换手/流通市值可对，缺连续跌停天数、成交额、行业。
 - 新浪/腾讯/雪球都没有「池」语义：收盘快照只能识别涨跌停，无法还原「盘中触板后打开」的炸板池；雪球更无批量池接口。
 
-**推荐**：同花顺三池作为备源/主源候选；入库前用本地 `securities` 补行业、用腾讯/新浪批量行情补成交额、用本地历史累计补跌停连续天数。若 P4 只换「涨停池」，同花顺可直接替；「跌停池」需接受 `days` 缺失或本地补算。
+**推荐**：同花顺三池作为备源/历史补数源（`source='ths'` 可审计，见 `scripts.backfill_pools` 与 `docs/data-bootstrap.md` §6.1）；入库前用 `kline_daily` 重算连板数、不用今日实时行情/行业补历史。若 P4 只换「涨停池」，须带 provenance 标识并只消费部分等价字段；「跌停池」需接受 `days` 缺失或本地补算。历史补数不写 `task_run`，不满足 `limit_up_history._pool_coverage` 证据门。
 
 ## 3. 资金流 flow（个股 / 板块）
 
