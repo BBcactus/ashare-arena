@@ -23,6 +23,7 @@ from app.core.config import settings
 from app.identity.api.admin_deps import (
     admin_auth_policy,
     admin_session_auth_kwargs,
+    has_admin_csrf,
     require_csrf,
 )
 from app.identity.api.deps import require_agent, require_user
@@ -84,7 +85,15 @@ class Actor:
 
 
 async def _admin_principal(request: Request) -> AdminPrincipal | None:
-    """有后台 Cookie 才走后台会话；没有就返回 None，交给 agent 凭证。"""
+    """有后台 Cookie 才走后台会话；没有就返回 None，交给 agent 凭证。
+
+    后台 Cookie 的 Path 放宽到 `/api/v1` 后，同一浏览器里的用户端页面也会带上它。
+    写方法没带 `X-Admin-Request: 1` 时不认后台会话（与管理后台 OpenAPI 的
+    `AdminSession AND AdminRequestHeader` 一致），回退到用户 JWT / agent 凭证，
+    否则用户页的写请求会被 `require_csrf` 403。
+    """
+    if not has_admin_csrf(request):
+        return None
     token = request.cookies.get(settings.admin_cookie_name)
     if not token:
         return None
