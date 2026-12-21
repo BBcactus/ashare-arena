@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：承诺履约 data_as_of 判定与 MCP 信封 as_of（item 619，PR #445）（2026-12-21）
+
+- **背景 / 根因**：item 574 真机补验（2026-12-21 09:30 / 09:45 两条 once 承诺到点）链路全通（run 12317/12322 ok/acted、required_tools 实际调用、产物 id 37/38、agenda done），但两次 occurrence 履约判定都是 `unproven`、`tool_call_ids=[]`、reasons 含 `commitment.data_as_of_missing`。根因是落库的 MCP tool_result 信封顶层 `as_of` 为 `null`：
+  1. REST ToolResult 的 `as_of` 在 `data` 顶层，`mcp_server.py` 的 `quote_get` 误读 `(data.get("fact") or {}).get("as_of")`、`_quote_batch` 误读 `fact.get("as_of")`（`fact` 是 `{items,count,missing}` / 单只行情本体），顶层恒为 `null`；
+  2. `memory_search` 透传 REST 响应，其 `ok(fact=fact, evidence=...)` 本来就不带 `as_of`（服务端记忆文件快照，无单一市场事实时点），而 `_data_outcome` 无条件要求 `data_as_of` 非空，MCP 创建的承诺（`commitment_add` 不暴露 `data_window`，默认 NULL）只要要求 `memory_search` 就永远不可达 `fulfilled`。
+- **修改**：
+  - `backend/app/agent/api/mcp_server.py`：新增 `_envelope_as_of(data)`（优先 REST 顶层 `as_of`，兼容旧 `fact.as_of`）；`_quote_batch`、`quote_get`（含空结果分支）改用它；`event_list` 因 REST `/events` 顶层无 `as_of`（每条事件自带），新增 `_latest_item_as_of(events)` 取本次返回条目最晚时点。其余 `as_of` 赋值逐处核查（`dragon_tiger_get` 已正确，参数校验 gap 的 `None` 合理）。
+  - `backend/app/agent/domain/commitment.py`：`_data_outcome` 仅在承诺声明了 `data_window` 时强制 `data_as_of` 非空并在窗内；`data_window=None`（缺省不限制）时成功调用即可，带未来 `as_of` 仍判 `data_not_in_window`。**不给 `memory_search` 补查询时点 `now()` / DB `updated_at` 冒充 `as_of`**（违反 `docs/time-semantics.md` 双时间戳铁律）；声明数据窗却选无时点工具仍如实 `unproven`。
+  - 文档：`docs/data-model.md`（`data_window_start/end` 注释与判定说明）、`docs/mcp-tools.md`（`commitment_list` 口径）、`docs/api-reference.md`（`POST /agents/{id}/commitments` 的 `data_window` 语义）；不改历史 run / occurrence / 业务数据，不回填。
+  - 测试：`backend/tests/test_commitment_evidence.py` 补无数据窗 + `memory_search` 缺 `as_of` → `FULFILLED`、无数据窗 + 未来 `as_of` → `FAILED`、有数据窗 + 缺 `as_of` 仍 `UNPROVEN`；新增 `backend/tests/test_commitment_as_of.py` 覆盖 `_as_of_from_content`（dict / JSON 字符串 / text blocks / `fact.as_of` 不算 / 空与非法值）；`backend/tests/test_mcp_tools_inventory.py` 补 `quote_get` / 多只 `quote_get` 信封顶层 `as_of` 与 `event_list` 最晚条目时点回归。
+- **验证（本机原始结果）**：定向 `pytest tests/test_commitment*.py tests/test_mcp_tools_inventory.py -q`（隔离测试库 `ashare_arena_test`，`ARENA_TEST_ALLOW_EMPTY_DB=1`）→ `311 passed in 59.81s`；全量 `pytest -m "not env_data" -q`（同隔离库）→ `9001 passed, 60 skipped, 32 deselected, 51 warnings in 630.01s (0:10:30)`；`ruff check`（改动文件）→ `All checks passed!`；`mypy app/agent/domain/commitment.py app/agent/api/mcp_server.py` 新增行 0 error（仅存量 `mcp_server.py:86` `"object" has no attribute "reset"`）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`cd backend && python -m scripts.check_changelog_monotonic` 提交后跑（基线 `origin/develop` 723 段 → HEAD 724 段，新增 1 段）。
+- **剩余/风险**：既有 run 12317/12322 的 unproven occurrence 不回填（按要求）；声明了 `data_window` 又要求无时点工具（`memory_search` 等）的承诺仍无法证明数据时点（口径已写文档）；MCP `commitment_add` 仍不暴露 `data_window`（本次不改接口）；未做 `@codex review`。
+
 ### ✅ 已落地：admin_session Cookie Path 放宽到 /api/v1（item 618）
 
 - **问题**：`admin_session` Cookie 的 `Path=/api/v1/admin`，浏览器不向 `/api/v1/strategy/roles|playbooks` 发送 → 管理后台（v2 与旧页同）策略页/Agent 绑定弹窗调 strategy 接口 401（缺凭证）。T2.6 / T4.2 真机验证均记录了此既有问题。
