@@ -16,15 +16,22 @@ from app.agent.listener import acp
 from app.agent.listener.acp import (
     AcpAdapterNotFound,
     AcpMapper,
+    PermissionGateUnavailable,
     classify_error,
     detect_adapter,
+    gated_permission_request,
     local_tools_policy,
     permission_outcome,
     redact_secrets,
     resolve_adapter_command,
     resolve_transport,
+    restricted_permission_mode,
     run_acp_streaming,
     tool_allowed,
+)
+from app.agent.listener.acp.native_runtime import (
+    close_native_acp_runtimes,
+    run_native_acp_streaming,
 )
 from app.agent.listener.runner import CHAT_DISALLOWED_TOOLS
 from app.agent.listener.turn import TurnWriter
@@ -1356,6 +1363,328 @@ async def test_run_acp_gate_without_restricted_mode_fails_closed(tmp_path: Path)
     assert result.error_code == "permission_gate_unavailable"
     assert result.prompt_started is False
     assert "full 模式" in result.stderr and "fail-closed" in result.stderr
+
+
+def _write_mode_script(
+    tmp_path: Path, name: str, modes: list[str], calls: Path | None = None
+) -> tuple[Path, str]:
+    """写一个广告给定 modes 的 claude 假 adapter，返回 (路径, 脚本名)。"""
+    script = tmp_path / name
+    if calls is None:
+        call_log = "def logm(m):\n    pass\n"
+    else:
+        call_log = (
+            "def logm(m):\n"
+            f"    with open({str(calls)!r}, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write(m + '\\n')\n"
+        )
+    script.write_text(
+        "import json, sys\n"
+        "sid='s'\n"
+        f"modes={modes!r}\n"
+        + call_log +
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m:\n"
+        "        logm(m)\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[],'agentCapabilities':{'sessionCapabilities':{'close':{}}}}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'modes':{\n"
+        "          'currentModeId':modes[0],'availableModes':[{'id':m} for m in modes]}}}),flush=True)\n"
+        "    elif m=='session/close':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{}}),flush=True)\n"
+        "    elif m=='session/set_mode':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'modes':{'currentModeId':msg['params']['modeId'],'availableModes':[{'id':m} for m in modes]}}}),flush=True)\n"
+        "    elif m=='session/prompt':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}),flush=True)\n",
+        encoding="utf-8",
+    )
+    return script, script.name
+
+
+async def test_gate_compatible_table_unit() -> None:
+    """按限制种类选闸兼容模式：表本身驱动选择（纯函数级）。"""
+    all_modes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]
+    # claude 两种限制都只允许 default/plan
+    assert restricted_permission_mode(
+        "claude", all_modes, local_tools_allowed=False, allow_web=True
+    ) == "default"
+    assert restricted_permission_mode(
+        "claude", all_modes, local_tools_allowed=False, allow_web=False
+    ) == "default"
+    assert restricted_permission_mode(
+        "claude", all_modes, local_tools_allowed=True, allow_web=False
+    ) == "default"
+    # 广告里只有自动放行模式 → 空串（fail-closed 由调用方执行）
+    assert restricted_permission_mode(
+        "claude", ["acceptEdits", "auto"], local_tools_allowed=False
+    ) == ""
+    assert restricted_permission_mode(
+        "claude", ["acceptEdits", "auto"], allow_web=False
+    ) == ""
+    # codex：本地工具全禁只允许 read-only；仅禁网允许 workspace-write/read-only
+    codex_modes = ["read-only", "workspace-write", "agent", "agent-full-access"]
+    assert restricted_permission_mode(
+        "codex", codex_modes, local_tools_allowed=False
+    ) == "read-only"
+    assert restricted_permission_mode(
+        "codex", codex_modes, local_tools_allowed=False, allow_web=False
+    ) == "read-only"
+    assert restricted_permission_mode(
+        "codex", codex_modes, allow_web=False
+    ) == "workspace-write"
+    assert restricted_permission_mode(
+        "codex", ["agent", "agent-full-access"], allow_web=False
+    ) == ""
+    # 无限制/未知 provider 不参与
+    assert restricted_permission_mode("claude", all_modes) == ""
+    assert restricted_permission_mode("echo", all_modes, allow_web=False) == ""
+
+
+async def test_gate_compatible_request_detail_explains_exclusion() -> None:
+    """detail 写清限制种类、选中模式、为什么排除自动放行模式。"""
+    mode, is_default, detail = gated_permission_request(
+        "claude",
+        "bypassPermissions",
+        True,
+        ["default", "acceptEdits", "plan", "auto"],
+        local_tools_allowed=False,
+        allow_web=True,
+    )
+    assert (mode, is_default) == ("default", False)
+    assert "本地工具已禁用" in detail
+    assert "default" in detail
+    assert "acceptEdits" in detail and "auto" in detail  # 排除理由点名模式
+    assert "request_permission" in detail
+    # codex 仅禁网：workspace-write
+    mode, _, detail = gated_permission_request(
+        "codex",
+        "agent-full-access",
+        True,
+        ["read-only", "workspace-write", "agent"],
+        local_tools_allowed=True,
+        allow_web=False,
+    )
+    assert mode == "workspace-write"
+    assert "出网已关闭" in detail and "agent" in detail
+
+
+async def test_gate_compatible_empty_set_fails_closed() -> None:
+    """允许集为空 → PermissionGateUnavailable（fail-closed 照旧）。"""
+    with pytest.raises(PermissionGateUnavailable):
+        gated_permission_request(
+            "claude",
+            "bypassPermissions",
+            True,
+            ["acceptEdits", "auto"],
+            local_tools_allowed=False,
+            allow_web=True,
+        )
+    with pytest.raises(PermissionGateUnavailable):
+        gated_permission_request(
+            "codex",
+            "agent-full-access",
+            True,
+            ["agent"],
+            local_tools_allowed=False,
+            allow_web=True,
+        )
+    # 无限制时不触发闸
+    mode, is_default, detail = gated_permission_request(
+        "claude",
+        "bypassPermissions",
+        True,
+        ["bypassPermissions"],
+        local_tools_allowed=True,
+        allow_web=True,
+    )
+    assert (mode, is_default, detail) == ("bypassPermissions", True, "")
+
+
+async def test_run_acp_restricted_claude_only_accept_edits_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """claude 广告 acceptEdits/auto 两种自动放行模式 → 闸无兼容模式，fail-closed。"""
+    script, _ = _write_mode_script(tmp_path, "accept_edits_only.py", ["acceptEdits", "auto"])
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=False,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.prompt_started is False
+    assert "fail-closed" in result.stderr
+
+
+async def test_run_acp_restricted_claude_local_tools_only_accept_edits_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """本地工具全禁 + 只广告 acceptEdits → 同样 fail-closed。"""
+    script, _ = _write_mode_script(tmp_path, "accept_edits_only_tools.py", ["acceptEdits"])
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        local_tools_allowed=False,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+
+
+async def test_run_acp_restricted_claude_picks_default_over_accept_edits(
+    tmp_path: Path,
+) -> None:
+    """广告 default+acceptEdits：闸必须选 default（acceptEdits 静默放行文件编辑）。"""
+    script, _ = _write_mode_script(tmp_path, "default_plus_accept.py", ["default", "acceptEdits"])
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=False,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "default"
+    assert result.permission_mode_requested == "default"
+    assert result.permission_mode_status == "partial"
+    assert "acceptEdits" in result.permission_mode_detail
+
+
+async def test_run_acp_restricted_codex_local_tools_disabled_picks_read_only(
+    tmp_path: Path,
+) -> None:
+    """codex 广告 agent+workspace-write+read-only：本地工具全禁只允许 read-only。"""
+    script, _ = _write_mode_script(
+        tmp_path,
+        "codex_modes_all.py",
+        ["read-only", "workspace-write", "agent", "agent-full-access"],
+    )
+    result = await run_acp_streaming(
+        cli="codex",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        local_tools_allowed=False,
+        allow_web=True,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "read-only"
+    assert result.permission_mode_requested == "read-only"
+    assert "本地工具已禁用" in result.permission_mode_detail
+
+
+async def test_run_acp_restricted_codex_web_only_picks_workspace_write(
+    tmp_path: Path,
+) -> None:
+    """仅禁网：workspace-write（工作区内可写、工作区外/联网逐请求审批）。"""
+    script, _ = _write_mode_script(
+        tmp_path,
+        "codex_modes_all2.py",
+        ["read-only", "workspace-write", "agent", "agent-full-access"],
+    )
+    result = await run_acp_streaming(
+        cli="codex",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        local_tools_allowed=True,
+        allow_web=False,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "workspace-write"
+    assert result.permission_mode_requested == "workspace-write"
+
+
+async def test_run_acp_restricted_codex_local_tools_disabled_agent_only_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """codex 只广告 agent（自动审查）：本地工具全禁时无兼容模式，fail-closed。"""
+    script, _ = _write_mode_script(tmp_path, "codex_agent_only.py", ["agent"])
+    result = await run_acp_streaming(
+        cli="codex",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        local_tools_allowed=False,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+
+
+async def test_run_acp_restricted_fails_closed_closes_created_session(
+    tmp_path: Path,
+) -> None:
+    """fail-closed 留下已建会话的回归：gate 失败必须 close/cancel 刚建的会话。
+
+    `session/new` 先于闸（availableModes 只有建会话才知道），失败路径不能
+    在 adapter 侧堆积空会话，本轮也必须明确失败、不发 prompt。
+    """
+    calls = tmp_path / "calls.txt"
+    script, _ = _write_mode_script(
+        tmp_path, "full_only_calls.py", ["bypassPermissions"], calls
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=False,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.prompt_started is False
+    lines = calls.read_text(encoding="utf-8").splitlines()
+    assert "session/close" in lines
+    assert "session/prompt" not in lines
+
+
+async def test_fail_closed_permission_fields_match_between_native_and_legacy(
+    tmp_path: Path,
+) -> None:
+    """fail-closed 上报字段统一：请求值=原始 full，生效值空（没有发出 set_mode）。"""
+    script, _ = _write_mode_script(tmp_path, "full_only_parity.py", ["bypassPermissions"])
+    command = (sys.executable, str(script))
+    legacy = await run_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=False,
+    )
+    try:
+        native = await run_native_acp_streaming(
+            cli="claude",
+            command=command,
+            prompt="hi",
+            cwd=tmp_path,
+            timeout=10,
+            allow_web=False,
+        )
+    finally:
+        await close_native_acp_runtimes()
+    assert legacy.ok is False and native.ok is False
+    assert legacy.error_code == "permission_gate_unavailable"
+    assert native.error_code == "permission_gate_unavailable"
+    assert legacy.permission_mode_requested == "bypassPermissions"
+    assert native.permission_mode_requested == "bypassPermissions"
+    assert legacy.permission_mode == ""
+    assert native.permission_mode == ""
+    assert legacy.prompt_started is False and native.prompt_started is False
 
 
 async def test_run_acp_dsh_no_modes_is_partial_not_fake_full(tmp_path: Path) -> None:

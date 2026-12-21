@@ -539,14 +539,53 @@ def permission_gate_required(*, local_tools_allowed: bool, allow_web: bool) -> b
     return (not local_tools_allowed) or (not allow_web)
 
 
-def restricted_permission_mode(cli: str, available: Sequence[str]) -> str:
-    """挑一个**不是 full**、且仍会逐请求审批的已广告模式；没有返回空串。"""
+#: 闸兼容模式：只有这些模式会逐请求触发 `session/request_permission`，或被 provider
+#: 明确约束在只读/工作区内，才能真正执行本轮的本地工具/出网限制。
+#: - claude `acceptEdits` 自动接受文件编辑、`auto` 由 Claude 自己决定权限，均不发
+#:   request_permission；只有 `default`（每次询问）与 `plan`（先给计划）可用。
+#: - codex `agent` 只自动审查「可能不安全」的动作，可能静默放行本机工具或出网。
+#:   本机工具全禁时只有 `read-only` 不写文件不出网；仅禁网时 `workspace-write` 把
+#:   工作区外/联网动作留给 request_permission，`read-only` 同样可用。
+#: 空集按 fail-closed 处理，绝不把「不是 full」当成「闸能执行」。
+GATE_COMPATIBLE_PERMISSION_MODES: dict[str, dict[str, frozenset[str]]] = {
+    "claude": {
+        "local_tools": frozenset({"default", "plan"}),
+        "web": frozenset({"default", "plan"}),
+    },
+    "codex": {
+        "local_tools": frozenset({"read-only"}),
+        "web": frozenset({"workspace-write", "read-only"}),
+    },
+}
+
+
+def _gate_restriction_kinds(*, local_tools_allowed: bool, allow_web: bool) -> tuple[str, ...]:
+    kinds: list[str] = []
+    if not local_tools_allowed:
+        kinds.append("local_tools")
+    if not allow_web:
+        kinds.append("web")
+    return tuple(kinds)
+
+
+def restricted_permission_mode(
+    cli: str,
+    available: Sequence[str],
+    *,
+    local_tools_allowed: bool = True,
+    allow_web: bool = True,
+) -> str:
+    """挑一个闸兼容、且已广告的模式；按 provider 优先级取最宽，没有返回空串。"""
+    by_kind = GATE_COMPATIBLE_PERMISSION_MODES.get(str(cli or ""), {})
+    kinds = _gate_restriction_kinds(
+        local_tools_allowed=local_tools_allowed, allow_web=allow_web
+    )
+    if not by_kind or not kinds:
+        return ""
+    allowed: set[str] = set.intersection(*(set(by_kind[kind]) for kind in kinds))
     have = set(available)
-    full = DEFAULT_FULL_PERMISSION_MODES.get(str(cli or ""))
     for mode in PERMISSION_FALLBACK_ORDER.get(str(cli or ""), ()):
-        if mode == full:
-            continue
-        if mode in have:
+        if mode in allowed and mode in have:
             return mode
     return ""
 
@@ -563,8 +602,9 @@ def gated_permission_request(
     """限制轮把 full 请求换成受限模式，返回 `(请求模式, 是否默认请求, 降级说明)`。
 
     - 无本地工具/出网限制，或请求的本来就不是 full → 原样返回，说明为空；
-    - 有限制且请求 full → 按 `PERMISSION_FALLBACK_ORDER` 选最宽的**非 full** 已广告
-      模式（`status=partial`，说明写明原因）；一个都没有就抛
+    - 有限制且请求 full → 在 `GATE_COMPATIBLE_PERMISSION_MODES` 里按
+      `PERMISSION_FALLBACK_ORDER` 选最宽的**闸兼容**已广告模式（`status=partial`，
+      说明写明哪项限制、选了哪个模式、为什么排除自动放行模式）；一个都没有就抛
       `PermissionGateUnavailable`，绝不静默用 full 把闸架空。
 
     降档后允许集自然落到 `allow_once`（`permission_allow_policy` 按受限模式判定），
@@ -585,18 +625,24 @@ def gated_permission_request(
         )
         if not allowed
     ]
-    restricted = restricted_permission_mode(cli, available)
+    restricted = restricted_permission_mode(
+        cli,
+        available,
+        local_tools_allowed=local_tools_allowed,
+        allow_web=allow_web,
+    )
     if not restricted:
         raise PermissionGateUnavailable(
             f"本轮{'、'.join(disabled)}：full 模式 {full!r} 不会触发 "
             "session/request_permission，工具闸无法执行；adapter 广告的 availableModes"
-            f"（{','.join(available) or '无'}）里没有可用的受限模式，按 fail-closed "
+            f"（{','.join(available) or '无'}）里没有闸兼容的受限模式，按 fail-closed "
             "拒绝以 full 静默启动本轮"
         )
     detail = (
         f"本轮{'、'.join(disabled)}：full 模式 {full!r} 不会触发 "
-        f"session/request_permission，工具闸无法执行；已改用受限模式 {restricted!r}"
-        "（工具请求逐次审批，只批 allow_once）"
+        f"session/request_permission，工具闸无法执行；自动放行模式（claude "
+        "acceptEdits/auto、codex agent）不会逐请求审批，已排除；"
+        f"已改用闸兼容的受限模式 {restricted!r}（工具请求逐次审批，只批 allow_once）"
     )
     return restricted, False, detail
 
@@ -2227,19 +2273,29 @@ async def run_acp_streaming(
         current_mode = (
             str(raw_modes.get("currentModeId") or "") if isinstance(raw_modes, Mapping) else ""
         )
-        active_permission_mode = current_mode
-        # 本轮存在本地工具/出网限制时不得请求 full：full 模式不会触发
-        # `session/request_permission`，闸（本地工具/联网/SSRF）永远得不到执行。
+        if not requested_mode:
+            # 没有可请求模式（如 DSH）时，session/new 广告的 currentModeId 是观察到的当前模式。
+            active_permission_mode = current_mode
+        # 权限闸要按 session/new 回包里的 availableModes 判断，所以只能在建会话后执行。
+        # fail-closed 时先 close/cancel 刚建的会话，避免 adapter 侧堆积空会话。
         gate_detail = ""
+        status["permission_requested"] = requested_mode
         if requested_mode:
-            requested_mode, requested_default, gate_detail = gated_permission_request(
-                cli,
-                requested_mode,
-                requested_default,
-                available_permission_modes,
-                local_tools_allowed=local_tools_allowed,
-                allow_web=allow_web,
-            )
+            try:
+                requested_mode, requested_default, gate_detail = gated_permission_request(
+                    cli,
+                    requested_mode,
+                    requested_default,
+                    available_permission_modes,
+                    local_tools_allowed=local_tools_allowed,
+                    allow_web=allow_web,
+                )
+                status["permission_requested"] = requested_mode
+            except PermissionGateUnavailable:
+                await _discard_permission_failed_session(
+                    request, notify, session_caps.close, acp_session_id, timeout
+                )
+                raise
         if requested_mode:
             target_mode = requested_mode
             if not available_permission_modes:
@@ -2585,10 +2641,37 @@ async def run_acp_streaming(
         config_override_applied=config_override_applied,
         permission_mode=active_permission_mode,
         available_permission_modes=available_permission_modes,
-        permission_mode_requested=requested_mode or "",
+        permission_mode_requested=str(status.get("permission_requested") or ""),
         permission_mode_status=permission_mode_status,
         permission_mode_detail=permission_mode_detail,
     )
+
+
+async def _discard_permission_failed_session(
+    request: Callable[[str, Mapping[str, Any]], Awaitable[dict[str, Any]]],
+    notify: Callable[[str, Mapping[str, Any]], Awaitable[None]],
+    close_capable: bool,
+    session_id: str,
+    timeout: float,
+) -> None:
+    """受限轮 fail-closed：尽最大努力关掉 `session/new` 刚建的会话并留日志。"""
+    if not session_id:
+        return
+    try:
+        if close_capable:
+            await asyncio.wait_for(
+                request("session/close", {"sessionId": session_id}),
+                timeout=min(timeout, SESSION_LOAD_TIMEOUT_SECONDS),
+            )
+        else:
+            await notify("session/cancel", {"sessionId": session_id})
+        logger.warning("ACP 失败轮已清理本轮新建会话（session=%s）", session_id)
+    except Exception as exc:  # noqa: BLE001 - 清理失败只记日志，不改变原轮失败结论
+        logger.warning(
+            "ACP 失败轮清理新建会话失败（session=%s）：%s",
+            session_id,
+            redact_secrets(str(exc)) or exc.__class__.__name__,
+        )
 
 
 async def _shutdown(

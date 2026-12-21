@@ -108,6 +108,7 @@ async def _measure(
             prompt=PROMPT,
             cwd=cwd,
             timeout=30,
+            allow_web=True,
         )
         elapsed = time.perf_counter() - started
         assert result.ok, result.stderr
@@ -120,7 +121,7 @@ async def _measure(
     # 暖连接：冷首轮建进程，后续轮复用同一进程/session（每轮显式给上一轮 session_id）。
     started = time.perf_counter()
     first = await run_native_acp_streaming(
-        cli="claude", command=command, prompt=PROMPT, cwd=cwd, timeout=30
+        cli="claude", command=command, prompt=PROMPT, cwd=cwd, timeout=30, allow_web=True
     )
     assert first.ok, first.stderr
     cold_single_ms = (time.perf_counter() - started) * 1000
@@ -135,6 +136,7 @@ async def _measure(
             cwd=cwd,
             resume_session_id=session_id,
             timeout=30,
+            allow_web=True,
         )
         native_warm.append((time.perf_counter() - started) * 1000)
         assert result.ok, result.stderr
@@ -149,7 +151,7 @@ async def _measure(
         await close_native_acp_runtimes()
         started = time.perf_counter()
         result = await run_native_acp_streaming(
-            cli="claude", command=command, prompt=PROMPT, cwd=cwd, timeout=30
+            cli="claude", command=command, prompt=PROMPT, cwd=cwd, timeout=30, allow_web=True
         )
         cold_times.append((time.perf_counter() - started) * 1000)
         assert result.ok, result.stderr

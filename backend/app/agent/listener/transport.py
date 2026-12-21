@@ -106,6 +106,7 @@ ACP_FAILURE_HINTS: dict[str, str] = {
     "crash": "adapter 启动失败",
     "auth": "adapter 未登录或认证失败",
     "protocol": "adapter 协议不兼容",
+    "permission_gate_unavailable": "受限轮没有闸兼容的权限模式，已 fail-closed",
 }
 
 
