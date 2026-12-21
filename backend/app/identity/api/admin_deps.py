@@ -76,10 +76,15 @@ def admin_auth_policy() -> AdminAuthPolicy:
     )
 
 
+def has_admin_csrf(request: Request) -> bool:
+    """请求是否满足后台 CSRF 闸：安全方法恒真，写方法要求 `X-Admin-Request: 1`。"""
+    return request.method not in UNSAFE_METHODS or request.headers.get(CSRF_HEADER) == "1"
+
+
 @auth_dependency
 def require_csrf(request: Request) -> None:
     """写请求必须带自定义头；登录/登出也走这里（Cookie 之外的第二道闸）。"""
-    if request.method in UNSAFE_METHODS and request.headers.get(CSRF_HEADER) != "1":
+    if not has_admin_csrf(request):
         raise Forbidden("缺少 X-Admin-Request 头")
 
 

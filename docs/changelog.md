@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：admin_session Cookie Path 放宽到 /api/v1（item 618）
+
+- **问题**：`admin_session` Cookie 的 `Path=/api/v1/admin`，浏览器不向 `/api/v1/strategy/roles|playbooks` 发送 → 管理后台（v2 与旧页同）策略页/Agent 绑定弹窗调 strategy 接口 401（缺凭证）。T2.6 / T4.2 真机验证均记录了此既有问题。
+- **修法**：`backend/app/identity/api/admin_routes.py` `COOKIE_PATH` 改为 `/api/v1`（覆盖 `/api/v1/admin/*` 与 `/api/v1/strategy/*` 的最小公共前缀）；`_set_session_cookie` / `_clear_session_cookie` 同步，并额外删除旧路径 `/api/v1/admin` 的同名 Cookie（`LEGACY_COOKIE_PATHS`），避免过渡期同名 Cookie 并存。
+- **第二道影响与收口**：Path 变宽后，同一浏览器的用户端页面也会把后台 Cookie 发到 `/api/v1/*`。后端读该 Cookie 的只有 `admin_deps.require_admin`、`admin_routes.logout` 与 `strategy.routes._admin_principal`，其他接口不读；`HttpOnly` + `SameSite=Strict` 保留。为防止用户端页面（`lib/api.ts` 不带 `X-Admin-Request`）的写请求因带了后台 Cookie 被 `require_csrf` 403，`admin_deps.has_admin_csrf` 抽出「写方法是否带 CSRF 头」判定，`strategy._admin_principal` 在写方法缺该头时返回 `None`，回退到用户 JWT / agent 凭证（与 OpenAPI 的 `AdminSession AND AdminRequestHeader` OR 其它凭证一致）；无其他凭证时按缺少凭证 401。
+- **前端**：无需改动。`frontend/src/lib/admin-api.ts` 的 `adminRequest` 所有方法都带 `X-Admin-Request: 1` 与 `credentials: "include"`，admin-v2 策略页与绑定弹窗均经它调用 `/strategy/*`。
+- **测试**：新增 `backend/tests/test_admin_cookie_path.py`：Cookie Path 匹配（覆盖 strategy 路由）、`Set-Cookie` 的 `Path=/api/v1` / `HttpOnly` / `SameSite=strict` 与旧路径清理、清 Cookie 同时过期新旧路径；真库用例覆盖带 `admin_session` Cookie 访问 `GET /api/v1/strategy/roles` 返回 200 且按管理员可见他人私有角色（`can_edit=true`），以及写方法带后台 Cookie 但缺 `X-Admin-Request` 时回退到其他凭证（无其它凭证 401 `auth.missing_credential`）。`test_auth_rate_limit.py` 加模块级 autouse fixture：用例结束清共享 `api_client` 的 CookieJar（管理员登录留下的 `admin_session` 在 Path 放宽后会带到后续用例的 `/api/v1/strategy/*` 请求上）。
+- **文档同步**：`docs/admin-console.md` §1.2 Cookie 路径说明、`docs/design/admin-console-redesign.md` §6 同项。
+- **验证（本机）**：`ruff check` / `mypy`（改动文件）通过；定向 pytest 451 passed（identity/strategy/auth/route-precheck 相关）+ `tests/test_auth_rate_limit.py tests/test_security_auth.py` 107 passed；`python scripts/check_docs.py` 0 error 0 warning；`python -m scripts.check_changelog_monotonic` 通过。全量 `pytest -m "not env_data"`（`ARENA_TEST_ALLOW_EMPTY_DB=1`）本机运行时有其它 worktree 的两个全量 pytest 并发共用开发库：首轮 8982 passed / 11 failed / 6 errors，其中 4 个 strategy 401 失败由上述 CookieJar 残留引起、修 fixture 后 107 passed；其余 7 failed / 6 errors 为并发写共享库的数据残留（如 securities 主键重复、contest 多出运行中行、交易单提前 partial），与本次改动文件无关（在 `ashare_arena_test` 上 memory_rule/owner_rules/limit_up_history 通过，仍受并发运行影响）。未重启运行中的服务、未改业务数据。
+- **剩余/风险**：`/api/v1/strategy/*` 后台写操作仍无 `require_admin` 权限点（plan §4 另片）；已登录管理员的浏览器里，用户端页面读 strategy 目录会按管理员视角展示（管理员本就有全量读权）；用户端页面写请求回退到用户 JWT / agent 凭证；过渡期旧 `Path=/api/v1/admin` Cookie 的存量登录需重新登录后 strategy 页才带 Cookie（登录/登出/改密响应会顺手清旧路径 Cookie）。
+
 ### ✅ 已落地：管理后台 v2 T5.2 清理旧 admin 代码（item 617，PR #444）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S5 最后一片。T5.1（PR #443，`1c7f0e4c`）已把 `/admin/*` 与 `/admin-v2/*` 都挂到 `AdminV2App` 且无回退；本片删掉不再挂载的 v1 文件与旧测试，并同步文档/注释/基线。不改后端、不删共用 `AgentMemoryTopicPage.tsx` 与 `components/ui`。

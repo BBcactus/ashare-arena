@@ -57,7 +57,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - **失败锁定（VULN-05）**：账号维度（按用户名，5 次失败 / 15 分钟窗口 → 锁 15 分钟，`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`）与来源 IP 维度（20 次 / 15 分钟 → 锁 15 分钟，`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）都落在 `auth_throttle` 表（行锁，跨进程/多实例安全）；不存在的用户名同样跑一次 scrypt 恒成本校验（线程池执行，不阻塞事件循环）、同样按账号与 IP 计数锁定。失败统一 401「用户名或密码错误」且**不回显 `admin_user_id` / 剩余次数**；锁定/超限返回 **429 `auth.rate_limited` + `Retry-After`**（口令正确也拒），到期自动恢复。`admin_user.failed_attempts/locked_until` 保留并镜像（后台账号列表的「锁定至」仍可见，旧版遗留的 `locked_until` 照旧生效），锁定写审计。
 - **CSRF**：`SameSite=Strict` + 写请求要求自定义头 `X-Admin-Request: 1`。
 - **密码**：scrypt（Python stdlib，零外部依赖；参数 N=2^14/r=8/p=1），最短 12 位；初始密码首次登录强制修改。
-- **Cookie 路径**：`Path=/api/v1/admin`，不随业务接口发送；`Secure` 由 `ADMIN_COOKIE_SECURE` 控制：留空时非 dev 由 `PUBLIC_BASE_URL=https://` 推导、dev 保持关闭（本地 http 可登录）；非 dev 显式 `false` 启动期拒绝（见 `deployment.md` §九）。
+- **Cookie 路径**：`Path=/api/v1`（item 618 起；旧值 `/api/v1/admin` 导致管理后台策略页调 `/api/v1/strategy/*` 时不带 Cookie → 401）。浏览器会随所有 `/api/v1/*` 请求携带该 Cookie，但后端只在这三处读取：`require_admin`（`/api/v1/admin/*`）、后台登出、`strategy.current_actor` 的管理员分支；其他业务接口不读它。`SameSite=Strict` + `HttpOnly`，写请求仍需 `X-Admin-Request: 1`；同一浏览器的用户端页面写请求不带该头时，`current_actor` 不认后台会话而回退到用户 JWT / agent 凭证。旧路径 Cookie 在登录/登出/改密时一并过期。`Secure` 由 `ADMIN_COOKIE_SECURE` 控制：留空时非 dev 由 `PUBLIC_BASE_URL=https://` 推导、dev 保持关闭（本地 http 可登录）；非 dev 显式 `false` 启动期拒绝（见 `deployment.md` §九）。
 - **引导账号**：`ADMIN_BOOTSTRAP_USERNAME` / `ADMIN_BOOTSTRAP_PASSWORD` 仅在 `admin_user` 为空时生效；也可用 `python -m scripts.create_admin` 手工建号。
 
 ### 1.3 权限点清单

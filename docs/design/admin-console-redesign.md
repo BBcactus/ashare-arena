@@ -264,7 +264,7 @@ code_anchor: [frontend/src/admin-v2, frontend/src/lib/admin-api.ts]
 
 ## 6. 安全与权限（服务端为唯一强制边界）
 
-1. **同一登录态**：Cookie `admin_session`（`Path=/api/v1/admin`，httpOnly）由现有 `/api/v1/admin/auth/*` 签发，`/admin` 与 `/admin-v2` 共用；`RequireAdminV2` 复用 `adminMeQueryOptions`，不新造认证。
+1. **同一登录态**：Cookie `admin_session`（`Path=/api/v1`，httpOnly；item 618 从 `/api/v1/admin` 放宽以覆盖 `/api/v1/strategy/*`）由现有 `/api/v1/admin/auth/*` 签发，`/admin` 与 `/admin-v2` 共用；`RequireAdminV2` 复用 `adminMeQueryOptions`，不新造认证。
 2. **路由守卫**：
    - `401` → `Navigate /admin-v2/login?next=<encodeURIComponent(pathname + search)>`（**保留 query**）；
    - `403`（`/admin/me` 被拒）→ 403 页；已登录但当前路由 `permission` 不在 `principal.permissions` → 403 页（带所需权限点），**不跳登录**；
