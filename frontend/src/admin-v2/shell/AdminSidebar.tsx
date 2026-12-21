@@ -12,7 +12,8 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { AdminPermissionPrincipal } from "../api/permissions";
-import { ADMIN_V2_BASE, v2Path } from "../paths";
+import { v2Path } from "../paths";
+import { useAdminBase } from "./admin-base";
 import {
   ADMIN_ROUTES,
   adminNavGroupsFor,
@@ -75,6 +76,7 @@ export function AdminSidebar({
   onNavigate,
   className,
 }: AdminSidebarProps) {
+  const adminBase = useAdminBase();
   const navGroups = adminNavGroupsFor(principal, routes);
   const headerAction = onClose ? (
     <Button
@@ -104,7 +106,7 @@ export function AdminSidebar({
     <Tooltip>
       <TooltipTrigger asChild>
         <Link
-          to={ADMIN_V2_BASE}
+          to={adminBase}
           onClick={onNavigate}
           aria-label="缅A竞技台管理后台"
           className="flex size-9 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -116,7 +118,7 @@ export function AdminSidebar({
     </Tooltip>
   ) : (
     <Link
-      to={ADMIN_V2_BASE}
+      to={adminBase}
       onClick={onNavigate}
       className="flex min-w-0 items-center gap-2 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >

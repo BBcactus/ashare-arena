@@ -1,32 +1,8 @@
 import { Suspense, lazy } from "react";
 import { Navigate, Route, Routes } from "react-router";
-import { AdminLayout } from "@/components/admin/admin-layout";
-import { RequireAdmin } from "@/components/admin/require-admin";
 import { RequireUser } from "@/components/auth/require-user";
 import { AppLayout } from "@/components/layout/app-layout";
-import { AdminAccountsPage } from "@/pages/admin/AdminAccountsPage";
-import { AdminCapitalPage } from "@/pages/admin/AdminCapitalPage";
-import { AdminAgentDetailPage, AdminAgentsPage } from "@/pages/admin/AdminAgentsPage";
-import { AdminContextSessionPage } from "@/pages/admin/AdminContextSessionPage";
-import { AdminAuditPage } from "@/pages/admin/AdminAuditPage";
-import { AdminConfigPage } from "@/pages/admin/AdminConfigPage";
-import { AdminDataHealthPage } from "@/pages/admin/AdminDataHealthPage";
-import { AdminDatasourcesPage } from "@/pages/admin/AdminDatasourcesPage";
-import { AdminEventsPage } from "@/pages/admin/AdminEventsPage";
-import { AdminContestsPage } from "@/pages/admin/AdminContestsPage";
-import { AdminAdminsPage } from "@/pages/admin/AdminAdminsPage";
-import { AdminUsersPage } from "@/pages/admin/AdminUsersPage";
-import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
-import { AdminForbiddenPage } from "@/pages/admin/AdminForbiddenPage";
-import { AdminLeaderboardPage } from "@/pages/admin/AdminLeaderboardPage";
-import { AdminLoginPage } from "@/pages/admin/AdminLoginPage";
-import { AdminChannelsPage } from "@/pages/admin/AdminChannelsPage";
-import { AdminNotificationsPage } from "@/pages/admin/AdminNotificationsPage";
-import { AdminRiskPage } from "@/pages/admin/AdminRiskPage";
-import { AdminStrategyPage } from "@/pages/admin/AdminStrategyPage";
-import { AdminAgentTasksPage } from "@/pages/admin/AdminAgentTasksPage";
-import { AdminTasksPage } from "@/pages/admin/AdminTasksPage";
-import { AuctionPage } from "@/pages/AuctionPage"
+import { AuctionPage } from "@/pages/AuctionPage";
 import { ContestDetailPage } from "@/pages/ContestDetailPage";
 import { ArenaPage } from "@/pages/ArenaPage";
 import { CandidatesPage } from "@/pages/CandidatesPage";
@@ -64,61 +40,29 @@ const AdminV2App = lazy(() =>
   import("@/admin-v2/App").then((module) => ({ default: module.AdminV2App })),
 );
 
+/** T5.1：旧 `/admin/*` 与新 `/admin-v2/*` 同一套 v2 路由表（AdminV2App 按 pathname 选 base）。 */
+function AdminV2Mount() {
+  return (
+    <Suspense
+      fallback={
+        <div
+          role="status"
+          className="admin-v2-root flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground"
+        >
+          正在加载管理后台…
+        </div>
+      }
+    >
+      <AdminV2App />
+    </Suspense>
+  );
+}
+
 export default function App() {
   return (
     <Routes>
-      <Route
-        path="/admin-v2/*"
-        element={
-          <Suspense
-            fallback={
-              <div
-                role="status"
-                className="admin-v2-root flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground"
-              >
-                正在加载管理后台…
-              </div>
-            }
-          >
-            <AdminV2App />
-          </Suspense>
-        }
-      />
-      <Route path="/admin/login" element={<AdminLoginPage />} />
-      <Route path="/admin" element={<RequireAdmin />}>
-        <Route element={<AdminLayout />}>
-          <Route index element={<AdminDashboardPage />} />
-          <Route path="accounts" element={<AdminAccountsPage />} />
-          <Route path="capital" element={<AdminCapitalPage />} />
-          <Route path="contests" element={<AdminContestsPage />} />
-          <Route path="leaderboard" element={<AdminLeaderboardPage />} />
-          <Route path="users" element={<AdminUsersPage />} />
-          <Route path="agents" element={<AdminAgentsPage />} />
-          <Route path="agents/:agentId" element={<AdminAgentDetailPage />} />
-          <Route
-            path="agents/:agentId/memory/topic/:slug"
-            element={<AgentMemoryTopicPage />}
-          />
-          <Route
-            path="agents/:agentId/context/:sessionKey"
-            element={<AdminContextSessionPage />}
-          />
-          <Route path="config" element={<AdminConfigPage />} />
-          <Route path="risk" element={<AdminRiskPage />} />
-          <Route path="datasources" element={<AdminDatasourcesPage />} />
-          <Route path="data-health" element={<AdminDataHealthPage />} />
-          <Route path="strategy" element={<AdminStrategyPage />} />
-          <Route path="events" element={<AdminEventsPage />} />
-          <Route path="channels" element={<AdminChannelsPage />} />
-          <Route path="notifications" element={<AdminNotificationsPage />} />
-          <Route path="tasks" element={<AdminTasksPage />} />
-          <Route path="agent-tasks" element={<AdminAgentTasksPage />} />
-          <Route path="audit" element={<AdminAuditPage />} />
-          <Route path="admins" element={<AdminAdminsPage />} />
-          <Route path="403" element={<AdminForbiddenPage />} />
-          <Route path="*" element={<Navigate to="/admin" replace />} />
-        </Route>
-      </Route>
+      <Route path="/admin-v2/*" element={<AdminV2Mount />} />
+      <Route path="/admin/*" element={<AdminV2Mount />} />
       <Route path="/login" element={<LoginPage />} />
       <Route element={<AppLayout />}>
         <Route path="/" element={<Navigate to="/chat" replace />} />

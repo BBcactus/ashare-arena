@@ -19,9 +19,9 @@ import { ErrorState } from "../../ui/states";
  *   「返回 Agent 详情」（`/admin-v2/agents/:agentId?tab=memory`），主题内容原样渲染。
  * - 非法 agent：不进共用页（免得拿无效 id 发请求），给 v2 标题 + 返回 Agent 管理 + 错误态。
  *
- * 已知差异：共用页内部按 `pathname.startsWith("/admin")` 判管理端，`/admin-v2` 也命中，
- * 走 admin client 正常取数；但它内部的返回/主题间链接仍拼旧 `/admin/agents/:id?...`。
- * 本 PR 按约束不改共用文件，等切换 PR T5.1 收口。
+ * T5.1 收口：共用页按当前 pathname 前缀（`/admin/...` 或 `/admin-v2/...`）选取数通道，
+ * 内部返回/主题间链接也跟随前缀生成，因此从旧 `/admin/agents/:id/memory/topic/:slug`
+ * 进来后仍落在 v2 路由表内；本包装的「返回 Agent 详情」用 `v2Path` 跟随当前 base。
  */
 export default function MemoryTopicWrapper() {
   const params = useParams<{ agentId?: string }>();

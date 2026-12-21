@@ -3,7 +3,7 @@
  * - AdminShell 在 1440 / 1280 / 1024 / 800 / 375 视口下的布局类名与挂载结构（假 matchMedia）；
  * - 侧栏展开/折叠（含 localStorage 刷新保留）、折叠态可访问名与 Tooltip 入口；
  * - 顶栏控件、面包屑尾项与 useBreadcrumbTail、ErrorBoundary + RouteErrorPage；
- * - App.tsx 仅新增 `/admin-v2/*` 懒加载挂载、旧 `/admin` 路由原样保留。
+ * - App.tsx 把 `/admin/*`（T5.1 切换）与 `/admin-v2/*` 都懒加载挂到同一个 AdminV2App。
  *
  * 共享 DropdownMenu 内容走 portal 无法在 SSR 看到；这里用 resolve hook 把它换成
  * 直出子节点的桩（仅测试进程内），这样用户菜单的显示名/@username/角色/操作也能被断言。
@@ -593,14 +593,24 @@ test("AdminRouteErrorBoundary：正常子节点直出；出错渲染兜底；res
   assert.equal(routeErrorResetKeysChanged(undefined, ["/a"]), true);
 });
 
-test("App.tsx：只新增 /admin-v2/* 懒加载挂载，旧 /admin 路由保持原样", () => {
+test("App.tsx：T5.1 把 /admin/* 与 /admin-v2/* 都挂到 AdminV2App", () => {
   const source = readFileSync(resolve(import.meta.dirname, "../../App.tsx"), "utf8");
   assert.match(source, /import\("@\/admin-v2\/App"\)/);
   assert.match(source, /module\.AdminV2App/);
-  assert.match(source, /path="\/admin-v2\/\*"/);
-  assert.match(source, /<Route path="\/admin\/login" element=\{<AdminLoginPage \/>\} \/>/);
-  assert.match(source, /<Route path="\/admin" element=\{<RequireAdmin \/>\}>/);
-  assert.match(source, /<Route element=\{<AdminLayout \/>\}>/);
-  assert.match(source, /<Route path="\*" element=\{<Navigate to="\/admin" replace \/>\} \/>/);
-  assert.match(source, /<Route\s+path="\/admin-v2\/\*"[\s\S]*<Route path="\/admin\/login"/);
+  assert.match(source, /function AdminV2Mount\(\)/);
+  assert.match(source, /path="\/admin-v2\/\*" element=\{<AdminV2Mount \/>\} \/>/);
+  assert.match(source, /path="\/admin\/\*" element=\{<AdminV2Mount \/>\} \/>/);
+  assert.match(source, /<Suspense[\s\S]*<AdminV2App \/>[\s\S]*<\/Suspense>/);
+  assert.match(source, /<AdminV2App \/>[\s\S]*<AdminV2Mount \/>/);
+  // 旧 /admin 页面与旧壳不再从 App.tsx 挂载（文件保留，T5.2 再删）。
+  assert.doesNotMatch(source, /@\/pages\/admin\//);
+  assert.doesNotMatch(source, /@\/components\/admin\/admin-layout/);
+  assert.doesNotMatch(source, /@\/components\/admin\/require-admin/);
+  assert.doesNotMatch(source, /<Route path="\/admin\/login"/);
+  assert.doesNotMatch(source, /<AdminLayout\b/);
+  assert.doesNotMatch(source, /<RequireAdmin\b/);
+  assert.ok(
+    source.indexOf('path="/admin/*"') < source.indexOf('<Route path="/login"'),
+    "/admin/* 必须挂在用户端 /login 路由前",
+  );
 });

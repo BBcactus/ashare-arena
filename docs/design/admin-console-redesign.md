@@ -353,7 +353,7 @@ export interface AdminRouteMeta {
   6. URL 状态：`useUrlListState` 序列化/反序列化/变更重置 `page=1`；非法/旧参数不污染请求 key。
   7. 失效映射：每个 mutation 的 invalidates 非空且覆盖声明的 resource 前缀。
   8. 页面级 parity 冒烟：每迁完一页加一个该页关键文案/按钮/筛选/空错态的渲染断言（对应 `admin-mutation-feedback.test.ts` 的语义词迁到 v2 测试，原文案不改）。
-  9. 隔离门禁：脚本（测试或 `scripts` 下 node 脚本）扫描 import 图，断言 v2 未 import 禁入目录；`App.tsx` 在切换前只挂 `/admin-v2`。
+  9. 隔离门禁：脚本（测试或 `scripts` 下 node 脚本）扫描 import 图，断言 v2 未 import 禁入目录；`App.tsx` 在切换前只挂 `/admin-v2`（T5.1 起双挂 `/admin-v2/*` 与 `/admin/*`，共用记忆页仅允许前缀常量命中）。
 - **门禁**：`npm run typecheck`、`npm test`、`npm run build`、`npm run lint`（含 `lint-ui-standards`/`lint-time-usage`/`lint:card-spacing`）；文档改动 `python scripts/check_docs.py`；后端不改则不需迁移/对账门禁。
 - **浏览器验收**（每个页面 PR 必做，截图随 PR 描述或 `docs/verification/` 附件）：
   - 环境：主 checkout 的 8700 后端 + `npm run dev`（worktree 无 `node_modules`，用主 checkout 的 `frontend/node_modules` 或主 checkout 启动）；用真实管理员（至少 super_admin + 一个低权限角色如 viewer/analyst）经 `/admin-v2/login` 登录（httpOnly Cookie，**凭据不写进仓库/命令日志**）。

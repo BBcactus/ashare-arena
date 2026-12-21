@@ -2,7 +2,8 @@ import { Link } from "react-router";
 import { RotateCcw, WifiOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { adminErrorMessage } from "@/lib/admin-errors";
-import { adminErrorStatus, ADMIN_LOGIN_PATH } from "../../shell/guard-model";
+import { adminErrorStatus } from "../../shell/guard-model";
+import { useAdminBase } from "../../shell/admin-base";
 import { StatePage } from "../../ui/state-page";
 
 /**
@@ -18,6 +19,7 @@ export interface ConnectionErrorProps {
 }
 
 export function ConnectionError({ error, status, onRetry }: ConnectionErrorProps) {
+  const adminBase = useAdminBase();
   const resolvedStatus = status ?? (error !== undefined ? adminErrorStatus(error) : 0);
   const message =
     error !== undefined
@@ -44,7 +46,7 @@ export function ConnectionError({ error, status, onRetry }: ConnectionErrorProps
             重试
           </Button>
           <Button asChild variant="outline">
-            <Link to={ADMIN_LOGIN_PATH}>重新登录</Link>
+            <Link to={`${adminBase}/login`}>重新登录</Link>
           </Button>
         </>
       }
