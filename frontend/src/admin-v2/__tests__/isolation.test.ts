@@ -4,8 +4,8 @@
  * 四个方向：
  * 1. `admin-v2/**` 不得 import 旧 admin / market / layout（`@/pages/admin`、
  *    `@/components/admin`、`@/components/market`、`@/components/layout`）。
- * 2. 反向：旧 admin 上下文（`pages/admin/**`、`components/admin/**`）不得出现
- *    `admin-v2`（文本 + 解析后路径双查）。共用 `pages/AgentMemoryTopicPage.tsx`
+ * 2. 反向：旧 admin 目录（`pages/admin/**`、`components/admin/**`）在 T5.2 已删除，
+ *    本测试断言它们不再出现源文件（防止旧文件回流）；共用 `pages/AgentMemoryTopicPage.tsx`
  *    在 T5.1 切换后允许出现单个 `ADMIN_V2_PREFIX = "/admin-v2"` 常量（按路径前缀
  *    给 `/admin-v2/...` 生成内链），但仍不得 import `src/admin-v2`。
  * 3. §0.3 允许清单：`src/` 下除 `src/admin-v2/**` 外，只有 `src/App.tsx` 与
@@ -46,9 +46,8 @@ const OLD_ADMIN_TARGETS = ["pages/admin", "components/admin"] as const;
 
 /**
  * T5.1 起共用记忆页按 pathname 前缀区分 `/admin-v2/...` 与 `/admin/...` 内链。
- * 其余旧 admin 目录仍禁止出现 admin-v2 字样；本文件仍禁止 import `src/admin-v2`。
+ * T5.2 起旧 admin 目录已删除；本文件仍禁止 import `src/admin-v2`。
  */
-const SHARED_MEMORY_PAGE = "src/pages/AgentMemoryTopicPage.tsx";
 
 /** §0.3 允许引用 `src/admin-v2` 的共享文件（`docs/**` 不参与 src import 扫描）。 */
 const ADMIN_V2_IMPORT_ALLOWLIST = new Set(["src/App.tsx", "src/lib/admin-api.ts"]);
@@ -120,47 +119,43 @@ test("admin-v2/** 不 import 旧 admin / market / layout", () => {
   );
 });
 
-test("旧 admin 上下文不得出现 admin-v2；共用记忆页只许前缀常量且不得 import admin-v2", () => {
+test("旧 admin 目录已清理（T5.2 无残留）；共用记忆页只许前缀常量且不得 import admin-v2", () => {
   const files = OLD_ADMIN_TARGETS.flatMap((target) =>
     listFiles(join(SRC_ROOT, target), isSourceFile),
   );
-  assert.ok(files.length > 0, "未找到旧 admin 源文件，检查扫描根路径");
+  assert.deepEqual(
+    files.map(toFrontendPath),
+    [],
+    "T5.2 应已删除旧 admin 目录（pages/admin、components/admin）下的源文件",
+  );
   const memoryPage = join(SRC_ROOT, "pages/AgentMemoryTopicPage.tsx");
   assert.ok(existsSync(memoryPage), "AgentMemoryTopicPage.tsx 缺失");
 
   const violations: string[] = [];
-  for (const abs of [...files, memoryPage]) {
-    const file = toFrontendPath(abs);
-    const source = readFileSync(abs, "utf8");
-    if (file !== SHARED_MEMORY_PAGE) {
-      for (const mention of findAdminV2Mentions(source)) {
-        violations.push(`${file}:${mention.line} 出现 admin-v2：${mention.text}`);
-      }
-    } else {
-      const mentions = findAdminV2Mentions(source);
-      assert.ok(
-        mentions.some((mention) => mention.text.includes('ADMIN_V2_PREFIX = "/admin-v2"')),
-        "共用记忆页应显式声明 ADMIN_V2_PREFIX = \"/admin-v2\"",
-      );
-      for (const mention of mentions) {
-        if (!mention.text.includes('ADMIN_V2_PREFIX = "/admin-v2"')) {
-          violations.push(`${file}:${mention.line} 共用页只许保留 ADMIN_V2_PREFIX 常量：${mention.text}`);
-        }
+  {
+    const file = toFrontendPath(memoryPage);
+    const source = readFileSync(memoryPage, "utf8");
+    const mentions = findAdminV2Mentions(source);
+    assert.ok(
+      mentions.some((mention) => mention.text.includes('ADMIN_V2_PREFIX = "/admin-v2"')),
+      "共用记忆页应显式声明 ADMIN_V2_PREFIX = \"/admin-v2\"",
+    );
+    for (const mention of mentions) {
+      if (!mention.text.includes('ADMIN_V2_PREFIX = "/admin-v2"')) {
+        violations.push(`${file}:${mention.line} 共用页只许保留 ADMIN_V2_PREFIX 常量：${mention.text}`);
       }
     }
     for (const ref of collectImportSpecifiers(source, file)) {
       const resolved = resolveImportToFrontendPath(ref.specifier, file);
       if (resolved && isUnder(resolved, "src/admin-v2")) {
-        violations.push(
-          formatRef({ ...ref, file, resolved }),
-        );
+        violations.push(formatRef({ ...ref, file, resolved }));
       }
     }
   }
   assert.deepEqual(
     violations,
     [],
-    `旧 admin 上下文不得引用 admin-v2（${memoryPage} 仅允许前缀常量，不得 import）：\n${violations.join("\n")}`,
+    `共用记忆页只许保留前缀常量、不得引用 admin-v2（${memoryPage}）：\n${violations.join("\n")}`,
   );
 });
 

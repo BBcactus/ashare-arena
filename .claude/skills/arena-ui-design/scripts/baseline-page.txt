@@ -19,4 +19,3 @@ frontend/src/components/market/limit-up-board.tsx::raw-html::button
 frontend/src/components/market/sector-rank-list.tsx::raw-html::button
 frontend/src/pages/ArenaPage.tsx::raw-html::button
 frontend/src/pages/DragonTigerPage.tsx::raw-html::button
-frontend/src/pages/admin/AdminContestsPage.tsx::raw-html::button

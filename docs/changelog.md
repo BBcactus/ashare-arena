@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台 v2 T5.2 清理旧 admin 代码（item 617，PR #444）（2026-12-21）
+
+- **背景**：管理后台全量重构（item 585）S5 最后一片。T5.1（PR #443，`1c7f0e4c`）已把 `/admin/*` 与 `/admin-v2/*` 都挂到 `AdminV2App` 且无回退；本片删掉不再挂载的 v1 文件与旧测试，并同步文档/注释/基线。不改后端、不删共用 `AgentMemoryTopicPage.tsx` 与 `components/ui`。
+- **删除清单**：
+  - `frontend/src/pages/admin/*`（36 文件：36 个旧页面/子组件，含 `source-routing-card.tsx`）
+  - `frontend/src/components/admin/*`（13 文件：旧布局/导航/守卫/表格展示/选项单选/弹窗/轮询等，含 `admin-nav.ts`）
+  - 仅旧页使用的 8 个旧测试：`admin-agent-run-usage-render.test.ts`、`admin-config-live.test.ts`、`admin-dashboard-states.test.ts`、`admin-events-states.test.ts`、`admin-mutation-feedback.test.ts`、`admin-notifications-states.test.ts`、`agent-autonomy-render.test.ts`、`agent-tools-admin-render.test.ts`（语义已迁 v2 测试：config/datasources/overview/events/notifications/agents-config-tabs/agents-asset-tabs/admins 等）
+- **保留清单与理由**：
+  - `frontend/src/pages/AgentMemoryTopicPage.tsx`（用户端与管理端共用）；`components/ui/**`、`components/agents/*` 与用户端其余共用组件不动
+  - `lib/admin-api.ts`、`lib/admin-errors.ts`、`lib/admin-permissions.ts`、`lib/admin-catalog.ts`、`lib/admin-contest-api.ts`、`lib/admin-contest-actions.ts`、`lib/admin-contest-prompts.ts`、`lib/admin-contest-transition.ts`、`lib/labels.ts`、`lib/datasource-toggle.ts` 及其测试——仍被 `admin-v2/**` 或共用页 import
+- **代码清理**：v2 源码/测试中提及旧目录的注释改为不含旧路径的历史说明（17 个文件）；`admin-v2/__tests__/isolation.test.ts` 反向扫描按 T5.2 现状调整：断言 `pages/admin`、`components/admin` 下无源文件（防旧文件回流），保留共用记忆页只允许 `ADMIN_V2_PREFIX = "/admin-v2"` 常量且不得 import `admin-v2` 的断言；扫描器自检 fixture 仅作为字符串样例保留
+- **文档同步**：`docs/admin-console.md`（§二现行为 v2、§2.2 v1 历史注记去掉旧实现路径、§3/§6 指向 v2 页面/约定、同页旧路径换为 `admin-v2` 页面）；`docs/api-reference.md` 三处页面路径改 `admin-v2`；`docs/standards/ui-components.md` OptionPicker 规则改 `Popover + Command`；`docs/plan/admin-console-redesign-plan.md` §2 进度（T5.1 #443 已合并、T5.2 已合并）+ §3 T5.2 清理说明 + §4 陈旧项；三个 lint baseline（`baseline-ui-standards.txt` / `baseline-copy.txt` / `baseline-page.txt`）仅删已删旧文件对应行
+- **验证（本机原始结果）**：`cd frontend && npm test` → tests 1314 / pass 1314 / fail 0（duration 13736.7707ms；较基线 1349 少 35 条为删掉的 8 个旧测试文件）；`npm run typecheck`（`tsc -b`）exit 0；`npm run lint` → 时间出口 0 违规、UI 标准 78 图标按钮 / 25 Plus / 3 命中（存量 3，新增 0）；`npm run build` → `✓ built in 11.65s`，dist 总量 3430.10 kB → 3427.33 kB（-2.77 kB；CSS 78.66 → 75.89 kB，JS 2748.86 kB 不变）；`python scripts/check_docs.py` 0 error 0 warning；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 空；全仓 `grep -rn "pages/admin\|components/admin"` 仅剩历史 `docs/**`、`frontend/reports/**` 与 `isolation.test.ts` 门禁常量/fixture（另有 `pages/admins` 子串误命中）
+- **剩余/风险**：item 618（`admin_session` cookie Path 401）与 plan §4「策略管理写操作后端无权限点」不在本任务；`frontend/reports/**` 为历史验收报告快照（含 `frontend-s3/visual-admin.tsx` 旧 import）未改；无后端变更、未重启服务；未做 `@codex review`
+
 ### ✅ 已落地：管理后台 v2 T5.1 最终切换 PR（/admin/* → AdminV2App，可整体 revert）（item 616，PR #443）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S5 第一片，依赖已合入的 T4.2（PR #442，`f3d3747c`）。`frontend/src/App.tsx` 把旧 `/admin/*`（含 `/admin/login`、`/admin/403`）指向同一个 `AdminV2App` 路由表，旧 `/admin` 页面/路由不再挂载但文件保留（T5.2 才清理）；旧 URL 书签/深链在 `/admin` 前缀下原地落到 v2 对应页并保留地址。明确不做：不在同一 PR 删旧代码、不改后端、不重启服务、不新增依赖、不修 item 618 cookie Path 与策略管理写权限缺口；未做 `@codex review`。**revert 本 PR 即回退旧后台**（唯一挂载切换点在 `App.tsx`）。

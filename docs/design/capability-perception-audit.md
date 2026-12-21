@@ -4,7 +4,7 @@ aliases: [能力审计, capability-perception-audit, 感知点缺口清单, 能�
 status: draft
 updated: 2026-12-11
 tags: [doc/design, doc/standards, domain/agent, domain/trading, domain/marketdata, domain/competition, domain/shared]
-code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/app/identity/application/skill_package.py, backend/app/agent/listener/prompt.py, frontend/src/App.tsx, frontend/src/components/admin/admin-nav.ts, frontend/src/lib/agent-tabs.ts]
+code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/app/identity/application/skill_package.py, backend/app/agent/listener/prompt.py, frontend/src/App.tsx, frontend/src/admin-v2/routes.tsx, frontend/src/lib/agent-tabs.ts]
 ---
 
 # 全量能力体现审计（前端用户端 / admin / agent 侧）

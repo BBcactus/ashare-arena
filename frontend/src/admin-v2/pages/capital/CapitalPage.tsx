@@ -1,7 +1,7 @@
 /**
  * 管理后台 v2 · 本金池（T2.2，parity #3）。
  *
- * 旧页 `pages/admin/AdminCapitalPage.tsx`（241 行）的 v2 重写，口径对齐：
+ * 旧版本金池页（241 行）的 v2 重写，口径对齐：
  * - 列表：用户（显示名 + principal id）/ 总本金 / 池中可用 / 已分配到账户 / 活跃账户；
  * - 筛选：关键字进 URL `?q=`（`useUrlListState`），同时匹配 display_name 与 principal_id；
  * - 发放：`FormDialog` 两字段（金额 > 0、备注必填、默认「管理员发放」），空金额失焦/提交

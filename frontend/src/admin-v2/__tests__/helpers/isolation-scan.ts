@@ -84,7 +84,7 @@ export function collectImportSpecifiers(source: string, fileName: string): Impor
  * - `@/x` → `src/x`
  * - `./x` / `../x` → 相对引用方所在目录
  *
- * 不补扩展名 / index：门禁只关心它落进哪个目录（`src/admin-v2`、`src/pages/admin` …），
+ * 不补扩展名 / index：门禁只关心它落进哪个目录（`src/admin-v2`、`src/components/ui` …），
  * 目录前缀比对不依赖具体文件是否存在。Windows 路径由调用方先转成 posix。
  */
 export function resolveImportToFrontendPath(

@@ -1,7 +1,7 @@
 /**
  * 报名/下发时间列（T2.3）：北京时间日期 + 时分两行，空值显示 `—`（不当 0）。
- * 旧页用 `@/components/admin/table-presentation` 的 `TableTime`；admin-v2 按隔离门禁
- * 不得 import `@/components/admin`，这里用 `lib/time` 复刻同一显示口径。
+ * 旧版时间列组件用 `table-presentation` 的 `TableTime`；admin-v2 按隔离门禁
+ * 不得 import 旧 admin 目录，这里用 `lib/time` 复刻同一显示口径。
  */
 import { contestTimeParts } from "./contest-model";
 

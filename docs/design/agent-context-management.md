@@ -4,7 +4,7 @@ aliases: [agent-context-management, 上下文管理, prompt 会话视图, sessio
 status: draft
 updated: 2026-11-26
 tags: [domain/agent, doc/design, doc/research]
-code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/agent/listener/acp/transport.py, backend/app/agent/api/admin_prompt_routes.py, backend/app/agent/application/prompt_audit.py, backend/app/agent/infrastructure/models.py, frontend/src/pages/admin/AdminPromptTab.tsx, frontend/src/pages/admin/AdminAgentsPage.tsx]
+code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/agent/listener/acp/transport.py, backend/app/agent/api/admin_prompt_routes.py, backend/app/agent/application/prompt_audit.py, backend/app/agent/infrastructure/models.py, frontend/src/admin-v2/pages/agents/tabs/Context.tsx, frontend/src/admin-v2/pages/agents/AgentDetailPage.tsx]
 ---
 
 # Agent 上下文管理（item 243 调研）

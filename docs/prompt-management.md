@@ -4,7 +4,7 @@ aliases: [prompt-management, prompt 审计, prompt 快照, 唤醒 prompt 查看]
 status: draft
 updated: 2026-11-29
 tags: [domain/agent, doc/design]
-code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/admin_context_routes.py, backend/app/agent/application/context_audit.py, frontend/src/pages/admin/AdminAgentsPage.tsx, frontend/src/pages/admin/AdminContextTab.tsx, frontend/src/pages/admin/AdminContextSessionPage.tsx, frontend/src/lib/context-audit.ts]
+code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/admin_context_routes.py, backend/app/agent/application/context_audit.py, frontend/src/admin-v2/pages/agents/AgentDetailPage.tsx, frontend/src/admin-v2/pages/agents/tabs/Context.tsx, frontend/src/admin-v2/pages/agents/ContextSessionPage.tsx, frontend/src/lib/context-audit.ts]
 ---
 
 # Prompt 管理

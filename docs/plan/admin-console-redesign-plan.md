@@ -140,8 +140,8 @@ code_anchor: frontend/src/App.tsx
 | T3.2 渠道连接 | 已合并 | #439 | 2026-12-21 |
 | T4.1 Parity 矩阵逐行核对 + 缺口修复 | 已合并 | #441 | 2026-12-21 |
 | T4.2 权限 / 可访问性 / 响应式 sweep + 文档定稿 | 已合并 | #442 | 2026-12-21 |
-| T5.1 最终切换 PR（/admin/* → AdminV2App，可整体 revert） | 进行中（PR #443 待评审） | #443 | — |
-| T5.2 清理 PR（T5.1 合并稳定后单独提） | 未开始 | — | — |
+| T5.1 最终切换 PR（/admin/* → AdminV2App，可整体 revert） | 已合并 | #443 | 2026-12-21 |
+| T5.2 清理 PR（T5.1 合并稳定后单独提） | 已合并 | #444 | 2026-12-21 |
 
 ## 3. Parity 矩阵（旧 → 新）
 
@@ -149,6 +149,7 @@ code_anchor: frontend/src/App.tsx
 > T4.1 已逐行核对 24 行：状态均 `已核对`（S4）；逐行证据列给的是 v2 渲染/模型测试（`frontend/src/admin-v2/__tests__/`，同一测试文件内多项以 `:行号` 连写）；旧 `src/lib/admin-*.test.ts` 断言的等价对应见 PR 描述「旧测试语义对应表」。权限列已由 T0.1 从后端 `require_admin("…")` 抄录校正（快照见 `frontend/src/admin-v2/api/permissions.ts`，测试内置 33 条 `文件:行号`；路由级权限以 `frontend/src/admin-v2/routes.tsx` 为准，页内按钮级权限随各页 PR 补齐）。
 > T4.2 sweep 用 `super_admin` + 只读 `viewer` + 读多域 `analyst` 四视口走查，复核路由级 403 与页内写入口收敛：矩阵 24 行**保持 `已核对`**（未改业务口径）；新增页内写入口权限收敛修复（Agent 详情 6 个写操作 tab 按后端 `require_admin` 隐藏/禁用 + 标明缺的权限、事件页回放/DLQ 写入口按 `event:stream:replay`/`event:dlq:write` 收敛），并记录 1 项未修后端缺口（策略管理写操作无权限点，见 §4）。记录见 [admin-console-t4.2-sweep](admin-console-t4.2-sweep.md)。
 > T5.1 切换：`frontend/src/App.tsx` 把 `/admin/*` 与 `/admin-v2/*` 都挂到同一个 `AdminV2App`（旧 `/admin` 页面/路由不再挂载，文件保留到 T5.2）；`admin-v2` 的 `v2Path` / `useAdminBase` / 守卫 401、403 / 登录 `next` 回跳跟随当前前缀，共用 `AgentMemoryTopicPage` 按 `/admin-v2`、`/admin`、`/me` 三前缀各自生成同前缀内链；旧 URL 书签/深链逐个映射到对应 v2 路由（见 `admin-v2/__tests__/legacy-url-switch.test.ts` 与 PR 描述）。矩阵 24 行**保持 `已核对`**（未改业务口径）。
+> T5.2 清理：已删除旧 `pages/admin`（36 文件）、`components/admin`（13 文件，含 `admin-nav.ts`）、仅旧页使用的 8 个旧渲染/状态测试文件；共用 `AgentMemoryTopicPage`、`components/ui`、`lib/admin-api.ts` / `admin-catalog.ts` / `admin-contest-*.ts` / `admin-errors.ts` / `admin-permissions.ts` / `labels.ts` / `datasource-toggle.ts` 及对应测试保留（仍被 v2 或用户端使用）。`isolation.test.ts` 反向扫描改为断言旧目录不存在 + 共用记忆页只留 `ADMIN_V2_PREFIX` 常量且不 import `admin-v2`；v2 源码/测试注释与 `docs/admin-console.md`、`api-reference.md`、`standards/ui-components.md` 去掉旧路径引用，三个 lint baseline 清掉已删文件的存量行。不改后端；产物大小不增大（见 changelog）。矩阵 24 行**保持 `已核对`**。
 
 | # | 旧页面（文件:行数） | 核心能力（旧） | v2 页面 · 路由 | 权限点 | 计划差异（显式，不改业务语义） | 状态 | 逐行证据（测试名 · `frontend/src/admin-v2/__tests__/*.test.ts:行`） | 任务 |
 |---|---|---|---|---|---|---|---|---|
@@ -188,11 +189,11 @@ code_anchor: frontend/src/App.tsx
 | Agent 任务是否有详情接口 | 已核实（T2.11）：`backend/app/agent/api/admin_agent_routes.py` 只有 `GET /agent-tasks` 列表路由、无任务详情接口 → 只做列表 parity，不新增详情页（无行点击/操作列） | T2.11（已完成） |
 | `AgentMemoryTopicPage` 在 v2 壳内导航 | 已核实（T3.5）：共用组件按 `location.pathname.startsWith("/admin")` 判管理端（`/admin-v2` 也命中，走 admin client 正常取数），内部返回与主题互引链接用 `base = /admin/agents/:id` 拼旧路由。T5.1 收口（已完成）：共用页增加 `ADMIN_V2_PREFIX = "/admin-v2"` 前缀分支，`/admin-v2` 命中拼 `/admin-v2/agents/:id`、`/admin` 保留 `/admin/agents/:id`、`/me` 保持用户前缀；取数通道未改；`legacy-url-switch.test.ts` 断言三前缀返回/状态链接同前缀，`isolation.test.ts` 只放行该常量命中并继续禁止 import `admin-v2` | T3.5（已核实，PR #436）/ T5.1（已完成） |
 | 浏览器截图/走查工具 | 仓库无 Playwright/Puppeteer；沿用主 checkout 本地浏览器或 CDP 脚本；不新增前端依赖 | S0 起每个页面任务 |
-| `docs/admin-console.md` 陈旧项 | 已修复（T4.2）：§二 换为 v2 24 路由树 + 壳/守卫/权限点，旧 `/admin` 路由树与 catalog/10s 轮询移入 §2.2 v1 历史注记；§六 换为 v2 路由/守卫/数据/组件/表单/危险操作/刷新/主题/六态/a11y 约定（中文名表保留）；同步 `docs/README.md`、`docs/glossary.md`（Agent 任务路由）、`docs/standards/ui-components.md`（AdminMarkdown + 行浮层 aria-haspopup + 主题 token）。旧实现正文待 T5.2 切换后清理 | T4.2（已完成）；T5.2 清理 |
+| `docs/admin-console.md` 陈旧项 | 已修复（T4.2）：§二 换为 v2 24 路由树 + 壳/守卫/权限点，旧 `/admin` 路由树与 catalog/10s 轮询移入 §2.2 v1 历史注记；§六 换为 v2 路由/守卫/数据/组件/表单/危险操作/刷新/主题/六态/a11y 约定（中文名表保留）；同步 `docs/README.md`、`docs/glossary.md`（Agent 任务路由）、`docs/standards/ui-components.md`（AdminMarkdown + 行浮层 aria-haspopup + 主题 token）。T5.2 已清掉旧实现路径与旧约定正文（§2.2 改为历史注记，§3/§6 改为 v2 指向），同步 `api-reference.md` 三处页面路径与 `standards/ui-components.md` OptionPicker 规则 | T4.2（已完成）；T5.2（已完成） |
 | 578–584 对旧 admin 的改动 | 未知；S0 前 rebase 重跑审计计数 | §0.1 第 2 条 |
 | 旧 `?focus=` 定位高亮 | 旧 Config/Datasources 支持 `?focus=<key>` 定位高亮（`已定位`、`bg-accent/60`）；v2 按设计 §4.2 不迁 focus 参数，改由页内 `?q=`/`?group=` 搜索与 `?endpoint=` 详情 Sheet 定位；总览深链同步改为 `?endpoint=auction_process`（T4.1 修正） | T4.1（已核对，设计取舍）；如需兼容另开 |
 | 旧全局目录检索（CommandMenu） | 旧 `admin-catalog.ts` 让命令面板直达配置项/数据源端点（`/admin/config?q=…&focus=…`、`/admin/datasources?focus=auction_process`）；v2 命令面板按设计只列页面跳转 + 当前页操作 + 全局动作，配置/端点改由页内搜索 | T4.1（已核对，设计取舍） |
-| Config/Datasources 轮询节奏 | 旧两页共用 `components/admin/live-refresh.tsx:4` 10s 固定轮询；v2 Config 不轮询（聚焦刷新 + 手动刷新），Datasources 走 `useLiveQuery`（设计 §5.2：30s 上限、弹窗打开暂停） | T4.1（已核对，设计取舍） |
+| Config/Datasources 轮询节奏 | 旧两页共用旧 `live-refresh` 组件 10s 固定轮询；v2 Config 不轮询（聚焦刷新 + 手动刷新），Datasources 走 `useLiveQuery`（设计 §5.2：30s 上限、弹窗打开暂停） | T4.1（已核对，设计取舍） |
 | 策略管理写操作无权限点 | parity #15 已记：后端 `/api/v1/strategy/*` 只认后台会话、未挂 `require_admin`。T4.2 低权限 sweep 实测只读 `viewer` 角色（仅 `event:stream:read`/`task:job:read`/`audit:log:read`）仍可进入 `/admin-v2/strategy` 并看到「新建角色」，`GET /api/v1/strategy/roles` 返 200（未做写验证，避免动共享库）。给策略补权限点属新增权限模型 + 改后端，超出 T4.2「不改后端 / 不 New feature」范围 | T4.2 sweep 发现（未修）；后续单开权限点切片 |
 | 旧通知行 `aria-haspopup="dialog"` | 已修复（T4.2）：`ui/data-table.tsx` 新增 `getRowAriaHasPopup` prop（桌面行与 375 卡片都渲染 `aria-haspopup`），`NotificationsPage` 传入 `getRowAriaHasPopup={() => "dialog"}`；`notifications.test.ts` 断言行带 `aria-haspopup="dialog"` | T4.2（已完成） |
 | 旧整页 500「服务暂时不可用」 | 旧 `admin-dashboard-states.test.ts:151` 任一来源 500 即整页 ErrorState；v2 改为来源级失败隔离（每个来源只让其绑定卡报 `ErrorState` + `部分来源不可用`，失败 KPI 不写 0，`adminErrorMessage` 译 500→`服务暂时不可用，请稍后重试`） | T4.1（已核对，设计改进） |

@@ -4,7 +4,7 @@ aliases: [agent-memory-page-resplit, 记忆页重构, 记忆页拆分, 月历放
 status: draft
 updated: 2026-12-06
 tags: [domain/agent, domain/frontend, doc/design, doc/memory, doc/information-architecture]
-code_anchor: [backend/app/agent/api/admin_agent_routes.py, backend/app/identity/api/user_routes.py, backend/app/agent/application/feed.py, backend/app/agent/application/memory_graph.py, backend/app/agent/application/memory_files.py, backend/app/agent/infrastructure/models.py, frontend/src/pages/AgentDetailPage.tsx, frontend/src/pages/CalendarPage.tsx, frontend/src/pages/admin/AdminAgentMemoryTab.tsx, frontend/src/components/agents/agent-feed.tsx, frontend/src/components/agents/agent-memory-graph.tsx, frontend/src/components/agents/agent-dynamic.tsx, frontend/src/components/calendar/calendar-month.tsx, frontend/src/components/calendar/calendar-day-panel.tsx, frontend/src/lib/agent-tabs.ts, frontend/src/lib/memory-graph.ts, frontend/src/App.tsx]
+code_anchor: [backend/app/agent/api/admin_agent_routes.py, backend/app/identity/api/user_routes.py, backend/app/agent/application/feed.py, backend/app/agent/application/memory_graph.py, backend/app/agent/application/memory_files.py, backend/app/agent/infrastructure/models.py, frontend/src/pages/AgentDetailPage.tsx, frontend/src/pages/CalendarPage.tsx, frontend/src/admin-v2/pages/agents/tabs/Memory.tsx, frontend/src/components/agents/agent-feed.tsx, frontend/src/components/agents/agent-memory-graph.tsx, frontend/src/components/agents/agent-dynamic.tsx, frontend/src/components/calendar/calendar-month.tsx, frontend/src/components/calendar/calendar-day-panel.tsx, frontend/src/lib/agent-tabs.ts, frontend/src/lib/memory-graph.ts, frontend/src/App.tsx]
 ---
 
 # Agent 记忆页信息架构重构

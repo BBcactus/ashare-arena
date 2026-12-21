@@ -1,7 +1,7 @@
 /**
  * T2.4 排行榜 / 战绩页纯逻辑（parity #5，不依赖 React）。
  *
- * 行为基准：旧 `pages/admin/AdminLeaderboardPage.tsx`（221 行，只读参考）。
+ * 行为基准：旧版排行榜页（221 行，只读参考）。
  * 口径不变：赛事选项按比赛状态分组；单场榜是否展示持仓/奖金由
  * `fact.visibility.others_positions_visible` 决定；跨场战绩沿用后端胜率降序。
  * v2 显式变化只在视图层：错误统一 `adminErrorMessage`、空态不显示分页、窄屏列降级。

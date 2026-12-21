@@ -191,8 +191,8 @@ export const AGENT_DELETED_LABEL = "已删除";
 /**
  * 管理员角色（`admin_user.role`）。
  *
- * 以前 `pages/admin/AdminAdminsPage.tsx` 与 `components/admin/admin-layout.tsx`
- * 各写了一份且措辞不同（「超管」vs「超级管理员」），同一个角色两个页面显示两个名字。
+ * 以前 v1 管理员页与后台布局各写了一份且措辞不同（「超管」vs「超级管理员」），
+ * 同一个角色两个页面显示两个名字。
  */
 export type AdminRole = "super_admin" | "operator" | "analyst" | "viewer";
 

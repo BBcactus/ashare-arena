@@ -88,7 +88,7 @@ import { PageHeader } from "../../ui/page-header";
 import { EmptyState, ErrorState, ForbiddenInline } from "../../ui/states";
 
 /**
- * 上下文管理 · 会话详情（admin-v2 T3.5，旧 `pages/admin/AdminContextSessionPage.tsx` 迁移）。
+ * 上下文管理 · 会话详情（admin-v2 T3.5，由 v1 会话详情页迁移）。
  *
  * 路由 `/admin-v2/agents/:agentId/context/:sessionKey`，单轮深链 `?turn=<run_id>`。
  * 原页面的 6 个分支收敛到 `AsyncContent`：
@@ -843,8 +843,8 @@ function PromptDiffBody({
 /**
  * 会话内两轮 prompt diff。
  *
- * 旧页从这里 import 旧 `AdminPromptTab.PromptDiffPane`；admin-v2 的 isolation 门禁禁止
- * import `@/pages/admin/**`，所以把该纯展示块（仅依赖 `getAdminPromptDiff` + 已有
+ * 旧版页面曾从旧 `AdminPromptTab` import `PromptDiffPane`；admin-v2 的 isolation 门禁禁止
+ * import 旧 admin 页面目录，所以把该纯展示块（仅依赖 `getAdminPromptDiff` + 已有
  * `summarizePromptDiff` / `diffLineKind`）在本页内迁移，接口与字段口径不变。
  */
 export function PromptDiffPane({ left, right }: { left: number; right: number }) {

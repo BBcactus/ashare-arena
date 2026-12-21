@@ -4,7 +4,7 @@ aliases: [contest-lifecycle, 比赛生命周期, 比赛状态机, 比赛账户, 
 status: draft
 updated: 2026-11-30
 tags: [doc/design, domain/competition, domain/trading, domain/agent]
-code_anchor: [backend/app/competition/application/contests.py, backend/app/competition/domain/contest_prompt.py, backend/app/competition/domain/models.py, backend/app/competition/infrastructure/models.py, backend/app/competition/infrastructure/adapters.py, backend/app/competition/api/routes.py, backend/app/competition/api/admin_routes.py, backend/app/trading/domain/models.py, backend/app/trading/domain/account_rules.py, backend/app/trading/application/capital.py, backend/app/trading/application/orders.py, backend/app/trading/application/binding.py, backend/app/agent/listener/prompt.py, backend/app/agent/domain/tool_capabilities.py, frontend/src/pages/admin/AdminContestsPage.tsx]
+code_anchor: [backend/app/competition/application/contests.py, backend/app/competition/domain/contest_prompt.py, backend/app/competition/domain/models.py, backend/app/competition/infrastructure/models.py, backend/app/competition/infrastructure/adapters.py, backend/app/competition/api/routes.py, backend/app/competition/api/admin_routes.py, backend/app/trading/domain/models.py, backend/app/trading/domain/account_rules.py, backend/app/trading/application/capital.py, backend/app/trading/application/orders.py, backend/app/trading/application/binding.py, backend/app/agent/listener/prompt.py, backend/app/agent/domain/tool_capabilities.py, frontend/src/admin-v2/pages/contests/ContestsPage.tsx]
 ---
 
 # 比赛生命周期调研（item 357）

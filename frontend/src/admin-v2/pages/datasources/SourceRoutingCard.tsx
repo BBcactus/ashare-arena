@@ -36,7 +36,7 @@ import { EmptyState } from "../../ui/states";
 import { StatusBadge } from "../../ui/status-badge";
 
 /**
- * 数据源路由卡（v2 重写，行为对齐旧 `pages/admin/source-routing-card.tsx`）。
+ * 数据源路由卡（v2 重写，行为对齐旧版路由卡）。
  *
  * - `routed`：读路径按「源 × 能力」的优先级 + 健康自动换源；`legacy`：主源 + 固定兜底链；
  * - 切换模式 / 改优先级 / 开关「源 × 能力」都即时生效，不需要重启；
