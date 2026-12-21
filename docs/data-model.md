@@ -1648,7 +1648,7 @@ due_at                   timestamptz    -- 首次触发锚点（weekly：首次�
 execution_window_seconds integer        -- 触发后允许执行的窗口（60–86400）
 required_tools           jsonb          -- 必须实际调用的只读工具名
 required_artifacts       jsonb          -- 必须产出的产物种类
-data_window_start/end    timestamptz NULL -- 数据必须覆盖的时点（缺省不限制）
+data_window_start/end    timestamptz NULL -- 声明数据窗才要求工具 data_as_of 在窗内（缺省不限制）
 source_message_id        bigint NULL    -- 用户原话消息
 reply_message_id         bigint NULL    -- agent 当时答复消息
 created_by               text           -- agent / owner:{id}（展示与审计）
@@ -1659,6 +1659,10 @@ superseded_at            timestamptz NULL
 INDEX (agent_id, due_at)
 INDEX (agent_id, owner_user_id)
 ```
+> `data_window` 非空时，履约判定要求指定工具当次结果的 `data_as_of` 存在、不晚于当前时间且在窗内；
+> `data_window` 为 NULL（缺省，MCP `commitment_add` 不暴露数据窗）时只核对工具名、本轮调用成功与
+> call/result 配对，不强制 `data_as_of`（`memory_search` 等没有单一事实时点的只读工具不能拿 `now()` 冒充 `as_of`）。
+>
 > 这张表只存**结构化承诺事实**，不放议程、不另做调度：真正到点仍走 `agenda_item` +
 > `AgendaDispatcher`。改期不是原地改 `due_at`，而是新建一条 + 把旧实例标 `superseded_by`，
 > 这样旧实例已发生的履约证据仍在。`weekly` 每次从下一周约定周几重算、遇非交易日顺延到下一交易日（同一配置周几休市多次碰撞时顺延到之后第一个交易日，下一次仍从配置周几起算）；时区按北京墙钟取 `due_at` 的本地时刻。判定由 `backend/app/agent/domain/commitment.py` 的纯函数做，

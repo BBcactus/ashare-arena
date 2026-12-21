@@ -589,6 +589,69 @@ async def test_quote_get_ambiguous_code_keeps_stock_but_warns(calls: _Recorder) 
     assert calls.calls[-1]["params"] == {"codes": "000001"}
 
 
+async def test_quote_get_envelope_as_of_comes_from_rest_top_level(calls: _Recorder) -> None:
+    """item 619 回归：REST /quotes 的 as_of 在 data 顶层，信封不能从 fact.as_of 取成 null。"""
+    stamp = "2026-12-21T09:46:44+08:00"
+    calls.response = {
+        "fact": {"items": [{"code": "600519", "name": "贵州茅台", "as_of": stamp}]},
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": stamp,
+    }
+    result = await mcp_server.quote_get(code="600519")
+    assert result["as_of"] == stamp
+    assert result["fact"]["as_of"] == stamp
+
+    calls.response = {
+        "fact": {"items": [{"code": "600519", "name": "贵州茅台"}]},
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": stamp,
+    }
+    # 事实条目里没有再带 as_of 时，信封也必须拿到顶层时点
+    result = await mcp_server.quote_get(code="600519")
+    assert result["as_of"] == stamp
+
+
+async def test_quote_batch_envelope_as_of_comes_from_rest_top_level(calls: _Recorder) -> None:
+    stamp = "2026-12-21T09:47:09+08:00"
+    calls.response = {
+        "fact": {
+            "items": [
+                {"code": "600000", "name": "浦发银行"},
+                {"code": "000001", "name": "平安银行"},
+            ],
+            "count": 2,
+        },
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": stamp,
+    }
+    result = await mcp_server.quote_get(codes="600000,000001")
+    assert result["as_of"] == stamp
+    assert result["fact"]["as_of"] == stamp
+    assert result["fact"]["count"] == 2
+
+
+async def test_event_list_envelope_as_of_uses_latest_item(calls: _Recorder) -> None:
+    """事件流 REST 顶层无 as_of（每条事件自带），信封取返回条目里最晚的事实时点。"""
+    calls.response = {
+        "fact": {
+            "events": [
+                {"id": 2, "type": "agent.x", "as_of": "2026-12-21T09:46:00+08:00"},
+                {"id": 1, "type": "agent.y", "as_of": "2026-12-21T09:45:00+08:00"},
+            ],
+            "count": 2,
+        },
+        "gap": None,
+        "evidence": "REST GET /api/v1/events",
+        "as_of": None,
+    }
+    result = await mcp_server.event_list()
+    assert result["as_of"] == "2026-12-21T09:46:00+08:00"
+    assert result["fact"]["count"] == 2
+
+
 async def test_quote_get_normal_stock_has_no_gap(calls: _Recorder) -> None:
     """没有同码歧义的个股保持原样：gap 仍是 null，不被消歧提示污染。"""
     calls.response = {

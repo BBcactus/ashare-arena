@@ -1271,8 +1271,16 @@ def _in_window(moment: datetime, window: TimeWindow) -> bool:
 def _data_outcome(
     result: ToolEvidence, data_window: TimeWindow | None, now: datetime
 ) -> _Outcome:
-    """数据时点必须存在、不晚于当前时间，且在承诺声明的数据窗内。"""
+    """数据时点校验：只有承诺声明了 `data_window` 才强制要求 `data_as_of`。
+
+    丢数据时点（如 `memory_search` 的服务端记忆快照）的只读工具、以及大量不返回
+    单一事实时点的状态/配置读工具，本来就没有 `as_of`；`data_window=None` 的语义是
+    「数据窗缺省不限制」，此时成功调用本身就是证据，不该逼工具拿查询时刻 `now()`
+    冒充事实时点。声明了数据窗就必须有 `data_as_of`、不晚于当前时间且在窗内。
+    """
     if result.data_as_of is None:
+        if data_window is None:
+            return _Outcome(_Requirement.OK)
         return _Outcome(_Requirement.UNVERIFIED, REASON_DATA_AS_OF_MISSING)
     as_of = to_cn(result.data_as_of)
     if as_of > to_cn(now):

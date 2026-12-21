@@ -22,7 +22,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
@@ -1149,6 +1149,42 @@ def _index_code_gap(stock_name: str | None, index_name: str, index_code: str) ->
     }
 
 
+def _envelope_as_of(data: dict[str, Any]) -> Any:
+    """取 REST 返回的 ToolResult 信封顶层 `as_of`；兼容旧形状 `fact.as_of`。
+
+    REST 的 `{fact,gap,evidence,as_of}` 里 `as_of` 在 **data 顶层**（`fact` 只是事实本体，
+    通常没有 `as_of`）。MCP 工具重组返回体时不能再从 `fact.get("as_of")` 取，否则信封
+    `as_of` 恒为 null，承诺履约核验就判 `commitment.data_as_of_missing`（item 619）。
+    """
+    as_of = data.get("as_of")
+    if as_of is not None:
+        return as_of
+    fact = data.get("fact")
+    if isinstance(fact, dict):
+        return fact.get("as_of")
+    return None
+
+
+def _latest_item_as_of(items: list[Any]) -> str | None:
+    """列表类结果（如事件流）没有顶层单一 `as_of` 时，取条目里最晚的事实时点。"""
+    latest: tuple[datetime, str] | None = None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("as_of")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            moment = datetime.fromisoformat(raw.strip())
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            continue
+        if latest is None or moment > latest[0]:
+            latest = (moment, raw)
+    return latest[1] if latest is not None else None
+
+
 def _quote_argument_gap(message: str) -> dict[str, Any]:
     return {
         "fact": None,
@@ -1200,7 +1236,7 @@ async def _quote_batch(codes: str) -> dict[str, Any]:
         )
         fact = data.get("fact") or {}
         items = fact.get("items") or []
-        as_of = fact.get("as_of")
+        as_of = _envelope_as_of(data)
         found = {
             _split_market_code(str(item.get("code") or item.get("symbol") or ""))[0]
             for item in items
@@ -1295,6 +1331,7 @@ async def quote_get(
     try:
         data = await _request("GET", "/api/v1/market/quotes", params={"codes": query_code})
         items = (data.get("fact") or {}).get("items") or []
+        as_of = _envelope_as_of(data)
         if not items:
             return {
                 "fact": None,
@@ -1307,13 +1344,13 @@ async def quote_get(
                     if part
                 ),
                 "evidence": "东财批量行情",
-                "as_of": None,
+                "as_of": as_of,
             }
         return {
             "fact": items[0],
             "gap": ambiguity,
             "evidence": "东财批量行情",
-            "as_of": (data.get("fact") or {}).get("as_of"),
+            "as_of": as_of,
         }
     except ArenaError as exc:
         return _gap(exc)
@@ -2903,7 +2940,8 @@ async def event_list(
         if events
         else "该条件下没有事件｜下一步：放宽 types、去掉 since/after_id 或调大 limit",
         "evidence": "事件中枢持久化事件流（倒序最新在前）",
-        "as_of": fact.get("as_of"),
+        # REST /events 没有顶层 as_of（每条事件自带事实时点）；信封取条目里最晚的时点。
+        "as_of": _envelope_as_of(data) or _latest_item_as_of(events),
     }
 
 
