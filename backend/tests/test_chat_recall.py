@@ -40,6 +40,8 @@ class FakeChatRepo:
 
     def __init__(self) -> None:
         self.messages: list[ChatMessage] = []
+        #: 撤回时要软取消的未派发队列项（message_id -> item ids），由用例预置。
+        self.queued_item_ids: dict[int, list[int]] = {}
         self._seq = 0
 
     def add(self, *, agent_id: int, role: ChatRole, content: str) -> ChatMessage:
@@ -76,6 +78,11 @@ class FakeChatRepo:
             else m
             for m in self.messages
         ]
+
+    async def cancel_undispatched_chat_queue_items(
+        self, *, message_id: int, at: datetime
+    ) -> list[int]:
+        return list(self.queued_item_ids.get(message_id, []))
 
 
 @pytest.mark.asyncio
@@ -173,6 +180,25 @@ async def test_direct_recall_is_idempotent_and_keeps_first_actor() -> None:
     )
     assert again["recalled_at"] == first["recalled_at"]
     assert repo.get(message.id).recalled_by == "agent:1"
+
+
+@pytest.mark.asyncio
+async def test_recall_cancels_undispatched_queue_items_once() -> None:
+    """撤回源消息时把还没派发的队列项一并软取消；重复撤回仍报告同一批 id。"""
+    repo = FakeChatRepo()
+    message = repo.add(agent_id=1, role=ChatRole.USER, content="发错了，别执行")
+    repo.queued_item_ids[message.id] = [11, 12]
+
+    fact = await RecallDirectMessage(repo).execute(
+        message_id=message.id, actor=OWNER, now=NOW + timedelta(seconds=10)
+    )
+    assert fact["cancelled_queue_item_ids"] == [11, 12]
+
+    again = await RecallDirectMessage(repo).execute(
+        message_id=message.id, actor=OWNER, now=NOW + timedelta(seconds=20)
+    )
+    assert again["recalled_at"] == fact["recalled_at"]
+    assert again["cancelled_queue_item_ids"] == [11, 12]
 
 
 @pytest.mark.asyncio

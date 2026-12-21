@@ -388,11 +388,12 @@ class DispatchChatQueue:
                 failed_now = self.now_fn()
                 failed: list[ChatQueueItem] = []
                 async with self.scope_factory() as scope:
-                    got = (
-                        await scope.queue.try_lock_agent(agent_id)
-                        if try_lock
-                        else (await scope.queue.lock_agent(agent_id) or True)
-                    )
+                    if try_lock:
+                        got = await scope.queue.try_lock_agent(agent_id)
+                    else:
+                        # 阻塞锁返回 None：拿到锁本身即成功，不用 `or True` 之类的取值技巧。
+                        await scope.queue.lock_agent(agent_id)
+                        got = True
                     if got:
                         failed = await scope.queue.mark_failed(
                             claimed_ids,

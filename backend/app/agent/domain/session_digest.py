@@ -57,6 +57,8 @@ PROVIDER_CONTEXT_SHARE = 0.01
 MIN_DIGEST_TOKENS = 512
 MAX_DIGEST_TOKENS = 1536
 #: 未提供 provider 窗口时的保守默认（约 2.3KB 文本），不是旧 2KB 字节上限的放大版。
+#: **已知边界（item 170 P2-4）**：当前实际上恒为此值——`run_record.context_size` 只有
+#: ACP `usage_update` 会写，CLI 路径不上报窗口；接入 provider 窗口另开切片。
 DEFAULT_DIGEST_TOKENS = 768
 #: 兼容旧调用方/测试的字节门面：由 token 预算折算，不再是独立的硬编码 2KB。
 MAX_DIGEST_BYTES = MAX_DIGEST_TOKENS * _UTF8_BYTES_PER_TOKEN

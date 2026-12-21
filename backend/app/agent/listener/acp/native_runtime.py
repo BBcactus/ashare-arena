@@ -68,6 +68,7 @@ from app.agent.listener.acp.transport import (
     capture_config_defaults,
     classify_error,
     fallback_permission_mode,
+    gated_permission_request,
     is_auth_required_error,
     local_tools_policy,
     map_stop_reason,
@@ -583,10 +584,20 @@ class _NativeConnection:
         session_result: dict[str, Any] = {}
         config_options_observed = False
         resume_id = turn.resume_session_id
+        mcp_fingerprint = _mcp_fingerprint(servers)
         if turn.resume_error:
             raise AcpResumeError("reuse_failed", turn.resume_error)
         resume_method = self.session_caps.resume_method
-        if resume_id and resume_id == self.active_session_id and resume_id in self.sessions:
+        # 常驻进程里的同一个 session 只在**本轮挂载与建会话时完全一致**才能直接复用：
+        # `X-Arena-Session` 每个 wake 都不同，头变了必须重走 load/resume（或新建会话）
+        # 把新头下发，否则 adapter 永久沿用第一轮的头——旧 wake 收尾后服务端按 held
+        # 拒单，工具全废。
+        known_in_memory = bool(resume_id) and resume_id in self.sessions
+        same_headers = bool(
+            known_in_memory
+            and self.sessions[resume_id].get("mcpFingerprint") == mcp_fingerprint
+        )
+        if resume_id and resume_id == self.active_session_id and same_headers:
             # 常驻进程里的同一个 session：无需 load/resume，状态留存在 adapter 内存中。
             session_result = self.sessions[resume_id]
             config_options_observed = bool(session_result.get("configOptionsObserved", False))
@@ -595,6 +606,17 @@ class _NativeConnection:
             system_channel = SYSTEM_CHANNEL_REUSED
             if turn.on_progress is not None:
                 await turn.on_progress("已复用上一轮会话")
+        elif resume_id and known_in_memory and not resume_method:
+            # 挂载变了但 adapter 没有恢复能力：刷新不了内存会话的 mcpServers，
+            # 只能新建会话把新头带进去（会话连续性让位给正确的授权头）。
+            logger.warning(
+                "ACP 会话头已变化但 adapter 未声明恢复能力（session=%s，cli=%s），本轮新建会话",
+                resume_id,
+                turn.cli,
+            )
+            self.sessions.pop(resume_id, None)
+            if turn.on_progress is not None:
+                await turn.on_progress("会话挂载已变化，本轮新建会话")
         elif resume_id:
             if not resume_method:
                 raise AcpResumeError(
@@ -603,7 +625,7 @@ class _NativeConnection:
                     f"无法续接上一轮会话 {resume_id}；本轮未启动新会话，"
                     "请显式开始新会话后再发消息",
                 )
-            if self.session_caps.list_sessions:
+            if self.session_caps.list_sessions and not known_in_memory:
                 seen_cursors: set[str] = set()
                 cursor = ""
                 matched = False
@@ -701,26 +723,42 @@ class _NativeConnection:
                 OSError,
                 ValueError,
             ) as exc:
-                logger.warning(
-                    "ACP 会话复用失败（session=%s，method=%s）：%s；本轮不新建会话",
-                    resume_id,
-                    resume_method,
-                    redact_secrets(str(exc)) or exc.__class__.__name__,
-                )
-                code = "auth" if is_auth_required_error(exc) else "reuse_failed"
-                if code == "auth":
-                    detail = (
-                        f"上一轮 ACP 会话 {resume_id} 恢复需要认证（{resume_method}）："
-                        f"{redact_secrets(str(exc))}；本轮未启动新会话，"
-                        "请完成产品受控认证后再发消息"
+                if known_in_memory and not is_auth_required_error(exc):
+                    # 只为刷新挂载重载内存会话失败（例如 adapter 不能重新 load 活着的
+                    # 会话）：让每轮都失败比丢一次会话更难用，改为新建会话把新头带进去；
+                    # 会话号/复用标记如实上报，不伪装成复用成功。
+                    logger.warning(
+                        "ACP 会话挂载刷新失败（session=%s，method=%s）：%s；改为新建会话",
+                        resume_id,
+                        resume_method,
+                        redact_secrets(str(exc)) or exc.__class__.__name__,
                     )
+                    self.sessions.pop(resume_id, None)
+                    session_result = {}
+                    status["suppress_updates"] = False
+                    if turn.on_progress is not None:
+                        await turn.on_progress("会话挂载刷新失败，本轮新建会话")
                 else:
-                    detail = (
-                        f"上一轮 ACP 会话 {resume_id} 恢复失败（{resume_method}）："
-                        f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
-                        "本轮未启动新会话，请显式开始新会话后再发消息"
+                    logger.warning(
+                        "ACP 会话复用失败（session=%s，method=%s）：%s；本轮不新建会话",
+                        resume_id,
+                        resume_method,
+                        redact_secrets(str(exc)) or exc.__class__.__name__,
                     )
-                raise AcpResumeError(code, detail) from exc
+                    code = "auth" if is_auth_required_error(exc) else "reuse_failed"
+                    if code == "auth":
+                        detail = (
+                            f"上一轮 ACP 会话 {resume_id} 恢复需要认证（{resume_method}）："
+                            f"{redact_secrets(str(exc))}；本轮未启动新会话，"
+                            "请完成产品受控认证后再发消息"
+                        )
+                    else:
+                        detail = (
+                            f"上一轮 ACP 会话 {resume_id} 恢复失败（{resume_method}）："
+                            f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
+                            "本轮未启动新会话，请显式开始新会话后再发消息"
+                        )
+                    raise AcpResumeError(code, detail) from exc
         if not acp_session_id:
             new_params: dict[str, Any] = {
                 "cwd": str(turn.cwd),
@@ -860,6 +898,20 @@ class _NativeConnection:
         active_permission_mode = current_mode
         permission_status = ""
         permission_detail = ""
+        # 本轮存在本地工具/出网限制时不得请求 full：full 模式不会触发
+        # `session/request_permission`，闸（本地工具/联网/SSRF）永远得不到执行。
+        gate_detail = ""
+        if requested_mode:
+            requested_mode, requested_default, gate_detail = gated_permission_request(
+                turn.cli,
+                requested_mode,
+                requested_default,
+                available,
+                local_tools_allowed=turn.local_tools_allowed,
+                allow_web=turn.allow_web,
+            )
+        # 结果里的「请求模式」按真正发给 adapter 的值上报（受限轮是降档后的受限模式）。
+        status["permission_requested"] = requested_mode
         if requested_mode:
             target_mode = requested_mode
             if not available:
@@ -918,7 +970,10 @@ class _NativeConnection:
                             f"adapter 实际 {current_mode!r}"
                         )
                     active_permission_mode = current_mode
-                    if target_mode == requested_mode:
+                    if gate_detail:
+                        permission_status = "partial"
+                        permission_detail = gate_detail
+                    elif target_mode == requested_mode:
                         permission_status = "in_effect"
                         permission_detail = ""
                     else:
@@ -959,6 +1014,8 @@ class _NativeConnection:
             "configOptions": advertised_configs,
             "configOptionsObserved": config_options_observed,
             "modes": saved_modes,
+            # 建/恢复会话时实际下发的 MCP 挂载（含 X-Arena-Session）：下一轮复用前比对。
+            "mcpFingerprint": mcp_fingerprint,
         }
         self.sessions[acp_session_id] = session_state
         status["suppress_updates"] = False
@@ -1070,11 +1127,6 @@ class _NativeConnection:
             active_permission_mode = ""
             permission_status = ""
             permission_detail = ""
-            requested_mode, _ = resolve_permission_request(
-                turn.cli,
-                turn.permission_mode,
-                "default" if turn.permission_mode_default else "",
-            )
             prepared = False
             # item 570：DSH ACP 只报上下文占用，逐轮真实分项从本地会话日志读；
             # 基线在发 prompt 前记录，拿不到/损坏就保持未计量。
@@ -1311,7 +1363,7 @@ class _NativeConnection:
                 config_override_applied=bool(status.get("config_override_applied")),
                 permission_mode=active_permission_mode,
                 available_permission_modes=available_modes,
-                permission_mode_requested=requested_mode or "",
+                permission_mode_requested=str(status.get("permission_requested") or ""),
                 permission_mode_status=permission_status,
                 permission_mode_detail=permission_detail,
             )
@@ -1386,6 +1438,22 @@ _RUNTIME_IDENTITY_ENV = frozenset(
         "LOCALAPPDATA",
     }
 )
+
+
+def _mcp_fingerprint(servers: Sequence[Mapping[str, Any]]) -> str:
+    """本轮 MCP 挂载的规范化指纹（含 `X-Arena-Session` 头）。
+
+    常驻 session 建立/恢复时记下这份指纹；复用前逐轮比对：只有挂载完全一致才能
+    沿用 adapter 内存里的会话。头变了（每个 wake 的 `X-Arena-Session` 都不同）却
+    继续复用，adapter 会一直拿第一轮的旧头调竞技场工具——旧 wake 已收尾后服务端
+    按 held 拒单，整轮工具全废。
+    """
+    return json.dumps(
+        [dict(server) for server in servers],
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
 
 
 def _runtime_key(

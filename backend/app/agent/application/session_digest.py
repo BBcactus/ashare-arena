@@ -249,7 +249,9 @@ class RunSessionDigests:
                 # 继续分页；否则只读了前 400 条却把 cutoff 记成已摘要，后面的消息永远漏掉。
                 end = messages[-1].seq
                 # 摘要预算按运行时实报的 provider 上下文窗口推导；没观测到就交回默认 768，
-                # 不按 agent/cli 猜窗口。
+                # 不按 agent/cli 猜窗口。**已知边界（item 170 P2-4）**：目前实际上几乎总是
+                # 768——只有 ACP `usage_update` 会写 `run_record.context_size`，CLI 路径
+                # 不上报窗口；把 provider 窗口真正接进来另开切片，这里只登记现状。
                 provider_context_tokens = await repo.latest_provider_context_tokens(agent_id)
                 content = build_structural_digest(
                     [

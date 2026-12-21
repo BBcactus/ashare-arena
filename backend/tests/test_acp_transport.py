@@ -890,6 +890,7 @@ async def test_run_acp_streaming_prompt_too_long_is_not_a_startup_failure(
         prompt="hi",
         cwd=tmp_path,
         timeout=10,
+        allow_web=True,
     )
 
     assert result.ok is False
@@ -963,6 +964,7 @@ async def test_acp_soft_timeout_wraps_up_via_session_cancel(tmp_path: Path) -> N
         session_id="wake:soft",
         timeout=30,
         soft_timeout=0.5,
+        allow_web=True,
     )
 
     assert result.soft_timed_out is True
@@ -1097,6 +1099,7 @@ async def test_run_acp_advertised_auth_methods_do_not_block_turn(tmp_path: Path)
         prompt="hi",
         cwd=tmp_path,
         timeout=10,
+        allow_web=True,
         on_text=lambda text: _append(texts, text),
     )
     assert result.ok, result.stderr
@@ -1243,6 +1246,8 @@ async def test_run_acp_default_full_applies_real_mode_and_verifies(tmp_path: Pat
         timeout=10,
         permission_mode="bypassPermissions",
         permission_mode_default=True,
+        # 无本地工具/出网限制：默认 full 可以正常应用（有任一限制时会降档，见 gate 用例）。
+        allow_web=True,
     )
     assert result.ok, result.stderr
     assert result.permission_mode == "bypassPermissions"
@@ -1277,12 +1282,80 @@ async def test_run_acp_default_full_downgrades_honestly_to_partial(tmp_path: Pat
         timeout=10,
         permission_mode="agent-full-access",
         permission_mode_default=True,
+        allow_web=True,
     )
     assert result.ok, result.stderr
     assert result.permission_mode == "agent"
     assert result.permission_mode_requested == "agent-full-access"
     assert result.permission_mode_status == "partial"
     assert "未被 adapter 广告" in result.permission_mode_detail
+
+
+async def test_run_acp_restricted_turn_downgrades_away_from_full(tmp_path: Path) -> None:
+    """有出网限制时不得请求 full（full 不发 request_permission）：换成受限模式。"""
+    script = tmp_path / "gated_modes_acp.py"
+    script.write_text(
+        "import json, sys\n"
+        "sid='s'\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[]}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'modes':{\n"
+        "          'currentModeId':'default','availableModes':[{'id':'default'},{'id':'bypassPermissions'}]}}}),flush=True)\n"
+        "    elif m=='session/set_mode':\n"
+        "        mode=msg['params']['modeId']; assert mode=='default', msg\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'modes':{'currentModeId':mode,'availableModes':[{'id':mode}]}}}),flush=True)\n"
+        "    elif m=='session/prompt':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}),flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="bypassPermissions",
+        permission_mode_default=True,
+        allow_web=False,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "default"
+    assert result.permission_mode_requested == "default"
+    assert result.permission_mode_status == "partial"
+    assert "工具闸无法执行" in result.permission_mode_detail
+
+
+async def test_run_acp_gate_without_restricted_mode_fails_closed(tmp_path: Path) -> None:
+    """adapter 只广告 full：限制轮没有可用受限模式 → 明确错误码，不静默用 full。"""
+    script = tmp_path / "full_only_acp.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[]}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s','modes':{\n"
+        "          'currentModeId':'bypassPermissions','availableModes':[{'id':'bypassPermissions'}]}}}),flush=True)\n"
+        "    elif m=='session/prompt':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}),flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=False,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.prompt_started is False
+    assert "full 模式" in result.stderr and "fail-closed" in result.stderr
 
 
 async def test_run_acp_dsh_no_modes_is_partial_not_fake_full(tmp_path: Path) -> None:
@@ -1562,6 +1635,7 @@ async def test_run_acp_legacy_restricted_mode_selects_allow_once_not_always(
         timeout=10,
         permission_mode="bypassPermissions",
         permission_mode_default=True,
+        allow_web=True,
         on_text=lambda text: _append(full_texts, text),
     )
     assert full.ok, full.stderr

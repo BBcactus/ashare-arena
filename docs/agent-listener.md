@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-20
+updated: 2026-12-21
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -171,6 +171,8 @@ owner 2026-11-26 拍板「直接全放行」，因此默认行为：
 | CLI 回退（claude） | **全放行** | human 轮不再拼 `--disallowedTools`；只有总闸关掉时才拼（`claude_trim_tools()`） |
 | codex | **full access** | codex 用自己 `~/.codex/config.toml` 的 `sandbox_mode = "danger-full-access"`；listener **不**加 `-s workspace-write` |
 | MCP 平台工具 | 始终放行 | 总闸只关本机能力，不影响平台自己的 87 个工具 |
+
+- **带限制的轮次不请求 full**（item 170 P1-B）：full 模式（Claude `bypassPermissions` / Codex `agent-full-access`）**不会发** `session/request_permission`，所以当 `local_tools_allowed=false` 或 `allow_web=false` 时，listener 不会把 full 交给 adapter，而是从 adapter 广告的 `availableModes` 里按 provider 顺序选最宽的受限模式（Claude `auto` → `acceptEdits` → `default` → `plan`；Codex `agent` → `workspace-write` → `read-only`），`permission_mode_status=partial` 并写明原因；降档后允许集自然落到 `allow_once`（单次审批仍能放行工具，但不升级成持久 grant）。adapter 一个受限模式都没广告时 fail-closed：`error_code=permission_gate_unavailable`，本轮不发 prompt，绝不静默用 full。两项限制都没有时仍保持原来的默认 full。
 
 总闸（服务端配置中心，`scope=global`，JSON 布尔）：
 
@@ -1197,10 +1199,11 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
   `ARENA_REQUEST_ID` / `ARENA_TRACE_ID`，同一 Agent 不同 wake session 复用同一常驻进程而不同
   Agent/provider/config/cwd 隔离。`AcpTransport` 以 profile 为准：`native` 永远绑定
   `run_native_acp_streaming`，调用方传入的 legacy `acp_runner` 只用于 `acp` profile、不能覆盖
-  native dispatch。同一进程内多轮复用同一 ACP session；`resume_session_id` 与当前会话一致时
-  不再 `session/load`/`new`，否则按 adapter 能力 `session/load` 或 v1 `session/resume`
-  （`sessionCapabilities.resume`）并先做 `session/list` 精确匹配；恢复不可用/找不到/失败/超时
-  同样明确失败并保留记录，不再悄悄 `session/new`。单连接内多轮串行（turn lock）。
+  native dispatch。同一进程内多轮复用同一 ACP session，但**只有本轮 `mcpServers` 挂载与建会话
+  时完全一致**才纯内存复用：`X-Arena-Session` 每个 wake 都不同，头变了必须按 adapter 能力重走
+  `session/load` / `session/resume` 把新头下发（跨进程恢复先做 `session/list` 精确匹配；
+  如实反映。恢复不可用/找不到/失败/超时同样明确失败并保留记录（只有「内存会话只是刷新挂载」
+  失败时才降级为新建会话，避免每轮都因不能重载活会话而失败）。单连接内多轮串行（turn lock）。
 - **Fail-closed、不降级 CLI**：`initialize` 返回的 `authMethods` 只是 adapter 广告支持的登录
   方式，**不**作为「当前未登录」判据（`codex-acp@2.11.0` 无论是否登录都返回 ApiKey/ChatGPT
   等方法；item 547 曾因「非空即报错」把已登录会话整轮拦下）。真正的认证要求以 adapter 后续
@@ -1220,8 +1223,10 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
   adapter 内部如何认证/是否仍依赖厂商 CLI 是 adapter 自己的事实（官方 claude/codex adapter 内部
   依赖厂商 SDK/CLI 登录态）；平台侧不读取 CLI 私有凭据，也不把缺少认证伪装成 CLI fallback。
 - **测试**：`backend/tests/test_acp_native_runtime.py` 用隔离的假 stdio ACP adapter（Python 脚本写
-  JSONL 日志）验证：同进程跨轮复用、session/load/resume/new、默认 full `set_mode`、无 full 时降级
-  partial、DSH 无 mode partial、configOptions、受限模式只选 `allow_once`/full 与 DSH 可选
+  JSONL 日志）验证：同进程跨轮复用、session/load/resume/new、换 wake 后重新下发
+  `X-Arena-Session`（同一 wake 连续两轮不重载）、默认 full `set_mode`、无 full 时降级
+  partial、DSH 无 mode partial、configOptions、受限轮不会选 full 且无受限模式时
+  `permission_gate_unavailable` fail-closed、受限模式只选 `allow_once`/full 与 DSH 可选
   `allow_always`/provider 或 mode 不明 fail-closed、无 allow 回 cancelled、同 Agent 不同 wake session
   复用 runtime key/不同 Agent 或 config 隔离/空闲 TTL prune 清理、`select_transport(native)` 经真实
   `AcpTransport.run()` 走常驻 native runtime 且不被 legacy runner 覆盖、上下文 usage_update 透传、

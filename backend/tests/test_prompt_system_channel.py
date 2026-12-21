@@ -505,6 +505,8 @@ async def _run_fake_adapter(
         cwd=tmp_path,
         session_id="wake:1",
         timeout=30,
+        # 本组用例只测 system 通道；无限制轮才保持默认 full（受限轮会降档/fail-closed）。
+        allow_web=True,
         on_text=_noop_text,
         on_thinking=_noop_text,
         on_tool_call=_noop,
@@ -656,6 +658,8 @@ async def test_acp_rejected_system_prompt_retries_inline_and_logs(
             prompt_dynamic="## 二、现在什么情况",
             on_system_prompt=on_system_prompt,
             timeout=30,
+            # 本用例只测 systemPrompt 拒收降级；无限制轮才保持默认 full。
+            allow_web=True,
             on_text=_noop_text,
             on_thinking=_noop_text,
             on_tool_call=_noop,
@@ -821,6 +825,7 @@ async def test_acp_session_load_never_resends_system_prompt(
         resume_prompt_dynamic=dynamic,
         on_system_prompt=on_system_prompt,
         timeout=30,
+        allow_web=True,
         on_text=_noop_text,
         on_thinking=_noop_text,
         on_tool_call=_noop,
@@ -891,6 +896,7 @@ async def test_acp_session_load_failure_fails_explicitly_without_new_session(
         prompt_dynamic=full_dynamic,
         on_system_prompt=on_system_prompt,
         timeout=30,
+        allow_web=True,
         on_text=_noop_text,
         on_thinking=_noop_text,
         on_tool_call=_noop,

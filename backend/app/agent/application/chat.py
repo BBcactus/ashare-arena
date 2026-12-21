@@ -433,9 +433,14 @@ class RecallDirectMessage:
         if message is None or not direct_message_recallable(message, actor):
             raise NotFound("消息不存在", code="chat.message_not_found")
         if message.recalled_at is not None:
+            # 幂等重撤：仍尝试取消新出现的未派发队列项（例如重试/重投后又排了一次）。
+            cancelled = await self.repo.cancel_undispatched_chat_queue_items(
+                message_id=message_id, at=now or datetime.now(UTC)
+            )
             return {
                 "message_id": message_id,
                 "recalled_at": to_beijing_iso(message.recalled_at),
+                "cancelled_queue_item_ids": cancelled,
             }
         moment = now or datetime.now(UTC)
         if message.created_at is not None:
@@ -445,8 +450,17 @@ class RecallDirectMessage:
         await self.repo.recall_chat_message(
             message_id=message_id, at=moment, recalled_by=actor.audit_label
         )
+        # 撤回是纠错：还没派发的队列项一并软取消，别让 agent 之后仍收到这条。
+        # 已 claimed/sent 的项不动（撤回不能假装打断正在派发的一轮）。
+        cancelled = await self.repo.cancel_undispatched_chat_queue_items(
+            message_id=message_id, at=moment
+        )
         if self.digests is not None:
             await self.digests.redact_private_message(
                 agent_id=message.agent_id, seq=message_id, now=moment
             )
-        return {"message_id": message_id, "recalled_at": to_beijing_iso(moment)}
+        return {
+            "message_id": message_id,
+            "recalled_at": to_beijing_iso(moment),
+            "cancelled_queue_item_ids": cancelled,
+        }

@@ -651,6 +651,36 @@ async def test_rotate_request_is_idempotent_and_consumed_once() -> None:
     assert "ra" not in json.loads(conversations.sessions[(AGENT, "acp:claude")])
 
 
+async def test_anonymous_rotate_request_gets_internal_token_and_is_consumed_once() -> None:
+    """不带 request_id 的请求也生成内部号：能登记，也能被 listener 消费一次。"""
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1")
+    request = RequestSessionRotate(conversations)
+    consume = ConsumeSessionRotate(conversations)
+
+    first = await request.execute(agent_id=AGENT, cli="claude", reason="换话题", now=NOW)
+    assert first["applied"] is True and first["duplicate"] is False
+    token = first["request_id"]
+    assert token and len(token) == 16
+
+    # 第二个匿名请求是不同内部号：不会被当成重复请求吞掉
+    second = await request.execute(
+        agent_id=AGENT, cli="claude", reason="再换", now=NOW + 1
+    )
+    assert second["applied"] is True and second["duplicate"] is False
+    assert second["request_id"] != token
+
+    consumed = await consume.execute(
+        agent_id=AGENT, cli="claude", request_id=second["request_id"], requested_at=NOW + 1
+    )
+    assert consumed["consumed"] is True
+    # 同一内部号只消费一次
+    replay = await consume.execute(
+        agent_id=AGENT, cli="claude", request_id=second["request_id"], requested_at=NOW + 1
+    )
+    assert replay["consumed"] is False
+
+
 async def test_concurrent_newer_rotate_request_is_not_consumed() -> None:
     """旧请求消费时发现记录已被更新请求覆盖 → 保留新请求，下一轮再切一次。"""
     conversations = FakeConversations()

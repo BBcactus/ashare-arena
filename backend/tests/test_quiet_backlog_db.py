@@ -384,6 +384,51 @@ async def test_quiet_backlog_claimed_once_then_settled_on_completion() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_quiet_backlog_scan_skips_zero_severity_events() -> None:
+    """补看只认 `severity > 0`：手工种一条 severity=0 的 quiet skip 行，不得带出去。"""
+    agent_id = uuid4()
+    async with _session() as session:
+        store = SqlEventStore(session, event_receipts=True)
+        await _subscribe(store, agent_id)
+        publisher = PublishEvent(store, wake_cooldowns={"market.news_flash": 900})
+
+        up = await _publish(
+            publisher, agent_id, _at(DAY1, 23, 30), event_type="market.limit_up", key="q-up",
+            payload={"code": "600000", "name": "浦发银行"},
+        )
+        assert up.woken_agents == []
+        # 真实链路不会产生 severity=0 的 quiet skip；这里直接种行锁住 scan 的过滤。
+        quiet_zero = await _seed_event(
+            session, agent_id, event_type="market.limit_up", key="q-zero",
+            when=_at(DAY1, 23, 31), severity=0,
+        )
+        await session.execute(
+            insert(SubscriptionSkip).values(
+                agent_id=agent_id, event_id=quiet_zero, reason="quiet_hours"
+            )
+        )
+
+        morning = await _publish(
+            publisher, agent_id, _at(DAY2, 8, 5), event_type="schedule.pre_plan", key="morning",
+            payload={"plan": "今天只看不追高"},
+        )
+        assert morning.woken_agents == [agent_id]
+        claimed = await ClaimWakes(store).execute(
+            now=_at(DAY2, 8, 5), agent_id=agent_id, commit=False, limit=1,
+        )
+        _wake, run = claimed[0]
+        backlog = await ClaimQuietBacklog(store, max_items=10).execute(
+            agent_id, run_id=run.id, now=_at(DAY2, 8, 5)
+        )
+        assert backlog is not None
+        assert backlog.total == 1
+        assert [item.event_id for item in backlog.items] == [up.event.id]
+        # 零严重度那条仍未被读（scan 根本没选中它），也不会被结算成已读。
+        skips = {eid: delivered for eid, _, delivered in await _pending_skips(session, agent_id)}
+        assert skips[quiet_zero] is None
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_quiet_news_has_own_digest_and_is_not_repeated_in_backlog() -> None:
     agent_id = uuid4()
     async with _session() as session:

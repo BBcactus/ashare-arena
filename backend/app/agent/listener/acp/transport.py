@@ -196,6 +196,22 @@ class ModelResetFailed(AcpProtocolError):
     code = MODEL_RESET_FAILED_CODE
 
 
+#: 本轮有本地工具/出网限制、但 adapter 没有可用受限模式时 fail-closed 的错误码。
+PERMISSION_GATE_UNAVAILABLE_CODE = "permission_gate_unavailable"
+
+
+class PermissionGateUnavailable(AcpProtocolError):
+    """工具闸无法执行时不静默以 full 启动本轮（fail-closed）。
+
+    full 模式（Claude `bypassPermissions` / Codex `agent-full-access`）不会触发
+    `session/request_permission`，`local_tools_allowed=False` / `allow_web=False` 的闸
+    因此永远得不到执行。adapter 一个会逐请求审批的受限模式都没广告时，宁可拒跑也不
+    让限制被静默架空。
+    """
+
+    code = PERMISSION_GATE_UNAVAILABLE_CODE
+
+
 class AcpAdapterExited(RuntimeError):
     """adapter 在响应前退出。"""
 
@@ -516,6 +532,73 @@ def fallback_permission_mode(cli: str, available: Sequence[str]) -> str:
         if mode in have:
             return mode
     return ""
+
+
+def permission_gate_required(*, local_tools_allowed: bool, allow_web: bool) -> bool:
+    """本轮是否有限制必须先拿到 `session/request_permission` 才能执行。"""
+    return (not local_tools_allowed) or (not allow_web)
+
+
+def restricted_permission_mode(cli: str, available: Sequence[str]) -> str:
+    """挑一个**不是 full**、且仍会逐请求审批的已广告模式；没有返回空串。"""
+    have = set(available)
+    full = DEFAULT_FULL_PERMISSION_MODES.get(str(cli or ""))
+    for mode in PERMISSION_FALLBACK_ORDER.get(str(cli or ""), ()):
+        if mode == full:
+            continue
+        if mode in have:
+            return mode
+    return ""
+
+
+def gated_permission_request(
+    cli: str,
+    requested_mode: str,
+    requested_default: bool,
+    available: Sequence[str],
+    *,
+    local_tools_allowed: bool,
+    allow_web: bool,
+) -> tuple[str, bool, str]:
+    """限制轮把 full 请求换成受限模式，返回 `(请求模式, 是否默认请求, 降级说明)`。
+
+    - 无本地工具/出网限制，或请求的本来就不是 full → 原样返回，说明为空；
+    - 有限制且请求 full → 按 `PERMISSION_FALLBACK_ORDER` 选最宽的**非 full** 已广告
+      模式（`status=partial`，说明写明原因）；一个都没有就抛
+      `PermissionGateUnavailable`，绝不静默用 full 把闸架空。
+
+    降档后允许集自然落到 `allow_once`（`permission_allow_policy` 按受限模式判定），
+    这是预期：单次审批仍能放行工具，但不把一次批准偷换成持久 grant。
+    """
+    if not permission_gate_required(
+        local_tools_allowed=local_tools_allowed, allow_web=allow_web
+    ):
+        return requested_mode, requested_default, ""
+    full = DEFAULT_FULL_PERMISSION_MODES.get(str(cli or ""))
+    if not full or requested_mode != full:
+        return requested_mode, requested_default, ""
+    disabled = [
+        label
+        for label, allowed in (
+            ("本地工具已禁用", local_tools_allowed),
+            ("出网已关闭", allow_web),
+        )
+        if not allowed
+    ]
+    restricted = restricted_permission_mode(cli, available)
+    if not restricted:
+        raise PermissionGateUnavailable(
+            f"本轮{'、'.join(disabled)}：full 模式 {full!r} 不会触发 "
+            "session/request_permission，工具闸无法执行；adapter 广告的 availableModes"
+            f"（{','.join(available) or '无'}）里没有可用的受限模式，按 fail-closed "
+            "拒绝以 full 静默启动本轮"
+        )
+    detail = (
+        f"本轮{'、'.join(disabled)}：full 模式 {full!r} 不会触发 "
+        f"session/request_permission，工具闸无法执行；已改用受限模式 {restricted!r}"
+        "（工具请求逐次审批，只批 allow_once）"
+    )
+    return restricted, False, detail
 
 
 def tool_allowed(
@@ -2145,6 +2228,18 @@ async def run_acp_streaming(
             str(raw_modes.get("currentModeId") or "") if isinstance(raw_modes, Mapping) else ""
         )
         active_permission_mode = current_mode
+        # 本轮存在本地工具/出网限制时不得请求 full：full 模式不会触发
+        # `session/request_permission`，闸（本地工具/联网/SSRF）永远得不到执行。
+        gate_detail = ""
+        if requested_mode:
+            requested_mode, requested_default, gate_detail = gated_permission_request(
+                cli,
+                requested_mode,
+                requested_default,
+                available_permission_modes,
+                local_tools_allowed=local_tools_allowed,
+                allow_web=allow_web,
+            )
         if requested_mode:
             target_mode = requested_mode
             if not available_permission_modes:
@@ -2203,7 +2298,10 @@ async def run_acp_streaming(
                             f"adapter 实际 {current_mode!r}"
                         )
                     active_permission_mode = current_mode
-                    if target_mode == requested_mode:
+                    if gate_detail:
+                        permission_mode_status = "partial"
+                        permission_mode_detail = gate_detail
+                    elif target_mode == requested_mode:
                         permission_mode_status = "in_effect"
                         permission_mode_detail = ""
                     else:

@@ -779,6 +779,8 @@ async def _run_agent_turn(
             mcp_servers=servers,
             env={"FAKE_ACP_MODE": mode, "FAKE_DATE": date_text},
             timeout=90,
+            # 本链路只测承诺/议程产出；无限制轮才保持默认 full（受限轮会降档/fail-closed）。
+            allow_web=True,
             on_text=on_text,
             on_tool_call=on_tool_call,
             on_tool_result=on_tool_result,

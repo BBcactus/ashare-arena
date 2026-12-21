@@ -61,6 +61,9 @@ configs = [
 ]
 if MODE == "claude_full":
     modes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]
+elif MODE == "full_only":
+    # 只广告 full：受限轮（本地工具/出网限制）找不到会走 request_permission 的模式。
+    modes = ["bypassPermissions"]
 elif MODE in ("codex_partial", "auth"):
     modes = ["read-only", "workspace-write", "agent"]
 elif MODE == "notify":
@@ -276,6 +279,7 @@ async def test_native_runtime_reuses_single_process_and_session_across_turns(
         cwd=tmp_path,
         mcp_servers=arena_mcp_servers("http://127.0.0.1:8700", api_key="k", session_id="t1"),
         timeout=20,
+        allow_web=True,
         on_text=lambda t: _collect(texts, t),
         on_thinking=lambda t: _collect(thinking, t),
         on_tool_call=lambda p: _collect(tools, p),
@@ -308,7 +312,8 @@ async def test_native_runtime_reuses_single_process_and_session_across_turns(
     assert first.token_usage.context_size == 200000
     assert usages and usages[-1].context_used == 7000
 
-    # 第二轮同一 Agent 环境：必须复用同一个常驻进程与同一个 session
+    # 第二轮同一 Agent 环境、但 wake 变了（X-Arena-Session 从 t1 → t2）：必须复用
+    # 同一个常驻进程与同一个 session，并把新头重新下发给 adapter。
     second = await run_native_acp_streaming(
         cli="claude",
         command=command,
@@ -318,6 +323,7 @@ async def test_native_runtime_reuses_single_process_and_session_across_turns(
         resume_prompt="second resumed",
         mcp_servers=arena_mcp_servers("http://127.0.0.1:8700", api_key="k", session_id="t2"),
         timeout=20,
+        allow_web=True,
         on_text=lambda t: _collect(texts, t),
     )
     assert second.ok, second.stderr
@@ -333,6 +339,22 @@ async def test_native_runtime_reuses_single_process_and_session_across_turns(
             "options": {"settings": {"disableAllHooks": True}, "strictMcpConfig": True}
         }
     }
+    assert news[0]["params"]["mcpServers"][0]["headers"] == [
+        {"name": "Authorization", "value": "Bearer k"},
+        {"name": "X-Arena-Session", "value": "t1"},
+    ]
+    # 头变了 → 重走 session/resume，把本轮头（t2）交给 adapter
+    resumes = [
+        e
+        for e in evs
+        if e["event"] == "method" and e["method"] in ("session/resume", "session/load")
+    ]
+    assert len(resumes) == 1
+    assert resumes[0]["params"]["sessionId"] == first.session_id
+    assert resumes[0]["params"]["mcpServers"][0]["headers"] == [
+        {"name": "Authorization", "value": "Bearer k"},
+        {"name": "X-Arena-Session", "value": "t2"},
+    ]
     assert native_runtime_count() == 1
     assert seen_sessions[0] == first.session_id
 
@@ -340,6 +362,119 @@ async def test_native_runtime_reuses_single_process_and_session_across_turns(
     assert native_runtime_count() == 0
     evs = _events(_log_path(command))
     assert any(e["event"] == "eof" for e in evs)
+
+
+async def test_native_runtime_same_wake_reuses_session_without_reload(tmp_path: Path) -> None:
+    """同一 wake 连续两轮（挂载完全一致）：纯内存复用，不重发 new/load/resume。"""
+    command = _write_adapter(tmp_path, "claude_full")
+    mcp = arena_mcp_servers("http://127.0.0.1:8700", api_key="k", session_id="wake:same")
+    first = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="first",
+        cwd=tmp_path,
+        mcp_servers=mcp,
+        timeout=20,
+        allow_web=True,
+    )
+    assert first.ok, first.stderr
+    second = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="again",
+        cwd=tmp_path,
+        resume_session_id=first.session_id,
+        resume_prompt="again",
+        mcp_servers=mcp,
+        timeout=20,
+        allow_web=True,
+    )
+    assert second.ok, second.stderr
+    assert second.session_reused is True
+    assert second.session_id == first.session_id
+    methods = [e["method"] for e in _events(_log_path(command)) if e["event"] == "method"]
+    assert methods.count("session/new") == 1
+    assert "session/resume" not in methods
+    assert "session/load" not in methods
+    assert methods.count("session/prompt") == 2
+
+
+@pytest.mark.parametrize(
+    ("local_tools_allowed", "allow_web"),
+    [(True, False), (False, True), (False, False)],
+)
+async def test_native_runtime_restricted_turn_never_selects_full(
+    tmp_path: Path, local_tools_allowed: bool, allow_web: bool
+) -> None:
+    """有本地工具/出网限制时不得用 full（full 不发 request_permission，闸会失效）。"""
+    command = _write_adapter(tmp_path, "claude_full")
+    texts: list[str] = []
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="restricted turn",
+        cwd=tmp_path,
+        timeout=20,
+        local_tools_allowed=local_tools_allowed,
+        allow_web=allow_web,
+        on_text=lambda t: _collect(texts, t),
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode_requested != "bypassPermissions"
+    assert result.permission_mode == "auto"
+    assert result.permission_mode_status == "partial"
+    assert "full 模式" in result.permission_mode_detail
+    assert "工具闸无法执行" in result.permission_mode_detail
+    evs = _events(_log_path(command))
+    set_modes = [
+        e["params"]["modeId"]
+        for e in evs
+        if e["event"] == "method" and e["method"] == "session/set_mode"
+    ]
+    assert set_modes == ["auto"]
+    # 降档后允许集自然落到 allow_once（permission_allow_policy 按受限模式判定）。
+    assert "permission=opt-once" in "".join(texts)
+
+
+async def test_native_runtime_explicit_full_is_downgraded_when_restricted(
+    tmp_path: Path,
+) -> None:
+    """owner 显式选了 full 也一样：限制轮必须降档，不能静默绕开工具闸。"""
+    command = _write_adapter(tmp_path, "claude_full")
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="restricted turn",
+        cwd=tmp_path,
+        timeout=20,
+        permission_mode="bypassPermissions",
+        permission_mode_default=False,
+        allow_web=False,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "auto"
+    assert result.permission_mode_status == "partial"
+
+
+async def test_native_runtime_gate_without_restricted_mode_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """adapter 只广告 full：限制轮没有可用受限模式 → 明确错误码，绝不静默用 full。"""
+    command = _write_adapter(tmp_path, "full_only", cli="claude")
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="restricted turn",
+        cwd=tmp_path,
+        timeout=20,
+        allow_web=False,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.prompt_started is False
+    assert "full 模式" in result.stderr and "fail-closed" in result.stderr
+    methods = [e["method"] for e in _events(_log_path(command)) if e["event"] == "method"]
+    assert "session/prompt" not in methods
 
 
 async def test_native_runtime_default_full_downgrades_to_partial_when_not_advertised(
@@ -352,6 +487,7 @@ async def test_native_runtime_default_full_downgrades_to_partial_when_not_advert
         prompt="hi",
         cwd=tmp_path,
         timeout=20,
+        allow_web=True,
     )
     assert result.ok, result.stderr
     assert result.permission_mode_requested == "agent-full-access"
@@ -542,6 +678,8 @@ async def test_native_runtime_explicit_unadvertised_mode_fails_closed(
         timeout=10,
         permission_mode="agent-full-access",
         permission_mode_default=False,
+        # 无限制轮：显式未广告仍按原契约 fail-closed（有限制时另见 gate 用例）。
+        allow_web=True,
     )
     assert not result.ok
     assert "不在 adapter 广告的 availableModes" in result.stderr
@@ -603,6 +741,8 @@ async def test_native_runtime_auth_required_on_prompt_classified_as_auth(
         prompt="hi",
         cwd=tmp_path,
         timeout=20,
+        # 该用例只测 prompt 期 auth 归类：不设工具限制，避免受限轮在无 modes 时 fail-closed。
+        allow_web=True,
     )
     assert not result.ok
     assert result.error_code == "auth"
@@ -920,6 +1060,7 @@ async def test_selected_native_transport_runs_native_runtime_and_ignores_legacy_
             env={**base_env, "ARENA_SESSION": "wake:1", "ARENA_ACCESS": "full"},
             timeout=20,
             session_id="wake:1",
+            allow_web=True,
         ),
         sink,
         cancel_check=no_cancel,
@@ -932,6 +1073,7 @@ async def test_selected_native_transport_runs_native_runtime_and_ignores_legacy_
             env={**base_env, "ARENA_SESSION": "wake:2", "ARENA_ACCESS": "held"},
             timeout=20,
             session_id="wake:2",
+            allow_web=True,
         ),
         sink,
         cancel_check=no_cancel,

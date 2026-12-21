@@ -1146,7 +1146,14 @@ class RecallRoomMessage:
         if message is None or not room_message_recallable(message, actor):
             raise NotFound("消息不存在", code="room.message_not_found")
         if message.recalled_at is not None:
-            return {"message_id": message_id, "recalled_at": to_beijing_iso(message.recalled_at)}
+            cancelled = await self.repo.cancel_undispatched_room_queue_items(
+                room_id=room_id, message_id=message_id, at=now or datetime.now(UTC)
+            )
+            return {
+                "message_id": message_id,
+                "recalled_at": to_beijing_iso(message.recalled_at),
+                "cancelled_queue_item_ids": cancelled,
+            }
         moment = now or datetime.now(UTC)
         if message.created_at is not None:
             age = (moment - message.created_at).total_seconds()
@@ -1155,11 +1162,20 @@ class RecallRoomMessage:
         await self.repo.recall_message(
             room_id=room_id, message_id=message_id, at=moment, recalled_by=actor.audit_label
         )
+        # 撤回是纠错：各成员还没派发的房间队列项一并软取消，别让 agent 之后仍收到这条。
+        # 已 claimed/sent 的项不动（撤回不能假装打断正在派发的一轮）。
+        cancelled = await self.repo.cancel_undispatched_room_queue_items(
+            room_id=room_id, message_id=message_id, at=moment
+        )
         if self.digests is not None:
             await self.digests.redact_room_message(
                 room_id=room_id, seq=message_id, now=moment
             )
-        return {"message_id": message_id, "recalled_at": to_beijing_iso(moment)}
+        return {
+            "message_id": message_id,
+            "recalled_at": to_beijing_iso(moment),
+            "cancelled_queue_item_ids": cancelled,
+        }
 
 
 class AppendRoomAgentReply:
