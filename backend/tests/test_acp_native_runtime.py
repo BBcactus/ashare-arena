@@ -110,8 +110,11 @@ for raw in sys.stdin:
         auth = [{"id": "claude-login", "name": "Claude login", "type": "terminal"}]
         caps = {
             "mcpCapabilities": {"http": True},
-            "sessionCapabilities": {"resume": {}},
+            "sessionCapabilities": {"resume": {}, "close": {}},
         }
+        if MODE in ("no_resume", "no_resume_new_auth_once"):
+            # 无恢复能力：活跃会话头变化只能新建会话，历史会话恢复必须明确失败。
+            caps["sessionCapabilities"] = {"close": {}}
         if MODE in ("auth_required", "auth_prompt", "auth_required_resume"):
             caps["sessionCapabilities"]["systemPrompt"] = {}
         if MODE not in ("auth", "auth_required", "auth_prompt", "auth_required_resume"):
@@ -127,7 +130,15 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32000, "message": "Authentication required"}})
             continue
-        state["sid"] = "sess-native-" + MODE
+        if MODE in ("no_resume", "no_resume_new_auth_once", "load_fails"):
+            state["new_seq"] = state.get("new_seq", 0) + 1
+            if MODE == "no_resume_new_auth_once" and state["new_seq"] == 2:
+                send({"jsonrpc": "2.0", "id": mid, "error": {
+                    "code": -32000, "message": "Authentication required"}})
+                continue
+            state["sid"] = f"sess-native-{MODE}-{state['new_seq']}"
+        else:
+            state["sid"] = "sess-native-" + MODE
         result = {"sessionId": state["sid"], "configOptions": configs}
         if modes:
             result["modes"] = {
@@ -140,6 +151,15 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32000, "message": "Authentication required"}})
             continue
+        if MODE == "load_fails":
+            # 非认证错误：活跃会话的挂载刷新可以回退新建；历史会话必须明确失败。
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32000, "message": "session not resumable"}})
+            continue
+        if MODE == "resume_rejects_second" and params.get("sessionId") == "sess-A":
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32000, "message": "session not resumable"}})
+            continue
         state["sid"] = params.get("sessionId") or "sess-resumed"
         result = {"sessionId": state["sid"], "configOptions": configs}
         if modes:
@@ -148,6 +168,8 @@ for raw in sys.stdin:
                 "currentModeId": state["current_mode"],
             }
         send({"jsonrpc": "2.0", "id": mid, "result": result})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/set_mode":
         target = str(params.get("modeId") or "")
         if target not in modes:
@@ -421,9 +443,10 @@ async def test_native_runtime_restricted_turn_never_selects_full(
     )
     assert result.ok, result.stderr
     assert result.permission_mode_requested != "bypassPermissions"
-    assert result.permission_mode == "auto"
+    assert result.permission_mode == "default"
     assert result.permission_mode_status == "partial"
     assert "full 模式" in result.permission_mode_detail
+    assert "自动放行模式" in result.permission_mode_detail
     assert "工具闸无法执行" in result.permission_mode_detail
     evs = _events(_log_path(command))
     set_modes = [
@@ -431,7 +454,7 @@ async def test_native_runtime_restricted_turn_never_selects_full(
         for e in evs
         if e["event"] == "method" and e["method"] == "session/set_mode"
     ]
-    assert set_modes == ["auto"]
+    assert set_modes == ["default"]
     # 降档后允许集自然落到 allow_once（permission_allow_policy 按受限模式判定）。
     assert "permission=opt-once" in "".join(texts)
 
@@ -452,7 +475,7 @@ async def test_native_runtime_explicit_full_is_downgraded_when_restricted(
         allow_web=False,
     )
     assert result.ok, result.stderr
-    assert result.permission_mode == "auto"
+    assert result.permission_mode == "default"
     assert result.permission_mode_status == "partial"
 
 
@@ -474,7 +497,43 @@ async def test_native_runtime_gate_without_restricted_mode_fails_closed(
     assert result.prompt_started is False
     assert "full 模式" in result.stderr and "fail-closed" in result.stderr
     methods = [e["method"] for e in _events(_log_path(command)) if e["event"] == "method"]
+    assert "session/close" in methods
     assert "session/prompt" not in methods
+
+
+@pytest.mark.parametrize(
+    ("local_tools_allowed", "allow_web", "expected_mode"),
+    [(False, True, "read-only"), (True, False, "workspace-write")],
+)
+async def test_native_runtime_codex_restricted_downgrades_to_gate_compatible_mode(
+    tmp_path: Path,
+    local_tools_allowed: bool,
+    allow_web: bool,
+    expected_mode: str,
+) -> None:
+    """codex 三档广告：本地工具全禁 → read-only；仅禁网 → workspace-write。"""
+    command = _write_adapter(tmp_path, "codex_partial", cli="codex")
+    result = await run_native_acp_streaming(
+        cli="codex",
+        command=command,
+        prompt="restricted codex turn",
+        cwd=tmp_path,
+        timeout=20,
+        local_tools_allowed=local_tools_allowed,
+        allow_web=allow_web,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode_requested == expected_mode
+    assert result.permission_mode == expected_mode
+    assert result.permission_mode_status == "partial"
+    assert "自动放行模式" in result.permission_mode_detail
+    evs = _events(_log_path(command))
+    set_modes = [
+        e["params"]["modeId"]
+        for e in evs
+        if e["event"] == "method" and e["method"] == "session/set_mode"
+    ]
+    assert set_modes == [expected_mode]
 
 
 async def test_native_runtime_default_full_downgrades_to_partial_when_not_advertised(
@@ -770,6 +829,197 @@ async def test_native_runtime_resume_auth_required_classified_as_auth(
     methods = [e["method"] for e in _events(_log_path(command)) if e["event"] == "method"]
     assert methods == ["initialize", "session/resume"]
 
+
+def _servers(tag: str) -> list[dict[str, Any]]:
+    return arena_mcp_servers("http://127.0.0.1:8700", api_key="k", session_id=tag)
+
+
+def _prompt_text_of(event: dict[str, Any]) -> str:
+    text = ""
+    for block in event["params"].get("prompt") or []:
+        text += str(block.get("text") or "")
+    return text
+
+
+async def test_native_runtime_historical_session_resume_failure_is_not_silently_recreated(
+    tmp_path: Path,
+) -> None:
+    """历史会话（非 active）恢复失败必须 reuse_failed，不静默新建（P1-2）。"""
+    command = _write_adapter(tmp_path, "load_fails")
+    first = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="first",
+        cwd=tmp_path,
+        mcp_servers=_servers("t1"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert first.ok, first.stderr
+    a_id = first.session_id
+    # 再建会话 B：A 仍留在 self.sessions（历史会话），但 active 已变成 B。
+    second = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="second",
+        cwd=tmp_path,
+        mcp_servers=_servers("t2"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert second.ok, second.stderr
+    assert second.session_id != a_id
+    # 恢复历史会话 A：adapter load 非认证失败 → 必须明确 reuse_failed，不新建 C。
+    third = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="third",
+        cwd=tmp_path,
+        resume_session_id=a_id,
+        resume_prompt="resume A",
+        mcp_servers=_servers("t3"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert third.ok is False
+    assert third.error_code == "reuse_failed"
+    assert third.session_reused is False
+    assert third.session_created is False
+    assert "本轮未启动新会话" in third.stderr
+    evs = _events(_log_path(command))
+    news = [e for e in evs if e["event"] == "method" and e["method"] == "session/new"]
+    assert len(news) == 2  # 只有 A、B；A 恢复失败没有新建 C
+    prompts = [e for e in evs if e["event"] == "method" and e["method"] == "session/prompt"]
+    assert len(prompts) == 2
+
+
+async def test_native_runtime_active_header_refresh_load_failure_falls_back_to_new_session(
+    tmp_path: Path,
+) -> None:
+    """当前活跃会话换头时 load 非认证失败 → 回退新建会话（P1-4 分支覆盖）。"""
+    command = _write_adapter(tmp_path, "load_fails")
+    first = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="first",
+        cwd=tmp_path,
+        mcp_servers=_servers("t1"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert first.ok, first.stderr
+    second = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="second",
+        cwd=tmp_path,
+        resume_session_id=first.session_id,
+        resume_prompt="incremental",
+        mcp_servers=_servers("t2"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert second.ok, second.stderr
+    assert second.session_reused is False
+    assert second.session_created is True
+    assert second.session_id != first.session_id
+    evs = _events(_log_path(command))
+    news = [e for e in evs if e["event"] == "method" and e["method"] == "session/new"]
+    assert len(news) == 2  # A + 回退新建的 B
+    # 新建会话必须收到全量 prompt，不是续接用的增量 prompt
+    prompts = [e for e in evs if e["event"] == "method" and e["method"] == "session/prompt"]
+    assert "second" in _prompt_text_of(prompts[-1])
+    assert "incremental" not in _prompt_text_of(prompts[-1])
+
+
+async def test_native_runtime_active_header_refresh_without_resume_capability_creates_new_session(
+    tmp_path: Path,
+) -> None:
+    """adapter 无恢复能力：活跃会话换头 → 新建会话，prompt 用全量而非增量（P1-4 分支）。"""
+    command = _write_adapter(tmp_path, "no_resume")
+    first = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="first",
+        cwd=tmp_path,
+        mcp_servers=_servers("t1"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert first.ok, first.stderr
+    second = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="full prompt body",
+        cwd=tmp_path,
+        resume_session_id=first.session_id,
+        resume_prompt="incremental-only",
+        mcp_servers=_servers("t2"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert second.ok, second.stderr
+    assert second.session_reused is False
+    assert second.session_created is True
+    assert second.session_id != first.session_id
+    evs = _events(_log_path(command))
+    news = [e for e in evs if e["event"] == "method" and e["method"] == "session/new"]
+    assert len(news) == 2
+    assert "session/resume" not in [e["method"] for e in evs if e["event"] == "method"]
+    prompts = [e for e in evs if e["event"] == "method" and e["method"] == "session/prompt"]
+    text = _prompt_text_of(prompts[-1])
+    assert "full prompt body" in text
+    assert "incremental-only" not in text
+
+
+async def test_native_runtime_failed_new_session_keeps_old_record_for_retry(
+    tmp_path: Path,
+) -> None:
+    """换头新建会话失败（auth）不得先删旧记录：重试仍能走到新建，而不是 reuse_unsupported（P1-3）。"""
+    command = _write_adapter(tmp_path, "no_resume_new_auth_once")
+    first = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="first",
+        cwd=tmp_path,
+        mcp_servers=_servers("t1"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert first.ok, first.stderr
+    a_id = first.session_id
+    failed = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="second",
+        cwd=tmp_path,
+        resume_session_id=a_id,
+        resume_prompt="incremental",
+        mcp_servers=_servers("t2"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert failed.ok is False
+    assert failed.error_code == "auth"
+    retry = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="third",
+        cwd=tmp_path,
+        resume_session_id=a_id,
+        resume_prompt="incremental",
+        mcp_servers=_servers("t3"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert retry.ok, retry.stderr
+    assert retry.error_code == ""
+    assert retry.session_reused is False
+    assert retry.session_created is True
+    assert retry.session_id != a_id
+    evs = _events(_log_path(command))
+    news = [e for e in evs if e["event"] == "method" and e["method"] == "session/new"]
+    assert len(news) == 3  # A 成功、第二次 auth 失败、重试成功
 
 
 async def test_native_runtime_cancel_streams_and_connection_stays_reusable(
