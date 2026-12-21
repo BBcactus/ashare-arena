@@ -1,6 +1,6 @@
 /**
  * 管理员账号页纯函数（T3.4，parity #22）：
- * 旧 `pages/admin/AdminAdminsPage.tsx` 的展示口径、保护阈值与文案原样保留，
+ * 展示口径、保护阈值与文案沿用旧版管理员账号页，
  * 不依赖 React / 请求层，SSR 测试可直接断言。
  *
  * 阈值与后端 `backend/app/identity/api/admin_admin_routes.py` 对齐：

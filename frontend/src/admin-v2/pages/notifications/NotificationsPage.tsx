@@ -1,7 +1,7 @@
 /**
  * 通知通道页（T3.1 / parity #17，路由 `/admin-v2/notifications`）。
  *
- * 结构（从旧 `pages/admin/AdminNotificationsPage.tsx` 迁移，严格按设计文档 §5.4）：
+ * 结构（从旧版通知通道页迁移，严格按设计文档 §5.4）：
  * 1. `PageHeader`：标题 + 数据新鲜度 + 主操作「发送测试通知」（需 `notification:notification:write`）；
  * 2. `NotificationsStats`：总数/未读 KPI + 按类型/级别/通道 BarList；卡头写明统计口径
  *    （后端 `/stats` 只按 since/until 统计全站，不随收件人/类型/级别/已读/通道筛选变化）；

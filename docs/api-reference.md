@@ -244,7 +244,7 @@ code_anchor: [backend/app]
 
 > 全站视角（`notification.md` §5.1）：管理后台检索、统计、通道状态与链路自检。
 > 权限点 `notification:notification:read`（GET 三个）/ `notification:notification:write`（POST /test）。
-> 页面 `/admin/notifications`（`frontend/src/pages/admin/AdminNotificationsPage.tsx`）。
+> 页面 `/admin/notifications`（`frontend/src/admin-v2/pages/notifications/NotificationsPage.tsx`）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -956,7 +956,7 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 
 ### 管理端数据健康（/admin/data-health，只有管理后台能读）
 
-> 页面 `/admin/data-health`（`frontend/src/pages/admin/AdminDataHealthPage.tsx`），口径见 `admin-console.md` §3.5a / §四。读 `config:param:read`、写 `config:param:write`；不新增权限点、不新增迁移。
+> 页面 `/admin/data-health`（`frontend/src/admin-v2/pages/data-health/DataHealthPage.tsx`），口径见 `admin-console.md` §3.5a / §四。读 `config:param:read`、写 `config:param:write`；不新增权限点、不新增迁移。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -968,7 +968,7 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 
 ### 管理端事件（/admin/events，只有管理后台能读）
 
-> 页面 `/admin/events`（`frontend/src/pages/admin/AdminEventsPage.tsx`），口径见 `admin-console.md` §3.6。读走 `event:stream:read`、重放走 `event:stream:replay`、死信处置走 `event:dlq:write`；**订阅只读，没有写端点**（改 `on`/`where`/`priority`/`budget` 跳 Agent 详情）。
+> 页面 `/admin/events`（`frontend/src/admin-v2/pages/events/EventsPage.tsx`），口径见 `admin-console.md` §3.6。读走 `event:stream:read`、重放走 `event:stream:replay`、死信处置走 `event:dlq:write`；**订阅只读，没有写端点**（改 `on`/`where`/`priority`/`budget` 跳 Agent 详情）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|

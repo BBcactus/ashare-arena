@@ -28,7 +28,7 @@ structured-value  switch  table  tabs  textarea  tooltip
 `search-input.tsx`（带清除按钮的搜索框，S6 统一）、`segmented-control.tsx`（分段控件，S6 统一）、
 `select.tsx` / `checkbox.tsx`（原生 `<select>` / `<input type="checkbox">` 的统一外观，W5 新增：
 原生元素自己的标签、键盘和表单语义不动，少量固定选项的表单字段别再各页手写原生控件；
-选项多、要搜索或分组时用 `components/admin/option-picker.tsx`，不要混用两套）。
+选项多、要搜索或分组时用 `Popover` + `Command` 搜索单选（v2 页面沿用各自 `OptionPicker`），不要混用两套）。
 
 管理后台 v2（`frontend/src/admin-v2/ui/`）在基础组件上再加一层页面级封装（`DataTable`、`PageHeader`、`FilterBar`、`AsyncContent`/`StatePage`、`StatusBadge`、`ConfirmDialog`、`FormSheet`/`DetailSheet`）。其中 `AdminMarkdown` 包装共享 `components/ui/markdown.tsx`，把标题整体降一级（h1→h2、h2→h3、h3→h4）以保证页面唯一 h1，同时保留 GFM 表格与任务列表；v2 页面正文/详情统一用它。后台 v2 作用域类（`frontend/src/index.css`）只在 `.admin-v2` 子树内补齐对比度：`.admin-v2` / `.dark.admin-v2` 覆盖 `--destructive`/`--destructive-foreground`（浅色红 600+白字、深色 red-400+深色前景，避免通用 destructive 在白底 ≈3.76:1 或近黑底 ≈1.99:1）；`.admin-v2:not(.dark)` 另覆盖 `--muted-foreground`（42%，对白/muted ≥5.1）和 `.text-up`/`.text-down`（深红/深绿 ≥4.9）；`StatusBadge` 浅色状态字用 700 色、深色 400，均 ≥4.5。不作用于主应用与旧 `/admin`。
 

@@ -4,7 +4,7 @@ aliases: [admin-console-redesign-research, 开源后台调研]
 status: living
 updated: 2026-12-21
 tags: [doc/design, domain/admin, doc/research]
-code_anchor: [frontend/src/pages/admin, frontend/src/components/admin]
+code_anchor: [frontend/src/admin-v2]
 ---
 
 

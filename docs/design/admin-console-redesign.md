@@ -4,7 +4,7 @@ aliases: [admin-console-redesign, admin-v2, 管理后台重构设计]
 status: draft
 updated: 2026-12-21
 tags: [doc/design, domain/admin, domain/frontend]
-code_anchor: [frontend/src/pages/admin, frontend/src/components/admin, frontend/src/lib/admin-api.ts]
+code_anchor: [frontend/src/admin-v2, frontend/src/lib/admin-api.ts]
 ---
 
 

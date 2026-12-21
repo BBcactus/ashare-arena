@@ -77,7 +77,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ## 二、页面结构
 
-> 现行实现是 v2（`/admin-v2/*`，`frontend/src/admin-v2/`）：路由元数据在 `routes.tsx`（24 条：19 个侧栏项 + 5 个隐藏路由），懒加载注册在 `page-registry.ts`，`src/App.tsx` 把 `/admin-v2/*` 与旧 `/admin/*`（含 `/admin/login`、`/admin/403`）都挂到同一个 `AdminV2App`，内链与 401/403 回跳跟随触发前缀（T5.1 切换）。设计依据 `design/admin-console-redesign.md`，任务进度 `plan/admin-console-redesign-plan.md`，T4.2 权限/可访问性/响应式 sweep 记录见 `plan/admin-console-t4.2-sweep.md`。旧 `pages/admin` 文件保留到 T5.2 清理但不再挂载（v1 历史注记见本节末）。
+> 现行实现是 v2（`/admin-v2/*`，`frontend/src/admin-v2/`）：路由元数据在 `routes.tsx`（24 条：19 个侧栏项 + 5 个隐藏路由），懒加载注册在 `page-registry.ts`，`src/App.tsx` 把 `/admin-v2/*` 与旧 `/admin/*`（含 `/admin/login`、`/admin/403`）都挂到同一个 `AdminV2App`，内链与 401/403 回跳跟随触发前缀（T5.1 切换）。设计依据 `design/admin-console-redesign.md`，任务进度 `plan/admin-console-redesign-plan.md`，T4.2 权限/可访问性/响应式 sweep 记录见 `plan/admin-console-t4.2-sweep.md`。T5.2 已删除旧 v1 admin 页面/组件文件（`pages/admin`、`components/admin` 与仅旧页使用的测试；v1 历史注记见本节末）。
 >
 > **双前缀入口**：下表 `/admin-v2/*` 路径把前缀换成 `/admin/*`（含查询参数/锚点）落到同一 v2 路由，旧书签/深链不改写地址；例如 `/admin/agents/z?tab=memory` → `/admin-v2/agents/z?tab=memory` 同页。
 
@@ -125,7 +125,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 **侧栏权限点**：总览/排行榜/策略管理无路由权限门槛（策略写操作后端同样只认后台会话、未挂 `require_admin`，低权限只读角色可写是既有缺口，见 plan §4）；账户与本金池 `account:account:read`；比赛 `contest:contest:read`；用户 `identity:user:read`；Agent 管理/详情/Agent 任务/记忆主题 `agent:agent:read`；上下文会话 `agent:prompt:read`；配置中心/数据健康 `config:param:read`；风控与运维 `risk:param:write`；数据接口 `datasource:endpoint:read`；任务 `task:job:read`；事件 `event:stream:read`；通知通道/渠道连接 `notification:notification:read`；审计 `audit:log:read`；管理员账号 `*`。
 
-### 2.2 v1 历史注记（旧 `/admin` 页面文件已不再挂载，保留到 T5.2 清理）
+### 2.2 v1 历史注记（旧 `/admin` 文件已在 T5.2 删除）
 
 ```
 /admin (AdminLayout：左侧 rail + 顶栏[当前页标题/说明 / 全局搜索 AdminCatalogSearch / 角色与管理信息])
@@ -136,7 +136,7 @@ POST /api/v1/admin/auth/login  {username, password}
 └─ /admin/403 · 404
 ```
 
-旧实现用 `AdminGuard` + `AdminLayout` 和 `components/admin/admin-catalog-search.tsx`（`lib/admin-catalog.ts`）全局搜页面/配置项/数据接口端点（`?focus=` 定位）；旧页面依赖 `components/admin/` 的 `DataTable` 与 `liveRefreshOptions()`（10s 固定轮询）。这些实现文件保留到 T5.2 清理；T5.1 起旧 `/admin/*` 已指向 v2、不再挂载旧页；新开发一律按 v2 约定并写 `/admin-v2/*`。
+旧实现用 `AdminGuard` + `AdminLayout` 与后台专用 `admin-catalog-search`/`admin-nav` 组件（`lib/admin-catalog.ts`）全局搜页面/配置项/数据接口端点（`?focus=` 定位）；旧页面依赖后台旧 `DataTable` 与 `live-refresh` 的 10s 固定轮询。T5.1 起旧 `/admin/*` 已指向 v2、不再挂载旧页；T5.2 已删除旧页面/组件文件与仅旧页测试（隔离门禁改为断言旧目录不存在）；新开发一律按 v2 约定并写 `/admin-v2/*`。
 
 ## 三、模块设计
 
@@ -255,9 +255,8 @@ POST /api/v1/admin/auth/login  {username, password}
 - 每次变更写 `audit_log`：`action=config.update`，`detail={key, old, new}`。
 - **已落地（切片 C）**：`system` 域 `ConfigRepositoryPort`（domain）+ `ListConfig / SetConfig / ConfigHistory / RollbackConfig`（application）+ `SqlConfigRepository`（infrastructure）+ `GET/PUT /api/v1/admin/config*`（api）；历史不另建表，直接读 `audit_log` 的 `config.update` 链（版本号 = 审计行 id），回滚本身也写一条新审计；`old_value` 乐观锁冲突回 409；`risk.kill_switch` 等保留键只读（由风控页维护，直接改原始 JSON 会破坏其状态机与审计链）。
 - **搜索 + 定位 + 实时刷新（2026-12-21）**：
-  - URL 参数 `q`（搜索名称 / key / 说明，匹配不到走 `EmptyState` 并可清除搜索）与 `focus=<key>`（行高亮 + 滚动居中 + 标「已定位」）；后台顶部全局搜索直达 `/admin/config?q=<key>&focus=<key>`。
-  - 页面可见时每 **10s** 轮询（`components/admin/live-refresh.tsx` `liveRefreshOptions()`：`document.visibilityState !== "visible"` 暂停，切回 `refetchOnWindowFocus` 立即重取，断网恢复重取），工具栏显示「上次更新 HH:mm:ss / 更新中… / 刷新失败」；页面切后台不耗后端请求。
-  - 保存与回滚 `onSuccess` 先用返回值 `setQueryData` 替换当前分组里的该行（不等下一次轮询），再 `invalidateQueries(["admin","config"])` 与后端对账；成功 toast 使用返回条目的 key 取名。失败留在编辑弹窗内联报错。
+  - 现行 v2（`admin-v2/pages/config/ConfigPage.tsx`）：`?group=` 分组 + `?q=` 搜索（空态 `EmptyState` 可清除）；不轮询，聚焦刷新 + 手动刷新，工具栏 `LastUpdated` 显示「更新于 HH:mm:ss」（超 2× 间隔标 stale）。旧 v1 的 `?focus=` 行高亮与 10s 轮询未迁（T4.1 核对取舍，见 plan §4）。
+  - 保存与回滚 `onSuccess` 用返回值 `setQueryData` 回显该行并 toast 一次，再按 `admin-v2/api/invalidate.ts` 失效对应 query；失败留在编辑 `FormSheet` 内联报错（丢失败错误统一 `adminErrorMessage`）。
 
 ### 3.4 风控与运维（risk + system）
 
@@ -319,7 +318,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - 采集任务与 `collection-schedule.md` 的进程 / 时间轴 / 锁租约一一对应。
 - 频率下调保护：低于数据源限流下限时禁止保存（`config` 范围校验）。
 
-> **已落地（2026-11-22，基础版）**：`/admin/datasources` 页面 + `GET/PUT /api/v1/admin/datasources*`（`backend/app/system/domain/datasource.py` 注册表、`application/datasources.py` 五个用例、`api/admin_datasource_routes.py`、`frontend/src/pages/admin/AdminDatasourcesPage.tsx`）。
+> **已落地（2026-11-22，基础版）**：`/admin/datasources` 页面 + `GET/PUT /api/v1/admin/datasources*`（`backend/app/system/domain/datasource.py` 注册表、`application/datasources.py` 五个用例、`api/admin_datasource_routes.py`、`frontend/src/admin-v2/pages/datasources/DatasourcesPage.tsx`）。
 >
 > - **端点清单是代码注册表**（35 项：22 个 daily + 7 个周期 + 6 个按需，2026-12-12 核），不建表、不加迁移：它描述的是「采集架构里真实存在的端点」，不是运营数据。可调参数（`enabled/interval_seconds/timeout_ms/max_retries/degradation`）才落 `config` 表 `collection.*`，复用配置中心的乐观锁 / 审计 / 回滚。**新增端点只加一条 `EndpointSpec` 就自动出现在页面上**（`ListDatasources` 遍历注册表、`build_item` 给出默认值 / 可编辑项 / 上下限），前端不用改。
 > - **时点不可改**：盘后任务时点是交易所规则（涨停池 15:05；龙虎榜盘后当晚陆续发布，17:00 起每 5 分钟轮询到 20:00）与 `collection-schedule.md` 铁律，改动它属于改文档而不是改参数，所以注册表里只暴露为非可调字段。
@@ -330,7 +329,7 @@ POST /api/v1/admin/auth/login  {username, password}
 > - **竞价过程帧开关可见性 + 搜索定位 + 实时刷新（2026-12-21，item 578）**：
 >   - 端点行第二行显式标出状态：`已启用 / 已暂停` + `默认开 / 默认关`（默认值来自 `defaults.enabled`，说明是否覆盖了注册表默认），功能模块列显示 `note`（如 `auction_process`：「09:15–09:25 竞价过程逐帧采集，只交易时段；默认关，在「数据接口」页打开即时生效，不需要改 env / 重启」）；行 opacity 不再作为唯一状态提示。
 >   - 支持 `?q=` 搜索（端点 id / 功能名 / 说明 / 数据源 / 备注 / 任务名 / 配置键 / 启用状态词，空态 `EmptyState` 可清除）与 `?focus=<id>`（行 `bg-accent/60 + ring-2 ring-primary` 高亮居中 + 标「已定位」）；全局搜索/入口卡直达 `/admin/datasources?focus=auction_process`。
->   - **开关二次确认**：点暂停/恢复不直接发 PUT，先开 `DatasourceToggleConfirm`（`components/admin/datasource-toggle-dialog.tsx` + 纯函数 `lib/datasource-toggle.ts` `planDatasourceToggle`）：显示「已暂停 → 已启用（默认关）」、默认值是否被覆盖、立即生效说明与 `note`；失败（权限/409/网络）留在弹窗内联 `ErrorState`、主按钮变「重试」、可取消恢复；成功即时用 PUT 返回值 `setQueryData` 回显该行并 toast 一次，再 invalidate。
+>   - **开关二次确认**：点暂停/恢复不直接发 PUT，先开确认框（v2 `DatasourcesPage` 端点开关确认框 + 共用纯函数 `lib/datasource-toggle.ts` `planDatasourceToggle`，原 v1 `DatasourceToggleConfirm` 文案/请求体/403 语义已在 v2 测试补齐）：显示「已暂停 → 已启用（默认关）」、默认值是否被覆盖、立即生效说明与 `note`；失败（权限/409/网络）留在弹窗内联 `ErrorState`、可取消恢复；成功即时用 PUT 返回值 `setQueryData` 回显该行并 toast 一次，再失效列表与健康 query。
 >   - **实时刷新**：列表与健康看板 10s 轮询（页面隐藏暂停、切回 focus 立即重取），工具栏显示「上次更新 HH:mm:ss / 更新中… / 刷新失败」；同一浏览器其它页面或别处改动最迟约 10s 反映。
 >   - 导航「平台」组把「配置中心」「数据接口」提到最前：`config` 描述写明可调参数/搜索，`datasources` 描述写明采集开关（含竞价过程帧 `auction_process`）；Dashboard 增加「配置与采集入口」卡（配置中心、数据接口、竞价过程帧直达）；`UserMenu` 增加「管理后台」入口。
 
@@ -414,7 +413,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - 前端只在 `capital_account` 孤儿异常行上给「归档该账户」按钮，二次确认里逐项列上面这些事实；服务端重新算一遍守卫，不信任前端传的预览。
 - **归档即出列（2026-12-12，item 500）**：孤儿统计与异常明细只取 `archived_at IS NULL`。归档后再体检，这条不再计入 `orphans.capital_account`、不再出现在异常清单，按钮随行消失；想恢复仍可直接把 `archived_at` 置空（行没删）。
 
-> **已落地（2026-11-23）**：`backend/app/system/domain/data_health.py`（表清单 + 判定 + 文案）、`infrastructure/data_health_repository.py`（一条 `UNION ALL` 查 23 张表）、`application/data_health.py`（`GetDataHealth`）、`api/admin_data_health_routes.py`、`frontend/src/pages/admin/AdminDataHealthPage.tsx`。真库实测一次抓出五类问题：`kline_daily` 等停在 11-19（落后 1 个交易日）、`sector_daily` 11-20 只有 996/1205 行、`zt_pool` 等 5 张表 11-21（周六）有数据、`principal` 67 行中 60 行无引用、`capital_account #1` 的 principal 不存在却挂 997,849.98 元。
+> **已落地（2026-11-23）**：`backend/app/system/domain/data_health.py`（表清单 + 判定 + 文案）、`infrastructure/data_health_repository.py`（一条 `UNION ALL` 查 23 张表）、`application/data_health.py`（`GetDataHealth`）、`api/admin_data_health_routes.py`、`frontend/src/admin-v2/pages/data-health/DataHealthPage.tsx`。真库实测一次抓出五类问题：`kline_daily` 等停在 11-19（落后 1 个交易日）、`sector_daily` 11-20 只有 996/1205 行、`zt_pool` 等 5 张表 11-21（周六）有数据、`principal` 67 行中 60 行无引用、`capital_account #1` 的 principal 不存在却挂 997,849.98 元。
 
 ### 3.6 事件管理（shared/events）
 
@@ -429,7 +428,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 - **事件 payload 只当数据不当指令**（`security.md` §六），后台渲染一律转义。
 
-> **已落地（2026-11-22，基础版）**：`/admin/events` 页面 + `GET/POST /api/v1/admin/events*`（`backend/app/shared/events/domain/admin.py` 口径、`domain/matching.py` 匹配规则、`application/admin.py` 六个用例、`api/admin_events_routes.py`、`frontend/src/pages/admin/AdminEventsPage.tsx`）。**不新增权限点、不新增迁移、不新增事件类型**。
+> **已落地（2026-11-22，基础版）**：`/admin/events` 页面 + `GET/POST /api/v1/admin/events*`（`backend/app/shared/events/domain/admin.py` 口径、`domain/matching.py` 匹配规则、`application/admin.py` 六个用例、`api/admin_events_routes.py`、`frontend/src/admin-v2/pages/events/EventsPage.tsx`）。**不新增权限点、不新增迁移、不新增事件类型**。
 >
 > - **重放不走 `PublishEvent`，但复用它的匹配规则**：`PublishEvent` 在 `dedupe_key` 命中时会提前返回（幂等语义），而重放恰恰要绕开那条路——对既有事件重新匹配、复位/新建唤醒项。所以把 `match_type` + `where` + 定向 `target_agent_id` + 回灌防护抽到 `domain/matching.py`，发布与重放共用一份算法；重放**不套每日预算与合并**（人的显式决定不该被预算裁掉，也不该被同类事件合并掉），但保留 60s 回灌防护——它是安全边界，不是礼貌。
 > - **投递三档的判定在 domain**：`pending = queued/claimed/running`、`delivered = done/coalesced`、`failed = dead`，另加 `discarded`；**没见过的状态落 `unknown` 而不是硬塞进三档**——把未知状态算成 pending，会让后台在真出事时看起来一切正常。丢弃是**状态迁移**（dead → `discarded`，`wake_queue.status` 是 TEXT，无迁移），事件与唤醒项都不删行。
@@ -438,7 +437,7 @@ POST /api/v1/admin/auth/login  {username, password}
 > - **手动发事件只放行 P0/P1**：P2 是「合并后再唤醒」的噪音级事件，人工制造它没有意义；`body.origin` 被忽略并强制 `admin:{admin_user.id}`，否则后台事件能冒充 `rule` / `agent:{id}`，回灌防护与审计口径同时失真。发布后仍走 `PublishEvent` 的类型注册 / 预算 / 合并 / 回灌全流程。
 > - **未做**：订阅的**写**入口（改 `on` / `where` / `priority` / `budget` 仍跳 Agent 详情，本片只做只读）。
 
-> **已落地（2026-11-22，订阅查看 / 跨 agent 反查）**：`/admin/events` 的「订阅」tab + `GET /api/v1/admin/events/subscriptions`、`GET /api/v1/admin/events/subscriptions/{agent_id}`（`backend/app/shared/events/application/admin.py` 的 `ListSubscriptions` / `GetSubscription`、`domain/matching.py` 的 `subscription_covers` / `expand_patterns`、`infrastructure/directory.py` 的 `SqlAgentDirectory`、`frontend/src/pages/admin/AdminEventsPage.tsx` 的 `SubscriptionsTab`）。**不加权限点（复用 `event:stream:read`）、不加迁移**。
+> **已落地（2026-11-22，订阅查看 / 跨 agent 反查）**：`/admin/events` 的「订阅」tab + `GET /api/v1/admin/events/subscriptions`、`GET /api/v1/admin/events/subscriptions/{agent_id}`（`backend/app/shared/events/application/admin.py` 的 `ListSubscriptions` / `GetSubscription`、`domain/matching.py` 的 `subscription_covers` / `expand_patterns`、`infrastructure/directory.py` 的 `SqlAgentDirectory`、`frontend/src/admin-v2/pages/events/EventsPage.tsx` 的 `SubscriptionsTab`）。**不加权限点（复用 `event:stream:read`）、不加迁移**。
 >
 > - **`event_type` 过滤必须走 `match_subscription`，不能落成 SQL 精确匹配**：`wake_policy.on` 支持 `market.*` 通配，`on @> '["market.limit_up"]'` 会把通配订阅漏掉——排查「这条事件为什么没唤醒任何人」时给出「没人订阅」是最坏的错误答案。`subscription_covers(policy, event_type)` 构造一条只含类型的探针事件交给同一份算法，通配规则只有 `domain/matching.py` 一处。
 > - **探针刻意抹掉 `where`**：`where` 的条件要落在**具体事件的 payload** 上（`change_pct >= 9.5` 之类），清单页只有「类型」没有「那条事件」。抹掉 `where` 意味着带条件的订阅照样出现在清单里、条件原样随行返回，由管理员自己判断；**不抹掉就会让这类订阅静默消失**，比多显示一行危险得多。定向 / 回灌防护靠探针的空 payload 与 `admin:subscription-probe` origin 恒为 False。
@@ -452,7 +451,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.7 审计日志（audit）
 
-> **已落地（2026-11-22，只读检索 + trace 视图 + 导出 + 来源 IP）**：`/admin/audit` 页面 + `GET /api/v1/admin/audit`、`GET /api/v1/admin/audit/trace/{trace_id}`、`GET /api/v1/admin/audit/export`（`backend/app/system/api/admin_audit_routes.py` + `frontend/src/pages/admin/AdminAuditPage.tsx` / `AdminAuditTraceSheet.tsx`）。检索与 trace 读 `audit:log:read`；导出读 `audit:log:export`（本片唯一新增权限点，由迁移 `20261203_audit_client` 授予 `operator` / `super_admin`）。服务端真分页：`total` 与数据页同一条 where，`page` 越界收敛到最后一页。
+> **已落地（2026-11-22，只读检索 + trace 视图 + 导出 + 来源 IP）**：`/admin/audit` 页面 + `GET /api/v1/admin/audit`、`GET /api/v1/admin/audit/trace/{trace_id}`、`GET /api/v1/admin/audit/export`（`backend/app/system/api/admin_audit_routes.py` + `frontend/src/admin-v2/pages/audit/AuditPage.tsx` / `AuditTraceSheet.tsx`）。检索与 trace 读 `audit:log:read`；导出读 `audit:log:export`（本片唯一新增权限点，由迁移 `20261203_audit_client` 授予 `operator` / `super_admin`）。服务端真分页：`total` 与数据页同一条 where，`page` 越界收敛到最后一页。
 
 | 功能 | 说明 | 现状 |
 |---|---|---|
@@ -492,7 +491,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - 不能删除自己、不能降级最后一个 `super_admin`。
 - 所有账号操作写审计。
 
-> **已落地（2026-11-22）**：`/admin/admins` 页面 + `GET/POST/PUT/DELETE /api/v1/admin/admins*`（`backend/app/identity/application/admin_accounts.py` 六个用例、`infrastructure/admin_repository.py` 补 `update_user` / `delete_user` / `count_active_super_admins`、`api/admin_admin_routes.py`、`frontend/src/pages/admin/AdminAdminsPage.tsx`）。**不新增权限点、不新增迁移**：端点全部走 `SuperAdminDep`（`require_admin("*")`），`admin:user:*` 由 `super_admin` 的 `*` 通配覆盖。两条硬约束在域用例内判定（`admin.cannot_delete_self` / `admin.last_super_admin`），约束触发的拒绝也落 `result="failure"` 审计；重置密码强制 `must_change_password` 并撤销该管理员全部会话，临时明文只出现一次。前端对「自己」与「最后一个启用中的超管」先禁用按钮，后端校验才是准绳。角色清单随列表响应返回，前端不再单独拉一次。
+> **已落地（2026-11-22）**：`/admin/admins` 页面 + `GET/POST/PUT/DELETE /api/v1/admin/admins*`（`backend/app/identity/application/admin_accounts.py` 六个用例、`infrastructure/admin_repository.py` 补 `update_user` / `delete_user` / `count_active_super_admins`、`api/admin_admin_routes.py`、`frontend/src/admin-v2/pages/admins/AdminsPage.tsx`）。**不新增权限点、不新增迁移**：端点全部走 `SuperAdminDep`（`require_admin("*")`），`admin:user:*` 由 `super_admin` 的 `*` 通配覆盖。两条硬约束在域用例内判定（`admin.cannot_delete_self` / `admin.last_super_admin`），约束触发的拒绝也落 `result="failure"` 审计；重置密码强制 `must_change_password` 并撤销该管理员全部会话，临时明文只出现一次。前端对「自己」与「最后一个启用中的超管」先禁用按钮，后端校验才是准绳。角色清单随列表响应返回，前端不再单独拉一次。
 
 ### 3.10 Dashboard 总览
 
@@ -735,14 +734,14 @@ admin_session(
 
 ## 六、前端实现约定
 
-> 现行约定针对 v2（`frontend/src/admin-v2/`）。旧 `/admin` 实现约定见 §2.2 历史注记，T5.1 切换后由 T5.2 清理。
+> 现行约定针对 v2（`frontend/src/admin-v2/`）。旧 v1 `/admin` 实现约定见 §2.2 历史注记；旧页面/组件文件已在 T5.2 删除。
 
 | 项 | 规则 |
 |---|---|
-| 路由 | `react-router` 嵌套路由挂 `/admin-v2/*`（`admin-v2/App.tsx`）；24 条元数据在 `admin-v2/routes.tsx`（`name`/`path`/分组/Tab/权限/面包屑/`detailPath`），页面懒加载映射在 `admin-v2/page-registry.ts`；`login`/`403` 独立壳外，其余包 `RequireAdminV2 → AdminShell`；末位 `*` 进 `NotFoundPage`。旧 `/admin/*` 路由与入口不动（T5.1 才切） |
+| 路由 | `react-router` 嵌套路由挂 `/admin-v2/*`（`admin-v2/App.tsx`）；24 条元数据在 `admin-v2/routes.tsx`（`name`/`path`/分组/Tab/权限/面包屑/`detailPath`），页面懒加载映射在 `admin-v2/page-registry.ts`；`login`/`403` 独立壳外，其余包 `RequireAdminV2 → AdminShell`；末位 `*` 进 `NotFoundPage`。T5.1 起 `/admin/*` 同挂 `AdminV2App`（前缀感知内链/401/403 回跳）；T5.2 已删旧 v1 页面/组件文件 |
 | 守卫 | `RequireAdminV2` 复用 `adminMeQueryOptions`（同一 Cookie 会话，不重复请求）：401 → `/admin-v2/login?next=`（只接受站内路径，拒 `//` 与绝对 URL）；403 → `/admin-v2/403`；5xx/断网 → 连接失败页；`must_change_password` → 强制改密（新密码 ≥12，带 `?changed=1`）。菜单用 `can(me, permission)` 过滤，页面级无权限进 403；写操作在各页/各 tab 内按具体权限点隐藏或禁用，并给出缺少的权限点 |
 | 数据 | TanStack Query；query key 工厂 `admin-v2/api/query-keys.ts`，根固定 `["admin-v2", ...]`，每 resource 一命名空间，filter 进 key 前规范化（去空、键排序），与旧 `["admin", ...]` 隔离；mutation 失效映射集中在 `admin-v2/api/invalidate.ts`（测试断言每个 mutation 都有条目）；筛选变化不保留旧筛选结果（`placeholderData` 仅同筛选翻页） |
-| 组件 | 只用 `components/ui` 的 shadcn 组件 + `admin-v2/ui/` 封装（`DataTable`、`PageHeader`、`FilterBar`、`StatePage`/`AsyncContent`、`StatusBadge`、`ConfirmDialog`、`FormSheet`/`DetailSheet`、`AdminMarkdown` 等）；后台通用表格/页头/筛选/弹窗不直接用旧 `components/admin/`。`AdminMarkdown` 包装共享 `Markdown` 并把标题整体降一级（h1→h2、h2→h3、h3→h4），保证页面唯一 h1，同时保留 GFM 表格/任务列表 |
+| 组件 | 只用 `components/ui` 的 shadcn 组件 + `admin-v2/ui/` 封装（`DataTable`、`PageHeader`、`FilterBar`、`StatePage`/`AsyncContent`、`StatusBadge`、`ConfirmDialog`、`FormSheet`/`DetailSheet`、`AdminMarkdown` 等）；后台通用表格/页头/筛选/弹窗不引旧 admin 目录（T5.2 已删）。`AdminMarkdown` 包装共享 `Markdown` 并把标题整体降一级（h1→h2、h2→h3、h3→h4），保证页面唯一 h1，同时保留 GFM 表格/任务列表 |
 | 表单 | 页内编辑用 `FormSheet`，字段错误与后端 pydantic 对齐；提交失败错误放弹窗底部内联 `ErrorState`（`role="alert"`），409 保留输入并提示刷新，不吞错误、不回显原始 `error.message`（统一 `adminErrorMessage`） |
 | 危险操作 | 二次确认统一 `ConfirmDialog`（取消 + 确认，主按钮文案说明后果，如「确认结算」）；提交中禁用；`requireText` 用于删除等高危操作；确认对象绑定打开时快照，轮询刷新不换目标 |
 | 实时刷新 | 用 `useLiveQuery`（`refetchOnWindowFocus: true` + 可见时按间隔轮询，弹窗打开时暂停，隐藏暂停）：运行总览/排行榜 10s、总览数据健康 60s、任务 15s/历史 30s、数据接口/比赛/数据健康/渠道 30s；其它页（账户/用户/策略/配置/审计/管理员等）不轮询，聚焦刷新 + 手动刷新；`LastUpdated` 显示「更新于 HH:mm:ss」+ 刷新按钮，超 2× 间隔标 stale，刷新中保留旧数据 |
@@ -789,7 +788,7 @@ admin_session(
 ## 管理列表与比赛运营交互（2026-12-03）
 
 - 所有 `Table` 统一淡色表头、居中列头、单元格留白与行悬停。正文依列语义对齐；金额/数量右对齐，状态标签不拆字。用户、账户、Agent、配置与工具目录使用固定列宽；640px 以下通过 `mobileLayout="cards"` 转为带字段标签的记录卡片。
-- 用户/账户/Agent 身份复用 `table-presentation.tsx`；长名称截断并保留完整 title，复制按钮只复制完整 ID，次要操作收进菜单。Agent 的角色与打法、状态与自动档、资产与当日盈亏按组展示。
+- 用户/账户/Agent 身份列在 v2 各页按同一口径展示（长名称截断并保留完整 title，复制按钮只复制完整 ID，次要操作收进菜单）；Agent 的角色与打法、状态与自动档、资产与当日盈亏按组展示。
 - 工具目录全量列出（工具全放开 · S5）：看得见不等于放得开，能不能执行由角色闸门与账户归属判定，页面不再分「可用/待开通/角色限制」。支持名称/描述搜索与业务分类筛选；完整描述在抽屉中用共享 Markdown 渲染。唯一写入口是**交易开关**（写 `capabilities_override` 的 `trading.write`），「恢复跟随角色」真正删除单 Agent 的能力覆盖。
 - 配置中心中文显示参数名、分组、类型、开关和作用范围；原始键保留为次级文字，比例展示为百分数，编辑仍使用原始 JSON 值。
 - 比赛页「提示词模板」提供新建、编辑、预览、另存、删除及恢复内置默认；新建赛事与未开赛的提示词编辑共用该目录。写权限控制与后端一致，支持段级通配。

@@ -6,7 +6,7 @@
  * - trace 抽屉 v2 重写（`DetailSheet` + 时间线合并排序 + 摘要 + 截断标记）；
  * - 导出确认（`ConfirmDialog`：格式 / 行数上限 / 进行中禁用 / 错误走 `adminErrorMessage`）；
  * - `audit:log:export` 权限控制导出入口；六态（加载 / 错误 / 空 / 非法筛选 / 旧数据刷新失败）；
- * - 源码约束：不 import 旧 `@/pages/admin` / 旧 `AdminAuditTraceSheet`，不轮询。
+ * - 源码约束：不 import 旧 admin 页面目录 / 旧 `AdminAuditTraceSheet`，不轮询。
  */
 import assert from "node:assert/strict";
 import test from "node:test";

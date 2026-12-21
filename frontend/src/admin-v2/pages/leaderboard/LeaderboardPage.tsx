@@ -1,7 +1,7 @@
 /**
  * 管理后台 v2 · 排行榜 / 战绩（T2.4，parity #5，只读）。
  *
- * 旧页 `pages/admin/AdminLeaderboardPage.tsx`（221 行）的 v2 重写：
+ * 旧版排行榜页（221 行）的 v2 重写：
  * - 顶部赛事选择（v2 自建 OptionPicker，Popover + cmdk）+「只读」徽标；
  * - 单场排行榜卡（10s 轮询，`GET /contests/{id}/leaderboard`）：
  *   详情可见性由 `fact.visibility.others_positions_visible` 决定；

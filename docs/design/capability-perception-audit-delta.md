@@ -4,7 +4,7 @@ aliases: [delta 能力审计, capability-perception-audit-delta, 新能力感知
 status: draft
 updated: 2026-12-11
 tags: [doc/design, doc/standards, domain/agent, domain/trading, domain/marketdata, domain/analysis]
-code_anchor: [backend/app/agent/api/mcp_server.py, backend/app/identity/application/skill_package.py, backend/app/agent/listener/prompt.py, frontend/src/App.tsx, frontend/src/components/admin/admin-nav.ts]
+code_anchor: [backend/app/agent/api/mcp_server.py, backend/app/identity/application/skill_package.py, backend/app/agent/listener/prompt.py, frontend/src/App.tsx, frontend/src/admin-v2/routes.tsx]
 ---
 
 # 能力体现 delta 审计（2026-12-06 → 2026-12-11）

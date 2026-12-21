@@ -1,8 +1,8 @@
 /**
  * 赛事单选（v2 自建，T2.4）。
  *
- * 旧 `components/admin/option-picker.tsx` 用同一套 Popover + cmdk；admin-v2
- * 不能 import 旧 admin，这里按同一交互重写，并补 `disabled` / `aria-label` /
+ * 旧版 `OptionPicker` 用同一套 Popover + cmdk；admin-v2 不能 import 旧 admin，
+ * 这里按同一交互重写，并补 `disabled` / `aria-label` /
  * 图标 `aria-hidden`（旧页图标没有可及性标注）。
  */
 import { useState } from "react";

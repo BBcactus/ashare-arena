@@ -1,5 +1,5 @@
 /**
- * 管理后台 v2 · 用户管理页（T2.5，parity #6 / 旧 `pages/admin/AdminUsersPage.tsx`）。
+ * 管理后台 v2 · 用户管理页（T2.5，parity #6）。
  *
  * - 列表：客户端关键字（ID 精确 / 用户名 / 显示名）+ 状态筛选，URL 状态（`?q=&status=&page=`）；
  * - 新建：`FormDialog`，密码 `type="password"` + 显示切换；自动生成时成功弹一次性凭据；
