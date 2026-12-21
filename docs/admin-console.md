@@ -77,7 +77,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ## 二、页面结构
 
-> 现行实现是 v2（`/admin-v2/*`，`frontend/src/admin-v2/`）：路由元数据在 `routes.tsx`（24 条：19 个侧栏项 + 5 个隐藏路由），懒加载注册在 `page-registry.ts`，`src/App.tsx` 把 `/admin-v2/*` 与旧 `/admin/*`（含 `/admin/login`、`/admin/403`）都挂到同一个 `AdminV2App`，内链与 401/403 回跳跟随触发前缀（T5.1 切换）。设计依据 `design/admin-console-redesign.md`，任务进度 `plan/admin-console-redesign-plan.md`，T4.2 权限/可访问性/响应式 sweep 记录见 `plan/admin-console-t4.2-sweep.md`。T5.2 已删除旧 v1 admin 页面/组件文件（`pages/admin`、`components/admin` 与仅旧页使用的测试；v1 历史注记见本节末）。
+> 现行实现是 v2（`/admin-v2/*`，`frontend/src/admin-v2/`）：路由元数据在 `routes.tsx`（24 条：19 个侧栏项 + 5 个隐藏路由），懒加载注册在 `page-registry.ts`，`src/App.tsx` 把 `/admin-v2/*` 与旧 `/admin/*`（含 `/admin/login`、`/admin/403`）都挂到同一个 `AdminV2App`，内链与 401/403 回跳跟随触发前缀（T5.1 切换）。设计依据 `design/admin-console-redesign.md`，任务进度 `plan/admin-console-redesign-plan.md`，T4.2 权限/可访问性/响应式 sweep 记录见 `plan/admin-console-t4.2-sweep.md`。T5.2 已删除旧 v1 admin 页面/组件目录与仅旧页使用的测试（v1 历史注记见本节末）。
 >
 > **双前缀入口**：下表 `/admin-v2/*` 路径把前缀换成 `/admin/*`（含查询参数/锚点）落到同一 v2 路由，旧书签/深链不改写地址；例如 `/admin/agents/z?tab=memory` → `/admin-v2/agents/z?tab=memory` 同页。
 
@@ -270,7 +270,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 自检 | 数据库 / 事件流 / 采集链路 / 撮合 / 调度器 / 本金池健康检查，手动触发 | ✅ 已落地：`GET /admin/risk/checks`，六个只读探针聚合，前端风控页「运行自检」 |
 | 通知测试 | 各通道发送测试消息 | ✅ 已落地：`GET /admin/notifications*` 三读 + `POST /admin/notifications/test`，写一条 `kind=test` 的站内信自证链路 |
 
-> **已落地（2026-11-22，管理端）**：`/admin/notifications` 页面 + `GET /api/v1/admin/notifications`、`GET /api/v1/admin/notifications/stats`、`GET /api/v1/admin/notifications/channels`、`POST /api/v1/admin/notifications/test`（`backend/app/notification/api/admin_routes.py`、`application/admin.py`、`domain/ports.py` 的 `AdminNotificationPort`、`infrastructure/repository.py` 的只读投影、`frontend/src/pages/admin/AdminNotificationsPage.tsx`）。
+> **已落地（2026-11-22，管理端）**：`/admin/notifications` 页面 + `GET /api/v1/admin/notifications`、`GET /api/v1/admin/notifications/stats`、`GET /api/v1/admin/notifications/channels`、`POST /api/v1/admin/notifications/test`（`backend/app/notification/api/admin_routes.py`、`application/admin.py`、`domain/ports.py` 的 `AdminNotificationPort`、`infrastructure/repository.py` 的只读投影、`frontend/src/admin-v2/pages/notifications/NotificationsPage.tsx`）。
 >
 > - **权限点是新的**：读 `notification:notification:read`（operator / analyst / super_admin），写 `notification:notification:write`（operator / super_admin）。`viewer` 不给——只读角色不需要看全站通知。种子迁移 `20261205_notification_admin` 逐条 `NOT permissions @> ...` 判断后 `||`，重复跑不重复追加。
 > - **`test` 是一个 kind，不是事件**：它不进 `NOTIFY_EVENT_TYPES`，只能由管理端手动写；否则任何同名事件都能伪造「通知链路自检」消息。测试正文带发送人与北京时间，收到即证明表可写、用户侧可读。

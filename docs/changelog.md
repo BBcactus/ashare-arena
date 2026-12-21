@@ -11,7 +11,7 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
-### ✅ 已落地：管理后台 v2 T5.2 清理旧 admin 代码（item 617，PR #<待回填>）（2026-12-21）
+### ✅ 已落地：管理后台 v2 T5.2 清理旧 admin 代码（item 617，PR #444）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S5 最后一片。T5.1（PR #443，`1c7f0e4c`）已把 `/admin/*` 与 `/admin-v2/*` 都挂到 `AdminV2App` 且无回退；本片删掉不再挂载的 v1 文件与旧测试，并同步文档/注释/基线。不改后端、不删共用 `AgentMemoryTopicPage.tsx` 与 `components/ui`。
 - **删除清单**：
