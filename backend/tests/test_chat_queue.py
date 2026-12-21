@@ -541,6 +541,38 @@ async def test_dispatch_sends_head_once_and_stops_when_agent_busy() -> None:
 
 
 @pytest.mark.asyncio
+async def test_dispatch_takes_clock_only_after_agent_lock() -> None:
+    """时钟必须在拿到 agent 锁之后取（并发派发不会各发一条的根因）。
+
+    先取时钟再等锁时，先派发者在本事务里新建的 wake（`run_after` = 它取到的较晚
+    now）对等锁者手里的旧 now 不可见，`agent_has_open_work` 判不出 busy，
+    两个 dispatcher 会各派发一条。
+    """
+
+    class RecordingLockQueue(FakeQueue):
+        def __init__(self, items: list[ChatQueueItem]) -> None:
+            super().__init__(items)
+            self.lock_acquired = False
+
+        async def lock_agent(self, agent_id: uuid.UUID) -> None:
+            await super().lock_agent(agent_id)
+            self.lock_acquired = True
+
+    queue = RecordingLockQueue([make_item(1, "一")])
+    captured_after_lock: list[bool] = []
+
+    def now_fn() -> datetime:
+        captured_after_lock.append(queue.lock_acquired)
+        return NOW
+
+    result = await DispatchChatQueue(
+        scope_factory(queue, FakeEvents()), now_fn=now_fn
+    ).execute(AGENT)
+    assert result["dispatched"] is True
+    assert captured_after_lock == [True]
+
+
+@pytest.mark.asyncio
 async def test_dispatch_failure_marks_failed_and_retry_can_redispatch() -> None:
     queue = FakeQueue([make_item(1, "会失败")], busy=True)
     events = FakeEvents()
