@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Iterator
 from datetime import timedelta
 
 import pytest
@@ -34,6 +35,19 @@ module_loop = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 
 USER_PASSWORD = "correct-pass-1"
 ADMIN_PASSWORD = "admin-pass-1234"
+
+
+@pytest.fixture(autouse=True)
+def _clear_api_client_cookies(request: pytest.FixtureRequest) -> Iterator[None]:
+    """共享 `api_client` 的 CookieJar 不跨用例：管理员登录会留下 `admin_session`。
+
+    item 618 把 Cookie Path 放宽到 `/api/v1` 后，残留的管理员 Cookie 会被带到
+    `/api/v1/strategy/*` 等请求上，污染后续「匿名必须 401」的用例。
+    """
+    yield
+    client = getattr(request.node, "funcargs", {}).get("api_client")
+    if isinstance(client, AsyncClient):
+        client.cookies.clear()
 
 
 def _tag() -> str:

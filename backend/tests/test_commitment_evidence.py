@@ -1136,6 +1136,52 @@ def test_future_data_as_of_is_not_accepted() -> None:
     assert REASON_DATA_NOT_IN_WINDOW in verdict.reasons
 
 
+def test_missing_data_as_of_is_allowed_without_data_window() -> None:
+    """未声明数据窗（MCP commitment_add 默认）时不强制 as_of：memory_search 这类
+    没有事实时点的只读工具，只要本轮真的调用成功、结果配对、产物到位就算兑现。"""
+    commitment = make_commitment(
+        required_tools=("memory_search",),
+        required_artifacts=("note",),
+        data_window=None,
+    )
+    verdict = evaluate(
+        commitment,
+        runs=[make_run()],
+        tools=tool_events(name="memory_search", data_as_of=None),
+        artifacts=[artifact(kind="note")],
+        authorized_read_only_tools=("memory_search",),
+    )
+    assert verdict.status is FulfillmentStatus.FULFILLED
+    assert verdict.verified is True
+    assert verdict.reasons == (REASON_FULFILLED,)
+    assert verdict.tool_call_ids == ("c1",)
+    assert verdict.artifact_ids == ("a1",)
+
+
+def test_future_data_as_of_is_rejected_without_data_window() -> None:
+    """未声明数据窗只免「缺时点」：带了未来时点的数据仍不能算事实。"""
+    commitment = make_commitment(data_window=None)
+    verdict = evaluate(
+        commitment,
+        runs=[make_run()],
+        tools=tool_events(data_as_of=cn(3, 2, 10, 0)),
+    )
+    assert verdict.status is FulfillmentStatus.FAILED
+    assert REASON_DATA_NOT_IN_WINDOW in verdict.reasons
+
+
+def test_declared_data_window_still_requires_data_as_of() -> None:
+    """声明了数据窗就保持原严格口径：缺 as_of 仍判 unproven。"""
+    verdict = evaluate(
+        make_commitment(data_window=DATA_WINDOW),
+        runs=[make_run()],
+        tools=tool_events(data_as_of=None),
+        artifacts=[artifact()],
+    )
+    assert verdict.status is FulfillmentStatus.UNPROVEN
+    assert REASON_DATA_AS_OF_MISSING in verdict.reasons
+
+
 def test_tool_trace_incomplete_without_positive_evidence_is_unproven() -> None:
     verdict = evaluate(
         runs=[make_run(tool_trace_complete=False)],

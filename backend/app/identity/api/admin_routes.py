@@ -43,7 +43,13 @@ router = APIRouter(
     dependencies=[Depends(reject_unknown_query_params)],
 )
 
-COOKIE_PATH = "/api/v1/admin"
+#: 后台会话 Cookie 的 Path 必须同时覆盖 `/api/v1/admin/*` 与管理后台要调的策略接口
+#: `/api/v1/strategy/*`（item 618：旧值 `/api/v1/admin` 导致浏览器不带 Cookie）。
+#: 其他业务接口不使用 admin 会话；`/api/v1` 是所有后台需要携带 Cookie 的接口的最小公共前缀。
+COOKIE_PATH = "/api/v1"
+#: 旧版 Cookie 路径（item 618 之前签发）。过渡期登录/登出/改密顺手删掉，避免同名
+#: Cookie 在两个 Path 下并存。
+LEGACY_COOKIE_PATHS = ("/api/v1/admin",)
 
 
 class LoginBody(BaseModel):
@@ -115,10 +121,14 @@ def _set_session_cookie(response: Response, token: str) -> None:
         samesite="strict",
         path=COOKIE_PATH,
     )
+    for legacy_path in LEGACY_COOKIE_PATHS:
+        response.delete_cookie(key=settings.admin_cookie_name, path=legacy_path)
 
 
 def _clear_session_cookie(response: Response) -> None:
     response.delete_cookie(key=settings.admin_cookie_name, path=COOKIE_PATH)
+    for legacy_path in LEGACY_COOKIE_PATHS:
+        response.delete_cookie(key=settings.admin_cookie_name, path=legacy_path)
 
 
 def _principal_payload(principal: AdminPrincipal) -> dict:
