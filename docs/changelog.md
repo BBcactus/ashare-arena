@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-21
+updated: 2026-12-22
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,16 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+
+### ✅ 已落地：PR #447 第三轮增量修复（item 170 评审追加，2026-12-22）
+
+- **背景**：PR #447 第三轮评审确认上一轮的闸兼容集与会话恢复兜底仍有缺口：受限轮曾把 `acceptEdits`/`auto`/`agent` 当闸兼容模式（这些自动放行模式不发 `session/request_permission`），历史会话恢复失败被误判成「挂载刷新」而静默新建会话，换头时删除旧内存记录早于 `session/new`（认证失败丢记录）。本轮在同一个 worktree / 分支上增量提交，不 ready、不合并。
+- **P1**：① `GATE_COMPATIBLE_PERMISSION_MODES`（`native_runtime`/legacy 共用）：本机工具禁时 Claude 只 `default`/`plan`、Codex 只 `read-only`；仅禁网时 Codex 可 `workspace-write`/`read-only`；按 `PERMISSION_FALLBACK_ORDER` 取最宽广告模式，允许集为空即 `PermissionGateUnavailable` fail-closed，detail 写明限制项、所选模式与排除自动放行模式的原因。② 恢复失败兜底只覆盖 `resume_id == active_session_id` 的挂载刷新；历史会话恢复失败保持 `reuse_failed` 并保留记录。③ 旧内存记录只在新会话建成功后删除，新建失败（含认证）保留供重试。④ 基准脚本显式 `allow_web=True`，修假 adapter 不广告 modes 导致的 fail-closed。
+- **P2**：① 单聊/群聊撤回同一事务内先取消队列项、再标记撤回（含幂等分支），加锁顺序与 `EditChatQueue.execute()` 一致；② `FakeChatRepo` 改用 `pop` 与真库同口径，重复撤回返回空；③ 真库用例证明 claimed 项撤回不动（status 仍 claimed、不报取消 id）；④ 真库用例证明群聊撤回取消两成员各自 queued 项；⑤ 补 codex 三档广告降档与 legacy `local_tools_allowed=False` 降档、native 无恢复能力新建与 `session/load` 非认证失败回退的用例；⑥ fail-closed 发生在 `session/new` 之后，native/legacy 失败路径按能力 `session/close` 或 `session/cancel` 清掉刚建的会话，避免每轮堆积空会话。
+- **P3**：native/legacy 失败时 `permission_mode_requested` 统一上报原本请求值、`permission_mode` 统一为空；`ACP_FAILURE_HINTS` 增加 `permission_gate_unavailable`；`docs/agent-listener.md` 修正闸兼容表与会话恢复语义残句；`docs/chat-ui.md` 补撤回加锁顺序；`test_quiet_backlog_db` 零严重度负例断言改为与真库证据一致（零严重度行从未被扫描选中，不会 settle）。
+- **反退证据（本机 Docker，真实退出码）**：旧行为逐项改回后，闸兼容用例如期红（只广告 `acceptEdits` 的两种限制 fail-closed、codex 选择错误）、P1-2 历史恢复失败用例如期红、P1-3 换头认证失败用例如期红、P2-1 撤回顺序两用例红（2 failed, 27 passed）、P2-2 重复撤回用例红（`[11, 12] == []`）、P2-3 claimed 用例红（`[318] == []`）、P2-4 群聊过滤改错后红（`[] == [321, 322]`）、P2-6 关掉清理后两条 close 断言红（`session/close` 不在调用记录里）；每项恢复后重跑绿。定向套件 ACP 96 passed、DB+撤回 52 passed、基准脚本 `--samples 2` 退出 0。门禁见 PR 描述。
+- **未覆盖/风险**：真实 adapter（claude-agent-acp / codex-acp）未实测 `session/load` 回包总带 modes，仍按 fail-closed 处理；新查询无索引（chat_message_id / room_message_id）与「默认两限制都开仍走 full」的既有问题另开 issue，不进本 PR。
 
 ### ✅ 已落地：develop 上两条 P1 修复 + 测试盲区（item 170 修订版）（2026-12-21）
 

@@ -54,6 +54,8 @@ class FakeRoomRepo:
         self.attachments: dict[int, list] = {}
         #: 撤回时要软取消的未派发房间队列项（message_id -> item ids），由用例预置。
         self.queued_item_ids: dict[int, list[int]] = {}
+        #: 记录取消/撤回调用顺序，证明「先取消队列项，再标记撤回」。
+        self.calls: list[str] = []
         self._seq = 0
 
     async def create_room(
@@ -303,6 +305,7 @@ class FakeRoomRepo:
         recalled_by: str,
         recalled_reason: str | None = None,
     ) -> None:
+        self.calls.append("recall_message")
         self.messages = [
             replace(m, recalled_at=at, recalled_by=recalled_by, recalled_reason=recalled_reason)
             if m.id == message_id
@@ -313,6 +316,7 @@ class FakeRoomRepo:
     async def cancel_undispatched_room_queue_items(
         self, *, room_id: int, message_id: int, at: datetime
     ) -> list[int]:
+        self.calls.append("cancel_undispatched_room_queue_items")
         return list(self.queued_item_ids.pop(message_id, []))
 
 
@@ -603,6 +607,11 @@ async def test_room_recall_cancels_undispatched_queue_items() -> None:
         now=NOW + timedelta(seconds=10),
     )
     assert fact["cancelled_queue_item_ids"] == [21, 22]
+    # 先取消房间队列项、再标记撤回（与 EditChatQueue.execute() 同一加锁顺序）。
+    assert repo.calls == [
+        "cancel_undispatched_room_queue_items",
+        "recall_message",
+    ]
 
 
 @pytest.mark.asyncio

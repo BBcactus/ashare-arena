@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-21
+updated: 2026-12-22
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -172,7 +172,7 @@ owner 2026-11-26 拍板「直接全放行」，因此默认行为：
 | codex | **full access** | codex 用自己 `~/.codex/config.toml` 的 `sandbox_mode = "danger-full-access"`；listener **不**加 `-s workspace-write` |
 | MCP 平台工具 | 始终放行 | 总闸只关本机能力，不影响平台自己的 87 个工具 |
 
-- **带限制的轮次不请求 full**（item 170 P1-B）：full 模式（Claude `bypassPermissions` / Codex `agent-full-access`）**不会发** `session/request_permission`，所以当 `local_tools_allowed=false` 或 `allow_web=false` 时，listener 不会把 full 交给 adapter，而是从 adapter 广告的 `availableModes` 里按 provider 顺序选最宽的受限模式（Claude `auto` → `acceptEdits` → `default` → `plan`；Codex `agent` → `workspace-write` → `read-only`），`permission_mode_status=partial` 并写明原因；降档后允许集自然落到 `allow_once`（单次审批仍能放行工具，但不升级成持久 grant）。adapter 一个受限模式都没广告时 fail-closed：`error_code=permission_gate_unavailable`，本轮不发 prompt，绝不静默用 full。两项限制都没有时仍保持原来的默认 full。
+- **带限制的轮次不请求 full**（item 170 P1-B）：full 模式（Claude `bypassPermissions` / Codex `agent-full-access`）**不会发** `session/request_permission`，所以当 `local_tools_allowed=false` 或 `allow_web=false` 时，listener 不会把 full 交给 adapter，而是按「闸兼容模式」表（`GATE_COMPATIBLE_PERMISSION_MODES`）从 adapter 广告的 `availableModes` 里选最宽的可执行闸的模式：`local_tools_allowed=false` 时 Claude 只 `default`/`plan`、Codex 只 `read-only`；仅 `allow_web=false`（本地工具放行）时 Claude 只 `default`/`plan`、Codex 可 `workspace-write`/`read-only`。自动放行模式（Claude `acceptEdits`/`auto`、Codex `agent`）**被排除**——它们不逐请求触发审批，选它们等于把闸架空；选取顺序按 `PERMISSION_FALLBACK_ORDER` 在允许集内取最宽。`permission_mode_status=partial` 并写明哪项限制、选了哪个模式、为何排除自动放行模式；降档后允许集自然落到 `allow_once`（单次审批仍能放行工具，但不升级成持久 grant）。允许集为空（adapter 一个闸兼容模式都没广告）时 fail-closed：`error_code=permission_gate_unavailable`，本轮不发 prompt，绝不静默用 full；该失败发生在 `session/new` 之后（availableModes 此时才可知），失败路径会按能力 `session/close`（无 close 能力则 `session/cancel`）清掉刚建的会话并记日志，下一轮不堆积空会话。两项限制都没有时仍保持原来的默认 full。
 
 总闸（服务端配置中心，`scope=global`，JSON 布尔）：
 
@@ -1202,8 +1202,11 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
   native dispatch。同一进程内多轮复用同一 ACP session，但**只有本轮 `mcpServers` 挂载与建会话
   时完全一致**才纯内存复用：`X-Arena-Session` 每个 wake 都不同，头变了必须按 adapter 能力重走
   `session/load` / `session/resume` 把新头下发（跨进程恢复先做 `session/list` 精确匹配；
-  如实反映。恢复不可用/找不到/失败/超时同样明确失败并保留记录（只有「内存会话只是刷新挂载」
-  失败时才降级为新建会话，避免每轮都因不能重载活会话而失败）。单连接内多轮串行（turn lock）。
+  `session_reused` 如实反映）。恢复不可用/找不到/失败/超时对**历史会话**明确失败
+  （`reuse_unsupported` / `reuse_not_found` / `reuse_failed` / `reuse_timeout`）并保留记录；
+  只有**当前活跃内存会话**在挂载变化时（adapter 无恢复能力，或重载失败且非认证错误）才新建
+  会话把新头带进去，避免每轮都因不能重载活会话而失败；新会话建成功后才删旧记录，新建失败
+  （含认证错误）保留旧记录供重试。单连接内多轮串行（turn lock）。
 - **Fail-closed、不降级 CLI**：`initialize` 返回的 `authMethods` 只是 adapter 广告支持的登录
   方式，**不**作为「当前未登录」判据（`codex-acp@2.11.0` 无论是否登录都返回 ApiKey/ChatGPT
   等方法；item 547 曾因「非空即报错」把已登录会话整轮拦下）。真正的认证要求以 adapter 后续

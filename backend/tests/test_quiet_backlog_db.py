@@ -416,16 +416,32 @@ async def test_quiet_backlog_scan_skips_zero_severity_events() -> None:
         claimed = await ClaimWakes(store).execute(
             now=_at(DAY2, 8, 5), agent_id=agent_id, commit=False, limit=1,
         )
-        _wake, run = claimed[0]
+        wake, run = claimed[0]
         backlog = await ClaimQuietBacklog(store, max_items=10).execute(
             agent_id, run_id=run.id, now=_at(DAY2, 8, 5)
         )
         assert backlog is not None
         assert backlog.total == 1
         assert [item.event_id for item in backlog.items] == [up.event.id]
-        # 零严重度那条仍未被读（scan 根本没选中它），也不会被结算成已读。
+        # 零严重度那条仍未被读：scan 根本没选中它，本轮运行账上也没有它，
+        # 没有 CompleteWake 结算路径可走 → `digest_delivered_at` 保持 NULL。
         skips = {eid: delivered for eid, _, delivered in await _pending_skips(session, agent_id)}
         assert skips[quiet_zero] is None
+        stored = await session.scalar(
+            select(RunRecord.quiet_backlog).where(RunRecord.id == run.id)
+        )
+        assert stored is not None
+        assert sorted(stored["event_ids"]) == [up.event.id]
+        # 走一次成功收尾：结算只覆盖运行账挂上的条目（severity>0 那条），
+        # 零严重度行仍然留在 `digest_delivered_at IS NULL`。
+        await CompleteWake(store).execute(
+            session_id=f"wake:{wake.id}", outcome="noop", expected_run_id=run.id,
+            now=_at(DAY2, 8, 6),
+        )
+        settled = await _pending_skips(session, agent_id)
+        by_id = {eid: delivered for eid, _, delivered in settled}
+        assert by_id[up.event.id] is not None
+        assert by_id[quiet_zero] is None
 
 
 @pytest.mark.asyncio(loop_scope="session")

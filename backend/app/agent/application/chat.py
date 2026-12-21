@@ -412,6 +412,8 @@ class RecallDirectMessage:
     """撤回单聊消息（`docs/chat-ui.md` §4.4）：自己发的 / 自己名下 agent 发的，2 分钟内可撤。
 
     - 正文**保留**做审计，只打 `recalled_at / recalled_by / recalled_reason`，读侧渲染占位；
+    - 同一事务里先取消未派发的 chat_queue 项（软取消），再标记消息撤回；加了锁的顺序
+      与 EditChatQueue 一致，避免并发编辑撞死锁；
     - 已撤回的重复调用**幂等**（返回首次的 `recalled_at`，不覆盖首个操作者）；
     - 窗口固定 2 分钟（`RECALL_WINDOW_SECONDS`），超窗口 400 `chat.recall_expired`。
     """
@@ -447,14 +449,18 @@ class RecallDirectMessage:
             age = (moment - message.created_at).total_seconds()
             if age > RECALL_WINDOW_SECONDS:
                 raise ChatRecallExpired(f"超过 {RECALL_WINDOW_SECONDS} 秒的消息不能撤回")
+        # 加锁顺序必须与 EditChatQueue.execute() 一致：先锁 agent 并改
+        # 队列项（chat_queue 侧），再标记源消息撤回（chat_message 侧）。
+        # 反过来（先写消息、后取消队列项）会与编辑路径在「agent 锁 /
+        # 队列项 / 源消息」之间形成环形等待，并发撤回+编辑撞 PG 死锁中止。
+        cancelled = await self.repo.cancel_undispatched_chat_queue_items(
+            message_id=message_id, at=moment
+        )
         await self.repo.recall_chat_message(
             message_id=message_id, at=moment, recalled_by=actor.audit_label
         )
         # 撤回是纠错：还没派发的队列项一并软取消，别让 agent 之后仍收到这条。
         # 已 claimed/sent 的项不动（撤回不能假装打断正在派发的一轮）。
-        cancelled = await self.repo.cancel_undispatched_chat_queue_items(
-            message_id=message_id, at=moment
-        )
         if self.digests is not None:
             await self.digests.redact_private_message(
                 agent_id=message.agent_id, seq=message_id, now=moment
