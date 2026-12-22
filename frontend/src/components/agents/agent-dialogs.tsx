@@ -1,6 +1,7 @@
 import { accountDisplayName } from "@/lib/account-name";
 /** agent 详情页齿轮抽屉使用的编辑、引擎接入和账户管理对话框。 */
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 import { useQuery } from "@tanstack/react-query";
 import { Check, ShieldAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -413,14 +414,21 @@ export function BindEngineDialog({
             <div className="space-y-2 rounded-md border bg-muted/40 p-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-sm">{issued.code}</span>
-                <CopyButton value={issued.code} label="复制配对码" />
+                <CopyButton
+                  value={issued.code}
+                  label="复制配对码"
+                  onFailed={() => toast.error("复制配对码失败，请手动选中复制")}
+                />
               </div>
               <p className="text-xs text-muted-foreground">24h 内有效</p>
               <div className="flex items-start gap-2">
                 <code className="min-w-0 flex-1 break-all rounded bg-background p-2 font-mono text-[11px]">
                   {command}
                 </code>
-                <CopyButton value={command} />
+                <CopyButton
+                  value={command}
+                  onFailed={() => toast.error("复制命令失败，请手动选中复制")}
+                />
               </div>
             </div>
           ) : null}

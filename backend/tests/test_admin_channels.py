@@ -270,6 +270,9 @@ async def test_describe_app_never_echoes_plaintext():
 
 
 async def test_apps_endpoint_masks_and_flags_internal_callback(monkeypatch):
+    # 回调地址按「无配置的对外 base」推导；本机 .env 若配了 PUBLIC_BASE_URL 会把断言带偏。
+    monkeypatch.setattr(settings, "public_base_url", "")
+    monkeypatch.setattr(settings, "public_allowed_hosts", "")
     monkeypatch.setattr(channel_admin_routes, "settings", _config(**FULL_ENV))
     monkeypatch.setattr(channel_admin_routes, "session_scope", _fake_scope)
     monkeypatch.setattr(channel_apps, "SqlChannelAppRepository", EmptyAppRepo)

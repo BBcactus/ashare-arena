@@ -120,8 +120,7 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
         help=(
             "非对话轮（行情批 / 定时批 / 规则轮）软超时秒数：到点先请求本轮收尾并产出"
             "报告，不硬杀；CLI 不响应才回落 --run-timeout 的硬超时。对话轮不受影响。"
-            f"默认 {DEFAULT_SOFT_TIMEOUT_SECONDS:.0f}s，0 = 关闭；"
-            "不填读 ARENA_NON_CHAT_SOFT_TIMEOUT"
+            "默认关闭（0）；>0 才启用，不填读 ARENA_NON_CHAT_SOFT_TIMEOUT"
         ),
     )
     parser.add_argument(

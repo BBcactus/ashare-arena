@@ -17,7 +17,7 @@ import os
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -632,18 +632,34 @@ class ArenaClient:
             logger.debug("bootstrap 不可用：%s", response.status_code)
             return None
 
-    async def fetch_skill_zip(self, url: str) -> bytes | None:
-        """按 bootstrap 给的地址下载技能包；只允许平台自己的域名，失败返回 None。
+    def _skill_zip_url(self, url: str) -> str | None:
+        """把服务端给的技能包地址收敛到「本机 base + 同一路径」。
 
-        为什么要限域名：`skill_zip_url` 来自服务端响应，万一被改成外部地址，listener
-        会带着 apikey 去请求第三方——这里硬拦一道，只认 `base_url` 下的地址。
+        `skill_zip_url` 由服务端按 `PUBLIC_BASE_URL` 拼（公网入口，如
+        `http://<公网IP>:18080`），而 listener 常用局域网地址直连平台，两边域名天然不一致：
+        原来「必须以 base_url 开头」的硬比对会把技能包同步永久卡死（2026-12-22 现场）。
+
+        安全边界保持不变：**只接受平台 API 路径**（`/api/v1/skill.zip`），host 一律替换成
+        本机 `base_url` 再下载，绝不带着 apikey 去访问第三方域名。
         """
         base = self.base_url + "/"
-        if not url.startswith(base):
-            logger.warning("技能包地址不在平台域名下，拒绝下载：%s", url)
+        if url.startswith(base):
+            return url
+        path = quote(urlsplit(url).path or "", safe="/%")
+        if not path.startswith("/api/v1/"):
+            logger.warning("技能包地址不是平台 API 路径，拒绝下载：%s", url)
+            return None
+        rewritten = base + path.lstrip("/")
+        logger.info("技能包地址不在本机 base 下（%s），改用 %s 下载", url, rewritten)
+        return rewritten
+
+    async def fetch_skill_zip(self, url: str) -> bytes | None:
+        """按 bootstrap 给的地址下载技能包；失败返回 None（调用方退避重试）。"""
+        target = self._skill_zip_url(url)
+        if target is None:
             return None
         try:
-            response = await self._shared().get(url, headers=self._headers)
+            response = await self._shared().get(target, headers=self._headers)
             response.raise_for_status()
         except Exception:  # noqa: BLE001 - 下载失败由调用方退避重试
             return None

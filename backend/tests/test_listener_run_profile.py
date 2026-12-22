@@ -157,8 +157,20 @@ def _timed_out(session_id: str = "cli-s1", **kwargs: Any) -> RunResult:
     )
 
 
-def _listener(tmp_path: Path, client: FakeClient | None = None) -> Listener:
-    listener = Listener(ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path))
+def _listener(
+    tmp_path: Path,
+    client: FakeClient | None = None,
+    *,
+    non_chat_soft_timeout: float = 0.0,
+) -> Listener:
+    listener = Listener(
+        ListenerConfig(
+            agent_id=AGENT_7,
+            cli="claude",
+            workdir=tmp_path,
+            non_chat_soft_timeout=non_chat_soft_timeout,
+        )
+    )
     listener.client = client or FakeClient()
     return listener
 
@@ -781,7 +793,7 @@ async def test_non_chat_soft_timeout_persists_partial_output(
     produced = "半截复盘：已跑完 12 只票，还剩 8 只"
 
     async def fake_run(preset, prompt, *, timeout=0, soft_timeout=None, on_line=None, **kwargs):
-        # 非对话轮（origin=market:limit_up）带默认 300s 软超时
+        # 非对话轮（origin=market:limit_up）显式打开的 300s 软超时
         assert soft_timeout == 300.0
         if on_line is not None:
             await on_line(produced)
@@ -796,7 +808,7 @@ async def test_non_chat_soft_timeout_persists_partial_output(
         )
 
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
-    listener = _listener(tmp_path)
+    listener = _listener(tmp_path, non_chat_soft_timeout=300.0)
     await _patch_context(monkeypatch, listener)  # origin=market:limit_up（非对话轮）
 
     outcome = await listener._run_session(

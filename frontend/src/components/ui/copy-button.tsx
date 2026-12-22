@@ -1,13 +1,17 @@
 import { copyText } from "@/lib/clipboard";
 import { useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, TriangleAlert } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 
+type CopyState = "idle" | "copied" | "failed";
+
 /**
- * 复制一段文本（配对码 / apikey / MCP 配置）。
- * 浏览器不给剪贴板权限时静默失败——文本本身是可选中复制的。
- * `onCopied` 给调用方接 toast；按钮自身的「已复制」仍保留（原地反馈）。
+ * 复制一段文本（配对码 / apikey / MCP 配置 / 提示语）。
+ *
+ * 复制失败必须**说出来**：`copyText` 在焦点被弹层抢走、浏览器不给剪贴板权限时返回
+ * `false`，过去这里不看返回值直接显示「已复制」，用户粘出来是空的（2026-12-22 反馈）。
+ * 失败时提示手动选中文本复制，并把 `onFailed` 交给调用方弹 toast。
  */
 export function CopyButton({
   value,
@@ -16,6 +20,7 @@ export function CopyButton({
   variant = "outline",
   size = "sm",
   onCopied,
+  onFailed,
   iconOnly = false,
 }: {
   value: string;
@@ -24,20 +29,24 @@ export function CopyButton({
   variant?: "default" | "outline" | "ghost" | "secondary";
   size?: "default" | "sm" | "lg" | "icon";
   onCopied?: () => void;
+  onFailed?: () => void;
   iconOnly?: boolean;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [state, setState] = useState<CopyState>("idle");
 
   const copy = async () => {
-    try {
-      await copyText(value);
-      setCopied(true);
+    const ok = await copyText(value);
+    if (ok) {
+      setState("copied");
       onCopied?.();
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // 无剪贴板权限（http / 老浏览器）：不打扰用户
+    } else {
+      setState("failed");
+      onFailed?.();
     }
+    window.setTimeout(() => setState("idle"), 1800);
   };
+
+  const text = state === "copied" ? "已复制" : state === "failed" ? "复制失败" : label;
 
   return (
     <Button
@@ -45,11 +54,13 @@ export function CopyButton({
       variant={variant}
       size={size}
       className={className}
-      aria-label={copied ? "已复制" : label || "复制"}
+      aria-label={text || "复制"}
+      aria-live="polite"
+      title={state === "failed" ? "浏览器拒绝写入剪贴板，请手动选中文本复制" : undefined}
       onClick={copy}
     >
-      {copied ? <Check /> : <Copy />}
-      {iconOnly ? null : copied ? "已复制" : label}
+      {state === "copied" ? <Check /> : state === "failed" ? <TriangleAlert /> : <Copy />}
+      {iconOnly ? null : text}
     </Button>
   );
 }
