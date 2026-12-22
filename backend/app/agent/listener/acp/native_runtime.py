@@ -113,10 +113,12 @@ logger = logging.getLogger(__name__)
 NATIVE_IDLE_TTL_SECONDS = 1800.0
 #: 进程异常退出后保留的连接元组数上限（防止键无限增长）。
 _MAX_RUNTIME_KEYS = 64
-#: 无 `session/close` 能力时，常驻连接连续丢弃这么多条失败会话后回收整棵进程树。
-#: adapter 侧没有 close 能力的会话只能留到进程退出；不设上限时每次「建会话后失败」
-#: 都在同一常驻进程里多留一条（无界积累）。回收的代价是下一轮一次冷启动。
-UNCLOSED_DISCARD_RECYCLE_THRESHOLD = 3
+#: 常驻连接连续丢弃这么多条「未确认清理」的失败会话后回收整棵进程树。
+#: 未确认清理包括：无 `session/close` 能力（cancel 只打断会话，adapter 侧会话留到进程
+#: 退出）、close 失败/超时、以及清理 RPC 期间任务被取消（CancelledError）——adapter 侧
+#: 会话记录可能还在，不设上限时每次「建会话后失败」都在同一常驻进程里多留一条（无界
+#: 积累）。close 成功与进程已死（dead）不计。回收的代价是下一轮一次冷启动。
+UNCONFIRMED_DISCARD_RECYCLE_THRESHOLD = 3
 
 _RUNTIMES: dict[tuple[Any, ...], _NativeConnection] = {}
 
@@ -252,7 +254,7 @@ class _NativeConnection:
         self.supports_http_mcp = False
         self.active_session_id = ""
         self.sessions: dict[str, dict[str, Any]] = {}
-        self.unclosed_discarded_sessions = 0
+        self.unconfirmed_discarded_sessions = 0
         self.active: _Turn | None = None
         self.dead = False
         self.last_used = time.monotonic()
@@ -356,7 +358,7 @@ class _NativeConnection:
         self.initialized = False
         self.active_session_id = ""
         self.sessions.clear()
-        self.unclosed_discarded_sessions = 0
+        self.unconfirmed_discarded_sessions = 0
 
     async def _pump_stderr(self) -> None:
         process = self.process
@@ -565,7 +567,13 @@ class _NativeConnection:
         self.initialized = True
 
     async def _discard_failed_session(self, session_id: str) -> None:
-        """权限闸门等建会话后的失败路径：清内存记录并通知 adapter 关闭/取消新会话。"""
+        """权限闸门等建会话后的失败路径：清内存记录并通知 adapter 关闭/取消新会话。
+
+        清理记账放 `finally`：清理 RPC 的 await 若被 `CancelledError` 打断（任务取消），
+        `except Exception` 接不住 BaseException，不记账就会绕过阈值。取消照常向上抛出
+        （不吞），但未确认清理同样计入阈值。当前树内 turn 任务的取消源只有 daemon 退出
+        （退出时 `finally` 会 `close_native_acp_runtimes()`），阈值语义不依赖该假设。
+        """
         if not session_id:
             return
         self.sessions.pop(session_id, None)
@@ -586,32 +594,48 @@ class _NativeConnection:
                 session_id,
                 self.session_caps.close,
             )
+        except asyncio.CancelledError:
+            logger.warning(
+                "ACP 失败轮清理新建会话期间被取消（session=%s，close=%s）："
+                "清理未确认，计入阈值",
+                session_id,
+                self.session_caps.close,
+            )
+            raise
         except Exception as exc:  # noqa: BLE001 - 清理失败只记日志，不改变原轮失败结论
             logger.warning(
                 "ACP 失败轮清理新建会话失败（session=%s）：%s",
                 session_id,
                 redact_secrets(str(exc)) or exc.__class__.__name__,
             )
-        # 清理未被确认（有 close 能力但 close 失败/超时，或无 close 能力时 cancel 没发
-        # 出去）且连接仍活着：adapter 侧会话记录可能还在，常驻进程继续复用会让失败会话
-        # 越积越多，所以计入同一阈值，达阈值回收整个常驻 adapter（下一轮冷启动）。
-        # 不计数的两种：有 close 能力且 close 成功（cleaned=True，会话真的关了）；
-        # 进程已死（self.dead，adapter 侧记录已随进程消失，回收没有意义）。
-        unconfirmed = not cleaned and not self.dead
-        if (not self.session_caps.close and cleaned) or unconfirmed:
-            self.unclosed_discarded_sessions += 1
-            if self.unclosed_discarded_sessions >= UNCLOSED_DISCARD_RECYCLE_THRESHOLD:
-                discarded = self.unclosed_discarded_sessions
-                self.unclosed_discarded_sessions = 0
-                logger.warning(
-                    "ACP 已丢弃 %d 条未确认清理的失败会话（close=%s，cleaned=%s）："
-                    "回收常驻 adapter（cli=%s，下一轮冷启动）",
-                    discarded,
-                    self.session_caps.close,
-                    cleaned,
-                    self.cli,
-                )
-                await self._abort_process()
+        finally:
+            await self._record_discard_outcome(cleaned)
+
+    async def _record_discard_outcome(self, cleaned: bool) -> None:
+        """未确认清理记账：达阈值回收常驻 adapter（下一轮冷启动）。
+
+        进程已死（dead）不计：adapter 侧记录随进程消失，回收没有意义。
+        唯一不计数情形：有 `session/close` 能力且 close 成功（cleaned=True，会话真的关了）。
+        其余（无 close 能力 cancel 成功、close 失败/超时、清理 RPC 期间被取消）都算未确认
+        清理，计入同一阈值。计数归零交给 `_abort_process()` → `_mark_dead()`，回收前不再
+        清零：abort 被取消/失败时连接仍带着已达阈值的计数，下次记账立即再触发回收。
+        """
+        if self.dead:
+            return
+        if self.session_caps.close and cleaned:
+            return
+        self.unconfirmed_discarded_sessions += 1
+        if self.unconfirmed_discarded_sessions >= UNCONFIRMED_DISCARD_RECYCLE_THRESHOLD:
+            discarded = self.unconfirmed_discarded_sessions
+            logger.warning(
+                "ACP 已丢弃 %d 条未确认清理的失败会话（close=%s，cleaned=%s；取消也算未确认）："
+                "回收常驻 adapter（cli=%s，下一轮冷启动）",
+                discarded,
+                self.session_caps.close,
+                cleaned,
+                self.cli,
+            )
+            await self._abort_process()
 
     async def _discard_created_session(self, status: dict[str, Any]) -> None:
         """建会话后、发 prompt 前失败：清理本轮新建会话，并抹掉失败轮上报的会话号。
@@ -1213,9 +1237,13 @@ class _NativeConnection:
 
     async def _abort_process(self) -> None:
         process = self.process
-        if process is not None:
-            await _kill_tree(process)
-        self._mark_dead()
+        try:
+            if process is not None:
+                await _kill_tree(process)
+        finally:
+            # abort 自身抛错/被取消也要让连接退役、计数归零：不能留下「进程还活着但已 dead」
+            # 或「计数已清零但进程还活着」的组合（计数归零只由 _mark_dead 负责）。
+            self._mark_dead()
 
     async def run_turn(self, turn: _Turn) -> RunResult:
         async with self.turn_lock:
