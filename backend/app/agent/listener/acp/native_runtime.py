@@ -617,8 +617,9 @@ class _NativeConnection:
         进程已死（dead）不计：adapter 侧记录随进程消失，回收没有意义。
         唯一不计数情形：有 `session/close` 能力且 close 成功（cleaned=True，会话真的关了）。
         其余（无 close 能力 cancel 成功、close 失败/超时、清理 RPC 期间被取消）都算未确认
-        清理，计入同一阈值。计数归零交给 `_abort_process()` → `_mark_dead()`，回收前不再
-        清零：abort 被取消/失败时连接仍带着已达阈值的计数，下次记账立即再触发回收。
+        清理，计入同一阈值。计数归零由 `_mark_dead()` 唯一负责（回收前不清零）；abort 被
+        取消/失败时 `_abort_process` 的 finally 仍会 `_mark_dead`（连接退役、计数归零），
+        后续记账因 dead 直接返回，下一轮冷启动。
         """
         if self.dead:
             return
@@ -1241,8 +1242,8 @@ class _NativeConnection:
             if process is not None:
                 await _kill_tree(process)
         finally:
-            # abort 自身抛错/被取消也要让连接退役、计数归零：不能留下「进程还活着但已 dead」
-            # 或「计数已清零但进程还活着」的组合（计数归零只由 _mark_dead 负责）。
+            # abort 自身抛错/被取消也要让连接退役、计数归零：不能留下「进程可能还活着但
+            # 连接未退役」或「计数已清零但连接未 dead（还可能被复用）」的组合。
             self._mark_dead()
 
     async def run_turn(self, turn: _Turn) -> RunResult:
