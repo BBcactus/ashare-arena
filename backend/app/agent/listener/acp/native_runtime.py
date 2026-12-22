@@ -597,6 +597,18 @@ class _NativeConnection:
         status["session_created"] = False
         status["session_id"] = ""
 
+    def _forget_created_session(self, status: dict[str, Any]) -> None:
+        """进程级失败（adapter 自己退出 / 握手超时后 abort）的收尾：只抹上报字段，不发 RPC。
+
+        这时 adapter 进程已经没了（或被我们杀了），再发 `session/close`/`session/cancel`
+        只是对着不存在的目标写一笔；但会话号同样不能继续当作「本轮创建/活跃会话」上报，
+        否则 daemon 会把死会话号写进模型旁路状态（口径同 N-3 / `_discard_created_session`）。
+        """
+        if not (status["session_created"] and not status["prompt_started"]):
+            return
+        status["session_created"] = False
+        status["session_id"] = ""
+
     async def _prepare_session(
         self, turn: _Turn
     ) -> tuple[
@@ -1312,6 +1324,8 @@ class _NativeConnection:
             except AcpAdapterExited as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = "crash"
+                # 进程已经没了：本轮新建的会话随之失效，只抹上报字段、不发清理 RPC。
+                self._forget_created_session(status)
             except AcpProtocolError as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = str(
@@ -1344,6 +1358,8 @@ class _NativeConnection:
                         exc.__class__.__name__,
                     )
                 await self._abort_process()
+                # 进程已 abort：本轮新建的会话号不再存在，只抹上报字段（不发 close/cancel）。
+                self._forget_created_session(status)
             except (OSError, ValueError) as exc:
                 status["error"] = redact_secrets(f"ACP 协议失败：{exc}")
                 status["error_code"] = "protocol"

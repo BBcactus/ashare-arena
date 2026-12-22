@@ -33,6 +33,10 @@ from app.agent.listener.acp.native_runtime import (
     close_native_acp_runtimes,
     run_native_acp_streaming,
 )
+from app.agent.listener.acp.transport import (
+    GATE_COMPATIBLE_PERMISSION_MODES,
+    _gate_restriction_kinds,
+)
 from app.agent.listener.runner import CHAT_DISALLOWED_TOOLS
 from app.agent.listener.turn import TurnWriter
 from app.agent.listener.usage import TokenUsage
@@ -1368,9 +1372,18 @@ async def test_run_acp_gate_without_restricted_mode_fails_closed(tmp_path: Path)
 
 
 def _write_mode_script(
-    tmp_path: Path, name: str, modes: list[str], calls: Path | None = None
+    tmp_path: Path,
+    name: str,
+    modes: list[str],
+    calls: Path | None = None,
+    advertise_close: bool = True,
 ) -> tuple[Path, str]:
-    """写一个广告给定 modes 的 claude 假 adapter，返回 (路径, 脚本名)。"""
+    """写一个广告给定 modes 的假 adapter，返回 (路径, 脚本名)。
+
+    `advertise_close=False` 用于钉住「adapter 没有 `session/close` 能力」的清理边界：
+    失败轮只能发 `session/cancel`，adapter 侧会话记录留到进程退出。
+    """
+    session_caps = "{'close':{}}" if advertise_close else "{}"
     script = tmp_path / name
     if calls is None:
         call_log = "def logm(m):\n    pass\n"
@@ -1390,7 +1403,9 @@ def _write_mode_script(
         "    if m:\n"
         "        logm(m)\n"
         "    if m=='initialize':\n"
-        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[],'agentCapabilities':{'sessionCapabilities':{'close':{}}}}}),flush=True)\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[],'agentCapabilities':{'sessionCapabilities':"
+        + session_caps
+        + "}}}),flush=True)\n"
         "    elif m=='session/new':\n"
         "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'modes':{\n"
         "          'currentModeId':modes[0],'availableModes':[{'id':m} for m in modes]}}}),flush=True)\n"
@@ -1635,6 +1650,218 @@ async def test_gate_compatible_explicit_request_modes_downgraded_or_allowed() ->
             local_tools_allowed=True,
             allow_web=True,
         ) == (requested, False, "")
+
+
+def test_gate_compatible_table_covers_every_restriction_kind() -> None:
+    """表完整性守卫：每个 provider 必须覆盖 `_gate_restriction_kinds` 能产出的全部种类。
+
+    缺一个种类键过去会在求交时抛 `KeyError`（未分类异常冲出整轮），绕过
+    `permission_gate_unavailable` 这条 fail-closed 出口；先把这种漏键钉在测试里红。
+    """
+    produced = {
+        _gate_restriction_kinds(local_tools_allowed=local_tools_allowed, allow_web=allow_web)
+        for local_tools_allowed in (True, False)
+        for allow_web in (True, False)
+    }
+    needed = {kind for kinds in produced for kind in kinds}
+    assert needed == {"local_tools", "web"}
+    for provider, by_kind in GATE_COMPATIBLE_PERMISSION_MODES.items():
+        missing = needed - set(by_kind)
+        assert not missing, f"provider {provider!r} 缺限制种类键 {sorted(missing)}"
+
+
+async def test_gate_missing_restriction_kind_fails_closed_instead_of_key_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """provider 条目少一个种类键 → 按空集 fail-closed，不把 KeyError 抛给整轮（追加 A）。"""
+    monkeypatch.setitem(
+        GATE_COMPATIBLE_PERMISSION_MODES,
+        "weird",
+        {"local_tools": frozenset({"safe"})},
+    )
+    with pytest.raises(PermissionGateUnavailable) as excinfo:
+        gated_permission_request(
+            "weird", "safe", False, ["safe"], local_tools_allowed=True, allow_web=False
+        )
+    assert "fail-closed" in str(excinfo.value)
+    assert restricted_permission_mode(
+        "weird", ["safe"], local_tools_allowed=True, allow_web=False
+    ) == ""
+
+
+async def test_gate_compatible_unknown_provider_fails_closed_when_restricted() -> None:
+    """没有闸兼容表条目的 provider：受限轮 fail-closed，无限制轮原样放行（P2-1）。"""
+    # 只判「不是 full」会把这个 provider 的受限轮直接放过去：表里没有条目，
+    # 谁也不知道 'plan' 会不会发 session/request_permission，工具闸形同虚设。
+    for kwargs in (
+        {"local_tools_allowed": False, "allow_web": True},
+        {"local_tools_allowed": True, "allow_web": False},
+        {"local_tools_allowed": False, "allow_web": False},
+    ):
+        with pytest.raises(PermissionGateUnavailable) as excinfo:
+            gated_permission_request(
+                "qoder", "plan", False, ["plan", "default"], **kwargs
+            )
+        message = str(excinfo.value)
+        assert "无闸兼容模式表条目" in message
+        assert "'qoder'" in message
+        assert "受限轮不启动" in message
+        assert "fail-closed" in message
+    # 空 provider 同样按无条目处理（不猜测它是哪一家）
+    with pytest.raises(PermissionGateUnavailable):
+        gated_permission_request(
+            "", "plan", False, ["plan"], local_tools_allowed=False, allow_web=True
+        )
+    # DSH 这类「本来没有模式概念」的 provider 不在闸这里换错误码：
+    # 交给调用方的「adapter 是否广告该模式」判定（见 test_run_acp_unadvertised_permission_mode_fails_closed）
+    assert gated_permission_request(
+        "dsh", "plan", False, [], local_tools_allowed=False, allow_web=True
+    ) == ("plan", False, "")
+    # 无限制轮不触发闸：原样返回，不改变既有行为
+    assert gated_permission_request(
+        "qoder", "plan", False, ["plan"], local_tools_allowed=True, allow_web=True
+    ) == ("plan", False, "")
+
+
+async def test_gate_detail_only_names_the_requested_provider_modes() -> None:
+    """降级说明按 cli 与实际请求模式给理由，不混写两家机制（R4-2）。"""
+    mode, _, detail = gated_permission_request(
+        "claude",
+        "plan",
+        False,
+        ["default", "plan", "acceptEdits", "auto"],
+        local_tools_allowed=True,
+        allow_web=False,
+    )
+    assert mode == "default"
+    # claude 的理由只谈 claude：plan 未实测，不是「自动放行」
+    assert "'plan'" in detail
+    assert "未实测" in detail
+    assert "codex" not in detail
+    # 目标模式的依据只写到实测那层配置，并点名未取证项（追加 B）
+    assert "defaultMode=manual" in detail
+    assert "未取证" in detail
+    # codex：降到 read-only 时不得断言「逐请求审批」，只说 allow_once 与沙箱兜底
+    mode, _, detail = gated_permission_request(
+        "codex",
+        "agent",
+        False,
+        ["read-only", "workspace-write", "agent"],
+        local_tools_allowed=False,
+        allow_web=True,
+    )
+    assert mode == "read-only"
+    assert "claude" not in detail
+    assert "acceptEdits" not in detail
+    assert "未实测" in detail
+    assert "allow_once" in detail
+
+
+async def test_run_acp_restricted_unknown_provider_fails_closed(tmp_path: Path) -> None:
+    """legacy 端到端：未知 provider 的受限轮不得带未经探针的模式启动（P2-1）。"""
+    script, _ = _write_mode_script(tmp_path, "unknown_provider_restricted.py", ["default", "plan"])
+    result = await run_acp_streaming(
+        cli="qoder",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="plan",
+        allow_web=False,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.permission_mode_requested == "plan"
+    assert result.permission_mode == ""
+    assert result.prompt_started is False
+    assert "无闸兼容模式表条目" in result.stderr
+    # fail-closed 后本轮新建的会话不得再上报（同 N-3 口径）
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+
+
+async def test_run_acp_unrestricted_unknown_provider_keeps_explicit_mode(
+    tmp_path: Path,
+) -> None:
+    """无限制轮不受闸表影响：未知 provider 的显式模式仍按原契约应用。"""
+    script, _ = _write_mode_script(tmp_path, "unknown_provider_open.py", ["default", "plan"])
+    result = await run_acp_streaming(
+        cli="qoder",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="plan",
+        allow_web=True,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "plan"
+    assert result.permission_mode_status == "in_effect"
+
+
+async def test_run_acp_process_exit_before_prompt_does_not_report_session(
+    tmp_path: Path,
+) -> None:
+    """建会话后 adapter 进程退出：本轮会话号随进程一起没了，不得再上报（P2-2 legacy 对齐）。"""
+    script = tmp_path / "exit_after_new.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[],"
+        "'agentCapabilities':{'sessionCapabilities':{'close':{}}}}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s-dead','modes':{\n"
+        "          'currentModeId':'bypassPermissions','availableModes':[{'id':'bypassPermissions'}]}}}),flush=True)\n"
+        "        sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.error_code == "crash"
+    assert result.prompt_started is False
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+
+
+async def test_run_acp_gate_fail_without_close_capability_sends_cancel_only(
+    tmp_path: Path,
+) -> None:
+    """adapter 没广告 `session/close`：清理只发 `session/cancel`，不发 close（文档边界）。"""
+    calls = tmp_path / "calls-no-close.log"
+    script, _ = _write_mode_script(
+        tmp_path,
+        "accept_only_no_close.py",
+        ["acceptEdits", "auto"],
+        calls=calls,
+        advertise_close=False,
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=False,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.session_created is False
+    assert result.active_session_id == ""
+    logged = calls.read_text(encoding="utf-8").split()
+    assert "session/cancel" in logged
+    assert "session/close" not in logged
+    assert "session/prompt" not in logged
 
 
 async def test_run_acp_restricted_claude_only_accept_edits_fails_closed(

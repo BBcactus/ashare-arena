@@ -1124,7 +1124,7 @@ class RecallRoomMessage:
 
     - 正文**保留**做审计，只打 `recalled_at / recalled_by / recalled_reason`；
     - 同一事务里先取消未派发的 room_queue 项（软取消），再标记消息撤回；
-      加了锁的顺序与 EditChatQueue 一致，避免并发编辑撞死锁；
+      加了锁的顺序与 EditChatQueueItem.execute() 一致，避免并发编辑撞死锁；
     - 已撤回的重复调用**幂等**（返回首次的 `recalled_at`，不覆盖首个操作者）；
     - 越权与不存在同一个答案（404 `room.message_not_found`），不拿 id 探别人房间。
     """
@@ -1161,7 +1161,7 @@ class RecallRoomMessage:
             age = (moment - message.created_at).total_seconds()
             if age > RECALL_WINDOW_SECONDS:
                 raise RecallExpired(f"超过 {RECALL_WINDOW_SECONDS} 秒的消息不能撤回")
-        # 行锁写入顺序必须是「队列行 → 源消息行」：EditChatQueue.execute() 在
+        # 行锁写入顺序必须是「队列行 → 源消息行」：EditChatQueueItem.execute() 在
         # agent 咨询锁之后也是先写队列项、再写源消息，这一相对顺序保持一致。
         # 反过来（先写消息、后取消队列项）会与编辑路径在队列项/源消息两行上
         # 锁序相反，并发撤回+编辑撞 PG 死锁中止。
