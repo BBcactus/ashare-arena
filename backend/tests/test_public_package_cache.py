@@ -32,6 +32,17 @@ from app.shared.kernel.public_url import canonical_base_url
 
 
 @pytest.fixture(autouse=True)
+def _no_configured_public_base(monkeypatch):
+    """钉住对外地址：本机 `.env` 可能配了 `PUBLIC_BASE_URL`，会让断言里的 base 变成公网地址。
+
+    这两项是部署参数，测试必须自己决定，不能读运行机器的配置（同 `ADMIN_COOKIE_SECURE`
+    被 .env 污染的历史问题，2026-12-22 现场复现）。
+    """
+    monkeypatch.setattr(settings, "public_base_url", "")
+    monkeypatch.setattr(settings, "public_allowed_hosts", "")
+
+
+@pytest.fixture(autouse=True)
 def _fresh_public_caches():
     listener_routes.listener_package_cache.clear()
     identity_routes.skill_package_cache.clear()
