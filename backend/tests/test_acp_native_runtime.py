@@ -2,8 +2,9 @@
 
 覆盖：每 Agent 常驻进程跨轮复用、同会话不重开/恢复、流式与工具回合、
 权限档位真实能力（默认 full 需广告并 set_mode、缺 full 降级 partial、受限轮按闸兼容集
-裁决、无 close 能力时清理只发 cancel、DSH 无模式 partial 且逐请求选最宽显式 allow）、
-建会话后失败（权限闸 / 进程退出 / 握手超时 / 非协议异常）一律不再上报本轮会话、
+裁决、无 close 能力时清理只发 cancel 且丢弃达阈值回收常驻进程、DSH 无模式 partial 且逐请求选最宽显式 allow）、
+建会话后失败（权限闸 / 进程退出 / 握手超时 / 非协议异常）与 prompt 阶段进程退出/硬超时
+一律不再上报本轮会话、
 取消、context usage_update 透传、认证要求（`authRequired` `Authentication required`）fail-closed、
 广告 `authMethods` 不阻断、退出清理。不触真实 CLI、真实服务或真实数据库。
 """
@@ -77,8 +78,9 @@ elif MODE == "no_close_auto_only":
     # 只广告自动放行模式（受限轮 fail-closed），且不广告 session/close：
     # 清理只能 session/cancel，用于钉住文档承诺的会话生命周期边界（R4-3）。
     modes = ["acceptEdits", "auto"]
-elif MODE in ("exit_after_new", "set_mode_hangs"):
-    # 建会话后、发 prompt 前的进程级失败：会话号随进程没掉，不得再上报（P2-2）。
+elif MODE in ("exit_after_new", "set_mode_hangs", "prompt_exit"):
+    # 建会话后、发 prompt 前的进程级失败（exit_after_new/set_mode_hangs）：
+    # 会话号随进程没掉，不得再上报（P2-2）；prompt_exit 是 prompt 已发出后进程退出（R5-5）。
     # 广告 full 是为了让 set_mode 落在 prompt 之前。
     modes = ["bypassPermissions", "default"]
 elif MODE == "plan_no_default":
@@ -240,6 +242,9 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             state["pending"] = None
             continue
+        if MODE == "prompt_exit":
+            # prompt 已发出后进程退出：本轮新建的会话号随进程一起失效（R5-5）。
+            sys.exit(0)
         if MODE == "auth_prompt":
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32000, "message": "Authentication required"}})
@@ -1441,6 +1446,51 @@ async def test_native_runtime_handshake_timeout_before_prompt_does_not_report_cr
     assert "session/prompt" not in methods
 
 
+async def test_native_runtime_prompt_exit_does_not_report_created_session(
+    tmp_path: Path,
+) -> None:
+    """prompt 已发出后 adapter 进程退出：进程死了会话号同样失效，不再上报（R5-5）。"""
+    command = _write_adapter(tmp_path, "prompt_exit")
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        mcp_servers=_servers("pe"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.error_code == "crash"
+    assert result.prompt_started is True
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+
+
+async def test_native_runtime_prompt_timeout_does_not_report_created_session(
+    tmp_path: Path,
+) -> None:
+    """prompt 阶段硬超时（abort 进程）：本轮新建会话已死，不再上报（R5-5）。"""
+    command = _write_adapter(tmp_path, "claude_full")
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="slow turn",
+        cwd=tmp_path,
+        mcp_servers=_servers("pt"),
+        timeout=2,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.timed_out is True
+    assert result.stop_reason == "timeout"
+    assert result.prompt_started is True
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+
+
 async def test_native_runtime_non_protocol_error_discards_created_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1524,6 +1574,93 @@ async def test_native_runtime_gate_fail_without_close_capability_cancels_only(
     assert len(spawns) == 1
     news = [e for e in evs if e["event"] == "method" and e["method"] == "session/new"]
     assert len(news) == 2
+
+
+async def test_native_runtime_no_close_discard_recycles_process_at_threshold(
+    tmp_path: Path,
+) -> None:
+    """无 `session/close` 能力：丢弃达阈值后回收常驻 adapter，不让会话无界积累（P2 第六轮）。"""
+    command = _write_adapter(tmp_path, "no_close_auto_only")
+    log = _log_path(command)
+    for turn in range(2):
+        failed = await run_native_acp_streaming(
+            cli="claude",
+            command=command,
+            prompt=f"restricted-{turn}",
+            cwd=tmp_path,
+            mcp_servers=_servers(f"r{turn}"),
+            timeout=20,
+            allow_web=False,
+        )
+        assert failed.ok is False
+        assert failed.error_code == "permission_gate_unavailable"
+        assert failed.session_created is False
+        assert failed.session_id == ""
+        assert failed.active_session_id == ""
+        # 前两次丢弃都还没到阈值：同一个常驻进程继续用，不回收
+        evs = _events(log)
+        assert len([e for e in evs if e["event"] == "spawn"]) == 1
+        assert native_runtime_count() == 1
+    third = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="restricted-2",
+        cwd=tmp_path,
+        mcp_servers=_servers("r2"),
+        timeout=20,
+        allow_web=False,
+    )
+    assert third.ok is False
+    assert third.error_code == "permission_gate_unavailable"
+    assert third.session_created is False
+    assert third.session_id == ""
+    assert third.active_session_id == ""
+    # 第 3 次丢弃到阈值：回收常驻 adapter（连接已 dead 并被移出注册表）
+    assert native_runtime_count() == 0
+    evs = _events(log)
+    assert len([e for e in evs if e["event"] == "spawn"]) == 1
+    assert len([e for e in evs if e["event"] == "method" and e["method"] == "session/new"]) == 3
+    # 下一轮走新进程（冷启动），会话从新进程重新建
+    nxt = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="next",
+        cwd=tmp_path,
+        mcp_servers=_servers("r3"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert nxt.ok, nxt.stderr
+    assert nxt.session_reused is False
+    assert nxt.session_created is True
+    evs = _events(log)
+    assert len([e for e in evs if e["event"] == "spawn"]) == 2
+    assert len([e for e in evs if e["event"] == "method" and e["method"] == "session/new"]) == 4
+
+
+async def test_native_runtime_close_capable_gate_failures_do_not_recycle_process(
+    tmp_path: Path,
+) -> None:
+    """有 `session/close` 能力：闸失败真正关闭会话，不计数、不回收常驻进程（P2 对照）。"""
+    command = _write_adapter(tmp_path, "full_only")
+    log = _log_path(command)
+    for turn in range(4):
+        failed = await run_native_acp_streaming(
+            cli="claude",
+            command=command,
+            prompt=f"restricted-{turn}",
+            cwd=tmp_path,
+            mcp_servers=_servers(f"c{turn}"),
+            timeout=20,
+            allow_web=False,
+        )
+        assert failed.ok is False
+        assert failed.error_code == "permission_gate_unavailable"
+        assert native_runtime_count() == 1
+    evs = _events(log)
+    assert len([e for e in evs if e["event"] == "spawn"]) == 1
+    closes = [e for e in evs if e["event"] == "method" and e["method"] == "session/close"]
+    assert len(closes) == 4
 
 
 async def test_native_runtime_cancel_streams_and_connection_stays_reusable(

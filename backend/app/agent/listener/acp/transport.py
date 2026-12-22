@@ -690,7 +690,7 @@ def gated_permission_request(
       非闸兼容模式启动本轮。
     - 该 provider 在闸兼容表里**没有条目**（未来新增 engine、或 server 侧给它配了显式
       模式）→ 同样 fail-closed：没人能确认它的模式会不会发 `session/request_permission`，
-      受限轮不启动。无限制轮不受影响，照旧原样应用。
+      受限轮不启动。无限制轮不查表、原样应用（模式语义由 provider 自己决定）。
 
     降档后允许集自然落到 `allow_once`（`permission_allow_policy` 按受限模式判定），
     这是预期：单次审批仍能放行工具，但不把一次批准偷换成持久 grant。
@@ -713,8 +713,11 @@ def gated_permission_request(
         if cli_key in MODELESS_PERMISSION_PROVIDERS and not available:
             # 「本来就没有权限模式」的 provider（DSH）：闸表对它没有意义，交给调用方的
             # 「adapter 是否广告该模式」判定——显式模式直接 AcpProtocolError 拒掉，默认请求
-            # 记 unsupported，两种都不会带着模式静默启动；工具审批另有
-            # `permission_allow_policy`（带模式的 DSH 给空允许集）兜底。
+            # 记 unsupported，两种都不会带着模式静默启动。受限轮的工具拦截不靠这里的
+            # 模式裁决：`local_tools_policy` 的 deny_kinds 与 `allow_web` 在
+            # `session/request_permission` 处理处（`tool_allowed` / `web_call_block_reason`）
+            # 直接拒掉不该放行的工具；`permission_allow_policy` 只决定批准宽度（无模式
+            # DSH 返回最宽 allow，带模式 DSH 返回空允许集），不是兜底。
             return requested_mode, requested_default, ""
         raise PermissionGateUnavailable(
             f"本轮{'、'.join(disabled)}：provider {cli_key!r} 无闸兼容模式表条目"
@@ -2596,9 +2599,17 @@ async def run_acp_streaming(
             with contextlib.suppress(Exception):
                 await notify("session/cancel", {"sessionId": acp_session_id})
             await _kill_tree(process)
+            # 进程已被杀：prompt 已发出也照抹（与 native 内层超时同口径，只抹字段不发 RPC）。
+            if session_created:
+                session_created = False
+                status["session_id"] = ""
         except AcpAdapterExited as exc:
             status["error"] = redact_secrets(str(exc))
             status["error_code"] = "crash"
+            # adapter 进程已退出：本轮新建的会话号随进程失效，同样不再上报。
+            if session_created:
+                session_created = False
+                status["session_id"] = ""
         except _AcpRpcError as exc:
             status["error"] = redact_secrets(str(exc))
             status["error_code"] = classify_error(str(exc))
@@ -2655,6 +2666,12 @@ async def run_acp_streaming(
     except _AcpRpcError as exc:
         status["error"] = redact_secrets(str(exc))
         status["error_code"] = classify_error(str(exc))
+        # 建会话后、发 prompt 前的 RPC 失败（如 session/set_mode 回错误、set_config 被拒）：
+        # 本轮新建的会话不算本轮会话（与 native `_discard_created_session` 同口径；legacy
+        # 进程在 finally 里 _shutdown，不需要再发 close/cancel）。
+        if session_created and not status["prompt_started"]:
+            session_created = False
+            status["session_id"] = ""
     except AcpAdapterExited as exc:
         status["error"] = redact_secrets(str(exc))
         status["error_code"] = "crash"
@@ -2668,6 +2685,11 @@ async def run_acp_streaming(
         status["error_code"] = str(
             getattr(exc, "code", "") or classify_error(str(exc))
         )
+        # 建会话后的协议裁决失败（模式未广告 / set_mode 未生效等）：同样不再上报本轮
+        # 新建的会话（PermissionGateUnavailable 在异常点已自行清过，这里不重复）。
+        if session_created and not status["prompt_started"]:
+            session_created = False
+            status["session_id"] = ""
     except AcpResumeError as exc:
         # 会话恢复失败是明确终态：绝不落到 session/new 静默新建，也不由 daemon 重试覆写原因。
         status["error"] = redact_secrets(str(exc))

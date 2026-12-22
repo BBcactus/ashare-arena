@@ -607,7 +607,7 @@ async def test_room_recall_cancels_undispatched_queue_items() -> None:
         now=NOW + timedelta(seconds=10),
     )
     assert fact["cancelled_queue_item_ids"] == [21, 22]
-    # 先取消房间队列项、再标记撤回（与 EditChatQueue.execute() 同一加锁顺序）。
+    # 先取消房间队列项、再标记撤回（与 EditChatQueueItem.execute() 同一加锁顺序）。
     assert repo.calls == [
         "cancel_undispatched_room_queue_items",
         "recall_message",

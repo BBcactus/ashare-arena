@@ -1230,6 +1230,234 @@ async def test_run_acp_unadvertised_permission_mode_fails_closed(tmp_path: Path)
     assert result.error_code == "protocol"
     assert result.prompt_started is False
     assert "不广告权限模式" in result.stderr
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+
+
+async def test_run_acp_set_mode_rpc_error_does_not_report_created_session(
+    tmp_path: Path,
+) -> None:
+    """建会话后 `session/set_mode` 回 JSON-RPC 错误：会话号不得再上报（R5-1）。"""
+    calls = tmp_path / "calls-set-mode-error.log"
+    script = tmp_path / "set_mode_error.py"
+    script.write_text(
+        "import json, sys\n"
+        f"CALLS = {str(calls)!r}\n"
+        "def logm(m):\n"
+        "    with open(CALLS, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(m + '\\n')\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m:\n"
+        "        logm(m)\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[],"
+        "'agentCapabilities':{'sessionCapabilities':{'close':{}}}}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s-rpc','modes':{\n"
+        "          'currentModeId':'default','availableModes':[{'id':'default'},{'id':'bypassPermissions'}]}}}),flush=True)\n"
+        "    elif m=='session/set_mode':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,"
+        "'message':'bad mode ' + str(msg['params'].get('modeId'))}}),flush=True)\n"
+        "    elif m=='session/close':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{}}),flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.prompt_started is False
+    assert "session/set_mode 失败" in result.stderr
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+    lines = calls.read_text(encoding="utf-8").split()
+    assert "session/prompt" not in lines
+
+
+async def test_run_acp_unadvertised_explicit_mode_does_not_report_created_session(
+    tmp_path: Path,
+) -> None:
+    """显式请求的模式不在 availableModes（`AcpProtocolError` 分支）：会话号不得再上报（R5-1）。"""
+    script, _ = _write_mode_script(tmp_path, "explicit_mode_missing.py", ["plan", "acceptEdits"])
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="default",
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.error_code == "protocol"
+    assert "不在 adapter 广告的" in result.stderr
+    assert result.prompt_started is False
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+
+
+async def test_run_acp_set_mode_timeout_does_not_report_created_session(
+    tmp_path: Path,
+) -> None:
+    """建会话后 `session/set_mode` 不回包（握手超时、进程被杀）：会话号不得上报（R5-2）。"""
+    calls = tmp_path / "calls-set-mode-timeout.log"
+    script = tmp_path / "set_mode_timeout.py"
+    script.write_text(
+        "import json, sys\n"
+        f"CALLS = {str(calls)!r}\n"
+        "def logm(m):\n"
+        "    with open(CALLS, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(m + '\\n')\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m:\n"
+        "        logm(m)\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[],"
+        "'agentCapabilities':{'sessionCapabilities':{'close':{}}}}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s-hang','modes':{\n"
+        "          'currentModeId':'default','availableModes':[{'id':'default'},{'id':'bypassPermissions'}]}}}),flush=True)\n"
+        "    elif m=='session/set_mode':\n"
+        "        next(sys.stdin)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=1.5,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.timed_out is True
+    assert result.stop_reason == "timeout"
+    assert result.prompt_started is False
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+    lines = calls.read_text(encoding="utf-8").split()
+    assert "session/prompt" not in lines
+
+
+async def test_run_acp_set_mode_value_error_does_not_report_created_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """建会话后 set_mode 阶段抛非协议异常（`(OSError, ValueError)` 分支）：同样不上报（R5-2）。"""
+    from app.agent.listener.acp import transport as transport_module
+
+    original_wait_handshake = transport_module._wait_handshake
+
+    async def broken_wait_handshake(awaitable, *, phase: str, budget: float):
+        if phase == "session/set_mode":
+            close = getattr(awaitable, "close", None)
+            if close is not None:
+                close()
+            raise ValueError("假异常：set_mode 阶段的非协议失败")
+        return await original_wait_handshake(awaitable, phase=phase, budget=budget)
+
+    monkeypatch.setattr(transport_module, "_wait_handshake", broken_wait_handshake)
+    calls = tmp_path / "calls-set-mode-value.log"
+    script, _ = _write_mode_script(
+        tmp_path, "value_error_after_new.py", ["default", "bypassPermissions"], calls=calls
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.error_code == "protocol"
+    assert result.prompt_started is False
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+    lines = calls.read_text(encoding="utf-8").split()
+    assert "session/prompt" not in lines
+
+
+async def test_run_acp_prompt_exit_does_not_report_created_session(
+    tmp_path: Path,
+) -> None:
+    """prompt 已发出后 adapter 进程退出：进程死了会话号同样失效，不再上报（R5-5）。"""
+    script = tmp_path / "prompt_exit.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg=json.loads(raw); m=msg.get('method'); mid=msg.get('id')\n"
+        "    if m=='initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'authMethods':[],"
+        "'agentCapabilities':{'sessionCapabilities':{'close':{}}}}}),flush=True)\n"
+        "    elif m=='session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s-pe','modes':{\n"
+        "          'currentModeId':'bypassPermissions','availableModes':[{'id':'bypassPermissions'}]}}}),flush=True)\n"
+        "    elif m=='session/set_mode':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'modes':{\n"
+        "          'currentModeId':msg['params']['modeId'],'availableModes':[{'id':'bypassPermissions'}]}}}),flush=True)\n"
+        "    elif m=='session/prompt':\n"
+        "        sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.error_code == "crash"
+    assert result.prompt_started is True
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+
+
+async def test_run_acp_prompt_timeout_does_not_report_created_session(
+    tmp_path: Path,
+) -> None:
+    """prompt 阶段硬超时（杀进程）：本轮新建会话已死，不再上报（R5-5）。"""
+    script, _ = _write_mode_script(
+        tmp_path, "prompt_hang.py", ["bypassPermissions"]
+    )
+    source = script.read_text(encoding="utf-8")
+    script.write_text(
+        source.replace(
+            "elif m=='session/prompt':",
+            "elif m=='session/prompt':\n"
+            "        next(sys.stdin)",
+        ),
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=1.5,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.timed_out is True
+    assert result.stop_reason == "timeout"
+    assert result.prompt_started is True
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
 
 
 async def test_run_acp_default_full_applies_real_mode_and_verifies(tmp_path: Path) -> None:
@@ -1717,6 +1945,14 @@ async def test_gate_compatible_unknown_provider_fails_closed_when_restricted() -
     assert gated_permission_request(
         "dsh", "plan", False, [], local_tools_allowed=False, allow_web=True
     ) == ("plan", False, "")
+    # …但如果 adapter 真的广告了模式（available 非空），mode 语义不明，受限轮同样 fail-closed
+    # （这是 R5-1 指出此前没被测的那一侧：不能把「无表条目例外」当成 DSH 带模式的放行条）
+    with pytest.raises(PermissionGateUnavailable) as excinfo:
+        gated_permission_request(
+            "dsh", "plan", False, ["plan"], local_tools_allowed=False, allow_web=True
+        )
+    assert "无闸兼容模式表条目" in str(excinfo.value)
+    assert "'dsh'" in str(excinfo.value)
     # 无限制轮不触发闸：原样返回，不改变既有行为
     assert gated_permission_request(
         "qoder", "plan", False, ["plan"], local_tools_allowed=True, allow_web=True
@@ -1798,6 +2034,27 @@ async def test_run_acp_unrestricted_unknown_provider_keeps_explicit_mode(
     assert result.ok, result.stderr
     assert result.permission_mode == "plan"
     assert result.permission_mode_status == "in_effect"
+
+
+async def test_run_acp_dsh_explicit_mode_with_advertised_modes_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """DSH + 显式模式 + adapter 真的广告了模式：受限轮 fail-closed（R5-1 归属修正后的那一侧）。"""
+    script, _ = _write_mode_script(tmp_path, "dsh_advertised_modes.py", ["plan", "default"])
+    result = await run_acp_streaming(
+        cli="dsh",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode="plan",
+        allow_web=False,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.prompt_started is False
+    assert result.session_created is False
+    assert "无闸兼容模式表条目" in result.stderr
 
 
 async def test_run_acp_process_exit_before_prompt_does_not_report_session(

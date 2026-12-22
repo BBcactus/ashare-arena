@@ -113,6 +113,10 @@ logger = logging.getLogger(__name__)
 NATIVE_IDLE_TTL_SECONDS = 1800.0
 #: 进程异常退出后保留的连接元组数上限（防止键无限增长）。
 _MAX_RUNTIME_KEYS = 64
+#: 无 `session/close` 能力时，常驻连接连续丢弃这么多条失败会话后回收整棵进程树。
+#: adapter 侧没有 close 能力的会话只能留到进程退出；不设上限时每次「建会话后失败」
+#: 都在同一常驻进程里多留一条（无界积累）。回收的代价是下一轮一次冷启动。
+UNCLOSED_DISCARD_RECYCLE_THRESHOLD = 3
 
 _RUNTIMES: dict[tuple[Any, ...], _NativeConnection] = {}
 
@@ -248,6 +252,7 @@ class _NativeConnection:
         self.supports_http_mcp = False
         self.active_session_id = ""
         self.sessions: dict[str, dict[str, Any]] = {}
+        self.unclosed_discarded_sessions = 0
         self.active: _Turn | None = None
         self.dead = False
         self.last_used = time.monotonic()
@@ -351,6 +356,7 @@ class _NativeConnection:
         self.initialized = False
         self.active_session_id = ""
         self.sessions.clear()
+        self.unclosed_discarded_sessions = 0
 
     async def _pump_stderr(self) -> None:
         process = self.process
@@ -565,6 +571,7 @@ class _NativeConnection:
         self.sessions.pop(session_id, None)
         if self.active_session_id == session_id:
             self.active_session_id = ""
+        cleaned = False
         try:
             if self.session_caps.close:
                 await asyncio.wait_for(
@@ -573,6 +580,7 @@ class _NativeConnection:
                 )
             else:
                 await self.notify("session/cancel", {"sessionId": session_id})
+            cleaned = True
             logger.warning(
                 "ACP 失败轮已清理本轮新建会话（session=%s，close=%s）",
                 session_id,
@@ -584,6 +592,21 @@ class _NativeConnection:
                 session_id,
                 redact_secrets(str(exc)) or exc.__class__.__name__,
             )
+        # 无 `session/close` 能力：cancel 只打断会话，adapter 侧记录还在。常驻进程继续
+        # 复用会让失败会话越积越多，所以每丢弃一条计数，达阈值回收整个常驻 adapter
+        # （下一轮冷启动；cancel 都没发出去说明进程已死，不计数）。
+        if not self.session_caps.close and cleaned:
+            self.unclosed_discarded_sessions += 1
+            if self.unclosed_discarded_sessions >= UNCLOSED_DISCARD_RECYCLE_THRESHOLD:
+                discarded = self.unclosed_discarded_sessions
+                self.unclosed_discarded_sessions = 0
+                logger.warning(
+                    "ACP 无 session/close 能力，已丢弃 %d 条失败会话：回收常驻 adapter"
+                    "（cli=%s，下一轮冷启动）",
+                    discarded,
+                    self.cli,
+                )
+                await self._abort_process()
 
     async def _discard_created_session(self, status: dict[str, Any]) -> None:
         """建会话后、发 prompt 前失败：清理本轮新建会话，并抹掉失败轮上报的会话号。
@@ -597,14 +620,21 @@ class _NativeConnection:
         status["session_created"] = False
         status["session_id"] = ""
 
-    def _forget_created_session(self, status: dict[str, Any]) -> None:
-        """进程级失败（adapter 自己退出 / 握手超时后 abort）的收尾：只抹上报字段，不发 RPC。
+    def _forget_created_session(
+        self, status: dict[str, Any], *, after_prompt: bool = False
+    ) -> None:
+        """进程级失败（adapter 自己退出 / 超时后 abort）的收尾：只抹上报字段，不发 RPC。
 
-        这时 adapter 进程已经没了（或被我们杀了），再发 `session/close`/`session/cancel`
-        只是对着不存在的目标写一笔；但会话号同样不能继续当作「本轮创建/活跃会话」上报，
-        否则 daemon 会把死会话号写进模型旁路状态（口径同 N-3 / `_discard_created_session`）。
+        进程已死，会话号随之失效，不能再当作「本轮创建/活跃会话」上报，否则 daemon 会把
+        死会话号写进模型旁路状态（口径同 N-3 / `_discard_created_session`）。分两种调用：
+        - 建会话后、发 prompt 前（默认 `after_prompt=False`）：只在 `session_created and
+          not prompt_started` 时抹；
+        - 发 prompt 后（`after_prompt=True`，内层硬超时 abort / adapter 退出）：进程同样
+          已死，`prompt_started` 不再豁免——它只决定要不要发清理 RPC，不决定会话号还准不准。
         """
-        if not (status["session_created"] and not status["prompt_started"]):
+        if not status["session_created"]:
+            return
+        if not after_prompt and status["prompt_started"]:
             return
         status["session_created"] = False
         status["session_id"] = ""
@@ -1280,9 +1310,13 @@ class _NativeConnection:
                     with contextlib.suppress(Exception):
                         await self.notify("session/cancel", {"sessionId": status["session_id"]})
                     await self._abort_process()
+                    # 进程已 abort：prompt 已发出也照抹（只抹字段，不再对死进程发 RPC）。
+                    self._forget_created_session(status, after_prompt=True)
                 except AcpAdapterExited as exc:
                     status["error"] = redact_secrets(str(exc))
                     status["error_code"] = "crash"
+                    # adapter 进程已退出：同上，本轮新建的会话号不再有效。
+                    self._forget_created_session(status, after_prompt=True)
                 except _AcpRpcError as exc:
                     status["error"] = redact_secrets(str(exc))
                     status["error_code"] = classify_error(str(exc))
