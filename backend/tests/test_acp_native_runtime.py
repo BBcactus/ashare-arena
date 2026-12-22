@@ -74,9 +74,10 @@ elif MODE in ("accept_edits_only", "no_resume_gate_retry"):
 elif MODE == "codex_agent_only":
     # codex 只广告 agent（自动审查）：本地工具全禁时没有闸兼容模式。
     modes = ["agent"]
-elif MODE == "no_close_auto_only":
-    # 只广告自动放行模式（受限轮 fail-closed），且不广告 session/close：
-    # 清理只能 session/cancel，用于钉住文档承诺的会话生命周期边界（R4-3）。
+elif MODE in ("no_close_auto_only", "close_error_auto_only"):
+    # 只广告自动放行模式（受限轮 fail-closed）。no_close_auto_only 不广告 session/close：
+    # 清理只能 session/cancel，用于钉住文档承诺的会话生命周期边界（R4-3）；
+    # close_error_auto_only 广告 close 但 session/close 回 JSON-RPC error（R6 P3-1）。
     modes = ["acceptEdits", "auto"]
 elif MODE in ("exit_after_new", "set_mode_hangs", "prompt_exit", "ignore_cancel",
               "cutoff_usage"):
@@ -205,7 +206,12 @@ for raw in sys.stdin:
             }
         send({"jsonrpc": "2.0", "id": mid, "result": result})
     elif method == "session/close":
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        if MODE == "close_error_auto_only":
+            # 广告了 close 能力但调用失败：adapter 侧会话未必清掉（R6 P3-1）。
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32000, "message": "close failed"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/set_mode":
         if MODE == "set_mode_hangs":
             # 不回包：让 set_mode 走到握手超时，会话已建但 prompt 未发。
@@ -1736,6 +1742,69 @@ async def test_native_runtime_close_capable_gate_failures_do_not_recycle_process
     assert len([e for e in evs if e["event"] == "spawn"]) == 1
     closes = [e for e in evs if e["event"] == "method" and e["method"] == "session/close"]
     assert len(closes) == 4
+
+
+async def test_native_runtime_close_failure_counts_toward_recycle(
+    tmp_path: Path,
+) -> None:
+    """广告了 `session/close` 但 close 失败：未确认清理且连接还活着，同样计入阈值并回收（R6 P3-1）。"""
+    command = _write_adapter(tmp_path, "close_error_auto_only")
+    log = _log_path(command)
+    for turn in range(2):
+        failed = await run_native_acp_streaming(
+            cli="claude",
+            command=command,
+            prompt=f"restricted-{turn}",
+            cwd=tmp_path,
+            mcp_servers=_servers(f"ce{turn}"),
+            timeout=20,
+            allow_web=False,
+        )
+        assert failed.ok is False
+        assert failed.error_code == "permission_gate_unavailable"
+        assert failed.session_created is False
+        assert failed.session_id == ""
+        assert failed.active_session_id == ""
+        # 前两次 close 失败还没到阈值：同一个常驻进程继续用，不回收
+        evs = _events(log)
+        assert len([e for e in evs if e["event"] == "spawn"]) == 1
+        assert native_runtime_count() == 1
+    third = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="restricted-2",
+        cwd=tmp_path,
+        mcp_servers=_servers("ce2"),
+        timeout=20,
+        allow_web=False,
+    )
+    assert third.ok is False
+    assert third.error_code == "permission_gate_unavailable"
+    assert third.session_created is False
+    assert third.session_id == ""
+    assert third.active_session_id == ""
+    # 第 3 次 close 失败到阈值：清理未被确认，回收常驻 adapter（连接已 dead 并移出注册表）
+    assert native_runtime_count() == 0
+    evs = _events(log)
+    assert len([e for e in evs if e["event"] == "spawn"]) == 1
+    closes = [e for e in evs if e["event"] == "method" and e["method"] == "session/close"]
+    assert len(closes) == 3
+    # 下一轮走新进程（冷启动），会话从新进程重新建
+    nxt = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="next",
+        cwd=tmp_path,
+        mcp_servers=_servers("ce3"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert nxt.ok, nxt.stderr
+    assert nxt.session_reused is False
+    assert nxt.session_created is True
+    evs = _events(log)
+    assert len([e for e in evs if e["event"] == "spawn"]) == 2
+    assert len([e for e in evs if e["event"] == "method" and e["method"] == "session/new"]) == 4
 
 
 async def test_native_runtime_cancel_streams_and_connection_stays_reusable(

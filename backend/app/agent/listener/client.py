@@ -645,7 +645,19 @@ class ArenaClient:
         base = self.base_url + "/"
         if url.startswith(base):
             return url
-        path = quote(urlsplit(url).path or "", safe="/%")
+        try:
+            parsed_path = urlsplit(url).path or ""
+        except (ValueError, TypeError) as exc:
+            # 畸形 URL（如未闭合的 IPv6 方括号 `http://[/api/v1/skill.zip`）会让
+            # urlsplit 抛 ValueError：按「拿不到目标」处理（记 warning、返回 None），
+            # 不让异常冲出 `fetch_skill_zip` 的「失败返回 None」契约（调用方靠 None 退避）。
+            logger.warning(
+                "技能包地址无法解析，拒绝下载：%s（%s）",
+                url,
+                exc.__class__.__name__,
+            )
+            return None
+        path = quote(parsed_path, safe="/%")
         if not path.startswith("/api/v1/"):
             logger.warning("技能包地址不是平台 API 路径，拒绝下载：%s", url)
             return None

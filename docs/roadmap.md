@@ -209,6 +209,7 @@ code_anchor: []
 | 真 adapter 权限探针（闸兼容表依据，item 170 第五/六轮登记） | `GATE_COMPATIBLE_PERMISSION_MODES` 的逐项依据不全（见 `docs/agent-listener.md` §6.1「逐项依据与实测状态」）：claude `default` 只实测到 CLI 配置层（`defaultMode=manual` 下 Read/Write/WebFetch 会发 `session/request_permission`），「该配置 ↔ ACP mode id `default` 的对应关系」、同配置下 WebSearch（`docs/design/agent-capabilities.md` 矩阵里是「—」）、safe-command exec（`whoami`/`echo` 被 Claude Code 自动批准、根本不发请求）三项**未取证**；claude `plan` 未实测；codex `read-only` 未实测；codex `workspace-write` 只实测过「拦住工作区外写」，「联网是否走 `request_permission` / 沙箱拒绝出网」未实测 | 要真 CLI（`claude-agent-acp` / `codex-acp`）才能做，本环境没有；由 owner 在隔离/授权环境跑真 adapter 探针后回填逐项状态，未实测前不把「按 provider 语义纳入」说成已验证 |
 | DSH 权限档位 | 官方 adapter 不广告 mode；仅 `request_permission` 明确 allow 才选最宽项，标 `partial`，没有 full | 若 DSH 官方 adapter 后续新增广告 mode，再按真实 option id 接入并验证生效 |
 | DSH 默认传输与自定义模型继承 | `auto` 对 DSH 固定探测官方 `dsh --profile acp`，缺 dsh 明确报错、无 CLI 降级、不 npm 装 adapter；item 552 起只读 DSH profile/home patch 把本地配置无损翻译为临时 `--patch` 输入（系统临时目录、退出清理；不写 Arena 持久目录/不另存独立模型或凭据配置）继承自定义 provider 与显式默认模型（不改桌面/登录配置、不读凭据文件，`ARENA_DSH_INHERIT_MODELS` 可关，失败 fail-closed）；ACP `AcpConfig` 无 `reasoningEffort`，桌面推理档位与桌面 UI/工具插件不传递 | 升级本机 listener 后仍需真实环境端到端验收（本仓库仅隔离假 DSH + 开发机真实 DSH 探针验证） |
+| 阈值回收后的历史恢复端到端（item 170 第八轮登记，R2 覆盖缺口） | 无 `session/close` 能力或 close 失败达 `UNCLOSED_DISCARD_RECYCLE_THRESHOLD` 回收常驻 adapter 后，下一轮「带 `resume_id` 的历史恢复」只做了代码路径等价性核对，未做端到端用例 | 后续补：回收后带 `resume_id` 的 `session/list`/`session/resume` 端到端用例（隔离假 adapter） |
 
 ## 四、尚未梳理（❌ 文档缺口）
 

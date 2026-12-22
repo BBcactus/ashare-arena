@@ -2718,8 +2718,11 @@ async def run_acp_streaming(
                 exc.__class__.__name__,
             )
         await _kill_tree(process)
-        # 握手超时后进程已被杀掉：本轮新建的会话号不再存在，同样不得再上报。
-        if session_created and not status["prompt_started"]:
+        # 进程已被杀掉：本轮新建的会话号随进程失效，`prompt_started` 不再豁免（与内层
+        # 超时同口径）；上面 `_AcpRpcError`/`AcpProtocolError`（进程可能还活着）仍只在
+        # prompt 未发出时清。当前树内 prompt 之后的 await 均自行吞异常/有界超时，没有
+        # prompt_started=True 落到此处的路径（R2 核实），这里只是把口径对齐。
+        if session_created:
             session_created = False
             status["session_id"] = ""
     except (OSError, ValueError) as exc:

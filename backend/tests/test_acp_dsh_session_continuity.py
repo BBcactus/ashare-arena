@@ -329,7 +329,9 @@ async def test_dsh_list_or_resume_timeout_fails_without_new(
     assert result.error_code == "reuse_timeout"
     assert result.session_id == "" and result.timed_out is False
     assert "显式开始新会话" in result.stderr
-    assert elapsed < 4
+    # 墙钟只作「没等满 30s 硬超时」的粗护栏：elapsed 含子进程启动 + 0.5s 恢复超时，
+    # 机器/容器瞬时满载时实测可到 ~11s（第七轮批量跑）；放宽到 15s，不再卡 4s。
+    assert elapsed < 15
     assert bucket.get("text", []) == []
     names = _names(store)
     assert names[-1] == ("session/list" if silent == "list" else "session/resume")

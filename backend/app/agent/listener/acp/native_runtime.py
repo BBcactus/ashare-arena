@@ -592,18 +592,23 @@ class _NativeConnection:
                 session_id,
                 redact_secrets(str(exc)) or exc.__class__.__name__,
             )
-        # 无 `session/close` 能力：cancel 只打断会话，adapter 侧记录还在。常驻进程继续
-        # 复用会让失败会话越积越多，所以每丢弃一条计数，达阈值回收整个常驻 adapter
-        # （下一轮冷启动；cancel 都没发出去说明进程已死，不计数）。
-        if not self.session_caps.close and cleaned:
+        # 清理未被确认（有 close 能力但 close 失败/超时，或无 close 能力时 cancel 没发
+        # 出去）且连接仍活着：adapter 侧会话记录可能还在，常驻进程继续复用会让失败会话
+        # 越积越多，所以计入同一阈值，达阈值回收整个常驻 adapter（下一轮冷启动）。
+        # 不计数的两种：有 close 能力且 close 成功（cleaned=True，会话真的关了）；
+        # 进程已死（self.dead，adapter 侧记录已随进程消失，回收没有意义）。
+        unconfirmed = not cleaned and not self.dead
+        if (not self.session_caps.close and cleaned) or unconfirmed:
             self.unclosed_discarded_sessions += 1
             if self.unclosed_discarded_sessions >= UNCLOSED_DISCARD_RECYCLE_THRESHOLD:
                 discarded = self.unclosed_discarded_sessions
                 self.unclosed_discarded_sessions = 0
                 logger.warning(
-                    "ACP 无 session/close 能力，已丢弃 %d 条失败会话：回收常驻 adapter"
-                    "（cli=%s，下一轮冷启动）",
+                    "ACP 已丢弃 %d 条未确认清理的失败会话（close=%s，cleaned=%s）："
+                    "回收常驻 adapter（cli=%s，下一轮冷启动）",
                     discarded,
+                    self.session_caps.close,
+                    cleaned,
                     self.cli,
                 )
                 await self._abort_process()
@@ -1394,8 +1399,12 @@ class _NativeConnection:
                         exc.__class__.__name__,
                     )
                 await self._abort_process()
-                # 进程已 abort：本轮新建的会话号不再存在，只抹上报字段（不发 close/cancel）。
-                self._forget_created_session(status)
+                # 进程已 abort：本轮新建的会话号随进程失效，`prompt_started` 不再豁免
+                # （与内层硬超时同口径）。与下面 `_AcpRpcError`/`AcpProtocolError` 不同：
+                # 那些分支进程可能还活着，仍只在 prompt 未发出时清字段。当前树内 prompt
+                # 之后的 await 均自行吞异常/有界超时，暂无 prompt_started=True 落到此处的
+                # 路径（R2 核实），这里只是把口径对齐。
+                self._forget_created_session(status, after_prompt=True)
             except (OSError, ValueError) as exc:
                 status["error"] = redact_secrets(f"ACP 协议失败：{exc}")
                 status["error_code"] = "protocol"
