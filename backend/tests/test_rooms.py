@@ -52,6 +52,10 @@ class FakeRoomRepo:
         self.members: dict[int, list[int]] = {}
         self.messages: list[RoomMessage] = []
         self.attachments: dict[int, list] = {}
+        #: 撤回时要软取消的未派发房间队列项（message_id -> item ids），由用例预置。
+        self.queued_item_ids: dict[int, list[int]] = {}
+        #: 记录取消/撤回调用顺序，证明「先取消队列项，再标记撤回」。
+        self.calls: list[str] = []
         self._seq = 0
 
     async def create_room(
@@ -301,12 +305,19 @@ class FakeRoomRepo:
         recalled_by: str,
         recalled_reason: str | None = None,
     ) -> None:
+        self.calls.append("recall_message")
         self.messages = [
             replace(m, recalled_at=at, recalled_by=recalled_by, recalled_reason=recalled_reason)
             if m.id == message_id
             else m
             for m in self.messages
         ]
+
+    async def cancel_undispatched_room_queue_items(
+        self, *, room_id: int, message_id: int, at: datetime
+    ) -> list[int]:
+        self.calls.append("cancel_undispatched_room_queue_items")
+        return list(self.queued_item_ids.pop(message_id, []))
 
 
 class FakeEvents:
@@ -576,6 +587,31 @@ async def test_recall_within_window_and_expiry() -> None:
             now=NOW + timedelta(seconds=121),
         )
     assert raised.value.code == "room.recall_expired"
+
+
+@pytest.mark.asyncio
+async def test_room_recall_cancels_undispatched_queue_items() -> None:
+    """撤回群消息时，各成员仍未派发的房间队列项一并软取消。"""
+    repo = FakeRoomRepo()
+    room = await repo.create_room(owner_user_id=7, name="早盘", agent_ids=[1, 2])
+    message = await repo.append_message(
+        room_id=room.id, sender=RoomSender.USER, sender_id=7, content="@all 发错了"
+    )
+    repo.queued_item_ids[message.id] = [21, 22]
+
+    fact = await RecallRoomMessage(repo).execute(
+        room_id=room.id,
+        owner_user_id=7,
+        actor=OWNER,
+        message_id=message.id,
+        now=NOW + timedelta(seconds=10),
+    )
+    assert fact["cancelled_queue_item_ids"] == [21, 22]
+    # 先取消房间队列项、再标记撤回（与 EditChatQueueItem.execute() 同一加锁顺序）。
+    assert repo.calls == [
+        "cancel_undispatched_room_queue_items",
+        "recall_message",
+    ]
 
 
 @pytest.mark.asyncio

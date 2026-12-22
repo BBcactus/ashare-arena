@@ -476,6 +476,163 @@ async def test_dm_enqueue_idempotent_busy_queue_cancel_contract(
     assert source_row is not None and source_row[0] == "等当前轮完成"
 
 
+async def test_recall_cancels_only_undispatched_queue_items(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """撤回源消息：未派发的队列项软取消，已 sent 的不动；重复撤回幂等。"""
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+
+    # 第一条立即派发（sent），占住 A 的当前轮
+    first = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "第一条", "client_message_id": f"rc1-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+    first_fact = first.json()["data"]["fact"]
+    assert first_fact["queue"]["status"] == "sent"
+    first_queue_id = first_fact["queue"]["id"]
+    first_message_id = first_fact["message"]["id"]
+
+    # 第二条因当前轮未收尾留在 queued（还没派发）
+    busy = await api_client.post(
+        "/api/v1/messages",
+        json={
+            "content": "发错了，别执行",
+            "client_message_id": f"rc2-{uuid.uuid4().hex}",
+        },
+        headers=headers,
+    )
+    assert busy.status_code == 200, busy.text
+    busy_fact = busy.json()["data"]["fact"]
+    assert busy_fact["queue"]["status"] == "queued"
+    queued_id = busy_fact["queue"]["id"]
+    queued_message_id = busy_fact["message"]["id"]
+
+    # 撤回未派发的源消息 → 对应队列项软取消
+    recalled = await api_client.post(
+        f"/api/v1/chat/messages/{queued_message_id}/recall", headers=headers
+    )
+    assert recalled.status_code == 200, recalled.text
+    fact = recalled.json()["data"]["fact"]
+    assert fact["cancelled_queue_item_ids"] == [queued_id]
+    rows = {row["id"]: row for row in await _queue_rows(fx.agent_a)}
+    assert rows[queued_id]["status"] == "cancelled"
+    # 已派发的项不受撤回影响
+    assert rows[first_queue_id]["status"] == "sent"
+
+    # 重复撤回幂等：同一批已经取消过，不再重复报告
+    again = await api_client.post(
+        f"/api/v1/chat/messages/{queued_message_id}/recall", headers=headers
+    )
+    assert again.status_code == 200
+    assert again.json()["data"]["fact"]["cancelled_queue_item_ids"] == []
+
+    # 撤回已 sent 的源消息：队列状态保持 sent，没有可取消项
+    sent_recall = await api_client.post(
+        f"/api/v1/chat/messages/{first_message_id}/recall", headers=headers
+    )
+    assert sent_recall.status_code == 200
+    assert sent_recall.json()["data"]["fact"]["cancelled_queue_item_ids"] == []
+    assert {row["id"]: row for row in await _queue_rows(fx.agent_a)}[first_queue_id][
+        "status"
+    ] == "sent"
+
+
+async def test_recall_leaves_claimed_queue_items_untouched(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """已 claimed（派发中）的队列项撤回不动：status 仍 claimed，不报取消 id（P2-3）。"""
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    first = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "占住当前轮", "client_message_id": f"cl1-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+    queued = await api_client.post(
+        "/api/v1/messages",
+        json={"content": "派发中撤回", "client_message_id": f"cl2-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert queued.status_code == 200, queued.text
+    queued_fact = queued.json()["data"]["fact"]
+    queued_id = queued_fact["queue"]["id"]
+    message_id = queued_fact["message"]["id"]
+    async with session_scope() as session:
+        queue = SqlChatQueueRepository(session)
+        claimed = await queue.claim_items(
+            [queued_id], now=datetime.now(UTC), lease_seconds=60
+        )
+        assert claimed[0].status == "claimed"
+        await session.commit()
+
+    recalled = await api_client.post(
+        f"/api/v1/chat/messages/{message_id}/recall", headers=headers
+    )
+    assert recalled.status_code == 200, recalled.text
+    fact = recalled.json()["data"]["fact"]
+    assert fact["cancelled_queue_item_ids"] == []
+    rows = {row["id"]: row for row in await _queue_rows(fx.agent_a)}
+    # 已 claimed 的项不动（撤回不能假装打断正在派发的一轮）
+    assert rows[queued_id]["status"] == "claimed"
+    assert rows[queued_id]["cancelled_at"] is None
+
+
+async def test_room_recall_cancels_undispatched_items_for_all_members(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """群聊撤回走真库 SQL：各成员排队的房间队列项一并软取消（P2-4）。"""
+    fx = chat_fixture
+    headers = _user_headers(fx)
+    # 先分别 @A、@B 各一条：两个成员各占住一轮（sent）
+    for idx, name in enumerate((fx.name_a, fx.name_b), start=1):
+        warm = await api_client.post(
+            f"/api/v1/rooms/{fx.room_id}/messages",
+            json={
+                "content": f"@{name} 占住当前轮 {idx}",
+                "client_message_id": f"rr0{idx}-{uuid.uuid4().hex}",
+            },
+            headers=headers,
+        )
+        assert warm.status_code == 200, warm.text
+
+    # 再 @all：A、B 都在忙 → 两个成员的房间队列项都 queued
+    second = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/messages",
+        json={"content": "@all 第二条", "client_message_id": f"rr2-{uuid.uuid4().hex}"},
+        headers=headers,
+    )
+    assert second.status_code == 200, second.text
+    second_fact = second.json()["data"]["fact"]
+    second_by_agent = {q["agent_id"]: q for q in second_fact["queue_items"]}
+    assert set(second_by_agent) == {str(fx.agent_a), str(fx.agent_b)}
+    assert all(q["status"] == "queued" for q in second_by_agent.values())
+    queued_ids = sorted(q["id"] for q in second_by_agent.values())
+
+    recalled = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/messages/{second_fact['message']['id']}/recall",
+        headers=headers,
+    )
+    assert recalled.status_code == 200, recalled.text
+    recall_fact = recalled.json()["data"]["fact"]
+    assert sorted(recall_fact["cancelled_queue_item_ids"]) == queued_ids
+    rows_a = {r["id"]: r for r in await _queue_rows(fx.agent_a, room_id=fx.room_id)}
+    rows_b = {r["id"]: r for r in await _queue_rows(fx.agent_b, room_id=fx.room_id)}
+    for item_id in queued_ids:
+        status = (rows_a.get(item_id) or rows_b.get(item_id))["status"]
+        assert status == "cancelled"
+    # 重复撤回幂等：同一批已取消，不再重复报告
+    again = await api_client.post(
+        f"/api/v1/rooms/{fx.room_id}/messages/{second_fact['message']['id']}/recall",
+        headers=headers,
+    )
+    assert again.status_code == 200
+    assert again.json()["data"]["fact"]["cancelled_queue_item_ids"] == []
+
+
 # ------------------------------------------------------- 合并预算 / 重启恢复 / 失败重试 / 租约
 
 

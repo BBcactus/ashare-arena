@@ -166,6 +166,8 @@ async def _run_with_codex_home(
         mcp_servers=_servers(),
         env={"ACP_DUMP": str(dump), "CODEX_HOME": str(home)},
         timeout=30,
+        # 本组用例只测 MCP 改名/装配；无限制轮才保持默认 full（受限轮会降档/fail-closed）。
+        allow_web=True,
         on_progress=lambda message: _append(progress, message),
     )
 

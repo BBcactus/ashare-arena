@@ -1638,6 +1638,11 @@ import json
 import os
 import sys
 from pathlib import Path
+MODES = {"currentModeId": "default", "availableModes": [
+    {"id": "auto", "name": "Auto"},
+    {"id": "acceptEdits", "name": "Accept Edits"},
+    {"id": "default", "name": "Default"},
+    {"id": "plan", "name": "Plan"}]}
 for line in sys.stdin:
     msg = json.loads(line)
     method = msg.get("method")
@@ -1654,11 +1659,13 @@ for line in sys.stdin:
         del reply["result"]
         reply["error"] = {"code": -32602, "message": "unknown session on this machine"}
     if method == "session/new":
-        reply["result"] = {"sessionId": "scene-context"}
+        reply["result"] = {"sessionId": "scene-context", "modes": MODES}
         record["system"] = params.get("systemPrompt")
         Path(".adapter-session").touch()
     if method == "session/load":
         record["session_id"] = params.get("sessionId")
+        if "result" in reply:
+            reply["result"]["modes"] = MODES
     if method == "session/prompt":
         record["user"] = params["prompt"][0]["text"]
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {

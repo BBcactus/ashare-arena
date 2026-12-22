@@ -68,6 +68,7 @@ from app.agent.listener.acp.transport import (
     capture_config_defaults,
     classify_error,
     fallback_permission_mode,
+    gated_permission_request,
     is_auth_required_error,
     local_tools_policy,
     map_stop_reason,
@@ -112,6 +113,12 @@ logger = logging.getLogger(__name__)
 NATIVE_IDLE_TTL_SECONDS = 1800.0
 #: 进程异常退出后保留的连接元组数上限（防止键无限增长）。
 _MAX_RUNTIME_KEYS = 64
+#: 常驻连接连续丢弃这么多条「未确认清理」的失败会话后回收整棵进程树。
+#: 未确认清理包括：无 `session/close` 能力（cancel 只打断会话，adapter 侧会话留到进程
+#: 退出）、close 失败/超时、以及清理 RPC 期间任务被取消（CancelledError）——adapter 侧
+#: 会话记录可能还在，不设上限时每次「建会话后失败」都在同一常驻进程里多留一条（无界
+#: 积累）。close 成功与进程已死（dead）不计。回收的代价是下一轮一次冷启动。
+UNCONFIRMED_DISCARD_RECYCLE_THRESHOLD = 3
 
 _RUNTIMES: dict[tuple[Any, ...], _NativeConnection] = {}
 
@@ -247,6 +254,7 @@ class _NativeConnection:
         self.supports_http_mcp = False
         self.active_session_id = ""
         self.sessions: dict[str, dict[str, Any]] = {}
+        self.unconfirmed_discarded_sessions = 0
         self.active: _Turn | None = None
         self.dead = False
         self.last_used = time.monotonic()
@@ -350,6 +358,7 @@ class _NativeConnection:
         self.initialized = False
         self.active_session_id = ""
         self.sessions.clear()
+        self.unconfirmed_discarded_sessions = 0
 
     async def _pump_stderr(self) -> None:
         process = self.process
@@ -557,6 +566,109 @@ class _NativeConnection:
         self.can_resume = self.session_caps.resume
         self.initialized = True
 
+    async def _discard_failed_session(self, session_id: str) -> None:
+        """权限闸门等建会话后的失败路径：清内存记录并通知 adapter 关闭/取消新会话。
+
+        清理记账放 `finally`：清理 RPC 的 await 若被 `CancelledError` 打断（任务取消），
+        `except Exception` 接不住 BaseException，不记账就会绕过阈值。取消照常向上抛出
+        （不吞），但未确认清理同样计入阈值。当前树内 turn 任务的取消源只有 daemon 退出
+        （退出时 `finally` 会 `close_native_acp_runtimes()`），阈值语义不依赖该假设。
+        """
+        if not session_id:
+            return
+        self.sessions.pop(session_id, None)
+        if self.active_session_id == session_id:
+            self.active_session_id = ""
+        cleaned = False
+        try:
+            if self.session_caps.close:
+                await asyncio.wait_for(
+                    self.request("session/close", {"sessionId": session_id}),
+                    timeout=min(HANDSHAKE_TIMEOUT_SECONDS, SESSION_LOAD_TIMEOUT_SECONDS),
+                )
+            else:
+                await self.notify("session/cancel", {"sessionId": session_id})
+            cleaned = True
+            logger.warning(
+                "ACP 失败轮已清理本轮新建会话（session=%s，close=%s）",
+                session_id,
+                self.session_caps.close,
+            )
+        except asyncio.CancelledError:
+            logger.warning(
+                "ACP 失败轮清理新建会话期间被取消（session=%s，close=%s）："
+                "清理未确认，计入阈值",
+                session_id,
+                self.session_caps.close,
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001 - 清理失败只记日志，不改变原轮失败结论
+            logger.warning(
+                "ACP 失败轮清理新建会话失败（session=%s）：%s",
+                session_id,
+                redact_secrets(str(exc)) or exc.__class__.__name__,
+            )
+        finally:
+            await self._record_discard_outcome(cleaned)
+
+    async def _record_discard_outcome(self, cleaned: bool) -> None:
+        """未确认清理记账：达阈值回收常驻 adapter（下一轮冷启动）。
+
+        进程已死（dead）不计：adapter 侧记录随进程消失，回收没有意义。
+        唯一不计数情形：有 `session/close` 能力且 close 成功（cleaned=True，会话真的关了）。
+        其余（无 close 能力 cancel 成功、close 失败/超时、清理 RPC 期间被取消）都算未确认
+        清理，计入同一阈值。计数归零由 `_mark_dead()` 唯一负责（回收前不清零）；abort 被
+        取消/失败时 `_abort_process` 的 finally 仍会 `_mark_dead`（连接退役、计数归零），
+        后续记账因 dead 直接返回，下一轮冷启动。
+        """
+        if self.dead:
+            return
+        if self.session_caps.close and cleaned:
+            return
+        self.unconfirmed_discarded_sessions += 1
+        if self.unconfirmed_discarded_sessions >= UNCONFIRMED_DISCARD_RECYCLE_THRESHOLD:
+            discarded = self.unconfirmed_discarded_sessions
+            logger.warning(
+                "ACP 已丢弃 %d 条未确认清理的失败会话（close=%s，cleaned=%s；取消也算未确认）："
+                "回收常驻 adapter（cli=%s，下一轮冷启动）",
+                discarded,
+                self.session_caps.close,
+                cleaned,
+                self.cli,
+            )
+            await self._abort_process()
+
+    async def _discard_created_session(self, status: dict[str, Any]) -> None:
+        """建会话后、发 prompt 前失败：清理本轮新建会话，并抹掉失败轮上报的会话号。
+
+        被丢弃的会话不得再被当作「本轮创建/活跃会话」上报（N-3），否则 daemon 会把
+        死会话号写进模型旁路状态，重试方也看不出会话已被回收。
+        """
+        if not (status["session_created"] and not status["prompt_started"]):
+            return
+        await self._discard_failed_session(str(status["session_id"]))
+        status["session_created"] = False
+        status["session_id"] = ""
+
+    def _forget_created_session(
+        self, status: dict[str, Any], *, after_prompt: bool = False
+    ) -> None:
+        """进程级失败（adapter 自己退出 / 超时后 abort）的收尾：只抹上报字段，不发 RPC。
+
+        进程已死，会话号随之失效，不能再当作「本轮创建/活跃会话」上报，否则 daemon 会把
+        死会话号写进模型旁路状态（口径同 N-3 / `_discard_created_session`）。分两种调用：
+        - 建会话后、发 prompt 前（默认 `after_prompt=False`）：只在 `session_created and
+          not prompt_started` 时抹；
+        - 发 prompt 后（`after_prompt=True`，内层硬超时 abort / adapter 退出）：进程同样
+          已死，`prompt_started` 不再豁免——它只决定要不要发清理 RPC，不决定会话号还准不准。
+        """
+        if not status["session_created"]:
+            return
+        if not after_prompt and status["prompt_started"]:
+            return
+        status["session_created"] = False
+        status["session_id"] = ""
+
     async def _prepare_session(
         self, turn: _Turn
     ) -> tuple[
@@ -583,10 +695,27 @@ class _NativeConnection:
         session_result: dict[str, Any] = {}
         config_options_observed = False
         resume_id = turn.resume_session_id
+        mcp_fingerprint = _mcp_fingerprint(servers)
         if turn.resume_error:
             raise AcpResumeError("reuse_failed", turn.resume_error)
         resume_method = self.session_caps.resume_method
-        if resume_id and resume_id == self.active_session_id and resume_id in self.sessions:
+        # 常驻进程里的同一个 session 只在**本轮挂载与建会话时完全一致**才能直接复用：
+        # `X-Arena-Session` 每个 wake 都不同，头变了必须重走 load/resume（或新建会话）
+        # 把新头下发，否则 adapter 永久沿用第一轮的头——旧 wake 收尾后服务端按 held
+        # 拒单，工具全废。
+        known_in_memory = bool(resume_id) and resume_id in self.sessions
+        same_headers = bool(
+            known_in_memory
+            and self.sessions[resume_id].get("mcpFingerprint") == mcp_fingerprint
+        )
+        # 只有「当前活跃会话的挂载刷新」才允许失败后静默新建。历史会话虽然还在
+        # `self.sessions` 里，但已不是当前轮：恢复失败必须明确报错，不吞掉 reuse_failed。
+        refresh_in_memory = bool(
+            resume_id and resume_id == self.active_session_id and known_in_memory
+        )
+        # 挂载刷新失败/无恢复能力需要换新会话时，旧内存记录延后到新会话建成功再删。
+        stale_session_id = ""
+        if resume_id and resume_id == self.active_session_id and same_headers:
             # 常驻进程里的同一个 session：无需 load/resume，状态留存在 adapter 内存中。
             session_result = self.sessions[resume_id]
             config_options_observed = bool(session_result.get("configOptionsObserved", False))
@@ -595,6 +724,18 @@ class _NativeConnection:
             system_channel = SYSTEM_CHANNEL_REUSED
             if turn.on_progress is not None:
                 await turn.on_progress("已复用上一轮会话")
+        elif resume_id and refresh_in_memory and not resume_method:
+            # 挂载变了但 adapter 没有恢复能力：刷新不了内存会话的 mcpServers，
+            # 只能新建会话把新头带进去（会话连续性让位给正确的授权头）。
+            # 旧记录等新会话真的建成功再删：新建失败时保留记录，重试还能走同一路径。
+            logger.warning(
+                "ACP 会话头已变化但 adapter 未声明恢复能力（session=%s，cli=%s），本轮新建会话",
+                resume_id,
+                turn.cli,
+            )
+            stale_session_id = resume_id
+            if turn.on_progress is not None:
+                await turn.on_progress("会话挂载已变化，本轮新建会话")
         elif resume_id:
             if not resume_method:
                 raise AcpResumeError(
@@ -603,7 +744,7 @@ class _NativeConnection:
                     f"无法续接上一轮会话 {resume_id}；本轮未启动新会话，"
                     "请显式开始新会话后再发消息",
                 )
-            if self.session_caps.list_sessions:
+            if self.session_caps.list_sessions and not known_in_memory:
                 seen_cursors: set[str] = set()
                 cursor = ""
                 matched = False
@@ -701,26 +842,43 @@ class _NativeConnection:
                 OSError,
                 ValueError,
             ) as exc:
-                logger.warning(
-                    "ACP 会话复用失败（session=%s，method=%s）：%s；本轮不新建会话",
-                    resume_id,
-                    resume_method,
-                    redact_secrets(str(exc)) or exc.__class__.__name__,
-                )
-                code = "auth" if is_auth_required_error(exc) else "reuse_failed"
-                if code == "auth":
-                    detail = (
-                        f"上一轮 ACP 会话 {resume_id} 恢复需要认证（{resume_method}）："
-                        f"{redact_secrets(str(exc))}；本轮未启动新会话，"
-                        "请完成产品受控认证后再发消息"
+                if refresh_in_memory and not is_auth_required_error(exc):
+                    # 只为刷新挂载重载内存会话失败（例如 adapter 不能重新 load 活着的
+                    # 会话）：让每轮都失败比丢一次会话更难用，改为新建会话把新头带进去；
+                    # 会话号/复用标记如实上报，不伪装成复用成功。旧记录延后到新会话
+                    # 建成功再删，新会话失败时保留记录以便重试。
+                    logger.warning(
+                        "ACP 会话挂载刷新失败（session=%s，method=%s）：%s；改为新建会话",
+                        resume_id,
+                        resume_method,
+                        redact_secrets(str(exc)) or exc.__class__.__name__,
                     )
+                    stale_session_id = resume_id
+                    session_result = {}
+                    status["suppress_updates"] = False
+                    if turn.on_progress is not None:
+                        await turn.on_progress("会话挂载刷新失败，本轮新建会话")
                 else:
-                    detail = (
-                        f"上一轮 ACP 会话 {resume_id} 恢复失败（{resume_method}）："
-                        f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
-                        "本轮未启动新会话，请显式开始新会话后再发消息"
+                    logger.warning(
+                        "ACP 会话复用失败（session=%s，method=%s）：%s；本轮不新建会话",
+                        resume_id,
+                        resume_method,
+                        redact_secrets(str(exc)) or exc.__class__.__name__,
                     )
-                raise AcpResumeError(code, detail) from exc
+                    code = "auth" if is_auth_required_error(exc) else "reuse_failed"
+                    if code == "auth":
+                        detail = (
+                            f"上一轮 ACP 会话 {resume_id} 恢复需要认证（{resume_method}）："
+                            f"{redact_secrets(str(exc))}；本轮未启动新会话，"
+                            "请完成产品受控认证后再发消息"
+                        )
+                    else:
+                        detail = (
+                            f"上一轮 ACP 会话 {resume_id} 恢复失败（{resume_method}）："
+                            f"{redact_secrets(str(exc)) or exc.__class__.__name__}；"
+                            "本轮未启动新会话，请显式开始新会话后再发消息"
+                        )
+                    raise AcpResumeError(code, detail) from exc
         if not acp_session_id:
             new_params: dict[str, Any] = {
                 "cwd": str(turn.cwd),
@@ -775,8 +933,10 @@ class _NativeConnection:
             config_options_observed = "configOptions" in session_result
             system_channel = new_channel
             status["session_created"] = True
+        # 失败收尾要按 status["session_id"] 找到本轮新建会话，所以先记下；
+        # 旧记录删除与活跃会话切换延后到权限闸/set_mode 都成功之后：
+        # 建会话后闸失败时，旧记录与活跃会话原样保留，下一轮按原 resume 重试仍可新建。
         status["session_id"] = acp_session_id
-        self.active_session_id = acp_session_id
         advertised_configs = normalize_config_options(
             session_result.get("configOptions") if isinstance(session_result, Mapping) else None
         )
@@ -857,9 +1017,25 @@ class _NativeConnection:
         current_mode = (
             str(raw_modes.get("currentModeId") or "") if isinstance(raw_modes, Mapping) else ""
         )
-        active_permission_mode = current_mode
+        active_permission_mode = ""
         permission_status = ""
         permission_detail = ""
+        # `session/new` 后才能读到 adapter 广告的 availableModes：闸校验只能在
+        # 此处进行；失败时（run_turn 的失败收尾）按能力 close/cancel 掉刚建的会话，
+        # 避免下一轮堆积空会话。记录原始请求值供结果对账（fail-closed 时不会发出）。
+        status["permission_requested"] = requested_mode
+        gate_detail = ""
+        if requested_mode:
+            requested_mode, requested_default, gate_detail = gated_permission_request(
+                turn.cli,
+                requested_mode,
+                requested_default,
+                available,
+                local_tools_allowed=turn.local_tools_allowed,
+                allow_web=turn.allow_web,
+            )
+        # 结果里的「请求模式」按真正发给 adapter 的值上报（受限轮是降档后的受限模式）。
+        status["permission_requested"] = requested_mode
         if requested_mode:
             target_mode = requested_mode
             if not available:
@@ -918,7 +1094,10 @@ class _NativeConnection:
                             f"adapter 实际 {current_mode!r}"
                         )
                     active_permission_mode = current_mode
-                    if target_mode == requested_mode:
+                    if gate_detail:
+                        permission_status = "partial"
+                        permission_detail = gate_detail
+                    elif target_mode == requested_mode:
                         permission_status = "in_effect"
                         permission_detail = ""
                     else:
@@ -936,6 +1115,8 @@ class _NativeConnection:
                         permission_status,
                     )
         elif turn.cli == "dsh":
+            # DSH 无可请求的模式：以 session/new 广告的 currentModeId 作为观察到的当前模式。
+            active_permission_mode = current_mode
             permission_status = "partial"
             permission_detail = (
                 "DSH 无权限模式；工具请求仅在 request_permission 明确提供 allow 时自动选最宽 allow"
@@ -947,6 +1128,11 @@ class _NativeConnection:
                 acp_session_id,
                 permission_detail,
             )
+        # 权限闸与 set_mode 都通过后新会话才算落定：此时删旧内存记录并切换活跃会话。
+        # 闸/ set_mode 失败由 run_turn 收尾只清理本轮新建会话，旧记录保留供重试。
+        if stale_session_id and stale_session_id != acp_session_id:
+            self.sessions.pop(stale_session_id, None)
+        self.active_session_id = acp_session_id
         saved_modes = dict(raw_modes) if isinstance(raw_modes, Mapping) else None
         if active_permission_mode:
             saved_modes = {
@@ -959,6 +1145,8 @@ class _NativeConnection:
             "configOptions": advertised_configs,
             "configOptionsObserved": config_options_observed,
             "modes": saved_modes,
+            # 建/恢复会话时实际下发的 MCP 挂载（含 X-Arena-Session）：下一轮复用前比对。
+            "mcpFingerprint": mcp_fingerprint,
         }
         self.sessions[acp_session_id] = session_state
         status["suppress_updates"] = False
@@ -1050,9 +1238,13 @@ class _NativeConnection:
 
     async def _abort_process(self) -> None:
         process = self.process
-        if process is not None:
-            await _kill_tree(process)
-        self._mark_dead()
+        try:
+            if process is not None:
+                await _kill_tree(process)
+        finally:
+            # abort 自身抛错/被取消也要让连接退役、计数归零：不能留下「进程可能还活着但
+            # 连接未退役」或「计数已清零但连接未 dead（还可能被复用）」的组合。
+            self._mark_dead()
 
     async def run_turn(self, turn: _Turn) -> RunResult:
         async with self.turn_lock:
@@ -1067,14 +1259,11 @@ class _NativeConnection:
             advertised_configs: list[dict[str, Any]] = []
             config_options_observed = False
             available_modes: list[str] = []
-            active_permission_mode = ""
             permission_status = ""
             permission_detail = ""
-            requested_mode, _ = resolve_permission_request(
-                turn.cli,
-                turn.permission_mode,
-                "default" if turn.permission_mode_default else "",
-            )
+            # 只由本轮 set_mode 成功后填充：session/new 回包里的 currentModeId 不等于
+            # 本轮生效值；通知里的 current_mode_update 同样只记录（DSH 无 set_mode）。
+            active_permission_mode = ""
             prepared = False
             # item 570：DSH ACP 只报上下文占用，逐轮真实分项从本地会话日志读；
             # 基线在发 prompt 前记录，拿不到/损坏就保持未计量。
@@ -1155,9 +1344,13 @@ class _NativeConnection:
                     with contextlib.suppress(Exception):
                         await self.notify("session/cancel", {"sessionId": status["session_id"]})
                     await self._abort_process()
+                    # 进程已 abort：prompt 已发出也照抹（只抹字段，不再对死进程发 RPC）。
+                    self._forget_created_session(status, after_prompt=True)
                 except AcpAdapterExited as exc:
                     status["error"] = redact_secrets(str(exc))
                     status["error_code"] = "crash"
+                    # adapter 进程已退出：同上，本轮新建的会话号不再有效。
+                    self._forget_created_session(status, after_prompt=True)
                 except _AcpRpcError as exc:
                     status["error"] = redact_secrets(str(exc))
                     status["error_code"] = classify_error(str(exc))
@@ -1191,17 +1384,27 @@ class _NativeConnection:
                     with contextlib.suppress(Exception):
                         await self.notify("session/cancel", {"sessionId": status["session_id"]})
                     await self._abort_process()
+                    # 进程已 abort：本轮新建的会话号随之失效，与硬超时/崩溃同口径只抹字段。
+                    self._forget_created_session(status, after_prompt=True)
             except _AcpRpcError as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = classify_error(str(exc))
+                if status["session_created"] and not status["prompt_started"]:
+                    await self._discard_created_session(status)
             except AcpAdapterExited as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = "crash"
+                # 进程已经没了：本轮新建的会话随之失效，只抹上报字段、不发清理 RPC。
+                self._forget_created_session(status)
             except AcpProtocolError as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = str(
                     getattr(exc, "code", "") or classify_error(str(exc))
                 )
+                if status["session_created"] and not status["prompt_started"]:
+                    # 建会话后的权限/配置失败绝不留空会话：adapter 侧 close/cancel，
+                    # 本连接里也不再记为活跃会话，下一轮不会误复用。
+                    await self._discard_created_session(status)
             except AcpResumeError as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = exc.code
@@ -1225,9 +1428,19 @@ class _NativeConnection:
                         exc.__class__.__name__,
                     )
                 await self._abort_process()
+                # 进程已 abort：本轮新建的会话号随进程失效，`prompt_started` 不再豁免
+                # （与内层硬超时同口径）。与下面 `_AcpRpcError`/`AcpProtocolError` 不同：
+                # 那些分支进程可能还活着，仍只在 prompt 未发出时清字段。当前树内 prompt
+                # 之后的 await 均自行吞异常/有界超时，暂无 prompt_started=True 落到此处的
+                # 路径（R2 核实），这里只是把口径对齐。
+                self._forget_created_session(status, after_prompt=True)
             except (OSError, ValueError) as exc:
                 status["error"] = redact_secrets(f"ACP 协议失败：{exc}")
                 status["error_code"] = "protocol"
+                # 与上面两个失败分支同样的收尾：建会话后、发 prompt 前的协议错误
+                # 也要清理本轮新建的 adapter 会话，不留空会话记录。
+                if status["session_created"] and not status["prompt_started"]:
+                    await self._discard_created_session(status)
             finally:
                 for task in (watcher, soft_watcher):
                     if task is not None:
@@ -1311,7 +1524,7 @@ class _NativeConnection:
                 config_override_applied=bool(status.get("config_override_applied")),
                 permission_mode=active_permission_mode,
                 available_permission_modes=available_modes,
-                permission_mode_requested=requested_mode or "",
+                permission_mode_requested=str(status.get("permission_requested") or ""),
                 permission_mode_status=permission_status,
                 permission_mode_detail=permission_detail,
             )
@@ -1386,6 +1599,22 @@ _RUNTIME_IDENTITY_ENV = frozenset(
         "LOCALAPPDATA",
     }
 )
+
+
+def _mcp_fingerprint(servers: Sequence[Mapping[str, Any]]) -> str:
+    """本轮 MCP 挂载的规范化指纹（含 `X-Arena-Session` 头）。
+
+    常驻 session 建立/恢复时记下这份指纹；复用前逐轮比对：只有挂载完全一致才能
+    沿用 adapter 内存里的会话。头变了（每个 wake 的 `X-Arena-Session` 都不同）却
+    继续复用，adapter 会一直拿第一轮的旧头调竞技场工具——旧 wake 已收尾后服务端
+    按 held 拒单，整轮工具全废。
+    """
+    return json.dumps(
+        [dict(server) for server in servers],
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
 
 
 def _runtime_key(

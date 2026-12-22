@@ -925,6 +925,10 @@ class PromptInputs(BaseModel):
     #: 上一会话摘要（CLI 没有 ACP 记录对象时由 listener 给：session_id/turns/total_tokens/
     #: stop_reason/ended_at/rebuild_key/owner_scope）。服务端据此生成交接卡与判定跨日刷新。
     previous_session: dict = Field(default_factory=dict)
+    #: 本轮执行端工作目录摘要（`workdir_key()`，与记录里的 `workdir` 同口径）。listener
+    #: 一直在发；漏了这个字段时 FastAPI 会静默丢弃，服务端退化成「与记录同路径」，
+    #: 换机/换目录永远判不出重建，只能让 adapter 去恢复一个本机不存在的会话。
+    workdir: str = Field("", max_length=200)
     #: 轮换意图协议版本：1=旧 listener 只读记录 `ra/rr`；2=读独立 `rt:` 短键，快照
     #: 额外带 `rotate_requested_at/rotate_request_id`（item 534，记录临近 200 字符也可轮换）。
     rotate_protocol: int = Field(1, ge=1, le=10)

@@ -484,6 +484,16 @@ class AgentRepositoryPort(Protocol):
         """打撤回标记（正文保留）：只写 recalled_at / recalled_by / recalled_reason。"""
         ...
 
+    async def cancel_undispatched_chat_queue_items(
+        self, *, message_id: int, at: datetime
+    ) -> list[int]:
+        """撤回源消息时软取消它仍未派发的单聊队列项（queued/failed），返回被取消的 id。
+
+        已 claimed（派发中）/ sent（已投递）的项不动：撤回不能假装打断正在派发的一轮；
+        这条边界写进 `docs/chat-ui.md` §4.4。
+        """
+        ...
+
     # -- watchlist --------------------------------------------------------
 
     async def create_watch_item(
@@ -794,6 +804,15 @@ class RoomRepositoryPort(Protocol):
         recalled_reason: str | None = None,
     ) -> None:
         """撤回一条消息（内容保留，只打 `recalled_at` / `recalled_by` / `recalled_reason`）。"""
+        ...
+
+    async def cancel_undispatched_room_queue_items(
+        self, *, room_id: int, message_id: int, at: datetime
+    ) -> list[int]:
+        """撤回群消息时软取消各成员仍未派发的房间队列项（queued/failed），返回 id。
+
+        已 claimed（派发中）/ sent（已投递）的项不动，与单聊同口径。
+        """
         ...
 
     async def find_message_by_dedupe(self, *, room_id: int, dedupe_key: str) -> RoomMessage | None:

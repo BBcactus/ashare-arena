@@ -2,7 +2,7 @@
 title: 路线图与缺口
 aliases: [Roadmap, 路线图]
 status: living
-updated: 2026-12-19
+updated: 2026-12-22
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -184,6 +184,8 @@ code_anchor: []
 
 9. **日期敏感用例在午夜边界会假红（item 112 交付时发现，不属该片范围）**：全量 pytest 跨过零点时（2026-12-13 23:58 开跑、00:03 结束），17 条用例因「模块 import 时算的 `now_cn()` / `TODAY`」与「执行时算的今天」跨日而红——`test_contest_prompt_admin`（7 条，比赛 `start_date` 为次日，零点后按已开赛锁 prompt）、`test_get_minute`（7 条，实时分钟线用 import 时刻的 `TODAY` 对比执行时的 `now_cn()`）、`test_market_speed`（1 条）、`test_my_breaker_clear`（1 条，熔断按 `trade_date_of(now_cn())` 找当日行）、`test_scheduler` 周更手动上限（1 条，4 次尝试的时间戳跨日）。同一批用例零点后在 item 112 分支与 `392ecc4a` 独立副本各跑一遍均 63 passed（两棵树行为一致），是测试时间口径问题、非业务缺陷。修法建议单独立项：用例从被测代码的时钟端口注入固定时点（与 `test_wake_quote_snapshot` 的 `clock=` 同法），或至少把 `TODAY` 的取值从 import 时刻挪到用例执行时。未修原因：不属本片范围，且涉及 5 个测试文件的夹具改造。
 
+10. **取消与派发在 `claim_items` 上竞态时 dispatcher 抛未分类异常（develop 存量，item 170 第五轮跑门禁时命中一次）**：`DispatchChatQueue.execute`（`backend/app/agent/application/chat_queue.py:330-357`）先 `list_items` 取 `queued` 项、再 `claim_items(ids)` 条件更新，两者之间若用户把某项取消（`POST /chat/queue/{id}/cancel` 或消息撤回的软取消），`len(claimed) != len(ids)` 就 `raise RuntimeError("chat queue claim conflict")`。命中现场：`tests/test_chat_queue_db.py::test_edit_promote_cancel_race_with_claim_and_dispatch` 第 4 段（`asyncio.gather(cancel, advance_chat_queue)`）报 `RuntimeError: chat queue claim conflict`（同一天另三次跑同一套件均通过，属时序窗口（2026-12-22 单独重跑整个文件 → `23 passed in 78.22s`，退出 0），非本片引入：`raise` 自 `b7f9f8a4`（item #375）就在，用例自 `0ed7d7ad`（#378）就在，两者都在 `origin/develop` 上）。后果（按可用性看，**不是 500**——生产调用点都有 try 兜住：`agent/api/routes.py::_safe_advance_queue` 与 `rooms_routes.py::_advance_room_queues` 转成 `dispatched=False, reason="dispatch_error"`，`shared/events/api/routes.py::_advance_chat_queue_after_wake` 与 `agent/application/chat_queue.py::advance_chat_queue_after_lifecycle` 只记日志，`recover_chat_queues` 逐 agent 捕获）：实际影响是该轮队列**未派发**（事务回滚，项仍留在 `queued`），要等下一轮扫描（3s 恢复扫描 / 下一次触发）才派出去，用户感知是回复延迟而不是报错，没有账务影响。建议单独立项把「被别人抢先改状态」当作正常竞争结果处理——按 `claim_items` 实际 claimed 子集收缩 `ids`/`group` 后继续（或子集为空时返回 `{"dispatched": False, "reason": "claim_conflict"}`），并给该用例补「取消先到时 dispatcher 返回不派发而不是抛错」的断言。未修原因：不属 PR #447（ACP 权限闸与会话上报口径）范围，且改动派发语义需要连同 `mark_sent`/事件写入一起评审。
+
 ## 三·七、渠道配置面已知边界（P3，S5 登记）
 
 1. **配对码失败限流是进程内的**（`notification/application/channel_identities.py` 的 `_PAIRING_FAILURES`）：Redis 未接，多 worker 部署时每个进程各自计数，同一 open_id 的实际失败上限会被放大到 `5 × worker 数`。单进程（当前默认部署）不受影响。修法是接 Redis 计数（与 token 缓存同一批工作），不是把阈值调小。
@@ -204,8 +206,10 @@ code_anchor: []
 | 真实官方 adapter 认证与延迟基准 | 仅隔离假 adapter 与 DSH 握手实测；`dsh --profile acp` 真实 prompt 被上游 `Insufficient Balance` 拒绝（未读私有凭据、未换 key）。Claude `claude-agent-acp` / Codex `codex-acp` 真实凭据与端到端延迟未实测 | 由 owner 在隔离/授权环境用受控配置完成认证后，复跑 handshake/prompt、上下文用量与旧路径 p50/p95 对比；未实测前不宣称 native 更低延迟 |
 | 真实 provider 行为回归 | `WORK_PRINCIPLES` 仅有静态/契约测试；未做真实 LLM 行为评测 | 有受控凭据后跑「主动准备/跟进、少阻断式提问、不越交易硬闸」对照评测 |
 | `awu` 独立 DSH 测试 Agent | 已由 owner 创建 `awu-dsh-acp-verify-20261218`（dsh）；旧 listener 2.2.1 走 `dsh -p` 因缺 `--profile` 反复失败，官方 ACP 探针真实 prompt 曾 `Insufficient Balance`，未取得真实成功用量 | 升级到 2.2.2（DSH auto 走官方 ACP）后由 owner 验证真实 prompt、usage/context 与 Admin 展示 |
+| 真 adapter 权限探针（闸兼容表依据，item 170 第五/六轮登记） | `GATE_COMPATIBLE_PERMISSION_MODES` 的逐项依据不全（见 `docs/agent-listener.md` §6.1「逐项依据与实测状态」）：claude `default` 只实测到 CLI 配置层（`defaultMode=manual` 下 Read/Write/WebFetch 会发 `session/request_permission`），「该配置 ↔ ACP mode id `default` 的对应关系」、同配置下 WebSearch（`docs/design/agent-capabilities.md` 矩阵里是「—」）、safe-command exec（`whoami`/`echo` 被 Claude Code 自动批准、根本不发请求）三项**未取证**；claude `plan` 未实测；codex `read-only` 未实测；codex `workspace-write` 只实测过「拦住工作区外写」，「联网是否走 `request_permission` / 沙箱拒绝出网」未实测 | 要真 CLI（`claude-agent-acp` / `codex-acp`）才能做，本环境没有；由 owner 在隔离/授权环境跑真 adapter 探针后回填逐项状态，未实测前不把「按 provider 语义纳入」说成已验证 |
 | DSH 权限档位 | 官方 adapter 不广告 mode；仅 `request_permission` 明确 allow 才选最宽项，标 `partial`，没有 full | 若 DSH 官方 adapter 后续新增广告 mode，再按真实 option id 接入并验证生效 |
 | DSH 默认传输与自定义模型继承 | `auto` 对 DSH 固定探测官方 `dsh --profile acp`，缺 dsh 明确报错、无 CLI 降级、不 npm 装 adapter；item 552 起只读 DSH profile/home patch 把本地配置无损翻译为临时 `--patch` 输入（系统临时目录、退出清理；不写 Arena 持久目录/不另存独立模型或凭据配置）继承自定义 provider 与显式默认模型（不改桌面/登录配置、不读凭据文件，`ARENA_DSH_INHERIT_MODELS` 可关，失败 fail-closed）；ACP `AcpConfig` 无 `reasoningEffort`，桌面推理档位与桌面 UI/工具插件不传递 | 升级本机 listener 后仍需真实环境端到端验收（本仓库仅隔离假 DSH + 开发机真实 DSH 探针验证） |
+| 阈值回收后的历史恢复端到端（item 170 第八轮登记，R2 覆盖缺口） | 无 `session/close` 能力或 close 失败/被取消达 `UNCONFIRMED_DISCARD_RECYCLE_THRESHOLD` 回收常驻 adapter 后，下一轮「带 `resume_id` 的历史恢复」只做了代码路径等价性核对，未做端到端用例 | 后续补：回收后带 `resume_id` 的 `session/list`/`session/resume` 端到端用例（隔离假 adapter） |
 
 ## 四、尚未梳理（❌ 文档缺口）
 

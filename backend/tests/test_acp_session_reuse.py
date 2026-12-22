@@ -446,6 +446,9 @@ async def _run(
         mcp_servers=arena_mcp_servers("http://127.0.0.1:8700", session_id="wake:1"),
         env=dict(os.environ),
         timeout=timeout,
+        # 会话复用/超时用例不测工具闸：默认 allow_web=False 会触发受限档降级/拒绝，
+        # 与本组用例的会话语义无关，这里显式无限制。
+        allow_web=True,
         **_callbacks(bucket),
     )
     return result, bucket
@@ -571,11 +574,12 @@ async def test_transport_initialize_timeout_reports_timeout_not_unbound(
 
     旧实现把 `load_failed = False` 放在 `try` 里、`session/load` 之前；只要握手阶段
     （initialize 超时/RPC 错误/进程退出）先收场，函数末尾读 `load_failed` 就会抛
-    UnboundLocalError，真实原因被盖掉。这里把**握手**预算压到 0.3s 确定性复现；
+    UnboundLocalError，真实原因被盖掉。这里把**握手**预算调小确定性复现（用 5s 而不是
+    卡到系统启动时间上：默认握手预算 60s，这里只求「比整轮 30s 先到点」）；
     `session/load` 预算保持默认，不参与。
     """
     caplog.set_level(logging.WARNING, logger="app.agent.listener.acp.transport")
-    monkeypatch.setattr(transport_mod, "HANDSHAKE_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(transport_mod, "HANDSHAKE_TIMEOUT_SECONDS", 5.0)
     script = _adapter(tmp_path, cap=True, init="silent")
 
     result, bucket = await _run(
@@ -594,7 +598,7 @@ async def test_transport_initialize_timeout_reports_timeout_not_unbound(
     assert result.session_id == ""
     assert not any("复用" in text for text in bucket.get("progress", []))
     # 阶段归因要说清是 initialize，而不是含糊的「握手」或复用失败
-    assert "ACP 握手超时（initialize 未在 0.3s 内返回" in caplog.text
+    assert "ACP 握手超时（initialize 未在 5.0s 内返回" in caplog.text
 
 
 async def test_transport_session_new_timeout_names_its_stage(
@@ -602,7 +606,7 @@ async def test_transport_session_new_timeout_names_its_stage(
 ) -> None:
     """session/new 不回包：同样按握手超时收场，日志必须写 session/new 而不是 initialize。"""
     caplog.set_level(logging.WARNING, logger="app.agent.listener.acp.transport")
-    monkeypatch.setattr(transport_mod, "HANDSHAKE_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(transport_mod, "HANDSHAKE_TIMEOUT_SECONDS", 5.0)
     script = _adapter(tmp_path, cap=True, new="silent")
 
     result, _ = await _run(tmp_path, script, timeout=30)
@@ -612,7 +616,7 @@ async def test_transport_session_new_timeout_names_its_stage(
     assert result.error_code == ""
     assert result.session_reused is False
     assert result.load_failed is False
-    assert "ACP 握手超时（session/new 未在 0.3s 内返回" in caplog.text
+    assert "ACP 握手超时（session/new 未在 5.0s 内返回" in caplog.text
     # 走到 session/new、但没进 prompt
     assert [m["method"] for m in _methods(tmp_path)] == ["initialize", "session/new"]
 
@@ -645,6 +649,7 @@ async def test_transport_post_handshake_callback_timeout_is_not_labelled_handsha
         mcp_servers=arena_mcp_servers("http://127.0.0.1:8700", session_id="wake:1"),
         env=dict(os.environ),
         timeout=30,
+        allow_web=True,
         on_system_prompt=on_system_prompt,
         **callbacks,
     )

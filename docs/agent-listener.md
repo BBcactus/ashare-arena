@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-20
+updated: 2026-12-22
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -172,11 +172,21 @@ owner 2026-11-26 拍板「直接全放行」，因此默认行为：
 | codex | **full access** | codex 用自己 `~/.codex/config.toml` 的 `sandbox_mode = "danger-full-access"`；listener **不**加 `-s workspace-write` |
 | MCP 平台工具 | 始终放行 | 总闸只关本机能力，不影响平台自己的 87 个工具 |
 
+- **带限制的轮次不请求 full**（item 170 P1-B / 第四轮 P1 / 第五轮 P2-1）：full 模式（Claude `bypassPermissions` / Codex `agent-full-access`）**不会发** `session/request_permission`，所以当 `local_tools_allowed=false` 或 `allow_web=false` 时，listener 把**任何**请求模式（full、自动放行模式、显式受限模式，含 `permission_mode` 显式指定）都按「闸兼容模式」表（`GATE_COMPATIBLE_PERMISSION_MODES`）对当前限制种类求交后裁决，而不是只盯 full：
+  - 请求模式在兼容集合内 → 原样返回（例如显式 Claude `default` / Codex `read-only`），`permission_mode_status=in_effect`，不算降级；
+  - 不在集合内 → 从 adapter 广告的 `availableModes` 里按 `PERMISSION_FALLBACK_ORDER` 选最宽的兼容模式，`permission_mode_status=partial`，detail 按**实际涉及的 provider 与请求模式**写明限制项、为什么排除该模式与广告里其它候选、改用哪个模式及其依据（不混写两家机制，也不把没探针证据的模式说成「逐请求审批」）；
+  - 一个兼容模式都没广告 → fail-closed：`error_code=permission_gate_unavailable`，本轮不发 prompt、不发 `set_mode`，绝不静默用非闸兼容模式启动；
+  - 该 provider 在闸兼容表里**根本没有条目**（未来新增的 engine、或服务端给它配了显式模式）→ 同样 fail-closed：没人能确认它会不会发 `session/request_permission`，受限轮不启动，先补该 provider 的探针再放开。无限制轮不查表、原样应用请求模式（模式语义由 provider 自己决定）。**例外**：`MODELESS_PERMISSION_PROVIDERS`（DSH 这种 ACP 面上根本没有模式的 provider）只在 **adapter 没广告任何模式**时不在闸这里报错——它没有模式可选，由「adapter 有没有广告该模式」那一步拒掉显式模式（`protocol` 错误）；adapter 真的广告了模式（available 非空）时受限轮同样 fail-closed（`permission_gate_unavailable`）。受限轮的工具拦截不靠这里的模式裁决，而由 `local_tools_policy` 的 deny_kinds 与 `allow_web` 在 `session/request_permission` 处理处（`tool_allowed` / `web_call_block_reason`）直接拒掉不该放行的工具（`permission_allow_policy` 只决定批准宽度——无模式 DSH 返回最宽 allow，带模式 DSH 返回空允许集——不是兜底）。
+
+  兼容集合按 provider：`local_tools_allowed=false` 时 Claude 只 `default`、Codex 只 `read-only`；仅 `allow_web=false`（本地工具放行）时 Claude 只 `default`、Codex 可 `workspace-write`/`read-only`。**逐项依据与实测状态**（`transport.py` 表注释同步）：Claude `default` 纳入，但证据只到 CLI 配置那一层——`docs/design/agent-capabilities.md` §2.3 实测的是 **`defaultMode=manual` 配置下 Read/Write/WebFetch 会发 `session/request_permission`**；该配置与 ACP mode id `default` 的对应关系、同配置下的 WebSearch（矩阵里是「—」，未测）、safe-command exec（`whoami`/`echo` 被 Claude Code 自动批准、根本不发请求，ACP gate 看不到）**三项未取证**；Claude `plan` **不纳入**——是否/何时发 `request_permission` 没有真实 adapter 证据，待探针验证后再考虑纳入，只广告 `plan`（无 `default`）的 adapter 受限轮按 fail-closed 处理；Codex `read-only` **未实测**——按 provider 语义（只读沙箱不写文件、不出网）纳入；Codex `workspace-write` **部分实测**——探针 11 实测拦住工作区外写，「联网动作走 `request_permission`」未实测，靠 codex-acp 沙箱兜底。自动放行模式（Claude `acceptEdits`/`auto`、Codex `agent`）**被排除**——它们不逐请求触发审批，选它们等于把闸架空；降档后允许集自然落到 `allow_once`（单次审批仍能放行工具，但不升级成持久 grant）。另有一条闸管不到的边界要写清：`whoami`/`echo` 这类 safe command 被 Claude Code 自动批准、根本不发 `session/request_permission`（`docs/design/agent-capabilities.md` §2.3 关键点 3），而 ACP 轮不拼 `--disallowedTools`（只有 CLI 回退路径才拼，见本节表格），所以受限轮的本地 exec 在 ACP 路径上没有工具闸兜底——要真堵住得上 OS 层沙箱/路径围栏，闸只能覆盖「会发请求」的那一类调用。降级说明（`permission_mode_detail` / `permission_mode_status`）**只用于 listener 本地诊断日志**：不进 run 记录、不上报服务端，owner 在事件/页面里看不到（不另开上报通道）。
+
+  fail-closed 发生在 `session/new` 之后（availableModes 此时才可知），失败路径清理刚建的会话并记日志；native 运行时还会保留旧会话记录与活跃会话指针到闸与 `set_mode` 都成功才切换，失败轮被丢弃的新会话不再作为本轮会话上报（`session_created=false`、`session_id` 为空）。清理边界（Codex P2-1）：adapter 广告 `session/close` 能力时发 `session/close`；**未广告 `session/close` 时只能发 `session/cancel`，adapter 侧会话记录会留到进程退出（或 adapter 自己的回收），listener 这一侧只能保证不记它、不复用它**——这条边界有假 adapter 用例钉住（`test_native_runtime_gate_fail_without_close_capability_cancels_only`、`test_run_acp_gate_fail_without_close_capability_sends_cancel_only`）。清理未被确认的失败会话（无 `session/close` 能力时 cancel 只打断会话；广告了 close 但 close 失败/超时；或清理 RPC 期间任务被取消 `CancelledError`——取消记账放在 `finally`，取消照常向上抛出、不吞）在连接仍活着时会留在 adapter 侧：listener 侧最多容忍 `UNCONFIRMED_DISCARD_RECYCLE_THRESHOLD - 1`（2）条残留，每丢弃一条计数，第 3 条后回收整个常驻 adapter 进程（`_abort_process`），代价是下一轮一次冷启动（否则常驻进程复用时 adapter 侧会话会无界积累）；回收动作本身若被取消，`_abort_process` 的 `finally` 仍会 `_mark_dead`（连接退役、计数归零，计数归零只由 `_mark_dead` 负责）；`_kill_tree` 等待 taskkill 时被取消也会在 finally 同步 `process.kill()` 直接子进程再抛出取消（Windows 进程树最坏退化到与 taskkill 启动失败同级）。有 `session/close` 能力且 close 成功即真正关闭，不计数、不回收；进程已死（`dead`）时 adapter 侧记录随进程消失，同样不计数。用例：`test_native_runtime_no_close_discard_recycles_process_at_threshold`、`test_native_runtime_close_capable_gate_failures_do_not_recycle_process`、`test_native_runtime_close_failure_counts_toward_recycle`、`test_native_runtime_cancelled_cleanup_counts_toward_recycle`。进程级失败（adapter 自己退出、握手超时后 abort 进程，以及 prompt 已发出后的 adapter 退出/硬超时 abort/软超时收尾失败回落硬杀/token 截断 abort/取消宽限超时 abort——legacy 与 native 同口径）同样不得上报已失效的会话号：这时进程已经没了，只清 `session_created`/`session_id`/`active_session_id` 字段，不再对一个不存在的目标发 `close`/`cancel`（`prompt_started` 只决定要不要发清理 RPC，不决定会话号还准不准）；协议/RPC 类失败（进程可能还活着）仍只在 prompt 未发出时清字段——`session/set_mode` 回 RPC 错误、显式模式未广告/未生效等 legacy 外层分支与 native 的 `_discard_created_session` 一致。两项限制都没有时仍保持原来的默认 full / 显式模式原样应用。
+
 总闸（服务端配置中心，`scope=global`，JSON 布尔）：
 
 | key | 默认 | 作用 |
 |---|---|---|
-| `agent.local_tools_allowed` | `true` | `false` = 回到旧的「本地工具全禁」（ACP 拒 `LOCKED_ACP_KINDS`、CLI 拼 `CHAT_DISALLOWED_TOOLS`），MCP 工具照常 |
+| `agent.local_tools_allowed` | `true` | `false` = 回到旧的「本地工具全禁」（ACP 拒 `LOCKED_ACP_KINDS`、CLI 拼 `CHAT_DISALLOWED_TOOLS`），MCP 工具照常。注意这只关「会经 `session/request_permission` 请求的本地工具」：safe-command（`whoami`/`echo` 等被 Claude Code 直接批准的）不经该请求、codex 靠自身沙箱而非逐请求审批，见上面「逐项依据与实测状态」段的边界说明 |
 
 - **为什么放全局而不是 per-agent**：「能不能用本机能力」是部署/安全边界（同一台机器、同一个 owner 的 agent 群），不是角色能力；per-agent 会让权限模型分裂成 N 份，且没有按 agent 差异化的真实需求。角色差异仍由 `role_kind` / `capabilities` / mandate 管（那是交易侧）。
 - **读取链路**：`/agent/me` 回 `local_tools_allowed`（缺行=放行）→ `WakeContext.local_tools_allowed` → `TurnRequest.local_tools_allowed` → `run_acp_streaming(local_tools_allowed=…)` / `claude_trim_tools()`。老服务端不回该字段时按放行处理，升级 listener 不会把能力关掉。
@@ -1197,10 +1207,14 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
   `ARENA_REQUEST_ID` / `ARENA_TRACE_ID`，同一 Agent 不同 wake session 复用同一常驻进程而不同
   Agent/provider/config/cwd 隔离。`AcpTransport` 以 profile 为准：`native` 永远绑定
   `run_native_acp_streaming`，调用方传入的 legacy `acp_runner` 只用于 `acp` profile、不能覆盖
-  native dispatch。同一进程内多轮复用同一 ACP session；`resume_session_id` 与当前会话一致时
-  不再 `session/load`/`new`，否则按 adapter 能力 `session/load` 或 v1 `session/resume`
-  （`sessionCapabilities.resume`）并先做 `session/list` 精确匹配；恢复不可用/找不到/失败/超时
-  同样明确失败并保留记录，不再悄悄 `session/new`。单连接内多轮串行（turn lock）。
+  native dispatch。同一进程内多轮复用同一 ACP session，但**只有本轮 `mcpServers` 挂载与建会话
+  时完全一致**才纯内存复用：`X-Arena-Session` 每个 wake 都不同，头变了必须按 adapter 能力重走
+  `session/load` / `session/resume` 把新头下发（跨进程恢复先做 `session/list` 精确匹配；
+  `session_reused` 如实反映）。恢复不可用/找不到/失败/超时对**历史会话**明确失败
+  （`reuse_unsupported` / `reuse_not_found` / `reuse_failed` / `reuse_timeout`）并保留记录；
+  只有**当前活跃内存会话**在挂载变化时（adapter 无恢复能力，或重载失败且非认证错误）才新建
+  会话把新头带进去，避免每轮都因不能重载活会话而失败；新会话建成功后才删旧记录，新建失败
+  （含认证错误）保留旧记录供重试。单连接内多轮串行（turn lock）。
 - **Fail-closed、不降级 CLI**：`initialize` 返回的 `authMethods` 只是 adapter 广告支持的登录
   方式，**不**作为「当前未登录」判据（`codex-acp@2.11.0` 无论是否登录都返回 ApiKey/ChatGPT
   等方法；item 547 曾因「非空即报错」把已登录会话整轮拦下）。真正的认证要求以 adapter 后续
@@ -1220,8 +1234,10 @@ listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `ch
   adapter 内部如何认证/是否仍依赖厂商 CLI 是 adapter 自己的事实（官方 claude/codex adapter 内部
   依赖厂商 SDK/CLI 登录态）；平台侧不读取 CLI 私有凭据，也不把缺少认证伪装成 CLI fallback。
 - **测试**：`backend/tests/test_acp_native_runtime.py` 用隔离的假 stdio ACP adapter（Python 脚本写
-  JSONL 日志）验证：同进程跨轮复用、session/load/resume/new、默认 full `set_mode`、无 full 时降级
-  partial、DSH 无 mode partial、configOptions、受限模式只选 `allow_once`/full 与 DSH 可选
+  JSONL 日志）验证：同进程跨轮复用、session/load/resume/new、换 wake 后重新下发
+  `X-Arena-Session`（同一 wake 连续两轮不重载）、默认 full `set_mode`、无 full 时降级
+  partial、DSH 无 mode partial、configOptions、受限轮不会选 full 且无受限模式时
+  `permission_gate_unavailable` fail-closed、受限模式只选 `allow_once`/full 与 DSH 可选
   `allow_always`/provider 或 mode 不明 fail-closed、无 allow 回 cancelled、同 Agent 不同 wake session
   复用 runtime key/不同 Agent 或 config 隔离/空闲 TTL prune 清理、`select_transport(native)` 经真实
   `AcpTransport.run()` 走常驻 native runtime 且不被 legacy runner 覆盖、上下文 usage_update 透传、

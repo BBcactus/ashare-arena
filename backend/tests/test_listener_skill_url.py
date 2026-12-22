@@ -28,3 +28,11 @@ def test_non_api_path_is_refused() -> None:
     assert _client()._skill_zip_url("http://evil.example/steal") is None
     assert _client()._skill_zip_url("http://evil.example/api/v2/skill.zip") is None
     assert _client()._skill_zip_url("") is None
+
+
+async def test_malformed_url_returns_none_instead_of_raising() -> None:
+    """畸形 URL（未闭合的 IPv6 方括号）：urlsplit 的 ValueError 不得冲破「失败返回 None」契约。"""
+    client = _client()
+    bad = "http://[/api/v1/skill.zip"
+    assert client._skill_zip_url(bad) is None
+    assert await client.fetch_skill_zip(bad) is None

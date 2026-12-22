@@ -2,7 +2,7 @@
 title: 对话页结构
 aliases: [Chat UI, 对话页]
 status: stable
-updated: 2026-12-20
+updated: 2026-12-22
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -285,6 +285,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 - **审计**：`recalled_at` + `recalled_by`（`human:<user_id>` / `agent:<agent_id>`）+ `recalled_reason`（可空）。表是 append-only，只打标记不删行。
 - **正文保留**：`content` 一个字节都不动，撤回纯属读侧行为——审计要能查原文，删了就查不到了。前端渲染灰条「该消息已撤回」，**不显示是谁撤的**（群聊里显示会泄露动手的人）；引用它的消息显示「原消息已撤回」。
 - **引用快照同样不下发原文**：引用块走 `ReplySnapshot.to_payload()`，`recalled` 为真时 `content` 输出空串（DB 里的快照行不动）；`id / sender / sender_name / recalled` 照旧，前端仍知道引用的是谁。
+- **撤回会软取消未派发的队列项**：源消息仍挂在 `chat_queue_item` 的 `queued`/`failed` 项会一并置 `cancelled`（单聊按 `chat_message_id`、群聊按 `room_id + room_message_id`，群聊会取消各成员各自的项），接口回 `cancelled_queue_item_ids`；已 `claimed`（派发中）/ `sent`（已投递）的项不动——撤回不能假装打断正在派发的一轮，这条是明确边界。同一事务内**先取消队列项、再标记源消息撤回**（含幂等重撤分支）：行锁写入顺序是「队列行 → 源消息行」，与 `EditChatQueueItem.execute()` 在 agent 咨询锁之后的写序一致，避免并发撤回+编辑在队列项、源消息两行上锁序相反形成死锁；撤回路径本身不拿 agent 咨询锁。
 - 未读数不看已撤回的消息（群聊与单聊同口径）。
 
 #### 群管理（P1）

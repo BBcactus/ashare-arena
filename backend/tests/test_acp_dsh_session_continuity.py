@@ -308,7 +308,7 @@ async def test_dsh_resume_rpc_error_fails_without_new(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("silent", ["list", "resume"])
 async def test_dsh_list_or_resume_timeout_fails_without_new(
-    tmp_path: Path, silent: str
+    tmp_path: Path, silent: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cwd = tmp_path / "arena-agent"
     cwd.mkdir()
@@ -316,15 +316,22 @@ async def test_dsh_list_or_resume_timeout_fails_without_new(
     sid = await _seed(store, cwd)
     _behavior(store, list_mode="silent" if silent == "list" else "ok",
               resume_mode="silent" if silent == "resume" else "ok")
+    # 只压缩恢复阶段预算：整轮预算必须留足进程启动时间，否则慢机器上先超时的
+    # 是 initialize（0.5s 整轮预算实测会被启动吃光），用例会从「复用超时」变成假红。
+    monkeypatch.setattr(
+        "app.agent.listener.acp.transport.SESSION_LOAD_TIMEOUT_SECONDS", 0.5
+    )
 
     started = __import__("time").monotonic()
-    result, bucket, _ = await _stream(store, cwd=cwd, resume_id=sid, timeout=0.5)
+    result, bucket, _ = await _stream(store, cwd=cwd, resume_id=sid, timeout=30)
     elapsed = __import__("time").monotonic() - started
 
     assert result.error_code == "reuse_timeout"
     assert result.session_id == "" and result.timed_out is False
     assert "显式开始新会话" in result.stderr
-    assert elapsed < 4
+    # 墙钟只作「没等满 30s 硬超时」的粗护栏：elapsed 含子进程启动 + 0.5s 恢复超时，
+    # 机器/容器瞬时满载时实测可到 ~11s（第七轮批量跑）；放宽到 15s，不再卡 4s。
+    assert elapsed < 15
     assert bucket.get("text", []) == []
     names = _names(store)
     assert names[-1] == ("session/list" if silent == "list" else "session/resume")

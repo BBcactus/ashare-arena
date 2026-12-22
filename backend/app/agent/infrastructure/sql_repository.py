@@ -12,7 +12,7 @@ from sqlalchemy import Select, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.domain.chat_queue import ChatQueueScope
+from app.agent.domain.chat_queue import ChatQueueScope, ChatQueueStatus
 from app.agent.domain.commitment import (
     Cadence,
     Commitment,
@@ -1681,6 +1681,33 @@ class SqlAgentRepository:
             .where(ChatRow.id == message_id)
             .values(recalled_at=at, recalled_by=recalled_by, recalled_reason=recalled_reason)
         )
+
+    async def cancel_undispatched_chat_queue_items(
+        self, *, message_id: int, at: datetime
+    ) -> list[int]:
+        """撤回源消息时软取消仍未派发的单聊队列项；claimed/sent 不动。"""
+        rows = (
+            await self.session.execute(
+                update(ChatQueueItemRow)
+                .where(
+                    ChatQueueItemRow.chat_message_id == message_id,
+                    ChatQueueItemRow.status.in_(
+                        (
+                            ChatQueueStatus.QUEUED.value,
+                            ChatQueueStatus.FAILED.value,
+                        )
+                    ),
+                )
+                .values(
+                    status=ChatQueueStatus.CANCELLED.value,
+                    cancelled_at=at,
+                    updated_at=at,
+                    version=ChatQueueItemRow.version + 1,
+                )
+                .returning(ChatQueueItemRow.id)
+            )
+        ).scalars()
+        return [int(item) for item in rows]
 
     # -- watchlist --------------------------------------------------------
 

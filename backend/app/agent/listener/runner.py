@@ -373,34 +373,41 @@ async def _kill_tree(process: asyncio.subprocess.Process) -> None:
     **必须 await taskkill**：只 spawn 不等，任务可能在事件循环收尾时还没跑完，
     留下孤儿 `claude.exe` 继续往继承的管道里写——`pump_stdout` 读不到 EOF，
     这一轮就永远挂住（wake 142 的中断无效就是这个）。
+
+    `process.kill()`（直接子进程兜底）放 finally：等待 taskkill 的 await 被取消
+    （`CancelledError`，例如二次取消）或 taskkill 异常/OSError 时仍会同步杀直接子进程，
+    取消原样向上抛出、不吞。Windows 进程树最坏退化为只杀直接子进程（与 taskkill 启动
+    失败 OSError 的既有兜底同级）。
     """
-    if os.name == "nt" and process.pid:
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/PID",
-                str(process.pid),
-                "/T",
-                "/F",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                # taskkill 也是控制台程序：不建窗口，别让「掐断这一轮」也闪一下
-                **no_window_kwargs(),
-            )
-            out, err = await killer.communicate()
-            logger.debug(
-                "taskkill pid=%s rc=%s %s%s",
-                process.pid,
-                killer.returncode,
-                out.decode("gbk", "replace").strip(),
-                err.decode("gbk", "replace").strip(),
-            )
-        except OSError as exc:
-            logger.warning("taskkill 失败（pid=%s）：%s", process.pid, exc)
     try:
-        process.kill()
-    except (ProcessLookupError, OSError):
-        pass
+        if os.name == "nt" and process.pid:
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/PID",
+                    str(process.pid),
+                    "/T",
+                    "/F",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    # taskkill 也是控制台程序：不建窗口，别让「掐断这一轮」也闪一下
+                    **no_window_kwargs(),
+                )
+                out, err = await killer.communicate()
+                logger.debug(
+                    "taskkill pid=%s rc=%s %s%s",
+                    process.pid,
+                    killer.returncode,
+                    out.decode("gbk", "replace").strip(),
+                    err.decode("gbk", "replace").strip(),
+                )
+            except OSError as exc:
+                logger.warning("taskkill 失败（pid=%s）：%s", process.pid, exc)
+    finally:
+        try:
+            process.kill()
+        except (ProcessLookupError, OSError):
+            pass
 
 
 async def run_cli(
