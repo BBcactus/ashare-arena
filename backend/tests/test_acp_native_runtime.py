@@ -78,9 +78,12 @@ elif MODE == "no_close_auto_only":
     # 只广告自动放行模式（受限轮 fail-closed），且不广告 session/close：
     # 清理只能 session/cancel，用于钉住文档承诺的会话生命周期边界（R4-3）。
     modes = ["acceptEdits", "auto"]
-elif MODE in ("exit_after_new", "set_mode_hangs", "prompt_exit"):
+elif MODE in ("exit_after_new", "set_mode_hangs", "prompt_exit", "ignore_cancel",
+              "cutoff_usage"):
     # 建会话后、发 prompt 前的进程级失败（exit_after_new/set_mode_hangs）：
     # 会话号随进程没掉，不得再上报（P2-2）；prompt_exit 是 prompt 已发出后进程退出（R5-5）。
+    # ignore_cancel 是软超时收尾失败回落硬杀（P3-6）；cutoff_usage 是流式用量触发
+    # token_limit 截断后 abort 进程（同 P3-6 口径）。
     # 广告 full 是为了让 set_mode 落在 prompt 之前。
     modes = ["bypassPermissions", "default"]
 elif MODE == "plan_no_default":
@@ -245,6 +248,20 @@ for raw in sys.stdin:
         if MODE == "prompt_exit":
             # prompt 已发出后进程退出：本轮新建的会话号随进程一起失效（R5-5）。
             sys.exit(0)
+        if MODE == "ignore_cancel":
+            # 不回包、也不理会软超时的 session/cancel：逼出收尾失败后的回落硬杀（P3-6）。
+            state["pending"] = mid
+            continue
+        if MODE == "cutoff_usage":
+            # 流式 usage_update 带分项计量并超出 token_limit：轮后 abort 进程，会话号失效。
+            update({"sessionUpdate": "usage_update", "used": 7000, "size": 200000,
+                    "_meta": {"quota": {"token_count": {
+                        "inputTokens": 80, "outputTokens": 40, "totalTokens": 120}}}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 80, "outputTokens": 40, "totalTokens": 120}}})
+            state["pending"] = None
+            continue
         if MODE == "auth_prompt":
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32000, "message": "Authentication required"}})
@@ -278,6 +295,8 @@ for raw in sys.stdin:
                                           "kind": "other"},
                              "options": opts}})
     elif method == "session/cancel":
+        if MODE == "ignore_cancel":
+            continue
         if state.get("pending"):
             update({"sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": "cancelled-marker"}})
@@ -1489,6 +1508,62 @@ async def test_native_runtime_prompt_timeout_does_not_report_created_session(
     assert result.session_created is False
     assert result.session_id == ""
     assert result.active_session_id == ""
+
+
+async def test_native_runtime_soft_wrapup_failure_abort_does_not_report_created_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """软超时收尾失败（adapter 不理 cancel）回落硬杀：本轮新建会话随进程失效，不再上报（P3-6）。"""
+    from app.agent.listener.acp import native_runtime as native_runtime_module
+
+    monkeypatch.setattr(native_runtime_module, "SOFT_WRAPUP_GRACE_SECONDS", 0.3)
+    command = _write_adapter(tmp_path, "ignore_cancel")
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="非对话长任务",
+        cwd=tmp_path,
+        mcp_servers=_servers("sw"),
+        timeout=20,
+        soft_timeout=0.2,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.soft_timed_out is True
+    assert result.soft_wrapup_failed is True
+    assert result.timed_out is True
+    assert result.cancelled is False
+    assert result.error_code == ""
+    assert result.prompt_started is True
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+    assert native_runtime_count() == 0
+
+
+async def test_native_runtime_token_cutoff_abort_does_not_report_created_session(
+    tmp_path: Path,
+) -> None:
+    """流式用量超 token_limit 截断并 abort 进程：本轮新建会话随之失效，不再上报（同 P3-6 口径）。"""
+    command = _write_adapter(tmp_path, "cutoff_usage")
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        mcp_servers=_servers("co"),
+        timeout=20,
+        token_limit=100,
+        allow_web=True,
+    )
+    assert result.ok is False
+    assert result.token_cutoff is True
+    assert result.prompt_started is True
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+    assert native_runtime_count() == 0
 
 
 async def test_native_runtime_non_protocol_error_discards_created_session(

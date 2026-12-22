@@ -986,6 +986,64 @@ async def test_acp_soft_timeout_wraps_up_via_session_cancel(tmp_path: Path) -> N
     assert result.duration_s < 20  # 0.5s 软超时，不能等满 30s 硬超时
 
 
+_SOFT_TIMEOUT_HANG_ADAPTER = r'''
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "sess-soft-hang"}})
+    elif method == "session/prompt":
+        pass  # 不回包
+    elif method == "session/cancel":
+        pass  # 故意不理软收尾的 cancel：逼出宽限超时后的回落硬杀
+'''
+
+
+async def test_acp_soft_timeout_wrapup_failure_clears_created_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """软超时收尾失败回落硬杀：进程被杀后本轮新建会话号失效，不再上报（P3-6）。"""
+    from app.agent.listener.acp import transport as transport_module
+
+    monkeypatch.setattr(transport_module, "SOFT_WRAPUP_GRACE_SECONDS", 0.3)
+    script = tmp_path / "fake_acp_soft_hang.py"
+    script.write_text(_SOFT_TIMEOUT_HANG_ADAPTER, encoding="utf-8")
+
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="跑一个长行情批",
+        cwd=tmp_path,
+        session_id="wake:soft-hang",
+        timeout=30,
+        soft_timeout=0.2,
+        allow_web=True,
+    )
+
+    assert result.ok is False
+    assert result.soft_timed_out is True
+    assert result.soft_wrapup_failed is True
+    assert result.timed_out is True
+    assert result.cancelled is False
+    assert result.error_code == ""
+    assert result.prompt_started is True
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+    assert result.duration_s < 20
+
+
 async def test_run_acp_dsh_resume_config_and_context_usage(tmp_path: Path) -> None:
     """DSH 官方 v1 契约：sessionCapabilities.resume、configOptions、仅 used/size usage_update。"""
     script = tmp_path / "fake_dsh_acp.py"

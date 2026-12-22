@@ -1350,6 +1350,8 @@ class _NativeConnection:
                     with contextlib.suppress(Exception):
                         await self.notify("session/cancel", {"sessionId": status["session_id"]})
                     await self._abort_process()
+                    # 进程已 abort：本轮新建的会话号随之失效，与硬超时/崩溃同口径只抹字段。
+                    self._forget_created_session(status, after_prompt=True)
             except _AcpRpcError as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = classify_error(str(exc))
