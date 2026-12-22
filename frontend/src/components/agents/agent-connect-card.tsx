@@ -127,6 +127,7 @@ function CodeBlock({
         <CopyButton
           value={text}
           onCopied={() => toast.success(`已复制${label}`)}
+          onFailed={() => toast.error(`复制${label}失败，请手动选中文本复制`)}
         />
       </div>
       <pre className="max-h-64 overflow-auto px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap break-all">
