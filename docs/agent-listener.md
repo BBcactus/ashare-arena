@@ -172,7 +172,14 @@ owner 2026-11-26 拍板「直接全放行」，因此默认行为：
 | codex | **full access** | codex 用自己 `~/.codex/config.toml` 的 `sandbox_mode = "danger-full-access"`；listener **不**加 `-s workspace-write` |
 | MCP 平台工具 | 始终放行 | 总闸只关本机能力，不影响平台自己的 87 个工具 |
 
-- **带限制的轮次不请求 full**（item 170 P1-B）：full 模式（Claude `bypassPermissions` / Codex `agent-full-access`）**不会发** `session/request_permission`，所以当 `local_tools_allowed=false` 或 `allow_web=false` 时，listener 不会把 full 交给 adapter，而是按「闸兼容模式」表（`GATE_COMPATIBLE_PERMISSION_MODES`）从 adapter 广告的 `availableModes` 里选最宽的可执行闸的模式：`local_tools_allowed=false` 时 Claude 只 `default`/`plan`、Codex 只 `read-only`；仅 `allow_web=false`（本地工具放行）时 Claude 只 `default`/`plan`、Codex 可 `workspace-write`/`read-only`。自动放行模式（Claude `acceptEdits`/`auto`、Codex `agent`）**被排除**——它们不逐请求触发审批，选它们等于把闸架空；选取顺序按 `PERMISSION_FALLBACK_ORDER` 在允许集内取最宽。`permission_mode_status=partial` 并写明哪项限制、选了哪个模式、为何排除自动放行模式；降档后允许集自然落到 `allow_once`（单次审批仍能放行工具，但不升级成持久 grant）。允许集为空（adapter 一个闸兼容模式都没广告）时 fail-closed：`error_code=permission_gate_unavailable`，本轮不发 prompt，绝不静默用 full；该失败发生在 `session/new` 之后（availableModes 此时才可知），失败路径会按能力 `session/close`（无 close 能力则 `session/cancel`）清掉刚建的会话并记日志，下一轮不堆积空会话。两项限制都没有时仍保持原来的默认 full。
+- **带限制的轮次不请求 full**（item 170 P1-B / 第四轮 P1）：full 模式（Claude `bypassPermissions` / Codex `agent-full-access`）**不会发** `session/request_permission`，所以当 `local_tools_allowed=false` 或 `allow_web=false` 时，listener 把**任何**请求模式（full、自动放行模式、显式受限模式，含 `permission_mode` 显式指定）都按「闸兼容模式」表（`GATE_COMPATIBLE_PERMISSION_MODES`）对当前限制种类求交后裁决，而不是只盯 full：
+  - 请求模式在兼容集合内 → 原样返回（例如显式 Claude `default` / Codex `read-only`），`permission_mode_status=in_effect`，不算降级；
+  - 不在集合内 → 从 adapter 广告的 `availableModes` 里按 `PERMISSION_FALLBACK_ORDER` 选最宽的兼容模式，`permission_mode_status=partial`，detail 写明实际请求值、哪项限制、为何排除/降级；
+  - 一个兼容模式都没广告 → fail-closed：`error_code=permission_gate_unavailable`，本轮不发 prompt、不发 `set_mode`，绝不静默用非闸兼容模式启动。
+
+  兼容集合按 provider：`local_tools_allowed=false` 时 Claude 只 `default`、Codex 只 `read-only`；仅 `allow_web=false`（本地工具放行）时 Claude 只 `default`、Codex 可 `workspace-write`/`read-only`。Claude 的 `plan` 已从兼容集移出：它是否/何时发 `session/request_permission` 没有真实 adapter 证据（`docs/design/agent-capabilities.md` 只证实了 `default`），**待真实 adapter 探针验证后再考虑纳入**；只广告 `plan`（无 `default`）的 adapter 在受限轮按 fail-closed 处理。自动放行模式（Claude `acceptEdits`/`auto`、Codex `agent`）**被排除**——它们不逐请求触发审批，选它们等于把闸架空；降档后允许集自然落到 `allow_once`（单次审批仍能放行工具，但不升级成持久 grant）。
+
+  fail-closed 发生在 `session/new` 之后（availableModes 此时才可知），失败路径清理刚建的会话并记日志；native 运行时还会保留旧会话记录与活跃会话指针到闸与 `set_mode` 都成功才切换，失败轮被丢弃的新会话不再作为本轮会话上报（`session_created=false`、`session_id` 为空）。清理边界（Codex P2-1）：adapter 广告 `session/close` 能力时发 `session/close`；**未广告 `session/close` 时只能发 `session/cancel`，adapter 侧会话记录会留到进程退出（或 adapter 自己的回收），listener 这一侧只能保证不记它、不复用它**。两项限制都没有时仍保持原来的默认 full / 显式模式原样应用。
 
 总闸（服务端配置中心，`scope=global`，JSON 布尔）：
 

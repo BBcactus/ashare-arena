@@ -64,6 +64,15 @@ if MODE == "claude_full":
 elif MODE == "full_only":
     # 只广告 full：受限轮（本地工具/出网限制）找不到会走 request_permission 的模式。
     modes = ["bypassPermissions"]
+elif MODE in ("accept_edits_only", "no_resume_gate_retry"):
+    # 只广告自动放行模式：受限轮 fail-closed；后者无恢复能力，用于换头重试回归。
+    modes = ["acceptEdits", "auto"]
+elif MODE == "codex_agent_only":
+    # codex 只广告 agent（自动审查）：本地工具全禁时没有闸兼容模式。
+    modes = ["agent"]
+elif MODE == "plan_no_default":
+    # 广告 plan 但不广告 default：plan 不在闸兼容集，受限轮必须 fail-closed。
+    modes = ["plan", "acceptEdits", "auto"]
 elif MODE in ("codex_partial", "auth"):
     modes = ["read-only", "workspace-write", "agent"]
 elif MODE == "notify":
@@ -112,7 +121,7 @@ for raw in sys.stdin:
             "mcpCapabilities": {"http": True},
             "sessionCapabilities": {"resume": {}, "close": {}},
         }
-        if MODE in ("no_resume", "no_resume_new_auth_once"):
+        if MODE in ("no_resume", "no_resume_new_auth_once", "no_resume_gate_retry"):
             # 无恢复能力：活跃会话头变化只能新建会话，历史会话恢复必须明确失败。
             caps["sessionCapabilities"] = {"close": {}}
         if MODE in ("auth_required", "auth_prompt", "auth_required_resume"):
@@ -130,12 +139,17 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32000, "message": "Authentication required"}})
             continue
-        if MODE in ("no_resume", "no_resume_new_auth_once", "load_fails"):
+        if MODE in ("no_resume", "no_resume_new_auth_once", "load_fails",
+                    "no_resume_gate_retry"):
             state["new_seq"] = state.get("new_seq", 0) + 1
             if MODE == "no_resume_new_auth_once" and state["new_seq"] == 2:
                 send({"jsonrpc": "2.0", "id": mid, "error": {
                     "code": -32000, "message": "Authentication required"}})
                 continue
+            if MODE == "no_resume_gate_retry" and state["new_seq"] >= 3:
+                # 前两次只广告自动放行模式（受限轮 fail-closed），
+                # 第三次补回 default，让换头后的新会话能通过权限闸。
+                modes[:] = ["default", "acceptEdits", "auto"]
             state["sid"] = f"sess-native-{MODE}-{state['new_seq']}"
         else:
             state["sid"] = "sess-native-" + MODE
@@ -495,10 +509,211 @@ async def test_native_runtime_gate_without_restricted_mode_fails_closed(
     assert result.ok is False
     assert result.error_code == "permission_gate_unavailable"
     assert result.prompt_started is False
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
     assert "full 模式" in result.stderr and "fail-closed" in result.stderr
     methods = [e["method"] for e in _events(_log_path(command)) if e["event"] == "method"]
     assert "session/close" in methods
     assert "session/prompt" not in methods
+
+
+async def test_native_runtime_gate_plan_only_advertised_fails_closed(tmp_path: Path) -> None:
+    """claude 只广告 plan（无 default）：plan 不在闸兼容集，受限轮明确失败（P3 R1 N-4）。"""
+    command = _write_adapter(tmp_path, "plan_no_default", cli="claude")
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="restricted turn",
+        cwd=tmp_path,
+        timeout=20,
+        allow_web=False,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.prompt_started is False
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+    assert "fail-closed" in result.stderr
+
+
+async def test_native_runtime_gate_default_advertised_picks_default_over_plan(
+    tmp_path: Path,
+) -> None:
+    """广告 default/plan/acceptEdits/auto：受限轮仍选 default，不是 plan。"""
+    command = _write_adapter(tmp_path, "claude_full")
+    result = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="restricted turn",
+        cwd=tmp_path,
+        timeout=20,
+        allow_web=False,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode_requested == "default"
+    assert result.permission_mode == "default"
+    assert result.permission_mode_status == "partial"
+    evs = _events(_log_path(command))
+    set_modes = [
+        e["params"]["modeId"]
+        for e in evs
+        if e["event"] == "method" and e["method"] == "session/set_mode"
+    ]
+    assert set_modes == ["default"]
+
+
+@pytest.mark.parametrize(
+    ("cli", "permission_mode", "local_tools_allowed", "allow_web", "expected_mode"),
+    [
+        ("claude", "acceptEdits", False, True, "default"),
+        ("claude", "auto", False, True, "default"),
+        ("codex", "agent", False, True, "read-only"),
+        ("codex", "workspace-write", False, True, "read-only"),
+        ("codex", "agent", True, False, "workspace-write"),
+    ],
+)
+async def test_native_runtime_explicit_auto_mode_downgraded_when_restricted(
+    tmp_path: Path,
+    cli: str,
+    permission_mode: str,
+    local_tools_allowed: bool,
+    allow_web: bool,
+    expected_mode: str,
+) -> None:
+    """显式自动放行模式在限制轮同样降档（P1 R1 N-2，native 路径）。"""
+    adapter_mode = "claude_full" if cli == "claude" else "codex_partial"
+    command = _write_adapter(tmp_path, adapter_mode, cli=cli)
+    result = await run_native_acp_streaming(
+        cli=cli,
+        command=command,
+        prompt="restricted turn",
+        cwd=tmp_path,
+        timeout=20,
+        permission_mode=permission_mode,
+        permission_mode_default=False,
+        local_tools_allowed=local_tools_allowed,
+        allow_web=allow_web,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode_requested == expected_mode
+    assert result.permission_mode == expected_mode
+    assert result.permission_mode_status == "partial"
+    assert f"'{permission_mode}'" in result.permission_mode_detail
+    evs = _events(_log_path(command))
+    set_modes = [
+        e["params"]["modeId"]
+        for e in evs
+        if e["event"] == "method" and e["method"] == "session/set_mode"
+    ]
+    assert set_modes == [expected_mode]
+
+
+@pytest.mark.parametrize(
+    ("cli", "permission_mode", "local_tools_allowed", "allow_web"),
+    [
+        ("claude", "acceptEdits", False, True),
+        ("claude", "auto", True, False),
+        ("codex", "agent", False, True),
+    ],
+)
+async def test_native_runtime_explicit_auto_mode_only_advertised_fails_closed(
+    tmp_path: Path,
+    cli: str,
+    permission_mode: str,
+    local_tools_allowed: bool,
+    allow_web: bool,
+) -> None:
+    """显式自动模式且无闸兼容模式可选 → fail-closed，session 上报已清空。"""
+    adapter_mode = "accept_edits_only" if cli == "claude" else "codex_agent_only"
+    command = _write_adapter(tmp_path, adapter_mode, cli=cli)
+    result = await run_native_acp_streaming(
+        cli=cli,
+        command=command,
+        prompt="restricted turn",
+        cwd=tmp_path,
+        timeout=20,
+        permission_mode=permission_mode,
+        permission_mode_default=False,
+        local_tools_allowed=local_tools_allowed,
+        allow_web=allow_web,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.prompt_started is False
+    assert result.session_created is False
+    assert result.session_id == ""
+    assert result.active_session_id == ""
+    assert f"'{permission_mode}'" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("cli", "permission_mode", "local_tools_allowed", "allow_web"),
+    [
+        ("claude", "default", False, False),
+        ("codex", "read-only", False, True),
+        ("codex", "read-only", True, False),
+    ],
+)
+async def test_native_runtime_explicit_gate_compatible_mode_unchanged(
+    tmp_path: Path,
+    cli: str,
+    permission_mode: str,
+    local_tools_allowed: bool,
+    allow_web: bool,
+) -> None:
+    """显式 claude default / codex read-only：受限轮原样生效，status 不是 partial。"""
+    adapter_mode = "claude_full" if cli == "claude" else "codex_partial"
+    command = _write_adapter(tmp_path, adapter_mode, cli=cli)
+    result = await run_native_acp_streaming(
+        cli=cli,
+        command=command,
+        prompt="restricted turn",
+        cwd=tmp_path,
+        timeout=20,
+        permission_mode=permission_mode,
+        permission_mode_default=False,
+        local_tools_allowed=local_tools_allowed,
+        allow_web=allow_web,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode_requested == permission_mode
+    assert result.permission_mode == permission_mode
+    assert result.permission_mode_status == "in_effect"
+    assert result.permission_mode_detail == ""
+
+
+@pytest.mark.parametrize(
+    ("cli", "permission_mode"),
+    [
+        ("claude", "acceptEdits"),
+        ("claude", "auto"),
+        ("codex", "agent"),
+    ],
+)
+async def test_native_runtime_unrestricted_explicit_auto_mode_allowed(
+    tmp_path: Path, cli: str, permission_mode: str
+) -> None:
+    """无限制轮：显式自动放行模式原样生效，不降档（P1 R1 N-2）。"""
+    adapter_mode = "claude_full" if cli == "claude" else "codex_partial"
+    command = _write_adapter(tmp_path, adapter_mode, cli=cli)
+    result = await run_native_acp_streaming(
+        cli=cli,
+        command=command,
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=20,
+        permission_mode=permission_mode,
+        permission_mode_default=False,
+        local_tools_allowed=True,
+        allow_web=True,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode_requested == permission_mode
+    assert result.permission_mode == permission_mode
+    assert result.permission_mode_status == "in_effect"
+    assert result.permission_mode_detail == ""
 
 
 @pytest.mark.parametrize(
@@ -1020,6 +1235,77 @@ async def test_native_runtime_failed_new_session_keeps_old_record_for_retry(
     evs = _events(_log_path(command))
     news = [e for e in evs if e["event"] == "method" and e["method"] == "session/new"]
     assert len(news) == 3  # A 成功、第二次 auth 失败、重试成功
+
+
+async def test_native_runtime_gate_fail_after_header_change_keeps_old_record_for_retry(
+    tmp_path: Path,
+) -> None:
+    """换头新建会话后权限闸 fail-closed：旧记录与活跃会话必须保留，重试能新建而不是 reuse_unsupported（P2）。
+
+    adapter 无恢复能力：活跃会话换头只能新建会话；若权限闸在建会话后失败，
+    旧记录被提前删除就会让下一轮按原 session_id 重试直接报 reuse_unsupported。
+    """
+    command = _write_adapter(tmp_path, "no_resume_gate_retry")
+    first = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="first",
+        cwd=tmp_path,
+        mcp_servers=_servers("t1"),
+        timeout=20,
+        allow_web=True,
+    )
+    assert first.ok, first.stderr
+    a_id = first.session_id
+    # 换头 + 限制轮：新建的第二个会话只广告 acceptEdits/auto → 闸 fail-closed
+    failed = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="second",
+        cwd=tmp_path,
+        resume_session_id=a_id,
+        resume_prompt="incremental",
+        mcp_servers=_servers("t2"),
+        timeout=20,
+        allow_web=False,
+    )
+    assert failed.ok is False
+    assert failed.error_code == "permission_gate_unavailable"
+    assert failed.prompt_started is False
+    # N-3：被丢弃的新会话不得上报
+    assert failed.session_created is False
+    assert failed.session_id == ""
+    assert failed.active_session_id == ""
+    assert "fail-closed" in failed.stderr
+    # 重试（仍按原 session_id=A）：第三次 session/new 补回 default，能通过闸并成功
+    retry = await run_native_acp_streaming(
+        cli="claude",
+        command=command,
+        prompt="third",
+        cwd=tmp_path,
+        resume_session_id=a_id,
+        resume_prompt="incremental",
+        mcp_servers=_servers("t3"),
+        timeout=20,
+        allow_web=False,
+    )
+    assert retry.ok, retry.stderr
+    assert retry.error_code == ""
+    assert retry.session_reused is False
+    assert retry.session_created is True
+    assert retry.session_id == "sess-native-no_resume_gate_retry-3"
+    assert retry.permission_mode == "default"
+    evs = _events(_log_path(command))
+    news = [e for e in evs if e["event"] == "method" and e["method"] == "session/new"]
+    assert len(news) == 3
+    closes = [
+        e["params"]["sessionId"]
+        for e in evs
+        if e["event"] == "method" and e["method"] == "session/close"
+    ]
+    assert "sess-native-no_resume_gate_retry-2" in closes
+    prompts = [e for e in evs if e["event"] == "method" and e["method"] == "session/prompt"]
+    assert len(prompts) == 2  # 第三轮成功发出 prompt
 
 
 async def test_native_runtime_cancel_streams_and_connection_stays_reusable(

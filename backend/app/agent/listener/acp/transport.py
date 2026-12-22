@@ -542,15 +542,17 @@ def permission_gate_required(*, local_tools_allowed: bool, allow_web: bool) -> b
 #: 闸兼容模式：只有这些模式会逐请求触发 `session/request_permission`，或被 provider
 #: 明确约束在只读/工作区内，才能真正执行本轮的本地工具/出网限制。
 #: - claude `acceptEdits` 自动接受文件编辑、`auto` 由 Claude 自己决定权限，均不发
-#:   request_permission；只有 `default`（每次询问）与 `plan`（先给计划）可用。
+#:   request_permission；`default`（每次询问）已由真实 adapter 探针证实会发
+#:   request_permission（见 docs/design/agent-capabilities.md）。`plan` 先给计划，
+#:   何时/是否发 request_permission 尚未验证，待真实 adapter 探针验证后再考虑纳入。
 #: - codex `agent` 只自动审查「可能不安全」的动作，可能静默放行本机工具或出网。
 #:   本机工具全禁时只有 `read-only` 不写文件不出网；仅禁网时 `workspace-write` 把
 #:   工作区外/联网动作留给 request_permission，`read-only` 同样可用。
 #: 空集按 fail-closed 处理，绝不把「不是 full」当成「闸能执行」。
 GATE_COMPATIBLE_PERMISSION_MODES: dict[str, dict[str, frozenset[str]]] = {
     "claude": {
-        "local_tools": frozenset({"default", "plan"}),
-        "web": frozenset({"default", "plan"}),
+        "local_tools": frozenset({"default"}),
+        "web": frozenset({"default"}),
     },
     "codex": {
         "local_tools": frozenset({"read-only"}),
@@ -599,13 +601,15 @@ def gated_permission_request(
     local_tools_allowed: bool,
     allow_web: bool,
 ) -> tuple[str, bool, str]:
-    """限制轮把 full 请求换成受限模式，返回 `(请求模式, 是否默认请求, 降级说明)`。
+    """限制轮把请求模式裁决到闸兼容集合，返回 `(请求模式, 是否默认请求, 降级说明)`。
 
-    - 无本地工具/出网限制，或请求的本来就不是 full → 原样返回，说明为空；
-    - 有限制且请求 full → 在 `GATE_COMPATIBLE_PERMISSION_MODES` 里按
-      `PERMISSION_FALLBACK_ORDER` 选最宽的**闸兼容**已广告模式（`status=partial`，
-      说明写明哪项限制、选了哪个模式、为什么排除自动放行模式）；一个都没有就抛
-      `PermissionGateUnavailable`，绝不静默用 full 把闸架空。
+    - 无本地工具/出网限制 → 原样返回，说明为空；
+    - 有限制时**任何**请求模式（full、自动放行模式、显式受限模式）都要落在
+      `GATE_COMPATIBLE_PERMISSION_MODES` 对当前限制种类求交得到的兼容集合里：
+      在集合内 → 原样返回（如显式 default / read-only），说明为空，不算降级；
+      不在集合内 → 按 `PERMISSION_FALLBACK_ORDER` 选最宽的**闸兼容**已广告模式
+      （`status=partial`，说明写明实际请求值、为什么排除/降级）；一个都没有就抛
+      `PermissionGateUnavailable`（fail-closed），绝不静默用非闸兼容模式启动本轮。
 
     降档后允许集自然落到 `allow_once`（`permission_allow_policy` 按受限模式判定），
     这是预期：单次审批仍能放行工具，但不把一次批准偷换成持久 grant。
@@ -614,17 +618,31 @@ def gated_permission_request(
         local_tools_allowed=local_tools_allowed, allow_web=allow_web
     ):
         return requested_mode, requested_default, ""
-    full = DEFAULT_FULL_PERMISSION_MODES.get(str(cli or ""))
-    if not full or requested_mode != full:
+    by_kind = GATE_COMPATIBLE_PERMISSION_MODES.get(str(cli or ""), {})
+    if not by_kind:
+        return requested_mode, requested_default, ""
+    kinds = _gate_restriction_kinds(
+        local_tools_allowed=local_tools_allowed, allow_web=allow_web
+    )
+    allowed: set[str] = set.intersection(*(set(by_kind[kind]) for kind in kinds))
+    if requested_mode in allowed:
         return requested_mode, requested_default, ""
     disabled = [
         label
-        for label, allowed in (
+        for label, is_allowed in (
             ("本地工具已禁用", local_tools_allowed),
             ("出网已关闭", allow_web),
         )
-        if not allowed
+        if not is_allowed
     ]
+    full = DEFAULT_FULL_PERMISSION_MODES.get(str(cli or ""))
+    if full and requested_mode == full:
+        why = f"full 模式 {full!r} 不会触发 session/request_permission，工具闸无法执行"
+    else:
+        why = (
+            f"请求模式 {requested_mode!r} 不在闸兼容集合"
+            f"（{','.join(sorted(allowed)) or '空'}）内，工具闸无法执行"
+        )
     restricted = restricted_permission_mode(
         cli,
         available,
@@ -633,14 +651,12 @@ def gated_permission_request(
     )
     if not restricted:
         raise PermissionGateUnavailable(
-            f"本轮{'、'.join(disabled)}：full 模式 {full!r} 不会触发 "
-            "session/request_permission，工具闸无法执行；adapter 广告的 availableModes"
+            f"本轮{'、'.join(disabled)}：{why}；adapter 广告的 availableModes"
             f"（{','.join(available) or '无'}）里没有闸兼容的受限模式，按 fail-closed "
-            "拒绝以 full 静默启动本轮"
+            f"拒绝以 {requested_mode!r} 静默启动本轮"
         )
     detail = (
-        f"本轮{'、'.join(disabled)}：full 模式 {full!r} 不会触发 "
-        f"session/request_permission，工具闸无法执行；自动放行模式（claude "
+        f"本轮{'、'.join(disabled)}：{why}；自动放行模式（claude "
         "acceptEdits/auto、codex agent）不会逐请求审批，已排除；"
         f"已改用闸兼容的受限模式 {restricted!r}（工具请求逐次审批，只批 allow_once）"
     )
@@ -2295,6 +2311,9 @@ async def run_acp_streaming(
                 await _discard_permission_failed_session(
                     request, notify, session_caps.close, acp_session_id, timeout
                 )
+                # N-3：会话已丢弃，本轮结果不得再上报为「本轮创建/活跃会话」。
+                session_created = False
+                status["session_id"] = ""
                 raise
         if requested_mode:
             target_mode = requested_mode

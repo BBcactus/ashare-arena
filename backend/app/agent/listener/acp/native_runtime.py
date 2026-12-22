@@ -585,6 +585,18 @@ class _NativeConnection:
                 redact_secrets(str(exc)) or exc.__class__.__name__,
             )
 
+    async def _discard_created_session(self, status: dict[str, Any]) -> None:
+        """建会话后、发 prompt 前失败：清理本轮新建会话，并抹掉失败轮上报的会话号。
+
+        被丢弃的会话不得再被当作「本轮创建/活跃会话」上报（N-3），否则 daemon 会把
+        死会话号写进模型旁路状态，重试方也看不出会话已被回收。
+        """
+        if not (status["session_created"] and not status["prompt_started"]):
+            return
+        await self._discard_failed_session(str(status["session_id"]))
+        status["session_created"] = False
+        status["session_id"] = ""
+
     async def _prepare_session(
         self, turn: _Turn
     ) -> tuple[
@@ -849,11 +861,10 @@ class _NativeConnection:
             config_options_observed = "configOptions" in session_result
             system_channel = new_channel
             status["session_created"] = True
-        if stale_session_id and stale_session_id != acp_session_id:
-            # 新会话已成功建好，此时才删旧记录；上面的失败路径保留原样供重试。
-            self.sessions.pop(stale_session_id, None)
+        # 失败收尾要按 status["session_id"] 找到本轮新建会话，所以先记下；
+        # 旧记录删除与活跃会话切换延后到权限闸/set_mode 都成功之后：
+        # 建会话后闸失败时，旧记录与活跃会话原样保留，下一轮按原 resume 重试仍可新建。
         status["session_id"] = acp_session_id
-        self.active_session_id = acp_session_id
         advertised_configs = normalize_config_options(
             session_result.get("configOptions") if isinstance(session_result, Mapping) else None
         )
@@ -1045,6 +1056,11 @@ class _NativeConnection:
                 acp_session_id,
                 permission_detail,
             )
+        # 权限闸与 set_mode 都通过后新会话才算落定：此时删旧内存记录并切换活跃会话。
+        # 闸/ set_mode 失败由 run_turn 收尾只清理本轮新建会话，旧记录保留供重试。
+        if stale_session_id and stale_session_id != acp_session_id:
+            self.sessions.pop(stale_session_id, None)
+        self.active_session_id = acp_session_id
         saved_modes = dict(raw_modes) if isinstance(raw_modes, Mapping) else None
         if active_permission_mode:
             saved_modes = {
@@ -1292,7 +1308,7 @@ class _NativeConnection:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = classify_error(str(exc))
                 if status["session_created"] and not status["prompt_started"]:
-                    await self._discard_failed_session(str(status["session_id"]))
+                    await self._discard_created_session(status)
             except AcpAdapterExited as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = "crash"
@@ -1304,7 +1320,7 @@ class _NativeConnection:
                 if status["session_created"] and not status["prompt_started"]:
                     # 建会话后的权限/配置失败绝不留空会话：adapter 侧 close/cancel，
                     # 本连接里也不再记为活跃会话，下一轮不会误复用。
-                    await self._discard_failed_session(str(status["session_id"]))
+                    await self._discard_created_session(status)
             except AcpResumeError as exc:
                 status["error"] = redact_secrets(str(exc))
                 status["error_code"] = exc.code
@@ -1331,6 +1347,10 @@ class _NativeConnection:
             except (OSError, ValueError) as exc:
                 status["error"] = redact_secrets(f"ACP 协议失败：{exc}")
                 status["error_code"] = "protocol"
+                # 与上面两个失败分支同样的收尾：建会话后、发 prompt 前的协议错误
+                # 也要清理本轮新建的 adapter 会话，不留空会话记录。
+                if status["session_created"] and not status["prompt_started"]:
+                    await self._discard_created_session(status)
             finally:
                 for task in (watcher, soft_watcher):
                     if task is not None:

@@ -1194,6 +1194,8 @@ async def test_run_acp_permission_mode_requires_advertised_and_set_mode(tmp_path
         cwd=tmp_path,
         timeout=10,
         permission_mode="plan",
+        # 无限制轮：显式 plan 原样应用；受限轮 plan 不在闸兼容集（见 gate 用例）。
+        allow_web=True,
     )
     assert result.ok, result.stderr
     assert result.permission_mode == "plan"
@@ -1406,7 +1408,7 @@ def _write_mode_script(
 async def test_gate_compatible_table_unit() -> None:
     """按限制种类选闸兼容模式：表本身驱动选择（纯函数级）。"""
     all_modes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]
-    # claude 两种限制都只允许 default/plan
+    # claude 两种限制都只允许 default（plan 待真实 adapter 探针验证后再考虑）
     assert restricted_permission_mode(
         "claude", all_modes, local_tools_allowed=False, allow_web=True
     ) == "default"
@@ -1416,6 +1418,13 @@ async def test_gate_compatible_table_unit() -> None:
     assert restricted_permission_mode(
         "claude", all_modes, local_tools_allowed=True, allow_web=False
     ) == "default"
+    # 只广告 plan + 自动放行模式：plan 不在兼容集，按空串 fail-closed 处理
+    assert restricted_permission_mode(
+        "claude", ["plan", "acceptEdits", "auto"], local_tools_allowed=False
+    ) == ""
+    assert restricted_permission_mode(
+        "claude", ["plan"], local_tools_allowed=True, allow_web=False
+    ) == ""
     # 广告里只有自动放行模式 → 空串（fail-closed 由调用方执行）
     assert restricted_permission_mode(
         "claude", ["acceptEdits", "auto"], local_tools_allowed=False
@@ -1500,6 +1509,132 @@ async def test_gate_compatible_empty_set_fails_closed() -> None:
         allow_web=True,
     )
     assert (mode, is_default, detail) == ("bypassPermissions", True, "")
+
+
+async def test_gate_compatible_explicit_request_modes_downgraded_or_allowed() -> None:
+    """限制轮里任何请求模式都按闸兼容集合裁决，而不是只盯 full（P1 R1 N-2）。"""
+    claude_modes = ["default", "acceptEdits", "auto", "plan"]
+    codex_modes = ["read-only", "workspace-write", "agent"]
+    # 显式自动放行模式在限制轮同样必须降档，而不是原样放行
+    for requested in ("acceptEdits", "auto"):
+        mode, is_default, detail = gated_permission_request(
+            "claude",
+            requested,
+            False,
+            claude_modes,
+            local_tools_allowed=False,
+            allow_web=True,
+        )
+        assert (mode, is_default) == ("default", False)
+        assert f"'{requested}'" in detail
+        assert "工具闸无法执行" in detail
+    # 只有自动放行模式可选 → 显式请求也 fail-closed
+    for requested in ("acceptEdits", "auto"):
+        with pytest.raises(PermissionGateUnavailable) as excinfo:
+            gated_permission_request(
+                "claude",
+                requested,
+                False,
+                ["acceptEdits", "auto"],
+                local_tools_allowed=False,
+                allow_web=True,
+            )
+        assert f"'{requested}'" in str(excinfo.value)
+        assert "fail-closed" in str(excinfo.value)
+    # codex：显式 agent / workspace-write 在本地工具全禁时只能落到 read-only
+    for requested in ("agent", "workspace-write"):
+        mode, is_default, detail = gated_permission_request(
+            "codex",
+            requested,
+            False,
+            codex_modes,
+            local_tools_allowed=False,
+            allow_web=True,
+        )
+        assert (mode, is_default) == ("read-only", False)
+        assert f"'{requested}'" in detail
+    # codex：仅禁网时显式 agent 降到 workspace-write
+    mode, is_default, detail = gated_permission_request(
+        "codex",
+        "agent",
+        False,
+        codex_modes,
+        local_tools_allowed=True,
+        allow_web=False,
+    )
+    assert (mode, is_default) == ("workspace-write", False)
+    assert "'agent'" in detail
+    # claude 显式 plan 已不在兼容集：降到 default；无 default 可降则 fail-closed
+    mode, is_default, detail = gated_permission_request(
+        "claude",
+        "plan",
+        False,
+        claude_modes,
+        local_tools_allowed=True,
+        allow_web=False,
+    )
+    assert (mode, is_default) == ("default", False)
+    assert "'plan'" in detail
+    with pytest.raises(PermissionGateUnavailable):
+        gated_permission_request(
+            "claude",
+            "plan",
+            False,
+            ["plan", "acceptEdits", "auto"],
+            local_tools_allowed=True,
+            allow_web=False,
+        )
+    # 默认 full 请求也只认闸兼容集合：只广告 plan 的 adapter 不再被选中
+    with pytest.raises(PermissionGateUnavailable):
+        gated_permission_request(
+            "claude",
+            "bypassPermissions",
+            True,
+            ["plan", "acceptEdits", "auto"],
+            local_tools_allowed=False,
+            allow_web=True,
+        )
+    # 本来就是闸兼容模式的显式请求原样返回，说明为空（不算降级）
+    assert gated_permission_request(
+        "claude",
+        "default",
+        False,
+        claude_modes,
+        local_tools_allowed=False,
+        allow_web=False,
+    ) == ("default", False, "")
+    assert gated_permission_request(
+        "codex",
+        "read-only",
+        False,
+        codex_modes,
+        local_tools_allowed=False,
+        allow_web=True,
+    ) == ("read-only", False, "")
+    assert gated_permission_request(
+        "codex",
+        "read-only",
+        False,
+        codex_modes,
+        local_tools_allowed=True,
+        allow_web=False,
+    ) == ("read-only", False, "")
+    # 无限制轮：显式任何模式都原样放行
+    for cli, requested, available in (
+        ("claude", "acceptEdits", claude_modes),
+        ("claude", "auto", claude_modes),
+        ("claude", "bypassPermissions", claude_modes),
+        ("codex", "agent", codex_modes),
+        ("codex", "agent-full-access", codex_modes),
+    ):
+        assert gated_permission_request(
+            cli,
+            requested,
+            False,
+            available,
+            local_tools_allowed=True,
+            allow_web=True,
+        ) == (requested, False, "")
 
 
 async def test_run_acp_restricted_claude_only_accept_edits_fails_closed(
@@ -1624,6 +1759,237 @@ async def test_run_acp_restricted_codex_local_tools_disabled_agent_only_fails_cl
     assert result.error_code == "permission_gate_unavailable"
 
 
+async def test_run_acp_restricted_claude_plan_only_advertised_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """claude 只广告 plan + 自动放行模式：plan 不在兼容集，受限轮 fail-closed（P3 R1 N-4）。"""
+    script, _ = _write_mode_script(
+        tmp_path, "plan_no_default.py", ["plan", "acceptEdits", "auto"]
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=False,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.prompt_started is False
+    assert "fail-closed" in result.stderr
+
+
+async def test_run_acp_restricted_claude_picks_default_when_plan_advertised(
+    tmp_path: Path,
+) -> None:
+    """广告 default+plan+acceptEdits+auto：受限轮仍必须选 default，不是 plan。"""
+    script, _ = _write_mode_script(
+        tmp_path, "default_plan_auto.py", ["default", "plan", "acceptEdits", "auto"]
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        allow_web=False,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == "default"
+    assert result.permission_mode_requested == "default"
+    assert result.permission_mode_status == "partial"
+
+
+@pytest.mark.parametrize(
+    ("cli", "modes", "requested", "local_tools_allowed", "allow_web", "expected_mode"),
+    [
+        (
+            "claude",
+            ["default", "acceptEdits", "auto", "plan"],
+            "acceptEdits",
+            False,
+            True,
+            "default",
+        ),
+        (
+            "claude",
+            ["default", "acceptEdits", "auto", "plan"],
+            "auto",
+            False,
+            True,
+            "default",
+        ),
+        (
+            "codex",
+            ["read-only", "workspace-write", "agent"],
+            "agent",
+            False,
+            True,
+            "read-only",
+        ),
+        (
+            "codex",
+            ["read-only", "workspace-write", "agent"],
+            "workspace-write",
+            False,
+            True,
+            "read-only",
+        ),
+        (
+            "codex",
+            ["read-only", "workspace-write", "agent"],
+            "agent",
+            True,
+            False,
+            "workspace-write",
+        ),
+    ],
+)
+async def test_run_acp_restricted_explicit_auto_mode_downgraded(
+    tmp_path: Path,
+    cli: str,
+    modes: list[str],
+    requested: str,
+    local_tools_allowed: bool,
+    allow_web: bool,
+    expected_mode: str,
+) -> None:
+    """显式自动放行模式在限制轮同样降档到闸兼容模式（P1 R1 N-2，legacy 路径）。"""
+    script, _ = _write_mode_script(
+        tmp_path, f"explicit_auto_{cli}_{requested}.py", modes
+    )
+    result = await run_acp_streaming(
+        cli=cli,
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode=requested,
+        permission_mode_default=False,
+        local_tools_allowed=local_tools_allowed,
+        allow_web=allow_web,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == expected_mode
+    assert result.permission_mode_requested == expected_mode
+    assert result.permission_mode_status == "partial"
+    assert f"'{requested}'" in result.permission_mode_detail
+
+
+@pytest.mark.parametrize(
+    ("cli", "modes", "requested", "local_tools_allowed", "allow_web"),
+    [
+        ("claude", ["acceptEdits", "auto"], "acceptEdits", False, True),
+        ("claude", ["acceptEdits", "auto"], "auto", True, False),
+        ("codex", ["agent"], "agent", False, True),
+    ],
+)
+async def test_run_acp_restricted_explicit_auto_mode_only_advertised_fails_closed(
+    tmp_path: Path,
+    cli: str,
+    modes: list[str],
+    requested: str,
+    local_tools_allowed: bool,
+    allow_web: bool,
+) -> None:
+    """显式自动放行模式且没有闸兼容模式可选 → fail-closed，不发 prompt。"""
+    script, _ = _write_mode_script(
+        tmp_path, f"explicit_fail_{cli}_{requested}.py", modes
+    )
+    result = await run_acp_streaming(
+        cli=cli,
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode=requested,
+        permission_mode_default=False,
+        local_tools_allowed=local_tools_allowed,
+        allow_web=allow_web,
+    )
+    assert result.ok is False
+    assert result.error_code == "permission_gate_unavailable"
+    assert result.prompt_started is False
+    assert f"'{requested}'" in result.stderr
+    assert "fail-closed" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("cli", "modes", "requested", "local_tools_allowed", "allow_web"),
+    [
+        ("claude", ["default", "acceptEdits", "auto"], "default", False, False),
+        ("claude", ["default", "acceptEdits", "auto"], "default", True, False),
+        ("codex", ["read-only", "workspace-write", "agent"], "read-only", False, True),
+        ("codex", ["read-only", "workspace-write", "agent"], "read-only", True, False),
+    ],
+)
+async def test_run_acp_restricted_explicit_gate_compatible_mode_unchanged(
+    tmp_path: Path,
+    cli: str,
+    modes: list[str],
+    requested: str,
+    local_tools_allowed: bool,
+    allow_web: bool,
+) -> None:
+    """显式闸兼容模式（claude default / codex read-only）原样放行，status 不是 partial。"""
+    script, _ = _write_mode_script(
+        tmp_path, f"explicit_ok_{cli}_{local_tools_allowed}_{allow_web}.py", modes
+    )
+    result = await run_acp_streaming(
+        cli=cli,
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode=requested,
+        permission_mode_default=False,
+        local_tools_allowed=local_tools_allowed,
+        allow_web=allow_web,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == requested
+    assert result.permission_mode_requested == requested
+    assert result.permission_mode_status == "in_effect"
+    assert result.permission_mode_detail == ""
+
+
+@pytest.mark.parametrize(
+    ("cli", "modes", "requested"),
+    [
+        ("claude", ["default", "acceptEdits", "auto"], "acceptEdits"),
+        ("claude", ["default", "acceptEdits", "auto"], "auto"),
+        ("codex", ["read-only", "workspace-write", "agent"], "agent"),
+    ],
+)
+async def test_run_acp_unrestricted_explicit_auto_mode_allowed(
+    tmp_path: Path,
+    cli: str,
+    modes: list[str],
+    requested: str,
+) -> None:
+    """无限制轮：显式自动放行模式（acceptEdits/auto/agent）原样生效。"""
+    script, _ = _write_mode_script(
+        tmp_path, f"unrestricted_{cli}_{requested}.py", modes
+    )
+    result = await run_acp_streaming(
+        cli=cli,
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+        permission_mode=requested,
+        permission_mode_default=False,
+        local_tools_allowed=True,
+        allow_web=True,
+    )
+    assert result.ok, result.stderr
+    assert result.permission_mode == requested
+    assert result.permission_mode_requested == requested
+    assert result.permission_mode_status == "in_effect"
+    assert result.permission_mode_detail == ""
+
+
 async def test_run_acp_restricted_fails_closed_closes_created_session(
     tmp_path: Path,
 ) -> None:
@@ -1685,6 +2051,13 @@ async def test_fail_closed_permission_fields_match_between_native_and_legacy(
     assert legacy.permission_mode == ""
     assert native.permission_mode == ""
     assert legacy.prompt_started is False and native.prompt_started is False
+    # N-3：被丢弃的新会话不得再作为本轮会话上报（session_created/session_id/active）
+    assert legacy.session_created is False
+    assert native.session_created is False
+    assert legacy.session_id == ""
+    assert native.session_id == ""
+    assert legacy.active_session_id == ""
+    assert native.active_session_id == ""
 
 
 async def test_run_acp_dsh_no_modes_is_partial_not_fake_full(tmp_path: Path) -> None:

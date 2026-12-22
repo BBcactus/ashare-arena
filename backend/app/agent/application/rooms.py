@@ -1161,10 +1161,11 @@ class RecallRoomMessage:
             age = (moment - message.created_at).total_seconds()
             if age > RECALL_WINDOW_SECONDS:
                 raise RecallExpired(f"超过 {RECALL_WINDOW_SECONDS} 秒的消息不能撤回")
-        # 加锁顺序必须与 EditChatQueue.execute() 一致：先锁 agent 并改
-        # 队列项（room_queue 侧），再标记源消息撤回（room_message 侧）。
-        # 反过来（先写消息、后取消队列项）会与编辑路径在「agent 锁 /
-        # 队列项 / 源消息」之间形成环形等待，并发撤回+编辑撞 PG 死锁中止。
+        # 行锁写入顺序必须是「队列行 → 源消息行」：EditChatQueue.execute() 在
+        # agent 咨询锁之后也是先写队列项、再写源消息，这一相对顺序保持一致。
+        # 反过来（先写消息、后取消队列项）会与编辑路径在队列项/源消息两行上
+        # 锁序相反，并发撤回+编辑撞 PG 死锁中止。
+        # 注意：撤回路径不拿 agent 咨询锁，只约束这两类行的行锁顺序。
         cancelled = await self.repo.cancel_undispatched_room_queue_items(
             room_id=room_id, message_id=message_id, at=moment
         )
