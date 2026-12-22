@@ -50,11 +50,13 @@ CANCEL_POLL_SECONDS = 1.0
 # 对话轮不另设超时：与唤醒轮同源（平台按角色下发 `run_timeout_seconds`，缺省回落
 # `--run-timeout`）。此前这里有一条 `ARENA_CHAT_RUN_TIMEOUT` 的 240s 一刀切，导致
 # 平台给 900s/3600s 的档位对对话轮无效，长任务跑到 240s 被掐。（owner 2026-11-30）
-#: 非对话轮（行情批 / 定时批 / 规则轮）的软超时默认秒数（owner 2026-11-30）：到点不是
-#: 硬杀，而是**请求本轮收尾并产出报告**（"本轮超时，已完成 X，未完成 Y"），正常写
-#: `wake_done`。对话轮（`origin=human`）不受影响——人发起的轮次该跑多久跑多久。
-#: 配置入口 `ListenerConfig.non_chat_soft_timeout`（env `ARENA_NON_CHAT_SOFT_TIMEOUT`）。
-DEFAULT_SOFT_TIMEOUT_SECONDS = 300.0
+#: 非对话轮（行情批 / 定时批 / 规则轮）的软超时默认秒数：到点不是硬杀，而是**请求本轮
+#: 收尾并产出报告**（"本轮超时，已完成 X，未完成 Y"），正常写 `wake_done`。对话轮
+#: （`origin=human`）不受影响——人发起的轮次该跑多久跑多久。
+#: **默认关闭（owner 2026-12-22）**：300s 一刀切会把「19 个工具调用 + 两万字思考」这类
+#: 长任务腰斩，用户明确要求能跑长任务。需要护栏的机器用 `--non-chat-soft-timeout` 或
+#: env `ARENA_NON_CHAT_SOFT_TIMEOUT` 显式打开（0 = 关闭，>0 = 秒数）。
+DEFAULT_SOFT_TIMEOUT_SECONDS = 0.0
 #: 软超时请求收尾后，给 CLI 自行退出的宽限；超过仍不退出才回落既有硬杀路径
 #: （`_kill_tree`）。10s 够 claude flush 完已产出的正文。
 SOFT_WRAPUP_GRACE_SECONDS = 10.0
