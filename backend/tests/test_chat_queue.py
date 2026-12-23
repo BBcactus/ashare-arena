@@ -573,6 +573,91 @@ async def test_dispatch_takes_clock_only_after_agent_lock() -> None:
 
 
 @pytest.mark.asyncio
+async def test_dispatch_shrinks_to_claimed_subset_when_item_cancelled_before_claim() -> None:
+    """list 到 claim 之间某项被取消（取消不拿 agent 锁）：只派发真被 claim 的子集。"""
+
+    class CancelFirstOnClaimQueue(FakeQueue):
+        async def claim_items(self, ids, *, now, lease_seconds):
+            first = self.items.get(ids[0])
+            if first is not None and first.status == "queued":
+                self.items[ids[0]] = replace(
+                    first,
+                    status="cancelled",
+                    version=first.version + 1,
+                    cancelled_at=now,
+                )
+            return await super().claim_items(ids, now=now, lease_seconds=lease_seconds)
+
+    queue = CancelFirstOnClaimQueue(
+        [
+            make_item(1, "一", mode="merged"),
+            make_item(2, "二", mode="merged"),
+        ]
+    )
+    events = FakeEvents()
+    result = await DispatchChatQueue(
+        scope_factory(queue, events), now_fn=lambda: NOW
+    ).execute(AGENT)
+
+    assert result["dispatched"] is True
+    assert result["queue_item_ids"] == [2]
+    assert result["merged"] is False
+    assert result["merged_message_ids"] == []
+    assert result["merged_batch_ids"] == []
+    assert result["batch_id"] == "turn-cm-2"
+    assert [item["id"] for item in result["items"]] == [2]
+    assert [item["status"] for item in result["items"]] == ["sent"]
+    assert queue.items[1].status == "cancelled"
+    assert queue.items[1].attempts == 0
+    assert queue.items[2].status == "sent"
+    assert len(events.events) == 1
+    payload = events.events[0].payload
+    assert payload["content"] == "二"
+    assert payload["message_id"] == 2
+    assert "merged_message_ids" not in payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("priority_order", [None, 1])
+async def test_dispatch_returns_claim_conflict_when_only_item_cancelled_before_claim(
+    priority_order: int | None,
+) -> None:
+    """整组被取消（单条或优先项）：不写事件、不留下 claimed 行，返回 claim_conflict。"""
+
+    class CancelAllOnClaimQueue(FakeQueue):
+        async def claim_items(self, ids, *, now, lease_seconds):
+            for item_id in ids:
+                item = self.items.get(item_id)
+                if item is not None and item.status == "queued":
+                    self.items[item_id] = replace(
+                        item,
+                        status="cancelled",
+                        version=item.version + 1,
+                        cancelled_at=now,
+                    )
+            return await super().claim_items(ids, now=now, lease_seconds=lease_seconds)
+
+    queue = CancelAllOnClaimQueue(
+        [make_item(1, "被取消", priority_order=priority_order)]
+    )
+    events = FakeEvents()
+    result = await DispatchChatQueue(
+        scope_factory(queue, events), now_fn=lambda: NOW
+    ).execute(AGENT)
+
+    assert result == {
+        "agent_id": str(AGENT),
+        "dispatched": False,
+        "reason": "claim_conflict",
+    }
+    assert events.events == []
+    assert queue.items[1].status == "cancelled"
+    assert queue.items[1].attempts == 0
+    assert queue.items[1].version == 1
+    assert [i for i in queue.items.values() if i.status == "claimed"] == []
+
+
+@pytest.mark.asyncio
 async def test_dispatch_failure_marks_failed_and_retry_can_redispatch() -> None:
     queue = FakeQueue([make_item(1, "会失败")], busy=True)
     events = FakeEvents()
