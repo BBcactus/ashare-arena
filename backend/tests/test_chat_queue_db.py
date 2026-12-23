@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 
@@ -24,6 +25,7 @@ from sqlalchemy import text
 from app.agent.application.attachments import AttachmentStore, chat_scope
 from app.agent.application.chat import batch_id_for
 from app.agent.application.chat_queue import (
+    CancelChatQueueItem,
     DispatchChatQueue,
     EditChatQueueItem,
     EnqueueDirectMessage,
@@ -35,6 +37,7 @@ from app.agent.application.chat_queue import (
 from app.agent.domain.chat_queue import MAX_DISPATCH_ATTEMPTS as MAX_ATTEMPTS
 from app.agent.domain.chat_queue import MAX_PRIORITY_ITEMS_PER_AGENT
 from app.agent.infrastructure.chat_queue_repository import SqlChatQueueRepository
+from app.agent.infrastructure.chat_queue_scope import ChatQueueScope, sql_chat_queue_scope
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.core.config import settings
 from app.shared.events.application.publish import PublishEvent
@@ -1745,7 +1748,10 @@ async def test_edit_promote_cancel_race_with_claim_and_dispatch(
     if row_cancel["status"] == "cancelled":
         assert cancel_resp.status_code == 200, cancel_resp.text
         assert cancel_resp.json()["data"]["fact"]["cancelled"] is True
+        # 取消落在 list→claim 窗口时 dispatcher 收缩派发/空子集返回 claim_conflict，
+        # 不再抛未分类 RuntimeError；无论哪条路径都不派发、不建事件。
         assert cancel_dispatch["dispatched"] is False
+        assert cancel_dispatch["reason"] in {"noop", "blocked", "claim_conflict"}
         assert len(await _events(fx.agent_a)) == events_before
         repeat = await api_client.post(
             f"/api/v1/chat/queue/{q_cancel}/cancel", headers=headers
@@ -1775,6 +1781,218 @@ async def test_edit_promote_cancel_race_with_claim_and_dispatch(
     )
     assert second_cancel.status_code == 200, second_cancel.text
     assert second_cancel.json()["data"]["fact"]["cancelled"] is False
+
+
+# ------------------------------------------ 取消/撤回与派发竞态的确定性交错（item 180）
+
+
+class _CancelBetweenListAndClaimScope:
+    """包一层真实 `sql_chat_queue_scope`：在 `list_items` 返回后、`claim_items` 前取消。
+
+    用独立会话执行真实 `CancelChatQueueItem`（取消 SQL 不取 agent 锁，可与持锁的
+    派发事务并发提交），精确命中 `DispatchChatQueue.execute` 的 list→claim 窗口，
+    不依赖 `asyncio.gather` 的时序碰运气。
+    """
+
+    def __init__(self, agent_id: uuid.UUID, target_ids: set[int]) -> None:
+        self.agent_id = agent_id
+        self.target_ids = set(target_ids)
+        self.cancelled: list[int] = []
+        self.list_calls = 0
+
+    @asynccontextmanager
+    async def __call__(self) -> AsyncIterator[ChatQueueScope]:
+        async with sql_chat_queue_scope() as raw:
+            repo = raw.queue
+            original_list = repo.list_items
+            original_claim = repo.claim_items
+
+            async def list_items(**kwargs):
+                rows = await original_list(**kwargs)
+                self.list_calls += 1
+                for item_id in sorted(self.target_ids):
+                    async with session_scope() as cancel_session:
+                        fact = await CancelChatQueueItem(
+                            SqlChatQueueRepository(cancel_session)
+                        ).execute(item_id, agent_id=self.agent_id, scope="dm")
+                        await cancel_session.commit()
+                    if fact["cancelled"]:
+                        self.cancelled.append(item_id)
+                self.target_ids.clear()
+                return rows
+
+            async def claim_items(ids, *, now, lease_seconds):
+                return await original_claim(ids, now=now, lease_seconds=lease_seconds)
+
+            repo.list_items = list_items
+            repo.claim_items = claim_items
+            yield raw
+
+
+async def test_cancel_between_list_and_claim_returns_claim_conflict_writes_nothing(
+    chat_fixture: ChatFixture,
+) -> None:
+    """整组在 list→claim 窗口被取消：不抛 RuntimeError，返回 claim_conflict，无事件/claimed 残留。"""
+    fx = chat_fixture
+    enqueued = await _enqueue_direct(fx.agent_a, "窗口取消", f"cw1-{uuid.uuid4().hex}")
+    item_id = enqueued["queue"]["id"]
+    scope = _CancelBetweenListAndClaimScope(fx.agent_a, {item_id})
+
+    result = await DispatchChatQueue(scope).execute(fx.agent_a)
+
+    assert scope.list_calls == 1
+    assert scope.cancelled == [item_id]
+    assert result == {
+        "agent_id": str(fx.agent_a),
+        "dispatched": False,
+        "reason": "claim_conflict",
+    }
+    assert await _events(fx.agent_a) == []
+    assert await _wake_rows(fx.agent_a) == []
+    rows = await _queue_rows(fx.agent_a)
+    assert [(r["id"], r["status"], r["attempts"]) for r in rows] == [
+        (item_id, "cancelled", 0)
+    ]
+    assert rows[0]["claimed_at"] is None
+    assert rows[0]["lease_until"] is None
+    assert [r for r in rows if r["status"] == "claimed"] == []
+
+
+async def test_cancel_middle_merged_item_between_list_and_claim_dispatches_rest(
+    chat_fixture: ChatFixture,
+) -> None:
+    """合并组中间项在 list→claim 窗口被取消：只派发真实认领项，顺序/合并语义保持。"""
+    fx = chat_fixture
+    f1 = await _enqueue_direct(fx.agent_a, "第一条", f"cmw1-{uuid.uuid4().hex}", queue_mode="merged")
+    f2 = await _enqueue_direct(fx.agent_a, "第二条", f"cmw2-{uuid.uuid4().hex}", queue_mode="merged")
+    f3 = await _enqueue_direct(fx.agent_a, "第三条", f"cmw3-{uuid.uuid4().hex}", queue_mode="merged")
+    id1, id2, id3 = f1["queue"]["id"], f2["queue"]["id"], f3["queue"]["id"]
+    scope = _CancelBetweenListAndClaimScope(fx.agent_a, {id2})
+
+    result = await DispatchChatQueue(scope).execute(fx.agent_a)
+
+    assert scope.cancelled == [id2]
+    assert result["dispatched"] is True
+    assert result["queue_item_ids"] == [id1, id3]
+    assert result["merged"] is True
+    assert result["merged_message_ids"] == [f1["message"]["id"], f3["message"]["id"]]
+    assert [item["id"] for item in result["items"]] == [id1, id3]
+    assert [item["status"] for item in result["items"]] == ["sent", "sent"]
+    assert result["batch_id"] == batch_id_for(f3["message"]["client_message_id"])
+
+    events = await _events(fx.agent_a)
+    assert len(events) == 1
+    payload = events[0]["payload"]
+    assert payload["merged_message_ids"] == [f1["message"]["id"], f3["message"]["id"]]
+    assert [d["content"] for d in payload["directives"]] == ["第一条", "第三条"]
+    assert "第二条" not in payload["content"]
+    assert payload["content"].endswith("第三条")
+    assert payload["message_id"] == f3["message"]["id"]
+
+    rows = {row["id"]: row for row in await _queue_rows(fx.agent_a)}
+    assert rows[id1]["status"] == "sent"
+    assert rows[id3]["status"] == "sent"
+    assert rows[id1]["event_id"] == rows[id3]["event_id"] == events[0]["id"]
+    assert rows[id1]["dispatch_batch_id"] == rows[id3]["dispatch_batch_id"] == result["batch_id"]
+    assert rows[id2]["status"] == "cancelled"
+    assert rows[id2]["attempts"] == 0
+    assert rows[id2]["claimed_at"] is None
+    assert rows[id2]["lease_until"] is None
+    assert [r for r in rows.values() if r["status"] == "claimed"] == []
+
+
+async def test_cancel_first_merged_item_between_list_and_claim_dispatches_remaining_singly(
+    chat_fixture: ChatFixture,
+) -> None:
+    """合并组首项在 list→claim 窗口被取消：剩余项不再标 merged，事件只含剩余项。"""
+    fx = chat_fixture
+    f1 = await _enqueue_direct(fx.agent_a, "首条", f"cf1-{uuid.uuid4().hex}", queue_mode="merged")
+    f2 = await _enqueue_direct(fx.agent_a, "剩余", f"cf2-{uuid.uuid4().hex}", queue_mode="merged")
+    id1, id2 = f1["queue"]["id"], f2["queue"]["id"]
+    scope = _CancelBetweenListAndClaimScope(fx.agent_a, {id1})
+
+    result = await DispatchChatQueue(scope).execute(fx.agent_a)
+
+    assert scope.cancelled == [id1]
+    assert result["dispatched"] is True
+    assert result["queue_item_ids"] == [id2]
+    assert result["merged"] is False
+    assert result["merged_message_ids"] == []
+    assert result["batch_id"] == batch_id_for(f2["message"]["client_message_id"])
+
+    events = await _events(fx.agent_a)
+    assert len(events) == 1
+    payload = events[0]["payload"]
+    assert payload["content"] == "剩余"
+    assert payload["message_id"] == f2["message"]["id"]
+    assert "merged_message_ids" not in payload
+    rows = {row["id"]: row for row in await _queue_rows(fx.agent_a)}
+    assert (rows[id1]["status"], rows[id1]["attempts"]) == ("cancelled", 0)
+    assert rows[id2]["status"] == "sent"
+    assert rows[id2]["event_id"] == events[0]["id"]
+    assert [r for r in rows.values() if r["status"] == "claimed"] == []
+
+
+async def test_cancel_after_claim_returns_409_in_progress_and_leaves_claimed_row(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """先 claim（已提交、持租约）再取消：409 chat.queue_in_progress，取消不改 claimed 行。"""
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    enqueued = await _enqueue_direct(fx.agent_a, "已认领不可取消", f"ca1-{uuid.uuid4().hex}")
+    item_id = enqueued["queue"]["id"]
+    async with session_scope() as session:
+        claimed = await SqlChatQueueRepository(session).claim_items(
+            [item_id], now=datetime.now(UTC), lease_seconds=60
+        )
+        assert [row.status for row in claimed] == ["claimed"]
+        await session.commit()
+
+    resp = await api_client.post(f"/api/v1/chat/queue/{item_id}/cancel", headers=headers)
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["data"]["code"] == "chat.queue_in_progress"
+
+    # 本用例显式模拟「dispatcher 已 claim、正在派发」的中间态：该行保持 claimed 原样，
+    # 取消请求未写 cancelled_at、未改版本；无事件产生。夹具按 agent 清理，不残留到别的用例。
+    rows = await _queue_rows(fx.agent_a)
+    assert [(r["id"], r["status"], r["attempts"]) for r in rows] == [
+        (item_id, "claimed", 1)
+    ]
+    assert rows[0]["cancelled_at"] is None
+    assert await _events(fx.agent_a) == []
+
+
+async def test_cancel_then_list_returns_noop_without_throw_or_event(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """先取消（已提交），再走 dispatcher：list 看不到该项，返回 noop 不抛错不建事件。"""
+    fx = chat_fixture
+    headers = _owner_headers(fx, fx.agent_a)
+    enqueued = await _enqueue_direct(fx.agent_a, "先取消再派发", f"cn1-{uuid.uuid4().hex}")
+    item_id = enqueued["queue"]["id"]
+
+    cancelled = await api_client.post(
+        f"/api/v1/chat/queue/{item_id}/cancel", headers=headers
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    c_fact = cancelled.json()["data"]["fact"]
+    assert c_fact["cancelled"] is True
+    # 路由内 `_safe_advance_queue` 已推进一次：无活跃项，正常 noop（未抛 RuntimeError）
+    assert c_fact["dispatch"]["dispatched"] is False
+    assert c_fact["dispatch"]["reason"] == "noop"
+
+    result = await advance_chat_queue(fx.agent_a)
+    assert result == {
+        "agent_id": str(fx.agent_a),
+        "dispatched": False,
+        "reason": "noop",
+    }
+    assert await _events(fx.agent_a) == []
+    rows = await _queue_rows(fx.agent_a)
+    assert [(r["id"], r["status"], r["attempts"]) for r in rows] == [
+        (item_id, "cancelled", 0)
+    ]
+    assert [r for r in rows if r["status"] == "claimed"] == []
 
 
 # ------------------------------------------------- 交付闸门 / 生命周期触发（awu 缺陷回归）

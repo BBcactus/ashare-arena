@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-22
+updated: 2026-12-23
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,17 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+
+### ✅ 已落地：聊天队列取消/派发在 list→claim 窗口的未分类异常修复（item 180，2026-12-23）
+
+- **背景**：`docs/roadmap.md` §三·六 第 10 条。`DispatchChatQueue.execute`（`backend/app/agent/application/chat_queue.py`）先 `list_items` 取 `queued` 项、再 `claim_items(ids)` 条件更新（`WHERE status='queued'`）；两者之间用户取消（`POST /chat/queue/{id}/cancel`）或消息撤回的软取消（`cancel_item` / `cancel_undispatched_*`，只改 `queued/failed`、按设计不拿 agent 锁，见 `docs/chat-ui.md`）可以并发提交，导致 `len(claimed) != len(ids)`，旧代码直接 `raise RuntimeError("chat queue claim conflict")`。生产调用点都把异常 try 成 `reason="dispatch_error"` 或只记日志，所以**不是 500**，实际影响是该轮队列未派发、等下一次 3s 扫描/触发才派，属于延迟而非报错。基线复现（`origin/develop` = `9cdf46ea`，Docker 容器 + 一次性库 `arena_180_repro_94e403`）：`tests/test_chat_queue_db.py::test_edit_promote_cancel_race_with_claim_and_dispatch` 单独连跑 8 次，第 1 次命中 `RuntimeError: chat queue claim conflict`（`chat_queue.py:357`，`1 failed in 220.42s`，rc=1），其余 7 次通过（67.93s / 69.21s / 58.86s / 68.64s / 61.93s / 53.40s / 59.31s）。
+- **修复（分支 `fix/arena-180-claim-race-20261223`，基于 `origin/develop` `9cdf46ea`）**：`len(claimed) != len(ids)` 不再抛未分类异常，而是把 `group`/`ids` **收缩到真正被 claim 的子集**后照常派发：保持 `plan_dispatch_group` 原始顺序与合并语义；`build_directive_event` 用收缩后的 `group` 构建（合并组只剩 1 条时 `merged=False`、不写 `merged_message_ids`）；`dispatch_batch_id` 按收缩后的组取 `group[-1].batch_id`（多条）或 `group[0].batch_id`（单条）；`mark_sent(ids, …)` 与 `claimed_ids = ids` 都用收缩后的 ids，后续 `DomainError` 分支的 `mark_failed` 只针对真正 claim 的行。**子集为空**（整组在窗口内被取消）时直接返回 `{"agent_id": str(agent_id), "dispatched": False, "reason": "claim_conflict"}`——不写事件、不写队列项，正常退出 scope commit 的是空事务。**硬性不变量（正常退出 scope 会 commit，绝不能让任何 `claimed` 行在没有对应 `sent`/`failed`/事件的情况下被提交）**：拿不到 agent 锁的取消方改不动 `claimed` 行，所以「部分 claimed 就放弃整轮」要么把已 claim 行提交在 `claimed`、要么只能吞掉已 claim 子集；收缩派发让每个被 claim 的行在同一事务内立刻走到 `sent`/`failed`/事件，空子集则零写入，不变量成立。`mark_sent` 的 `len(sent) != len(ids)` 保留 `RuntimeError`：事务内持有 agent 咨询锁时，`claimed` 行只能由本派发者（同事务）、同锁派发者（被锁挡住）或 `expire_claims`（同样拿锁）改动，该分支实际不可达；万一触发则 scope 回滚（`claimed` 退回 `queued`），不静默吞。无 API 契约变化、无迁移、无前端改动。
+- **确定性回归用例**：`backend/tests/test_chat_queue.py` 新增 `test_dispatch_shrinks_to_claimed_subset_when_item_cancelled_before_claim`（合并组首项在 claim 前被取消 → 只派发剩余项且 `merged=False`）与 `test_dispatch_returns_claim_conflict_when_only_item_cancelled_before_claim`（参数化普通项/优先项，整组被取消 → 空字典 `claim_conflict`、无事件、无 claimed 残留）；`backend/tests/test_chat_queue_db.py` 新增 5 条真库用例：`_CancelBetweenListAndClaimScope` 包住真实 `sql_chat_queue_scope`，在 `list_items` 返回后用独立会话提交真实 `CancelChatQueueItem`，精确命中 list→claim 窗口（不靠 `asyncio.gather` 撞时序）——整组取消返回 `claim_conflict` 且无事件/无 claimed、`attempts=0`；合并组中间项取消只派发首尾两项（`queue_item_ids`/事件 `directives`/`merged_message_ids`/`batch_id`/`event_id` 全对，被取消项保持 `cancelled` 且 `attempts=0`、`claimed_at`/`lease_until` 为 None）；合并组首项取消只派发剩余项且不再标 `merged`；claim 后取消 → 409 `chat.queue_in_progress` 且不改 `claimed` 行（显式断言该中间态）；先取消再走 dispatcher → `noop` 不抛错、无事件。原 `test_edit_promote_cancel_race_with_claim_and_dispatch` 第 4 段取消先到分支改为断言 `dispatched is False`、`reason in {"noop", "blocked", "claim_conflict"}`、无新事件，不再允许以 RuntimeError 结束。
+- **红→绿→故障注入证据（Docker 容器 + 一次性库 `arena_180_repro_94e403`，真实退出码）**：新用例先对旧代码（故障注入：把 `chat_queue.py` 回退为 `9cdf46ea` 的 `if len(claimed) != len(ids): raise RuntimeError("chat queue claim conflict")`）跑红——`tests/test_chat_queue.py -k "shrinks or claim_conflict"` → `3 failed, 15 deselected in 5.54s`（rc=1，全为 `RuntimeError: chat queue claim conflict`）；`tests/test_chat_queue_db.py -k "cancel_between_list_and_claim or cancel_middle_merged or cancel_first_merged"` → `3 failed, 25 deselected in 76.97s`（rc=1，3 次同异常同位置 `chat_queue.py:357`）。还原修复版后 `cmp` 字节一致、`git diff` 只有预期修复。修复后绿：`tests/test_chat_queue.py` 整文件 `18 passed in 7.10s`（rc=0）；新增/相关 DB 子集 `6 passed, 22 deselected in 190.00s`（rc=0），还原后再跑 `6 passed, 22 deselected in 111.36s`（rc=0）；`tests/test_chat_queue_db.py` 整文件**连跑 5 次均全绿**（同一一次性库复用，每个用例自建唯一 agent 数据并清理）：`28 passed in 240.33s` / `28 passed in 162.37s` / `28 passed in 207.75s` / `28 passed in 178.36s` / `28 passed in 147.41s`，5 次 rc 全为 0。
+- **相关套件（同容器同库，真实退出码）**：`tests/test_chat_queue.py` → `18 passed in 3.76s`（0）；`tests/test_chat_recall.py tests/test_rooms.py` → `29 passed in 6.68s`（0）；`tests/test_layering_application_imports.py` → `6 passed in 19.68s`（0）。
+- **门禁（真实退出码）**：容器 `ruff check app tests` → `All checks passed!`（0）；容器 `alembic check` → `No new upgrade operations detected.`（0）；宿主 `.claude/skills/arena-backend/scripts/check-layering.py` → `0 个新增违规, 4 个存量`（0）；宿主 `python3 scripts/check_docs.py` → `0 error(s), 0 warning(s)`（0）；宿主 `python3 backend/scripts/check_changelog_monotonic.py origin/develop HEAD` → `[OK]`（0，提交后核对）；宿主 `git diff --check` → 0。
+- **未覆盖/风险**：`mark_sent` 的 `len(sent) != len(ids)` 分支保留 `RuntimeError`，在持有 agent 咨询锁的事务内不可达，未做故障注入（无法在不破坏锁不变量的前提下构造）；取消竞态用真库确定性交错验证，没有再多轮跑 `asyncio.gather` 碰时序；真 PostgreSQL 单节点容器内验证，未在 CI 上跑本片全量。`docs/api-reference.md` / `docs/chat-ui.md` / `docs/agent-listener.md` 无 API 契约变化，无需同步。
 
 
 ### ✅ 已落地：PR #447 第十轮收尾修复（item 170 评审追加，2026-12-22）

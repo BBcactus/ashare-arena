@@ -354,7 +354,23 @@ class DispatchChatQueue:
                     ids, now=now, lease_seconds=CLAIM_LEASE_SECONDS
                 )
                 if len(claimed) != len(ids):
-                    raise RuntimeError("chat queue claim conflict")
+                    # list 与 claim 之间可能有队列项被取消（取消 SQL 只改 queued/failed，
+                    # 不拿 agent 锁，见 docs/chat-ui.md）。正常退出 scope 会 commit，
+                    # 不能把已 claim 的行留在 claimed 而无 sent/事件，也不能原样抛未分类异常。
+                    # 方案：收缩到「真的领到」的子集并立即派发；子集为空则不写任何东西。
+                    claimed_ids_in_group = {row.id for row in claimed}
+                    group = [
+                        item
+                        for item in group
+                        if item.id is not None and item.id in claimed_ids_in_group
+                    ]
+                    if not group:
+                        return {
+                            "agent_id": str(agent_id),
+                            "dispatched": False,
+                            "reason": "claim_conflict",
+                        }
+                    ids = [item.id for item in group if item.id is not None]
                 claimed_ids = ids
                 event = build_directive_event(group, agent_id=agent_id)
                 receipt = await scope.events.execute(event, now=now, commit=False)
@@ -369,6 +385,9 @@ class DispatchChatQueue:
                     now=now,
                 )
                 if len(sent) != len(ids):
+                    # 事务内持有 agent 锁时，claimed 项只能由本派发者、同锁派发者或
+                    # expire_claims 改动；后两者都拿锁，故这条实际不可达。保留异常让
+                    # scope 回滚（claimed 自动退回 queued），不静默吞。
                     raise RuntimeError("chat queue mark_sent conflict")
                 return {
                     "agent_id": str(agent_id),
