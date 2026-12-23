@@ -1805,7 +1805,6 @@ class _CancelBetweenListAndClaimScope:
         async with sql_chat_queue_scope() as raw:
             repo = raw.queue
             original_list = repo.list_items
-            original_claim = repo.claim_items
 
             async def list_items(**kwargs):
                 rows = await original_list(**kwargs)
@@ -1821,11 +1820,7 @@ class _CancelBetweenListAndClaimScope:
                 self.target_ids.clear()
                 return rows
 
-            async def claim_items(ids, *, now, lease_seconds):
-                return await original_claim(ids, now=now, lease_seconds=lease_seconds)
-
             repo.list_items = list_items
-            repo.claim_items = claim_items
             yield raw
 
 

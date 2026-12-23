@@ -354,10 +354,12 @@ class DispatchChatQueue:
                     ids, now=now, lease_seconds=CLAIM_LEASE_SECONDS
                 )
                 if len(claimed) != len(ids):
-                    # list 与 claim 之间可能有队列项被取消（取消 SQL 只改 queued/failed，
-                    # 不拿 agent 锁，见 docs/chat-ui.md）。正常退出 scope 会 commit，
+                    # list 与 claim 之间可能有队列项被取消（取消 SQL 只改 queued/failed、
+                    # 不取 agent 锁：撤回路径见 docs/chat-ui.md:288，直接取消的
+                    # CancelChatQueueItem.execute 同样不取锁）。正常退出 scope 会 commit，
                     # 不能把已 claim 的行留在 claimed 而无 sent/事件，也不能原样抛未分类异常。
-                    # 方案：收缩到「真的领到」的子集并立即派发；子集为空则不写任何东西。
+                    # 方案：收缩到「真的领到」的子集并立即派发；子集为空时本分支不写事件、
+                    # 不写队列项（同一 scope 前段 expire_claims 对过期租约的回收照常随提交生效）。
                     claimed_ids_in_group = {row.id for row in claimed}
                     group = [
                         item
