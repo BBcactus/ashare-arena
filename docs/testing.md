@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-12-16
+updated: 2026-12-24
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -89,6 +89,29 @@ backend/tests/
   2026-12-07 全量 5684 passed / 8 skipped 里就有两条是这样被静默摘掉的。
 - 需要独立循环的用例（真的测并发/取消）自己标 `pytest.mark.asyncio(loop_scope="function")`，
   且不要碰全局 engine。
+
+### 单连接共享会话的夹具：并发要排队、取消要 shield（item 192）
+
+一批真库用例为了「整轮写完一起回滚」，用 `AsyncSession(bind=conn,
+join_transaction_mode="create_savepoint")` 把路由模块的 `session_scope` 换成**同一条连接上的
+同一个 session**（`test_listener_dsh_acp_integration.py`、`test_subscription_delivery_history.py`、
+`test_listener_model_catalog_preflight.py`、`test_wake_batch_merge_db.py`、`test_quiet_backlog_db.py`
+等）。生产链路不受这个约束——那边一个请求一个 session；夹具里的共享是**测试自己造的**。
+只要被测代码在同一段时间里发多个请求，这个共享就成了坑：
+
+| 症状 | 成因 | 夹具要做的 |
+|---|---|---|
+| `InvalidRequestError: This session is provisioning a new connection; concurrent operations are not permitted` | 两个请求同时在飞（Listener 一轮里 ACP reader 任务 POST `/turns/{batch}/events`、`watch_cancel` 任务 GET `/turns/{batch}/cancel`，轮次一超过 `CANCEL_POLL_SECONDS`=1s 就会撞上） | 跨 task 排队，同 task 可重入（嵌套 `session_scope` 用裸锁会自锁） |
+| `PendingRollbackError: Can't reconnect until invalid transaction is rolled back`，且失败点位每次不同 | 在飞的请求被拦腰取消（Listener 收尾 `watcher.cancel()` / `reader.cancel()`），SQLAlchemy 把共享连接标成失效，之后每个使用者都只剩这一个错 | 把请求放进独立 task 并 `asyncio.shield`，调用方被取消时请求照跑完；收尾前等在飞的请求落地 |
+| 一个请求在事务里报错后，后面全部连坐 | 夹具的 `scope()` 不做回滚（生产 `session_scope` 失败必回滚） | 把残局延后到**下一次取用时的健康 task** 里 `rollback()`；在被取消的栈里回滚会被 cancel scope 再打断，实测不可靠 |
+
+- 参考实现：`backend/tests/test_listener_dsh_acp_integration.py` 的 `_SessionGate` /
+  `_ShieldedClient`，以及同文件三条用例（并发 gather、流式轮次 + 调密取消轮询、事务被打断后
+  仍能续用）。三条都是**确定性**的：注入的是时序（并发/取消），不是产品逻辑。
+- 别用「加大 sleep / 多跑几遍碰运气」把它做绿：夹具要的是排队，不是错峰；断言里带上
+  `peak_inflight >= 2` 这类证据，免得用例悄悄变成空跑。
+- 纯顺序执行的夹具（只有一条线在跑）今天不会红，但一旦被测代码引入并发（订阅派发、后台
+  补发、SSE）就同样中招——新写这类夹具时直接复用上面两条纪律。
 
 ### 真库数据依赖：`@pytest.mark.env_data`
 

@@ -5,13 +5,20 @@
 `wake_done` 落 `run_record` → `admin_agent_runs` 服务端映射。假 DSH 是受控 fixture，
 **不是真实 DSH**；它只复刻官方 DSH 公开 ACP 形状（initialize 空 authMethods、session/new
 带模型/推理强度选项、prompt 只回 stopReason，usage_update 仅 used/size）。
+
+夹具的会话纪律（Orca item 192）：为了「整轮写完一起回滚」，`_dsh_listener_env` 把四个
+路由模块的 `session_scope` 换成同一条连接上的**同一个** session，所以进入它的并发请求要
+排队、被取消的请求不能拦腰打断它（见 `_SessionGate` 与 `_ShieldedClient`）。生产链路不受
+影响——那边每个请求一个独立 session，坏了只作废自己。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -20,6 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
 import yaml
 from sqlalchemy import text
@@ -172,6 +180,26 @@ for raw in sys.stdin:
                 "code": -32000, "message": "Insufficient Balance: quota exceeded",
             }})
             continue
+        if mode == "stream":
+            # 真 CLI 是边想边吐：正文分多段推，每段各自触发一次流式 POST，段间留白让
+            # watch_cancel 的轮询 GET 有机会插进来——item 192 现场要的就是这个交错形状。
+            gap = float(os.environ.get("ARENA_FAKE_DSH_STREAM_GAP", "0.03"))
+            count = int(os.environ.get("ARENA_FAKE_DSH_STREAM_CHUNKS", "20"))
+            for i in range(count):
+                # 每段都超过 TurnWriter 的 FLUSH_CHARS(400)：一段一次 POST，不被攒批吃掉。
+                body = f"[c{i:02d}]" + "x" * 420
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": body}},
+                }})
+                time.sleep(gap)
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "usage_update", "used": 4321, "size": 131072},
+            }})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
         if mode == "usage":
             send({"jsonrpc": "2.0", "method": "session/update", "params": {
                 "sessionId": sid,
@@ -215,6 +243,143 @@ def _fact(payload: dict[str, Any]) -> dict[str, Any]:
     return payload.get("data", payload)
 
 
+class _SessionGate:
+    """共享 session 的取用纪律：跨 task 排队，异常退出后自愈。
+
+    为什么需要（Orca item 192）：夹具为了「整轮写完一起回滚」把四个路由模块的
+    `session_scope` 换成同一条连接上的同一个 session。生产里一个请求一个 session，
+    坏了由它自己的 `session_scope` 兜住；夹具共用一个 session，两种破坏会顺着传给后面
+    每个请求：
+
+    1. **并发重叠**：Listener 一轮里同时跑着 ACP reader 任务（按 session/update POST
+       `/turns/{batch}/events`）与取消轮询任务（`watch_cancel` 每 `CANCEL_POLL_SECONDS`
+       = 1s GET 一次 `/turns/{batch}/cancel`）。一轮只要超过 1 秒（慢容器/高负载下常见），
+       两个请求就同时摸同一个 session——`AsyncSession` 与它底下的 `AsyncConnection` 都不是
+       并发安全的，直接抛 `InvalidRequestError: This session is provisioning a new
+       connection; concurrent operations are not permitted`。
+    2. **请求被半路取消**：本轮结束时 daemon 会 cancel 掉 watcher，那一刻它正在飞的请求
+       以 `CancelledError` 退出，共享 session 留在「事务需要回滚」的状态；下一个使用者
+       不管读写都只拿到 `PendingRollbackError: Can't reconnect until invalid transaction
+       is rolled back`。这就是同文件重跑「每次失败点位不同」的由来——谁排在被取消的请求
+       后面谁倒霉。
+
+    对应两条纪律：跨 task 排队（1），以及把「上一个使用者异常退出」的残局在交给下一个
+    使用者之前回滚掉（2）。回滚必须延后到下一次取用时的**健康任务**里做：在被取消的任务
+    栈里 `await session.rollback()` 会被 anyio 的 cancel scope 再打断一次（探针实测不
+    可靠）。串行化只发生在夹具里，排的是「谁先摸这条连接」，被断言的业务行为一字未改。
+
+    同 task 重入要放行：嵌套调用 `session_scope` 时外层已经是这个 session 的唯一占用者，
+    裸 `asyncio.Lock` 会把它自己锁死。
+    """
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task | None = None
+        self._depth = 0
+        self._inflight = 0
+        self._poisoned = False
+        #: 同时停在取用入口里的最大请求数。>1 才说明探针真的并发过。
+        self.peak_inflight = 0
+        #: 因跨 task 竞争而排队的次数。
+        self.contended = 0
+        #: 异常退出后回滚自愈的次数。
+        self.recovered = 0
+
+    @asynccontextmanager
+    async def use(self, session: AsyncSession) -> AsyncIterator[AsyncSession]:
+        async with self._acquire():
+            if self._poisoned:
+                await session.rollback()
+                self._poisoned = False
+                self.recovered += 1
+            try:
+                yield session
+            except BaseException:
+                self._poisoned = True
+                raise
+
+    @asynccontextmanager
+    async def _acquire(self) -> AsyncIterator[None]:
+        current = asyncio.current_task()
+        self._inflight += 1
+        self.peak_inflight = max(self.peak_inflight, self._inflight)
+        try:
+            if current is not None and current is self._owner:
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    self._depth -= 1
+                return
+            if self._owner is not None:
+                self.contended += 1
+            async with self._lock:
+                self._owner = current
+                self._depth = 1
+                try:
+                    yield
+                finally:
+                    self._owner = None
+                    self._depth = 0
+        finally:
+            self._inflight -= 1
+
+
+class _ShieldedClient:
+    """把每次请求放进独立 task：调用方被取消不会打断在飞的 DB 操作。
+
+    Listener 一轮收尾时会 cancel 掉自己的任务——`acp/transport.py` 的 `watcher.cancel()`
+    （取消轮询）与 `acp/native_runtime.py` 的 `reader.cancel()`（事件流读取），那一刻它们
+    往往正有请求在飞。生产里这没有任何问题：一个请求一个 session，取消只是丢掉这一轮的写。
+    夹具共用同一条连接，被拦腰打断的 SQL 会让 SQLAlchemy 把连接标成失效，之后每个请求只剩
+    `PendingRollbackError`——item 192 里「每次失败点位不同」就是它。
+
+    shield 让请求在自己的 task 里跑到结束（该提交的 savepoint 照常提交、夹具的锁照常归还），
+    调用方仍然立刻收到取消。`_dsh_listener_env` 收尾前会等在飞的请求落地。
+
+    代价要写明白：被取消那次请求的写在夹具里不会被丢掉（生产里它的 session 直接作废）。本文件
+    断的是「会话不该被打断、正文一条不少」，不依赖「取消即丢弃」的语义，所以这个差异不影响判定。
+    """
+
+    def __init__(self, inner: httpx.AsyncClient) -> None:
+        self._inner = inner
+        self.pending: set[asyncio.Task] = set()
+
+    @property
+    def is_closed(self) -> bool:
+        return self._inner.is_closed
+
+    async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        task = asyncio.ensure_future(self._inner.request(method, url, **kwargs))
+        self.pending.add(task)
+        task.add_done_callback(self._retire)
+        return await asyncio.shield(task)
+
+    def _retire(self, task: asyncio.Task) -> None:
+        self.pending.discard(task)
+        # 调用方可能已被取消、没人再接这个结果：取走异常，免得 asyncio 报
+        # "Task exception was never retrieved"（还在等的调用方照常收到同一个异常）。
+        if not task.cancelled():
+            task.exception()
+
+    def get(self, url: str, **kwargs: Any) -> Any:
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any) -> Any:
+        return self.request("POST", url, **kwargs)
+
+    def put(self, url: str, **kwargs: Any) -> Any:
+        return self.request("PUT", url, **kwargs)
+
+    def delete(self, url: str, **kwargs: Any) -> Any:
+        return self.request("DELETE", url, **kwargs)
+
+    async def aclose(self) -> None:
+        # 内层是会话级的 api_client（多个用例共用），这里只等在飞的请求落地，不关它。
+        if self.pending:
+            await asyncio.gather(*self.pending, return_exceptions=True)
+
+
 @asynccontextmanager
 async def _dsh_listener_env(
     api_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, acp_command: str,
@@ -234,10 +399,14 @@ async def _dsh_listener_env(
         session = AsyncSession(
             bind=conn, join_transaction_mode="create_savepoint", expire_on_commit=False
         )
+        gate = _SessionGate()
+        shielded = _ShieldedClient(api_client)
 
         @asynccontextmanager
-        async def scope():
-            yield session
+        async def scope() -> AsyncIterator[AsyncSession]:
+            """夹具唯一的会话入口：路由请求与夹具自己的查询都走这里（串行 + 自愈）。"""
+            async with gate.use(session) as shared:
+                yield shared
 
         for module in (
             subscription_routes,
@@ -249,13 +418,14 @@ async def _dsh_listener_env(
         monkeypatch.setitem(app.dependency_overrides, require_user, lambda: owner)
         monkeypatch.setenv("ARENA_MEMORY_SYNC", "0")
         try:
-            principal = await session.scalar(text(
-                "INSERT INTO principal (kind, display_name) VALUES ('agent', :tag) RETURNING id"
-            ), {"tag": tag})
-            agent = await session.scalar(text(
-                "INSERT INTO agent (principal_id, name, role, memory_namespace, owner_user_id, status) "
-                "VALUES (:pid, :tag, '', :tag, :owner, 'active') RETURNING id"
-            ), {"pid": principal, "tag": tag, "owner": owner.user.id})
+            async with scope() as setup:
+                principal = await setup.scalar(text(
+                    "INSERT INTO principal (kind, display_name) VALUES ('agent', :tag) RETURNING id"
+                ), {"tag": tag})
+                agent = await setup.scalar(text(
+                    "INSERT INTO agent (principal_id, name, role, memory_namespace, owner_user_id, status) "
+                    "VALUES (:pid, :tag, '', :tag, :owner, 'active') RETURNING id"
+                ), {"pid": principal, "tag": tag, "owner": owner.user.id})
             bound_agent = Agent(
                 id=agent, principal_id=principal, name=tag, role="",
                 mandate=Mandate(
@@ -293,18 +463,20 @@ async def _dsh_listener_env(
                 json={"subscribed": True, "cooldown_seconds": None},
             )
             assert saved.status_code == 200, saved.text
-            await session.execute(text(
-                "INSERT INTO bridge_channel(agent_id, kind, capabilities) "
-                """VALUES (:agent, 'listener', '["turn_stream","token_usage","acp_context_usage"]'::jsonb)"""
-            ), {"agent": agent})
+            async with scope() as setup:
+                await setup.execute(text(
+                    "INSERT INTO bridge_channel(agent_id, kind, capabilities) "
+                    """VALUES (:agent, 'listener', '["turn_stream","token_usage","acp_context_usage"]'::jsonb)"""
+                ), {"agent": agent})
 
             now = datetime.now(UTC) - timedelta(minutes=2)
             publisher = PublishEvent(SqlEventStore(session), wake_cooldowns={})
-            published = await publisher.execute(NewEvent(
-                type="market.limit_up", subject_type="stock", subject_id=f"{tag}-1",
-                dedupe_key=f"{tag}-1", as_of=now,
-                payload={"target_agent_id": str(agent), "code": "600000"},
-            ), now=now)
+            async with scope():
+                published = await publisher.execute(NewEvent(
+                    type="market.limit_up", subject_type="stock", subject_id=f"{tag}-1",
+                    dedupe_key=f"{tag}-1", as_of=now,
+                    payload={"target_agent_id": str(agent), "code": "600000"},
+                ), now=now)
             assert published.woken_agents == [agent]
             claim_headers = {"x-arena-prompt-snapshot": "1"} if snapshot else None
             response = await api_client.post(
@@ -326,7 +498,9 @@ async def _dsh_listener_env(
                 api_key="", skill_sync=False, auto_update=False, use_sse=False,
                 run_timeout=20,
             ))
-            listener.client._http = api_client
+            # 监听侧的 HTTP 走 shield：它一轮收尾时会 cancel 掉轮询/reader 任务，
+            # 被拦腰取消的请求会让夹具这条共享连接失效（见 `_ShieldedClient`）。
+            listener.client._http = shielded
 
             async def fake_context(_item):
                 ctx = WakeContext(
@@ -354,29 +528,39 @@ async def _dsh_listener_env(
                 return items_out[-1]
 
             async def run_row(run_id: int):
-                return (await session.execute(text(
-                    "SELECT state, outcome, failure_reason, token_used, token_billed, "
-                    "token_measured, usage_source, token_input, token_output, "
-                    "token_cache_read, token_cache_write, context_used, context_size, "
-                    "context_source, context_updated_at FROM run_record WHERE id=:id"
-                ), {"id": run_id})).one()
+                async with scope() as reader:
+                    return (await reader.execute(text(
+                        "SELECT state, outcome, failure_reason, token_used, token_billed, "
+                        "token_measured, usage_source, token_input, token_output, "
+                        "token_cache_read, token_cache_write, context_used, context_size, "
+                        "context_source, context_updated_at FROM run_record WHERE id=:id"
+                    ), {"id": run_id})).one()
 
             async def wake_row():
-                return (await session.execute(text(
-                    "SELECT status, attempts, item_receipts FROM wake_queue "
-                    "WHERE agent_id=:agent ORDER BY id DESC LIMIT 1"
-                ), {"agent": agent})).one()
+                async with scope() as reader:
+                    return (await reader.execute(text(
+                        "SELECT status, attempts, item_receipts FROM wake_queue "
+                        "WHERE agent_id=:agent ORDER BY id DESC LIMIT 1"
+                    ), {"agent": agent})).one()
+
+            async def scalar(
+                statement: Any, params: dict[str, Any] | None = None
+            ) -> Any:
+                """用例里读一条标量：和路由共用同一个排队入口，不碰裸 session。"""
+                async with scope() as reader:
+                    return await reader.scalar(statement, params)
 
             async def publish_and_claim(suffix: str) -> dict[str, Any]:
                 """同事务再发一条行情事件并认领，用于跨轮次验证会话映射保留。"""
                 now2 = datetime.now(UTC) - timedelta(minutes=1)
                 pub = PublishEvent(SqlEventStore(session), wake_cooldowns={})
-                await pub.execute(NewEvent(
-                    type="market.limit_up", subject_type="stock",
-                    subject_id=f"{tag}-{suffix}", dedupe_key=f"{tag}-{suffix}",
-                    as_of=now2,
-                    payload={"target_agent_id": str(agent), "code": "600000"},
-                ), now=now2)
+                async with scope():
+                    await pub.execute(NewEvent(
+                        type="market.limit_up", subject_type="stock",
+                        subject_id=f"{tag}-{suffix}", dedupe_key=f"{tag}-{suffix}",
+                        as_of=now2,
+                        payload={"target_agent_id": str(agent), "code": "600000"},
+                    ), now=now2)
                 res = await api_client.post(
                     "/api/v1/wakes/claim", params={"agent_id": str(agent), "limit": 1},
                     headers=claim_headers,
@@ -390,11 +574,14 @@ async def _dsh_listener_env(
 
             yield SimpleNamespace(
                 listener=listener, item=item, admin_run=admin_run,
-                run_row=run_row, wake_row=wake_row, session=session,
+                run_row=run_row, wake_row=wake_row, scalar=scalar, scope=scope,
                 publish_and_claim=publish_and_claim, agent=agent,
-                identity=identity, owner_identity=owner_identity,
+                identity=identity, owner_identity=owner_identity, gate=gate,
             )
         finally:
+            # 收尾顺序要紧：先等在飞的 shield 请求落地，再关会话/回滚，
+            # 否则关 session 会和还在摸它的请求打架。
+            await shielded.aclose()
             await session.close()
             await transaction.rollback()
 
@@ -704,7 +891,7 @@ async def test_listener_dsh_model_selection_applies_to_next_prompt_and_persists(
 
         # 选择独立入表，不改会话映射；重新 GET（刷新）仍返回同一选择与广告目录。
         assert await env.listener.client.cli_session("acp:dsh") == stored_session
-        stored_value = await env.session.scalar(
+        stored_value = await env.scalar(
             text("SELECT selected_value FROM agent_model_selection WHERE agent_id=:a"),
             {"a": env.agent},
         )
@@ -905,7 +1092,7 @@ async def test_listener_dsh_stale_override_fails_closed_then_clear_restores_foll
         stale_calls = _calls(calls_path)
         assert stale_calls.count("session/prompt") == 1
         assert stale_calls.count("session/set_config_option") == 0
-        assert await env.session.scalar(
+        assert await env.scalar(
             text("SELECT selected_value FROM agent_model_selection WHERE agent_id=:a"),
             {"a": env.agent},
         ) == custom
@@ -1344,3 +1531,130 @@ async def test_listener_dsh_clear_override_after_listener_restart_resets_from_pe
         view = _fact((await api_client.get("/api/v1/agent/model-selection")).json())["fact"]
         assert view["selected_value"] is None
         assert view["observed_current"]["value"] == default
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_dsh_listener_env_serializes_concurrent_session_scope(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """并发进入夹具 session_scope 的请求必须排队，而不是同时踩同一个 session。
+
+    这是 item 192 的现场形态，用 gather 把它从「慢机器上偶尔」变成「每次必然」：
+    两个取消轮询 GET 与一个流式 POST 同时打进来。旧写法（`scope()` 直接 yield 同一个
+    session）在第二条并发请求上就会抛
+    `InvalidRequestError: This session is provisioning a new connection; concurrent
+    operations are not permitted`，随后同事务里的后续操作再抛 `PendingRollbackError`。
+    """
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    wrapper = _wrapper(tmp_path)
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper)
+    ) as env:
+        batch = f"turn-run-{env.item['run_id']}"
+        results = await asyncio.gather(
+            api_client.get(f"/api/v1/turns/{batch}/cancel"),
+            api_client.post(
+                f"/api/v1/turns/{batch}/events",
+                json={"events": [{
+                    "kind": "text",
+                    "payload": {"text": "并发探针"},
+                    "source_event_id": f"{env.item['run_id']}:text:probe",
+                }]},
+            ),
+            api_client.get(f"/api/v1/turns/{batch}/cancel"),
+            return_exceptions=True,
+        )
+        # 先断言「没被打断」，再断言探针本身成立：回退夹具时报出来的应当是并发错误本身。
+        broken = [
+            r for r in results
+            if isinstance(r, BaseException)
+            or getattr(r, "status_code", 0) >= 500
+        ]
+        assert not broken, f"并发请求把共享会话打断了：{[repr(r)[:200] for r in broken]}"
+        # 三个请求确实同时在飞（否则这条用例什么都没测）。
+        assert env.gate.peak_inflight >= 2, env.gate.peak_inflight
+        # 写请求真的落了库（排队不是把请求吞掉）。
+        assert await env.scalar(
+            text("SELECT count(*) FROM agent_conversation_events WHERE batch_id=:b"),
+            {"b": batch},
+        ) == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_dsh_acp_streaming_turn_survives_cancel_polling(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """一轮真实流式正文 + 取消轮询并发：正文一条不少，run_record 照常落库。
+
+    现场是「轮次超过 1 秒就会撞上」：`watch_cancel` 每 `CANCEL_POLL_SECONDS`（1s）
+    GET 一次取消状态，reader 任务按 session/update 逐段 POST 正文。这里把轮次拉长
+    （fake 分段吐正文）并把轮询调密，等价于慢容器里的一轮长回答——注入的是时序，
+    不是产品逻辑。断言看「落库的正文拼起来等于 fake 发的全部正文」：`TurnWriter`
+    发送失败只记日志并落本地 outbox，所以服务端少一行就是会话被打断的直接证据。
+    """
+    from app.agent.listener.acp import native_runtime, transport
+
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "stream")
+    chunks = 20
+    monkeypatch.setenv("ARENA_FAKE_DSH_STREAM_CHUNKS", str(chunks))
+    monkeypatch.setenv("ARENA_FAKE_DSH_STREAM_GAP", "0.03")
+    monkeypatch.setattr(native_runtime, "CANCEL_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(transport, "CANCEL_POLL_SECONDS", 0.01)
+    wrapper = _wrapper(tmp_path)
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper)
+    ) as env:
+        outcome = await env.listener._run_session(env.item)
+        assert outcome is not None and outcome.outcome == "acted"
+
+        batch = f"turn-run-{env.item['run_id']}"
+        streamed = await env.scalar(
+            text(
+                "SELECT string_agg(payload->>'text', '' ORDER BY sequence) "
+                "FROM agent_conversation_events WHERE batch_id=:b AND kind='text'"
+            ),
+            {"b": batch},
+        )
+        expected = "".join(f"[c{i:02d}]" + "x" * 420 for i in range(chunks))
+        assert streamed == expected, (
+            f"流式正文缺段：期望 {len(expected)} 字，实际 "
+            f"{0 if streamed is None else len(streamed)} 字"
+        )
+
+        run = await env.run_row(env.item["run_id"])
+        assert run.state == "ok" and run.outcome == "acted"
+        assert run.context_used == 4321 and run.context_size == 131072
+        # 这一轮确实撞上了并发（不是「什么都没并发所以没坏」）：实测 16~18 次，这里只要求出现过。
+        assert env.gate.peak_inflight >= 2 and env.gate.contended >= 1, (
+            f"探针没有造成并发：peak={env.gate.peak_inflight} "
+            f"contended={env.gate.contended}"
+        )
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_dsh_listener_env_recovers_session_after_aborted_request(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """一个使用者把事务打断后，下一个使用者不该被连着带走（夹具的自愈）。
+
+    生产里每个请求自带 session_scope，失败就回滚自己；夹具共用一个 session，旧写法
+    不做回滚，于是「某个请求在事务里报错」会让后面每个请求只剩 PendingRollbackError。
+    这里用一条注定失败的 SQL 造出该状态（等价于路由内的报错），再要求后续请求照常。
+    """
+    from sqlalchemy.exc import DBAPIError
+
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    wrapper = _wrapper(tmp_path)
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper)
+    ) as env:
+        batch = f"turn-run-{env.item['run_id']}"
+        with pytest.raises(DBAPIError):
+            async with env.scope() as session:
+                await session.execute(text("SELECT * FROM no_such_table_item_192"))
+        assert env.gate.recovered == 0  # 自愈发生在这次取用之前，尚未计数
+
+        assert await env.scalar(text("SELECT 1")) == 1
+        assert env.gate.recovered == 1
+        follow = await api_client.get(f"/api/v1/turns/{batch}/cancel")
+        assert follow.status_code == 200, follow.text
