@@ -137,10 +137,16 @@ class PlaceOrderBody(BaseModel):
         None, description="买入后服务端原生止损/止盈（OCO）；卖单不可绑定"
     )
     trial_budget_id: int | None = Field(
-        None, description="策略试验预算 id（item 635）：仅挂用已有预算的额外约束，不替代任何风控"
+        None,
+        ge=1,
+        description="策略试验预算 id（item 635）：仅挂用已有预算的额外约束，不替代任何风控",
     )
-    playbook_key: str | None = Field(None, description="打法归属 key（试验预算/评价口径）")
-    playbook_version: int | None = Field(None, description="打法版本（试验预算/评价口径）")
+    playbook_key: str | None = Field(
+        None, max_length=64, min_length=1, description="打法归属 key（试验预算/评价口径）"
+    )
+    playbook_version: int | None = Field(
+        None, ge=1, description="打法版本（试验预算/评价口径）"
+    )
 
     @field_validator("idempotency_key", mode="after")
     @classmethod

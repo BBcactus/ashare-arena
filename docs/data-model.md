@@ -2947,7 +2947,7 @@ INDEX ix_trade_journal_review_agent_id (agent_id)
 ```
 `trade_journal_review` 二次复盘覆盖同一 `journal_id` 行（`counterfactual` 同步更新）。实际事实（成交价/数量/费用/已实现/浮动盈亏）不入表，由 `oms_order`/`oms_trade`/`oms_position`/`kline_daily` 只读推导（`docs/trade-journal.md` §3）。事后反事实百分比字段统一**百分点**（5.0=+5%），缺失/不可算写 `unknown` 不写 0。
 
-### trial_budget / trial_budget_event（item 635）
+### trial_budget / trial_budget_event / trial_budget_trade（item 635）
 
 ```
 trial_budget
@@ -2987,8 +2987,8 @@ id            bigserial PK
 budget_id     bigint NOT NULL FK -> trial_budget.id ON DELETE CASCADE
 event_type    text NOT NULL        -- created/updated/paused/resumed/retired/exhausted/expired
 from_status   text NULL
-to_status     text NULL
-reason_code   text NOT NULL
+to_status     text NOT NULL
+reason_code   text NULL            -- 限额/状态停用码（如 daily_loss_limit/cumulative_loss_limit/drawdown_limit/deadline_reached）；非限额事件可空
 reason        text NULL            -- 原因（人工必填场景 <=500；自动停用为机器原因）
 evidence      jsonb NOT NULL DEFAULT '{}'  -- 触发依据/指标/as_of/操作者说明
 as_of         timestamptz NOT NULL
@@ -3000,7 +3000,30 @@ INDEX ix_trial_budget_event_budget_created (budget_id, created_at)
 UNIQUE 部分索引 uq_trial_budget_terminal_event (budget_id, to_status)
   WHERE event_type IN ('exhausted','expired','retired')  -- 兜底重复停用/退役
 ```
-迁移 `20261312_trial_budget`（down_revision `20261311_trade_journal`）同时给 `oms_order` 加 `trial_budget_id`/`playbook_key`/`playbook_version`（+ 两索引）与给 `oms_trade` 加 `realized_pnl numeric(18,2) NOT NULL DEFAULT 0`。预算是既有资金/风控上的额外约束，不新建资金池、不改本金/账户分配；消耗由 `oms_trade` 按 `trial_budget_id` 重算（幂等，不重复扣）。
+迁移 `20261312_trial_budget`（down_revision `20261311_trade_journal`）同时给 `oms_order` 加 `trial_budget_id`/`playbook_key`/`playbook_version`（+ 两索引）与给 `oms_trade` 加 `realized_pnl numeric(18,2) NOT NULL DEFAULT 0`；后续迁移 `20261313_trial_fills`（down_revision `20261312_trial_budget`，单 head）建 `trial_budget_trade` 成交归属分片表：
+
+```
+trial_budget_trade
+id                  bigserial PK
+budget_id           bigint NOT NULL FK -> trial_budget.id ON DELETE CASCADE
+account_id          uuid NOT NULL
+trade_id            bigint NOT NULL        -- oms_trade.id
+order_id            bigint NOT NULL        -- oms_order.id
+code                text NOT NULL
+side                text NOT NULL          -- buy / sell
+qty                 int NOT NULL CHECK (qty > 0)
+price / amount / fee numeric(18,2) NOT NULL CHECK (>= 0)
+cost_basis_removed  numeric(18,2) NOT NULL DEFAULT 0 CHECK (>= 0)
+realized_pnl        numeric(18,2) NOT NULL DEFAULT 0
+traded_at           timestamptz NOT NULL
+created_at          timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_trial_budget_trade_trade_budget (trade_id, budget_id)
+INDEX ix_trial_budget_trade_budget_traded (budget_id, traded_at, id)
+INDEX ix_trial_budget_trade_account_code (account_id, code, traded_at)
+INDEX ix_trial_budget_trade_trade_id (trade_id)
+```
+
+归属与盈亏口径：买入归属预算全量（成本 = 金额 + 买入费）；卖出显式归属该预算，无归属卖单按账户+代码跨预算最早买入 FIFO 分配（不超各自未平仓量）；分片按预算剩余成本比例扣 `cost_basis_removed = 剩余成本 × 分片量 / 原量`，`realized_pnl = 分片金额 − 分片费用 − cost_basis_removed`。`oms_trade.realized_pnl` 为该成交归属分片 `realized_pnl` 之和（无归属=0）。预算是既有资金/风控上的额外约束，不新建资金池、不改本金/账户分配；消耗由 `trial_budget_trade` 重算（幂等，不重复扣），不依赖账户全仓 `position.cost_price`。
 
 ### role（授权对象模板，供用户选 / 自定义）
 ```

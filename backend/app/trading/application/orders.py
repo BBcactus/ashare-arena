@@ -143,6 +143,7 @@ async def _authorize_trial(
     playbook_key: str | None,
     playbook_version: int | None,
     now: datetime,
+    account: object | None = None,
 ) -> dict:
     """调用试验预算守卫解析订单归属（在已有硬风控之后；未装配时按无预算透传）。"""
     if account_id is None:
@@ -186,6 +187,7 @@ async def _authorize_trial(
         playbook_key=playbook_key,
         playbook_version=playbook_version,
         now=now,
+        account=account,
     )
 
 
@@ -1133,6 +1135,7 @@ async def place_order(
             playbook_key=cmd.playbook_key,
             playbook_version=cmd.playbook_version,
             now=now,
+            account=account,
         )
 
         # ---- 入队 + 冻结（冻结按限价算，成交按实际价算） ----
@@ -1841,6 +1844,7 @@ async def replace_order(
             playbook_key=order.playbook_key,
             playbook_version=order.playbook_version,
             now=now,
+            account=account,
         )
 
         if order.filled_qty == qty:

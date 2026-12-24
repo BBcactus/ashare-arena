@@ -36,7 +36,12 @@ import {
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { useMyAccounts } from "@/lib/account-queries";
-import { formatAmount, formatRatioPct, formatTradeTime } from "@/lib/format";
+import {
+  formatAmount,
+  formatPercent,
+  formatRatioPct,
+  formatTradeTime,
+} from "@/lib/format";
 import { listPlaybooks } from "@/lib/strategy-api";
 import {
   createTrialBudget,
@@ -55,10 +60,16 @@ import {
 } from "@/lib/trial-budget-types";
 import type {
   TrialBudget,
-  TrialBudgetCreateInput,
   TrialBudgetStatus,
   TrialBudgetUpdateInput,
 } from "@/lib/trial-budget-types";
+import {
+  EMPTY_TRIAL_BUDGET_FORM as EMPTY_FORM,
+  buildCreateInput,
+  buildUpdateInput,
+  trialBudgetFormFromBudget,
+} from "@/lib/trial-budget-form";
+import type { TrialBudgetFormState as FormState } from "@/lib/trial-budget-form";
 
 const BUDGETS_KEY = ["strategy", "trial-budgets"] as const;
 const STATUS_FILTERS: { value: "all" | TrialBudgetStatus; label: string }[] = [
@@ -102,130 +113,6 @@ function limitText(budget: TrialBudget): string {
   return parts.join(" · ") || "—";
 }
 
-/** 空串→null；非法数字→undefined（提交前拦截）。 */
-function parseNumberField(raw: string): number | null | undefined {
-  const text = raw.trim();
-  if (!text) return null;
-  const value = Number(text);
-  return Number.isFinite(value) ? value : undefined;
-}
-
-interface FormState {
-  account_id: string;
-  playbook_key: string;
-  name: string;
-  playbook_version: string;
-  max_loss_per_trade: string;
-  max_daily_loss: string;
-  max_cumulative_loss: string;
-  max_drawdown_pct: string;
-  max_position_pct: string;
-  max_trades_total: string;
-  max_trades_per_day: string;
-  deadline_at: string;
-  idempotency_key: string;
-  reason: string;
-}
-
-const EMPTY_FORM: FormState = {
-  account_id: "",
-  playbook_key: "",
-  name: "",
-  playbook_version: "",
-  max_loss_per_trade: "",
-  max_daily_loss: "",
-  max_cumulative_loss: "",
-  max_drawdown_pct: "",
-  max_position_pct: "",
-  max_trades_total: "",
-  max_trades_per_day: "",
-  deadline_at: "",
-  idempotency_key: "",
-  reason: "",
-};
-
-const RATIO_FIELDS = new Set(["max_drawdown_pct", "max_position_pct"]);
-
-/** 百分比输入按百分点填（如 15 = 15%），提交给后端转成 0–1 比率。 */
-function ratioFromPercent(raw: string): number | null | undefined {
-  const value = parseNumberField(raw);
-  if (value == null || value === undefined) return value;
-  return value / 100;
-}
-
-function buildCreateInput(form: FormState): TrialBudgetCreateInput | string {
-  if (!form.account_id) return "请选择账户";
-  if (!form.playbook_key.trim()) return "请选择打法";
-  if (!form.name.trim()) return "请填写名称";
-  const numericKeys = [
-    "max_loss_per_trade",
-    "max_daily_loss",
-    "max_cumulative_loss",
-    "max_drawdown_pct",
-    "max_position_pct",
-    "max_trades_total",
-    "max_trades_per_day",
-  ] as const;
-  const numbers: Partial<Record<(typeof numericKeys)[number], number | null>> =
-    {};
-  for (const key of numericKeys) {
-    const parsed = RATIO_FIELDS.has(key)
-      ? ratioFromPercent(form[key])
-      : parseNumberField(form[key]);
-    if (parsed === undefined) return `数字格式不正确：${key}`;
-    numbers[key] = parsed;
-  }
-  const version = parseNumberField(form.playbook_version);
-  if (version === undefined) return "打法版本需为整数";
-  return {
-    account_id: form.account_id,
-    playbook_key: form.playbook_key,
-    name: form.name.trim(),
-    playbook_version: version,
-    max_loss_per_trade: numbers.max_loss_per_trade ?? null,
-    max_daily_loss: numbers.max_daily_loss ?? null,
-    max_cumulative_loss: numbers.max_cumulative_loss ?? null,
-    max_drawdown_pct: numbers.max_drawdown_pct ?? null,
-    max_position_pct: numbers.max_position_pct ?? null,
-    max_trades_total: numbers.max_trades_total ?? null,
-    max_trades_per_day: numbers.max_trades_per_day ?? null,
-    deadline_at: form.deadline_at.trim()
-      ? new Date(form.deadline_at).toISOString()
-      : null,
-    idempotency_key: form.idempotency_key.trim() || null,
-  };
-}
-
-function buildUpdateInput(form: FormState): TrialBudgetUpdateInput | string {
-  const input: TrialBudgetUpdateInput = {};
-  if (form.name.trim()) input.name = form.name.trim();
-  const version = parseNumberField(form.playbook_version);
-  if (version === undefined) return "打法版本需为整数";
-  if (version != null) input.playbook_version = version;
-  const numericKeys = [
-    "max_loss_per_trade",
-    "max_daily_loss",
-    "max_cumulative_loss",
-    "max_drawdown_pct",
-    "max_position_pct",
-    "max_trades_total",
-    "max_trades_per_day",
-  ] as const;
-  for (const key of numericKeys) {
-    if (form[key].trim() === "") continue;
-    const parsed = RATIO_FIELDS.has(key)
-      ? ratioFromPercent(form[key])
-      : parseNumberField(form[key]);
-    if (parsed === undefined) return `数字格式不正确：${key}`;
-    input[key] = parsed;
-  }
-  if (form.deadline_at.trim()) {
-    input.deadline_at = new Date(form.deadline_at).toISOString();
-  }
-  input.reason = form.reason.trim() || null;
-  return input;
-}
-
 export function TrialBudgetsPage() {
   const queryClient = useQueryClient();
   const [statusFilter, setStatusFilter] = useState<"all" | TrialBudgetStatus>(
@@ -236,6 +123,7 @@ export function TrialBudgetsPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [actionReason, setActionReason] = useState("");
+  const [confirmRetire, setConfirmRetire] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [showUpdate, setShowUpdate] = useState(false);
   const [updateForm, setUpdateForm] = useState<FormState>(EMPTY_FORM);
@@ -324,6 +212,7 @@ export function TrialBudgetsPage() {
     setSelectedId(budget.id);
     setActionError(null);
     setActionReason("");
+    setConfirmRetire(false);
     setShowUpdate(false);
     evaluateMutation.reset();
   };
@@ -331,39 +220,7 @@ export function TrialBudgetsPage() {
   const openUpdate = () => {
     if (!selected) return;
     const budget = selected.budget;
-    setUpdateForm({
-      ...EMPTY_FORM,
-      name: budget.name,
-      playbook_version:
-        budget.playbook_version == null ? "" : String(budget.playbook_version),
-      max_loss_per_trade:
-        budget.max_loss_per_trade == null
-          ? ""
-          : String(budget.max_loss_per_trade),
-      max_daily_loss:
-        budget.max_daily_loss == null ? "" : String(budget.max_daily_loss),
-      max_cumulative_loss:
-        budget.max_cumulative_loss == null
-          ? ""
-          : String(budget.max_cumulative_loss),
-      max_drawdown_pct:
-        budget.max_drawdown_pct == null
-          ? ""
-          : String(budget.max_drawdown_pct * 100),
-      max_position_pct:
-        budget.max_position_pct == null
-          ? ""
-          : String(budget.max_position_pct * 100),
-      max_trades_total:
-        budget.max_trades_total == null
-          ? ""
-          : String(budget.max_trades_total),
-      max_trades_per_day:
-        budget.max_trades_per_day == null
-          ? ""
-          : String(budget.max_trades_per_day),
-      deadline_at: "",
-    });
+    setUpdateForm(trialBudgetFormFromBudget(budget));
     setActionError(null);
     setShowUpdate(true);
   };
@@ -380,7 +237,7 @@ export function TrialBudgetsPage() {
 
   const submitUpdate = () => {
     if (!selected) return;
-    const built = buildUpdateInput(updateForm);
+    const built = buildUpdateInput(updateForm, selected.budget);
     if (typeof built === "string") {
       setActionError(built);
       return;
@@ -732,7 +589,7 @@ export function TrialBudgetsPage() {
                 />
                 <MetricCell
                   label="回撤"
-                  value={formatRatioPct(selected.metrics.drawdown_pct)}
+                  value={formatRatioPct(selected.metrics.drawdown_pct, 2, false)}
                 />
                 <MetricCell
                   label="成交笔数"
@@ -747,7 +604,7 @@ export function TrialBudgetsPage() {
                   value={
                     selected.metrics.win_rate == null
                       ? "—"
-                      : formatRatioPct(selected.metrics.win_rate)
+                      : formatRatioPct(selected.metrics.win_rate, 2, false)
                   }
                 />
                 <MetricCell
@@ -755,7 +612,7 @@ export function TrialBudgetsPage() {
                   value={
                     selected.metrics.expectancy_pct == null
                       ? "—"
-                      : formatRatioPct(selected.metrics.expectancy_pct)
+                      : formatPercent(selected.metrics.expectancy_pct)
                   }
                 />
                 <MetricCell
@@ -805,7 +662,7 @@ export function TrialBudgetsPage() {
                     {evaluateMutation.data.fact.evaluation.reasons.map(
                       (reason) => (
                         <p key={reason.code} className="text-sm">
-                          {reason.text}
+                          {reason.message}
                         </p>
                       )
                     )}
@@ -834,6 +691,30 @@ export function TrialBudgetsPage() {
                           setUpdateForm((prev) => ({
                             ...prev,
                             name: event.target.value,
+                          }))
+                        }
+                      />
+                    </FormField>
+                    <FormField label="打法版本">
+                      <Input
+                        inputMode="numeric"
+                        value={updateForm.playbook_version}
+                        onChange={(event) =>
+                          setUpdateForm((prev) => ({
+                            ...prev,
+                            playbook_version: event.target.value,
+                          }))
+                        }
+                      />
+                    </FormField>
+                    <FormField label="试验期限">
+                      <Input
+                        type="datetime-local"
+                        value={updateForm.deadline_at}
+                        onChange={(event) =>
+                          setUpdateForm((prev) => ({
+                            ...prev,
+                            deadline_at: event.target.value,
                           }))
                         }
                       />
@@ -963,62 +844,98 @@ export function TrialBudgetsPage() {
 
               {selected.budget.status === "active" ||
               selected.budget.status === "paused" ? (
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    variant="outline"
-                    onClick={() =>
-                      evaluateMutation.mutate(selected.budget.id)
-                    }
-                    disabled={evaluateMutation.isPending}
-                  >
-                    {evaluateMutation.isPending ? "评价中…" : "评价"}
-                  </Button>
-                  <Button variant="outline" onClick={openUpdate}>
-                    调整
-                  </Button>
-                  {selected.budget.status === "active" ? (
+                <>
+                  <div className="flex flex-wrap gap-2">
                     <Button
                       variant="outline"
-                      disabled={transitionMutation.isPending}
                       onClick={() =>
-                        transitionMutation.mutate({
-                          kind: "pause",
-                          id: selected.budget.id,
-                          reason: actionReason.trim(),
-                        })
+                        evaluateMutation.mutate(selected.budget.id)
                       }
+                      disabled={evaluateMutation.isPending}
                     >
-                      暂停
+                      {evaluateMutation.isPending ? "评价中…" : "评价"}
                     </Button>
-                  ) : (
+                    <Button variant="outline" onClick={openUpdate}>
+                      调整
+                    </Button>
+                    {selected.budget.status === "active" ? (
+                      <Button
+                        variant="outline"
+                        disabled={
+                          transitionMutation.isPending ||
+                          actionReason.trim().length === 0
+                        }
+                        onClick={() =>
+                          transitionMutation.mutate({
+                            kind: "pause",
+                            id: selected.budget.id,
+                            reason: actionReason.trim(),
+                          })
+                        }
+                      >
+                        暂停
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="outline"
+                        disabled={transitionMutation.isPending}
+                        onClick={() =>
+                          transitionMutation.mutate({
+                            kind: "resume",
+                            id: selected.budget.id,
+                            reason: actionReason.trim(),
+                          })
+                        }
+                      >
+                        恢复
+                      </Button>
+                    )}
                     <Button
-                      variant="outline"
-                      disabled={transitionMutation.isPending}
-                      onClick={() =>
-                        transitionMutation.mutate({
-                          kind: "resume",
-                          id: selected.budget.id,
-                          reason: actionReason.trim(),
-                        })
+                      variant="destructive"
+                      disabled={
+                        transitionMutation.isPending ||
+                        actionReason.trim().length === 0
                       }
+                      onClick={() => setConfirmRetire(true)}
                     >
-                      恢复
+                      退役
                     </Button>
-                  )}
-                  <Button
-                    variant="destructive"
-                    disabled={transitionMutation.isPending}
-                    onClick={() =>
-                      transitionMutation.mutate({
-                        kind: "retire",
-                        id: selected.budget.id,
-                        reason: actionReason.trim(),
-                      })
-                    }
-                  >
-                    退役
-                  </Button>
-                </div>
+                  </div>
+                  {confirmRetire ? (
+                    <Card>
+                      <CardContent className="flex flex-wrap items-center justify-between gap-3 p-3">
+                        <span className="text-sm">
+                          退役后该试验预算不可恢复
+                        </span>
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            variant="destructive"
+                            disabled={
+                              transitionMutation.isPending ||
+                              actionReason.trim().length === 0
+                            }
+                            onClick={() => {
+                              transitionMutation.mutate({
+                                kind: "retire",
+                                id: selected.budget.id,
+                                reason: actionReason.trim(),
+                              });
+                              setConfirmRetire(false);
+                            }}
+                          >
+                            确认退役
+                          </Button>
+                          <Button
+                            variant="outline"
+                            onClick={() => setConfirmRetire(false)}
+                          >
+                            取消
+                          </Button>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  ) : null}
+                </>
               ) : null}
 
               {(selected.events ?? []).length > 0 ? (

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
@@ -48,6 +48,29 @@ MAX_REASON_LENGTH = 500
 MAX_IDEMPOTENCY_LENGTH = 80
 CENT = Decimal("0.01")
 RATIO4 = Decimal("0.0001")
+CN_TZ = timezone(timedelta(hours=8))
+#: `check_limits` 的自动停用原因码；守卫/路由按此映射 `strategy.trial_budget.<reason_code>`。
+LIMIT_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "deadline_reached",
+        "daily_loss_limit",
+        "cumulative_loss_limit",
+        "drawdown_limit",
+        "trades_total_limit",
+        "trades_per_day_limit",
+    }
+)
+
+
+def _cn_dt(value: datetime) -> datetime:
+    """统一转成 Asia/Shanghai（+08:00）；无时区输入按北京时间理解。"""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=CN_TZ)
+    return value.astimezone(CN_TZ)
+
+
+def _cn_day(value: datetime) -> date:
+    return _cn_dt(value).date()
 
 
 def _dec(value: Decimal | float | str) -> Decimal:
@@ -257,11 +280,6 @@ def validate_budget_fields(
             max_trades_per_day, field_name="max_trades_per_day"
         ),
     }
-    if all(value is None for value in limits.values()):
-        raise InvalidArgument(
-            "至少设置一条试验上限（金额/回撤/仓位/次数/期限之一）",
-            code="strategy.trial_budget.no_limits",
-        )
     deadline: datetime | None = None
     if deadline_at is not None:
         if isinstance(deadline_at, str):
@@ -286,6 +304,11 @@ def validate_budget_fields(
             raise InvalidArgument(
                 "试验期限必须晚于当前时间", code="strategy.trial_budget.invalid_deadline"
             )
+    if deadline is None and all(value is None for value in limits.values()):
+        raise InvalidArgument(
+            "至少设置一条试验上限（金额/回撤/仓位/次数/期限之一）",
+            code="strategy.trial_budget.no_limits",
+        )
     return {
         "playbook_key": key,
         "playbook_version": version,
@@ -390,112 +413,208 @@ def compute_budget_metrics(
     trades: Sequence[Mapping[str, Any]],
     *,
     budget: TrialBudget,
-    today: date,
+    today: date | None = None,
     now: datetime,
     marks: Mapping[str, float | Decimal | None] | None = None,
     position_costs: Mapping[str, Mapping[str, Any]] | None = None,
+    pending_buys: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """从试验成交序列（按时间升序）计算亏损/回撤/次数/仓位指标。
+    """从试验成交归属流水（trial_budget_trade，按时间升序）重算指标。
 
-    `trades` 每项：`side, code, price, qty, amount, fee, realized_pnl, traded_at`。
-    只读聚合，不写库；任何缺价显式进 `gaps`，对应指标为 `None`。
+    `trades` 每项：`side, code, price, qty, amount, fee, traded_at, order_id`。
+    - 买入费用计入持仓成本基础；卖出按**试验自身剩余成本基础的比例**扣减，
+      已实现盈亏 = 卖出净额（成交额 - 费用） - 扣减成本基础（含买入费用）。
+    - 当前权益估值 = `baseline_equity + 已实现盈亏 + 未实现盈亏`（未实现 =
+      持仓市值 - 剩余成本基础）；不得把持仓市值直接当盈亏。
+    - 回撤：已实现权益路径（baseline + 累计已实现）的最差峰谷，再与当前按市值
+      估值的权益回撤取较大者；缺 mark 时无法求值 → 显式 gap 且 `equity_estimate`
+      /`drawdown_*` 为 `None`（不伪造）。
+    - 在途未成交买单剩余敞口 = Σ(剩余数量 × 委托价)，不含费用独立列为
+      `pending_buy_fee_estimate`；`committed_exposure = open_exposure + pending_buy_exposure`。
+    - 日期一律按 Asia/Shanghai 归一化后比较「今日」。
     """
     marks = marks or {}
     gaps: list[str] = []
-    ordered = sorted(
-        trades,
-        key=lambda t: (
-            t.get("traded_at") or datetime.min,
-            t.get("id") or 0,
-        ),
-    )
+    observed_today = _cn_day(now)
+    effective_today = observed_today if today is None else today
+    normalized: list[tuple[datetime, int, Mapping[str, Any]]] = []
+    for raw in trades:
+        traded_at_raw = raw.get("traded_at")
+        traded_at = (
+            _cn_dt(traded_at_raw)
+            if isinstance(traded_at_raw, datetime)
+            else datetime.min.replace(tzinfo=CN_TZ)
+        )
+        try:
+            row_id = int(raw.get("id") or 0)
+        except (TypeError, ValueError):
+            row_id = 0
+        normalized.append((traded_at, row_id, raw))
+    normalized.sort(key=lambda item: (item[0], item[1]))
+
+    seen_ids: set[int] = set()
     fees_total = Decimal(0)
     realized_total = Decimal(0)
     realized_today = Decimal(0)
+    trade_count = 0
     trades_today = 0
+    buy_count = 0
+    sell_count = 0
     order_ids: set[Any] = set()
     open_qty: dict[str, int] = {}
     cost_basis: dict[str, Decimal] = {}
     sell_pnls: list[Decimal] = []
-    peak = budget.baseline_equity
-    worst_drawdown_amount = Decimal(0)
-    for trade in ordered:
-        amount = _dec(trade.get("amount") or 0)
-        fee = _dec(trade.get("fee") or 0)
-        pnl = _dec(trade.get("realized_pnl") or 0)
-        fees_total += fee
-        realized_total += pnl
-        traded_at = trade.get("traded_at")
-        if isinstance(traded_at, datetime) and traded_at.date() == today:
-            trades_today += 1
-            realized_today += pnl
-        if trade.get("order_id") is not None:
-            order_ids.add(trade.get("order_id"))
+    peak_realized = budget.baseline_equity
+    worst_realized_dd = Decimal(0)
+    for traded_at, _row_id, trade in normalized:
+        if _row_id and _row_id in seen_ids:
+            # 同一成交归属行重复出现（重放/重启重算）只计一次
+            continue
+        if _row_id:
+            seen_ids.add(_row_id)
+        amount = _money(_dec(trade.get("amount") or 0))
+        fee = _money(_dec(trade.get("fee") or 0))
         code = str(trade.get("code") or "")
         side = str(trade.get("side") or "").lower()
         qty = int(trade.get("qty") or 0)
+        if qty <= 0:
+            gaps.append("non_positive_trade_qty")
+            continue
+        trade_count += 1
+        fees_total += fee
+        if trade.get("order_id") is not None:
+            order_ids.add(trade.get("order_id"))
+        if traded_at.date() == effective_today:
+            trades_today += 1
         if side == "buy":
+            buy_count += 1
             open_qty[code] = open_qty.get(code, 0) + qty
             cost_basis[code] = cost_basis.get(code, Decimal(0)) + amount + fee
         elif side == "sell":
-            sell_pnls.append(pnl)
+            sell_count += 1
             prev_qty = open_qty.get(code, 0)
-            remaining = max(0, prev_qty - qty)
-            if remaining == 0:
+            prev_basis = cost_basis.get(code, Decimal(0))
+            if prev_qty <= 0 or qty > prev_qty:
+                # 无对应试验持仓或超卖：无法归属成本，显式 gap 且不计入已实现盈亏
+                gaps.append("sell_exceeds_open_qty")
+                continue
+            if qty == prev_qty:
+                cost_removed = prev_basis
+                remaining_qty = 0
+                remaining_basis = Decimal(0)
+            else:
+                cost_removed = _money(
+                    prev_basis * Decimal(qty) / Decimal(prev_qty)
+                )
+                remaining_qty = prev_qty - qty
+                remaining_basis = prev_basis - cost_removed
+            if remaining_qty == 0:
                 open_qty.pop(code, None)
                 cost_basis.pop(code, None)
             else:
-                open_qty[code] = remaining
-        # 已实现权益曲线（基线 + 累计已实现盈亏）用于回撤
-        equity_now = budget.baseline_equity + realized_total
-        peak = max(peak, equity_now)
-        if peak > peak.__class__(0):
-            dd = peak - equity_now
-            worst_drawdown_amount = max(worst_drawdown_amount, dd)
+                open_qty[code] = remaining_qty
+                cost_basis[code] = remaining_basis
+            pnl = _money(amount - fee - cost_removed)
+            sell_pnls.append(pnl)
+            realized_total += pnl
+            if traded_at.date() == effective_today:
+                realized_today += pnl
+            realized_equity_now = budget.baseline_equity + realized_total
+            peak_realized = max(peak_realized, realized_equity_now)
+            worst_realized_dd = max(
+                worst_realized_dd, peak_realized - realized_equity_now
+            )
+        else:
+            gaps.append("unknown_trade_side")
+
     current_realized_equity = budget.baseline_equity + realized_total
 
-    # 未平仓归属（试验自身买卖净额）按最新可得收盘标记
     open_positions: list[dict[str, Any]] = []
     exposure = Decimal(0)
+    unrealized_total = Decimal(0)
     exposure_gap = False
     for code, qty in sorted(open_qty.items()):
         mark = marks.get(code)
         mark_value: Decimal | None = None
-        if mark is not None:
-            mark_value = _dec(mark)
+        if mark is not None and not isinstance(mark, bool):
+            try:
+                parsed_mark = _dec(mark)
+            except InvalidArgument:
+                parsed_mark = Decimal(0)
+            if parsed_mark > 0:
+                mark_value = parsed_mark
+        basis = cost_basis.get(code, Decimal(0))
         position_row = (position_costs or {}).get(code) or {}
         last_price = position_row.get("last_price")
-        entry_price = (
-            cost_basis[code] / Decimal(qty) if qty > 0 and code in cost_basis else None
-        )
-        if mark_value is not None and mark_value > 0:
+        avg_cost = _money(basis / Decimal(qty)) if qty > 0 else None
+        market_value: Decimal | None = None
+        unrealized: Decimal | None = None
+        if mark_value is not None:
             market_value = _money(mark_value * qty)
+            unrealized = _money(market_value - basis)
             exposure += market_value
+            unrealized_total += unrealized
         else:
-            market_value = None
             exposure_gap = True
         open_positions.append(
             {
                 "code": code,
                 "qty": qty,
-                "cost_basis": float(_money(cost_basis.get(code, Decimal(0)))),
-                "avg_cost": float(_money(entry_price)) if entry_price is not None else None,
+                "cost_basis": float(_money(basis)),
+                "avg_cost": float(avg_cost) if avg_cost is not None else None,
                 "mark_price": float(mark_value) if mark_value is not None else None,
                 "market_value": float(market_value) if market_value is not None else None,
+                "unrealized_pnl": float(unrealized) if unrealized is not None else None,
                 "last_price": _f(last_price),
                 "price_status": "ok" if market_value is not None else "gap",
             }
         )
-    if exposure_gap:
+    if exposure_gap and "open_position_mark_missing" not in gaps:
         gaps.append("open_position_mark_missing")
+
+    # 在途未成交买单剩余敞口（按限价，不含费用；费用独立列出）
+    pending_buys = pending_buys or []
+    pending_exposure = Decimal(0)
+    pending_fee_estimate = Decimal(0)
+    pending_order_ids: set[Any] = set()
+    pending_rows = 0
+    for item in pending_buys:
+        remaining_qty = int(item.get("remaining_qty") or 0)
+        if remaining_qty <= 0:
+            continue
+        price = _money(_dec(item.get("price") or 0))
+        remaining_amount_raw = item.get("remaining_amount")
+        remaining_amount = (
+            _money(_dec(remaining_amount_raw))
+            if remaining_amount_raw is not None
+            else _money(price * Decimal(remaining_qty))
+        )
+        remaining_fee_raw = item.get("remaining_est_fee")
+        remaining_fee = (
+            _money(_dec(remaining_fee_raw))
+            if remaining_fee_raw is not None
+            else Decimal(0)
+        )
+        pending_exposure += remaining_amount
+        pending_fee_estimate += remaining_fee
+        pending_rows += 1
+        oid = item.get("order_id")
+        if oid is not None:
+            pending_order_ids.add(oid)
+    pending_count = len(pending_order_ids) if pending_order_ids else pending_rows
+
     equity_estimate: Decimal | None = None
-    drawdown_amount: Decimal | None
+    unrealized_pnl: float | None = None
+    peak_equity: Decimal | None = None
+    drawdown_amount: Decimal | None = None
     if not exposure_gap:
-        equity_estimate = _money(current_realized_equity + exposure)
-        peak = max(peak, equity_estimate)
-        drawdown_amount = max(Decimal(0), peak - equity_estimate)
-    else:
-        drawdown_amount = worst_drawdown_amount if worst_drawdown_amount > 0 else None
+        equity_estimate = _money(current_realized_equity + unrealized_total)
+        unrealized_pnl = float(_money(unrealized_total))
+        peak_equity = max(peak_realized, equity_estimate)
+        drawdown_amount = max(
+            worst_realized_dd,
+            max(Decimal(0), peak_equity - equity_estimate),
+        )
     if budget.baseline_equity > 0:
         drawdown_pct: float | None = (
             round(float(drawdown_amount / budget.baseline_equity), 6)
@@ -505,11 +624,25 @@ def compute_budget_metrics(
     else:
         drawdown_pct = None
         gaps.append("baseline_equity_zero")
-    exposure_pct: float | None = (
-        round(float(exposure / budget.baseline_equity), 6)
+
+    open_exposure_output = None if exposure_gap else float(_money(exposure))
+    if exposure_gap or budget.baseline_equity <= 0:
+        open_exposure_pct: float | None = None
+    else:
+        open_exposure_pct = round(
+            float(exposure / budget.baseline_equity), 6
+        )
+    committed_exposure_output = (
+        None
+        if exposure_gap
+        else float(_money(exposure + pending_exposure))
+    )
+    committed_exposure_pct = (
+        round(float((exposure + pending_exposure) / budget.baseline_equity), 6)
         if not exposure_gap and budget.baseline_equity > 0
         else None
     )
+
     daily_loss = max(Decimal(0), -realized_today)
     cumulative_loss = max(Decimal(0), -realized_total)
     closed = len(sell_pnls)
@@ -533,11 +666,11 @@ def compute_budget_metrics(
     return {
         "as_of": now.isoformat(),
         "baseline_equity": float(budget.baseline_equity),
-        "trade_count": len(ordered),
+        "trade_count": trade_count,
         "order_count": len(order_ids),
         "trades_today": trades_today,
-        "buy_count": sum(1 for t in ordered if str(t.get("side")).lower() == "buy"),
-        "sell_count": sum(1 for t in ordered if str(t.get("side")).lower() == "sell"),
+        "buy_count": buy_count,
+        "sell_count": sell_count,
         "fees_total": float(_money(fees_total)),
         "realized_pnl": float(_money(realized_total)),
         "realized_pnl_today": float(_money(realized_today)),
@@ -560,10 +693,17 @@ def compute_budget_metrics(
             else None
         ),
         "realized_equity": float(_money(current_realized_equity)),
-        "open_exposure": None if exposure_gap else float(_money(exposure)),
-        "open_exposure_pct": exposure_pct,
+        "unrealized_pnl": unrealized_pnl,
         "open_positions": open_positions,
+        "open_exposure": open_exposure_output,
+        "open_exposure_pct": open_exposure_pct,
+        "pending_buy_exposure": float(_money(pending_exposure)),
+        "pending_buy_count": pending_count,
+        "pending_buy_fee_estimate": float(_money(pending_fee_estimate)),
+        "committed_exposure": committed_exposure_output,
+        "committed_exposure_pct": committed_exposure_pct,
         "equity_estimate": float(equity_estimate) if equity_estimate is not None else None,
+        "peak_equity": float(_money(peak_equity)) if peak_equity is not None else None,
         "drawdown_amount": float(_money(drawdown_amount)) if drawdown_amount is not None else None,
         "drawdown_pct": drawdown_pct,
         "gaps": gaps,
@@ -693,6 +833,34 @@ def _exhausted(
     }
 
 
+def _status_block(budget: TrialBudget) -> dict[str, Any]:
+    """非 active 状态的具体拒单码：区分 paused/exhausted/expired/retired 与停用原因。"""
+    evidence = budget.trigger_evidence if isinstance(budget.trigger_evidence, Mapping) else {}
+    reason_code = evidence.get("reason_code") or budget.status_reason
+    detail: dict[str, Any] = {
+        "budget_id": budget.id,
+        "status": budget.status,
+        "reason_code": reason_code,
+        "status_reason": budget.status_reason,
+    }
+    if budget.status == "exhausted" and reason_code in LIMIT_REASON_CODES:
+        code = f"strategy.trial_budget.{reason_code}"
+        message = f"试验预算已耗尽停用（{reason_code}），不能开新仓"
+    elif budget.status == "paused":
+        code = "strategy.trial_budget.paused"
+        message = "试验预算已暂停，不能开新仓；可 resume 后继续或另建新试验"
+    elif budget.status == "exhausted":
+        code = "strategy.trial_budget.exhausted"
+        message = "试验预算已耗尽/已停用，不能开新仓"
+    elif budget.status == "expired":
+        code = "strategy.trial_budget.expired"
+        message = "试验预算已到期失效，不能开新仓"
+    else:
+        code = "strategy.trial_budget.retired"
+        message = "试验预算已退役，不能开新仓"
+    return {"code": code, "message": message, "detail": detail}
+
+
 def check_buy_order(
     budget: TrialBudget,
     metrics: Mapping[str, Any],
@@ -704,42 +872,14 @@ def check_buy_order(
     """在已有硬风控之后，对试购买单再做试验边界校验（纯函数）。
 
     返回 `{"exhaust": <check_limits 结果或 None>, "block": {"code","message","detail"}|None}`。
-    顺序：先判自动停用（亏损/回撤/次数/期限），再判下单边界（单笔最大亏损、最大仓位%）。
+    顺序：先判自动停用（亏损/回撤/次数/期限），再判状态与下单边界（单笔最大亏损、
+    最大仓位%）；任一已配置上限因缺 mark 等无法求值 → fail-closed `metrics_unavailable`。
     """
     exhaust = check_limits(budget, metrics, now=now)
     if exhaust["hit"]:
         return {"exhaust": exhaust, "block": None}
-    if budget.status == "paused":
-        return {
-            "exhaust": None,
-            "block": {
-                "code": "strategy.trial_budget.paused",
-                "message": "试验预算已暂停，不能开新仓；可 resume 后继续或另建新试验",
-                "detail": {"budget_id": budget.id, "status": budget.status},
-            },
-        }
-    if budget.status == "exhausted":
-        return {
-            "exhaust": None,
-            "block": {
-                "code": "strategy.trial_budget.exhausted",
-                "message": "试验预算已耗尽/已停用，不能开新仓",
-                "detail": {
-                    "budget_id": budget.id,
-                    "status": budget.status,
-                    "status_reason": budget.status_reason,
-                },
-            },
-        }
-    if budget.status in ("expired", "retired"):
-        return {
-            "exhaust": None,
-            "block": {
-                "code": "strategy.trial_budget.not_active",
-                "message": f"试验预算已是终态（{budget.status}），不能开新仓",
-                "detail": {"budget_id": budget.id, "status": budget.status},
-            },
-        }
+    if budget.status != "active":
+        return {"exhaust": None, "block": _status_block(budget)}
     worst_case_loss = money_value(amount) + money_value(est_fee)
     if (
         budget.max_loss_per_trade is not None
@@ -762,21 +902,48 @@ def check_buy_order(
                 },
             },
         }
+    if budget.max_drawdown_pct is not None and metrics.get("drawdown_pct") is None:
+        return {
+            "exhaust": None,
+            "block": {
+                "code": "strategy.trial_budget.metrics_unavailable",
+                "message": (
+                    "试验持仓因缺少行情无法求出回撤，不能放行加仓（显式 gap，不按 0 处理）"
+                ),
+                "detail": {
+                    "budget_id": budget.id,
+                    "limit": "max_drawdown_pct",
+                    "gaps": list(
+                        metrics.get("gaps") or ["open_position_mark_missing"]
+                    ),
+                },
+            },
+        }
     if budget.max_position_pct is not None:
-        if metrics.get("open_exposure") is None:
+        if (
+            metrics.get("open_exposure") is None
+            or metrics.get("pending_buy_exposure") is None
+        ):
             return {
                 "exhaust": None,
                 "block": {
                     "code": "strategy.trial_budget.metrics_unavailable",
-                    "message": "试验持仓市值因缺少行情无法计算，不能放行加仓（显式 gap，不按 0 处理）",
+                    "message": (
+                        "试验持仓市值/在途买单敞口无法计算，不能放行加仓"
+                        "（显式 gap，不按 0 处理）"
+                    ),
                     "detail": {
                         "budget_id": budget.id,
-                        "gaps": list(metrics.get("gaps") or ["open_position_mark_missing"]),
+                        "limit": "max_position_pct",
+                        "gaps": list(
+                            metrics.get("gaps") or ["open_position_mark_missing"]
+                        ),
                     },
                 },
             }
         current_exposure = _dec(metrics.get("open_exposure") or 0)
-        projected = current_exposure + money_value(amount)
+        pending_exposure = _dec(metrics.get("pending_buy_exposure") or 0)
+        projected = current_exposure + pending_exposure + money_value(amount)
         cap = _money(budget.baseline_equity * budget.max_position_pct)
         if projected > cap:
             return {
@@ -784,12 +951,14 @@ def check_buy_order(
                 "block": {
                     "code": "strategy.trial_budget.position_limit",
                     "message": (
-                        f"试验仓位市值将达 {projected}，超过最大仓位上限 {cap}"
+                        f"试验仓位市值（含在途买单）将达 {projected}，"
+                        f"超过最大仓位上限 {cap}"
                         f"（基线权益 {budget.baseline_equity} × {budget.max_position_pct}）"
                     ),
                     "detail": {
                         "budget_id": budget.id,
                         "current_exposure": float(money_value(current_exposure)),
+                        "pending_buy_exposure": float(money_value(pending_exposure)),
                         "order_amount": float(money_value(amount)),
                         "projected_exposure": float(money_value(projected)),
                         "max_position_value": float(cap),
@@ -802,11 +971,30 @@ def check_buy_order(
 
 
 def validate_reason(reason: Any, *, required: bool = False) -> str | None:
-    """暂停/退役/调整原因：去空白、限长；停用/退役必须写原因。"""
-    cleaned = clean_text(
-        reason, field_name="reason", max_len=MAX_REASON_LENGTH, required=required
-    )
-    return cleaned or None
+    """暂停/退役/调整原因：去空白、限长；停用/退役必须写原因（专用错误码）。"""
+    if reason is None:
+        if required:
+            raise InvalidArgument(
+                "暂停/退役/调整必须填写原因", code="strategy.trial_budget.reason_required"
+            )
+        return None
+    if not isinstance(reason, str):
+        raise InvalidArgument(
+            "原因必须是字符串", code="strategy.trial_budget.invalid_reason"
+        )
+    cleaned = reason.strip()
+    if not cleaned:
+        if required:
+            raise InvalidArgument(
+                "暂停/退役/调整必须填写原因", code="strategy.trial_budget.reason_required"
+            )
+        return None
+    if len(cleaned) > MAX_REASON_LENGTH:
+        raise InvalidArgument(
+            f"原因最长 {MAX_REASON_LENGTH} 字符",
+            code="strategy.trial_budget.invalid_reason",
+        )
+    return cleaned
 
 
 def validate_trial_code(code: Any) -> str:
@@ -815,9 +1003,114 @@ def validate_trial_code(code: Any) -> str:
     return value
 
 
-def empty_metrics(budget: TrialBudget, now: datetime) -> dict[str, Any]:
+def trial_positions_by_budget(
+    allocations: Sequence[Mapping[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    """按时间重放试验归属分片，得到每个预算在账户+代码上的未平仓快照。
+
+    返回仅含 `qty > 0` 的预算：`{budget_id: {qty, cost_basis, avg_cost,
+    first_opened_at, first_ref}}`。`lots` 仅用于跨预算卖出 FIFO 的「最早未平仓
+    买入优先」排序；成本金额仍按移动加权平均（与 `compute_budget_metrics` 一致）。
+    """
+    ordered: list[tuple[datetime, int, Mapping[str, Any]]] = []
+    for raw in allocations:
+        traded_raw = raw.get("traded_at")
+        traded_at = (
+            _cn_dt(traded_raw)
+            if isinstance(traded_raw, datetime)
+            else datetime.min.replace(tzinfo=CN_TZ)
+        )
+        try:
+            row_id = int(raw.get("id") or raw.get("trade_id") or 0)
+        except (TypeError, ValueError):
+            row_id = 0
+        ordered.append((traded_at, row_id, raw))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+
+    states: dict[int, dict[str, Any]] = {}
+    for traded_at, _row_id, row in ordered:
+        try:
+            budget_id = int(row.get("budget_id") or 0)
+            if budget_id <= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        state = states.setdefault(
+            budget_id,
+            {"qty": 0, "cost_basis": Decimal(0), "lots": []},
+        )
+        side = str(row.get("side") or "").lower()
+        qty = int(row.get("qty") or 0)
+        if qty <= 0:
+            continue
+        amount = _money(_dec(row.get("amount") or 0))
+        fee = _money(_dec(row.get("fee") or 0))
+        if side == "buy":
+            state["qty"] = int(state["qty"]) + qty
+            state["cost_basis"] = state["cost_basis"] + amount + fee
+            state["lots"].append(
+                {
+                    "qty": qty,
+                    "opened_at": traded_at,
+                    "ref": int(row.get("trade_id") or row.get("order_id") or 0),
+                }
+            )
+        elif side == "sell":
+            prev_qty = int(state["qty"])
+            if prev_qty <= 0:
+                continue
+            take = min(qty, prev_qty)
+            prev_basis = state["cost_basis"]
+            if take >= prev_qty:
+                cost_removed = prev_basis
+                state["qty"] = 0
+                state["cost_basis"] = Decimal(0)
+                state["lots"] = []
+            else:
+                cost_removed = _money(prev_basis * Decimal(take) / Decimal(prev_qty))
+                state["qty"] = prev_qty - take
+                state["cost_basis"] = prev_basis - cost_removed
+                left = take
+                lots = state["lots"]
+                while left > 0 and lots:
+                    lot = lots[0]
+                    if int(lot["qty"]) <= left:
+                        left -= int(lot["qty"])
+                        lots.pop(0)
+                    else:
+                        lot["qty"] = int(lot["qty"]) - left
+                        left = 0
+    out: dict[int, dict[str, Any]] = {}
+    for budget_id, state in states.items():
+        qty = int(state["qty"])
+        if qty <= 0:
+            continue
+        lots = state["lots"]
+        basis = _money(state["cost_basis"])
+        out[budget_id] = {
+            "qty": qty,
+            "cost_basis": basis,
+            "avg_cost": _money(basis / Decimal(qty)),
+            "first_opened_at": lots[0]["opened_at"] if lots else None,
+            "first_ref": lots[0]["ref"] if lots else None,
+        }
+    return out
+
+
+def empty_metrics(
+    budget: TrialBudget,
+    now: datetime,
+    *,
+    pending_buys: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     """没有成交时的空指标（不伪造行情）。"""
-    return compute_budget_metrics([], budget=budget, today=now.date(), now=now)
+    return compute_budget_metrics(
+        [],
+        budget=budget,
+        today=_cn_day(now),
+        now=now,
+        pending_buys=pending_buys,
+    )
 
 
 def metrics_have_gaps(metrics: Mapping[str, Any]) -> bool:
@@ -828,6 +1121,7 @@ __all__ = [
     "BUDGET_STATUSES",
     "EDITABLE_STATUSES",
     "EVENT_TYPES",
+    "LIMIT_REASON_CODES",
     "MAX_IDEMPOTENCY_LENGTH",
     "MAX_NAME_LENGTH",
     "MAX_REASON_LENGTH",
@@ -840,6 +1134,7 @@ __all__ = [
     "empty_metrics",
     "metrics_have_gaps",
     "money_value",
+    "trial_positions_by_budget",
     "validate_budget_fields",
     "validate_reason",
     "validate_trial_code",

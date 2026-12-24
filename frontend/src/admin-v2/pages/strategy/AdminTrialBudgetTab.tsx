@@ -127,16 +127,21 @@ const columns: readonly DataTableColumn<TrialBudget>[] = [
   },
 ];
 
+const PAGE_SIZE = 50;
+
 export function AdminTrialBudgetTab() {
+  const [offset, setOffset] = React.useState(0);
   const budgetsQuery = useQuery({
-    queryKey: qk.strategy.trialBudgets(),
-    queryFn: () => listAdminTrialBudgets({ limit: 100 }),
+    queryKey: [...qk.strategy.trialBudgets(), offset],
+    queryFn: () => listAdminTrialBudgets({ limit: PAGE_SIZE, offset }),
     retry: false,
     refetchOnWindowFocus: true,
   });
   const [targetId, setTargetId] = React.useState<number | null>(null);
 
   const rows = budgetsQuery.data?.fact?.items ?? [];
+  const total = budgetsQuery.data?.fact?.total ?? rows.length;
+  const hasMore = budgetsQuery.data?.fact?.has_more ?? false;
   const hasData = budgetsQuery.data !== undefined;
   const firstLoading = budgetsQuery.isLoading && !hasData;
   const updating = budgetsQuery.isFetching && hasData;
@@ -170,7 +175,7 @@ export function AdminTrialBudgetTab() {
             试验预算
             {hasData ? (
               <span className="ml-1.5 text-xs font-normal text-muted-foreground tabular-nums">
-                {rows.length}
+                {total}
               </span>
             ) : null}
           </CardTitle>
@@ -211,6 +216,33 @@ export function AdminTrialBudgetTab() {
               </Button>
             )}
           />
+          {hasData && (offset > 0 || hasMore) ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {offset + 1}–{offset + rows.length} / {total}
+              </span>
+              <div className="flex gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={offset === 0 || budgetsQuery.isFetching}
+                  onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                >
+                  上一页
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!hasMore || budgetsQuery.isFetching}
+                  onClick={() => setOffset(offset + PAGE_SIZE)}
+                >
+                  下一页
+                </Button>
+              </div>
+            </div>
+          ) : null}
         </CardContent>
       </Card>
       {targetId !== null ? (
@@ -303,7 +335,7 @@ function TrialBudgetDetailDialog({
               <div>
                 <div className="text-xs text-muted-foreground">回撤</div>
                 <div className="tabular-nums">
-                  {formatRatioPct(fact.metrics.drawdown_pct)}
+                  {formatRatioPct(fact.metrics.drawdown_pct, 2, false)}
                 </div>
               </div>
               <div>

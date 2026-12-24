@@ -337,7 +337,16 @@ CODE_HINT: dict[str, str] = {
     "strategy.trial_budget.paused": "试验预算已暂停：先 trial_budget_resume 或另建预算，别绕过",
     "strategy.trial_budget.exhausted": "试验预算已用尽（达上限自动停用）：这是约束不是故障；"
     "如实记录，另建新试验预算或调整策略，不要拆单绕过",
-    "strategy.trial_budget.not_active": "试验预算已过期/退役，不能继续买入；卖出平仓不受限",
+    "strategy.trial_budget.not_active": "试验预算已非 active，不能继续买入；卖出平仓不受限",
+    "strategy.trial_budget.expired": "试验预算已到期（期限到即 expired），不能继续买入；另建新预算",
+    "strategy.trial_budget.retired": "试验预算已退役，不能继续买入；另建新预算",
+    "strategy.trial_budget.deadline_reached": "试验期限已到：已自动停用该试验，平仓不受限",
+    "strategy.trial_budget.reason_required": "暂停/退役必须填写非空原因（≤500 字）",
+    "strategy.trial_budget.invalid_reason": "原因需为不超过 500 字的文本",
+    "strategy.trial_budget.invalid_clear_field": "clear_fields 含不可清空或未知字段（只能清可选上限/期限）",
+    "strategy.trial_budget.conflicting_update": "clear_fields 与同字段设值不能并存",
+    "strategy.trial_budget.idempotency_conflict": "同 idempotency_key 并发创建冲突：重试/查询既有预算",
+    "strategy.trial_budget.forbidden_agent": "该 agent 不在你的名下，不能按它筛选试验预算",
     "strategy.trial_budget.per_trade_limit": "本单最坏亏损超过单次上限：减小数量或调整预算",
     "strategy.trial_budget.daily_loss_limit": "当日亏损已达试验上限",
     "strategy.trial_budget.cumulative_loss_limit": "累计亏损已达试验上限",
@@ -857,6 +866,18 @@ async def order_place(
             "止盈 opposite_best）。至少一腿；卖单不可绑定。"
         ),
     ] = None,
+    trial_budget_id: Annotated[
+        int | None,
+        Field(description="可选：把本单挂在某笔策略试验预算下（仅限该预算所属账户；买入额外受试验上限约束，达限只停用该试验并拒单）", ge=1),
+    ] = None,
+    playbook_key: Annotated[
+        str | None,
+        Field(description="可选：试验打法 key（须与该预算一致；只给归属不传 trial_budget_id 时仅作标注）", max_length=64),
+    ] = None,
+    playbook_version: Annotated[
+        int | None,
+        Field(description="可选：试验打法版本（须与预算一致）", ge=1),
+    ] = None,
 ) -> dict[str, Any]:
     body = {
         "code": code,
@@ -870,6 +891,12 @@ async def order_place(
         body["idempotency_key"] = idempotency_key
     if protect is not None:
         body["protect"] = protect
+    if trial_budget_id is not None:
+        body["trial_budget_id"] = trial_budget_id
+    if playbook_key is not None:
+        body["playbook_key"] = playbook_key
+    if playbook_version is not None:
+        body["playbook_version"] = playbook_version
     try:
         return await _request("POST", "/api/v1/order", json=body)
     except ArenaError as exc:
@@ -923,7 +950,8 @@ async def order_cancel(
     "回执 frozen_delta 买单单位是元、卖单单位是股。"
     "改单按新单口径（price × (qty − filled_qty)）重跑平台/风控闸门：mandate 仓位/总仓/"
     "日亏损/笔数、异常暂停、熔断、账户板块/打法规则、agent 自设规则；买单一律过闸，"
-    "减量/降价也不豁免。原单 idempotency_key 跟到新单（重放命中新单，不再返回已撤旧单）。"
+    "减量/降价也不豁免。新单**继承原单的试验预算/打法归属**（改单不能更换试验预算或打法；"
+    "要换试验请撤旧单后重下），并对原试验预算重新校验。原单 idempotency_key 跟到新单（重放命中新单，不再返回已撤旧单）。"
     "原买单绑定的服务端保护腿自动迁到新单：新数量更小时按新量缩减，整单保护随加量放大。"
     "成交明细仍挂旧 order_id（新单只承载累计视图），对账按 order_query(kind=trades) 汇总；"
     "查新单用 new_order_id。拒绝码：order.state_changed / order.already_filled / "
@@ -4822,9 +4850,12 @@ async def trial_budget_get(
     "何时用：回撤/亏损上限设得不合身、期限要延后、或更换打法版本时；调整会留 updated 事件与审计。"
     "参数：budget_id 必填；其余可选：name / playbook_version / max_loss_per_trade / max_daily_loss / "
     "max_cumulative_loss / max_drawdown_pct / max_position_pct / max_trades_total / max_trades_per_day / "
-    "deadline_at（传 null 表示清空该上限，至少保留一个上限）；reason 写调整原因。"
+    "deadline_at；**不传的字段保持原值**；要清空某个可选上限/期限，把字段名放进 clear_fields"
+    "（至少保留一个上限，name/playbook_version 不可清空，clear_fields 不能与同字段设值同时给）；"
+    "reason 写调整原因。"
     "返回：fact.budget + fact.changed_fields。"
-    "失败：strategy.trial_budget.not_editable / no_limits / invalid_limit / invalid_deadline。"
+    "失败：strategy.trial_budget.not_editable / no_limits / invalid_limit / invalid_deadline / "
+    "invalid_clear_field / conflicting_update / unknown_playbook_version。"
 )
 async def trial_budget_update(
     budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
@@ -4840,6 +4871,10 @@ async def trial_budget_update(
     max_trades_total: Annotated[int | None, Field(description="最大累计成交笔数", ge=1)] = None,
     max_trades_per_day: Annotated[int | None, Field(description="最大单日成交笔数", ge=1)] = None,
     deadline_at: Annotated[str | None, Field(description="试验期限（带时区 ISO 时间）")] = None,
+    clear_fields: Annotated[
+        list[str] | None,
+        Field(description="显式清空的可选上限/期限字段名列表，如 [\"max_drawdown_pct\",\"deadline_at\"]；至少保留一条上限"),
+    ] = None,
     reason: Annotated[str | None, Field(description="调整原因（写入事件/审计）", max_length=500)] = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {}
@@ -4857,6 +4892,8 @@ async def trial_budget_update(
     }.items():
         if value is not None:
             body[field_name] = value
+    if clear_fields:
+        body["clear_fields"] = clear_fields
     if reason is not None:
         body["reason"] = reason
     try:

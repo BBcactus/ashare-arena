@@ -140,6 +140,64 @@ class FakeRepo:
     async def list_events(self, budget_id: int, limit: int = 100) -> list[dict[str, Any]]:
         return [e for e in self.events if e["budget_id"] == budget_id][-limit:]
 
+    async def expire_if_due(self, budget_id: int, *, now: datetime) -> bool:
+        item = self.items.get(budget_id)
+        if (
+            item is None
+            or item.status != "active"
+            or item.deadline_at is None
+            or now < item.deadline_at
+        ):
+            return False
+        self.items[budget_id] = replace(
+            item,
+            status="expired",
+            status_reason="试验期限已到（截止时间已过）",
+            status_changed_at=now,
+            updated_at=now,
+            trigger_evidence={"reason_code": "deadline_reached", "as_of": now.isoformat()},
+        )
+        await self.add_event(
+            budget_id,
+            event_type="expired",
+            from_status="active",
+            to_status="expired",
+            reason_code="deadline_reached",
+            reason="试验期限已到（截止时间已过）",
+            evidence={"threshold": item.deadline_at.isoformat(), "as_of": now.isoformat()},
+            as_of=now,
+            actor_type="system",
+            actor_id="trial_budget_guard",
+        )
+        return True
+
+    async def expire_due_budgets(
+        self,
+        *,
+        account_ids: list[UUID] | None = None,
+        account_id: UUID | None = None,
+        agent_id: UUID | None = None,
+        user_id: UUID | None = None,
+        playbook_key: str | None = None,
+        now: datetime,
+    ) -> int:
+        changed = 0
+        for item in list(self.items.values()):
+            assert item.id is not None
+            if account_ids is not None and item.account_id not in account_ids:
+                continue
+            if account_id is not None and item.account_id != account_id:
+                continue
+            if agent_id is not None and item.agent_id != agent_id:
+                continue
+            if user_id is not None and item.user_id != user_id:
+                continue
+            if playbook_key is not None and item.playbook_key != playbook_key:
+                continue
+            if await self.expire_if_due(item.id, now=now):
+                changed += 1
+        return changed
+
 
 class FakeFacts:
     def __init__(self) -> None:
@@ -207,6 +265,9 @@ class FakeFacts:
 
     async def account_owned_by_user(self, account_id: UUID, user_id: UUID) -> bool:
         return (account_id, user_id) in {(ACC_A, OWNER_A), (ACC_A2, OWNER_A), (ACC_B, OWNER_B)}
+
+    async def agent_owned_by_user(self, agent_id: UUID, user_id: UUID) -> bool:
+        return (agent_id, user_id) in {(AGENT_A, OWNER_A), (AGENT_B, OWNER_B)}
 
     async def accessible_account_ids(self, *, viewer_kind: str, agent_id: UUID | None = None, user_id: UUID | None = None) -> list[UUID] | None:
         if viewer_kind == "admin":
@@ -301,7 +362,16 @@ async def test_create_permissions_and_no_auto_create(repo: FakeRepo, facts: Fake
     with pytest.raises(TrialBudgetNotFound):
         await _create(repo, facts, VIEWER_ADMIN, account_id=UUID(int=99))
     with pytest.raises(InvalidArgument) as excinfo:
-        await _create(repo, facts, VIEWER_ADMIN, account_id=ACC_A, max_loss_per_trade=None, max_drawdown_pct=None, max_trades_total=None)
+        await _create(
+            repo,
+            facts,
+            VIEWER_ADMIN,
+            account_id=ACC_A,
+            max_loss_per_trade=None,
+            max_drawdown_pct=None,
+            max_trades_total=None,
+            deadline_at=None,
+        )
     assert excinfo.value.code == "strategy.trial_budget.no_limits"
 
 
@@ -585,3 +655,208 @@ async def test_evaluate_without_replay_runner_marks_unavailable(repo: FakeRepo, 
     assert "intraday_replay_unavailable" in fact["gaps"]
     assert fact["evaluation"]["sample_status"] == "insufficient"
     assert fact["evaluation"]["recommendation"] == "continue"
+
+
+# --- 评审缺陷回归：幂等优先/并发、到期惰性生效、owner agent 过滤、更新审计值 ---
+
+
+async def test_create_deadline_only_and_replay_precedes_dynamic_validation(
+    repo: FakeRepo, facts: FakeFacts
+) -> None:
+    created = await _create(
+        repo,
+        facts,
+        VIEWER_AGENT_A,
+        max_loss_per_trade=None,
+        max_drawdown_pct=None,
+        max_trades_total=None,
+        deadline_at=NOW + timedelta(days=3),
+        idempotency_key="deadline-only",
+    )
+    assert created["budget"]["max_loss_per_trade"] is None
+    assert created["budget"]["deadline_at"] == (NOW + timedelta(days=3)).isoformat()
+
+    # 环境变化后（账户缺行情 + 期限已过 + 打法版本变了 + 名称/上限校验会失败），
+    # 同 key 重试仍必须重放既有预算，而不是报校验错
+    facts.snapshots[ACC_A] = {**facts.snapshots[ACC_A], "unpriced": ["600519"]}
+    facts.versions["daban"] = 7
+    replay = await CreateTrialBudget(repo, facts).execute(
+        VIEWER_AGENT_A,
+        account_id=ACC_A,
+        playbook_key="daban",
+        playbook_version=99,
+        name="",
+        max_loss_per_trade=-1,
+        deadline_at=NOW - timedelta(days=1),
+        idempotency_key="deadline-only",
+        now=NOW + timedelta(days=10),
+    )
+    assert replay.fact["replayed"] is True
+    assert replay.fact["budget"]["id"] == created["budget"]["id"]
+    assert replay.fact["baseline"]["source"] == "account_snapshot"
+    assert len(repo.items) == 1 and len(repo.events) == 1
+
+
+async def test_create_concurrent_idempotency_conflict_replays(
+    repo: FakeRepo, facts: FakeFacts
+) -> None:
+    from app.strategy.domain.errors import TrialBudgetIdempotencyConflict
+
+    existing = await _create(repo, facts, VIEWER_AGENT_A, idempotency_key="race-key")
+    winner = repo.items[existing["budget"]["id"]]
+
+    class _RacingRepo(FakeRepo):
+        def __init__(self, base: FakeRepo, winner_item: TrialBudget) -> None:
+            self.__dict__.update(base.__dict__)
+            self._winner = winner_item
+            self.race = True
+
+        async def find_by_idempotency(self, account_id: UUID, key: str) -> TrialBudget | None:
+            if self.race:
+                self.race = False  # 首次预检尚未看到并发写入
+                return None
+            return await super().find_by_idempotency(account_id, key)
+
+        async def create(self, budget: TrialBudget, **kwargs: Any) -> TrialBudget:
+            # 模拟另一请求已在唯一约束上抢先落库
+            return self._winner
+
+    class _ConflictOnceRepo(_RacingRepo):
+        async def create(self, budget: TrialBudget, **kwargs: Any) -> TrialBudget:
+            raise Tried()
+
+    class Tried(Exception):
+        pass
+
+    # 直接把冲突异常实例化：先由 create 抛 TrialBudgetIdempotencyConflict，再重查
+    class _ConflictRepo(_RacingRepo):
+        async def create(self, budget: TrialBudget, **kwargs: Any) -> TrialBudget:
+            raise TrialBudgetIdempotencyConflict(
+                "并发创建命中幂等键",
+                detail={"account_id": str(ACC_A), "idempotency_key": "race-key"},
+            )
+
+    raced = await CreateTrialBudget(_ConflictRepo(repo, winner), facts).execute(
+        VIEWER_AGENT_A,
+        account_id=ACC_A,
+        playbook_key="daban",
+        name="并发重试",
+        max_loss_per_trade=200,
+        idempotency_key="race-key",
+        now=NOW,
+    )
+    assert raced.fact["replayed"] is True
+    assert raced.fact["budget"]["id"] == existing["budget"]["id"]
+    assert _ConflictOnceRepo is not None
+
+
+async def test_expiry_takes_effect_through_use_cases_and_cannot_be_revived(
+    repo: FakeRepo, facts: FakeFacts
+) -> None:
+    created = await _create(repo, facts, VIEWER_AGENT_A, deadline_at=NOW + timedelta(hours=1))
+    bid = created["budget"]["id"]
+    later = NOW + timedelta(hours=2)
+
+    detail = await GetTrialBudget(repo, facts).execute(VIEWER_AGENT_A, bid, now=later)
+    assert detail.fact["budget"]["status"] == "expired"
+    assert any(e["event_type"] == "expired" for e in detail.fact["events"])
+    events_after = len(repo.events)
+    # 重复读取幂等：不再追加事件
+    again = await GetTrialBudget(repo, facts).execute(VIEWER_AGENT_A, bid, now=later)
+    assert again.fact["budget"]["status"] == "expired"
+    assert len(repo.events) == events_after
+
+    # 到期后不能再更新（不能延 deadline 复活）
+    with pytest.raises(Conflict) as excinfo:
+        await UpdateTrialBudget(repo, facts).execute(
+            VIEWER_AGENT_A, bid, deadline_at=later + timedelta(days=30), now=later
+        )
+    assert excinfo.value.code == "strategy.trial_budget.not_editable"
+    with pytest.raises(Conflict) as excinfo:
+        await ResumeTrialBudget(repo, facts).execute(VIEWER_AGENT_A, bid, now=later)
+    assert excinfo.value.code == "strategy.trial_budget.invalid_transition"
+
+    # 列表读也会惰性到期（跨过原期限再列）
+    second = await _create(
+        repo, facts, VIEWER_AGENT_A, name="列表到期", deadline_at=NOW + timedelta(hours=1)
+    )
+    listed = await ListTrialBudgets(repo, facts).execute(VIEWER_AGENT_A, now=later)
+    by_id = {item["id"]: item for item in listed.fact["items"]}
+    assert by_id[second["budget"]["id"]]["status"] == "expired"
+
+
+async def test_update_event_records_previous_and_new_values(
+    repo: FakeRepo, facts: FakeFacts
+) -> None:
+    created = await _create(repo, facts, VIEWER_AGENT_A, max_daily_loss=400)
+    bid = created["budget"]["id"]
+    await UpdateTrialBudget(repo, facts).execute(
+        VIEWER_AGENT_A, bid, max_daily_loss=300, now=NOW
+    )
+    event = repo.events[-1]
+    assert event["event_type"] == "updated"
+    assert event["evidence"]["previous_values"]["max_daily_loss"] == 400.0
+    assert event["evidence"]["new_values"]["max_daily_loss"] == 300.0
+
+
+async def test_list_owner_agent_filter_enforced_and_applied(
+    repo: FakeRepo, facts: FakeFacts
+) -> None:
+    a = await _create(repo, facts, VIEWER_AGENT_A)
+    b = (await _create(repo, facts, VIEWER_AGENT_B, account_id=ACC_B, name="B 试验"))["budget"]
+
+    with pytest.raises(Forbidden) as excinfo:
+        await ListTrialBudgets(repo, facts).execute(VIEWER_OWNER_A, agent_id=AGENT_B)
+    assert excinfo.value.code == "strategy.trial_budget.forbidden_agent"
+
+    filtered = await ListTrialBudgets(repo, facts).execute(VIEWER_OWNER_A, agent_id=AGENT_A)
+    assert [i["id"] for i in filtered.fact["items"]] == [a["budget"]["id"]]
+    assert filtered.fact["total"] == 1
+    assert b["id"] != a["budget"]["id"]
+
+
+async def test_pause_blank_reason_uses_dedicated_error_code(repo: FakeRepo, facts: FakeFacts) -> None:
+    bid = (await _create(repo, facts, VIEWER_AGENT_A))["budget"]["id"]
+    with pytest.raises(InvalidArgument) as excinfo:
+        await PauseTrialBudget(repo, facts).execute(VIEWER_AGENT_A, bid, reason="   ", now=NOW)
+    assert excinfo.value.code == "strategy.trial_budget.reason_required"
+
+
+async def test_evaluate_rejects_min_sample_above_journal_bound(repo: FakeRepo, facts: FakeFacts) -> None:
+    bid = (await _create(repo, facts, VIEWER_AGENT_A))["budget"]["id"]
+    with pytest.raises(InvalidArgument) as excinfo:
+        await EvaluateTrialBudget(
+            repo, facts, FakeJournalRepo(), FakeJournalFacts()
+        ).execute(VIEWER_AGENT_A, bid, policy={"min_sample": 101}, now=NOW)
+    assert excinfo.value.code == "strategy.trial_budget.invalid_policy"
+
+
+async def test_evaluate_expires_deadline_and_surfaces_expired_status(repo: FakeRepo, facts: FakeFacts) -> None:
+    bid = (await _create(repo, facts, VIEWER_AGENT_A, deadline_at=NOW + timedelta(hours=1)))["budget"]["id"]
+    later = NOW + timedelta(hours=2)
+
+    class _EmptyStats:
+        ok: bool = True
+        fact: ClassVar[dict[str, Any]] = {"stats": {"groups": []}}
+        as_of = later
+
+    from app.strategy.application import trial_budgets as app_mod
+
+    class _FakeJournalStats:
+        def __init__(self, repository: Any, journal_facts: Any) -> None:
+            pass
+
+        async def execute(self, viewer: Any, **kwargs: Any) -> Any:
+            return _EmptyStats()
+
+    original = app_mod.JournalStats
+    app_mod.JournalStats = _FakeJournalStats  # type: ignore[misc]
+    try:
+        result = await EvaluateTrialBudget(
+            repo, facts, FakeJournalRepo(), FakeJournalFacts(), replay_runner=None
+        ).execute(VIEWER_AGENT_A, bid, now=later)
+    finally:
+        app_mod.JournalStats = original  # type: ignore[misc]
+    assert result.fact["budget"]["status"] == "expired"
+    assert result.fact["evaluation"]["effective_status"] == "expired"
+    assert result.fact["evaluation"]["recommendation"] == "pause"

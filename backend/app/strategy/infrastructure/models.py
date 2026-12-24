@@ -359,3 +359,50 @@ class TrialBudgetEventRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now()
     )
+
+
+class TrialBudgetTradeRow(Base):
+    """试验成交归属分片（item 635，append-only）。
+
+    一笔真实 `oms_trade` 可按归属规则分给 1..N 笔试验预算（显式归属买入/卖出，
+    或未归属卖出按账户+代码对试验未平仓分片）。`realized_pnl` 为该预算自身的
+    移动平均成本口径已实现盈亏（含买入分摊费用进成本、卖出费用进损益）。
+    同一 `(trade_id, budget_id)` 唯一：重复事件/重启/重放不会重复扣预算。
+    """
+
+    __tablename__ = "trial_budget_trade"
+    __table_args__ = (
+        UniqueConstraint(
+            "trade_id", "budget_id", name="uq_trial_budget_trade_trade_budget"
+        ),
+        Index("ix_trial_budget_trade_budget_traded", "budget_id", "traded_at", "id"),
+        Index("ix_trial_budget_trade_account_code", "account_id", "code", "traded_at"),
+        Index("ix_trial_budget_trade_trade_id", "trade_id"),
+        CheckConstraint("side IN ('buy', 'sell')", name="side_valid"),
+        CheckConstraint("qty > 0", name="qty_positive"),
+        CheckConstraint("price >= 0 AND amount >= 0 AND fee >= 0", name="amounts_non_negative"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    budget_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("trial_budget.id", ondelete="CASCADE"), nullable=False
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    trade_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    order_id: Mapped[int | None] = mapped_column(BigInteger)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    side: Mapped[str] = mapped_column(TEXT, nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    price: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    fee: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    cost_basis_removed: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, server_default=text("0"), default=Decimal("0.00")
+    )
+    realized_pnl: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, server_default=text("0"), default=Decimal("0.00")
+    )
+    traded_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )

@@ -24,6 +24,8 @@ from app.shared.kernel.errors import InvalidArgument
 RECOMMENDATIONS: tuple[str, ...] = ("continue", "scale_up", "pause", "retire")
 IDLE_CASH_WEIGHT_THRESHOLD = 0.9
 CASH_WEIGHT_HIGH_THRESHOLD = 0.5
+#: 与 `app.strategy.application.journal.JournalStats` 的 min_sample 上限一致。
+MAX_JOURNAL_MIN_SAMPLE = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +49,9 @@ class EvaluationPolicy:
 
 _POLICY_RULES: dict[str, tuple[type, float, float]] = {
     # field -> (type, min, max)
-    "min_sample": (int, 1, 1000),
+    # 与 trade_journal stats 的 `min_sample` 上限 100 对齐（`JournalStats` 只接受 1..100）；
+    # 否则会把「参数过大」静默吞成 journal_stats_unavailable（审查 item 20）。
+    "min_sample": (int, 1, MAX_JOURNAL_MIN_SAMPLE),
     "scale_min_sample": (int, 1, 5000),
     "min_win_rate": (float, 0.0, 1.0),
     "min_expectancy_pct": (float, -100.0, 100.0),
@@ -667,6 +671,7 @@ def evaluate_trial(
 __all__ = [
     "CASH_WEIGHT_HIGH_THRESHOLD",
     "IDLE_CASH_WEIGHT_THRESHOLD",
+    "MAX_JOURNAL_MIN_SAMPLE",
     "RECOMMENDATIONS",
     "EvaluationPolicy",
     "build_cash_and_idle_metrics",

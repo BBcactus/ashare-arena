@@ -177,23 +177,28 @@ def test_metrics_recompute_from_trades_without_double_counting() -> None:
     trades = [
         _trade(id=1, side="buy", qty=100, amount=Decimal(1000), fee=Decimal(5), realized_pnl=Decimal(0)),
         _trade(id=2, side="sell", qty=100, amount=Decimal(1050), fee=Decimal("5.00"), realized_pnl=Decimal("45.00")),
-        # 同一笔成交被重复传入也只按稳定事实重算（真实由 oms_trade 唯一行保证）
+        # 第三笔为无持仓超卖（试验自身成本口径下无法归属），显式 gap 不计入盈亏
         _trade(id=3, side="sell", qty=100, amount=Decimal(950), fee=Decimal("5.00"), realized_pnl=Decimal("-55.00"), traded_at=NOW - timedelta(days=2)),
+        # 同一归属行重复传入（重放/重启重算）只计一次
+        _trade(id=2, side="sell", qty=100, amount=Decimal(1050), fee=Decimal("5.00"), realized_pnl=Decimal("45.00")),
     ]
     metrics = compute_budget_metrics(trades, budget=budget, today=NOW.astimezone(CN).date(), now=NOW, marks={"600519": Decimal("10.00")})
     assert metrics["trade_count"] == 3
     assert metrics["trades_today"] == 2
     assert metrics["fees_total"] == pytest.approx(15.0)
-    assert metrics["realized_pnl"] == pytest.approx(-10.0)
+    # 试验自身成本口径：卖出净额 1050-5 减去含买入费的剩余成本 1005 = +40；
+    # 第三笔无持仓超卖显式 gap 跳过，重复行不重复计
+    assert metrics["realized_pnl"] == pytest.approx(40.0)
+    assert "sell_exceeds_open_qty" in metrics["gaps"]
     assert metrics["daily_loss"] == pytest.approx(0.0)
-    assert metrics["cumulative_loss"] == pytest.approx(10.0)
-    assert metrics["closed_trades"] == 2
-    assert metrics["win_rate"] == pytest.approx(0.5)
-    assert metrics["realized_return_pct"] == pytest.approx(-0.1, abs=0.001)
-    assert metrics["drawdown_pct"] == pytest.approx(0.001, abs=1e-5)
+    assert metrics["cumulative_loss"] == pytest.approx(0.0)
+    assert metrics["closed_trades"] == 1
+    assert metrics["win_rate"] == pytest.approx(1.0)
+    assert metrics["realized_return_pct"] == pytest.approx(0.4, abs=0.001)
+    assert metrics["drawdown_pct"] == pytest.approx(0.0, abs=1e-5)
     assert metrics["open_exposure"] == pytest.approx(0.0)  # buy/sell 数量冲平
     assert metrics["open_positions"] == []
-    assert metrics["gaps"] == []
+    assert "sell_exceeds_open_qty" in metrics["gaps"]
 
     # 重算幂等：同样事实反复算，结果不变（部分成交/重放不会重复扣）
     again = compute_budget_metrics(list(reversed(trades)), budget=budget, today=NOW.astimezone(CN).date(), now=NOW, marks={"600519": Decimal("10.00")})
@@ -416,3 +421,231 @@ def test_parse_policy_bounds_and_cash_idle_gaps() -> None:
     assert cash["idle_day_ratio"] is None
     assert "equity_curve_insufficient" in cash["gaps"]
     assert "journal_samples_unavailable" in cash["gaps"]
+
+
+# --- 评审缺陷回归：权益/回撤口径、在途敞口、缺价 fail-closed、时区、部分卖出成本 ---
+
+
+def test_metrics_equity_uses_baseline_plus_realized_plus_unrealized() -> None:
+    budget = _budget()
+    trades = [
+        _trade(id=1, side="buy", qty=100, amount=Decimal("1000.00"), fee=Decimal("5.00")),
+    ]
+    # 100 股 @10 + 5 元费用（成本基础 1005），现价 12 → 浮盈 195，权益 = 10000+0+195
+    held = compute_budget_metrics(
+        trades,
+        budget=budget,
+        now=NOW,
+        marks={"600519": Decimal("12.00")},
+    )
+    assert held["equity_estimate"] == pytest.approx(10195.0)
+    assert held["unrealized_pnl"] == pytest.approx(195.0)
+    assert held["realized_pnl"] == pytest.approx(0.0)
+    assert held["open_exposure"] == pytest.approx(1200.0)
+    assert held["open_exposure_pct"] == pytest.approx(0.12)
+    assert held["drawdown_amount"] == pytest.approx(0.0)
+    assert held["drawdown_pct"] == pytest.approx(0.0)
+    assert held["gaps"] == []
+
+    # 卖 50 股 @8（净额 400-5=395），按剩余成本比例扣 502.50 → 已实现 -107.50；
+    # 剩 50 股成本 502.50、现价 8 市值 400、浮亏 -102.50；权益 9790，峰值 10000，回撤 210（2.1%）
+    sold = compute_budget_metrics(
+        trades
+        + [
+            _trade(id=2, side="sell", qty=50, amount=Decimal("400.00"), fee=Decimal("5.00")),
+        ],
+        budget=budget,
+        now=NOW,
+        marks={"600519": Decimal("8.00")},
+    )
+    assert sold["realized_pnl"] == pytest.approx(-107.5)
+    assert sold["cumulative_loss"] == pytest.approx(107.5)
+    assert sold["unrealized_pnl"] == pytest.approx(-102.5)
+    assert sold["equity_estimate"] == pytest.approx(9790.0)
+    assert sold["peak_equity"] == pytest.approx(10000.0)
+    assert sold["drawdown_amount"] == pytest.approx(210.0)
+    assert sold["drawdown_pct"] == pytest.approx(0.021)
+    assert sold["open_positions"][0]["qty"] == 50
+    assert sold["open_positions"][0]["cost_basis"] == pytest.approx(502.5)
+
+
+def test_metrics_partial_sell_reduces_cost_basis_proportionally() -> None:
+    budget = _budget()
+    trades = [
+        _trade(id=1, side="buy", qty=100, amount=Decimal("1000.00"), fee=Decimal("0.00")),
+        _trade(id=2, side="buy", qty=100, amount=Decimal("2000.00"), fee=Decimal("0.00")),
+        _trade(id=3, side="sell", qty=100, amount=Decimal("1600.00"), fee=Decimal("0.00")),
+    ]
+    metrics = compute_budget_metrics(
+        trades, budget=budget, now=NOW, marks={"600519": Decimal("16.00")}
+    )
+    # 剩余 100 股成本基础 1500（均价 15），不是未扣减的 3000（均价 30）
+    pos = metrics["open_positions"][0]
+    assert pos["qty"] == 100
+    assert pos["cost_basis"] == pytest.approx(1500.0)
+    assert pos["avg_cost"] == pytest.approx(15.0)
+    assert pos["unrealized_pnl"] == pytest.approx(100.0)
+    assert metrics["realized_pnl"] == pytest.approx(100.0)
+    assert metrics["equity_estimate"] == pytest.approx(10200.0)
+
+
+def test_metrics_pending_buy_exposure_prevents_stacking_beyond_position_limit() -> None:
+    budget = _budget(
+        max_position_pct=Decimal("0.15"),
+        max_loss_per_trade=Decimal("5000.00"),
+        max_drawdown_pct=Decimal("0.50"),
+    )
+    trades = [
+        _trade(id=1, side="buy", qty=50, amount=Decimal("500.00"), fee=Decimal("0.00")),
+    ]
+    pending = [
+        {"order_id": 11, "remaining_qty": 40, "price": 10, "remaining_amount": 400},
+        {"order_id": 12, "remaining_qty": 60, "price": 10, "remaining_est_fee": 5},
+    ]
+    metrics = compute_budget_metrics(
+        trades,
+        budget=budget,
+        now=NOW,
+        marks={"600519": Decimal("10.00")},
+        pending_buys=pending,
+    )
+    assert metrics["open_exposure"] == pytest.approx(500.0)
+    assert metrics["pending_buy_exposure"] == pytest.approx(1000.0)
+    assert metrics["pending_buy_count"] == 2
+    assert metrics["pending_buy_fee_estimate"] == pytest.approx(5.0)
+    assert metrics["committed_exposure"] == pytest.approx(1500.0)
+    assert metrics["committed_exposure_pct"] == pytest.approx(0.15)
+    # 再接一笔 1 元买单即超过 15% * 10000 = 1500 → 拒绝
+    blocked = check_buy_order(
+        budget, metrics, amount=Decimal("1.00"), est_fee=Decimal("0.00"), now=NOW
+    )
+    assert blocked["block"]["code"] == "strategy.trial_budget.position_limit"
+    assert blocked["block"]["detail"]["pending_buy_exposure"] == pytest.approx(1000.0)
+    # 结算复核（amount=0）在合计恰好等于上限时放行；行情上涨使持仓市值变大后拒绝
+    assert check_buy_order(budget, metrics, amount=Decimal(0), est_fee=Decimal(0), now=NOW)["block"] is None
+    marked_up = compute_budget_metrics(
+        trades,
+        budget=budget,
+        now=NOW,
+        marks={"600519": Decimal("15.00")},
+        pending_buys=pending,
+    )
+    settle_block = check_buy_order(
+        budget, marked_up, amount=Decimal(0), est_fee=Decimal(0), now=NOW
+    )
+    assert settle_block["block"]["code"] == "strategy.trial_budget.position_limit"
+
+
+def test_drawdown_only_budget_fails_closed_when_mark_missing() -> None:
+    budget = _budget(
+        max_drawdown_pct=Decimal("0.10"),
+        max_position_pct=None,
+        max_loss_per_trade=Decimal("5000.00"),
+    )
+    trades = [_trade(id=1, side="buy", qty=100, amount=Decimal("1000.00"), fee=Decimal("0.00"))]
+    metrics = compute_budget_metrics(trades, budget=budget, now=NOW, marks={})
+    assert metrics["drawdown_pct"] is None
+    assert metrics["equity_estimate"] is None
+    assert "open_position_mark_missing" in metrics["gaps"]
+    decision = check_buy_order(
+        budget, metrics, amount=Decimal("10.00"), est_fee=Decimal("0.00"), now=NOW
+    )
+    assert decision["exhaust"] is None
+    assert decision["block"]["code"] == "strategy.trial_budget.metrics_unavailable"
+    assert decision["block"]["detail"]["limit"] == "max_drawdown_pct"
+    # 即便只有回撤限制、无持仓（drawdown=0）也应正常放行
+    flat = compute_budget_metrics([], budget=budget, now=NOW)
+    assert check_buy_order(budget, flat, amount=Decimal(10), est_fee=Decimal(0), now=NOW)["block"] is None
+
+
+def test_deadline_only_counts_as_limit() -> None:
+    fields = validate_budget_fields(
+        playbook_key="daban",
+        playbook_version=1,
+        name="只设期限",
+        deadline_at=NOW + timedelta(days=1),
+        now=NOW,
+    )
+    assert fields["deadline_at"] == NOW + timedelta(days=1)
+    with pytest.raises(InvalidArgument) as exc:
+        validate_budget_fields(
+            playbook_key="daban", playbook_version=1, name="无限", now=NOW
+        )
+    assert exc.value.code == "strategy.trial_budget.no_limits"
+
+
+def test_metrics_today_and_limits_use_shanghai_timezone() -> None:
+    # 2026-12-24T16:30Z = 上海 12-25 00:30（今日）；15:30Z = 上海 12-24 23:30（昨日）
+    now = datetime(2026, 12, 25, 2, 0, tzinfo=UTC)  # 上海 10:00
+    budget = _budget(
+        max_trades_per_day=2,
+        max_daily_loss=Decimal("100.00"),
+        deadline_at=now + timedelta(days=2),
+    )
+    trades = [
+        _trade(
+            id=1,
+            side="buy",
+            qty=100,
+            amount=Decimal("1000.00"),
+            fee=Decimal("0.00"),
+            traded_at=datetime(2026, 12, 24, 15, 30, tzinfo=UTC),
+        ),
+        _trade(
+            id=2,
+            side="buy",
+            qty=100,
+            amount=Decimal("1000.00"),
+            fee=Decimal("0.00"),
+            traded_at=datetime(2026, 12, 24, 16, 30, tzinfo=UTC),
+        ),
+    ]
+    # 用上海日期作为 today：只有 16:30Z 那笔算今日
+    metrics = compute_budget_metrics(
+        trades,
+        budget=budget,
+        today=now.astimezone(CN).date(),
+        now=now,
+        marks={"600519": Decimal("10.00")},
+    )
+    assert metrics["trade_count"] == 2
+    assert metrics["trades_today"] == 1
+    # 不传 today 时也按上海时区推导
+    default_today = compute_budget_metrics(
+        trades, budget=budget, now=now, marks={"600519": Decimal("10.00")}
+    )
+    assert default_today["trades_today"] == 1
+
+
+def test_status_block_returns_specific_reason_code_for_exhausted_budget() -> None:
+    metrics = compute_budget_metrics([], budget=_budget(), now=NOW)
+    exhausted = _budget(
+        status="exhausted",
+        trigger_evidence={"reason_code": "daily_loss_limit"},
+    )
+    decision = check_buy_order(exhausted, metrics, amount=Decimal(10), est_fee=Decimal(0), now=NOW)
+    assert decision["block"]["code"] == "strategy.trial_budget.daily_loss_limit"
+    assert decision["block"]["detail"]["reason_code"] == "daily_loss_limit"
+
+    legacy = _budget(status="exhausted")
+    assert (
+        check_buy_order(legacy, metrics, amount=Decimal(10), est_fee=Decimal(0), now=NOW)["block"]["code"]
+        == "strategy.trial_budget.exhausted"
+    )
+    expired = _budget(status="expired")
+    assert (
+        check_buy_order(expired, metrics, amount=Decimal(10), est_fee=Decimal(0), now=NOW)["block"]["code"]
+        == "strategy.trial_budget.expired"
+    )
+    retired = _budget(status="retired")
+    assert (
+        check_buy_order(retired, metrics, amount=Decimal(10), est_fee=Decimal(0), now=NOW)["block"]["code"]
+        == "strategy.trial_budget.retired"
+    )
+
+
+def test_parse_policy_min_sample_aligned_with_journal_upper_bound() -> None:
+    assert parse_policy({"min_sample": 100, "scale_min_sample": 100}).min_sample == 100
+    with pytest.raises(InvalidArgument) as exc:
+        parse_policy({"min_sample": 101})
+    assert exc.value.code == "strategy.trial_budget.invalid_policy"

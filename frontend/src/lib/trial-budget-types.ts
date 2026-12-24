@@ -86,12 +86,22 @@ export interface BudgetMetrics {
   expectancy_pct: number | null;
   realized_return_pct: number | null;
   realized_equity?: number;
-  open_positions: number;
+  /** 持仓市值合计（缺行情时 null，不按 0）。 */
   open_exposure: number | null;
   open_exposure_pct: number | null;
+  /** 在途未成交买单的剩余敞口（按限价，不含费用估算）。 */
+  pending_buy_exposure?: number;
+  pending_buy_count?: number;
+  pending_buy_fee_estimate?: number;
+  /** 持仓敞口 + 在途买单敞口。 */
+  committed_exposure?: number | null;
+  committed_exposure_pct?: number | null;
+  unrealized_pnl?: number | null;
   equity_estimate?: number | null;
-  drawdown_amount: number;
-  drawdown_pct: number;
+  peak_equity?: number | null;
+  drawdown_amount: number | null;
+  /** 回撤比例（0–1）；缺行情无法求值时为 null。 */
+  drawdown_pct: number | null;
   gaps?: string[];
 }
 
@@ -139,6 +149,7 @@ export interface TrialBudgetUpdateInput {
   max_trades_total?: number | null;
   max_trades_per_day?: number | null;
   deadline_at?: string | null;
+  clear_fields?: string[];
   reason?: string | null;
 }
 
@@ -179,6 +190,7 @@ export interface TrialBudgetTransitionFact {
   budget: TrialBudget;
   changed: boolean;
   idempotent_replay: boolean;
+  cancelled_order_ids?: number[];
 }
 
 export interface TrialBudgetUpdateFact {
@@ -234,7 +246,12 @@ export interface TrialEvaluation {
     gap?: string | null;
   };
   cash_and_idle: Record<string, unknown>;
-  reasons: { code: string; text: string }[];
+  /** 评价依据（`expectancy_pct`/`total_return_pct`/`win_rate` 为百分数/比例，见后端口径）。 */
+  reasons: {
+    code: string;
+    message: string;
+    data?: Record<string, unknown>;
+  }[];
   suggested_adjustment: Record<string, unknown> | null;
   gaps: string[];
   no_forced_trading: boolean;

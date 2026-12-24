@@ -171,6 +171,36 @@ export function MePage() {
   const roleItems = roles.data?.fact?.items ?? [];
   const playbookItems = playbooks.data?.fact?.items ?? [];
   const trialBudgetItems = trialBudgets.data?.fact?.items ?? [];
+  const trialBudgetTotal =
+    trialBudgets.data?.fact?.total ?? trialBudgetItems.length;
+  const trialBudgetTruncated = trialBudgetTotal > trialBudgetItems.length;
+  const trialBudgetActive = useQuery({
+    queryKey: ["strategy", "trial-budgets", "count", "active"],
+    queryFn: () => listTrialBudgets({ status: "active", limit: 1 }),
+    enabled: trialBudgetTruncated,
+    staleTime: 60_000,
+  });
+  const trialBudgetPaused = useQuery({
+    queryKey: ["strategy", "trial-budgets", "count", "paused"],
+    queryFn: () => listTrialBudgets({ status: "paused", limit: 1 }),
+    enabled: trialBudgetTruncated,
+    staleTime: 60_000,
+  });
+  const trialBudgetActiveCount = trialBudgetTruncated
+    ? trialBudgetActive.data?.fact?.total
+    : trialBudgetItems.filter((item) => item.status === "active").length;
+  const trialBudgetPausedCount = trialBudgetTruncated
+    ? trialBudgetPaused.data?.fact?.total
+    : trialBudgetItems.filter((item) => item.status === "paused").length;
+  const trialBudgetStoppedCount =
+    trialBudgetActiveCount != null && trialBudgetPausedCount != null
+      ? Math.max(0, trialBudgetTotal - trialBudgetActiveCount - trialBudgetPausedCount)
+      : trialBudgetItems.filter(
+          (item) => item.status !== "active" && item.status !== "paused",
+        ).length;
+  const trialBudgetCountPending =
+    trialBudgetTruncated &&
+    (trialBudgetActiveCount == null || trialBudgetPausedCount == null);
   const journalCounts = journalCardCounts(
     journals.data?.fact ?? { items: [], total: 0 },
   );
@@ -389,21 +419,20 @@ export function MePage() {
           icon={<ShieldAlert className="size-4" />}
           title="试验预算"
           stats={[
-            { label: "总数", value: String(trialBudgetItems.length) },
+            { label: "总数", value: String(trialBudgetTotal) },
             {
               label: "进行中",
-              value: String(
-                trialBudgetItems.filter((item) => item.status === "active")
-                  .length,
-              ),
+              value:
+                trialBudgetCountPending || trialBudgetActiveCount == null
+                  ? "—"
+                  : String(trialBudgetActiveCount),
             },
             {
               label: "已停用",
-              value: String(
-                trialBudgetItems.filter(
-                  (item) => item.status !== "active" && item.status !== "paused",
-                ).length,
-              ),
+              value:
+                trialBudgetCountPending
+                  ? "—"
+                  : String(trialBudgetStoppedCount),
             },
           ]}
         />

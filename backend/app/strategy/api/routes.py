@@ -1061,11 +1061,29 @@ class TrialBudgetUpdateBody(BaseModel):
     max_trades_total: int | None = Field(None, ge=1)
     max_trades_per_day: int | None = Field(None, ge=1)
     deadline_at: datetime | None = None
+    clear_fields: list[str] | None = Field(
+        None,
+        description="显式清空的可选上限字段名列表（至少保留一条上限；name/playbook_version 不可清空）",
+    )
     reason: str | None = Field(None, max_length=500, description="调整原因（写入 updated 事件）")
 
 
+_TRIAL_BUDGET_CLEARABLE_FIELDS = frozenset(
+    {
+        "max_loss_per_trade",
+        "max_daily_loss",
+        "max_cumulative_loss",
+        "max_drawdown_pct",
+        "max_position_pct",
+        "max_trades_total",
+        "max_trades_per_day",
+        "deadline_at",
+    }
+)
+
+
 class TrialBudgetReasonBody(BaseModel):
-    reason: str = Field(..., max_length=500, description="暂停/退役原因")
+    reason: str = Field(..., min_length=1, max_length=500, description="暂停/退役原因（必填）")
 
 
 class TrialBudgetResumeBody(BaseModel):
@@ -1154,6 +1172,8 @@ async def list_trial_budgets(
         limit=limit,
         offset=offset,
     )
+    # 列表入口会惰性迁移已到期的 active 预算（写 expired 事件），需提交事务
+    await session.commit()
     return api_ok(result.to_dict())
 
 
@@ -1167,6 +1187,8 @@ async def get_trial_budget(
     result = await GetTrialBudget(
         SqlTrialBudgetRepository(session), _trial_facts(session)
     ).execute(_journal_viewer(actor), budget_id, include_events=True)
+    # 读入口会惰性迁移到期的 active 预算为 expired（写事件），提交以落地
+    await session.commit()
     return api_ok(result.to_dict())
 
 
@@ -1193,12 +1215,26 @@ async def update_trial_budget(
     ):
         if field in body.model_fields_set:
             fields[field] = getattr(body, field)
+    for field in body.clear_fields or []:
+        if field not in _TRIAL_BUDGET_CLEARABLE_FIELDS:
+            raise InvalidArgument(
+                f"字段 {field} 不支持清空（仅可选上限/期限可清空）",
+                code="strategy.trial_budget.invalid_clear_field",
+                detail={"field": field},
+            )
+        if field in fields and fields[field] is not None:
+            raise InvalidArgument(
+                f"字段 {field} 不能同时设值与清空",
+                code="strategy.trial_budget.conflicting_update",
+                detail={"field": field},
+            )
+        fields[field] = None
     result = await UpdateTrialBudget(
         SqlTrialBudgetRepository(session), _trial_facts(session)
     ).execute(_journal_viewer(actor), budget_id, reason=body.reason, **fields)
-    await session.commit()
     fact = result.fact or {}
     budget_payload = fact.get("budget") or {}
+    # 更新事件 + 审计 + 业务写同一事务：审计失败则整体回滚，不留「无审计的更新」
     await _audit(
         session,
         actor,
@@ -1207,6 +1243,7 @@ async def update_trial_budget(
         subject_id=str(budget_id),
         detail={
             "changed_fields": fact.get("changed_fields"),
+            "clear_fields": body.clear_fields,
             "reason": body.reason,
             "status": budget_payload.get("status"),
         },
@@ -1327,4 +1364,6 @@ async def evaluate_trial_budget(
         policy=(body.policy if body else None),
         include_replay=(body.include_replay if body else True),
     )
+    # 评价入口同样会惰性迁移到期预算
+    await session.commit()
     return api_ok(result.to_dict())

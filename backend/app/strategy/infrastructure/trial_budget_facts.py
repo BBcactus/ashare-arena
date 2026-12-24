@@ -14,19 +14,36 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.infrastructure.models import Agent, UserAccount
-from app.strategy.infrastructure.models import PlaybookRow, PlaybookVersionRow
+from app.strategy.infrastructure.models import PlaybookRow, PlaybookVersionRow, TrialBudgetTradeRow
 from app.trading.infrastructure.models import (
     AccountEquityDaily,
     AgentAccountBinding,
     CapitalAccount,
     OmsOrder,
     OmsPosition,
-    OmsTrade,
 )
 
 
 def _f(value: Decimal | float | None) -> float | None:
     return float(value) if value is not None else None
+
+
+def _allocation_payload(row: TrialBudgetTradeRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "budget_id": row.budget_id,
+        "trade_id": row.trade_id,
+        "order_id": row.order_id,
+        "side": row.side,
+        "code": row.code,
+        "price": float(row.price),
+        "qty": int(row.qty),
+        "amount": float(row.amount),
+        "fee": float(row.fee),
+        "cost_basis_removed": float(row.cost_basis_removed or 0),
+        "realized_pnl": float(row.realized_pnl or 0),
+        "traded_at": row.traded_at,
+    }
 
 
 class SqlTrialBudgetFacts:
@@ -233,31 +250,87 @@ class SqlTrialBudgetFacts:
     async def trial_trades(
         self, account_id: UUID, trial_budget_id: int
     ) -> list[dict[str, Any]]:
-        stmt = (
-            select(OmsTrade, OmsOrder.trial_budget_id)
-            .join(OmsOrder, OmsTrade.order_id == OmsOrder.id)
-            .where(
-                OmsTrade.account_id == account_id,
-                OmsOrder.trial_budget_id == trial_budget_id,
+        """试验归属成交分片（`trial_budget_trade`），按成交时间升序重算指标。"""
+        rows = (
+            await self._session.execute(
+                select(TrialBudgetTradeRow)
+                .where(
+                    TrialBudgetTradeRow.account_id == account_id,
+                    TrialBudgetTradeRow.budget_id == trial_budget_id,
+                )
+                .order_by(
+                    TrialBudgetTradeRow.traded_at.asc(), TrialBudgetTradeRow.id.asc()
+                )
             )
-            .order_by(OmsTrade.traded_at.asc(), OmsTrade.id.asc())
-        )
-        rows = (await self._session.execute(stmt)).all()
-        return [
-            {
-                "id": trade.id,
-                "order_id": trade.order_id,
-                "side": trade.side,
-                "code": trade.code,
-                "price": float(trade.price),
-                "qty": int(trade.qty),
-                "amount": float(trade.amount),
-                "fee": float(trade.fee),
-                "realized_pnl": float(trade.realized_pnl or 0),
-                "traded_at": trade.traded_at,
-            }
-            for trade, _ in rows
-        ]
+        ).scalars().all()
+        return [_allocation_payload(row) for row in rows]
+
+    async def trial_allocations_for_code(
+        self, account_id: UUID, code: str
+    ) -> list[dict[str, Any]]:
+        """账户+代码的全部试验成交归属（跨预算，按时间升序），用于归属卖单 FIFO。"""
+        rows = (
+            await self._session.execute(
+                select(TrialBudgetTradeRow)
+                .where(
+                    TrialBudgetTradeRow.account_id == account_id,
+                    TrialBudgetTradeRow.code == code,
+                )
+                .order_by(
+                    TrialBudgetTradeRow.traded_at.asc(), TrialBudgetTradeRow.id.asc()
+                )
+            )
+        ).scalars().all()
+        return [_allocation_payload(row) for row in rows]
+
+    async def trial_allocations_for_trade(
+        self, trade_id: int
+    ) -> list[dict[str, Any]]:
+        """某笔成交已写入的归属分片（重复事件/重放幂等检查）。"""
+        rows = (
+            await self._session.execute(
+                select(TrialBudgetTradeRow)
+                .where(TrialBudgetTradeRow.trade_id == trade_id)
+                .order_by(TrialBudgetTradeRow.id.asc())
+            )
+        ).scalars().all()
+        return [_allocation_payload(row) for row in rows]
+
+    async def trial_pending_buys(
+        self, account_id: UUID, trial_budget_id: int
+    ) -> list[dict[str, Any]]:
+        """同预算在途未成交买单的剩余敞口（含部分成交剩余；限价×剩余数量）。"""
+        rows = (
+            await self._session.execute(
+                select(OmsOrder)
+                .where(
+                    OmsOrder.account_id == account_id,
+                    OmsOrder.trial_budget_id == trial_budget_id,
+                    OmsOrder.side == "buy",
+                    OmsOrder.status.in_(("submitted", "partial")),
+                )
+                .order_by(OmsOrder.id.asc())
+            )
+        ).scalars().all()
+        out: list[dict[str, Any]] = []
+        for order in rows:
+            remaining = int(order.qty) - int(order.filled_qty or 0)
+            if remaining <= 0 or int(order.qty) <= 0:
+                continue
+            price = Decimal(order.price)
+            amount = (price * remaining).quantize(Decimal("0.01"))
+            est_fee = Decimal(order.est_fee or 0) * Decimal(remaining) / Decimal(order.qty)
+            out.append(
+                {
+                    "order_id": order.id,
+                    "code": order.code,
+                    "remaining_qty": remaining,
+                    "price": float(price),
+                    "remaining_amount": float(amount.quantize(Decimal("0.01"))),
+                    "remaining_est_fee": float(est_fee.quantize(Decimal("0.01"))),
+                }
+            )
+        return out
 
     async def equity_curve(
         self, account_id: UUID, *, limit: int = 60

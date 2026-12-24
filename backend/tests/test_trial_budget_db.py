@@ -420,7 +420,6 @@ async def test_guard_db_limits_auto_stop_idempotency_and_expiry(
 ) -> None:
     from app.shared.kernel.errors import Conflict, InvalidArgument
     from app.strategy.infrastructure.trial_budget_guard import SqlTrialBudgetGuard
-    from app.trading.infrastructure.models import OmsOrder, OmsTrade
 
     await _create_playbook(api_client, env)
     created = await api_client.post(
@@ -476,44 +475,43 @@ async def test_guard_db_limits_auto_stop_idempotency_and_expiry(
             )
         assert excinfo.value.code == "strategy.trial_budget.per_trade_limit"
 
-        # 写入一笔归属该试验的成交（已实现亏损 -50 > 累计上限 30）
+        # 写入归属该试验的成交分片：买 2000+费5，卖 1000-费5.5 → 已实现 -1010.5 > 累计上限 30
+        from app.strategy.infrastructure.models import TrialBudgetTradeRow
+
         account_id = env.a_account
-        order = OmsOrder(
-            account_id=account_id,
-            agent_id=env.a.agent_id,
-            code="600519",
-            side="sell",
-            price=Decimal("10.00"),
-            qty=100,
-            filled_qty=100,
-            filled_amount=Decimal("1000.00"),
-            est_fee=Decimal("5.00"),
-            status="filled",
-            trial_budget_id=bid,
-            playbook_key=env.playbook_key,
-            playbook_version=1,
-            submitted_at=now - timedelta(minutes=2),
-            filled_at=now - timedelta(minutes=1),
-        )
-        session.add(order)
-        await session.flush()
-        session.add(
-            OmsTrade(
-                order_id=order.id,
-                account_id=account_id,
-                code="600519",
-                side="sell",
-                price=Decimal("10.00"),
-                qty=100,
-                amount=Decimal("1000.00"),
-                fee=Decimal("5.51"),
-                commission=Decimal("5.00"),
-                stamp_tax=Decimal("0.50"),
-                transfer_fee=Decimal("0.01"),
-                realized_pnl=Decimal("-50.00"),
-                traded_at=now - timedelta(minutes=1),
-                match_type="continuous",
-            )
+        session.add_all(
+            [
+                TrialBudgetTradeRow(
+                    budget_id=bid,
+                    account_id=account_id,
+                    trade_id=900001,
+                    order_id=900001,
+                    code="600519",
+                    side="buy",
+                    qty=100,
+                    price=Decimal("20.00"),
+                    amount=Decimal("2000.00"),
+                    fee=Decimal("5.00"),
+                    cost_basis_removed=Decimal("0.00"),
+                    realized_pnl=Decimal("0.00"),
+                    traded_at=now - timedelta(minutes=2),
+                ),
+                TrialBudgetTradeRow(
+                    budget_id=bid,
+                    account_id=account_id,
+                    trade_id=900002,
+                    order_id=900002,
+                    code="600519",
+                    side="sell",
+                    qty=100,
+                    price=Decimal("10.00"),
+                    amount=Decimal("1000.00"),
+                    fee=Decimal("5.50"),
+                    cost_basis_removed=Decimal("2005.00"),
+                    realized_pnl=Decimal("-1010.50"),
+                    traded_at=now - timedelta(minutes=1),
+                ),
+            ]
         )
         await session.flush()
         first = await guard.on_order_settled(
@@ -556,7 +554,7 @@ async def test_guard_db_limits_auto_stop_idempotency_and_expiry(
                 playbook_version=None,
                 now=now,
             )
-        assert excinfo.value.code == "strategy.trial_budget.exhausted"
+        assert excinfo.value.code == "strategy.trial_budget.cumulative_loss_limit"
         sell_attr = await guard.authorize_order(
             account_id=account_id,
             agent_id=env.a.agent_id,
@@ -646,3 +644,165 @@ async def test_trial_budget_evaluation_db_uses_real_journal_and_trades(
     d = detail.json()["data"]["fact"]
     assert d["metrics"]["trade_count"] == 0
     assert d["events"][0]["event_type"] == "created"
+
+
+async def test_trial_budget_update_clear_fields_event_and_single_txn_audit(
+    env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """更新契约：clear_fields 显式清空（不得与同字段设值并存、至少留一条）、
+    previous_values/new_values 事件、更新+审计单事务（审计失败回滚预算）。"""
+    await _create_playbook(api_client, env)
+    created = await api_client.post(
+        "/api/v1/strategy/trial-budgets",
+        headers=env.a.headers,
+        json={
+            "account_id": str(env.a_account),
+            "playbook_key": env.playbook_key,
+            "name": "清空试验",
+            "max_loss_per_trade": 200,
+            "max_daily_loss": 300,
+            "max_drawdown_pct": 0.2,
+        },
+    )
+    assert created.status_code == 200, created.text
+    bid = created.json()["data"]["fact"]["budget"]["id"]
+
+    # 冲突：同字段设值 + clear_fields
+    conflict = await api_client.put(
+        f"/api/v1/strategy/trial-budgets/{bid}",
+        headers=env.a.headers,
+        json={"max_daily_loss": 100, "clear_fields": ["max_daily_loss"]},
+    )
+    assert conflict.status_code == 422, conflict.text
+    assert "strategy.trial_budget.conflicting_update" in conflict.text
+
+    # 不可清空字段
+    bad = await api_client.put(
+        f"/api/v1/strategy/trial-budgets/{bid}",
+        headers=env.a.headers,
+        json={"clear_fields": ["name"]},
+    )
+    assert bad.status_code == 422, bad.text
+    assert "strategy.trial_budget.invalid_clear_field" in bad.text
+
+    # 全清空 → no_limits
+    empty = await api_client.put(
+        f"/api/v1/strategy/trial-budgets/{bid}",
+        headers=env.a.headers,
+        json={"clear_fields": ["max_loss_per_trade", "max_daily_loss", "max_drawdown_pct"]},
+    )
+    assert empty.status_code == 422, empty.text
+    assert "strategy.trial_budget.no_limits" in empty.text
+
+    # 合法清空两条 + 改单条；事件 previous/new 正确
+    updated = await api_client.put(
+        f"/api/v1/strategy/trial-budgets/{bid}",
+        headers=env.a.headers,
+        json={
+            "max_daily_loss": 150,
+            "clear_fields": ["max_loss_per_trade", "max_drawdown_pct"],
+            "reason": "收窄风险",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    fact = updated.json()["data"]["fact"]
+    assert fact["budget"]["max_loss_per_trade"] is None
+    assert fact["budget"]["max_drawdown_pct"] is None
+    assert fact["budget"]["max_daily_loss"] == 150.0
+    assert sorted(fact["changed_fields"]) == sorted(
+        ["max_loss_per_trade", "max_daily_loss", "max_drawdown_pct"]
+    )
+    detail = await api_client.get(
+        f"/api/v1/strategy/trial-budgets/{bid}", headers=env.a.headers
+    )
+    events = detail.json()["data"]["fact"]["events"]
+    updated_event = [e for e in events if e["event_type"] == "updated"][-1]
+    evidence = updated_event["evidence"]
+    assert evidence["previous_values"] == {
+        "max_loss_per_trade": 200.0,
+        "max_daily_loss": 300.0,
+        "max_drawdown_pct": 0.2,
+    }
+    assert evidence["new_values"] == {
+        "max_loss_per_trade": None,
+        "max_daily_loss": 150.0,
+        "max_drawdown_pct": None,
+    }
+
+    # 更新 + 审计同一事务：审计写失败时更新回滚（不留无审计修改）
+    from app.strategy.api import routes as strategy_routes
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("audit down")
+
+    monkeypatch.setattr(strategy_routes, "audit_record", _boom)
+    with pytest.raises(RuntimeError):
+        await api_client.put(
+            f"/api/v1/strategy/trial-budgets/{bid}",
+            headers=env.a.headers,
+            json={"max_daily_loss": 50},
+        )
+    monkeypatch.undo()
+    after = await api_client.get(
+        f"/api/v1/strategy/trial-budgets/{bid}", headers=env.a.headers
+    )
+    assert after.json()["data"]["fact"]["budget"]["max_daily_loss"] == 150.0
+
+
+async def test_trial_budget_expiry_lazy_via_http_and_no_revive(
+    env: Env, api_client: AsyncClient
+) -> None:
+    """到期惰性迁移：GET 先过期并提交终态事件（仅一次）；之后 PUT/Resume 不得复活。"""
+    await _create_playbook(api_client, env)
+    deadline = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    created = await api_client.post(
+        "/api/v1/strategy/trial-budgets",
+        headers=env.a.headers,
+        json={
+            "account_id": str(env.a_account),
+            "playbook_key": env.playbook_key,
+            "name": "到期试验",
+            "max_loss_per_trade": 100,
+            "deadline_at": deadline,
+        },
+    )
+    assert created.status_code == 200, created.text
+    bid = created.json()["data"]["fact"]["budget"]["id"]
+
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE trial_budget SET deadline_at = now() - interval '1 minute' WHERE id = :bid"),
+            {"bid": bid},
+        )
+        await session.commit()
+
+    first = await api_client.get(
+        f"/api/v1/strategy/trial-budgets/{bid}", headers=env.a.headers
+    )
+    assert first.status_code == 200, first.text
+    f = first.json()["data"]["fact"]
+    assert f["budget"]["status"] == "expired"
+    expired_events = [e for e in f["events"] if e["event_type"] == "expired"]
+    assert len(expired_events) == 1
+    assert expired_events[0]["reason_code"] == "deadline_reached"
+
+    second = await api_client.get(
+        f"/api/v1/strategy/trial-budgets/{bid}", headers=env.a.headers
+    )
+    assert [
+        e for e in second.json()["data"]["fact"]["events"] if e["event_type"] == "expired"
+    ] == expired_events
+
+    future = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    revive = await api_client.put(
+        f"/api/v1/strategy/trial-budgets/{bid}",
+        headers=env.a.headers,
+        json={"deadline_at": future},
+    )
+    assert revive.status_code == 409, revive.text
+    resume = await api_client.post(
+        f"/api/v1/strategy/trial-budgets/{bid}/resume",
+        headers=env.a.headers,
+        json={"reason": "想复活"},
+    )
+    assert resume.status_code == 409, resume.text

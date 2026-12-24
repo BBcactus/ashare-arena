@@ -229,6 +229,11 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "strategy.playbook.ai_draft": "AI 生成打法草稿",
     "strategy.journal.create": "新增交易日志",
     "strategy.journal.review": "复盘交易日志",
+    "strategy.trial_budget.create": "新建试验预算",
+    "strategy.trial_budget.update": "调整试验预算",
+    "strategy.trial_budget.pause": "暂停试验预算",
+    "strategy.trial_budget.resume": "恢复试验预算",
+    "strategy.trial_budget.retire": "退役试验预算",
     # ---- 选股（一句话请求 → agent 结构化回传，设计 §6）----
     "screen.request.create": "发起一句话选股请求",
     "screen.result.submit": "Agent 回传选股解析结果",

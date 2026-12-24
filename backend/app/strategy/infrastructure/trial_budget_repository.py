@@ -19,8 +19,10 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.strategy.domain.errors import TrialBudgetIdempotencyConflict
 from app.strategy.domain.trial_budget import TrialBudget
 from app.strategy.infrastructure.models import TrialBudgetEventRow, TrialBudgetRow
 
@@ -122,7 +124,20 @@ class SqlTrialBudgetRepository:
             created_by_id=budget.created_by_id,
         )
         self._session.add(row)
-        await self._session.flush()
+        try:
+            await self._session.flush()
+        except IntegrityError as exc:
+            # 并发同幂等键：唯一约束 (account_id, idempotency_key) 兜底。
+            # 由应用层回滚后重查返回既有试验（重放）；非幂等约束错误原样上抛。
+            if budget.idempotency_key is not None:
+                raise TrialBudgetIdempotencyConflict(
+                    "相同幂等键的试验预算正在并发创建，请重试",
+                    detail={
+                        "account_id": str(budget.account_id),
+                        "idempotency_key": budget.idempotency_key,
+                    },
+                ) from exc
+            raise
         await self._session.refresh(row)
         await self.add_event(
             row.id,
@@ -304,6 +319,88 @@ class SqlTrialBudgetRepository:
             )
         )
         await self._session.flush()
+
+    async def rollback(self) -> None:
+        """回滚当前事务（并发幂等冲突后重查既有行用）。"""
+        await self._session.rollback()
+
+    async def expire_due_budgets(
+        self,
+        *,
+        account_ids: builtins.list[UUID] | None = None,
+        account_id: UUID | None = None,
+        agent_id: UUID | None = None,
+        user_id: UUID | None = None,
+        playbook_key: str | None = None,
+        now: datetime,
+    ) -> int:
+        """对可见范围内已到 deadline 的 active 预算逐一惰性到期（锁内迁移）。"""
+        stmt = self._filtered(
+            select(TrialBudgetRow.id),
+            account_ids=account_ids,
+            account_id=account_id,
+            agent_id=agent_id,
+            user_id=user_id,
+            playbook_key=playbook_key,
+            status="active",
+        ).where(
+            TrialBudgetRow.deadline_at.is_not(None),
+            TrialBudgetRow.deadline_at <= now,
+        )
+        ids = list((await self._session.execute(stmt)).scalars().all())
+        from app.strategy.infrastructure.trial_budget_guard import SqlTrialBudgetGuard
+
+        guard = SqlTrialBudgetGuard(self._session)
+        changed = 0
+        for budget_id in ids:
+            if await guard.expire_if_due(int(budget_id), now=now):
+                changed += 1
+        return changed
+
+    async def lock_account(self, account_id: UUID) -> bool:
+        """事务级账户记账锁（与下单/撮合同一把 advisory 锁；同事务可重入）。"""
+        from app.shared.kernel.errors import Conflict
+        from app.trading.infrastructure.sql_repository import SqlTradingRepository
+
+        trading_repo = SqlTradingRepository(self._session)
+        if await trading_repo.try_lock_account(account_id):
+            return True
+        raise Conflict("账户正在记账，请稍后重试", code="account.busy")
+
+    async def expire_if_due(self, budget_id: int, *, now: datetime) -> bool:
+        """惰性到期迁移（行锁 + 事件；同事务，由调用方 commit）。"""
+        from app.strategy.infrastructure.trial_budget_guard import SqlTrialBudgetGuard
+
+        guard = SqlTrialBudgetGuard(self._session)
+        return await guard.expire_if_due(budget_id, now=now)
+
+    async def cancel_open_buy_orders(
+        self,
+        *,
+        account_id: UUID,
+        trial_budget_id: int,
+        now: datetime,
+        reason: str,
+    ) -> builtins.list[int]:
+        """停用/到期时撤销该试验剩余未成交买单（调用方已持账户锁；不 commit）。"""
+        from app.strategy.infrastructure.trial_budget_guard import SqlTrialBudgetGuard
+
+        guard = SqlTrialBudgetGuard(self._session)
+        return await guard.cancel_open_buy_orders(
+            account_id=account_id,
+            trial_budget_id=trial_budget_id,
+            now=now,
+            reason=reason,
+        )
+
+    async def allocate_trade(
+        self, *, order: Any, trade: Any, now: datetime
+    ) -> Decimal:
+        """为单笔成交生成试验归属分片（幂等；同事务，不 commit）。"""
+        from app.strategy.infrastructure.trial_budget_guard import SqlTrialBudgetGuard
+
+        guard = SqlTrialBudgetGuard(self._session)
+        return await guard.allocate_trade(order=order, trade=trade, now=now)
 
     async def list_events(
         self, budget_id: int, *, limit: int = 100
