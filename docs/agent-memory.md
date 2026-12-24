@@ -2,7 +2,7 @@
 title: 记忆
 aliases: [agent-memory, 记忆分层, 记忆丢失边界, 记忆文件, 记忆快照]
 status: implemented
-updated: 2026-12-21
+updated: 2026-12-24
 tags: [domain/agent, doc/design]
 code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_files.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_files.py, backend/app/agent/application/housekeeping.py, backend/app/agent/infrastructure/models.py, backend/app/agent/api/routes.py, frontend/src/components/agents]
 ---
@@ -53,6 +53,8 @@ prompt 侧从 item 392 起在 system 的 `workspace` 段里写清「哪些文件
 `archived` / `outdated` 的不再当现行结论；`superseded` 只由会话摘要产生（被更新的重叠区间替代），主题文件不用。处置落点是维护 frontmatter
 （过期 → `status: outdated` + 写明替代结论；归档 → `status: archived` + 移到 `memory/archive/`）
 和维护链接（删主题清掉指向它的 `[[link]]`，合并时把旧 slug 的链接重定向到保留的那条）。
+**归档/标过期的理由是「不成立、被证伪、适用条件消失或被替代」，不是「最近没被引用」**——
+冷门不等于失效（2026-12-24 同步进 `_memory_housekeeping` 与 AGENTS 模板 v5）。
 
 ### 1.2 结构化记忆文件（2026-12-05，item 435）
 
@@ -72,6 +74,15 @@ related: [[risk-rules]], [[position-management]]
 `tags` 归类检索；`description` 一句话作用；`status` 表示现行/已归档/已过期；`updated` 是最后更新日期
 （**每次改正文都要改成当天**，增量整理的判据）；`related` 是关联主题的 `[[slug]]` 列表，可为空。
 正文里用 `[[topic-slug]]` 互引，`[[topic-slug|别名]]` 带别名。不加其它字段。
+
+### 1.3 核心记忆常驻与场景准备路径（2026-12-24，item 621 审计补片）
+
+- 自动准备只注入生效条目（`active` + 已确认 + 无反例 + 未过期 + 未被替代 + scene/scope 命中）；候选、`withdrawn`/`rejected` 墓碑不注入，未知检查/缺数据如实标 `gap`（不静默算命中）；准备失败只记 `memory.scene_prepare` warning 审计与回显，不拦下单/选股。
+- 已知场景由系统在唤醒首轮准备（`prompt_snapshot.issue_prompt` 调 `scenes_for_wake` + `PrepareSceneContext`，≤8 条/≤1200 字符，full/resume 同带）或同一工具回包带只读检查结果，不新增 LLM 调用；手动 `memory_scene` 只补候选/暂停项/具体标的检查，`automatic=false`。owner/Admin `recent_preparations` 区分自动注入与手动准备，`preparation_failures` 回显失败场景。`memory_search` 搜到 ≠ 自动执行。
+- **确定性映射**：`schedule.trading_review` / `schedule.reflect` / `schedule.close` → `review`；`human.screen_request` → `screen`；`schedule.pre_plan` / `schedule.open` / `schedule.auction` → `buy`。
+- **文本意图识别**：`human.directive` / `room.mention` / `room.digest`，以及 `agent.agenda_due`（普通议程与承诺到点，读 `question`/`title`/`body`/`reason`）和 `agent.self_trigger`（读 `reason`/自定义 payload 字段）；按分句 + 局部否定窗口判正向意图，泛聊/否定/无关事件返回空。
+- **刻意不映射**：`schedule.housekeeping`（整理记忆，不交易）、`schedule.research`（调研不等于选股/下单）、`agent.proactive_glance`（随机看盘，无具体动作）——不注入场景习惯。
+- **入口核对**：`orders.py` `place_order` / `replace_order` 在 `_buy_risk_gates` 里跑 `run_buy_preparation_checks`（REST、MCP、自动下单全覆盖，SELL 跳过），返回 `preparation`；通用选股（`/analysis/screen/agent/query|explain`、MCP `screen_query`/`screen_explain` 经 HTTP）与账户上下文选股（`/my/agents/{id}/screen/query|explain`）分别跑 `run_screen_preparation_checks` 并回 `scene_memory`；`agent.agenda_due` 的 `question`/`title`/`body`/`reason` 也参与买入账户作用域解析（`account_scope._trigger_text`）。同一轮只注入一次（`scene_memory_injected_ids` 以最终渲染为准）。
 
 ## 2. 四层
 
@@ -306,6 +317,15 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   代码（迁移 `20261127_taskrun01`），部署前历史日、CLI 手动回填（不写 `task_run`）、空池（记 `gap` 不写
   `zt` 行）与 `task_run` 落库失败都没有凭据，只能判 `unknown`，不能写成确定无涨停；命中当日有 `zt_pool`
   行仍可 `hit`。历史窗口因此可能长期无法给出 `complete_no_hit`，这是保守口径而非数据补零。
+- **索引上限与常驻锚点的边界（2026-12-24）**：不新增硬配额；`## 常驻` 只是把锚点排到最前并给写法约定
+  （≤5 条），没有强制校验。索引仍是 2048 字符 / 24 节（锚点计入）/ 12 个 `memory/` 文件；锚点多于 24 条、
+  单条特别长或 `MEMORY.md` 超过字符预算时仍会截断并提示用 Read 看全文。截断只影响索引可见性，不影响
+  文件内容与服务端规则闸门。不做动态分层路由/分片/向量库。
+- **场景自动准备的边界**：`agent.agenda_due` / `agent.self_trigger` 依赖事件里的文本字段（`question` /
+  `title` / `body` / `reason` 或 `content`）明确表达复盘/选股/买入意图；泛泛的「检查一下」不会盲注。
+  `schedule.housekeeping`、`schedule.research`、`agent.proactive_glance` 刻意不映射场景。历史/手工/空池
+  选股的 `complete_no_hit` 仍受上一条 `task_run` 凭据限制；不支持的检查继续返回 `memory.unsupported_check`
+  `gap`，不会静默当成功。场景准备失败不影响下单/选股执行（按既有 warning 审计与 Admin 回显）。
 
 ## 9. 主动召回与摘要怎么查
 

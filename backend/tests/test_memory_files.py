@@ -502,6 +502,56 @@ def test_index_truncates_to_budget(tmp_path: Path) -> None:
     assert "索引已截断" in index
 
 
+def test_index_resident_anchors_stay_first_under_long_and_crowded_memory(tmp_path: Path) -> None:
+    """`## 常驻` 锚点排在普通小节前：文件再长、小节再多也先被看到且不重复。"""
+    anchors = (
+        "## 常驻\n\n"
+        "### [[risk-boundary|交易边界]]\n"
+        "只做主板首板，不追高。\n\n"
+        "### [[account-scope|账户范围]]\n"
+        "只做默认个人账户。\n\n"
+    )
+    crowded = "\n".join(f"## 第{i}节\n{'内容' * 40}\n" for i in range(60))
+    (tmp_path / "MEMORY.md").write_text(anchors + crowded, encoding="utf-8")
+    index = build_memory_index(tmp_path)
+    assert len(index) <= MEMORY_INDEX_MAX_CHARS
+    assert "risk-boundary" in index
+    assert "只做主板首板，不追高。" in index
+    assert "account-scope" in index
+    assert index.count("risk-boundary") == 1  # 不因常驻小节被普通小节重复列一遍
+    assert index.index("交易边界") < index.index("第0节")
+    assert "小节太多" in index or "索引已截断" in index
+
+
+def test_index_resident_anchors_stay_visible_among_many_sections(tmp_path: Path) -> None:
+    """常驻锚点写进 `###` 子标题并参与 24 节上限；普通主题照常能排进去、锚点仍在最前。"""
+    resident = "## 常驻\n\n### 交易边界\n只做主板。\n\n### 账户范围\n只做默认账户。\n\n"
+    normal = "\n".join(f"## 主题{i}\n说明{i}\n" for i in range(22))
+    (tmp_path / "MEMORY.md").write_text(resident + normal, encoding="utf-8")
+    index = build_memory_index(tmp_path)
+    assert "交易边界：只做主板。" in index
+    assert "账户范围：只做默认账户。" in index
+    assert "主题21：说明21" in index
+    assert "- 常驻：" not in index
+
+
+def test_index_resident_body_without_anchors_renders_once(tmp_path: Path) -> None:
+    (tmp_path / "MEMORY.md").write_text(
+        "## 常驻\n不因冷门归档。\n\n## 普通\n内容\n", encoding="utf-8"
+    )
+    index = build_memory_index(tmp_path)
+    assert index.count("- 常驻：不因冷门归档。") == 1
+    assert "- 普通：内容" in index
+
+
+def test_index_without_resident_section_is_unchanged(tmp_path: Path) -> None:
+    (tmp_path / "MEMORY.md").write_text("# 标题\n首行\n\n## 小节\n正文\n", encoding="utf-8")
+    index = build_memory_index(tmp_path)
+    assert "- 标题：首行" in index
+    assert "- 小节：正文" in index
+    assert "常驻" not in index
+
+
 def test_index_empty_when_no_memory(tmp_path: Path) -> None:
     assert build_memory_index(tmp_path) == ""
 

@@ -307,6 +307,63 @@ def test_scenes_for_wake_negation_is_clause_and_window_scoped() -> None:
     ) == (SCENE_SCREEN,)
 
 
+def test_scenes_for_wake_covers_agenda_due_self_trigger_and_schedule_wake() -> None:
+    """议程到点/承诺到点、自触发与自排节律唤醒也要按明确意图准备场景。"""
+    from app.agent.domain.discipline import SCENE_BUY, SCENE_REVIEW, SCENE_SCREEN
+    from app.agent.listener.prompt import scenes_for_wake
+
+    # 自排 wake_schedule：盘前/开盘/竞价→buy，复盘（reflect/trading_review/close）→review
+    assert scenes_for_wake("schedule.pre_plan", {}) == (SCENE_BUY,)
+    assert scenes_for_wake("schedule.open", {}) == (SCENE_BUY,)
+    assert scenes_for_wake("schedule.auction", {}) == (SCENE_BUY,)
+    assert scenes_for_wake("schedule.reflect", {}) == (SCENE_REVIEW,)
+    assert scenes_for_wake("schedule.close", {}) == (SCENE_REVIEW,)
+    assert scenes_for_wake("schedule.trading_review", {}) == (SCENE_REVIEW,)
+    # 不映射：整理记忆/随机看盘/调研没有明确的交易动作意图
+    assert scenes_for_wake("schedule.housekeeping", {"reason": "整理长期记忆"}) == ()
+    assert scenes_for_wake("schedule.research", {"question": "帮我选股"}) == ()
+    assert scenes_for_wake("agent.proactive_glance", {"reason": "random_draw"}) == ()
+
+    # 议程到点（含承诺到点）的 issue 在 question/title/body 里
+    assert scenes_for_wake("agent.agenda_due", {"question": "到点复盘今天的交易"}) == (
+        SCENE_REVIEW,
+    )
+    assert scenes_for_wake(
+        "agent.agenda_due", {"question": "盘前检查并买入 600000", "body": "用备用账户"}
+    ) == (SCENE_BUY,)
+    assert scenes_for_wake(
+        "agent.agenda_due", {"question": "本周选股", "reason": "周度承诺到点"}
+    ) == (SCENE_SCREEN,)
+    assert scenes_for_wake("agent.agenda_due", {"question": "今天先不要买入，观望"}) == ()
+    assert scenes_for_wake("agent.agenda_due", {"question": "检查一下持仓风险"}) == ()
+
+    # agent 自触发：reason 里写明动作意图
+    assert scenes_for_wake("agent.self_trigger", {"reason": "盘后做一个复盘"}) == (
+        SCENE_REVIEW,
+    )
+    assert scenes_for_wake("agent.self_trigger", {"reason": "随便看看"}) == ()
+    # 显式否定/不相关事件仍不注入
+    assert scenes_for_wake("agent.self_trigger", {"reason": "今天禁止买入"}) == ()
+    assert scenes_for_wake("market.news_flash", {"question": "帮我复盘"}) == ()
+
+
+def test_housekeeping_prompt_keeps_unpopular_topics() -> None:
+    from app.agent.listener.prompt import WakeContext, _memory_housekeeping
+    from app.shared.events.domain.catalog import HOUSEKEEPING_EVENT_TYPE
+
+    ctx = WakeContext(
+        agent_id="agent-1",
+        agent_name="小A",
+        session_id="session-1",
+        event_type=HOUSEKEEPING_EVENT_TYPE,
+        event_payload={},
+        now_text="2026-12-24 21:00",
+    )
+    text = _memory_housekeeping(ctx)
+    assert "冷门不等于失效" in text
+    assert "最近没被引用" in text
+
+
 def test_scene_memory_section_is_short_traceable_and_bounded() -> None:
     from app.agent.listener.prompt import (
         SCENE_MEMORY_MAX_CHARS,

@@ -2,17 +2,18 @@
 title: Agent 主动记忆设计（定稿）
 aliases: [agent-proactive-memory, 主动记忆, 核心记忆, 机械记忆, 程序记忆, 会话摘要, 承诺执行, 会话续用, 静默补看]
 status: stable
-updated: 2026-12-17
+updated: 2026-12-24
 tags: [domain/agent, doc/design, doc/research, doc/memory]
 code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/agent/listener/prompt.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_graph.py, backend/app/agent/api/mcp_server.py, backend/app/agent/infrastructure/models.py, backend/app/shared/events/domain/catalog.py, backend/app/shared/events/domain/budget.py, backend/app/trading/domain/trade_rule.py, backend/app/trading/application/rules.py, backend/app/analysis/domain/patterns.py, backend/app/analysis/domain/screen_fields.py, frontend/src/components/agents/agent-memory-tab.tsx, frontend/src/pages/AgentMemoryTopicPage.tsx]
 ---
 
 # Agent 主动记忆设计（定稿）
 
-> **状态：设计定稿 / 分片实施中（2026-12-17）。** 决策已确定，不等于功能已全部上线；
+> **状态：设计定稿 / 分片实施中（2026-12-24 核对）。** 决策已确定，不等于所有提案都已上线；
 > 每片的实现状态见 §2.6 的进度表。文中 **【现状】** 在 2026-12-16 按 `develop` 源码核对，
-> **【本片】** 指 `BBcactus/agent-session-continuity`（第一片）与
-> `BBcactus/agent-memory-recall`（第二片）实际落地的代码，**【提案】** 仍未实现。设计稿不替代源码查证：判断某能力是否可用，以当前代码、测试和
+> **【已实现】** 表示已合入 `develop`（含 #373 的场景准备/纪律/60 日涨停示例与 2026-12-24 item 621 审计补片：
+> `## 常驻` 锚点索引排序、`agent.agenda_due`/`agent.self_trigger`/`schedule.close` 场景路径、冷门不归档口径），
+> **【提案】** 仍未实现。设计稿不替代源码查证：判断某能力是否可用，以当前代码、测试和
 > 实际传输为准，不以本文的愿望为准。
 
 ## 0. 一页：先分清「重要到什么程度」和「遇到什么该做什么」
@@ -190,8 +191,8 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 后台摘要 / `memory/session/` | 本片实现（无模型的结构摘要） | `application/session_digest.py` + `infrastructure/session_digest_repository.py`、`agent_session_digest{,_item}`、`session-digest` interval job、用户端「会话回忆」/ Admin 摘要健康 |
 | `session_search` / 原话检索 | 本片实现（PG 子串，无向量） | `application/conversation_search.py`、`/my/agents/{id}/session/search`、`/rooms/{id}/session/search`、MCP `session_search`、聊天页「找原话」 |
 | 主动召回（按需取相关片段） | 本片实现 | `domain/session_recall.py`、prompt `recall` 动态段（full 与 resume 两路） |
-| 核心记忆常驻/场景必取 | 本分支实现（PR 待合并） | §4；`agent/domain/discipline.py`（`memory/disciplines/*.md` 四类记录 + 版本/撤回/过期/替代）、`/agents/{id}/memory/scene`、`memory_scene` / `discipline_list` / `discipline_propose` 工具、prompt 指针；常驻仍以文件可见，不新增记忆表 |
-| 60 日涨停评估器 + 选股/买入入口 | 本分支实现（PR 待合并） | §7；`analysis/domain/limit_up_history.py` + 只读批量端口；选股字段 `limit_up_seal_60d`；交易规则 `require_limit_up_within`（正向必要条件：`days/min_times/account_ids`，只作用显式选择的已绑定账户，只拦 BUY；`hit` 放行、`complete_no_hit` 拒 `not_met`、`unknown` 拒 `unverified`）；账户上下文选股 `/my/agents/{id}/screen/query|explain` 与 `/analysis/screen/account/query|explain` 自动套用；复盘提议→owner 确认→撤销闭环见 `/my/agents/{id}/disciplines` |
+| 核心记忆常驻/场景必取 | 已实现（#373 合入 `develop` + 2026-12-24 item 621 补片） | §4；`agent/domain/discipline.py`（`memory/disciplines/*.md` 四类记录 + 版本/撤回/过期/替代）、`/agents/{id}/memory/scene`、`memory_scene` / `discipline_list` / `discipline_propose` 工具、prompt 指针；常驻仍以文件可见、不新增记忆表。补片：`memory_files.py` `_outline` 把 `MEMORY.md` 可选 `## 常驻` 的 `###` 锚点排最前（计入 24 节/2048 字符，不强制 ≤5 条）；`scenes_for_wake` 补 `agent.agenda_due` / `agent.self_trigger`（文本意图）与 `schedule.close→review`；`account_scope._trigger_text` 覆盖 agenda 字段；整理口径写明冷门不归档 |
+| 60 日涨停评估器 + 选股/买入入口 | 已实现（#373 合入 `develop`） | §7；`analysis/domain/limit_up_history.py` + 只读批量端口；选股字段 `limit_up_seal_60d`；交易规则 `require_limit_up_within`（正向必要条件：`days/min_times/account_ids`，只作用显式选择的已绑定账户，只拦 BUY；`hit` 放行、`complete_no_hit` 拒 `not_met`、`unknown` 拒 `unverified`）；账户上下文选股 `/my/agents/{id}/screen/query|explain` 与 `/analysis/screen/account/query|explain` 自动套用；复盘提议→owner 确认→撤销闭环见 `/my/agents/{id}/disciplines` |
 | 承诺执行证据 | P1，未实现 | §6 |
 
 ### 2.7 静默补看与异构合批（设计契约，交事件分支实现）
@@ -303,16 +304,16 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 ## 4. 保留策略：核心不因冷门淡忘
 
-### 4.1 常驻锚点：少量、可解释、可撤销【提案】
+### 4.1 常驻锚点：少量、可解释、可撤销【已实现（2026-12-24 补片）】
 
 常驻锚点只放三类：
 
 1. **身份与边界**：`SOUL.md` 已有的长期职责、工作方式、明确边界；
 2. **owner 持久指令**：listener 的 `--notes` 文件，首轮/内容变化时注入，续用轮按哈希门控省略；
-3. **`MEMORY.md` 的 `## 常驻` 小节**：最多 5 个锚点，每个锚点用自己的小标题，指向最关键的约束主题。
+3. **`MEMORY.md` 的 `## 常驻` 小节**：最多 5 个锚点，每个锚点用自己的 `###` 小标题，指向最关键的约束主题。
 
-第 3 条不需要新字段：`MEMORY.md` 的标题和**每个标题下的第一行正文**会被 `build_memory_index`
-带进唤醒索引（`backend/app/agent/listener/memory_files.py:264-291`）。注意它只取第一行，不是整节全文，
+第 3 条不需要新字段：`MEMORY.md` 的标题和**每个标题下的第一行正文**会被 `build_memory_index` / `memory_index_from_files`
+的 `_outline` 带进唤醒索引（`backend/app/agent/listener/memory_files.py`）。注意它只取第一行，不是整节全文，
 所以每个锚点只写“简短身份/边界 + 入口”，完整参数、来源和复盘证据放主题文件：
 
 ```markdown
@@ -325,20 +326,33 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 约束：
 
-- 不超过 5 个锚点，每个锚点只写“身份/边界 + 入口”，不复制规则参数、不写复盘故事；`## 常驻` 不是第二个 `MEMORY.md`。
+- 不超过 5 个锚点只是写法约定，**代码不强制条数**（按 owner 的轻量方向不新增硬配额/强制校验），
+  每个锚点只写“身份/边界 + 入口”，不复制规则参数、不写复盘故事；`## 常驻` 不是第二个 `MEMORY.md`。
 - **场景核心按适用范围精确取**：先用当前场景、owner、账户、板块和交易路径过滤，再取适用主题；
   不把所有记忆交给普通索引的 Top-K 排序后取前几条，也不让核心约束和普通主题抢同一组截断名额。
-- 锚点会占 5 个小节名额；索引总上限是 24 个小节、2048 字符，锚点太多会挤掉普通主题。
+- 锚点各占一个小节名额、**计入** 24 节 / 2048 字符上限；`_outline` 先渲染常驻锚点、再渲染普通小节
+  （`## 常驻` 自身与其 `###` 不重复列为普通小节），所以正常规模下锚点稳定可见，锚点太多或太长时
+  仍会挤掉普通主题——这是刻意的既有上限，不做动态分层/分片。无常驻小节的 `MEMORY.md` 行为不变。
 - **截断不影响执行**：prompt 里的索引可能被 2048 字符截断，但已生效的 mandate、账户规则和
   `trade_rule` 仍由服务端在下单前做确定性检查；锚点只是提醒，不是执行闸门。硬约束不能依赖模型读到锚点全文。
-- 这是对现有 `MEMORY.md` 书写约定的扩展，不是代码字段：落地时要同步 [记忆文档](../agent-memory.md)
-  与 AGENTS 模板；当前代码只按“标题 + 首行”渲染，不解析额外字段。
+- 这是对现有 `MEMORY.md` 书写约定的扩展，不是代码字段：已同步 [记忆文档](../agent-memory.md)
+  与 AGENTS 模板（v5）；当前代码只按“标题 + 首行”渲染，不解析额外字段。
 - 锚点必须能回答“来源是什么、适用哪个账户/场景、什么时候失效”。
 - 锚点不是免死金牌：被用户撤销、被证伪、被新版本替代时，必须显式改状态或删除，不能因为“常驻”就不敢动。
 
-### 4.2 场景核心必取：到场景取指针，不取全文【提案】
+### 4.2 场景核心必取：到场景取指针，不取全文【部分实现：L1 场景注入 + L2 工具检查已实现，必读清单指针未做】
 
 “必取”不是把全文塞进 prompt，而是**进入该场景时，prompt 必须给出指针，并明确要求先读再做**。
+
+**已实现（2026-12-24 状态）**：唤醒路径由 `prompt_snapshot.issue_prompt` 调 `scenes_for_wake` + `PrepareSceneContext`
+注入该场景已确认且有效的纪律/习惯（≤8 条、≤1200 字符，只算 rendered shown 的 id 进审计）；确定性映射
+`schedule.pre_plan|open|auction→buy`、`schedule.trading_review|reflect|close→review`、`human.screen_request→screen`；
+文本意图路径 `human.directive|room.mention|room.digest` 加 `agent.agenda_due`（普通议程/承诺到点，读
+`question`/`title`/`body`/`reason`）与 `agent.self_trigger`（读 `reason`/content 等字段），按分句 + 局部否定窗口；
+`schedule.housekeeping`/`schedule.research`/`agent.proactive_glance` 刻意不映射。选股/买入工具回包侧的
+`run_screen_preparation_checks` / `run_buy_preparation_checks` 检查与只读提醒已覆盖 REST、MCP 与自动触发入口
+（见 [记忆文档](../agent-memory.md) §3）。**未做**：下表“建议补的指针”中的专门必读清单段；承诺到点仅走既有
+承诺任务段 + 场景纪律，不额外拼承诺/未读指针；`memory_scene` 手动准备仍只补候选与具体标的检查。
 
 | 场景 | 当前已有的入口 | 建议补的指针 |
 |---|---|---|
@@ -353,9 +367,10 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 取用顺序不是打分：先用当前场景 + owner/账户/板块/交易路径过滤，再取适用主题。普通主题索引仍按原规则，
 核心约束不参与普通索引的 Top-K 竞争；即使索引被截断，执行侧仍以服务端规则为准。
 
-### 4.3 冷门不衰减，但可以降权【提案】
+### 4.3 冷门不衰减，但可以降权【已写入整理口径（2026-12-24 补片）】
 
-建议把整理规则从“按时间新鲜度”改成“按是否仍然成立”：
+整理规则已按“是否仍然成立”写入 `schedule.housekeeping` 的六步 prompt（`_memory_housekeeping`）与
+AGENTS 模板 v5；是否真属于冷门/失效仍由模型逐条判断，代码不自动判定归档（轻量方向，不新增硬规则）：
 
 - **不因“很久没被引用”归档**。一个交易边界可能三个月没触发，但它仍然有效；冷门不是过期。
 - **只有以下情况才降权或归档**：被新结论替代、被证据证伪、适用条件消失、用户明确撤销。
@@ -363,8 +378,8 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
   仍可检索”。检索时默认 `active`，回看旧账时显式传 `status`。
 - **删除只用于明确的“忘掉”**：用户要求删除，或内容重复且已合并；删除前先确认没有 `[[link]]` 指向它。
 
-这要求 `schedule.housekeeping` 的六步整理里补一条判断：
-“这条内容是因为不再成立，还是只是最近没用到？”后者不归档。
+`schedule.housekeeping` 的六步整理第 3 步已写明：“这条内容是因为不再成立/被证伪/条件消失/被替代，
+还是只是最近没用到？后者不归档、不删，留着”。
 
 ### 4.4 来源、适用范围、反例、修订与生效版本【提案】
 
@@ -794,14 +809,16 @@ session_search(
 
 | 层级 | 什么时候出现 | 内容 | 成本 |
 |---|---|---|---|
-| L0 常驻锚点 | 每轮 | `SOUL.md` 边界、owner 指令、`## 常驻` 5 条 | 固定、很小 |
+| L0 常驻锚点 | 每轮 | `SOUL.md` 边界、owner 指令、`## 常驻` 锚点（可选，≤5 条约定；`_outline` 排最前、计入 24 节） | 固定、很小 |
 | L1 场景记忆 | 已知复盘 / 选股 / 买入场景到达时 | 该场景有效核心认知/习惯/约束的短段（标题、理由、确认级别、失效条件、来源 id；≤8 条、≤1200 字符），进本轮 full/resume 动态 user 输入 | 小，确定性读取，不新增 LLM 调用 |
 | L2 工具内事实 | 通用/账户选股、买入准备同一工具回包 | `scene_memory`/`preparation`：提醒明细 + 逐标的检查 `hit/complete_no_hit/unknown/gap`，只读、不过滤候选、不改排序 | 中，走既有数据端口 |
 | L3 深挖 | 需要原话/证据、完整授权流程 | 按消息 id 取上下文、按文件 Read、`memory_scene` 手动补候选/暂停项、定时 run 存证 | 大，按需 |
 
-**谁触发是系统职责，不是模型自由裁量。** `schedule.trading_review` / `schedule.reflect` 或明确复盘意图
-→ review；`schedule.pre_plan|open|auction` → buy；明确选股意图或通用选股入口 → screen。泛聊、无关事件、
-否定句不盲注；`memory_search` 搜到不等于自动执行。L1 不改 system 段、不改重建键；full 与 resume 同带。
+**谁触发是系统职责，不是模型自由裁量。** `schedule.trading_review` / `schedule.reflect` / `schedule.close` 或明确复盘意图
+→ review；`schedule.pre_plan|open|auction` → buy；明确选股意图或通用选股入口 → screen；
+`agent.agenda_due`（普通议程/承诺到点）与 `agent.self_trigger` 走同一套正向文本意图判定（读 `question`/`title`/`body`/`reason`/`content`）。
+泛聊、无关事件、否定句不盲注；`schedule.housekeeping`（整理记忆）、`schedule.research`（调研）、`agent.proactive_glance`
+（随机看盘）刻意不映射场景；`memory_search` 搜到不等于自动执行。L1 不改 system 段、不改重建键；full 与 resume 同带。
 **普通行情事件不塞聊天记录。** 定时任务直接给本次任务和期望产物；只有用户明确回指过去、
 新会话交接、复盘归因时才自动检索。
 
@@ -1029,3 +1046,4 @@ core/habit/lesson/constraint/session/archive 分类视图，不按 scene 拆文�
 | 后台无模型时的退化 | 结构摘要（`## 来源` / `## 摘要` / `## 状态`） | 不是"假实现"：有来源、区间、决策/未决事项，能被检索与核对 |
 
 **本片未做**：模型生成摘要（等 provider 能力）、静默补看/合批（#363）、核心记忆常驻与 60 日涨停示例（P1）。
+（2026-12-24 状态：核心记忆常驻/场景路径已在 #373 与 item 621 补片落地，60 日涨停示例已随 #373 合入；见 §2.6、§4。）

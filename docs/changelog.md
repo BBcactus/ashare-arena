@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-23
+updated: 2026-12-24
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+
+### ✅ 已落地：核心记忆可见与场景准备全路径覆盖补片（item 621 审计补片，2026-12-24）
+
+- **背景**：`alawn-memory-audit-2026-12-23.md` P1 5/6 指出现有索引把 `MEMORY.md` 各标题按顺序塞进 24 节/2048 字符（`###` 子标题也占名额），长文件或主题多的正常写法会把关键小节挤出；场景识别只有 6 个确定性事件 + 3 个文本事件，缺 `agent.agenda_due`（含承诺到点）、`agent.self_trigger`、`schedule.close`，且账户作用域/召回触发文本只读 `content`/`directives`、不认议程的 `question`/`title`/`body`/`reason`；`schedule.housekeeping` 整理 prompt 只说「不再活跃主题移 archive」可能把冷门但仍有效的条目归档。按 owner 2026-12-24 轻量方向：**不新增硬配额/限制/强制必填、不引向量库/新服务、不做分层路由/分片、不加重型架构**，只做小而正确的修复。顺手核对：基线 `9cdf46ea` 已含 #373（`b3e67c70` 是 `origin/develop` 祖先），`schedule.pre_plan/open/auction/reflect` 等映射与 `run_buy/screen_preparation_checks` 已存在，审计中「未覆盖」的部分以本条补片为准。
+- **改动**：
+  - `backend/app/agent/listener/memory_files.py`：`_outline` 识别 `MEMORY.md` 可选 `## 常驻` 小节，把其下 `###` 锚点（标题 + 首行，沿用 80 字口径）提到索引最前，`## 常驻` 自身与其 `###` 不重复计入普通小节；锚点仍计入 24 节/2048 字符上限，所以正常规模下先于普通小节保留、极端长度/数量下仍旧截断（未放宽、未新增配额）；无常驻写法输出与旧版逐字节一致。
+  - `backend/app/agent/listener/prompt.py`：`SCENE_EVENT_TYPES` 加 `schedule.close→review`；新增 `SCENE_TEXT_EVENT_TYPES` 把 `agent.agenda_due`、`agent.self_trigger` 纳入文本意图判定（与 `human.directive`/`room.mention`/`room.digest` 同一套分句 + 局部否定窗口，不新增检查）；`_wake_text` 在 `content` 之外读 `question`/`title`/`body`/`reason`；`_memory_housekeeping` 第 3 步写明只有不成立/被证伪/适用条件消失/被替代才归档，冷门不等于失效；注释说明 `schedule.housekeeping`/`schedule.research`/`agent.proactive_glance` 刻意不映射场景。
+  - `backend/app/agent/infrastructure/account_scope.py` 与 `backend/app/agent/application/prompt_snapshot.py` 的 `_trigger_text` 同步读取 `question`/`title`/`body`/`reason`（`content` 优先），让议程/承诺到点文本参与买入账户作用域解析与主动召回触发文本。
+  - `backend/app/agent/listener/workspace_files.py`：`AGENTS_TEMPLATE_VERSION 4→5`，模板补可选 `## 常驻` 书写约定（每条 `###` 小标题 + 短说明、不强制条数、不写照常工作）与整理时「冷门不等于失效/不因最近没用归档」。
+  - `backend/app/agent/listener/__init__.py`：`__version__ 2.2.25→2.2.26`（遵循 listener 版本 bump 门禁）。
+  - 文档：`docs/agent-memory.md` 补索引上限/可选 `## 常驻`/场景全路径/失败不拦单/边界；`docs/design/agent-proactive-memory.md` 更新文首状态、§2.6 过期行（两行已合入 develop + 补片）、§4.1/4.2/4.3 已实现状态与边界、§9.3 触发路径、§14 历史注记；`docs/glossary.md` 场景准备条补新路径与常驻说明；本条 changelog。
+- **测试**：`tests/test_memory_files.py` 增常驻锚点排前/挤满 24 节仍可见/无常驻不变/无锚点正文；`tests/test_listener_prompt.py` 增 `agenda_due`（question/title/body/reason→review/buy/screen）、`self_trigger`、`schedule.close`、排除 housekeeping/research/proactive_glance、否定/泛聊不盲注，以及 housekeeping prompt 含冷门口径；`tests/test_account_scope.py` 增 `_trigger_text` 议程字段；`tests/test_server_prompt_snapshot.py` 增真库集成用例 `test_agenda_due_wake_injects_confirmed_scene_memory_only`（agenda_due 唤醒→已确认 review 习惯进 full/resume user、候选 不注入、资产审计 `memory.scene_prepare` trigger=`wake:agent.agenda_due` 且只记 shown id）。
+- **不新增限制/未做**：不加索引字符/条数硬配额、不做动态分层路由/分片/向量/Embedding；不强制常驻标记、不迁移现有记忆写法；不改表结构（无迁移）；不改事件类型/payload 契约；不改前端/Admin（返回字段与展示模型未变）；场景准备失败仍只 warning 审计不拦单；housekeeping 是否归档仍由模型判断（未自动判冷门）；盘前/复盘「必读清单」指针段仍未做；真实设备端到端未实测。
+- **验证**：单元/定向套件 `python -m pytest` 为 `141 passed`（memory/prompt/housekeeping/account_scope/buy_preparation 等，含新增用例），真库集成 `test_agenda_due_wake_injects_confirmed_scene_memory_only` 等 4 条 `4 passed`，定向 `test_memory_rule_e2e_api_db.py` + `test_owner_disciplines_api_db.py` `8 passed`（用共享测试库 `ashare_arena_test` + `ARENA_DISPOSABLE_TEST_DB=1`，仅隔离数据，未动主库/真实账户）；`ruff check app tests` → `All checks passed!`；`mypy` 改动文件仅报 10 条基线既有错误（`prompt.py:2256-2286,3130` 等非本次行）；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`check_listener_version_bump` → `[OK]`（2.2.25→2.2.26）；`alembic heads` → 单 head `20261307_agent_autonomy`。全量 `pytest -q -m "not env_data"` 首跑 `9137 passed, 50 skipped, 2 failed`，两失败均 `tests/test_skill_package.py` 因 `docs/agent-memory.md` §3 增补把 `references/memory.md` 从 10239 推到 12158 字节（超 10240 预算，§3–§7 原已 10239 无余量）；已把增补移到 §1.3/§8 并复测 `_render_memory=10239`、`tests/test_skill_package.py` `18 passed`。未重跑全量（同一改动只删文档 §3 重复段）。
+- **未覆盖/风险**：测试用共享 `ashare_arena_test` 库已有残留数据，不是全新一次性库；文档预算 `references/memory.md` 对 §3–§7 只剩 1 字节余量（后续往这些节加字需同步改 skill 包预算或挪到 §8）；盘前/复盘必读指针、模型摘要、真实设备端到端未做。
 
 ### ✅ 已落地：聊天队列取消/派发在 list→claim 窗口的未分类异常修复（item 180，2026-12-23）
 
