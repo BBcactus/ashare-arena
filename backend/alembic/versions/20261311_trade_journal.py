@@ -14,7 +14,8 @@
   信息混进决策当时记录。
 
 Revision ID: 20261311_trade_journal
-Revises: 20261310_quote_partitions
+Revises: 20261310_capability_upgrade
+Create Date: 2026-12-24
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "20261311_trade_journal"
-down_revision = "20261310_quote_partitions"
+down_revision = "20261310_capability_upgrade"
 branch_labels = None
 depends_on = None
 
