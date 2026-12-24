@@ -2,6 +2,10 @@
 
 只碰本域表 + 以 `table()` 只读投影查 `run_record.state`（判断认领 run 是否还在跑，
 以决定未送达告知是否可以被新的 run 接管），不 import `shared.events` 的 ORM。
+
+记录身份按**变化序列**：每 (agent, component) 基线 `seq=0`，之后每次真实变化
+`seq = latest.seq + 1`；唯一口径是 `(agent_id, component, seq)`，因此 A→B→A→B
+第二次 A→B 不会撞 `(from, to)` 唯一键，而同一状态连续重复心跳在应用层被跳过。
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ def _record(row: AgentCapabilityUpgrade) -> CapabilityUpgradeRecord:
         from_version=row.from_version,
         to_version=row.to_version,
         observed_at=row.observed_at,
+        seq=row.seq,
         source=row.source,
         claimed_run_id=row.claimed_run_id,
         claimed_at=row.claimed_at,
@@ -70,7 +75,12 @@ class SqlCapabilityUpgradeRepository:
                     AgentCapabilityUpgrade.agent_id == agent_id,
                     AgentCapabilityUpgrade.component == component,
                 )
-                .order_by(AgentCapabilityUpgrade.id.desc())
+                # 最新 = 序列最大（不是 observed_at 最大：乱序旧心跳被应用层挡掉，
+                # 同序号由唯一索引兜底，id 仅作同 seq 的历史回退）。
+                .order_by(
+                    AgentCapabilityUpgrade.seq.desc(),
+                    AgentCapabilityUpgrade.id.desc(),
+                )
                 .limit(1)
             )
         ).scalar_one_or_none()
@@ -87,7 +97,8 @@ class SqlCapabilityUpgradeRepository:
     ) -> int | None:
         """首次观测：只建基线（`from_version=NULL`），不算升级、不产生告知。
 
-        `ON CONFLICT DO NOTHING` 覆盖部分唯一索引 `uq_agent_capability_upgrade_baseline`
+        `seq=0`；`ON CONFLICT DO NOTHING` 覆盖部分唯一索引
+        `uq_agent_capability_upgrade_baseline` 与 `uq_agent_capability_upgrade_seq`
         （并发下只有一条基线落库）。
         """
         stmt = (
@@ -95,6 +106,7 @@ class SqlCapabilityUpgradeRepository:
             .values(
                 agent_id=agent_id,
                 component=component,
+                seq=0,
                 from_version=None,
                 to_version=to_version,
                 observed_at=observed_at,
@@ -112,19 +124,23 @@ class SqlCapabilityUpgradeRepository:
         component: str,
         from_version: str,
         to_version: str,
+        seq: int,
         observed_at: datetime,
         source: str,
     ) -> CapabilityUpgradeRecord | None:
-        """真实版本变化 A→B（含回滚）：写一条；已有同向变化（`uq_..._change`）则不写。
+        """真实版本变化 A→B（含回滚）：写一条（`seq > 0`，按序列唯一）。
 
-        返回 None = 这条变化此前已记过（多 listener 来回报 / 迟到重放），调用方
-        不得再发事件或告知。
+        唯一约束是 `uq_agent_capability_upgrade_seq (agent_id, component, seq)`：
+        同一状态连续重复心跳由应用层跳过；离开后再次回到同一转换（A→B→A→B）拿到
+        新 `seq`、照常写新记录。返回 None 仅表示该 seq 刚被并发事务写过（极端兜底），
+        调用方不得再发事件或告知。
         """
         stmt = (
             pg_insert(AgentCapabilityUpgrade)
             .values(
                 agent_id=agent_id,
                 component=component,
+                seq=seq,
                 from_version=from_version,
                 to_version=to_version,
                 observed_at=observed_at,
@@ -143,6 +159,7 @@ class SqlCapabilityUpgradeRepository:
             from_version=from_version,
             to_version=to_version,
             observed_at=observed_at,
+            seq=seq,
             source=source,
         )
 
@@ -225,7 +242,8 @@ class SqlCapabilityUpgradeRepository:
             )
             .values(delivered_at=now)
         )
-        return int(result.rowcount or 0)
+        # `Result` 的 rowcount 在类型存根上不属于基类（同 commitment_repository）
+        return int(getattr(result, "rowcount", 0) or 0)
 
     async def release_claimed(self, *, run_id: int) -> int:
         """本轮明确失败/取消/超时/未执行收尾：释放占用，下一次唤醒重新告知。"""
@@ -237,4 +255,4 @@ class SqlCapabilityUpgradeRepository:
             )
             .values(claimed_run_id=None, claimed_at=None)
         )
-        return int(result.rowcount or 0)
+        return int(getattr(result, "rowcount", 0) or 0)

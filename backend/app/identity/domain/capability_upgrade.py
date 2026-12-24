@@ -9,9 +9,11 @@
   `from_version`（NULL = 首次观测基线，不是升级）→ `to_version`，观察时刻 `observed_at`。
 - 不记录本机路径 / 环境变量 / 密钥 / 文件修改时间；`source` 只标可信的观察入口
   （目前只有心跳 `heartbeat`）。
-- 基线只建一行、不产生升级告知；重复同版本心跳幂等；真的 A→B（含回滚）才写一行；
-  同一 `(agent, component, from, to)` 只写一次（并发/乱序/多 listener 的重复观察由
-  部分唯一索引兜底，不制造抖动记录）。
+- 基线只建一行（`seq=0`）、不产生升级告知；重复同版本心跳幂等；真的 A→B（含回滚）
+  才写一行（`seq` 递增）。去重按**版本变化序列**而不是 `(from, to)` 二元组：同一状态
+  连续重复心跳只记一次、不重复事件；离开后再次回到同一转换（A→B→A→B）是新的一步，
+  得到新 `seq`、新记录与新事件；`observed_at` 早于最新记录的乱序心跳不推进、
+  不回退 `latest`（宁可不记也不造假）。
 - 升级告知只对受影响的 agent：系统在它**下一次正常被唤醒**时把未送达的升级记录
   挂到本轮 prompt 动态段，本轮成功收尾才标 `delivered_at`；取消/失败/超时下一轮
   继续补发，不额外唤醒模型、不占唤醒预算、不依赖手动订阅、不广播给无关 agent。
@@ -100,6 +102,8 @@ class CapabilityUpgradeRecord:
     from_version: str | None
     to_version: str
     observed_at: datetime
+    #: 每 (agent, component) 内的变化序号：0 = 基线，1..N = 按观察顺序的真实变化。
+    seq: int = 0
     source: str | None = None
     claimed_run_id: int | None = None
     claimed_at: datetime | None = None

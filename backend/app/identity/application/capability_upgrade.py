@@ -2,8 +2,10 @@
 
 - `RecordCapabilityUpgrades`：心跳同事务记录真实版本变化（首次基线、幂等、A→B 含回滚）。
   每写一条真实变化发一条 `agent.capability_upgraded` 事件（`wake_agents=False`，只落库，
-  不额外唤醒、不占唤醒预算）；同一变化只写一次（唯一约束兜底），重复/多 listener
-  来回报不产生新事件、不重复告知。
+  不额外唤醒、不占唤醒预算）。去重按**版本变化序列**（`seq` 递增）而非 `(from, to)`
+  二元组：同一状态连续重复心跳只记一次、不重复事件/告知；离开后再次回到同一转换
+  （A→B→A→B）是新的变化，照常记一条并发新事件（事件 dedupe_key 带 `seq`）。
+  `observed_at` 早于最新记录的乱序心跳不推进、不回退 latest，宁可不记也不造假。
 - `ClaimCapabilityNotices`：某条 run 认领该 agent 未送达的升级告知，挂到本轮唤醒回执
   （`item["capability_upgrades"]`），由 listener 的 prompt 动态段在下一次正常唤醒时
   展示一次。不依赖订阅、不额外唤醒、不占预算。
@@ -44,11 +46,19 @@ _ORIGIN_SYSTEM = "system"
 
 
 def capability_upgrade_dedupe_key(
-    agent_id: UUID, component: str, from_version: str, to_version: str
+    agent_id: UUID,
+    component: str,
+    seq: int,
+    from_version: str,
+    to_version: str,
 ) -> str:
-    """与表部分唯一索引 `(agent, component, from, to)` 同口径的事件去重键。"""
+    """与表唯一索引 `(agent, component, seq)` 同口径的事件去重键。
+
+    带 `seq` 而不是只带 `from->to`：同一转换在不同时间再次发生（A→B→A→B 的第二次
+    A→B）是新事件，不能被首次的 dedupe_key 吞掉；同一 seq 重放仍只有一条事件。
+    """
     return (
-        f"{CAPABILITY_UPGRADED_TYPE}:{agent_id}:{component}:"
+        f"{CAPABILITY_UPGRADED_TYPE}:{agent_id}:{component}:{seq}:"
         f"{from_version}->{to_version}"
     )
 
@@ -98,6 +108,10 @@ class RecordCapabilityUpgrades:
                     source=self.source,
                 )
                 continue
+            if at < latest.observed_at:
+                # 乱序心跳（时间早于最新记录，如多 listener 迟到重放）：不推进、
+                # 不回退 latest，也不写与序列时间矛盾的假记录；宁可不记也不造假。
+                continue
             if latest.to_version == version:
                 # 重复同版本心跳：幂等，不写记录、不发事件。
                 continue
@@ -106,11 +120,12 @@ class RecordCapabilityUpgrades:
                 component=component,
                 from_version=latest.to_version,
                 to_version=version,
+                seq=latest.seq + 1,
                 observed_at=at,
                 source=self.source,
             )
             if record is None:
-                # 同向变化此前已记过（多 listener 来回报 / 迟到重放）：不重复记录/通知。
+                # 该 seq 刚被并发事务写过（唯一约束兜底）：不重复记录/通知。
                 continue
             changes.append(record)
             await self._publish_change(record, now=at)
@@ -141,6 +156,7 @@ class RecordCapabilityUpgrades:
                 dedupe_key=capability_upgrade_dedupe_key(
                     record.agent_id,
                     record.component,
+                    record.seq,
                     record.from_version,
                     record.to_version,
                 ),

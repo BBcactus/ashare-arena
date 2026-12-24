@@ -1558,6 +1558,7 @@ last_seen_at    timestamptz
 id              bigint PK
 agent_id        uuid
 component       text        -- skill 技能包 / listener 执行端（CHECK component IN ('skill','listener')）
+seq             int         -- 每 (agent, component) 内的变化序号：0=基线，1..N=按观察顺序的真实变化（CHECK (from_version IS NULL AND seq=0) OR (from_version IS NOT NULL AND seq>0)）
 from_version    text NULL   -- NULL = 首次观测基线（不是升级、不发事件、不告知）；非空=真实变化旧版本
 to_version      text        -- 新版本（CHECK from_version IS NULL OR from_version <> to_version）
 observed_at     timestamptz -- 心跳观察到的时间（UTC 存、API 用北京 ISO）
@@ -1566,7 +1567,7 @@ claimed_run_id  bigint NULL -- 被哪一轮 wake 认领（认领只挂运行账�
 claimed_at      timestamptz NULL
 delivered_at    timestamptz NULL -- 真正送达（record_delivery outcome=completed）才标；之后不再重放
 ```
-写入口只有心跳（`RecordCapabilityUpgrades`，与 `run_record` 心跳更新同事务）：每 (agent, component) 先 `pg_advisory_xact_lock`，首次 `from_version IS NULL` 只建基线；当前版本等于最新 `to_version` 幂等跳过；A→B（含回滚）写一条并同事务发 `agent.capability_upgraded`（`wake_agents=False`、payload 带 `agent_id` 只对该 agent 可见）。约束兜底：部分唯一 `(agent_id, component) WHERE from_version IS NULL`、部分唯一 `(agent_id, component, from_version, to_version) WHERE from_version IS NOT NULL`（重复/乱序同向心跳不重复记录、不重复通知）；索引 `(agent_id, observed_at, id)`。告知不依赖订阅：该 agent 下次正常唤醒由 `/wakes/claim` 认领（`ClaimCapabilityNotices`）进 prompt 动态段 `capability_upgrades`，`/agent/runs/{run_id}/prompt/delivery` `outcome=completed` 时结算标 `delivered_at`；失败/取消/超时/未执行释放 `claimed_run_id`（或所属 run 已非 running 由下一轮接管），不占唤醒预算、不额外唤醒。只读 API 见 `api-reference.md` 的 `/my/agents/{agent_id}/capability-upgrades` 与 `/admin/agents/{agent_id}/capability-upgrades`。
+写入口只有心跳（`RecordCapabilityUpgrades`，与 `run_record` 心跳更新同事务）：每 (agent, component) 先 `pg_advisory_xact_lock` 串行；首次（无历史）只建基线 `seq=0`；`observed_at` 早于最新记录的乱序/迟到心跳不推进、不回退 `latest`；当前版本等于最新 `to_version` 幂等跳过；A→B（含回滚）写一条 `seq=latest.seq+1` 并同事务发 `agent.capability_upgraded`（`wake_agents=False`、payload 带 `agent_id` 只对该 agent 可见）。去重口径是**变化序列** `(agent_id, component, seq)`（唯一索引 `uq_agent_capability_upgrade_seq`）而不是 `(from, to)`：同一状态连续重复心跳不写；离开后再次回到同一转换（A→B→A→B）拿到新 `seq`，照常记一条并发新事件（事件 `dedupe_key` 也带 `seq`）。部分唯一 `(agent_id, component) WHERE from_version IS NULL` 保证每组件只有一条基线；索引 `(agent_id, observed_at, id)`。告知不依赖订阅：该 agent 下次正常唤醒由 `/wakes/claim` 认领（`ClaimCapabilityNotices`）进 prompt 动态段 `capability_upgrades`，`/agent/runs/{run_id}/prompt/delivery` `outcome=completed` 时结算标 `delivered_at`；失败/取消/超时/未执行释放 `claimed_run_id`（或所属 run 已非 running 由下一轮接管），不占唤醒预算、不额外唤醒。只读 API 见 `api-reference.md` 的 `/my/agents/{agent_id}/capability-upgrades` 与 `/admin/agents/{agent_id}/capability-upgrades`。
 
 ### pairing_code（一次性配对码）
 ```

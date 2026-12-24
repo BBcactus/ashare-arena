@@ -13,6 +13,7 @@ from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
     Index,
+    Integer,
     UniqueConstraint,
     Uuid,
     func,
@@ -287,8 +288,10 @@ class AgentCapabilityUpgrade(Base):
     """平台能力（skill / listener）版本变化历史 + 给 agent 的告知投递账。
 
     口径见 `app/identity/domain/capability_upgrade.py` 与 `docs/data-model.md`：
-    `from_version IS NULL` 是首次观测基线（不算升级）；重复同版本不写行；A→B（含回滚）
-    写一行并由部分唯一索引 `(agent_id, component, from_version, to_version)` 防重。
+    `seq=0` + `from_version IS NULL` 是首次观测基线（不算升级）；同状态重复心跳不写行；
+    每次真实变化（含回滚、以及离开后再次回到同一转换）写一行并令 `seq` 递增，
+    唯一口径是 `(agent_id, component, seq)` 而不是 `(from_version, to_version)`——
+    后者会把 A→B→A→B 的第二次 A→B 当重复吞掉。
     `claimed_run_id` / `delivered_at` 由唤醒认领与成功收尾维护，不依赖订阅与唤醒预算。
     """
 
@@ -301,6 +304,11 @@ class AgentCapabilityUpgrade(Base):
         CheckConstraint(
             "from_version IS NULL OR from_version <> to_version",
             name="ck_agent_capability_upgrade_changed",
+        ),
+        CheckConstraint(
+            "(from_version IS NULL AND seq = 0) "
+            "OR (from_version IS NOT NULL AND seq > 0)",
+            name="ck_agent_capability_upgrade_seq",
         ),
         Index(
             "ix_agent_capability_upgrade_agent_time",
@@ -316,13 +324,11 @@ class AgentCapabilityUpgrade(Base):
             postgresql_where=text("from_version IS NULL"),
         ),
         Index(
-            "uq_agent_capability_upgrade_change",
+            "uq_agent_capability_upgrade_seq",
             "agent_id",
             "component",
-            "from_version",
-            "to_version",
+            "seq",
             unique=True,
-            postgresql_where=text("from_version IS NOT NULL"),
         ),
     )
 
@@ -330,6 +336,8 @@ class AgentCapabilityUpgrade(Base):
     agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     #: skill | listener（CHECK 约束在迁移里；domain 白名单另挡）
     component: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 每 (agent, component) 内的变化序号：0 = 基线，1..N = 按观察顺序的真实变化
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
     #: 首次观测基线为 NULL（不是「从空版本升级」）
     from_version: Mapped[str | None] = mapped_column(TEXT)
     to_version: Mapped[str] = mapped_column(TEXT, nullable=False)

@@ -3,7 +3,9 @@
 守的口径：
 - 首次观测只建基线（from_version=NULL），不是升级、不发事件、不告知；
 - 同版本心跳幂等；A→B（含回滚）写一条、发一条 `agent.capability_upgraded`；
-  同向重复/迟到心跳被唯一约束挡住，不重复记录/通知（宁可不记也不造假）；
+  去重按版本变化序列（`seq`）而不是 `(from, to)`：A→B→A→B 第二次 A→B 是新变化，
+  照样记一条/发事件/告知；乱序心跳（observed_at 早于最新记录）不推进、不回退
+  latest（宁可不记也不造假）；
 - 事件 `wake_agents=False`：落库+旁路钩子，不读订阅、不入 wake_queue、不耗预算；
   `payload.agent_id` 定向收敛只给受影响 agent；
 - 告知只在受影响 agent 下一次正常唤醒的 prompt 动态段出现一次，成功送达
@@ -204,8 +206,14 @@ def test_payloads_and_dedupe_key_are_stable() -> None:
     assert notice["from_version"] == "2.2.30.aaaa1111"
     assert "summary" in notice
     assert (
-        capability_upgrade_dedupe_key(record.agent_id, COMPONENT_SKILL, "a", "b")
-        == f"{CAPABILITY_UPGRADED_TYPE}:{record.agent_id}:skill:a->b"
+        capability_upgrade_dedupe_key(record.agent_id, COMPONENT_SKILL, 1, "a", "b")
+        == f"{CAPABILITY_UPGRADED_TYPE}:{record.agent_id}:skill:1:a->b"
+    )
+    # 同一转换再次发生（seq 不同）必须是新的事件去重键，不能被首次 A→B 吞掉
+    assert capability_upgrade_dedupe_key(
+        record.agent_id, COMPONENT_SKILL, 1, "a", "b"
+    ) != capability_upgrade_dedupe_key(
+        record.agent_id, COMPONENT_SKILL, 2, "a", "b"
     )
 
 
@@ -277,7 +285,7 @@ async def test_baseline_repeat_upgrade_rollback_and_stale_heartbeat() -> None:
         assert await _row_count(session, agent_id) == 4
         assert len(await _events(session, agent_id)) == 2
 
-        # 回滚 listener 2.2.31→2.2.30：真实变化，写一条（同向旧 pair 已被占）
+        # 回滚 listener 2.2.31→2.2.30：真实变化，序列 +1 写一条
         await recorder.execute(
             agent_id=agent_id,
             listener_version="2.2.30",
@@ -285,31 +293,70 @@ async def test_baseline_repeat_upgrade_rollback_and_stale_heartbeat() -> None:
             observed_at=DAY + timedelta(minutes=3),
         )
         after_rollback = await _rows(session, agent_id)
-        # list_changes 按 observed_at desc, id desc：最新一条是回滚
+        # list_changes 按 observed_at desc, id desc：最新一条是回滚（seq=2）
         latest = after_rollback[0]
         assert latest.component == COMPONENT_LISTENER
         assert latest.from_version == "2.2.31" and latest.to_version == "2.2.30"
-        assert len([c for c in after_rollback if c.component == COMPONENT_LISTENER]) == 2
+        assert latest.seq == 2
+        assert [c.seq for c in after_rollback if c.component == COMPONENT_LISTENER] == [2, 1]
         assert len(await _events(session, agent_id)) == 3
 
-        # 迟到/多 listener 重复心跳（又报 2.2.31）：同向 pair 已记过 → 不新增不抖动
+        # 乱序/迟到心跳（observed_at 早于最新回滚记录，又报旧版 2.2.31）：
+        # 不推进、不回退 latest，也不写与序列时间矛盾的新记录
+        await recorder.execute(
+            agent_id=agent_id,
+            listener_version="2.2.31",
+            skill_version="2.2.31.bbbb2222",
+            observed_at=DAY + timedelta(minutes=2, seconds=30),
+        )
+        assert len(await _events(session, agent_id)) == 3
+        assert await _row_count(session, agent_id) == 5
+        latest_after_stale = await SqlCapabilityUpgradeRepository(session).latest(
+            agent_id=agent_id, component=COMPONENT_LISTENER
+        )
+        assert (
+            latest_after_stale.seq,
+            latest_after_stale.from_version,
+            latest_after_stale.to_version,
+        ) == (2, "2.2.31", "2.2.30")
+
+        # 时间前进后再次真的升级 A→B（2.2.30→2.2.31）：与首次 A→B 同 (from, to)
+        # 也必须写新记录（seq=3）、发新事件；不能被旧 pair 唯一键/去重键吞掉
         await recorder.execute(
             agent_id=agent_id,
             listener_version="2.2.31",
             skill_version="2.2.31.bbbb2222",
             observed_at=DAY + timedelta(minutes=4),
         )
-        assert len(await _events(session, agent_id)) == 3
-        assert await _row_count(session, agent_id) == 5
+        after_reupgrade = await _rows(session, agent_id)
+        assert after_reupgrade[0].component == COMPONENT_LISTENER
+        assert (
+            after_reupgrade[0].seq,
+            after_reupgrade[0].from_version,
+            after_reupgrade[0].to_version,
+        ) == (3, "2.2.30", "2.2.31")
+        assert await _row_count(session, agent_id) == 6
+        assert len(await _events(session, agent_id)) == 4
+
+        # 再重复同一新版：幂等，不重复记录/事件
+        await recorder.execute(
+            agent_id=agent_id,
+            listener_version="2.2.31",
+            skill_version="2.2.31.bbbb2222",
+            observed_at=DAY + timedelta(minutes=5),
+        )
+        assert await _row_count(session, agent_id) == 6
+        assert len(await _events(session, agent_id)) == 4
 
         # 老 listener 不报 skill 版本 / 脏版本串：不推进也不建错记录
         await recorder.execute(
             agent_id=agent_id,
             listener_version="2.2.31",
             skill_version="",
-            observed_at=DAY + timedelta(minutes=5),
+            observed_at=DAY + timedelta(minutes=6),
         )
-        assert await _row_count(session, agent_id) == 5
+        assert await _row_count(session, agent_id) == 6
+        assert len(await _events(session, agent_id)) == 4
 
         # 事件定向：别的 agent 看不到；唤醒队列没有新增、未触达预算
         other_store = SqlEventStore(session)
@@ -320,12 +367,177 @@ async def test_baseline_repeat_upgrade_rollback_and_stale_heartbeat() -> None:
         visible_to_agent = await other_store.list_events(
             types=[CAPABILITY_UPGRADED_TYPE], viewer_agent_id=agent_id, limit=50
         )
-        assert len(visible_to_agent) == 3
+        assert len(visible_to_agent) == 4
         wake_count = await session.scalar(
             select(func.count()).select_from(WakeQueue).where(WakeQueue.agent_id == agent_id)
         )
         assert int(wake_count or 0) == 0
         assert await _rows(session, other_agent) == []
+
+
+# --------------------------------------------------------- 版本变化序列（去重口径）
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_a_b_a_b_records_four_changes_events_and_notifies_each_time() -> None:
+    """基线 X 之后 A→B→A→B：4 条变化 / 4 个事件 / 每次升级都告知一次。
+
+    去重按变化序列（seq）而不是 `(from, to)`：第二次 A→B 与第一次同 (from, to)
+    但 seq 不同，必须重新记录、发新事件、产生新告知。
+    """
+    agent_id = uuid4()
+    other_agent = uuid4()
+    async with _session() as session:
+        recorder = _recorder(session)
+        repo = SqlCapabilityUpgradeRepository(session)
+
+        # 首次观测 X=2.2.29：只建基线（seq=0），不算变化、不告知
+        await recorder.execute(
+            agent_id=agent_id, listener_version="2.2.29", skill_version="", observed_at=DAY
+        )
+        assert await _rows(session, agent_id) == []
+        assert await _events(session, agent_id) == []
+
+        steps = [
+            ("2.2.30", "2.2.29"),  # X→A
+            ("2.2.31", "2.2.30"),  # A→B
+            ("2.2.30", "2.2.31"),  # B→A（回滚）
+            ("2.2.31", "2.2.30"),  # A→B 第二次：不能被首次 A→B 吞掉
+        ]
+        for offset, (version, expected_from) in enumerate(steps, start=1):
+            at = DAY + timedelta(minutes=offset)
+            changes = await recorder.execute(
+                agent_id=agent_id, listener_version=version, skill_version="", observed_at=at
+            )
+            assert [(c.seq, c.from_version, c.to_version) for c in changes] == [
+                (offset, expected_from, version)
+            ]
+            # 每次变化都告知：下一次正常唤醒认领到这一条，成功送达后不再出现
+            run = await _spawn_running_run(session, agent_id)
+            notices = await ClaimCapabilityNotices(repo).execute(
+                agent_id=agent_id, run_id=run.id, now=at
+            )
+            assert [
+                (n["from_version"], n["to_version"], n["component"]) for n in notices
+            ] == [(expected_from, version, COMPONENT_LISTENER)]
+            assert (
+                await SettleCapabilityNotices(repo).execute(run_id=run.id, now=at) == 1
+            )
+            next_run = await _spawn_running_run(session, agent_id)
+            assert (
+                await ClaimCapabilityNotices(repo).execute(
+                    agent_id=agent_id, run_id=next_run.id, now=at
+                )
+                == []
+            )
+
+        listener_rows = [
+            c for c in await _rows(session, agent_id) if c.component == COMPONENT_LISTENER
+        ]
+        assert [(c.seq, c.from_version, c.to_version) for c in reversed(listener_rows)] == [
+            (1, "2.2.29", "2.2.30"),
+            (2, "2.2.30", "2.2.31"),
+            (3, "2.2.31", "2.2.30"),
+            (4, "2.2.30", "2.2.31"),
+        ]
+        latest = await repo.latest(agent_id=agent_id, component=COMPONENT_LISTENER)
+        assert (latest.seq, latest.from_version, latest.to_version) == (
+            4,
+            "2.2.30",
+            "2.2.31",
+        )
+        events = await _events(session, agent_id)
+        assert len(events) == 4
+        assert len({e.dedupe_key for e in events}) == 4
+        # 两次 A→B 各有一条独立事件（同 from/to，不同 seq/去重键）
+        a_to_b = [
+            e
+            for e in events
+            if e.payload["from_version"] == "2.2.30"
+            and e.payload["to_version"] == "2.2.31"
+        ]
+        assert len(a_to_b) == 2
+        assert {e.dedupe_key for e in a_to_b} == {
+            f"{CAPABILITY_UPGRADED_TYPE}:{agent_id}:listener:2:2.2.30->2.2.31",
+            f"{CAPABILITY_UPGRADED_TYPE}:{agent_id}:listener:4:2.2.30->2.2.31",
+        }
+
+        # 重复同状态心跳：不新增记录 / 事件 / 告知
+        for offset in (5, 6):
+            await recorder.execute(
+                agent_id=agent_id,
+                listener_version="2.2.31",
+                skill_version="",
+                observed_at=DAY + timedelta(minutes=offset),
+            )
+        assert await _row_count(session, agent_id) == 5  # 1 基线 + 4 变化
+        assert len(await _events(session, agent_id)) == 4
+        final_run = await _spawn_running_run(session, agent_id)
+        assert (
+            await ClaimCapabilityNotices(repo).execute(
+                agent_id=agent_id, run_id=final_run.id, now=DAY + timedelta(minutes=7)
+            )
+            == []
+        )
+
+        # 事件定向与跨 agent 隔离：别的 agent 看不到，也没有记录
+        other_store = SqlEventStore(session)
+        assert (
+            await other_store.list_events(
+                types=[CAPABILITY_UPGRADED_TYPE], viewer_agent_id=other_agent, limit=50
+            )
+            == []
+        )
+        assert await _rows(session, other_agent) == []
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_a_b_a_b_then_c_links_from_latest_observed_version() -> None:
+    """基线 A 之后 A→B→A→B→C：4 次变化 / 4 个事件，最后一条从 B→C（不滞留旧 A）。"""
+    agent_id = uuid4()
+    async with _session() as session:
+        recorder = _recorder(session)
+        repo = SqlCapabilityUpgradeRepository(session)
+
+        # 首次观测 A=2.2.30：基线（seq=0），不算变化
+        await recorder.execute(
+            agent_id=agent_id, listener_version="2.2.30", skill_version="", observed_at=DAY
+        )
+        observed = ["2.2.31", "2.2.30", "2.2.31", "2.2.32"]
+        for offset, version in enumerate(observed, start=1):
+            at = DAY + timedelta(minutes=offset)
+            await recorder.execute(
+                agent_id=agent_id, listener_version=version, skill_version="", observed_at=at
+            )
+            # 每个状态停留期间重复心跳：不推进
+            await recorder.execute(
+                agent_id=agent_id,
+                listener_version=version,
+                skill_version="",
+                observed_at=at + timedelta(seconds=30),
+            )
+
+        listener_rows = [
+            c for c in await _rows(session, agent_id) if c.component == COMPONENT_LISTENER
+        ]
+        assert [(c.seq, c.from_version, c.to_version) for c in reversed(listener_rows)] == [
+            (1, "2.2.30", "2.2.31"),
+            (2, "2.2.31", "2.2.30"),
+            (3, "2.2.30", "2.2.31"),
+            (4, "2.2.31", "2.2.32"),
+        ]
+        latest = await repo.latest(agent_id=agent_id, component=COMPONENT_LISTENER)
+        assert (latest.seq, latest.from_version, latest.to_version) == (
+            4,
+            "2.2.31",
+            "2.2.32",
+        )
+        events = await _events(session, agent_id)
+        assert len(events) == 4
+        to_c = [e for e in events if e.payload["to_version"] == "2.2.32"]
+        assert len(to_c) == 1
+        assert to_c[0].payload["from_version"] == "2.2.31"
+        assert await _row_count(session, agent_id) == 5  # 1 基线 + 4 变化
 
 
 # --------------------------------------------------------- 认领 / 结算 / 释放
