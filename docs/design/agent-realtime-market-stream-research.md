@@ -12,7 +12,7 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 > 任务：对应 owner 2026-12-24 的问题——「调研 OpenAI Skydive 的工程能力，agent 能否通过实时语音/实时画面流实时操作；我们的 agent 能不能像人一样看分时走势，而不是调 MCP 接口返回；或者后端 3s 调一次分时、把买卖五档合并成一个数据流接口，支持主动订阅，让 agent 用这个流盯盘分析，模拟人看分时图做高抛低吸。」
 >
 > **只做调研与设计，不改业务代码、不写迁移、不新增依赖、不动真实数据/配置/服务、不部署。**
-> **实现状态追记（2026-12-24）**：§4.10 的硬前置「日分区 + 保留期」已由 M1a 落地（`quote_tick`/`quote_book` 按 `ts` 上海自然日 RANGE 分区 + 默认关闭的 5 交易日 `DROP TABLE` 分区清理；迁移 `20261310_quote_partitions`，详见 `docs/data-model.md` §quote_tick、`docs/collection-schedule.md`）。M1 其余部分（3s `quote-stream`、ring、M2+）仍未实施。
+> **实现状态追记（2026-12-24）**：§4.10 的硬前置「日分区 + 保留期」已由 M1a 落地（`quote_tick`/`quote_book` 按 `ts` 上海自然日 RANGE 分区 + 默认关闭的 5 交易日 `DROP TABLE` 分区清理；迁移 `20261310_quote_partitions`，详见 `docs/data-model.md` §quote_tick、`docs/collection-schedule.md`）。M1 的 3s `quote-stream` + 进程内 ring 已在分支 `BBcactus/m1b-collector-629`（PR #456）实现并**默认关闭**；M2+（摘要/`stream_read`/订阅/信号）仍未实施。
 > 基线：`origin/develop` @ `474f13c0`（2026-12-24）。术语沿用[术语表](../glossary.md)、[架构](../architecture.md)、[采集调度表](../collection-schedule.md)、[时间语义](../time-semantics.md)。本文与 [wake-quote-stream](wake-quote-stream.md) 是**续作关系**：沿用它对 SSE 复用、3s 敞口子集、分区前置的结论；新增五档合并、订阅语义、派生信号、与视觉路线的对比，并修正其中「必须推给 listener 本地 ring」这一条（理由见 §4.4）。
 
 ## 0. 结论先行
@@ -239,8 +239,8 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 
 | 层 | 策略 |
 |---|---|
-| 上游采集 | 固定 3s 节拍；上一拍未回不叠加新请求（丢一拍并记 `upstream_slow`），绝不排队堆积；单请求超时 ~2s |
-| 服务端 ring | **按 symbol**（非按 agent）保存最近 600 帧（30 分钟）tick+book；50 只 ≈ 50×600×0.4KB ≈ 12MB；100 只 ≈ 24MB，可接受；ring 是读加速不是账本 |
+| 上游采集 | 固定 3s 节拍；上一拍未回不叠加新请求（丢一拍并记 `upstream_slow`），绝不排队堆积；单个 ≤50 只分块请求超时默认 2s（同值注入 HTTP 请求超时与采集层分块 `wait_for`，块间失败隔离）；scope 读取/DB 单批写入各 0.5s 预算，超时跳过/记 gap |
+| 服务端 ring | **按 symbol**（非按 agent）保存最近 600 帧（30 分钟）tick+book；内层紧凑二进制编码 286B/拍，`tracemalloc` 实测 50 只×600 拍 ≈ 9.5MiB、100 只 ≈ 18.9MiB（含 Python 对象开销；容量 `QUOTE_STREAM_RING_CAPACITY` 可配 1–600）；ring 是读加速不是账本 |
 | 每 agent 下游 | 若未来加 SSE：每 agent 一个有界队列（如 8 帧）；慢客户端**丢最旧**并在下一帧带 `dropped_frames`；广播器绝不 await 慢客户端 |
 | 落库 | 每拍同步批量写（≤50 行 tick + ≤50 行 book，一条 INSERT），失败记 gap 后继续；DB 是回放的唯一事实源 |
 | 读放大防护 | `stream_read` 默认返回「特征序列 + 关键拍」，窗口 >5 分钟自动降采样为 1 分钟聚合（最多 ≤120 点/只）；原始 3s 明细需显式 `raw=true` 且限短窗口/少代码 |
@@ -303,7 +303,7 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 |---|---|---|
 | tick 明细 | `quote_tick`（已有表） | 23.7 万行/日（现 30s/200 只 ≈ 9.5 万/日）；5 日 ≈ 118 万行 |
 | 五档明细 | `quote_book`（已有表，20 个档位列） | 23.7 万行/日（现 30s/50 只 ≈ 2.37 万/日）；5 日 ≈ 118 万行 |
-| 短窗 ring | 进程内存，按 symbol | ~12MB（50 只）/ ~24MB（100 只） |
+| 短窗 ring | 进程内存，按 symbol | 实测 ~9.5MiB（50 只）/ ~18.9MiB（100 只），600 拍/只；可用 `QUOTE_STREAM_RING_CAPACITY` 调小 |
 | 派生信号/摘要 | 不落新表；事件落既有 `event` 表；需要回放时用 tick/book 重算 | — |
 
 - **必须的前置迁移（M1a 已落地 2026-12-24）**：`quote_tick`/`quote_book` 已按 `ts` 的**上海自然日**做 RANGE 分区（子分区 `quote_tick_YYYYMMDD`/`quote_book_YYYYMMDD`；迁移 `20261310_quote_partitions`）。**未新增 `trade_date` 列**：PK `(code, ts)` 已含分区键，`ON CONFLICT (code, ts) DO NOTHING`、现有 `ts` 查询与分区裁剪零改动；新增列方案必须回填全表并把 `trade_date` 加进 PK/唯一约束，改变现有主键与写入语义。保留期清理每日 04:18 `quote-detail-retention`：默认关闭（`QUOTE_DETAIL_RETENTION_ENABLED=false`）且默认 dry-run（`QUOTE_DETAIL_RETENTION_DRY_RUN=true`），启用后按交易日历保留最近 5 个交易日分区（cutoff 当天及之后保留），更早的交易日分区 `DROP TABLE`，非交易日/当前分区不动，迁移本身不删旧数据；部署风险与前置检查见 `docs/deployment.md` §6。`docs/roadmap.md` 缺口关闭。
@@ -382,7 +382,8 @@ MVP = 用最小改动证明「3s 数值流 + 摘要」比现有 30s 快照在**�
 - **已落地（分支 `BBcactus/m1b-collector-629`，仅后端）**：`app/marketdata/domain/quote_stream.py`（帧/gap/ring/端口，ring 每 symbol 600 拍、有界 `deque`、`(code, as_of)` 幂等、跨日清空）、`app/marketdata/application/collect_quote_stream.py`（`CollectQuoteStream` / `QuoteStreamSequencer` / `QuoteStreamRunner`：固定 3s 网格、未回不叠加记 `upstream_slow` 并跳 `seq`、唯一时钟可注入）、`app/marketdata/infrastructure/quote_stream.py`（`FileQuoteStreamSeqStore` 原子 JSON 水位，重启续号/跨日重置/写失败 `seq_persist_failed`）、`TencentAdapter.get_quote_stream`（一次 `qt.gtimg.cn` 批量响应解析 tick+五档，50 分块、~2s 超时、429/非 200/超时/断连/限流/熔断显式 gap，坏行/缺字段不编造）、`parse_depth` 过滤 0 价/0 量并按单边空截断（量仍统一 ×100；688 对拍见 `docs/collection-schedule.md`）。`main.py` 仅在 `QUOTE_STREAM_ENABLED=true` 时创建 runner/collector 并把 ring 挂 `app.state.quote_stream_ring`；默认 false 零请求。配置 `QUOTE_STREAM_MAX_SYMBOLS`（默认 50/硬顶 100）、`QUOTE_STREAM_TIMEOUT_SECONDS`、`QUOTE_STREAM_MAX_AGE_SECONDS`、`QUOTE_STREAM_SEQ_FILE`。
 - **复用现有表**：每拍批量写 `quote_tick` / `quote_book`（`ON CONFLICT DO NOTHING`），不加表/列；已 rebase 到 M1a（e0546830），与 30s 快照共用 `SqlQuoteSnapshotRepository` 写前 `ensure_quote_partitions` 自动建当日分区（跨午夜按各 `ts` 各自 ensure），不重做/修改 M1a 分区逻辑；本项默认关闭，不代表可直接长期开启（真实连续竞价长跑与实测内存/时延仍是上线前置）。
 - **M2 接口位置**：`app.state.quote_stream_ring`（`QuoteStreamRing.latest/series/since/reset/duplicates`）、`QuoteStreamFrame.to_payload()`、`StreamGap`；采集侧 `CollectQuoteStream` / `QuoteStreamSequencer` 可按需复用。**未做**：MCP `stream_read`、唤醒摘要、订阅租约、信号事件、SSE/WS/前端，也未在采集/落库/ring 路径调用 `PublishEvent`/`enqueue_wake`/模型。
-- **验证**：单测 `backend/tests/test_quote_stream.py`（解析/单位/畸形/分块/超时/429/时段/非交易日/目标上限/ring/seq/不叠加/事件禁用 AST 断言），测试库集成 `backend/tests/test_quote_stream_db.py`（隔离 schema 建 RANGE(ts) 分区父表，验证 `SqlQuoteSnapshotRepository` 写前自动建当日分区、批量写、按代码 as_of、幂等与单边空 NULL；不改共享测试库 public 分区）。连续竞价真实长窗口 3s 采集**未在本项运行**（默认关闭，未部署/未写真实数据）。
+- **独立 review 加固（2026-12-24，PR #456）**：① `QUOTE_STREAM_TIMEOUT_SECONDS` 经 registry 注入 `TencentAdapter.stream_timeout`（HTTP 请求超时真实生效），并与采集层每个 ≤50 分块的 `wait_for` 同值；② >50 只由采集层按块并发、每块独立超时/失败隔离，已成功块不因另一块超时被取消丢弃；③ `SqlQuoteSnapshotRepository.save_ticks/save_books` 以 SAVEPOINT 隔离，真实 DB 写入失败只回滚该表 savepoint、不污染共享 session、不虚报写入行数；④ ring 改紧凑二进制编码（286B/拍，实测 50 只×600 拍 9.5MiB / 100 只 18.9MiB），容量 `QUOTE_STREAM_RING_CAPACITY` 可配 1–600；⑤ scope 加载（含外部活跃强势股源）与单批 DB 写入分别 0.5s 超时，超时跳过/记 gap 并打 warning，慢源不拖死 3s 节拍；⑥ 3s 流默认不逐拍落 raw（`QUOTE_STREAM_RAW_ENABLED=false`），避免 70–180MB/交易日膨胀，30s 快照 raw 行为不变；⑦ 配置注释补齐「活跃强势股」第四类目标。新增回归覆盖注册表注入/raw 开关、真实 `TencentAdapter` 跨块超时隔离、慢 scope/慢 DB/慢日历预算、ring 全字段往返与 tracemalloc 12MiB 预算、真实测试库 tick/book savepoint 失败隔离与同 session 下一拍写入。
+- **验证**：单测 `backend/tests/test_quote_stream.py`（解析/单位/畸形/分块/超时/429/时段/非交易日/目标上限/ring/seq/不叠加/事件禁用 AST 断言），测试库集成 `backend/tests/test_quote_stream_db.py`（隔离 schema 建 RANGE(ts) 分区父表，验证 `SqlQuoteSnapshotRepository` 写前自动建当日分区、批量写、按代码 as_of、幂等、单边空 NULL 与 savepoint 失败隔离；不改共享测试库 public 分区）。连续竞价真实长窗口 3s 采集**未在本项运行**（默认关闭，未部署/未写真实数据）。
 
 ### 6.3 接口草案（字段/事件/订阅语义）
 

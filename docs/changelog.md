@@ -39,6 +39,13 @@ code_anchor: []
 - **文档**：`docs/testing.md` §六 新增「单连接共享会话的夹具：并发要排队、取消要 shield（item 192）」——把三种症状（`InvalidRequestError` / `PendingRollbackError` 点位漂移 / 事务被打断后连坐）对应到三条夹具纪律，列出同样用这套夹具模式的文件，并写明「别用加大 sleep 或多跑几遍碰运气把它做绿，断言里要带 `peak_inflight >= 2` 这类证据」。无 API/事件/表结构变化，`docs/api-reference.md`、`docs/event-catalog.md`、`docs/data-model.md` 无需同步；`docs/roadmap.md` 原先没有本片跟踪条目，故不新增。
 - **未覆盖/风险**：① 本机（macOS + 容器）按现有时序复现不出原 flake，红是靠**确定性注入**证明的——真实慢容器/高负载下的复现仍只在 PR #447 那次评审里出现过；② shield 的代价已在夹具 docstring 写明：被取消那次请求的写在夹具里不会被丢掉（生产里它的 session 直接作废），本文件断的是「会话不该被打断、正文一条不少」，不依赖「取消即丢弃」语义；③ 其它同样用单连接共享会话的测试文件本次**没有**改造（它们的用例当前是顺序执行、不会红），只在 `docs/testing.md` 立了规矩，等哪条真的引入并发再按参考实现改；④ 全量 `pytest tests -q` 未跑（本片只动一个测试文件），CI 会跑。
 
+### 🔧 已修复：M1b PR #456 独立 review 7 项（item 629，2026-12-24）
+
+- **背景**：PR #456（分支 `BBcactus/m1b-collector-629`）独立 review 指出 7 项问题：超时配置未真正注入适配器、>50 只分块被外层单 `wait_for` 整批取消、DB 写失败污染共享 `AsyncSession` 事务、ring 对象内存约 90/180MiB 远超文档 12/24MB、scope 同步加载/DB 写入无超时、3s 流逐拍落 raw 约 70–180MB/交易日、配置注释漏第四类目标。逐项修复并补回归，不改范围。
+- **修复**：① `registry._build_generic` 把 `quote_stream_timeout_seconds` 注入 `TencentAdapter.stream_timeout`（同时作 HTTP timeout 与采集层每块 `wait_for`，同值且都生效，文档明确为单块请求超时）；② `CollectQuoteStream._fetch_batch` 按 50 只切块并发，`_fetch_chunk` 每块独立超时/失败隔离，已成功块不丢；③ `SqlQuoteSnapshotRepository.save_ticks/save_books` 用 `begin_nested()` SAVEPOINT 隔离，失败只回滚该表、不虚报写入；④ `QuoteStreamRing` 改紧凑二进制 `struct` 编码（286B/拍：Decimal×1e6 int64、UTC 微秒、source intern），读取按需解码，`tracemalloc` 实测 50 只×600 拍 9.48MiB / 100 只 18.91MiB，新增 `QUOTE_STREAM_RING_CAPACITY`（默认 600，可配 1–600）；⑤ scope/日历读取与 DB 单批写入分别有 `QUOTE_STREAM_SCOPE_TIMEOUT_SECONDS=0.5` / `QUOTE_STREAM_DB_TIMEOUT_SECONDS=0.5` 预算，scope 超时跳过并记 `target_failed:timeout` + warning，慢源不拖死 3s；⑥ 流式响应默认不写 raw，新增 `QUOTE_STREAM_RAW_ENABLED` 默认 false（30s 快照 raw 行为不变）；⑦ 配置注释补齐「活跃强势股」与文档一致。
+- **测试**：`tests/test_quote_stream.py` 增注册表超时/raw 开关、默认流不落 raw 而 `get_depths` 仍落、真实 `TencentAdapter` 双块各自超时隔离（50+10 / 50+10）、慢 scope/慢 DB/慢日历预算、ring 全字段往返与 50×600 tracemalloc <12MiB、容量配置校验；`tests/test_quote_stream_db.py` 增真实 DB `NUMERIC`/`Integer` 越界注入：tick 失败只回滚自身 savepoint 且 books 可写、books 失败不丢已写 ticks、session 下一拍可继续提交。文档同步 `docs/collection-schedule.md`、`docs/design/agent-realtime-market-stream-research.md`、`docs/data-model.md`。
+- **未做/未变**：未合并 PR、未部署/未启用采集、未改主 checkout/真实库、未碰 M2 MCP/摘要/信号/前端；真实连续竞价 3s 长跑观测仍为上线前置。
+
 ### ✅ 已落地：M1a 行情明细日分区与保留期（quote_tick / quote_book，2026-12-24）
 
 - **背景**：实时行情流设计（`docs/design/agent-realtime-market-stream-research.md` §4.10、§6.2 M1）把 `quote_tick`/`quote_book` 的日分区与 5 交易日保留期列为 3s 采集硬前置；本片只做这一前置，不做采集服务/ring/MCP/信号。

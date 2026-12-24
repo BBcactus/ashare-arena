@@ -31,7 +31,10 @@ from app.marketdata.domain.quote_stream import (
     GAP_TARGET_FAILED,
     GAP_UPSTREAM_FAILED,
     GAP_UPSTREAM_SLOW,
+    STREAM_CHUNK_SIZE,
+    STREAM_DEFAULT_DB_TIMEOUT_SECONDS,
     STREAM_DEFAULT_MAX_SYMBOLS,
+    STREAM_DEFAULT_SCOPE_TIMEOUT_SECONDS,
     STREAM_DEFAULT_TIMEOUT_SECONDS,
     STREAM_HARD_MAX_SYMBOLS,
     STREAM_INTERVAL_SECONDS,
@@ -181,6 +184,8 @@ class CollectQuoteStream:
         max_symbols: int = STREAM_DEFAULT_MAX_SYMBOLS,
         max_age_seconds: float = STREAM_MAX_AGE_SECONDS,
         timeout_seconds: float = STREAM_DEFAULT_TIMEOUT_SECONDS,
+        scope_timeout_seconds: float = STREAM_DEFAULT_SCOPE_TIMEOUT_SECONDS,
+        db_timeout_seconds: float = STREAM_DEFAULT_DB_TIMEOUT_SECONDS,
         clock: Callable[[], datetime] = now_cn,
         stats: QuoteStreamStats | None = None,
     ) -> None:
@@ -194,6 +199,8 @@ class CollectQuoteStream:
         self._max_symbols = max_symbols
         self._max_age_seconds = max_age_seconds
         self._timeout_seconds = timeout_seconds
+        self._scope_timeout_seconds = scope_timeout_seconds
+        self._db_timeout_seconds = db_timeout_seconds
         self._clock = clock
         self.stats = stats if stats is not None else QuoteStreamStats()
 
@@ -219,6 +226,8 @@ class CollectQuoteStream:
             return self._skipped("non_trading_day", as_of, gaps)
 
         scope_result = await self._load_scope(gaps)
+        if scope_result is None:
+            return self._skipped("scope_unavailable", as_of, gaps)
         limit = max(0, min(self._max_symbols, STREAM_HARD_MAX_SYMBOLS))
         plan = plan_symbols(
             scope_result,
@@ -332,22 +341,34 @@ class CollectQuoteStream:
         if self._calendar is None:
             return True
         try:
-            calendar = await self._calendar.get_calendar()
+            calendar = await asyncio.wait_for(
+                self._calendar.get_calendar(),
+                timeout=max(0.001, self._scope_timeout_seconds),
+            )
             return calendar.is_trading_day(trade_date_of(as_of))
-        except Exception as exc:  # noqa: BLE001 — 日历不可用时与调度器同口径：按交易日处理
+        except Exception as exc:  # noqa: BLE001 — 日历不可用/超时与调度器同口径：按交易日处理
             logger.warning("行情流交易日历不可用，按交易日处理: %s", exc)
             gaps.append(StreamGap(None, GAP_CALENDAR_UNAVAILABLE, type(exc).__name__))
             return True
 
-    async def _load_scope(self, gaps: list[StreamGap]) -> ScopeResult:
+    async def _load_scope(self, gaps: list[StreamGap]) -> ScopeResult | None:
         if self._scope is None:
             return ScopeResult()
         try:
-            result = await self._scope.list_groups()
-        except Exception as exc:  # noqa: BLE001 — 范围读取失败：记录并空跑
+            result = await asyncio.wait_for(
+                self._scope.list_groups(),
+                timeout=max(0.001, self._scope_timeout_seconds),
+            )
+        except TimeoutError:
+            logger.warning(
+                "行情流目标范围读取超时（>%.2fs），跳过本拍", self._scope_timeout_seconds
+            )
+            gaps.append(StreamGap(None, GAP_TARGET_FAILED, "timeout"))
+            return None
+        except Exception as exc:  # noqa: BLE001 — 范围读取失败：记录并跳过本拍
             logger.warning("行情流目标范围读取失败: %s", exc)
             gaps.append(StreamGap(None, GAP_TARGET_FAILED, type(exc).__name__))
-            return ScopeResult()
+            return None
         for gap in result.gaps:
             gaps.append(StreamGap(None, GAP_TARGET_FAILED, gap))
         return result
@@ -355,22 +376,47 @@ class CollectQuoteStream:
     # -- 上游 -------------------------------------------------------------
 
     async def _fetch_batch(self, requested: list[str], gaps: list[StreamGap]) -> QuoteStreamBatch:
+        # 按上游单请求上限分块并发：每块独立 wait_for/失败隔离，某块超时不吃掉
+        # 已成功分块的数据（>50 只时不再用外层单个 wait_for 包住全部分块）。
+        chunks = [
+            requested[start : start + STREAM_CHUNK_SIZE]
+            for start in range(0, len(requested), STREAM_CHUNK_SIZE)
+        ]
+        multi = len(chunks) > 1
+        batches = await asyncio.gather(
+            *(self._fetch_chunk(chunk, multi=multi) for chunk in chunks)
+        )
+        quotes: dict = {}
+        depths: dict = {}
+        batch_gaps: list[StreamGap] = []
+        for batch in batches:
+            quotes.update(batch.quotes)
+            depths.update(batch.depths)
+            batch_gaps.extend(batch.gaps)
+        gaps.extend(batch_gaps)
+        return QuoteStreamBatch(quotes=quotes, depths=depths, gaps=tuple(batch_gaps))
+
+    async def _fetch_chunk(self, codes: list[str], *, multi: bool) -> QuoteStreamBatch:
+        def detail(base: str) -> str:
+            return base if not multi else f"{base}:chunk:{len(codes)}"
+
         try:
             batch = await asyncio.wait_for(
-                self._source.get_quote_stream(requested),
+                self._source.get_quote_stream(codes),
                 timeout=max(0.001, self._timeout_seconds),
             )
         except TimeoutError:
             self.stats.upstream_failures += 1
-            gaps.append(StreamGap(None, GAP_UPSTREAM_FAILED, "timeout"))
-            logger.warning("行情流上游超时 codes=%d", len(requested))
-            return QuoteStreamBatch()
-        except Exception as exc:  # noqa: BLE001 — 上游失败转 gap，不阻塞下一拍
+            logger.warning("行情流上游分块超时 codes=%d", len(codes))
+            return QuoteStreamBatch(
+                gaps=(StreamGap(None, GAP_UPSTREAM_FAILED, detail("timeout")),)
+            )
+        except Exception as exc:  # noqa: BLE001 — 单块失败转 gap，不阻塞其它块/下一拍
             self.stats.upstream_failures += 1
-            gaps.append(StreamGap(None, GAP_UPSTREAM_FAILED, type(exc).__name__))
-            logger.warning("行情流上游失败 codes=%d: %s", len(requested), exc)
-            return QuoteStreamBatch()
-        gaps.extend(batch.gaps)
+            logger.warning("行情流上游分块失败 codes=%d: %s", len(codes), exc)
+            return QuoteStreamBatch(
+                gaps=(StreamGap(None, GAP_UPSTREAM_FAILED, detail(type(exc).__name__)),)
+            )
         if batch.gaps:
             self.stats.upstream_failures += 1
         return batch
@@ -452,8 +498,11 @@ class CollectQuoteStream:
         if not rows:
             return 0
         try:
-            return await self._repository.save_ticks(rows)
-        except Exception as exc:  # noqa: BLE001 — 单拍落库失败记 gap，不阻塞下一拍
+            return await asyncio.wait_for(
+                self._repository.save_ticks(rows),
+                timeout=max(0.001, self._db_timeout_seconds),
+            )
+        except Exception as exc:  # noqa: BLE001 — 单批落库失败/超时记 gap，不阻塞下一拍
             self.stats.db_failures += 1
             gaps.append(StreamGap(None, GAP_DB_WRITE_FAILED, f"ticks:{type(exc).__name__}"))
             logger.warning("行情流 quote_tick 落库失败 rows=%d: %s", len(rows), exc)
@@ -463,7 +512,10 @@ class CollectQuoteStream:
         if not rows:
             return 0
         try:
-            return await self._repository.save_books(rows)
+            return await asyncio.wait_for(
+                self._repository.save_books(rows),
+                timeout=max(0.001, self._db_timeout_seconds),
+            )
         except Exception as exc:  # noqa: BLE001
             self.stats.db_failures += 1
             gaps.append(StreamGap(None, GAP_DB_WRITE_FAILED, f"books:{type(exc).__name__}"))
@@ -571,7 +623,13 @@ class QuoteStreamRunner:
                 )
                 continue
             try:
-                await self._beat(dropped_beats=pending_dropped)
+                result = await self._beat(dropped_beats=pending_dropped)
+                if result is not None and result.skipped == "scope_unavailable":
+                    logger.warning(
+                        "event=quote_stream.skipped reason=%s gaps=%s",
+                        result.skipped,
+                        ",".join(gap.label() for gap in result.gaps),
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:  # 单拍异常不能终止循环

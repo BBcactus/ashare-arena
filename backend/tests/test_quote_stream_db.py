@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -325,3 +326,115 @@ async def test_next_trading_day_beat_ensures_new_day_partitions_and_resets_seq(
         (CODES[0], day1),
         (CODES[0], day2),
     ]
+
+
+async def test_db_tick_write_failure_rolls_back_savepoint_and_session_remains_usable(
+    stream_schema,
+):
+    """真实写入报错只回滚 ticks savepoint：books 仍能写、session 不被污染、不虚报 ticks。"""
+    # 超出 NUMERIC(10, 3) 范围：真实 INSERT 报 DataError（ring 编码仍可容纳）
+    bad_quote = replace(
+        _quote(CODES[0], SRC_TS_A), price=Decimal("100000000000.00")
+    )
+    source = _Source(
+        QuoteStreamBatch(
+            quotes={CODES[0]: bad_quote},
+            depths={CODES[0]: _depth(CODES[0], SRC_TS_A)},
+        )
+    )
+    ring = QuoteStreamRing()
+    sequencer = QuoteStreamSequencer()
+
+    first = await _beat(source, ring, sequencer, NOW)
+
+    assert first.ran is True and first.frame is not None
+    assert first.ticks == 0 and first.books == 1  # 失败表不虚报写入
+    assert first.frame.ticks and first.frame.books  # 观测数据仍进 ring/帧
+    assert [g.detail for g in first.frame.gaps if g.reason == "db_write_failed"] == [
+        "ticks:DataError"
+    ]
+    async with session_scope() as session:
+        await _use_schema(session)
+        ticks = (
+            await session.execute(
+                select(func.count()).select_from(QuoteTick).where(
+                    QuoteTick.code == CODES[0]
+                )
+            )
+        ).scalar_one()
+        books = (
+            await session.execute(
+                select(func.count()).select_from(QuoteBook).where(
+                    QuoteBook.code == CODES[0]
+                )
+            )
+        ).scalar_one()
+    assert ticks == 0 and books == 1
+
+    # 同一 session 在失败后仍可用于下一拍，正常写入并提交
+    later = SRC_TS_A + timedelta(seconds=3)
+    source.batch = QuoteStreamBatch(
+        quotes={CODES[0]: _quote(CODES[0], later)},
+        depths={CODES[0]: _depth(CODES[0], later)},
+    )
+    second = await _beat(source, ring, sequencer, NOW + timedelta(seconds=3))
+    assert second.ticks == 1 and second.books == 1
+    async with session_scope() as session:
+        await _use_schema(session)
+        tick_count = (
+            await session.execute(
+                select(func.count()).select_from(QuoteTick).where(
+                    QuoteTick.code == CODES[0]
+                )
+            )
+        ).scalar_one()
+    assert tick_count == 1
+
+
+async def test_db_book_write_failure_rolls_back_savepoint_without_losing_ticks(
+    stream_schema,
+):
+    """books 写入失败只回滚自己的 savepoint，已成功写出的 ticks 不随之丢失。"""
+    ts = datetime(2026, 12, 24, 10, 1, 0, tzinfo=CN_TZ)
+    bad_depth = replace(
+        _depth(CODES[0], ts),
+        # 超出 Integer(int32) 范围：真实 INSERT 报 DataError（ring int64 仍可编码）
+        asks=(DepthLevel(price=Decimal("10.50"), qty=2**40),),
+    )
+    source = _Source(
+        QuoteStreamBatch(
+            quotes={CODES[0]: _quote(CODES[0], ts)},
+            depths={CODES[0]: bad_depth},
+        )
+    )
+    ring = QuoteStreamRing()
+    sequencer = QuoteStreamSequencer()
+
+    result = await _beat(
+        source,
+        ring,
+        sequencer,
+        datetime(2026, 12, 24, 10, 1, 3, tzinfo=CN_TZ),
+    )
+
+    assert result.ticks == 1 and result.books == 0
+    assert [g.detail for g in result.frame.gaps if g.reason == "db_write_failed"] == [
+        "books:DataError"
+    ]
+    async with session_scope() as session:
+        await _use_schema(session)
+        ticks = (
+            await session.execute(
+                select(func.count()).select_from(QuoteTick).where(
+                    QuoteTick.code == CODES[0], QuoteTick.ts == ts
+                )
+            )
+        ).scalar_one()
+        books = (
+            await session.execute(
+                select(func.count()).select_from(QuoteBook).where(
+                    QuoteBook.code == CODES[0], QuoteBook.ts == ts
+                )
+            )
+        ).scalar_one()
+    assert ticks == 1 and books == 0

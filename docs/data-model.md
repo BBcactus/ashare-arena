@@ -205,6 +205,9 @@ UNIQUE(code, ts)
 ```
 写入方：`app/marketdata/application/collect_snapshot.py` 的 `quote-snapshot` 周期任务（30s），以及可选的 `app/marketdata/application/collect_quote_stream.py` 的 `quote-stream`（3s，`QUOTE_STREAM_ENABLED` 默认关；复用本表，不新增列/表，与 30s 快照共用写前 `ensure_quote_partitions` 分区确保，见下）；只插不改
 （`ON CONFLICT DO NOTHING`）。`ingested_at` 由数据库 `now()` 列默认值写，采集侧不显式赋值。
+`SqlQuoteSnapshotRepository.save_ticks/save_books` 每次写入包在 SAVEPOINT（`session.begin_nested()`）内：
+单表失败只回滚该 savepoint，不污染共享 session 事务，已成功写入的另一表仍随外层事务提交；3s 流在
+`QUOTE_STREAM_DB_TIMEOUT_SECONDS`（默认 0.5s）预算内写单批，超时记 `db_write_failed` 不虚报行数。
 
 **分区（M1a，2026-12-24）**：`quote_tick` 与 `quote_book` 都是 PostgreSQL 声明式 RANGE 分区表，
 分区键为 `ts`，按**上海自然日**切分（`[当日 00:00+08, 次日 00:00+08)`），子分区名

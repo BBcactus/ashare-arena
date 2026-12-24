@@ -5,11 +5,12 @@
 """
 from __future__ import annotations
 
+import struct
 from collections import OrderedDict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import date, datetime
-from decimal import Decimal
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Protocol, runtime_checkable
 
 from app.marketdata.domain.models import Depth, DepthLevel, Quote
@@ -17,6 +18,11 @@ from app.marketdata.domain.models import Depth, DepthLevel, Quote
 #: 固定节拍（秒）与单请求超时（秒）
 STREAM_INTERVAL_SECONDS = 3.0
 STREAM_DEFAULT_TIMEOUT_SECONDS = 2.0
+#: 一拍内目标范围加载 / 单批落库的独立预算（秒），避免慢源/慢库拖死 3s 节拍
+STREAM_DEFAULT_SCOPE_TIMEOUT_SECONDS = 0.5
+STREAM_DEFAULT_DB_TIMEOUT_SECONDS = 0.5
+#: 腾讯批量行情单请求最多 50 只；采集层按块并发，每块独立超时/失败隔离
+STREAM_CHUNK_SIZE = 50
 #: 目标集合上限：默认 50，硬顶 100（与设计稿 §4.1/§4.6 一致）
 STREAM_DEFAULT_MAX_SYMBOLS = 50
 STREAM_HARD_MAX_SYMBOLS = 100
@@ -289,7 +295,11 @@ class QuoteStreamRing:
     - 符号数超过 `max_symbols` 时淘汰最久未被更新的 symbol（LRU），
       避免日内目标漂移导致字典无限增长；
     - 同一 symbol 相邻拍 `as_of` 相同视为同一行情（幂等，不重复入 ring、不重复计变化）；
-    - 跨交易日清空（只保留当日最近 600 拍）。
+    - 跨交易日清空（只保留当日最近 `capacity` 拍）。
+
+    内存：ring 内层用紧凑二进制记录（`struct`，约 286 字节/拍，含 tick+五档），
+    读取时再解码为 `RingEntry`/`StreamTick`/`StreamBook`，避免每拍常驻
+    Python 对象与 Decimal 的 ~3KB 开销（实测 50 只 × 600 拍 < 12 MiB）。
     """
 
     def __init__(
@@ -304,7 +314,9 @@ class QuoteStreamRing:
             raise ValueError("max_symbols 必须为正整数")
         self._capacity = capacity
         self._max_symbols = max_symbols
-        self._entries: OrderedDict[str, deque[RingEntry]] = OrderedDict()
+        self._entries: OrderedDict[str, deque[bytes]] = OrderedDict()
+        self._source_ids: dict[str, int] = {}
+        self._source_names: list[str] = []
         self._trade_date: date | None = None
         self._last_seq: int | None = None
         self._duplicates = 0
@@ -336,6 +348,10 @@ class QuoteStreamRing:
     def __len__(self) -> int:
         return sum(len(bucket) for bucket in self._entries.values())
 
+    def payload_bytes(self) -> int:
+        """ring 内紧凑记录的字节数（不含 bytes 对象头/容器开销，供容量核算）。"""
+        return sum(len(record) for bucket in self._entries.values() for record in bucket)
+
     def size(self, code: str) -> int:
         bucket = self._entries.get(code)
         return len(bucket) if bucket is not None else 0
@@ -345,27 +361,52 @@ class QuoteStreamRing:
         bucket = self._entries.get(code)
         if bucket is None:
             return ()
+        records = list(bucket)
         if limit is not None:
             if limit <= 0:
                 return ()
-            return tuple(bucket)[-limit:]
-        return tuple(bucket)
+            records = records[-limit:]
+        return tuple(self._decode(code, record) for record in records)
 
     def latest(self, code: str) -> RingEntry | None:
         bucket = self._entries.get(code)
-        return bucket[-1] if bucket else None
+        if not bucket:
+            return None
+        return self._decode(code, bucket[-1])
 
     def since(self, code: str, seq: int) -> tuple[RingEntry, ...]:
         """返回 seq 严格大于给定值的条目（M2 增量读取用）。"""
         bucket = self._entries.get(code)
         if bucket is None:
             return ()
-        return tuple(entry for entry in bucket if entry.seq > seq)
+        out: list[RingEntry] = []
+        for record in bucket:
+            record_seq = _SEQ_ONLY.unpack_from(record, 0)[0]
+            if record_seq > seq:
+                out.append(self._decode(code, record))
+        return tuple(out)
 
     def reset(self) -> None:
         self._entries.clear()
+        self._source_ids.clear()
+        self._source_names.clear()
         self._trade_date = None
         self._last_seq = None
+
+    def _reset_for_new_day(self) -> None:
+        self._entries.clear()
+        self._source_ids.clear()
+        self._source_names.clear()
+
+    def _source_id(self, source: str) -> int:
+        source_id = self._source_ids.get(source)
+        if source_id is None:
+            source_id = len(self._source_names)
+            if source_id > 0xFFFF:
+                raise ValueError("ring 内 source 种类超过上限")
+            self._source_ids[source] = source_id
+            self._source_names.append(source)
+        return source_id
 
     def append_frame(self, frame: QuoteStreamFrame) -> RingAppendResult:
         """把一帧的 tick/book 写入 ring；重复 `(code, as_of)` 跳过并计数。"""
@@ -373,7 +414,7 @@ class QuoteStreamRing:
             self._trade_date = frame.trade_date
         elif frame.trade_date != self._trade_date:
             # 跨日：新交易日从空 ring 开始（每 symbol 600 拍只属于当日）
-            self._entries.clear()
+            self._reset_for_new_day()
             self._trade_date = frame.trade_date
 
         self._last_seq = frame.seq
@@ -392,10 +433,11 @@ class QuoteStreamRing:
             else:
                 assert book is not None  # ordered_codes 只含 tick/book 至少其一的 code
                 as_of = book.as_of
+            as_of_us, _ = _encode_dt(as_of)
             bucket = self._entries.get(code)
             if bucket:
-                latest = bucket[-1]
-                if latest.as_of == as_of:
+                latest_us = _AS_OF_ONLY.unpack_from(bucket[-1], _AS_OF_OFFSET)[0]
+                if latest_us == as_of_us:
                     duplicates += 1
                     self._duplicates += 1
                     self._entries.move_to_end(code)
@@ -407,21 +449,184 @@ class QuoteStreamRing:
                 self._entries[code] = bucket
             else:
                 self._entries.move_to_end(code)
-            bucket.append(
-                RingEntry(
-                    seq=frame.seq,
-                    trade_date=frame.trade_date,
-                    ts=frame.ts,
-                    as_of=as_of,
-                    tick=tick,
-                    book=book,
-                )
+            entry = RingEntry(
+                seq=frame.seq,
+                trade_date=frame.trade_date,
+                ts=frame.ts,
+                as_of=as_of,
+                tick=tick,
+                book=book,
             )
+            bucket.append(self._encode(entry))
             appended += 1
         return RingAppendResult(appended=appended, duplicates=duplicates)
 
     def total_entries(self) -> int:
         return len(self)
+
+    # -- 紧凑编码（约 286 B/拍，避免 dataclass+Decimal 的 ~3KB/拍） ------------
+
+    def _encode(self, entry: RingEntry) -> bytes:
+        ts_us, ts_off = _encode_dt(entry.ts)
+        as_of_us, as_of_off = _encode_dt(entry.as_of)
+        parts = [
+            _ENTRY_HEADER.pack(
+                entry.seq,
+                ts_us,
+                ts_off,
+                as_of_us,
+                as_of_off,
+                1 if entry.tick is not None else 0,
+                1 if entry.book is not None else 0,
+            )
+        ]
+        if entry.tick is not None:
+            tick = entry.tick
+            parts.append(
+                _TICK_BODY.pack(
+                    _encode_decimal(tick.price),
+                    _encode_decimal(tick.change_pct),
+                    int(tick.volume),
+                    _encode_decimal(tick.amount),
+                    _encode_decimal(tick.open),
+                    _encode_decimal(tick.high),
+                    _encode_decimal(tick.low),
+                    _encode_decimal(tick.prev_close),
+                    _encode_decimal(tick.limit_up),
+                    _encode_decimal(tick.limit_down),
+                    self._source_id(tick.source),
+                )
+            )
+        if entry.book is not None:
+            book = entry.book
+            if len(book.bids) > 5 or len(book.asks) > 5:
+                raise ValueError("五档最多 5 档")
+            book_as_of_us, book_as_of_off = _encode_dt(book.as_of)
+            levels = tuple(book.bids) + tuple(book.asks)
+            parts.append(
+                _BOOK_HEADER.pack(
+                    book_as_of_us,
+                    book_as_of_off,
+                    self._source_id(book.source),
+                    len(book.bids),
+                    len(book.asks),
+                )
+            )
+            parts.extend(
+                _LEVEL.pack(_encode_decimal(level.price), int(level.qty))
+                for level in levels
+            )
+        return b"".join(parts)
+
+    def _decode(self, code: str, record: bytes) -> RingEntry:
+        seq, ts_us, ts_off, as_of_us, as_of_off, has_tick, has_book = (
+            _ENTRY_HEADER.unpack_from(record, 0)
+        )
+        pos = _ENTRY_HEADER.size
+        tick: StreamTick | None = None
+        book: StreamBook | None = None
+        if has_tick:
+            fields = _TICK_BODY.unpack_from(record, pos)
+            pos += _TICK_BODY.size
+            tick = StreamTick(
+                code=code,
+                price=_decode_decimal_required(fields[0]),
+                change_pct=_decode_decimal(fields[1]),
+                volume=int(fields[2]),
+                amount=_decode_decimal_required(fields[3]),
+                open=_decode_decimal(fields[4]),
+                high=_decode_decimal(fields[5]),
+                low=_decode_decimal(fields[6]),
+                prev_close=_decode_decimal_required(fields[7]),
+                limit_up=_decode_decimal_required(fields[8]),
+                limit_down=_decode_decimal_required(fields[9]),
+                as_of=_decode_dt(as_of_us, as_of_off),
+                source=self._source_names[fields[10]],
+            )
+        if has_book:
+            book_us, book_off, source_id, bid_count, ask_count = _BOOK_HEADER.unpack_from(
+                record, pos
+            )
+            pos += _BOOK_HEADER.size
+            bids: list[DepthLevel] = []
+            asks: list[DepthLevel] = []
+            for index in range(bid_count + ask_count):
+                price_raw, qty = _LEVEL.unpack_from(record, pos)
+                pos += _LEVEL.size
+                level = DepthLevel(price=_decode_decimal_required(price_raw), qty=int(qty))
+                if index < bid_count:
+                    bids.append(level)
+                else:
+                    asks.append(level)
+            book = StreamBook(
+                code=code,
+                bids=tuple(bids),
+                asks=tuple(asks),
+                as_of=_decode_dt(book_us, book_off),
+                source=self._source_names[source_id],
+            )
+        assert self._trade_date is not None
+        return RingEntry(
+            seq=seq,
+            trade_date=self._trade_date,
+            ts=_decode_dt(ts_us, ts_off),
+            as_of=_decode_dt(as_of_us, as_of_off),
+            tick=tick,
+            book=book,
+        )
+
+
+# 紧凑记录布局（小端、无对齐）：
+# 头 30B：seq(8) ts_us(8) ts_off(2) as_of_us(8) as_of_off(2) has_tick(1) has_book(1)
+# tick 82B：9 个 Decimal 缩放整数 + volume(8) + source_id(2)
+# book 14B + 每档 16B：book_as_of(8) offset(2) source_id(2) bid_count(1) ask_count(1) + (price,qty)
+_ENTRY_HEADER = struct.Struct("<qqhqhBB")
+_TICK_BODY = struct.Struct("<qqqqqqqqqqH")
+_BOOK_HEADER = struct.Struct("<qhHBB")
+_LEVEL = struct.Struct("<qq")
+_SEQ_ONLY = struct.Struct("<q")
+_AS_OF_ONLY = struct.Struct("<q")
+_AS_OF_OFFSET = 18
+_DECIMAL_SCALE = Decimal(1_000_000)
+_DECIMAL_NULL = -(2**63)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _encode_decimal(value: Decimal | None) -> int:
+    if value is None:
+        return _DECIMAL_NULL
+    scaled = int(
+        (value * _DECIMAL_SCALE).to_integral_value(rounding=ROUND_HALF_EVEN)
+    )
+    if scaled == _DECIMAL_NULL or not (-(2**63) < scaled < 2**63):
+        raise ValueError(f"Decimal 超出 ring 编码范围: {value}")
+    return scaled
+
+
+def _decode_decimal(raw: int) -> Decimal | None:
+    if raw == _DECIMAL_NULL:
+        return None
+    return Decimal(raw).scaleb(-6)
+
+
+def _decode_decimal_required(raw: int) -> Decimal:
+    value = _decode_decimal(raw)
+    assert value is not None
+    return value
+
+
+def _encode_dt(value: datetime) -> tuple[int, int]:
+    offset = value.utcoffset()
+    offset_minutes = int(offset.total_seconds() // 60) if offset is not None else 0
+    aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    delta = aware.astimezone(UTC) - _EPOCH
+    microseconds = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+    return microseconds, offset_minutes
+
+
+def _decode_dt(microseconds: int, offset_minutes: int) -> datetime:
+    tz = timezone(timedelta(minutes=offset_minutes))
+    return (_EPOCH + timedelta(microseconds=microseconds)).astimezone(tz)
 
 
 def valid_levels(levels: Iterable[DepthLevel]) -> tuple[DepthLevel, ...]:

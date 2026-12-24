@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import tracemalloc
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -36,6 +37,7 @@ from app.marketdata.domain.quote_stream import (
     QuoteStreamBatch,
     QuoteStreamFrame,
     QuoteStreamRing,
+    StreamBook,
     StreamGap,
     StreamResult,
     StreamTick,
@@ -43,6 +45,7 @@ from app.marketdata.domain.quote_stream import (
 from app.marketdata.domain.snapshot import ScopeResult, SymbolGroup
 from app.marketdata.infrastructure import quote_stream as infra_module
 from app.marketdata.infrastructure.quote_stream import FileQuoteStreamSeqStore
+from app.marketdata.infrastructure.registry import SourceContext, build
 from app.marketdata.infrastructure.tencent import TencentAdapter, TencentFetchError
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import CN_TZ
@@ -346,25 +349,43 @@ def _depth(
 
 
 class FakeSource:
-    def __init__(self, batch: QuoteStreamBatch | None = None, *, fail: Exception | None = None, delay: float = 0.0) -> None:
+    def __init__(
+        self,
+        batch: QuoteStreamBatch | None = None,
+        *,
+        fail: Exception | None = None,
+        delay: float = 0.0,
+        delays: dict[str, float] | None = None,
+    ) -> None:
         self.batch = batch or QuoteStreamBatch()
         self.fail = fail
         self.delay = delay
+        self.delays = dict(delays or {})
         self.calls: list[list[str]] = []
 
     async def get_quote_stream(self, codes: list[str]) -> QuoteStreamBatch:
         self.calls.append(list(codes))
-        if self.delay:
-            await asyncio.sleep(self.delay)
+        delay = self.delays.get(codes[0], self.delay) if codes else self.delay
+        if delay:
+            await asyncio.sleep(delay)
         if self.fail is not None:
             raise self.fail
         return self.batch
 
 
 class FakeRepo:
-    def __init__(self, *, fail_ticks: bool = False, fail_books: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_ticks: bool = False,
+        fail_books: bool = False,
+        delay_ticks: float = 0.0,
+        delay_books: float = 0.0,
+    ) -> None:
         self.fail_ticks = fail_ticks
         self.fail_books = fail_books
+        self.delay_ticks = delay_ticks
+        self.delay_books = delay_books
         self.tick_calls: list[list] = []
         self.book_calls: list[list] = []
         self.ticks: list = []
@@ -372,6 +393,8 @@ class FakeRepo:
 
     async def save_ticks(self, rows):
         self.tick_calls.append(list(rows))
+        if self.delay_ticks:
+            await asyncio.sleep(self.delay_ticks)
         if self.fail_ticks:
             raise RuntimeError("tick db down")
         self.ticks.extend(rows)
@@ -379,6 +402,8 @@ class FakeRepo:
 
     async def save_books(self, rows):
         self.book_calls.append(list(rows))
+        if self.delay_books:
+            await asyncio.sleep(self.delay_books)
         if self.fail_books:
             raise RuntimeError("book db down")
         self.books.extend(rows)
@@ -386,13 +411,18 @@ class FakeRepo:
 
 
 class FakeScope:
-    def __init__(self, codes: list[str] | None = None, *, fail: bool = False) -> None:
+    def __init__(
+        self, codes: list[str] | None = None, *, fail: bool = False, delay: float = 0.0
+    ) -> None:
         self.codes = list(codes or [])
         self.fail = fail
+        self.delay = delay
         self.calls = 0
 
     async def list_groups(self) -> ScopeResult:
         self.calls += 1
+        if self.delay:
+            await asyncio.sleep(self.delay)
         if self.fail:
             raise RuntimeError("scope down")
         return ScopeResult(groups=(SymbolGroup("position", tuple(self.codes)),))
@@ -422,6 +452,11 @@ def _collector(
 def test_default_config_is_disabled():
     assert Settings.model_fields["quote_stream_enabled"].default is False
     assert Settings.model_fields["quote_stream_max_symbols"].default == 50
+    assert Settings.model_fields["quote_stream_timeout_seconds"].default == 2.0
+    assert Settings.model_fields["quote_stream_scope_timeout_seconds"].default == 0.5
+    assert Settings.model_fields["quote_stream_db_timeout_seconds"].default == 0.5
+    assert Settings.model_fields["quote_stream_raw_enabled"].default is False
+    assert Settings.model_fields["quote_stream_ring_capacity"].default == 600
 
 
 def test_disabled_makes_zero_upstream_calls_and_writes_nothing():
@@ -502,8 +537,8 @@ def test_scope_failure_records_gap_and_skips_without_request():
 
     result = asyncio.run(use_case.execute(now=NOW))
 
-    assert result.skipped == "no_symbols"
-    assert any(g.reason == "target_failed" for g in result.gaps)
+    assert result.skipped == "scope_unavailable"
+    assert any(g.reason == "target_failed" and g.detail == "RuntimeError" for g in result.gaps)
     assert source.calls == []
 
 
@@ -520,12 +555,12 @@ def test_target_limit_defaults_to_50_and_hard_caps_at_100():
     source_cap = FakeSource()
     use_case_cap = _collector(source_cap, scope=FakeScope(codes), max_symbols=999)
     asyncio.run(use_case_cap.execute(now=NOW))
-    assert len(source_cap.calls[0]) == 100
+    assert [len(call) for call in source_cap.calls] == [50, 50]
 
     source_80 = FakeSource()
     use_case_80 = _collector(source_80, scope=FakeScope(codes), max_symbols=80)
     asyncio.run(use_case_80.execute(now=NOW))
-    assert len(source_80.calls[0]) == 80
+    assert [len(call) for call in source_80.calls] == [50, 30]
 
 
 # ---------------------------------------------------------------- 帧/ring/落库
@@ -1115,3 +1150,350 @@ def test_runner_start_and_stop_cancels_task():
     runner = asyncio.run(scenario())
     assert calls == [0.0]
     asyncio.run(runner.stop())  # 幂等
+
+
+# ---------------------------------------------------------------- review 回归
+
+
+class _FakeRaw:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict, str]] = []
+
+    async def save(self, source, endpoint, *, request=None, payload, status=None):
+        self.calls.append((source, endpoint, dict(request or {}), payload))
+        return Path("memory")
+
+
+def test_registry_injects_stream_timeout_and_raw_switch():
+    settings = Settings(
+        _env_file=None,
+        quote_stream_timeout_seconds=5.0,
+        quote_stream_raw_enabled=True,
+    )
+    raw = _FakeRaw()
+    client = _Client(lambda url, timeout: _Resp(_line("600000")))
+    ctx = SourceContext(client=client, settings=settings, raw_store=raw)  # type: ignore[arg-type]
+    adapter = build("tencent", ctx)
+    assert isinstance(adapter, TencentAdapter)
+    assert adapter._stream_timeout == 5.0  # type: ignore[attr-defined]
+
+    batch = asyncio.run(adapter.get_quote_stream(["600000"]))
+
+    assert "600000" in batch.quotes
+    assert client.calls[0][1] == 5.0  # HTTP 请求真的用配置值，不只是外层 wait_for
+    assert len(raw.calls) == 1 and raw.calls[0][0] == "tencent"
+    assert raw.calls[0][2] == {"symbol": "sh600000"}
+
+
+def test_stream_default_does_not_write_raw_but_snapshot_depths_still_does():
+    raw = _FakeRaw()
+    line = _line("600000", ts="20261224100000")
+    adapter = _adapter(lambda url, timeout: _Resp(line), raw_store=raw)  # type: ignore[arg-type]
+
+    asyncio.run(adapter.get_quote_stream(["600000"]))
+    assert raw.calls == []  # 3 秒流默认不逐拍追加 raw
+
+    depths = asyncio.run(adapter.get_depths(["600000"]))
+    assert "600000" in depths
+    assert len(raw.calls) == 1 and raw.calls[0][1] == "depth"
+
+
+class _AsyncUrlClient:
+    """按 URL 里的 symbols 决定行为的异步 fake 腾讯 client。"""
+
+    def __init__(self, handler) -> None:
+        self.handler = handler
+        self.calls: list[tuple[str, float | None]] = []
+
+    async def get(self, url, headers=None, timeout=None):
+        self.calls.append((url, timeout))
+        return await self.handler(url)
+
+
+def _codes(n: int) -> list[str]:
+    return [f"60{i:04d}" for i in range(1, n + 1)]
+
+
+def _url_codes(url: str) -> list[str]:
+    raw = url.split("q=", 1)[1]
+    return [symbol[2:] for symbol in raw.split(",") if symbol]
+
+
+def test_collector_second_chunk_timeout_keeps_first_chunk_through_real_adapter():
+    codes = _codes(60)
+
+    async def handler(url: str):
+        chunk = _url_codes(url)
+        if chunk and chunk[0] == "600051":
+            await asyncio.sleep(1.0)  # 第二块超时
+        return _Resp("".join(_line(code, ts="20261224100000") for code in chunk))
+
+    client = _AsyncUrlClient(handler)
+    adapter = TencentAdapter(client, stream_timeout=1.0)  # type: ignore[arg-type]
+    stats = QuoteStreamStats()
+    use_case = _collector(
+        adapter,  # type: ignore[arg-type]
+        scope=FakeScope(codes),
+        max_symbols=60,
+        timeout_seconds=0.05,
+        stats=stats,
+    )
+
+    import time
+
+    started = time.monotonic()
+    result = asyncio.run(use_case.execute(now=NOW))
+    assert time.monotonic() - started < 0.5
+    assert result.ran is True and result.frame is not None
+    assert {t.code for t in result.frame.ticks} == set(codes[:50])
+    assert {b.code for b in result.frame.books} == set(codes[:50])
+    assert len(client.calls) == 2
+    timeout_gaps = [
+        g for g in result.frame.gaps if g.reason == GAP_UPSTREAM_FAILED and "timeout" in (g.detail or "")
+    ]
+    assert [g.detail for g in timeout_gaps] == ["timeout:chunk:10"]
+    assert stats.upstream_failures == 1
+
+
+def test_collector_first_chunk_timeout_keeps_second_chunk_through_real_adapter():
+    codes = _codes(60)
+
+    async def handler(url: str):
+        chunk = _url_codes(url)
+        if chunk and chunk[0] == "600001":
+            await asyncio.sleep(1.0)  # 第一块超时
+        return _Resp("".join(_line(code, ts="20261224100000") for code in chunk))
+
+    client = _AsyncUrlClient(handler)
+    adapter = TencentAdapter(client, stream_timeout=1.0)  # type: ignore[arg-type]
+    stats = QuoteStreamStats()
+    use_case = _collector(
+        adapter,  # type: ignore[arg-type]
+        scope=FakeScope(codes),
+        max_symbols=60,
+        timeout_seconds=0.05,
+        stats=stats,
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.frame is not None
+    assert {t.code for t in result.frame.ticks} == set(codes[50:])
+    assert {b.code for b in result.frame.books} == set(codes[50:])
+    timeout_gaps = [
+        g for g in result.frame.gaps if g.reason == GAP_UPSTREAM_FAILED and "timeout" in (g.detail or "")
+    ]
+    assert [g.detail for g in timeout_gaps] == ["timeout:chunk:50"]
+    assert stats.upstream_failures == 1
+
+
+def test_slow_scope_times_out_within_budget_and_records_gap():
+    import time
+
+    source = FakeSource()
+    scope = FakeScope(["600000"], delay=1.0)
+    use_case = _collector(
+        source, scope=scope, scope_timeout_seconds=0.03, timeout_seconds=0.03
+    )
+    started = time.monotonic()
+    result = asyncio.run(use_case.execute(now=NOW))
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.5
+    assert result.ran is False
+    assert result.skipped == "scope_unavailable"
+    assert any(
+        g.reason == "target_failed" and g.detail == "timeout" for g in result.gaps
+    )
+    assert source.calls == []
+
+
+def test_slow_db_write_times_out_without_blocking_beat_or_other_table():
+    import time
+
+    ts = NOW - timedelta(seconds=2)
+    batch = QuoteStreamBatch(
+        quotes={"600000": _quote("600000", as_of=ts)},
+        depths={"600000": _depth("600000", ts=ts)},
+    )
+    source = FakeSource(batch)
+    repo = FakeRepo(delay_ticks=1.0)
+    stats = QuoteStreamStats()
+    ring = QuoteStreamRing()
+    use_case = _collector(
+        source,
+        repo,
+        scope=FakeScope(["600000"]),
+        ring=ring,
+        stats=stats,
+        db_timeout_seconds=0.03,
+    )
+    started = time.monotonic()
+    result = asyncio.run(use_case.execute(now=NOW))
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.5
+    assert result.ran is True and result.frame is not None
+    assert result.ticks == 0 and result.books == 1
+    assert stats.ticks_written == 0 and stats.books_written == 1
+    assert stats.db_failures == 1
+    assert [g.detail for g in result.frame.gaps if g.reason == GAP_DB_WRITE_FAILED] == [
+        "ticks:TimeoutError"
+    ]
+    assert len(ring.series("600000")) == 1  # ring 仍保留观测
+
+    # 下一拍写入恢复正常，慢库不拖垮后续拍
+    repo.delay_ticks = 0.0
+    later = NOW + timedelta(seconds=3)
+    source.batch = QuoteStreamBatch(
+        quotes={"600000": _quote("600000", as_of=ts + timedelta(seconds=3))},
+        depths={"600000": _depth("600000", ts=ts + timedelta(seconds=3))},
+    )
+    second = asyncio.run(use_case.execute(now=later))
+    assert second.ticks == 1 and second.books == 1
+
+
+def test_slow_calendar_degrades_with_gap_and_does_not_block():
+    import time
+
+    class _SlowCalendar:
+        async def get_calendar(self):
+            await asyncio.sleep(1.0)
+            raise AssertionError("unreachable")
+
+    ts = NOW - timedelta(seconds=2)
+    source = FakeSource(
+        QuoteStreamBatch(
+            quotes={"600000": _quote("600000", as_of=ts)},
+            depths={"600000": _depth("600000", ts=ts)},
+        )
+    )
+    use_case = _collector(
+        source,
+        scope=FakeScope(["600000"]),
+        calendar=_SlowCalendar(),
+        scope_timeout_seconds=0.03,
+    )
+    started = time.monotonic()
+    result = asyncio.run(use_case.execute(now=NOW))
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.5
+    assert result.ran is True and result.frame is not None
+    assert any(
+        g.reason == "calendar_unavailable" and g.detail == "TimeoutError"
+        for g in result.frame.gaps
+    )
+    assert result.ticks == 1
+
+
+def test_ring_roundtrips_all_stream_fields_and_compact_payload_size():
+    as_of_tick = NOW - timedelta(seconds=2)
+    as_of_book = NOW - timedelta(seconds=5)
+    tick = StreamTick(
+        code="688002",
+        price=Decimal("113.50"),
+        change_pct=None,
+        volume=30630174,
+        amount=Decimal("3432123456.78"),
+        open=None,
+        high=Decimal("114.00"),
+        low=Decimal("111.00"),
+        prev_close=Decimal("111.60"),
+        limit_up=Decimal("133.92"),
+        limit_down=Decimal("89.28"),
+        as_of=as_of_tick,
+        source="tencent",
+    )
+    book = StreamBook(
+        code="688002",
+        bids=(DepthLevel(price=Decimal("113.49"), qty=2900),),
+        asks=(DepthLevel(price=Decimal("113.51"), qty=3100),),
+        as_of=as_of_book,
+        source="tencent-alt",
+    )
+    frame = QuoteStreamFrame(
+        seq=1,
+        trade_date=DAY,
+        ts=NOW,
+        as_of=as_of_tick,
+        source="tencent",
+        ticks=(tick,),
+        books=(book,),
+    )
+    ring = QuoteStreamRing(capacity=600)
+    appended = ring.append_frame(frame)
+    assert appended.appended == 1 and appended.duplicates == 0
+
+    [entry] = ring.series("688002")
+    assert entry.seq == 1 and entry.trade_date == DAY and entry.ts == NOW
+    assert entry.as_of == as_of_tick
+    assert entry.tick == tick
+    assert entry.book == book
+    assert ring.payload_bytes() == domain_module._ENTRY_HEADER.size + (
+        domain_module._TICK_BODY.size
+        + domain_module._BOOK_HEADER.size
+        + 2 * domain_module._LEVEL.size
+    )
+
+    # 容量可配且受上限约束
+    meta = Settings.model_fields["quote_stream_ring_capacity"].metadata
+    assert any(getattr(item, "le", None) == 600 for item in meta)
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, quote_stream_ring_capacity=601)
+
+
+def test_ring_memory_600_beats_x_50_symbols_within_12_mib_budget():
+    codes = _codes(50)
+    ring = QuoteStreamRing(capacity=600)
+    bids = tuple(
+        DepthLevel(price=Decimal("10.49") - Decimal(i) / 100, qty=10000 + i)
+        for i in range(5)
+    )
+    asks = tuple(
+        DepthLevel(price=Decimal("10.50") + Decimal(i) / 100, qty=20000 + i)
+        for i in range(5)
+    )
+    tracemalloc.start()
+    try:
+        for seq in range(1, 601):
+            as_of = NOW + timedelta(seconds=seq)
+            ticks = tuple(
+                StreamTick(
+                    code=code,
+                    price=Decimal("10.50"),
+                    change_pct=Decimal("0.0096"),
+                    volume=10000,
+                    amount=Decimal("105000.00"),
+                    open=Decimal("10.45"),
+                    high=Decimal("10.60"),
+                    low=Decimal("10.30"),
+                    prev_close=Decimal("10.40"),
+                    limit_up=Decimal("11.44"),
+                    limit_down=Decimal("9.36"),
+                    as_of=as_of,
+                )
+                for code in codes
+            )
+            books = tuple(
+                StreamBook(code=code, bids=bids, asks=asks, as_of=as_of)
+                for code in codes
+            )
+            ring.append_frame(
+                QuoteStreamFrame(
+                    seq=seq,
+                    trade_date=DAY,
+                    ts=NOW,
+                    as_of=as_of,
+                    source="tencent",
+                    ticks=ticks,
+                    books=books,
+                )
+            )
+        current, _peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert sum(ring.size(code) for code in codes) == 50 * 600
+    assert ring.payload_bytes() == 50 * 600 * 286
+    assert current < 12 * 1024 * 1024

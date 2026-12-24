@@ -95,6 +95,7 @@ class TencentAdapter:
         cache: TTLCache | None = None,
         timeout: float = 6.0,
         stream_timeout: float = STREAM_DEFAULT_TIMEOUT_SECONDS,
+        stream_raw_enabled: bool = False,
         clock: Callable[[], float] = _time.monotonic,
     ) -> None:
         self._client = client
@@ -102,6 +103,7 @@ class TencentAdapter:
         self._cache = cache if cache is not None else TTLCache()
         self._timeout = timeout
         self._stream_timeout = stream_timeout
+        self._stream_raw_enabled = stream_raw_enabled
         self._clock = clock
         # 日线主备 host 的粘滞状态（0 = 主）
         self._kline_host = 0
@@ -158,7 +160,9 @@ class TencentAdapter:
         - 单请求最多 50 只，超出自动分块；同一响应只解析一次，tick/五档口径不分叉；
         - 单块超时/限流/熔断/非 200/断连作为 `upstream_failed` gap 记下并继续其他块，
           不抛给调用方（整批失败时返回空 batch + gaps，由用例层落进帧）；
-        - 个股畸形行记 gap 跳过，不影响同批其他代码；缺字段不补 0。
+        - 个股畸形行记 gap 跳过，不影响同批其他代码；缺字段不补 0；
+        - 默认不把每拍完整响应当 raw 追加落盘（3s 拍 × 每日约 4700 拍 ≈ 70–180MB/日），
+          仅当显式 `stream_raw_enabled=true` 时才写 `raw_store`，不影响快照的 raw 行为。
         """
         normalized: list[str] = []
         seen: set[str] = set()
@@ -194,7 +198,8 @@ class TencentAdapter:
     async def _fetch_quote_stream_chunk(self, codes: list[str]) -> QuoteStreamBatch:
         symbols = ",".join(tencent_symbol(c) for c in codes)
         text = await self._fetch_stream_text(symbols)
-        await self._save_raw(symbols, text)
+        if self._stream_raw_enabled:
+            await self._save_raw(symbols, text)
         return self._parse_stream_text(text)
 
     async def _fetch_stream_text(self, symbols: str) -> str:

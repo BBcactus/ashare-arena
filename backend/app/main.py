@@ -1105,7 +1105,7 @@ async def lifespan(app: FastAPI):
     if settings.quote_stream_enabled:
         if marketdata.quote_stream_source is None:
             raise RuntimeError("quote_stream_enabled=true 但腾讯行情流适配器未装配")
-        ring = QuoteStreamRing()
+        ring = QuoteStreamRing(capacity=settings.quote_stream_ring_capacity)
         stream_stats = QuoteStreamStats()
         sequencer = QuoteStreamSequencer(
             FileQuoteStreamSeqStore(settings.quote_stream_seq_file)
@@ -1132,6 +1132,8 @@ async def lifespan(app: FastAPI):
                     max_symbols=settings.quote_stream_max_symbols,
                     max_age_seconds=settings.quote_stream_max_age_seconds,
                     timeout_seconds=settings.quote_stream_timeout_seconds,
+                    scope_timeout_seconds=settings.quote_stream_scope_timeout_seconds,
+                    db_timeout_seconds=settings.quote_stream_db_timeout_seconds,
                     stats=stream_stats,
                 )
                 return await collector.execute(dropped_beats=dropped_beats)
@@ -1141,9 +1143,12 @@ async def lifespan(app: FastAPI):
         app.state.quote_stream_ring = ring
         app.state.quote_stream_stats = stream_stats
         logger.info(
-            "quote_stream.enabled interval=3.0 max_symbols=%d timeout=%.1f",
+            "quote_stream.enabled interval=3.0 max_symbols=%d timeout=%.1f "
+            "ring_capacity=%d raw=%s",
             settings.quote_stream_max_symbols,
             settings.quote_stream_timeout_seconds,
+            settings.quote_stream_ring_capacity,
+            settings.quote_stream_raw_enabled,
         )
 
     # 资讯周期采集：三源并发拉最新一页，按 news 主键去重，新增事件进入各订阅者的汇总窗口。
