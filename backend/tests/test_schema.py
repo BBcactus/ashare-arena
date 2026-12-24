@@ -391,3 +391,10 @@ def test_fact_indicator_daily_parent_registered() -> None:
     # 列由注册表生成，注册一个指标不迁移就会在这里/ alembic check 里暴露。
     assert "ma5" in table.c and "box_days_60" in table.c
 
+
+def test_quote_detail_tables_are_range_partitioned_on_ts():
+    from app.marketdata.infrastructure.models import QuoteBook, QuoteTick
+
+    for model in (QuoteTick, QuoteBook):
+        assert dict(model.__table__.kwargs).get("postgresql_partition_by") == "RANGE (ts)"
+

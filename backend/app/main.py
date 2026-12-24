@@ -144,6 +144,7 @@ from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.application.purge_auction_frames import PurgeAuctionFrames
 from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
+from app.marketdata.application.purge_quote_details import PurgeQuoteDetails
 from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTicks
 from app.marketdata.application.purge_sector_member_snapshots import (
     PurgeSectorMemberSnapshots,
@@ -857,6 +858,24 @@ async def lifespan(app: FastAPI):
         time(4, 16),
         _purge_sector_member_snapshots,
         trading_day_only=False,
+    )
+
+    # 行情明细分区保留期（M1a）：quote_tick / quote_book 按交易日保留 5 日，到期
+    # DROP 分区。默认关闭且默认 dry-run（未同时打开 enabled + 关闭 dry_run 不删任何
+    # 分区）；只在交易日跑，用例内按交易日历回数 cutoff 并跳过非交易日分区。
+    async def _purge_quote_details() -> dict:
+        async with session_scope() as session:
+            return (
+                await PurgeQuoteDetails(
+                    SqlSyncRepository(session),
+                    retention_days=settings.quote_detail_retention_days,
+                    enabled=settings.quote_detail_retention_enabled,
+                    dry_run=settings.quote_detail_retention_dry_run,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job(
+        "quote-detail-retention", time(4, 18), _purge_quote_details
     )
 
     async def _purge_market_gaps() -> dict:

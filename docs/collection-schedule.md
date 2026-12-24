@@ -26,6 +26,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 04:12 | `auction-frame-purge` 删竞价过程帧旧行（保留期 `AUCTION_FRAME_RETENTION_DAYS`，默认 30 **自然日**；只删 `trade_date < 今天 − N 天`、边界日保留，重跑幂等） | `auction_frame` |
 | 04:14（**含非交易日**） | `event-delivery-purge` 删投递账本终态旧行（保留期 `EVENT_DELIVERY_RETENTION_DAYS`，默认 30；只删 `updated_at < now − N 天` 的 `acked` / `consumed` / `skipped` 与重试耗尽 `failed`（`next_attempt_at IS NULL`），在途与可重试行保留；`ctid` 定向批删，默认 1000 行/批、上限 10000，每批单独提交，重跑幂等） | `event_delivery` |
 | 04:16（**含非交易日**） | `sector-snapshot-purge` 删板块成分历史快照整日旧批次（保留期 `SECTOR_MEMBER_SNAPSHOT_RETENTION_DAYS`，默认 180 ≈ 26 个周更快照；只删 `snapshot_date < 今天 − N 天`，明细 + batch 元数据同事务，默认 1 个日期/批、上限 50，每批单独提交，边界日保留，重跑幂等） | `sector_member_snapshot` / `sector_member_snapshot_batch` |
+| 04:18 | `quote-detail-retention` 清理过期的 `quote_tick` / `quote_book` 日分区（按上海交易日历保留最近 `QUOTE_DETAIL_RETENTION_DAYS` 默认 5 个交易日，cutoff 当天及之后保留；早于 cutoff 的交易日分区执行 `DROP TABLE <分区>` 不做大 DELETE，早于 cutoff 的非交易日分区跳过，当前/未到期分区永不删；`QUOTE_DETAIL_RETENTION_ENABLED` 默认 false、`QUOTE_DETAIL_RETENTION_DRY_RUN` 默认 true → 默认关闭且只列候选；非交易日整天跳过；重跑幂等） | `quote_tick` / `quote_book` 分区（`quote_tick_YYYYMMDD` / `quote_book_YYYYMMDD`） |
 | 08:30 | `security-status` 盘前 ST 刷新（东财风险警示板 `fs=m:0+f:4,m:1+f:4`，约 1–2 页；命中置 `is_st=true`，完整列表才清 false；写入 ST 历史区间） | `securities` / `dim_stock_status_history` |
 | 09:05（**含非交易日**） | `contest-phase-advance` 赛期推进（competition，Orca 跟踪项 109）：全部未结算赛事（无「最新 200 场」截窗）顺向推进最多一步 `applying→running`（到 `start_date`）/ `running→settling`（过 `end_date`）；开赛复用 `TransitionContest`，每场一个 SAVEPOINT（单场失败只回滚该场并记 `skipped`），发 `contest.status_changed` 并给已报名者下发一条 `contest.announced`（dedupe 与手动开赛同一键）；空白提示词 / 整期已过 / 提前开赛的赛事跳过并记 `skipped`（原因分开写），结算仍需管理员手工触发。**首次启用的存量补齐**：第一轮会把所有「已到赛期仍未推进」的赛事一次性开赛，事件量 ≈ 待推进场数（`status_changed`）+ Σ各场报名数（`announced`，逐条进 `wake_queue` 唤醒）；上线前先 `SELECT count(*) FROM contest WHERE status = 'applying' AND settled_at IS NULL AND start_date <= CURRENT_DATE` 估算，量级大时先手工处置/错峰，避免唤醒风暴 | `contest` / `event` / `wake_policy` |
 | 09:15 | `contest-session-open` 盘前赛事事件源：昨日名次/收益 + 今日日程，覆盖全部未结算赛事（无 200 场截窗），回执带 `running_total` / `unsettled_total` 对账 | `event` / `wake_queue` / `leaderboard_snapshot`（读） |
@@ -233,7 +234,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 - 旧链路（`v2/collector.py`）的 3 秒全量采集与 `collector_lease` 单实例锁**没有**迁移过来：当前是单进程 `DataScheduler`，无多实例竞争；若将来多实例部署，需补 `pg_try_advisory_lock('quote-snapshot')`。
 - 旧约定「09:25–09:31:30 竞价静默让位」在本项目由竞价采集任务（见下节）承接：snapshot 从 09:30 连续竞价起采，竞价任务只在 09:25–09:31 的 5 分钟窗口内跑一次，两者不抢同一份上游（snapshot 走腾讯五档 + 东财快照，竞价走东财全市场 clist）。
-- 落库目前无保留期清理：`quote_tick` 按 200 只/30s 估算约 3500 万行/年，后续需要按日分区或定期删除（记 `roadmap.md` §三 #2 剩余项）。
+- **分区与保留期（M1a，2026-12-24）**：两表已改为 PostgreSQL RANGE 分区表，分区键 `ts`、按上海自然日切（子分区 `quote_tick_YYYYMMDD` / `quote_book_YYYYMMDD`，无 DEFAULT 分区）。`SqlQuoteSnapshotRepository` 插入前按本批 `ts` 调 `ensure_quote_partitions` 幂等建缺失分区（`pg_advisory_xact_lock` 串行化，并发安全）；现有主键 `(code, ts)`、`ON CONFLICT (code, ts) DO NOTHING` 与 `ts` 范围查询不变且可裁剪单日分区。每日 04:18 `quote-detail-retention` 到期 `DROP TABLE` 过期分区（保留最近 5 个交易日）；**默认关闭且默认 dry-run**（`QUOTE_DETAIL_RETENTION_ENABLED=false`、`QUOTE_DETAIL_RETENTION_DRY_RUN=true`），未显式开启不删任何数据，迁移本身不删旧数据，详见 `docs/data-model.md` §quote_tick 与 `docs/deployment.md` §6。
 
 ## 资讯周期采集（interval · news）
 

@@ -183,7 +183,11 @@ class QuoteTick(Base):
 
     __tablename__ = "quote_tick"
     source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
-    __table_args__ = (Index("ix_quote_tick_ts", "ts"),)
+    __table_args__ = (
+        Index("ix_quote_tick_ts", "ts"),
+        # 按 ts（Asia/Shanghai 自然日）声明式分区：主键已含 ts，唯一语义不变。
+        {"postgresql_partition_by": "RANGE (ts)"},
+    )
 
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     ts: Mapped[datetime] = mapped_column(TZ, primary_key=True)
@@ -200,7 +204,10 @@ class QuoteBook(Base):
 
     __tablename__ = "quote_book"
     source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
-    __table_args__ = (Index("ix_quote_book_ts", "ts"),)
+    __table_args__ = (
+        Index("ix_quote_book_ts", "ts"),
+        {"postgresql_partition_by": "RANGE (ts)"},
+    )
 
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     ts: Mapped[datetime] = mapped_column(TZ, primary_key=True)
