@@ -1,0 +1,870 @@
+"""影子观察 runner（item 640 S2）——fake ring / fake repo / 不调 place_order。
+
+覆盖：覆盖秒、评估数、达标/不达标 qualified_at、每日 2000 上限、skip 聚合、
+feature_unknown、多实例 advisory lock、幂等，及「源码不含任何下单/冻结/撤单调用」。
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from app.core.config import Settings
+from app.strategy.application.rule_runner import (
+    ADVISORY_LOCK_SQL,
+    StrategyRuleRunner,
+)
+from app.strategy.domain.rule import StrategyRule, StrategyRuleVersion
+from app.strategy.domain.rule_gate import (
+    StrategyCodeState,
+    StrategyDailyState,
+    StrategyReplayGate,
+    StrategyShadowObservation,
+)
+from app.strategy.domain.rule_spec import DSL_VERSION
+
+NOW = datetime(2026, 11, 20, 2, 0, tzinfo=UTC)  # 10:00 北京时间
+ACCOUNT_ID = uuid4()
+USER_ID = uuid4()
+
+
+def _spec(
+    *,
+    codes: list[str] | None = None,
+    when: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "dsl_version": DSL_VERSION,
+        "feature_catalog_version": "strategy-features.v1",
+        "universe": {"codes": codes or ["600000"]},
+        "entry": {
+            "window": {"start": "09:35", "end": "14:55"},
+            "when": when or {"feature": "ret_30s", "op": "gt", "value": 0.5},
+            "sizing_pct": 20,
+            "price_offset_bps": 0,
+            "cooldown_seconds": 300,
+        },
+        "exit": {"price_offset_bps": 0, "cooldown_seconds": 60, "time": "14:50"},
+        "limits": {
+            "max_entries_per_day": 3,
+            "max_entries_per_code_per_day": 1,
+            "max_orders_per_day": 6,
+            "max_rejects_per_day": 5,
+        },
+        "binding": {"budget_id": 1, "playbook_key": "daban", "playbook_version": 1},
+    }
+
+
+def _rule(rule_id: int = 11) -> StrategyRule:
+    return StrategyRule(
+        id=rule_id,
+        rule_key=f"rule_{rule_id:08d}",
+        name="影子规则",
+        account_id=ACCOUNT_ID,
+        agent_id=None,
+        user_id=USER_ID,
+        created_by_type="owner",
+        created_by_actor_id=f"user:{USER_ID}",
+        current_version=1,
+        status="shadow",
+        retired_at=None,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+def _version(version_id: int = 21, *, spec: dict[str, Any] | None = None) -> StrategyRuleVersion:
+    return StrategyRuleVersion(
+        id=version_id,
+        rule_id=11,
+        version=1,
+        status="shadow",
+        spec=spec or _spec(),
+        spec_hash="b" * 64,
+        validate_report=None,
+        replay_gate_id=1,
+        trial_budget_id=1,
+        playbook_key="daban",
+        playbook_version=1,
+        auto_stop_reason=None,
+        auto_stop_detail=None,
+        validated_at=NOW,
+        activated_at=None,
+        paused_at=None,
+        auto_stopped_at=None,
+        retired_at=None,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+def _gate(*, created_at: datetime | None = None, allowed: bool = True) -> StrategyReplayGate:
+    return StrategyReplayGate(
+        id=1,
+        rule_id=11,
+        version_id=21,
+        account_id=ACCOUNT_ID,
+        spec_hash="b" * 64,
+        engine_version="intraday-replay/1",
+        conclusion_allowed=allowed,
+        exit_count=40,
+        trading_days=20,
+        missing_data_ratio=Decimal("0.01"),
+        reason_code=None if allowed else "gate.not_allowed",
+        data_fingerprint="deadbeef",
+        request={},
+        summary={},
+        warnings=[],
+        as_of=NOW,
+        created_by_actor="user:x",
+        created_at=created_at or NOW,
+    )
+
+
+def _entry(
+    ts: datetime,
+    *,
+    price: str = "10.00",
+    prev_price: str | None = None,
+    volume: int = 10000,
+    seq: int = 1,
+) -> SimpleNamespace:
+    tick = SimpleNamespace(
+        code="600000",
+        price=Decimal(price),
+        change_pct=Decimal("1.0"),
+        volume=volume,
+        high=Decimal("10.50"),
+        low=Decimal("9.60"),
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+        source="test",
+        as_of=ts,
+    )
+    if prev_price is None:
+        return SimpleNamespace(
+            seq=seq,
+            trade_date=ts.date(),
+            ts=ts,
+            as_of=ts,
+            tick=tick,
+            book=None,
+        )
+    prev_ts = ts - timedelta(seconds=30)
+    prev_tick = SimpleNamespace(
+        code="600000",
+        price=Decimal(prev_price),
+        change_pct=Decimal(0),
+        volume=volume,
+        high=Decimal("10.50"),
+        low=Decimal("9.60"),
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+        source="test",
+        as_of=prev_ts,
+    )
+    return SimpleNamespace(
+        seq=seq,
+        trade_date=ts.date(),
+        ts=ts,
+        as_of=ts,
+        tick=tick,
+        book=None,
+    ), SimpleNamespace(
+        seq=seq - 1,
+        trade_date=prev_ts.date(),
+        ts=prev_ts,
+        as_of=prev_ts,
+        tick=prev_tick,
+        book=None,
+    )
+
+
+class FakeRing:
+    """ring 替身：latest → 最后一帧；series → 全部帧尾部 limit；last_frame → 非 None。"""
+
+    def __init__(self, series_by_code: dict[str, list[SimpleNamespace]]):
+        self._series = {code: list(items) for code, items in series_by_code.items()}
+        self.last_frame: Any = SimpleNamespace(seq=1) if self._series else None
+
+    def latest(self, code: str) -> Any | None:
+        items = self._series.get(code) or []
+        return items[-1] if items else None
+
+    def series(self, code: str, limit: int | None = None) -> tuple[Any, ...]:
+        items = self._series.get(code) or []
+        return tuple(items[-limit:] if limit else items)
+
+
+class SharedLock:
+    """进程级 advisory lock 状态（同一 PG 上多实例共享）。"""
+
+    def __init__(self) -> None:
+        self.held = False
+
+
+class FakeSession:
+    def __init__(self, locked: bool = True, lock_state: SharedLock | None = None):
+        self.lock_available = locked
+        self.lock_state = lock_state
+        self.executed: list[str] = []
+        self.commits = 0
+        self.lock_held = False
+
+    async def execute(self, statement: Any) -> Any:
+        sql = str(statement)
+        self.executed.append(sql)
+        if "pg_try_advisory_lock" in sql:
+            if self.lock_state is not None:
+                ok = not self.lock_state.held
+                if ok:
+                    self.lock_state.held = True
+            else:
+                ok = self.lock_available
+                self.lock_available = False
+            self.lock_held = ok
+            return SimpleNamespace(scalar=lambda: ok)
+        if "pg_advisory_unlock" in sql:
+            self.lock_held = False
+            if self.lock_state is not None:
+                self.lock_state.held = False
+            else:
+                self.lock_available = True
+            return SimpleNamespace(scalar=lambda: True)
+        return SimpleNamespace(scalar=lambda: None)
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+class FakeRepo:
+    def __init__(self, *, rule: StrategyRule | None = None, version: StrategyRuleVersion | None = None):
+        self.rule = rule or _rule()
+        self.version = version or _version()
+        self.gate: StrategyReplayGate | None = _gate()
+        self.observation: StrategyShadowObservation | None = None
+        self.daily: dict[date, StrategyDailyState] = {}
+        self.code_states: dict[str, StrategyCodeState] = {}
+        self.signals: dict[str, dict[str, Any]] = {}
+        self.skips: dict[tuple[int, date, str], dict[str, Any]] = {}
+        self.kill_switch = False
+        self.account_switch: Any = None
+        self.trigger_calls = 0
+        self.next_signal_id = 1
+
+    # ---- versions / gate ----
+    async def list_shadow_versions(self):
+        return [(self.rule, self.version)]
+
+    async def fetch_latest_replay_gate(self, version_id: int):
+        return self.gate
+
+    async def get_account_switch(self, account_id: Any):
+        return self.account_switch
+
+    # ---- observation ----
+    async def fetch_shadow_observation(self, version_id: int):
+        return self.observation
+
+    async def start_shadow_observation(self, *, rule_id: int, version_id: int, now: datetime):
+        self.observation = StrategyShadowObservation(
+            version_id=version_id,
+            rule_id=rule_id,
+            started_at=now,
+            last_eval_at=None,
+            last_code_tick_at=None,
+            covered_seconds=0,
+            evaluations=0,
+            triggers=0,
+            triggers_today=0,
+            trade_date=None,
+            gaps_count=0,
+            invariant_errors=0,
+            qualified_at=None,
+            updated_at=now,
+        )
+        return self.observation
+
+    async def update_shadow_observation(self, **kwargs: Any):
+        assert self.observation is not None
+        kwargs.pop("now", None)
+        self.observation = replace(self.observation, **kwargs)
+        return self.observation
+
+    # ---- daily ----
+    async def fetch_daily_state(self, version_id: int, trade_date: date):
+        return self.daily.get(trade_date)
+
+    async def upsert_daily_state(self, **kwargs: Any):
+        now = kwargs.pop("now")
+        kwargs["updated_at"] = now
+        self.daily[kwargs["trade_date"]] = StrategyDailyState(**kwargs)
+        return self.daily[kwargs["trade_date"]]
+
+    # ---- code state ----
+    async def list_code_states(self, version_id: int):
+        return dict(self.code_states)
+
+    async def fetch_code_state(self, version_id: int, code: str):
+        return self.code_states.get(code)
+
+    async def record_shadow_trigger(
+        self, *, version_id: int, code: str, trade_date: date, now: datetime
+    ) -> int:
+        self.trigger_calls += 1
+        state = self.code_states.get(code)
+        fire_seq = (state.fire_seq if state is not None else 0) + 1
+        self.code_states[code] = StrategyCodeState(
+            version_id=version_id,
+            code=code,
+            trade_date=trade_date,
+            fire_seq=fire_seq,
+            entries_today=state.entries_today if state else 0,
+            last_entry_at=state.last_entry_at if state else None,
+            last_exit_at=state.last_exit_at if state else None,
+            last_shadow_at=now,
+            updated_at=now,
+        )
+        return fire_seq
+
+    async def count_signals_for_day(self, *, version_id: int, trade_date: date, mode: str):
+        return sum(
+            1
+            for s in self.signals.values()
+            if s["version_id"] == version_id and s["trade_date"] == trade_date and s["mode"] == mode
+        )
+
+    async def insert_shadow_signal(self, **kwargs: Any):
+        key = kwargs["idempotency_key"]
+        if key in self.signals:
+            return None
+        row = {
+            "order_id": None,
+            "intent_price": None,
+            "intent_qty": None,
+            "sizing_pct": None,
+            **kwargs,
+            "id": self.next_signal_id,
+            "mode": "shadow",
+            "status": "shadow",
+        }
+        self.next_signal_id += 1
+        self.signals[key] = row
+        return row
+
+    # ---- skip stats ----
+    async def add_skip_stat(self, **kwargs: Any):
+        key = (kwargs["version_id"], kwargs["trade_date"], kwargs["reason"])
+        existing = self.skips.get(key)
+        if existing is None:
+            self.skips[key] = {
+                "count": kwargs["count"],
+                "first_at": kwargs["first_at"],
+                "last_at": kwargs["last_at"],
+                "sample": kwargs.get("sample"),
+            }
+        else:
+            existing["count"] += kwargs["count"]
+            existing["last_at"] = kwargs["last_at"]
+            if existing["sample"] is None:
+                existing["sample"] = kwargs.get("sample")
+        return self.skips[key]
+
+
+class FakeFacts:
+    def __init__(self, repo: FakeRepo):
+        self._repo = repo
+
+    async def kill_switch_enabled(self) -> bool:
+        return self._repo.kill_switch
+
+
+class FakeScope:
+    def __init__(self, session: FakeSession):
+        self._session = session
+
+    async def __aenter__(self) -> FakeSession:
+        return self._session
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+def _settings(**overrides: Any) -> Settings:
+    base: dict[str, Any] = {
+        "strategy_rules_enabled": True,
+        "quote_stream_enabled": True,
+        "strategy_rule_runner_interval_seconds": 3.0,
+        "strategy_quote_max_age_seconds": 15.0,
+        "strategy_shadow_min_seconds": 1800,
+        "strategy_shadow_min_evals": 20,
+        "strategy_shadow_max_signals_per_day": 2000,
+        "strategy_gate_valid_days": 30,
+    }
+    base.update(overrides)
+    return Settings(**base)
+
+
+def _runner(
+    repo: FakeRepo,
+    session: FakeSession,
+    ring: FakeRing | None,
+    *,
+    now: datetime = NOW,
+    settings: Settings | None = None,
+    monotonic: Any = None,
+) -> StrategyRuleRunner:
+    return StrategyRuleRunner(
+        lambda: FakeScope(session),
+        ring_provider=lambda: ring,
+        settings=settings or _settings(),
+        clock=lambda: now,
+        repo_factory=lambda _session: repo,
+        facts_factory=lambda _session: FakeFacts(repo),
+        monotonic=monotonic or (lambda: 0.0),
+    )
+
+
+def _triggering_ring(code: str = "600000", *, now: datetime = NOW, price: str = "10.20") -> FakeRing:
+    """30 秒前 10.00 → 现在 10.20（ret_30s=+2% > 0.5%）。"""
+    prev_ts = now - timedelta(seconds=30)
+    prev = SimpleNamespace(
+        seq=1,
+        trade_date=prev_ts.date(),
+        ts=prev_ts,
+        as_of=prev_ts,
+        tick=SimpleNamespace(
+            code=code,
+            price=Decimal("10.00"),
+            volume=10000,
+            change_pct=Decimal(0),
+            high=Decimal("10.50"),
+            low=Decimal("9.60"),
+            limit_up=Decimal("11.00"),
+            limit_down=Decimal("9.00"),
+            source="test",
+            as_of=prev_ts,
+        ),
+        book=None,
+    )
+    cur = SimpleNamespace(
+        seq=2,
+        trade_date=now.date(),
+        ts=now,
+        as_of=now,
+        tick=SimpleNamespace(
+            code=code,
+            price=Decimal(price),
+            volume=12000,
+            change_pct=Decimal("2.0"),
+            high=Decimal("10.50"),
+            low=Decimal("9.60"),
+            limit_up=Decimal("11.00"),
+            limit_down=Decimal("9.00"),
+            source="test",
+            as_of=now,
+        ),
+        book=None,
+    )
+    return FakeRing({code: [prev, cur]})
+
+
+# ---------------------------------------------------------------------------
+# 开关与 ring 可用性
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_feature_disabled_skips_everything():
+    repo, session = FakeRepo(), FakeSession()
+    runner = _runner(repo, session, _triggering_ring(), settings=_settings(strategy_rules_enabled=False))
+    assert await runner.run_tick() == {"status": "feature_disabled"}
+    assert session.executed == []
+
+
+@pytest.mark.asyncio
+async def test_quote_stream_disabled_only_reports_gap_no_eval():
+    repo, session = FakeRepo(), FakeSession()
+    runner = _runner(
+        repo, session, _triggering_ring(), settings=_settings(quote_stream_enabled=False)
+    )
+    assert await runner.run_tick() == {"status": "quote_stream_disabled"}
+    assert repo.observation is None
+    assert repo.signals == {}
+
+
+@pytest.mark.asyncio
+async def test_ring_unavailable_when_none_or_empty():
+    repo, session = FakeRepo(), FakeSession()
+    assert await _runner(repo, session, None).run_tick() == {"status": "ring_unavailable"}
+    assert await _runner(repo, session, FakeRing({})).run_tick() == {"status": "ring_unavailable"}
+    assert session.executed == []
+
+
+# ---------------------------------------------------------------------------
+# advisory lock（多实例单飞）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_advisory_lock_skips_when_held_by_other_instance():
+    repo, session = FakeRepo(), FakeSession(locked=False)
+    runner = _runner(repo, session, _triggering_ring())
+    assert await runner.run_tick() == {"status": "advisory_skipped"}
+    assert any(ADVISORY_LOCK_SQL in sql for sql in session.executed)
+    assert repo.observation is None
+    # 另一实例同拍拿锁成功并正常评估
+    session2 = FakeSession(locked=True)
+    result = await _runner(repo, session2, _triggering_ring()).run_tick()
+    assert result["status"] == "ok"
+    assert session2.lock_held is False  # finally 已释放
+
+
+@pytest.mark.asyncio
+async def test_two_runners_share_lock_single_flight():
+    repo = FakeRepo()
+    lock_state = SharedLock()
+    a = _runner(repo, FakeSession(lock_state=lock_state), _triggering_ring())
+    b = _runner(repo, FakeSession(lock_state=lock_state), _triggering_ring())
+    first = await a.run_tick()
+    assert first["status"] == "ok"
+    assert lock_state.held is False  # 拍末 finally 释放
+
+    # 模拟另一实例正在评估：锁被占用时本实例跳过（单飞）
+    lock_state.held = True
+    blocked = await b.run_tick()
+    assert blocked["status"] == "advisory_skipped"
+    assert repo.trigger_calls == 1
+    lock_state.held = False
+
+    # 冷却过后第二拍写第二条信号，idempotency_key 不同（fire_seq 递增）
+    later = NOW + timedelta(seconds=301)
+    b2 = _runner(repo, FakeSession(lock_state=lock_state), _triggering_ring(now=later), now=later)
+    second = await b2.run_tick()
+    assert second["status"] == "ok"
+    assert repo.trigger_calls == 2
+    assert len(repo.signals) == 2
+    keys = sorted(repo.signals)
+    assert keys[0] != keys[1]
+    assert keys[0].endswith(":1:b") and keys[1].endswith(":2:b")
+
+
+# ---------------------------------------------------------------------------
+# 评估数 / 覆盖秒 / 触发写影子信号
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_single_tick_counts_evals_coverage_and_writes_shadow_signal():
+    repo, session = FakeRepo(), FakeSession()
+    runner = _runner(repo, session, _triggering_ring())
+    result = await runner.run_tick()
+
+    assert result["status"] == "ok"
+    assert result["versions"] == 1
+    assert result["evaluations"] == 1
+    assert result["triggers"] == 1
+    assert result["signals_written"] == 1
+    assert session.commits == 1
+
+    obs = repo.observation
+    assert obs is not None
+    assert obs.evaluations == 1
+    assert obs.covered_seconds == 3  # 1 个有效代码 × 3s
+    assert obs.triggers == 1
+    assert obs.triggers_today == 1
+    assert obs.qualified_at is None
+    assert obs.invariant_errors == 0
+
+    daily = repo.daily[NOW.date()]
+    assert daily.evaluations == 1
+    assert daily.evaluated_codes == 1
+    assert daily.shadow_evals == 1
+    assert daily.shadow_triggers == 1
+    assert daily.entries == 0 and daily.orders == 0  # 影子不记账
+
+    (signal,) = repo.signals.values()
+    assert signal["mode"] == "shadow"
+    assert signal["status"] == "shadow"
+    assert signal["leg"] == "b"
+    assert signal["fire_seq"] == 1
+    assert signal["code"] == "600000"
+    assert signal["idempotency_key"] == f"srule:21:600000:{NOW.date():%Y%m%d}:1:b"
+    assert signal["intent_qty"] is None  # 影子不算手数、不下单
+    assert signal["intent_price"] is None
+    assert signal["order_id"] is None
+    assert signal["as_of"] == NOW
+    assert signal["snapshot"]["shadow_mode"] is True
+    assert signal["snapshot"]["features"]["ret_30s"] == "2.000000"
+    assert signal["snapshot"]["features"]["market_temperature_score"] is None
+    assert signal["snapshot"]["decision"]["leg"] == "b"
+    assert signal["snapshot"]["quote"]["price"] == "10.20"
+    assert repo.code_states["600000"].last_shadow_at == NOW
+
+
+@pytest.mark.asyncio
+async def test_cooldown_blocks_second_trigger_within_window():
+    repo, session = FakeRepo(), FakeSession()
+    runner = _runner(repo, session, _triggering_ring())
+    await runner.run_tick()
+    # 10 秒后再跑：冷却 300s 未过 → 只累计 skip cooldown，不再写信号
+    later = NOW + timedelta(seconds=10)
+    ring = _triggering_ring(now=later)
+    result = await _runner(repo, session, ring, now=later).run_tick()
+    assert result["signals_written"] == 0
+    assert result["triggers"] == 0
+    assert result["skipped"]["cooldown"] == 1
+    assert len(repo.signals) == 1
+    assert repo.skips[(21, later.date(), "cooldown")]["count"] == 1
+    obs = repo.observation
+    assert obs is not None
+    assert obs.evaluations == 2
+    assert obs.covered_seconds == 6
+    assert obs.triggers == 1
+
+
+@pytest.mark.asyncio
+async def test_qualified_at_set_only_when_thresholds_and_gate_valid():
+    settings = _settings(strategy_shadow_min_seconds=12, strategy_shadow_min_evals=4)
+    repo, session = FakeRepo(), FakeSession()
+    ring = FakeRing(
+        {
+            "600000": _triggering_ring("600000").series("600000"),
+            "600001": _triggering_ring("600001").series("600001"),
+        }
+    )
+    repo.version = _version(spec=_spec(codes=["600000", "600001"]))
+    runner = _runner(repo, session, ring, settings=settings)
+
+    # 第 1 拍：2 code × 3s = 6s / 2 evals — 未达标
+    r1 = await runner.run_tick()
+    assert r1["evaluations"] == 2
+    assert repo.observation is not None
+    assert repo.observation.covered_seconds == 6
+    assert repo.observation.qualified_at is None
+
+    # 第 2 拍：12s / 4 evals → 达标
+    r2 = await runner.run_tick()
+    assert r2["evaluations"] == 2
+    assert repo.observation.covered_seconds == 12
+    assert repo.observation.evaluations == 4
+    assert repo.observation.qualified_at == NOW
+
+
+@pytest.mark.asyncio
+async def test_qualified_at_not_set_when_gate_expired():
+    settings = _settings(strategy_shadow_min_seconds=3, strategy_shadow_min_evals=1)
+    repo = FakeRepo()
+    repo.gate = _gate(created_at=NOW - timedelta(days=31))  # 30 天有效期已过
+    runner = _runner(repo, FakeSession(), _triggering_ring(), settings=settings)
+    await runner.run_tick()
+    assert repo.observation is not None
+    assert repo.observation.covered_seconds >= 3
+    assert repo.observation.qualified_at is None
+
+
+@pytest.mark.asyncio
+async def test_qualified_at_not_set_when_gate_missing_or_not_allowed():
+    settings = _settings(strategy_shadow_min_seconds=3, strategy_shadow_min_evals=1)
+    for gate in (None, _gate(allowed=False)):
+        repo = FakeRepo()
+        repo.gate = gate
+        runner = _runner(repo, FakeSession(), _triggering_ring(), settings=settings)
+        await runner.run_tick()
+        assert repo.observation is not None
+        assert repo.observation.qualified_at is None
+
+
+# ---------------------------------------------------------------------------
+# 每日上限（每版本每日 2000，可配）+ skip 聚合
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_daily_signal_cap_counts_triggers_without_writing_rows():
+    settings = _settings(strategy_shadow_max_signals_per_day=1)
+    repo, session = FakeRepo(), FakeSession()
+    repo.version = _version(spec=_spec(codes=["600000", "600001"]))
+    ring = FakeRing(
+        {
+            "600000": _triggering_ring("600000").series("600000"),
+            "600001": _triggering_ring("600001").series("600001"),
+        }
+    )
+    runner = _runner(repo, session, ring, settings=settings)
+    result = await runner.run_tick()
+
+    assert result["signals_written"] == 1
+    assert result["triggers"] == 1  # 只计真正写行的触发；超额不写行
+    assert result["skipped"]["shadow_cap"] == 1
+    assert len(repo.signals) == 1
+    obs = repo.observation
+    assert obs is not None
+    assert obs.triggers == 2  # 超额也累计 triggers（设计 §5.4）
+    assert obs.triggers_today == 2
+    assert repo.skips[(21, NOW.date(), "shadow_cap")]["count"] == 1
+    assert repo.daily[NOW.date()].shadow_triggers == 2
+
+
+@pytest.mark.asyncio
+async def test_default_daily_cap_is_2000():
+    settings = _settings()
+    assert settings.strategy_shadow_max_signals_per_day == 2000
+
+
+@pytest.mark.asyncio
+async def test_no_quote_and_stale_are_aggregated_and_not_evaluated():
+    repo, session = FakeRepo(), FakeSession()
+    repo.version = _version(spec=_spec(codes=["600000", "600001"]))
+    stale_now = NOW
+    stale_entry = _triggering_ring(now=NOW - timedelta(seconds=60)).latest("600000")
+    ring = FakeRing({"600000": [stale_entry]})  # 600001 无报价
+    runner = _runner(repo, session, ring, now=stale_now)
+    result = await runner.run_tick()
+
+    assert result["evaluations"] == 0
+    assert result["triggers"] == 0
+    assert result["skipped"] == {"no_quote": 1, "quote_stale": 1}
+    assert repo.signals == {}
+    obs = repo.observation
+    assert obs is not None
+    assert obs.evaluations == 0
+    assert obs.covered_seconds == 0
+    assert obs.gaps_count == 1
+    assert obs.last_eval_at is None
+    assert repo.skips[(21, NOW.date(), "no_quote")]["count"] == 1
+    assert repo.skips[(21, NOW.date(), "quote_stale")]["count"] == 1
+    assert repo.skips[(21, NOW.date(), "quote_stale")]["sample"]["age_seconds"] == 60.0
+    assert repo.daily[NOW.date()].gap_ticks == 1
+
+
+@pytest.mark.asyncio
+async def test_feature_unknown_is_recorded_and_does_not_trigger():
+    unknown_when = {"feature": "market_temperature_score", "op": "gt", "value": 50}
+    repo, session = FakeRepo(), FakeSession()
+    repo.version = _version(spec=_spec(when=unknown_when))
+    ring = _triggering_ring()
+    runner = _runner(repo, session, ring)
+    result = await runner.run_tick()
+
+    assert result["evaluations"] == 1
+    assert result["signals_written"] == 0
+    assert result["skipped"]["feature_unknown"] == 1
+    assert repo.signals == {}
+    assert repo.skips[(21, NOW.date(), "feature_unknown")]["count"] == 1
+    assert repo.observation is not None
+    assert repo.observation.triggers == 0
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_and_account_switch_skip_whole_version():
+    repo, session = FakeRepo(), FakeSession()
+    repo.kill_switch = True
+    result = await _runner(repo, session, _triggering_ring()).run_tick()
+    assert result["evaluations"] == 0
+    assert result["skipped"]["kill_switch"] == 1
+    assert repo.skips[(21, NOW.date(), "kill_switch")]["count"] == 1
+    assert repo.observation is None
+
+    repo2 = FakeRepo()
+    repo2.account_switch = SimpleNamespace(enabled=True)
+    result2 = await _runner(repo2, FakeSession(), _triggering_ring()).run_tick()
+    assert result2["skipped"]["account_switch"] == 1
+    assert repo2.signals == {}
+
+
+@pytest.mark.asyncio
+async def test_tick_budget_defers_versions():
+    repo, session = FakeRepo(), FakeSession()
+    ticks = iter([0.0, 100.0, 100.0])
+    runner = _runner(
+        repo, session, _triggering_ring(), monotonic=lambda: next(ticks)
+    )
+    result = await runner.run_tick()
+    assert result["deferred_versions"] == 1
+    assert result["evaluations"] == 0
+
+
+@pytest.mark.asyncio
+async def test_duplicate_signal_key_marks_invariant_error():
+    class DupRepo(FakeRepo):
+        async def insert_shadow_signal(self, **kwargs: Any):
+            return None  # on conflict do nothing → 重复幂等键
+
+    repo = DupRepo()
+    result = await _runner(repo, FakeSession(), _triggering_ring()).run_tick()
+    assert result["signals_written"] == 0
+    assert result["invariant_errors"] == 1
+    assert repo.observation is not None
+    assert repo.observation.invariant_errors == 1
+    # 有 invariant_errors 时不置 qualified_at
+    assert repo.observation.qualified_at is None
+
+
+# ---------------------------------------------------------------------------
+# 源码闸：影子路径绝不调用下单 / 冻结 / 撤单（AST 扫真实调用与导入，非注释）
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_CALL_NAMES = (
+    "place_order",
+    "PlaceOrder",
+    "cancel_order",
+    "CancelOrder",
+    "freeze_cash",
+    "unfreeze",
+    "submit_order",
+    "freeze",
+)
+
+
+def _called_names(source: str) -> tuple[set[str], set[str]]:
+    import ast
+
+    tree = ast.parse(source)
+    calls: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                calls.add(func.id)
+            elif isinstance(func, ast.Attribute):
+                calls.add(func.attr)
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                modules.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules.add(node.module)
+    return calls, modules
+
+
+def test_shadow_code_never_calls_order_placement():
+    app_dir = Path(__file__).resolve().parents[1] / "app"
+    targets = [
+        app_dir / "strategy" / "application" / "rule_runner.py",
+        app_dir / "strategy" / "application" / "rule_shadow.py",
+        app_dir / "strategy" / "domain" / "rule_gate.py",
+        app_dir / "strategy" / "domain" / "rule_replay.py",
+    ]
+    for path in targets:
+        calls, _modules = _called_names(path.read_text(encoding="utf-8"))
+        forbidden = calls & set(FORBIDDEN_CALL_NAMES)
+        assert not forbidden, f"{path.name} 调用了禁用函数 {sorted(forbidden)}"
+
+
+def test_runner_imports_no_trading_execution_modules():
+    path = Path(__file__).resolve().parents[1] / "app" / "strategy" / "application" / "rule_runner.py"
+    _calls, modules = _called_names(path.read_text(encoding="utf-8"))
+    for module in modules:
+        assert not module.startswith("app.trading.application"), module
+        assert not module.startswith("app.trading.infrastructure"), module
+    assert "app.strategy.application.rule_lifecycle" not in modules

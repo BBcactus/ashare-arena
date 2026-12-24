@@ -8,6 +8,9 @@
 - `playbook`：打法账本里的模板（`playbook` 表 template JSONB 或请求内联 template），
   只解释可表达键（sizing/止损/止盈/时间窗/触发/最大持仓…），其余键显式告警。
 - `declarative`：执行参数 + `codes` 扫描池，或显式事件 `signals`（合成场景）。
+- `rule`：声明式盘中策略规则（`rule_spec` + `spec_hash`，S2）。analysis 不 import
+  `strategy` 域：策略实例由组合根注入的 `rule_strategy_factory(rule_spec, spec_hash)`
+  构造（实现 `ReplayStrategy` 协议）。
 
 只读：不写任何交易表、不触发真实下单。同步请求 + 超时上限 + 天数/标的/信号数预检；
 返回给模型的 `fact` 是压缩摘要（逐笔/逐日/拆分 + 有上限的样本），不是巨量 JSON。
@@ -17,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from bisect import bisect_left
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from typing import Any, Final, Protocol
@@ -104,10 +107,12 @@ class RunIntradayReplay:
         *,
         screen_market: Any = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        rule_strategy_factory: Callable[[Mapping[str, Any], str], Any] | None = None,
     ) -> None:
         self._market = market
         self._screen_market = screen_market
         self._timeout_seconds = float(timeout_seconds)
+        self._rule_strategy_factory = rule_strategy_factory
 
     async def execute(self, payload: Any) -> ToolResult:
         request = parse_intraday_replay_request(payload)
@@ -177,17 +182,31 @@ class RunIntradayReplay:
         universe = tuple(dict.fromkeys(codes))
         config: ReplayConfig = replace(request.config, universe=universe)
         spec = request.strategy
-        strategy = DeclarativeStrategy(
-            name=spec.name,
-            params=spec.params,
-            universe_codes=universe,
-            candidates_by_day=candidates_by_day,
-            signals=spec.signals,
-            kind=spec.kind,
-            synthetic=spec.synthetic,
-            playbook_key=spec.playbook_key,
-            unsupported_template_keys=spec.unsupported_template_keys,
-        )
+        if spec.kind == "rule":
+            if self._rule_strategy_factory is None:
+                raise InvalidArgument(
+                    "rule 策略回放未装配策略工厂（rule_strategy_factory）",
+                    code="replay.strategy_unavailable",
+                )
+            if spec.rule_spec is None or not spec.spec_hash:
+                raise InvalidArgument(
+                    "rule 策略缺少 strategy.rule_spec 或 strategy.spec_hash",
+                    code="replay.invalid_request",
+                )
+            strategy = self._rule_strategy_factory(dict(spec.rule_spec), spec.spec_hash)
+            extra_warnings.extend(getattr(strategy, "replay_warnings", list)())
+        else:
+            strategy = DeclarativeStrategy(
+                name=spec.name,
+                params=spec.params,
+                universe_codes=universe,
+                candidates_by_day=candidates_by_day,
+                signals=spec.signals,
+                kind=spec.kind,
+                synthetic=spec.synthetic,
+                playbook_key=spec.playbook_key,
+                unsupported_template_keys=spec.unsupported_template_keys,
+            )
         full = run_intraday_replay(
             days,
             strategy,

@@ -1,8 +1,11 @@
-"""策略规则版本生命周期状态机（item 637，纯领域）。
+"""策略规则版本生命周期状态机（item 637 S1 / item 640 S2，纯领域）。
 
-状态集合与设计 §5.1 一致（9 个，无「漂移中的 failed」）；S1 只落地
-`draft → draft`（存草稿）与 `draft → validated`（两层校验通过）；其余转换
-由 S2/S3 增补。
+状态集合与设计 §5.1 一致（9 个，无「漂移中的 failed」）；
+S1 落地 `draft → draft`（存草稿）与 `draft → validated`（两层校验通过）；
+S2 追加 `validated → replay_checked`（回放门槛通过）、
+`replay_checked → shadow`（进影子）、
+`shadow/standby/auto_stopped/paused → active`（启用，S2 仅暴露 `shadow → active`）；
+其余转换（pause/resume/retire/auto_stop）由 S3 增补。
 """
 
 from __future__ import annotations
@@ -37,6 +40,29 @@ S1_ACTIONS: dict[str, tuple[str, str]] = {
     "validate": ("draft", "validated"),
 }
 
+#: S2 落地的合法状态转换（设计 §5.2 #5/#6/#7）。
+S2_TRANSITIONS: frozenset[tuple[str, str]] = S1_TRANSITIONS | frozenset(
+    {
+        ("validated", "replay_checked"),
+        ("replay_checked", "shadow"),
+        ("shadow", "active"),
+        ("standby", "active"),
+        ("auto_stopped", "active"),
+        ("paused", "active"),
+    }
+)
+
+#: S2 动作 → (from, to)。`record_gate` 仅在门槛通过时调用；门槛失败版本留在 `validated`。
+S2_ACTIONS: dict[str, tuple[str, str]] = {
+    **S1_ACTIONS,
+    "record_gate": ("validated", "replay_checked"),
+    "enter_shadow": ("replay_checked", "shadow"),
+    "activate": ("shadow", "active"),
+}
+
+#: 启用动作（§5.2 #7）允许的来源状态：shadow/standby/auto_stopped/paused → active。
+ACTIVATE_SOURCES: frozenset[str] = frozenset({"shadow", "standby", "auto_stopped", "paused"})
+
 #: 自动停用原因全集（§5.7；S3 runner 用，S1 只固化码表防止漂移）。
 AUTO_STOP_REASONS: frozenset[str] = frozenset(
     {
@@ -64,13 +90,24 @@ def is_valid_status(status: str) -> bool:
 
 
 def can_transition(src: str, dst: str, *, transitions: frozenset[tuple[str, str]] | None = None) -> bool:
-    table = S1_TRANSITIONS if transitions is None else transitions
+    table = S2_TRANSITIONS if transitions is None else transitions
     return (src, dst) in table
 
 
 def next_status(current: str, action: str) -> str:
-    """按 S1 动作表计算目标状态；不合法抛 `RuleStateInvalidTransition`。"""
-    transition = S1_ACTIONS.get(action)
+    """按动作表计算目标状态；不合法抛 `RuleStateInvalidTransition`。
+
+    `activate` 动作允许从 `shadow`/`standby`/`auto_stopped`/`paused` 进入 `active`
+    （设计 §5.2 #7）；S2 用例层只开放 `shadow → active` 子集。
+    """
+    if action == "activate":
+        if current not in ACTIVATE_SOURCES:
+            raise RuleStateInvalidTransition(
+                f"当前状态 {current} 不允许动作 {action}",
+                detail={"action": action, "from": current, "to": "active"},
+            )
+        return "active"
+    transition = S2_ACTIONS.get(action)
     if transition is None:
         raise RuleStateInvalidTransition(
             f"未知策略状态动作：{action}",
@@ -91,10 +128,13 @@ def auto_stop_reason(code: str) -> bool:
 
 
 __all__ = [
+    "ACTIVATE_SOURCES",
     "AUTO_STOP_REASONS",
     "INITIAL_STATUS",
     "S1_ACTIONS",
     "S1_TRANSITIONS",
+    "S2_ACTIONS",
+    "S2_TRANSITIONS",
     "STATUSES",
     "TERMINAL_STATUS",
     "RuleStateInvalidTransition",

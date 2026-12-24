@@ -781,20 +781,22 @@ playbook_key 不存在报 `replay.invalid_request`。
 - **期限与到期**：GET/List/Evaluate/Update/Pause/Resume/Retire 先惰性迁移到期预算为 `expired` 并写事件（提交）；到期终态不可更新/复活。
 - **评价口径**：`min_sample` 范围 1..100（对齐 `journal_stats`，超界 `invalid_policy`），样本不足只给 `continue(sample_insufficient)`；放大仓位建议需样本 ≥ `scale_min_sample` 且多项指标同时达标；退役/暂停参数可覆盖（`policy`），不因单笔盈亏下结论；空仓代价（现金拖累/空仓日占比/错过机会）由权益曲线与交易日志推导，数据不足标 `gap`。
 
-## 五之六、策略规则（item 637 S1）
+## 五之六、策略规则（item 637 S1 + item 640 S2 门槛/影子）
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
 | 131 | `strategy_rule_create` | account_id, name, agent_id?, rule_key?, spec? | 创建盘中策略规则并生成 v1 草稿（S1 只建规则/存草稿/校验，不执行交易、不下单）；account_id 只能是自己归属的账户；name 1–80 字；rule_key 可选（`^[a-z0-9][a-z0-9_-]{2,39}$`，缺省自动生成）；owner 可传 agent_id（须已绑定账户），agent 恒取自身；admin 只读 403 `strategy.admin_readonly`；返回 `rule/version/versions/current_version/auto_stop_reason/replay_gate=null/shadow=null` |
 | 132 | `strategy_rule_save_draft` | rule_id, version, spec | 保存 draft 版本草稿（覆盖整份 spec，含 binding），重算规范 JSON 与 `spec_hash`；仅 draft 可改（其余 409 `state.invalid_transition`）；版本内容不可变：校验后只读 |
 | 133 | `strategy_rule_validate` | rule_id, version | 两层校验（静态白名单 + DB 绑定：账户/权限/agent 绑定/试验预算/打法版本）；通过则 draft → validated 并钉住 `trial_budget_id/playbook_key/playbook_version`，返回 `ok=true/errors=[]/warnings[]/spec_hash/validate_report`；失败返回 `ok=false/errors[{code,path,message}]` 且状态不变、失败摘要写回版本行（非异常） |
-| 134 | `strategy_rule_get` | rule_id | 规则详情：当前版本完整 spec 与校验报告、全部版本摘要、`auto_stop_reason`、`replay_gate/shadow`（S1 恒为 null）；不存在或不可见统一 404 `strategy.rule_not_found` |
+| 134 | `strategy_rule_get` | rule_id | 规则详情：当前版本完整 spec 与校验报告、全部版本摘要、`auto_stop_reason`、当前版本最新 `replay_gate`（含 `gate_valid`/`gate_expires_at`）与 `shadow` 资格进度（S2 起非 null 占位）；不存在或不可见统一 404 `strategy.rule_not_found` |
 | 135 | `strategy_rule_list` | account_id?, status?, limit=50, offset=0 | 列出可见范围内的策略规则（owner 自己范围 / agent 自己 / admin 全部）；`status` ∈ draft/validated/replay_checked/shadow/active/paused/standby/auto_stopped/retired；分页 1..200；返回 `items/total/limit/offset` |
+| 136 | `strategy_rule_run_gate` | rule_id, version, start_date?, end_date?, config? | 对 validated 版本跑 636 盘中回放门槛（写）：三条件（`summary.conclusion_allowed==true` / `engine_version=="intraday-replay/1"` / `spec_hash` 一致且 `data_fingerprint` 非空）+ 30 天有效期；通过转 `replay_checked` 并 append-only 写 `strategy_replay_gate`，失败留 `validated` 且返回 200 + `conclusion_allowed=false` + `reason_code` + 636 summary 原结果；缺省最近 20 交易日、跨度 ≤36 自然日；总闸关闭 503 `strategy.feature_disabled` |
+| 137 | `strategy_rule_shadow` | rule_id, version | 进影子观察（写）：`replay_checked → shadow`，要求最新门槛通过且未过期，重置观测起点并建 `strategy_shadow_observation`；影子只评估条件写影子信号，不下单不冻结；失败 409 `state.invalid_transition` / `strategy.gate_expired` / `strategy.state_conflict`（`detail.unmet`） |
+| 138 | `strategy_rule_activate` | rule_id, version | 启用版本（写）：S2 仅支持 `shadow → active`；要求门槛有效 + 影子资格达标（`covered_seconds≥1800`、`evaluations≥20`、`invariant_errors=0`）+ 总闸未拦截（`kill_switch`/账户开关/agent autoexec，409 `strategy.switch_blocked`）+ 预算 active 且 binding 一致 + 未超启用上限（200）；未达条件 409 `strategy.state_conflict`（`detail.unmet`）；S2 只切换状态不产生下单 |
 
 口径补充：
 - **校验两层**：静态层（`schema_version=1` / `dsl_version=strategy-dsl.v1` / `feature_catalog_version=strategy-features.v1`；codes 1–20 个六位码；entry/exit/protect/limits 范围；条件树深度 ≤3、叶子 ≤8；至少一个退出条件 `spec.no_exit`）；绑定层（code 存在性由 633 特征目录动态校验：`market_temperature_score`/`sector_temperature_score` 只登记 replay 不可用，返回 warning `feature.replay_unavailable` 不伪造回放）。
-- **S1 边界**：不实现回放/影子/执行 runner/自动停用/信号与成交归因（S2–S4）；不接 `strategy_rules_enabled`（默认 False）；REST 另含账号策略总闸 `GET/PUT /api/v1/strategy/account-switches`（未开 MCP 工具）。
-- **权限与审计**：admin 只读（规则写 403 `strategy.admin_readonly`，可写账户开关）；agent 只能看自己、不能改账户开关（403 `strategy.account_switch_forbidden`）；越权统一 404 不泄露存在性；创建/存草稿/校验（含失败）/账户开关写操作落审计。
+- **S2 边界（item 640）**：636 回放增加 `strategy.kind="rule"`（`rule_spec` + `spec_hash`）与 `DecisionContext.recent`（120 帧有界窗口）；门槛与影子 6 表见 `docs/data-model.md`、影子 runner（3s interval job，仅 `strategy_rules_enabled=true` 注册；`quote_stream_enabled=false` 时不给影子评估）、信号表与 REST #9–#13/#18；**任何路径都不调用下单/冻结/撤单**，不接实盘执行（S3）与前端页面（S4）。ACL：admin 只读（规则写 403 `strategy.admin_readonly`，可写账户开关）；agent 只能看自己、不能改账户开关（403 `strategy.account_switch_forbidden`）；越权统一 404 不泄露存在性；门槛/进影子/启用写操作落审计（`strategy.rule.gate_recorded` / `shadow_entered` / `activated`）。
 
 ## 六之二、任务板（派活）
 
@@ -849,7 +851,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**135 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**138 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -876,9 +878,9 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 八、工具总数与分组
 
-- 交易9 + 行情23 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺5 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 + 策略规则5 = 135 个。
-- 135 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 137。
+- 交易9 + 行情23 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺5 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 + 策略规则8 = 138 个。
+- 138 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 140。
 - 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，Bearer apikey），stdio 仅调试。
 - `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环 + `INTERNAL_BASE_URL` + `ARENA_MCP_ALLOWED_HOSTS`）；不在名单回 `421`，见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`：`account.query` → `account_query`。

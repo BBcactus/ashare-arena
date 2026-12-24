@@ -248,15 +248,16 @@ code_anchor: []
 | **账户策略开关（account switch）** | `strategy_account_switch`：账户级总闸，**默认关闭 `enabled=false`**；owner 可改自己账户、admin 可改全部、agent 只读（403 `strategy.account_switch_forbidden`） | 自动交易开关（口语可用）、账户策略配置 |
 | **策略规则规格（rule spec）** | 规则 JSON 的内容：`schema_version/dsl_version/feature_catalog_version/universe/entry/exit/protect/limits/binding`；特征名以目录 `strategy-features.v1` 为准（`market_temperature_score`/`sector_temperature_score` 只登记、回放不可用） | 策略 DSL 参数、规则 JSON 模板 |
 
-> 以下「门槛 / 影子 / 信号 / 触发序号 / 总闸」为设计草案（S2–S4 才落地），当前仅作口径约定，不得在代码中引用为已存在：
+> 以下「门槛 / 影子 / 信号 / 触发序号 / 总闸」：S2（item 640）已落地门槛、影子观察、影子信号与 runner，实盘认领/下单记录留给 S3/S4（标注见各行）：
 
 | 术语 | 定义 | 禁止同义词 |
 |---|---|---|
-| **门槛（gate）** | `replay_checked` 所依赖的 636 回放结果记录（S2） | 回放报告 |
-| **影子（shadow）** | 真实行情下只评估记录、不下单的运行态（S2） | 模拟运行（易与模拟盘混） |
-| **信号（signal）** | 一条写入 `strategy_signal` 的触发/下单结果行（shadow / placed / rejected / error / claimed）；未触发与 skip 聚合在 `strategy_skip_stat`（S3） | 交易信号（口语可用） |
-| **触发序号（fire_seq）** | `strategy_code_state` 上按 `(版本, 代码)` 单调递增（跨日不清零）的序号，进入幂等键（S3） | 触发计数 |
-| **总闸（switch）** | 全局功能开关、账户策略开关、平台 kill switch、agent 自动执行开关的统称 | 开关（口语可用） |
+| **门槛（gate / 回放门槛）** | `strategy_replay_gate`：调用 636 `intraday-replay/1`（`strategy.kind="rule"`）后 append-only 的记录；三条件 `summary.conclusion_allowed==true && input.engine_version=="intraday-replay/1" && input.spec_hash==version.spec_hash && data_fingerprint 非空` 决定版本 `validated → replay_checked`；30 自然日有效（`strategy_gate_valid_days`），失败留 `validated`；状态 `gate.not_allowed` 归类 `summary.conclusion_note` | 回放报告、回测通过 |
+| **影子（shadow）** | 真实行情下只评估条件、记录信号、不下单的运行态（`replay_checked → shadow`，`StrategyRuleRunner` 每拍读 `app.state.quote_stream_ring`）；**任何路径不调用 `place_order`/冻结/撤单** | 模拟运行（易与模拟盘混）、实盘 |
+| **影子观察（shadow observation）** | `strategy_shadow_observation`：单版本一行累计 `covered_seconds/evaluations/triggers/gaps_count/invariant_errors`；达标 = `covered_seconds≥1800 && evaluations≥20 && invariant_errors==0 && 门槛有效`，满足即置 `qualified_at`（启用必要条件） | 影子统计、观察表 |
+| **信号（signal）** | 一条写入 `strategy_signal` 的触发/下单记录行；S2 仅写 `mode='shadow', status='shadow'`（唯一 `idempotency_key`、每版本每日上限 2000）；实盘 `claimed/placed/rejected/error` 留给 S3；未触发与 skip 聚合在 `strategy_skip_stat` | 交易信号（口语可用）、订单 |
+| **触发序号（fire_seq）** | `strategy_code_state` 上按 `(版本, 代码)` 单调递增（跨日不清零）的序号，进入幂等键 `srule:{version_id}:{code}:{trade_date:%Y%m%d}:{fire_seq}:{leg}`；S2 只用于影子信号 | 触发计数 |
+| **总闸（switch / 策略总闸）** | 五层：`strategy_rules_enabled`（全局，默认 False：不注册 runner、写接口 503 `strategy.feature_disabled`）、平台 `kill_switch`、`strategy_account_switch`（账户策略开关，默认关）、`agent.autoexec_enabled`、试验预算 `trial_budget.status` | 开关（口语可用） |
 
 ## 十、渠道域（notification）
 

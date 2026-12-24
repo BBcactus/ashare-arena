@@ -1,11 +1,13 @@
-"""策略规则 REST（S1，#1–#8，`docs/design/intraday-strategy-execution.md` §9.1）。
+"""策略规则 REST（S1 #1–#8 + S2 #9–#13/#18，`docs/design/intraday-strategy-execution.md` §9.1）。
 
 - 写接口与试验预算同口径：`current_actor`（admin 会话+CSRF / agent 凭证 / owner JWT），
   复用 `strategy/api/routes.py` 的 `_journal_viewer` / `_audit`，不新增权限串。
-- 用例全部在 `strategy/application/rule_lifecycle.py` 与 `rules.py`；这里只做请求解析、
-  审计与事务提交（写与审计同一事务，失败由路由回滚）。
+- 用例全部在 `strategy/application/rule_lifecycle.py`、`rules.py`、`rule_replay.py`（门槛）、
+  `rule_shadow.py`（影子/启用/信号）；这里只做请求解析、审计与事务提交
+  （写与审计同一事务，失败由路由回滚）。
 - 校验失败回 422，data 仍是四段 `{fact,gap,evidence,as_of}`（`fact.ok=false` + `errors[]`），
   另带 `code`/`detail` 供 MCP `_request` 透传；版本状态不变，只记 `validate_report`。
+- 门槛未通过回 200 + `conclusion_allowed=false` + `reason_code`（记录已产生，版本留 `validated`）。
 """
 
 from __future__ import annotations
@@ -33,6 +35,13 @@ from app.strategy.application.rule_lifecycle import (
     SetAccountSwitch,
     ValidateRuleVersion,
 )
+from app.strategy.application.rule_replay import GetReplayGate, RecordReplayGate
+from app.strategy.application.rule_shadow import (
+    ActivateRule,
+    EnterShadow,
+    GetShadow,
+    ListSignals,
+)
 from app.strategy.application.rules import (
     DEFAULT_LIST_LIMIT,
     MAX_LIST_LIMIT,
@@ -42,6 +51,7 @@ from app.strategy.application.rules import (
 )
 from app.strategy.domain.rule import MAX_RULE_KEY_LENGTH, MAX_RULE_NAME_LENGTH
 from app.strategy.domain.rule_state import STATUSES
+from app.strategy.infrastructure.rule_replay_adapter import SqlRuleReplayRunner
 from app.strategy.infrastructure.rule_repository import (
     SqlRuleFacts,
     SqlRuleRepository,
@@ -90,6 +100,14 @@ class AccountSwitchBody(BaseModel):
 
     enabled: bool = Field(..., description="是否启用该账户策略总闸（启用即拦截新开策略仓）")
     reason: str | None = Field(None, description="变更原因（≤500 字）")
+
+
+class ReplayGateBody(BaseModel):
+    """回放门槛请求（#9）：缺省最近 20 个交易日，跨度 ≤36 自然日。"""
+
+    start_date: Any = Field(None, description="回放开始日 YYYY-MM-DD（缺省最近 20 个交易日）")
+    end_date: Any = Field(None, description="回放结束日 YYYY-MM-DD（缺省今日）")
+    config: Any = Field(None, description="636 回放 config 覆盖项（白名单键；不接受 account_rules）")
 
 
 def _facts(session: Any) -> SqlRuleFacts:
@@ -372,6 +390,194 @@ async def set_account_switch(
         },
     )
     await session.commit()
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #9 跑回放门槛
+
+@router.post("/rules/{rule_id}/versions/{version}/replay-gate")
+async def run_replay_gate(
+    session: _SessionDep,
+    actor: _ActorDep,
+    rule_id: _RuleIdPath,
+    version: _VersionPath,
+    body: ReplayGateBody | None = None,
+):
+    """跑 636 回放门槛：三条件 + 30 天有效期；通过转 `replay_checked`，失败留 `validated`。"""
+    result = await RecordReplayGate(
+        _repo(session), _facts(session), SqlRuleReplayRunner(session)
+    ).execute(
+        _journal_viewer(actor),
+        rule_id=rule_id,
+        version=version,
+        start_date=body.start_date if body is not None else None,
+        end_date=body.end_date if body is not None else None,
+        config=body.config if body is not None else None,
+    )
+    payload = result.fact if isinstance(result.fact, dict) else {}
+    passed = bool(payload.get("conclusion_allowed"))
+    gate_payload = payload.get("replay_gate") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.rule.gate_recorded",
+        subject_type="strategy_rule_version",
+        subject_id=str(payload.get("version_id")),
+        result="success" if passed else "failed",
+        detail={
+            "rule_id": rule_id,
+            "rule_key": gate_payload.get("rule_key"),
+            "version": version,
+            "status": payload.get("status"),
+            "conclusion_allowed": passed,
+            "reason_code": payload.get("reason_code"),
+            "spec_hash": payload.get("spec_hash") or gate_payload.get("spec_hash"),
+            "gate_id": gate_payload.get("id"),
+            "data_fingerprint": payload.get("data_fingerprint"),
+            "actor_scope": _actor_scope(actor),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #10 门槛结果
+
+
+@router.get("/rules/{rule_id}/versions/{version}/replay-gate")
+async def get_replay_gate(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    rule_id: _RuleIdPath,
+    version: _VersionPath,
+):
+    """最新回放门槛记录 + 636 summary / warnings / data_fingerprint / as_of。"""
+    result = await GetReplayGate(_repo(session), _facts(session)).execute(
+        _journal_viewer(actor), rule_id=rule_id, version=version
+    )
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #11 进影子
+
+
+@router.post("/rules/{rule_id}/versions/{version}/shadow")
+async def enter_shadow(
+    session: _SessionDep,
+    actor: _ActorDep,
+    rule_id: _RuleIdPath,
+    version: _VersionPath,
+):
+    """进入影子观察（`replay_checked → shadow`；门槛须未过期；重置观测起点）。"""
+    result = await EnterShadow(_repo(session), _facts(session)).execute(
+        _journal_viewer(actor), rule_id=rule_id, version=version
+    )
+    payload = result.fact if isinstance(result.fact, dict) else {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.rule.shadow_entered",
+        subject_type="strategy_rule_version",
+        subject_id=str(payload.get("version_id")),
+        detail={
+            "rule_id": rule_id,
+            "rule_key": payload.get("rule_key"),
+            "version": version,
+            "status": payload.get("status"),
+            "shadow_reset": payload.get("shadow_reset"),
+            "scope": "shadow",
+            "actor_scope": _actor_scope(actor),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #12 影子进度
+
+
+@router.get("/rules/{rule_id}/versions/{version}/shadow")
+async def get_shadow(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    rule_id: _RuleIdPath,
+    version: _VersionPath,
+):
+    """影子观测与资格进度（covered_seconds / evaluations / invariant_errors / 门槛）。"""
+    result = await GetShadow(_repo(session), _facts(session)).execute(
+        _journal_viewer(actor), rule_id=rule_id, version=version
+    )
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #13 启用
+
+
+@router.post("/rules/{rule_id}/versions/{version}/activate")
+async def activate_rule_version(
+    session: _SessionDep,
+    actor: _ActorDep,
+    rule_id: _RuleIdPath,
+    version: _VersionPath,
+):
+    """启用版本（S2 仅支持 `shadow → active`；影子资格 / 门槛 / 总闸 / 预算全过才转）。"""
+    result = await ActivateRule(_repo(session), _facts(session)).execute(
+        _journal_viewer(actor), rule_id=rule_id, version=version
+    )
+    payload = result.fact if isinstance(result.fact, dict) else {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.rule.activated",
+        subject_type="strategy_rule_version",
+        subject_id=str(payload.get("version_id")),
+        detail={
+            "rule_id": rule_id,
+            "rule_key": payload.get("rule_key"),
+            "version": version,
+            "status": payload.get("status"),
+            "gate_expires_at": payload.get("gate_expires_at"),
+            "actor_scope": _actor_scope(actor),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #18 信号列表
+
+
+@router.get("/rules/{rule_id}/versions/{version}/signals")
+async def list_rule_signals(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    rule_id: _RuleIdPath,
+    version: _VersionPath,
+    status: Annotated[
+        str | None, Query(description="按信号状态过滤：claimed/shadow/placed/rejected/error")
+    ] = None,
+    mode: Annotated[
+        str | None, Query(description="按模式过滤：live/shadow")
+    ] = None,
+    code: Annotated[str | None, Query(description="按证券代码过滤")] = None,
+    trade_date: Annotated[
+        str | None, Query(description="按交易日过滤 YYYY-MM-DD")
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=MAX_LIST_LIMIT)] = DEFAULT_LIST_LIMIT,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    """版本信号列表（影子信号 `mode=shadow, status=shadow`；仅读，按可见性过滤）。"""
+    result = await ListSignals(_repo(session), _facts(session)).execute(
+        _journal_viewer(actor),
+        rule_id=rule_id,
+        version=version,
+        status=status,
+        mode=mode,
+        code=code,
+        trade_date=trade_date,
+        limit=limit,
+        offset=offset,
+    )
     return api_ok(result.to_dict())
 
 
