@@ -125,6 +125,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "calendar.entry_delete": "撤掉自己留的日历事项",
     "note.write": "写笔记",
     "memory.write": "上传记忆文件快照",
+    "agent.listener_conflict": "检测到多个 listener 同时认领 Agent",
     "memory.delete": "删除记忆文件快照",
     "memory.prepare_check": "买入前检查习惯执行",
     "memory.scene_prepare": "场景必取记忆",

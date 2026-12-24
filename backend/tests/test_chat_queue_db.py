@@ -2447,3 +2447,92 @@ async def test_wake_done_trigger_dispatches_priority_fifo_then_normal_fifo(
     rows = {r["id"]: r for r in await _queue_rows(fx.agent_a)}
     assert rows[q5]["status"] == "sent"
     assert [e["payload"]["content"] for e in await _events(fx.agent_a)][-1] == "普通三"
+
+
+async def test_dual_listener_claim_writes_throttled_audit_and_visible_presence(
+    api_client: AsyncClient, chat_fixture: ChatFixture
+) -> None:
+    """item 621：两个 listener 同时认领同一 agent → 落一条 `agent.listener_conflict` 审计，
+    近 1 小时在 `presence_map` 可见；下次同 agent 窗口内节流不刷屏。"""
+    fx = chat_fixture
+    from app.agent.infrastructure.sql_repository import SqlAgentRepository  # noqa: F401
+    from app.identity.application.presence import _claimers, presence_map
+    from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+    from app.shared.events.infrastructure.sql_store import SqlEventStore
+
+    _claimers.pop(fx.agent_a, None)
+    try:
+        async with session_scope() as session:
+            store = SqlEventStore(session)
+            for index in range(2):
+                event_id = (
+                    await session.execute(
+                        text(
+                            "INSERT INTO event (type, severity, subject_type, subject_id, "
+                            "payload, dedupe_key, origin, trace_id, as_of) "
+                            "VALUES ('agent.agenda_due', 2, 'agent', :sid, '{}'::jsonb, "
+                            ":dedupe, 'scheduler', 't', now()) RETURNING id"
+                        ),
+                        {
+                            "sid": str(fx.agent_a),
+                            "dedupe": f"local-state-conflict-{uuid.uuid4().hex}-{index}",
+                        },
+                    )
+                ).scalar_one()
+                assert await store.enqueue_wake(
+                    event_id=event_id, agent_id=fx.agent_a, priority=2
+                )
+
+        first = await api_client.post(
+            "/api/v1/wakes/claim",
+            params={"agent_id": str(fx.agent_a), "limit": 1},
+            headers={**_api_key_headers(fx.apikey_a), "x-arena-listener": "pid-local-a"},
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["data"]["count"] == 1
+
+        second = await api_client.post(
+            "/api/v1/wakes/claim",
+            params={"agent_id": str(fx.agent_a), "limit": 1},
+            headers={**_api_key_headers(fx.apikey_a), "x-arena-listener": "pid-local-b"},
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["data"]["count"] == 1
+
+        async with session_scope() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT detail FROM audit_log WHERE action = 'agent.listener_conflict' "
+                        "AND subject_type = 'agent' AND subject_id = :sid ORDER BY id"
+                    ),
+                    {"sid": str(fx.agent_a)},
+                )
+            ).scalars().all()
+        assert len(rows) == 1
+        assert rows[0]["listener"] == "pid-local-b"
+        assert rows[0]["peers"] == ["pid-local-a"]
+
+        # 同一 agent 窗口内再次冲突（第三个 listener 认领）不重复刷审计
+        third = await api_client.post(
+            "/api/v1/wakes/claim",
+            params={"agent_id": str(fx.agent_a), "limit": 1},
+            headers={**_api_key_headers(fx.apikey_a), "x-arena-listener": "pid-local-b"},
+        )
+        assert third.status_code == 200, third.text
+        assert third.json()["data"]["count"] == 0
+        # 没有待认领 wake 时路由不做 note_claim_listener；presence_map 仍能看到最近冲突
+        async with session_scope() as session:
+            mapping = await presence_map(SqlIdentityRepository(session), [fx.agent_a])
+        assert mapping[fx.agent_a]["listener_conflict_at"] is not None
+        assert "pid-local-a" in mapping[fx.agent_a]["listener_conflict_peers"]
+    finally:
+        _claimers.pop(fx.agent_a, None)
+        async with session_scope() as session:
+            await session.execute(
+                text(
+                    "DELETE FROM audit_log WHERE action = 'agent.listener_conflict' "
+                    "AND subject_type = 'agent' AND subject_id = :sid"
+                ),
+                {"sid": str(fx.agent_a)},
+            )

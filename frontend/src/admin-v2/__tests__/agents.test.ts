@@ -2030,6 +2030,30 @@ test("OverviewTab：未绑定账户走空态；不显示权限档位时用 —",
   assert.doesNotMatch(text, /自动执行/);
 });
 
+test("OverviewTab：展示 listener 上报的本机自建工具、记忆冲突与多 listener 提示", () => {
+  const detail = baseDetail({
+    memory_conflicts: ["MEMORY.md"],
+    local_tools: [
+      { name: "tools/pull.py", size: 12, updated_at: "2026-12-24T10:00:00+08:00" },
+    ],
+    local_state_reported_at: "2026-12-24T10:00:00+08:00",
+    listener_conflict_at: "2026-12-24T10:00:00+08:00",
+    listener_conflict_peers: ["pid-b"],
+  });
+  const html = renderSsr(createElement(OverviewTab, { detail }), {
+    queries: [
+      [qk.strategy.roles(), query(ROLES_PAYLOAD)],
+      [qk.strategy.playbooks(), query(PLAYBOOKS_PAYLOAD)],
+    ],
+  });
+  const text = visibleText(html);
+  assert.match(text, /检测到多个 listener 同时认领/);
+  assert.match(text, /pid-b/);
+  assert.match(text, /1 个记忆冲突副本待合并/);
+  assert.match(text, /MEMORY\.md/);
+  assert.match(text, /本机工具 1 个/);
+});
+
 test("RulesTab：未迁页内仍不 import 旧 admin（卡片直渲染空态）", () => {
   const html = renderSsr(createElement(RulesTab, { agentId: A1 }), {
     router: false,

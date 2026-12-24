@@ -16,6 +16,7 @@ import {
   type AdminAgentTool,
 } from "@/lib/admin-api";
 import { adminErrorMessage } from "@/lib/admin-errors";
+import { formatBeijingTime } from "@/lib/time";
 import {
   CAP_TRADING_WRITE,
   canTrade,
@@ -27,7 +28,7 @@ import { useAdminMutation } from "../../../api/use-admin-mutation";
 import { asyncErrorRequestId } from "../../../ui/async-content";
 import { DataTable, type DataTableColumn } from "../../../ui/data-table";
 import { DetailSheet } from "../../../ui/detail-sheet";
-import { ErrorState, UpdatingNotice } from "../../../ui/states";
+import { EmptyState, ErrorState, UpdatingNotice } from "../../../ui/states";
 import { StatusBadge } from "../../../ui/status-badge";
 import {
   AGENT_TRADING_SWITCH_TOAST,
@@ -90,6 +91,7 @@ export function ToolsTab({
 
   const data = query.data;
   const items = React.useMemo(() => data?.tools ?? [], [data]);
+  const localTools = data?.local_tools ?? [];
   const groups = React.useMemo(() => toolGroupNames(items), [items]);
   const trading = data ? canTrade(data.trading_enabled, data.capabilities) : false;
 
@@ -233,6 +235,56 @@ export function ToolsTab({
             </p>
           </CardContent>
         </Card>
+      ) : null}
+
+      {data ? (
+      <Card data-slot="agent-local-tools-card">
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <CardTitle className="flex items-center gap-1.5">
+              <Wrench className="size-4" aria-hidden="true" />
+              本机自建工具 · 只读
+              <span className="ml-1.5 text-xs font-normal tabular-nums text-muted-foreground">
+                {localTools.length}
+              </span>
+            </CardTitle>
+            <span className="text-xs text-muted-foreground">
+              {data?.local_tools_reported_at
+                ? `listener 上报于 ${formatBeijingTime(data.local_tools_reported_at, { date: true })}`
+                : "listener 尚未上报"}
+            </span>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          <p className="text-xs text-muted-foreground">
+            本机 tools/ 目录下的文件名、大小与修改时间；不上传内容、不执行。只读展示，没有编辑入口。
+          </p>
+          {localTools.length ? (
+            <ul className="divide-y" data-slot="agent-local-tools-list">
+              {localTools.map((tool) => (
+                <li key={tool.name} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                  <span className="break-all font-mono text-xs">{tool.name}</span>
+                  <span className="text-xs tabular-nums text-muted-foreground">
+                    {tool.size} B
+                    {tool.updated_at
+                      ? ` · ${formatBeijingTime(tool.updated_at, { date: true })}`
+                      : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <EmptyState
+              inline
+              message={
+                data?.local_tools_reported_at
+                  ? "本机 tools/ 目录为空"
+                  : "listener 尚未上报本机工具（旧版 listener 或尚未心跳）"
+              }
+            />
+          )}
+        </CardContent>
+      </Card>
       ) : null}
 
       <Card>

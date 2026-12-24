@@ -1120,3 +1120,134 @@ async def test_room_recall_rewrites_all_member_digests(db: None) -> None:
             ).execute(agent_id, path)
             assert "token-room-recall" not in detail["content"]
             assert "已撤回：1 条" in detail["content"]
+
+
+async def test_continuous_digest_registers_only_after_threshold(db: None) -> None:
+    """连续复用中途摘要：累计可见消息到阈值才登记，不是长度上限，也不重复登记。"""
+    from app.agent.application.session_digest import EnqueueContinuousDigest
+
+    async def enqueue(min_messages: int = 5):
+        async with session_scope() as session:
+            return await EnqueueContinuousDigest(SqlSessionDigestRepository(session)).execute(
+                agent_id=PROBE_AGENT_ID, min_messages=min_messages
+            )
+
+    for i in range(4):
+        await _seed("user", f"连续会话消息 {i + 1}")
+    assert await enqueue() is None
+    assert await _state() is None
+
+    last = await _seed("agent", "收到，先看指数")
+    state = await enqueue()
+    assert state is not None and state.pending_to_seq == last
+    # 只登记、不生成：状态 pending，条目要等 worker。
+    async with session_scope() as session:
+        assert await SqlSessionDigestRepository(session).list_items(PROBE_AGENT_ID, line="") == []
+
+    assert (await _run())["written"] >= 1
+    state = await _state()
+    assert state is not None and state.last_seq == last and state.pending_to_seq is None
+    async with session_scope() as session:
+        items = await SqlSessionDigestRepository(session).list_items(
+            PROBE_AGENT_ID, line="", limit=10
+        )
+    assert len(items) == 1
+    assert items[0].start_seq == 1 and items[0].end_seq == last
+
+    # 新增 1 条 < 阈值：不登记新待办，已有条目与水位不变。
+    await _seed("user", "只多一条")
+    state = await enqueue()
+    assert state is not None and state.pending_to_seq is None and state.last_seq == last
+    async with session_scope() as session:
+        assert len(
+            await SqlSessionDigestRepository(session).list_items(PROBE_AGENT_ID, line="", limit=10)
+        ) == 1
+
+    # 新增到 5 条：登记新区间；worker 没跑之前又多了 2 条，新 cutoff 合并进 pending。
+    for i in range(4):
+        await _seed("agent", f"连续回复 {i + 1}")
+    first_pending = await _state()
+    assert first_pending is not None and first_pending.pending_to_seq is None
+    state = await enqueue()
+    assert state is not None and state.pending_to_seq is not None
+    cutoff = state.pending_to_seq
+    await _seed("user", "追加一条")
+    last2 = await _seed("agent", "再追加一条")
+    state = await enqueue()
+    assert state is not None and state.pending_to_seq == last2 > cutoff
+    assert (await _run())["written"] >= 1
+    async with session_scope() as session:
+        items = await SqlSessionDigestRepository(session).list_items(
+            PROBE_AGENT_ID, line="", limit=10
+        )
+    assert len(items) == 2
+    assert items[0].start_seq == last + 1 and items[0].end_seq == last2
+
+    # 0/负数 = 关闭中途触发（即使消息远超阈值）。
+    for i in range(8):
+        await _seed("user", f"关闭中途触发时的消息 {i + 1}")
+    state = await _state()
+    assert state is not None and state.pending_to_seq is None
+    assert await enqueue(0) is None
+    async with session_scope() as session:
+        assert (await SqlSessionDigestRepository(session).get_state(PROBE_AGENT_ID, "")).pending_to_seq is None
+
+
+async def test_continuous_digest_room_line_counts_room_visible_messages(db: None) -> None:
+    """群聊线（room:<id>）走 `chat_room_message` 计数/水位；私聊消息不算进群线。"""
+    from app.agent.application.session_digest import EnqueueContinuousDigest
+    from app.agent.infrastructure.models import ChatRoom as RoomRow
+    from app.agent.infrastructure.models import ChatRoomMessage as RoomMessageRow
+
+    async with session_scope() as session:
+        room = RoomRow(owner_user_id=agent_uuid(1), name="连续群摘要", kind="group")
+        session.add(room)
+        await session.flush()
+        room_id = room.id
+        last_id = 0
+        for i in range(3):
+            row = RoomMessageRow(
+                room_id=room_id,
+                sender_type="user" if i % 2 == 0 else "agent",
+                sender_id=agent_uuid(1) if i % 2 == 0 else PROBE_AGENT_ID,
+                content=f"群里第 {i + 1} 条",
+            )
+            session.add(row)
+            await session.flush()
+            last_id = row.id
+    # 私聊消息不影响群线水位/计数。
+    await _seed("user", "私聊不算群线")
+    async with session_scope() as session:
+        repo = SqlSessionDigestRepository(session)
+        use_case = EnqueueContinuousDigest(repo)
+        # 2 条阈值：3 条可见 ≥ 2，登记到群消息最后一条。
+        state = await use_case.execute(
+            agent_id=PROBE_AGENT_ID,
+            line=f"room:{room_id}",
+            room_id=room_id,
+            visibility="room",
+            min_messages=2,
+        )
+        assert state is not None
+        assert state.pending_to_seq == last_id
+    assert (await _run())["written"] >= 1
+    async with session_scope() as session:
+        repo = SqlSessionDigestRepository(session)
+        state = await repo.get_state(PROBE_AGENT_ID, f"room:{room_id}")
+        assert state is not None and state.last_seq == last_id
+        assert state.pending_to_seq is None
+        items = await repo.list_items(PROBE_AGENT_ID, line=f"room:{room_id}", limit=10)
+        assert len(items) == 1
+        assert items[0].visibility == "room" and items[0].room_id == room_id
+        assert "私聊不算群线" not in items[0].content
+        # 清理群/消息（测试库公共表），避免影响其它用例。
+        await session.execute(
+            text("delete from agent_session_digest_item where agent_id = :a"),
+            {"a": PROBE_AGENT_ID},
+        )
+        await session.execute(
+            text("delete from agent_memory_file where agent_id = :a"), {"a": PROBE_AGENT_ID}
+        )
+        await session.execute(
+            text("delete from agent_session_digest where agent_id = :a"), {"a": PROBE_AGENT_ID}
+        )

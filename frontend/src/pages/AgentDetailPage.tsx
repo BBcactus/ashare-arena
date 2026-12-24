@@ -25,6 +25,7 @@ import {
 } from "@/components/agents/agent-dialogs";
 import { AgentToolsPanel } from "@/components/agents/agent-tools-panel";
 import { AgentSubscriptions } from "@/components/agents/agent-subscriptions";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -270,6 +271,32 @@ export function AgentDetailPage() {
           </>
         }
       />
+
+      {agent.listener_conflict_at ? (
+        <Alert>
+          <AlertTriangle className="size-4" aria-hidden="true" />
+          <AlertTitle>检测到多个 listener 同时认领</AlertTitle>
+          <AlertDescription>
+            近 1 小时有多个 listener 在认领这个 agent
+            {agent.listener_conflict_peers?.length
+              ? `（其它进程：${agent.listener_conflict_peers.join("、")}）`
+              : ""}
+            。同一个 agent 只保留一个 listener，停掉多余的进程即可。
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      {agent.memory_conflicts && agent.memory_conflicts.length > 0 ? (
+        <Alert>
+          <AlertTriangle className="size-4" aria-hidden="true" />
+          <AlertTitle>
+            本机有 {agent.memory_conflicts.length} 个记忆冲突副本待合并
+          </AlertTitle>
+          <AlertDescription>
+            {agent.memory_conflicts.join("、")}
+            。本地版本保留，服务端版本已另存为同目录的 .server.md 副本；合并后删掉该副本即恢复同步。
+          </AlertDescription>
+        </Alert>
+      ) : null}
 
       <Tabs value={tab} onValueChange={changeTab} className="space-y-3">
         <TabsList className="h-auto w-full flex-wrap justify-start gap-1">

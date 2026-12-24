@@ -65,6 +65,10 @@ MAX_DIGEST_BYTES = MAX_DIGEST_TOKENS * _UTF8_BYTES_PER_TOKEN
 
 #: 一次 worker 最多处理的可见消息数；长区间按页推进，水位只到实际处理到的 seq。
 MAX_DIGEST_MESSAGES = 400
+#: 连续复用会话（不切会话）中途摘要的**触发节奏**：一条线累计新增可见消息达到这个数
+#: 就在下一次唤醒时登记一次增量摘要。它是摘要触发阈值，不是会话长度上限——超了也不
+#: 强制换会话。0/负数 = 关闭中途触发（只在切会话时登记）。
+DEFAULT_CONTINUOUS_MIN_MESSAGES = 20
 #: 每条摘录的字符上限；区间再长也只摘「第一句/决定句」，不转储 transcript。
 MAX_ITEM_CHARS = 56
 #: 各类摘录条数上限。预算按 token 另算，这里只防单类刷屏。
