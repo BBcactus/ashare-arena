@@ -19,8 +19,9 @@
    平仓样本 ≥ 30 笔、缺失占比 ≤ 50%、交易日 ≥ 2；分组样本 < 10 笔打 `insufficient_sample`。
 6. **可评估对象统一接口**：`ReplayStrategy.on_time(ctx, day) -> Sequence[OrderIntent]`；
    声明式/打法模板由 `DeclarativeStrategy` 表达，选股回测由 application 层求值候选后
-   复用同一 `DeclarativeStrategy`；不 import `strategy` 域模型，item 634 的打法迁移
-   只需在 application 适配层映射模板字段。
+   复用同一 `DeclarativeStrategy`；不 import `strategy` 域模型，打法模板由 application
+   层从 `playbook` 表读出当前 active 最新 version 的 `template` 后映射字段（历史/版本化
+   回放接入 `playbook_version` 留作后续）。
 """
 from __future__ import annotations
 
@@ -533,7 +534,7 @@ _PARAM_KEYS = {
     "max_positions",
     "auto_rules",
 }
-#: 打法模板里引擎能解释的键；其余键记 `unsupported_template_keys` 告警，不硬耦合 item 634 新字段。
+#: 打法模板里引擎能解释的键；其余键记 `unsupported_template_keys` 告警，不硬耦合打法模型字段。
 _TEMPLATE_SUPPORTED_KEYS = _PARAM_KEYS | {"mode", "entry_window", "exit", "trigger_pct", "name"}
 
 

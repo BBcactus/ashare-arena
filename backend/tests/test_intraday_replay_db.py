@@ -36,6 +36,8 @@ SCHEMA = "intraday_replay_test_636"
 D0 = date(2026, 11, 2)
 D1 = date(2026, 11, 3)
 D2 = date(2026, 11, 4)
+# 600036 最后成交日：比 D1 早 75 天（旧实现 45 天回看窗口会取不到前收）
+LONG_SUSPENSION_LAST_DAY = date(2026, 8, 20)
 TABLES = (
     "securities",
     "kline_daily",
@@ -94,9 +96,10 @@ async def _seed(session) -> None:
         text(
             "INSERT INTO securities (code, name, market, is_st, listed_date, status) VALUES "
             "('600000', '测试股份', 'SH', false, :listed1, 'active'), "
-            "('600519', '测试茅台', 'SH', false, :listed2, 'active')"
+            "('600519', '测试茅台', 'SH', false, :listed2, 'active'), "
+            "('600036', '测试长停', 'SH', false, :listed3, 'active')"
         ),
-        {"listed1": date(2000, 1, 1), "listed2": date(2001, 8, 27)},
+        {"listed1": date(2000, 1, 1), "listed2": date(2001, 8, 27), "listed3": date(2002, 4, 9)},
     )
     await session.execute(
         text(
@@ -105,9 +108,11 @@ async def _seed(session) -> None:
             "('600000', :d1, 10.20, 10.20, 10.20, 10.20, 100000), "
             "('600000', :d2, 10.20, 10.20, 10.20, 10.20, 100000), "
             "('600519', :d0, 20.00, 20.00, 20.00, 20.00, 100000), "
-            "('600519', :d1, 20.20, 20.20, 20.20, 20.20, 100000)"
+            "('600519', :d1, 20.20, 20.20, 20.20, 20.20, 100000), "
+            "('600036', :long_ago, 12.48, 12.50, 12.45, 12.50, 80000)"
         ),
-        {"d0": D0, "d1": D1, "d2": D2},
+        # 600036 的最后成交日在 D1 前 75 天（>45 天窗口），用于验证前收无回溯上限
+        {"d0": D0, "d1": D1, "d2": D2, "long_ago": LONG_SUSPENSION_LAST_DAY},
     )
     tick_rows = [
         # 窗口内 600000 两帧；另有 D0/D2 的帧用来验证窗口外不加载
@@ -269,6 +274,17 @@ async def test_sql_market_minute_fallback_only_for_codes_without_ticks(replay_sc
 
         without_fallback = await market.load_day(D1, ("600000", "600519"), minute_fallback=False)
         assert {f.code for f in without_fallback.frames} == {"600000"}
+
+
+async def test_sql_market_prev_close_backtracks_long_suspension(replay_schema):
+    """停牌 >45 自然日（75 天）仍自然回溯到最后一个成交日收盘，不报 quote.no_prev_close。"""
+    async with session_scope() as session:
+        await _use_schema(session)
+        market = SqlIntradayReplayMarket(session)
+        day = await market.load_day(D1, ("600036",), minute_fallback=False)
+        assert (D1 - LONG_SUSPENSION_LAST_DAY).days > 60
+        assert day.prev_closes["600036"] == Decimal("12.50")
+        assert day.frames == ()
 
 
 async def test_sql_market_playbook_template_latest_active(replay_schema):

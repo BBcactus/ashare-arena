@@ -42,7 +42,7 @@ code_anchor: [backend/app/analysis/domain/intraday_replay.py, backend/app/analys
   `quote_book(code, ts, ask1..5_price/vol, bid1..5_price/vol)` 按 `(code, ts)` 合并为 `ReplayFrame`；
   `volume` 是累计成交量，供贴板排队推进用；`ts` 是事件时间（`as_of`），`ingested_at` 原样带入。
   时间窗为交易日 `[09:00, 15:10)`（东八区）。
-- **前收**：`kline_daily` 中该日之前最近一个交易日的 `close`（停牌自然回溯到最后一个成交日）。
+- **前收**：`kline_daily` 中该日之前最近一个交易日的 `close`（停牌自然回溯到最后一个成交日，**不设回溯窗口**——长停牌数月也取到最后成交日；按代码 `LATERAL (SELECT close … WHERE code = 请求代码 AND trade_date < 当日 ORDER BY trade_date DESC LIMIT 1)`，每个代码一次 `kline_daily` 主键 `(code, trade_date)` 反向索引扫描，代价与停牌时长无关）。
 - **证券信息**：`securities`（name 供 ST/涨跌停档、`is_st`、`listed_date`）。涨停价由
   `shared.kernel.trading_rules.limit_prices(prev_close, code, name)` 计算，与实盘同源。
 - **回退**：某票-日**完全没有 tick 帧**且 `minute_fallback=True` 时，用 `kline_minute`（5 分钟线）
@@ -139,7 +139,9 @@ BUY 账户规则 `check_account_rules`（默认只允许主板，与真实账户
   `trigger_pct`/`price_offset_bps`/`max_positions`；`mode` 忽略，其余无法解释的键记
   `unsupported_template_keys` 并告警 `playbook.unsupported_template_keys`；显式 `params` 覆盖模板值。
   **边界**：从 `playbook` 表按 `table()` 投影只读 `key/template/status/version`，不 import
-  strategy 域 ORM；item 634（打法版本 v2 / 交易日志）尚未合入本分支，若其字段变化，只需在
+  strategy 域 ORM；当前只读 `playbook` 表**当前 active 的最新 version**（migration 后
+  `playbook` 当前版本仍在，`playbook_version` 历史表由 item 634 维护）；按指定版本/历史版本
+  回放（接入 `playbook_version`）留作后续。字段/版本模型若变化，只需在
   `application/run_intraday_replay.py` 的映射处适配，领域引擎不硬耦合。
 - **自动规则细节**：入场窗口 `[entry_start, entry_end]` 内、候选池未持有且无在途买单（含当日
   已卖出的票，见 §4.1）时按 `max_positions` 限额入场；退出仅在 `sellable_qty > 0`（T+1 解锁后）
@@ -191,6 +193,8 @@ BUY 账户规则 `check_account_rules`（默认只允许主板，与真实账户
 - **日笔数限制**：`orders_today` 含所有已受理委托（与真实 `check_mandate` 同口径），不区分撤单/成交。
 - **滑点 bps 与 `MatchPlan.slippage` 的分位舍入差**：见 §4.1，不超过 1 个最小价位量级。
 - **概率成交**：回放固定不抽样（确定性），与真实默认开启的贴板 `fill_probability` 存在口径差。
+- **打法版本化回放**：`kind=playbook` 只读 `playbook` 表当前 active 的最新 version；按指定/历史版本
+  （item 634 的 `playbook_version` 表）回放留作后续，可在 application 适配层扩展。
 - **风险提示**：回放结论受样本、覆盖与数据采集范围（M1b 默认关闭、仅 3 秒采集范围票）限制，
   结果仅作研究参考，不构成交易建议。
 
@@ -212,5 +216,5 @@ BUY 账户规则 `check_account_rules`（默认只允许主板，与真实账户
     screen 候选 T→T+1 映射与 `screen.no_candidates`、playbook 读取/未支持键/缺失 `NotFound`、
     `replay.too_large`、`replay.no_trading_days`、超时 `replay.timeout`、compact 截断、`as_of` 来源。
   - `backend/tests/test_intraday_replay_db.py`（隔离 schema 真库集成）：`SqlIntradayReplayMarket`
-    表投影（tick+book 合并、盘口排序过滤、前收回溯、分钟线回退、playbook 最新 active 版本）与
+    表投影（tick+book 合并、盘口排序过滤、前收回溯（含长停牌 75 天）、分钟线回退、playbook 最新 active 版本）与
     `RunIntradayReplay` → SQL 适配器 → 引擎端到端（部分成交、限价拦截、过期、费用）。

@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
 
@@ -25,11 +25,11 @@ from sqlalchemy import (
     Integer,
     Numeric,
     Text,
-    and_,
     column,
-    func,
     select,
     table,
+    true,
+    values,
 )
 
 from app.analysis.application.run_intraday_replay import IntradayReplayMarketPort
@@ -103,7 +103,6 @@ _PLAYBOOK = table(
     column("version", Integer),
 )
 
-_PREV_CLOSE_LOOKBACK_DAYS = 45
 _SESSION_START = time(9, 0)
 _SESSION_END = time(15, 10)
 
@@ -219,28 +218,27 @@ class SqlIntradayReplayMarket(IntradayReplayMarketPort):
         self, trade_date: date, codes: tuple[str, ...]
     ) -> tuple[dict[str, Decimal], dict[str, ReplayInstrument]]:
         prev_closes: dict[str, Decimal] = {}
-        floor_day = trade_date - timedelta(days=_PREV_CLOSE_LOOKBACK_DAYS)
-        last_days = (
-            select(
-                _KLINE_DAILY.c.code.label("code"),
-                func.max(_KLINE_DAILY.c.trade_date).label("prev_day"),
-            )
+        # 前收 = 该日之前最近一个交易日（含更早）的收盘价：不设回溯窗口，长停牌也自然回溯到
+        # 最后一个成交日。按代码 LATERAL 取 `ORDER BY trade_date DESC LIMIT 1`：
+        # 每个代码一次 `kline_daily` 主键 (code, trade_date) 的反向索引扫描（Index Scan
+        # Backward + Limit 1），代价与停牌时长无关，也不扫 `trade_date` 区间。
+        requested = values(column("code", Text), name="requested_codes").data(
+            [(code,) for code in codes]
+        ).alias("requested")
+        last_close = (
+            select(_KLINE_DAILY.c.close)
             .where(
-                _KLINE_DAILY.c.code.in_(codes),
+                _KLINE_DAILY.c.code == requested.c.code,
                 _KLINE_DAILY.c.trade_date < trade_date,
-                _KLINE_DAILY.c.trade_date >= floor_day,
             )
-            .group_by(_KLINE_DAILY.c.code)
-            .subquery()
+            .order_by(_KLINE_DAILY.c.trade_date.desc())
+            .limit(1)
+            .lateral("last_close")
         )
         rows = (
             await self._session.execute(
-                select(_KLINE_DAILY.c.code, _KLINE_DAILY.c.close).join(
-                    last_days,
-                    and_(
-                        _KLINE_DAILY.c.code == last_days.c.code,
-                        _KLINE_DAILY.c.trade_date == last_days.c.prev_day,
-                    ),
+                select(requested.c.code, last_close.c.close).select_from(
+                    requested.join(last_close, true())
                 )
             )
         ).all()
