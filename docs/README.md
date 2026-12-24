@@ -2,7 +2,7 @@
 title: 文档总览（LLM Wiki 入口）
 aliases: [Docs Index, 文档索引, MOC]
 status: living
-updated: 2026-12-21
+updated: 2026-12-25
 tags: [doc/index, domain/shared]
 code_anchor: [docs, scripts/check_docs.py]
 ---
@@ -27,6 +27,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 写策略 / 做历史回测 | [backtest-baseline](backtest-baseline.md) | [backtest-engine](backtest-engine.md) → [testing](testing.md) §四 → [time-semantics](time-semantics.md) |
 | 回测选股条件 / 查 T+N 前向收益与情绪分层 | [screen-backtest](screen-backtest.md) | [mcp-tools](mcp-tools.md) §三之九 → [pattern-screening](pattern-screening.md) → [api-reference](api-reference.md) 选股回测 |
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
+| 评估逐笔 / L2、游资席位或盘口博弈数据（后续可选） | [l2-tick-seat-feasibility](design/l2-tick-seat-feasibility.md) | [data-source-port](data-source-port.md) → [data-model](data-model.md) → [backtest-engine](backtest-engine.md) → [collection-schedule](collection-schedule.md) |
 | 做选股 / 形态筛选 | [pattern-screening](pattern-screening.md) | [glossary](glossary.md) → [data-model](data-model.md) kline 节 → [testing](testing.md) |
 | 改板块水位 / 判板块热度（自身历史基线） | [sector-water-bowl](design/sector-water-bowl.md) | [glossary](glossary.md) 板块水位 → [data-model](data-model.md) 板块节 → [api-reference](api-reference.md) 行情接口 |
 | 让 agent 盘中被动收到突破（盘中全市场扫描） | [live-market-screen](design/live-market-screen.md) | [pattern-screening](pattern-screening.md) → [collection-schedule](collection-schedule.md) → [event-catalog](event-catalog.md) |
@@ -82,6 +83,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [screen-backtest](screen-backtest.md) | 选股回测与 T+N 前向收益：条件 + 日期区间逐日命中 / T+1 开盘→T+N 收盘 / 复权与 excluded 口径 / 情绪分桶 / 限额与只读 |
 | [relative-strength](relative-strength.md) | 个股相对强度 RS：窗口/锚点/基准（一级行业等权或指数）/超额公式 / 分位与位次 / 接口与实测耗时 |
 | [stock-screener-design](design/stock-screener-design.md) | 通用条件选股引擎设计（draft）：字段目录/DSL/双访问层（REST+MCP）/数据底座（估值/ST 历史/财务/复权）/agent 引导与短语翻译/human 选股事件与结构化回调/前端弹窗/P0–P2 切片 |
+| [l2-tick-seat-feasibility](design/l2-tick-seat-feasibility.md) | 逐笔/L2 与游资席位数据可行性（draft 调研，item 638）：交易所 L2/逐笔产品与授权挂牌价 / 龙虎榜与席位披露口径 / Arena 能力边界表（可近似·须换数据·换数据也不等于真实）/ A·B·C 分档建议与未核实清单 |
 
 ### 交易、账务与风控
 
