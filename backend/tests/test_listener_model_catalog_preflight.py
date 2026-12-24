@@ -344,6 +344,7 @@ class _FakeClient:
         *,
         model_catalog_preflight: bool = False,
         model_catalog_refresh_ack_at: float | None = None,
+        local_state: Any = None,
     ) -> dict[str, Any] | None:
         self.heartbeats.append(
             (

@@ -201,6 +201,7 @@ class AgentRepositoryPort(Protocol):
         *,
         status: AgendaStatus | str | None = None,
         result_note_id: int | None = None,
+        auto_closed_at: datetime | None = None,
     ) -> None: ...
 
     async def due_agenda(self, now: datetime) -> list[AgendaItem]: ...
@@ -221,6 +222,16 @@ class AgentRepositoryPort(Protocol):
         expected_count: int,
         reminded_at: datetime,
     ) -> bool: ...
+
+    async def unfulfilled_commitment_agenda(
+        self,
+        *,
+        now: datetime,
+        lookback_start: datetime,
+        limit: int = 200,
+    ) -> list[AgendaItem]:
+        """绑定未取消/未替代承诺、已过执行窗（due_at+execution_window）的议程行。"""
+        ...
 
     async def delete_agenda(self, agenda_id: int) -> None: ...
 

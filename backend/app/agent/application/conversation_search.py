@@ -14,12 +14,13 @@ PostgreSQL 现有能力做子串匹配，**不引入向量/Embedding**。
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
+from app.agent.domain.memory_query import query_terms
 from app.agent.domain.session_digest import VisibleMessage
 from app.agent.domain.session_recall import snippet
 from app.shared.kernel.errors import InvalidArgument, NotFound
@@ -43,6 +44,7 @@ class ConversationSearchRepository(Protocol):
         role: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        queries: Sequence[str] | None = None,
     ) -> list[VisibleMessage]: ...
     async def neighbors(
         self,
@@ -59,13 +61,28 @@ class ConversationSearchRepository(Protocol):
     async def room_owned_by_user(self, *, room_id: int, owner_user_id: UUID) -> bool: ...
 
 
-def hit_dict(hit: VisibleMessage, *, line: str, query: str) -> dict:
+def _matched_snippet(content: str, query: str, terms: Sequence[str] = ()) -> str:
+    """用实际命中的候选词生成片段：口语原句没字面命中时，别退回「开头 160 字」。"""
+    folded = content.casefold()
+    for term in (query, *terms):
+        if term and term.casefold() in folded:
+            return snippet(content, term)
+    return snippet(content, query)
+
+
+def hit_dict(
+    hit: VisibleMessage,
+    *,
+    line: str,
+    query: str,
+    terms: Sequence[str] = (),
+) -> dict:
     return {
         "message_id": hit.seq,
         "role": hit.role,
         "created_at": hit.created_at.isoformat(),
         # 撤回消息只回标识与状态；正文留在原表做审计，读侧一律不下发。
-        "snippet": "" if hit.recalled else snippet(hit.content, query),
+        "snippet": "" if hit.recalled else _matched_snippet(hit.content, query, terms),
         "line": line,
         "conversation_id": hit.conversation_id,
         "room_id": hit.room_id,
@@ -143,6 +160,9 @@ class SearchConversations:
         # 房间线不按 agent 过滤（仓储对 room 线只用 room_id）；私聊线上面已保证有 agent。
         # 占位值是 UUID(int=0)，不会被当成别人的 agent 用。
         search_agent_id = agent_id if agent_id is not None else UUID(int=0)
+        # 轻量归一化 + 小同义短语扩展（`memory_query`）：仍只匹配本来可见的那条线，
+        # 权限/房间归属已在上面校验，仓储查询不改范围过滤。
+        terms = query_terms(query)
         rows = await self.repo.search_messages(
             agent_id=search_agent_id,
             query=query,
@@ -153,12 +173,13 @@ class SearchConversations:
             # 多取一条只用于判断 `has_more`：刚好整除时不能把「没有下一页」报成有。
             limit=limit + 1,
             offset=offset,
+            queries=terms,
         )
         has_more = len(rows) > limit
         rows = rows[:limit]
         items: list[dict] = []
         for row in rows:
-            item = hit_dict(row, line=resolved_line, query=query)
+            item = hit_dict(row, line=resolved_line, query=query, terms=terms)
             if context:
                 around = await self.repo.neighbors(
                     agent_id=search_agent_id,

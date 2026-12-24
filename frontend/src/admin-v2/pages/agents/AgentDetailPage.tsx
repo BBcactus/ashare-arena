@@ -229,6 +229,14 @@ function AgentDetailView({ agentId }: { readonly agentId: AgentId }) {
                 status={detail.status}
                 deletedAt={detail.deleted_at}
               />
+              {detail.listener_conflict_at ? (
+                <StatusBadge tone="warning">多 listener 冲突</StatusBadge>
+              ) : null}
+              {(detail.memory_conflicts ?? []).length > 0 ? (
+                <StatusBadge tone="warning">
+                  记忆冲突 {(detail.memory_conflicts ?? []).length}
+                </StatusBadge>
+              ) : null}
             </>
           ) : undefined
         }

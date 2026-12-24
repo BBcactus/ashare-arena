@@ -67,6 +67,8 @@ import {
   countStaticHashRebuilds,
   eventKindLabel,
   formatDurationMs,
+  nativeMemoryHint,
+  nativeMemoryLabel,
   pickAdjacentTurnPair,
   resumeCapabilityLabel,
   staticSections,
@@ -1010,13 +1012,11 @@ function ContextSessionView({ detail }: { detail: AdminContextSessionDetail }) {
                   </span>
                 ) : null}
                 {detail.session_policy.capabilities ? (
-                  <span className="text-muted-foreground">
-                    原生记忆：
-                    {detail.session_policy.capabilities.native_memory.enabled === "unknown"
-                      ? "未知"
-                      : detail.session_policy.capabilities.native_memory.enabled === "enabled"
-                        ? "已启用"
-                        : "未启用"}
+                  <span
+                    className="text-muted-foreground"
+                    title={nativeMemoryHint(detail.session_policy.capabilities.native_memory)}
+                  >
+                    原生记忆：{nativeMemoryLabel(detail.session_policy.capabilities.native_memory)}
                     {" · 会话恢复："}
                     {resumeCapabilityLabel(
                       detail.session_policy.capabilities.session_recovery.supported ===

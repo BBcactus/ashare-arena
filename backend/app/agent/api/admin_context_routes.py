@@ -221,6 +221,7 @@ async def get_context_session(
                 "transport": latest.get("transport") or "",
                 "resume_supported": latest_session.get("resume_supported"),
                 "resume_method": latest_session.get("resume_method") or "",
+                "native_memory": latest_session.get("native_memory"),
             },
         )
         run_ids = sorted({int(row.run_id) for row in prompts if row.run_id is not None})

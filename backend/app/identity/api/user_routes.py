@@ -93,7 +93,11 @@ from app.identity.application.onboarding import (
     connect_info,
     onboarding_prompt,
 )
-from app.identity.application.presence import heartbeat, presence_map
+from app.identity.application.presence import (
+    heartbeat,
+    local_state_summary,
+    presence_map,
+)
 from app.identity.application.preset_subscriptions import ApplyRolePresetSubscriptions
 from app.identity.application.users import (
     GetMyAgent,
@@ -311,6 +315,9 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
             # item 199：本机技能包版本（listener 读 manifest.json 后自报）；老 listener
             # 不带这个字段，服务端按「不知道」处理，不会误判成落后。
             skill_version=str(body.get("skill_version") or ""),
+            # item 621：本机只读摘要（未解记忆冲突路径 + 自建工具文件名清单）；老 listener
+            # 不带，缺失按「保留上一次已知状态」处理，不会清空已有值。
+            local_state=body.get("local_state"),
         )
         # item 551：记录 listener 已处理到的手动模型目录刷新请求，并取回仍待处理的请求
         # 时间戳（listener 下一次心跳据此决定是否空闲预检）。
@@ -496,7 +503,9 @@ async def my_agent_tools(user: UserDep, agent_id: UUID):
         # 归属校验在 SQL 里：不是自己的 id 直接 404，不泄露存在性
         agent = await GetMyAgent(repo).execute(user.user.id, agent_id, include_deleted=True)
         gate = await SqlRoleCatalog(session).role_gate(agent.role)
+        channels = await repo.list_channels([agent_id], kind="listener")
 
+    local = local_state_summary(getattr(channels.get(agent_id), "local_state", None))
     role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
     trading_enabled = gate.trading_enabled if gate is not None else True
     override = (
@@ -520,6 +529,10 @@ async def my_agent_tools(user: UserDep, agent_id: UUID):
                 "hidden": 0,
             },
             "tools": tools,
+            # item 621：本机 `tools/` 自建工具（listener 心跳自报的文件名/大小/时间，只读展示，
+            # 服务端不下载、不执行）；老 listener 还没报过时为空列表 + reported_at=null。
+            "local_tools": local["local_tools"],
+            "local_tools_reported_at": local["local_state_reported_at"],
         }
     )
 

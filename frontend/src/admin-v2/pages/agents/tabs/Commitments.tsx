@@ -127,6 +127,11 @@ function CommitmentBlock({ view }: { readonly view: CommitmentView }) {
         {requirements ? (
           <p className="text-[11px] text-muted-foreground">{requirements}</p>
         ) : null}
+        {view.commitment.verification_note ? (
+          <p className="text-[11px] text-muted-foreground">
+            {view.commitment.verification_note}
+          </p>
+        ) : null}
         {blockingReasons ? (
           <p className="text-[11px] text-destructive">{blockingReasons}</p>
         ) : null}

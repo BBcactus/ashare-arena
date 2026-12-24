@@ -478,6 +478,7 @@ class ArenaClient:
         *,
         model_catalog_preflight: bool = False,
         model_catalog_refresh_ack_at: float | None = None,
+        local_state: Mapping[str, object] | None = None,
     ) -> dict | None:
         """打一次在线心跳（失败静默：在线只是观测，不影响干活）。
 
@@ -513,6 +514,10 @@ class ArenaClient:
             body["skill_version"] = skill_version
         if model_catalog_refresh_ack_at is not None:
             body["model_catalog_refresh_ack_at"] = float(model_catalog_refresh_ack_at)
+        if local_state is not None:
+            # item 621：本机只读摘要（未解记忆冲突路径 + `tools/` 自建工具清单）；老平台
+            # 认不出该字段直接忽略，不上报时服务端保留上一次已知值。
+            body["local_state"] = dict(local_state)
         progress = {
             int(run_id): int(tokens)
             for run_id, tokens in (run_tokens or {}).items()

@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
 
+from app.agent.domain.native_memory import normalize_native_memory
 from app.agent.domain.ports import ConversationRepositoryPort
 from app.agent.listener.acp.session_reuse import (
     DEFAULT_HANDOFF_TURNS,
@@ -95,7 +96,8 @@ def _capabilities(
       没有上报事实＝unknown，不因为 cli 叫 dsh / claude 就宣称支持或不支持。
       `observed_transport` 优先取最近一轮的 `transport`，没有再看最近一次换会话上报。
       是否启用看账户复用开关。
-    - `native_memory`：仓库没有适配器上报的「原生记忆开关」事实，因此**一律 unknown**，
+    - `native_memory`：只采用适配器只读探测上报的 `observed.native_memory`（由 listener
+      探测 Claude 设置 / Codex features 等可验证信号）；没上报或格式不合法时保持 unknown，
       不因为 cli 叫 claude / codex 就宣称它开了或关了。
     """
     last_switch = settings.get("last_switch")
@@ -137,11 +139,9 @@ def _capabilities(
             "resume_method": resume_method,
             "reason": reason,
         },
-        "native_memory": {
-            "supported": "unknown",
-            "enabled": "unknown",
-            "reason": "客户端原生记忆没有适配器上报的事实，不能从客户端名称推断",
-        },
+        "native_memory": normalize_native_memory(
+            observed.get("native_memory") if isinstance(observed, Mapping) else None
+        ),
     }
 
 

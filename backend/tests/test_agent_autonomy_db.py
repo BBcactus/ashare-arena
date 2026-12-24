@@ -5,7 +5,8 @@
 真 SQL 校验三件事：
 1. `agent_commitment.cadence_weekday` 与 `agenda_item` 逾期计数列真的可写可读；
 2. `RemindOverdueAgenda` 走 `overdue_agenda`（行锁 + 乐观计数）按宽限/间隔/上限补发，
-   `CloseAgenda` 后停止，且周度承诺在派发后补出下一周同周几的议程行；
+   绑定承诺过了执行窗（`due_at + execution_window`）后停止普通提醒并置 done，
+   且周度承诺在派发后补出下一周同周几的议程行；
 3. `SqlEventStore.count_subscription_skips_since` 按 `event.created_at >= since` 与 reason 计数。
 """
 
@@ -19,7 +20,6 @@ import pytest
 from sqlalchemy import text
 
 from app.agent.application.wake import AgendaDispatcher, RemindOverdueAgenda
-from app.agent.application.workspace import CloseAgenda
 from app.agent.domain.commitment import Cadence
 from app.agent.domain.models import AgendaStatus
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
@@ -56,6 +56,7 @@ class LiveSchema:
         from app.core.config import settings
         from app.shared.events.infrastructure.models import (
             Event,
+            EventDelivery,
             SubscriptionSkip,
             WakePolicy,
             WakeQueue,
@@ -82,6 +83,7 @@ class LiveSchema:
                         CommitmentRow.__table__,
                         AgendaRow.__table__,
                         Event.__table__,
+                        EventDelivery.__table__,
                         SubscriptionSkip.__table__,
                         WakePolicy.__table__,
                         WakeQueue.__table__,
@@ -159,6 +161,7 @@ async def test_weekly_commitment_overdue_reminder_loop_uses_real_sql() -> None:
         remind = RemindOverdueAgenda(repo, events)
         # 宽限前不提醒。
         assert await remind.execute(now=DUE + timedelta(seconds=GRACE - 1)) == 0
+        # 仍在执行窗内（due_at + execution_window = DUE + 3600s）：按普通逾期提醒。
         assert await remind.execute(now=DUE + timedelta(seconds=GRACE)) == 1
         row = await repo.get_agenda(first.id)
         assert row is not None
@@ -166,9 +169,13 @@ async def test_weekly_commitment_overdue_reminder_loop_uses_real_sql() -> None:
         assert row.last_overdue_reminded_at == DUE + timedelta(seconds=GRACE)
         # 间隔内不重复提醒。
         assert await remind.execute(now=DUE + timedelta(seconds=GRACE + 60)) == 0
-        assert await remind.execute(now=DUE + timedelta(seconds=GRACE + INTERVAL)) == 1
-        # 达上限（默认 2）后不再提醒。
-        assert await remind.execute(now=DUE + timedelta(seconds=GRACE + 2 * INTERVAL)) == 0
+        # 过了绑定承诺的执行窗（DUE + 5400s > DUE + 3600s）：不再发普通逾期提醒，
+        # 置 done 交给后台核验（commitment-verify）通知 owner（item 622）。
+        assert await remind.execute(now=DUE + timedelta(seconds=GRACE + INTERVAL)) == 0
+        row = await repo.get_agenda(first.id)
+        assert row is not None
+        assert row.status is AgendaStatus.DONE
+        assert row.overdue_reminder_count == 1
         rows = (
             await live.session.execute(
                 text(
@@ -180,15 +187,15 @@ async def test_weekly_commitment_overdue_reminder_loop_uses_real_sql() -> None:
         overdue = [(key, payload) for key, payload in rows if ":overdue:" in key]
         assert [key for key, _ in overdue] == [
             f"agenda_due:{first.id}:overdue:1",
-            f"agenda_due:{first.id}:overdue:2",
         ]
-        assert [payload["reminder_count"] for _, payload in overdue] == [1, 2]
+        assert [payload["reminder_count"] for _, payload in overdue] == [1]
         assert all(payload["overdue"] is True for _, payload in overdue)
-
-        closed = await CloseAgenda(repo).execute(agent_id=AGENT_ID, agenda_id=first.id)
-        assert closed["changed"] is True
-        assert closed["status"] == "done"
-        assert await remind.execute(now=DUE + timedelta(seconds=GRACE + 3 * INTERVAL)) == 0
+        # 超窗后更晚扫描也不会再普通提醒，且不重复建下一次。
+        assert await remind.execute(now=DUE + timedelta(seconds=GRACE + 2 * INTERVAL)) == 0
+        pending = await repo.list_agenda(agent_id=AGENT_ID, status=AgendaStatus.PENDING)
+        assert [(item.commitment_id, item.due_at) for item in pending] == [
+            ("cmt-weekly-db", DUE + timedelta(days=7))
+        ]
 
 
 async def test_wake_budget_signal_once_per_day_real_sql() -> None:

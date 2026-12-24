@@ -64,11 +64,14 @@ class CommitmentBody(BaseModel):
     data_window_start: AwareDateTime | None = None
     data_window_end: AwareDateTime | None = None
     source_message_id: int | None = None
+    reply_message_id: int | None = None
     room_id: int | None = None
 
 
 class RescheduleBody(CommitmentBody):
-    reply_message_id: int | None = None
+    """改期沿用创建体（含 data_window / reply_message_id）。"""
+
+
 
 
 class ReplyBody(BaseModel):
@@ -102,6 +105,7 @@ async def _create(
             data_window_start=body.data_window_start,
             data_window_end=body.data_window_end,
             source_message_id=body.source_message_id,
+            reply_message_id=body.reply_message_id,
             now=now,
         )
         await audit_record(
@@ -114,6 +118,7 @@ async def _create(
                 subject_id=fact["commitment"]["commitment_id"],
                 result="success",
                 detail={
+                    "title": body.title,
                     "cadence": body.cadence.value,
                     "cadence_weekday": body.cadence_weekday,
                     "due_at": body.due_at.isoformat(),

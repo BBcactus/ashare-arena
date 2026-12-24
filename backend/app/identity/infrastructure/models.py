@@ -268,6 +268,9 @@ class BridgeChannel(Base):
     #: 后随心跳上报；服务端拿当前包版本比对，落后就在「我的 agent」/对话页头提示。
     skill_version: Mapped[str | None] = mapped_column(TEXT)
     capabilities: Mapped[list | None] = mapped_column(JSONB)
+    #: listener 心跳带来的本机只读状态摘要（item 621）：未解记忆冲突路径、本机自建工具清单
+    #: （只有名字/大小/修改时间）。不含正文、不执行；老 listener 不报 → NULL。
+    local_state: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

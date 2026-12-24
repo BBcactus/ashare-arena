@@ -169,6 +169,11 @@ export function AgentCommitmentsCard({ agentId }: { agentId: AgentId }) {
                     {commitmentRequirementsText(selected)}
                   </p>
                 ) : null}
+                {selected.commitment.verification_note ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    {selected.commitment.verification_note}
+                  </p>
+                ) : null}
                 {!selected.scheduled &&
                 !selected.commitment.canceled_at &&
                 selected.scheduling_reason_text.length ? (

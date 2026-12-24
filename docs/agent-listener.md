@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-22
+updated: 2026-12-24
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -422,7 +422,7 @@ DSH 官方 ACP adapter（`@deepseek-ai/dsh-acp@0.3.0-rc.4`）的 `usage_update` 
 |---|---|
 | `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{agent-<id>}.lock`，与启动目录、apikey 都无关**（跟着 `--workdir` 走会挡不住换目录双跑；跟着 apikey 指纹走会挡不住重装换 key 双跑，见 §13.6 坑 4）。`agent_id` 未知时先解析身份再抢锁 |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
-| `prompt.py` | 分段 prompt（system 12 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工作区与长期记忆 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / 本轮场景记忆 / owner 持久指令）+ 事件计数提示；**事件正文与主题记忆仍不整包注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉），但已知场景到达时服务端会把「本轮场景记忆」短段（有效核心认知/习惯/约束 + 来源/确认/失效条件，≤8 条、≤1200 字符）直接放进 full 与 resume 的动态 user 输入，不靠模型先调 `memory_scene`；`access=held` 时第 2 段写明「连续竞价与 09:15–09:20、09:25–09:30 两段可挂可撤窗口内限量自主（带 N）+ 不可撤竞价锁与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4）。群聊轮另加条件静态段 `room`（房间名 + 成员 + @ 唤醒规则 + 群聊规则，紧跟 `owner`；payload 无 `room_id` 时不出现），room 指纹进 `rebuild_key`（`docs/design/agent-room-event-hub.md` §3.3） |
+| `prompt.py` | 分段 prompt（system 12 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工作区与长期记忆 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / 本轮场景记忆 / owner 持久指令 / 承诺到点（`commitment_task`）/ 普通逾期议程提醒）；工作区长期记忆规则含「对 owner 答应未来的动作（明早/收盘后/到点帮你做某事）必须当场用 `commitment_add` 或 `wake_schedule` 登记，不能只在回复里说」+ 事件计数提示；**事件正文与主题记忆仍不整包注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉），但已知场景到达时服务端会把「本轮场景记忆」短段（有效核心认知/习惯/约束 + 来源/确认/失效条件，≤8 条、≤1200 字符）直接放进 full 与 resume 的动态 user 输入，不靠模型先调 `memory_scene`；`access=held` 时第 2 段写明「连续竞价与 09:15–09:20、09:25–09:30 两段可挂可撤窗口内限量自主（带 N）+ 不可撤竞价锁与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4）。群聊轮另加条件静态段 `room`（房间名 + 成员 + @ 唤醒规则 + 群聊规则，紧跟 `owner`；payload 无 `room_id` 时不出现），room 指纹进 `rebuild_key`（`docs/design/agent-room-event-hub.md` §3.3） |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
 | `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key-file ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key --workdir ~/.arena-runs` |
 
@@ -470,6 +470,7 @@ payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`）
   `token_billed`，进度列若也计入会让「跑到一半」提前触发日档）。
 - 前端读的是**观测值**：`GET /api/v1/my/agents` 每项带 `online` 与 `last_seen_at`，
   判定 TTL = **90 秒**（心跳 30s × 3）；离线不是故障，只是没人来领唤醒。
+- **本机只读状态随心跳上报（item 621，2.2.29）**：心跳 body 可带 `local_state = {memory_conflicts: [未解冲突路径], local_tools: [{name, size, updated_at}]}`，来自本机 `agent_dir` 的 `*/tools/` 文件名/大小/修改时间与待合并的 `.server.md`（只读、不传正文、不执行，上限 50 个工具 / 20 个冲突）。服务端归一化后存 `bridge_channel.local_state`；`GET /api/v1/my/agents`、`GET /my/agents/{id}` 与 `/my/agents/{id}/tools`、Admin agent 详情/工具接口透出 `local_tools`、`local_tools_reported_at`、`memory_conflicts`；旧版 listener 不报时保持空/上一次值，不显示为已上报。同一 Agent 多个 listener 同时认领时，服务端在 `/wakes/claim` 仍只 `warning`，并按 Agent 600 秒节流写一条 `agent.listener_conflict` 审计；用户端/Admin 读取近 1 小时的记录给出中文提示（仍不做分布式互斥，约束仍是「一个 agent 只跑一个 listener」）。
 - 心跳失败不打断唤醒主循环（仍重试，失效超过 90s 由平台判离线）；但不再全程静默：
   第 1 次失败打 `warning`、连续每 10 次（约 5 分钟）补一条、恢复时打 `info` 报此前连续
   失败次数（item 569，Listener 2.2.16；此前失败只在 `DEBUG`，默认 `INFO` 下零日志）。

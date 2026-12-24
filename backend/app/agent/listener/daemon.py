@@ -33,6 +33,7 @@ from app.agent.domain.model_selection import (
     REFRESH_COOLDOWN_SECONDS,
     invalid_override_message,
 )
+from app.agent.domain.native_memory import unknown_native_memory
 from app.agent.listener import __version__, updater
 from app.agent.listener.acp import (
     arena_mcp_servers,
@@ -75,6 +76,7 @@ from app.agent.listener.acp.session_reuse import (
 )
 from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient, ArenaError
+from app.agent.listener.local_state import collect_local_state
 from app.agent.listener.loop_watchdog import PROBE_INTERVAL_SECONDS, LoopStallWatchdog
 from app.agent.listener.memory_files import (
     build_memory_index,
@@ -83,6 +85,7 @@ from app.agent.listener.memory_files import (
     sync_from_server,
     upload_to_server,
 )
+from app.agent.listener.native_memory_probe import probe_native_memory
 from app.agent.listener.outbox import Outbox, OutboxFlusher
 from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_ACP_NEW,
@@ -956,6 +959,7 @@ class Listener:
                     skill_version=self.skill_version(),
                     model_catalog_preflight=self._model_catalog_preflight_ready(),
                     model_catalog_refresh_ack_at=self._preflight_refresh_ack,
+                    local_state=self._local_state(),
                 )
                 if payload is None:
                     consecutive_failures += 1
@@ -982,6 +986,18 @@ class Listener:
             except Exception:  # noqa: BLE001
                 logger.debug("心跳失败，下轮重试")
             await asyncio.sleep(HEARTBEAT_SECONDS)
+
+    def _local_state(self) -> dict[str, object] | None:
+        """本机只读状态（未解记忆冲突 + `tools/` 自建工具文件名/大小/时间，不读正文不执行）。
+
+        item 621：随心跳上报让用户端/Admin 看得到本地冲突与自建工具；采集失败返回 None
+        （心跳不带该字段，服务端保留上一次已知状态），**不能让观测数据打断心跳**。
+        """
+        try:
+            return collect_local_state(self.config.agent_dir)
+        except Exception:
+            logger.debug("本机只读状态采集失败", exc_info=True)
+            return None
 
     def skill_version(self) -> str:
         """本机技能包版本（心跳自报，服务端据此提示「skill 落后」）。
@@ -2461,6 +2477,11 @@ class Listener:
                 if snapshot
                 else None
             )
+            try:
+                native_memory = await asyncio.to_thread(probe_native_memory, cli)
+            except Exception:  # noqa: BLE001 - 探测是旁路，绝不炸本轮
+                logger.warning("native_memory.probe_failed cli=%s", cli)
+                native_memory = unknown_native_memory()
             on_system_prompt = self._prompt_reporter(
                 channel_state=channel_state,
                 delivery=delivery,
@@ -2488,6 +2509,8 @@ class Listener:
                     # 能力值等传输层握手后由 SystemPromptState 覆盖；新建/续用以实际回调为准。
                     "resume_supported": None,
                     "resume_method": "",
+                    # 原生记忆三态来自适配器只读探测（不按 CLI 名字猜）；见 native_memory_probe.py
+                    "native_memory": native_memory,
                     "transport": active.profile.name,
                     "turns": acp_session_turns,
                     "total_tokens": acp_total_tokens,

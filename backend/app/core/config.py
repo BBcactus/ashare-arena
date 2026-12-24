@@ -302,6 +302,14 @@ class Settings(BaseSettings):
     agenda_overdue_grace_seconds: float = 1800.0
     agenda_overdue_reminder_interval_seconds: float = 3600.0
     agenda_overdue_max_reminders: int = Field(default=2, ge=0)
+    # 承诺后台核验（item 622）：扫绑定议程过了执行窗仍未核验通过（missed/failed/
+    # unproven/partial）的期次，发 `agent.commitment_unfulfilled`（wake_agents=False）
+    # 经事件中枢钩子写站内信通知 owner；不唤醒 agent、不耗预算、不因静默时段丢失。
+    # 同 occurrence+状态去重，周期扫描/重启不刷屏；回看窗之外的历史不主动翻。
+    commitment_verify_enabled: bool = True
+    commitment_verify_scan_interval_seconds: float = 300.0
+    commitment_verify_lookback_hours: float = 168.0
+    commitment_verify_limit: int = Field(default=200, ge=1)
     # 随机主动唤醒（item 265）：非静默时段按指数到达抽签叫醒 agent「主动看盘」。
     # 频率两档都可由 owner 在服务端调（持仓日想更密就调小 mean / 调大 cap）；默认值保持
     # 3 次/日、mean 90min。**不进 budget**：budget 是 agent 自己能写的，防刷不能交给被限流方。
@@ -342,6 +350,11 @@ class Settings(BaseSettings):
     # 「静默期未读 N 条 + 前 M 条明细」。静默里跳过的涨停 / 规则 / 风控通知原先只有一句
     # 「新增 N 条」，agent 不知道哪些是静默积压、该按什么范围取。0 = 关闭补看（不加该段）。
     quiet_backlog_max_items: int = 10
+    # 连续复用会话（不切会话）中途摘要的触发节奏：一条会话线累计新增可见消息达到这个
+    # 数就在下一次普通唤醒登记一次增量摘要（后台 `session-digest` 低优先生成，落
+    # `memory/session/`）。**不是会话长度上限**：超了也不强制换会话；0 = 关闭中途触发，
+    # 只在切会话/轮换时登记。调大 = 更少、更长的摘要；调小 = 更勤、更碎。
+    session_digest_continuous_min_messages: int = 20
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
     # 集合竞价**过程**多帧采集（auction_frame，S3）：09:15–09:25 按 20 秒节律抓全市场

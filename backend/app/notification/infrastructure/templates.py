@@ -35,6 +35,8 @@ NOTIFY_EVENT_TYPES: dict[str, str] = {
     "system.listener_lost": NotificationKind.LISTENER,
     # 唤醒预算耗尽（item 583）：每 agent 每日一条摘要，事件侧按日去重
     "agent.wake_budget_exhausted": NotificationKind.WAKE_BUDGET,
+    # 承诺未核验（item 622）：后台核验发现过了执行窗仍未兑现/无法核实，通知 owner
+    "agent.commitment_unfulfilled": NotificationKind.COMMITMENT,
 }
 
 # 风控事件的规则名（payload.rule 优先，异常暂停自带的规则名更具体）
@@ -282,6 +284,35 @@ def _wake_budget(payload: dict[str, Any]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def _commitment(payload: dict[str, Any]) -> tuple[str, str]:
+    """承诺未核验（item 622）：后台核验发现过了执行窗仍未兑现/无法核实。
+
+    文案说清哪条承诺、原定与截止时间、当前状态与原因；不把自述当核验成功，
+    并注明后续证据补齐时以最新状态为准（不改历史）。
+    """
+    label = _text(payload.get("title"))
+    status = payload.get("status_text") or payload.get("status") or _MISSING
+    reasons = payload.get("reason_text") or payload.get("reasons") or []
+    if isinstance(reasons, str):
+        reasons = [reasons]
+    reason_line = "、".join(str(item) for item in reasons if item) or _MISSING
+    claims = [str(item) for item in payload.get("claims") or [] if item]
+    lines = [
+        f"承诺：{label}（{_text(payload.get('commitment_id'))}）",
+        f"原定时间：{_text(payload.get('occurrence_at'))}，截止 {_text(payload.get('deadline'))}",
+        f"当前状态：{status}（已核验：{_text(payload.get('verified'))}）",
+        f"原因：{reason_line}",
+        f"自称/声明：{'、'.join(claims) if claims else _MISSING}",
+        (
+            "说明：过了执行窗仍未拿到可核验证据，仅自称完成不算核验通过；"
+            "后续证据补齐时以 commitment_list / 承诺页的最新状态为准（不改写历史）"
+        ),
+        "去重：同一承诺的同一期次与状态只通知一次；此信号不唤醒 agent、不消耗唤醒预算",
+    ]
+    title = f"[承诺核验] {_agent_name(payload)} 承诺未核验通过：{label}"
+    return title, "\n".join(lines)
+
+
 def _test(payload: dict[str, Any]) -> tuple[str, str]:
     """管理端手动的链路自检。
 
@@ -309,6 +340,7 @@ _RENDERERS: dict[str, Callable[[dict[str, Any]], tuple[str, str]]] = {
     NotificationKind.LISTENER.value: _listener,
     NotificationKind.SYSTEM_ALERT.value: _system_alert,
     NotificationKind.WAKE_BUDGET.value: _wake_budget,
+    NotificationKind.COMMITMENT.value: _commitment,
     NotificationKind.TEST.value: _test,
 }
 

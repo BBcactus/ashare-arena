@@ -4,6 +4,8 @@
 `MemoryDocument`，再按关键词 / tags / status 过滤。口径：
 
 - 关键词：子串匹配（case-insensitive），命中**标题 / description / 正文**任一即入选；
+  查询先经 `memory_query.query_terms` 做轻量归一化（去口语虚词）与小同义短语扩展，
+  仍是字面匹配、有界候选，不是语义检索 / 向量；
 - tags：多标签 **AND**（全部命中才算），大小写不敏感；
 - status：默认只回 `active`——`archived` / `outdated` / `superseded` 的结论不再当现行依据；
 - 排序：score 降序（标题命中 5 / description 命中 3 / 正文命中次数封顶 10），同分按 path；
@@ -18,6 +20,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
+from app.agent.domain.memory_query import query_terms
 from app.shared.kernel.errors import InvalidArgument
 
 #: `docs/agent-memory.md` 的状态档；`superseded` 只由会话摘要产生（被更新的重叠区间替代）。
@@ -185,7 +188,10 @@ def search_memory_documents(
     wanted_status = _parse_filter_status(status)
     wanted_tags = _parse_tags(tags)
 
-    pattern = re.compile(re.escape(keyword), re.IGNORECASE)
+    terms = query_terms(keyword)
+    patterns = [
+        re.compile(re.escape(term), re.IGNORECASE) for term in terms
+    ]
     hits: list[MemoryHit] = []
     for doc in documents:
         if doc.status != wanted_status:
@@ -194,16 +200,24 @@ def search_memory_documents(
             {tag.casefold() for tag in doc.tags}
         ):
             continue
-        title_match = pattern.search(doc.title) is not None
-        description_match = pattern.search(doc.description) is not None
-        body_matches = len(pattern.findall(doc.body))
-        if not (title_match or description_match or body_matches):
+        best_score = 0
+        best_pattern: re.Pattern[str] | None = None
+        for pattern in patterns:
+            title_match = pattern.search(doc.title) is not None
+            description_match = pattern.search(doc.description) is not None
+            body_matches = len(pattern.findall(doc.body))
+            if not (title_match or description_match or body_matches):
+                continue
+            score = (
+                (TITLE_SCORE if title_match else 0)
+                + (DESCRIPTION_SCORE if description_match else 0)
+                + min(body_matches, MAX_BODY_SCORE)
+            )
+            if score > best_score:
+                best_score = score
+                best_pattern = pattern
+        if best_pattern is None:
             continue
-        score = (
-            (TITLE_SCORE if title_match else 0)
-            + (DESCRIPTION_SCORE if description_match else 0)
-            + min(body_matches, MAX_BODY_SCORE)
-        )
         hits.append(
             MemoryHit(
                 path=doc.path,
@@ -214,8 +228,8 @@ def search_memory_documents(
                 status=doc.status,
                 updated=doc.updated,
                 related=doc.related,
-                snippet=_snippet(doc, pattern),
-                score=score,
+                snippet=_snippet(doc, best_pattern),
+                score=best_score,
             )
         )
     hits.sort(key=lambda hit: (-hit.score, hit.path))

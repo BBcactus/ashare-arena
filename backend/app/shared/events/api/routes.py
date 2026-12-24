@@ -36,6 +36,7 @@ from app.identity.api.deps import (
 from app.identity.application.presence import (
     listener_capability_gap,
     note_claim_listener,
+    note_listener_conflict_audit,
 )
 from app.identity.domain.models import AgentStatus
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
@@ -800,6 +801,26 @@ async def claim_wakes(
                     listener,
                     others,
                 )
+                # item 621：只在日志里看不到双跑，用户端/Admin 也看不到。
+                # 节流落一条审计（只提示、不做互斥），由 presence_map 汇总最近 1 小时。
+                if agent_id is not None and note_listener_conflict_audit(
+                    agent_id, listener, others
+                ):
+                    await audit_record(
+                        session,
+                        AuditRecord(
+                            actor_type="system",
+                            actor_id="wake.claim",
+                            action="agent.listener_conflict",
+                            subject_type="agent",
+                            subject_id=str(agent_id),
+                            result="success",
+                            detail={
+                                "listener": listener[:80],
+                                "peers": [str(item)[:80] for item in others[:10]],
+                            },
+                        ),
+                    )
             # 认领方缺能力 = 这一轮收尾会静默降级（典型：旧版 listener 报不出 token 用量，
             # 服务端只能记 token_measured=false + 估算入账，账上完全看不出「跑的是旧进程」，
             # 只能翻机器进程表才查得出来——item 183）。认领这一刻留痕，降级才有据可查。

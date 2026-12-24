@@ -22,7 +22,10 @@ from app.agent.application.chat import ListMessages
 from app.agent.application.disciplines import PrepareSceneContext
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.prompt_report import ReportPrompt
-from app.agent.application.session_digest import EnqueueSessionDigest
+from app.agent.application.session_digest import (
+    EnqueueContinuousDigest,
+    EnqueueSessionDigest,
+)
 from app.agent.application.session_settings import NEW_SESSION_REASON
 from app.agent.domain.models import AgendaStatus
 from app.agent.domain.session_recall import (
@@ -68,6 +71,7 @@ from app.agent.listener.prompt import (
     wake_context,
 )
 from app.agent.listener.session_policy import context_refresh_text, parse_policy
+from app.core.config import settings as app_settings
 from app.identity.application.agent_environment import (
     contest_rows,
     environment_snapshot,
@@ -501,18 +505,32 @@ async def issue_prompt(
         )
     # 切会话时**只登记**摘要区间，不等生成：cutoff 用该线最新可见消息（后台唤醒可能没有
     # message_id，交接卡边界才用它）。真正的摘要在调度器里低优先跑，失败不阻塞交接。
-    if memory_enabled and (digest_reason or decision_reason):
+    # 连续复用没有切换点：普通唤醒也看一眼累计新增消息，到阈值才登记一次增量摘要
+    # （`EnqueueContinuousDigest`），不强制换会话、不限制长度。
+    if memory_enabled:
         # 摘要登记是派生材料的「待办」，失败只记日志：交接卡和本轮 prompt 必须照发。
         try:
             digest_repo = SqlSessionDigestRepository(session)
-            cutoff = await digest_repo.latest_seq(agent_id=agent.id, line=line)
-            if cutoff:
-                await EnqueueSessionDigest(digest_repo).execute(
+            room_id = int(room.room_id) if room is not None else None
+            visibility = "room" if room is not None else "private"
+            if digest_reason or decision_reason:
+                cutoff = await digest_repo.latest_seq(agent_id=agent.id, line=line)
+                if cutoff:
+                    await EnqueueSessionDigest(digest_repo).execute(
+                        agent_id=agent.id,
+                        line=line,
+                        room_id=room_id,
+                        visibility=visibility,
+                        cutoff_seq=cutoff,
+                        now=now,
+                    )
+            else:
+                await EnqueueContinuousDigest(digest_repo).execute(
                     agent_id=agent.id,
                     line=line,
-                    room_id=int(room.room_id) if room is not None else None,
-                    visibility="room" if room is not None else "private",
-                    cutoff_seq=cutoff,
+                    room_id=room_id,
+                    visibility=visibility,
+                    min_messages=app_settings.session_digest_continuous_min_messages,
                     now=now,
                 )
         except Exception:
@@ -775,20 +793,23 @@ async def issue_prompt(
 
 
 def _trigger_text(payload: dict) -> str:
-    """本轮唤醒的触发文本：群聊 `content`，私聊可能是合并后的 `directives`。"""
+    """本轮唤醒的触发文本：群聊 `content`、私聊合并后的 `directives`，或议程/自触发字段。"""
     content = payload.get("content")
     if isinstance(content, str) and content.strip():
         return content
+    parts: list[str] = []
+    for field in ("question", "title", "body", "reason"):
+        value = payload.get(field)
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
     directives = payload.get("directives")
     if isinstance(directives, list):
-        parts: list[str] = []
         for item in directives:
             if isinstance(item, str):
                 parts.append(item)
             elif isinstance(item, dict) and isinstance(item.get("content"), str):
                 parts.append(item["content"])
-        return "\n".join(part for part in parts if part.strip())
-    return ""
+    return "\n".join(part for part in parts if part.strip())
 
 
 async def _recall_section(

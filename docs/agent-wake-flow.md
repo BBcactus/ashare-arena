@@ -227,7 +227,7 @@ flowchart LR
 - **幂等三层**：①`agenda_item` 那条从 `pending` 改 `due` 与发事件同事务；②事件的 `dedupe_key` 是
   `事件类型 + agent + 当天该分钟`（`schedule_dedupe_key`），同日同时点重复声明只落一条事件；
   ③重启后只捞 `status=pending` 的议程，已 `due` 的不会再发。
-- **逾期提醒闭环**：到期议程被派发后仍为 `due` 且未 `agenda_done`，`main.py` 挂的周期作业 `agenda-overdue-remind`（`RemindOverdueAgenda`，默认每 60 秒扫一次）会再次发 `agent.agenda_due` 唤醒所属 Agent。提醒门槛：`due_at <= now - grace`（默认 1800 秒），距上次提醒至少 `interval`（默认 3600 秒），每条议程最多 `max_reminders` 次（默认 2 次；0 表示关闭），可按 `ARENA_AGENDA_OVERDUE_*` 配置；同一议程同一次序号 dedupe `agenda_due:{agenda_id}:overdue:{N}`，每个扫描周期上限 100 条（`FOR UPDATE SKIP LOCKED` + 乐观序号更新）。提醒载荷带 `overdue=true`、`reminder_count`、`original_due_at`、`grace_seconds`。议程被 `agenda_done` 收尾、静默/`;nowake`、取消/替代的承诺或工具被撤权时不再提醒（后两类直接收尾，工具撤权会为可循环承诺补排下一次）；`agenda_item.overdue_reminder_count` / `last_overdue_reminded_at` 持久化进度，重启不重发。`wake_budget` 耗尽时提醒事件仍按原规则落库并记跳过，不会绕过预算。
+- **逾期提醒闭环**：到期议程被派发后仍为 `due` 且未 `agenda_done`，`main.py` 挂的周期作业 `agenda-overdue-remind`（`RemindOverdueAgenda`，默认每 60 秒扫一次）会再次发 `agent.agenda_due` 唤醒所属 Agent。提醒门槛：`due_at <= now - grace`（默认 1800 秒），距上次提醒至少 `interval`（默认 3600 秒），每条议程最多 `max_reminders` 次（默认 2 次；0 表示关闭），可按 `ARENA_AGENDA_OVERDUE_*` 配置；同一议程同一次序号 dedupe `agenda_due:{agenda_id}:overdue:{N}`，每个扫描周期上限 100 条（`FOR UPDATE SKIP LOCKED` + 乐观序号更新）。提醒载荷带 `overdue=true`、`reminder_count`、`original_due_at`、`grace_seconds`。议程被 `agenda_done` 收尾、静默/`;nowake`、取消/替代的承诺或工具被撤权时不再提醒（后两类直接收尾，工具撤权会为可循环承诺补排下一次）；`agenda_item.overdue_reminder_count` / `last_overdue_reminded_at` 持久化进度，重启不重发。`wake_budget` 耗尽时提醒事件仍按原规则落库并记跳过，不会绕过预算。**绑定承诺的议程过了执行窗**（`now > due_at + commitment.execution_window`）后，`RemindOverdueAgenda` 不再发普通逾期提醒，而是把该议程置 `done` 并照常为周期承诺补下一次（`_ensure_next_for`）；这一次仍未兑现（missed/failed/unproven/partial）由后台核验作业 `commitment-verify` （`VerifyCommitments`，默认每 300 秒、回看 `commitment_verify_lookback_hours`=168 小时）判定后发 `agent.commitment_unfulfilled`（`wake_agents=False`，不唤醒、不耗预算）→ 站内信 `commitment` 通知 owner。普通未绑定承诺的议程不适用 deadline 截断，行为不变。
 - **降级**：若某事件类型后来从 catalog 移除，`AgendaDispatcher` 打 warning 并按普通议程发 `agent.agenda_due`，
   宁可多叫一次也不静默丢唤醒。
 - **边界**：`backend/app/system/**/scheduler.py` 里既有的采集调度（涨停池 15:05、龙虎榜 17:00–20:00 窗口轮询等）不受影响，
@@ -502,6 +502,7 @@ listener 从 claim 取得触发事实、会话号和当次权限，再调用身�
 - 其他近期事件只提示增量与 `event_list` 查询入口。进程内游标记录上轮见过的最大事件 ID，窗口最多 10 条。desk 和笔记由 Agent 按需读取，记忆文件在有索引时提供入口。
 - 承诺到点（`agent.agenda_due` 且 payload 带 `commitment_id`）在 full 与 resume 都追加「## 本轮任务：兑现承诺」动态段：标题、一次/每交易日/每周周X（payload 的 `cadence_weekday` 1=周一…7=周日）、北京时间截止、议程 id、必须实际调用的只读工具与必须落库的产物；明确自称完成、`agenda_done`、`wake_done`、只写文件都不算完成。普通议程没有该字段，整段不出现。
 - 到期未收尾的议程提醒（`agent.agenda_due` 且 payload `overdue=true`）：普通议程追加「逾期议程提醒」段（提醒序号/原到期时间 + 调 `agenda_done` 收尾的引导）；承诺议程仍走上面的兑现承诺段，并显示这是第几次逾期提醒（`reminder_count`）。
+- 没设 `required_tools` / `required_artifacts` 的承诺：兑现承诺段明说收尾只能靠自述（`agenda_done` / `wake_done`）、无法证据核验，这个事实对 owner 可见；跨轮记忆规则新增一条「对 owner 答应未来的动作必须当场用 `commitment_add` / `wake_schedule` 登记，不能只在回复里说」。
 - 静态段由传输能力决定如何注入。全量长度检查由 `ARENA_PROMPT_MAX_CHARS` 配置（默认 100,000 字符）；实际快照可在运行账的 Prompt 审计中查看。[Prompt 管理](prompt-management.md)
 
 #### 4.1.1 场景记忆：从 #529 实测缺口到本链路（2026-12-17）

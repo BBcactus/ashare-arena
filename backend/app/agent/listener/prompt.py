@@ -1134,6 +1134,11 @@ def _workspace_section(ctx: WakeContext) -> str:
             ("- 未来某时点要处理的事 → 到时要回答具体问题用 `agenda_add`，只是到点叫醒用 "
             "`wake_schedule`；议程处理完用 `agenda_done`，有结论先 `note_add` 再把 "
             "result_note_id 挂上。"),
+            ("- 对 owner 答应未来的动作（明早 / 收盘后 / 到点帮你做某事）→ 必须当场登记，"
+            "不能只在回复里说：要留可核验执行证据用 `commitment_add` 写清 required_tools / "
+            "required_artifacts（先用 `commitment_tools` 查已授权工具，没有证据要求时只能 "
+            "agenda_done 自述收尾），只是到点叫醒用 `wake_schedule`；没登记就说过的话系统不会"
+            "在到点提醒或核验。"),
             ("- 值得留档的报告、复盘 → 写进 `outputs/` 并用 `output_write` 上传；"
             "回看用 `output_list` / `output_read`。不要用聊天消息代替档案。"),
             "- 不写进记忆：密钥、下单 / 成交流水、会很快过期的盘口数字（平台已有记录，工具能查）。",
@@ -2200,8 +2205,9 @@ def _memory_housekeeping(ctx: WakeContext) -> str:
         "才打开正文细看；`status: outdated` / `archived` 的默认不再当现行结论。不要每天全量翻。\n"
         "2. **逐条判断**（只对需要整理的主题）：它现在还成立吗？是否已被后来的结论替代？是否与"
         "另一条矛盾？是否只是当天行情、交易流水或临时猜测（这类内容不该留在长期记忆）？\n"
-        "3. **处置**：删除失效条目并删索引行；把不再活跃的主题移到 `memory/archive/<topic>.md`，"
-        "`status: archived`，索引标「已归档」；已知过期但暂时没法重写的，`status: outdated`，"
+        "3. **处置**：删除失效条目并删索引行；把**因不成立、被证伪、适用条件消失或被替代**的主题"
+        "移到 `memory/archive/<topic>.md`，`status: archived`，索引标「已归档」；只是最近没被引用"
+        "（冷门不等于失效）不归档、不删，留着；已知过期但暂时没法重写的，`status: outdated`，"
         "并写明替代结论；同义条目合并，矛盾的只留经得起核对的一条，注明依据与日期，"
         "并把指向旧 slug 的 `[[link]]` 重定向到保留的那条。删主题时清掉其它文件里指向它的 `[[link]]`。\n"
         "4. **维护 frontmatter / 索引**：动过正文的主题把 `updated` 改成当天，`related` 与正文互引"
@@ -2435,8 +2441,10 @@ def _commitment_task(ctx: WakeContext) -> str:
         )
     else:
         lines.append(
-            "- 这条承诺没有指定工具；按任务本身执行，但要留下本轮可核验的结果，"
-            "不能只用文字宣称完成。"
+            "- 这条承诺没有指定 required_tools / required_artifacts：收尾只能靠自述"
+            "（agenda_done / wake_done），无法证据核验；这个事实会对 owner 可见。"
+            "本轮仍要按任务本身执行并留下可复核的结果，不能只用文字宣称完成；"
+            "以后这类任务请在建承诺时写清 required_tools / required_artifacts。"
         )
     if artifacts:
         lines.append(
@@ -2708,15 +2716,32 @@ def _session_memory(ctx: WakeContext, memory_index: str) -> PromptSection:
 
 #: 平台已知动作 → 场景（确定性映射，系统入口赋值；不让模型自己决定要不要触发）。
 #: 盘前/开盘/竞价唤醒按 `buy` 准备（买前要用的核心认知/检查习惯）；
-#: 复盘由平台结构化复盘事件与自排复盘节律触发；选股请求由选股事件触发。
+#: 复盘由平台结构化复盘事件、自排复盘节律与收盘记录触发；选股请求由选股事件触发。
+#: 刻意**不**映射：`schedule.housekeeping`（整理记忆、不交易）、`schedule.research`（调研不等于
+#: 选股/下单）、`agent.proactive_glance`（随机看盘，没有具体动作意图）。这些唤醒不注入场景
+#: 习惯，避免无动作轮被塞进交易纪律。
 SCENE_EVENT_TYPES: dict[str, str] = {
     TRADING_REVIEW_EVENT_TYPE: SCENE_REVIEW,
     "schedule.reflect": SCENE_REVIEW,
+    "schedule.close": SCENE_REVIEW,
     "human.screen_request": SCENE_SCREEN,
     "schedule.pre_plan": SCENE_BUY,
     "schedule.open": SCENE_BUY,
     "schedule.auction": SCENE_BUY,
 }
+
+#: 唤醒载荷里当「触发文本」做意图识别的自定义事件：对话/群聊消息，以及平台议程到点
+#: （含承诺到点）与 agent 自触发（`agent.self_trigger`）。后者之前被当成「非对话事件」
+#: 直接返回空场景，导致「到点提醒里写着复盘/买入」这类正常唤醒用不上已确认习惯。
+SCENE_TEXT_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "human.directive",
+        "room.mention",
+        "room.digest",
+        "agent.agenda_due",
+        "agent.self_trigger",
+    }
+)
 
 #: 自然语言唤醒里**明确**表达场景意图的词；泛聊（没命中/被否定）不盲注。
 SCENE_INTENT_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -2845,22 +2870,30 @@ SCENE_MEMORY_MAX_CHARS = 1200
 
 
 def _wake_text(payload: Any) -> str:
-    """唤醒 payload 的触发文本（群聊 content 或合并后的 directives）。"""
+    """唤醒 payload 的触发文本（群聊 content、合并后的 directives，或议程/自触发字段）。
+
+    议程到点（`agent.agenda_due`）的 issue 写在 `question`（承诺到点写 topic/reason 的
+    `title`，逾期提醒还带 `body`）；`agent.self_trigger` 带 `reason`。这些事件没有
+    `content`/`directives`，只认前两者会漏掉正常的「帮我复盘」「到点买入」意图。
+    """
     if not isinstance(payload, Mapping):
         return ""
     content = payload.get("content")
     if isinstance(content, str) and content.strip():
         return content.strip()
+    parts: list[str] = []
+    for key in ("question", "title", "body", "reason"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
     directives = payload.get("directives")
     if isinstance(directives, list):
-        parts: list[str] = []
         for entry in directives:
             if isinstance(entry, str):
                 parts.append(entry)
             elif isinstance(entry, Mapping) and isinstance(entry.get("content"), str):
                 parts.append(entry["content"])
-        return "\n".join(part for part in parts if part.strip())
-    return ""
+    return "\n".join(part for part in parts if part.strip())
 
 
 def _keyword_is_negated(clause: str, keyword_start: int) -> bool:
@@ -2913,7 +2946,7 @@ def scenes_for_wake(event_type: str | None, payload: Any = None) -> tuple[str, .
     name = str(event_type or "").strip()
     if name in SCENE_EVENT_TYPES:
         return (SCENE_EVENT_TYPES[name],)
-    if name not in {"human.directive", "room.mention", "room.digest"}:
+    if name not in SCENE_TEXT_EVENT_TYPES:
         return ()
     text = _wake_text(payload).lower()
     if not text:

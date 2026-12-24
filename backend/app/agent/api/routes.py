@@ -140,6 +140,7 @@ from app.agent.domain.models import (
     WatchSource,
 )
 from app.agent.domain.outputs import MAX_OUTPUT_TITLE_CHARS, OUTPUT_KINDS, OUTPUT_VISIBILITIES
+from app.agent.domain.verbal_commitment import verbal_commitment_signal
 from app.agent.infrastructure.chat_queue_repository import SqlChatQueueRepository
 from app.agent.infrastructure.feed_repository import SqlAgentActionRepository
 from app.agent.infrastructure.model_selection import SqlModelSelectionRepository
@@ -2468,10 +2469,27 @@ async def set_acp_reuse(body: AcpReuseBody, identity: OwnerIdentityDep):
 
 @router.get("/agent/session-policy")
 async def get_session_policy(identity: AgentIdentityDep):
-    """有效会话策略 + 最近一次换会话原因（用户端与 listener 共读）。"""
+    """有效会话策略 + 最近一次换会话原因（用户端与 listener 共读）。
+
+    能力区带最近一轮上报的 `native_memory` / 会话恢复观察；没有事实时仍是 unknown。
+    """
     async with session_scope() as session:
-        fact = await GetSessionPolicy(SqlConversationRepository(session)).execute(
-            agent_id=identity.agent.id, cli=_agent_cli(identity)
+        repo = SqlConversationRepository(session)
+        observation = await repo.latest_prompt_observation(agent_id=identity.agent.id)
+        observed = (
+            {
+                "transport": observation["transport"],
+                "resume_supported": observation["resume_supported"],
+                "resume_method": observation["resume_method"],
+                "native_memory": observation["native_memory"],
+            }
+            if observation is not None
+            else None
+        )
+        fact = await GetSessionPolicy(repo).execute(
+            agent_id=identity.agent.id,
+            cli=_agent_cli(identity) or (observation or {}).get("cli") or None,
+            observed=observed,
         )
     return ok(fact=fact, evidence="agent_conversation.session_policy/session_last_switch")
 
@@ -2850,6 +2868,46 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
                 },
             ),
         )
+        # 口头承诺最小兜底（item 622）：助手回复里承诺了未来动作、本轮却没调登记
+        # 工具（commitment_add / wake_schedule / agenda_add）时，只落一条审计 + 告警
+        # 日志让 owner/Admin 可见；不拦消息、不改业务结果、不做 LLM 解析。
+        reply = fact.get("message")
+        reply_text = (
+            str(reply.get("content") or "") if isinstance(reply, dict) else ""
+        )
+        # 「本轮」= 该 batch 已落库的全部事件（含先前 POST 的工具调用；reset 之后口径
+        # 由 AppendTurnEvents 统一算好），不能只看本次请求的 turn_events。
+        signal = verbal_commitment_signal(
+            reply_text=reply_text,
+            tool_names=[str(name) for name in (fact.get("tool_names") or [])],
+        )
+        if signal is not None:
+            logger.warning(
+                "口头承诺未登记：agent=%s batch=%s sentence=%s",
+                agent_id,
+                batch_id,
+                signal["sentence"],
+            )
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="agent",
+                    actor_id=str(agent_id),
+                    action="commitment.verbal_unregistered",
+                    subject_type="agent_conversation",
+                    subject_id=str(fact["conversation_id"]),
+                    trace_id=get_trace_id(),
+                    result="success",
+                    detail={
+                        "batch_id": batch_id,
+                        "message_id": (
+                            reply.get("id") if isinstance(reply, dict) else None
+                        ),
+                        "sentence": signal["sentence"],
+                        "note": signal["note"],
+                    },
+                ),
+            )
         # S3：出网 = 安全事件，纯读也记（「纯读不记审计」的唯一例外）。逐次调用落一条，
         # 与 turn.events 分开，便于按 action 过滤出「所有出网记录」。
         for call in egress_calls:

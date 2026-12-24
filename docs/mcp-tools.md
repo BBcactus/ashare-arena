@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-21
+updated: 2026-12-24
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -541,7 +541,7 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 - `watch_create.code`：6 位个股 / 指数短键 / `market`；其它 400 不落库，非个股 `conditions` 必填。
 - `watch_create.conditions`：阈值 `{metric,op,value}`（多条 AND；个股另有 `volume_ratio`）与事件 `{event}`（仅个股，多条 OR，可混用）：`first_seal/re_seal/broken_board/seal_ratio_drop`，状态派生、跨日重置、每事件每日一次；详见 glossary watch。
 - 自省类工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
-- `memory_search` 只搜 `memory/**/*.md` 主题记忆（不含 `MEMORY.md` 索引、`AGENTS.md` / `SOUL.md` 工作区约定、`*.server.md` 冲突副本）；status 缺省 `active`，传 `archived` / `outdated` / `superseded` 才回看旧结论（最后一项只出现在摘要）；空 `items` 表示没记过这件事，不是接口错误。关键词匹配是**确定性**的（子串，不做语义/向量检索），同样查询永远同样结果。会话摘要在 `memory/session/`，默认索引与主题检索都**不**包含它；显式 `source=session` 才查（摘要只是派生材料，原话用 `session_search`）。
+- `memory_search` 只搜 `memory/**/*.md` 主题记忆（不含 `MEMORY.md` 索引、`AGENTS.md` / `SOUL.md` 工作区约定、`*.server.md` 冲突副本）；status 缺省 `active`，传 `archived` / `outdated` / `superseded` 才回看旧结论；空 `items` 表示没记过这件事，不是接口错误。关键词匹配是**确定性**的（子串+轻量归一化/同义短语，不做语义/向量检索），同样查询永远同样结果。会话摘要在 `memory/session/`，默认索引与主题检索都**不**包含它；显式 `source=session` 才查（摘要只是派生材料，原话用 `session_search`）。
 - `session_search` 的服务端作用域先于关键词：私聊只查当前 agent 自己的 `chat_message`，群聊先校验「房间属于该 owner 且 agent 是成员」，缺失/伪造 `room_id` 一律 404；`since`/`until` 是消息时间边界，`role` 只接受 `user`/`agent`，`limit` ≤50、`context` 0–2。
 - `watchlist_get.source`=`agent|user`（省略=全部）；`include_expired=false` 只回未过期项，`true` 连过期历史（补建查重用）。
 - `agenda_list.include_closed=false` 先取满 200 条再滤已关闭项、裁到 `limit`；`status` 仅 `pending|due|done|dropped`；due 项看 `overdue_reminder_count` / `last_overdue_reminded_at`，处理完须 `agenda_done`，否则按间隔再提醒（有上限）。
@@ -577,8 +577,8 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 103 | `commitment_add` | title, due_at, cadence=once, cadence_weekday?, required_tools?, required_artifacts?, execution_window_seconds=3600, source_message_id? | 排一条**可核验**承诺：到点必须实际调用指定只读工具 / 产出指定产物才算完成。`cadence=once` 必须落在交易日；`every_trading_day` 每个交易日单独排一次；`weekly` 必须带 `cadence_weekday`（ISO 1=周一…7=周日），按 `due_at` 的北京时刻每周该周几触发一次，首次取不早于 `due_at` 上海日期的配置周几、遇非交易日顺延下一交易日，下一次从下一周配置周几重算（已取消/替代的承诺不再投）。`cadence_weekday` 非 `weekly` 传了会被拒（`commitment.invalid_cadence_weekday`）。`required_tools` 只认已登记内置只读工具与 owner 已授权自建工具（先查 `commitment_tools`），未授权 403 `commitment.tool_not_authorized`。返回 `scheduled/next_trigger_at/scheduling_status/reasons/reason_text/agenda_id`；**`scheduled=false` 时不能说「已安排」** |
-| 104 | `commitment_list` | limit=20（1–100） | 我的承诺 + 每次到点的履约判定：`items[].commitment` + `occurrences[]`（`status`/`status_text`/`reason_text`/`run_ids`/`tool_call_ids`/`artifact_ids`/`verified`）。声明、`wake_done=acted`、`agenda_done`、自由文本、过往同名调用都不能单独把一次履约抬成 `fulfilled`；证据轨迹不可用给 `unproven`，不伪造成 `missed`。指定工具要核对工具名 + 本轮成功结果且配对；**承诺声明了数据窗**时另要求当次 `data_as_of` 存在且在窗内，未声明数据窗（MCP `commitment_add` 默认）不强制 `as_of`，`memory_search` 等无事实时点的只读工具凭本轮成功调用即可算数 |
+| 103 | `commitment_add` | title, due_at, cadence=once, cadence_weekday?, required_tools?, required_artifacts?, execution_window_seconds=3600, source_message_id?, data_window_start?, data_window_end?, reply_message_id? | 排一条**可核验**承诺：到点必须实际调用指定只读工具 / 产出指定产物才算完成。`cadence=once` 必须落在交易日；`every_trading_day` 每个交易日单独排一次；`weekly` 必须带 `cadence_weekday`（ISO 1=周一…7=周日），按 `due_at` 的北京时刻每周该周几触发一次，首次取不早于 `due_at` 上海日期的配置周几、遇非交易日顺延下一交易日，下一次从下一周配置周几重算（已取消/替代的承诺不再投）。`cadence_weekday` 非 `weekly` 传了会被拒（`commitment.invalid_cadence_weekday`）。`required_tools` 只认已登记内置只读工具与 owner 已授权自建工具（先查 `commitment_tools`），未授权 403 `commitment.tool_not_authorized`。返回 `scheduled/next_trigger_at/scheduling_status/reasons/reason_text/agenda_id` 与 `note`；**`scheduled=false` 时不能说「已安排」**。`data_window_start`/`data_window_end` 可选且成对（声明核验的数据时点窗，与 `commitment_list` 的 `data_window` 同口径）；`reply_message_id` 可选（直接绑定本 agent 的答复消息，也可留空后用 `commitment_reply` 补绑）。`required_tools`/`required_artifacts` 都省略时不拒收，但 `note` 会明说这条承诺只能靠自述收尾（`declared_done`）、无法证据核验 |
+| 104 | `commitment_list` | limit=20（1–100） | 我的承诺 + 每次到点的履约判定：`items[].commitment` + `occurrences[]`（`status`/`status_text`/`reason_text`/`run_ids`/`tool_call_ids`/`artifact_ids`/`verified`）。声明、`wake_done=acted`、`agenda_done`、自由文本、过往同名调用都不能单独把一次履约抬成 `fulfilled`；证据轨迹不可用给 `unproven`，不伪造成 `missed`。指定工具要核对工具名 + 本轮成功结果且配对；**承诺声明了数据窗**时另要求当次 `data_as_of` 存在且在窗内，未声明数据窗（MCP `commitment_add` 默认）不强制 `as_of`，`memory_search` 等无事实时点的只读工具凭本轮成功调用即可算数；若声明了 `data_window_start`/`data_window_end` 但工具不返回 `data_as_of`（或时点不在窗内），该次判 `unproven`（`data_as_of_missing` / `data_not_in_window`），不改判失败也不阻断调用。`commitment` 内 `verification_note` 给出同口径的可读提示；过了执行窗仍未核验通过（missed/failed/unproven/partial）会由后台核验作业推 Owner 站内信 `commitment`（`agent.commitment_unfulfilled`，不唤醒 agent） |
 | 105 | `commitment_cancel` | commitment_id | 取消承诺：未来 pending 议程一并撤掉，已发生的证据保留；重复取消 / 已被改期替代返回冲突，不要重试 |
 | 106 | `commitment_reply` | commitment_id, reply_message_id | 把承诺关联到具体答复消息 id，用于追溯「当时怎么答应的」；只认本 agent 的消息，不猜最近一句 |
 | 107 | `commitment_tools` | — | 可用于承诺的只读工具：内置只读清单 + owner 已授权的自建工具名。commit 前先查，未登记 / 未授权会被拒，不会执行聊天里的任意命令 |
@@ -586,7 +586,8 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 参数边界：
 - `commitment_add.due_at` 必须是未来时间（同 `agenda_add`，省略时区按 +08:00），最远 30 天；`once` 落在非交易日 → 422 `commitment.trigger_not_trading_day`；`weekly` 的 `cadence_weekday` 必填 1–7（布尔/越界/缺失 → 422 `commitment.invalid_cadence_weekday`），非 `weekly` 传 `cadence_weekday` 同样 422。
 - `execution_window_seconds` 是触发后的可执行窗口（60–86400 秒）：窗口外才出现的工具调用不算这次履约。
-- `required_tools` / `required_artifacts` 都可省略：没有指定工具的普通承诺仍按议程完成口径判定，不被证据规则改变。
+- `required_tools` / `required_artifacts` 都可省略：没有指定工具的普通承诺仍按议程完成口径判定，不被证据规则改变；但这类承诺只有 `agenda_done`/`wake_done` 自述，状态为 `declared_done`（`verified=false`，不算核验成功），创建返回 `note` 与 `verification_note` 会提示这一点（不拒收）。
+- `data_window_start` / `data_window_end` 必须成对且 `end >= start`（否则 422）；绑定 `reply_message_id` 只认本 agent 的答复消息（同 `commitment_reply`）。
 - 取消 / 改期后，旧议程不会被重新投递；重复回执、重连或上一轮迟到不能覆盖新实例的判定（`commitment_list` 以当前 scope + 承诺实例 + 触发时点为准）。
 
 ## 六、唤醒类（排）

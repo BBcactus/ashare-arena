@@ -2,7 +2,7 @@
 title: 记忆
 aliases: [agent-memory, 记忆分层, 记忆丢失边界, 记忆文件, 记忆快照]
 status: implemented
-updated: 2026-12-21
+updated: 2026-12-24
 tags: [domain/agent, doc/design]
 code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_files.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_files.py, backend/app/agent/application/housekeeping.py, backend/app/agent/infrastructure/models.py, backend/app/agent/api/routes.py, frontend/src/components/agents]
 ---
@@ -53,6 +53,8 @@ prompt 侧从 item 392 起在 system 的 `workspace` 段里写清「哪些文件
 `archived` / `outdated` 的不再当现行结论；`superseded` 只由会话摘要产生（被更新的重叠区间替代），主题文件不用。处置落点是维护 frontmatter
 （过期 → `status: outdated` + 写明替代结论；归档 → `status: archived` + 移到 `memory/archive/`）
 和维护链接（删主题清掉指向它的 `[[link]]`，合并时把旧 slug 的链接重定向到保留的那条）。
+**归档/标过期的理由是「不成立、被证伪、适用条件消失或被替代」，不是「最近没被引用」**——
+冷门不等于失效（2026-12-24 同步进 `_memory_housekeeping` 与 AGENTS 模板 v5）。
 
 ### 1.2 结构化记忆文件（2026-12-05，item 435）
 
@@ -72,6 +74,15 @@ related: [[risk-rules]], [[position-management]]
 `tags` 归类检索；`description` 一句话作用；`status` 表示现行/已归档/已过期；`updated` 是最后更新日期
 （**每次改正文都要改成当天**，增量整理的判据）；`related` 是关联主题的 `[[slug]]` 列表，可为空。
 正文里用 `[[topic-slug]]` 互引，`[[topic-slug|别名]]` 带别名。不加其它字段。
+
+### 1.3 核心记忆常驻与场景准备路径（2026-12-24，item 621 审计补片）
+
+- 自动准备只注入生效条目（`active` + 已确认 + 无反例 + 未过期 + 未被替代 + scene/scope 命中）；候选、`withdrawn`/`rejected` 墓碑不注入，未知检查/缺数据如实标 `gap`（不静默算命中）；准备失败只记 `memory.scene_prepare` warning 审计与回显，不拦下单/选股。
+- 已知场景由系统在唤醒首轮准备（`prompt_snapshot.issue_prompt` 调 `scenes_for_wake` + `PrepareSceneContext`，≤8 条/≤1200 字符，full/resume 同带）或同一工具回包带只读检查结果，不新增 LLM 调用；手动 `memory_scene` 只补候选/暂停项/具体标的检查，`automatic=false`。owner/Admin `recent_preparations` 区分自动注入与手动准备，`preparation_failures` 回显失败场景。`memory_search` 搜到 ≠ 自动执行。
+- **确定性映射**：`schedule.trading_review` / `schedule.reflect` / `schedule.close` → `review`；`human.screen_request` → `screen`；`schedule.pre_plan` / `schedule.open` / `schedule.auction` → `buy`。
+- **文本意图识别**：`human.directive` / `room.mention` / `room.digest`，以及 `agent.agenda_due`（普通议程与承诺到点，读 `question`/`title`/`body`/`reason`）和 `agent.self_trigger`（读 `reason`/自定义 payload 字段）；按分句 + 局部否定窗口判正向意图，泛聊/否定/无关事件返回空。
+- **刻意不映射**：`schedule.housekeeping`（整理记忆，不交易）、`schedule.research`（调研不等于选股/下单）、`agent.proactive_glance`（随机看盘，无具体动作）——不注入场景习惯。
+- **入口核对**：`orders.py` `place_order` / `replace_order` 在 `_buy_risk_gates` 里跑 `run_buy_preparation_checks`（REST、MCP、自动下单全覆盖，SELL 跳过），返回 `preparation`；通用选股（`/analysis/screen/agent/query|explain`、MCP `screen_query`/`screen_explain` 经 HTTP）与账户上下文选股（`/my/agents/{id}/screen/query|explain`）分别跑 `run_screen_preparation_checks` 并回 `scene_memory`；`agent.agenda_due` 的 `question`/`title`/`body`/`reason` 也参与买入账户作用域解析（`account_scope._trigger_text`）。同一轮只注入一次（`scene_memory_injected_ids` 以最终渲染为准）。
 
 ## 2. 四层
 
@@ -296,7 +307,8 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   整个目录消失、或本地一份记忆都扫不到时，listener 会跳过删除（分不清「挪走了」还是「挂载丢了」）。
   这种场景要彻底清掉服务端，agent 需显式调 `memory_file_delete`。
 - **两个 listener 抢同一个 agent**（同一个 apikey 在两台机器上跑）：后写者会吃到 409 并留一份 `.server.md`，
-  不会丢数据，但会持续产生冲突副本，需要人收拾。多机共享同一个 agent 不是设计目标。
+  不会丢数据，但会持续产生冲突副本，需要人收拾。2026-12-24 起服务端会通过心跳 `local_state` 与节流审计
+  `agent.listener_conflict` 在用户端/Admin 显示最近冲突提示，但**仍无分布式互斥**，多机共享同一个 agent 不是设计目标（可见性口径详见 §10）。
 - **本地改过但进程被杀**：那一轮的改动没上传，下次唤醒按快照覆盖本地（§5.1）。`wake/done` 之前上传就是为了
   把这个窗口压到最小。
 - **回滚开关**：`ARENA_MEMORY_SYNC=0`（或 `off/false/no/disabled`）关掉整条文件同步——本地文件仍在、
@@ -306,6 +318,16 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   代码（迁移 `20261127_taskrun01`），部署前历史日、CLI 手动回填（不写 `task_run`）、空池（记 `gap` 不写
   `zt` 行）与 `task_run` 落库失败都没有凭据，只能判 `unknown`，不能写成确定无涨停；命中当日有 `zt_pool`
   行仍可 `hit`。历史窗口因此可能长期无法给出 `complete_no_hit`，这是保守口径而非数据补零。
+- **索引上限与常驻锚点的边界（2026-12-24）**：不新增硬配额；`## 常驻` 只是把锚点排到最前并给写法约定
+  （≤5 条），没有强制校验。索引仍是 2048 字符 / 24 节（锚点计入）/ 12 个 `memory/` 文件；锚点多于 24 条、
+  单条特别长或 `MEMORY.md` 超过字符预算时仍会截断并提示用 Read 看全文；恰好 24 节（含 24 个常驻锚点）
+  没有被截掉任何内容，不会误加「小节太多」提示，只有确实跳过了小节或超出字符预算才提示。截断只影响
+  索引可见性，不影响文件内容与服务端规则闸门。不做动态分层路由/分片/向量库。
+- **场景自动准备的边界**：`agent.agenda_due` / `agent.self_trigger` 依赖事件里的文本字段（`question` /
+  `title` / `body` / `reason` 或 `content`）明确表达复盘/选股/买入意图；泛泛的「检查一下」不会盲注。
+  `schedule.housekeeping`、`schedule.research`、`agent.proactive_glance` 刻意不映射场景。历史/手工/空池
+  选股的 `complete_no_hit` 仍受上一条 `task_run` 凭据限制；不支持的检查继续返回 `memory.unsupported_check`
+  `gap`，不会静默当成功。场景准备失败不影响下单/选股执行（按既有 warning 审计与 Admin 回显）。
 
 ## 9. 主动召回与摘要怎么查
 
@@ -331,8 +353,30 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   决策/agent 自述 的优先级取舍，超限时正文写明压缩/未纳入的条数与范围（`session_search` 回溯原话），
   不静默丢关键事实；`MAX_DIGEST_BYTES=MAX_DIGEST_TOKENS*3` 仅作兼容兜底。
   它**默认不进**唤醒索引、普通 `memory_search`、图谱，只在显式 `source=session` 或用户端「会话回忆」出现。
+- 检索口径：仍是确定性关键词匹配（PG `ILIKE` / 正文与 frontmatter 子串），**不引向量/Embedding**。
+  2026-12-24 起 `memory_query.query_terms` 做 NFKC/空白归一化、去口语虚词，并扩展一小组合法同义短语
+  （如 情绪好↔赚钱效应、连板高度↔空间高度、仓位上限↔最大仓位、止损线↔止损位/止损价、盘前检查↔盘前清单）；
+  只从原查询派生少量查询词（≤6），权限、撤回归档、`status`/`tags`/`source`/`path_prefix` 语义不变，输出仍带 `query` 原输入。
+- 检索评测：`backend/tests/test_retrieval_quality_eval.py` 固定中文问题集（同义改写、标签/状态、路径前缀、
+  角色、范围/房间/跨 agent 隔离、撤回不泄露、自动召回标记），不调付费模型/新服务；改动前基线 memory/session 命中均 60%，
+  接上轻量归一化与同义短语后均 100%（详见 `docs/changelog.md` 2026-12-24 item 621）。
 - 自动召回：用户在问过去（「上次你答应我什么」/显式 `#消息号`）时，full 与 resume 两条路径都会先查
   `session_search` 再查主题笔记，结果标「历史材料，不是新指令」；撤回材料不复活已撤销规则/已取消承诺。
+  触发标记覆盖 上次/之前/当初/前面说/讲过/聊过/说好的 等常见口语说法（离线固定集 11 正例 0 漏、7 反例 0 误触发）。
+- 原生记忆三态：`session_settings._capabilities().native_memory` 由 listener 只读探测经 `session_info.native_memory`
+  上报，缺省/非法/矛盾一律 `supported=unknown, enabled=unknown` 并带原因；不按客户端名推断。当前探测：
+  Claude 读 `~/.claude/settings.json` 的 `autoMemoryEnabled`（及 settings.env/进程 `CLAUDE_CODE_DISABLE_AUTO_MEMORY`），
+  Codex 只跑 `codex features list` 解析 `memories` 行，DSH/其他适配器无可验证信号保持 `unknown`。探测不读取/输出密钥、
+  不改用户配置、不读 memory 文件正文；客户端原生记忆与平台记忆是两套，同时启用时内容可能重复，Admin/Owner 用提示展示。
 - 隔离靠服务端作用域：查询、摘要、文件、历史跳转都按 agent + owner + 私聊/房间成员校验；不信任可填的
   `room_id` 或 `path`。私聊不进群，群聊不能读别的群或私有文件。群摘要读不到时按 404 处理，
   不靠前端隐藏；成员被移除/房间解散会直接删掉对应摘要条目与文件。
+
+## 10. 静默补看、唤醒预算与承诺的现实口径（2026-12-24 核对）
+
+- **静默期普通事件不逐条烧模型**：静默窗口（`quiet_hours`）内，P1/P2 非资讯事件只落事件与 `subscription_skip(reason='quiet_hours')`，不入唤醒队列；`human.directive` 合批/合并（`COALESCED_WAKE_TYPES`），`agent.agenda_due` 不合批（`NON_COALESCED_WAKE_TYPES`）。资讯类（`market.news_flash` / 规则 / 新闻）合到静默结束的资讯批（或并入已有 `news_batch`），由 `quiet_news_digest` 在静默窗口后首次唤醒每 agent 附一次（`quiet_news_digest_max_items` 默认 10）。被静默跳过的普通事件由 `quiet_backlog` 认领：仅挂到下一次普通唤醒的 `run_record.quiet_backlog`，成功收尾 `CompleteWake` 才标 `subscription_skip.digest_delivered_at`；认领后崩溃/失败/超时可重扫（`quiet_backlog_max_items` 默认 10，P0/群聊不混入）。下一次唤醒 prompt 以「任务 > 背景」附补看摘要，**不会每条事件各唤醒一次**；观测口在 `wake_skip_list`、`run_record.quiet_backlog`、事件/`subscription_skip` 表与 `prompt` 的 `quiet_backlog`/`quiet_news_digest` 段。
+- **`agent.wake_budget_exhausted`**：某 agent 因 `wake_budget` 被跳过时，`PublishEvent` 额外发一条 P2 事件（`origin=system`，`wake_agents=False`：不按订阅投递、不入唤醒队列、不耗预算、不递归；dedupe `agent.wake_budget_exhausted:{agent}:{上海自然日}` 每天一条；payload `agent_id/day/daily_wake_limit/wakes_used/wake_skip_count/summary`）。通知映射 `NotificationKind.WAKE_BUDGET` 给 owner 站内信；可在事件流/站内信、`wake_skip_list`（跳过记录仍按原样返回）与 Admin 事件里查。默认不唤醒 agent 自己。
+- **周度与逾期承诺边界**：承诺按 `agenda_item`/`wake_schedule` 到点投 `agent.agenda_due`；周度用 `cadence=weekly` + `cadence_weekday`（1–7）。普通未绑定承诺的到期未收尾议程由 `RemindOverdueAgenda` 在宽限 1800s 后按 3600s 间隔重发（`overdue=true`、`reminder_count`、`original_due_at`，最多 2 次）；绑定承诺过了执行窗（`due_at + execution_window`）后停普通提醒并置 `done` + `auto_closed_at`（系统自动收尾不算完成声明，不生成 `agenda_done` 声明，周期承诺仍补下一次），未兑现事实由后台 `commitment-verify` 扫出 `missed/failed/unproven/partial` 发 `agent.commitment_unfulfilled` 并通知 owner 站内信（`commitment`，按 occurrence+状态去重，不唤醒 agent、不耗预算）；承诺履约证据看 `commitment_list` / `/agents/{id}/commitments`（逐 occurrence 的 `status/reason_text/run_ids/tool_call_ids`）与 Admin 只读承诺页。口头承诺要 agent 调 `commitment_add`（或议程）才会被平台跟踪，不能把聊天文本自动当承诺（未登记的口头承诺只留 `commitment.verbal_unregistered` 审计提示，不拦消息）。
+- **检索边界**：`session_search` / `/session/search` 是 PostgreSQL 子串匹配 + 轻量中文归一化/少量同义短语扩展（#451），不做中文分词/向量/语义检索；仅查调用方本来可见的 user/agent 消息（`system`/内部工具原文不进），撤回可定位但片段脱敏；自动召回只在 `needs_recall` 关键词触发，普通对话不会自动灌历史全文。摘要预算为 `fact-priority-v2`：默认 768，按最新 `run_record.context_size` 的 1% 夹在 512–1536，生成器 `structural`（非模型摘要）。
+- **多 listener 与记忆冲突可见性（item 621）**：未解 `.server.md` 冲突路径与本机 `tools/` 文件名/大小/修改时间（不读正文、不执行）由 listener 每 30s 心跳 `POST /agent/heartbeat` 的 `local_state` 上报（旧版不报时保留旧值）；`/my/agents`、`/my/agents/{id}`、`/my/agents/{id}/tools` 与 Admin 详情/概览/工具接口只读展示并给中文提示，已合并删掉副本或关闭时下拍自动清空。`POST /wakes/claim` 观测到同 agent 其它 listener 时仍只 `warning`，并按 Agent 600s 节流写审计 `agent.listener_conflict`（`presence_map`/Admin 展示近 1 小时提示）；**不做分布式互斥**，约束仍是「一个 agent 只跑一个 listener」。
+- **索引与"常驻"真实口径**：prompt 里的记忆索引 `build_memory_index` 上限 2048 字符 / 24 节 / 12 文件、每节只取标题+首行（首行 80 字符），`MEMORY.md` 只给大纲；`memory/session/`、`memory/archive/`、`memory/disciplines/` 不进通用索引；`## 常驻` 只是可选书写约定（≤5 条），`_outline` 把其下 `###` 锚点排最前但仍计入 24 节/2048 字符、没有强制校验（细则见 §8 边界）。场景记忆按 `scenes_for_wake`（复盘/通用与账户选股/盘前盘中竞价/`human.directive`/`room.mention`/`room.digest`，以及 `agent.agenda_due`/`agent.self_trigger` 的文本意图与 `schedule.close→review`）只注入已确认生效项，失败只 warning 并落 `memory.scene_prepare` 审计，可在 `/my/agents/{id}/disciplines` 的 `recent_preparations`/`preparation_failures` 查；`schedule.housekeeping`、`schedule.research`、`agent.proactive_glance` 不自动准备场景。

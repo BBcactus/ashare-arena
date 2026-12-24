@@ -40,6 +40,7 @@ import {
   updateMyAgent,
   type AgentEngine,
   type AgentListFact,
+  type LocalToolInfo,
   type MyAgentFilter,
   type UpdateMyAgentInput,
 } from "@/lib/user-auth";
@@ -544,6 +545,9 @@ export interface MyAgentTools {
   capabilities_source: "agent" | "role";
   counts: { registered: number };
   tools: MyAgentTool[];
+  /** item 621：listener 心跳上报的本机自建工具清单（只读；不执行、不上传内容）。 */
+  local_tools?: LocalToolInfo[];
+  local_tools_reported_at?: string | null;
 }
 
 /** 属主只读工具清单；可见性不再分栏，本页不提供能力写入口。 */

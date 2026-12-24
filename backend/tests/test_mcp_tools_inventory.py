@@ -1074,3 +1074,40 @@ async def test_screen_query_returns_server_scene_memory_in_same_call(calls: _Rec
     assert calls.calls[0]["path"] == "/api/v1/analysis/screen/agent/query"
     assert result["fact"]["scene_memory"] == scene
     assert result["fact"]["items"] == [{"code": "600000"}]
+
+
+async def test_commitment_add_forwards_optional_verification_params(calls: _Recorder) -> None:
+    """承诺核验参数可选透传：data_window_start/end + reply_message_id（item 621 缺口）。"""
+    await mcp_server.commitment_add(
+        title="盘前看情绪",
+        due_at="2026-12-15T09:00:00+08:00",
+        required_tools=["emotion_get"],
+        data_window_start="2026-12-14T15:00:00+08:00",
+        data_window_end="2026-12-15T09:20:00+08:00",
+        reply_message_id=7,
+        source_message_id=5,
+    )
+    call = calls.calls[-1]
+    assert (call["method"], call["path"]) == ("POST", "/api/v1/commitments")
+    body = call["json"]
+    assert body["data_window_start"] == "2026-12-14T15:00:00+08:00"
+    assert body["data_window_end"] == "2026-12-15T09:20:00+08:00"
+    assert body["reply_message_id"] == 7
+    assert body["source_message_id"] == 5
+    assert body["required_tools"] == ["emotion_get"]
+
+
+async def test_commitment_add_omitted_params_stay_backward_compatible(calls: _Recorder) -> None:
+    """旧调用形态：不传新参数时不往 REST body 塞 None/空值，也不要求 tools/artifacts。"""
+    await mcp_server.commitment_add(
+        title="盘前看情绪",
+        due_at="2026-12-15T09:00:00+08:00",
+    )
+    body = calls.calls[-1]["json"]
+    assert "data_window_start" not in body
+    assert "data_window_end" not in body
+    assert "reply_message_id" not in body
+    assert body["required_tools"] == []
+    assert body["required_artifacts"] == []
+    assert body["cadence"] == "once"
+    assert body["execution_window_seconds"] == 3600

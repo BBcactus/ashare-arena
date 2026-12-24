@@ -27,6 +27,8 @@ import {
   isStaticHashRebuild,
   nextTurnIndex,
   environmentLabel,
+  nativeMemoryHint,
+  nativeMemoryLabel,
   originSummary,
   partitionPrompts,
   providerLabel,
@@ -456,4 +458,31 @@ test("truncateText：短文本不截，空文本给空串", () => {
   assert.equal(truncateText("", 10), "");
   assert.equal(truncateText(null, 10), "");
   assert.equal(truncateText("abcdef", 4), "abc…");
+});
+
+test("nativeMemory：只按适配器上报显示三态，未知带原因", () => {
+  assert.equal(nativeMemoryLabel(undefined), "未知");
+  assert.equal(nativeMemoryLabel({ supported: "unknown", enabled: "unknown" }), "未知");
+  assert.equal(nativeMemoryLabel({ supported: "supported", enabled: "enabled" }), "已启用");
+  assert.equal(nativeMemoryLabel({ supported: "supported", enabled: "disabled" }), "未启用");
+  assert.equal(
+    nativeMemoryHint({
+      supported: "unknown",
+      enabled: "unknown",
+      reason: "当前适配器没有可验证的本地原生记忆信号",
+    }),
+    "探测能力：未知 · 当前适配器没有可验证的本地原生记忆信号"
+  );
+  const enabledHint = nativeMemoryHint({
+    supported: "supported",
+    enabled: "enabled",
+    reason: "Claude 设置 autoMemoryEnabled=true",
+  });
+  assert.match(enabledHint, /探测能力：支持/);
+  assert.match(enabledHint, /Claude 设置 autoMemoryEnabled=true/);
+  assert.match(enabledHint, /内容可能重复/);
+  assert.doesNotMatch(
+    nativeMemoryHint({ supported: "supported", enabled: "disabled", reason: "过期原因" }),
+    /内容可能重复/
+  );
 });

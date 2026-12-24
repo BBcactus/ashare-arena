@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-21
+updated: 2026-12-24
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -1524,9 +1524,10 @@ status          text        -- connected 已连接 / disconnected 未连接
 listener_version text       -- 心跳自报的 listener 版本（判「运行包落后」）
 skill_version   text        -- 心跳自报的技能包版本（判「skill 落后」，见 agent-listener §15）
 capabilities    jsonb       -- 心跳自报的能力位（缺能力 → 静默降级可观测）
+local_state     jsonb       -- 2026-12-24（迁移 20261308_bridge_local_state）：心跳自报本机只读状态 {memory_conflicts:[path], local_tools:[{name,size,updated_at}], reported_at}；不存工具正文、不执行
 last_seen_at    timestamptz
 ```
-后三项都是「知道才写」：老 listener 不报就留空，服务端按「不知道」处理，不当成落后。
+后三项（listener_version/skill_version/capabilities）都是「知道才写」：老 listener 不报就留空，服务端按「不知道」处理，不当成落后。`local_state` 同理：旧版不报或心跳未带时保留上一次值，`presence_map` 不显示未上报。</
 
 ### pairing_code（一次性配对码）
 ```
@@ -1614,6 +1615,7 @@ trigger_event_id bigint NULL -- 这次议程实际派发出去的事件 id（调
 dispatched_at   timestamptz NULL -- 派发时刻；NULL = 还没派发
 overdue_reminder_count smallint NOT NULL DEFAULT 0 -- 已发出的逾期提醒次数（item 583）
 last_overdue_reminded_at timestamptz NULL -- 最近一次逾期提醒时刻；用间隔与上限防重复风暴
+auto_closed_at  timestamptz NULL -- 系统自动收尾时刻（超窗停逾期提醒/静音/撤权/承诺缺失等非 agent 显式 agenda_done，迁移 20261309_agenda_auto_closed）；非 NULL 的 done 行不产生完成声明
 created_at      timestamptz
 ```
 
@@ -1634,6 +1636,14 @@ created_at      timestamptz
 > 单独落议程**，不是同一条议程反复投。到期仍 `due` 且未 `agenda_done` 的议程由 `RemindOverdueAgenda` 在宽限期后
 > 补发 `agent.agenda_due`（`overdue=true`、`reminder_count`），并按配置的间隔/上限/`FOR UPDATE SKIP LOCKED`
 > 控制节奏；进度记在上面两列（迁移 `20261307_agent_autonomy`），收尾或取消后不再命中。
+> 绑定承诺的议程过了执行窗（`due_at + agent_commitment.execution_window_seconds`）后
+> `RemindOverdueAgenda` 不再普通逾期再提醒（置 `done` 并写 `auto_closed_at`，周期承诺由
+> `_ensure_next_for` 补下一次）；系统自动收尾不产生 `agenda_done` 完成声明（`declarations_for` 只看
+> `auto_closed_at IS NULL` 的 done 行），未兑现事实改由后台核验作业 `commitment-verify`
+> （`VerifyCommitments`，核验本身不新增列）判定 `missed/failed/unproven/partial` 并推
+> owner 站内信（事件 `agent.commitment_unfulfilled` + 通知 `commitment`，按
+> occurrence+状态 dedupe，不唤醒 agent、不耗预算）。普通未绑定承诺的议程不适用该
+> deadline 截断，仍按 `agenda_overdue_*` 配置提醒。
 
 ### agent_commitment（跨轮承诺，item 盘前承诺第一片）
 ```
@@ -1660,8 +1670,11 @@ INDEX (agent_id, due_at)
 INDEX (agent_id, owner_user_id)
 ```
 > `data_window` 非空时，履约判定要求指定工具当次结果的 `data_as_of` 存在、不晚于当前时间且在窗内；
-> `data_window` 为 NULL（缺省，MCP `commitment_add` 不暴露数据窗）时只核对工具名、本轮调用成功与
+> `data_window` 为 NULL（缺省；MCP `commitment_add` 可选 `data_window_start` / `data_window_end` 成对传入，REST 同名）时只核对工具名、本轮调用成功与
 > call/result 配对，不强制 `data_as_of`（`memory_search` 等没有单一事实时点的只读工具不能拿 `now()` 冒充 `as_of`）。
+> 未设 `required_tools` / `required_artifacts` 的承诺不拒收，但只能靠 `agenda_done` / `wake_done` 自述收尾
+> （状态 `declared_done` / `verified=false`，不算核验成功）；创建返回的 `note` 与视图的 `verification_note` 会明说。
+> `reply_message_id` 可在创建（REST body / MCP `commitment_add`）时直接绑定，也可后续走 `commitment_reply` 补绑。
 >
 > 这张表只存**结构化承诺事实**，不放议程、不另做调度：真正到点仍走 `agenda_item` +
 > `AgendaDispatcher`。改期不是原地改 `due_at`，而是新建一条 + 把旧实例标 `superseded_by`，

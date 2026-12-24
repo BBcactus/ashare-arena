@@ -653,6 +653,13 @@ export interface AdminAgentContestRef {
   status: string;
 }
 
+/** listener 心跳上报的本机 `tools/` 自建工具（只读清单，不含内容、不执行）。 */
+export interface AdminLocalToolInfo {
+  name: string;
+  size: number;
+  updated_at: string | null;
+}
+
 export interface AdminAgentRow {
   id: AgentId;
   agent_id: AgentId;
@@ -669,6 +676,13 @@ export interface AdminAgentRow {
   liveness: string;
   /** 最近一次 listener 心跳；为空时该 agent 没有 listener 通道记录。 */
   listener_last_seen_at?: string | null;
+  /** item 621：listener 自报的本机只读状态（未上报 → 空/ null）。 */
+  memory_conflicts?: string[];
+  local_tools?: AdminLocalToolInfo[];
+  local_state_reported_at?: string | null;
+  /** 近 1 小时检测到多个 listener 同时认领该 agent（只提示，不做互斥）。 */
+  listener_conflict_at?: string | null;
+  listener_conflict_peers?: string[];
   auto_level: string;
   autoexec_enabled: boolean;
   engine: string | null;
@@ -1205,6 +1219,9 @@ export interface AdminAgentTools {
   counts: { registered: number };
   /** 全部已注册工具（`tools/list` 会返回的全量）。 */
   tools: AdminAgentTool[];
+  /** item 621：listener 心跳上报的本机自建工具清单（只读，来自本机 `tools/`）。 */
+  local_tools?: AdminLocalToolInfo[];
+  local_tools_reported_at?: string | null;
 }
 
 export function getAdminAgentTools(agentId: AgentId) {
