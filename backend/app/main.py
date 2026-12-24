@@ -83,6 +83,7 @@ from app.agent.infrastructure.watch_events import (
     MarketWatchVolumeRatioAdapter,
 )
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
+from app.agent.infrastructure.watch_stream import MarketWatchStreamAdapter
 from app.agent.infrastructure.watch_subjects import (
     MarketWatchBreadthAdapter,
     MarketWatchIndexAdapter,
@@ -177,6 +178,13 @@ from app.marketdata.infrastructure.quote_snapshot_repository import (
 from app.marketdata.infrastructure.quote_stream import FileQuoteStreamSeqStore
 from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
 from app.marketdata.infrastructure.source_catalog_seed import seed_source_catalog
+from app.marketdata.infrastructure.stream_config import (
+    build_stream_signal_config,
+    build_subscription_limits,
+)
+from app.marketdata.infrastructure.stream_subscriptions import (
+    InMemoryStreamSubscriptionRegistry,
+)
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.notification.api.admin_routes import router as admin_notification_router
 from app.notification.api.channel_admin_routes import (
@@ -558,6 +566,13 @@ async def lifespan(app: FastAPI):
     # watch 评估：观察池命中涨跌停/自定义条件/涨停过程事件 → market.watch_hit 定向唤醒 owner
     # （只在连续竞价时段跑）。量比/涨停池/封单时点只在有对应条件的 watch 存在时才取。
     async def _evaluate_watches() -> dict:
+        stream_config = build_stream_signal_config(settings)
+        streams = MarketWatchStreamAdapter(
+            getattr(app.state, "quote_stream_ring", None),
+            getattr(app.state, "quote_stream_subscriptions", None),
+            stream_config,
+            enabled=bool(settings.quote_stream_enabled and stream_config.enabled),
+        )
         async with session_scope() as session:
             return (
                 await EvaluateWatches(
@@ -580,6 +595,8 @@ async def lifespan(app: FastAPI):
                         else None
                     ),
                     seals=MarketWatchSealAdapter(marketdata.get_seal_slots),
+                    streams=streams,
+                    stream_cooldown_seconds=stream_config.cooldown_seconds,
                 ).execute()
             ).to_payload()
 
@@ -1102,6 +1119,10 @@ async def lifespan(app: FastAPI):
     stream_runner: QuoteStreamRunner | None = None
     app.state.quote_stream_ring = None
     app.state.quote_stream_stats = None
+    # M3 订阅租约表（进程内，重启即失效；与 ring 同时存在，流未开启也可查看/退订）
+    app.state.quote_stream_subscriptions = InMemoryStreamSubscriptionRegistry()
+    app.state.quote_stream_subscription_limits = build_subscription_limits(settings)
+    app.state.quote_stream_signal_config = build_stream_signal_config(settings)
     if settings.quote_stream_enabled:
         if marketdata.quote_stream_source is None:
             raise RuntimeError("quote_stream_enabled=true 但腾讯行情流适配器未装配")

@@ -1511,6 +1511,78 @@ async def stream_read(
 
 
 @server.tool(
+    description="主动订阅行情流（M3 租约）：给指定标的登记/续期 3 秒行情流的服务端评估资格。"
+    "何时用：想在 watch_create 条件里用行情流指标（ret_30s/ret_60s/window_return/volume_surge_ratio/"
+    "book_imbalance/spread_bps），或想让 stream_read(scope=agent) 持续覆盖这些票；"
+    "不订阅则流指标条件一律不命中（记 no_subscription gap），stream_read(codes=…) 仍可直接读。"
+    "订阅本身**不会**每拍唤醒你，也不会下单：只有 watch 条件命中才走既有 market.watch_hit 唤醒。"
+    "参数：codes 逗号分隔 6 位代码（单次最多 100 只；每 agent 活跃订阅上限默认 50、硬顶 100）；"
+    "ttl_seconds 租约秒数（默认 300，范围 30–1800，到期自动失效；非交易时段可登记但状态 inactive_outside_trading）；"
+    "fields=tick,book 可选；watch_item_id 可选（只服务这条 watch 条目的订阅）；"
+    "signal_kinds 可选（逗号分隔信号种类，缺省全部；如 ret_30s_up,ret_30s_down,volume_surge…）。"
+    "幂等：同 agent 同代码再次订阅=续期/更新（保留 subscription_id，不重复刷信号）。"
+    "返回：fact.subscriptions[]（subscription_id/code/status/active/expires_at/ttl_seconds/fields/signal_kinds/watch_item_id）"
+    "+ created/updated/count/active_count/limits/gaps[] + evidence/as_of。"
+    "失败/边界：非法代码、TTL 越界、超配额、非交易时段都显式返回 gap 与下一步，不静默截断；"
+    "租约表在服务端进程内，重启即失效（失效后重新订阅即可）。"
+)
+async def stream_subscribe(
+    codes: Annotated[
+        str, Field(description="逗号分隔的 6 位股票代码，单次最多 100 只")
+    ],
+    ttl_seconds: Annotated[
+        int | None, Field(description="租约 TTL 秒数，默认 300，范围 30–1800")
+    ] = None,
+    fields: Annotated[
+        str | None, Field(description="tick,book 任意组合，默认两者都给")
+    ] = None,
+    watch_item_id: Annotated[
+        int | None, Field(description="可选：只服务这条 watch_item 的订阅")
+    ] = None,
+    signal_kinds: Annotated[
+        str | None, Field(description="逗号分隔的信号种类，缺省全部")
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"codes": codes}
+    if ttl_seconds is not None:
+        body["ttl_seconds"] = ttl_seconds
+    if fields is not None:
+        body["fields"] = fields
+    if watch_item_id is not None:
+        body["watch_item_id"] = watch_item_id
+    if signal_kinds is not None:
+        body["signal_kinds"] = signal_kinds
+    try:
+        return await _request("POST", "/api/v1/market/stream/subscriptions", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="退订行情流（M3 租约清理）：释放指定标的的 3 秒行情流订阅资格。"
+    "何时用：不再需要某只票的流指标/watch 条件评估、订阅快满配额、或想立刻停止流条件命中。"
+    "参数：codes 逗号分隔 6 位代码；省略 codes=清空本 agent 的全部租约。只影响你自己的订阅。"
+    "返回：fact.removed[]/not_found[]（显式列出没订过的代码，不静默）/remaining/count/gaps[] + evidence/as_of。"
+    "失败：无租约表等返回 gap。退订后已有 watch 条目保留，但其流指标条件不再命中（记 no_subscription gap）。"
+)
+async def stream_unsubscribe(
+    codes: Annotated[
+        str | None,
+        Field(description="逗号分隔的 6 位股票代码；省略=清空本 agent 全部租约"),
+    ] = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    if codes is not None:
+        params["codes"] = codes
+    try:
+        return await _request(
+            "DELETE", "/api/v1/market/stream/subscriptions", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="外盘指数**日线/收盘级**行情：道指/纳指100/标普500/恒生/日经225/德国DAX/英国富时100。"
     "何时用：盘前看隔夜外盘方向、给情绪定调；**不要**拿外盘点位替代 A 股的两个 gate"
     "（竞价强度、A 股指数点位），也不要指望它给盘中实时点位——这是读库的日线，不是分时。"
@@ -2799,6 +2871,10 @@ async def plan_update(
     "(1) 阈值 [{metric,op,value}]，op=>=|<=|>|<，多条之间 AND；"
     "个股 metric=price|change_pct|limit_up|limit_down|volume_ratio（不传条件则只判客观涨跌停；"
     "volume_ratio 是量比倍数，2.0=2 倍，用阈值挑放量，如 [{'metric':'volume_ratio','op':'>=','value':2.5}]）；"
+    "个股还可选 M3 行情流指标（需先用 stream_subscribe 订阅该票，否则不命中并记 gap；由 3 秒 ring 计算）："
+    "ret_30s|ret_60s|window_return（比例，0.01=1%）、volume_delta（成交量增量）、"
+    "volume_surge_ratio（近 60s 量/前 60s 量，倍数）、book_imbalance（-1..1）、spread_bps（基点），"
+    "如 [{'metric':'ret_30s','op':'>=','value':0.01}]；流指标命中按冷却桶去重（不按每日一次）；"
     "指数 metric=price|change_pct（如 [{'metric':'change_pct','op':'>=','value':0.02}]）；"
     "market metric=advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count（value 是家数）；"
     "change_pct 用比例（0.05=5%）；指数/广度的 conditions 必填；"

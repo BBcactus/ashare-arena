@@ -44,6 +44,7 @@ from app.agent.domain.watch import (
     WatchPoolBatch,
     WatchQuote,
     WatchSealPoint,
+    WatchStreamSnapshot,
     WatchSubject,
 )
 
@@ -895,6 +896,24 @@ class WatchSealPort(Protocol):
     async def get_seal_slots(
         self, codes: Sequence[str], *, trade_date: date
     ) -> dict[str, list[WatchSealPoint]]: ...
+
+
+class WatchStreamPort(Protocol):
+    """M3 行情流信号端口：按 `(agent, watch_item, code)` 判订阅覆盖并评估 3s ring。
+
+    纯读、同步（ring 在进程内内存）；无订阅/非交易/陈旧/缺数据都显式写 gap，
+    不补 0、不伪造信号。
+    """
+
+    def snapshot(
+        self,
+        code: str,
+        *,
+        at: datetime,
+        agent_id: UUID,
+        watch_item_id: int | None,
+        metrics: Sequence[str],
+    ) -> WatchStreamSnapshot: ...
 
 
 class CalendarRepositoryPort(Protocol):
