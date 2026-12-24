@@ -1057,6 +1057,21 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 
 权限：agent 凭证只能写/读 `agent_id==自己`（跨 agent 403）；用户 JWT 可为自己名下 agent 记录/复盘（缺 `agent_id` 422）；admin 可代任意已存在 agent；列表/统计/详情都按同一可见性过滤。`order_id` 不归属 422 `strategy.journal.order_not_owned`，`account_id` 不归属 403 `strategy.journal.account_forbidden`。`PUT /strategy/playbooks/{key}` body 新增可选 `change_reason`（≤1000 字），每次改版追加 `playbook_version` 快照。
 
+**策略试验预算与打法晋级/退役（item 635，口径见 `docs/trial-budget.md`）**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/strategy/trial-budgets` | 创建试验预算：`account_id/playbook_key/name` + 可选 `playbook_version/max_loss_per_trade/max_daily_loss/max_cumulative_loss/max_drawdown_pct/max_position_pct/max_trades_total/max_trades_per_day/deadline_at/idempotency_key/agent_id`；至少一个上限；基线权益取账户实时快照（缺价持仓 422 `strategy.trial_budget.account_unpriced`）；幂等键重放返回同一预算 `replayed=true`；返回 `{budget, replayed, baseline, idempotency_key}` |
+| GET | `/strategy/trial-budgets` | 列表（`account_id/agent_id/playbook_key/status/limit(1..200,默认50)/offset`）；返回 `{items,count,total,limit,offset,has_more,scope}`；agent 仅自己、owner 自己范围、admin 全部 |
+| GET | `/strategy/trial-budgets/{budget_id}` | 详情：`{budget, metrics, gaps, events}`；不可见 404 `strategy.trial_budget.not_found` |
+| PUT | `/strategy/trial-budgets/{budget_id}` | 仅 active/paused 可改（终态 409 `not_editable`）；只改显式传入字段（`name/playbook_version/max_*/deadline_at`，`null` 清空该上限、至少留一个）；`reason` 写事件；返回 `{budget, changed_fields}` |
+| POST | `/strategy/trial-budgets/{budget_id}/pause` | 主动暂停：`reason` 必填；active→paused（重复幂等返回当前，`changed=false`）；返回 `{budget, changed}` |
+| POST | `/strategy/trial-budgets/{budget_id}/resume` | 恢复：paused→active（`reason?`；不重置已消耗；active 幂等）；终态 409 `invalid_transition` |
+| POST | `/strategy/trial-budgets/{budget_id}/retire` | 主动退役（终态）：`reason` 必填；返回 `{budget, changed}` |
+| POST | `/strategy/trial-budgets/{budget_id}/evaluate` | 评价（只读）：body `{policy?, include_replay}`；返回 `{budget, metrics, evaluation, gaps}`，`evaluation.recommendation ∈ continue/scale_up/pause/retire`，回放/日志/权益不足显式进 `gaps` |
+
+权限：agent 只能为归属自己账户创建/调整（`agent_id` 取凭证，越权 403 `strategy.trial_budget.account_forbidden`）；用户 JWT 限自己名下账户/agent；admin 全部（沿用管理员权限）。所有写操作审计 `strategy.trial_budget.*`。订单接口 `POST /order` / `PUT /order/{order_id}` body 新增可选 `trial_budget_id/playbook_key/playbook_version`，与既有风控串联（先原风控后试验预算，不绕过），达限只自动停用该试验并写事件，拒单走既有拒单事件。
+
 ## 与 MCP 工具的关系
 
 

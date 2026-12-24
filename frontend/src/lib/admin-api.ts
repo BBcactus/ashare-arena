@@ -37,6 +37,11 @@ import type {
   JournalListFact,
   JournalStatsFact,
 } from "@/lib/journal-types";
+import type {
+  TrialBudgetDetailFact,
+  TrialBudgetListFact,
+  TrialBudgetListParams,
+} from "@/lib/trial-budget-types";
 
 export class AdminApiError extends Error {
   status: number;
@@ -2623,6 +2628,30 @@ export function getAdminJournalStats(params?: {
   return adminRequest<StrategyEnvelope<JournalStatsFact>>(
     "GET",
     `/strategy/journal/stats${query ? `?${query}` : ""}`
+  );
+}
+
+/* ---------------- 策略试验预算（只读，docs/trial-budget.md） ---------------- */
+
+export function listAdminTrialBudgets(params?: TrialBudgetListParams) {
+  const search = new URLSearchParams();
+  if (params?.account_id) search.set("account_id", params.account_id);
+  if (params?.agent_id) search.set("agent_id", params.agent_id);
+  if (params?.playbook_key) search.set("playbook_key", params.playbook_key);
+  if (params?.status) search.set("status", params.status);
+  if (params?.limit != null) search.set("limit", String(params.limit));
+  if (params?.offset != null) search.set("offset", String(params.offset));
+  const query = search.toString();
+  return adminRequest<StrategyEnvelope<TrialBudgetListFact>>(
+    "GET",
+    `/strategy/trial-budgets${query ? `?${query}` : ""}`
+  );
+}
+
+export function getAdminTrialBudget(budgetId: number) {
+  return adminRequest<StrategyEnvelope<TrialBudgetDetailFact>>(
+    "GET",
+    `/strategy/trial-budgets/${budgetId}`
   );
 }
 

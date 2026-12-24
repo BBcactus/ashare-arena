@@ -924,6 +924,7 @@ class OrderMatcher:
         for fill in plan.fills:
             fee = fee_delta(order.side, prior_amount, fill.amount)
             amount = money(fill.amount)
+            realized_pnl = Decimal("0.00")
 
             if is_buy:
                 cost = money(amount + fee.total)
@@ -947,6 +948,11 @@ class OrderMatcher:
                 delta_qty = fill.qty
             else:
                 proceeds = money(amount - fee.total)
+                # 已实现盈亏（item 635）：按减仓前持仓成本价算，含本次费用；
+                # 仅用于试验预算/评价口径，不改变账务入账（账务仍按 proceeds）。
+                realized_pnl = money(
+                    (fill.price - position.cost_price) * fill.qty - fee.total
+                )
                 account.cash = money(account.cash + proceeds)
                 position.qty_total -= fill.qty
                 position.qty_available -= fill.qty
@@ -974,6 +980,7 @@ class OrderMatcher:
                 fee=fee,
                 traded_at=now,
                 match_type=match_type,
+                realized_pnl=realized_pnl,
             )
             await repo.add_trade(last_trade)
             await repo.add_ledger(
@@ -1017,6 +1024,11 @@ class OrderMatcher:
         await repo.save_account(account)
         await repo.save_position(position)
         await repo.save_order(order)
+
+        # ---- 试验预算（item 635）：成交结算后同事务重算指标、达限只自动停用该试验 ----
+        notify_trial = getattr(repo, "notify_trial_settled", None)
+        if callable(notify_trial) and order.trial_budget_id is not None:
+            await notify_trial(order=order, now=now)
 
         # ---- 保护联动（§5.7：必须与结算同一事务，只改 oms_order_trigger） ----
         if order.filled_qty > 0 and protection_enabled:

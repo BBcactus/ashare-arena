@@ -30,6 +30,7 @@ import type { CapitalPool } from "@/lib/capital-types";
 import { filterRejections } from "@/lib/rejection-feed";
 import { useMyActivity } from "@/lib/user-queries";
 import { listJournals } from "@/lib/journal-api";
+import { listTrialBudgets } from "@/lib/trial-budget-api";
 import { journalCardCounts } from "@/lib/journal-model";
 import { listPlaybooks, listRoles } from "@/lib/strategy-api";
 import { isOwnStrategy } from "@/lib/strategy-ownership";
@@ -162,8 +163,14 @@ export function MePage() {
     queryFn: () => listJournals({ limit: 100 }),
     staleTime: 60_000,
   });
+  const trialBudgets = useQuery({
+    queryKey: ["strategy", "trial-budgets", "summary"],
+    queryFn: () => listTrialBudgets({ limit: 100 }),
+    staleTime: 60_000,
+  });
   const roleItems = roles.data?.fact?.items ?? [];
   const playbookItems = playbooks.data?.fact?.items ?? [];
+  const trialBudgetItems = trialBudgets.data?.fact?.items ?? [];
   const journalCounts = journalCardCounts(
     journals.data?.fact ?? { items: [], total: 0 },
   );
@@ -375,6 +382,29 @@ export function MePage() {
             { label: "日志", value: String(journalCounts.total) },
             { label: "已复盘", value: String(journalCounts.reviewed) },
             { label: "待复盘", value: String(journalCounts.pending) },
+          ]}
+        />
+        <EntryCard
+          to="/me/trial-budgets"
+          icon={<ShieldAlert className="size-4" />}
+          title="试验预算"
+          stats={[
+            { label: "总数", value: String(trialBudgetItems.length) },
+            {
+              label: "进行中",
+              value: String(
+                trialBudgetItems.filter((item) => item.status === "active")
+                  .length,
+              ),
+            },
+            {
+              label: "已停用",
+              value: String(
+                trialBudgetItems.filter(
+                  (item) => item.status !== "active" && item.status !== "paused",
+                ).length,
+              ),
+            },
           ]}
         />
       </div>

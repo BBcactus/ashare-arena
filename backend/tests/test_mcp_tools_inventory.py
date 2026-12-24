@@ -59,7 +59,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-25 盘中回放（item 636）：intraday_replay（确定性 tick+五档回放 / 同链路撮合 / 日内指标）：118 → 119。
 #: 2026-12-25 盘中市场温度/情绪/微观结构特征（item 633）：market_temperature_get /
 #: stock_temperature_get / sector_temperature_get：119 → 122。
-EXPECTED_TOOL_COUNT = 122
+#: 2026-12-25 策略试验预算（item 635）：trial_budget_create/list/get/update/pause/resume/
+#: retire/evaluate：122 → 130。
+EXPECTED_TOOL_COUNT = 130
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -245,6 +247,19 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         "strategy": {"kind": "declarative", "params": {"sizing_pct": 10}},
         "codes": ["600519"],
     },
+    # item 635：策略试验预算
+    "trial_budget_create": {
+        "account_id": agent_uuid(1),
+        "playbook_key": "daban",
+        "name": "首板小仓试错",
+        "max_loss_per_trade": 200,
+        "max_trades_total": 10,
+    },
+    "trial_budget_get": {"budget_id": 1},
+    "trial_budget_pause": {"budget_id": 1, "reason": "回撤偏大先停"},
+    "trial_budget_resume": {"budget_id": 1, "reason": "复盘后继续试错"},
+    "trial_budget_retire": {"budget_id": 1, "reason": "结论是不适合该打法"},
+    "trial_budget_evaluate": {"budget_id": 1},
 }
 
 
@@ -300,7 +315,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 122
+    assert EXPECTED_TOOL_COUNT == 130
 
 
 async def test_all_new_tools_registered() -> None:
@@ -342,6 +357,7 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         request_id=required.get("request_id"),
         order_id=required.get("order_id"),
         journal_id=required.get("journal_id"),
+        budget_id=required.get("budget_id"),
     )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path

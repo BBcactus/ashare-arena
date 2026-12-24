@@ -761,6 +761,24 @@ playbook_key 不存在报 `replay.invalid_request`。
 - **版本追溯**：`playbook.version` 沿用自增；每次创建/修改把完整快照落 `playbook_version`（`(playbook_key, version)` 唯一）；日志同时记 `playbook_key` + `playbook_version`，可引用旧版（版本须真实存在过，否则 `strategy.journal.unknown_playbook_version`）。
 - **缺失即 unknown**：无行情/无成交/无订单/样本不足显式标 `unknown`/`insufficient`，不写 0、不当结论；本组只记录、只读统计与复盘，**不自动下单**，不改订单/风控/撮合/账本行为。
 
+## 五之五、策略试验预算与打法晋级/退役（item 635）
+
+| # | MCP 工具 | 参数 | 说明 |
+|---|---|---|---|
+| 123 | `trial_budget_create` | account_id, playbook_key, name, playbook_version?, max_loss_per_trade?, max_daily_loss?, max_cumulative_loss?, max_drawdown_pct?, max_position_pct?, max_trades_total?, max_trades_per_day?, deadline_at?, idempotency_key?, agent_id? | 为「自己归属的账户 + 打法版本」创建一笔策略试验预算（小仓试错、亏损有界、赢了再放大）：这是叠加在现有风控/账务上的额外约束（不新建资金池、不改本金/账户分配）；默认**不自动创建**，须显式调用；至少设一个上限；基线权益/时点由服务端按账户实时快照落库（缺价标的显式拒 `account_unpriced`）；`idempotency_key` 重放返回同一预算（`replayed=true`）；agent 只能为归属自己的账户建（越权 `account_forbidden`）；写操作审计 + `created` 事件 |
+| 124 | `trial_budget_list` | account_id?, agent_id?, playbook_key?, status?, limit=50, offset=0 | 列出可见范围内的试验预算（agent 仅自己 / owner 自己范围 / admin 全部）；`status` ∈ active/paused/exhausted/expired/retired；返回 `items/count/total/limit/offset/has_more` |
+| 125 | `trial_budget_get` | budget_id | 单笔预算 + 由本试验成交实时推导的 `metrics`（笔数/已实现盈亏/回撤/仓位暴露，缺数据在 `gaps`）+ 追加式 `events`（created/updated/paused/resumed/retired/exhausted/expired，含原因/依据/as_of）；不可见统一 404 `strategy.trial_budget.not_found` |
+| 126 | `trial_budget_update` | budget_id, name?, playbook_version?, max_loss_per_trade?, max_daily_loss?, max_cumulative_loss?, max_drawdown_pct?, max_position_pct?, max_trades_total?, max_trades_per_day?, deadline_at?, reason? | 只调整 active/paused 预算（终态不可改 `not_editable`）；只传要改的字段（传 `null` 清空该上限，至少留一个）；留 `updated` 事件与审计 |
+| 127 | `trial_budget_pause` | budget_id, reason | 主动暂停（active → paused）：挂该预算的买单被拒（`strategy.trial_budget.paused`），卖单/保护止损与账户其它交易不受影响；重复暂停幂等返回当前状态 |
+| 128 | `trial_budget_resume` | budget_id, reason? | 恢复已暂停预算（paused → active）；终态不可恢复；恢复不重置已消耗亏损/次数（仍受原上限约束） |
+| 129 | `trial_budget_retire` | budget_id, reason | 主动退役（终态，不可恢复）：不再允许挂该预算开新仓；保留历史事件；重复退役幂等 |
+| 130 | `trial_budget_evaluate` | budget_id, policy?, include_replay=true | 评价：按最小样本、风险调整后指标（胜率/期望/盈亏比/回撤）、trade_journal 事后复盘、盘中回放（可用时；失败/缺数据显式进 `gaps`，不造数）给 `continue/scale_up/pause/retire` 建议；列出空仓/现金拖累/错过机会等可见指标；**只给建议**，不改状态、不强制交易、不按单笔盈亏下结论 |
+
+口径补充：
+- **执行边界**：下单（含改单/保护触发）可带 `trial_budget_id`（可选 `playbook_key/playbook_version`），订单落库归属；买入在现有硬风控（账户规则/异常/熔断/mandate/准备检查）全部通过后**再**校验试验预算：最坏亏损（`amount+est_fee`）≤ `max_loss_per_trade`、买入后仓位 ≤ `max_position_pct`、`max_trades_total/max_trades_per_day`、期限；达限只自动停用**该试验**（`exhausted`/`expired`，写事件/依据/as_of），不影响账户其它交易；卖出/保护止损不因试验停用被拒（校验归属但只约束开仓）。原有风控/熔断/T+1/板块限制一条不削弱。
+- **幂等与重算**：预算消耗全部由 `oms_trade` 成交按 `trial_budget_id` 重算（部分成交/手续费/撤单/重启/重放不重复扣、不重复停用；终态事件有部分唯一索引兜底）；缺价/缺数据显式进 `metrics.gaps`，不伪造。
+- **评价口径**：`min_sample` 样本不足只给 `continue(sample_insufficient)`；放大仓位建议需样本 ≥ `scale_min_sample` 且多项指标同时达标；退役/暂停参数可覆盖（`policy`），不因单笔盈亏下结论；空仓代价（现金拖累/空仓日占比/错过机会）由权益曲线与交易日志推导，数据不足标 `gap`。
+
 ## 六之二、任务板（派活）
 
 | # | MCP 工具 | 参数 | 说明 |
@@ -814,7 +832,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**119 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**130 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -841,13 +859,13 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **23** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **6** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** + 交易日志 **6** = **122 个**。
-- 122 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 124。
-- 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅调试。
-- `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` host + `ARENA_MCP_ALLOWED_HOSTS`）。不在名单回 `421 Invalid Host header`（鉴权后的传输层拒绝），见 `docs/deployment.md` §二·补·1。
+- 交易9 + 行情23 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺5 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 = 130 个。
+- 130 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 132。
+- 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，Bearer apikey），stdio 仅调试。
+- `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环 + `INTERNAL_BASE_URL` + `ARENA_MCP_ALLOWED_HOSTS`）；不在名单回 `421`，见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`：`account.query` → `account_query`。
-- 参数约束写在 `Annotated[..., Field(...)]`（MCP 客户端可见 JSON Schema）；描述模板见 `docs/tool-descriptions.md`。
+- 参数约束写在 `Annotated[..., Field(...)]`（客户端可见 JSON Schema）；模板见 `docs/tool-descriptions.md`。
 
 ## 九、字段级契约（关键工具）
 

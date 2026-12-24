@@ -289,6 +289,9 @@ def _order(row: OmsOrder) -> Order:
         replaced_by_order_id=row.replaced_by_order_id,
         priority=row.priority if row.priority is not None else 100,
         auction_pending=bool(row.auction_pending),
+        trial_budget_id=row.trial_budget_id,
+        playbook_key=row.playbook_key,
+        playbook_version=row.playbook_version,
     )
 
 
@@ -391,6 +394,7 @@ def _trade(row: OmsTrade) -> Trade:
         ),
         traded_at=row.traded_at,
         match_type=row.match_type or "continuous",
+        realized_pnl=row.realized_pnl if row.realized_pnl is not None else Decimal("0.00"),
     )
 
 
@@ -475,8 +479,25 @@ def _is_order_idempotency_conflict(exc: IntegrityError) -> bool:
 
 
 class SqlTradingRepository:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, *, trial_guard: object | None = None) -> None:
         self.session = session
+        # 试验预算守卫（item 635）：只在下单/成交同事务里追加约束与自动停用，
+        # 不替换任何既有风控。由 container 装配；测试可留空（不挂用预算）。
+        self.trial_guard = trial_guard
+
+    async def notify_trial_settled(self, *, order: Order, now: datetime) -> None:
+        """成交结算后同事务通知试验预算重算/自动停用（幂等，不 commit）。"""
+        guard = self.trial_guard
+        if guard is None or order.trial_budget_id is None:
+            return
+        callback = getattr(guard, "on_order_settled", None)
+        if callback is None:
+            return
+        await callback(
+            account_id=order.account_id,
+            trial_budget_id=order.trial_budget_id,
+            now=now,
+        )
 
     # ------------------------------------------------------------------ 账户
 
@@ -1074,6 +1095,9 @@ class SqlTradingRepository:
             replaced_by_order_id=order.replaced_by_order_id,
             priority=order.priority,
             auction_pending=order.auction_pending,
+            trial_budget_id=order.trial_budget_id,
+            playbook_key=order.playbook_key,
+            playbook_version=order.playbook_version,
         )
         self.session.add(row)
         try:
@@ -1151,6 +1175,12 @@ class SqlTradingRepository:
         row.last_match_at = order.last_match_at
         row.auction_pending = order.auction_pending
         row.replaced_by_order_id = order.replaced_by_order_id
+        # 试验归属只在首次落库时确定；存量旧行（无归属）在首次 save 时补写一次，
+        # 之后归属不可变（改单继承原单归属，绝不会被 save_order 改写）。
+        if row.trial_budget_id is None and order.trial_budget_id is not None:
+            row.trial_budget_id = order.trial_budget_id
+            row.playbook_key = order.playbook_key
+            row.playbook_version = order.playbook_version
 
     async def record_match_skip(
         self,
@@ -1697,6 +1727,7 @@ class SqlTradingRepository:
             transfer_fee=trade.fee.transfer_fee,
             traded_at=trade.traded_at or now_utc(),
             match_type=trade.match_type,
+            realized_pnl=trade.realized_pnl,
         )
         self.session.add(row)
         await self.session.flush()

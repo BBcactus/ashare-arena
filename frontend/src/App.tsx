@@ -26,6 +26,7 @@ import { MePage } from "@/pages/MePage";
 import { RolesPage } from "@/pages/RolesPage";
 import { PlaybooksPage } from "@/pages/PlaybooksPage";
 import { JournalPage } from "@/pages/JournalPage";
+import { TrialBudgetsPage } from "@/pages/TrialBudgetsPage";
 import { AgentsPage } from "@/pages/AgentsPage";
 import { SubscriptionsPage } from "@/pages/SubscriptionsPage";
 import { AgentDetailPage } from "@/pages/AgentDetailPage";
@@ -94,6 +95,7 @@ export default function App() {
           <Route path="/me/roles" element={<RolesPage />} />
           <Route path="/me/playbooks" element={<PlaybooksPage />} />
           <Route path="/me/journal" element={<JournalPage />} />
+          <Route path="/me/trial-budgets" element={<TrialBudgetsPage />} />
           <Route path="/me/subscriptions" element={<SubscriptionsPage />} />
           <Route path="/me/config-requests" element={<ConfigRequestsPage />} />
           <Route path="/me/agents/:agentId" element={<AgentDetailPage />} />

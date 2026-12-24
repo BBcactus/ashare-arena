@@ -27,6 +27,12 @@ class RoleNameConflict(Conflict):
     code = "strategy.role.name_conflict"
 
 
+class TrialBudgetNotFound(NotFound):
+    """试验预算不存在，或不属于当前账户/用户/agent（不泄露存在性，统一 404）。"""
+
+    code = "strategy.trial_budget.not_found"
+
+
 class JournalNotFound(NotFound):
     """日志不存在，或不属于当前用户/agent（不泄露存在性，统一 404）。"""
 
@@ -40,4 +46,5 @@ __all__ = [
     "PresetPlaybookProtected",
     "RoleNameConflict",
     "RoleNotFound",
+    "TrialBudgetNotFound",
 ]

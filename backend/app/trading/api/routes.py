@@ -136,6 +136,11 @@ class PlaceOrderBody(BaseModel):
     protect: ProtectBody | None = Field(
         None, description="买入后服务端原生止损/止盈（OCO）；卖单不可绑定"
     )
+    trial_budget_id: int | None = Field(
+        None, description="策略试验预算 id（item 635）：仅挂用已有预算的额外约束，不替代任何风控"
+    )
+    playbook_key: str | None = Field(None, description="打法归属 key（试验预算/评价口径）")
+    playbook_version: int | None = Field(None, description="打法版本（试验预算/评价口径）")
 
     @field_validator("idempotency_key", mode="after")
     @classmethod
@@ -386,6 +391,7 @@ async def replace_order(
             agent_id=identity.agent.id,
             limit_up_history=container.limit_up_history,
             scene_memory=container.scene_memory,
+            trial_guard=getattr(repo, "trial_guard", None),
         )
     return api_ok(result.to_dict())
 
@@ -434,6 +440,9 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
         protect=(
             body.protect.model_dump(exclude_none=True) if body.protect is not None else None
         ),
+        trial_budget_id=body.trial_budget_id,
+        playbook_key=body.playbook_key,
+        playbook_version=body.playbook_version,
     )
     async with container.repo_scope() as repo:
         result = await order_uc.place_order(
@@ -445,6 +454,7 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
             protection_health=container.trigger_engine.health,
             limit_up_history=container.limit_up_history,
             scene_memory=container.scene_memory,
+            trial_guard=getattr(repo, "trial_guard", None),
         )
     return api_ok(result.to_dict())
 
