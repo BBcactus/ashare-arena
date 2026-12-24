@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-12-16
+updated: 2026-12-24
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -89,6 +89,50 @@ backend/tests/
   2026-12-07 全量 5684 passed / 8 skipped 里就有两条是这样被静默摘掉的。
 - 需要独立循环的用例（真的测并发/取消）自己标 `pytest.mark.asyncio(loop_scope="function")`，
   且不要碰全局 engine。
+
+### 单连接共享会话的夹具：并发要排队、取消要 shield（item 192）
+
+一批真库用例为了「整轮写完一起回滚」，在同一条连接上开
+`AsyncSession(bind=conn, join_transaction_mode="create_savepoint")` 当夹具会话用。按「路由请求
+会不会走进这个 session」分两层——坑只在第二层出现：
+
+- **只共享连接与未提交事务**（没有替换路由模块的 `session_scope`，用例自己拿 session 跑代码）：
+  `test_wake_batch_merge_db.py`、`test_quiet_news_digest.py`、`test_quiet_news_accumulation.py`、
+  `test_commitment_verify_db.py`、`test_lhb_seed.py`、`test_source_catalog_seed.py`。这些夹具里
+  只有一条线在跑，HTTP 请求根本不碰这个 session（`test_wake_batch_merge_db.py` 全文件
+  `rg session_scope` 零命中、不发请求，就属于这一层）。
+- **把路由模块的 `session_scope` 换成同一个 session**（请求会走进来，才需要下面的纪律）：
+  `test_listener_dsh_acp_integration.py`（四个路由模块）、`test_subscription_delivery_history.py`、
+  `test_listener_model_catalog_preflight.py`、`test_wake_untried.py`、`test_verbal_commitment_route_db.py`；
+  `test_quiet_backlog_db.py` 只有 :911 那一处夹具做这种替换，同文件其它夹具仍是上面那一层。
+
+生产链路不受这个约束——那边一个请求一个 session；夹具里的共享是**测试自己造的**。
+只要第二层夹具的被测代码在同一段时间里发多个请求，这个共享就成了坑：
+
+| 症状 | 成因 | 夹具要做的 |
+|---|---|---|
+| `InvalidRequestError: This session is provisioning a new connection; concurrent operations are not permitted` | 两个请求同时在飞（Listener 一轮里 ACP reader 任务 POST `/turns/{batch}/events`、`watch_cancel` 任务 GET `/turns/{batch}/cancel`，轮次一超过 `CANCEL_POLL_SECONDS`=1s 就会撞上） | 跨 task 排队，同 task 可重入（嵌套 `session_scope` 用裸锁会自锁） |
+| `PendingRollbackError: Can't reconnect until invalid transaction is rolled back`，且失败点位每次不同 | 在飞的请求被拦腰取消（Listener 收尾 `watcher.cancel()` / `reader.cancel()`），SQLAlchemy 把共享连接标成失效，之后每个使用者都只剩这一个错 | 把请求放进独立 task 并 `asyncio.shield`，调用方被取消时请求照跑完；收尾前等在飞的请求落地 |
+| 一个请求在事务里报错后，后面全部连坐 | 夹具的 `scope()` 不做回滚（生产 `session_scope` 失败必回滚） | 把残局延后到**下一次取用时的健康 task** 里 `rollback()`；在被取消的栈里回滚会被 cancel scope 再打断，实测不可靠 |
+
+- 为什么不干脆「一个请求一个 session」：夹具的隔离靠的是**同一条连接上的未提交事务**——换独立
+  连接就看不见 setup 的未提交数据（agent / 订阅 / 唤醒全都不存在），而在这条连接上再开多个
+  session 照样不能并发（`AsyncConnection` 同样非并发安全）。所以要么排队，要么改成「提交 +
+  手工清理」的另一种隔离模型；前者改动最小，也是本仓当前做法。
+- 参考实现：`backend/tests/test_listener_dsh_acp_integration.py` 的 `_SessionGate` /
+  `_ShieldedClient`，以及同文件四条用例（并发 gather、流式轮次 + 调密取消轮询、事务被打断后
+  仍能续用、同 task 嵌套重入）。四条都是**确定性**的：注入的是时序（并发/取消/嵌套），不是产品逻辑。
+- 用例该标哪种 `loop_scope`：这四条要的是**同一个事件循环内的多任务交错**（gather、shield、
+  同 task 嵌套重入都发生在会话循环里，并且必须复用夹具那条连接上的未提交事务），所以它们标
+  `pytest.mark.asyncio(loop_scope="session")`，跟着夹具用会话循环与全局 engine。本节上一段那条
+  「真的测并发/取消就自己标 `loop_scope="function"`、不要碰全局 engine」针对的是**需要独立事件
+  循环**的用例（自建 engine、在别的循环里跑并发）。两种都合法，区别只在隔离边界：夹具的未提交
+  数据只在本会话循环的这条连接上可见，另起循环就连不上 setup，用例会因为「agent 不存在」而红。
+- 别用「加大 sleep / 多跑几遍碰运气」把它做绿：夹具要的是排队，不是错峰；断言里带上
+  `peak_inflight >= 2` 这类证据，免得用例悄悄变成空跑。同理，`contended` 这类计数随机器负载变化
+  （本机某次十几、另一次复评在同一台机器的评审容器里测到 41（换了一次临时库）），只能断「出现过」，不要断固定区间。
+- 纯顺序执行的夹具（只有一条线在跑）今天不会红，但一旦被测代码引入并发（订阅派发、后台
+  补发、SSE）就同样中招——新写这类夹具时直接复用上面两条纪律。
 
 ### 真库数据依赖：`@pytest.mark.env_data`
 
