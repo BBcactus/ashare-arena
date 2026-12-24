@@ -184,7 +184,7 @@ class TencentAdapter:
             try:
                 batch = await self._fetch_quote_stream_chunk(chunk)
             except TencentFetchError as exc:
-                detail = f"chunk:{len(chunk)}:{exc.kind}"
+                detail = f"chunk:{start + 1}..{start + len(chunk)}:{exc.kind}"
                 if exc.status is not None:
                     detail = f"{detail}:{exc.status}"
                 gaps.append(StreamGap(None, GAP_UPSTREAM_FAILED, detail))

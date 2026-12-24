@@ -15,7 +15,7 @@ import asyncio
 import logging
 import time as _time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 
 from app.marketdata.domain.ports import TradingCalendarPort
@@ -25,6 +25,7 @@ from app.marketdata.domain.quote_stream import (
     GAP_DB_WRITE_FAILED,
     GAP_INVALID_SYMBOLS,
     GAP_QUOTE_STALE,
+    GAP_RING_APPEND_FAILED,
     GAP_SEQ_PERSIST_FAILED,
     GAP_SEQ_RESET,
     GAP_TARGET_DROPPED,
@@ -106,11 +107,22 @@ class QuoteStreamSequencer:
     - `skip` 为被丢弃的节拍数：seq 跳过这些槽位，让断拍在序号上可见。
     """
 
-    def __init__(self, store: QuoteStreamSeqStorePort | None = None) -> None:
+    def __init__(
+        self,
+        store: QuoteStreamSeqStorePort | None = None,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> None:
         self._store = store
+        self._timeout_seconds = timeout_seconds
         self._trade_date: date | None = None
         self._seq = 0
         self._started = False
+
+    async def _store_call(self, coro: Awaitable[object]) -> object:
+        if self._timeout_seconds is None:
+            return await coro
+        return await asyncio.wait_for(coro, timeout=max(0.001, self._timeout_seconds))
 
     @property
     def trade_date(self) -> date | None:
@@ -127,7 +139,7 @@ class QuoteStreamSequencer:
             load_failed = False
             if self._store is not None:
                 try:
-                    loaded = await self._store.load(trade_date)
+                    loaded = await self._store_call(self._store.load(trade_date))
                 except Exception as exc:  # noqa: BLE001 — 水位读失败不能阻断采集
                     load_failed = True
                     gaps.append(
@@ -158,7 +170,7 @@ class QuoteStreamSequencer:
         if self._store is None or self._trade_date is None:
             return None
         try:
-            await self._store.save(self._trade_date, self._seq)
+            await self._store_call(self._store.save(self._trade_date, self._seq))
         except Exception as exc:  # noqa: BLE001 — 写失败下一拍继续，gap 显式可见
             return StreamGap(
                 None,
@@ -297,14 +309,25 @@ class CollectQuoteStream:
             books=tuple(books),
             gaps=tuple(gaps),
         )
-        ring_result = self._ring.append_frame(frame)
+        ring_appended = 0
+        duplicates = 0
+        try:
+            ring_result = self._ring.append_frame(frame)
+            ring_appended = ring_result.appended
+            duplicates = ring_result.duplicates
+        except Exception as exc:  # noqa: BLE001 — ring 追加失败不阻塞落库/下一拍，显式记 gap
+            logger.warning("行情流 ring 追加失败 seq=%d: %s", seq, exc)
+            gaps = self._finalize_frame_gaps(
+                [*gaps, StreamGap(None, GAP_RING_APPEND_FAILED, type(exc).__name__)]
+            )
+            frame = replace(frame, gaps=tuple(gaps))
 
         self.stats.beats += 1
         self.stats.ticks_seen += len(ticks)
         self.stats.ticks_written += ticks_written
         self.stats.books_seen += len(books)
         self.stats.books_written += books_written
-        self.stats.ticks_duplicates += ring_result.duplicates
+        self.stats.ticks_duplicates += duplicates
         self.stats.gaps += len(gaps)
 
         logger.info(
@@ -315,8 +338,8 @@ class CollectQuoteStream:
             len(books),
             ticks_written,
             books_written,
-            ring_result.appended,
-            ring_result.duplicates,
+            ring_appended,
+            duplicates,
             len(gaps),
             to_beijing_iso(frame.as_of),
         )
@@ -330,8 +353,8 @@ class CollectQuoteStream:
             gaps=tuple(gaps),
             as_of=as_of,
             frame=frame,
-            duplicates=ring_result.duplicates,
-            ring_appended=ring_result.appended,
+            duplicates=duplicates,
+            ring_appended=ring_appended,
             dropped_beats=dropped,
         )
 
@@ -379,12 +402,15 @@ class CollectQuoteStream:
         # 按上游单请求上限分块并发：每块独立 wait_for/失败隔离，某块超时不吃掉
         # 已成功分块的数据（>50 只时不再用外层单个 wait_for 包住全部分块）。
         chunks = [
-            requested[start : start + STREAM_CHUNK_SIZE]
+            (start, requested[start : start + STREAM_CHUNK_SIZE])
             for start in range(0, len(requested), STREAM_CHUNK_SIZE)
         ]
         multi = len(chunks) > 1
         batches = await asyncio.gather(
-            *(self._fetch_chunk(chunk, multi=multi) for chunk in chunks)
+            *(
+                self._fetch_chunk(codes, multi=multi, offset=offset)
+                for offset, codes in chunks
+            )
         )
         quotes: dict = {}
         depths: dict = {}
@@ -396,9 +422,13 @@ class CollectQuoteStream:
         gaps.extend(batch_gaps)
         return QuoteStreamBatch(quotes=quotes, depths=depths, gaps=tuple(batch_gaps))
 
-    async def _fetch_chunk(self, codes: list[str], *, multi: bool) -> QuoteStreamBatch:
+    async def _fetch_chunk(
+        self, codes: list[str], *, multi: bool, offset: int = 0
+    ) -> QuoteStreamBatch:
         def detail(base: str) -> str:
-            return base if not multi else f"{base}:chunk:{len(codes)}"
+            if not multi:
+                return base
+            return f"{base}:chunk:{offset + 1}..{offset + len(codes)}"
 
         try:
             batch = await asyncio.wait_for(
@@ -419,6 +449,19 @@ class CollectQuoteStream:
             )
         if batch.gaps:
             self.stats.upstream_failures += 1
+            if multi:
+                chunk_tag = f"chunk:{offset + 1}..{offset + len(codes)}"
+                batch = replace(
+                    batch,
+                    gaps=tuple(
+                        StreamGap(
+                            gap.code,
+                            gap.reason,
+                            f"{gap.detail}:{chunk_tag}" if gap.detail else chunk_tag,
+                        )
+                        for gap in batch.gaps
+                    ),
+                )
         return batch
 
     # -- 组帧 -------------------------------------------------------------

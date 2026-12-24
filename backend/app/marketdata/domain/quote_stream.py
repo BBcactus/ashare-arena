@@ -44,6 +44,7 @@ GAP_TARGET_FAILED = "target_failed"
 GAP_CALENDAR_UNAVAILABLE = "calendar_unavailable"
 GAP_INVALID_SYMBOLS = "invalid_symbols"
 GAP_TARGET_DROPPED = "target_dropped"
+GAP_RING_APPEND_FAILED = "ring_append_failed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,26 +399,31 @@ class QuoteStreamRing:
         self._source_ids.clear()
         self._source_names.clear()
 
-    def _source_id(self, source: str) -> int:
-        source_id = self._source_ids.get(source)
+    @staticmethod
+    def _source_id_in(source: str, source_ids: dict[str, int], source_names: list[str]) -> int:
+        source_id = source_ids.get(source)
         if source_id is None:
-            source_id = len(self._source_names)
+            source_id = len(source_names)
             if source_id > 0xFFFF:
                 raise ValueError("ring 内 source 种类超过上限")
-            self._source_ids[source] = source_id
-            self._source_names.append(source)
+            source_ids[source] = source_id
+            source_names.append(source)
         return source_id
 
     def append_frame(self, frame: QuoteStreamFrame) -> RingAppendResult:
-        """把一帧的 tick/book 写入 ring；重复 `(code, as_of)` 跳过并计数。"""
-        if self._trade_date is None:
-            self._trade_date = frame.trade_date
-        elif frame.trade_date != self._trade_date:
-            # 跨日：新交易日从空 ring 开始（每 symbol 600 拍只属于当日）
-            self._reset_for_new_day()
-            self._trade_date = frame.trade_date
+        """把一帧的 tick/book 写入 ring；重复 `(code, as_of)` 跳过并计数。
 
-        self._last_seq = frame.seq
+        先在同一帧内全部编码/校验成功，再原子提交 ring 状态（跨日清空、LRU、
+        source 映射、last_seq/duplicates）。编码失败（非法 Decimal、超 5 档、
+        溢出等）时 ring 保持调用前状态不变，由调用方记 gap/日志。
+        """
+        day_changed = self._trade_date is not None and frame.trade_date != self._trade_date
+        sim_entries: OrderedDict[str, deque[bytes]] = (
+            OrderedDict() if day_changed else OrderedDict(self._entries)
+        )
+        staged_source_ids = dict(self._source_ids)
+        staged_source_names = list(self._source_names)
+        ops: list[tuple[str, str, bytes | None]] = []
         tick_map = frame.tick_map()
         book_map = frame.book_map()
         ordered_codes: list[str] = list(tick_map)
@@ -434,21 +440,14 @@ class QuoteStreamRing:
                 assert book is not None  # ordered_codes 只含 tick/book 至少其一的 code
                 as_of = book.as_of
             as_of_us, _ = _encode_dt(as_of)
-            bucket = self._entries.get(code)
+            bucket = sim_entries.get(code)
             if bucket:
                 latest_us = _AS_OF_ONLY.unpack_from(bucket[-1], _AS_OF_OFFSET)[0]
                 if latest_us == as_of_us:
                     duplicates += 1
-                    self._duplicates += 1
-                    self._entries.move_to_end(code)
+                    sim_entries.move_to_end(code)
+                    ops.append(("duplicate", code, None))
                     continue
-            if bucket is None:
-                if len(self._entries) >= self._max_symbols:
-                    self._entries.popitem(last=False)
-                bucket = deque(maxlen=self._capacity)
-                self._entries[code] = bucket
-            else:
-                self._entries.move_to_end(code)
             entry = RingEntry(
                 seq=frame.seq,
                 trade_date=frame.trade_date,
@@ -457,8 +456,42 @@ class QuoteStreamRing:
                 tick=tick,
                 book=book,
             )
-            bucket.append(self._encode(entry))
+            record = self._encode(entry, staged_source_ids, staged_source_names)
+            if bucket is None:
+                if len(sim_entries) >= self._max_symbols:
+                    evicted, _ = sim_entries.popitem(last=False)
+                    ops.append(("evict", evicted, None))
+                sim_entries[code] = deque(maxlen=self._capacity)
+                ops.append(("append", code, record))
+            else:
+                sim_entries.move_to_end(code)
+                ops.append(("append", code, record))
             appended += 1
+
+        # 全部预编码成功后才提交：编码异常不会留下半截状态。
+        if day_changed:
+            # 跨日：新交易日从空 ring 开始（每 symbol 600 拍只属于当日）
+            self._reset_for_new_day()
+        self._trade_date = frame.trade_date
+        self._last_seq = frame.seq
+        self._source_ids = staged_source_ids
+        self._source_names = staged_source_names
+        for op, code, record in ops:
+            if op == "evict":
+                self._entries.pop(code, None)
+                continue
+            if op == "duplicate":
+                self._entries.move_to_end(code)
+                self._duplicates += 1
+                continue
+            assert record is not None
+            bucket = self._entries.get(code)
+            if bucket is None:
+                bucket = deque(maxlen=self._capacity)
+                self._entries[code] = bucket
+            else:
+                self._entries.move_to_end(code)
+            bucket.append(record)
         return RingAppendResult(appended=appended, duplicates=duplicates)
 
     def total_entries(self) -> int:
@@ -466,7 +499,12 @@ class QuoteStreamRing:
 
     # -- 紧凑编码（约 286 B/拍，避免 dataclass+Decimal 的 ~3KB/拍） ------------
 
-    def _encode(self, entry: RingEntry) -> bytes:
+    def _encode(
+        self,
+        entry: RingEntry,
+        source_ids: dict[str, int],
+        source_names: list[str],
+    ) -> bytes:
         ts_us, ts_off = _encode_dt(entry.ts)
         as_of_us, as_of_off = _encode_dt(entry.as_of)
         parts = [
@@ -494,7 +532,7 @@ class QuoteStreamRing:
                     _encode_decimal(tick.prev_close),
                     _encode_decimal(tick.limit_up),
                     _encode_decimal(tick.limit_down),
-                    self._source_id(tick.source),
+                    self._source_id_in(tick.source, source_ids, source_names),
                 )
             )
         if entry.book is not None:
@@ -507,7 +545,7 @@ class QuoteStreamRing:
                 _BOOK_HEADER.pack(
                     book_as_of_us,
                     book_as_of_off,
-                    self._source_id(book.source),
+                    self._source_id_in(book.source, source_ids, source_names),
                     len(book.bids),
                     len(book.asks),
                 )

@@ -9,6 +9,7 @@ import ast
 import asyncio
 import inspect
 import tracemalloc
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -30,6 +31,7 @@ from app.marketdata.domain.quote_stream import (
     GAP_BOOK_MISSING,
     GAP_DB_WRITE_FAILED,
     GAP_QUOTE_STALE,
+    GAP_RING_APPEND_FAILED,
     GAP_SEQ_PERSIST_FAILED,
     GAP_SEQ_RESET,
     GAP_UPSTREAM_FAILED,
@@ -261,7 +263,7 @@ def test_get_quote_stream_explicit_failures_do_not_raise(result, kind):
     assert len(batch.gaps) == 1
     gap = batch.gaps[0]
     assert gap.reason == GAP_UPSTREAM_FAILED
-    assert gap.detail.startswith("chunk:1:")
+    assert gap.detail.startswith("chunk:1..1:")
     assert kind in (gap.detail or "")
 
 
@@ -279,7 +281,7 @@ def test_get_quote_stream_failed_chunk_does_not_drop_other_chunk():
     batch = asyncio.run(adapter.get_quote_stream(codes))
 
     assert set(batch.quotes) == {"600051"}
-    assert any(g.detail == "chunk:50:http_429:429" for g in batch.gaps)
+    assert any(g.detail == "chunk:1..50:http_429:429" for g in batch.gaps)
 
 
 def test_fetch_stream_text_rate_limited_is_explicit(monkeypatch):
@@ -808,15 +810,21 @@ class MemorySeqStore:
         self.saves: list[tuple[date, int]] = []
         self.fail_load = False
         self.fail_save = False
+        self.slow_load = 0.0
+        self.slow_save = 0.0
 
     async def load(self, trade_date: date) -> int | None:
         self.loads.append(trade_date)
+        if self.slow_load:
+            await asyncio.sleep(self.slow_load)
         if self.fail_load:
             raise OSError("load failed")
         return self.values.get(trade_date)
 
     async def save(self, trade_date: date, seq: int) -> None:
         self.saves.append((trade_date, seq))
+        if self.slow_save:
+            await asyncio.sleep(self.slow_save)
         if self.fail_save:
             raise OSError("save failed")
         self.values[trade_date] = seq
@@ -881,6 +889,35 @@ def test_sequencer_load_and_save_failures_are_explicit_and_non_blocking():
     assert gap.detail == "save:OSError"
 
     # 写失败不阻塞下一拍，进程内仍单调递增
+    value2, gaps2 = asyncio.run(seq.next(DAY))
+    assert value2 == 2 and gaps2 == []
+
+
+def test_sequencer_slow_store_load_and_save_time_out_as_persist_gap():
+    store = MemorySeqStore()
+    store.slow_load = 1.0
+    store.slow_save = 1.0
+    seq = QuoteStreamSequencer(store, timeout_seconds=0.02)
+
+    import time
+
+    started = time.monotonic()
+    value, gaps = asyncio.run(seq.next(DAY))
+    assert time.monotonic() - started < 0.5
+    assert value == 1
+    assert [(g.reason, g.detail) for g in gaps] == [
+        (GAP_SEQ_PERSIST_FAILED, "load:TimeoutError")
+    ]
+
+    started = time.monotonic()
+    gap = asyncio.run(seq.persist())
+    assert time.monotonic() - started < 0.5
+    assert gap is not None
+    assert (gap.reason, gap.detail) == (GAP_SEQ_PERSIST_FAILED, "save:TimeoutError")
+
+    # 慢盘超时后进程内序号仍单调递增，不阻塞下一拍
+    store.slow_load = 0.0
+    store.slow_save = 0.0
     value2, gaps2 = asyncio.run(seq.next(DAY))
     assert value2 == 2 and gaps2 == []
 
@@ -1033,6 +1070,90 @@ def test_ring_accessors_with_unknown_code():
     assert ring.latest("999999") is None
     assert ring.since("999999", 0) == ()
     assert ring.size("999999") == 0
+
+
+def test_ring_append_encode_failure_leaves_state_unchanged():
+    ring = QuoteStreamRing(capacity=5)
+    ring.append_frame(_frame(1, NOW, {"600000": NOW}))
+    before_bytes = ring.payload_bytes()
+    before_codes = ring.codes
+
+    bad_tick = StreamTick(
+        code="000001",
+        price=Decimal("1e30"),  # 超出 int64 缩放范围，_encode_decimal 抛 ValueError
+        change_pct=Decimal("0.01"),
+        volume=100,
+        amount=Decimal(100),
+        open=None,
+        high=None,
+        low=None,
+        prev_close=Decimal(10),
+        limit_up=Decimal(11),
+        limit_down=Decimal(9),
+        as_of=NOW + timedelta(seconds=3),
+        source="new-source",
+    )
+    good_tick = replace(bad_tick, code="600000", price=Decimal("10.50"), source="tencent")
+    bad_frame = QuoteStreamFrame(
+        seq=2,
+        trade_date=DAY,
+        ts=NOW + timedelta(seconds=3),
+        as_of=NOW + timedelta(seconds=3),
+        source="tencent",
+        ticks=(good_tick, bad_tick),  # 第一只已预编码，第二只失败 → 全部不提交
+    )
+
+    with pytest.raises(ValueError):
+        ring.append_frame(bad_frame)
+
+    assert ring.last_seq == 1
+    assert ring.trade_date == DAY
+    assert ring.codes == before_codes == ("600000",)
+    assert ring.size("600000") == 1 and ring.size("000001") == 0
+    assert ring.payload_bytes() == before_bytes
+    assert [e.seq for e in ring.series("600000")] == [1]
+    assert ring.duplicates == 0
+
+    # 跨日失败也不清空当日 ring / 不推进 trade_date
+    next_day = date(2026, 12, 25)
+    cross_day_bad = QuoteStreamFrame(
+        seq=9,
+        trade_date=next_day,
+        ts=NOW + timedelta(days=1),
+        as_of=NOW + timedelta(days=1),
+        source="tencent",
+        ticks=(replace(bad_tick, as_of=NOW + timedelta(days=1)),),
+    )
+    with pytest.raises(ValueError):
+        ring.append_frame(cross_day_bad)
+    assert ring.trade_date == DAY
+    assert ring.codes == ("600000",) and ring.last_seq == 1
+    assert ring.size("600000") == 1
+
+
+def test_collector_catches_ring_append_failure_and_records_gap():
+    class _BrokenRing(QuoteStreamRing):
+        def append_frame(self, frame):  # type: ignore[override]
+            raise ValueError("encode failed")
+
+    ring = _BrokenRing()
+    repo = FakeRepo()
+    source = FakeSource(
+        QuoteStreamBatch(
+            quotes={"600000": _quote("600000")},
+            depths={"600000": _depth("600000")},
+        )
+    )
+    use_case = _collector(source, repo, scope=FakeScope(["600000"]), ring=ring)
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is True and result.frame is not None
+    assert result.ring_appended == 0 and result.duplicates == 0
+    assert result.frame.gaps[-1].reason == GAP_RING_APPEND_FAILED
+    assert result.frame.gaps[-1].detail == "ValueError"
+    assert len(repo.ticks) == 1 and len(repo.books) == 1  # 落库不受 ring 失败影响
+    assert use_case.stats.beats == 1
 
 
 def test_frame_payload_contains_required_fields():
@@ -1251,7 +1372,7 @@ def test_collector_second_chunk_timeout_keeps_first_chunk_through_real_adapter()
     timeout_gaps = [
         g for g in result.frame.gaps if g.reason == GAP_UPSTREAM_FAILED and "timeout" in (g.detail or "")
     ]
-    assert [g.detail for g in timeout_gaps] == ["timeout:chunk:10"]
+    assert [g.detail for g in timeout_gaps] == ["timeout:chunk:51..60"]
     assert stats.upstream_failures == 1
 
 
@@ -1283,8 +1404,66 @@ def test_collector_first_chunk_timeout_keeps_second_chunk_through_real_adapter()
     timeout_gaps = [
         g for g in result.frame.gaps if g.reason == GAP_UPSTREAM_FAILED and "timeout" in (g.detail or "")
     ]
-    assert [g.detail for g in timeout_gaps] == ["timeout:chunk:50"]
+    assert [g.detail for g in timeout_gaps] == ["timeout:chunk:1..50"]
     assert stats.upstream_failures == 1
+
+
+def test_collector_two_chunks_same_failure_keep_two_distinct_timeout_gaps():
+    codes = _codes(100)
+    source = FakeSource(fail=TimeoutError())
+    stats = QuoteStreamStats()
+    use_case = _collector(
+        source,
+        scope=FakeScope(codes),
+        max_symbols=100,
+        timeout_seconds=0.05,
+        stats=stats,
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.frame is not None
+    timeout_gaps = [
+        g
+        for g in result.frame.gaps
+        if g.reason == GAP_UPSTREAM_FAILED and "timeout" in (g.detail or "")
+    ]
+    assert [g.detail for g in timeout_gaps] == [
+        "timeout:chunk:1..50",
+        "timeout:chunk:51..100",
+    ]
+    assert stats.upstream_failures == 2
+
+
+def test_collector_two_chunks_same_adapter_network_failure_keep_two_gaps():
+    codes = _codes(100)
+
+    async def handler(url: str):
+        raise httpx.ConnectError("network down")
+
+    client = _AsyncUrlClient(handler)
+    adapter = TencentAdapter(client, stream_timeout=1.0)  # type: ignore[arg-type]
+    stats = QuoteStreamStats()
+    use_case = _collector(
+        adapter,  # type: ignore[arg-type]
+        scope=FakeScope(codes),
+        max_symbols=100,
+        timeout_seconds=0.5,
+        stats=stats,
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.frame is not None
+    network_gaps = [
+        g
+        for g in result.frame.gaps
+        if g.reason == GAP_UPSTREAM_FAILED and "network" in (g.detail or "")
+    ]
+    assert len(network_gaps) == 2
+    assert len({g.detail for g in network_gaps}) == 2
+    assert all("chunk:1..50" in (g.detail or "") or "chunk:51..100" in (g.detail or "") for g in network_gaps)
+    assert stats.upstream_failures == 2
 
 
 def test_slow_scope_times_out_within_budget_and_records_gap():

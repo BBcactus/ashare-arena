@@ -1108,7 +1108,8 @@ async def lifespan(app: FastAPI):
         ring = QuoteStreamRing(capacity=settings.quote_stream_ring_capacity)
         stream_stats = QuoteStreamStats()
         sequencer = QuoteStreamSequencer(
-            FileQuoteStreamSeqStore(settings.quote_stream_seq_file)
+            FileQuoteStreamSeqStore(settings.quote_stream_seq_file),
+            timeout_seconds=settings.quote_stream_scope_timeout_seconds,
         )
         stream_scope = CompositeSnapshotScope(
             [

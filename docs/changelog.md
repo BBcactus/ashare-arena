@@ -39,7 +39,14 @@ code_anchor: []
 - **文档**：`docs/testing.md` §六 新增「单连接共享会话的夹具：并发要排队、取消要 shield（item 192）」——把三种症状（`InvalidRequestError` / `PendingRollbackError` 点位漂移 / 事务被打断后连坐）对应到三条夹具纪律，列出同样用这套夹具模式的文件，并写明「别用加大 sleep 或多跑几遍碰运气把它做绿，断言里要带 `peak_inflight >= 2` 这类证据」。无 API/事件/表结构变化，`docs/api-reference.md`、`docs/event-catalog.md`、`docs/data-model.md` 无需同步；`docs/roadmap.md` 原先没有本片跟踪条目，故不新增。
 - **未覆盖/风险**：① 本机（macOS + 容器）按现有时序复现不出原 flake，红是靠**确定性注入**证明的——真实慢容器/高负载下的复现仍只在 PR #447 那次评审里出现过；② shield 的代价已在夹具 docstring 写明：被取消那次请求的写在夹具里不会被丢掉（生产里它的 session 直接作废），本文件断的是「会话不该被打断、正文一条不少」，不依赖「取消即丢弃」语义；③ 其它同样用单连接共享会话的测试文件本次**没有**改造（它们的用例当前是顺序执行、不会红），只在 `docs/testing.md` 立了规矩，等哪条真的引入并发再按参考实现改；④ 全量 `pytest tests -q` 未跑（本片只动一个测试文件），CI 会跑。
 
-### 🔧 已修复：M1b PR #456 独立 review 7 项（item 629，2026-12-24）
+### ✅ 已修复：M1b PR #456 复核收尾——分块 gap 可区分与 ring 原子追加（item 629，2026-12-24）
+
+- **分块失败 gap**：`CollectQuoteStream._fetch_chunk`（多块时）与 `TencentAdapter.get_quote_stream` 的失败 detail 由 `len(codes)` 改为起止范围 `chunk:start..end`（如 `timeout:chunk:1..50` / `timeout:chunk:51..100`；adapter 返回的 gap 在采集层再附上全局块范围），同类型两块失败不再被 `_finalize_frame_gaps` 合并成 1 条，与 `stats.upstream_failures` 一致。补 100 只两块均超时 / 均网络失败各保留 2 条 gap 的回归测试。
+- **ring 原子追加**：`QuoteStreamRing.append_frame` 先在局部拷贝的 source 映射上预编码全部条目并模拟 LRU/重复判断，全部成功后才提交 `_entries/_source_ids/_source_names/_trade_date/_last_seq/_duplicates`；编码异常（非法 Decimal、超 5 档、溢出）时 ring 状态完全不变，`CollectQuoteStream` 捕获后记 `ring_append_failed` gap 且不影响落库/下一拍。补同帧第二只编码失败与跨日失败状态不变、collector 捕获记 gap 的测试。
+- **seq 水位超时**：`QuoteStreamSequencer` 支持 `timeout_seconds`（`main.py` 传 `QUOTE_STREAM_SCOPE_TIMEOUT_SECONDS`），水位 load/save 走 `wait_for`，慢盘超时记 `seq_persist_failed`（`load:TimeoutError`/`save:TimeoutError`），不阻塞拍。补慢 store 回归测试。
+- **验证**：`tests/test_quote_stream.py` 66 passed；相关定向测试与门禁见 PR #456。未改范围/未合并/未部署。
+
+### ✅ 已修复：M1b PR #456 独立 review 7 项（item 629，2026-12-24）
 
 - **背景**：PR #456（分支 `BBcactus/m1b-collector-629`）独立 review 指出 7 项问题：超时配置未真正注入适配器、>50 只分块被外层单 `wait_for` 整批取消、DB 写失败污染共享 `AsyncSession` 事务、ring 对象内存约 90/180MiB 远超文档 12/24MB、scope 同步加载/DB 写入无超时、3s 流逐拍落 raw 约 70–180MB/交易日、配置注释漏第四类目标。逐项修复并补回归，不改范围。
 - **修复**：① `registry._build_generic` 把 `quote_stream_timeout_seconds` 注入 `TencentAdapter.stream_timeout`（同时作 HTTP timeout 与采集层每块 `wait_for`，同值且都生效，文档明确为单块请求超时）；② `CollectQuoteStream._fetch_batch` 按 50 只切块并发，`_fetch_chunk` 每块独立超时/失败隔离，已成功块不丢；③ `SqlQuoteSnapshotRepository.save_ticks/save_books` 用 `begin_nested()` SAVEPOINT 隔离，失败只回滚该表、不虚报写入；④ `QuoteStreamRing` 改紧凑二进制 `struct` 编码（286B/拍：Decimal×1e6 int64、UTC 微秒、source intern），读取按需解码，`tracemalloc` 实测 50 只×600 拍 9.48MiB / 100 只 18.91MiB，新增 `QUOTE_STREAM_RING_CAPACITY`（默认 600，可配 1–600）；⑤ scope/日历读取与 DB 单批写入分别有 `QUOTE_STREAM_SCOPE_TIMEOUT_SECONDS=0.5` / `QUOTE_STREAM_DB_TIMEOUT_SECONDS=0.5` 预算，scope 超时跳过并记 `target_failed:timeout` + warning，慢源不拖死 3s；⑥ 流式响应默认不写 raw，新增 `QUOTE_STREAM_RAW_ENABLED` 默认 false（30s 快照 raw 行为不变）；⑦ 配置注释补齐「活跃强势股」与文档一致。
