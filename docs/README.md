@@ -122,6 +122,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [marketdata-batch-path-reconcile](design/marketdata-batch-path-reconcile.md) | P5 收编清单（draft 调研）：137 的 4 处热修 + 7 条建议对账 / 4 已覆盖·6 需适配·1 无等价源 / 批量直连未过能力路由 / 日线混源前置修 provenance / P5.1–P5.7 |
 | [live-market-screen](design/live-market-screen.md) | 盘中全市场选股扫描（draft）：漏检=今日无日线 / 箱体从 `kline_daily` 现算最近 20 根完成日线（「物化行 + 补一天」会多一根，漏报）/ 今日价量走 ulist 批量 f2·f3·f5·f6·f10 / 新表 `screen_live_hit` + 事件 `market.box_breakout`(P1, dedupe `screen:{pattern}:{day}:{code}`) / 180s 连续竞价 / S0–S3 与门禁 |
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |
+| [trade-journal](trade-journal.md) | 交易日志 / 事后反事实复盘（post_hoc）/ 版本化打法账本 / 统计归因（样本不足提示） |
 | [agent-proactive-memory](design/agent-proactive-memory.md) | 主动记忆（定稿，分片实施中）：核心锚点与场景必取 / 机械记忆触发→检查→动作→结果 / 会话续用策略与跨日刷新 / 软配置每轮下发 / 最小交接卡 / 静默补看与异构合批契约 / 近 60 日涨停案例 / `memory/session/` 异步摘要与水位 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 / 安装器五项体检 / ACP adapter 与传输降级（§13.8） |
 | [provider-session-capability-matrix](provider-session-capability-matrix.md) | Coding Agent 会话/ACP 能力矩阵（DSH、ZCode、Pi、QwenPaw、Qoder、WorkBuddy 官方核实）：MCP·permission·stream·cancel·storage·context·usage，Arena 四层拆分 |

@@ -1,4 +1,5 @@
 """strategy 域异常：`code` 是 agent/前端判断的稳定错误码（见 `docs/observability.md`）。"""
+
 from __future__ import annotations
 
 from app.shared.kernel.errors import Conflict, NotFound
@@ -26,7 +27,14 @@ class RoleNameConflict(Conflict):
     code = "strategy.role.name_conflict"
 
 
+class JournalNotFound(NotFound):
+    """日志不存在，或不属于当前用户/agent（不泄露存在性，统一 404）。"""
+
+    code = "strategy.journal.not_found"
+
+
 __all__ = [
+    "JournalNotFound",
     "PlaybookKeyConflict",
     "PlaybookNotFound",
     "PresetPlaybookProtected",

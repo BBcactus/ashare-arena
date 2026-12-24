@@ -4,6 +4,7 @@ import {
   Bot,
   CalendarDays,
   ChevronRight,
+  ClipboardList,
   Coins,
   ShieldAlert,
   Users,
@@ -28,6 +29,8 @@ import { useCapitalPool } from "@/lib/capital-queries";
 import type { CapitalPool } from "@/lib/capital-types";
 import { filterRejections } from "@/lib/rejection-feed";
 import { useMyActivity } from "@/lib/user-queries";
+import { listJournals } from "@/lib/journal-api";
+import { journalCardCounts } from "@/lib/journal-model";
 import { listPlaybooks, listRoles } from "@/lib/strategy-api";
 import { isOwnStrategy } from "@/lib/strategy-ownership";
 import {
@@ -154,8 +157,16 @@ export function MePage() {
     queryFn: () => listPlaybooks(),
     staleTime: 60_000,
   });
+  const journals = useQuery({
+    queryKey: ["strategy", "journal"],
+    queryFn: () => listJournals({ limit: 100 }),
+    staleTime: 60_000,
+  });
   const roleItems = roles.data?.fact?.items ?? [];
   const playbookItems = playbooks.data?.fact?.items ?? [];
+  const journalCounts = journalCardCounts(
+    journals.data?.fact ?? { items: [], total: 0 },
+  );
   // 日历入口的统计就用「本月全部 agent 的并集」，跟点进去看到的第一屏一致
   const calendarRange = monthRange(monthOf(beijingToday()));
   const calendar = useCalendar(calendarRange.from, calendarRange.to, null);
@@ -354,6 +365,16 @@ export function MePage() {
               label: "我建的",
               value: String(playbookItems.filter(isOwnStrategy).length),
             },
+          ]}
+        />
+        <EntryCard
+          to="/me/journal"
+          icon={<ClipboardList className="size-4" />}
+          title="交易日志"
+          stats={[
+            { label: "日志", value: String(journalCounts.total) },
+            { label: "已复盘", value: String(journalCounts.reviewed) },
+            { label: "待复盘", value: String(journalCounts.pending) },
           ]}
         />
       </div>

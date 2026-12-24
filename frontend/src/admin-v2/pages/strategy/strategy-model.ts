@@ -100,6 +100,7 @@ export const ROLE_NAME_ERROR = "角色名不能为空";
 export const STRATEGY_TABS = [
   { value: "roles", label: "角色" },
   { value: "playbooks", label: "打法" },
+  { value: "journal", label: "交易日志" },
 ] as const;
 
 export const ROLE_FORM_COPY = {

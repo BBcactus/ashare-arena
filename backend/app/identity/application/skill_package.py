@@ -185,7 +185,7 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "tools-market-notes.md",
         "行情参数边界",
         (
-            "查行情工具参数上下限、分页截断、别名与 gap 语义；"
+            "行情参数边界、分页截断、别名与 gap；"
             "`auction_process_get` 看 09:15–09:25 逐帧虚拟匹配（09:20 前后跳变/撤单），"
             "`auction_get` 是 09:25 定盘"
         ),
@@ -195,7 +195,7 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "tools-market-extra.md",
         "个股详情、板块与排行",
         (
-            "一次看全个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因；"
+            "看个股详情、板块榜与资金池、排行、指数快照、跌停池、涨停原因；"
             "指数点位用 index_snapshot_get（000001.SH 是上证，深市同码平安银行走 quote_get）"
         ),
         "`stock_get` `sector_board_get` `sector_pool_get` `ranking_get` `index_snapshot_get` `zt_reasons_get`",
@@ -295,6 +295,12 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "承诺与履约证据",
         "到点真做了才算完成；声明、议程回执不算",
         "`commitment_add` `commitment_list` `commitment_cancel`",
+    ),
+    (
+        "tools-journal.md",
+        "交易日志、反事实复盘与打法版本",
+        "记当时决策/理由/打法版本、事后复盘算反事实（post_hoc，缺数据 unknown）、统计归因、打法改版历史",
+        "`journal_add` `journal_review` `journal_stats` `playbook_versions`",
     ),
     (
         "tools-strategy.md",
@@ -421,6 +427,16 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "身份、比赛与策略工具",
         "我是谁、比赛、角色与打法、资金池。",
         ("七、身份、比赛与策略",),
+    ),
+    (
+        "tools-journal.md",
+        "交易日志、反事实复盘与版本化打法账本工具",
+        (
+            "记当时决策（买/卖/持有/观望：理由、打法版本、市场快照、假设、失效条件），"
+            "事后复盘与反事实（`perspective=post_hoc`，缺数据显式 unknown），"
+            "统计归因（样本不足标 insufficient），打法版本历史（旧版只读）。"
+        ),
+        ("五之四、交易日志、反事实复盘与版本化打法账本",),
     ),
 )
 
