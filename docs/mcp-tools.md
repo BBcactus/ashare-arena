@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-24
+updated: 2026-12-25
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -506,6 +506,123 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 `condition.ambiguous` / `expr.invalid` / `where.too_large`）；字段源表当日无数据
 `screen.field_unavailable` / `indicator.not_ready`。
 
+## 三之十、盘中回放与同链路日内回测（intraday replay）
+
+确定性、只读的盘中回放：按**事件时间**重放已落库的 3 秒 `quote_tick` + 五档 `quote_book`
+（某票-日完全没有 tick 时回退 `kline_minute` 5 分钟线，**仅价格、无盘口、`volume` 不进排队**，
+`source=kline_minute` 显式标注；没有盘口就撮合不了，引擎记 `book.missing` gap，不伪造五档）。
+决策只用 `ts ≤ 当前时刻` 的帧，事件时间与决策时间分离（`config.decision_lag_seconds` 可再延后），
+**严格禁止未来函数**。撮合/拒单/费用/冻结/账本直接复用交易域纯函数：`plan_order_fills`
+（五档吃单 + 贴板排队 `QueueState`）、`calc_fee`/`fee_delta`、`validate_buy_qty`/`validate_sell_qty`、
+`effective_band`/`check_price`（科创创业 ±2% 笼子）、`check_mandate`/`equity_snapshot`、
+`check_account_rules`、`order_window`；**不写任何表、不碰真实账户、不自动下单、不改真实风控/撮合规则**。
+完整口径、支持范围与已知限制见 [intraday-replay](intraday-replay-backtest.md)。
+
+| # | MCP 工具 | 参数 | 返回 |
+|---|---|---|---|
+| 119 | `intraday_replay` | **start_date**、**end_date**（YYYY-MM-DD，跨度 ≤90 自然日，回放交易日 ≤20）、**strategy**、codes?（≤200 只）、config?、snapshot_id? | fact.input{source,snapshot_id,data_fingerprint,granularity,sources,start_date,end_date,trade_dates,symbols,frame_count,tick_count,book_count,synthetic,ingested_at_range}、strategy{kind,name,params,playbook_key,signals_count,screen,unsupported_template_keys}、config{engine_version,initial_capital,max_book_age_seconds,max_quote_age_seconds,decision_lag_seconds,let_ratio,queue_enabled,max_orders,account_rules,market_regimes}、summary{initial_capital,final_equity,total_return,realized_pnl,unrealized_pnl,max_drawdown,trading_days,orders_submitted,orders_filled,orders_expired,partial_filled_expired,fill_rate,fills,closed_trades,wins,losses,win_rate,profit_loss_ratio,expectancy,avg_return,gross_profit,gross_loss,fees_total,slippage_cost,slippage_bps_avg,turnover_ratio,avg_exposure,flat_days,flat_day_ratio,rejections,rejection_counts,t1_blocks,missing_data_ratio,warnings[],conclusion_allowed,conclusion_note}、metrics_by{board,session,market_phase}（组内 insufficient_sample/warning）、daily[]、closed_trades/fills/orders/rejections（各前 20 条 + `*_total`/truncated）、gaps{counts,events 前 20,events_total}、data_quality{symbol_days_total,with_frames,with_book,missing_*,frame_count,tick_count,book_count,frames_without_price,ignored_off_day_frames}、limits |
+
+## 三之十附、盘中回放策略与配置（intraday replay）
+
+参数边界（MCP 与 REST `POST /api/v1/analysis/intraday-replay` 同一份 body，未知键报错
+`replay.invalid_request`）：
+
+- **区间**：`start_date <= end_date`，自然日跨度 ≤90 天；落在 `kline_daily` 交易日历上的回放交易日
+  ≤20 天（`replay.invalid_request`）；规模 `codes × 交易日 > 200` 报 `replay.too_large`。
+- **策略 `strategy`**（三选一，`kind` 缺省按给出的字段推断）：
+  - `kind=declarative`：`params` 自动规则（`sizing_pct`(0,100]、`stop_loss_pct` 正数=回撤%、
+    `take_profit_pct?`、`entry_start`=09:30/`entry_end`=14:30/`exit_time`=14:55、
+    `trigger=none|pullback|breakout` + `trigger_pct`、`price_offset_bps`(0,500]、`max_positions?`、
+    `auto_rules` 默认 true）或显式 `signals[{code,side,at,date?,qty?,sizing_pct?,limit_price?,price_offset_bps?,reason?}]`
+    （最多 200 条；给了 signals 则 `synthetic=true`、不跑自动规则）。`codes` 必填（扫描池）。
+  - `kind=screen`：`screen:{where,order_by?,limit?,codes?}` 复用 `screen_backtest` 的条件 DSL；
+    按交易日历，每个信号日 T 收盘后（15:30 口径）筛出命中（`order_by` 排序取 `limit`，默认 20、
+    最大 120），在**下一交易日**盘中按 `params` 交易；信号日不早于 `start_date`、下一交易日不晚于
+    `end_date`（区间首日不吃前一日信号）；信号日缺数据按 `screen.*` 报错不跳过；
+    无候选返回 `screen.no_candidates`。
+  - `kind=playbook`：`playbook_key`（查 `playbook` 表 active 最新版本）或内联 `template`；
+    映射 `sizing_pct`/`stop_loss_pct`(取绝对值)/`take_profit_pct`/`entry_window`/`exit`/
+    `trigger`/`trigger_pct`/`price_offset_bps`/`max_positions`；`mode` 忽略，其余无法解释的键
+    记 `unsupported_template_keys` 并告警 `playbook.unsupported_template_keys`；显式 `params` 覆盖模板值。
+- **`config`**：`initial_capital`（默认 1000000，[1000,1e9]）、`max_book_age_seconds`（默认 10，
+  盘口年龄超过视为过期不撮，[0.1,120]）、`max_quote_age_seconds`（默认 60，报价过期拒绝新单，
+  [0.1,600]）、`decision_lag_seconds`（默认 0，[0,60]，决策只看 `ts ≤ t - lag` 的帧）、
+  `let_ratio`（贴板排队让位比例，默认 0，[0,1]）、`queue_enabled`（默认 true）、`max_orders`
+  （默认 200，[1,2000]）、`account_rules`（`mandate` 比例 + `allowed_boards`/`allowed_playbooks`/
+  `forbidden`；**默认只允许主板**，与真实账户 fail-closed 一致，回测创业板/科创板/北交所需显式
+  `allowed_boards`）、`market_regimes{"YYYY-MM-DD":"标签"}`（最多 60 条，用于按市场阶段拆分；
+  未给出的日期不猜，`metrics_by.market_phase.available=false` + `gap="market_phase_unavailable"`）。
+- **决策时点**：`declarative` 扫描每个交易日从 `entry_start` 到 `exit_time` 之间**实际有帧的分钟**
+  （09:30–11:30、13:00–15:00 连续竞价内），同一分钟只决策一次；`screen` 在每个交易日开盘后首帧
+  （≥09:30）按前一日信号入场、到 `exit_time` 自动退出。
+
+## 三之十附二、盘中回放成交口径与输出（intraday replay）
+
+成交口径（与模拟盘 `orders.py` + `matching.py` + `settle_fills` 同序同公式）：
+
+- 下单闸门镜像真实链路：时段（`order_window`，只有连续竞价可挂）→ 证券存在 → 报价缺失/前收缺失
+  （`quote.missing`/`quote.no_prev_close`）→ 价格（显式 `limit_price` 或最新价 ± `price_offset_bps`，
+  夹到涨跌停内）→ 报价过期/跨日（`quote.stale`）→ 数量：BUY 默认按 `equity × sizing_pct%` 向下取整手
+  （`lot_rule`：主板/创业/北交 100 股整数倍、科创 200 起 1 股递增；`lot_rule` 取整后为 0 报
+  `replay.qty_too_small`；资金不足时按整手逐级下调，连 1 手都不够报 `risk.insufficient_cash`）；
+  SELL 默认可卖数量（`qty_available - frozen_qty`，非当日买入才计入），超卖/T+1 未解禁报
+  `risk.insufficient_position`（并计 `t1_blocks`）；`validate_buy_qty`/`validate_sell_qty` →
+  `risk.bad_qty` → 价格笼子 `check_price`（`risk.price_out_of_cage`，科创/创业 ±2%）→ BUY 风控
+  `check_account_rules`（板块/打法/禁买）与 `check_mandate`（单票≤20%、总仓≤100%、当日亏损≤3%、
+  当日笔数≤5；未定价持仓 `risk.mandate.equity_unpriced`）→ `max_orders`（`replay.max_orders`）→
+  入队冻结（BUY 冻 `amount+est_fee=calc_fee(BUY, amount).total`，SELL 冻股数）。
+- 撮合：只在 `order_window.can_match` 的连续竞价帧触发；盘口缺失记 `book.missing`，盘口年龄 >
+  `max_book_age_seconds` 或跨日记 `book.stale`/`book.no_trade_date`/`book.not_today`（`book_gap`）；
+  调 `plan_order_fills`：五档吃单（限价是拦截线，同档不足按剩余股数部分成交，成交价=各档加权均价，
+  记 `slippage_bps`）；**贴板排队**（买价≥涨停价且卖盘空 / 卖价≤跌停价且买盘空）：首次贴板
+  `queue_ahead=封单量` 不成交，后续按 `volume` 累计量推进 + `let_ratio` 让位比例消耗队列，
+  队列清空且成交量前进才以板价成交；封死不动记 `book.limit_up_queued`/`book.limit_down_queued`；
+  涨跌停外价格记 `book.limit_up`/`book.limit_down`；缺档位记 `book.empty_asks`/`book.empty_bids`。
+- 结算：逐笔 `fee_delta`（佣金万 2.5 最低 5 元、卖出印花税 0.05%、过户费双边 0.001%）；BUY
+  `cash -= amount + fee.total`，解冻差额 `frozen_target(filled)-frozen_target(filled+qty)`，持仓
+  `cost_price=(旧成本×旧数量+amount+fee.total)/新数量`（4 位小数）；SELL `cash += amount - fee.total`，
+  扣 `qty_total/qty_available/frozen_qty`，清仓归零成本；全部成交 `FILLED`，日终（15:00）未成交
+  的在途单 `EXPIRED` 并解冻（`partial_filled_expired` 计数）。**T+1**：当日买入的
+  `qty_available` 次日开盘前才解冻。日终持仓按当日最后价盯市（没有价格计数不估值）。
+
+输出与告警：
+
+- 逐日 `daily[]`：`trade_date/regime/start_equity/end_equity/return_pct/cash/position_value/
+  exposure_ratio/unpriced_codes/fills/buys/sells/orders_submitted/orders_filled/orders_expired/
+  rejections/fees/realized_pnl/frames/codes_with_frames/codes_with_book`；`closed_trades[]` 逐笔：
+  `code/board/qty/entry_ts/exit_ts/entry_price/exit_price/entry_amount/exit_amount/pnl/return_pct/
+  fees/holding_minutes/entry_reason/exit_reason/entry_session/entry_regime`（费用按买卖比例分摊
+  计入每笔盈亏）。`fills[]` 含 `benchmark/slippage_bps/level/fee_total/fee_commission/fee_stamp_tax/
+  fee_transfer_fee`；`rejections[]` 含 `ts/code/side/reason_code/message/reason/price/qty`。
+- 指标：`total_return`、`max_drawdown`（日终权益序列含初始峰值）、`win_rate`（`pnl>0` 占比）、
+  `profit_loss_ratio`（`gross_profit/gross_loss`，无亏损为 null）、`expectancy`（每笔平均盈亏）、
+  `fees_total`、`slippage_cost`/`slippage_bps_avg`、`turnover_ratio`（成交额/平均日权益）、
+  `avg_exposure`、`flat_day_ratio`、`fill_rate`、`rejection_counts`、`t1_blocks`、
+  `missing_data_ratio`（无帧/无盘口的票-日占比）。
+- **拆分**：`metrics_by.board`（主板/创业板/科创板/北交所）、`metrics_by.session`（按入场成交时段：
+  `open_0930_1000/am_1000_1130/pm_1300_1430/late_1430_1500`）、`metrics_by.market_phase`（按入场日
+  `market_regimes` 标签）；组内成交 <10 笔标 `insufficient_sample=true` + `warning`，不把 1-2 笔当结论；
+  无标签时 `available=false, gap="market_phase_unavailable"`。
+- **样本/覆盖告警**（`summary.warnings` + `conclusion_allowed`）：`synthetic_input`（显式 signals 或
+  合成 fixture）、`sample_insufficient`（平仓 <30 笔）、`coverage_low`/`coverage_partial`（缺帧/无盘口）、
+  `no_trades`、`history_short`（交易日 <2）、`no_losses`（无亏损不计盈亏比）、
+  `open_positions_unvalued`、`market_phase_unavailable`、`playbook.unsupported_template_keys`、
+  `screen.no_candidates`、`no_trading_days`；任一命中 `conclusion_allowed=false` 并在
+  `conclusion_note` 写明原因——**不得当结论**。
+- **确定性**：相同输入（`input.data_fingerprint` = 帧/盘口/收盘/参数摘要 sha256 前 16 位）重复运行
+  结果逐字节一致；无真实数据时用 `DeclarativeStrategy(signals=...)` 或测试 fixture 跑，不伪造长期绩效。
+- **可追溯**：`input` 回显 `source/snapshot_id/data_fingerprint/granularity/sources/ingested_at_range`，
+  `config.engine_version="intraday-replay/1"`，`schema_version=1`；`as_of` = 所用数据最大
+  `ingested_at`（无则末日 15:30），不是 `now()`。
+- **超时/限制**：整次查询 60s 墙钟超时 → HTTP 503 `replay.timeout`（缩短区间/减少股票）。
+  返回是**摘要**：`closed_trades/fills/orders/rejections` 只给前 20 条 + `*_total` + `truncated`，
+  `gaps` 只给前 20 个事件 + 计数，不返回巨量逐笔 JSON。
+
+错误码：`replay.invalid_request`（字段/范围/参数非法，HTTP 422）、`replay.too_large`（股票数×交易日>200）、
+`replay.timeout`（503）、`screen.no_candidates`；screen 策略复用 `screen.*`（`invalid_field`/`invalid_op`/
+`type_mismatch`/`where.too_large` 等）与 `screen.backtest.*`（`field_unsupported` 等）；
+playbook_key 不存在报 `replay.invalid_request`。
+
 ## 四、分析类（打分 + 记）
 
 | # | MCP 工具 | 参数 | 说明 |
@@ -692,7 +809,7 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**118 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**119 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -719,9 +836,9 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **20** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **5** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** + 交易日志 **6** = **118 个**。
-- 118 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 120。
+- 交易 **9** + 行情 **20** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **6** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** + 交易日志 **6** = **119 个**。
+- 119 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 121。
 - 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅调试。
 - `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` host + `ARENA_MCP_ALLOWED_HOSTS`）。不在名单回 `421 Invalid Host header`（鉴权后的传输层拒绝），见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`：`account.query` → `account_query`。
