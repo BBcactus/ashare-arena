@@ -371,6 +371,7 @@ async def _audit(
     subject_type: str,
     subject_id: str,
     detail: dict[str, Any],
+    result: str = "success",
 ) -> None:
     """写操作落 append-only 审计（`backend/CLAUDE.md` §10）。"""
     await audit_record(
@@ -382,7 +383,7 @@ async def _audit(
             subject_type=subject_type,
             subject_id=subject_id,
             trace_id=get_trace_id(),
-            result="success",
+            result=result,
             detail=detail,
         ),
     )

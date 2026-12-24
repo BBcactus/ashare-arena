@@ -223,7 +223,7 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     (
         "tools-index-kline.md",
         "指数 K 线与分时",
-        "查上证/深成/创业板/沪深300 等指数的历史 K 线与 1/5 分钟分时；指数代码怎么写、分时窗口有多长",
+        "查主要指数历史 K 线与 1/5 分钟分时；指数代码怎么写、分时窗口多长",
         "`kline_get` `minute_get` `index_snapshot_get`",
     ),
     (
@@ -282,19 +282,19 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     (
         "tools-trading.md",
         "交易与账户",
-        "下单/撤单、查委托与成交、查持仓与资金、先看自己在哪个账户上、看风控状态与拒单口径",
+        "下单/撤单、委托成交、持仓资金、看自己在哪个账户、风控状态与拒单口径",
         "`account_query` `position_query` `order_place` `order_cancel` `order_query` `risk_get`",
     ),
     (
         "tools-agent.md",
         "自省、记忆与计划",
-        "自省工作台、候选池打分、写笔记/计划/议程、自选盯盘",
+        "自省、候选池打分、笔记/计划/议程、自选盯盘",
         "`desk_get` `candidate_get` `note_add` `plan_create` `agenda_add` `watch_create`",
     ),
     (
         "tools-agent-wake.md",
         "唤醒、事件、订阅与任务板",
-        "排唤醒/收尾、读写事件、改订阅、会话、派活",
+        "排唤醒/收尾、事件、订阅、会话、派活",
         "`wake_schedule` `wake_done` `event_create` `event_list` `subscribe_update` `task_assign` `task_update`",
     ),
     (
@@ -314,7 +314,7 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     (
         "tools-journal.md",
         "交易日志、反事实复盘与打法版本",
-        "记当时决策/理由/打法版本、事后复盘算反事实（post_hoc，缺数据 unknown）、统计归因、打法改版历史",
+        "记当时决策/打法版本、事后反事实复盘（缺数据 unknown）、统计归因、打法改版历史",
         "`journal_add` `journal_review` `journal_stats` `playbook_versions`",
     ),
     (
@@ -325,9 +325,15 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "tools-trial-budget.md",
-        "策略试验预算与打法晋级/退役",
-        "小仓试错/预算上限/暂停恢复退役/按样本评价晋级",
+        "策略试验预算与晋级/退役",
+        "小仓试错/上限/暂停恢复退役/按样本晋级",
         "`trial_budget_create` `trial_budget_evaluate`",
+    ),
+    (
+        "tools-strategy-rules.md",
+        "策略规则（建/草稿/校验/查询）",
+        "策略规则 JSON 建、存草稿、两层校验、查询（S1 不交易）",
+        "`strategy_rule_create` `strategy_rule_save_draft` `strategy_rule_validate`",
     ),
 )
 
@@ -492,6 +498,16 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         ),
         ("五之五、策略试验预算与打法晋级/退役",),
     ),
+    (
+        "tools-strategy-rules.md",
+        "策略规则工具（建规则/草稿/校验/查询）",
+        (
+            "把盘中可解释规则（universe/entry/exit/protect/limits/binding）登记成版本化策略规则，"
+            "存草稿后两层校验（静态 DSL + 账户/预算/打法绑定），失败返回逐项 errors；"
+            "S1 只做规则 CRUD 与校验，不执行交易。"
+        ),
+        ("五之六、策略规则",),
+    ),
 )
 
 
@@ -515,8 +531,7 @@ def _render_tools_index(doc: str) -> str:
     parts = [
         "# 工具总览与路由（先读这份）",
         "",
-        "> 工具按场景拆成 " + str(len(TOOL_REF_ROUTES)) + " 份，一次只读你要用的那份；全量清单见安装目录的",
-        "> `references/`。本文件与其余 `tools-*.md` 都由 `docs/mcp-tools.md` 构建期生成。",
+        "> 按场景拆成 " + str(len(TOOL_REF_ROUTES)) + " 份，只读要用的那份；其余由 `docs/mcp-tools.md` 构建期生成。",
         "",
         "## 我要做 X → 读哪份",
         "",

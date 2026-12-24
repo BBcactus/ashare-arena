@@ -362,6 +362,24 @@ CODE_HINT: dict[str, str] = {
     "strategy.trial_budget.invalid_deadline": "deadline_at 需带时区且晚于当前时间",
     "strategy.trial_budget.invalid_policy": "评价参数越界或含未知字段：对照 docs/trial-budget.md",
     "strategy.trial_budget.guard_unavailable": "当前链路未装配试验预算守卫：不能挂用 trial_budget_id",
+    "strategy.rule_not_found": "策略规则不存在或不在你的可见范围内（不区分两者）；先用 strategy_rule_list 查",
+    "strategy.rule_version_not_found": "该规则没有这个版本号；先 strategy_rule_get 看 versions",
+    "strategy.rule_key_conflict": "rule_key 已被别的规则占用：换一个或省略让系统生成",
+    "strategy.admin_readonly": "管理员对策略规则只读（只能查看/写账户开关）；规则写入需 owner 或 agent 凭证",
+    "strategy.rule.account_forbidden": "账户不归你：只能给自己名下（agent 为自己绑定的）账户建规则",
+    "strategy.account_not_found": "账户不存在：核对 account_id",
+    "strategy.rule.invalid_key": "rule_key 需匹配 ^[a-z0-9][a-z0-9_-]{2,39}$（小写字母数字开头，3–40 位）",
+    "strategy.rule.invalid_name": "规则名去空白后需 1–80 字",
+    "strategy.rule.invalid_spec": "spec 必须是 JSON 对象",
+    "strategy.rule.invalid_status": "status 必须是 9 个规则状态之一：draft/validated/replay_checked/shadow/active/paused/standby/auto_stopped/retired",
+    "strategy.rule.invalid_pagination": "limit 取 1–200，offset ≥ 0",
+    "strategy.rule.version_limit": "该规则版本数已达上限 20：不能再建新版本",
+    "strategy.rule.validation_failed": "校验未通过：看 fact.errors 的 code/path/message 逐项修改草稿后再 strategy_rule_validate",
+    "strategy.rule.forbidden": "调用者身份不完整，无法访问策略规则",
+    "state.invalid_transition": "状态迁移不允许：S1 仅 draft 可存草稿/校验；validated 及以上不能改草稿",
+    "binding.agent_not_bound": "所选 agent 不存在、已删除或未绑定到该账户：先绑定或换账户/agent",
+    "strategy.account_switch_forbidden": "agent 不能修改账户策略开关；由 owner 或管理员设置",
+    "strategy.account_switch.invalid_reason": "reason 需为不超过 500 字的文本",
 }
 
 
@@ -5616,6 +5634,172 @@ async def intraday_replay(
         return await _request(
             "POST", "/api/v1/analysis/intraday-replay", json=body
         )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# --------------------------------------------------------------------- 策略规则（item 637 S1）
+
+
+@server.tool(
+    description="创建一条盘中策略规则并生成 v1 草稿（S1 只建规则/存草稿/校验，不下单、不写信号）。"
+    "何时用：要把一套盘中可解释规则（universe 选股代码、entry/exit/protect 条件、limits 日内上限、"
+    "binding 绑定试验预算与打法版本）登记进策略执行层时；建完先 strategy_rule_save_draft 再 "
+    "strategy_rule_validate。"
+    "参数：account_id 必填（只能是自己归属的账户）；name 必填（1–80 字）；rule_key 可选机器标识"
+    "（^[a-z0-9][a-z0-9_-]{2,39}$，缺省自动生成）；spec 可选（schema_version=1 的规则 JSON，可后补）；"
+    "agent_id 仅 owner 可传（须已绑定账户），agent 凭证下恒取自身。"
+    "返回：fact.rule（id/rule_key/name/account_id/agent_id/user_id/current_version/status=...）、"
+    "fact.version（v1 草稿）、fact.versions（摘要列表）、fact.current_version、fact.auto_stop_reason、"
+    "fact.replay_gate / fact.shadow（S1 恒为 null，S2 落表）。"
+    "失败：strategy.admin_readonly（管理员对规则只读）、strategy.rule.account_forbidden（账户不是自己的）、"
+    "strategy.account_not_found、strategy.rule_key_conflict（rule_key 已被占用）、"
+    "strategy.rule.invalid_name / strategy.rule.invalid_key / binding.agent_not_bound。"
+)
+async def strategy_rule_create(
+    account_id: Annotated[str, Field(description="绑定资金账户 id（UUID）；只能是自己归属的账户")],
+    name: Annotated[str, Field(description="规则名（1–80 字）", max_length=80)],
+    agent_id: Annotated[
+        str | None,
+        Field(description="执行 agent id（UUID）；仅 owner 可传，须已绑定该账户；agent 凭证忽略此参数"),
+    ] = None,
+    rule_key: Annotated[
+        str | None,
+        Field(
+            description="机器标识（^[a-z0-9][a-z0-9_-]{2,39}$）；省略自动生成 rule_xxxxxxxx",
+            max_length=40,
+        ),
+    ] = None,
+    spec: Annotated[
+        dict[str, Any] | None,
+        Field(description="规则 spec（schema_version=1，见 docs/design/intraday-strategy-execution.md §4）；可留空后存草稿"),
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"account_id": account_id, "name": name}
+    for key, value in (
+        ("agent_id", agent_id),
+        ("rule_key", rule_key),
+        ("spec", spec),
+    ):
+        if value is not None:
+            body[key] = value
+    try:
+        return await _request("POST", "/api/v1/strategy/rules", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="保存策略规则某个 draft 版本的草稿（覆盖整份 spec，含 binding）；重算规范 spec_hash。"
+    "何时用：新建规则后补全/修改规则 JSON，或修正校验错误后再校验；仅 draft 版本可改，"
+    "validated 及以上状态会被拒。"
+    "参数：rule_id 必填；version 必填；spec 必填（schema_version=1 规则 JSON，含 binding.budget_id/"
+    "playbook_key/playbook_version）。"
+    "返回：fact.rule、fact.version（含 spec/spec_hash/status=draft）、fact.spec_hash。"
+    "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.admin_readonly、"
+    "state.invalid_transition（版本非 draft）、strategy.rule.invalid_spec。"
+)
+async def strategy_rule_save_draft(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[int, Field(description="版本号（从 1 起，须为 draft）", ge=1)],
+    spec: Annotated[
+        dict[str, Any],
+        Field(description="规则 spec（schema_version=1，含 binding）；覆盖整份草稿"),
+    ],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "PUT",
+            f"/api/v1/strategy/rules/{rule_id}/versions/{version}",
+            json={"spec": spec},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="校验策略规则版本（两层：静态白名单 + 数据库绑定）；通过则 draft → validated，"
+    "并钉住 trial_budget_id/playbook_key/playbook_version；失败返回逐项 errors 且状态不变。"
+    "何时用：存完草稿后执行；errors 里 path（如 $.entry.when / $.binding.budget_id）指向要改的字段。"
+    "参数：rule_id 必填；version 必填（须为 draft）。"
+    "返回：通过 fact.ok=true、fact.errors=[]、fact.warnings[]、fact.spec_hash、fact.validate_report、"
+    "fact.rule、fact.version（status=validated）；失败 fact.ok=false、fact.errors[{code,path,message}]、"
+    "fact.validate_report（同次写回版本行）。"
+    "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.admin_readonly、"
+    "state.invalid_transition（版本非 draft）；校验不通过不是异常，看 fact.errors。"
+)
+async def strategy_rule_validate(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[int, Field(description="版本号（须为 draft）", ge=1)],
+) -> dict[str, Any]:
+    path = f"/api/v1/strategy/rules/{rule_id}/versions/{version}/validate"
+    try:
+        return await _request("POST", path)
+    except ArenaError as exc:
+        if exc.code == "strategy.rule.validation_failed":
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            report = detail.get("validate_report")
+            checked_at = report.get("checked_at") if isinstance(report, dict) else None
+            return {
+                "fact": {
+                    "ok": False,
+                    "errors": detail.get("errors") or [],
+                    "spec_hash": detail.get("spec_hash"),
+                    "validate_report": report,
+                },
+                "gap": None,
+                "evidence": f"REST POST {path}",
+                "as_of": checked_at,
+            }
+        return _gap(exc)
+
+
+@server.tool(
+    description="查看策略规则详情（只读）：当前版本、全部版本摘要、当前门槛与影子进度占位、"
+    "最近自动停用原因。何时用：核对某条规则当前状态/校验结果/绑定预算版本。"
+    "参数：rule_id 必填。"
+    "返回：fact.rule、fact.version（当前版本完整 spec 与 validate_report）、fact.versions（各版本摘要）、"
+    "fact.current_version、fact.auto_stop_reason、fact.replay_gate / fact.shadow（S1 恒为 null）。"
+    "失败：strategy.rule_not_found（不存在或不在你的可见范围内，不泄露存在性）。"
+)
+async def strategy_rule_get(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/strategy/rules/{rule_id}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="列出可见范围内的策略规则（按创建时间倒序）；owner 只看自己范围、agent 只看自己、"
+    "admin 全部。何时用：找 rule_id、按状态/账户筛选规则。"
+    "参数：account_id 可选（UUID，按账户过滤）；status 可选（draft/validated/replay_checked/shadow/"
+    "active/paused/standby/auto_stopped/retired）；limit 默认 50（1–200）；offset 默认 0。"
+    "返回：fact.items[]（规则字段 + spec_hash/validated_at/auto_stop_reason/trial_budget_id/"
+    "playbook_key/playbook_version）、fact.total、fact.limit、fact.offset。"
+    "失败：strategy.rule.invalid_status / strategy.rule.invalid_pagination 按提示改正；范围外的账户只返回空列表。"
+)
+async def strategy_rule_list(
+    account_id: Annotated[str | None, Field(description="按账户过滤（UUID）；省略=全部可见账户")] = None,
+    status: Annotated[
+        str | None,
+        Field(description="按状态过滤：draft/validated/replay_checked/shadow/active/paused/standby/auto_stopped/retired"),
+    ] = None,
+    limit: Annotated[int | None, Field(description="每页条数（1–200，默认 50）", ge=1, le=200)] = None,
+    offset: Annotated[int | None, Field(description="偏移（≥0，默认 0）", ge=0)] = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    for key, value in (
+        ("account_id", account_id),
+        ("status", status),
+        ("limit", limit),
+        ("offset", offset),
+    ):
+        if value is not None:
+            params[key] = value
+    try:
+        return await _request("GET", "/api/v1/strategy/rules", params=params or None)
     except ArenaError as exc:
         return _gap(exc)
 

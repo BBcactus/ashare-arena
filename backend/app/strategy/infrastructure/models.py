@@ -406,3 +406,131 @@ class TrialBudgetTradeRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now()
     )
+
+
+#: 规则版本状态（与 `strategy.domain.rule_state.STATUSES` 一致）。
+_RULE_STATUS_SQL = (
+    "('draft', 'validated', 'replay_checked', 'shadow', 'active', "
+    "'paused', 'standby', 'auto_stopped', 'retired')"
+)
+
+
+class StrategyRuleRow(Base):
+    """策略规则聚合根（item 637 S1）：稳定身份 + 当前版本状态镜像。"""
+
+    __tablename__ = "strategy_rule"
+    __table_args__ = (
+        UniqueConstraint("rule_key", name="uq_strategy_rule_rule_key"),
+        Index("ix_strategy_rule_account_status", "account_id", "status"),
+        Index("ix_strategy_rule_agent_id", "agent_id"),
+        Index("ix_strategy_rule_user_id", "user_id"),
+        CheckConstraint(
+            r"rule_key ~ '^[a-z0-9][a-z0-9_-]{2,39}$'",
+            name="ck_strategy_rule_rule_key_format",
+        ),
+        CheckConstraint(
+            "created_by_type IN ('owner', 'agent')",
+            name="ck_strategy_rule_created_by_type",
+        ),
+        CheckConstraint(
+            f"status IN {_RULE_STATUS_SQL}",
+            name="ck_strategy_rule_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    rule_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    account_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    created_by_type: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_by_actor_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    current_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("1"), default=1
+    )
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'draft'"), default="draft"
+    )
+    retired_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class StrategyRuleVersionRow(Base):
+    """策略规则不可变版本（item 637 S1）：spec 与生命周期状态唯一事实。
+
+    `spec` 仅在 `draft` 可改；`validated` 起不可改，改配置 = 新版本。
+    """
+
+    __tablename__ = "strategy_rule_version"
+    __table_args__ = (
+        UniqueConstraint("rule_id", "version", name="uq_strategy_rule_version"),
+        Index("ix_strategy_rule_version_status", "status"),
+        Index("ix_strategy_rule_version_trial_budget_id", "trial_budget_id"),
+        CheckConstraint("version >= 1", name="ck_strategy_rule_version_positive"),
+        CheckConstraint(
+            f"status IN {_RULE_STATUS_SQL}",
+            name="ck_strategy_rule_version_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    rule_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("strategy_rule.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'draft'"), default="draft"
+    )
+    spec: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    spec_hash: Mapped[str | None] = mapped_column(TEXT)
+    validate_report: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    replay_gate_id: Mapped[int | None] = mapped_column(BigInteger)
+    trial_budget_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("trial_budget.id", ondelete="SET NULL")
+    )
+    playbook_key: Mapped[str | None] = mapped_column(TEXT)
+    playbook_version: Mapped[int | None] = mapped_column(Integer)
+    auto_stop_reason: Mapped[str | None] = mapped_column(TEXT)
+    auto_stop_detail: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    validated_at: Mapped[datetime | None] = mapped_column(TZ)
+    activated_at: Mapped[datetime | None] = mapped_column(TZ)
+    paused_at: Mapped[datetime | None] = mapped_column(TZ)
+    auto_stopped_at: Mapped[datetime | None] = mapped_column(TZ)
+    retired_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class StrategyAccountSwitchRow(Base):
+    """账户级策略开关（item 637 S1）：账户止血，不改版本状态；owner/admin 可写。"""
+
+    __tablename__ = "strategy_account_switch"
+    __table_args__ = (
+        CheckConstraint(
+            "by_type IN ('owner', 'admin')",
+            name="ck_strategy_account_switch_by_type",
+        ),
+    )
+
+    account_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false"), default=False
+    )
+    reason: Mapped[str | None] = mapped_column(TEXT)
+    by_type: Mapped[str] = mapped_column(TEXT, nullable=False)
+    by_actor_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )

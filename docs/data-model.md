@@ -3025,6 +3025,63 @@ INDEX ix_trial_budget_trade_trade_id (trade_id)
 
 归属与盈亏口径：买入归属预算全量（成本 = 金额 + 买入费）；卖出显式归属该预算，无归属卖单按账户+代码跨预算最早买入 FIFO 分配（不超各自未平仓量）；分片按预算剩余成本比例扣 `cost_basis_removed = 剩余成本 × 分片量 / 原量`，`realized_pnl = 分片金额 − 分片费用 − cost_basis_removed`。`oms_trade.realized_pnl` 为该成交归属分片 `realized_pnl` 之和（无归属=0）。预算是既有资金/风控上的额外约束，不新建资金池、不改本金/账户分配；消耗由 `trial_budget_trade` 重算（幂等，不重复扣），不依赖账户全仓 `position.cost_price`。
 
+### strategy_rule / strategy_rule_version / strategy_account_switch（item 637 S1）
+
+迁移 `20261314_strategy_rules`（down_revision `20261313_trial_fills`，单 head；设计见 `docs/design/intraday-strategy-execution.md` §7–§8）。S1 只建规则/版本/开关三表，不含回放门槛与影子表。
+
+```
+strategy_rule
+id                  bigserial PK
+rule_key            text NOT NULL              -- 机器标识 ^[a-z0-9][a-z0-9_-]{2,39}$（全局唯一，缺省 rule_<8hex>）
+name                text NOT NULL              -- 规则名（1–80 字）
+account_id          uuid NOT NULL              -- 绑定资金账户（无 FK，口径同 trial_budget.account_id）
+agent_id            uuid NOT NULL              -- 执行 agent
+user_id             uuid NULL                  -- 账户归属用户（owner 范围权限）
+created_by_type     text NOT NULL CHECK IN ('owner','agent')   -- 不含 admin：管理员对规则只读
+created_by_actor_id text NOT NULL              -- 创建者 actor 标识（owner 为 user:<id>，agent 为 agent uuid）
+current_version     int NOT NULL DEFAULT 1     -- 当前版本号（镜像，与版本行同步）
+status              text NOT NULL DEFAULT 'draft'  -- 9 态：draft/validated/replay_checked/shadow/active/paused/standby/auto_stopped/retired
+retired_at          timestamptz NULL
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_strategy_rule_rule_key (rule_key)
+CHECK ck_strategy_rule_rule_key_format / ck_strategy_rule_created_by_type / ck_strategy_rule_status
+INDEX ix_strategy_rule_account_status (account_id, status) / ix_strategy_rule_agent_id / ix_strategy_rule_user_id
+```
+
+```
+strategy_rule_version
+id                 bigserial PK
+rule_id            bigint NOT NULL FK -> strategy_rule.id ON DELETE CASCADE
+version            int NOT NULL CHECK (version >= 1)
+status             text NOT NULL DEFAULT 'draft' CHECK 同 9 态
+spec               jsonb NULL                  -- 规则 spec（schema_version=1；draft 可空；不可变：校验通过后只读）
+spec_hash          text NULL                  -- 规范化 JSON（排序键、去空格、数值归一）sha256 hex
+validate_report    jsonb NULL                  -- 校验报告：ok/errors/checked_at/spec_hash/feature_catalog_version/warnings
+replay_gate_id     bigint NULL                 -- 回放门槛（S2 启用，S1 恒 null）
+trial_budget_id    bigint NULL FK -> trial_budget.id ON DELETE SET NULL  -- 校验成功时钉住
+playbook_key       text NULL                   -- 校验成功时钉住
+playbook_version   int NULL                    -- 校验成功时钉住
+auto_stop_reason   text NULL                   -- 自动停用码（S3 启用，S1 恒 null）
+auto_stop_detail   jsonb NULL
+validated_at / activated_at / paused_at / auto_stopped_at / retired_at timestamptz NULL
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_strategy_rule_version (rule_id, version)
+CHECK ck_strategy_rule_version_positive / ck_strategy_rule_version_status
+INDEX ix_strategy_rule_version_status / ix_strategy_rule_version_trial_budget_id
+```
+
+```
+strategy_account_switch
+account_id   uuid PK                       -- 与 capital_account.id 对应（无 FK）
+enabled      boolean NOT NULL DEFAULT false -- 默认关：不自动交易
+reason       text NULL                     -- 变更原因（<=500 字）
+by_type      text NOT NULL CHECK IN ('owner','admin')  -- agent 不可改开关
+by_actor_id  text NOT NULL                 -- 操作者 actor 标识
+updated_at   timestamptz NOT NULL DEFAULT now()
+```
+
+口径：`strategy_rule.status` 为当前版本状态镜像；版本行只增不改（`draft` 阶段可覆写草稿，校验通过后 `spec/spec_hash` 不变）。S1 仅允许 `draft → draft`（存草稿）与 `draft → validated`（两层校验通过），其余迁移 `state.invalid_transition` 409；单规则版本上限 20。校验两层：静态白名单（`strategy/domain/rule_spec.py` + 633 特征目录 `strategy-features.v1`）与 DB 绑定（账户存在/归属、agent 已绑定、试验预算存在且 active/一致、打法版本存在）；失败写 `validate_report` 摘要且状态不变，422 返回逐项 `{code,path,message}`。
+
 ### role（授权对象模板，供用户选 / 自定义）
 ```
 id                bigserial PK
