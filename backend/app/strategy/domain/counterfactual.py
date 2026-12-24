@@ -104,7 +104,7 @@ def compute_counterfactual(
         "end_close": None,
         "return_pct": None,
         "slippage_pct": None,
-        "computed_at": computed_at,
+        "computed_at": computed_at.isoformat(),
     }
     if not code:
         base["status"] = "unknown"
