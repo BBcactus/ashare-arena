@@ -52,6 +52,10 @@ MEMORY_INDEX_MAX_SECTIONS = 24
 MEMORY_INDEX_MAX_FILES = 12
 #: 每节首行截断长度。
 MEMORY_INDEX_FIRST_LINE_CHARS = 80
+#: `MEMORY.md` 里可选的「常驻」小节标题（`## 常驻`）。约定最多写几条短锚点、每条一个 `###`
+#: 标题；索引把它们排到普通小节之前，这样文件再长、小节再多也先看到常驻锚点。不写这个
+#: 小节的记忆文件按原样渲染，不要求迁移。这里不强制条数上限（「少而短」是写法约定）。
+MEMORY_INDEX_RESIDENT_HEADING = "常驻"
 #: 关掉同步的开关值（默认开；回滚时设 `ARENA_MEMORY_SYNC=0`）。
 _MEMORY_SYNC_OFF = frozenset({"0", "off", "false", "no", "disabled"})
 
@@ -286,21 +290,58 @@ def pending_conflicts(agent_dir: Path) -> list[str]:
 
 
 def _outline(content: str) -> list[str]:
-    """标题 + 每节第一行；没有标题的正文给一行摘要，避免整份文件「看不见」。"""
+    """标题 + 每节第一行；没有标题的正文给一行摘要，避免整份文件「看不见」。
+
+    `MEMORY.md` 里可选的 `## 常驻` 小节先渲染：其下 `###` 锚点（标题 + 首行）排在最前，
+    它们仍计入小节上限；该小节本身与这些锚点不会在普通小节里重复出现。只有确实截掉/跳过了
+    小节或字符超预算时才加截断提示（恰好 24 节不提示）；仍照旧用 Read 看全文。
+    """
     lines = content.splitlines()
-    items: list[str] = []
+    headings: list[tuple[int, int, str]] = []
     for index, line in enumerate(lines):
         stripped = line.strip()
         if not stripped.startswith("#"):
             continue
+        level = len(stripped) - len(stripped.lstrip("#"))
         heading = stripped.lstrip("#").strip()
-        if not heading:
+        if heading:
+            headings.append((index, level, heading))
+
+    resident_items: list[str] = []
+    resident_lines: set[int] = set()
+    for pos, (index, level, heading) in enumerate(headings):
+        if heading != MEMORY_INDEX_RESIDENT_HEADING:
             continue
+        section_end = len(lines)
+        for next_index, next_level, _ in headings[pos + 1 :]:
+            if next_level <= level:
+                section_end = next_index
+                break
+        anchors = [entry for entry in headings[pos + 1 :] if entry[0] < section_end]
+        resident_lines.add(index)
+        if not anchors:
+            first = _first_body_line(lines[index + 1 : section_end])
+            resident_items.append(f"- {heading}：{first}" if first else f"- {heading}")
+            continue
+        for anchor_index, _, anchor_heading in anchors:
+            resident_lines.add(anchor_index)
+            first = _first_body_line(lines[anchor_index + 1 : section_end])
+            resident_items.append(
+                f"- {anchor_heading}：{first}" if first else f"- {anchor_heading}"
+            )
+
+    truncated = len(resident_items) > MEMORY_INDEX_MAX_SECTIONS
+    items: list[str] = resident_items[:MEMORY_INDEX_MAX_SECTIONS]
+    for index, _level, heading in headings:
+        if index in resident_lines:
+            continue
+        if len(items) >= MEMORY_INDEX_MAX_SECTIONS:
+            truncated = True
+            break
         first = _first_body_line(lines[index + 1 :])
         items.append(f"- {heading}：{first}" if first else f"- {heading}")
-        if len(items) >= MEMORY_INDEX_MAX_SECTIONS:
-            items.append("- …（小节太多，用 Read 看全文）")
-            break
+    if truncated:
+        items.append("- …（小节太多，用 Read 看全文）")
     if items:
         return items
     # 没有 markdown 标题：取前两行非空文本当预览（很多 agent 会写成纯文本日记）。

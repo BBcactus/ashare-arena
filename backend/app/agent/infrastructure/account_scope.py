@@ -64,16 +64,21 @@ def _trigger_text(payload: Mapping[str, Any]) -> str:
     content = payload.get("content")
     if isinstance(content, str) and content.strip():
         return content
+    parts: list[str] = []
+    # 议程到点（question/title/body）与自触发（reason）也属于触发文本：用户可能在议题里
+    # 点名账户（「用备用账户买入」），不能因为事件不是群聊消息就当成没提账户。
+    for field in ("question", "title", "body", "reason"):
+        value = payload.get(field)
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
     directives = payload.get("directives")
     if isinstance(directives, list):
-        parts: list[str] = []
         for item in directives:
             if isinstance(item, str):
                 parts.append(item)
             elif isinstance(item, Mapping) and isinstance(item.get("content"), str):
                 parts.append(str(item["content"]))
-        return "\n".join(part for part in parts if part.strip())
-    return ""
+    return "\n".join(part for part in parts if part.strip())
 
 
 _CLAUSE_SPLIT = re.compile(r"[，。；！？,.;!?\n]")

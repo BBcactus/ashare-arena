@@ -775,20 +775,23 @@ async def issue_prompt(
 
 
 def _trigger_text(payload: dict) -> str:
-    """本轮唤醒的触发文本：群聊 `content`，私聊可能是合并后的 `directives`。"""
+    """本轮唤醒的触发文本：群聊 `content`、私聊合并后的 `directives`，或议程/自触发字段。"""
     content = payload.get("content")
     if isinstance(content, str) and content.strip():
         return content
+    parts: list[str] = []
+    for field in ("question", "title", "body", "reason"):
+        value = payload.get(field)
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
     directives = payload.get("directives")
     if isinstance(directives, list):
-        parts: list[str] = []
         for item in directives:
             if isinstance(item, str):
                 parts.append(item)
             elif isinstance(item, dict) and isinstance(item.get("content"), str):
                 parts.append(item["content"])
-        return "\n".join(part for part in parts if part.strip())
-    return ""
+    return "\n".join(part for part in parts if part.strip())
 
 
 async def _recall_section(
