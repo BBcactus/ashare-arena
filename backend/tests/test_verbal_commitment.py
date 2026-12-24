@@ -67,3 +67,38 @@ def test_turn_tool_names_reads_only_tool_call_frames() -> None:
         (ConversationEventKind.DONE, {"text": "明早我帮你查"}, "4"),
     ]
     assert turn_tool_names(events) == ["mcp__ashare-arena__quote_get"]
+
+
+def test_batch_tool_names_spans_the_whole_batch_and_honours_reset() -> None:
+    """「本轮」工具名按整批已落库事件算，只看最后一次 reset 之后（缺陷 1 回归）。"""
+    from types import SimpleNamespace
+
+    from app.agent.application.turns import batch_tool_names
+
+    def ev(seq: int, kind: str, name: str | None = None):
+        payload = {"name": name} if name is not None else {}
+        return SimpleNamespace(sequence=seq, kind=kind, payload=payload)
+
+    # 先 tool_call、后 done 分两条事件（甚至分两次 POST）：整批仍是同一轮
+    assert batch_tool_names(
+        [
+            ev(1, "tool_call", "mcp__ashare-arena__commitment_add"),
+            ev(2, "done"),
+        ]
+    ) == ["mcp__ashare-arena__commitment_add"]
+
+    # reset 之前的工具不算本轮
+    assert batch_tool_names(
+        [
+            ev(1, "tool_call", "mcp__ashare-arena__commitment_add"),
+            ev(2, "reset"),
+            ev(3, "done"),
+        ]
+    ) == []
+    assert batch_tool_names(
+        [
+            ev(1, "reset"),
+            ev(2, "tool_call", "mcp__ashare-arena__wake_schedule"),
+            ev(3, "done"),
+        ]
+    ) == ["mcp__ashare-arena__wake_schedule"]

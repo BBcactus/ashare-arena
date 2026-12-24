@@ -172,6 +172,7 @@ def _agenda(row: AgendaRow) -> AgendaItem:
         dispatched_at=row.dispatched_at,
         overdue_reminder_count=int(row.overdue_reminder_count or 0),
         last_overdue_reminded_at=row.last_overdue_reminded_at,
+        auto_closed_at=row.auto_closed_at,
     )
 
 
@@ -683,12 +684,15 @@ class SqlAgentRepository:
         *,
         status: AgendaStatus | str | None = None,
         result_note_id: int | None = None,
+        auto_closed_at: datetime | None = None,
     ) -> None:
         values: dict[str, Any] = {}
         if status is not None:
             values["status"] = str(status)
         if result_note_id is not None:
             values["result_note_id"] = result_note_id
+        if auto_closed_at is not None:
+            values["auto_closed_at"] = auto_closed_at
         if values:
             await self.session.execute(
                 update(AgendaRow).where(AgendaRow.id == agenda_id).values(**values)

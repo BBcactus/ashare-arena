@@ -102,6 +102,9 @@ class AgendaItem:
     overdue_reminder_count: int = 0
     #: 最近一次逾期提醒的投递时刻；NULL 表示还没提醒过。用于间隔闸门与审计。
     last_overdue_reminded_at: datetime | None = None
+    #: 系统自动收尾（逾期过窗 / 静音 / 撤权 / 承诺缺失等，不是 agent 显式 `agenda_done`）
+    #: 的时刻；非 NULL 时该行 `done` 不能被当成 agent 的完成声明（item 622 复核缺陷 2）。
+    auto_closed_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

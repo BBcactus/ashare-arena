@@ -1132,8 +1132,10 @@ async def test_expired_history_is_not_replayed_and_late_same_tool_does_not_count
     assert occurrence["run_ids"] == []
     assert occurrence["tool_call_ids"] == []
     assert occurrence["artifact_ids"] == []
-    assert "agenda_done" in occurrence["claims"]
-    assert REASON_AGENDA_DONE_NOT_SUFFICIENT in occurrence["reasons"]
+    # 超窗是系统自动收尾（写 auto_closed_at），不是 agent 显式 agenda_done；
+    # 事后改 done / 补工具都不能把它变成完成声明或核验成功。
+    assert "agenda_done" not in occurrence["claims"]
+    assert REASON_AGENDA_DONE_NOT_SUFFICIENT not in occurrence["reasons"]
 
 
 async def test_output_edits_never_clear_or_steal_original_run(env: Env) -> None:

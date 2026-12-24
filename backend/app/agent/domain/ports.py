@@ -201,6 +201,7 @@ class AgentRepositoryPort(Protocol):
         *,
         status: AgendaStatus | str | None = None,
         result_note_id: int | None = None,
+        auto_closed_at: datetime | None = None,
     ) -> None: ...
 
     async def due_agenda(self, now: datetime) -> list[AgendaItem]: ...

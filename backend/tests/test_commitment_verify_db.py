@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
@@ -26,9 +27,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app.notification.application.dispatch as _notification_dispatch  # noqa: F401
 from app.agent.application.commitments import (
     CreateCommitment,
+    GrantReadOnlyTool,
     ListCommitments,
     VerifyCommitments,
 )
+from app.agent.application.wake import AgendaDispatcher, RemindOverdueAgenda
+from app.agent.application.workspace import CloseAgenda
 from app.agent.domain.commitment import Cadence, FulfillmentStatus
 from app.agent.infrastructure.commitment_repository import (
     SqlCommitmentEvidenceRepository,
@@ -301,3 +305,376 @@ async def test_declared_done_is_not_treated_as_verified() -> None:
                 detail={"notified": False},
             ),
         )
+
+
+async def _dispatch(session: AsyncSession, *, now: datetime) -> int:
+    return await AgendaDispatcher(
+        SqlAgentRepository(session), SqlEventStore(session)
+    ).execute(now=now)
+
+
+async def _remind(session: AsyncSession, *, now: datetime) -> int:
+    return await RemindOverdueAgenda(
+        SqlAgentRepository(session), SqlEventStore(session)
+    ).execute(now=now)
+
+
+async def _agenda(session: AsyncSession, agenda_id: int) -> dict:
+    row = (
+        await session.execute(
+            text(
+                "select id, due_at, status, trigger_event_id, dispatched_at, "
+                "result_note_id, overdue_reminder_count, auto_closed_at "
+                "from agenda_item where id = :id"
+            ),
+            {"id": agenda_id},
+        )
+    ).mappings().one()
+    return dict(row)
+
+
+async def _unfulfilled_events(session: AsyncSession, commitment_id: str) -> list[dict]:
+    rows = (
+        await session.execute(
+            text(
+                "select id, payload, dedupe_key from event "
+                "where type = 'agent.commitment_unfulfilled' and subject_id = :cid "
+                "order by id"
+            ),
+            {"cid": commitment_id},
+        )
+    ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_auto_closed_ordinary_agenda_is_missed_and_notifies_owner() -> None:
+    """系统超窗自动关闭（无 note）不算 agent 自述完成：普通承诺仍判 missed 并通知 owner。"""
+    async with _session() as session:
+        try:
+            await session.execute(text("select 1 from agent_commitment limit 1"))
+            await session.execute(text("select auto_closed_at from agenda_item limit 1"))
+        except Exception as exc:  # noqa: BLE001
+            pytest.skip(f"需要隔离测试库 + 最新 alembic head：{exc}")
+        agent_id, _principal_id = await _spawn(session)
+        repo = SqlAgentRepository(session)
+        created = await CreateCommitment(repo).execute(
+            agent_id=agent_id,
+            owner_user_id=OWNER_ID,
+            room_id=None,
+            title="盘中提醒我看一眼持仓",
+            due_at=DUE_AT,
+            cadence=Cadence.ONCE,
+            execution_window=timedelta(hours=1),
+            now=CREATE_NOW,
+        )
+        commitment_id = created["commitment"]["commitment_id"]
+        agenda_id = created["agenda_id"]
+
+        # 到点投出 agent.agenda_due（议程置 DUE）
+        assert await _dispatch(session, now=DUE_AT) >= 1
+        dispatched = await _agenda(session, agenda_id)
+        assert dispatched["status"] == "due"
+        assert dispatched["trigger_event_id"] is not None
+
+        # 过了 execution_window（deadline=10:00）：停止普通逾期提醒，系统自动收尾
+        remind_at = DUE_AT + timedelta(minutes=61)
+        assert await _remind(session, now=remind_at) == 0
+        closed = await _agenda(session, agenda_id)
+        assert closed["status"] == "done"
+        assert closed["auto_closed_at"] == remind_at
+        assert closed["result_note_id"] is None
+        assert int(closed["overdue_reminder_count"]) == 0
+        overdue_events = (
+            await session.execute(
+                text(
+                    "select count(*) from event "
+                    "where dedupe_key like :prefix"
+                ),
+                {"prefix": f"agenda_due:{agenda_id}:overdue:%"},
+            )
+        ).scalar_one()
+        assert overdue_events == 0
+
+        # 后台核验：自动关闭不是完成声明 → 判 MISSED → 发事件 + owner 站内信
+        result = await _verify(session).execute(now=remind_at + timedelta(seconds=5))
+        assert result["notified"] >= 1
+        events = await _unfulfilled_events(session, commitment_id)
+        assert len(events) == 1
+        assert events[0]["payload"]["status"] == FulfillmentStatus.MISSED.value
+        notes = (
+            await session.execute(
+                text(
+                    "select kind, title, body from notification "
+                    "where recipient_user_id = :owner and event_id = :eid"
+                ),
+                {"owner": OWNER_ID, "eid": events[0]["id"]},
+            )
+        ).mappings().all()
+        assert len(notes) == 1
+        assert notes[0]["kind"] == "commitment"
+        assert "[承诺核验]" in notes[0]["title"]
+        assert "当前状态" in notes[0]["body"]
+
+        # 三视图同口径：commitment_list 判 missed、verified=False，不把自动关闭当自称完成
+        listed = await ListCommitments(
+            SqlAgentRepository(session), SqlCommitmentEvidenceRepository(session)
+        ).execute(agent_id=agent_id, owner_user_id=OWNER_ID, now=remind_at)
+        latest = listed["items"][0]["occurrences"][-1]
+        assert latest["status"] == FulfillmentStatus.MISSED.value
+        assert latest["verified"] is False
+        assert "agenda_done" not in latest["claims"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_explicit_agenda_done_with_or_without_note_stays_declared_done() -> None:
+    """显式 agenda_done（不传 result_note_id 也合法）继续算自述完成，不推未核验通知。"""
+    async with _session() as session:
+        try:
+            await session.execute(text("select 1 from agent_commitment limit 1"))
+            await session.execute(text("select auto_closed_at from agenda_item limit 1"))
+        except Exception as exc:  # noqa: BLE001
+            pytest.skip(f"需要隔离测试库 + 最新 alembic head：{exc}")
+        for with_note in (False, True):
+            agent_id, _principal_id = await _spawn(session)
+            repo = SqlAgentRepository(session)
+            created = await CreateCommitment(repo).execute(
+                agent_id=agent_id,
+                owner_user_id=OWNER_ID,
+                room_id=None,
+                title=f"有空时看一遍自选（note={with_note}）",
+                due_at=DUE_AT,
+                cadence=Cadence.ONCE,
+                execution_window=timedelta(hours=1),
+                now=CREATE_NOW,
+            )
+            commitment_id = created["commitment"]["commitment_id"]
+            agenda_id = created["agenda_id"]
+            await _dispatch(session, now=DUE_AT)
+            note_id = None
+            if with_note:
+                note_at = DUE_AT + timedelta(minutes=5)
+                note_id = (
+                    await session.execute(
+                        text(
+                            "insert into note (agent_id, subject, claim, evidence, confidence, "
+                            "as_of, created_at) values (:a, '自选股', '已经看完了自选股', "
+                            "'自述', 0.5, :at, :at) returning id"
+                        ),
+                        {"a": agent_id, "at": note_at},
+                    )
+                ).scalar_one()
+            closed = await CloseAgenda(repo).execute(
+                agent_id=agent_id,
+                agenda_id=agenda_id,
+                result_note_id=note_id,
+            )
+            assert closed["changed"] is True
+            row = await _agenda(session, agenda_id)
+            assert row["status"] == "done"
+            assert row["auto_closed_at"] is None
+
+            verify_now = DUE_AT + timedelta(hours=3)
+            await _verify(session).execute(now=verify_now)
+            assert await _unfulfilled_events(session, commitment_id) == []
+            listed = await ListCommitments(
+                SqlAgentRepository(session), SqlCommitmentEvidenceRepository(session)
+            ).execute(agent_id=agent_id, owner_user_id=OWNER_ID, now=verify_now)
+            latest = listed["items"][0]["occurrences"][-1]
+            assert latest["status"] == FulfillmentStatus.DECLARED_DONE.value
+            assert latest["verified"] is False
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_periodic_commitment_still_schedules_next_after_auto_close() -> None:
+    """周期承诺过窗自动收尾后下一次照常创建（remind 侧补行不因新分支丢失）。"""
+    async with _session() as session:
+        try:
+            await session.execute(text("select 1 from agent_commitment limit 1"))
+            await session.execute(text("select auto_closed_at from agenda_item limit 1"))
+        except Exception as exc:  # noqa: BLE001
+            pytest.skip(f"需要隔离测试库 + 最新 alembic head：{exc}")
+        agent_id, _principal_id = await _spawn(session)
+        repo = SqlAgentRepository(session)
+        created = await CreateCommitment(repo).execute(
+            agent_id=agent_id,
+            owner_user_id=OWNER_ID,
+            room_id=None,
+            title="每个交易日看一眼市场情绪",
+            due_at=DUE_AT,
+            cadence=Cadence.EVERY_TRADING_DAY,
+            execution_window=timedelta(hours=1),
+            now=CREATE_NOW,
+        )
+        commitment_id = created["commitment"]["commitment_id"]
+        agenda_id = created["agenda_id"]
+        await _dispatch(session, now=DUE_AT)
+        # 去掉派发时补的下一次，验证「超窗收尾」分支自己也会补
+        await session.execute(
+            text(
+                "delete from agenda_item where commitment_id = :cid and status = 'pending'"
+            ),
+            {"cid": commitment_id},
+        )
+        remind_at = DUE_AT + timedelta(minutes=61)
+        await _remind(session, now=remind_at)
+        rows = (
+            await session.execute(
+                text(
+                    "select id, due_at, status, auto_closed_at from agenda_item "
+                    "where commitment_id = :cid order by due_at, id"
+                ),
+                {"cid": commitment_id},
+            )
+        ).mappings().all()
+        assert len(rows) == 2
+        assert rows[0]["id"] == agenda_id
+        assert rows[0]["status"] == "done"
+        assert rows[0]["auto_closed_at"] == remind_at
+        assert rows[1]["status"] == "pending"
+        assert rows[1]["due_at"] == DUE_AT + timedelta(days=1)  # 2026-12-16 周三交易日
+        assert rows[1]["auto_closed_at"] is None
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_bound_evidence_commitment_behavior_unchanged() -> None:
+    """绑定工具/产物的承诺：证据齐全仍 FULFILLED，不因 auto_closed_at 改动误报。"""
+    async with _session() as session:
+        try:
+            await session.execute(text("select 1 from agent_commitment limit 1"))
+            await session.execute(text("select auto_closed_at from agenda_item limit 1"))
+        except Exception as exc:  # noqa: BLE001
+            pytest.skip(f"需要隔离测试库 + 最新 alembic head：{exc}")
+        agent_id, _principal_id = await _spawn(session)
+        repo = SqlAgentRepository(session)
+        await GrantReadOnlyTool(repo).execute(
+            agent_id=agent_id, owner_user_id=OWNER_ID, name="emotion_get"
+        )
+        created = await CreateCommitment(repo).execute(
+            agent_id=agent_id,
+            owner_user_id=OWNER_ID,
+            room_id=None,
+            title="盘前必看市场情绪，并写一条盘前笔记",
+            due_at=DUE_AT,
+            cadence=Cadence.ONCE,
+            execution_window=timedelta(hours=1),
+            required_tools=["emotion_get"],
+            required_artifacts=["note"],
+            now=CREATE_NOW,
+        )
+        commitment_id = created["commitment"]["commitment_id"]
+        agenda_id = created["agenda_id"]
+        await _dispatch(session, now=DUE_AT)
+        trigger_event_id = (await _agenda(session, agenda_id))["trigger_event_id"]
+        assert trigger_event_id is not None
+
+        run_started = DUE_AT + timedelta(minutes=1)
+        run_ended = DUE_AT + timedelta(minutes=5)
+        run_id = (
+            await session.execute(
+                text(
+                    "insert into run_record "
+                    "(agent_id, session_id, trigger_event_id, state, outcome, room_id, "
+                    "origin, access, started_at, ended_at, last_heartbeat_at) "
+                    "values (:agent, :session, :trigger, 'ok', 'acted', null, "
+                    "'scheduler', 'held', :started, :ended, :ended) returning id"
+                ),
+                {
+                    "agent": agent_id,
+                    "session": f"wake:{trigger_event_id}",
+                    "trigger": trigger_event_id,
+                    "started": run_started,
+                    "ended": run_ended,
+                },
+            )
+        ).scalar_one()
+        conversation_id = (
+            await session.execute(
+                text(
+                    "insert into agent_conversation (agent_id) values (:agent) "
+                    "on conflict (agent_id) do update set updated_at = now() returning id"
+                ),
+                {"agent": agent_id},
+            )
+        ).scalar_one()
+        call_at = DUE_AT + timedelta(minutes=2)
+        result_payload = json.dumps(
+            {
+                "fact": {"emotion": 51.2},
+                "gap": [],
+                "evidence": "synthetic",
+                "as_of": call_at.isoformat(),
+            }
+        )
+        await session.execute(
+            text(
+                "insert into agent_conversation_events "
+                "(conversation_id, batch_id, sequence, kind, payload, source_event_id, created_at) "
+                "values (:c, :b, 1, 'tool_call', :p, :s, :at)"
+            ),
+            {
+                "c": conversation_id,
+                "b": f"turn-run-{run_id}",
+                "p": json.dumps(
+                    {
+                        "call_id": "call-emotion-1",
+                        "name": "mcp__ashare-arena__emotion_get",
+                        "status": "running",
+                    }
+                ),
+                "s": f"{run_id}:tool_call:call-emotion-1",
+                "at": call_at,
+            },
+        )
+        await session.execute(
+            text(
+                "insert into agent_conversation_events "
+                "(conversation_id, batch_id, sequence, kind, payload, source_event_id, created_at) "
+                "values (:c, :b, 2, 'tool_result', :p, :s, :at)"
+            ),
+            {
+                "c": conversation_id,
+                "b": f"turn-run-{run_id}",
+                "p": json.dumps(
+                    {
+                        "call_id": "call-emotion-1",
+                        "status": "ok",
+                        "content": result_payload,
+                    }
+                ),
+                "s": f"{run_id}:tool_result:call-emotion-1",
+                "at": call_at + timedelta(seconds=30),
+            },
+        )
+        artifact_at = DUE_AT + timedelta(minutes=3)
+        await session.execute(
+            text(
+                "insert into agent_output "
+                "(agent_id, run_id, kind, title, slug, content_md, content_sha256, "
+                "visibility, room_id, as_of, version, size_bytes, created_at, updated_at) "
+                "values (:agent, :run, 'note', '盘前笔记', :slug, '盘前情绪 51.2', :sha, "
+                "'private', null, :at, 1, 12, :at, :at)"
+            ),
+            {
+                "agent": agent_id,
+                "run": run_id,
+                "slug": f"premarket-{uuid4().hex[:8]}",
+                "sha": "0" * 64,
+                "at": artifact_at,
+            },
+        )
+        await session.flush()
+
+        remind_at = DUE_AT + timedelta(minutes=61)
+        await _remind(session, now=remind_at)  # 系统收尾（auto_closed_at）
+        assert (await _agenda(session, agenda_id))["auto_closed_at"] == remind_at
+
+        verify_now = remind_at + timedelta(seconds=5)
+        await _verify(session).execute(now=verify_now)
+        assert await _unfulfilled_events(session, commitment_id) == []
+        listed = await ListCommitments(
+            SqlAgentRepository(session), SqlCommitmentEvidenceRepository(session)
+        ).execute(agent_id=agent_id, owner_user_id=OWNER_ID, now=verify_now)
+        latest = listed["items"][0]["occurrences"][-1]
+        assert latest["status"] == FulfillmentStatus.FULFILLED.value
+        assert latest["verified"] is True

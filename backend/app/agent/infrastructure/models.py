@@ -161,6 +161,8 @@ class AgendaItem(Base):
         SMALLINT, nullable=False, server_default=text("0")
     )
     last_overdue_reminded_at: Mapped[datetime | None] = mapped_column(TZ)
+    #: 系统自动收尾时刻（非 agent 显式 agenda_done）：不产生完成声明，仍由后台核验通知。
+    auto_closed_at: Mapped[datetime | None] = mapped_column(TZ)
 
 
 class Note(Base):

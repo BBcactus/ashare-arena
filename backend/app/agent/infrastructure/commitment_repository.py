@@ -383,10 +383,16 @@ class SqlCommitmentEvidenceRepository:
                     )
                 ).scalars()
             )
-            note_ids = [
-                row.result_note_id
+            # 只有 agent 显式 `agenda_done` 收尾的行才算完成声明；系统自动收尾
+            # （超窗停逾期提醒 / 静音 / 撤权 / 承诺缺失，带 `auto_closed_at`）绝不
+            # 冒充自述完成，否则普通承诺会被误判 `declared_done` 而收不到 missed 通知。
+            declared_rows = [
+                row
                 for row in agenda_rows
-                if row.status == AgendaStatus.DONE.value and row.result_note_id
+                if row.status == AgendaStatus.DONE.value and row.auto_closed_at is None
+            ]
+            note_ids = [
+                row.result_note_id for row in declared_rows if row.result_note_id
             ]
             notes = (
                 {
@@ -398,9 +404,7 @@ class SqlCommitmentEvidenceRepository:
                 if note_ids
                 else {}
             )
-            for row in agenda_rows:
-                if row.status != AgendaStatus.DONE.value:
-                    continue
+            for row in declared_rows:
                 note = notes.get(row.result_note_id) if row.result_note_id else None
                 at = note.created_at if note is not None else row.dispatched_at
                 if at is None:

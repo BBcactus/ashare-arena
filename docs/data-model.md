@@ -1615,6 +1615,7 @@ trigger_event_id bigint NULL -- 这次议程实际派发出去的事件 id（调
 dispatched_at   timestamptz NULL -- 派发时刻；NULL = 还没派发
 overdue_reminder_count smallint NOT NULL DEFAULT 0 -- 已发出的逾期提醒次数（item 583）
 last_overdue_reminded_at timestamptz NULL -- 最近一次逾期提醒时刻；用间隔与上限防重复风暴
+auto_closed_at  timestamptz NULL -- 系统自动收尾时刻（超窗停逾期提醒/静音/撤权/承诺缺失等非 agent 显式 agenda_done，迁移 20261309_agenda_auto_closed）；非 NULL 的 done 行不产生完成声明
 created_at      timestamptz
 ```
 
@@ -1636,9 +1637,10 @@ created_at      timestamptz
 > 补发 `agent.agenda_due`（`overdue=true`、`reminder_count`），并按配置的间隔/上限/`FOR UPDATE SKIP LOCKED`
 > 控制节奏；进度记在上面两列（迁移 `20261307_agent_autonomy`），收尾或取消后不再命中。
 > 绑定承诺的议程过了执行窗（`due_at + agent_commitment.execution_window_seconds`）后
-> `RemindOverdueAgenda` 不再普通逾期再提醒（直接置 `done`，周期承诺由
-> `_ensure_next_for` 补下一次）；未兑现事实改由后台核验作业 `commitment-verify`
-> （`VerifyCommitments`，无新列、无迁移）判定 `missed/failed/unproven/partial` 并推
+> `RemindOverdueAgenda` 不再普通逾期再提醒（置 `done` 并写 `auto_closed_at`，周期承诺由
+> `_ensure_next_for` 补下一次）；系统自动收尾不产生 `agenda_done` 完成声明（`declarations_for` 只看
+> `auto_closed_at IS NULL` 的 done 行），未兑现事实改由后台核验作业 `commitment-verify`
+> （`VerifyCommitments`，核验本身不新增列）判定 `missed/failed/unproven/partial` 并推
 > owner 站内信（事件 `agent.commitment_unfulfilled` + 通知 `commitment`，按
 > occurrence+状态 dedupe，不唤醒 agent、不耗预算）。普通未绑定承诺的议程不适用该
 > deadline 截断，仍按 `agenda_overdue_*` 配置提醒。

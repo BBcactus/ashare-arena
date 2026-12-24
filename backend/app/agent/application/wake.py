@@ -282,7 +282,9 @@ class AgendaDispatcher:
             if is_wake_muted(item.created_by):
                 # owner 留的事但关了唤醒（`;nowake`）：到点只把这条议程收掉，不投事件。
                 # 留着 pending 会让它永远挂在未结议程里、还每 30 秒被扫一次。
-                await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                await self.agents.update_agenda(
+                    item.id, status=AgendaStatus.DONE, auto_closed_at=now
+                )
                 changed += 1
                 continue
             commitment: Commitment | None = None
@@ -291,24 +293,32 @@ class AgendaDispatcher:
                 if commitment is None:
                     # 父记录被删（目前无接口会删，防御性）：不投一条无法核验的唤醒。
                     logger.warning("议程 %s 的承诺 %s 不存在", item.id, item.commitment_id)
-                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await self.agents.update_agenda(
+                        item.id, status=AgendaStatus.DONE, auto_closed_at=now
+                    )
                     changed += 1
                     continue
                 if commitment.canceled_at is not None or commitment.superseded_by:
                     # 取消 / 替代先于旧任务重试：在途的旧行只收尾，不投事件、不补下一次。
-                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await self.agents.update_agenda(
+                        item.id, status=AgendaStatus.DONE, auto_closed_at=now
+                    )
                     changed += 1
                     continue
                 if await self._tools_revoked(commitment):
                     # 建诺后 owner 撤了必需工具：这次不投旧授权，只收尾并保留后续节律
                     # （重新授权后下一次还能正常到点）。
-                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await self.agents.update_agenda(
+                        item.id, status=AgendaStatus.DONE, auto_closed_at=now
+                    )
                     await self._ensure_next(commitment, item.due_at, now)
                     changed += 1
                     continue
                 if to_cn(now) > to_cn(item.due_at) + commitment.execution_window:
                     # 长期离线 / 进程中断后补看：过期这一次不重放动作，只收尾并排下一次。
-                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await self.agents.update_agenda(
+                        item.id, status=AgendaStatus.DONE, auto_closed_at=now
+                    )
                     await self._ensure_next(commitment, item.due_at, now)
                     changed += 1
                     continue
@@ -427,7 +437,9 @@ class RemindOverdueAgenda:
         changed = 0
         for item in items:
             if is_wake_muted(item.created_by):
-                await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                await self.agents.update_agenda(
+                    item.id, status=AgendaStatus.DONE, auto_closed_at=now
+                )
                 changed += 1
                 continue
             commitment: Commitment | None = None
@@ -437,15 +449,21 @@ class RemindOverdueAgenda:
                     logger.warning(
                         "逾期议程 %s 的承诺 %s 不存在", item.id, item.commitment_id
                     )
-                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await self.agents.update_agenda(
+                        item.id, status=AgendaStatus.DONE, auto_closed_at=now
+                    )
                     changed += 1
                     continue
                 if commitment.canceled_at is not None or commitment.superseded_by:
-                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await self.agents.update_agenda(
+                        item.id, status=AgendaStatus.DONE, auto_closed_at=now
+                    )
                     changed += 1
                     continue
                 if await _tools_revoked_for(self.agents, commitment):
-                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await self.agents.update_agenda(
+                        item.id, status=AgendaStatus.DONE, auto_closed_at=now
+                    )
                     await _ensure_next_for(
                         self.agents, commitment, item.due_at, now
                     )
@@ -455,8 +473,12 @@ class RemindOverdueAgenda:
                     # 绑定承诺已过执行窗（due_at + execution_window）：普通「逾期再提醒」
                     # 到此为止，不再无限/反复叫醒；未兑现的事实由后台核验作业
                     # （VerifyCommitments）判 missed/failed/unproven 并通知 owner。
+                    # 收尾带 auto_closed_at：系统自动关闭不是 agent 的完成声明，
+                    # 不能被当成 agenda_done 自述（否则普通承诺会误判 declared_done）。
                     # 周期承诺照常补下一次（_ensure_next_for 只对周度/每日生效）。
-                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await self.agents.update_agenda(
+                        item.id, status=AgendaStatus.DONE, auto_closed_at=now
+                    )
                     await _ensure_next_for(
                         self.agents, commitment, item.due_at, now
                     )

@@ -140,10 +140,7 @@ from app.agent.domain.models import (
     WatchSource,
 )
 from app.agent.domain.outputs import MAX_OUTPUT_TITLE_CHARS, OUTPUT_KINDS, OUTPUT_VISIBILITIES
-from app.agent.domain.verbal_commitment import (
-    turn_tool_names,
-    verbal_commitment_signal,
-)
+from app.agent.domain.verbal_commitment import verbal_commitment_signal
 from app.agent.infrastructure.chat_queue_repository import SqlChatQueueRepository
 from app.agent.infrastructure.feed_repository import SqlAgentActionRepository
 from app.agent.infrastructure.model_selection import SqlModelSelectionRepository
@@ -2878,8 +2875,11 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
         reply_text = (
             str(reply.get("content") or "") if isinstance(reply, dict) else ""
         )
+        # 「本轮」= 该 batch 已落库的全部事件（含先前 POST 的工具调用；reset 之后口径
+        # 由 AppendTurnEvents 统一算好），不能只看本次请求的 turn_events。
         signal = verbal_commitment_signal(
-            reply_text=reply_text, tool_names=turn_tool_names(turn_events)
+            reply_text=reply_text,
+            tool_names=[str(name) for name in (fact.get("tool_names") or [])],
         )
         if signal is not None:
             logger.warning(

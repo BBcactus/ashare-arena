@@ -89,12 +89,16 @@ class OverdueAgentRepo(FakeAgentRepo):
         *,
         status: AgendaStatus | str | None = None,
         result_note_id: int | None = None,
+        auto_closed_at: datetime | None = None,
     ) -> None:
         item = self.agenda[agenda_id]
         self.agenda[agenda_id] = replace(
             item,
             status=AgendaStatus(status) if status is not None else item.status,
             result_note_id=item.result_note_id if result_note_id is None else result_note_id,
+            auto_closed_at=(
+                item.auto_closed_at if auto_closed_at is None else auto_closed_at
+            ),
         )
 
     async def ensure_commitment_agenda(
@@ -438,4 +442,3 @@ async def test_ordinary_overdue_agenda_without_commitment_keeps_compat_reminders
         f"agenda_due:{item.id}:overdue:1",
         f"agenda_due:{item.id}:overdue:2",
     ]
-

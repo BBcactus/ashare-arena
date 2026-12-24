@@ -406,4 +406,3 @@ def test_commitment_unfulfilled_catalog_and_notification_template() -> None:
     assert "agenda_done:acted" in body
     assert "不改写历史" in body
     assert "不消耗唤醒预算" in body
-
