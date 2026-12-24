@@ -284,6 +284,25 @@ class RingEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class QuoteStreamFrameMeta:
+    """ring 里保留的一帧元数据（M2 摘要/读取用；不参与紧凑编码，不改 payload_bytes 口径）。
+
+    只存指针级信息（seq/时点/来源/本拍覆盖的代码/本拍 gap），每拍一条，容量与
+    ring 每 symbol 拍数一致（默认 600 ≈ 30 分钟）。ring 的 tick/book 仍按 symbol
+    独立存放；这份元数据让读侧能回答「这一拍有没有这只」「上游/落库缺口是什么」，
+    而不用另建第二套行情流。
+    """
+
+    seq: int
+    trade_date: date
+    ts: datetime
+    as_of: datetime
+    source: str
+    codes: tuple[str, ...] = ()
+    gaps: tuple[StreamGap, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class RingAppendResult:
     appended: int
     duplicates: int
@@ -321,6 +340,8 @@ class QuoteStreamRing:
         self._trade_date: date | None = None
         self._last_seq: int | None = None
         self._duplicates = 0
+        #: 最近 capacity 拍的帧元数据（seq/时点/来源/覆盖代码/gaps），供 M2 只读视图使用。
+        self._frames: deque[QuoteStreamFrameMeta] = deque(maxlen=capacity)
 
     @property
     def capacity(self) -> int:
@@ -345,6 +366,24 @@ class QuoteStreamRing:
     @property
     def codes(self) -> tuple[str, ...]:
         return tuple(self._entries)
+
+    @property
+    def frames(self) -> tuple[QuoteStreamFrameMeta, ...]:
+        """ring 保留的最近若干拍元数据（最旧→最新）。"""
+        return tuple(self._frames)
+
+    @property
+    def last_frame(self) -> QuoteStreamFrameMeta | None:
+        return self._frames[-1] if self._frames else None
+
+    def frames_between(
+        self, start: datetime, end: datetime
+    ) -> tuple[QuoteStreamFrameMeta, ...]:
+        """按帧 `as_of` 过滤窗口内元数据（两端闭区间；时区比较前统一到上海）。"""
+        from app.shared.kernel.time import to_cn
+
+        lo, hi = to_cn(start), to_cn(end)
+        return tuple(meta for meta in self._frames if lo <= to_cn(meta.as_of) <= hi)
 
     def __len__(self) -> int:
         return sum(len(bucket) for bucket in self._entries.values())
@@ -391,6 +430,7 @@ class QuoteStreamRing:
         self._entries.clear()
         self._source_ids.clear()
         self._source_names.clear()
+        self._frames.clear()
         self._trade_date = None
         self._last_seq = None
 
@@ -398,6 +438,7 @@ class QuoteStreamRing:
         self._entries.clear()
         self._source_ids.clear()
         self._source_names.clear()
+        self._frames.clear()
 
     @staticmethod
     def _source_id_in(source: str, source_ids: dict[str, int], source_names: list[str]) -> int:
@@ -492,6 +533,18 @@ class QuoteStreamRing:
             else:
                 self._entries.move_to_end(code)
             bucket.append(record)
+        # 帧元数据与 entries 一起提交（原子）；payload_bytes 口径不含这份元数据。
+        self._frames.append(
+            QuoteStreamFrameMeta(
+                seq=frame.seq,
+                trade_date=frame.trade_date,
+                ts=frame.ts,
+                as_of=frame.as_of,
+                source=frame.source,
+                codes=tuple(ordered_codes),
+                gaps=tuple(frame.gaps),
+            )
+        )
         return RingAppendResult(appended=appended, duplicates=duplicates)
 
     def total_entries(self) -> int:

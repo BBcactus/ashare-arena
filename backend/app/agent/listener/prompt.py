@@ -649,6 +649,11 @@ class WakeContext:
     #: 开关关闭或取数失败，此时 situation 段一个字都不多，prompt 与改造前逐字节一致。
     #: 结构见 `app/analysis/domain/wake_snapshot.py` 的 `WakeSnapshot.to_payload()`。
     quote_snapshot: dict[str, Any] | None = None
+    #: 唤醒行情流入口摘要（item 630）：服务端在认领回执里预置的有界快照（≤800 字、
+    #: 最多 5 只重点、含来源/as_of/新鲜度/缺口），只是入口不是查询上限——agent 可以
+    #: 用 `stream_read` 查更多标的、更长窗口或原始短窗。`None` = 服务端未附带 /
+    #: 老 listener 兼容，此时不渲染任何摘要行，prompt 与改造前逐字节一致。
+    stream_summary: dict[str, Any] | None = None
     #: 静默期资讯摘要（owner 2026-11-30）：服务端在**认领回执**里预置——静默窗口结束后
     #: 第一次唤醒才有值，同一窗口每个 agent 只附一次。`None` = 没有待补资讯（prompt 一个字
     #: 都不加，与改造前逐字节一致）。结构见
@@ -755,6 +760,9 @@ def wake_context(
         allowed_boards=[str(x) for x in (me.get("allowed_boards") or [])],
         prompt_profile=me.get("prompt_profile") or {},
         quote_snapshot=item.get("quote_snapshot"),
+        stream_summary=(
+            item.get("stream_summary") if isinstance(item.get("stream_summary"), dict) else None
+        ),
         quiet_news_digest=(
             item.get("quiet_news_digest")
             if isinstance(item.get("quiet_news_digest"), dict)
@@ -1982,10 +1990,14 @@ def _event_hint(delta: EventDelta | None) -> str:
 #: 行情流增量段的标题（item 273-S3）。这一段的**口径是「自上次唤醒以来的行情流条目」**
 #: （指数 / 自选命中 / 持仓异动 / 板块 / 缺口），不是全市场快照——每轮重发也不会撑爆 prompt。
 MARKET_STREAM_TITLE = "## 本轮行情流（增量）"
-
 #: 行情流段的字符上限。超了说明有人往这里塞全市场——这一段的目标是「几百 token」，
 #: 到 1KB 就该回去砍字段，而不是让 prompt 变胖（需求 2）。
 QUOTE_SNAPSHOT_MAX_CHARS = 1024
+#: 唤醒行情流摘要（item 630）默认上限：只是入口快照，不是 agent 看市场的边界
+#: （更多标的/更长窗口/原始短窗走 `stream_read`）。服务端可按配置放宽，但 listener
+#: 侧设硬上限防止畸形回执把 prompt 撑爆。
+QUOTE_STREAM_SUMMARY_MAX_CHARS = 800
+QUOTE_STREAM_SUMMARY_HARD_MAX_CHARS = 2000
 
 #: 自选命中的触发来源中文标签（与 `app/shared/events/domain/render.py` 同义）
 WATCH_TRIGGER_LABELS: dict[str, str] = {
@@ -2722,9 +2734,54 @@ def _event_delta_text(delta: EventDelta | None) -> str:
     return f"{EVENT_DELTA_TITLE}\n\n{hint}"
 
 
+def _stream_summary_lines(ctx: WakeContext) -> list[str]:
+    """唤醒行情流入口摘要（item 630）：服务端已裁剪好，listener 只做渲染与保底限长。
+
+    `None` / 非 dict / 无 lines = 老服务端或未附带摘要 → 返回空列表，与改造前逐字节一致。
+    有值时必须显式带「来源 / as_of / 新鲜度 / 缺口 / 空原因」——这些都在服务端 lines 里；
+    这里只保证 listener 侧总长不超过配置值（缺省 800、硬顶 2000）并明说截断。
+    """
+    summary = ctx.stream_summary
+    if not isinstance(summary, dict):
+        return []
+    raw = summary.get("lines")
+    lines = [
+        str(line).strip()
+        for line in (raw if isinstance(raw, list) else [])
+        if isinstance(line, str) and line.strip()
+    ]
+    if not lines:
+        status = str(summary.get("status") or "unavailable")
+        reason = str(summary.get("reason") or status)
+        lines = [f"- 行情流：{reason}（无摘要数据，非 0）"]
+    try:
+        configured = int(summary.get("max_chars") or 0)
+    except (TypeError, ValueError):
+        configured = 0
+    cap = configured if configured > 0 else QUOTE_STREAM_SUMMARY_MAX_CHARS
+    cap = max(160, min(cap, QUOTE_STREAM_SUMMARY_HARD_MAX_CHARS))
+    text = "\n".join(lines)
+    if len(text) <= cap:
+        return lines
+    logger.warning("行情流摘要超长（%d 字，上限 %d），已截断", len(text), cap)
+    kept: list[str] = []
+    used = 0
+    for line in lines:
+        add = len(line) + (1 if kept else 0)
+        if used + add <= cap - 1:
+            kept.append(line)
+            used += add
+        else:
+            break
+    if not kept:
+        return [text[: cap - 1] + "…"]
+    kept[-1] = kept[-1] + "…"
+    return kept
+
+
 def _market_stream_text(ctx: WakeContext) -> str:
-    """行情流增量段正文（item 273-S3）：快照为空时整段不出现（不写「无行情流」占行）。"""
-    lines = _quote_snapshot_lines(ctx)
+    """行情流增量段正文（item 273-S3 / 630）：快照与摘要都为空时整段不出现。"""
+    lines = _quote_snapshot_lines(ctx) + _stream_summary_lines(ctx)
     if not lines:
         return ""
     return f"{MARKET_STREAM_TITLE}\n\n" + "\n".join(lines)

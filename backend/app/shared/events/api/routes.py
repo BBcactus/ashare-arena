@@ -13,6 +13,7 @@ import json
 import logging
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -48,6 +49,9 @@ from app.identity.infrastructure.capability_upgrade_repository import (
 )
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.marketdata.application.read_quote_stream import BuildWakeStreamSummary
+from app.marketdata.domain.quote_stream_view import StreamSummaryConfig
+from app.marketdata.infrastructure.quote_stream_scope import SqlAgentStreamScope
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
@@ -138,6 +142,24 @@ def _wake_live_indexes(request: Request) -> Any:
     marketdata = getattr(request.app.state, "marketdata", None)
     list_indexes = getattr(marketdata, "list_indexes", None)
     return getattr(list_indexes, "execute", None)
+
+
+def _wake_stream_calendar(request: Request) -> Any:
+    """唤醒行情流摘要的交易日历端口（`TradingCalendarPort`）；未装配则退化纯函数。"""
+    marketdata = getattr(request.app.state, "marketdata", None)
+    return getattr(marketdata, "calendar", None)
+
+
+def _wake_stream_summary_config() -> StreamSummaryConfig:
+    """从统一配置读摘要上限/阈值；配置缺省时回落到领域默认值。"""
+    return StreamSummaryConfig(
+        max_chars=settings.quote_stream_summary_max_chars,
+        max_symbols=settings.quote_stream_summary_max_symbols,
+        window_seconds=settings.quote_stream_summary_window_seconds,
+        change_pct=Decimal(str(settings.quote_stream_summary_change_pct)),
+        book_imbalance=Decimal(str(settings.quote_stream_summary_book_imbalance)),
+        stale_after_seconds=settings.quote_stream_summary_stale_seconds,
+    )
 
 
 class PublishEventBody(BaseModel):
@@ -957,6 +979,19 @@ async def claim_wakes(
                     SqlWakeSnapshotRepository(session),
                     live_indexes=_wake_live_indexes(request),
                 ).execute(agent_id=item["agent_id"])
+                # M2：有界入口摘要（≤800 字、最多 5 只重点）只随正常唤醒附一次；
+                # 非查询上限（更多/更长/原始短窗走 stream_read）；不额外唤醒、不占
+                # wake 预算、不改静默/去重/coalesce；失败/未启用/非交易时段显式给原因。
+                stream_summary = await BuildWakeStreamSummary(
+                    ring=getattr(request.app.state, "quote_stream_ring", None),
+                    enabled=getattr(request.app.state, "quote_stream_ring", None)
+                    is not None,
+                    config=_wake_stream_summary_config(),
+                    focus_scope=SqlAgentStreamScope(session),
+                    calendar=_wake_stream_calendar(request),
+                ).execute(agent_id=wake.agent_id, now=now_utc())
+                if stream_summary:
+                    item["stream_summary"] = stream_summary
                 await freeze_prompt_claim(session, item, quote_snapshot=payload_or_none(quote))
             items.append(item)
         await store.commit()

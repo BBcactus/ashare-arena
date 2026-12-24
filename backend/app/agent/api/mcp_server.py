@@ -1213,6 +1213,15 @@ def _quote_argument_gap(message: str) -> dict[str, Any]:
     }
 
 
+def _stream_argument_gap(code: str, message: str, next_step: str) -> dict[str, Any]:
+    return {
+        "fact": None,
+        "gap": f"[{code}] {message}｜下一步：{next_step}",
+        "evidence": "MCP 参数校验（未发出上游请求）",
+        "as_of": None,
+    }
+
+
 async def _quote_batch(codes: str) -> dict[str, Any]:
     """`codes` 批量分支：逐个消歧同码/指数，再一次性打上游 `?codes=`。"""
     requested = list(
@@ -1389,6 +1398,114 @@ async def depth_get(
 ) -> dict[str, Any]:
     try:
         return await _request("GET", f"/api/v1/market/depth/{code}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="按需读最近行情流（3 秒一拍的 tick+五档有界环形缓冲）：入口摘要不够时用它看"
+    "更多标的、更长窗口或原始短窗。**摘要只是入口快照，不是查询上限**。"
+    "何时用：唤醒摘要没列出你关心的票 / 摘要显示缺拍或陈旧 / 需要窗口涨速·量增·五档失衡·"
+    "价差·seq 丢拍明细 / 想自己核对原始短窗。不知道看什么就先看 market 全局入口再挑票。"
+    "参数：codes 逗号分隔 6 位代码（≤20 只，raw 时 ≤3 只）；scope=market（全市场入口，"
+    "不传 codes 默认）/codes（默认给 codes 时）/agent（当前 agent 持仓+挂单+自选重点，"
+    "受身份权限约束）；window_seconds 30–1800 默认 180，>300s 自动 1 分钟桶降采样；"
+    "fields=`tick,book` 任意组合默认全给；raw=true 原始短窗（仅 ≤30s、≤10 点/只，"
+    "与 sample_seconds 互斥）；sample_seconds 采样步长秒（≥3，不传自动 3s 短窗/60s 长窗）。"
+    "返回：fact 含 source/as_of/trade_date/window_start/window_end/seq/新鲜度 + series[]"
+    "（每只 code 的 points[] 与 features[]：price/change_pct/window_return/ret_30s/"
+    "ret_60s/volume_delta/vwap_dev/book_imbalance/spread_bps）+ gaps[]（缺失/陈旧/丢拍/"
+    "截断显式列出，不静默丢）+ view_version/feature_version。"
+    "失败：参数越界或窗口溢出会返回 gap 并说明；缺数给 gap 不补 0。"
+)
+async def stream_read(
+    codes: Annotated[
+        str | None,
+        Field(description="逗号分隔的 6 位股票代码，最多 20 只；raw 时最多 3 只"),
+    ] = None,
+    scope: Annotated[
+        str | None,
+        Field(description="market / codes / agent；不传时给 codes=按 codes，否则 market"),
+    ] = None,
+    window_seconds: Annotated[
+        int,
+        Field(description="回看窗口秒数 30–1800，默认 180；>300s 自动 1 分钟桶降采样"),
+    ] = 180,
+    fields: Annotated[
+        str | None,
+        Field(description="tick,book 任意组合，默认两者都给"),
+    ] = None,
+    raw: Annotated[
+        bool,
+        Field(description="原始短窗：仅 ≤30 秒、最多 3 只、≤10 点/只；与 sample_seconds 互斥"),
+    ] = False,
+    sample_seconds: Annotated[
+        int | None,
+        Field(description="采样步长秒（≥3）；不传时 raw=3s、长窗自动 60s"),
+    ] = None,
+) -> dict[str, Any]:
+    if window_seconds < 30 or window_seconds > 1800:
+        return _stream_argument_gap(
+            "invalid_argument.window_out_of_range",
+            f"window_seconds={window_seconds} 越界，允许 30–1800 秒",
+            "缩短到 30–1800 秒；更早历史不在本流缓冲里",
+        )
+    if raw and sample_seconds is not None:
+        return _stream_argument_gap(
+            "invalid_argument.conflicting_argument",
+            "raw=true 不能同时指定 sample_seconds",
+            "去掉 sample_seconds，或改 raw=false 做降采样读取",
+        )
+    if raw and window_seconds > 30:
+        return _stream_argument_gap(
+            "invalid_argument.raw_window_too_large",
+            f"raw=true 时 window_seconds 最多 30 秒（收到 {window_seconds}）",
+            "缩短到 ≤30 秒，或改 raw=false 读降采样窗口",
+        )
+    if sample_seconds is not None and sample_seconds < 3:
+        return _stream_argument_gap(
+            "invalid_argument.bad_sample",
+            f"sample_seconds={sample_seconds} 太小",
+            "采样步长至少 3 秒（与采集节拍一致）",
+        )
+    if scope is not None and scope not in {"market", "codes", "agent"}:
+        return _stream_argument_gap(
+            "invalid_argument.bad_scope",
+            f"scope={scope!r} 不受支持",
+            "scope 取 market / codes / agent 之一",
+        )
+    requested = [part.strip() for part in (codes or "").split(",") if part.strip()]
+    if len(requested) > 20:
+        return _stream_argument_gap(
+            "invalid_argument.too_many_codes",
+            f"一次最多 20 只（收到 {len(requested)} 只）",
+            "分批读取；看全市场概况改用 scope=market",
+        )
+    if raw and len(requested) > 3:
+        return _stream_argument_gap(
+            "invalid_argument.raw_codes_too_many",
+            f"raw=true 一次最多 3 只（收到 {len(requested)} 只）",
+            "减少到 ≤3 只，或改 raw=false 读聚合序列",
+        )
+    if fields is not None:
+        tokens = [part.strip() for part in fields.split(",") if part.strip()]
+        if not tokens or any(token not in {"tick", "book"} for token in tokens):
+            return _stream_argument_gap(
+                "invalid_argument.bad_fields",
+                f"fields={fields!r} 含不支持项",
+                "fields 只接受 tick,book 任意组合",
+            )
+    params: dict[str, Any] = {"window_seconds": window_seconds, "raw": raw}
+    if codes is not None:
+        params["codes"] = codes
+    if scope is not None:
+        params["scope"] = scope
+    if fields is not None:
+        params["fields"] = fields
+    if sample_seconds is not None:
+        params["sample_seconds"] = sample_seconds
+    try:
+        return await _request("GET", "/api/v1/market/stream", params=params)
     except ArenaError as exc:
         return _gap(exc)
 
