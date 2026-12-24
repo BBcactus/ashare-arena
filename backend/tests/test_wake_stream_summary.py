@@ -135,7 +135,9 @@ def test_wake_context_maps_stream_summary() -> None:
 
 
 def test_listener_version_bumped_for_summary_support() -> None:
-    assert listener_version == "2.2.32"
+    # 只守下界：item 630 起 2.2.32 带 stream_summary，后续片继续递增版本不应把本测试弄红
+    current = tuple(int(part) for part in listener_version.split("."))
+    assert current >= (2, 2, 32), listener_version
 
 
 # ---------------------------------------------------------------- MCP stream_read

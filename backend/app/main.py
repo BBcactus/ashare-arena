@@ -1164,6 +1164,8 @@ async def lifespan(app: FastAPI):
         stream_runner.start()
         app.state.quote_stream_ring = ring
         app.state.quote_stream_stats = stream_stats
+        # 个股微观结构特征（item 633）优先读 ring，未启用时为 None → 回退本地 quote_tick
+        marketdata.quote_stream_ring = ring
         logger.info(
             "quote_stream.enabled interval=3.0 max_symbols=%d timeout=%.1f "
             "ring_capacity=%d raw=%s",

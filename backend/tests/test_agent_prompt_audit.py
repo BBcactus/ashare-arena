@@ -98,6 +98,9 @@ def _ctx(**overrides) -> WakeContext:
 #: （commitment_add 写清 required_tools/required_artifacts 或 wake_schedule），不能只在回复
 #: 里说」；`_commitment_task` 无工具提示改为自述收尾/无法证据核验。只动 full 的动态记忆段，
 #: resume 一个字节没变（可用 `git diff` 对照旧 golden 验证）。
+#: item 633 再重生成一次：新增 market_temperature_get / stock_temperature_get /
+#: sector_temperature_get（只读行情工具），全量工具清单多这 3 行；resume 一个字节没变
+#: （半稳段不进 resume）；其余段落未动（可用 `git diff` 对照旧 golden 验证）。
 CASES = {
     "trading_held_full_context": (
         _ctx(),

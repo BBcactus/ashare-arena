@@ -57,7 +57,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-24 唤醒行情流（item 630）：stream_read（按需只读最近行情流窗口/降采样/raw 短窗）：115 → 116。
 #: 2026-12-25 M3 行情流订阅（item 631）：stream_subscribe/stream_unsubscribe（租约 TTL/配额）：116 → 118。
 #: 2026-12-25 盘中回放（item 636）：intraday_replay（确定性 tick+五档回放 / 同链路撮合 / 日内指标）：118 → 119。
-EXPECTED_TOOL_COUNT = 119
+#: 2026-12-25 盘中市场温度/情绪/微观结构特征（item 633）：market_temperature_get /
+#: stock_temperature_get / sector_temperature_get：119 → 122。
+EXPECTED_TOOL_COUNT = 122
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -92,6 +94,10 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     # 审计缺口 #12：相对强度（个股 + 榜单同一工具的个股分支）
     "relative_strength_get": ("GET", "/api/v1/market/relative-strength/{code}"),
     "emotion_get": ("GET", "/api/v1/market/emotion"),
+    # item 633：盘中市场温度概览 / 个股微观结构 / 板块温度（只读特征快照）
+    "market_temperature_get": ("GET", "/api/v1/market/market-temperature"),
+    "stock_temperature_get": ("GET", "/api/v1/market/market-temperature/stock/{code}"),
+    "sector_temperature_get": ("GET", "/api/v1/market/market-temperature/sector/{sector_code}"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
     "auction_get": ("GET", "/api/v1/market/auction"),
     "auction_process_get": ("GET", "/api/v1/market/auction/process"),
@@ -174,6 +180,8 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "sector_members_get": {"code": "BK0475"},
     "sector_profile_get": {"code": "BK0475"},
     "sector_flow_history_get": {"code": "BK0475"},
+    "stock_temperature_get": {"code": "600519"},
+    "sector_temperature_get": {"code": "BK0475"},
     "screen_result_submit": {"request_id": "test-request", "status": "parsed"},
     "order_replace": {"order_id": 1, "price": 10.0, "qty": 100},
     "seal_snapshot_get": {"code": "002199"},
@@ -292,7 +300,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 119
+    assert EXPECTED_TOOL_COUNT == 122
 
 
 async def test_all_new_tools_registered() -> None:
@@ -454,6 +462,39 @@ async def test_default_params(calls: _Recorder) -> None:
     assert calls.calls[-1]["params"] == {"limit": 50}
     await mcp_server.watchlist_get()
     assert calls.calls[-1]["params"] == {}
+
+
+async def test_market_temperature_params(calls: _Recorder) -> None:
+    """温度三工具：概览无参、个股默认带全窗口参数、板块只在给了 kind 时才发。"""
+    await mcp_server.market_temperature_get()
+    assert calls.calls[-1]["method"] == "GET"
+    assert calls.calls[-1]["path"] == "/api/v1/market/market-temperature"
+    assert "params" not in calls.calls[-1]
+
+    await mcp_server.stock_temperature_get(code="600519")
+    assert calls.calls[-1]["path"] == "/api/v1/market/market-temperature/stock/600519"
+    assert calls.calls[-1]["params"] == {
+        "window_seconds": 180,
+        "include_points": "true",
+        "include_relative_strength": "true",
+    }
+    await mcp_server.stock_temperature_get(
+        code="600519",
+        window_seconds=60,
+        include_points=False,
+        include_relative_strength=False,
+    )
+    assert calls.calls[-1]["params"] == {
+        "window_seconds": 60,
+        "include_points": "false",
+        "include_relative_strength": "false",
+    }
+
+    await mcp_server.sector_temperature_get(code="BK0475")
+    assert calls.calls[-1]["path"] == "/api/v1/market/market-temperature/sector/BK0475"
+    assert "params" not in calls.calls[-1]
+    await mcp_server.sector_temperature_get(code="BK0475", kind="industry")
+    assert calls.calls[-1]["params"] == {"kind": "industry"}
 
 
 async def test_relative_strength_get_branches(calls: _Recorder) -> None:

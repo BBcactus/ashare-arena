@@ -3434,6 +3434,9 @@ _TOOL_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
                 "sector_flow_history_get",
                 "seal_snapshot_get",
                 "candidate_get",
+                "market_temperature_get",
+                "stock_temperature_get",
+                "sector_temperature_get",
             }
         ),
     ),
