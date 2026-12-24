@@ -105,6 +105,10 @@ join_transaction_mode="create_savepoint")` 把路由模块的 `session_scope` �
 | `PendingRollbackError: Can't reconnect until invalid transaction is rolled back`，且失败点位每次不同 | 在飞的请求被拦腰取消（Listener 收尾 `watcher.cancel()` / `reader.cancel()`），SQLAlchemy 把共享连接标成失效，之后每个使用者都只剩这一个错 | 把请求放进独立 task 并 `asyncio.shield`，调用方被取消时请求照跑完；收尾前等在飞的请求落地 |
 | 一个请求在事务里报错后，后面全部连坐 | 夹具的 `scope()` 不做回滚（生产 `session_scope` 失败必回滚） | 把残局延后到**下一次取用时的健康 task** 里 `rollback()`；在被取消的栈里回滚会被 cancel scope 再打断，实测不可靠 |
 
+- 为什么不干脆「一个请求一个 session」：夹具的隔离靠的是**同一条连接上的未提交事务**——换独立
+  连接就看不见 setup 的未提交数据（agent / 订阅 / 唤醒全都不存在），而在这条连接上再开多个
+  session 照样不能并发（`AsyncConnection` 同样非并发安全）。所以要么排队，要么改成「提交 +
+  手工清理」的另一种隔离模型；前者改动最小，也是本仓当前做法。
 - 参考实现：`backend/tests/test_listener_dsh_acp_integration.py` 的 `_SessionGate` /
   `_ShieldedClient`，以及同文件三条用例（并发 gather、流式轮次 + 调密取消轮询、事务被打断后
   仍能续用）。三条都是**确定性**的：注入的是时序（并发/取消），不是产品逻辑。
