@@ -5121,6 +5121,85 @@ async def screen_backtest(
         return _gap(exc)
 
 
+@server.tool(
+    description="盘中回放与同链路日内回测（只读）：按事件时间重放已落库的 3 秒 tick+五档盘口"
+    "（quote_tick/quote_book；某票-日完全没有 tick 时回退 5 分钟线 kline_minute，仅价格、无盘口，"
+    "会显式标 source=kline_minute 并因无盘口撮合不了），用与模拟盘同一套撮合/费用/拒单口径"
+    "（plan_order_fills 五档吃单+贴板排队、涨跌停/价格笼子/整手/T+1/资金与 mandate 闸门、"
+    "佣金万2.5最低5+卖出印花0.05%+过户0.001%）模拟在盘中按策略买卖，输出收益/回撤/胜率/盈亏比/"
+    "费用/滑点/换手/暴露/拒绝原因/缺失占比与按板块·时段·市场阶段拆分。"
+    "何时用：检验日内打法（打板/低吸/做 T/止损）在真实分时节奏下的表现——日线选股回测 screen_backtest "
+    "只能按 T+1 开盘/T+N 收盘成交，回答不了盘口承接、封板排队、盘中离场的问题。"
+    "只读：不写表、不碰真实账户、不自动下单。"
+    "参数：start_date/end_date 必填 YYYY-MM-DD（自然日跨度 ≤90，回放交易日 ≤20）；"
+    "strategy 必填，三选一：{kind:'declarative', params, signals?} 用 params 自动规则"
+    "（entry_start/entry_end/exit_time/trigger=none|pullback|breakout/trigger_pct/stop_loss_pct/"
+    "take_profit_pct/sizing_pct/max_positions/auto_rules）或显式 signals[{code,side,at,date?,qty?,"
+    "sizing_pct?,limit_price?,reason?}]；{kind:'screen', screen:{where,order_by,limit,codes}} 复用"
+    "选股条件 DSL，每个信号日 T 收盘后选出的票在下一交易日盘中按 params 交易；"
+    "{kind:'playbook', playbook_key|template} 读打法账本模板（sizing_pct/stop_loss_pct/take_profit_pct/"
+    "entry_window/exit/trigger…），无法解释的键忽略并告警 playbook.unsupported_template_keys；"
+    "codes 可选扫描池（≤200 只）；signals 最多 200 条；"
+    "config 可选：initial_capital（默认 1000000）、max_book_age_seconds（默认 10，盘口过期不撮）、"
+    "max_quote_age_seconds（默认 60）、decision_lag_seconds（默认 0，决策延后，防未来函数）、"
+    "let_ratio（贴板排队让位比例 0..1）、queue_enabled（默认 true）、max_orders（≤2000）、"
+    "account_rules（默认仅主板+mandate 20%/100%/3%/5 笔；回测非主板需显式 allowed_boards）、"
+    "market_regimes{variant 日期→阶段标签}；snapshot_id 可选，只用于结果溯源回显。"
+    "口径：事件时间=行情 ts，决策只用 ts ≤ 当前时刻的帧；买入默认按最新盘口 ask 侧限价（price_offset_bps "
+    "可调），成交价=五档加权均价并记滑点；涨停/跌停贴板走排队（首次贴板不成交，需封单消耗或让位），"
+    "停牌/无盘口（book.missing）/盘口过期（book.stale）/缺行情（quote.missing）显式记 gap 不当 0；当日买入 T+1 才可卖；日终未成交单作废。"
+    "结果：fact 含 input（source/snapshot_id/data_fingerprint/granularity/sources/区间/股票数）、"
+    "strategy、config、summary（total_return/max_drawdown/win_rate/profit_loss_ratio/expectancy/"
+    "fees_total/slippage_cost/turnover_ratio/avg_exposure/flat_day_ratio/rejections/rejection_counts/"
+    "t1_blocks/missing_data_ratio/warnings[]/conclusion_allowed+conclusion_note）、"
+    "metrics_by{board,session,market_phase}（组内样本<10 标 insufficient_sample）、daily[]、"
+    "closed_trades/fills/orders/rejections 各前 20 条（带 *_total 与 truncated）、"
+    "gaps{counts,events 前 20}、data_quality{with_frames/with_book/missing_* 等}。"
+    "conclusion_allowed=false（合成信号、成交<30 笔、缺失>50%、或只有 1 个交易日）时不得把收益当结论。"
+    "失败：replay.invalid_request（字段/范围/参数越界）、replay.too_large"
+    "（股票数×交易日>200）、replay.timeout（缩短区间/减少股票）、screen.no_candidates（筛选无命中）、"
+    "screen.*（筛选条件本身非法，同 screen_backtest）。"
+)
+async def intraday_replay(
+    start_date: Annotated[str, Field(description="起始交易日 YYYY-MM-DD（含）")],
+    end_date: Annotated[str, Field(description="结束交易日 YYYY-MM-DD（含，跨度 ≤90 自然日）")],
+    strategy: Annotated[
+        dict[str, Any],
+        Field(description="策略定义：{kind: declarative|screen|playbook, params, signals, screen, playbook_key, template}"),
+    ],
+    codes: Annotated[
+        list[str] | None,
+        Field(description="扫描池股票代码（≤200 只）；screen 策略可省略"),
+    ] = None,
+    config: Annotated[
+        dict[str, Any] | None,
+        Field(description="引擎配置：initial_capital/max_book_age_seconds/max_quote_age_seconds/decision_lag_seconds/let_ratio/queue_enabled/max_orders/account_rules/market_regimes"),
+    ] = None,
+    snapshot_id: Annotated[
+        str | None,
+        Field(description="可选数据快照 ID，只用于结果溯源回显"),
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "start_date": start_date,
+        "end_date": end_date,
+        "strategy": strategy,
+    }
+    for key, value in (
+        ("codes", codes),
+        ("config", config),
+        ("snapshot_id", snapshot_id),
+    ):
+        if value is not None:
+            body[key] = value
+    try:
+        return await _request(
+            "POST", "/api/v1/analysis/intraday-replay", json=body
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
 def main(argv: list[str] | None = None) -> None:
     """stdio 启动（本机调试；Claude Code / Codex CLI 用的是远程 HTTP 传输）。
 

@@ -56,7 +56,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: journal_add/journal_list/journal_get/journal_review/journal_stats/playbook_versions：109 → 115。
 #: 2026-12-24 唤醒行情流（item 630）：stream_read（按需只读最近行情流窗口/降采样/raw 短窗）：115 → 116。
 #: 2026-12-25 M3 行情流订阅（item 631）：stream_subscribe/stream_unsubscribe（租约 TTL/配额）：116 → 118。
-EXPECTED_TOOL_COUNT = 118
+#: 2026-12-25 盘中回放（item 636）：intraday_replay（确定性 tick+五档回放 / 同链路撮合 / 日内指标）：118 → 119。
+EXPECTED_TOOL_COUNT = 119
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -144,6 +145,7 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "screen_query": ("POST", "/api/v1/analysis/screen/agent/query"),
     "screen_explain": ("POST", "/api/v1/analysis/screen/agent/explain"),
     "screen_backtest": ("POST", "/api/v1/analysis/screen/backtest"),
+    "intraday_replay": ("POST", "/api/v1/analysis/intraday-replay"),
     # 选股 S4：agent 回传一句话请求的解析结果（只转 agent 侧 REST）
     "screen_result_submit": ("POST", "/api/v1/agent/screen/requests/{request_id}/result"),
     # 执行链 S3：单事务改单 + 批量撤
@@ -229,6 +231,12 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "journal_get": {"journal_id": 1},
     "journal_review": {"journal_id": 1, "verdict": "right"},
     "playbook_versions": {"key": "daban"},
+    "intraday_replay": {
+        "start_date": "2026-11-02",
+        "end_date": "2026-11-03",
+        "strategy": {"kind": "declarative", "params": {"sizing_pct": 10}},
+        "codes": ["600519"],
+    },
 }
 
 
@@ -284,7 +292,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 118
+    assert EXPECTED_TOOL_COUNT == 119
 
 
 async def test_all_new_tools_registered() -> None:
@@ -1032,6 +1040,54 @@ def test_screen_tool_descriptions_are_self_explanatory() -> None:
         "limit_up_seal_60d",
     ):
         assert kernel in backtest_text, f"screen_backtest 描述缺少 {kernel}"
+
+
+async def test_intraday_replay_description_is_self_explanatory() -> None:
+    """盘中回放描述要写清口径、边界、gap 与错误码，agent 不读源码也能判断该不该用。"""
+    assert "intraday_replay" in await _tool_names()
+    tools = {t.name: t for t in mcp_server.server._tool_manager.list_tools()}
+    text = tools["intraday_replay"].description or ""
+    for kernel in (
+        "只读",
+        "replay.invalid_request",
+        "replay.too_large",
+        "replay.timeout",
+        "T+1",
+        "conclusion_allowed",
+        "book.missing",
+        "kline_minute",
+        "screen_backtest",
+    ):
+        assert kernel in text, f"intraday_replay 描述缺少 {kernel}"
+
+
+async def test_intraday_replay_passes_arguments_in_body(calls: _Recorder) -> None:
+    """回放工具：必填 start/end/strategy；可选参数只传非 None。"""
+    strategy = {"kind": "declarative", "params": {"sizing_pct": 10}}
+    await mcp_server.intraday_replay(
+        start_date="2026-11-02", end_date="2026-11-03", strategy=strategy
+    )
+    call = calls.calls[-1]
+    assert call["method"] == "POST"
+    assert call["path"] == "/api/v1/analysis/intraday-replay"
+    assert call["json"] == {
+        "start_date": "2026-11-02",
+        "end_date": "2026-11-03",
+        "strategy": strategy,
+    }
+
+    await mcp_server.intraday_replay(
+        start_date="2026-11-02",
+        end_date="2026-11-03",
+        strategy=strategy,
+        codes=["sh600519"],
+        config={"initial_capital": "200000"},
+        snapshot_id="snap-1",
+    )
+    call = calls.calls[-1]
+    assert call["json"]["codes"] == ["sh600519"]
+    assert call["json"]["config"] == {"initial_capital": "200000"}
+    assert call["json"]["snapshot_id"] == "snap-1"
 
 
 async def test_screen_backtest_passes_arguments_in_body(calls: _Recorder) -> None:

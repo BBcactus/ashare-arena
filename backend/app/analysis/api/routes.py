@@ -29,6 +29,7 @@ from app.analysis.application.pattern_screen import (
     ScreenPatterns,
     ScreenRequest,
 )
+from app.analysis.application.run_intraday_replay import RunIntradayReplay
 from app.analysis.application.run_screen_backtest import RunScreenBacktest
 from app.analysis.application.scoring import (
     GetCandidateDetail,
@@ -36,6 +37,7 @@ from app.analysis.application.scoring import (
 )
 from app.analysis.application.screen_query import fields_catalog
 from app.analysis.domain.patterns import PatternOptions
+from app.analysis.infrastructure.intraday_replay_repository import SqlIntradayReplayMarket
 from app.analysis.infrastructure.live_screen_store import SqlLiveScreenStore
 from app.analysis.infrastructure.pattern_repository import SqlPatternMarket
 from app.analysis.infrastructure.repository import SqlCandidateRepository
@@ -196,6 +198,30 @@ async def screen_backtest(
     涨跌停无法成交按状态计入 `excluded`（不当 0）。口径见 `docs/screen-backtest.md`。
     """
     result = await RunScreenBacktest(SqlScreenBacktestMarket(session)).execute(query)
+    return api_ok(result.to_dict())
+
+
+@router.post("/intraday-replay")
+async def intraday_replay(
+    session: _SessionDep,
+    query: Annotated[
+        dict[str, Any],
+        Body(
+            description=(
+                "盘中回放/日内回测请求：日期区间 + 策略（screen/playbook/declarative）"
+                " + 执行配置，见 docs/intraday-replay-backtest.md"
+            )
+        ),
+    ],
+):
+    """盘中回放/日内回测：按事件时间推进 3 秒 tick+五档，同口径拒单/撮合/费用/账本。
+
+    只读用例：不写表、不下单、不改现有交易规则；缺数据/停牌/无盘口/过期显式 gap。
+    """
+    result = await RunIntradayReplay(
+        SqlIntradayReplayMarket(session),
+        screen_market=SqlScreenBacktestMarket(session),
+    ).execute(query)
     return api_ok(result.to_dict())
 
 

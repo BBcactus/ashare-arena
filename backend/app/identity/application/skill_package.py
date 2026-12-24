@@ -186,8 +186,7 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "行情参数边界",
         (
             "行情参数边界、分页截断、别名与 gap；"
-            "`auction_process_get` 看 09:15–09:25 逐帧虚拟匹配（09:20 前后跳变/撤单），"
-            "`auction_get` 是 09:25 定盘"
+            "`auction_process_get` 看竞价逐帧，`auction_get` 是 09:25 定盘"
         ),
         "`kline_get` `minute_get` `pool_get` `auction_get` `auction_process_get` `news_get` 的参数边界",
     ),
@@ -196,7 +195,7 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "个股详情、板块与排行",
         (
             "看个股详情、板块榜与资金池、排行、指数快照、跌停池、涨停原因；"
-            "指数点位用 index_snapshot_get（000001.SH 是上证，深市同码平安银行走 quote_get）"
+            "指数点位用 index_snapshot_get（个股走 quote_get）"
         ),
         "`stock_get` `sector_board_get` `sector_pool_get` `ranking_get` `index_snapshot_get` `zt_reasons_get`",
     ),
@@ -231,8 +230,7 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "tools-calendar.md",
         "交易日历与龙虎榜画像",
         (
-            "查某天/某段日期开不开市、算下一交易日；看龙虎榜营业部与游资画像、"
-            "挑有龙虎榜数据的历史日期（dragon_tiger_get 的 profiles / dates 两个 view）"
+            "交易日历；龙虎榜营业部/游资画像与历史榜单日"
         ),
         "`calendar_get` `dragon_tiger_get`",
     ),
@@ -256,6 +254,24 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "选股回测与 T+N 前向收益",
         "回测：区间命中、T+N 收益、情绪分层",
         "`screen_backtest`",
+    ),
+    (
+        "tools-intraday-replay.md",
+        "盘中回放",
+        "tick+五档重放、同链路撮合",
+        "`intraday_replay`",
+    ),
+    (
+        "tools-intraday-replay-params.md",
+        "回放参数",
+        "`strategy` 三种写法与 `config` 上限",
+        "`intraday_replay` 参数",
+    ),
+    (
+        "tools-intraday-replay-output.md",
+        "回放输出",
+        "成交/拒单口径与告警字段",
+        "`intraday_replay` 口径",
     ),
     (
         "tools-account-config.md",
@@ -285,8 +301,7 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "tools-outputs.md",
         "agent 产出（日记 / 复盘 / 研究）",
         (
-            "写日记/计划复盘/日复盘/深度研究/笔记、回看自己写过什么、按可见性分享；"
-            "产出要先写 workdir 的 `outputs/<kind>/<date>-<slug>.md` 再上传，可见性 room 只能 owner 设"
+            "写日记/复盘/研究/笔记、回看产出、按可见性分享（先落盘再上传）"
         ),
         "`output_write` `output_list` `output_read`",
     ),
@@ -384,6 +399,29 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
             "支持 87 字段，不支持 `lhb_*`/`sector_*`/`limit_up_seal_60d`/`amp_cap`；不写表不下单。"
         ),
         ("三之九、选股回测（screen backtest）",),
+    ),
+    (
+        "tools-intraday-replay.md",
+        "盘中回放工具（intraday replay）",
+        (
+            "只读确定性盘中回放：按事件时间重放 3 秒 tick+五档（缺 tick 回退 5 分钟线仅作价格、"
+            "无盘口则撮合不了），走与模拟盘同一套撮合/费用/拒单/风控口径；输出收益、回撤、胜率、"
+            "盈亏比、费用滑点、换手、拒绝原因、缺失占比与板块/时段/市场阶段拆分。"
+            "`conclusion_allowed=false` 时不得把结果当结论；不写表不下单。"
+        ),
+        ("三之十、盘中回放与同链路日内回测（intraday replay）",),
+    ),
+    (
+        "tools-intraday-replay-params.md",
+        "盘中回放策略与配置",
+        "`strategy` 三种写法（declarative / screen / playbook）与 `config` 上下限、决策时点。",
+        ("三之十附、盘中回放策略与配置（intraday replay）",),
+    ),
+    (
+        "tools-intraday-replay-output.md",
+        "盘中回放成交口径与输出",
+        "与模拟盘同序的下单闸门/撮合/结算口径、逐日与逐笔字段、指标拆分、样本告警与错误码。",
+        ("三之十附二、盘中回放成交口径与输出（intraday replay）",),
     ),
     (
         "tools-account-config.md", "账户所有者配置工具", "连接账户配置 MCP 时阅读。",
