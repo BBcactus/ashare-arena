@@ -28,6 +28,7 @@ from app.agent.listener import workspace_files
 from app.agent.listener.client import MemoryFileConflict
 from app.agent.listener.memory_files import (
     MEMORY_INDEX_MAX_CHARS,
+    MEMORY_INDEX_MAX_SECTIONS,
     MEMORY_META_FILE,
     build_memory_index,
     load_meta,
@@ -544,6 +545,59 @@ def test_index_resident_body_without_anchors_renders_once(tmp_path: Path) -> Non
     assert "- 普通：内容" in index
 
 
+def test_index_exactly_max_sections_has_no_truncation_notice(tmp_path: Path) -> None:
+    memory = "\n".join(
+        f"## 节{i}\n内容{i}\n" for i in range(MEMORY_INDEX_MAX_SECTIONS)
+    )
+    (tmp_path / "MEMORY.md").write_text(memory, encoding="utf-8")
+    index = build_memory_index(tmp_path)
+    assert f"节{MEMORY_INDEX_MAX_SECTIONS - 1}：内容{MEMORY_INDEX_MAX_SECTIONS - 1}" in index
+    assert "小节太多" not in index
+    assert "索引已截断" not in index
+
+
+def test_index_one_over_max_sections_has_truncation_notice(tmp_path: Path) -> None:
+    memory = "\n".join(
+        f"## 节{i}\n内容{i}\n" for i in range(MEMORY_INDEX_MAX_SECTIONS + 1)
+    )
+    (tmp_path / "MEMORY.md").write_text(memory, encoding="utf-8")
+    index = build_memory_index(tmp_path)
+    assert f"节{MEMORY_INDEX_MAX_SECTIONS - 1}：内容{MEMORY_INDEX_MAX_SECTIONS - 1}" in index
+    assert f"节{MEMORY_INDEX_MAX_SECTIONS}：" not in index
+    assert "小节太多" in index
+
+
+def test_index_exactly_max_resident_anchors_has_no_truncation_notice(
+    tmp_path: Path,
+) -> None:
+    anchors = "\n".join(
+        f"### 锚{i}\n说明{i}\n" for i in range(MEMORY_INDEX_MAX_SECTIONS)
+    )
+    (tmp_path / "MEMORY.md").write_text(
+        f"## 常驻\n\n{anchors}", encoding="utf-8"
+    )
+    index = build_memory_index(tmp_path)
+    assert f"锚{MEMORY_INDEX_MAX_SECTIONS - 1}：说明{MEMORY_INDEX_MAX_SECTIONS - 1}" in index
+    assert "小节太多" not in index
+    assert "索引已截断" not in index
+
+
+def test_index_resident_plus_ordinary_exactly_max_sections_has_no_truncation_notice(
+    tmp_path: Path,
+) -> None:
+    resident = "## 常驻\n\n### 边界\n只做主板。\n\n### 范围\n只做默认账户。\n\n"
+    normal = "\n".join(
+        f"## 主题{i}\n说明{i}\n" for i in range(MEMORY_INDEX_MAX_SECTIONS - 2)
+    )
+    (tmp_path / "MEMORY.md").write_text(resident + normal, encoding="utf-8")
+    index = build_memory_index(tmp_path)
+    assert "边界：只做主板。" in index
+    assert "范围：只做默认账户。" in index
+    assert f"主题{MEMORY_INDEX_MAX_SECTIONS - 3}：说明{MEMORY_INDEX_MAX_SECTIONS - 3}" in index
+    assert "小节太多" not in index
+    assert "索引已截断" not in index
+
+
 def test_index_without_resident_section_is_unchanged(tmp_path: Path) -> None:
     (tmp_path / "MEMORY.md").write_text("# 标题\n首行\n\n## 小节\n正文\n", encoding="utf-8")
     index = build_memory_index(tmp_path)
@@ -687,6 +741,9 @@ def test_agents_template_written_on_first_connect(tmp_path: Path) -> None:
     assert "## 长期记忆" in text and "## 记忆整理" in text
     assert "status: outdated" in text
     assert "由 listener 随版本自动更新" in text
+    # 常驻锚点仍计入 24 节/2048 字符上限，只是排在普通小节前；模板不能写成「少占名额」。
+    assert "仍计入小节/字符上限" in text
+    assert "少占小节名额" not in text
     meta = load_meta(tmp_path)
     assert meta["templates"]["AGENTS.md"]["version"] == AGENTS_TEMPLATE_VERSION
     assert meta["templates"]["AGENTS.md"]["sha256"] == sha256_of(text)

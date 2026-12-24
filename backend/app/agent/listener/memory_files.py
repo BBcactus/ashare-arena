@@ -293,8 +293,8 @@ def _outline(content: str) -> list[str]:
     """标题 + 每节第一行；没有标题的正文给一行摘要，避免整份文件「看不见」。
 
     `MEMORY.md` 里可选的 `## 常驻` 小节先渲染：其下 `###` 锚点（标题 + 首行）排在最前，
-    它们仍计入小节上限；该小节本身与这些锚点不会在普通小节里重复出现。超过小节/字符
-    预算时仍照旧截断并提示用 Read 看全文（这里没有新增配额）。
+    它们仍计入小节上限；该小节本身与这些锚点不会在普通小节里重复出现。只有确实截掉/跳过了
+    小节或字符超预算时才加截断提示（恰好 24 节不提示）；仍照旧用 Read 看全文。
     """
     lines = content.splitlines()
     headings: list[tuple[int, int, str]] = []
@@ -330,15 +330,17 @@ def _outline(content: str) -> list[str]:
                 f"- {anchor_heading}：{first}" if first else f"- {anchor_heading}"
             )
 
+    truncated = len(resident_items) > MEMORY_INDEX_MAX_SECTIONS
     items: list[str] = resident_items[:MEMORY_INDEX_MAX_SECTIONS]
     for index, _level, heading in headings:
         if index in resident_lines:
             continue
         if len(items) >= MEMORY_INDEX_MAX_SECTIONS:
+            truncated = True
             break
         first = _first_body_line(lines[index + 1 :])
         items.append(f"- {heading}：{first}" if first else f"- {heading}")
-    if len(items) >= MEMORY_INDEX_MAX_SECTIONS:
+    if truncated:
         items.append("- …（小节太多，用 Read 看全文）")
     if items:
         return items
