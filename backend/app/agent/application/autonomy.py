@@ -106,6 +106,11 @@ AUDIT_ACTION_CATEGORY: dict[str, str] = {
     "agenda.add": AutonomyCategory.PLAN.value,
     "agenda.done": AutonomyCategory.PLAN.value,
     "agenda.close": AutonomyCategory.PLAN.value,
+    "commitment.create": AutonomyCategory.PLAN.value,
+    "commitment.cancel": AutonomyCategory.PLAN.value,
+    "commitment.reschedule": AutonomyCategory.PLAN.value,
+    "commitment.verify": AutonomyCategory.PLAN.value,
+    "commitment.verbal_unregistered": AutonomyCategory.PLAN.value,
     "watch.add": AutonomyCategory.PLAN.value,
     "watch.remove": AutonomyCategory.PLAN.value,
     "wake.schedule": AutonomyCategory.PLAN.value,
@@ -338,6 +343,19 @@ def summarize_audit(action: str, detail: Mapping[str, Any] | None) -> str:
         return "收尾议程"
     if action == "agenda.close":
         return "关闭议程"
+    if action == "commitment.create":
+        title = _text(data.get("title"), limit=100)
+        return f"排一条承诺：{title}" if title else "排一条承诺"
+    if action == "commitment.cancel":
+        return "取消承诺"
+    if action == "commitment.reschedule":
+        return "改期承诺"
+    if action == "commitment.verify":
+        status = _text(data.get("status"), limit=40)
+        return f"后台核验承诺：{status}" if status else "后台核验承诺"
+    if action == "commitment.verbal_unregistered":
+        sentence = _text(data.get("sentence"), limit=100)
+        return f"口头承诺未登记：{sentence}" if sentence else "口头承诺未登记"
     if action == "watch.add":
         source = _text(data.get("source"), limit=40)
         return f"加入观察池（{source}）" if source else "加入观察池"

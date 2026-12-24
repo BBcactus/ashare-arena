@@ -46,6 +46,7 @@ from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.attachment_cleanup import PurgeOrphanAttachments
 from app.agent.application.attachments import AttachmentStore
 from app.agent.application.chat_queue import recover_chat_queues
+from app.agent.application.commitments import VerifyCommitments
 from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.housekeeping import DispatchMemoryHousekeeping
 from app.agent.application.screen_requests import ExpireScreenRequests
@@ -60,6 +61,9 @@ from app.agent.application.watch_evaluator import EvaluateWatches
 from app.agent.application.watchlist import PurgeExpiredWatches
 from app.agent.infrastructure.attachment_cleanup_repository import (
     SqlAttachmentCleanupRepository,
+)
+from app.agent.infrastructure.commitment_repository import (
+    SqlCommitmentEvidenceRepository,
 )
 from app.agent.infrastructure.context_cleanup_repository import (
     SqlContextCleanupRepository,
@@ -192,6 +196,8 @@ from app.shared.audit.context import (
     reset_client_meta,
     set_client_meta,
 )
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.events.api.admin_events_routes import router as admin_events_router
 from app.shared.events.api.routes import router as events_router
 from app.shared.events.api.subscription_routes import router as subscription_router
@@ -493,6 +499,23 @@ async def lifespan(app: FastAPI):
                 max_reminders=settings.agenda_overdue_max_reminders,
             )
 
+    async def _verify_commitments() -> dict:
+        async with session_scope() as session:
+
+            async def _audit(entry: AuditRecord) -> None:
+                await audit_record(session, entry)
+
+            fact = await VerifyCommitments(
+                SqlAgentRepository(session),
+                SqlCommitmentEvidenceRepository(session),
+                SqlEventStore(session),
+                lookback=timedelta(hours=settings.commitment_verify_lookback_hours),
+                limit=settings.commitment_verify_limit,
+                audit=_audit,
+            ).execute()
+            await session.commit()
+            return fact
+
     async def _reap_wakes() -> int:
         async with session_scope() as session:
             store = SqlEventStore(session)
@@ -586,6 +609,12 @@ async def lifespan(app: FastAPI):
             "agenda-overdue-remind",
             settings.agenda_overdue_scan_interval_seconds,
             _remind_overdue_agenda,
+        )
+    if settings.commitment_verify_enabled:
+        scheduler.add_interval_job(
+            "commitment-verify",
+            settings.commitment_verify_scan_interval_seconds,
+            _verify_commitments,
         )
     scheduler.add_interval_job("wake-reap", 60.0, _reap_wakes)
     # 对话队列兜底推进：入队/唤醒收尾是主触发；服务重启、进程崩溃或唤醒事件丢失时

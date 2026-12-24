@@ -1134,6 +1134,11 @@ def _workspace_section(ctx: WakeContext) -> str:
             ("- 未来某时点要处理的事 → 到时要回答具体问题用 `agenda_add`，只是到点叫醒用 "
             "`wake_schedule`；议程处理完用 `agenda_done`，有结论先 `note_add` 再把 "
             "result_note_id 挂上。"),
+            ("- 对 owner 答应未来的动作（明早 / 收盘后 / 到点帮你做某事）→ 必须当场登记，"
+            "不能只在回复里说：要留可核验执行证据用 `commitment_add` 写清 required_tools / "
+            "required_artifacts（先用 `commitment_tools` 查已授权工具，没有证据要求时只能 "
+            "agenda_done 自述收尾），只是到点叫醒用 `wake_schedule`；没登记就说过的话系统不会"
+            "在到点提醒或核验。"),
             ("- 值得留档的报告、复盘 → 写进 `outputs/` 并用 `output_write` 上传；"
             "回看用 `output_list` / `output_read`。不要用聊天消息代替档案。"),
             "- 不写进记忆：密钥、下单 / 成交流水、会很快过期的盘口数字（平台已有记录，工具能查）。",
@@ -2436,8 +2441,10 @@ def _commitment_task(ctx: WakeContext) -> str:
         )
     else:
         lines.append(
-            "- 这条承诺没有指定工具；按任务本身执行，但要留下本轮可核验的结果，"
-            "不能只用文字宣称完成。"
+            "- 这条承诺没有指定 required_tools / required_artifacts：收尾只能靠自述"
+            "（agenda_done / wake_done），无法证据核验；这个事实会对 owner 可见。"
+            "本轮仍要按任务本身执行并留下可复核的结果，不能只用文字宣称完成；"
+            "以后这类任务请在建承诺时写清 required_tools / required_artifacts。"
         )
     if artifacts:
         lines.append(

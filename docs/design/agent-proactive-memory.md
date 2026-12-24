@@ -192,7 +192,7 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 主动召回（按需取相关片段） | 本片实现 | `domain/session_recall.py`、prompt `recall` 动态段（full 与 resume 两路） |
 | 核心记忆常驻/场景必取 | 已实现（#373 合入 `develop` + 2026-12-24 item 621 补片） | §4；`agent/domain/discipline.py`（`memory/disciplines/*.md` 四类记录 + 版本/撤回/过期/替代）、`/agents/{id}/memory/scene`、`memory_scene` / `discipline_list` / `discipline_propose` 工具、prompt 指针；常驻仍以文件可见、不新增记忆表。补片：`memory_files.py` `_outline` 把 `MEMORY.md` 可选 `## 常驻` 的 `###` 锚点排最前（计入 24 节/2048 字符，不强制 ≤5 条）；`scenes_for_wake` 补 `agent.agenda_due` / `agent.self_trigger`（文本意图）与 `schedule.close→review`；`account_scope._trigger_text` 覆盖 agenda 字段；整理口径写明冷门不归档 |
 | 60 日涨停评估器 + 选股/买入入口 | 已实现（#373 合入 `develop`） | §7；`analysis/domain/limit_up_history.py` + 只读批量端口；选股字段 `limit_up_seal_60d`；交易规则 `require_limit_up_within`（正向必要条件：`days/min_times/account_ids`，只作用显式选择的已绑定账户，只拦 BUY；`hit` 放行、`complete_no_hit` 拒 `not_met`、`unknown` 拒 `unverified`）；账户上下文选股 `/my/agents/{id}/screen/query|explain` 与 `/analysis/screen/account/query|explain` 自动套用；复盘提议→owner 确认→撤销闭环见 `/my/agents/{id}/disciplines` |
-| 承诺执行证据 | **已实现（2026-12-24 复核；无口头承诺自动捕获）** | §6；`agent/application/commitments.py`、`agent/api/commitment_routes.py`、`commitment_add/list/cancel/reply/tools`、`agent.agenda_due` 带 `commitment_id/occurrence_at/required_tools/required_artifacts/data_window`、`RemindOverdueAgenda`（宽限 1800s/间隔 3600s/最多 2 次，只提醒不自动判 missed）、用户/Admin 承诺与逐次证据页；测试 `test_commitment_evidence.py`、`test_commitment_flow_db.py`、`test_commitment_e2e_db.py`、`test_weekly_commitments.py`、`test_commitment_as_of.py`。口头承诺仍需 agent 显式调 `commitment_add`；`missed/failed/unproven` 无独立后台扫描主动通知 owner |
+| 承诺执行证据 | **已实现（2026-12-24 复核；无口头承诺自动捕获）**；item 622 补齐后台核验/通知（详见 §14.1） | §6；`agent/domain/commitment.py`（`evaluate_fulfillment`）、`agent/application/commitments.py`、`agent/api/commitment_routes.py`、`commitment_add/list/cancel/reply/tools`、`agent.agenda_due` 带 `commitment_id/occurrence_at/required_tools/required_artifacts/data_window`；item 622：后台 `VerifyCommitments` 周期扫描 + `agent.commitment_unfulfilled` → 站内信 `commitment` 通知 owner、MCP/REST 可选 `data_window_start/end` 与 `reply_message_id` + `note/verification_note`、`RemindOverdueAgenda` 过 `due_at + execution_window` 停普通提醒并转核验、口头承诺未登记最小审计信号（不拦消息）；用户/Admin 承诺与逐次证据页；测试 `test_commitment_evidence.py`、`test_commitment_flow_db.py`、`test_commitment_e2e_db.py`、`test_weekly_commitments.py`、`test_commitment_as_of.py`、`test_commitment_verify.py`、`test_commitment_verify_db.py`、`test_verbal_commitment.py` |
 
 ### 2.7 静默补看与异构合批（设计契约，交事件分支实现）
 
@@ -939,6 +939,7 @@ core/habit/lesson/constraint/session/archive 分类视图，不按 scene 拆文�
 | `memory_search` 默认排除 `memory/session/`，另加显式的来源/路径过滤 | 摘要可查，但不混入普通主题检索 | 工具描述、`docs/mcp-tools.md` |
 | 新增 `session_search`（只读，按可见范围） | 跨会话双方原话检索 | 工具清单、权限说明、`docs/mcp-tools.md` |
 | `agenda_add` / `wake_schedule` 的承诺字段补“期望产物/工具标识” | 让承诺可核验 | 工具描述、事件 payload、`docs/event-catalog.md` |
+| （2026-12-24 现状）`commitment_add` 已可选 `data_window_start/data_window_end/reply_message_id`；未设 `required_tools/artifacts` 时返回 `note` 明说只能自述收尾，不拒收 | 让承诺可核验且不阻断 | `docs/mcp-tools.md` §五之三、`docs/event-catalog.md` |
 | 新增“近 N 日曾涨停”的选股条件/规则（若采纳） | 候选与买入前共用定义 | `docs/pattern-screening.md`、`docs/trading-rules-reference.md`、`docs/glossary.md` |
 
 **不新增记忆表。** 如果实现时发现必须加表，先回到本文 §13 重新讨论，不要在本设计里默认开表。
@@ -1051,3 +1052,19 @@ core/habit/lesson/constraint/session/archive 分类视图，不按 scene 拆文�
 | 后台无模型时的退化 | 结构摘要（`## 来源` / `## 摘要` / `## 状态`） | 不是"假实现"：有来源、区间、决策/未决事项，能被检索与核对 |
 
 **本片/第二片未做**：模型生成摘要（等 provider 能力）。**2026-12-24 复核已合入 `develop`**：静默补看/合批（#363）、核心记忆常驻（`## 常驻` 锚点排前/场景路径，不强制 ≤5 条、无强制校验）、60 日涨停示例、承诺执行证据（见 §2.6）、跨会话检索轻量中文归一化与原生记忆只读三态探测（#451）；另补连续复用会话中途摘要触发、多 listener/记忆冲突可见性（心跳 `local_state` + `agent.listener_conflict` 节流审计）与本机自建 `tools/` 只读清单上报（2026-12-24 item 621 审计 P2）。
+
+**item 622 补齐承诺核验闭环**：后台周期核验与 owner 站内信通知、MCP/API 可核验参数、逾期/deadline 语义、口头承诺未登记最小兜底，见 §14.1。
+
+### 14.1 承诺核验闭环落地对照（2026-12-24，item 622）
+
+> §2.6 表中「承诺执行证据 | P1，未实现」与 §7.4/§11.5 的「MCP 缺数据窗」描述均按 2026-12-17 口径写就，
+> 截至 2026-12-24 已过期，以本节为准。
+
+| 契约 | 实际落点 | 说明 |
+|---|---|---|
+| 过了执行窗仍未兑现要主动发现，不靠打开页面才计算 | `VerifyCommitments`（`application/commitments.py`）+ `main.py` interval job `commitment-verify`（默认 300s；`commitment_verify_enabled` / `commitment_verify_lookback_hours`=168 / `commitment_verify_limit`=200）扫 `unfulfilled_commitment_agenda`（绑定未取消/未替代承诺、`now >= due_at + execution_window`、状态 pending/due/done） | 复用 `ListCommitments` 同一证据组装与 `evaluate_fulfillment`；attention 状态 `missed/failed/unproven/partial`；不新增列、无迁移 |
+| 通知 owner 且不消耗唤醒预算 / 不递归 / 静默不丢 | 发布 `agent.commitment_unfulfilled`（catalog P1，origin=scheduler，`wake_agents=False`，`dedupe_key=commitment_verify:{commitment_id}:{occurrence_at}:{status}`）→ `PublishEvent` 通知钩子写站内信 `commitment`（`_commitment` 模板） | `dedupe_key` 去重：周期扫描/重启/静默时段均不刷屏也不丢；不改写历史，后续证据补齐按最新状态展示 |
+| 逾期提醒与 deadline 语义 | `RemindOverdueAgenda` 对绑定承诺在 `now > due_at + execution_window` 时置 `done` + `_ensure_next_for`（周期承诺补下一次），不再普通逾期再提醒；普通未绑定议程保持原配置（grace 1800s / interval 3600s / max 2） | 与后台核验共用 attention 状态说明；`RemindOverdueAgenda` 不重复发核验通知 |
+| MCP/API 可核验参数 | REST `CommitmentBody` 与 MCP `commitment_add` 都可选 `data_window_start/data_window_end`（成对）与 `reply_message_id`（`_create` 透传）；创建/列表返回 `note` / `verification_note` | 声明数据窗但无时点工具返回 `data_as_of_missing` / `data_not_in_window`（unproven，不拦截）；无 `required_tools/artifacts` 时 `declared_done` 非 `verified`，返回值明说 |
+| 口头承诺最小兜底 | listener prompt 记忆写入规则 + 承诺任务段明确「答应未来动作必须当场登记，不能只在回复里说」；`append_turn_events` 在保存助手回复后用纯函数 `verbal_commitment_signal` 检承诺式措辞且本轮未调登记工具 → 仅审计 `commitment.verbal_unregistered` + warning，不拦消息、不改结果 | 不做模型抽取/硬拦截；Admin 审计页/自主时间线（PLAN 类）可见 |
+| 前端/Admin 感知 | 用户通知页筛选与标签（`notification-types.ts`）、Admin 通知页（后端标签）、事件页目录（`event-catalog.ts`）、用户承诺卡与 Admin 承诺 tab 展示 `verification_note` | 与后端 `NOTIFICATION_KIND_LABELS` / `EVENT_LABELS` 逐条对齐（`test_labels_inventory`） |

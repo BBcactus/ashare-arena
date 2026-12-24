@@ -729,6 +729,45 @@ class SqlAgentRepository:
         rows = (await self.session.execute(stmt)).scalars()
         return [_agenda(r) for r in rows]
 
+    async def unfulfilled_commitment_agenda(
+        self,
+        *,
+        now: datetime,
+        lookback_start: datetime,
+        limit: int = 200,
+    ) -> list[AgendaItem]:
+        """绑定承诺且已过执行窗（due_at + execution_window_seconds）的议程行。
+
+        新截止的排前面：回看窗里已经通知过的旧行（事件去重后不重复发）不会把
+        刚超窗的新行挤到 limit 之外。通知去重键含 occurrence + 状态，见
+        `VerifyCommitments`。
+        """
+        deadline = AgendaRow.due_at + func.make_interval(
+            0, 0, 0, 0, 0, 0, CommitmentRow.execution_window_seconds
+        )
+        stmt = (
+            select(AgendaRow)
+            .join(CommitmentRow, CommitmentRow.id == AgendaRow.commitment_id)
+            .where(
+                AgendaRow.commitment_id.is_not(None),
+                AgendaRow.status.in_(
+                    (
+                        AgendaStatus.PENDING.value,
+                        AgendaStatus.DUE.value,
+                        AgendaStatus.DONE.value,
+                    )
+                ),
+                CommitmentRow.canceled_at.is_(None),
+                CommitmentRow.superseded_by.is_(None),
+                deadline <= now,
+                deadline >= lookback_start,
+            )
+            .order_by(deadline.desc(), AgendaRow.id.desc())
+            .limit(limit)
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_agenda(r) for r in rows]
+
     async def record_overdue_reminder(
         self,
         agenda_id: int,

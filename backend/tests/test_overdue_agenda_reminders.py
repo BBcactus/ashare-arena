@@ -362,3 +362,80 @@ async def test_revoked_tools_close_overdue_and_schedule_next_weekly_occurrence()
     repo.authorized_tools = ["market_sentiment"]
     assert await _remind(repo, store, now=DUE + timedelta(days=1)) == 0
     assert store.events == []
+
+
+async def test_bound_commitment_reminds_within_window_then_stops_at_deadline() -> None:
+    """绑定承诺在 due_at + execution_window 内照旧逾期提醒，过截止后停止普通提醒。"""
+    repo, store = OverdueAgentRepo(), _store()
+    commitment = Commitment(
+        commitment_id="cmt-window",
+        scope=CommitmentScope(owner_user_id=None, agent_id=AGENT, room_id=None),
+        due_at=DUE,
+        execution_window=timedelta(hours=2),
+        cadence=Cadence.ONCE,
+        required_tools=("market_sentiment",),
+        title="收盘后复盘一次",
+    )
+    repo.commitments[commitment.commitment_id] = commitment
+    repo.authorized_tools = ["market_sentiment"]
+    item = _add_due(repo, commitment_id=commitment.commitment_id)
+
+    # 宽限期到、仍在执行窗内：正常提醒一次
+    first_at = DUE + timedelta(seconds=1800)
+    assert await _remind(repo, store, now=first_at) == 1
+    assert len(store.events) == 1
+
+    # 过了 deadline（due_at + 2h）：不再发普通逾期提醒，议程收尾；后续交给后台核验
+    after_deadline = DUE + timedelta(hours=2, seconds=1)
+    assert await _remind(repo, store, now=after_deadline) == 0
+    assert repo.agenda[item.id].status is AgendaStatus.DONE
+    assert len(store.events) == 1
+    assert repo.ensured == []  # once 不补下一次
+
+    # 之后继续逾期/再扫也不重发
+    assert await _remind(repo, store, now=after_deadline + timedelta(hours=3)) == 0
+    assert len(store.events) == 1
+
+
+async def test_bound_commitment_past_deadline_closes_without_reminder_and_schedules_next() -> None:
+    """执行窗短于宽限期时：到截止仍失败/未收尾，不补普通逾期提醒，周期承诺补下一次。"""
+    repo, store = OverdueAgentRepo(), _store()
+    commitment = Commitment(
+        commitment_id="cmt-daily",
+        scope=CommitmentScope(owner_user_id=None, agent_id=AGENT, room_id=None),
+        due_at=DUE,
+        execution_window=timedelta(minutes=10),
+        cadence=Cadence.EVERY_TRADING_DAY,
+        required_tools=("market_sentiment",),
+        title="每日盘后复盘",
+    )
+    repo.commitments[commitment.commitment_id] = commitment
+    repo.authorized_tools = ["market_sentiment"]
+    item = _add_due(repo, commitment_id=commitment.commitment_id)
+
+    # grace 30min > window 10min：第一次被逾期扫描命中时（DUE+31min）已过 deadline，
+    # 不应再发普通逾期提醒
+    after_deadline = DUE + timedelta(minutes=31)
+    assert await _remind(repo, store, now=after_deadline) == 0
+    assert repo.agenda[item.id].status is AgendaStatus.DONE
+    assert store.events == []
+    assert len(repo.ensured) == 1
+    assert repo.ensured[0]["commitment_id"] == "cmt-daily"
+    assert repo.ensured[0]["due_at"] == DUE + timedelta(days=1)
+    assert repo.agenda[item.id].overdue_reminder_count == 0
+
+
+async def test_ordinary_overdue_agenda_without_commitment_keeps_compat_reminders() -> None:
+    """普通未绑定承诺的议程保持原逾期提醒语义（不因 deadline 改动被截断）。"""
+    repo, store = OverdueAgentRepo(), _store()
+    item = _add_due(repo)
+    first_at = DUE + timedelta(seconds=1800)
+    assert await _remind(repo, store, now=first_at) == 1
+    second_at = first_at + timedelta(seconds=3600)
+    assert await _remind(repo, store, now=second_at) == 1
+    assert repo.agenda[item.id].status is AgendaStatus.DUE
+    assert [e.dedupe_key for e in store.events] == [
+        f"agenda_due:{item.id}:overdue:1",
+        f"agenda_due:{item.id}:overdue:2",
+    ]
+

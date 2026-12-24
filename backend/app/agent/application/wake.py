@@ -383,7 +383,10 @@ class RemindOverdueAgenda:
     - 两次提醒至少间隔 `interval_seconds`，最多提醒 `max_reminders` 次；
     - 每次提醒用独立 `dedupe_key`（`agenda_due:{id}:overdue:{seq}`），事件中枢幂等；
     - 复用 `agent.agenda_due` 事件与现有订阅 / 唤醒预算 / 静默策略，不新造旁路；
-    - 关闭 (`agenda_done` / 取消 / 撤权) 后不再提醒；撤权收尾仍按承诺节律补下一次。
+    - 关闭 (`agenda_done` / 取消 / 撤权) 后不再提醒；撤权收尾仍按承诺节律补下一次；
+    - 绑定承诺过了执行窗（`due_at + execution_window`）即停普通提醒：该次判 missed/
+      failed/unproven 由后台核验作业通知 owner（item 622），周期承诺照常补下一次。
+    - 普通未绑定承诺的议程保持兼容（只受 grace/interval/max_reminders 约束）。
     """
 
     agents: AgentRepositoryPort
@@ -442,6 +445,17 @@ class RemindOverdueAgenda:
                     changed += 1
                     continue
                 if await _tools_revoked_for(self.agents, commitment):
+                    await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                    await _ensure_next_for(
+                        self.agents, commitment, item.due_at, now
+                    )
+                    changed += 1
+                    continue
+                if to_cn(now) > to_cn(item.due_at) + commitment.execution_window:
+                    # 绑定承诺已过执行窗（due_at + execution_window）：普通「逾期再提醒」
+                    # 到此为止，不再无限/反复叫醒；未兑现的事实由后台核验作业
+                    # （VerifyCommitments）判 missed/failed/unproven 并通知 owner。
+                    # 周期承诺照常补下一次（_ensure_next_for 只对周度/每日生效）。
                     await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
                     await _ensure_next_for(
                         self.agents, commitment, item.due_at, now
