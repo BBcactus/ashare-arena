@@ -1181,10 +1181,16 @@ async def lifespan(app: FastAPI):
     # 总闸开但行情流未开时 job 仍在但每拍只返回 quote_stream_disabled（门槛接口照常可用）。
     app.state.strategy_rule_runner = None
     if settings.strategy_rules_enabled:
+        temperature_provider = (
+            marketdata.strategy_temperature_provider.snapshot
+            if marketdata.strategy_temperature_provider is not None
+            else None
+        )
         rule_runner = StrategyRuleRunner(
             session_scope,
             ring_provider=lambda: getattr(app.state, "quote_stream_ring", None),
             settings=settings,
+            temperature_provider=temperature_provider,
         )
         app.state.strategy_rule_runner = rule_runner
         scheduler.add_interval_job(

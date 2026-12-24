@@ -32,6 +32,7 @@ from app.strategy.domain.rule_features import (
     FEATURE_CATALOG_VERSION,
     compute_features,
     feature_frame_from_replay_frame,
+    feature_frame_from_ring_entry,
 )
 from app.strategy.domain.rule_gate import StrategySignal, build_shadow_snapshot
 from app.strategy.domain.rule_intent import (
@@ -63,6 +64,7 @@ def _frame(
     volume: int | None = None,
     bid: str = "9.99",
     ask: str = "10.00",
+    change_pct: str | None = None,
 ) -> ReplayFrame:
     ts = _at(d, hms)
     book = BookView(
@@ -79,6 +81,7 @@ def _frame(
         ts=ts,
         price=Decimal(price) if price is not None else None,
         volume=volume,
+        change_pct=Decimal(change_pct) if change_pct is not None else None,
         book=book,
         source="quote_tick+quote_book",
         ingested_at=ts,
@@ -636,3 +639,215 @@ def test_build_shadow_snapshot_truncates_oversized_features():
     assert snapshot["snapshot_truncated"] is True
     assert snapshot["features"] == {}
     assert snapshot["quote"]["price"] == "10.00"
+
+
+# ---------------------------------------------------------------------------
+# 审查修复回归（#2 特征目录/实时回放一致性、#17 spec_hash 回算校验）
+# ---------------------------------------------------------------------------
+
+
+def test_rule_replay_rejects_mismatched_spec_hash():
+    normalized = _normalized(_spec())
+    with pytest.raises(InvalidArgument) as excinfo:
+        RuleReplayStrategy(normalized, "0" * 64)
+    assert excinfo.value.code == "strategy.gate.spec_hash_mismatch"
+    # 传入版本 spec 算出的 canonical hash 才放行
+    strategy = RuleReplayStrategy(normalized, spec_hash(normalized))
+    assert strategy.spec_hash == spec_hash(normalized)
+
+
+def _feature_frames_replay(now_hms: str = "09:33:00") -> tuple[list[ReplayFrame], Any]:
+    """7 帧覆盖 180s：价格 10.00→10.20，量能递增，盘口 9.99/10.00 恒定。"""
+    times = ["09:30:00", "09:30:30", "09:31:00", "09:31:30", "09:32:00", "09:32:30", "09:33:00"]
+    prices = ["10.00", "10.02", "10.05", "10.08", "10.12", "10.16", "10.20"]
+    volumes = [10000, 10200, 10500, 10800, 11500, 12100, 13000]
+    frames = [
+        _frame(MAIN, D1, hms, price, volume=volume, change_pct="2.0")
+        for hms, price, volume in zip(times, prices, volumes, strict=True)
+    ]
+    return frames, _at(D1, now_hms)
+
+
+def _replay_context(now: Any, frames: list[ReplayFrame]) -> DecisionContext:
+    from app.trading.domain.models import QuoteView
+
+    quote = QuoteView(
+        code=MAIN,
+        name="浦发银行",
+        price=frames[-1].price or Decimal("10.00"),
+        prev_close=Decimal("10.00"),
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+        as_of=now,
+        ingested_at=now,
+        trade_date=D1,
+    )
+    return DecisionContext(
+        now=now,
+        trade_date=D1,
+        day_index=0,
+        day_regime=None,
+        latest={},
+        quotes={MAIN: quote},
+        positions={},
+        open_buy_codes=frozenset(),
+        open_sell_codes=frozenset(),
+        cash=Decimal(100000),
+        available_cash=Decimal(100000),
+        equity=Decimal(100000),
+        orders_today=0,
+        first_prices={},
+        recent={MAIN: tuple(frames)},
+    )
+
+
+def _realtime_feature_frames(frames: list[ReplayFrame]) -> list[Any]:
+    """把等价回放帧转成实时 ring 帧（同价同量同盘口；tick.high/low 用日内累计口径）。"""
+    from app.marketdata.domain.models import DepthLevel
+    from app.marketdata.domain.quote_stream import RingEntry, StreamBook, StreamTick
+
+    entries = []
+    for seq, frame in enumerate(frames, start=1):
+        assert frame.book is not None
+        tick = StreamTick(
+            code=MAIN,
+            price=frame.price or Decimal(0),
+            change_pct=Decimal("2.0"),
+            volume=frame.volume or 0,
+            amount=Decimal(0),
+            open=Decimal("10.00"),
+            high=Decimal("10.50"),
+            low=Decimal("9.95"),
+            prev_close=Decimal("10.00"),
+            limit_up=Decimal("11.00"),
+            limit_down=Decimal("9.00"),
+            as_of=frame.ts,
+        )
+        book = StreamBook(
+            code=MAIN,
+            bids=tuple(DepthLevel(price=level.price, qty=level.qty) for level in frame.book.bids),
+            asks=tuple(DepthLevel(price=level.price, qty=level.qty) for level in frame.book.asks),
+            as_of=frame.ts,
+        )
+        entries.append(
+            RingEntry(
+                seq=seq,
+                trade_date=D1,
+                ts=frame.ts,
+                as_of=frame.ts,
+                tick=tick,
+                book=book,
+            )
+        )
+    return [feature_frame_from_ring_entry(entry) for entry in entries]
+
+
+def test_rule_replay_features_match_catalog_and_realtime_formula():
+    from app.strategy.domain.rule_features import (
+        FEATURE_CATALOG,
+        REPLAY_UNAVAILABLE_FEATURES,
+    )
+
+    frames, now = _feature_frames_replay()
+    strategy = _rule_strategy(_spec())
+    replay_features = strategy._features(_replay_context(now, frames), MAIN)
+
+    # 目录里回放可用的特征必须都有值（不得静默 Unknown）；回放不可用的恒 None
+    for name, spec_item in FEATURE_CATALOG.items():
+        if spec_item.replay:
+            assert replay_features[name] is not None, f"{name} 回放可用但为 None"
+        else:
+            assert replay_features[name] is None, f"{name} 回放不可用却算出了值"
+    assert REPLAY_UNAVAILABLE_FEATURES == {
+        "market_temperature_score",
+        "sector_temperature_score",
+    }
+
+    # 实时路径：同一组帧经 ring 转换 + 633 温度快照，全部 18 项有值
+    re_entries = _realtime_feature_frames(frames)
+    assert isinstance(re_entries[0], object)
+    realtime_features = compute_features(
+        MAIN,
+        now,
+        re_entries,
+        {
+            "market_temperature_score": "60",
+            "sector_temperature_score": "55",
+            "stock_microstructure_score": "70",
+        },
+    )
+    for name in FEATURE_CATALOG:
+        assert realtime_features[name] is not None, f"{name} 实时可用但为 None"
+
+    # 同公式：回放与实时共用 compute_features；high_day/low_day 口径不同
+    # （实时取上游 tick 日内高/低 10.50/9.95；回放取可见帧累计高/低 10.20/10.00）
+    for name in FEATURE_CATALOG:
+        if name in {
+            "high_day",
+            "low_day",
+            "market_temperature_score",
+            "sector_temperature_score",
+            "stock_microstructure_score",
+        }:
+            continue
+        assert replay_features[name] == realtime_features[name], name
+    assert replay_features["high_day"] == Decimal("10.20")
+    assert replay_features["low_day"] == Decimal("10.00")
+    # 回放 stock_microstructure_score 由可见帧走 633 纯领域函数现算（与实时同函数）
+    from app.marketdata.domain.market_temperature import (
+        TempBook,
+        TempTick,
+        stock_microstructure_score_from_micro,
+    )
+    from app.marketdata.domain.models import DepthLevel
+
+    ticks = [
+        TempTick(
+            ts=frame.ts,
+            price=frame.price or Decimal(0),
+            change_pct=Decimal("2.0"),
+            volume=frame.volume or 0,
+            amount=Decimal(0),
+            limit_up=Decimal("11.00"),
+        )
+        for frame in frames
+    ]
+    books = [
+        TempBook(
+            ts=frame.ts,
+            bids=tuple(DepthLevel(price=level.price, qty=level.qty) for level in frame.book.bids),
+            asks=tuple(DepthLevel(price=level.price, qty=level.qty) for level in frame.book.asks),
+        )
+        for frame in frames
+        if frame.book is not None
+    ]
+    expected_stock = stock_microstructure_score_from_micro(
+        __import__(
+            "app.marketdata.domain.market_temperature", fromlist=["compute_microstructure"]
+        ).compute_microstructure(ticks=ticks, books=books, window_seconds=180, now=now)
+    )
+    assert expected_stock is not None
+    assert replay_features["stock_microstructure_score"] == expected_stock
+    # 实时传了 633 温度快照时以快照为准
+    assert realtime_features["market_temperature_score"] == Decimal(60)
+    assert realtime_features["sector_temperature_score"] == Decimal(55)
+    assert realtime_features["stock_microstructure_score"] == Decimal(70)
+
+
+def test_rule_replay_high_low_only_uses_visible_frames():
+    frames, now = _feature_frames_replay()
+    future = _frame(MAIN, D1, "09:34:00", "11.11", volume=99999, change_pct="11.1")
+    strategy = _rule_strategy(_spec())
+    # recent 里混入未来帧（09:34 > now 09:33）：不得进入特征或运行高低
+    ctx = _replay_context(now, [*frames, future])
+    features = strategy._features(ctx, MAIN)
+    assert features["price"] == Decimal("10.20")
+    assert features["high_day"] == Decimal("10.20")
+    assert features["low_day"] == Decimal("10.00")
+    assert strategy._day_high[MAIN] == Decimal("10.20")
+    assert strategy._day_low[MAIN] == Decimal("10.00")
+    # 下一决策时点（09:34）才看到新帧
+    later = _replay_context(_at(D1, "09:34:00"), [*frames, future])
+    features_later = strategy._features(later, MAIN)
+    assert features_later["high_day"] == Decimal("11.11")
+    assert features_later["price"] == Decimal("11.11")

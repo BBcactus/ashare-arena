@@ -12,8 +12,10 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, NamedTuple
@@ -226,6 +228,18 @@ async def _set_agent_autoexec(agent_id: uuid.UUID, enabled: bool) -> None:
         )
 
 
+async def _enable_agent(agent_id: uuid.UUID) -> None:
+    """激活前置：agent 未删除 + status=active + autoexec_enabled=true。"""
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "UPDATE agent SET status = 'active', autoexec_enabled = true, deleted_at = NULL "
+                "WHERE id = :aid"
+            ),
+            {"aid": agent_id},
+        )
+
+
 async def _force_qualified_observation(version_id: int) -> None:
     async with session_scope() as session:
         await session.execute(
@@ -351,14 +365,15 @@ async def test_gate_pass_shadow_activate_full_flow(
     # 影子达标但总闸（autoexec）未开 → 409 strategy.switch_blocked
     vid = await _version_id(rule_id, version)
     await _force_qualified_observation(vid)
+    await _enable_agent(tenant.agent_id)
     await _set_agent_autoexec(tenant.agent_id, False)
     switch_blocked = await api_client.post(f"{base}/activate", headers=headers)
     assert switch_blocked.status_code == 409
     assert switch_blocked.json()["data"]["code"] == "strategy.switch_blocked"
     assert "autoexec_disabled" in switch_blocked.json()["data"]["detail"]["blocked"]
 
-    # 全绿 → active
-    await _set_agent_autoexec(tenant.agent_id, True)
+    # 全绿 → active（agent 需 active + autoexec_enabled；种子租户默认停用）
+    await _enable_agent(tenant.agent_id)
     activated = await api_client.post(f"{base}/activate", headers=headers)
     assert activated.status_code == 200, activated.text
     afact = activated.json()["data"]["fact"]
@@ -369,6 +384,26 @@ async def test_gate_pass_shadow_activate_full_flow(
     assert "strategy.rule.gate_recorded" in actions
     assert "strategy.rule.shadow_entered" in actions
     assert "strategy.rule.activated" in actions
+    # 审计 detail 必须带 rule_key（POST replay-gate 曾从 gate_payload 里读到 None）
+    async with session_scope() as session:
+        keyed = (
+            await session.execute(
+                text(
+                    "SELECT action, detail->>'rule_key' FROM audit_log "
+                    "WHERE detail->>'rule_id' = :rid AND action IN "
+                    "('strategy.rule.gate_recorded','strategy.rule.shadow_entered',"
+                    "'strategy.rule.activated')"
+                ),
+                {"rid": str(rule_id)},
+            )
+        ).all()
+    expected_key = f"rule_{tenant.tag.replace('-', '_')}"
+    assert {action for action, _k in keyed} >= {
+        "strategy.rule.gate_recorded",
+        "strategy.rule.shadow_entered",
+        "strategy.rule.activated",
+    }
+    assert all(k == expected_key for _a, k in keyed)
 
     # #18 信号列表（空）
     signals = await api_client.get(f"{base}/signals", headers=headers)
@@ -394,6 +429,7 @@ async def test_gate_failure_keeps_validated_and_exposes_summary(
     assert fact["status"] == "validated"  # 失败不转状态
     assert fact["summary"]["closed_trades"] == 0
     assert fact["summary"]["warnings"] == ["样本不足"]
+    assert fact["replay_gate"]["gate_valid"] is False
 
     # GET 仍能取到失败摘要与 gap
     got = await api_client.get(f"{base}/replay-gate", headers=headers)
@@ -610,12 +646,17 @@ async def test_validation_errors_422_and_signals_filters(
     assert rev.status_code == 422
     assert rev.json()["data"]["code"] == "strategy.gate.invalid_range"
 
-    # 未知 config 键 / 试图覆盖 account_rules → 422
-    for cfg in ({"unknown_key": 1}, {"account_rules": {"allowed_boards": ["main"]}}):
+    # 未知 config 键 / 试图覆盖服务端冻结字段（account_rules/let_ratio/limits…）→ 422
+    for cfg in (
+        {"unknown_key": 1},
+        {"account_rules": {"allowed_boards": ["main"]}},
+        {"let_ratio": 0.5},
+        {"limits": {"max_orders": 5}},
+    ):
         bad_cfg = await api_client.post(
             f"{base}/replay-gate", headers=headers, json={"config": cfg}
         )
-        assert bad_cfg.status_code == 422
+        assert bad_cfg.status_code == 422, cfg
         assert bad_cfg.json()["data"]["code"] == "strategy.gate.invalid_config"
 
     # 跑通门槛进影子后写入两条影子信号，验证 #18 过滤/分页
@@ -697,6 +738,7 @@ async def test_validation_errors_422_and_signals_filters(
         f"{base}/signals", headers=headers, params={"trade_date": "2026/11/20"}
     )
     assert bad_day.status_code == 422
+    assert bad_day.json()["data"]["code"] == "strategy.signal.invalid_filter"
     bad_limit = await api_client.get(
         f"{base}/signals", headers=headers, params={"limit": 0}
     )
@@ -718,3 +760,346 @@ async def test_password_constant_still_expected() -> None:
     # 复用 S1 helper 的登录口令（防止 helper 签名漂移）
     assert PASSWORD
     assert Decimal("10.20") > 0
+
+
+# ---------------------------------------------------------------------------
+# 审查修复回归（#1 门槛重跑、#4 四来源启用、#18 绑定一致性、#5 错误码）
+# ---------------------------------------------------------------------------
+
+
+async def _set_version_status(version_id: int, status: str) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE strategy_rule_version SET status = :s WHERE id = :vid"),
+            {"s": status, "vid": version_id},
+        )
+
+
+async def _version_status(version_id: int) -> str:
+    async with session_scope() as session:
+        return str(
+            (
+                await session.execute(
+                    text("SELECT status FROM strategy_rule_version WHERE id = :vid"),
+                    {"vid": version_id},
+                )
+            ).scalar_one()
+        )
+
+
+async def _age_gates(version_id: int, days: int = 31) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "UPDATE strategy_replay_gate SET created_at = now() - make_interval(days => :d) "
+                "WHERE version_id = :v"
+            ),
+            {"d": days, "v": version_id},
+        )
+
+
+@asynccontextmanager
+async def _kill_switch(enabled: bool) -> AsyncIterator[None]:
+    async with session_scope() as session:
+        previous = (
+            await session.execute(
+                text(
+                    "SELECT value::text FROM config "
+                    "WHERE key = 'risk.kill_switch' AND scope = 'global'"
+                )
+            )
+        ).scalar_one_or_none()
+        await session.execute(
+            text(
+                "INSERT INTO config (key, scope, value) VALUES ('risk.kill_switch', 'global', "
+                "CAST(:v AS jsonb)) ON CONFLICT (key, scope) DO UPDATE SET value = EXCLUDED.value"
+            ),
+            {"v": json.dumps({"enabled": enabled})},
+        )
+    try:
+        yield
+    finally:
+        async with session_scope() as session:
+            if previous is None:
+                await session.execute(
+                    text(
+                        "DELETE FROM config "
+                        "WHERE key = 'risk.kill_switch' AND scope = 'global'"
+                    )
+                )
+            else:
+                await session.execute(
+                    text(
+                        "UPDATE config SET value = CAST(:v AS jsonb) "
+                        "WHERE key = 'risk.kill_switch' AND scope = 'global'"
+                    ),
+                    {"v": previous},
+                )
+
+
+async def test_replay_gate_rerun_from_replay_checked_shadow_and_paused(
+    env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant = env.o
+    headers = env.o_user_headers
+    _set_replay(monkeypatch, "pass")
+    await _enable_agent(tenant.agent_id)
+    rule_id, version = await _create_validated_rule(api_client, headers, tenant)
+    base = f"/api/v1/strategy/rules/{rule_id}/versions/{version}"
+    vid = await _version_id(rule_id, version)
+
+    first = await api_client.post(f"{base}/replay-gate", headers=headers, json={})
+    assert first.status_code == 200, first.text
+    first_gate_id = first.json()["data"]["fact"]["replay_gate"]["id"]
+    assert first.json()["data"]["fact"]["status"] == "replay_checked"
+
+    # 过期后 replay_checked 重跑：允许 → 200，状态保持 replay_checked，latest gate 更新
+    await _age_gates(vid)
+    expired = await api_client.get(f"{base}/replay-gate", headers=headers)
+    assert expired.json()["data"]["fact"]["gate_valid"] is False
+    rerun = await api_client.post(f"{base}/replay-gate", headers=headers, json={})
+    assert rerun.status_code == 200, rerun.text
+    rfact = rerun.json()["data"]["fact"]
+    assert rfact["status"] == "replay_checked"
+    assert rfact["replay_gate"]["id"] != first_gate_id
+    assert rfact["replay_gate"]["gate_valid"] is True
+    assert await _version_status(vid) == "replay_checked"
+    got = await api_client.get(f"{base}/replay-gate", headers=headers)
+    assert got.json()["data"]["fact"]["replay_gate"]["id"] == rfact["replay_gate"]["id"]
+    assert got.json()["data"]["fact"]["gate_valid"] is True
+
+    # 进影子 → 过期 → activate 被 gate_expired 拦 → shadow 状态下重跑门槛：
+    # 状态保持 shadow（不被误改回 replay_checked），最新 gate 生效可启用
+    assert (await api_client.post(f"{base}/shadow", headers=headers)).status_code == 200
+    await _age_gates(vid)
+    blocked = await api_client.post(f"{base}/activate", headers=headers)
+    assert blocked.status_code == 409
+    assert blocked.json()["data"]["code"] == "strategy.gate_expired"
+    rerun2 = await api_client.post(f"{base}/replay-gate", headers=headers, json={})
+    assert rerun2.status_code == 200, rerun2.text
+    assert rerun2.json()["data"]["fact"]["status"] == "shadow"
+    assert await _version_status(vid) == "shadow"
+    shadow = await api_client.get(f"{base}/shadow", headers=headers)
+    assert shadow.json()["data"]["fact"]["gate_valid"] is True
+    await _force_qualified_observation(vid)
+    activated = await api_client.post(f"{base}/activate", headers=headers)
+    assert activated.status_code == 200, activated.text
+    assert activated.json()["data"]["fact"]["status"] == "active"
+
+    # paused / auto_stopped 也可重跑门槛（保持原状态）
+    for status in ("paused", "auto_stopped"):
+        await _set_version_status(vid, status)
+        await _age_gates(vid)
+        resp = await api_client.post(f"{base}/replay-gate", headers=headers, json={})
+        assert resp.status_code == 200, f"{status}: {resp.text}"
+        assert resp.json()["data"]["fact"]["status"] == status
+        assert await _version_status(vid) == status
+
+
+async def test_replay_gate_rejects_draft_active_retired(
+    env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant = env.o
+    headers = env.o_user_headers
+    _set_replay(monkeypatch, "pass")
+    rule_id, version = await _create_validated_rule(api_client, headers, tenant)
+    base = f"/api/v1/strategy/rules/{rule_id}/versions/{version}"
+    vid = await _version_id(rule_id, version)
+
+    for status in ("draft", "retired", "active"):
+        await _set_version_status(vid, status)
+        resp = await api_client.post(f"{base}/replay-gate", headers=headers, json={})
+        assert resp.status_code == 409, f"{status}: {resp.text}"
+        assert resp.json()["data"]["code"] == "state.invalid_transition"
+        assert await _version_status(vid) == status
+
+
+async def test_activate_from_standby_paused_auto_stopped_demotes_other_active(
+    env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant = env.o
+    headers = env.o_user_headers
+    _set_replay(monkeypatch, "pass")
+    await _enable_agent(tenant.agent_id)
+    rule_id, v1 = await _create_validated_rule(api_client, headers, tenant)
+    b1 = f"/api/v1/strategy/rules/{rule_id}/versions/{v1}"
+    assert (await api_client.post(f"{b1}/replay-gate", headers=headers, json={})).status_code == 200
+    assert (await api_client.post(f"{b1}/shadow", headers=headers)).status_code == 200
+    v1_id = await _version_id(rule_id, v1)
+    await _force_qualified_observation(v1_id)
+    assert (await api_client.post(f"{b1}/activate", headers=headers)).status_code == 200
+    assert await _version_status(v1_id) == "active"
+
+    # v2：copy → validate → 门槛通过
+    created = await api_client.post(
+        f"/api/v1/strategy/rules/{rule_id}/versions",
+        headers=headers,
+        json={"copy_from_version": v1},
+    )
+    assert created.status_code == 200, created.text
+    v2 = created.json()["data"]["fact"]["version"]["version"]
+    assert v2 == v1 + 1
+    b2 = f"/api/v1/strategy/rules/{rule_id}/versions/{v2}"
+    assert (await api_client.post(f"{b2}/validate", headers=headers)).status_code == 200
+    assert (await api_client.post(f"{b2}/replay-gate", headers=headers, json={})).status_code == 200
+    v2_id = await _version_id(rule_id, v2)
+
+    # 三来源均不要求影子资格（无 observation 也能启用）；激活时把同规则旧 active 降为 standby
+    for source in ("standby", "paused", "auto_stopped"):
+        await _set_version_status(v2_id, source)
+        await _set_version_status(v1_id, "active")
+        resp = await api_client.post(f"{b2}/activate", headers=headers)
+        assert resp.status_code == 200, f"{source}: {resp.text}"
+        assert resp.json()["data"]["fact"]["status"] == "active"
+        assert await _version_status(v2_id) == "active"
+        assert await _version_status(v1_id) == "standby"  # 旧 active 降级
+    detail = await api_client.get(f"/api/v1/strategy/rules/{rule_id}", headers=headers)
+    dfact = detail.json()["data"]["fact"]
+    assert dfact["rule"]["current_version"] == v2
+    assert dfact["version"]["status"] == "active"
+
+
+async def test_activate_failure_reasons_budget_agent_kill_switch_and_max_active(
+    env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant = env.o
+    headers = env.o_user_headers
+    _set_replay(monkeypatch, "pass")
+    await _enable_agent(tenant.agent_id)
+    rule_id, version = await _create_validated_rule(api_client, headers, tenant)
+    base = f"/api/v1/strategy/rules/{rule_id}/versions/{version}"
+    vid = await _version_id(rule_id, version)
+    assert (await api_client.post(f"{base}/replay-gate", headers=headers, json={})).status_code == 200
+
+    async def _activate_from_paused() -> Any:
+        await _set_version_status(vid, "paused")
+        return await api_client.post(f"{base}/activate", headers=headers)
+
+    # 预算状态非 active → state_conflict budget.inactive
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE trial_budget SET status = 'paused' WHERE id = :bid"),
+            {"bid": tenant.budget_id},
+        )
+    try:
+        resp = await _activate_from_paused()
+        assert resp.status_code == 409
+        assert resp.json()["data"]["code"] == "strategy.state_conflict"
+        assert "budget.inactive" in resp.json()["data"]["detail"]["unmet"]
+    finally:
+        async with session_scope() as session:
+            await session.execute(
+                text("UPDATE trial_budget SET status = 'active' WHERE id = :bid"),
+                {"bid": tenant.budget_id},
+            )
+
+    # 预算 agent 绑定不一致（预算被改绑别的 agent）→ state_conflict budget.mismatch
+    other_agent = uuid.uuid4()
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE trial_budget SET agent_id = :aid WHERE id = :bid"),
+            {"aid": other_agent, "bid": tenant.budget_id},
+        )
+    try:
+        resp = await _activate_from_paused()
+        assert resp.status_code == 409
+        assert resp.json()["data"]["code"] == "strategy.state_conflict"
+        assert "budget.mismatch" in resp.json()["data"]["detail"]["unmet"]
+    finally:
+        async with session_scope() as session:
+            await session.execute(
+                text("UPDATE trial_budget SET agent_id = :aid WHERE id = :bid"),
+                {"aid": tenant.agent_id, "bid": tenant.budget_id},
+            )
+
+    # 预算账户绑定不一致 → budget.mismatch
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE trial_budget SET account_id = :aid WHERE id = :bid"),
+            {"aid": uuid.uuid4(), "bid": tenant.budget_id},
+        )
+    try:
+        resp = await _activate_from_paused()
+        assert resp.status_code == 409
+        assert "budget.mismatch" in resp.json()["data"]["detail"]["unmet"]
+    finally:
+        async with session_scope() as session:
+            await session.execute(
+                text("UPDATE trial_budget SET account_id = :aid WHERE id = :bid"),
+                {"aid": tenant.account_id, "bid": tenant.budget_id},
+            )
+
+    # kill_switch 置位 → switch_blocked kill_switch
+    async with _kill_switch(True):
+        resp = await _activate_from_paused()
+        assert resp.status_code == 409
+        assert resp.json()["data"]["code"] == "strategy.switch_blocked"
+        assert "kill_switch" in resp.json()["data"]["detail"]["blocked"]
+
+    # agent 非 active → switch_blocked agent_inactive
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE agent SET status = 'disabled' WHERE id = :aid"),
+            {"aid": tenant.agent_id},
+        )
+    try:
+        resp = await _activate_from_paused()
+        assert resp.status_code == 409
+        assert resp.json()["data"]["code"] == "strategy.switch_blocked"
+        assert "agent_inactive" in resp.json()["data"]["detail"]["blocked"]
+    finally:
+        async with session_scope() as session:
+            await session.execute(
+                text("UPDATE agent SET status = 'active' WHERE id = :aid"),
+                {"aid": tenant.agent_id},
+            )
+
+    # max_active_versions 上限（本规则尚无其它 active，0 上限即拦）→ state_conflict
+    monkeypatch.setattr(settings, "strategy_max_active_versions", 0)
+    try:
+        resp = await _activate_from_paused()
+        assert resp.status_code == 409
+        assert resp.json()["data"]["code"] == "strategy.state_conflict"
+        assert "activate.max_active_versions" in resp.json()["data"]["detail"]["unmet"]
+    finally:
+        monkeypatch.setattr(settings, "strategy_max_active_versions", 3)
+
+    # 条件恢复后同一 paused 版本可正常启用
+    recovered = await _activate_from_paused()
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["data"]["fact"]["status"] == "active"
+
+
+async def test_validate_budget_agent_mismatch_returns_422(
+    env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant = env.o
+    headers = env.o_user_headers
+    _set_replay(monkeypatch, "pass")
+    rule_id, version = await _create_validated_rule(api_client, headers, tenant)
+    # 新版本 draft（从 v1 复制 spec，bound budget_id 不变）
+    created = await api_client.post(
+        f"/api/v1/strategy/rules/{rule_id}/versions",
+        headers=headers,
+        json={"copy_from_version": version},
+    )
+    assert created.status_code == 200, created.text
+    v2 = created.json()["data"]["fact"]["version"]["version"]
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE trial_budget SET agent_id = :aid WHERE id = :bid"),
+            {"aid": uuid.uuid4(), "bid": tenant.budget_id},
+        )
+    try:
+        resp = await api_client.post(
+            f"/api/v1/strategy/rules/{rule_id}/versions/{v2}/validate", headers=headers
+        )
+        assert resp.status_code == 422, resp.text
+        codes = [e["code"] for e in resp.json()["data"]["detail"]["errors"]]
+        assert "binding.budget_mismatch" in codes
+    finally:
+        async with session_scope() as session:
+            await session.execute(
+                text("UPDATE trial_budget SET agent_id = :aid WHERE id = :bid"),
+                {"aid": tenant.agent_id, "bid": tenant.budget_id},
+            )

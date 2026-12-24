@@ -149,7 +149,11 @@ class _FakeRepo:
         self.version = version or _version()
         self.gates: list[Any] = []
         self.transitions: list[str] = []
+        self.locks: list[int] = []
         self._next_gate = 100
+
+    async def acquire_version_gate_lock(self, version_id: int) -> None:
+        self.locks.append(version_id)
 
     async def fetch_rule(self, rule_id: int) -> StrategyRule | None:
         return self.rule if rule_id == self.rule.id else None
@@ -172,9 +176,10 @@ class _FakeRepo:
         self, *, version_id: int, gate_id: int, passed: bool, now: datetime
     ):
         self.transitions.append("passed" if passed else "failed")
-        status = "replay_checked" if passed else self.version.status
+        status = "replay_checked" if passed and self.version.status == "validated" else self.version.status
         self.version = replace(self.version, replay_gate_id=gate_id, status=status, updated_at=now)
-        self.rule = replace(self.rule, status=status, updated_at=now)
+        if status != "validated" or passed:
+            self.rule = replace(self.rule, status=status, updated_at=now)
         return self.version
 
     async def fetch_latest_replay_gate(self, version_id: int):
@@ -362,12 +367,127 @@ async def test_record_gate_failure_stays_validated_and_keeps_summary():
 
 
 @pytest.mark.asyncio
-async def test_record_gate_wrong_status_raises_409():
-    repo = _FakeRepo(version=_version(status="replay_checked"))
+@pytest.mark.parametrize("status", ["draft", "retired", "active"])
+async def test_record_gate_wrong_status_raises_409(status):
+    repo = _FakeRepo(version=_version(status=status))
     use_case = RecordReplayGate(repo, _FakeFacts(), _FakeReplay(), settings=_settings())
     with pytest.raises(RuleStateInvalidTransition) as excinfo:
         await use_case.execute(_owner(), rule_id=11, version=1)
     assert excinfo.value.http_status == 409
+    assert repo.gates == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["replay_checked", "shadow", "paused", "auto_stopped"])
+async def test_record_gate_rerun_allowed_states_keep_state_and_update_latest_gate(status):
+    # 门槛过期/恢复前需重跑：非 validated 的可重跑状态保持原状态，但 replay_gate_id 指向新记录。
+    first = [replace(_version(status="validated"), replay_gate_id=7)]
+    repo = _FakeRepo(version=first[0])
+    await RecordReplayGate(repo, _FakeFacts(), _FakeReplay(), settings=_settings()).execute(
+        _owner(), rule_id=11, version=1
+    )
+    first_gate_id = repo.gates[-1].id
+    repo.version = replace(repo.version, status=status, replay_gate_id=first_gate_id)
+    repo.rule = replace(repo.rule, status=status)
+
+    result = await RecordReplayGate(repo, _FakeFacts(), _FakeReplay(), settings=_settings()).execute(
+        _owner(), rule_id=11, version=1
+    )
+    assert result.fact["status"] == status
+    assert repo.version.status == status
+    assert repo.version.replay_gate_id == repo.gates[-1].id > first_gate_id
+    assert repo.transitions == ["passed", "passed"]
+    assert repo.locks == [21, 21]
+
+
+@pytest.mark.asyncio
+async def test_record_gate_expired_rerun_on_replay_checked_succeeds():
+    # 第一轮通过后转 replay_checked；门槛过期后在 replay_checked 上重跑通过，最新 gate 更新。
+    repo = _FakeRepo()
+    await RecordReplayGate(repo, _FakeFacts(), _FakeReplay(), settings=_settings()).execute(
+        _owner(), rule_id=11, version=1
+    )
+    assert repo.version.status == "replay_checked"
+    old_gate_id = repo.version.replay_gate_id
+    result = await RecordReplayGate(repo, _FakeFacts(), _FakeReplay(), settings=_settings()).execute(
+        _owner(), rule_id=11, version=1
+    )
+    assert result.fact["status"] == "replay_checked"
+    assert result.fact["replay_gate"]["gate_valid"] is True
+    assert repo.version.replay_gate_id == repo.gates[-1].id > old_gate_id
+    assert repo.gates[-1].id == repo.version.replay_gate_id
+
+
+@pytest.mark.asyncio
+async def test_record_gate_failure_rerun_keeps_state_and_records_latest_gate():
+    repo = _FakeRepo()
+    await RecordReplayGate(repo, _FakeFacts(), _FakeReplay(), settings=_settings()).execute(
+        _owner(), rule_id=11, version=1
+    )
+    assert repo.version.status == "replay_checked"
+    failing = _FakeReplay(
+        payload={
+            "summary": {
+                "conclusion_allowed": False,
+                "closed_trades": 2,
+                "trading_days": 20,
+                "missing_data_ratio": 0.3,
+                "warnings": [],
+            }
+        }
+    )
+    result = await RecordReplayGate(repo, _FakeFacts(), failing, settings=_settings()).execute(
+        _owner(), rule_id=11, version=1
+    )
+    assert result.fact["conclusion_allowed"] is False
+    assert result.fact["reason_code"] == GATE_REASON_INSUFFICIENT_TRADES
+    assert result.fact["status"] == "replay_checked"
+    assert repo.version.status == "replay_checked"
+    assert repo.version.replay_gate_id == repo.gates[-1].id
+    # 最新 gate 失败决定 gate_valid=False
+    assert result.fact["replay_gate"]["gate_valid"] is False
+    got = await GetReplayGate(repo, _FakeFacts(), settings=_settings()).execute(
+        _owner(), rule_id=11, version=1
+    )
+    assert got.fact["gate_valid"] is False
+    assert got.gap == f"门槛未通过：{GATE_REASON_INSUFFICIENT_TRADES}"
+
+
+@pytest.mark.asyncio
+async def test_record_gate_failed_post_reports_gate_valid_false():
+    repo = _FakeRepo()
+    failing = _FakeReplay(
+        payload={
+            "summary": {
+                "conclusion_allowed": False,
+                "closed_trades": 2,
+                "trading_days": 20,
+                "missing_data_ratio": 0.3,
+                "warnings": [],
+            }
+        }
+    )
+    result = await RecordReplayGate(repo, _FakeFacts(), failing, settings=_settings()).execute(
+        _owner(), rule_id=11, version=1
+    )
+    assert result.fact["conclusion_allowed"] is False
+    assert result.fact["replay_gate"]["gate_valid"] is False
+    got = await GetReplayGate(repo, _FakeFacts(), settings=_settings()).execute(
+        _owner(), rule_id=11, version=1
+    )
+    assert got.fact["gate_valid"] is False
+
+
+@pytest.mark.asyncio
+async def test_record_gate_rejects_tampered_spec_hash():
+    # version.spec_hash 与 spec 内容不一致：门槛必须直接失败而不是用版本 hash 冒充执行 hash
+    bad_version = replace(_version(), spec_hash="f" * 64)
+    repo = _FakeRepo(version=bad_version)
+    use_case = RecordReplayGate(repo, _FakeFacts(), _FakeReplay(), settings=_settings())
+    with pytest.raises(Conflict) as excinfo:
+        await use_case.execute(_owner(), rule_id=11, version=1)
+    assert excinfo.value.code == "strategy.state_conflict"
+    assert excinfo.value.detail["reason"] == "version.spec_hash_mismatch"
     assert repo.gates == []
 
 
@@ -391,10 +511,25 @@ async def test_record_gate_unknown_version_and_bad_window():
         await use_case.execute(_owner(), rule_id=11, version=1, start_date="2026-01-01", end_date="2026-03-01")
     with pytest.raises(InvalidArgument):
         await use_case.execute(_owner(), rule_id=11, version=1, end_date="2026-01-01", start_date="2026-02-01")
-    with pytest.raises(InvalidArgument):
-        await use_case.execute(_owner(), rule_id=11, version=1, config={"account_rules": {}})
-    with pytest.raises(InvalidArgument):
-        await use_case.execute(_owner(), rule_id=11, version=1, config={"unknown_key": 1})
+    # 审查修复 #15：门槛参数固定由服务端生成，任何非空 config 覆盖都拒绝（含 account_rules 与旧白名单字段）
+    for bad_config in (
+        {"account_rules": {}},
+        {"unknown_key": 1},
+        {"let_ratio": 0.0},
+        {"queue_enabled": False},
+        {"max_quote_age_seconds": 600},
+        {"max_orders": 9999},
+        {"initial_capital": 1},
+        {"decision_lag_seconds": 60},
+        {"max_book_age_seconds": 120},
+        {"market_regimes": {}},
+    ):
+        with pytest.raises(InvalidArgument) as excinfo:
+            await use_case.execute(_owner(), rule_id=11, version=1, config=bad_config)
+        assert excinfo.value.code == "strategy.gate.invalid_config"
+    # 空 config 等价于缺省
+    result = await use_case.execute(_owner(), rule_id=11, version=1, config={})
+    assert result.fact["conclusion_allowed"] is True
 
 
 @pytest.mark.asyncio

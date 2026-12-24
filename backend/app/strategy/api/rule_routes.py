@@ -403,7 +403,13 @@ async def run_replay_gate(
     version: _VersionPath,
     body: ReplayGateBody | None = None,
 ):
-    """跑 636 回放门槛：三条件 + 30 天有效期；通过转 `replay_checked`，失败留 `validated`。"""
+    """跑 636 回放门槛：三条件 + 30 天有效期。
+
+    允许在 `validated` / `replay_checked` / `shadow` / `paused` / `auto_stopped`
+    重跑（门槛过期恢复前必须重跑）；仅 `validated → replay_checked` 推进状态，
+    其余状态保持原状态、只把版本 `replay_gate_id` 指向本次新记录。
+    `draft` / `retired` / `active` 拒绝（409）。
+    """
     result = await RecordReplayGate(
         _repo(session), _facts(session), SqlRuleReplayRunner(session)
     ).execute(
@@ -426,7 +432,7 @@ async def run_replay_gate(
         result="success" if passed else "failed",
         detail={
             "rule_id": rule_id,
-            "rule_key": gate_payload.get("rule_key"),
+            "rule_key": payload.get("rule_key"),
             "version": version,
             "status": payload.get("status"),
             "conclusion_allowed": passed,
@@ -520,7 +526,11 @@ async def activate_rule_version(
     rule_id: _RuleIdPath,
     version: _VersionPath,
 ):
-    """启用版本（S2 仅支持 `shadow → active`；影子资格 / 门槛 / 总闸 / 预算全过才转）。"""
+    """启用版本（`shadow` / `standby` / `paused` / `auto_stopped` → `active`）。
+
+    门槛有效、总闸/预算校验通过才转；仅 `shadow` 来源校验影子观察资格；
+    同规则其它 `active` 版本在仓储层降级为 `standby`（S3 再 best-effort 撤其未成交买单）。
+    """
     result = await ActivateRule(_repo(session), _facts(session)).execute(
         _journal_viewer(actor), rule_id=rule_id, version=version
     )

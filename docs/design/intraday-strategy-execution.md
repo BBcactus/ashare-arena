@@ -4,7 +4,7 @@ aliases: [intraday-strategy-execution, 盘中策略规则执行, 声明式策略
 status: draft
 updated: 2026-12-25
 tags: [doc/design, domain/strategy, domain/trading, domain/marketdata, domain/analysis]
-code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/application/trial_budgets.py, backend/app/strategy/infrastructure/trial_budget_guard.py, backend/app/strategy/infrastructure/trial_replay_adapter.py, backend/app/strategy/api/routes.py, backend/app/trading/application/orders.py, backend/app/trading/application/matching.py, backend/app/trading/application/trigger_engine.py, backend/app/trading/application/protection.py, backend/app/trading/application/kill_switch.py, backend/app/trading/application/autoexec_gate.py, backend/app/trading/application/session_window.py, backend/app/trading/infrastructure/container.py, backend/app/trading/infrastructure/sql_repository.py, backend/app/marketdata/domain/quote_stream.py, backend/app/marketdata/domain/quote_stream_signals.py, backend/app/marketdata/domain/market_temperature.py, backend/app/analysis/application/run_intraday_replay.py, backend/app/analysis/domain/intraday_replay.py, backend/app/system/application/scheduler.py, backend/app/agent/api/mcp_server.py]
+code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/application/trial_budgets.py, backend/app/strategy/infrastructure/trial_budget_guard.py, backend/app/strategy/infrastructure/trial_replay_adapter.py, backend/app/strategy/api/routes.py, backend/app/trading/application/orders.py, backend/app/trading/application/matching.py, backend/app/trading/application/trigger_engine.py, backend/app/trading/application/protection.py, backend/app/trading/application/kill_switch.py, backend/app/trading/application/autoexec_gate.py, backend/app/trading/application/session_window.py, backend/app/trading/infrastructure/container.py, backend/app/trading/infrastructure/sql_repository.py, backend/app/marketdata/domain/quote_stream.py, backend/app/marketdata/domain/quote_stream_signals.py, backend/app/marketdata/domain/market_temperature.py, backend/app/analysis/application/run_intraday_replay.py, backend/app/analysis/domain/intraday_replay.py, backend/app/marketdata/application/strategy_temperature.py, backend/app/system/application/scheduler.py, backend/app/agent/api/mcp_server.py]
 ---
 
 # 声明式盘中策略执行层设计
@@ -124,7 +124,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | 下单链路 | `PlaceOrderCommand` 已有 `origin`/`priority`/`session_access`/`protect`/`trial_budget_id`/`playbook_key`/`playbook_version`；`oms_order.origin` 是 `TEXT server_default 'agent'`，**无 DB CHECK**，注释列 `agent|risk_trigger|conditional|replace|admin|liquidation`；`risk_trigger = cmd.origin == "risk_trigger"` 是唯一特判；held = `is_held(cmd) and not risk_trigger`，held 与 full 同权挂单，只多「非交易时段拒 `risk.held_session_forbidden`」与「过 `ensure_autoexec_allowed`」 | S3 增 `origin="strategy"`（加进模型注释）、命令加 3 个可选归属字段；策略单用 `session_access="held"`，从而受 `agent.autoexec_enabled` 与时段闸约束，其它闸门全走 |
 | 成交链路 | `OrderMatcher.settle_fills` 是 `@staticmethod async def ...(*, repo, order, account, position, plan, quote, now, summary, protection_enabled, match_type="continuous")`；同事务落 trade/ledger/position；通过 `getattr(repo, "allow_trial_fill")`、`attribute_trial_trade`、`notify_trial_settled` 三个可选仓储方法调守卫；`TradingContainer._guarded_repo_scope` 构造 `SqlTradingRepository(session, trial_guard=SqlTrialBudgetGuard(session))` | S3 同模式增加 `allow_strategy_fill` / `attribute_strategy_trade`，仓储构造加 `strategy_guard=SqlStrategyExecutionGuard(session)` |
 | 保护腿 | `trigger_engine._fire` 从 `parent` 读 `trial_budget_id/playbook_key/playbook_version` 塞进子单 `PlaceOrderCommand`（`origin="risk_trigger"`，跳过授权类闸门） | S3 同步继承 `strategy_rule_id/strategy_version_id/strategy_signal_id`，只做归属，不拦 OCO 卖出 |
-| 调度 | `DataScheduler.add_interval_job` 已有 matcher、`watch-evaluate` 30s、`quote-snapshot` 30s 等；当前单进程调度，无 Redis/多实例协调；`collection-schedule.md` 有 `pg_try_advisory_lock`/`collector_lease` 先例 | runner 用同 API 注册 3s job；多实例靠 tick 级 `pg_try_advisory_lock` 单飞 |
+| 调度 | `DataScheduler.add_interval_job` 已有 matcher、`watch-evaluate` 30s、`quote-snapshot` 30s 等；当前单进程调度，无 Redis/多实例协调；`collection-schedule.md` 有 `pg_try_advisory_lock`/`collector_lease` 先例 | runner 用同 API 注册 3s job；多实例靠 tick 级 `pg_try_advisory_xact_lock` 单飞 |
 | 迁移 | 单 head `20261313_trial_fills`；revision 名 `20261313_trial_fills`（≤32 字符）；风格：同域 FK + `CheckConstraint` +命名索引 | 新迁移从 `20261314_*` 起接链 |
 | MCP | `test_mcp_tools_inventory.py` 断言 `EXPECTED_TOOL_COUNT = 130`；工具 123–130 为 `trial_budget_*` | 新工具从 131 起连续编号，按片递增总数 |
 
@@ -257,9 +257,20 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | `book_imbalance` | -1..1 | `StreamBook.imbalance`（买一/卖一档比） | 是 | 是（回放有盘口帧时） |
 | `spread_bps` | bps | `StreamBook.spread_bps` | 是 | 是（同上） |
 | `bid1` / `ask1` | 元 | 盘口一档（缺失为 Unknown） | 是 | 是（同上） |
-| `market_temperature_score` | 分 | 633 实时概览快照 | 是 | **否**（633 历史 as-of 未做 → 回放 Unknown，门槛报告会标 gap，不阻断其它特征） |
-| `stock_microstructure_score` | 分 | 633 个股微观（严格 as-of） | 是 | 是（回放有帧时） |
-| `sector_temperature_score` | 分 | 633 板块实时快照 | 是 | **否**（同概览） |
+| `market_temperature_score` | 分 | 633 实时概览快照（`temperature.score`） | 是（633 快照可得时） | **否**（633 历史 as-of 未做 → 回放 Unknown，门槛报告会标 gap，不阻断其它特征） |
+| `stock_microstructure_score` | 分 | 633 个股微观（严格 as-of；`stock_microstructure_score_from_micro` 折算） | 是 | 是（回放有帧时） |
+| `sector_temperature_score` | 分 | 633 板块实时快照（`strength.rank_pct` × 100：同 kind 板块横截面 1.0 最强 / 0.0 最弱） | 是（633 快照可得时） | **否**（同概览） |
+
+回放口径说明（S2 定死，与 `rule_features.py` / `market_temperature.py` 实现一致）：
+- `high_day` / `low_day`：实时取 tick 自带 `high`/`low`；回放 `ReplayFrame` 没有日高/日低字段，由 `RuleReplayStrategy` 按**当日已见可见帧**（`ts <= now`）累计 running high/low（不读未来、不用 `kline_daily` 当日高低冒充），两路径最终都落到 `FeatureFrame.high/low` 同一公式。
+- `stock_microstructure_score`：633 纯领域函数 `marketdata/domain/market_temperature.py::compute_microstructure`（严格 `ts <= now`）输出指标后，用固定透明权重 `stock_microstructure_score_from_micro` 折成 0–100 分（momentum 30 / volume 20 / imbalance 25 / spread 15 / pullback 10；可用权重 < 50% 返回 None，缺项不补 0）。回放与实时由同一 `compute_features` 计算（`temperature` 已带 633 值优先用，缺失才现算）。
+- `market_temperature_score` / `sector_temperature_score`：只有实时 633 快照（runner 注入的 `temperature_provider`，含 633 `temperature.score` 与板块快照）能提供；拿不到或 provider 缺失时显式 None 并把 gap 记进 `snapshot.market_ctx.temperature_gaps` 与 observation/daily 的 gap 计数，不补 0、不阻断其它特征。
+- 实时 633 适配器：`marketdata/application/strategy_temperature.py::StrategyTemperatureProvider`（`main.py` 装配进 runner 的 `temperature_provider`，随 `MarketDataContainer.strategy_temperature_provider` 构建）：
+  - `market_temperature_score` = `GetMarketTemperature` 的 `fact.temperature.score`（`available=true` 且分数非空才给值）；
+  - `stock_microstructure_score` = `GetStockTemperature(include_points=False, include_relative_strength=False, window_seconds=180)` 的 `fact.microstructure` 经 633 纯函数 `stock_microstructure_score_from_micro` 折成 0–100 分（按代码映射）；与回放/回退路径同一公式；
+  - `sector_temperature_score` = 本地 `sector_member` 行业板块映射（`sector_members_by_board` 反查）→ 每唯一板块调 `GetSectorTemperature`，取 `fact.sector_temperature.strength.rank_pct`（0..1）× 100（按代码映射）；
+  - 市场与板块查询重 DB 做 15s TTL 缓存、行业成分映射 300s 缓存；个股微观每拍实时读 ring，不缓存；
+  - 任一子块缺失/异常写 `gaps`：`temperature.market_unavailable`、`temperature.sector_unavailable`、`temperature.sector_member_missing`、`temperature.sector_score_unavailable`、`temperature.stock_unavailable`（不含 0 占位）；runner 在 `temperature_gaps` 原样记录并把有 gap 的拍计入 observation/daily 的 `gaps_count`/`gap_ticks`（不阻断其它特征评估）。
 
 窗口计算口径写进 `strategy/domain/rule_features.py` 纯函数：输入 `(code, now, frames: Sequence[RingEntry], temperature: Mapping | None)` 输出 `Mapping[str, Decimal | None]`；实时用 `ring.series(code, limit=...)`（lookback 默认 360s 即 120 拍，配置 `strategy_frame_lookback_seconds=360.0`），回放用 `DecisionContext.recent[code]` 同构转换。**实盘与回放的公式是同一个函数**（转成统一 `FeatureFrame` 输入）。
 
@@ -307,7 +318,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | 2 | 存草稿 | `draft` → `draft` | owner / agent | 仅 `draft` 可改 spec 与 binding；重算 `spec_hash`；写 audit `strategy.rule.draft_saved` |
 | 3 | 新版本 | 任意非 `retired` → `draft`(v=n+1) | owner / agent | 可选 `copy_from_version`；`n+1 ≤ strategy_max_versions(20)`；规则若 `active` 不变，旧版仍跑 |
 | 4 | 校验 | `draft` → `validated` | owner / agent | §4.5 两层校验全过；写 `spec_hash`、`validate_report`、audit `strategy.rule.validated`；失败 422 状态不变 |
-| 5 | 回放门槛 | `validated` → `replay_checked`（仅当门槛通过） | owner / agent | 调 636 回放写 `strategy_replay_gate`；`conclusion_allowed=true` 且 `engine_version=1` 且 `spec_hash` 匹配才转；否则留 `validated` 返回门槛记录与失败原因（不是错误） |
+| 5 | 回放门槛 | `validated` → `replay_checked`（仅当门槛通过） | owner / agent | 调 636 回放写 `strategy_replay_gate`；`conclusion_allowed=true` 且 `engine_version=1` 且 `spec_hash` 匹配才转；否则留 `validated` 返回门槛记录与失败原因（不是错误）。**重跑**：`validated` / `replay_checked` / `shadow` / `paused` / `auto_stopped` 均允许重跑（门槛 30 天过期或从非 active 状态恢复前必须重跑）；只有 `validated` 通过时才推进状态，其它状态保持原状态、仅把版本 `replay_gate_id` 指向本次新记录；`draft` / `retired` / `active` 一律 409 `state.invalid_transition` |
 | 6 | 进影子 | `replay_checked` → `shadow` | owner / agent | 门槛未过期（§5.3）；`shadow_reset` 清空影子观测起点；`strategy_shadow_observation` 建行；写 audit `strategy.rule.shadow_entered` |
 | 7 | 启用 | `shadow` / `standby` / `auto_stopped` / `paused` → `active` | owner / agent | 门槛仍有效；影子资格达标（仅从 `shadow` 进时校验）；§5.5 总闸允许（否则 409 `strategy.switch_blocked`）；预算 `active` 且 binding 一致；同规则其它 `active` 版本转 `standby` 并 best-effort 撤其未成交 BUY；≤ `strategy_max_active_versions(200)`；写 audit |
 | 8 | 暂停 | `active` → `paused`；或 `standby` → `paused`（规则级暂停时同规则所有 `active`/`standby` 一起） | owner / agent（admin 可紧急暂停，§9.3） | 仅停新开仓（drain-only，§5.6）；可选 `cancel_open_buys=true` 追加 best-effort 撤未成交 BUY；写 audit `strategy.rule.paused` |
@@ -325,19 +336,21 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
   1. `summary.conclusion_allowed == true`（636 围栏本身要求：非合成、平仓 ≥ `min_samples=10` 且围栏要求 ≥30 笔、覆盖缺失 ≤50%、交易日 ≥2、无阻断告警）；
   2. `input.engine_version == "intraday-replay/1"`；
   3. `input.spec_hash == version.spec_hash` 且 `input.data_fingerprint` 非空。
-- 门槛记录 `strategy_replay_gate` 不可改；多次回放保留多次，版本以 `replay_gate_id` 指向最新一条通过或失败记录。通过记录有效期 `strategy_gate_valid_days=30`（自然日，按 `created_at`）；过期后启用/恢复返回 409 `strategy.gate_expired`，需重跑门槛。spec 只要改动（新版本）`spec_hash` 变，旧门槛天然不匹配。
+- 门槛参数由服务端固定生成（`codes` 来自 spec、`config` 取上面的默认值 + 账户 `account_rules`、`max_orders` 按交易日数放大），**API/MCP 调用方不传/接受 `config` 覆盖**（任何非空 `config` 返回 422 `strategy.gate.invalid_config`），防止调用方削弱门槛口径。`spec_hash` 由服务端对实际执行（重新归一化）的 `rule_spec` 重算后与版本一致才发起回放，执行时策略再按同一 canonical 值比对，636 回显的 `input.spec_hash` 必须等于该值。
+
+门槛记录 `strategy_replay_gate` 不可改；多次回放保留多次，版本以 `replay_gate_id` 指向最新一条通过或失败记录；**最新一条决定门槛是否有效**（`gate_valid = latest.conclusion_allowed && created_at + strategy_gate_valid_days >= now`，POST/GET/进影子/启用/runner 统一走这一口径）。通过记录有效期 `strategy_gate_valid_days=30`（自然日，按 `created_at`）；过期后启用/恢复返回 409 `strategy.gate_expired`，需重跑门槛。同版本尽量串行化门槛执行（事务级 advisory lock + 写回时重查最新 gate 与版本状态，避免旧结果覆盖较新 gate）。spec 只要改动（新版本）`spec_hash` 变，旧门槛天然不匹配。
 - 门槛失败不改状态、不计入任何限额；`GET .../replay-gate` 返回 636 的 `summary`、`warnings`、`data_fingerprint`、`as_of` 与失败条目的 `reason_code`（`gate.not_allowed` / `gate.insufficient_trades` 只是归类，实际原文在 `summary`）。
 
 ### 5.4 影子资格（定死，数值放配置但默认如下）
 
-进入 `shadow` 后，runner 每拍照常评估但不调 `place_order`。观测汇总在 `strategy_shadow_observation`（单版本一行累计，跨日不清零）：`covered_seconds`（有新鲜行情的评估覆盖秒数）、`evaluations`、`triggers`（条件成立+冷却过的次数）、`gaps_count`、`invariant_errors`。启用（从 `shadow`）要求全部满足：
+进入 `shadow` 后，runner 每拍照常评估但不调 `place_order`。观测汇总在 `strategy_shadow_observation`（单版本一行累计，跨日不清零）：`covered_seconds`（**墙钟口径**：本拍至少有一个代码被有效评估时 +1 个拍间隔秒数，不乘代码数，保证 `>= 1800` 等于连续竞价累计 30 分钟）、`evaluations`（逐代码有效评估次数）、`triggers`（实际落库的影子信号次数）、`gaps_count`、`invariant_errors`。启用（从 `shadow`）要求全部满足：
 
 1. `covered_seconds >= strategy_shadow_min_seconds`（默认 1800 = 30 分钟连续竞价覆盖）；
 2. `evaluations >= strategy_shadow_min_evals`（默认 20）；
 3. `invariant_errors == 0`（不变量：同一拍 fire_seq 不重、未在非交易时段触发、未对 `Unknown` 触发）；
 4. 门槛仍在有效期（§5.3）。
 
-触发器（影子中的条件成立）按 `cooldown` 节流后写 `strategy_signal(mode='shadow', status='shadow')`，单版本单日上限 `strategy_shadow_max_signals_per_day=2000`（超额后当日不再落行，只累计 `triggers`，避免刷爆表）；影子记录**不模拟成交**、不进入任何预算/绩效口径。
+触发器（影子中的条件成立）**先按冷却节流**（`b` 腿用 `entry.cooldown_seconds`、`s` 腿用 `exit.cooldown_seconds`，影子共享 `strategy_code_state.last_shadow_at` 一列）再判单版本单日上限 `strategy_shadow_max_signals_per_day=2000`（超限后当日不再落行、不推进 `last_shadow_at`、只累计 `shadow_cap` skip 聚合，且**不虚增 `triggers`/`triggers_today`/`shadow_triggers`**）；影子记录**不模拟成交**、不进入任何预算/绩效口径。
 
 ### 5.5 总闸（五层，按检查顺序，互不冒充）
 
@@ -392,13 +405,13 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 
 - 新增 `strategy/application/rule_runner.py` 的 `StrategyRuleRunner`，在 `backend/app/main.py` 当 `settings.strategy_rules_enabled` 为真时实例化并 `scheduler.add_interval_job("strategy-rule-runner", settings.strategy_rule_runner_interval_seconds, runner.run_tick)`；复用 `DataScheduler` 的冷却/防重入/`task_run` 留痕/异常兜底（不新建调度器、不加无界 `while` 轮询）。
 - 与 `matcher`（3s）同节拍：matcher 负责成交撮合，runner 只负责策略判定与发单；一张策略买单从入队到成交最坏经过「下一拍 matcher」。
-- **多实例/单飞**：每拍先取连接级 `SELECT pg_try_advisory_lock(hashtext('strategy-rule-runner'))`（常量 key，与 `collection-schedule.md` 既有 advisory lock 先例一致）；拿不到说明别的实例在跑，本拍跳过（记 `advisory_skipped` 计数，不写信号）。`finally` 释放并归还连接。单进程部署下这个锁恒成功，无额外开销。
-- **每拍时间预算** `strategy_rule_runner_tick_budget_seconds=1.0`：按版本顺序处理，超过 deadline 立即停手、剩余版本留到下一拍（不记 skip、记 `deadline_deferred` 计数）；`strategy_rule_runner_eval_budget_seconds=0.3` 为单个版本内特征计算的软上限。逐版本小事务：读状态一个短事务，发单走 `place_order` 自己的短事务，回写一个短事务；**任何一版本任何异常都只影响该版本**（记日志，不中断后续版本，不把异常翻译成下单）。
+- **多实例/单飞**：每拍先取**事务级** `SELECT pg_try_advisory_xact_lock(hashtext('strategy-rule-runner'))`（常量 key；随本拍事务提交/回滚自动释放，异常回滚也不会把锁泄漏回连接池）；拿不到说明别的实例在跑，本拍跳过（记 `advisory_skipped` 计数，不写信号）。单进程部署下这个锁恒成功，无额外开销。
+- **每拍时间预算** `strategy_rule_runner_tick_budget_seconds=1.0`：按版本顺序处理，超过 deadline 立即停手、剩余版本留到下一拍（不记 skip、记 `deadline_deferred` 计数）；`strategy_rule_runner_eval_budget_seconds=0.3` 为单个版本内特征计算的软上限（超出即停止剩余代码评估、记 `deferred_versions`，留到下一拍）。**逐版本 SAVEPOINT（`session.begin_nested()`）隔离**：某版本抛异常只回滚该版本 savepoint、继续后续版本，并把 `invariant_errors += 1` 持久化到该版本 `strategy_shadow_observation`（`qualified_at` 要求 `invariant_errors == 0`，因此不会再置位）；每版本评估耗时计入 `strategy_daily_state.duration_ms_total/duration_ms_max`。
 - 评估对象：`strategy_rule_version.status IN ('active', 'shadow')` 且规则未退役的版本。active 版本走完整闸门；shadow 只写信号与观测。
 
 ### 6.2 每拍流程（定死顺序）
 
-1. 读 `ring = app.state.quote_stream_ring`；为 `None` 或 `ring.last_frame()` 为空（非连续竞价 / 流未启用）→ 本轮 `ring_unavailable` 跳过（`strategy_rules_enabled=true` 但 `quote_stream_enabled=false` 是配置错误，启动时 warn 并 health 标 degraded）。
+1. 先按上海时间检查连续竞价（`is_trading_day(to_cn(now).date())` 且 `is_continuous_trading(to_cn(now))`：09:30–11:30 / 13:00–14:57，与 quote_stream collector 同口径）；非交易日 / 非连续时段整拍返回 `ring_unavailable`，不读 ring、不评估、不写信号。再读 `ring = app.state.quote_stream_ring`；为 `None` 或 `ring.last_frame()` 为空（流未启用）→ 本轮 `ring_unavailable` 跳过（`strategy_rules_enabled=true` 但 `quote_stream_enabled=false` 是配置错误，启动时 warn 并 health 标 degraded）。
 2. 一次查询取所有 active/shadow 版本（联合 rule 与 binding），按 `account_id, rule_id, version` 排序；按账户缓存总闸快照（`kill_switch`、`strategy_account_switch`、agent `autoexec_enabled`/角色 `trading_enabled`、`trial_budget.status`、账户 `archived_at`），每个账户每拍只查一次。
 3. 对每个版本：
    - 若账户级/全局闸门阻断：对应版本只累计 skip（`kill_switch`/`account_switch`），active 版本若命中 `autoexec_disabled`/`trial_budget_inactive`/`role_trading_disabled`/`account_archived` → §5.8 自动停用；继续下一版本。
@@ -406,8 +419,8 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
    - 对 `spec.universe.codes` 逐个：找 `ring.latest(code)`；无 → skip `no_quote`；帧 `ts` 年龄 > `strategy_quote_max_age_seconds(15.0)` → skip `quote_stale`；否则算特征（§4.3：`frames = ring.series(code, limit=lookback_frames)`，lookback 按 `strategy_frame_lookback_seconds=360.0` 折算拍数）+ 温度（仅 active/shadow 且 633 有快照时带 `market_temperature_score` 等）。
    - **入场评估**（仅 active；shadow 只判条件）：当前时刻在 `entry.window` 内、`entries < max_entries_per_day`、`code.entries_today < max_entries_per_code_per_day`、冷却已过（`now - last_entry_at ≥ entry.cooldown_seconds`）、当前无该代码在途策略买单（同一版本+代码有 pending BUY → skip `order_in_flight`）、报价不在涨停（`price >= limit_up` → skip `limit_up`）、`when` 求值 `True` → 走 §6.3 认领与下单；`False`/`Unknown` → 不写信号，累计 `evals`。
    - **退出评估**（active）：按顺序：① `protect` 止损止盈交给 OCO（runner 不发单，OCO 触发引擎负责）；② `exit.when` 对 `strategy_position` 中该版本有持仓代码求值 `True` 且持仓可卖 → 发退出单（受 `exit.cooldown_seconds`、当日 `max_orders_per_day` 限制）；③ 到 `exit.time` 且当前时刻 ≥ 该时刻、当日尚未为该代码发过时间退出单 → 发退出单（幂等键含 `x` leg，一天一次）。可卖数量 `sellable = min(strategy_position.qty, position.sellable_qty)`；`sellable ≤ 0` → skip `t1_locked`/`no_position`；报价在跌停（`price <= limit_down`）→ skip `limit_down`；同一代码已有策略 SELL 挂单 → skip `order_in_flight`。
-   - shadow 版本同样跑入场/退出条件判定但不产生意图（不查 `order_in_flight`/可卖，只判条件）：条件 `True` 且影子冷却已过 → 写 `strategy_signal(mode='shadow', status='shadow')`，更新 `last_shadow_at` 与 `strategy_shadow_observation`。
-4. 拍末把 `strategy_daily_state` 的今日计数与 `strategy_shadow_observation` 的覆盖秒数（按本拍有效评估代码数 × 间隔上限）用一次提交写回；每 `strategy_stats_flush_interval_seconds=10.0` 或状态变化时立即回写。
+   - shadow 版本同样跑入场/退出条件判定但不产生意图（不查 `order_in_flight`/可卖，只判条件）：入场只在 `entry.window`（闭区间 `[start, end]`，`rule_spec.in_entry_window`）内判，窗口外按 `window_closed` 聚合 skip（不入场）；退出独立判 `exit.when` 与 `exit.time`（`now ≥ exit.time` 起可按 `s` 腿触发，午休后第一拍即触发）；入场/退出分别按 `entry.cooldown_seconds` / `exit.cooldown_seconds` 节流；条件 `True` 且冷却已过、未超日限 → 写 `strategy_signal(mode='shadow', status='shadow')`，更新 `last_shadow_at` 与 `strategy_shadow_observation`；`snapshot.market_ctx` 写真实温度/微观分与 `temperature_source`/`temperature_gaps`。
+4. 拍末把 `strategy_daily_state` 的今日计数（`evaluated_codes` 逐拍累加本拍有效评估代码数、`duration_ms_*` 累计/取最大）与 `strategy_shadow_observation` 的覆盖秒数（**墙钟**：本拍有有效评估代码时 +1 个拍间隔，不乘代码数）用一次提交写回；每 `strategy_stats_flush_interval_seconds=10.0` 或状态变化时立即回写。
 
 ### 6.3 幂等、认领与三段式下单
 
@@ -437,7 +450,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 
 | 场景 | 行为 |
 |---|---|
-| 非交易日 / 非连续竞价（09:30–11:30、13:00–14:57 之外） | ring 无新帧；runner 直接结束一拍（`ring_unavailable`），不写信号不评估；不依赖 `in_trading_session` 再判断 |
+| 非交易日 / 非连续竞价（09:30–11:30、13:00–14:57 之外） | runner 在调用 ring 前先按上海时间显式检查 `is_trading_day` + `is_continuous_trading`（与 quote_stream collector 同口径）；非连续时段整拍返回 `ring_unavailable`，不读 ring、不写信号不评估（不依赖 ring 碰巧无帧） |
 | 午休（11:30–13:00） | ring 不采；尤其 `exit.time` 落在午休时，13:00 第一拍到点即触发（`now ≥ exit.time`） |
 | 集合竞价 09:15–09:25 | 不评估（ring 无数据）；`entry.window.start` 强制 ≥ 09:30，`exit.time` 强制 ≤ 14:57 |
 | 个股停牌/无行情 | `no_quote` skip，不补 0；`place_order` 仍有行情闸门兜底 |
@@ -488,7 +501,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 
 ### 7.2 信号快照 `snapshot`（有界，固定结构）
 
-`strategy_signal.snapshot`：`{quote: {price, bid1, ask1, limit_up, limit_down, pct_chg, as_of, source, frame_ts, frame_seq}, features: {名: 值或 null}, market_ctx: {market_temperature_score?, sector_temperature_score?, feature_catalog_version, dsl_version, frame_lookback_seconds}, decision: {leg, rule_key, version, spec_hash 前 12 位, entry_window?, exit_time?}, shadow_mode: bool}`；大小上限 16KB（超限截断 `features` 并记 `snapshot_truncated` 标记）。必带 `as_of`（取自帧 `as_of` 或帧 `ts`，不取本地时钟；`strategy_signal.as_of` 列同值）与 `created_at`（DB 写入时间，`now` 服务器时钟）。
+`strategy_signal.snapshot`：`{quote: {price, bid1, ask1, limit_up, limit_down, pct_chg, as_of, source, frame_ts, frame_seq}, features: {名: 值或 null}, market_ctx: {market_temperature_score?, sector_temperature_score?, stock_microstructure_score?, temperature_source, temperature_gaps[], feature_catalog_version, dsl_version, frame_lookback_seconds}, decision: {leg, rule_key, version, spec_hash 前 12 位, entry_window?, exit_time?}, shadow_mode: bool}`；大小上限 16KB（超限截断 `features` 并记 `snapshot_truncated` 标记）。必带 `as_of`（取自帧 `as_of` 或帧 `ts`，不取本地时钟；`strategy_signal.as_of` 列同值）与 `created_at`（DB 写入时间，`now` 服务器时钟）。
 
 ### 7.3 码表（统一，REST/MCP 共用）
 
@@ -616,7 +629,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 
 **`strategy_daily_state`**：`id BigInteger PK`、`version_id`（FK CASCADE）+ `trade_date` 唯一、`entries Integer not null default 0`（成功入场）、`orders Integer not null default 0`（全部发单尝试，含拒单）、`rejects_autostop Integer not null default 0`（§5.7 计入的拒单）、`rejects_other Integer not null default 0`（§6.4 非停用类拒单）、`evaluations Integer not null default 0`、`evaluated_codes Integer not null default 0`（有效评估代码拍数）、`gap_ticks Integer not null default 0`、`shadow_evals Integer not null default 0`、`shadow_triggers Integer not null default 0`、`duration_ms_total Integer not null default 0`、`duration_ms_max Integer not null default 0`、`last_run_at timestamptz null`、`updated_at timestamptz not null`。索引 `uq_strategy_daily_state(version_id, trade_date)`。
 
-**`strategy_skip_stat`**：`id BigInteger PK`、`version_id`（FK CASCADE）+ `trade_date` + `reason` 唯一、`count Integer not null default 0`、`first_at timestamptz not null`、`last_at timestamptz not null`、`sample JSONB null`（最近一次上下文，≤2KB）、`updated_at timestamptz not null`。索引 `uq_strategy_skip_stat(version_id, trade_date, reason)`。
+**`strategy_skip_stat`**：`id BigInteger PK`、`version_id`（FK CASCADE）+ `trade_date` + `reason` 唯一、`count Integer not null default 0`、`first_at timestamptz not null`、`last_at timestamptz not null`、`sample JSONB null`（**最近一次**上下文，写入前经 `truncate_skip_sample` 截断到 ≤2KB；upsert 以最新样本覆盖旧样本）、`updated_at timestamptz not null`。索引 `uq_strategy_skip_stat(version_id, trade_date, reason)`。
 
 ### 8.4 S3 增量列与表
 
@@ -630,7 +643,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 - 新迁移文件与 revision：`20261314_strategy_rules`（`down_revision = "20261313_trial_fills"`）→ `20261315_strategy_gate_shadow`（`down_revision = "20261314_strategy_rules"`）→ `20261316_strategy_execution`（`down_revision = "20261315_strategy_gate_shadow"`）。全部 ≤32 字符、单链、在每片内成对提交；`downgrade()` 按逆序 drop（S3 先删增量索引/列，S1 最后 drop 规则表），必须可 `alembic downgrade -1` 无残余。
 - 验证命令：`cd backend && alembic heads` 只输出 `20261316_strategy_execution (head)`（每片落地时是各自的 head）；`alembic upgrade head` → `downgrade -1` → `upgrade head` 往返；`pytest tests/test_migrations.py`（迁移链与 JSONB/索引断言）。所有迁移在单一事务内完成（PG 支持 DDL 事务）；建表锁极短（新表/新列 nullable），不进长事务；`oms_order` 加列 `ADD COLUMN` nullable 不重写表（PG11+ 元数据操作）。
 - 并发/锁序：runner 认领时锁 `strategy_code_state` 行 → 锁 `strategy_daily_state` 行；停用事务锁 `strategy_rule_version` 行（`SELECT ... FOR UPDATE`）；与 `place_order`（锁账户/入队）不在同一事务，无交叉死锁路径；策略订单的冻结与撤单仍只经 `place_order`/既有撤单用例。
-- 多实例：应用层不存进程内状态（无内存计数）；计数在 DB 行；单飞靠 §6.1 的 `pg_try_advisory_lock`；幂等靠唯一键。
+- 多实例：应用层不存进程内状态（无内存计数）；计数在 DB 行；单飞靠 §6.1 的 `pg_try_advisory_xact_lock`；幂等靠唯一键。
 
 ### 8.6 配置项（`backend/app/core/config.py`，S3 落地，默认值定死）
 
@@ -668,7 +681,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | 6 | `POST /api/v1/strategy/rules/{rule_id}/versions` | S1 | 新版本 `draft`（`n+1`） |
 | 7 | `GET /api/v1/strategy/account-switches` | S1 | 账户开关列表（可见账户） |
 | 8 | `PUT /api/v1/strategy/account-switches/{account_id}` | S1 | 设账户开关 `{enabled, reason}`（owner/admin） |
-| 9 | `POST /api/v1/strategy/rules/{rule_id}/versions/{version}/replay-gate` | S2 | 跑 636 回放并记录门槛（body：`start_date/end_date/config?`） |
+| 9 | `POST /api/v1/strategy/rules/{rule_id}/versions/{version}/replay-gate` | S2 | 跑 636 回放并记录门槛（body：`start_date/end_date`；不再接受 `config` 覆盖；允许在 validated/replay_checked/shadow/paused/auto_stopped 重跑） |
 | 10 | `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/replay-gate` | S2 | 最新门槛记录 + 636 summary/gap |
 | 11 | `POST /api/v1/strategy/rules/{rule_id}/versions/{version}/shadow` | S2 | `replay_checked → shadow` |
 | 12 | `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/shadow` | S2 | 影子观测与资格进度（§5.4 四项） |
@@ -780,7 +793,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
   - 影子 runner：`tests/test_strategy_rule_shadow_runner.py`（fake ring + fake session：覆盖秒累计、资格达标/不达标、信号上限 2000、skip 聚合、`feature_unknown` 计 skip 不触发；断言未调用下单接口）。
   - DB/迁移：`tests/test_strategy_gate_shadow_db.py`（真实 PG 迁移/回滚、各唯一约束、`claimed` 恢复扫描索引）。
   - API/权限：`tests/test_strategy_rule_gate_api.py`（门槛/影子接口权限、404/409 口径）。
-- **回滚**：`alembic downgrade -1`（drop 门槛/信号/状态/观测/跳过统计 5 表）；636 `kind="rule"` 新增分支不影响旧 `kind`。
+- **回滚**：`alembic downgrade -1`（drop 本轮 6 张表：`strategy_replay_gate`、`strategy_shadow_observation`、`strategy_signal`、`strategy_code_state`、`strategy_daily_state`、`strategy_skip_stat`）；636 `kind="rule"` 新增分支不影响旧 `kind`。
 
 ### S3 执行（runner 实盘路径）+ 幂等 + 策略守卫 + 总闸与自动停用
 

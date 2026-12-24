@@ -6,14 +6,18 @@ S2 只实现 **shadow** 路径：读 `app.state.quote_stream_ring`（只读，�
 累计 `strategy_shadow_observation`（覆盖秒/评估数/触发数/gap/invariant_errors）。
 
 硬约束：**任何路径都不调用 `place_order` / 下单 / 冻结 / 撤单**（本模块不 import 交易下单用例）。
-多实例单飞：每拍 `SELECT pg_try_advisory_lock(hashtext('strategy-rule-runner'))`，拿不到即跳过。
+多实例单飞：每拍 `SELECT pg_try_advisory_xact_lock(hashtext('strategy-rule-runner'))`（事务级
+advisory lock，随事务提交/回滚自动释放，连接回池不会泄漏），拿不到即跳过。
+时段：仅交易日连续竞价（09:30–11:30 / 13:00–14:57）内评估，其余时间整拍直接结束（设计 §6.5）。
+异常隔离：逐版本 SAVEPOINT 隔离，异常版本回滚并把 `invariant_errors` 持久化到 observation。
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -24,7 +28,8 @@ from sqlalchemy import text
 
 from app.core.config import Settings
 from app.core.config import settings as app_settings
-from app.shared.kernel.time import to_cn
+from app.marketdata.domain.trading_days import is_trading_day
+from app.shared.kernel.time import is_continuous_trading, to_cn
 from app.strategy.domain.rule import StrategyRule, StrategyRuleVersion
 from app.strategy.domain.rule_condition import condition_outcome
 from app.strategy.domain.rule_features import (
@@ -36,16 +41,20 @@ from app.strategy.domain.rule_features import (
 from app.strategy.domain.rule_gate import (
     SHADOW_SIGNAL_LEG,
     build_shadow_snapshot,
-    gate_is_valid,
+    gate_is_active,
     signal_idempotency_key,
+    truncate_skip_sample,
 )
-from app.strategy.domain.rule_spec import DSL_VERSION
+from app.strategy.domain.rule_spec import DSL_VERSION, in_entry_window
 
 logger = logging.getLogger(__name__)
 
 ADVISORY_LOCK_KEY = "strategy-rule-runner"
-ADVISORY_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtext('strategy-rule-runner'))"
+ADVISORY_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(hashtext('strategy-rule-runner'))"
+#: 兼容保留：事务级 advisory lock 随 commit/rollback 自动释放，不再显式 unlock。
 ADVISORY_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtext('strategy-rule-runner'))"
+TEMPERATURE_UNAVAILABLE = "temperature.unavailable"
+TEMPERATURE_PROVIDER_ERROR = "temperature.provider_error"
 SESSION_START = "09:30"
 SESSION_MORNING_END = "11:30"
 SESSION_AFTERNOON_START = "13:00"
@@ -210,6 +219,20 @@ def _entry_trade_date(entry: Any, now: datetime) -> date:
     return to_cn(now).date()
 
 
+def _score_for(value: Any, code: str) -> Any:
+    """温度/微观分既支持统一标量，也支持按代码映射；缺失返回 None（Unknown，不补 0）。"""
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        value = value.get(code)
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (Decimal, float, int)):
+        # 与 features（jsonable: Decimal→str）保持同一表示，市场上下文里统一为字符串数字
+        return str(value)
+    return value
+
+
 def _tick_value(tick: Any, name: str) -> Decimal | None:
     if tick is None:
         return None
@@ -272,6 +295,7 @@ class StrategyRuleRunner:
         repo_factory: Callable[[Any], ShadowRepoPort] | None = None,
         facts_factory: Callable[[Any], ShadowFactsPort] | None = None,
         monotonic: Callable[[], float] | None = None,
+        temperature_provider: Callable[..., Any] | None = None,
     ) -> None:
         self._session_scope = session_scope
         self._ring_provider = ring_provider
@@ -280,6 +304,7 @@ class StrategyRuleRunner:
         self._repo_factory = repo_factory
         self._facts_factory = facts_factory
         self._monotonic = monotonic or time.monotonic
+        self._temperature_provider = temperature_provider
         self._last_skip_log_at: dict[tuple[int, str], float] = {}
 
     def _make_repo(self, session: Any) -> ShadowRepoPort:
@@ -319,11 +344,52 @@ class StrategyRuleRunner:
         value = scalar() if callable(scalar) else result
         return bool(value)
 
-    async def _unlock(self, session: Any) -> None:
+    async def _resolve_temperature(
+        self, now: datetime, codes: Sequence[str]
+    ) -> tuple[Mapping[str, Any] | None, list[str]]:
+        """取本拍 633 温度/微观快照（可选 provider）；拿不到时显式记 gap、不补 0。"""
+        provider = self._temperature_provider
+        if provider is None:
+            return None, [TEMPERATURE_UNAVAILABLE]
         try:
-            await session.execute(text(ADVISORY_UNLOCK_SQL))
-        except Exception:  # pragma: no cover - 释放失败不掩盖主流程
-            logger.warning("strategy_rule_runner.advisory_unlock_failed", exc_info=True)
+            value = provider(now, tuple(codes))
+            if inspect.isawaitable(value):
+                value = await value
+        except Exception:  # pragma: no cover - provider 失败不阻断影子评估
+            logger.warning(
+                "strategy_rule_runner.temperature_provider_failed", exc_info=True
+            )
+            return None, [TEMPERATURE_PROVIDER_ERROR]
+        if not isinstance(value, Mapping):
+            return None, [TEMPERATURE_UNAVAILABLE]
+        gaps = [str(item) for item in (value.get("gaps") or ())]
+        if not gaps and not any(
+            value.get(key) is not None
+            for key in (
+                "market_temperature_score",
+                "sector_temperature_score",
+                "stock_microstructure_score",
+            )
+        ):
+            gaps = [TEMPERATURE_UNAVAILABLE]
+        return value, gaps
+
+    def _temperature_for_code(
+        self, snapshot: Mapping[str, Any] | None, code: str
+    ) -> dict[str, Any] | None:
+        if snapshot is None:
+            return None
+        return {
+            "market_temperature_score": _score_for(
+                snapshot.get("market_temperature_score"), code
+            ),
+            "sector_temperature_score": _score_for(
+                snapshot.get("sector_temperature_score"), code
+            ),
+            "stock_microstructure_score": _score_for(
+                snapshot.get("stock_microstructure_score"), code
+            ),
+        }
 
     async def run_tick(self) -> dict[str, Any]:
         if not self._settings.strategy_rules_enabled:
@@ -334,6 +400,11 @@ class StrategyRuleRunner:
                 "quote_stream_enabled=false — 影子评估跳过（只保留门槛接口）"
             )
             return {"status": "quote_stream_disabled"}
+        now = self._now()
+        if not is_trading_day(to_cn(now).date()) or not is_continuous_trading(now):
+            # 设计 §6.5：非交易日/非连续竞价（09:30–11:30、13:00–14:57 之外）
+            # ring 无新帧，runner 直接结束一拍，不评估不写信号。
+            return {"status": "ring_unavailable"}
         ring = self._ring()
         if ring is None:
             return {"status": "ring_unavailable"}
@@ -344,9 +415,9 @@ class StrategyRuleRunner:
             return {"status": "ring_unavailable"}
 
         async with self._session_scope() as session:
-            if not await self._try_lock(session):
-                return {"status": "advisory_skipped"}
             try:
+                if not await self._try_lock(session):
+                    return {"status": "advisory_skipped"}
                 stats = await self._evaluate(session, ring)
                 commit = getattr(session, "commit", None)
                 if callable(commit):
@@ -361,8 +432,16 @@ class StrategyRuleRunner:
                     "deferred_versions": stats.deferred_versions,
                     "invariant_errors": stats.invariant_errors,
                 }
-            finally:
-                await self._unlock(session)
+            except Exception:
+                rollback = getattr(session, "rollback", None)
+                if callable(rollback):
+                    try:
+                        await rollback()
+                    except Exception:  # pragma: no cover - 回滚失败只记日志
+                        logger.warning(
+                            "strategy_rule_runner.rollback_failed", exc_info=True
+                        )
+                raise
 
     async def _evaluate(self, session: Any, ring: Any) -> TickStats:
         settings = self._settings
@@ -382,6 +461,15 @@ class StrategyRuleRunner:
         max_signals = int(settings.strategy_shadow_max_signals_per_day)
         quote_max_age = float(settings.strategy_quote_max_age_seconds)
         lookback = self.lookback_frames
+        eval_budget = float(settings.strategy_rule_runner_eval_budget_seconds)
+        all_codes = sorted(
+            {
+                str(code)
+                for _rule, version in versions
+                for code in (((version.spec or {}).get("universe") or {}).get("codes") or ())
+            }
+        )
+        temperature, temperature_gaps = await self._resolve_temperature(now, all_codes)
 
         for rule, version in versions:
             if self._monotonic() > deadline:
@@ -389,30 +477,73 @@ class StrategyRuleRunner:
                 continue
             stats.status = "ok"
             try:
-                await self._evaluate_version(
-                    repo=repo,
-                    stats=stats,
-                    rule=rule,
-                    version=version,
-                    ring=ring,
-                    now=now,
-                    trade_date=trade_date,
-                    kill_switch=kill_switch,
-                    account_switch_cache=account_switch_cache,
-                    interval_seconds=interval_seconds,
-                    max_signals=max_signals,
-                    quote_max_age=quote_max_age,
-                    lookback=lookback,
-                    settings=settings,
-                )
-            except Exception:  # 任何版本异常只影响该版本
+                async with session.begin_nested():
+                    await self._evaluate_version(
+                        repo=repo,
+                        stats=stats,
+                        rule=rule,
+                        version=version,
+                        ring=ring,
+                        now=now,
+                        trade_date=trade_date,
+                        kill_switch=kill_switch,
+                        account_switch_cache=account_switch_cache,
+                        interval_seconds=interval_seconds,
+                        max_signals=max_signals,
+                        quote_max_age=quote_max_age,
+                        lookback=lookback,
+                        settings=settings,
+                        temperature=temperature,
+                        temperature_gaps=temperature_gaps,
+                        eval_budget=eval_budget,
+                    )
+            except Exception:  # 任何版本异常只影响该版本（SAVEPOINT 已回滚）
                 stats.invariant_errors += 1
                 logger.exception(
                     "strategy_rule_runner.version_failed rule_id=%s version=%s",
                     rule.id,
                     version.version,
                 )
+                await self._record_invariant_error(
+                    repo, rule=rule, version=version, now=now
+                )
         return stats
+
+    async def _record_invariant_error(
+        self,
+        repo: ShadowRepoPort,
+        *,
+        rule: StrategyRule,
+        version: StrategyRuleVersion,
+        now: datetime,
+    ) -> None:
+        """把版本级异常持久化到 observation.invariant_errors（合格线要求 == 0）。"""
+        try:
+            observation = await repo.fetch_shadow_observation(version.id)
+            if observation is None:
+                observation = await repo.start_shadow_observation(
+                    rule_id=rule.id, version_id=version.id, now=now
+                )
+            await repo.update_shadow_observation(
+                version_id=version.id,
+                covered_seconds=int(observation.covered_seconds),
+                evaluations=int(observation.evaluations),
+                triggers=int(observation.triggers),
+                triggers_today=int(observation.triggers_today or 0),
+                trade_date=observation.trade_date,
+                gaps_count=int(observation.gaps_count),
+                invariant_errors=int(observation.invariant_errors) + 1,
+                qualified_at=observation.qualified_at,
+                last_eval_at=observation.last_eval_at,
+                last_code_tick_at=observation.last_code_tick_at,
+                now=now,
+            )
+        except Exception:  # pragma: no cover - 持久化失败不掩盖原异常
+            logger.exception(
+                "strategy_rule_runner.invariant_error_persist_failed rule_id=%s version=%s",
+                rule.id,
+                version.version,
+            )
 
     async def _evaluate_version(
         self,
@@ -431,12 +562,17 @@ class StrategyRuleRunner:
         quote_max_age: float,
         lookback: int,
         settings: Settings,
+        temperature: Mapping[str, Any] | None,
+        temperature_gaps: Sequence[str],
+        eval_budget: float,
     ) -> None:
+        started = self._monotonic()
         spec = version.spec or {}
         codes = list((spec.get("universe") or {}).get("codes") or [])
         if not codes:
             return
         version_id = version.id
+        hhmm = _cn_hhmm(now)
 
         # 总闸第 2/3 层：kill_switch / account_switch → 整版本只累计 skip，不评估
         if kill_switch:
@@ -448,7 +584,7 @@ class StrategyRuleRunner:
                 count=len(codes),
                 first_at=now,
                 last_at=now,
-                sample={"codes": len(codes)},
+                sample=truncate_skip_sample({"codes": len(codes)}),
                 now=now,
             )
             return
@@ -464,17 +600,23 @@ class StrategyRuleRunner:
                 count=len(codes),
                 first_at=now,
                 last_at=now,
-                sample={"codes": len(codes)},
+                sample=truncate_skip_sample({"codes": len(codes)}),
                 now=now,
             )
             return
 
         entry = spec.get("entry") or {}
         when = entry.get("when")
+        entry_window = entry.get("window")
         entry_cooldown = int(entry.get("cooldown_seconds") or 0)
         exit_spec = spec.get("exit") or {}
         exit_when = exit_spec.get("when") if isinstance(exit_spec, dict) else None
         exit_time = exit_spec.get("time") if isinstance(exit_spec, dict) else None
+        exit_cooldown = int(exit_spec.get("cooldown_seconds") or 0) if isinstance(
+            exit_spec, dict
+        ) else 0
+        in_window = in_entry_window(entry_window, hhmm) if entry_window else False
+        exit_time_due = exit_time is not None and hhmm >= str(exit_time)
 
         observation = await repo.fetch_shadow_observation(version_id)
         if observation is None:
@@ -511,8 +653,17 @@ class StrategyRuleRunner:
         hot_skips: dict[str, int] = {}
         tick_evals = 0
         used_codes = 0
+        window_closed_codes: list[str] = []
+        deferred_eval = False
+
+        # 633 温度快照缺失：不补 0，记录 gap（仅当本拍有有效评估代码时计入）
+        def _temperature_missing() -> bool:
+            return bool(temperature_gaps)
 
         for code in codes:
+            if self._monotonic() - started > eval_budget:
+                deferred_eval = True
+                break
             code_str = str(code)
             latest = ring.latest(code_str)
             if latest is None:
@@ -552,20 +703,23 @@ class StrategyRuleRunner:
             feature_frames: list[FeatureFrame] = [
                 feature_frame_from_ring_entry(item) for item in frames
             ]
-            features = compute_features(code_str, now, feature_frames, temperature=None)
-            outcome = condition_outcome(when, features) if when is not None else "false"
+            code_temperature = self._temperature_for_code(temperature, code_str)
+            features = compute_features(
+                code_str, now, feature_frames, temperature=code_temperature
+            )
 
+            outcome = condition_outcome(when, features) if when is not None else "false"
             # 退出条件在影子里同样只判不产生意图（§6.2 shadow 例外）
             exit_outcome = "false"
             if exit_when is not None:
                 exit_outcome = condition_outcome(exit_when, features)
-            trigger_leg: str | None = None
-            if outcome == "true":
-                trigger_leg = SHADOW_SIGNAL_LEG
-            elif exit_outcome == "true":
-                trigger_leg = "s"
 
-            if "unknown" in (outcome, exit_outcome):
+            unknown = False
+            if in_window and when is not None and outcome == "unknown":
+                unknown = True
+            if exit_when is not None and exit_outcome == "unknown":
+                unknown = True
+            if unknown:
                 skipped_this_tick["feature_unknown"] = (
                     skipped_this_tick.get("feature_unknown", 0) + 1
                 )
@@ -575,16 +729,39 @@ class StrategyRuleRunner:
                     trade_date=trade_date,
                     reason="feature_unknown",
                     now=now,
-                    sample={"code": code_str},
+                    sample={
+                        "code": code_str,
+                        "missing": sorted(
+                            name
+                            for name, value in features.items()
+                            if value is None and name in {"market_temperature_score",
+                                                          "sector_temperature_score",
+                                                          "stock_microstructure_score"}
+                        ),
+                    },
                 )
+
+            # 入场仅在 entry.window 内评估（与 RuleReplayStrategy 同一窗口口径）
+            if not in_window:
+                window_closed_codes.append(code_str)
+            entry_trigger = in_window and outcome == "true"
+            exit_trigger = (exit_when is not None and exit_outcome == "true") or (
+                exit_time_due and exit_time is not None
+            )
+            trigger_leg: str | None = None
+            if entry_trigger:
+                trigger_leg = SHADOW_SIGNAL_LEG
+            elif exit_trigger:
+                trigger_leg = "s"
             if trigger_leg is None:
                 continue
 
-            # 冷却：仅当上次影子触发写信号时更新过 last_shadow_at
+            # 冷却：按腿取对应冷却窗口（影子共享 last_shadow_at 一列，注明口径）
+            cooldown = entry_cooldown if trigger_leg == SHADOW_SIGNAL_LEG else exit_cooldown
             state = code_states.get(code_str)
-            if state is not None and state.last_shadow_at is not None:
+            if state is not None and state.last_shadow_at is not None and cooldown > 0:
                 elapsed = (now - _aware(state.last_shadow_at)).total_seconds()
-                if elapsed < entry_cooldown:
+                if elapsed < cooldown:
                     skipped_this_tick["cooldown"] = skipped_this_tick.get("cooldown", 0) + 1
                     await self._record_skip(
                         repo,
@@ -596,11 +773,8 @@ class StrategyRuleRunner:
                     )
                     continue
 
-            # 每日每版本影子信号上限（超额只累计 triggers，不落行）
+            # 每日每版本影子信号上限：达到后不再落行、也不虚增 trigger 计数
             if triggers_today >= max_signals:
-                triggers += 1
-                triggers_today += 1
-                shadow_triggers_day += 1
                 skipped_this_tick["shadow_cap"] = skipped_this_tick.get("shadow_cap", 0) + 1
                 hot_skips["shadow_cap"] = hot_skips.get("shadow_cap", 0) + 1
                 await self._record_skip(
@@ -627,16 +801,43 @@ class StrategyRuleRunner:
                 fire_seq=fire_seq,
                 leg=trigger_leg,
             )
+            market_value = (
+                _score_for(temperature.get("market_temperature_score"), code_str)
+                if temperature is not None
+                else None
+            )
+            sector_value = (
+                _score_for(temperature.get("sector_temperature_score"), code_str)
+                if temperature is not None
+                else None
+            )
+            stock_value = (
+                _score_for(temperature.get("stock_microstructure_score"), code_str)
+                if temperature is not None
+                else None
+            )
+            if stock_value is None:
+                # 无 633 provider 时个股微观分仍由回放/实时同源的可见帧纯函数算出
+                stock_value = features.get("stock_microstructure_score")
+                if isinstance(stock_value, Decimal):
+                    stock_value = str(stock_value)
+            market_ctx: dict[str, Any] = {
+                "market_temperature_score": market_value,
+                "sector_temperature_score": sector_value,
+                "stock_microstructure_score": stock_value,
+                "feature_catalog_version": FEATURE_CATALOG_VERSION,
+                "dsl_version": DSL_VERSION,
+                "frame_lookback_seconds": float(settings.strategy_frame_lookback_seconds),
+                "temperature_source": (
+                    (temperature.get("source") if isinstance(temperature, Mapping) else None)
+                    or ("unavailable" if temperature is None else "633")
+                ),
+                "temperature_gaps": list(temperature_gaps),
+            }
             snapshot = build_shadow_snapshot(
                 quote=_quote_snapshot(latest),
                 features=features,
-                market_ctx={
-                    "market_temperature_score": None,
-                    "sector_temperature_score": None,
-                    "feature_catalog_version": FEATURE_CATALOG_VERSION,
-                    "dsl_version": DSL_VERSION,
-                    "frame_lookback_seconds": float(settings.strategy_frame_lookback_seconds),
-                },
+                market_ctx=market_ctx,
                 decision={
                     "leg": trigger_leg,
                     "rule_key": rule.rule_key,
@@ -673,20 +874,54 @@ class StrategyRuleRunner:
             triggers_today += 1
             shadow_triggers_day += 1
 
-        # 覆盖秒数：本拍有效评估代码数 × 间隔上限
+        if window_closed_codes:
+            skipped_this_tick["window_closed"] = len(window_closed_codes)
+            await repo.add_skip_stat(
+                version_id=version_id,
+                trade_date=trade_date,
+                reason="window_closed",
+                count=len(window_closed_codes),
+                first_at=now,
+                last_at=now,
+                sample=truncate_skip_sample(
+                    {
+                        "codes": window_closed_codes[:5],
+                        "count": len(window_closed_codes),
+                        "now": hhmm,
+                        "window": entry_window,
+                    }
+                ),
+                now=now,
+            )
+
+        if used_codes > 0 and _temperature_missing():
+            gaps_count += 1
+            gap_ticks_day += 1
+            hot_skips["temperature_gap"] = hot_skips.get("temperature_gap", 0) + 1
+
+        # 覆盖秒数：墙钟口径——本拍有效评估代码>0 时累计一个拍间隔（不乘代码数，§5.4 30 分钟口径）
         if used_codes > 0:
-            covered_seconds += used_codes * max(interval_seconds, 1)
+            covered_seconds += max(interval_seconds, 1)
             last_eval_at = now
         evaluations_day = int(evaluations_day)
         gap_ticks_day = int(gap_ticks_day)
+        elapsed_ms = round(max(0.0, self._monotonic() - started) * 1000.0)
+        duration_total += elapsed_ms
+        duration_max = max(duration_max, elapsed_ms)
+        if deferred_eval:
+            stats.deferred_versions += 1
 
         # 资格判定（§5.4）：covered_seconds / evaluations / invariant_errors==0 / 门槛有效
-        gate_valid = False
         gate = await repo.fetch_latest_replay_gate(version_id)
-        if gate is not None and gate.conclusion_allowed:
-            gate_valid = gate_is_valid(
-                gate.created_at, now, int(settings.strategy_gate_valid_days)
+        gate_valid = bool(
+            gate is not None
+            and gate_is_active(
+                gate.created_at,
+                bool(gate.conclusion_allowed),
+                now,
+                int(settings.strategy_gate_valid_days),
             )
+        )
         if (
             qualified_at is None
             and gate_valid
@@ -718,7 +953,7 @@ class StrategyRuleRunner:
             rejects_autostop=rejects_autostop,
             rejects_other=rejects_other,
             evaluations=evaluations_day,
-            evaluated_codes=max(evaluated_codes_day, used_codes),
+            evaluated_codes=evaluated_codes_day + used_codes,
             gap_ticks=gap_ticks_day,
             shadow_evals=shadow_evals_day,
             shadow_triggers=shadow_triggers_day,
@@ -750,7 +985,7 @@ class StrategyRuleRunner:
             count=1,
             first_at=now,
             last_at=now,
-            sample=dict(sample) if sample else None,
+            sample=truncate_skip_sample(sample) if sample else None,
             now=now,
         )
 

@@ -376,7 +376,7 @@ CODE_HINT: dict[str, str] = {
     "strategy.rule.version_limit": "该规则版本数已达上限 20：不能再建新版本",
     "strategy.rule.validation_failed": "校验未通过：看 fact.errors 的 code/path/message 逐项修改草稿后再 strategy_rule_validate",
     "strategy.rule.forbidden": "调用者身份不完整，无法访问策略规则",
-    "state.invalid_transition": "状态迁移不允许：S1 仅 draft 可存草稿/校验；validated 及以上不能改草稿",
+    "state.invalid_transition": "状态迁移不允许：draft 才可存草稿/校验、validated 及以上不能改草稿；回放门槛仅允许 validated/replay_checked/shadow/paused/auto_stopped 重跑（draft/retired/active 拒绝）",
     "binding.agent_not_bound": "所选 agent 不存在、已删除或未绑定到该账户：先绑定或换账户/agent",
     "strategy.account_switch_forbidden": "agent 不能修改账户策略开关；由 owner 或管理员设置",
     "strategy.account_switch.invalid_reason": "reason 需为不超过 500 字的文本",
@@ -387,8 +387,10 @@ CODE_HINT: dict[str, str] = {
     "strategy.signal.invalid_filter": "signals 过滤参数非法：status 取 claimed/shadow/placed/rejected/error，mode 取 live/shadow，trade_date 为 YYYY-MM-DD",
     "strategy.gate.invalid_request": "start_date/end_date 需为 YYYY-MM-DD 且 start ≤ end",
     "strategy.gate.invalid_range": "回放区间非法：起始日晚于结束日",
+    "strategy.gate.no_trading_days": "回放区间内没有交易日：换 start_date/end_date 或核对交易日历",
+    "strategy.gate.spec_hash_mismatch": "rule_spec 与版本 spec_hash 不一致：先重新校验并保存草稿，再重跑回放门槛",
     "strategy.gate.range_too_wide": "回放区间超过 36 个自然日：缩小 start_date/end_date（缺省为最近 20 个交易日）",
-    "strategy.gate.invalid_config": "config 覆盖项含未知键或 account_rules（门槛自动取账户规则）：只允许 initial_capital/max_book_age_seconds/max_quote_age_seconds/decision_lag_seconds/let_ratio/queue_enabled/max_orders/market_regimes",
+    "strategy.gate.invalid_config": "门槛参数由服务端按 §5.3 固定（codes/let_ratio/queue_enabled/max_book_age_seconds/max_quote_age_seconds/max_orders/account_rules 不可由调用方覆盖）：config 请留空或省略",
 }
 
 
@@ -5660,7 +5662,7 @@ async def intraday_replay(
     "agent_id 仅 owner 可传（须已绑定账户），agent 凭证下恒取自身。"
     "返回：fact.rule（id/rule_key/name/account_id/agent_id/user_id/current_version/status=...）、"
     "fact.version（v1 草稿）、fact.versions（摘要列表）、fact.current_version、fact.auto_stop_reason、"
-    "fact.replay_gate / fact.shadow（S1 恒为 null，S2 落表）。"
+    "fact.replay_gate / fact.shadow（当前版本最新门槛与影子观察进度，未产生时为 null）。"
     "失败：strategy.admin_readonly（管理员对规则只读）、strategy.rule.account_forbidden（账户不是自己的）、"
     "strategy.account_not_found、strategy.rule_key_conflict（rule_key 已被占用）、"
     "strategy.rule.invalid_name / strategy.rule.invalid_key / binding.agent_not_bound。"
@@ -5768,7 +5770,7 @@ async def strategy_rule_validate(
     "最近自动停用原因。何时用：核对某条规则当前状态/校验结果/绑定预算版本。"
     "参数：rule_id 必填。"
     "返回：fact.rule、fact.version（当前版本完整 spec 与 validate_report）、fact.versions（各版本摘要）、"
-    "fact.current_version、fact.auto_stop_reason、fact.replay_gate / fact.shadow（S1 恒为 null）。"
+    "fact.current_version、fact.auto_stop_reason、fact.replay_gate / fact.shadow（当前版本最新门槛与影子观察进度，未产生时为 null）。"
     "失败：strategy.rule_not_found（不存在或不在你的可见范围内，不泄露存在性）。"
 )
 async def strategy_rule_get(
@@ -5888,19 +5890,23 @@ async def strategy_rule_shadow(
 
 
 @server.tool(
-    description="启用已通过影子观察的规则版本（写）：S2 仅支持 shadow → active；"
-    "要求门槛有效 + 影子资格达标（covered_seconds≥1800、evaluations≥20、invariant_errors=0）"
-    "+ 总闸未拦截（kill_switch / 账户开关 / agent autoexec）+ 预算 active 且 binding 一致 + 未超启用上限。"
-    "何时用：strategy_rule_shadow 之后确认影子资格达标再调用；S2 只切换状态，不产生真实下单。"
-    "参数：rule_id 必填；version 必填（须为 shadow）。"
-    "返回：fact.status=active、fact.activated_at、fact.gate_expires_at、fact.shadow（资格进度）。"
+    description="启用规则版本（写）：接受 shadow / standby / auto_stopped / paused → active；"
+    "要求门槛最新一条有效且未过期（过期 409 strategy.gate_expired）+ 总闸未拦截（kill_switch / 账户开关 / "
+    "agent 存在且 active 且 autoexec_enabled）+ 预算 active 且 account/agent/打法绑定一致 + 未超启用上限 200。"
+    "仅 shadow 来源校验影子资格（covered_seconds≥1800、evaluations≥20、invariant_errors=0）；"
+    "standby/paused/auto_stopped 恢复按设计不要求影子资格。"
+    "同规则其它 active 版本自动降级为 standby（S2 只改状态，不撤单不产生真实下单，撤在途留给 S3）。"
+    "何时用：shadow 资格达标后，或恢复 standby/paused/auto_stopped 版本时。"
+    "参数：rule_id 必填；version 必填（须为 shadow/standby/auto_stopped/paused）。"
+    "返回：fact.status=active、fact.activated_at、fact.gate_expires_at、fact.shadow（影子资格进度）。"
     "失败：strategy.feature_disabled 503、strategy.admin_readonly、state.invalid_transition、"
-    "strategy.gate_expired、strategy.switch_blocked（总闸，detail.blocked）、"
-    "strategy.state_conflict（影子资格未达/预算不可用/超上限，detail.unmet 列出未满足项）。"
+    "strategy.gate_expired、strategy.switch_blocked（总闸，detail.blocked 含 kill_switch/account_switch/"
+    "agent_missing/agent_deleted/agent_inactive/autoexec_disabled）、"
+    "strategy.state_conflict（影子资格未达/预算不可用/绑定不一致/超上限，detail.unmet 列出未满足项）。"
 )
 async def strategy_rule_activate(
     rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
-    version: Annotated[int, Field(description="版本号（须为 shadow）", ge=1)],
+    version: Annotated[int, Field(description="版本号（须为 shadow/standby/auto_stopped/paused）", ge=1)],
 ) -> dict[str, Any]:
     try:
         return await _request(

@@ -1,8 +1,10 @@
 """策略规则回放门槛用例（item 640 S2，设计 §5.3 / §9.1 #9、#10）。
 
 - `RecordReplayGate`：调 636 盘中回放（`strategy.kind="rule"`）→ 三条件判定 → append-only
-  写 `strategy_replay_gate` → 通过时版本 `validated → replay_checked`，失败留 `validated`
-  并返回 200 + `conclusion_allowed=false` + `reason_code`（不是错误）。
+  写 `strategy_replay_gate`。仅 `validated` 在门槛通过时转 `replay_checked`；失败（以及
+  `replay_checked/shadow/paused/auto_stopped` 重跑）保持原状态、只更新版本 `replay_gate_id`
+  指向最新一条记录；返回 200 + `conclusion_allowed` + `reason_code`（不是错误）。
+  门槛窗口与回放参数固定为 §5.3 口径，API 调用方不可覆盖（`config` 只接受空对象）。
 - `GetReplayGate`：读最新门槛记录 + 636 summary/gap + 有效期。
 
 636 回放经端口 `RuleReplayPort` 注入（实现见 `strategy/infrastructure/rule_replay_adapter.py`），
@@ -36,9 +38,10 @@ from app.strategy.domain.errors import (
 from app.strategy.domain.rule_gate import (
     evaluate_replay_gate,
     gate_expires_at,
-    gate_is_valid,
+    gate_is_active,
 )
-from app.strategy.domain.rule_state import RuleStateInvalidTransition
+from app.strategy.domain.rule_spec import spec_hash
+from app.strategy.domain.rule_state import RuleStateInvalidTransition, can_rerun_gate
 
 REPLAY_GATE_EVIDENCE = "strategy_replay_gate: 636 intraday-replay/1（三条件判定 + 30 天有效期）"
 
@@ -48,19 +51,7 @@ MAX_GATE_RANGE_DAYS = 36
 #: 默认窗口向前找交易日时的自然日回溯（20 个交易日 ≈ 28–30 自然日，留足长假余量）
 _TRADING_DAY_LOOKBACK_DAYS = 60
 
-#: 调用方可在 config 里覆盖的 636 回放参数；`account_rules` 恒由用例按账户规则注入，不接受覆盖。
-_ALLOWED_CONFIG_OVERRIDES = frozenset(
-    {
-        "initial_capital",
-        "max_book_age_seconds",
-        "max_quote_age_seconds",
-        "decision_lag_seconds",
-        "let_ratio",
-        "queue_enabled",
-        "max_orders",
-        "market_regimes",
-    }
-)
+#: §5.3 固定门槛参数：全部由用例按设计口径写入，API 调用方不可覆盖（防止削弱门槛）。
 _DEFAULT_GATE_CONFIG: dict[str, Any] = {
     "let_ratio": 1.0,
     "queue_enabled": True,
@@ -144,7 +135,12 @@ class RecordReplayGate:
         version_row = await self._repo.fetch_version(rule_id, version)
         if version_row is None:
             raise RuleVersionNotFound(f"策略规则 {rule_id} 版本 {version} 不存在")
-        if version_row.status != "validated":
+        # 同版本门槛执行串行化：advisory xact lock 随事务提交/回滚释放。
+        await self._repo.acquire_version_gate_lock(version_row.id)
+        version_row = await self._repo.fetch_version(rule_id, version, for_update=True)
+        if version_row is None:
+            raise RuleVersionNotFound(f"策略规则 {rule_id} 版本 {version} 不存在")
+        if not can_rerun_gate(version_row.status):
             raise RuleStateInvalidTransition(
                 f"当前状态 {version_row.status} 不允许动作 record_gate",
                 detail={"action": "record_gate", "from": version_row.status, "to": "replay_checked"},
@@ -156,15 +152,22 @@ class RecordReplayGate:
                 code="strategy.state_conflict",
                 detail={"reason": "version.spec_missing"},
             )
+        executed_hash = spec_hash(spec)
+        if executed_hash != version_row.spec_hash:
+            raise Conflict(
+                "版本 spec 与已校验 spec_hash 不一致，需要重新校验版本",
+                code="strategy.state_conflict",
+                detail={"reason": "version.spec_hash_mismatch"},
+            )
 
         now = utcnow()
+        _validate_config_overrides(config)
         start, end, trading_days = await self._resolve_window(start_date, end_date, now)
-        overrides = _validate_config_overrides(config)
         account_rules = await self._facts.account_rules(rule.account_id)
         if account_rules is None:
             raise RuleNotFound(f"账户 {rule.account_id} 不存在")
 
-        codes = list((spec.get("universe") or {}).get("codes") or [])
+        codes = sorted((spec.get("universe") or {}).get("codes") or [])
         limits = spec.get("limits") or {}
         max_orders_per_day = int(limits.get("max_orders_per_day") or 1)
         replay_config: dict[str, Any] = {
@@ -172,7 +175,6 @@ class RecordReplayGate:
             "max_orders": max_orders_per_day * max(len(trading_days), 1),
             "account_rules": account_rules,
         }
-        replay_config.update(overrides)
 
         payload: dict[str, Any] = {
             "start_date": start.isoformat(),
@@ -182,7 +184,7 @@ class RecordReplayGate:
                 "kind": "rule",
                 "name": f"rule:{rule.rule_key}:v{version_row.version}",
                 "rule_spec": spec,
-                "spec_hash": version_row.spec_hash,
+                "spec_hash": executed_hash,
             },
             "config": replay_config,
         }
@@ -202,7 +204,7 @@ class RecordReplayGate:
             conclusion_allowed=bool(summary.get("conclusion_allowed")),
             engine_version=input_payload.get("engine_version"),
             spec_hash=input_payload.get("spec_hash"),
-            expected_spec_hash=version_row.spec_hash,
+            expected_spec_hash=executed_hash,
             data_fingerprint=data_fingerprint if isinstance(data_fingerprint, str) else None,
             closed_trades=int(summary.get("closed_trades") or 0),
         )
@@ -215,7 +217,7 @@ class RecordReplayGate:
                 conclusion_allowed=bool(summary.get("conclusion_allowed")),
                 engine_version=str(fact.get("engine_version") or ""),
                 spec_hash=input_payload.get("spec_hash"),
-                expected_spec_hash=version_row.spec_hash,
+                expected_spec_hash=executed_hash,
                 data_fingerprint=data_fingerprint if isinstance(data_fingerprint, str) else None,
                 closed_trades=int(summary.get("closed_trades") or 0),
             )
@@ -231,7 +233,7 @@ class RecordReplayGate:
             rule_id=rule.id,
             version_id=version_row.id,
             account_id=rule.account_id,
-            spec_hash=version_row.spec_hash,
+            spec_hash=executed_hash,
             engine_version=str(
                 input_payload.get("engine_version") or fact.get("engine_version") or ""
             ),
@@ -255,8 +257,11 @@ class RecordReplayGate:
             now=now,
         )
         gate_payload = gate.to_payload()
-        gate_payload["gate_valid"] = gate_is_valid(
-            gate.created_at, now, int(self._settings.strategy_gate_valid_days)
+        gate_payload["gate_valid"] = gate_is_active(
+            gate.created_at,
+            gate.conclusion_allowed,
+            now,
+            int(self._settings.strategy_gate_valid_days),
         )
         gate_payload["gate_expires_at"] = gate_expires_at(
             gate.created_at, int(self._settings.strategy_gate_valid_days)
@@ -268,7 +273,7 @@ class RecordReplayGate:
                 "version_id": updated.id,
                 "version": updated.version,
                 "status": updated.status,
-                "spec_hash": version_row.spec_hash,
+                "spec_hash": executed_hash,
                 "conclusion_allowed": evaluation.passed,
                 "reason_code": evaluation.reason_code,
                 "replay_gate": gate_payload,
@@ -379,7 +384,7 @@ class GetReplayGate:
                 as_of=now,
             )
         valid_days = int(self._settings.strategy_gate_valid_days)
-        valid = gate.conclusion_allowed and gate_is_valid(gate.created_at, now, valid_days)
+        valid = gate_is_active(gate.created_at, gate.conclusion_allowed, now, valid_days)
         expires_at = gate_expires_at(gate.created_at, valid_days).isoformat()
         payload = gate.to_payload()
         payload["gate_valid"] = valid
@@ -402,6 +407,7 @@ class GetReplayGate:
         )
 
 
+#: 兼容保留：空 dict 合法；任何字段都由服务端按 §5.3 固定口径注入，调用方不可覆盖。
 def _validate_config_overrides(config: Mapping[str, Any] | None) -> dict[str, Any]:
     if config is None:
         return {}
@@ -411,19 +417,13 @@ def _validate_config_overrides(config: Mapping[str, Any] | None) -> dict[str, An
             code="strategy.gate.invalid_config",
             detail={"field": "config"},
         )
-    unknown = sorted(set(config) - _ALLOWED_CONFIG_OVERRIDES)
-    if unknown:
+    if config:
         raise InvalidArgument(
-            f"config 不允许字段：{', '.join(unknown)}（account_rules 由账户规则自动注入）",
+            "门槛回放参数由服务端按 §5.3 固定口径注入（config 不接受覆盖，传空对象或省略）",
             code="strategy.gate.invalid_config",
-            detail={"unknown_fields": unknown},
+            detail={"fields": sorted(str(key) for key in config)},
         )
-    if "account_rules" in config:
-        raise InvalidArgument(
-            "config.account_rules 由服务端按账户规则注入，不接受调用方传入",
-            code="strategy.gate.invalid_config",
-        )
-    return dict(config)
+    return {}
 
 
 def _decimal_or_none(value: Any) -> Any:

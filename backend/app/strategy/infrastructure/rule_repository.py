@@ -16,13 +16,14 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, func, select, update
+from sqlalchemy import ColumnElement, func, null, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.infrastructure.models import Agent
 from app.shared.infra.models import ConfigEntry
+from app.shared.kernel.errors import Conflict
 from app.strategy.domain.errors import RuleKeyConflict
 from app.strategy.domain.rule import (
     StrategyAccountSwitch,
@@ -36,7 +37,7 @@ from app.strategy.domain.rule_gate import (
     StrategyShadowObservation,
     StrategySignal,
 )
-from app.strategy.domain.rule_state import next_status
+from app.strategy.domain.rule_state import can_rerun_gate, next_status
 from app.strategy.infrastructure.models import (
     StrategyAccountSwitchRow,
     StrategyCodeStateRow,
@@ -342,7 +343,8 @@ class SqlRuleRepository:
                 .with_for_update()
             )
         ).scalar_one()
-        if current_version is not None:
+        if current_version is not None and current_version > row.current_version:
+            # 当前版本只增不减：旧版本进影子/启用不得把 v2 草稿镜像回退成 v1。
             row.current_version = current_version
         if status is not None:
             row.status = status
@@ -623,6 +625,13 @@ class SqlRuleRepository:
         row = await self._session.get(StrategyReplayGateRow, gate_id)
         return _to_gate(row) if row is not None else None
 
+    async def acquire_version_gate_lock(self, version_id: int) -> None:
+        """同版本门槛执行串行化：advisory xact lock 随事务提交/回滚自动释放。"""
+        await self._session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": f"strategy-rule-gate:{version_id}"},
+        )
+
     async def record_replay_gate_result(
         self,
         *,
@@ -631,7 +640,13 @@ class SqlRuleRepository:
         passed: bool,
         now: datetime,
     ) -> StrategyRuleVersion:
-        """门槛记录落库后回写版本：通过转 `replay_checked`，失败保持原状态。"""
+        """门槛记录落库后回写版本。
+
+        - 仅 `validated` 且门槛通过时转 `replay_checked`；其余可重跑状态保持原状态。
+        - `replay_gate_id` 始终指向最新一条记录（无论通过/失败）。
+        - 只有本次 gate 是版本最新一条、且状态仍允许重跑时才回写；并发/被更新的
+          执行（旧结果）直接 409 `strategy.state_conflict`，不能覆盖较新的结果。
+        """
         row = (
             await self._session.execute(
                 select(StrategyRuleVersionRow)
@@ -639,7 +654,30 @@ class SqlRuleRepository:
                 .with_for_update()
             )
         ).scalar_one()
-        if passed:
+        if not can_rerun_gate(row.status):
+            raise Conflict(
+                "版本状态已变化，门槛结果未回写",
+                code="strategy.state_conflict",
+                detail={"reason": "version.status_changed", "status": row.status},
+            )
+        latest_gate_id = (
+            await self._session.execute(
+                select(func.max(StrategyReplayGateRow.id)).where(
+                    StrategyReplayGateRow.version_id == version_id
+                )
+            )
+        ).scalar_one()
+        if latest_gate_id != gate_id:
+            raise Conflict(
+                "已有更新的门槛记录，旧结果不回写",
+                code="strategy.state_conflict",
+                detail={
+                    "reason": "gate.superseded",
+                    "gate_id": gate_id,
+                    "latest_gate_id": latest_gate_id,
+                },
+            )
+        if passed and row.status == "validated":
             row.status = next_status(row.status, "record_gate")
         row.replay_gate_id = gate_id
         row.updated_at = now
@@ -1018,7 +1056,9 @@ class SqlRuleRepository:
         sample: Mapping[str, Any] | None,
         now: datetime,
     ) -> None:
-        """skip 聚合：`count += count`、`last_at = last_at`（sample 保留首次）。"""
+        """skip 聚合：`count += count`、`last_at = last_at`、`sample` 保存最近一次上下文。"""
+        # JSONB 列直接传 None 会写成 JSON `null`（非 SQL NULL），coalesce 会误保留成 null；
+        # 因此缺样本时显式写 SQL NULL，让 coalesce 回退到旧样本。
         stmt = pg_insert(StrategySkipStatRow).values(
             version_id=version_id,
             trade_date=trade_date,
@@ -1026,7 +1066,7 @@ class SqlRuleRepository:
             count=count,
             first_at=first_at,
             last_at=last_at,
-            sample=sample,
+            sample=null() if sample is None else sample,
             updated_at=now,
         )
         stmt = stmt.on_conflict_do_update(
@@ -1038,7 +1078,8 @@ class SqlRuleRepository:
             set_={
                 "count": StrategySkipStatRow.count + stmt.excluded.count,
                 "last_at": stmt.excluded.last_at,
-                "sample": func.coalesce(StrategySkipStatRow.sample, stmt.excluded.sample),
+                # §8.3：sample 保存**最近一次**上下文（调用方已保证 ≤2KB）；新样本缺失时才保留旧样本。
+                "sample": func.coalesce(stmt.excluded.sample, StrategySkipStatRow.sample),
                 "updated_at": stmt.excluded.updated_at,
             },
         )
@@ -1090,16 +1131,13 @@ class SqlRuleRepository:
         await self._session.refresh(row)
         return _to_version(row)
 
-    async def count_active_versions(self) -> int:
-        return int(
-            (
-                await self._session.execute(
-                    select(func.count())
-                    .select_from(StrategyRuleVersionRow)
-                    .where(StrategyRuleVersionRow.status == "active")
-                )
-            ).scalar_one()
+    async def count_active_versions(self, *, exclude_rule_id: int | None = None) -> int:
+        stmt = select(func.count()).select_from(StrategyRuleVersionRow).where(
+            StrategyRuleVersionRow.status == "active"
         )
+        if exclude_rule_id is not None:
+            stmt = stmt.where(StrategyRuleVersionRow.rule_id != exclude_rule_id)
+        return int((await self._session.execute(stmt)).scalar_one())
 
     async def activate_version(
         self, *, version_id: int, now: datetime
@@ -1117,6 +1155,22 @@ class SqlRuleRepository:
         row.auto_stop_reason = None
         row.auto_stop_detail = None
         row.updated_at = now
+        await self._session.flush()
+        # §5.2 #7：同规则其它 active 版本降级为 standby（S3 执行层再 best-effort 撤其未成交 BUY）。
+        others = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow)
+                .where(
+                    StrategyRuleVersionRow.rule_id == row.rule_id,
+                    StrategyRuleVersionRow.status == "active",
+                    StrategyRuleVersionRow.id != row.id,
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+        for other in others:
+            other.status = "standby"
+            other.updated_at = now
         await self._session.flush()
         await self.update_rule_mirror(
             row.rule_id,

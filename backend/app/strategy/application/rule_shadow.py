@@ -2,7 +2,9 @@
 
 - `EnterShadow`（#11）：`replay_checked → shadow`，门槛有效才允许；重置影子观测起点。
 - `GetShadow`（#12）：影子观测与资格进度（四项），配置不一致时 gap 标明。
-- `ActivateRule`（#13）：`shadow → active`（S2 只支持从 shadow 启用）；门槛/影子资格/总闸/预算/上限全过才转。
+- `ActivateRule`（#13）：`shadow/standby/auto_stopped/paused → active`（§5.2 #7）；
+  门槛仍有效 + 总闸（含 agent 状态/autoexec）+ 预算 active 且归属/打法绑定一致 + 全局上限；
+  仅 `shadow` 来源需要影子资格达标；同一规则其它 active 版本在激活时降级为 standby。
 - `ListSignals`（#18）：信号列表（status/mode/code/trade_date/limit/offset），按可见性过滤。
 
 影子与门槛用例都不调用任何下单/冻结/撤单接口。
@@ -19,7 +21,6 @@ from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
 from app.strategy.application.journal import JournalViewer
 from app.strategy.application.rule_lifecycle import _WriteAuth
-from app.strategy.application.rule_replay import _parse_date
 from app.strategy.application.rules import (
     DEFAULT_LIST_LIMIT,
     RuleFactsPort,
@@ -55,6 +56,29 @@ VALID_SIGNAL_STATUSES = frozenset({"claimed", "shadow", "placed", "rejected", "e
 VALID_SIGNAL_MODES = frozenset({"live", "shadow"})
 
 
+def _parse_signal_date(value: Any) -> date | None:
+    """信号列表的 trade_date 过滤：非法值统一报 `strategy.signal.invalid_filter`。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            pass
+    raise InvalidArgument(
+        "trade_date 必须是 YYYY-MM-DD 日期",
+        code="strategy.signal.invalid_filter",
+        detail={"field": "trade_date"},
+    )
+
+
 def _ensure_feature_enabled(settings: Settings) -> None:
     if not settings.strategy_rules_enabled:
         raise FeatureDisabled(
@@ -69,12 +93,11 @@ def _gate_progress(
     """返回 (valid, expires_at, unmet_code)。"""
     if gate is None:
         return False, None, "gate.missing"
+    valid_days = int(settings.strategy_gate_valid_days)
+    expires = gate_expires_at(gate.created_at, valid_days)
     if not gate.conclusion_allowed:
-        return False, gate_expires_at(gate.created_at, int(settings.strategy_gate_valid_days)), (
-            "gate.not_passed"
-        )
-    expires = gate_expires_at(gate.created_at, int(settings.strategy_gate_valid_days))
-    valid = gate_is_valid(gate.created_at, now, int(settings.strategy_gate_valid_days))
+        return False, expires, "gate.not_passed"
+    valid = gate_is_valid(gate.created_at, now, valid_days)
     return valid, expires, (None if valid else "gate.expired")
 
 
@@ -240,7 +263,7 @@ def _shadow_unmet(
 
 
 class ActivateRule:
-    """#13：启用（S2 只支持 `shadow → active`）。"""
+    """#13：启用（`shadow/standby/auto_stopped/paused → active`，§5.2 #7）。"""
 
     def __init__(
         self,
@@ -269,13 +292,9 @@ class ActivateRule:
         if version_row.status not in ACTIVATE_SOURCES:
             # 非可启用状态（draft/validated/replay_checked/active/retired）→ 409 invalid_transition
             next_status(version_row.status, "activate")
-        if version_row.status != "shadow":
-            raise StateConflict(
-                f"当前状态 {version_row.status} 的启用不在 S2 范围（仅支持从 shadow 启用）",
-                detail={"unmet": ["activate.source_unsupported"], "from": version_row.status},
-            )
+        from_shadow = version_row.status == "shadow"
 
-        # 1) 门槛仍有效（§5.3）
+        # 1) 门槛仍有效（§5.3；四来源都需要）
         gate = await self._repo.fetch_latest_replay_gate(version_row.id)
         gate_valid, expires_at, gate_unmet = _gate_progress(gate, now, self._settings)
         if gate_unmet == "gate.expired":
@@ -292,18 +311,20 @@ class ActivateRule:
                 detail={"unmet": [gate_unmet or "gate.missing"]},
             )
 
-        # 2) 影子资格（§5.4 四项）
+        # 2) 影子资格（§5.4 四项）：仅从 shadow 启用的版本需要；standby/paused/auto_stopped
+        #    是已启用过的版本回到 active，不重新要求影子资格。
         observation = await self._repo.fetch_shadow_observation(version_row.id)
-        unmet = _shadow_unmet(
-            observation,
-            min_seconds=int(self._settings.strategy_shadow_min_seconds),
-            min_evals=int(self._settings.strategy_shadow_min_evals),
-        )
-        if unmet:
-            raise StateConflict(
-                "影子观察未达资格，不能启用",
-                detail={"unmet": unmet},
+        if from_shadow:
+            unmet = _shadow_unmet(
+                observation,
+                min_seconds=int(self._settings.strategy_shadow_min_seconds),
+                min_evals=int(self._settings.strategy_shadow_min_evals),
             )
+            if unmet:
+                raise StateConflict(
+                    "影子观察未达资格，不能启用",
+                    detail={"unmet": unmet},
+                )
 
         # 3) 总闸（§5.5 第 2–4 层；第 1 层已由 _ensure_feature_enabled 检查）
         blocked: list[str] = []
@@ -312,8 +333,18 @@ class ActivateRule:
         switch = await self._repo.get_account_switch(rule.account_id)
         if switch is not None and switch.enabled:
             blocked.append("account_switch")
-        agent = await self._facts.agent_snapshot(rule.agent_id)
-        if agent is not None and not bool(agent.get("autoexec_enabled")):
+        agent = (
+            await self._facts.agent_snapshot(rule.agent_id)
+            if rule.agent_id is not None
+            else None
+        )
+        if agent is None:
+            blocked.append("agent_missing")
+        elif agent.get("deleted_at") is not None:
+            blocked.append("agent_deleted")
+        elif str(agent.get("status") or "") != "active":
+            blocked.append("agent_inactive")
+        elif not bool(agent.get("autoexec_enabled")):
             blocked.append("autoexec_disabled")
         if blocked:
             raise SwitchBlocked(
@@ -321,7 +352,7 @@ class ActivateRule:
                 detail={"blocked": blocked, "unmet": blocked},
             )
 
-        # 4) 试验预算 active 且 binding 一致（§5.5 第 5 层）
+        # 4) 试验预算 active 且 binding 一致（§5.5 第 5 层；账户/agent/打法版本全部对齐）
         budget_id = version_row.trial_budget_id
         budget = await self._facts.budget_snapshot(budget_id) if budget_id is not None else None
         if budget is None:
@@ -333,7 +364,9 @@ class ActivateRule:
         if budget.get("status") != "active":
             budget_unmet.append("budget.inactive")
         if (
-            budget.get("playbook_key") != version_row.playbook_key
+            budget.get("account_id") != rule.account_id
+            or budget.get("agent_id") != rule.agent_id
+            or budget.get("playbook_key") != version_row.playbook_key
             or int(budget.get("playbook_version") or 0) != int(version_row.playbook_version or 0)
         ):
             budget_unmet.append("budget.mismatch")
@@ -343,9 +376,9 @@ class ActivateRule:
                 detail={"unmet": budget_unmet, "budget_id": budget_id},
             )
 
-        # 5) 全局上限
+        # 5) 全局上限：同规则已有 active 版本会在激活时降级为 standby，不占净新增名额。
         max_active = int(self._settings.strategy_max_active_versions)
-        if await self._repo.count_active_versions() >= max_active:
+        if await self._repo.count_active_versions(exclude_rule_id=rule.id) >= max_active:
             raise StateConflict(
                 f"已达启用版本上限 {max_active}",
                 detail={"unmet": ["activate.max_active_versions"], "max_active_versions": max_active},
@@ -419,7 +452,7 @@ class ListSignals:
                 code="strategy.signal.invalid_filter",
                 detail={"field": "mode"},
             )
-        day: date | None = _parse_date(trade_date, "trade_date")
+        day: date | None = _parse_signal_date(trade_date)
         code_filter = code.strip().upper() if isinstance(code, str) and code.strip() else None
         items, total = await self._repo.list_signals(
             version_id=version_row.id,

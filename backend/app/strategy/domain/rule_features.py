@@ -18,6 +18,15 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from app.marketdata.domain.market_temperature import (
+    MICRO_DEFAULT_WINDOW_SECONDS,
+    TempBook,
+    TempTick,
+    compute_microstructure,
+    stock_microstructure_score_from_micro,
+)
+from app.marketdata.domain.models import DepthLevel
+
 FEATURE_CATALOG_VERSION = "strategy-features.v1"
 
 _RETURN_QUANT = Decimal("0.000001")
@@ -135,6 +144,11 @@ class FeatureFrame:
     ask1: Decimal | None = None
     book_imbalance: Decimal | None = None
     spread_bps: Decimal | None = None
+    #: 当日累计成交额（633 微观结构用；缺失保持 None，不伪造 0）。
+    amount: Decimal | None = None
+    #: 盘口档位 (price, qty)，用于 633 `compute_microstructure` 的盘口指标。
+    bids: tuple[tuple[Decimal, int], ...] = ()
+    asks: tuple[tuple[Decimal, int], ...] = ()
 
     @property
     def has_book(self) -> bool:
@@ -192,11 +206,24 @@ def feature_frame_from_book_fields(
     return bid, ask, imbalance, spread
 
 
+def _levels(raw: Any) -> tuple[tuple[Decimal, int], ...]:
+    out: list[tuple[Decimal, int]] = []
+    for level in raw or ():
+        price = _opt_decimal(getattr(level, "price", None))
+        qty = getattr(level, "qty", None)
+        if price is None or qty is None:
+            continue
+        out.append((price, int(qty)))
+    return tuple(out)
+
+
 def feature_frame_from_ring_entry(entry: Any) -> FeatureFrame:
     """实时 `RingEntry` → `FeatureFrame`（只读属性，不依赖 marketdata 模块）。"""
     tick = getattr(entry, "tick", None)
     book = getattr(entry, "book", None)
     bid1 = ask1 = imbalance = spread = None
+    bids: tuple[tuple[Decimal, int], ...] = ()
+    asks: tuple[tuple[Decimal, int], ...] = ()
     if book is not None:
         best_bid = getattr(book, "best_bid", None)
         best_ask = getattr(book, "best_ask", None)
@@ -206,6 +233,8 @@ def feature_frame_from_ring_entry(entry: Any) -> FeatureFrame:
         imbalance = raw_imb.quantize(_RATIO_QUANT) if raw_imb is not None else None
         spread = _opt_decimal(getattr(book, "spread_bps", None))
         bid1, ask1 = bid_price, ask_price
+        bids = _levels(getattr(book, "bids", ()))
+        asks = _levels(getattr(book, "asks", ()))
     if tick is not None:
         price = _opt_decimal(getattr(tick, "price", None))
         volume = getattr(tick, "volume", None)
@@ -222,6 +251,9 @@ def feature_frame_from_ring_entry(entry: Any) -> FeatureFrame:
             ask1=ask1,
             book_imbalance=imbalance,
             spread_bps=spread,
+            amount=_opt_decimal(getattr(tick, "amount", None)),
+            bids=bids,
+            asks=asks,
         )
     return FeatureFrame(
         ts=entry.ts,
@@ -229,6 +261,8 @@ def feature_frame_from_ring_entry(entry: Any) -> FeatureFrame:
         ask1=ask1,
         book_imbalance=imbalance,
         spread_bps=spread,
+        bids=bids,
+        asks=asks,
     )
 
 
@@ -237,37 +271,49 @@ def feature_frame_from_replay_frame(
     *,
     limit_up: Decimal | None = None,
     limit_down: Decimal | None = None,
+    high: Decimal | None = None,
+    low: Decimal | None = None,
 ) -> FeatureFrame:
-    """回放 `ReplayFrame` → `FeatureFrame`；日高/日低等帧里没有的字段留 None（Unknown）。"""
+    """回放 `ReplayFrame` → `FeatureFrame`。
+
+    `ReplayFrame` 本身没有日高/日低与成交额：`high`/`low` 由 `RuleReplayStrategy` 按
+    **当日已见可见帧**累计传入（as-of，不读未来）；没有就保持 None（Unknown，不伪造）。
+    """
     price = _opt_decimal(getattr(frame, "price", None))
     volume = getattr(frame, "volume", None)
     book = getattr(frame, "book", None)
     bid1 = ask1 = imbalance = spread = None
+    bids: tuple[tuple[Decimal, int], ...] = ()
+    asks: tuple[tuple[Decimal, int], ...] = ()
     if book is not None:
-        bids = getattr(book, "bids", ()) or ()
-        asks = getattr(book, "asks", ()) or ()
+        bids = _levels(getattr(book, "bids", ()))
+        asks = _levels(getattr(book, "asks", ()))
         bid = _opt_decimal(getattr(book, "bid1", None))
         ask = _opt_decimal(getattr(book, "ask1", None))
-        bid_qty = getattr(bids[0], "qty", None) if bids else None
-        ask_qty = getattr(asks[0], "qty", None) if asks else None
+        bid_qty = bids[0][1] if bids else None
+        ask_qty = asks[0][1] if asks else None
         bid1, ask1, imbalance, spread = feature_frame_from_book_fields(
             ts=frame.ts,
             bid=bid,
             ask=ask,
-            bid_qty=int(bid_qty) if bid_qty is not None else None,
-            ask_qty=int(ask_qty) if ask_qty is not None else None,
+            bid_qty=bid_qty,
+            ask_qty=ask_qty,
         )
     return FeatureFrame(
         ts=frame.ts,
         price=price if price is not None and price > 0 else None,
         volume=int(volume) if volume is not None else None,
         change_pct=_opt_decimal(getattr(frame, "change_pct", None)),
+        high=high,
+        low=low,
         limit_up=limit_up,
         limit_down=limit_down,
         bid1=bid1,
         ask1=ask1,
         book_imbalance=imbalance,
         spread_bps=spread,
+        bids=bids,
+        asks=asks,
     )
 
 
@@ -325,6 +371,43 @@ def _surge_ratio(priced: Sequence[FeatureFrame], last: FeatureFrame) -> Decimal 
     return (Decimal(recent) / Decimal(prior)).quantize(_RATIO_QUANT)
 
 
+def _stock_microstructure_score(
+    priced: Sequence[FeatureFrame],
+    visible: Sequence[FeatureFrame],
+    now: datetime,
+) -> Decimal | None:
+    """633 个股微观结构分（纯领域、严格 as-of）：回放与实时共用同一函数。"""
+    if not priced:
+        return None
+    ticks = [
+        TempTick(
+            ts=frame.ts,
+            price=frame.price if frame.price is not None else Decimal(0),
+            change_pct=frame.change_pct,
+            volume=int(frame.volume) if frame.volume is not None else 0,
+            amount=frame.amount if frame.amount is not None else Decimal(0),
+            limit_up=frame.limit_up,
+        )
+        for frame in priced
+    ]
+    books = [
+        TempBook(
+            ts=frame.ts,
+            bids=tuple(DepthLevel(price=price, qty=qty) for price, qty in frame.bids),
+            asks=tuple(DepthLevel(price=price, qty=qty) for price, qty in frame.asks),
+        )
+        for frame in visible
+        if frame.bids or frame.asks
+    ]
+    micro = compute_microstructure(
+        ticks=ticks,
+        books=books,
+        window_seconds=MICRO_DEFAULT_WINDOW_SECONDS,
+        now=now,
+    )
+    return stock_microstructure_score_from_micro(micro)
+
+
 def compute_features(
     code: str,
     now: datetime,
@@ -335,8 +418,12 @@ def compute_features(
 
     - 只使用 `frame.ts <= now` 的帧；缺数据/无法计算的特征为 `None`（Unknown，不当 0）。
     - 窗口收益率/量比与 631 `quote_stream_signals` 同口径（% 与倍）。
-    - `market_temperature_score` / `sector_temperature_score` / `stock_microstructure_score`
-      取自 `temperature` 快照（633 当前只提供市场/板块概览，缺失即 Unknown）。
+    - `market_temperature_score` / `sector_temperature_score` 取自 `temperature` 快照
+      （633 历史 as-of 未做：回放为 Unknown；实时由 runner 注入的 633 快照提供，缺失即
+      Unknown、不补 0）。
+    - `stock_microstructure_score`：优先取 `temperature` 快照里的 633 实时值；缺失时
+      直接用同一组可见帧调 633 纯函数 `compute_microstructure` + 透明折分（回放与实时
+      同一公式，严格 `ts <= now`）。
     """
     del code  # 帧已按代码切好；保留参数与设计签名一致
     visible = sorted(
@@ -371,9 +458,10 @@ def compute_features(
     features["sector_temperature_score"] = _opt_decimal(
         temp.get("sector_temperature_score")
     )
-    features["stock_microstructure_score"] = _opt_decimal(
-        temp.get("stock_microstructure_score")
-    )
+    stock_score = _opt_decimal(temp.get("stock_microstructure_score"))
+    if stock_score is None:
+        stock_score = _stock_microstructure_score(priced, visible, now)
+    features["stock_microstructure_score"] = stock_score
     return features
 
 

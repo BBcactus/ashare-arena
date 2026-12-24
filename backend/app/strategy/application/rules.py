@@ -183,6 +183,10 @@ class RuleRepositoryPort(Protocol):
 
     async def fetch_latest_replay_gate(self, version_id: int) -> StrategyReplayGate | None: ...
 
+    async def acquire_version_gate_lock(self, version_id: int) -> None:
+        """同版本门槛执行串行化（PG advisory xact lock，随事务提交/回滚释放）。"""
+        ...
+
     async def record_replay_gate_result(
         self, *, version_id: int, gate_id: int, passed: bool, now: datetime
     ) -> StrategyRuleVersion: ...
@@ -195,7 +199,7 @@ class RuleRepositoryPort(Protocol):
         self, *, version_id: int, now: datetime
     ) -> StrategyRuleVersion: ...
 
-    async def count_active_versions(self) -> int: ...
+    async def count_active_versions(self, *, exclude_rule_id: int | None = None) -> int: ...
 
     async def fetch_shadow_observation(
         self, version_id: int

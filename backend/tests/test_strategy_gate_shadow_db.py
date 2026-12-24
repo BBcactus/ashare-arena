@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import get_settings
+from app.shared.kernel.errors import Conflict
 from app.strategy.domain.rule_gate import StrategyReplayGate
 from app.strategy.infrastructure.models import (
     StrategyCodeStateRow,
@@ -340,24 +341,85 @@ async def test_repository_replay_gate_append_only_and_version_transition() -> No
     async with _seeded_schema() as (session, _engine, _schema, _v):
         repo = SqlRuleRepository(session)
         gate1 = await repo.insert_replay_gate(**_gate_payload(conclusion_allowed=False, reason_code="gate.not_allowed"))
-        gate2 = await repo.insert_replay_gate(**_gate_payload())
-        assert gate2.id > gate1.id
-        latest = await repo.fetch_latest_replay_gate(21)
-        assert latest is not None and latest.id == gate2.id
-        assert latest.created_at == NOW
         assert gate1.reason_code == "gate.not_allowed"
-        # 失败不改状态
+        latest = await repo.fetch_latest_replay_gate(21)
+        assert latest is not None and latest.id == gate1.id and latest.created_at == NOW
+        # 失败不改状态，仅记录最新 gate
         v_failed = await repo.record_replay_gate_result(
             version_id=21, gate_id=gate1.id, passed=False, now=NOW
         )
         assert v_failed.status == "validated"
         assert v_failed.replay_gate_id == gate1.id
-        # 通过 → replay_checked
+        # 通过 → validated 才转 replay_checked
+        gate2 = await repo.insert_replay_gate(**_gate_payload())
+        assert gate2.id > gate1.id
         v_passed = await repo.record_replay_gate_result(
             version_id=21, gate_id=gate2.id, passed=True, now=NOW
         )
         assert v_passed.status == "replay_checked"
         assert v_passed.replay_gate_id == gate2.id
+        # replay_checked 重跑通过：保持 replay_checked，只更新 replay_gate_id（append-only）
+        gate3 = await repo.insert_replay_gate(**_gate_payload())
+        v_rerun = await repo.record_replay_gate_result(
+            version_id=21, gate_id=gate3.id, passed=True, now=NOW
+        )
+        assert v_rerun.status == "replay_checked"
+        assert v_rerun.replay_gate_id == gate3.id
+        # 已有更新 gate，旧 gate 结果不得回写（gate.superseded）
+        with pytest.raises(Conflict) as exc_info:
+            await repo.record_replay_gate_result(
+                version_id=21, gate_id=gate2.id, passed=True, now=NOW
+            )
+        assert exc_info.value.code == "strategy.state_conflict"
+        assert exc_info.value.detail.get("reason") == "gate.superseded"
+
+        # shadow 重跑失败：保持 shadow，最新 gate 记录（gate_valid 由最新 gate 决定）
+        await session.execute(
+            sa.text("UPDATE strategy_rule_version SET status = 'shadow' WHERE id = 21")
+        )
+        gate4 = await repo.insert_replay_gate(
+            **_gate_payload(conclusion_allowed=False, reason_code="gate.not_allowed")
+        )
+        v_shadow = await repo.record_replay_gate_result(
+            version_id=21, gate_id=gate4.id, passed=False, now=NOW
+        )
+        assert v_shadow.status == "shadow"
+        assert v_shadow.replay_gate_id == gate4.id
+        assert (await repo.fetch_latest_replay_gate(21)).id == gate4.id
+
+        # paused 重跑通过：保持 paused
+        await session.execute(
+            sa.text("UPDATE strategy_rule_version SET status = 'paused' WHERE id = 21")
+        )
+        gate5 = await repo.insert_replay_gate(**_gate_payload())
+        v_paused = await repo.record_replay_gate_result(
+            version_id=21, gate_id=gate5.id, passed=True, now=NOW
+        )
+        assert v_paused.status == "paused"
+        assert v_paused.replay_gate_id == gate5.id
+
+        # active/draft/retired 拒绝重跑回写
+        for rejected_status in ("active", "draft", "retired"):
+            await session.execute(
+                sa.text("UPDATE strategy_rule_version SET status = :s WHERE id = 21"),
+                {"s": rejected_status},
+            )
+            gate_bad = await repo.insert_replay_gate(**_gate_payload())
+            with pytest.raises(Conflict) as exc_info:
+                await repo.record_replay_gate_result(
+                    version_id=21, gate_id=gate_bad.id, passed=True, now=NOW
+                )
+            assert exc_info.value.detail.get("reason") == "version.status_changed"
+            await session.execute(
+                sa.text(
+                    "SELECT status FROM strategy_rule_version WHERE id = 21"
+                )
+            )
+            assert (
+                await session.execute(
+                    sa.text("SELECT status FROM strategy_rule_version WHERE id = 21")
+                )
+            ).scalar_one() == rejected_status
         await session.commit()
 
 
@@ -462,6 +524,22 @@ async def test_repository_signal_idempotency_and_shadow_observation() -> None:
             sample={"code": "600000"},
             now=NOW,
         )
+        # 样本取最近一次上下文：新样本覆盖旧样本
+        await repo.add_skip_stat(
+            version_id=21,
+            trade_date=NOW.date(),
+            reason="cooldown",
+            count=1,
+            first_at=NOW,
+            last_at=NOW,
+            sample={"code": "000001", "price": "10.5"},
+            now=NOW,
+        )
+        skips = await repo.list_skip_stats(21, NOW.date())
+        assert len(skips) == 1 and skips[0]["reason"] == "cooldown"
+        assert skips[0]["count"] == 2
+        assert skips[0]["sample"] == {"code": "000001", "price": "10.5"}
+        # 无新样本时保留最近一次旧样本
         await repo.add_skip_stat(
             version_id=21,
             trade_date=NOW.date(),
@@ -473,7 +551,8 @@ async def test_repository_signal_idempotency_and_shadow_observation() -> None:
             now=NOW,
         )
         skips = await repo.list_skip_stats(21, NOW.date())
-        assert len(skips) == 1 and skips[0]["reason"] == "cooldown"
+        assert skips[0]["count"] == 3
+        assert skips[0]["sample"] == {"code": "000001", "price": "10.5"}
         await repo.upsert_daily_state(
             version_id=21,
             trade_date=NOW.date(),
@@ -504,6 +583,58 @@ async def test_repository_signal_idempotency_and_shadow_observation() -> None:
             )
         ).all()
         assert rows and "claimed" in rows[0][0]
+        await session.commit()
+
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_repository_activate_demotes_other_active_and_mirror_monotonic() -> None:
+    async with _seeded_schema() as (session, _engine, _schema, _v):
+        repo = SqlRuleRepository(session)
+        # v1 已 active（作为既有激活版本），v2 处于 standby → activate
+        await session.execute(
+            sa.text("UPDATE strategy_rule_version SET status = 'active' WHERE id = 21")
+        )
+        await session.execute(
+            sa.text(
+                "INSERT INTO strategy_rule_version "
+                "(id, rule_id, version, status, spec, spec_hash, created_at, updated_at) "
+                "VALUES (22, 11, 2, 'standby', '{}'::jsonb, :h, now(), now())"
+            ),
+            {"h": "c" * 64},
+        )
+        activated = await repo.activate_version(version_id=22, now=NOW)
+        assert activated.status == "active"
+        assert activated.activated_at == NOW
+        old = await repo.fetch_version(11, 1)
+        assert old is not None and old.status == "standby"
+        rule = await repo.fetch_rule(11)
+        assert rule is not None
+        assert rule.status == "active" and rule.current_version == 2
+
+        # 镜像 current_version 只增不减：回退镜像不得把 current_version 写低
+        await repo.update_rule_mirror(11, current_version=3, status="active", now=NOW)
+        await repo.update_rule_mirror(11, current_version=2, status="active", now=NOW)
+        rule = await repo.fetch_rule(11)
+        assert rule is not None and rule.current_version == 3
+
+        # 激活另一个版本（paused）时，之前的 active v2 降级 standby
+        await session.execute(
+            sa.text("UPDATE strategy_rule_version SET status = 'paused' WHERE id = 21")
+        )
+        # 先把 v2 改回 active 可能需要另一来源：新建 v3 paused
+        await session.execute(
+            sa.text(
+                "INSERT INTO strategy_rule_version "
+                "(id, rule_id, version, status, spec, spec_hash, created_at, updated_at) "
+                "VALUES (23, 11, 3, 'paused', '{}'::jsonb, :h, now(), now())"
+            ),
+            {"h": "d" * 64},
+        )
+        v3 = await repo.activate_version(version_id=23, now=NOW)
+        assert v3.status == "active"
+        v2 = await repo.fetch_version(11, 2)
+        assert v2 is not None and v2.status == "standby"
         await session.commit()
 
 

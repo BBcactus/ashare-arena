@@ -36,6 +36,8 @@ SHADOW_SIGNAL_MODE = "shadow"
 SHADOW_SIGNAL_STATUS = "shadow"
 #: 单条 snapshot JSON 上限（字节）；超限截断 features。
 SIGNAL_SNAPSHOT_MAX_BYTES = 16 * 1024
+#: `strategy_skip_stat.sample` JSON 上限（§8.3：最近一次上下文，≤2KB）。
+SKIP_STAT_SAMPLE_MAX_BYTES = 2 * 1024
 
 #: skip 原因码（设计 §7.3 全集）；runner 与 API 共用，禁止自造同义词。
 SKIP_REASONS: tuple[str, ...] = (
@@ -105,6 +107,20 @@ def gate_is_valid(created_at: datetime | None, now: datetime, valid_days: int) -
     if created_at > now:
         return False
     return now <= gate_expires_at(created_at, valid_days)
+
+
+def gate_is_active(
+    created_at: datetime | None,
+    conclusion_allowed: bool,
+    now: datetime,
+    valid_days: int,
+) -> bool:
+    """门槛当前可用 = 最新一条门槛记录通过且仍在有效期内。
+
+    POST/GET 响应、影子进门槛、启用检查与 runner 统一走这一个口径：失败记录
+    即使时间上未过期也不算有效门槛（`conclusion_allowed=False`）。
+    """
+    return bool(conclusion_allowed) and gate_is_valid(created_at, now, valid_days)
 
 
 def signal_idempotency_key(
@@ -403,6 +419,54 @@ def build_shadow_snapshot(
     return snapshot
 
 
+def truncate_skip_sample(
+    sample: Mapping[str, Any] | None,
+    *,
+    max_bytes: int = SKIP_STAT_SAMPLE_MAX_BYTES,
+) -> dict[str, Any] | None:
+    """§8.3：`strategy_skip_stat.sample` 存最近一次上下文且 ≤2KB。
+
+    按原始键序保留能放进预算的字段；单个字段超长时字符串截断、嵌套结构降级为
+    字符串摘要，仍放不下就丢弃该字段。绝不抛异常（skip 统计不能影响评估主流程）。
+    """
+    if not sample:
+        return None
+    encoded = json.dumps(dict(sample), ensure_ascii=False, sort_keys=True, default=_json_default)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return dict(sample)
+    kept: dict[str, Any] = {}
+    truncated: list[str] = []
+    for key, value in sample.items():
+        candidate = dict(kept)
+        candidate[str(key)] = value
+        if _encoded_size(candidate) <= max_bytes:
+            kept[str(key)] = value
+            continue
+        if isinstance(value, str):
+            clipped = value
+            while len(clipped) > 8:
+                clipped = clipped[: max(8, len(clipped) // 2)]
+                candidate[str(key)] = clipped
+                if _encoded_size(candidate) <= max_bytes:
+                    kept[str(key)] = clipped
+                    truncated.append(str(key))
+                    break
+            else:
+                truncated.append(str(key))
+            continue
+        text = str(_json_default(value)) if not isinstance(value, (int, float, bool)) else str(value)
+        candidate[str(key)] = text
+        if _encoded_size(candidate) <= max_bytes:
+            kept[str(key)] = text
+        truncated.append(str(key))
+    if truncated:
+        kept_truncated = dict(kept)
+        kept_truncated["sample_truncated"] = True
+        if _encoded_size(kept_truncated) <= max_bytes:
+            kept = kept_truncated
+    return kept or None
+
+
 __all__ = [
     "GATE_REASON_ENGINE_MISMATCH",
     "GATE_REASON_INSUFFICIENT_TRADES",
@@ -416,6 +480,7 @@ __all__ = [
     "SHADOW_SIGNAL_STATUS",
     "SIGNAL_SNAPSHOT_MAX_BYTES",
     "SKIP_REASONS",
+    "SKIP_STAT_SAMPLE_MAX_BYTES",
     "GateEvaluation",
     "StrategyCodeState",
     "StrategyDailyState",
@@ -426,6 +491,8 @@ __all__ = [
     "evaluate_replay_gate",
     "feature_payload",
     "gate_expires_at",
+    "gate_is_active",
     "gate_is_valid",
     "signal_idempotency_key",
+    "truncate_skip_sample",
 ]

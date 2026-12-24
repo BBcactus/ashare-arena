@@ -533,6 +533,7 @@ class ValidateRuleVersion:
             )
         elif (
             budget.get("account_id") != rule.account_id
+            or budget.get("agent_id") != rule.agent_id
             or budget.get("playbook_key") != playbook_key
             or budget.get("playbook_version") != playbook_version
         ):
@@ -541,7 +542,7 @@ class ValidateRuleVersion:
                     "code": "binding.budget_mismatch",
                     "path": "$.binding",
                     "message": (
-                        "试验预算必须属于绑定账户，且 playbook_key/playbook_version "
+                        "试验预算必须属于绑定账户/执行 agent，且 playbook_key/playbook_version "
                         "与 spec.binding 一致"
                     ),
                 }

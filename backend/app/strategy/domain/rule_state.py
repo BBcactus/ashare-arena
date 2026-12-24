@@ -4,7 +4,7 @@
 S1 落地 `draft → draft`（存草稿）与 `draft → validated`（两层校验通过）；
 S2 追加 `validated → replay_checked`（回放门槛通过）、
 `replay_checked → shadow`（进影子）、
-`shadow/standby/auto_stopped/paused → active`（启用，S2 仅暴露 `shadow → active`）；
+`shadow/standby/auto_stopped/paused → active`（启用，四来源全部开放）；
 其余转换（pause/resume/retire/auto_stop）由 S3 增补。
 """
 
@@ -62,6 +62,12 @@ S2_ACTIONS: dict[str, tuple[str, str]] = {
 
 #: 启用动作（§5.2 #7）允许的来源状态：shadow/standby/auto_stopped/paused → active。
 ACTIVATE_SOURCES: frozenset[str] = frozenset({"shadow", "standby", "auto_stopped", "paused"})
+
+#: 回放门槛可重跑的状态（§5.3：门槛过期后启用/恢复前需重跑；已进影子/暂停/自动停用也可重跑）。
+#: 仅 `validated` 在门槛通过时转 `replay_checked`；其余状态保持原状态、只更新 replay_gate_id。
+GATE_RERUN_STATUSES: frozenset[str] = frozenset(
+    {"validated", "replay_checked", "shadow", "paused", "auto_stopped"}
+)
 
 #: 自动停用原因全集（§5.7；S3 runner 用，S1 只固化码表防止漂移）。
 AUTO_STOP_REASONS: frozenset[str] = frozenset(
@@ -127,9 +133,15 @@ def auto_stop_reason(code: str) -> bool:
     return code in AUTO_STOP_REASONS
 
 
+def can_rerun_gate(status: str) -> bool:
+    """当前状态是否允许重跑回放门槛（draft/active/retired 拒绝）。"""
+    return status in GATE_RERUN_STATUSES
+
+
 __all__ = [
     "ACTIVATE_SOURCES",
     "AUTO_STOP_REASONS",
+    "GATE_RERUN_STATUSES",
     "INITIAL_STATUS",
     "S1_ACTIONS",
     "S1_TRANSITIONS",
@@ -139,6 +151,7 @@ __all__ = [
     "TERMINAL_STATUS",
     "RuleStateInvalidTransition",
     "auto_stop_reason",
+    "can_rerun_gate",
     "can_transition",
     "is_valid_status",
     "next_status",

@@ -246,7 +246,7 @@ code_anchor: []
 | **规则版本（rule version）** | 策略规则的一次发布单元（`strategy_rule_version`，`(rule_id, version)` 唯一）；`spec` 经 `validated` 后不可改，`spec_hash` 为规范化 JSON（排序键、去空格、数值归一）的 sha256；改配置 = 新版本（单规则上限 20 版） | 规则快照、规则草稿（草稿只是 `status=draft` 的版本） |
 | **规则校验（rule validation）** | 两层：静态层（`schema_version=1`、`dsl_version=strategy-dsl.v1`、`feature_catalog_version=strategy-features.v1`；universe codes 1–20 个六位码；entry/exit/protect/limits 范围；条件树深度 ≤3、叶子 ≤8；至少一个退出条件）；绑定层（账户存在/归属、agent 绑定、试验预算 active 且一致、打法版本存在）。失败返回逐项 `{code,path,message}`、状态不变并记 `validate_report` 摘要 | 参数检查、规则体检 |
 | **账户策略开关（account switch）** | `strategy_account_switch`：账户级总闸，**默认关闭 `enabled=false`**；owner 可改自己账户、admin 可改全部、agent 只读（403 `strategy.account_switch_forbidden`） | 自动交易开关（口语可用）、账户策略配置 |
-| **策略规则规格（rule spec）** | 规则 JSON 的内容：`schema_version/dsl_version/feature_catalog_version/universe/entry/exit/protect/limits/binding`；特征名以目录 `strategy-features.v1` 为准（`market_temperature_score`/`sector_temperature_score` 只登记、回放不可用） | 策略 DSL 参数、规则 JSON 模板 |
+| **策略规则规格（rule spec）** | 规则 JSON 的内容：`schema_version/dsl_version/feature_catalog_version/universe/entry/exit/protect/limits/binding`；特征名以目录 `strategy-features.v1` 为准（`market_temperature_score`/`sector_temperature_score` 回放不可用，实时由 633 温度适配器 `StrategyTemperatureProvider` 提供：市场温度分 / 个股微观分 / 板块 `rank_pct×100`，缺失 Unknown + `temperature.*` gap 不补 0） | 策略 DSL 参数、规则 JSON 模板 |
 
 > 以下「门槛 / 影子 / 信号 / 触发序号 / 总闸」：S2（item 640）已落地门槛、影子观察、影子信号与 runner，实盘认领/下单记录留给 S3/S4（标注见各行）：
 

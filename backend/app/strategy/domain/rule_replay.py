@@ -45,7 +45,13 @@ from app.strategy.domain.rule_intent import (
     ratio_price,
     resolve_limit_price,
 )
-from app.strategy.domain.rule_spec import DSL_VERSION, RuleSpecError, validate_rule_spec
+from app.strategy.domain.rule_spec import (
+    DSL_VERSION,
+    RuleSpecError,
+    in_entry_window,
+    validate_rule_spec,
+)
+from app.strategy.domain.rule_spec import spec_hash as compute_spec_hash
 
 
 @dataclass(slots=True)
@@ -86,9 +92,16 @@ class RuleReplayStrategy:
                 code="strategy.rule.invalid_spec",
                 detail={"errors": error_dicts},
             )
+        computed_hash = compute_spec_hash(normalized)
+        if spec_hash != computed_hash:
+            raise InvalidArgument(
+                "rule 回放 spec_hash 与 rule_spec 不一致（实际执行 spec 必须与版本校验时一致）",
+                code="strategy.gate.spec_hash_mismatch",
+                detail={"expected": computed_hash, "provided": str(spec_hash)},
+            )
         self.name = name or "rule"
         self.spec = normalized
-        self.spec_hash = spec_hash
+        self.spec_hash = computed_hash
         self.feature_catalog_version = FEATURE_CATALOG_VERSION
         self.dsl_version = DSL_VERSION
         self.playbook_key = None
@@ -98,6 +111,9 @@ class RuleReplayStrategy:
         self._entries_by_code: dict[str, int] = {}
         self._states: dict[str, _CodeState] = {}
         self._time_exit_done: set[str] = set()
+        #: 当日已见可见帧的 running high/low（回放帧本身没有日高/日低；按可见帧累计，不读未来）。
+        self._day_high: dict[str, Decimal] = {}
+        self._day_low: dict[str, Decimal] = {}
 
     # ---------------------------------------------------------------- protocol
     def replay_warnings(self) -> list[dict[str, str]]:
@@ -136,6 +152,8 @@ class RuleReplayStrategy:
         self._entries_by_code = {}
         self._time_exit_done = set()
         self._states = {}
+        self._day_high = {}
+        self._day_low = {}
 
     def _code_state(self, code: str) -> _CodeState:
         state = self._states.get(code)
@@ -149,9 +167,28 @@ class RuleReplayStrategy:
         limit_up = quote.limit_up if quote is not None else None
         limit_down = quote.limit_down if quote is not None else None
         raw = ctx.recent.get(code, ())
+        high = self._day_high.get(code)
+        low = self._day_low.get(code)
+        for frame in raw:
+            if not isinstance(frame, ReplayFrame) or frame.price is None:
+                continue
+            if frame.price <= 0 or frame.ts > ctx.now:
+                continue
+            if high is None or frame.price > high:
+                high = frame.price
+            if low is None or frame.price < low:
+                low = frame.price
+        if high is not None:
+            self._day_high[code] = high
+        if low is not None:
+            self._day_low[code] = low
         return tuple(
             feature_frame_from_replay_frame(
-                frame, limit_up=limit_up, limit_down=limit_down
+                frame,
+                limit_up=limit_up,
+                limit_down=limit_down,
+                high=self._day_high.get(code),
+                low=self._day_low.get(code),
             )
             for frame in raw
             if isinstance(frame, ReplayFrame)
@@ -160,15 +197,14 @@ class RuleReplayStrategy:
     def _features(
         self, ctx: DecisionContext, code: str
     ) -> dict[str, Decimal | None]:
-        # 回放无 633 历史 as-of 温度快照：temperature=None → 温度/微观分 Unknown。
+        # 回放无 633 市场/板块历史 as-of 温度快照（market/sector 温度恒 Unknown）；
+        # 个股微观结构分由 compute_features 用同一组可见帧走 633 纯领域函数现算。
         return compute_features(code, ctx.now, self._frames(ctx, code), None)
 
     def _in_entry_window(self, ctx: DecisionContext) -> bool:
         window = self.spec["entry"]["window"]
-        now_t = ctx.now.timetz() if ctx.now.tzinfo is not None else ctx.now.time()
-        return _parse_hhmm(window["start"]) <= now_t.replace(tzinfo=None) <= _parse_hhmm(
-            window["end"]
-        )
+        moment = ctx.now.timetz() if ctx.now.tzinfo is not None else ctx.now.time()
+        return in_entry_window(window, moment.replace(tzinfo=None).strftime("%H:%M"))
 
     @staticmethod
     def _seconds_since(now: Any, then: Any) -> float | None:
