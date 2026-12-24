@@ -6,10 +6,11 @@ API 层只管把它们映射成 409；并发下的竞态也由数据库约束兜
 
 from __future__ import annotations
 
+import builtins
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -143,10 +144,18 @@ class SqlPlaybookRepository:
         return _to_playbook(row) if row is not None else None
 
     async def create(self, playbook: Playbook) -> Playbook:
+        # 删除后重建同一 key：历史版本快照仍保留，新版本号接续历史最大值，
+        # 否则会撞 `uq_playbook_version_key_version` 并丢掉旧版本的可追溯性。
+        latest_version = await self._session.scalar(
+            select(func.max(PlaybookVersionRow.version)).where(
+                PlaybookVersionRow.playbook_key == playbook.key
+            )
+        )
+        next_version = max(int(latest_version or 0) + 1, playbook.version)
         row = PlaybookRow(
             key=playbook.key,
             name=playbook.name,
-            version=playbook.version,
+            version=next_version,
             template=playbook.template,
             description=playbook.description,
             source=playbook.source,
@@ -225,7 +234,7 @@ class SqlPlaybookRepository:
         await self._session.refresh(row)
         return _to_playbook(row)
 
-    async def list_versions(self, key: str) -> list[PlaybookVersion]:
+    async def list_versions(self, key: str) -> builtins.list[PlaybookVersion]:
         """版本历史（新→旧）；没有快照行的历史行用当前行兜底一份只读快照。"""
         rows = (
             (

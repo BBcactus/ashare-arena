@@ -580,3 +580,360 @@ async def test_journal_validation_and_unknown_fallbacks(
     )
     assert wcf["window"]["bars"] == 3
     assert wcf["would_have_gained"] is False
+
+
+async def _add_sell_order(
+    account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    code: str,
+    *,
+    price: str,
+    qty: int,
+    fee: str,
+    submitted_at: datetime,
+) -> int:
+    """给测试账户补一笔已成交卖出订单 + 成交（无买入流水的纯卖出场景也用同一 helper）。"""
+    from app.trading.infrastructure.models import OmsOrder, OmsTrade
+
+    async with session_scope() as session:
+        amount = Decimal(price) * qty
+        order = OmsOrder(
+            account_id=account_id,
+            agent_id=agent_id,
+            code=code,
+            side="sell",
+            price=Decimal(price),
+            qty=qty,
+            filled_qty=qty,
+            filled_amount=amount,
+            est_fee=Decimal(fee),
+            status="filled",
+            submitted_at=submitted_at,
+            filled_at=submitted_at + timedelta(seconds=3),
+        )
+        session.add(order)
+        await session.flush()
+        session.add(
+            OmsTrade(
+                order_id=order.id,
+                account_id=account_id,
+                code=code,
+                side="sell",
+                price=Decimal(price),
+                qty=qty,
+                amount=amount,
+                fee=Decimal(fee),
+                commission=Decimal(fee),
+                stamp_tax=Decimal("0.00"),
+                transfer_fee=Decimal("0.00"),
+                traded_at=submitted_at + timedelta(seconds=3),
+                match_type="continuous",
+            )
+        )
+        await session.commit()
+        return order.id
+
+
+async def test_journal_flat_position_and_sell_only_flows_do_not_500(
+    env: Env, api_client: AsyncClient
+) -> None:
+    """已清仓（买后全卖）/ 仅卖出流水：open_avg_cost=None 不崩，create/detail/review/stats 全通。"""
+    headers = env.a.headers
+    sell_at = (DECISION_AT + timedelta(hours=2)).astimezone(UTC)
+    sell_order_id = await _add_sell_order(
+        env.account_id,
+        env.a.agent_id,
+        CODE,
+        price="11.000",
+        qty=100,
+        fee="6.00",
+        submitted_at=sell_at,
+    )
+
+    # 买入 100 后全部卖出：账户已清仓
+    bought = await api_client.post(
+        "/api/v1/strategy/journal",
+        headers=headers,
+        json={
+            "decision": "buy",
+            "code": CODE,
+            "reason": "首板回封",
+            "setup": "首板回封",
+            "order_id": env.order_id,
+            "decision_at": DECISION_AT.isoformat(),
+        },
+    )
+    assert bought.status_code == 200, bought.text
+    buy_fact = bought.json()["data"]["fact"]
+    buy_actual = buy_fact["actual"]
+    assert buy_actual["status"] == "ok"
+    assert buy_actual["open_qty"] == 0
+    assert buy_actual["open_avg_cost"] is None
+    assert _f(buy_actual["realized_pnl"]) == pytest.approx(
+        11.0 * 100 - 6.0 - (10.06 * 100 + 5.05), abs=0.01
+    )
+    assert _f(buy_actual["floating_pnl"]) == pytest.approx(0.0)
+    buy_id = buy_fact["journal"]["id"]
+
+    detail = await api_client.get(f"/api/v1/strategy/journal/{buy_id}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["data"]["fact"]["actual"]["open_qty"] == 0
+    assert detail.json()["data"]["fact"]["actual"]["open_avg_cost"] is None
+
+    reviewed = await api_client.post(
+        f"/api/v1/strategy/journal/{buy_id}/review",
+        headers=headers,
+        json={"verdict": "right", "lessons": "回封确认后拿住", "horizon_days": 3},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["data"]["fact"]["review"]["counterfactual"]["status"] == "ok"
+
+    # 另一个标的：账户只有卖出流水（历史成本不可考）
+    sell_only_code = f"6{uuid.uuid4().int % 100000:05d}"
+    pure_sell_order_id = await _add_sell_order(
+        env.account_id,
+        env.a.agent_id,
+        sell_only_code,
+        price="5.000",
+        qty=200,
+        fee="5.00",
+        submitted_at=(DECISION_AT + timedelta(hours=3)).astimezone(UTC),
+    )
+    assert sell_order_id != pure_sell_order_id
+    sold = await api_client.post(
+        "/api/v1/strategy/journal",
+        headers=headers,
+        json={
+            "decision": "sell",
+            "code": sell_only_code,
+            "reason": "止盈清仓",
+            "setup": "止盈",
+            "order_id": pure_sell_order_id,
+            "decision_at": (DECISION_AT + timedelta(hours=3)).isoformat(),
+        },
+    )
+    assert sold.status_code == 200, sold.text
+    sell_fact = sold.json()["data"]["fact"]
+    sell_actual = sell_fact["actual"]
+    assert sell_actual["status"] == "ok"
+    assert sell_actual["open_qty"] == 0
+    assert sell_actual["open_avg_cost"] is None
+    assert _f(sell_actual["realized_pnl"]) == pytest.approx(0.0)
+    assert any("trade_history_insufficient" in item for item in sell_actual["unknown"])
+    sell_id = sell_fact["journal"]["id"]
+
+    sell_detail = await api_client.get(f"/api/v1/strategy/journal/{sell_id}", headers=headers)
+    assert sell_detail.status_code == 200, sell_detail.text
+    assert sell_detail.json()["data"]["fact"]["actual"]["open_avg_cost"] is None
+    sell_review = await api_client.post(
+        f"/api/v1/strategy/journal/{sell_id}/review",
+        headers=headers,
+        json={"verdict": "wrong", "error_type": "exit_timing", "horizon_days": 3},
+    )
+    assert sell_review.status_code == 200, sell_review.text
+    assert sell_review.json()["data"]["fact"]["review"]["counterfactual"]["status"] == "unknown"
+
+    stats = await api_client.get(
+        "/api/v1/strategy/journal/stats", headers=headers, params={"by": "setup"}
+    )
+    assert stats.status_code == 200, stats.text
+    st = stats.json()["data"]["fact"]["stats"]
+    assert st["total"] == 2
+
+
+async def test_playbook_delete_recreate_continues_versions_and_keeps_old_snapshots(
+    env: Env, api_client: AsyncClient
+) -> None:
+    """删除同 key 重建：版本号接续历史最大值，旧快照保留可查，日志引用旧版本仍有效。"""
+    headers = env.a.headers
+    key = env.playbook_key
+
+    created = await api_client.post(
+        "/api/v1/strategy/playbooks",
+        headers=headers,
+        json={"key": key, "name": "首板回封 A", "template": TEMPLATE},
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["data"]["fact"]["playbook"]["version"] == 1
+
+    updated = await api_client.put(
+        f"/api/v1/strategy/playbooks/{key}",
+        headers=headers,
+        json={
+            "template": dict(TEMPLATE, stop_loss_pct=-3),
+            "change_reason": "止损从 -5% 收紧到 -3%",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["data"]["fact"]["playbook"]["version"] == 2
+
+    old_ref = await api_client.post(
+        "/api/v1/strategy/journal",
+        headers=headers,
+        json={
+            "decision": "watch",
+            "code": CODE,
+            "reason": "按 v1 规则观望",
+            "playbook_key": key,
+            "playbook_version": 1,
+            "decision_at": DECISION_AT.isoformat(),
+        },
+    )
+    assert old_ref.status_code == 200, old_ref.text
+    old_id = old_ref.json()["data"]["fact"]["journal"]["id"]
+    assert old_ref.json()["data"]["fact"]["journal"]["playbook_version"] == 1
+
+    history = await api_client.get(f"/api/v1/strategy/playbooks/{key}/versions", headers=headers)
+    assert history.status_code == 200, history.text
+    items = history.json()["data"]["fact"]["items"]
+    assert [item["version"] for item in items] == [2, 1]
+    v1 = next(item for item in items if item["version"] == 1)
+    assert v1["template"]["stop_loss_pct"] == -5  # 旧版模板不被覆盖
+
+    deleted = await api_client.delete(f"/api/v1/strategy/playbooks/{key}", headers=headers)
+    assert deleted.status_code == 200, deleted.text
+    gone = await api_client.get(f"/api/v1/strategy/playbooks/{key}/versions", headers=headers)
+    assert gone.status_code == 404
+    # 删掉后重建前：新日志不能再引用已删除打法（按不存在 404），但旧日志仍可读
+    blocked = await api_client.post(
+        "/api/v1/strategy/journal",
+        headers=headers,
+        json={
+            "decision": "watch",
+            "code": CODE,
+            "reason": "删后引用",
+            "playbook_key": key,
+            "playbook_version": 1,
+        },
+    )
+    assert blocked.status_code == 404
+    old_detail = await api_client.get(f"/api/v1/strategy/journal/{old_id}", headers=headers)
+    assert old_detail.status_code == 200, old_detail.text
+    assert old_detail.json()["data"]["fact"]["journal"]["playbook_version"] == 1
+
+    # 同 key 重建：版本号接续历史最大 v2 → v3，不撞唯一约束也不丢 v1/v2 快照
+    recreated = await api_client.post(
+        "/api/v1/strategy/playbooks",
+        headers=headers,
+        json={"key": key, "name": "首板回封 B", "template": dict(TEMPLATE, stop_loss_pct=-4)},
+    )
+    assert recreated.status_code == 200, recreated.text
+    assert recreated.json()["data"]["fact"]["playbook"]["version"] == 3
+
+    history2 = await api_client.get(f"/api/v1/strategy/playbooks/{key}/versions", headers=headers)
+    assert history2.status_code == 200, history2.text
+    items2 = history2.json()["data"]["fact"]["items"]
+    assert [item["version"] for item in items2] == [3, 2, 1]
+    by_version = {item["version"]: item for item in items2}
+    assert by_version[1]["template"]["stop_loss_pct"] == -5
+    assert by_version[2]["template"]["stop_loss_pct"] == -3
+    assert by_version[2]["change_reason"] == "止损从 -5% 收紧到 -3%"
+    assert by_version[3]["template"]["stop_loss_pct"] == -4
+
+    updated3 = await api_client.put(
+        f"/api/v1/strategy/playbooks/{key}",
+        headers=headers,
+        json={"description": "重建后首改", "change_reason": "重建后再改一版"},
+    )
+    assert updated3.status_code == 200, updated3.text
+    assert updated3.json()["data"]["fact"]["playbook"]["version"] == 4
+
+    history3 = await api_client.get(f"/api/v1/strategy/playbooks/{key}/versions", headers=headers)
+    assert [item["version"] for item in history3.json()["data"]["fact"]["items"]] == [4, 3, 2, 1]
+
+    # 重建后旧版本引用仍可用，旧日志引用 v1 依旧可查
+    re_ref = await api_client.post(
+        "/api/v1/strategy/journal",
+        headers=headers,
+        json={
+            "decision": "watch",
+            "code": CODE,
+            "reason": "重建后仍引用 v1",
+            "playbook_key": key,
+            "playbook_version": 1,
+        },
+    )
+    assert re_ref.status_code == 200, re_ref.text
+    assert re_ref.json()["data"]["fact"]["journal"]["playbook_version"] == 1
+
+
+async def test_seed_presets_writes_v1_snapshot_idempotently(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """seed_presets 补预设打法时同步写 v1 快照；重复 seed 不重复写；首次 update 保留 v1。"""
+    from app.strategy.infrastructure import seed as seed_module
+    from app.strategy.infrastructure.repository import SqlPlaybookRepository
+
+    key = f"seed_{env.a.tag.replace('-', '_')}"
+    preset = {
+        "key": key,
+        "name": "种子测试打法",
+        "version": 1,
+        "description": "seed 快照测试",
+        "source": "preset",
+        "status": "active",
+        "template": dict(TEMPLATE),
+    }
+    monkeypatch.setattr(seed_module, "PRESET_PLAYBOOKS", [preset])
+    try:
+        async with session_scope() as session:
+            await seed_module.seed_presets(session)
+        async with session_scope() as session:
+            repo = SqlPlaybookRepository(session)
+            seeded = await repo.get(key)
+            assert seeded is not None
+            assert seeded.version == 1
+            versions = await repo.list_versions(key)
+            assert [v.version for v in versions] == [1]
+            v1_template = dict(versions[0].template)
+            assert versions[0].change_reason is None
+            assert versions[0].created_by == "preset"
+            assert versions[0].effective_at is not None
+
+        # 重复 seed：不重复写快照、不改版本
+        async with session_scope() as session:
+            await seed_module.seed_presets(session)
+        async with session_scope() as session:
+            repo = SqlPlaybookRepository(session)
+            assert [v.version for v in await repo.list_versions(key)] == [1]
+            refreshed = await repo.get(key)
+            assert refreshed is not None and refreshed.version == 1
+
+        # 首次 update 生成 v2，v1 快照保持原样
+        async with session_scope() as session:
+            repo = SqlPlaybookRepository(session)
+            updated = await repo.update(
+                key,
+                template=dict(TEMPLATE, stop_loss_pct=-3),
+                change_reason="第一次修改",
+                created_by="user:test",
+            )
+            assert updated.version == 2
+        async with session_scope() as session:
+            repo = SqlPlaybookRepository(session)
+            versions2 = await repo.list_versions(key)
+            assert [v.version for v in versions2] == [2, 1]
+            assert versions2[1].template == v1_template
+            assert versions2[1].change_reason is None
+            assert versions2[0].change_reason == "第一次修改"
+
+        # update 之后再 seed：已存在 playbook 不覆盖、已有 v2 快照不被 seed 重写
+        async with session_scope() as session:
+            await seed_module.seed_presets(session)
+        async with session_scope() as session:
+            repo = SqlPlaybookRepository(session)
+            still = await repo.get(key)
+            assert still is not None and still.version == 2
+            versions3 = await repo.list_versions(key)
+            assert [v.version for v in versions3] == [2, 1]
+            assert versions3[0].change_reason == "第一次修改"
+            assert versions3[1].template == v1_template
+    finally:
+        async with session_scope() as session:
+            for sql in (
+                "DELETE FROM playbook_version WHERE playbook_key = :key",
+                "DELETE FROM playbook WHERE key = :key",
+                "DELETE FROM audit_log WHERE subject_type = 'playbook' AND subject_id = :key",
+            ):
+                await session.execute(text(sql), {"key": key})
+            await session.commit()

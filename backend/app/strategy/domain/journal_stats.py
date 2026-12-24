@@ -130,7 +130,8 @@ def _aggregate_group(key: str, records: list[dict[str, Any]], *, min_sample: int
                 watch_count += 1
                 if ratio > 0:
                     watch_positive.append(ratio)
-        actual = record.get("actual") if isinstance(record.get("actual"), dict) else {}
+        raw_actual = record.get("actual")
+        actual: dict[str, Any] = raw_actual if isinstance(raw_actual, dict) else {}
         fee = _f(actual.get("fees"))
         if fee is not None:
             fees_seen = True
@@ -139,11 +140,8 @@ def _aggregate_group(key: str, records: list[dict[str, Any]], *, min_sample: int
         if amount is not None:
             filled_amount += amount
         if isinstance(review, dict):
-            cf = (
-                review.get("counterfactual")
-                if isinstance(review.get("counterfactual"), dict)
-                else {}
-            )
+            raw_cf = review.get("counterfactual")
+            cf: dict[str, Any] = raw_cf if isinstance(raw_cf, dict) else {}
             slip = _f(cf.get("slippage_pct"))
             if slip is not None:
                 slippages.append(slip)

@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #458 独立 review 修复——清仓空值、重建版本、种子快照与统计口径（item 634 补丁，2026-12-24）
+
+- **持仓清空/仅卖出流水不再 500**：`application/journal.py::_build_actual` 在 `open_qty==0` 时 `open_avg_cost` 保持 `None`、不 `round(None)`，`floating_pnl=0.0`；`realized_pnl` 为 `None` 时不 round；`JournalStats.execute` 走 `actual_briefs` 轻量口径反而不受浮盈分支影响。覆盖 `RecordJournal/GetJournal/ReviewJournal/JournalStats` 四条入口。
+- **删打法后同 key 重建不撞唯一约束、不丢旧快照**：`SqlPlaybookRepository.create` 取该 key `max(playbook_version.version)+1` 作为新当前版本（旧快照仍留在 `playbook_version`，`delete()` 只删 `playbook` 行）；重建后仍可引用旧版本（如 v1），`list_versions/get_version` 保留完整历史。
+- **`seed_presets()` 同步写 v1 快照**：补预设 playbook 时同事务追加 `INSERT INTO playbook_version (...) SELECT ... FROM playbook WHERE key IN (...) AND source='preset' ON CONFLICT (playbook_key, version) DO NOTHING`（幂等/并发安全；已存在 playbook 不覆盖、已有版本快照不重写）。新增迁移无需改表结构。
+- **`JournalStats` 去 N+1**：`JournalFactsPort.actual_briefs(entries)` 批量按订单 ID 查 `oms_order`/`oms_trade` 与账户归属，一次调用返回 `{status, filled, filled_qty, filled_amount, fees}`；不再对最多 2000 条日志逐条执行完整 `_build_actual`。`JournalRepositoryPort.count_reviewed` 用一条 `LEFT JOIN` 聚合统计全量已复盘数。
+- **列表/「我的」计数同口径**：`GET /strategy/journal` 新增返回 `reviewed_total`/`pending_total`（与 `total` 同为过滤后全量口径，`pending_total = total - reviewed_total`）；前端 `journal-model.ts::journalCardCounts` 取这三个全量值（旧响应缺字段才回退 items 估算），`MePage` 日志卡「日志/已复盘/待复盘」在 >100 条时仍满足 `日志 = 已复盘 + 待复盘`。同步 `docs/api-reference.md`、`docs/trade-journal.md`、`docs/mcp-tools.md`/`mcp_server.py` 的 `journal_list` 返回说明。
+- **迁移双 head 提醒**：`20261311_trade_journal` 的 `down_revision` 仍为 `20261310_quote_partitions`；PR #457（`20261310_capability_upgrade`）若合并需先 rebase 到最新 `origin/develop` 并把 `down_revision` 改到当时唯一 head 后再合，避免双 head。
+- **测试**：后端 `tests/test_trade_journal_use_cases.py` 新增平仓/仅卖出/`reviewed_total`+`pending_total`/`actual_briefs` 批量调用用例；`tests/test_strategy_seed.py` 覆盖 `playbook_version` from-select 幂等语句；`tests/test_trade_journal_api_db.py` 新增平仓与仅卖出（create/detail/review/stats 全通）、删除→重建→更新→版本列表与旧版本引用、种子写 v1 快照幂等与首次 update 保留 v1 共 3 个真库用例。前端 `src/lib/journal-model.test.ts` 新增 `journalCardCounts` 两类用例。测试库 `/ashare_arena_test`。
+
 
 ### ✅ 已落地：PR #454 第 1 轮独立评审修复（item 192 评审追加，2026-12-24）
 

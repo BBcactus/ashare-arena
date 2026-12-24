@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import builtins
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID
@@ -67,7 +68,7 @@ class PlaybookRepositoryPort(Protocol):
 
     async def set_shared(self, key: str, shared: bool) -> Playbook: ...
 
-    async def list_versions(self, key: str) -> list[PlaybookVersion]: ...
+    async def list_versions(self, key: str) -> builtins.list[PlaybookVersion]: ...
 
     async def get_version(self, key: str, version: int) -> PlaybookVersion | None: ...
 

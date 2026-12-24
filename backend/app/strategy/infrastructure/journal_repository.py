@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import builtins
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -110,7 +111,7 @@ class SqlJournalRepository:
     async def list(
         self,
         *,
-        agent_ids: list[UUID] | None = None,
+        agent_ids: builtins.list[UUID] | None = None,
         user_id: UUID | None = None,
         decision: str | None = None,
         code: str | None = None,
@@ -118,7 +119,7 @@ class SqlJournalRepository:
         setup: str | None = None,
         limit: int = 50,
         offset: int = 0,
-    ) -> list[JournalEntry]:
+    ) -> builtins.list[JournalEntry]:
         stmt = self._filtered(select(TradeJournalRow), agent_ids=agent_ids, user_id=user_id)
         if decision is not None:
             stmt = stmt.where(TradeJournalRow.decision == decision)
@@ -139,7 +140,7 @@ class SqlJournalRepository:
     async def count(
         self,
         *,
-        agent_ids: list[UUID] | None = None,
+        agent_ids: builtins.list[UUID] | None = None,
         user_id: UUID | None = None,
         decision: str | None = None,
         code: str | None = None,
@@ -148,6 +149,37 @@ class SqlJournalRepository:
     ) -> int:
         stmt = self._filtered(
             select(func.count()).select_from(TradeJournalRow),
+            agent_ids=agent_ids,
+            user_id=user_id,
+        )
+        if decision is not None:
+            stmt = stmt.where(TradeJournalRow.decision == decision)
+        if code is not None:
+            stmt = stmt.where(TradeJournalRow.code == code)
+        if playbook_key is not None:
+            stmt = stmt.where(TradeJournalRow.playbook_key == playbook_key)
+        if setup is not None:
+            stmt = stmt.where(TradeJournalRow.setup == setup)
+        return int(await self._session.scalar(stmt) or 0)
+
+    async def count_reviewed(
+        self,
+        *,
+        agent_ids: builtins.list[UUID] | None = None,
+        user_id: UUID | None = None,
+        decision: str | None = None,
+        code: str | None = None,
+        playbook_key: str | None = None,
+        setup: str | None = None,
+    ) -> int:
+        """与 `count` 同口径：同一过滤条件下已有复盘的日志条数。"""
+        stmt = self._filtered(
+            select(func.count(TradeJournalReviewRow.id))
+            .select_from(TradeJournalRow)
+            .outerjoin(
+                TradeJournalReviewRow,
+                TradeJournalReviewRow.journal_id == TradeJournalRow.id,
+            ),
             agent_ids=agent_ids,
             user_id=user_id,
         )
@@ -217,7 +249,9 @@ class SqlJournalRepository:
         await self._session.refresh(row)
         return _to_review(row)
 
-    async def list_reviews(self, journal_ids: list[int]) -> dict[int, JournalReview]:
+    async def list_reviews(
+        self, journal_ids: builtins.list[int]
+    ) -> dict[int, JournalReview]:
         if not journal_ids:
             return {}
         rows = (
@@ -236,12 +270,12 @@ class SqlJournalRepository:
     async def list_for_stats(
         self,
         *,
-        agent_ids: list[UUID] | None = None,
+        agent_ids: builtins.list[UUID] | None = None,
         user_id: UUID | None = None,
         code: str | None = None,
         playbook_key: str | None = None,
         limit: int = 2000,
-    ) -> list[tuple[JournalEntry, JournalReview | None]]:
+    ) -> builtins.list[tuple[JournalEntry, JournalReview | None]]:
         entries = await self.list(
             agent_ids=agent_ids,
             user_id=user_id,

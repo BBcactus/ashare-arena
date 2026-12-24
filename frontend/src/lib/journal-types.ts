@@ -137,7 +137,12 @@ export interface JournalListItem extends JournalEntry {
 export interface JournalListFact {
   items: JournalListItem[];
   count: number;
+  /** 过滤后的全量条数（不只当前一页）。 */
   total: number;
+  /** 过滤范围内已复盘的全量条数（服务端统计，不受 limit 截断）。 */
+  reviewed_total: number;
+  /** 过滤范围内待复盘的全量条数（= total - reviewed_total）。 */
+  pending_total: number;
   limit: number;
   offset: number;
   has_more: boolean;

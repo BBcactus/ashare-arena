@@ -4247,7 +4247,8 @@ async def journal_add(
     "范围：agent 凭证只能看到自己的；省略 agent_id 即自己。"
     "参数：agent_id/decision/code/playbook_key/setup 可选过滤；limit 默认 50（1..200）、offset 默认 0。"
     "返回：fact.items（每项含 id、decision、code、playbook_key、playbook_version、setup、reason、"
-    "decision_at、order_id、review_verdict）+ fact.count + fact.has_more。"
+    "decision_at、order_id、review_summary（verdict/error_type/counterfactual_status/reviewed_at 或 null））"
+    "+ fact.count/total/reviewed_total/pending_total（全量口径，不受 limit 截断）+ fact.has_more。"
     "失败：strategy.journal.forbidden 跨 agent 查询被拒（不要绕过）；参数非法按 gap 改。"
 )
 async def journal_list(

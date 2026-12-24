@@ -10,9 +10,10 @@
 
 from __future__ import annotations
 
+import builtins
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from uuid import UUID
 
 from app.shared.kernel.errors import Forbidden, InvalidArgument
@@ -67,7 +68,7 @@ class JournalRepositoryPort(Protocol):
     async def list(
         self,
         *,
-        agent_ids: list[UUID] | None = None,
+        agent_ids: builtins.list[UUID] | None = None,
         user_id: UUID | None = None,
         decision: str | None = None,
         code: str | None = None,
@@ -75,12 +76,12 @@ class JournalRepositoryPort(Protocol):
         setup: str | None = None,
         limit: int = 50,
         offset: int = 0,
-    ) -> list[JournalEntry]: ...
+    ) -> builtins.list[JournalEntry]: ...
 
     async def count(
         self,
         *,
-        agent_ids: list[UUID] | None = None,
+        agent_ids: builtins.list[UUID] | None = None,
         user_id: UUID | None = None,
         decision: str | None = None,
         code: str | None = None,
@@ -88,23 +89,36 @@ class JournalRepositoryPort(Protocol):
         setup: str | None = None,
     ) -> int: ...
 
+    async def count_reviewed(
+        self,
+        *,
+        agent_ids: builtins.list[UUID] | None = None,
+        user_id: UUID | None = None,
+        decision: str | None = None,
+        code: str | None = None,
+        playbook_key: str | None = None,
+        setup: str | None = None,
+    ) -> int:
+        """统计同一过滤条件下已有复盘的日志数（与 `total` 同口径，不受分页限制）。"""
+        ...
+
     async def attach_order(self, journal_id: int, order_id: int) -> JournalEntry | None: ...
 
     async def get_review(self, journal_id: int) -> JournalReview | None: ...
 
     async def upsert_review(self, review: JournalReview) -> JournalReview: ...
 
-    async def list_reviews(self, journal_ids: list[int]) -> dict[int, JournalReview]: ...
+    async def list_reviews(self, journal_ids: builtins.list[int]) -> dict[int, JournalReview]: ...
 
     async def list_for_stats(
         self,
         *,
-        agent_ids: list[UUID] | None = None,
+        agent_ids: builtins.list[UUID] | None = None,
         user_id: UUID | None = None,
         code: str | None = None,
         playbook_key: str | None = None,
         limit: int = JOURNAL_LOOKBACK_LIMIT,
-    ) -> list[tuple[JournalEntry, JournalReview | None]]: ...
+    ) -> builtins.list[tuple[JournalEntry, JournalReview | None]]: ...
 
 
 class PlaybookLookupPort(Protocol):
@@ -144,6 +158,14 @@ class JournalFactsPort(Protocol):
         window_minutes: int = 60,
         account_id: UUID | None = None,
     ) -> int | None: ...
+
+    async def actual_briefs(self, entries: list[JournalEntry]) -> dict[int, dict[str, Any]]:
+        """批量取统计摘要所需的轻量事实 `{journal_id: {status, filled, fees, filled_amount}}`。
+
+        语义必须与 `_build_actual(entry, facts, auto_link=False)` 的这四个键一致，
+        但不查行情/持仓/账户流水（统计不依赖它们），一次批量查询避免逐条 N+1。
+        """
+        ...
 
 
 # ---------------------------------------------------------------- 权限与归属
@@ -363,16 +385,24 @@ async def _build_actual(
         account_trades = await facts.account_trades(account_id, entry.code)
         if account_trades:
             fifo = position_from_trades(account_trades)
+            open_avg_cost = fifo["open_avg_cost"]
+            realized_pnl = fifo["realized_pnl"]
             actual["open_qty"] = fifo["open_qty"]
-            actual["open_avg_cost"] = round(fifo["open_avg_cost"], 4)
-            actual["realized_pnl"] = round(fifo["realized_pnl"], 2)
+            # 已清仓（open_qty==0）时 open_avg_cost 为 None，不能无条件 round。
+            actual["open_avg_cost"] = round(open_avg_cost, 4) if open_avg_cost is not None else None
+            actual["realized_pnl"] = round(realized_pnl, 2) if realized_pnl is not None else None
             if fifo["insufficient_history"]:
                 unknown.append("trade_history_insufficient: 成交流水不足以还原成本")
             if fifo["open_qty"] > 0:
                 latest = await facts.latest_bar(entry.code)
-                if latest is not None and latest.get("close") and fifo["open_avg_cost"] > 0:
+                if (
+                    latest is not None
+                    and latest.get("close")
+                    and open_avg_cost is not None
+                    and open_avg_cost > 0
+                ):
                     close = float(latest["close"])
-                    pnl = (close - fifo["open_avg_cost"]) * fifo["open_qty"]
+                    pnl = (close - open_avg_cost) * fifo["open_qty"]
                     actual["floating_pnl"] = round(pnl, 2)
                     actual["floating_pnl_basis"] = (
                         f"latest_close({latest['trade_date']}) vs fifo_avg_cost"
@@ -569,7 +599,7 @@ class RecordJournal:
                 playbook_key=checked_playbook_key,
                 playbook_version=checked_playbook_version,
                 setup=checked_setup,
-                reason=checked_reason,
+                reason=cast(str, checked_reason),
                 hypothesis=checked_hypothesis,
                 invalidation=checked_invalidation,
                 plan_position_pct=checked_plan_pct,
@@ -658,16 +688,33 @@ class ListJournals:
             raise InvalidArgument(
                 "limit 取 1..200，offset ≥ 0", code="strategy.journal.invalid_pagination"
             )
-        filters = {
-            "agent_ids": agent_ids,
-            "user_id": user_id,
-            "decision": checked_decision,
-            "code": checked_code,
-            "playbook_key": checked_key,
-            "setup": checked_setup,
-        }
-        entries = await self._repository.list(**filters, limit=lim, offset=off)
-        total = await self._repository.count(**filters)
+        entries = await self._repository.list(
+            agent_ids=agent_ids,
+            user_id=user_id,
+            decision=checked_decision,
+            code=checked_code,
+            playbook_key=checked_key,
+            setup=checked_setup,
+            limit=lim,
+            offset=off,
+        )
+        total = await self._repository.count(
+            agent_ids=agent_ids,
+            user_id=user_id,
+            decision=checked_decision,
+            code=checked_code,
+            playbook_key=checked_key,
+            setup=checked_setup,
+        )
+        reviewed_total = await self._repository.count_reviewed(
+            agent_ids=agent_ids,
+            user_id=user_id,
+            decision=checked_decision,
+            code=checked_code,
+            playbook_key=checked_key,
+            setup=checked_setup,
+        )
+        pending_total = max(total - reviewed_total, 0)
         reviews = (
             await self._repository.list_reviews([e.id for e in entries if e.id is not None])
             if entries
@@ -693,6 +740,8 @@ class ListJournals:
                 "items": items,
                 "count": len(items),
                 "total": total,
+                "reviewed_total": reviewed_total,
+                "pending_total": pending_total,
                 "limit": lim,
                 "offset": off,
                 "has_more": off + len(items) < total,
@@ -834,9 +883,14 @@ class JournalStats:
             playbook_key=checked_key,
             limit=JOURNAL_LOOKBACK_LIMIT,
         )
+        # 统计只需要 status/filled/fees/filled_amount 四个轻量事实，批量取一次，避免逐条重查行情/持仓。
+        entries = [entry for entry, _ in rows]
+        briefs = await self._facts.actual_briefs(entries)
         records: list[dict[str, Any]] = []
         for entry, review in rows:
-            actual, _ = await _build_actual(entry, self._facts, auto_link=False)
+            brief = briefs.get(entry.id) if entry.id is not None else None
+            if brief is None:
+                brief = {"status": "unknown"}
             records.append(
                 {
                     "decision": entry.decision,
@@ -849,10 +903,10 @@ class JournalStats:
                     "market_snapshot": entry.market_snapshot,
                     "review": review.to_payload() if review is not None else None,
                     "actual": {
-                        "status": actual["status"],
-                        "filled": actual["filled"],
-                        "fees": actual["fees"],
-                        "filled_amount": actual["filled_amount"],
+                        "status": brief.get("status", "unknown"),
+                        "filled": brief.get("filled"),
+                        "fees": brief.get("fees"),
+                        "filled_amount": brief.get("filled_amount"),
                     },
                 }
             )

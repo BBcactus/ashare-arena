@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.infrastructure.models import Agent
 from app.marketdata.infrastructure.models import KlineDaily
+from app.strategy.domain.journal import JournalEntry
 from app.trading.infrastructure.models import (
     AgentAccountBinding,
     CapitalAccount,
@@ -254,6 +255,116 @@ class SqlJournalFacts:
             ),
         )
         return int(best.id)
+
+    async def actual_briefs(self, entries: list[JournalEntry]) -> dict[int, dict[str, Any]]:
+        """批量取统计所需轻量事实，语义同 `_build_actual(auto_link=False)` 的四个键。
+
+        只跑 2~4 条 IN 查询（订单 / 绑定与账户归属 / 成交），不逐条查行情和持仓。
+        """
+        briefs: dict[int, dict[str, Any]] = {
+            entry.id: {"status": "unknown"} for entry in entries if entry.id is not None
+        }
+        order_ids = sorted(
+            {entry.order_id for entry in entries if entry.order_id is not None}
+        )
+        if not order_ids:
+            return briefs
+        order_rows = (
+            await self._session.execute(
+                select(
+                    OmsOrder.id,
+                    OmsOrder.agent_id,
+                    OmsOrder.account_id,
+                    OmsOrder.filled_qty,
+                ).where(OmsOrder.id.in_(order_ids))
+            )
+        ).all()
+        orders = {row.id: row for row in order_rows}
+
+        # 归属：订单 agent_id 等于日志 agent，或订单账户属于该 agent（绑定未撤销/账户直接归属）。
+        pair_needed: set[tuple[UUID, UUID]] = set()
+        for entry in entries:
+            if entry.id is None or entry.order_id is None or entry.agent_id is None:
+                continue
+            order = orders.get(entry.order_id)
+            if order is None or order.agent_id == entry.agent_id:
+                continue
+            if order.account_id is not None:
+                pair_needed.add((order.account_id, entry.agent_id))
+        owned_pairs: set[tuple[UUID, UUID]] = set()
+        if pair_needed:
+            account_ids = sorted({account_id for account_id, _ in pair_needed})
+            agent_ids = sorted({agent_id for _, agent_id in pair_needed})
+            binding_rows = (
+                await self._session.execute(
+                    select(AgentAccountBinding.account_id, AgentAccountBinding.agent_id).where(
+                        AgentAccountBinding.account_id.in_(account_ids),
+                        AgentAccountBinding.agent_id.in_(agent_ids),
+                        AgentAccountBinding.revoked_at.is_(None),
+                    )
+                )
+            ).all()
+            owned_pairs.update((row.account_id, row.agent_id) for row in binding_rows)
+            owner_rows = (
+                await self._session.execute(
+                    select(CapitalAccount.id, CapitalAccount.owner_agent_id).where(
+                        CapitalAccount.id.in_(account_ids),
+                        CapitalAccount.owner_agent_id.in_(agent_ids),
+                    )
+                )
+            ).all()
+            owned_pairs.update((row.id, row.owner_agent_id) for row in owner_rows)
+
+        owned_orders: dict[int, Any] = {}
+        for entry in entries:
+            if entry.id is None or entry.order_id is None:
+                continue
+            order = orders.get(entry.order_id)
+            if order is None:
+                continue
+            if order.agent_id == entry.agent_id or (
+                order.account_id is not None
+                and (order.account_id, entry.agent_id) in owned_pairs
+            ):
+                owned_orders[entry.id] = order
+
+        owned_ids = sorted({order.id for order in owned_orders.values()})
+        trade_rows: list[Any] = []
+        if owned_ids:
+            trade_rows = list(
+                (
+                    await self._session.execute(
+                        select(
+                            OmsTrade.order_id,
+                            OmsTrade.qty,
+                            OmsTrade.amount,
+                            OmsTrade.fee,
+                        ).where(OmsTrade.order_id.in_(owned_ids))
+                    )
+                ).all()
+            )
+        trades_by_order: dict[int, list[Any]] = {}
+        for trade in trade_rows:
+            trades_by_order.setdefault(trade.order_id, []).append(trade)
+
+        for journal_id, order in owned_orders.items():
+            brief: dict[str, Any] = {"status": "ok"}
+            trades = trades_by_order.get(order.id, [])
+            if trades:
+                qty = sum(int(trade.qty) for trade in trades)
+                amount = sum(float(trade.amount) for trade in trades)
+                fees = sum(float(trade.fee or 0) for trade in trades)
+                brief["filled_qty"] = qty
+                brief["filled"] = qty > 0
+                brief["filled_amount"] = round(amount, 2)
+                brief["fees"] = round(fees, 2)
+            elif int(order.filled_qty or 0) == 0:
+                brief["filled_qty"] = 0
+                brief["filled"] = False
+                brief["fees"] = 0.0
+                brief["filled_amount"] = 0.0
+            briefs[journal_id] = brief
+        return briefs
 
 
 __all__ = ["SqlJournalFacts"]

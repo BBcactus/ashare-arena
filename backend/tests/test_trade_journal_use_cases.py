@@ -135,6 +135,42 @@ class FakeFacts:
         self.calls.append(("near", agent_id, code, side, around, account_id))
         return self.near.get((agent_id, code, side))
 
+    async def actual_briefs(self, entries: list[Any]) -> dict[int, dict[str, Any]]:
+        """与真实 `SqlJournalFacts.actual_briefs` 同语义的轻量摘要（不查行情/持仓）。"""
+        self.calls.append(("actual_briefs", len(entries)))
+        briefs: dict[int, dict[str, Any]] = {}
+        for entry in entries:
+            if entry.id is None:
+                continue
+            brief: dict[str, Any] = {"status": "unknown"}
+            order = self.orders.get(entry.order_id) if entry.order_id is not None else None
+            owned = order is not None and (
+                order.get("agent_id") == entry.agent_id
+                or (
+                    order.get("account_id") is not None
+                    and self.account_owners.get(order["account_id"]) == entry.agent_id
+                )
+            )
+            if owned:
+                assert order is not None
+                brief["status"] = "ok"
+                trades = self.trades.get(order["id"], [])
+                if trades:
+                    qty = sum(int(t["qty"]) for t in trades)
+                    amount = sum(float(t["amount"]) for t in trades)
+                    fees = sum(float(t["fee"] or 0) for t in trades)
+                    brief["filled_qty"] = qty
+                    brief["filled"] = qty > 0
+                    brief["filled_amount"] = round(amount, 2)
+                    brief["fees"] = round(fees, 2)
+                elif int(order.get("filled_qty") or 0) == 0:
+                    brief["filled_qty"] = 0
+                    brief["filled"] = False
+                    brief["fees"] = 0.0
+                    brief["filled_amount"] = 0.0
+            briefs[entry.id] = brief
+        return briefs
+
 
 class FakeJournalRepo:
     def __init__(self) -> None:
@@ -182,6 +218,9 @@ class FakeJournalRepo:
 
     async def count(self, **filters: Any) -> int:
         return len(self._filtered(**filters))
+
+    async def count_reviewed(self, **filters: Any) -> int:
+        return sum(1 for e in self._filtered(**filters) if e.id in self.reviews)
 
     async def attach_order(self, journal_id: int, order_id: int) -> Any | None:
         for i, entry in enumerate(self.entries):
@@ -1231,3 +1270,193 @@ async def test_update_playbook_rejects_bad_change_reason() -> None:
             "mine", template=dict(TEMPLATE), change_reason="x" * 1001, actor_user_id=OWNER_A
         )
     assert exc2.value.code == "strategy.playbook.invalid_change_reason"
+
+
+# ---------------------------------------------------------------- review 修复回归（item 634）
+
+
+def _sell_order_and_trade(
+    facts: FakeFacts, *, order_id: int = 102, at: datetime | None = None
+) -> None:
+    sell_at = at or (DECISION_AT + timedelta(hours=2))
+    facts.orders[order_id] = {
+        "id": order_id,
+        "account_id": ACC_A,
+        "agent_id": AGENT_A,
+        "code": "600519",
+        "side": "sell",
+        "price": 11.0,
+        "qty": 100,
+        "filled_qty": 100,
+        "filled_amount": 1100.0,
+        "est_fee": 6.0,
+        "status": "filled",
+        "submitted_at": sell_at,
+        "filled_at": sell_at + timedelta(seconds=30),
+        "cancelled_at": None,
+        "expired_at": None,
+    }
+    facts.trades[order_id] = [
+        {
+            "id": 2,
+            "order_id": order_id,
+            "code": "600519",
+            "side": "sell",
+            "price": 11.0,
+            "qty": 100,
+            "amount": 1100.0,
+            "fee": 6.0,
+            "traded_at": sell_at + timedelta(seconds=30),
+        }
+    ]
+
+
+async def test_flat_position_actual_keeps_open_avg_cost_none_without_crashing() -> None:
+    """已清仓（open_qty==0）时 open_avg_cost 为 None：create/detail/review/stats 都不崩。"""
+    record, get, _, review, stats, facts, _, _ = _build()
+    facts.bars_data["600519"] = _bars()
+    await _seed_order(facts, order_id=101)
+    _sell_order_and_trade(facts, order_id=102)
+    # 同一账户流水：买入 100 后全部卖出 100 → 已清仓
+    facts.acct_trades[(ACC_A, "600519")] = (
+        list(facts.trades[101]) + list(facts.trades[102])
+    )
+
+    bought = await record.execute(
+        VIEWER_AGENT_A,
+        decision="buy",
+        code="600519",
+        reason="首板回封",
+        setup="首板回封",
+        order_id=101,
+        decision_at=DECISION_AT,
+    )
+    buy_actual = bought.fact["actual"]
+    assert buy_actual["status"] == "ok"
+    assert buy_actual["open_qty"] == 0
+    assert buy_actual["open_avg_cost"] is None
+    assert buy_actual["realized_pnl"] == pytest.approx(
+        11.0 * 100 - 6.0 - (10.06 * 100 + 5.05), abs=0.01
+    )
+    assert buy_actual["floating_pnl"] == 0.0
+    buy_id = bought.fact["journal"]["id"]
+
+    detail = await get.execute(buy_id, VIEWER_AGENT_A)
+    assert detail.fact["actual"]["open_qty"] == 0
+    assert detail.fact["actual"]["open_avg_cost"] is None
+
+    reviewed = await review.execute(buy_id, VIEWER_AGENT_A, verdict="right", horizon_days=3)
+    assert reviewed.fact["review"]["counterfactual"]["status"] == "ok"
+
+    out = (await stats.execute(VIEWER_AGENT_A, by="setup", min_sample=1)).fact["stats"]
+    assert out["total"] == 1
+    group = out["groups"][0]
+    assert group["decided"] == 1 and group["wins"] == 1
+    assert group["fees_total"] == pytest.approx(5.05)
+
+
+async def test_sell_only_trades_keep_open_avg_cost_none_and_mark_insufficient_history() -> None:
+    """只有卖出流水时也不能 round(None)：open_qty==0、成本未知，显式 insufficient_history。"""
+    record, get, _, review, stats, facts, _, _ = _build()
+    facts.bars_data["600519"] = _bars()
+    _sell_order_and_trade(facts, order_id=102)
+    facts.acct_trades[(ACC_A, "600519")] = list(facts.trades[102])
+    sell_at = DECISION_AT + timedelta(hours=2)
+
+    sold = await record.execute(
+        VIEWER_AGENT_A,
+        decision="sell",
+        code="600519",
+        reason="止盈",
+        setup="止盈",
+        order_id=102,
+        decision_at=sell_at,
+    )
+    actual = sold.fact["actual"]
+    assert actual["status"] == "ok"
+    assert actual["filled"] is True
+    assert actual["open_qty"] == 0
+    assert actual["open_avg_cost"] is None
+    assert actual["realized_pnl"] == 0.0
+    assert actual["floating_pnl"] == 0.0
+    assert any("trade_history_insufficient" in item for item in actual["unknown"])
+    sell_id = sold.fact["journal"]["id"]
+
+    detail = await get.execute(sell_id, VIEWER_AGENT_A)
+    assert detail.fact["actual"]["open_avg_cost"] is None
+
+    reviewed = await review.execute(sell_id, VIEWER_AGENT_A, verdict="right", horizon_days=3)
+    cf = reviewed.fact["review"]["counterfactual"]
+    assert cf["status"] == "ok"
+    assert cf["decision"] == "sell"
+    # 卖出视角：若继续持有到窗口末的收益，avoided = 卖出躲掉的跌幅（正=卖对了）
+    assert cf["avoided_pct"] == pytest.approx(-(cf["continue_hold_return_pct"]), abs=1e-6)
+
+    out = (await stats.execute(VIEWER_AGENT_A, by="setup", min_sample=1)).fact["stats"]
+    assert out["total"] == 1
+    assert out["groups"][0]["fees_total"] == pytest.approx(6.0)
+
+
+async def test_list_returns_reviewed_and_pending_totals_with_pagination() -> None:
+    """reviewed_total/pending_total 与 total 同口径（不受 limit 分页影响），三类相加等于 total。"""
+    record, _, list_, review, _, _, _, _ = _build()
+    ids: list[int] = []
+    for index in range(3):
+        result = await record.execute(
+            VIEWER_AGENT_A,
+            decision="watch",
+            code="000001",
+            reason=f"观望 {index}",
+            setup="观望",
+            decision_at=DECISION_AT + timedelta(hours=index),
+        )
+        ids.append(result.fact["journal"]["id"])
+
+    before = (await list_.execute(VIEWER_AGENT_A, limit=1)).fact
+    assert before["total"] == 3
+    assert before["reviewed_total"] == 0
+    assert before["pending_total"] == 3
+    assert before["count"] == 1
+
+    await review.execute(ids[0], VIEWER_AGENT_A, verdict="right")
+    page = (await list_.execute(VIEWER_AGENT_A, limit=1, offset=0)).fact
+    assert page["count"] == 1
+    assert page["total"] == 3
+    assert page["reviewed_total"] == 1
+    assert page["pending_total"] == 2
+    assert page["reviewed_total"] + page["pending_total"] == page["total"]
+
+    # 过滤条件与 total/count_reviewed 同口径
+    filtered = (await list_.execute(VIEWER_AGENT_A, setup="观望", limit=1)).fact
+    assert filtered["total"] == 3
+    assert filtered["reviewed_total"] == 1
+    assert filtered["pending_total"] == 2
+
+
+async def test_journal_stats_uses_one_batched_brief_query() -> None:
+    """统计归因只调一次批量 actual_briefs，不逐条重查订单/流水/行情/持仓。"""
+    record, _, _, review, stats, facts, _, _ = _build()
+    facts.bars_data["600519"] = _bars()
+    await _seed_order(facts, order_id=101)
+    recorded = await record.execute(
+        VIEWER_AGENT_A,
+        decision="buy",
+        code="600519",
+        reason="首板",
+        setup="首板回封",
+        playbook_key="daban",
+        order_id=101,
+        decision_at=DECISION_AT,
+    )
+    await review.execute(
+        recorded.fact["journal"]["id"], VIEWER_AGENT_A, verdict="right", horizon_days=3
+    )
+    facts.calls.clear()
+
+    out = (await stats.execute(VIEWER_AGENT_A, by="setup", min_sample=1)).fact["stats"]
+    assert out["total"] == 1
+    group = out["groups"][0]
+    assert group["decided"] == 1 and group["wins"] == 1
+    assert group["fees_total"] == pytest.approx(5.05)
+    assert group["filled_amount_total"] == pytest.approx(1006.0)
+    assert facts.calls == [("actual_briefs", 1)]

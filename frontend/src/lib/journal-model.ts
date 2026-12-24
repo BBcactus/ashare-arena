@@ -11,6 +11,7 @@ import type {
   JournalDecision,
   JournalEntry,
   JournalErrorType,
+  JournalListFact,
   JournalMarketSnapshot,
   JournalReviewSummary,
   JournalVerdict,
@@ -240,4 +241,35 @@ export function journalReviewSummaryText(
 /** 统计分组样本状态标签：不足/初步/可用，避免把 1–2 笔当结论。 */
 export function sampleStatusLabel(status: string): string {
   return SAMPLE_STATUS_LABEL[status] ?? status;
+}
+
+/** 「我的」页日志卡的日志 / 已复盘 / 待复盘三类计数。 */
+export interface JournalCardCounts {
+  total: number;
+  reviewed: number;
+  pending: number;
+}
+
+/**
+ * 日志卡计数口径：一律取列表接口的全量 total/reviewed_total/pending_total，
+ * 不拿第一屏 items 去数已复盘/待复盘（>100 条时三者会对不上）。
+ * 仅当旧响应缺这两个字段时才按 items 回退估算。
+ */
+export function journalCardCounts(
+  fact: Pick<JournalListFact, "items" | "total"> &
+    Partial<Pick<JournalListFact, "reviewed_total" | "pending_total">>
+): JournalCardCounts {
+  const items = fact.items ?? [];
+  const total = fact.total ?? items.length;
+  const reviewed =
+    fact.reviewed_total ??
+    Math.min(
+      items.filter((item) => item.review_summary !== null).length,
+      total
+    );
+  return {
+    total,
+    reviewed,
+    pending: fact.pending_total ?? Math.max(total - reviewed, 0),
+  };
 }

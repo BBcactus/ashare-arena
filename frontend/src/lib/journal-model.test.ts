@@ -12,6 +12,7 @@ import {
   JOURNAL_DECISION_LABEL,
   JOURNAL_ERROR_TYPE_LABEL,
   JOURNAL_VERDICT_LABEL,
+  journalCardCounts,
   journalPlaybookLabel,
   journalReviewSummaryText,
   marketSnapshotText,
@@ -237,4 +238,37 @@ test("复盘摘要：未复盘 / verdict + 错误类型 + 非 ok 反事实状态
     }),
     "未判定 · 其他 · 行情不足（unknown）"
   );
+});
+
+test("日志卡计数：总览与已复盘/待复盘同口径（>100 条也不靠第一屏 items 数）", () => {
+  // 第一屏只有 2 条且都没复盘，但全量 total=250，已复盘 40、待复盘 210
+  const fact = {
+    items: [
+      { review_summary: null },
+      { review_summary: null },
+    ] as never,
+    total: 250,
+    reviewed_total: 40,
+    pending_total: 210,
+  };
+  const counts = journalCardCounts(fact);
+  assert.deepEqual(counts, { total: 250, reviewed: 40, pending: 210 });
+  assert.equal(counts.reviewed + counts.pending, counts.total);
+});
+
+test("日志卡计数：旧响应缺 reviewed_total/pending_total 时才按 items 回退", () => {
+  const fact = {
+    items: [{ review_summary: null }, { review_summary: { verdict: "right" } }],
+    total: 2,
+  } as never;
+  assert.deepEqual(journalCardCounts(fact), {
+    total: 2,
+    reviewed: 1,
+    pending: 1,
+  });
+  assert.deepEqual(journalCardCounts({ items: [], total: 0 } as never), {
+    total: 0,
+    reviewed: 0,
+    pending: 0,
+  });
 });
