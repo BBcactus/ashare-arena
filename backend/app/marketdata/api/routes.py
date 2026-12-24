@@ -38,6 +38,7 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.pagination import MAX_PAGE_SIZE, attach_pagination, page_fact
 from app.shared.kernel.query import TradeDateParam, reject_unknown_query_params
+from app.shared.kernel.result import ToolResult
 
 router = APIRouter(
     prefix="/api/v1/market",
@@ -851,6 +852,24 @@ def _subscription_limits() -> StreamSubscriptionLimits:
     return build_subscription_limits(get_settings())
 
 
+def _subscribe_subject_id(result: ToolResult, raw_codes: str | list[str]) -> str:
+    """订阅审计的 subject_id：优先取已登记的规范化代码（字符串输入不会按字符拆开）。"""
+    subscriptions = (result.fact or {}).get("subscriptions") or []
+    codes = [
+        str(entry["code"])
+        for entry in subscriptions
+        if isinstance(entry, dict) and entry.get("code")
+    ]
+    if not codes:
+        parts = (
+            raw_codes
+            if isinstance(raw_codes, list)
+            else str(raw_codes).replace("，", ",").split(",")
+        )
+        codes = [str(part).strip() for part in parts if str(part).strip()]
+    return ",".join(codes)[:64]
+
+
 class StreamSubscribeBody(BaseModel):
     codes: str | list[str] = Field(
         ..., description="6 位股票代码（逗号分隔字符串或数组；单次最多 100 只）"
@@ -894,9 +913,7 @@ async def subscribe_market_stream(
                 actor_id=str(identity.agent.id),
                 action="stream.subscribe",
                 subject_type="stream_subscription",
-                subject_id=",".join(str(c) for c in body.codes)[:64]
-                if isinstance(body.codes, str)
-                else ",".join(body.codes)[:64],
+                subject_id=_subscribe_subject_id(result, body.codes),
                 result="rejected" if result.gap else "success",
                 detail={
                     "gap": result.gap,

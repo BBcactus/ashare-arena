@@ -77,7 +77,6 @@ STREAM_SIGNAL_VOLUME_WINDOW_SECONDS = 60
 STREAM_SIGNAL_WINDOW_SECONDS = 180
 STREAM_SIGNAL_COOLDOWN_SECONDS = 60
 STREAM_SIGNAL_STALE_SECONDS = 15.0
-STREAM_SIGNAL_MAX_AGE_SECONDS = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,8 +94,6 @@ class StreamSignalConfig:
     window_seconds: int = STREAM_SIGNAL_WINDOW_SECONDS
     cooldown_seconds: int = STREAM_SIGNAL_COOLDOWN_SECONDS
     stale_after_seconds: float = STREAM_SIGNAL_STALE_SECONDS
-    #: ring 里最多回看的秒数（窗口 + 60s 基准 + 余量；超出不看）。
-    max_lookback_seconds: int = STREAM_SIGNAL_MAX_AGE_SECONDS
 
     def threshold_for(self, kind: str) -> Decimal:
         return _threshold_for(kind, self)
@@ -354,6 +351,7 @@ def evaluate_stream_signals(
             gaps=("signals.disabled",),
         )
 
+    # 回看窗口由配置的窗口/量能基线推出（window 收益 + 前后两段量能 + 少量余量）。
     lookback = timedelta(
         seconds=max(cfg.window_seconds, cfg.volume_window_seconds * 2, 120) + 15
     )
