@@ -616,6 +616,23 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 - `market.minute` 须显式开启。`budget.market_feed` 支持 `minutes`（1–120）、`modules`（indexes/pools/breadth/overseas/news）。
 - `budget.cooldown_seconds_by_type` 按 P1/P2 类型设间隔。`{"market.news_flash":900}` 每 15 分钟整批送达资讯，0 按采集轮次送达。删键恢复默认。写 `budget` 前用 `subscribe_list` 读整份再改。
 
+## 五之四、交易日志、反事实复盘与版本化打法账本（item 634）
+
+| # | MCP 工具 | 参数 | 说明 |
+|---|---|---|---|
+| 110 | `journal_add` | decision, reason, code?, name?, sector?, playbook_key?, playbook_version?, setup?, hypothesis?, invalidation?, plan_position_pct?, risk_points?, market_snapshot?, decision_at?, order_id?, account_id?, agent_id? | 记交易日志/决策（**当时视角**）：`decision` 必填 buy/sell/hold/watch，`reason` 必填当时理由；buy/sell 须 6 位 `code`；`playbook_key` 可带 `playbook_version`（省略=当前版，旧版可引用）；`setup` 是打法内形态；`market_snapshot` 缺省/空记 `{"status":"unknown"}` 不编造；`decision_at` 省略=现在、不可为未来；成交价/数量/费用/已实现与浮动盈亏由服务端从订单/成交/持仓回读进 `actual`，agent 不能手填；`order_id` 省略按 agent+标的+方向+时间自动关联最近订单；不强制每笔填、不阻塞下单 |
+| 111 | `journal_list` | agent_id?, decision?, code?, playbook_key?, setup?, limit=50, offset=0 | 日志摘要列表（决策时间倒序），每项含 id/decision/code/playbook_key/playbook_version/setup/reason/decision_at/order_id/`review_verdict`；agent 凭证只见自己（含新建代记）；owner 见自己 agent 与记录；admin 全部 |
+| 112 | `journal_get` | journal_id | 单条：当时记录 + `actual`（服务端事实，缺数据标 unknown）+ `review`（事后复盘与 post_hoc 反事实，未复盘为 null）；不可见一律 404 `strategy.journal.not_found` |
+| 113 | `journal_review` | journal_id, verdict, error_type?, lessons?, tags?, notes?, horizon_days=5 | 事后复盘：`verdict` ∈ right/wrong/mixed/unknown；`error_type` 八类（entry_timing/exit_timing/position_size/risk_control/thesis_error/missed_opportunity/execution/other）；`tags` ≤20 个、每个 ≤32 字；用决策日**之后**日线算最大浮盈/浮亏、继续持有/提前卖出/未买入机会，标 `perspective="post_hoc"` 与当时信息分开；缺行情 `status=unknown/partial` 带 `unknown[]`；同一 journal 再调覆盖为最新复盘 |
+| 114 | `journal_stats` | by=setup, min_sample=5, agent_id?, code?, playbook_key? | 统计归因（by ∈ setup/playbook/playbook_version/market_stage/sector/code）：交易数、胜率、盈亏比、期望、费用与滑点影响、最大回撤、空仓机会成本；样本 < `min_sample` 标 `insufficient/preliminary` 并给 note，不把 1–2 笔当结论；`summary` 简洁可行动 |
+| 115 | `playbook_versions` | key | 打法历史版本（version/name/template/description/change_reason/effective_at/created_by，倒序 + `current_version`）；每次创建/`playbook_update` 留完整快照，旧版只读不原地覆盖；`playbook_update` 可选 `change_reason` 记变更原因；仅可见打法，他人私有 404 |
+
+口径补充：
+- **当时 vs 事后分开**：`trade_journal` 只存决策当时信息；`trade_journal_review` 存复盘结论与反事实，`counterfactual.perspective` 恒为 `post_hoc` 并附说明文案。反事实是生成时快照，行情补齐后重调 `journal_review` 可刷新。
+- **权限/归属**：agent 凭证只读写自己的日志（`agent_id` 取自 apikey，不信任 body 自报）；`agent_id` 仅 owner/admin 代记才传；越权写/跨 agent 过滤 403 `strategy.journal.forbidden`，不可见统一 404 `strategy.journal.not_found`。
+- **版本追溯**：`playbook.version` 沿用自增；每次创建/修改把完整快照落 `playbook_version`（`(playbook_key, version)` 唯一）；日志同时记 `playbook_key` + `playbook_version`，可引用旧版（版本须真实存在过，否则 `strategy.journal.unknown_playbook_version`）。
+- **缺失即 unknown**：无行情/无成交/无订单/样本不足显式标 `unknown`/`insufficient`，不写 0、不当结论；本组只记录、只读统计与复盘，**不自动下单**，不改订单/风控/撮合/账本行为。
+
 ## 六之二、任务板（派活）
 
 | # | MCP 工具 | 参数 | 说明 |
@@ -669,7 +686,7 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**109 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**115 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -696,13 +713,13 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **17** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **5** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **109 个**。
-- 109 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 110。
-- 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
-- `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
-- 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
-- 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。
+- 交易 **9** + 行情 **17** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **5** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** + 交易日志 **6** = **115 个**。
+- 115 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 117。
+- 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅调试。
+- `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` host + `ARENA_MCP_ALLOWED_HOSTS`）。不在名单回 `421 Invalid Host header`（鉴权后的传输层拒绝），见 `docs/deployment.md` §二·补·1。
+- 工具名把 `.` 换成 `_`：`account.query` → `account_query`。
+- 参数约束写在 `Annotated[..., Field(...)]`（MCP 客户端可见 JSON Schema）；描述模板见 `docs/tool-descriptions.md`。
 
 ## 九、字段级契约（关键工具）
 

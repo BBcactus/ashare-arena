@@ -5,13 +5,25 @@
 - 两者都是**用户私有**资源：`user_id` 记归属用户，同一用户名下所有 agent 都能选用；
   `visibility=public` 时其他登录用户只读可选。`shared` 是旧分享开关，与 visibility 同步。
 """
+
 from __future__ import annotations
 
 import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, Index, Integer, UniqueConstraint, Uuid, func, text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    UniqueConstraint,
+    Uuid,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -36,7 +48,9 @@ class PlaybookRow(Base):
     template: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     description: Mapped[str | None] = mapped_column(TEXT)
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
-    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # 生成者 agent（来源标记，不再决定归属）
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid
+    )  # 生成者 agent（来源标记，不再决定归属）
     user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # 归属用户：同一用户名下 agent 都可选用
     visibility: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'private'")
@@ -44,6 +58,103 @@ class PlaybookRow(Base):
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
     #: 旧分享开关，与 visibility 同步：public ⇔ shared=True。
     shared: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PlaybookVersionRow(Base):
+    """打法版本快照（只追加、不原地覆盖）：旧版保留可追溯，`docs/trade-journal.md` §二。
+
+    `(playbook_key, version)` 唯一；playbook 表仍是「当前版本」。
+    """
+
+    __tablename__ = "playbook_version"
+    __table_args__ = (
+        UniqueConstraint("playbook_key", "version", name="uq_playbook_version_key_version"),
+        Index("ix_playbook_version_playbook_key", "playbook_key"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    playbook_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    template: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    description: Mapped[str | None] = mapped_column(TEXT)
+    #: 为什么改成这一版（用户/agent 填）；历史回填的基线与接口缺省时为空。
+    change_reason: Mapped[str | None] = mapped_column(TEXT)
+    effective_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    created_by: Mapped[str | None] = mapped_column(TEXT)  # 写入者标记（user/agent/admin id）
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class TradeJournalRow(Base):
+    """结构化交易日志：**决策当时视角**（不含事后归因，见 `TradeJournalReviewRow`）。"""
+
+    __tablename__ = "trade_journal"
+    __table_args__ = (
+        Index("ix_trade_journal_agent_id", "agent_id"),
+        Index("ix_trade_journal_order_id", "order_id"),
+        Index("ix_trade_journal_code", "code"),
+        Index("ix_trade_journal_playbook_key", "playbook_key"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    account_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    decision: Mapped[str] = mapped_column(TEXT, nullable=False)  # buy/sell/hold/watch
+    code: Mapped[str | None] = mapped_column(TEXT)
+    name: Mapped[str | None] = mapped_column(TEXT)
+    sector: Mapped[str | None] = mapped_column(TEXT)
+    playbook_key: Mapped[str | None] = mapped_column(TEXT)
+    playbook_version: Mapped[int | None] = mapped_column(Integer)
+    setup: Mapped[str | None] = mapped_column(TEXT)
+    reason: Mapped[str] = mapped_column(TEXT, nullable=False)
+    hypothesis: Mapped[str | None] = mapped_column(TEXT)
+    invalidation: Mapped[str | None] = mapped_column(TEXT)
+    plan_position_pct: Mapped[float | None] = mapped_column(Numeric(6, 2))
+    risk_points: Mapped[str | None] = mapped_column(TEXT)
+    #: 市场特征快照（JSONB）：缺失显式 `{"status": "unknown"}`，不编造不当 0。
+    market_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text('\'{"status": "unknown"}\'::jsonb')
+    )
+    decision_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    order_id: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TradeJournalReviewRow(Base):
+    """事后复盘：结论/错误类型/教训标签 + 服务端计算的反事实快照（事后视角）。"""
+
+    __tablename__ = "trade_journal_review"
+    __table_args__ = (
+        UniqueConstraint("journal_id", name="uq_trade_journal_review_journal_id"),
+        Index("ix_trade_journal_review_agent_id", "agent_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    journal_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("trade_journal.id", ondelete="CASCADE"), nullable=False
+    )
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    verdict: Mapped[str] = mapped_column(TEXT, nullable=False)  # right/wrong/mixed/unknown
+    error_type: Mapped[str | None] = mapped_column(TEXT)
+    lessons: Mapped[str | None] = mapped_column(TEXT)
+    tags: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    notes: Mapped[str | None] = mapped_column(TEXT)
+    horizon_days: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("5"))
+    counterfactual: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    reviewed_by: Mapped[str | None] = mapped_column(TEXT)
+    reviewed_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
@@ -104,7 +215,9 @@ class RoleRow(Base):
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
-    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # 创建者 agent（来源标记，不再决定归属）
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid
+    )  # 创建者 agent（来源标记，不再决定归属）
     user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # 归属用户：同一用户名下 agent 都可选用
     visibility: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'private'")

@@ -52,7 +52,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-16 盘前承诺：commitment_add / list / cancel / reply / tools：102 → 107。
 #: 2026-12-17 成长闭环：discipline_feedback（过程证据/反例）：107 → 108。
 #: 2026-12-21 选股回测（item 581）：screen_backtest（只读选股回测 + T+N 前向收益 + 情绪分层）：108 → 109。
-EXPECTED_TOOL_COUNT = 109
+#: 2026-12-24 交易日志/反事实归因/版本化打法账本（item 634）：
+#: journal_add/journal_list/journal_get/journal_review/journal_stats/playbook_versions：109 → 115。
+EXPECTED_TOOL_COUNT = 115
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -142,6 +144,13 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     # 执行链 S3：单事务改单 + 批量撤
     "order_replace": ("PUT", "/api/v1/order/{order_id}"),
     "order_cancel_all": ("POST", "/api/v1/order/cancel-all"),
+    # item 634：交易日志 / 事后反事实复盘 / 统计归因 / 版本化打法账本
+    "journal_add": ("POST", "/api/v1/strategy/journal"),
+    "journal_list": ("GET", "/api/v1/strategy/journal"),
+    "journal_get": ("GET", "/api/v1/strategy/journal/{journal_id}"),
+    "journal_review": ("POST", "/api/v1/strategy/journal/{journal_id}/review"),
+    "journal_stats": ("GET", "/api/v1/strategy/journal/stats"),
+    "playbook_versions": ("GET", "/api/v1/strategy/playbooks/{key}/versions"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -209,6 +218,11 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         "where": {"field": "change_pct_1d", "op": ">", "value": 0.1},
         "forward_days": [3, 5],
     },
+    # item 634：交易日志 / 反事实归因 / 版本化打法账本
+    "journal_add": {"decision": "buy", "reason": "首板回封，冲高试仓"},
+    "journal_get": {"journal_id": 1},
+    "journal_review": {"journal_id": 1, "verdict": "right"},
+    "playbook_versions": {"key": "daban"},
 }
 
 
@@ -264,7 +278,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 109
+    assert EXPECTED_TOOL_COUNT == 115
 
 
 async def test_all_new_tools_registered() -> None:
@@ -305,6 +319,7 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         rule_id=required.get("rule_id"),
         request_id=required.get("request_id"),
         order_id=required.get("order_id"),
+        journal_id=required.get("journal_id"),
     )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path

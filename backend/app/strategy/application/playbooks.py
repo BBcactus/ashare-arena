@@ -6,6 +6,7 @@
 
 可见 ≠ 可改：`_owns` 只认归属用户或管理员，公开条目对其他人仍然只读。
 """
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ from app.strategy.domain.errors import (
 from app.strategy.domain.models import (
     PLAYBOOK_SOURCES,
     Playbook,
+    PlaybookVersion,
     is_visible_to_user,
     validate_name,
     validate_playbook_key,
@@ -57,11 +59,17 @@ class PlaybookRepositoryPort(Protocol):
         name: str | None = None,
         status: str | None = None,
         visibility: str | None = None,
+        change_reason: str | None = None,
+        created_by: str | None = None,
     ) -> Playbook: ...
 
     async def delete(self, key: str) -> None: ...
 
     async def set_shared(self, key: str, shared: bool) -> Playbook: ...
+
+    async def list_versions(self, key: str) -> list[PlaybookVersion]: ...
+
+    async def get_version(self, key: str, version: int) -> PlaybookVersion | None: ...
 
 
 def playbook_payload(
@@ -99,7 +107,9 @@ class ListPlaybooks:
         if status is not None:
             status = validate_status(status, code="strategy.playbook.invalid_status")
         if source is not None:
-            source = validate_source(source, PLAYBOOK_SOURCES, code="strategy.playbook.invalid_source")
+            source = validate_source(
+                source, PLAYBOOK_SOURCES, code="strategy.playbook.invalid_source"
+            )
         items = await self._repository.list(
             status=status,
             source=source,
@@ -122,9 +132,7 @@ class ListPlaybooks:
         return ok(fact, evidence=EVIDENCE, as_of=datetime.now(UTC))
 
 
-def _visible(
-    playbook: Playbook, *, viewer_user_id: UUID | None, viewer_is_admin: bool
-) -> bool:
+def _visible(playbook: Playbook, *, viewer_user_id: UUID | None, viewer_is_admin: bool) -> bool:
     return is_visible_to_user(
         source=playbook.source,
         owner_user_id=playbook.user_id,
@@ -222,11 +230,7 @@ class CreatePlaybook:
             )
         )
         return ok(
-            {
-                "playbook": playbook_payload(
-                    playbook, viewer_user_id=user_id, viewer_is_admin=False
-                )
-            },
+            {"playbook": playbook_payload(playbook, viewer_user_id=user_id, viewer_is_admin=False)},
             evidence=EVIDENCE,
             as_of=datetime.now(UTC),
         )
@@ -245,6 +249,8 @@ class UpdatePlaybook:
         name: Any = None,
         status: Any = None,
         visibility: Any = None,
+        change_reason: Any = None,
+        created_by: str | None = None,
         actor_is_admin: bool = False,
         actor_user_id: UUID | None = None,
     ) -> ToolResult:
@@ -284,6 +290,12 @@ class UpdatePlaybook:
             "status": checked_status,
             "visibility": checked_visibility,
         }
+        # 版本化打法账本：每次修改都生成新版本快照；change_reason 记录「为什么改」。
+        checked_reason = _clean_change_reason(change_reason) if change_reason is not None else None
+        if checked_reason is not None:
+            update_fields["change_reason"] = checked_reason
+        if created_by is not None:
+            update_fields["created_by"] = created_by
         playbook = await self._repository.update(checked_key, **update_fields)
         return ok(
             {
@@ -375,9 +387,7 @@ class SetPlaybookShared:
                 detail={"key": existing.key, "source": existing.source},
             )
         changed = (existing.visibility == "public") != shared
-        playbook = (
-            await self._repository.set_shared(existing.key, shared) if changed else existing
-        )
+        playbook = await self._repository.set_shared(existing.key, shared) if changed else existing
         return ok(
             {
                 "playbook": playbook_payload(
@@ -392,6 +402,39 @@ class SetPlaybookShared:
         )
 
 
+class ListPlaybookVersions:
+    """打法版本历史（只读）：旧版保留可追溯，交易日志按 `(key, version)` 关联。"""
+
+    def __init__(self, repository: PlaybookRepositoryPort) -> None:
+        self._repository = repository
+
+    async def execute(
+        self,
+        key: str,
+        *,
+        viewer_user_id: UUID | None = None,
+        viewer_is_admin: bool = False,
+    ) -> ToolResult:
+        checked_key = validate_playbook_key(key)
+        playbook = await self._repository.get(checked_key)
+        if playbook is None or not _visible(
+            playbook, viewer_user_id=viewer_user_id, viewer_is_admin=viewer_is_admin
+        ):
+            raise PlaybookNotFound(f"打法 {key} 不存在", detail={"key": key})
+        versions = await self._repository.list_versions(checked_key)
+        items = [version.to_payload() for version in versions]
+        return ok(
+            {
+                "key": checked_key,
+                "current_version": playbook.version,
+                "items": items,
+                "count": len(items),
+            },
+            evidence=EVIDENCE,
+            as_of=datetime.now(UTC),
+        )
+
+
 def _clean_description(value: Any) -> str | None:
     if value is None:
         return None
@@ -400,10 +443,29 @@ def _clean_description(value: Any) -> str | None:
     return value.strip() or None
 
 
+def _clean_change_reason(value: Any) -> str | None:
+    """变更原因：为什么改成这一版（≤1000 字符，空串视为未填）。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidArgument(
+            "change_reason 必须是字符串",
+            code="strategy.playbook.invalid_change_reason",
+        )
+    cleaned = value.strip()
+    if len(cleaned) > 1000:
+        raise InvalidArgument(
+            "change_reason 最长 1000 字符",
+            code="strategy.playbook.invalid_change_reason",
+        )
+    return cleaned or None
+
+
 __all__ = [
     "CreatePlaybook",
     "DeletePlaybook",
     "GetPlaybook",
+    "ListPlaybookVersions",
     "ListPlaybooks",
     "PlaybookRepositoryPort",
     "SetPlaybookShared",

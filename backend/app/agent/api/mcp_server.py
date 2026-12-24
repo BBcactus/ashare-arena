@@ -307,6 +307,25 @@ CODE_HINT: dict[str, str] = {
     "output.share_confirmation_required": "深度研究（research）可能含第三方版权内容，"
     "分享必须 owner 在用户端带 confirm_share 确认；agent 侧不要重试",
     "output.not_found": "先 output_list 看有没有这份产出；slug 大小写/日期前缀不对也会 404",
+    # 交易日志 / 反事实归因 / 版本化打法账本（item 634）
+    "strategy.journal.not_found": "journal_id 不对或不在你的归属范围内；先 journal_list 看列表",
+    "strategy.journal.forbidden": "这条日志/动作不属于你：agent 只能读写自己的日志，"
+    "看不到别人的就跳过，不要换 agent_id 绕过",
+    "strategy.journal.invalid_decision": "decision 只能是 buy / sell / hold / watch",
+    "strategy.journal.invalid_verdict": "verdict 只能是 right / wrong / mixed / unknown",
+    "strategy.journal.invalid_error_type": "error_type 用文档列出的八类之一或省略，"
+    "不知道就省略，不要猜",
+    "strategy.journal.code_required": "buy / sell 必须带 6 位数字标的代码 code；hold / watch 可省略",
+    "strategy.journal.invalid_code": "code 必须是 6 位数字（如 600519 / 000001 / 920001）",
+    "strategy.journal.invalid_playbook_version": "playbook_version 是正整数；省略=当前版本",
+    "strategy.journal.unknown_playbook_version": "该打法没有这个版本；先 playbook_versions "
+    "看真实存在过的版本，别编版本号",
+    "strategy.journal.playbook_key_required": "要指定 playbook_version 时必须同时给 playbook_key",
+    "strategy.journal.invalid_playbook_key": "playbook_key 只能是小写字母开头的 a-z0-9_，2–64 位",
+    "strategy.journal.invalid_horizon": "horizon_days 取 1..60 的整数（交易日数），省略=5",
+    "strategy.journal.invalid_min_sample": "min_sample 取 1..100 的整数，省略=5",
+    "strategy.playbook.invalid_change_reason": "change_reason 是字符串（≤1000 字），"
+    "更新模板时说明为什么改；省略也允许",
 }
 
 
@@ -4098,6 +4117,271 @@ async def playbook_share(
         return await _request(
             "PUT", f"/api/v1/strategy/playbooks/{key}/share", json={"shared": shared}
         )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="看一套打法的历史版本（规则/触发/退出/仓位/止损原样快照、变更原因、生效时间），"
+    "旧版只读保留、不原地覆盖。"
+    "何时用：复盘要确认「当时用的是哪版规则」；或改打法前回看以前怎么定的、为什么改。"
+    "参数：key 是打法 key。"
+    "返回：fact.key / fact.current_version / fact.items（按 version 倒序，每项含 version、name、"
+    "template、description、change_reason、effective_at、created_by）+ fact.count。"
+    "权限：自己可见的打法（预设/公共/自己的）；他人私有按不存在处理。"
+    "失败：strategy.playbook.not_found 先 playbook_list 看 key；strategy.playbook.invalid_key 看 key 格式。"
+)
+async def playbook_versions(
+    key: Annotated[str, Field(description="打法 key，如 daban", min_length=2, max_length=64)],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/strategy/playbooks/{key}/versions")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# --------------------------------------------------------------------- 交易日志 / 复盘 / 统计归因
+
+
+@server.tool(
+    description="记一条交易日志/决策记录（**当时视角**：事后与它分开）：为什么买/卖/拿住/观望、"
+    "用了哪版打法与 setup、当时市场特征快照、假设、失效条件、计划仓位和风险点。"
+    "何时用：决定下单前后、或决定观察但不买时顺手记一笔（buy/sell/hold/watch 都可记）；"
+    "不强制每笔填，也不阻塞下单。"
+    "数字归工具：成交价/数量/费用/已实现盈亏/浮动盈亏由服务端从订单、成交与持仓事实回读"
+    "（fact.journal.actual），不要也不能手填覆盖；对不上或没有数据时显式标 unknown。"
+    "参数：decision 必填（buy/sell/hold/watch）且 reason 必填；buy/sell 必须有 6 位 code；"
+    "playbook_key 可选，省略 playbook_version=当前版本，也可指定真实存在过的历史版本；"
+    "setup 是打法内具体形态（如 首板回封）；hypothesis=当时的假设、invalidation=什么情况算看错；"
+    "market_snapshot 是当时市场特征（如情绪阶段/涨停数/成交额），拿不到就省略或给空，会记显式 unknown，不编造；"
+    "plan_position_pct 是计划仓位百分比 0..100；order_id 省略时服务端按 agent+标的+方向+时间自动找最近订单；"
+    "decision_at 省略=现在（不能晚于当前时间）；agent_id 只有 owner/admin 代记时才传。"
+    "返回：fact.journal（id、decision、code、playbook_key/playbook_version、market_snapshot、"
+    "decision_at、order_id、actual 实际事实、created_at）。"
+    "失败：strategy.journal.invalid_decision/invalid_text/code_required/invalid_code/invalid_plan_position/"
+    "invalid_snapshot 按 gap 改参数；strategy.playbook.not_found 先 playbook_list；"
+    "strategy.journal.unknown_playbook_version 先 playbook_versions；strategy.journal.order_not_owned "
+    "核对 order_id 或省略让服务端自动关联。"
+)
+async def journal_add(
+    decision: Annotated[
+        str, Field(description="buy / sell / hold / watch", min_length=1, max_length=16)
+    ],
+    reason: Annotated[
+        str, Field(description="当时的理由（必填，写清为什么）", min_length=1, max_length=2000)
+    ],
+    code: Annotated[
+        str | None, Field(description="6 位标的代码（buy/sell 必填），如 600519", max_length=16)
+    ] = None,
+    name: Annotated[str | None, Field(description="标的名称（可选）", max_length=64)] = None,
+    sector: Annotated[str | None, Field(description="板块/题材（可选）", max_length=64)] = None,
+    playbook_key: Annotated[
+        str | None, Field(description="使用的打法 key（可选），如 daban", min_length=2, max_length=64)
+    ] = None,
+    playbook_version: Annotated[
+        int | None, Field(description="打法版本；省略=当前版本；旧版也可引用", ge=1)
+    ] = None,
+    setup: Annotated[
+        str | None, Field(description="打法内具体 setup，如 首板回封", max_length=64)
+    ] = None,
+    hypothesis: Annotated[
+        str | None, Field(description="当时的假设/预期（可选）", max_length=2000)
+    ] = None,
+    invalidation: Annotated[
+        str | None, Field(description="失效条件：出现什么就算判断错了", max_length=2000)
+    ] = None,
+    plan_position_pct: Annotated[
+        float | None, Field(description="计划仓位百分比 0..100", ge=0, le=100)
+    ] = None,
+    risk_points: Annotated[
+        str | None, Field(description="主要风险点（可选）", max_length=2000)
+    ] = None,
+    market_snapshot: Annotated[
+        dict[str, Any] | None,
+        Field(description="当时市场特征快照（对象）；缺数据就省略，会记显式 unknown"),
+    ] = None,
+    decision_at: Annotated[
+        str | None,
+        Field(description="决策时间（ISO8601 带时区）；省略=现在，不能晚于当前时间"),
+    ] = None,
+    order_id: Annotated[
+        int | None, Field(description="显式关联订单 id；省略=按标的/方向/时间自动找", ge=1)
+    ] = None,
+    account_id: Annotated[
+        str | None, Field(description="账户 id（UUID，可选）；省略=agent 默认绑定账户")
+    ] = None,
+    agent_id: Annotated[
+        str | None, Field(description="目标 agent id（仅 owner/admin 代记时需要）")
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"decision": decision, "reason": reason}
+    optional = {
+        "code": code,
+        "name": name,
+        "sector": sector,
+        "playbook_key": playbook_key,
+        "playbook_version": playbook_version,
+        "setup": setup,
+        "hypothesis": hypothesis,
+        "invalidation": invalidation,
+        "plan_position_pct": plan_position_pct,
+        "risk_points": risk_points,
+        "market_snapshot": market_snapshot,
+        "decision_at": decision_at,
+        "order_id": order_id,
+        "account_id": account_id,
+        "agent_id": agent_id,
+    }
+    for field_name, value in optional.items():
+        if value is not None:
+            body[field_name] = value
+    try:
+        return await _request("POST", "/api/v1/strategy/journal", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="列交易日志/决策记录（摘要，不含完整 actual，按决策时间倒序）。"
+    "何时用：复盘前回看自己最近怎么判断的；统计归因前确认有哪些记录；查日志 id。"
+    "范围：agent 凭证只能看到自己的；省略 agent_id 即自己。"
+    "参数：agent_id/decision/code/playbook_key/setup 可选过滤；limit 默认 50（1..200）、offset 默认 0。"
+    "返回：fact.items（每项含 id、decision、code、playbook_key、playbook_version、setup、reason、"
+    "decision_at、order_id、review_verdict）+ fact.count + fact.has_more。"
+    "失败：strategy.journal.forbidden 跨 agent 查询被拒（不要绕过）；参数非法按 gap 改。"
+)
+async def journal_list(
+    agent_id: Annotated[str | None, Field(description="按 agent 过滤（UUID）；省略=自己")] = None,
+    decision: Annotated[
+        str | None, Field(description="buy / sell / hold / watch，省略=全部")
+    ] = None,
+    code: Annotated[str | None, Field(description="6 位标的代码过滤")] = None,
+    playbook_key: Annotated[str | None, Field(description="打法 key 过滤")] = None,
+    setup: Annotated[str | None, Field(description="setup 过滤")] = None,
+    limit: Annotated[int, Field(ge=1, le=200, description="返回条数，默认 50")] = 50,
+    offset: Annotated[int, Field(ge=0, description="偏移，默认 0")] = 0,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": limit, "offset": offset}
+    for field_name, value in {
+        "agent_id": agent_id,
+        "decision": decision,
+        "code": code,
+        "playbook_key": playbook_key,
+        "setup": setup,
+    }.items():
+        if value is not None:
+            params[field_name] = value
+    try:
+        return await _request("GET", "/api/v1/strategy/journal", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="看一条交易日志的详情：当时记录 + 服务端从订单/成交/持仓/行情回读的实际事实（actual），"
+    "以及事后复盘（review，含反事实结果，明确标注 post_hoc 事后视角）。"
+    "何时用：复盘、写 weekly review 前取某条日志全貌；确认实际成交/费用/盈亏（别自己算）。"
+    "参数：journal_id 来自 journal_list / journal_add。"
+    "返回：fact.journal（当时字段）+ fact.actual（成交/费用/已实现/浮动/收盘价等，缺数据标 unknown）+ "
+    "fact.review（verdict/error_type/lessons/tags/counterfactual，未复盘为 null）。"
+    "失败：strategy.journal.not_found 先 journal_list 看 id；不是自己的日志按 404 处理，不要绕过。"
+)
+async def journal_get(
+    journal_id: Annotated[int, Field(description="交易日志 id", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/strategy/journal/{journal_id}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="给一条交易日志写事后复盘（**事后视角**）：结论、错误类型、教训、标签，"
+    "并由服务端用决策日之后的日线计算反事实（最大浮盈/浮亏、继续持有/提前卖出/未买入机会结果），"
+    "反事实明确标注为 post_hoc、与决策当时信息分开。"
+    "何时用：交易结束后或 T+N 回看，把「当时怎么想 vs 实际怎样」沉淀成可复用教训。"
+    "参数：journal_id 必填；verdict 必填（right/wrong/mixed/unknown）；error_type 可选（entry_timing/"
+    "exit_timing/position_size/risk_control/thesis_error/missed_opportunity/execution/other）；"
+    "lessons=教训（写成下次能照做的规则）；tags=标签列表（≤20 个、每个≤32 字）；"
+    "horizon_days=观察窗口（交易日数 1..60，默认 5）。同一 journal 再调会覆盖本次复盘（保留最新结论）。"
+    "返回：fact.journal_id + fact.review（含 counterfactual{status,unknown[],perspective,...}）+ fact.actual。"
+    "失败：strategy.journal.not_found 先 journal_list；strategy.journal.invalid_verdict/"
+    "invalid_error_type/invalid_tags/invalid_horizon 按 gap 改；行情缺失时 status=unknown/partial 属正常，"
+    "不要编造价格。"
+)
+async def journal_review(
+    journal_id: Annotated[int, Field(description="要复盘的交易日志 id", ge=1)],
+    verdict: Annotated[
+        str, Field(description="right / wrong / mixed / unknown", min_length=1, max_length=16)
+    ],
+    error_type: Annotated[
+        str | None,
+        Field(
+            description="entry_timing / exit_timing / position_size / risk_control / "
+            "thesis_error / missed_opportunity / execution / other"
+        ),
+    ] = None,
+    lessons: Annotated[
+        str | None, Field(description="教训（可复用的一句话结论）", max_length=2000)
+    ] = None,
+    tags: Annotated[
+        list[str] | None, Field(description="标签（≤20 个，每个≤32 字）")
+    ] = None,
+    notes: Annotated[str | None, Field(description="补充说明（可选）", max_length=2000)] = None,
+    horizon_days: Annotated[
+        int, Field(ge=1, le=60, description="反事实观察窗口（交易日数），默认 5")
+    ] = 5,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"verdict": verdict, "horizon_days": horizon_days}
+    for field_name, value in {
+        "error_type": error_type,
+        "lessons": lessons,
+        "tags": tags,
+        "notes": notes,
+    }.items():
+        if value is not None:
+            body[field_name] = value
+    try:
+        return await _request(
+            "POST", f"/api/v1/strategy/journal/{journal_id}/review", json=body
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="交易统计归因：按 setup / 打法 / 打法版本 / 市场阶段 / 板块 / 标的汇总交易数、胜率、盈亏比、"
+    "期望、费用与滑点影响、最大回撤、空仓机会成本；样本不足或数据缺失会明确标注（不把 1–2 笔当结论）。"
+    "何时用：周期性复盘决定哪套打法/哪个 setup 值得留、哪版改坏了；只在自己的日志范围内统计。"
+    "参数：by 是分组维度（默认 setup）；min_sample 是样本门槛（默认 5，低于此数标 insufficient/preliminary）；"
+    "agent_id/code/playbook_key 可选过滤。"
+    "返回：fact.stats{total, group_count, groups[]（每组 key/count/decided/win_rate/payoff_ratio/expectancy_pct/"
+    "fees_total/fee_impact_pct/max_drawdown_pct/cash_opportunity_cost_pct/sample_status/note）、"
+    "summary（简洁可行动的提示）、notes}。"
+    "失败：strategy.journal.invalid_dimension/invalid_min_sample 按 gap 改；strategy.journal.forbidden 跨 agent。"
+)
+async def journal_stats(
+    by: Annotated[
+        str,
+        Field(description="setup / playbook / playbook_version / market_stage / sector / code"),
+    ] = "setup",
+    min_sample: Annotated[
+        int, Field(ge=1, le=100, description="样本门槛（默认 5）；低于此数别当结论")
+    ] = 5,
+    agent_id: Annotated[str | None, Field(description="按 agent 过滤（UUID）；省略=自己")] = None,
+    code: Annotated[str | None, Field(description="6 位标的代码过滤")] = None,
+    playbook_key: Annotated[str | None, Field(description="打法 key 过滤")] = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"by": by, "min_sample": min_sample}
+    for field_name, value in {
+        "agent_id": agent_id,
+        "code": code,
+        "playbook_key": playbook_key,
+    }.items():
+        if value is not None:
+            params[field_name] = value
+    try:
+        return await _request("GET", "/api/v1/strategy/journal/stats", params=params)
     except ArenaError as exc:
         return _gap(exc)
 
