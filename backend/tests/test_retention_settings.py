@@ -4,6 +4,7 @@
 purge 作业构造时抛 `ValueError`，每日 04:14 / 04:16 调度反复失败；`Field(ge=1)`
 把错误前移到进程启动期（env 非整数本来就是 `ValidationError`）。
 """
+
 from __future__ import annotations
 
 import pytest
@@ -18,6 +19,7 @@ RETENTION_FIELDS = (
         "SECTOR_MEMBER_SNAPSHOT_RETENTION_DAYS",
         180,
     ),
+    ("quote_detail_retention_days", "QUOTE_DETAIL_RETENTION_DAYS", 5),
 )
 
 
@@ -48,3 +50,10 @@ def test_kwarg_zero_rejected(field_name: str, _env: str, _default: int) -> None:
 def test_one_day_is_accepted(field_name: str, _env: str, _default: int) -> None:
     settings = Settings(_env_file=None, **{field_name: 1})
     assert getattr(settings, field_name) == 1
+
+
+def test_quote_detail_retention_is_off_and_dry_run_by_default() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.quote_detail_retention_enabled is False
+    assert settings.quote_detail_retention_dry_run is True
+    assert settings.quote_detail_retention_days == 5

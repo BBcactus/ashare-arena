@@ -435,12 +435,16 @@ def test_composite_scope_isolates_failing_source():
 class _FakeExecuteResult:
     rowcount = 1
 
+    def scalar(self) -> bool:
+        # 分区存在性探测：返回 True 让假会话走只读快路径、不实际执行 CREATE TABLE。
+        return True
+
 
 class _RecordingSession:
     def __init__(self) -> None:
         self.statements: list[str] = []
 
-    async def execute(self, stmt):
+    async def execute(self, stmt, params=None):
         self.statements.append(str(stmt.compile(dialect=postgresql.dialect())))
         return _FakeExecuteResult()
 
@@ -453,11 +457,16 @@ def test_repository_is_append_only_via_on_conflict_do_nothing():
         repo.save_ticks([TickRow("600000", NOW, Decimal("10.5"), None, None, None)])
     )
     assert created == 1
-    assert "ON CONFLICT (code, ts) DO NOTHING" in session.statements[0]
+    # 写入前先检查该日分区存在（快路径只读），再 INSERT ... ON CONFLICT DO NOTHING
+    assert "pg_inherits" in session.statements[0]
+    assert "ON CONFLICT (code, ts) DO NOTHING" in session.statements[1]
+    assert "INSERT INTO quote_tick" in session.statements[1]
 
     created = asyncio.run(repo.save_books([BookRow("600000", NOW, bids=(), asks=())]))
     assert created == 1
-    assert "ON CONFLICT (code, ts) DO NOTHING" in session.statements[1]
+    assert "pg_inherits" in session.statements[2]
+    assert "ON CONFLICT (code, ts) DO NOTHING" in session.statements[3]
+    assert "INSERT INTO quote_book" in session.statements[3]
 
 
 # ---------------------------------------------------------------- 腾讯批量五档

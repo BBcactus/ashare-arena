@@ -45,6 +45,7 @@ from app.marketdata.domain.models import (
     ZtReason,
     ZtStock,
 )
+from app.marketdata.domain.quote_partitions import QuotePartition
 from app.marketdata.domain.relative_strength import WindowClosesSnapshot
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.kernel.trading_rules import ListingPosition
@@ -285,6 +286,14 @@ class SyncRepository(Protocol):
     async def delete_sector_flow_ticks_before(self, cutoff: date) -> int: ...
 
     async def delete_auction_frames_before(self, cutoff: date) -> int: ...
+
+    async def list_quote_partitions(self) -> list[QuotePartition]:
+        """当前 schema 下 `quote_tick` / `quote_book` 的全部分区子表。"""
+        ...
+
+    async def drop_quote_partition(self, table: str, name: str) -> None:
+        """`DROP TABLE` 一个已校验的日分区（调用方负责保留期/交易日判断）。"""
+        ...
 
     async def delete_sector_member_snapshots_before(
         self, cutoff: date, *, batch_dates: int = 1

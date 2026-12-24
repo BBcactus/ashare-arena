@@ -12,6 +12,7 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 > 任务：对应 owner 2026-12-24 的问题——「调研 OpenAI Skydive 的工程能力，agent 能否通过实时语音/实时画面流实时操作；我们的 agent 能不能像人一样看分时走势，而不是调 MCP 接口返回；或者后端 3s 调一次分时、把买卖五档合并成一个数据流接口，支持主动订阅，让 agent 用这个流盯盘分析，模拟人看分时图做高抛低吸。」
 >
 > **只做调研与设计，不改业务代码、不写迁移、不新增依赖、不动真实数据/配置/服务、不部署。**
+> **实现状态追记（2026-12-24）**：§4.10 的硬前置「日分区 + 保留期」已由 M1a 落地（`quote_tick`/`quote_book` 按 `ts` 上海自然日 RANGE 分区 + 默认关闭的 5 交易日 `DROP TABLE` 分区清理；迁移 `20261310_quote_partitions`，详见 `docs/data-model.md` §quote_tick、`docs/collection-schedule.md`）。M1 其余部分（3s `quote-stream`、ring、M2+）仍未实施。
 > 基线：`origin/develop` @ `474f13c0`（2026-12-24）。术语沿用[术语表](../glossary.md)、[架构](../architecture.md)、[采集调度表](../collection-schedule.md)、[时间语义](../time-semantics.md)。本文与 [wake-quote-stream](wake-quote-stream.md) 是**续作关系**：沿用它对 SSE 复用、3s 敞口子集、分区前置的结论；新增五档合并、订阅语义、派生信号、与视觉路线的对比，并修正其中「必须推给 listener 本地 ring」这一条（理由见 §4.4）。
 
 ## 0. 结论先行
@@ -21,7 +22,7 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 3. **推荐路线 B：服务端 3 秒数值行情流**——把腾讯批量响应的**现价 tick 与五档盘口合并成单一行情帧**（同一份 `qt.gtimg.cn` 响应本来就同时带两者），只对「有敞口/被订阅」的 ≤50 只子集 3s 采集（其余关注面保持 30s），服务端维护短窗口 ring + 派生特征，**用 0 token 的服务端规则把 3s 流聚合为异动信号**；agent 侧只通过两种方式消费：① 被唤醒时 prompt 动态段里带一段 ≤ 数百字的「盯盘摘要/轨迹」；② 主动调 `stream_read` 看窗口明细。路线 C（再叠加按需截一张分时图）只作为 P3 可选补充；**不做 A 的连续画面流**（§3、§4）。
 4. **最关键的一条：推送 ≠ 唤醒，流 ≠ 每 tick 调模型。** 当前 CLI/ACP 是轮次制，模型在跑一轮时不会异步消费 SSE 帧；把 3s 帧塞进模型既做不到也无意义。所以「流」的核心价值是**服务端在 agent 睡觉时用 0 token 持续记录与求特征**，醒来时给它一段「刚才发生了什么」，并在异常时用现有 `PublishEvent → 订阅/预算/静默/合并` 机制叫醒它。3s 一拍 × 4 小时 = 4800 帧/日，若每帧都叫醒模型 ≈ 1.2 亿 token/日，绝不可行；本方案把唤醒次数仍锁在现有 `max_wakes_per_day` 与事件冷却里（§4.7）。
 5. **「模拟人看分时图高抛低吸」的边界**：能做到**分钟级、事件驱动的盯盘**（异动发现 → 醒来判断 → 调工具确认 → 下单走风控/撮合），不能做到人的秒级盘感与打板抢筹。端到端「行情产生 → 信号 → 唤醒 → 模型首轮 → 下单 → 撮合」现实是**十秒到两分钟量级**（其中模型启动与轮次占大头），且受 T+1、只有 5 档快照无逐笔、免费源 3s 更新、模型轮次地板 ~2.6 万 token 等约束（§5）。分时图上的趋势、急拉跳水、均价线偏离、量能、封单、五档失衡都能数值化；但「形态直觉」无法完整数值化，用视觉模型补也要按次付费、且不可回测不可审计。
-6. **硬前置**：`quote_tick` / `quote_book` 目前**没有按日分区、没有保留期清理**（`docs/collection-schedule.md` §盘中行情快照采集、`docs/roadmap.md` §三 #2）。3s 子集把写入从 30s 提频 10 倍，**分区与保留期必须先落地**，否则不上线。多进程/多实例部署前进程内 ring 不成立，需要 Redis/DB 回退；当前单进程 `DataScheduler` 是前提。
+6. **硬前置（M1a 已于 2026-12-24 落地）**：`quote_tick` / `quote_book` 原先**没有按日分区、没有保留期清理**（`docs/collection-schedule.md` §盘中行情快照采集、`docs/roadmap.md` §三 #2）。3s 子集把写入从 30s 提频 10 倍，**分区与保留期必须先落地**，否则不上线——现已按 M1a 落地：按 `ts` 上海自然日 RANGE 分区（不新增 `trade_date` 列，保留现有主键与 `ON CONFLICT DO NOTHING`）+ 默认关闭的 5 交易日期限 `DROP TABLE` 分区清理（`docs/data-model.md` §quote_tick）。多进程/多实例部署前进程内 ring 不成立，需要 Redis/DB 回退；当前单进程 `DataScheduler` 是前提。
 7. **MVP 不只是「再加一个 3s 采集」**：真正的验收点是「同等异动下，唤醒时带摘要的 agent 比只带 30s 快照时**少调工具、少误判、不增加唤醒洪水**」。分期 M0 探针 → M1 采集/ring/分区 → M2 摘要/按需读 → M3 信号/订阅/预警 →（可选）M4 按需看图，详见 §6。
 
 ## 1. 核实「OpenAI Skydive」
@@ -107,7 +108,7 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 |---|---|---|
 | `quote-snapshot` 默认 30s，范围 = 持仓 ∪ 在途委托(`submitted`/`partial`) ∪ 观察池 ∪ `SNAPSHOT_SYMBOLS` ∪ 强势股池；tick ≤200、五档 ≤50；行情 `as_of` 超 300s 记 `quote_stale` 不落库，超限记 `snapshot:dropped:N` | `docs/collection-schedule.md` §盘中行情快照采集；`collect_snapshot.py:88`；`config.py:323` | 3s 只能对更小的「有敞口/订阅」子集；复用同一范围优先级与 gap 口径 |
 | 腾讯 `qt.gtimg.cn` 批量：`get_quotes` 与 `get_depths` 各自按 50 只分块，**同一端点、同一响应同时含现价与五档**；`parse_quote` 解析 parts[3]价、[4]昨收、[5]开、[30]时间戳、[32]涨跌幅%、[33]高、[34]低、[37]额(万)、[6]量（手；688 按股），`parse_depth` 解析 parts[9..] 五档量×100、时间戳同为秒级 | `backend/app/marketdata/infrastructure/tencent.py:103-140, 413-438, 450-559` | 合并流可在**一次 HTTP** 内同时拿到 tick+五档；50 只 = 1 请求/拍 |
-| 落库 `quote_tick`（PK `(code, ts)`，列 price/change_pct/volume/amount/etl_error/ingested_at）与 `quote_book`（PK `(code, ts)`，20 个档位列）；写入 `ON CONFLICT DO NOTHING`；**无日分区、无保留期清理**；`docs/roadmap.md` §三 #2 记为缺口 | `backend/app/marketdata/infrastructure/models.py:177-228`；`docs/collection-schedule.md:236` | 3s 提频 10 倍前必须先补分区/保留期；现有表不存开高低/昨收/均价，但均价可由 `amount/volume` 推、高低可由 tick 序列推，**MVP 可不加列** |
+| 落库 `quote_tick`（PK `(code, ts)`，列 price/change_pct/volume/amount/etl_error/ingested_at）与 `quote_book`（PK `(code, ts)`，20 个档位列）；写入 `ON CONFLICT DO NOTHING`；**已由 M1a（2026-12-24）按 `ts` 上海自然日 RANGE 分区，保留期清理默认关闭（`QUOTE_DETAIL_RETENTION_ENABLED=false`）**；`docs/roadmap.md` §三 #2 缺口已关闭 | `backend/app/marketdata/infrastructure/models.py:177-228`；`docs/collection-schedule.md:236` | 分区/保留期已就位；现有表不存开高低/昨收/均价，但均价可由 `amount/volume` 推、高低可由 tick 序列推，**MVP 可不加列** |
 | 单进程 `DataScheduler`；旧链路 3 秒全量采集与 `collector_lease` 单实例锁未迁移；collector 进程内还有全局 3 秒节流 `_LAST_REQUEST_AT` | `docs/collection-schedule.md:234, 319` | 进程内 ring 成立的前提是单进程；3s 任务必须与现有采集共享节流/令牌桶，不能各自打上游 |
 | 全市场 3s 在东财 `ulist` 上不成立：56 批 × 100 只实测 2.8s 一拍；`sector-flow-live` 2 分钟；`screen-live` 180s | `docs/collection-schedule.md`；[live-market-screen](live-market-screen.md) §4.2 | 明确排除「3s 全市场」；全市场仍走分钟级扫描/资金流 |
 
@@ -120,7 +121,7 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 
 1. **输入侧**：agent 只有文本 prompt + 工具返回 JSON；不能直接吃语音/画面流，多模态输入不可用。
 2. **数据侧**：3s 数值行情在腾讯批量源上**工程可行**（同一响应 tick+五档），但只能覆盖小范围（≤50 只，硬顶 100 只分两批）；全市场 3s 不可行。
-3. **机制侧**：可复用的有 event/订阅/预算/静默/合并、`quote_snapshot` 认领注入、`market_stream` prompt 段、`watch_evaluate` 30s 评估、`quote_tick`/`quote_book` 两表、腾讯适配器；缺的是 3s 调度、ring、摘要、派生信号、订阅租约、分区/保留期。
+3. **机制侧**：可复用的有 event/订阅/预算/静默/合并、`quote_snapshot` 认领注入、`market_stream` prompt 段、`watch_evaluate` 30s 评估、`quote_tick`/`quote_book` 两表（日分区/保留期已由 M1a 落地）、腾讯适配器；缺的是 3s 调度、ring、摘要、派生信号、订阅租约。
 4. **约束侧**：唤醒地板 ~2.6 万 token、单进程、无分区、上游限流、T+1/无 L2 逐笔。这些决定了「流」必须是**服务端稀疏化 + 事件驱动**，而不是把原始帧灌给模型。
 
 ## 3. 三条路线对比
@@ -305,7 +306,7 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 | 短窗 ring | 进程内存，按 symbol | ~12MB（50 只）/ ~24MB（100 只） |
 | 派生信号/摘要 | 不落新表；事件落既有 `event` 表；需要回放时用 tick/book 重算 | — |
 
-- **必须的前置迁移**：`quote_tick`/`quote_book` 按 `trade_date` 日分区 + 保留期（原方案建议 tick 明细保留 5 个交易日，到期 `DROP PARTITION`；`quote_tick` 现已含 `ts` 索引）。这是 `docs/roadmap.md` 已登记缺口，本方案把它从「优化」升级为「3s 前置」。
+- **必须的前置迁移（M1a 已落地 2026-12-24）**：`quote_tick`/`quote_book` 已按 `ts` 的**上海自然日**做 RANGE 分区（子分区 `quote_tick_YYYYMMDD`/`quote_book_YYYYMMDD`；迁移 `20261310_quote_partitions`）。**未新增 `trade_date` 列**：PK `(code, ts)` 已含分区键，`ON CONFLICT (code, ts) DO NOTHING`、现有 `ts` 查询与分区裁剪零改动；新增列方案必须回填全表并把 `trade_date` 加进 PK/唯一约束，改变现有主键与写入语义。保留期清理每日 04:18 `quote-detail-retention`：默认关闭（`QUOTE_DETAIL_RETENTION_ENABLED=false`）且默认 dry-run（`QUOTE_DETAIL_RETENTION_DRY_RUN=true`），启用后按交易日历保留最近 5 个交易日分区（cutoff 当天及之后保留），更早的交易日分区 `DROP TABLE`，非交易日/当前分区不动，迁移本身不删旧数据；部署风险与前置检查见 `docs/deployment.md` §6。`docs/roadmap.md` 缺口关闭。
 - **不新增列**：open/high/low/prev_close/avg_price 在 ring 与帧里有；落库仍用现有列。若将来回测需要 open/high，可从 tick 序列推（开盘第一拍缺失时标 gap）。
 - **不新增表（MVP）**：订阅租约在内存；信号日志可由 tick/book 重算。若后续要审计每次信号，再加小表 `stream_signal_log` 另议。
 
@@ -368,7 +369,7 @@ MVP = 用最小改动证明「3s 数值流 + 摘要」比现有 30s 快照在**�
 | 期 | 内容 | 产物 | 门禁（通过才进下一期） | 估算 |
 |---|---|---|---|---|
 | **M0 探针**（无生产代码） | 交易时段对 ≤50 只连续打腾讯批量 3s（同时解析 tick+五档），记录成功率/时延/`as_of` 更新节奏/限流；抽样回放算特征分布与误报；dry-run 分区迁移 | 探针脚本（用完不合并）+ 数据贴回本文 | 成功率 ≥99%、p95 响应 <1s、3s 内确有新拍、无 429/断连、与现有采集节流共存不打架；否则降级到 5s/缩范围或暂停 | 0.5–1d |
-| **M1 采集 + ring + 分区** | `quote_tick`/`quote_book` 日分区与保留期（硬前置）；新增 `quote-stream` interval job（3s，流范围，≤50 默认/100 硬顶），一次批量取 tick+五档，写现有两表 + 进程内 ring（600 拍）；共享令牌桶；时段闸；无订阅不空转；配置开关默认关灰度 | 迁移 + marketdata 适配器/用例 + ring + 调度 + `docs/data-model.md`/`collection-schedule.md` 同步 | 单测（分块/单位/分区清理/ring 淘汰/seq）；真库幂等重复写不增行；不影响 matcher/watch 时延；实测一天行数/内存/请求数符合预算 | 2–3d |
+| **M1 采集 + ring + 分区** | `quote_tick`/`quote_book` 日分区与保留期（硬前置，**M1a 已落地 2026-12-24**）；新增 `quote-stream` interval job（3s，流范围，≤50 默认/100 硬顶），一次批量取 tick+五档，写现有两表 + 进程内 ring（600 拍）；共享令牌桶；时段闸；无订阅不空转；配置开关默认关灰度 | 迁移 + marketdata 适配器/用例 + ring + 调度 + `docs/data-model.md`/`collection-schedule.md` 同步 | 单测（分块/单位/分区清理/ring 淘汰/seq）；真库幂等重复写不增行；不影响 matcher/watch 时延；实测一天行数/内存/请求数符合预算 | 2–3d |
 | **M2 摘要 + 按需读** | `WakeContext` 加摘要字段（或扩 `QUOTE_SNAPSHOT` 来源）；`market_stream` 段渲染最近窗口：只写有变化/异常票、最多 5 行、≤800 字符、含 gap；新增 MCP `stream_read(codes, window_seconds)` 读 ring/DB（降采样、封顶）；无新 SSE、无新事件 | 摘要构造（纯函数可单测）+ claim 注入 + MCP 工具 + prompt 测试/golden 同步 + `docs/mcp-tools.md` 总数同步 | 摘要字符/token 增量 ≤ 动态层预算、静态指纹不变（缓存命中不降）；真实链路盘中唤醒能看到 3s 轨迹；`stream_read` 响应 ≤ 上限且 gap 明示；`check_docs.py` 0/0 | 2–3d |
 | **M3 信号 + 订阅 + 预警** | `stream_subscribe/unsubscribe` 租约（TTL/上限/收盘释放）；派生特征与信号评估器（§4.8 前 4 个信号，env 阈值 + 冷却 + 迟滞）；`watch_create` 扩展流指标并在 ring 上评估；命中走既有 `market.watch_hit`（必要时加桶去重）；按需再议 `market.stream_signal` | 订阅工具 + 纯领域信号模块 + 评估器接入 + 单测/回放 + 同步文档 | 多日回放误报率/覆盖可量化；每 agent 信号唤醒不超预算、无洪水（观察一周）；`where` 个性化生效；关闭开关立即停；不改撮合/风控 | 3–4d |
 | **M4 可选：按需单图** | 若前几期证明形态判断有缺口：服务端按请求渲染一张分时/盘口图并走可用交付通道给 agent；先验证 headless CLI 读图能力与收益 | spike 报告优先于代码 | 仅当「读图」在实测中改变决策且成本可接受；连续流永不做 | 2–3d（可选） |
@@ -452,7 +453,7 @@ data: {"seq": 8421, "trade_date": "2026-12-24", "ts": "...", "ticks": [...], "bo
 | 组件 | 复用/新增 | 说明 |
 |---|---|---|
 | 腾讯适配器 `get_quotes`/`get_depths` | 复用并新增合并批量方法（同一响应解析 tick+book） | 不新增数据源；单位口径沿用现有解析 |
-| `quote_tick`/`quote_book` | 复用，先补日分区/保留期 | 不加列；写入 `ON CONFLICT DO NOTHING` |
+| `quote_tick`/`quote_book` | 复用；日分区/保留期已由 M1a 落地（2026-12-24） | 不加列（按 `ts` 上海自然日分区）；写入 `ON CONFLICT DO NOTHING`，写入前自动 ensure 分区 |
 | `DataScheduler` | 复用，加 `quote-stream` 3s interval job | 单进程；共享令牌桶 |
 | `events/stream` SSE + listener client | **MVP 不用**；P2 可选复用 | 若启用须改 `client.py:898` 事件名分发与 `Last-Event-ID` |
 | `wake claim` + `quote_snapshot` + `market_stream` 段 | 复用并扩展摘要 | 静态前缀不变；动态段受 1024 字符上限约束，可评估是否放宽到 1536/2048 |
@@ -479,12 +480,12 @@ data: {"seq": 8421, "trade_date": "2026-12-24", "ts": "...", "ticks": [...], "bo
 | 3 | CLI/ACP 无头运行时能否读本地图片（Claude Code `Read`、Codex/DSH、ACP image block） | **未实测**；当前平台无图像通道是事实 | M4 前做最小 spike；未通过则路线 C 不做 |
 | 4 | 腾讯 3s 批量在连续竞价持续 30–60 分钟的成功率/限流/更新节奏 | **未实测** | M0 探针（有外网交易时段） |
 | 5 | 腾讯批量响应同时解析 tick+五档后，与现有两条路径字段/单位完全一致 | 代码注释与解析器支持，但**合并路径未实测** | M0 对拍现有 `get_quotes`/`get_depths` 输出 |
-| 6 | `quote_tick`/`quote_book` 分区迁移成本与现有查询兼容 | 未做（roadmap 缺口） | M1 前置；迁移 `upgrade/downgrade` 可逆 + 现有查询回归 |
+| 6 | `quote_tick`/`quote_book` 分区迁移成本与现有查询兼容 | **已落地（M1a，2026-12-24）**：`ts` 上海自然日 RANGE 分区，PK/`ON CONFLICT`/`ts` 查询不变 | 隔离 schema 实测 `upgrade/downgrade/upgrade` 保留种子行并按日路由；`EXPLAIN` 单日裁剪；写入前 `ensure_quote_partitions` 并发幂等；保留期默认关闭/dry-run 用例。生产迁移耗时/锁/磁盘前置检查见 `docs/deployment.md` §6 |
 | 7 | 全局 3s 节流 `_LAST_REQUEST_AT` 是否覆盖腾讯批量路径、与新任务如何共享 | 代码存在但未细读实现 | M1 前确认；统一走 host 令牌桶/节流 |
 | 8 | 60s 量能基线所需历史分钟数据在 3s 粒度下是否够、缺失时 fallback 是否可接受 | 未实测 | M0/M3 回放评估；缺基线时标 gap 或降级为当日均值 |
 | 9 | 模型从摘要/序列做判断的真实质量与延迟 | 未验证；依赖具体 CLI/模型 | M2/M3 影子观察 + 人工抽样；不承诺 alpha |
 | 10 | 多进程/多实例下进程内 ring 与租约失效 | 已知风险（单进程 `DataScheduler` 前提） | 多实例前换 Redis/DB 回退；写进 roadmap |
-| 11 | `quote_tick` 按 30s 现有表是否已有数据分区规范 | 未做 | M1 与 `docs/data-model.md` 同步 |
+| 11 | `quote_tick` 按 30s 现有表是否已有数据分区规范 | **已落地（M1a）**：两表按 `ts` 上海自然日 RANGE 分区，`docs/data-model.md` / `docs/collection-schedule.md` 已同步 | 后续 3s 写入复用 `ensure_quote_partitions`，不新增列 |
 | 12 | 信号阈值与「每事件每日一次」watch dedupe 的冲突 | 设计已指出（§4.8） | M3 用冷却桶去重/新事件类型时解决，先回放验证量级 |
 
 **结论性立场**：把路线 B 当作「给 agent 装上短时视觉皮层之外的**数值盯盘神经**」——服务端廉价地持续看、必要时才叫醒；视觉（路线 A/C）只在证明有稳定增量后再按需补一张图。它不会把 Arena 变成 Skydive，但能把「agent 只能轮询 MCP、睡着就瞎」变成「睡着时有人替它记着胶片，异常时叫醒它，醒来能回看」。
