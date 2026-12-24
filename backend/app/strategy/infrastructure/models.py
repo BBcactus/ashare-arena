@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     ForeignKey,
     Index,
     Integer,
@@ -228,4 +230,179 @@ class RoleRow(Base):
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TrialBudgetRow(Base):
+    """策略试验风险预算（item 635，`docs/trial-budget.md`）。
+
+    挂在现有模拟 `capital_account` + 打法版本上的一组上限/状态；**不是资金池**，
+    不碰本金分配、冻结与账本。按 account 唯一幂等键（可空，NULL 不参与）。
+    """
+
+    __tablename__ = "trial_budget"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "idempotency_key", name="uq_trial_budget_account_idem"
+        ),
+        Index("ix_trial_budget_account_id", "account_id"),
+        Index("ix_trial_budget_agent_id", "agent_id"),
+        Index(
+            "ix_trial_budget_account_status_key",
+            "account_id",
+            "status",
+            "playbook_key",
+        ),
+        Index("ix_trial_budget_playbook_key", "playbook_key"),
+        CheckConstraint(
+            "status IN ('active', 'paused', 'exhausted', 'expired', 'retired')",
+            name="status_valid",
+        ),
+        CheckConstraint("baseline_equity >= 0", name="baseline_non_negative"),
+        CheckConstraint(
+            "max_loss_per_trade IS NULL OR max_loss_per_trade > 0",
+            name="max_loss_per_trade_positive",
+        ),
+        CheckConstraint(
+            "max_daily_loss IS NULL OR max_daily_loss > 0",
+            name="max_daily_loss_positive",
+        ),
+        CheckConstraint(
+            "max_cumulative_loss IS NULL OR max_cumulative_loss > 0",
+            name="max_cumulative_loss_positive",
+        ),
+        CheckConstraint(
+            "max_drawdown_pct IS NULL OR (max_drawdown_pct > 0 AND max_drawdown_pct <= 1)",
+            name="max_drawdown_pct_range",
+        ),
+        CheckConstraint(
+            "max_position_pct IS NULL OR (max_position_pct > 0 AND max_position_pct <= 1)",
+            name="max_position_pct_range",
+        ),
+        CheckConstraint(
+            "max_trades_total IS NULL OR max_trades_total >= 1",
+            name="max_trades_total_positive",
+        ),
+        CheckConstraint(
+            "max_trades_per_day IS NULL OR max_trades_per_day >= 1",
+            name="max_trades_per_day_positive",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    account_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    playbook_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    playbook_version: Mapped[int | None] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'active'")
+    )
+    baseline_equity: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    baseline_as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    max_loss_per_trade: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    max_daily_loss: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    max_cumulative_loss: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    max_drawdown_pct: Mapped[Decimal | None] = mapped_column(Numeric(7, 4))
+    max_position_pct: Mapped[Decimal | None] = mapped_column(Numeric(7, 4))
+    max_trades_total: Mapped[int | None] = mapped_column(Integer)
+    max_trades_per_day: Mapped[int | None] = mapped_column(Integer)
+    deadline_at: Mapped[datetime | None] = mapped_column(TZ)
+    status_reason: Mapped[str | None] = mapped_column(TEXT)
+    trigger_evidence: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    status_changed_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(TEXT)
+    created_by_type: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_by_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TrialBudgetEventRow(Base):
+    """预算状态迁移 append-only 轨迹；终态事件部分唯一防重放重复停用。"""
+
+    __tablename__ = "trial_budget_event"
+    __table_args__ = (
+        Index("ix_trial_budget_event_budget_created", "budget_id", "created_at"),
+        CheckConstraint(
+            "event_type IN ('created', 'updated', 'paused', 'resumed', 'retired', "
+            "'exhausted', 'expired')",
+            name="event_type_valid",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    budget_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("trial_budget.id", ondelete="CASCADE"), nullable=False
+    )
+    event_type: Mapped[str] = mapped_column(TEXT, nullable=False)
+    from_status: Mapped[str | None] = mapped_column(TEXT)
+    to_status: Mapped[str] = mapped_column(TEXT, nullable=False)
+    reason_code: Mapped[str | None] = mapped_column(TEXT)
+    reason: Mapped[str | None] = mapped_column(TEXT)
+    evidence: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    actor_type: Mapped[str] = mapped_column(TEXT, nullable=False)
+    actor_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    trace_id: Mapped[str | None] = mapped_column(TEXT)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class TrialBudgetTradeRow(Base):
+    """试验成交归属分片（item 635，append-only）。
+
+    一笔真实 `oms_trade` 可按归属规则分给 1..N 笔试验预算（显式归属买入/卖出，
+    或未归属卖出按账户+代码对试验未平仓分片）。`realized_pnl` 为该预算自身的
+    移动平均成本口径已实现盈亏（含买入分摊费用进成本、卖出费用进损益）。
+    同一 `(trade_id, budget_id)` 唯一：重复事件/重启/重放不会重复扣预算。
+    """
+
+    __tablename__ = "trial_budget_trade"
+    __table_args__ = (
+        UniqueConstraint(
+            "trade_id", "budget_id", name="uq_trial_budget_trade_trade_budget"
+        ),
+        Index("ix_trial_budget_trade_budget_traded", "budget_id", "traded_at", "id"),
+        Index("ix_trial_budget_trade_account_code", "account_id", "code", "traded_at"),
+        Index("ix_trial_budget_trade_trade_id", "trade_id"),
+        CheckConstraint("side IN ('buy', 'sell')", name="side_valid"),
+        CheckConstraint("qty > 0", name="qty_positive"),
+        CheckConstraint("price >= 0 AND amount >= 0 AND fee >= 0", name="amounts_non_negative"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    budget_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("trial_budget.id", ondelete="CASCADE"), nullable=False
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    trade_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    order_id: Mapped[int | None] = mapped_column(BigInteger)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    side: Mapped[str] = mapped_column(TEXT, nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    price: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    fee: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    cost_basis_removed: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, server_default=text("0"), default=Decimal("0.00")
+    )
+    realized_pnl: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, server_default=text("0"), default=Decimal("0.00")
+    )
+    traded_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
     )

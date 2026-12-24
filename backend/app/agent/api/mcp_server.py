@@ -326,6 +326,42 @@ CODE_HINT: dict[str, str] = {
     "strategy.journal.invalid_min_sample": "min_sample 取 1..100 的整数，省略=5",
     "strategy.playbook.invalid_change_reason": "change_reason 是字符串（≤1000 字），"
     "更新模板时说明为什么改；省略也允许",
+    # 策略试验预算与打法晋级/退役（item 635）
+    "strategy.trial_budget.not_found": "budget_id 不对或不在你的归属范围内；先 trial_budget_list",
+    "strategy.trial_budget.account_forbidden": "只能给自己归属的账户建/改试验预算；"
+    "agent 不能动别的 agent 或别的用户的账户",
+    "strategy.trial_budget.account_mismatch": "订单/预算的另一半属性与账户不一致，别混用",
+    "strategy.trial_budget.agent_mismatch": "试验预算不属于当前 agent，不能挂用",
+    "strategy.trial_budget.playbook_mismatch": "订单打法归属与预算不一致：别混挂",
+    "strategy.trial_budget.playbook_version_mismatch": "订单打法版本与预算不一致：别混挂",
+    "strategy.trial_budget.paused": "试验预算已暂停：先 trial_budget_resume 或另建预算，别绕过",
+    "strategy.trial_budget.exhausted": "试验预算已用尽（达上限自动停用）：这是约束不是故障；"
+    "如实记录，另建新试验预算或调整策略，不要拆单绕过",
+    "strategy.trial_budget.not_active": "试验预算已非 active，不能继续买入；卖出平仓不受限",
+    "strategy.trial_budget.expired": "试验预算已到期（期限到即 expired），不能继续买入；另建新预算",
+    "strategy.trial_budget.retired": "试验预算已退役，不能继续买入；另建新预算",
+    "strategy.trial_budget.deadline_reached": "试验期限已到：已自动停用该试验，平仓不受限",
+    "strategy.trial_budget.reason_required": "暂停/退役必须填写非空原因（≤500 字）",
+    "strategy.trial_budget.invalid_reason": "原因需为不超过 500 字的文本",
+    "strategy.trial_budget.invalid_clear_field": "clear_fields 含不可清空或未知字段（只能清可选上限/期限）",
+    "strategy.trial_budget.conflicting_update": "clear_fields 与同字段设值不能并存",
+    "strategy.trial_budget.idempotency_conflict": "同 idempotency_key 并发创建冲突：重试/查询既有预算",
+    "strategy.trial_budget.forbidden_agent": "该 agent 不在你的名下，不能按它筛选试验预算",
+    "strategy.trial_budget.per_trade_limit": "本单最坏亏损超过单次上限：减小数量或调整预算",
+    "strategy.trial_budget.daily_loss_limit": "当日亏损已达试验上限",
+    "strategy.trial_budget.cumulative_loss_limit": "累计亏损已达试验上限",
+    "strategy.trial_budget.drawdown_limit": "回撤已达试验上限",
+    "strategy.trial_budget.trades_total_limit": "累计成交笔数已达试验上限",
+    "strategy.trial_budget.trades_per_day_limit": "单日成交笔数已达试验上限",
+    "strategy.trial_budget.position_limit": "买入后仓位会超过试验最大仓位比例",
+    "strategy.trial_budget.metrics_unavailable": "持仓缺价，无法计算仓位上限；等行情恢复再试",
+    "strategy.trial_budget.not_editable": "试验预算已到终态，不能调整；另建新预算",
+    "strategy.trial_budget.invalid_transition": "状态迁移不允许（终态不可恢复，暂停需先 active/paused）",
+    "strategy.trial_budget.no_limits": "至少要设一个上限（金额/比例/次数/期限）",
+    "strategy.trial_budget.invalid_limit": "金额/比例/次数超范围：金额>0、比例(0,1]、次数≥1",
+    "strategy.trial_budget.invalid_deadline": "deadline_at 需带时区且晚于当前时间",
+    "strategy.trial_budget.invalid_policy": "评价参数越界或含未知字段：对照 docs/trial-budget.md",
+    "strategy.trial_budget.guard_unavailable": "当前链路未装配试验预算守卫：不能挂用 trial_budget_id",
 }
 
 
@@ -830,6 +866,18 @@ async def order_place(
             "止盈 opposite_best）。至少一腿；卖单不可绑定。"
         ),
     ] = None,
+    trial_budget_id: Annotated[
+        int | None,
+        Field(description="可选：把本单挂在某笔策略试验预算下（仅限该预算所属账户；买入额外受试验上限约束，达限只停用该试验并拒单）", ge=1),
+    ] = None,
+    playbook_key: Annotated[
+        str | None,
+        Field(description="可选：试验打法 key（须与该预算一致；只给归属不传 trial_budget_id 时仅作标注）", max_length=64),
+    ] = None,
+    playbook_version: Annotated[
+        int | None,
+        Field(description="可选：试验打法版本（须与预算一致）", ge=1),
+    ] = None,
 ) -> dict[str, Any]:
     body = {
         "code": code,
@@ -843,6 +891,12 @@ async def order_place(
         body["idempotency_key"] = idempotency_key
     if protect is not None:
         body["protect"] = protect
+    if trial_budget_id is not None:
+        body["trial_budget_id"] = trial_budget_id
+    if playbook_key is not None:
+        body["playbook_key"] = playbook_key
+    if playbook_version is not None:
+        body["playbook_version"] = playbook_version
     try:
         return await _request("POST", "/api/v1/order", json=body)
     except ArenaError as exc:
@@ -896,7 +950,8 @@ async def order_cancel(
     "回执 frozen_delta 买单单位是元、卖单单位是股。"
     "改单按新单口径（price × (qty − filled_qty)）重跑平台/风控闸门：mandate 仓位/总仓/"
     "日亏损/笔数、异常暂停、熔断、账户板块/打法规则、agent 自设规则；买单一律过闸，"
-    "减量/降价也不豁免。原单 idempotency_key 跟到新单（重放命中新单，不再返回已撤旧单）。"
+    "减量/降价也不豁免。新单**继承原单的试验预算/打法归属**（改单不能更换试验预算或打法；"
+    "要换试验请撤旧单后重下），并对原试验预算重新校验。原单 idempotency_key 跟到新单（重放命中新单，不再返回已撤旧单）。"
     "原买单绑定的服务端保护腿自动迁到新单：新数量更小时按新量缩减，整单保护随加量放大。"
     "成交明细仍挂旧 order_id（新单只承载累计视图），对账按 order_query(kind=trades) 汇总；"
     "查新单用 new_order_id。拒绝码：order.state_changed / order.already_filled / "
@@ -4662,6 +4717,285 @@ async def journal_stats(
             params[field_name] = value
     try:
         return await _request("GET", "/api/v1/strategy/journal/stats", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# --------------------------------------------------------------------- 策略试验预算（item 635）
+
+
+@server.tool(
+    description="为「自己归属的账户 + 打法」创建一笔策略试验预算：小仓试错、亏损有界、赢了再放大。"
+    "预算是叠加在现有风控/账务/撮合之上的额外约束（不是新资金池、不改本金/账户分配）；"
+    "默认不自动创建，须显式调用。不要用惩罚/强迫交易逼自己，只把学习成本框在可承受范围内。"
+    "何时用：想在账户里用某个打法小仓试错时；同一账户其它正常交易不受影响。"
+    "参数：account_id 必填（只能是自己名下的账户）；playbook_key 必填；playbook_version 缺省=当前版本；"
+    "name 必填；至少给一个上限：max_loss_per_trade（单次最大亏损，元，含费用）/ max_daily_loss（单日最大亏损，元）/ "
+    "max_cumulative_loss（累计最大亏损，元）/ max_drawdown_pct（最大回撤比例 0–1）/ "
+    "max_position_pct（最大仓位比例 0–1）/ max_trades_total（累计成交笔数）/ max_trades_per_day（单日成交笔数）/ "
+    "deadline_at（带时区 ISO 时间）；idempotency_key 可重放幂等。"
+    "返回：fact.budget（id/status/各上限/baseline_equity/status_changed_at 等）+ fact.replayed + fact.baseline。"
+    "失败：strategy.trial_budget.no_limits / invalid_limit / invalid_deadline / account_forbidden / account_unpriced；"
+    "账户归属不对就用自己名下的账户，不要换 account_id 试探。"
+)
+async def trial_budget_create(
+    account_id: Annotated[str, Field(description="账户 id（UUID）；只能是自己归属的账户")],
+    playbook_key: Annotated[str, Field(description="打法 key（小写 a-z0-9_）", min_length=2, max_length=64)],
+    name: Annotated[str, Field(description="试验名称（≤80 字）", min_length=1, max_length=80)],
+    playbook_version: Annotated[int | None, Field(description="打法版本；省略=当前版本", ge=1)] = None,
+    max_loss_per_trade: Annotated[
+        str | float | int | None,
+        Field(description="单次最大亏损（元，含预估费用）；最坏亏损超此数的买单会被拒"),
+    ] = None,
+    max_daily_loss: Annotated[str | float | int | None, Field(description="单日最大亏损（元）")] = None,
+    max_cumulative_loss: Annotated[
+        str | float | int | None, Field(description="累计最大亏损（元）")
+    ] = None,
+    max_drawdown_pct: Annotated[
+        str | float | int | None, Field(description="最大回撤比例（0–1，如 0.1=10%）")
+    ] = None,
+    max_position_pct: Annotated[
+        str | float | int | None, Field(description="该试验最大仓位比例（0–1，相对基线权益）")
+    ] = None,
+    max_trades_total: Annotated[int | None, Field(description="累计最大成交笔数", ge=1)] = None,
+    max_trades_per_day: Annotated[int | None, Field(description="单日最大成交笔数", ge=1)] = None,
+    deadline_at: Annotated[
+        str | None, Field(description="试验期限（带时区 ISO 时间，如 2026-12-31T15:00:00+08:00）")
+    ] = None,
+    idempotency_key: Annotated[
+        str | None, Field(description="幂等键（≤80 字符）；重放返回同一预算", max_length=80)
+    ] = None,
+    agent_id: Annotated[
+        str | None, Field(description="仅 owner/admin 为指定 agent 创建时传；agent 固定为自己")
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "account_id": account_id,
+        "playbook_key": playbook_key,
+        "name": name,
+    }
+    for field_name, value in {
+        "playbook_version": playbook_version,
+        "max_loss_per_trade": max_loss_per_trade,
+        "max_daily_loss": max_daily_loss,
+        "max_cumulative_loss": max_cumulative_loss,
+        "max_drawdown_pct": max_drawdown_pct,
+        "max_position_pct": max_position_pct,
+        "max_trades_total": max_trades_total,
+        "max_trades_per_day": max_trades_per_day,
+        "deadline_at": deadline_at,
+        "idempotency_key": idempotency_key,
+        "agent_id": agent_id,
+    }.items():
+        if value is not None:
+            body[field_name] = value
+    try:
+        return await _request("POST", "/api/v1/strategy/trial-budgets", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="列出自己可见范围内的策略试验预算（agent 仅自己账户 / owner 自己范围 / admin 全部），"
+    "含每笔的当前上限与状态。何时用：下新单前看哪笔预算还 active、可挂 trial_budget_id；或复盘时总览。"
+    "参数：account_id / agent_id / playbook_key / status（active/paused/exhausted/expired/retired）可选过滤；"
+    "limit 1..200（默认 50）、offset 分页。"
+    "返回：fact.items（预算列表）+ count/total/limit/offset/has_more。"
+)
+async def trial_budget_list(
+    account_id: Annotated[str | None, Field(description="按账户过滤（UUID）")] = None,
+    agent_id: Annotated[str | None, Field(description="按 agent 过滤（UUID）")] = None,
+    playbook_key: Annotated[str | None, Field(description="按打法 key 过滤")] = None,
+    status: Annotated[
+        str | None, Field(description="active / paused / exhausted / expired / retired")
+    ] = None,
+    limit: Annotated[int, Field(ge=1, le=200, description="每页上限（默认 50）")] = 50,
+    offset: Annotated[int, Field(ge=0, description="偏移")] = 0,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": limit, "offset": offset}
+    for field_name, value in {
+        "account_id": account_id,
+        "agent_id": agent_id,
+        "playbook_key": playbook_key,
+        "status": status,
+    }.items():
+        if value is not None:
+            params[field_name] = value
+    try:
+        return await _request("GET", "/api/v1/strategy/trial-budgets", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="看一笔策略试验预算的详情：配置 + 由本试验成交实时推导的指标 + 状态事件轨迹（起止原因/依据/as_of）。"
+    "何时用：下单被试验边界拒了、或想确认额度消耗；不要自己估算，以这里为准。"
+    "参数：budget_id 来自 trial_budget_list / trial_budget_create。"
+    "返回：fact.budget + fact.metrics（trade_count/realized_pnl/drawdown_pct/open_exposure…，缺数据在 gaps）"
+    "+ fact.events（created/paused/resumed/retired/exhausted/expired/updated 追加式事件）。"
+    "失败：strategy.trial_budget.not_found 先 trial_budget_list。"
+)
+async def trial_budget_get(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/strategy/trial-budgets/{budget_id}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="调整一笔 active/paused 的策略试验预算：只传要改的字段（上限/名称/期限/打法版本）；"
+    "终态（exhausted/expired/retired）不可改，需另建新试验。预算只做约束，仍是自己的风险预算。"
+    "何时用：回撤/亏损上限设得不合身、期限要延后、或更换打法版本时；调整会留 updated 事件与审计。"
+    "参数：budget_id 必填；其余可选：name / playbook_version / max_loss_per_trade / max_daily_loss / "
+    "max_cumulative_loss / max_drawdown_pct / max_position_pct / max_trades_total / max_trades_per_day / "
+    "deadline_at；**不传的字段保持原值**；要清空某个可选上限/期限，把字段名放进 clear_fields"
+    "（至少保留一个上限，name/playbook_version 不可清空，clear_fields 不能与同字段设值同时给）；"
+    "reason 写调整原因。"
+    "返回：fact.budget + fact.changed_fields。"
+    "失败：strategy.trial_budget.not_editable / no_limits / invalid_limit / invalid_deadline / "
+    "invalid_clear_field / conflicting_update / unknown_playbook_version。"
+)
+async def trial_budget_update(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+    name: Annotated[str | None, Field(description="新名称", min_length=1, max_length=80)] = None,
+    playbook_version: Annotated[int | None, Field(description="换绑打法版本", ge=1)] = None,
+    max_loss_per_trade: Annotated[str | float | int | None, Field(description="单次最大亏损（元）")] = None,
+    max_daily_loss: Annotated[str | float | int | None, Field(description="单日最大亏损（元）")] = None,
+    max_cumulative_loss: Annotated[
+        str | float | int | None, Field(description="累计最大亏损（元）")
+    ] = None,
+    max_drawdown_pct: Annotated[str | float | int | None, Field(description="最大回撤比例（0–1）")] = None,
+    max_position_pct: Annotated[str | float | int | None, Field(description="最大仓位比例（0–1）")] = None,
+    max_trades_total: Annotated[int | None, Field(description="最大累计成交笔数", ge=1)] = None,
+    max_trades_per_day: Annotated[int | None, Field(description="最大单日成交笔数", ge=1)] = None,
+    deadline_at: Annotated[str | None, Field(description="试验期限（带时区 ISO 时间）")] = None,
+    clear_fields: Annotated[
+        list[str] | None,
+        Field(description="显式清空的可选上限/期限字段名列表，如 [\"max_drawdown_pct\",\"deadline_at\"]；至少保留一条上限"),
+    ] = None,
+    reason: Annotated[str | None, Field(description="调整原因（写入事件/审计）", max_length=500)] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    for field_name, value in {
+        "name": name,
+        "playbook_version": playbook_version,
+        "max_loss_per_trade": max_loss_per_trade,
+        "max_daily_loss": max_daily_loss,
+        "max_cumulative_loss": max_cumulative_loss,
+        "max_drawdown_pct": max_drawdown_pct,
+        "max_position_pct": max_position_pct,
+        "max_trades_total": max_trades_total,
+        "max_trades_per_day": max_trades_per_day,
+        "deadline_at": deadline_at,
+    }.items():
+        if value is not None:
+            body[field_name] = value
+    if clear_fields:
+        body["clear_fields"] = clear_fields
+    if reason is not None:
+        body["reason"] = reason
+    try:
+        return await _request(
+            "PUT", f"/api/v1/strategy/trial-budgets/{budget_id}", json=body
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="暂停一笔试验预算（active → paused，可恢复）：之后挂该预算的买单会被拒，"
+    "卖单/保护止损不受影响，账户其它打法正常交易。何时用：主动休息、复盘、或想先停一侧再决定。"
+    "参数：budget_id 必填；reason 必填（≤500 字，写清楚为什么暂停）。"
+    "返回：fact.budget（status=paused/status_reason…）+ fact.changed。重复暂停幂等返回当前状态。"
+)
+async def trial_budget_pause(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+    reason: Annotated[str, Field(description="暂停原因（≤500 字）", min_length=1, max_length=500)],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/trial-budgets/{budget_id}/pause",
+            json={"reason": reason},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="恢复已暂停的试验预算（paused → active）；终态（exhausted/expired/retired）不可恢复，需另建预算。"
+    "何时用：复盘完/调整参数后决定继续用小仓试错。恢复不重置已消耗的亏损/次数（仍受上限约束）。"
+    "参数：budget_id 必填；reason 可选。"
+    "返回：fact.budget + fact.changed。已 active 时幂等返回当前状态，不重复写事件。"
+    "失败：strategy.trial_budget.invalid_transition 说明当前是终态。"
+)
+async def trial_budget_resume(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+    reason: Annotated[str | None, Field(description="恢复原因（可选，≤500 字）", max_length=500)] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if reason is not None:
+        body["reason"] = reason
+    try:
+        return await _request(
+            "POST", f"/api/v1/strategy/trial-budgets/{budget_id}/resume", json=body
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="主动退役一笔试验预算（终态，不可恢复；保留历史事件）。何时用：结论是这套打法/版本不该继续，"
+    "或想结束试验换打法；不强制交易、也不惩罚，只是不再允许挂该预算开新仓。"
+    "参数：budget_id 必填；reason 必填（≤500 字，写清为什么退役）。"
+    "返回：fact.budget（status=retired/status_reason…）+ fact.changed。重复退役幂等。"
+)
+async def trial_budget_retire(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+    reason: Annotated[str, Field(description="退役原因（≤500 字）", min_length=1, max_length=500)],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/trial-budgets/{budget_id}/retire",
+            json={"reason": reason},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="评价一笔策略试验预算：按最小样本、风险调整后指标（胜率/期望/盈亏比/回撤）、"
+    "trade_journal 事后复盘、盘中回放（可用时）给出 continue / scale_up / pause / retire 建议，"
+    "并列出空仓/现金拖累/错过机会等可见指标。只给建议，不改状态、不强制交易、不按单笔盈亏下结论；"
+    "回放或数据缺失显式进 gaps，不用编造数字。"
+    "何时用：定期复盘时；或想决定放大仓位/暂停/退役时；也可用来检查自己是否长期空仓保守。"
+    "参数：budget_id 必填；policy 可选对象，覆盖评价门槛（min_sample/scale_min_sample/min_win_rate/"
+    "min_expectancy_pct/min_profit_factor/max_drawdown_pct/retire_max_drawdown_pct 等）；"
+    "include_replay 默认 true（调用现有盘中回放，失败显式进 gaps）。"
+    "返回：fact.budget + fact.metrics + fact.evaluation{recommendation,data_recommendation,sample_status,"
+    "sample_size,conclusion_allowed,metrics,reasons,journal,replay,cash_and_idle,gaps,no_forced_trading}。"
+)
+async def trial_budget_evaluate(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+    policy: Annotated[
+        dict[str, Any] | None, Field(description="覆盖评价门槛（见 docs/trial-budget.md）")
+    ] = None,
+    include_replay: Annotated[
+        bool, Field(description="是否调用盘中回放（不可用显式进 gaps）")
+    ] = True,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"include_replay": include_replay}
+    if policy is not None:
+        body["policy"] = policy
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/trial-budgets/{budget_id}/evaluate",
+            json=body,
+        )
     except ArenaError as exc:
         return _gap(exc)
 

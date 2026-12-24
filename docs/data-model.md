@@ -2947,6 +2947,84 @@ INDEX ix_trade_journal_review_agent_id (agent_id)
 ```
 `trade_journal_review` 二次复盘覆盖同一 `journal_id` 行（`counterfactual` 同步更新）。实际事实（成交价/数量/费用/已实现/浮动盈亏）不入表，由 `oms_order`/`oms_trade`/`oms_position`/`kline_daily` 只读推导（`docs/trade-journal.md` §3）。事后反事实百分比字段统一**百分点**（5.0=+5%），缺失/不可算写 `unknown` 不写 0。
 
+### trial_budget / trial_budget_event / trial_budget_trade（item 635）
+
+```
+trial_budget
+id                   bigserial PK
+account_id           uuid NOT NULL          -- 归属账户（CapitalAccount.id）
+agent_id             uuid NOT NULL          -- 归属 agent
+user_id              uuid NULL              -- 账户归属用户（用户范围权限）
+playbook_key         text NOT NULL          -- 所试验打法 key
+playbook_version     int NULL               -- 打法版本（缺省=创建时当前版本）
+name                 text NOT NULL          -- 试验名称（<=80）
+status               text NOT NULL DEFAULT 'active'  -- active/paused/exhausted/expired/retired
+baseline_equity      numeric(18,2) NOT NULL -- 创建时账户实时快照权益（不造数；缺价持仓拒建）
+baseline_as_of       timestamptz NOT NULL   -- 基线时点
+max_loss_per_trade   numeric(18,2) NULL     -- 单次最大亏损（元，含费用）
+max_daily_loss       numeric(18,2) NULL     -- 单日最大亏损（元）
+max_cumulative_loss  numeric(18,2) NULL     -- 累计最大亏损（元）
+max_drawdown_pct     numeric(7,4) NULL      -- 最大回撤比例 (0,1]
+max_position_pct     numeric(7,4) NULL      -- 最大仓位比例 (0,1]，相对基线权益
+max_trades_total     int NULL               -- 累计最大成交笔数（>=1）
+max_trades_per_day   int NULL               -- 单日最大成交笔数（>=1）
+deadline_at          timestamptz NULL       -- 试验期限（带时区）
+status_reason        text NULL              -- 最近状态变更原因
+trigger_evidence     jsonb NOT NULL DEFAULT '{}'  -- 触发计算依据（限值/观测/指标/as_of）
+status_changed_at    timestamptz NOT NULL
+idempotency_key      text NULL              -- 创建幂等键（<=80）
+created_by_type      text NOT NULL          -- agent / owner / admin
+created_by_id        text NOT NULL
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_trial_budget_account_idempotency (account_id, idempotency_key)
+INDEX ix_trial_budget_account_id / agent_id / playbook_key
+INDEX ix_trial_budget_account_status_key (account_id, status, playbook_key)
+```
+
+```
+trial_budget_event
+id            bigserial PK
+budget_id     bigint NOT NULL FK -> trial_budget.id ON DELETE CASCADE
+event_type    text NOT NULL        -- created/updated/paused/resumed/retired/exhausted/expired
+from_status   text NULL
+to_status     text NOT NULL
+reason_code   text NULL            -- 限额/状态停用码（如 daily_loss_limit/cumulative_loss_limit/drawdown_limit/deadline_reached）；非限额事件可空
+reason        text NULL            -- 原因（人工必填场景 <=500；自动停用为机器原因）
+evidence      jsonb NOT NULL DEFAULT '{}'  -- 触发依据/指标/as_of/操作者说明
+as_of         timestamptz NOT NULL
+actor_type    text NOT NULL        -- agent / owner / admin / system
+actor_id      text NOT NULL
+trace_id      text NULL
+created_at    timestamptz NOT NULL DEFAULT now()
+INDEX ix_trial_budget_event_budget_created (budget_id, created_at)
+UNIQUE 部分索引 uq_trial_budget_terminal_event (budget_id, to_status)
+  WHERE event_type IN ('exhausted','expired','retired')  -- 兜底重复停用/退役
+```
+迁移 `20261312_trial_budget`（down_revision `20261311_trade_journal`）同时给 `oms_order` 加 `trial_budget_id`/`playbook_key`/`playbook_version`（+ 两索引）与给 `oms_trade` 加 `realized_pnl numeric(18,2) NOT NULL DEFAULT 0`；后续迁移 `20261313_trial_fills`（down_revision `20261312_trial_budget`，单 head）建 `trial_budget_trade` 成交归属分片表：
+
+```
+trial_budget_trade
+id                  bigserial PK
+budget_id           bigint NOT NULL FK -> trial_budget.id ON DELETE CASCADE
+account_id          uuid NOT NULL
+trade_id            bigint NOT NULL        -- oms_trade.id
+order_id            bigint NOT NULL        -- oms_order.id
+code                text NOT NULL
+side                text NOT NULL          -- buy / sell
+qty                 int NOT NULL CHECK (qty > 0)
+price / amount / fee numeric(18,2) NOT NULL CHECK (>= 0)
+cost_basis_removed  numeric(18,2) NOT NULL DEFAULT 0 CHECK (>= 0)
+realized_pnl        numeric(18,2) NOT NULL DEFAULT 0
+traded_at           timestamptz NOT NULL
+created_at          timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_trial_budget_trade_trade_budget (trade_id, budget_id)
+INDEX ix_trial_budget_trade_budget_traded (budget_id, traded_at, id)
+INDEX ix_trial_budget_trade_account_code (account_id, code, traded_at)
+INDEX ix_trial_budget_trade_trade_id (trade_id)
+```
+
+归属与盈亏口径：买入归属预算全量（成本 = 金额 + 买入费）；卖出显式归属该预算，无归属卖单按账户+代码跨预算最早买入 FIFO 分配（不超各自未平仓量）；分片按预算剩余成本比例扣 `cost_basis_removed = 剩余成本 × 分片量 / 原量`，`realized_pnl = 分片金额 − 分片费用 − cost_basis_removed`。`oms_trade.realized_pnl` 为该成交归属分片 `realized_pnl` 之和（无归属=0）。预算是既有资金/风控上的额外约束，不新建资金池、不改本金/账户分配；消耗由 `trial_budget_trade` 重算（幂等，不重复扣），不依赖账户全仓 `position.cost_price`。
+
 ### role（授权对象模板，供用户选 / 自定义）
 ```
 id                bigserial PK

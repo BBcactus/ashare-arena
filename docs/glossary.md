@@ -109,6 +109,9 @@ code_anchor: []
 | **实际事实（actual）** | 交易日志关联订单/成交/持仓/账户后由后端只读推导的事实块（`status=ok/unknown`，缺失列 `unknown[]` 原因），不写库、不由模型填写 |
 | **打法版本（playbook version）** | `playbook_version` 表的一行快照：每次打好法创建/更新追加 `(playbook_key, version)`，含 template/change_reason/effective_at/created_by；旧版只读保留可追溯，`trade_journal.playbook_version` 关联到具体版本；`set_shared` 不产生新版本 |
 | **统计归因（journal stats）** | 按 setup/playbook/playbook_version/market_stage/sector/code 汇总胜率、盈亏比、期望、费用/滑点、最大回撤、空仓机会成本；`sample_status=insufficient/preliminary/ok` 明确提示样本不足，不把 1–2 笔当结论 |
+| **策略试验预算（trial budget）** | 挂在「账户 + 打法版本」上的小额风险预算（`trial_budget` 表 + MCP `trial_budget_*`）：单次/单日/累计最大亏损、最大回撤/仓位比例、累计/单日最大成交笔数、期限与状态（active/paused/exhausted/expired/retired）。是既有账户资金/风控额度上的**额外约束**（不新建资金池、不改本金/账户分配），默认不自动创建；达限只自动停用该试验并写事件（`trial_budget_event`），不影响账户其它交易；消耗由成交按试验归属重算，不重复扣。不惩罚、不强制交易 |
+| **试验归属（trial attribution）** | 订单/成交携带的 `trial_budget_id` + `playbook_key`/`playbook_version`（`oms_order`/`oms_trade` 列）；改单继承旧单、保护触发子单继承父单。买入先过既有硬风控再校验试验预算（不绕过原风控）；卖出/保护止损不受试验暂停/停用限制。不传即普通交易，不自动创建或绑定预算 |
+| **打法晋级/退役（playbook promotion/retirement）** | `trial_budget_evaluate` 基于最小样本、风险调整后指标（胜率/期望/盈亏比/回撤）、交易日志事后复盘与盘中回放（可用时）给出的 `continue / scale_up / pause / retire` **建议**（不自动改预算/状态）；空仓/现金拖累/错过机会等指标推导自权益曲线与日志，缺数据显式 gap；不因单笔盈亏下结论、不要求每天交易 |
 
 | **Plan** | 一等公民交易计划（plan_id/thesis/evidence/triggers/sizing/stop/invalidations/expiry/status），状态机 `draft→active→triggered→executed→closed`，否决触发 `plan.invalidated` |
 | **mandate** | **资金账户**的授权字段（仓位上限 / 日亏熔断 / 每日笔数），比例基数一律是账户权益；同一 agent 多账户各自一份，下单读**下单账户**的 `rules.mandate`。`agent.mandate` 四列只是开户模板，运行时不读（仅在该 agent 无任何账户绑定时回退）；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |

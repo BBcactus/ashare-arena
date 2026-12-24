@@ -381,6 +381,16 @@ export const qk = {
       [ADMIN_V2_QUERY_ROOT, "strategy", "journal", "stats"] as const,
     journalDetail: (journalId: number) =>
       [ADMIN_V2_QUERY_ROOT, "strategy", "journal", "detail", journalId] as const,
+    trialBudgets: () =>
+      [ADMIN_V2_QUERY_ROOT, "strategy", "trial-budgets"] as const,
+    trialBudgetDetail: (budgetId: number) =>
+      [
+        ADMIN_V2_QUERY_ROOT,
+        "strategy",
+        "trial-budgets",
+        "detail",
+        budgetId,
+      ] as const,
   },
 
   tasks: {

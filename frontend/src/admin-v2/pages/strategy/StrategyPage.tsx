@@ -42,6 +42,7 @@ import { PageTabs, tabFromSearch } from "../../ui/page-tabs";
 import { StatusBadge, type StatusTone } from "../../ui/status-badge";
 import { ErrorState, UpdatingNotice } from "../../ui/states";
 import { AdminJournalTab } from "./AdminJournalTab";
+import { AdminTrialBudgetTab } from "./AdminTrialBudgetTab";
 import { PlaybookFormSheet } from "./PlaybookFormSheet";
 import { RoleFormSheet } from "./RoleFormSheet";
 import {
@@ -93,6 +94,7 @@ export function StrategyPage() {
   const requestedTab = tabFromSearch(searchParams);
   // 交易日志 tab 单独成组件：它有自己的查询与详情弹窗，不拉角色/打法列表。
   if (requestedTab === "journal") return <AdminJournalTab />;
+  if (requestedTab === "trial-budgets") return <AdminTrialBudgetTab />;
   return <StrategyContent requestedTab={requestedTab} />;
 }
 

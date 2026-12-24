@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -64,11 +65,24 @@ from app.strategy.application.roles import (
     SetRoleShared,
     UpdateRole,
 )
+from app.strategy.application.trial_budgets import (
+    CreateTrialBudget,
+    EvaluateTrialBudget,
+    GetTrialBudget,
+    ListTrialBudgets,
+    PauseTrialBudget,
+    ResumeTrialBudget,
+    RetireTrialBudget,
+    UpdateTrialBudget,
+)
 from app.strategy.infrastructure.journal_facts import SqlJournalFacts
 from app.strategy.infrastructure.journal_repository import SqlJournalRepository
 from app.strategy.infrastructure.mandate_defaults import SqlMandateDefaults
 from app.strategy.infrastructure.repository import SqlPlaybookRepository, SqlRoleRepository
 from app.strategy.infrastructure.role_references import SqlRoleReferenceRepository
+from app.strategy.infrastructure.trial_budget_facts import SqlTrialBudgetFacts
+from app.strategy.infrastructure.trial_budget_repository import SqlTrialBudgetRepository
+from app.strategy.infrastructure.trial_replay_adapter import IntradayReplayRunner
 
 router = APIRouter(prefix="/api/v1/strategy", tags=["strategy"])
 
@@ -1011,3 +1025,345 @@ async def ai_playbook_draft(session: _SessionDep, actor: _ActorDep, body: AiDraf
 
 
 __all__ = ["Actor", "current_actor", "router"]
+
+# ------------------------------------------------------------------ Trial Budget (item 635)
+
+
+class TrialBudgetCreateBody(BaseModel):
+    """创建一笔策略试验预算（account × 打法版本；不建资金池、不改账户资金）。"""
+
+    account_id: UUID = Field(..., description="账户 id（agent 只能是归属自己的账户）")
+    playbook_key: str = Field(..., min_length=2, max_length=64, description="打法 key")
+    playbook_version: int | None = Field(None, ge=1, description="打法版本；缺省取当前版本")
+    name: str = Field(..., min_length=1, max_length=80, description="试验名称")
+    max_loss_per_trade: Decimal | None = Field(None, gt=0, description="单次最大亏损（元，含费用）")
+    max_daily_loss: Decimal | None = Field(None, gt=0, description="单日最大亏损（元）")
+    max_cumulative_loss: Decimal | None = Field(None, gt=0, description="累计最大亏损（元）")
+    max_drawdown_pct: Decimal | None = Field(None, gt=0, le=1, description="最大回撤比例（0–1）")
+    max_position_pct: Decimal | None = Field(None, gt=0, le=1, description="最大仓位比例（0–1）")
+    max_trades_total: int | None = Field(None, ge=1, description="最大累计成交笔数")
+    max_trades_per_day: int | None = Field(None, ge=1, description="单日最大成交笔数")
+    deadline_at: datetime | None = Field(None, description="试验期限（带时区 ISO 时间）")
+    idempotency_key: str | None = Field(None, max_length=80, description="幂等键：重放返回同一预算")
+    agent_id: UUID | None = Field(None, description="owner/admin 为指定 agent 创建时可传；agent 固定为自己")
+
+
+class TrialBudgetUpdateBody(BaseModel):
+    """调整上限/名称/期限/打法版本（仅 active / paused；只传要改的字段）。"""
+
+    name: str | None = Field(None, min_length=1, max_length=80)
+    playbook_version: int | None = Field(None, ge=1)
+    max_loss_per_trade: Decimal | None = Field(None, gt=0)
+    max_daily_loss: Decimal | None = Field(None, gt=0)
+    max_cumulative_loss: Decimal | None = Field(None, gt=0)
+    max_drawdown_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_position_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_trades_total: int | None = Field(None, ge=1)
+    max_trades_per_day: int | None = Field(None, ge=1)
+    deadline_at: datetime | None = None
+    clear_fields: list[str] | None = Field(
+        None,
+        description="显式清空的可选上限字段名列表（至少保留一条上限；name/playbook_version 不可清空）",
+    )
+    reason: str | None = Field(None, max_length=500, description="调整原因（写入 updated 事件）")
+
+
+_TRIAL_BUDGET_CLEARABLE_FIELDS = frozenset(
+    {
+        "max_loss_per_trade",
+        "max_daily_loss",
+        "max_cumulative_loss",
+        "max_drawdown_pct",
+        "max_position_pct",
+        "max_trades_total",
+        "max_trades_per_day",
+        "deadline_at",
+    }
+)
+
+
+class TrialBudgetReasonBody(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=500, description="暂停/退役原因（必填）")
+
+
+class TrialBudgetResumeBody(BaseModel):
+    reason: str | None = Field(None, max_length=500)
+
+
+class TrialBudgetEvaluateBody(BaseModel):
+    policy: dict[str, Any] | None = Field(None, description="覆盖评价门槛（min_sample 等，见 docs/trial-budget.md）")
+    include_replay: bool = Field(True, description="是否调用盘中回放；不可用时显式进 gaps，不回退造数")
+
+
+_TrialBudgetIdPath = Annotated[int, Path(ge=1, description="试验预算 id")]
+
+
+def _trial_facts(session: AsyncSession) -> SqlTrialBudgetFacts:
+    return SqlTrialBudgetFacts(session)
+
+
+@router.post("/trial-budgets")
+async def create_trial_budget(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: TrialBudgetCreateBody,
+):
+    """创建策略试验预算（小仓试错、亏损有界；约束叠在现有风控/账务之上）。"""
+    result = await CreateTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(
+        _journal_viewer(actor),
+        account_id=body.account_id,
+        playbook_key=body.playbook_key,
+        playbook_version=body.playbook_version,
+        name=body.name,
+        max_loss_per_trade=body.max_loss_per_trade,
+        max_daily_loss=body.max_daily_loss,
+        max_cumulative_loss=body.max_cumulative_loss,
+        max_drawdown_pct=body.max_drawdown_pct,
+        max_position_pct=body.max_position_pct,
+        max_trades_total=body.max_trades_total,
+        max_trades_per_day=body.max_trades_per_day,
+        deadline_at=body.deadline_at,
+        idempotency_key=body.idempotency_key,
+        agent_id=body.agent_id,
+    )
+    budget_payload = (result.fact or {}).get("budget") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.trial_budget.create",
+        subject_type="trial_budget",
+        subject_id=str(budget_payload.get("id")),
+        detail={
+            "account_id": budget_payload.get("account_id"),
+            "agent_id": budget_payload.get("agent_id"),
+            "playbook_key": budget_payload.get("playbook_key"),
+            "playbook_version": budget_payload.get("playbook_version"),
+            "status": budget_payload.get("status"),
+            "idempotency_key": body.idempotency_key,
+            "replayed": (result.fact or {}).get("replayed"),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.get("/trial-budgets")
+async def list_trial_budgets(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    account_id: Annotated[UUID | None, Query(description="按账户过滤")] = None,
+    agent_id: Annotated[UUID | None, Query(description="按 agent 过滤")] = None,
+    playbook_key: Annotated[str | None, Query(max_length=64)] = None,
+    status: Annotated[str | None, Query(description="active/paused/exhausted/expired/retired")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    """试验预算列表（agent 仅自己账户 / owner 仅自己范围 / admin 全部）。"""
+    result = await ListTrialBudgets(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(
+        _journal_viewer(actor),
+        account_id=account_id,
+        agent_id=agent_id,
+        playbook_key=playbook_key,
+        status=status,
+        limit=limit,
+        offset=offset,
+    )
+    # 列表入口会惰性迁移已到期的 active 预算（写 expired 事件），需提交事务
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.get("/trial-budgets/{budget_id}")
+async def get_trial_budget(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    budget_id: _TrialBudgetIdPath,
+):
+    """单笔试验预算：配置 + 实时从成交推导的指标 + 状态事件轨迹（只读）。"""
+    result = await GetTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(_journal_viewer(actor), budget_id, include_events=True)
+    # 读入口会惰性迁移到期的 active 预算为 expired（写事件），提交以落地
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.put("/trial-budgets/{budget_id}")
+async def update_trial_budget(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: TrialBudgetUpdateBody,
+    budget_id: _TrialBudgetIdPath,
+):
+    """调整试验上限/名称/期限/打法版本（仅 active/paused，终态不可改）。"""
+    fields: dict[str, Any] = {}
+    for field in (
+        "name",
+        "playbook_version",
+        "max_loss_per_trade",
+        "max_daily_loss",
+        "max_cumulative_loss",
+        "max_drawdown_pct",
+        "max_position_pct",
+        "max_trades_total",
+        "max_trades_per_day",
+        "deadline_at",
+    ):
+        if field in body.model_fields_set:
+            fields[field] = getattr(body, field)
+    for field in body.clear_fields or []:
+        if field not in _TRIAL_BUDGET_CLEARABLE_FIELDS:
+            raise InvalidArgument(
+                f"字段 {field} 不支持清空（仅可选上限/期限可清空）",
+                code="strategy.trial_budget.invalid_clear_field",
+                detail={"field": field},
+            )
+        if field in fields and fields[field] is not None:
+            raise InvalidArgument(
+                f"字段 {field} 不能同时设值与清空",
+                code="strategy.trial_budget.conflicting_update",
+                detail={"field": field},
+            )
+        fields[field] = None
+    result = await UpdateTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(_journal_viewer(actor), budget_id, reason=body.reason, **fields)
+    fact = result.fact or {}
+    budget_payload = fact.get("budget") or {}
+    # 更新事件 + 审计 + 业务写同一事务：审计失败则整体回滚，不留「无审计的更新」
+    await _audit(
+        session,
+        actor,
+        action="strategy.trial_budget.update",
+        subject_type="trial_budget",
+        subject_id=str(budget_id),
+        detail={
+            "changed_fields": fact.get("changed_fields"),
+            "clear_fields": body.clear_fields,
+            "reason": body.reason,
+            "status": budget_payload.get("status"),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.post("/trial-budgets/{budget_id}/pause")
+async def pause_trial_budget(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: TrialBudgetReasonBody,
+    budget_id: _TrialBudgetIdPath,
+):
+    """暂停试验（active → paused，可恢复；不影响账户其它交易）。"""
+    result = await PauseTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(_journal_viewer(actor), budget_id, reason=body.reason)
+    fact = result.fact or {}
+    budget_payload = fact.get("budget") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.trial_budget.pause",
+        subject_type="trial_budget",
+        subject_id=str(budget_id),
+        detail={
+            "status": budget_payload.get("status"),
+            "changed": fact.get("changed"),
+            "reason": body.reason,
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.post("/trial-budgets/{budget_id}/resume")
+async def resume_trial_budget(
+    session: _SessionDep,
+    actor: _ActorDep,
+    budget_id: _TrialBudgetIdPath,
+    body: TrialBudgetResumeBody | None = None,
+):
+    """恢复已暂停的试验（paused → active）；终态不可恢复，需另建预算。"""
+    result = await ResumeTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(
+        _journal_viewer(actor), budget_id, reason=(body.reason if body else None)
+    )
+    fact = result.fact or {}
+    budget_payload = fact.get("budget") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.trial_budget.resume",
+        subject_type="trial_budget",
+        subject_id=str(budget_id),
+        detail={
+            "status": budget_payload.get("status"),
+            "changed": fact.get("changed"),
+            "reason": body.reason if body else None,
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.post("/trial-budgets/{budget_id}/retire")
+async def retire_trial_budget(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: TrialBudgetReasonBody,
+    budget_id: _TrialBudgetIdPath,
+):
+    """主动退役试验（终态，须写原因）；不删除历史，可追溯。"""
+    result = await RetireTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(_journal_viewer(actor), budget_id, reason=body.reason)
+    fact = result.fact or {}
+    budget_payload = fact.get("budget") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.trial_budget.retire",
+        subject_type="trial_budget",
+        subject_id=str(budget_id),
+        detail={
+            "status": budget_payload.get("status"),
+            "changed": fact.get("changed"),
+            "reason": body.reason,
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.post("/trial-budgets/{budget_id}/evaluate")
+async def evaluate_trial_budget(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    budget_id: _TrialBudgetIdPath,
+    body: TrialBudgetEvaluateBody | None = None,
+):
+    """评价试点：样本/风险调整指标/回放/回撤 → continue/scale_up/pause/retire 建议。
+
+    只给建议不改状态、不强制交易；回放不可用/样本不足/权益曲线不足显式进 gaps。
+    """
+    result = await EvaluateTrialBudget(
+        SqlTrialBudgetRepository(session),
+        _trial_facts(session),
+        SqlJournalRepository(session),
+        SqlJournalFacts(session),
+        replay_runner=IntradayReplayRunner(session),
+    ).execute(
+        _journal_viewer(actor),
+        budget_id,
+        policy=(body.policy if body else None),
+        include_replay=(body.include_replay if body else True),
+    )
+    # 评价入口同样会惰性迁移到期预算
+    await session.commit()
+    return api_ok(result.to_dict())

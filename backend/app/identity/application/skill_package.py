@@ -323,6 +323,12 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "我是谁、报名/查看比赛与排行榜、角色与打法、资金池",
         "`agent_whoami` `contest_list` `contest_join` `role_list` `playbook_create` `capital_pool_get`",
     ),
+    (
+        "tools-trial-budget.md",
+        "策略试验预算与打法晋级/退役",
+        "小仓试错/预算上限/暂停恢复退役/按样本评价晋级",
+        "`trial_budget_create` `trial_budget_evaluate`",
+    ),
 )
 
 #: tools-*.md 的切分计划：(文件, 标题, 说明, docs 章节前缀)。
@@ -475,6 +481,16 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
             "统计归因（样本不足标 insufficient），打法版本历史（旧版只读）。"
         ),
         ("五之四、交易日志、反事实复盘与版本化打法账本",),
+    ),
+    (
+        "tools-trial-budget.md",
+        "策略试验预算与打法晋级/退役工具",
+        (
+            "为「账户+打法版本」设小额风险预算（单次/单日/累计亏损、最大回撤与仓位、次数、期限），"
+            "订单带 `trial_budget_id` 受其约束（不削弱既有风控）；达限自动只停该试验。"
+            "按样本/指标/回放给 continue/scale_up/pause/retire 建议，不强制交易。"
+        ),
+        ("五之五、策略试验预算与打法晋级/退役",),
     ),
 )
 

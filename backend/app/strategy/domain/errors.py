@@ -27,6 +27,18 @@ class RoleNameConflict(Conflict):
     code = "strategy.role.name_conflict"
 
 
+class TrialBudgetNotFound(NotFound):
+    """试验预算不存在，或不属于当前账户/用户/agent（不泄露存在性，统一 404）。"""
+
+    code = "strategy.trial_budget.not_found"
+
+
+class TrialBudgetIdempotencyConflict(Conflict):
+    """幂等键并发写入冲突：应用层回滚后按同键重查返回既有试验（重放）。"""
+
+    code = "strategy.trial_budget.idempotency_conflict"
+
+
 class JournalNotFound(NotFound):
     """日志不存在，或不属于当前用户/agent（不泄露存在性，统一 404）。"""
 
@@ -40,4 +52,6 @@ __all__ = [
     "PresetPlaybookProtected",
     "RoleNameConflict",
     "RoleNotFound",
+    "TrialBudgetIdempotencyConflict",
+    "TrialBudgetNotFound",
 ]

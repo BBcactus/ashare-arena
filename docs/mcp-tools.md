@@ -51,17 +51,17 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 对齐柜台 | 参数（以代码为准） | 返回 fact |
 |---|---|---|---|---|
-| 1 | `order_place` | OrderInsert | code, side, price, qty, reason, confirmed=False, account_id?, idempotency_key?, protect?（仅 BUY：服务端止损/止盈 OCO，见 `docs/api-reference.md`「服务端保护单」） | order_id / account_id / account_name / source / status=submitted / est_fee；带 protect 时另有 protection（oco_group/trigger_ids/status/stop_price/take_profit_price） |
+| 1 | `order_place` | OrderInsert | code, side, price, qty, reason, confirmed=False, account_id?, idempotency_key?, protect?（仅 BUY：服务端止损/止盈 OCO，见 `docs/api-reference.md`「服务端保护单」）, trial_budget_id?, playbook_key?, playbook_version? | order_id / account_id / account_name / source / status=submitted / est_fee / trial_budget_id?；带 protect 时另有 protection（oco_group/trigger_ids/status/stop_price/take_profit_price） |
 | 2 | `order_cancel` | OrderCancel | order_id 或 trigger_id（二选一）, oco=True（撤保护单时是否整组）, account_id? | status / account_id / account_name / source / 释放的冻结资金与数量；撤保护单返回 trigger_ids 与 items[] |
 | 3 | `order_query` | OrderQuery / TradeQuery / TriggerQuery | **kind=orders（默认）\|trades\|triggers**；orders/triggers 时 order_id?/trigger_id?（省略=全部）；trades 时无 id；account_id? | kind=orders：单笔或 items[]（**主键 `id`**，含 filled_qty/status/reason/**origin/parent_trigger_id/last_match_skip/last_match_at**）；kind=trades：items[]（**主键 `id`** + `order_id` 指向委托 / code/side/price/qty/fee/traded_at）；kind=triggers：items[]（**主键 `trigger_id`** + kind/status/**trigger_price/action**/qty/reserved_qty/oco_group/**oco_role/parent_order_id/child_order_id/fire_seq/retry_count**/stop_price/take_profit_price/last_block_reason）；都回显 account_id/account_name/source |
 | 4 | `position_query` | PositionQuery | account_id? | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl/protected_qty/unprotected_qty/protection[]），account_id/account_name/source |
 | 5 | `account_query` | AccountList / CapitalQuery | account_id?（**省略=列出全部户**） | 带 id：account_id/account_name/source/contest_id/cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl；省略 id：items[]（account_id/name/source/contest_id/cash/equity/position_count/is_default/rules），两种查询均返回账户交易规则 rules（`rules.mandate` 三档 `*_pct` 为 **ratio**：0.20=20%、1.00=100%、0.03=3%；`max_trades_per_day` 为整数笔数） |
 | 6 | `ledger_get` | CapitalFlow | limit=100 | entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note） |
 | 7 | `risk_get` | — | **view=switch（默认）\|breakers\|protection**；breakers 时 status=active, limit=50 | switch：enabled/by/reason/since（全局 kill_switch）；breakers：items[]（kind/status/day/loss_pct/limit_pct/equity/triggered_at）；protection：触发引擎健康（state/last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds/armed/fired/blocked/errors/last_error） |
-| 8 | `order_replace` | OrderReplace | order_id, price, qty, reason?, account_id? | old_order_id / new_order_id / price / qty / filled_qty / remaining_qty / est_fee / status / frozen_delta（买=元/卖=股）/ cancelled_reason=replace；旧单 cancelled 且 replaced_by_order_id=新单，新单继承累计成交、失去时间优先、不发 submitted 事件；买单按新单口径重跑下单风控闸门，idempotency_key 迁到新单，保护腿缩量/整单放大 |
+| 8 | `order_replace` | OrderReplace | order_id, price, qty, reason?, account_id?（不接收归属参数，新单继承原单归属） | old_order_id / new_order_id / price / qty / filled_qty / remaining_qty / est_fee / status / frozen_delta（买=元/卖=股）/ cancelled_reason=replace / trial_budget_id；旧单 cancelled、replaced_by_order_id=新单；买单重跑风控并复核原试验预算，key 迁新单，保护腿缩量/整单放大 |
 | 9 | `order_cancel_all` | OrderCancelBatch | account_id?, code?, side?, include_triggers=False, cursor? | cancelled[]（order_id/code/remaining_qty）/ skipped[]（order_id/code/reason）/ triggers_cancelled[]（trigger_id/kind）/ total / partial / next_cursor；只扫在途（终态不占 200）；默认跳过保护子单且不动 retry，include=true 连保护一起撤；单次上限 200，超出带 cursor 续撤 |
 
-> 这 6 个（`account_query` / `order_place` / `order_cancel` / `order_query(kind=orders)` / `order_query(kind=trades)` / `position_query`）是 agent 操作的**最小闭环**：认户→下单→撤单→查委托→查成交→查持仓→查资金；`ledger_get` 看钱怎么动，`risk_get` 解释「为什么被拒」。**同形族合并**（item 274 片 3）：委托/成交合成 `order_query(kind=)`，账户列表/详情合成 `account_query(account_id?)`，kill-switch/熔断记录合成 `risk_get(view=)`——后端路由不动，MCP 层按判别参数分发。
+> 这 6 个（`account_query` / `order_place` / `order_cancel` / `order_query(kind=orders)` / `order_query(kind=trades)` / `position_query`）是 agent 操作的**最小闭环**：认户→下单→撤单→查委托→查成交→查持仓→查资金；`ledger_get` 看钱怎么动，`risk_get` 解释「为什么被拒」。**同形族合并**：委托/成交合成 `order_query(kind=)`，账户列表/详情合成 `account_query(account_id?)`，kill-switch/熔断记录合成 `risk_get(view=)`——后端路由不动，MCP 层按判别参数分发。
 
 ### 交易类硬约束（防跑偏）
 
@@ -77,7 +77,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `ledger_get.limit` 1–500，默认 100；返回按时间倒序（最新在前），`type` 区分买入/卖出/费用/比赛发奖等现金变动。
 - `risk_get(view=switch)` 的 `enabled=true` 表示**一切新委托被拒、只能平仓**；解除是人工动作，不要反复重试下单。
 - `risk_get(view=breakers).status`：`active`（默认，生效中）/ `cleared`（已解除）/ `all`；`limit` 1–200，默认 50。熔断当日只许平仓。
-- `risk_get(view=protection).stale=true` 表示**触发引擎已连续 >2 个撮合周期没成功**，armed 的止损/止盈不再可信；此时带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable`（不带 `protect` 的 BUY 不受影响）。先 `order_cancel(trigger_id=...)` 撤掉存量保护单，或等引擎恢复（`last_ok_at` 刷新后自动解除），不要反复重试。
+- `risk_get(view=protection).stale=true` 表示**触发引擎已连续 >2 个撮合周期没成功**，armed 的止损/止盈不再可信；此时带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable`（不带 `protect` 的 BUY 不受影响）。先 `order_cancel(trigger_id=...)` 撤存量保护单，或等引擎恢复（`last_ok_at` 刷新后自动解除）。
 
 ## 二之一、股票账户配置（owner MCP）
 
@@ -761,6 +761,26 @@ playbook_key 不存在报 `replay.invalid_request`。
 - **版本追溯**：`playbook.version` 沿用自增；每次创建/修改把完整快照落 `playbook_version`（`(playbook_key, version)` 唯一）；日志同时记 `playbook_key` + `playbook_version`，可引用旧版（版本须真实存在过，否则 `strategy.journal.unknown_playbook_version`）。
 - **缺失即 unknown**：无行情/无成交/无订单/样本不足显式标 `unknown`/`insufficient`，不写 0、不当结论；本组只记录、只读统计与复盘，**不自动下单**，不改订单/风控/撮合/账本行为。
 
+## 五之五、策略试验预算与打法晋级/退役（item 635）
+
+| # | MCP 工具 | 参数 | 说明 |
+|---|---|---|---|
+| 123 | `trial_budget_create` | account_id, playbook_key, name, playbook_version?, max_loss_per_trade?, max_daily_loss?, max_cumulative_loss?, max_drawdown_pct?, max_position_pct?, max_trades_total?, max_trades_per_day?, deadline_at?, idempotency_key?, agent_id? | 为「自己归属的账户 + 打法版本」创建一笔策略试验预算（小仓试错、亏损有界、赢了再放大）：这是叠加在现有风控/账务上的额外约束（不新建资金池、不改本金/账户分配）；默认**不自动创建**，须显式调用；至少设一个上限；基线权益/时点由服务端按账户实时快照落库（缺价标的显式拒 `account_unpriced`）；`idempotency_key` 重放返回同一预算（`replayed=true`）；agent 只能为归属自己的账户建（越权 `account_forbidden`）；写操作审计 + `created` 事件 |
+| 124 | `trial_budget_list` | account_id?, agent_id?, playbook_key?, status?, limit=50, offset=0 | 列出可见范围内的试验预算（agent 仅自己 / owner 自己范围 / admin 全部）；`status` ∈ active/paused/exhausted/expired/retired；返回 `items/count/total/limit/offset/has_more` |
+| 125 | `trial_budget_get` | budget_id | 单笔预算 + 由本试验成交实时推导的 `metrics`（笔数/已实现盈亏/回撤/仓位暴露，缺数据在 `gaps`）+ 追加式 `events`（created/updated/paused/resumed/retired/exhausted/expired，含原因/依据/as_of）；不可见统一 404 `strategy.trial_budget.not_found` |
+| 126 | `trial_budget_update` | budget_id, name?, playbook_version?, max_loss_per_trade?, max_daily_loss?, max_cumulative_loss?, max_drawdown_pct?, max_position_pct?, max_trades_total?, max_trades_per_day?, deadline_at?, clear_fields?, reason? | 只调整 active/paused 预算（终态/到期 409 `not_editable`）；不传字段保持原值；`clear_fields` 显式列出要清空的可选上限/期限字段名（不能与同字段设值并存，`name/playbook_version` 不可清空，至少留一条上限，非法 `invalid_clear_field`/冲突 `conflicting_update`）；留 `previous_values/new_values` 事件与审计（同事务） |
+| 127 | `trial_budget_pause` | budget_id, reason | 主动暂停（active → paused）：同事务撤销该试验全部未成交买单并释放冻结（返回 `cancelled_order_ids`）；之后挂该预算的买单被拒（`strategy.trial_budget.paused`），卖单/保护止损与账户其它交易不受影响；重复暂停幂等返回当前状态（不重复追加事件） |
+| 128 | `trial_budget_resume` | budget_id, reason? | 恢复已暂停预算（paused → active）；终态不可恢复；恢复不重置已消耗亏损/次数（仍受原上限约束） |
+| 129 | `trial_budget_retire` | budget_id, reason | 主动退役（终态，不可恢复）：不再允许挂该预算开新仓；保留历史事件；重复退役幂等 |
+| 130 | `trial_budget_evaluate` | budget_id, policy?, include_replay=true | 评价：按最小样本、风险调整后指标（胜率/期望/盈亏比/回撤）、trade_journal 事后复盘、盘中回放（可用时；失败/缺数据显式进 `gaps`，不造数）给 `continue/scale_up/pause/retire` 建议；列出空仓/现金拖累/错过机会等可见指标；**只给建议**，不改状态、不强制交易、不按单笔盈亏下结论 |
+
+口径补充：
+- **执行边界**：`order_place`（及 REST `POST /order`）可带 `trial_budget_id`（可选 `playbook_key/playbook_version`），订单落库归属；`order_replace` 不接受归属参数，新单继承原单归属（不能换预算/打法）；保护触发子单继承父单归属。买入在现有硬风控（账户规则/异常/熔断/mandate/准备检查）全部通过后**再**校验试验预算：最坏亏损（`amount+est_fee`）≤ `max_loss_per_trade`、买入后仓位含未成交试验买单剩余敞口 `pending_buy_exposure` ≤ `max_position_pct`、`max_trades_total/max_trades_per_day`、期限；达限只自动停用**该试验**（`exhausted`/`expired`，写事件/依据/as_of，并同事务撤销该试验未成交买单释放冻结），不影响账户其它交易；停用后残留买单在成交结算前 fail-closed 撤单不成交；卖出/保护止损不因试验停用被拒（校验归属但只约束开仓）。原有风控/熔断/T+1/板块限制一条不削弱。
+- **拒单码**：限额/状态为 `strategy.trial_budget.<reason_code>`（`daily_loss_limit`/`cumulative_loss_limit`/`drawdown_limit`/`trades_total_limit`/`trades_per_day_limit`/`deadline_reached`）或 `strategy.trial_budget.paused` / `exhausted` / `expired` / `retired`；试算码 `per_trade_limit` / `position_limit` / `metrics_unavailable`（缺价无法求值 fail-closed）。
+- **归属与幂等重算**：已实现盈亏记在 `trial_budget_trade` 分片（试验自身成本 = 买入金额+买入费；部分卖出按剩余成本比例扣减）；买入分片归预算；带归属卖单归该预算；普通无归属卖单在账户+代码上按各预算最早买入 FIFO 分配（不超未平仓量），不再漏记留幽灵持仓。`oms_trade.realized_pnl` 为归属分片之和（无归属=0），账户账务 proceeds 不变。部分成交/手续费/撤单/重复事件/重启/重放不重复扣预算或重复停用（`(trade_id,budget_id)` 唯一 + 条件更新 + 终态事件部分唯一索引）；指标 = 基线权益 + 已实现 + 未实现，峰值/回撤同时包含已实现与未实现（缺价进 `metrics.gaps` 并拒新买单）。
+- **期限与到期**：GET/List/Evaluate/Update/Pause/Resume/Retire 先惰性迁移到期预算为 `expired` 并写事件（提交）；到期终态不可更新/复活。
+- **评价口径**：`min_sample` 范围 1..100（对齐 `journal_stats`，超界 `invalid_policy`），样本不足只给 `continue(sample_insufficient)`；放大仓位建议需样本 ≥ `scale_min_sample` 且多项指标同时达标；退役/暂停参数可覆盖（`policy`），不因单笔盈亏下结论；空仓代价（现金拖累/空仓日占比/错过机会）由权益曲线与交易日志推导，数据不足标 `gap`。
+
 ## 六之二、任务板（派活）
 
 | # | MCP 工具 | 参数 | 说明 |
@@ -814,7 +834,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**119 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**130 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -841,13 +861,13 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **23** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **6** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** + 交易日志 **6** = **122 个**。
-- 122 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 124。
-- 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅调试。
-- `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` host + `ARENA_MCP_ALLOWED_HOSTS`）。不在名单回 `421 Invalid Host header`（鉴权后的传输层拒绝），见 `docs/deployment.md` §二·补·1。
+- 交易9 + 行情23 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺5 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 = 130 个。
+- 130 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 132。
+- 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，Bearer apikey），stdio 仅调试。
+- `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环 + `INTERNAL_BASE_URL` + `ARENA_MCP_ALLOWED_HOSTS`）；不在名单回 `421`，见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`：`account.query` → `account_query`。
-- 参数约束写在 `Annotated[..., Field(...)]`（MCP 客户端可见 JSON Schema）；描述模板见 `docs/tool-descriptions.md`。
+- 参数约束写在 `Annotated[..., Field(...)]`（客户端可见 JSON Schema）；模板见 `docs/tool-descriptions.md`。
 
 ## 九、字段级契约（关键工具）
 
