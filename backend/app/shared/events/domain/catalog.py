@@ -70,6 +70,10 @@ EVENT_SEVERITY: dict[str, int] = {
     # wake_queue 外时，每 agent 每日发一条。P2 且不默认订阅——它是给 owner/后台看的
     # 摘要，本身不唤醒 agent（发布时 `wake_agents=False`），避免递归消耗同一预算。
     "agent.wake_budget_exhausted": int(Severity.P2),
+    # 承诺未核验（item 622）：绑定议程过了执行窗，判定仍是 missed/failed/
+    # unproven/partial 时由后台核验作业推给 owner（同 occurrence+状态只报一次）。
+    # 发布时 `wake_agents=False`：给 owner 看，不唤醒 agent、不耗唤醒预算。
+    "agent.commitment_unfulfilled": int(Severity.P1),
     # 生命周期：解绑（换引擎）/ 删除 / 启停用，定向给该 agent 的 listener 做本地清理或停跑
     "agent.unbound": int(Severity.P1),
     "agent.deleted": int(Severity.P0),
@@ -215,6 +219,10 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "agent.agenda_due": EventLabel("议程到期", "agent 自己排的议程到点"),
     "agent.wake_budget_exhausted": EventLabel(
         "唤醒预算耗尽", "agent 当日唤醒次数已达上限，后续事件已落库但未入唤醒队列"
+    ),
+    "agent.commitment_unfulfilled": EventLabel(
+        "承诺未核验",
+        "承诺过了执行窗仍未核验通过（错过/失败/无法核实/部分完成），通知 owner",
     ),
     "agent.unbound": EventLabel("解绑引擎", "agent 与 CLI 引擎解绑（换引擎前先断开）"),
     "agent.deleted": EventLabel("Agent 已删除", "agent 被软删除，本地要清目录"),
@@ -362,6 +370,7 @@ EVENT_ORIGINS: dict[str, str] = {
     # agent（agent 自身）——agent 动作 / 平台判定 / owner 操作
     "agent.agenda_due": "scheduler",
     "agent.wake_budget_exhausted": "system",
+    "agent.commitment_unfulfilled": "scheduler",
     "agent.unbound": "human",
     "agent.deleted": "human",
     "agent.status_changed": "human",
@@ -447,6 +456,10 @@ TASK_ASSIGNED_TYPE = "agent.task_assigned"
 
 #: 唤醒预算耗尽信号（item 583）：每 agent 每上海自然日至多一条，不默认订阅、不唤醒 agent。
 WAKE_BUDGET_EXHAUSTED_TYPE = "agent.wake_budget_exhausted"
+
+#: 承诺未核验信号（item 622）：绑定议程过了执行窗仍 missed/failed/unproven/partial，
+#: 后台核验作业用 `wake_agents=False` 发布 → 只落库 + 站内信通知 owner。
+COMMITMENT_UNFULFILLED_TYPE = "agent.commitment_unfulfilled"
 
 
 def self_trigger_quota_key(origin: str, day_iso: str) -> str:

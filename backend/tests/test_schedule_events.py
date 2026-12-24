@@ -131,6 +131,7 @@ class FakeAgentRepo:
         *,
         status: AgendaStatus | str | None = None,
         result_note_id: int | None = None,
+        auto_closed_at: datetime | None = None,
     ) -> None:
         item = self.agenda[agenda_id]
         self.agenda[agenda_id] = AgendaItem(
@@ -145,6 +146,9 @@ class FakeAgentRepo:
             result_note_id=item.result_note_id if result_note_id is None else result_note_id,
             created_at=item.created_at,
             body=item.body,
+            auto_closed_at=(
+                item.auto_closed_at if auto_closed_at is None else auto_closed_at
+            ),
         )
 
     async def delete_agenda(self, agenda_id: int) -> None:

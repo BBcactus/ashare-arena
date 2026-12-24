@@ -94,6 +94,10 @@ def _ctx(**overrides) -> WakeContext:
 #: 本轮生效配置段追加纪律指针；有意行为变更，不是字节漂移。
 #: 成长闭环（#530）再重生成一次：工作区契约补 `memory/disciplines/<id>.md` 服务端权威、
 #: `memory/session|archive` 默认不召回、Skill/AGENTS 是行为契约三段；仍是有意行为变更。
+#: item 621 再重生成一次：`_memory_write_lines` 补「对 owner 答应未来的动作必须当场登记
+#: （commitment_add 写清 required_tools/required_artifacts 或 wake_schedule），不能只在回复
+#: 里说」；`_commitment_task` 无工具提示改为自述收尾/无法证据核验。只动 full 的动态记忆段，
+#: resume 一个字节没变（可用 `git diff` 对照旧 golden 验证）。
 CASES = {
     "trading_held_full_context": (
         _ctx(),

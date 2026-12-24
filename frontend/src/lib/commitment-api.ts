@@ -53,6 +53,8 @@ export interface CommitmentItem {
   data_window: { start: string; end: string } | null;
   source_message_id: number | null;
   reply_message_id: number | null;
+  /** 可读提示：未设 required_tools/artifacts 只能自述收尾 / 声明了数据窗时的核验口径（不是报错）。 */
+  verification_note?: string | null;
   created_by: string;
   created_at: string | null;
   canceled_at: string | null;

@@ -302,6 +302,14 @@ class Settings(BaseSettings):
     agenda_overdue_grace_seconds: float = 1800.0
     agenda_overdue_reminder_interval_seconds: float = 3600.0
     agenda_overdue_max_reminders: int = Field(default=2, ge=0)
+    # 承诺后台核验（item 622）：扫绑定议程过了执行窗仍未核验通过（missed/failed/
+    # unproven/partial）的期次，发 `agent.commitment_unfulfilled`（wake_agents=False）
+    # 经事件中枢钩子写站内信通知 owner；不唤醒 agent、不耗预算、不因静默时段丢失。
+    # 同 occurrence+状态去重，周期扫描/重启不刷屏；回看窗之外的历史不主动翻。
+    commitment_verify_enabled: bool = True
+    commitment_verify_scan_interval_seconds: float = 300.0
+    commitment_verify_lookback_hours: float = 168.0
+    commitment_verify_limit: int = Field(default=200, ge=1)
     # 随机主动唤醒（item 265）：非静默时段按指数到达抽签叫醒 agent「主动看盘」。
     # 频率两档都可由 owner 在服务端调（持仓日想更密就调小 mean / 调大 cap）；默认值保持
     # 3 次/日、mean 90min。**不进 budget**：budget 是 agent 自己能写的，防刷不能交给被限流方。

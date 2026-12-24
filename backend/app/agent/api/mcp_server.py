@@ -2413,7 +2413,12 @@ async def agenda_add(
     "once 必须落在交易日（只做一次）；every_trading_day 每个交易日单独排一次；"
     "weekly 必须同时传 cadence_weekday（1=周一…7=周日，北京时间），时刻取 due_at 的北京时间墙钟，"
     "约定周几当天休市顺延到下一个交易日，下一次仍从下一周约定周几算。"
-    "返回 scheduled/next_trigger_at；scheduled=false 或 tool_not_authorized 时不要宣称已安排，先看 reason_text。"
+    "可选 data_window_start/data_window_end（成对）：声明这次要核验的数据时点窗，核验按工具返回的 "
+    "data_as_of 判断，缺时点或不在窗内会显示无法核实（data_as_of_missing / data_not_in_window），"
+    "不会改判失败也不阻断可用性。可选 reply_message_id（本 agent 答复消息 id）直接绑答复；"
+    "也可留空后用 commitment_reply 补绑。required_tools 与 required_artifacts 均可省略，但省略后的承诺"
+    "只能靠 agenda_done/wake_done 自述收尾、无法用证据核验（返回 note 会明说；DECLARED_DONE 不算核验通过）。"
+    "返回 scheduled/next_trigger_at 与 note；scheduled=false 或 tool_not_authorized 时不要宣称已安排，先看 reason_text。"
 )
 async def commitment_add(
     title: Annotated[str, Field(description="答应要做什么（用户能看懂的一句话）", min_length=1, max_length=200)],
@@ -2437,6 +2442,21 @@ async def commitment_add(
     source_message_id: Annotated[
         int | None, Field(description="用户原话消息 id（可选，用于追溯）")
     ] = None,
+    data_window_start: Annotated[
+        str | None,
+        Field(description="数据时点窗起点（可选，与 data_window_end 成对，ISO 8601）"),
+    ] = None,
+    data_window_end: Annotated[
+        str | None,
+        Field(description="数据时点窗终点（可选，与 data_window_start 成对，ISO 8601）"),
+    ] = None,
+    reply_message_id: Annotated[
+        int | None,
+        Field(
+            description="本 agent 答复消息 id（可选，直接绑定「怎么答应的」；也可留空后用 commitment_reply）",
+            ge=1,
+        ),
+    ] = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "title": title,
@@ -2450,6 +2470,12 @@ async def commitment_add(
         body["source_message_id"] = source_message_id
     if cadence_weekday is not None:
         body["cadence_weekday"] = cadence_weekday
+    if data_window_start is not None:
+        body["data_window_start"] = data_window_start
+    if data_window_end is not None:
+        body["data_window_end"] = data_window_end
+    if reply_message_id is not None:
+        body["reply_message_id"] = reply_message_id
     try:
         return await _request("POST", "/api/v1/commitments", json=body)
     except ArenaError as exc:

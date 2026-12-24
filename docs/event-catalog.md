@@ -2,14 +2,14 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-12-21
+updated: 2026-12-24
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py, backend/app/shared/events/domain/authorization.py]
 ---
 
 # 事件类型目录（Event Catalog）
 
-> 当前工作树在 `EVENT_SEVERITY` 登记了 **65 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
+> 当前工作树在 `EVENT_SEVERITY` 登记了 **66 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
 
 此前审计按当时的 58 类统计，随后迁移清除了 9 个旧类型的显式订阅；历史审计与现行注册表应按对应版本查阅。[目录清理迁移](../backend/alembic/versions/20261246_catclean01_event_catalog_cleanup.py)
 
@@ -81,11 +81,11 @@ code_anchor: [backend/app/shared/events/domain/catalog.py, backend/app/shared/ev
 
 归档先撤销绑定再发布 `kind=account_archived`；此时账户查询通常返回空集，事实仍保留。金额字符串以分为精度，`amount` 可为 null。[归档顺序](../backend/app/trading/application/binding.py) · [资金事件构造](../backend/app/shared/events/domain/capital_changed.py)
 
-### agent（13 类）
+### agent（14 类）
 
 | type | 中文名 | 级别 | 生产者与触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `agent.agenda_due` | 议程到期 | P1 | `AgendaDispatcher` 扫到到期议程。Owner 留言可带正文；标记 `;nowake` 的到期后直接完成。承诺议程另带核验要求（`commitment_id` / `occurrence_at` / `deadline` / `cadence` / `required_tools` / `required_artifacts`，有数据窗也带；`weekly` 另带 `cadence_weekday` 1–7），取消或已被替代的承诺不再投。到期未 `agenda_done` 的议程由 `RemindOverdueAgenda` 在宽限期后补发（`overdue=true`、`reminder_count`、`original_due_at`、`grace_seconds`），按间隔重发且有上限 | `agenda_id, agent_id, kind, question, due_at, created_by, from_owner, body?, commitment_id?, occurrence_at?, deadline?, cadence?, cadence_weekday?, required_tools?, required_artifacts?, data_window?, overdue?, reminder_count?, original_due_at?, grace_seconds?` | 议程所属 Agent | 首次 `agenda_due:{agenda_id}`；逾期第 N 次 `agenda_due:{agenda_id}:overdue:{N}` |
+| `agent.agenda_due` | 议程到期 | P1 | `AgendaDispatcher` 扫到到期议程。Owner 留言可带正文；标记 `;nowake` 的到期后直接完成。承诺议程另带核验要求（`commitment_id` / `occurrence_at` / `deadline` / `cadence` / `required_tools` / `required_artifacts`，有数据窗也带；`weekly` 另带 `cadence_weekday` 1–7），取消或已被替代的承诺不再投。到期未 `agenda_done` 的议程由 `RemindOverdueAgenda` 在宽限期后补发（`overdue=true`、`reminder_count`、`original_due_at`、`grace_seconds`），按间隔重发且有上限；绑定承诺过了执行窗（`due_at + execution_window`）后停止普通逾期提醒，改由后台核验判 missed/failed/unproven 并通知 owner（`agent.commitment_unfulfilled`） | `agenda_id, agent_id, kind, question, due_at, created_by, from_owner, body?, commitment_id?, occurrence_at?, deadline?, cadence?, cadence_weekday?, required_tools?, required_artifacts?, data_window?, overdue?, reminder_count?, original_due_at?, grace_seconds?` | 议程所属 Agent | 首次 `agenda_due:{agenda_id}`；逾期第 N 次 `agenda_due:{agenda_id}:overdue:{N}` |
 | `agent.unbound` | 解绑引擎 | P1 | `UnbindEngine` 解除 CLI 绑定 | `agent_id, engine, reason, target_agent_id` | 目标 Agent，受订阅和凭据状态约束 | `agent.unbound:{agent}:{as_of}` |
 | `agent.deleted` | Agent 已删除 | P0 | `DeleteAgent` 依历史情况执行软删或硬删，先发布事件，再清理运行数据 | `agent_id, name, engine, target_agent_id, mode` | 目标 Agent 的队列随删除清理，保留事件供审计 | `agent.deleted:{agent}` |
 | `agent.status_changed` | Agent 启停 | P1 | `SetAgentStatus` 暂停或恢复 | `agent_id, from, to, target_agent_id` | 目标 Agent，暂停会影响后续认领 | `agent.status_changed:{agent}:{as_of}` |
@@ -98,6 +98,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py, backend/app/shared/ev
 | `agent.screen_result` | 选股结果 | P2 | `SubmitScreenResult` 收到 agent 对 `human.screen_request` 的结构化回传（`screen_result_submit`）；落 `screen_request.parsed` 后发布，`wake_agents=False`，前端以请求状态为准 | `request_id, agent_id, user_id, status, query, conditions, unparsed, confidence, note, responded_at` | 无（`wake_agents=False`，只落事件供控制台/审计；前端轮询 `screen_request`） | `screen-result:{request_id}` |
 | `agent.proactive_glance` | 主动看盘 | P2 | `ProactiveGlance` 在交易日 09:50–11:20、13:00–14:50 对 active Agent 抽签（右端不含）。默认每 60 秒一拍、均值 90 分钟，间隔 ≥ 30 分钟，当日最多 3 条（`PROACTIVE_GLANCE_DAILY_CAP` 可调，见 [配置](agent-wake-flow.md)），有待处理唤醒即跳过 | `agent_id, target_agent_id, kind, reason, as_of, daily_used, daily_cap, mean_interval_minutes` | 目标 Agent，默认订阅 | `proactive_glance:{agent}:{yyyyMMddTHHmmss}` |
 | `agent.wake_budget_exhausted` | 唤醒预算耗尽 | P2 | `PublishEvent` 在某 Agent 因 `wake_budget` 跳过并写完 `subscription_skip` 后发出的一次性观测信号；`origin=system`、`wake_agents=False`（不读订阅、不入队、不耗预算、不递归），同一 Agent 同一上海自然日 dedupe 只落一条 | `agent_id, day, daily_wake_limit, wakes_used, wake_skip_count, summary` | 无（只落事件 + Owner 站内信 `wake_budget`，每 Agent 每日一条） | `agent.wake_budget_exhausted:{agent}:{yyyy-mm-dd}` |
+| `agent.commitment_unfulfilled` | 承诺未核验 | P1 | `VerifyCommitments` 后台周期作业（`commitment-verify`，默认每 300 秒、回看 7 天）扫绑定未取消/未替代承诺且已过执行窗（`due_at + execution_window`）的议程行，复用 `ListCommitments` 的证据判定；判定为 `missed` / `failed` / `unproven` / `partial` 时用 `wake_agents=False` 发出（不读订阅、不入队、不耗唤醒预算、不递归，不因静默时段丢失） | `agent_id, commitment_id, agenda_id, title, cadence, occurrence_at, deadline, status, status_text, verified, reasons, reason_text, run_ids, tool_call_ids, artifact_ids, claims` | 无（只落事件 + Owner 站内信 `commitment`，同承诺同 occurrence 同状态只通知一次；后续证据补齐按最新状态如实更新，不改写历史） | `commitment_verify:{commitment_id}:{occurrence_at}:{status}` |
 
 生命周期操作的 `origin` 为 `user:{owner_user_id}`，缺 owner 时为 `owner`。议程和主动看盘写 `scheduler`，自建/派单/回执/配置申请写 `agent:{发起动作的 Agent}`。`agent.config_changed` 是必订类型，`subscribe_update` 删除全部覆盖它的 pattern 触发必订校验错误。Listener 按 `rebuild_key` 决定会话复用，`rebuild_required` 记录本次变更属性。[生命周期与档案](../backend/app/identity/application/agents.py) · [订阅写入](../backend/app/shared/events/application/subscription.py) · [盯盘写入](../backend/app/agent/application/watchlist.py) · [后台配置](../backend/app/agent/application/admin_agent_ops.py) · [议程与自建](../backend/app/agent/application/wake.py) · [任务](../backend/app/agent/application/tasks.py) · [主动看盘](../backend/app/identity/application/proactive_glance.py) · [配置申请](../backend/app/identity/application/config_requests.py)
 

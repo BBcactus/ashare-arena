@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import UUID
@@ -23,6 +23,7 @@ from app.agent.domain.commitment import (
     CommitmentOccurrence,
     CommitmentScope,
     EvidenceCoverage,
+    FulfillmentStatus,
     FulfillmentVerdict,
     PersistenceReceipt,
     ReceiptKind,
@@ -41,6 +42,13 @@ from app.agent.domain.models import AgendaItem, AgendaKind, AgendaStatus, ChatRo
 from app.agent.domain.outputs import OUTPUT_KINDS
 from app.agent.domain.ports import AgentRepositoryPort
 from app.marketdata.domain.trading_days import is_trading_day
+from app.shared.audit.records import AuditRecord
+from app.shared.events.domain.catalog import (
+    COMMITMENT_UNFULFILLED_TYPE,
+    severity_of,
+)
+from app.shared.events.domain.models import NewEvent
+from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc, to_beijing_iso, to_cn
 
@@ -302,6 +310,7 @@ class CreateCommitment:
                     "reasons": list(verdict.reasons),
                     "reason_text": [reason_text(code) for code in verdict.reasons],
                     "agenda_id": None,
+                    "note": _verification_note(existing),
                     "idempotent_replay": True,
                 }
             agenda = await self.agents.ensure_commitment_agenda(
@@ -335,6 +344,7 @@ class CreateCommitment:
                 "reasons": list(verdict.reasons),
                 "reason_text": [reason_text(code) for code in verdict.reasons],
                 "agenda_id": agenda.id,
+                "note": _verification_note(existing),
                 "idempotent_replay": True,
             }
         commitment = Commitment(
@@ -416,6 +426,7 @@ class CreateCommitment:
             "reasons": list(verdict.reasons),
             "reason_text": [reason_text(code) for code in verdict.reasons],
             "agenda_id": item.id,
+            "note": _verification_note(created),
         }
 
     async def _check_message(
@@ -442,6 +453,81 @@ class CreateCommitment:
                 f"{field} 必须是 {expected_role.value} 消息",
                 code="commitment.invalid_source_role",
             )
+
+
+async def _evaluate_commitment_occurrences(
+    *,
+    evidence: CommitmentEvidencePort,
+    commitment: Commitment,
+    now: datetime,
+    allowed: frozenset[str],
+    self_built_tools: Collection[str],
+    listener_offline: bool,
+) -> tuple[
+    list[AgendaItem],
+    list[tuple[AgendaItem, CommitmentOccurrence, FulfillmentVerdict]],
+]:
+    """取一条承诺的落库证据并逐行判定（List 与后台核验共用同一口径）。"""
+    agenda = await evidence.list_commitment_agenda(commitment.commitment_id)
+    triggers = [
+        row.trigger_event_id for row in agenda if row.trigger_event_id is not None
+    ]
+    runs = await evidence.runs_for_triggers(
+        agent_id=commitment.scope.agent_id,
+        trigger_event_ids=triggers,
+        scope=commitment.scope,
+        room_id=commitment.scope.room_id,
+    )
+    run_ids = [run.run_id for run in runs]
+    tools, complete = await evidence.tool_evidence_for_runs(
+        agent_id=commitment.scope.agent_id,
+        run_ids=run_ids,
+        self_built_tools=self_built_tools,
+    )
+    for index, run in enumerate(runs):
+        runs[index] = replace(
+            run, tool_trace_complete=complete.get(run.run_id, True)
+        )
+    artifacts, artifact_trace = await evidence.artifacts_for_runs(
+        agent_id=commitment.scope.agent_id, run_ids=run_ids
+    )
+    delivered = await evidence.wake_delivered_at(event_ids=triggers)
+    declarations = await evidence.declarations_for(
+        commitment=commitment,
+        agenda_ids=[row.id for row in agenda],
+        runs=runs,
+    )
+    evaluated: list[tuple[AgendaItem, CommitmentOccurrence, FulfillmentVerdict]] = []
+    for row in agenda:
+        occurrence = CommitmentOccurrence(
+            commitment_id=commitment.commitment_id,
+            occurrence_at=row.due_at,
+            deadline=row.due_at + commitment.execution_window,
+            trigger_event_id=row.trigger_event_id,
+            delivered_at=(
+                delivered.get(row.trigger_event_id)
+                if row.trigger_event_id is not None
+                else None
+            ),
+        )
+        verdict = evaluate_fulfillment(
+            commitment,
+            occurrence,
+            now=now,
+            runs=runs,
+            tools=tools,
+            artifacts=artifacts,
+            declarations=declarations,
+            coverage=EvidenceCoverage(
+                wake_trace=True,
+                tool_trace=True,
+                artifact_trace=artifact_trace,
+                listener_offline=listener_offline,
+            ),
+            authorized_read_only_tools=allowed,
+        )
+        evaluated.append((row, occurrence, verdict))
+    return agenda, evaluated
 
 
 @dataclass(slots=True)
@@ -487,7 +573,14 @@ class ListCommitments:
         self_built_tools: Collection[str],
         listener_offline: bool,
     ) -> dict:
-        agenda = await self.evidence.list_commitment_agenda(commitment.commitment_id)
+        agenda, evaluated = await _evaluate_commitment_occurrences(
+            evidence=self.evidence,
+            commitment=commitment,
+            now=now,
+            allowed=allowed,
+            self_built_tools=self_built_tools,
+            listener_offline=listener_offline,
+        )
         future = [
             row
             for row in agenda
@@ -513,62 +606,10 @@ class ListCommitments:
             now=now,
             authorized_read_only_tools=allowed,
         )
-        triggers = [
-            row.trigger_event_id for row in agenda if row.trigger_event_id is not None
+        occurrences = [
+            _occurrence_dict(row, occurrence, verdict)
+            for row, occurrence, verdict in evaluated
         ]
-        runs = await self.evidence.runs_for_triggers(
-            agent_id=commitment.scope.agent_id,
-            trigger_event_ids=triggers,
-            scope=commitment.scope,
-            room_id=commitment.scope.room_id,
-        )
-        run_ids = [run.run_id for run in runs]
-        tools, complete = await self.evidence.tool_evidence_for_runs(
-            agent_id=commitment.scope.agent_id,
-            run_ids=run_ids,
-            self_built_tools=self_built_tools,
-        )
-        for index, run in enumerate(runs):
-            runs[index] = replace(
-                run, tool_trace_complete=complete.get(run.run_id, True)
-            )
-        artifacts, artifact_trace = await self.evidence.artifacts_for_runs(
-            agent_id=commitment.scope.agent_id, run_ids=run_ids
-        )
-        delivered = await self.evidence.wake_delivered_at(event_ids=triggers)
-        declarations = await self.evidence.declarations_for(
-            commitment=commitment,
-            agenda_ids=[row.id for row in agenda],
-            runs=runs,
-        )
-        occurrences = []
-        for row in agenda:
-            occurrence = CommitmentOccurrence(
-                commitment_id=commitment.commitment_id,
-                occurrence_at=row.due_at,
-                deadline=row.due_at + commitment.execution_window,
-                trigger_event_id=row.trigger_event_id,
-                delivered_at=delivered.get(row.trigger_event_id)
-                if row.trigger_event_id is not None
-                else None,
-            )
-            verdict = evaluate_fulfillment(
-                commitment,
-                occurrence,
-                now=now,
-                runs=runs,
-                tools=tools,
-                artifacts=artifacts,
-                declarations=declarations,
-                coverage=EvidenceCoverage(
-                    wake_trace=True,
-                    tool_trace=True,
-                    artifact_trace=artifact_trace,
-                    listener_offline=listener_offline,
-                ),
-                authorized_read_only_tools=allowed,
-            )
-            occurrences.append(_occurrence_dict(row, occurrence, verdict))
         source = await self._message(commitment.scope.agent_id, commitment.source_message_id)
         reply = await self._message(commitment.scope.agent_id, commitment.reply_message_id)
         return {
@@ -844,6 +885,24 @@ class ListReadOnlyTools:
         }
 
 
+def _verification_note(commitment: Commitment) -> str | None:
+    """这条承诺能不能被证据核验的说明（可读提示，不是拦截/报错）。"""
+    if not commitment.required_tools and not commitment.required_artifacts:
+        return (
+            "未指定 required_tools/required_artifacts：这次承诺只能靠议程自述收尾"
+            "（agenda_done / wake_done），没有可核验的执行证据，状态最多是「自称完成」；"
+            "有执行要求时请补 required_tools（先用 commitment_tools 查已授权工具）或 "
+            "required_artifacts。"
+        )
+    if commitment.data_window is not None:
+        return (
+            "已声明 data_window：核验按所绑只读工具返回的 data_as_of 判断；"
+            "若工具不返回 data_as_of，或时点不在窗口内，该次会显示无法核实"
+            "（data_as_of_missing / data_not_in_window）——请确认工具链支持带时点的返回。"
+        )
+    return None
+
+
 def _commitment_dict(commitment: Commitment) -> dict:
     return {
         "commitment_id": commitment.commitment_id,
@@ -864,6 +923,7 @@ def _commitment_dict(commitment: Commitment) -> dict:
         ),
         "source_message_id": commitment.source_message_id,
         "reply_message_id": commitment.reply_message_id,
+        "verification_note": _verification_note(commitment),
         "created_by": commitment.created_by,
         "created_at": _iso(commitment.created_at),
         "canceled_at": _iso(commitment.canceled_at),
@@ -899,6 +959,170 @@ def _occurrence_dict(
     }
 
 
+#: 过了执行窗仍未核验通过、需要主动告诉 owner 的状态（自述/已核验完成不算）。
+VERIFY_ATTENTION_STATUSES = frozenset(
+    {
+        FulfillmentStatus.MISSED,
+        FulfillmentStatus.FAILED,
+        FulfillmentStatus.UNPROVEN,
+        FulfillmentStatus.PARTIAL,
+    }
+)
+#: 后台核验默认回看窗：截止后 7 天内仍回扫；更早的历史不一次性全翻出来。
+DEFAULT_VERIFY_LOOKBACK = timedelta(days=7)
+DEFAULT_VERIFY_LIMIT = 200
+
+
+@dataclass(slots=True)
+class VerifyCommitments:
+    """承诺后台核验：扫过执行窗的绑定议程，把 missed/failed/unproven 推给 owner。
+
+    复用 `ListCommitments` 同一证据组装与纯判定（不新造规则，不只在用户打开列表时才算）；
+    发布走事件中枢 `agent.commitment_unfulfilled` + 站内信钩子：`wake_agents=False`，
+    不唤醒 agent、不消耗唤醒预算、不因静默时段丢失、不递归。去重键 = 承诺 + occurrence +
+    状态，重启/周期扫描命中同一键不重复通知；状态变化时才再通知一次。
+    不覆盖历史、不伪造成功：only-declared 自述不算核验成功，后续证据补齐后
+    `commitment_list` 按最新证据如实显示（本作业从不改写核验结果）。
+    """
+
+    agents: AgentRepositoryPort
+    evidence: CommitmentEvidencePort
+    events: EventStorePort
+    lookback: timedelta = DEFAULT_VERIFY_LOOKBACK
+    limit: int = DEFAULT_VERIFY_LIMIT
+    audit: Callable[[AuditRecord], Awaitable[None]] | None = None
+
+    async def execute(self, *, now: datetime | None = None) -> dict:
+        from app.shared.events.application.publish import PublishEvent
+
+        moment = now or now_utc()
+        current = to_cn(moment)
+        candidates = await self.agents.unfulfilled_commitment_agenda(
+            now=moment,
+            lookback_start=moment - self.lookback,
+            limit=self.limit,
+        )
+        if not candidates:
+            return {"scanned": 0, "notified": 0, "skipped": 0}
+        by_commitment: dict[str, set[int]] = {}
+        for row in candidates:
+            if row.commitment_id:
+                by_commitment.setdefault(row.commitment_id, set()).add(row.id)
+        publisher = PublishEvent(self.events)
+        grants_cache: dict[UUID, tuple[frozenset[str], set[str]]] = {}
+        listener_cache: dict[UUID, bool] = {}
+        notified = 0
+        skipped = 0
+        changed = False
+        for commitment_id, agenda_ids in by_commitment.items():
+            commitment = await self.agents.get_commitment(commitment_id)
+            if (
+                commitment is None
+                or commitment.canceled_at is not None
+                or commitment.superseded_by
+            ):
+                skipped += len(agenda_ids)
+                continue
+            agent_id = commitment.scope.agent_id
+            if agent_id not in grants_cache:
+                grants = await self.agents.list_readonly_tool_names(agent_id)
+                grants_cache[agent_id] = (
+                    authorized_read_only_tools(grants),
+                    set(grants),
+                )
+            allowed, self_built_tools = grants_cache[agent_id]
+            if agent_id not in listener_cache:
+                last_seen = await self.evidence.listener_last_seen(agent_id)
+                listener_cache[agent_id] = (
+                    last_seen is None or current - last_seen > _LISTENER_ONLINE_TTL
+                )
+            _agenda, evaluated = await _evaluate_commitment_occurrences(
+                evidence=self.evidence,
+                commitment=commitment,
+                now=current,
+                allowed=allowed,
+                self_built_tools=self_built_tools,
+                listener_offline=listener_cache[agent_id],
+            )
+            for row, occurrence, verdict in evaluated:
+                if row.id not in agenda_ids:
+                    continue
+                if to_cn(occurrence.deadline) >= current:
+                    continue
+                if verdict.status not in VERIFY_ATTENTION_STATUSES:
+                    # 已核验完成 / 自称完成 / 取消 / 过渡态：不推 owner 通知。
+                    skipped += 1
+                    continue
+                occurred_iso = to_beijing_iso(occurrence.occurrence_at)
+                deadline_iso = to_beijing_iso(occurrence.deadline)
+                payload = {
+                    "agent_id": str(agent_id),
+                    "commitment_id": commitment.commitment_id,
+                    "agenda_id": row.id,
+                    "title": commitment.title,
+                    "cadence": commitment.cadence.value,
+                    "occurrence_at": occurred_iso,
+                    "deadline": deadline_iso,
+                    "status": verdict.status.value,
+                    "status_text": status_text(verdict.status.value),
+                    "verified": verdict.verified,
+                    "reasons": list(verdict.reasons),
+                    "reason_text": [reason_text(code) for code in verdict.reasons],
+                    "run_ids": list(verdict.run_ids),
+                    "tool_call_ids": list(verdict.tool_call_ids),
+                    "artifact_ids": list(verdict.artifact_ids),
+                    "claims": list(verdict.claims),
+                }
+                event = NewEvent(
+                    type=COMMITMENT_UNFULFILLED_TYPE,
+                    subject_type="agent_commitment",
+                    subject_id=commitment.commitment_id,
+                    payload=payload,
+                    dedupe_key=(
+                        f"commitment_verify:{commitment.commitment_id}:"
+                        f"{occurred_iso}:{verdict.status.value}"
+                    ),
+                    origin="scheduler",
+                    severity=severity_of(COMMITMENT_UNFULFILLED_TYPE),
+                    as_of=moment,
+                )
+                receipt = await publisher.execute(
+                    event, now=moment, commit=False, wake_agents=False
+                )
+                if not receipt.created:
+                    skipped += 1
+                    continue
+                changed = True
+                notified += 1
+                if self.audit is not None:
+                    await self.audit(
+                        AuditRecord(
+                            actor_type="system",
+                            actor_id="commitment-verify",
+                            action="commitment.verify",
+                            subject_type="agent_commitment",
+                            subject_id=commitment.commitment_id,
+                            result="success",
+                            detail={
+                                "agenda_id": row.id,
+                                "occurrence_at": occurred_iso,
+                                "deadline": deadline_iso,
+                                "status": verdict.status.value,
+                                "reasons": list(verdict.reasons),
+                                "notified": True,
+                                "event_id": receipt.event.id,
+                            },
+                        )
+                    )
+        if changed:
+            await self.agents.commit()
+        return {
+            "scanned": len(candidates),
+            "notified": notified,
+            "skipped": skipped,
+        }
+
+
 __all__ = [
     "CancelCommitment",
     "CreateCommitment",
@@ -908,4 +1132,5 @@ __all__ = [
     "ListReadOnlyTools",
     "RescheduleCommitment",
     "RevokeReadOnlyTool",
+    "VerifyCommitments",
 ]

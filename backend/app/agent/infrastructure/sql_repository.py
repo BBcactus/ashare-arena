@@ -172,6 +172,7 @@ def _agenda(row: AgendaRow) -> AgendaItem:
         dispatched_at=row.dispatched_at,
         overdue_reminder_count=int(row.overdue_reminder_count or 0),
         last_overdue_reminded_at=row.last_overdue_reminded_at,
+        auto_closed_at=row.auto_closed_at,
     )
 
 
@@ -683,12 +684,15 @@ class SqlAgentRepository:
         *,
         status: AgendaStatus | str | None = None,
         result_note_id: int | None = None,
+        auto_closed_at: datetime | None = None,
     ) -> None:
         values: dict[str, Any] = {}
         if status is not None:
             values["status"] = str(status)
         if result_note_id is not None:
             values["result_note_id"] = result_note_id
+        if auto_closed_at is not None:
+            values["auto_closed_at"] = auto_closed_at
         if values:
             await self.session.execute(
                 update(AgendaRow).where(AgendaRow.id == agenda_id).values(**values)
@@ -725,6 +729,45 @@ class SqlAgentRepository:
             .limit(limit)
             # 锁行到本次事务提交：并发扫描 / 同时 agenda_done 都串行化，不会对同一行重复提醒。
             .with_for_update(skip_locked=True)
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_agenda(r) for r in rows]
+
+    async def unfulfilled_commitment_agenda(
+        self,
+        *,
+        now: datetime,
+        lookback_start: datetime,
+        limit: int = 200,
+    ) -> list[AgendaItem]:
+        """绑定承诺且已过执行窗（due_at + execution_window_seconds）的议程行。
+
+        新截止的排前面：回看窗里已经通知过的旧行（事件去重后不重复发）不会把
+        刚超窗的新行挤到 limit 之外。通知去重键含 occurrence + 状态，见
+        `VerifyCommitments`。
+        """
+        deadline = AgendaRow.due_at + func.make_interval(
+            0, 0, 0, 0, 0, 0, CommitmentRow.execution_window_seconds
+        )
+        stmt = (
+            select(AgendaRow)
+            .join(CommitmentRow, CommitmentRow.id == AgendaRow.commitment_id)
+            .where(
+                AgendaRow.commitment_id.is_not(None),
+                AgendaRow.status.in_(
+                    (
+                        AgendaStatus.PENDING.value,
+                        AgendaStatus.DUE.value,
+                        AgendaStatus.DONE.value,
+                    )
+                ),
+                CommitmentRow.canceled_at.is_(None),
+                CommitmentRow.superseded_by.is_(None),
+                deadline <= now,
+                deadline >= lookback_start,
+            )
+            .order_by(deadline.desc(), AgendaRow.id.desc())
+            .limit(limit)
         )
         rows = (await self.session.execute(stmt)).scalars()
         return [_agenda(r) for r in rows]

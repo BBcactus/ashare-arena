@@ -34,6 +34,7 @@ from app.agent.domain.ports import (
     ConversationRepositoryPort,
     RoomRepositoryPort,
 )
+from app.agent.domain.verbal_commitment import turn_tool_names
 from app.agent.domain.web_gate import is_web_tool_name, normalize_web_tool_name
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.catalog import AGENT_REPLY_TYPE
@@ -213,6 +214,10 @@ class AppendTurnEvents:
         )
 
         message = None
+        # 本轮已落库的工具调用名（最后一次 reset 之后；跨多次 POST 拼齐同一 batch）：
+        # 口头承诺未登记判定要看「整轮」而不是只看这次请求，否则 `tool_call` 与
+        # `done` 分两次 POST 时会把已登记的工具误判成没调。
+        tool_names: list[str] = []
         done_payload = next(
             (payload for kind, payload, _ in events if kind == ConversationEventKind.DONE),
             None,
@@ -267,6 +272,7 @@ class AppendTurnEvents:
                 turn_events = await self.conversations.list_events(
                     conversation_id=conversation.id, batch_id=batch_id, limit=5000
                 )
+                tool_names = batch_tool_names(turn_events)
                 # 群聊与单聊同一口径：思考/工具块随回复落 meta.blocks，刷新/换端后
                 # 历史消息（含「完成后隐藏过程」开关）不依赖 SSE 回放还能按设置派生。
                 blocks = _collect_blocks(turn_events)
@@ -402,6 +408,9 @@ class AppendTurnEvents:
             "stored": [_event_payload(e) for e in stored],
             "count": len(stored),
             "message": message,
+            # 整轮（同 batch 已落库、最后一次 reset 之后）调用过的工具名；
+            # 路由层据此判断口头承诺是否已走登记链路（只审计提示，不拦消息）。
+            "tool_names": tool_names,
         }
 
     async def _close_unfinished_tool_calls(
@@ -962,6 +971,36 @@ def _kind(event) -> str:
 def _kind_of(kind: ConversationEventKind | str) -> str:
     """`ConversationEventKind` 与字符串都认（事件可能刚从 HTTP 体解析出来）。"""
     return getattr(kind, "value", str(kind))
+
+
+def batch_tool_names(events: Sequence[object]) -> list[str]:
+    """整轮已落库事件里的工具调用名：只取最后一次 `reset` 之后的事件。
+
+    一轮可能分多次 POST 落库（先 `tool_call`，再 `done`）；只看最后一次请求会丢掉
+    先前的工具调用。`reset` 是续用会话失败重跑时对前半截的作废（同 `_collect_blocks`
+    口径），reset 之前的工具不算本轮。
+    """
+    reset_sequence = max(
+        (
+            int(getattr(event, "sequence", 0) or 0)
+            for event in events
+            if _kind(event) == ConversationEventKind.RESET.value
+        ),
+        default=-1,
+    )
+    relevant = [
+        event
+        for event in events
+        if int(getattr(event, "sequence", 0) or 0) > reset_sequence
+    ]
+    return turn_tool_names(
+        (
+            getattr(event, "kind", ""),
+            getattr(event, "payload", None) or {},
+            str(getattr(event, "source_event_id", "") or ""),
+        )
+        for event in relevant
+    )
 
 
 def _call_id_of(payload: dict) -> str:

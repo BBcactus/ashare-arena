@@ -50,6 +50,8 @@ class NotificationKind(StrEnum):
     SYSTEM_ALERT = "system_alert"
     #: 唤醒预算耗尽（item 583）：agent 当日唤醒次数用尽，后续事件未入队
     WAKE_BUDGET = "wake_budget"
+    #: 承诺未核验（item 622）：绑定议程过了执行窗仍未兑现，后台核验通知 owner
+    COMMITMENT = "commitment"
     TEST = "test"
 
 
@@ -71,6 +73,7 @@ NOTIFICATION_KIND_LABELS: dict[NotificationKind, str] = {
     NotificationKind.LISTENER: "执行端",
     NotificationKind.SYSTEM_ALERT: "数据告警",
     NotificationKind.WAKE_BUDGET: "唤醒预算",
+    NotificationKind.COMMITMENT: "承诺核验",
     NotificationKind.TEST: "测试消息",
 }
 

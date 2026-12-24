@@ -140,6 +140,7 @@ code_anchor: []
 | **trigger_card** | watch 触发瞬间的市场快照（price/vwap/pct/l2/orderbook_imbalance/tape_1m/bounce/sector_rank） |
 | **agenda** | agent 自己排的"回头要查"（agenda_item：kind/question/due_at/priority/status/overdue_reminder_count/last_overdue_reminded_at），到期生成事件；到期未收尾由逾期提醒任务在宽限期后补发 `agent.agenda_due(overdue=true)`（有间隔与上限），`agenda_done` 收口 |
 | **逾期议程提醒（overdue agenda reminder）** | 对到期后仍 `due` 且未 `agenda_done` 的议程，由 `RemindOverdueAgenda` 周期扫描后在 grace 后按 interval 再发 `agent.agenda_due`（payload 带 `overdue=true/reminder_count/original_due_at/grace_seconds`，dedupe `agenda_due:{id}:overdue:{N}`），每条最多 `max_reminders` 次；静音/取消/替代/工具被撤权时不再提醒 |
+| **承诺核验（commitment verification）** | 后台周期作业 `VerifyCommitments`（`commitment-verify`）扫绑定未取消/未替代承诺且已过执行窗（`due_at + execution_window`）的议程，复用 `ListCommitments` 的纯函数判定，对 `missed` / `failed` / `unproven` / `partial` 发 `agent.commitment_unfulfilled`（`wake_agents=False`，不唤醒、不耗预算）并触发 owner 站内信 `commitment`（同承诺同 occurrence 同状态只通知一次，重启/周期扫描不刷屏；不改写历史，后续证据补齐按最新状态如实更新）。未设 `required_tools`/`required_artifacts` 的承诺只能 `declared_done` 自述收尾（`verified=false`），不算核验成功 |
 | **desk** | agent 工作台（thesis/watchlist/open_questions/constraints/last_review） |
 | **note** | agent 笔记（subject/claim/evidence/confidence/as_of） |
 | **pulse** | 盘中每 15 分钟的变化检测唤醒，只给差异（带 why_now + salience） |
