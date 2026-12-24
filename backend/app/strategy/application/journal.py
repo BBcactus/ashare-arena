@@ -486,6 +486,7 @@ class RecordJournal:
             )
 
         checked_order_id: int | None = None
+        order_account_id: UUID | None = None
         if order_id is not None:
             if isinstance(order_id, bool) or not isinstance(order_id, int) or order_id <= 0:
                 raise InvalidArgument(
@@ -522,6 +523,11 @@ class RecordJournal:
                     detail={"order_id": order_id},
                 )
             checked_order_id = order_id
+            # 订单归属已在上方校验；显式传 order_id 且省略 account_id 时，
+            # 以订单事实里的账户回填 journal.account_id，避免日志与订单脱账。
+            raw_order_account = order.get("account_id")
+            if raw_order_account is not None:
+                order_account_id = raw_order_account
 
         checked_account_id = account_id
         if checked_account_id is not None and not await self._facts.account_owned_by_agent(
@@ -532,10 +538,11 @@ class RecordJournal:
                 code="strategy.journal.account_forbidden",
                 detail={"account_id": str(checked_account_id)},
             )
-        if checked_order_id is None:
-            checked_account_id = checked_account_id or await self._facts.default_account_id(
-                resolved_agent_id
-            )
+        if checked_account_id is None:
+            if order_account_id is not None:
+                checked_account_id = order_account_id
+            elif checked_order_id is None:
+                checked_account_id = await self._facts.default_account_id(resolved_agent_id)
 
         # 打法引用：key 必填时才关联版本；给了 version 就必须是真实存在过的版本（旧版可追溯）。
         checked_playbook_key: str | None = None

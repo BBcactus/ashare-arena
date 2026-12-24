@@ -1040,7 +1040,7 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/strategy/playbooks/{key}/versions` | 打法版本历史（`items` 新→旧，含 `version/template/change_reason/effective_at/created_by`，`current_version`）；不可见 404 |
-| POST | `/strategy/journal` | 记一条决策当时日志：`decision`（buy/sell/hold/watch）、`reason`、可选 `code/name/sector/playbook_key/playbook_version/setup/hypothesis/invalidation/plan_position_pct/risk_points/market_snapshot/decision_at/order_id/account_id/agent_id`。返回 `{journal, actual}`（`actual` 由订单/成交/持仓/行情只读推导，接受自动关联订单） |
+| POST | `/strategy/journal` | 记一条决策当时日志：`decision`（buy/sell/hold/watch）、`reason`、可选 `code/name/sector/playbook_key/playbook_version/setup/hypothesis/invalidation/plan_position_pct/risk_points/market_snapshot/decision_at/order_id/account_id/agent_id`。返回 `{journal, actual}`（`actual` 由订单/成交/持仓/行情只读推导，接受自动关联订单；显式 `order_id` 且省略 `account_id` 时按订单事实回填 `journal.account_id`） |
 | GET | `/strategy/journal` | 列表（`agent_id/decision/code/playbook_key/setup/limit(≤200)/offset` 可筛），每条附 `review_summary`（`verdict/error_type/counterfactual_status/reviewed_at` 或 `null`），返回 `{items,count,total,reviewed_total,pending_total,limit,offset,has_more}`；`total`/`reviewed_total`/`pending_total` 均为过滤范围内全量口径（不受分页截断），`pending_total = total - reviewed_total` |
 | GET | `/strategy/journal/{journal_id}` | 单条：`{journal, actual, review}`；不可见/不存在 404 `strategy.journal.not_found` |
 | POST | `/strategy/journal/{journal_id}/review` | 事后复盘：`verdict`、`error_type`、`lessons`、`tags`、`notes`、`horizon_days`（1..60，默认 5），重算事后反事实 `counterfactual`（`perspective="post_hoc"`）；返回 `{review, journal, actual}` |

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -33,7 +34,11 @@ from app.strategy.domain.journal import (
     validate_tags,
     validate_verdict,
 )
-from app.strategy.domain.journal_stats import aggregate_journal_stats, outcome_return_pct
+from app.strategy.domain.journal_stats import (
+    MAX_GROUPS,
+    aggregate_journal_stats,
+    outcome_return_pct,
+)
 
 # ---------------------------------------------------------------- 反事实
 
@@ -588,3 +593,42 @@ def test_aggregate_empty_is_explicit() -> None:
     assert stats["group_count"] == 0
     assert stats["groups"] == []
     assert any("没有达到最低样本量的分组" in line for line in stats["summary"])
+
+
+def test_aggregate_journal_stats_totals_use_all_groups_before_truncation() -> None:
+    """>MAX_GROUPS 组时：返回组截断，但汇总数字与摘要组数必须按截断前全量组统计。"""
+    total_groups = MAX_GROUPS + 10
+    t = datetime(2026, 12, 1, 2, 0, tzinfo=UTC)
+    records: list[dict[str, Any]] = []
+    for i in range(total_groups):
+        decided = i % 2 == 0
+        records.append(
+            {
+                "decision": "buy",
+                "decision_at": t + timedelta(minutes=i),
+                "setup": f"setup_{i:02d}",
+                "code": "600519",
+                "sector": "银行",
+                "playbook_key": "daban",
+                "playbook_version": 2,
+                "market_snapshot": UNKNOWN_SNAPSHOT,
+                "review": _review_cf({"return_pct": 1.0}) if decided else None,
+                "actual": {"fees": 0.0, "filled_amount": 1000.0},
+            }
+        )
+    stats = aggregate_journal_stats(records, by="setup", min_sample=5)
+    assert stats["total"] == total_groups
+    assert stats["group_count"] == MAX_GROUPS
+    assert len(stats["groups"]) == MAX_GROUPS
+    summary = "\n".join(stats["summary"])
+    decided_total = total_groups // 2
+    unknown_total = total_groups - decided_total
+    # 旧实现按截断后的 50 组求和会得到 25 / 50 / 25
+    assert f"有效结果 {decided_total} 条" in summary
+    assert f"样本不足 {total_groups} 组" in summary
+    assert f"{unknown_total} 条无结果" in summary
+    assert f"共 {total_groups} 组（仅返回前 {MAX_GROUPS} 组）" in summary
+    assert f"共 {total_groups} 组，仅返回前 {MAX_GROUPS} 组" in summary
+    assert f"汇总数字按全部 {total_groups} 组统计" in summary
+    notes = "\n".join(stats["notes"])
+    assert f"{unknown_total} 条日志没有结果收益" in notes

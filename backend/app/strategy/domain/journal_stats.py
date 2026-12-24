@@ -221,18 +221,24 @@ def aggregate_journal_stats(
         key = _dimension_value(record, by)
         buckets.setdefault(key, []).append(record)
 
-    groups = [_aggregate_group(key, items, min_sample=min_sample) for key, items in buckets.items()]
-    groups.sort(key=lambda g: (-g["count"], g["key"]))
-    truncated = len(groups) > MAX_GROUPS
-    if truncated:
-        groups = groups[:MAX_GROUPS]
+    all_groups = [
+        _aggregate_group(key, items, min_sample=min_sample) for key, items in buckets.items()
+    ]
+    all_groups.sort(key=lambda g: (-g["count"], g["key"]))
+    total_groups = len(all_groups)
+    truncated = total_groups > MAX_GROUPS
+    groups = all_groups[:MAX_GROUPS] if truncated else all_groups
 
-    total_decided = sum(g["decided"] for g in groups)
-    insufficient = sum(1 for g in groups if g["sample_status"] == "insufficient")
-    unknown_total = sum(g["unknown_outcome_count"] for g in groups)
+    # 汇总数字按截断前的全量分组统计，避免 >MAX_GROUPS 时少算。
+    total_decided = sum(g["decided"] for g in all_groups)
+    insufficient = sum(1 for g in all_groups if g["sample_status"] == "insufficient")
+    unknown_total = sum(g["unknown_outcome_count"] for g in all_groups)
     summary: list[str] = []
+    group_text = (
+        f"共 {total_groups} 组（仅返回前 {MAX_GROUPS} 组）" if truncated else f"{total_groups} 组"
+    )
     header = (
-        f"按 {by} 分组：{len(groups)} 组，共 {len(records)} 条日志"
+        f"按 {by} 分组：{group_text}，共 {len(records)} 条日志"
         f"（有效结果 {total_decided} 条；样本不足 {insufficient} 组，门槛 <{min_sample} 不计结论"
     )
     if unknown_total:
@@ -257,7 +263,10 @@ def aggregate_journal_stats(
                 parts.append("(样本偏少)")
             summary.append("；".join(parts))
     if truncated:
-        summary.append(f"分组超过 {MAX_GROUPS} 个，仅返回前 {MAX_GROUPS} 组（按样本数排序）。")
+        summary.append(
+            f"分组超过 {MAX_GROUPS} 个：共 {total_groups} 组，仅返回前 {MAX_GROUPS} 组（按样本数排序）；"
+            f"汇总数字按全部 {total_groups} 组统计。"
+        )
 
     notes: list[str] = []
     if unknown_total:

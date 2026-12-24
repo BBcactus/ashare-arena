@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #458 复审补丁——订单账户回填、全量分组汇总与 MCP 返回字段口径（item 634 补丁，2026-12-25）
+
+- **显式 `order_id` 且省略 `account_id`**：`application/journal.py::RecordJournal` 在订单归属校验通过后取订单事实的 `account_id`，省略 `account_id` 时回填 `trade_journal.account_id`（不再因 `order_id is not None` 跳过默认账户逻辑而留空）；显式传 `account_id` 时仍按原逻辑校验归属。`_build_actual` 仍优先用订单账户读成交/持仓。
+- **统计汇总按截断前全量组**：`domain/journal_stats.py::aggregate_journal_stats` 的 `total_decided`/`insufficient`/`unknown_total` 改由截断前的全部分组求和；`groups`/`group_count` 仍为返回的前 50 组；摘要头在截断时写「共 N 组（仅返回前 50 组）」，摘要末行写「共 N 组，仅返回前 50 组…汇总数字按全部 N 组统计」，组数与数字口径一致。
+- **MCP 返回字段口径修正**：`mcp_server.py` 的 `journal_review` 描述由不存在的 `fact.journal_id` 改为真实结构 `fact.journal`（含 `id`）+ `fact.review`（含 `journal_id`）+ `fact.actual`；`journal_add` 描述同步改为 `fact.journal` + `fact.actual`（原写 `fact.journal.actual`）；`docs/mcp-tools.md` 对应行补真实返回字段；新增契约测试 `test_journal_tool_descriptions_match_actual_response_fields`。
+- **测试**：`tests/test_trade_journal_use_cases.py` 新增 `test_explicit_order_backfills_account_id_when_account_omitted`（默认账户未绑定时仍从订单回填账户、仅账户归属订单同样通过、详情可读）；`tests/test_trade_journal_domain.py` 新增 `test_aggregate_journal_stats_totals_use_all_groups_before_truncation`（60 组 > 50 截断，汇总仍为 30/60/30 且摘要文案一致）。未改迁移链，仍为单 head `20261311_trade_journal`（`down_revision=20261310_quote_partitions`）。
+
 ### ✅ 已落地：PR #458 独立 review 修复——清仓空值、重建版本、种子快照与统计口径（item 634 补丁，2026-12-24）
 
 - **持仓清空/仅卖出流水不再 500**：`application/journal.py::_build_actual` 在 `open_qty==0` 时 `open_avg_cost` 保持 `None`、不 `round(None)`，`floating_pnl=0.0`；`realized_pnl` 为 `None` 时不 round；`JournalStats.execute` 走 `actual_briefs` 轻量口径反而不受浮盈分支影响。覆盖 `RecordJournal/GetJournal/ReviewJournal/JournalStats` 四条入口。

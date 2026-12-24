@@ -1460,3 +1460,50 @@ async def test_journal_stats_uses_one_batched_brief_query() -> None:
     assert group["fees_total"] == pytest.approx(5.05)
     assert group["filled_amount_total"] == pytest.approx(1006.0)
     assert facts.calls == [("actual_briefs", 1)]
+
+
+async def test_explicit_order_backfills_account_id_when_account_omitted() -> None:
+    """显式 order_id、省略 account_id：按订单事实回填 journal.account_id（不依赖默认账户绑定）。"""
+    record, get, _, _, _, facts, _, _ = _build()
+    await _seed_order(facts)
+    # 默认账户未绑定：旧实现只在 order_id is None 时才回填，account_id 会留空。
+    facts.default_accounts[AGENT_A] = None
+    created = await record.execute(
+        VIEWER_AGENT_A,
+        decision="buy",
+        code="600519",
+        reason="打板",
+        order_id=101,
+        decision_at=DECISION_AT,
+    )
+    journal = created.fact["journal"]
+    assert str(journal["account_id"]) == str(ACC_A)
+    assert journal["order_id"] == 101
+    actual = created.fact["actual"]
+    assert actual["status"] == "ok"
+    assert actual["order_id"] == 101
+    assert actual["filled_qty"] == 100
+    assert actual["open_qty"] == 100
+    assert actual["open_avg_cost"] == 10.1105
+    fetched = await get.execute(journal["id"], VIEWER_AGENT_A)
+    assert str(fetched.fact["journal"]["account_id"]) == str(ACC_A)
+    assert fetched.fact["actual"]["status"] == "ok"
+
+    # 订单仅凭账户归属（order.agent_id 为空）也照常回填账户并通过归属校验
+    facts.orders[102] = dict(
+        facts.orders[101],
+        id=102,
+        agent_id=None,
+        account_id=ACC_A,
+    )
+    facts.trades[102] = [dict(t, order_id=102) for t in facts.trades[101]]
+    created2 = await record.execute(
+        VIEWER_AGENT_A,
+        decision="buy",
+        code="600519",
+        reason="账户归属订单",
+        order_id=102,
+        decision_at=DECISION_AT,
+    )
+    assert str(created2.fact["journal"]["account_id"]) == str(ACC_A)
+    assert created2.fact["actual"]["status"] == "ok"

@@ -1126,3 +1126,16 @@ async def test_commitment_add_omitted_params_stay_backward_compatible(calls: _Re
     assert body["required_artifacts"] == []
     assert body["cadence"] == "once"
     assert body["execution_window_seconds"] == 3600
+
+
+def test_journal_tool_descriptions_match_actual_response_fields() -> None:
+    """journal_add / journal_review 的返回字段说明要与真实响应结构一致（不存在的字段不许写）。"""
+    tools = {tool.name: tool for tool in mcp_server.server._tool_manager.list_tools()}
+    add_text = tools["journal_add"].description or ""
+    review_text = tools["journal_review"].description or ""
+    assert "fact.actual" in add_text
+    assert "fact.journal.actual" not in add_text
+    assert "fact.journal" in add_text
+    assert "fact.review" in review_text
+    assert "fact.journal" in review_text
+    assert "fact.journal_id" not in review_text

@@ -26,14 +26,14 @@ code_anchor: [backend/app/strategy/domain/journal.py, backend/app/strategy/domai
 ## 2. 数据模型（三张表，迁移 `20261311_trade_journal`）
 
 - `playbook_version`：每次 `playbook` 创建/更新追加一行 `(playbook_key, version)` 快照（name/template/description/change_reason/effective_at/created_by），唯一 `(playbook_key, version)`。改版不覆盖旧快照；`playbook.version` 仍是当前版本号。删除打法只删 `playbook` 行、保留全部 `playbook_version` 快照；同 key 重建时新版本号接续该 key 历史最大值（如 v2 删除后重建从 v3 起），不撞 `(playbook_key, version)` 唯一约束也不丢旧快照。`seed_presets` 补预设打法时同事务写入 `v1` 快照（`created_by="preset"`，`ON CONFLICT (playbook_key, version) DO NOTHING` 幂等且不覆盖已有版本/快照）。迁移回填现存 playbook 的当前版本为基线。`set_shared` 不产生新版本。
-- `trade_journal`：`agent_id` 归属（owner 看自己名下 agent 的日志；admin 可看全部）；`decision` ∈ `buy|sell|hold|watch`；`code`（buy/sell 必填 6 位）、`name`、`sector`、`playbook_key`、`playbook_version`（省略 key 时取当前版本；显式版本须是该 key 已存在快照，否则 422 `strategy.journal.unknown_playbook_version`）、`setup`、`reason`（必填）、`hypothesis`、`invalidation`、`plan_position_pct` (0–100)、`risk_points`、`market_snapshot`（JSONB：缺省/空 = `{"status":"unknown"}`，显式未知不当 0；给出对象则 `{"status":"provided","data":{…}}`）、`decision_at`、`order_id`（可空，须归属该 agent）、`account_id`（可空，须属该 agent；缺省默认绑定账户）。
+- `trade_journal`：`agent_id` 归属（owner 看自己名下 agent 的日志；admin 可看全部）；`decision` ∈ `buy|sell|hold|watch`；`code`（buy/sell 必填 6 位）、`name`、`sector`、`playbook_key`、`playbook_version`（省略 key 时取当前版本；显式版本须是该 key 已存在快照，否则 422 `strategy.journal.unknown_playbook_version`）、`setup`、`reason`（必填）、`hypothesis`、`invalidation`、`plan_position_pct` (0–100)、`risk_points`、`market_snapshot`（JSONB：缺省/空 = `{"status":"unknown"}`，显式未知不当 0；给出对象则 `{"status":"provided","data":{…}}`）、`decision_at`、`order_id`（可空，须归属该 agent）、`account_id`（可空，须属该 agent；显式传 `order_id` 且省略 `account_id` 时按该订单事实里的账户回填，否则缺省默认绑定账户）。
 - `trade_journal_review`：`journal_id` 唯一（二次复盘覆盖同一行），`verdict` ∈ `right|wrong|mixed|unknown`，`error_type` ∈ `entry_timing|exit_timing|position_size|risk_control|thesis_error|missed_opportunity|execution|other|NULL`，`lessons`、`tags`（≤20 个，每个 ≤32 字符）、`notes`、`horizon_days`（1–60，默认 5）、`counterfactual`（JSONB，事后反事实结果快照）、`reviewed_by`、`reviewed_at`。
 
 ## 3. 实际事实（actual）推导
 
 `application/journal.py::_build_actual` 只读事实源（`infrastructure/journal_facts.py` 跨域只读投影）：
 
-1. `order_id` 显式给出或记录 buy/sell 时自动在 `decision_at ±60min` 找同 agent/同 code/同 side 最近一笔订单并回写；找不到/未归属 → `status="unknown"` 并写 `unknown` 说明，不把缺失当 0。
+1. `order_id` 显式给出或记录 buy/sell 时自动在 `decision_at ±60min` 找同 agent/同 code/同 side 最近一笔订单并回写；显式 `order_id` 且省略 `account_id` 时以订单事实的账户回填 `trade_journal.account_id`（订单归属仍先校验）；找不到/未归属 → `status="unknown"` 并写 `unknown` 说明，不把缺失当 0。
 2. 读 `oms_trade`（成交流水）→ `filled_qty/avg_fill_price/filled_amount/fees/filled/first_fill_date`；读 `oms_position` 与 `account_trades` 按 FIFO 推 `open_qty/open_avg_cost/realized_pnl`；`open_qty>0` 用最近日线收盘算 `floating_pnl`（`floating_pnl_basis`），缺行情则 `unknown`。持仓已清空（`open_qty==0`，例如买入后全部卖出）或账户只有卖出流水时，`open_avg_cost` 保持 `null`、`floating_pnl=0.0`，不参与浮盈计算也不因 `round(None)` 报错；只有卖出流水（无法配出历史成本）时 FIFO 标 `trade_history_insufficient` 进 `unknown`，已实现盈亏只按可配对部分计。
 3. 任何缺数据都写 `unknown[]` 说明；`filled=False` 时费用/成交额不是「0 笔成交」的等价事实，而是未成交订单的 0，`filled` 标志区分。
 
@@ -49,7 +49,7 @@ code_anchor: [backend/app/strategy/domain/journal.py, backend/app/strategy/domai
 ## 5. 统计归因
 
 `domain/journal_stats.py::aggregate_journal_stats`：按 `setup|playbook|playbook_version|market_stage|sector|code` 分组汇总 `count/decided/wins/losses/flats/unknown_outcome_count/win_rate/avg_win_pct/avg_loss_pct/payoff_ratio/expectancy_pct/fees_total/filled_amount_total/fee_impact_pct/avg_slippage_pct/max_drawdown_pct/cash_opportunity_cost_pct/cash_opportunity_count/sample_status/note`。
-样本门槛 `min_sample`（默认 5）：`decided < min_sample` → `insufficient`（note 写明样本不足）、`< 2×min_sample` → `preliminary`、否则 `ok`；摘要首行与每行都带样本状态，**不把 1–2 笔当结论**。未知收益不按 0 计（`notes` 提示）；空样本返回空组与行动摘要。`journal_stats` 默认最多 2000 条日志；统计只批量读取轻量摘要（`JournalFactsPort.actual_briefs`，按订单 ID 分批查询 `oms_order`/`oms_trade` 与归属关系，一次调用），不逐条重算完整 `actual`，避免大样本下 N+1 串行查询。
+样本门槛 `min_sample`（默认 5）：`decided < min_sample` → `insufficient`（note 写明样本不足）、`< 2×min_sample` → `preliminary`、否则 `ok`；摘要首行与每行都带样本状态，**不把 1–2 笔当结论**。未知收益不按 0 计（`notes` 提示）；空样本返回空组与行动摘要。分组数超过 `MAX_GROUPS`（50）时 `groups` 只返回前 50 组、`group_count` 为返回组数；但摘要里的总组数、有效结果数、样本不足组数、无结果条数都按**截断前全量分组**统计，并在摘要末尾明确写「分组超过 50 个：共 N 组，仅返回前 50 组…汇总数字按全部 N 组统计」。`journal_stats` 默认最多 2000 条日志；统计只批量读取轻量摘要（`JournalFactsPort.actual_briefs`，按订单 ID 分批查询 `oms_order`/`oms_trade` 与归属关系，一次调用），不逐条重算完整 `actual`，避免大样本下 N+1 串行查询。
 
 ## 6. 权限与归属
 
