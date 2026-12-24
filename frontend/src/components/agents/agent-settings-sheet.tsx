@@ -21,6 +21,7 @@ import {
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { autoexecBadgeLabel, autoexecHelpText } from "@/lib/autoexec";
+import { nativeMemoryHint, nativeMemoryLabel } from "@/lib/context-audit";
 import {
   useAcpReuse,
   useSessionPolicy,
@@ -442,6 +443,17 @@ function AcpReuseToggle({ agent }: { agent: MyAgentDetail }) {
             date: true,
           })}
         </p>
+      ) : null}
+      {policyQuery.data?.capabilities?.native_memory ? (
+        <div
+          className="flex items-center justify-between gap-2"
+          title={nativeMemoryHint(policyQuery.data.capabilities.native_memory)}
+        >
+          <span className="text-xs text-muted-foreground">客户端原生记忆</span>
+          <Badge variant="outline" className="text-[10px] font-normal">
+            {nativeMemoryLabel(policyQuery.data.capabilities.native_memory)}
+          </Badge>
+        </div>
       ) : null}
       {mutation.error ? (
         <p className="text-[11px] text-destructive">

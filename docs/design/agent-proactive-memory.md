@@ -183,13 +183,13 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 会话策略（持续 / 每日 / 空闲后重置）+ 每 agent 配置 | 本片实现 | `listener/session_policy.py` + `application/session_settings.py`、`agent_conversation.session_policy`、Agent 管理页 / Admin 会话详情 |
 | 跨日刷新（时间/交易日/事实，不丢上下文） | 本片实现 | 续用轮 `context_refresh` 动态段 + 工具 `as_of` 口径 |
 | 软配置每轮权威下发 / 硬变化才重建 | 本片实现 | `config_fingerprint`（软）与 `rebuild_fingerprint`（硬）分离；`current_config` 动态段 |
-| 恢复 / 原生记忆能力三态 | 本片实现状态投影（原生记忆真实探测仍 P1） | `session_settings._capabilities`：恢复支持/启用/最近传输可判定，原生记忆没有适配器事实就 `unknown`，不从 cli 名推断；Admin 会话详情展示 |
+| 恢复 / 原生记忆能力三态 | 本片实现（2026-12-24 起原生记忆只读探测落地） | `session_settings._capabilities`：恢复支持/启用/最近传输可判定；`listener/native_memory_probe.py` 只读探测 Claude 设置/env 与 `codex features list`，其余/缺失/矛盾保持 `unknown` 并带原因，不从 cli 名推断；Admin 会话详情与 Owner 设置行展示，`test_session_settings.py` / `test_native_memory_probe.py` |
 | 最小有界交接卡 | 本片实现 | `listener/handoff.py`、`prompt_snapshot.issue_prompt`、`test_handoff.py` |
 | `session_rotate` 幂等 / 消费 / 重启不重播 | 本片实现 | `RequestSessionRotate(..., request_id, line)`、`ConsumeSessionRotate`、`test_acp_session_rotation.py`、`/resume` 剥离 |
 | inline / 降级通道不反复重建 | 本片实现 | CLI inline 发全量并保存指纹；ACP 记录通道 |
 | 静默补看 + 异构合批 | **另一分支实现**；本片只定契约与接点 | §2.7；本片不改事件 publish/claim、合批、静默、`wake_done`、事件 UI |
 | 后台摘要 / `memory/session/` | 本片实现（无模型的结构摘要） | `application/session_digest.py` + `infrastructure/session_digest_repository.py`、`agent_session_digest{,_item}`、`session-digest` interval job、用户端「会话回忆」/ Admin 摘要健康 |
-| `session_search` / 原话检索 | 本片实现（PG 子串，无向量） | `application/conversation_search.py`、`/my/agents/{id}/session/search`、`/rooms/{id}/session/search`、MCP `session_search`、聊天页「找原话」 |
+| `session_search` / 原话检索 | 本片实现（PG 子串 + 轻量中文归一化/少量同义短语，无向量） | `application/conversation_search.py`、`/my/agents/{id}/session/search`、`/rooms/{id}/session/search`、MCP `session_search`、聊天页「找原话」 |
 | 主动召回（按需取相关片段） | 本片实现 | `domain/session_recall.py`、prompt `recall` 动态段（full 与 resume 两路） |
 | 核心记忆常驻/场景必取 | 已实现（#373 合入 `develop` + 2026-12-24 item 621 补片） | §4；`agent/domain/discipline.py`（`memory/disciplines/*.md` 四类记录 + 版本/撤回/过期/替代）、`/agents/{id}/memory/scene`、`memory_scene` / `discipline_list` / `discipline_propose` 工具、prompt 指针；常驻仍以文件可见、不新增记忆表。补片：`memory_files.py` `_outline` 把 `MEMORY.md` 可选 `## 常驻` 的 `###` 锚点排最前（计入 24 节/2048 字符，不强制 ≤5 条）；`scenes_for_wake` 补 `agent.agenda_due` / `agent.self_trigger`（文本意图）与 `schedule.close→review`；`account_scope._trigger_text` 覆盖 agenda 字段；整理口径写明冷门不归档 |
 | 60 日涨停评估器 + 选股/买入入口 | 已实现（#373 合入 `develop`） | §7；`analysis/domain/limit_up_history.py` + 只读批量端口；选股字段 `limit_up_seal_60d`；交易规则 `require_limit_up_within`（正向必要条件：`days/min_times/account_ids`，只作用显式选择的已绑定账户，只拦 BUY；`hit` 放行、`complete_no_hit` 拒 `not_met`、`unknown` 拒 `unverified`）；账户上下文选股 `/my/agents/{id}/screen/query|explain` 与 `/analysis/screen/account/query|explain` 自动套用；复盘提议→owner 确认→撤销闭环见 `/my/agents/{id}/disciplines` |
@@ -280,7 +280,7 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 重复/并发 `session_rotate` | 只切一次；重复请求幂等；重启不重播 | 同上 |
 | CLI inline / ACP 降级 | 静态段不丢；不每轮误判“配置变更”；`load_failed` 原因可见 | `test_prompt_system_channel.py`、`test_session_policy_runtime.py` |
 | 交接隔离 | 私聊/房间/用户不串；清空后不复活 | `test_handoff.py`、`test_room_agent_isolation.py`（跨 owner/不在房内 404、system 过滤、无附件） |
-| 恢复 / 原生记忆能力 | 支持/启用/最近传输可判定；原生记忆无事实为 unknown，不从 cli 名推断 | `test_session_settings.py` |
+| 恢复 / 原生记忆能力 | 支持/启用/最近传输可判定；原生记忆按适配器只读探测，无事实为 unknown 并带原因，不从 cli 名推断 | `test_session_settings.py`、`test_native_memory_probe.py`、`test_retrieval_quality_eval.py` |
 | 前端 | 可配置策略、看到有效值与最近原因；Admin 能定位原因 | `agent-settings-sheet` 支持持续/每日/空闲与关闭复用；非法空闲窗口在提交前拦截，保存失败保留输入并可重试，刷新后读回有效策略，375px 不横向溢出。`AdminContextSessionPage` 展示有效策略、最近切换原因、实际传输与配置版本，不展示私聊正文 |
 
 ---
@@ -866,13 +866,18 @@ core/habit/lesson/constraint/session/archive 分类视图，不按 scene 拆文�
 
 - `SystemPromptState.system_channel` 能说明本轮静态规则走的是 `inline`、`cli_flag`、`acp_session_new` 还是 `reused`。
 - `session.load_failed` 能说明恢复是否失败；失败后降级 `session/new`，轮次不失败。
-- 这些都不能说明客户端原生记忆是否开启，也不能说明它记住了什么。
+- 这些都不能说明客户端原生记忆是否开启，也不能说明它记住了什么。2026-12-24 起另由 listener 只读探测把可验证事实
+  写入 `session_info.native_memory`，上述通道字段仍不当原生记忆证据。
 
-### 10.3 提案：按适配器探测并展示【提案】
+### 10.3 按适配器只读探测并展示【已落地 2026-12-24】
 
-- 握手时记录能力：`loadSession`、系统提示 append、会话列表、是否有原生记忆入口；
-  探测不到就标“未知”，不要从一句自述判定“已开启/已禁用”。
-- 管理端显示每个 adapter 的能力与最近一次恢复结果；用户端只显示“本轮是否续用/为什么换”，不暴露内部细节。
+- `listener/native_memory_probe.py` 只读：Claude 看 `~/.claude/settings.json` 的 `autoMemoryEnabled` 与
+  settings.env/进程的 `CLAUDE_CODE_DISABLE_AUTO_MEMORY`；Codex 只跑 `codex features list` 解析 `memories` 行；
+  DSH/其他适配器没有可验证信号就保持 `supported=unknown, enabled=unknown` 并带原因（不从客户端名推断）。
+  不修改用户配置、不启用原生写入、不读取 memory 文件正文、不输出密钥/路径值；短时缓存探测结果。
+- 服务端 `normalize_native_memory` 校验三态，非法/矛盾输入回落 unknown；Admin 会话详情与 Owner 设置行显示
+  启用状态并用提示展示支持性/原因，客户端原生记忆与平台记忆并存时提示可能重复，不做接管。
+- 管理端保留每个 adapter 的能力与最近一次恢复结果；用户端仍只显示“本轮是否续用/为什么换”，不暴露内部细节。
 - **平台不把原生记忆当定时任务的保证**：盘前任务、承诺执行、回执必须由平台事件与工具链保证；
   原生记忆只作为辅助。
 - 验收按实际传输分：ACP 请求 → 下一轮只切一次 → 交接成功；CLI 路径同样要验证；
@@ -949,7 +954,7 @@ core/habit/lesson/constraint/session/archive 分类视图，不按 scene 拆文�
 |---|---|---|---|
 | **P0 约定与指针** | 会话续用策略（默认持续、跨日刷新而非遗忘）+ 软配置每轮权威下发 + 最小交接卡；`MEMORY.md` 的 `## 常驻` 小节约定；housekeeping 的“冷门不归档”规则；盘前/复盘/买入前 prompt 的必读指针 | 新会话能看到锚点；复盘能看到上次教训；不靠摘要也能开工 | 不改表（会话策略列除外）、不加向量、不做摘要任务 |
 | **P1 执行闭环** | 承诺绑定任务与产物；执行回执分类；`session_search`；`memory/session/` 摘要任务（首次引入即排除出唤醒索引、普通主题检索和图谱）；60 日涨停共用一个评估器 + 选股条件 + 买入前检查 | 反向验收全部通过；60 日案例 A1–A12；摘要失败不阻塞新会话 | 不做账户级规则范围、不做原生记忆强依赖 |
-| **P2 适配与可选增强** | 原生能力探测与展示；中文改写问题的检索评测；必要时 pgvector 实验 | 按 adapter 的恢复/降级矩阵；向量只在指标证明需要时引入 | 不以向量为必经路径 |
+| **P2 适配与可选增强** | 原生能力只读探测与展示、中文改写固定评测已落地（2026-12-24）；必要时 pgvector 实验 | 按 adapter 的恢复/降级矩阵；向量只在指标证明需要时引入 | 不以向量为必经路径 |
 
 ### 12.2 验收矩阵
 

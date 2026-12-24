@@ -2468,10 +2468,27 @@ async def set_acp_reuse(body: AcpReuseBody, identity: OwnerIdentityDep):
 
 @router.get("/agent/session-policy")
 async def get_session_policy(identity: AgentIdentityDep):
-    """有效会话策略 + 最近一次换会话原因（用户端与 listener 共读）。"""
+    """有效会话策略 + 最近一次换会话原因（用户端与 listener 共读）。
+
+    能力区带最近一轮上报的 `native_memory` / 会话恢复观察；没有事实时仍是 unknown。
+    """
     async with session_scope() as session:
-        fact = await GetSessionPolicy(SqlConversationRepository(session)).execute(
-            agent_id=identity.agent.id, cli=_agent_cli(identity)
+        repo = SqlConversationRepository(session)
+        observation = await repo.latest_prompt_observation(agent_id=identity.agent.id)
+        observed = (
+            {
+                "transport": observation["transport"],
+                "resume_supported": observation["resume_supported"],
+                "resume_method": observation["resume_method"],
+                "native_memory": observation["native_memory"],
+            }
+            if observation is not None
+            else None
+        )
+        fact = await GetSessionPolicy(repo).execute(
+            agent_id=identity.agent.id,
+            cli=_agent_cli(identity) or (observation or {}).get("cli") or None,
+            observed=observed,
         )
     return ok(fact=fact, evidence="agent_conversation.session_policy/session_last_switch")
 

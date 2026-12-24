@@ -113,6 +113,41 @@ export function resumeCapabilityLabel(
   return "未知";
 }
 
+/** 原生记忆探测能力（服务端 `session_settings._capabilities().native_memory`）。 */
+export interface NativeMemoryCapability {
+  supported?: string | null;
+  enabled?: string | null;
+  reason?: string | null;
+}
+
+/** 原生记忆开关标签：只有适配器上报的 enabled/disabled 才显示确定状态。 */
+export function nativeMemoryLabel(
+  native: NativeMemoryCapability | null | undefined
+): string {
+  if (native?.enabled === "enabled") return "已启用";
+  if (native?.enabled === "disabled") return "未启用";
+  return "未知";
+}
+
+/** 原生记忆提示：原因 + 支持性；已启用时提示与平台记忆并存可能重复。 */
+export function nativeMemoryHint(
+  native: NativeMemoryCapability | null | undefined
+): string {
+  const support =
+    native?.supported === "supported"
+      ? "支持"
+      : native?.supported === "unsupported"
+        ? "不支持"
+        : "未知";
+  const parts = [`探测能力：${support}`];
+  const reason = (native?.reason ?? "").trim();
+  if (reason) parts.push(reason);
+  if (native?.enabled === "enabled") {
+    parts.push("客户端原生记忆与平台记忆是两套，内容可能重复");
+  }
+  return parts.join(" · ");
+}
+
 /** 截断到 `max` 个字符（含省略号）。空串给空串，调用方决定是否显示 `—`。 */
 export function truncateText(
   text: string | null | undefined,

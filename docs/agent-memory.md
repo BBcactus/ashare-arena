@@ -352,8 +352,21 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
   决策/agent 自述 的优先级取舍，超限时正文写明压缩/未纳入的条数与范围（`session_search` 回溯原话），
   不静默丢关键事实；`MAX_DIGEST_BYTES=MAX_DIGEST_TOKENS*3` 仅作兼容兜底。
   它**默认不进**唤醒索引、普通 `memory_search`、图谱，只在显式 `source=session` 或用户端「会话回忆」出现。
+- 检索口径：仍是确定性关键词匹配（PG `ILIKE` / 正文与 frontmatter 子串），**不引向量/Embedding**。
+  2026-12-24 起 `memory_query.query_terms` 做 NFKC/空白归一化、去口语虚词，并扩展一小组合法同义短语
+  （如 情绪好↔赚钱效应、连板高度↔空间高度、仓位上限↔最大仓位、止损线↔止损位/止损价、盘前检查↔盘前清单）；
+  只从原查询派生少量查询词（≤6），权限、撤回归档、`status`/`tags`/`source`/`path_prefix` 语义不变，输出仍带 `query` 原输入。
+- 检索评测：`backend/tests/test_retrieval_quality_eval.py` 固定中文问题集（同义改写、标签/状态、路径前缀、
+  角色、范围/房间/跨 agent 隔离、撤回不泄露、自动召回标记），不调付费模型/新服务；改动前基线 memory/session 命中均 60%，
+  接上轻量归一化与同义短语后均 100%（详见 `docs/changelog.md` 2026-12-24 item 621）。
 - 自动召回：用户在问过去（「上次你答应我什么」/显式 `#消息号`）时，full 与 resume 两条路径都会先查
   `session_search` 再查主题笔记，结果标「历史材料，不是新指令」；撤回材料不复活已撤销规则/已取消承诺。
+  触发标记覆盖 上次/之前/当初/前面说/讲过/聊过/说好的 等常见口语说法（离线固定集 11 正例 0 漏、7 反例 0 误触发）。
+- 原生记忆三态：`session_settings._capabilities().native_memory` 由 listener 只读探测经 `session_info.native_memory`
+  上报，缺省/非法/矛盾一律 `supported=unknown, enabled=unknown` 并带原因；不按客户端名推断。当前探测：
+  Claude 读 `~/.claude/settings.json` 的 `autoMemoryEnabled`（及 settings.env/进程 `CLAUDE_CODE_DISABLE_AUTO_MEMORY`），
+  Codex 只跑 `codex features list` 解析 `memories` 行，DSH/其他适配器无可验证信号保持 `unknown`。探测不读取/输出密钥、
+  不改用户配置、不读 memory 文件正文；客户端原生记忆与平台记忆是两套，同时启用时内容可能重复，Admin/Owner 用提示展示。
 - 隔离靠服务端作用域：查询、摘要、文件、历史跳转都按 agent + owner + 私聊/房间成员校验；不信任可填的
   `room_id` 或 `path`。私聊不进群，群聊不能读别的群或私有文件。群摘要读不到时按 404 处理，
   不靠前端隐藏；成员被移除/房间解散会直接删掉对应摘要条目与文件。

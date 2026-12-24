@@ -33,6 +33,7 @@ from app.agent.domain.model_selection import (
     REFRESH_COOLDOWN_SECONDS,
     invalid_override_message,
 )
+from app.agent.domain.native_memory import unknown_native_memory
 from app.agent.listener import __version__, updater
 from app.agent.listener.acp import (
     arena_mcp_servers,
@@ -83,6 +84,7 @@ from app.agent.listener.memory_files import (
     sync_from_server,
     upload_to_server,
 )
+from app.agent.listener.native_memory_probe import probe_native_memory
 from app.agent.listener.outbox import Outbox, OutboxFlusher
 from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_ACP_NEW,
@@ -2461,6 +2463,11 @@ class Listener:
                 if snapshot
                 else None
             )
+            try:
+                native_memory = await asyncio.to_thread(probe_native_memory, cli)
+            except Exception:  # noqa: BLE001 - 探测是旁路，绝不炸本轮
+                logger.warning("native_memory.probe_failed cli=%s", cli)
+                native_memory = unknown_native_memory()
             on_system_prompt = self._prompt_reporter(
                 channel_state=channel_state,
                 delivery=delivery,
@@ -2488,6 +2495,8 @@ class Listener:
                     # 能力值等传输层握手后由 SystemPromptState 覆盖；新建/续用以实际回调为准。
                     "resume_supported": None,
                     "resume_method": "",
+                    # 原生记忆三态来自适配器只读探测（不按 CLI 名字猜）；见 native_memory_probe.py
+                    "native_memory": native_memory,
                     "transport": active.profile.name,
                     "turns": acp_session_turns,
                     "total_tokens": acp_total_tokens,

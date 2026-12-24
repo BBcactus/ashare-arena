@@ -27,6 +27,60 @@ code_anchor: []
 - **验证**：复核轮 `pytest -q tests/test_memory_files.py tests/test_listener_prompt.py tests/test_account_scope.py tests/test_buy_preparation.py tests/test_memory_housekeeping.py tests/test_prompt_layering.py tests/test_skill_package.py` → `163 passed in 9.62s`（rc=0，含新增 4 条截断边界用例与 `test_skill_package.py` 18 条）；`ruff check` 改动文件 → `All checks passed!`；`_render_memory` 仍为 `10239` 字节（≤10240 预算）；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`check_listener_version_bump` → `[OK]`（2.2.25→2.2.27，实质改动 4 个 listener 包文件）；`git diff --check` → rc=0。初版轮：单元/定向套件 `python -m pytest` 为 `141 passed`（memory/prompt/housekeeping/account_scope/buy_preparation 等，含新增用例），真库集成 `test_agenda_due_wake_injects_confirmed_scene_memory_only` 等 4 条 `4 passed`，定向 `test_memory_rule_e2e_api_db.py` + `test_owner_disciplines_api_db.py` `8 passed`（用共享测试库 `ashare_arena_test` + `ARENA_DISPOSABLE_TEST_DB=1`，仅隔离数据，未动主库/真实账户）；`ruff check app tests` → `All checks passed!`；`mypy` 改动文件仅报 10 条基线既有错误（`prompt.py:2256-2286,3130` 等非本次行）；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`；初版 `check_listener_version_bump` → `[OK]`（2.2.25→2.2.26）；`alembic heads` → 单 head `20261307_agent_autonomy`。全量 `pytest -q -m "not env_data"` 首跑 `9137 passed, 50 skipped, 2 failed`，两失败均 `tests/test_skill_package.py` 因 `docs/agent-memory.md` §3 增补把 `references/memory.md` 从 10239 推到 12158 字节（超 10240 预算，§3–§7 原已 10239 无余量）；已把增补移到 §1.3/§8 并复测 `_render_memory=10239`、`tests/test_skill_package.py` `18 passed`。未重跑全量（同一改动只删文档 §3 重复段）。
 - **未覆盖/风险**：测试用共享 `ashare_arena_test` 库已有残留数据，不是全新一次性库；文档预算 `references/memory.md` 对 §3–§7 只剩 1 字节余量（后续往这些节加字需同步改 skill 包预算或挪到 §8）；盘前/复盘必读指针、模型摘要、真实设备端到端未做。
 
+### ✅ 已落地：跨会话检索质量评测 + 最小中文查询增强 + 原生记忆只读三态探测（item 621，2026-12-24）
+
+- **背景**：item 621 审计（2026-12-23）指出两项缺口：一是只有子串检索、没有用真实中文问法证明够不够（P1-7）；
+  二是 `session_settings._capabilities().native_memory` 恒 `unknown`、没有适配器可验证的事实接入（P1-8）。
+  按 owner 2026-12-24 方向：不引入向量库/Embedding/新模型服务、不加新的硬限制或强制流程，先做固定评测与最小增强。
+- **固定评测**：新增 `backend/tests/test_retrieval_quality_eval.py`（真库 `ashare_arena_test`，不可用则整文件 skip；
+  固定合成中文语料、独立测试 agent/房间，不含真实隐私/凭据、不调付费模型/新服务）。覆盖 memory 10 个问法
+  （含口语/同义改写、tags、status、归档路径前缀）与 session 10 个问法（含 `上次说的那个盘前检查`、`之前你答应我的
+  风控上限`、撤回消息、房间/私聊/跨 agent 权限、角色过滤）以及自动召回触发词正反例；输出 top-k 命中率、漏召回、
+  误召回、avg/p95 时延与权限断言明细。
+  - **改动前基线**：memory 命中 6/10（60.0%），漏 `情绪好/空间高度/上次说的那个盘前检查/最大仓位`；
+    session 命中 6/10（60.0%），漏 `上次说的那个盘前检查/情绪好/之前你答应我的风控上限/连板高度`；
+    自动召回标记 6/6 正例、5/5 反例不误触发。
+  - **改动后**：`[memory_eval] cases=10 hits=10 hit_rate=100.0% misses=0 false_positives=0 avg_ms=0.17 p95_ms=0.31 filters_ok=True`；
+    `[session_eval] cases=10 hits=10 hit_rate=100.0% misses=0 avg_ms=2.73 p95_ms=5.95 isolation_ok=True recalled_leak=False`；
+    `[recall_marker_eval] should=11 missing=0 should_not=7 false_trigger=0`；`3 passed`。
+    评测结果只对这套固定小集成立，不代表开放语义检索能力；后续是否上 pg_trgm/别名表/向量，应由更大真实问题集再判断。
+- **最小低成本增强**：新增 `backend/app/agent/domain/memory_query.py`：NFKC/空白归一化、去少量口语虚词（上次说的那个、
+  之前、是什么、怎么等）、8 组受控同义短语扩展（情绪好↔赚钱效应/市场情绪/情绪温度、连板高度↔空间高度/最高板、
+  仓位上限↔最大仓位/总仓位/风控上限、止损线↔止损位/止损价、盘前检查↔盘前清单、封板率↔封单率、炸板率↔开板率、
+  涨停池↔涨停板池），上限 6 词、不改变原查询响应字段；`domain/memory_search.py`、`application/conversation_search.py`、
+  `infrastructure/session_digest_repository.py` 把原来单一 `ILIKE`/正则改成多 term 的 OR 匹配并保留原 `query`/score/
+  snippet/权限/撤回/归档/status/tags/source/path_prefix/角色/分页语义；`domain/session_recall.py` 补前面说/当初/讲过/
+  聊过/说好的等触发词与 stop phrases。没有加向量、Embedding、新表或强制流程；确定性仍成立（同输入同结果）。
+- **原生记忆三态**：新增 `domain/native_memory.py`（`normalize_native_memory` 校验 `supported/unsupported/unknown` 与
+  `enabled/disabled/unknown`，非法/矛盾回落双 unknown，reason 截断 160，默认原因不从客户端名推断）和
+  `listener/native_memory_probe.py`（只读：Claude 读 `~/.claude/settings.json` 的 `autoMemoryEnabled` 以及 settings.env/
+  进程 `CLAUDE_CODE_DISABLE_AUTO_MEMORY`；Codex 只执行 `codex features list` 解析 `memories` 行；DSH/其他无信号保持
+  unknown；60s 缓存、异常兜底 unknown、不读取/输出密钥或 memory 文件正文、不改用户配置）。`listener/daemon.py` 在
+  `session_info.native_memory` 上报并 bump `listener/__init__.py` `__version__` 2.2.27→2.2.28；`session_settings.py`
+  的 `_capabilities` 消费最近一次上报的 `observed.native_memory`（缺失保持旧 unknown 文案）。`GET /agent/session-policy`
+  从 `SqlConversationRepository.latest_prompt_observation` 取最近一轮 observation，`admin_context_routes` 与 `context_audit`
+  透传 `native_memory`（响应新增字段，未改表/未迁移；`alembic heads` 仍为 `20261307_agent_autonomy`）。
+- **前端/MCP/文档**：`frontend/src/lib/context-audit.ts` 新增 `nativeMemoryLabel`/`nativeMemoryHint`（Admin 会话详情与
+  Owner 设置行展示三态，提示支持性/原因；已启用时提示客户端原生记忆与平台记忆并存可能重复）；MCP `memory_search`/
+  `session_search` 描述同步「轻量归一化+少量同义短语扩展，不做语义/向量检索」；同步 `docs/mcp-tools.md`、
+  `docs/agent-memory.md` §9、`docs/design/agent-proactive-memory.md` §2.6/§10、`docs/api-reference.md`、`docs/glossary.md`。
+- **已知范围**：Claude 只识别两处可验证 switch 与实际 `codex features list`；未读本机 `~/.claude/projects/*/memory` 内容
+  （存在目录不等于启用，保持 unknown）；其他适配器/版本没有可验证信号时继续 unknown；不把原生记忆作为平台任务/承诺保证。
+- **验证**：`python -m pytest tests/test_retrieval_quality_eval.py tests/test_native_memory_probe.py tests/test_session_settings.py
+  tests/test_memory_search.py tests/test_conversation_search_db.py tests/test_session_digest_domain.py tests/test_session_digest_db.py
+  tests/test_chat_recall.py tests/test_memory_graph.py tests/test_prompt_memory_cap.py -q` → `122 passed in 9.33s`；
+  `ruff check` 相关文件 → `All checks passed!`；`mypy --follow-imports=skip` 新增模块 → `Success: no issues found in 6 source files`；
+  `python -m scripts.check_listener_version_bump --base origin/develop` → `[OK] __version__ 2.2.27 → 2.2.28`；
+  `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → `[OK]`；
+  `alembic heads` → `20261307_agent_autonomy (head)`（无新迁移）；前端 `npm run lint`（UI 标准：存量 3、新增 0）、
+  `npm run typecheck`、`npm test`（`1318 pass / 0 fail`）、`npm run build`（`✓ built in 14.96s`）全部 exit 0。
+  - **全量后端 pytest**：`pytest tests -q -rs` 首次 `9129 passed, 92 skipped, 1 failed`，唯一失败是本片把
+    skill 包生成的 `references/tools-agent.md` 从 10020 撑到 10420 字节、超过 10KB 预算；已把 `docs/mcp-tools.md`
+    的新增说明压缩到预算内（`tests/test_skill_package.py` 18 passed），无行为代码改动。重跑全量 `9132 passed, 82 skipped,
+    8 failed`：8 项均为共享测试库 `ashare_arena_test` 被并行工作区改动/占用（7 个 `test_matcher_protection.py` 因缺
+    600000 证券主数据，重跑变 skip；1 个 `test_memory_rule_e2e_api_db.py`，重跑 passed；skip 日志另见该库 alembic
+    版本出现本分支不存在的 `20261308_bridge_local_state`），与本次改动无关；`pytest --lf` 重跑为 `1 passed, 7 skipped`。
+
 ### ✅ 已落地：聊天队列取消/派发在 list→claim 窗口的未分类异常修复（item 180，2026-12-23）
 
 - **背景**：`docs/roadmap.md` §三·六 第 10 条。`DispatchChatQueue.execute`（`backend/app/agent/application/chat_queue.py`）先 `list_items` 取 `queued` 项、再 `claim_items(ids)` 条件更新（`WHERE status='queued'`）；两者之间用户取消（`POST /chat/queue/{id}/cancel`，`CancelChatQueueItem.execute` 不取 agent 锁）或消息撤回的软取消（`cancel_item` / `cancel_undispatched_*`，只改 `queued/failed`、不取 agent 锁；撤回路径见 `docs/chat-ui.md:288`）可以并发提交，导致 `len(claimed) != len(ids)`，旧代码直接 `raise RuntimeError("chat queue claim conflict")`。生产调用点都把异常 try 成 `reason="dispatch_error"` 或只记日志，所以**不是 500**，实际影响是该轮队列未派发、等下一次 3s 扫描/触发才派，属于延迟而非报错。基线复现（`origin/develop` = `9cdf46ea`，Docker 容器 + 一次性库 `arena_180_repro_94e403`）：`tests/test_chat_queue_db.py::test_edit_promote_cancel_race_with_claim_and_dispatch` 单独连跑 8 次，第 1 次命中 `RuntimeError: chat queue claim conflict`（`chat_queue.py:357`，`1 failed in 220.42s`，rc=1），其余 7 次通过（67.93s / 69.21s / 58.86s / 68.64s / 61.93s / 53.40s / 59.31s）。
