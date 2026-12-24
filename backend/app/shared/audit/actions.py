@@ -108,6 +108,8 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "agent.create": "新建 Agent",
     "agent.status_changed": "owner 启停 Agent",
     "agent.subscription.update": "修改事件订阅",
+    "stream.subscribe": "订阅行情流（建立或续期租约）",
+    "stream.unsubscribe": "退订行情流（释放租约）",
     "agent.pairing_code.issue": "签发配对码",
     "agent.apikey.issue": "签发 API Key",
     "agent.apikey.revoke": "吊销 API Key",
@@ -225,6 +227,8 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "strategy.playbook.delete": "删除打法",
     "strategy.playbook.share": "分享/撤回打法",
     "strategy.playbook.ai_draft": "AI 生成打法草稿",
+    "strategy.journal.create": "新增交易日志",
+    "strategy.journal.review": "复盘交易日志",
     # ---- 选股（一句话请求 → agent 结构化回传，设计 §6）----
     "screen.request.create": "发起一句话选股请求",
     "screen.result.submit": "Agent 回传选股解析结果",
