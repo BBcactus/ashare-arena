@@ -1072,6 +1072,21 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 
 权限：agent 只能为归属自己账户创建/调整（`agent_id` 取凭证，越权 403 `strategy.trial_budget.account_forbidden`）；用户 JWT 限自己名下账户/agent；admin 全部（沿用管理员权限）。所有写操作审计 `strategy.trial_budget.*`。订单接口 `POST /order` body 新增可选 `trial_budget_id/playbook_key/playbook_version`，与既有风控串联（先原风控后试验预算，不绕过），买入核算未成交试验买单剩余敞口，达限只自动停用该试验+同事务撤销在途买单，拒单走既有拒单事件并给具体 `strategy.trial_budget.<reason_code>`；`PUT /order/{order_id}` 不接收归属参数，新单继承原单归属（不能更换预算/打法）并重新校验。`order_place` MCP 透传三可选字段；`order_replace` 不接收归属。停用/撮合结算 `allow_buy_settlement` fail-closed 防残留买单成交；归属成交记 `trial_budget_trade` 分片（详见 `docs/trial-budget.md` §2.3/§3）。
 
+**策略规则（item 637 S1，口径见 `docs/design/intraday-strategy-execution.md` §4–§9）**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/strategy/rules` | 建规则 + v1 草稿：body `account_id/name` + 可选 `agent_id/rule_key/spec`；`rule_key` 缺省自动生成 `rule_<8hex>`，非法 422 `strategy.rule.invalid_key`，冲突 409 `strategy.rule_key_conflict`；`name` 1–80 字（空/超长 422 `strategy.rule.invalid_name`）；`spec` 非对象 422 `strategy.rule.invalid_spec`；admin 403 `strategy.admin_readonly`；账户不存在 404 `strategy.account_not_found`；账户不归自己 403 `strategy.rule.account_forbidden`（agent 须绑定且归属一致，否则 422 `binding.agent_not_bound`）。返回 `{rule, version, versions, current_version, auto_stop_reason, replay_gate: null, shadow: null}` |
+| GET | `/strategy/rules` | 列表（`account_id/status/limit(1..200,默认50)/offset`）；返回 `{items, total, limit, offset}`；owner 自己范围、agent 仅自己、admin 全部；`status` 非法 422 `strategy.rule.invalid_status`，分页非法 422 `strategy.rule.invalid_pagination`；不可见账户过滤后返回空列表 |
+| GET | `/strategy/rules/{rule_id}` | 详情：`{rule, version（当前版本完整 spec 与校验报告）, versions（摘要）, current_version, auto_stop_reason, replay_gate: null, shadow: null}`；不可见/不存在 404 `strategy.rule_not_found` |
+| PUT | `/strategy/rules/{rule_id}/versions/{version}` | 存草稿：body `{spec}`（整份覆盖，重算规范 JSON 与 `spec_hash`）；仅 `draft` 可改，否则 409 `state.invalid_transition`；admin 403 `strategy.admin_readonly`；版本不存在 404 `strategy.rule_version_not_found`；返回 `{rule, version, spec_hash}` |
+| POST | `/strategy/rules/{rule_id}/versions/{version}/validate` | 两层校验（静态 DSL 白名单 + DB 绑定：账户/归属/agent 绑定/试验预算/打法版本）：通过则 `draft → validated` 并钉住 `trial_budget_id/playbook_key/playbook_version`，返回四段 `{fact: {ok:true, errors:[], warnings, spec_hash, validate_report, rule, version}, ...}`；失败 HTTP 422 返回 `{fact: {ok:false, errors:[{code,path,message}], spec_hash, validate_report}, gap, evidence, as_of}`，状态不变、失败摘要写回 `validate_report`（审计记 `result=failed`）；非 draft 409 `state.invalid_transition` |
+| POST | `/strategy/rules/{rule_id}/versions` | 新版本草稿（`version = max(已有版本, current_version) + 1`，上限 20，超限 409 `strategy.rule.version_limit`）；body 可空或 `{copy_from_version}`（缺省复制当前版本 spec）；返回 `{rule, version, copied_from_version, spec_hash}` |
+| GET | `/strategy/account-switches` | 可见账户策略总闸列表（默认关闭 `enabled=false`）；返回 `{items, total}`，每项 `{account_id, account_name, enabled, reason, by_type, by_actor_id, updated_at}`；owner 自己账户、admin 全部、agent 自己绑定账户 |
+| PUT | `/strategy/account-switches/{account_id}` | 设账户策略总闸：body `{enabled, reason?}`（reason ≤500 字，否则 422 `strategy.account_switch.invalid_reason`）；owner 自己账户 / admin 全部，agent 403 `strategy.account_switch_forbidden`；账户不存在 404 `strategy.account_not_found`，不归自己 403 `strategy.rule.account_forbidden`；幂等返回 `{account_switch, changed}` |
+
+权限与审计：规则读写按可见性收敛——owner `rule.user_id == 自己` 或账户归自己；agent 仅 `rule.agent_id == 自己`（且账户绑定自己）；admin 只读全部（规则写 403 `strategy.admin_readonly`，可写账户开关）；不可见统一 404 `strategy.rule_not_found`（不泄露存在性）。写操作审计 `strategy.rule.created` / `strategy.rule.draft_saved` / `strategy.rule.validated`（失败 `result=failed`）/ `strategy.account_switch.set`，主体 `strategy_rule` / `strategy_rule_version` / `strategy_account_switch`。S1 不执行交易、不下单、不调用 `place_order`；`strategy_rules_enabled` 不启用（默认 False）。
+
 ## 与 MCP 工具的关系
 
 

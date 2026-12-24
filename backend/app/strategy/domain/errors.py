@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.shared.kernel.errors import Conflict, NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 
 
 class PlaybookNotFound(NotFound):
@@ -39,6 +39,48 @@ class TrialBudgetIdempotencyConflict(Conflict):
     code = "strategy.trial_budget.idempotency_conflict"
 
 
+class RuleNotFound(NotFound):
+    """策略规则不存在，或对当前调用者不可见（不泄露存在性，统一 404）。"""
+
+    code = "strategy.rule_not_found"
+
+
+class RuleVersionNotFound(NotFound):
+    code = "strategy.rule_version_not_found"
+
+
+class RuleKeyConflict(Conflict):
+    code = "strategy.rule_key_conflict"
+
+
+class RuleAdminReadonly(Forbidden):
+    """管理员对策略规则只读（可紧急 pause/retire、可改账户开关，但不可创建/编辑）。"""
+
+    code = "strategy.admin_readonly"
+
+
+class RuleVersionLimitExceeded(Conflict):
+    code = "strategy.rule_version_limit"
+
+
+class RuleAccountNotFound(NotFound):
+    code = "strategy.account_not_found"
+
+
+class RuleAccountForbidden(Forbidden):
+    code = "strategy.rule.account_forbidden"
+
+
+class AccountSwitchForbidden(Forbidden):
+    """agent 不能写账户策略开关（owner / admin 可写）。"""
+
+    code = "strategy.account_switch_forbidden"
+
+
+class RuleInvalidKey(InvalidArgument):
+    code = "strategy.rule_invalid_key"
+
+
 class JournalNotFound(NotFound):
     """日志不存在，或不属于当前用户/agent（不泄露存在性，统一 404）。"""
 
@@ -46,12 +88,21 @@ class JournalNotFound(NotFound):
 
 
 __all__ = [
+    "AccountSwitchForbidden",
     "JournalNotFound",
     "PlaybookKeyConflict",
     "PlaybookNotFound",
     "PresetPlaybookProtected",
     "RoleNameConflict",
     "RoleNotFound",
+    "RuleAccountForbidden",
+    "RuleAccountNotFound",
+    "RuleAdminReadonly",
+    "RuleInvalidKey",
+    "RuleKeyConflict",
+    "RuleNotFound",
+    "RuleVersionLimitExceeded",
+    "RuleVersionNotFound",
     "TrialBudgetIdempotencyConflict",
     "TrialBudgetNotFound",
 ]

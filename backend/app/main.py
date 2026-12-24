@@ -236,6 +236,7 @@ from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.time import is_continuous_trading, is_open_auction, now_cn
 from app.shared.net.loop_errors import install_loop_exception_handler
 from app.strategy.api.routes import router as strategy_router
+from app.strategy.api.rule_routes import router as strategy_rule_router
 from app.strategy.infrastructure.seed import seed_presets
 from app.system.api.admin_audit_routes import router as admin_audit_router
 from app.system.api.admin_config_routes import router as admin_config_router
@@ -1587,6 +1588,8 @@ app.include_router(market_router)
 app.include_router(analysis_router)
 # 策略：Role（授权对象模板）/ Playbook（打法模板），见 docs/agent-cycle-and-arena.md §二
 app.include_router(strategy_router)
+# 盘中策略规则 CRUD/校验/账户开关（item 637 S1，docs/design/intraday-strategy-execution.md）
+app.include_router(strategy_rule_router)
 app.include_router(system_router)
 app.include_router(trading_router)
 # agent 自设交易规则（片 B）：rule_add / rule_list / rule_remove，下单前确定性检查

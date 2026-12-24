@@ -11,6 +11,33 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：声明式盘中策略执行层 S1——规则模型、两层校验、CRUD 与账户开关（item 637，2026-12-25）
+
+- **范围**：按 `docs/design/intraday-strategy-execution.md` §3–§8、§10 S1、§11 S1 落地「规则定义与安全启用门槛」第一片；不含 S2 回放门槛/影子、S3 执行 runner/自动停用/成交归因、S4 前端页面/信号统计；不调用 `place_order`、不新增事件唤醒、不开 `strategy_rules_enabled`（配置未加，默认关闭）。
+- **纯领域（`backend/app/strategy/domain/`，零框架）**：
+  - `rule_features.py`：特征目录 `strategy-features.v1`（18 个可实时计算特征；`market_temperature_score`/`sector_temperature_score` 只登记 `replay=False`，不伪造计算）。
+  - `rule_spec.py`：规则 spec schema_version=1 / dsl_version=strategy-dsl.v1 静态白名单校验（顶层/子字段未知键拒绝、codes 1–20 个六位码、entry/exit/protect/limits/binding 范围与默认值、`spec.no_exit`、条件树组合节点 1–4/深度≤3/叶子≤8、特征白名单与算子 `gt/gte/lt/lte/between/eq`）；规范 JSON（排序键/紧凑分隔/数值归一/去重 codes）与 `spec_hash=sha256`；`replay_warnings` 对 `replay=False` 特征输出 `feature.replay_unavailable`。
+  - `rule_condition.py`：Kleene 三值求值（缺失/None/非数值→Unknown，不补 0；all/any 短路口径）。
+  - `rule_state.py`：9 态状态机（draft/validated/replay_checked/shadow/active/paused/standby/auto_stopped/retired），S1 仅允许 `draft→draft` 存草稿、`draft→validated` 校验；非法转换抛 `state.invalid_transition`（409）；固化 9 个自动停用原因码。
+  - `rule.py` / `rule_state.py`：`StrategyRule`/`StrategyRuleVersion`/`StrategyAccountSwitch` 实体与 payload、`rule_key` 正则 `^[a-z0-9][a-z0-9_-]{2,39}$`、name 1–80、版本上限 20、created_by_type 仅 `owner/agent`。
+- **数据与迁移**：新增单一迁移 `backend/alembic/versions/20261314_strategy_rules.py`（revision `20261314_strategy_rules`，down_revision `20261313_trial_fills`，单 head）：`strategy_rule`（唯一 rule_key+格式 CHECK、created_by_type CHECK、9 态 CHECK、索引 account_status/agent_id/user_id）、`strategy_rule_version`（FK rule CASCADE、唯一 `(rule_id,version)`、status CHECK、FK trial_budget SET NULL、索引 status/trial_budget_id）、`strategy_account_switch`（PK account_id、enabled 默认 false、by_type CHECK owner/admin）；upgrade/downgrade 往返可逆。ORM 追加于 `strategy/infrastructure/models.py`；`rule_repository.py` 实现 `RuleRepositoryPort`/`RuleFactsPort`（SQL 仓储 + 只读事实，写操作不自行 commit，由路由落审计后统一提交；key 冲突 `IntegrityError` 转 `RuleKeyConflict` 409；账户开关 `pg_insert on_conflict_do_update` 幂等并返回 changed）。
+- **用例与接口**：
+  - `strategy/application/rules.py`（查询：规则详情/列表/账户开关名单，统一可见性：admin 全量、owner 自己账户/名下资源、agent 仅自己）与 `rule_lifecycle.py`（`CreateRule`/`SaveDraftRuleVersion`/`ValidateRuleVersion` 两层校验/`CreateRuleVersion` 新版本/`SetAccountSwitch`）。
+  - 两层校验：静态层纯函数 + DB 绑定层（账户真实存在与归属、agent 绑定、试验预算存在且账户/打法键/版本匹配、预算 active、打法版本存在）；失败返回逐项 `{code,path,message}`（`spec.*`/`binding.*`），草稿/规则状态不变，版本行 `validate_report` 记失败摘要；成功写回规范化 spec、重算 `spec_hash`、钉住 `trial_budget_id/playbook_key/playbook_version` 并推进 `validated`。
+  - REST `backend/app/strategy/api/rule_routes.py`（挂载于 `main.py`，前缀 `/api/v1/strategy`）：`POST /rules`、`GET /rules`、`GET /rules/{rule_id}`、`PUT /rules/{rule_id}/versions/{version}`、`POST /rules/{rule_id}/versions/{version}/validate`、`POST /rules/{rule_id}/versions`、`GET /account-switches`、`PUT /account-switches/{account_id}`；校验失败 422 `data.code=strategy.rule.validation_failed` + `data.fact.errors`（状态不变）；admin 规则只读（403 `strategy.admin_readonly`）但可写账户开关；agent 账户开关只读（403 `strategy.account_switch_forbidden`）；越权/不存在统一 404 不泄露存在性；写接口幂等/冲突/重试语义见设计。
+  - 审计：`shared/audit/actions.py` 新增动作 `strategy.rule.created`/`strategy.rule.draft_saved`/`strategy.rule.validated`/`strategy.account_switch.set` 及主体 `strategy_rule`/`strategy_rule_version`/`strategy_account_switch` 中文标签；校验失败也留 `result=failed` 审计（`routes._audit` 增可选 `result`），detail 带 `rule_key/version/status/spec_hash/actor_scope` 等。
+  - MCP `app/agent/api/mcp_server.py`：新增 131–135 连续编号工具 `strategy_rule_create`/`strategy_rule_save_draft`/`strategy_rule_validate`/`strategy_rule_get`/`strategy_rule_list`（总数 135 + 账户 server 2 = 137），`CODE_HINT` 补 `strategy.*`/`state.invalid_transition`/`binding.agent_not_bound` 提示；`strategy_rule_validate` 对 `strategy.rule.validation_failed` 返回 `fact.ok=false + errors` 而非 gap，其余错误走 `_gap`。
+- **文档与技能包**：`docs/api-reference.md`（规则 8 路由与权限/审计口径）、`docs/mcp-tools.md`（五之六工具表 131–135、总数 135/137）、`docs/data-model.md`（三表字段/约束/索引/校验口径）、`docs/glossary.md`（规则/版本/校验/账户开关/S1 术语，S2–S4 设计草案术语标注未落地）、`docs/changelog.md`（本段）；`app/identity/application/skill_package.py` 与 `app/identity/api/SKILL.md` 增加 `tools-strategy-rules.md` 切片并压缩索引文案使 `tools-index.md` 留在 10KB 预算内。
+- **测试**：新增 `tests/test_strategy_rule_spec.py`（31 项：DSL 全拒绝路径/规范化/hash/三值求值/特征目录/状态机/实体，纯领域不连库）、`tests/test_strategy_rules_db.py`（真库 API：owner 真实 JWT/agent apikey/admin 会话三类身份、CRUD/两层逐项 errors/状态机/版本上限 20/跨租户 404/admin 只读/账户开关幂等与权限/审计落库，含清理）、`tests/test_mcp_strategy_rule_tools.py`（7 项：参数透传/校验失败 fact.errors/其它错误 gap）；同步 `tests/test_mcp_tools_inventory.py`（EXPECTED_TOOL_COUNT 130→135、NEW_TOOLS 5 项、REQUIRED_ARGS、`{version}` 占位符）。
+- **验证（本机真跑，2026-12-25，隔离 worktree + ARENA_TEST_DATABASE_URL → `ashare_arena_test`）**：
+  - `ruff check`（全部修改/新增 Python 文件）→ `All checks passed!`；
+  - `mypy`（10 个新增/改动策略模块）→ 0 新错误（仅既有 `role_references.py:63` 存量）；
+  - 定向 pytest：`test_strategy_rule_spec.py`（31）＋`test_strategy_rules_db.py`（3，真库 API/审计/权限/状态机/版本上限）＋`test_mcp_strategy_rule_tools.py`（7）＋MCP 清单/路由鉴权/标签/技能包/迁移/试验预算/交易/审计相关回归（40 个测试文件）→ `897 passed, 4 skipped in 46.31s`（4 项 skip 为 `env_data`/数据依赖类既有跳过）；
+  - 同步修复两处门禁：`tests/test_migrations.py` 单 head 链断言更新到 `20261314_strategy_rules`；`frontend/src/lib/labels.ts` 的 `AuditSubjectType`/`AUDIT_SUBJECT_LABEL` 补 `strategy_rule`/`strategy_rule_version`/`strategy_account_switch`，并顺手补上一基线已缺的 `stream_subscription`/`trial_budget`（`test_audit_enums` 转绿）；
+  - 迁移：`alembic heads` → 单 head `20261314_strategy_rules`；`scripts.alembic_roundtrip_smoke --from-rev 20261313_trial_fills --to-rev 20261314_strategy_rules`（隔离 schema `alembic_smoke_20261224210805_94316a`，`public.alembic_version` 未动）→ `通过（4 步）`：bootstrap→20261313 ok 4330ms、upgrade ok 158ms、downgrade ok 124ms、recover ok 161ms；
+  - `scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`scripts.check_changelog_monotonic` → `[OK]`；`.claude/skills/arena-backend/scripts/check-layering.py` → `0 个新增违规, 4 个存量`；`git diff --check` 无输出；
+  - 未跑：前端 `npm run typecheck`（隔离 worktree 无 `node_modules`，仅改 `labels.ts` 两处联合/映射键且由 `test_audit_enums` 读取校验）；未部署、未合并 PR。
+
 ### 📋 设计：声明式盘中策略执行层——影子验证到模拟盘小预算执行（item 637，2026-12-25）
 
 - **性质与范围**：纯 docs-only 设计（新增 `docs/design/intraday-strategy-execution.md`，status: draft；`docs/README.md` 任务路由与领域索引补入口），不改业务代码、迁移、MCP 工具清单、前端、配置或真实数据；未部署、未动主 checkout、未合并 PR。表/字段/事件/工具名（MCP 131–144）均为拟新增，实现时按切片同步 `data-model.md` / `mcp-tools.md` / `api-reference.md` / `event-catalog.md`（若有事件）。
