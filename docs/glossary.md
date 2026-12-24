@@ -104,6 +104,12 @@ code_anchor: []
 | **产出契约（output_contract）** | `role.output_contract`：这个角色该交什么（`deliverable`）/ 格式 / 必需段落 / 是否要证据。写进非交易 agent 的 system prompt，S3 用它收集交付物 |
 | **tags（角色标签）** | Role 的**展示用分类**（游资 / 基金经理 / 短线…），给列表分组和筛选看；**不进 mandate、不参与风控判定**，改标签不影响拒单 |
 | **Playbook** | 声明式打法模板（**打法是数据不是代码**）：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate |
+| **交易日志（trade journal）** | 决策当时的结构化记录（`trade_journal` 表 + MCP `journal_add/journal_list/journal_get`）：decision（buy/sell/hold/watch）、当时理由、假设、失效条件、计划仓位、风险点、市场特征快照（缺显式 unknown）、打法 key+版本。真实成交价/数量/费用/盈亏从订单·成交·持仓事实只读推导（`actual`），不让 agent 手填覆盖；允许未成交/观望记录，不强制每笔 |
+| **事后视角（post_hoc）** | 复盘时的反事实归因视角（`trade_journal_review.counterfactual`，恒带 `perspective="post_hoc"` 与 `note`）：用决策日之后行情算最大浮盈/浮亏、继续持有/提前卖出/未买入机会结果；与「当时记录」分开标注，数据缺失/不可算显式 `unknown` 不写 0；百分比单位为百分点（5.0=+5%） |
+| **实际事实（actual）** | 交易日志关联订单/成交/持仓/账户后由后端只读推导的事实块（`status=ok/unknown`，缺失列 `unknown[]` 原因），不写库、不由模型填写 |
+| **打法版本（playbook version）** | `playbook_version` 表的一行快照：每次打好法创建/更新追加 `(playbook_key, version)`，含 template/change_reason/effective_at/created_by；旧版只读保留可追溯，`trade_journal.playbook_version` 关联到具体版本；`set_shared` 不产生新版本 |
+| **统计归因（journal stats）** | 按 setup/playbook/playbook_version/market_stage/sector/code 汇总胜率、盈亏比、期望、费用/滑点、最大回撤、空仓机会成本；`sample_status=insufficient/preliminary/ok` 明确提示样本不足，不把 1–2 笔当结论 |
+
 | **Plan** | 一等公民交易计划（plan_id/thesis/evidence/triggers/sizing/stop/invalidations/expiry/status），状态机 `draft→active→triggered→executed→closed`，否决触发 `plan.invalidated` |
 | **mandate** | **资金账户**的授权字段（仓位上限 / 日亏熔断 / 每日笔数），比例基数一律是账户权益；同一 agent 多账户各自一份，下单读**下单账户**的 `rules.mandate`。`agent.mandate` 四列只是开户模板，运行时不读（仅在该 agent 无任何账户绑定时回退）；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
 | **板块权限** | 资金账户的 `rules.allowed_boards`（`main/gem/star/bse`）：允许**买入**的板块，默认 `{main}`，**未配按主板 fail-closed**（不回退全放开）；卖出永远放行，越权拒单 `risk.mandate.board` |

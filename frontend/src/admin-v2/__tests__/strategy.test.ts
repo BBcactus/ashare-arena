@@ -1190,6 +1190,89 @@ test("PlaybookFormFields SSR：JSON 非法给出行/列 + 等宽片段，字段 
   assert.equal(nonObjectHtml.includes("template-error-excerpt"), false);
 });
 
+test("StrategyPage SSR：?tab=journal 只读交易日志与统计归因（post_hoc 标注、gap 不当空）", () => {
+  const journal = {
+    id: 11,
+    agent_id: "agent-7",
+    user_id: "user-1",
+    account_id: null,
+    decision: "buy",
+    code: "600519",
+    name: "贵州茅台",
+    sector: null,
+    playbook_key: "daban",
+    playbook_version: 2,
+    setup: null,
+    reason: "首板回封",
+    hypothesis: null,
+    invalidation: null,
+    plan_position_pct: null,
+    risk_points: null,
+    market_snapshot: { status: "unknown" },
+    decision_at: "2026-12-01T01:45:00+00:00",
+    order_id: null,
+    created_at: "2026-12-01T01:46:00+00:00",
+    updated_at: "2026-12-01T01:46:00+00:00",
+    review_summary: {
+      verdict: "wrong",
+      error_type: "entry_timing",
+      counterfactual_status: "partial",
+      reviewed_at: "2026-12-05T00:00:00+00:00",
+    },
+  };
+  const html = renderSsr(createElement(StrategyPage), {
+    initialEntries: ["/admin-v2/strategy?tab=journal"],
+    queries: [
+      [
+        qk.strategy.journal(),
+        query({
+          fact: {
+            items: [journal],
+            count: 1,
+            total: 1,
+            limit: 100,
+            offset: 0,
+            has_more: false,
+          },
+          gap: null,
+          evidence: null,
+          as_of: "2026-12-05T00:00:00+00:00",
+        }),
+      ],
+      [
+        qk.strategy.journalStats(),
+        query({
+          fact: {
+            by: "setup",
+            min_sample: 5,
+            total: 1,
+            group_count: 0,
+            groups: [],
+            summary: ["没有达到最低样本量的分组：先继续记录与复盘，不要据此改打法。"],
+            notes: [],
+          },
+          gap: null,
+          evidence: null,
+          as_of: "2026-12-05T00:00:00+00:00",
+        }),
+      ],
+    ],
+  });
+
+  assert.match(html, /<h1[^>]*>策略管理<\/h1>/);
+  assert.match(html, /aria-selected="true"[^>]*>交易日志<\/button>/);
+  assert.match(html, /首板回封/);
+  assert.match(html, /daban@v2/);
+  assert.match(html, /错 · 入场时机 · 部分行情/);
+  assert.match(
+    html,
+    /没有达到最低样本量的分组：先继续记录与复盘，不要据此改打法。/
+  );
+  assert.match(html, /aria-label="查看交易日志「#11」"/);
+  assert.equal(html.includes("新建角色"), false);
+  assert.equal(html.includes("新建打法"), false);
+});
+
 // 清理模块桩，避免同进程后续文件受影响（同 config.test.ts 约定）。
 test.after(() => {
   clearSsrModuleStubs();

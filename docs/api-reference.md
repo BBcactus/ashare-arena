@@ -1035,6 +1035,19 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 | DELETE | `/strategy/playbooks/{key}` | 删自己的打法；预设 409 `playbook.preset_protected` |
 | PUT | `/strategy/playbooks/{key}/share` | 兼容开关，口径同角色 |
 
+**交易日志 / 事后反事实复盘 / 版本化打法账本（item 634，口径见 `docs/trade-journal.md`）**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/strategy/playbooks/{key}/versions` | 打法版本历史（`items` 新→旧，含 `version/template/change_reason/effective_at/created_by`，`current_version`）；不可见 404 |
+| POST | `/strategy/journal` | 记一条决策当时日志：`decision`（buy/sell/hold/watch）、`reason`、可选 `code/name/sector/playbook_key/playbook_version/setup/hypothesis/invalidation/plan_position_pct/risk_points/market_snapshot/decision_at/order_id/account_id/agent_id`。返回 `{journal, actual}`（`actual` 由订单/成交/持仓/行情只读推导，接受自动关联订单） |
+| GET | `/strategy/journal` | 列表（`agent_id/decision/code/playbook_key/setup/limit(≤200)/offset` 可筛），每条附 `review_summary`（`verdict/error_type/counterfactual_status/reviewed_at` 或 `null`），返回 `{items,count,total,limit,offset,has_more}` |
+| GET | `/strategy/journal/{journal_id}` | 单条：`{journal, actual, review}`；不可见/不存在 404 `strategy.journal.not_found` |
+| POST | `/strategy/journal/{journal_id}/review` | 事后复盘：`verdict`、`error_type`、`lessons`、`tags`、`notes`、`horizon_days`（1..60，默认 5），重算事后反事实 `counterfactual`（`perspective="post_hoc"`）；返回 `{review, journal, actual}` |
+| GET | `/strategy/journal/stats` | 统计归因：`by`（`setup/playbook/playbook_version/market_stage/sector/code`，默认 `setup`）、`min_sample`（1..100，默认 5）、`agent_id/code/playbook_key` 过滤；返回 `{stats, by, min_sample}`（含 `groups[].sample_status` 与简洁 `summary`/`notes`） |
+
+权限：agent 凭证只能写/读 `agent_id==自己`（跨 agent 403）；用户 JWT 可为自己名下 agent 记录/复盘（缺 `agent_id` 422）；admin 可代任意已存在 agent；列表/统计/详情都按同一可见性过滤。`order_id` 不归属 422 `strategy.journal.order_not_owned`，`account_id` 不归属 403 `strategy.journal.account_forbidden`。`PUT /strategy/playbooks/{key}` body 新增可选 `change_reason`（≤1000 字），每次改版追加 `playbook_version` 快照。
+
 ## 与 MCP 工具的关系
 
 

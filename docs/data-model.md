@@ -2871,6 +2871,69 @@ INDEX ix_playbook_user (user_id)
 
 > **回填与 NULL 判定**（迁移 `20261124_playbook_owner`）：`agent_id` 能对上 `agent.owner_user_id` 的行回填 `user_id`；对不上的 agent 行保持 `user_id=NULL` 且维持 `private`（仅管理员可见，不放大可见性，与角色迁移同口径）；`source=preset` 与历史 `source=user` 行 `user_id=NULL` = 公共基线，靠 `source` 规则对所有人可见；`shared=true` 的历史行迁移成 `visibility='public'`。
 
+### playbook_version / trade_journal / trade_journal_review（item 634）
+
+```
+playbook_version
+id            bigserial PK
+playbook_key  text NOT NULL        -- 关联 playbook.key（无 FK，沿用 key 作为业务键）
+version       int NOT NULL         -- 与 playbook.version 同号；每次 create/update 追加一行快照
+name          text NOT NULL
+template      jsonb NOT NULL
+description   text
+change_reason text                 -- 本次改版原因（UpdatePlaybook.change_reason，可空）
+effective_at  timestamptz NOT NULL DEFAULT now()
+created_by    text                 -- 操作者（actor_id，可空）
+created_at    timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_playbook_version_key_version (playbook_key, version)
+INDEX ix_playbook_version_playbook_key (playbook_key)
+```
+旧版快照只追加不覆盖；迁移 `20261311_trade_journal` 用 `playbook` 现行行回填当前版本为基线（`change_reason=NULL`，`effective_at=updated_at`）。
+
+```
+trade_journal
+id                bigserial PK
+agent_id          uuid NOT NULL        -- 归属 agent（无 FK；权限按 agent/owner 判定）
+user_id           uuid NULL            -- 记录者所属用户（owner 可见范围）
+account_id        uuid NULL            -- 下单账户（可空；须属该 agent，缺省取默认绑定账户）
+decision          text NOT NULL        -- buy / sell / hold / watch
+code              text NULL            -- 6 位代码（buy/sell 必填）
+name / sector     text NULL
+playbook_key      text NULL            -- 打法 key（校验可见性）
+playbook_version  int NULL             -- 具体版本（省略=当前版本；显式须存在快照）
+setup             text NULL            -- setup 名
+reason            text NOT NULL        -- 当时理由（<=4000）
+hypothesis        text NULL            -- 当时假设
+invalidation      text NULL            -- 失效条件
+plan_position_pct numeric(6,2) NULL    -- 计划仓位百分比 (0,100]
+risk_points       text NULL
+market_snapshot   jsonb NOT NULL DEFAULT '{"status": "unknown"}'  -- 当时市场特征快照；unknown=未记录，provided=含 data
+decision_at       timestamptz NOT NULL -- 决策当时时点（不得晚于 now+5min）
+order_id          bigint NULL          -- 关联订单（可空；须归属）
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+INDEX ix_trade_journal_agent_id / order_id / code / playbook_key
+```
+
+```
+trade_journal_review
+id            bigserial PK
+journal_id    bigint NOT NULL FK -> trade_journal.id ON DELETE CASCADE
+agent_id      uuid NOT NULL
+verdict       text NOT NULL            -- right / wrong / mixed / unknown
+error_type    text NULL                -- entry_timing / exit_timing / position_size / risk_control / thesis_error / missed_opportunity / execution / other
+lessons       text NULL                -- 复盘教训
+tags          jsonb NOT NULL DEFAULT '[]'  -- 教训标签（<=20 个，每个 <=32 字符）
+notes         text NULL
+horizon_days  int NOT NULL DEFAULT 5   -- 反事实观察窗口（1..60 个交易日）
+counterfactual jsonb NOT NULL DEFAULT '{}' -- 事后视角（post_hoc）反事实结果快照
+reviewed_by   text NULL
+reviewed_at   timestamptz NOT NULL DEFAULT now()
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_trade_journal_review_journal_id (journal_id)
+INDEX ix_trade_journal_review_agent_id (agent_id)
+```
+`trade_journal_review` 二次复盘覆盖同一 `journal_id` 行（`counterfactual` 同步更新）。实际事实（成交价/数量/费用/已实现/浮动盈亏）不入表，由 `oms_order`/`oms_trade`/`oms_position`/`kline_daily` 只读推导（`docs/trade-journal.md` §3）。事后反事实百分比字段统一**百分点**（5.0=+5%），缺失/不可算写 `unknown` 不写 0。
+
 ### role（授权对象模板，供用户选 / 自定义）
 ```
 id                bigserial PK
