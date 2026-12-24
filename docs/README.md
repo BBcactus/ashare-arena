@@ -41,6 +41,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 写前端页面 | `frontend/CLAUDE.md` | **[standards/](standards/README.md)（先读，参数/单位/时间/组件/标签全在这里）** → [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
 | 管理后台重构（admin-v2） | [admin-console-redesign](design/admin-console-redesign.md) | [审计](plan/admin-console-audit-2026-12-21.md) → [调研](design/admin-console-redesign-research.md) → [任务清单](plan/admin-console-redesign-plan.md) → [T4.2 sweep](plan/admin-console-t4.2-sweep.md) → [admin-console](admin-console.md) 权限与 API 合同 |
 | 做策略试验预算 / 打法晋级退役 | [trial-budget](trial-budget.md) | [risk-control](risk-control.md) → [trade-journal](trade-journal.md) → [mcp-tools](mcp-tools.md) §五之五 → [api-reference](api-reference.md) |
+| 做盘中声明式策略规则（校验→回放门槛→影子→小预算模拟盘执行） | [intraday-strategy-execution](design/intraday-strategy-execution.md) | [trial-budget](trial-budget.md) → [intraday-replay-backtest](intraday-replay-backtest.md) → [execution-chain](design/execution-chain.md) → [risk-control](risk-control.md) → [mcp-tools](mcp-tools.md) |
 | 改接口参数 / 字段 / 单位 | **[standards/api-contract](standards/api-contract.md)** | [api-reference](api-reference.md) → [data-model](data-model.md) → [consistency-audit-2026-11-23](consistency-audit-2026-11-23.md)（台账） |
 | 排障 / 查审计 | [observability](observability.md) | [event-catalog](event-catalog.md) → [security](security.md) → [deployment](deployment.md) |
 | 在本地/新机器上跑起来 | [deploy-local](deploy-local.md) | [data-bootstrap](data-bootstrap.md)（初始化数据顺序）→ [collection-schedule](collection-schedule.md) → `.claude/skills/arena-onboard/SKILL.md`（体检与判据） |
@@ -96,6 +97,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [risk-control](risk-control.md) | 三层 / mandate / 熔断 / 初始配额（限额与四闸门不建设） |
 | [execution-chain](design/execution-chain.md) | 执行链设计（draft）：原生止损/止盈 OCO / 条件单 / 改单与批量撤 / 委托状态机 + `order_triggered` / 结构化拒因 / breakers / 自成交 / 交易时段发布边界 |
 | [execution-chain-research](design/execution-chain-research.md) | 执行链现状调研（draft）：order_place 无条件单 / 止损只是提醒链 / 单笔撤单 / 五态无 rejected / MCP 丢 detail / breakers 仅 3 类 / 自成交零实现 / 可扩展点与边界 |
+| [intraday-strategy-execution](design/intraday-strategy-execution.md) | 声明式盘中策略执行层设计（draft）：版本化不可变规则 / 白名单条件 DSL 与特征目录 / 两层校验 / 636 回放门槛 / 影子验证 / 3s runner 认领幂等 / 复用 place_order + trial budget + OCO / strategy_signal 与生命周期记录 / REST+MCP 131–144 / 用户端与 admin-v2 / 4 切片（S1–S4） |
 | [backtest-engine](backtest-engine.md) | 回测引擎设计（draft）：已实现基线边界 / 目标设计 / 未实现清单 / 防未来函数 |
 | [backtest-baseline](backtest-baseline.md) | 市场快照回放 / 策略接口 / MA20+放量基线实测 / 已知偏差 |
 
