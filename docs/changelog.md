@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### 📋 设计：声明式盘中策略执行层——影子验证到模拟盘小预算执行（item 637，2026-12-25）
+
+- **性质与范围**：纯 docs-only 设计（新增 `docs/design/intraday-strategy-execution.md`，status: draft；`docs/README.md` 任务路由与领域索引补入口），不改业务代码、迁移、MCP 工具清单、前端、配置或真实数据；未部署、未动主 checkout、未合并 PR。表/字段/事件/工具名（MCP 131–144）均为拟新增，实现时按切片同步 `data-model.md` / `mcp-tools.md` / `api-reference.md` / `event-catalog.md`（若有事件）。
+- **一句话结论**：agent 盘前把已验证打法写成确定性规则（声明式 JSON，不含脚本/SQL/外部调用），服务端 3s 节拍按 631 行情流特征判定触发，经「校验→636 回放门槛→影子（只记录不下单）→小预算启用」后，订单复用既有 `place_order` + 试验预算守卫 + 风控 + 撮合 + 账本 + 审计；模型只做计划、异常处理与复盘，不参与每 tick 判断。
+- **文档要点**：§0 结论先行表与切片总览；§2 复用基线（633/631/636/634/635/`place_order`/OCO/`trial_budget_guard`/`DataScheduler`）；§3 领域归属（`strategy` 域负责定义/生命周期/runner，`trading` 只按 `oms_order.strategy_*` 归属与成交回调，不反向依赖策略）；§4 不可变版本与白名单条件 DSL（and/or ≤4 子句、深度 ≤3、叶子 ≤8；Kleene 三值；特征目录 v1 复用市场温度/流信号）+ 两层校验 + 意图计算；§5 状态机与门槛（636 `conclusion_allowed` 且 `engine_version` 匹配、30 天有效期、影子需覆盖 ≥1800s/评估 ≥20 次、热更旧版本转 `standby` 并撤旧版未成交买单、不迁持仓、在飞最多 1 笔）；§6 执行（新增 `strategy-rule-runner` 3s job + advisory lock 单飞、每 tick 1.0s 预算、三段式认领/回写、`idempotency_key` 幂等、冷却/计数口径、账户级策略开关与既有 `kill_switch`/`autoexec` 叠加、拒单码映射自动停用）；§7 可观测（`strategy_signal`/`strategy_code_state`/`strategy_daily_state`/`strategy_eval_stat`/`strategy_shadow_observation` 记录什么、skip/reject 码、触发快照）；§8 三迁移草案（`20261314_strategy_rule`→`20261315_strategy_gate_shadow`→`20261316_strategy_execution`，单 head）与配置项表；§9 21 个 REST + 14 个 MCP（131–144）、权限矩阵（agent 只读账户开关、admin 只读+紧急暂停/退役/拨开关）、用户端 `/me/strategy-rules` 与 admin-v2「盘中规则」tab；§10 四切片 S1–S4 每片依赖/变更文件/Done means/必须测试/回滚；§11 风险与失败模式；§12 未决问题与需 owner 确认的硬边界；§13 后续 items。
+- **验证**：`python scripts/check_docs.py` 0 error 0 warning；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过；`git diff --check` 通过。
+
 ### ✅ 已落地：策略试验预算与打法晋级/退役机制——审查退回 21 项修复（item 635，2026-12-25）
 
 - **背景**：PR #466 审查退回 21 项缺陷（权益/回撤口径、缺价 fail-closed、在途买单敞口与停用撤单、混合持仓归属成本、无归属卖单漏记、MCP 下单归属、到期惰性生效、幂等前置与并发、更新审计事务/previous_values、MCP 清空契约、仅期限创建、具体拒单码、前端评价原因/单位/必填原因/二次确认/分页总数、owner agent 过滤、CN 时区、部分卖出成本、min_sample 上限、文档与迁移对齐）。本段在同分支全部修复。
