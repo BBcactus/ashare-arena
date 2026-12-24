@@ -10,7 +10,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 
+from app.identity.api.deps import ReadAgentIdentityDep
+from app.marketdata.application.read_quote_stream import ReadQuoteStream
 from app.marketdata.infrastructure.container import MarketDataContainer
+from app.marketdata.infrastructure.quote_stream_scope import SqlAgentStreamScope
+from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.pagination import MAX_PAGE_SIZE, attach_pagination, page_fact
 from app.shared.kernel.query import TradeDateParam, reject_unknown_query_params
@@ -756,4 +760,52 @@ async def get_auction_process(
         end_time=end_time,
         limit=limit,
     )
+    return api_ok(result.to_dict())
+
+
+@router.get("/stream")
+async def get_market_stream(
+    request: Request,
+    identity: ReadAgentIdentityDep,
+    codes: Annotated[
+        str | None,
+        Query(max_length=400, description="逗号分隔的 6 位股票代码（最多 20 只）"),
+    ] = None,
+    scope: Annotated[
+        str | None,
+        Query(description="codes（显式代码）| agent（本 agent 重点范围）| market（全局聚合）"),
+    ] = None,
+    window_seconds: Annotated[int, Query(ge=30, le=1800, description="回看窗口（秒）")] = 180,
+    fields: Annotated[
+        str | None,
+        Query(description="逗号分隔：tick,book（默认两者）"),
+    ] = None,
+    raw: Annotated[bool, Query(description="true=原始短窗（≤30s、≤3 只），默认聚合")] = False,
+    sample_seconds: Annotated[
+        int | None,
+        Query(ge=3, le=1800, description="显式采样步长（秒）；缺省自动（>300s 窗口 60s）"),
+    ] = None,
+):
+    """只读行情流视图（M2）：进程内 3 秒 ring 的窗口聚合/原始短窗/全局入口。
+
+    `codes` 显式给代码、`scope=agent` 读本 agent 持仓/在途委托/自选范围、`scope=market`
+    只回聚合计数（不列其他 agent 范围里的代码）。窗口/数量/raw 超限会显式写 gap，
+    缺失/陈旧/seq 跳号同样写 gap，不补 0。只读、不审计（纯读）。
+    """
+    ring = getattr(request.app.state, "quote_stream_ring", None)
+    async with session_scope() as session:
+        reader = ReadQuoteStream(
+            ring,
+            enabled=ring is not None,
+            focus_scope=SqlAgentStreamScope(session),
+        )
+        result = await reader.execute(
+            codes=codes,
+            scope=scope,
+            window_seconds=window_seconds,
+            fields=fields,
+            raw=raw,
+            sample_seconds=sample_seconds,
+            agent_id=identity.agent.id,
+        )
     return api_ok(result.to_dict())

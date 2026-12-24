@@ -20,7 +20,7 @@
 3. **排**：`wake_schedule`（节律）/ `agenda_add`（惦记）/ `watch_create`（盯盘）；到了必须实际调工具或交产物才算完成的承诺用 `commitment_add`，先 `commitment_tools` 查已授权工具，`scheduled=false` 时不能说已安排；**对 owner 答应未来的动作（明早/收盘后/到点帮你做某事）必须当场登记，不能只在回复里说**——要核验执行用 `commitment_add`（写清 `required_tools`/`required_artifacts`，可选 `data_window_start`/`data_window_end` 与 `reply_message_id`；不写要求则不拒收但只能自述收尾、无法证据核验），只是到点叫醒用 `wake_schedule`
 4. **收尾**：`agenda_done` / `wake_done(summary, next_at, outcome)`
 
-**`wake_done` 必须调**，否则到该任务类型的超时上限（agent 会话档默认 6 小时）系统记 timeout 并重排；`agenda_add` 排的事做完就 `agenda_done` 收掉，不收会一直挂在未结议程里。
+**`wake_done` 必须调**，否则到该任务类型的超时上限（agent 会话档默认 6 小时）系统记 timeout 并重排；`agenda_add` 排的事做完就 `agenda_done` 收掉，不收会一直挂在未结议程里。被唤醒时 prompt 的 `## 本轮行情流（增量）` 可能附带**入口摘要**（有界：默认 ≤800 字、最多 5 只重点、含来源/as_of/新鲜度/缺口；未启用/无数据/非交易时段会明说原因）。它只是入口快照，**不是你看市场的边界**：摘要没列到你关心的票、显示缺拍或陈旧，或你需要更长窗口/原始短窗时，主动用 `stream_read(codes=…, window_seconds=…)` 另查；不知道看什么先用 `stream_read(scope="market")` 看全局入口；`scope="agent"` 看自己持仓/在途/自选重点。摘要为空或报缺口不影响本轮唤醒，缺数就是缺数，别当 0。
 
 收到含 `receipt_run_id` 的事件数组时，按 `event_id` 逐项处理并保留每条的语义。调用 `wake_done(run_id=receipt_run_id, event_results=[…])`，每项提供 `event_id`、`outcome` 和 `summary`。`noop` 静默，需要告诉用户的动作与阻塞写入对应摘要。超时重试只处理待确认项，下单沿用相同的 `idempotency_key`。行情模块按各自标示的时间解读。
 

@@ -353,6 +353,17 @@ class Settings(BaseSettings):
     # 进程内 ring 每 symbol 保留拍数（默认 600≈30 分钟；上限 600）
     quote_stream_ring_capacity: int = Field(default=600, ge=1, le=600)
     quote_stream_seq_file: str = "data/quote_stream_seq.json"
+    # M2 唤醒行情流摘要（入口快照，不是查询上限）：默认 ≤800 字符、最多 5 只重点；
+    # 阈值/重点数/窗口可调，摘要本身绝不限制 agent 用 stream_read 查更多标的与窗口。
+    quote_stream_summary_max_chars: int = Field(default=800, ge=200, le=2000)
+    quote_stream_summary_max_symbols: int = Field(default=5, ge=1, le=20)
+    quote_stream_summary_window_seconds: int = Field(default=60, ge=3, le=600)
+    # 窗口涨跌幅超过该 ratio（0.005=0.5%）视为值得摘要提示的变化
+    quote_stream_summary_change_pct: float = 0.005
+    # 五档失衡绝对值超过该阈值（0.35=买一/卖一量差占 35%）视为值得提示
+    quote_stream_summary_book_imbalance: float = 0.35
+    # 摘要/读数的新鲜度阈值（秒）：超过即标陈旧，不伪装成当前拍
+    quote_stream_summary_stale_seconds: float = Field(default=15.0, gt=0)
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多
