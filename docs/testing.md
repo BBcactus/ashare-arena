@@ -92,12 +92,22 @@ backend/tests/
 
 ### 单连接共享会话的夹具：并发要排队、取消要 shield（item 192）
 
-一批真库用例为了「整轮写完一起回滚」，用 `AsyncSession(bind=conn,
-join_transaction_mode="create_savepoint")` 把路由模块的 `session_scope` 换成**同一条连接上的
-同一个 session**（`test_listener_dsh_acp_integration.py`、`test_subscription_delivery_history.py`、
-`test_listener_model_catalog_preflight.py`、`test_wake_batch_merge_db.py`、`test_quiet_backlog_db.py`
-等）。生产链路不受这个约束——那边一个请求一个 session；夹具里的共享是**测试自己造的**。
-只要被测代码在同一段时间里发多个请求，这个共享就成了坑：
+一批真库用例为了「整轮写完一起回滚」，在同一条连接上开
+`AsyncSession(bind=conn, join_transaction_mode="create_savepoint")` 当夹具会话用。按「路由请求
+会不会走进这个 session」分两层——坑只在第二层出现：
+
+- **只共享连接与未提交事务**（没有替换路由模块的 `session_scope`，用例自己拿 session 跑代码）：
+  `test_wake_batch_merge_db.py`、`test_quiet_news_digest.py`、`test_quiet_news_accumulation.py`、
+  `test_commitment_verify_db.py`、`test_lhb_seed.py`、`test_source_catalog_seed.py`。这些夹具里
+  只有一条线在跑，HTTP 请求根本不碰这个 session（`test_wake_batch_merge_db.py` 全文件
+  `rg session_scope` 零命中、不发请求，就属于这一层）。
+- **把路由模块的 `session_scope` 换成同一个 session**（请求会走进来，才需要下面的纪律）：
+  `test_listener_dsh_acp_integration.py`（四个路由模块）、`test_subscription_delivery_history.py`、
+  `test_listener_model_catalog_preflight.py`、`test_wake_untried.py`、`test_verbal_commitment_route_db.py`；
+  `test_quiet_backlog_db.py` 只有 :911 那一处夹具做这种替换，同文件其它夹具仍是上面那一层。
+
+生产链路不受这个约束——那边一个请求一个 session；夹具里的共享是**测试自己造的**。
+只要第二层夹具的被测代码在同一段时间里发多个请求，这个共享就成了坑：
 
 | 症状 | 成因 | 夹具要做的 |
 |---|---|---|
@@ -110,10 +120,17 @@ join_transaction_mode="create_savepoint")` 把路由模块的 `session_scope` �
   session 照样不能并发（`AsyncConnection` 同样非并发安全）。所以要么排队，要么改成「提交 +
   手工清理」的另一种隔离模型；前者改动最小，也是本仓当前做法。
 - 参考实现：`backend/tests/test_listener_dsh_acp_integration.py` 的 `_SessionGate` /
-  `_ShieldedClient`，以及同文件三条用例（并发 gather、流式轮次 + 调密取消轮询、事务被打断后
-  仍能续用）。三条都是**确定性**的：注入的是时序（并发/取消），不是产品逻辑。
+  `_ShieldedClient`，以及同文件四条用例（并发 gather、流式轮次 + 调密取消轮询、事务被打断后
+  仍能续用、同 task 嵌套重入）。四条都是**确定性**的：注入的是时序（并发/取消/嵌套），不是产品逻辑。
+- 用例该标哪种 `loop_scope`：这四条要的是**同一个事件循环内的多任务交错**（gather、shield、
+  同 task 嵌套重入都发生在会话循环里，并且必须复用夹具那条连接上的未提交事务），所以它们标
+  `pytest.mark.asyncio(loop_scope="session")`，跟着夹具用会话循环与全局 engine。本节上一段那条
+  「真的测并发/取消就自己标 `loop_scope="function"`、不要碰全局 engine」针对的是**需要独立事件
+  循环**的用例（自建 engine、在别的循环里跑并发）。两种都合法，区别只在隔离边界：夹具的未提交
+  数据只在本会话循环的这条连接上可见，另起循环就连不上 setup，用例会因为「agent 不存在」而红。
 - 别用「加大 sleep / 多跑几遍碰运气」把它做绿：夹具要的是排队，不是错峰；断言里带上
-  `peak_inflight >= 2` 这类证据，免得用例悄悄变成空跑。
+  `peak_inflight >= 2` 这类证据，免得用例悄悄变成空跑。同理，`contended` 这类计数随机器负载变化
+  （本机某次十几、另一台同容器同库复测 41），只能断「出现过」，不要断固定区间。
 - 纯顺序执行的夹具（只有一条线在跑）今天不会红，但一旦被测代码引入并发（订阅派发、后台
   补发、SSE）就同样中招——新写这类夹具时直接复用上面两条纪律。
 

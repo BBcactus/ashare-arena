@@ -269,13 +269,13 @@ class _SessionGate:
     可靠）。串行化只发生在夹具里，排的是「谁先摸这条连接」，被断言的业务行为一字未改。
 
     同 task 重入要放行：嵌套调用 `session_scope` 时外层已经是这个 session 的唯一占用者，
-    裸 `asyncio.Lock` 会把它自己锁死。
+    裸 `asyncio.Lock` 会把它自己锁死。这条由
+    `test_dsh_listener_env_allows_nested_reentry_in_same_task` 锁住（`depth` 计数器就是给它读的）。
     """
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._owner: asyncio.Task | None = None
-        self._depth = 0
         self._inflight = 0
         self._poisoned = False
         #: 同时停在取用入口里的最大请求数。>1 才说明探针真的并发过。
@@ -284,6 +284,8 @@ class _SessionGate:
         self.contended = 0
         #: 异常退出后回滚自愈的次数。
         self.recovered = 0
+        #: 当前同 task 嵌套重入深度（只记账，放行判断靠 `_owner`；归零才算退干净）。
+        self.depth = 0
 
     @asynccontextmanager
     async def use(self, session: AsyncSession) -> AsyncIterator[AsyncSession]:
@@ -305,22 +307,22 @@ class _SessionGate:
         self.peak_inflight = max(self.peak_inflight, self._inflight)
         try:
             if current is not None and current is self._owner:
-                self._depth += 1
+                self.depth += 1
                 try:
                     yield
                 finally:
-                    self._depth -= 1
+                    self.depth -= 1
                 return
             if self._owner is not None:
                 self.contended += 1
             async with self._lock:
                 self._owner = current
-                self._depth = 1
+                self.depth = 1
                 try:
                     yield
                 finally:
                     self._owner = None
-                    self._depth = 0
+                    self.depth = 0
         finally:
             self._inflight -= 1
 
@@ -1565,12 +1567,16 @@ async def test_dsh_listener_env_serializes_concurrent_session_scope(
             return_exceptions=True,
         )
         # 先断言「没被打断」，再断言探针本身成立：回退夹具时报出来的应当是并发错误本身。
+        # 阈值取 4xx 而不是 5xx：取消轮询接口回归成 404/403 同样是夹具把会话弄坏了。
         broken = [
             r for r in results
             if isinstance(r, BaseException)
-            or getattr(r, "status_code", 0) >= 500
+            or getattr(r, "status_code", 0) >= 400
         ]
         assert not broken, f"并发请求把共享会话打断了：{[repr(r)[:200] for r in broken]}"
+        # 三个响应逐条 200：两个取消 GET + 一个写事件 POST，任一返回别的码都算回归。
+        codes = [r.status_code for r in results]
+        assert codes == [200, 200, 200], f"并发请求的响应码不是三个 200：{codes}"
         # 三个请求确实同时在飞（否则这条用例什么都没测）。
         assert env.gate.peak_inflight >= 2, env.gate.peak_inflight
         # 写请求真的落了库（排队不是把请求吞掉）。
@@ -1624,7 +1630,8 @@ async def test_listener_dsh_acp_streaming_turn_survives_cancel_polling(
         run = await env.run_row(env.item["run_id"])
         assert run.state == "ok" and run.outcome == "acted"
         assert run.context_used == 4321 and run.context_size == 131072
-        # 这一轮确实撞上了并发（不是「什么都没并发所以没坏」）：实测 16~18 次，这里只要求出现过。
+        # 这一轮确实撞上了并发（不是「什么都没并发所以没坏」）。`contended` 的绝对值强依赖
+        # 机器负载（同容器同库换个时间点能从十几跳到四十以上），所以断言只要求「出现过」。
         assert env.gate.peak_inflight >= 2 and env.gate.contended >= 1, (
             f"探针没有造成并发：peak={env.gate.peak_inflight} "
             f"contended={env.gate.contended}"
@@ -1652,9 +1659,59 @@ async def test_dsh_listener_env_recovers_session_after_aborted_request(
         with pytest.raises(DBAPIError):
             async with env.scope() as session:
                 await session.execute(text("SELECT * FROM no_such_table_item_192"))
-        assert env.gate.recovered == 0  # 自愈发生在这次取用之前，尚未计数
+        # 自愈不在「这次」取用里做（残局留给**下一次** `use()` 在 yield 之前回滚，见
+        # `_SessionGate.use`），所以此刻计数仍为 0——它断的是「还没触发过自愈」，不是自愈失败。
+        assert env.gate.recovered == 0
 
         assert await env.scalar(text("SELECT 1")) == 1
         assert env.gate.recovered == 1
         follow = await api_client.get(f"/api/v1/turns/{batch}/cancel")
         assert follow.status_code == 200, follow.text
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_dsh_listener_env_allows_nested_reentry_in_same_task(
+    api_client, monkeypatch, tmp_path
+) -> None:
+    """同一个 task 嵌套取用共享 session 不能自锁（`_SessionGate` 的同 task 重入放行）。
+
+    真实形态是嵌套调用 `session_scope`：外层已经占着这条连接，闸门若「见锁就等」（裸
+    `asyncio.Lock`），内层就是在等外层自己释放——同一条线自己等自己。这里在同一个 task 里
+    套两层 `scope()`，并用 `asyncio.timeout` 兜住：重入放行被去掉时这条用例是**超时变红**，
+    而不是把整轮测试挂死。`depth` 计数器就是给这条用例读的——它证明内层走的是重入分支。
+
+    标 `loop_scope="session"` 而不是按 `docs/testing.md` §六「测并发就自己开独立循环」：
+    夹具的隔离只在同一条连接、同一个事件循环里成立，另起循环就连不上本轮 setup 的未提交数据；
+    本用例测的是同一循环内的嵌套/交错，不是跨循环并发。
+    """
+    nest_timeout_seconds = 15.0
+    monkeypatch.setenv("ARENA_FAKE_DSH_MODE", "usage")
+    wrapper = _wrapper(tmp_path)
+    async with _dsh_listener_env(
+        api_client, monkeypatch, tmp_path, acp_command=str(wrapper)
+    ) as env:
+        gate = env.gate
+        batch = f"turn-run-{env.item['run_id']}"
+
+        async with env.scope() as outer:
+            assert gate.depth == 1, f"外层取用后 depth 应为 1（说明没走 gate.use）：{gate.depth}"
+            try:
+                async with asyncio.timeout(nest_timeout_seconds):
+                    async with env.scope() as inner:
+                        assert inner is outer, "嵌套取用拿到了另一个 session"
+                        assert gate.depth == 2, f"内层没走同 task 重入分支：depth={gate.depth}"
+                        await inner.execute(text("SELECT 1"))
+                    assert gate.depth == 1, f"内层退出后深度没归位：depth={gate.depth}"
+            except TimeoutError:
+                pytest.fail(
+                    "同一 task 嵌套取用被自己的锁挡住了——同 task 重入放行"
+                    "（`_SessionGate._acquire` 的 owner 判断）失效会死锁在这里"
+                )
+        assert gate.depth == 0, f"外层退出后深度没归零：depth={gate.depth}"
+        # 重入是放行而不是排队：同 task 嵌套不该计入跨 task 竞争，也不该触发自愈。
+        assert gate.contended == 0, f"同 task 重入不该计入跨 task 排队：contended={gate.contended}"
+        assert gate.recovered == 0, f"重入不该触发自愈回滚：recovered={gate.recovered}"
+        # 闸门状态没被嵌套弄坏：后续真实请求照常走到同一个 session。
+        resp = await api_client.get(f"/api/v1/turns/{batch}/cancel")
+        assert resp.status_code == 200, resp.text
+        assert await env.scalar(text("SELECT 1")) == 1
