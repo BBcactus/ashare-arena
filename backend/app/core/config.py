@@ -337,6 +337,22 @@ class Settings(BaseSettings):
     quote_detail_retention_enabled: bool = False
     quote_detail_retention_days: int = Field(default=5, ge=1)
     quote_detail_retention_dry_run: bool = True
+    # 3 秒实时行情流（M1）：默认关闭；关闭时零上游请求、不写 ring/库/seq 水位。
+    # 仅连续竞价 09:30–11:30 / 13:00–14:57 采；目标 = 持仓 ∪ 在途委托 ∪ 观察池 ∪ 活跃强势股，
+    # 默认 ≤50、硬顶 100。
+    quote_stream_enabled: bool = False
+    quote_stream_max_symbols: int = Field(default=50, ge=1, le=100)
+    # 单次上游 HTTP（每个 ≤50 只分块）请求超时；采集层对每块用同一值做独立 wait_for 上限
+    quote_stream_timeout_seconds: float = 2.0
+    # 每拍目标范围(scope)读取与单批 DB 写入的独立预算；慢源/慢库不会拖死 3 秒节拍
+    quote_stream_scope_timeout_seconds: float = 0.5
+    quote_stream_db_timeout_seconds: float = 0.5
+    quote_stream_max_age_seconds: float = 60.0
+    # 流式行情每拍完整响应默认不落 raw（每日约 70–180MB）；需要留档才显式开启
+    quote_stream_raw_enabled: bool = False
+    # 进程内 ring 每 symbol 保留拍数（默认 600≈30 分钟；上限 600）
+    quote_stream_ring_capacity: int = Field(default=600, ge=1, le=600)
+    quote_stream_seq_file: str = "data/quote_stream_seq.json"
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多

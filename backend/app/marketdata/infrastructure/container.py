@@ -228,6 +228,9 @@ class MarketDataContainer:
         self.depth_port: Any | None = None
         # 批量五档是可选能力：选中的源没有 get_depths 时为 None，快照只落 tick
         self.depth_batch_port: Any | None = None
+        # 3 秒行情流（M1）：腾讯单响应批量 tick+五档，与上面适配器共享同一 client
+        # （同一个 HostRateLimiter/熔断器），不新增外部行情源。
+        self.quote_stream_source: Any | None = None
         self.sina: Any | None = None
         self.sina_kline: Any | None = None
         # 资讯源按 settings 顺序装配；同题归并时第一个是主源
@@ -534,6 +537,8 @@ class MarketDataContainer:
             if registry.supports(self.depth_port, "get_depths")
             else None
         )
+        # 3 秒行情流复用腾讯适配器（独立实例、共享同一 client/限速/熔断）
+        self.quote_stream_source = self._source("tencent", plugins)
 
         # 板块资金流备源 / 指数 K 线备源
         self.sina = self._source("sina", plugins)
