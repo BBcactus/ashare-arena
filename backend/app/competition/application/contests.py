@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
+from app.competition.application.audit import AuditRegistrar
 from app.competition.domain.account_name import contest_account_name
 from app.competition.domain.contest_params import (
     ACCOUNT_RULES_KEY,
@@ -369,9 +370,16 @@ class CancelContest:
     占着池子。报名费仍只退 ACTIVE（已退赛的不退报名费），非 ACTIVE 只补账户收口。
     """
 
-    def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
+    def __init__(
+        self,
+        repo: ContestRepositoryPort,
+        trading: TradingAccountPort,
+        audits: AuditRegistrar | None = None,
+    ) -> None:
         self.repo = repo
         self.trading = trading
+        # 审计登记（评审 F1）：写在「终态 + 清池」那次提交之前，与不可逆状态同事务。
+        self.audits = audits
 
     async def execute(self, *, contest_id: int, reason: str = "") -> dict:
         # 与结算抢同一把行锁：取消与结算只能有一个先完成，另一个看到已变更的状态。
@@ -422,6 +430,7 @@ class CancelContest:
             for entry in entries
             if entry.status is EntryStatus.ACTIVE and contest.entry_fee > 0
         ]
+        cancelled_here = 0
         for entry in entries:
             if entry.status in (EntryStatus.CANCELLED, EntryStatus.REJECTED):
                 continue
@@ -430,15 +439,31 @@ class CancelContest:
                 # 「待审批」（审计 P2-11），置 cancelled 并写理由，不算退款成功。
                 entry.status = EntryStatus.CANCELLED
                 entry.reason = reason or "赛事取消"
+                cancelled_here += 1
                 await self.repo.save_entry(entry)
             elif entry.status is EntryStatus.ACTIVE:
                 entry.status = EntryStatus.CANCELLED
                 entry.reason = reason or "赛事取消"
+                cancelled_here += 1
                 await self.repo.save_entry(entry)
             # 已退赛/淘汰：保留原终态，只补账户收口（第一遍已做）
         contest.status = ContestStatus.CANCELLED
         contest.prize_pool = ZERO
         await self.repo.save_contest(contest)
+        # 审计与「终态 + 清池」同事务（评审 F1）：这条提交一旦落库就不可逆，崩溃窗口里
+        # 若没有审计，操作者身份永久丢失。退费发生在它之后的补偿事务里，因此这条审计
+        # 记的是本次取消收口的报名数与应退笔数，退费结果由 contest.cancelled 事件承载。
+        if self.audits is not None:
+            await self.repo.record_audit(
+                self.audits.cancel(
+                    {
+                        "reason": reason or "赛事取消",
+                        "entries": len(entries),
+                        "cancelled_entries": cancelled_here,
+                        "refund_targets": len(refund_targets),
+                    }
+                )
+            )
         await self.repo.commit()  # 终态 + 清池先落库（不可逆的安全侧）
 
         # 第三遍：逐笔退费。单笔失败/无归属池不抛错——记失败并继续，避免一个坏报名把
@@ -540,6 +565,22 @@ class CancelContest:
                 as_of=now_cn(),
             )
         )
+        # 重试取消也要留审计（评审 F1）：终态由上一次取消提交、那次的审计已随终态同事务
+        # 落库；这一笔记的是「谁又来补跑退费」，与补发事件同事务提交。
+        if self.audits is not None:
+            await self.repo.record_audit(
+                self.audits.cancel(
+                    {
+                        "reason": reason or "赛事取消",
+                        "entries": len(entries),
+                        "cancelled_entries": 0,
+                        "refund_targets": len(targets),
+                        "refunded": refunded,
+                        "refund_failed": [str(agent_id) for agent_id in failed],
+                        "already_cancelled": True,
+                    }
+                )
+            )
         await self.repo.commit()
         payload = {
             **contest.to_payload(trade_date_of(now_cn())),
@@ -1190,6 +1231,13 @@ class RejectEntry:
         self.repo = repo
 
     async def execute(self, *, contest_id: int, entry_id: int, reason: str = "") -> dict:
+        # 与 ApproveEntry / 结算 / 取消抢同一把行锁（评审 F5）：拒绝过去不锁赛事行，能在
+        # 结算收口把 PENDING 置成 cancelled 之后，把自己那份陈旧副本写回 rejected——
+        # 终态被静默覆盖，回执与库里不一致。先锁行再读报名，状态判定就落在收口之后的真值上，
+        # 被收口的报名按既有语义得到 409 `contest.entry_not_pending`，不会二次改写。
+        # 锁到的行本身不参与判断，故不取名（同 ApproveEntry 的入口，只是这里不读赛制）。
+        if await self.repo.get_contest_for_update(contest_id) is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         entry = await self.repo.get_entry_by_id(entry_id)
         if entry is None or entry.contest_id != contest_id:
             raise NotFound(f"报名 {entry_id} 不存在", code="contest.entry_not_found")
@@ -1602,10 +1650,17 @@ def _live_rank_key(row: dict) -> tuple:
 
     并列不再由「报名先后」直接决定名次与奖金；收益率/净值都量化到持久化列精度
     （6 位 / 4 位），保证实时预览、冻结榜与结算发奖逐位同序（评审 P2-1）。
+
+    「有没有值」按 `is not None` 判（评审 F4）：真值判断会把**恰好为 0** 的收益率
+    （平盘、`Decimal("0.000000")`）当成缺数据，送进 `contest_rank_key` 的缺数分支后
+    该选手被排到所有人之后、`rank` 置 None——平盘是有事实，不是 gap。`contest_rank_key`
+    自己就是按 `is None` 判缺，封装必须与它同口径。`equity` 一起改：判据同样是「有值就
+    参与」，0 净值（爆仓到 0）是事实；它在键里与 None 量化后同值，所以这一处改的是口径
+    一致性，不改变当前排序结果。
     """
     return contest_rank_key(
-        return_pct=Decimal(row["return_pct"]) if row["return_pct"] else None,
-        equity=Decimal(row["equity"]) if row.get("equity") else None,
+        return_pct=Decimal(row["return_pct"]) if row["return_pct"] is not None else None,
+        equity=Decimal(row["equity"]) if row.get("equity") is not None else None,
         seq=row["_seq"],
     )
 
@@ -2146,11 +2201,15 @@ class SettleContest:
         directory: AgentDirectoryPort,
         trading: TradingAccountPort,
         calendar: TradingCalendarPort,
+        audits: AuditRegistrar | None = None,
     ) -> None:
         self.repo = repo
         self.directory = directory
         self.trading = trading
         self.calendar = calendar
+        # 审计登记（评审 F1）：由路由组装「谁点的」并传入；用例在 commit 前落库，
+        # 与结算同事务提交。None 表示不需要审计（定时/内部调用）。
+        self.audits = audits
 
     async def _load_calendar(
         self, *, end_date: date, today: date
@@ -2937,7 +2996,8 @@ class SettleContest:
                 as_of=at,
             )
         )
-        await self.repo.commit()
+        # 回执在提交前组装：审计要与结算同事务落库（评审 F1），内容必须来自
+        # 本事务内的同一份事实，不能等提交之后再拼。
         receipt: dict[str, object] = {
             "contest_id": contest_id,
             # 回执报库内真实状态（评审 P2-C）：存量 ARCHIVED 的补偿结算保持 archived，
@@ -2964,6 +3024,11 @@ class SettleContest:
                 receipt["active_snapshot_waived"] = (waiver_detail or {}).get(
                     "entries", 0
                 )
+        # 审计与结算同事务（评审 F1）：审计写不进去，结算整体回滚，
+        # 不留「业务已落库、操作者身份永久丢失」的崩溃窗口。
+        if self.audits is not None:
+            await self.repo.record_audit(self.audits.settle(receipt))
+        await self.repo.commit()
         return receipt
 
     async def _complete_after_settled(self, stored: Contest, at: datetime) -> dict:
@@ -3007,8 +3072,7 @@ class SettleContest:
                 as_of=at,
             )
         )
-        await self.repo.commit()
-        return {
+        receipt: dict[str, object] = {
             "contest_id": contest_id,
             # 回执报真实状态：已归档/已取消的赛事重放结算后仍是原状态
             "status": stored.status.value,
@@ -3020,6 +3084,11 @@ class SettleContest:
             "already_settled": True,
             "as_of": to_beijing_iso(at),
         }
+        # 与首次结算同口径（评审 F1）：重放也要与收口同事务留审计。
+        if self.audits is not None:
+            await self.repo.record_audit(self.audits.settle(receipt))
+        await self.repo.commit()
+        return receipt
 
     async def _release_all(
         self, contest_id: int, entries: list[ContestEntry], gaps: list[str]
@@ -3071,90 +3140,35 @@ class ScanContestBusts:
         today = trade_date_of(at)
         eliminated: list[dict] = []
         gaps: list[str] = []
+        failed: list[dict] = []
         scanned = 0
+        settled_skips = 0
 
         candidates = await self.repo.list_unsettled_contests()
         for contest in candidates:
             if contest.phase(today) is not ContestStatus.RUNNING:
                 continue
             scanned += 1
-            # 批量取净值（Orca 跟踪项 111 / roadmap #34 残余②、#33③）：过去逐在册报名各开一次
-            # 交易会话 + 一次行情请求（每人 3 次读：账户 / 持仓 / 今日成交），N 人场就是 3N 次
-            # 查询 + N 次行情，且与 #313 已批量化的榜单分叉成两套产生 `AccountSnapshot` 的代码。
-            # 现在每场一次 `snapshots_bulk`；批次按赛事切、不跨场合并（跨场合并会让一场的行情
-            # 故障污染其余场次，与 P1-1「故障域按账户隔离」相抵）。
-            # **只换取数方式，不改怎么用快照**：爆仓阈值、写库字段、事件 dedupe_key 全部照旧；
-            # 降级判据仍由 adapter 在每个账户自己的代码集上算（docs/contest-config.md）。
-            entries = [
-                entry
-                for entry in await self.repo.list_entries(contest.id)
-                if entry.status is EntryStatus.ACTIVE and entry.account_id is not None
-            ]
-            # 显式 for+if 收窄 account_id 类型（列表推导的 `is not None` 穿不过 mypy，同 SettleContest）。
-            valued_accounts: list[UUID] = []
-            for entry in entries:
-                if entry.account_id is not None:
-                    valued_accounts.append(entry.account_id)
-            # `now=at`：整场用同一个时点算「今日成交笔数」（三对齐里的时点对齐）。该字段不参与
-            # 爆仓判定与写库，故与旧的逐账户 `now_cn()` 取法在出口上无可观察差异。
-            snapshots = await self.trading.snapshots_bulk(valued_accounts, now=at)
-            for entry in entries:
-                snapshot = (
-                    snapshots.get(entry.account_id) if entry.account_id is not None else None
-                )
-                if snapshot is None:
-                    gaps.append(f"agent:{entry.agent_id}.account.missing")
-                    continue
-                if snapshot.archived:
-                    # 账户已归档（清零）但报名仍 ACTIVE：两段收口不一致的异常形态
-                    # （审计 P2-12 / roadmap #29）。按清零净值判就是 -100% 爆仓，这里
-                    # 不淘汰、不发事件，只记 gap；否则一次误归档就让在册选手永久背爆仓战绩。
-                    # 归档判定走批量快照自带的 `archived`：批量路径经 `get_accounts_bulk`、
-                    # 逐账户路径经 `get_account`，读的是同一条 `capital_account.archived_at`
-                    # 列、同一个 `Account.archived` 派生（各自取数、同列同派生）；批量返回的
-                    # equity=0 绝不当成正常净值参与判定。
-                    gaps.append(f"agent:{entry.agent_id}.account.archived")
-                    continue
-                # 估值降级痕迹（审计 P2-15）：巡检与排行榜现在走同一个批量原语，同口径。
-                # **判定口径不变**（仍按 last_price 估出来的净值触线），只是把
-                # 「这个净值含停牌价」落进 gaps / 回执 / 事件，供事后人工确认。
-                gaps.extend(snapshot.gaps)
-                return_pct, bust = _bust_metrics(contest, snapshot)
-                if not bust:
-                    continue
-                reason = f"bust:{return_pct}"
-                entry.status = EntryStatus.ELIMINATED
-                entry.eliminated_at = at
-                entry.reason = reason
-                await self.repo.save_entry(entry)
-                await self.repo.emit(
-                    NewEvent(
-                        type="contest.eliminated",
-                        subject_type="contest",
-                        subject_id=str(contest.id),
-                        payload={
-                            "contest_id": contest.id,
-                            "agent_id": entry.agent_id,
-                            "reason": reason,
-                            "equity": str(snapshot.equity),
-                            "return_pct": str(return_pct),
-                            "stale": snapshot.stale,
-                            "stale_codes": list(snapshot.stale_codes),
-                        },
-                        dedupe_key=f"elim:{contest.id}:{entry.agent_id}",
-                        origin="rule",
-                        as_of=at,
-                    )
-                )
-                eliminated.append(
-                    {
-                        "contest_id": contest.id,
-                        "agent_id": entry.agent_id,
-                        "return_pct": str(return_pct),
-                        "stale": snapshot.stale,
-                        "stale_codes": list(snapshot.stale_codes),
-                    }
-                )
+            # 逐场故障隔离（评审 F3）：一场取数或写库抛错，既不带走其余场次，也不让整个
+            # 作业崩掉（旧写法异常直接逃出 for，后面的赛事这一轮全部不扫）。savepoint 把
+            # 本场的半成品写回滚到进入点，回执只累加成功场次的局部结果，失败场次进
+            # `failed`（调度页可见，不静默）。判据同 AdvanceContestPhases。
+            round_eliminated: list[dict] = []
+            round_gaps: list[str] = []
+            try:
+                async with self.repo.savepoint():
+                    if await self.repo.is_contest_settled(contest.id or 0):
+                        # 候选集是一次性批量读的：读到本场之间结算可能已提交（评审 F2）。
+                        # 已收口就整场跳过——不估值、不写状态、不发事件。
+                        settled_skips += 1
+                        continue
+                    await self._scan_one(contest, at, round_eliminated, round_gaps)
+            except Exception as exc:  # 按场隔离：异常只记进回执并留日志，不外溢（评审 F3）
+                logger.exception("爆仓巡检单场失败 contest=%s", contest.id)
+                failed.append({"contest_id": contest.id, "error": type(exc).__name__})
+                continue
+            eliminated.extend(round_eliminated)
+            gaps.extend(round_gaps)
 
         if eliminated:
             await self.repo.commit()
@@ -3164,5 +3178,109 @@ class ScanContestBusts:
             "eliminated": eliminated,
             # 出口去重：同场多人持同一只停牌票时，逐账户 snapshot.gaps 会重复同一条。
             "gaps": list(dict.fromkeys(gaps)),
+            # 评审 F2 / F3：并发收口跳过的场数，以及本轮失败（已隔离、下轮重扫）的场次。
+            "settled_skips": settled_skips,
+            "failed": failed,
             "as_of": to_beijing_iso(at),
         }
+
+    async def _scan_one(
+        self,
+        contest: Contest,
+        at: datetime,
+        eliminated: list[dict],
+        gaps: list[str],
+    ) -> None:
+        """扫一场：批量估值 → 触线者条件淘汰 → 发事件。结果就地累进调用方的局部列表。
+
+        候选集（审计 P2-08）与批量取数（Orca 跟踪项 111 / roadmap #34 残余②、#33③）的
+        口径见 `execute` 的类注释；这里只换取数与写入方式，不改判定：爆仓阈值、写库字段、
+        事件 dedupe_key 全部照旧，降级判据仍由 adapter 在每个账户自己的代码集上算
+        （docs/contest-config.md）。
+        """
+        # 批量取净值：每场一次 `snapshots_bulk`；批次按赛事切、不跨场合并（跨场合并会让
+        # 一场的行情故障污染其余场次，与 P1-1「故障域按账户隔离」相抵）。
+        entries = [
+            entry
+            for entry in await self.repo.list_entries(contest.id or 0)
+            if entry.status is EntryStatus.ACTIVE and entry.account_id is not None
+        ]
+        # 显式 for+if 收窄 account_id 类型（列表推导的 `is not None` 穿不过 mypy，同 SettleContest）。
+        valued_accounts: list[UUID] = []
+        for entry in entries:
+            if entry.account_id is not None:
+                valued_accounts.append(entry.account_id)
+        # `now=at`：整场用同一个时点算「今日成交笔数」（三对齐里的时点对齐）。该字段不参与
+        # 爆仓判定与写库，故与旧的逐账户 `now_cn()` 取法在出口上无可观察差异。
+        snapshots = await self.trading.snapshots_bulk(valued_accounts, now=at)
+        for entry in entries:
+            snapshot = (
+                snapshots.get(entry.account_id) if entry.account_id is not None else None
+            )
+            if snapshot is None:
+                gaps.append(f"agent:{entry.agent_id}.account.missing")
+                continue
+            if snapshot.archived:
+                # 账户已归档（清零）但报名仍 ACTIVE：两段收口不一致的异常形态
+                # （审计 P2-12 / roadmap #29）。按清零净值判就是 -100% 爆仓，这里
+                # 不淘汰、不发事件，只记 gap；否则一次误归档就让在册选手永久背爆仓战绩。
+                # 归档判定走批量快照自带的 `archived`：批量路径经 `get_accounts_bulk`、
+                # 逐账户路径经 `get_account`，读的是同一条 `capital_account.archived_at`
+                # 列、同一个 `Account.archived` 派生（各自取数、同列同派生）；批量返回的
+                # equity=0 绝不当成正常净值参与判定。
+                gaps.append(f"agent:{entry.agent_id}.account.archived")
+                continue
+            # 估值降级痕迹（审计 P2-15）：巡检与排行榜现在走同一个批量原语，同口径。
+            # **判定口径不变**（仍按 last_price 估出来的净值触线），只是把
+            # 「这个净值含停牌价」落进 gaps / 回执 / 事件，供事后人工确认。
+            gaps.extend(snapshot.gaps)
+            return_pct, bust = _bust_metrics(contest, snapshot)
+            if not bust:
+                continue
+            reason = f"bust:{return_pct}"
+            # 条件写（评审 F2）：状态仍是 ACTIVE 才落。结算/取消可能在巡检读副本之后
+            # 已把这些报名收口成 finished / cancelled，无条件整行写回会把终态覆盖回
+            # eliminated，并多发一条幽灵 `contest.eliminated`。
+            written = await self.repo.save_entry_status_if(
+                entry.id,
+                expected=EntryStatus.ACTIVE,
+                status=EntryStatus.ELIMINATED,
+                eliminated_at=at,
+                reason=reason,
+            )
+            if written == 0:
+                # 库内已不是 ACTIVE：不发事件，把这条判不出的并发收口留在回执里可查。
+                gaps.append(f"agent:{entry.agent_id}.bust.skipped_concurrent_close")
+                continue
+            # 写成功即持有该行锁到提交，内存副本同步成库内真值。
+            entry.status = EntryStatus.ELIMINATED
+            entry.eliminated_at = at
+            entry.reason = reason
+            await self.repo.emit(
+                NewEvent(
+                    type="contest.eliminated",
+                    subject_type="contest",
+                    subject_id=str(contest.id),
+                    payload={
+                        "contest_id": contest.id,
+                        "agent_id": entry.agent_id,
+                        "reason": reason,
+                        "equity": str(snapshot.equity),
+                        "return_pct": str(return_pct),
+                        "stale": snapshot.stale,
+                        "stale_codes": list(snapshot.stale_codes),
+                    },
+                    dedupe_key=f"elim:{contest.id}:{entry.agent_id}",
+                    origin="rule",
+                    as_of=at,
+                )
+            )
+            eliminated.append(
+                {
+                    "contest_id": contest.id,
+                    "agent_id": entry.agent_id,
+                    "return_pct": str(return_pct),
+                    "stale": snapshot.stale,
+                    "stale_codes": list(snapshot.stale_codes),
+                }
+            )

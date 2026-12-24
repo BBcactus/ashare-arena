@@ -62,6 +62,7 @@ from app.marketdata.domain.trading_days import (
     is_trading_day as offline_is_trading_day,
 )
 from app.marketdata.domain.trading_days import previous_trading_day
+from app.shared.audit.records import AuditRecord
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import BadRequest, Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ, now_cn
@@ -96,6 +97,7 @@ class FakeContestRepo:
         self.subscriptions: list[tuple[int, str]] = []
         self.records: list[AgentRecord] = []
         self.rank_snapshots: list[ContestRankRecord] = []
+        self.audits: list[AuditRecord] = []
 
     async def create_contest(self, contest: Contest) -> Contest:
         contest.id = self._next
@@ -203,6 +205,32 @@ class FakeContestRepo:
     async def save_entry(self, entry: ContestEntry) -> None:
         if entry.id is not None:
             self.entries[entry.id] = entry
+
+    async def save_entry_status_if(
+        self,
+        entry_id: int | None,
+        *,
+        expected: EntryStatus,
+        status: EntryStatus,
+        eliminated_at: datetime | None = None,
+        reason: str | None = None,
+    ) -> int:
+        """条件写（评审 F2）：Fake 没有真行锁，按当前内存状态判 `expected`。"""
+        stored = self.entries.get(entry_id) if entry_id is not None else None
+        if stored is None or stored.status is not expected:
+            return 0
+        stored.status = status
+        stored.eliminated_at = eliminated_at
+        stored.reason = reason
+        return 1
+
+    async def is_contest_settled(self, contest_id: int) -> bool:
+        row = self.contests.get(contest_id)
+        return row is not None and row.settled_at is not None
+
+    async def record_audit(self, record: AuditRecord) -> None:
+        """审计登记（评审 F1）：真实现随业务事务落库，Fake 只收下来供断言。"""
+        self.audits.append(record)
 
     async def save_agent_records(self, records: list[AgentRecord]) -> int:
         existing = {(r.contest_id, r.agent_id) for r in self.records}

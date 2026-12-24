@@ -29,7 +29,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 04:18 | `quote-detail-retention` 清理过期的 `quote_tick` / `quote_book` 日分区（按上海交易日历保留最近 `QUOTE_DETAIL_RETENTION_DAYS` 默认 5 个交易日，cutoff 当天及之后保留；早于 cutoff 的交易日分区执行 `DROP TABLE <分区>` 不做大 DELETE，早于 cutoff 的非交易日分区跳过，当前/未到期分区永不删；`QUOTE_DETAIL_RETENTION_ENABLED` 默认 false、`QUOTE_DETAIL_RETENTION_DRY_RUN` 默认 true → 默认关闭且只列候选；非交易日整天跳过；重跑幂等） | `quote_tick` / `quote_book` 分区（`quote_tick_YYYYMMDD` / `quote_book_YYYYMMDD`） |
 | 08:30 | `security-status` 盘前 ST 刷新（东财风险警示板 `fs=m:0+f:4,m:1+f:4`，约 1–2 页；命中置 `is_st=true`，完整列表才清 false；写入 ST 历史区间） | `securities` / `dim_stock_status_history` |
 | 09:05（**含非交易日**） | `contest-phase-advance` 赛期推进（competition，Orca 跟踪项 109）：全部未结算赛事（无「最新 200 场」截窗）顺向推进最多一步 `applying→running`（到 `start_date`）/ `running→settling`（过 `end_date`）；开赛复用 `TransitionContest`，每场一个 SAVEPOINT（单场失败只回滚该场并记 `skipped`），发 `contest.status_changed` 并给已报名者下发一条 `contest.announced`（dedupe 与手动开赛同一键）；空白提示词 / 整期已过 / 提前开赛的赛事跳过并记 `skipped`（原因分开写），结算仍需管理员手工触发。**首次启用的存量补齐**：第一轮会把所有「已到赛期仍未推进」的赛事一次性开赛，事件量 ≈ 待推进场数（`status_changed`）+ Σ各场报名数（`announced`，逐条进 `wake_queue` 唤醒）；上线前先 `SELECT count(*) FROM contest WHERE status = 'applying' AND settled_at IS NULL AND start_date <= CURRENT_DATE` 估算，量级大时先手工处置/错峰，避免唤醒风暴 | `contest` / `event` / `wake_policy` |
-| 09:15 | `contest-session-open` 盘前赛事事件源：昨日名次/收益 + 今日日程，覆盖全部未结算赛事（无 200 场截窗），回执带 `running_total` / `unsettled_total` 对账 | `event` / `wake_queue` / `leaderboard_snapshot`（读） |
+| 09:15 | `contest-session-open` 盘前赛事事件源：昨日名次/收益 + 今日日程，覆盖全部未结算赛事（无 200 场截窗），回执带 `running_total` / `unsettled_total` 对账；**逐场故障隔离**（A2 评审 F3）——单场取数/写库抛错只进回执 `failed`（`[{contest_id, error}]`）并回滚本场半成品写与计数，不再带走其余场次、不再让异常逃出作业 | `event` / `wake_queue` / `leaderboard_snapshot`（读） |
 | 09:15 | `t1-roll` T+1 解锁（交易日 09:15 起首次，`oms_roll` 按 (账户, 交易日) 幂等；`qty_available = qty_total − 当日买入数量`，必须在 09:25 竞价结算之前完成，否则 09:30 首次 roll 会把竞价买入误判成 `t1.missed` 整账户跳过） | `oms_roll` / `oms_position` |
 | 10:00 / 11:00 / 13:30 / 14:30 / 15:00 | `seal` 封单快照 | `seal_snapshot` |
 | 15:05 | `pools` 涨停/炸板/跌停池 | `zt_pool` / `zb_pool` / `dt_pool` |
@@ -39,12 +39,12 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
 | 15:10 | `kline-daily` 个股日线回补（收盘后当日截面走 `clist` 批量快照，历史缺口逐只只补缺，见下节） | `kline_daily` |
-| 15:10 | `contest-session-close` 盘后赛事事件源：今日名次/收益 + 名次变化 + 对手调仓，落当日 `leaderboard_snapshot`（与结算 tie-break 同规则）；覆盖全部未结算赛事，**净值与身份每场各一次批量取**（`snapshots_bulk` / `get_many`，与榜单同一原语，批次按赛事切），回执带对账字段 | `leaderboard_snapshot` / `event` / `wake_queue` |
+| 15:10 | `contest-session-close` 盘后赛事事件源：今日名次/收益 + 名次变化 + 对手调仓，落当日 `leaderboard_snapshot`（与结算 tie-break 同规则）；覆盖全部未结算赛事，**净值与身份每场各一次批量取**（`snapshots_bulk` / `get_many`，与榜单同一原语，批次按赛事切），回执带对账字段与 `failed`（A2 评审 F3 逐场隔离：单场抛错回滚本场半成品写与计数、不带走其余场次） | `leaderboard_snapshot` / `event` / `wake_queue` |
 | 15:18 | `valuation-daily` 日频估值/量比/市值（全市场 `ulist` 56 批，universe=当日 `kline_daily`；覆盖率 <95% 记 `insufficient_rows` 缺口、<80% 记 `all_sources_failed`） | `fact_valuation` |
 | 15:20 / 15:21 | `flows` 个股资金流（**全市场**：当日 `kline_daily` 全体代码）/ `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
-| 15:35 | `contest-bust-scan` 爆仓巡检：全部未结算赛事中 `phase == running` 的都扫（无 200 场截窗），按榜单同口径标出局并发 `contest.eliminated`（净值每场一次 `snapshots_bulk`，与榜单同一原语），回执带 `scanned_contests` / `unsettled_total` | `contest_entry` / `event` |
+| 15:35 | `contest-bust-scan` 爆仓巡检：全部未结算赛事中 `phase == running` 的都扫（无 200 场截窗），按榜单同口径标出局并发 `contest.eliminated`（净值每场一次 `snapshots_bulk`，与榜单同一原语），回执带 `scanned_contests` / `unsettled_total` / `settled_skips` / `failed`（A2 评审 F2：读到处理之间被结算的场整场跳过、淘汰写改成「状态仍是 active 才写」的条件更新；F3：单场异常回滚本场写并进 `failed`，不外溢） | `contest_entry` / `event` |
 | 15:35 | `candidate-score` 龙头候选池打分（analysis，读涨停池/情绪/资金流/题材，覆盖写） | `candidates` |
 | 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |
 | 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要）；开关走 `collection.sector_flow_recon.enabled`（默认开），时点走 `collection.sector_flow_recon.at`（`at_min=15:40`，不能早于上游落库） | `sector_flow_recon` |

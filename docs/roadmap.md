@@ -2,7 +2,7 @@
 title: 路线图与缺口
 aliases: [Roadmap, 路线图]
 status: living
-updated: 2026-12-23
+updated: 2026-12-25
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -212,6 +212,16 @@ code_anchor: []
 | DSH 权限档位 | 官方 adapter 不广告 mode；仅 `request_permission` 明确 allow 才选最宽项，标 `partial`，没有 full | 若 DSH 官方 adapter 后续新增广告 mode，再按真实 option id 接入并验证生效 |
 | DSH 默认传输与自定义模型继承 | `auto` 对 DSH 固定探测官方 `dsh --profile acp`，缺 dsh 明确报错、无 CLI 降级、不 npm 装 adapter；item 552 起只读 DSH profile/home patch 把本地配置无损翻译为临时 `--patch` 输入（系统临时目录、退出清理；不写 Arena 持久目录/不另存独立模型或凭据配置）继承自定义 provider 与显式默认模型（不改桌面/登录配置、不读凭据文件，`ARENA_DSH_INHERIT_MODELS` 可关，失败 fail-closed）；ACP `AcpConfig` 无 `reasoningEffort`，桌面推理档位与桌面 UI/工具插件不传递 | 升级本机 listener 后仍需真实环境端到端验收（本仓库仅隔离假 DSH + 开发机真实 DSH 探针验证） |
 | 阈值回收后的历史恢复端到端（item 170 第八轮登记，R2 覆盖缺口） | 无 `session/close` 能力或 close 失败/被取消达 `UNCONFIRMED_DISCARD_RECYCLE_THRESHOLD` 回收常驻 adapter 后，下一轮「带 `resume_id` 的历史恢复」只做了代码路径等价性核对，未做端到端用例 | 后续补：回收后带 `resume_id` 的 `session/list`/`session/resume` 端到端用例（隔离假 adapter） |
+
+## 三·十、A2 路线 F1–F5 修复片登记（P3 与边界，2026-12-25）
+
+| 项 | 现状与边界 | 待办 / 触发条件 |
+|---|---|---|
+| 审计同事务只收到结算与取消（F1 同族残留） | F1 把 `SettleContest` / `CancelContest` 的审计收进用例事务（`repo.record_audit()` 在 `commit()` 之前），但 `admin_routes.py` 里仍有三处是旧形态「用例先 commit → 路由 `audit_record` → 二次 `session.commit()`」：`admin.contest.transition`、`admin.contest.entry_approve`、`admin.contest.entry_reject`（`admin.contest.update` 只写赛制参数、无不可逆资金动作，风险最低）。这三处不在 F1 的点名范围内，本片不动，避免把「改哪些动作要同事务」变成一次没有评审依据的全域改写 | 要收的话逐个动作套 `AuditRegistrar`（构造参数已通用，port 方法现成），并各自补一条「审计写失败 → 业务回滚」的真库用例；`TransitionContest` 内部自动取消（`contests.py` 的 `CancelContest(self.repo, self.trading)`）按设计不带审计（没有管理员操作者），要给它留痕得先定「自动收口算谁的」口径 |
+| 奖金与账户收口仍在结算事务之外（F1 已知边界） | `TradingAccountAdapter.credit` / `release_contest_account` 走 `trading_repo_scope()`，各自独立提交。所以「审计写失败 → 结算回滚」时，奖金流水与账户归档已经落地；重放会撞 dedupe 收敛（由 P1-08 的 `test_settlement_replay_does_not_pay_different_agents` 钉住），但「结算的赛事侧与资金侧是一个原子动作」这个性质当前**不成立**。这与 P1-1（奖金池资金闸门的赞助语义）同属账务边界改造，主人未拍板前不动 | 主人定完 P1-1 资金口径后，把发奖与收口改成同事务（`outbox` 或把资金原语接进同一 session 作用域），并补「发奖中途崩溃 → 赛事与资金同时不可见」的真库用例 |
+| `docs/data-model.md` 的报名状态取值写错（本片的 F5 用例实测撞出） | `data-model.md` 第 77 行把 `contest_entry.status` 的允许值写成 `pending_approval`，而代码里的枚举值是 **`pending`**（`domain/models.py:109` `PENDING_APPROVAL = "pending"`），`contest-config.md` §4.3 写的是对的。该列是自由 `TEXT`、没有 CHECK 约束，所以按文档写的值 INSERT 会成功、随后任何读路径 `EntryStatus(row.status)` 直接 `ValueError`——等于给运维/对账脚本埋一颗雷。`check_docs.py` 不校验枚举取值，CI 拦不住 | 单独一小片把 `data-model.md` 那行改成 `pending`（并顺手核对同表其它状态列的取值是否与枚举逐字一致）；若想让它变成长期门禁，需要给 `check_docs.py` 加「文档枚举 ↔ 代码枚举」对照，属新增守卫、按全局约定不为本片临时引入 |
+| F4 是契约修正而非已发作的错 | `_live_rank_key` 的真值判缺在当前唯一调用点（`GetLeaderboard` 递 `str(return_pct)`）不会把平盘选手踢出名次，所以修前修后线上可见行为相同；这条修的是封装与 `contest_rank_key` 判据不一致（下一个直接递 `Decimal` 的调用方就会踩）。`equity` 那半处改判据但量化后同值，不改变排序 | 无需跟进；`tests/test_contest_a2_mech_db.py` 两条用例已分别钉住判据与出口口径 |
+
 
 ## 四、尚未梳理（❌ 文档缺口）
 

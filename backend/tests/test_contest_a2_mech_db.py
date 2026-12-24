@@ -1,0 +1,763 @@
+"""A2 路线评审 F1–F5 的真库回归（结算审计 / 爆仓巡检 / 日作业 / 榜键 / 审批拒绝）。
+
+这批缺陷全部发生在**事务与并发**的交界处，Fake 证不出来，所以都在临时库上跑真仓储：
+
+- **F1 审计与结算/取消不同事务**：旧形态「用例先 commit，路由再写审计并二次 commit」，
+  进程在这两次提交之间崩溃 → 业务已落库、操作者身份永久丢失。修好后审计写失败必须让
+  整笔结算回滚（`settled_at` 仍 NULL、收口未生效、审计行不存在）。
+- **F2 爆仓巡检与结算并发窗口**：巡检拿的是早先批量读的报名副本，无条件整行写回会把
+  结算已落的终态（finished / cancelled）覆盖回 eliminated，并多发一条幽灵
+  `contest.eliminated`。修好后靠「状态仍是 active 才写」的条件更新 + 逐场重读 settled_at。
+- **F3 日作业没有逐场故障隔离**：裸 `for` + 裸 `await`，第 2 场抛错就让第 3 场整轮不跑、
+  异常还逃出作业。修好后 savepoint 隔离 + 失败进回执。
+- **F4 `_live_rank_key` 用真值判缺**：`contest_rank_key` 按 `is None` 判缺数据，封装却按
+  真值——收益率恰好为 0 的行会被当成缺数据、排到最后、出口拿 `rank=None`。
+- **F5 `RejectEntry` 不锁赛事行**：能在结算收口把 pending 置成 cancelled 之后，把自己那份
+  陈旧副本写回 rejected，终态被静默覆盖。修好后与 ApproveEntry 抢同一把行锁，串行化后
+  按既有语义得到 409。
+
+harness 复用：F1 / F5 用 `test_contest_settlement_db` 的结算造数（真 agent + 冻结快照），
+F2 / F3 用 `test_contest_batch_jobs_db` 的批量作业壳与 `test_competition_audit_p2b2_db` 的造数。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import select, text
+
+from app.competition.application.audit import AuditRegistrar
+from app.competition.application.contest_autonomy import ContestSessionClose
+from app.competition.application.contests import (
+    CancelContest,
+    GetLeaderboard,
+    RejectEntry,
+    ScanContestBusts,
+    SettleContest,
+    _live_rank_key,
+)
+from app.competition.infrastructure.adapters import SqlAgentDirectory
+from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.marketdata.domain.trading_days import previous_trading_day
+from app.shared.infra.db import session_scope
+from app.shared.infra.models import AuditLog
+from app.shared.kernel.errors import Conflict
+from app.shared.kernel.time import now_cn
+from tests.calendar_fixtures import FakeCalendarPort
+from tests.identity_fixtures import agent_uuid
+from tests.test_competition_audit_p2b2_db import (
+    _cleanup,
+    _create_contest,
+    _insert_entries_accounts,
+    _seed_agents,
+)
+from tests.test_contest_batch_jobs_db import (
+    _eliminated_event_count,
+    _entry_status,
+    _ScopedContestRepository,
+    _SpyDirectory,
+    _SpyTrading,
+)
+from tests.test_contest_settlement_db import (
+    INITIAL,
+    _create_running_contest,
+    _drop,
+    _end_contest,
+    _join,
+    _prize_ledger,
+    _records,
+    _seed_agent,
+    _settled_at,
+    _trading,
+    _write_snapshot,
+)
+from tests.test_contest_stale_valuation_db import _set_cash, _SparseQuotes
+
+pytestmark = pytest.mark.asyncio(loop_scope="session")
+
+#: 待审批报名用的合成 agent：避开真库里真实 agent，且它不参与估值与发奖。
+PENDING_AGENT = agent_uuid(9_990_201)
+
+
+# ---------------------------------------------------------------- 通用读回
+
+
+async def _audit_details(action: str, contest_id: int) -> list[dict]:
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(AuditLog.detail).where(
+                    AuditLog.action == action,
+                    AuditLog.subject_id == str(contest_id),
+                )
+            )
+        ).all()
+    return [row[0] for row in rows]
+
+
+async def _event_count(event_type: str, contest_id: int) -> int:
+    async with session_scope() as session:
+        return int(
+            await session.scalar(
+                text(
+                    "SELECT count(*) FROM event WHERE type = :t "
+                    "AND subject_type = 'contest' AND subject_id = :cid"
+                ),
+                {"t": event_type, "cid": str(contest_id)},
+            )
+            or 0
+        )
+
+
+async def _contest_status_and_pool(contest_id: int) -> tuple[str, Decimal]:
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                text("SELECT status, prize_pool FROM contest WHERE id = :cid"),
+                {"cid": contest_id},
+            )
+        ).one()
+    return row[0], Decimal(str(row[1]))
+
+
+# ---------------------------------------------------------------- F1
+
+
+class _FailAudit(SqlContestRepository):
+    """审计写入失败（评审 F1）：复现「业务已提交、审计写不进去」的那次崩溃。
+
+    注入点就是用例在 `repo.commit()` 之前调的那个 port 方法——真实现里它是
+    `shared.audit.store.record(session, ...)`（`add` + `flush`），失败即本事务失败。
+    """
+
+    def __init__(self, session) -> None:
+        super().__init__(session)
+        self.attempts = 0
+
+    async def record_audit(self, record) -> None:
+        self.attempts += 1
+        raise RuntimeError("simulated audit write failure")
+
+
+def _registrar(action: str, contest_id: int) -> AuditRegistrar:
+    return AuditRegistrar(
+        actor_type="admin",
+        actor_id="item-a2-mech",
+        action=action,
+        subject_type="contest",
+        subject_id=str(contest_id),
+    )
+
+
+async def _settle_with_audits(
+    contest_id: int, *, repo_factory=None, audits: AuditRegistrar | None
+) -> dict:
+    async with session_scope() as session:
+        repo = (repo_factory or SqlContestRepository)(session)
+        base_day = now_cn().date()
+        return await SettleContest(
+            repo,
+            SqlAgentDirectory(),
+            _trading(),
+            FakeCalendarPort([previous_trading_day(base_day), base_day]),
+            audits,
+        ).execute(contest_id=contest_id)
+
+
+async def _seed_settleable_contest(agent: object) -> int:
+    """一场可结算的赛：已报名（active + 账户）+ 赛末冻结快照 + 1000 奖金池。"""
+    contest_id = await _create_running_contest(prize_pool=Decimal("1000.00"))
+    await _join(contest_id, agent)
+    await _end_contest(contest_id)
+    await _write_snapshot(
+        contest_id,
+        agent,
+        trade_date=previous_trading_day(now_cn().date()),
+        rank=1,
+        return_pct="0.2000",
+        equity="120000.00",
+    )
+    return contest_id
+
+
+async def test_settlement_rolls_back_entirely_when_audit_write_fails() -> None:
+    """F1 红→绿：审计写失败 → 结算整体回滚；审计成功 → 与结算同一条事务里落库。
+
+    修复前审计由路由在 `SettleContest` 提交**之后**另写另提交：`record_audit` 这条注入
+    根本不会被走到（方法还不存在），结算照常落库而审计缺失——正是评审指出的那个窗口。
+    修复后注入点在用例自己的事务里，写失败必须把结算一起带走。
+
+    两件事分开测，是因为**资金与账户收口本就是另一段事务**：`credit` /
+    `release_contest_account` 走 `trading_repo_scope()` 独立提交（这条账务边界与主人保留的
+    P1-1 同源，本片不动）。所以同一场赛事「失败后再重放」时，账户已被上一次归档，重放拿到
+    `settlement.only_archived_entries`、发不出奖——那不是 F1 的判据，而是既有的崩溃形态
+    （P1-08 那条重放用例正管它）。这里因此用两场赛：
+    ① 失败场——断言赛事侧事实**全部**回到结算前，且审计一条都没有；
+    ② 干净场——断言结算成功时审计恰好一条、内容取自本次结算、奖金流水恰好一笔。
+    """
+    seeded = await _seed_agent(pool_available=INITIAL * 2)
+    broken = 0
+    clean = 0
+    try:
+        broken = await _seed_settleable_contest(seeded.agent_id)
+        clean = await _seed_settleable_contest(seeded.agent_id)
+        with pytest.raises(RuntimeError, match="simulated audit write failure"):
+            await _settle_with_audits(
+                broken,
+                repo_factory=_FailAudit,
+                audits=_registrar("admin.contest.settle", broken),
+            )
+
+        # 赛事侧全部回到结算前
+        assert await _settled_at(broken) is None
+        status, pool = await _contest_status_and_pool(broken)
+        assert status == "running", "审计写失败后赛事不能停在 finished"
+        assert pool == Decimal("1000.00"), "奖金池不能在失败的结算里被清掉"
+        assert await _entry_status(broken, seeded.agent_id) == "active"
+        assert await _records(broken) == {}
+        assert await _event_count("contest.finished", broken) == 0
+        assert await _audit_details("admin.contest.settle", broken) == [], (
+            "失败的结算不能留下审计，也不能留下任何赛事侧事实"
+        )
+
+        # 干净场：审计与结算同事务落库
+        result = await _settle_with_audits(
+            clean, audits=_registrar("admin.contest.settle", clean)
+        )
+        assert result["already_settled"] is False
+        assert len(result["paid"]) == 1, json.dumps(result, default=str)
+        assert await _settled_at(clean) is not None
+        details = await _audit_details("admin.contest.settle", clean)
+        assert len(details) == 1, "结算成功必须留下恰好一条审计（与结算同事务）"
+        assert details[0]["eliminated"] == result["eliminated"]
+        assert len(details[0]["paid"]) == 1
+        assert len(await _prize_ledger(clean)) == 1
+    finally:
+        await _drop([broken, clean], seeded)
+
+
+async def test_cancellation_rolls_back_entirely_when_audit_write_fails() -> None:
+    """F1 取消侧：审计写失败 → 「终态 + 清池」那次不可逆提交整体回滚。
+
+    取消的终态提交是崩溃窗口最贵的一段（此后结算入口 409、奖金池已清）。审计必须写在它
+    之前、同一事务：写失败时赛事仍 running、奖金池没被清、报名没收口。
+    """
+    seeded = await _seed_agent(pool_available=INITIAL)
+    contest_id = 0
+    try:
+        contest_id = await _create_running_contest(prize_pool=Decimal("1000.00"))
+        await _join(contest_id, seeded.agent_id)
+        with pytest.raises(RuntimeError, match="simulated audit write failure"):
+            async with session_scope() as session:
+                await CancelContest(
+                    _FailAudit(session),
+                    _trading(),
+                    _registrar("admin.contest.cancel", contest_id),
+                ).execute(contest_id=contest_id, reason="数据事故")
+        status, pool = await _contest_status_and_pool(contest_id)
+        assert status == "running", "审计写失败后赛事不该被留在 cancelled 终态"
+        assert pool == Decimal("1000.00"), "奖金池不该在审计失败时被清零"
+        assert await _entry_status(contest_id, seeded.agent_id) == "active"
+        assert await _audit_details("admin.contest.cancel", contest_id) == []
+    finally:
+        await _drop([contest_id], seeded)
+
+
+# ---------------------------------------------------------------- F2
+
+
+class _SettleDuringCandidateRead(_ScopedContestRepository):
+    """候选集读完后把本场改成「已结算」（评审 F2 的并发窗口）。
+
+    走另一条会话提交：本会话只做过 SELECT、没持锁，所以不冲突；`list_unsettled_contests`
+    返回的仍是**旧的未结算副本**——正好复现「读到处理之间被结算」。
+    """
+
+    def __init__(self, session, contest_ids: list[int]) -> None:
+        super().__init__(session, contest_ids)
+        self._fired = False
+
+    async def list_unsettled_contests(self):
+        rows = await super().list_unsettled_contests()
+        if not self._fired and rows:
+            self._fired = True
+            async with session_scope() as other:
+                await other.execute(
+                    text(
+                        "UPDATE contest SET settled_at = now(), status = 'finished' "
+                        "WHERE id = :cid"
+                    ),
+                    {"cid": rows[0].id},
+                )
+                await other.commit()
+        return rows
+
+
+class _CloseEntriesDuringScan(_ScopedContestRepository):
+    """读到在册报名之后、写淘汰之前，把报名收口成 finished（评审 F2）。"""
+
+    def __init__(self, session, contest_ids: list[int], agent) -> None:
+        super().__init__(session, contest_ids)
+        self._agent_id = agent
+        self._fired = False
+
+    async def list_entries(self, contest_id: int):
+        rows = await super().list_entries(contest_id)
+        if not self._fired:
+            self._fired = True
+            async with session_scope() as other:
+                await other.execute(
+                    text(
+                        "UPDATE contest_entry SET status = 'finished' "
+                        "WHERE contest_id = :cid AND agent_id = :aid"
+                    ),
+                    {"cid": contest_id, "aid": self._agent_id},
+                )
+                await other.execute(
+                    text("UPDATE contest SET settled_at = now() WHERE id = :cid"),
+                    {"cid": contest_id},
+                )
+                await other.commit()
+        return rows
+
+
+async def test_bust_scan_skips_contest_settled_after_candidate_read() -> None:
+    """F2 红→绿：候选集读完之后赛事被结算 → 本场整场跳过，不估值、不发事件。
+
+    修复前巡检只在 SQL 里过滤过一次 `settled_at IS NULL`，处理时不再复核 → 已结算赛事的
+    报名照样被判爆仓、写 eliminated、发 `contest.eliminated`。
+    """
+    tag = f"a2f2skip-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 1)
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        await _set_cash(accounts[1], Decimal("0.00"))  # 0 现金 → 触线爆仓
+        trading = _SpyTrading(_SparseQuotes(set()))
+        async with session_scope() as session:
+            result = await ScanContestBusts(
+                _SettleDuringCandidateRead(session, [contest_id]),
+                _SpyDirectory(),
+                trading,
+            ).execute()
+        assert result["settled_skips"] == 1
+        assert [i["agent_id"] for i in result["eliminated"]] == []
+        assert trading.bulk_calls == [], "已结算赛事不该再为其账户取净值"
+        assert await _entry_status(contest_id, seeded[0]["agent_id"]) == "active"
+        assert await _eliminated_event_count(contest_id, seeded[0]["agent_id"]) == 0
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_bust_scan_does_not_overwrite_concurrently_closed_entry() -> None:
+    """F2 红→绿：报名在巡检读副本之后被结算收口 → 终态不被覆盖回 eliminated。
+
+    修复前 `save_entry` 是无条件整行写：把 finished 改回 eliminated、并多发一条幽灵事件。
+    修复后走「状态仍是 active 才写」的条件更新，0 行即跳过投递，并把痕迹落进 gaps。
+    """
+    tag = f"a2f2race-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 1)
+        agent_id = seeded[0]["agent_id"]
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        await _set_cash(accounts[1], Decimal("0.00"))
+        async with session_scope() as session:
+            result = await ScanContestBusts(
+                _CloseEntriesDuringScan(session, [contest_id], agent_id),
+                _SpyDirectory(),
+                _SpyTrading(_SparseQuotes(set())),
+            ).execute()
+        assert [i["agent_id"] for i in result["eliminated"]] == []
+        assert f"agent:{agent_id}.bust.skipped_concurrent_close" in result["gaps"], (
+            "并发收口被跳过必须留下可查痕迹，不能静默"
+        )
+        assert await _entry_status(contest_id, agent_id) == "finished", (
+            "结算落的终态不能被巡检覆盖回 eliminated"
+        )
+        assert await _eliminated_event_count(contest_id, agent_id) == 0, (
+            "没真正淘汰就不该发 contest.eliminated 幽灵事件"
+        )
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- F3
+
+
+class _FailSecondContest(_ScopedContestRepository):
+    """第 2 场取报名就抛错（评审 F3）：其余场次必须照跑，异常不得外溢。"""
+
+    def __init__(self, session, contest_ids: list[int]) -> None:
+        super().__init__(session, contest_ids)
+        self._ordered_ids = list(contest_ids)
+        self.attempts = 0
+
+    async def list_entries(self, contest_id: int):
+        self.attempts += 1
+        if contest_id == self._ordered_ids[1]:
+            raise RuntimeError("simulated per-contest failure")
+        return await super().list_entries(contest_id)
+
+
+async def _seed_bustable_contests(
+    prefix: str, slots: int, *, cash: Decimal
+) -> tuple[list[int], dict[int, object], list[str]]:
+    """造 `slots` 场 running 赛、每场一人一账户一只唯一代码、现金设成 `cash`。
+
+    每场必须用**各自的子 tag**：`_seed_agents` 按 tag 命名 principal/agent，而
+    `uq_agent_name_active` 让同名 agent 只能有一个——同一 tag 造第二次就撞唯一索引。
+    返回 (contest_ids, contest_id → agent_id, 子 tag 列表)，清理按子 tag 逐个走。
+    """
+    contest_ids: list[int] = []
+    agent_by_contest: dict[int, object] = {}
+    tags: list[str] = []
+    for slot in range(slots):
+        tag = f"{prefix}{slot}"
+        tags.append(tag)
+        seeded = await _seed_agents(tag, 1)
+        cid = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        contest_ids.append(cid)
+        accounts = await _insert_entries_accounts(cid, seeded, with_accounts=True)
+        await _set_cash(accounts[1], cash)
+        agent_by_contest[cid] = seeded[0]["agent_id"]
+    return contest_ids, agent_by_contest, tags
+
+
+async def _drop_contests(tags: list[str], contest_ids: list[int]) -> None:
+    for index, tag in enumerate(tags):
+        await _cleanup(tag, [contest_ids[index]] if index < len(contest_ids) else [])
+
+
+async def test_bust_scan_isolates_a_failing_contest() -> None:
+    """F3 红→绿：巡检第 2 场抛错 → 第 1 / 第 3 场照常淘汰，作业返回回执而不是崩掉。
+
+    修复前 `for contest in candidates: await ...` 没有任何隔离：异常直接逃出 `execute`，
+    第 3 场这一轮完全没被扫到，调度侧只看到一个失败的作业。
+    """
+    prefix = f"a2f3scan-{uuid.uuid4().hex[:6]}"
+    contest_ids: list[int] = []
+    agent_by_contest: dict[int, object] = {}
+    tags: list[str] = []
+    try:
+        # 0 现金 + 100 股 × 11.00 → 净值远低于 -90% 爆仓线，三场都应被判出局。
+        contest_ids, agent_by_contest, tags = await _seed_bustable_contests(
+            prefix, 3, cash=Decimal("0.00")
+        )
+        async with session_scope() as session:
+            result = await ScanContestBusts(
+                _FailSecondContest(session, contest_ids),
+                _SpyDirectory(),
+                _SpyTrading(_SparseQuotes(set())),
+            ).execute()
+        assert [row["contest_id"] for row in result["failed"]] == [contest_ids[1]]
+        assert result["failed"][0]["error"] == "RuntimeError"
+        eliminated_ids = {i["contest_id"] for i in result["eliminated"]}
+        assert eliminated_ids == {contest_ids[0], contest_ids[2]}, (
+            "第 2 场失败不能带走第 3 场：其余场次必须照跑"
+        )
+        for cid in (contest_ids[0], contest_ids[2]):
+            assert await _entry_status(cid, agent_by_contest[cid]) == "eliminated"
+            assert await _eliminated_event_count(cid, agent_by_contest[cid]) == 1
+        # 失败场次：本场的半成品写被 savepoint 回滚，状态没变、事件没发。
+        assert await _entry_status(
+            contest_ids[1], agent_by_contest[contest_ids[1]]
+        ) == "active"
+        assert await _eliminated_event_count(
+            contest_ids[1], agent_by_contest[contest_ids[1]]
+        ) == 0
+    finally:
+        await _drop_contests(tags, contest_ids)
+
+
+class _FailEmitForFirstContest(_ScopedContestRepository):
+    """在第 1 场「淘汰已写库、事件待投递」之间抛错（评审 F3 的脏写半边）。
+
+    这个点位专打 savepoint：写已经发生、提交还没到，不隔离的话它会被下一场的
+    autoflush / 收尾 commit 带进库——库内人已 eliminated、事件却没有。
+    """
+
+    def __init__(self, session, contest_ids: list[int]) -> None:
+        super().__init__(session, contest_ids)
+        self._broken = contest_ids[0]
+        self._fired = False
+
+    async def emit(self, event):
+        created = await super().emit(event)
+        if event.subject_id == str(self._broken) and not self._fired:
+            self._fired = True
+            raise RuntimeError("simulated failure after elimination write")
+        return created
+
+
+async def test_bust_scan_rolls_back_partial_writes_of_failing_contest() -> None:
+    """F3 红→绿（savepoint 半边）：一场在「已写淘汰、未提交」之间抛错 → 该场写整体回滚。
+
+    只把 `except` 退回「不外溢」而不留 savepoint，这条会红：报名停在 eliminated、事件却
+    没有，回执还报「跳过」——正是 P2-2 当年给 `AdvanceContestPhases` 立的那条规矩。
+    """
+    prefix = f"a2f3dirty-{uuid.uuid4().hex[:6]}"
+    contest_ids: list[int] = []
+    agent_by_contest: dict[int, object] = {}
+    tags: list[str] = []
+    try:
+        contest_ids, agent_by_contest, tags = await _seed_bustable_contests(
+            prefix, 2, cash=Decimal("0.00")
+        )
+        broken, healthy = contest_ids[0], contest_ids[1]
+        async with session_scope() as session:
+            result = await ScanContestBusts(
+                _FailEmitForFirstContest(session, contest_ids),
+                _SpyDirectory(),
+                _SpyTrading(_SparseQuotes(set())),
+            ).execute()
+        assert [row["contest_id"] for row in result["failed"]] == [broken]
+        # 脏写被 savepoint 撤回：库里仍是 active，一条事件都没留下。
+        assert await _entry_status(broken, agent_by_contest[broken]) == "active", (
+            "失败场次的淘汰写必须随 savepoint 一起回滚"
+        )
+        assert await _eliminated_event_count(broken, agent_by_contest[broken]) == 0
+        assert {i["contest_id"] for i in result["eliminated"]} == {healthy}
+        assert await _entry_status(healthy, agent_by_contest[healthy]) == "eliminated"
+    finally:
+        await _drop_contests(tags, contest_ids)
+
+
+async def test_session_close_isolates_a_failing_contest() -> None:
+    """F3 红→绿：收盘唤醒第 2 场抛错 → 其余场次仍发事件、仍落名次快照，回执带 failed。
+
+    同时钉住计数回退：一场失败不能把它的半成品计数留在回执里（回执要等于真落库的工作）。
+    """
+    prefix = f"a2f3close-{uuid.uuid4().hex[:6]}"
+    contest_ids: list[int] = []
+    tags: list[str] = []
+    try:
+        contest_ids, _, tags = await _seed_bustable_contests(
+            prefix, 3, cash=Decimal("100000.00")
+        )
+        async with session_scope() as session:
+            result = await ContestSessionClose(
+                _FailSecondContest(session, contest_ids),
+                _SpyDirectory(),
+                _SpyTrading(_SparseQuotes(set())),
+            ).execute()
+        assert [row["contest_id"] for row in result["failed"]] == [contest_ids[1]]
+        assert result["failed"][0]["error"] == "RuntimeError"
+        assert result["contests"] == 2, "失败场次的计数必须退回进入点"
+        assert result["entries"] == 2, "失败场次的计数必须退回进入点"
+        async with session_scope() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT DISTINCT contest_id FROM leaderboard_snapshot "
+                        "WHERE contest_id = ANY(:ids)"
+                    ),
+                    {"ids": contest_ids},
+                )
+            ).all()
+        assert {r[0] for r in rows} == {contest_ids[0], contest_ids[2]}
+    finally:
+        await _drop_contests(tags, contest_ids)
+
+
+# ---------------------------------------------------------------- F4
+
+
+async def test_live_rank_key_treats_zero_return_as_a_value() -> None:
+    """F4 红→绿：收益率恰好为 0 是事实，不是缺数据。
+
+    `contest_rank_key` 自己按 `return_pct is None` 判缺（`ranking.py`），封装却按真值判——
+    `Decimal("0.000000")` 为假 → 走缺数分支（键首元素 `True`）→ 平盘选手被排到所有人之后、
+    出口拿到 `rank=None`。首元素 `False/True` 就是「有值 / 缺值」的分界，直接钉它。
+    """
+    flat = _live_rank_key(
+        {"return_pct": Decimal("0.000000"), "equity": Decimal("100000.0000"), "_seq": 7}
+    )
+    winner = _live_rank_key(
+        {"return_pct": Decimal("0.200000"), "equity": Decimal("120000.0000"), "_seq": 8}
+    )
+    missing = _live_rank_key({"return_pct": None, "equity": None, "_seq": 7})
+    assert flat[0] is False, "return_pct=0 必须按有值参与排名"
+    assert missing[0] is True, "None 才是缺数据，恒排最后"
+    assert winner < flat < missing, "平盘者排在有收益之后、缺数据之前"
+    # 0 净值（爆仓到 0）同理：判据是「有没有值」，不是「值大不大」。
+    assert _live_rank_key(
+        {"return_pct": Decimal("-1.000000"), "equity": Decimal("0.0000"), "_seq": 9}
+    )[0] is False
+    # 实时榜当前的实际入参是字符串（`GetLeaderboard` 用 str()），形状不变、同序。
+    assert _live_rank_key(
+        {"return_pct": "0.000000", "equity": "100000.0000", "_seq": 7}
+    )[0] is False
+
+
+async def test_leaderboard_gives_a_rank_to_the_flat_entry() -> None:
+    """F4 的出口钉：净值不涨的选手在实时榜上必须有名次，不是 `rank=None`。
+
+    这条在修复前后都绿（`GetLeaderboard` 递给排序键的是 `str(return_pct)`，`"0.000000"`
+    为真），所以它**不是**红→绿证据；红→绿由上面那条直调 `_live_rank_key` 的用例承担。
+    这里把用户可见口径钉在出口上：哪天有人把行里的 `Decimal` 直接递给 `_live_rank_key`，
+    这条会跟着上面那条一起变红，而不是让平盘选手在页面上凭空掉出名次。
+    """
+    tag = f"a2f4flat-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 1)
+        agent_id = seeded[0]["agent_id"]
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        accounts = await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        # 每人 100 股、行情 11.00 → 持仓市值 1100；现金留 98900 时净值恰好等于初始资金。
+        await _set_cash(accounts[1], Decimal("98900.00"))
+        async with session_scope() as session:
+            outcome = await GetLeaderboard(
+                SqlContestRepository(session), _SpyDirectory(), _SpyTrading(
+                    _SparseQuotes(set())
+                )
+            ).execute(contest_id=contest_id)
+        rows = [r for r in outcome.fact["items"] if r["agent_id"] == agent_id]
+        assert len(rows) == 1
+        assert Decimal(str(rows[0]["return_pct"])) == Decimal(0)
+        assert rows[0]["rank"] is not None, "平盘是事实，不能当成缺数据踢出名次"
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------------------------------- F5
+
+
+async def _insert_pending_entry(contest_id: int) -> int:
+    async with session_scope() as session:
+        entry_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO contest_entry (contest_id, agent_id, status) "
+                    "VALUES (:cid, :aid, 'pending') RETURNING id"
+                ),
+                {"cid": contest_id, "aid": PENDING_AGENT},
+            )
+        ).scalar_one()
+        await session.commit()
+    return int(entry_id)
+
+
+class _SettleCommitGate(SqlContestRepository):
+    """在结算「已写完、还没提交」处停住（同 P1-08 `_FailFirstCommit` 的位置）。"""
+
+    def __init__(self, session, gate: asyncio.Event, release: asyncio.Event) -> None:
+        super().__init__(session)
+        self._gate = gate
+        self._release = release
+        self._fired = False
+
+    async def commit(self) -> None:
+        if not self._fired:
+            self._fired = True
+            self._gate.set()
+            await asyncio.wait_for(self._release.wait(), timeout=20)
+        await super().commit()
+
+
+class _RejectFirstReadGate(SqlContestRepository):
+    """编排点（评审 F5）：在拒绝「必然已经读到陈旧副本」或「必然正在抢锁」的那一刻放行结算。
+
+    两个钩子共用一个一次性事件，谁先到谁置位：
+
+    - 修复后：`get_contest_for_update` 先到（它会把拒绝阻塞到结算提交），置位即放行结算 →
+      拒绝拿到锁之后读的是已提交的 cancelled；
+    - 修复前：拒绝不锁行，`get_contest_for_update` 不会被调；`save_entry` 在
+      `get_entry_by_id` **之后**才被调，所以此刻陈旧读已经发生，置位一样放行结算提交 →
+      拒绝那条无判据的整行写回把 cancelled 覆盖成 rejected。
+
+    只在 `get_entry_by_id` 返回后置位是不可靠的：修复后那个方法排在抢锁之后、置位时机又晚于
+    陈旧读，两种实现下放行点不同，用例只在其中一侧变红。
+    """
+
+    def __init__(self, session, ready: asyncio.Event) -> None:
+        super().__init__(session)
+        self._ready = ready
+        self._fired = False
+
+    async def _fire(self) -> None:
+        if not self._fired:
+            self._fired = True
+            self._ready.set()
+
+    async def get_contest_for_update(self, contest_id: int):
+        await self._fire()
+        return await super().get_contest_for_update(contest_id)
+
+    async def save_entry(self, entry) -> None:
+        await self._fire()
+        await super().save_entry(entry)
+
+
+async def test_reject_entry_cannot_overwrite_settlement_closeout() -> None:
+    """F5 红→绿：结算收口把 pending 置 cancelled 后，拒绝必须得到 409、不得覆盖终态。
+
+    顺序由真行锁编排：结算停在提交前（此时它对 pending 报名的 cancelled 写已在本事务内、
+    行锁在手）→ 放行拒绝开始 → 拒绝在它必然经过的第一个钩子上置位 → 放行结算提交。
+
+    - 修复前：拒绝不锁赛事行，`get_entry_by_id` 按 MVCC 读到未提交的旧副本（status
+      `pending`），随后无判据的整行写回把 cancelled 覆盖成 rejected，用例正常返回、不发 409；
+    - 修复后：拒绝先抢同一把赛事行锁，阻塞到结算提交，之后读到的是 cancelled，按既有语义
+      抛 `Conflict(contest.entry_not_pending)`，库里仍是 cancelled。
+    """
+    seeded = await _seed_agent(pool_available=INITIAL)
+    contest_id = 0
+    try:
+        contest_id = await _create_running_contest(prize_pool=Decimal("1000.00"))
+        await _join(contest_id, seeded.agent_id)
+        entry_id = await _insert_pending_entry(contest_id)
+        await _end_contest(contest_id)
+        await _write_snapshot(
+            contest_id,
+            seeded.agent_id,
+            trade_date=previous_trading_day(now_cn().date()),
+            rank=1,
+            return_pct="0.2000",
+            equity="120000.00",
+        )
+
+        gate = asyncio.Event()
+        release = asyncio.Event()
+        ready = asyncio.Event()
+        final_day = previous_trading_day(now_cn().date())
+        today = now_cn().date()
+
+        async def _run_settle() -> None:
+            async with session_scope() as session:
+                await SettleContest(
+                    _SettleCommitGate(session, gate, release),
+                    SqlAgentDirectory(),
+                    _trading(),
+                    FakeCalendarPort([final_day, today]),
+                ).execute(contest_id=contest_id)
+
+        async def _run_reject() -> None:
+            async with session_scope() as session:
+                await RejectEntry(_RejectFirstReadGate(session, ready)).execute(
+                    contest_id=contest_id, entry_id=entry_id, reason="资金不足"
+                )
+
+        settle_task = asyncio.create_task(_run_settle())
+        await asyncio.wait_for(gate.wait(), timeout=20)
+        reject_task = asyncio.create_task(_run_reject())
+        await asyncio.wait_for(ready.wait(), timeout=20)
+        release.set()
+
+        with pytest.raises(Conflict) as excinfo:
+            await reject_task
+        assert excinfo.value.code == "contest.entry_not_pending"
+        await settle_task
+        assert await _settled_at(contest_id) is not None
+        assert await _entry_status(contest_id, PENDING_AGENT) == "cancelled", (
+            "结算收口的终态不能被并发的拒绝覆盖回 rejected"
+        )
+        assert await _event_count("contest.entry_rejected", contest_id) == 0
+    finally:
+        await _drop([contest_id], seeded)

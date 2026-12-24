@@ -2,7 +2,7 @@
 title: 比赛赛制参数化
 aliases: [Contest Config, 赛制]
 status: stable
-updated: 2026-12-14
+updated: 2026-12-25
 tags: [doc/spec, domain/competition]
 code_anchor: [backend/app/competition]
 ---
@@ -209,6 +209,12 @@ draft → published → applying → running → settling → finished → archi
   `contest.entry_approved`（P1）。
   资金不足 `409 contest.insufficient_funds`，entry 保持 pending。
 - `POST .../reject`：entry 置 `rejected`（不扣费），发 `contest.entry_rejected`（P1）。
+  **拒绝与审批抢同一把 `contest` 行锁**（A2 评审 F5，2026-12-25）：旧实现只按
+  `entry_id` 取数、不锁赛事行，能在结算收口把 pending 置成 `cancelled` 之后，把自己那份
+  MVCC 陈旧副本写回 `rejected`——终态被静默覆盖、回执与库里不一致。现在 `RejectEntry`
+  入口先 `get_contest_for_update`（持到 commit），被收口的报名按既有语义得到
+  `409 contest.entry_not_pending`，不会二次改写。**没有**因此加「相位闸门」：
+  拒绝的准入条件仍是「状态为 pending」这一条，改动只关掉竞态窗口，不改变可拒绝的时机。
 - pending 阶段 agent 可 `cancel` 撤回，无退款、无奖金池变动；已 active 的取消把报名费退回**用户本金池**（item 371），并把比赛本金全额回流（item 373）。
 - 报名期结束（进入 `running`）后不再接受审批，避免赛中补人。
 
@@ -378,6 +384,16 @@ draft → published → applying → running → settling → finished → archi
   **追溯说明**：规则变更前已写入的 `leaderboard_snapshot` 行原样保留（不回填、不重算），
   「已定格但未结算」的赛事在结算/冻结榜读数时按新键重排名，名次可能与赛期当时实时榜不同；
   已结算赛事的 `agent_record` 是幂等锚点（`settled_at` 非空即短路），不会被追溯改写。
+- **排序键的「缺数据」判据是 `is None`，不是真值**（A2 评审 F4，2026-12-25）：
+  `contest_rank_key` 只在 `return_pct is None` 时走缺数分支，而实时榜的封装
+  `_live_rank_key` 过去写成 `if row["return_pct"]`——**收益率恰好为 0（平盘）会被当成缺数据**，
+  该选手被排到所有人之后、出口拿到 `rank=None`。现在两处都按 `is not None` 判（`equity`
+  一并改口径：0 净值同样是事实；它在键里与 None 量化后同值，所以那一处改的是判据一致性，
+  不改变当前排序结果）。**当前可见行为没有变化**：`GetLeaderboard` 递给封装的是
+  `str(return_pct)`，`"0.000000"` 为真，所以这条是按契约修正、把坑填平，防的是以后有人把
+  行里的 `Decimal` 直接递进来。护栏：`tests/test_contest_a2_mech_db.py` 的
+  `test_live_rank_key_treats_zero_return_as_a_value`（注入判据退回真值即红）+
+  `test_leaderboard_gives_a_rank_to_the_flat_entry`（钉住「平盘者占名次」这个出口口径）。
 - **排名与战绩只认在赛状态**（审计 P2-01）：`entry.status in (active, eliminated, finished)` 才占名次、
   参与发奖、写 `agent_record`。已取消 / 拒绝 / 待审批 / 退赛的报名在实时榜单与冻结榜单里都不出行——
   取消后账户已归档（净值 0），过去会被当成 -100% 爆仓排进榜尾。
@@ -433,6 +449,25 @@ draft → published → applying → running → settling → finished → archi
   只有报名费流水、没有账户/没有 entry 的「费用滞留」（扣费已提交、建户未发生的崩溃窗口）
   不在本脚本扫描范围（它按账户出发）：重试会按业务键净额/差额自愈，不再重试的滞留按
   `capital_transfer.dedupe_key = contest:{id}:entry:{agent}:*` 人工追。
+- **结算 / 取消的审计与业务状态同事务**（A2 评审 F1，2026-12-25）：旧形态是
+  `SettleContest` / `CancelContest` 先 `repo.commit()`，路由再 `audit_record(session, ...)`
+  并**二次** `session.commit()`——进程落在这两次提交之间崩溃，赛事已 `settled_at` / 已
+  `cancelled`（不可逆），审计行却永远没写，操作者身份（谁点的、理由是什么）永久丢失、
+  事后无法追责。现在路由只组装审计内容（`application/audit.py:AuditRegistrar`），落库由
+  用例在**自己那次提交之前**通过 `repo.record_audit()` 完成：审计写不进去就整笔业务回滚，
+  不留「已落库但无审计」的窗口，也不做事后补偿。落点：
+  结算取 `settled_at` 写入所在的那次提交（已结算重放路径同口径）；取消取「entry 终态 +
+  赛事 cancelled + 奖金池清零」那次提交（清池不可逆，审计必须在它之前）。
+  **审计 detail 的一处口径变化**：取消审计不再带 `refunded`——退费发生在终态提交之后的
+  补偿事务里，写审计那一刻它还不是事实；改带 `entries` / `cancelled_entries` /
+  `refund_targets`，退费结果仍由 `contest.cancelled` 事件承载。结算审计的 detail 键集不变
+  （`paid` / `eliminated` + 豁免相关键）。
+  **已知边界（不是本片引入、本片不动）**：奖金入账与比赛账户收口走
+  `trading_repo_scope()`，是各自独立提交的事务，所以「审计失败 → 结算回滚」时那两笔资金
+  动作已经在自己的事务里落地；这条账务边界与主人保留的 P1-1 同源，重放收敛性由 P1-08 的
+  `test_settlement_replay_does_not_pay_different_agents` 钉住。
+  护栏：`tests/test_contest_a2_mech_db.py::test_settlement_rolls_back_entirely_when_audit_write_fails`
+  与 `test_cancellation_rolls_back_entirely_when_audit_write_fails`（把审计退回提交之后即红）。
 - 仍未做：`max_entries` 限制、`invite` 邀请码流程、违规处置（`violation_policy`）。
 
 ### 收口一致性、账户闸门与报名资金口径（Orca 跟踪项 109，2026-12-12）
@@ -638,4 +673,27 @@ draft → published → applying → running → settling → finished → archi
   投 `contest.eliminated`（P0，dedupe `elim:{contest}:{agent}`）。
   **不强平、不禁单、不冻结账户**——这些是交易域 mandate 的事，本巡检不越界。
 - 幂等：只扫 ACTIVE 报名行，已淘汰的自然跳过；重复扫描不重复发事件。
+- **与结算并发时不覆盖终态**（A2 评审 F2，2026-12-25）：候选集是一次性批量读的，「读到某场
+  → 处理该场」之间结算可能已经提交，旧写法把巡检那份陈旧报名副本**无条件整行写回**，会把
+  结算落的 `finished` / `cancelled` 覆盖回 `eliminated`，并多发一条幽灵
+  `contest.eliminated`。两道防护同时上：
+  ① 淘汰写入走 `repo.save_entry_status_if(..., expected=active)`——判据与写入是同一条
+  `UPDATE ... WHERE status='active'` 的原子动作，返回 0 行即视为被并发收口，**跳过事件投递**，
+  并在回执 `gaps` 里留一条 `agent:{id}.bust.skipped_concurrent_close`（不静默）；
+  ② 动每场报名前用 `repo.is_contest_settled()` 重读 `settled_at`，已收口就**整场跳过**
+  （不估值、不写状态、不发事件），回执新增 `settled_skips` 计数。
+  重读必须走原生 SQL 标量、不能用 ORM 再查一次：同一 session 里未过期的内存属性不会被新值
+  覆盖（身份映射），那样重读形同无效。
+- **逐场故障隔离**（A2 评审 F3，2026-12-25；同 `AdvanceContestPhases` 的 P2-2 口径）：
+  爆仓巡检与盘前 / 盘后唤醒作业过去都是裸 `for` + 裸 `await`，一场取数或写库抛错就让后面
+  所有场次这一轮完全没跑、异常还逃出作业（调度侧只看到一个失败任务）。现在每场包
+  `repo.savepoint()` + `except`：本场的半成品写回滚到进入点、异常只记日志并进回执
+  `failed`（`[{contest_id, error}]`），不外溢；盘前 / 盘后另把该场的计数与 `gaps` 一起退回
+  进入点，回执只反映真正提交的工作。`scanned_contests` 仍是「本轮尝试过的 running 场数」，
+  口径不变（失败场也算尝试过，靠 `failed` 区分）。
+  护栏：`tests/test_contest_a2_mech_db.py` 的
+  `test_bust_scan_does_not_overwrite_concurrently_closed_entry` /
+  `test_bust_scan_skips_contest_settled_after_candidate_read` /
+  `test_bust_scan_isolates_a_failing_contest` / `test_session_close_isolates_a_failing_contest`
+  （逐条把修复点退回旧写法即红）。
 - 见 `docs/proposal-bust-scan.md`。

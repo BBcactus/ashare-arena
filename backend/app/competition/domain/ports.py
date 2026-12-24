@@ -17,7 +17,9 @@ from app.competition.domain.models import (
     ContestEntry,
     ContestRankRecord,
     ContestStatus,
+    EntryStatus,
 )
+from app.shared.audit.records import AuditRecord
 from app.shared.events.domain.models import NewEvent
 
 
@@ -171,6 +173,37 @@ class ContestRepositoryPort(Protocol):
         ...
     async def save_entry(self, entry: ContestEntry) -> None: ...
 
+    async def save_entry_status_if(
+        self,
+        entry_id: int | None,
+        *,
+        expected: EntryStatus,
+        status: EntryStatus,
+        eliminated_at: datetime | None = None,
+        reason: str | None = None,
+    ) -> int:
+        """条件更新报名行的状态三列（`UPDATE ... WHERE id = ? AND status = ?`），返回受影响行数。
+
+        爆仓巡检读到的报名副本可能已被结算/取消收口（finished / cancelled）：整行
+        无条件写回会把终态覆盖回 eliminated 并多发一条 `contest.eliminated` 幽灵事件
+        （评审 F2）。判据与写入是同一条 SQL 的原子动作——0 行即视为被并发收口，
+        调用方跳过事件投递。实现按 SQL 行数返回，不受会话身份映射影响。
+
+        目标值显式入参而不是「先改实体再存」：改过的 ORM 实体在下次 flush 时无条件
+        整行写回（autoflush 会抢在条件更新之前把旧判定刷掉），那样条件形同不存在。
+        `status` / `eliminated_at` / `reason` 三列总是一起写，调用方给全。
+        """
+        ...
+
+    async def is_contest_settled(self, contest_id: int) -> bool:
+        """该赛事是否已结算收口（`settled_at` 非空）。走原生 SQL 标量读，不经 ORM 身份映射。
+
+        候选集是一次性批量读的（`list_unsettled_contests`），读到与处理之间结算可能已
+        提交（评审 F2）：ORM 再查同一行时，未过期的内存属性不会被新值覆盖，重读形同无效。
+        巡检在动每场报名前用它复核，已收口就整场跳过。
+        """
+        ...
+
     async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
         """本场已下发的通知（`contest.announced` 事件），按下发先后；同人可有多个主动推送批次。"""
         ...
@@ -202,6 +235,15 @@ class ContestRepositoryPort(Protocol):
         不隔离的脏写会被下一场的 autoflush/commit 带进库——库内已开赛、
         `status_changed` 已投、`announce` 却没有，回执还报「跳过」。实现用
         SAVEPOINT（`session.begin_nested()`）即可，提交语义不变。
+        """
+        ...
+
+    async def record_audit(self, record: AuditRecord) -> None:
+        """在调用方事务内追加一条审计（不提交，评审 F1）。
+
+        结算 / 取消的审计必须与业务状态同事务：旧形态「用例提交 → 路由写审计再提交」
+        留了一个崩溃窗口，业务已落库而操作者身份永久丢失。把落库动作收到 port 上，
+        用例在 `commit()` 之前调用，审计写失败就整笔回滚，不允许事后补偿。
         """
         ...
 

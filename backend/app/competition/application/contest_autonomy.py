@@ -100,6 +100,19 @@ def _rank_by_return(rows: list[dict]) -> list[dict]:
     return ranked
 
 
+#: 逐场故障隔离要回退的计数键（评审 F3）：一场失败时，这些计数与 `gaps` 一起退回进入点，
+#: 回执只反映真正提交的场次。与两个作业各自 `summary` 里的计数字段一一对应。
+_OPEN_COUNTERS = ("contests", "entries", "created")
+_CLOSE_COUNTERS = (
+    "contests",
+    "entries",
+    "session_close",
+    "rank_moved",
+    "rival_action",
+    "snapshots",
+)
+
+
 def _running_contests(candidates: list[Contest], today: date) -> list[Contest]:
     """从「未结算候选」里筛今天真实 running 的赛事（含库里仍是 applying 的自动开赛）。
 
@@ -146,13 +159,30 @@ class ContestSessionOpen:
             "running_total": 0,
             "unsettled_total": 0,
             "gaps": [],
+            # 评审 F3：本轮失败（已按场隔离）的场次，作业不因一场抛错整体崩掉。
+            "failed": [],
         }
         candidates = await self.repo.list_unsettled_contests()
         running = _running_contests(candidates, today)
         summary["unsettled_total"] = len(candidates)
         summary["running_total"] = len(running)
         for contest in running:
-            await self._open_one(contest, today, summary)
+            # 逐场故障隔离（评审 F3，同 AdvanceContestPhases 的 savepoint 口径）：旧写法是
+            # 裸 for + 裸 await，一场取数抛错就带走其余全部场次，且异常逃出作业。
+            # savepoint 把本场半成品写回滚到进入点；计数与 gaps 就地回退，回执只反映
+            # 真正提交的工作。
+            counters = {key: summary[key] for key in _OPEN_COUNTERS}
+            gaps_before = len(summary["gaps"])
+            try:
+                async with self.repo.savepoint():
+                    await self._open_one(contest, today, summary)
+            except Exception as exc:  # 按场隔离：异常只记进回执并留日志，不外溢（评审 F3）
+                logger.exception("开赛唤醒单场失败 contest=%s", contest.id)
+                summary.update(counters)
+                del summary["gaps"][gaps_before:]
+                summary["failed"].append(
+                    {"contest_id": contest.id, "error": type(exc).__name__}
+                )
         if commit:
             await self.repo.commit()
         return summary
@@ -256,13 +286,28 @@ class ContestSessionClose:
             "running_total": 0,
             "unsettled_total": 0,
             "gaps": [],
+            # 评审 F3：本轮失败（已按场隔离）的场次。
+            "failed": [],
         }
         candidates = await self.repo.list_unsettled_contests()
         running = _running_contests(candidates, today)
         summary["unsettled_total"] = len(candidates)
         summary["running_total"] = len(running)
         for contest in running:
-            await self._close_one(contest, today, summary)
+            # 逐场故障隔离（评审 F3）：同 ContestSessionOpen——一场抛错不带走其余场次，
+            # 异常不外溢，本场的半成品写与计数一起退回去。
+            counters = {key: summary[key] for key in _CLOSE_COUNTERS}
+            gaps_before = len(summary["gaps"])
+            try:
+                async with self.repo.savepoint():
+                    await self._close_one(contest, today, summary)
+            except Exception as exc:  # 按场隔离：异常只记进回执并留日志，不外溢（评审 F3）
+                logger.exception("收盘唤醒单场失败 contest=%s", contest.id)
+                summary.update(counters)
+                del summary["gaps"][gaps_before:]
+                summary["failed"].append(
+                    {"contest_id": contest.id, "error": type(exc).__name__}
+                )
         if commit:
             await self.repo.commit()
         # 出口去重（P3-1 增量复评）：同一只票的缺行 / 同一次源故障会按账户重复追加，
