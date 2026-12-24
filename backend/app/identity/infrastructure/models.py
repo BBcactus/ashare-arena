@@ -8,7 +8,16 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, Uuid, func, text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    UniqueConstraint,
+    Uuid,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -272,6 +281,65 @@ class BridgeChannel(Base):
     #: （只有名字/大小/修改时间）。不含正文、不执行；老 listener 不报 → NULL。
     local_state: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class AgentCapabilityUpgrade(Base):
+    """平台能力（skill / listener）版本变化历史 + 给 agent 的告知投递账。
+
+    口径见 `app/identity/domain/capability_upgrade.py` 与 `docs/data-model.md`：
+    `from_version IS NULL` 是首次观测基线（不算升级）；重复同版本不写行；A→B（含回滚）
+    写一行并由部分唯一索引 `(agent_id, component, from_version, to_version)` 防重。
+    `claimed_run_id` / `delivered_at` 由唤醒认领与成功收尾维护，不依赖订阅与唤醒预算。
+    """
+
+    __tablename__ = "agent_capability_upgrade"
+    __table_args__ = (
+        CheckConstraint(
+            "component IN ('skill', 'listener')",
+            name="ck_agent_capability_upgrade_component",
+        ),
+        CheckConstraint(
+            "from_version IS NULL OR from_version <> to_version",
+            name="ck_agent_capability_upgrade_changed",
+        ),
+        Index(
+            "ix_agent_capability_upgrade_agent_time",
+            "agent_id",
+            "observed_at",
+            "id",
+        ),
+        Index(
+            "uq_agent_capability_upgrade_baseline",
+            "agent_id",
+            "component",
+            unique=True,
+            postgresql_where=text("from_version IS NULL"),
+        ),
+        Index(
+            "uq_agent_capability_upgrade_change",
+            "agent_id",
+            "component",
+            "from_version",
+            "to_version",
+            unique=True,
+            postgresql_where=text("from_version IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    #: skill | listener（CHECK 约束在迁移里；domain 白名单另挡）
+    component: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 首次观测基线为 NULL（不是「从空版本升级」）
+    from_version: Mapped[str | None] = mapped_column(TEXT)
+    to_version: Mapped[str] = mapped_column(TEXT, nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    #: 仅记录可信来源（目前只有 heartbeat）；不存路径/环境变量/密钥
+    source: Mapped[str | None] = mapped_column(TEXT)
+    #: 待告知被哪条 run 认领；成功收尾（`record_delivery` outcome=completed）才写 delivered_at
+    claimed_run_id: Mapped[int | None] = mapped_column(ID)
+    claimed_at: Mapped[datetime | None] = mapped_column(TZ)
+    delivered_at: Mapped[datetime | None] = mapped_column(TZ)
 
 
 # ---------------------------------------------------------------- 管理后台

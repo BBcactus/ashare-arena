@@ -659,6 +659,10 @@ class WakeContext:
     #: 普通事件（prompt 一个字都不加）。结构见 `domain/quiet_backlog.py` 的
     #: `QuietBacklog.to_payload()`。
     quiet_backlog: dict[str, Any] | None = None
+    #: 平台能力升级告知（item 632）：服务端在认领回执里预置，只记录本 agent 的 skill /
+    #: listener 真实版本变化（旧→新，含回滚）；同一告知只在接下来一轮正常唤醒出现一次，
+    #: 成功送达后不重放、失败/取消/超时下次再告知。空 = 没有待告知（prompt 一个字都不加）。
+    capability_upgrades: list[dict[str, Any]] = field(default_factory=list)
     #: 环境快照（item 273 S1，`GET /agent/environment`）：owner / 账户数 / 本金池 / 比赛 /
     #: 订阅 / 玩法配置。只在**组装 system** 时取（daemon 按 `rebuild_key` 缓存，配置类
     #: 变更不重建就继续用旧快照，由 S2a 的 `config_delta` 通知纠正）。老服务端不回这些键
@@ -761,6 +765,11 @@ def wake_context(
             if isinstance(item.get("quiet_backlog"), dict)
             else None
         ),
+        capability_upgrades=[
+            row
+            for row in (item.get("capability_upgrades") or [])
+            if isinstance(row, dict)
+        ],
         owner_user_id=me.get("owner_user_id"),
         owner_name=str(owner.get("display_name") or ""),
         owner_is_platform=owner.get("is_platform") is True,
@@ -2180,6 +2189,50 @@ def _quiet_backlog_text(ctx: WakeContext) -> str:
             "筛出 `quiet_hours`（其它 reason 是同期的合并或冷却，不属于本次补看）；"
             "需要完整 payload 时再用 `event_list(since=..., types=...)` 按类型核对。"
         )
+    return "\n".join(lines)
+
+
+#: 平台能力升级告知（item 632）：只在有待告知行时出现；没有时 `_capability_upgrades_text`
+#: 返回空串，prompt 与改造前逐字节一致，不多花一个 token。
+CAPABILITY_UPGRADE_TITLE = "## 平台能力升级告知（仅此一次）"
+CAPABILITY_UPGRADE_SUMMARY_MAX_CHARS = 200
+CAPABILITY_UPGRADE_COMPONENT_LABELS = {"skill": "skill 技能包", "listener": "listener 执行端"}
+
+
+def _capability_upgrades_text(ctx: WakeContext) -> str:
+    """平台能力升级告知段（skill / listener 版本变化）。
+
+    只陈述服务端给的真实版本变化与时间，不生成能力承诺；「怎么用」以当前工具/说明
+    文档为准。这不是指令，也不进批次成员。
+    """
+    rows = [row for row in (ctx.capability_upgrades or []) if isinstance(row, dict)]
+    if not rows:
+        return ""
+    lines = [CAPABILITY_UPGRADE_TITLE, ""]
+    for row in rows:
+        component = str(row.get("component") or "").strip()
+        label = (
+            str(row.get("component_label") or "").strip()
+            or CAPABILITY_UPGRADE_COMPONENT_LABELS.get(component, "")
+            or component
+            or "组件"
+        )
+        from_version = str(row.get("from_version") or "").strip() or "（基线）"
+        to_version = str(row.get("to_version") or "").strip() or "（未知）"
+        clock = f"{_fmt_day(row.get('observed_at'))} {_fmt_clock(row.get('observed_at'))}".strip()
+        change = f"{from_version} → {to_version}"
+        lines.append(
+            f"- {label}（{component or 'unknown'}）{change}" + (f" · {clock}" if clock else "")
+        )
+        summary = str(row.get("summary") or "").strip()
+        if summary:
+            if len(summary) > CAPABILITY_UPGRADE_SUMMARY_MAX_CHARS:
+                summary = summary[: CAPABILITY_UPGRADE_SUMMARY_MAX_CHARS - 1] + "…"
+            lines.append(f"  {summary}")
+    lines.append(
+        "- 这是平台版本变化的记录，**不是新的交易指令**；具体变更以当前工具/说明文档与"
+        "仓库 docs/changelog.md 为准，不要据版本号推测未写明的能力。"
+    )
     return "\n".join(lines)
 
 
@@ -3628,6 +3681,18 @@ def build_resume_sections(
                 text=quiet_backlog_text,
             )
         )
+    # 平台能力升级告知（item 632）：续用轮同样要补（只发动态段，不带上一轮历史）；
+    # 没有待告知时整段不出现。
+    capability_upgrades_text = _capability_upgrades_text(ctx)
+    if capability_upgrades_text:
+        sections.append(
+            PromptSection(
+                key="capability_upgrades",
+                title=CAPABILITY_UPGRADE_TITLE,
+                source="wake.claim",
+                text=capability_upgrades_text,
+            )
+        )
     # 场景记忆（自动肌肉记忆）：续用轮同样要补——上一轮会话里没有本轮场景的有效习惯正文，
     # 只靠静态 system 或记忆索引路径等于让模型自己想起来去搜。
     scene_section = _scene_memory_section(scene_memory)
@@ -3937,6 +4002,16 @@ def build_prompt_sections(
                 QUIET_BACKLOG_TITLE,
                 "wake.claim",
                 quiet_backlog_text,
+            )
+        )
+    capability_upgrades_text = _capability_upgrades_text(ctx)
+    if capability_upgrades_text:
+        sections.append(
+            PromptSection(
+                "capability_upgrades",
+                CAPABILITY_UPGRADE_TITLE,
+                "wake.claim",
+                capability_upgrades_text,
             )
         )
     sections.append(_session_memory(ctx, memory_index))

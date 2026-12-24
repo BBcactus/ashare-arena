@@ -152,6 +152,7 @@ export const adminMeQueryOptions = {
 };
 export const listAdminAgentPage = (...args) => log("listAdminAgentPage", args);
 export const getAdminAgent = (...args) => log("getAdminAgent", args);
+export const getAdminAgentCapabilityUpgrades = (...args) => log("getAdminAgentCapabilityUpgrades", args);
 export const updateAdminAgent = (...args) => log("updateAdminAgent", args);
 export const updateAdminAgentStatus = (...args) => log("updateAdminAgentStatus", args);
 export const updateAdminAgentMandate = (...args) => log("updateAdminAgentMandate", args);

@@ -1553,6 +1553,21 @@ last_seen_at    timestamptz
 ```
 后三项（listener_version/skill_version/capabilities）都是「知道才写」：老 listener 不报就留空，服务端按「不知道」处理，不当成落后。`local_state` 同理：旧版不报或心跳未带时保留上一次值，`presence_map` 不显示未上报。</
 
+### agent_capability_upgrade（平台能力升级记录，item 632）
+```
+id              bigint PK
+agent_id        uuid
+component       text        -- skill 技能包 / listener 执行端（CHECK component IN ('skill','listener')）
+from_version    text NULL   -- NULL = 首次观测基线（不是升级、不发事件、不告知）；非空=真实变化旧版本
+to_version      text        -- 新版本（CHECK from_version IS NULL OR from_version <> to_version）
+observed_at     timestamptz -- 心跳观察到的时间（UTC 存、API 用北京 ISO）
+source          text NULL   -- 来源；当前只写 heartbeat（无法可靠知道就留空，不编造）
+claimed_run_id  bigint NULL -- 被哪一轮 wake 认领（认领只挂运行账，尚未送达；只读投影 run_record.id/state）
+claimed_at      timestamptz NULL
+delivered_at    timestamptz NULL -- 真正送达（record_delivery outcome=completed）才标；之后不再重放
+```
+写入口只有心跳（`RecordCapabilityUpgrades`，与 `run_record` 心跳更新同事务）：每 (agent, component) 先 `pg_advisory_xact_lock`，首次 `from_version IS NULL` 只建基线；当前版本等于最新 `to_version` 幂等跳过；A→B（含回滚）写一条并同事务发 `agent.capability_upgraded`（`wake_agents=False`、payload 带 `agent_id` 只对该 agent 可见）。约束兜底：部分唯一 `(agent_id, component) WHERE from_version IS NULL`、部分唯一 `(agent_id, component, from_version, to_version) WHERE from_version IS NOT NULL`（重复/乱序同向心跳不重复记录、不重复通知）；索引 `(agent_id, observed_at, id)`。告知不依赖订阅：该 agent 下次正常唤醒由 `/wakes/claim` 认领（`ClaimCapabilityNotices`）进 prompt 动态段 `capability_upgrades`，`/agent/runs/{run_id}/prompt/delivery` `outcome=completed` 时结算标 `delivered_at`；失败/取消/超时/未执行释放 `claimed_run_id`（或所属 run 已非 running 由下一轮接管），不占唤醒预算、不额外唤醒。只读 API 见 `api-reference.md` 的 `/my/agents/{agent_id}/capability-upgrades` 与 `/admin/agents/{agent_id}/capability-upgrades`。
+
 ### pairing_code（一次性配对码）
 ```
 id              bigint PK

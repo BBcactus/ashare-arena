@@ -31,7 +31,7 @@ import type {
   TradeItem,
   TriggerItem,
 } from "@/lib/types";
-import type { AgentMemoryFileDetail, AgentSessionDigests } from "@/lib/user-auth";
+import type { AgentCapabilityUpgrade, AgentMemoryFileDetail, AgentSessionDigests } from "@/lib/user-auth";
 
 export class AdminApiError extends Error {
   status: number;
@@ -928,6 +928,14 @@ export function listAdminAgentRuns(agentId: AgentId, page = 1, pageSize = 20) {
     count: number;
     pagination: PaginationMeta;
   }>("GET", `/admin/agents/${agentId}/runs?page=${page}&page_size=${pageSize}`);
+}
+
+export function getAdminAgentCapabilityUpgrades(agentId: AgentId) {
+  return adminRequest<{
+    agent_id: AgentId;
+    items: AgentCapabilityUpgrade[];
+    count: number;
+  }>("GET", `/admin/agents/${agentId}/capability-upgrades`);
 }
 
 export function getAdminAgentCost(agentId: AgentId, days = 7) {
