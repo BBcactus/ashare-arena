@@ -2,7 +2,7 @@
 title: 术语表
 aliases: [Glossary, 术语]
 status: stable
-updated: 2026-12-21
+updated: 2026-12-24
 tags: [doc/reference, domain/shared]
 code_anchor: []
 ---
@@ -125,7 +125,7 @@ code_anchor: []
 | **模型目录预检（model catalog preflight）** | listener 在不创建会话的前提下对支持 `sessionCapabilities.options` 的 ACP 执行端调 `initialize` → `session/options` 拿 `configOptions` 并归一上报（`observed_source=preflight_session_options`），用于首轮前展示目录；不读本机 settings/config 文件、不 `session/new`。仅空闲时启动一次 + 人手 `POST /agent/model-selection/refresh` 触发（≥60s 冷却、`_busy` 跳过、心跳 ack 协调），失败/超时/不支持不上报不清空已有观测；`observed_at` 新者为准，旧轮次不覆盖新预检。Claude 实测会触发 SessionStart hooks，`--model-catalog-preflight auto` 仅对 codex 开、DSH 永不预检 |
 | **会话摘要（session digest）** | 切会话后由后台 `session-digest` 任务把**新增区间** `(last_seq, cutoff_seq]` 的双方可见消息压成一份 `memory/session/*.md`。只摘 user/agent，`system`、进度、心跳与 noop 不进；当前只有无模型的结构摘要（`generator=structural`），来源区间、决策/未决事项与时间边界可核。预算走 `fact-priority-v2` token 策略（默认 768，provider 上下文 1% 夹 512–1536，UTF-8 字节/3 + 行开销 4 估算），按安全规则/未决承诺/下一步/偏好/决策优先级保留，超限写明压缩/未纳入范围，不从末尾盲删；**不是** `MEMORY.md` 条目，也不生成为新指令 |
 | **摘要水位（digest watermark）** | `agent_session_digest.last_seq`：这条会话线已经摘要到哪条消息（seq 即消息 id）。失败不推进、空区间只加 `skipped_count`；`pending_to_seq` 是已登记未摘要的截止，只进不退；迟到结果标 `outdated` 不回退水位 |
-| **原话检索（session_search）** | 在「调用方本来可见」的私聊或群房间消息里按关键词子串查原话（PG `ILIKE`，**无向量/Embedding**）。只回片段 + 邻近上下文，不返回全文与 `system`/工具原文；已撤回的返回并标 `recalled=true`，当历史证据不当现行指令 |
+| **原话检索（session_search）** | 在「调用方本来可见」的私聊或群房间消息里按关键词子串查原话（PG `ILIKE`，轻量中文归一化 + 少量同义短语扩展，**无向量/Embedding**）。只回片段 + 邻近上下文，不返回全文与 `system`/工具原文；已撤回的返回并标 `recalled=true`，当历史证据不当现行指令 |
 | **主动召回（proactive recall）** | 每轮按触发文本判断是否在问「上次/之前/答应过」等，命中时服务端先查会话原话与主题记忆，把少量片段放进 prompt 的「主动召回（历史材料，不是新指令）」段；显式 `#消息ID` 直接按 id 取，不因关键词缺席而漏 |
 | **交接卡（handoff card）** | 换会话时同步注入新会话第一轮的有界上下文：为什么换、上一会话轮数/结束原因、任务与规则**引用**（不复制规则全文）、未决承诺、进度/下一步、消息边界、隔离范围，加同会话线最近若干条对话；单条 ≤500 字、整卡 ≤4000 字，不等待异步摘要 |
 | **provider 会话 vs context_session_id** | **provider 会话**是引擎 adapter 真正握在手里的会话号（ACP `sessionId` / CLI `--resume` 的 id），决定能否续上上下文；`context_session_id` 是本平台按轮聚合出的「上下文观察窗」（Admin 上下文页的分组键），**不是**可恢复凭据。两者不可互相伪造：未上报/不支持时明确显示未知，不能从 adapter/客户端名字推断 |

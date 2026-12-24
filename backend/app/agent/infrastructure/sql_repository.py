@@ -2107,6 +2107,35 @@ class SqlConversationRepository:
         ).scalar_one_or_none()
         return str(value or "")
 
+    async def latest_prompt_observation(self, *, agent_id: UUID) -> dict | None:
+        """最近一轮 prompt 上报的传输/恢复/原生记忆观察；无记录返回 None。
+
+        字段全部来自 listener 上报的事实（`session_info` 为 JSONB，无表结构变更）；
+        旧 listener 没上报 `native_memory` 时它是 None，由能力归一化回落 unknown。
+        """
+        row = (
+            await self.session.execute(
+                select(
+                    RunPromptRow.cli,
+                    RunPromptRow.transport,
+                    RunPromptRow.session_info,
+                )
+                .where(RunPromptRow.agent_id == agent_id)
+                .order_by(RunPromptRow.reported_at.desc(), RunPromptRow.id.desc())
+                .limit(1)
+            )
+        ).first()
+        if row is None:
+            return None
+        info = row.session_info if isinstance(row.session_info, dict) else {}
+        return {
+            "cli": str(row.cli or ""),
+            "transport": str(row.transport or ""),
+            "resume_supported": info.get("resume_supported"),
+            "resume_method": str(info.get("resume_method") or ""),
+            "native_memory": info.get("native_memory"),
+        }
+
     async def latest_open_batch(self, *, agent_id: UUID) -> dict | None:
         """最近一个没有 done/error 的 batch；按最后一条事件时间取，不扫全表。
 

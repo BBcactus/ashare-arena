@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-21
+updated: 2026-12-24
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -541,7 +541,7 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 - `watch_create.code`：6 位个股 / 指数短键 / `market`；其它 400 不落库，非个股 `conditions` 必填。
 - `watch_create.conditions`：阈值 `{metric,op,value}`（多条 AND；个股另有 `volume_ratio`）与事件 `{event}`（仅个股，多条 OR，可混用）：`first_seal/re_seal/broken_board/seal_ratio_drop`，状态派生、跨日重置、每事件每日一次；详见 glossary watch。
 - 自省类工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
-- `memory_search` 只搜 `memory/**/*.md` 主题记忆（不含 `MEMORY.md` 索引、`AGENTS.md` / `SOUL.md` 工作区约定、`*.server.md` 冲突副本）；status 缺省 `active`，传 `archived` / `outdated` / `superseded` 才回看旧结论（最后一项只出现在摘要）；空 `items` 表示没记过这件事，不是接口错误。关键词匹配是**确定性**的（子串，不做语义/向量检索），同样查询永远同样结果。会话摘要在 `memory/session/`，默认索引与主题检索都**不**包含它；显式 `source=session` 才查（摘要只是派生材料，原话用 `session_search`）。
+- `memory_search` 只搜 `memory/**/*.md` 主题记忆（不含 `MEMORY.md` 索引、`AGENTS.md` / `SOUL.md` 工作区约定、`*.server.md` 冲突副本）；status 缺省 `active`，传 `archived` / `outdated` / `superseded` 才回看旧结论；空 `items` 表示没记过这件事，不是接口错误。关键词匹配是**确定性**的（子串+轻量归一化/同义短语，不做语义/向量检索），同样查询永远同样结果。会话摘要在 `memory/session/`，默认索引与主题检索都**不**包含它；显式 `source=session` 才查（摘要只是派生材料，原话用 `session_search`）。
 - `session_search` 的服务端作用域先于关键词：私聊只查当前 agent 自己的 `chat_message`，群聊先校验「房间属于该 owner 且 agent 是成员」，缺失/伪造 `room_id` 一律 404；`since`/`until` 是消息时间边界，`role` 只接受 `user`/`agent`，`limit` ≤50、`context` 0–2。
 - `watchlist_get.source`=`agent|user`（省略=全部）；`include_expired=false` 只回未过期项，`true` 连过期历史（补建查重用）。
 - `agenda_list.include_closed=false` 先取满 200 条再滤已关闭项、裁到 `limit`；`status` 仅 `pending|due|done|dropped`；due 项看 `overdue_reminder_count` / `last_overdue_reminded_at`，处理完须 `agenda_done`，否则按间隔再提醒（有上限）。

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -19,6 +20,7 @@ from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.domain.memory_query import query_terms
 from app.agent.domain.session_digest import (
     MAX_DIGEST_MESSAGES,
     DigestMessage,
@@ -605,15 +607,29 @@ class SqlSessionDigestRepository:
         role: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        queries: Sequence[str] | None = None,
     ) -> list[VisibleMessage]:
-        """子串检索（ILIKE，中文直接可用）。只查这一条线，绝不跨 agent/房间。"""
-        pattern = _like(query)
+        """子串检索（ILIKE，中文直接可用）。只查这一条线，绝不跨 agent/房间。
+
+        `queries` 缺省时按 `memory_query.query_terms(query)` 展开（去口语虚词 + 小同义短语）；
+        多个候选只是同一内容列的 OR，角色/时间/房间范围过滤与权限边界不变。
+        """
+        terms = tuple(queries) if queries is not None else query_terms(query)
+        terms = tuple(dict.fromkeys(term for term in terms if term))
+        if not terms:
+            terms = (query,)
+        patterns = [_like(term) for term in terms]
         if line.startswith("room:"):
             room_id = int(line.split(":", 1)[1])
             room_stmt = select(MessageRow).where(
                 MessageRow.room_id == room_id,
                 MessageRow.sender_type.in_(VISIBLE_ROLES),
-                MessageRow.content.ilike(pattern, escape="\\"),
+                or_(
+                    *(
+                        MessageRow.content.ilike(pattern, escape="\\")
+                        for pattern in patterns
+                    )
+                ),
             )
             if role is not None:
                 room_stmt = room_stmt.where(MessageRow.sender_type == role)
@@ -630,7 +646,9 @@ class SqlSessionDigestRepository:
         chat_stmt = select(ChatRow).where(
             ChatRow.agent_id == agent_id,
             ChatRow.role.in_(VISIBLE_ROLES),
-            ChatRow.content.ilike(pattern, escape="\\"),
+            or_(
+                *(ChatRow.content.ilike(pattern, escape="\\") for pattern in patterns)
+            ),
         )
         if role is not None:
             chat_stmt = chat_stmt.where(ChatRow.role == role)

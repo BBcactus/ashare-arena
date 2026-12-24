@@ -3252,7 +3252,8 @@ async def agenda_list(
     description="检索自己的主题记忆（`memory/**/*.md` 的 frontmatter + 正文）。"
     "何时用：下单/立计划/复盘中要做判断前，先查自己以前记过什么（风控口径、踩过的坑、某只票的结论），"
     "别把已经记过的事重新推一遍；只在**你自己**的记忆里搜，不跨 agent。"
-    "参数：q 必填，子串匹配标题/description/正文（不区分大小写，不做语义检索）；"
+    "参数：q 必填，子串匹配标题/description/正文（不区分大小写；轻量归一化+少量同义短语扩展，"
+    "不做语义检索/向量）；"
     "tags 多标签 AND（如 tags=['风控','打板']）；status 默认 active（archived/outdated 是旧结论，"
     "要回看旧账才显式传）；limit 默认 20、上限 100。"
     "返回：fact.items[]（path/slug/title/description/tags/status/updated/related/snippet/score）"
@@ -3262,7 +3263,12 @@ async def agenda_list(
 )
 async def memory_search(
     q: Annotated[
-        str, Field(description="关键词，子串匹配标题/描述/正文", min_length=1, max_length=200)
+        str,
+        Field(
+            description="关键词，子串匹配标题/描述/正文（轻量归一化+少量同义短语扩展）",
+            min_length=1,
+            max_length=200,
+        )
     ],
     tags: Annotated[list[str] | None, Field(description="标签筛选，多个 AND")] = None,
     status: Annotated[
@@ -3298,7 +3304,8 @@ async def memory_search(
     description="在你**本来可见**的已保存对话里按原话检索（`chat_message` / `chat_room_message`）。"
     "何时用：用户问「上次你答应我什么」「之前你自己说过」、或你要核对某句原话/某个决定时；"
     "和 `memory_search` 分工：那个查你写的主题记忆（结论/口径），这个查当时的原始对话（谁说、什么时候、原句片段）。"
-    "参数：q 必填，子串匹配（中文直接用，不做语义检索）；scope=private 查你与 owner 的私聊主线，"
+    "参数：q 必填，子串匹配（中文直接用；轻量归一化+少量同义短语扩展，不做语义检索/向量）；"
+    "scope=private 查你与 owner 的私聊主线，"
     "scope=room 查指定群房间（要给 room_id，且你必须是该房间成员）；"
     "since/until 按时间收窄；role=user 只看用户说的、role=agent 只看你自己说的；"
     "limit 默认 20、上限 50，offset 翻页；context 每条命中带几条邻近上下文（0–2，默认 1）。"
@@ -3310,7 +3317,12 @@ async def memory_search(
 )
 async def session_search(
     q: Annotated[
-        str, Field(description="原话关键词，子串匹配", min_length=1, max_length=200)
+        str,
+        Field(
+            description="原话关键词，子串匹配（轻量归一化+少量同义短语扩展）",
+            min_length=1,
+            max_length=200,
+        )
     ],
     scope: Annotated[str, Field(description="private（私聊）/ room（群聊房间）")] = "private",
     room_id: Annotated[int | None, Field(description="scope=room 时必填", ge=1)] = None,

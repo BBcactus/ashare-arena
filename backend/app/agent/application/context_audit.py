@@ -156,6 +156,7 @@ def session_item(aggregate: dict[str, Any]) -> dict[str, Any]:
         "last_session_action": latest_session.get("session_action") or None,
         "resume_supported": latest_session.get("resume_supported", None),
         "resume_method": latest_session.get("resume_method") or None,
+        "native_memory": latest_session.get("native_memory", None),
     }
 
 
@@ -237,6 +238,7 @@ def turn_items(
                 "session_action": info.get("session_action") or None,
                 "resume_supported": info.get("resume_supported", None),
                 "resume_method": info.get("resume_method") or None,
+                "native_memory": info.get("native_memory", None),
                 "total_tokens": info.get("total_tokens"),
                 "usage": (run_payload(run) or {}).get("tokens"),
                 "load_failed": bool(info.get("load_failed")),
