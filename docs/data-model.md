@@ -203,7 +203,7 @@ volume/amount
 etl_error       text NULL    -- 采集异常标记（缺数据不当0）
 UNIQUE(code, ts)
 ```
-写入方：`app/marketdata/application/collect_snapshot.py` 的 `quote-snapshot` 周期任务；只插不改
+写入方：`app/marketdata/application/collect_snapshot.py` 的 `quote-snapshot` 周期任务（30s），以及可选的 `app/marketdata/application/collect_quote_stream.py` 的 `quote-stream`（3s，`QUOTE_STREAM_ENABLED` 默认关；复用本表，不新增列/表，与 30s 快照共用写前 `ensure_quote_partitions` 分区确保，见下）；只插不改
 （`ON CONFLICT DO NOTHING`）。`ingested_at` 由数据库 `now()` 列默认值写，采集侧不显式赋值。
 
 **分区（M1a，2026-12-24）**：`quote_tick` 与 `quote_book` 都是 PostgreSQL 声明式 RANGE 分区表，
@@ -230,8 +230,8 @@ bid1..bid5_price  Decimal(10,3)
 bid1..bid5_vol    int
 UNIQUE(code, ts)
 ```
-写入方：同 `quote_tick` 的 `quote-snapshot` 任务，仅排序后的前 `SNAPSHOT_BOOK_MAX_SYMBOLS` 只（默认 50）。
-缺档写 **NULL**（腾讯用 0.00/0 占位，采集时截断），不写 0 冒充「该档价格为零」。
+写入方：同 `quote_tick` 的 `quote-snapshot` 任务（仅排序后的前 `SNAPSHOT_BOOK_MAX_SYMBOLS` 只，默认 50）与默认关闭的 `quote-stream`（3s，≤50 默认/100 硬顶；复用本表不加列）。
+缺档写 **NULL**（腾讯用 0.00/0 占位，采集时截断），不写 0 冒充「该档价格为零」。五档量统一按股计（腾讯原始量 `×100`，含 68 开头代码，见 `docs/data-source-inventory.md` #14 与 `docs/collection-schedule.md` 688 对拍）。
 
 **分区与保留期**：分区规则、建区幂等与迁移同 `quote_tick`（子分区 `quote_book_YYYYMMDD`）。
 每日 04:18 的 `quote-detail-retention` 清理两张表的过期日分区：按上海交易日历保留最近

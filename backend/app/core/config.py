@@ -337,6 +337,13 @@ class Settings(BaseSettings):
     quote_detail_retention_enabled: bool = False
     quote_detail_retention_days: int = Field(default=5, ge=1)
     quote_detail_retention_dry_run: bool = True
+    # 3 秒实时行情流（M1）：默认关闭；关闭时零上游请求、不写 ring/库/seq 水位。
+    # 仅连续竞价 09:30–11:30 / 13:00–14:57 采；目标 = 持仓 ∪ 在途委托 ∪ 观察池，默认 ≤50、硬顶 100。
+    quote_stream_enabled: bool = False
+    quote_stream_max_symbols: int = Field(default=50, ge=1, le=100)
+    quote_stream_timeout_seconds: float = 2.0
+    quote_stream_max_age_seconds: float = 60.0
+    quote_stream_seq_file: str = "data/quote_stream_seq.json"
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多

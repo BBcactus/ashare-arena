@@ -140,6 +140,12 @@ from app.marketdata.application.collect_auction import CollectAuction
 from app.marketdata.application.collect_auction_process import CollectAuctionProcess
 from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SECONDS
 from app.marketdata.application.collect_news import CollectNews
+from app.marketdata.application.collect_quote_stream import (
+    CollectQuoteStream,
+    QuoteStreamRunner,
+    QuoteStreamSequencer,
+    QuoteStreamStats,
+)
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.application.purge_auction_frames import PurgeAuctionFrames
@@ -154,6 +160,7 @@ from app.marketdata.application.source_health import ProbeSourceHealth
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
 from app.marketdata.application.sync_valuation import SyncValuation
 from app.marketdata.domain.news_severity import parse_news_severity_rules
+from app.marketdata.domain.quote_stream import QuoteStreamRing
 from app.marketdata.domain.snapshot import (
     SCOPE_ACTIVE,
     SCOPE_ORDER,
@@ -167,6 +174,7 @@ from app.marketdata.infrastructure.probe import MarketSourceProber
 from app.marketdata.infrastructure.quote_snapshot_repository import (
     SqlQuoteSnapshotRepository,
 )
+from app.marketdata.infrastructure.quote_stream import FileQuoteStreamSeqStore
 from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
 from app.marketdata.infrastructure.source_catalog_seed import seed_source_catalog
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
@@ -1088,6 +1096,56 @@ async def lifespan(app: FastAPI):
             "quote-snapshot", settings.snapshot_interval_seconds, _collect_snapshot
         )
 
+    # 3 秒实时行情流（M1）：独立固定节拍 runner（不动 30s 快照与 DataScheduler）。
+    # 默认关闭：不建 runner、不读上游、不写库/ring/seq；开启后只采连续竞价时段。
+    # M2 读 ring / 摘要的入口：app.state.quote_stream_ring 与 CollectQuoteStream/QuoteStreamRing。
+    stream_runner: QuoteStreamRunner | None = None
+    app.state.quote_stream_ring = None
+    app.state.quote_stream_stats = None
+    if settings.quote_stream_enabled:
+        if marketdata.quote_stream_source is None:
+            raise RuntimeError("quote_stream_enabled=true 但腾讯行情流适配器未装配")
+        ring = QuoteStreamRing()
+        stream_stats = QuoteStreamStats()
+        sequencer = QuoteStreamSequencer(
+            FileQuoteStreamSeqStore(settings.quote_stream_seq_file)
+        )
+        stream_scope = CompositeSnapshotScope(
+            [
+                (SCOPE_POSITION, _position_codes),
+                (SCOPE_ORDER, _order_codes),
+                (SCOPE_WATCH, _watch_codes),
+                (SCOPE_ACTIVE, _active_codes),
+            ]
+        )
+
+        async def _collect_quote_stream(*, dropped_beats: int = 0):
+            async with session_scope() as session:
+                collector = CollectQuoteStream(
+                    marketdata.quote_stream_source,
+                    SqlQuoteSnapshotRepository(session),
+                    ring=ring,
+                    sequencer=sequencer,
+                    scope=stream_scope,
+                    calendar=marketdata.calendar,
+                    enabled=True,
+                    max_symbols=settings.quote_stream_max_symbols,
+                    max_age_seconds=settings.quote_stream_max_age_seconds,
+                    timeout_seconds=settings.quote_stream_timeout_seconds,
+                    stats=stream_stats,
+                )
+                return await collector.execute(dropped_beats=dropped_beats)
+
+        stream_runner = QuoteStreamRunner(_collect_quote_stream)
+        stream_runner.start()
+        app.state.quote_stream_ring = ring
+        app.state.quote_stream_stats = stream_stats
+        logger.info(
+            "quote_stream.enabled interval=3.0 max_symbols=%d timeout=%.1f",
+            settings.quote_stream_max_symbols,
+            settings.quote_stream_timeout_seconds,
+        )
+
     # 资讯周期采集：三源并发拉最新一页，按 news 主键去重，新增事件进入各订阅者的汇总窗口。
     last_market_slot = None
 
@@ -1384,6 +1442,8 @@ async def lifespan(app: FastAPI):
         async with mcp_lifespan(app):
             yield
     finally:
+        if stream_runner is not None:
+            await stream_runner.stop()
         await trading.stop()
         await scheduler.stop()
         await marketdata.stop()

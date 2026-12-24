@@ -377,6 +377,13 @@ MVP = 用最小改动证明「3s 数值流 + 摘要」比现有 30s 快照在**�
 
 **不做的清单**：3s 全市场；WebSocket；每 tick 唤醒；原始帧进 prompt；新增技术依赖/可视化；改撮合、风控、账务、采集现有 30s 口径；把信号自动转下单。
 
+### 6.2.1 M1 服务端采集 + ring 落地状态（2026-12-24）
+
+- **已落地（分支 `BBcactus/m1b-collector-629`，仅后端）**：`app/marketdata/domain/quote_stream.py`（帧/gap/ring/端口，ring 每 symbol 600 拍、有界 `deque`、`(code, as_of)` 幂等、跨日清空）、`app/marketdata/application/collect_quote_stream.py`（`CollectQuoteStream` / `QuoteStreamSequencer` / `QuoteStreamRunner`：固定 3s 网格、未回不叠加记 `upstream_slow` 并跳 `seq`、唯一时钟可注入）、`app/marketdata/infrastructure/quote_stream.py`（`FileQuoteStreamSeqStore` 原子 JSON 水位，重启续号/跨日重置/写失败 `seq_persist_failed`）、`TencentAdapter.get_quote_stream`（一次 `qt.gtimg.cn` 批量响应解析 tick+五档，50 分块、~2s 超时、429/非 200/超时/断连/限流/熔断显式 gap，坏行/缺字段不编造）、`parse_depth` 过滤 0 价/0 量并按单边空截断（量仍统一 ×100；688 对拍见 `docs/collection-schedule.md`）。`main.py` 仅在 `QUOTE_STREAM_ENABLED=true` 时创建 runner/collector 并把 ring 挂 `app.state.quote_stream_ring`；默认 false 零请求。配置 `QUOTE_STREAM_MAX_SYMBOLS`（默认 50/硬顶 100）、`QUOTE_STREAM_TIMEOUT_SECONDS`、`QUOTE_STREAM_MAX_AGE_SECONDS`、`QUOTE_STREAM_SEQ_FILE`。
+- **复用现有表**：每拍批量写 `quote_tick` / `quote_book`（`ON CONFLICT DO NOTHING`），不加表/列；已 rebase 到 M1a（e0546830），与 30s 快照共用 `SqlQuoteSnapshotRepository` 写前 `ensure_quote_partitions` 自动建当日分区（跨午夜按各 `ts` 各自 ensure），不重做/修改 M1a 分区逻辑；本项默认关闭，不代表可直接长期开启（真实连续竞价长跑与实测内存/时延仍是上线前置）。
+- **M2 接口位置**：`app.state.quote_stream_ring`（`QuoteStreamRing.latest/series/since/reset/duplicates`）、`QuoteStreamFrame.to_payload()`、`StreamGap`；采集侧 `CollectQuoteStream` / `QuoteStreamSequencer` 可按需复用。**未做**：MCP `stream_read`、唤醒摘要、订阅租约、信号事件、SSE/WS/前端，也未在采集/落库/ring 路径调用 `PublishEvent`/`enqueue_wake`/模型。
+- **验证**：单测 `backend/tests/test_quote_stream.py`（解析/单位/畸形/分块/超时/429/时段/非交易日/目标上限/ring/seq/不叠加/事件禁用 AST 断言），测试库集成 `backend/tests/test_quote_stream_db.py`（隔离 schema 建 RANGE(ts) 分区父表，验证 `SqlQuoteSnapshotRepository` 写前自动建当日分区、批量写、按代码 as_of、幂等与单边空 NULL；不改共享测试库 public 分区）。连续竞价真实长窗口 3s 采集**未在本项运行**（默认关闭，未部署/未写真实数据）。
+
 ### 6.3 接口草案（字段/事件/订阅语义）
 
 **MCP 工具（拟新增 3 个；实现时须同步 `docs/mcp-tools.md` 工具总数与描述规范）**
@@ -478,14 +485,14 @@ data: {"seq": 8421, "trade_date": "2026-12-24", "ts": "...", "ticks": [...], "bo
 | 1 | Skydive 内部协议、帧率、延迟、tokenizer、动作空间、是否有 API | **未公开**；第三方参数（WebRTC/H.264/200ms 等）未独立核实，不用于设计 | 只引用官方定性声明；如需再查官方系统卡附录（本次 TLS 失败） |
 | 2 | 系统卡附录红队数字（18 人/400 小时/31 项等） | **未核实**（仅检索摘要） | 不写入结论 |
 | 3 | CLI/ACP 无头运行时能否读本地图片（Claude Code `Read`、Codex/DSH、ACP image block） | **未实测**；当前平台无图像通道是事实 | M4 前做最小 spike；未通过则路线 C 不做 |
-| 4 | 腾讯 3s 批量在连续竞价持续 30–60 分钟的成功率/限流/更新节奏 | **未实测** | M0 探针（有外网交易时段） |
-| 5 | 腾讯批量响应同时解析 tick+五档后，与现有两条路径字段/单位完全一致 | 代码注释与解析器支持，但**合并路径未实测** | M0 对拍现有 `get_quotes`/`get_depths` 输出 |
-| 6 | `quote_tick`/`quote_book` 分区迁移成本与现有查询兼容 | **已落地（M1a，2026-12-24）**：`ts` 上海自然日 RANGE 分区，PK/`ON CONFLICT`/`ts` 查询不变 | 隔离 schema 实测 `upgrade/downgrade/upgrade` 保留种子行并按日路由；`EXPLAIN` 单日裁剪；写入前 `ensure_quote_partitions` 并发幂等；保留期默认关闭/dry-run 用例。生产迁移耗时/锁/磁盘前置检查见 `docs/deployment.md` §6 |
-| 7 | 全局 3s 节流 `_LAST_REQUEST_AT` 是否覆盖腾讯批量路径、与新任务如何共享 | 代码存在但未细读实现 | M1 前确认；统一走 host 令牌桶/节流 |
+| 4 | 腾讯 3s 批量在连续竞价持续 30–60 分钟的成功率/限流/更新节奏 | **M0 已实测**（item 627，2026-12-24 13:51–14:07：321 拍 100% 成功 / p95 39.8ms / 0 限流）；M1 真实连续竞价长窗口未跑 | M1 默认关；开启前在测试环境连续竞价小规模灰度 |
+| 5 | 腾讯批量响应同时解析 tick+五档后，与现有两条路径字段/单位完全一致 | **M1 已实现合并解析** `TencentAdapter.get_quote_stream` + 单测（含 688 五档 ×100 收盘后小样本对拍）；连续竞价对拍未做 | 灰度时抽样与 `get_quotes`/`get_depths` 对拍 |
+| 6 | `quote_tick`/`quote_book` 分区迁移成本与现有查询兼容 | **已落地（M1a，2026-12-24）**：`ts` 上海自然日 RANGE 分区，PK/`ON CONFLICT`/`ts` 查询不变；M1b 已 rebase 并复用 `SqlQuoteSnapshotRepository` 的 `ensure_quote_partitions` | 隔离 schema 实测 `upgrade/downgrade/upgrade` 保留种子行并按日路由；`EXPLAIN` 单日裁剪；写入前 `ensure_quote_partitions` 并发幂等；保留期默认关闭/dry-run 用例；M1b 测试验证写前自动建当日分区。生产迁移耗时/锁/磁盘前置检查见 `docs/deployment.md` §6 |
+| 7 | 全局 3s 节流 `_LAST_REQUEST_AT` 是否覆盖腾讯批量路径、与新任务如何共享 | **已确认**：现有源没有全局 `_LAST_REQUEST_AT`，容器统一为每个源注入同 `httpx` client 的 `HostRateLimiter`（8 QPS / burst 16 / max_wait 2s）+ 熔断器；M1 复用同一 client，不另建限流 | 单测覆盖限流/429/熔断映射为 `upstream_failed` |
 | 8 | 60s 量能基线所需历史分钟数据在 3s 粒度下是否够、缺失时 fallback 是否可接受 | 未实测 | M0/M3 回放评估；缺基线时标 gap 或降级为当日均值 |
 | 9 | 模型从摘要/序列做判断的真实质量与延迟 | 未验证；依赖具体 CLI/模型 | M2/M3 影子观察 + 人工抽样；不承诺 alpha |
-| 10 | 多进程/多实例下进程内 ring 与租约失效 | 已知风险（单进程 `DataScheduler` 前提） | 多实例前换 Redis/DB 回退；写进 roadmap |
-| 11 | `quote_tick` 按 30s 现有表是否已有数据分区规范 | **已落地（M1a）**：两表按 `ts` 上海自然日 RANGE 分区，`docs/data-model.md` / `docs/collection-schedule.md` 已同步 | 后续 3s 写入复用 `ensure_quote_partitions`，不新增列 |
+| 10 | 多进程/多实例下进程内 ring 与租约失效 | 已知风险（单进程 `DataScheduler` 前提）；M1b 进程内 ring 与本地 seq 文件水位同样仅为单进程假设 | 多实例前换 Redis/DB 回退；写进 roadmap |
+| 11 | `quote_tick` 按 30s 现有表是否已有数据分区规范 | **已落地（M1a）**：两表按 `ts` 上海自然日 RANGE 分区，`docs/data-model.md` / `docs/collection-schedule.md` 已同步；M1b 3s 写入复用 `ensure_quote_partitions`，不新增列 | M1b 单测+测试库验证跨日/缺分区自动建区；后续不新增列 |
 | 12 | 信号阈值与「每事件每日一次」watch dedupe 的冲突 | 设计已指出（§4.8） | M3 用冷却桶去重/新事件类型时解决，先回放验证量级 |
 
 **结论性立场**：把路线 B 当作「给 agent 装上短时视觉皮层之外的**数值盯盘神经**」——服务端廉价地持续看、必要时才叫醒；视觉（路线 A/C）只在证明有稳定增量后再按需补一张图。它不会把 Arena 变成 Skydive，但能把「agent 只能轮询 MCP、睡着就瞎」变成「睡着时有人替它记着胶片，异常时叫醒它，醒来能回看」。

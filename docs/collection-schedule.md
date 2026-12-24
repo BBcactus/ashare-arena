@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-12-16
+updated: 2026-12-24
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -236,6 +236,25 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 - 旧约定「09:25–09:31:30 竞价静默让位」在本项目由竞价采集任务（见下节）承接：snapshot 从 09:30 连续竞价起采，竞价任务只在 09:25–09:31 的 5 分钟窗口内跑一次，两者不抢同一份上游（snapshot 走腾讯五档 + 东财快照，竞价走东财全市场 clist）。
 - **分区与保留期（M1a，2026-12-24）**：两表已改为 PostgreSQL RANGE 分区表，分区键 `ts`、按上海自然日切（子分区 `quote_tick_YYYYMMDD` / `quote_book_YYYYMMDD`，无 DEFAULT 分区）。`SqlQuoteSnapshotRepository` 插入前按本批 `ts` 调 `ensure_quote_partitions` 幂等建缺失分区（`pg_advisory_xact_lock` 串行化，并发安全）；现有主键 `(code, ts)`、`ON CONFLICT (code, ts) DO NOTHING` 与 `ts` 范围查询不变且可裁剪单日分区。每日 04:18 `quote-detail-retention` 到期 `DROP TABLE` 过期分区（保留最近 5 个交易日）；**默认关闭且默认 dry-run**（`QUOTE_DETAIL_RETENTION_ENABLED=false`、`QUOTE_DETAIL_RETENTION_DRY_RUN=true`），未显式开启不删任何数据，迁移本身不删旧数据，详见 `docs/data-model.md` §quote_tick 与 `docs/deployment.md` §6。
 
+### 3 秒行情流采集（独立节拍 · `quote_stream_*` · 默认关）
+
+> 设计来源：`docs/design/agent-realtime-market-stream-research.md` §4、§6.2 M1。**本项只做服务端采集 + 进程内 ring + 复用现有两表落库**；摘要 / `stream_read` / 订阅租约 / 信号事件留给 M2/M3。
+
+| 项 | 取值 | 理由 |
+|---|---|---|
+| 开关 | `QUOTE_STREAM_ENABLED`，**默认 false** | 关闭时 `main.py` 不建 runner、不注册任何采集，零上游请求；无目标/非时段同样不请求 |
+| 节拍 | 每 **3 秒**一拍，独立 `QuoteStreamRunner`（不是 `DataScheduler`：调度器默认 20s tick 看不见 3s 任务） | 固定网格对齐；上一拍未回**不叠加**，错过的槽位记 `upstream_slow` 且下一拍 `seq` 跳号，不排队补发 |
+| 运行时段 | 连续竞价 09:30–11:30 / 13:00–14:57 且交易日 | 复用 `is_continuous_trading` + 交易日历；非时段/非交易日直接 skip、零请求 |
+| 目标范围 | 「持仓 ∪ 在途委托 ∪ 观察池 ∪ 活跃强势股」并集（复用 `CompositeSnapshotScope` 四个 helper），可注入 scope | 不造订阅 API；M3 再接订阅租约。排序后默认上限 `QUOTE_STREAM_MAX_SYMBOLS=50`，硬顶 100；空目标不发请求 |
+| 上游 | `TencentAdapter.get_quote_stream(codes)`：一次 `qt.gtimg.cn` 批量请求同时解析 tick + 五档，50 只分块 | 不新增行情源；走容器共享 `httpx` client，自动共用 `HostRateLimiter`（8 QPS / burst 16 / max_wait 2s）与熔断器，与 `quote-snapshot` / `watch-evaluate` / `sector-flow-live` 共享令牌桶；单拍请求超时约 2s（`QUOTE_STREAM_TIMEOUT_SECONDS`） |
+| 失败语义 | 超时/断连/非 200/429/限流/熔断 → 该拍记 `upstream_failed`，不编造；坏行记 `malformed_line`/`malformed_ts`，缺 tick 记 `quote_missing`，缺失行情 `quote_stale`（默认 >60s），缺五档/单边空记 `book_missing`（`no_depth`/`bids_empty`/`asks_empty`） | 0 价/0 量档截断，单边空保留另一侧（不补 0）；`(code, as_of)` 完全相同视为重复，不重复计变化/不重复入 ring |
+| 帧与 seq | 帧含 `seq`（每交易日单调递增，watermark 存 `QUOTE_STREAM_SEQ_FILE` 默认 `data/quote_stream_seq.json`）、`trade_date`、`ts`、`as_of`、`source`、`ticks[]`、`books[]`、`gaps[]` | 跨日重置；进程重启从文件续号，首次无水位/跨日新文件记 `seq_reset`；水位写失败记 `seq_persist_failed`，不伪装连续；每只代码的 `as_of` 用上游 `parts[30]`，不拿批次时间冒充 |
+| 进程内 ring | 每 symbol 最多 **600 拍**（30 分钟；50 只约 12MB / 100 只约 24MB），`app.state.quote_stream_ring` 供 M2 读 | 有界 `deque(maxlen=600)`，按 `(code, as_of)` 幂等，跨日清空，符号上限 LRU；不新增表、不新增列 |
+| 落库 | 每拍批量写现有 `quote_tick` / `quote_book`（`SqlQuoteSnapshotRepository`，`ON CONFLICT (code, ts) DO NOTHING`）；单拍写失败记 `db_write_failed` 后继续下一拍 | 不新增表/列；复用 M1a 的 `SqlQuoteSnapshotRepository` 写前 `ensure_quote_partitions`，按本批 `ts` 的上海日期自动建缺失日分区（跨午夜各 `ts` 各自 ensure），不重做分区逻辑 |
+| 边界 | 采集/落库/ring 路径不 `PublishEvent`、不 `enqueue_wake`、不调模型、不新增 SSE/WS/前端；不改 30s `quote-snapshot` 与撮合/风控/账务 | 逐拍不推 agent；M2 从 ring 读/做摘要 |
+
+**688 五档量单位核实（2026-12-24 收盘后小样本对拍）**：腾讯五档量对所有代码（含 688）均按 `×100` 换算为股——`sh688002` 腾讯 ask1 raw 29 ↔ 新浪 2905 股、`sh688012` 腾讯 bid1 raw 24 ↔ 新浪 2414 股，`sh600000`/`sh688981` 总量亦与新浪/成交额一致。故保留 `parse_depth` 的 `×100`，不特判 200 股/手；M0 看到的 raw=1 表示 100 股。**风险**：仅收盘后单次小样本，尚未在连续竞价长窗口复验；若后续连续竞价对拍发现偏离再看。收盘后五档可能只剩单边，按 `bids_empty`/`asks_empty` gap 处理。
+
 ## 资讯周期采集（interval · news）
 
 任务名 `news-collect`，`DataScheduler.add_interval_job`，默认每 **3 分钟**一次（`NEWS_INTERVAL_SECONDS=180`，`NEWS_ENABLED` 可关）。落库后逐条发 `market.news_flash`（item 271，唤醒冷却 `NEWS_WAKE_COOLDOWN_SECONDS=900`）。源：**财联社电报 + 华尔街见闻全球 + 同花顺 7×24，三源并发**（`app/marketdata/infrastructure/news_source.py` 的 `ClsNewsAdapter` / `WscnNewsAdapter` / `ThsNewsAdapter`）。
@@ -286,6 +305,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 进程 | 周期 | 单实例锁 | 租约心跳 | 职责 |
 |---|---|---|---|---|
 | collector | 30 秒（默认，可配） | 无（单进程 interval 任务 `quote-snapshot`） | — | 采「持仓/在途委托/观察池/配置/强势股」并集：≤200 只 tick + ≤50 只五档，落 `quote_tick` / `quote_book` |
+| quote-stream | 3 秒（独立 `QuoteStreamRunner`，`QUOTE_STREAM_ENABLED` 默认关） | 无（单进程内存 ring，重启清空） | — | 连续竞价内对「持仓∪在途委托∪观察∪强势股」并集（≤50 默认/100 硬顶）一次批量取 tick+五档，写 `quote_tick`/`quote_book` + 600 拍/只 ring |
 | news | 3 分钟（默认，可配） | 无（同一调度器 interval 任务 `news-collect`） | — | 三源快讯（财联社/华尔街见闻/同花顺），24×7 全天采，去重落 `news` 并发 `market.news_flash` |
 | auction | 每交易日 09:25:05 | 无（同一调度器 daily 任务 `auction-snapshot`） | — | 东财全市场竞价快照，09:25–09:31 窗口内跑一次，落 `auction_daily` |
 | matcher | 3 秒 | 无（扫 `oms_order` 表） | — | 撮合委托队列 |
@@ -301,6 +321,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 09:15–09:25 | 集合竞价 | 竞价采集（旧链路） | 09:25 开盘价确定 |
 | 09:25:05 | 竞价快照 | `auction-snapshot`（daily，东财 clist 全市场） | 09:25–09:31 窗口内跑一次，落 `auction_daily`；09:30 后混入连续竞价就采不到真竞价 |
 | 09:30–11:30 / 13:00–15:00 | 五档盘口 + 现价 | collector（`quote-snapshot`，≤200 只 tick / ≤50 只五档） | 每 30 秒（旧链路为 3 秒，见上节边界） |
+| 09:30–11:30 / 13:00–14:57 | 3 秒行情流（tick + 五档） | `quote-stream`（独立 3s 节拍，默认关，≤50 默认/100 硬顶） | 写现有两表 + 进程内 600 拍 ring；与 30s 快照共用腾讯 host 令牌桶；非时段/无目标不请求 |
 | 24×7（每 3 分钟） | 资讯 | `news-collect`（三源 7×24） | 全天采，盘前/盘后公告同样影响决策；不翻页必须定时抓 |
 | 15:05 后 | 涨停池（最终版） | 东财 | 15:05 才给当日完整名单 |
 | 盘后当晚 | 龙虎榜 | 东财/交易所 | 陆续发布，通常 19:20 后才稳定 |
