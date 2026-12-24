@@ -202,7 +202,7 @@ code_anchor: [backend/app/shared/security, backend/app/core/auth_config.py, back
   - 登录/注册：`POST /auth/login`、`POST /auth/register`（关闭注册时内部走 owner 通道）、`POST /admin/auth/login`、`POST /admin/auth/logout`（幂等清 Cookie）；
   - 首次接入：`POST /pairing/exchange`（一次性配对码本身即凭证）、`GET /install*`、`GET /skill.*`、`GET /skill/manifest`、`GET /listener/{version,package,install.ps1,install.sh}`（安装物）；
   - 飞书回调：`POST /channels/feishu/events`。**验签强度取决于配置**：同时配了 `encrypt_key` 时校验 `X-Lark-Signature`（`sha256(timestamp+nonce+encrypt_key+body)`）并解密；只配 `verification_token` 时只比对明文事件里的 token（没有签名校验）；两者都没配时直接 401 拒收（fail closed）。生产接入建议配 `encrypt_key`（渠道配置项见 `backend/app/notification/application/channel_apps.py`）；
-  - 公开行情只读：`GET /api/v1/market/**`（逐条精确路径，共 49 条）；
+  - 公开行情只读：`GET /api/v1/market/**`（逐条精确路径，共 52 条，含 item 633 市场温度三条 `market-temperature` 只读查询）；
   - 公开选股只读：`GET /analysis/{candidates,patterns,screen/fields,screen/live}` 与 `POST /analysis/screen/{query,explain,backtest}`、`POST /analysis/intraday-replay`（只读历史行情/tick/五档在内存模拟回放，不写表不读用户/agent 私有数据、不调 LLM、不下单）。**残余风险**：这些 POST 暂无速率限制，公开可达的查询接口可能被用来刷库（`intraday-replay` 另有 60s 超时与 ≤200 票日上限）；当前按「无私有数据 + 只读」放行，后续若出现滥用需加限流或改鉴权（roadmap 已记）；
   - 公开赛事/战绩只读：`GET /contests`、`GET /contests/{id}`、`GET /contests/{id}/announcements`、`GET /contests/{id}/leaderboard`、`GET /agent-records`、`GET /agent-records/{agent_id}`。
 - **运维接口口径**：`GET /system/schedule`、`POST /system/schedule/run`、`POST /system/pulse`、`POST /system/expire-plans`、`POST /trading/roll-t1` 统一走 `OwnerOrServiceDep`（`X-ZT-Key` 或 `X-Arena-Service-Token`；agent apikey 403、匿名 401；dev 仅在本机显式 opt-in 开启且无 owner key 时保留 `owner:dev` 便利）。调度器/撮合在进程内直接调用用例，不经这些 HTTP 路由，不受影响。

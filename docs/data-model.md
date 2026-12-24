@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-24
+updated: 2026-12-25
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -1049,6 +1049,19 @@ updated_at / ingested_at        timestamptz
 历史行保持 NULL（迁移不回填）；需要补齐时跑 `backend/scripts/backfill_source_provenance.py`，
 按 `--table --source --from --to` 只更新 `source IS NULL` 的行。`MARKETDATA_PROVENANCE_ENABLED=false`
 时仓储忽略 source（保留旧行为）。
+
+### 盘中市场温度 / 情绪 / 微观结构特征快照（item 633，**不落表**）
+
+特征由 `app/marketdata/domain/market_temperature.py` 纯函数现算（`rule_version="mt-1"`），
+不新增表/列/迁移，也不写库；口径与固定样例见 `docs/design/agent-realtime-market-stream-research.md`：
+
+- **市场概览** `GetMarketTemperature`：`money_effect` 复用 `GetEmotion`（`zt_pool/zb_pool/dt_pool/emotion_daily` + 昨日涨停现价），
+  `seal_quality` 复用 `GetZtPool` 当日行（`seal_ratio/seal_amount/amount/break_count/first_limit_time`）+ `seal_snapshot` 最新时点，
+  `sector_linkage` 复用 `GetSectorBoard`（`sector_daily`/`sector_flow_daily` 或盘中 `sector_flow_tick`），
+  `turnover` 用 `sector_flow_tick` 最新一拍 Σ`amount` 对比上一交易日同时刻（仅对照可用时）。
+  综合分是透明权重（各项归一 0–1，缺项剔除后按可用权重归一，覆盖 <0.5 不出分）→ 规则化 `stage`（冰点/修复/发酵/分歧/高潮/退潮，仅描述/检索，不自动下单）；缺项写 `gaps[]`，不补 0（来源标记 `as_of`/`captured_at` 逐项标注）。
+- **个股微观结构** `GetStockTemperature`：样本优先 3s `quote_stream` 进程内 ring（不落库），缺失读 `quote_tick`/`quote_book`（30s 快照）回退；只取 `ts <= now` 的样本，窗口 `[last_ts-window, last_ts]`（`window_seconds` 30–900）。VWAP=`Σamount/Σvolume`；量比=最近 60s 量÷前 60s 量；5 分钟均量比=最近 60s 量÷前 300s 均量（每分）；盘口 `spread_bps=(ask1-bid1)/((ask1+bid1)/2)×10000`、`imbalance_top1=(bid1−ask1)/(bid1+ask1)`、`imbalance_top5=(Σ5档买量−Σ5档卖量)/(Σ5档买量+Σ5档卖量)`、涨停封单 `seal_change_60s` 相对 60s 前同票盘口（无基线写 gap）；过期/缺盘口/缺涨停价均为 gap 或 `status=stale`，不填 0。
+- **板块温度** `GetSectorTemperature`：`sector_meta` + `sector_member`（只取代码、不拉日线）+ `sector_board(sort=change)` + `GetEmotion` 梯队交集（连板龙头/跟随）+ `sector_limit_up_counts`；同 kind 截面均值/分位只算同日可比值。未知板块/缺成分/缺涨停梯队都在 `status`/`gaps` 明示（`sector_temperature.*`、`sector_linkage.*`）。
 
 ## 2. 事件中枢（shared/events）
 

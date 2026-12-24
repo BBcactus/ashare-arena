@@ -129,16 +129,21 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 116 | `stream_read` | codes?（逗号分隔 ≤20 只；raw 时 ≤3 只）, scope?=market\|codes\|agent, window_seconds=180（30–1800）, fields?=`tick,book`, raw=false, sample_seconds?（≥3） | 只读最近行情流（M1b 3 秒一拍 tick+五档有界 ring）：fact 含 source/as_of/trade_date/window_start/window_end/window_seconds/seq{ring_last,missing_frames_in_ring}/freshness/ring/market + series[]（每只 code/source/as_of/window_start/window_end/window_seconds/fields/raw/sample_seconds/downsampled_reason/freshness{status,age_seconds,as_of}/seq{first,last,ring_last,missing_frames,expected_frames,frame_count}/points[]/features{price,change_pct,avg_price,high,low,window_return,ret_30s,ret_60s,volume_delta,amount_delta,vwap,vwap_dev,book_imbalance,book_imbalance_change,spread_bps,as_of,version}/gaps[]）+ gaps[]（缺失/陈旧/丢拍/降采样/raw 截断显式列出，不静默丢）+ view_version/feature_version。**入口摘要不是查询上限**：摘要没列到的票、更长窗口、原始短窗都用本工具另查；缺数据给 gap 不补 0 |
 | 117 | `stream_subscribe` | codes（逗号分隔 ≤100 只）, ttl_seconds?（默认 300，30–1800）, fields?, watch_item_id?, signal_kinds? | 订阅/续期行情流租约（M3，按 agent 隔离，进程内重启即失效）：fact.subscriptions[]（subscription_id/code/status/active/expires_at/ttl_seconds/fields/signal_kinds/watch_item_id）/created/updated/count/active_count/limits/gaps + evidence/as_of。配额默认每 agent 50 只（硬顶 100），TTL 越界/非法代码/非交易时段（登记但 `inactive_outside_trading`）/超配额全部显式 gap；订阅只给服务端评估与 `scope=agent` 资格，**不每拍唤醒、不下单**，命中仍走 `market.watch_hit` |
 | 118 | `stream_unsubscribe` | codes?（逗号分隔；省略=清空本人全部租约） | 退订行情流租约（只影响自己）：fact.removed[]/not_found[]（显式列出没订过的代码）/remaining/count/gaps + evidence/as_of；退订后相关 watch 流条件不再命中（记 `no_subscription` gap） |
+| 120 | `market_temperature_get` | 无 | 盘中市场温度概览（只读，item 633）：status（ok/partial/stale/not_available）/temperature{score 0–100, stage 冰点\|修复\|发酵\|分歧\|高潮\|退潮, stage_reason, coverage, weights, components}/money_effect（涨跌停、炸板率、最高板、晋级率、昨日涨停溢价、梯队每档最多 3 只）/seal_quality（均封单比、均封单成交比、开板数、首封中位、最新封单快照）/sector_linkage（industry+concept 最强/涨停最多板块、扩散比）/turnover（Σamount 与较昨日同期变化）/summary（≤800 字）/gaps[]。缺失写 gaps 不补 0；阶段标签只描述不约束。时间语义：当前三工具只提供实时快照，不做历史时点回放；`now` 仅用于时钟注入/as_of/测试（情绪/涨停池/封单快照/板块榜/成交额 capture 取各自最新截面，不吃 `now` 过滤；历史回放待后续统一 as-of 接口）；个股微观已按 `now` 严格剔除 `ts>now` 未来样本 |
+| 121 | `stock_temperature_get` | code（必填）, window_seconds=180（30–900）, include_points=true, include_relative_strength=true | 个股微观结构（只读）：status/microstructure{price, change_pct, ret_30s, ret_60s, vwap, vwap_deviation, volume_ratio_60s, volume_ratio_5m, volume_surge, price_volume{state, divergent}, book{spread_bps, imbalance_top1, imbalance_top5}, at_limit_up, seal{seal_volume, seal_amount, seal_change_60s, broken}, points[], gaps[]}/relative_strength/source{ticks, books, ring_enabled}/summary。样本优先 3s 行情流 ring（开启时），否则回退本地 quote_tick/quote_book（30s）；无样本 status=not_available + gap，不报错 |
+| 122 | `sector_temperature_get` | code（板块代码，必填）, kind? | 板块温度（只读）：status/sector_temperature{strength{change_pct, main_net, rank, up_count, down_count, zt_count}, breadth{limit_up_count, member_count, zt_ratio}, relative{vs_kind_mean_change_pct, peer_ratio}, leader, followers{count, top}, stale}/summary。涨停家数与连板龙头只匹配本地成分股；未知板块 gap=sector_temperature.unknown_sector |
 
 >
 > `/market/lhb/seats`（活跃席位 184）仍只有 REST；席位明细走 `dragon_tiger_get(view=seats)`。
 >
 > 行情补全 23–28 见 §三之二；打板细节 29–30 见 §三之三；板块概况 88–89 见 §三之五；
-> 龙虎榜画像/历史日期（view=profiles|dates，13）与交易日历（90）见 §三之七。
+> 龙虎榜画像/历史日期（view=profiles|dates，13）与交易日历（90）见 §三之七；
+> 盘中温度/情绪/微观结构三工具（120–122，item 633）见上表与 §三之一。
 > 各工具的参数上下限、分页信封与 gap 语义见 §三之一。
 
 ## 三之一、行情类参数边界（读法 / 上限 / 别名）
 
+- 温度三工具（120–122）：只读本地库/ring；`status` 四态与 `gaps[]` 同读、缺项不补 0；`window_seconds` 30–900（默认 180，丢 `ts>now`）；`kind` 只校验（不一致 422）；`stage` 仅描述与检索、不下单（`rule_version=mt-1`）。
 - `kline_get`：period 只有 `1d|1w|1m`（默认 `1d`）；count 1–2000（默认 100）；adjust `qfq`（默认）/`hfq`/`none`——**默认复权价**，对账原始价必须显式传 `none`；`fact.adjust` 回显实际口径。
   - **code 也收指数**（`sh`/`hs300`/`000001.SH`）：裸 6 位数字按个股（`000001`=平安银行）；指数 K 线不复权、`adjust` 被忽略。详见 §三之六。
 - `quote_get`：单只 `code`，多只 `codes`；批量回 `fact.items[]`+`count`，单只回该只对象。
@@ -836,9 +841,9 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **20** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **6** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** + 交易日志 **6** = **119 个**。
-- 119 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 121。
+- 交易 **9** + 行情 **23** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **6** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** + 交易日志 **6** = **122 个**。
+- 122 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 124。
 - 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅调试。
 - `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` host + `ARENA_MCP_ALLOWED_HOSTS`）。不在名单回 `421 Invalid Host header`（鉴权后的传输层拒绝），见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`：`account.query` → `account_query`。

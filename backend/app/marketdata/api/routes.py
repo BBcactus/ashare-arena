@@ -76,6 +76,8 @@ IndexGranularityQuery = Annotated[str, Query(pattern="^(1|5)$")]
 IndexCountQuery = Annotated[int, Query(ge=1, le=1000)]
 #: 涨速窗口（秒）：与 application/get_speed.py 的上下限保持一致。
 WindowQuery = Annotated[int, Query(ge=30, le=600)]
+#: 个股微观结构样本窗（秒）：与 domain/market_temperature.py 的 MICRO_MIN/MAX 一致。
+StockTempWindowQuery = Annotated[int, Query(ge=30, le=900)]
 #: 竞价过程时段边界：HH:MM 或 HH:MM:SS；时分秒范围由用例 `time.fromisoformat` 校验。
 ClockQuery = Annotated[str, Query(pattern=r"^\d{1,2}:\d{2}(:\d{2})?$")]
 
@@ -965,4 +967,52 @@ async def unsubscribe_market_stream(
             ),
         )
         await session.commit()
+
+
+@router.get("/market-temperature")
+async def market_temperature(request: Request):
+    """盘中市场温度与情绪特征快照（只读）：赚钱效应 / 封板质量 / 板块联动 / 成交额变化。
+
+    另给 0–100 温度分与规则化阶段标签（只描述与检索，不是交易指令）。
+    缺分项不补 0：`fact.status`（ok/partial/stale/not_available）+ `fact.gaps[]` 说明；
+    只用本地库与进程内行情流，不现场打上游。
+    """
+    result = await _container(request).get_market_temperature.execute()
+    return api_ok(result.to_dict())
+
+
+@router.get("/market-temperature/stock/{code}")
+async def stock_temperature(
+    request: Request,
+    code: str,
+    window_seconds: StockTempWindowQuery = 180,
+    include_points: bool = True,
+    include_relative_strength: bool = True,
+):
+    """个股盘中微观结构特征快照：VWAP 偏离 / 30s·60s 动量 / 量比 / 价量背离 / 五档失衡 / 封单变化。
+
+    样本优先取进程内 3 秒行情流 ring（开启时），否则回退本地 quote_tick/quote_book（30s 快照）；
+    无样本时 `fact.status=not_available` + `fact.gaps`（不报错、不编造）。
+    """
+    result = await _container(request).get_stock_temperature.execute(
+        code,
+        window_seconds=window_seconds,
+        include_points=include_points,
+        include_relative_strength=include_relative_strength,
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/market-temperature/sector/{sector_code}")
+async def sector_temperature(
+    request: Request,
+    sector_code: str,
+    kind: str | None = Query(None, pattern="^(industry|concept)$"),
+):
+    """板块盘中温度特征快照：相对同 kind 排名 / 涨停结构 / 连板龙头与跟随。
+
+    成分涨停家数取本地涨停池 + 板块成员交集，龙头/跟随取当日情绪梯队在成分股中的匹配；
+    本地板块表无此代码时 `gap=sector_temperature.unknown_sector`。
+    """
+    result = await _container(request).get_sector_temperature.execute(sector_code, kind=kind)
     return api_ok(result.to_dict())

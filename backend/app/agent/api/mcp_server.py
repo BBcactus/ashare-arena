@@ -2081,6 +2081,92 @@ async def limit_up_ladder_get(trade_date: TradeDate = None) -> dict[str, Any]:
 
 
 @server.tool(
+    description="盘中市场温度与情绪概览（只读）：赚钱效应、封板质量、板块联动、成交额变化，"
+    "并折成 0–100 温度分与规则化阶段标签（冰点/修复/发酵/分歧/高潮/退潮；只描述与检索，不是交易指令、"
+    "不自动下单）。与 emotion_get 分工：那个给单日情绪原始指标，这个把情绪 + 封单 + 板块 + 成交额"
+    "合成一份带缺口/新鲜度的盘中快照。"
+    "何时用：盘中被唤醒或盯盘前先看全局冷热与赚钱效应，再决定要不要细看个股（stock_temperature_get）"
+    "或板块（sector_temperature_get）。"
+    "参数：无。"
+    "返回：fact.status（ok/partial/stale/not_available）/temperature{score, stage, stage_reason, "
+    "coverage, components}/money_effect{zt_count, zb_count, dt_count, max_board, promote_rate, "
+    "premium_avg, zb_rate, ladder}/seal_quality{seal_ratio_avg, seal_to_amount_avg, opened_ratio, "
+    "first_seal_median, snapshot}/sector_linkage{strongest, hottest, zt_board_count, diffusion_ratio}"
+    "/turnover{amount, amount_change_ratio}/summary（≤800 字中文摘要）/gaps[]。"
+    "失败：不报错；某分项没数据时 status=partial 或 not_available 且 gaps 写明原因，缺项不补 0。"
+)
+async def market_temperature_get() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/market/market-temperature")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="个股盘中微观结构快照（只读）：VWAP 偏离、30s/60s 动量、量比（60s/5m）、量增、"
+    "价量背离、五档失衡/委比、涨停封单 60s 变化、窗口高低回撤；可附带相对强度。"
+    "何时用：自选/持仓/异动票要判断「价格相对分时均价贵不贵、量能有没有放大、盘口哪边压着、"
+    "封单在加还是在撤」时一次看全，不用逐帧读原始 tick。"
+    "参数：code 必填；window_seconds 默认 180（30–900，样本窗相对最后一拍）；"
+    "include_points 默认 true（最多 40 个等距采样点）；include_relative_strength 默认 true（附 RS/分位/位次）。"
+    "返回：fact.status（ok/stale/not_available）/microstructure{price, change_pct, ret_30s, ret_60s, "
+    "vwap, vwap_deviation, volume_ratio_60s, volume_ratio_5m, volume_surge, price_volume{state, divergent}, "
+    "book{spread_bps, imbalance_top5, imbalance_top1}, at_limit_up, seal{seal_volume, seal_change_60s, broken}, "
+    "points[], gaps[]}/source{ticks, books, ring_enabled}/summary。"
+    "时点：优先读进程内 3s 行情流 ring（若开启），否则回退本地 quote_tick/quote_book（30s 快照）；"
+    "as_of 为最后一笔样本时刻。"
+    "失败：不报错；窗口内无样本时 status=not_available 且 gaps 含 microstructure.no_samples。"
+)
+async def stock_temperature_get(
+    code: Annotated[str, Field(description="股票代码（6 位，如 600000；可带 sh/sz 前缀）")],
+    window_seconds: Annotated[
+        int, Field(description="样本窗（秒），默认 180，范围 30–900", ge=30, le=900)
+    ] = 180,
+    include_points: Annotated[
+        bool, Field(description="是否返回采样 points（最多 40 点），默认 true")
+    ] = True,
+    include_relative_strength: Annotated[
+        bool, Field(description="是否附带相对强度（RS/分位/位次），默认 true")
+    ] = True,
+) -> dict[str, Any]:
+    params = {
+        "window_seconds": window_seconds,
+        "include_points": "true" if include_points else "false",
+        "include_relative_strength": "true" if include_relative_strength else "false",
+    }
+    try:
+        return await _request(
+            "GET", f"/api/v1/market/market-temperature/stock/{code}", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="板块盘中温度快照（只读）：板块涨跌幅/主力净额/成交额占比与同 kind 名次、"
+    "成分涨停家数与连板龙头/跟随梯队、相对同 kind 均值强弱。"
+    "何时用：判断某个板块是整体走强还是个别票孤军、谁在领涨、跟风多不多；"
+    "先用 sector_board_get 找板块代码，再用这个看联动与涨停结构。"
+    "参数：code 必填（板块代码，如 BK0475）；kind 可选 industry/concept，给了就校验与本地板块类型一致。"
+    "返回：fact.status/sector_temperature{strength{change_pct, main_net, rank, up_count, down_count}, "
+    "breadth{limit_up_count, member_count, zt_ratio}, relative{vs_kind_mean_change_pct, peer_ratio}, "
+    "leader{name, board_count}, followers{count, top}, stale, gaps}/summary。"
+    "失败：gap=sector_temperature.unknown_sector 表示本地板块表无此代码；板块榜暂缺时 status=not_available。"
+)
+async def sector_temperature_get(
+    code: Annotated[str, Field(description="板块代码（如 BK0475）")],
+    kind: Annotated[
+        str | None, Field(description="可选校验：industry / concept，与本地板块类型不一致会 422")
+    ] = None,
+) -> dict[str, Any]:
+    kwargs = {"params": {"kind": kind}} if kind else {}
+    try:
+        return await _request("GET", f"/api/v1/market/market-temperature/sector/{code}", **kwargs)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="集合竞价：按竞价额倒序（09:25 定盘）看全市场，或给 code 查单票。"
     "何时用：9:25 后看谁被抢跑、谁低开；看某只票自己的竞价（竞价价/量/额、竞价涨跌幅、是否竞价涨停）。"
     "参数：trade_date 省略=最近交易日；**code 给了就只返回该票一条**（命中 fact.rows 一条，"
