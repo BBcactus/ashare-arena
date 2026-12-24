@@ -14,6 +14,7 @@ import {
   agentStatusLabel,
 } from "../agent-model";
 import { useStrategyOptions } from "../use-strategy-options";
+import { CapabilityUpgradesCard } from "./CapabilityUpgrades";
 
 /**
  * 概览（parity #8）：归属 / 角色 / 打法 / 权限档位 / 生命周期 / 在赛，
@@ -157,6 +158,7 @@ export function OverviewTab({ detail }: { readonly detail: AdminAgentDetail }) {
           </CardContent>
         </Card>
       </div>
+        <CapabilityUpgradesCard agentId={detail.id} />
       </div>
     </div>
   );

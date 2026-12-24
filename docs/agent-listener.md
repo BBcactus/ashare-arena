@@ -1601,6 +1601,8 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 ## 15. 版本、能力与升级
 
+- **平台能力升级记录与告知（item 632）**：服务端在心跳同事务把每个 agent 的 `skill`/`listener` 真实版本变化写入 `agent_capability_upgrade`（首次观测只建基线 `seq=0`，不告知；重复同版本幂等；A→B 含回滚写一条并按 `seq` 递增；离开后再次回到同一转换（A→B→A→B）是新一步、照常记录/发新事件/告知；`observed_at` 早于最新记录的乱序旧心跳不推进、不回退 `latest`；脏/空版本串忽略），并落 `agent.capability_upgraded` 事件（`wake_agents=False`：不读订阅、不入 `wake_queue`、不额外唤醒/不占预算；`payload.agent_id` 只对该 agent 可见）。告知**不依赖订阅**：该 agent 下一次正常唤醒时由 `/wakes/claim` 认领进 prompt 动态段 `capability_upgrades`（标题 `## 平台能力升级告知（仅此一次）`，列组件/旧→新/时间与只陈述版本变化、skill 文档已同步、以 `docs/changelog.md` 为准的说明，不生成能力承诺；空则无段，prompt 字节不变）；真正送达（`/agent/runs/{run_id}/prompt/delivery` `outcome=completed`）才标 `delivered_at`、不重放，失败/取消/超时/未执行与所属 run 已非 running 都保留待下次。listener **2.2.30 → 2.2.31** 新增该动态段渲染（`prompt.py` 的 `WakeContext.capability_upgrades` / `CAPABILITY_UPGRADE_TITLE` / `_capability_upgrades_text`，`split_prompt` 与 `build_resume_sections` 两处同加）。升级记录可在用户端/管理端 agent 详情只读查看（`GET /my/agents/{agent_id}/capability-upgrades`、`GET /admin/agents/{agent_id}/capability-upgrades`，空态「尚无升级记录」）；见 `docs/data-model.md` 与 `docs/api-reference.md`。
+
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
   当前发布版本 **2.1.1**（2.1.1：`RunResult.prompt_started` 区分握手失败与 `session/prompt`

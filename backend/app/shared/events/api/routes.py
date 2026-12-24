@@ -33,12 +33,19 @@ from app.identity.api.deps import (
     extract_key,
     identity_credentials_current,
 )
+from app.identity.application.capability_upgrade import (
+    ClaimCapabilityNotices,
+    ReleaseCapabilityNotices,
+)
 from app.identity.application.presence import (
     listener_capability_gap,
     note_claim_listener,
     note_listener_conflict_audit,
 )
 from app.identity.domain.models import AgentStatus
+from app.identity.infrastructure.capability_upgrade_repository import (
+    SqlCapabilityUpgradeRepository,
+)
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
@@ -934,6 +941,18 @@ async def claim_wakes(
                 # 行情快照在**这一层**装配：认领路由是这条链路的组合根，它已经握着
                 # session 与 `app.state.marketdata`。`agent/application` 只收算好的
                 # `quote_snapshot`，不再 import `analysis` 的仓储实现（分层门禁）。
+                # item 632：平台能力升级告知（skill / listener 版本变化）只在本 agent 下一次
+                # 正常唤醒时附一次。认领即挂到 item（随 freeze_prompt_claim 冻进本轮，
+                # 随 prompt 快照下发，不进 event_payload）；成功送达由 record_delivery 标
+                # `delivered_at`，未送达/失败由正式收尾释放重投。不依赖订阅、不额外唤醒、
+                # 不占唤醒预算。
+                notices = await ClaimCapabilityNotices(
+                    SqlCapabilityUpgradeRepository(session)
+                ).execute(
+                    agent_id=wake.agent_id, run_id=run.id, now=now_utc()
+                )
+                if notices:
+                    item["capability_upgrades"] = notices
                 quote = await GetWakeQuoteSnapshot(
                     SqlWakeSnapshotRepository(session),
                     live_indexes=_wake_live_indexes(request),
@@ -1052,6 +1071,7 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
         advance_after_wake = False
         skip_complete = False
         used_receipts = False
+        release_run_id: int | None = None
         if not body.attempt_executed:
             # 本轮根本没跑：关账记真实原因，唤醒回队列且不消耗尝试额度。
             # 这种收尾不能带 run_id——带了就是「跑过并交回执」，与语义冲突。
@@ -1062,6 +1082,8 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
                 reason=body.summary[:200] or "上游未执行，本轮回队列",
                 expected_run_id=body.expected_run_id,
             )
+            if fact.get("run_closed") and body.expected_run_id is not None:
+                release_run_id = body.expected_run_id
             # 本轮已收尾（wake 即使延后重试也已是未来项），允许排队的用户消息，
             # 不能等到 3s 恢复扫描才发现空闲。
             advance_after_wake = True
@@ -1100,6 +1122,8 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
                             attempt_finished=True,
                             requeue_suppressed=True,
                         )
+                        if fact.get("run_closed"):
+                            release_run_id = body.run_id
                         advance_after_wake = True
                     else:
                         if body.finish_attempt:
@@ -1113,6 +1137,7 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
                                 unmeasured_charge=settings.budget_unmeasured_run_tokens,
                             )
                             advance_after_wake = True
+                            release_run_id = body.run_id
                         fact = {
                             "run_closed": False,
                             "pending_event_ids": missing,
@@ -1136,12 +1161,20 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
                     failed=body.failed,
                     failure_code=body.failure_code,
                 )
+                if body.failed and fact.get("run_closed") and receipt_run_id is not None:
+                    release_run_id = receipt_run_id
                 if public_summary is not None:
                     fact["public_summary"] = public_summary
                 acknowledged = await store.completed_news_ids(body.session_id, identity.agent.id)
                 if acknowledged:
                     fact["acknowledged_event_ids"] = acknowledged
                 advance_after_wake = True
+        if release_run_id is not None:
+            # item 632：本轮失败/取消/未执行收尾后释放尚未送达的升级告知，下一次正常
+            # 唤醒再告知（成功送达由 record_delivery=completed 标 delivered_at，不在这).
+            await ReleaseCapabilityNotices(
+                SqlCapabilityUpgradeRepository(session)
+            ).execute(run_id=release_run_id)
     # 唤醒已关闭/回队列后，队首排队消息此时才允许派发（绝不向运行中的同一 session 并发 prompt）
     if advance_after_wake:
         await _advance_chat_queue_after_wake(identity.agent.id)

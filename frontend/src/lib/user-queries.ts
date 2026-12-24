@@ -42,8 +42,7 @@ import {
   type AgentListFact,
   type LocalToolInfo,
   type MyAgentFilter,
-  type UpdateMyAgentInput,
-} from "@/lib/user-auth";
+  type UpdateMyAgentInput, fetchMyAgentCapabilityUpgrades,} from "@/lib/user-auth";
 
 export function useSession() {
   return useAuthStore((state) => state.token);
@@ -98,6 +97,18 @@ export function useMyAgent(agentId: AgentId | null) {
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
+  });
+}
+
+/** 平台能力升级记录（只读；空列表 = 尚无升级记录）。 */
+export function useAgentCapabilityUpgrades(agentId: AgentId | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "capability-upgrades"],
+    queryFn: () => fetchMyAgentCapabilityUpgrades(agentId!),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 30_000,
   });
 }
 

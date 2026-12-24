@@ -167,8 +167,12 @@ from app.identity.api.deps import (
     UserDep,
     identity_credentials_current,
 )
+from app.identity.application.capability_upgrade import SettleCapabilityNotices
 from app.identity.application.users import ListMyAgents
 from app.identity.domain.models import AgentIdentity
+from app.identity.infrastructure.capability_upgrade_repository import (
+    SqlCapabilityUpgradeRepository,
+)
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -964,6 +968,12 @@ async def prompt_delivery(run_id: int, body: PromptDelivery, identity: AgentIden
         report = await record_delivery(
             session, identity, run_id, session_info=body.session, **body.model_dump(exclude={"session"})
         )
+        if body.outcome == "completed" and report.get("created"):
+            # item 632：本轮 prompt 真正送达并跑完 → 同事务标记随轮下发的平台能力升级
+            # 告知已送达（后续唤醒不再重复注入）；失败/取消/超时不标，由 wake.done 释放重投。
+            await SettleCapabilityNotices(
+                SqlCapabilityUpgradeRepository(session)
+            ).execute(run_id=run_id, now=now_utc())
     return api_ok(report)
 
 
