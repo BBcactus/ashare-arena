@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-21
+updated: 2026-12-24
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -1524,9 +1524,10 @@ status          text        -- connected 已连接 / disconnected 未连接
 listener_version text       -- 心跳自报的 listener 版本（判「运行包落后」）
 skill_version   text        -- 心跳自报的技能包版本（判「skill 落后」，见 agent-listener §15）
 capabilities    jsonb       -- 心跳自报的能力位（缺能力 → 静默降级可观测）
+local_state     jsonb       -- 2026-12-24（迁移 20261308_bridge_local_state）：心跳自报本机只读状态 {memory_conflicts:[path], local_tools:[{name,size,updated_at}], reported_at}；不存工具正文、不执行
 last_seen_at    timestamptz
 ```
-后三项都是「知道才写」：老 listener 不报就留空，服务端按「不知道」处理，不当成落后。
+后三项（listener_version/skill_version/capabilities）都是「知道才写」：老 listener 不报就留空，服务端按「不知道」处理，不当成落后。`local_state` 同理：旧版不报或心跳未带时保留上一次值，`presence_map` 不显示未上报。</
 
 ### pairing_code（一次性配对码）
 ```

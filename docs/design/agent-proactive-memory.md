@@ -9,12 +9,11 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 # Agent 主动记忆设计（定稿）
 
-> **状态：设计定稿 / 分片实施中（2026-12-24 核对）。** 决策已确定，不等于所有提案都已上线；
-> 每片的实现状态见 §2.6 的进度表。文中 **【现状】** 在 2026-12-16 按 `develop` 源码核对，
-> **【已实现】** 表示已合入 `develop`（含 #373 的场景准备/纪律/60 日涨停示例与 2026-12-24 item 621 审计补片：
-> `## 常驻` 锚点索引排序、`agent.agenda_due`/`agent.self_trigger`/`schedule.close` 场景路径、冷门不归档口径），
-> **【提案】** 仍未实现。设计稿不替代源码查证：判断某能力是否可用，以当前代码、测试和
-> 实际传输为准，不以本文的愿望为准。
+> **状态：设计定稿 / 分片实施中（2026-12-24 复核）。** 决策已确定，不等于所有提案都已上线；
+> 每片的实现状态见 §2.6 的进度表（含 2026-12-24 item 621 审计 P2 复核）。文中 **【现状】** 在 2026-12-16 按 `develop` 源码核对，
+> **【已实现】** 表示已合入 `develop`（含 #373、#450 核心记忆常驻锚点/场景路径、#451 跨会话检索轻量增强/原生记忆只读三态探测，
+> 以及 2026-12-24 item 621 审计 P2：静默补看/合批、连续复用会话中途摘要、承诺证据、多 listener/记忆冲突可见性与本机 tools 只读清单上报），
+> **【提案】** 仍未实现。设计稿不替代源码查证：判断某能力是否可用，以当前代码、测试和实际传输为准，不以本文的愿望为准。
 
 ## 0. 一页：先分清「重要到什么程度」和「遇到什么该做什么」
 
@@ -175,8 +174,8 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 
 **实施状态（本仓库当前分支）**
 
-> “本片实现”= 代码、测试与用户/Admin 入口同 PR 落地；“另一分支/P1”= 只有契约与接点，
-> 未在本分支运行验证，不按已实现对外宣称。
+> “本片实现”= 代码、测试与用户/Admin 入口同 PR 落地；表内已按 2026-12-24 复核备注更新，
+> 标注“P1/未实现”的旧行仅代表当年切片边界（如口头上报的自动承诺捕获仍待做）。
 
 | 能力 | 状态 | 证据 / 接点 |
 |---|---|---|
@@ -187,13 +186,13 @@ code_anchor: [backend/app/agent/listener/memory_files.py, backend/app/agent/list
 | 最小有界交接卡 | 本片实现 | `listener/handoff.py`、`prompt_snapshot.issue_prompt`、`test_handoff.py` |
 | `session_rotate` 幂等 / 消费 / 重启不重播 | 本片实现 | `RequestSessionRotate(..., request_id, line)`、`ConsumeSessionRotate`、`test_acp_session_rotation.py`、`/resume` 剥离 |
 | inline / 降级通道不反复重建 | 本片实现 | CLI inline 发全量并保存指纹；ACP 记录通道 |
-| 静默补看 + 异构合批 | **另一分支实现**；本片只定契约与接点 | §2.7；本片不改事件 publish/claim、合批、静默、`wake_done`、事件 UI |
-| 后台摘要 / `memory/session/` | 本片实现（无模型的结构摘要） | `application/session_digest.py` + `infrastructure/session_digest_repository.py`、`agent_session_digest{,_item}`、`session-digest` interval job、用户端「会话回忆」/ Admin 摘要健康 |
+| 静默补看 + 异构合批 | **已实现（2026-12-24 复核）** | `shared/events/application/publish.py`（`quiet_hours` 跳过/资讯合批、`agent.wake_budget_exhausted` 每日一条且 `wake_agents=False`）、`quiet_backlog.py` / `quiet_news_digest.py`、`shared/events/api/routes.py` claim 段、`listener/prompt.py` 补看段；测试 `test_quiet_backlog_db.py`、`test_quiet_news_digest.py`、`test_quiet_news_accumulation.py`、`test_wake_budget_signal.py` |
+| 后台摘要 / `memory/session/` | 本片实现（无模型的结构摘要）；2026-12-24 补连续复用会话中途触发 | `application/session_digest.py` + `infrastructure/session_digest_repository.py`、`agent_session_digest{,_item}`、`session-digest` interval job、用户端「会话回忆」/ Admin 摘要健康；`prompt_snapshot.py` 连续复用累计 ≥ `session_digest_continuous_min_messages`（默认 20，0 关闭）时 `EnqueueContinuousDigest` 登记水位（非长度上限、不强制切会话、失败不阻塞 prompt） |
 | `session_search` / 原话检索 | 本片实现（PG 子串 + 轻量中文归一化/少量同义短语，无向量） | `application/conversation_search.py`、`/my/agents/{id}/session/search`、`/rooms/{id}/session/search`、MCP `session_search`、聊天页「找原话」 |
 | 主动召回（按需取相关片段） | 本片实现 | `domain/session_recall.py`、prompt `recall` 动态段（full 与 resume 两路） |
 | 核心记忆常驻/场景必取 | 已实现（#373 合入 `develop` + 2026-12-24 item 621 补片） | §4；`agent/domain/discipline.py`（`memory/disciplines/*.md` 四类记录 + 版本/撤回/过期/替代）、`/agents/{id}/memory/scene`、`memory_scene` / `discipline_list` / `discipline_propose` 工具、prompt 指针；常驻仍以文件可见、不新增记忆表。补片：`memory_files.py` `_outline` 把 `MEMORY.md` 可选 `## 常驻` 的 `###` 锚点排最前（计入 24 节/2048 字符，不强制 ≤5 条）；`scenes_for_wake` 补 `agent.agenda_due` / `agent.self_trigger`（文本意图）与 `schedule.close→review`；`account_scope._trigger_text` 覆盖 agenda 字段；整理口径写明冷门不归档 |
 | 60 日涨停评估器 + 选股/买入入口 | 已实现（#373 合入 `develop`） | §7；`analysis/domain/limit_up_history.py` + 只读批量端口；选股字段 `limit_up_seal_60d`；交易规则 `require_limit_up_within`（正向必要条件：`days/min_times/account_ids`，只作用显式选择的已绑定账户，只拦 BUY；`hit` 放行、`complete_no_hit` 拒 `not_met`、`unknown` 拒 `unverified`）；账户上下文选股 `/my/agents/{id}/screen/query|explain` 与 `/analysis/screen/account/query|explain` 自动套用；复盘提议→owner 确认→撤销闭环见 `/my/agents/{id}/disciplines` |
-| 承诺执行证据 | P1，未实现 | §6 |
+| 承诺执行证据 | **已实现（2026-12-24 复核；无口头承诺自动捕获）** | §6；`agent/application/commitments.py`、`agent/api/commitment_routes.py`、`commitment_add/list/cancel/reply/tools`、`agent.agenda_due` 带 `commitment_id/occurrence_at/required_tools/required_artifacts/data_window`、`RemindOverdueAgenda`（宽限 1800s/间隔 3600s/最多 2 次，只提醒不自动判 missed）、用户/Admin 承诺与逐次证据页；测试 `test_commitment_evidence.py`、`test_commitment_flow_db.py`、`test_commitment_e2e_db.py`、`test_weekly_commitments.py`、`test_commitment_as_of.py`。口头承诺仍需 agent 显式调 `commitment_add`；`missed/failed/unproven` 无独立后台扫描主动通知 owner |
 
 ### 2.7 静默补看与异构合批（设计契约，交事件分支实现）
 
@@ -1015,8 +1014,7 @@ core/habit/lesson/constraint/session/archive 分类视图，不按 scene 拆文�
   但实际写入后的页面表现、索引截断情况没有跑过。
 - **跨日复用的真实收益未量化**：本片按“默认持续复用”落地，收益（缓存命中、token 成本、连续性）要等
   会话审计积累后再评估；如果实测显示跨日复用的成本更高，改回 `daily` 只是改一个 Agent 配置项。
-- **静默补看批次未在本分支实测**：§2.7 是设计契约，事件侧的批次/回执由另一分支实现并出实测证据；
-  本分支只保留 `event_cursor` / `dedupe_key` / `quiet_news_digest` 接点。
+- **静默补看/合批已合入并实测（2026-12-24 复核）**：§2.7 的契约已由 `quiet_backlog` / `quiet_news_digest` 认领与 `agent.wake_budget_exhausted` 路由落地，隔离库测试见 `test_quiet_backlog_db.py` 等（详见 §2.6/§14）。
 - **本文的“现状”来自源码与文档核对**：除 §2.8 的会话策略与交接卡外，其余标注为“未实现”的能力都没有运行验证。
 
 ---
@@ -1052,5 +1050,4 @@ core/habit/lesson/constraint/session/archive 分类视图，不按 scene 拆文�
 | 隔离不靠 prompt | 用户端每个 `/my/...` 先 `GetMyAgent`；Agent 端 `_require_own_agent`；房间 `room_visible_to_agent` 双校验；Admin 默认无正文 | 作用域缺失/伪造 → 404，不提权 |
 | 后台无模型时的退化 | 结构摘要（`## 来源` / `## 摘要` / `## 状态`） | 不是"假实现"：有来源、区间、决策/未决事项，能被检索与核对 |
 
-**本片未做**：模型生成摘要（等 provider 能力）、静默补看/合批（#363）、核心记忆常驻与 60 日涨停示例（P1）。
-（2026-12-24 状态：核心记忆常驻/场景路径已在 #373 与 item 621 补片落地，60 日涨停示例已随 #373 合入；见 §2.6、§4。）
+**本片/第二片未做**：模型生成摘要（等 provider 能力）。**2026-12-24 复核已合入 `develop`**：静默补看/合批（#363）、核心记忆常驻（`## 常驻` 锚点排前/场景路径，不强制 ≤5 条、无强制校验）、60 日涨停示例、承诺执行证据（见 §2.6）、跨会话检索轻量中文归一化与原生记忆只读三态探测（#451）；另补连续复用会话中途摘要触发、多 listener/记忆冲突可见性（心跳 `local_state` + `agent.listener_conflict` 节流审计）与本机自建 `tools/` 只读清单上报（2026-12-24 item 621 审计 P2）。

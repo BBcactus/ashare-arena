@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-22
+updated: 2026-12-24
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -470,6 +470,7 @@ payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`）
   `token_billed`，进度列若也计入会让「跑到一半」提前触发日档）。
 - 前端读的是**观测值**：`GET /api/v1/my/agents` 每项带 `online` 与 `last_seen_at`，
   判定 TTL = **90 秒**（心跳 30s × 3）；离线不是故障，只是没人来领唤醒。
+- **本机只读状态随心跳上报（item 621，2.2.29）**：心跳 body 可带 `local_state = {memory_conflicts: [未解冲突路径], local_tools: [{name, size, updated_at}]}`，来自本机 `agent_dir` 的 `*/tools/` 文件名/大小/修改时间与待合并的 `.server.md`（只读、不传正文、不执行，上限 50 个工具 / 20 个冲突）。服务端归一化后存 `bridge_channel.local_state`；`GET /api/v1/my/agents`、`GET /my/agents/{id}` 与 `/my/agents/{id}/tools`、Admin agent 详情/工具接口透出 `local_tools`、`local_tools_reported_at`、`memory_conflicts`；旧版 listener 不报时保持空/上一次值，不显示为已上报。同一 Agent 多个 listener 同时认领时，服务端在 `/wakes/claim` 仍只 `warning`，并按 Agent 600 秒节流写一条 `agent.listener_conflict` 审计；用户端/Admin 读取近 1 小时的记录给出中文提示（仍不做分布式互斥，约束仍是「一个 agent 只跑一个 listener」）。
 - 心跳失败不打断唤醒主循环（仍重试，失效超过 90s 由平台判离线）；但不再全程静默：
   第 1 次失败打 `warning`、连续每 10 次（约 5 分钟）补一条、恢复时打 `info` 报此前连续
   失败次数（item 569，Listener 2.2.16；此前失败只在 `DEBUG`，默认 `INFO` 下零日志）。

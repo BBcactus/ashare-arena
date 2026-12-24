@@ -62,6 +62,13 @@ export interface AgentSubscriptionPreset {
   suggested: string[];
 }
 
+/** listener 心跳上报的本机 `tools/` 自建工具（只读清单：名字/大小/时间；不含内容、不执行）。 */
+export interface LocalToolInfo {
+  name: string;
+  size: number;
+  updated_at: string | null;
+}
+
 export interface MyAgent {
   agent_id: AgentId;
   principal_id: PrincipalId;
@@ -98,6 +105,13 @@ export interface MyAgent {
   latest_version?: string;
   outdated?: boolean;
   missing_capabilities?: string[];
+  /** item 621：listener 心跳上报的本机只读状态（旧版 listener 不报 → 空列表 / null）。 */
+  memory_conflicts?: string[];
+  local_tools?: LocalToolInfo[];
+  local_state_reported_at?: string | null;
+  /** 近 1 小时检测到多个 listener 同时认领该 agent（只提示，不做互斥）。 */
+  listener_conflict_at?: string | null;
+  listener_conflict_peers?: string[];
   /** 软删水位：有历史的 agent 删除后行还在，列表里显示「已删除」并可看历史。 */
   deleted_at?: string | null;
   /** 只有 `PATCH /my/agents/{id}` 改了角色或打法时才有这个键。 */

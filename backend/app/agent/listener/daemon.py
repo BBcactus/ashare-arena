@@ -76,6 +76,7 @@ from app.agent.listener.acp.session_reuse import (
 )
 from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient, ArenaError
+from app.agent.listener.local_state import collect_local_state
 from app.agent.listener.loop_watchdog import PROBE_INTERVAL_SECONDS, LoopStallWatchdog
 from app.agent.listener.memory_files import (
     build_memory_index,
@@ -958,6 +959,7 @@ class Listener:
                     skill_version=self.skill_version(),
                     model_catalog_preflight=self._model_catalog_preflight_ready(),
                     model_catalog_refresh_ack_at=self._preflight_refresh_ack,
+                    local_state=self._local_state(),
                 )
                 if payload is None:
                     consecutive_failures += 1
@@ -984,6 +986,18 @@ class Listener:
             except Exception:  # noqa: BLE001
                 logger.debug("心跳失败，下轮重试")
             await asyncio.sleep(HEARTBEAT_SECONDS)
+
+    def _local_state(self) -> dict[str, object] | None:
+        """本机只读状态（未解记忆冲突 + `tools/` 自建工具文件名/大小/时间，不读正文不执行）。
+
+        item 621：随心跳上报让用户端/Admin 看得到本地冲突与自建工具；采集失败返回 None
+        （心跳不带该字段，服务端保留上一次已知状态），**不能让观测数据打断心跳**。
+        """
+        try:
+            return collect_local_state(self.config.agent_dir)
+        except Exception:
+            logger.debug("本机只读状态采集失败", exc_info=True)
+            return None
 
     def skill_version(self) -> str:
         """本机技能包版本（心跳自报，服务端据此提示「skill 落后」）。

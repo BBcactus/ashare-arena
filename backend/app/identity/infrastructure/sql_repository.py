@@ -190,6 +190,7 @@ class SqlIdentityRepository:
         version: str = "",
         capabilities=None,
         skill_version: str = "",
+        local_state: dict | None = None,
     ) -> None:
         from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -205,6 +206,7 @@ class SqlIdentityRepository:
             listener_version=version or None,
             capabilities=list(capabilities) if capabilities else None,
             skill_version=skill_version or None,
+            local_state=local_state,
         )
         # 一个 agent 一种 kind 只留一行；按 (agent_id, kind) 冲突时更新活跃时间
         existing = (
@@ -238,6 +240,10 @@ class SqlIdentityRepository:
             # 不能把上一次的已知值洗成 None，否则「落后」提示会时有时无。
             if skill_version:
                 existing.skill_version = skill_version
+            # 本机只读状态同属新 listener 才上报：不带这个字段就保留旧值；
+            # 新 listener 报空 dict（`{}`）是明确的「冲突已清 / 本机没自建工具」。
+            if local_state is not None:
+                existing.local_state = local_state
         await self.session.flush()
 
     async def get_channel(self, agent_id: UUID, *, kind: str):
@@ -253,7 +259,7 @@ class SqlIdentityRepository:
         ).scalar_one_or_none()
         return {"last_seen_at": row.last_seen_at, "status": row.status} if row else None
 
-    async def list_channels(self, agent_ids, *, kind: str) -> dict[int, object]:
+    async def list_channels(self, agent_ids, *, kind: str) -> dict[UUID, object]:
         from app.identity.infrastructure.models import BridgeChannel
 
         ids = list(agent_ids)
@@ -276,11 +282,12 @@ class SqlIdentityRepository:
                 listener_version=r.listener_version,
                 capabilities=r.capabilities,
                 skill_version=r.skill_version,
+                local_state=r.local_state,
             )
             for r in rows
         }
 
-    async def list_channels_by_kind(self, *, kind: str) -> dict[int, object]:
+    async def list_channels_by_kind(self, *, kind: str) -> dict[UUID, object]:
         """取某种通道的**全部**行（巡检用：不存在 agent 列表可传）。
 
         与 `list_channels` 同一份返回形状；一个 agent 并发首心跳留下的重复行按 id 升序
@@ -303,10 +310,51 @@ class SqlIdentityRepository:
                 listener_version=r.listener_version,
                 capabilities=r.capabilities,
                 skill_version=r.skill_version,
+                local_state=r.local_state,
                 status=r.status,
             )
             for r in rows
         }
+
+    async def latest_listener_conflicts(
+        self, agent_ids: Sequence[UUID], *, since: datetime
+    ) -> dict[UUID, dict[str, object]]:
+        """最近一次「多个 listener 同时认领」审计（`agent.listener_conflict`），按 agent 取最新。
+
+        认领时 `note_claim_listener` 只在进程内看得到；落一条审计后用户端/Admin 才能看到
+        「这个 agent 近 1 小时有双跑」的提示（只做提示，不做互斥）。
+        """
+        from app.shared.infra.models import AuditLog
+
+        ids = [str(item) for item in agent_ids if item is not None]
+        if not ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(AuditLog.subject_id, AuditLog.created_at, AuditLog.detail)
+                .where(
+                    AuditLog.action == "agent.listener_conflict",
+                    AuditLog.subject_type == "agent",
+                    AuditLog.subject_id.in_(ids),
+                    AuditLog.created_at >= since,
+                )
+                .order_by(AuditLog.id.desc())
+            )
+        ).all()
+        by_id = {str(item): item for item in agent_ids if item is not None}
+        out: dict[UUID, dict[str, object]] = {}
+        for subject_id, created_at, detail in rows:
+            agent_id = by_id.get(str(subject_id))
+            if agent_id is None or agent_id in out:
+                continue
+            data = detail if isinstance(detail, dict) else {}
+            peers = data.get("peers")
+            out[agent_id] = {
+                "at": created_at,
+                "listener": str(data.get("listener") or ""),
+                "peers": [str(item) for item in peers] if isinstance(peers, list) else [],
+            }
+        return out
 
     async def commit(self) -> None:
         await self.session.commit()

@@ -1888,3 +1888,95 @@ async def test_agenda_due_wake_injects_confirmed_scene_memory_only():
     assert detail["trigger"] == "wake:agent.agenda_due"
     assert detail["automatic"] is True
     assert detail["item_ids"] == ["d-agenda-review"]
+
+
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
+)
+@pytest.mark.asyncio(loop_scope="session")
+async def test_continuous_continuation_registers_digest_after_threshold(monkeypatch):
+    """连续复用（无切换标记）：累计消息到阈值后的普通唤醒只登记一次增量摘要。"""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "session_digest_continuous_min_messages", 3)
+    agent_id, headers = await create_agent()
+    async with session_scope() as session:
+        agent = await session.get(Agent, agent_id)
+        agent.capabilities_override = ["market.read"]
+        await session.commit()
+        session.add(ChatMessage(agent_id=agent_id, role="user", content="连续会话第一问"))
+        session.add(ChatMessage(agent_id=agent_id, role="agent", content="第一答"))
+        session.add(ChatMessage(agent_id=agent_id, role="user", content="第二问"))
+        await session.commit()
+        before = (
+            await session.execute(
+                select(ChatMessage.id)
+                .where(ChatMessage.agent_id == agent_id)
+                .order_by(ChatMessage.id.desc())
+                .limit(1)
+            )
+        ).scalar_one()
+
+    await enqueue(agent_id, content="继续看盘")
+    base = "http://test/api/v1"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+        claimed = (
+            await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+        ).json()["data"]["items"][0]
+        result = await client.post(
+            f"agent/runs/{claimed['run_id']}/prompt",
+            headers=headers,
+            json={"memory_enabled": True},
+        )
+        assert result.status_code == 200, result.text
+        snapshot = result.json()["data"]
+        # 没有切会话标记：会话仍按稳定键复用，不因消息数强制换会话。
+        assert snapshot["session_decision"]["reason"] != "用户 /new 切换会话"
+        async with session_scope() as session:
+            repo = SqlSessionDigestRepository(session)
+            state = await repo.get_state(agent_id, "")
+            items = await repo.list_items(agent_id, line="", limit=10)
+        assert state is not None and state.pending_to_seq == before
+        assert items == []
+        # 后台 worker 生成增量摘要；新唤醒后再跑一次也不会重复登记同一区位。
+        stats = await RunSessionDigests(SqlSessionDigestRepository).execute()
+        assert stats["written"] >= 1
+        async with session_scope() as session:
+            repo = SqlSessionDigestRepository(session)
+            state = await repo.get_state(agent_id, "")
+            items = await repo.list_items(agent_id, line="", limit=10)
+        assert state is not None and state.last_seq == before and state.pending_to_seq is None
+        assert len(items) == 1 and items[0].start_seq == 1 and items[0].end_seq == before
+
+        done = await client.post(
+            "agent/wake/done",
+            headers=headers,
+            json={"session_id": claimed["session_id"], "outcome": "acted", "summary": "完成"},
+        )
+        done.raise_for_status()
+        await enqueue(agent_id, content="再继续看盘")
+        claimed2 = (
+            await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+        ).json()["data"]["items"][0]
+        result2 = await client.post(
+            f"agent/runs/{claimed2['run_id']}/prompt",
+            headers=headers,
+            json={"memory_enabled": True},
+        )
+        result2.raise_for_status()
+        async with session_scope() as session:
+            repo = SqlSessionDigestRepository(session)
+            state2 = await repo.get_state(agent_id, "")
+            items2 = await repo.list_items(agent_id, line="", limit=10)
+        assert state2 is not None and state2.pending_to_seq is None
+        assert len(items2) == 1
+        done2 = await client.post(
+            "agent/wake/done",
+            headers=headers,
+            json={"session_id": claimed2["session_id"], "outcome": "acted", "summary": "完成"},
+        )
+        done2.raise_for_status()

@@ -118,7 +118,8 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261307_agent_autonomy"], heads
+    assert heads == ["20261308_bridge_local_state"], heads
+    assert revisions["20261308_bridge_local_state"] == "20261307_agent_autonomy"
     assert revisions["20261307_agent_autonomy"] == "20261306_model_catalog_preload"
     assert revisions["20261306_model_catalog_preload"] == "20261305_agent_model_selection"
     assert revisions["20261305_agent_model_selection"] == "20261304_chat_queue_priority"

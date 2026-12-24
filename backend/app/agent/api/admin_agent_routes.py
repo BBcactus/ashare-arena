@@ -73,7 +73,12 @@ from app.competition.infrastructure.models import Contest, ContestEntry
 from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
 from app.identity.application.agents import DEFAULT_SUBSCRIPTIONS
-from app.identity.application.presence import ONLINE_TTL_SECONDS, is_online
+from app.identity.application.presence import (
+    LISTENER_CONFLICT_VISIBLE_SECONDS,
+    ONLINE_TTL_SECONDS,
+    is_online,
+    local_state_summary,
+)
 from app.identity.application.preset_subscriptions import DescribeAgentPresets
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.domain.models import ApiKey, Mandate
@@ -203,7 +208,12 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[UUID, dict[str, A
         core[agent.id]["owner_username"] = owners.get(agent.owner_user_id)
 
     # listener 心跳才代表执行端在线；最近唤醒只是旧 agent / 未安装 listener 时的降级信号。
-    listener_channels = await SqlIdentityRepository(session).list_channels(ids, kind="listener")
+    identity_repo = SqlIdentityRepository(session)
+    listener_channels = await identity_repo.list_channels(ids, kind="listener")
+    # item 621：近 1 小时「多 listener 同时认领」的审计（只做可见提示，不是互斥锁）
+    listener_conflicts = await identity_repo.latest_listener_conflicts(
+        ids, since=now - timedelta(seconds=LISTENER_CONFLICT_VISIBLE_SECONDS)
+    )
 
     # 附加打法（item 122）：一次查完，避免逐 agent 查询
     additional: dict[int, list[int]] = {}
@@ -339,6 +349,10 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[UUID, dict[str, A
         account_id, is_default = bindings.get(agent.id, (None, False))
         listener = listener_channels.get(agent.id)
         listener_seen_at = getattr(listener, "last_seen_at", None)
+        local = local_state_summary(getattr(listener, "local_state", None))
+        conflict = listener_conflicts.get(agent.id) or {}
+        conflict_at = conflict.get("at")
+        conflict_peers = conflict.get("peers")
         liveness = _agent_liveness(
             last_runs.get(agent.id),
             running=agent.id in running,
@@ -350,6 +364,16 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[UUID, dict[str, A
             {
                 "liveness": liveness,
                 "listener_last_seen_at": _iso(listener_seen_at),
+                # item 621：listener 自报的本机只读状态（老 listener 不报 → 空列表）
+                "memory_conflicts": local["memory_conflicts"],
+                "local_tools": local["local_tools"],
+                "local_state_reported_at": local["local_state_reported_at"],
+                "listener_conflict_at": _iso(conflict_at)
+                if isinstance(conflict_at, datetime)
+                else None,
+                "listener_conflict_peers": [str(item) for item in conflict_peers]
+                if isinstance(conflict_peers, list)
+                else [],
                 "last_wake_at": _iso(last_runs.get(agent.id)),
                 "pending_events": int(pending.get(agent.id, 0)),
                 "dead_events": int(dead.get(agent.id, 0)),
@@ -394,6 +418,12 @@ def _agent_payload(agent: AgentRow, core: dict[str, Any]) -> dict[str, Any]:
         "deleted_at": _iso(agent.deleted_at),
         "liveness": core.get("liveness", "offline"),
         "listener_last_seen_at": core.get("listener_last_seen_at"),
+        # item 621：本机冲突/自建工具/多 listener 提示（只读；没有上报过就是空）
+        "memory_conflicts": core.get("memory_conflicts", []),
+        "local_tools": core.get("local_tools", []),
+        "local_state_reported_at": core.get("local_state_reported_at"),
+        "listener_conflict_at": core.get("listener_conflict_at"),
+        "listener_conflict_peers": core.get("listener_conflict_peers", []),
         "auto_level": agent.auto_level,
         "autoexec_enabled": agent.autoexec_enabled,
         "engine": agent.engine,
@@ -620,7 +650,11 @@ async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
         role = agent.role
         raw_override = agent.capabilities_override
         override = [str(item) for item in raw_override] if isinstance(raw_override, list) else None
+        channels = await SqlIdentityRepository(session).list_channels(
+            [agent_id], kind="listener"
+        )
 
+    local = local_state_summary(getattr(channels.get(agent_id), "local_state", None))
     role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
     trading_enabled = gate.trading_enabled if gate is not None else True
     capabilities = effective_capabilities(tuple(role_capabilities), override)
@@ -645,6 +679,10 @@ async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
             "visible": tools,
             "locked": [],
             "hidden": [],
+            # item 621：本机 `tools/` 自建工具（listener 心跳只报文件名/大小/时间；
+            # 后台只读展示，不下载、不执行）；老 listener 未上报时为空 + null。
+            "local_tools": local["local_tools"],
+            "local_tools_reported_at": local["local_state_reported_at"],
         }
     )
 

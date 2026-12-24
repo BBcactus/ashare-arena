@@ -90,3 +90,28 @@ test("工具面板复用加载、错误重试和空态", () => {
   assert.ok(error.includes("重试"));
   assert.ok(render({ data: { ...data, tools: [] } }).includes("暂无已注册工具"));
 });
+
+test("本机自建工具单独成卡：只读展示心跳上报清单，不混进 MCP 工具数", () => {
+  const html = render({
+    data: {
+      ...data,
+      local_tools: [
+        { name: "tools/pull.py", size: 1536, updated_at: "2026-12-24T10:00:00+08:00" },
+      ],
+      local_tools_reported_at: "2026-12-24T10:00:00+08:00",
+    },
+  });
+  assert.match(html, /本机自建工具 · 只读/);
+  assert.match(html, /全部 2 个工具可见/);
+  assert.match(html, /tools\/pull\.py/);
+  assert.match(html, /1\.5 KB/);
+  assert.match(html, /不上传内容、不执行/);
+  assert.equal((html.match(/<li\b/g) ?? []).length, 3);
+});
+
+test("旧版 listener 未上报本机工具时说明来源，不伪装成空目录", () => {
+  const html = render({ data });
+  assert.match(html, /listener 尚未上报/);
+  assert.match(html, /由 listener 心跳上报/);
+  assert.equal((html.match(/<li\b/g) ?? []).length, 2);
+});

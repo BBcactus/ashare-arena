@@ -26,6 +26,7 @@ from uuid import UUID
 from app.agent.application.memory_files import ReadMemoryFile
 from app.agent.domain.ports import AgentRepositoryPort
 from app.agent.domain.session_digest import (
+    DEFAULT_CONTINUOUS_MIN_MESSAGES,
     DIGEST_GENERATOR,
     MAX_DIGEST_MESSAGES,
     DigestMessage,
@@ -52,6 +53,7 @@ MAX_BACKOFF_SECONDS = 1800
 
 class SessionDigestRepository(Protocol):
     async def get_state(self, agent_id: UUID, line: str) -> DigestState | None: ...
+    async def latest_seq(self, *, agent_id: UUID, line: str) -> int: ...
     async def latest_provider_context_tokens(self, agent_id: UUID) -> int | None: ...
     async def list_states(self, agent_id: UUID) -> list[DigestState]: ...
     async def list_all_states(self, *, limit: int = 50) -> list[DigestState]: ...
@@ -195,6 +197,62 @@ class EnqueueSessionDigest:
             room_id=room_id,
             visibility=visibility,
             cutoff_seq=cutoff_seq,
+            now=moment,
+        )
+
+
+@dataclass(slots=True)
+class EnqueueContinuousDigest:
+    """连续复用会话的中途登记：累计新增可见消息到阈值就登记一次增量摘要。
+
+    和 `EnqueueSessionDigest` 的分工：切会话/轮换是**事件边界**必须登记；continuous
+    续用没有切换点，默认一条线可以一直跑下去——中段如果从不登记，摘要只停在很久
+    以前，召回能看到的只有更早的交接点。这里在每次普通唤醒的边界上看一眼水位与
+    新增可见消息数，达到 `min_messages` 才调 `EnqueueSessionDigest`（只登记，真正
+    生成仍是后台 `RunSessionDigests` 的事，失败退避/幂等/水位全沿用现有表）。
+
+    约束：
+    - 不强制切换会话、不限制会话长度、不阻塞本轮 prompt（调用方 try 包住）；
+    - 阈值是触发节奏（`min_messages<=0` 关闭），不是硬性配额；
+    - 已有 pending 且覆盖到最新 `cutoff` 时不重复写；水位由 worker 推进，若上次摘要
+      失败（state=failed 且仍有 pending），不在这里重试——交给 worker 的退避/Admin。
+    """
+
+    repo: SessionDigestRepository
+
+    async def execute(
+        self,
+        *,
+        agent_id: UUID,
+        line: str = "",
+        room_id: int | None = None,
+        visibility: str = "private",
+        min_messages: int = DEFAULT_CONTINUOUS_MIN_MESSAGES,
+        now: datetime | None = None,
+    ) -> DigestState | None:
+        if min_messages <= 0:
+            return None
+        moment = now or now_cn()
+        cutoff = await self.repo.latest_seq(agent_id=agent_id, line=line)
+        if cutoff <= 0:
+            return None
+        state = await self.repo.get_state(agent_id, line)
+        last_seq = state.last_seq if state is not None else 0
+        if cutoff <= last_seq:
+            return state
+        if state is not None and state.pending_to_seq is not None and state.pending_to_seq >= cutoff:
+            return state
+        count = await self.repo.count_visible(
+            agent_id=agent_id, line=line, start_seq=last_seq, end_seq=cutoff
+        )
+        if count < min_messages:
+            return state
+        return await EnqueueSessionDigest(self.repo).execute(
+            agent_id=agent_id,
+            line=line,
+            room_id=room_id,
+            visibility=visibility,
+            cutoff_seq=cutoff,
             now=moment,
         )
 
