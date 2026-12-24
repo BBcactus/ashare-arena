@@ -6,6 +6,7 @@
 
 `ingested_at` 交给数据库 `now()`（列默认值），与其它采集表口径一致。
 """
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -13,8 +14,10 @@ from collections.abc import Sequence
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.marketdata.domain.quote_partitions import partition_day_of
 from app.marketdata.domain.snapshot import BookRow, TickRow
 from app.marketdata.infrastructure.models import QuoteBook, QuoteTick
+from app.marketdata.infrastructure.quote_partitions import ensure_quote_partitions
 
 # 单条 INSERT 的行数上限：200 只 tick / 50 只 book 远小于它，保留分块只为将来放开上限
 _CHUNK = 500
@@ -34,6 +37,10 @@ class SqlQuoteSnapshotRepository:
     async def save_ticks(self, rows: Sequence[TickRow]) -> int:
         if not rows:
             return 0
+        # 分区表没有 DEFAULT 兜底：先保证本批 ts 落在的上海自然日分区存在。
+        await ensure_quote_partitions(
+            self._session, "quote_tick", {partition_day_of(row.ts) for row in rows}
+        )
         values = [
             {
                 "code": row.code,
@@ -60,6 +67,9 @@ class SqlQuoteSnapshotRepository:
     async def save_books(self, rows: Sequence[BookRow]) -> int:
         if not rows:
             return 0
+        await ensure_quote_partitions(
+            self._session, "quote_book", {partition_day_of(row.ts) for row in rows}
+        )
         values = [_book_values(row) for row in rows]
         total = 0
         for chunk in _chunks(values):

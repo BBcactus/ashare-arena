@@ -61,6 +61,12 @@ from app.marketdata.domain.models import (
     margin_amounts_look_yuan,
     target_day_details,
 )
+from app.marketdata.domain.quote_partitions import (
+    QUOTE_PARTITION_TABLES,
+    QuotePartition,
+    partition_day,
+    partition_name,
+)
 from app.marketdata.domain.sector_metrics import rank_pct_series, share_delta
 from app.marketdata.domain.sentiment import normalize_premium_ratio
 from app.marketdata.domain.trading_days import previous_trading_day
@@ -4117,6 +4123,41 @@ class SqlSyncRepository:
         stmt = delete(AuctionFrameRow).where(AuctionFrameRow.trade_date < cutoff)
         result = await self._session.execute(stmt)
         return int(result.rowcount or 0)
+
+    async def list_quote_partitions(self) -> list[QuotePartition]:
+        """列出当前 schema 下 quote_tick / quote_book 的子表（不扫数据）。"""
+        rows = (
+            await self._session.execute(
+                text(
+                    "SELECT p.relname AS parent, c.relname AS child"
+                    "  FROM pg_inherits i"
+                    "  JOIN pg_class p ON p.oid = i.inhparent"
+                    "  JOIN pg_class c ON c.oid = i.inhrelid"
+                    "  JOIN pg_namespace n ON n.oid = p.relnamespace"
+                    " WHERE n.nspname = current_schema()"
+                    "   AND p.relname = ANY(:tables)"
+                    " ORDER BY p.relname, c.relname"
+                ),
+                {"tables": list(QUOTE_PARTITION_TABLES)},
+            )
+        ).all()
+        return [
+            QuotePartition(
+                table=str(parent),
+                name=str(child),
+                day=partition_day(str(parent), str(child)),
+            )
+            for parent, child in rows
+        ]
+
+    async def drop_quote_partition(self, table: str, name: str) -> None:
+        """DROP 一个日分区子表；名字必须严格匹配本表的分区命名，防注入/误删。"""
+        if table not in QUOTE_PARTITION_TABLES:
+            raise InvalidArgument(f"不支持删除分区的表：{table}")
+        day = partition_day(table, name)
+        if day is None or name != partition_name(table, day):
+            raise InvalidArgument(f"不是合法的日分区名：{table}.{name}")
+        await self._session.execute(text(f"DROP TABLE {name}"))
 
     async def delete_sector_member_snapshots_before(
         self, cutoff: date, *, batch_dates: int = 1

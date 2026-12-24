@@ -332,6 +332,11 @@ class Settings(BaseSettings):
     snapshot_max_symbols: int = 200
     snapshot_book_max_symbols: int = 50
     snapshot_symbols: str = ""  # 逗号分隔，额外强制采集的代码
+    # 行情明细保留期（M1a）：quote_tick / quote_book 按交易日保留，到期 DROP 分区。
+    # 默认关闭且默认 dry-run——必须同时显式打开 enabled 并关闭 dry_run 才会真删。
+    quote_detail_retention_enabled: bool = False
+    quote_detail_retention_days: int = Field(default=5, ge=1)
+    quote_detail_retention_dry_run: bool = True
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多

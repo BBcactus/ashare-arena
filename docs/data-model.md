@@ -206,6 +206,20 @@ UNIQUE(code, ts)
 写入方：`app/marketdata/application/collect_snapshot.py` 的 `quote-snapshot` 周期任务；只插不改
 （`ON CONFLICT DO NOTHING`）。`ingested_at` 由数据库 `now()` 列默认值写，采集侧不显式赋值。
 
+**分区（M1a，2026-12-24）**：`quote_tick` 与 `quote_book` 都是 PostgreSQL 声明式 RANGE 分区表，
+分区键为 `ts`，按**上海自然日**切分（`[当日 00:00+08, 次日 00:00+08)`），子分区名
+`quote_tick_YYYYMMDD` / `quote_book_YYYYMMDD`，无 DEFAULT 分区（未建分区的日期写入直接报
+`no partition of relation`，不会静默落错表）。**没有新增 `trade_date` 列**：现有主键 `(code, ts)`
+已包含分区键，`ON CONFLICT (code, ts) DO NOTHING` 与既有 `ts` 范围查询（如撮合/回测里的
+`ts >= day_start`）零改动且仍可裁剪到单日分区；若新增 `trade_date` 必须回填全表并把它加进
+主键/唯一约束，反而改变主键语义与写入语句。写入前 `SqlQuoteSnapshotRepository` 按本批 `ts`
+的上海日期调用 `ensure_quote_partitions`（`pg_advisory_xact_lock` 串行化 + 复检，幂等、并发安全）
+建缺失分区；子分区自动继承父表主键 `pk_quote_*` 与时间索引 `ix_quote_*_ts`，因此不再有全局
+`id` 序列，行唯一性仍只靠 `(code, ts)`（无外键引用这两张表）。迁移 `20261310_quote_partitions`
+把旧普通表在单事务内改名 → 建分区父表 → 按旧行上海日期建子分区 → 拷贝 → 重建 PK/索引；
+`downgrade` 反向合并回普通表，旧行不丢（迁移本身的锁/磁盘风险与部署前检查见
+`docs/deployment.md` §6，迁移头注释有同一份）。
+
 ### quote_book（五档盘口）
 ```
 code            text
@@ -218,6 +232,16 @@ UNIQUE(code, ts)
 ```
 写入方：同 `quote_tick` 的 `quote-snapshot` 任务，仅排序后的前 `SNAPSHOT_BOOK_MAX_SYMBOLS` 只（默认 50）。
 缺档写 **NULL**（腾讯用 0.00/0 占位，采集时截断），不写 0 冒充「该档价格为零」。
+
+**分区与保留期**：分区规则、建区幂等与迁移同 `quote_tick`（子分区 `quote_book_YYYYMMDD`）。
+每日 04:18 的 `quote-detail-retention` 清理两张表的过期日分区：按上海交易日历保留最近
+`QUOTE_DETAIL_RETENTION_DAYS`（默认 **5**，`ge=1`）个交易日的分区（cutoff 当天及之后保留），
+更早的**交易日**分区执行 `DROP TABLE <分区>`（不跑大 `DELETE`）；早于 cutoff 的非交易日分区
+跳过不删，当前分区与未到期分区永不删。`QUOTE_DETAIL_RETENTION_ENABLED` 默认 **`false`**、
+`QUOTE_DETAIL_RETENTION_DRY_RUN` 默认 **`true`**：未显式开启不删任何数据，开启后默认也只列
+候选；每次结果 `fact.action` 为 `disabled` / `dry_run` / `skipped_non_trading_day` / `dropped`
+之一，并带 `cutoff`、`candidates`、`dropped`、`kept`、`skipped_non_trading`、`skipped_unrecognized`
+便于观察与手工演练。迁移本身不删任何旧数据。
 
 ### zt_pool / zb_pool / dt_pool（涨停/炸板/跌停池，东财约 15 日回溯；历史补数 source=ths）
 ```

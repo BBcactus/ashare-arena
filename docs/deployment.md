@@ -747,6 +747,27 @@ done
     `sector-snapshot-purge`（04:16）单轮循环到无到期行为止、没有批数上限。首次上线前先用
     只读 SQL 估算待删量，低峰或手工先跑并观察 `task_run`，避免 04:14/04:16 的大清理跨过开盘
     占用调度并发槽与数据库 IO。
+  - `20261310_quote_partitions`（M1a 日分区）：`quote_tick` / `quote_book` 从普通表改成
+    `ts` RANGE 分区表。**风险**：每张表在一个事务里 `ALTER TABLE RENAME` → 建分区父表 →
+    按旧行日期建子分区 → `INSERT ... SELECT` 拷全部旧行 → `DROP` 旧表 → 建 PK + `ts` 索引；
+    全程持有旧表/父表的 `ACCESS EXCLUSIVE` 锁，**拷贝期间该表读写完全阻塞**，时长随存量行数
+    线性增长（拷行 + 两棵索引构建 + WAL），磁盘峰值约为「旧表 + 新表 + 新索引 + WAL」≈ 2–3 倍
+    存量体积；失败时同事务回滚（数据、表名与 `alembic_version` 不动），可原样重跑。`downgrade`
+    反向合并回普通表，同样全表拷贝 + `ACCESS EXCLUSIVE`。
+    **部署前置检查**：① 选**非交易时段低峰**（停 `quote-snapshot` 写入、暂停其它采集/回放写入）；
+    ② 备份并估算体积与剩余磁盘：
+    `SELECT pg_size_pretty(pg_total_relation_size('quote_tick')), pg_size_pretty(pg_total_relation_size('quote_book'));`
+    与 `df -h`（确认可用空间 ≥ 两表合计体积 × 3）；③ 清掉长事务/长读（`pg_stat_activity` 中
+    `idle in transaction` 或活跃查询），否则 `ACCESS EXCLUSIVE` 拿不到锁；④ 设
+    `ALEMBIC_LOCK_TIMEOUT_MS=60000` 再 `alembic upgrade head`，失败先看错误与阻塞者，不要设 0；
+    ⑤ 升级后确认 `alembic current` = `20261310_quote_partitions`、`pg_inherits` 下子分区齐全，
+    再恢复写入（写入侧会自动 `ensure_quote_partitions` 建当天分区）。
+    **保留期清理首次启用**：`QUOTE_DETAIL_RETENTION_ENABLED` 默认 `false`、`DRY_RUN` 默认 `true`，
+    未显式开启不删数据；首次启用前先保持 `DRY_RUN=true` 跑一轮 04:18 任务（或手工构造
+    `PurgeQuoteDetails`），用返回的 `fact.candidates` 核对待删分区与 `fact.cutoff`；确认后再显式
+    设 `QUOTE_DETAIL_RETENTION_ENABLED=true` 与 `QUOTE_DETAIL_RETENTION_DRY_RUN=false`，并选非交易
+    时段观察一轮（`DROP TABLE` 单个分区会短暂持有分区与父表的 `ACCESS EXCLUSIVE` 锁，但只删
+    元数据、不扫不写数据行）。
 
 ### 四·附、后端依赖锁定（`backend/uv.lock`）
 
