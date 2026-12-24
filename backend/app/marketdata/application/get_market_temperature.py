@@ -17,7 +17,11 @@
 - 任何子块异常都降级为不可用 + gap（结构化日志），不让整个聚合查询失败；
 - ``status`` 取值 ``ok / partial / stale / not_available``；
 - 规则口径全部集中在 :mod:`app.marketdata.domain.market_temperature`，版本
-  ``TEMPERATURE_RULE_VERSION``，传 ``now``/``window_seconds`` 便于回放且不读未来数据。
+  ``TEMPERATURE_RULE_VERSION``。时间语义：当前三用例只提供**实时快照**，不做历史时点
+  回放；``now`` 仅用于时钟注入/``as_of``/测试——概览与板块复用的情绪、涨停池、
+  封单快照、板块榜、成交额 capture 均取各自最新截面，不吃 ``now`` 做历史过滤（历史
+  回放待后续统一 as-of 接口）；仅个股微观纯函数按 ``now`` 严格剔除 ``ts > now`` 的
+  未来样本。
 """
 
 from __future__ import annotations
