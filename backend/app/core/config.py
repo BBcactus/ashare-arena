@@ -364,6 +364,24 @@ class Settings(BaseSettings):
     quote_stream_summary_book_imbalance: float = 0.35
     # 摘要/读数的新鲜度阈值（秒）：超过即标陈旧，不伪装成当前拍
     quote_stream_summary_stale_seconds: float = Field(default=15.0, gt=0)
+    # M3 流信号与订阅租约（默认值按设计稿 §4.8/§4.3，保留正常有意义的信号）。
+    # 信号阈值/窗口/冷却都可配；`quote_stream_signals_enabled` 关闭时 watch 的流条件一律缺数。
+    quote_stream_signals_enabled: bool = True
+    quote_stream_signal_ret_30s: float = Field(default=0.01, gt=0)
+    quote_stream_signal_ret_60s: float = Field(default=0.015, gt=0)
+    quote_stream_signal_window_return: float = Field(default=0.02, gt=0)
+    quote_stream_signal_volume_surge_ratio: float = Field(default=2.5, gt=0)
+    quote_stream_signal_book_imbalance: float = Field(default=0.5, gt=0, le=1)
+    quote_stream_signal_spread_bps: float = Field(default=30.0, gt=0)
+    quote_stream_signal_volume_window_seconds: int = Field(default=60, ge=6, le=600)
+    quote_stream_signal_window_seconds: int = Field(default=180, ge=30, le=1800)
+    quote_stream_signal_cooldown_seconds: int = Field(default=60, ge=1, le=3600)
+    quote_stream_signal_stale_seconds: float = Field(default=15.0, gt=0)
+    # 订阅租约：默认 TTL 300s（30..1800），每 agent 活跃标的默认 ≤50、硬顶 100（进程内，重启失效）
+    quote_stream_subscribe_default_ttl_seconds: int = Field(default=300, ge=30, le=1800)
+    quote_stream_subscribe_min_ttl_seconds: int = Field(default=30, ge=10, le=3600)
+    quote_stream_subscribe_max_ttl_seconds: int = Field(default=1800, ge=30, le=3600)
+    quote_stream_subscribe_max_codes: int = Field(default=50, ge=1, le=100)
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多

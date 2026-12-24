@@ -9,11 +9,31 @@ from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, Field
 
-from app.identity.api.deps import ReadAgentIdentityDep
+from app.core.config import get_settings
+from app.identity.api.deps import AgentIdentityDep, ReadAgentIdentityDep
 from app.marketdata.application.read_quote_stream import ReadQuoteStream
+from app.marketdata.application.stream_subscriptions import (
+    ListQuoteStreamSubscriptions,
+    SubscribeQuoteStream,
+    UnsubscribeQuoteStream,
+)
+from app.marketdata.domain.quote_stream_subscription import (
+    StreamSubscriptionLimits,
+    StreamSubscriptionRegistryPort,
+)
 from app.marketdata.infrastructure.container import MarketDataContainer
-from app.marketdata.infrastructure.quote_stream_scope import SqlAgentStreamScope
+from app.marketdata.infrastructure.quote_stream_scope import (
+    SqlAgentStreamScope,
+    SubscribedAgentStreamScope,
+)
+from app.marketdata.infrastructure.stream_config import build_subscription_limits
+from app.marketdata.infrastructure.stream_subscriptions import (
+    InMemoryStreamSubscriptionRegistry,
+)
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.pagination import MAX_PAGE_SIZE, attach_pagination, page_fact
@@ -797,7 +817,9 @@ async def get_market_stream(
         reader = ReadQuoteStream(
             ring,
             enabled=ring is not None,
-            focus_scope=SqlAgentStreamScope(session),
+            focus_scope=SubscribedAgentStreamScope(
+                SqlAgentStreamScope(session), _subscription_registry(request)
+            ),
         )
         result = await reader.execute(
             codes=codes,
@@ -808,4 +830,122 @@ async def get_market_stream(
             sample_seconds=sample_seconds,
             agent_id=identity.agent.id,
         )
+    return api_ok(result.to_dict())
+
+
+# ----------------------------------------------------------------- 行情流订阅（M3）
+#
+# 订阅是「服务端评估 / 拉取的门票」，不因订阅存在而每拍唤醒模型；命中仍走既有
+# `market.watch_hit` 事件。租约表在进程内（重启即失效），按 agent 身份隔离。
+
+
+def _subscription_registry(request: Request) -> StreamSubscriptionRegistryPort:
+    registry = getattr(request.app.state, "quote_stream_subscriptions", None)
+    if registry is None:
+        registry = InMemoryStreamSubscriptionRegistry()
+        request.app.state.quote_stream_subscriptions = registry
+    return registry
+
+
+def _subscription_limits() -> StreamSubscriptionLimits:
+    return build_subscription_limits(get_settings())
+
+
+class StreamSubscribeBody(BaseModel):
+    codes: str | list[str] = Field(
+        ..., description="6 位股票代码（逗号分隔字符串或数组；单次最多 100 只）"
+    )
+    fields: str | list[str] | None = Field(
+        None, description="tick,book（默认两者）"
+    )
+    ttl_seconds: int | None = Field(
+        None, description="租约 TTL（秒）；缺省用配置默认值（300），越界显式 gap"
+    )
+    watch_item_id: int | None = Field(
+        None, description="可选：只服务这条 watch_item 的订阅"
+    )
+    signal_kinds: str | list[str] | None = Field(
+        None, description="可选：订阅的信号种类（缺省全部）"
+    )
+
+
+@router.post("/stream/subscriptions")
+async def subscribe_market_stream(
+    body: StreamSubscribeBody,
+    request: Request,
+    identity: AgentIdentityDep,
+):
+    """订阅（或续期/更新）行情流租约：幂等，按 agent 隔离，配额/TTL/代码越界显式 gap。"""
+    result = await SubscribeQuoteStream(
+        _subscription_registry(request), limits=_subscription_limits()
+    ).execute(
+        agent_id=identity.agent.id,
+        codes=body.codes,
+        fields=body.fields,
+        ttl_seconds=body.ttl_seconds,
+        watch_item_id=body.watch_item_id,
+        signal_kinds=body.signal_kinds,
+    )
+    async with session_scope() as session:
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="stream.subscribe",
+                subject_type="stream_subscription",
+                subject_id=",".join(str(c) for c in body.codes)[:64]
+                if isinstance(body.codes, str)
+                else ",".join(body.codes)[:64],
+                result="rejected" if result.gap else "success",
+                detail={
+                    "gap": result.gap,
+                    "created": (result.fact or {}).get("created"),
+                    "updated": (result.fact or {}).get("updated"),
+                },
+            ),
+        )
+        await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.get("/stream/subscriptions")
+async def list_market_stream_subscriptions(request: Request, identity: ReadAgentIdentityDep):
+    """列出本 agent 当前活跃租约（只读、不审计；过期条目会被清理并记 gap）。"""
+    result = await ListQuoteStreamSubscriptions(
+        _subscription_registry(request), limits=_subscription_limits()
+    ).execute(agent_id=identity.agent.id)
+    return api_ok(result.to_dict())
+
+
+@router.delete("/stream/subscriptions")
+async def unsubscribe_market_stream(
+    request: Request,
+    identity: AgentIdentityDep,
+    codes: Annotated[
+        str | None,
+        Query(max_length=400, description="逗号分隔代码；省略=退订本 agent 全部租约"),
+    ] = None,
+):
+    """退订指定代码或全部租约；只影响本 agent 自己的订阅。"""
+    result = await UnsubscribeQuoteStream(_subscription_registry(request)).execute(
+        agent_id=identity.agent.id, codes=codes
+    )
+    async with session_scope() as session:
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="stream.unsubscribe",
+                subject_type="stream_subscription",
+                subject_id=(codes or "*")[:64],
+                result="success",
+                detail={
+                    "removed": (result.fact or {}).get("removed"),
+                    "not_found": (result.fact or {}).get("not_found"),
+                },
+            ),
+        )
+        await session.commit()
     return api_ok(result.to_dict())

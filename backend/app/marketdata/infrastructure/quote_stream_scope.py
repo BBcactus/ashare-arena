@@ -11,6 +11,9 @@ from uuid import UUID
 from sqlalchemy import column, or_, select, table, union
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.marketdata.domain.quote_stream_subscription import (
+    StreamSubscriptionRegistryPort,
+)
 from app.shared.kernel.time import to_cn
 
 _ACCOUNT = table(
@@ -95,4 +98,22 @@ class SqlAgentStreamScope:
         return sorted(codes)
 
 
-__all__ = ["SqlAgentStreamScope"]
+class SubscribedAgentStreamScope:
+    """`scope=agent` 的范围：重点范围 ∪ 本 agent 活跃订阅（M3；仍只读、按归属隔离）。"""
+
+    def __init__(
+        self,
+        inner: SqlAgentStreamScope,
+        registry: StreamSubscriptionRegistryPort | None,
+    ) -> None:
+        self._inner = inner
+        self._registry = registry
+
+    async def focus_codes(self, agent_id: UUID, now: datetime) -> list[str]:
+        codes = set(await self._inner.focus_codes(agent_id, now))
+        if self._registry is not None:
+            codes.update(self._registry.active_codes(agent_id, now=now))
+        return sorted(codes)
+
+
+__all__ = ["SqlAgentStreamScope", "SubscribedAgentStreamScope"]

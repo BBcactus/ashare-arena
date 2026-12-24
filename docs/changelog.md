@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-24
+updated: 2026-12-25
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,15 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：M3 行情流主动订阅、纯函数信号与 watch 流指标扩展（item 631，2026-12-25）
+
+- **订阅租约**：`marketdata/domain/quote_stream_subscription.py`（`StreamSubscription`/`StreamSubscriptionLimits`/端口）+ `infrastructure/stream_subscriptions.py::InMemoryStreamSubscriptionRegistry`（进程内、重启失效、`(agent_id, code)` 幂等续期）+ `application/stream_subscriptions.py`（`SubscribeQuoteStream`/`UnsubscribeQuoteStream`/`ListQuoteStreamSubscriptions`：TTL 默认 300s / 30–1800，每 agent 活跃上限默认 50 / 硬顶 100，非法代码/TTL 越界/配额/非交易时段显式 gap；严格 agent 隔离）。REST `POST/GET/DELETE /api/v1/market/stream/subscriptions`（写操作审计 `stream.subscribe`/`stream.unsubscribe`）；MCP `stream_subscribe`/`stream_unsubscribe`；`stream_read(scope=agent)` 并入活跃订阅（`SubscribedAgentStreamScope`）。
+- **纯函数信号**：`marketdata/domain/quote_stream_signals.py` 复用 M2 `_compute_features`，产出 ret_30s/ret_60s/window_return/volume_delta/volume_surge_ratio/book_imbalance/spread_bps 与 10 类信号（`ret_30s_up/down`、`ret_60s_up/down`、`window_return_up/down`、`volume_surge`、`book_imbalance_bid/ask`、`spread_wide`），阈值/窗口/冷却/陈旧秒全部走 `core/config.py` Settings；缺失/陈旧/无基线不补 0 不伪造信号，`skipped`/`gaps`/`status` 可观测；`cooldown_bucket` + `apply_signal_cooldown` 按 `(code, kind)` 冷却。
+- **watch 扩展**：`agent/domain/watch.py` 个股 `STOCK_METRICS` 增流指标并新增 `WatchStreamSnapshot`/`apply_stream_snapshot`/`stream_condition_metrics`；`agent/infrastructure/watch_stream.py::MarketWatchStreamAdapter` 逐条目按 `(agent, watch_item_id, code)` 查租约与 ring（`watch.stream:{code}:<status>` gap）；`EvaluateWatches` 流条件条目逐条组装快照、命中仍走既有 `market.watch_hit`（payload 增 `stream`/`source`/`gaps`），流条件 dedupe 键改冷却桶 `…:stream:{kinds}:{bucket}`（默认 60s，桶内跳过记 `watch.stream:{code}:cooldown` gap），非流条件键不变；不新增事件类型、不每拍唤醒、不自动下单，不改采集/OMS/风控。
+- **配置**：Settings 新增 `quote_stream_signals_enabled`、各信号阈值/窗口/冷却/陈旧秒、订阅 TTL 默认/上下限与每 agent 上限（见 design §6.2.3）。
+- **文档/技能**：`docs/mcp-tools.md`（117/118 两行 + 参数边界 + 总数 118 / 账户合计 120）、`docs/api-reference.md`、`docs/event-catalog.md`（watch_hit 流条件/payload/桶去重）、`docs/glossary.md`（watch + 行情流/订阅租约/信号三术语）、design §6.2.3、`backend/app/identity/api/SKILL.md`。listener 包未改，未 bump `__version__`。
+- **验证**：见 PR 正文与 item 631 证据评论（ruff、mypy 新模块 0 error、定向 pytest、check_docs、check_changelog_monotonic、git diff --check）。
 
 ### ✅ 已落地：PR #458 rebase 到最新 develop——迁移改挂 capability_upgrade、单 head 收尾（item 634 补丁，2026-12-25）
 

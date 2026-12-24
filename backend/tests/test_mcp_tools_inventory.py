@@ -55,11 +55,14 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-24 交易日志/反事实归因/版本化打法账本（item 634）：
 #: journal_add/journal_list/journal_get/journal_review/journal_stats/playbook_versions：109 → 115。
 #: 2026-12-24 唤醒行情流（item 630）：stream_read（按需只读最近行情流窗口/降采样/raw 短窗）：115 → 116。
-EXPECTED_TOOL_COUNT = 116
+#: 2026-12-25 M3 行情流订阅（item 631）：stream_subscribe/stream_unsubscribe（租约 TTL/配额）：116 → 118。
+EXPECTED_TOOL_COUNT = 118
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
     "stream_read": ("GET", "/api/v1/market/stream"),
+    "stream_subscribe": ("POST", "/api/v1/market/stream/subscriptions"),
+    "stream_unsubscribe": ("DELETE", "/api/v1/market/stream/subscriptions"),
     "ledger_get": ("GET", "/api/v1/portfolio/ledger"),
     "session_rotate": ("POST", "/api/v1/agent/session/rotate"),
     # item 274 片 3：同形族合并后的判别参数工具
@@ -172,6 +175,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "screen_result_submit": {"request_id": "test-request", "status": "parsed"},
     "order_replace": {"order_id": 1, "price": 10.0, "qty": 100},
     "seal_snapshot_get": {"code": "002199"},
+    "stream_subscribe": {"codes": "600000"},
     "agenda_done": {"agenda_id": 1},
     "note_add": {"claim": "缩量回踩", "evidence": "stub", "confidence": 0.5},
     "wake_done": {"session_id": "test-session", "outcome": "noop"},
@@ -280,7 +284,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 116
+    assert EXPECTED_TOOL_COUNT == 118
 
 
 async def test_all_new_tools_registered() -> None:

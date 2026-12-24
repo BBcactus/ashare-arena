@@ -127,6 +127,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 24 | `sector_speed_get` | code（BKxxxx）, window_seconds=120 | name/change_pct/base_change_pct/speed_pct/window_seconds/captured_at/member_count；成分股涨跌幅均值两拍差、不落库 |
 | 98 | `auction_process_get` | **code（必填）**, trade_date?, start_time?=09:15, end_time?=09:25, limit=200（1–600） | code/name/trade_date/frame_count/expected_frames/frames[]（t 北京 HH:MM:SS；match_price/match_volume/match_amount/unmatched_volume/unmatched_side/bid1/ask1/prev_close/change_pct）+ summary（first_price/last_price/high/low/jump_at_0920{before,after,delta_pct}/peak_volume/touched_limit_up）。读本地 `auction_frame` 帧序列，summary 现算；缺帧/截断/未匹配量不可得写 gap，NULL 不估算 |
 | 116 | `stream_read` | codes?（逗号分隔 ≤20 只；raw 时 ≤3 只）, scope?=market\|codes\|agent, window_seconds=180（30–1800）, fields?=`tick,book`, raw=false, sample_seconds?（≥3） | 只读最近行情流（M1b 3 秒一拍 tick+五档有界 ring）：fact 含 source/as_of/trade_date/window_start/window_end/window_seconds/seq{ring_last,missing_frames_in_ring}/freshness/ring/market + series[]（每只 code/source/as_of/window_start/window_end/window_seconds/fields/raw/sample_seconds/downsampled_reason/freshness{status,age_seconds,as_of}/seq{first,last,ring_last,missing_frames,expected_frames,frame_count}/points[]/features{price,change_pct,avg_price,high,low,window_return,ret_30s,ret_60s,volume_delta,amount_delta,vwap,vwap_dev,book_imbalance,book_imbalance_change,spread_bps,as_of,version}/gaps[]）+ gaps[]（缺失/陈旧/丢拍/降采样/raw 截断显式列出，不静默丢）+ view_version/feature_version。**入口摘要不是查询上限**：摘要没列到的票、更长窗口、原始短窗都用本工具另查；缺数据给 gap 不补 0 |
+| 117 | `stream_subscribe` | codes（逗号分隔 ≤100 只）, ttl_seconds?（默认 300，30–1800）, fields?, watch_item_id?, signal_kinds? | 订阅/续期行情流租约（M3，按 agent 隔离，进程内重启即失效）：fact.subscriptions[]（subscription_id/code/status/active/expires_at/ttl_seconds/fields/signal_kinds/watch_item_id）/created/updated/count/active_count/limits/gaps + evidence/as_of。配额默认每 agent 50 只（硬顶 100），TTL 越界/非法代码/非交易时段（登记但 `inactive_outside_trading`）/超配额全部显式 gap；订阅只给服务端评估与 `scope=agent` 资格，**不每拍唤醒、不下单**，命中仍走 `market.watch_hit` |
+| 118 | `stream_unsubscribe` | codes?（逗号分隔；省略=清空本人全部租约） | 退订行情流租约（只影响自己）：fact.removed[]/not_found[]（显式列出没订过的代码）/remaining/count/gaps + evidence/as_of；退订后相关 watch 流条件不再命中（记 `no_subscription` gap） |
 
 >
 > `/market/lhb/seats`（活跃席位 184）仍只有 REST；席位明细走 `dragon_tiger_get(view=seats)`。
@@ -158,6 +160,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `auction_get`：`limit` 1–200 默认 50（旧语义=每页条数），`page` 翻页，`page_size` 给了就覆盖 `limit`；给 `code` 只查该票（忽略分页），返回顶层 `open_price` 与行内 `open_price` 别名。`count`/`pagination.total` 是当日全部竞价记录。数据只在 09:25 采集一次并落 `auction_daily`：**窗口外读当日已落库结果**（不抓连续竞价价），该日/该票无记录走 `gap`，不是截断成 0。09:25 后这里的 `auction_price`/`open_price` 就是当日开盘价，看盘中现价用 `quote_get`。
 - `auction_process_get`：`code` 必填（一票一序列，不回全市场）；`trade_date` 省略=今天（非交易日回最近交易日）；`start_time`/`end_time` 默认 09:15/09:25（`HH:MM` 或 `HH:MM:SS`，`end_time` 必须晚于 `start_time`）；`limit` 1–600 默认 200。`expected_frames`=时段长度÷采集间隔（跟随后台 `collection.auction_process.interval_seconds`，未配过回退 env `AUCTION_PROCESS_INTERVAL_SECONDS`，默认 20s → 30 帧），`frame_count` 少于此值写「缺 X 帧」；该日该票无帧走 gap `auction_process.empty:<code>`，并注明原因（非交易日/未采集/已过保留期/源端未返回，**不是 0**）；被 `limit` 截断时单独说明，且 `summary` 只覆盖已返回帧。`unmatched_volume`/`unmatched_side` 源端不可得时为 `null` + `gap`，**不估算**。`auction_get` 仍是 09:25 定盘快照，两者分工不同：开盘价/竞价量额看 `auction_get`，过程（09:20 前后跳变、峰值量、是否摸涨停）看本工具。
 - `stream_read`：只读 M1b 环形缓冲（最近 600 拍 ≈30 分钟；更早一律 `window_clipped:ring_retention` 显式说明，不静默丢）。`codes` 最多 20 只（`invalid_argument.too_many_codes`）；`window_seconds` 30–1800；`window_seconds>300` 自动改 60 秒桶并在 `downsampled_reason` 说明，单只点数封顶 120、总点数封顶 240（预算不够自动放大步长）；`scope=market` 读全市场/全局入口（不传 codes 默认；给 codes 默认 `codes` 分支）；`scope=agent` 只读当前 agent 持仓+在途委托+自选重点（身份鉴权，不跨用户）。`raw=true` 原始短窗：仅 `window_seconds≤30`、≤3 只、每只最多 10 点（超 10 点保留最近 10 点并在 `gaps` 写 `truncated:raw_points:dropped=N;kept=10`），与 `sample_seconds` 互斥；`fields` 只接受 `tick`/`book` 任意组合。缺数据/陈旧/丢拍分别写 `no_data:*`/`stale:*`/`seq_gap:*`/`frame_gap:*` gap，不补 0。
+- 行情流指标条件（`watch_create` 用）：个股阈值可用 `ret_30s/ret_60s/window_return`（比例）、`volume_delta`、`volume_surge_ratio`（近 60s 量/前 60s 量）、`book_imbalance`（-1..1）、`spread_bps`；须先用 `stream_subscribe` 订阅该票（可带 `watch_item_id` 限定条目），否则不命中并记 `watch.stream:{code}:no_subscription` gap；命中仍发 `market.watch_hit`，按 60s 冷却桶 `stream:{kinds}:{bucket}` 去重（桶内跳过记 `cooldown` gap），非流条件 dedupe 不变；详见 glossary watch。
+- `stream_subscribe` / `stream_unsubscribe`：租约按 `(agent, code)` 唯一、幂等续期保留 `subscription_id`；`ttl_seconds` 缺省 300、范围 30–1800（越界 gap `ttl_out_of_range`），每 agent 活跃租约上限默认 50、硬顶 100（超限 `quota_exceeded`，不静默截断）；非交易时段可登记但 `active=false`/`status=inactive_outside_trading`，到期自动失效（查询/评估时清理）；`watch_item_id` 限定只服务该 watch 条目，`signal_kinds` 缺省全部（`ret_30s_up` 等，见 glossary 行情流信号）；只能查/改自己的租约。HTTP 端点：`POST/GET/DELETE /api/v1/market/stream/subscriptions`（写操作审计 `stream.subscribe`/`stream.unsubscribe`）。租约在进程内内存，服务重启即失效。
 - `news_get`：`limit` 1–100 默认 20（每页条数），`page` ≥1 可翻页；`q` 是关键词（标题/正文/题材命中任一），用来主动查某题材或个股的消息面。`count`/`total` 是去重后的总条数。`items[].url` 是原文链接（拿不到为 `null`）；`items[].severity` 是平台分级 0=P0/1=P1/2=P2，**只表示提醒强度不代表对错**，重大判断仍看原文。`scan_truncated=true` 表示库大到顶到本地 6 万条扫描上限（此时 total 只是下界）；2026-11-24 前上限 2 万、真库 20296 行已实际少算 296 条。
 - `overseas_get`：**收盘/日线级**外盘（道指/纳指100/标普500/恒生/日经225/德国DAX/英国富时100，有 VIX 才给）。
   盘前看隔夜方向用，**不用它定价 A 股**（外盘只取方向、不取点位；盘中实时点位不保证，也不要拿它替代竞价强度与 A 股指数这两个 gate）。
@@ -688,7 +692,7 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**116 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**118 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -715,9 +719,9 @@ T+1 开盘入场 / T+N 收盘出场的 T+N 前向收益，以及按当日市场�
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **18** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **5** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** + 交易日志 **6** = **116 个**。
-- 116 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 118。
+- 交易 **9** + 行情 **20** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **5** + 分析 **10** + 自省 **11** + 产出 **3** + 承诺 **5** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** + 交易日志 **6** = **118 个**。
+- 118 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 120。
 - 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅调试。
 - `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` host + `ARENA_MCP_ALLOWED_HOSTS`）。不在名单回 `421 Invalid Host header`（鉴权后的传输层拒绝），见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`：`account.query` → `account_query`。
