@@ -29,7 +29,6 @@ from sqlalchemy import Boolean, Date, Integer, column, func, select, table, tupl
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.screen_query import ScreenUniverse, SectorScope
-from app.analysis.infrastructure.repository import lhb_partial_open_exists
 from app.analysis.domain.indicators import (
     INDICATOR_BY_NAME,
     MATERIALIZED_SPECS,
@@ -46,6 +45,7 @@ from app.analysis.domain.screen_fields import (
     LHB_WINDOWS,
 )
 from app.analysis.infrastructure.indicator_table import FACT_INDICATOR as _FACT_INDICATOR
+from app.analysis.infrastructure.repository import lhb_partial_open_exists
 from app.marketdata.application.lhb_stats import select_primary_trade_id
 from app.marketdata.application.sector_flow_local import (
     WATER_HISTORY_DAYS,
