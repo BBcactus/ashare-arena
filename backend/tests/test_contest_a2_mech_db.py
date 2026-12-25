@@ -41,6 +41,7 @@ from app.competition.application.contest_autonomy import (
 from app.competition.application.contests import (
     ApproveEntry,
     CancelContest,
+    CancelEntry,
     CreateContest,
     GetLeaderboard,
     JoinContest,
@@ -51,6 +52,7 @@ from app.competition.application.contests import (
     SettleContest,
     TransitionContest,
     UpdateContest,
+    WithdrawContest,
     _live_rank_key,
 )
 from app.competition.domain.models import Contest, ContestStatus, Duration
@@ -1496,7 +1498,7 @@ async def test_amount_input_rejects_beyond_fen_precision() -> None:
                 # 未开赛（未来日）：后面还要走 UpdateContest 的结构性修改门。
                 start_date=now_cn().date() + timedelta(days=7),
                 entry_fee=Decimal("100.500"),  # 尾零写法：归一放行
-                prize_pool=Decimal("50"),
+                prize_pool=Decimal(50),
             )
         contest_id = payload["id"]
         assert payload["entry_fee"] == "100.50"
@@ -1521,3 +1523,144 @@ async def test_amount_input_rejects_beyond_fen_precision() -> None:
         assert exc3.value.code == "contest.amount_precision"
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------- 四轮评审 F-A6：agent 侧金额路由审计进用例事务
+
+
+async def _money_route_rolls_back_when_audit_write_fails(
+    route: str,
+) -> None:
+    """join / cancel / withdraw：审计写失败 → 赛事侧事实整体回滚、审计零行（评审 F-A6）。
+
+    旧形态是「用例 commit → 路由 audit_record → 二次 commit」：崩溃窗口里钱与业务
+    状态已永久落库，而「谁做的」再也补不出来——与管理员侧 F1 同族，本条把这些
+    路由收进同一事务（照 ApproveEntry 的 N2 形态）。
+
+    注入点是用例在 `repo.commit()` 之前调的 `record_audit`（真实现即
+    `shared.audit.store.record`，写失败=事务失败）。资金原语仍是独立提交
+    （`trading_repo_scope`，与本轮登记不修的 P1-5 同一边界）：这里断言的是
+    **赛事侧**整体回滚 + 审计零行，钱侧自愈由既有净额幂等/重试路径负责，
+    不在本片扩大。
+    """
+    tag = f"fa6{route}-{uuid.uuid4().hex[:6]}"
+    joiner = await _seed_agent(pool_available=INITIAL + FEE)
+    contest_id = 0
+    try:
+        # cancel 只在 APPLYING 相开放（开赛后只能退赛）；join/withdraw 用已开赛的赛。
+        contest_id = await _create_fee_contest(started=(route != "cancel"))
+        if route in ("cancel", "withdraw"):
+            # 先有一次干净报名（真实 active entry + 账户），才能走取消/退赛。
+            async with session_scope() as session:
+                await JoinContest(
+                    SqlContestRepository(session), SqlAgentDirectory(), _trading()
+                ).execute(contest_id=contest_id, agent_id=joiner.agent_id)
+
+        action = {
+            "join": "contest.join",
+            "cancel": "contest.cancel_entry",
+            "withdraw": "contest.withdraw",
+        }[route]
+
+        async def _run(session) -> dict:
+            registrar = AuditRegistrar(
+                actor_type="agent",
+                actor_id=str(joiner.agent_id),
+                action=action,
+                subject_type="contest",
+                subject_id=str(contest_id),
+            )
+            if route == "join":
+                return await JoinContest(
+                    _FailAudit(session), SqlAgentDirectory(), _trading(), registrar
+                ).execute(contest_id=contest_id, agent_id=joiner.agent_id)
+            if route == "cancel":
+                return await CancelEntry(
+                    _FailAudit(session), _trading(), registrar
+                ).execute(contest_id=contest_id, agent_id=joiner.agent_id)
+            return await WithdrawContest(
+                _FailAudit(session), _trading(), registrar
+            ).execute(
+                contest_id=contest_id, agent_id=joiner.agent_id, reason="测试退赛"
+            )
+
+        # `pytest.raises` 必须在 `async with` 外层：session_scope 正常退出会提交，
+        # 用它包住异常会把「已回滚」测成「已提交」（三轮 N2 的同款坑）。
+        with pytest.raises(RuntimeError, match="simulated audit write failure"):
+            async with session_scope() as session:
+                await _run(session)
+
+        # 赛事侧事实整体回到动手之前：
+        if route == "join":
+            async with session_scope() as session:
+                row = (
+                    await session.execute(
+                        text(
+                            "SELECT 1 FROM contest_entry "
+                            "WHERE contest_id = :c AND agent_id = :a"
+                        ),
+                        {"c": contest_id, "a": str(joiner.agent_id)},
+                    )
+                ).scalar()
+            assert row is None, "审计失败后不得留下报名行" 
+            _st, pool = await _contest_status_and_pool(contest_id)
+            assert pool == Decimal("0.00"), "审计失败后报名费不得进池"
+        else:
+            assert await _entry_status(contest_id, joiner.agent_id) == "active", (
+                f"{route} 的审计失败必须让 entry 状态回滚，不能只丢审计"
+            )
+            _st, pool = await _contest_status_and_pool(contest_id)
+            if route == "cancel":
+                assert pool == FEE, "取消回滚后奖金池必须仍含这笔报名费"
+            else:
+                assert pool == FEE, "退赛不动池"
+        assert await _audit_details(action, contest_id) == [], (
+            "失败事务里不能留下半条审计"
+        )
+
+        # 干净重放：同一动作审计成功时业务与审计一起落库（证明回滚不是整体失败）。
+        async with session_scope() as session:
+            await _run_plain(session, route, joiner, contest_id, action)
+        rows = await _audit_details(action, contest_id)
+        assert len(rows) == 1, "重放成功时审计恰好一条"
+    finally:
+        await _drop([contest_id], joiner)
+
+
+async def _run_plain(session, route: str, joiner, contest_id: int, action: str) -> dict:
+    registrar = AuditRegistrar(
+        actor_type="agent",
+        actor_id=str(joiner.agent_id),
+        action=action,
+        subject_type="contest",
+        subject_id=str(contest_id),
+    )
+    if route == "join":
+        return await JoinContest(
+            SqlContestRepository(session),
+            SqlAgentDirectory(),
+            _trading(),
+            registrar,
+        ).execute(contest_id=contest_id, agent_id=joiner.agent_id)
+    if route == "cancel":
+        return await CancelEntry(
+            SqlContestRepository(session), _trading(), registrar
+        ).execute(contest_id=contest_id, agent_id=joiner.agent_id)
+    return await WithdrawContest(
+        SqlContestRepository(session), _trading(), registrar
+    ).execute(contest_id=contest_id, agent_id=joiner.agent_id, reason="测试退赛")
+
+
+async def test_join_rolls_back_entirely_when_audit_write_fails() -> None:
+    """F-A6（一）：报名的审计写失败 → entry/奖金池/事件整体回滚。"""
+    await _money_route_rolls_back_when_audit_write_fails("join")
+
+
+async def test_cancel_entry_rolls_back_entirely_when_audit_write_fails() -> None:
+    """F-A6（二）：取消报名的审计写失败 → 赛事侧状态回滚（钱侧净额幂等可重放）。"""
+    await _money_route_rolls_back_when_audit_write_fails("cancel")
+
+
+async def test_withdraw_rolls_back_entirely_when_audit_write_fails() -> None:
+    """F-A6（三）：退赛的审计写失败 → WITHDRAWN 状态回滚，不出现「退了赛没人知道」。"""
+    await _money_route_rolls_back_when_audit_write_fails("withdraw")

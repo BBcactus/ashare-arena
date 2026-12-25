@@ -951,10 +951,15 @@ class JoinContest:
         repo: ContestRepositoryPort,
         directory: AgentDirectoryPort,
         trading: TradingAccountPort,
+        audits: AuditRegistrar | None = None,
     ) -> None:
         self.repo = repo
         self.directory = directory
         self.trading = trading
+        # 审计与报名同事务（评审 F-A6，照 F1/N2 同构）：路由旧形态「用例 commit 后
+        # 再 audit_record 二次提交」在两次提交之间崩溃 = 钱已扣、审计永缺。agent 虽可
+        # 自助重试，重试也造不出「谁在何时报的名」这行事实。
+        self.audits = audits
 
     async def execute(self, *, contest_id: int, agent_id: UUID) -> dict:
         # 报名与结算/取消/并发报名抢同一把赛事行锁（持有到 commit）：结算要么看到
@@ -1043,6 +1048,10 @@ class JoinContest:
                 # 开赛后才报名的，错过开赛那一刻的下发：这里补发；dedupe 保证老参赛者不重复收。
                 # 与报名同事务：补发失败则报名一并回滚，客户端重试即可，不会留下「报了名却没收到规则」。
                 await AnnounceContest(self.repo).execute(contest_id=contest_id, commit=False)
+            if self.audits is not None:
+                # 审计进事务：写不进去就连报名一起回滚（退款走下方 except 补偿），
+                # 不留「钱已动而审计缺失」的窗口（评审 F-A6）。
+                await self.repo.record_audit(self.audits.record({"entry_id": entry.id}))
             # 唯一一次提交：上面的赛事行锁从 get_contest_for_update 一直持有到这里，
             # 结算/取消不可能在报名中途插入（审计 P1-04 / 评审 P2-01）。不要再拆成
             # 「先提交 entry、再校验」两段——提交即放锁，中间窗口里结算会先落库，
@@ -1093,9 +1102,16 @@ class CancelEntry:
     收口等价于「把现金原样退回」，但仍走同一条路：赛道外的脏状态也能被清掉。
     """
 
-    def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
+    def __init__(
+        self,
+        repo: ContestRepositoryPort,
+        trading: TradingAccountPort,
+        audits: AuditRegistrar | None = None,
+    ) -> None:
         self.repo = repo
         self.trading = trading
+        # 审计与取消同事务（评审 F-A6，同 JoinContest 的口径）。
+        self.audits = audits
 
     async def execute(self, *, contest_id: int, agent_id: UUID) -> dict:
         # 与报名/审批/结算同一把赛事行锁（持有到 commit）：奖金池按锁内读到的值扣减，
@@ -1166,6 +1182,8 @@ class CancelEntry:
                 as_of=now_cn(),
             )
         )
+        if self.audits is not None:
+            await self.repo.record_audit(self.audits.record({"entry_id": entry.id}))
         await self.repo.commit()
         payload = entry.to_payload()
         if released is not None:
@@ -1182,9 +1200,16 @@ class WithdrawContest:
     重试是幂等的；反过来会让「已退赛却拿不回本金」变成不可恢复。
     """
 
-    def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
+    def __init__(
+        self,
+        repo: ContestRepositoryPort,
+        trading: TradingAccountPort,
+        audits: AuditRegistrar | None = None,
+    ) -> None:
         self.repo = repo
         self.trading = trading
+        # 审计与退赛同事务（评审 F-A6，同 JoinContest 的口径）。
+        self.audits = audits
 
     async def execute(self, *, contest_id: int, agent_id: UUID, reason: str = "") -> dict:
         # 与报名/取消/结算/审批同一把赛事行锁（PR #312 评审 P3-5）：不持锁时退赛的
@@ -1230,6 +1255,8 @@ class WithdrawContest:
                 as_of=now_cn(),
             )
         )
+        if self.audits is not None:
+            await self.repo.record_audit(self.audits.record({"reason": entry.reason}))
         await self.repo.commit()
         payload = entry.to_payload()
         if released is not None:
