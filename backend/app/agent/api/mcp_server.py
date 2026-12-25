@@ -6037,11 +6037,13 @@ async def _resolve_rule_version(rule_id: int, version: int | None) -> int:
     description="列出某条策略规则某版本的信号（只读，按 id 倒序）；影子/实盘触发、下单、拒单都落在这里。"
     "何时用：盘后复盘策略为何没下单（看 rejected + reject_code）、看影子触发、找 signal_id 查详情。"
     "参数：rule_id 必填；version 缺省取当前版本；status 可选（claimed/shadow/placed/rejected/error）；"
-    "mode 可选（live/shadow）；code 可选（证券代码）；trade_date 可选（YYYY-MM-DD）；"
+    "mode 可选（live/shadow）；code 可选（证券代码）；trade_date 可选（YYYY-MM-DD；传入别名 date 等价，"
+    "两者同给且不是同一天报 invalid_argument.conflicting_trade_date）；"
     "limit 默认 50（超过 50 按 50 截断，返回 fact.truncated=true）；offset 默认 0。"
     "返回：fact.rule_id、fact.version、fact.items[]（含 features/snapshot/reject_code/as_of/order_id 等）、"
     "fact.total、fact.limit、fact.offset、fact.truncated；无信号时 items 为空数组。"
-    "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.signal.invalid_filter 按提示改正。"
+    "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.signal.invalid_filter、"
+    "invalid_argument.conflicting_trade_date 按提示改正。"
 )
 async def strategy_rule_signals(
     rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
@@ -6053,7 +6055,10 @@ async def strategy_rule_signals(
     ] = None,
     mode: Annotated[str | None, Field(description="按模式过滤：live/shadow")] = None,
     code: Annotated[str | None, Field(description="按证券代码过滤")] = None,
-    trade_date: Annotated[str | None, Field(description="按交易日过滤 YYYY-MM-DD")] = None,
+    trade_date: Annotated[
+        str | None,
+        Field(description="按交易日过滤 YYYY-MM-DD（规范名；别名 date 等价，同给且不一致报冲突）"),
+    ] = None,
     limit: Annotated[
         int,
         Field(description="每页条数（默认 50；超过 50 按 50 截断并置 fact.truncated=true）", ge=1, le=200),

@@ -717,6 +717,19 @@ async def test_validation_errors_422_and_signals_filters(
         f"{base}/signals", headers=headers, params={"trade_date": "2026-11-20"}
     )
     assert by_day.json()["data"]["fact"]["total"] == 3
+    # 历史别名 `date` 与规范名 `trade_date` 等价；两个同值同给也接收
+    by_day_alias = await api_client.get(
+        f"{base}/signals", headers=headers, params={"date": "2026-11-20"}
+    )
+    assert by_day_alias.status_code == 200
+    assert by_day_alias.json()["data"]["fact"]["total"] == 3
+    by_day_same = await api_client.get(
+        f"{base}/signals",
+        headers=headers,
+        params={"trade_date": "2026-11-20", "date": "2026-11-20"},
+    )
+    assert by_day_same.status_code == 200
+    assert by_day_same.json()["data"]["fact"]["total"] == 3
     paged = await api_client.get(
         f"{base}/signals", headers=headers, params={"limit": 2, "offset": 1}
     )
@@ -739,6 +752,21 @@ async def test_validation_errors_422_and_signals_filters(
     )
     assert bad_day.status_code == 422
     assert bad_day.json()["data"]["code"] == "strategy.signal.invalid_filter"
+    bad_alias = await api_client.get(
+        f"{base}/signals", headers=headers, params={"date": "2026/11/20"}
+    )
+    assert bad_alias.status_code == 422
+    assert bad_alias.json()["data"]["code"] == "strategy.signal.invalid_filter"
+    conflict_day = await api_client.get(
+        f"{base}/signals",
+        headers=headers,
+        params={"trade_date": "2026-11-20", "date": "2026-11-19"},
+    )
+    assert conflict_day.status_code == 422
+    assert (
+        conflict_day.json()["data"]["code"]
+        == "invalid_argument.conflicting_trade_date"
+    )
     bad_limit = await api_client.get(
         f"{base}/signals", headers=headers, params={"limit": 0}
     )
