@@ -781,7 +781,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 - **期限与到期**：GET/List/Evaluate/Update/Pause/Resume/Retire 先惰性迁移到期预算为 `expired` 并写事件（提交）；到期终态不可更新/复活。
 - **评价口径**：`min_sample` 范围 1..100（对齐 `journal_stats`，超界 `invalid_policy`），样本不足只给 `continue(sample_insufficient)`；放大仓位建议需样本 ≥ `scale_min_sample` 且多项指标同时达标；退役/暂停参数可覆盖（`policy`），不因单笔盈亏下结论；空仓代价（现金拖累/空仓日占比/错过机会）由权益曲线与交易日志推导，数据不足标 `gap`。
 
-## 五之六、策略规则（item 637 S1 + item 640 S2 门槛/影子 + item 641 S3 执行/自动停用/控制）
+## 五之六、策略规则（item 637 S1 + item 640 S2 门槛/影子 + item 641 S3 执行/自动停用/控制 + item 642 S4 信号/统计只读可观测）
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
@@ -797,6 +797,8 @@ playbook_key 不存在报 `replay.invalid_request`。
 | 140 | `strategy_rule_resume` | rule_id, version, reason? | 恢复版本（写，S3）：`paused`/`standby`/`auto_stopped → active`；重新校验门槛仍有效且未过期（409 `strategy.gate_expired` / `strategy.state_conflict`）、五层总闸（`strategy.switch_blocked`）、预算 active 且绑定一致（`strategy.state_conflict`）与全局 active 上限 200；同规则已有其它 active 时本版本回 `standby`；admin 只读 403 `strategy.admin_readonly`；审计 `strategy.rule.resumed` |
 | 141 | `strategy_rule_retire` | rule_id, confirm, version?, reason? | 退役（写，不可逆，S3）：`confirm=true` 必填（缺/非 true 422 `strategy.rule.confirm_required`）；单版本或整规则任意非 retired `→ retired`（终态）；同 auto_stop 撤离：best-effort 撤该版本未成交 BUY + 成交前守卫拒 BUY，退出/OCO 保留；撤单失败进 `gap` 不阻塞；admin 允许紧急退役；审计 `strategy.rule.retired` |
 | 142 | `strategy_rule_health` | — | 策略执行健康快照（读，S3）：总开关、行情环可用性、最近一拍时点/耗时、active/shadow 版本数、超时 claimed 信号数、24h 自动停用数、过期门槛数、kill_switch、账户开关开启数、孤儿持仓数、特征目录版本；`gap` 列配置不一致或 runner 未跑；owner/admin 看全局、agent 仅自己可见版本；不唤醒模型、不新增事件 |
+| 143 | `strategy_rule_signals` | rule_id, version?, status?, mode?, code?, trade_date?, limit?, offset? | 策略信号列表（读，S4）：对应 REST #18；`version` 缺省取规则当前版本（工具先查 `strategy_rule_get` 解析并回填 `fact.version`）；`status` ∈ claimed/shadow/placed/rejected/error，`mode` ∈ live/shadow，`code` 六位码，`trade_date` YYYY-MM-DD，非法过滤 422 `strategy.signal.invalid_filter`；按 id 倒序分页（`limit` 默认 50、REST 上限 200）；**工具硬截断前 50 条**（`limit>50` 按 50 取）并在 `fact.truncated` 标出截断（`limit>50` 或 `offset+返回数<total`）；可见性同规则（不可见/不存在统一 404 `strategy.rule_not_found`），admin 只读可见；不唤醒模型、不新增事件 |
+| 144 | `strategy_rule_stats` | rule_id, version?, start_date?, end_date? | 策略按日统计（读，S4）：对应 REST #20；`version` 缺省取当前版本；`start_date`/`end_date` 为 YYYY-MM-DD（缺省取该版本 signals/fills/daily_state/skip_stat 覆盖的日期区间；区间倒置或跨度 >366 天 422 `strategy.stats.invalid_filter`）；按交易日升序返回 `days[]`：信号计数（live 各状态+shadow、placed_legs、reject_codes）、成交/退出（买卖笔数/数量/金额/费用/已实现盈亏）、`stats`（评估数/覆盖代码/缺口帧/动态触发/日限额计数/耗时，来自 `strategy_daily_state`）、`skips`（未触发原因计数）；缺来源的字段保持 `null`/空列表不补 0，`gap` 说明覆盖缺口；可见性同规则，admin 只读可见 |
 
 口径补充：
 - **校验两层**：静态层（`schema_version=1` / `dsl_version=strategy-dsl.v1` / `feature_catalog_version=strategy-features.v1`；codes 1–20 个六位码；entry/exit/protect/limits 范围；条件树深度 ≤3、叶子 ≤8；至少一个退出条件 `spec.no_exit`）；绑定层（code 存在性由 633 特征目录动态校验：`market_temperature_score`/`sector_temperature_score` 只登记 replay 不可用，返回 warning `feature.replay_unavailable` 不伪造回放）。
@@ -855,7 +857,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**142 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**144 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -882,9 +884,9 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 八、工具总数与分组
 
-- 交易9 + 行情23 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺5 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 + 策略规则12 = 142 个。
-- 142 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 144。
+- 交易9 + 行情23 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺5 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 + 策略规则14 = 144 个。
+- 144 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 146。
 - 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，Bearer apikey），stdio 仅调试。
 - `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环 + `INTERNAL_BASE_URL` + `ARENA_MCP_ALLOWED_HOSTS`）；不在名单回 `421`，见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`：`account.query` → `account_query`。

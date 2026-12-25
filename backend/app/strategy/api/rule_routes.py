@@ -1,9 +1,10 @@
-"""策略规则 REST（S1 #1–#8 + S2 #9–#13/#18，`docs/design/intraday-strategy-execution.md` §9.1）。
+"""策略规则 REST（S1 #1–#8 + S2 #9–#13/#18 + S3 #14–#17 + S4 #19–#20，`docs/design/intraday-strategy-execution.md` §9.1）。
 
 - 写接口与试验预算同口径：`current_actor`（admin 会话+CSRF / agent 凭证 / owner JWT），
   复用 `strategy/api/routes.py` 的 `_journal_viewer` / `_audit`，不新增权限串。
 - 用例全部在 `strategy/application/rule_lifecycle.py`、`rules.py`、`rule_replay.py`（门槛）、
-  `rule_shadow.py`（影子/启用/信号）；这里只做请求解析、审计与事务提交
+  `rule_shadow.py`（影子/启用/信号）、`rule_control.py`（暂停/恢复/退役/健康）、
+  `rule_signals.py`（信号详情/按日统计）；这里只做请求解析、审计与事务提交
   （写与审计同一事务，失败由路由回滚）。
 - 校验失败回 422，data 仍是四段 `{fact,gap,evidence,as_of}`（`fact.ok=false` + `errors[]`），
   另带 `code`/`detail` 供 MCP `_request` 透传；版本状态不变，只记 `validate_report`。
@@ -20,9 +21,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.core.config import settings as app_settings
+from app.identity.api.deps import AGENT_HEADER, require_user
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.errors import Forbidden, Unauthorized
+from app.shared.kernel.jwt import TokenError
 from app.shared.kernel.result import ToolResult
 from app.strategy.api.routes import (
+    Actor,
     _ActorDep,
     _audit,
     _journal_viewer,
@@ -50,6 +55,7 @@ from app.strategy.application.rule_shadow import (
     GetShadow,
     ListSignals,
 )
+from app.strategy.application.rule_signals import GetRuleStats, GetSignalDetail
 from app.strategy.application.rules import (
     DEFAULT_LIST_LIMIT,
     MAX_LIST_LIMIT,
@@ -398,14 +404,38 @@ async def list_account_switches(session: _SessionDep, actor: _ViewerDep):
 # ------------------------------------------------------------------ #8 设账户开关
 
 
+async def _account_switch_actor(request: Request, actor: Actor) -> Actor:
+    """账户开关写接口的调用者口径：用户 JWT 未显式指定 agent 时按登录用户（owner）算。
+
+    `current_actor` 对没有 `X-Arena-Agent` 的用户 JWT 会默认挑一个 active agent，
+    导致普通用户在用户端点自己账户的开关时永远是 agent 身份被 403。设计 §9.3 的
+    「owner 自己账户 / agent 403」指的是显式 agent 凭证（apikey 或带 `X-Arena-Agent`
+    的写请求）；用户端页面默认请求没有该 header，应视为 owner 本人。带 header 或
+    apikey 的 agent 不受影响，仍由用例层 403。
+    """
+    if actor.actor_type != "agent" or request.headers.get(AGENT_HEADER, "").strip():
+        return actor
+    try:
+        user = await require_user(request)
+    except (Unauthorized, Forbidden, TokenError):
+        return actor
+    return Actor(
+        actor_type="owner",
+        actor_id=f"user:{user.user.username}",
+        user_id=user.user.id,
+    )
+
+
 @router.put("/account-switches/{account_id}")
 async def set_account_switch(
+    request: Request,
     session: _SessionDep,
     actor: _ActorDep,
     body: AccountSwitchBody,
     account_id: _AccountIdPath,
 ):
     """设置账户策略开关（owner 自己账户 / admin 任意账户；agent 403）。"""
+    actor = await _account_switch_actor(request, actor)
     guard = SqlStrategyExecutionGuard(session)
     result = await SetAccountSwitch(
         _repo(session),
@@ -662,6 +692,57 @@ async def list_rule_signals(
         trade_date=trade_date,
         limit=limit,
         offset=offset,
+    )
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #19 信号详情
+
+
+@router.get("/rules/{rule_id}/versions/{version}/signals/{signal_id}")
+async def get_rule_signal_detail(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    rule_id: _RuleIdPath,
+    version: _VersionPath,
+    signal_id: Annotated[int, Path(ge=1, description="信号 id")],
+):
+    """单条信号快照详情（只读）：`features`/`snapshot`/`reject_code`/`as_of`。
+
+    信号不属于该规则版本、或规则不在可见范围 → 404（不泄露存在性）。
+    """
+    result = await GetSignalDetail(_repo(session), _facts(session)).execute(
+        _journal_viewer(actor),
+        rule_id=rule_id,
+        version=version,
+        signal_id=signal_id,
+    )
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #20 按日统计
+
+
+@router.get("/rules/{rule_id}/versions/{version}/stats")
+async def get_rule_stats(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    rule_id: _RuleIdPath,
+    version: _VersionPath,
+    start_date: Annotated[
+        str | None, Query(description="统计开始日 YYYY-MM-DD（含，缺省不限）")
+    ] = None,
+    end_date: Annotated[
+        str | None, Query(description="统计结束日 YYYY-MM-DD（含，缺省不限；区间最宽 366 天）")
+    ] = None,
+):
+    """按交易日聚合统计（只读）：信号/发单/拒单/成交/退出/影子/覆盖率/未触发原因。"""
+    result = await GetRuleStats(_repo(session), _facts(session)).execute(
+        _journal_viewer(actor),
+        rule_id=rule_id,
+        version=version,
+        start_date=start_date,
+        end_date=end_date,
     )
     return api_ok(result.to_dict())
 

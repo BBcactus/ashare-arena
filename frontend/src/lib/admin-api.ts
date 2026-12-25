@@ -42,6 +42,20 @@ import type {
   TrialBudgetListFact,
   TrialBudgetListParams,
 } from "@/lib/trial-budget-types";
+import type {
+  AccountSwitchListFact,
+  PauseFact,
+  ReplayGateFact,
+  ResumeFact,
+  RetireFact,
+  RuleStatsFact,
+  ShadowFact,
+  SignalDetailFact,
+  SignalListFact,
+  StrategyHealthFact,
+  StrategyRuleDetailFact,
+  StrategyRuleListFact,
+} from "@/lib/strategy-rule-types";
 
 export class AdminApiError extends Error {
   status: number;
@@ -2499,7 +2513,7 @@ export interface StrategyPlaybookUpdateInput {
 }
 
 /** strategy 路由同样走 `{fact,gap,evidence,as_of}` 四段（缺数据是 gap 不是错误）。 */
-interface StrategyEnvelope<T> {
+export interface StrategyEnvelope<T> {
   fact: T | null;
   gap: string | null;
   evidence: string | null;
@@ -2652,6 +2666,148 @@ export function getAdminTrialBudget(budgetId: number) {
   return adminRequest<StrategyEnvelope<TrialBudgetDetailFact>>(
     "GET",
     `/strategy/trial-budgets/${budgetId}`
+  );
+}
+
+/* ---------------- 声明式盘中策略规则（S4 只读 + 紧急操作，REST #1–#20） ---------------- */
+
+function queryString(params: Record<string, string | number | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") search.set(key, String(value));
+  }
+  const query = search.toString();
+  return query ? `?${query}` : "";
+}
+
+export function listAdminStrategyRules(params?: {
+  account_id?: string;
+  status?: string;
+  limit?: number;
+  offset?: number;
+}) {
+  return adminRequest<StrategyEnvelope<StrategyRuleListFact>>(
+    "GET",
+    `/strategy/rules${queryString({ ...params })}`
+  );
+}
+
+export function getAdminStrategyRule(ruleId: number) {
+  return adminRequest<StrategyEnvelope<StrategyRuleDetailFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}`
+  );
+}
+
+export function getAdminStrategyHealth() {
+  return adminRequest<StrategyEnvelope<StrategyHealthFact>>(
+    "GET",
+    "/strategy/strategy-health"
+  );
+}
+
+export function listAdminStrategyAccountSwitches() {
+  return adminRequest<StrategyEnvelope<AccountSwitchListFact>>(
+    "GET",
+    "/strategy/account-switches"
+  );
+}
+
+export function setAdminStrategyAccountSwitch(
+  accountId: string,
+  input: { enabled: boolean; reason?: string }
+) {
+  return adminRequest<
+    StrategyEnvelope<{ account_switch: unknown; changed: boolean; cancelled_orders?: unknown }>
+  >("PUT", `/strategy/account-switches/${accountId}`, input);
+}
+
+export function pauseAdminStrategyRule(
+  ruleId: number,
+  version: number,
+  input: { cancel_open_buys?: boolean; reason?: string }
+) {
+  return adminRequest<StrategyEnvelope<PauseFact>>(
+    "POST",
+    `/strategy/rules/${ruleId}/versions/${version}/pause`,
+    input
+  );
+}
+
+export function resumeAdminStrategyRule(
+  ruleId: number,
+  version: number,
+  input: { reason?: string }
+) {
+  return adminRequest<StrategyEnvelope<ResumeFact>>(
+    "POST",
+    `/strategy/rules/${ruleId}/versions/${version}/resume`,
+    input
+  );
+}
+
+export function retireAdminStrategyRule(
+  ruleId: number,
+  input: { version?: number; confirm: boolean; reason?: string }
+) {
+  return adminRequest<StrategyEnvelope<RetireFact>>(
+    "POST",
+    `/strategy/rules/${ruleId}/retire`,
+    input
+  );
+}
+
+export function getAdminStrategyRuleGate(ruleId: number, version: number) {
+  return adminRequest<StrategyEnvelope<ReplayGateFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}/versions/${version}/replay-gate`
+  );
+}
+
+export function getAdminStrategyRuleShadow(ruleId: number, version: number) {
+  return adminRequest<StrategyEnvelope<ShadowFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}/versions/${version}/shadow`
+  );
+}
+
+export function listAdminStrategyRuleSignals(
+  ruleId: number,
+  version: number,
+  params?: {
+    status?: string;
+    mode?: string;
+    code?: string;
+    trade_date?: string;
+    limit?: number;
+    offset?: number;
+  }
+) {
+  return adminRequest<StrategyEnvelope<SignalListFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}/versions/${version}/signals${queryString({ ...params })}`
+  );
+}
+
+export function getAdminStrategyRuleSignal(
+  ruleId: number,
+  version: number,
+  signalId: number
+) {
+  return adminRequest<StrategyEnvelope<SignalDetailFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}/versions/${version}/signals/${signalId}`
+  );
+}
+
+export function getAdminStrategyRuleStats(
+  ruleId: number,
+  version: number,
+  params?: { start_date?: string; end_date?: string }
+) {
+  return adminRequest<StrategyEnvelope<RuleStatsFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}/versions/${version}/stats${queryString({ ...params })}`
   );
 }
 

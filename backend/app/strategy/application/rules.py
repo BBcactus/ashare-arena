@@ -270,6 +270,26 @@ class RuleRepositoryPort(Protocol):
     async def fetch_daily_state(
         self, version_id: int, trade_date: date
     ) -> StrategyDailyState | None: ...
+    async def fetch_signal_for_version(
+        self, signal_id: int, version_id: int
+    ) -> StrategySignal | None: ...
+
+    async def list_signal_stats(
+        self, *, version_id: int, start_date: date | None, end_date: date | None
+    ) -> list[dict[str, Any]]: ...
+
+    async def list_fill_stats(
+        self, *, version_id: int, start_date: date | None, end_date: date | None
+    ) -> list[dict[str, Any]]: ...
+
+    async def list_daily_states(
+        self, *, version_id: int, start_date: date | None, end_date: date | None
+    ) -> list[StrategyDailyState]: ...
+
+    async def list_skip_stats_range(
+        self, *, version_id: int, start_date: date | None, end_date: date | None
+    ) -> list[dict[str, Any]]: ...
+
 
     async def upsert_daily_state(
         self,

@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：声明式盘中策略执行层 S4——可观测、用户端与管理端 UI、文档与总验收（item 642，2026-12-25）
+
+- **范围**：按 `docs/design/intraday-strategy-execution.md` §10 S4 落地只读观测接口、用户端策略规则页、admin-v2 策略规则 tab 与文档/测试同步；基于 S1–S3 基线 `origin/develop@4b2e7d41`（S3 item 641 #473）。不新增交易执行逻辑、不改下单/风控/自动停用业务逻辑、不新增事件/迁移/配置。
+- **后端只读接口**：新增 `strategy/application/rule_signals.py`（`GetSignalDetail`、`GetRuleStats`），REST #19 `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/signals/{signal_id}` 与 #20 `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/stats`；`rule_repository` 增 `fetch_signal_for_version`/`list_signal_stats`/`list_fill_stats`/`list_daily_states`/`list_skip_stats_range`；`domain/errors.py` 增 `SignalNotFound`（404 `strategy.signal_not_found`）；日期过滤非法或跨度 >366 天 422 `strategy.stats.invalid_filter`；聚合按四来源日期并集、缺来源保持 `null`/`[]` 不补 0，`gap` 说明覆盖缺口；复用既有 `_journal_viewer` 可见性（越权/不存在统一 404），只读不写审计。MCP 143 `strategy_rule_signals`（截断前 50 + `fact.truncated`）、144 `strategy_rule_stats`，`version` 缺省时先解析规则当前版本；总工具数 144（含 account 2 = 146）；`CODE_HINT` 补 `strategy.signal_not_found`/`strategy.stats.invalid_filter`。
+- **用户端**：`StrategyRulesPage.tsx`（`/me/strategy-rules`，健康条 + 账户开关 + 筛选列表 + 新建规则）与 `StrategyRuleDetailPage.tsx`（`/me/strategy-rules/:ruleId`，概览/版本与 JSON/门槛/影子/信号/统计/危险区 7 tabs；草稿保存与校验错误逐项展示、重跑门槛、进影子/激活前置检查、暂停（可选撤未成交买单）/恢复/退役（输入 `rule_key` + 必填原因）二次确认）；`App.tsx` 注册路由、`MePage.tsx` 加入口卡片；`lib/strategy-rule-{types,api,format}.ts` + `strategy-rule-format.test.ts`（标签/未知兜底/金额与盈亏/进度/422 错误提取）；`api-error.ts` 保留响应 `data`。
+- **admin-v2**：`StrategyPage.tsx` 的 `STRATEGY_TABS` 增「策略规则」（`?tab=rules`），新增 `AdminStrategyRulesTab.tsx` 与 `AdminStrategyRuleDetailSheet.tsx`：只读列表/健康/规则详情（spec、门槛、影子、信号详情、统计），紧急暂停（撤未成交买单）/退役（输入 `rule_key`）/账户暂停开关均走 `ConfirmDialog` + 必填原因，错误留框内，失效 `adminStrategyRules` 查询键；不新增后端写接口与权限点，不改默认 tab 与旧 `/admin` 路由；`admin-api.ts` 复用 `/strategy/*` 只读与既有控制接口。
+- **文档与技能包**：同步 `docs/design/intraday-strategy-execution.md` §15 落地记录、`docs/api-reference.md`（#19/#20）、`docs/mcp-tools.md`（143/144、总数 144/146）、`docs/data-model.md`（S4 只读聚合口径）、`docs/frontend-pages.md`、`docs/admin-console.md`、`docs/changelog.md`；`skill_package.py` 与 `SKILL.md` 更新 `tools-strategy-rules.md` 文案（含信号/统计）。
+- **测试**：`backend/tests/test_strategy_rule_observability_api.py`（信号详情形状/归属/404/跨规则/权限，统计聚合/日期筛选/空区间 gap/非法参数/权限，真实 PG）、`test_mcp_strategy_rule_tools.py`（+143/144 透传、当前版本解析、截断与 gap）、`test_mcp_tools_inventory.py`（总数 144、REST 映射/必填参数）；前端 `strategy-rule-format.test.ts`。
+- **隔离浏览器验收发现并修复（item 642）**：
+  1. 门槛 tab 崩溃（`summary` 为对象却按字符串直接渲染）：前端改为 `gateSummaryEntries`/`gateWarningText` 容错展开对象/数组/缺失值，补单测。
+  2. 详情页选版本取到摘要（无 `spec`）且 422 后输入被重置：改为当前版本用 `detail.version`（完整 spec）、历史版本只读提示；修复后非法 spec 校验失败保留输入。
+  3. 用户端账户开关被 403（`current_actor` 对无 `X-Arena-Agent` 的用户 JWT 默认挑 active agent）：`PUT /account-switches/{account_id}` 路由层把该类请求按 owner 处理（显式 agent / apikey 仍 403），补 `test_strategy_rule_observability_api.py` 用例并在 §15 记口径。
+- **验证**：后端 ruff 通过、`mypy app` 为既有存量报错（改动文件定向仅剩既有 `mcp_server.py:86` 一条）、定向+扩面 pytest（含 observability、mcp tools inventory 251、strategy 扩面 484 等全绿）、`check_docs.py` 0 error 0 warning、`check_changelog_monotonic` OK、layering 通过、diff-check 通过；前端 `tsc -b`、`npm run lint`、`npm test`（1345 通过）、`npm run build` 通过；隔离端口真实浏览器走查用户端（登录/列表/新建/校验 422 保留输入/通过/暂停恢复/退役/信号详情/账户开关）与 admin-v2（真实管理员登录/`?tab=rules`/详情 Sheet/Esc/紧急暂停/紧急退役/账户开关），1280px 与 375px 均无横向溢出、无 console 错误，截图存 worktree `.tmp/ego/shots/`（不提交，PR 描述列路径）。
+- **残留/未做**：真实盘中端到端信号由 S3 runner 产生，本片仅以隔离测试库 seed 数据验证展示；未新增自动停用唤醒或统计导出；`mypy app` 存量错误不属本片；admin-v2 列表对「退役」动作保留 destructive 样式（每行可见，确认框二次确认+必填原因）。
+
 ### ✅ 已落地：S3 实盘执行复核修复（item 641 / PR #473，2026-12-25）
 
 - **账户开关 fail-closed（高）**：`SqlStrategyExecutionGuard._version_state` 先判 `strategy_account_switch` 再判版本状态——开关启用时 `active`/`paused` 一律返回 `account_switch`，`authorize_order` 拒新 BUY（`strategy.account_switch_enabled`）、`allow_buy_settlement` 不再放行 `paused`，同事务撤单 + `fill_rejected` gap；新增 `cancel_account_open_buy_orders` 撤账户下全部未成交策略 BUY（含 `paused`）；`SetAccountSwitch(enabled=true)` 经 `cancel_open_buys` 回调 best-effort 撤单（savepoint 内执行，异常只记 gap+WARNING，不回滚开关落库，`fact.cancelled_orders` 回报）。

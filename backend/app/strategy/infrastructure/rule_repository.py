@@ -43,6 +43,7 @@ from app.strategy.infrastructure.models import (
     StrategyAccountSwitchRow,
     StrategyCodeStateRow,
     StrategyDailyStateRow,
+    StrategyFillRow,
     StrategyReplayGateRow,
     StrategyRuleRow,
     StrategyRuleVersionRow,
@@ -1810,6 +1811,164 @@ class SqlRuleRepository:
             )
         ).scalar_one_or_none()
         return _to_signal(row) if row is not None else None
+
+    # ------------------------------------------------------------------ 可观测（S4 #19/#20）
+
+    async def fetch_signal_for_version(
+        self, signal_id: int, version_id: int
+    ) -> StrategySignal | None:
+        """按版本归属取单条信号：跨版本/跨规则一律视作不存在（不泄露存在性）。"""
+        row = (
+            await self._session.execute(
+                select(StrategySignalRow)
+                .where(
+                    StrategySignalRow.id == signal_id,
+                    StrategySignalRow.version_id == version_id,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        return _to_signal(row) if row is not None else None
+
+    async def list_signal_stats(
+        self, *, version_id: int, start_date: date | None, end_date: date | None
+    ) -> list[dict[str, Any]]:
+        """按 `(trade_date, mode, status, leg, reject_code)` 分组计数（只读聚合，不返回行明细）。"""
+        conditions: list[ColumnElement[bool]] = [
+            StrategySignalRow.version_id == version_id
+        ]
+        if start_date is not None:
+            conditions.append(StrategySignalRow.trade_date >= start_date)
+        if end_date is not None:
+            conditions.append(StrategySignalRow.trade_date <= end_date)
+        rows = (
+            await self._session.execute(
+                select(
+                    StrategySignalRow.trade_date,
+                    StrategySignalRow.mode,
+                    StrategySignalRow.status,
+                    StrategySignalRow.leg,
+                    StrategySignalRow.reject_code,
+                    func.count().label("cnt"),
+                )
+                .where(*conditions)
+                .group_by(
+                    StrategySignalRow.trade_date,
+                    StrategySignalRow.mode,
+                    StrategySignalRow.status,
+                    StrategySignalRow.leg,
+                    StrategySignalRow.reject_code,
+                )
+            )
+        ).all()
+        return [
+            {
+                "trade_date": row.trade_date,
+                "mode": row.mode,
+                "status": row.status,
+                "leg": row.leg,
+                "reject_code": row.reject_code,
+                "count": int(row.cnt),
+            }
+            for row in rows
+        ]
+
+    async def list_fill_stats(
+        self, *, version_id: int, start_date: date | None, end_date: date | None
+    ) -> list[dict[str, Any]]:
+        """按 `(trade_date, side)` 分组聚合成交：笔数/股数/金额/费用/已实现盈亏。
+
+        `realized_pnl` 只对卖出腿有值：某日全为买入时 SQL `SUM` 返回 NULL（缺数据不补 0）。
+        """
+        conditions: list[ColumnElement[bool]] = [
+            StrategyFillRow.version_id == version_id
+        ]
+        if start_date is not None:
+            conditions.append(StrategyFillRow.trade_date >= start_date)
+        if end_date is not None:
+            conditions.append(StrategyFillRow.trade_date <= end_date)
+        rows = (
+            await self._session.execute(
+                select(
+                    StrategyFillRow.trade_date,
+                    StrategyFillRow.side,
+                    func.count().label("cnt"),
+                    func.coalesce(func.sum(StrategyFillRow.qty), 0).label("qty"),
+                    func.coalesce(func.sum(StrategyFillRow.amount), 0).label("amount"),
+                    func.coalesce(func.sum(StrategyFillRow.fee), 0).label("fee"),
+                    func.sum(StrategyFillRow.realized_pnl).label("realized_pnl"),
+                )
+                .where(*conditions)
+                .group_by(StrategyFillRow.trade_date, StrategyFillRow.side)
+            )
+        ).all()
+        return [
+            {
+                "trade_date": row.trade_date,
+                "side": row.side,
+                "count": int(row.cnt),
+                "qty": int(row.qty),
+                "amount": row.amount,
+                "fee": row.fee,
+                "realized_pnl": row.realized_pnl,
+            }
+            for row in rows
+        ]
+
+    async def list_daily_states(
+        self, *, version_id: int, start_date: date | None, end_date: date | None
+    ) -> list[StrategyDailyState]:
+        """区间内每个交易日的运行统计（`strategy_daily_state`），按日期升序。"""
+        conditions: list[ColumnElement[bool]] = [
+            StrategyDailyStateRow.version_id == version_id
+        ]
+        if start_date is not None:
+            conditions.append(StrategyDailyStateRow.trade_date >= start_date)
+        if end_date is not None:
+            conditions.append(StrategyDailyStateRow.trade_date <= end_date)
+        rows = (
+            await self._session.execute(
+                select(StrategyDailyStateRow)
+                .where(*conditions)
+                .order_by(StrategyDailyStateRow.trade_date)
+            )
+        ).scalars().all()
+        return [_to_daily_state(row) for row in rows]
+
+    async def list_skip_stats_range(
+        self, *, version_id: int, start_date: date | None, end_date: date | None
+    ) -> list[dict[str, Any]]:
+        """区间内未触发原因聚合（按 `(trade_date, reason)` 求和，时间取最早/最晚）。"""
+        conditions: list[ColumnElement[bool]] = [
+            StrategySkipStatRow.version_id == version_id
+        ]
+        if start_date is not None:
+            conditions.append(StrategySkipStatRow.trade_date >= start_date)
+        if end_date is not None:
+            conditions.append(StrategySkipStatRow.trade_date <= end_date)
+        rows = (
+            await self._session.execute(
+                select(
+                    StrategySkipStatRow.trade_date,
+                    StrategySkipStatRow.reason,
+                    func.sum(StrategySkipStatRow.count).label("cnt"),
+                    func.min(StrategySkipStatRow.first_at).label("first_at"),
+                    func.max(StrategySkipStatRow.last_at).label("last_at"),
+                )
+                .where(*conditions)
+                .group_by(StrategySkipStatRow.trade_date, StrategySkipStatRow.reason)
+            )
+        ).all()
+        return [
+            {
+                "trade_date": row.trade_date,
+                "reason": row.reason,
+                "count": int(row.cnt),
+                "first_at": row.first_at,
+                "last_at": row.last_at,
+            }
+            for row in rows
+        ]
 
     # ------------------------------------------------------------------ 健康统计（S3）
 
