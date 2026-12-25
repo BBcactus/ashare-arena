@@ -1558,6 +1558,12 @@ class AnnounceContest:
             # （double-check），常规路径（已绑定）继续无锁——整段持锁会让推送期间的
             # 报名/审批排队等一次逐人事件投递。重读后仍为空才写；期间被别的入口绑定过
             # 就放弃补绑，改用已提交的行继续渲染，保证事件载荷与库内一致。
+            # 持锁时长与触发条件（评审 P3-4）：这把行锁拿到后要一直持到本事务提交
+            # （Push 路径 `commit=False`，提交点在路由层 `session_scope` 出口），
+            # 即覆盖随后整个逐人事件投递循环——这是补绑路径接受的代价；触发条件
+            # 仅限 `prompt_text IS NULL AND prompt_version IS NULL` 的存量行
+            # （提示词字段上线前创建的老赛事），首次补绑后即不再进入，
+            # 常态推送不受此窗口影响。
             locked = await self.repo.get_contest_for_update(contest_id)
             if locked is not None:
                 contest = locked
