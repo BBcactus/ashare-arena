@@ -62,7 +62,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-25 策略试验预算（item 635）：trial_budget_create/list/get/update/pause/resume/
 #: retire/evaluate：122 → 130。
 #: 2026-12-25 策略规则 S1（item 637）：strategy_rule_create/save_draft/validate/get/list：130 → 135。
-EXPECTED_TOOL_COUNT = 138
+#: 2026-12-25 策略规则 S2（item 640）：strategy_rule_run_gate/shadow/activate：135 → 138。
+#: 2026-12-25 策略规则 S3（item 641）：strategy_rule_pause/resume/retire/health：138 → 142。
+EXPECTED_TOOL_COUNT = 142
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -192,6 +194,17 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
         "POST",
         "/api/v1/strategy/rules/{rule_id}/versions/{version}/activate",
     ),
+    # item 641 S3：暂停 / 恢复 / 退役 / 健康快照（策略模拟盘执行控制）
+    "strategy_rule_pause": (
+        "POST",
+        "/api/v1/strategy/rules/{rule_id}/versions/{version}/pause",
+    ),
+    "strategy_rule_resume": (
+        "POST",
+        "/api/v1/strategy/rules/{rule_id}/versions/{version}/resume",
+    ),
+    "strategy_rule_retire": ("POST", "/api/v1/strategy/rules/{rule_id}/retire"),
+    "strategy_rule_health": ("GET", "/api/v1/strategy/strategy-health"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -298,6 +311,10 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "strategy_rule_run_gate": {"rule_id": 1, "version": 1},
     "strategy_rule_shadow": {"rule_id": 1, "version": 1},
     "strategy_rule_activate": {"rule_id": 1, "version": 1},
+    # item 641 S3：控制面（retire 需 confirm=true）
+    "strategy_rule_pause": {"rule_id": 1, "version": 1},
+    "strategy_rule_resume": {"rule_id": 1, "version": 1},
+    "strategy_rule_retire": {"rule_id": 1, "confirm": True},
 }
 
 
@@ -353,7 +370,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 138
+    assert EXPECTED_TOOL_COUNT == 142
 
 
 async def test_all_new_tools_registered() -> None:

@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -36,6 +36,7 @@ from app.strategy.domain.rule_gate import (
     StrategyReplayGate,
     StrategyShadowObservation,
     StrategySignal,
+    signal_idempotency_key,
 )
 from app.strategy.domain.rule_state import can_rerun_gate, next_status
 from app.strategy.infrastructure.models import (
@@ -230,9 +231,21 @@ def _to_daily_state(row: StrategyDailyStateRow) -> StrategyDailyState:
     )
 
 
+def _aware_dt(value: datetime) -> datetime:
+    from datetime import UTC
+
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
 class SqlRuleRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    def begin_nested(self) -> Any:
+        """事务内 SAVEPOINT（best-effort 撤单等旁路失败只回滚本段，不污染状态/审计事务）。"""
+        return self._session.begin_nested()
 
     # ------------------------------------------------------------------ 规则根
 
@@ -329,36 +342,64 @@ class SqlRuleRepository:
         return _to_rule(rule_row), _to_version(version_row)
 
     async def update_rule_mirror(self, rule_id: int, *, now: datetime) -> StrategyRule:
-        """按版本行重算规则镜像（设计 §5.1）。
+        """按版本行重算规则镜像（设计 §5.1 / §5.2 #10）。
 
-        镜像恒等：`current_version` = 该规则数值最大的版本号；`status` = 该版本行的
-        `status`。版本行是唯一事实来源——对旧版本（如 v1）进影子/启用不得把镜像
-        写成 v1 的状态；`retired` 是规则级终态，不被版本状态覆盖。
+        镜像恒等（S3 复核修正）：`current_version` = 该规则**数值最大的未 retired 版本**；
+        `status` = 该版本行的 `status`。只有在规则**没有未 retired 版本**时（整规则退役）
+        才保留数值最大版本并置 `rule.status = "retired"`（终态，`retired_at` 记首次退役时间）。
+        这样单版本退役最大版本不会把整规则标成 retired，旧 active 版本不会被搁死。
         """
         row = (
             await self._session.execute(
                 select(StrategyRuleRow)
                 .where(StrategyRuleRow.id == rule_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).scalar_one()
-        latest = (
+        versions = (
             await self._session.execute(
                 select(StrategyRuleVersionRow)
                 .where(StrategyRuleVersionRow.rule_id == rule_id)
                 .order_by(StrategyRuleVersionRow.version.desc())
-                .limit(1)
                 .execution_options(populate_existing=True)
             )
-        ).scalar_one_or_none()
-        if latest is not None:
+        ).scalars().all()
+        live = [item for item in versions if item.status != "retired"]
+        if live:
+            latest = live[0]
             row.current_version = latest.version
-            if row.status != "retired":
-                row.status = latest.status
+            row.status = latest.status
+        elif versions:
+            latest = versions[0]
+            row.current_version = latest.version
+            row.status = "retired"
+            if row.retired_at is None:
+                row.retired_at = now
+        else:
+            row.status = "retired"
+            if row.retired_at is None:
+                row.retired_at = now
         row.updated_at = now
         await self._session.flush()
         await self._session.refresh(row)
         return _to_rule(row)
+
+    async def _lock_rule_row(self, rule_id: int) -> StrategyRuleRow:
+        return (
+            await self._session.execute(
+                select(StrategyRuleRow)
+                .where(StrategyRuleRow.id == rule_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+
+    async def acquire_active_limit_lock(self) -> None:
+        """全局 active 上限串行化：事务级 advisory lock（须先锁 rule 行，锁序 rule→advisory→version）。"""
+        await self._session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext('strategy-rule-active-limit'))")
+        )
 
     # ------------------------------------------------------------------ 版本
 
@@ -1148,12 +1189,22 @@ class SqlRuleRepository:
     async def activate_version(
         self, *, version_id: int, now: datetime
     ) -> StrategyRuleVersion:
-        """shadow/standby/auto_stopped/paused → active；镜像按最大版本行重算。"""
+        """shadow/standby/auto_stopped/paused → active；镜像按未退役最大版本行重算。"""
+        rule_id = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow.rule_id).where(
+                    StrategyRuleVersionRow.id == version_id
+                )
+            )
+        ).scalar_one()
+        await self._lock_rule_row(rule_id)
+        await self.acquire_active_limit_lock()
         row = (
             await self._session.execute(
                 select(StrategyRuleVersionRow)
                 .where(StrategyRuleVersionRow.id == version_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).scalar_one()
         row.status = next_status(row.status, "activate")
@@ -1171,6 +1222,7 @@ class SqlRuleRepository:
                     StrategyRuleVersionRow.status == "active",
                     StrategyRuleVersionRow.id != row.id,
                 )
+                .order_by(StrategyRuleVersionRow.version.asc())
                 .with_for_update()
             )
         ).scalars().all()
@@ -1181,6 +1233,770 @@ class SqlRuleRepository:
         await self.update_rule_mirror(row.rule_id, now=now)
         await self._session.refresh(row)
         return _to_version(row)
+
+
+
+    # ------------------------------------------------------------------ 执行（S3）
+
+    async def list_active_versions(self) -> list[tuple[StrategyRule, StrategyRuleVersion]]:
+        """runner 待执行的 `active` 版本（规则未退役），按 (account_id, rule_id, version) 排序。"""
+        rows = (
+            await self._session.execute(
+                select(StrategyRuleRow, StrategyRuleVersionRow)
+                .join(
+                    StrategyRuleVersionRow,
+                    StrategyRuleVersionRow.rule_id == StrategyRuleRow.id,
+                )
+                .where(
+                    StrategyRuleVersionRow.status == "active",
+                    StrategyRuleRow.status != "retired",
+                )
+                .order_by(
+                    StrategyRuleRow.account_id,
+                    StrategyRuleRow.id,
+                    StrategyRuleVersionRow.version,
+                )
+            )
+        ).all()
+        return [(_to_rule(rule), _to_version(version)) for rule, version in rows]
+
+    async def list_evaluation_versions(
+        self,
+    ) -> list[tuple[StrategyRule, StrategyRuleVersion]]:
+        """runner 一次查询取所有 active/shadow 版本（§6.2 一次查询，按 account/rule/version 排序）。"""
+        rows = (
+            await self._session.execute(
+                select(StrategyRuleRow, StrategyRuleVersionRow)
+                .join(
+                    StrategyRuleVersionRow,
+                    StrategyRuleVersionRow.rule_id == StrategyRuleRow.id,
+                )
+                .where(
+                    StrategyRuleVersionRow.status.in_(["active", "shadow"]),
+                    StrategyRuleRow.status != "retired",
+                )
+                .order_by(
+                    StrategyRuleRow.account_id,
+                    StrategyRuleRow.id,
+                    StrategyRuleVersionRow.version,
+                )
+            )
+        ).all()
+        return [(_to_rule(rule), _to_version(version)) for rule, version in rows]
+
+    async def list_all_versions(
+        self,
+    ) -> list[tuple[StrategyRule, StrategyRuleVersion]]:
+        """健康快照可见范围：一次查询取全部规则的版本（按 account/rule/version 排序）。"""
+        rows = (
+            await self._session.execute(
+                select(StrategyRuleRow, StrategyRuleVersionRow)
+                .join(
+                    StrategyRuleVersionRow,
+                    StrategyRuleVersionRow.rule_id == StrategyRuleRow.id,
+                )
+                .order_by(
+                    StrategyRuleRow.account_id,
+                    StrategyRuleRow.id,
+                    StrategyRuleVersionRow.version,
+                )
+            )
+        ).all()
+        return [(_to_rule(rule), _to_version(version)) for rule, version in rows]
+
+    async def pause_versions(
+        self, *, rule_id: int, version_ids: Sequence[int], now: datetime
+    ) -> list[StrategyRuleVersion]:
+        """规则级暂停：同规则 active/standby 一起 → paused（§5.2 #8）。"""
+        await self._lock_rule_row(rule_id)
+        rows = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow)
+                .where(
+                    StrategyRuleVersionRow.rule_id == rule_id,
+                    StrategyRuleVersionRow.id.in_(list(version_ids)),
+                )
+                .order_by(StrategyRuleVersionRow.version.asc())
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalars().all()
+        updated: list[StrategyRuleVersionRow] = []
+        for row in rows:
+            row.status = next_status(row.status, "pause")
+            row.paused_at = now
+            row.updated_at = now
+            updated.append(row)
+        await self._session.flush()
+        await self.update_rule_mirror(rule_id, now=now)
+        for row in updated:
+            await self._session.refresh(row)
+        return [_to_version(row) for row in updated]
+
+    async def resume_version(
+        self, *, version_id: int, now: datetime
+    ) -> StrategyRuleVersion:
+        """resume：paused/standby/auto_stopped → active；同规则若已有其它 active 则回 standby。
+
+        锁序：rule 行 FOR UPDATE → 全局 active 上限 advisory lock → version 行 FOR UPDATE
+        （与 `activate_version` / `pause_versions` / `retire_versions` / `auto_stop_version` 一致）。
+        """
+        rule_id = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow.rule_id)
+                .where(StrategyRuleVersionRow.id == version_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        await self._lock_rule_row(rule_id)
+        await self.acquire_active_limit_lock()
+        row = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow)
+                .where(StrategyRuleVersionRow.id == version_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        target = next_status(row.status, "resume")
+        other_active = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow.id).where(
+                    StrategyRuleVersionRow.rule_id == row.rule_id,
+                    StrategyRuleVersionRow.status == "active",
+                    StrategyRuleVersionRow.id != row.id,
+                )
+            )
+        ).first()
+        if other_active is not None:
+            target = "standby"
+        row.status = target
+        row.paused_at = None
+        row.auto_stop_reason = None
+        row.auto_stop_detail = None
+        if target == "active":
+            row.activated_at = now
+        row.updated_at = now
+        await self._session.flush()
+        await self.update_rule_mirror(row.rule_id, now=now)
+        await self._session.refresh(row)
+        return _to_version(row)
+
+    async def retire_versions(
+        self, *, rule_id: int, version: int | None, now: datetime
+    ) -> tuple[StrategyRule, list[StrategyRuleVersion]]:
+        """退役：`version=None` 整规则（全部非 retired 版本 + 规则终态）；否则单版本（§5.2 #10）。"""
+        rule_row = (
+            await self._session.execute(
+                select(StrategyRuleRow)
+                .where(StrategyRuleRow.id == rule_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        stmt = (
+            select(StrategyRuleVersionRow)
+            .where(StrategyRuleVersionRow.rule_id == rule_id)
+            .order_by(StrategyRuleVersionRow.version.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if version is not None:
+            stmt = stmt.where(StrategyRuleVersionRow.version == version)
+        else:
+            stmt = stmt.where(StrategyRuleVersionRow.status != "retired")
+        rows = (await self._session.execute(stmt)).scalars().all()
+        updated: list[StrategyRuleVersionRow] = []
+        for row in rows:
+            row.status = next_status(row.status, "retire")
+            row.retired_at = now
+            row.updated_at = now
+            updated.append(row)
+        if version is None:
+            rule_row.status = "retired"
+            if rule_row.retired_at is None:
+                rule_row.retired_at = now
+            rule_row.updated_at = now
+        await self._session.flush()
+        await self.update_rule_mirror(rule_id, now=now)
+        if version is not None:
+            await self._session.refresh(rule_row)
+        for row in updated:
+            await self._session.refresh(row)
+        return _to_rule(rule_row), [_to_version(row) for row in updated]
+
+    async def auto_stop_version(
+        self,
+        *,
+        version_id: int,
+        reason: str,
+        detail: Mapping[str, Any] | None,
+        now: datetime,
+    ) -> StrategyRuleVersion | None:
+        """§5.8 短事务 A：仅 active 版本转 auto_stopped + 原因/详情/时间（幂等）。"""
+        rule_id = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow.rule_id)
+                .where(StrategyRuleVersionRow.id == version_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if rule_id is None:
+            return None
+        await self._lock_rule_row(rule_id)
+        row = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow)
+                .where(StrategyRuleVersionRow.id == version_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if row is None or row.status != "active":
+            return None
+        row.status = next_status(row.status, "auto_stop")
+        row.auto_stop_reason = reason
+        row.auto_stop_detail = dict(detail) if detail is not None else None
+        row.auto_stopped_at = now
+        row.updated_at = now
+        await self._session.flush()
+        await self.update_rule_mirror(row.rule_id, now=now)
+        await self._session.refresh(row)
+        return _to_version(row)
+
+    # ------------------------------------------------------------------ 实盘信号认领/回写（S3）
+
+    async def claim_live_trigger(
+        self,
+        *,
+        version_id: int,
+        rule_id: int,
+        account_id: UUID,
+        code: str,
+        trade_date: date,
+        leg: str,
+        now: datetime,
+        max_entries_per_day: int,
+        max_entries_per_code_per_day: int,
+        max_orders_per_day: int,
+        entry_cooldown_seconds: int,
+        exit_cooldown_seconds: int,
+        ref_price: Decimal | None,
+        intent_price: Decimal | None,
+        intent_qty: int | None,
+        sizing_pct: Decimal | None,
+        features: Mapping[str, Any],
+        snapshot: Mapping[str, Any],
+        as_of: datetime,
+    ) -> tuple[StrategySignal | None, str | None]:
+        """认领短事务 A（§6.3）：锁 code_state + daily_state，复查后写 claimed 信号。
+
+        返回 `(signal, None)` 表示认领成功；失败返回 `(None, reason)`，reason ∈
+        daily_limit / cooldown / daily_orders_limit / version_inactive / exit_already_sent / duplicate。
+        本方法不 commit。
+        """
+        await self._session.execute(
+            pg_insert(StrategyCodeStateRow)
+            .values(
+                version_id=version_id,
+                code=code,
+                trade_date=trade_date,
+                fire_seq=0,
+                entries_today=0,
+                updated_at=now,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[StrategyCodeStateRow.version_id, StrategyCodeStateRow.code]
+            )
+        )
+        code_row = (
+            await self._session.execute(
+                select(StrategyCodeStateRow)
+                .where(
+                    StrategyCodeStateRow.version_id == version_id,
+                    StrategyCodeStateRow.code == code,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        if code_row.trade_date != trade_date:
+            code_row.trade_date = trade_date
+            code_row.entries_today = 0
+        await self._session.execute(
+            pg_insert(StrategyDailyStateRow)
+            .values(
+                version_id=version_id,
+                trade_date=trade_date,
+                updated_at=now,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[
+                    StrategyDailyStateRow.version_id,
+                    StrategyDailyStateRow.trade_date,
+                ]
+            )
+        )
+        daily_row = (
+            await self._session.execute(
+                select(StrategyDailyStateRow)
+                .where(
+                    StrategyDailyStateRow.version_id == version_id,
+                    StrategyDailyStateRow.trade_date == trade_date,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        version_row = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow)
+                .where(StrategyRuleVersionRow.id == version_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if version_row is None or version_row.status != "active":
+            return None, "version_inactive"
+
+        if leg == "x":
+            existing_x = (
+                await self._session.execute(
+                    select(StrategySignalRow.id)
+                    .where(
+                        StrategySignalRow.version_id == version_id,
+                        StrategySignalRow.code == code,
+                        StrategySignalRow.trade_date == trade_date,
+                        StrategySignalRow.leg == "x",
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if existing_x is not None:
+                return None, "exit_already_sent"
+
+        if leg == "b":
+            if int(daily_row.entries) >= max_entries_per_day:
+                return None, "daily_limit"
+            if int(code_row.entries_today) >= max_entries_per_code_per_day:
+                return None, "daily_limit"
+            if (
+                code_row.last_entry_at is not None
+                and entry_cooldown_seconds > 0
+                and (now - _aware_dt(code_row.last_entry_at)).total_seconds()
+                < entry_cooldown_seconds
+            ):
+                return None, "cooldown"
+        elif (
+            leg == "s"
+            and code_row.last_exit_at is not None
+            and exit_cooldown_seconds > 0
+            and (now - _aware_dt(code_row.last_exit_at)).total_seconds()
+            < exit_cooldown_seconds
+        ):
+            return None, "cooldown"
+
+        if int(daily_row.orders) >= max_orders_per_day:
+            return None, "daily_orders_limit"
+
+        code_row.fire_seq = int(code_row.fire_seq) + 1
+        code_row.updated_at = now
+        daily_row.orders = int(daily_row.orders) + 1
+        daily_row.updated_at = now
+        fire_seq = int(code_row.fire_seq)
+        idem = signal_idempotency_key(
+            version_id=version_id,
+            code=code,
+            trade_date=trade_date,
+            fire_seq=fire_seq,
+            leg=leg,
+        )
+        stmt = (
+            pg_insert(StrategySignalRow)
+            .values(
+                version_id=version_id,
+                rule_id=rule_id,
+                account_id=account_id,
+                code=code,
+                trade_date=trade_date,
+                fire_seq=fire_seq,
+                leg=leg,
+                mode="live",
+                status="claimed",
+                idempotency_key=idem,
+                ref_price=ref_price,
+                intent_price=intent_price,
+                intent_qty=intent_qty,
+                sizing_pct=sizing_pct,
+                features=dict(features),
+                snapshot=dict(snapshot),
+                as_of=as_of,
+                created_at=now,
+                updated_at=now,
+            )
+            .on_conflict_do_nothing(index_elements=["idempotency_key"])
+            .returning(StrategySignalRow.id)
+        )
+        inserted_id = (await self._session.execute(stmt)).scalar_one_or_none()
+        if inserted_id is None:
+            return None, "duplicate"
+        await self._session.flush()
+        row = (
+            await self._session.execute(
+                select(StrategySignalRow)
+                .where(StrategySignalRow.id == inserted_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        return _to_signal(row), None
+
+    async def finalize_live_signal(
+        self,
+        *,
+        signal_id: int,
+        status: str,
+        order_id: int | None,
+        reject_code: str | None,
+        counts_autostop: bool,
+        now: datetime,
+    ) -> StrategyDailyState | None:
+        """回写短事务 C（§6.3）：placed/rejected/error；幂等（非 claimed 直接返回）。"""
+        row = (
+            await self._session.execute(
+                select(StrategySignalRow)
+                .where(StrategySignalRow.id == signal_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        daily = await self.fetch_daily_state(row.version_id, row.trade_date)
+        if row.status != "claimed":
+            return daily
+        daily_row = (
+            await self._session.execute(
+                select(StrategyDailyStateRow)
+                .where(
+                    StrategyDailyStateRow.version_id == row.version_id,
+                    StrategyDailyStateRow.trade_date == row.trade_date,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        row.status = status
+        row.order_id = order_id
+        row.reject_code = reject_code
+        row.updated_at = now
+        if status == "placed":
+            row.placed_at = now
+            if daily_row is not None and row.leg == "b":
+                daily_row.entries = int(daily_row.entries) + 1
+            code_row = (
+                await self._session.execute(
+                    select(StrategyCodeStateRow)
+                    .where(
+                        StrategyCodeStateRow.version_id == row.version_id,
+                        StrategyCodeStateRow.code == row.code,
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if code_row is not None:
+                if row.leg == "b":
+                    if code_row.trade_date != row.trade_date:
+                        code_row.trade_date = row.trade_date
+                        code_row.entries_today = 0
+                    code_row.entries_today = int(code_row.entries_today) + 1
+                    code_row.last_entry_at = now
+                else:
+                    code_row.last_exit_at = now
+                code_row.updated_at = now
+        elif daily_row is not None:
+            if counts_autostop:
+                daily_row.rejects_autostop = int(daily_row.rejects_autostop) + 1
+            else:
+                daily_row.rejects_other = int(daily_row.rejects_other) + 1
+        if daily_row is not None:
+            daily_row.updated_at = now
+        await self._session.flush()
+        if daily_row is None:
+            return None
+        return _to_daily_state(daily_row)
+
+    async def release_live_claim(
+        self, *, version_id: int, signal_id: int, now: datetime
+    ) -> bool:
+        """释放可重试失败（如 `account.busy`）的认领（§6.3）。
+
+        仅当该信号仍为 `claimed` 且未绑定订单时生效：删除认领行、回退本次占用的
+        `fire_seq` 与 `daily_state.orders`，使下一拍可用同一幂等键重新认领/发单
+        （不会被超时恢复误计为 `claim_unknown`，也不消耗当日配额）。本方法不 commit。
+        """
+        row = (
+            await self._session.execute(
+                select(StrategySignalRow)
+                .where(StrategySignalRow.id == signal_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if (
+            row is None
+            or row.version_id != version_id
+            or row.status != "claimed"
+            or row.order_id is not None
+        ):
+            return False
+        code_row = (
+            await self._session.execute(
+                select(StrategyCodeStateRow)
+                .where(
+                    StrategyCodeStateRow.version_id == version_id,
+                    StrategyCodeStateRow.code == row.code,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        daily_row = (
+            await self._session.execute(
+                select(StrategyDailyStateRow)
+                .where(
+                    StrategyDailyStateRow.version_id == version_id,
+                    StrategyDailyStateRow.trade_date == row.trade_date,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if code_row is not None and int(code_row.fire_seq) == int(row.fire_seq):
+            code_row.fire_seq = max(0, int(code_row.fire_seq) - 1)
+            code_row.updated_at = now
+        if daily_row is not None:
+            daily_row.orders = max(0, int(daily_row.orders) - 1)
+            daily_row.updated_at = now
+        await self._session.delete(row)
+        await self._session.flush()
+        return True
+
+    async def list_stale_claimed(
+        self, *, version_id: int, before: datetime
+    ) -> list[StrategySignal]:
+        """超时仍 `claimed` 的实盘信号（由下一拍同一 advisory lock 内恢复，§6.3）。"""
+        rows = (
+            await self._session.execute(
+                select(StrategySignalRow)
+                .where(
+                    StrategySignalRow.version_id == version_id,
+                    StrategySignalRow.mode == "live",
+                    StrategySignalRow.status == "claimed",
+                    StrategySignalRow.created_at < before,
+                )
+                .order_by(StrategySignalRow.id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalars().all()
+        return [_to_signal(row) for row in rows]
+
+    async def fetch_signal(self, signal_id: int) -> StrategySignal | None:
+        row = (
+            await self._session.execute(
+                select(StrategySignalRow)
+                .where(StrategySignalRow.id == signal_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        return _to_signal(row) if row is not None else None
+
+    # ------------------------------------------------------------------ 健康统计（S3）
+
+    async def count_shadow_versions(
+        self, *, version_ids: Sequence[int] | None = None
+    ) -> int:
+        stmt = select(func.count()).select_from(StrategyRuleVersionRow).where(
+            StrategyRuleVersionRow.status == "shadow"
+        )
+        if version_ids is not None:
+            stmt = stmt.where(StrategyRuleVersionRow.id.in_(list(version_ids)))
+        return int((await self._session.execute(stmt)).scalar_one())
+
+    async def count_active_versions_scoped(
+        self, *, version_ids: Sequence[int] | None = None
+    ) -> int:
+        stmt = select(func.count()).select_from(StrategyRuleVersionRow).where(
+            StrategyRuleVersionRow.status == "active"
+        )
+        if version_ids is not None:
+            stmt = stmt.where(StrategyRuleVersionRow.id.in_(list(version_ids)))
+        return int((await self._session.execute(stmt)).scalar_one())
+
+    async def count_claimed_stale(
+        self, *, before: datetime, version_ids: Sequence[int] | None = None
+    ) -> int:
+        stmt = select(func.count()).select_from(StrategySignalRow).where(
+            StrategySignalRow.mode == "live",
+            StrategySignalRow.status == "claimed",
+            StrategySignalRow.created_at < before,
+        )
+        if version_ids is not None:
+            stmt = stmt.where(StrategySignalRow.version_id.in_(list(version_ids)))
+        return int((await self._session.execute(stmt)).scalar_one())
+
+    async def count_auto_stopped_since(
+        self, since: datetime, *, version_ids: Sequence[int] | None = None
+    ) -> int:
+        stmt = select(func.count()).select_from(StrategyRuleVersionRow).where(
+            StrategyRuleVersionRow.status == "auto_stopped",
+            StrategyRuleVersionRow.auto_stopped_at >= since,
+        )
+        if version_ids is not None:
+            stmt = stmt.where(StrategyRuleVersionRow.id.in_(list(version_ids)))
+        return int((await self._session.execute(stmt)).scalar_one())
+
+    async def count_expired_gates(
+        self,
+        *,
+        now: datetime,
+        valid_days: int,
+        version_ids: Sequence[int] | None = None,
+    ) -> int:
+        """已过有效期的最新门槛记录数（health.expired_gates；只统计结论允许的版本）。"""
+        from datetime import timedelta
+
+        stmt = (
+            select(StrategyReplayGateRow.created_at)
+            .join(
+                StrategyRuleVersionRow,
+                StrategyRuleVersionRow.replay_gate_id == StrategyReplayGateRow.id,
+            )
+            .where(
+                StrategyReplayGateRow.conclusion_allowed.is_(True),
+                StrategyRuleVersionRow.status.in_(
+                    ["validated", "replay_checked", "shadow", "paused", "auto_stopped"]
+                ),
+            )
+        )
+        if version_ids is not None:
+            stmt = stmt.where(StrategyRuleVersionRow.id.in_(list(version_ids)))
+        rows = (await self._session.execute(stmt)).scalars().all()
+        cutoff = now - timedelta(days=int(valid_days))
+        return sum(1 for created in rows if _aware_dt(created) < cutoff)
+
+    async def list_orphan_positions(
+        self, *, version_ids: Sequence[int] | None = None
+    ) -> list[dict[str, Any]]:
+        """停用/退役后仍残余的策略持仓（health.orphan_positions）。"""
+        from app.strategy.infrastructure.models import StrategyPositionRow
+
+        stmt = (
+            select(StrategyPositionRow, StrategyRuleVersionRow.status)
+            .join(
+                StrategyRuleVersionRow,
+                StrategyRuleVersionRow.id == StrategyPositionRow.version_id,
+            )
+            .where(
+                StrategyPositionRow.qty > 0,
+                StrategyRuleVersionRow.status.in_(
+                    ["auto_stopped", "retired", "standby"]
+                ),
+            )
+            .order_by(StrategyPositionRow.version_id, StrategyPositionRow.code)
+        )
+        if version_ids is not None:
+            stmt = stmt.where(StrategyPositionRow.version_id.in_(list(version_ids)))
+        rows = (await self._session.execute(stmt)).all()
+        return [
+            {
+                "version_id": pos.version_id,
+                "rule_id": pos.rule_id,
+                "account_id": str(pos.account_id),
+                "code": pos.code,
+                "qty": int(pos.qty),
+                "avg_cost": str(pos.avg_cost),
+                "version_status": status,
+            }
+            for pos, status in rows
+        ]
+
+    # ------------------------------------------------------------------ 实盘持仓口径（S3）
+
+    async def fetch_position(
+        self, version_id: int, code: str
+    ) -> dict[str, Any] | None:
+        """策略版本口径的归属持仓（`strategy_position`），无行/零仓返回 None。"""
+        from app.strategy.infrastructure.models import StrategyPositionRow
+
+        row = (
+            await self._session.execute(
+                select(StrategyPositionRow)
+                .where(
+                    StrategyPositionRow.version_id == version_id,
+                    StrategyPositionRow.code == code,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if row is None or int(row.qty) <= 0:
+            return None
+        return {
+            "version_id": int(row.version_id),
+            "code": row.code,
+            "qty": int(row.qty),
+            "avg_cost": row.avg_cost,
+            "last_trade_at": row.last_trade_at,
+        }
+
+    async def add_live_daily_stats(
+        self,
+        *,
+        version_id: int,
+        trade_date: date,
+        evaluations: int,
+        evaluated_codes: int,
+        gap_ticks: int,
+        duration_ms: int,
+        now: datetime,
+    ) -> None:
+        """累加实盘评估统计（原子加法，不覆盖并发写入的 entries/orders/rejects 计数）。"""
+        values = {
+            "version_id": version_id,
+            "trade_date": trade_date,
+            "evaluations": int(evaluations),
+            "evaluated_codes": int(evaluated_codes),
+            "gap_ticks": int(gap_ticks),
+            "duration_ms_total": int(duration_ms),
+            "duration_ms_max": int(duration_ms),
+            "last_run_at": now,
+            "updated_at": now,
+        }
+        stmt = pg_insert(StrategyDailyStateRow).values(**values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[
+                StrategyDailyStateRow.version_id,
+                StrategyDailyStateRow.trade_date,
+            ],
+            set_={
+                "evaluations": StrategyDailyStateRow.evaluations + stmt.excluded.evaluations,
+                "evaluated_codes": (
+                    StrategyDailyStateRow.evaluated_codes + stmt.excluded.evaluated_codes
+                ),
+                "gap_ticks": StrategyDailyStateRow.gap_ticks + stmt.excluded.gap_ticks,
+                "duration_ms_total": (
+                    StrategyDailyStateRow.duration_ms_total + stmt.excluded.duration_ms_total
+                ),
+                "duration_ms_max": func.greatest(
+                    StrategyDailyStateRow.duration_ms_max,
+                    stmt.excluded.duration_ms_max,
+                ),
+                "last_run_at": stmt.excluded.last_run_at,
+                "updated_at": stmt.excluded.updated_at,
+            },
+        )
+        await self._session.execute(stmt)
+        await self._session.flush()
 
 
 class SqlRuleFacts:
@@ -1316,3 +2132,66 @@ class SqlRuleFacts:
         ).scalar_one_or_none()
         raw_value = row.value if row is not None and isinstance(row.value, dict) else None
         return bool(kill_switch_from_value(raw_value).enabled)
+
+    # 执行预检（S3）：角色交易开关、账户持仓可卖口径、在途策略单查询
+    async def role_can_open(self, agent_id: UUID) -> tuple[bool | None, str | None]:
+        """agent 角色是否允许开仓：返回 (can_open, code)。
+
+        - agent 不存在 → `(None, "role.agent_missing")`；
+        - 角色行缺失 → 与下单闸门同口径 fail-closed：`(False, "role.not_found")`；
+        - 其余 → `(gate.can_open, None)`。
+        """
+        from app.shared.kernel.errors import DomainError
+        from app.strategy.infrastructure.trial_budget_guard import SqlTrialBudgetGuard
+        from app.trading.infrastructure.sql_repository import SqlTradingRepository
+
+        repo = SqlTradingRepository(
+            self._session, trial_guard=SqlTrialBudgetGuard(self._session)
+        )
+        try:
+            gate = await repo.agent_role_gate(agent_id)
+        except DomainError as exc:
+            return False, exc.code
+        if gate is None:
+            return None, "role.agent_missing"
+        return bool(gate.can_open), None
+
+    async def trading_position(
+        self, account_id: UUID, code: str
+    ) -> dict[str, Any] | None:
+        """账户持仓的可卖口径（`sellable_qty` = 可用 − 冻结，与下单校验同源）。"""
+        from app.strategy.infrastructure.trial_budget_guard import SqlTrialBudgetGuard
+        from app.trading.infrastructure.sql_repository import SqlTradingRepository
+
+        repo = SqlTradingRepository(
+            self._session, trial_guard=SqlTrialBudgetGuard(self._session)
+        )
+        position = await repo.get_position(account_id, code)
+        if position is None:
+            return None
+        return {
+            "code": position.code,
+            "qty_total": int(position.qty_total),
+            "qty_available": int(position.qty_available),
+            "frozen_qty": int(position.frozen_qty),
+            "sellable_qty": int(position.sellable_qty),
+            "cost_price": position.cost_price,
+        }
+
+    async def has_open_strategy_order(
+        self,
+        account_id: UUID,
+        strategy_version_id: int,
+        *,
+        code: str,
+        side: str,
+    ) -> bool:
+        from app.strategy.infrastructure.trial_budget_guard import SqlTrialBudgetGuard
+        from app.trading.infrastructure.sql_repository import SqlTradingRepository
+
+        repo = SqlTradingRepository(
+            self._session, trial_guard=SqlTrialBudgetGuard(self._session)
+        )
+        return await repo.has_open_strategy_order(
+            account_id, strategy_version_id, code=code, side=side
+        )

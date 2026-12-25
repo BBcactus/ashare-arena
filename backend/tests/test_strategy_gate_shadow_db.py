@@ -107,6 +107,26 @@ def _heads() -> set[str]:
     return set(revisions) - referenced
 
 
+def _down_map() -> dict[str, object]:
+    out: dict[str, object] = {}
+    for path in sorted(VERSIONS.glob("*.py")):
+        data = _module_assignments(path)
+        rev = data.get("revision")
+        if isinstance(rev, str):
+            out[rev] = data.get("down_revision")
+    return out
+
+
+def _ancestors(head: str) -> list[str]:
+    down = _down_map()
+    chain: list[str] = []
+    cur: object = head
+    while isinstance(cur, str) and cur not in chain:
+        chain.append(cur)
+        cur = down.get(cur)
+    return chain
+
+
 def test_revision_chain_single_head() -> None:
     data = _module_assignments(MIGRATION_FILE)
     assert data["revision"] == REVISION
@@ -114,7 +134,9 @@ def test_revision_chain_single_head() -> None:
     assert len(REVISION) <= 32
     heads = _heads()
     assert len(heads) == 1, f"迁移图多头：{sorted(heads)}"
-    assert REVISION in heads
+    head = next(iter(heads))
+    # S3 起新增后续迁移（20261316_strategy_execution）叠在本迁移之上，只允许单链扩展
+    assert REVISION in _ancestors(head)
 
 
 @asynccontextmanager
