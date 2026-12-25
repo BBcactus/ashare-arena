@@ -158,6 +158,64 @@ async def test_logout_revokes_access_immediately(api_client: AsyncClient) -> Non
     assert stale.json()["data"]["code"] == "auth.token_invalid"
 
 
+# --------------------------------------------------- 1.5 令牌时长与 Cookie 属性（spec §2）
+
+
+@module_loop
+async def test_login_token_lifetimes_and_cookie_flags(api_client: AsyncClient) -> None:
+    """默认 access 15 分钟 / refresh 30 天 / Cookie HttpOnly+SameSite=Lax+Path。
+
+    摘除点：`config.user_access_ttl_minutes` 或 `user_refresh_ttl_days` 默认值改动、
+    `LoginUser` 传参错位、Cookie 漏 `HttpOnly`/`Path` → 相应断言红。
+    """
+    from datetime import UTC, datetime
+
+    from app.core.config import settings
+    from app.shared.kernel.jwt import decode_token
+
+    name = _tag()
+    user_id = await _seed_user(api_client, name)
+    resp = await api_client.post(
+        "/api/v1/auth/login", json={"username": name, "password": PASSWORD}
+    )
+    assert resp.status_code == 200, resp.text
+    access = resp.json()["data"]["access_token"]
+    body_exp = datetime.fromisoformat(resp.json()["data"]["expires_at"])
+
+    # access 载荷 `exp` 与响应 `expires_at` 都按 `USER_ACCESS_TTL_MINUTES`（默认 15 分）。
+    payload = decode_token(access, secret=settings.user_jwt_secret)
+    assert payload["typ"] == "access"
+    assert payload.get("jti")
+    access_claims_exp = datetime.fromtimestamp(payload["exp"], tz=UTC)
+    access_issued_at = datetime.fromtimestamp(payload["iat"], tz=UTC)
+    minutes = (access_claims_exp - access_issued_at).total_seconds() / 60
+    assert abs(minutes - settings.user_access_ttl_minutes) < 1.0
+    assert abs((body_exp - access_issued_at).total_seconds() / 60 - settings.user_access_ttl_minutes) < 1.0
+
+    # 行的 `expires_at` 按 refresh 天数（默认 30 天），远长于 access。
+    async with session_scope() as session:
+        row_exp = (
+            await session.execute(
+                text("SELECT expires_at FROM user_session WHERE user_id = :uid"),
+                {"uid": str(user_id)},
+            )
+        ).scalar_one()
+    days = (row_exp - now_utc()).total_seconds() / 86400
+    assert abs(days - settings.user_refresh_ttl_days) < 1.0
+
+    # Cookie 属性：HttpOnly + SameSite=Lax + Path=/api/v1/auth（Secure 由 dev 推导为 False）。
+    cookie = next(
+        raw
+        for raw in resp.headers.get_list("set-cookie")
+        if raw.startswith(f"{REFRESH_COOKIE}=")
+    )
+    assert "HttpOnly" in cookie
+    assert "samesite=lax" in cookie.lower()
+    assert "Path=/api/v1/auth" in cookie
+    # refresh 明文绝不进响应体（前端脚本读不到）。
+    assert "refresh" not in resp.json()["data"]
+
+
 # ------------------------------------------------------------------ 2 轮换与重放
 
 
