@@ -957,3 +957,88 @@ def temperature_payload_status(
     if stale:
         return "stale", unavailable
     return "ok", unavailable
+
+
+#: 个股微观结构分（`strategy-features.v1` 的 `stock_microstructure_score`）的分项权重与口径。
+#: 与市场概览温度 `COMPONENT_WEIGHTS` 同思路：缺失分项不补 0，按可用权重重新归一，
+#: 覆盖不足 50% 不出分（返回 None，由上层记 Unknown / feature_unknown gap）。
+STOCK_SCORE_WEIGHTS: dict[str, int] = {
+    "momentum": 30,
+    "volume": 20,
+    "imbalance": 25,
+    "spread": 15,
+    "pullback": 10,
+}
+STOCK_SCORE_MIN_COVERAGE = 0.5
+#: 各分项归一分母（线性夹到 0..1）；口径写在 `stock_microstructure_score_from_micro` docstring。
+STOCK_MOMENTUM_FULL_RATIO = 0.01  # ±1% 短窗收益
+STOCK_VOLUME_FULL_RATIO = 2.0  # 60s 量比 2.0 倍
+STOCK_SPREAD_FULL_BPS = 50.0  # 价差 50bps 归零
+STOCK_PULLBACK_FULL_RATIO = 0.03  # 距窗口高回撤 3% 归零
+
+
+def stock_microstructure_score_from_micro(micro: Mapping[str, Any] | None) -> Decimal | None:
+    """把 633 `compute_microstructure` 的结果折成一个 0–100 的个股微观结构分。
+
+    透明线性口径（ratio 口径，见模块头）：
+
+    - momentum（30）：优先 `ret_30s`，缺失回退 `ret_60s`；`0.5 + r / (2*1%)`，±1% ↔ 0/1。
+    - volume（20）：`volume_ratio_60s / 2.0`（1 倍 → 0.5，2 倍 → 1）。
+    - imbalance（25）：`(imbalance_top1 + 1) / 2`（-1..1 ↔ 0..1），仅盘口可用时。
+    - spread（15）：`1 - spread_bps / 50`（0bps → 1，50bps → 0）。
+    - pullback（10）：`1 + pullback_from_high / 3%`（处于窗口高 → 1，回撤 3% → 0）。
+
+    可用权重合计 < 50% 或输入不可用 → `None`（Unknown，**不补 0**）。
+    """
+    if not micro or not micro.get("available"):
+        return None
+    components: dict[str, float] = {}
+    ret = micro.get("ret_30s")
+    if ret is None:
+        ret = micro.get("ret_60s")
+    if ret is not None:
+        components["momentum"] = _clamp01_float(0.5 + float(ret) / (2.0 * STOCK_MOMENTUM_FULL_RATIO))
+    volume_ratio = micro.get("volume_ratio_60s")
+    if volume_ratio is not None:
+        components["volume"] = _clamp01_float(float(volume_ratio) / STOCK_VOLUME_FULL_RATIO)
+    book = micro.get("book") or {}
+    if book.get("available"):
+        imbalance = book.get("imbalance_top1")
+        if imbalance is not None:
+            components["imbalance"] = _clamp01_float((float(imbalance) + 1.0) / 2.0)
+        spread = book.get("spread_bps")
+        if spread is not None:
+            components["spread"] = _clamp01_float(1.0 - float(spread) / STOCK_SPREAD_FULL_BPS)
+    pullback = micro.get("pullback_from_high")
+    if pullback is not None:
+        components["pullback"] = _clamp01_float(1.0 + float(pullback) / STOCK_PULLBACK_FULL_RATIO)
+    total_weight = sum(STOCK_SCORE_WEIGHTS.values())
+    available_weight = sum(STOCK_SCORE_WEIGHTS[key] for key in components)
+    if available_weight <= 0 or available_weight < STOCK_SCORE_MIN_COVERAGE * total_weight:
+        return None
+    weighted = sum(components[key] * STOCK_SCORE_WEIGHTS[key] for key in components)
+    score = 100.0 * weighted / available_weight
+    return Decimal(str(round(score, 2))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def stock_microstructure_score(
+    *,
+    ticks: Sequence[TempTick],
+    books: Sequence[TempBook] = (),
+    window_seconds: int = MICRO_DEFAULT_WINDOW_SECONDS,
+    now: datetime | None = None,
+    stale_after_seconds: float = MICRO_STALE_AFTER_SECONDS,
+) -> Decimal | None:
+    """633 个股微观结构分（严格 as-of）：`compute_microstructure` + 透明折分。
+
+    回放与实时共用同一个纯函数：传入的 `ticks`/`books` 必须只含 `ts <= now` 的可见样本
+    （`compute_microstructure` 内部同样会丢弃未来样本）。无样本/覆盖不足返回 `None`。
+    """
+    micro = compute_microstructure(
+        ticks=ticks,
+        books=books,
+        window_seconds=window_seconds,
+        now=now,
+        stale_after_seconds=stale_after_seconds,
+    )
+    return stock_microstructure_score_from_micro(micro)

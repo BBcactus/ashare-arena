@@ -26,7 +26,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -83,6 +83,8 @@ MIN_BREAKDOWN_TRADES = 10
 MAX_MISSING_FOR_CONCLUSION = 0.5
 COVERAGE_WARN_RATIO = 0.2
 MIN_CONSECUTIVE_DAYS_FOR_CONCLUSION = 2
+#: 决策上下文 `recent` 每代码保留的可见帧上限（默认 120 帧 ≈ 360s 窗口，设计 §10）。
+RECENT_WINDOW_FRAMES = 120
 
 ZERO = Decimal(0)
 REPLAY_CODE_PREFIX = "replay."
@@ -203,6 +205,8 @@ class DecisionContext:
     orders_today: int
     first_prices: Mapping[str, Decimal]
     sold_today: frozenset[str] = frozenset()
+    #: 每只代码最近 `RECENT_WINDOW_FRAMES` 帧可见帧（按 ts 升序，只含决策时点前可见的帧）。
+    recent: Mapping[str, tuple[ReplayFrame, ...]] = field(default_factory=dict)
 
 
 class ReplayStrategy(Protocol):
@@ -394,7 +398,7 @@ class ReplayConfig:
 
 @dataclass(frozen=True, slots=True)
 class StrategySpec:
-    kind: str  # screen | playbook | declarative
+    kind: str  # screen | playbook | declarative | rule
     name: str
     params: ExecutionParams = field(default_factory=ExecutionParams)
     screen_payload: Mapping[str, Any] | None = None
@@ -403,6 +407,9 @@ class StrategySpec:
     signals: tuple[ExplicitSignal, ...] = ()
     synthetic: bool = False
     unsupported_template_keys: tuple[str, ...] = ()
+    #: `strategy.kind="rule"` 的声明式规则 spec（由 strategy 域注入的工厂构造策略）。
+    rule_spec: Mapping[str, Any] | None = None
+    spec_hash: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -808,7 +815,17 @@ def parse_intraday_replay_request(payload: Mapping[str, Any]) -> IntradayReplayR
         snapshot_id = snapshot_id_raw.strip()
 
     strategy_raw = _as_mapping(payload.get("strategy"), "strategy")
-    strategy_allowed = {"kind", "name", "screen", "playbook_key", "template", "params", "signals"}
+    strategy_allowed = {
+        "kind",
+        "name",
+        "screen",
+        "playbook_key",
+        "template",
+        "params",
+        "signals",
+        "rule_spec",
+        "spec_hash",
+    }
     unknown = sorted(set(strategy_raw) - strategy_allowed)
     if unknown:
         raise _req_error(f"strategy 含未知字段: {', '.join(unknown)}", fields=unknown)
@@ -825,19 +842,26 @@ def parse_intraday_replay_request(payload: Mapping[str, Any]) -> IntradayReplayR
             kind = "declarative"
         elif screen_raw is not None:
             kind = "screen"
+        elif strategy_raw.get("rule_spec") is not None:
+            kind = "rule"
         elif playbook_key is not None or template_raw is not None:
             kind = "playbook"
         else:
             kind = "declarative"
     else:
         kind = str(kind_raw)
-        if kind not in {"screen", "playbook", "declarative"}:
-            raise _req_error("strategy.kind 必须是 screen/playbook/declarative", field="strategy.kind")
+        if kind not in {"screen", "playbook", "declarative", "rule"}:
+            raise _req_error(
+                "strategy.kind 必须是 screen/playbook/declarative/rule",
+                field="strategy.kind",
+            )
 
     params_raw = _as_mapping(strategy_raw.get("params"), "strategy.params")
     unsupported: tuple[str, ...] = ()
     screen_payload: Mapping[str, Any] | None = None
     template_map: Mapping[str, Any] | None = None
+    rule_spec: Mapping[str, Any] | None = None
+    spec_hash: str | None = None
     synthetic = bool(signals)
 
     if kind == "screen":
@@ -877,6 +901,45 @@ def parse_intraday_replay_request(payload: Mapping[str, Any]) -> IntradayReplayR
                     f"strategy.params 含未知字段: {', '.join(unknown_params)}",
                     fields=unknown_params,
                 )
+    elif kind == "rule":
+        if (
+            signals
+            or screen_raw is not None
+            or template_raw is not None
+            or playbook_key is not None
+            or params_raw
+        ):
+            raise _req_error(
+                "strategy.kind=rule 不接受 screen/template/playbook_key/params/signals",
+                field="strategy.kind",
+            )
+        rule_spec_raw = strategy_raw.get("rule_spec")
+        if not isinstance(rule_spec_raw, Mapping):
+            raise _req_error(
+                "strategy.kind=rule 时必须提供 strategy.rule_spec 对象",
+                field="strategy.rule_spec",
+            )
+        spec_hash_raw = strategy_raw.get("spec_hash")
+        if (
+            not isinstance(spec_hash_raw, str)
+            or not spec_hash_raw.strip()
+            or len(spec_hash_raw.strip()) > 64
+        ):
+            raise _req_error(
+                "strategy.spec_hash 必须是 1-64 字符字符串", field="strategy.spec_hash"
+            )
+        rule_spec = dict(rule_spec_raw)
+        spec_hash = spec_hash_raw.strip()
+        params = ExecutionParams()
+        if not codes:
+            universe = rule_spec.get("universe")
+            raw_codes = universe.get("codes") if isinstance(universe, Mapping) else None
+            if isinstance(raw_codes, (list, tuple)) and raw_codes:
+                codes = _parse_codes(list(raw_codes), "strategy.rule_spec.universe.codes")
+        if not codes:
+            raise _req_error(
+                "rule 策略必须提供 codes 或 rule_spec.universe.codes", field="codes"
+            )
     else:
         if screen_raw is not None or template_raw is not None or playbook_key is not None:
             raise _req_error(
@@ -886,6 +949,12 @@ def parse_intraday_replay_request(payload: Mapping[str, Any]) -> IntradayReplayR
         params = _parse_params(params_raw, field_prefix="strategy.params")
         if not signals and not codes:
             raise _req_error("declarative 策略必须提供 codes 或 signals", field="codes")
+
+    if kind != "rule" and ("rule_spec" in strategy_raw or "spec_hash" in strategy_raw):
+        raise _req_error(
+            "strategy.rule_spec/spec_hash 仅适用于 strategy.kind=rule",
+            field="strategy.kind",
+        )
 
     if kind in {"playbook", "declarative"} and not signals and not codes:
         raise _req_error("必须提供 codes（扫描池）或 signals", field="codes")
@@ -897,6 +966,8 @@ def parse_intraday_replay_request(payload: Mapping[str, Any]) -> IntradayReplayR
             name = "screen"
         elif kind == "playbook":
             name = playbook_key or "playbook_inline"
+        elif kind == "rule":
+            name = "rule"
         else:
             name = "declarative"
 
@@ -920,6 +991,8 @@ def parse_intraday_replay_request(payload: Mapping[str, Any]) -> IntradayReplayR
             signals=signals,
             synthetic=synthetic,
             unsupported_template_keys=unsupported,
+            rule_spec=rule_spec,
+            spec_hash=spec_hash,
         ),
         config=config,
         snapshot_id=snapshot_id,
@@ -1167,6 +1240,7 @@ class _Engine:
         # 当前日的可见状态
         self.latest_quote: dict[str, ReplayFrame] = {}
         self.latest_book: dict[str, ReplayFrame] = {}
+        self.recent_frames: dict[str, deque[ReplayFrame]] = {}
         self.first_prices: dict[str, Decimal] = {}
         self.day_frames: set[str] = set()
         self.day_books: set[str] = set()
@@ -1267,6 +1341,7 @@ class _Engine:
         frames = self._normalize_frames(day)
         self.latest_quote = {}
         self.latest_book = {}
+        self.recent_frames = {}
         self.first_prices = {}
         self.day_frames = set()
         self.day_books = set()
@@ -1435,6 +1510,12 @@ class _Engine:
                 self.day_frames.add(code)
         if frame.price is None and frame.book is None:
             self._note_gap(None, code, "frame.empty", frame.ts)
+            return
+        window = self.recent_frames.get(code)
+        if window is None:
+            window = deque(maxlen=RECENT_WINDOW_FRAMES)
+            self.recent_frames[code] = window
+        window.append(frame)
 
     def _visible_frame(self, code: str) -> ReplayFrame | None:
         fq = self.latest_quote.get(code)
@@ -1542,6 +1623,7 @@ class _Engine:
             orders_today=self.orders_today,
             first_prices=dict(self.first_prices),
             sold_today=frozenset(self.sold_today),
+            recent={code: tuple(dq) for code, dq in self.recent_frames.items()},
         )
 
     # ---- 下单闸门（镜像 trading/application/orders.py） ----
@@ -2271,7 +2353,7 @@ class _Engine:
 
     def _input_payload(self) -> dict[str, Any]:
         days = [d.trade_date.isoformat() for d in self.days]
-        return {
+        payload: dict[str, Any] = {
             "source": self.source,
             "snapshot_id": self.snapshot_id,
             "data_fingerprint": self.fingerprint,
@@ -2290,6 +2372,14 @@ class _Engine:
             "frame_count": self.frame_count,
             "synthetic": bool(getattr(self.strategy, "synthetic", False)),
         }
+        # 规则策略元数据（其他策略不输出这些键，保持既有 payload 不变）。
+        for key in ("spec_hash", "feature_catalog_version", "dsl_version"):
+            value = getattr(self.strategy, key, None)
+            if value is not None:
+                payload[key] = value
+        if payload.get("spec_hash") is not None:
+            payload["engine_version"] = ENGINE_VERSION
+        return payload
 
     def _strategy_payload(self) -> dict[str, Any]:
         strategy = self.strategy

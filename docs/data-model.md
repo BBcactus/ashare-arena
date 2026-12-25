@@ -3082,7 +3082,129 @@ by_actor_id  text NOT NULL                 -- 操作者 actor 标识
 updated_at   timestamptz NOT NULL DEFAULT now()
 ```
 
-口径：`strategy_rule.status` 为当前版本状态镜像；版本行只增不改（`draft` 阶段可覆写草稿，校验通过后 `spec/spec_hash` 不变）。S1 仅允许 `draft → draft`（存草稿）与 `draft → validated`（两层校验通过），其余迁移 `state.invalid_transition` 409；单规则版本上限 20。校验两层：静态白名单（`strategy/domain/rule_spec.py` + 633 特征目录 `strategy-features.v1`）与 DB 绑定（账户存在/归属、agent 已绑定、试验预算存在且 active/一致、打法版本存在）；失败写 `validate_report` 摘要且状态不变，422 返回逐项 `{code,path,message}`。
+口径：`strategy_rule.status` 为当前版本状态镜像；版本行只增不改（`draft` 阶段可覆写草稿，校验通过后 `spec/spec_hash` 不变）。S1 允许 `draft → draft`（存草稿）与 `draft → validated`（两层校验通过）；S2 追加 `validated → replay_checked`（门槛通过）、`replay_checked → shadow`（进影子）、`shadow/standby/auto_stopped/paused → active`（启用，S2 仅开放 `shadow → active`），其余迁移 `state.invalid_transition` 409；单规则版本上限 20。校验两层：静态白名单（`strategy/domain/rule_spec.py` + 633 特征目录 `strategy-features.v1`）与 DB 绑定（账户存在/归属、agent 已绑定、试验预算存在且 active/一致、打法版本存在）；失败写 `validate_report` 摘要且状态不变，422 返回逐项 `{code,path,message}`。
+
+### strategy_replay_gate / strategy_shadow_observation / strategy_signal / strategy_code_state / strategy_daily_state / strategy_skip_stat（item 640 S2）
+
+迁移 `20261315_strategy_gate_shadow`（down_revision `20261314_strategy_rules`，单 head；设计见 `docs/design/intraday-strategy-execution.md` §8.3）。S2 只建门槛/影子/信号/状态/跳过聚合六表；不下单、不建 `strategy_fill`/`strategy_position`（S3）。ORM 见 `strategy/infrastructure/models.py`（`StrategyReplayGateRow` 等 6 个 Row）。
+
+```
+strategy_replay_gate                    -- 回放门槛 append-only 记录（版本 replay_gate_id 指最新一条）
+id                  bigserial PK
+rule_id             bigint NOT NULL
+version_id          bigint NOT NULL FK -> strategy_rule_version.id ON DELETE CASCADE
+account_id          uuid NOT NULL
+spec_hash           text NOT NULL       -- 被复核的版本 spec_hash
+engine_version      text NOT NULL       -- 636 回放引擎版本（须 intraday-replay/1）
+conclusion_allowed  boolean NOT NULL    -- 三条件是否全过
+exit_count          int NOT NULL DEFAULT 0   -- 636 closed_trades
+trading_days        int NOT NULL DEFAULT 0
+missing_data_ratio  numeric(6,4) NULL
+reason_code         text NULL           -- gate.not_allowed / gate.insufficient_trades / gate.engine_mismatch / gate.spec_hash_mismatch / gate.missing_fingerprint
+data_fingerprint    text NULL
+request             jsonb NOT NULL      -- 门槛请求摘要（start/end/codes/config；不含 account_rules）
+summary             jsonb NOT NULL      -- 636 summary 原结果
+warnings            jsonb NOT NULL DEFAULT '[]'
+as_of               timestamptz NULL
+created_by_actor    text NOT NULL
+created_at          timestamptz NOT NULL DEFAULT now()
+INDEX ix_strategy_replay_gate_version (version_id, id DESC)
+```
+
+```
+strategy_shadow_observation             -- 单版本一行累计的影子资格观测（跨日不清零）
+version_id          bigint PK FK -> strategy_rule_version.id ON DELETE CASCADE
+rule_id             bigint NOT NULL
+started_at          timestamptz NOT NULL
+last_eval_at        timestamptz NULL
+last_code_tick_at   timestamptz NULL
+covered_seconds     int NOT NULL DEFAULT 0   -- 有效评估代码数 × 间隔秒（上限策略）
+evaluations         int NOT NULL DEFAULT 0
+triggers            int NOT NULL DEFAULT 0
+triggers_today      int NOT NULL DEFAULT 0
+trade_date          date NULL
+gaps_count          int NOT NULL DEFAULT 0
+invariant_errors    int NOT NULL DEFAULT 0
+qualified_at        timestamptz NULL         -- 满足 covered>=1800 && evals>=20 && invariant_errors=0 && 门槛有效时置位
+updated_at          timestamptz NOT NULL DEFAULT now()
+```
+
+```
+strategy_signal                         -- 触发/下单/拒单记录（S2 仅 mode='shadow', status='shadow'）
+id                  bigserial PK
+version_id          bigint NOT NULL FK -> strategy_rule_version.id ON DELETE CASCADE
+rule_id             bigint NOT NULL
+account_id          uuid NOT NULL
+code                text NOT NULL
+trade_date          date NOT NULL
+fire_seq            int NOT NULL
+leg                 text NOT NULL CHECK IN ('b','s','x')
+mode                text NOT NULL CHECK IN ('live','shadow')
+status              text NOT NULL CHECK IN ('claimed','shadow','placed','rejected','error')
+idempotency_key     text NOT NULL       -- srule:{version_id}:{code}:{trade_date:%Y%m%d}:{fire_seq}:{leg}
+order_id            bigint NULL
+reject_code         text NULL
+ref_price           numeric(12,2) NULL
+intent_price        numeric(12,2) NULL
+intent_qty          int NULL
+sizing_pct          numeric(6,2) NULL
+features            jsonb NOT NULL DEFAULT '{}'
+snapshot            jsonb NOT NULL DEFAULT '{}'  -- ≤16KB 快照；超限截断 features 并置 snapshot_truncated
+as_of               timestamptz NOT NULL         -- 取自帧 as_of/ts，不取本地时钟
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+placed_at / settled_at timestamptz NULL
+UNIQUE uq_strategy_signal_idempotency_key (idempotency_key)
+INDEX ix_strategy_signal_version_day (version_id, trade_date, id DESC)
+INDEX ix_strategy_signal_account_created (account_id, created_at DESC)
+INDEX ix_strategy_signal_claimed (version_id, created_at) WHERE status = 'claimed'  -- S3 claimed 恢复扫描
+```
+
+```
+strategy_code_state                     -- 逐 (版本, 代码) 触发序号与冷却/当日计数
+id                  bigserial PK
+version_id          bigint NOT NULL FK -> strategy_rule_version.id ON DELETE CASCADE
+code                text NOT NULL
+trade_date          date NULL
+fire_seq            int NOT NULL DEFAULT 0       -- 跨日不清零
+entries_today       int NOT NULL DEFAULT 0
+last_entry_at       timestamptz NULL
+last_exit_at        timestamptz NULL
+last_shadow_at      timestamptz NULL             -- 影子触发冷却时钟
+updated_at          timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_strategy_code_state (version_id, code)
+INDEX ix_strategy_code_state_last_entry (last_entry_at)
+```
+
+```
+strategy_daily_state                    -- 逐 (版本, 交易日) 限额计数与覆盖统计
+id                  bigserial PK
+version_id          bigint NOT NULL FK -> strategy_rule_version.id ON DELETE CASCADE
+trade_date          date NOT NULL
+entries / orders / rejects_autostop / rejects_other int NOT NULL DEFAULT 0
+evaluations         int NOT NULL DEFAULT 0       -- 当日评估次数（代码次）
+evaluated_codes     int NOT NULL DEFAULT 0
+gap_ticks           int NOT NULL DEFAULT 0
+shadow_evals / shadow_triggers int NOT NULL DEFAULT 0
+duration_ms_total / duration_ms_max int NOT NULL DEFAULT 0
+last_run_at         timestamptz NULL
+updated_at          timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_strategy_daily_state (version_id, trade_date)
+```
+
+```
+strategy_skip_stat                      -- 未触发原因聚合（按 (版本, 交易日, 原因) 一行，频控不刷屏）
+id                  bigserial PK
+version_id          bigint NOT NULL FK -> strategy_rule_version.id ON DELETE CASCADE
+trade_date          date NOT NULL
+reason              text NOT NULL       -- 18 个原因码：no_quote/quote_stale/t1_locked/limit_up/limit_down/order_in_flight/no_position/feature_unknown/kill_switch/account_switch/window_closed/cooldown/daily_limit/daily_orders_limit/shadow_cap/auto_stop_cancel_failed/fill_rejected/orphan_position
+count               int NOT NULL DEFAULT 0
+first_at / last_at  timestamptz NOT NULL
+sample              jsonb NULL          -- ≤2KB 样本（如代码/阈值）
+updated_at          timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_strategy_skip_stat (version_id, trade_date, reason)
+```
+
+口径：门槛三条件（`summary.conclusion_allowed==true`、`input.engine_version=="intraday-replay/1"`、`input.spec_hash==version.spec_hash` 且 `data_fingerprint` 非空）与 30 天有效期由 `strategy/domain/rule_gate.py` 纯函数判定；门槛记录 append-only，版本 `replay_gate_id` 指最新一条（通过或失败，**最新一条决定 `gate_valid`**）；允许在 `validated`/`replay_checked`/`shadow`/`paused`/`auto_stopped` 重跑（仅 `validated` 通过时推进到 `replay_checked`，其它状态只更新 `replay_gate_id`）。`strategy_daily_state.evaluated_codes` 为逐拍累加的“有效评估代码拍数”（每拍 `+= 本拍有效评估代码数`）；`strategy_shadow_observation.covered_seconds` 为墙钟口径（有有效评估的拍 `+ max(interval,1)`，不乘代码数）；`strategy_skip_stat.sample` 存**最近一次**上下文且序列化后 ≤2KB（超限按键截断，不保留首次样本）。影子 runner（`StrategyRuleRunner`，3s interval job，仅 `strategy_rules_enabled=true` 注册）在连续竞价时段（09:30–11:30、13:00–14:57，且为交易日；否则整拍 `ring_unavailable`）只读 `app.state.quote_stream_ring`、按 `strategy-features.v1` 计算特征（`market_temperature_score`/`sector_temperature_score` 由 `StrategyTemperatureProvider` 从 633 快照注入，拿不到时 Unknown + `temperature.*` gap，不补 0、不阻断其它特征；`high_day`/`low_day` 实时取 tick、回放按可见帧累计；`stock_microstructure_score` 走 633 纯函数同公式），写 `strategy_signal(mode='shadow', status='shadow')`（唯一幂等键 + 每版本每日 2000 上限，超额仅累计 triggers 记 `shadow_cap`），**任何路径不调用 `place_order`/下单/冻结/撤单**，不新增事件唤醒。`strategy_code_state`/`strategy_daily_state` 的实盘认领/下单计数列由 S3 使用，S2 仅维护影子评估相关计数。
 
 ### role（授权对象模板，供用户选 / 自定义）
 ```

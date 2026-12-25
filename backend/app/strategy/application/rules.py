@@ -12,15 +12,25 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from collections.abc import Mapping
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Any, Protocol
 from uuid import UUID
 
+from app.core.config import settings as app_settings
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
 from app.strategy.application.journal import JournalViewer
 from app.strategy.domain.errors import RuleNotFound
 from app.strategy.domain.rule import StrategyAccountSwitch, StrategyRule, StrategyRuleVersion
+from app.strategy.domain.rule_gate import (
+    StrategyCodeState,
+    StrategyDailyState,
+    StrategyReplayGate,
+    StrategyShadowObservation,
+    StrategySignal,
+)
 from app.strategy.domain.rule_state import STATUSES
 
 RULE_EVIDENCE = "strategy_rule: /api/v1/strategy/rules"
@@ -121,14 +131,7 @@ class RuleRepositoryPort(Protocol):
         self, *, version_id: int, report: dict[str, Any], now: datetime
     ) -> StrategyRuleVersion: ...
 
-    async def update_rule_mirror(
-        self,
-        rule_id: int,
-        *,
-        current_version: int | None = None,
-        status: str | None = None,
-        now: datetime,
-    ) -> StrategyRule: ...
+    async def update_rule_mirror(self, rule_id: int, *, now: datetime) -> StrategyRule: ...
 
     async def get_account_switch(self, account_id: UUID) -> StrategyAccountSwitch | None: ...
 
@@ -146,6 +149,164 @@ class RuleRepositoryPort(Protocol):
         by_actor_id: str,
         now: datetime,
     ) -> tuple[StrategyAccountSwitch, bool]: ...
+
+    # ---------------------------------------------------------------- S2：门槛/影子/信号/状态
+
+    async def insert_replay_gate(
+        self,
+        *,
+        rule_id: int,
+        version_id: int,
+        account_id: UUID,
+        spec_hash: str,
+        engine_version: str,
+        conclusion_allowed: bool,
+        exit_count: int,
+        trading_days: int,
+        missing_data_ratio: Decimal | None,
+        reason_code: str | None,
+        data_fingerprint: str | None,
+        request: Mapping[str, Any],
+        summary: Mapping[str, Any],
+        warnings: list[Any],
+        as_of: datetime | None,
+        created_by_actor: str,
+        now: datetime,
+    ) -> StrategyReplayGate: ...
+
+    async def fetch_latest_replay_gate(self, version_id: int) -> StrategyReplayGate | None: ...
+
+    async def acquire_version_gate_lock(self, version_id: int) -> None:
+        """同版本门槛执行串行化（PG advisory xact lock，随事务提交/回滚释放）。"""
+        ...
+
+    async def record_replay_gate_result(
+        self, *, version_id: int, gate_id: int, passed: bool, now: datetime
+    ) -> StrategyRuleVersion: ...
+
+    async def enter_shadow_version(
+        self, *, version_id: int, now: datetime
+    ) -> StrategyRuleVersion: ...
+
+    async def activate_version(
+        self, *, version_id: int, now: datetime
+    ) -> StrategyRuleVersion: ...
+
+    async def count_active_versions(self, *, exclude_rule_id: int | None = None) -> int: ...
+
+    async def fetch_shadow_observation(
+        self, version_id: int
+    ) -> StrategyShadowObservation | None: ...
+
+    async def start_shadow_observation(
+        self, *, rule_id: int, version_id: int, now: datetime
+    ) -> StrategyShadowObservation: ...
+
+    async def update_shadow_observation(
+        self,
+        *,
+        version_id: int,
+        covered_seconds: int,
+        evaluations: int,
+        triggers: int,
+        triggers_today: int,
+        trade_date: date | None,
+        gaps_count: int,
+        invariant_errors: int,
+        qualified_at: datetime | None,
+        last_eval_at: datetime | None,
+        last_code_tick_at: datetime | None,
+        now: datetime,
+    ) -> StrategyShadowObservation: ...
+
+    async def list_shadow_versions(
+        self,
+    ) -> list[tuple[StrategyRule, StrategyRuleVersion]]: ...
+
+    async def insert_shadow_signal(
+        self,
+        *,
+        version_id: int,
+        rule_id: int,
+        account_id: UUID,
+        code: str,
+        trade_date: date,
+        fire_seq: int,
+        leg: str,
+        idempotency_key: str,
+        ref_price: Decimal | None,
+        features: Mapping[str, Any],
+        snapshot: Mapping[str, Any],
+        as_of: datetime,
+        now: datetime,
+    ) -> StrategySignal | None: ...
+
+    async def count_signals_for_day(
+        self, *, version_id: int, trade_date: date, mode: str
+    ) -> int: ...
+
+    async def list_signals(
+        self,
+        *,
+        version_id: int,
+        status: str | None,
+        mode: str | None,
+        code: str | None,
+        trade_date: date | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[StrategySignal], int]: ...
+
+    async def fetch_code_state(
+        self, version_id: int, code: str
+    ) -> StrategyCodeState | None: ...
+
+    async def list_code_states(self, version_id: int) -> dict[str, StrategyCodeState]: ...
+
+    async def record_shadow_trigger(
+        self, *, version_id: int, code: str, trade_date: date, now: datetime
+    ) -> int: ...
+
+    async def fetch_daily_state(
+        self, version_id: int, trade_date: date
+    ) -> StrategyDailyState | None: ...
+
+    async def upsert_daily_state(
+        self,
+        *,
+        version_id: int,
+        trade_date: date,
+        entries: int,
+        orders: int,
+        rejects_autostop: int,
+        rejects_other: int,
+        evaluations: int,
+        evaluated_codes: int,
+        gap_ticks: int,
+        shadow_evals: int,
+        shadow_triggers: int,
+        duration_ms_total: int,
+        duration_ms_max: int,
+        last_run_at: datetime | None,
+        now: datetime,
+    ) -> StrategyDailyState: ...
+
+    async def add_skip_stat(
+        self,
+        *,
+        version_id: int,
+        trade_date: date,
+        reason: str,
+        count: int,
+        first_at: datetime,
+        last_at: datetime,
+        sample: Mapping[str, Any] | None,
+        now: datetime,
+    ) -> None: ...
+
+    async def list_skip_stats(
+        self, version_id: int, trade_date: date | None = None
+    ) -> list[dict[str, Any]]: ...
 
 
 class RuleFactsPort(Protocol):
@@ -177,6 +338,10 @@ class RuleFactsPort(Protocol):
 
     async def playbook_version_exists(self, playbook_key: str, version: int) -> bool: ...
 
+    async def account_rules(self, account_id: UUID) -> dict[str, Any] | None: ...
+
+    async def kill_switch_enabled(self) -> bool: ...
+
 
 async def can_view_rule(
     rule: StrategyRule, viewer: JournalViewer, facts: RuleFactsPort
@@ -199,8 +364,10 @@ def rule_detail_payload(
     *,
     current_version: StrategyRuleVersion | None,
     versions: list[StrategyRuleVersion],
+    replay_gate: dict[str, Any] | None = None,
+    shadow: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """详情响应：版本摘要 + 门槛/影子占位（S2 才落表）+ auto_stop_reason。"""
+    """详情响应：版本摘要 + 当前版本最新门槛/影子进度（S2 落表）+ auto_stop_reason。"""
     ordered = sorted(versions, key=lambda item: item.version, reverse=True)
     return {
         "rule": rule.to_payload(),
@@ -210,8 +377,8 @@ def rule_detail_payload(
         "auto_stop_reason": (
             current_version.auto_stop_reason if current_version is not None else None
         ),
-        "replay_gate": None,
-        "shadow": None,
+        "replay_gate": replay_gate,
+        "shadow": shadow,
     }
 
 
@@ -294,8 +461,46 @@ class GetRule:
             )
         versions = await self._repo.list_versions(rule_id)
         current = next((v for v in versions if v.version == rule.current_version), None)
+        replay_gate: dict[str, Any] | None = None
+        shadow: dict[str, Any] | None = None
+        if current is not None:
+            from app.strategy.domain.rule_gate import gate_expires_at, gate_is_valid
+
+            valid_days = int(app_settings.strategy_gate_valid_days)
+            gate = await self._repo.fetch_latest_replay_gate(current.id)
+            if gate is not None:
+                replay_gate = gate.to_payload()
+                replay_gate["gate_valid"] = bool(
+                    gate.conclusion_allowed
+                    and gate_is_valid(gate.created_at, now, valid_days)
+                )
+                replay_gate["gate_expires_at"] = gate_expires_at(
+                    gate.created_at, valid_days
+                ).isoformat()
+            observation = await self._repo.fetch_shadow_observation(current.id)
+            if observation is not None:
+                gate_valid = bool(
+                    gate is not None
+                    and gate.conclusion_allowed
+                    and gate_is_valid(gate.created_at, now, valid_days)
+                )
+                shadow = observation.to_payload(
+                    min_covered_seconds=int(app_settings.strategy_shadow_min_seconds),
+                    min_evaluations=int(app_settings.strategy_shadow_min_evals),
+                    gate_valid=gate_valid,
+                    gate_expires_at=(
+                        gate_expires_at(gate.created_at, valid_days) if gate is not None else None
+                    ),
+                    now=now,
+                )
         return ok(
-            rule_detail_payload(rule, current_version=current, versions=versions),
+            rule_detail_payload(
+                rule,
+                current_version=current,
+                versions=versions,
+                replay_gate=replay_gate,
+                shadow=shadow,
+            ),
             evidence=RULE_EVIDENCE,
             as_of=now,
         )

@@ -1122,10 +1122,21 @@ class SqlSyncRepository:
             out[kind] = [str(code).strip() for code in rows.scalars().all() if code]
         return out
 
-    async def sector_members_by_board(self) -> dict[str, list[str]]:
-        rows = await self._session.execute(
-            select(SectorMember.board_code, SectorMember.code)
-        )
+    async def sector_members_by_board(
+        self, *, kind: str | None = None
+    ) -> dict[str, list[str]]:
+        """板块 → 成分股代码（按 board_code、code 升序，输出确定）。
+
+        `sector_member` 同时含行业与概念板块；传 `kind`（如 `"industry"`）时
+        只返回 `sector_meta.kind` 匹配的板块，避免把概念板块混进行业口径。
+        """
+        stmt = select(SectorMember.board_code, SectorMember.code)
+        if kind is not None:
+            stmt = stmt.join(
+                SectorMeta, SectorMeta.board_code == SectorMember.board_code
+            ).where(SectorMeta.kind == kind)
+        stmt = stmt.order_by(SectorMember.board_code.asc(), SectorMember.code.asc())
+        rows = await self._session.execute(stmt)
         out: dict[str, list[str]] = {}
         for board_code, code in rows.all():
             out.setdefault(str(board_code), []).append(str(code).strip())
