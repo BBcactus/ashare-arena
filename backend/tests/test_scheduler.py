@@ -2100,3 +2100,60 @@ def test_session_close_reflect_gate_keeps_auto_round_and_never_spins():
         assert await scheduler.tick(now=_at(15, 20)) == [], "done 之后当天不再重跑"
 
     asyncio.run(scenario())
+
+
+def test_run_now_respects_daily_retry_budget_with_visible_rejection():
+    """补单 P2：手动触发走与 tick 相同的当日预算 gate，拒绝 409 且分 reason、不占尝试。
+
+    旧形态 `run_now` 对 `daily_retry_backoff` 作业只 append 记账、从不拒绝——后台
+    「数据接口」页连点即可无上限触发全量扫描。修复后：冷却内/超上限都抛 Conflict
+    （detail.reason 分 `daily_retry_backoff` / `daily_retry_cap`），且**被拒不记账**
+    （与 tick「只在真正启动时记一次尝试」同口径）。
+    """
+    import pytest as _pytest
+
+    from app.shared.kernel.errors import Conflict as _Conflict
+
+    calls: list[int] = []
+
+    async def _ok() -> dict:
+        calls.append(1)
+        return {}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job(
+            "contest_bust",
+            time(15, 35),
+            _ok,
+            daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+        )
+    ]
+
+    async def scenario() -> None:
+        await scheduler.run_now("contest_bust")
+        assert len(calls) == 1
+        # 紧接着第二次：冷却（首档 2m）内直接 409，任务根本没跑。
+        with _pytest.raises(_Conflict) as exc:
+            await scheduler.run_now("contest_bust")
+        assert exc.value.detail["reason"] == "daily_retry_backoff"
+        assert exc.value.detail["attempts_today"] == 1
+        assert len(calls) == 1, "被拒的手动触发不得真正执行"
+        assert len(scheduler._daily_retries["contest_bust"]) == 1, (
+            "被拒不记账：否则连点「立即采集」会把当日预算白白耗尽"
+        )
+        # 冷却过了 → 放行（把账本里唯一一次尝试拨回 3 分钟前，等价于等了 ≥2m 档）。
+        ledger = scheduler._daily_retries["contest_bust"]
+        ledger[0] = ledger[0] - timedelta(seconds=180)
+        await scheduler.run_now("contest_bust")
+        assert len(calls) == 2
+        # 当日上限：账本打满后按 reason=daily_retry_cap 拒绝。
+        scheduler._daily_retries["contest_bust"] = [
+            now_cn() for _ in range(DAILY_RETRY_MAX_ATTEMPTS_PER_DAY)
+        ]
+        with _pytest.raises(_Conflict) as exc2:
+            await scheduler.run_now("contest_bust")
+        assert exc2.value.detail["reason"] == "daily_retry_cap"
+        assert len(calls) == 2, "超上限同样不得执行"
+
+    asyncio.run(scenario())

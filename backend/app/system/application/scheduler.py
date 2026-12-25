@@ -1099,7 +1099,42 @@ class DataScheduler:
                             )
                     self._weekly_failures.setdefault(name, []).append(started_at)
                 if job.daily_retry_backoff is not None:
-                    # 手动尝试同样占用当日预算（与自动同一本账，见 tick 的记账注释）。
+                    # 补单 P2：手动触发走与 tick 相同的当日预算 gate。评审指到旧形态
+                    # 只 `_daily_retries.append` 记账、从不拒绝——后台「数据接口」页反复
+                    # 点立即采集就能无上限触发全量扫描（对收盘作业还会绕过时点闸门之外
+                    # 的一切节流）。两种候选里选「共用预算」而非「人工 bypass+标注」：
+                    # 风险本身就是无限重触发，bypass 只是把无限改成有记录；人工确要
+                    # 重跑，最短只等多一档冷却（首档 2m），代价远小于账务风暴。
+                    # 被拒时抛 Conflict（409），detail.reason 区分冷却/上限——与 weekly
+                    # bypass=false 的返回形态同构；被拒不记尝试（与 tick「只在真正启动时
+                    # 记一次尝试」同口径）。
+                    if not self._daily_retry_can(job, started_at):
+                        todays = self._daily_retry_on(name, started_at.date())
+                        capped = len(todays) >= DAILY_RETRY_MAX_ATTEMPTS_PER_DAY
+                        wait = int(
+                            daily_retry_backoff(
+                                len(todays), job.daily_retry_backoff or ()
+                            )
+                        )
+                        raise Conflict(
+                            (
+                                f"任务 {name} 今天已尝试 {len(todays)} 次"
+                                f"（上限 {DAILY_RETRY_MAX_ATTEMPTS_PER_DAY}），拒绝手动触发"
+                            )
+                            if capped
+                            else (
+                                f"任务 {name} 处于当日重试冷却（距上次尝试需 ≥{wait}s），"
+                                "请稍后再手动触发"
+                            ),
+                            detail={
+                                "name": name,
+                                "reason": (
+                                    "daily_retry_cap" if capped else "daily_retry_backoff"
+                                ),
+                                "attempts_today": len(todays),
+                            },
+                        )
+                    # 真正开跑才记账（与 tick 同一口径，见其注释）。
                     self._daily_retries.setdefault(name, []).append(started_at)
                 return await self._run(
                     job, started_at.date(), trigger=TRIGGER_MANUAL, started_at=started_at
