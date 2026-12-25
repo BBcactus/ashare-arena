@@ -311,11 +311,19 @@ class UpdateContest:
         current_phase = contest.phase(trade_date_of(now_cn()))
         # 赛末/终态不再允许改 end_date（PR #318 评审 F6）：否则管理员可以把赛期改到
         # 「有快照的一天」绕过末日校验，等于改写比赛结果；其他字段不受影响。
+        # CANCELLED 一并锁（四轮评审 F-A12）：它是终态，且已取消赛事的榜单按
+        # `trade_date <= end_date` 读冻结快照（_FROZEN_STATUSES 含 CANCELLED）——
+        # 终态后再改 end_date 会改写已定格榜单能看到哪些快照，与 F6 的「终态不可改」同源。
         if (
             end_date is not None
             and end_date != contest.end_date
             and current_phase
-            in (ContestStatus.SETTLING, ContestStatus.FINISHED, ContestStatus.ARCHIVED)
+            in (
+                ContestStatus.SETTLING,
+                ContestStatus.FINISHED,
+                ContestStatus.ARCHIVED,
+                ContestStatus.CANCELLED,
+            )
         ):
             raise InvalidArgument(
                 "赛末/已结束赛事不可再改结束日期",

@@ -331,10 +331,13 @@ draft → published → applying → running → settling → finished → archi
     **绝不在锁内重新取/刷新日历**；客户端重试时会在锁外按新日期重新取。钱路径仍是同一事务；
   - 仍走 `settlement.snapshot_missing` 的边界：在册报名**全无**快照（连更早日期都
     没有）；以及全员退赛/取消、没有竞争报名（此时不需要末日快照，结算只收口账户）。
-- **赛末/已结束不可再改 `end_date`（F6）**：`UpdateContest` 在 SETTLING / FINISHED /
-  ARCHIVED 阶段拒绝修改 `end_date`，422 `contest.end_date_locked`（`detail` 带当前 `phase`
-  与 `start_date` / 原 `end_date` / `requested_end_date`）；其余字段照常可改。防止结算校验
-  依赖的 `end_date` 在收口后被改走，让「应覆盖的末日」与赛事实际赛期语义漂移。
+- **赛末/已结束不可再改 `end_date`（F6；四轮 F-A12 补 CANCELLED）**：`UpdateContest` 在
+  SETTLING / FINISHED / ARCHIVED / CANCELLED 阶段拒绝修改 `end_date`，422
+  `contest.end_date_locked`（`detail` 带当前 `phase` 与 `start_date` / 原 `end_date` /
+  `requested_end_date`）；其余字段照常可改。防止结算校验依赖的 `end_date` 在收口后被改走，
+  让「应覆盖的末日」与赛事实际赛期语义漂移。CANCELLED 一并锁：它是终态，且已取消赛事的
+  榜单按 `trade_date <= end_date` 读冻结快照（`_FROZEN_STATUSES` 含 CANCELLED）——终态后
+  改 `end_date` 会改写已定格榜单能看到哪些快照。
   **UpdateContest 同时改为行锁内重读（G9）**：与 `SettleContest` 共用赛事行锁，避免锁外读到
   `settled_at=None` 的旧行后在结算提交后整行写回、把幂等锚点抹掉（roadmap #20 同类）。
 - **人工豁免（F8 + G2/G4/G8/N1）**：只有管理员结算接口接受可选
